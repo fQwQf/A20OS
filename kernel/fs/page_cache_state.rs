@@ -1875,9 +1875,9 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
     resumes: Option<FileReadHintFn>, record_end: Option<FileReadRecordFn>,
     put: Option<FilePagePutFn>, seek: Option<FileSeekFn>,
 ) -> isize {
-    let (get,ready,fill,readahead,resumes,record,put,seek)=match
-        (get,ready,fill,readahead,resumes,record_end,put,seek) {
-        (Some(a),Some(b),Some(c),Some(d),Some(e),Some(f),Some(g),Some(h)) => (a,b,c,d,e,f,g,h),
+    let (get,ready,fill,readahead,resumes,record,put)=match
+        (get,ready,fill,readahead,resumes,record_end,put) {
+        (Some(a),Some(b),Some(c),Some(d),Some(e),Some(f),Some(g)) => (a,b,c,d,e,f,g),
         _ => return -22,
     };
     if context.is_null() || (count>0 && buffer.is_null()) { return -22; }
@@ -1908,7 +1908,11 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
         put(context,page);
         done+=chunk;
     }
-    if done>0 { seek(context,(start+done) as u64); }
+    if done > 0 {
+        if let Some(seek) = seek {
+            seek(context, (start + done) as u64);
+        }
+    }
     done as isize
 }
 
@@ -2315,6 +2319,16 @@ mod tests {
             assert_eq!(n, 6);
             assert_eq!(out, [0xac; 6]);
             assert_eq!((h.puts, h.records, h.seek), (1, 2, 8));
+
+            out.fill(0);
+            let n = a20_pagecache_read_transaction(
+                (&mut h as *mut FileHarness).cast(), 100, 6, out.as_mut_ptr(), out.len(),
+                Some(file_read_cached), Some(file_get), Some(file_ready), Some(file_fill),
+                Some(file_readahead), Some(file_resumes), Some(file_record), Some(file_put),
+                None);
+            assert_eq!(n, 6);
+            assert_eq!(out, [0xac; 6]);
+            assert_eq!((h.puts, h.records, h.seek), (1, 3, 8));
         }
     }
 
