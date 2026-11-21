@@ -105,7 +105,12 @@ static void mt_set_parent(void *m, void *v) { ((mount_t *)m)->mnt_parent = (moun
 static void mt_set_child(void *m, void *v) { ((mount_t *)m)->mnt_child = (mount_t *)v; }
 static void mt_set_sibling(void *m, void *v) { ((mount_t *)m)->mnt_sibling = (mount_t *)v; }
 static void mt_set_mp(void *m, void *v) { ((mount_t *)m)->mnt_mp = (vnode_t *)v; }
-static void mt_set_detached(void *m) { ((mount_t *)m)->detached = 1; }
+static void mt_set_detached(void *m)
+{
+    uint64_t flags = mntns_mount_table_lock();
+    ((mount_t *)m)->detached = 1;
+    mntns_mount_table_unlock(flags);
+}
 static void mt_vnode_get(void *v) { vnode_get((vnode_t *)v); }
 static void mt_vnode_put(void *v) { vnode_put((vnode_t *)v); }
 static void vfs_mount_mark_ready(mount_t *mnt);
@@ -334,31 +339,23 @@ void vfs_mount_remove(mount_t *mnt)
     a20_vfs_mount_remove(&g_vfs_mount_tree_ops, &g_vfs_mount_remove_ops, mnt);
 }
 
-/* Snapshot the visible mounts and let the engine pick the longest matching
- * prefix; C keeps the table walk and the lock, the visibility/propagation
- * decision is Rust-owned.  The captured `sel[]` keeps the pointer->object
- * mapping intact after the lock is dropped. */
+/* Match the live mount table while its visibility and path fields are stable. */
 static mount_t *vfs_find_mount_common(const char *path, int include_detached,
                                       int external_root)
 {
+    static const vfs_mount_match_layout_t layout = {
+        .path = offsetof(mount_t, path),
+        .ready = offsetof(mount_t, publish_ready),
+        .teardown = offsetof(mount_t, teardown_running),
+        .detached = offsetof(mount_t, detached),
+    };
     mnt_namespace_t *ns = mntns_current();
-    vfs_mount_match_t cands[MNTNS_MAX_MOUNTS];
-    mount_t *sel[MNTNS_MAX_MOUNTS];
-    int n = 0;
     uint64_t flags = mntns_mount_table_lock();
-    for (int i = 0; i < ns->nmounts && n < MNTNS_MAX_MOUNTS; i++) {
-        mount_t *m = ns->mounts[i];
-        sel[n] = m;
-        cands[n].path = m->path;
-        cands[n].ready = m->publish_ready;
-        cands[n].teardown = m->teardown_running;
-        cands[n].detached = m->detached;
-        n++;
-    }
+    int idx = a20_vfs_find_mount_in_table(path, include_detached, external_root,
+                                          ns->mounts, (size_t)ns->nmounts, &layout);
+    mount_t *mnt = idx >= 0 ? ns->mounts[idx] : NULL;
     mntns_mount_table_unlock(flags);
-    int idx = a20_vfs_find_mount(path, include_detached, external_root, cands,
-                                 (size_t)n);
-    return idx >= 0 ? sel[idx] : NULL;
+    return mnt;
 }
 #ifdef CONFIG_EXTERNAL_ROOT
 #define VFS_EXTERNAL_ROOT_TIE 1
