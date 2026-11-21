@@ -505,6 +505,7 @@ bool     vfs_pread_uses_page_cache(const vfile_t *vf);
 int      vfs_write_file(vfile_t *vf, const char *buf, size_t count);
 int      vfs_pread(int fd, char *buf, size_t count, uint64_t offset);
 int      vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset);
+int      vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count);
 int      vfs_pwrite_file(vfile_t *vf, const char *buf, size_t count, uint64_t offset);
 long     vfs_lseek(int fd, long offset, int whence);
 long     vfs_lseek_vfile(vfile_t *vf, long offset, int whence);

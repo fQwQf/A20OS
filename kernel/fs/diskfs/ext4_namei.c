@@ -954,17 +954,11 @@ static int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out,
                           confirmed_absent);
     if (r < 0) return r;
 
-    ext4_inode_t ci;
-    if (ext4_read_inode(p->sb, child_ino, &ci) < 0) return -EIO;
-
     int type = VFS_FT_REGULAR;
     if (ft == EXT4_FT_DIR) type = VFS_FT_DIR;
     else if (ft == EXT4_FT_SYMLINK) type = VFS_FT_SYMLINK;
     else if (ft == EXT4_FT_FIFO) type = VFS_FT_FIFO;
-    *out = ext4_make_vnode(p->sb, child_ino, ext4_inode_size(&ci), type, dir);
-    if (!*out) return -ENOMEM;
-    /* parent ref_count bumped in make_vnode */
-    return 0;
+    return ext4_make_vnode(p->sb, child_ino, NULL, type, dir, out);
 }
 
 
@@ -1233,10 +1227,10 @@ int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **
 
     vnode_t *created = NULL;
     if (out) {
-        created = ext4_make_vnode(p->sb, new_ino, 0,
-            (ni.i_mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO : VFS_FT_REGULAR, dir);
-        if (!created)
-            return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -ENOMEM);
+        int type = (ni.i_mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO : VFS_FT_REGULAR;
+        int result = ext4_make_vnode(p->sb, new_ino, &ni, type, dir, &created);
+        if (result < 0)
+            return ext4_discard_unpublished(p->sb, new_ino, 0, 0, result);
     }
 
     /* Add dir entry */

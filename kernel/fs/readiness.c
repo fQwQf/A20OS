@@ -238,11 +238,14 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
     bool has_local = false;
     bool fallback = false;
     bool sources_stable = true;
+    bool plain_poll = count <= READINESS_INLINE_SLOTS && !extra_count;
     uint64_t park_deadline = has_deadline ? deadline : 0;
     for (size_t i = 0; i < count; i++) {
         readiness_interest_t *item = &items[i];
         readiness_slot_t *slot = &slots[i];
         item->revents = 0;
+        if (item->state || item->filter)
+            plain_poll = false;
         if (item->fd < 0 && !(item->flags & READINESS_F_GLOBAL_FD))
             continue;
         if (item->flags & READINESS_F_GLOBAL_FD) {
@@ -257,6 +260,21 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
         if (!slot->file)
             continue;
         slot->identity = slot->file->identity;
+    }
+
+    int ready;
+    if (plain_poll) {
+        /* A level-triggered query can report current events without touching
+         * the wait queues. Collect sources and rescan before any sleep. */
+        ready = readiness_scan(items, slots, count, max_ready);
+        if (ready || (has_deadline && timer_get_ticks() >= deadline))
+            goto out;
+    }
+    for (size_t i = 0; i < count; i++) {
+        readiness_interest_t *item = &items[i];
+        readiness_slot_t *slot = &slots[i];
+        if (!slot->file)
+            continue;
         if (!readiness_collect_sources(slot, item))
             sources_stable = false;
         if (!slot->source_count && item->events != 0)
@@ -270,7 +288,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
         park_deadline = readiness_min_deadline(
             park_deadline, extra[i].source.deadline);
 
-    int ready = readiness_scan(items, slots, count, max_ready);
+    ready = readiness_scan(items, slots, count, max_ready);
     bool external_ready = readiness_extra_ready(extra, extra_count);
     bool sources_changed = !sources_stable ||
                            readiness_sources_changed(slots, count);
