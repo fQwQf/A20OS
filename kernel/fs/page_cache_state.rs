@@ -794,12 +794,24 @@ pub unsafe extern "C" fn a20_pagecache_find(
     index: u64,
     account: Option<ScanFn>,
 ) -> *mut PageCachePage {
-    if hash.is_null() {
+    unsafe { a20_pagecache_find_hashed(hash, hash_index(vn, index) as u32, vn, index, account) }
+}
+
+/// Look up a page while the caller holds the lock for this hash chain.
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_find_hashed(
+    hash: *mut *mut PageCachePage,
+    hash_idx: u32,
+    vn: *mut VnodeHead,
+    index: u64,
+    account: Option<ScanFn>,
+) -> *mut PageCachePage {
+    let idx = hash_idx as usize;
+    if hash.is_null() || idx >= PAGE_CACHE_HASH_BUCKETS {
         return core::ptr::null_mut();
     }
     // SAFETY: reads a bucket chain; entries belong to the C pool.
     unsafe {
-        let idx = hash_index(vn, index);
         let mut visited = 0usize;
         let mut p = *hash.add(idx);
         while !p.is_null() {
