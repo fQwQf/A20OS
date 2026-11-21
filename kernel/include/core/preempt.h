@@ -31,6 +31,8 @@ typedef struct __attribute__((aligned(64))) cpu_preempt_state {
 
 void preempt_state_init(unsigned cpu);
 void preempt_disable(void);
+/* The caller already disabled local interrupts. */
+void preempt_disable_irqs_off(void);
 void preempt_enable(void);
 unsigned preempt_count(void);
 /* Only a task outside every lock, and outside hardirq, may be switched out
@@ -49,6 +51,7 @@ int in_hardirq(void);
  */
 static inline void preempt_state_init(unsigned cpu) { (void)cpu; }
 static inline void preempt_disable(void) { }
+static inline void preempt_disable_irqs_off(void) { }
 static inline void preempt_enable(void) { }
 static inline unsigned preempt_count(void) { return 0; }
 static inline int preempt_allowed(void) { return 0; }

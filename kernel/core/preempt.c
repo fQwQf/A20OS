@@ -61,6 +61,11 @@ void preempt_state_init(unsigned cpu)
 
 /* ACQUIRE on the way in so that everything the critical section protects is
  * ordered after the counter bump that made it non-preemptible. */
+void preempt_disable_irqs_off(void)
+{
+    __atomic_fetch_add(&preempt_slot()->preempt, 1, __ATOMIC_ACQUIRE);
+}
+
 void preempt_disable(void)
 {
     /* Pin the task to this CPU while selecting and updating its per-CPU slot.
@@ -69,7 +74,7 @@ void preempt_disable(void)
      * this CPU's counter raised while the task holds a lock elsewhere. */
     uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
     arch_local_irq_disable();
-    __atomic_fetch_add(&preempt_slot()->preempt, 1, __ATOMIC_ACQUIRE);
+    preempt_disable_irqs_off();
     if (irq_flags)
         arch_local_irq_enable();
 }

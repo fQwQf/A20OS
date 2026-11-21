@@ -128,8 +128,7 @@ wait_queue_t *fdtable_current_readiness_queue(void);
 /* Global wake source for readiness watches that retain a VFile directly and
  * must observe its final descriptor-slot close in any task's table. */
 wait_queue_t *fdtable_global_close_readiness_queue(void);
-/* True when @fd currently resolves to the same open file (same vfile and
- * identity) it had when @vf/@identity were recorded. */
+/* True when @fd currently resolves to the pinned @vf and @identity. */
 bool fdtable_current_matches_file(int fd, vfile_t *vf, uint64_t identity);
 /* True if a descriptor slot currently owns this file. The caller pins vf. */
 bool fdtable_file_has_open_slot(vfile_t *vf);

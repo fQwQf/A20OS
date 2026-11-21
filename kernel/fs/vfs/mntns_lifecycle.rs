@@ -12,20 +12,22 @@
 //! * `mntns_shutdown_begin`: whether shutdown may start at all -- it requires
 //!   no shutdown already active, no creation/mutation/fileop in flight, and a
 //!   mount registry the adapter can snapshot -- and the ordering rule that the
-//!   shutdown flag is published only after the pinned snapshot is ready;
+//!   admission closes only after the registry has been validated;
 //! * the abort transition (clear the flag, hand the pinned count back);
 //! * the teardown-pass counter and the selection of the next namespace to tear
 //!   down (the retry loop's policy).
 //!
 //! The adapter keeps the spinlock, the namespace list, the shutdown snapshot
-//! array and the refcounts: it walks the registry and pins the snapshot in the
-//! `scan` callback, and collects per-namespace teardown state for
-//! `a20_mntns_retry_select`.  Everything here runs inside the adapter's lock;
-//! nothing allocates or sleeps.
+//! array and the refcounts. It validates and pins the snapshot under that
+//! lock. File I/O admission uses an atomic count, with its high bit reserved
+//! for shutdown. Only the I/O count and shutdown query run without the lock.
 
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_int, c_void};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+const FILEOPS_CLOSED: u32 = 1 << 31;
 
 pub const MNTNS_EBUSY: c_int = -16;
 pub const MNTNS_ESHUTDOWN: c_int = -108;
@@ -36,16 +38,14 @@ pub const MNTNS_EINVAL: c_int = -22;
 pub struct MntnsLifecycle {
     pub create_inflight: u32,
     pub mutations_inflight: u32,
-    pub fileops_inflight: u32,
-    pub shutdown_active: u32,
+    fileop_state: AtomicU32,
     pub shutdown_count: u32,
     pub shutdown_cap: u32,
     pub teardown_pass: u64,
 }
 
 /// Whether the adapter may snapshot the registry.  Runs under the adapter's
-/// lock: it validates the registry against `cap` and pins each namespace it
-/// reports, so a 0 return means the pinned snapshot is complete.
+/// lock: it validates the registry against `cap` and reports its live count.
 pub type MntnsScanFn =
     unsafe extern "C" fn(ctx: *mut c_void, cap: u32, out_count: *mut u32) -> c_int;
 
@@ -72,8 +72,7 @@ pub unsafe extern "C" fn a20_mntns_lifecycle_init(st: *mut MntnsLifecycle, cap: 
     unsafe {
         (*st).create_inflight = 0;
         (*st).mutations_inflight = 0;
-        (*st).fileops_inflight = 0;
-        (*st).shutdown_active = 0;
+        (*st).fileop_state.store(0, Ordering::Relaxed);
         (*st).shutdown_count = 0;
         (*st).shutdown_cap = cap;
         (*st).teardown_pass = 0;
@@ -91,7 +90,7 @@ pub unsafe extern "C" fn a20_mntns_create_enter(st: *mut MntnsLifecycle) -> c_in
     }
     // SAFETY: st is live by contract.
     unsafe {
-        if (*st).shutdown_active != 0 {
+        if a20_mntns_shutdown_active(st) != 0 {
             return MNTNS_EBUSY;
         }
         (*st).create_inflight += 1;
@@ -124,7 +123,7 @@ pub unsafe extern "C" fn a20_mntns_mutation_enter(st: *mut MntnsLifecycle) -> c_
     }
     // SAFETY: st is live by contract.
     unsafe {
-        if (*st).shutdown_active != 0 {
+        if a20_mntns_shutdown_active(st) != 0 {
             return MNTNS_ESHUTDOWN;
         }
         (*st).mutations_inflight += 1;
@@ -155,13 +154,13 @@ pub unsafe extern "C" fn a20_mntns_fileop_enter(st: *mut MntnsLifecycle) -> c_in
     if st.is_null() {
         return MNTNS_ESHUTDOWN;
     }
-    // SAFETY: st is live by contract.
-    unsafe {
-        if (*st).shutdown_active != 0 {
-            return MNTNS_ESHUTDOWN;
-        }
-        (*st).fileops_inflight += 1;
-        0
+    let gate = unsafe { &(*st).fileop_state };
+    match gate.fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+        if state < FILEOPS_CLOSED - 1 { Some(state + 1) } else { None }
+    }) {
+        Ok(_) => 0,
+        Err(state) if state & FILEOPS_CLOSED != 0 => MNTNS_ESHUTDOWN,
+        Err(_) => MNTNS_EBUSY,
     }
 }
 
@@ -172,13 +171,20 @@ pub unsafe extern "C" fn a20_mntns_fileop_leave(st: *mut MntnsLifecycle) -> u32 
     if st.is_null() {
         return 0;
     }
-    // SAFETY: st is live by contract.
-    unsafe {
-        if (*st).fileops_inflight > 0 {
-            (*st).fileops_inflight -= 1;
-        }
-        (*st).fileops_inflight
+    let gate = unsafe { &(*st).fileop_state };
+    gate.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
+        if state > 0 && state < FILEOPS_CLOSED { Some(state - 1) } else { None }
+    }).map_or(0, |old| old - 1)
+}
+
+/// # Safety
+/// `st` is a live counter block.
+#[no_mangle]
+pub unsafe extern "C" fn a20_mntns_fileop_count(st: *const MntnsLifecycle) -> u32 {
+    if st.is_null() {
+        return 0;
     }
+    unsafe { (*st).fileop_state.load(Ordering::Relaxed) & (FILEOPS_CLOSED - 1) }
 }
 
 /// # Safety
@@ -189,7 +195,7 @@ pub unsafe extern "C" fn a20_mntns_shutdown_active(st: *const MntnsLifecycle) ->
         return 0;
     }
     // SAFETY: st is live by contract.
-    unsafe { ((*st).shutdown_active != 0) as c_int }
+    unsafe { ((*st).fileop_state.load(Ordering::Acquire) & FILEOPS_CLOSED != 0) as c_int }
 }
 
 /// # Safety
@@ -201,15 +207,15 @@ pub unsafe extern "C" fn a20_mntns_shutdown_count(st: *const MntnsLifecycle) -> 
     }
     // SAFETY: st is live by contract.
     unsafe {
-        if (*st).shutdown_active == 0 {
+        if a20_mntns_shutdown_active(st) == 0 {
             return 0;
         }
         (*st).shutdown_count as c_int
     }
 }
 
-/// Admit shutdown: refuse while anything is in flight, then let the adapter
-/// pin its snapshot and only afterwards publish the shutdown flag.
+/// Validate the snapshot before atomically closing admission against new I/O.
+/// The adapter pins the validated registry while still holding its lock.
 ///
 /// # Safety
 /// `st` is a live counter block and `scan` is the adapter's snapshot callback,
@@ -225,10 +231,10 @@ pub unsafe extern "C" fn a20_mntns_shutdown_begin(
     }
     // SAFETY: st is live by contract.
     unsafe {
-        if (*st).shutdown_active != 0
+        let gate = &(*st).fileop_state;
+        if gate.load(Ordering::Relaxed) != 0
             || (*st).create_inflight != 0
             || (*st).mutations_inflight != 0
-            || (*st).fileops_inflight != 0
         {
             return MNTNS_EBUSY;
         }
@@ -241,9 +247,11 @@ pub unsafe extern "C" fn a20_mntns_shutdown_begin(
         if r < 0 {
             return r;
         }
+        if gate.compare_exchange(0, FILEOPS_CLOSED, Ordering::AcqRel,
+                                 Ordering::Relaxed).is_err() {
+            return MNTNS_EBUSY;
+        }
         (*st).shutdown_count = count;
-        // Published only after the complete pinned snapshot is ready.
-        (*st).shutdown_active = 1;
         0
     }
 }
@@ -261,12 +269,12 @@ pub unsafe extern "C" fn a20_mntns_shutdown_abort_plan(st: *mut MntnsLifecycle) 
     }
     // SAFETY: st is live by contract.
     unsafe {
-        if (*st).shutdown_active == 0 {
+        if a20_mntns_shutdown_active(st) == 0 {
             return MNTNS_EINVAL;
         }
         let n = (*st).shutdown_count;
         (*st).shutdown_count = 0;
-        (*st).shutdown_active = 0;
+        (*st).fileop_state.store(0, Ordering::Release);
         n as c_int
     }
 }
@@ -330,8 +338,7 @@ mod tests {
         let mut st = MntnsLifecycle {
             create_inflight: 0,
             mutations_inflight: 0,
-            fileops_inflight: 0,
-            shutdown_active: 0,
+            fileop_state: AtomicU32::new(0),
             shutdown_count: 0,
             shutdown_cap: 256,
             teardown_pass: 0,
@@ -407,6 +414,30 @@ mod tests {
             assert_eq!(a20_mntns_shutdown_active(&st), 0);
         }
         SCAN_COUNT.with(|c| c.set(2));
+    }
+
+    #[test]
+    fn io_admitted_during_scan_prevents_shutdown() {
+        unsafe extern "C" fn scan_with_io(ctx: *mut c_void, _: u32, count: *mut u32) -> c_int {
+            let st = ctx.cast::<MntnsLifecycle>();
+            unsafe {
+                assert_eq!(a20_mntns_fileop_enter(st), 0);
+                *count = 1;
+            }
+            0
+        }
+        let mut st = fresh();
+        let state = &mut st as *mut MntnsLifecycle;
+        unsafe {
+            assert_eq!(a20_mntns_shutdown_begin(state, state.cast(), Some(scan_with_io)),
+                       MNTNS_EBUSY);
+            assert_eq!(a20_mntns_shutdown_active(state), 0);
+            assert_eq!(a20_mntns_fileop_count(state), 1);
+            assert_eq!(a20_mntns_shutdown_count(state), 0);
+            assert_eq!(a20_mntns_fileop_leave(state), 0);
+            assert_eq!(a20_mntns_shutdown_begin(state, core::ptr::null_mut(), Some(scan_stub)), 0);
+            assert_eq!(a20_mntns_fileop_enter(state), MNTNS_ESHUTDOWN);
+        }
     }
 
     #[test]

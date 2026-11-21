@@ -641,6 +641,7 @@ const struct drv_export drv_export_table[] = {
     /* lock / scheduler primitives used by inline spinlock helpers
      * (arch_irqs_enabled & friends are static inline and compile into
      * the module itself; only the extern calls below are exported) */
+    { "spin_lock_contended", (void *)spin_lock_contended },
     { "proc_current",        (void *)proc_current },
     { "proc_task_pid",       (void *)proc_task_pid },
     { "printf",              (void *)printf },
@@ -653,10 +654,7 @@ const struct drv_export drv_export_table[] = {
     { "snprintf",            (void *)snprintf },
     { "vsnprintf",           (void *)vsnprintf },
     { "panic",               (void *)panic },
-    /* kallsyms debug name lookup (spinlock self-acquire diagnostics).
-     * kallsyms_print is referenced by the inline spin_lock_at stall reporter
-     * (core/lock.h), so any .a20drv module that includes lock.h needs it
-     * exported or the loader rejects the module with an unresolved symbol. */
+    /* Keep kallsyms available to modules built with the inline stall reporter. */
     { "kallsyms_lookup",     (void *)kallsyms_lookup },
     { "kallsyms_print",      (void *)kallsyms_print },
     /* hwapi passthroughs used by module class drivers */
