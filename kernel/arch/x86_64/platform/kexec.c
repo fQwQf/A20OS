@@ -51,6 +51,7 @@ void x86_64_kexec_ipi(void)
 {
     if (!__atomic_load_n(&g_stop_pending, __ATOMIC_ACQUIRE))
         return;
+    x86_64_timer_quiesce();
     unsigned cpu = arch_current_cpu_id();
     if (cpu < 32)
         __atomic_fetch_or(&g_stopped_mask, 1U << cpu, __ATOMIC_RELEASE);
@@ -276,6 +277,7 @@ void machine_kexec(const a20_elf_kexec_ledger_t *image)
 {
     (void)image;
     arch_local_irq_disable();
+    x86_64_timer_quiesce();
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     x86_64_kexec_enter(g_kexec_page_pa, g_kexec_control_pa, g_kexec_pml4_pa);
     __builtin_unreachable();

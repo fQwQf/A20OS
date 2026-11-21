@@ -134,6 +134,7 @@ int x86_64_smp_msix_vector_setup(unsigned cpu, uint32_t vector, int masked);
  * acknowledges the request generation. */
 void x86_64_ipi_msix_vector_handler(void);
 void x86_64_smp_secondary_init(void);
+void x86_64_timer_quiesce(void);
 
 /* Exception / pseudo-cause codes
  * x86_64 does not have a unified cause register like RISC-V.

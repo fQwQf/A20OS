@@ -3188,3 +3188,28 @@ void proc_yield(void) {
     }
     sched();
 }
+
+void proc_yield_user(void)
+{
+    task_t *cur = proc_current();
+    if (!cur || cur == proc_idle_task()) {
+        proc_yield();
+        return;
+    }
+
+    /* A lone fair task has nobody to yield to. Keep the normal scheduling
+     * path for policy accounting, runnable peers and pending kernel work.
+     * A concurrent enqueue can still request rescheduling after this check. */
+    uint64_t flags = spin_lock_irqsave(&cur->park_lock);
+    unsigned cpu = cpu_current_id();
+    bool keep = cur->sched_policy == SCHED_NORMAL && cur->state == PROC_RUNNING &&
+                cur->on_cpu && cur->owner_cpu == cpu && !cur->on_rq &&
+                !cur->affinity_migrate_pending && !cur->suspend_pending &&
+                !cur->cg_throttled &&
+                !__atomic_load_n(&sched_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&sched_zombies_pending, __ATOMIC_ACQUIRE) &&
+                proc_runq_load_sum() == 0 && !kernel_progress_work_pending();
+    spin_unlock_irqrestore(&cur->park_lock, flags);
+    if (!keep)
+        proc_yield();
+}

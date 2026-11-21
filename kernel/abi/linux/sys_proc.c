@@ -1083,7 +1083,7 @@ int64_t sys_waitid(int type, int id, void *info, int options, void *rusage) {
 }
 
 int64_t sys_sched_yield(void) {
-    proc_yield();
+    proc_yield_user();
     return 0;
 }
 
