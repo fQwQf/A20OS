@@ -258,8 +258,7 @@ static inline void spin_unlock(spinlock_t *lock) {
 }
 
 static inline uint64_t spin_lock_irqsave(spinlock_t *lock) {
-    uint64_t flags = arch_irqs_enabled() ? 1 : 0;
-    arch_local_irq_disable();
+    uint64_t flags = arch_local_irq_save();
     spin_lock_at(lock, (uintptr_t)__builtin_return_address(0), true);
     return flags;
 }
@@ -270,8 +269,7 @@ static inline uint64_t spin_lock_irqsave(spinlock_t *lock) {
  * spin_unlock_irqrestore(); on failure interrupts are restored and 0 returned.
  */
 static inline int spin_trylock_irqsave(spinlock_t *lock, uint64_t *flags) {
-    uint64_t f = arch_irqs_enabled() ? 1 : 0;
-    arch_local_irq_disable();
+    uint64_t f = arch_local_irq_save();
     if (__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE)) {
         if (f)
             arch_local_irq_enable();

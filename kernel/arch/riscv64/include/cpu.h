@@ -38,6 +38,15 @@ static inline int arch_irqs_enabled(void) {
     return !!(s & (1UL << 1));
 }
 
+#define ARCH_HAS_LOCAL_IRQ_SAVE 1
+static inline uint64_t arch_local_irq_save(void)
+{
+    uint64_t status;
+    /* Read SIE and clear it in a single instruction. */
+    __asm__ __volatile__("csrrci %0, sstatus, 2" : "=r"(status) :: "memory");
+    return (status >> 1) & 1;
+}
+
 void riscv64_remote_tlb_flush(uint64_t addr, uint64_t size);
 extern uint64_t riscv64_asid_mask;
 

@@ -7,6 +7,16 @@
 #define CONFIG_NR_CPUS 1
 #endif
 
+/* Return whether local interrupts were enabled, then leave them disabled. */
+#ifndef ARCH_HAS_LOCAL_IRQ_SAVE
+static inline uint64_t arch_local_irq_save(void)
+{
+    uint64_t flags = arch_irqs_enabled() ? 1 : 0;
+    arch_local_irq_disable();
+    return flags;
+}
+#endif
+
 /*
  * Shared CPU-local helpers.
  *

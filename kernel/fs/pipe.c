@@ -28,8 +28,6 @@ typedef struct pipe_buf {
     unsigned        readers, writers;
     uint64_t        reader_generation, writer_generation;
     wait_queue_t    open_waiters;
-    int             read_fd;        /* global fd of the read endpoint */
-    int             write_fd;       /* global fd of the write endpoint */
     /* Protected by lock. Poll-source flags are sticky: once a readiness
      * subscriber has seen a queue we keep publishing every notification.
      * Direct blocking waiters are counted across link/commit/unlink. */
@@ -47,18 +45,13 @@ static vfile_ops_t g_fifo_path_ops;
 
 static void pipe_wake_readers(pipe_buf_t *pb, int queued)
 {
+    /* Native handles and Linux descriptors use the same readiness source. */
     if (queued) wait_queue_wake_all(&pb->read_waiters, 0, PROC_WAKE_EVENT);
-    if (pb->read_fd >= 0)
-        a20_event_notify((void *)(uintptr_t)pb->read_fd,
-                         A20_OBJ_PIPE_ENDPOINT, A20_EVENT_READABLE, 0, 0);
 }
 
 static void pipe_wake_writers(pipe_buf_t *pb, int queued)
 {
     if (queued) wait_queue_wake_all(&pb->write_waiters, 0, PROC_WAKE_EVENT);
-    if (pb->write_fd >= 0)
-        a20_event_notify((void *)(uintptr_t)pb->write_fd,
-                         A20_OBJ_PIPE_ENDPOINT, A20_EVENT_WRITABLE, 0, 0);
 }
 
 static int pipe_wait_interruptible_locked(pipe_buf_t *pb, wait_queue_t *wq,
@@ -472,7 +465,6 @@ int pipe_create_vfiles(vfile_t **read_end, vfile_t **write_end, int flags)
     pipe_buf_t *pb = (pipe_buf_t *)kmalloc(sizeof(pipe_buf_t));
     if (!pb) return -ENOMEM;
     memset(pb, 0, sizeof(*pb));
-    pb->read_fd = pb->write_fd = -1;
     spin_init(&pb->lock);
     wait_queue_init(&pb->read_waiters);
     wait_queue_init(&pb->write_waiters);
@@ -519,7 +511,6 @@ int pipe_create(int pipefd[2])
     int error = pipe_create_vfiles(&rd, &wr, 0);
     if (error < 0)
         return error;
-    pipe_buf_t *pb = rd->priv;
     int fdrd = fdtable_install_current_vfile(rd, 0);
     int fdwr = fdtable_install_current_vfile(wr, 0);
     if (fdrd < 0 || fdwr < 0) {
@@ -531,8 +522,6 @@ int pipe_create(int pipefd[2])
     }
     pipefd[0] = fdrd;
     pipefd[1] = fdwr;
-    pb->read_fd = fdrd;
-    pb->write_fd = fdwr;
     return 0;
 }
 
@@ -576,7 +565,6 @@ vfile_t *fifo_open_vnode(vnode_t *vn, int flags)
         wait_queue_init(&pb->write_waiters);
         wait_queue_init(&pb->open_waiters);
         pb->capacity = pb->logical_size = PIPE_DEFAULT_SIZE;
-        pb->read_fd = pb->write_fd = -1;
         pb->reader_closed = pb->writer_closed = 1;
         pb->fifo_inode = vn;
         vnode_get(vn);
