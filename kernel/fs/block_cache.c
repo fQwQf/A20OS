@@ -801,7 +801,7 @@ static pcache_entry_t *pcache_get(bcache_t *bc, uint64_t page_no,
         hit = hit->hnext;
     if (hit) {
         cache_ref_get(&hit->ref);
-        hit->accessed = 1;
+        __atomic_store_n(&hit->accessed, 1, __ATOMIC_RELAXED);
         pcache_bucket_unlock_irqrestore(bc, page_no, bf);
         return hit;
     }
@@ -878,9 +878,26 @@ int bcache_read_bytes_batch(bcache_t *bc, uint64_t byte_off, void *buf,
 
 #define READAHEAD_PAGES 1
 
+static bool pcache_copy_hit(bcache_t *bc, uint64_t page_no, size_t offset,
+                            void *dst, size_t len)
+{
+    /* Cache membership and payload writes both serialize on this lock.
+     * A bounded copy can use the entry without taking a separate pin. */
+    uint64_t flags = spin_lock_irqsave(&bc->lock);
+    pcache_entry_t *e = pcache_find_locked(bc, page_no);
+    if (e) {
+        __atomic_store_n(&e->accessed, 1, __ATOMIC_RELAXED);
+        memcpy(dst, e->data + offset, len);
+    }
+    spin_unlock_irqrestore(&bc->lock, flags);
+    return e != NULL;
+}
+
 int bcache_read_bytes(bcache_t *bc, uint64_t byte_off, void *buf, size_t len) {
     if (len == 0)
         return 0;
+    if (!bc)
+        return -1;
     char *dst = (char *)buf;
     uint64_t first_page = byte_off / PCACHE_PAGE_SIZE;
     uint64_t last_page = (byte_off + len - 1) / PCACHE_PAGE_SIZE;
@@ -891,12 +908,14 @@ int bcache_read_bytes(bcache_t *bc, uint64_t byte_off, void *buf, size_t len) {
         size_t off = byte_off % PCACHE_PAGE_SIZE;
         size_t chunk = PCACHE_PAGE_SIZE - off;
         if (chunk > len) chunk = len;
-        pcache_entry_t *e = pcache_get(bc, page_no, NULL);
-        if (!e) return -1;
-        uint64_t flags = spin_lock_irqsave(&bc->lock);
-        memcpy(dst, e->data + off, chunk);
-        spin_unlock_irqrestore(&bc->lock, flags);
-        pcache_release(e);
+        if (!pcache_copy_hit(bc, page_no, off, dst, chunk)) {
+            pcache_entry_t *e = pcache_get(bc, page_no, NULL);
+            if (!e) return -1;
+            uint64_t flags = spin_lock_irqsave(&bc->lock);
+            memcpy(dst, e->data + off, chunk);
+            spin_unlock_irqrestore(&bc->lock, flags);
+            pcache_release(e);
+        }
         dst += chunk; byte_off += chunk; len -= chunk;
     }
     if (sequential && READAHEAD_PAGES > 0) {
@@ -974,7 +993,7 @@ void bcache_invalidate_page(bcache_t *bc, uint64_t page_no)
         pcache_hash_remove_locked(bc, e);
         e->valid = 0;
         e->held = 0;
-        e->accessed = 0;
+        __atomic_store_n(&e->accessed, 0, __ATOMIC_RELAXED);
         bcache_set_page_dirty_locked(bc, e, 0);
         /* The entry stays on the LRU and keeps e->ref.  Off the hash and
          * valid == 0, so pcache_find_locked() can never hand it out again,

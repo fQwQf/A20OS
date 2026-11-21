@@ -26,7 +26,6 @@ extern int a20_dcache_alloc_free(void *entries, size_t n, int *free_list, int *f
 extern void a20_dcache_free_push(void *entries, int *free_list, int *free_count, int slot);
 extern int a20_dcache_match(void *entries, int *hash, uint32_t h, uintptr_t mnt, uint64_t ino,
                             const char *name);
-extern void a20_dcache_mark_accessed(void *entries, int slot);
 extern int a20_dcache_evict_decide(int used, int accessed);
 extern unsigned a20_dcache_drop_chain(void *entries, int *hash, uint32_t h, uintptr_t *retire,
                                       unsigned *retire_count, size_t retire_cap);
@@ -190,12 +189,12 @@ vnode_t *vfs_dcache_lookup(vnode_t *dir, const char *name)
                                 dir->ino, name);
     if (slot >= 0) {
         vfs_dcache_entry_t *e = &g_dcache[slot];
-        if (vnode_get_unless_zero(e->vn)) {
-            a20_dcache_mark_accessed(g_dcache, slot);
-            vnode_t *vn = e->vn;
-            dcache_bucket_unlock_irqrestore(h, bf);
-            return vn;
-        }
+        vnode_t *vn = e->vn;
+        /* A linked entry owns a reference until unlink under this lock. */
+        vnode_get(vn);
+        e->accessed = 1;
+        dcache_bucket_unlock_irqrestore(h, bf);
+        return vn;
     }
     dcache_bucket_unlock_irqrestore(h, bf);
     return NULL;
