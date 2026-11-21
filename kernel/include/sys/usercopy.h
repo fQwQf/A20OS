@@ -17,6 +17,9 @@ long copy_from_user(void *dst, const void *src, size_t n);
 /* Non-tearing acquire snapshot for one aligned futex-sized word. */
 int user_read_u32_atomic(const uint32_t *src, uint32_t *out);
 long copy_to_user(void *dst, const void *src, size_t n);
+/* Copy fields in two record arrays, leaving every other user byte intact. */
+int copy_to_user_fields(void *dst, size_t dst_stride, const void *src,
+                        size_t src_stride, size_t width, size_t count);
 int  user_prepare_write(struct task_t *t, uint64_t va);
 long user_strncpy(char *dst, const char *src, size_t max);
 long user_strnlen(const char *src, size_t max);

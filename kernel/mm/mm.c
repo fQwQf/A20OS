@@ -1362,6 +1362,10 @@ extern long a20_usercopy_copy_from_rust(task_t *t, mm_struct_t *mm,
                                         void *dst, const void *src, size_t n);
 extern long a20_usercopy_copy_to_rust(task_t *t, mm_struct_t *mm,
                                       void *dst, const void *src, size_t n);
+extern int a20_usercopy_copy_fields_rust(task_t *t, mm_struct_t *mm,
+                                        void *dst, size_t dst_stride,
+                                        const void *src, size_t src_stride,
+                                        size_t width, size_t count);
 extern int a20_usercopy_read_u32_atomic_rust(task_t *t, mm_struct_t *mm,
                                              uintptr_t src, uint32_t *out);
 extern long a20_user_strncpy_rust(task_t *t, mm_struct_t *mm, char *dst,
@@ -1413,6 +1417,29 @@ long copy_to_user(void *dst, const void *src, size_t n) {
     mm_struct_t *mm = usercopy_pin_mm(t);
     if (!mm) return -EFAULT;
     long result = a20_usercopy_copy_to_rust(t, mm, dst, src, n);
+    mm_destroy(mm);
+    return result;
+}
+
+int copy_to_user_fields(void *dst, size_t dst_stride, const void *src,
+                        size_t src_stride, size_t width, size_t count)
+{
+    if (!count)
+        return 0;
+    size_t length;
+    if (!width || dst_stride < width || src_stride < width ||
+        (count - 1) > (SIZE_MAX - width) / src_stride ||
+        __builtin_mul_overflow(count - 1, dst_stride, &length) ||
+        __builtin_add_overflow(length, width, &length))
+        return -EINVAL;
+    task_t *t = proc_current();
+    if (!t || !t->mm || !user_range_ok((uint64_t)(uintptr_t)dst, length))
+        return -EFAULT;
+    mm_struct_t *mm = usercopy_pin_mm(t);
+    if (!mm)
+        return -EFAULT;
+    int result = a20_usercopy_copy_fields_rust(t, mm, dst, dst_stride,
+                                               src, src_stride, width, count);
     mm_destroy(mm);
     return result;
 }

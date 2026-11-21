@@ -39,6 +39,7 @@ _Static_assert(__builtin_offsetof(virtq_desc_t, addr) ==
 #define VIRTIO_BLK_MAX_REQ_SLOTS (VIRTIO_QUEUE_MAX_SIZE / 3)
 #define VIRTIO_BLK_WAIT_TIMEOUT_TICKS (clock_ticks_per_sec() * 30)
 #define VIRTIO_BLK_MAX_RETRIES        3
+#define VIRTIO_BLK_F_FLUSH_BIT        (1U << 9)
 #define VIRTIO_BLK_RESET_SPINS        1000000U
 #define VIRTIO_BLK_POLL_BACKOFF_MIN_SPINS 4U
 #define VIRTIO_BLK_POLL_BACKOFF_MAX_SPINS 128U
@@ -111,7 +112,9 @@ typedef struct {
     int                slot;
     int                in_flight;
     uint64_t           write_epoch;
-    bool               flushed;
+    bool               flush_supported;
+    bool               writeback_pending;
+    bool               writeback_lost;
     int                irq_registered;
     /* One bit per logical CPU: set the first time a message-signalled
      * completion is handled there.  Keyed by CPU rather than by a single
@@ -322,9 +325,12 @@ static int virtio_blk_device_init_locked(virtio_blk_inst_t *inst) {
     mb();
 
     vt->write32(vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
-    vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
+    uint32_t features_lo = vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
+    /* Negotiate the barrier this driver implements. Without this bit, a
+     * device offering FLUSH can make each ordinary write synchronous. */
+    uint32_t driver_lo = features_lo & VIRTIO_BLK_F_FLUSH_BIT;
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
-    vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, 0);
+    vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, driver_lo);
 
     vt->write32(vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
     uint32_t features_hi = vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
@@ -342,8 +348,8 @@ static int virtio_blk_device_init_locked(virtio_blk_inst_t *inst) {
         mb();
         uint32_t s = vt->read32(vt, VIRTIO_MMIO_STATUS);
         if (!(s & VIRTIO_STATUS_FEATURES_OK)) {
-            printf("[VIRTIO%d] Device rejected features (hi=0x%x)\n",
-                   idx, driver_hi);
+            printf("[VIRTIO%d] Device rejected features (lo=0x%x hi=0x%x)\n",
+                   idx, driver_lo, driver_hi);
             return -1;
         }
     }
@@ -433,6 +439,7 @@ static int virtio_blk_device_init_locked(virtio_blk_inst_t *inst) {
 
     inst->blk.desc_idx  = 0;
     inst->blk.last_used = 0;
+    inst->flush_supported = driver_lo != 0;
     inst->blk.valid     = 1;
     return 0;
 }
@@ -454,9 +461,10 @@ static int virtio_blk_init_instance(virtio_blk_inst_t *inst, device_t *dev) {
      * managed failure cleanup confirms reset before releasing them. */
     if (ret != 0) return ret;
 
-    printf("[VIRTIO%d] Block device ready: capacity=%lu sectors (%lu MB)\n",
+    printf("[VIRTIO%d] Block device ready: capacity=%lu sectors (%lu MB), flush=%s\n",
            idx, (unsigned long)inst->blk.capacity,
-           (unsigned long)(inst->blk.capacity / 2048));
+           (unsigned long)(inst->blk.capacity / 2048),
+           inst->flush_supported ? "negotiated" : "unavailable");
 
     inst->blk_dev.capacity    = inst->blk.capacity;
     inst->blk_dev.sector_size = VIRTIO_BLK_SECTOR_SIZE;
@@ -689,13 +697,8 @@ static void virtio_blk_drop_in_flight_locked(virtio_blk_inst_t *inst,
     req->in_flight_counted = 0;
 }
 
-/*
- * Recover a wedged queue without permanently fencing off the block device.
- * All in-flight requests are failed (-1) so their waiters return and retry
- * through the virtio_blk_rw() retry loop; the device is then reset and
- * re-initialised on the existing DMA buffers and becomes valid again.  Only
- * a failed re-initialisation leaves inst->blk.valid cleared.
- */
+/* Fail the in-flight requests and recover the transport on its existing DMA
+ * buffers. Unflushed writes cannot be certified after a reset. */
 static void virtio_blk_fail_queue_locked(virtio_blk_inst_t *inst,
                                          proc_wake_q_t *wake_q) {
     if (!inst->blk.valid)
@@ -704,7 +707,8 @@ static void virtio_blk_fail_queue_locked(virtio_blk_inst_t *inst,
     /* The reset also invalidates the snapshot of a flush caller that has
      * returned from the queue but has yet to publish its successful result. */
     inst->write_epoch++;
-    inst->flushed = false;
+    if (inst->writeback_pending)
+        inst->writeback_lost = true;
 
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
     uint16_t slots[VIRTIO_BLK_MAX_REQ_SLOTS];
@@ -870,11 +874,19 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
 
     paddr_t pa = flush ? 0 : va_to_pa(buf);
     int direct_dma = !flush && virtio_blk_direct_range(pa, bytes);
+    int error = 0;
     if (!flush && !direct_dma && bytes > VIRTIO_BLK_BOUNCE_BYTES) {
+        error = -EINVAL;
+    } else if ((write || flush) && inst->writeback_lost) {
+        error = -EIO;
+    } else if (flush && !inst->flush_supported) {
+        error = -EOPNOTSUPP;
+    }
+    if (error) {
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
         (void)a20_virtio_blk_queue_cancel(&inst->queue_state, req->queue_slot);
 #endif
-        return -EINVAL;
+        return error;
     }
 
     req->done = 0;
@@ -885,7 +897,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     req->bytes = bytes;
     if (write && !flush) {
         inst->write_epoch++;
-        inst->flushed = false;
+        inst->writeback_pending = true;
     }
     inst->in_flight++;
     req->in_flight_counted = 1;
@@ -1435,7 +1447,8 @@ int virtio_blk_flush(int idx) {
         uint64_t flags = spin_lock_irqsave(&inst->lock);
         uint64_t epoch = inst->write_epoch;
         bool idle = inst->in_flight == 0;
-        bool clean = idle && inst->flushed && inst->blk.valid && !inst->closing;
+        bool clean = idle && !inst->writeback_pending && !inst->writeback_lost &&
+                     inst->blk.valid && !inst->closing;
         spin_unlock_irqrestore(&inst->lock, flags);
 
         if (!clean)
@@ -1445,7 +1458,7 @@ int virtio_blk_flush(int idx) {
              * completed and no new write or reset raced with it. */
             flags = spin_lock_irqsave(&inst->lock);
             if (inst->write_epoch == epoch)
-                inst->flushed = true;
+                inst->writeback_pending = false;
             spin_unlock_irqrestore(&inst->lock, flags);
         }
         virtio_blk_call_end(inst);
