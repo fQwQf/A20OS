@@ -342,10 +342,12 @@ static void segtab_maybe_free_locked(pt_meta_t *m);
  * names have to be packed into idx[]), while the array bounds how many distinct
  * segments the whole node page may refer to.  Only the second was binding. */
 struct mm_segarr {
-    volatile int refcount;
-    uint8_t      n;                    /* slots in use, 0..MM_SEGTAB_MAX */
+    uint8_t      n;                    /* highest occupied one-based slot */
+    uint16_t     users[MM_SEGTAB_MAX]; /* entries naming each slot */
     mm_seg_t    *seg[MM_SEGTAB_MAX];
 };
+
+_Static_assert(MM_PT_META_ENTRIES <= UINT16_MAX, "segtab slot usage fits uint16_t");
 
 static struct mm_segarr *segarr_alloc(void)
 {
@@ -354,22 +356,15 @@ static struct mm_segarr *segarr_alloc(void)
         return NULL;
     struct mm_segarr *a = (struct mm_segarr *)pfn_to_virt(pfn);
     memset(a, 0, sizeof(*a));
-    a->refcount = 1;
     return a;
 }
 
-/* Drop one reference, releasing the segments and the page with the last.  Every
- * segment in the array is put exactly once here, which is why `n` counts
- * distinct segments rather than annotations: a page naming one segment on 400
- * entries holds one reference to it, not 400. */
-static void segarr_put(struct mm_segarr *a)
+/* A node owns one reference per distinct named segment. */
+static void segarr_free(struct mm_segarr *a)
 {
-    if (!a)
-        return;
-    if (--a->refcount > 0)
-        return;
     for (uint8_t i = 0; i < a->n; i++)
-        mm_seg_put(a->seg[i]);
+        if (a->seg[i])
+            mm_seg_put(a->seg[i]);
     pfa_free(virt_to_pfn(a), 0);
 }
 
@@ -509,42 +504,6 @@ int mm_pt_share_begin(pte_t *table, struct mm_struct *owner,
 }
 
 
-/* Copy the hardware page, the status/safe sidecars and the backing-object
- * annotations of one leaf table into another already-allocated,
- * node-initialized table.  Callers decide which side takes (or keeps) the
- * leaf references; the annotation block is duplicated because each table
- * owns its block, while the segment array underneath is shared with one
- * more reference.  An annotation allocation failure leaves the copy without
- * a segtab: file faults on the copy fall back to VMA dispatch, which is
- * slower but correct. */
-void mm_pt_copy_table(pte_t *src, pte_t *dst)
-{
-    pt_meta_t *sm = mm_pt_meta(src);
-    pt_meta_t *dm = mm_pt_meta(dst);
-    if (!sm || !dm)
-        return;
-    dm->fork_file_clean = 0;
-    memcpy(dst, src, PAGE_SIZE);
-    memcpy(dm->cls, sm->cls, sizeof(dm->cls));
-    memcpy(dm->safe, sm->safe, sizeof(dm->safe));
-    dm->nr_present = sm->nr_present;
-    if (dm->cache_owner)
-        memset(dm->cache_owner, 0,
-               MM_PT_META_ENTRIES * sizeof(*dm->cache_owner));
-    if (sm->segtab) {
-        mm_segtab_t *st = kcalloc(1, sizeof(*st) +
-                                  (size_t)MM_PT_META_ENTRIES * MM_SEGTAB_NAMES);
-        if (st) {
-            st->idx = (uint8_t *)(st + 1);
-            memcpy(st->idx, sm->segtab->idx,
-                   (size_t)MM_PT_META_ENTRIES * MM_SEGTAB_NAMES);
-            st->arr = sm->segtab->arr;
-            __atomic_add_fetch(&st->arr->refcount, 1, __ATOMIC_ACQ_REL);
-            dm->segtab = st;
-        }
-    }
-}
-
 /* Detach a settled share.  The reference settlement (who takes or keeps
  * which leaf references) is the caller's, because classifying a leaf --
  * page-cache pin versus plain frame reference -- needs the mm's mapping
@@ -683,11 +642,7 @@ static mm_segtab_t *segtab_attach_locked(pt_meta_t *m)
     return st;
 }
 
-/* Release a page-table page's segment table.  The segments themselves belong to
- * the shared array, which other node pages may still be naming, so this drops
- * the array's reference and lets the refcount decide.
- *
- * Caller must hold the page's node lock, or have established that no cursor
+/* Caller must hold the page's node lock, or have established that no cursor
  * can reach the page (mm_pt_node_fini, which runs on the detached frame). */
 static void segtab_detach_locked(pt_meta_t *m)
 {
@@ -695,14 +650,55 @@ static void segtab_detach_locked(pt_meta_t *m)
     if (!st)
         return;
     m->segtab = NULL;
-    segarr_put(st->arr);
+    segarr_free(st->arr);
     /* idx is not a separate allocation -- it is the tail of this block, so
      * freeing the segtab frees both and there is no second pointer to get
      * wrong. */
     kfree(st);
 }
 
-/* Find or add `s` in the node page's shared array, returning its 1-based slot,
+/* Preserve slot identities on copy. Each index has its own usage counts and
+ * owns its own segment references, so a later unmap can change either copy. */
+static int segtab_copy(pt_meta_t *dst, const pt_meta_t *src)
+{
+    if (!src->segtab)
+        return 0;
+    mm_segtab_t *copy = segtab_attach_locked(dst);
+    if (!copy)
+        return -ENOMEM;
+    const struct mm_segarr *old = src->segtab->arr;
+    for (uint8_t i = 0; i < old->n; i++) {
+        if (old->seg[i])
+            copy->arr->seg[i] = mm_seg_get(old->seg[i]);
+        copy->arr->users[i] = old->users[i];
+    }
+    copy->arr->n = old->n;
+    memcpy(copy->idx, src->segtab->idx,
+           (size_t)MM_PT_META_ENTRIES * MM_SEGTAB_NAMES);
+    return 0;
+}
+
+/* Copy the table and its sidecars. If annotation allocation fails, faults
+ * in the copy can use their VMA. The caller manages the leaf references. */
+void mm_pt_copy_table(pte_t *src, pte_t *dst)
+{
+    pt_meta_t *sm = mm_pt_meta(src);
+    pt_meta_t *dm = mm_pt_meta(dst);
+    if (!sm || !dm)
+        return;
+    dm->fork_file_clean = 0;
+    memcpy(dst, src, PAGE_SIZE);
+    memcpy(dm->cls, sm->cls, sizeof(dm->cls));
+    memcpy(dm->safe, sm->safe, sizeof(dm->safe));
+    dm->nr_present = sm->nr_present;
+    if (dm->cache_owner)
+        memset(dm->cache_owner, 0,
+               MM_PT_META_ENTRIES * sizeof(*dm->cache_owner));
+    segtab_detach_locked(dm);
+    (void)segtab_copy(dm, sm);
+}
+
+/* Find or add `s` in the node page's array, returning its 1-based slot,
  * or 0 if that array is full.  A hard cap: silently overwriting a slot would
  * make one mapping's pages inherit another mapping's vnode. */
 static uint8_t segtab_slot(mm_segtab_t *st, mm_seg_t *s)
@@ -710,13 +706,20 @@ static uint8_t segtab_slot(mm_segtab_t *st, mm_seg_t *s)
     struct mm_segarr *a = st->arr;
     if (!a)
         return 0;
-    for (uint8_t i = 0; i < a->n; i++)
+    int free_index = -1;
+    for (uint8_t i = 0; i < a->n; i++) {
         if (a->seg[i] == s)
             return (uint8_t)(i + 1);
-    if (a->n >= MM_SEGTAB_MAX)
-        return 0;
-    a->seg[a->n] = mm_seg_get(s);
-    return (uint8_t)(++a->n);
+        if (!a->seg[i] && free_index < 0)
+            free_index = i;
+    }
+    if (free_index < 0) {
+        if (a->n == MM_SEGTAB_MAX)
+            return 0;
+        free_index = a->n++;
+    }
+    a->seg[free_index] = mm_seg_get(s);
+    return (uint8_t)(free_index + 1);
 }
 
 /* ---- Entry index packing ------------------------------------------------
@@ -728,7 +731,7 @@ static uint8_t segtab_slot(mm_segtab_t *st, mm_seg_t *s)
  * The slot width and the number of slots are now different limits, which is
  * the whole point of the split.  A slot number addresses the node page's shared
  * array (up to MM_SEGTAB_MAX of them), while the per-entry index has to fit
- * every name that entry carries in a fixed four bytes.
+ * every name that entry carries in MM_SEGTAB_NAMES bytes.
  *
  * It was ONE byte of FOUR-BIT slots, which is two nibbles -- and the packer
  * cast its result back to the parameter type, so segments three and four could
@@ -778,6 +781,7 @@ static int segtab_entry_name(mm_segtab_t *st, int i, uint8_t slot)
             return 1;
         if (!v) {
             segtab_slot_set(st, i, k, slot);
+            st->arr->users[slot - 1]++;
             return 1;
         }
     }
@@ -1069,36 +1073,8 @@ int mm_pt_meta_clone(pte_t *dst_table, pte_t *src_table, int level)
         memset(dst->cache_owner, 0,
                MM_PT_META_ENTRIES * sizeof(*dst->cache_owner));
 
-    /* Segments are SHARED across the fork boundary, not duplicated: both
-     * address spaces describe the same file, so the vnode and the offset
-     * sequence are the same objects.  Each side takes its own reference per
-     * distinct segment, so the accounting (distinct segments, not annotations)
-     * stays right on both.
-     *
-     * The array itself is COPIED rather than shared, and it has to be: slot
-     * numbers are local to the array that holds them, and
-     * segtab_entry_forget() renumbers them when it compacts.  Two address
-     * spaces sharing one array would mean a munmap in the child renumbering
-     * slots the parent's index still refers to -- the child's lookup would
-     * silently return a different mapping's segment.  The refcount is
-     * therefore about lifetime sharing only, not about sharing the contents. */
     dst->segtab = NULL;
-    if (src->segtab) {
-        mm_segtab_t *st = segtab_attach_locked(dst);
-        if (!st)
-            return -ENOMEM;
-        struct mm_segarr *sa = src->segtab->arr;
-        for (uint8_t i = 0; i < sa->n; i++)
-            st->arr->seg[i] = mm_seg_get(sa->seg[i]);
-        st->arr->n = sa->n;
-        /* An explicit element count, because idx is a pointer now and
-         * sizeof(st->idx) is the size of the pointer -- which would have
-         * copied sixteen bytes of unrelated struct and left the index
-         * uninitialised. */
-        memcpy(st->idx, src->segtab->idx,
-               (size_t)MM_PT_META_ENTRIES * MM_SEGTAB_NAMES);
-    }
-    return 0;
+    return segtab_copy(dst, src);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1739,96 +1715,29 @@ void mm_pt_unannotate_seg(mm_struct_t *mm, vaddr_t start, vaddr_t end,
     mm_pt_read_exit(mm);
 }
 
-/* Drop names from a single node entry and release any segment the whole table
- * has stopped naming.
- *
- * `only` selects what goes: NULL drops every name on the entry (the entry
- * itself is going away, so nothing it named is still described), a segment
- * drops just that mapping's name (its neighbours keep theirs -- see "Entry
- * index packing").  Caller holds the entry's parent node lock.
- *
- * Releasing the slots nothing points at is not an optimisation.  `n` is the
- * number of segments this table holds a reference FOR, so a slot no entry
- * names is a reference with no path to its release: a leak that no counter in
- * the audit can see. */
+/* Drop either all names on this entry or just the named segment. Other
+ * entries keep the same slot numbers, so retiring a mapping only visits the
+ * entries that covered it. Caller holds the entry's parent node lock. */
 static void segtab_entry_forget(mm_segtab_t *st, int idx, mm_seg_t *only)
 {
     struct mm_segarr *a = st->arr;
-    if (!a)
-        return;
-    int named_here = 0;
-
-    if (only) {
-        /* Find the slot naming `only` and blank just that slot. */
-        uint8_t slot = 0;
-        for (uint8_t j = 0; j < a->n; j++) {
-            if (a->seg[j] == only) {
-                slot = (uint8_t)(j + 1);
-                break;
-            }
-        }
+    for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
+        uint8_t slot = segtab_slot_get(st, idx, k);
         if (!slot)
-            return;                        /* this entry never named it */
-        for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
-            if (segtab_slot_get(st, idx, k) == slot) {
-                segtab_slot_set(st, idx, k, 0);
-                named_here = 1;
-            }
-        }
-        if (!named_here)
-            return;                        /* this entry never named it */
-    } else {
-        for (int k = 0; k < MM_SEGTAB_NAMES; k++)
-            segtab_slot_set(st, idx, k, 0);
-    }
-
-    /* Compact: release every slot no entry names, then renumber what is left so
-     * the packed slots still agree with the array.  Done in one pass over the
-     * used set rather than slot-by-slot, because removing slot k renumbers every
-     * slot above it and a single-pass removal would then test stale numbers.
-     *
-     * `used` is a bitmap rather than a bitmask: MM_SEGTAB_MAX is 255, so a
-     * uint16_t would silently alias slots 1 and 17 and release a segment some
-     * live entry still names. */
-    uint8_t used[(MM_SEGTAB_MAX + 7) / 8];
-    memset(used, 0, sizeof(used));
-    for (int i = 0; i < MM_PT_META_ENTRIES; i++)
-        for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
-            uint8_t v = segtab_slot_get(st, i, k);
-            if (v)
-                used[(v - 1) >> 3] |= (uint8_t)(1u << ((v - 1) & 7));
-        }
-
-    /* These counters are `int`, not `uint8_t`, and that is load-bearing.
-     * MM_SEGTAB_MAX is 255, so a uint8_t loop bounded by `s <= a->n` wraps to 0
-     * the moment the array fills and spins forever.  It never could at the old
-     * cap of 8, which is why the bound stayed safe right up until the array
-     * grew: the guest hung on the first git stage. */
-    uint8_t remap[MM_SEGTAB_MAX + 1];
-    memset(remap, 0, sizeof(remap));
-    int w = 0;
-    int any = 0;
-    for (int s = 1; s <= a->n; s++) {
-        if (used[(s - 1) >> 3] & (uint8_t)(1u << ((s - 1) & 7))) {
-            a->seg[w] = a->seg[s - 1];
-            remap[s] = (uint8_t)++w;
-            any = 1;
-        } else {
-            mm_seg_put(a->seg[s - 1]);
+            continue;
+        uint8_t i = slot - 1;
+        if (only && a->seg[i] != only)
+            continue;
+        segtab_slot_set(st, idx, k, 0);
+        if (--a->users[i] == 0) {
+            mm_seg_t *seg = a->seg[i];
+            a->seg[i] = NULL;
+            mm_seg_put(seg);
         }
     }
-    for (int s = w; s < a->n; s++)
-        a->seg[s] = NULL;
-    a->n = (uint8_t)w;
-
-    if (any) {
-        for (int i = 0; i < MM_PT_META_ENTRIES; i++)
-            for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
-                uint8_t v = segtab_slot_get(st, i, k);
-                if (v)
-                    segtab_slot_set(st, i, k, remap[v]);
-            }
-    }
+    // Keep holes reusable while avoiding scans past the last occupied slot.
+    while (a->n && !a->seg[a->n - 1])
+        a->n--;
 }
 
 /* Clear the segment index of a single entry, if any.  Used when an entry
@@ -1864,10 +1773,7 @@ static void mm_pt_node_forget_seg(pte_t *table, int level, int idx,
 }
 
 /* Release the segment table if it no longer names anything, so an address
- * space that unmapped its file mapping stops paying for the page.  An empty
- * segtab is not merely wasteful: `n` is the count of segments whose references
- * this table owns, so keeping an empty one alive would hide a leak by never
- * giving the last reference anywhere to go. */
+ * space that unmapped its last file mapping releases the unused storage. */
 static void segtab_maybe_free_locked(pt_meta_t *pm)
 {
     mm_segtab_t *st = pm->segtab;
@@ -3074,9 +2980,8 @@ static uint64_t audit_table(pte_t *table, int level, int is_root,
              * child node -- so it is checked here and not on the leaf.  A
              * non-zero index that resolves to nothing is the dangerous case:
              * fault dispatch would follow a freed vnode. */
-            if (level >= 1 && m->segtab && m->segtab->idx[i]) {
-                /* An entry names up to MM_SEGTAB_MAX segments, so every nibble
-                 * is checked, not just the first. */
+            if (level >= 1 && m->segtab) {
+                /* A removed name may leave an empty slot before a live one. */
                 for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
                     uint8_t slot = segtab_slot_get(m->segtab, i, k);
                     if (!slot)

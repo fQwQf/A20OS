@@ -220,6 +220,19 @@ int fs_locks_get(vfile_t *vf, fs_flock_t *lk, int owner_kind, uintptr_t owner)
     return 0;
 }
 
+static void fs_lock_install(int slot, uintptr_t key, int owner_kind,
+                            uintptr_t owner, int owner_pid,
+                            int16_t type, int64_t start, int64_t end)
+{
+    g_file_locks[slot] = (fs_file_lock_t) {
+        .used = 1, .key = key, .owner_kind = owner_kind,
+        .owner = owner, .owner_pid = owner_pid,
+        .type = type, .start = start, .end = end,
+    };
+    if (slot >= g_file_lock_limit)
+        g_file_lock_limit = slot + 1;
+}
+
 int fs_locks_set(vfile_t *vf, const fs_flock_t *lk, int owner_kind,
                  uintptr_t owner, int wait)
 {
@@ -231,6 +244,8 @@ int fs_locks_set(vfile_t *vf, const fs_flock_t *lk, int owner_kind,
     int r = fs_lock_range(vf, lk, &start, &end);
     if (r < 0) return r;
     uintptr_t key = fs_lock_key(vf);
+    task_t *current = owner_kind == FS_LOCK_OWNER_NATIVE ? proc_current() : NULL;
+    int owner_pid = current ? (current->tgid > 0 ? current->tgid : current->pid) : -1;
 
     fs_lock_range_t inline_ranges[FS_LOCK_INLINE_RANGES];
     fs_lock_range_t *heap_ranges = NULL;
@@ -254,47 +269,93 @@ scan:
     flags = spin_lock_irqsave(&g_file_lock_table_lock);
     fs_lock_range_t *sc = heap_ranges ? heap_ranges : inline_ranges;
     int new_range = lk->l_type != F_UNLCK;
+    int free_slot = -1;
+    int remove_slot = -1;
+    bool rewrite = false;
 
-    /* 1. Check if another process/owner conflicts with the new lock (only if we are NOT unlocking) */
-    if (new_range) {
-        for (int i = 0; i < g_file_lock_limit; i++) {
-            if (fs_lock_conflicts(&g_file_locks[i], key, owner_kind, owner,
-                                   lk->l_type, start, end)) {
-                if (!wait) {
-                    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-                    kfree(heap_ranges);
-                    return -EAGAIN;
-                }
-                /* Simple deadlock heuristic: if we keep conflicting
-                 * with the same holder, check whether that holder is
-                 * itself blocked on a lock we own. */
-                uintptr_t blocker = g_file_locks[i].owner;
-                if (blocker == prev_blocker && blocker) {
-                    /* Check if the blocker is waiting on one of our locks */
-                    for (int j = 0; j < g_file_lock_limit; j++) {
-                        if (g_file_locks[j].used &&
-                            g_file_locks[j].owner_kind == owner_kind &&
-                            g_file_locks[j].owner == owner &&
-                            g_file_locks[j].key != key) {
-                            /* We hold a lock on a different file —
-                             * could be part of a deadlock cycle */
-                            if (deadlock_retries > 4) {
-                                spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-                                kfree(heap_ranges);
-                                return -EDEADLK;
-                            }
+    /* Find conflicts and classify changes that can be applied to one slot. */
+    for (int i = 0; i < g_file_lock_limit; i++) {
+        fs_file_lock_t *held = &g_file_locks[i];
+        if (!held->used) {
+            if (free_slot < 0)
+                free_slot = i;
+            continue;
+        }
+        if (held->key != key)
+            continue;
+        if (held->owner_kind == owner_kind && held->owner == owner) {
+            if (fs_lock_overlaps(held->start, held->end, start, end)) {
+                if (!new_range && start <= held->start && end >= held->end &&
+                    remove_slot < 0)
+                    remove_slot = i;
+                else
+                    rewrite = true;
+            } else if (new_range && held->type == lk->l_type &&
+                       (held->end == start - 1 || held->start - 1 == end)) {
+                rewrite = true;
+            }
+            continue;
+        }
+        if (new_range && fs_lock_conflicts(held, key, owner_kind, owner,
+                                           lk->l_type, start, end)) {
+            if (!wait) {
+                spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+                kfree(heap_ranges);
+                return -EAGAIN;
+            }
+            /* Simple deadlock heuristic: if we keep conflicting
+             * with the same holder, check whether that holder is
+             * itself blocked on a lock we own. */
+            uintptr_t blocker = held->owner;
+            if (blocker == prev_blocker && blocker) {
+                /* Check if the blocker is waiting on one of our locks */
+                for (int j = 0; j < g_file_lock_limit; j++) {
+                    if (g_file_locks[j].used &&
+                        g_file_locks[j].owner_kind == owner_kind &&
+                        g_file_locks[j].owner == owner &&
+                        g_file_locks[j].key != key) {
+                        /* We hold a lock on a different file —
+                         * could be part of a deadlock cycle */
+                        if (deadlock_retries > 4) {
+                            spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+                            kfree(heap_ranges);
+                            return -EDEADLK;
                         }
                     }
                 }
-                prev_blocker = blocker;
-                r = fs_lock_wait(flags);
-                if (r < 0) {
-                    kfree(heap_ranges);
-                    return r;
-                }
-                goto retry;
             }
+            prev_blocker = blocker;
+            r = fs_lock_wait(flags);
+            if (r < 0) {
+                kfree(heap_ranges);
+                return r;
+            }
+            goto retry;
         }
+    }
+
+    if (!rewrite) {
+        if (new_range) {
+            int slot = free_slot >= 0 ? free_slot : g_file_lock_limit;
+            if (slot == FS_FILE_LOCK_MAX) {
+                spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+                kfree(heap_ranges);
+                return -ENOLCK;
+            }
+            fs_lock_install(slot, key, owner_kind, owner, owner_pid,
+                            lk->l_type, start, end);
+            __atomic_fetch_add(&g_file_lock_used, 1, __ATOMIC_RELEASE);
+        } else if (remove_slot >= 0) {
+            g_file_locks[remove_slot].used = 0;
+            fs_lock_trim_locked();
+            __atomic_fetch_sub(&g_file_lock_used, 1, __ATOMIC_RELEASE);
+            g_file_lock_generation++;
+        }
+        spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+        if (remove_slot >= 0)
+            fs_lock_wake_waiters();
+        kfree(heap_ranges);
+        return 0;
     }
 
     /* 2. Collect the ranges this owner already holds on this file and
@@ -396,18 +457,8 @@ scan:
     int write_idx = 0;
     for (int i = 0; i < FS_FILE_LOCK_MAX && write_idx < merged_count; i++) {
         if (!g_file_locks[i].used) {
-            g_file_locks[i].used = 1;
-            g_file_locks[i].key = key;
-            g_file_locks[i].owner_kind = owner_kind;
-            g_file_locks[i].owner = owner;
-            task_t *current = proc_current();
-            g_file_locks[i].owner_pid = owner_kind == FS_LOCK_OWNER_NATIVE && current ?
-                (current->tgid > 0 ? current->tgid : current->pid) : -1;
-            g_file_locks[i].start = sc[write_idx].start;
-            g_file_locks[i].end = sc[write_idx].end;
-            g_file_locks[i].type = sc[write_idx].type;
-            if (i >= g_file_lock_limit)
-                g_file_lock_limit = i + 1;
+            fs_lock_install(i, key, owner_kind, owner, owner_pid,
+                            sc[write_idx].type, sc[write_idx].start, sc[write_idx].end);
             write_idx++;
         }
     }

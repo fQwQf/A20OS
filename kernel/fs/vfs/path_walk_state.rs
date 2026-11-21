@@ -104,10 +104,11 @@ fn c_len(s: &[u8]) -> usize {
 }
 
 #[inline]
-fn set(dst: &mut [u8], src: &[u8]) {
+fn set(dst: &mut [u8], src: &[u8]) -> usize {
     let n = core::cmp::min(src.len(), dst.len() - 1);
     dst[..n].copy_from_slice(&src[..n]);
     dst[n] = 0;
+    n
 }
 
 #[inline]
@@ -159,20 +160,21 @@ fn join_into(dst: &mut [u8; SCRATCH], base: &[u8], path: &[u8]) {
     append_component(dst, core::cmp::min(base.len(), SCRATCH - 1), path);
 }
 
-fn append_component(dst: &mut [u8; SCRATCH], mut used: usize, component: &[u8]) {
+fn append_component(dst: &mut [u8; SCRATCH], mut used: usize, component: &[u8]) -> usize {
     if used < SCRATCH - 1 && (used == 0 || dst[used - 1] != b'/') {
         dst[used] = b'/';
         used += 1;
     }
-    set(&mut dst[used..], component);
+    used + set(&mut dst[used..], component)
 }
 
-fn trim_trailing_slashes(s: &mut [u8]) {
+fn trim_trailing_slashes(s: &mut [u8]) -> usize {
     let mut len = c_len(s);
     while len > 1 && s[len - 1] == b'/' {
         len -= 1;
         s[len] = 0;
     }
+    len
 }
 
 fn count_path_components(path: &[u8]) -> i32 {
@@ -333,9 +335,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
         let mut cur_abs_path = [0u8; SCRATCH];
         load(&mut cur_abs_path, (ops.mnt_path)(mnt));
-        trim_trailing_slashes(&mut cur_abs_path);
-        if cur_abs_path[0] == 0 {
-            set(&mut cur_abs_path, b"/");
+        let mut cur_abs_len = trim_trailing_slashes(&mut cur_abs_path);
+        if cur_abs_len == 0 {
+            cur_abs_len = set(&mut cur_abs_path, b"/");
         }
 
         let mut buf = [0u8; SCRATCH];
@@ -379,12 +381,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     (ops.vnode_put)(cur);
                     cur = parent;
                     depth -= 1;
-                    if let Some(s) = rfind_slash(&cur_abs_path) {
-                        if s == 0 {
-                            cur_abs_path[1] = 0;
-                        } else {
-                            cur_abs_path[s] = 0;
-                        }
+                    if let Some(s) = cur_abs_path[..cur_abs_len].iter().rposition(|&b| b == b'/') {
+                        cur_abs_len = core::cmp::max(s, 1);
+                        cur_abs_path[cur_abs_len] = 0;
                     }
                 } else if w.is_mount_root(cur) {
                     let cur_mnt = (ops.vn_mnt)(cur);
@@ -438,7 +437,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                             return core::ptr::null_mut();
                         }
                         depth = count_path_components(&parent_rel);
-                        set(&mut cur_abs_path, &new_path[..c_len(&new_path)]);
+                        cur_abs_len = set(&mut cur_abs_path, &new_path[..c_len(&new_path)]);
                     }
                 }
             } else {
@@ -563,7 +562,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     } else {
                         join_into(
                             &mut new_path,
-                            &cur_abs_path[..c_len(&cur_abs_path)],
+                            &cur_abs_path[..cur_abs_len],
                             &rest[..rest_len],
                         );
                     }
@@ -602,9 +601,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     (ops.vnode_get)(cur);
                     depth = 0;
                     load(&mut cur_abs_path, (ops.mnt_path)(new_mnt));
-                    trim_trailing_slashes(&mut cur_abs_path);
-                    if cur_abs_path[0] == 0 {
-                        set(&mut cur_abs_path, b"/");
+                    cur_abs_len = trim_trailing_slashes(&mut cur_abs_path);
+                    if cur_abs_len == 0 {
+                        cur_abs_len = set(&mut cur_abs_path, b"/");
                     }
                     set(
                         core::slice::from_raw_parts_mut(out, outsz),
@@ -622,8 +621,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
                 if next_type == VFS_FT_DIR {
                     depth += 1;
-                    let used = c_len(&cur_abs_path);
-                    append_component(&mut cur_abs_path, used, &comp[..comp_len]);
+                    cur_abs_len = append_component(&mut cur_abs_path, cur_abs_len, &comp[..comp_len]);
                 }
                 (ops.vnode_put)(parent);
             }

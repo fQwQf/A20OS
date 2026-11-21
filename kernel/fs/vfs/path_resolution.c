@@ -172,29 +172,33 @@ vnode_t *vfs_resolve_no_follow(const char *path) {
 
 static vnode_t *vfs_walk_at(const char *path, const char *cwd, uint64_t resolve)
 {
-    char resolved[MAX_PATH_LEN];
-
-    int error = vfs_path_join(cwd, path, resolved, sizeof(resolved));
-    if (error < 0) {
-        vfs_set_lookup_errno(error);
-        return NULL;
-    }
-
     task_t *cur = proc_current();
     const char *root = (cur && cur->fs.root_path[0]) ? cur->fs.root_path : "/";
-    if (strcmp(root, "/") != 0 && !path_is_beneath(root, resolved)) {
-        char rooted[MAX_PATH_LEN];
-        if (strcmp(resolved, "/") == 0)
-            snprintf(rooted, sizeof(rooted), "%s", root);
-        else
-            snprintf(rooted, sizeof(rooted), "%s%s", root, resolved);
-        strncpy(resolved, rooted, sizeof(resolved) - 1);
-        resolved[sizeof(resolved) - 1] = '\0';
+    bool rooted = strcmp(root, "/") != 0;
+    const char *absolute = path;
+    char resolved[MAX_PATH_LEN];
+    int error = 0;
+
+    /* The walk already copies an absolute path into its canonical buffer. */
+    if (!path || path[0] != '/' || (rooted && !path_is_beneath(root, path))) {
+        error = vfs_path_join(cwd, path, resolved, sizeof(resolved));
+        if (error < 0) {
+            vfs_set_lookup_errno(error);
+            return NULL;
+        }
+        absolute = resolved;
+        if (rooted && !path_is_beneath(root, resolved)) {
+            char under_root[MAX_PATH_LEN];
+            if (strcmp(resolved, "/") == 0)
+                snprintf(under_root, sizeof(under_root), "%s", root);
+            else
+                snprintf(under_root, sizeof(under_root), "%s%s", root, resolved);
+            strncpy(resolved, under_root, sizeof(resolved) - 1);
+            resolved[sizeof(resolved) - 1] = '\0';
+        }
     }
-    /* Pass the absolute path through once. The walker normalizes it and
-     * selects the mount before resolving its first component. */
     char canonical[MAX_PATH_LEN];
-    vnode_t *vn = vnode_lookup_path_openat2(resolved, root, root, resolve,
+    vnode_t *vn = vnode_lookup_path_openat2(absolute, root, root, resolve,
                                           canonical, sizeof(canonical), &error);
     vfs_set_lookup_errno(error);
     return vn;
