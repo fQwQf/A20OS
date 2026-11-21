@@ -357,6 +357,105 @@ int vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset)
     return result;
 }
 
+int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
+{
+    if (!vfs_should_read(in->flags) || !vfs_should_write(out->flags) ||
+        ((in->flags | out->flags) & O_PATH))
+        return -EBADF;
+    if (out->flags & O_APPEND)
+        return -EINVAL;
+    if (!in->ops || !in->ops->lseek || vfs_is_pipe_vfile(in))
+        return offset ? -ESPIPE : -EINVAL;
+    if (in->vnode && in->vnode->type == VFS_FT_DIR)
+        return -EINVAL;
+    if (in->backend_close_done || out->backend_close_done)
+        return -ESHUTDOWN;
+    if (!count)
+        return 0;
+
+    bool positioned = vfs_pread_uses_page_cache(in);
+    bool to_pipe = vfs_is_pipe_vfile(out);
+    /* An explicit cached read never changes the input description. Order the
+     * remaining locks so concurrent transfers in opposite directions agree. */
+    mutex_t *first = (!offset || !positioned) && !vfs_is_procfs_vfile(in) ?
+                     &in->offset_lock : NULL;
+    mutex_t *second = out->vnode && out->ops && out->ops->lseek &&
+                      !vfs_is_procfs_vfile(out) ? &out->offset_lock : NULL;
+    if (second == first) {
+        second = NULL;
+    } else if (second && (!first || (uintptr_t)second < (uintptr_t)first)) {
+        mutex_t *tmp = first;
+        first = second;
+        second = tmp;
+    }
+    if (first)
+        mutex_lock(first);
+    if (second)
+        mutex_lock(second);
+
+    long start = offset ? *offset : (long)in->offset;
+    size_t pos = start;
+    size_t limit = MIN(count, 65536u);
+    char *buf = NULL;
+    size_t total = 0;
+    int result = 0;
+    bool seek_for_read = !positioned && (offset || in == out);
+    while (total < count) {
+        size_t chunk = MIN(count - total, limit);
+        if (pos > (size_t)__LONG_MAX__ || chunk > (size_t)__LONG_MAX__ - pos) {
+            result = -EOVERFLOW;
+            break;
+        }
+        if (!buf) {
+            buf = proc_scratch_buffer(limit);
+            if (!buf) {
+                result = -ENOMEM;
+                break;
+            }
+        }
+        int n;
+        if (positioned) {
+            n = vfs_read_traced(in, buf, chunk, false, &pos, NULL);
+        } else if (seek_for_read) {
+            long saved = in->ops->lseek(in, 0, SEEK_CUR);
+            if (saved < 0) {
+                result = (int)saved;
+                break;
+            }
+            long seek = in->ops->lseek(in, (long)pos, SEEK_SET);
+            n = seek < 0 ? (int)seek : vfs_read_file(in, buf, chunk);
+            long restored = in->ops->lseek(in, saved, SEEK_SET);
+            if (restored < 0 && n >= 0)
+                n = (int)restored;
+        } else {
+            n = vfs_read_file(in, buf, chunk);
+        }
+        if (n <= 0) {
+            result = n;
+            break;
+        }
+        result = to_pipe ? pipe_write_transfer(out, buf, (size_t)n) :
+                           vfs_write_file(out, buf, (size_t)n);
+        if (to_pipe && result > 0)
+            proc_io_account(0, (uint64_t)result, 0, 0);
+        if (result > 0)
+            total += (size_t)result;
+        pos = (size_t)start + total;
+        if (to_pipe || result < n)
+            break;
+    }
+    /* On a short write or an error, a read may have consumed extra bytes. */
+    if (!offset && in->offset != pos)
+        in->ops->lseek(in, (long)pos, SEEK_SET);
+    if (offset)
+        *offset = (long)pos;
+    if (second)
+        mutex_unlock(second);
+    if (first)
+        mutex_unlock(first);
+    return total ? (int)total : result;
+}
+
 int vfs_pwrite_file(vfile_t *vf, const char *buf, size_t count, uint64_t offset)
 {
     if (!vf) return -EBADF;

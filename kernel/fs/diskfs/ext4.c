@@ -3148,26 +3148,33 @@ vnode_ops_t g_ext4_vnode_ops = {
  * VNode factory
  * ================================================================ */
 
-vnode_t *ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, uint32_t sz,
-                                 int type, vnode_t *parent) {
-    /* Caller holds sb->metadata_lock: reuse the cached vnode so an inode
-     * has exactly one live vnode.  The in-memory file_size is authoritative
-     * while the vnode is alive (the on-disk inode size lags behind until
-     * writeback), so a cache hit must not overwrite it. */
+int ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, const ext4_inode_t *inode,
+                    int type, vnode_t *parent, vnode_t **out)
+{
+    /* Reuse the canonical vnode and its authoritative in-memory size. The
+     * caller holds metadata_lock or is preparing a mount. */
     vnode_t *cached = ext4_vnode_cache_lookup(sb, ino);
-    if (cached)
-        return cached;
+    if (cached) {
+        *out = cached;
+        return 0;
+    }
+
+    ext4_inode_t disk_inode;
+    if (!inode) {
+        if (ext4_read_inode(sb, ino, &disk_inode) < 0)
+            return -EIO;
+        inode = &disk_inode;
+    }
 
     vnode_t *vn = (vnode_t *)kmalloc(sizeof(vnode_t));
-    if (!vn) return NULL;
+    if (!vn) return -ENOMEM;
     memset(vn, 0, sizeof(*vn));
     vn->ino       = (uint64_t)ino;
     vn->type      = type;
-    ext4_inode_t inode;
-    if (ext4_read_inode(sb, ino, &inode) == 0 && inode.i_mode) {
-        vn->mode = inode.i_mode;
-        vn->uid = inode.i_uid;
-        vn->gid = inode.i_gid;
+    if (inode->i_mode) {
+        vn->mode = inode->i_mode;
+        vn->uid = inode->i_uid;
+        vn->gid = inode->i_gid;
     } else if (type == VFS_FT_DIR) {
         vn->mode = S_IFDIR | 0755;
     } else if (type == VFS_FT_SYMLINK) {
@@ -3175,7 +3182,7 @@ vnode_t *ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, uint32_t sz,
     } else {
         vn->mode = S_IFREG | 0755;
     }
-    vn->size      = sz;
+    vn->size      = ext4_inode_size(inode);
     vnode_ref_init(vn, 1);            /* 1 for the caller */
     vn->parent    = parent;
     if (parent) vnode_get(parent);
@@ -3186,11 +3193,11 @@ vnode_t *ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, uint32_t sz,
     ext4_vnode_priv_t *fp = (ext4_vnode_priv_t *)kmalloc(sizeof(ext4_vnode_priv_t));
     if (!fp) {
         vnode_put(vn);
-        return NULL;
+        return -ENOMEM;
     }
     fp->sb        = sb;
     fp->inode_num = ino;
-    fp->file_size = sz;
+    fp->file_size = vn->size;
     fp->type      = type;
     fp->unlinked  = 0;
     fp->orphan_owner_next = NULL;
@@ -3204,7 +3211,10 @@ vnode_t *ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, uint32_t sz,
     vnode_t *canonical = ext4_vnode_cache_insert(sb, ino, vn);
     if (canonical != vn)
         vnode_put(vn);
-    return canonical;
+    if (!canonical)
+        return -ENOMEM;
+    *out = canonical;
+    return 0;
 }
 
 /* ================================================================
@@ -3544,9 +3554,8 @@ vnode_t *ext4_mount_flags(bcache_t *bc, int flags) {
         return NULL;
     }
 
-    vnode_t *root = ext4_make_vnode(esi, EXT4_ROOT_INO,
-                                     ext4_inode_size(&root_inode), VFS_FT_DIR, NULL);
-    if (!root) {
+    vnode_t *root;
+    if (ext4_make_vnode(esi, EXT4_ROOT_INO, &root_inode, VFS_FT_DIR, NULL, &root) < 0) {
         ext4_mount_discard(esi);
         return NULL;
     }

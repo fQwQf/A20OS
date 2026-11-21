@@ -802,24 +802,19 @@ int64_t sys_ioctl_gfd(int64_t gfd, unsigned long req, void *arg)
         return vfs_ioctl((int)gfd, req, arg);
     }
     if (req == FIONBIO) {
-        /* A socket blocks in the net data path, so "non-blocking" has to be
-         * real here.  Go through the same two steps as fcntl(F_SETFL): the
-         * vfile flag for the generic layers, then net_socket_t.nonblock for
-         * the socket data path.  Non-socket vfiles keep the historical
-         * no-op. */
-        if (!net_socket_from_file((int)gfd))
-            return 0;
         int nonblock = 0;
         if (copy_from_user(&nonblock, arg, sizeof(nonblock)) < 0)
             return -EFAULT;
-        int64_t cur = vfs_fcntl((int)gfd, F_GETFL, 0);
-        if (cur < 0)
-            return cur;
-        int flags = ((int)cur & ~O_NONBLOCK) | (nonblock ? O_NONBLOCK : 0);
-        int64_t r = vfs_fcntl((int)gfd, F_SETFL, (long)flags);
-        if (r < 0)
-            return r;
-        return net_set_nonblock((int)gfd, nonblock);
+        vfile_t *vf = vfs_get_file_ref((int)gfd);
+        if (!vf)
+            return -EBADF;
+        if (nonblock)
+            __atomic_fetch_or(&vf->flags, O_NONBLOCK, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_and(&vf->flags, ~O_NONBLOCK, __ATOMIC_RELAXED);
+        int ret = net_is_socket_vfile(vf) ? net_set_nonblock_vfile(vf, nonblock) : 0;
+        vfs_put_file_ref((int)gfd, vf);
+        return ret;
     }
     if (req == FIONREAD) {
         vfile_t *vf = vfs_get_file_ref((int)gfd);
@@ -936,44 +931,25 @@ int64_t sys_truncate(const char *path, int64_t length) {
 }
 
 int64_t sys_sendfile(int out_fd, int in_fd, long *off, size_t count) {
-    if (count == 0) return 0;
-    int64_t out_gfd = fdtable_get_current(out_fd);
-    if (out_gfd < 0) return out_gfd;
-    int64_t in_gfd = fdtable_get_current(in_fd);
-    if (in_gfd < 0) return in_gfd;
-    {
-        vfile_t *ovf = vfs_get_file_ref((int)out_gfd);
-        if (ovf && !vfs_should_write(ovf->flags)) {
-            vfs_put_file_ref((int)out_gfd, ovf);
-            return -EBADF;
-        }
-        vfs_put_file_ref((int)out_gfd, ovf);
-    }
-    long user_off = 0;
-    if (off && copy_from_user(&user_off, off, sizeof(long)) < 0) return -EFAULT;
-    if (off && user_off < 0) return -EINVAL;
-    long cur_off = off ? user_off : vfs_lseek(in_gfd, 0, SEEK_CUR);
-    long saved = off ? vfs_lseek(in_gfd, 0, SEEK_CUR) : 0;
-    int64_t total = 0;
-    char *sbuf = proc_scratch_buffer(LINUX_IO_CHUNK_SIZE);
-    if (!sbuf) return -ENOMEM;
-    while ((size_t)total < count) {
-        size_t chunk = count - (size_t)total;
-        if (chunk > LINUX_IO_CHUNK_SIZE) chunk = LINUX_IO_CHUNK_SIZE;
-        if (off) vfs_lseek(in_gfd, cur_off, SEEK_SET);
-        int64_t n = vfs_read(in_gfd, sbuf, chunk);
-        if (n <= 0) break;
-        int64_t w = vfs_write(out_gfd, sbuf, (size_t)n);
-        if (w < 0) { if (total == 0) total = w; break; }
-        total += w;
-        cur_off += w;
-        if (w < n) break;
-    }
-    if (off) {
-        copy_to_user(off, &cur_off, sizeof(long));
-        vfs_lseek(in_gfd, saved, SEEK_SET);
-    }
-    return total;
+    long position = 0;
+    if (off && copy_from_user(&position, off, sizeof(position)) < 0)
+        return -EFAULT;
+    if (position < 0)
+        return -EINVAL;
+
+    vfile_t *in = fdtable_get_current_file_ref(in_fd);
+    if (!in)
+        return -EBADF;
+    vfile_t *out = fdtable_get_current_file_ref(out_fd);
+    size_t max_count = (size_t)INT_MAX & ~((size_t)PAGE_SIZE - 1);
+    int64_t result = out ? vfs_sendfile(in, out, off ? &position : NULL,
+                                       MIN(count, max_count)) :
+                           -EBADF;
+    vfs_put_file(out);
+    vfs_put_file(in);
+    if (result >= 0 && off && copy_to_user(off, &position, sizeof(position)) < 0)
+        return -EFAULT;
+    return result;
 }
 
 int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsize) {

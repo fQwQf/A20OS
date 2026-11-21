@@ -246,8 +246,8 @@ int ext4_fwrite(vfile_t *vf, const char *buf, size_t count) ;
 long ext4_flseek(vfile_t *vf, long offset, int whence) ;
 int ext4_freaddir(vfile_t *vf, void *dirp, size_t count) ;
 int ext4_fclose(vfile_t *vf) ;
-vnode_t *ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, uint32_t sz,
-                                 int type, vnode_t *parent) ;
+int ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, const ext4_inode_t *inode,
+                   int type, vnode_t *parent, vnode_t **out);
 vnode_t *ext4_mount(bcache_t *bc) ;
 vnode_t *ext4_mount_flags(bcache_t *bc, int flags) ;
 int ext4_unmount(vnode_t *root) ;

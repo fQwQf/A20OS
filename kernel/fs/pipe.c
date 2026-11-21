@@ -167,14 +167,15 @@ static int pipe_read(vfile_t *vf, char *buf, size_t count)
     return (int)n;
 }
 
-static int pipe_write(vfile_t *vf, const char *buf, size_t count)
+static int pipe_write_data(vfile_t *vf, const char *buf, size_t count,
+                           bool transfer)
 {
     pipe_buf_t *pb = (pipe_buf_t *)vf->priv;
     if (!pb) return -EBADF;
     if (!count) return 0;
     size_t n = 0;
     /* Atomicity applies to the original write, not a large write's tail. */
-    size_t needed = count <= PIPE_BUF_SIZE ? count : 1;
+    size_t needed = !transfer && count <= PIPE_BUF_SIZE ? count : 1;
     spin_lock(&pb->lock);
     while (n < count) {
         /* Recheck even when space is available: a reader can close while
@@ -213,11 +214,21 @@ static int pipe_write(vfile_t *vf, const char *buf, size_t count)
         spin_unlock(&pb->lock);
         pipe_wake_readers(pb, queued);
         /* A completed write needs no further ownership of the ring. */
-        if (n == count) return (int)n;
+        if (transfer || n == count) return (int)n;
         spin_lock(&pb->lock);
     }
     spin_unlock(&pb->lock);
     return (int)n;
+}
+
+static int pipe_write(vfile_t *vf, const char *buf, size_t count)
+{
+    return pipe_write_data(vf, buf, count, false);
+}
+
+int pipe_write_transfer(vfile_t *vf, const char *buf, size_t count)
+{
+    return pipe_write_data(vf, buf, count, true);
 }
 
 static int pipe_null_read(vfile_t *vf, char *buf, size_t count)
