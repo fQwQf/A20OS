@@ -234,16 +234,20 @@ static int env_check_expired(a20_envelope_t *e)
 static int env_acquire_charge_install_locked(a20_envelope_t *e,
                                              uint8_t obj_type,
                                              uint64_t rights,
-                                             uint64_t vfile_identity)
+                                             vfile_t *vf)
 {
     int rc = a20_envelope_policy_acquire_shadow(
         &e->remaining_ops, e->shadows, A20_ENV_MAX_SHADOWS,
-        vfile_identity,
+        vf->identity,
         obj_type, rights);
     if (rc == -EACCES)
         e->stats.use_deny_ops++;
-    if (rc == 0)
+    if (rc == 0) {
+        /* The acquisition owns a file reference, so this publication
+         * precedes any final release even across fd transfer and close. */
+        __atomic_store_n(&vf->envelope_shadowed, 1, __ATOMIC_RELEASE);
         e->stats.acquire_ok++;
+    }
     return rc;
 }
 
@@ -293,7 +297,7 @@ static int env_charge_acquire_vfile_locked(vfile_t *vf, void *opaque)
         rc = -EACCES;
         goto out;
     }
-    rc = env_acquire_charge_install_locked(e, kind, granted, vf->identity);
+    rc = env_acquire_charge_install_locked(e, kind, granted, vf);
 out:
     spin_unlock(&e->lock);
     return rc;
@@ -669,7 +673,7 @@ void env_release_task(task_t *t)
 
 void env_vfile_retire(struct vfile *vf)
 {
-    if (!vf || vf->identity == 0)
+    if (!vf || !__atomic_load_n(&vf->envelope_shadowed, __ATOMIC_ACQUIRE))
         return;
     uint64_t identity = vf->identity;
 

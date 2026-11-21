@@ -8,12 +8,11 @@
  *
  * The walk that `vnode_lookup_path_openat2` used to run inline -- component
  * iteration, `.`/`..` and mount crossing, symlink following with its RESOLVE_*
- * decisions and loop limit, the permission/type checks in their original order,
+ * decisions and loop limit, the placement of component checks,
  * the RESOLVE_NO_XDEV/RESOLVE_BENEATH boundary checks, `resolved_out`
  * bookkeeping and the errno of every failure -- is owned by
  * kernel/fs/vfs/path_walk_state.rs.  The adapter below supplies the mechanical
- * half (vnode references, filesystem `ops->lookup`/`ops->readlink`, the dcache
- * probe/insert, the permission check and the mount-table lookups) through
+ * half (vnode references, checked component lookup, readlink and mount lookup) through
  * VfsWalkOps, plus the string layer the walk consumes.
  *
  * Keep the field order in sync with the Rust mirror; the host harness asserts
@@ -28,18 +27,13 @@ struct vfs_walk_ops {
     uint32_t (*vn_link_flags)(const void *vn);
     void *(*vn_parent)(const void *vn);
     void *(*vn_mnt)(const void *vn);
-    /* dir->ops && dir->ops->lookup. */
-    int (*has_lookup)(const void *dir);
-    /* dir->ops->lookup(dir, name, &out); 0 with *out set on success. */
-    int (*lookup)(void *dir, const char *name, void **out);
+    /* Check the directory and search permission before looking up one name.
+     * A cold lookup with cached_only set returns -EAGAIN. Success owns *out. */
+    int (*lookup_component)(void *dir, const char *name, int cached_only, void **out);
     /* vn->ops && vn->ops->readlink. */
     int (*has_readlink)(const void *vn);
     /* vn->ops->readlink(vn, buf, sz); byte count or negative errno. */
     int (*readlink)(void *vn, char *buf, size_t sz);
-    int (*permission)(void *vn, int mask);
-    /* Referenced vnode, or NULL. */
-    void *(*dcache_lookup)(void *dir, const char *name);
-    void (*dcache_insert)(void *dir, const char *name, void *vn);
     void *(*find_mount)(const char *path);
     void *(*mount_parent)(void *mnt);
     /* Pointer into `path` (valid for the call), or `path` itself. */

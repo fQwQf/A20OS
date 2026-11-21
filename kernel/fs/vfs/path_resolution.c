@@ -41,18 +41,25 @@ static uint64_t walk_vn_ino(const void *vn) { return ((const vnode_t *)vn)->ino;
 static uint32_t walk_vn_link_flags(const void *vn) { return ((const vnode_t *)vn)->link_flags; }
 static void *walk_vn_parent(const void *vn) { return ((const vnode_t *)vn)->parent; }
 static void *walk_vn_mnt(const void *vn) { return ((const vnode_t *)vn)->mnt; }
-static int walk_has_lookup(const void *dir)
+static int walk_lookup_component(void *dir, const char *name, int cached_only,
+                                  void **out)
 {
-    const vnode_t *d = (const vnode_t *)dir;
-    return d->ops && d->ops->lookup ? 1 : 0;
-}
-static int walk_lookup(void *dir, const char *name, void **out)
-{
-    vnode_t *d = (vnode_t *)dir;
-    vnode_t *n = NULL;
-    int r = d->ops->lookup(d, name, &n);
-    *out = n;
-    return r;
+    vnode_t *d = dir;
+    if (d->type != VFS_FT_DIR || !d->ops || !d->ops->lookup)
+        return -ENOTDIR;
+    if (vfs_vnode_permission(d, X_OK) < 0)
+        return -EACCES;
+    vnode_t *vn = vfs_dcache_lookup(d, name);
+    if (!vn) {
+        if (cached_only)
+            return -EAGAIN;
+        int err = d->ops->lookup(d, name, &vn);
+        if (err < 0 || !vn)
+            return err < 0 ? err : -ENOENT;
+        vfs_dcache_insert(d, name, vn);
+    }
+    *out = vn;
+    return 0;
 }
 static int walk_has_readlink(const void *vn)
 {
@@ -63,15 +70,6 @@ static int walk_readlink(void *vn, char *buf, size_t sz)
 {
     vnode_t *v = (vnode_t *)vn;
     return v->ops->readlink(v, buf, sz);
-}
-static int walk_permission(void *vn, int mask) { return vfs_vnode_permission((vnode_t *)vn, mask); }
-static void *walk_dcache_lookup(void *dir, const char *name)
-{
-    return vfs_dcache_lookup((vnode_t *)dir, name);
-}
-static void walk_dcache_insert(void *dir, const char *name, void *vn)
-{
-    vfs_dcache_insert((vnode_t *)dir, name, (vnode_t *)vn);
 }
 static void *walk_find_mount(const char *path) { return vfs_find_mount(path); }
 static void *walk_mount_parent(void *mnt) { return vfs_mount_parent((mount_t *)mnt); }
@@ -104,13 +102,9 @@ static const struct vfs_walk_ops g_walk_ops = {
     .vn_link_flags = walk_vn_link_flags,
     .vn_parent = walk_vn_parent,
     .vn_mnt = walk_vn_mnt,
-    .has_lookup = walk_has_lookup,
-    .lookup = walk_lookup,
+    .lookup_component = walk_lookup_component,
     .has_readlink = walk_has_readlink,
     .readlink = walk_readlink,
-    .permission = walk_permission,
-    .dcache_lookup = walk_dcache_lookup,
-    .dcache_insert = walk_dcache_insert,
     .find_mount = walk_find_mount,
     .mount_parent = walk_mount_parent,
     .strip_mount_prefix = walk_strip_mount_prefix,

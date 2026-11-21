@@ -271,6 +271,23 @@ pub struct VfsMountMatch {
     pub detached: u32,
 }
 
+/// Length of a matching NUL-terminated prefix. Stop at the first mismatch
+/// without walking the rest of the candidate or the query.
+#[inline]
+unsafe fn matching_prefix_len(query: *const u8, prefix: *const u8) -> Option<usize> {
+    let mut len = 0;
+    loop {
+        let byte = unsafe { *prefix.add(len) };
+        if byte == 0 {
+            return Some(len);
+        }
+        if unsafe { *query.add(len) } != byte {
+            return None;
+        }
+        len += 1;
+    }
+}
+
 /// Longest-prefix visible-mount match over a snapshot.  This is the mount
 /// tree's *propagation/visibility* decision: which mount a path resolves
 /// into, honouring `publish_ready`, teardown, the detached-root rule and the
@@ -290,8 +307,6 @@ pub unsafe extern "C" fn a20_vfs_find_mount(
     if query.is_null() || (cands.is_null() && n > 0) {
         return -1;
     }
-    // SAFETY: NUL-terminated by contract.
-    let q = unsafe { cbytes(query) };
     let mut best: c_int = -1;
     let mut best_len = 0usize;
     for i in 0..n {
@@ -306,20 +321,18 @@ pub unsafe extern "C" fn a20_vfs_find_mount(
         if c.path.is_null() {
             continue;
         }
-        // SAFETY: NUL-terminated by contract.
-        let p = unsafe { cbytes(c.path) };
-        let len = p.len();
-        if q.len() < len || &q[..len] != p {
+        let Some(len) = (unsafe { matching_prefix_len(query, c.path) }) else {
+            continue;
+        };
+        if len <= best_len && !(external_root != 0 && len == 1 && best_len == 1) {
             continue;
         }
-        /* A path boundary: the whole path, or the next byte is a separator. */
-        if !(len == 1 || q.len() == len || q[len] == b'/') {
+        // A mount must end at a component boundary, except for the root.
+        if len != 1 && !matches!(unsafe { *query.add(len) }, 0 | b'/') {
             continue;
         }
-        if len > best_len || (external_root != 0 && len == 1 && best_len == 1) {
-            best = i as c_int;
-            best_len = len;
-        }
+        best = i as c_int;
+        best_len = len;
     }
     best
 }
@@ -334,18 +347,10 @@ pub unsafe extern "C" fn a20_vfs_strip_prefix(path: *const u8, mnt_path: *const 
     if path.is_null() || mnt_path.is_null() {
         return 0;
     }
-    // SAFETY: NUL-terminated by contract.
-    let q = unsafe { cbytes(path) };
-    let p = unsafe { cbytes(mnt_path) };
-    let len = p.len();
-    if q.len() < len || &q[..len] != p {
+    let Some(len) = (unsafe { matching_prefix_len(path, mnt_path) }) else {
         return 0;
-    }
-    let mut off = len;
-    if off < q.len() && q[off] == b'/' {
-        off += 1;
-    }
-    off
+    };
+    len + usize::from(unsafe { *path.add(len) } == b'/')
 }
 
 /// Compute the parent path of a mount path (the `vfs_mount_parent` prefix

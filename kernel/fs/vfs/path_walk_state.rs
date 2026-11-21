@@ -38,8 +38,6 @@ const WALK_NOFOLLOW_FINAL: u64 = 1 << 63;
 
 pub const VNODE_MAGICLINK: u32 = 0x1;
 
-pub const X_OK: c_int = 1;
-
 pub const ENOENT: c_int = -2;
 pub const EAGAIN: c_int = -11;
 pub const EACCES: c_int = -13;
@@ -65,22 +63,17 @@ pub struct VfsWalkOps {
     pub vn_link_flags: unsafe extern "C" fn(vn: *const c_void) -> u32,
     pub vn_parent: unsafe extern "C" fn(vn: *const c_void) -> *mut c_void,
     pub vn_mnt: unsafe extern "C" fn(vn: *const c_void) -> *mut c_void,
-    /// `dir->ops && dir->ops->lookup`.
-    pub has_lookup: unsafe extern "C" fn(dir: *const c_void) -> c_int,
-    /// `dir->ops->lookup(dir, name, &out)`; 0 with `*out` set on success.
-    pub lookup: unsafe extern "C" fn(
+    /// Directory and search checks, then a referenced component or errno.
+    pub lookup_component: unsafe extern "C" fn(
         dir: *mut c_void,
         name: *const u8,
+        cached_only: c_int,
         out: *mut *mut c_void,
     ) -> c_int,
     /// `vn->ops && vn->ops->readlink`.
     pub has_readlink: unsafe extern "C" fn(vn: *const c_void) -> c_int,
     /// `vn->ops->readlink(vn, buf, sz)`; byte count or negative errno.
     pub readlink: unsafe extern "C" fn(vn: *mut c_void, buf: *mut u8, sz: usize) -> c_int,
-    pub permission: unsafe extern "C" fn(vn: *mut c_void, mask: c_int) -> c_int,
-    /// Referenced vnode, or null.
-    pub dcache_lookup: unsafe extern "C" fn(dir: *mut c_void, name: *const u8) -> *mut c_void,
-    pub dcache_insert: unsafe extern "C" fn(dir: *mut c_void, name: *const u8, vn: *mut c_void),
     pub find_mount: unsafe extern "C" fn(path: *const u8) -> *mut c_void,
     pub mount_parent: unsafe extern "C" fn(mnt: *mut c_void) -> *mut c_void,
     /// Pointer into `path` (valid for the call), or `path` itself.
@@ -348,7 +341,6 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
         let mut buf = [0u8; SCRATCH];
         load(&mut buf, (ops.strip_mount_prefix)(out, mnt));
 
-        let mut link_target = [0u8; SCRATCH];
         let mut depth = 0i32;
         let mut symlink_depth = 0i32;
         let mut p = 0usize;
@@ -455,40 +447,21 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     *lookup_err = ENAMETOOLONG;
                     return core::ptr::null_mut();
                 }
-                let cur_type = (ops.vn_type)(cur);
-                if cur_type != VFS_FT_DIR || (ops.has_lookup)(cur) == 0 {
+                let mut next = core::ptr::null_mut();
+                let r = (ops.lookup_component)(
+                    cur, comp.as_ptr(), ((resolve & RESOLVE_CACHED) != 0) as c_int, &mut next,
+                );
+                if r < 0 || next.is_null() {
                     (ops.vnode_put)(cur);
-                    *lookup_err = ENOTDIR;
+                    *lookup_err = if r < 0 { r } else { ENOENT };
                     return core::ptr::null_mut();
-                }
-                if (ops.permission)(cur, X_OK) < 0 {
-                    (ops.vnode_put)(cur);
-                    *lookup_err = EACCES;
-                    return core::ptr::null_mut();
-                }
-
-                let mut next = (ops.dcache_lookup)(cur, comp.as_ptr());
-                if next.is_null() {
-                    if (resolve & RESOLVE_CACHED) != 0 {
-                        (ops.vnode_put)(cur);
-                        *lookup_err = EAGAIN;
-                        return core::ptr::null_mut();
-                    }
-                    let mut looked: *mut c_void = core::ptr::null_mut();
-                    let r = (ops.lookup)(cur, comp.as_ptr(), &mut looked);
-                    if r < 0 || looked.is_null() {
-                        (ops.vnode_put)(cur);
-                        *lookup_err = if r < 0 { r } else { ENOENT };
-                        return core::ptr::null_mut();
-                    }
-                    next = looked;
-                    (ops.dcache_insert)(cur, comp.as_ptr(), next);
                 }
 
                 let parent = cur;
                 cur = next;
 
-                if (ops.vn_type)(cur) == VFS_FT_SYMLINK
+                let next_type = (ops.vn_type)(cur);
+                if next_type == VFS_FT_SYMLINK
                     && (resolve & WALK_NOFOLLOW_FINAL == 0 || sep.is_some())
                 {
                     let mut follow = true;
@@ -519,6 +492,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         *lookup_err = ENOSYS;
                         return core::ptr::null_mut();
                     }
+                    let mut link_target = [0u8; SCRATCH];
                     let len = (ops.readlink)(cur, link_target.as_mut_ptr(), SCRATCH - 1);
                     if len < 0 || (len as usize) >= SCRATCH - 1 {
                         (ops.vnode_put)(parent);
@@ -646,7 +620,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     continue;
                 }
 
-                if (ops.vn_type)(cur) == VFS_FT_DIR {
+                if next_type == VFS_FT_DIR {
                     depth += 1;
                     let used = c_len(&cur_abs_path);
                     append_component(&mut cur_abs_path, used, &comp[..comp_len]);
@@ -718,7 +692,11 @@ mod tests {
         let m = unsafe { (*(vn as *const N)).mnt };
         if m == 0 { 0x1000 as *mut c_void } else { 0x2000 as *mut c_void }
     }
-    unsafe extern "C" fn t_lookup(dir: *mut c_void, name: *const u8, out: *mut *mut c_void) -> c_int {
+    unsafe extern "C" fn t_lookup_component(
+        dir: *mut c_void, name: *const u8, cached_only: c_int, out: *mut *mut c_void,
+    ) -> c_int {
+        if unsafe { t_type(dir) } != VFS_FT_DIR { return ENOTDIR; }
+        if cached_only != 0 { return EAGAIN; }
         let want = unsafe { core::slice::from_raw_parts(name, slen(name)) };
         let dn = unsafe { (*(dir as *const N)).ino };
         for (n, nm) in all() {
@@ -740,13 +718,9 @@ mod tests {
             None => -22,
         }
     }
-    unsafe extern "C" fn t_perm(_vn: *mut c_void, _mask: c_int) -> c_int { 0 }
-    unsafe extern "C" fn t_has_lookup(_d: *const c_void) -> c_int { 1 }
     unsafe extern "C" fn t_has_readlink(vn: *const c_void) -> c_int {
         (unsafe { (*(vn as *const N)).link }.is_some()) as c_int
     }
-    unsafe extern "C" fn t_dc_lookup(_d: *mut c_void, _n: *const u8) -> *mut c_void { core::ptr::null_mut() }
-    unsafe extern "C" fn t_dc_insert(_d: *mut c_void, _n: *const u8, _vn: *mut c_void) {}
     unsafe extern "C" fn t_find_mount(path: *const u8) -> *mut c_void {
         let s = unsafe { core::slice::from_raw_parts(path, slen(path)) };
         if s.starts_with(b"/sub") { 0x2000 as *mut c_void } else { 0x1000 as *mut c_void }
@@ -875,10 +849,9 @@ mod tests {
         VfsWalkOps {
             vnode_get: t_get, vnode_put: t_put, vn_type: t_type, vn_ino: t_ino,
             vn_link_flags: t_link, vn_parent: t_parent, vn_mnt: t_mnt,
-            has_lookup: t_has_lookup, lookup: t_lookup,
+            lookup_component: t_lookup_component,
             has_readlink: t_has_readlink, readlink: t_readlink,
-            permission: t_perm, dcache_lookup: t_dc_lookup,
-            dcache_insert: t_dc_insert, find_mount: t_find_mount, mount_parent: t_mount_parent,
+            find_mount: t_find_mount, mount_parent: t_mount_parent,
             strip_mount_prefix: t_strip, mnt_root: t_mnt_root, mnt_path: t_mnt_path,
             lookup_path: t_lookup_path, lookup_errno: t_errno,
             normalize_with_root: t_norm, is_beneath: t_beneath,

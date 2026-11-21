@@ -16,6 +16,7 @@
 extern int64_t a20_eventq_cancel_rust(a20_eventq_t *eq,
                                       a20_handle_t target_h);
 extern void a20_eventq_destroy_object_rust(void *object, uint16_t object_type);
+extern void a20_eventq_destroy_types_rust(void *object, uint32_t type_mask);
 extern void a20_event_notify_rust(void *object, uint16_t target_type,
                                   uint32_t event_type, uint64_t data0,
                                   uint64_t data1);
@@ -605,4 +606,14 @@ void a20_fs_notify(void *vn, uint32_t event_type, const char *name,
 void a20_eventq_on_object_destroy(void *object, uint16_t object_type)
 {
     a20_eventq_destroy_object_rust(object, object_type);
+}
+
+void a20_eventq_on_vfile_destroy(struct vfile *vf)
+{
+    /* File descriptions use several native handle classes. They share the
+     * same object pointer, and therefore the same reverse-watch bucket. */
+    uint32_t types = (1u << A20_OBJ_FILE) | (1u << A20_OBJ_DIRECTORY) |
+                     (1u << A20_OBJ_PIPE_ENDPOINT) | (1u << A20_OBJ_DEVICE) |
+                     (1u << A20_OBJ_SOCKET);
+    a20_eventq_destroy_types_rust(vf, types);
 }
