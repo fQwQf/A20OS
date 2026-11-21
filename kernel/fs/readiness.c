@@ -70,12 +70,22 @@ static bool readiness_collect_sources(readiness_slot_t *slot,
     if (!ops || !ops->poll_sources)
         return true;
 
-    readiness_source_t first[READINESS_MAX_FILE_SOURCES];
     slot->source_count = ops->poll_sources(
         slot->file, item->events, slot->sources,
         READINESS_MAX_FILE_SOURCES);
     if (slot->source_count > READINESS_MAX_FILE_SOURCES)
         slot->source_count = READINESS_MAX_FILE_SOURCES;
+
+    /* Fixed sources can still signal concurrently. Record generations for
+     * the same validation around readiness scans and wait registration. */
+    if (ops->poll_sources_fixed) {
+        for (size_t i = 0; i < slot->source_count; i++)
+            slot->source_generations[i] =
+                wait_queue_generation(slot->sources[i].queue);
+        return true;
+    }
+
+    readiness_source_t first[READINESS_MAX_FILE_SOURCES];
     size_t first_count = slot->source_count;
     memcpy(first, slot->sources, first_count * sizeof(*first));
     uint64_t first_generations[READINESS_MAX_FILE_SOURCES];
