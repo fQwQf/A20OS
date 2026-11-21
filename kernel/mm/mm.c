@@ -1392,15 +1392,43 @@ int user_read_u32_atomic(const uint32_t *src, uint32_t *out)
     return result;
 }
 
-static long usercopy_current(uintptr_t address, void *buffer, size_t n, bool write)
+#ifndef CONFIG_NOMMU
+static long usercopy_resident_string(char *dst, const char *src, size_t max,
+                                      size_t span)
+{
+    size_t count = MIN(span, max - 1);
+    for (size_t i = 0; i < count; i++) {
+        char byte = src[i];
+        dst[i] = byte;
+        if (!byte)
+            return (long)i;
+    }
+    if (count < max - 1)
+        return -EAGAIN;
+    dst[count] = 0;
+    return (long)count;
+}
+#endif
+
+enum usercopy_kind {
+    USERCOPY_FROM,
+    USERCOPY_TO,
+    USERCOPY_STRING,
+};
+
+static long usercopy_current(uintptr_t address, void *buffer, size_t n,
+                             enum usercopy_kind kind)
 {
     task_t *t = proc_current();
-    if (!t || !user_range_ok(address, n))
+    bool string = kind == USERCOPY_STRING;
+    bool write = kind == USERCOPY_TO;
+    if (!t || (!string && !user_range_ok(address, n)))
         return -EFAULT;
     mm_struct_t *mm;
     long result;
 #ifndef CONFIG_NOMMU
-    if (n && n <= PAGE_SIZE - (address & (PAGE_SIZE - 1))) {
+    size_t page_left = PAGE_SIZE - (address & (PAGE_SIZE - 1));
+    if (string ? (n > 1 && user_range_ok(address, 1)) : (n && n <= page_left)) {
         /* The task keeps its mm alive while park_lock is held. Borrow it for
          * a resident copy only when the VMA lookup needs no index rebuild.
          * The regular copy loop pins the mm across any waits for a fault or
@@ -1421,16 +1449,24 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n, bool wri
                                                           &pte, &alias,
                                                           &shared_write);
             if (resident < 0 || (resident == 0 && !shared_write)) {
+                result = resident;
                 if (resident == 0) {
                     *pte |= PTE_A | (write ? PTE_D : 0);
-                    if (write)
+                    result = (long)n;
+                    if (string) {
+                        size_t span = MIN(page_left, (size_t)(USER_VA_LIMIT - address));
+                        result = usercopy_resident_string(buffer, alias, n, span);
+                    } else if (write) {
                         memcpy(alias, buffer, n);
-                    else
+                    } else {
                         memcpy(buffer, alias, n);
+                    }
                 }
-                spin_unlock(&mm->lock);
-                spin_unlock_irqrestore(&t->park_lock, flags);
-                return resident < 0 ? resident : (long)n;
+                if (result != -EAGAIN) {
+                    spin_unlock(&mm->lock);
+                    spin_unlock_irqrestore(&t->park_lock, flags);
+                    return result;
+                }
             }
         }
         spin_unlock(&mm->lock);
@@ -1443,7 +1479,9 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n, bool wri
     }
     if (!mm)
         return -EFAULT;
-    if (write)
+    if (string)
+        result = a20_user_strncpy_rust(t, mm, buffer, (const char *)address, n);
+    else if (write)
         result = a20_usercopy_copy_to_rust(t, mm, (void *)address, buffer, n);
     else
         result = a20_usercopy_copy_from_rust(t, mm, buffer, (const void *)address, n);
@@ -1452,11 +1490,11 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n, bool wri
 }
 
 long copy_from_user(void *dst, const void *src, size_t n) {
-    return usercopy_current((uintptr_t)src, dst, n, false);
+    return usercopy_current((uintptr_t)src, dst, n, USERCOPY_FROM);
 }
 
 long copy_to_user(void *dst, const void *src, size_t n) {
-    return usercopy_current((uintptr_t)dst, (void *)src, n, true);
+    return usercopy_current((uintptr_t)dst, (void *)src, n, USERCOPY_TO);
 }
 
 long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
@@ -1545,13 +1583,7 @@ int copy_to_user_fields(void *dst, size_t dst_stride, const void *src,
 }
 
 long user_strncpy(char *dst, const char *src, size_t max) {
-    task_t *t = proc_current();
-    if (!t || !t->mm) return -EFAULT;
-    mm_struct_t *mm = usercopy_pin_mm(t);
-    if (!mm) return -EFAULT;
-    long result = a20_user_strncpy_rust(t, mm, dst, src, max);
-    mm_destroy(mm);
-    return result;
+    return usercopy_current((uintptr_t)src, dst, max, USERCOPY_STRING);
 }
 
 long user_strnlen(const char *src, size_t max) {

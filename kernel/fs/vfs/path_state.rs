@@ -87,9 +87,6 @@ pub unsafe extern "C" fn a20_vfs_path_is_beneath(start: *const u8, resolved: *co
         if len == 1 && *start == b'/' {
             return (*resolved == b'/') as c_int;
         }
-        if eq(resolved, start) {
-            return 1;
-        }
         if ncmp(resolved, start, len) {
             let c = *resolved.add(len);
             if c == b'/' || c == 0 {
