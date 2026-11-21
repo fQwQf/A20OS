@@ -3408,6 +3408,7 @@ vnode_t *ext4_mount_flags(bcache_t *bc, int flags) {
     memset(esi, 0, sizeof(*esi));
     mutex_init(&esi->alloc_lock);
     rw_mutex_init(&esi->metadata_lock);
+    spin_init(&esi->negative_lock);
 
     esi->inodes_count = sb.s_inodes_count;
     esi->first_ino = sb.s_first_ino >= 11 ? sb.s_first_ino : 11;
