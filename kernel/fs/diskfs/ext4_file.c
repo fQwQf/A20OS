@@ -39,14 +39,14 @@ void ext4_fctx_inode_dirty(ext4_fctx_t *fc) {
 /* Readers and writeback may hold an older EOF snapshot while a buffered
  * writer extends the vnode. Only truncate may shrink it. A plain assignment
  * here can make the next writeback skip dirty pages beyond that stale EOF. */
-static void ext4_publish_size(vfile_t *vf, uint64_t size)
+static void ext4_publish_size(vnode_t *vn, uint64_t size)
 {
-    if (!vf->vnode) return;
-    size_t old = __atomic_load_n(&vf->vnode->size, __ATOMIC_ACQUIRE);
-    while (old < size && !__atomic_compare_exchange_n(&vf->vnode->size,
+    if (!vn) return;
+    size_t old = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
+    while (old < size && !__atomic_compare_exchange_n(&vn->size,
             &old, (size_t)size, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
-    if (vf->vnode->fs_data) {
-        ext4_vnode_priv_t *fp = vf->vnode->fs_data;
+    if (vn->fs_data) {
+        ext4_vnode_priv_t *fp = vn->fs_data;
         uint64_t previous = __atomic_load_n(&fp->file_size, __ATOMIC_ACQUIRE);
         while (previous < size && !__atomic_compare_exchange_n(&fp->file_size,
                 &previous, size, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
@@ -60,7 +60,7 @@ void ext4_fctx_refresh_size(vfile_t *vf, ext4_fctx_t *fc) {
 }
 
 void ext4_fctx_set_size(vfile_t *vf, ext4_fctx_t *fc, uint64_t size) {
-    ext4_publish_size(vf, size);
+    ext4_publish_size(vf->vnode, size);
     fc->file_size = vf->vnode && vf->vnode->size > size
         ? vf->vnode->size : size;
 }
@@ -254,7 +254,7 @@ static int ext4_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
             ext4_inode_set_size(inode, fc->file_size);
             inode_dirty = 1;
         }
-        ext4_publish_size(vf, final_size);
+        ext4_publish_size(vf->vnode, final_size);
         vf->offset = fc->file_off;
     }
     /* A contiguous page-cache batch may allocate many adjacent blocks.  The
@@ -297,8 +297,7 @@ int ext4_vn_readpage(vnode_t *vn, uint64_t index,
 
     memset(data, 0, len);
     uint64_t logical_size = vn->size;
-    vfile_t size_vf = { .vnode = vn };
-    ext4_publish_size(&size_vf, logical_size);
+    ext4_publish_size(vn, logical_size);
     uint64_t off = index * PAGE_SIZE;
     if (off >= logical_size)
         return 0;
@@ -339,9 +338,10 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
 
     memset(data, 0, len);
     uint64_t off = index * PAGE_SIZE;
-    if (off >= fp->file_size)
+    uint64_t size = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
+    if (off >= size)
         return 0;
-    size_t n = fp->file_size - (size_t)off;
+    size_t n = size - off;
     if (n > len)
         n = len;
 
@@ -349,7 +349,7 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
     memset(&fc, 0, sizeof(fc));
     fc.sb = fp->sb;
     fc.inode_num = fp->inode_num;
-    fc.file_size = fp->file_size;
+    fc.file_size = size;
     fc.file_off = (size_t)off;
     ext4_inode_t *inode = ext4_fctx_inode(&fc);
     if (!inode)
@@ -410,8 +410,7 @@ int ext4_vn_writepage(vnode_t *vn, uint64_t index,
         return -EISDIR;
 
     uint64_t logical_size = vn->size;
-    vfile_t size_vf = { .vnode = vn };
-    ext4_publish_size(&size_vf, logical_size);
+    ext4_publish_size(vn, logical_size);
     uint64_t off = index * PAGE_SIZE;
     if (off >= logical_size)
         return 0;
@@ -450,8 +449,7 @@ int ext4_vn_writepages(vnode_t *vn, uint64_t index,
         return -EISDIR;
 
     uint64_t logical_size = vn->size;
-    vfile_t size_vf = { .vnode = vn };
-    ext4_publish_size(&size_vf, logical_size);
+    ext4_publish_size(vn, logical_size);
     uint64_t off = index * PAGE_SIZE;
     if (off >= logical_size)
         return 0;
@@ -582,21 +580,13 @@ vfile_t *ext4_open_vnode(vnode_t *vn, int flags) {
     memset(fc, 0, sizeof(*fc));
     fc->sb        = fp->sb;
     fc->inode_num = fp->inode_num;
-    uint64_t current_size = fp->file_size;
-    if (vn->size > current_size)
-        current_size = vn->size;
-    if (ext4_read_inode(fp->sb, fp->inode_num, &fc->inode) == 0) {
-        uint64_t disk_size = ext4_inode_size(&fc->inode);
-        if (disk_size > current_size)
-            current_size = disk_size;
-        vfile_t size_vf = { .vnode = vn };
-        ext4_publish_size(&size_vf, current_size);
-        fc->inode_valid = 1;
-    }
-    fc->file_size = current_size;
     fc->is_dir    = (fp->type == VFS_FT_DIR);
-    fc->file_off  = (flags & O_APPEND) ? current_size : 0;
-    fc->dir_off   = 0;
+    /* Vnode publication and size changes already account for the inode and
+     * buffered writes. Read the block map only when an operation needs it. */
+    fc->file_size = fc->is_dir ?
+        __atomic_load_n(&fp->file_size, __ATOMIC_ACQUIRE) :
+        __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
+    fc->file_off  = (flags & O_APPEND) ? fc->file_size : 0;
 
     vfile_t *vf = vfile_alloc();
     if (!vf) { kfree(fc); return NULL; }

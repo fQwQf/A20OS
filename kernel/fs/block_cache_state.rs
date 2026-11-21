@@ -15,7 +15,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_int, c_uint};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 pub const BCACHE_HASH_BUCKETS: usize = 1024;
 pub const PCACHE_MIN_PAGES: usize = 2000;
@@ -1044,12 +1044,16 @@ pub unsafe extern "C" fn a20_pcache_evict_transaction(
                         if a20_bcache_ref_read(core::ptr::addr_of!((*e).ref_)) == 0
                             && (*e).valid != 0
                         {
+                            let accessed = AtomicU8::from_ptr(
+                                core::ptr::addr_of_mut!((*e).accessed),
+                            );
                             let take = a20_bcache_evict_decide(
                                 quarantined != 0, true, (*e).dirty != 0,
-                                (*e).accessed != 0, (*e).held != 0, true,
+                                accessed.load(Ordering::Relaxed) != 0,
+                                (*e).held != 0, true,
                             );
                             if take == EVICT_SECOND_CHANCE {
-                                (*e).accessed = 0;
+                                accessed.store(0, Ordering::Relaxed);
                                 cleared = true;
                                 unlockb(context, (*e).page_no, flags);
                                 e = prev;
@@ -1154,7 +1158,8 @@ pub unsafe extern "C" fn a20_pcache_get_transaction(
         let mut e = a20_pcache_find_locked(hash, page_no);
         if !e.is_null() {
             a20_bcache_ref_get(core::ptr::addr_of_mut!((*e).ref_));
-            (*e).accessed = 1;
+            AtomicU8::from_ptr(core::ptr::addr_of_mut!((*e).accessed))
+                .store(1, Ordering::Relaxed);
             unlockb(context, page_no, flags);
             return e;
         }
@@ -1226,12 +1231,14 @@ pub unsafe extern "C" fn a20_pcache_get_transaction(
                 f(context, page_no);
             }
             let flags = lockg(context);
+            let bucket = lockb(context, old_page);
             (*e).page_no = old_page;
             (*e).valid = 1;
             (*e).ref_ = 0;
             a20_bcache_set_page_dirty(dirty_pages, e, 1);
             a20_pcache_hash_insert_locked(hash, e);
             a20_pcache_lru_insert_front(lru_head, e);
+            unlockb(context, old_page, bucket);
             unlockg(context, flags);
             unwback(context, page_no);
             unfill(context, page_no);
@@ -1296,12 +1303,14 @@ pub unsafe extern "C" fn a20_pcache_get_transaction(
             unfill(context, page_no);
             return dup;
         }
+        let bucket = lockb(context, page_no);
         (*e).page_no = page_no;
         a20_bcache_set_page_dirty(dirty_pages, e, 0);
         (*e).dirty_gen = 0;
         (*e).valid = 1;
         a20_pcache_hash_insert_locked(hash, e);
         a20_pcache_lru_insert_front(lru_head, e);
+        unlockb(context, page_no, bucket);
         unlockg(context, flags);
         unfill(context, page_no);
         e

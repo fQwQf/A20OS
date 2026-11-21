@@ -8,7 +8,7 @@
 //! the eviction policy and the bucket-drop used by invalidate_all.
 //!
 //! The C adapter keeps the global and per-bucket spinlocks, the vnode
-//! references (`vnode_get`/`vnode_get_unless_zero`/`vnode_put`), the retire
+//! references (`vnode_get`/`vnode_put`), the retire
 //! batch storage and the `memset`/`strncpy`, and calls into this module with
 //! the locks the C contract requires already held.  No entry point here takes
 //! a lock, allocates, or sleeps.
@@ -273,8 +273,7 @@ pub unsafe extern "C" fn a20_dcache_free_push(
 }
 
 /// Exact-match search of one hash chain.  Returns the matching slot index or
-/// -1.  Caller holds the bucket lock; a hit leaves `accessed` untouched (the
-/// adapter sets it only after `vnode_get_unless_zero` succeeds).
+/// -1. Caller holds the bucket lock and records access on a hit.
 #[no_mangle]
 pub unsafe extern "C" fn a20_dcache_match(
     entries: *mut DcacheEntry,
@@ -319,12 +318,6 @@ unsafe fn name_eq(field: &[u8; DCACHE_NAME_LEN], name: *const u8) -> bool {
             i += 1;
         }
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn a20_dcache_mark_accessed(entries: *mut DcacheEntry, slot: c_int) {
-    // SAFETY: caller holds the bucket lock.
-    unsafe { ent(entries, slot).accessed = 1; }
 }
 
 /// Eviction policy: a used slot with `accessed` set earns one reprieve.

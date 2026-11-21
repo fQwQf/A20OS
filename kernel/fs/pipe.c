@@ -625,11 +625,17 @@ fail:
     return NULL;
 }
 
+bool fifo_open_needs_finish(const vfile_t *vf)
+{
+    return vf && vf->ops == &g_fifo_ops && !(vf->flags & O_NONBLOCK) &&
+           (vf->flags & O_ACCMODE) != O_RDWR;
+}
+
 int fifo_finish_open(vfile_t *vf)
 {
-    if (!vf || vf->ops != &g_fifo_ops || (vf->flags & O_NONBLOCK)) return 0;
+    if (!fifo_open_needs_finish(vf))
+        return 0;
     int access = vf->flags & O_ACCMODE;
-    if (access == O_RDWR) return 0;
     pipe_buf_t *pb = vf->priv;
     task_t *task = proc_current();
     for (;;) {
