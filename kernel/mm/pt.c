@@ -2228,6 +2228,7 @@ static int map_resident_window(mm_struct_t *mm, vaddr_t start, vaddr_t end,
         return 0;
     size_t done = 0;
     int installed = 0;
+    bool sync_icache = (flags & PTE_X) != 0;
     while (done < count) {
         vaddr_t va = start + done * PAGE_SIZE;
         if (!cursor_leaf_slot(&cur, va, 1))
@@ -2266,8 +2267,14 @@ static int map_resident_window(mm_struct_t *mm, vaddr_t start, vaddr_t end,
             pfn_t pfn = pages ? page_cache_pfn(pages[done]) : pfns[done];
             if (!pfn_valid(pfn))
                 continue;
-            if (flags & PTE_X)
+            if (sync_icache) {
                 arch_flush_icache_range(pfn_to_virt(pfn), PAGE_SIZE);
+#ifdef CONFIG_RISCV64
+                /* The windows are populated before entering this function.
+                 * A local fence.i covers every frame installed on this CPU. */
+                sync_icache = false;
+#endif
+            }
             table[i] = arch_pte_leaf(pfn_to_phys(pfn), flags);
             mm_pt_note_present_meta(meta, i, status_byte(cls, flags));
             if (pages) {
@@ -2290,7 +2297,7 @@ int mm_map_private_cache_window(mm_struct_t *mm, vaddr_t start, vaddr_t end,
                                 struct page_cache_page **pages, size_t count,
                                 pte_t flags)
 {
-    if (!pages || (flags & (PTE_W | PTE_X)) || !(flags & PTE_COW))
+    if (!pages || (flags & PTE_W) || !(flags & PTE_COW))
         return 0;
     return map_resident_window(mm, start, end, pages, NULL, count, flags,
                                MM_ST_FILE_PRIVATE);

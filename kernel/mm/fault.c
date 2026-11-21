@@ -1454,7 +1454,7 @@ retry_mapping_validation:
             (vma->vm_flags & VM_SEALED))
             map_count = 1;
 #if defined(ARCH_HAS_PGTABLE_OPS)
-        if (direct_private && !executable && map_count > 1) {
+        if (direct_private && map_count > 1) {
             uint64_t end = page_va + map_count * PAGE_SIZE;
             if (end > vma->end) end = vma->end;
             uint64_t flags = (vma->pte_flags & ~(uint64_t)(PTE_W | PTE_D)) | PTE_COW;
