@@ -1552,6 +1552,11 @@ int devfs_is_zero_vfile(vfile_t *vf) {
     return vf && vf->ops == &g_devfs_zero_ops;
 }
 
+bool devfs_write_discards_payload(const vfile_t *vf)
+{
+    return vf->ops == &g_devfs_null_ops || vf->ops == &g_devfs_zero_ops;
+}
+
 int devfs_is_fb_vfile(vfile_t *vf) {
     return vf && vf->ops == &g_devfs_fb_ops;
 }

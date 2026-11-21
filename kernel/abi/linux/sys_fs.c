@@ -15,6 +15,7 @@
 
 #define LINUX_POLL_WAIT_TICKS (MS_TO_TICKS(1) ? MS_TO_TICKS(1) : 1)
 #define LINUX_POLL_ACTIVE_YIELDS 2
+#define LINUX_MAX_RW_COUNT ((size_t)INT_MAX & ~((size_t)PAGE_SIZE - 1))
 
 static int linux_vfile_uses_shared_offset(vfile_t *vf);
 
@@ -324,22 +325,29 @@ int64_t sys_read(int fd, char *buf, size_t count) {
 }
 
 int64_t sys_write(int fd, const char *buf, size_t count) {
-    /* write(fd, NULL, 0) is legal on Linux and has to reach the file: TUN
-     * uses a zero-length write as its up/down probe (EINVAL while the tunnel
-     * is up, ENETDOWN while it is down), and wireguard-go's status listener
-     * does exactly that.  Only a non-empty write with a NULL buffer is EFAULT. */
     static const char empty_buf;
-    if (!buf) {
-        if (count != 0) return -EFAULT;
+    if (!buf && !count)
         buf = &empty_buf;
-    }
-    if (count == 0 && !buf) return 0;
     vfile_t *vf;
     int ret = linux_io_get_file(fd, count, 1, &vf);
     if (ret)
         return ret;
-    ret = o_direct_check(vf, buf, count);
-    int64_t r = ret < 0 ? ret : write_from_user(vf, buf, count, 0);
+    int64_t r;
+    if (devfs_write_discards_payload(vf)) {
+        /* These devices consume only the length. Match the Linux range
+         * check without faulting pages or copying bytes into a bounce buffer. */
+        if ((vf->flags & O_PATH) || !vfs_should_write(vf->flags))
+            r = -EBADF;
+        else if (!user_buffer_range_ok(buf, count))
+            r = -EFAULT;
+        else
+            r = vfs_write_file(vf, NULL, MIN(count, LINUX_MAX_RW_COUNT));
+    } else if (!buf) {
+        r = -EFAULT;
+    } else {
+        ret = o_direct_check(vf, buf, count);
+        r = ret < 0 ? ret : write_from_user(vf, buf, count, 0);
+    }
     vfs_put_file(vf);
     return r;
 }
@@ -942,9 +950,8 @@ int64_t sys_sendfile(int out_fd, int in_fd, long *off, size_t count) {
     if (!in)
         return -EBADF;
     vfile_t *out = fdtable_get_current_file_ref(out_fd);
-    size_t max_count = (size_t)INT_MAX & ~((size_t)PAGE_SIZE - 1);
     int64_t result = out ? vfs_sendfile(in, out, off ? &position : NULL,
-                                       MIN(count, max_count)) :
+                                       MIN(count, LINUX_MAX_RW_COUNT)) :
                            -EBADF;
     vfs_put_file(out);
     vfs_put_file(in);

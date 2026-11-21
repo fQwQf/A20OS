@@ -1123,6 +1123,11 @@ static inline int user_range_ok(uint64_t va, size_t n) {
     return n <= USER_VA_LIMIT - va;
 }
 
+bool user_buffer_range_ok(const void *buffer, size_t count)
+{
+    return user_range_ok((uintptr_t)buffer, count);
+}
+
 int user_prepare_write(struct task_t *t, uint64_t va)
 {
     if (!t || !t->mm)

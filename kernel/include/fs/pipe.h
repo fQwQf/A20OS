@@ -17,6 +17,9 @@ int pipe_get_available(vfile_t *vf);
 int pipe_get_size(vfile_t *vf);
 int pipe_set_size(vfile_t *vf, size_t size);
 int pipe_peek(vfile_t *vf, char *buf, size_t count);
+/* Check transfer errors without staging data. With wait, also wait for space
+ * on a blocking endpoint. */
+int pipe_check_transfer(vfile_t *vf, bool wait);
 int pipe_write_transfer(vfile_t *vf, const char *buf, size_t count);
 
 #endif /* _FS_PIPE_H */
