@@ -24,6 +24,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 
 pub const VFS_FT_DIR: c_int = 2;
 pub const VFS_FT_SYMLINK: c_int = 3;
@@ -111,6 +112,17 @@ fn set(dst: &mut [u8], src: &[u8]) -> usize {
     n
 }
 
+/// Write a terminated path without assuming its output storage is initialized.
+unsafe fn store_path(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize {
+    let n = core::cmp::min(len, cap - 1);
+    // SAFETY: src supplies len initialized bytes and dst has cap writable bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, n);
+        dst.add(n).write(0);
+    }
+    n
+}
+
 #[inline]
 fn eq(a: &[u8], b: &[u8]) -> bool {
     a == b
@@ -123,11 +135,18 @@ unsafe fn load(dst: &mut [u8], src: *const u8) {
         return;
     }
     // SAFETY: the caller guarantees a NUL-terminated source.
-    let n = unsafe { slen(src) };
-    let n = core::cmp::min(n, dst.len() - 1);
-    // SAFETY: n bytes are readable at src and fit in dst.
-    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
-    dst[n] = 0;
+    unsafe { store_path(dst.as_mut_ptr(), dst.len(), src, slen(src)) };
+}
+
+/// Snapshot a boundary, initializing exactly its bytes and its terminator.
+unsafe fn snapshot_boundary<'a>(dst: &'a mut [MaybeUninit<u8>; SCRATCH],
+                                 src: *const u8) -> &'a [u8] {
+    // SAFETY: src is a live C string and n bytes plus the terminator fit.
+    unsafe {
+        let out = dst.as_mut_ptr().cast::<u8>();
+        let n = store_path(out, SCRATCH, src, slen(src));
+        core::slice::from_raw_parts(out, n + 1)
+    }
 }
 
 #[inline]
@@ -214,10 +233,10 @@ impl<'a> Walk<'a> {
     }
 
     #[inline]
-    unsafe fn normalize(&self, path: &mut [u8], floor: &[u8]) -> bool {
+    unsafe fn normalize(&self, path: *mut u8, floor: &[u8]) -> bool {
         // SAFETY: `path` is a NUL-terminated buffer of max_path_len bytes.
         unsafe {
-            (self.ops.normalize_with_root)(path.as_mut_ptr(), floor.as_ptr(), self.ops.max_path_len)
+            (self.ops.normalize_with_root)(path, floor.as_ptr(), self.ops.max_path_len)
                 >= 0
         }
     }
@@ -246,8 +265,8 @@ impl<'a> Walk<'a> {
 /// `ops` points at a live vtable whose callbacks obey the documented
 /// reference-transfer contract; `path`, `start` and `root_path` are
 /// NUL-terminated; `resolved_out` is valid for `resolved_out_sz` bytes and
-/// `lookup_err` is writable.  On success the returned vnode is referenced and
-/// the caller owns that reference.
+/// has space for `ops.max_path_len` bytes. `lookup_err` is writable. On
+/// success the returned vnode is referenced and the caller owns that reference.
 #[no_mangle]
 pub unsafe extern "C" fn a20_vfs_walk_path(
     ops: *const VfsWalkOps,
@@ -282,9 +301,8 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
      * non-default root. Snapshot other roots before calling into the VFS. */
     let mut start_buf;
     let start: &[u8] = if (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_XDEV)) != 0 {
-        start_buf = [0; SCRATCH];
-        unsafe { load(&mut start_buf, start) };
-        &start_buf
+        start_buf = [MaybeUninit::uninit(); SCRATCH];
+        unsafe { snapshot_boundary(&mut start_buf, start) }
     } else {
         b"/\0"
     };
@@ -292,18 +310,17 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
     let root_path: &[u8] = if unsafe { *root_path == b'/' && *root_path.add(1) == 0 } {
         b"/\0"
     } else {
-        root_buf = [0; SCRATCH];
-        unsafe { load(&mut root_buf, root_path) };
-        &root_buf
+        root_buf = [MaybeUninit::uninit(); SCRATCH];
+        unsafe { snapshot_boundary(&mut root_buf, root_path) }
     };
     let w = Walk { ops, start, root_path };
 
     let out = resolved_out;
     let outsz = resolved_out_sz;
-    // SAFETY: out is valid for outsz bytes.
-    unsafe { load(core::slice::from_raw_parts_mut(out, outsz), path) };
+    // SAFETY: out supplies separate writable storage and path is terminated.
+    unsafe { store_path(out, outsz, path, slen(path)) };
     // SAFETY: out is a NUL-terminated buffer of outsz bytes.
-    if !unsafe { w.normalize(core::slice::from_raw_parts_mut(out, outsz), w.root_path) } {
+    if !unsafe { w.normalize(out, w.root_path) } {
         // SAFETY: lookup_err is writable.
         unsafe { *lookup_err = ENAMETOOLONG };
         return core::ptr::null_mut();
@@ -345,41 +362,29 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
             cur_abs_len = set(&mut cur_abs_path, b"/");
         }
 
-        let mut buf = [0u8; SCRATCH];
-        load(&mut buf, (ops.strip_mount_prefix)(out, mnt));
+        // The suffix points into the writable canonical C string. Advance
+        // only up to its terminator; storage beyond it need not be initialized.
+        let mut component = (ops.strip_mount_prefix)(out, mnt).cast_mut();
 
         let mut depth = 0i32;
         let mut symlink_depth = 0i32;
-        let mut p = 0usize;
-        while buf[p] == b'/' {
-            p += 1;
+        while *component == b'/' {
+            component = component.add(1);
         }
 
-        loop {
-            if buf[p] == 0 {
-                break;
+        while *component != 0 {
+            let mut end = component;
+            while *end != b'/' && *end != 0 {
+                end = end.add(1);
             }
-            // Split off the next component.
-            let mut sep: Option<usize> = None;
-            let mut i = p;
-            while buf[i] != 0 {
-                if buf[i] == b'/' {
-                    sep = Some(i);
-                    break;
-                }
-                i += 1;
-            }
-            if let Some(s) = sep {
-                buf[s] = 0;
-            }
-            let comp_len = i - p;
-            let comp = &buf[p..=i];
+            let has_more = *end == b'/';
+            let comp_len = end.offset_from(component) as usize;
 
             if comp_len == 0 {
                 // empty component: skipped
-            } else if comp_len == 1 && comp[0] == b'.' {
+            } else if comp_len == 1 && *component == b'.' {
                 // ".": skipped
-            } else if comp_len == 2 && comp[0] == b'.' && comp[1] == b'.' {
+            } else if comp_len == 2 && *component == b'.' && *component.add(1) == b'.' {
                 let parent = (ops.vn_parent)(cur);
                 if depth > 0 && !parent.is_null() && parent != cur {
                     (ops.vnode_get)(parent);
@@ -417,7 +422,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         load(&mut pm_path, (ops.mnt_path)(parent_mnt));
                         join_into(&mut new_path, &pm_path[..c_len(&pm_path)],
                                   &parent_rel[..c_len(&parent_rel)]);
-                        if !w.normalize(&mut new_path, w.root_path) {
+                        if !w.normalize(new_path.as_mut_ptr(), w.root_path) {
                             (ops.vnode_put)(cur);
                             *lookup_err = ENAMETOOLONG;
                             return core::ptr::null_mut();
@@ -452,9 +457,18 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     return core::ptr::null_mut();
                 }
                 let mut next = core::ptr::null_mut();
+                // Borrow the component from the canonical path. The lookup
+                // callback consumes a C string, so restore the separator
+                // before processing results or following a symlink.
+                if has_more {
+                    *end = 0;
+                }
                 let r = (ops.lookup_component)(
-                    cur, comp.as_ptr(), ((resolve & RESOLVE_CACHED) != 0) as c_int, &mut next,
+                    cur, component, ((resolve & RESOLVE_CACHED) != 0) as c_int, &mut next,
                 );
+                if has_more {
+                    *end = b'/';
+                }
                 if r < 0 || next.is_null() {
                     (ops.vnode_put)(cur);
                     *lookup_err = if r < 0 { r } else { ENOENT };
@@ -466,7 +480,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
                 let next_type = (ops.vn_type)(cur);
                 if next_type == VFS_FT_SYMLINK
-                    && (resolve & WALK_NOFOLLOW_FINAL == 0 || sep.is_some())
+                    && (resolve & WALK_NOFOLLOW_FINAL == 0 || has_more)
                 {
                     let mut follow = true;
                     if (resolve & RESOLVE_NO_SYMLINKS) != 0 {
@@ -520,15 +534,14 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         let take = core::cmp::min(lt_len, SCRATCH - 1);
                         rest[..take].copy_from_slice(&link_target[..take]);
                         let mut used = take;
-                        if let Some(s) = sep {
-                            // remainder of the original component buffer
-                            let rem_start = s + 1;
-                            let rem_len = c_len(&buf[rem_start..]);
+                        if has_more {
+                            let rem_start = end.add(1);
+                            let rem_len = slen(rem_start);
                             if used + 1 + rem_len < SCRATCH {
                                 rest[used] = b'/';
                                 used += 1;
                                 rest[used..used + rem_len]
-                                    .copy_from_slice(&buf[rem_start..rem_start + rem_len]);
+                                    .copy_from_slice(core::slice::from_raw_parts(rem_start, rem_len));
                                 used += rem_len;
                             }
                         }
@@ -577,7 +590,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     } else {
                         w.root_path
                     };
-                    if !w.normalize(&mut new_path, floor) {
+                    if !w.normalize(new_path.as_mut_ptr(), floor) {
                         (ops.vnode_put)(old);
                         (ops.vnode_put)(parent);
                         *lookup_err = ENAMETOOLONG;
@@ -610,31 +623,28 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     if cur_abs_len == 0 {
                         cur_abs_len = set(&mut cur_abs_path, b"/");
                     }
-                    set(
-                        core::slice::from_raw_parts_mut(out, outsz),
-                        &new_path[..c_len(&new_path)],
-                    );
-                    load(&mut buf, (ops.strip_mount_prefix)(out, new_mnt));
+                    store_path(out, outsz, new_path.as_ptr(), c_len(&new_path));
+                    component = (ops.strip_mount_prefix)(out, new_mnt).cast_mut();
                     (ops.vnode_put)(old);
                     (ops.vnode_put)(parent);
-                    p = 0;
-                    while buf[p] == b'/' {
-                        p += 1;
+                    while *component == b'/' {
+                        component = component.add(1);
                     }
                     continue;
                 }
 
                 if next_type == VFS_FT_DIR {
                     depth += 1;
-                    cur_abs_len = append_component(&mut cur_abs_path, cur_abs_len, &comp[..comp_len]);
+                    let name = core::slice::from_raw_parts(component, comp_len);
+                    cur_abs_len = append_component(&mut cur_abs_path, cur_abs_len, name);
                 }
                 (ops.vnode_put)(parent);
             }
 
-            match sep {
-                Some(s) => p = s + 1,
-                None => break,
+            if !has_more {
+                break;
             }
+            component = end.add(1);
         }
 
         cur
@@ -735,19 +745,12 @@ mod tests {
         if mnt as usize == 0x2000 {
             let s = unsafe { core::slice::from_raw_parts(path, slen(path)) };
             if s.starts_with(b"/sub") {
-                let rest = &s[4..];
-                let rest = if rest.first() == Some(&b'/') { &rest[1..] } else { rest };
-                // point into a static so the pointer stays valid
-                static NUL: u8 = 0;
-                let _ = NUL;
-                unsafe { core::ptr::copy_nonoverlapping(rest.as_ptr(), STRIP_BUF.as_ptr() as *mut u8, rest.len()) };
-                unsafe { STRIP_BUF.as_mut_ptr().add(rest.len()).write(0) };
-                return STRIP_BUF.as_ptr();
+                let prefix = 4 + usize::from(s.get(4) == Some(&b'/'));
+                return unsafe { path.add(prefix) };
             }
         }
         path
     }
-    static mut STRIP_BUF: [u8; 64] = [0u8; 64];
     unsafe extern "C" fn t_mnt_root(mnt: *const c_void) -> *mut c_void {
         if mnt as usize == 0x2000 { as_vn(&SUB) } else { as_vn(&ROOT) }
     }
