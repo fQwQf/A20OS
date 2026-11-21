@@ -19,9 +19,11 @@ int a20_bsd_executor_is_current(void);
 int a20_bsd_executor_call(a20_bsd_executor_job_t job, void *argument);
 void a20_bsd_executor_notify(void);
 
-/* Runs in the owning worker after jobs and whenever NIC/timer/progress work
- * wakes it. Registration must precede start. */
+/* Runs in the owning worker after a bounded group of jobs and whenever
+ * NIC/timer work wakes it. Flush publishes any deferred NIC work after jobs
+ * and after progress, before the worker can sleep. Set before start. */
 void a20_bsd_executor_set_progress(a20_bsd_executor_progress_t progress,
+                                   a20_bsd_executor_progress_t flush,
                                    void *argument);
 
 #endif

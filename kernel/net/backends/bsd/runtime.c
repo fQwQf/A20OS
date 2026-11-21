@@ -53,7 +53,14 @@ typedef struct bsd_nic_slot {
     int has_ip;
 } bsd_nic_slot_t;
 
+struct bsd_nic_io {
+    class_device_t *binding;
+    struct driver_protocol_access batch;
+};
+
 static bsd_nic_slot_t nics[BSD_MAX_NICS];
+/* Executor-owned references to the exact bindings used in this turn. */
+static struct bsd_nic_io nic_io[BSD_MAX_NICS];
 static spinlock_t nic_lock = SPINLOCK_INIT;
 static spinlock_t config_lock = SPINLOCK_INIT;
 static unsigned progress_budget = BSD_RX_BUDGET;
@@ -101,6 +108,17 @@ static class_device_t *binding_get(bsd_nic_slot_t *slot)
     return binding;
 }
 
+static void nic_io_flush(struct bsd_nic_io *io)
+{
+    if (io->batch.endpoint) {
+        const struct driver_net_batch_ops *ops = io->batch.ops;
+        ops->flush(io->batch.device);
+        driver_protocol_end(&io->batch);
+    }
+    class_device_put(io->binding);
+    io->binding = NULL;
+}
+
 static void nic_offline(class_device_t *binding, void *argument)
 {
     bsd_nic_slot_t *slot = argument;
@@ -130,6 +148,7 @@ int a20_bsd_host_nic_bind(void *context, int port_id)
         device_put(device);
         return -ENODEV;
     }
+    nic_io_flush(&nic_io[port_id]);
     uint64_t flags = spin_lock_irqsave(&nic_lock);
     slot->device = device;
     slot->binding = binding;
@@ -149,6 +168,7 @@ void a20_bsd_host_nic_unbind(void *context)
 {
     bsd_nic_slot_t *slot = slot_for_context(context);
     if (!slot) return;
+    nic_io_flush(&nic_io[slot - nics]);
     uint64_t flags = spin_lock_irqsave(&nic_lock);
     class_device_t *binding = slot->binding;
     device_t *device = slot->device;
@@ -161,21 +181,44 @@ void a20_bsd_host_nic_unbind(void *context)
     device_put(device);
 }
 
+static struct bsd_nic_io *nic_io_get(void *context)
+{
+    bsd_nic_slot_t *slot = slot_for_context(context);
+    if (!slot) return NULL;
+    struct bsd_nic_io *io = &nic_io[slot - nics];
+    if (io->binding) return io;
+    io->binding = binding_get(slot);
+    if (!io->binding) return NULL;
+    const struct driver_protocol_requirement required = {
+        DRIVER_PROTOCOL_NET_BATCH, 1, sizeof(struct driver_net_batch_ops), 0,
+    };
+    (void)driver_protocol_begin(io->binding, &required, &io->batch);
+    return io;
+}
+
+static void nic_flush(void *argument)
+{
+    (void)argument;
+    for (unsigned i = 0; i < BSD_MAX_NICS; ++i)
+        nic_io_flush(&nic_io[i]);
+}
+
 int a20_bsd_host_nic_recv(void *context, void *frame, int capacity)
 {
-    class_device_t *binding = binding_get(slot_for_context(context));
-    if (!binding) return -ENETDOWN;
-    int result = class_net_recv(binding, frame, (size_t)capacity);
-    class_device_put(binding);
-    return result;
+    struct bsd_nic_io *io = nic_io_get(context);
+    if (!io) return -ENETDOWN;
+    const struct driver_net_batch_ops *ops = io->batch.ops;
+    return ops ? ops->recv(io->batch.device, frame, (size_t)capacity) :
+                 class_net_recv(io->binding, frame, (size_t)capacity);
 }
 
 int a20_bsd_host_nic_send(void *context, const void *frame, int length)
 {
-    class_device_t *binding = binding_get(slot_for_context(context));
-    if (!binding) return -ENETDOWN;
-    int result = class_net_send(binding, frame, (size_t)length);
-    class_device_put(binding);
+    struct bsd_nic_io *io = nic_io_get(context);
+    if (!io) return -ENETDOWN;
+    const struct driver_net_batch_ops *ops = io->batch.ops;
+    int result = ops ? ops->send(io->batch.device, frame, (size_t)length) :
+                       class_net_send(io->binding, frame, (size_t)length);
     return result == length ? 0 : result < 0 ? result : -EIO;
 }
 
@@ -285,7 +328,7 @@ static void stack_init(void)
     a20_net_config_init();
     netfilter_conntrack_init();
     clock_last = timer_get_ticks();
-    a20_bsd_executor_set_progress(stack_progress, NULL);
+    a20_bsd_executor_set_progress(stack_progress, nic_flush, NULL);
     stack_ready = 1;
 }
 

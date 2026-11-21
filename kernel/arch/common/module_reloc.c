@@ -412,8 +412,10 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
                                 *(uint32_t *)(shadow + sec_load_off +
                                               r->r_offset);
                             uint32_t lo = (uint32_t)off & 0xFFF;
+                            /* S-type imm[11:5] and imm[4:0] are split
+                             * around the register, funct3 and opcode bits. */
                             *(uint32_t *)(shadow + sec_load_off + r->r_offset) =
-                                (insn & 0xFFFFF000) | ((lo & 0x1F) << 7) |
+                                (insn & 0x01FFF07F) | ((lo & 0x1F) << 7) |
                                 (((lo >> 5) & 0x7F) << 25);
                         }
                         break;
