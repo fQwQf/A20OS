@@ -183,10 +183,7 @@ pub unsafe extern "C" fn a20_eventq_cancel_rust(eq: *mut c_void, target: u32) ->
 /// serializes notify/cancel/release; the nested queue lock commits removal
 /// from the owning list. Restarting after each unlink avoids retaining a link
 /// into a node that a concurrent final queue release may free after unlock.
-#[no_mangle]
-pub unsafe extern "C" fn a20_eventq_destroy_object_rust(
-    object: *mut c_void, object_type: u16,
-) {
+unsafe fn destroy_object_watches(object: *mut c_void, matches: impl Fn(u16) -> bool) {
     if object.is_null() { return; }
     loop {
         let bucket_guard = unsafe { BucketGuard::acquire(object) };
@@ -198,7 +195,7 @@ pub unsafe extern "C" fn a20_eventq_destroy_object_rust(
             let node = unsafe { *link };
             if node.is_null() { break; }
             let entry = unsafe { (*node).entry };
-            if unsafe { (*node).object == object && (*entry).target_type == object_type } {
+            if unsafe { (*node).object == object && matches((*entry).target_type) } {
                 let eq = unsafe { (*entry).owner_queue };
                 if unsafe { a20_eventq_destroy_try_ref(eq) } == 0 {
                     // Final release owns this still-linked node. Keep scanning
@@ -247,6 +244,24 @@ pub unsafe extern "C" fn a20_eventq_destroy_object_rust(
             drop(bucket_guard);
             break;
         }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn a20_eventq_destroy_object_rust(
+    object: *mut c_void, object_type: u16,
+) {
+    unsafe { destroy_object_watches(object, |kind| kind == object_type) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn a20_eventq_destroy_types_rust(
+    object: *mut c_void, type_mask: u32,
+) {
+    unsafe {
+        destroy_object_watches(object, |kind| {
+            kind < u32::BITS as u16 && (type_mask & (1 << kind)) != 0
+        })
     }
 }
 
@@ -550,9 +565,47 @@ mod tests {
     }
 
     #[test]
+    fn alias_retirement_removes_matching_types_from_one_bucket() {
+        FREED.store(0, Ordering::SeqCst);
+        NODE_FREED.store(0, Ordering::SeqCst);
+        WOKEN.store(0, Ordering::SeqCst);
+        DESTROY_REF_OK.store(1, Ordering::SeqCst);
+        DESTROY_REF_FAIL_EQ.store(0, Ordering::SeqCst);
+        DESTROY_PUTS.store(0, Ordering::SeqCst);
+        let object = 0x8000usize as *mut c_void;
+        let mut queue = empty_queue(core::ptr::null_mut(), 3);
+        let owner = (&mut queue as *mut FakeQueue).cast();
+        let mut remain = watch(31, object as usize, core::ptr::null_mut());
+        remain.target_type = 9;
+        remain.owner_queue = owner;
+        let mut pipe = watch(32, object as usize, &mut remain);
+        pipe.target_type = 6;
+        pipe.owner_queue = owner;
+        let mut file = watch(33, object as usize, &mut pipe);
+        file.target_type = 3;
+        file.owner_queue = owner;
+        queue.head = &mut file;
+        let mut excluded = HashNode {
+            object, entry: &mut remain, next: core::ptr::null_mut(),
+        };
+        let mut pipe_node = HashNode { object, entry: &mut pipe, next: &mut excluded };
+        let mut file_node = HashNode { object, entry: &mut file, next: &mut pipe_node };
+        unsafe { DESTROY_HEAD = &mut file_node; }
+
+        unsafe { a20_eventq_destroy_types_rust(object, (1 << 3) | (1 << 6)); }
+
+        assert_eq!(unsafe { DESTROY_HEAD }, &mut excluded as *mut HashNode);
+        assert_eq!(queue.head, &mut remain as *mut WatchEntry);
+        assert_eq!(queue.count, 1);
+        assert_eq!(NODE_FREED.load(Ordering::SeqCst), 2);
+        assert_eq!(FREED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn object_destroy_leaves_detached_entry_for_queue_release_owner() {
         FREED.store(0, Ordering::SeqCst);
         NODE_FREED.store(0, Ordering::SeqCst);
+        DESTROY_PUTS.store(0, Ordering::SeqCst);
         WOKEN.store(0, Ordering::SeqCst);
         DESTROY_REF_OK.store(0, Ordering::SeqCst);
         DESTROY_REF_FAIL_EQ.store(0, Ordering::SeqCst);

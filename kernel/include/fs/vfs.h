@@ -294,6 +294,7 @@ typedef struct vfile {
      * it follows the open-file object across dup/fork and is never cleared by
      * closing one descriptor alias. */
     uint8_t         envelope_kind;
+    uint8_t         envelope_shadowed; /* sticky after a successful grant */
     uint8_t         mount_open_counted;
     uint8_t         shutdown_registered;
     uint8_t         shutdown_deferred_close;
