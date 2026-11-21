@@ -493,6 +493,15 @@ int      vfs_open_vnode(struct vnode *vn, int flags);
 int      vfs_read(int fd, char *buf, size_t count);
 int      vfs_write(int fd, const char *buf, size_t count);
 int      vfs_read_file(vfile_t *vf, char *buf, size_t count);
+struct vfs_read_staging {
+    char *buffer;
+    size_t copied;
+};
+/* With offset_locked or a private position, a resident prefix may go
+ * directly into buf. The caller copies the staged remainder out. */
+int      vfs_read_user(vfile_t *vf, char *buf, size_t count, bool offset_locked,
+                        size_t *position, struct vfs_read_staging *staging);
+bool     vfs_pread_uses_page_cache(const vfile_t *vf);
 int      vfs_write_file(vfile_t *vf, const char *buf, size_t count);
 int      vfs_pread(int fd, char *buf, size_t count, uint64_t offset);
 int      vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset);

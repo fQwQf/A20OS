@@ -154,43 +154,51 @@ out:
     return result;
 }
 
-static int64_t read_into_user(vfile_t *vf, char *buf, size_t count, int locked)
+static int64_t read_into_user(vfile_t *vf, char *buf, size_t count, int locked,
+                              size_t *position)
 {
     if (!vf)
         return -EBADF;
 
     /*
-     * Read through a kernel buffer and copy to user afterwards, releasing the
-     * shared-offset lock between the two.  copy_to_user() can fault in a
-     * missing page, and if that page backs a mapping of the same file the
-     * fault handler may re-enter the file read and take vf->offset_lock again
-     * - a self-deadlock (LOCK-STALL owner == waiter in sys_read).  The lock
-     * therefore never covers a user access.  `locked` is set when the caller
-     * (pread64) already holds offset_lock for a fixed-offset read.
+     * Resident copies cannot fault and can advance the file offset under its
+     * lock. Stage other data for the faulting copy to user. For read(), unlock
+     * first so faulting in a mapping of the source can read the same file.
+     * pread64 supplies a position, or passes locked for backends which need
+     * a temporary seek.
      */
     if (count == 0)
         /* Still a real operation: cf. the zero-length write TUN uses to report
          * carrier state.  A no-op here would swallow that probe. */
         return vfs_write_file(vf, "", 0);
 
-    int lock_offset = !locked && linux_vfile_uses_shared_offset(vf);
+    int lock_offset = !position && !locked && linux_vfile_uses_shared_offset(vf);
     int64_t total = 0;
     while ((size_t)total < count) {
         size_t chunk = count - (size_t)total;
         if (chunk > LINUX_IO_CHUNK_SIZE)
             chunk = LINUX_IO_CHUNK_SIZE;
-        char *kbuf = proc_scratch_buffer(chunk);
-        if (!kbuf)
-            return total > 0 ? total : -ENOMEM;
-        if (lock_offset)
-            mutex_lock(&vf->offset_lock);
-        int64_t n = vfs_read_file(vf, kbuf, chunk);
-        if (lock_offset)
-            mutex_unlock(&vf->offset_lock);
+        struct vfs_read_staging staging = {0};
+        int n;
+        if (locked || lock_offset || position) {
+            if (lock_offset)
+                mutex_lock(&vf->offset_lock);
+            n = vfs_read_user(vf, buf + total, chunk, locked || lock_offset,
+                               position, &staging);
+            if (lock_offset)
+                mutex_unlock(&vf->offset_lock);
+        } else {
+            staging.buffer = proc_scratch_buffer(chunk);
+            n = staging.buffer ? vfs_read_file(vf, staging.buffer, chunk) : -ENOMEM;
+        }
         if (n <= 0)
             return total > 0 ? total : n;
-        if (copy_to_user(buf + total, kbuf, (size_t)n) < 0)
+        size_t remaining = (size_t)n - staging.copied;
+        if (staging.buffer && remaining &&
+            copy_to_user(buf + total + staging.copied, staging.buffer, remaining) < 0) {
+            total += staging.copied;
             return total > 0 ? total : -EFAULT;
+        }
         total += n;
         if ((size_t)n < chunk)
             break;
@@ -310,7 +318,7 @@ int64_t sys_read(int fd, char *buf, size_t count) {
     if (ret)
         return ret;
     ret = o_direct_check(vf, buf, count);
-    int64_t r = ret < 0 ? ret : read_into_user(vf, buf, count, 0);
+    int64_t r = ret < 0 ? ret : read_into_user(vf, buf, count, 0, NULL);
     vfs_put_file(vf);
     return r;
 }
@@ -367,6 +375,12 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
         }
     }
 
+    if (vfs_pread_uses_page_cache(vf)) {
+        size_t position = (size_t)off;
+        int64_t result = read_into_user(vf, buf, count, 0, &position);
+        vfs_put_file(vf);
+        return result;
+    }
     mutex_lock(&vf->offset_lock);
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     if (saved < 0) {
@@ -380,7 +394,7 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
         vfs_put_file(vf);
         return seek_r;
     }
-    int64_t total = read_into_user(vf, buf, count, 1);
+    int64_t total = read_into_user(vf, buf, count, 1, NULL);
     long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
     mutex_unlock(&vf->offset_lock);
     vfs_put_file(vf);
@@ -600,7 +614,7 @@ int64_t sys_readv(int fd, const void *iov, int iovcnt) {
         if (!v.base || v.len == 0) continue;
         int ar = o_direct_check(vf, v.base, v.len);
         if (ar < 0) { total = ar; break; }
-        int64_t n = read_into_user(vf, v.base, v.len, 0);
+        int64_t n = read_into_user(vf, v.base, v.len, 0, NULL);
         if (n <= 0) { total = total > 0 ? total : n; break; }
         total += n;
         if ((size_t)n < v.len) break;

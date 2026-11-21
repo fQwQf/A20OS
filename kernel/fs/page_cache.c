@@ -7,6 +7,7 @@
 #include "core/perf.h"
 #include "core/string.h"
 #include "core/lock_counters.h"
+#include "sys/usercopy.h"
 
 /*
  * Page-cache state transactions. Rust owns miss publication and duplicate
@@ -847,7 +848,7 @@ static void page_cache_file_write_perf(void *ctx, size_t updated)
     a20_perf_add(A20_PERF_PCACHE_WRITE_UPDATE_PAGES,updated);
 }
 
-int page_cache_read_vfile(vfile_t *vf, char *buf, size_t count)
+int page_cache_read_vfile(vfile_t *vf, char *buf, size_t count, size_t *position)
 {
     if (!vf || !vf->vnode || !buf)
         return -EINVAL;
@@ -858,12 +859,67 @@ int page_cache_read_vfile(vfile_t *vf, char *buf, size_t count)
     if (count == 0)
         return 0;
 
-    return (int)a20_pagecache_read_transaction(
-        vf,vf->vnode->size,vf->offset,(uint8_t *)buf,count,
+    size_t start = position ? *position : vf->offset;
+    int result = (int)a20_pagecache_read_transaction(
+        vf,vf->vnode->size,start,(uint8_t *)buf,count,
         page_cache_file_read_cached,page_cache_file_get,
         page_cache_file_ready,page_cache_file_fill,
         page_cache_file_readahead,page_cache_file_resumes,
-        page_cache_file_record_end,page_cache_file_put,page_cache_file_seek);
+        page_cache_file_record_end,page_cache_file_put,
+        position ? NULL : page_cache_file_seek);
+    if (position && result > 0)
+        *position += (size_t)result;
+    return result;
+}
+
+struct page_cache_user_read {
+    vfile_t *file;
+    size_t start;
+};
+
+static size_t page_cache_copy_to_resident(void *ctx, void *alias, size_t offset,
+                                         size_t count)
+{
+    struct page_cache_user_read *read = ctx;
+    uint8_t *dst = alias;
+    size_t copied = 0;
+    while (copied < count) {
+        size_t pos = read->start + offset + copied;
+        size_t page_offset = pos & (PAGE_SIZE - 1);
+        size_t chunk = MIN(count - copied, PAGE_SIZE - page_offset);
+        if (!page_cache_file_read_cached(read->file, pos / PAGE_SIZE,
+                                         page_offset, dst + copied, chunk))
+            break;
+        copied += chunk;
+    }
+    return copied;
+}
+
+int page_cache_read_user_resident(vfile_t *vf, char *buf, size_t count,
+                                  size_t *position, bool *complete)
+{
+    struct page_cache_user_read read = {
+        .file = vf, .start = position ? *position : vf->offset,
+    };
+    size_t size = vf->vnode->size;
+    if (read.start >= size || count == 0)
+        return 0;
+
+    size_t wanted = MIN(count, size - read.start);
+    bool denied;
+    long copied = copy_to_user_resident(buf, wanted,
+                                        page_cache_copy_to_resident, &read, &denied);
+    if (copied <= 0)
+        return copied < 0 ? (int)copied : -EAGAIN;
+
+    size_t end = read.start + (size_t)copied;
+    *complete = denied || (size_t)copied == wanted;
+    page_cache_record_read_end(vf, (end - 1) / PAGE_SIZE);
+    if (position)
+        *position = end;
+    else
+        page_cache_file_seek(vf, end);
+    return (int)copied;
 }
 
 int page_cache_write_vfile(vfile_t *vf, const char *buf, size_t count)

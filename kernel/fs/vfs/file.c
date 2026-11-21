@@ -68,16 +68,35 @@ static int vfs_file_uses_buffered_write(vnode_t *vn)
         (vn->ops && vn->ops->writepage) ? 1 : 0);
 }
 
-static int vfs_read_file_impl(vfile_t *vf, char *buf, size_t count)
+static bool vfs_pread_supported(const vfile_t *vf, int flags)
+{
+    vnode_t *vn = vf->vnode;
+    /* readpage() gets a vnode and index. Backends that fill by seek/read
+     * still need to serialize changes to the open file description. */
+    return !(flags & O_DIRECT) && vn && vn->type == VFS_FT_REGULAR &&
+           vn->ops && vn->ops->readpage && vf->ops && vf->ops->read && vf->ops->lseek;
+}
+
+bool vfs_pread_uses_page_cache(const vfile_t *vf)
+{
+    return vf && vfs_pread_supported(vf, __atomic_load_n(&vf->flags, __ATOMIC_RELAXED));
+}
+
+static int vfs_read_target(vfile_t *vf, char *buf, size_t count,
+                           bool offset_locked, size_t *position,
+                           struct vfs_read_staging *staging)
 {
     if (!vf)
         return -EBADF;
     if (vf->backend_close_done)
         return -ESHUTDOWN;
+    int flags = __atomic_load_n(&vf->flags, __ATOMIC_RELAXED);
     if ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
-        !vfs_should_read(vf->flags))
+        !vfs_should_read(flags))
         return -EBADF;
-    if (vfs_file_uses_page_cache(vf->vnode) && (vf->flags & O_DIRECT)) {
+    if (position && !vfs_pread_supported(vf, flags))
+        return -EOPNOTSUPP;
+    if (vfs_file_uses_page_cache(vf->vnode) && (flags & O_DIRECT)) {
         page_cache_writeback_vnode(vf->vnode, NULL, NULL);
         long cur_off = (long)vf->offset;
         page_cache_invalidate_uptodate_range(vf->vnode, (uint64_t)cur_off,
@@ -85,9 +104,12 @@ static int vfs_read_file_impl(vfile_t *vf, char *buf, size_t count)
     }
     int has_mmap_cache = vf->vnode && vf->vnode->ops &&
                          vf->vnode->ops->readpage;
-    if ((vfs_file_uses_page_cache(vf->vnode) || has_mmap_cache) &&
-        !(vf->flags & O_DIRECT) &&
-        vf->ops && vf->ops->read && vf->ops->lseek) {
+    bool cached = (vfs_file_uses_page_cache(vf->vnode) || has_mmap_cache) &&
+                  !(flags & O_DIRECT) &&
+                  vf->ops && vf->ops->read && vf->ops->lseek;
+    int result;
+    size_t copied = 0;
+    if (cached) {
         /*
          * MAP_SHARED writers update the canonical cache frame directly.
          * Harvest hardware dirty bits before deciding whether the cached page
@@ -95,20 +117,42 @@ static int vfs_read_file_impl(vfile_t *vf, char *buf, size_t count)
          * page from disk and overwrite newer mmap data.
          */
         mm_sync_shared_dirty_for_vnode(vf->vnode);
-        int r = page_cache_read_vfile(vf, buf, count);
-        if (r != -ENOSYS) {
-            if (r > 0)
-                proc_io_account((uint64_t)r, 0, 0, 0);
-            return r;
+        if (staging && (offset_locked || position) &&
+            vf->vnode->type == VFS_FT_REGULAR) {
+            bool complete = false;
+            result = page_cache_read_user_resident(vf, buf, count, position, &complete);
+            if (result > 0)
+                staging->copied = (size_t)result;
+            if (result != -EAGAIN && (result <= 0 || complete))
+                goto out;
+            if (result > 0) {
+                copied = staging->copied;
+                count -= copied;
+            }
         }
     }
-    if (vf->ops && vf->ops->read) {
-        int r = vf->ops->read(vf, buf, count);
-        if (r > 0)
-            proc_io_account((uint64_t)r, 0, 0, 0);
-        return r;
+    if (staging) {
+        staging->buffer = proc_scratch_buffer(count);
+        if (!staging->buffer) {
+            result = -ENOMEM;
+            goto out;
+        }
+        buf = staging->buffer;
     }
-    return -EBADF;
+    result = cached ? page_cache_read_vfile(vf, buf, count, position) : -ENOSYS;
+    if (!position && result == -ENOSYS)
+        result = vf->ops && vf->ops->read ? vf->ops->read(vf, buf, count) : -EBADF;
+out:
+    if (copied)
+        result = (int)copied + (result > 0 ? result : 0);
+    if (result > 0)
+        proc_io_account((uint64_t)result, 0, 0, 0);
+    return result;
+}
+
+static int vfs_read_file_impl(vfile_t *vf, char *buf, size_t count)
+{
+    return vfs_read_target(vf, buf, count, false, NULL, NULL);
 }
 
 /* Anonymous IPC/character-device I/O does not access mount data. Holding the
@@ -243,6 +287,30 @@ int vfs_read_file(vfile_t *vf, char *buf, size_t count) {
     a20_trace_end(span, ret);
     return ret;
 }
+static int vfs_read_traced(vfile_t *vf, char *buf, size_t count, bool offset_locked,
+                           size_t *position, struct vfs_read_staging *staging)
+{
+    a20_trace_token_t span = a20_trace_begin(A20_TRACE_IO, count,
+                                      (uint64_t)proc_task_pid(proc_current()) << 1);
+    bool gated = vfs_rw_needs_mount_gate(vf);
+    int ret = gated ? mntns_fileop_enter() : 0;
+    if (ret == 0) {
+        ret = vfs_read_target(vf, buf, count, offset_locked, position, staging);
+        if (gated)
+            mntns_fileop_leave();
+    }
+    a20_trace_end(span, ret);
+    return ret;
+}
+
+int vfs_read_user(vfile_t *vf, char *buf, size_t count, bool offset_locked,
+                  size_t *position, struct vfs_read_staging *staging)
+{
+    *staging = (struct vfs_read_staging){0};
+    if (!count)
+        return 0;
+    return vfs_read_traced(vf, buf, count, offset_locked, position, staging);
+}
 int vfs_write_file(vfile_t *vf, const char *buf, size_t count) {
     a20_trace_token_t span = a20_trace_begin(A20_TRACE_IO, count, ((uint64_t)proc_task_pid(proc_current()) << 1) | 1);
     int ret = vfs_write_file_gated(vf, buf, count);
@@ -272,6 +340,10 @@ int vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset)
     if (!buf && count) return -EFAULT;
     if (offset > (uint64_t)__LONG_MAX__) return -EINVAL;
     if (!vf->vnode || !vf->ops || !vf->ops->lseek) return -ESPIPE;
+    if (vfs_pread_uses_page_cache(vf)) {
+        size_t position = (size_t)offset;
+        return vfs_read_traced(vf, buf, count, false, &position, NULL);
+    }
     mutex_lock(&vf->offset_lock);
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     int result = (int)saved;

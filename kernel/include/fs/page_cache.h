@@ -91,7 +91,9 @@ void page_cache_mark_uptodate(page_cache_page_t *page);
 void page_cache_mark_dirty(page_cache_page_t *page);
 void page_cache_mark_clean(page_cache_page_t *page);
 int  page_cache_is_uptodate(page_cache_page_t *page);
-int  page_cache_read_vfile(vfile_t *vf, char *buf, size_t count);
+int  page_cache_read_vfile(vfile_t *vf, char *buf, size_t count, size_t *position);
+int  page_cache_read_user_resident(vfile_t *vf, char *buf, size_t count,
+                                   size_t *position, bool *complete);
 int  page_cache_write_vfile(vfile_t *vf, const char *buf, size_t count);
 int  page_cache_fill_vfile_page(vfile_t *vf, page_cache_page_t *page);
 int  page_cache_fill_vfile_pages(vfile_t *vf, page_cache_page_t **pages,

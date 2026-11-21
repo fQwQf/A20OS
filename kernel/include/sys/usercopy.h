@@ -17,6 +17,18 @@ long copy_from_user(void *dst, const void *src, size_t n);
 /* Non-tearing acquire snapshot for one aligned futex-sized word. */
 int user_read_u32_atomic(const uint32_t *src, uint32_t *out);
 long copy_to_user(void *dst, const void *src, size_t n);
+/*
+ * Transfer to resident writable user memory without faulting. The writer
+ * receives a temporary kernel alias and the offset within the destination.
+ * It must not sleep and must return the number of bytes written (at most
+ * count). A short result stops the copy. A missing page or shared-file
+ * destination may require a fallback. `denied` reports a protection error
+ * even when a prefix was transferred before the denied page.
+ */
+typedef size_t (*usercopy_writer_t)(void *ctx, void *alias, size_t offset,
+                                     size_t count);
+long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
+                            void *ctx, bool *denied);
 /* Copy fields in two record arrays, leaving every other user byte intact. */
 int copy_to_user_fields(void *dst, size_t dst_stride, const void *src,
                         size_t src_stride, size_t width, size_t count);

@@ -1459,6 +1459,68 @@ long copy_to_user(void *dst, const void *src, size_t n) {
     return usercopy_current((uintptr_t)dst, (void *)src, n, true);
 }
 
+long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
+                            void *ctx, bool *denied)
+{
+    *denied = false;
+#ifdef CONFIG_NOMMU
+    (void)dst;
+    (void)count;
+    (void)write;
+    (void)ctx;
+    return 0;
+#else
+    task_t *task = proc_current();
+    uintptr_t address = (uintptr_t)dst;
+    if (!task || !user_range_ok(address, count))
+        return -EFAULT;
+    mm_struct_t *mm = usercopy_pin_mm(task);
+    if (!mm)
+        return -EFAULT;
+
+    size_t copied = 0;
+    int result = 0;
+    while (copied < count) {
+        uint64_t flags = spin_lock_irqsave(&task->park_lock);
+        if (task->mm != mm || !mm->pgdir || task->pgdir != mm->pgdir) {
+            spin_unlock_irqrestore(&task->park_lock, flags);
+            result = -EFAULT;
+            break;
+        }
+        spin_lock(&mm->lock);
+        spin_unlock(&task->park_lock);
+        /* The writer can neither fault nor wait for I/O. Copy at most four
+         * base pages before giving other address-space users the lock. */
+        size_t limit = 4 * PAGE_SIZE - ((address + copied) & (PAGE_SIZE - 1));
+        size_t end = copied + MIN(limit, count - copied);
+        while (copied < end) {
+            pte_t *pte;
+            void *alias;
+            bool shared_write;
+            vaddr_t va = address + copied;
+            result = usercopy_resident_page_locked(mm, va, true, &pte,
+                                                    &alias, &shared_write);
+            if (result || shared_write)
+                break;
+
+            size_t chunk = MIN(end - copied, PAGE_SIZE - (va & (PAGE_SIZE - 1)));
+            size_t written = write(ctx, alias, copied, chunk);
+            if (written)
+                *pte |= PTE_A | PTE_D;
+            copied += written;
+            if (written != chunk)
+                break;
+        }
+        spin_unlock_irqrestore(&mm->lock, flags);
+        if (copied != end)
+            break;
+    }
+    mm_destroy(mm);
+    *denied = result < 0;
+    return copied ? (long)copied : (result < 0 ? result : 0);
+#endif
+}
+
 int copy_to_user_fields(void *dst, size_t dst_stride, const void *src,
                         size_t src_stride, size_t width, size_t count)
 {
