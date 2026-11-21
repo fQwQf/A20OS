@@ -91,7 +91,10 @@ void page_cache_mark_uptodate(page_cache_page_t *page);
 void page_cache_mark_dirty(page_cache_page_t *page);
 void page_cache_mark_clean(page_cache_page_t *page);
 int  page_cache_is_uptodate(page_cache_page_t *page);
+/* A NULL buffer fills/checks the cache and advances the position without copying. */
 int  page_cache_read_vfile(vfile_t *vf, char *buf, size_t count, size_t *position);
+/* Copy the available prefix without waiting for a cache fill. */
+size_t page_cache_copy_ready(vfile_t *vf, char *buf, size_t position, size_t count);
 int  page_cache_read_user_resident(vfile_t *vf, char *buf, size_t count,
                                    size_t *position, bool *complete);
 int  page_cache_write_vfile(vfile_t *vf, const char *buf, size_t count);

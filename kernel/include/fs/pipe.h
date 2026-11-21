@@ -17,9 +17,12 @@ int pipe_get_available(vfile_t *vf);
 int pipe_get_size(vfile_t *vf);
 int pipe_set_size(vfile_t *vf, size_t size);
 int pipe_peek(vfile_t *vf, char *buf, size_t count);
-/* Check transfer errors without staging data. With wait, also wait for space
- * on a blocking endpoint. */
-int pipe_check_transfer(vfile_t *vf, bool wait);
+/* Wait for space on a blocking endpoint and return its available byte count.
+ * The returned space is a snapshot and can be consumed by another writer. */
+int pipe_transfer_room(vfile_t *vf);
 int pipe_write_transfer(vfile_t *vf, const char *buf, size_t count);
+/* Copy ready file pages into available pipe space without sleeping. */
+int pipe_write_cached_file(vfile_t *vf, vfile_t *source, size_t position,
+                            size_t count);
 
 #endif /* _FS_PIPE_H */

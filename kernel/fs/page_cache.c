@@ -808,9 +808,27 @@ static int page_cache_file_read_cached(void *ctx, uint64_t index, size_t offset,
     page_cache_page_t *page = page_cache_lock_ready(vf->vnode, index, &bucket, &flags);
     if (!page)
         return 0;
-    memcpy(dst, (const uint8_t *)page->data + offset, count);
+    if (dst)
+        memcpy(dst, (const uint8_t *)page->data + offset, count);
     page_cache_state_bucket_unlock(bucket, flags);
     return 1;
+}
+
+size_t page_cache_copy_ready(vfile_t *vf, char *buf, size_t position, size_t count)
+{
+    size_t done = 0;
+    while (done < count) {
+        size_t pos = position + done;
+        size_t page_off = pos & (PAGE_SIZE - 1);
+        size_t chunk = MIN(count - done, PAGE_SIZE - page_off);
+        if (!page_cache_file_read_cached(vf, pos / PAGE_SIZE, page_off,
+                                         (uint8_t *)buf + done, chunk))
+            break;
+        done += chunk;
+    }
+    if (done)
+        page_cache_record_read_end(vf, position + done);
+    return done;
 }
 
 static int page_cache_fill_window(void *ctx, page_cache_page_t **pages,
@@ -863,7 +881,7 @@ static void page_cache_file_write_perf(void *ctx, size_t updated)
 
 int page_cache_read_vfile(vfile_t *vf, char *buf, size_t count, size_t *position)
 {
-    if (!vf || !vf->vnode || !buf)
+    if (!vf || !vf->vnode)
         return -EINVAL;
     if (!vf->ops || !vf->ops->read || !vf->ops->lseek)
         return -ENOSYS;

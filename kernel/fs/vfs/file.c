@@ -364,6 +364,29 @@ int vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset)
     return result;
 }
 
+static int vfs_sendfile_cached_pipe(vfile_t *in, vfile_t *out, size_t position,
+                                    size_t count)
+{
+    int result = mntns_fileop_enter();
+    if (result < 0)
+        return result;
+    a20_trace_token_t span = a20_trace_begin(A20_TRACE_IO, count,
+                                              (uint64_t)proc_task_pid(proc_current()) << 1);
+    int flags = __atomic_load_n(&in->flags, __ATOMIC_RELAXED);
+    size_t size = in->vnode->size;
+    if (!vfs_pread_supported(in, flags)) {
+        result = -EOPNOTSUPP;
+    } else if (position < size) {
+        mm_sync_shared_dirty_for_vnode(in->vnode);
+        result = pipe_write_cached_file(out, in, position, MIN(count, size - position));
+        if (result > 0)
+            proc_io_account((uint64_t)result, (uint64_t)result, 0, 0);
+    }
+    a20_trace_end(span, result);
+    mntns_fileop_leave();
+    return result;
+}
+
 int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
 {
     if (!vfs_should_read(in->flags) || !vfs_should_write(out->flags) ||
@@ -382,6 +405,7 @@ int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
 
     bool positioned = vfs_pread_uses_page_cache(in);
     bool to_pipe = vfs_is_pipe_vfile(out);
+    bool discard = positioned && devfs_write_discards_payload(out);
     /* An explicit cached read never changes the input description. Order the
      * remaining locks so concurrent transfers in opposite directions agree. */
     mutex_t *first = (!offset || !positioned) && !vfs_is_procfs_vfile(in) ?
@@ -414,13 +438,27 @@ int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
             result = -EOVERFLOW;
             break;
         }
-        if (cached_to_pipe && (__atomic_load_n(&out->flags, __ATOMIC_RELAXED) & O_NONBLOCK)) {
-            result = pipe_check_transfer(out, false);
+        if (cached_to_pipe) {
+            result = pipe_transfer_room(out);
             if (result < 0)
                 break;
+            /* Avoid staging bytes the pipe could not currently accept. */
+            chunk = MIN(chunk, (size_t)result);
+            if (pos < in->vnode->size) {
+                result = vfs_sendfile_cached_pipe(in, out, pos, chunk);
+                if (result != 0) {
+                    if (result > 0) {
+                        total += (size_t)result;
+                        pos = (size_t)start + total;
+                    }
+                    break;
+                }
+            }
         }
-        if (!buf) {
-            buf = proc_scratch_buffer(limit);
+        /* A discard device needs only the readable byte count. The source
+         * still runs through the cache so disk errors and EOF are observed. */
+        if (!buf && !discard) {
+            buf = proc_scratch_buffer(cached_to_pipe ? chunk : limit);
             if (!buf) {
                 result = -ENOMEM;
                 break;
@@ -445,13 +483,6 @@ int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
         }
         if (n <= 0) {
             result = n;
-            /* At EOF the destination still takes precedence for a full or
-             * broken pipe, as in the regular-file splice path on Linux. */
-            if (n == 0 && cached_to_pipe) {
-                int room = pipe_check_transfer(out, true);
-                if (room < 0)
-                    result = room;
-            }
             break;
         }
         result = to_pipe ? pipe_write_transfer(out, buf, (size_t)n) :
