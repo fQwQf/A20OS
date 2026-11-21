@@ -94,19 +94,26 @@ static int vfs_read_target(vfile_t *vf, char *buf, size_t count,
     if ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
         !vfs_should_read(flags))
         return -EBADF;
-    if (position && !vfs_pread_supported(vf, flags))
-        return -EOPNOTSUPP;
-    if (vfs_file_uses_page_cache(vf->vnode) && (flags & O_DIRECT)) {
-        page_cache_writeback_vnode(vf->vnode, NULL, NULL);
-        long cur_off = (long)vf->offset;
-        page_cache_invalidate_uptodate_range(vf->vnode, (uint64_t)cur_off,
-                                              (uint64_t)(cur_off + count));
+    bool cached;
+    if (position) {
+        /* Every backend admitted to positioned I/O already has readpage. */
+        if (!vfs_pread_supported(vf, flags))
+            return -EOPNOTSUPP;
+        cached = true;
+    } else if (flags & O_DIRECT) {
+        if (vfs_file_uses_page_cache(vf->vnode)) {
+            page_cache_writeback_vnode(vf->vnode, NULL, NULL);
+            long cur_off = (long)vf->offset;
+            page_cache_invalidate_uptodate_range(vf->vnode, (uint64_t)cur_off,
+                                                  (uint64_t)(cur_off + count));
+        }
+        cached = false;
+    } else {
+        vnode_t *vn = vf->vnode;
+        bool has_readpage = vn && vn->ops && vn->ops->readpage;
+        cached = vf->ops && vf->ops->read && vf->ops->lseek &&
+                 (has_readpage || vfs_file_uses_page_cache(vn));
     }
-    int has_mmap_cache = vf->vnode && vf->vnode->ops &&
-                         vf->vnode->ops->readpage;
-    bool cached = (vfs_file_uses_page_cache(vf->vnode) || has_mmap_cache) &&
-                  !(flags & O_DIRECT) &&
-                  vf->ops && vf->ops->read && vf->ops->lseek;
     int result;
     size_t copied = 0;
     if (cached) {
