@@ -28,8 +28,10 @@ extern page_cache_page_t *a20_pagecache_free_take(page_cache_page_t **free_head,
 extern void a20_pagecache_hash_insert(page_cache_page_t **hash, page_cache_page_t *page);
 extern void a20_pagecache_hash_remove(page_cache_page_t **hash, page_cache_page_t *page,
                                       void (*account)(size_t));
-extern page_cache_page_t *a20_pagecache_find(page_cache_page_t **hash, vnode_t *vn,
-                                             uint64_t index, void (*account)(size_t));
+extern page_cache_page_t *a20_pagecache_find_hashed(page_cache_page_t **hash,
+                                                    uint32_t hash_index,
+                                                    vnode_t *vn, uint64_t index,
+                                                    void (*account)(size_t));
 extern void a20_pagecache_mapping_insert(page_cache_page_t *page);
 extern void a20_pagecache_mapping_remove(page_cache_page_t *page);
 extern void a20_pagecache_dirty_insert(page_cache_page_t *page,
@@ -778,26 +780,37 @@ pfn_t page_cache_pfn(page_cache_page_t *page)
 static page_cache_page_t *page_cache_file_get(void *ctx, uint64_t index, int create)
 { vfile_t *vf=ctx; return page_cache_get(vf->vnode,index,create); }
 
+/* The returned page stays protected by its bucket lock until the copy ends. */
+static page_cache_page_t *page_cache_lock_ready(vnode_t *vn, uint64_t index,
+                                                uint32_t *bucket, uint64_t *flags)
+{
+    if (!g_initialized)
+        return NULL;
+    uint32_t hash_index = a20_pagecache_hash_key(vn, index);
+    *bucket = hash_index & (PAGE_CACHE_BUCKET_LOCKS - 1);
+    *flags = page_cache_state_bucket_lock(*bucket);
+    page_cache_page_t *page = a20_pagecache_find_hashed(g_hash, hash_index, vn,
+                                                       index, page_cache_state_scan_bridge);
+    if (!page_cache_is_uptodate(page)) {
+        page_cache_state_bucket_unlock(*bucket, *flags);
+        return NULL;
+    }
+    page->accessed = 1;
+    return page;
+}
+
 static int page_cache_file_read_cached(void *ctx, uint64_t index, size_t offset,
                                        uint8_t *dst, size_t count)
 {
-    if (!g_initialized)
-        return 0;
     vfile_t *vf = ctx;
-    vnode_t *vn = vf->vnode;
-    uint32_t bucket = a20_pagecache_hash_key(vn, index) & (PAGE_CACHE_BUCKET_LOCKS - 1);
-    uint64_t flags = page_cache_state_bucket_lock(bucket);
-    page_cache_page_t *page = a20_pagecache_find(g_hash, vn, index,
-                                                page_cache_state_scan_bridge);
-    int ready = page_cache_is_uptodate(page);
-    if (ready) {
-        /* Bucket membership keeps this frame alive through the bounded
-         * kernel-buffer copy. A fill or a user mapping needs a separate pin. */
-        page->accessed = 1;
-        memcpy(dst, (const uint8_t *)page->data + offset, count);
-    }
+    uint32_t bucket;
+    uint64_t flags;
+    page_cache_page_t *page = page_cache_lock_ready(vf->vnode, index, &bucket, &flags);
+    if (!page)
+        return 0;
+    memcpy(dst, (const uint8_t *)page->data + offset, count);
     page_cache_state_bucket_unlock(bucket, flags);
-    return ready;
+    return 1;
 }
 
 static int page_cache_fill_window(void *ctx, page_cache_page_t **pages,
@@ -877,20 +890,35 @@ struct page_cache_user_read {
     size_t start;
 };
 
-static size_t page_cache_copy_to_resident(void *ctx, void *alias, size_t offset,
-                                         size_t count)
+static size_t page_cache_copy_to_resident(void *ctx, const usercopy_span_t *spans,
+                                         size_t nr_spans, size_t offset)
 {
     struct page_cache_user_read *read = ctx;
-    uint8_t *dst = alias;
+    size_t span = 0;
+    size_t span_offset = 0;
     size_t copied = 0;
-    while (copied < count) {
+    while (span < nr_spans) {
         size_t pos = read->start + offset + copied;
         size_t page_offset = pos & (PAGE_SIZE - 1);
-        size_t chunk = MIN(count - copied, PAGE_SIZE - page_offset);
-        if (!page_cache_file_read_cached(read->file, pos / PAGE_SIZE,
-                                         page_offset, dst + copied, chunk))
+        uint32_t bucket;
+        uint64_t flags;
+        page_cache_page_t *page = page_cache_lock_ready(read->file->vnode,
+                                                        pos / PAGE_SIZE, &bucket, &flags);
+        if (!page)
             break;
-        copied += chunk;
+        while (span < nr_spans && page_offset < PAGE_SIZE) {
+            size_t chunk = MIN(spans[span].length - span_offset, PAGE_SIZE - page_offset);
+            memcpy((uint8_t *)spans[span].alias + span_offset,
+                   (const uint8_t *)page->data + page_offset, chunk);
+            page_offset += chunk;
+            copied += chunk;
+            span_offset += chunk;
+            if (span_offset == spans[span].length) {
+                span++;
+                span_offset = 0;
+            }
+        }
+        page_cache_state_bucket_unlock(bucket, flags);
     }
     return copied;
 }

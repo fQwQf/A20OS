@@ -1497,6 +1497,52 @@ long copy_to_user(void *dst, const void *src, size_t n) {
     return usercopy_current((uintptr_t)dst, (void *)src, n, USERCOPY_TO);
 }
 
+#ifndef CONFIG_NOMMU
+#define USERCOPY_RESIDENT_PAGES 4
+
+static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
+                                             size_t offset, size_t count,
+                                             usercopy_writer_t write, void *ctx,
+                                             int *status)
+{
+    usercopy_span_t spans[USERCOPY_RESIDENT_PAGES];
+    pte_t *entries[USERCOPY_RESIDENT_PAGES];
+    size_t nr_spans = 0;
+    size_t mapped = 0;
+
+    *status = 0;
+    while (mapped < count) {
+        uintptr_t va = address + offset + mapped;
+        bool shared_write;
+        void *alias;
+        pte_t *pte;
+        *status = usercopy_resident_page_locked(mm, va, true, &pte, &alias,
+                                                &shared_write);
+        if (*status || shared_write)
+            break;
+
+        size_t length = MIN(count - mapped, PAGE_SIZE - (va & (PAGE_SIZE - 1)));
+        entries[nr_spans] = pte;
+        spans[nr_spans++] = (usercopy_span_t){alias, length};
+        mapped += length;
+    }
+    if (!mapped)
+        return 0;
+
+    size_t written = write(ctx, spans, nr_spans, offset);
+    size_t remaining = written;
+    for (size_t i = 0; i < nr_spans && remaining; i++) {
+        *entries[i] |= PTE_A | PTE_D;
+        remaining -= MIN(remaining, spans[i].length);
+    }
+    /* A cache miss before the end of the resolved prefix takes precedence
+     * over a permission failure on a later destination page. */
+    if (written < mapped)
+        *status = 0;
+    return written;
+}
+#endif
+
 long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
                             void *ctx, bool *denied)
 {
@@ -1512,14 +1558,45 @@ long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
     uintptr_t address = (uintptr_t)dst;
     if (!task || !user_range_ok(address, count))
         return -EFAULT;
-    mm_struct_t *mm = usercopy_pin_mm(task);
-    if (!mm)
+    uint64_t flags = spin_lock_irqsave(&task->park_lock);
+    mm_struct_t *mm = task->mm;
+    if (!mm || !mm->pgdir || task->pgdir != mm->pgdir) {
+        spin_unlock_irqrestore(&task->park_lock, flags);
         return -EFAULT;
+    }
+    spin_lock(&mm->lock);
 
+    /* Bounded resident reads can borrow the task's mm through one batch.
+     * Take a reference if we will drop the task lock between batches, or
+     * if the first lookup can rebuild the VMA index. */
+    size_t limit = USERCOPY_RESIDENT_PAGES * PAGE_SIZE -
+                   (address & (PAGE_SIZE - 1));
+    bool pinned = count > limit || mm->seg_index_state != MM_SEG_INDEX_VALID;
+    if (pinned) {
+        if (!mm_get(mm)) {
+            spin_unlock(&mm->lock);
+            spin_unlock_irqrestore(&task->park_lock, flags);
+            return -EFAULT;
+        }
+        spin_unlock(&task->park_lock);
+    }
     size_t copied = 0;
     int result = 0;
-    while (copied < count) {
-        uint64_t flags = spin_lock_irqsave(&task->park_lock);
+    for (;;) {
+        /* The writer can neither fault nor wait for I/O. Copy at most four
+         * base pages before giving other address-space users the lock. */
+        size_t end = copied + MIN(limit, count - copied);
+        copied += usercopy_write_resident_locked(mm, address, copied, end - copied,
+                                                  write, ctx, &result);
+        if (!pinned) {
+            spin_unlock(&mm->lock);
+            spin_unlock_irqrestore(&task->park_lock, flags);
+            break;
+        }
+        spin_unlock_irqrestore(&mm->lock, flags);
+        if (copied != end || copied == count)
+            break;
+        flags = spin_lock_irqsave(&task->park_lock);
         if (task->mm != mm || !mm->pgdir || task->pgdir != mm->pgdir) {
             spin_unlock_irqrestore(&task->park_lock, flags);
             result = -EFAULT;
@@ -1527,33 +1604,11 @@ long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
         }
         spin_lock(&mm->lock);
         spin_unlock(&task->park_lock);
-        /* The writer can neither fault nor wait for I/O. Copy at most four
-         * base pages before giving other address-space users the lock. */
-        size_t limit = 4 * PAGE_SIZE - ((address + copied) & (PAGE_SIZE - 1));
-        size_t end = copied + MIN(limit, count - copied);
-        while (copied < end) {
-            pte_t *pte;
-            void *alias;
-            bool shared_write;
-            vaddr_t va = address + copied;
-            result = usercopy_resident_page_locked(mm, va, true, &pte,
-                                                    &alias, &shared_write);
-            if (result || shared_write)
-                break;
-
-            size_t chunk = MIN(end - copied, PAGE_SIZE - (va & (PAGE_SIZE - 1)));
-            size_t written = write(ctx, alias, copied, chunk);
-            if (written)
-                *pte |= PTE_A | PTE_D;
-            copied += written;
-            if (written != chunk)
-                break;
-        }
-        spin_unlock_irqrestore(&mm->lock, flags);
-        if (copied != end)
-            break;
+        /* A complete first batch ends on a base-page boundary. */
+        limit = USERCOPY_RESIDENT_PAGES * PAGE_SIZE;
     }
-    mm_destroy(mm);
+    if (pinned)
+        mm_destroy(mm);
     *denied = result < 0;
     return copied ? (long)copied : (result < 0 ? result : 0);
 #endif

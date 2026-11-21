@@ -725,11 +725,12 @@ int64_t sys_fcntl(int fd, int cmd, long arg) {
     if (cmd == F_SETFD) {
         return fdtable_set_cloexec(proc_current(), fd, (arg & FD_CLOEXEC) != 0);
     }
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    int64_t r = vfs_fcntl(gfd, cmd, arg);
+    vfile_t *vf = fdtable_get_current_file_ref(fd);
+    if (!vf) return -EBADF;
+    int r = vfs_fcntl_vfile(vf, cmd, arg);
     if (r >= 0 && cmd == F_SETFL)
-        net_set_nonblock((int)gfd, ((int)arg & O_NONBLOCK) != 0);
+        net_set_nonblock_vfile(vf, ((int)arg & O_NONBLOCK) != 0);
+    vfs_put_file(vf);
     return r;
 }
 

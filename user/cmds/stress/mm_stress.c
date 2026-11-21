@@ -1576,7 +1576,7 @@ static int usercopy_strings_syscall_contract(void)
         return fail("usercopy-strings-page-end-fork");
     }
     if (child == 0) {
-        char *argv[] = {arg, NULL};
+        char *argv[] = {"echo", arg, NULL};
         char *envp[] = {NULL};
         execve("/bin/echo", argv, envp);
         _exit(100 + (errno & 0x3f));
@@ -1684,11 +1684,16 @@ static int usercopy_partial_contract(void)
         munmap(dst, 2 * page); munmap(src, src_len); close(fd); unlink(path);
         return fail("usercopy-contract-destination-protect");
     }
-    errno = 0;
+    /* The resident read reports the bytes delivered before a later fault. */
     ssize_t read_result = pread(fd, dst, 2 * page, 0);
-    if (read_result != -1 || errno != EFAULT) {
+    if (read_result != (ssize_t)page) {
         munmap(dst, 2 * page); munmap(src, src_len); close(fd); unlink(path);
         return fail("usercopy-contract-to-user-partial-status");
+    }
+    errno = 0;
+    if (pread(fd, dst + page, page, 0) != -1 || errno != EFAULT) {
+        munmap(dst, 2 * page); munmap(src, src_len); close(fd); unlink(path);
+        return fail("usercopy-contract-to-user-first-page-fault");
     }
     for (size_t i = 0; i < page; i++) {
         if (dst[i] != (unsigned char)(i * 37u + 11u)) {

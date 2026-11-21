@@ -116,10 +116,8 @@ int64_t sys_getcwd(char *buf, size_t size) {
 }
 
 int64_t sys_fstat(int fd, void *st) {
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
     kstat_t kst;
-    int r = vfs_fstat(gfd, &kst);
+    int r = vfs_fstat(fd, &kst);
     if (r < 0) return r;
     if (!st) return -EFAULT;
     arch_copy_kstat_to_user(st, &kst);
@@ -134,9 +132,7 @@ int64_t sys_fstatat(int dirfd, const char *path, void *st, int flags) {
     kstat_t kst;
     int r;
     if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
-        int64_t gfd = fdtable_get_current(dirfd);
-        if (gfd < 0) return gfd;
-        r = vfs_fstat((int)gfd, &kst);
+        r = vfs_fstat(dirfd, &kst);
     } else {
         char full[MAX_PATH_LEN];
         int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
