@@ -258,6 +258,8 @@ int vfs_vnode_stat(vnode_t *vn, kstat_t *st)
         st->st_size = vn->size;
         st->st_nlink = 1;
     }
+    if (vn->ops && vn->ops->set_times)
+        return 0;
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     int slot = vfs_time_meta_find_locked(vn->mnt, vn->ino,
@@ -413,6 +415,10 @@ void vfs_touch_mtime(vnode_t *vn)
         return;
     uint64_t now[2];
     timekeeping_get_realtime(now);
+    if (vn->ops && vn->ops->set_times) {
+        (void)vn->ops->set_times(vn, NULL, now, now);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     int slot = vfs_time_meta_get_locked(vn);
@@ -439,6 +445,19 @@ int vfs_set_times(vnode_t *vn, const uint64_t times[4])
 
     uint64_t now[2];
     timekeeping_get_realtime(now);
+    if (vn->ops && vn->ops->set_times) {
+        const uint64_t *atime = now, *mtime = now;
+        if (times) {
+            if (times[1] == LINUX_UTIME_OMIT) atime = NULL;
+            else if (times[1] != LINUX_UTIME_NOW) atime = times;
+            if (times[3] == LINUX_UTIME_OMIT) mtime = NULL;
+            else if (times[3] != LINUX_UTIME_NOW) mtime = times + 2;
+        }
+        if ((atime && atime[1] >= 1000000000ULL) ||
+            (mtime && mtime[1] >= 1000000000ULL))
+            return -EINVAL;
+        return vn->ops->set_times(vn, atime, mtime, now);
+    }
     uint64_t atime = now[0], atime_nsec = now[1];
     uint64_t mtime = now[0], mtime_nsec = now[1];
     if (times) {

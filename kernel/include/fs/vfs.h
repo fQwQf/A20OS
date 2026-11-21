@@ -165,6 +165,9 @@ typedef struct vnode_ops {
     int     (*sync_vnode)(struct vnode *vn);
     int     (*chmod)(struct vnode *vn, int mode);
     int     (*chown)(struct vnode *vn, int uid, int gid);
+    /* A NULL atime or mtime leaves that timestamp unchanged. */
+    int     (*set_times)(struct vnode *vn, const uint64_t atime[2],
+                        const uint64_t mtime[2], const uint64_t ctime[2]);
     /* Optional on-disk extended attributes.  A filesystem that provides these
      * only needs to handle the names it can store durably; returning
      * -EOPNOTSUPP makes the VFS fall back to its volatile table for that name,
@@ -178,6 +181,8 @@ typedef struct vnode_ops {
     int     (*xattr_remove)(struct vnode *vn, const char *name);
     struct vfile *(*open)(struct vnode *vn, int flags);
     void    (*release)(struct vnode *vn);
+    /* Optional fdatasync/O_DSYNC operation. Falls back to sync_vnode. */
+    int     (*sync_data_vnode)(struct vnode *vn);
 } vnode_ops_t;
 
 /*
@@ -305,6 +310,7 @@ typedef struct vfile {
     mutex_t         backend_close_lock;
     struct vfile   *shutdown_next;
     int             flags;
+    unsigned        fd_slots;       /* descriptor slots, excluding temporary pins */
     size_t          offset;
     mutex_t         offset_lock;
     refcount_t      ref_count;

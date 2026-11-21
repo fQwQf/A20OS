@@ -1,3 +1,5 @@
+#include <stdint.h>
+
 #include "fs/ext4.h"
 #include "fs/ext4_internal.h"
 #include "fs/ext4_journal.h"
@@ -923,6 +925,35 @@ int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) {
 }
 
 
+static uint64_t ext4_time_sec(uint32_t sec, uint32_t extra)
+{
+    return (uint64_t)((int64_t)(int32_t)sec + ((int64_t)(extra & 3) << 32));
+}
+
+static uint32_t ext4_time_extra(const uint64_t time[2])
+{
+    uint64_t low = (uint64_t)(int64_t)(int32_t)time[0];
+    uint32_t epoch = (uint32_t)((time[0] - low) >> 32) & 3;
+    return ((uint32_t)time[1] << 2) | epoch;
+}
+
+static int ext4_write_new_inode(ext4_sb_info_t *sb, uint32_t ino,
+                                ext4_inode_t *inode)
+{
+    uint64_t now[2];
+    timekeeping_get_realtime(now);
+    inode->i_atime = inode->i_mtime = inode->i_ctime = (uint32_t)now[0];
+    inode->i_atime_extra = inode->i_mtime_extra = inode->i_ctime_extra =
+        ext4_time_extra(now);
+    return ext4_write_inode_times(sb, ino, inode, false);
+}
+
+static bool ext4_has_extra_times(const ext4_inode_t *inode)
+{
+    return inode->i_extra_isize >=
+           offsetof(ext4_inode_t, i_crtime) - EXT4_INODE_SIZE_STATIC;
+}
+
 int ext4_stat(vnode_t *vn, kstat_t *st) {
     ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)vn->fs_data;
     uint64_t sz = p->file_size;
@@ -958,9 +989,15 @@ int ext4_stat(vnode_t *vn, kstat_t *st) {
      * on-disk count so UFSD can distinguish a last unlink from a hard link. */
     st->st_nlink = dinode.i_links_count;
     /* Keep metadata fingerprints stable by exposing the on-disk inode times. */
-    st->st_atime = dinode.i_atime;
-    st->st_mtime = dinode.i_mtime;
-    st->st_ctime = dinode.i_ctime;
+    bool extra = ext4_has_extra_times(&dinode);
+    st->st_atime = ext4_time_sec(dinode.i_atime, extra ? dinode.i_atime_extra : 0);
+    st->st_mtime = ext4_time_sec(dinode.i_mtime, extra ? dinode.i_mtime_extra : 0);
+    st->st_ctime = ext4_time_sec(dinode.i_ctime, extra ? dinode.i_ctime_extra : 0);
+    if (extra) {
+        st->st_atime_nsec = dinode.i_atime_extra >> 2;
+        st->st_mtime_nsec = dinode.i_mtime_extra >> 2;
+        st->st_ctime_nsec = dinode.i_ctime_extra >> 2;
+    }
     return 0;
 }
 
@@ -1148,7 +1185,7 @@ int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **
         memcpy(raw, &hdr, sizeof(hdr));
     }
     }
-    if (ext4_write_inode(p->sb, new_ino, &ni) < 0)
+    if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0)
         return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -EIO);
 
     vnode_t *created = NULL;
@@ -1236,7 +1273,7 @@ int ext4_vn_mkdir_unlocked(vnode_t *dir, const char *name, int mode) {
     /* i_blocks has to describe the one block the new directory just claimed. */
     ext4_inode_sync_i_blocks(p->sb, &ni);
 
-    if (ext4_write_inode(p->sb, new_ino, &ni) < 0) {
+    if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0) {
         return ext4_discard_unpublished(p->sb, new_ino, blk, 1, -EIO);
     }
 
@@ -1730,7 +1767,7 @@ int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
     ni.i_links_count = 1;
     ext4_inode_set_size(&ni, tlen);
     memcpy(ni.i_block.i_data.i_block, target, tlen);
-    if (ext4_write_inode(p->sb, new_ino, &ni) < 0)
+    if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0)
         return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -EIO);
 
     uint64_t dsz = ext4_inode_size(&di);
@@ -1840,6 +1877,43 @@ static int ext4_vn_chown_unlocked(vnode_t *vn, int uid, int gid) {
     return 0;
 }
 
+
+int ext4_vn_set_times(vnode_t *vn, const uint64_t atime[2],
+                     const uint64_t mtime[2], const uint64_t ctime[2])
+{
+    ext4_vnode_priv_t *p = vn->fs_data;
+    ext4_sb_info_t *sb = p->sb;
+    rw_mutex_write_lock(&sb->metadata_lock);
+    ext4_inode_t inode;
+    int ret = ext4_read_inode(sb, p->inode_num, &inode);
+    if (ret == 0) {
+        const uint64_t *times[] = {atime, mtime, ctime};
+        bool wide = sb->inode_size >= offsetof(ext4_inode_t, i_crtime) &&
+                    (!inode.i_extra_isize || ext4_has_extra_times(&inode));
+        int64_t max = wide ? INT32_MAX + (3LL << 32) : INT32_MAX;
+        for (unsigned i = 0; i < 3; i++) {
+            if (times[i] && ((int64_t)times[i][0] < INT32_MIN ||
+                             (int64_t)times[i][0] > max)) {
+                ret = -EOVERFLOW;
+                goto out;
+            }
+        }
+        if (atime) {
+            inode.i_atime = (uint32_t)atime[0];
+            inode.i_atime_extra = ext4_time_extra(atime);
+        }
+        if (mtime) {
+            inode.i_mtime = (uint32_t)mtime[0];
+            inode.i_mtime_extra = ext4_time_extra(mtime);
+        }
+        inode.i_ctime = (uint32_t)ctime[0];
+        inode.i_ctime_extra = ext4_time_extra(ctime);
+        ret = ext4_write_inode_times(sb, p->inode_num, &inode, true);
+    }
+out:
+    rw_mutex_write_unlock(&sb->metadata_lock);
+    return ret;
+}
 
 int ext4_vn_chmod(vnode_t *vn, int mode)
 {

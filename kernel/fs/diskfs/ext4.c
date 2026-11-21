@@ -38,6 +38,13 @@ int ext4_meta_write(ext4_sb_info_t *sb, uint64_t byte_off, const void *buf,
         ext4_journal_meta_write(sb, byte_off, buf, len));
 }
 
+static int ext4_fixed_meta_write(ext4_sb_info_t *sb, uint64_t byte_off,
+                                  const void *buf, size_t len)
+{
+    return ext4_record_status(sb,
+        ext4_journal_fixed_write(sb, byte_off, buf, len));
+}
+
 int ext4_record_status(ext4_sb_info_t *sb, int status)
 {
     if (status == -117) {
@@ -495,7 +502,8 @@ int ext4_read_inode(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *out) {
     uint64_t it = (uint64_t)sb->group_descs[g].bg_inode_table_lo;
     uint64_t off = it * sb->block_size + (uint64_t)i * sb->inode_size;
     memset(out, 0, sizeof(*out));
-    int r = bcache_read_bytes(sb->bc, off, out, EXT4_INODE_SIZE_STATIC);
+    size_t len = sb->inode_size < sizeof(*out) ? sb->inode_size : sizeof(*out);
+    int r = bcache_read_bytes(sb->bc, off, out, len);
     if (r < 0) {
         static unsigned reports;
         if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16)
@@ -505,7 +513,9 @@ int ext4_read_inode(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *out) {
     return r < 0 ? -EIO : 0;
 }
 
-int ext4_write_inode(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inp) {
+static int ext4_write_inode_fields(ext4_sb_info_t *sb, uint32_t ino,
+                                   ext4_inode_t *inp, bool update_times,
+                                   bool timestamps_only) {
     if (ino < 1) return -EINVAL;
     uint32_t g = (ino - 1) / sb->inodes_per_group;
     uint32_t i = (ino - 1) % sb->inodes_per_group;
@@ -514,10 +524,8 @@ int ext4_write_inode(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inp) {
     uint64_t off = it * sb->block_size + (uint64_t)i * sb->inode_size;
     size_t inode_size = sb->inode_size;
 
-    /* ext4_inode_t stops at 128 bytes, but a 256-byte inode carries the extra
-     * timestamps, the project id and -- decisively -- i_checksum_hi in the
-     * tail.  Writing only the struct therefore destroyed the high half of
-     * every checksum; write the real inode width and carry the tail through. */
+    /* Preserve the inode tail, including inline xattrs and extended fields
+     * outside this update. Recompute the checksum over the full disk inode. */
     uint8_t *raw = kmalloc(inode_size);
     if (!raw) return -ENOMEM;
     if (inode_size > EXT4_INODE_SIZE_STATIC &&
@@ -534,19 +542,41 @@ int ext4_write_inode(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inp) {
      * creates, and a freshly allocated slot is all zeroes, so the driver has to
      * stamp it as well. */
     if (inode_size > EXT4_INODE_SIZE_STATIC) {
-        uint16_t extra = EXT4_INODE_EXTRA_ISIZE;
-        if ((size_t)EXT4_INODE_SIZE_STATIC + extra + 4 > inode_size)
-            extra = (uint16_t)(inode_size - EXT4_INODE_SIZE_STATIC);
         size_t eo = offsetof(ext4_inode_t, i_extra_isize);
+        uint16_t extra = raw[eo] | ((uint16_t)raw[eo + 1] << 8);
+        if (!extra) {
+            timestamps_only = false;
+            size_t available = inode_size - EXT4_INODE_SIZE_STATIC;
+            extra = available < EXT4_INODE_EXTRA_ISIZE
+                        ? (uint16_t)available : EXT4_INODE_EXTRA_ISIZE;
+        }
         raw[eo] = (uint8_t)extra;
         raw[eo + 1] = (uint8_t)(extra >> 8);
         inp->i_extra_isize = extra;
+        size_t start = offsetof(ext4_inode_t, i_ctime_extra);
+        size_t end = offsetof(ext4_inode_t, i_crtime);
+        if (update_times && end <= inode_size &&
+            end <= (size_t)EXT4_INODE_SIZE_STATIC + extra)
+            memcpy(raw + start, (const uint8_t *)inp + start, end - start);
     }
     if (sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM)
         ext4_inode_checksum_put(sb, ino, raw, inode_size);
-    int ret = ext4_meta_write(sb, off, raw, inode_size) < 0 ? -EIO : 0;
+    int ret = timestamps_only
+        ? ext4_record_status(sb, ext4_journal_time_write(sb, off, raw, inode_size))
+        : ext4_fixed_meta_write(sb, off, raw, inode_size);
     kfree(raw);
-    return ret;
+    return ret < 0 ? -EIO : 0;
+}
+
+int ext4_write_inode(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inp)
+{
+    return ext4_write_inode_fields(sb, ino, inp, false, false);
+}
+
+int ext4_write_inode_times(ext4_sb_info_t *sb, uint32_t ino,
+                           ext4_inode_t *inp, bool timestamps_only)
+{
+    return ext4_write_inode_fields(sb, ino, inp, true, timestamps_only);
 }
 
 /* ================================================================
@@ -561,7 +591,7 @@ int ext4_writeback_gd(ext4_sb_info_t *sb, uint32_t group) {
         uint8_t raw[sizeof(ext4_group_desc_t)];
         memcpy(raw, &sb->group_descs[group], n);
         ext4_group_desc_checksum_put(sb, group, raw, n);
-        int ret = ext4_meta_write(sb, off, raw, n);
+        int ret = ext4_fixed_meta_write(sb, off, raw, n);
         if (ret < 0) return ret;
         return ext4_superblock_sync_counts(sb);
     }
@@ -607,7 +637,7 @@ int ext4_writeback_gd(ext4_sb_info_t *sb, uint32_t group) {
         memcpy(raw, legacy, sizeof(legacy));
     }
     ext4_group_desc_checksum_put(sb, group, raw, sb->desc_size);
-    int ret = ext4_meta_write(sb, off, raw, sb->desc_size);
+    int ret = ext4_fixed_meta_write(sb, off, raw, sb->desc_size);
     if (ret < 0) return ret;
     return ext4_superblock_sync_counts(sb);
 }
@@ -663,7 +693,7 @@ int ext4_superblock_sync_counts(ext4_sb_info_t *sb)
                       ext4_crc32c(0xffffffffU, raw,
                                   EXT4_SB_CHECKSUM_OFF));
     }
-    return ext4_meta_write(sb, EXT4_SB_OFFSET, raw, EXT4_SB_SIZE);
+    return ext4_fixed_meta_write(sb, EXT4_SB_OFFSET, raw, EXT4_SB_SIZE);
 }
 
 int ext4_superblock_set_last_orphan(ext4_sb_info_t *sb, uint32_t ino)
@@ -680,7 +710,7 @@ int ext4_superblock_set_last_orphan(ext4_sb_info_t *sb, uint32_t ino)
         ext4_put_le32(raw + EXT4_SB_CHECKSUM_OFF,
                       ext4_crc32c(0xffffffffU, raw, EXT4_SB_CHECKSUM_OFF));
     }
-    return ext4_meta_write(sb, EXT4_SB_OFFSET, raw, sizeof(raw));
+    return ext4_fixed_meta_write(sb, EXT4_SB_OFFSET, raw, sizeof(raw));
 }
 
 /* A directory is counted against the group its inode lives in, not the group
@@ -791,13 +821,13 @@ int ext4_bitmap_alloc(ext4_sb_info_t *sb, uint64_t bm_blk, uint32_t max,
 
         if (!(byte & (1U << (bit % 8)))) {
             byte |= (uint8_t)(1U << (bit % 8));
-            if (ext4_meta_write(sb, byte_off,
+            if (ext4_fixed_meta_write(sb, byte_off,
                                    &byte, sizeof(byte)) < 0) {
                 /* A failed synchronous cache write leaves its dirty page
                  * available for retry. Restore the old allocation bit before
                  * returning so callers can safely retry the allocation. */
                 byte &= (uint8_t)~(1U << (bit % 8));
-                if (ext4_meta_write(sb, byte_off, &byte, sizeof(byte)) < 0) {
+                if (ext4_fixed_meta_write(sb, byte_off, &byte, sizeof(byte)) < 0) {
                     printf("[EXT4] bitmap allocation rollback failed block=%lu bit=%u\n",
                            (unsigned long)bm_blk, bit);
                     a20_perf_add(A20_PERF_EXT4_BITMAP_PROBES, scanned + 1);
@@ -834,19 +864,19 @@ int ext4_bitmap_free(ext4_sb_info_t *sb, uint64_t bm_blk, uint32_t bit) {
     if (!(byte & (1U << (bit % 8))))
         return -EINVAL;
     byte &= (uint8_t)~(1U << (bit % 8));
-    int r = ext4_meta_write(sb, byte_off, &byte, sizeof(byte));
+    int r = ext4_fixed_meta_write(sb, byte_off, &byte, sizeof(byte));
     if (r < 0) {
         /* The page-cache retains failed dirty writes. Put the allocation bit
          * back before returning, otherwise orphan retry sees an already-free
          * block and can neither complete nor safely free it again. */
         byte |= (uint8_t)(1U << (bit % 8));
-        int restore = ext4_meta_write(sb, byte_off, &byte, sizeof(byte));
+        int restore = ext4_fixed_meta_write(sb, byte_off, &byte, sizeof(byte));
         /* Rewriting this allocation byte is idempotent while alloc_lock is
          * held. A no-journal device may reject one compensation write too;
          * retry it once before declaring the allocation state uncertain.
          * Journal errors use their existing poison/replay path. */
         if (restore < 0 && !sb->journal)
-            restore = ext4_meta_write(sb, byte_off, &byte, sizeof(byte));
+            restore = ext4_fixed_meta_write(sb, byte_off, &byte, sizeof(byte));
         if (restore < 0) {
             printf("[EXT4] bitmap free rollback failed block=%lu bit=%u\n",
                    (unsigned long)bm_blk, bit);
@@ -871,7 +901,7 @@ static int ext4_bitmap_mark_allocated(ext4_sb_info_t *sb, uint64_t bm_blk,
     if (bcache_read_bytes(sb->bc, byte_off, &byte, sizeof(byte)) < 0)
         return -EIO;
     byte |= (uint8_t)(1U << (bit % 8));
-    return ext4_meta_write(sb, byte_off, &byte, sizeof(byte));
+    return ext4_fixed_meta_write(sb, byte_off, &byte, sizeof(byte));
 }
 
 static uint32_t ext4_group_block_count(ext4_sb_info_t *sb, uint32_t group)
@@ -975,7 +1005,7 @@ static int ext4_initialize_group_bitmap(ext4_sb_info_t *sb, uint32_t group,
     for (uint32_t bit = valid; bit < sb->block_size * 8; bit++)
         bitmap[bit / 8] |= (uint8_t)(1U << (bit % 8));
     uint64_t block = inodes ? gd->bg_inode_bitmap_lo : gd->bg_block_bitmap_lo;
-    int ret = ext4_meta_write(sb, block * sb->block_size, bitmap, sb->block_size);
+    int ret = ext4_fixed_meta_write(sb, block * sb->block_size, bitmap, sb->block_size);
     kfree(bitmap);
     if (ret < 0) return ret;
     gd->bg_flags &= (uint16_t)~flag;
@@ -1098,7 +1128,7 @@ size_t ext4_alloc_blocks_uninitialized(ext4_sb_info_t *sb, size_t wanted,
             uint32_t bit = first + (uint32_t)i;
             bitmap[bit / 8] |= (uint8_t)(1U << (bit % 8));
         }
-        if (ext4_meta_write(sb, bm * sb->block_size, bitmap,
+        if (ext4_fixed_meta_write(sb, bm * sb->block_size, bitmap,
                                sb->block_size) < 0) {
             mutex_unlock(&sb->alloc_lock);
             kfree(bitmap);
@@ -3088,12 +3118,14 @@ vnode_ops_t g_ext4_vnode_ops = {
     .writepage = ext4_vn_writepage,
     .writepages = ext4_vn_writepages,
     .sync_vnode = ext4_vn_sync,
+    .sync_data_vnode = ext4_vn_sync_data,
     .xattr_get = ext4_xattr_get,
     .xattr_set = ext4_xattr_set,
     .xattr_list = ext4_xattr_list,
     .xattr_remove = ext4_xattr_remove,
     .chmod    = ext4_vn_chmod,
     .chown    = ext4_vn_chown,
+    .set_times = ext4_vn_set_times,
     .open     = ext4_open_vnode,
     .release  = ext4_release_vn,
 };

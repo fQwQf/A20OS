@@ -595,12 +595,13 @@ fn scan(account: Option<ScanFn>, entries: usize) {
 
 #[inline]
 fn hash_index(vn: *mut VnodeHead, index: u64) -> usize {
-    let v: u64 = if !vn.is_null() && unsafe { !(*vn).mnt.is_null() } {
-        (unsafe { (*vn).mnt } as usize) as u64 ^ unsafe { (*vn).ino }
-    } else {
-        vn as usize as u64
-    };
-    (((v as u64) >> 4) ^ index ^ (index >> 32)) as usize & (PAGE_CACHE_HASH_BUCKETS - 1)
+    // The bucket compares vnode addresses, and every resident page holds a
+    // reference to its vnode. Mix that identity before combining it with the
+    // offset. Low inode bits and equal page offsets in adjacent files used to
+    // put their entire working sets on top of each other.
+    let file = (vn as usize as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    let key = (file ^ index).wrapping_mul(0x9e3779b97f4a7c15);
+    (key >> (64 - PAGE_CACHE_HASH_BUCKETS.trailing_zeros())) as usize
 }
 
 #[inline]
@@ -2496,6 +2497,27 @@ mod tests {
         }
         let knull = unsafe { a20_pagecache_hash_key(core::ptr::null_mut(), 3) } as usize;
         assert!(knull < PAGE_CACHE_HASH_BUCKETS);
+    }
+
+    #[test]
+    fn sequential_pages_of_adjacent_inodes_spread_across_buckets() {
+        const FILES: usize = 16;
+        const PAGES: usize = 1024;
+        let mut nodes: Vec<_> = (0..FILES).map(|_| mk_vn()).collect();
+        let mut buckets = vec![false; PAGE_CACHE_HASH_BUCKETS];
+        let mut occupied = 0;
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.ino = (1024 + i) as u64;
+            node.mnt = 0x10000 as _;
+            for index in 0..PAGES {
+                let bucket = hash_index(node, index as u64);
+                if !buckets[bucket] {
+                    buckets[bucket] = true;
+                    occupied += 1;
+                }
+            }
+        }
+        assert!(occupied > FILES * PAGES * 9 / 10, "{occupied} buckets");
     }
 
     #[test]

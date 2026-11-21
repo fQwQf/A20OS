@@ -45,9 +45,7 @@ struct JournalTxn {
 
 const COLLECTING: u32 = 0;
 const WRITING_LOG: u32 = 1;
-const COMMITTED_NEEDS_CHECKPOINT: u32 = 2;
-const CHECKPOINTED_NEEDS_LOG_CLEAR: u32 = 3;
-const LOG_CLEARED_NEEDS_RECOVER_CLEAR: u32 = 4;
+const COMMITTED: u32 = 2;
 const FAULTED: u32 = 5;
 
 const ENOSPC: i32 = -28;
@@ -121,7 +119,7 @@ pub unsafe extern "C" fn a20_jbd2_txn_block(ptr: *const c_void, index: u32,
 pub unsafe extern "C" fn a20_jbd2_txn_clear(ptr: *mut c_void) -> i32 {
     if ptr.is_null() { return EINVAL; }
     let txn = unsafe { &mut *ptr.cast::<JournalTxn>() };
-    if txn.phase != LOG_CLEARED_NEEDS_RECOVER_CLEAR { return EINVAL; }
+    if txn.phase != COMMITTED { return EINVAL; }
     txn.count = 0;
     txn.phase = COLLECTING;
     0
@@ -134,7 +132,7 @@ pub unsafe extern "C" fn a20_jbd2_txn_phase(ptr: *const c_void) -> u32 {
 }
 
 /// Start a transaction commit. Returns 0 when log writing is needed, 1 when
-/// the durable log must be checkpointed, and a negative errno on invalid state.
+/// the record is already committed, and a negative errno on invalid state.
 #[no_mangle]
 pub unsafe extern "C" fn a20_jbd2_txn_start_commit(ptr: *mut c_void) -> i32 {
     if ptr.is_null() { return EINVAL; }
@@ -143,9 +141,7 @@ pub unsafe extern "C" fn a20_jbd2_txn_start_commit(ptr: *mut c_void) -> i32 {
         FAULTED => -5,
         COLLECTING if txn.count != 0 => { txn.phase = WRITING_LOG; 0 }
         WRITING_LOG => 0,
-        COMMITTED_NEEDS_CHECKPOINT => 1,
-        CHECKPOINTED_NEEDS_LOG_CLEAR => 1,
-        LOG_CLEARED_NEEDS_RECOVER_CLEAR => 1,
+        COMMITTED => 1,
         _ => EINVAL,
     }
 }
@@ -164,25 +160,7 @@ pub unsafe extern "C" fn a20_jbd2_txn_mark_committed(ptr: *mut c_void) -> i32 {
     if ptr.is_null() { return EINVAL; }
     let txn = unsafe { &mut *ptr.cast::<JournalTxn>() };
     if txn.phase != WRITING_LOG { return EINVAL; }
-    txn.phase = COMMITTED_NEEDS_CHECKPOINT;
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn a20_jbd2_txn_mark_checkpointed(ptr: *mut c_void) -> i32 {
-    if ptr.is_null() { return EINVAL; }
-    let txn = unsafe { &mut *ptr.cast::<JournalTxn>() };
-    if txn.phase != COMMITTED_NEEDS_CHECKPOINT { return EINVAL; }
-    txn.phase = CHECKPOINTED_NEEDS_LOG_CLEAR;
-    0
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn a20_jbd2_txn_mark_log_cleared(ptr: *mut c_void) -> i32 {
-    if ptr.is_null() { return EINVAL; }
-    let txn = unsafe { &mut *ptr.cast::<JournalTxn>() };
-    if txn.phase != CHECKPOINTED_NEEDS_LOG_CLEAR { return EINVAL; }
-    txn.phase = LOG_CLEARED_NEEDS_RECOVER_CLEAR;
+    txn.phase = COMMITTED;
     0
 }
 
@@ -207,8 +185,6 @@ mod tests {
             assert_eq!(block, 99);
             assert_eq!(a20_jbd2_txn_start_commit(txn), 0);
             assert_eq!(a20_jbd2_txn_mark_committed(txn), 0);
-            assert_eq!(a20_jbd2_txn_mark_checkpointed(txn), 0);
-            assert_eq!(a20_jbd2_txn_mark_log_cleared(txn), 0);
             assert_eq!(a20_jbd2_txn_clear(txn), 0);
             assert_eq!(a20_jbd2_txn_count(txn), 0);
             a20_jbd2_txn_free(txn);
@@ -216,17 +192,15 @@ mod tests {
     }
 
     #[test]
-    fn durable_commit_retries_checkpoint_without_rewriting_or_dropping_blocks() {
+    fn committed_transaction_keeps_its_blocks_until_retired() {
         let txn = a20_jbd2_txn_new(2);
         unsafe {
             assert_eq!(a20_jbd2_txn_record(txn, 7), 0);
             assert_eq!(a20_jbd2_txn_start_commit(txn), 0);
             assert_eq!(a20_jbd2_txn_start_commit(txn), 0); // pre-commit I/O retry
             assert_eq!(a20_jbd2_txn_mark_committed(txn), 0);
-            assert_eq!(a20_jbd2_txn_start_commit(txn), 1); // checkpoint-only retry
+            assert_eq!(a20_jbd2_txn_start_commit(txn), 1);
             assert_eq!(a20_jbd2_txn_count(txn), 1);
-            assert_eq!(a20_jbd2_txn_mark_checkpointed(txn), 0);
-            assert_eq!(a20_jbd2_txn_mark_log_cleared(txn), 0);
             assert_eq!(a20_jbd2_txn_clear(txn), 0);
             assert_eq!(a20_jbd2_txn_count(txn), 0);
             a20_jbd2_txn_free(txn);

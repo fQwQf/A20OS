@@ -363,5 +363,6 @@ int      ext4_shutdown_clean(vnode_t *root);
 void     ext4_vnode_cache_prune_all(void);
 /* Scoped fsync: flush only this vnode's data and allocation metadata. */
 int      ext4_vn_sync(vnode_t *vn);
+int      ext4_vn_sync_data(vnode_t *vn);
 
 #endif

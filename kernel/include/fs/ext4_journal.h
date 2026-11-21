@@ -48,6 +48,13 @@ int  ext4_journal_close(ext4_sb_info_t *fs);
  * has no journal. */
 int  ext4_journal_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
                              const void *buf, size_t len);
+/* Write metadata whose disk blocks remain reserved for the life of the mount. */
+int  ext4_journal_fixed_write(ext4_sb_info_t *fs, uint64_t byte_off,
+                              const void *buf, size_t len);
+int  ext4_journal_time_write(ext4_sb_info_t *fs, uint64_t byte_off,
+                             const void *buf, size_t len);
+/* True when the transaction requires no metadata for data retrieval. */
+bool ext4_journal_can_sync_data(ext4_sb_info_t *fs);
 /* Refuse to commit a partially completed metadata operation. This is used by
  * multi-block orphan cleanup after any checked read/write/free failure. */
 int  ext4_journal_poison(ext4_sb_info_t *fs);

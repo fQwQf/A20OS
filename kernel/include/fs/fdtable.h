@@ -33,11 +33,6 @@ typedef struct vfile vfile_t;
  */
 typedef struct files_struct {
     spinlock_t lock;
-    /* fdtable registry membership protects scans of both published and
-     * private/in-progress tables. Never acquire the registry lock while
-     * holding this table's lock. */
-    struct files_struct *registry_next;
-    bool registry_registered;
     wait_queue_t readiness_waiters;
     refcount_t refcount;
     int     owners;
@@ -136,7 +131,7 @@ wait_queue_t *fdtable_global_close_readiness_queue(void);
 /* True when @fd currently resolves to the same open file (same vfile and
  * identity) it had when @vf/@identity were recorded. */
 bool fdtable_current_matches_file(int fd, vfile_t *vf, uint64_t identity);
-/* True if any live task/boot descriptor slot currently owns this vfile. */
+/* True if a descriptor slot currently owns this file. The caller pins vf. */
 bool fdtable_file_has_open_slot(vfile_t *vf);
 /* System-wide count of open fd slots across every task table (plus the boot
  * table).  Backs /proc-style fd accounting. */
