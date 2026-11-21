@@ -5,6 +5,7 @@
 #include "core/sync.h"
 #include "fs/file.h"
 #include "fs/fdtable.h"
+#include "fs/page_cache.h"
 #include "fs/readiness.h"
 #include "mm/slab.h"
 #include "proc/proc.h"
@@ -180,21 +181,26 @@ static int pipe_wait_room_locked(pipe_buf_t *pb, vfile_t *vf, size_t needed)
     return pb->reader_closed ? -EPIPE : 0;
 }
 
-int pipe_check_transfer(vfile_t *vf, bool wait)
+int pipe_transfer_room(vfile_t *vf)
 {
     pipe_buf_t *pb = vf->priv;
     if (!pb)
         return -EBADF;
     spin_lock(&pb->lock);
-    int result = 0;
-    if (wait)
-        result = pipe_wait_room_locked(pb, vf, 1);
-    else if (pb->reader_closed)
-        result = -EPIPE;
-    else if ((vf->flags & O_NONBLOCK) && pb->used == pb->capacity)
-        result = -EAGAIN;
+    int result = pipe_wait_room_locked(pb, vf, 1);
+    if (!result)
+        result = (int)(pb->capacity - pb->used);
     spin_unlock(&pb->lock);
     return result == -EPIPE ? pipe_broken() : result;
+}
+
+static bool pipe_commit_write_locked(pipe_buf_t *pb, size_t length)
+{
+    pb->head += length;
+    if (pb->head >= pb->capacity)
+        pb->head -= pb->capacity;
+    pb->used += length;
+    return pb->waiting_readers || pb->polled_readers;
 }
 
 static int pipe_write_data(vfile_t *vf, const char *buf, size_t count,
@@ -224,11 +230,8 @@ static int pipe_write_data(vfile_t *vf, const char *buf, size_t count,
         if (first > chunk) first = chunk;
         memcpy(pb->data + pb->head, buf + n, first);
         if (chunk > first) memcpy(pb->data, buf + n + first, chunk - first);
-        pb->head += chunk;
-        if (pb->head >= pb->capacity) pb->head -= pb->capacity;
-        pb->used += chunk;
+        bool queued = pipe_commit_write_locked(pb, chunk);
         n += chunk;
-        int queued = pb->waiting_readers || pb->polled_readers;
         spin_unlock(&pb->lock);
         pipe_wake_readers(pb, queued);
         /* A completed write needs no further ownership of the ring. */
@@ -247,6 +250,30 @@ static int pipe_write(vfile_t *vf, const char *buf, size_t count)
 int pipe_write_transfer(vfile_t *vf, const char *buf, size_t count)
 {
     return pipe_write_data(vf, buf, count, true);
+}
+
+int pipe_write_cached_file(vfile_t *vf, vfile_t *source, size_t position,
+                            size_t count)
+{
+    pipe_buf_t *pb = vf->priv;
+    if (!pb)
+        return -EBADF;
+    spin_lock(&pb->lock);
+    if (pb->reader_closed) {
+        spin_unlock(&pb->lock);
+        return pipe_broken();
+    }
+    size_t length = MIN(count, pb->capacity - pb->used);
+    size_t first = MIN(length, pb->capacity - pb->head);
+    size_t done = page_cache_copy_ready(source, pb->data + pb->head,
+                                         position, first);
+    if (done == first && first < length)
+        done += page_cache_copy_ready(source, pb->data, position + first,
+                                       length - first);
+    bool queued = done && pipe_commit_write_locked(pb, done);
+    spin_unlock(&pb->lock);
+    pipe_wake_readers(pb, queued);
+    return (int)done;
 }
 
 static int pipe_null_read(vfile_t *vf, char *buf, size_t count)

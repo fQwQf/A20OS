@@ -267,6 +267,7 @@ pub type CacheEvictFn = extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut Pag
 pub type CachePressureWritebackFn = extern "C" fn(*mut c_void, usize) -> c_int;
 pub type CachePageZeroFn = extern "C" fn(*mut c_void, *mut PageCachePage);
 pub type CacheVnodeRefFn = extern "C" fn(*mut c_void, *mut c_void);
+// A null destination checks whether the requested range is already readable.
 pub type FilePageReadCachedFn = extern "C" fn(*mut c_void, u64, usize, *mut u8, usize) -> c_int;
 pub type FilePageGetFn = extern "C" fn(*mut c_void, u64, c_int) -> *mut PageCachePage;
 pub type FilePageFn = extern "C" fn(*mut c_void, *mut PageCachePage) -> c_int;
@@ -1892,7 +1893,7 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
         (Some(a),Some(b),Some(c),Some(d),Some(e),Some(f),Some(g)) => (a,b,c,d,e,f,g),
         _ => return -22,
     };
-    if context.is_null() || (count>0 && buffer.is_null()) { return -22; }
+    if context.is_null() { return -22; }
     if count==0 || start>=file_size { return 0; }
     let count=core::cmp::min(count,file_size-start);
     let mut done=0usize;
@@ -1901,8 +1902,9 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
         let index=(pos/ PAGE_SIZE) as u64;
         let page_off=pos%PAGE_SIZE;
         let chunk=core::cmp::min(PAGE_SIZE-page_off,count-done);
-        if let Some(copy) = try_read {
-            if copy(context, index, page_off, buffer.add(done), chunk) != 0 {
+        let dst = if buffer.is_null() { buffer } else { buffer.add(done) };
+        if let Some(read_cached) = try_read {
+            if read_cached(context, index, page_off, dst, chunk) != 0 {
                 record(context, index);
                 done += chunk;
                 continue;
@@ -1916,7 +1918,9 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
             if r<0 { put(context,page); return if done==0 {r as isize} else {done as isize}; }
         }
         record(context,index);
-        core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(page_off),buffer.add(done),chunk);
+        if !dst.is_null() {
+            core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(page_off), dst, chunk);
+        }
         put(context,page);
         done+=chunk;
     }
@@ -2255,6 +2259,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FileHarness {
         page: *mut PageCachePage,
         puts: usize,
@@ -2276,7 +2281,9 @@ mod tests {
             if (*page).uptodate == 0 {
                 return 0;
             }
-            core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(offset), dst, count);
+            if !dst.is_null() {
+                core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(offset), dst, count);
+            }
             1
         }
     }
@@ -2341,6 +2348,25 @@ mod tests {
             assert_eq!(n, 6);
             assert_eq!(out, [0xac; 6]);
             assert_eq!((h.puts, h.records, h.seek), (1, 3, 8));
+        }
+    }
+
+    #[test]
+    fn discard_read_checks_pages_and_advances_to_eof() {
+        let mut page = mk();
+        page.valid = 1;
+        let mut h = FileHarness { page: &mut page, ..Default::default() };
+        for reads in 1..=2 {
+            let read = unsafe {
+                a20_pagecache_read_transaction(
+                    (&mut h as *mut FileHarness).cast(), 100, 91, core::ptr::null_mut(), 32,
+                    Some(file_read_cached), Some(file_get), Some(file_ready), Some(file_fill),
+                    Some(file_readahead), Some(file_resumes), Some(file_record), Some(file_put),
+                    Some(file_seek),
+                )
+            };
+            assert_eq!(read, 9);
+            assert_eq!((h.fills, h.puts, h.records, h.seek), (1, 1, reads, 100));
         }
     }
 
