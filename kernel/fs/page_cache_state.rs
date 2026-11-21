@@ -267,6 +267,7 @@ pub type CacheEvictFn = extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut Pag
 pub type CachePressureWritebackFn = extern "C" fn(*mut c_void, usize) -> c_int;
 pub type CachePageZeroFn = extern "C" fn(*mut c_void, *mut PageCachePage);
 pub type CacheVnodeRefFn = extern "C" fn(*mut c_void, *mut c_void);
+pub type FilePageReadCachedFn = extern "C" fn(*mut c_void, u64, usize, *mut u8, usize) -> c_int;
 pub type FilePageGetFn = extern "C" fn(*mut c_void, u64, c_int) -> *mut PageCachePage;
 pub type FilePageFn = extern "C" fn(*mut c_void, *mut PageCachePage) -> c_int;
 pub type FileReadAheadFn = extern "C" fn(*mut c_void, *mut PageCachePage, usize) -> c_int;
@@ -1868,7 +1869,8 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
 #[no_mangle]
 pub unsafe extern "C" fn a20_pagecache_read_transaction(
     context: *mut c_void, file_size: usize, start: usize, buffer: *mut u8,
-    count: usize, get: Option<FilePageGetFn>, ready: Option<FilePageFn>,
+    count: usize, try_read: Option<FilePageReadCachedFn>,
+    get: Option<FilePageGetFn>, ready: Option<FilePageFn>,
     fill: Option<FilePageFn>, readahead: Option<FileReadAheadFn>,
     resumes: Option<FileReadHintFn>, record_end: Option<FileReadRecordFn>,
     put: Option<FilePagePutFn>, seek: Option<FileSeekFn>,
@@ -1887,6 +1889,13 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
         let index=(pos/ PAGE_SIZE) as u64;
         let page_off=pos%PAGE_SIZE;
         let chunk=core::cmp::min(PAGE_SIZE-page_off,count-done);
+        if let Some(copy) = try_read {
+            if copy(context, index, page_off, buffer.add(done), chunk) != 0 {
+                record(context, index);
+                done += chunk;
+                continue;
+            }
+        }
         let page=get(context,index,1);
         if page.is_null() { break; }
         if ready(context,page)==0 {
@@ -2244,6 +2253,17 @@ mod tests {
     extern "C" fn file_get(ctx:*mut c_void,_:u64,_:c_int)->*mut PageCachePage {
         unsafe { (*(ctx as *mut FileHarness)).page }
     }
+    extern "C" fn file_read_cached(ctx: *mut c_void, _: u64, offset: usize,
+                                    dst: *mut u8, count: usize) -> c_int {
+        unsafe {
+            let page = (*(ctx as *mut FileHarness)).page;
+            if (*page).uptodate == 0 {
+                return 0;
+            }
+            core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(offset), dst, count);
+            1
+        }
+    }
     extern "C" fn file_ready(_: *mut c_void,p:*mut PageCachePage)->c_int {
         unsafe { (*p).uptodate }
     }
@@ -2281,9 +2301,20 @@ mod tests {
             let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
             let mut out=[0u8;6];
             let n=a20_pagecache_read_transaction(&mut h as *mut _ as *mut c_void,100,2,out.as_mut_ptr(),out.len(),
-                Some(file_get),Some(file_ready),Some(file_fill),Some(file_readahead),Some(file_resumes),Some(file_record),Some(file_put),Some(file_seek));
+                None,Some(file_get),Some(file_ready),Some(file_fill),Some(file_readahead),Some(file_resumes),Some(file_record),Some(file_put),Some(file_seek));
             assert_eq!(n,6); assert_eq!(out,[0xac;6]);
             assert_eq!((h.puts,h.records,h.seek),(1,1,8));
+
+            out.fill(0);
+            h.seek = 0;
+            let n = a20_pagecache_read_transaction(
+                (&mut h as *mut FileHarness).cast(), 100, 2, out.as_mut_ptr(), out.len(),
+                Some(file_read_cached), Some(file_get), Some(file_ready), Some(file_fill),
+                Some(file_readahead), Some(file_resumes), Some(file_record), Some(file_put),
+                Some(file_seek));
+            assert_eq!(n, 6);
+            assert_eq!(out, [0xac; 6]);
+            assert_eq!((h.puts, h.records, h.seek), (1, 2, 8));
         }
     }
 

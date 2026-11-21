@@ -34,6 +34,7 @@ pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 pub const RESOLVE_BENEATH: u64 = 0x08;
 pub const RESOLVE_IN_ROOT: u64 = 0x10;
 pub const RESOLVE_CACHED: u64 = 0x20;
+const WALK_NOFOLLOW_FINAL: u64 = 1 << 63;
 
 pub const VNODE_MAGICLINK: u32 = 0x1;
 
@@ -487,7 +488,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                 let parent = cur;
                 cur = next;
 
-                if (ops.vn_type)(cur) == VFS_FT_SYMLINK {
+                if (ops.vn_type)(cur) == VFS_FT_SYMLINK
+                    && (resolve & WALK_NOFOLLOW_FINAL == 0 || sep.is_some())
+                {
                     let mut follow = true;
                     if (resolve & RESOLVE_NO_SYMLINKS) != 0 {
                         follow = false;
@@ -921,6 +924,13 @@ mod tests {
         assert_eq!(walk("/magic", RESOLVE_NO_MAGICLINKS), (-1, ELOOP, "/magic".into()));
         // A symlink loop trips MAX_SYMLINKS.
         assert_eq!(walk("/loop", 0), (-1, ELOOP, "/loop".into()));
+    }
+
+    #[test]
+    fn metadata_lookup_keeps_only_the_final_symlink() {
+        assert_eq!(walk("/rel", WALK_NOFOLLOW_FINAL), (5, 0, "/rel".into()));
+        assert_eq!(walk("/abs", WALK_NOFOLLOW_FINAL), (6, 0, "/abs".into()));
+        assert_eq!(walk("/abs/nope", WALK_NOFOLLOW_FINAL), (-1, ENOENT, "/a/b/nope".into()));
     }
 
     #[test]

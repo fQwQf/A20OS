@@ -58,6 +58,9 @@ struct vfs_walk_ops {
     int max_symlinks;
 };
 
+/* Internal path-walk option. Linux openat2 rejects this bit in resolve. */
+#define VFS_WALK_NOFOLLOW_FINAL (1ULL << 63)
+
 /* Resolve `path` to a referenced vnode.  On success the caller owns the
  * returned reference; on failure NULL is returned and *lookup_err is set. */
 void *a20_vfs_walk_path(const struct vfs_walk_ops *ops, const char *path,

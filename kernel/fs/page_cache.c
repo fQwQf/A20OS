@@ -60,6 +60,7 @@ extern page_cache_page_t *a20_pagecache_get_transaction(
     int (*)(uint32_t), void (*)(size_t));
 extern long a20_pagecache_read_transaction(
     void *, size_t, size_t, uint8_t *, size_t,
+    int (*)(void *, uint64_t, size_t, uint8_t *, size_t),
     page_cache_page_t *(*)(void *, uint64_t, int),
     int (*)(void *, page_cache_page_t *),
     int (*)(void *, page_cache_page_t *),
@@ -775,6 +776,29 @@ pfn_t page_cache_pfn(page_cache_page_t *page)
 
 static page_cache_page_t *page_cache_file_get(void *ctx, uint64_t index, int create)
 { vfile_t *vf=ctx; return page_cache_get(vf->vnode,index,create); }
+
+static int page_cache_file_read_cached(void *ctx, uint64_t index, size_t offset,
+                                       uint8_t *dst, size_t count)
+{
+    if (!g_initialized)
+        return 0;
+    vfile_t *vf = ctx;
+    vnode_t *vn = vf->vnode;
+    uint32_t bucket = a20_pagecache_hash_key(vn, index) & (PAGE_CACHE_BUCKET_LOCKS - 1);
+    uint64_t flags = page_cache_state_bucket_lock(bucket);
+    page_cache_page_t *page = a20_pagecache_find(g_hash, vn, index,
+                                                page_cache_state_scan_bridge);
+    int ready = page_cache_is_uptodate(page);
+    if (ready) {
+        /* Bucket membership keeps this frame alive through the bounded
+         * kernel-buffer copy. A fill or a user mapping needs a separate pin. */
+        page->accessed = 1;
+        memcpy(dst, (const uint8_t *)page->data + offset, count);
+    }
+    page_cache_state_bucket_unlock(bucket, flags);
+    return ready;
+}
+
 static int page_cache_fill_window(void *ctx, page_cache_page_t **pages,
                                   size_t count)
 { return page_cache_fill_vfile_pages(ctx, pages, count); }
@@ -836,7 +860,8 @@ int page_cache_read_vfile(vfile_t *vf, char *buf, size_t count)
 
     return (int)a20_pagecache_read_transaction(
         vf,vf->vnode->size,vf->offset,(uint8_t *)buf,count,
-        page_cache_file_get,page_cache_file_ready,page_cache_file_fill,
+        page_cache_file_read_cached,page_cache_file_get,
+        page_cache_file_ready,page_cache_file_fill,
         page_cache_file_readahead,page_cache_file_resumes,
         page_cache_file_record_end,page_cache_file_put,page_cache_file_seek);
 }

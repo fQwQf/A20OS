@@ -940,7 +940,7 @@ struct vfile *fdtable_get_file_ref(task_t *task, int fd, int *cloexec_out)
 
     uint64_t flags = spin_lock_irqsave(&files->lock);
     vfile_t *vf = (size_t)fd < files->capacity ? files->fd[fd] : NULL;
-    int cloexec = vf && files->cloexec[fd] != 0;
+    int cloexec = cloexec_out && vf && files->cloexec[fd] != 0;
     if (vf)
         vfile_get(vf);
     spin_unlock_irqrestore(&files->lock, flags);

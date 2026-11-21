@@ -287,20 +287,31 @@ static int o_direct_check(vfile_t *vf, const char *buf, size_t count)
     return 0;
 }
 
+static int linux_io_get_file(int fd, size_t count, int write, vfile_t **file)
+{
+    task_t *task = proc_current();
+    if (env_active(task)) {
+        int ret = fdtable_get(task, fd);
+        if (ret < 0)
+            return ret;
+        ret = env_mediate_use_dir(fd, count, write);
+        if (ret)
+            return ret;
+    }
+    *file = fdtable_get_file_ref(task, fd, NULL);
+    return *file ? 0 : -EBADF;
+}
+
 int64_t sys_read(int fd, char *buf, size_t count) {
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 0);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    int ar = o_direct_check(vf, buf, count);
-    if (ar < 0) { vfs_put_file_ref((int)gfd, vf); return ar; }
-    int64_t r = read_into_user(vf, buf, count, 0);
-    vfs_put_file_ref((int)gfd, vf);
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 0, &vf);
+    if (ret)
+        return ret;
+    ret = o_direct_check(vf, buf, count);
+    int64_t r = ret < 0 ? ret : read_into_user(vf, buf, count, 0);
+    vfs_put_file(vf);
     return r;
 }
 
@@ -315,17 +326,13 @@ int64_t sys_write(int fd, const char *buf, size_t count) {
         buf = &empty_buf;
     }
     if (count == 0 && !buf) return 0;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 1);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    int ar = o_direct_check(vf, buf, count);
-    if (ar < 0) { vfs_put_file_ref((int)gfd, vf); return ar; }
-    int64_t r = write_from_user(vf, buf, count, 0);
-    vfs_put_file_ref((int)gfd, vf);
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 1, &vf);
+    if (ret)
+        return ret;
+    ret = o_direct_check(vf, buf, count);
+    int64_t r = ret < 0 ? ret : write_from_user(vf, buf, count, 0);
+    vfs_put_file(vf);
     return r;
 }
 
@@ -334,16 +341,12 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
     if (off < 0) return -EINVAL;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 0);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    if (!vf) return -EBADF;
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 0, &vf);
+    if (ret)
+        return ret;
     if (!vf->ops || !vf->ops->lseek) {
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return -ESPIPE;
     }
     if (vf && (vf->flags & O_DIRECT)) {
@@ -358,7 +361,7 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
             int align = 512;
             if ((uintptr_t)buf & (align - 1) || (count & (align - 1)) ||
                 (off < 0) || ((long)off & (align - 1))) {
-                vfs_put_file_ref((int)gfd, vf);
+                vfs_put_file(vf);
                 return -EINVAL;
             }
         }
@@ -368,19 +371,19 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     if (saved < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return saved;
     }
     long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
     if (seek_r < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return seek_r;
     }
     int64_t total = read_into_user(vf, buf, count, 1);
     long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
     mutex_unlock(&vf->offset_lock);
-    vfs_put_file_ref((int)gfd, vf);
+    vfs_put_file(vf);
     if (restore_r < 0 && total >= 0)
         return restore_r;
     return total;
@@ -391,16 +394,12 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
     if (off < 0) return -EINVAL;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 1);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    if (!vf) return -EBADF;
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 1, &vf);
+    if (ret)
+        return ret;
     if (!vf->ops || !vf->ops->lseek) {
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return -ESPIPE;
     }
     if (vf && (vf->flags & O_DIRECT)) {
@@ -415,7 +414,7 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
             int align = 512;
             if ((uintptr_t)buf & (align - 1) || (count & (align - 1)) ||
                 (off < 0) || ((long)off & (align - 1))) {
-                vfs_put_file_ref((int)gfd, vf);
+                vfs_put_file(vf);
                 return -EINVAL;
             }
         }
@@ -425,13 +424,13 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     if (saved < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return saved;
     }
     long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
     if (seek_r < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return seek_r;
     }
     int saved_flags = vf->flags;
@@ -440,7 +439,7 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     vf->flags = saved_flags;
     long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
     mutex_unlock(&vf->offset_lock);
-    vfs_put_file_ref((int)gfd, vf);
+    vfs_put_file(vf);
     if (restore_r < 0 && total >= 0)
         return restore_r;
     return total;
@@ -681,9 +680,12 @@ int64_t sys_close(int fd) {
 
 int64_t sys_lseek(int fd, int64_t offset, int whence) {
     if ((int64_t)(long)offset != offset) return -EOVERFLOW;
-    int gfd = fdtable_get_current(fd);
-    if (gfd < 0) return -EBADF;
-    return vfs_lseek(gfd, offset, whence);
+    vfile_t *vf = fdtable_get_current_file_ref(fd);
+    if (!vf)
+        return -EBADF;
+    long result = vfs_lseek_vfile(vf, offset, whence);
+    vfs_put_file(vf);
+    return result;
 }
 
 int64_t sys_dup(int fd) {

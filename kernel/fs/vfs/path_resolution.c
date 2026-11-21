@@ -176,11 +176,15 @@ vnode_t *vfs_resolve_no_follow(const char *path) {
     return vfs_resolve_no_follow_final(path);
 }
 
-vnode_t *vfs_resolve_at(const char *path, const char *cwd) {
+static vnode_t *vfs_walk_at(const char *path, const char *cwd, uint64_t resolve)
+{
     char resolved[MAX_PATH_LEN];
 
-    if (vfs_path_join(cwd, path, resolved, sizeof(resolved)) < 0)
+    int error = vfs_path_join(cwd, path, resolved, sizeof(resolved));
+    if (error < 0) {
+        vfs_set_lookup_errno(error);
         return NULL;
+    }
 
     task_t *cur = proc_current();
     const char *root = (cur && cur->fs.root_path[0]) ? cur->fs.root_path : "/";
@@ -193,13 +197,27 @@ vnode_t *vfs_resolve_at(const char *path, const char *cwd) {
         strncpy(resolved, rooted, sizeof(resolved) - 1);
         resolved[sizeof(resolved) - 1] = '\0';
     }
-    if (vfs_path_normalize_absolute_with_root(resolved, root) < 0)
+    /* Pass the absolute path through once. The walker normalizes it and
+     * selects the mount before resolving its first component. */
+    char canonical[MAX_PATH_LEN];
+    vnode_t *vn = vnode_lookup_path_openat2(resolved, root, root, resolve,
+                                          canonical, sizeof(canonical), &error);
+    vfs_set_lookup_errno(error);
+    return vn;
+}
+
+vnode_t *vfs_resolve_at(const char *path, const char *cwd)
+{
+    return vfs_walk_at(path, cwd, 0);
+}
+
+vnode_t *vfs_resolve_stat_nofollow(const char *path)
+{
+    if (!path || !*path) {
+        vfs_set_lookup_errno(-ENOENT);
         return NULL;
-
-    /* Find best matching mount */
-    mount_t *mnt = vfs_find_mount(resolved);
-    if (!mnt) return NULL;
-
-    const char *rel = vfs_strip_mount_prefix(resolved, mnt);
-    return vnode_lookup_path(mnt, rel);
+    }
+    task_t *cur = proc_current();
+    const char *cwd = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
+    return vfs_walk_at(path, cwd, VFS_WALK_NOFOLLOW_FINAL);
 }
