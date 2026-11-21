@@ -368,18 +368,14 @@ static int vfs_open_impl(const char *path, int flags, int mode) {    /* Resolve 
     if (proc_fd_match > 0)
         return proc_fd_match;
 
-    /* Find mount point */
-    mount_t *mnt = vfs_find_mount(resolved);
-    if (!mnt) { kdebug("[VFS] open '%s': no mount\n", resolved); return -ENOENT; }
-
     char canonical[MAX_PATH_LEN];
     int lookup_err = 0;
-    vnode_t *vn = vnode_lookup_path_openat2(resolved, mnt->path, root, 0,
+    vnode_t *vn = vnode_lookup_path_openat2(resolved, root, root, 0,
                                             canonical, sizeof(canonical), &lookup_err);
     if (lookup_err) vfs_set_lookup_errno(lookup_err);
     strncpy(resolved, canonical, sizeof(resolved) - 1);
     resolved[sizeof(resolved) - 1] = '\0';
-    mnt = vfs_find_mount(resolved);
+    mount_t *mnt = vfs_find_mount(resolved);
     if (!mnt) { vnode_put(vn); return -ENOENT; }
     const char *rel = vfs_strip_mount_prefix(resolved, mnt);
     int type = vn ? vn->type :
