@@ -16,6 +16,14 @@ int syscall_path_at(int dirfd, const char *path, char *out, size_t outsz);
 
 #include "abi/linux/syscall_entry.h"
 
+enum syscall_trace_mode {
+    SYSCALL_TRACE_UNCONFIGURED,
+    SYSCALL_TRACE_DISABLED,
+    SYSCALL_TRACE_ENABLED,
+};
+
+extern int syscall_trace_mode;
+
 void syscall_trace_enter(task_t *task, const linux_syscall_entry_t *entry,
                          const linux_syscall_args_t *args);
 void syscall_trace_exit(task_t *task, const linux_syscall_entry_t *entry,

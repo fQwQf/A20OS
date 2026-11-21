@@ -27,7 +27,7 @@ typedef struct readiness_link {
 } readiness_link_t;
 
 #if KERNEL_STACK_SIZE >= 8192
-#define READINESS_INLINE_SLOTS 4
+#define READINESS_INLINE_SLOTS 8
 #define READINESS_INLINE_LINKS 12
 #else
 #define READINESS_INLINE_SLOTS 0

@@ -99,6 +99,12 @@ struct linux_pollfd {
     short revents;
 };
 
+#if KERNEL_STACK_SIZE >= 8192
+#define LINUX_POLL_INLINE 8
+#else
+#define LINUX_POLL_INLINE 1
+#endif
+
 static int linux_poll_wait_fds(void *fds, int nfds,
                                uint64_t deadline, bool has_deadline)
 {
@@ -108,37 +114,43 @@ static int linux_poll_wait_fds(void *fds, int nfds,
         return -EFAULT;
 
     struct linux_pollfd *user = fds;
-    readiness_interest_t *items = nfds ?
-        kcalloc((size_t)nfds, sizeof(*items)) : NULL;
-    if (nfds && !items)
-        return -ENOMEM;
-
-    for (int i = 0; i < nfds; i++) {
-        struct linux_pollfd pfd;
-        if (copy_from_user(&pfd, &user[i], sizeof(pfd)) < 0) {
-            kfree(items);
-            return -EFAULT;
-        }
-        items[i].fd = pfd.fd;
-        items[i].events = pfd.events;
+    readiness_interest_t small_items[LINUX_POLL_INLINE];
+    readiness_interest_t *items = small_items;
+    if (nfds > LINUX_POLL_INLINE) {
+        items = kmalloc((size_t)nfds * sizeof(*items));
+        if (!items)
+            return -ENOMEM;
     }
 
     int result;
+    for (int i = 0; i < nfds;) {
+        struct linux_pollfd batch[LINUX_POLL_INLINE];
+        int count = nfds - i;
+        if (count > LINUX_POLL_INLINE)
+            count = LINUX_POLL_INLINE;
+        if (copy_from_user(batch, &user[i], (size_t)count * sizeof(*batch)) < 0) {
+            result = -EFAULT;
+            goto out;
+        }
+        for (int j = 0; j < count; j++)
+            items[i + j] = (readiness_interest_t){
+                .fd = batch[j].fd, .events = batch[j].events,
+            };
+        i += count;
+    }
     do {
         result = readiness_wait_once(items, (size_t)nfds, NULL, 0, 0,
                                      deadline, has_deadline);
     } while (result == READINESS_RETRY);
 
-    if (result >= 0) {
-        for (int i = 0; i < nfds; i++) {
-            if (copy_to_user(&user[i].revents, &items[i].revents,
-                             sizeof(items[i].revents)) < 0) {
-                result = -EFAULT;
-                break;
-            }
-        }
-    }
-    kfree(items);
+    if (result >= 0 && nfds &&
+        copy_to_user_fields(&user[0].revents, sizeof(*user),
+                            &items[0].revents, sizeof(*items),
+                            sizeof(items[0].revents), (size_t)nfds) < 0)
+        result = -EFAULT;
+out:
+    if (items != small_items)
+        kfree(items);
     return result;
 }
 

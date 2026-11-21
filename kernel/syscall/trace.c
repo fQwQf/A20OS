@@ -36,7 +36,7 @@ typedef struct trace_slot {
 static spinlock_t g_trace_lock = SPINLOCK_INIT;
 static uint64_t g_trace_generation;
 static char g_trace_prefix[16];
-static int g_trace_ready;
+int syscall_trace_mode;
 static int g_trace_tgid;
 static int g_trace_scanner_started;
 static trace_slot_t g_trace_slots[TRACE_SLOTS];
@@ -64,7 +64,8 @@ static void trace_init(void)
 {
     int announce = 0;
     uint64_t flags = spin_lock_irqsave(&g_trace_lock);
-    if (!__atomic_load_n(&g_trace_ready, __ATOMIC_RELAXED)) {
+    if (__atomic_load_n(&syscall_trace_mode, __ATOMIC_RELAXED) ==
+            SYSCALL_TRACE_UNCONFIGURED) {
         const char *args = bootargs_get();
         const char *key = args ? strstr(args, "trace=") : NULL;
         if (key) {
@@ -79,7 +80,8 @@ static void trace_init(void)
             announce = g_trace_prefix[0] != '\0';
         }
         /* Readers may use the immutable prefix only after it is complete. */
-        __atomic_store_n(&g_trace_ready, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&syscall_trace_mode, announce ? SYSCALL_TRACE_ENABLED :
+                         SYSCALL_TRACE_DISABLED, __ATOMIC_RELEASE);
     }
     spin_unlock_irqrestore(&g_trace_lock, flags);
     if (announce)
@@ -97,7 +99,8 @@ static int trace_take_line(void)
 
 static int trace_match(task_t *t)
 {
-    if (!__atomic_load_n(&g_trace_ready, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&syscall_trace_mode, __ATOMIC_ACQUIRE) ==
+            SYSCALL_TRACE_UNCONFIGURED)
         trace_init();
     if (!g_trace_prefix[0] || !t)
         return 0;

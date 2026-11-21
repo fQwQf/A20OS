@@ -9,11 +9,13 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -141,6 +143,54 @@ static int test_poll_revents(void)
         return fail("poll HUP with events=0", pfd.revents);
     close(p[0]);
     return 0;
+}
+
+static int test_poll_cross_page_results(void)
+{
+    enum { count = 12 };
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= (long)(count * sizeof(struct pollfd)))
+        return fail("poll page size", page);
+    char *memory = mmap(NULL, 2 * (size_t)page, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (memory == MAP_FAILED)
+        return fail("poll buffer mmap", -1);
+
+    /* Position the third revents field halfway across the page boundary. */
+    char *user = memory + page - 2 * sizeof(struct pollfd) -
+                 offsetof(struct pollfd, revents) - 1;
+    struct pollfd records[count];
+    for (int i = 0; i < count; i++)
+        records[i] = (struct pollfd){.fd = -1, .events = POLLIN + i,
+                                     .revents = 0x6b6b};
+    memcpy(user, records, sizeof(records));
+
+    int result = 0;
+    int ready = poll((struct pollfd *)user, count, 0);
+    if (ready != 0) {
+        result = fail("poll cross-page result", ready);
+        goto out;
+    }
+    for (int i = 0; i < count; i++) {
+        struct pollfd actual;
+        memcpy(&actual, user + i * sizeof(actual), sizeof(actual));
+        if (actual.fd != records[i].fd || actual.events != records[i].events ||
+            actual.revents != 0) {
+            result = fail("poll cross-page field update", i);
+            goto out;
+        }
+    }
+    if (mprotect(memory + page, (size_t)page, PROT_READ) < 0) {
+        result = fail("poll output mprotect", -1);
+        goto out;
+    }
+    errno = 0;
+    ready = poll((struct pollfd *)user, count, 0);
+    if (ready != -1 || errno != EFAULT)
+        result = fail("poll read-only result page", ready);
+out:
+    munmap(memory, 2 * (size_t)page);
+    return result;
 }
 
 /* select readiness result must leave only ready fds set; bad timeouts are
@@ -815,6 +865,7 @@ int main(int argc, char **argv)
     } tests[] = {
         { "poll_timeouts", test_poll_timeouts },
         { "poll_revents", test_poll_revents },
+        { "poll_cross_page_results", test_poll_cross_page_results },
         { "select_semantics", test_select_semantics },
         { "ppoll_timeouts", test_ppoll_timeouts },
         { "epoll_validation", test_epoll_validation },
