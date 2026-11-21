@@ -185,6 +185,17 @@ void bcache_sync(bcache_t *bc)
     (void)bcache_sync_checked(bc);
 }
 
+int bcache_sync_journal_data(bcache_t *bc)
+{
+    return bcache_sync_checked(bc);
+}
+
+int bcache_write_held_bytes(bcache_t *bc, uint64_t byte_off,
+                            const void *buf, size_t len)
+{
+    return bcache_write_bytes(bc, byte_off, buf, len);
+}
+
 int bcache_sync_scoped(bcache_t *bc, const uint64_t *page_nos,
                        size_t count)
 {

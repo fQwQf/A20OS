@@ -214,15 +214,26 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
     return -EBADF;
 }
 
+static int vfs_fsync_vfile_impl(vfile_t *vf, bool data_only);
+
 static int vfs_write_file_gated(vfile_t *vf, const char *buf, size_t count)
 {
-    if (!vfs_rw_needs_mount_gate(vf))
-        return vfs_write_file_impl(vf, buf, count);
-    int ret = mntns_fileop_enter();
-    if (ret < 0)
-        return ret;
-    ret = vfs_write_file_impl(vf, buf, count);
-    mntns_fileop_leave();
+    bool gated = vfs_rw_needs_mount_gate(vf);
+    if (gated) {
+        int ret = mntns_fileop_enter();
+        if (ret < 0)
+            return ret;
+    }
+    int ret = vfs_write_file_impl(vf, buf, count);
+    /* Both O_SYNC and O_DSYNC require data and its allocation metadata. */
+    if (ret > 0 && (vf->flags & O_DSYNC) && vf->vnode &&
+        (vf->vnode->mode & S_IFMT) == S_IFREG) {
+        int sync = vfs_fsync_vfile_impl(vf, (vf->flags & O_SYNC) != O_SYNC);
+        if (sync < 0)
+            ret = sync;
+    }
+    if (gated)
+        mntns_fileop_leave();
     return ret;
 }
 
@@ -720,7 +731,7 @@ int vfs_system_shutdown(void)
     return a20_vfs_shutdown_run(&ops);
 }
 
-static int vfs_fsync_vfile_impl(vfile_t *vf)
+static int vfs_fsync_vfile_impl(vfile_t *vf, bool data_only)
 {
     if (!vf)
         return -EBADF;
@@ -745,8 +756,11 @@ static int vfs_fsync_vfile_impl(vfile_t *vf)
          * whole mount (which makes one fsync pay for every concurrent
          * writer's dirty pages).  Filesystems without the op fall back to
          * the full mount sync. */
-        if (vf->vnode->ops && vf->vnode->ops->sync_vnode) {
-            r = vf->vnode->ops->sync_vnode(vf->vnode);
+        const vnode_ops_t *ops = vf->vnode->ops;
+        if (data_only && ops && ops->sync_data_vnode) {
+            r = ops->sync_data_vnode(vf->vnode);
+        } else if (ops && ops->sync_vnode) {
+            r = ops->sync_vnode(vf->vnode);
         } else {
             bcache_t *bc = vfs_mount_bcache(vf->vnode->mnt);
             if (bc)
@@ -756,30 +770,37 @@ static int vfs_fsync_vfile_impl(vfile_t *vf)
     return r;
 }
 
-int vfs_fsync_vfile(vfile_t *vf)
+static int vfs_sync_vfile(vfile_t *vf, bool data_only)
 {
     int ret = mntns_fileop_enter();
     if (ret < 0)
         return ret;
-    ret = vfs_fsync_vfile_impl(vf);
+    ret = vfs_fsync_vfile_impl(vf, data_only);
     mntns_fileop_leave();
     return ret;
 }
 
-int vfs_fsync(int fd)
+int vfs_fsync_vfile(vfile_t *vf)
+{
+    return vfs_sync_vfile(vf, false);
+}
+
+static int vfs_sync_fd(int fd, bool data_only)
 {
     vfile_t *vf = vfs_get_file_ref(fd);
     if (!vf)
         return -EBADF;
-    int r = vfs_fsync_vfile(vf);
+    int r = vfs_sync_vfile(vf, data_only);
     vfs_put_file_ref(fd, vf);
     return r;
 }
 
+int vfs_fsync(int fd)
+{
+    return vfs_sync_fd(fd, false);
+}
+
 int vfs_fdatasync(int fd)
 {
-    /* A20OS has no separate data-metadata distinction in writeback: the
-     * data is written through the page cache before the block cache sync, so
-     * fdatasync is equivalent to fsync for supported filesystems. */
-    return vfs_fsync(fd);
+    return vfs_sync_fd(fd, true);
 }

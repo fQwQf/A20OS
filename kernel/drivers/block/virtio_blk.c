@@ -106,10 +106,12 @@ typedef struct {
 #endif
     /* LOCK_ORDER: inst->lock is innermost; no nesting under or over other locks.
      * Protects req[], descriptor/avail/used rings, in_flight, status[],
-     * req_hdr[], last_used, desc_idx. */
+     * req_hdr[], last_used, desc_idx and flush state. */
     spinlock_t         lock;
     int                slot;
     int                in_flight;
+    uint64_t           write_epoch;
+    bool               flushed;
     int                irq_registered;
     /* One bit per logical CPU: set the first time a message-signalled
      * completion is handled there.  Keyed by CPU rather than by a single
@@ -699,6 +701,11 @@ static void virtio_blk_fail_queue_locked(virtio_blk_inst_t *inst,
     if (!inst->blk.valid)
         return;
 
+    /* The reset also invalidates the snapshot of a flush caller that has
+     * returned from the queue but has yet to publish its successful result. */
+    inst->write_epoch++;
+    inst->flushed = false;
+
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
     uint16_t slots[VIRTIO_BLK_MAX_REQ_SLOTS];
     int failed = a20_virtio_blk_queue_fail_all(
@@ -849,6 +856,12 @@ static void virtio_blk_kick_locked(virtio_blk_inst_t *inst) {
     kernel_progress_note_pending(KERNEL_PROGRESS_PENDING_DEVICE);
 }
 
+static bool virtio_blk_direct_range(paddr_t pa, size_t bytes)
+{
+    const pfa_range_t *range = pfa_range_for_pa(pa);
+    return range && bytes <= range->end - pa;
+}
+
 static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
                                  uint64_t lba, void *buf, size_t sectors,
                                  int write, int flush, int notify) {
@@ -856,8 +869,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     uint16_t slot = req->head;
 
     paddr_t pa = flush ? 0 : va_to_pa(buf);
-    const pfa_range_t *range = flush ? NULL : pfa_range_for_pa(pa);
-    int direct_dma = range && bytes <= range->end - pa;
+    int direct_dma = !flush && virtio_blk_direct_range(pa, bytes);
     if (!flush && !direct_dma && bytes > VIRTIO_BLK_BOUNCE_BYTES) {
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
         (void)a20_virtio_blk_queue_cancel(&inst->queue_state, req->queue_slot);
@@ -871,6 +883,10 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     req->flush = flush;
     req->buf = buf;
     req->bytes = bytes;
+    if (write && !flush) {
+        inst->write_epoch++;
+        inst->flushed = false;
+    }
     inst->in_flight++;
     req->in_flight_counted = 1;
 
@@ -1244,9 +1260,16 @@ static int virtio_blk_transfer(int idx, uint64_t lba, void *buf,
     int ret = virtio_blk_call_begin(inst);
     if (ret) { virtio_blk_put_instance(inst); return ret; }
     uint8_t *cursor = buf;
+    const size_t bounce_sectors = VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE;
     while (sectors) {
         size_t chunk = sectors > VIRTIO_BLK_MAX_TRANSFER_SECTORS ?
             VIRTIO_BLK_MAX_TRANSFER_SECTORS : sectors;
+        /* Keep bulk DMA for direct buffers. A non-direct buffer must fit
+         * into the bounce slot one piece at a time. */
+        if (chunk > bounce_sectors && cursor &&
+            !virtio_blk_direct_range(va_to_pa(cursor),
+                                     chunk * VIRTIO_BLK_SECTOR_SIZE))
+            chunk = bounce_sectors;
         ret = virtio_blk_rw(idx, lba, cursor, chunk, write, 0);
         if (ret < 0) break;
         lba += chunk;
@@ -1409,7 +1432,22 @@ int virtio_blk_flush(int idx) {
     if (!inst) return -ENODEV;
     int ret = virtio_blk_call_begin(inst);
     if (!ret) {
-        ret = virtio_blk_rw(idx, 0, NULL, 0, 0, 1);
+        uint64_t flags = spin_lock_irqsave(&inst->lock);
+        uint64_t epoch = inst->write_epoch;
+        bool idle = inst->in_flight == 0;
+        bool clean = idle && inst->flushed && inst->blk.valid && !inst->closing;
+        spin_unlock_irqrestore(&inst->lock, flags);
+
+        if (!clean)
+            ret = virtio_blk_rw(idx, 0, NULL, 0, 0, 1);
+        if (!clean && !ret && idle) {
+            /* Remember the barrier only when all preceding writes had
+             * completed and no new write or reset raced with it. */
+            flags = spin_lock_irqsave(&inst->lock);
+            if (inst->write_epoch == epoch)
+                inst->flushed = true;
+            spin_unlock_irqrestore(&inst->lock, flags);
+        }
         virtio_blk_call_end(inst);
     }
     virtio_blk_put_instance(inst);

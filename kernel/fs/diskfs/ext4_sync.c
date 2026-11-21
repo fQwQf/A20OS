@@ -138,19 +138,6 @@ static int ext4_sync_plan_flush_full(void *context)
     return bcache_sync_checked(sb->bc);
 }
 
-/* Enter journal commit through the cache's hook guard when that hook is the
- * active ext4 hook. Calling ext4_journal_commit() directly would make its
- * initial bcache_sync_checked() call the hook again while the outer commit
- * still holds a snapshot of the transaction. The nested commit can clear the
- * transaction, after which the outer commit would write that snapshot twice.
- */
-static int ext4_sync_commit_before_plan(ext4_sb_info_t *sb)
-{
-    if (sb && sb->bc && sb->journal &&
-        sb->bc->sync_hook == ext4_journal_sync_hook)
-        return bcache_sync_checked(sb->bc);
-    return ext4_journal_commit(sb);
-}
 #else
 
 /* Append every 4 KiB page covering [byte_start, byte_start + byte_len).
@@ -368,14 +355,23 @@ static int ext4_sync_add_data_extent(ext4_sb_info_t *sb, uint64_t physical,
     return 0;
 }
 
-static int ext4_sync_commit_before_plan(ext4_sb_info_t *sb)
-{
-    if (sb && sb->bc && sb->journal &&
-        sb->bc->sync_hook == ext4_journal_sync_hook)
-        return bcache_sync_checked(sb->bc);
-    return ext4_journal_commit(sb);
-}
 #endif
+
+int ext4_vn_sync_data(vnode_t *vn)
+{
+    if (vn && vn->fs_data && (vn->mode & S_IFMT) == S_IFREG) {
+        ext4_vnode_priv_t *p = vn->fs_data;
+        ext4_sb_info_t *sb = p->sb;
+        /* VFS writeback has already staged this file's data and any inode
+         * size or extent updates. If only timestamps are pending, the
+         * ordinary flush leaves their held pages for fsync or writeback. */
+        if (sb && sb->bc && !ext4_is_inconsistent(sb) &&
+            sb->bc->sync_hook == ext4_journal_sync_hook &&
+            ext4_journal_can_sync_data(sb))
+            return bcache_sync_journal_data(sb->bc);
+    }
+    return ext4_vn_sync(vn);
+}
 
 int ext4_vn_sync(vnode_t *vn)
 {
@@ -388,15 +384,15 @@ int ext4_vn_sync(vnode_t *vn)
     if (ext4_is_inconsistent(sb))
         return -117;
 
-    /* Commit the open transaction first, and report its failure to fsync()
-     * rather than letting a later writeback hide it.  The block cache's
-     * pre-sync hook does the same for the generic sync paths; doing it
-     * explicitly here keeps the ordering visible at the call site and means
-     * the page set collected below is only advisory -- the metadata it names
-     * is already durable once this returns. */
-    int commit_ret = ext4_sync_commit_before_plan(sb);
-    if (commit_ret < 0)
-        return commit_ret;
+    /* Both scoped and full cache sync commit through the hook before writing
+     * data. Running a separate full sync here would flush unrelated data
+     * and repeat the device barrier on every file fsync. Adapters without a
+     * hook must still commit explicitly. */
+    if (sb->journal && sb->bc->sync_hook != ext4_journal_sync_hook) {
+        int ret = ext4_journal_commit(sb);
+        if (ret < 0)
+            return ret;
+    }
 
     ext4_inode_t inode;
     if (ext4_read_inode(sb, p->inode_num, &inode) < 0)

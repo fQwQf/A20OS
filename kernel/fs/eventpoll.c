@@ -78,9 +78,6 @@ static short epoll_filter_ready_rust(short raw, uint64_t generation,
 }
 #endif
 
-/* Defined by fdtable; this scan must be made without the epoll lock held. */
-bool fdtable_file_has_open_slot(vfile_t *vf);
-
 static short epoll_events_to_poll(uint32_t events);
 static uint32_t poll_events_to_epoll(short pe, uint32_t orig_events);
 
@@ -375,7 +372,7 @@ void eventpoll_file_final_slot_closed(vfile_t *vf)
         vfile_t *release = NULL;
         spin_lock(&g_epoll_graph_lock);
         /* A concurrent dup/install may have acquired a descriptor slot after
-         * fdtable's first scan. ADD also revalidates under this graph lock,
+         * fdtable first observed zero slots. ADD revalidates under this lock,
          * so this check linearizes final-close pruning against registration. */
         if (fdtable_file_has_open_slot(vf)) {
             spin_unlock(&g_epoll_graph_lock);
