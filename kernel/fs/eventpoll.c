@@ -1,4 +1,5 @@
 #include "fs/eventpoll.h"
+#include "core/consts.h"
 #include "core/errno.h"
 #include "core/fcntl.h"
 #include "core/string.h"
@@ -17,6 +18,11 @@
 
 #define EPOLL_MAX_FDS  1024
 #define EPOLL_MAX_NESTING 4
+#if KERNEL_STACK_SIZE >= 8192
+#define EPOLL_INLINE_INTERESTS 4
+#else
+#define EPOLL_INLINE_INTERESTS 0
+#endif
 
 /* Serialize graph validation with every ctl edge mutation. */
 static spinlock_t g_epoll_graph_lock = SPINLOCK_INIT;
@@ -713,10 +719,12 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
      * epoll_ctl() during the wait bumps change_seq (forcing a re-snapshot) and
      * may grow ep->count; the overflow path falls back to the hard maximum.
      */
-    size_t scratch_cap = 0;
+    readiness_interest_t small_interests[EPOLL_INLINE_INTERESTS];
+    epoll_wait_item_t small_snapshots[EPOLL_INLINE_INTERESTS];
+    size_t scratch_cap = EPOLL_INLINE_INTERESTS;
     bool force_max = false;
-    readiness_interest_t *interests = NULL;
-    epoll_wait_item_t *snapshots = NULL;
+    readiness_interest_t *interests = small_interests;
+    epoll_wait_item_t *snapshots = small_snapshots;
 
     int total_ready = 0;
     for (;;) {
@@ -738,15 +746,19 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             if (!new_interests || !new_snapshots) {
                 kfree(new_interests);
                 kfree(new_snapshots);
-                kfree(interests);
-                kfree(snapshots);
+                if (interests != small_interests) {
+                    kfree(interests);
+                    kfree(snapshots);
+                }
                 if (sigmask && saved_ss)
                     signal_task_restore_mask(t, saved_blocked);
                 epoll_put_ref(ep_vf);
                 return -ENOMEM;
             }
-            kfree(interests);
-            kfree(snapshots);
+            if (interests != small_interests) {
+                kfree(interests);
+                kfree(snapshots);
+            }
             interests = new_interests;
             snapshots = new_snapshots;
             scratch_cap = need;
@@ -760,7 +772,8 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             .snapshots = snapshots,
             .count = 0,
         };
-        for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+        size_t registered = (size_t)ep->count;
+        for (int i = 0; i < EPOLL_MAX_FDS && interest_count < registered; i++) {
             if (!ep->items[i].registered)
                 continue;
             if (interest_count >= scratch_cap) {
@@ -811,8 +824,6 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             },
             {
                 .source = { fdtable_global_close_readiness_queue(), 0, 0 },
-                .ready = epoll_change_pending,
-                .arg = &probe,
             },
         };
         bool stale_target = false;
@@ -925,8 +936,10 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             signal_task_restore_mask(t, saved_blocked);
     }
 
-    kfree(interests);
-    kfree(snapshots);
+    if (interests != small_interests) {
+        kfree(interests);
+        kfree(snapshots);
+    }
     epoll_put_ref(ep_vf);
     return total_ready;
 }

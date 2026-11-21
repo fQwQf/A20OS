@@ -1,6 +1,6 @@
-/* Serialized process-context access to the single FreeBSD protocol domain.
- * The core is entered by one detached task only. Device interrupts and timer
- * ticks wake this task; they never execute BSD code or touch its TLS. */
+/* Serialize entry to the FreeBSD protocol domain. The worker handles queued
+ * calls and protocol progress. A TCP sender can acquire an idle domain for
+ * one call. Interrupt and timer paths only notify the worker. */
 #include "executor.h"
 #include "runtime/memory.h"
 #include "core/errno.h"
@@ -8,6 +8,7 @@
 #include "core/stdio.h"
 #include "core/sync.h"
 #include "core/lock_counters.h"
+#include "core/panic.h"
 #include "proc/proc.h"
 
 #define BSD_JOB_BUDGET 16U
@@ -29,10 +30,11 @@ typedef struct bsd_job {
 } bsd_job_t;
 
 static spinlock_t executor_lock = SPINLOCK_INIT;
+static mutex_t domain_lock = MUTEX_INIT;
 static wait_queue_t executor_work = WAIT_QUEUE_INIT;
 static completion_t executor_started = COMPLETION_INIT;
 static bsd_job_t *job_head, **job_tail = &job_head;
-static task_t *executor_task;
+static task_t *domain_owner;
 static void *executor_tls;
 static int executor_state; /* 0=off, 1=starting, 2=ready, 3=failed */
 static int executor_start_result;
@@ -48,8 +50,27 @@ int a20_bsd_executor_ready(void)
 
 int a20_bsd_executor_is_current(void)
 {
-    return proc_current() && proc_current() ==
-        __atomic_load_n(&executor_task, __ATOMIC_ACQUIRE);
+    task_t *current = proc_current();
+    return current && current ==
+        __atomic_load_n(&domain_owner, __ATOMIC_ACQUIRE);
+}
+
+/* The protocol port's logical CPU and TLS travel together under domain_lock.
+ * An idle domain can be entered with the caller's task and kernel stack. */
+static int bind_domain(void)
+{
+    int result = a20_bsd_port_tls_bind(executor_tls);
+    if (result == 0)
+        __atomic_store_n(&domain_owner, proc_current(), __ATOMIC_RELEASE);
+    return result;
+}
+
+static void unbind_domain(void)
+{
+    __atomic_store_n(&domain_owner, NULL, __ATOMIC_RELEASE);
+    if (a20_bsd_port_tls_unbind(executor_tls) < 0)
+        panic("BSD domain TLS unbind failed");
+    mutex_unlock(&domain_lock);
 }
 
 void a20_bsd_executor_set_progress(a20_bsd_executor_progress_t progress,
@@ -83,15 +104,18 @@ static bsd_job_t *take_job(void)
 static void executor_main(void)
 {
     proc_set_name(proc_current(), "bsd-net");
-    __atomic_store_n(&executor_task, proc_current(), __ATOMIC_RELEASE);
     int result = 0;
     executor_tls = a20_bsd_port_tls_create();
     if (!executor_tls) {
         result = -ENOMEM;
         goto failed;
     }
-    result = a20_bsd_port_tls_bind(executor_tls);
-    if (result < 0) goto failed;
+    mutex_lock(&domain_lock);
+    result = bind_domain();
+    if (result < 0) {
+        mutex_unlock(&domain_lock);
+        goto failed;
+    }
     struct bsd_memory_stats memory;
     a20_bsd_port_memory_snapshot(&memory);
     result = a20_bsd_port_boot_config(memory.limit);
@@ -101,12 +125,16 @@ static void executor_main(void)
     if (result > 0) result = -result;
     if (result < 0) goto unbind;
 
+    unbind_domain();
     __atomic_store_n(&executor_state, 2, __ATOMIC_RELEASE);
     complete_all(&executor_started);
     printf("[NET] BSD executor ready (pid=%d)\n", proc_current()->pid);
 
     for (;;) {
         unsigned observed_seq = __atomic_load_n(&executor_work_seq, __ATOMIC_ACQUIRE);
+        mutex_lock(&domain_lock);
+        if (bind_domain() < 0)
+            panic("BSD worker lost its TLS binding");
         for (unsigned i = 0; i < BSD_JOB_BUDGET; ++i) {
             bsd_job_t *job = take_job();
             if (!job) break;
@@ -116,9 +144,9 @@ static void executor_main(void)
             complete(&job->done);
         }
         if (flush_callback) flush_callback(progress_argument);
-        a20_bsd_executor_progress_t progress = progress_callback;
-        if (progress) progress(progress_argument);
+        if (progress_callback) progress_callback(progress_argument);
         if (flush_callback) flush_callback(progress_argument);
+        unbind_domain();
 
         proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
         wait_queue_entry_t entry = {0};
@@ -136,7 +164,7 @@ static void executor_main(void)
     }
 
 unbind:
-    (void)a20_bsd_port_tls_unbind(executor_tls);
+    unbind_domain();
 failed:
     if (executor_tls) {
         (void)a20_bsd_port_tls_destroy(executor_tls);
@@ -182,12 +210,35 @@ int a20_bsd_executor_start(void)
     return a20_bsd_executor_ready() ? 0 : executor_start_result;
 }
 
-int a20_bsd_executor_call(a20_bsd_executor_job_t run, void *argument)
+int a20_bsd_executor_call_send(a20_bsd_executor_job_t run, void *argument)
 {
     if (!run) return -EINVAL;
     if (a20_bsd_executor_is_current()) return run(argument);
     if (!a20_bsd_executor_ready() || !proc_current()) return -ENETDOWN;
 
+    if (mutex_trylock(&domain_lock)) {
+        uint64_t flags = spin_lock_irqsave(&executor_lock);
+        bool empty = job_head == NULL;
+        spin_unlock_irqrestore(&executor_lock, flags);
+        if (empty && bind_domain() == 0) {
+            int result = run(argument);
+            /* Publish device transmissions while the caller owns the shared
+             * NIC state. Leave receive and timer work to the worker. */
+            if (flush_callback) flush_callback(progress_argument);
+            unbind_domain();
+            a20_bsd_executor_notify();
+            return result;
+        }
+        mutex_unlock(&domain_lock);
+    }
+    return a20_bsd_executor_call(run, argument);
+}
+
+int a20_bsd_executor_call(a20_bsd_executor_job_t run, void *argument)
+{
+    if (!run) return -EINVAL;
+    if (a20_bsd_executor_is_current()) return run(argument);
+    if (!a20_bsd_executor_ready() || !proc_current()) return -ENETDOWN;
     bsd_job_t job = {
         .run = run,
         .argument = argument,

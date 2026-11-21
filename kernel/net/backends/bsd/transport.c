@@ -101,8 +101,7 @@ static int create_job(void *argument)
     net_socket_t *s = argument;
     int fd = a20_bsd_port_socket_create(s->domain, s->type, s->protocol);
     if (fd < 0) return fd;
-    /* Every BSD call must run on the owning executor task: emulated TLS is
-     * bound to that task, and these setsockopts touch it just like socket(). */
+    /* The domain owns emulated TLS for both socket() and these setsockopts. */
     if (s->type == SOCK_DGRAM || s->type == SOCK_RAW)
         (void)a20_bsd_port_socket_enable_pktinfo(fd, s->domain);
     readiness_add(bsd(s), fd);
@@ -421,7 +420,9 @@ static int sendto_transport(net_socket_t *s, const void *buffer, size_t length,
     io_job_t job = {state->fd, flags, buffer, length, address, address_length, state};
     uint64_t start = timer_get_ticks();
     for (;;) {
-        int result = a20_bsd_executor_call(send_job, &job);
+        int result = state->kind == BSD_KIND_TCP ?
+            a20_bsd_executor_call_send(send_job, &job) :
+            a20_bsd_executor_call(send_job, &job);
         if (result != -EAGAIN || s->nonblock || (flags & MSG_DONTWAIT)) {
             if (result >= 0 && !s->bound) publish_local(s, state->fd);
             return result;

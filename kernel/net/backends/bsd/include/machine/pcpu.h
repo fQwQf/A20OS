@@ -1,6 +1,6 @@
-/* A20OS owns CPU scheduling. F-Stack executes on one persistent worker and
- * needs its own logical CPU, not FreeBSD's hardware CPU register (x18/GS).
- * pcurthread is task-owned emulated TLS; pcpup is the executor's CPU state. */
+/* A20OS owns CPU scheduling. The serialized F-Stack domain uses its own
+ * logical CPU state, independent of the hardware CPU running the current
+ * domain owner. pcurthread comes from the domain's emulated TLS. */
 #ifndef A20_BSD_MACHINE_PCPU_H
 #define A20_BSD_MACHINE_PCPU_H
 
