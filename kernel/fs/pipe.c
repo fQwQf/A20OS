@@ -378,11 +378,13 @@ static size_t pipe_poll_sources(vfile_t *vf, short events,
 
 static vfile_ops_t g_pipe_read_ops  = {
     .read = pipe_read, .write = pipe_null_write, .poll = pipe_poll_events,
-    .poll_sources = pipe_poll_sources, .close = pipe_close
+    .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .close = pipe_close,
 };
 static vfile_ops_t g_pipe_write_ops = {
     .read = pipe_null_read, .write = pipe_write, .poll = pipe_poll_events,
-    .poll_sources = pipe_poll_sources, .close = pipe_close
+    .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .close = pipe_close,
 };
 
 /* Peek up to count bytes from a pipe without consuming them.  Blocks while
@@ -556,7 +558,8 @@ int pipe_create(int pipefd[2])
  * a pinned inode prevents reuse until the last open description is closed. */
 static vfile_ops_t g_fifo_ops = {
     .read = pipe_read, .write = pipe_write, .poll = pipe_poll_events,
-    .poll_sources = pipe_poll_sources, .close = pipe_close,
+    .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .close = pipe_close,
 };
 
 vfile_t *fifo_open_vnode(vnode_t *vn, int flags)

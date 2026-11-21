@@ -209,6 +209,9 @@ typedef struct vfile_ops {
     int     (*close)(struct vfile *vf);
     int64_t (*mmap)(struct vfile *vf, uint64_t addr, size_t len, int prot,
                     int flags, uint64_t offset);
+    /* With a referenced file and unchanged events, poll_sources always
+     * returns the same queues, keys and deadlines. */
+    bool poll_sources_fixed;
 } vfile_ops_t;
 
 /*

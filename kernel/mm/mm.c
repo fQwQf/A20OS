@@ -1174,14 +1174,14 @@ int user_prepare_write(struct task_t *t, uint64_t va)
 #ifndef CONFIG_NOMMU
 /* Called with mm->lock held. A positive result requests fault resolution. */
 static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
+                                         const mm_seg_t *vma,
                                          pte_t **entry, void **address,
                                          bool *shared_write)
 {
-    vaddr_t base;
-    pte_t *pte = pt_lookup_leaf(mm->pgdir, va, NULL, &base, NULL);
-    mm_seg_t *vma = mm_seg_find(mm, va);
     if (vma && !(vma->vm_flags & (write ? VM_WRITE : VM_READ)))
         return -EFAULT;
+    vaddr_t base;
+    pte_t *pte = pt_lookup_leaf(mm->pgdir, va, NULL, &base, NULL);
     if (!pte || !(*pte & PTE_V) ||
         !(write ? pte_user_writable(*pte) : pte_user_readable(*pte)))
         return 1;
@@ -1261,7 +1261,8 @@ retry_access:
 
     pte_t *pte;
     bool needs_gate;
-    int result = usercopy_resident_page_locked(mm, user_va, write, &pte,
+    int result = usercopy_resident_page_locked(mm, user_va, write,
+                                                mm_seg_find(mm, user_va), &pte,
                                                 kernel_address, &needs_gate);
     if (result) {
         spin_unlock_irqrestore(&mm->lock, task_flags);
@@ -1451,6 +1452,7 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n,
             void *alias;
             bool shared_write;
             int resident = usercopy_resident_page_locked(mm, address, write,
+                                                          mm_seg_find(mm, address),
                                                           &pte, &alias,
                                                           &shared_write);
             if (resident < 0 || (resident == 0 && !shared_write)) {
@@ -1514,6 +1516,7 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
     pte_t *entries[USERCOPY_RESIDENT_PAGES];
     size_t nr_spans = 0;
     size_t mapped = 0;
+    mm_seg_t *vma = NULL;
 
     *status = 0;
     while (mapped < count) {
@@ -1521,7 +1524,11 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
         bool shared_write;
         void *alias;
         pte_t *pte;
-        *status = usercopy_resident_page_locked(mm, va, true, &pte, &alias,
+        /* The batch advances monotonically while the mm lock keeps the
+         * covering interval stable. Recheck permissions at a VMA boundary. */
+        if (!vma || va >= vma->end)
+            vma = mm_seg_find(mm, va);
+        *status = usercopy_resident_page_locked(mm, va, true, vma, &pte, &alias,
                                                 &shared_write);
         if (*status || shared_write)
             break;
