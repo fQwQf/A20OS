@@ -28,6 +28,7 @@
 
 #define VIRTIO_NET_QUEUE_RX        0
 #define VIRTIO_NET_QUEUE_TX        1
+#define VIRTIO_NET_NOTIFY_BUDGET   16
 /* One message-signalled vector per direction: a burst on one no longer delays
  * the other's completion behind a shared line. */
 #define VIRTIO_NET_QUEUES          2
@@ -151,6 +152,7 @@ typedef struct {
     uint32_t legacy_avail_off;
     uint32_t legacy_used_off;
     uint16_t last_used;
+    unsigned unnotified;
 } virtio_net_queue_t;
 
 typedef struct {
@@ -505,8 +507,28 @@ static virtio_net_used_t *queue_used(virtio_net_inst_t *net, virtio_net_queue_t 
 }
 
 static void virtio_net_kick(virtio_net_inst_t *net, int qidx) {
+    /* Order DMA publication before notifying on any transport. */
+    mb();
     net->vt.write32(&net->vt, VIRTIO_MMIO_QUEUE_NOTIFY, (uint32_t)qidx);
     mb();
+}
+
+static void virtio_net_flush_queue_locked(virtio_net_inst_t *net,
+                                          virtio_net_queue_t *q, int index)
+{
+    if (!q->unnotified) return;
+    q->unnotified = 0;
+    virtio_net_kick(net, index);
+}
+
+static void virtio_net_posted_locked(virtio_net_inst_t *net, virtio_net_queue_t *q,
+                                    int index, unsigned count, bool defer)
+{
+    q->unnotified += count;
+    /* Bound deferral on small rings too, including mergeable RX buffers. */
+    if (!defer || q->unnotified >= VIRTIO_NET_NOTIFY_BUDGET ||
+        q->unnotified >= net->qsize / 4)
+        virtio_net_flush_queue_locked(net, q, index);
 }
 
 static void virtio_net_wait_for_tx_progress(void)
@@ -767,7 +789,7 @@ const uint8_t *virtio_net_mac(int idx) {
 /* Private segmented submit body used by the linear send wrapper. */
 static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const *segs,
                                const size_t *lens, unsigned nr, size_t total,
-                               int nonblock)
+                               int nonblock, bool defer)
 {
     uint64_t deadline = timer_get_ticks() + VIRTIO_NET_TX_TIMEOUT_TICKS;
     int slot = -1;
@@ -785,6 +807,9 @@ static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const
             spin_unlock_irqrestore(&net->lock, flags);
             break;
         }
+        /* The device must be able to reclaim the outstanding descriptors
+         * even if the caller's batch has not ended. */
+        virtio_net_flush_queue_locked(net, &net->txq, VIRTIO_NET_QUEUE_TX);
         spin_unlock_irqrestore(&net->lock, flags);
         if (nonblock) {
             net->tx_drops++;
@@ -830,7 +855,7 @@ static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const
     arch_dma_sync_for_device(&desc[slot], sizeof(desc[slot]));
     arch_dma_sync_for_device(&avail->ring[avail_slot], sizeof(uint16_t));
     arch_dma_sync_for_device(&avail->idx, sizeof(uint16_t));
-    virtio_net_kick(net, VIRTIO_NET_QUEUE_TX);
+    virtio_net_posted_locked(net, q, VIRTIO_NET_QUEUE_TX, 1, nonblock && defer);
     spin_unlock_irqrestore(&net->lock, flags);
 
     /* nonblock mode: submit, then return without waiting for completion.
@@ -862,13 +887,15 @@ static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const
     }
 }
 
-static int virtio_net_send_iov(virtio_net_inst_t *net, const uint8_t *const *segs,
-                                const size_t *lens, unsigned nr, size_t total,
-                                int nonblock)
+static int virtio_net_send_packet(virtio_net_inst_t *net, const void *packet,
+                                  size_t len, int nonblock, bool defer)
 {
+    if (!packet || len == 0 || len > VIRTIO_NET_FRAME_MAX)
+        return -1;
     int ret = virtio_net_call_begin(net);
     if (ret) return ret;
-    ret = virtio_net_send_iov_impl(net, segs, lens, nr, total, nonblock);
+    const uint8_t *segment = packet;
+    ret = virtio_net_send_iov_impl(net, &segment, &len, 1, len, nonblock, defer);
     virtio_net_call_end(net);
     return ret;
 }
@@ -879,21 +906,13 @@ static int virtio_net_send_iov(virtio_net_inst_t *net, const uint8_t *const *seg
  * Fix: submit the descriptor and return without waiting.
  * The non-nonblock path keeps busy-waiting until done, for unlocked callers. */
 int virtio_net_send(int idx, const void *packet, size_t len, int nonblock) {
-    if (!packet || len == 0 || len > VIRTIO_NET_FRAME_MAX)
-        return -1;
     if (idx < 0 || idx >= VIRTIO_NET_MAX_DEVS)
         return -1;
-
-    virtio_net_inst_t *net = &g_net[idx];
-    const uint8_t *segs[1];
-    size_t lens[1];
-    segs[0] = (const uint8_t *)packet;
-    lens[0] = len;
-    return virtio_net_send_iov(net, segs, lens, 1, len, nonblock);
+    return virtio_net_send_packet(&g_net[idx], packet, len, nonblock, false);
 }
 
 static int virtio_net_recv_instance(virtio_net_inst_t *net, void *packet,
-                                    size_t maxlen)
+                                    size_t maxlen, bool defer)
 {
     uint64_t flags = spin_lock_irqsave(&net->lock);
     virtio_net_queue_t *q = &net->rxq;
@@ -1020,8 +1039,7 @@ static int virtio_net_recv_instance(virtio_net_inst_t *net, void *packet,
      * degrade.  All nbuf of them, in the order the device consumed them. */
     for (unsigned k = 0; k < nbuf; k++)
         virtio_net_submit_rx_locked(net, net->rx_recycle[k]);
-    virtio_net_kick(net, VIRTIO_NET_QUEUE_RX);
-
+    virtio_net_posted_locked(net, q, VIRTIO_NET_QUEUE_RX, nbuf, defer);
 
     int ret = 0;
     if (truncated || copied == 0) {
@@ -1034,14 +1052,20 @@ static int virtio_net_recv_instance(virtio_net_inst_t *net, void *packet,
     return ret;
 }
 
-int virtio_net_recv(int idx, void *packet, size_t maxlen) {
-    if (!packet || !maxlen || idx < 0 || idx >= VIRTIO_NET_MAX_DEVS) return -EINVAL;
-    virtio_net_inst_t *net = &g_net[idx];
+static int virtio_net_recv_packet(virtio_net_inst_t *net, void *packet,
+                                  size_t maxlen, bool defer)
+{
+    if (!packet || !maxlen) return -EINVAL;
     int ret = virtio_net_call_begin(net);
     if (ret) return ret;
-    ret = virtio_net_recv_instance(net, packet, maxlen);
+    ret = virtio_net_recv_instance(net, packet, maxlen, defer);
     virtio_net_call_end(net);
     return ret;
+}
+
+int virtio_net_recv(int idx, void *packet, size_t maxlen) {
+    if (idx < 0 || idx >= VIRTIO_NET_MAX_DEVS) return -EINVAL;
+    return virtio_net_recv_packet(&g_net[idx], packet, maxlen, false);
 }
 
 /*
@@ -1109,7 +1133,6 @@ static int virtio_net_driver_probe(device_t *dev) {
     };
     int protocol = device_add_protocol(dev, &stats);
     if (protocol) return protocol;
-
     int managed = device_probe_use_remove(dev);
     if (managed) return managed;
     virtio_net_inst_t *net = virtio_net_claim_instance(dev);
@@ -1235,6 +1258,33 @@ static int virtio_net_class_recv(struct device *dev, void *buf, size_t maxlen) {
     virtio_net_inst_t *net = (virtio_net_inst_t *)dev->drv_priv;
     return virtio_net_recv(net->slot, buf, maxlen);
 }
+
+static int virtio_net_batch_send(struct device *dev, const void *pkt, size_t len)
+{
+    return virtio_net_send_packet(dev->drv_priv, pkt, len, 1, true);
+}
+
+static int virtio_net_batch_recv(struct device *dev, void *buf, size_t len)
+{
+    return virtio_net_recv_packet(dev->drv_priv, buf, len, true);
+}
+
+static void virtio_net_batch_flush(struct device *dev)
+{
+    virtio_net_inst_t *net = dev->drv_priv;
+    if (virtio_net_call_begin(net)) return;
+    uint64_t flags = spin_lock_irqsave(&net->lock);
+    virtio_net_flush_queue_locked(net, &net->rxq, VIRTIO_NET_QUEUE_RX);
+    virtio_net_flush_queue_locked(net, &net->txq, VIRTIO_NET_QUEUE_TX);
+    spin_unlock_irqrestore(&net->lock, flags);
+    virtio_net_call_end(net);
+}
+
+static const struct driver_net_batch_ops virtio_net_batch_ops = {
+    .send = virtio_net_batch_send,
+    .recv = virtio_net_batch_recv,
+    .flush = virtio_net_batch_flush,
+};
 
 static const uint8_t *virtio_net_class_mac(struct device *dev) {
     virtio_net_inst_t *net = (virtio_net_inst_t *)dev->drv_priv;
@@ -1366,11 +1416,21 @@ static void virtio_net_driver_shutdown(device_t *dev)
     (void)virtio_net_driver_remove(dev);
 }
 
+static int virtio_net_probe(device_t *dev)
+{
+    const struct driver_protocol_descriptor batch = {
+        .info = {DRIVER_PROTOCOL_NET_BATCH, 1, sizeof(virtio_net_batch_ops), 0},
+        .ops = &virtio_net_batch_ops,
+    };
+    int ret = device_add_protocol(dev, &batch);
+    return ret ? ret : virtio_net_driver_probe(dev);
+}
+
 static driver_t virtio_net_driver = {
     .name       = "virtio-net",
     .id_table   = virtio_net_ids,
     .bus        = NULL,
-    .probe      = virtio_net_driver_probe,
+    .probe      = virtio_net_probe,
     .remove     = virtio_net_driver_remove,
     .shutdown   = virtio_net_driver_shutdown,
     .class_ops  = &virtio_net_class_ops,

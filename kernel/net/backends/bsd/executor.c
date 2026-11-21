@@ -10,6 +10,8 @@
 #include "core/lock_counters.h"
 #include "proc/proc.h"
 
+#define BSD_JOB_BUDGET 16U
+
 extern void *a20_bsd_port_tls_create(void);
 extern int a20_bsd_port_tls_bind(void *context);
 extern int a20_bsd_port_tls_unbind(void *context);
@@ -36,6 +38,7 @@ static int executor_state; /* 0=off, 1=starting, 2=ready, 3=failed */
 static int executor_start_result;
 static unsigned executor_work_seq;
 static a20_bsd_executor_progress_t progress_callback;
+static a20_bsd_executor_progress_t flush_callback;
 static void *progress_argument;
 
 int a20_bsd_executor_ready(void)
@@ -50,11 +53,13 @@ int a20_bsd_executor_is_current(void)
 }
 
 void a20_bsd_executor_set_progress(a20_bsd_executor_progress_t progress,
+                                   a20_bsd_executor_progress_t flush,
                                    void *argument)
 {
     if (a20_bsd_executor_ready()) return;
     progress_argument = argument;
     progress_callback = progress;
+    flush_callback = flush;
 }
 
 void a20_bsd_executor_notify(void)
@@ -102,15 +107,18 @@ static void executor_main(void)
 
     for (;;) {
         unsigned observed_seq = __atomic_load_n(&executor_work_seq, __ATOMIC_ACQUIRE);
-        bsd_job_t *job;
-        while ((job = take_job()) != NULL) {
+        for (unsigned i = 0; i < BSD_JOB_BUDGET; ++i) {
+            bsd_job_t *job = take_job();
+            if (!job) break;
             job->result = job->run(job->argument);
             /* The requester owns its stack job after this call. The worker does
              * not dereference it again, including during its next loop pass. */
             complete(&job->done);
         }
+        if (flush_callback) flush_callback(progress_argument);
         a20_bsd_executor_progress_t progress = progress_callback;
         if (progress) progress(progress_argument);
+        if (flush_callback) flush_callback(progress_argument);
 
         proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
         wait_queue_entry_t entry = {0};
