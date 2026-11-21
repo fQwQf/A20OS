@@ -44,6 +44,9 @@ static fs_bsd_flock_t g_bsd_flocks[FS_FILE_LOCK_MAX];
 static spinlock_t g_file_lock_table_lock = SPINLOCK_INIT;
 static wait_queue_t g_file_lock_waiters = WAIT_QUEUE_INIT;
 static uint64_t g_file_lock_generation;
+/* Registered waits, including woken tasks that have yet to unlink.
+ * Guarded by g_file_lock_table_lock. */
+static unsigned g_file_lock_waiting;
 /* Protected by g_file_lock_table_lock, like every table mutation. Closing an
  * fd in the common empty-table case must not scan all 256 lock slots. */
 static unsigned g_file_lock_used;
@@ -93,6 +96,8 @@ static int fs_lock_wait(uint64_t table_flags)
     }
     bool linked =
         wait_queue_link(&g_file_lock_waiters, &entry, token, 0);
+    if (linked)
+        g_file_lock_waiting++;
     spin_unlock_irqrestore(&g_file_lock_table_lock, table_flags);
 
     proc_wake_reason_t reason;
@@ -103,6 +108,11 @@ static int fs_lock_wait(uint64_t table_flags)
         reason = PROC_WAKE_CANCEL;
     }
     wait_queue_unlink(&g_file_lock_waiters, &entry);
+    if (linked) {
+        table_flags = spin_lock_irqsave(&g_file_lock_table_lock);
+        g_file_lock_waiting--;
+        spin_unlock_irqrestore(&g_file_lock_table_lock, table_flags);
+    }
     proc_park_finish(token);
     if (proc_wake_reason_is_task_interrupt(reason) ||
         signal_task_has_unblocked(cur))
@@ -113,6 +123,14 @@ static int fs_lock_wait(uint64_t table_flags)
     if (!linked)
         return -EAGAIN;
     return 0;
+}
+
+static bool fs_lock_changed_locked(void)
+{
+    /* A waiter preparing to link retries when the generation changes. Only
+     * waiters already registered under this lock need a queue wakeup. */
+    g_file_lock_generation++;
+    return g_file_lock_waiting != 0;
 }
 
 static void fs_lock_wake_waiters(void)
@@ -335,6 +353,7 @@ scan:
     }
 
     if (!rewrite) {
+        bool wake_waiters = false;
         if (new_range) {
             int slot = free_slot >= 0 ? free_slot : g_file_lock_limit;
             if (slot == FS_FILE_LOCK_MAX) {
@@ -349,10 +368,10 @@ scan:
             g_file_locks[remove_slot].used = 0;
             fs_lock_trim_locked();
             __atomic_fetch_sub(&g_file_lock_used, 1, __ATOMIC_RELEASE);
-            g_file_lock_generation++;
+            wake_waiters = fs_lock_changed_locked();
         }
         spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-        if (remove_slot >= 0)
+        if (wake_waiters)
             fs_lock_wake_waiters();
         kfree(heap_ranges);
         return 0;
@@ -465,9 +484,7 @@ scan:
     fs_lock_trim_locked();
 
     __atomic_store_n(&g_file_lock_used, used - own_count + merged_count, __ATOMIC_RELEASE);
-    int wake_waiters = own_count || !new_range;
-    if (wake_waiters)
-        g_file_lock_generation++;
+    bool wake_waiters = (own_count || !new_range) && fs_lock_changed_locked();
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (wake_waiters)
         fs_lock_wake_waiters();
@@ -499,12 +516,12 @@ void fs_locks_release_native(void *owner, vfile_t *file)
             changed = 1;
         }
     }
-    if (changed) {
+    if (changed)
         fs_lock_trim_locked();
-        g_file_lock_generation++;
-    }
+    bool wake_waiters = changed && fs_lock_changed_locked();
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-    if (changed) fs_lock_wake_waiters();
+    if (wake_waiters)
+        fs_lock_wake_waiters();
 }
 
 void fs_locks_release_process(int pid)
@@ -529,12 +546,11 @@ void fs_locks_release_process(int pid)
             changed = 1;
         }
     }
-    if (changed) {
-        fs_lock_trim_locked();
-        g_file_lock_generation++;
-    }
-    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed)
+        fs_lock_trim_locked();
+    bool wake_waiters = changed && fs_lock_changed_locked();
+    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+    if (wake_waiters)
         fs_lock_wake_waiters();
 }
 
@@ -562,12 +578,11 @@ void fs_locks_release_process_file(vfile_t *vf, int pid)
             changed = 1;
         }
     }
-    if (changed) {
-        fs_lock_trim_locked();
-        g_file_lock_generation++;
-    }
-    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed)
+        fs_lock_trim_locked();
+    bool wake_waiters = changed && fs_lock_changed_locked();
+    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+    if (wake_waiters)
         fs_lock_wake_waiters();
 }
 
@@ -604,12 +619,11 @@ void fs_locks_release_file(vfile_t *vf, uintptr_t owner)
             changed = 1;
         }
     }
-    if (changed) {
-        fs_flock_trim_locked();
-        g_file_lock_generation++;
-    }
-    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed)
+        fs_flock_trim_locked();
+    bool wake_waiters = changed && fs_lock_changed_locked();
+    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+    if (wake_waiters)
         fs_lock_wake_waiters();
 }
 
@@ -634,12 +648,11 @@ int fs_flocks_apply(vfile_t *vf, int operation)
                 changed = 1;
             }
         }
-        if (changed) {
-            fs_flock_trim_locked();
-            g_file_lock_generation++;
-        }
-        spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
         if (changed)
+            fs_flock_trim_locked();
+        bool wake_waiters = changed && fs_lock_changed_locked();
+        spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+        if (wake_waiters)
             fs_lock_wake_waiters();
         return 0;
     }
@@ -676,9 +689,10 @@ retry:
             g_bsd_flocks[i].key == key &&
             g_bsd_flocks[i].owner == vf) {
             g_bsd_flocks[i].type = type;
-            g_file_lock_generation++;
+            bool wake_waiters = fs_lock_changed_locked();
             spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-            fs_lock_wake_waiters();
+            if (wake_waiters)
+                fs_lock_wake_waiters();
             return 0;
         }
     }
@@ -691,9 +705,10 @@ retry:
             g_bsd_flocks[i].type = type;
             if (i >= g_bsd_flock_limit)
                 g_bsd_flock_limit = i + 1;
-            g_file_lock_generation++;
+            bool wake_waiters = fs_lock_changed_locked();
             spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-            fs_lock_wake_waiters();
+            if (wake_waiters)
+                fs_lock_wake_waiters();
             return 0;
         }
     }
