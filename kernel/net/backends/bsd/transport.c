@@ -412,6 +412,30 @@ static void publish_local(net_socket_t *s, int fd)
     net_sock_unlock(s, flags);
 }
 
+static int wait_for_write_space(net_socket_t *s, uint64_t generation,
+                                 uint64_t deadline)
+{
+    wait_queue_t *queue = &s->write_waitq;
+    proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE, deadline);
+    if (!token.task)
+        return -EAGAIN;
+
+    wait_queue_entry_t entry = {0};
+    bool linked = wait_queue_link(queue, &entry, token, 0);
+    proc_wake_reason_t reason = PROC_WAKE_CANCEL;
+    /* A write-ready event can arrive while the backend returns EAGAIN.
+     * The generation sampled before the send closes that registration race. */
+    if (linked && generation == wait_queue_generation(queue))
+        reason = proc_park_commit(token);
+    else
+        (void)proc_park_cancel(token);
+    wait_queue_unlink(queue, &entry);
+    proc_park_finish(token);
+    if (proc_wake_reason_is_task_interrupt(reason))
+        return -ERESTARTSYS;
+    return !linked || reason == PROC_WAKE_TIMEOUT ? -EAGAIN : 0;
+}
+
 static int sendto_transport(net_socket_t *s, const void *buffer, size_t length,
                             int flags, const void *address, size_t address_length)
 {
@@ -419,8 +443,11 @@ static int sendto_transport(net_socket_t *s, const void *buffer, size_t length,
     if (!state || state->fd < 0) return -EPIPE;
     io_job_t job = {state->fd, flags, buffer, length, address, address_length, state};
     uint64_t start = timer_get_ticks();
+    bool tcp = state->kind == BSD_KIND_TCP;
+    bool blocking_tcp = tcp && !s->nonblock && !(flags & MSG_DONTWAIT);
     for (;;) {
-        int result = state->kind == BSD_KIND_TCP ?
+        uint64_t generation = blocking_tcp ? wait_queue_generation(&s->write_waitq) : 0;
+        int result = tcp ?
             a20_bsd_executor_call_send(send_job, &job) :
             a20_bsd_executor_call(send_job, &job);
         if (result != -EAGAIN || s->nonblock || (flags & MSG_DONTWAIT)) {
@@ -428,7 +455,16 @@ static int sendto_transport(net_socket_t *s, const void *buffer, size_t length,
             return result;
         }
         if (net_task_has_unblocked_signal(proc_current())) return -ERESTARTSYS;
-        if (net_socket_wait_expired(s, start, 1)) return -EAGAIN;
+        uint64_t timeout = net_socket_timeout_snapshot(s, 1);
+        uint64_t deadline = timeout ? start + timeout : 0;
+        if (deadline && (int64_t)(timer_get_ticks() - deadline) >= 0)
+            return -EAGAIN;
+        if (blocking_tcp) {
+            result = wait_for_write_space(s, generation, deadline);
+            if (result < 0)
+                return result;
+            continue;
+        }
         a20_bsd_executor_notify();
         proc_sleep_until(timer_get_ticks() + MS_TO_TICKS(1));
     }
@@ -492,6 +528,8 @@ static void accept_pending(bsd_socket_t *state)
         child->nonblock = 0;
         child->snd_buf = listener->snd_buf;
         child->rcv_buf = listener->rcv_buf;
+        child->snd_autotune = listener->snd_autotune;
+        child->rcv_autotune = listener->rcv_autotune;
         child->tcp_nodelay = listener->tcp_nodelay;
         child->tcp_congestion = listener->tcp_congestion;
         child->keepalive = listener->keepalive;
@@ -512,9 +550,12 @@ static void accept_pending(bsd_socket_t *state)
         child_state->fd = fd;
         readiness_add(child_state, fd);
         list_add(child_state);
-        options_apply(child, (1u << 0) | (1u << 1) | (1u << 2) |
-                             (1u << 3) | (1u << 4) | (1u << 5) |
-                             (1u << 6) | (1u << 7) | (1u << 8));
+        unsigned mask = (1u << 7) - 1;
+        /* TCP attach enables autosizing. Set buffer sizes only for directions
+         * in which the application requested a fixed size on the listener. */
+        if (!child->snd_autotune) mask |= 1u << 7;
+        if (!child->rcv_autotune) mask |= 1u << 8;
+        options_apply(child, mask);
 
         uint8_t local[NET_SOCKADDR_MAX];
         size_t local_len = sizeof(local);
