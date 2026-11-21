@@ -38,10 +38,9 @@ int mntns_shutdown_active(void)
     return a20_mntns_shutdown_active(&g_mntns_life);
 }
 
-/* Walk the registry, refuse a teardown-torn state or a full snapshot array,
- * then pin every namespace.  Runs under the registry lock, so a 0 return means
- * the pinned snapshot is complete and the engine may publish the flag. */
-static int mntns_scan_and_pin(void *ctx, uint32_t cap, uint32_t *out_count)
+/* Validate the registry before closing file I/O admission. The caller keeps
+ * the registry lock through validation, admission and taking the snapshot. */
+static int mntns_scan(void *ctx, uint32_t cap, uint32_t *out_count)
 {
     (void)ctx;
     int count = 0;
@@ -55,20 +54,22 @@ static int mntns_scan_and_pin(void *ctx, uint32_t cap, uint32_t *out_count)
         }
         count++;
     }
-    int n = 0;
-    for (mnt_namespace_t *ns = g_ns_list; ns; ns = ns->next) {
-        refcount_inc(&ns->refs);
-        g_shutdown_namespaces[n++] = ns;
-    }
-    *out_count = (uint32_t)n;
+    *out_count = (uint32_t)count;
     return 0;
 }
 
 int mntns_shutdown_begin(void)
 {
     uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
-    int r = a20_mntns_shutdown_begin(&g_mntns_life, NULL, mntns_scan_and_pin);
-    uint32_t fileops = g_mntns_life.fileops_inflight;
+    int r = a20_mntns_shutdown_begin(&g_mntns_life, NULL, mntns_scan);
+    if (r == 0) {
+        int n = 0;
+        for (mnt_namespace_t *ns = g_ns_list; ns; ns = ns->next) {
+            refcount_inc(&ns->refs);
+            g_shutdown_namespaces[n++] = ns;
+        }
+    }
+    uint32_t fileops = a20_mntns_fileop_count(&g_mntns_life);
     uint32_t mutations = g_mntns_life.mutations_inflight;
     uint32_t creations = g_mntns_life.create_inflight;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
@@ -114,17 +115,12 @@ void mntns_mutation_leave(void)
 
 int mntns_fileop_enter(void)
 {
-    uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
-    int r = a20_mntns_fileop_enter(&g_mntns_life);
-    spin_unlock_irqrestore(&g_mntns_lock, flags);
-    return r;
+    return a20_mntns_fileop_enter(&g_mntns_life);
 }
 
 void mntns_fileop_leave(void)
 {
-    uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
     (void)a20_mntns_fileop_leave(&g_mntns_life);
-    spin_unlock_irqrestore(&g_mntns_lock, flags);
 }
 
 void mntns_shutdown_abort(void)

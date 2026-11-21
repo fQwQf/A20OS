@@ -905,57 +905,64 @@ wait_queue_t *fdtable_global_close_readiness_queue(void)
     return &fdtable_global_close_waiters;
 }
 
+static vfile_t *fdtable_lookup_locked(files_struct_t *files, int fd,
+                                      int *cloexec_out, vfile_t *expected,
+                                      uint64_t identity)
+{
+    vfile_t *vf = (size_t)fd < files->capacity ? files->fd[fd] : NULL;
+    if (!vf)
+        return NULL;
+    if (expected)
+        return vf == expected && vf->identity == identity ? vf : NULL;
+    vfile_get(vf);
+    if (cloexec_out)
+        *cloexec_out = files->cloexec[fd] != 0;
+    return vf;
+}
+
+static vfile_t *fdtable_lookup_file(task_t *task, int fd, int *cloexec_out,
+                                    vfile_t *expected, uint64_t identity)
+{
+    if (fd < 0 || fd >= MAX_FILES)
+        return NULL;
+    if (!task)
+        task = proc_current();
+    if (task) {
+        /* park_lock protects the task's ownership of the descriptor table.
+         * Resolve the slot while it is borrowed, then release both locks
+         * with only the requested file reference retained. */
+        uint64_t task_flags = spin_lock_irqsave(&task->park_lock);
+        files_struct_t *files = (files_struct_t *)task->files;
+        vfile_t *vf = NULL;
+        if (files) {
+            spin_lock(&files->lock);
+            vf = fdtable_lookup_locked(files, fd, cloexec_out, expected, identity);
+            spin_unlock(&files->lock);
+        }
+        spin_unlock_irqrestore(&task->park_lock, task_flags);
+        return vf;
+    }
+
+    files_struct_t *files = fdtable_boot();
+    uint64_t flags = spin_lock_irqsave(&files->lock);
+    vfile_t *vf = fdtable_lookup_locked(files, fd, cloexec_out, expected, identity);
+    spin_unlock_irqrestore(&files->lock, flags);
+    return vf;
+}
+
 bool fdtable_current_matches_file(int fd, vfile_t *vf, uint64_t identity)
 {
-    vfile_t *current = fdtable_get_current_file_ref(fd);
-    bool matches = current && current == vf && current->identity == identity;
-    if (current)
-        vfs_put_file(current);
-    return matches;
+    return vf && fdtable_lookup_file(NULL, fd, NULL, vf, identity) != NULL;
 }
 
 struct vfile *fdtable_get_file_ref(task_t *task, int fd, int *cloexec_out)
 {
-    if (fd < 0 || fd >= MAX_FILES)
-        return NULL;
-
-    if (!task) {
-        task_t *cur = proc_current();
-        if (cur)
-            task = cur;
-    }
-
-    files_struct_t *files;
-    if (task) {
-        uint64_t task_flags = spin_lock_irqsave(&task->park_lock);
-        files = (files_struct_t *)task->files;
-        if (files && !refcount_inc_not_zero(&files->refcount))
-            files = NULL;
-        spin_unlock_irqrestore(&task->park_lock, task_flags);
-    } else {
-        files = fdtable_boot(); /* pinned: no refcount games */
-    }
-    if (!files)
-        return NULL;
-
-    uint64_t flags = spin_lock_irqsave(&files->lock);
-    vfile_t *vf = (size_t)fd < files->capacity ? files->fd[fd] : NULL;
-    int cloexec = cloexec_out && vf && files->cloexec[fd] != 0;
-    if (vf)
-        vfile_get(vf);
-    spin_unlock_irqrestore(&files->lock, flags);
-
-    fdtable_files_put(files);
-    if (!vf)
-        return NULL;
-    if (cloexec_out)
-        *cloexec_out = cloexec;
-    return vf;
+    return fdtable_lookup_file(task, fd, cloexec_out, NULL, 0);
 }
 
 vfile_t *fdtable_get_current_file_ref(int fd)
 {
-    return fdtable_get_file_ref(proc_current(), fd, NULL);
+    return fdtable_get_file_ref(NULL, fd, NULL);
 }
 
 int fdtable_with_current_vfile(int local_fd, vfile_t *expected_vf,

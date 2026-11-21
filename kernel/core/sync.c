@@ -5,6 +5,117 @@
 #include "proc/proc.h"
 #include "proc/lifetime.h"
 
+#if CONFIG_A20_METRICS
+/* GCC/clang expose no atomic fetch-max builtin, so a monotonic max needs a CAS
+ * loop.  Contended path only, matching the counter discipline above. */
+static inline void spin_atomic_max(uint64_t *slot, uint64_t value) {
+    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (cur < value) {
+        if (__atomic_compare_exchange_n(slot, &cur, value, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+}
+#endif
+
+void spin_lock_contended(spinlock_t *lock, uintptr_t waiter_ra, bool irqs_off,
+                          bool manage_preempt)
+{
+    uint64_t spins = 0;
+    /* A failed exchange has already identified a contended lock. Sample
+     * the waiter and its telemetry slot once across all retries. */
+    uint64_t stall_start = timer_get_ticks();
+    uint64_t next_report = stall_start + MS_TO_TICKS(5000);
+    struct task_t *cur = proc_current();
+#if CONFIG_A20_METRICS
+    lock_callsite_sample_t *site = NULL;
+    spinlock_t *counters = lock->counter_sink ? lock->counter_sink : lock;
+    lock_callsite_sample_t *samples =
+        __atomic_load_n(&counters->samples, __ATOMIC_ACQUIRE);
+    if (samples) {
+        unsigned slot = (unsigned)(((waiter_ra >> 4) ^ (waiter_ra >> 20)) &
+                                   (LOCK_CALLSITE_SAMPLES - 1));
+        site = &samples[slot];
+        uintptr_t expect = 0;
+        __atomic_compare_exchange_n(&site->ra, &expect, waiter_ra, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&site->ra, __ATOMIC_RELAXED) != waiter_ra)
+            site = NULL;
+    }
+#endif
+    for (;;) {
+#if CONFIG_A20_METRICS
+        uint64_t spun_before = spins;
+        __atomic_fetch_add(&counters->contended_acquires, 1, __ATOMIC_RELAXED);
+        if (site)
+            __atomic_fetch_add(&site->contended, 1, __ATOMIC_RELAXED);
+#endif
+        while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
+            if ((++spins & ((1UL << 20) - 1)) == 0) {
+                uint64_t now = timer_get_ticks();
+                uint64_t elapsed = now - stall_start;
+                if (now >= next_report) {
+                    struct task_t *owner = (struct task_t *)lock->owner;
+                    printf("[LOCK-STALL] cpu=%u lock=%p name=%s waiter=%d owner=%d owner_ra=0x%lx waiter_ra=0x%lx spins=%lu elapsed_ms=%lu\n",
+                           cpu_current_id(), (void *)lock,
+                           lock->name ? lock->name : "?",
+                           cur ? proc_task_pid(cur) : -1,
+                           owner ? proc_task_pid(owner) : -1,
+                           (unsigned long)lock->owner_ra,
+                           (unsigned long)waiter_ra, spins,
+                           (unsigned long)(elapsed * 1000 / TICKS_PER_SEC));
+                    if (owner == cur) {
+                        extern void kallsyms_print(uint64_t addr);
+                        struct backtrace_frame frames[32];
+                        uint64_t fp =
+                            (uint64_t)(uintptr_t)__builtin_frame_address(0);
+                        int n = arch_unwind_frames(fp, frames, 32);
+                        printf("  self-deadlock backtrace irq=%d (%d frames):\n",
+                               arch_irqs_enabled() ? 1 : 0, n);
+                        for (int i = 0; i < n && i < 32; i++) {
+                            printf("    [%d] pc=0x%lx ", i,
+                                   (unsigned long)frames[i].pc);
+                            kallsyms_print(frames[i].pc);
+                            printf("\n");
+                        }
+                    }
+                    next_report = now + MS_TO_TICKS(5000);
+                }
+            }
+            arch_cpu_relax();
+        }
+#if CONFIG_A20_METRICS
+        if (site)
+            __atomic_fetch_add(&site->spins, spins - spun_before,
+                               __ATOMIC_RELAXED);
+#endif
+        /* Driver modules can compile the inline unlock without preemption
+         * accounting. Match the caller's acquire/unlock contract. */
+        if (manage_preempt) {
+            if (irqs_off)
+                preempt_disable_irqs_off();
+            else
+                preempt_disable();
+        }
+        if (!__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE))
+            break;
+        if (manage_preempt)
+            preempt_enable();
+    }
+#if CONFIG_A20_METRICS
+    if (spins) {
+        __atomic_fetch_add(&counters->contended_spins, spins, __ATOMIC_RELAXED);
+        spin_atomic_max(&counters->contended_max_spins, spins);
+        if (site)
+            spin_atomic_max(&site->max_spins, spins);
+    }
+#endif
+#if CONFIG_DEBUG_LOCKS
+    lock->owner = cur;
+    lock->owner_ra = waiter_ra;
+#endif
+}
+
 #define COMPLETION_DONE_ALL ((unsigned)-1)
 
 #ifdef CONFIG_COMPLETION_RUST

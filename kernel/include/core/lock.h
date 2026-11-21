@@ -161,10 +161,8 @@ extern int proc_task_pid(const void *task);
 
 typedef struct spinlock {
     volatile int locked;
-    /* Holder identity for [LOCK-STALL] and the owner == cur self-deadlock
-     * test.  Written only under CONFIG_DEBUG_LOCKS, and only by an acquire
-     * that actually contended, so NULL here does not mean the lock is free:
-     * read it only inside a stall report. */
+    /* Holder diagnostics for [LOCK-STALL], maintained by debug builds.
+     * A contended acquire or trylock records the task identity. */
     void *owner;
     uintptr_t owner_ra;
     const char *name;   /* debug name, NULL unless spin_set_debug() */
@@ -196,17 +194,6 @@ typedef struct lock_callsite_sample {
 
 #define SPINLOCK_INIT { 0, NULL, 0, NULL, NULL, 0, 0, 0, NULL, NULL }
 
-/* GCC/clang expose no atomic fetch-max builtin, so a monotonic max needs a CAS
- * loop.  Contended path only, matching the counter discipline above. */
-static inline void spin_atomic_max(uint64_t *slot, uint64_t value) {
-    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    while (cur < value) {
-        if (__atomic_compare_exchange_n(slot, &cur, value, 1,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return;
-    }
-}
-
 static inline void spin_init(spinlock_t *lock) {
     lock->locked = 0;
     lock->owner = NULL;
@@ -227,144 +214,40 @@ static inline void spin_set_debug(spinlock_t *lock, const char *name, void *cont
     lock->container = container;
 }
 
-static inline void spin_lock_at(spinlock_t *lock, uintptr_t caller_ra) {
-    uint64_t spins = 0;
-    uint64_t stall_start = 0;
-    uint64_t next_report = 0;
-    int armed = 0;
-    struct task_t *cur = NULL;
-    uintptr_t waiter_ra = caller_ra ? caller_ra
-                                    : (uintptr_t)__builtin_return_address(0);
-    /* The exchange must be retried after the owner releases the lock: an
-     * acquire that waits and then falls through without re-acquiring would
-     * enter the critical section unlocked (two CPUs both believing they hold
-     * the lock).  The counters are only touched when the lock is contended,
-     * so the uncontended fast path stays a single exchange. */
-    /* Resolve the call-site slot on the first contended observation. The spin count is only known
-     * once the inner loop drains, and it has to land on the same slot the
-     * acquire is charged to; resolving it up front is what lets the audit show
-     * per-site spin cost instead of a column that merely repeats the acquires. */
-#if CONFIG_A20_METRICS
-    lock_callsite_sample_t *site = NULL;
-    spinlock_t *counters = lock;
-#endif
-    for (;;) {
-        /* Publish non-preemptibility before ownership becomes visible.  If an
-         * enabled timer IRQ lands after the exchange but before this counter
-         * was raised, its IRQ-return scheduler could switch the lock owner
-         * away and leave the next task spinning forever on this CPU.  A failed
-         * attempt immediately drops the count below, before any wait/spin. */
-        preempt_disable();
-        if (!__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE))
-            break;
-        preempt_enable();
+void spin_lock_contended(spinlock_t *lock, uintptr_t waiter_ra, bool irqs_off,
+                          bool manage_preempt);
 
-#if CONFIG_A20_METRICS
-        uint64_t spun_before = spins;
+static inline void spin_lock_at(spinlock_t *lock, uintptr_t caller_ra,
+                                bool irqs_off)
+{
+    /* Raise the count before publishing ownership to an IRQ return path. */
+    if (irqs_off)
+        preempt_disable_irqs_off();
+    else
+        preempt_disable();
+    if (__builtin_expect(__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE), 0)) {
+        preempt_enable();
+#ifdef CONFIG_KERNEL_PREEMPT
+        spin_lock_contended(lock, caller_ra, irqs_off, true);
+#else
+        spin_lock_contended(lock, caller_ra, irqs_off, false);
 #endif
-        /* The stall clock and the reporting identity are read on the first
-         * contended observation, not before the exchange: timer_get_ticks()
-         * costs rdtsc plus two 64-bit divisions and proc_current() costs a
-         * cpuid on SMP x86, and neither value means anything until this CPU
-         * has actually failed to take the lock. */
-        if (!armed) {
-#if CONFIG_A20_METRICS
-            counters = lock->counter_sink ? lock->counter_sink : lock;
-            lock_callsite_sample_t *samples =
-                __atomic_load_n(&counters->samples, __ATOMIC_ACQUIRE);
-            if (samples) {
-                unsigned slot = (unsigned)(((waiter_ra >> 4) ^ (waiter_ra >> 20)) &
-                                           (LOCK_CALLSITE_SAMPLES - 1));
-                site = &samples[slot];
-                uintptr_t expect = 0;
-                __atomic_compare_exchange_n(&site->ra, &expect, waiter_ra, 0,
-                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-                if (__atomic_load_n(&site->ra, __ATOMIC_RELAXED) != waiter_ra)
-                    site = NULL;
-            }
-#endif
-            armed = 1;
-            stall_start = timer_get_ticks();
-            next_report = stall_start + MS_TO_TICKS(5000);
-            cur = proc_current();
-        }
-#if CONFIG_A20_METRICS
-        __atomic_fetch_add(&counters->contended_acquires, 1, __ATOMIC_RELAXED);
-        if (site)
-            __atomic_fetch_add(&site->contended, 1, __ATOMIC_RELAXED);
-#endif
-        while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
-            if ((++spins & ((1UL << 20) - 1)) == 0) {
-                uint64_t now = timer_get_ticks();
-                uint64_t elapsed = now - stall_start;
-                if (now >= next_report) {
-                    struct task_t *owner = (struct task_t *)lock->owner;
-                    printf("[LOCK-STALL] cpu=%u lock=%p name=%s waiter=%d owner=%d owner_ra=0x%lx waiter_ra=0x%lx spins=%lu elapsed_ms=%lu\n",
-                           cpu_current_id(), (void *)lock,
-                           lock->name ? lock->name : "?",
-                           cur ? proc_task_pid(cur) : -1,
-                           owner ? proc_task_pid(owner) : -1,
-                           (unsigned long)lock->owner_ra,
-                           (unsigned long)waiter_ra, spins,
-                           (unsigned long)(elapsed * 1000 / TICKS_PER_SEC));
-                    if (owner == cur) {
-                        extern void kallsyms_print(uint64_t addr);
-                        struct backtrace_frame frames[32];
-                        uint64_t fp =
-                            (uint64_t)(uintptr_t)__builtin_frame_address(0);
-                        int n = arch_unwind_frames(fp, frames, 32);
-                        printf("  self-deadlock backtrace irq=%d (%d frames):\n",
-                               arch_irqs_enabled() ? 1 : 0, n);
-                        for (int i = 0; i < n && i < 32; i++) {
-                            printf("    [%d] pc=0x%lx ", i,
-                                   (unsigned long)frames[i].pc);
-                            kallsyms_print(frames[i].pc);
-                            printf("\n");
-                        }
-                    }
-                    next_report = now + MS_TO_TICKS(5000);
-                }
-            }
-            arch_cpu_relax();
-        }
-#if CONFIG_A20_METRICS
-        if (site)
-            __atomic_fetch_add(&site->spins, spins - spun_before,
-                               __ATOMIC_RELAXED);
-#endif
+        return;
     }
-#if CONFIG_A20_METRICS
-    if (spins) {
-        __atomic_fetch_add(&counters->contended_spins, spins, __ATOMIC_RELAXED);
-        spin_atomic_max(&counters->contended_max_spins, spins);
-        if (site)
-            spin_atomic_max(&site->max_spins, spins);
-    }
+#if CONFIG_DEBUG_LOCKS
+    lock->owner_ra = caller_ra;
 #endif
-    #if CONFIG_DEBUG_LOCKS
-    /* The owner is diagnostic state: it feeds nothing but [LOCK-STALL]'s
-     * reporting identity and the owner == cur self-deadlock test, and only
-     * once a lock has already spun for five seconds.  Recording it costs a
-     * store on every acquire at all ~920 call sites, so it stays behind
-     * CONFIG_DEBUG_LOCKS -- the same choice spin_trylock_irqsave() makes.
-     * Left unconditional it would be wrong as well as slow: cur is only read
-     * once this CPU has actually failed to take the lock, so an uncontended
-     * acquire would publish NULL and erase the very holder the stall report
-     * is trying to name. */
-    lock->owner = cur;
-    lock->owner_ra = waiter_ra;
-#endif
-    /* A successful attempt kept its preempt count raised from before the
-     * ownership exchange; failed attempts dropped it before waiting. */
 }
 
 static inline void spin_lock(spinlock_t *lock) {
-    spin_lock_at(lock, (uintptr_t)__builtin_return_address(0));
+    spin_lock_at(lock, (uintptr_t)__builtin_return_address(0), false);
 }
 
 static inline void spin_unlock(spinlock_t *lock) {
+#if CONFIG_DEBUG_LOCKS || defined(CONFIG_DRIVER_MODULE)
     lock->owner = NULL;
     lock->owner_ra = 0;
+#endif
     __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
     /* Last, not first: while the lock is still held the section must still be
      * non-preemptible.  Releasing the counter before the store would let an
@@ -377,7 +260,7 @@ static inline void spin_unlock(spinlock_t *lock) {
 static inline uint64_t spin_lock_irqsave(spinlock_t *lock) {
     uint64_t flags = arch_irqs_enabled() ? 1 : 0;
     arch_local_irq_disable();
-    spin_lock_at(lock, (uintptr_t)__builtin_return_address(0));
+    spin_lock_at(lock, (uintptr_t)__builtin_return_address(0), true);
     return flags;
 }
 
@@ -399,7 +282,7 @@ static inline int spin_trylock_irqsave(spinlock_t *lock, uint64_t *flags) {
     lock->owner_ra = (uintptr_t)__builtin_return_address(0);
 #endif
     *flags = f;
-    preempt_disable();
+    preempt_disable_irqs_off();
     return 1;
 }
 
