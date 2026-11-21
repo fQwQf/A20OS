@@ -400,11 +400,17 @@ int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
     size_t total = 0;
     int result = 0;
     bool seek_for_read = !positioned && (offset || in == out);
+    bool cached_to_pipe = to_pipe && positioned;
     while (total < count) {
         size_t chunk = MIN(count - total, limit);
         if (pos > (size_t)__LONG_MAX__ || chunk > (size_t)__LONG_MAX__ - pos) {
             result = -EOVERFLOW;
             break;
+        }
+        if (cached_to_pipe && (__atomic_load_n(&out->flags, __ATOMIC_RELAXED) & O_NONBLOCK)) {
+            result = pipe_check_transfer(out, false);
+            if (result < 0)
+                break;
         }
         if (!buf) {
             buf = proc_scratch_buffer(limit);
@@ -432,6 +438,13 @@ int vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count)
         }
         if (n <= 0) {
             result = n;
+            /* At EOF the destination still takes precedence for a full or
+             * broken pipe, as in the regular-file splice path on Linux. */
+            if (n == 0 && cached_to_pipe) {
+                int room = pipe_check_transfer(out, true);
+                if (room < 0)
+                    result = room;
+            }
             break;
         }
         result = to_pipe ? pipe_write_transfer(out, buf, (size_t)n) :

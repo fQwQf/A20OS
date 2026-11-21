@@ -160,6 +160,43 @@ static int pipe_read(vfile_t *vf, char *buf, size_t count)
     return (int)n;
 }
 
+static int pipe_broken(void)
+{
+    task_t *t = proc_current();
+    if (t && t->abi_mode == 0)
+        signal_send_thread(t->pid, SIGPIPE);
+    return -EPIPE;
+}
+
+static int pipe_wait_room_locked(pipe_buf_t *pb, vfile_t *vf, size_t needed)
+{
+    while (!pb->reader_closed && pb->capacity - pb->used < needed) {
+        if (vf->flags & O_NONBLOCK)
+            return -EAGAIN;
+        int result = pipe_wait_interruptible_locked(pb, &pb->write_waiters, needed);
+        if (result < 0)
+            return result;
+    }
+    return pb->reader_closed ? -EPIPE : 0;
+}
+
+int pipe_check_transfer(vfile_t *vf, bool wait)
+{
+    pipe_buf_t *pb = vf->priv;
+    if (!pb)
+        return -EBADF;
+    spin_lock(&pb->lock);
+    int result = 0;
+    if (wait)
+        result = pipe_wait_room_locked(pb, vf, 1);
+    else if (pb->reader_closed)
+        result = -EPIPE;
+    else if ((vf->flags & O_NONBLOCK) && pb->used == pb->capacity)
+        result = -EAGAIN;
+    spin_unlock(&pb->lock);
+    return result == -EPIPE ? pipe_broken() : result;
+}
+
 static int pipe_write_data(vfile_t *vf, const char *buf, size_t count,
                            bool transfer)
 {
@@ -173,26 +210,14 @@ static int pipe_write_data(vfile_t *vf, const char *buf, size_t count,
     while (n < count) {
         /* Recheck even when space is available: a reader can close while
          * this writer drops the lock to publish a wakeup. */
-        if (pb->reader_closed) {
+        int result = pipe_wait_room_locked(pb, vf, needed);
+        if (result < 0) {
             spin_unlock(&pb->lock);
-            task_t *t = proc_current();
-            if (t && t->abi_mode == 0)
-                signal_send_thread(t->pid, SIGPIPE);
-            return n ? (int)n : -EPIPE;
+            if (result == -EPIPE)
+                result = pipe_broken();
+            return n ? (int)n : result;
         }
         size_t space = pb->capacity - pb->used;
-        if (space < needed) {
-            if (vf->flags & O_NONBLOCK) {
-                spin_unlock(&pb->lock);
-                return n ? (int)n : -EAGAIN;
-            }
-            int wr = pipe_wait_interruptible_locked(pb, &pb->write_waiters, needed);
-            if (wr < 0) {
-                spin_unlock(&pb->lock);
-                return n ? (int)n : wr;
-            }
-            continue;
-        }
         size_t chunk = count - n;
         if (chunk > space) chunk = space;
         size_t first = pb->capacity - pb->head;

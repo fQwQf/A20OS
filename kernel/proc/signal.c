@@ -587,11 +587,10 @@ int signal_task_has_unblocked(void *task) {
     if (!t->signals) return 0;
     signal_state_t *ss = (signal_state_t *)t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
-    uint64_t deliverable = signal_deliverable_locked(t, ss);
+    uint64_t deliverable = signal_deliverable_locked(t, ss) & ~1ULL;
     int result = 0;
-    for (int sig = 1; sig < NSIG; sig++) {
-        if (!(deliverable & signal_mask_bit(sig)))
-            continue;
+    for (; deliverable; deliverable &= deliverable - 1) {
+        int sig = __builtin_ctzll(deliverable);
         sigaction_t *sa = &ss->actions[sig];
         if (a20_signal_action_deliverable(t->sig_blocked, sa->sa_handler, sig)) {
             result = 1;
@@ -609,11 +608,11 @@ int signal_task_has_fatal(void *task)
         return 0;
     signal_state_t *ss = (signal_state_t *)t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
-    uint64_t deliverable = signal_deliverable_locked(t, ss);
+    uint64_t deliverable = signal_deliverable_locked(t, ss) & ~1ULL;
     int fatal = 0;
-    for (int sig = 1; sig < NSIG; sig++) {
-        if ((deliverable & signal_mask_bit(sig)) &&
-            signal_action_fatal_locked(t, ss, sig)) {
+    for (; deliverable; deliverable &= deliverable - 1) {
+        int sig = __builtin_ctzll(deliverable);
+        if (signal_action_fatal_locked(t, ss, sig)) {
             fatal = 1;
             break;
         }
@@ -631,9 +630,8 @@ int signal_task_should_restart(void *task)
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     uint64_t deliverable = signal_deliverable_locked(t, ss);
     int restart = deliverable != 0;
-    for (int sig = 1; sig < NSIG && restart; sig++) {
-        if (!(deliverable & signal_mask_bit(sig)))
-            continue;
+    for (deliverable &= ~1ULL; deliverable && restart; deliverable &= deliverable - 1) {
+        int sig = __builtin_ctzll(deliverable);
         sigaction_t *sa = &ss->actions[sig];
         if (a20_signal_restart_skips(sa->sa_handler, sig))
             continue;
