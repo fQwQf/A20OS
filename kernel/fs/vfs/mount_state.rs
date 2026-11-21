@@ -261,14 +261,12 @@ pub unsafe extern "C" fn a20_vfs_move_mount_check(
     }
 }
 
-/// Rust mirror of `vfs_mount_match_t`: one visible-mount snapshot entry.
-#[repr(C)]
 #[derive(Clone, Copy)]
-pub struct VfsMountMatch {
-    pub path: *const u8,
-    pub ready: u32,
-    pub teardown: u32,
-    pub detached: u32,
+struct VfsMountMatch {
+    path: *const u8,
+    ready: u32,
+    teardown: u32,
+    detached: u32,
 }
 
 /// Length of a matching NUL-terminated prefix. Stop at the first mismatch
@@ -288,30 +286,56 @@ unsafe fn matching_prefix_len(query: *const u8, prefix: *const u8) -> Option<usi
     }
 }
 
-/// Longest-prefix visible-mount match over a snapshot.  This is the mount
-/// tree's *propagation/visibility* decision: which mount a path resolves
-/// into, honouring `publish_ready`, teardown, the detached-root rule and the
-/// external-root equal-length-root tie.  Returns the best index, or -1.
+#[repr(C)]
+pub struct VfsMountMatchLayout {
+    path: usize,
+    ready: usize,
+    teardown: usize,
+    detached: usize,
+}
+
+/// Match the namespace table directly, including the visibility fields.
 ///
 /// # Safety
-/// `query` is NUL-terminated; `cands` points at `n` entries whose paths are
-/// NUL-terminated.
+/// The caller holds the mount-table lock. `table` contains `n` live mount
+/// pointers, `layout` describes their C fields, and `query` is NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn a20_vfs_find_mount(
+pub unsafe extern "C" fn a20_vfs_find_mount_in_table(
     query: *const u8,
     include_detached: c_int,
     external_root: c_int,
-    cands: *const VfsMountMatch,
+    table: *const *const u8,
     n: usize,
+    layout: *const VfsMountMatchLayout,
 ) -> c_int {
-    if query.is_null() || (cands.is_null() && n > 0) {
+    if query.is_null() || (table.is_null() && n > 0) || layout.is_null() {
         return -1;
     }
+    unsafe {
+        let layout = &*layout;
+        find_mount(query, include_detached, external_root, n, |i| {
+            let mount = *table.add(i);
+            VfsMountMatch {
+                path: mount.add(layout.path),
+                ready: *mount.add(layout.ready).cast::<u32>(),
+                teardown: *mount.add(layout.teardown).cast::<u32>(),
+                detached: *mount.add(layout.detached).cast::<u32>(),
+            }
+        })
+    }
+}
+
+unsafe fn find_mount(
+    query: *const u8,
+    include_detached: c_int,
+    external_root: c_int,
+    n: usize,
+    candidate: impl Fn(usize) -> VfsMountMatch,
+) -> c_int {
     let mut best: c_int = -1;
     let mut best_len = 0usize;
     for i in 0..n {
-        // SAFETY: i < n and cands has n entries.
-        let c = unsafe { &*cands.add(i) };
+        let c = candidate(i);
         if c.ready == 0 || c.teardown != 0 {
             continue;
         }
@@ -1130,7 +1154,7 @@ mod tests {
     }
 
     unsafe fn find(q: &[u8], include_detached: c_int, ext: c_int, c: &[VfsMountMatch]) -> i32 {
-        unsafe { a20_vfs_find_mount(q.as_ptr(), include_detached, ext, c.as_ptr(), c.len()) }
+        unsafe { find_mount(q.as_ptr(), include_detached, ext, c.len(), |i| c[i]) }
     }
 
     #[test]
@@ -1163,6 +1187,46 @@ mod tests {
         let c = [mp(b"/\0"), mp(b"/\0")];
         assert_eq!(unsafe { find(b"/x\0", 0, 0, &c) }, 0);
         assert_eq!(unsafe { find(b"/x\0", 0, 1, &c) }, 1);
+    }
+
+    #[test]
+    fn find_mount_in_table_observes_path_and_visibility_changes() {
+        #[repr(C)]
+        struct Mount {
+            ready: u32,
+            path: [u8; 8],
+            detached: u32,
+            teardown: u32,
+        }
+        let mut mounts = [
+            Mount { ready: 1, path: *b"/\0\0\0\0\0\0\0", detached: 0, teardown: 0 },
+            Mount { ready: 1, path: *b"/a\0\0\0\0\0\0", detached: 0, teardown: 0 },
+        ];
+        let layout = VfsMountMatchLayout {
+            path: core::mem::offset_of!(Mount, path),
+            ready: core::mem::offset_of!(Mount, ready),
+            teardown: core::mem::offset_of!(Mount, teardown),
+            detached: core::mem::offset_of!(Mount, detached),
+        };
+        let lookup = |mounts: &[Mount; 2], include_detached| {
+            let table = mounts.each_ref().map(|m| core::ptr::from_ref(m).cast::<u8>());
+            unsafe {
+                a20_vfs_find_mount_in_table(b"/a/x\0".as_ptr(), include_detached, 0,
+                                             table.as_ptr(), table.len(), &layout)
+            }
+        };
+        assert_eq!(lookup(&mounts, 0), 1);
+        mounts[1].ready = 0;
+        assert_eq!(lookup(&mounts, 0), 0);
+        mounts[1].ready = 1;
+        mounts[1].detached = 1;
+        assert_eq!(lookup(&mounts, 0), 0);
+        assert_eq!(lookup(&mounts, 1), 1);
+        mounts[1].teardown = 1;
+        assert_eq!(lookup(&mounts, 1), 0);
+        mounts[1].teardown = 0;
+        mounts[1].path[1] = b'b';
+        assert_eq!(lookup(&mounts, 1), 0);
     }
 
     #[test]

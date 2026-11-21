@@ -202,15 +202,15 @@ fn count_path_components(path: &[u8]) -> i32 {
 
 struct Walk<'a> {
     ops: &'a VfsWalkOps,
-    start: [u8; SCRATCH],
-    root_path: [u8; SCRATCH],
+    start: &'a [u8],
+    root_path: &'a [u8],
 }
 
 impl<'a> Walk<'a> {
     #[inline]
-    unsafe fn is_beneath(&self, resolved: &[u8]) -> bool {
-        // SAFETY: both are NUL-terminated local buffers.
-        unsafe { (self.ops.is_beneath)(self.start.as_ptr(), resolved.as_ptr()) != 0 }
+    unsafe fn is_beneath(&self, resolved: *const u8) -> bool {
+        // SAFETY: the caller supplies a NUL-terminated path.
+        unsafe { (self.ops.is_beneath)(self.start.as_ptr(), resolved) != 0 }
     }
 
     #[inline]
@@ -278,23 +278,32 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
     // SAFETY: checked non-null above.
     unsafe { *lookup_err = 0 };
 
-    let mut w = Walk {
-        ops,
-        start: [0u8; SCRATCH],
-        root_path: [0u8; SCRATCH],
+    /* Ordinary absolute resolution uses neither a start boundary nor a
+     * non-default root. Snapshot other roots before calling into the VFS. */
+    let mut start_buf;
+    let start: &[u8] = if (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_XDEV)) != 0 {
+        start_buf = [0; SCRATCH];
+        unsafe { load(&mut start_buf, start) };
+        &start_buf
+    } else {
+        b"/\0"
     };
-    // SAFETY: NUL-terminated by contract.
-    unsafe {
-        load(&mut w.start, start);
-        load(&mut w.root_path, root_path);
-    }
+    let mut root_buf;
+    let root_path: &[u8] = if unsafe { *root_path == b'/' && *root_path.add(1) == 0 } {
+        b"/\0"
+    } else {
+        root_buf = [0; SCRATCH];
+        unsafe { load(&mut root_buf, root_path) };
+        &root_buf
+    };
+    let w = Walk { ops, start, root_path };
 
     let out = resolved_out;
     let outsz = resolved_out_sz;
     // SAFETY: out is valid for outsz bytes.
     unsafe { load(core::slice::from_raw_parts_mut(out, outsz), path) };
     // SAFETY: out is a NUL-terminated buffer of outsz bytes.
-    if !unsafe { w.normalize(core::slice::from_raw_parts_mut(out, outsz), &w.root_path) } {
+    if !unsafe { w.normalize(core::slice::from_raw_parts_mut(out, outsz), w.root_path) } {
         // SAFETY: lookup_err is writable.
         unsafe { *lookup_err = ENAMETOOLONG };
         return core::ptr::null_mut();
@@ -317,9 +326,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
             *lookup_err = EXDEV;
             return core::ptr::null_mut();
         }
-        if (resolve & RESOLVE_BENEATH) != 0
-            && !w.is_beneath(core::slice::from_raw_parts(out, c_len(core::slice::from_raw_parts(out, outsz))))
-        {
+        if (resolve & RESOLVE_BENEATH) != 0 && !w.is_beneath(out) {
             *lookup_err = EXDEV;
             return core::ptr::null_mut();
         }
@@ -327,9 +334,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
         let mut cur = (ops.mnt_root)(mnt);
         (ops.vnode_get)(cur);
 
-        if c_len(core::slice::from_raw_parts(out, outsz)) == 1
-            && *out == b'/'
-        {
+        if *out == b'/' && outsz > 1 && *out.add(1) == 0 {
             return cur;
         }
 
@@ -412,13 +417,13 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         load(&mut pm_path, (ops.mnt_path)(parent_mnt));
                         join_into(&mut new_path, &pm_path[..c_len(&pm_path)],
                                   &parent_rel[..c_len(&parent_rel)]);
-                        if !w.normalize(&mut new_path, &w.root_path) {
+                        if !w.normalize(&mut new_path, w.root_path) {
                             (ops.vnode_put)(cur);
                             *lookup_err = ENAMETOOLONG;
                             return core::ptr::null_mut();
                         }
                         if (resolve & RESOLVE_BENEATH) != 0
-                            && !w.is_beneath(&new_path[..c_len(&new_path)])
+                            && !w.is_beneath(new_path.as_ptr())
                         {
                             (ops.vnode_put)(cur);
                             *lookup_err = EXDEV;
@@ -541,9 +546,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     let mut new_path = [0u8; SCRATCH];
                     if rest[0] == b'/' {
                         let floor: &[u8] = if (resolve & RESOLVE_IN_ROOT) != 0 {
-                            &w.start
+                            w.start
                         } else {
-                            &w.root_path
+                            w.root_path
                         };
                         let fl = c_len(floor);
                         if fl == 1 && floor[0] == b'/' {
@@ -568,9 +573,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     }
 
                     let floor: &[u8] = if (resolve & RESOLVE_IN_ROOT) != 0 {
-                        &w.start
+                        w.start
                     } else {
-                        &w.root_path
+                        w.root_path
                     };
                     if !w.normalize(&mut new_path, floor) {
                         (ops.vnode_put)(old);
@@ -578,7 +583,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         *lookup_err = ENAMETOOLONG;
                         return core::ptr::null_mut();
                     }
-                    if (resolve & RESOLVE_BENEATH) != 0 && !w.is_beneath(&new_path[..c_len(&new_path)]) {
+                    if (resolve & RESOLVE_BENEATH) != 0 && !w.is_beneath(new_path.as_ptr()) {
                         (ops.vnode_put)(old);
                         (ops.vnode_put)(parent);
                         *lookup_err = EXDEV;

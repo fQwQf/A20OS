@@ -160,19 +160,13 @@ vnode_t *vnode_lookup_path(mount_t *mnt, const char *path) {
     return vn;
 }
 
-vnode_t *vfs_resolve(const char *path) {
-    task_t *cur = proc_current();
-    const char *cwd = (cur && cur->fs.cwd[0]) ? cur->fs.cwd : "/";
-    return vfs_resolve_at(path, cwd);
-}
-
 vnode_t *vfs_resolve_no_follow(const char *path) {
     return vfs_resolve_no_follow_final(path);
 }
 
-static vnode_t *vfs_walk_at(const char *path, const char *cwd, uint64_t resolve)
+static vnode_t *vfs_walk_at(task_t *cur, const char *path, const char *cwd,
+                            uint64_t resolve)
 {
-    task_t *cur = proc_current();
     const char *root = (cur && cur->fs.root_path[0]) ? cur->fs.root_path : "/";
     bool rooted = strcmp(root, "/") != 0;
     const char *absolute = path;
@@ -206,7 +200,14 @@ static vnode_t *vfs_walk_at(const char *path, const char *cwd, uint64_t resolve)
 
 vnode_t *vfs_resolve_at(const char *path, const char *cwd)
 {
-    return vfs_walk_at(path, cwd, 0);
+    return vfs_walk_at(proc_current(), path, cwd, 0);
+}
+
+vnode_t *vfs_resolve(const char *path)
+{
+    task_t *cur = proc_current();
+    const char *cwd = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
+    return vfs_walk_at(cur, path, cwd, 0);
 }
 
 vnode_t *vfs_resolve_stat_nofollow(const char *path)
@@ -217,5 +218,5 @@ vnode_t *vfs_resolve_stat_nofollow(const char *path)
     }
     task_t *cur = proc_current();
     const char *cwd = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
-    return vfs_walk_at(path, cwd, VFS_WALK_NOFOLLOW_FINAL);
+    return vfs_walk_at(cur, path, cwd, VFS_WALK_NOFOLLOW_FINAL);
 }

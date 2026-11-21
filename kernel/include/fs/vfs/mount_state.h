@@ -30,22 +30,20 @@ typedef struct vfs_umount_plan {
     uint32_t invalidate_all;
 } vfs_umount_plan_t;
 
-typedef struct vfs_mount_match {
-    const char *path;
-    uint32_t ready;
-    uint32_t teardown;
-    uint32_t detached;
-} vfs_mount_match_t;
-
 int a20_vfs_umount_plan(const char *query, int flags, int check_busy,
                         const vfs_mount_cand_t *cands, size_t n,
                         vfs_umount_plan_t *out);
 
-/* Longest-prefix visible-mount match over a snapshot; returns the best index
- * or -1.  Rust owns the visibility/propagation decision. */
-int a20_vfs_find_mount(const char *query, int include_detached,
-                       int external_root, const vfs_mount_match_t *cands,
-                       size_t n);
+/* Field offsets in the C-owned mount objects. The table lock protects the
+ * pointers and all four fields for the duration of the call. */
+typedef struct vfs_mount_match_layout {
+    size_t path, ready, teardown, detached;
+} vfs_mount_match_layout_t;
+
+struct mount;
+int a20_vfs_find_mount_in_table(const char *query, int include_detached,
+                                int external_root, struct mount *const *table,
+                                size_t n, const vfs_mount_match_layout_t *layout);
 
 /* Offset to add to `path` to strip the matched mount path prefix. */
 size_t a20_vfs_strip_prefix(const char *path, const char *mnt_path);
