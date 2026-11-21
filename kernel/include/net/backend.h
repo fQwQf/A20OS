@@ -115,6 +115,8 @@ typedef struct net_backend_event_ops {
  * Every function receives the frontend socket.  `transport_private` belongs
  * to the backend and is invisible to the frontend.
  * ------------------------------------------------------------------ */
+#define NET_SOCKET_TX_BLOCKED (1u << 3)
+
 typedef struct net_socket_ops {
     int (*open)(struct net_socket *s);
     void (*close)(struct net_socket *s);   /* release protocol endpoint   */

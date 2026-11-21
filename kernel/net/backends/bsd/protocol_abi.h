@@ -44,3 +44,4 @@ typedef struct a20_bsd_ready {
     void    *tag;
 } a20_bsd_ready_t;
 #define A20_BSD_READY_EOF 1u
+#define A20_BSD_READY_WRITE 2u

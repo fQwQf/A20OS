@@ -27,6 +27,7 @@ int a20_bsd_port_socket_recv(int fd, void *buffer, size_t length,
  * in protocol_abi.h so the BSD namespace can fill it. */
 int a20_bsd_port_readiness_init(void);
 int a20_bsd_port_readiness_add(int fd, void *tag);
+int a20_bsd_port_readiness_arm_write(int fd, void *tag);
 void a20_bsd_port_readiness_remove(int fd);
 int a20_bsd_port_readiness_wait(a20_bsd_ready_t *events, int maximum);
 

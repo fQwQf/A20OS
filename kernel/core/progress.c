@@ -118,5 +118,6 @@ void kernel_progress_run_bottom_halves(void) {
 }
 
 int kernel_progress_work_pending(void) {
-    return net_stack_work_pending();
+    return (__atomic_load_n(&g_progress_pending, __ATOMIC_ACQUIRE) &
+            KERNEL_PROGRESS_PENDING_DEVICE) || net_stack_work_pending();
 }

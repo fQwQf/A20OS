@@ -502,7 +502,8 @@ int port_readiness_init(void)
     return 0;
 }
 
-int port_readiness_add(int fd, void *tag)
+static int port_readiness_register(int fd, void *tag, short filter,
+                                   unsigned short flags)
 {
     if (fd < 0)
         return -EINVAL;
@@ -510,10 +511,20 @@ int port_readiness_add(int fd, void *tag)
     if (error < 0)
         return error;
     struct kevent change;
-    EV_SET(&change, fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, tag);
+    EV_SET(&change, fd, filter, EV_ADD | flags, 0, 0, tag);
     if (ff_kevent(readiness_kq, &change, 1, NULL, 0, NULL) < 0)
         return -port_linux_errno(port_last_error());
     return 0;
+}
+
+int port_readiness_add(int fd, void *tag)
+{
+    return port_readiness_register(fd, tag, EVFILT_READ, EV_ENABLE);
+}
+
+int port_readiness_arm_write(int fd, void *tag)
+{
+    return port_readiness_register(fd, tag, EVFILT_WRITE, EV_ONESHOT);
 }
 
 void port_readiness_remove(int fd)
@@ -544,6 +555,8 @@ int port_readiness_wait(a20_bsd_ready_t *events, int maximum)
         events[i].fd = (int)readiness_events[i].ident;
         events[i].flags = (readiness_events[i].flags & EV_EOF)
                               ? A20_BSD_READY_EOF : 0u;
+        if (readiness_events[i].filter == EVFILT_WRITE)
+            events[i].flags |= A20_BSD_READY_WRITE;
         events[i].tag = readiness_events[i].udata;
     }
     return count;
