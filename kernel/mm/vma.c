@@ -522,7 +522,7 @@ static void mm_seg_index_rebuild(mm_struct_t *mm)
     }
     mm->seg_index_count = count;
     __atomic_store_n(&mm->seg_index_hint, 0, __ATOMIC_RELAXED);
-    mm->seg_index_state = 1;
+    mm->seg_index_state = MM_SEG_INDEX_VALID;
 }
 
 void mm_seg_index_invalidate(mm_struct_t *mm)
@@ -572,7 +572,7 @@ mm_seg_t *mm_seg_find(mm_struct_t *mm, vaddr_t addr)
     if (mm->seg_index_state == 0)
         mm_seg_index_rebuild(mm);
 
-    if (mm->seg_index_state == 1) {
+    if (mm->seg_index_state == MM_SEG_INDEX_VALID) {
         /* The owned index already pins the record. A hint adds no lifetime
          * dependency: every hit still checks the complete covering interval. */
         mm_seg_t **slots = mm_seg_index_slots(mm);

@@ -260,6 +260,35 @@ pub unsafe extern "C" fn a20_vfs_path_split_parent_name(
     }
 }
 
+/// Length of an already-normal absolute path within the component limit.
+unsafe fn normalized_len(path: *const u8, cap: usize) -> Option<usize> {
+    let mut start = 1;
+    let mut components = 0;
+    for end in 1..cap {
+        // SAFETY: the caller supplies a C string. Stop at its terminator.
+        let end_byte = unsafe { *path.add(end) };
+        if end_byte != b'/' && end_byte != 0 {
+            continue;
+        }
+        let len = end - start;
+        if end == 1 && end_byte == 0 {
+            return Some(1);
+        }
+        if len == 0 || components == PARTS_MAX ||
+            (len <= 2 && unsafe { *path.add(start) == b'.' &&
+                                  (len == 1 || *path.add(start + 1) == b'.') })
+        {
+            return None;
+        }
+        if end_byte == 0 {
+            return Some(end);
+        }
+        components += 1;
+        start = end + 1;
+    }
+    None
+}
+
 /// Shared body of the two normalisers.  `root` is null for the unfloored form.
 unsafe fn normalize(path: *mut u8, root: *const u8, max_path_len: usize) -> c_int {
     if path.is_null() || unsafe { *path } != b'/' {
@@ -269,6 +298,21 @@ unsafe fn normalize(path: *mut u8, root: *const u8, max_path_len: usize) -> c_in
     if cap == 0 {
         return PATH_EINVAL;
     }
+    // SAFETY: dest is a writable C string with at least cap bytes of capacity.
+    unsafe {
+        if let Some(len) = normalized_len(path, cap) {
+            if len > 1 {
+                *path.add(cap - 1) = 0;
+            }
+            return 0;
+        }
+        normalize_components(path, root, cap)
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn normalize_components(path: *mut u8, root: *const u8, cap: usize) -> c_int {
     // SAFETY: all pointers are valid per the public wrappers' contracts.
     unsafe {
         let root_len = if root.is_null() {

@@ -159,25 +159,18 @@ fn rfind_slash(s: &[u8]) -> Option<usize> {
 }
 
 /// `vfs_path_join` semantics for a caller-provided destination.
-fn join_into(dst: &mut [u8], base: &[u8], path: &[u8]) {
-    let mut out = [0u8; SCRATCH];
-    let mut used = 0usize;
-    let push = |out: &mut [u8; SCRATCH], used: &mut usize, src: &[u8]| {
-        let take = core::cmp::min(src.len(), SCRATCH - 1 - *used);
-        out[*used..*used + take].copy_from_slice(&src[..take]);
-        *used += take;
-    };
+fn join_into(dst: &mut [u8; SCRATCH], base: &[u8], path: &[u8]) {
     let base = if base.is_empty() { b"/" as &[u8] } else { base };
-    if eq(base, b"/") {
-        push(&mut out, &mut used, b"/");
-    } else if *base.last().unwrap() == b'/' {
-        push(&mut out, &mut used, base);
-    } else {
-        push(&mut out, &mut used, base);
-        push(&mut out, &mut used, b"/");
+    set(dst, base);
+    append_component(dst, core::cmp::min(base.len(), SCRATCH - 1), path);
+}
+
+fn append_component(dst: &mut [u8; SCRATCH], mut used: usize, component: &[u8]) {
+    if used < SCRATCH - 1 && (used == 0 || dst[used - 1] != b'/') {
+        dst[used] = b'/';
+        used += 1;
     }
-    push(&mut out, &mut used, path);
-    set(dst, &out[..used]);
+    set(&mut dst[used..], component);
 }
 
 fn trim_trailing_slashes(s: &mut [u8]) {
@@ -313,10 +306,12 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
     // SAFETY: all vtable calls below follow the documented contract.
     unsafe {
-        let mut start_mnt = (ops.find_mount)(w.start.as_ptr());
-        if start_mnt.is_null() {
-            start_mnt = (ops.find_mount)(b"/\0".as_ptr());
-        }
+        let start_mnt = if (resolve & RESOLVE_NO_XDEV) != 0 {
+            let mnt = (ops.find_mount)(w.start.as_ptr());
+            if mnt.is_null() { (ops.find_mount)(b"/\0".as_ptr()) } else { mnt }
+        } else {
+            core::ptr::null_mut()
+        };
         let mnt = (ops.find_mount)(out);
         if mnt.is_null() || (ops.mnt_root)(mnt).is_null() {
             *lookup_err = ENOENT;
@@ -377,10 +372,8 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
             if let Some(s) = sep {
                 buf[s] = 0;
             }
-            let comp_len = c_len(&buf[p..]);
-            let mut comp = [0u8; SCRATCH];
-            comp[..comp_len].copy_from_slice(&buf[p..p + comp_len]);
-            comp[comp_len] = 0;
+            let comp_len = i - p;
+            let comp = &buf[p..=i];
 
             if comp_len == 0 {
                 // empty component: skipped
@@ -652,9 +645,8 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
                 if (ops.vn_type)(cur) == VFS_FT_DIR {
                     depth += 1;
-                    let mut tmp = [0u8; SCRATCH];
-                    join_into(&mut tmp, &cur_abs_path[..c_len(&cur_abs_path)], &comp[..comp_len]);
-                    set(&mut cur_abs_path, &tmp[..c_len(&tmp)]);
+                    let used = c_len(&cur_abs_path);
+                    append_component(&mut cur_abs_path, used, &comp[..comp_len]);
                 }
                 (ops.vnode_put)(parent);
             }

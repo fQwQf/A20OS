@@ -55,6 +55,7 @@ struct page_cache_page;
  * binary search for realistic compiler processes (8 KiB per mm_struct), one
  * entry per mapping. */
 #define MM_SEG_INDEX_CAPACITY 1024
+#define MM_SEG_INDEX_VALID 1
 
 /* Pairs the exec path records for /proc/<pid>/auxv, terminator included.
  * Sized above the 19 pairs elf_setup_stack() publishes today so that adding an
