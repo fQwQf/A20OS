@@ -22,9 +22,17 @@ typedef struct readiness_slot {
 } readiness_slot_t;
 
 typedef struct readiness_link {
-    readiness_source_t source;
+    wait_queue_t *queue;
     wait_queue_entry_t entry;
 } readiness_link_t;
+
+#if KERNEL_STACK_SIZE >= 8192
+#define READINESS_INLINE_SLOTS 4
+#define READINESS_INLINE_LINKS 12
+#else
+#define READINESS_INLINE_SLOTS 0
+#define READINESS_INLINE_LINKS 0
+#endif
 
 void readiness_state_init(readiness_state_t *state, uint32_t mode)
 {
@@ -57,6 +65,7 @@ static uint64_t readiness_slot_generation(const readiness_slot_t *slot)
 static bool readiness_collect_sources(readiness_slot_t *slot,
                                       readiness_interest_t *item)
 {
+    slot->source_count = 0;
     vfile_ops_t *ops = slot->file ? slot->file->ops : NULL;
     if (!ops || !ops->poll_sources)
         return true;
@@ -138,6 +147,13 @@ static short readiness_interest_filter(readiness_interest_t *item,
                            raw;
 }
 
+static bool readiness_uses_generation(const readiness_interest_t *item)
+{
+    if (item->state)
+        return (item->state->mode & READINESS_MODE_EDGE) != 0;
+    return item->filter != NULL;
+}
+
 static int readiness_scan(readiness_interest_t *items,
                           readiness_slot_t *slots, size_t count,
                           size_t max_ready)
@@ -151,6 +167,7 @@ static int readiness_scan(readiness_interest_t *items,
             continue;
         if (item->fd < 0 && !(item->flags & READINESS_F_GLOBAL_FD))
             continue;
+        bool track_generation = readiness_uses_generation(item);
         if (!slot->file ||
             (!(item->flags & READINESS_F_GLOBAL_FD) &&
              !fdtable_current_matches_file(item->fd, slot->file,
@@ -159,7 +176,7 @@ static int readiness_scan(readiness_interest_t *items,
              item->expected_identity != slot->identity)) {
             item->revents = readiness_interest_filter(
                 item, POLLNVAL,
-                slot->file ? readiness_slot_generation(slot) : 0,
+                track_generation && slot->file ? readiness_slot_generation(slot) : 0,
                 false);
             if (item->revents)
                 ready++;
@@ -170,7 +187,7 @@ static int readiness_scan(readiness_interest_t *items,
         short raw = result < 0 ? POLLNVAL : (short)result;
         raw &= (short)(item->events | POLLERR | POLLHUP | POLLNVAL);
         item->revents = readiness_interest_filter(
-            item, raw, readiness_slot_generation(slot), true);
+            item, raw, track_generation ? readiness_slot_generation(slot) : 0, true);
         if (item->revents)
             ready++;
     }
@@ -203,15 +220,20 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
     if (count > (size_t)MAX_FILES * 3)
         return -EINVAL;
 
-    readiness_slot_t *slots = count ? kcalloc(count, sizeof(*slots)) : NULL;
-    size_t link_cap = count * READINESS_MAX_FILE_SOURCES + extra_count + 1;
-    readiness_link_t *links = link_cap ?
-        kcalloc(link_cap, sizeof(*links)) : NULL;
-    if ((count && !slots) || (link_cap && !links)) {
-        if (slots) kfree(slots);
-        if (links) kfree(links);
+    readiness_slot_t small_slots[READINESS_INLINE_SLOTS];
+    readiness_slot_t *slots = small_slots;
+    if (count > READINESS_INLINE_SLOTS)
+        slots = kcalloc(count, sizeof(*slots));
+    else if (count)
+        memset(slots, 0, count * sizeof(*slots));
+    if (!slots)
         return -ENOMEM;
-    }
+
+    /* Most callers return from the first query. Allocate subscriptions only
+     * when the call can actually park, and size them to its collected queues. */
+    readiness_link_t small_links[READINESS_INLINE_LINKS];
+    readiness_link_t *links = small_links;
+    size_t link_cap = extra_count;
 
     bool has_local = false;
     bool fallback = false;
@@ -239,6 +261,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
             sources_stable = false;
         if (!slot->source_count && item->events != 0)
             fallback = true;
+        link_cap += slot->source_count;
         for (size_t j = 0; j < slot->source_count; j++)
             park_deadline = readiness_min_deadline(
                 park_deadline, slot->sources[j].deadline);
@@ -265,6 +288,17 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
         park_deadline = readiness_min_deadline(
             park_deadline, now + READINESS_FALLBACK_TICKS);
 
+    link_cap += has_local;
+    if (link_cap > READINESS_INLINE_LINKS) {
+        links = kcalloc(link_cap, sizeof(*links));
+        if (!links) {
+            ready = -ENOMEM;
+            goto out;
+        }
+    } else if (link_cap) {
+        memset(links, 0, link_cap * sizeof(*links));
+    }
+
     proc_wait_token_t token =
         proc_park_prepare(PROC_WAIT_INTERRUPTIBLE, park_deadline);
     if (!token.task) {
@@ -277,7 +311,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
     wait_queue_t *fdtable_waiters =
         has_local ? fdtable_current_readiness_queue() : NULL;
     if (fdtable_waiters) {
-        links[linked].source.queue = fdtable_waiters;
+        links[linked].queue = fdtable_waiters;
         if (wait_queue_link(fdtable_waiters, &links[linked].entry,
                             token, 0))
             linked++;
@@ -287,7 +321,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
             readiness_source_t source = slots[i].sources[j];
             if (!source.queue)
                 continue;
-            links[linked].source = source;
+            links[linked].queue = source.queue;
             if (wait_queue_link(source.queue, &links[linked].entry,
                                 token, source.key))
                 linked++;
@@ -297,7 +331,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
         readiness_source_t source = extra[i].source;
         if (!source.queue)
             continue;
-        links[linked].source = source;
+        links[linked].queue = source.queue;
         if (wait_queue_link(source.queue, &links[linked].entry,
                             token, source.key))
             linked++;
@@ -306,6 +340,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
     ready = readiness_scan(items, slots, count, max_ready);
     external_ready = readiness_extra_ready(extra, extra_count);
     sources_changed = readiness_sources_changed(slots, count);
+    bool requery = false;
     if (ready > 0 || external_ready || sources_changed ||
         (has_deadline && timer_get_ticks() >= deadline)) {
         (void)proc_park_cancel(token);
@@ -315,18 +350,39 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
         proc_wake_reason_t reason = proc_park_commit(token);
         if (proc_wake_reason_is_task_interrupt(reason))
             ready = -EINTR;
-        else
+        else {
             ready = READINESS_RETRY;
+            requery = reason == PROC_WAKE_EVENT && !has_local;
+        }
     }
 
     for (size_t i = 0; i < linked; i++)
-        wait_queue_unlink(links[i].source.queue, &links[i].entry);
+        wait_queue_unlink(links[i].queue, &links[i].entry);
     proc_park_finish(token);
+
+    /* Retained watches can reuse their pinned files on a readiness wake.
+     * Recollect sources for edge generations and let the adapter rebuild
+     * when its watch set changed or no file is ready. Local descriptors are
+     * looked up again so a concurrent close or dup is reflected on retry. */
+    if (requery && !readiness_extra_ready(extra, extra_count)) {
+        bool stable = true;
+        for (size_t i = 0; i < count; i++)
+            if (readiness_uses_generation(&items[i]) &&
+                !readiness_collect_sources(&slots[i], &items[i]))
+                stable = false;
+        if (stable) {
+            int result = readiness_scan(items, slots, count, max_ready);
+            if (result > 0 && !readiness_extra_ready(extra, extra_count))
+                ready = result;
+        }
+    }
 out:
     for (size_t i = 0; i < count; i++)
         if (slots[i].file)
             vfs_put_file(slots[i].file);
-    kfree(links);
-    kfree(slots);
+    if (links != small_links)
+        kfree(links);
+    if (slots != small_slots)
+        kfree(slots);
     return ready;
 }

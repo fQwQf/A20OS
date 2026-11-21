@@ -1,4 +1,4 @@
-/* Single-owner execution contract for the isolated FreeBSD protocol core. */
+/* Serialized execution contract for the isolated FreeBSD protocol core. */
 #ifndef A20_NET_BSD_EXECUTOR_H
 #define A20_NET_BSD_EXECUTOR_H
 
@@ -13,10 +13,11 @@ int a20_bsd_executor_start(void);
 int a20_bsd_executor_ready(void);
 int a20_bsd_executor_is_current(void);
 
-/* A process-context job may sleep until the owning worker completes it. Jobs
- * submitted by the worker itself execute directly and therefore must not wait
- * on another job. IRQ and timer paths only use notify, never call. */
+/* A process-context job may sleep until the worker completes it. Calls made
+ * within the domain execute directly. IRQ and timer paths only use notify. */
 int a20_bsd_executor_call(a20_bsd_executor_job_t job, void *argument);
+/* TCP send may execute on the caller when the domain and queue are idle. */
+int a20_bsd_executor_call_send(a20_bsd_executor_job_t job, void *argument);
 void a20_bsd_executor_notify(void);
 
 /* Runs in the owning worker after a bounded group of jobs and whenever

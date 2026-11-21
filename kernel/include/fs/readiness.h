@@ -29,8 +29,8 @@ typedef struct readiness_state {
 
 /* Optional policy hook run synchronously during readiness_scan.  The owner
  * must keep arg alive for the whole readiness_wait_once call.  Implementations
- * must be nonblocking and must not retain arg; generation identifies the
- * source snapshot used for this scan. */
+ * must be nonblocking and must not retain arg. Generation identifies the
+ * source snapshot for edge states and callbacks without a state object. */
 typedef short (*readiness_filter_fn)(short raw, uint64_t generation,
                                      void *arg);
 
