@@ -72,8 +72,7 @@ void preempt_disable(void)
      * Otherwise an IRQ could arrive after cpu_current_id() but before the
      * increment, switch the still-preemptible task to another CPU, and leave
      * this CPU's counter raised while the task holds a lock elsewhere. */
-    uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
-    arch_local_irq_disable();
+    uint64_t irq_flags = arch_local_irq_save();
     preempt_disable_irqs_off();
     if (irq_flags)
         arch_local_irq_enable();
