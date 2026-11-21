@@ -150,18 +150,44 @@ static int ext4_dir_make_linear(ext4_sb_info_t *sb, ext4_inode_t *di,
     return ret;
 }
 
-int ext4_dir_find(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
-                          const char *name, uint32_t *out_ino, uint8_t *out_ft) {
+static ext4_negative_dirent_t *ext4_negative_slot(ext4_sb_info_t *sb,
+                                                  uint32_t dir_ino,
+                                                  const char *name, size_t len)
+{
+    uint32_t hash = dir_ino;
+    for (size_t i = 0; i < len; i++)
+        hash = (hash ^ (uint8_t)name[i]) * 16777619u;
+    hash ^= hash >> 16;
+    return &sb->negative[hash % EXT4_NEGATIVE_CACHE_SLOTS];
+}
+
+static bool ext4_negative_matches(const ext4_negative_dirent_t *entry,
+                                  uint32_t dir_ino, const char *name, size_t len)
+{
+    return entry->dir_ino == dir_ino && entry->name_len == len &&
+           memcmp(entry->name, name, len) == 0;
+}
+
+static int ext4_dir_scan(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
+                         const char *name, uint32_t *out_ino, uint8_t *out_ft,
+                         bool *confirmed_absent)
+{
     uint32_t bs = sb->block_size, nb = (dsz + bs - 1) / bs;
     size_t nl = strlen(name);
-    if (nl > 255) return -ENAMETOOLONG;
+    if (nl > EXT4_NAME_MAX) return -ENAMETOOLONG;
+    bool complete = true;
     /* One scratch buffer reused for every block of the directory: a per-block
      * kmalloc here is on the shared slab lock that eight parallel rustc
      * processes all pay on each cold directory miss. */
     char *blk = (char *)kmalloc(bs);
     if (!blk) return -ENOMEM;
     for (uint32_t b = 0; b < nb; b++) {
-        uint64_t p = ext4_block_map(sb, di, b); if (!p) continue;
+        uint64_t p = ext4_block_map(sb, di, b);
+        if (!p) {
+            /* The block mapper can return zero on a transient error. */
+            complete = false;
+            continue;
+        }
         if (bcache_read_bytes(sb->bc, p * bs, blk, bs) < 0) { kfree(blk); return -EIO; }
         uint32_t off = 0;
         while (off < bs) {
@@ -179,7 +205,15 @@ int ext4_dir_find(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
         }
     }
     kfree(blk);
+    if (confirmed_absent)
+        *confirmed_absent = complete;
     return -ENOENT;
+}
+
+int ext4_dir_find(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
+                  const char *name, uint32_t *out_ino, uint8_t *out_ft)
+{
+    return ext4_dir_scan(sb, di, dsz, name, out_ino, out_ft, NULL);
 }
 
 
@@ -189,10 +223,16 @@ int ext4_dir_add(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino,
     uint32_t bs = sb->block_size;
     size_t nl = strlen(name);
     if (nl == 0) return -EINVAL;
-    if (nl > 255) return -ENAMETOOLONG;
+    if (nl > EXT4_NAME_MAX) return -ENAMETOOLONG;
     uint16_t need = (uint16_t)((8 + nl + 3) & ~3);
     size_t reserve = ext4_dir_tail_reserve(sb);
     if (need + reserve > bs) return -ENAMETOOLONG;
+    /* Invalidate under the metadata write lock before publishing the name. */
+    ext4_negative_dirent_t *entry = ext4_negative_slot(sb, dir_ino, name, nl);
+    spin_lock(&sb->negative_lock);
+    if (ext4_negative_matches(entry, dir_ino, name, nl))
+        entry->name_len = 0;
+    spin_unlock(&sb->negative_lock);
     int linear = ext4_dir_make_linear(sb, di, dir_ino, *dsz);
     if (linear < 0) return linear;
     uint32_t nb = (*dsz + bs - 1) / bs;
@@ -889,7 +929,9 @@ int ext4_inode_remove(ext4_sb_info_t *sb, mount_t *mnt,
 }
 
 
-int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) {
+static int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out,
+                               bool *confirmed_absent)
+{
     ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)dir->fs_data;
     if (p->type != VFS_FT_DIR) return -ENOTDIR;
 
@@ -908,7 +950,8 @@ int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) {
     if (ext4_read_inode(p->sb, p->inode_num, &di) < 0) return -EIO;
 
     uint32_t child_ino; uint8_t ft;
-    int r = ext4_dir_find(p->sb, &di, ext4_inode_size(&di), name, &child_ino, &ft);
+    int r = ext4_dir_scan(p->sb, &di, ext4_inode_size(&di), name, &child_ino, &ft,
+                          confirmed_absent);
     if (r < 0) return r;
 
     ext4_inode_t ci;
@@ -1937,13 +1980,31 @@ int ext4_vn_chown(vnode_t *vn, int uid, int gid)
 
 int ext4_lookup(vnode_t *dir, const char *name, vnode_t **out)
 {
-    ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
-    /* Read mode: lookup is read-only through the block cache and the
-     * independently locked vnode cache, so cold lookups on different
-     * directories (or names) may run concurrently across CPUs.  It remains
-     * mutually exclusive with every namespace mutation below. */
+    ext4_vnode_priv_t *p = dir->fs_data;
+    ext4_sb_info_t *sb = p->sb;
+    size_t len = strlen(name);
+    ext4_negative_dirent_t *entry = NULL;
+    if (p->type == VFS_FT_DIR && len > 0 && len <= EXT4_NAME_MAX) {
+        entry = ext4_negative_slot(sb, p->inode_num, name, len);
+        spin_lock(&sb->negative_lock);
+        bool absent = ext4_negative_matches(entry, p->inode_num, name, len);
+        spin_unlock(&sb->negative_lock);
+        if (absent)
+            return -ENOENT;
+    }
+
+    /* Publish a confirmed miss while excluding directory writers. Writers
+     * invalidate it before making a name visible. */
+    bool confirmed_absent = false;
     rw_mutex_read_lock(&sb->metadata_lock);
-    int r = ext4_lookup_unlocked(dir, name, out);
+    int r = ext4_lookup_unlocked(dir, name, out, &confirmed_absent);
+    if (entry && confirmed_absent) {
+        spin_lock(&sb->negative_lock);
+        entry->dir_ino = p->inode_num;
+        entry->name_len = (uint8_t)len;
+        memcpy(entry->name, name, len);
+        spin_unlock(&sb->negative_lock);
+    }
     rw_mutex_read_unlock(&sb->metadata_lock);
     return r;
 }

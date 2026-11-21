@@ -27,6 +27,7 @@ typedef struct fs_bsd_flock {
 } fs_bsd_flock_t;
 
 #define FS_FILE_LOCK_MAX 256
+#define FS_LOCK_INLINE_RANGES 8
 /* Subtracting the requested range can split every range this owner holds on
  * the file in two, and the requested range itself is appended, so the algebra
  * needs room for twice the table plus one. */
@@ -38,19 +39,6 @@ typedef struct {
     int16_t type;
 } fs_lock_range_t;
 
-/*
- * The range algebra used to run over ~23 KiB of per-call stack arrays inside
- * the g_file_lock_table_lock region — a third of a thread's 64 KiB kernel
- * stack in one frame.  The scratch is heap-allocated before the lock is taken
- * instead: a reclaiming kmalloc must never run under a spinlock, and the
- * scan-and-split below only reads the table, so it can be prepared first.
- */
-static fs_lock_range_t *fs_lock_scratch_alloc(void)
-{
-    return (fs_lock_range_t *)kmalloc(sizeof(fs_lock_range_t) *
-                                      FS_LOCK_SCRATCH_MAX);
-}
-
 static fs_file_lock_t g_file_locks[FS_FILE_LOCK_MAX];
 static fs_bsd_flock_t g_bsd_flocks[FS_FILE_LOCK_MAX];
 static spinlock_t g_file_lock_table_lock = SPINLOCK_INIT;
@@ -59,6 +47,21 @@ static uint64_t g_file_lock_generation;
 /* Protected by g_file_lock_table_lock, like every table mutation. Closing an
  * fd in the common empty-table case must not scan all 256 lock slots. */
 static unsigned g_file_lock_used;
+/* One past the last occupied slot in each table, guarded by the table lock. */
+static int g_file_lock_limit;
+static int g_bsd_flock_limit;
+
+static void fs_lock_trim_locked(void)
+{
+    while (g_file_lock_limit && !g_file_locks[g_file_lock_limit - 1].used)
+        g_file_lock_limit--;
+}
+
+static void fs_flock_trim_locked(void)
+{
+    while (g_bsd_flock_limit && !g_bsd_flocks[g_bsd_flock_limit - 1].used)
+        g_bsd_flock_limit--;
+}
 
 static int fs_lock_wait(uint64_t table_flags)
 {
@@ -195,7 +198,7 @@ int fs_locks_get(vfile_t *vf, fs_flock_t *lk, int owner_kind, uintptr_t owner)
     uintptr_t key = fs_lock_key(vf);
 
     uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (!fs_lock_conflicts(&g_file_locks[i], key, owner_kind, owner,
                                lk->l_type, start, end))
             continue;
@@ -229,8 +232,8 @@ int fs_locks_set(vfile_t *vf, const fs_flock_t *lk, int owner_kind,
     if (r < 0) return r;
     uintptr_t key = fs_lock_key(vf);
 
-    fs_lock_range_t *sc = fs_lock_scratch_alloc();
-    if (!sc) return -ENOMEM;
+    fs_lock_range_t inline_ranges[FS_LOCK_INLINE_RANGES];
+    fs_lock_range_t *heap_ranges = NULL;
 
     /* Deadlock detection: track the conflicting holder across retries.
      * If we repeatedly conflict with the same holder who also blocks
@@ -241,22 +244,25 @@ int fs_locks_set(vfile_t *vf, const fs_flock_t *lk, int owner_kind,
 
 retry:
     if (deadlock_retries >= FS_LOCK_MAX_RETRIES) {
-        kfree(sc);
+        kfree(heap_ranges);
         return -EDEADLK;
     }
     deadlock_retries++;
 
-    uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
-    int changed = 0;
+    uint64_t flags;
+scan:
+    flags = spin_lock_irqsave(&g_file_lock_table_lock);
+    fs_lock_range_t *sc = heap_ranges ? heap_ranges : inline_ranges;
+    int new_range = lk->l_type != F_UNLCK;
 
     /* 1. Check if another process/owner conflicts with the new lock (only if we are NOT unlocking) */
-    if (lk->l_type != F_UNLCK) {
-        for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    if (new_range) {
+        for (int i = 0; i < g_file_lock_limit; i++) {
             if (fs_lock_conflicts(&g_file_locks[i], key, owner_kind, owner,
                                    lk->l_type, start, end)) {
                 if (!wait) {
                     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-                    kfree(sc);
+                    kfree(heap_ranges);
                     return -EAGAIN;
                 }
                 /* Simple deadlock heuristic: if we keep conflicting
@@ -265,7 +271,7 @@ retry:
                 uintptr_t blocker = g_file_locks[i].owner;
                 if (blocker == prev_blocker && blocker) {
                     /* Check if the blocker is waiting on one of our locks */
-                    for (int j = 0; j < FS_FILE_LOCK_MAX; j++) {
+                    for (int j = 0; j < g_file_lock_limit; j++) {
                         if (g_file_locks[j].used &&
                             g_file_locks[j].owner_kind == owner_kind &&
                             g_file_locks[j].owner == owner &&
@@ -274,7 +280,7 @@ retry:
                              * could be part of a deadlock cycle */
                             if (deadlock_retries > 4) {
                                 spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-                                kfree(sc);
+                                kfree(heap_ranges);
                                 return -EDEADLK;
                             }
                         }
@@ -283,7 +289,7 @@ retry:
                 prev_blocker = blocker;
                 r = fs_lock_wait(flags);
                 if (r < 0) {
-                    kfree(sc);
+                    kfree(heap_ranges);
                     return r;
                 }
                 goto retry;
@@ -297,7 +303,7 @@ retry:
      * outcome below leaves the existing locks exactly as they were. */
     int own_count = 0;
     int count = 0;
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (!g_file_locks[i].used || g_file_locks[i].key != key ||
             g_file_locks[i].owner_kind != owner_kind ||
             g_file_locks[i].owner != owner)
@@ -306,6 +312,15 @@ retry:
         int64_t s_L = g_file_locks[i].start;
         int64_t e_L = g_file_locks[i].end;
         int16_t t_L = g_file_locks[i].type;
+        /* Each old range may leave two remnants. Retry with larger scratch
+         * outside the spinlock before changing any records. */
+        if (!heap_ranges && count + 2 + new_range > FS_LOCK_INLINE_RANGES) {
+            spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+            heap_ranges = kmalloc(sizeof(*heap_ranges) * FS_LOCK_SCRATCH_MAX);
+            if (!heap_ranges)
+                return -ENOMEM;
+            goto scan;
+        }
 
         if (e_L < start || s_L > end) {
             sc[count].start = s_L;   /* No overlap */
@@ -329,7 +344,7 @@ retry:
     }
 
     /* 3. Add the new lock range if it is not an unlock request */
-    if (lk->l_type != F_UNLCK) {
+    if (new_range) {
         sc[count].start = start;
         sc[count].end = end;
         sc[count].type = (int16_t)lk->l_type;
@@ -367,14 +382,12 @@ retry:
     int used = (int)__atomic_load_n(&g_file_lock_used, __ATOMIC_RELAXED);
     if (used - own_count + merged_count > FS_FILE_LOCK_MAX) {
         spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-        kfree(sc);
+        kfree(heap_ranges);
         return -ENOLCK;
     }
 
     /* 7. Withdraw this owner's old ranges and write the merged ones back. */
-    if (own_count)
-        changed = 1;
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (g_file_locks[i].used && g_file_locks[i].key == key &&
             g_file_locks[i].owner_kind == owner_kind &&
             g_file_locks[i].owner == owner)
@@ -393,18 +406,21 @@ retry:
             g_file_locks[i].start = sc[write_idx].start;
             g_file_locks[i].end = sc[write_idx].end;
             g_file_locks[i].type = sc[write_idx].type;
+            if (i >= g_file_lock_limit)
+                g_file_lock_limit = i + 1;
             write_idx++;
         }
     }
+    fs_lock_trim_locked();
 
     __atomic_store_n(&g_file_lock_used, used - own_count + merged_count, __ATOMIC_RELEASE);
-    int wake_waiters = changed || lk->l_type == F_UNLCK;
+    int wake_waiters = own_count || !new_range;
     if (wake_waiters)
         g_file_lock_generation++;
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (wake_waiters)
         fs_lock_wake_waiters();
-    kfree(sc);
+    kfree(heap_ranges);
     return 0;
 }
 
@@ -424,7 +440,7 @@ void fs_locks_release_native(void *owner, vfile_t *file)
         return;
     }
     int changed = 0;
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (g_file_locks[i].used && g_file_locks[i].owner_kind == FS_LOCK_OWNER_NATIVE &&
             g_file_locks[i].owner == (uintptr_t)owner && (!file || g_file_locks[i].key == key)) {
             g_file_locks[i].used = 0;
@@ -432,7 +448,10 @@ void fs_locks_release_native(void *owner, vfile_t *file)
             changed = 1;
         }
     }
-    if (changed) g_file_lock_generation++;
+    if (changed) {
+        fs_lock_trim_locked();
+        g_file_lock_generation++;
+    }
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed) fs_lock_wake_waiters();
 }
@@ -450,7 +469,7 @@ void fs_locks_release_process(int pid)
         return;
     }
     int changed = 0;
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (g_file_locks[i].used &&
             g_file_locks[i].owner_kind == FS_LOCK_OWNER_PID &&
             g_file_locks[i].owner == (uintptr_t)pid) {
@@ -459,8 +478,10 @@ void fs_locks_release_process(int pid)
             changed = 1;
         }
     }
-    if (changed)
+    if (changed) {
+        fs_lock_trim_locked();
         g_file_lock_generation++;
+    }
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed)
         fs_lock_wake_waiters();
@@ -480,7 +501,7 @@ void fs_locks_release_process_file(vfile_t *vf, int pid)
         return;
     }
     int changed = 0;
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (g_file_locks[i].used &&
             g_file_locks[i].key == key &&
             g_file_locks[i].owner_kind == FS_LOCK_OWNER_PID &&
@@ -490,8 +511,10 @@ void fs_locks_release_process_file(vfile_t *vf, int pid)
             changed = 1;
         }
     }
-    if (changed)
+    if (changed) {
+        fs_lock_trim_locked();
         g_file_lock_generation++;
+    }
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed)
         fs_lock_wake_waiters();
@@ -504,7 +527,7 @@ void fs_locks_release_file(vfile_t *vf, uintptr_t owner)
     int cur_pid = cur ? cur->pid : -1;
     uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
     int changed = 0;
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_file_lock_limit; i++) {
         if (g_file_locks[i].used &&
             g_file_locks[i].owner_kind == FS_LOCK_OWNER_OFD &&
             g_file_locks[i].owner == owner) {
@@ -520,6 +543,9 @@ void fs_locks_release_file(vfile_t *vf, uintptr_t owner)
             __atomic_fetch_sub(&g_file_lock_used, 1, __ATOMIC_RELEASE);
             changed = 1;
         }
+    }
+    fs_lock_trim_locked();
+    for (int i = 0; i < g_bsd_flock_limit; i++) {
         if (g_bsd_flocks[i].used &&
             g_bsd_flocks[i].key == key &&
             g_bsd_flocks[i].owner == vf) {
@@ -527,8 +553,10 @@ void fs_locks_release_file(vfile_t *vf, uintptr_t owner)
             changed = 1;
         }
     }
-    if (changed)
+    if (changed) {
+        fs_flock_trim_locked();
         g_file_lock_generation++;
+    }
     spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
     if (changed)
         fs_lock_wake_waiters();
@@ -547,7 +575,7 @@ int fs_flocks_apply(vfile_t *vf, int operation)
     if (op == LOCK_UN) {
         uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
         int changed = 0;
-        for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+        for (int i = 0; i < g_bsd_flock_limit; i++) {
             if (g_bsd_flocks[i].used &&
                 g_bsd_flocks[i].key == key &&
                 g_bsd_flocks[i].owner == vf) {
@@ -555,8 +583,10 @@ int fs_flocks_apply(vfile_t *vf, int operation)
                 changed = 1;
             }
         }
-        if (changed)
+        if (changed) {
+            fs_flock_trim_locked();
             g_file_lock_generation++;
+        }
         spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
         if (changed)
             fs_lock_wake_waiters();
@@ -574,7 +604,7 @@ retry:
     flock_retries++;
 
     uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_bsd_flock_limit; i++) {
         if (!g_bsd_flocks[i].used || g_bsd_flocks[i].key != key ||
             g_bsd_flocks[i].owner == vf)
             continue;
@@ -590,7 +620,7 @@ retry:
         goto retry;
     }
 
-    for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
+    for (int i = 0; i < g_bsd_flock_limit; i++) {
         if (g_bsd_flocks[i].used &&
             g_bsd_flocks[i].key == key &&
             g_bsd_flocks[i].owner == vf) {
@@ -608,6 +638,8 @@ retry:
             g_bsd_flocks[i].key = key;
             g_bsd_flocks[i].owner = vf;
             g_bsd_flocks[i].type = type;
+            if (i >= g_bsd_flock_limit)
+                g_bsd_flock_limit = i + 1;
             g_file_lock_generation++;
             spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
             fs_lock_wake_waiters();

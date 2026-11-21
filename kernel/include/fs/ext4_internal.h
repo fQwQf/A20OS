@@ -194,7 +194,6 @@ int ext4_dir_update_entry(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino
 int ext4_inode_remove(ext4_sb_info_t *sb, mount_t *mnt, uint32_t dir_ino,
                                ext4_inode_t *di, const char *name, uint32_t ino,
                                vnode_t **deferred_put) ;
-int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) ;
 int ext4_stat(vnode_t *vn, kstat_t *st) ;
 void ext4_release_vn(vnode_t *vn) ;
 int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **out) ;

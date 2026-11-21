@@ -260,6 +260,15 @@ typedef struct __attribute__((packed)) ext4_dir_entry {
     char     name[0];
 } ext4_dir_entry_t;
 
+#define EXT4_NAME_MAX 255
+#define EXT4_NEGATIVE_CACHE_SLOTS 32
+
+typedef struct ext4_negative_dirent {
+    uint32_t dir_ino;
+    uint8_t name_len;
+    char name[EXT4_NAME_MAX];
+} ext4_negative_dirent_t;
+
 typedef struct ext4_sb_info {
     struct ext4_journal *journal;  /* NULL when the filesystem has no log */
     uint64_t blocks_count;
@@ -301,6 +310,9 @@ typedef struct ext4_sb_info {
      * lookup against every other lookup, which eight parallel rustc processes
      * paid on each dcache miss. */
     rw_mutex_t metadata_lock;
+    /* Mount-local cache of absent directory entries. */
+    spinlock_t negative_lock;
+    ext4_negative_dirent_t negative[EXT4_NEGATIVE_CACHE_SLOTS];
 } ext4_sb_info_t;
 
 static inline int ext4_is_inconsistent(const ext4_sb_info_t *sb)
