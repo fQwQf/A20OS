@@ -102,6 +102,9 @@ ext4_inode_t *ext4_fctx_inode(ext4_fctx_t *fc) ;
 void ext4_fctx_inode_dirty(ext4_fctx_t *fc) ;
 uint64_t ext4_block_map_cached(ext4_fctx_t *fc, ext4_inode_t *inode,
                                        uint32_t lblk) ;
+/* Return the physical start and consecutive length of a bounded read run. */
+uint64_t ext4_block_read_run(ext4_fctx_t *fc, ext4_inode_t *inode,
+                            uint32_t lblk, uint32_t limit, uint32_t *blocks);
 /* Returns a caller-owned vnode reference on a cache hit. */
 vnode_t *ext4_vnode_cache_lookup(ext4_sb_info_t *sb, uint32_t ino) ;
 /* Return the canonical vnode with the caller's reference (possibly a racing
@@ -126,8 +129,6 @@ size_t ext4_alloc_blocks_uninitialized(ext4_sb_info_t *sb, size_t wanted,
 int ext4_free_block(ext4_sb_info_t *sb, uint64_t phys) ;
 uint32_t ext4_alloc_inode(ext4_sb_info_t *sb) ;
 int ext4_free_inode(ext4_sb_info_t *sb, uint32_t ino) ;
-uint64_t ext4_extent_leaf_search(ext4_extent_t *ex, int cnt, uint32_t lblk) ;
-uint64_t ext4_extent_map(ext4_sb_info_t *sb, ext4_inode_t *inode, uint32_t lblk) ;
 int ext4_extent_grow(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inode,
                              uint32_t lblk, uint64_t pb) ;
 void ext4_extent_truncate(ext4_sb_info_t *sb, uint32_t ino,

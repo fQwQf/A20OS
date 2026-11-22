@@ -2907,7 +2907,18 @@ static void context_switch_locked(task_t *next) {
      * selected task or an owned task and never an unowned dequeue gap.
      */
     int had_dispatch_ref = __atomic_load_n(&next->dispatching, __ATOMIC_RELAXED);
-    mm_context_enter(next->mm, cpu);
+    mm_struct_t *next_mm = next->mm;
+    /*
+     * Switching between threads of an active address space keeps this
+     * CPU in the shootdown mask, including while the old stack unwinds.
+     * Switch completion leaves the old mm only when its identity changes.
+     * Check that the bit is still set since exit can detach the local CPU
+     * from an mm before clearing the outgoing task's pointer.
+     */
+    if (next_mm && (!prev || prev->mm != next_mm ||
+                    !(__atomic_load_n(&next_mm->active_cpus, __ATOMIC_RELAXED) &
+                      (1U << cpu))))
+        mm_context_enter(next_mm, cpu);
     task_t *old = proc_set_current(next);
     uint64_t nf = spin_lock_irqsave(&next->park_lock);
     next->state  = PROC_RUNNING;
