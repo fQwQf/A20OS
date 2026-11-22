@@ -119,6 +119,7 @@ unsafe extern "C" {
     fn a20_mprotect_record_from(mm: *const c_void, va: usize, out: *mut Rec) -> i32;
     fn a20_mprotect_split_at(mm: *mut c_void, addr: usize) -> i32;
     fn a20_mprotect_set_vma(vma: *mut c_void, pte_flags: usize, vm_flags: u64);
+    fn a20_mprotect_note_shared_write(vma: *mut c_void);
     fn a20_mprotect_merge(mm: *mut c_void, vma: *mut c_void, next_va: *mut usize) -> *mut c_void;
     fn a20_mprotect_bits(out: *mut Bits);
     fn a20_mprotect_probe(mm: *const c_void, va: usize, out: *mut Leaf);
@@ -216,6 +217,13 @@ unsafe fn protect_record(
     bits: &Bits,
 ) -> i32 {
     let removing_write = vm_prot & VM_WRITE == 0;
+    if ptef & bits.w != 0
+        && rec.vm_flags & (VM_FILE | VM_SHARED | VM_WRITE) == (VM_FILE | VM_SHARED)
+    {
+        // The dirty scan must see this before the first writable PTE, even
+        // when the permission change covers a wholly nonresident record.
+        unsafe { a20_mprotect_note_shared_write(rec.vma) };
+    }
     let mut va = if rec.start < addr { addr } else { rec.start };
     let rend = if rec.end > end { end } else { rec.end };
 

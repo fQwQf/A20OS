@@ -158,11 +158,27 @@ int a20_mprotect_split_at(void *mm_ptr, uintptr_t addr)
     return mm_split_vma_at(mm_ptr, addr);
 }
 
+void a20_mprotect_note_shared_write(void *vma_ptr)
+{
+    mm_seg_t *vma = vma_ptr;
+    if (vma && vma->file_vnode &&
+        (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
+            (VM_FILE | VM_SHARED) &&
+        !__atomic_load_n(&vma->file_vnode->shared_file_write_seen,
+                         __ATOMIC_RELAXED))
+        __atomic_store_n(&vma->file_vnode->shared_file_write_seen, true,
+                         __ATOMIC_RELEASE);
+}
+
 void a20_mprotect_set_vma(void *vma_ptr, uintptr_t pte_flags, uint64_t vm_flags)
 {
     mm_seg_t *v = vma_ptr;
     if (!v)
         return;
+#ifdef CONFIG_NOMMU
+    if (vm_flags & VM_WRITE)
+        a20_mprotect_note_shared_write(v);
+#endif
     v->pte_flags = (pte_t)pte_flags;
     v->vm_flags = vm_flags;
 }

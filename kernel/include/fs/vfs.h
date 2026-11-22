@@ -273,6 +273,9 @@ typedef struct vnode {
     uint32_t        file_resize_seq;
     bool            has_file_mappings;
 #endif
+    /* Sticky until vnode reclamation: a write-permitted shared leaf can
+     * retain a hardware dirty bit after mprotect removes VM_WRITE. */
+    bool            shared_file_write_seen;
 } vnode_t;
 
 #define VNODE_MAGICLINK 0x1u    /* /proc/<pid>/fd/N style jump link */
