@@ -363,7 +363,10 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
         if (first > n - done)
             first = n - done;
 
-        uint64_t phys = ext4_block_map_cached(&fc, inode, lblk);
+        uint32_t limit = loff == 0 && first == bs ? (n - done) / bs : 1;
+        uint32_t run_blocks;
+        uint64_t phys = ext4_block_read_run(&fc, inode, lblk, limit,
+                                            &run_blocks);
         if (!phys) {
             done += first;
             continue;
@@ -378,16 +381,7 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
             continue;
         }
 
-        size_t remaining_blocks = (n - done) / bs;
-        size_t run_blocks = 1;
-        while (run_blocks < remaining_blocks) {
-            uint64_t next = ext4_block_map_cached(
-                &fc, inode, lblk + (uint32_t)run_blocks);
-            if (!next || next != phys + run_blocks)
-                break;
-            run_blocks++;
-        }
-        size_t run_bytes = run_blocks * bs;
+        size_t run_bytes = (size_t)run_blocks * bs;
         int r = bcache_read_bytes_batch(fc.sb->bc, phys * bs,
                                         (char *)data + done, run_bytes);
         if (r < 0)

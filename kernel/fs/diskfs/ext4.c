@@ -1480,15 +1480,19 @@ int ext4_free_inode(ext4_sb_info_t *sb, uint32_t ino) {
  * Extent tree
  * ================================================================ */
 
-uint64_t ext4_extent_leaf_search(ext4_extent_t *ex, int cnt, uint32_t lblk) {
+static uint64_t ext4_extent_leaf_search(const ext4_extent_t *ex, int cnt,
+                                       uint32_t lblk, uint32_t *blocks) {
     for (int i = 0; i < cnt; i++) {
         uint32_t start = ex[i].ee_block;
         uint16_t len = ex[i].ee_len;
         if (len > 0x8000) len -= 0x8000;
-        if (lblk >= start && lblk < start + len) {
+        if (lblk >= start && lblk - start < len) {
+            uint32_t offset = lblk - start;
             uint64_t p = (uint64_t)ex[i].ee_start_lo |
                          ((uint64_t)ex[i].ee_start_hi << 32);
-            return p + (lblk - start);
+            if (blocks)
+                *blocks = len - offset;
+            return p + offset;
         }
     }
     return 0;
@@ -1634,7 +1638,8 @@ void ext4_inode_sync_i_blocks(ext4_sb_info_t *sb, ext4_inode_t *inode)
     inode->i_blocks_lo = (uint32_t)(sectors & 0xffffffffU);
 }
 
-uint64_t ext4_extent_map(ext4_sb_info_t *sb, ext4_inode_t *inode, uint32_t lblk) {
+static uint64_t ext4_extent_map(ext4_sb_info_t *sb, ext4_inode_t *inode,
+                                uint32_t lblk, uint32_t *blocks) {
     uint8_t *raw = (uint8_t *)inode + offsetof(ext4_inode_t, i_block);
     ext4_extent_header_t hdr;
     memcpy(&hdr, raw, sizeof(hdr));
@@ -1644,7 +1649,7 @@ uint64_t ext4_extent_map(ext4_sb_info_t *sb, ext4_inode_t *inode, uint32_t lblk)
         int n = hdr.eh_entries; if (n > 4) n = 4;
         ext4_extent_t ext[4];
         memcpy(ext, raw + sizeof(hdr), n * sizeof(ext4_extent_t));
-        return ext4_extent_leaf_search(ext, n, lblk);
+        return ext4_extent_leaf_search(ext, n, lblk, blocks);
     }
 
     ext4_extent_idx_t idx0[4];
@@ -1665,7 +1670,7 @@ uint64_t ext4_extent_map(ext4_sb_info_t *sb, ext4_inode_t *inode, uint32_t lblk)
         if (eh.eh_magic != EXT4_EXT_MAGIC) { kfree(b); return 0; }
         if (eh.eh_depth == 0) {
             ext4_extent_t *ep = (ext4_extent_t *)(b + sizeof(eh));
-            uint64_t r = ext4_extent_leaf_search(ep, eh.eh_entries, lblk);
+            uint64_t r = ext4_extent_leaf_search(ep, eh.eh_entries, lblk, blocks);
             kfree(b); return r;
         }
         ext4_extent_idx_t *ip = (ext4_extent_idx_t *)(b + sizeof(eh));
@@ -2428,9 +2433,45 @@ void ext4_indirect_truncate_at(ext4_sb_info_t *sb, uint32_t ino,
 /* ---- generic dispatch ---- */
 
 uint64_t ext4_block_map(ext4_sb_info_t *sb, ext4_inode_t *inode, uint32_t lblk) {
-    if (inode->i_flags & EXT4_EXTENTS_FL) return ext4_extent_map(sb, inode, lblk);
+    if (inode->i_flags & EXT4_EXTENTS_FL) return ext4_extent_map(sb, inode, lblk, NULL);
     return ext4_indirect_map(sb, inode, lblk);
 }
+uint64_t ext4_block_read_run(ext4_fctx_t *fc, ext4_inode_t *inode,
+                            uint32_t lblk, uint32_t limit, uint32_t *blocks)
+{
+    *blocks = 1;
+    if (inode->i_flags & EXT4_EXTENTS_FL) {
+        uint64_t phys = ext4_extent_map(fc->sb, inode, lblk, blocks);
+        if (!phys)
+            return 0;
+        /* A bounded request can cross an extent boundary without crossing a
+         * physical discontinuity. Only look up the next block at boundaries. */
+        while (*blocks < limit && *blocks <= UINT32_MAX - lblk) {
+            uint32_t next_blocks;
+            uint64_t next = ext4_extent_map(fc->sb, inode, lblk + *blocks,
+                                            &next_blocks);
+            if (next != phys + *blocks)
+                break;
+            *blocks += next_blocks;
+        }
+        *blocks = MIN(*blocks, limit);
+        return phys;
+    }
+
+    uint64_t phys = ext4_block_map_cached(fc, inode, lblk);
+    if (!phys)
+        return 0;
+    /* Legacy indirect blocks do not describe extent lengths. Keep coalescing
+     * adjacent physical blocks as the readahead path did before. */
+    while (*blocks < limit && *blocks <= UINT32_MAX - lblk) {
+        uint64_t next = ext4_block_map_cached(fc, inode, lblk + *blocks);
+        if (next != phys + *blocks)
+            break;
+        (*blocks)++;
+    }
+    return phys;
+}
+
 int ext4_block_grow(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inode,
                       uint32_t lblk, uint64_t phys) {
     if (inode->i_flags & EXT4_EXTENTS_FL)
