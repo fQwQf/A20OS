@@ -141,7 +141,7 @@ int vfs_task_in_group(task_t *t, uint32_t gid)
     return 0;
 }
 
-static int vfs_ids_in_group(task_t *t, uint32_t primary_gid, uint32_t gid)
+static int vfs_ids_in_group(const task_t *t, uint32_t primary_gid, uint32_t gid)
 {
     if (primary_gid == gid)
         return 1;
@@ -154,22 +154,15 @@ static int vfs_ids_in_group(task_t *t, uint32_t primary_gid, uint32_t gid)
     return 0;
 }
 
-int vfs_mode_has_perm_ids(uint32_t st_mode, uint32_t file_uid,
-                          uint32_t file_gid, uint32_t uid,
-                          uint32_t gid, int mask)
+static int vfs_task_mode_has_perm(const task_t *cur, uint32_t st_mode,
+                                  uint32_t file_uid, uint32_t file_gid,
+                                  uint32_t uid, uint32_t gid, int mask)
 {
-    task_t *cur = proc_current();
     if (mask == F_OK)
         return 0;
 
-    if (proc_has_cap(cur, CAP_DAC_OVERRIDE)) {
-        if ((mask & X_OK) && ((st_mode & S_IFMT) == S_IFREG) &&
-            !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
-            return -EACCES;
-        return 0;
-    }
-
-    if (!(mask & W_OK) && proc_has_cap(cur, CAP_DAC_READ_SEARCH)) {
+    if (proc_has_cap(cur, CAP_DAC_OVERRIDE) ||
+        (!(mask & W_OK) && proc_has_cap(cur, CAP_DAC_READ_SEARCH))) {
         if ((mask & X_OK) && ((st_mode & S_IFMT) == S_IFREG) &&
             !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
             return -EACCES;
@@ -182,14 +175,16 @@ int vfs_mode_has_perm_ids(uint32_t st_mode, uint32_t file_uid,
     else if (vfs_ids_in_group(cur, gid, file_gid))
         shift = 3;
 
-    uint32_t need = 0;
-    if (mask & R_OK)
-        need |= 4;
-    if (mask & W_OK)
-        need |= 2;
-    if (mask & X_OK)
-        need |= 1;
+    uint32_t need = mask & (R_OK | W_OK | X_OK);
     return (((st_mode >> shift) & need) == need) ? 0 : -EACCES;
+}
+
+int vfs_mode_has_perm_ids(uint32_t st_mode, uint32_t file_uid,
+                          uint32_t file_gid, uint32_t uid,
+                          uint32_t gid, int mask)
+{
+    return vfs_task_mode_has_perm(proc_current(), st_mode, file_uid, file_gid,
+                                  uid, gid, mask);
 }
 
 /* vfs_mode_has_perm_ids_nocap: like vfs_mode_has_perm_ids but
@@ -234,10 +229,10 @@ static int vfs_mode_has_perm(uint32_t st_mode, uint32_t uid,
                              uint32_t gid, int mask)
 {
     task_t *cur = proc_current();
-    return vfs_mode_has_perm_ids(st_mode, uid, gid,
-                                 cur ? (uint32_t)cur->cred.fsuid : 0,
-                                 cur ? (uint32_t)cur->cred.fsgid : 0,
-                                 mask);
+    return vfs_task_mode_has_perm(cur, st_mode, uid, gid,
+                                  cur ? (uint32_t)cur->cred.fsuid : 0,
+                                  cur ? (uint32_t)cur->cred.fsgid : 0,
+                                  mask);
 }
 
 int vfs_vnode_stat(vnode_t *vn, kstat_t *st)

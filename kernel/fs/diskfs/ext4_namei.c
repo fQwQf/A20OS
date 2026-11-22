@@ -152,11 +152,15 @@ static int ext4_dir_make_linear(ext4_sb_info_t *sb, ext4_inode_t *di,
 
 static ext4_negative_dirent_t *ext4_negative_slot(ext4_sb_info_t *sb,
                                                   uint32_t dir_ino,
-                                                  const char *name, size_t len)
+                                                  const char *name, size_t *len)
 {
     uint32_t hash = dir_ino;
-    for (size_t i = 0; i < len; i++)
+    size_t i = 0;
+    for (; i <= EXT4_NAME_MAX && name[i]; i++)
         hash = (hash ^ (uint8_t)name[i]) * 16777619u;
+    *len = i;
+    if (i == 0 || i > EXT4_NAME_MAX)
+        return NULL;
     hash ^= hash >> 16;
     return &sb->negative[hash % EXT4_NEGATIVE_CACHE_SLOTS];
 }
@@ -221,14 +225,14 @@ int ext4_dir_add(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino,
                          uint64_t *dsz, const char *name, uint32_t ino,
                          uint8_t ft) {
     uint32_t bs = sb->block_size;
-    size_t nl = strlen(name);
+    size_t nl;
+    ext4_negative_dirent_t *entry = ext4_negative_slot(sb, dir_ino, name, &nl);
     if (nl == 0) return -EINVAL;
     if (nl > EXT4_NAME_MAX) return -ENAMETOOLONG;
     uint16_t need = (uint16_t)((8 + nl + 3) & ~3);
     size_t reserve = ext4_dir_tail_reserve(sb);
     if (need + reserve > bs) return -ENAMETOOLONG;
     /* Invalidate under the metadata write lock before publishing the name. */
-    ext4_negative_dirent_t *entry = ext4_negative_slot(sb, dir_ino, name, nl);
     spin_lock(&sb->negative_lock);
     if (ext4_negative_matches(entry, dir_ino, name, nl))
         entry->name_len = 0;
@@ -1971,10 +1975,11 @@ int ext4_lookup(vnode_t *dir, const char *name, vnode_t **out)
 {
     ext4_vnode_priv_t *p = dir->fs_data;
     ext4_sb_info_t *sb = p->sb;
-    size_t len = strlen(name);
+    size_t len = 0;
     ext4_negative_dirent_t *entry = NULL;
-    if (p->type == VFS_FT_DIR && len > 0 && len <= EXT4_NAME_MAX) {
-        entry = ext4_negative_slot(sb, p->inode_num, name, len);
+    if (p->type == VFS_FT_DIR)
+        entry = ext4_negative_slot(sb, p->inode_num, name, &len);
+    if (entry) {
         spin_lock(&sb->negative_lock);
         bool absent = ext4_negative_matches(entry, p->inode_num, name, len);
         spin_unlock(&sb->negative_lock);
