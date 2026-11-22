@@ -1196,15 +1196,29 @@ int user_prepare_write(struct task_t *t, uint64_t va)
 static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
                                          const mm_seg_t *vma,
                                          pte_t **entry, void **address,
-                                         bool *shared_write)
+                                         bool *shared_write, pte_t **next_pte)
 {
     if (vma && !(vma->vm_flags & (write ? VM_WRITE : VM_READ)))
         return -EFAULT;
     vaddr_t base;
-    pte_t *pte = pt_lookup_leaf(mm->pgdir, va, NULL, &base, NULL);
+    int level = 0;
+    pte_t *pte;
+    if (next_pte && *next_pte) {
+        pte = *next_pte;
+        base = va & ~(vaddr_t)(PAGE_SIZE - 1);
+    } else {
+        pte = pt_lookup_leaf(mm->pgdir, va, next_pte ? &level : NULL, &base, NULL);
+    }
     if (!pte || !(*pte & PTE_V) ||
         !(write ? pte_user_writable(*pte) : pte_user_readable(*pte)))
         return 1;
+
+    /* A resident batch advances by one base page under the same mm lock.
+     * Reuse the next leaf slot, stopping at the end of its table. A huge
+     * leaf has a different base and never supplies this shortcut. */
+    if (next_pte)
+        *next_pte = level == 0 && arch_pt_vpn(va, 0) + 1 < arch_pt_level_entries(0)
+                  ? pte + 1 : NULL;
 
     *entry = pte;
     *address = (void *)(uintptr_t)(arch_pte_addr(*pte) + PAGE_OFFSET + va - base);
@@ -1283,7 +1297,7 @@ retry_access:
     bool needs_gate;
     int result = usercopy_resident_page_locked(mm, user_va, write,
                                                 mm_seg_find(mm, user_va), &pte,
-                                                kernel_address, &needs_gate);
+                                                kernel_address, &needs_gate, NULL);
     if (result) {
         spin_unlock_irqrestore(&mm->lock, task_flags);
         if (shared_write_guard)
@@ -1479,7 +1493,7 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n,
             int resident = usercopy_resident_page_locked(mm, address, write,
                                                           mm_seg_find(mm, address),
                                                           &pte, &alias,
-                                                          &shared_write);
+                                                          &shared_write, NULL);
             if (resident < 0 || (resident == 0 && !shared_write)) {
                 result = resident;
                 if (resident == 0) {
@@ -1546,6 +1560,7 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
     size_t nr_spans = 0;
     size_t mapped = 0;
     mm_seg_t *vma = NULL;
+    pte_t *next_pte = NULL;
 
     *status = 0;
     while (mapped < count) {
@@ -1558,7 +1573,7 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
         if (!vma || va >= vma->end)
             vma = mm_seg_find(mm, va);
         *status = usercopy_resident_page_locked(mm, va, true, vma, &pte, &alias,
-                                                &shared_write);
+                                                &shared_write, &next_pte);
         if (*status || shared_write)
             break;
 
