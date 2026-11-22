@@ -1029,6 +1029,40 @@ struct page_cache_user_read {
     size_t start;
 };
 
+/* Both buffers are bounded, resident RAM spans. On RV64, assemble misaligned
+ * input from aligned loads so the bulk loop uses no unaligned memory access. */
+static void page_cache_copy_resident_bytes(uint8_t *dst, const uint8_t *src,
+                                           size_t count)
+{
+#if defined(CONFIG_RISCV64) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (count >= 128 && (((uintptr_t)dst ^ (uintptr_t)src) & 7)) {
+        typedef uint64_t copy_word_t __attribute__((__may_alias__));
+        /* Include a full word in the prefix so the aligned-down load stays
+         * inside the source span even when dst was already aligned. */
+        size_t prefix = 8 + (-(uintptr_t)dst & 7);
+        memcpy(dst, src, prefix);
+        src += prefix;
+        dst += prefix;
+        count -= prefix;
+
+        size_t offset = (uintptr_t)src & 7;
+        unsigned shift = offset * 8;
+        const copy_word_t *words = (const copy_word_t *)(src - offset);
+        copy_word_t low = *words++;
+        /* The following full word must fit before the source end. */
+        while (count >= 16 - offset) {
+            copy_word_t high = *words++;
+            *(copy_word_t *)dst = (low >> shift) | (high << (64 - shift));
+            low = high;
+            src += 8;
+            dst += 8;
+            count -= 8;
+        }
+    }
+#endif
+    memcpy(dst, src, count);
+}
+
 static size_t page_cache_copy_to_resident(void *ctx, const usercopy_span_t *spans,
                                          size_t nr_spans, size_t offset)
 {
@@ -1047,8 +1081,9 @@ static size_t page_cache_copy_to_resident(void *ctx, const usercopy_span_t *span
             break;
         while (span < nr_spans && page_offset < PAGE_SIZE) {
             size_t chunk = MIN(spans[span].length - span_offset, PAGE_SIZE - page_offset);
-            memcpy((uint8_t *)spans[span].alias + span_offset,
-                   (const uint8_t *)page->data + page_offset, chunk);
+            page_cache_copy_resident_bytes((uint8_t *)spans[span].alias + span_offset,
+                                           (const uint8_t *)page->data + page_offset,
+                                           chunk);
             page_offset += chunk;
             copied += chunk;
             span_offset += chunk;
