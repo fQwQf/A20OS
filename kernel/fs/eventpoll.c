@@ -300,46 +300,28 @@ static bool epoll_has_pending(const epoll_t *ep)
     return false;
 }
 
+static bool epoll_notifications_ready(void *arg)
+{
+    epoll_t *ep = arg;
+    uint64_t flags = spin_lock_irqsave(&ep->lock);
+    bool ready = ep->probing || ep->notified_count != ep->count ||
+                 epoll_has_pending(ep);
+    spin_unlock_irqrestore(&ep->lock, flags);
+    return ready;
+}
+
 static int epoll_park_notified(epoll_t *ep, uint64_t deadline, bool timed)
 {
-    if (timed && timer_get_ticks() >= deadline)
-        return 0;
-
-    proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE,
-                                                timed ? deadline : 0);
-    if (!token.task)
-        return token.prepare_error == PROC_PARK_PREPARE_TIMEOUT_CAPACITY ?
-               -EAGAIN : -EINTR;
-
-    wait_queue_entry_t entry = {0};
-    uint64_t flags = spin_lock_irqsave(&ep->lock);
-    int result = READINESS_RETRY;
-    bool linked = false;
-    bool pending = false;
-    if (ep->probing || ep->notified_count != ep->count) {
-        result = -EOPNOTSUPP;
-    } else {
-        linked = wait_queue_link(&ep->notified_waiters, &entry, token, 0);
-        if (linked) {
-            __atomic_add_fetch(&ep->notified_sleepers, 1, __ATOMIC_RELEASE);
-            /* A producer that ran before the link has already set a bit. */
-            pending = epoll_has_pending(ep);
-        } else {
-            result = -EAGAIN;
-        }
-    }
-    spin_unlock_irqrestore(&ep->lock, flags);
-
-    if (!linked || pending) {
-        (void)proc_park_cancel(token);
-    } else if (proc_wake_reason_is_task_interrupt(proc_park_commit(token))) {
-        result = -EINTR;
-    }
-    if (linked) {
-        wait_queue_unlink(&ep->notified_waiters, &entry);
-        __atomic_sub_fetch(&ep->notified_sleepers, 1, __ATOMIC_RELEASE);
-    }
-    proc_park_finish(token);
+    readiness_extra_t notifications = {
+        .source = { &ep->notified_waiters, 0, 0 },
+        .ready = epoll_notifications_ready,
+        .arg = ep,
+    };
+    /* Advertise the waiter before checking the condition. A concurrent ctl
+     * will either be observed by the recheck or wake the linked waiter. */
+    __atomic_add_fetch(&ep->notified_sleepers, 1, __ATOMIC_RELEASE);
+    int result = readiness_wait_once(NULL, 0, &notifications, 1, 0, deadline, timed);
+    __atomic_sub_fetch(&ep->notified_sleepers, 1, __ATOMIC_RELEASE);
     return result;
 }
 
@@ -1017,13 +999,10 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             break;
         }
         if (notified == 0 && all_notified) {
-            int parked = epoll_park_notified(ep, deadline, has_timeout);
-            if (parked == READINESS_RETRY)
+            total_ready = epoll_park_notified(ep, deadline, has_timeout);
+            if (total_ready == READINESS_RETRY)
                 continue;
-            if (parked != -EOPNOTSUPP) {
-                total_ready = parked;
-                break;
-            }
+            break;
         }
         size_t need;
         if (force_max) {

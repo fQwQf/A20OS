@@ -270,16 +270,48 @@ static uint64_t readiness_min_deadline(uint64_t current, uint64_t candidate)
     return !current || candidate < current ? candidate : current;
 }
 
-int readiness_wait_once(readiness_interest_t *items, size_t count,
-                        const readiness_extra_t *extra, size_t extra_count,
-                        size_t max_ready, uint64_t deadline,
-                        bool has_deadline)
+/* A push-only source needs a queue link and a post-link predicate check.
+ * Leave the descriptor snapshots and their stack storage on the file path. */
+static int readiness_wait_extra_once(const readiness_extra_t *extra,
+                                     uint64_t deadline, bool has_deadline)
 {
-    if ((!items && count) || (!extra && extra_count))
-        return -EINVAL;
-    if (count > (size_t)MAX_FILES * 3)
-        return -EINVAL;
+    if (readiness_extra_ready(extra, 1))
+        return READINESS_RETRY;
+    if (has_deadline && timer_get_ticks() >= deadline)
+        return 0;
 
+    uint64_t park_deadline = readiness_min_deadline(
+        has_deadline ? deadline : 0, extra->source.deadline);
+    proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE,
+                                                park_deadline);
+    if (!token.task)
+        return token.prepare_error == PROC_PARK_PREPARE_TIMEOUT_CAPACITY ?
+               -EAGAIN : -EINTR;
+
+    wait_queue_t *queue = extra->source.queue;
+    wait_queue_entry_t entry = {0};
+    bool linked = queue && wait_queue_link(queue, &entry, token, extra->source.key);
+    int result = READINESS_RETRY;
+    bool ready = readiness_extra_ready(extra, 1);
+    bool expired = has_deadline && timer_get_ticks() >= deadline;
+    if (ready || expired || (queue && !linked)) {
+        (void)proc_park_cancel(token);
+        if (!ready)
+            result = expired ? 0 : -EAGAIN;
+    } else if (proc_wake_reason_is_task_interrupt(proc_park_commit(token))) {
+        result = -EINTR;
+    }
+    if (linked)
+        wait_queue_unlink(queue, &entry);
+    proc_park_finish(token);
+    return result;
+}
+
+static __attribute__((noinline)) int
+readiness_wait_files_once(readiness_interest_t *items, size_t count,
+                          const readiness_extra_t *extra, size_t extra_count,
+                          size_t max_ready, uint64_t deadline, bool has_deadline)
+{
     readiness_slot_t small_slots[READINESS_INLINE_SLOTS];
     readiness_slot_t *slots = small_slots;
     if (count > READINESS_INLINE_SLOTS)
@@ -461,4 +493,20 @@ out:
     if (slots != small_slots)
         kfree(slots);
     return ready;
+}
+
+int readiness_wait_once(readiness_interest_t *items, size_t count,
+                        const readiness_extra_t *extra, size_t extra_count,
+                        size_t max_ready, uint64_t deadline,
+                        bool has_deadline)
+{
+    if ((!items && count) || (!extra && extra_count))
+        return -EINVAL;
+    if (count > (size_t)MAX_FILES * 3)
+        return -EINVAL;
+
+    if (!count && extra_count == 1)
+        return readiness_wait_extra_once(extra, deadline, has_deadline);
+    return readiness_wait_files_once(items, count, extra, extra_count,
+                                    max_ready, deadline, has_deadline);
 }

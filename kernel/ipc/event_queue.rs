@@ -24,12 +24,6 @@ struct WatchEntry {
 }
 
 #[repr(C)]
-struct QueueView {
-    watches: *mut *mut WatchEntry,
-    watch_count: *mut u32,
-}
-
-#[repr(C)]
 struct HashNode {
     object: *mut c_void,
     entry: *mut WatchEntry,
@@ -60,7 +54,8 @@ struct RingView {
 unsafe extern "C" {
     fn a20_eventq_cancel_lock_queue(eq: *mut c_void) -> u64;
     fn a20_eventq_cancel_unlock_queue(eq: *mut c_void, flags: u64);
-    fn a20_eventq_cancel_view(eq: *mut c_void, view: *mut QueueView);
+    fn a20_eventq_cancel_watches(eq: *mut c_void) -> *mut *mut WatchEntry;
+    fn a20_eventq_watch_removed(eq: *mut c_void, watch: *const WatchEntry);
     fn a20_eventq_cancel_lock_bucket(object: *mut c_void) -> u64;
     fn a20_eventq_cancel_unlock_bucket(object: *mut c_void, flags: u64);
     fn a20_eventq_cancel_remove_reverse(object: *mut c_void, entry: *mut WatchEntry);
@@ -118,9 +113,7 @@ pub unsafe extern "C" fn a20_eventq_cancel_rust(eq: *mut c_void, target: u32) ->
     loop {
         // First discover the reverse-index bucket without holding both locks.
         let queue_guard = unsafe { QueueGuard::acquire(eq) };
-        let mut view = QueueView { watches: core::ptr::null_mut(), watch_count: core::ptr::null_mut() };
-        unsafe { a20_eventq_cancel_view(eq, &mut view) };
-        let mut entry = unsafe { *view.watches };
+        let mut entry = unsafe { *a20_eventq_cancel_watches(eq) };
         let mut object = core::ptr::null_mut();
         while !entry.is_null() {
             if unsafe { (*entry).target_handle } == target {
@@ -139,8 +132,7 @@ pub unsafe extern "C" fn a20_eventq_cancel_rust(eq: *mut c_void, target: u32) ->
         // replacement belongs to another bucket.
         let bucket_guard = unsafe { BucketGuard::acquire(object) };
         let queue_guard = unsafe { QueueGuard::acquire(eq) };
-        unsafe { a20_eventq_cancel_view(eq, &mut view) };
-        let mut link = view.watches;
+        let mut link = unsafe { a20_eventq_cancel_watches(eq) };
         let mut found = core::ptr::null_mut();
         while !link.is_null() {
             let candidate = unsafe { *link };
@@ -164,7 +156,7 @@ pub unsafe extern "C" fn a20_eventq_cancel_rust(eq: *mut c_void, target: u32) ->
             CancelSearch::Found(found) => {
                 unsafe {
                     *link = (*found).next;
-                    *view.watch_count = (*view.watch_count).wrapping_sub(1);
+                    a20_eventq_watch_removed(eq, found);
                     a20_eventq_cancel_remove_reverse(object, found);
                 }
                 drop(queue_guard);
@@ -206,12 +198,7 @@ unsafe fn destroy_object_watches(object: *mut c_void, matches: impl Fn(u16) -> b
                 }
                 let queue_guard = unsafe { QueueGuard::acquire(eq) };
                 unsafe { *link = (*node).next; }
-                let mut view = QueueView {
-                    watches: core::ptr::null_mut(),
-                    watch_count: core::ptr::null_mut(),
-                };
-                unsafe { a20_eventq_cancel_view(eq, &mut view); }
-                let mut watch_link = view.watches;
+                let mut watch_link = unsafe { a20_eventq_cancel_watches(eq) };
                 let mut queue_owned = false;
                 while !watch_link.is_null() {
                     let watch = unsafe { *watch_link };
@@ -219,7 +206,7 @@ unsafe fn destroy_object_watches(object: *mut c_void, matches: impl Fn(u16) -> b
                     if watch == entry {
                         unsafe {
                             *watch_link = (*watch).next;
-                            *view.watch_count = (*view.watch_count).wrapping_sub(1);
+                            a20_eventq_watch_removed(eq, watch);
                             queue_owned = true;
                         }
                         break;
@@ -389,8 +376,11 @@ pub unsafe extern "C" fn a20_fs_notify_rust_locked(object: *mut c_void,
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     #[repr(C)]
     struct FakeQueue {
@@ -403,6 +393,8 @@ mod tests {
         ring_count: u32,
     }
 
+    // FFI mocks share global counters and pointers to test-local fixtures.
+    static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
     static REMOVED: AtomicUsize = AtomicUsize::new(0);
     static FREED: AtomicUsize = AtomicUsize::new(0);
     static WOKEN: AtomicUsize = AtomicUsize::new(0);
@@ -421,8 +413,8 @@ mod tests {
     unsafe extern "C" fn mock_lock_queue(_: *mut c_void) -> u64 { 0 }
     #[export_name = "a20_eventq_cancel_unlock_queue"]
     unsafe extern "C" fn mock_unlock_queue(_: *mut c_void, _: u64) {}
-    #[export_name = "a20_eventq_cancel_view"]
-    unsafe extern "C" fn mock_view(eq: *mut c_void, out: *mut QueueView) {
+    #[export_name = "a20_eventq_cancel_watches"]
+    unsafe extern "C" fn mock_watches(eq: *mut c_void) -> *mut *mut WatchEntry {
         let queue = unsafe { &mut *eq.cast::<FakeQueue>() };
         if VIEWS.fetch_add(1, Ordering::SeqCst) == 1 {
             let replacement = REPLACE_OBJECT.swap(0, Ordering::SeqCst);
@@ -430,7 +422,12 @@ mod tests {
                 unsafe { (*queue.head).target_object = replacement as *mut c_void; }
             }
         }
-        unsafe { (*out).watches = &mut queue.head; (*out).watch_count = &mut queue.count; }
+        &mut queue.head
+    }
+    #[export_name = "a20_eventq_watch_removed"]
+    unsafe extern "C" fn mock_watch_removed(eq: *mut c_void, _: *const WatchEntry) {
+        let queue = unsafe { &mut *eq.cast::<FakeQueue>() };
+        queue.count -= 1;
     }
     #[export_name = "a20_eventq_cancel_lock_bucket"]
     unsafe extern "C" fn mock_lock_bucket(_: *mut c_void) -> u64 {
@@ -504,6 +501,7 @@ mod tests {
 
     #[test]
     fn cancellation_unlinks_once_and_releases_reverse_index_and_waiters() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         REMOVED.store(0, Ordering::SeqCst);
         FREED.store(0, Ordering::SeqCst);
         WOKEN.store(0, Ordering::SeqCst);
@@ -521,6 +519,7 @@ mod tests {
 
     #[test]
     fn missing_handle_does_not_mutate_or_wake() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         REMOVED.store(0, Ordering::SeqCst);
         FREED.store(0, Ordering::SeqCst);
         WOKEN.store(0, Ordering::SeqCst);
@@ -537,6 +536,7 @@ mod tests {
 
     #[test]
     fn object_destroy_removes_reverse_and_queue_links_before_freeing() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         REMOVED.store(0, Ordering::SeqCst);
         FREED.store(0, Ordering::SeqCst);
         NODE_FREED.store(0, Ordering::SeqCst);
@@ -566,6 +566,7 @@ mod tests {
 
     #[test]
     fn alias_retirement_removes_matching_types_from_one_bucket() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         FREED.store(0, Ordering::SeqCst);
         NODE_FREED.store(0, Ordering::SeqCst);
         WOKEN.store(0, Ordering::SeqCst);
@@ -603,6 +604,7 @@ mod tests {
 
     #[test]
     fn object_destroy_leaves_detached_entry_for_queue_release_owner() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         FREED.store(0, Ordering::SeqCst);
         NODE_FREED.store(0, Ordering::SeqCst);
         DESTROY_PUTS.store(0, Ordering::SeqCst);
@@ -629,6 +631,7 @@ mod tests {
 
     #[test]
     fn object_destroy_skips_finalizing_queue_and_purges_live_owner() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         FREED.store(0, Ordering::SeqCst);
         NODE_FREED.store(0, Ordering::SeqCst);
         WOKEN.store(0, Ordering::SeqCst);
@@ -665,6 +668,7 @@ mod tests {
 
     #[test]
     fn handle_reuse_with_new_bucket_retries_before_unlink() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         REMOVED.store(0, Ordering::SeqCst);
         FREED.store(0, Ordering::SeqCst);
         WOKEN.store(0, Ordering::SeqCst);
@@ -685,6 +689,7 @@ mod tests {
 
     #[test]
     fn notification_commits_event_payload_before_waking() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         WOKEN.store(0, Ordering::SeqCst);
         let mut entry = watch(23, 0x4400, core::ptr::null_mut());
         entry.target_type = 7;
@@ -710,6 +715,7 @@ mod tests {
 
     #[test]
     fn filesystem_notification_filters_full_prefix_and_copies_bounded_name() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         WOKEN.store(0, Ordering::SeqCst);
         let mut entry = watch(31, 0x5500, core::ptr::null_mut());
         entry.target_type = 4;
@@ -734,6 +740,7 @@ mod tests {
 
     #[test]
     fn full_ring_keeps_events_but_still_wakes_waiters() {
+        let _fixture = FIXTURE_LOCK.lock().unwrap();
         WOKEN.store(0, Ordering::SeqCst);
         let mut entry = watch(45, 0x6600, core::ptr::null_mut());
         entry.target_type = 7;

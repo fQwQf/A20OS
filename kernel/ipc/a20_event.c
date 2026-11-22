@@ -92,10 +92,6 @@ static bool evq_hash_remove_locked(void *object, a20_watch_entry_t *entry)
     return false;
 }
 
-typedef struct a20_eventq_cancel_view {
-    a20_watch_entry_t **watches;
-    uint32_t *watch_count;
-} a20_eventq_cancel_view_t;
 typedef struct a20_eventq_notify_ring_view {
     a20_pending_event_t *ring;
     uint32_t *cap;
@@ -108,10 +104,6 @@ _Static_assert(__builtin_offsetof(a20_watch_entry_t, target_handle) == 0,
 _Static_assert(__builtin_offsetof(a20_watch_entry_t, target_object) ==
                    ((sizeof(void *) + 3) & ~(sizeof(void *) - 1)),
                "Rust event queue watch object ABI");
-_Static_assert(__builtin_offsetof(a20_eventq_cancel_view_t, watch_count) ==
-                   sizeof(void *), "Rust event queue cancel view ABI");
-_Static_assert(sizeof(a20_eventq_cancel_view_t) == 2 * sizeof(void *),
-               "Rust event queue cancel view size");
 _Static_assert(__builtin_offsetof(a20_eventq_notify_ring_view_t, count) ==
                    4 * sizeof(void *), "Rust event queue ring view ABI");
 _Static_assert(sizeof(a20_eventq_notify_ring_view_t) == 5 * sizeof(void *),
@@ -125,11 +117,41 @@ uint64_t a20_eventq_cancel_lock_queue(a20_eventq_t *eq)
 { return spin_lock_irqsave(&eq->lock); }
 void a20_eventq_cancel_unlock_queue(a20_eventq_t *eq, uint64_t flags)
 { spin_unlock_irqrestore(&eq->lock, flags); }
-void a20_eventq_cancel_view(a20_eventq_t *eq,
-                            a20_eventq_cancel_view_t *view)
+static uint64_t evq_readiness_mask(void)
 {
-    view->watches = &eq->watches;
-    view->watch_count = &eq->watch_count;
+    return A20_EVENT_MASK(A20_EVENT_READABLE) |
+           A20_EVENT_MASK(A20_EVENT_WRITABLE) |
+           A20_EVENT_MASK(A20_EVENT_ERROR) |
+           A20_EVENT_MASK(A20_EVENT_CLOSED) |
+           A20_EVENT_MASK(A20_EVENT_ACCEPT_READY) |
+           A20_EVENT_MASK(A20_EVENT_MESSAGE_READY);
+}
+
+static uint32_t *eventq_query_count(a20_eventq_t *eq,
+                                    const a20_watch_entry_t *watch)
+{
+    if (a20_object_is_vfile_backed(watch->target_type))
+        return watch->event_mask & evq_readiness_mask() ?
+               &eq->file_watch_count : NULL;
+
+    return watch->flags & A20_WATCH_F_LEVEL ? &eq->level_watch_count : NULL;
+}
+
+static void eventq_watch_added(a20_eventq_t *eq, const a20_watch_entry_t *watch)
+{
+    uint32_t *count = eventq_query_count(eq, watch);
+    if (count)
+        (*count)++;
+}
+
+a20_watch_entry_t **a20_eventq_cancel_watches(a20_eventq_t *eq)
+{ return &eq->watches; }
+
+void a20_eventq_watch_removed(a20_eventq_t *eq, const a20_watch_entry_t *watch)
+{
+    uint32_t *count = eventq_query_count(eq, watch);
+    if (count)
+        (*count)--;
 }
 uint64_t a20_eventq_cancel_lock_bucket(void *object)
 {
@@ -214,11 +236,13 @@ static int64_t eventq_watch(a20_eventq_t *eq, a20_handle_t target_h, void *targe
     a20_watch_entry_t *old = eq->watches;
     while (old) {
         if (old->target_object == target_obj && old->target_type == target_type) {
+            a20_eventq_watch_removed(eq, old);
             old->event_mask = event_mask;
             old->user_data = user_data;
             old->target_handle = target_h;
             old->flags = watch_flags;
             memcpy(old->fs_prefix, w->fs_prefix, sizeof(old->fs_prefix));
+            eventq_watch_added(eq, old);
             spin_unlock_irqrestore(&eq->lock, eq_flags);
             spin_unlock_irqrestore(&g_evq_hash_locks[idx], hash_flags);
             kfree(node);
@@ -232,7 +256,7 @@ static int64_t eventq_watch(a20_eventq_t *eq, a20_handle_t target_h, void *targe
     evq_hash_insert_locked(target_obj, w, node);
     w->next = eq->watches;
     eq->watches = w;
-    eq->watch_count++;
+    eventq_watch_added(eq, w);
     spin_unlock_irqrestore(&eq->lock, eq_flags);
     spin_unlock_irqrestore(&g_evq_hash_locks[idx], hash_flags);
     wait_queue_wake_all(&eq->waiters, 0, PROC_WAKE_EVENT);
@@ -300,20 +324,9 @@ static uint64_t evq_ns_to_deadline(uint64_t timeout_ns)
 
 typedef struct evq_readiness_watch {
     a20_handle_t handle;
-    uint16_t type;
     uint64_t event_mask;
     uint64_t user_data;
 } evq_readiness_watch_t;
-
-static uint64_t evq_readiness_mask(void)
-{
-    return A20_EVENT_MASK(A20_EVENT_READABLE) |
-           A20_EVENT_MASK(A20_EVENT_WRITABLE) |
-           A20_EVENT_MASK(A20_EVENT_ERROR) |
-           A20_EVENT_MASK(A20_EVENT_CLOSED) |
-           A20_EVENT_MASK(A20_EVENT_ACCEPT_READY) |
-           A20_EVENT_MASK(A20_EVENT_MESSAGE_READY);
-}
 
 static short evq_mask_to_poll(uint64_t mask)
 {
@@ -402,73 +415,84 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
          * invest in the park path: no transition required.  Lifetime is
          * safe under eq->lock because a20_eventq_on_object_destroy purges
          * watches before the target object is freed. */
+        uint32_t watch_cap = eq->file_watch_count;
         a20_pending_event_t lvl;
-        int have_lvl = 0;
-        for (a20_watch_entry_t *lw = eq->watches; lw && !have_lvl;
-             lw = lw->next) {
-            if (!(lw->flags & A20_WATCH_F_LEVEL)) continue;
-            if (a20_object_is_vfile_backed(lw->target_type)) continue;
-            uint64_t bits = a20_eventq_level_bits(lw->target_object,
-                                                  lw->target_type) &
-                            lw->event_mask;
-            if (!bits) continue;
-            memset(&lvl, 0, sizeof(lvl));
-            lvl.source = lw->target_handle;
-            lvl.type = evq_first_event(bits);
-            lvl.events = bits;
-            lvl.user_data = lw->user_data;
-            have_lvl = 1;
+        bool have_lvl = false;
+        for (a20_watch_entry_t *watch = eq->level_watch_count ? eq->watches : NULL;
+             watch; watch = watch->next) {
+            if (!(watch->flags & A20_WATCH_F_LEVEL) ||
+                a20_object_is_vfile_backed(watch->target_type))
+                continue;
+            uint64_t bits = a20_eventq_level_bits(watch->target_object,
+                                                  watch->target_type) &
+                            watch->event_mask;
+            if (!bits)
+                continue;
+            lvl = (a20_pending_event_t){
+                .source = watch->target_handle,
+                .type = evq_first_event(bits),
+                .events = bits,
+                .user_data = watch->user_data,
+            };
+            have_lvl = true;
+            break;
         }
+        /* Channel, timer, and task watches receive events directly in the
+         * ring. Keep a generation sampled under the queue lock so a watch
+         * added after this scan is included on the next iteration. */
+        evq_wait_probe_t probe = {
+            .eq = eq,
+            .generation = have_lvl ? 0 : wait_queue_generation(&eq->waiters),
+        };
         spin_unlock_irqrestore(&eq->lock, flags);
         if (have_lvl) {
             out[0] = lvl;
             result = 1;
             break;
         }
-        uint32_t watch_cap = eq->watch_count;
-
-        readiness_interest_t *interests = watch_cap ?
-            kcalloc(watch_cap, sizeof(*interests)) : NULL;
-        evq_readiness_watch_t *watches = watch_cap ?
-            kcalloc(watch_cap, sizeof(*watches)) : NULL;
-        if (watch_cap && (!interests || !watches)) {
-            kfree(interests);
-            kfree(watches);
-            result = -A20_ERR_NO_MEMORY;
-            break;
-        }
 
         size_t count = 0;
-        evq_wait_probe_t probe = { .eq = eq };
-        flags = spin_lock_irqsave(&eq->lock);
-        if (eq->ring_count) {
+        readiness_interest_t *interests = NULL;
+        evq_readiness_watch_t *watches = NULL;
+        if (watch_cap) {
+            interests = kcalloc(watch_cap, sizeof(*interests));
+            watches = kcalloc(watch_cap, sizeof(*watches));
+            if (!interests || !watches) {
+                kfree(interests);
+                kfree(watches);
+                result = -A20_ERR_NO_MEMORY;
+                break;
+            }
+
+            flags = spin_lock_irqsave(&eq->lock);
+            bool retry = eq->ring_count || eq->file_watch_count > watch_cap;
+            if (!retry) {
+                for (a20_watch_entry_t *watch = eq->watches;
+                     watch && count < eq->file_watch_count; watch = watch->next) {
+                    uint64_t mask = watch->event_mask & evq_readiness_mask();
+                    if (!mask || !a20_object_is_vfile_backed(watch->target_type))
+                        continue;
+                    interests[count] = (readiness_interest_t){
+                        .fd = -1,
+                        .vfile = (struct vfile *)watch->target_object,
+                        .events = evq_mask_to_poll(mask),
+                        .flags = READINESS_F_GLOBAL_FD,
+                    };
+                    watches[count] = (evq_readiness_watch_t){
+                        .handle = watch->target_handle,
+                        .event_mask = watch->event_mask,
+                        .user_data = watch->user_data,
+                    };
+                    count++;
+                }
+            }
             spin_unlock_irqrestore(&eq->lock, flags);
-            kfree(interests);
-            kfree(watches);
-            continue;
-        }
-        for (a20_watch_entry_t *watch = eq->watches;
-             watch && count < watch_cap; watch = watch->next) {
-            uint64_t mask = watch->event_mask & evq_readiness_mask();
-            if (!mask || !a20_object_is_vfile_backed(watch->target_type))
+            if (retry) {
+                kfree(interests);
+                kfree(watches);
                 continue;
-            interests[count] = (readiness_interest_t){
-                .fd = -1,
-                .vfile = (struct vfile *)watch->target_object,
-                .events = evq_mask_to_poll(mask),
-                .flags = READINESS_F_GLOBAL_FD,
-                .cookie = count,
-            };
-            watches[count] = (evq_readiness_watch_t){
-                .handle = watch->target_handle,
-                .type = watch->target_type,
-                .event_mask = watch->event_mask,
-                .user_data = watch->user_data,
-            };
-            count++;
+            }
         }
-        probe.generation = wait_queue_generation(&eq->waiters);
-        spin_unlock_irqrestore(&eq->lock, flags);
 
         readiness_extra_t queue_event = {
             .source = { &eq->waiters, 0, 0 },
@@ -547,7 +571,8 @@ void a20_eventq_release(a20_eventq_t *eq)
     uint64_t eq_flags = spin_lock_irqsave(&eq->lock);
     a20_watch_entry_t *w = eq->watches;
     eq->watches = NULL;
-    eq->watch_count = 0;
+    eq->file_watch_count = 0;
+    eq->level_watch_count = 0;
     spin_unlock_irqrestore(&eq->lock, eq_flags);
     while (w) {
         a20_watch_entry_t *next = w->next;
