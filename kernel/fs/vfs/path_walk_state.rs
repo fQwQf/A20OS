@@ -355,17 +355,13 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
             return cur;
         }
 
-        let mut cur_abs_path = [0u8; SCRATCH];
-        load(&mut cur_abs_path, (ops.mnt_path)(mnt));
-        let mut cur_abs_len = trim_trailing_slashes(&mut cur_abs_path);
-        if cur_abs_len == 0 {
-            cur_abs_len = set(&mut cur_abs_path, b"/");
-        }
-
         // The suffix points into the writable canonical C string. Advance
         // only up to its terminator; storage beyond it need not be initialized.
         let mut component = (ops.strip_mount_prefix)(out, mnt).cast_mut();
 
+        // The resolved parent of an ordinary component is already the prefix
+        // of out. Only the defensive ".." walk can diverge from that prefix.
+        let mut rewritten_parent = None;
         let mut depth = 0i32;
         let mut symlink_depth = 0i32;
         while *component == b'/' {
@@ -385,15 +381,22 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
             } else if comp_len == 1 && *component == b'.' {
                 // ".": skipped
             } else if comp_len == 2 && *component == b'.' && *component.add(1) == b'.' {
+                let (cur_abs_path, cur_abs_len) = rewritten_parent.get_or_insert_with(|| {
+                    let prefix = core::slice::from_raw_parts(out, component.offset_from(out) as usize);
+                    let mut parent = [0u8; SCRATCH];
+                    set(&mut parent, prefix);
+                    let len = trim_trailing_slashes(&mut parent);
+                    (parent, len)
+                });
                 let parent = (ops.vn_parent)(cur);
                 if depth > 0 && !parent.is_null() && parent != cur {
                     (ops.vnode_get)(parent);
                     (ops.vnode_put)(cur);
                     cur = parent;
                     depth -= 1;
-                    if let Some(s) = cur_abs_path[..cur_abs_len].iter().rposition(|&b| b == b'/') {
-                        cur_abs_len = core::cmp::max(s, 1);
-                        cur_abs_path[cur_abs_len] = 0;
+                    if let Some(s) = cur_abs_path[..*cur_abs_len].iter().rposition(|&b| b == b'/') {
+                        *cur_abs_len = core::cmp::max(s, 1);
+                        cur_abs_path[*cur_abs_len] = 0;
                     }
                 } else if w.is_mount_root(cur) {
                     let cur_mnt = (ops.vn_mnt)(cur);
@@ -447,7 +450,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                             return core::ptr::null_mut();
                         }
                         depth = count_path_components(&parent_rel);
-                        cur_abs_len = set(&mut cur_abs_path, &new_path[..c_len(&new_path)]);
+                        *cur_abs_len = set(cur_abs_path, &new_path[..c_len(&new_path)]);
                     }
                 }
             } else {
@@ -578,11 +581,12 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                             set(&mut new_path, &t[..used]);
                         }
                     } else {
-                        join_into(
-                            &mut new_path,
-                            &cur_abs_path[..cur_abs_len],
-                            &rest[..rest_len],
-                        );
+                        let base = if let Some((parent_path, len)) = &rewritten_parent {
+                            &parent_path[..*len]
+                        } else {
+                            core::slice::from_raw_parts(out, component.offset_from(out) as usize)
+                        };
+                        join_into(&mut new_path, base, &rest[..rest_len]);
                     }
 
                     let floor: &[u8] = if (resolve & RESOLVE_IN_ROOT) != 0 {
@@ -618,11 +622,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     cur = (ops.mnt_root)(new_mnt);
                     (ops.vnode_get)(cur);
                     depth = 0;
-                    load(&mut cur_abs_path, (ops.mnt_path)(new_mnt));
-                    cur_abs_len = trim_trailing_slashes(&mut cur_abs_path);
-                    if cur_abs_len == 0 {
-                        cur_abs_len = set(&mut cur_abs_path, b"/");
-                    }
+                    rewritten_parent = None;
                     store_path(out, outsz, new_path.as_ptr(), c_len(&new_path));
                     component = (ops.strip_mount_prefix)(out, new_mnt).cast_mut();
                     (ops.vnode_put)(old);
@@ -635,8 +635,10 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
                 if next_type == VFS_FT_DIR {
                     depth += 1;
-                    let name = core::slice::from_raw_parts(component, comp_len);
-                    cur_abs_len = append_component(&mut cur_abs_path, cur_abs_len, name);
+                    if let Some((parent_path, len)) = &mut rewritten_parent {
+                        let name = core::slice::from_raw_parts(component, comp_len);
+                        *len = append_component(parent_path, *len, name);
+                    }
                 }
                 (ops.vnode_put)(parent);
             }
@@ -675,11 +677,13 @@ mod tests {
     static ABS: N = N { ino: 6, ty: VFS_FT_SYMLINK, parent: 0, mnt: 0, link: Some("/a/b"), magic: false };
     static LOOP: N = N { ino: 7, ty: VFS_FT_SYMLINK, parent: 0, mnt: 0, link: Some("loop"), magic: false };
     static MAGIC: N = N { ino: 8, ty: VFS_FT_SYMLINK, parent: 0, mnt: 0, link: Some("a/f"), magic: true };
+    static PEER: N = N { ino: 9, ty: VFS_FT_SYMLINK, parent: 1, mnt: 0, link: Some("f"), magic: false };
     static SUB: N = N { ino: 1, ty: VFS_FT_DIR, parent: -1, mnt: 1, link: None, magic: false };
 
-    static ALL: [(&N, &str); 8] = [
+    static ALL: [(&N, &str); 9] = [
         (&ROOT, ""), (&A, "a"), (&B, "b"), (&F, "f"),
         (&REL, "rel"), (&ABS, "abs"), (&LOOP, "loop"), (&MAGIC, "magic"),
+        (&PEER, "peer"),
     ];
 
     fn all() -> &'static [(&'static N, &'static str)] {
@@ -922,6 +926,7 @@ mod tests {
         assert_eq!(walk("/sub/..", 0), (1, 0, "/".into()));
         assert_eq!(walk("/sub/../a", 0), (2, 0, "/a".into()));
         assert_eq!(walk("/sub/nope", 0), (-1, ENOENT, "/sub/nope".into()));
+        assert_eq!(walk("/sub/a/peer", 0), (4, 0, "/sub/a/f".into()));
     }
 
     #[test]

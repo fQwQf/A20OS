@@ -16,6 +16,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::c_int;
+use core::sync::atomic::{AtomicI32, Ordering};
 
 /// `MAX_NAME_LEN` for every profile that builds `vfs/dcache.c` (the small
 /// profile that uses 32 excludes the dcache).
@@ -108,7 +109,7 @@ pub unsafe extern "C" fn a20_dcache_init(
             e.accessed = 0;
         }
         for i in 0..hash_size {
-            *hash.add(i) = -1;
+            AtomicI32::from_ptr(hash.add(i)).store(-1, Ordering::Relaxed);
         }
         *free_list = if n > 0 { 0 } else { -1 };
         *free_count = n as c_int;
@@ -126,14 +127,15 @@ pub unsafe extern "C" fn a20_dcache_link_hash(
 ) {
     // SAFETY: caller holds the bucket lock for h.
     unsafe {
-        let head = *hash.add(h as usize);
+        let bucket = AtomicI32::from_ptr(hash.add(h as usize));
+        let head = bucket.load(Ordering::Relaxed);
         let e = ent(entries, slot);
         e.hash_next = head;
         e.hash_prev = -1;
         if head >= 0 {
             ent(entries, head).hash_prev = slot;
         }
-        *hash.add(h as usize) = slot;
+        bucket.store(slot, Ordering::Relaxed);
     }
 }
 
@@ -153,7 +155,7 @@ pub unsafe extern "C" fn a20_dcache_unlink_hash(
         if prev >= 0 {
             ent(entries, prev).hash_next = next;
         } else {
-            *hash.add(h as usize) = next;
+            AtomicI32::from_ptr(hash.add(h as usize)).store(next, Ordering::Relaxed);
         }
         if next >= 0 {
             ent(entries, next).hash_prev = prev;
@@ -288,7 +290,7 @@ pub unsafe extern "C" fn a20_dcache_match(
     }
     // SAFETY: caller holds the bucket lock for h; the chain is well formed.
     unsafe {
-        let mut i = *hash.add(h as usize);
+        let mut i = AtomicI32::from_ptr(hash.add(h as usize)).load(Ordering::Relaxed);
         while i >= 0 {
             let e = ent(entries, i);
             if e.used != 0 && e.mnt == mnt && e.parent_ino == ino && name_eq(&e.name, name) {
@@ -348,7 +350,8 @@ pub unsafe extern "C" fn a20_dcache_drop_chain(
     // retire_cap entries.
     unsafe {
         let mut pushed = 0u32;
-        let mut i = *hash.add(h as usize);
+        let bucket = AtomicI32::from_ptr(hash.add(h as usize));
+        let mut i = bucket.load(Ordering::Relaxed);
         while i >= 0 {
             let e = ent(entries, i);
             let next = e.hash_next;
@@ -366,7 +369,7 @@ pub unsafe extern "C" fn a20_dcache_drop_chain(
             }
             i = next;
         }
-        *hash.add(h as usize) = -1;
+        bucket.store(-1, Ordering::Relaxed);
         pushed
     }
 }
