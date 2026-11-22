@@ -210,7 +210,8 @@ int a20_bsd_executor_start(void)
     return a20_bsd_executor_ready() ? 0 : executor_start_result;
 }
 
-int a20_bsd_executor_call_send(a20_bsd_executor_job_t run, void *argument)
+int a20_bsd_executor_call_send(a20_bsd_executor_job_t run, void *argument,
+                               a20_bsd_executor_progress_t inline_progress)
 {
     if (!run) return -EINVAL;
     if (a20_bsd_executor_is_current()) return run(argument);
@@ -222,8 +223,10 @@ int a20_bsd_executor_call_send(a20_bsd_executor_job_t run, void *argument)
         spin_unlock_irqrestore(&executor_lock, flags);
         if (empty && bind_domain() == 0) {
             int result = run(argument);
+            if (result > 0 && inline_progress)
+                inline_progress(argument);
             /* Publish device transmissions while the caller owns the shared
-             * NIC state. Leave receive and timer work to the worker. */
+             * NIC state. The worker retains timer and device input progress. */
             if (flush_callback) flush_callback(progress_argument);
             unbind_domain();
             a20_bsd_executor_notify();

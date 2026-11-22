@@ -584,8 +584,6 @@ static int work_pending(void)
     return 0;
 }
 
-static void poll_waiter(void) { a20_bsd_executor_notify(); }
-
 static int interface_snapshot(void *outp, int maximum)
 {
     nl_link_out_t *out = outp;
@@ -1373,7 +1371,8 @@ static const net_backend_event_ops_t bsd_event_ops = {
     .protocol_progress = protocol_progress,
     .timer_tick = timer_tick,
     .work_pending = work_pending,
-    .poll_waiter = poll_waiter,
+    /* RX interrupts and the clock service the NICs. A dequeue only needs to
+     * notify the executor when it reopens a full frontend queue. */
 };
 
 typedef struct {

@@ -669,9 +669,6 @@ pub unsafe extern "C" fn a20_net_unix_socket_sendto(s: *mut c_void, buf: *const 
     if !(*dv.ch_ep).is_null() && !(!files.is_null() && nfiles > 0) {
         a20_net_unix_unlock2(&mut pair);
         let cr = ch_send(s, dst, buf, len);
-        if cr >= 0 {
-            a20_net_unix_read_wake_all(dst);
-        }
         a20_net_unix_free(dst);
         return cr;
     }
@@ -1797,8 +1794,8 @@ mod tests {
             assert_eq!(T_ENQ_CALLS, 0);
             assert_eq!(T_REF_CALLS, 1);
             assert_eq!(T_FREE_CALLS, 1);
-            /* One wake per delivered chunk from the send, one from sendto. */
-            assert_eq!(T_WAKE_ALL, 2);
+            /* The delivered chunk already wakes the reader. */
+            assert_eq!(T_WAKE_ALL, 1);
         }
     }
 
