@@ -22,6 +22,9 @@ typedef struct {
     uint64_t data;
 } EPOLL_EVENT_PACKED wire_epoll_event_t;
 
+_Static_assert(sizeof(wire_epoll_event_t) <= sizeof(struct eventpoll_event),
+               "epoll output must fit in the kernel event array");
+
 int64_t sys_epoll_create1(int flags)
 {
     return eventpoll_create(flags);
@@ -67,13 +70,20 @@ static int64_t epoll_wait_common(int epfd, void *events, int maxevents,
     if (n <= 0)
         return n;
 
+    /* Pack forward in the scratch array. The wire stride cannot overwrite
+     * any later kernel event. Clear padding before copying into user space. */
     for (int i = 0; i < n; i++) {
-        wire_epoll_event_t ev = { .events = out[i].events,
-                                  .data = out[i].data };
-        if (copy_to_user((char *)events + (size_t)i * sizeof(ev),
-                         &ev, sizeof(ev)) < 0)
-            return -EFAULT;
+        uint32_t occurred = out[i].events;
+        uint64_t data = out[i].data;
+        char *wire = (char *)out + (size_t)i * sizeof(wire_epoll_event_t);
+        __builtin_memset(wire, 0, sizeof(wire_epoll_event_t));
+        __builtin_memcpy(wire + offsetof(wire_epoll_event_t, events),
+                         &occurred, sizeof(occurred));
+        __builtin_memcpy(wire + offsetof(wire_epoll_event_t, data),
+                         &data, sizeof(data));
     }
+    if (copy_to_user(events, out, (size_t)n * sizeof(wire_epoll_event_t)) < 0)
+        return -EFAULT;
     return n;
 }
 

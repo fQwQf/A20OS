@@ -153,6 +153,8 @@ static vfile_ops_t g_eventfd_ops = {
     .write = eventfd_write,
     .poll = eventfd_poll,
     .poll_sources = eventfd_poll_sources,
+    .poll_sources_fixed = true,
+    .poll_notify_sources = eventfd_poll_sources,
     .close = anonfd_free_priv_close,
 };
 

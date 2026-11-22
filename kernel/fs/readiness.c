@@ -123,8 +123,8 @@ static bool readiness_sources_changed(const readiness_slot_t *slots,
     return false;
 }
 
-static short readiness_filter(short raw, uint64_t generation,
-                              readiness_state_t *state)
+short readiness_state_filter(short raw, uint64_t generation,
+                             readiness_state_t *state)
 {
     if (!state)
         return raw;
@@ -153,7 +153,7 @@ static short readiness_interest_filter(readiness_interest_t *item,
 {
     if (item->filter)
         return item->filter(raw, generation, item->filter_arg);
-    return apply_default ? readiness_filter(raw, generation, item->state) :
+    return apply_default ? readiness_state_filter(raw, generation, item->state) :
                            raw;
 }
 
@@ -162,6 +162,27 @@ static bool readiness_uses_generation(const readiness_interest_t *item)
     if (item->state)
         return (item->state->mode & READINESS_MODE_EDGE) != 0;
     return item->filter != NULL;
+}
+
+static short readiness_raw(vfile_t *file, short events)
+{
+    int result = vfs_poll_file(file, events);
+    short raw = result < 0 ? POLLNVAL : (short)result;
+    return raw & (short)(events | POLLERR | POLLHUP | POLLNVAL);
+}
+
+int readiness_sample_pinned(vfile_t *file, short events, bool edge,
+                            short *ready, uint64_t *generation)
+{
+    readiness_interest_t item = { .events = events };
+    readiness_slot_t slot = { .file = file };
+    if (edge && !readiness_collect_sources(&slot, &item))
+        return READINESS_RETRY;
+    *ready = readiness_raw(file, events);
+    *generation = edge ? readiness_slot_generation(&slot) : 0;
+    if (edge && readiness_sources_changed(&slot, 1))
+        return READINESS_RETRY;
+    return 0;
 }
 
 static int readiness_scan(readiness_interest_t *items,
@@ -193,9 +214,7 @@ static int readiness_scan(readiness_interest_t *items,
             continue;
         }
 
-        int result = vfs_poll_file(slot->file, item->events);
-        short raw = result < 0 ? POLLNVAL : (short)result;
-        raw &= (short)(item->events | POLLERR | POLLHUP | POLLNVAL);
+        short raw = readiness_raw(slot->file, item->events);
         item->revents = readiness_interest_filter(
             item, raw, track_generation ? readiness_slot_generation(slot) : 0, true);
         if (item->revents)
@@ -211,6 +230,37 @@ static bool readiness_extra_ready(const readiness_extra_t *extra,
         if (extra[i].ready && extra[i].ready(extra[i].arg))
             return true;
     return false;
+}
+
+int readiness_try_pinned(readiness_interest_t *items, size_t count,
+                         const readiness_extra_t *extra, size_t extra_count,
+                         size_t max_ready)
+{
+    /* Check the whole set before updating readiness state. Edge watches
+     * need a generation sample even when the caller will never sleep. */
+    for (size_t i = 0; i < count; i++) {
+        if (!(items[i].flags & READINESS_F_GLOBAL_FD) ||
+            readiness_uses_generation(&items[i]))
+            return -EOPNOTSUPP;
+    }
+
+    size_t ready = 0;
+    for (size_t i = 0; i < count; i++) {
+        readiness_interest_t *item = &items[i];
+        item->revents = 0;
+        if (max_ready && ready >= max_ready)
+            continue;
+        vfile_t *file = item->vfile;
+        if (!file || (item->expected_identity &&
+                      item->expected_identity != file->identity)) {
+            item->revents = readiness_interest_filter(item, POLLNVAL, 0, false);
+        } else {
+            short raw = readiness_raw(file, item->events);
+            item->revents = readiness_interest_filter(item, raw, 0, true);
+        }
+        ready += item->revents != 0;
+    }
+    return readiness_extra_ready(extra, extra_count) ? READINESS_RETRY : (int)ready;
 }
 
 static uint64_t readiness_min_deadline(uint64_t current, uint64_t candidate)
@@ -259,10 +309,8 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
         if (item->fd < 0 && !(item->flags & READINESS_F_GLOBAL_FD))
             continue;
         if (item->flags & READINESS_F_GLOBAL_FD) {
-            /* Native watches hand us the vfile pointer directly. */
+            /* The adapter holds this file through the entire wait. */
             slot->file = item->vfile;
-            if (slot->file)
-                vfile_get(slot->file);
         } else {
             has_local = true;
             slot->file = fdtable_get_current_file_ref(item->fd);
@@ -406,7 +454,7 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
     }
 out:
     for (size_t i = 0; i < count; i++)
-        if (slots[i].file)
+        if (slots[i].file && !(items[i].flags & READINESS_F_GLOBAL_FD))
             vfs_put_file(slots[i].file);
     if (links != small_links)
         kfree(links);

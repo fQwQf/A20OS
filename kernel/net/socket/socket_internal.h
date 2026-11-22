@@ -900,7 +900,7 @@ net_wait_queue_collect_all_locked(wait_queue_t *q,
                                   proc_wake_q_t *wake_q)
 {
     bool complete = false;
-    (void)wait_queue_collect_all(q, 0, reason, wake_q, &complete);
+    (void)wait_queue_collect_all_notified(q, 0, reason, wake_q, &complete);
     return !complete;
 }
 
