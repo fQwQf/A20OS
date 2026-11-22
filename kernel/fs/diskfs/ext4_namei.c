@@ -908,9 +908,17 @@ int ext4_inode_remove(ext4_sb_info_t *sb, mount_t *mnt,
     vnode_t *live = ext4_vnode_cache_remove(sb, ino);
     if (live) {
         ext4_vnode_priv_t *vp = (ext4_vnode_priv_t *)live->fs_data;
-        printf("[EXT4] unlink orphan ino=%u refs=%d vfile_opens=%u\n", ino,
-               vnode_ref_read(live), vp ?
-               __atomic_load_n(&vp->open_count, __ATOMIC_ACQUIRE) : 0);
+        unsigned int opens = vp ?
+            __atomic_load_n(&vp->open_count, __ATOMIC_ACQUIRE) : 0;
+        /* Only a live file description makes orphan retention visible to
+         * callers. A vnode held by the cache is routine; keep its record at
+         * debug level instead of printing every removal under this lock. */
+        if (opens)
+            printf("[EXT4] unlink orphan ino=%u refs=%d vfile_opens=%u\n",
+                   ino, vnode_ref_read(live), opens);
+        else
+            kdebug("[EXT4] unlink orphan ino=%u refs=%d vfile_opens=0\n",
+                   ino, vnode_ref_read(live));
         if (vp) ext4_orphan_register_vnode(sb, vp);
         /* The final link is gone, but open descriptors must retain dirty data
          * until their last close.  With no open descriptor, discard unpinned
