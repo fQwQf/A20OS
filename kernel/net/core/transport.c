@@ -82,10 +82,16 @@ void net_inet_accept_child_ready(net_socket_t *s) {
         ops->accept_ready(s);
 }
 
-void net_tcp_recved(net_socket_t *s, size_t n) {
+void net_inet_rx_consumed(net_socket_t *s, size_t stream_bytes,
+                          bool queue_reopened) {
     const net_socket_ops_t *ops = sock_ops();
-    if (ops && ops->recved)
-        ops->recved(s, n);
+    if (!ops)
+        return;
+    if (stream_bytes && ops->recved)
+        ops->recved(s, stream_bytes);
+    if (queue_reopened && ops->rx_space &&
+        (s->domain == AF_INET || s->domain == AF_INET6))
+        ops->rx_space();
 }
 
 void net_inet_options_apply(net_socket_t *s, unsigned mask) {

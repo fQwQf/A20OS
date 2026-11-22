@@ -62,7 +62,6 @@ typedef struct {
 } epoll_wait_item_t;
 
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
-int a20_eventpoll_find_rust(void *items, int fd, uint64_t identity);
 int a20_eventpoll_find_free_rust(void *items);
 int a20_eventpoll_add_rust(void *items, int *count, int fd,
                            uint64_t identity, uint32_t events, uint64_t data);
@@ -217,31 +216,24 @@ static int vfile_is_epoll(vfile_t *vf)
  * vfile so the caller can safely use ep for an extended period.
  * Caller must call epoll_put_ref() when done.
  */
-static epoll_t *epoll_get_ref(int epfd, vfile_t **out_vf)
+static int epoll_get_ref(int epfd, epoll_t **out_ep, vfile_t **out_vf)
 {
     vfile_t *vf = fdtable_get_current_file_ref(epfd);
-    if (!vf) return NULL;
+    if (!vf)
+        return -EBADF;
     if (!vfile_is_epoll(vf)) {
         vfs_put_file(vf);
-        return NULL;
+        return -EINVAL;
     }
+    *out_ep = vf->priv;
     *out_vf = vf;
-    return (epoll_t *)vf->priv;
+    return 0;
 }
 
 static void epoll_put_ref(vfile_t *vf)
 {
     if (vf)
         vfs_put_file(vf);
-}
-
-static int check_epfd(int epfd)
-{
-    vfile_t *vf = fdtable_get_current_file_ref(epfd);
-    if (!vf) return -EBADF;
-    int is_ep = vfile_is_epoll(vf);
-    vfs_put_file(vf);
-    return is_ep ? 0 : -EINVAL;
 }
 
 static int epoll_check_cycle(uint64_t root_identity, vfile_t *target_vf,
@@ -277,15 +269,16 @@ static int epoll_check_cycle(uint64_t root_identity, vfile_t *target_vf,
 
 static int epoll_find(epoll_t *ep, int fd, uint64_t identity)
 {
-#ifdef CONFIG_EVENTPOLL_STATE_RUST
-    return a20_eventpoll_find_rust(ep->items, fd, identity);
-#else
-    for (int i = 0; i < EPOLL_MAX_FDS; i++)
-        if (ep->items[i].registered && ep->items[i].fd == fd &&
-            ep->items[i].identity == identity)
+    int remaining = ep->count;
+    for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+        const epoll_item_t *item = &ep->items[i];
+        if (!item->registered)
+            continue;
+        if (item->fd == fd && item->identity == identity)
             return i;
+        remaining--;
+    }
     return -1;
-#endif
 }
 
 static int epoll_find_free(epoll_t *ep)
@@ -501,12 +494,11 @@ int eventpoll_create(int flags)
 
 int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
 {
-    int err = check_epfd(epfd);
-    if (err < 0) return err;
-
-    vfile_t *ep_vf = NULL;
-    epoll_t *ep = epoll_get_ref(epfd, &ep_vf);
-    if (!ep) return -EBADF;
+    vfile_t *ep_vf;
+    epoll_t *ep;
+    int err = epoll_get_ref(epfd, &ep, &ep_vf);
+    if (err < 0)
+        return err;
     bool graph_lock_held = false;
 #define EPOLL_CTL_RETURN(v) do { \
     if (graph_lock_held) spin_unlock(&g_epoll_graph_lock); \
@@ -666,9 +658,10 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                    int maxevents, int timeout_ms,
                    const void *sigmask, size_t sigsetsize)
 {
-    vfile_t *ep_vf = NULL;
-    epoll_t *ep = epoll_get_ref(epfd, &ep_vf);
-    if (!ep) return -EBADF;
+    vfile_t *ep_vf;
+    epoll_t *ep;
+    if (epoll_get_ref(epfd, &ep, &ep_vf) < 0)
+        return -EBADF;
     if (!out_events || maxevents <= 0 || maxevents > EPOLL_MAX_FDS) {
         epoll_put_ref(ep_vf);
         return -EINVAL;

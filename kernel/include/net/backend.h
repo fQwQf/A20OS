@@ -134,6 +134,8 @@ typedef struct net_socket_ops {
     /* The frontend consumed `len` bytes; only receive-window driven stacks
      * need this.  Optional. */
     void (*recved)(struct net_socket *s, size_t len);
+    /* A full frontend receive queue has released a message slot. Optional. */
+    void (*rx_space)(void);
     /* Close/drop the protocol control block without destroying the socket. */
     void (*close_pcb)(struct net_socket *s);
     void (*drop_pcb)(struct net_socket *s);

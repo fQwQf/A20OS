@@ -16,8 +16,10 @@ int a20_bsd_executor_is_current(void);
 /* A process-context job may sleep until the worker completes it. Calls made
  * within the domain execute directly. IRQ and timer paths only use notify. */
 int a20_bsd_executor_call(a20_bsd_executor_job_t job, void *argument);
-/* TCP send may execute on the caller when the domain and queue are idle. */
-int a20_bsd_executor_call_send(a20_bsd_executor_job_t job, void *argument);
+/* TCP send may execute on the caller when the domain and queue are idle.
+ * A successful inline send can run bounded protocol progress before unbind. */
+int a20_bsd_executor_call_send(a20_bsd_executor_job_t job, void *argument,
+                               a20_bsd_executor_progress_t inline_progress);
 void a20_bsd_executor_notify(void);
 
 /* Runs in the owning worker after a bounded group of jobs and whenever
