@@ -19,6 +19,7 @@
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 
 #if defined(SYS_pselect6_time64) && !defined(SYS_pselect6)
 #define A20_SYS_pselect6 SYS_pselect6_time64
@@ -520,6 +521,108 @@ static int test_epoll_oneshot(void)
     return 0;
 }
 
+/* One ready registration is consumed once, even across waiters sharing
+ * the instance. Also cover an interest set with a legacy nested watch. */
+static int test_epoll_oneshot_shared_wait(void)
+{
+    for (int mixed = 0; mixed < 2; mixed++) {
+        int ep = epoll_create1(0);
+        int nested = mixed ? epoll_create1(0) : -1;
+        int data[2], barrier[2];
+        if (ep < 0 || (mixed && nested < 0) || pipe(data) < 0 || pipe(barrier) < 0)
+            return fail("shared oneshot setup", errno);
+        struct epoll_event ev = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = 3};
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, data[0], &ev) < 0)
+            return fail("shared oneshot add", errno);
+        ev = (struct epoll_event){.events = EPOLLIN, .data.u64 = 4};
+        if (mixed && epoll_ctl(ep, EPOLL_CTL_ADD, nested, &ev) < 0)
+            return fail("shared oneshot nested watch", errno);
+
+        pid_t waiters[2];
+        for (int i = 0; i < 2; i++) {
+            waiters[i] = fork();
+            if (waiters[i] < 0)
+                return fail("shared oneshot fork", errno);
+            if (!waiters[i]) {
+                close(barrier[0]);
+                if (write(barrier[1], "r", 1) != 1)
+                    _exit(2);
+                struct epoll_event out;
+                int result = epoll_wait(ep, &out, 1, 600);
+                if (!result)
+                    _exit(0);
+                _exit(result == 1 && out.data.u64 == 3 && (out.events & EPOLLIN) ? 1 : 2);
+            }
+        }
+        close(barrier[1]);
+        for (int i = 0; i < 2; i++) {
+            char ready;
+            if (read(barrier[0], &ready, 1) != 1 || ready != 'r')
+                return fail("shared oneshot barrier", errno);
+        }
+        close(barrier[0]);
+        if (write(data[1], "x", 1) != 1)
+            return fail("shared oneshot write", errno);
+
+        int delivered = 0;
+        for (int i = 0; i < 2; i++) {
+            int status;
+            if (waitpid(waiters[i], &status, 0) != waiters[i] ||
+                !WIFEXITED(status) || WEXITSTATUS(status) > 1)
+                return fail("shared oneshot wait", errno);
+            delivered += WEXITSTATUS(status);
+        }
+        if (delivered != 1)
+            return fail("shared oneshot event count", delivered);
+        close(ep);
+        if (mixed)
+            close(nested);
+        close(data[0]);
+        close(data[1]);
+    }
+    return 0;
+}
+
+static int test_epoll_mixed_timer(void)
+{
+    int ep = epoll_create1(0);
+    int timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+    int event = eventfd(0, EFD_NONBLOCK);
+    if (ep < 0 || timer < 0 || event < 0)
+        return fail("mixed timer setup", errno);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 1};
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, event, &ev) < 0)
+        return fail("mixed eventfd add", errno);
+    ev.data.u64 = 2;
+    if (epoll_ctl(ep, EPOLL_CTL_ADD, timer, &ev) < 0)
+        return fail("mixed timerfd add", errno);
+
+    struct itimerspec expiration = {.it_value = {.tv_nsec = 30 * 1000 * 1000}};
+    if (timerfd_settime(timer, 0, &expiration, NULL) < 0)
+        return fail("mixed timerfd arm", errno);
+    int count = epoll_wait(ep, &ev, 1, 1000);
+    if (count != 1 || ev.data.u64 != 2 || !(ev.events & EPOLLIN))
+        return fail("mixed timerfd wait", count);
+
+    uint64_t one = 1;
+    if (write(event, &one, sizeof(one)) != sizeof(one))
+        return fail("mixed eventfd write", errno);
+    unsigned seen = 0;
+    for (int i = 0; i < 2; i++) {
+        count = epoll_wait(ep, &ev, 1, 0);
+        if (count != 1 || ev.data.u64 < 1 || ev.data.u64 > 2 || !(ev.events & EPOLLIN))
+            return fail("mixed level wait", count);
+        seen |= 1u << ev.data.u64;
+    }
+    if (seen != ((1u << 1) | (1u << 2)))
+        return fail("mixed level fairness", seen);
+
+    close(event);
+    close(timer);
+    close(ep);
+    return 0;
+}
+
 static void epoll_race_signal_handler(int signo)
 {
     (void)signo;
@@ -537,7 +640,7 @@ static int test_epoll_cancel_readiness_race(void)
         int ep = epoll_create1(0);
         if (ep < 0)
             return fail("cancel-race epoll", errno);
-        struct epoll_event ev = { .events = EPOLLIN | EPOLLET };
+        struct epoll_event ev = { .events = EPOLLIN | ((iteration & 1) ? EPOLLET : 0) };
         if (epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) != 0)
             return fail("cancel-race ADD", errno);
         pid_t child = fork();
@@ -795,6 +898,51 @@ static int test_eventfd_edges(void)
     return 0;
 }
 
+/* Exercise a cached empty set, a bounded level-triggered result, a
+ * transition to the oneshot path, and closed registrations. */
+static int test_epoll_level_notifications(void)
+{
+    enum { COUNT = 8 };
+    int ep = epoll_create1(0);
+    if (ep < 0)
+        return fail("notification epoll create", errno);
+    int targets[COUNT];
+    struct epoll_event result;
+    for (int i = 0; i < COUNT; i++) {
+        targets[i] = eventfd(0, EFD_NONBLOCK);
+        struct epoll_event interest = {.events = EPOLLIN, .data.u64 = i};
+        if (targets[i] < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, targets[i], &interest) < 0)
+            return fail("notification epoll add", i);
+    }
+    if (epoll_wait(ep, &result, 1, 0) != 0)
+        return fail("notification empty set", errno);
+
+    for (int i = 0; i < COUNT; i++)
+        if (eventfd_write(targets[i], 1) != 0)
+            return fail("notification eventfd write", i);
+    unsigned seen = 0;
+    for (int i = 0; i < COUNT; i++) {
+        if (epoll_wait(ep, &result, 1, 0) != 1 ||
+            result.events != EPOLLIN || result.data.u64 >= COUNT)
+            return fail("notification level delivery", i);
+        seen |= 1U << result.data.u64;
+    }
+    if (seen != (1U << COUNT) - 1)
+        return fail("notification level rotation", seen);
+
+    for (int i = 1; i < COUNT; i++)
+        close(targets[i]);
+    struct epoll_event oneshot = {.events = EPOLLIN | EPOLLONESHOT, .data.u64 = COUNT};
+    if (epoll_ctl(ep, EPOLL_CTL_MOD, targets[0], &oneshot) < 0 ||
+        epoll_wait(ep, &result, 1, 0) != 1 ||
+        result.data.u64 != COUNT ||
+        epoll_wait(ep, &result, 1, 0) != 0)
+        return fail("notification oneshot rearm", errno);
+    close(targets[0]);
+    close(ep);
+    return 0;
+}
+
 /* Paired guest microbenchmark for close-path watch lookup/pruning. All
  * creation and epoll_ctl setup is outside the timed region. Each watched
  * close drops the final descriptor slot for that registered eventfd. */
@@ -873,11 +1021,14 @@ int main(int argc, char **argv)
         { "epoll_dup", test_epoll_dup },
         { "epoll_et_lt", test_epoll_et_lt },
         { "epoll_oneshot", test_epoll_oneshot },
+        { "epoll_oneshot_shared_wait", test_epoll_oneshot_shared_wait },
+        { "epoll_mixed_timer", test_epoll_mixed_timer },
         { "epoll_cancel_readiness_race", test_epoll_cancel_readiness_race },
         { "epoll_final_close_reuse", test_epoll_final_close_reuse },
         { "epoll_hup_and_data", test_epoll_hup_and_data },
         { "epoll_pwait2", test_epoll_pwait2 },
         { "eventfd_edges", test_eventfd_edges },
+        { "epoll_level_notifications", test_epoll_level_notifications },
     };
     for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); i++) {
         if (tests[i].fn() < 0) {

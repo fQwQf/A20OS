@@ -18,6 +18,8 @@
 
 #define EPOLL_MAX_FDS  1024
 #define EPOLL_MAX_NESTING 4
+#define EPOLL_WORD_BITS (sizeof(unsigned long) * 8)
+#define EPOLL_READY_WORDS ((EPOLL_MAX_FDS + EPOLL_WORD_BITS - 1) / EPOLL_WORD_BITS)
 #if KERNEL_STACK_SIZE >= 8192
 #define EPOLL_INLINE_INTERESTS 4
 #else
@@ -40,13 +42,28 @@ typedef struct epoll_item {
     readiness_state_t state;
 } epoll_item_t;
 
+typedef struct epoll_watch {
+    size_t count;
+    bool armed;
+    wait_queue_watch_t links[];
+} epoll_watch_t;
+
 struct epoll {
     spinlock_t lock;
     int count;
     wait_queue_t control_waiters;
+    wait_queue_t notified_waiters;
+    unsigned notified_sleepers;
     uint64_t change_seq;
+    uint64_t delivery_seq;
     epoll_item_t items[EPOLL_MAX_FDS];
     vfile_t *targets[EPOLL_MAX_FDS];
+    epoll_watch_t *watches[EPOLL_MAX_FDS];
+    unsigned long pending[EPOLL_READY_WORDS];
+    unsigned long unobserved[EPOLL_READY_WORDS];
+    unsigned next_ready;
+    int notified_count;
+    bool probing;
     epoll_t *registry_next;
     bool in_registry;
 };
@@ -85,6 +102,246 @@ static short epoll_filter_ready_rust(short raw, uint64_t generation,
 
 static short epoll_events_to_poll(uint32_t events);
 static uint32_t poll_events_to_epoll(short pe, uint32_t orig_events);
+
+static epoll_watch_t *epoll_watch_prepare(vfile_t *target, uint32_t events)
+{
+    if (!target->ops || !target->ops->poll_notify_sources)
+        return NULL;
+
+    readiness_source_t sources[READINESS_MAX_FILE_SOURCES];
+    size_t count = target->ops->poll_notify_sources(
+        target, epoll_events_to_poll(events), sources, READINESS_MAX_FILE_SOURCES);
+    if (!count || count > READINESS_MAX_FILE_SOURCES)
+        return NULL;
+    for (size_t i = 0; i < count; i++)
+        if (!sources[i].queue || sources[i].key || sources[i].deadline)
+            return NULL;
+
+    epoll_watch_t *watch = kmalloc(sizeof(*watch) + count * sizeof(*watch->links));
+    if (watch) {
+        watch->count = count;
+        watch->armed = false;
+        for (size_t i = 0; i < count; i++)
+            watch->links[i].queue = sources[i].queue;
+    }
+    return watch;
+}
+
+/* ep->lock serializes slot changes. Detachment also synchronizes with
+ * notifiers before freeing the watch or dropping the target reference. */
+static void epoll_watch_disarm(epoll_t *ep, unsigned index)
+{
+    epoll_watch_t *watch = ep->watches[index];
+    if (!watch || !watch->armed)
+        return;
+    for (size_t i = 0; i < watch->count; i++)
+        wait_queue_watch_detach(&watch->links[i]);
+    unsigned long mask = 1UL << (index % EPOLL_WORD_BITS);
+    __atomic_fetch_and(&ep->pending[index / EPOLL_WORD_BITS], ~mask,
+                       __ATOMIC_RELAXED);
+    watch->armed = false;
+}
+
+static void epoll_watch_remove(epoll_t *ep, unsigned index)
+{
+    ep->unobserved[index / EPOLL_WORD_BITS] &= ~(1UL << (index % EPOLL_WORD_BITS));
+    epoll_watch_t *watch = ep->watches[index];
+    if (!watch)
+        return;
+    epoll_watch_disarm(ep, index);
+    ep->watches[index] = NULL;
+    ep->notified_count--;
+    kfree(watch);
+}
+
+static void epoll_watch_install(epoll_t *ep, unsigned index, epoll_watch_t *watch)
+{
+    unsigned word = index / EPOLL_WORD_BITS;
+    unsigned long mask = 1UL << (index % EPOLL_WORD_BITS);
+    if (!watch) {
+        ep->unobserved[word] |= mask;
+        return;
+    }
+    unsigned long *pending = &ep->pending[word];
+    for (size_t i = 0; i < watch->count; i++) {
+        wait_queue_watch_t *link = &watch->links[i];
+        wait_queue_watch_attach(link->queue, link, pending, mask,
+                                 &ep->notified_waiters);
+    }
+    watch->armed = true;
+    ep->watches[index] = watch;
+    ep->notified_count++;
+    __atomic_fetch_or(pending, mask, __ATOMIC_RELAXED);
+}
+
+/* Serialize delivery state from both probing paths under ep->lock.
+ * A legacy snapshot may outlive a change to the interest set that made
+ * this epoll instance eligible for notification-based probes. */
+static void epoll_commit_delivery(epoll_t *ep, unsigned index,
+                                  const readiness_state_t *next)
+{
+    epoll_item_t *item = &ep->items[index];
+    if (!next->mode || (item->state.active == next->active &&
+                        item->state.generation == next->generation &&
+                        item->state.enabled == next->enabled))
+        return;
+#ifdef CONFIG_EVENTPOLL_STATE_RUST
+    (void)a20_eventpoll_commit_rust(ep->items, &ep->count, index, item->fd,
+                                   item->identity, next, false);
+#else
+    item->state = *next;
+#endif
+    ep->delivery_seq++;
+    if (!next->enabled)
+        epoll_watch_disarm(ep, index);
+}
+
+/* Probe the union of notification candidates and ordinary watches in
+ * registration order starting from the same rotating cursor. */
+static int epoll_probe_candidates(epoll_t *ep, struct eventpoll_event *out,
+                                  int max, bool *all_notified)
+{
+    uint64_t flags = spin_lock_irqsave(&ep->lock);
+    if (ep->probing || (ep->count && !ep->notified_count)) {
+        spin_unlock_irqrestore(&ep->lock, flags);
+        return -EOPNOTSUPP;
+    }
+    *all_notified = ep->notified_count == ep->count;
+    ep->probing = true;
+    uint64_t sequence = ep->change_seq;
+    uint64_t delivery = ep->delivery_seq;
+    unsigned first = ep->next_ready / EPOLL_WORD_BITS;
+    unsigned long start_mask = ~0UL << (ep->next_ready % EPOLL_WORD_BITS);
+    int ready = 0;
+
+    for (unsigned pass = 0; pass <= EPOLL_READY_WORDS && ready < max; pass++) {
+        unsigned word = (first + pass) % EPOLL_READY_WORDS;
+        unsigned long *pending = &ep->pending[word];
+        unsigned long bits = __atomic_load_n(pending, __ATOMIC_ACQUIRE) |
+                             ep->unobserved[word];
+        if (pass == 0)
+            bits &= start_mask;
+        else if (pass == EPOLL_READY_WORDS)
+            bits &= ~start_mask;
+
+        while (bits && ready < max) {
+            unsigned bit = __builtin_ctzl(bits);
+            unsigned long mask = 1UL << bit;
+            unsigned index = word * EPOLL_WORD_BITS + bit;
+            bits &= ~mask;
+            if (ep->watches[index])
+                __atomic_fetch_and(pending, ~mask, __ATOMIC_ACQ_REL);
+            readiness_state_t state = ep->items[index].state;
+            if (!state.enabled)
+                continue;
+            vfile_t *target = ep->targets[index];
+            struct eventpoll_event interest = ep->items[index].ev;
+            vfile_get(target);
+            spin_unlock_irqrestore(&ep->lock, flags);
+
+            short requested = epoll_events_to_poll(interest.events);
+            short raw = 0;
+            int sampled = 0;
+            if (fdtable_file_has_open_slot(target)) {
+                if (state.mode) {
+                    uint64_t generation;
+                    sampled = readiness_sample_pinned(
+                        target, requested, (state.mode & READINESS_MODE_EDGE) != 0,
+                        &raw, &generation);
+                    if (!sampled && (raw & POLLNVAL))
+                        sampled = READINESS_RETRY;
+                    if (!sampled) {
+#ifdef CONFIG_EVENTPOLL_STATE_RUST
+                        raw = epoll_filter_ready_rust(raw, generation, &state);
+#else
+                        raw = readiness_state_filter(raw, generation, &state);
+#endif
+                    }
+                } else {
+                    int result = vfs_poll_file(target, requested);
+                    raw = result > 0 ? (short)result : 0;
+                    raw &= requested | POLLERR | POLLHUP;
+                }
+            }
+            uint32_t events = poll_events_to_epoll(raw, interest.events);
+            vfs_put_file(target);
+
+            flags = spin_lock_irqsave(&ep->lock);
+            if (ep->change_seq != sequence || ep->delivery_seq != delivery ||
+                sampled) {
+                epoll_watch_t *watch = ep->watches[index];
+                if (watch && watch->armed)
+                    __atomic_fetch_or(pending, mask, __ATOMIC_RELAXED);
+                if (!ready)
+                    ready = -EOPNOTSUPP;
+                goto done;
+            }
+            epoll_commit_delivery(ep, index, &state);
+            delivery = ep->delivery_seq;
+            if (events) {
+                if (!state.mode && ep->watches[index])
+                    __atomic_fetch_or(pending, mask, __ATOMIC_RELAXED);
+                out[ready++] = (struct eventpoll_event){.events = events, .data = interest.data};
+                ep->next_ready = (index + 1) % EPOLL_MAX_FDS;
+            }
+        }
+    }
+done:
+    ep->probing = false;
+    spin_unlock_irqrestore(&ep->lock, flags);
+    return ready;
+}
+
+static bool epoll_has_pending(const epoll_t *ep)
+{
+    for (unsigned i = 0; i < EPOLL_READY_WORDS; i++)
+        if (__atomic_load_n(&ep->pending[i], __ATOMIC_ACQUIRE))
+            return true;
+    return false;
+}
+
+static int epoll_park_notified(epoll_t *ep, uint64_t deadline, bool timed)
+{
+    if (timed && timer_get_ticks() >= deadline)
+        return 0;
+
+    proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE,
+                                                timed ? deadline : 0);
+    if (!token.task)
+        return token.prepare_error == PROC_PARK_PREPARE_TIMEOUT_CAPACITY ?
+               -EAGAIN : -EINTR;
+
+    wait_queue_entry_t entry = {0};
+    uint64_t flags = spin_lock_irqsave(&ep->lock);
+    int result = READINESS_RETRY;
+    bool linked = false;
+    bool pending = false;
+    if (ep->probing || ep->notified_count != ep->count) {
+        result = -EOPNOTSUPP;
+    } else {
+        linked = wait_queue_link(&ep->notified_waiters, &entry, token, 0);
+        if (linked) {
+            __atomic_add_fetch(&ep->notified_sleepers, 1, __ATOMIC_RELEASE);
+            /* A producer that ran before the link has already set a bit. */
+            pending = epoll_has_pending(ep);
+        } else {
+            result = -EAGAIN;
+        }
+    }
+    spin_unlock_irqrestore(&ep->lock, flags);
+
+    if (!linked || pending) {
+        (void)proc_park_cancel(token);
+    } else if (proc_wake_reason_is_task_interrupt(proc_park_commit(token))) {
+        result = -EINTR;
+    }
+    if (linked) {
+        wait_queue_unlink(&ep->notified_waiters, &entry);
+        __atomic_sub_fetch(&ep->notified_sleepers, 1, __ATOMIC_RELEASE);
+    }
+    proc_park_finish(token);
+    return result;
+}
 
 static int epoll_poll(vfile_t *vf, short events)
 {
@@ -131,9 +388,11 @@ static int epoll_close(vfile_t *vf)
         __atomic_sub_fetch(&g_epoll_watch_count, (size_t)ep->count,
                            __ATOMIC_RELEASE);
         spin_unlock(&g_epoll_graph_lock);
-        for (int i = 0; i < EPOLL_MAX_FDS; i++)
+        for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+            epoll_watch_remove(ep, i);
             if (ep->targets[i])
                 vfs_put_file(ep->targets[i]);
+        }
         kfree(ep);
     }
     return 0;
@@ -337,6 +596,8 @@ static void epoll_change_locked(epoll_t *ep)
 static void epoll_wake_changed(epoll_t *ep)
 {
     wait_queue_wake_all(&ep->control_waiters, 0, PROC_WAKE_EVENT);
+    if (__atomic_load_n(&ep->notified_sleepers, __ATOMIC_ACQUIRE))
+        wait_queue_wake_all(&ep->notified_waiters, 0, PROC_WAKE_EVENT);
 }
 
 static void epoll_registry_add_locked(epoll_t *ep)
@@ -380,10 +641,13 @@ void eventpoll_file_final_slot_closed(vfile_t *vf)
         for (epoll_t *ep = g_epoll_registry; ep && !release;
              ep = ep->registry_next) {
             uint64_t flags = spin_lock_irqsave(&ep->lock);
-            for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+            int remaining = ep->count;
+            for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
                 epoll_item_t *item = &ep->items[i];
-                if (!item->registered || item->identity != vf->identity ||
-                    ep->targets[i] != vf)
+                if (!item->registered)
+                    continue;
+                remaining--;
+                if (item->identity != vf->identity || ep->targets[i] != vf)
                     continue;
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
                 if (a20_eventpoll_del_index_rust(
@@ -396,6 +660,7 @@ void eventpoll_file_final_slot_closed(vfile_t *vf)
                 item->identity = 0;
                 ep->count--;
 #endif
+                epoll_watch_remove(ep, i);
                 release = ep->targets[i];
                 ep->targets[i] = NULL;
                 __atomic_sub_fetch(&g_epoll_watch_count, 1,
@@ -427,9 +692,12 @@ int eventpoll_file_has_watch(vfile_t *vf)
     for (epoll_t *ep = g_epoll_registry; ep && !found;
          ep = ep->registry_next) {
         uint64_t flags = spin_lock_irqsave(&ep->lock);
-        for (int i = 0; i < EPOLL_MAX_FDS; i++) {
-            if (ep->items[i].registered && ep->items[i].identity == vf->identity &&
-                ep->targets[i] == vf) {
+        int remaining = ep->count;
+        for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+            if (!ep->items[i].registered)
+                continue;
+            remaining--;
+            if (ep->items[i].identity == vf->identity && ep->targets[i] == vf) {
                 found = true;
                 break;
             }
@@ -445,6 +713,7 @@ typedef struct {
     uint64_t sequence;
     epoll_wait_item_t *snapshots;
     size_t count;
+    bool check_notifications;
 } epoll_change_probe_t;
 
 static bool epoll_change_pending(void *arg)
@@ -453,6 +722,15 @@ static bool epoll_change_pending(void *arg)
     if (__atomic_load_n(&probe->ep->change_seq, __ATOMIC_ACQUIRE) !=
         probe->sequence)
         return true;
+    if (probe->check_notifications) {
+        /* Couple the empty check to the lock that protects candidate
+         * removal and reinsertion while another caller samples a file. */
+        uint64_t flags = spin_lock_irqsave(&probe->ep->lock);
+        bool pending = probe->ep->probing || epoll_has_pending(probe->ep);
+        spin_unlock_irqrestore(&probe->ep->lock, flags);
+        if (pending)
+            return true;
+    }
     for (size_t i = 0; i < probe->count; i++) {
         vfile_t *target = probe->snapshots[i].target;
         if (!target || !fdtable_file_has_open_slot(target))
@@ -472,6 +750,7 @@ int eventpoll_create(int flags)
     memset(ep, 0, sizeof(*ep));
     spin_init(&ep->lock);
     wait_queue_init(&ep->control_waiters);
+    wait_queue_init(&ep->notified_waiters);
 
     refcount_set(&vf->ref_count, 1);
     vf->priv = ep;
@@ -511,9 +790,12 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
     vfile_t *target_vf = fdtable_get_current_file_ref(fd);
     if (!target_vf) EPOLL_CTL_RETURN(-EBADF);
     uint64_t target_identity = target_vf->identity;
+    epoll_watch_t *watch = op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD ?
+        epoll_watch_prepare(target_vf, events) : NULL;
 #undef EPOLL_CTL_RETURN
 #define EPOLL_CTL_RETURN(v) do { \
     if (graph_lock_held) spin_unlock(&g_epoll_graph_lock); \
+    kfree(watch); \
     vfs_put_file(target_vf); \
     epoll_put_ref(ep_vf); \
     return (v); \
@@ -577,6 +859,8 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
 #endif
         vfile_get(target_vf);
         ep->targets[idx] = target_vf;
+        epoll_watch_install(ep, idx, watch);
+        watch = NULL;
         __atomic_add_fetch(&g_epoll_watch_count, 1, __ATOMIC_RELEASE);
         epoll_change_locked(ep);
         spin_unlock_irqrestore(&ep->lock, flags);
@@ -607,6 +891,9 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
         readiness_state_rearm(&ep->items[idx].state,
                               epoll_readiness_mode(ev.events));
 #endif
+        epoll_watch_remove(ep, idx);
+        epoll_watch_install(ep, idx, watch);
+        watch = NULL;
         epoll_change_locked(ep);
         spin_unlock_irqrestore(&ep->lock, flags);
         spin_unlock(&g_epoll_graph_lock);
@@ -636,6 +923,7 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
         ep->items[idx].identity = 0;
         ep->count--;
 #endif
+        epoll_watch_remove(ep, idx);
         ep->targets[idx] = NULL;
         __atomic_sub_fetch(&g_epoll_watch_count, 1, __ATOMIC_RELEASE);
         epoll_change_locked(ep);
@@ -721,12 +1009,30 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
 
     int total_ready = 0;
     for (;;) {
+        bool all_notified = false;
+        int notified = epoll_probe_candidates(ep, out_events, maxevents,
+                                              &all_notified);
+        if (notified > 0 || (notified == 0 && timeout_ms == 0)) {
+            total_ready = notified;
+            break;
+        }
+        if (notified == 0 && all_notified) {
+            int parked = epoll_park_notified(ep, deadline, has_timeout);
+            if (parked == READINESS_RETRY)
+                continue;
+            if (parked != -EOPNOTSUPP) {
+                total_ready = parked;
+                break;
+            }
+        }
         size_t need;
         if (force_max) {
             need = EPOLL_MAX_FDS;
         } else {
             uint64_t cap_flags = spin_lock_irqsave(&ep->lock);
             need = (size_t)ep->count;
+            if (notified == 0 && !ep->probing)
+                need -= ep->notified_count;
             spin_unlock_irqrestore(&ep->lock, cap_flags);
             if (need == 0)
                 need = 1;
@@ -764,10 +1070,16 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             .sequence = ep->change_seq,
             .snapshots = snapshots,
             .count = 0,
+            .check_notifications = notified == 0 && ep->notified_count &&
+                                   !ep->probing,
         };
+        uint64_t delivery = ep->delivery_seq;
         size_t registered = (size_t)ep->count;
+        if (probe.check_notifications)
+            registered -= ep->notified_count;
         for (int i = 0; i < EPOLL_MAX_FDS && interest_count < registered; i++) {
-            if (!ep->items[i].registered)
+            if (!ep->items[i].registered ||
+                (probe.check_notifications && ep->watches[i]))
                 continue;
             if (interest_count >= scratch_cap) {
                 overflow = true;
@@ -809,7 +1121,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             continue;
         }
         probe.count = interest_count;
-        readiness_extra_t control[2] = {
+        readiness_extra_t control[] = {
             {
                 .source = { &ep->control_waiters, 0, 0 },
                 .ready = epoll_change_pending,
@@ -818,7 +1130,11 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             {
                 .source = { fdtable_global_close_readiness_queue(), 0, 0 },
             },
+            {
+                .source = { &ep->notified_waiters, 0, 0 },
+            },
         };
+        size_t control_count = probe.check_notifications ? 3 : 2;
         bool stale_target = false;
         for (size_t j = 0; j < interest_count; j++) {
             if (!snapshots[j].target ||
@@ -827,13 +1143,20 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                 stale_target = true;
             }
         }
-        int wait_result = stale_target ? 1 : readiness_wait_once(
-            interests, interest_count, control, 2, (size_t)maxevents,
-            deadline, has_timeout);
+        int wait_result = stale_target ? 1 : -EOPNOTSUPP;
+        if (!stale_target && timeout_ms == 0)
+            wait_result = readiness_try_pinned(interests, interest_count,
+                                               control, control_count,
+                                               (size_t)maxevents);
+        if (wait_result == -EOPNOTSUPP)
+            wait_result = readiness_wait_once(interests, interest_count,
+                                              control, control_count,
+                                              (size_t)maxevents, deadline,
+                                              has_timeout);
 
         bool pruned = false;
         lock_flags = spin_lock_irqsave(&ep->lock);
-        if (ep->change_seq != probe.sequence) {
+        if (ep->change_seq != probe.sequence || ep->delivery_seq != delivery) {
             spin_unlock_irqrestore(&ep->lock, lock_flags);
             for (size_t j = 0; j < interest_count; j++)
                 if (snapshots[j].target)
@@ -842,26 +1165,27 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
         }
         for (size_t j = 0; j < interest_count; j++) {
             epoll_wait_item_t *snapshot = &snapshots[j];
-#ifndef CONFIG_EVENTPOLL_STATE_RUST
             epoll_item_t *item = &ep->items[snapshot->index];
-#endif
+            if (!item->registered || item->fd != snapshot->fd ||
+                item->identity != snapshot->identity)
+                continue;
+            /* Retried polls have not returned their events to the caller. */
+            if (wait_result >= 0 && !(interests[j].revents & POLLNVAL))
+                epoll_commit_delivery(ep, snapshot->index, &snapshot->state);
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
             bool removed = a20_eventpoll_commit_rust(
                 ep->items, &ep->count, (size_t)snapshot->index,
-                snapshot->fd, snapshot->identity, &snapshot->state,
+                snapshot->fd, snapshot->identity, NULL,
                 (interests[j].revents & POLLNVAL) != 0);
             pruned |= removed;
             if (removed) {
+                epoll_watch_remove(ep, snapshot->index);
                 ep->targets[snapshot->index] = NULL;
                 __atomic_sub_fetch(&g_epoll_watch_count, 1,
                                    __ATOMIC_RELEASE);
                 snapshot->pruned = 1;
             }
 #else
-            if (!item->registered || item->fd != snapshot->fd ||
-                item->identity != snapshot->identity)
-                continue;
-            item->state = snapshot->state;
             if (interests[j].revents & POLLNVAL) {
                 item->registered = 0;
                 item->fd = -1;
@@ -870,6 +1194,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                 __atomic_sub_fetch(&g_epoll_watch_count, 1,
                                    __ATOMIC_RELEASE);
                 pruned = true;
+                epoll_watch_remove(ep, snapshot->index);
                 ep->targets[snapshot->index] = NULL;
                 snapshot->pruned = 1;
             }

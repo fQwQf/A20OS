@@ -215,6 +215,11 @@ typedef struct vfile_ops {
     /* With a referenced file and unchanged events, poll_sources always
      * returns the same queues, keys and deadlines. */
     bool poll_sources_fixed;
+    /* Stable, untimed sources that publish every transition into
+     * readiness, including errors and hangup, through notification wakes.
+     * Return zero for files without complete notification coverage. */
+    size_t (*poll_notify_sources)(struct vfile *vf, short events,
+                                   struct readiness_source *sources, size_t max);
 } vfile_ops_t;
 
 /*

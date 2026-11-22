@@ -36,7 +36,7 @@ typedef short (*readiness_filter_fn)(short raw, uint64_t generation,
 
 typedef struct readiness_interest {
     int fd;                 /* calling task's fd (ignored with F_GLOBAL_FD) */
-    struct vfile *vfile;    /* direct target with F_GLOBAL_FD */
+    struct vfile *vfile;    /* with F_GLOBAL_FD, caller pins it for the wait */
     short events;
     short revents;
     uint32_t flags;
@@ -57,6 +57,18 @@ typedef struct readiness_extra {
 
 void readiness_state_init(readiness_state_t *state, uint32_t mode);
 void readiness_state_rearm(readiness_state_t *state, uint32_t mode);
+short readiness_state_filter(short raw, uint64_t generation,
+                             readiness_state_t *state);
+
+/* Sample a pinned file, optionally using the normal edge-generation rules. */
+int readiness_sample_pinned(struct vfile *file, short events, bool edge,
+                            short *ready, uint64_t *generation);
+
+/* Query without collecting wait sources. -EOPNOTSUPP means the set needs
+ * the full engine to resolve local descriptors or sample edge generations. */
+int readiness_try_pinned(readiness_interest_t *items, size_t count,
+                         const readiness_extra_t *extra, size_t extra_count,
+                         size_t max_ready);
 
 /*
  * Query, subscribe, re-query and park once.  READINESS_RETRY asks the adapter

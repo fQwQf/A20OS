@@ -406,11 +406,13 @@ static size_t pipe_poll_sources(vfile_t *vf, short events,
 static vfile_ops_t g_pipe_read_ops  = {
     .read = pipe_read, .write = pipe_null_write, .poll = pipe_poll_events,
     .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .poll_notify_sources = pipe_poll_sources,
     .close = pipe_close,
 };
 static vfile_ops_t g_pipe_write_ops = {
     .read = pipe_null_read, .write = pipe_write, .poll = pipe_poll_events,
     .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .poll_notify_sources = pipe_poll_sources,
     .close = pipe_close,
 };
 
