@@ -183,6 +183,9 @@ typedef struct vnode_ops {
     void    (*release)(struct vnode *vn);
     /* Optional fdatasync/O_DSYNC operation. Falls back to sync_vnode. */
     int     (*sync_data_vnode)(struct vnode *vn);
+    /* Regular-file size is kept current on the canonical vnode, including
+     * buffered growth. Mapped faults can check EOF without calling stat. */
+    bool    regular_size_authoritative;
 } vnode_ops_t;
 
 /*

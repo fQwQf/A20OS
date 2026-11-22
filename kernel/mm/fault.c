@@ -1228,6 +1228,9 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
 #ifndef CONFIG_NOMMU
 static uint64_t fault_file_size(vnode_t *vn)
 {
+    if (vn && vn->ops && vn->ops->regular_size_authoritative &&
+        vn->type == VFS_FT_REGULAR)
+        return __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
     if (vn && vn->ops && vn->ops->stat) {
         kstat_t st;
         if (vn->ops->stat(vn, &st) == 0) {

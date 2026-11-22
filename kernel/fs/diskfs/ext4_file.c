@@ -74,10 +74,9 @@ int ext4_fread(vfile_t *vf, char *buf, size_t count) {
         ext4_fctx_inode_dirty(fc);
     ext4_inode_t *inode = ext4_fctx_inode(fc);
     if (!inode) return -EIO;
-    uint64_t logical_size = ext4_inode_size(inode);
-    if (vf->vnode && vf->vnode->size > logical_size)
-        logical_size = vf->vnode->size;
-    ext4_fctx_set_size(vf, fc, logical_size);
+    fc->file_size = vf->vnode
+        ? __atomic_load_n(&vf->vnode->size, __ATOMIC_ACQUIRE)
+        : ext4_inode_size(inode);
     if (fc->file_off >= fc->file_size) return 0;
 
     size_t remaining = fc->file_size - fc->file_off;
@@ -296,8 +295,7 @@ int ext4_vn_readpage(vnode_t *vn, uint64_t index,
         return -EISDIR;
 
     memset(data, 0, len);
-    uint64_t logical_size = vn->size;
-    ext4_publish_size(vn, logical_size);
+    uint64_t logical_size = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
     uint64_t off = index * PAGE_SIZE;
     if (off >= logical_size)
         return 0;

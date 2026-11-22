@@ -3128,6 +3128,7 @@ vnode_ops_t g_ext4_vnode_ops = {
     .set_times = ext4_vn_set_times,
     .open     = ext4_open_vnode,
     .release  = ext4_release_vn,
+    .regular_size_authoritative = true,
 };
 
 /* ================================================================
