@@ -186,6 +186,12 @@ static int vfs_read_file_gated(vfile_t *vf, char *buf, size_t count)
     return ret;
 }
 
+static void vfs_notify_write(vnode_t *vn)
+{
+    inotify_vnode_event(vn, NULL, IN_MODIFY);
+    a20_fs_notify(vn, A20_EVENT_FS_MODIFY, NULL, 0, 0);
+}
+
 static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
 {
     if (!vf)
@@ -207,6 +213,18 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
     if ((vf->seals & F_SEAL_GROW) && vf->vnode &&
         vf->offset + count > vf->vnode->size)
         return -EPERM;
+    /* The sink consumes bytes without updating file data or timestamps.
+     * Preserve write notifications and per-task accounting. */
+    if (vf->vnode && devfs_write_discards_payload(vf)) {
+        if (vf->flags & O_APPEND)
+            vf->offset = vf->vnode->size;
+        int result = vf->ops->write(vf, buf, count);
+        if (result > 0) {
+            vfs_notify_write(vf->vnode);
+            proc_io_account(0, (uint64_t)result, 0, 0);
+        }
+        return result;
+    }
     int use_page_cache = vfs_file_uses_page_cache(vf->vnode);
     int has_mmap_cache = vf->vnode && vf->vnode->ops &&
                          vf->vnode->ops->readpage;
@@ -253,8 +271,7 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
                 page_cache_invalidate_uptodate_range(vf->vnode, write_start,
                                                       write_start + (size_t)r);
             vfs_touch_mtime(vf->vnode);
-            inotify_vnode_event(vf->vnode, NULL, IN_MODIFY);
-            a20_fs_notify(vf->vnode, A20_EVENT_FS_MODIFY, NULL, 0, 0);
+            vfs_notify_write(vf->vnode);
         }
         if (write_lock)
             mutex_unlock(write_lock);

@@ -19,7 +19,14 @@
  * Deliberately larger than the demand-fault window: compiler inputs are read
  * sequentially, so a 128 KiB burst lets ext4 merge one contiguous block
  * request instead of several 64 KiB round trips. */
-#define PAGE_CACHE_READAHEAD_PAGES 32
+#define PAGE_CACHE_READAHEAD_ORDER 5
+#define PAGE_CACHE_READAHEAD_PAGES (1U << PAGE_CACHE_READAHEAD_ORDER)
+#ifdef CONFIG_64BIT
+#define PAGE_CACHE_SEQUENTIAL_ORDER 7
+#else
+#define PAGE_CACHE_SEQUENTIAL_ORDER PAGE_CACHE_READAHEAD_ORDER
+#endif
+#define PAGE_CACHE_SEQUENTIAL_PAGES (1U << PAGE_CACHE_SEQUENTIAL_ORDER)
 #define PAGE_CACHE_WRITEBACK_BATCH_PAGES 256
 
 /*

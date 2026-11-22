@@ -334,14 +334,14 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
     if (fp->type == VFS_FT_DIR)
         return -EISDIR;
 
-    memset(data, 0, len);
+    char *dst = data;
     uint64_t off = index * PAGE_SIZE;
     uint64_t size = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
-    if (off >= size)
+    if (off >= size) {
+        memset(dst, 0, len);
         return 0;
-    size_t n = size - off;
-    if (n > len)
-        n = len;
+    }
+    size_t n = MIN(size - off, len);
 
     ext4_fctx_t fc;
     memset(&fc, 0, sizeof(fc));
@@ -368,6 +368,7 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
         uint64_t phys = ext4_block_read_run(&fc, inode, lblk, limit,
                                             &run_blocks);
         if (!phys) {
+            memset(dst + done, 0, first);
             done += first;
             continue;
         }
@@ -375,7 +376,7 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
         /* Partial blocks cannot use the aligned batch interface. */
         if (loff != 0 || first != bs) {
             if (bcache_read_bytes(fc.sb->bc, phys * bs + loff,
-                                  (char *)data + done, first) < 0)
+                                  dst + done, first) < 0)
                 return -EIO;
             done += first;
             continue;
@@ -383,11 +384,13 @@ int ext4_vn_readpages(vnode_t *vn, uint64_t index,
 
         size_t run_bytes = (size_t)run_blocks * bs;
         int r = bcache_read_bytes_batch(fc.sb->bc, phys * bs,
-                                        (char *)data + done, run_bytes);
+                                        dst + done, run_bytes);
         if (r < 0)
             return r;
         done += run_bytes;
     }
+    if (n < len)
+        memset(dst + n, 0, len - n);
     return (int)n;
 }
 

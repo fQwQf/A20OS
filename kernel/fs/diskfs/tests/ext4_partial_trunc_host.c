@@ -434,6 +434,25 @@ static void do_desktop_regression(void)
     for (int i = 0; i < 3; i++)
         old_blocks[i] = ext4_block_map(priv->sb, &before, 1 + i * 2);
     static char batch[6 * 4096], readback[sizeof(batch)];
+    /* Use a reused buffer to check holes and the tail after EOF. */
+    memset(readback, 0xa5, sizeof(readback));
+    int sparse_read = ext4_vn_readpages(vn, 2, readback, sizeof(readback));
+    if (sparse_read != 4 * 4096)
+        g_scenario_failed = 1;
+    static char reference[4096];
+    for (unsigned i = 0; i < 6; i++) {
+        unsigned index = i + 2;
+        if (index < 6 && (index & 1)) {
+            if (ext4_vn_readpage(vn, index, reference, sizeof(reference)) != sizeof(reference))
+                g_scenario_failed = 1;
+        } else {
+            memset(reference, 0, sizeof(reference));
+        }
+        if (memcmp(readback + i * sizeof(reference), reference, sizeof(reference)))
+            g_scenario_failed = 1;
+    }
+    if (g_scenario_failed)
+        host_report("HOST_DESKTOP_SPARSE_READ_FAIL\n");
     for (size_t i = 0; i < sizeof(batch); i++)
         batch[i] = (char)(1 + i % 251);
     int rc = ext4_vn_writepages(vn, 0, batch, sizeof(batch));

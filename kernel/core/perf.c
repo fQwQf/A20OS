@@ -141,6 +141,7 @@ static const char *const g_a20_perf_names[A20_PERF_COUNTER_COUNT] = {
     [A20_PERF_NET_ACCEPT_STAGED] = "net_accept_staged",
     [A20_PERF_NET_ACCEPT_QUEUED] = "net_accept_queued",
     [A20_PERF_NET_ACCEPT_DROP] = "net_accept_drop",
+    [A20_PERF_PAGE_CACHE_DIRECT_FILL_PAGES] = "page_cache_direct_fill_pages",
 };
 
 void a20_perf_reset(void)

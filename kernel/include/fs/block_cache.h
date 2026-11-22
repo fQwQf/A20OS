@@ -19,7 +19,11 @@
 #define PCACHE_TARGET_FRAME_DIVISOR 32
 #define PCACHE_HASH_BUCKETS 4096
 #define PCACHE_FILL_LOCKS   64
+#ifdef CONFIG_64BIT
+#define BCACHE_READ_BATCH_MAX_PAGES 128
+#else
 #define BCACHE_READ_BATCH_MAX_PAGES 32
+#endif
 /* Per-hash-group spinlocks for both the 512-byte and 4 KiB pools.  A warm hit
  * only takes its bucket lock, never bc->lock, so concurrent metadata lookups
  * in different buckets do not serialize on the mount-wide lock. */
