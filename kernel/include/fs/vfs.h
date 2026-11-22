@@ -260,6 +260,11 @@ typedef struct vnode {
      * resolving through normal path text; openat2 RESOLVE_NO_MAGICLINKS must
      * refuse to traverse them. */
     uint32_t        link_flags;
+#ifndef CONFIG_NOMMU
+    /* Odd while a VFS resize is in progress under write_lock. */
+    uint32_t        file_resize_seq;
+    bool            has_file_mappings;
+#endif
 } vnode_t;
 
 #define VNODE_MAGICLINK 0x1u    /* /proc/<pid>/fd/N style jump link */
@@ -609,6 +614,7 @@ void     vfs_release_process_file_locks(vfile_t *vf, int pid);
 
 /* Truncate */
 int      vfs_truncate(const char *path, size_t size);
+int      vfs_truncate_vnode(vnode_t *vn, size_t size);
 int      vfs_ftruncate(int fd, size_t size);
 
 #endif /* _VFS_H */

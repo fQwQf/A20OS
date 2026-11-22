@@ -45,12 +45,14 @@ const ENOMEM: i32 = -12;
 const EPERM: i32 = -1;
 
 const VM_SHARED: u64 = 1 << 3;
+const VM_ANON: u64 = 1 << 4;
 const VM_FILE: u64 = 1 << 13;
 const VM_VMO: u64 = 1 << 14;
 const VM_LOCKED: u64 = 1 << 15;
 const VM_SYSV_SHM: u64 = 1 << 16;
 const VM_PFNMAP: u64 = 1 << 17;
 const VM_SEALED: u64 = 1 << 18;
+const VM_PHYSICAL_OWNER: u64 = 1 << 20;
 
 /// The `mm_seg_t` fields the transaction reads.  Only the extent, the flags and
 /// the backing identity are needed; everything else about the record is the C
@@ -121,10 +123,6 @@ const _: [(); 40] = [(); core::mem::size_of::<Leaf>()];
 const _: [(); 28] = [(); core::mem::size_of::<Leaf>()];
 
 unsafe extern "C" {
-    // Existing MM symbols the transaction calls directly.
-    fn mm_seg_index_invalidate(mm: *mut c_void);
-    fn mm_seg_index_clear(mm: *mut c_void);
-
     // Narrow C bridges declared beside the adapters in mm/munmap.c.
     fn a20_munmap_has_pgdir(mm: *mut c_void) -> i32;
     fn a20_munmap_user_va_limit() -> usize;
@@ -155,6 +153,7 @@ unsafe extern "C" {
     fn a20_munmap_is_nommu() -> i32;
     fn a20_munmap_release_flat(mm: *mut c_void, vma: *mut c_void, s: usize, e: usize);
     fn a20_munmap_file_run(mm: *mut c_void, va: usize, end: usize) -> i32;
+    fn a20_munmap_anon_run(mm: *mut c_void, va: usize, end: usize) -> i32;
     fn a20_munmap_leaf_probe(mm: *mut c_void, va: usize, out: *mut Leaf);
     fn a20_munmap_retire_reservation(mm: *mut c_void, va: usize);
     fn a20_munmap_demote(mm: *mut c_void, va: usize) -> i32;
@@ -206,6 +205,8 @@ unsafe fn release_leaves(
 ) -> Result<(), i32> {
     let shared_file = (info.vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED);
     let holds_no_frame = no_frame_ref(info.vm_flags);
+    let anon_exclusions = VM_SHARED | VM_FILE | VM_VMO | VM_PFNMAP | VM_PHYSICAL_OWNER;
+    let private_anon = info.vm_flags & (VM_ANON | anon_exclusions) == VM_ANON;
     let mut va = clip_start;
 
     while va < clip_end {
@@ -236,6 +237,14 @@ unsafe fn release_leaves(
             };
             va = if next_va > va { next_va } else { va + PAGE_SIZE };
             continue;
+        }
+
+        if private_anon && leaf.present != 0 && leaf.level == 0 && clip_end - va > PAGE_SIZE {
+            let run = unsafe { a20_munmap_anon_run(mm, va, clip_end) };
+            if run > 0 {
+                va += run as usize * PAGE_SIZE;
+                continue;
+            }
         }
 
         // Preserve the cache's dirty state before this mapping loses the only
@@ -349,8 +358,6 @@ pub unsafe extern "C" fn a20_munmap_rust(mm: *mut c_void, addr: usize, len: usiz
     if end > unsafe { a20_munmap_user_va_limit() } {
         return EINVAL;
     }
-    unsafe { mm_seg_index_invalidate(mm) };
-
     // Validate the whole range before releasing anything: a partial SysV
     // segment cannot be unmapped, and a sealed record refuses the operation
     // before a single page is handed back.
@@ -387,7 +394,6 @@ pub unsafe extern "C" fn a20_munmap_rust(mm: *mut c_void, addr: usize, len: usiz
                 return r;
             }
         }
-        unsafe { mm_seg_index_clear(mm) };
         return 0;
     }
 
@@ -420,10 +426,6 @@ pub unsafe extern "C" fn a20_munmap_rust(mm: *mut c_void, addr: usize, len: usiz
         vma = next;
     }
 
-    // Drop the cache's references to the old record pass now.  Keeping the
-    // index dirty lets the next lookup rebuild it lazily, while the deferred
-    // put holds any last backing release until the TLB shootdown has crossed.
-    unsafe { mm_seg_index_clear(mm) };
     0
 }
 

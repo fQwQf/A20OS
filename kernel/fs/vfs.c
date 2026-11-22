@@ -243,12 +243,11 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
     }
     if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG &&
         vn->ops && vn->ops->truncate) {
-        int r = vn->ops->truncate(vn, 0);
+        int r = vfs_truncate_vnode(vn, 0);
         if (r < 0) {
             vnode_put(vn);
             return r;
         }
-        page_cache_truncate(vn, 0);
     }
     if (!vn->ops || !vn->ops->open) {
         vnode_put(vn);
@@ -472,10 +471,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
     }
 
     if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG && vn->ops && vn->ops->truncate) {
-        int tr = vn->ops->truncate(vn, 0);
-        if (tr == 0) {
-            page_cache_truncate(vn, 0);
-        }
+        (void)vfs_truncate_vnode(vn, 0);
     }
 
     if (!vn->ops || !vn->ops->open) {
@@ -695,8 +691,7 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
     }
 
     if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG && vn->ops && vn->ops->truncate) {
-        int tr = vn->ops->truncate(vn, 0);
-        if (tr == 0) page_cache_truncate(vn, 0);
+        (void)vfs_truncate_vnode(vn, 0);
     }
 
     if (!vn->ops || !vn->ops->open) {

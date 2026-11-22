@@ -2209,6 +2209,16 @@ int mm_map_private_cache_window(mm_struct_t *mm, vaddr_t start, vaddr_t end,
                                MM_ST_FILE_PRIVATE);
 }
 
+int mm_map_shared_cache_window(mm_struct_t *mm, vaddr_t start, vaddr_t end,
+                               struct page_cache_page **pages, size_t count,
+                               pte_t flags)
+{
+    if (!pages || (flags & (PTE_W | PTE_X | PTE_COW)))
+        return 0;
+    return map_resident_window(mm, start, end, pages, NULL, count, flags,
+                               MM_ST_FILE_SHARED);
+}
+
 int mm_map_borrowed_vmo_window(mm_struct_t *mm, vaddr_t start, vaddr_t end,
                                pfn_t *pfns, size_t count, pte_t flags)
 {

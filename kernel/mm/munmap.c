@@ -199,11 +199,9 @@ int a20_munmap_collect(void *mm_ptr, uintptr_t addr, uintptr_t end,
     uintptr_t n = 0;
     if (!mm || !out)
         return -EINVAL;
-    for (mm_seg_t *v = mm->mmap; v; v = v->next) {
+    for (mm_seg_t *v = mm_first_vma_ending_after(mm, addr); v; v = v->next) {
         if (v->start >= end)
             break;
-        if (v->end <= addr)
-            continue;
         if (n == cap)
             return -ENOSPC;
         struct a20_munmap_entry *e = &out[n++];
@@ -243,14 +241,15 @@ void a20_munmap_drop_whole(void *mm_ptr, void *vma_ptr, uintptr_t clip_start,
     if (!mm || !v)
         return;
     mm_mmap_seg_retire(mm, v, clip_start, clip_end);
+    mm_seg_index_remove(mm, v);
     if (v->prev) v->prev->next = v->next;
     else mm->mmap = v->next;
     if (v->next) v->next->prev = v->prev;
     mm_vma_defer(mm, v);
 }
 
-/* Head cut: the survivor's offset moves, so the extent it used to name is
- * retired before the bounds change and the new one is named after. */
+/* Head and tail cuts keep the same record in sorted order. For a head cut,
+ * retire the old extent before changing the survivor's offset and naming it. */
 void a20_munmap_cut_head(void *mm_ptr, void *vma_ptr, uintptr_t clip_end)
 {
     mm_struct_t *mm = mm_ptr;
@@ -308,6 +307,7 @@ int a20_munmap_cut_middle(void *mm_ptr, void *vma_ptr, uintptr_t clip_start,
         kfree(tail);
         return fr;
     }
+    mm_seg_index_invalidate(mm);
     tail->prev = v;
     tail->next = v->next;
     if (v->next) v->next->prev = tail;
@@ -510,6 +510,18 @@ int a20_munmap_leaf_unmap(void *mm_ptr, uintptr_t va,
     return r;
 }
 
+int a20_munmap_anon_run(void *mm_ptr, uintptr_t va, uintptr_t end)
+{
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    return mm_tlb_unmap_frame_run(mm_ptr, va, (end - va) / PAGE_SIZE);
+#else
+    (void)mm_ptr;
+    (void)va;
+    (void)end;
+    return 0;
+#endif
+}
+
 /* Release exactly one reference to exactly one owner, then account.  The
  * page-cache branch drops the temporary lookup and the mapping's own pin; the
  * frame branch is skipped entirely for a leaf this mapping never took a frame
@@ -537,9 +549,82 @@ void a20_munmap_page_put(void *pcp)
         page_cache_put(pcp);
 }
 
+#ifndef CONFIG_NOMMU
+/* Truncation removes resident leaves without changing mapping intervals. If a
+ * hold cannot be allocated, carry that leaf's existing reference across the
+ * shootdown on the stack and restart with the current VMA list. */
+void mm_file_zap_tail(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte)
+{
+    bool retry;
+    do {
+        retry = false;
+        pfn_t deferred_pfn = PFN_NONE;
+        page_cache_page_t *deferred_page = NULL;
+        mm_tlb_invalidate_begin(mm);
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        for (mm_seg_t *v = mm->mmap; v && !retry; v = v->next) {
+            if (!(v->vm_flags & VM_FILE) || v->file_vnode != vn)
+                continue;
+            uint64_t skip = first_byte > v->backing_offset ?
+                            first_byte - v->backing_offset : 0;
+            if (skip >= v->end - v->start)
+                continue;
+            for (vaddr_t va = v->start + skip; va < v->end; ) {
+                struct a20_munmap_leaf leaf;
+                a20_munmap_leaf_probe(mm, va, &leaf);
+                if (!leaf.present && !leaf.swap) {
+                    va = leaf.size ? leaf.base + leaf.size : va + PAGE_SIZE;
+                    continue;
+                }
+                /* File faults install base pages. A large leaf covering the
+                 * retained prefix would have to be split before detaching. */
+                if (leaf.level > 0 && leaf.base < va) {
+                    if (mm_demote_huge_page(mm, va) == 0)
+                        continue;
+                    break;
+                }
+                void *owner = NULL;
+                bool stack_hold = leaf.present &&
+                    a20_munmap_leaf_hold(mm, v, va, leaf.pfn, 0, &owner) < 0;
+                if (stack_hold)
+                    owner = mm_file_cache_mapping_get(v, va, leaf.pfn);
+                if (a20_munmap_leaf_unmap(mm, va, &leaf) != 0) {
+                    page_cache_put(owner);
+                    va += PAGE_SIZE;
+                    continue;
+                }
+                if (stack_hold) {
+                    deferred_page = owner;
+                    deferred_pfn = phys_to_pfn(leaf.aux);
+                    mm_tlb_note_change(mm, leaf.base, leaf.size);
+                    mm_rss_sub_clamped(mm, leaf.size / PAGE_SIZE);
+                    retry = true;
+                    break;
+                }
+                a20_munmap_leaf_release(mm, 0, leaf.aux, leaf.base, leaf.size,
+                                         owner);
+                va = leaf.base + leaf.size;
+            }
+        }
+        spin_unlock_irqrestore(&mm->lock, flags);
+        mm_tlb_invalidate_finish(mm);
+        if (deferred_page) {
+            page_cache_put(deferred_page); /* lookup reference */
+            page_cache_put(deferred_page); /* detached leaf */
+        } else if (deferred_pfn != PFN_NONE) {
+            frame_put(deferred_pfn);
+        }
+    } while (retry);
+}
+#endif
+
 
 int mm_munmap_locked(mm_struct_t *mm, vaddr_t addr, size_t len) {
-    return a20_munmap_rust(mm, addr, len);
+    int ret = a20_munmap_rust(mm, addr, len);
+    /* Release stale index references before the VMA deferred-put sweep. */
+    if (!ret && mm && mm->seg_index_state != MM_SEG_INDEX_VALID)
+        mm_seg_index_clear(mm);
+    return ret;
 }
 
 vaddr_t mm_brk_locked(mm_struct_t *mm, vaddr_t newbrk) {

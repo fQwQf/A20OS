@@ -837,9 +837,9 @@ int pt_unmap_leaf(mm_struct_t *mm, vaddr_t va, paddr_t *pa_out,
  * Everything the scalar path treats specially -- swap entries, huge leaves,
  * absent slots, absent upper subtrees -- ends the run and is left for the
  * caller's per-page fallback, so per-page semantics never change. */
-int pt_unmap_leaf_run_owned(struct mm_struct *mm, vaddr_t va, int max_pages,
-                            paddr_t *pa_out, void **owner_out) {
-    if (!mm || !mm->pgdir || !pa_out || max_pages <= 0) return 0;
+static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
+                             paddr_t *pa_out, void **owner_out, pfn_t *frames) {
+    if (!mm || !mm->pgdir || max_pages <= 0) return 0;
     pt_root_t *pgdir = mm->pgdir;
     pte_t *path[ARCH_PT_ROOT_LEVEL + 1];
     int idx_path[ARCH_PT_ROOT_LEVEL + 1];
@@ -885,9 +885,17 @@ int pt_unmap_leaf_run_owned(struct mm_struct *mm, vaddr_t va, int max_pages,
 #endif
         if (!(entry & PTE_V) || !arch_pte_is_leaf(entry))
             break;
-        pa_out[count] = arch_pte_addr(entry);
-        if (owner_out)
-            owner_out[count] = mm_pt_cache_peek(path[0], first + i);
+        paddr_t pa = arch_pte_addr(entry);
+        if (frames) {
+            pfn_t pfn = phys_to_pfn(pa);
+            if (!pa || !pfn_valid(pfn) || mm_pt_cache_peek(path[0], first + i))
+                break;
+            frames[count] = pfn;
+        } else {
+            pa_out[count] = pa;
+            if (owner_out)
+                owner_out[count] = mm_pt_cache_peek(path[0], first + i);
+        }
         count++;
         *pte = 0;
         mm_pt_note_absent(path[0], 0, first + i);
@@ -913,6 +921,18 @@ int pt_unmap_leaf_run_owned(struct mm_struct *mm, vaddr_t va, int max_pages,
         mm_pt_retire_table(mm, child, l);
     }
     return count;
+}
+
+int pt_unmap_leaf_run_owned(struct mm_struct *mm, vaddr_t va, int max_pages,
+                            paddr_t *pa_out, void **owner_out)
+{
+    return pa_out ? pt_unmap_base_run(mm, va, max_pages, pa_out, owner_out, NULL) : 0;
+}
+
+int pt_unmap_frame_run(struct mm_struct *mm, vaddr_t va, int max_pages,
+                        pfn_t *frames)
+{
+    return frames ? pt_unmap_base_run(mm, va, max_pages, NULL, NULL, frames) : 0;
 }
 
 int pt_unmap_leaf_run(struct mm_struct *mm, vaddr_t va, int max_pages,
@@ -1422,6 +1442,11 @@ enum usercopy_kind {
     USERCOPY_STRING,
 };
 
+#ifndef CONFIG_NOMMU
+static long usercopy_write_buffer(task_t *task, mm_struct_t *mm, uintptr_t address,
+                                   void *buffer, size_t count);
+#endif
+
 static long usercopy_current(uintptr_t address, void *buffer, size_t n,
                              enum usercopy_kind kind)
 {
@@ -1488,6 +1513,10 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n,
         return -EFAULT;
     if (string)
         result = a20_user_strncpy_rust(t, mm, buffer, (const char *)address, n);
+#ifndef CONFIG_NOMMU
+    else if (write && n > PAGE_SIZE)
+        result = usercopy_write_buffer(t, mm, address, buffer, n);
+#endif
     else if (write)
         result = a20_usercopy_copy_to_rust(t, mm, (void *)address, buffer, n);
     else
@@ -1552,6 +1581,54 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
     if (written < mapped)
         *status = 0;
     return written;
+}
+
+static size_t usercopy_copy_buffer(void *ctx, const usercopy_span_t *spans,
+                                    size_t nr_spans, size_t offset)
+{
+    const char *src = ctx;
+    size_t copied = 0;
+    for (size_t i = 0; i < nr_spans; i++) {
+        memcpy(spans[i].alias, src + offset + copied, spans[i].length);
+        copied += spans[i].length;
+    }
+    return copied;
+}
+
+static long usercopy_write_buffer(task_t *task, mm_struct_t *mm, uintptr_t address,
+                                   void *buffer, size_t count)
+{
+    size_t copied = 0;
+    while (copied < count) {
+        uint64_t flags = spin_lock_irqsave(&task->park_lock);
+        if (task->mm != mm || !mm->pgdir || task->pgdir != mm->pgdir) {
+            spin_unlock_irqrestore(&task->park_lock, flags);
+            return -EFAULT;
+        }
+        spin_lock(&mm->lock);
+        spin_unlock(&task->park_lock);
+
+        size_t limit = USERCOPY_RESIDENT_PAGES * PAGE_SIZE -
+                       ((address + copied) & (PAGE_SIZE - 1));
+        size_t batch = MIN(count - copied, limit);
+        int status;
+        size_t done = usercopy_write_resident_locked(mm, address, copied, batch,
+                                                     usercopy_copy_buffer, buffer, &status);
+        spin_unlock_irqrestore(&mm->lock, flags);
+        copied += done;
+        if (status < 0)
+            return status;
+        if (done < batch)
+            break;
+    }
+    if (copied == count)
+        return (long)copied;
+
+    /* Faults and shared-file destinations need the per-page access path.
+     * Keep the same pinned mm across the transition. */
+    long tail = a20_usercopy_copy_to_rust(task, mm, (void *)(address + copied),
+                                           (const char *)buffer + copied, count - copied);
+    return tail < 0 ? tail : (long)copied + tail;
 }
 #endif
 

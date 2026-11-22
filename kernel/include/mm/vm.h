@@ -193,10 +193,19 @@ static inline int mm_seg_shared(const mm_seg_t *s)
 
 typedef struct mm_tlb_hold {
     struct mm_tlb_hold *next;
-    pfn_t frame;
-    struct page_cache_page *page;
+    union {
+        struct {
+            pfn_t frame;
+            struct page_cache_page *page;
+        };
+        /* Reuse the scalar frame and pointer storage on both ILP32 and LP64. */
+        pfn_t frames[2 * sizeof(void *) / sizeof(pfn_t)];
+    };
     uint8_t kind;
-    uint8_t pt_level;     /* MM_TLB_HOLD_PT: order to free the PT frame at */
+    union {
+        uint8_t pt_level; /* MM_TLB_HOLD_PT: order to free the PT frame at */
+        uint8_t nr_frames;
+    };
 } mm_tlb_hold_t;
 
 /* A page-table page that has been unlinked from the tree.  The frame stays
@@ -414,6 +423,11 @@ typedef struct mm_struct {
     uint32_t   _pad_auxv;
     uintptr_t  auxv[A20_AUXV_MAX_PAIRS][2];
     refcount_t refcount;
+#ifndef CONFIG_NOMMU
+    /* Tracked address spaces are linked in publication order. */
+    struct mm_struct *file_maps_prev, *file_maps_next;
+    bool file_maps_tracked;
+#endif
 #ifdef CONFIG_NOMMU
     void      *nommu_allocs[NOMMU_ALLOC_MAX];
     size_t     nommu_alloc_sizes[NOMMU_ALLOC_MAX];
@@ -425,6 +439,9 @@ typedef struct mm_struct {
 mm_struct_t *mm_create(void);
 mm_struct_t *mm_get(mm_struct_t *mm);
 void         mm_destroy(mm_struct_t *mm);
+void         mm_file_maps_track(mm_struct_t *mm);
+void         mm_file_maps_adopt(mm_struct_t *mm);
+void         mm_file_truncate(struct vnode *vn, uint64_t size);
 mm_struct_t *mm_fork(mm_struct_t *parent_mm);
 void         mm_arch_context_init(mm_struct_t *mm);
 uint64_t     mm_address_space_token(const mm_struct_t *mm);
@@ -433,7 +450,7 @@ mm_seg_t *mm_seg_find(mm_struct_t *mm, vaddr_t addr);
 
 /* The same question asked of the segment index: which mapping covers `addr`?
  * Returns a BORROWED pointer -- the index owns the reference -- valid until
- * the index is invalidated.  Caller holds mm->lock, exactly as for
+ * the next mapping mutation.  Caller holds mm->lock, exactly as for
  * mm_seg_find(). */
 struct mm_seg *mm_seg_find(mm_struct_t *mm, vaddr_t addr);
 

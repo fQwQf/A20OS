@@ -48,6 +48,8 @@ enum {
     MM_TLB_HOLD_PAGE = 2,
     MM_TLB_HOLD_PT = 3,
     MM_TLB_HOLD_PAGES = 4,
+    MM_TLB_HOLD_FRAMES = 5,
+    MM_TLB_HOLD_FRAME_RUN = 6,
 };
 
 /* One allocation retains a bounded run; the embedded list node is first so
@@ -57,6 +59,11 @@ typedef struct mm_tlb_page_run {
     size_t count;
     page_cache_page_t *pages[];
 } mm_tlb_page_run_t;
+
+typedef struct mm_tlb_frame_run {
+    mm_tlb_hold_t hold;
+    pfn_t frames[32];
+} mm_tlb_frame_run_t;
 
 /* Caller owns mm->lock and a live pin for every supplied object. */
 int mm_tlb_hold_pages(mm_struct_t *mm, page_cache_page_t **pages, size_t count)
@@ -260,8 +267,54 @@ static int mm_tlb_queue_hold(mm_struct_t *mm, pfn_t frame,
 
 int mm_tlb_hold_frame(mm_struct_t *mm, pfn_t pfn)
 {
-    return mm_tlb_queue_hold(mm, pfn, NULL, MM_TLB_HOLD_FRAME);
+    if (!mm || !pfn_valid(pfn))
+        return -EINVAL;
+    /* A mutation with a reservation must remain allocation-free. Other
+     * transactions can pack consecutive frame holds into the same node. */
+    if (mm->tlb_spares)
+        return mm_tlb_queue_hold(mm, pfn, NULL, MM_TLB_HOLD_FRAME);
+
+    mm_tlb_hold_t *hold = mm->tlb_holds;
+    if (!hold || hold->kind != MM_TLB_HOLD_FRAMES ||
+        hold->nr_frames == ARRAY_SIZE(hold->frames)) {
+        hold = mm_tlb_alloc_hold(mm);
+        if (!hold)
+            return -ENOMEM;
+        hold->kind = MM_TLB_HOLD_FRAMES;
+        hold->next = mm->tlb_holds;
+        mm->tlb_holds = hold;
+    }
+    frame_get(pfn);
+    hold->frames[hold->nr_frames++] = pfn;
+    return 0;
 }
+
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+/* The caller owns mm->lock and the transaction. Retain the mapping refs
+ * directly in the hold so no frame can be recycled before the shootdown. */
+int mm_tlb_unmap_frame_run(mm_struct_t *mm, vaddr_t va, size_t pages)
+{
+    if (mm->tlb_spares)
+        return 0;
+    mm_tlb_frame_run_t *run = kmalloc_atomic(sizeof(*run));
+    if (!run)
+        return 0;
+    if (pages > ARRAY_SIZE(run->frames))
+        pages = ARRAY_SIZE(run->frames);
+    int count = pt_unmap_frame_run(mm, va, pages, run->frames);
+    if (!count) {
+        kfree(run);
+        return 0;
+    }
+    run->hold.kind = MM_TLB_HOLD_FRAME_RUN;
+    run->hold.nr_frames = count;
+    run->hold.next = mm->tlb_holds;
+    mm->tlb_holds = &run->hold;
+    mm_tlb_note_change(mm, va, (size_t)count * PAGE_SIZE);
+    mm_rss_sub_clamped(mm, count);
+    return count;
+}
+#endif
 
 int mm_tlb_hold_page(mm_struct_t *mm, page_cache_page_t *page)
 {
@@ -285,12 +338,19 @@ static void mm_tlb_release_holds(mm_tlb_hold_t *hold)
                             : 0;
             pfa_free(hold->frame, order);
             hold->frame = PFN_NONE;
-        } else if (hold->kind == MM_TLB_HOLD_FRAME) {
-            if (frame_count == sizeof(frame_chunk) / sizeof(frame_chunk[0])) {
+        } else if (hold->kind == MM_TLB_HOLD_FRAME_RUN) {
+            mm_tlb_frame_run_t *run = (mm_tlb_frame_run_t *)hold;
+            frame_put_many(run->frames, hold->nr_frames);
+        } else if (hold->kind == MM_TLB_HOLD_FRAME || hold->kind == MM_TLB_HOLD_FRAMES) {
+            int grouped = hold->kind == MM_TLB_HOLD_FRAMES;
+            size_t n = grouped ? hold->nr_frames : 1;
+            const pfn_t *frames = grouped ? hold->frames : &hold->frame;
+            if (frame_count + n > sizeof(frame_chunk) / sizeof(frame_chunk[0])) {
                 frame_put_many(frame_chunk, frame_count);
                 frame_count = 0;
             }
-            frame_chunk[frame_count++] = hold->frame;
+            for (size_t i = 0; i < n; i++)
+                frame_chunk[frame_count++] = frames[i];
         } else if (hold->kind == MM_TLB_HOLD_PAGE) {
             page_cache_put(hold->page);
         } else if (hold->kind == MM_TLB_HOLD_PAGES) {
@@ -665,6 +725,83 @@ mm_struct_t *mm_get(mm_struct_t *mm) {
     return mm;
 }
 
+#ifndef CONFIG_NOMMU
+/* Only address spaces with file mappings enter this list. Publish a forked
+ * child at the tail before dropping its parent's address-space lock. A
+ * truncation that has already visited the parent then sees either the child
+ * in the list or a clone of the parent's already cleared page tables. */
+static spinlock_t file_maps_lock = SPINLOCK_INIT;
+static mm_struct_t *file_maps_head, *file_maps_tail;
+
+void mm_file_maps_track(mm_struct_t *mm)
+{
+    /* ELF loading uses a temporary mm with no reference count. Its VMAs
+     * are transferred to a live address space at image publication. */
+    if (mm->file_maps_tracked || !refcount_read(&mm->refcount))
+        return;
+    uint64_t flags = spin_lock_irqsave(&file_maps_lock);
+    mm->file_maps_prev = file_maps_tail;
+    if (file_maps_tail)
+        file_maps_tail->file_maps_next = mm;
+    else
+        file_maps_head = mm;
+    file_maps_tail = mm;
+    mm->file_maps_tracked = true;
+    spin_unlock_irqrestore(&file_maps_lock, flags);
+}
+
+void mm_file_maps_adopt(mm_struct_t *mm)
+{
+    for (mm_seg_t *vma = mm->mmap; vma; vma = vma->next) {
+        if ((vma->vm_flags & VM_FILE) && vma->file_vnode) {
+            mm_file_maps_track(mm);
+            return;
+        }
+    }
+}
+
+static void mm_file_maps_untrack(mm_struct_t *mm)
+{
+    if (!mm->file_maps_tracked)
+        return;
+    uint64_t flags = spin_lock_irqsave(&file_maps_lock);
+    if (mm->file_maps_prev)
+        mm->file_maps_prev->file_maps_next = mm->file_maps_next;
+    else
+        file_maps_head = mm->file_maps_next;
+    if (mm->file_maps_next)
+        mm->file_maps_next->file_maps_prev = mm->file_maps_prev;
+    else
+        file_maps_tail = mm->file_maps_prev;
+    spin_unlock_irqrestore(&file_maps_lock, flags);
+}
+
+static mm_struct_t *mm_file_maps_next(mm_struct_t *previous)
+{
+    uint64_t flags = spin_lock_irqsave(&file_maps_lock);
+    mm_struct_t *mm = previous ? previous->file_maps_next : file_maps_head;
+    while (mm && !mm_get(mm))
+        mm = mm->file_maps_next;
+    spin_unlock_irqrestore(&file_maps_lock, flags);
+    return mm;
+}
+
+void mm_file_truncate(vnode_t *vn, uint64_t size)
+{
+    if (!__atomic_load_n(&vn->has_file_mappings, __ATOMIC_ACQUIRE) ||
+        size > UINT64_MAX - (PAGE_SIZE - 1))
+        return;
+    uint64_t first_byte = ROUND_UP(size, PAGE_SIZE);
+    mm_struct_t *mm = mm_file_maps_next(NULL);
+    while (mm) {
+        mm_file_zap_tail(mm, vn, first_byte);
+        mm_struct_t *next = mm_file_maps_next(mm);
+        mm_destroy(mm);
+        mm = next;
+    }
+}
+#endif
+
 /* The final unpublished MM may leave ordinary anonymous and private-file
  * leaves for the terminal page-table walk. Shared-file dirty harvesting, native
  * VMOs, PFNMAP and SysV retain VMA-specific teardown. Shared anonymous VMOs
@@ -707,6 +844,9 @@ static int mm_destroy_can_defer_leaf_release(const mm_seg_t *vma)
 static void mm_destroy_impl(mm_struct_t *mm) {
     if (!mm) return;
     if (!refcount_dec_and_test(&mm->refcount)) return;
+#ifndef CONFIG_NOMMU
+    mm_file_maps_untrack(mm);
+#endif
 
     /* No task owns the final mm reference, but remote CPUs can still retain
      * translations from an earlier timeslice.  Clear those before the direct
@@ -974,6 +1114,10 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->locked_vm = 0;
     child->def_flags = 0;
     child->mmap = NULL;
+#ifndef CONFIG_NOMMU
+    child->file_maps_tracked = false;
+    child->file_maps_prev = child->file_maps_next = NULL;
+#endif
 
     child->pgdir = child_pgdir;
 
@@ -1065,6 +1209,10 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     }
     if (perf_timed)
         clone_ticks = timer_get_ticks() - clone_start;
+#ifndef CONFIG_NOMMU
+    if (parent->file_maps_tracked)
+        mm_file_maps_track(child);
+#endif
     spin_unlock_irqrestore(&parent->lock, parent_flags);
     uint64_t finish_start = perf_timed ? timer_get_ticks() : 0;
 

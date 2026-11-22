@@ -229,8 +229,10 @@ static int vdso_map_mm(mm_struct_t *mm)
         return -1;
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     int r = vdso_map_image(mm->pgdir, &mm->mmap);
-    if (r == 0)
+    if (r == 0) {
+        mm_seg_index_invalidate(mm);
         mm->has_vdso = 1;
+    }
     spin_unlock_irqrestore(&mm->lock, flags);
     return r;
 }

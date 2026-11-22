@@ -1172,6 +1172,9 @@ static void exec_cb_trap(void *opaque)
     task_t *t = c->task;
     const elf_load_info_t *info = c->info;
     mm_arch_context_init(c->new_mm);
+#ifndef CONFIG_NOMMU
+    mm_file_maps_adopt(c->new_mm);
+#endif
     uint64_t user_as = mm_address_space_token(c->new_mm);
     uint64_t flags = spin_lock_irqsave(&t->park_lock);
     c->old_mm = t->mm; c->old_pgdir = t->pgdir;
