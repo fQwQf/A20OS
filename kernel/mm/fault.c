@@ -606,8 +606,8 @@ static int handle_cow_fault_locked(task_t *t, mm_struct_t *mm, uint64_t stval,
 /*
  * Demand paging + stack growth.
  *
- * Called for page faults after COW has been ruled out or was not applicable.
  * Handles lazy stack growth, brk pages, and anonymous VMA pages.
+ * The dispatcher routes present leaves to the protection fault handler.
  */
 /*
  * DEMAND_FAULT_TLB_CONTRACT:
@@ -2320,8 +2320,9 @@ int handle_present_page_fault(task_t *t, uint64_t stval,
     pte_t *pte = pt_lookup_leaf(mm->pgdir, stval, NULL, NULL, NULL);
     int allowed = pte && (*pte & PTE_V) && arch_pte_is_leaf(*pte) &&
                   (*pte & PTE_U);
-    int retry_cow = allowed && access == MM_FAULT_ACCESS_WRITE &&
-                    (*pte & PTE_COW);
+    int repair_write = allowed && access == MM_FAULT_ACCESS_WRITE &&
+        ((*pte & PTE_COW) ||
+         ((*pte & PTE_W) && (*pte & PTE_D) != PTE_D));
     if (allowed) {
         if (access == MM_FAULT_ACCESS_WRITE)
             allowed = (*pte & PTE_W) != 0;
@@ -2350,11 +2351,11 @@ int handle_present_page_fault(task_t *t, uint64_t stval,
      * the correct one: a clean SIGSEGV naming a mapping the process was never
      * allowed to execute.
      */
-    if (allowed || retry_cow) {
+    if (allowed || repair_write) {
         mm_seg_t *vma = mm_seg_find(mm, stval);
         if (vma && !fault_access_allowed(vma->vm_flags, access)) {
             allowed = 0;
-            retry_cow = 0;
+            repair_write = 0;
         }
     }
 
@@ -2363,14 +2364,13 @@ int handle_present_page_fault(task_t *t, uint64_t stval,
      * page whose R bit is clear.  Mark the leaf referenced so the retry
      * does not re-fault; the TLB flush below drops the stale entry.
      */
-    if (allowed && pte)
+    if (allowed && !repair_write)
         *pte |= PTE_A;
     spin_unlock(&mm->lock);
 
-    /* A concurrent fork can write-protect a leaf between the initial COW
-     * attempt and demand-fault recheck. Resolve that new COW state rather
-     * than rejecting a write the VMA permits. */
-    if (retry_cow)
+    /* The write transaction revalidates the leaf after serializing with
+     * fork shootdown, then breaks COW or restores the dirty bit. */
+    if (repair_write)
         return handle_cow_fault(t, stval);
     if (!allowed)
         return -1;

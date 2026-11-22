@@ -18,6 +18,7 @@
 #include "fs/vfs/mount.h"
 #include "fs/vfs/mntns.h"
 #include "fs/vfs/path.h"
+#include "fs/vfs/path_walk_state.h"
 #include "fs/vfs/stat_perm.h"
 #include "fs/vfs/mutate_state.h"
 #include "fs/file.h"
@@ -186,6 +187,11 @@ static int vfs_install_open_fd(vfile_t *vf, int fd_flags, bool *finish_fifo)
     return fdtable_install_current_vfile(vf, fd_flags);
 }
 
+static bool vfs_exclusive_create(int flags)
+{
+    return (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+}
+
 static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
 {
     task_t *task = NULL;
@@ -202,7 +208,7 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
         proc_put(task);
         return -ENOENT;
     }
-    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+    if (vfs_exclusive_create(flags)) {
         vfs_put_file(vf);
         proc_put(task);
         return -EEXIST;
@@ -377,7 +383,9 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
 
     char resolved[MAX_PATH_LEN];
     int lookup_err = 0;
-    vnode_t *vn = vnode_lookup_path_openat2(requested, root, root, 0,
+    bool exclusive = vfs_exclusive_create(flags);
+    uint64_t walk_flags = exclusive ? VFS_WALK_NOFOLLOW_FINAL : 0;
+    vnode_t *vn = vnode_lookup_path_openat2(requested, root, root, walk_flags,
                                             resolved, sizeof(resolved), &lookup_err);
     if (lookup_err) vfs_set_lookup_errno(lookup_err);
     /* A successful walk already resolved the mount and pinned the vnode. */
@@ -388,6 +396,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
         ((mode & S_IFMT) == S_IFDIR ? VFS_FT_DIR : VFS_FT_REGULAR);
     int lr = vfs_landlock_open(resolved, flags, type);
     if (lr < 0) { vnode_put(vn); return lr; }
+    if (vn && exclusive) { vnode_put(vn); return -EEXIST; }
     if (!vn) {
         if (vfs_lookup_errno() && !(flags & O_CREAT))
             return vfs_lookup_errno();
@@ -600,12 +609,15 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
 
     char resolved[MAX_PATH_LEN];
     int lookup_err = 0;
-    vnode_t *vn = vnode_lookup_path_openat2(logical, start, root, resolve,
+    bool exclusive = vfs_exclusive_create(flags);
+    uint64_t walk_flags = exclusive ? resolve | VFS_WALK_NOFOLLOW_FINAL : resolve;
+    vnode_t *vn = vnode_lookup_path_openat2(logical, start, root, walk_flags,
                                             resolved, sizeof(resolved), &lookup_err);
     int type = vn ? vn->type :
         ((mode & S_IFMT) == S_IFDIR ? VFS_FT_DIR : VFS_FT_REGULAR);
     int lr = vfs_landlock_open(resolved, flags, type);
     if (lr < 0) { vnode_put(vn); return lr; }
+    if (vn && exclusive) { vnode_put(vn); return -EEXIST; }
 
     if (!vn) {
         if (lookup_err == -ENOENT && (flags & O_CREAT)) {

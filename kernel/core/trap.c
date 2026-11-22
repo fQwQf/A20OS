@@ -328,7 +328,6 @@ static void user_trap_handler(trap_context_t *ctx) {
     } else {
         reg_t code = scause & CAUSE_CODE_MASK;
         task_t *cur = current;
-        uint32_t user_insn = 0;
         if (code == CAUSE_ECALL_U) {
             if (cur) cur->fault_storm_count = 0;
 #ifndef ARCH_TRAP_PRESERVES_ADDR_SPACE_TOKEN
@@ -393,31 +392,14 @@ static void user_trap_handler(trap_context_t *ctx) {
 #ifndef ARCH_TRAP_PRESERVES_ADDR_SPACE_TOKEN
         TRAP_CTX_KScratch0(ctx) = arch_read_addr_space_token();
 #endif
-        /* Instruction bytes are only diagnostic input for fault/illegal
-         * paths.  Looking up and copying sepc on every successful ecall made
-         * the syscall hot path perform an unrelated page-table walk. */
-        int have_user_insn = fetch_user_insn(cur, sepc, &user_insn);
         if (code == CAUSE_LOAD_PAGE_FAULT || code == CAUSE_STORE_PAGE_FAULT || code == CAUSE_INSN_PAGE_FAULT) {
-            if (code == CAUSE_STORE_PAGE_FAULT) {
-                if (handle_cow_fault(cur, stval) == 0) {
-                    signal_deliver_user(ctx);
-                    return;
-                }
-            }
             enum mm_fault_access access =
                 code == CAUSE_STORE_PAGE_FAULT ? MM_FAULT_ACCESS_WRITE :
                 code == CAUSE_INSN_PAGE_FAULT ? MM_FAULT_ACCESS_EXEC :
                                                 MM_FAULT_ACCESS_READ;
-            /*
-             * No separate present-PTE pass before demand paging: for a not-
-             * present leaf (the dominant rustc/LLVM arena case) that pass only
-             * repeated the mm lock + page walk that handle_cow_fault and
-             * handle_demand_fault_access already pay.  A present leaf that
-             * needs a permission/accessed fix is caught by the second present
-             * check below, which also covers the race where another thread
-             * completes the same mapping while demand paging dropped the lock
-             * for file I/O.
-             */
+            /* The MM dispatcher distinguishes missing mappings from
+             * present leaves. Resolve COW or dirty-bit faults only after
+             * finding a present leaf that needs write repair. */
             if (handle_demand_fault_access(cur, stval, access) == 0) {
                 signal_deliver_user(ctx);
                 return;
@@ -455,7 +437,9 @@ static void user_trap_handler(trap_context_t *ctx) {
                 printf("SIGSEGV: !!! user fault on KERNEL address stval=0x%lx (kernel page leak)\n",
                        (unsigned long)stval);
             arch_dump_trap_ring();
-            if (have_user_insn)
+            /* A repaired fault never needs to walk the instruction mapping. */
+            uint32_t user_insn;
+            if (fetch_user_insn(cur, sepc, &user_insn))
                 kerr("  insn@sepc=0x%08x\n", user_insn);
             dump_trap_context(ctx);
             kerr("  [FAULT-VA] stval=0x%lx\n", (unsigned long)stval);
@@ -501,7 +485,6 @@ static void user_trap_handler(trap_context_t *ctx) {
              * every expected user fault to the serial console; default/unhandled
              * signals are still reported by deliver_user_sync_signal().
              */
-            (void)have_user_insn;
             if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
                 return;
             proc_exit_group(-SIGSEGV);
@@ -516,7 +499,8 @@ static void user_trap_handler(trap_context_t *ctx) {
         } else if (code == CAUSE_INSN_FAULT || code == CAUSE_LOAD_FAULT || code == CAUSE_STORE_FAULT) {
             printf("ADE/ALE: pid=%d sepc=0x%lx stval=0x%lx code=%lu\n",
                   cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval, (unsigned long)code);
-            if (have_user_insn)
+            uint32_t user_insn;
+            if (fetch_user_insn(cur, sepc, &user_insn))
                 kerr("  insn@sepc=0x%08x\n", user_insn);
             dump_fault_pte(cur, sepc);
             dump_trap_context(ctx);
@@ -524,6 +508,8 @@ static void user_trap_handler(trap_context_t *ctx) {
                 return;
             proc_exit_group(-SIGSEGV);
         } else if (code == CAUSE_ILLEGAL_INSN) {
+            uint32_t user_insn;
+            int have_user_insn = fetch_user_insn(cur, sepc, &user_insn);
             printf("SIGILL: pid=%d sepc=0x%lx stval=0x%lx",
                   cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval);
 #ifdef CONFIG_TRAP_ESR_DIAG
