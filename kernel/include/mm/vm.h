@@ -353,7 +353,7 @@ typedef struct mm_struct {
     size_t seg_index_count;
     uint8_t seg_index_state; /* 0=dirty, 1=valid, 2=allocation fallback */
     size_t seg_index_hint; /* recent covering slot; index only, never a VMA ref */
-    size_t seg_index_region_hints[4]; /* covering slots for other hot regions */
+    size_t seg_index_region_hints[16]; /* covering slots for other hot regions */
     mm_seg_t *deferred_vma;   /* released only after the last holder drops it */
     /*
      * Protects deferred_vma only.  Deliberately separate from mm->lock so a

@@ -1242,7 +1242,20 @@ void a20_net_recv_wakeq_flush(void *wq) {
 }
 
 void a20_net_recv_consumed(void *sp, size_t stream_bytes, int queue_reopened) {
-    net_inet_rx_consumed(sp, stream_bytes, queue_reopened != 0);
+    net_socket_t *s = sp;
+    if (queue_reopened && s->domain == AF_UNIX && s->type == SOCK_STREAM) {
+        /* A direct sender sleeps on this receive socket's queue. Poll
+         * watches the sending socket, so a full-to-writable transition
+         * must also reach that peer's own write wait queue. */
+        uint64_t flags = net_sock_lock(s);
+        net_socket_t *sender = net_socket_ref(s->peer);
+        net_sock_unlock(s, flags);
+        if (sender) {
+            wait_queue_wake_all(&sender->write_waitq, 0, PROC_WAKE_EVENT);
+            net_socket_free(sender);
+        }
+    }
+    net_inet_rx_consumed(s, stream_bytes, queue_reopened != 0);
 }
 
 int a20_net_recv_park(void *sp, uint64_t wait_deadline, int channel,
