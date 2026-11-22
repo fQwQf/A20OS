@@ -993,18 +993,13 @@ static bool ext4_has_extra_times(const ext4_inode_t *inode)
 
 int ext4_stat(vnode_t *vn, kstat_t *st) {
     ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)vn->fs_data;
-    uint64_t sz = p->file_size;
-    if (vn->size > sz)
-        sz = vn->size;
     ext4_inode_t dinode;
     memset(&dinode, 0, sizeof(dinode));
-    if (ext4_read_inode(p->sb, p->inode_num, &dinode) == 0) {
-        uint64_t disk_size = ext4_inode_size(&dinode);
-        if (disk_size > sz)
-            sz = disk_size;
-        p->file_size = sz;
-        vn->size = sz;
-    }
+    int inode_read = ext4_read_inode(p->sb, p->inode_num, &dinode);
+    uint64_t sz = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
+    if (vn->type != VFS_FT_REGULAR && inode_read == 0 &&
+        sz < ext4_inode_size(&dinode))
+        sz = ext4_inode_size(&dinode);
     memset(st, 0, sizeof(*st));
     st->st_ino  = vn->ino;
     st->st_size = sz;

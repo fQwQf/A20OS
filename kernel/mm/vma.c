@@ -622,6 +622,22 @@ mm_seg_t *mm_seg_find(mm_struct_t *mm, vaddr_t addr)
                 return v;
             }
         }
+        /* Syscalls often alternate between stack arguments and heap buffers.
+         * Keep the sequential hint above and give other regions independent
+         * slots. A position can outlive index reshuffling: the current
+         * bounds and covering interval are checked on every use. */
+        size_t region = addr / (32 * PAGE_SIZE);
+        size_t bucket = (region ^ (region >> 2) ^ (region >> 4)) & 3;
+        size_t *region_hint = &mm->seg_index_region_hints[bucket];
+        size_t alternate = __atomic_load_n(region_hint, __ATOMIC_RELAXED);
+        if (alternate != hint && alternate < mm->seg_index_count) {
+            steps++;
+            mm_seg_t *v = slots[alternate];
+            if (v->start <= addr && addr < v->end) {
+                a20_perf_add(A20_PERF_VMA_LOOKUP_STEPS, steps);
+                return v;
+            }
+        }
         /* The last entry starting at or below `addr`; it covers `addr` only if
          * it has not ended. */
         size_t lo = 0;
@@ -638,6 +654,7 @@ mm_seg_t *mm_seg_find(mm_struct_t *mm, vaddr_t addr)
             mm_seg_t *v = slots[lo - 1];
             steps++;
             if (addr < v->end) {
+                __atomic_store_n(region_hint, lo - 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&mm->seg_index_hint, lo - 1,
                                  __ATOMIC_RELAXED);
                 a20_perf_add(A20_PERF_VMA_LOOKUP_STEPS, steps);
