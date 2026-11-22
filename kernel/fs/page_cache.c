@@ -63,7 +63,7 @@ extern page_cache_page_t *a20_pagecache_get_transaction(
     int (*)(uint32_t), void (*)(size_t));
 extern long a20_pagecache_read_transaction(
     void *, size_t, size_t, uint8_t *, size_t,
-    int (*)(void *, uint64_t, size_t, uint8_t *, size_t),
+    size_t (*)(void *, size_t, uint8_t *, size_t),
     page_cache_page_t *(*)(void *, uint64_t, int),
     int (*)(void *, page_cache_page_t *),
     int (*)(void *, page_cache_page_t *),
@@ -147,14 +147,20 @@ extern int a20_pagecache_fill_one_transaction(
 extern int a20_pagecache_fill_many_transaction(
     void *, page_cache_page_t **, size_t, size_t,
     void (*)(void *, page_cache_page_t *), void (*)(void *, page_cache_page_t *),
-    int (*)(void *, page_cache_page_t *), uint64_t (*)(void *, page_cache_page_t *),
-    int (*)(void *, page_cache_page_t *, uint64_t),
-    int (*)(void *, page_cache_page_t *, uint8_t *),
-    int (*)(void *, uint64_t, uint8_t *, size_t),
-    uint8_t *(*)(void *, size_t), void (*)(void *, uint8_t *));
+    int (*)(void *, page_cache_page_t *), int (*)(void *, page_cache_page_t *),
+    int (*)(void *, uint64_t, uint8_t *, size_t, int),
+    uint8_t *(*)(void *, size_t), void (*)(void *, uint8_t *),
+    void (*)(page_cache_page_t **, uint64_t *, size_t),
+    int (*)(page_cache_page_t **, const uint64_t *, size_t));
+extern size_t a20_pagecache_get_free_run(
+    void *, vnode_t *, uint64_t, page_cache_page_t **, size_t,
+    page_cache_page_t **, page_cache_page_t *, page_cache_page_t **, size_t *, size_t *,
+    uint64_t (*)(void *), void (*)(void *, uint64_t),
+    uint64_t (*)(void *, uint32_t), void (*)(void *, uint32_t, uint64_t),
+    void (*)(void *, page_cache_page_t *), void (*)(void *, void *), void (*)(size_t));
 extern int a20_pagecache_readahead_transaction(
     void *, page_cache_page_t *, size_t, size_t,
-    page_cache_page_t *(*)(void *, uint64_t, int),
+    size_t (*)(void *, uint64_t, page_cache_page_t **, size_t),
     int (*)(void *, page_cache_page_t **, size_t),
     void (*)(void *, page_cache_page_t *), void (*)(void *, size_t));
 extern vnode_t *a20_pagecache_reclaim_clean(
@@ -245,6 +251,7 @@ static page_cache_page_t *g_page_chunks[PAGE_CACHE_CHUNKS];
  * would not.  Allocated lazily on first use and retained afterwards. */
 #define PAGE_CACHE_READAHEAD_BUFFERS 4
 static void *g_readahead_buffers[PAGE_CACHE_READAHEAD_BUFFERS];
+static void *g_sequential_buffer;
 static spinlock_t g_readahead_buffer_lock = SPINLOCK_INIT;
 /* End of the previous read(2), per open file, for the readahead gate below. */
 #define PAGE_CACHE_READ_STATE_STRIPES 64
@@ -254,6 +261,13 @@ struct page_cache_read_state {
 };
 static struct page_cache_read_state
     g_read_state[PAGE_CACHE_READ_STATE_STRIPES];
+#if PAGE_CACHE_SEQUENTIAL_PAGES > PAGE_CACHE_READAHEAD_PAGES
+/* Hints on cold fills only. The frontier is measured in file pages. */
+static struct {
+    uint64_t identity;
+    uint64_t next_index;
+} g_readahead_frontiers[PAGE_CACHE_READ_STATE_STRIPES];
+#endif
 static size_t g_allocated_pages;
 static size_t g_page_limit;
 static page_cache_page_t *g_free_pages;
@@ -283,6 +297,7 @@ static int g_initialized;
 
 static int page_cache_writeback_some(size_t max_pages);
 static page_cache_page_t *page_cache_file_get(void *, uint64_t, int);
+static size_t page_cache_file_get_window(void *, uint64_t, page_cache_page_t **, size_t);
 static void page_cache_file_put(void *, page_cache_page_t *);
 static int page_cache_fill_window(void *, page_cache_page_t **, size_t);
 static void page_cache_readahead_perf(void *, size_t);
@@ -412,9 +427,22 @@ static int page_cache_grow_internal(int force)
         return -ENOMEM;
     }
 
+    pfn_t run_pfn = PFN_NONE;
+#ifdef CONFIG_64BIT
+    /* Opportunistically populate the chunk with an ordered frame run.
+     * Split ownership up front so frames can still be reclaimed singly. */
+    _Static_assert((PAGE_CACHE_CHUNK_PAGES & (PAGE_CACHE_CHUNK_PAGES - 1)) == 0,
+                   "page-cache chunk must be a power of two");
+    int order = __builtin_ctz(PAGE_CACHE_CHUNK_PAGES);
+    run_pfn = pfa_alloc_flags(order, 0);
+    if (run_pfn != PFN_NONE && pfa_split_allocated(run_pfn, order) < 0) {
+        pfa_free(run_pfn, order);
+        run_pfn = PFN_NONE;
+    }
+#endif
     size_t initialized = 0;
     for (; initialized < PAGE_CACHE_CHUNK_PAGES; initialized++) {
-        chunk[initialized].pfn = pfa_alloc_page();
+        chunk[initialized].pfn = run_pfn == PFN_NONE ? pfa_alloc_page() : run_pfn + initialized;
         if (chunk[initialized].pfn == PFN_NONE)
             break;
         chunk[initialized].data = pfn_to_virt(chunk[initialized].pfn);
@@ -440,7 +468,9 @@ static int page_cache_grow_internal(int force)
     for (size_t i = 0; i < PAGE_CACHE_CHUNK_PAGES; i++) {
         chunk[i].accessed = 0;
         lru_insert_tail(&chunk[i]);
-        free_insert_locked(&chunk[i]);
+        /* The free stack is LIFO. Make a fresh run come out in PFN order. */
+        size_t free_index = run_pfn == PFN_NONE ? i : PAGE_CACHE_CHUNK_PAGES - 1 - i;
+        free_insert_locked(&chunk[free_index]);
     }
     g_allocated_pages += PAGE_CACHE_CHUNK_PAGES;
     spin_unlock_irqrestore(&g_page_cache_lock, flags);
@@ -591,12 +621,18 @@ int page_cache_is_uptodate(page_cache_page_t *page)
     return __atomic_load_n(&page->uptodate, __ATOMIC_ACQUIRE) != 0;
 }
 
-static int publish_uptodate(page_cache_page_t *page, uint64_t invalidate_gen)
+static int publish_uptodate_locked(page_cache_page_t *page, uint64_t invalidate_gen)
 {
-    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     int unchanged = page->valid && page->invalidate_gen == invalidate_gen;
     if (unchanged)
         __atomic_store_n(&page->uptodate, 1, __ATOMIC_RELEASE);
+    return unchanged;
+}
+
+static int publish_uptodate(page_cache_page_t *page, uint64_t invalidate_gen)
+{
+    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
+    int unchanged = publish_uptodate_locked(page, invalidate_gen);
     spin_unlock_irqrestore(&g_page_cache_lock, flags);
     return unchanged;
 }
@@ -625,6 +661,26 @@ static int page_cache_fill_publish(void *ctx, page_cache_page_t *page,
                                    uint64_t generation)
 { (void)ctx; return publish_uptodate(page, generation); }
 
+static void page_cache_fill_snapshot_run(page_cache_page_t **pages,
+                                         uint64_t *generations, size_t count)
+{
+    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
+    for (size_t i = 0; i < count; i++)
+        generations[i] = pages[i]->invalidate_gen;
+    spin_unlock_irqrestore(&g_page_cache_lock, flags);
+}
+
+static int page_cache_fill_publish_run(page_cache_page_t **pages,
+                                       const uint64_t *generations, size_t count)
+{
+    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
+    int unchanged = 1;
+    for (size_t i = 0; i < count; i++)
+        unchanged &= publish_uptodate_locked(pages[i], generations[i]);
+    spin_unlock_irqrestore(&g_page_cache_lock, flags);
+    return unchanged;
+}
+
 static int page_cache_fill_read_one(void *ctx, page_cache_page_t *page,
                                     uint8_t *data)
 {
@@ -650,60 +706,81 @@ static int page_cache_fill_read_one(void *ctx, page_cache_page_t *page,
     return result;
 }
 
+static int page_cache_fill_single(void *ctx, page_cache_page_t *page)
+{
+    return a20_pagecache_fill_one_transaction(
+        ctx, page, page_cache_fill_lock, page_cache_fill_unlock,
+        page_cache_fill_ready, page_cache_fill_generation,
+        page_cache_fill_publish, page_cache_fill_read_one);
+}
+
 int page_cache_fill_vfile_page(vfile_t *vf, page_cache_page_t *page)
 {
     if (!vf || !vf->ops || !vf->ops->read || !vf->ops->lseek)
         return -EINVAL;
-    return a20_pagecache_fill_one_transaction(
-        vf, page, page_cache_fill_lock, page_cache_fill_unlock,
-        page_cache_fill_ready, page_cache_fill_generation,
-        page_cache_fill_publish, page_cache_fill_read_one);
+    return page_cache_fill_single(vf, page);
 }
 
 /* Fill an ascending, contiguous private-file fault window.  Filesystems with
  * readpages support receive a linear buffer and can merge physical disk I/O;
  * the data is scattered into the pinned cache pages only after the read. */
-static void *readahead_buffer_take(size_t bytes)
+static void *readahead_buffer_take(int order)
 {
+    bool sequential = order > PAGE_CACHE_READAHEAD_ORDER;
+    void **slots = sequential ? &g_sequential_buffer : g_readahead_buffers;
+    size_t count = sequential ? 1 : PAGE_CACHE_READAHEAD_BUFFERS;
     uint64_t flags = spin_lock_irqsave(&g_readahead_buffer_lock);
-    for (size_t i = 0; i < PAGE_CACHE_READAHEAD_BUFFERS; i++) {
-        if (g_readahead_buffers[i]) {
-            void *buffer = g_readahead_buffers[i];
-            g_readahead_buffers[i] = NULL;
+    for (size_t i = 0; i < count; i++) {
+        if (slots[i]) {
+            void *buffer = slots[i];
+            slots[i] = NULL;
             spin_unlock_irqrestore(&g_readahead_buffer_lock, flags);
             return buffer;
         }
     }
     spin_unlock_irqrestore(&g_readahead_buffer_lock, flags);
-    return kmalloc(bytes);
+    pfn_t pfn = pfa_alloc_flags(order, 0);
+    return pfn != PFN_NONE ? pfn_to_virt(pfn) : NULL;
 }
 
-static void readahead_buffer_return(void *buffer)
+static void readahead_buffer_return(void *buffer, int order)
 {
+    bool sequential = order > PAGE_CACHE_READAHEAD_ORDER;
+    void **slots = sequential ? &g_sequential_buffer : g_readahead_buffers;
+    size_t count = sequential ? 1 : PAGE_CACHE_READAHEAD_BUFFERS;
     uint64_t flags = spin_lock_irqsave(&g_readahead_buffer_lock);
-    for (size_t i = 0; i < PAGE_CACHE_READAHEAD_BUFFERS; i++) {
-        if (!g_readahead_buffers[i]) {
-            g_readahead_buffers[i] = buffer;
+    for (size_t i = 0; i < count; i++) {
+        if (!slots[i]) {
+            slots[i] = buffer;
             spin_unlock_irqrestore(&g_readahead_buffer_lock, flags);
             return;
         }
     }
     spin_unlock_irqrestore(&g_readahead_buffer_lock, flags);
-    kfree(buffer);
+    pfa_free(virt_to_pfn(buffer), order);
 }
 
 static int page_cache_fill_read_many(void *ctx, uint64_t first_index,
-                                     uint8_t *buffer, size_t bytes)
+                                     uint8_t *buffer, size_t bytes, int direct)
 {
     vfile_t *vf = ctx;
-    return vf->vnode->ops->readpages(vf->vnode, first_index, buffer, bytes);
+    int result = vf->vnode->ops->readpages(vf->vnode, first_index, buffer, bytes);
+    if (direct && result >= 0)
+        a20_perf_add(A20_PERF_PAGE_CACHE_DIRECT_FILL_PAGES, bytes / PAGE_SIZE);
+    return result;
 }
 
 static uint8_t *page_cache_fill_take_buffer(void *ctx, size_t bytes)
-{ (void)ctx; return readahead_buffer_take(bytes); }
+{ (void)ctx; (void)bytes; return readahead_buffer_take(PAGE_CACHE_READAHEAD_ORDER); }
 
 static void page_cache_fill_return_buffer(void *ctx, uint8_t *buffer)
-{ (void)ctx; readahead_buffer_return(buffer); }
+{ (void)ctx; readahead_buffer_return(buffer, PAGE_CACHE_READAHEAD_ORDER); }
+
+static uint8_t *page_cache_fill_take_sequential(void *ctx, size_t bytes)
+{ (void)ctx; (void)bytes; return readahead_buffer_take(PAGE_CACHE_SEQUENTIAL_ORDER); }
+
+static void page_cache_fill_return_sequential(void *ctx, uint8_t *buffer)
+{ (void)ctx; readahead_buffer_return(buffer, PAGE_CACHE_SEQUENTIAL_ORDER); }
 
 int page_cache_fill_vfile_pages(vfile_t *vf, page_cache_page_t **pages,
                                 size_t count)
@@ -714,22 +791,24 @@ int page_cache_fill_vfile_pages(vfile_t *vf, page_cache_page_t **pages,
         if (!vf->ops || !vf->ops->read || !vf->ops->lseek)
             return -EINVAL;
     }
+    bool sequential = count > PAGE_CACHE_READAHEAD_PAGES;
+    size_t limit = sequential ? PAGE_CACHE_SEQUENTIAL_PAGES : PAGE_CACHE_READAHEAD_PAGES;
     return a20_pagecache_fill_many_transaction(
-        vf, pages, count, PAGE_CACHE_READAHEAD_PAGES,
+        vf, pages, count, limit,
         page_cache_fill_lock, page_cache_fill_unlock, page_cache_fill_ready,
-        page_cache_fill_generation, page_cache_fill_publish,
-        page_cache_fill_read_one,
+        page_cache_fill_single,
         vf->vnode->ops && vf->vnode->ops->readpages ?
             page_cache_fill_read_many : NULL,
-        page_cache_fill_take_buffer, page_cache_fill_return_buffer);
+        sequential ? page_cache_fill_take_sequential : page_cache_fill_take_buffer,
+        sequential ? page_cache_fill_return_sequential : page_cache_fill_return_buffer,
+        page_cache_fill_snapshot_run, page_cache_fill_publish_run);
 }
 
 /*
  * Ordinary read(2) used to fill one 4 KiB page at a time even when the
  * filesystem provided readpages().  Compiler inputs are predominantly
- * sequential and the ext4 implementation can merge a contiguous 128 KiB
- * window into one block request, so populate the forward window on a cold
- * page.  The caller already pins pages[0]; pins acquired here are dropped
+ * sequential and ext4 can merge a contiguous window into one block
+ * request, so populate the forward window on a cold page.  The caller already pins pages[0]; pins acquired here are dropped
  * before returning and all publication remains protected by the existing
  * per-page fill locks.
  */
@@ -737,10 +816,26 @@ static int page_cache_readahead_vfile(vfile_t *vf,
                                       page_cache_page_t *first,
                                       size_t file_size)
 {
-    return a20_pagecache_readahead_transaction(
-        vf, first, file_size, PAGE_CACHE_READAHEAD_PAGES,
-        page_cache_file_get, page_cache_fill_window, page_cache_file_put,
+    size_t window = PAGE_CACHE_READAHEAD_PAGES;
+#if PAGE_CACHE_SEQUENTIAL_PAGES > PAGE_CACHE_READAHEAD_PAGES
+    unsigned stripe = ((uintptr_t)vf >> 4) & (PAGE_CACHE_READ_STATE_STRIPES - 1);
+    /* The first miss just past a previous window is evidence of forward
+     * progress. Restart at the small window if the hint does not match. */
+    if (__atomic_load_n(&g_readahead_frontiers[stripe].next_index, __ATOMIC_ACQUIRE) == first->index &&
+        __atomic_load_n(&g_readahead_frontiers[stripe].identity, __ATOMIC_RELAXED) == vf->identity)
+        window = PAGE_CACHE_SEQUENTIAL_PAGES;
+    __atomic_store_n(&g_readahead_frontiers[stripe].identity, vf->identity, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_readahead_frontiers[stripe].next_index, first->index + window,
+                     __ATOMIC_RELEASE);
+#endif
+    int result = a20_pagecache_readahead_transaction(
+        vf, first, file_size, window,
+        page_cache_file_get_window, page_cache_fill_window, page_cache_file_put,
         page_cache_readahead_perf);
+    /* An error in the speculative tail need not fail the demanded page. */
+    if (result < 0 && window > PAGE_CACHE_READAHEAD_PAGES)
+        return page_cache_fill_vfile_page(vf, first);
+    return result;
 }
 
 /* Where the previous read(2) on this open file stopped, striped by vfile
@@ -780,6 +875,33 @@ pfn_t page_cache_pfn(page_cache_page_t *page)
 static page_cache_page_t *page_cache_file_get(void *ctx, uint64_t index, int create)
 { vfile_t *vf=ctx; return page_cache_get(vf->vnode,index,create); }
 
+static size_t page_cache_file_get_window(void *ctx, uint64_t index,
+                                         page_cache_page_t **pages, size_t count)
+{
+    vfile_t *vf = ctx;
+    size_t done = 0;
+    while (done < count) {
+        size_t selected = a20_pagecache_get_free_run(
+            &g_page_cache_lock, vf->vnode, index + done, pages + done, count - done,
+            g_hash, &g_lru_head, &g_free_pages, &g_valid_pages, (size_t *)g_bucket_pinned,
+            page_cache_get_global_lock, page_cache_get_global_unlock,
+            page_cache_get_bucket_lock, page_cache_get_bucket_unlock,
+            page_cache_get_zero, page_cache_get_vnode_get, page_cache_state_scan_bridge);
+        if (!selected)
+            break;
+        done += selected;
+    }
+    /* Growth and reclaim can block. Keep their scalar acquisition path
+     * for the remainder of a window that exhausted the free list. */
+    while (done < count) {
+        page_cache_page_t *page = page_cache_get(vf->vnode, index + done, 1);
+        if (!page)
+            break;
+        pages[done++] = page;
+    }
+    return done;
+}
+
 /* The returned page stays protected by its bucket lock until the copy ends. */
 static page_cache_page_t *page_cache_lock_ready(vnode_t *vn, uint64_t index,
                                                 uint32_t *bucket, uint64_t *flags)
@@ -799,35 +921,34 @@ static page_cache_page_t *page_cache_lock_ready(vnode_t *vn, uint64_t index,
     return page;
 }
 
-static int page_cache_file_read_cached(void *ctx, uint64_t index, size_t offset,
-                                       uint8_t *dst, size_t count)
+static size_t page_cache_file_read_cached(void *ctx, size_t position,
+                                          uint8_t *buf, size_t count)
 {
     vfile_t *vf = ctx;
-    uint32_t bucket;
-    uint64_t flags;
-    page_cache_page_t *page = page_cache_lock_ready(vf->vnode, index, &bucket, &flags);
-    if (!page)
-        return 0;
-    if (dst)
-        memcpy(dst, (const uint8_t *)page->data + offset, count);
-    page_cache_state_bucket_unlock(bucket, flags);
-    return 1;
+    size_t done = 0;
+    while (done < count) {
+        size_t pos = position + done;
+        uint32_t bucket;
+        uint64_t flags;
+        page_cache_page_t *page = page_cache_lock_ready(vf->vnode, pos / PAGE_SIZE,
+                                                        &bucket, &flags);
+        if (!page)
+            break;
+        size_t page_off = pos & (PAGE_SIZE - 1);
+        size_t chunk = MIN(count - done, PAGE_SIZE - page_off);
+        if (buf)
+            memcpy(buf + done, (const uint8_t *)page->data + page_off, chunk);
+        page_cache_state_bucket_unlock(bucket, flags);
+        done += chunk;
+    }
+    return done;
 }
 
 size_t page_cache_copy_ready(vfile_t *vf, char *buf, size_t position, size_t count)
 {
-    size_t done = 0;
-    while (done < count) {
-        size_t pos = position + done;
-        size_t page_off = pos & (PAGE_SIZE - 1);
-        size_t chunk = MIN(count - done, PAGE_SIZE - page_off);
-        if (!page_cache_file_read_cached(vf, pos / PAGE_SIZE, page_off,
-                                         (uint8_t *)buf + done, chunk))
-            break;
-        done += chunk;
-    }
+    size_t done = page_cache_file_read_cached(vf, position, (uint8_t *)buf, count);
     if (done)
-        page_cache_record_read_end(vf, position + done);
+        page_cache_record_read_end(vf, (position + done - 1) / PAGE_SIZE);
     return done;
 }
 

@@ -10,6 +10,7 @@
 #include "core/consts.h"
 #include "core/defs.h"
 #include "core/sync.h"
+#include "core/timekeeping.h"
 #include "fs/vfs/dcache.h"
 #include "proc/proc.h"
 #include "drivers/core/driver_core.h"
@@ -25,6 +26,12 @@ extern int  uart_getc(void);
 
 
 typedef struct devfs_dyn_s devfs_dyn_t;
+
+/* A static discard node gets its birth times once across mount views.
+ * Explicit timestamp changes still override these defaults in the VFS. */
+static spinlock_t g_devfs_birth_lock = SPINLOCK_INIT;
+static uint64_t g_devfs_birth[2];
+static bool g_devfs_birth_initialized;
 
 static vnode_ops_t g_devfs_ops;
 static int devfs_name_is_static(const char *name);
@@ -1274,6 +1281,12 @@ static int devfs_stat(vnode_t *vn, kstat_t *st) {
     } else {
         fill_char_kstat(st, node->rdev);
     }
+    if (node->kind == DEVFS_NULL || node->kind == DEVFS_ZERO) {
+        uint64_t flags = spin_lock_irqsave(&g_devfs_birth_lock);
+        st->st_atime = st->st_mtime = st->st_ctime = g_devfs_birth[0];
+        st->st_atime_nsec = st->st_mtime_nsec = st->st_ctime_nsec = g_devfs_birth[1];
+        spin_unlock_irqrestore(&g_devfs_birth_lock, flags);
+    }
     return 0;
 }
 
@@ -1570,6 +1583,12 @@ vfile_t *devfs_create_stdio(int fd) {
 }
 
 vnode_t *devfs_mount(void) {
+    uint64_t flags = spin_lock_irqsave(&g_devfs_birth_lock);
+    if (!g_devfs_birth_initialized) {
+        timekeeping_get_realtime(g_devfs_birth);
+        g_devfs_birth_initialized = true;
+    }
+    spin_unlock_irqrestore(&g_devfs_birth_lock, flags);
     tty_console_init();
     devfs_static_index_build();
     memset(&g_stdin_file, 0, sizeof(g_stdin_file));
