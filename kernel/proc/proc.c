@@ -750,6 +750,9 @@ int proc_alloc_user_image(uintptr_t entry, vaddr_t sp, pt_root_t *pgdir,
         mm_arch_context_init(mm);
         refcount_set(&mm->refcount, 1);
         mm->mmap        = mmap;
+#ifndef CONFIG_NOMMU
+        mm_file_maps_adopt(mm);
+#endif
 #ifdef CONFIG_NOMMU
         if (nommu_allocs && num_nommu_allocs > 0) {
             mm->num_nommu_allocs = num_nommu_allocs < NOMMU_ALLOC_MAX ?

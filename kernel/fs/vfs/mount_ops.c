@@ -25,6 +25,7 @@
 #include "fs/devfs.h"
 #include "fs/procfs.h"
 #include "fs/mount_setup.h"
+#include "mm/vm.h"
 #include "proc/proc.h"
 #include "core/string.h"
 #include "core/stdio.h"
@@ -648,13 +649,31 @@ int vfs_umount(const char *path) {
 }
 
 /* Truncate */
+int vfs_truncate_vnode(vnode_t *vn, size_t size)
+{
+    mutex_lock(&vn->write_lock);
+#ifndef CONFIG_NOMMU
+    __atomic_fetch_add(&vn->file_resize_seq, 1, __ATOMIC_ACQ_REL);
+#endif
+    int result = vn->ops->truncate(vn, size);
+    if (result == 0) {
+#ifndef CONFIG_NOMMU
+        mm_file_truncate(vn, size);
+#endif
+        page_cache_truncate(vn, size);
+    }
+#ifndef CONFIG_NOMMU
+    __atomic_fetch_add(&vn->file_resize_seq, 1, __ATOMIC_RELEASE);
+#endif
+    mutex_unlock(&vn->write_lock);
+    return result;
+}
+
 int vfs_truncate(const char *path, size_t size) {
     vnode_t *vn = vfs_resolve(path);
     if (!vn) return -ENOENT;
     int r = -ENOSYS;
-    if (vn->ops && vn->ops->truncate) r = vn->ops->truncate(vn, size);
-    if (r == 0)
-        page_cache_truncate(vn, size);
+    if (vn->ops && vn->ops->truncate) r = vfs_truncate_vnode(vn, size);
     vnode_put(vn);
     return r;
 }
@@ -671,9 +690,8 @@ int vfs_ftruncate(int fd, size_t size) {
     else if (vf->seals & F_SEAL_WRITE) r = -EPERM;
     else if (size > old_size &&
              quota_check_space(vf->vnode, size - old_size) < 0) r = -EDQUOT;
-    else r = vf->vnode->ops->truncate(vf->vnode, size);
+    else r = vfs_truncate_vnode(vf->vnode, size);
     if (r == 0) {
-        page_cache_truncate(vf->vnode, size);
         if (vf->vnode && size > old_size)
             quota_account_space(vf->vnode, size - old_size);
     }

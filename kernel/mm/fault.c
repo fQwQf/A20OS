@@ -1240,6 +1240,65 @@ static uint64_t fault_file_size(vnode_t *vn)
 
 enum { FILE_RESIDENT_WINDOW = 64 };
 
+#if defined(ARCH_HAS_PGTABLE_OPS)
+/* Populate an aligned window around the fault from the resident cache.
+ * End each search at the first miss so sparse mappings stay cheap. */
+static int file_shared_resident_window(mm_struct_t *mm, mm_seg_t *vma,
+                                       vaddr_t page_va, uint64_t file_pos,
+                                       uint64_t file_size,
+                                       page_cache_page_t **fault_page)
+{
+    enum { WINDOW_PAGES = PAGE_CACHE_FAULT_AROUND_PAGES };
+    if ((vma->vm_flags & (VM_WRITE | VM_EXEC | VM_SEALED)) ||
+        (vma->pte_flags & (PTE_W | PTE_X)))
+        return 0;
+
+    vaddr_t start = ROUND_DOWN(page_va, WINDOW_PAGES * PAGE_SIZE);
+    vaddr_t end = start + WINDOW_PAGES * PAGE_SIZE;
+    if (start < vma->start)
+        start = vma->start;
+    if (end > vma->end)
+        end = vma->end;
+
+    size_t fault_slot = (page_va - start) / PAGE_SIZE;
+    size_t count = (end - start) / PAGE_SIZE;
+    uint64_t last_slot = fault_slot + (file_size - 1 - file_pos) / PAGE_SIZE;
+    if (count > last_slot + 1)
+        count = last_slot + 1;
+    uint64_t first_index = file_pos / PAGE_SIZE - fault_slot;
+    page_cache_page_t *pages[WINDOW_PAGES] = {0};
+    pages[fault_slot] = *fault_page;
+    bool has_neighbor = false;
+    for (int direction = -1; direction <= 1; direction += 2) {
+        for (int i = (int)fault_slot + direction;
+             i >= 0 && i < (int)count; i += direction) {
+            page_cache_page_t *page = page_cache_get(vma->file_vnode,
+                                                      first_index + i, 0);
+            if (!page)
+                break;
+            if (!page_cache_is_uptodate(page)) {
+                page_cache_put(page);
+                break;
+            }
+            pages[i] = page;
+            has_neighbor = true;
+        }
+    }
+    if (!has_neighbor)
+        return 0;
+
+    int installed = mm_map_shared_cache_window(mm, start,
+                                               start + count * PAGE_SIZE,
+                                               pages, count, vma->pte_flags);
+    *fault_page = pages[fault_slot];
+    for (size_t i = 0; i < count; i++) {
+        if (i != fault_slot)
+            page_cache_put(pages[i]);
+    }
+    return installed;
+}
+#endif
+
 /* Called with mm->lock held. A preceding mapped page is a cheap locality
  * hint, not an ownership decision. Keep isolated faults on the small window. */
 static int file_fault_around_pages(mm_struct_t *mm, uint64_t start,
@@ -1255,12 +1314,30 @@ static int file_fault_around_pages(mm_struct_t *mm, uint64_t start,
         ? FILE_RESIDENT_WINDOW : PAGE_CACHE_FAULT_AROUND_PAGES;
 }
 
+static int file_fault_retry_resize(vfile_t *vf)
+{
+    vnode_t *vn = vf->vnode;
+    if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) & 1) {
+        mutex_lock(&vn->write_lock);
+        mutex_unlock(&vn->write_lock);
+    }
+    vfs_put_file(vf);
+    return MM_FAULT_RETRY;
+}
+
 static int handle_file_fault(task_t *t, uint64_t page_va,
                              uint64_t file_pos, uint64_t vma_end,
                              int shared, int fault_around, int executable,
                              int write_grant, vfile_t *vf)
 {
-    if (file_pos >= fault_file_size(vf->vnode)) {
+    vnode_t *vn = vf->vnode;
+    uint32_t resize_seq = __atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE);
+    if (resize_seq & 1)
+        return file_fault_retry_resize(vf);
+    uint64_t file_size = fault_file_size(vn);
+    if (file_pos >= file_size) {
+        if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
+            return file_fault_retry_resize(vf);
         signal_send(t->pid, SIGBUS);
         vfs_put_file(vf);
         return -1;
@@ -1286,8 +1363,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
      * cache frames remain COW; eager-copy architectures retain private copies. */
     if (fault_around && vf->vnode->ops->readpages && vma_end > page_va) {
         uint64_t vma_pages = (vma_end - page_va) / PAGE_SIZE;
-        uint64_t file_bytes = vf->vnode->size - file_pos;
-        uint64_t file_pages = (file_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+        uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
         uint64_t limit = vma_pages < file_pages ? vma_pages : file_pages;
         if (limit > (uint64_t)fault_around)
             limit = (uint64_t)fault_around;
@@ -1337,13 +1413,18 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
              t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
         for (size_t i = 0; i < window_count; i++)
             page_cache_put(window[i]);
+        if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
+            return file_fault_retry_resize(vf);
         vfs_put_file(vf);
         return -1;
     }
-    if (file_pos >= fault_file_size(vf->vnode)) {
-        signal_send(t->pid, SIGBUS);
+    file_size = fault_file_size(vn);
+    if (file_pos >= file_size) {
         for (size_t i = 0; i < window_count; i++)
             page_cache_put(window[i]);
+        if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
+            return file_fault_retry_resize(vf);
+        signal_send(t->pid, SIGBUS);
         vfs_put_file(vf);
         return -1;
     }
@@ -1363,6 +1444,9 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
     int direct_private = !shared && !arch_fork_requires_private_copy() &&
         ((fault_around && !executable) || vf->vnode->ops->readpages);
     size_t candidate_count = shared ? 1 : window_count;
+    uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
+    if (candidate_count > file_pages)
+        candidate_count = file_pages;
     for (size_t i = 0; i < candidate_count; i++) {
         if (!page_cache_is_uptodate(window[i]) ||
             !pfn_valid(page_cache_pfn(window[i]))) {
@@ -1415,11 +1499,12 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
 retry_mapping_validation:
     spin_lock(&mm->lock);
     mm_seg_t *vma = mm_seg_find(mm, page_va);
+    bool resized = __atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq;
     vfile_t *current_vf = vma && (vma->vm_flags & VM_FILE) && vma->file
         ? vma->file : NULL;
     if (current_vf)
         vfile_get(current_vf);
-    int mapping_valid = vma && current_vf && current_vf->vnode == vf->vnode &&
+    int mapping_valid = !resized && vma && current_vf && current_vf->vnode == vf->vnode &&
         (vma->vm_flags & VM_FILE) &&
         mm_pte_flags_allow_access(vma->pte_flags) &&
         !!(vma->pte_flags & PTE_X) == !!executable &&
@@ -1454,6 +1539,19 @@ retry_mapping_validation:
             (vma->vm_flags & VM_SEALED))
             map_count = 1;
 #if defined(ARCH_HAS_PGTABLE_OPS)
+        if (shared) {
+            int mapped = file_shared_resident_window(mm, vma, page_va,
+                                                      file_pos, file_size,
+                                                      &window[0]);
+            if (mapped) {
+                installed += mapped;
+                mm_rss_add(mm, mapped);
+            }
+            if (!window[0]) {
+                candidates[0] = PFN_NONE;
+                result = 0;
+            }
+        }
         if (direct_private && map_count > 1) {
             uint64_t end = page_va + map_count * PAGE_SIZE;
             if (end > vma->end) end = vma->end;
@@ -1543,6 +1641,8 @@ retry_mapping_validation:
         if (window[i])
             page_cache_put(window[i]);
     }
+    if (resized)
+        return file_fault_retry_resize(vf);
     vfs_put_file(vf);
     return result;
 }
@@ -1955,6 +2055,13 @@ static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
 #endif
     if (seg && mm_seg_kind(seg) == MM_SEG_FILE && seg->file) {
         mm_seg_dispatch_seg++;
+        bool already_named = vma == seg;
+#if defined(ARCH_HAS_PGTABLE_OPS)
+        /* Both resolutions already identify the same mapping record. */
+        if (already_named)
+            mm_seg_shadow_agree++;
+        else
+#endif
         if (vma)
             shadow_seg_check(mm, vma, page_va, MM_SEG_FILE, vma->backing_offset);
 
@@ -1985,13 +2092,9 @@ static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
         vfile_t *seg_vf = seg->file;
         vfile_get(seg_vf);
         mm_seg_put(seg);
-        /* The page-table path for this range may not have existed when this
-         * fault arrived -- mmap builds no path, and the first touch is what
-         * creates it.  Re-apply the mapping's segment so the NEXT fault here
-         * is answerable from the page tables alone.  Without this the segment
-         * table answers almost nothing: measured 6532 hits against 37626
-         * misses. */
-        if (vma)
+        /* Retain the annotation walk for misses and disagreements. A hit on
+         * the right record needs no scan of the rest of the VMA. */
+        if (vma && !already_named)
             mm_mmap_seg_label(mm, vma);
 
         /* Writable private mappings stay on the single-page COW path.  A

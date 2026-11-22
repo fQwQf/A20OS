@@ -764,6 +764,9 @@ void mm_pt_note_absent(pte_t *table, int level, int idx);
 int mm_map_private_cache_window(struct mm_struct *mm, vaddr_t start, vaddr_t end,
                                 struct page_cache_page **pages, size_t count,
                                 pte_t flags);
+int mm_map_shared_cache_window(struct mm_struct *mm, vaddr_t start, vaddr_t end,
+                               struct page_cache_page **pages, size_t count,
+                               pte_t flags);
 /* Caller pins the VMO and holds mm->lock. No frame references are acquired;
  * installed slots become PFN_NONE, while the VMO remains their sole owner. */
 int mm_map_borrowed_vmo_window(struct mm_struct *mm, vaddr_t start, vaddr_t end,
