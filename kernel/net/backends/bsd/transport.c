@@ -1036,7 +1036,7 @@ static void receive_errors(int index)
     }
 }
 
-static void receive_one(bsd_socket_t *state)
+static void receive_one(bsd_socket_t *state, uint64_t stream_ready)
 {
     net_socket_t *s = state->socket;
     for (unsigned i = 0; i < BSD_RX_DRAIN; ++i) {
@@ -1123,10 +1123,21 @@ static void receive_one(bsd_socket_t *state)
             return;
         }
         wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
+        /*
+         * Once this pass has consumed the readable TCP bytes reported by
+         * kqueue, its level-triggered filter reports any remaining data again.
+         * A zero hint keeps the old drain path for datagrams, EOF and sweeps.
+         */
+        if (stream_ready != 0) {
+            if ((uint64_t)got >= stream_ready)
+                return;
+            stream_ready -= (uint64_t)got;
+        }
     }
 }
 
-static void progress_socket(bsd_socket_t *state, int do_io)
+static void progress_socket(bsd_socket_t *state, int do_io,
+                            uint64_t stream_ready)
 {
     if (__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) || state->fd < 0)
         return;
@@ -1150,7 +1161,7 @@ static void progress_socket(bsd_socket_t *state, int do_io)
         if (s->listening && state->kind == BSD_KIND_TCP)
             accept_pending(state);
         else
-            receive_one(state);
+            receive_one(state, stream_ready);
     }
     net_socket_free(s);
 }
@@ -1171,7 +1182,7 @@ static void progress_sweep(int do_io)
         state->next = NULL;
         if (!__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE))
             list_add(state);
-        progress_socket(state, do_io);
+        progress_socket(state, do_io, 0);
     }
 }
 
@@ -1186,8 +1197,12 @@ static int socket_progress_ready(a20_bsd_ready_t *ready, unsigned capacity)
             continue;
         if (ready[i].flags & A20_BSD_READY_WRITE)
             publish_write_space(state);
-        else
-            progress_socket(state, 1);
+        else {
+            uint64_t stream_ready = state->kind == BSD_KIND_TCP &&
+                                    !(ready[i].flags & A20_BSD_READY_EOF)
+                                        ? ready[i].readable_bytes : 0;
+            progress_socket(state, 1, stream_ready);
+        }
     }
     return count;
 }

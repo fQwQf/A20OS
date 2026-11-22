@@ -946,13 +946,12 @@ int64_t sys_sendfile(int out_fd, int in_fd, long *off, size_t count) {
     if (position < 0)
         return -EINVAL;
 
-    vfile_t *in = fdtable_get_current_file_ref(in_fd);
-    if (!in)
-        return -EBADF;
-    vfile_t *out = fdtable_get_current_file_ref(out_fd);
-    int64_t result = out ? vfs_sendfile(in, out, off ? &position : NULL,
-                                       MIN(count, LINUX_MAX_RW_COUNT)) :
-                           -EBADF;
+    vfile_t *in, *out;
+    int64_t result = fdtable_get_current_file_pair(in_fd, out_fd, &in, &out);
+    if (result < 0)
+        return result;
+    result = vfs_sendfile(in, out, off ? &position : NULL,
+                          MIN(count, LINUX_MAX_RW_COUNT));
     vfs_put_file(out);
     vfs_put_file(in);
     if (result >= 0 && off && copy_to_user(off, &position, sizeof(position)) < 0)

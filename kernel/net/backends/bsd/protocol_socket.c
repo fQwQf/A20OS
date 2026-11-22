@@ -558,6 +558,9 @@ int port_readiness_wait(a20_bsd_ready_t *events, int maximum)
         if (readiness_events[i].filter == EVFILT_WRITE)
             events[i].flags |= A20_BSD_READY_WRITE;
         events[i].tag = readiness_events[i].udata;
+        events[i].readable_bytes = readiness_events[i].filter == EVFILT_READ &&
+                                   readiness_events[i].data > 0
+                                       ? (uint64_t)readiness_events[i].data : 0;
     }
     return count;
 }
