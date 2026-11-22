@@ -83,6 +83,9 @@ void fdtable_close_on_exec(task_t *task);
  * failing that, the current task's table) is used. */
 struct vfile *fdtable_get_file_ref(task_t *task, int fd, int *cloexec);
 struct vfile *fdtable_get_current_file_ref(int fd);
+/* On success both descriptors are pinned from one table snapshot. */
+int fdtable_get_current_file_pair(int first_fd, int second_fd,
+                                  struct vfile **first, struct vfile **second);
 /* Run a short nonblocking callback while local_fd still names expected_vf.
  * The callback runs with files_struct.lock held (therefore it may take
  * envelope.lock, but must never allocate, sleep, copy user data, signal tasks,

@@ -965,6 +965,41 @@ vfile_t *fdtable_get_current_file_ref(int fd)
     return fdtable_get_file_ref(NULL, fd, NULL);
 }
 
+int fdtable_get_current_file_pair(int first_fd, int second_fd,
+                                  vfile_t **first_out, vfile_t **second_out)
+{
+    if (first_fd < 0 || first_fd >= MAX_FILES ||
+        second_fd < 0 || second_fd >= MAX_FILES)
+        return -EBADF;
+
+    task_t *task = proc_current();
+    files_struct_t *files = task ? NULL : fdtable_boot();
+    spinlock_t *outer = task ? &task->park_lock : &files->lock;
+    uint64_t flags = spin_lock_irqsave(outer);
+    if (task) {
+        files = (files_struct_t *)task->files;
+        if (files)
+            spin_lock(&files->lock);
+    }
+    int result = -EBADF;
+    if (files && (size_t)first_fd < files->capacity &&
+        (size_t)second_fd < files->capacity) {
+        vfile_t *first = files->fd[first_fd];
+        vfile_t *second = files->fd[second_fd];
+        if (first && second) {
+            vfile_get(first);
+            vfile_get(second);
+            *first_out = first;
+            *second_out = second;
+            result = 0;
+        }
+    }
+    if (task && files)
+        spin_unlock(&files->lock);
+    spin_unlock_irqrestore(outer, flags);
+    return result;
+}
+
 int fdtable_with_current_vfile(int local_fd, vfile_t *expected_vf,
                                int (*callback)(vfile_t *, void *),
                                void *context)
