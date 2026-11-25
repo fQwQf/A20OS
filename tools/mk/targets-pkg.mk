@@ -30,7 +30,7 @@ PKG_IMAGE_DIR ?= build/images
 # a20-base 与 a20-min 是**互斥的替代**用户态（都 provide a20-userland），
 # 默认两个都打：CI 的 pkg-repo 由此验证两个 recipe 都能构建，并让 min.world
 # 在发布的仓库里可用。只想要其中一个时覆盖本变量即可。
-PKG_RECIPES   ?= a20-base a20-min a20-corpus-tools $(if $(filter embedded,$(DRIVER_DEPLOYMENT)),,a20-drivers) a20-kernel
+PKG_RECIPES   ?= a20-base a20-min a20-corpus-tools $(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(PC_WORLD_STORE)),,a20-drivers) a20-kernel
 PKG_WORLD     ?= base
 PKG_SIZE_MB_DEFAULT ?= 512
 PKG_SIZE_MB   ?= $(PKG_SIZE_MB_DEFAULT)
@@ -128,9 +128,17 @@ pkg-media-overlay:
 	--keys-dir "$(PKG_KEYS_DIR)" --sign-key "$(PKG_SIGN_KEY)" \
 	--key-name "$(PKG_KEY_NAME)" --world "$(PKG_WORLD)" \
 	--size-mb "$(PKG_SIZE_MB_WORLD)" --alpine "$(PKG_ALPINE)"
-WORLD_DRIVER_PACKAGES = $(addprefix $(or $(DRVMOD_BUILD_DIR),$(USER_BUILD_DIR))/,$(or $(SURFACE_RUNTIME_MODULES),$(DRIVER_SELECTION)))
+WORLD_DRIVER_PACKAGES = $(addprefix $(or $(DRVMOD_BUILD_DIR),$(USER_BUILD_DIR))/,$(if $(PC_WORLD_STORE),$(PC_WORLD_MODULES),$(or $(SURFACE_RUNTIME_MODULES),$(DRIVER_SELECTION))))
 
-image-world: pkg-repo $(if $(GUI_MEDIA),pkg-media-overlay) $(if $(SURFACE_RUNTIME_MODULES),$(WORLD_DRIVER_PACKAGES))
+ifneq ($(PC_WORLD_STORE),)
+pc-uefi-world-disk: $(WORLD_DRIVER_PACKAGES) $(RTW89_STATION_PACKAGE)
+endif
+
+install_pc_store = $(PYTHON) tools/drivers/package_pc_drivers.py --world "$(1)" \
+	$(if $(RTW89_STATION_PACKAGE),--station "$(RTW89_STATION_PACKAGE)" --notices "$(RAMFS_USER_BUILD_DIR)/rtw89-notices") \
+	$(foreach m,$(WORLD_DRIVER_PACKAGES),--module "$(m)")
+
+image-world: pkg-repo $(if $(GUI_MEDIA),pkg-media-overlay) $(if $(or $(SURFACE_RUNTIME_MODULES),$(PC_WORLD_STORE)),$(WORLD_DRIVER_PACKAGES)) $(RTW89_STATION_PACKAGE)
 	$(PYTHON) tools/pkg.py image-world --media "$(GUI_MEDIA)" --media-dir "$(GUI_MEDIA_DIR)" --media-overlay "$(GUI_MEDIA_OVERLAY)" \
 	--recipes "$(PKG_RECIPES)" --arch "$(PKG_ARCH)" --variant "$(PKG_VARIANT)" \
 	--build-dir "$(BUILD_DIR)" --out-dir "$(PKG_OUT_DIR)" \
@@ -139,8 +147,11 @@ image-world: pkg-repo $(if $(GUI_MEDIA),pkg-media-overlay) $(if $(SURFACE_RUNTIM
 	--key-name "$(PKG_KEY_NAME)" --world "$(PKG_WORLD)" \
 	--size-mb "$(PKG_SIZE_MB_WORLD)" --alpine "$(PKG_ALPINE)" \
 	--ssh-pubkey "$(SSH_PUBKEY)" \
-	$(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(SURFACE_RUNTIME_MODULES)),--embedded-drivers) \
-	--drivers "$(WORLD_DRIVER_PACKAGES)"
+	$(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(SURFACE_RUNTIME_MODULES),$(PC_WORLD_STORE)),--embedded-drivers) \
+	--drivers "$(if $(PC_WORLD_STORE),,$(WORLD_DRIVER_PACKAGES))"
+ifneq ($(PC_WORLD_STORE),)
+	$(call install_pc_store,$(PKG_IMAGE_DIR)/$(PKG_WORLD)-$(PKG_ARCH).img)
+endif
 # GUI variant for desktop worlds (xfce, ...): same second-disk distro boot,
 # but with the virtio-gpu display stack and audio.  The image is built here (in
 # its own make invocation) rather than as a prerequisite so that the desktop

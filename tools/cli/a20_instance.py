@@ -250,6 +250,7 @@ class RootfsCfg:
     world: str | None = None
     world_size_mb: int | None = None
     alpine: bool | None = None
+    early_drivers: tuple[str, ...] | None = None
     drivers: tuple[str, ...] | None = None
 
 
@@ -404,7 +405,7 @@ _SECTION_SPECS: Final = {
                 else "int" if f in ("lanes", "resource_profile", "conntrack_entries")
                 else "str_list")
             for f in NetCfg.__dataclass_fields__},
-    "rootfs": {f: ("str_list" if f == "drivers"
+    "rootfs": {f: ("str_list" if f in ("early_drivers", "drivers")
                    else "str" if f == "world"
                    else "bool" if f == "alpine" else "int")
                for f in RootfsCfg.__dataclass_fields__},

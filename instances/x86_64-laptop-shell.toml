@@ -10,9 +10,9 @@
 # What the port supplies beyond the serial bring-up image:
 #   - drivers/char/fbcon.c renders kernel and tty output on the GOP scanout;
 #   - the COM1 probe no longer hangs when no 16550 is decoded;
-#   - embedded PS/2 and USB HID expose their own keyboards through input class;
+#   - RAMFS PS/2 and USB HID expose their own keyboards through input class;
 #     the accepted Lenovo keyboard uses USB, not the i8042 path;
-#   - the embedded NVMe driver makes PCIe SSDs visible as block devices.
+#   - the RAMFS NVMe driver makes PCIe SSDs visible as block devices.
 #
 # This is the text-only fallback to x86_64-laptop-uefi, which boots the XFCE
 # world from the same USB stick.  Use it when debugging the kernel before the
@@ -27,11 +27,13 @@ abi = "linux"
 bringup = false
 ramfs_user = true
 ramfs_fastfetch = true
-# The keyboard and the disk are needed before userspace exists, so the driver
-# set is linked in rather than loaded from /lib/drivers.
-driver_deployment = "embedded"
+# Recovery uses only its RAMFS DriverStore.
+driver_deployment = "generic"
 ubsan = false
 swap = false
+
+[rootfs]
+early_drivers = ["usb-storage", "usb-hub", "usb-hid", "xhci", "cmos-rtc", "nvme", "ps2"]
 
 [machine]
 smp = 1
@@ -46,7 +48,7 @@ kind = "uefi-disk"
 serial = "/dev/ttyUSB0"
 baud = 38400
 boot_timeout = "180s"
-console_check = ["System ready", "[init] fork=0, calling execve sh"]
+console_check = ["System ready", "A20OS BusyBox RAMFS"]
 boot_media = ["build/x86_64-pc/a20os-laptop-shell.img"]
 # Replace with the whole disposable USB device, never a partition.
 media_device = "/dev/sdX"

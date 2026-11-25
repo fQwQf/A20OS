@@ -237,11 +237,11 @@ RAMFS_USER_BUILD_STAMP = $(USER_BUILD_STAMP)
 else
 $(RAMFS_USER_BUILD_STAMP): user/Makefile force_user_build | $(USER_BUILD_CHECK_DIRS)
 	@$(PYTHON) tools/stamps.py user \
-		--stamp "$@" --build-id "$(USER_BUILD_ID):ramfs:$(RAMFS_USER_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS)" \
+		--stamp "$@" --build-id "$(USER_BUILD_ID):ramfs:$(RAMFS_USER_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS) $(RUNTIME_DRIVER_USER_PROGRAMS)" \
 		--arch "$(ARCH)" --nommu "$(NOMMU)" \
 		--user-build-dir "$(RAMFS_USER_BUILD_DIR)" --user-variant "$(RAMFS_USER_VARIANT)" \
 		--user-opt="$(USER_OPT)" --profile "$(PROFILE)" \
-		--targets "$(RAMFS_LOCAL_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS)" \
+		--targets "$(RAMFS_LOCAL_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS) $(RUNTIME_DRIVER_USER_PROGRAMS)" \
 		--roots "user/Makefile $(USER_BUILD_CHECK_DIRS)" \
 		--skip "*/.git user/build user/external/musl/build-*"
 endif
@@ -349,6 +349,20 @@ $(VBOX_AARCH64_IMG): $(VBOX_AARCH64_EFI) $(BUILD_DIR)/.vbox-rootfs-verified tool
 
 $(VBOX_AARCH64_TEXT_IMG): $(VBOX_AARCH64_EFI) $(FAT32_IMG) tools/boot/mk_uefi_fat_image.sh
 	tools/boot/mk_uefi_fat_image.sh $(VBOX_AARCH64_EFI) $@ $(FAT32_IMG) BOOTAA64.EFI "" $(UEFI_LOG_MB) $(KLOG_SESSION_NUM)
+endif
+
+ifeq ($(WIFI_RTW89):$(DRIVER_DEPLOYMENT),1:generic)
+RTW89_STATION_PACKAGE := $(DRVMOD_BUILD_DIR)/rtw89-station.a20drv
+RTW89_STATION_DESCRIPTOR := $(DRVMOD_BUILD_DIR)/rtw89-station-descriptor.bin
+$(RTW89_STATION_DESCRIPTOR): user/wifi/rtw89-station-descriptor.c $(INCLUDE_DIR)/drivers/driver_descriptor.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $(@:.bin=.o)
+	$(OBJCOPY) -O binary -j .a20drv $(@:.bin=.o) $@
+
+$(RTW89_STATION_PACKAGE): $(RTW89_STATION_DESCRIPTOR) $(RAMFS_USER_BUILD_STAMP)
+	$(OBJCOPY) --add-section .a20drv=$< --set-section-flags .a20drv=readonly,contents \
+		$(RAMFS_USER_BUILD_DIR)/rtw89d $@
+	chmod 0755 $@
 endif
 
 ifeq ($(BOARD),surface-laptop-7)

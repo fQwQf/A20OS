@@ -283,7 +283,12 @@ static void enter_distro_rootfs(void)
                                "wcn7850-notices" : "rtw89-notices";
     char wifi_path[64];
     snprintf(wifi_path, sizeof(wifi_path), "/bin/%s", wifi_daemon);
-    int packaged_station = access("/extra/lib/drivers/wcn7850-station.a20drv", X_OK) == 0;
+    const char *station_path = NULL;
+    if (access("/extra/lib/drivers/wcn7850-station.a20drv", X_OK) == 0)
+        station_path = "/lib/drivers/wcn7850-station.a20drv";
+    else if (access("/extra/lib/drivers/rtw89-station.a20drv", X_OK) == 0)
+        station_path = "/lib/drivers/rtw89-station.a20drv";
+    int packaged_station = station_path != NULL;
     int have_wifi = packaged_station || access(wifi_path, X_OK) == 0;
     int have_desktop_tools = access("/bin/session-log.py", F_OK) == 0;
     int managed_init = access("/extra/etc/a20-openrc", F_OK) == 0;
@@ -307,6 +312,10 @@ static void enter_distro_rootfs(void)
             perror("prepare embedded Wi-Fi tools");
             have_wifi = 0;
         } else {
+            if (packaged_station && strcmp(station_path, "/lib/drivers/rtw89-station.a20drv") == 0) {
+                (void)symlink(station_path, "/extra/a20/rtw89d");
+                (void)symlink("/usr/share/licenses/rtw89-station/NOTICE", "/extra/a20/rtw89-notices");
+            }
             (void)symlink("/a20/wifi", "/extra/usr/local/bin/wifi");
             (void)symlink("/a20/wifi-gui", "/extra/usr/local/bin/wifi-gui");
             (void)symlink("/a20/a20-wifi.desktop", "/extra/usr/share/applications/a20-wifi.desktop");
@@ -348,7 +357,7 @@ static void enter_distro_rootfs(void)
                     close(log);
             }
             snprintf(wifi_path, sizeof(wifi_path), "/a20/%s", wifi_daemon);
-            execl(wifi_path, wifi_daemon, (char *)NULL);
+            execl(packaged_station ? station_path : wifi_path, wifi_daemon, (char *)NULL);
             perror("start Wi-Fi service");
             _exit(127);
         }

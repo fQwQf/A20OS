@@ -31,7 +31,7 @@ extern const unsigned char _binary_90_a20_ibus_gschema_override_start[], _binary
 extern const unsigned char _binary_input_probe_py_start[], _binary_input_probe_py_end[];
 extern const unsigned char _binary_90_libinput_fuzz_override_rules_start[], _binary_90_libinput_fuzz_override_rules_end[];
 #endif
-#ifdef CONFIG_WIFI_RTW89
+#if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
 extern const unsigned char _binary_rtw89d_start[], _binary_rtw89d_end[];
 extern const unsigned char _binary_rtw89_notices_start[], _binary_rtw89_notices_end[];
 #endif
@@ -170,7 +170,7 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     USER_ENTRY("/bin/input-probe.py", input_probe_py),
     USER_ENTRY("/bin/90-libinput-fuzz-override.rules", 90_libinput_fuzz_override_rules),
 #endif
-#ifdef CONFIG_WIFI_RTW89
+#if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
     USER_ENTRY("/bin/rtw89d", rtw89d),
     USER_ENTRY("/bin/rtw89-notices", rtw89_notices),
 #endif

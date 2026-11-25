@@ -235,6 +235,7 @@ log = ".kernel-build/console/board.log"   # 仓库相对路径
 | `net.guest_ip` / `guest_netmask` / `guest_gateway` | `NET_GUEST_IP` / `NET_GUEST_NETMASK` / `NET_GUEST_GATEWAY`（→ `-append` 的 `a20.*` bootargs） |
 | `rootfs.size_mb` / `ext4_size_mb` | `FAT32_IMAGE_MB` / `EXT4_IMAGE_MB` |
 | `rootfs.world` / `world_size_mb` / `alpine` | `PKG_WORLD` / `PKG_SIZE_MB` / `PKG_ALPINE` |
+| `rootfs.early_drivers` | x86_64 generic 实例可覆盖架构默认早期清单。按声明顺序把模块放入 RAMFS 的 `/boot/drivers`，名称与运行期清单互斥 |
 | `rootfs.drivers` | `DRIVER_SELECTION`（自动补 `.a20drv` 后缀） |
 | `test.timeout` / `input_delay` | `SMOKE_TIMEOUT` / `SMOKE_INPUT_DELAY` |
 | `stm32.*` | `STM32_FLASH_KB` / `STM32_RAM_KB` / `STM32_XUANWU` / `STM32_QEMU` / `STM32_BT_*` / `STM32_WIFI_*` |

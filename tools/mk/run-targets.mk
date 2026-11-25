@@ -92,12 +92,21 @@ x86_64-uefi-disk: $(VBOX_X86_64_IMG)
 # Reuse the apk world builder and distro init used by run-world-gui, with the
 # world on an explicitly named GPT partition instead of a QEMU second disk.
 #
-# PREBUILT_WORLD=1 uses WORLD_IMAGE as-is instead of rebuilding the world from
+# PREBUILT_WORLD=1 uses WORLD_IMAGE as the source instead of rebuilding it from
 # the package repository.  That is how a physical-machine image is assembled
 # from an already-built desktop rootfs (build/images/xfce-x86_64.img): the
 # rebuild needs the apk mirror, while the artifact only needs the ext4 image.
 WORLD_IMAGE ?= $(PKG_IMAGE_DIR)/$(PKG_WORLD)-$(PKG_ARCH).img
 pc-uefi-world-disk: $(VBOX_X86_64_EFI)
+ifneq ($(and $(filter 1,$(PREBUILT_WORLD)),$(PC_WORLD_STORE)),)
+	@test -s "$(WORLD_IMAGE)" || { echo "Missing desktop world: $(WORLD_IMAGE)" >&2; exit 1; }
+	@set -eu; stage=$$(mktemp -d "$(BUILD_DIR)/legion-world.XXXXXX"); \
+		trap 'rm -rf "$$stage"' EXIT; \
+		cp --reflink=auto --sparse=always "$(WORLD_IMAGE)" "$$stage/world.img"; \
+		$(call install_pc_store,$$stage/world.img); \
+		tools/boot/mk_uefi_fat_image.sh "$(VBOX_X86_64_EFI)" "$(PC_UEFI_OUTPUT)" - BOOTX64.EFI \
+			"$$stage/world.img" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"
+else
 ifeq ($(PREBUILT_WORLD),1)
 	@test -s "$(WORLD_IMAGE)" || { \
 		echo "PREBUILT_WORLD=1 but $(WORLD_IMAGE) is missing or empty" >&2; \
@@ -106,6 +115,8 @@ else
 	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) image-world
 endif
 	tools/boot/mk_uefi_fat_image.sh "$(VBOX_X86_64_EFI)" "$(PC_UEFI_OUTPUT)" - BOOTX64.EFI "$(WORLD_IMAGE)" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"
+
+endif
 
 # A board with no block driver has no medium to write, so its artifact is the
 # kernel plus the commands that hand it to the boot chain already on the board.

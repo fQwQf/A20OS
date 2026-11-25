@@ -90,9 +90,12 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
     k, m, g, n, r, t = inst.kernel, inst.machine, inst.gui, inst.net, inst.rootfs, inst.test
     if k.ramfs_fastfetch and k.ramfs_user is not True:
         e.append("kernel.ramfs_fastfetch requires kernel.ramfs_user=true")
-    if k.wifi_rtw89 and (inst.arch != "x86_64" or k.driver_deployment != "embedded" or
+    if k.wifi_rtw89 and (inst.arch != "x86_64" or
                         k.ramfs_user is not True):
-        e.append("kernel.wifi_rtw89 requires x86_64, embedded drivers and ramfs_user=true")
+        e.append("kernel.wifi_rtw89 requires x86_64 and ramfs_user=true")
+    if k.wifi_rtw89 and k.driver_deployment != "embedded" and (
+            not k.ramfs_distro or "rtw89-pci" not in (r.drivers or ())):
+        e.append("generic RTL8852BE requires a distro root with rtw89-pci in rootfs.drivers")
     if inst.board == "surface-laptop-7" and k.driver_deployment not in (None, "generic"):
         e.append("Surface Laptop 7 requires generic driver deployment")
     if k.wifi_wcn7850 and (inst.arch != "aarch64" or inst.board != "surface-laptop-7" or

@@ -297,7 +297,7 @@ static devfs_node_t g_nodes[] = {
     STATIC_NODE(DEVFS_PTS_DIR, "pts", 0),
     STATIC_NODE(DEVFS_NET_DIR, "net", 0),
     STATIC_NODE(DEVFS_TUN, "tun", 0x0ac8),
-#ifdef CONFIG_WIFI_RTW89
+#if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
     STATIC_NODE(DEVFS_WIFI, "rtw89", 0xf001),
 #endif
     STATIC_NODE(DEVFS_DRI_DIR, "dri", 0),
@@ -767,14 +767,64 @@ static int devfs_protocol_begin(vfile_t *vf, struct driver_protocol_access *acce
     return driver_protocol_begin(vf->priv, &required, access);
 }
 
+static vfile_ops_t g_devfs_protocol_ops;
+
+struct devfs_open_session {
+    vfile_ops_t file;
+    struct driver_protocol_access access;
+};
+
+static int devfs_session_close(vfile_t *vf)
+{
+    struct devfs_open_session *session = container_of(vf->ops, struct devfs_open_session, file);
+    const struct driver_devfs_file_ops *ops = session->access.ops;
+    class_device_t *endpoint = session->access.endpoint;
+    int rc = ops->file->close ? ops->file->close(vf) : 0;
+    vf->ops = NULL;
+    vf->priv = NULL;
+    driver_protocol_end(&session->access);
+    class_device_put(endpoint);
+    kfree(session);
+    return rc;
+}
+
+static int devfs_session_open(vfile_t *vf)
+{
+    struct devfs_open_session *session = kmalloc(sizeof(*session));
+    if (!session)
+        return -ENOMEM;
+    int rc = devfs_protocol_begin(vf, &session->access);
+    if (rc) {
+        kfree(session);
+        return rc;
+    }
+    const struct driver_devfs_file_ops *ops = session->access.ops;
+    rc = ops->open ? ops->open(vf) : 0;
+    if (rc) {
+        driver_protocol_end(&session->access);
+        kfree(session);
+        return rc;
+    }
+    session->file = *ops->file;
+    session->file.close = devfs_session_close;
+    vf->ops = &session->file;
+    return 0;
+}
+
 static int devfs_protocol_open(vfile_t *vf)
 {
     struct driver_protocol_access access;
     int rc = devfs_protocol_begin(vf, &access);
     if (rc)
         return rc;
+    if (access.info.capabilities & DRIVER_DEVFS_RETAIN_OPEN) {
+        driver_protocol_end(&access);
+        return devfs_session_open(vf);
+    }
     const struct driver_devfs_file_ops *ops = access.ops;
     rc = ops->open ? ops->open(vf) : 0;
+    if (!rc)
+        vf->ops = &g_devfs_protocol_ops;
     driver_protocol_end(&access);
     return rc;
 }
@@ -1451,7 +1501,7 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
             return NULL;
         }
         break;
-#ifdef CONFIG_WIFI_RTW89
+#if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
     case DEVFS_WIFI: {
         extern int rtw89_file_open(vfile_t *file);
         if (rtw89_file_open(vf) < 0) {
@@ -1484,7 +1534,6 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
                 class_device_put(node->class_dev);
                 return devfs_open_failed(vf, rc);
             }
-            vf->ops = &g_devfs_protocol_ops;
         } else {
             vf->ops = &g_devfs_class_ops;
         }
@@ -1603,7 +1652,8 @@ int devfs_is_char_vfile(vfile_t *vf) {
                   vf->ops == &g_devfs_stderr_ops ||
                   vf->ops == &g_devfs_rtc_ops ||
                   vf->ops == &g_devfs_class_ops ||
-                  vf->ops == &g_devfs_protocol_ops);
+                  vf->ops == &g_devfs_protocol_ops ||
+                  (vf->ops && vf->ops->close == devfs_session_close));
 }
 
 int devfs_is_tty_vfile(vfile_t *vf) {

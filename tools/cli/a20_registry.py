@@ -288,20 +288,26 @@ def validate_registry(entries: tuple[DriverComponent, ...], repo_root: Path) -> 
 
 
 def validate_driver_selection(inst: Instance, entries: tuple[DriverComponent, ...]) -> list[str]:
-    """Check an instance's [rootfs].drivers against the registry."""
-    if inst.rootfs.drivers is None:
-        return []
+    """Validate the architecture and placement of each selected package."""
     by_name = {d.name: d for d in entries}
+    early = inst.rootfs.early_drivers
+    early_names = set(early) if early is not None else {d.name for d in entries if inst.arch in d.early_arches}
+    runtime = inst.rootfs.drivers or ()
     e: list[str] = []
-    for name in inst.rootfs.drivers:
-        d = by_name.get(name)
-        if d is None:
-            e.append(f"rootfs.drivers: unknown driver '{name}' (see components/drivers.toml)")
-        elif inst.arch not in d.arches:
-            e.append(f"rootfs.drivers: '{name}' does not support {inst.arch}")
-        elif inst.arch in d.early_arches:
-            e.append(f"rootfs.drivers: '{name}' is an early driver on {inst.arch} "
-                     "(already embedded in the kernel image)")
+    if early is not None and (not early or inst.arch != "x86_64" or
+                              inst.kernel.driver_deployment == "embedded"):
+        e.append("rootfs.early_drivers requires a nonempty x86_64 generic store")
+    for field, names in (("early_drivers", early or ()), ("drivers", runtime)):
+        if len(set(names)) != len(names):
+            e.append(f"rootfs.{field}: duplicate driver")
+        for name in names:
+            d = by_name.get(name)
+            if d is None:
+                e.append(f"rootfs.{field}: unknown driver '{name}' (see components/drivers.toml)")
+            elif inst.arch not in d.arches:
+                e.append(f"rootfs.{field}: '{name}' does not support {inst.arch}")
+            elif field == "drivers" and name in early_names:
+                e.append(f"rootfs.drivers: '{name}' is an early driver on {inst.arch}")
     return e
 
 

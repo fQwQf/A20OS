@@ -8,7 +8,7 @@
 # The kernel boots with its own RAM userland, finds the distro partition,
 # mounts it at /extra and chroots into /sbin/init.  That init starts labwc on
 # /dev/dri/card0, which is the retained UEFI GOP scanout exposed by simplefb
-# (software rendering). Embedded USB HID, PS/2 and I2C HID provide evdev input.
+# (software rendering). USB HID, PS/2 and I2C HID provide evdev input.
 #
 # Build the artifact from an already built desktop rootfs:
 #     tools/a20 package x86_64-laptop-uefi -- PREBUILT_WORLD=1
@@ -30,7 +30,7 @@ ramfs_user = true
 # Mount the GPT "A20OS distro" partition at /extra and chroot into it.
 ramfs_distro = true
 wifi_rtw89 = true
-driver_deployment = "embedded"
+driver_deployment = "generic"
 ubsan = false
 swap = false
 
@@ -57,6 +57,8 @@ media_device = "/dev/sdX"
 log = ".kernel-build/console/x86_64-laptop-uefi.log"
 
 [rootfs]
+early_drivers = ["usb-storage", "usb-hub", "usb-hid", "xhci", "cmos-rtc", "nvme"]
+drivers = ["ps2", "i2c-designware", "i2c-hid", "hda", "r8169", "rtw89-pci"]
 world = "xfce"
 world_size_mb = 4096
 
