@@ -40,10 +40,10 @@ DesignWare 优先读取控制器节点的 `clock-frequency`、`i2c-bus-frequency
 
 ### 部署与上游复用
 
-- PC 实机 profile 使用 `DRIVER_DEPLOYMENT=embedded`，但仍使用统一 `device_t/driver_t` 和类接口。 DesignWare/I²C-HID 目前只在 embedded 账本中；尚未提供 ACPI 身份驱动包自动选择，不能声称 generic 已支持。
+- Legion 桌面与恢复实例使用 `generic`。ACPI、PCI 和 USB 核心负责枚举，RAMFS 提供启动介质和恢复键盘的驱动。桌面的 DesignWare 和 I²C-HID 模块从发行版加载，通过平台总线匹配固件节点。
 - NVMe、PS/2、R8169 的 `kernel/drvmod/examples/` 文件只保留描述符和入口，实现位于 `kernel/drivers/<class>/`；模块和 embedded 不维护两份协议代码。 PS/2 退出先停止/排空 IRQ 再关闭控制器，模块导入需通过实际编译与导出表检查。
 - 已有模块包装继续通过 `components/drivers.toml`、生成的 `components/drivers.mk` 和`tools/mk/driver-modules.mk` 发布。新设备实现不得靠目录通配偷偷进入内核。
-- `WIFI_RTW89=1` 当前限定 x86_64、embedded、RAMFS_USER；`rtw89` submodule 固定为`90b6cfc5a69c271688fad188857cfaeb58053dc5`，构建脚本检查版本、干净状态和固件哈希。上游源码、兼容运行时和内核传输端有独立许可边界；许可证与 notices 随服务发布。
+- `WIFI_RTW89=1` 支持 x86_64 和 RAMFS_USER。generic 桌面实例还需要 RAMFS_DISTRO 和运行期驱动 rtw89-pci；`rtw89` submodule 固定为`90b6cfc5a69c271688fad188857cfaeb58053dc5`，构建脚本检查版本、干净状态和固件哈希。上游源码、兼容运行时和内核传输端有独立许可边界；许可证与 notices 随服务发布。
 - 使用原版 OpenRC 监督服务，Wi-Fi GUI 和网页认证属于用户态；扫描按信号排列，不给某个校园 SSID 特权。
 - `RAMFS_DESKTOP_TOOLS=1` 独立打包会话/输入诊断与桌面配置，默认跟随 `RAMFS_DISTRO`。它不要求 Wi-Fi；`WIFI_RTW89=0 RAMFS_DISTRO=1` 也应能启动桌面和执行正常电源流程。
 
@@ -53,9 +53,7 @@ DesignWare 优先读取控制器节点的 `clock-frequency`、`i2c-bus-frequency
 make check-pc-drivers
 make check-component-registry
 make check-firmware-model
-make ARCH=x86_64 BOARD=x86_64-pc ABI=linux DRIVER_DEPLOYMENT=embedded \
-  RAMFS_USER=1 RAMFS_DISTRO=1 WIFI_RTW89=1 NR_CPUS=16 \
-  ALLOW_UNVERIFIED_SMP=1 CONFIG_UBSAN=0 NET_STACK=bsd x86_64-uefi-loader -j8
+tools/a20 package x86_64-laptop-uefi -- PREBUILT_WORLD=1 -j8
 make ARCH=aarch64 BOARD=qemu-virt-aarch64 ABI=linux \
   DRIVER_DEPLOYMENT=embedded CONFIG_UBSAN=0 kernel-only -j8
 ```

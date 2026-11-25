@@ -132,8 +132,8 @@ $(error RAMFS_DESKTOP_TOOLS=1 requires RAMFS_USER=1)
 endif
 endif
 ifeq ($(WIFI_RTW89),1)
-ifneq ($(ARCH):$(DRIVER_DEPLOYMENT):$(RAMFS_USER),x86_64:embedded:1)
-$(error WIFI_RTW89=1 requires ARCH=x86_64 DRIVER_DEPLOYMENT=embedded RAMFS_USER=1)
+ifneq ($(ARCH):$(RAMFS_USER),x86_64:1)
+$(error WIFI_RTW89=1 requires ARCH=x86_64 RAMFS_USER=1)
 endif
 endif
 ifeq ($(WIFI_WCN7850),1)
@@ -1303,6 +1303,10 @@ BUILD_VARIANT := $(BUILD_VARIANT)-bsdboot-$(shell sha256sum '$(BSD_BOOTSTRAP_OBJ
 endif
 # Keep routine and instrumented images apart, including their rootfs images.
 BUILD_VARIANT := $(BUILD_VARIANT)$(if $(filter 1,$(DIAG_BOOT)),-porting,)$(if $(filter 1,$(DIAG_TRACE)),-trace,)$(if $(filter 0,$(METRICS_ENABLED)),-nometrics,)$(if $(filter 0,$(LOG_ENABLED)),-nolog,)$(if $(or $(filter 1,$(LOG_BOOT_REPORT)),$(filter error always,$(LOG_REPORT))),-boot-report,)
+ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
+# RAMFS contents and their registration order are part of the kernel image.
+BUILD_VARIANT := $(BUILD_VARIANT)-early-$(shell printf '%s' '$(strip $(EARLY_DRIVER_SELECTION))' | sha256sum | cut -c1-12)
+endif
 BUILD_VARIANT_FULL := $(BUILD_VARIANT)
 ifneq ($(shell printf '%s' '$(BUILD_VARIANT_FULL)' | awk 'length($$0) > 120 { print "long" }'),)
 BUILD_VARIANT := $(firstword $(subst -, ,$(BUILD_VARIANT_FULL)))-$(shell printf '%s' '$(BUILD_VARIANT_FULL)' | sha256sum | cut -c1-16)
@@ -3415,7 +3419,18 @@ RAMFS_USER_PROGRAMS += fastfetch
 CFLAGS += -DCONFIG_RAMFS_FASTFETCH
 endif
 ifeq ($(WIFI_RTW89),1)
-RAMFS_USER_PROGRAMS += rtw89d wifi wifi-dhcp rtw89-notices wifi-gui wifi_backend.py wifi_portal.py a20-wifi.desktop
+ifeq ($(DRIVER_DEPLOYMENT),embedded)
+RAMFS_USER_PROGRAMS += rtw89d rtw89-notices
+else
+ifneq ($(RAMFS_DISTRO),1)
+$(error generic WIFI_RTW89 requires RAMFS_DISTRO=1)
+endif
+ifeq ($(filter rtw89-pci.a20drv,$(DRIVER_SELECTION)),)
+$(error generic WIFI_RTW89 requires rtw89-pci.a20drv in DRIVER_SELECTION)
+endif
+RUNTIME_DRIVER_USER_PROGRAMS += rtw89d rtw89-notices
+endif
+RAMFS_USER_PROGRAMS += wifi wifi-dhcp wifi-gui wifi_backend.py wifi_portal.py a20-wifi.desktop
 CFLAGS += -DCONFIG_WIFI_RTW89
 endif
 ifeq ($(WIFI_WCN7850),1)

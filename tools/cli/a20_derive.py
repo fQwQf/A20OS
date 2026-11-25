@@ -135,6 +135,8 @@ def derive_make_vars(inst: Instance) -> list[str]:
         v.append(f"PKG_SIZE_MB={r.world_size_mb}")
     if r.alpine is not None:
         v.append(f"PKG_ALPINE={_b(r.alpine)}")
+    if r.early_drivers is not None:
+        v.append(f"EARLY_DRIVER_SELECTION={' '.join(f'{d}.a20drv' for d in r.early_drivers)}")
     if r.drivers is not None:
         v.append(f"DRIVER_SELECTION={' '.join(f'{d}.a20drv' for d in r.drivers)}")
     if l.enabled is not None:

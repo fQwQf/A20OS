@@ -257,3 +257,21 @@ name = "surface-wcn7850"
 source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 WCN7850 PCIe transport and Wi-Fi device"
+
+[[driver]]
+name = "i2c-designware"
+source = "kernel/drvmod/examples/i2c-designware.c"
+arches = ["x86_64"]
+description = "DesignWare I2C controller"
+
+[[driver]]
+name = "i2c-hid"
+source = "kernel/drvmod/examples/i2c-hid.c"
+arches = ["x86_64"]
+description = "ACPI HID over I2C input"
+
+[[driver]]
+name = "rtw89-pci"
+source = "kernel/drvmod/examples/rtw89-pci.c"
+arches = ["x86_64"]
+description = "RTL8852BE PCI and DMA transport"

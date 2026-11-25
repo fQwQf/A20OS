@@ -3,6 +3,20 @@
 2026-11-10，Legion R7000 APH9，AMD Phoenix，UEFI PJCN07WW。旧版 A20OS 已实机启动到 RAM shell，识别两块 NVMe，并通过内置 ESP 的 `A20LOG/`落盘 451 条以上 JSONL。Debian 实测确认普通按键来自 ITE USB HID `048d:c102`。第 5 次启动在实机验证了内置键盘的文本 shell 输入，摄像头端口只重置一次，内置 ESP 保存了完整的启动记录。第 6 次启动进一步验证了带源码构建 fastfetch 的镜像和正常重启。
 
 
+## 当前驱动部署
+
+Legion 桌面实例 `instances/x86_64-laptop-uefi.toml` 使用 `generic`。旧镜像把设备驱动链接进 EFI，内核直接枚举 USB 启动盘，RAMFS 中的 init 再把无线服务复制到桌面。现在 EFI 携带早期 DriverStore，内核在挂载发行版前从 RAMFS 装载模块。
+
+| 所在位置 | 模块及作用 |
+| --- | --- |
+| RAMFS 的 `/boot/drivers` | `usb-storage`、`usb-hub`、`usb-hid` 和 `xhci` 提供 USB 根盘与内置键盘，`nvme` 支持 NVMe 启动盘，`cmos-rtc` 提供早期时钟 |
+| 发行版的 `/lib/drivers` | `ps2`、`i2c-designware`、`i2c-hid`、`hda`、`r8169` 和 `rtw89-pci`。内核先挂载 `/extra`，再从 `/extra/lib/drivers` 加载 |
+| 同一运行期目录的 `rtw89-station.a20drv` | 独立的用户态程序，含固定版本的 RTL8852B 固件。OpenRC 的 `a20-wifi` 启动它并打开内核模块发布的 `/dev/rtw89` |
+
+表中驱动文件均使用 `.a20drv` 后缀。ACPI、PCI 总线、USB 核心、GOP 最初的显示输出和模块加载器继续由内核提供。纯 RAM 恢复实例 `x86_64-laptop-shell` 把 PS/2 也放入早期目录，可独立进入 BusyBox。
+
+已有 XFCE ext4 镜像时运行 `tools/a20 package x86_64-laptop-uefi -- PREBUILT_WORLD=1`。打包器在临时副本中更新运行期驱动、许可证和 OpenRC 脚本，逐文件读回核对并检查 ext4，然后组装 GPT 镜像。升级此布局需要配套更新 EFI 和发行版驱动目录。
+
 ## 第19轮实机检查（2026-11-14）
 
 用户确认整体可用但卡顿。实际EFI与0.20交付哈希一致，内置ESP保存1668条连续JSONL， state clean；宿主只读fsck=0，RECOVER=0、last_orphan=0。16/16配置CPU上线， I²C-HID收到9157个有效报告，驱动传输errors/drops/recoveries均0，未见USB超时或内核panic。 WHU-WLAN关联、DHCP及永久MAC发布成功；日志不能单独验收网页门户认证。

@@ -20,6 +20,8 @@
 #include "mm/pt.h"
 #include "proc/proc.h"
 #include "proc/userns.h"
+#include "drivers/core/user_mapping.h"
+#include "drivers/core/protocol.h"
 #include "sys/usercopy.h"
 #include "uapi/a20/wifi.h"
 #include "net/stack.h"
@@ -131,6 +133,9 @@ static int wifi_transport_available(void)
     return !wifi.device && !wifi.owner && !wifi.quarantined && !wifi.dma_bytes && !wifi.mmio_va;
 }
 
+#ifdef CONFIG_DRIVER_MODULE
+static const struct driver_devfs_file_ops wifi_endpoint;
+#endif
 static int wifi_probe_locked(device_t *device)
 {
     if (!wifi_transport_available())
@@ -183,6 +188,17 @@ static int wifi_probe_locked(device_t *device)
         return -ENODEV;
     if (dma_set_mask(device, DMA_MASK_32BIT))
         return -EOPNOTSUPP;
+#ifdef CONFIG_DRIVER_MODULE
+    const struct driver_protocol_descriptor protocol = {
+        .info = {DRIVER_PROTOCOL_DEVFS_FILE, 1, sizeof(wifi_endpoint), DRIVER_DEVFS_RETAIN_OPEN},
+        .ops = &wifi_endpoint,
+    };
+    int rc = drv_device_set_devfs_name(device, "rtw89");
+    if (!rc)
+        rc = device_add_protocol(device, &protocol);
+    if (rc)
+        return rc;
+#endif
     wifi.bar = bar->start;
     wifi.bar_size = bar->end - bar->start + 1;
     wifi.next_token = 1;
@@ -265,52 +281,6 @@ static driver_t wifi_driver = {
     .class_type = DEV_CLASS_NET, .class_ops = &wifi_net_ops,
 };
 DRIVER_REGISTER(wifi_driver);
-
-/* Each physical mapping is shared with this one owner, omitted from fork,
- * and revoked before its DMA allocation can be reused. */
-static int64_t wifi_map(mm_struct_t *mm, uint64_t physical, size_t length, int device)
-{
-    mm_seg_t *vma = mm_seg_new();
-    if (!vma)
-        return -ENOMEM;
-    pte_t permissions = PTE_V | PTE_U | PTE_R | PTE_W | PTE_A | PTE_D | PTE_LEAF;
-    if (device)
-        permissions |= PTE_DEVICE;
-    vma->vm_flags = VM_SHARED | VM_READ | VM_WRITE | VM_PFNMAP | VM_DONTFORK;
-    vma->pte_flags = permissions;
-    mm_tlb_invalidate_begin(mm);
-    spin_lock(&mm->lock);
-    vaddr_t address = mm_find_gap(mm, mm->mmap_base, length);
-    size_t mapped = 0;
-    if (!address)
-        goto fail;
-    while (mapped < length) {
-        if (pt_map(mm->pgdir, address + mapped, physical + mapped, permissions) < 0)
-            goto rollback;
-        mapped += PAGE_SIZE;
-    }
-    vma->start = address;
-    vma->end = address + length;
-    mm_insert_vma(mm, vma);
-    mm_tlb_note_change(mm, address, length);
-    spin_unlock(&mm->lock);
-    mm_tlb_invalidate_finish(mm);
-    mm_vma_flush_deferred(mm);
-    return address;
-rollback:
-    (void)pt_unmap(mm, address + mapped);
-    while (mapped) {
-        mapped -= PAGE_SIZE;
-        (void)pt_unmap(mm, address + mapped);
-    }
-    mm_tlb_note_change(mm, address, length);
-fail:
-    spin_unlock(&mm->lock);
-    mm_tlb_invalidate_finish(mm);
-    vma_put(mm, vma);
-    mm_vma_flush_deferred(mm);
-    return -ENOMEM;
-}
 
 static int wifi_dma_free(struct wifi_dma *buffer)
 {
@@ -485,6 +455,15 @@ static int wifi_ioctl(vfile_t *file, unsigned long request, void *arg)
     return result;
 }
 
+/* Only the opening process can acquire new mappings. Teardown may revoke
+ * them from another task, using the retained owner reference. */
+static int64_t wifi_map(mm_struct_t *owner, uint64_t physical, size_t length, int device)
+{
+    if (owner != proc_current()->mm)
+        return -EPERM;
+    return drv_map_user_pages(physical, length, device);
+}
+
 static int64_t wifi_mmap(vfile_t *file, uint64_t address, size_t length,
                           int prot, int flags, uint64_t offset)
 {
@@ -577,7 +556,11 @@ static vfile_ops_t wifi_file_ops = {
 int rtw89_file_open(vfile_t *file)
 {
     /* CAP_SYS_RAWIO in the initial namespace, as for other raw PCI services. */
+#ifdef CONFIG_DRIVER_MODULE
+    if (!drv_current_can_access_raw_io())
+#else
     if (!userns_capable(proc_current(), userns_init_ns(), 17))
+#endif
         return -EPERM;
     mutex_lock(&wifi_open_lock);
     int result = -ENODEV;
@@ -589,7 +572,9 @@ int rtw89_file_open(vfile_t *file)
             if (!result) {
                 wifi.owner = mm_get(proc_current()->mm);
                 wifi.owner_closed = 0;
+#ifndef CONFIG_DRIVER_MODULE
                 file->ops = &wifi_file_ops;
+#endif
             } else if (wifi_bus_master(0)) {
                 wifi.quarantined = 1;
             }
@@ -599,3 +584,10 @@ int rtw89_file_open(vfile_t *file)
     mutex_unlock(&wifi_open_lock);
     return result;
 }
+
+#ifdef CONFIG_DRIVER_MODULE
+static const struct driver_devfs_file_ops wifi_endpoint = {
+    .open = rtw89_file_open,
+    .file = &wifi_file_ops,
+};
+#endif

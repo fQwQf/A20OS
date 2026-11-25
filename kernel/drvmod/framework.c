@@ -69,6 +69,8 @@
 #include "core/timekeeping.h"
 #ifdef CONFIG_X86_64
 #include "firmware/irq.h"
+#include "drivers/core/user_mapping.h"
+#include "mm/vm.h"
 #include "platform.h"
 #endif
 extern void input_mux_wake(void);
@@ -541,6 +543,12 @@ const struct drv_export drv_export_table[] = {
     { "platform_bus",        &platform_bus },
     /* PCI class-driver accessors (device_t-based; modules bind through
      * drv_driver_register with bus = &pci_bus) */
+#ifdef CONFIG_X86_64
+    { "drv_map_user_pages", drv_map_user_pages },
+    { "mm_get", mm_get },
+    { "mm_destroy", mm_destroy },
+    { "mm_munmap", mm_munmap },
+#endif
     { "pci_bus",             &pci_bus },
     { "pci_class_code",      (void *)pci_class_code },
     { "pci_device_id",       (void *)pci_device_id },
@@ -549,6 +557,7 @@ const struct drv_export drv_export_table[] = {
     { "pci_intx_irq",        (void *)pci_intx_irq },
     { "pci_enable_and_assign_bars", (void *)pci_enable_and_assign_bars },
     { "pci_find_capability", (void *)pci_find_capability },
+    { "pci_cfg_read8", pci_cfg_read8 },
     { "pci_cfg_read16",      (void *)pci_cfg_read16 },
     { "pci_cfg_read32",      (void *)pci_cfg_read32 },
     { "pci_device_find_get", (void *)pci_device_find_get },
@@ -653,6 +662,7 @@ const struct drv_export drv_export_table[] = {
     { "driver_dma_buffer_size", (void *)driver_dma_buffer_size },
     { "dma_alloc_coherent_aligned", (void *)dma_alloc_coherent_aligned },
     { "dma_free_coherent_aligned",  (void *)dma_free_coherent_aligned },
+    { "dma_get_mask", dma_get_mask },
     { "dma_set_mask",   (void *)dma_set_mask },
     { "dma_addr_ok",    (void *)dma_addr_ok },
     { "dma_range_ok",   (void *)dma_range_ok },

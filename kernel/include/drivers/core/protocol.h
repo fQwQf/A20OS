@@ -21,6 +21,11 @@ typedef struct class_device driver_endpoint_t;
 #define DRIVER_PROTOCOL_DISPLAY_MAPPING 0x4132300000010002ULL
 #define DRIVER_PROTOCOL_DEVFS_FILE 0x4132300000010003ULL
 
+/* Keep callbacks reachable through the final close, including DMA release
+ * after going offline. The provider must return -EBUSY from its execution
+ * stop action while a file is open, before the core drains active calls. */
+#define DRIVER_DEVFS_RETAIN_OPEN (1ULL << 0)
+
 /* A class binding may publish a privileged character file under its name.
  * The callbacks borrow the file while that binding is online. Unbind must
  * discard any per-file state since close may occur after the binding stops. */

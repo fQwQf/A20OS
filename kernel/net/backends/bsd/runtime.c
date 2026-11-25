@@ -356,7 +356,7 @@ static int attach_one_nic(int slot, const a20_net_config_t *config,
     char gateway[16] = {0};
     uint8_t mac[6];
     uint32_t caps;
-    if (read_device_properties(slot, mac, &caps) < 0) return -ENODEV;
+    if (read_device_properties(slot, mac, &caps) != 0) return -ENODEV;
     configured = configured && !(caps & NET_DEV_CAP_USER_IPV4);
     nics[slot].present = 1;
 

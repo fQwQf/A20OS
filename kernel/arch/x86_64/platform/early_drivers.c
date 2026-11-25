@@ -7,28 +7,17 @@
 
 #ifdef CONFIG_DRIVER_DEPLOYMENT_GENERIC
 
-extern const unsigned char _binary_pc_spkr_a20drv_start[], _binary_pc_spkr_a20drv_end[];
-extern const unsigned char _binary_virtio_blk_a20drv_start[], _binary_virtio_blk_a20drv_end[];
-extern const unsigned char _binary_virtio_scsi_a20drv_start[], _binary_virtio_scsi_a20drv_end[];
-extern const unsigned char _binary_ahci_a20drv_start[], _binary_ahci_a20drv_end[];
-extern const unsigned char _binary_cmos_rtc_a20drv_start[], _binary_cmos_rtc_a20drv_end[];
-
-#define EARLY_DRIVER_ENTRY(path_, sym_) \
-    { path_, _binary_##sym_##_a20drv_start, \
-      (size_t)(uintptr_t)_binary_##sym_##_a20drv_end, 0644 }
+#define EARLY_MODULE(name, sym) \
+    extern const unsigned char _binary_##sym##_a20drv_start[], _binary_##sym##_a20drv_end[];
+#include "early-list.h"
+#undef EARLY_MODULE
 
 rootfs_overlay_entry_t g_rootfs_driver_overlay[] = {
-    EARLY_DRIVER_ENTRY("/boot/drivers/pc-spkr.a20drv", pc_spkr),
-    EARLY_DRIVER_ENTRY("/boot/drivers/virtio-blk.a20drv", virtio_blk),
-    EARLY_DRIVER_ENTRY("/boot/drivers/virtio-scsi.a20drv", virtio_scsi),
-    EARLY_DRIVER_ENTRY("/boot/drivers/ahci.a20drv", ahci),
-    /* cmos-rtc is early for a reason: it is the x86_64 wall clock source, and
-     * it has to bind before anything can report a time to user space.  Keep
-     * this list in step with EARLY_DRVMOD_MODULES_x86_64 in
-     * components/drivers.mk -- every other arch's overlay carries that list
-     * in full, and a module listed there but absent here is linked into the
-     * image and never exposed, so the driver simply never loads. */
-    EARLY_DRIVER_ENTRY("/boot/drivers/cmos-rtc.a20drv", cmos_rtc),
+#define EARLY_MODULE(name, sym) \
+    { "/boot/drivers/" name, _binary_##sym##_a20drv_start, \
+      (size_t)(uintptr_t)_binary_##sym##_a20drv_end, 0644 },
+#include "early-list.h"
+#undef EARLY_MODULE
 };
 
 const size_t g_rootfs_driver_overlay_count =

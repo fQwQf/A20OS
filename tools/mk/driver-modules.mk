@@ -38,6 +38,27 @@ endif
 DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES))
 endif
 
+ifeq ($(ARCH),x86_64)
+ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
+EARLY_DRVMOD_MODULES := $(EARLY_DRIVER_SELECTION)
+endif
+ifeq ($(BOARD):$(RAMFS_DISTRO),x86_64-pc:1)
+PC_WORLD_STORE := $(strip $(DRIVER_SELECTION))
+PC_WORLD_MODULES := $(PC_WORLD_STORE)
+ifneq ($(WIFI_RTW89),1)
+PC_WORLD_MODULES := $(filter-out rtw89-pci.a20drv,$(PC_WORLD_MODULES))
+endif
+endif
+# Generate the overlay from the exact same ordered list as the binary blobs.
+X86_EARLY_HEADER := $(BUILD_DIR)/rootfs-drivers/early-list.h
+$(X86_EARLY_HEADER): FORCE_DRVMOD_FLAGS
+	@mkdir -p $(dir $@)
+	@{ $(foreach m,$(EARLY_DRVMOD_MODULES),echo 'EARLY_MODULE("$(m)", $(subst -,_,$(basename $(m))))';) } > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+$(BUILD_DIR)/arch/x86_64/platform/early_drivers.o: $(X86_EARLY_HEADER)
+$(BUILD_DIR)/arch/x86_64/platform/early_drivers.o: private CFLAGS += -I$(dir $(X86_EARLY_HEADER))
+endif
+
 # BusyBox kernels keep driver objects independent of source-built userspace.
 DRVMOD_BUILD_DIR := $(if $(filter 1,$(RAMFS_USER)),$(BUILD_DIR)/driver-modules,$(USER_BUILD_DIR))
 DRVMOD_USER_BUILD_PREREQ := $(if $(filter 1,$(RAMFS_USER)),,$(USER_BUILD_STAMP))
@@ -328,6 +349,13 @@ $(DRVMOD_BUILD_DIR)/virtio-rng.a20drv: $(DRVMOD_DIR)/virtio_rng.c \
 $(DRVMOD_BUILD_DIR)/e1000.a20drv: $(DRVMOD_DIR)/e1000.c kernel/drivers/net/e1000.c
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+# The loader protects one executable .text section per package. Keep GCC's
+# cold basic blocks in that section when optimizing these larger drivers.
+X86_MODULE_TEXT_FLAGS := $(if $(filter llvm,$(TOOLCHAIN)),,-fno-reorder-blocks-and-partition)
+$(addprefix $(DRVMOD_BUILD_DIR)/,i2c-designware.a20drv i2c-hid.a20drv rtw89-pci.a20drv): $(DRVMOD_BUILD_DIR)/%.a20drv: $(DRVMOD_DIR)/%.c
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -O2 $(X86_MODULE_TEXT_FLAGS) -fno-stack-protector -fno-builtin -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/r8169.a20drv: $(DRVMOD_DIR)/r8169.c kernel/drivers/net/r8169.c
 	@mkdir -p $(dir $@)

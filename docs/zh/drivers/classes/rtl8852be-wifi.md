@@ -4,7 +4,7 @@
 
 ## 镜像与操作
 
-默认笔记本实例启用 `kernel.wifi_rtw89=true`，限定 x86_64、embedded 驱动、 RAM 用户态。构建会从固定 submodule 编译独立的 `rtw89d`，并将固件嵌入程序。进入 XFCE 前，init 把程序复制到 `/a20` 的 tmpfs 并启动服务；无需重写已有的 4 GiB 桌面分区。`/usr/local/bin/wifi` 指向 `/a20/wifi`。
+Legion 桌面实例启用 `kernel.wifi_rtw89=true` 和 `generic`。启动盘挂载后，`rtw89-pci.a20drv` 注册 PCI 驱动，并在匹配 RTL8852BE 时发布受权限检查的 `/dev/rtw89`。OpenRC 从 `/lib/drivers/rtw89-station.a20drv` 启动无线服务。它由固定 submodule 中的源码构建，包含固件。桌面的 `/a20/rtw89d` 指向该服务，`/usr/local/bin/wifi` 指向 RAMFS 提供的控制工具。
 
 ```sh
 git submodule update --init user/external/rtw89
@@ -90,4 +90,4 @@ INFO、BAR2 与固件阶段成功，txch 8 的 txwd ring 申请返回 ENOMEM。�
 
 - [AirPort_RTW89](https://github.com/FranciumOS-org/AirPort_RTW89)，gitlink `90b6cfc5a69c271688fad188857cfaeb58053dc5`。上游树保持原样；构建目录中仅裁剪 glue 的 PCI 驱动表至 8852BE，编译其 C 平台接口、Realtek 驱动及 station/crypto。
 - linux-firmware commit `d947e4e8e314e9254a1242dc1a5d9cede2cce33d` 的`rtw89/rtw8852b_fw-2.bin`，SHA-256 `6ff6aeb56bb5b85cba333b755f8cc1dbfe9ff6e5b16e39f6ba01ce7f1eaa7714`。下载后及每次构建都核验；缓存位于 `build/downloads/`。
-- `rtw89d` 含 GPL-2.0 代码；平台适配与 CLI 为 BSD-3-Clause，内核 transport 为 Apache-2.0。程序、上游版权及固件条款合并为镜像 `/a20/rtw89-notices`；固定源码、构建命令与 firmware hash 记录于用户态 `rtw89-build/build.json`。
+- `rtw89d` 含 GPL-2.0 代码；平台适配与 CLI 为 BSD-3-Clause，内核 transport 为 Apache-2.0。程序、上游版权及固件条款合并为镜像 `/usr/share/licenses/rtw89-station/NOTICE`；固定源码、构建命令与 firmware hash 记录于用户态 `rtw89-build/build.json`。
