@@ -11,11 +11,16 @@
  *
  * Manages physical memory frames using a buddy system.
  * O(1) allocation and free with automatic coalescing.
- * Supports contiguous allocation of 2^order frames (up to 8MB).
+ * Supports contiguous allocation of 2^order frames.
  * Per-frame reference counting for COW support.
  */
 
-#define MAX_ORDER    11   /* orders 0..11 → 4KB to 8MB */
+#ifdef CONFIG_WIFI_WCN7850
+/* Firmware-owned PCIe DMA requires contiguous backing for WLAN memory. */
+#define MAX_ORDER    16   /* 4 KiB to 256 MiB */
+#else
+#define MAX_ORDER    11   /* 4 KiB to 8 MiB */
+#endif
 #define PFN_NONE     ((uint32_t)-1)
 /* Firmware may fragment RAM around runtime services, ACPI and reserved pools.
  * Keep every usable interval; adapters must fail rather than truncate this cap. */

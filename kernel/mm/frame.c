@@ -294,45 +294,24 @@ static void fl_push_clean(pfn_t pfn, int order)
  */
 static void pfa_seed_range(const pfa_range_t *range, pfn_t used_frames)
 {
-    paddr_t free_start = range->base + ((paddr_t)used_frames << PAGE_SIZE_BITS);
-    paddr_t max_block = (paddr_t)PAGE_SIZE << MAX_ORDER;
-    paddr_t misalignment = free_start & (max_block - 1);
-    paddr_t prefix_bytes = misalignment ? max_block - misalignment : 0;
-    paddr_t available_bytes = range->end - free_start;
-    paddr_t aligned_start = free_start +
-        (prefix_bytes < available_bytes ? prefix_bytes : available_bytes);
-
-    /* Preserve every free page before the first physically aligned maximum
-     * block; these pages cannot safely be grouped using compact-PFN alignment.
-     */
-    for (paddr_t pa = free_start; pa < aligned_start; pa += PAGE_SIZE) {
+    paddr_t pa = range->base + ((paddr_t)used_frames << PAGE_SIZE_BITS);
+    while (pa < range->end) {
+        int order = MAX_ORDER;
+        paddr_t block_bytes = (paddr_t)PAGE_SIZE << order;
+        while ((pa & (block_bytes - 1)) || block_bytes > range->end - pa) {
+            order--;
+            block_bytes >>= 1;
+        }
         pfn_t pfn = range->start_pfn +
             (pfn_t)((pa - range->base) >> PAGE_SIZE_BITS);
         pfa.meta[pfn].flags = FRAME_F_FREE;
         pfa.meta[pfn].refcount = 0;
-        pfa.meta[pfn].order = 0;
+        pfa.meta[pfn].order = (uint8_t)order;
         pfa.meta[pfn].prev = PFN_NONE;
         pfa.meta[pfn].next = PFN_NONE;
-        fl_push(pfn, 0);
-        pfa.free_frames++;
-    }
-
-    paddr_t pa = aligned_start;
-    for (int order = MAX_ORDER; order >= 0; order--) {
-        paddr_t block_bytes = (paddr_t)PAGE_SIZE << order;
-        while (pa < range->end && (pa & (block_bytes - 1)) == 0 &&
-               block_bytes <= range->end - pa) {
-            pfn_t pfn = range->start_pfn +
-                (pfn_t)((pa - range->base) >> PAGE_SIZE_BITS);
-            pfa.meta[pfn].flags = FRAME_F_FREE;
-            pfa.meta[pfn].refcount = 0;
-            pfa.meta[pfn].order = (uint8_t)order;
-            pfa.meta[pfn].prev = PFN_NONE;
-            pfa.meta[pfn].next = PFN_NONE;
-            fl_push_clean(pfn, order);
-            pa += block_bytes;
-            pfa.free_frames += (pfn_t)(block_bytes >> PAGE_SIZE_BITS);
-        }
+        fl_push_clean(pfn, order);
+        pa += block_bytes;
+        pfa.free_frames += (pfn_t)(block_bytes >> PAGE_SIZE_BITS);
     }
 }
 

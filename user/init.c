@@ -278,7 +278,13 @@ static int detect_distro_rootfs(void)
 static void enter_distro_rootfs(void)
 {
     printf("[init] distro mode: entering rootfs at /extra\n");
-    int have_wifi = access("/bin/rtw89d", X_OK) == 0;
+    const char *wifi_daemon = access("/bin/wcn7850d", X_OK) == 0 ? "wcn7850d" : "rtw89d";
+    const char *wifi_notices = strcmp(wifi_daemon, "wcn7850d") == 0 ?
+                               "wcn7850-notices" : "rtw89-notices";
+    char wifi_path[64];
+    snprintf(wifi_path, sizeof(wifi_path), "/bin/%s", wifi_daemon);
+    int packaged_station = access("/extra/lib/drivers/wcn7850-station.a20drv", X_OK) == 0;
+    int have_wifi = packaged_station || access(wifi_path, X_OK) == 0;
     int have_desktop_tools = access("/bin/session-log.py", F_OK) == 0;
     int managed_init = access("/extra/etc/a20-openrc", F_OK) == 0;
     if (have_wifi || have_desktop_tools) {
@@ -290,10 +296,10 @@ static void enter_distro_rootfs(void)
         }
     }
     if (have_wifi) {
-        if (copy_embedded_tool("rtw89d", 0755) < 0 ||
+        if ((!packaged_station && (copy_embedded_tool(wifi_daemon, 0755) < 0 ||
+                                  copy_embedded_tool(wifi_notices, 0444) < 0)) ||
             copy_embedded_tool("wifi", 0755) < 0 ||
             copy_embedded_tool("wifi-dhcp", 0755) < 0 ||
-            copy_embedded_tool("rtw89-notices", 0444) < 0 ||
             copy_embedded_tool("wifi-gui", 0755) < 0 ||
             copy_embedded_tool("wifi_backend.py", 0644) < 0 ||
             copy_embedded_tool("wifi_portal.py", 0644) < 0 ||
@@ -341,7 +347,8 @@ static void enter_distro_rootfs(void)
                 if (log > STDERR_FILENO)
                     close(log);
             }
-            execl("/a20/rtw89d", "rtw89d", (char *)NULL);
+            snprintf(wifi_path, sizeof(wifi_path), "/a20/%s", wifi_daemon);
+            execl(wifi_path, wifi_daemon, (char *)NULL);
             perror("start Wi-Fi service");
             _exit(127);
         }
