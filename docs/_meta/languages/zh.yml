@@ -188,6 +188,7 @@ pages:
   platforms/esp32-c3: 乐鑫 ESP32-C3
   platforms/m0sense-bl702: 博流 BL702 / M0sense
   platforms/raspberrypi4: 树莓派 Raspberry Pi 4
+  platforms/surface-laptop-7: Microsoft Surface Laptop 7
   platforms/pine-a64: Pine64 PINE A64
   platforms/quartz64-zero: Pine64 Quartz64-Zero
   platforms/rk3328: 友善 NanoPi R2S (RK3328)
