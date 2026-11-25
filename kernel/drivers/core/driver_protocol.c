@@ -73,6 +73,17 @@ void driver_publication_discard(struct device *dev, class_device_t *cdev)
     (void)device_release_resource_action(dev, binding_release, cdev);
     class_device_put(cdev);
 }
+bool class_device_has_file_protocol(const class_device_t *cdev)
+{
+    const struct class_publication *p = (const void *)cdev;
+    for (size_t i = 0; p && i < p->protocol_count; i++) {
+        const struct driver_protocol_info *info = &p->protocols[i].info;
+        if (info->id == DRIVER_PROTOCOL_DEVFS_FILE && info->version == 1 &&
+            info->ops_size >= sizeof(struct driver_devfs_file_ops))
+            return true;
+    }
+    return false;
+}
 bool class_device_binding_stopped(const class_device_t *cdev)
 {
     const struct class_publication *p = (const void *)cdev;

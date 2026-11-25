@@ -84,6 +84,9 @@ void  drv_udelay(unsigned usecs);
 void  drv_mdelay(unsigned msecs);
 uint64_t drv_clock_ticks(void);
 
+/* Check raw I/O authority in the initial user namespace. */
+bool drv_current_can_access_raw_io(void);
+
 /* Interrupts: register a framework ISR on a physical IRQ vector. */
 int   drv_register_isr(uint32_t irq, void (*isr)(void *ctx), void *ctx);
 void  drv_unregister_isr(uint32_t irq, void *ctx);
