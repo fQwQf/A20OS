@@ -372,14 +372,8 @@ static int e1000_hardware_stop(e1000_device_t *nic)
 }
 
 /*
- * Why the rings are kmalloc()ed rather than static arrays.
- *
- * Under the default DRIVER_DEPLOYMENT=generic profile this driver ships as
- * e1000.a20drv, and drvmod_load() rejects any package whose .text + .data +
- * .bss exceeds DRV_MOD_MAX_SIZE (kernel/include/drvmod/drvmod.h:31, 512 KiB,
- * enforced on "bad total_size" in kernel/drvmod/loader.c).  256 descriptors and
- * 2048-byte payload buffers on each of two directions is just over 1 MiB, so the
- * statically sized version cannot be loaded at all.
+ * Allocate the DMA rings at probe time so each bound controller owns its
+ * descriptors and payload storage.
  *
  * va_to_pa() (kernel/include/mm/mm.h:26) is a flat subtraction of PAGE_OFFSET,
  * so any kernel virtual address converts; and a request above SLAB_MAX_OBJ

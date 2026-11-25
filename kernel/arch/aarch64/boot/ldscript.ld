@@ -78,9 +78,8 @@ SECTIONS
      * builds ignore them (pfa_init() starts at _bss_end and the boot map is
      * the normal high-half alias), so they cost nothing there.
      *
-     * The size is DRV_MOD_MAX_MODULES (32) * DRV_MOD_MAX_SIZE (512 KiB)
-     * exactly, so the arena is a hard guarantee rather than a guess; the
-     * modules this platform actually loads need well under a megabyte.
+     * Keep the NOMMU reservation at 16 MiB. The arena allocator can give a
+     * larger module several adjacent units from that shared capacity.
      */
     __drvmod_arena_start = ALIGN(_end, 0x200000);
     __drvmod_arena_end = __drvmod_arena_start + 0x1000000;
