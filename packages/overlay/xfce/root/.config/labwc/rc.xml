@@ -17,6 +17,8 @@
     <xwayland>yes</xwayland>
   </core>
 
+  <touch deviceName="Surface touchscreen" mouseEmulation="yes" />
+
   <keyboard>
     <default />
     <keybind key="W-Return">

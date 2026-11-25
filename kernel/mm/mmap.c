@@ -55,12 +55,16 @@ void a20_mmap_physical_owner_get(struct mm_mapping_owner *owner) {
  * These bridges only expose layout, architecture and lock/TLB primitives. */
 int a20_mmap_physical_supported(const mm_struct_t *mm, uint64_t physical,
                                  size_t len, pte_t memory_flags) {
+#ifdef PTE_MAT2
+    if (memory_flags == PTE_MEMORY_FLAGS)
+        return 0;
+#endif
     return mm && mm->pgdir && physical == (uint64_t)(paddr_t)physical &&
            len && (uint64_t)(len - 1) <= (uint64_t)(paddr_t)-1 - physical &&
-           !(memory_flags & ~(PTE_DEVICE | PTE_MAT1));
+           !(memory_flags & ~PTE_MEMORY_FLAGS);
 }
 pte_t a20_mmap_physical_pte(int prot, pte_t memory_flags) {
-    return (mm_prot_to_pte_flags(prot) & ~(PTE_DEVICE | PTE_MAT1)) | memory_flags;
+    return (mm_prot_to_pte_flags(prot) & ~PTE_MEMORY_FLAGS) | memory_flags;
 }
 uint64_t a20_mmap_physical_enter(mm_struct_t *mm) {
     mm_tlb_invalidate_begin(mm);

@@ -1,4 +1,4 @@
-/* Minimal, self-contained AArch64 UEFI loader for the VirtualBox board. */
+/* AArch64 UEFI loader for fixed-address A20OS kernels. */
 #include <stdint.h>
 #include <stddef.h>
 #include "handoff.h"
@@ -19,6 +19,7 @@ typedef uint64_t efi_physical_address_t;
 #define EFI_ALLOCATE_ADDRESS 2
 #define EFI_INVALID_PARAMETER (0x8000000000000000ULL | 2)
 #define EFI_BAD_BUFFER_SIZE (0x8000000000000000ULL | 4)
+#define EFI_UNSUPPORTED (0x8000000000000000ULL | 3)
 #define EFI_LOADER_DATA 2
 
 #ifndef KERNEL_LOAD_ADDRESS
@@ -103,7 +104,28 @@ struct efi_boot_services {
     void *exit;
     void *unload_image;
     efi_status_t (*exit_boot_services)(efi_handle_t, efi_uintn_t);
+    void *get_next_monotonic_count;
+    void *stall;
+    void *set_watchdog_timer;
+    void *connect_controller;
+    void *disconnect_controller;
+    void *open_protocol;
+    void *close_protocol;
+    void *open_protocol_information;
+    void *protocols_per_handle;
+    void *locate_handle_buffer;
+    efi_status_t (*locate_protocol)(const struct efi_guid *, void *, void **);
 };
+
+struct efi_runtime_services {
+    uint8_t header[24];
+    void *get_time, *set_time, *get_wakeup_time, *set_wakeup_time;
+    void *set_virtual_address_map, *convert_pointer;
+    efi_status_t (*get_variable)(const efi_char16_t *, const struct efi_guid *,
+                                 uint32_t *, efi_uintn_t *, void *);
+};
+_Static_assert(offsetof(struct efi_runtime_services, get_variable) == 72,
+               "AArch64 EFI_RUNTIME_SERVICES.GetVariable offset");
 
 struct efi_system_table {
     uint8_t header[24];
@@ -116,7 +138,7 @@ struct efi_system_table {
     struct efi_simple_text_output *con_out;
     efi_handle_t stderr_handle;
     struct efi_simple_text_output *std_err;
-    void *runtime_services;
+    struct efi_runtime_services *runtime_services;
     struct efi_boot_services *boot_services;
     efi_uintn_t number_of_table_entries;
     struct efi_configuration_table *configuration_table;
@@ -131,6 +153,7 @@ struct efi_configuration_table {
  * GUID.  VirtualBox normally uses ACPI 2.0, but accepting both avoids
  * silently losing PCI discovery on firmware revisions that publish only the
  * legacy GUID. */
+#ifndef A64_UEFI_SURFACE
 static const struct efi_guid acpi20_table_guid = {
     0x8868e871U,
     0xe4f1U,
@@ -141,6 +164,7 @@ static const struct efi_guid acpi10_table_guid = {
     0x2d88U,
     0x11d3U,
     {0x9aU, 0x16U, 0x00U, 0x90U, 0x27U, 0x3fU, 0xc1U, 0x4dU}};
+#endif
 
 extern const uint8_t _binary_kernel_bin_start[]
     __attribute__((visibility("hidden")));
@@ -306,6 +330,7 @@ static efi_status_t collect_load_options(struct efi_system_table *st,
     return EFI_SUCCESS;
 }
 
+#ifndef A64_UEFI_SURFACE
 static uintptr_t find_acpi_rsdp(struct efi_system_table *st) {
     if (!st || !st->configuration_table)
         return 0;
@@ -318,6 +343,9 @@ static uintptr_t find_acpi_rsdp(struct efi_system_table *st) {
     }
     return 0;
 }
+#else
+#include "surface_handoff.h"
+#endif
 
 efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     static efi_char16_t loading[] = {'A', '2', '0',  'O',  'S', ':', ' ',
@@ -343,10 +371,36 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     esp_open(st, image);
     esp_log_stage("loader");
     print(st, loading);
+#ifdef A64_UEFI_SURFACE
+    uint64_t current_el;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(current_el));
+    surface_log_hex("EFI entry EL=", current_el >> 2);
+    esp_log_stage("surface-identity");
+    if (!surface_model_matches(st)) {
+        esp_log_text("FAIL expected Surface Laptop 7 SKU 2036\n");
+        print(st, L"A20OS: expected Surface Laptop 7 SKU 2036\r\n");
+        return EFI_UNSUPPORTED;
+    }
+    esp_log_stage("collect-gop");
+    boot_framebuffer_t framebuffer = {0};
+    int gop_status = surface_collect_gop(st, &framebuffer);
+    if (framebuffer.physical) {
+        surface_log_hex("GOP base=", framebuffer.physical);
+        surface_log_hex("GOP bytes=", framebuffer.aperture_bytes);
+    }
+    if (gop_status ||
+        ranges_overlap(framebuffer.physical, framebuffer.aperture_bytes,
+                       KERNEL_LOAD_ADDRESS, pages * 4096)) {
+        esp_log_text("FAIL unsupported GOP scanout\n");
+        print(st, L"A20OS: unsupported or overlapping GOP scanout\r\n");
+        return EFI_UNSUPPORTED;
+    }
+#endif
     esp_log_stage("allocate-kernel");
     efi_status_t status = bs->allocate_pages(EFI_ALLOCATE_ADDRESS,
                                              EFI_LOADER_DATA, pages, &address);
     if (EFI_ERROR(status)) {
+        esp_log_text("FAIL allocate-kernel\n");
         print(st, failed);
         return status;
     }
@@ -382,6 +436,19 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     handoff->map_offset = A64_UEFI_MAP_OFFSET;
     handoff->kernel_physical = address;
     handoff->kernel_bytes = memory_bytes;
+#ifdef A64_UEFI_SURFACE
+    if (ranges_overlap(framebuffer.physical, framebuffer.aperture_bytes,
+                       physical, A64_UEFI_HANDOFF_BYTES)) {
+        bs->free_pages(physical, A64_UEFI_HANDOFF_BYTES / 4096);
+        bs->free_pages(address, pages);
+        esp_log_text("FAIL GOP overlaps handoff\n");
+        return EFI_UNSUPPORTED;
+    }
+    handoff->framebuffer = framebuffer;
+    a64_uefi_surface_handoff_t *surface = (void *)handoff;
+    handoff->header_bytes = sizeof(*surface);
+    surface_collect_wifi_mac(st, surface->wifi_mac);
+#endif
     esp_log_stage("collect-cmdline");
     status = collect_load_options(st, image, handoff, physical);
     if (EFI_ERROR(status)) {
@@ -390,14 +457,21 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
         print(st, failed);
         return status;
     }
-    uintptr_t rsdp = find_acpi_rsdp(st);
+    uintptr_t rsdp = 0;
+#ifndef A64_UEFI_SURFACE
+    rsdp = find_acpi_rsdp(st);
+#endif
     sync_loaded_code(kernel, (size_t)(pages * 4096));
 
     /* No allocation, logging, or other firmware service is permitted between
      * the successful snapshot and ExitBootServices, including on a stale-key
      * retry. An oversized map fails instead of accepting a partial snapshot. */
+    esp_log_stage("memory-map");
+    esp_log_stage("exit-boot-services");
+    esp_log_text("RESULT handoff=attempt\n");
+    if (g_esp_root)
+        (void)g_esp_root->close(g_esp_root);
     for (int attempt = 0; attempt < 3; attempt++) {
-        esp_log_stage("memory-map");
         efi_uintn_t bytes = A64_UEFI_MAP_CAPACITY, key = 0, stride = 0;
         uint32_t version = 0;
         status =
@@ -413,8 +487,6 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
         handoff->map_bytes = (uint32_t)bytes;
         handoff->descriptor_bytes = (uint32_t)stride;
         handoff->descriptor_version = version;
-        esp_log_stage("exit-boot-services");
-        esp_log_text("RESULT handoff=attempt\n");
         status = bs->exit_boot_services(image, key);
         if (!EFI_ERROR(status)) {
             sync_loaded_code(handoff, A64_UEFI_HANDOFF_BYTES);
@@ -422,6 +494,8 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
                          (uintptr_t)handoff->cmdline_physical,
                          (uintptr_t)physical);
         }
+        if (status != EFI_INVALID_PARAMETER)
+            return status;
     }
     return status;
 }

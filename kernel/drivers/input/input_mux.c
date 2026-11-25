@@ -21,6 +21,7 @@
 
 #define INPUT_QUEUE_EVENTS 256
 #define INPUT_KEY_BYTES ((KEY_MAX + 8) / 8)
+#define INPUT_SWITCH_BYTES ((SW_MAX + 8) / 8)
 
 typedef struct input_client {
     struct input_client *next;
@@ -29,6 +30,7 @@ typedef struct input_client {
     struct input_event ring[INPUT_QUEUE_EVENTS];
     unsigned head, tail;
     uint8_t keys[INPUT_KEY_BYTES];
+    uint8_t switches[INPUT_SWITCH_BYTES];
     int clock_id, revoked, grabbed, dropping;
 } input_client_t;
 
@@ -42,6 +44,7 @@ typedef struct input_state {
     struct input_state *next;
     class_device_t *device;
     uint8_t keys[INPUT_KEY_BYTES];
+    uint8_t switches[INPUT_SWITCH_BYTES];
     int32_t abs[64];
     struct input_mt_state mt;
 } input_state_t;
@@ -81,6 +84,18 @@ int input_device_get_info(class_device_t *device,
     return ret;
 }
 
+static void input_track_switch(uint8_t *switches, const struct input_event *event)
+{
+    unsigned code = event->code;
+    if (code <= SW_MAX) {
+        uint8_t mask = 1U << (code & 7);
+        if (event->value)
+            switches[code >> 3] |= mask;
+        else
+            switches[code >> 3] &= ~mask;
+    }
+}
+
 static void input_track(input_client_t *client,
                         const struct input_event *event) {
     if (event->type == EV_KEY && event->code <= KEY_MAX) {
@@ -91,6 +106,8 @@ static void input_track(input_client_t *client,
             client->keys[event->code >> 3] &= ~mask;
     } else if (event->type == EV_ABS && event->code < 64) {
         client->info.abs[event->code].value = event->value;
+    } else if (event->type == EV_SW) {
+        input_track_switch(client->switches, event);
     }
 }
 
@@ -165,6 +182,8 @@ static void input_pump_device(class_device_t *device) {
                 } else if (ev->type == EV_ABS && ev->code < 64) {
                     state->abs[ev->code] = ev->value;
                     input_mt_update(&state->mt, ev->code, ev->value);
+                } else if (ev->type == EV_SW) {
+                    input_track_switch(state->switches, ev);
                 }
                 if (ev->type == EV_REL ||
                     (ev->type == EV_KEY && ev->code >= BTN_MOUSE_FIRST &&
@@ -242,6 +261,8 @@ int input_file_open(vfile_t *vf, class_device_t *device) {
             continue;
         for (unsigned b = 0; b < INPUT_KEY_BYTES; b++)
             client->keys[b] |= s->keys[b];
+        for (unsigned b = 0; b < INPUT_SWITCH_BYTES; b++)
+            client->switches[b] |= s->switches[b];
         for (unsigned a = 0; a < 64; a++)
             client->info.abs[a].value = s->abs[a];
     }
@@ -496,6 +517,9 @@ static int input_ioctl(vfile_t *vf, unsigned long req, void *arg) {
     } else if (nr == EVIOCGKEY_NR) {
         memcpy(data, client->keys, sizeof(client->keys));
         size = sizeof(data);
+    } else if (nr == EVIOCGSW_NR) {
+        memcpy(data, client->switches, sizeof(client->switches));
+        size = sizeof(data);
     } else if (nr >= EVIOCGBIT_NR_BASE &&
                nr < EVIOCGBIT_NR_BASE + INPUT_EVENT_TYPES) {
         memcpy(data, client->info.bits[nr - EVIOCGBIT_NR_BASE], sizeof(data));
@@ -512,7 +536,7 @@ static int input_ioctl(vfile_t *vf, unsigned long req, void *arg) {
         uint32_t leds = input_led_state(client);
         memcpy(data, &leds, sizeof(leds));
         size = sizeof(data);
-    } else if (nr == 0x1a || nr == 0x1b) {
+    } else if (nr == 0x1a) {
         size = sizeof(data);
     } else {
         ret = -ENOTTY;
@@ -527,7 +551,7 @@ static int input_ioctl(vfile_t *vf, unsigned long req, void *arg) {
         /* Linux variable-length bitmap/name queries return bytes copied. */
         return nr == EVIOCGNAME_NR || nr == EVIOCGPHYS_NR ||
                        nr == EVIOCGUNIQ_NR || nr == EVIOCGPROP_NR ||
-                       nr == EVIOCGKEY_NR ||
+                       nr == EVIOCGKEY_NR || nr == EVIOCGSW_NR ||
                        (nr >= EVIOCGBIT_NR_BASE && nr < EVIOCGABS_NR_BASE)
                    ? (int)copied
                    : 0;

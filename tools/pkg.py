@@ -209,6 +209,8 @@ def cmd_image_world(a) -> int:
     cmd += ["--keys-dir", a.keys_dir] if a.sign_key else ["--allow-untrusted"]
     if a.alpine == "0":
         cmd += ["--no-alpine"]
+    if a.embedded_drivers:
+        cmd += ["--embedded-drivers"]
     for pk in (a.ssh_pubkey.split() if a.ssh_pubkey else []):
         cmd += ["--ssh-pubkey", pk]
     for d in (a.drivers.split() if a.drivers else []):
@@ -243,6 +245,8 @@ def main() -> int:
                  ("drivers", "space-separated .a20drv paths for /lib/drivers"),
                  ("ssh-pubkey", "space-separated public key files")):
         ap.add_argument(f"--{f}", default="")
+    ap.add_argument("--embedded-drivers", action="store_true",
+                    help="omit the separate runtime DriverStore package")
     a = ap.parse_args()
     # Root detection: a leading 0 means "we are root", so usermode is off.
     import os

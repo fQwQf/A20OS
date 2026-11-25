@@ -97,8 +97,12 @@ NORETURN void panic(const char *fmt, ...) {
      * deadlock here; the screen remains the primary channel in that case. */
     klog_disk_panic();
 
+#ifndef CONFIG_PANIC_HALT
     uart_puts("\n[PANIC] attempting firmware poweroff\n");
     firmware_shutdown();
+#else
+    uart_puts("\n[PANIC] halted\n");
+#endif
 
     arch_halt();
     for (;;)

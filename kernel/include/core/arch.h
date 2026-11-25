@@ -33,6 +33,9 @@
 #ifndef PTE_DEVICE
 #define PTE_DEVICE 0UL
 #endif
+#ifndef PTE_MEMORY_FLAGS
+#define PTE_MEMORY_FLAGS (PTE_DEVICE | PTE_MAT1)
+#endif
 
 /* Architecture-owned initialization hooks. The generic definitions provide
  * conservative fallbacks when an architecture does not override them.

@@ -87,6 +87,7 @@ class KernelCfg:
     ramfs_user: bool | None = None
     ramfs_fastfetch: bool | None = None
     wifi_rtw89: bool | None = None
+    wifi_wcn7850: bool | None = None
     ramfs_media: bool | None = None
     ramfs_distro: bool | None = None
 
@@ -383,7 +384,7 @@ _SECTION_SPECS: Final = {
     "kernel": {f: ("bool" if f in {
         "bringup", "nommu", "ubsan", "swap", "werror",
         "cooperative_boot", "storage_read_only", "external_root", "ramfs_user",
-        "ramfs_fastfetch", "ramfs_media", "ramfs_distro", "wifi_rtw89",
+        "ramfs_fastfetch", "ramfs_media", "ramfs_distro", "wifi_rtw89", "wifi_wcn7850",
     } else "int" if f in {
         "virtio_console_rx_slots", "virtio_console_tx_slots",
         "virtio_console_buffer_size", "virtio_console_ring_size",

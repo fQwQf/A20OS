@@ -28,6 +28,7 @@ struct input_absinfo {
 #define EV_REL   0x02
 #define EV_ABS   0x03
 #define EV_MSC   0x04
+#define EV_SW    0x05
 #define EV_LED   0x11
 #define EV_REP   0x14
 
@@ -52,6 +53,8 @@ struct input_absinfo {
 #define BTN_TOUCH  0x14a
 #define BTN_MOUSE_FIRST 0x110
 #define BTN_MOUSE_LAST  0x117
+#define SW_LID 0x00
+#define SW_MAX 0x10
 
 #define BUS_VIRTUAL 0x06
 
@@ -91,6 +94,7 @@ struct input_absinfo {
 #define EVIOCGPROP_NR   0x09
 #define EVIOCGMTSLOTS_NR 0x0a
 #define EVIOCGKEY_NR    0x18
+#define EVIOCGSW_NR     0x1b
 #define EVIOCGBIT_NR_BASE 0x20 /* + event type */
 #define EVIOCGABS_NR_BASE 0x40 /* + abs axis */
 

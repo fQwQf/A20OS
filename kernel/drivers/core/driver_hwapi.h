@@ -19,9 +19,32 @@
  * not use this driver HAL and must stay local. */
 #ifdef CONFIG_SHARED_MMIO_OWNER
 #include "core/shared_mmio.h"
+#elif defined(CONFIG_AARCH64)
+#include "arch_mmio.h"
 #endif
 
 struct device;
+
+/* Relaxed accesses leave ordering to the caller. */
+static inline uint32_t readl_relaxed(const volatile void *addr) {
+#ifdef CONFIG_SHARED_MMIO_OWNER
+    return (uint32_t)shared_mmio_read(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint32_t));
+#elif defined(CONFIG_AARCH64)
+    return aarch64_mmio_read32(addr);
+#else
+    return *(volatile const uint32_t *)addr;
+#endif
+}
+
+static inline void writel_relaxed(uint32_t val, volatile void *addr) {
+#ifdef CONFIG_SHARED_MMIO_OWNER
+    shared_mmio_write(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint32_t), val);
+#elif defined(CONFIG_AARCH64)
+    aarch64_mmio_write32(addr, val);
+#else
+    *(volatile uint32_t *)addr = val;
+#endif
+}
 
 /* ============================================================
  * MMIO access — direct by default; optional shared owner backend
@@ -48,11 +71,7 @@ static inline uint16_t readw(const volatile void *addr) {
 }
 
 static inline uint32_t readl(const volatile void *addr) {
-#ifdef CONFIG_SHARED_MMIO_OWNER
-    uint32_t val = (uint32_t)shared_mmio_read(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint32_t));
-#else
-    uint32_t val = *(volatile const uint32_t *)addr;
-#endif
+    uint32_t val = readl_relaxed(addr);
     rmb();
     return val;
 }
@@ -60,6 +79,8 @@ static inline uint32_t readl(const volatile void *addr) {
 static inline uint64_t readq(const volatile void *addr) {
 #ifdef CONFIG_SHARED_MMIO_OWNER
     uint64_t val = (uint64_t)shared_mmio_read(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint64_t));
+#elif defined(CONFIG_AARCH64)
+    uint64_t val = aarch64_mmio_read64(addr);
 #else
     uint64_t val = *(volatile const uint64_t *)addr;
 #endif
@@ -87,36 +108,17 @@ static inline void writew(uint16_t val, volatile void *addr) {
 
 static inline void writel(uint32_t val, volatile void *addr) {
     wmb();
-#ifdef CONFIG_SHARED_MMIO_OWNER
-    shared_mmio_write(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint32_t), val);
-#else
-    *(volatile uint32_t *)addr = val;
-#endif
+    writel_relaxed(val, addr);
 }
 
 static inline void writeq(uint64_t val, volatile void *addr) {
     wmb();
 #ifdef CONFIG_SHARED_MMIO_OWNER
     shared_mmio_write(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint64_t), val);
+#elif defined(CONFIG_AARCH64)
+    aarch64_mmio_write64(addr, val);
 #else
     *(volatile uint64_t *)addr = val;
-#endif
-}
-
-/* relaxed variants — no barriers, use in tightly loops */
-static inline uint32_t readl_relaxed(const volatile void *addr) {
-#ifdef CONFIG_SHARED_MMIO_OWNER
-    return (uint32_t)shared_mmio_read(CONFIG_SHARED_MMIO_OWNER, addr, 4);
-#else
-    return *(volatile const uint32_t *)addr;
-#endif
-}
-
-static inline void writel_relaxed(uint32_t val, volatile void *addr) {
-#ifdef CONFIG_SHARED_MMIO_OWNER
-    shared_mmio_write(CONFIG_SHARED_MMIO_OWNER, addr, sizeof(uint32_t), val);
-#else
-    *(volatile uint32_t *)addr = val;
 #endif
 }
 

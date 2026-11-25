@@ -5,11 +5,16 @@
 #include "proc/proc.h"
 #include "core/timer.h"
 #include "drivers/char/uart.h"
+#include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "core/progress.h"
 #include "core/stdio.h"
 #include "core/cpu.h"
 #include "core/smp.h"
+#include "core/panic.h"
+#include "arch_mmio.h"
+#include "arch_timer_regs.h"
+#include "smp_boot.h"
 
 volatile uint64_t aarch64_trap_flags[CONFIG_NR_CPUS];
 
@@ -22,17 +27,64 @@ static inline volatile uint32_t *gicd_reg32(uint32_t off) {
     return (volatile uint32_t *)(uintptr_t)(GICD_BASE + off);
 }
 
+#ifndef CONFIG_AARCH64_GICV3
 static inline volatile uint32_t *gicc_reg32(uint32_t off) {
     return (volatile uint32_t *)(uintptr_t)(GICC_BASE + off);
 }
+#endif
 
 static inline volatile uint8_t *gicd_reg8(uint32_t off) {
     return (volatile uint8_t *)(uintptr_t)(GICD_BASE + off);
 }
 
 #ifdef CONFIG_AARCH64_GICV3
+static uintptr_t gicr_bases[CONFIG_NR_CPUS];
+
 static inline volatile uint32_t *gicr_reg32(uint32_t off) {
-    return (volatile uint32_t *)(uintptr_t)(GICR_BASE + off);
+    return (volatile uint32_t *)(gicr_bases[cpu_current_id()] + off);
+}
+
+static uintptr_t gicv3_cpu_redistributor(void) {
+#ifdef GICR_SIZE
+    uint64_t mpidr = arch_smp_boot_hw_id();
+    uint32_t affinity = (mpidr & 0xffffffU) | ((mpidr >> 8) & 0xff000000U);
+    for (uintptr_t offset = 0; offset + 0x20000 <= GICR_SIZE;) {
+        uintptr_t base = GICR_BASE + offset;
+        uint64_t typer = aarch64_mmio_read64((const void *)(base + 8));
+        if ((uint32_t)(typer >> 32) == affinity)
+            return base;
+        if (typer & (1U << 4)) /* Last */
+            break;
+#ifdef GICR_STRIDE
+        offset += GICR_STRIDE;
+#else
+        offset += (typer & (1U << 1)) ? 0x40000 : 0x20000;
+#endif
+    }
+    return 0;
+#else
+    return GICR_BASE;
+#endif
+}
+
+void aarch64_gicv3_send_reschedule(uint64_t mpidr) {
+    unsigned aff0 = mpidr & 0xffU;
+    if (aff0 >= 16)
+        return;
+    uint64_t sgi = ((mpidr & 0xff00000000ULL) << 16) |
+                   ((mpidr & 0xff0000U) << 16) | ((mpidr & 0xff00U) << 8) |
+                   ((uint64_t)IRQ_S_SOFT << 24) | (1U << aff0);
+    __asm__ __volatile__("dsb ishst\n\tmsr icc_sgi1r_el1, %0\n\tisb"
+                         :: "r"(sgi) : "memory");
+}
+
+static void gic_wait_clear(volatile uint32_t *reg, uint32_t mask) {
+    for (unsigned spin = 0; spin < 1000000; spin++) {
+        if (!(aarch64_mmio_read32(reg) & mask))
+            return;
+        arch_cpu_relax();
+    }
+    panic("GICv3: timeout at %p (mask 0x%x)", (void *)reg, mask);
 }
 #endif
 
@@ -101,7 +153,7 @@ uint64_t aarch64_decode_sync_cause(uint64_t esr) {
 static void gic_enable_irq(uint32_t irq) {
 #ifdef CONFIG_AARCH64_GICV3
     volatile uint32_t *base = irq < 32U ? gicr_reg32(0x10000) : gicd_reg32(0);
-    base[(GICD_ISENABLER(irq / 32U)) / 4] = 1U << (irq % 32U);
+    aarch64_mmio_write32(base + GICD_ISENABLER(irq / 32U) / 4, 1U << (irq % 32U));
 #else
     *gicd_reg32(GICD_ISENABLER(irq / 32U)) = 1U << (irq % 32U);
 #endif
@@ -110,9 +162,9 @@ static void gic_enable_irq(uint32_t irq) {
 static void gic_set_priority(uint32_t irq, uint8_t prio) {
 #ifdef CONFIG_AARCH64_GICV3
     volatile uint8_t *base = irq < 32U
-        ? (volatile uint8_t *)(uintptr_t)(GICR_BASE + 0x10000)
+        ? (volatile uint8_t *)gicr_reg32(0x10000)
         : gicd_reg8(0);
-    base[GICD_IPRIORITYR(irq)] = prio;
+    aarch64_mmio_write8(base + GICD_IPRIORITYR(irq), prio);
 #else
     *gicd_reg8(GICD_IPRIORITYR(irq)) = prio;
 #endif
@@ -134,6 +186,55 @@ static void gic_eoi(uint32_t irq) {
 #endif
 }
 
+#ifdef CONFIG_AARCH64_GICV3
+static void gicv3_init_distributor(void) {
+    /* ARE_NS must change while both non-secure groups are disabled. */
+    uint32_t ctlr = aarch64_mmio_read32(gicd_reg32(GICD_CTLR)) & ~3U;
+    /* Preserve ARE_NS: clearing it is invalid. */
+    aarch64_mmio_write32(gicd_reg32(GICD_CTLR), ctlr);
+    gic_wait_clear(gicd_reg32(GICD_CTLR), 1U << 31);
+    /* Firmware IRQ enables must not survive into unregistered OS devices. */
+    unsigned groups = (aarch64_mmio_read32(gicd_reg32(0x004)) & 0x1fU) + 1U;
+    for (unsigned group = 1; group < groups; group++)
+        aarch64_mmio_write32(gicd_reg32(0x180 + group * 4), 0xffffffffU);
+    gic_wait_clear(gicd_reg32(GICD_CTLR), 1U << 31);
+    ctlr |= 1U << 4;
+    aarch64_mmio_write32(gicd_reg32(GICD_CTLR), ctlr);
+    gic_wait_clear(gicd_reg32(GICD_CTLR), 1U << 31);
+    aarch64_mmio_write32(gicd_reg32(GICD_CTLR), ctlr | (1U << 1));
+    gic_wait_clear(gicd_reg32(GICD_CTLR), 1U << 31);
+}
+
+static void gicv3_enable_spi(uint32_t irq) {
+    unsigned count = ((aarch64_mmio_read32(gicd_reg32(4)) & 31U) + 1U) * 32U;
+    if (irq < 32U || irq >= 1020U || irq >= count)
+        return;
+    uint64_t mpidr;
+    __asm__ __volatile__("mrs %0, mpidr_el1" : "=r"(mpidr));
+    volatile uint32_t *group = gicd_reg32(0x80 + (irq / 32U) * 4);
+    aarch64_mmio_write32(group, aarch64_mmio_read32(group) | (1U << (irq % 32U)));
+    aarch64_mmio_write64(gicd_reg32(0x6000 + irq * 8U),
+                         mpidr & 0x000000ff00ffffffULL);
+    gic_set_priority(irq, 0x40);
+    arch_mb();
+    gic_enable_irq(irq);
+}
+
+static void gicv3_disable_spi(uint32_t irq) {
+    unsigned count = ((aarch64_mmio_read32(gicd_reg32(4)) & 31U) + 1U) * 32U;
+    if (irq < 32U || irq >= 1020U || irq >= count)
+        return;
+    aarch64_mmio_write32(gicd_reg32(0x180 + (irq / 32U) * 4), 1U << (irq % 32U));
+    gic_wait_clear(gicd_reg32(GICD_CTLR), 1U << 31);
+}
+
+const irqchip_ops_t aarch64_gicv3_ops = {
+    .enable_irq = gicv3_enable_spi,
+    .disable_irq = gicv3_disable_spi,
+    .eoi = gic_eoi,
+};
+#endif
+
 uint64_t aarch64_gic_ack(void) {
 #ifdef CONFIG_AARCH64_GICV3
     uint64_t irq;
@@ -150,57 +251,56 @@ uint64_t aarch64_gic_ack(void) {
 static void gic_init(void) {
 #ifdef CONFIG_AARCH64_GICV3
     uint64_t value;
+    unsigned cpu = cpu_current_id();
+    gicr_bases[cpu] = gicv3_cpu_redistributor();
+    if (!gicr_bases[cpu]) {
+        if (!cpu)
+            panic("GICv3: no boot CPU redistributor");
+        printf("[GICv3] no redistributor for CPU%u\n", cpu);
+        arch_halt();
+    }
 
     /* Enable the system-register CPU interface and Group 1 interrupts. */
     __asm__ __volatile__("mrs %0, icc_sre_el1" : "=r"(value));
     value |= 1U;
     __asm__ __volatile__("msr icc_sre_el1, %0\n\tisb" :: "r"(value) : "memory");
 
-    /* ARE_NS must change while both non-secure groups are disabled. */
-    uint32_t ctlr = *gicd_reg32(GICD_CTLR) & ~3U;
-    *gicd_reg32(GICD_CTLR) = ctlr; /* Preserve ARE_NS: clearing it is invalid. */
-    while (*gicd_reg32(GICD_CTLR) & (1U << 31))
-        arch_cpu_relax();
-    /* Firmware IRQ enables must not survive into unregistered OS devices. */
-    unsigned groups = (*gicd_reg32(0x004) & 0x1fU) + 1U;
-    for (unsigned group = 1; group < groups; group++)
-        *gicd_reg32(0x180 + group * 4) = 0xffffffffU;
-    while (*gicd_reg32(GICD_CTLR) & (1U << 31))
-        arch_cpu_relax();
-    ctlr |= 1U << 4;
-    *gicd_reg32(GICD_CTLR) = ctlr;
-    while (*gicd_reg32(GICD_CTLR) & (1U << 31))
-        arch_cpu_relax();
-    *gicd_reg32(GICD_CTLR) = ctlr | (1U << 1);
-    while (*gicd_reg32(GICD_CTLR) & (1U << 31))
-        arch_cpu_relax();
+    if (cpu == 0)
+        gicv3_init_distributor();
 
     /* Wake this CPU's redistributor. */
-    uint32_t waker = *gicr_reg32(0x14);
-    *gicr_reg32(0x14) = waker & ~(1U << 1);
-    while (*gicr_reg32(0x14) & (1U << 2))
-        arch_cpu_relax();
+    uint32_t waker = aarch64_mmio_read32(gicr_reg32(0x14));
+    aarch64_mmio_write32(gicr_reg32(0x14), waker & ~(1U << 1));
+    gic_wait_clear(gicr_reg32(0x14), 1U << 2);
 
-    *gicr_reg32(0x10000 + 0x180) = 0xffffffffU;
-    while (*gicr_reg32(0x000) & (1U << 3))
-        arch_cpu_relax();
+    /* Own only wired interrupts until an ITS driver installs LPI tables. */
+    uint32_t redist_ctlr = aarch64_mmio_read32(gicr_reg32(0x000));
+    aarch64_mmio_write32(gicr_reg32(0x000), redist_ctlr & ~1U);
+    aarch64_mmio_write32(gicr_reg32(0x10000 + 0x180), 0xffffffffU);
+    gic_wait_clear(gicr_reg32(0x000), 1U << 3);
+    aarch64_mmio_write32(gicr_reg32(0x10000 + 0x380), 0xffffffffU);
 
     /* The UART SPI is handled as non-secure Group 1. */
 #ifndef CONFIG_COOPERATIVE_BOOT
     /* The normal AArch64 boards use the architected timer PPI as Group 1. */
-    *gicr_reg32(0x10000 + 0x80) |= 1U << IRQ_S_TIMER;
+    uint32_t group = aarch64_mmio_read32(gicr_reg32(0x10000 + 0x80));
+    aarch64_mmio_write32(gicr_reg32(0x10000 + 0x80), group | (1U << IRQ_S_TIMER) | (1U << GIC_RESCHEDULE_SGI));
+    uint32_t config = aarch64_mmio_read32(gicr_reg32(0x10000 + 0xc04));
+    aarch64_mmio_write32(gicr_reg32(0x10000 + 0xc04),
+                         config & ~(2U << ((IRQ_S_TIMER - 16U) * 2U)));
 #endif
-    *gicd_reg32(0x80 + (UART0_IRQ / 32U) * 4) |= 1U << (UART0_IRQ % 32U);
-    *(volatile uint64_t *)(uintptr_t)(GICD_BASE + 0x6000 + UART0_IRQ * 8U) = 0;
+    int uart_irq = arch_uart_irq();
+    if (cpu == 0 && uart_irq >= 32) {
+        unsigned irq = (unsigned)uart_irq;
+        gicv3_enable_spi(irq);
+    }
 
 #ifndef CONFIG_COOPERATIVE_BOOT
+    gic_set_priority(GIC_RESCHEDULE_SGI, 0x20);
+    gic_enable_irq(GIC_RESCHEDULE_SGI);
     gic_set_priority(IRQ_S_TIMER, 0x40);
-#endif
-    gic_set_priority(UART0_IRQ, 0x40);
-#ifndef CONFIG_COOPERATIVE_BOOT
     gic_enable_irq(IRQ_S_TIMER);
 #endif
-    gic_enable_irq(UART0_IRQ);
 
     /* EOI also deactivates: inherited split EOI mode would leave IRQs active. */
     __asm__ __volatile__("mrs %0, icc_ctlr_el1" : "=r"(value));
@@ -242,8 +342,8 @@ static void handle_timer_irq(int from_user) {
      * CVAL that fired is the deadline this IRQ was late against. */
     uint64_t deadline;
     uint64_t now;
-    __asm__ __volatile__("mrs %0, cntp_cval_el0" : "=r"(deadline));
-    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(now));
+    __asm__ __volatile__("mrs %0, " A64_TIMER_CVAL : "=r"(deadline));
+    now = timer_get_ticks();
     timer_irq_latency_sample(deadline, now);
 #endif
     timer_irq_tick();

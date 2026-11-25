@@ -191,7 +191,7 @@ $(addprefix $(RAMFS_USER_BLOB_DIR)/,native_futex.o native_spawn.o native_input.o
 # separate userspace output root so its stamp cannot clean or invalidate the
 # full development userland (nor pull fastfetch/media dependencies into a
 # 64 MiB shell image).
-RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)
+RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi)$(if $(filter 1,$(SURFACE_GUI)),-gui)
 RAMFS_USER_BUILD_DIR = user/build/$(RAMFS_USER_VARIANT)
 RAMFS_USER_BUILD_STAMP = $(RAMFS_USER_BUILD_DIR)/.ramfs-build-id
 RAMFS_BUSYBOX_FILES := busybox busybox_inittab busybox_rcS busybox_profile
@@ -237,11 +237,11 @@ RAMFS_USER_BUILD_STAMP = $(USER_BUILD_STAMP)
 else
 $(RAMFS_USER_BUILD_STAMP): user/Makefile force_user_build | $(USER_BUILD_CHECK_DIRS)
 	@$(PYTHON) tools/stamps.py user \
-		--stamp "$@" --build-id "$(USER_BUILD_ID):ramfs:$(RAMFS_USER_PROGRAMS)" \
+		--stamp "$@" --build-id "$(USER_BUILD_ID):ramfs:$(RAMFS_USER_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS)" \
 		--arch "$(ARCH)" --nommu "$(NOMMU)" \
 		--user-build-dir "$(RAMFS_USER_BUILD_DIR)" --user-variant "$(RAMFS_USER_VARIANT)" \
 		--user-opt="$(USER_OPT)" --profile "$(PROFILE)" \
-		--targets "$(RAMFS_LOCAL_PROGRAMS)" \
+		--targets "$(RAMFS_LOCAL_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS)" \
 		--roots "user/Makefile $(USER_BUILD_CHECK_DIRS)" \
 		--skip "*/.git user/build user/external/musl/build-*"
 endif
@@ -297,26 +297,30 @@ else
 		$(BUILD_DIR)/x86-64-uefi-loader.so $@
 endif
 
-$(VBOX_AARCH64_EFI): $(KERNEL_BIN) $(KERNEL_ELF) tools/elf_load_span.py kernel/arch/aarch64/boot/uefi/aarch64_loader.c kernel/arch/aarch64/boot/uefi/handoff.h kernel/arch/aarch64/boot/uefi/loader_arch.h kernel/arch/aarch64/boot/uefi/aarch64_kernel_blob.S
+AARCH64_UEFI_LOADER_DIR := kernel/arch/aarch64/boot/uefi
+$(VBOX_AARCH64_EFI): $(KERNEL_BIN) $(KERNEL_ELF) tools/elf_load_span.py kernel/arch/aarch64/boot/uefi/aarch64_loader.c kernel/arch/aarch64/boot/uefi/handoff.h kernel/arch/aarch64/boot/uefi/loader_arch.h kernel/arch/aarch64/boot/uefi/aarch64_kernel_blob.S $(AARCH64_UEFI_LOADER_DIR)/surface_handoff.h $(AARCH64_UEFI_BOARD_HEADER) kernel/boot/framebuffer.c kernel/include/boot/framebuffer.h tools/boot/build-uefi-llvm.py
 ifeq ($(TOOLCHAIN),llvm)
-	$(PYTHON) tools/boot/build-uefi-llvm.py --arch aarch64 --kernel-bin $(KERNEL_BIN) --kernel-elf $(KERNEL_ELF) --load-address $(VBOX_AARCH64_LOAD_ADDRESS) --log $(LOG_LOADER) --out $@
+	$(PYTHON) tools/boot/build-uefi-llvm.py --arch aarch64 $(if $(AARCH64_UEFI_BOARD_HEADER),--board-header $(AARCH64_UEFI_BOARD_HEADER)) --kernel-bin $(KERNEL_BIN) --kernel-elf $(KERNEL_ELF) --load-address $(AARCH64_UEFI_LOAD_ADDRESS) --log $(LOG_LOADER) --out $@
 else
 	@mkdir -p $(dir $@)
-	@memory_bytes="$$($(PYTHON) tools/elf_load_span.py $(KERNEL_ELF) --expected-base $(VBOX_AARCH64_LOAD_ADDRESS))" && \
+	@memory_bytes="$$($(PYTHON) tools/elf_load_span.py $(KERNEL_ELF) --expected-base $(AARCH64_UEFI_LOAD_ADDRESS))" && \
 	$(CC) -march=armv8-a -fpic -fshort-wchar -ffreestanding -fno-stack-protector \
 		-DKERNEL_MEMORY_BYTES=$$memory_bytes \
 		-DA20_LOADER_LOG=$(LOG_LOADER) \
 		-fno-builtin -fvisibility=hidden -mno-outline-atomics \
-		-DKERNEL_LOAD_ADDRESS=$(VBOX_AARCH64_LOAD_ADDRESS) \
+		-DKERNEL_LOAD_ADDRESS=$(AARCH64_UEFI_LOAD_ADDRESS) -Ikernel/include \
+		$(if $(AARCH64_UEFI_BOARD_HEADER),-include "$(AARCH64_UEFI_BOARD_HEADER)") \
 		-c kernel/arch/aarch64/boot/uefi/aarch64_loader.c \
 		-o $(BUILD_DIR)/uefi-loader.o
+	$(CC) -fpic -ffreestanding -fno-stack-protector -Ikernel/include \
+		-c kernel/boot/framebuffer.c -o $(BUILD_DIR)/uefi-framebuffer.o
 	$(CC) -march=armv8-a -fpic -ffreestanding \
 		-DKERNEL_BIN_PATH='"$(abspath $(KERNEL_BIN))"' \
 		-c kernel/arch/aarch64/boot/uefi/aarch64_kernel_blob.S -o $(BUILD_DIR)/uefi-kernel.o
 	$(CC) -nostdlib -shared -Wl,-Bsymbolic -Wl,-e,efi_main \
 		-Wl,-T,kernel/arch/aarch64/boot/uefi/aarch64_efi.lds \
 		-o $(BUILD_DIR)/uefi-loader.so \
-		$(BUILD_DIR)/uefi-loader.o $(BUILD_DIR)/uefi-kernel.o
+		$(BUILD_DIR)/uefi-loader.o $(BUILD_DIR)/uefi-kernel.o $(BUILD_DIR)/uefi-framebuffer.o
 	$(OBJCOPY) -j .text -j .reloc -j .dynamic -j .data -j .kernel \
 		-j .rela -j .rela.* -j .rodata -j .dynsym -j .dynstr \
 		-O pei-aarch64-little --subsystem efi-app \
@@ -345,6 +349,61 @@ $(VBOX_AARCH64_IMG): $(VBOX_AARCH64_EFI) $(BUILD_DIR)/.vbox-rootfs-verified tool
 
 $(VBOX_AARCH64_TEXT_IMG): $(VBOX_AARCH64_EFI) $(FAT32_IMG) tools/boot/mk_uefi_fat_image.sh
 	tools/boot/mk_uefi_fat_image.sh $(VBOX_AARCH64_EFI) $@ $(FAT32_IMG) BOOTAA64.EFI "" $(UEFI_LOG_MB) $(KLOG_SESSION_NUM)
+endif
+
+ifeq ($(BOARD),surface-laptop-7)
+ifeq ($(WIFI_WCN7850),1)
+SURFACE_STATION_PACKAGE := $(DRVMOD_BUILD_DIR)/wcn7850-station.a20drv
+SURFACE_STATION_DESCRIPTOR := $(DRVMOD_BUILD_DIR)/surface/wcn7850-station-descriptor.bin
+SURFACE_WCN_FIRMWARE_ROOT ?=
+SURFACE_WCN_BOARD_DATA ?=
+
+$(SURFACE_STATION_DESCRIPTOR): $(BOARD_DRIVER_DIR)/wcn7850-station-descriptor.c $(INCLUDE_DIR)/drivers/driver_descriptor.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $(@:.bin=.o)
+	$(OBJCOPY) -O binary -j .a20drv $(@:.bin=.o) $@
+
+$(SURFACE_STATION_PACKAGE): $(SURFACE_STATION_DESCRIPTOR) $(RAMFS_USER_BUILD_STAMP)
+	$(OBJCOPY) --add-section .a20drv=$< --set-section-flags .a20drv=readonly,contents \
+		$(RAMFS_USER_BUILD_DIR)/wcn7850d $@
+	chmod 0755 $@
+endif
+
+ifeq ($(RAMFS_DISTRO),1)
+SURFACE_PACKAGED_WORLD = $(WORLD_IMAGE)
+ifeq ($(PREBUILT_WORLD),1)
+ifeq ($(WIFI_WCN7850),1)
+SURFACE_PACKAGED_WORLD = $(BUILD_DIR)/surface-xfce-runtime.img
+endif
+endif
+endif
+
+.PHONY: _surface_laptop_7_image
+_surface_laptop_7_image: $(VBOX_AARCH64_EFI) $(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_RUNTIME_MODULES)) $(SURFACE_STATION_PACKAGE)
+ifeq ($(RAMFS_DISTRO),1)
+ifeq ($(PREBUILT_WORLD),1)
+	@test -s "$(WORLD_IMAGE)" || { echo "Missing desktop world: $(WORLD_IMAGE)" >&2; exit 1; }
+ifeq ($(WIFI_WCN7850),1)
+	cp --reflink=auto --sparse=always "$(WORLD_IMAGE)" "$(SURFACE_PACKAGED_WORLD)"
+endif
+else
+	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) image-world
+endif
+ifeq ($(WIFI_WCN7850),1)
+	@test -n "$(SURFACE_WCN_FIRMWARE_ROOT)" || { echo "Set SURFACE_WCN_FIRMWARE_ROOT to a linux-firmware checkout" >&2; exit 1; }
+	$(PYTHON) tools/drivers/package_surface_wifi.py \
+		--world "$(SURFACE_PACKAGED_WORLD)" --firmware-root "$(SURFACE_WCN_FIRMWARE_ROOT)" \
+		$(if $(SURFACE_WCN_BOARD_DATA),--board-data "$(SURFACE_WCN_BOARD_DATA)") \
+		--efi "$<" --manifest "$(BUILD_DIR)/surface-wcn7850-manifest.json" \
+		--station "$(SURFACE_STATION_PACKAGE)" --phy "$(RAMFS_USER_BUILD_DIR)/wcn7850-phy.bin" \
+		--station-notices "$(RAMFS_USER_BUILD_DIR)/wcn7850-notices" \
+		$(foreach m,$(WORLD_DRIVER_PACKAGES),--module "$(m)")
+endif
+	tools/boot/mk_uefi_fat_image.sh $< "$(SURFACE_UEFI_IMG)" - BOOTAA64.EFI "$(SURFACE_PACKAGED_WORLD)" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"
+else
+	tools/boot/mk_uefi_fat_image.sh $< "$(SURFACE_UEFI_IMG)" - BOOTAA64.EFI
+endif
+	@echo "Surface Laptop 7 image ready: $(SURFACE_UEFI_IMG)"
 endif
 
 # ---- kallsyms: two-pass link ----

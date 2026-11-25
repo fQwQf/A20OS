@@ -76,11 +76,9 @@ EMBEDDED_DEVICE_DRIVER_SRCS := \
     $(KERNEL_DIR)/drivers/usb/class/usb_hub.c \
     $(KERNEL_DIR)/drivers/usb/class/usb_storage.c
 
-# The embedded profile links the driver set this architecture can actually
-# own.  NVMe and PS/2 have thin drvmod packaging and a shared implementation; a machine whose only disk is NVMe
-# (or whose only console input is the i8042 keyboard) needs them before any
-# userspace DriverStore exists, so they are part of the x86_64 embedded set.
-ifeq ($(filter $(ARCH),x86_64 loongarch64),$(ARCH))
+# NVMe and PS/2 share the implementations used by their drvmod wrappers.
+# Boards with an early NVMe disk or i8042 need them before DriverStore exists.
+ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64),$(ARCH))
 EMBEDDED_DEVICE_DRIVER_SRCS += $(KERNEL_DIR)/drivers/block/nvme.c
 endif
 ifeq ($(ARCH),x86_64)

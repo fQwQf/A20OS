@@ -8,11 +8,8 @@
  * through the boot direct map (see arch/x86_64/boot/framebuffer.c).
  *
  * The console keeps a text cell grid in RAM.  A write updates the grid and
- * presents the whole visible screen from that model, the way a TUI redraws
- * instead of scrolling a pixel buffer.  Scrolling therefore copies character
- * rows in RAM and never moves the (possibly uncached) framebuffer.  The full
- * present is also what makes a write-combining GOP mapping worthwhile: one
- * linear pass over the scanout instead of a read-modify-write scroll.
+ * compares it to the last image presented. Scrolling moves character rows
+ * in RAM. The console paints changed cells without reading the scanout.
  *
  * This file deliberately contains no architecture conditionals.  The one
  * architecture-specific step -- turning fb->physical into a CPU pointer -- is
@@ -48,9 +45,11 @@ typedef struct {
     uint32_t cx, cy;
     uint32_t fg, bg;
     uint8_t cells[FBCON_MAX_ROWS * FBCON_MAX_COLS];
+    uint8_t displayed_cells[FBCON_MAX_ROWS * FBCON_MAX_COLS];
     int ready;
     int suspended;  /* a userspace compositor owns the scanout */
     int deferred;   /* grid is live but the WC alias is not ready yet */
+    int repaint_all;
     int esc_state; /* 0 text, 1 after ESC, 2 CSI body, 3 OSC body */
 } fbcon_state_t;
 
@@ -205,21 +204,33 @@ static void grid_scroll(unsigned lines) {
            (size_t)lines * fb.cols);
 }
 
-/* Present the entire text grid.  This is the TUI refresh: every visible cell
- * is redrawn from the RAM model, so no framebuffer read or scroll copy is
- * needed and a partial update can never leave stale pixels behind. */
 static void fbcon_present(void) {
     if (!fb.ready || fb.deferred || fb.suspended || !fb.base)
         return;
+    int changed = fb.repaint_all;
     for (uint32_t y = 0; y < fb.rows; y++)
-        for (uint32_t x = 0; x < fb.cols; x++)
-            draw_glyph(*cell_at(x, y), x, y);
-    uint32_t text_w = fb.cols * cell_w();
-    uint32_t text_h = fb.rows * cell_h();
-    if (text_w < fb.width)
-        fill_rect(text_w, 0, fb.width - text_w, fb.height, fb.bg);
-    if (text_h < fb.height)
-        fill_rect(0, text_h, fb.width, fb.height - text_h, fb.bg);
+        for (uint32_t x = 0; x < fb.cols; x++) {
+            size_t index = (size_t)y * fb.cols + x;
+            uint8_t glyph = fb.cells[index];
+            if (!fb.repaint_all && glyph == fb.displayed_cells[index])
+                continue;
+            draw_glyph(glyph, x, y);
+            fb.displayed_cells[index] = glyph;
+            changed = 1;
+        }
+    if (fb.repaint_all) {
+        uint32_t text_w = fb.cols * cell_w();
+        uint32_t text_h = fb.rows * cell_h();
+        if (text_w < fb.width)
+            fill_rect(text_w, 0, fb.width - text_w, fb.height, fb.bg);
+        if (text_h < fb.height)
+            fill_rect(0, text_h, fb.width, fb.height - text_h, fb.bg);
+        fb.repaint_all = 0;
+    }
+    unsigned memory = boot_context_get()->framebuffer_memory;
+    if (changed && (memory == BOOT_FRAMEBUFFER_RAM ||
+                    memory == BOOT_FRAMEBUFFER_NORMAL_NC))
+        boot_framebuffer_flush();
 }
 
 static void newline(void) {
@@ -387,6 +398,7 @@ void fbcon_init(void) {
     fb.cx = 0;
     fb.cy = 0;
     fb.ready = 1;
+    fb.repaint_all = 1;
     /* The early direct-map alias can be uncached.  Keep the grid live but do
      * not paint it until fbcon_attach_late() has the write-combining alias;
      * this avoids one full-screen slow copy per early boot line. */

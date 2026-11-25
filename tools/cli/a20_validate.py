@@ -93,6 +93,12 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
     if k.wifi_rtw89 and (inst.arch != "x86_64" or k.driver_deployment != "embedded" or
                         k.ramfs_user is not True):
         e.append("kernel.wifi_rtw89 requires x86_64, embedded drivers and ramfs_user=true")
+    if inst.board == "surface-laptop-7" and k.driver_deployment not in (None, "generic"):
+        e.append("Surface Laptop 7 requires generic driver deployment")
+    if k.wifi_wcn7850 and (inst.arch != "aarch64" or inst.board != "surface-laptop-7" or
+                          k.driver_deployment not in (None, "generic") or k.ramfs_user is not True or
+                          k.ramfs_distro is not True):
+        e.append("kernel.wifi_wcn7850 requires Surface Laptop 7, generic drivers and a RAMFS distro boot")
     if k.ramfs_media and k.ramfs_user is not True:
         e.append("kernel.ramfs_media requires kernel.ramfs_user=true")
     if k.ramfs_distro:
@@ -505,10 +511,20 @@ def _validate_board_sections(inst: Instance, e: list[str], repo_root: Path) -> N
                          "target.media_device, since the image is meant to be "
                          "written to a disk")
         case "uefi-image":
-            if inst.board != "virtualbox-aarch64":
-                e.append("package.kind uefi-image: requires board = \"virtualbox-aarch64\"")
+            if inst.board not in ("virtualbox-aarch64", "surface-laptop-7"):
+                e.append("package.kind uefi-image: requires virtualbox-aarch64 or surface-laptop-7")
             variant = p.variant or "default"
-            if variant not in _UEFI_VARIANTS:
+            if inst.board == "surface-laptop-7":
+                if variant not in ("text", "gui", "drivers", "world"):
+                    e.append("Surface uefi-image supports text, gui, drivers and world")
+                if variant != "text" and (not inst.kernel.ramfs_user or
+                                           inst.kernel.driver_deployment not in (None, "generic")):
+                    e.append("Surface graphics requires RAMFS and generic driver deployment")
+                if variant == "world" and not inst.kernel.ramfs_distro:
+                    e.append("Surface uefi-image world requires kernel.ramfs_distro")
+                if variant != "world" and inst.kernel.ramfs_distro:
+                    e.append("Surface ramfs_distro requires uefi-image world")
+            elif variant not in _UEFI_VARIANTS:
                 e.append(f"package.variant: unsupported '{variant}' for uefi-image; "
                          f"supported: {', '.join(_UEFI_VARIANTS)}")
         case "fit-sdcard":

@@ -20,7 +20,8 @@ typedef struct boot_framebuffer {
 enum boot_framebuffer_memory {
     BOOT_FRAMEBUFFER_DEVICE = 0,
     BOOT_FRAMEBUFFER_RAM = 1,
-    BOOT_FRAMEBUFFER_FIRMWARE = 2
+    BOOT_FRAMEBUFFER_FIRMWARE = 2,
+    BOOT_FRAMEBUFFER_NORMAL_NC = 3
 };
 
 /* The descriptor ABI remains firmware-neutral. Memory policy belongs to the

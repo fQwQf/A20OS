@@ -2,19 +2,22 @@
 #define A20_AARCH64_UEFI_HANDOFF_H
 #include <stdint.h>
 #include <stddef.h>
+#include "boot/framebuffer.h"
 
-/* Private x3 ABI between this EFI image and the VBox AArch64 entry. All
+/* Private x3 ABI between the EFI image and the AArch64 entry. All
  * addresses are physical. A different version must fail before PFA startup. */
 #define A64_UEFI_HANDOFF_MAGIC 0x3149464555303241ULL /* A20UEFI1 */
-#define A64_UEFI_HANDOFF_VERSION 1U
+#define A64_UEFI_HANDOFF_VERSION 2U
 #define A64_UEFI_MAP_OFFSET 4096U
 #define A64_UEFI_MAP_CAPACITY 65536U
 #define A64_UEFI_HANDOFF_BYTES (A64_UEFI_MAP_OFFSET + A64_UEFI_MAP_CAPACITY)
 #define A64_UEFI_CMDLINE_OFFSET 256U
 #define A64_UEFI_CMDLINE_CAPACITY 1024U
 #define A64_UEFI_MAX_DESCRIPTORS 1024U
+#ifndef A64_UEFI_RAM_BASE
 #define A64_UEFI_RAM_BASE 0x08000000ULL
 #define A64_UEFI_RAM_END 0x28000000ULL
+#endif
 #define A64_UEFI_RUNTIME 0x8000000000000000ULL
 
 typedef struct a64_uefi_handoff {
@@ -25,7 +28,17 @@ typedef struct a64_uefi_handoff {
     uint32_t descriptor_version, reserved;
     uint64_t kernel_physical, kernel_bytes;
     uint64_t cmdline_physical, cmdline_bytes;
+    boot_framebuffer_t framebuffer;
 } a64_uefi_handoff_t;
+
+/* Optional Surface extension to the v2 prefix. A zero MAC means the
+ * per-device variable was unavailable. Older loaders provide only the prefix. */
+typedef struct {
+    a64_uefi_handoff_t common;
+    uint8_t wifi_mac[6];
+} a64_uefi_surface_handoff_t;
+_Static_assert(sizeof(a64_uefi_surface_handoff_t) <= A64_UEFI_CMDLINE_OFFSET,
+               "Surface extension/cmdline separation");
 
 typedef struct a64_uefi_descriptor {
     uint32_t type, padding;

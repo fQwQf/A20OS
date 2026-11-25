@@ -482,6 +482,8 @@ def main() -> None:
     ap.add_argument("--alpine-version", default=DEFAULT_ALPINE_VERSION)
     ap.add_argument("--no-alpine", action="store_true",
                     help="do not add Alpine repositories")
+    ap.add_argument("--embedded-drivers", action="store_true",
+                    help="omit a20-drivers for kernels with built-in drivers")
     ap.add_argument("--overlay", type=Path, action="append", default=[],
                     help="directory copied over the staged rootfs; repeatable")
     ap.add_argument("--driver", type=Path, action="append", default=[],
@@ -531,6 +533,11 @@ def main() -> None:
         die(f"apk binary not found: {apk}")
 
     pkgs = read_world(args.world, args.arch)
+    if args.embedded_drivers:
+        pkgs = [spec for spec in pkgs
+                if re.split(r"[<>=~@]", spec, maxsplit=1)[0] != "a20-drivers"]
+        if not pkgs:
+            die("world has no userspace packages after omitting a20-drivers")
 
     # --- repository list ---
     repos: list[str] = []          # passed to apk -X

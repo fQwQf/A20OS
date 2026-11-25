@@ -12,6 +12,32 @@ ifeq ($(DRIVER_DEPLOYMENT),generic)
 # check-component-registry` fails if the generated file is stale.
 include components/drivers.mk
 
+# Surface recovery keeps its keyboard available without a root disk. The
+# desktop keeps touch and radio packages on the distro filesystem.
+SURFACE_MODULE_NAMES := $(filter surface-%.a20drv,$(DRVMOD_MODULES))
+DRVMOD_MODULES := $(filter-out $(SURFACE_MODULE_NAMES),$(DRVMOD_MODULES))
+ifeq ($(BOARD),surface-laptop-7)
+SURFACE_BOOT_MODULES := surface-keyboard.a20drv
+SURFACE_INPUT_MODULES :=
+ifeq ($(SURFACE_GUI),1)
+SURFACE_INPUT_MODULES += surface-geni-i2c.a20drv surface-i2c-hid.a20drv
+endif
+ifeq ($(SURFACE_DRIVERS),1)
+SURFACE_BOOT_MODULES += usb-storage.a20drv usb-hub.a20drv usb-hid.a20drv xhci-platform.a20drv surface-usb.a20drv
+SURFACE_INPUT_MODULES += surface-lid.a20drv
+endif
+ifeq ($(SURFACE_TOUCHPAD),1)
+SURFACE_INPUT_MODULES += surface-touchpad.a20drv
+endif
+EARLY_DRVMOD_MODULES := $(filter-out dw-sdio.a20drv sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(SURFACE_BOOT_MODULES)
+ifeq ($(RAMFS_DISTRO),1)
+SURFACE_RUNTIME_MODULES := $(SURFACE_INPUT_MODULES) $(if $(filter 1,$(SURFACE_DRIVERS)),surface-wcn7850.a20drv)
+else
+EARLY_DRVMOD_MODULES += $(SURFACE_INPUT_MODULES)
+endif
+DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES))
+endif
+
 # BusyBox kernels keep driver objects independent of source-built userspace.
 DRVMOD_BUILD_DIR := $(if $(filter 1,$(RAMFS_USER)),$(BUILD_DIR)/driver-modules,$(USER_BUILD_DIR))
 DRVMOD_USER_BUILD_PREREQ := $(if $(filter 1,$(RAMFS_USER)),,$(USER_BUILD_STAMP))
@@ -117,6 +143,41 @@ $(BUILD_DIR)/rootfs-drivers/%.o: $(DRVMOD_BUILD_DIR)/%.a20drv
 	@mkdir -p $(dir $@)
 	cd $(DRVMOD_BUILD_DIR) && $(OBJCOPY) -I binary -O $(word 1,$(EARLY_DRIVER_BFD)) -B $(word 3,$(EARLY_DRIVER_BFD)) \
 		--rename-section .data=.rodata.rootfs_drivers,alloc,load,readonly,data,contents $*.a20drv $(abspath $@)
+
+ifeq ($(BOARD),surface-laptop-7)
+SURFACE_MODULE_FLAGS := -O2 -I$(BOARD_INCLUDE_DIR) -mgeneral-regs-only -fno-builtin -fno-stack-protector \
+    $(if $(filter 1,$(SURFACE_GUI)),-DCONFIG_SURFACE_GUI) \
+    $(if $(filter 1,$(SURFACE_DRIVERS)),-DCONFIG_SURFACE_DRIVERS) \
+    $(if $(filter 1,$(SURFACE_TOUCHPAD)),-DCONFIG_SURFACE_TOUCHPAD) \
+    $(if $(filter 1,$(WIFI_WCN7850)),-DCONFIG_WIFI_WCN7850)
+DRVMOD_CFLAGS += -UCONFIG_NR_CPUS -DCONFIG_NR_CPUS=$(NR_CPUS) $(SURFACE_MODULE_FLAGS)
+
+SURFACE_WCN_SRCS := $(filter-out $(BOARD_DRIVER_DIR)/surface_wcn.c $(BOARD_DRIVER_DIR)/surface_wcn_mmio_policy.c, \
+                     $(wildcard $(BOARD_DRIVER_DIR)/surface_wcn*.c)) $(BOARD_DRIVER_DIR)/surface_pcie_smmu.c
+SURFACE_PACKAGE_SRCS_touchpad := surface_qspi.c surface_heatmap.c
+SURFACE_PACKAGE_SRCS_wcn7850 := $(notdir $(SURFACE_WCN_SRCS))
+SURFACE_MODULE_BUILD_DIR := $(DRVMOD_BUILD_DIR)/surface
+
+$(SURFACE_MODULE_BUILD_DIR)/%.o: $(BOARD_DRIVER_DIR)/%.c $(DRVMOD_BUILD_FLAGS)
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+SURFACE_ENTRY_OBJS := $(patsubst surface-%.a20drv,$(SURFACE_MODULE_BUILD_DIR)/entry-%.o,$(SURFACE_MODULE_NAMES))
+$(SURFACE_ENTRY_OBJS): $(SURFACE_MODULE_BUILD_DIR)/entry-%.o: $(BOARD_DRIVER_DIR)/module.c $(DRVMOD_BUILD_FLAGS)
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -DSURFACE_PACKAGE_$(shell printf '%s' '$*' | tr '[:lower:]-' '[:upper:]_') -c $< -o $@
+
+SURFACE_TOUCHPAD_OBJS := $(addprefix $(SURFACE_MODULE_BUILD_DIR)/,$(SURFACE_PACKAGE_SRCS_touchpad:.c=.o))
+SURFACE_WCN_OBJS := $(addprefix $(SURFACE_MODULE_BUILD_DIR)/,$(SURFACE_PACKAGE_SRCS_wcn7850:.c=.o))
+$(DRVMOD_BUILD_DIR)/surface-touchpad.a20drv: $(SURFACE_TOUCHPAD_OBJS)
+$(DRVMOD_BUILD_DIR)/surface-wcn7850.a20drv: $(SURFACE_WCN_OBJS)
+
+$(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_MODULE_NAMES)): $(DRVMOD_BUILD_DIR)/surface-%.a20drv: $(SURFACE_MODULE_BUILD_DIR)/entry-%.o
+	$(DRVMOD_GCC) -nostdlib -no-pie -Wl,-r,--build-id=none $(filter %.o,$^) -o $@
+
+.SECONDARY: $(SURFACE_TOUCHPAD_OBJS) $(SURFACE_WCN_OBJS) $(SURFACE_ENTRY_OBJS)
+-include $(wildcard $(SURFACE_MODULE_BUILD_DIR)/*.d)
+endif
 
 $(DRVMOD_BUILD_DIR)/rtc.a20drv: $(DRVMOD_DIR)/goldfish_rtc.c kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
@@ -277,6 +338,10 @@ $(DRVMOD_BUILD_DIR)/rtl8139.a20drv: $(DRVMOD_DIR)/rtl8139.c kernel/drivers/net/r
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/xhci.a20drv: $(DRVMOD_DIR)/xhci.c kernel/drivers/usb/host/xhci.c
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/xhci-platform.a20drv: $(DRVMOD_DIR)/xhci_platform.c kernel/drivers/usb/host/xhci.c
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 

@@ -31,10 +31,10 @@ _start:
     msr     tpidrro_el0, xzr /* Boot CPU is always logical CPU zero. */
     msr     tpidr_el1, xzr /* No inherited firmware task pointer. */
     mov     x5, x0
-#ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
-    /* The UEFI loader passes the ACPI RSDP physical address in x0. */
+#ifdef AARCH64_BOOT_UEFI
+    /* x0 carries an optional ACPI RSDP on the UEFI path. */
     mov     x4, x0
-    /* ...and the firmware's LoadOptions cmdline in x2, or 0 if it gave none. */
+    /* x2 carries the firmware LoadOptions command line when present. */
     mov     x6, x2
     mov     x7, x3 /* Versioned UEFI memory-map handoff. */
 #endif
@@ -55,7 +55,7 @@ _start:
     adrp    x3, aarch64_boot_dtb
     add     x3, x3, :lo12:aarch64_boot_dtb
     str     x5, [x3]
-#ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
+#ifdef AARCH64_BOOT_UEFI
     adrp    x3, aarch64_boot_acpi_rsdp
     add     x3, x3, :lo12:aarch64_boot_acpi_rsdp
     str     x4, [x3]
@@ -223,8 +223,8 @@ _start:
     str     x2, [x1, #(1 * 8)]
 #endif
 
-    /* MAIR: Attr0 = device nGnRnE, Attr1 = normal WBWA cacheable. */
-    ldr     x2, =0x000000000000FF00
+    /* MAIR: Attr0 = device nGnRnE, Attr1 = Normal WBWA, Attr2 = Normal NC. */
+    ldr     x2, =0x000000000044FF00
     msr     mair_el1, x2
 
     /* TCR_EL1: 48-bit VA, 4KB granule, inner-shareable WBWA, TTBR1 disabled. */
@@ -301,13 +301,12 @@ _start:
     add     x0, x0, :lo12:_stack_end
     mov     sp, x0
 
-    bl      early_uart_init
-
     adrp    x0, aarch64_vector_table
     add     x0, x0, :lo12:aarch64_vector_table
     msr     vbar_el1, x0
     isb
 
+    bl      early_uart_init
     bl      kernel_main
 
 .Lhalt:
@@ -338,7 +337,7 @@ aarch64_secondary_start:
 
     adrp    x0, boot_pgdir
     add     x0, x0, :lo12:boot_pgdir
-    ldr     x2, =0x000000000000FF00
+    ldr     x2, =0x000000000044FF00
     msr     mair_el1, x2
     ldr     x2, =0x0000000280003510
     msr     tcr_el1, x2
@@ -352,7 +351,8 @@ aarch64_secondary_start:
     mrs     x2, sctlr_el1
     bic     x2, x2, #(1 << 25)
     bic     x2, x2, #(1 << 24)
-#if !defined(CONFIG_NOMMU) && !defined(CONFIG_BOARD_VIRTUALBOX_AARCH64)
+#if !defined(CONFIG_NOMMU) && !defined(CONFIG_BOARD_VIRTUALBOX_AARCH64) && \
+    !defined(AARCH64_BOOT_USER_WX_POLICY)
     /* Secondaries enable the MMU after arch_kernel_wx_finalize() has split
      * the boot map into W^X-clean sections, so they can adopt WXN from the
      * start (the primary sets it in C once the split is done). */
@@ -479,7 +479,7 @@ boot_l2:
 aarch64_boot_dtb:
     .quad 0
 
-#ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
+#ifdef AARCH64_BOOT_UEFI
     .align 3
     .global aarch64_boot_acpi_rsdp
 aarch64_boot_acpi_rsdp:
@@ -510,7 +510,7 @@ aarch64_hyp_boot_cpus:
 aarch64_hyp_stacks:
     .zero 64 * CONFIG_NR_CPUS
 
-#ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
+#ifdef AARCH64_BOOT_UEFI
     .section .data
     .align 3
     .global aarch64_boot_uefi_handoff

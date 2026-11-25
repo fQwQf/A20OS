@@ -1,14 +1,14 @@
 /*
- * A20OS HID-over-I2C touchpad driver.
+ * A20OS HID-over-I2C input driver.
  *
  * Scope and provenance
  * --------------------
- * The wired target machine's touchpad is a Synaptics I2C-HID device
- * (Linux: SYNA2BA6:00 06CB:CE78) behind an AMD DesignWare I2C controller.
+ * The Synaptics touchpad on the Legion uses AMD DesignWare I2C. The
+ * Romulus13 touchscreen is a 1FD2:3001 device on Qualcomm GENI I2C.
  * This driver implements the Microsoft HID-over-I2C protocol as Linux's
  * drivers/hid/i2c-hid/i2c-hid-core.c does for the parts that matter here:
  *
- *   - read the 30-byte HID descriptor from the ACPI _DSM register;
+ *   - read the 30-byte HID descriptor from the register declared by firmware;
  *   - read the report descriptor from the register it names;
  *   - parse enough of the report descriptor to locate the absolute X/Y, tip
  *     switch, button-1 and (when present) contact-id fields of the touch
@@ -76,6 +76,11 @@ extern void input_mux_wake(void);
 #define ABS_MT_POSITION_Y  0x36U
 #define ABS_MT_TRACKING_ID 0x39U
 #define I2C_HID_MAX_CONTACTS 16U
+#define ROMULUS_TOUCH_COMPAT "a20,romulus13-hid-touchscreen"
+#define ROMULUS_TOUCH_CONTACTS 10U
+#define ROMULUS_TOUCH_STRIDE 6U
+#define ROMULUS_TOUCH_REPORT 0x10U
+#define ROMULUS_TOUCH_BYTES (ROMULUS_TOUCH_CONTACTS * ROMULUS_TOUCH_STRIDE + 3U)
 #define SYNA_VENDOR_ID 0x06cbU
 #define SYNA_CE78_PRODUCT_ID 0xce78U
 #define SYNA_CE78_TOUCH_REPORT 3U
@@ -154,6 +159,8 @@ typedef struct i2c_hid_device {
     int32_t last_x, last_y;
     uint16_t last_contacts;
     uint8_t last_tip, last_button;
+    bool direct;
+    uint8_t touch_slot_id[ROMULUS_TOUCH_CONTACTS];
     uint8_t first_report_logged, first_event_logged, poll_error_logged;
     uint8_t axis_resolution;
     uint64_t reads, valid_reports, read_errors, gpio_skips;
@@ -336,6 +343,7 @@ static int ihid_fetch_descriptor(i2c_hid_device_t *h, uint16_t reg)
 #define HID_USAGE_Y        0x31U
 #define HID_USAGE_TIP      0x42U
 #define HID_USAGE_CONTACT  0x51U
+#define HID_USAGE_CONTACT_COUNT 0x54U
 #define HID_USAGE_BUTTON1  0x01U
 
 typedef struct hid_parser {
@@ -349,8 +357,7 @@ typedef struct hid_parser {
     unsigned local_count;
     uint32_t usage_min, usage_max;
     int usage_range;
-    /* Bit cursor per report id; index is the id itself (0..15). */
-    uint32_t bitpos[I2C_HID_MAX_REPORT_IDS];
+    uint32_t input_bits[256];
 } hid_parser_t;
 
 static i2c_hid_field_t *hid_add_field(i2c_hid_device_t *h, uint16_t page,
@@ -382,7 +389,8 @@ static int hid_wanted(uint16_t page, uint16_t usage)
     if (page == HID_PAGE_GENERIC && (usage == HID_USAGE_X || usage == HID_USAGE_Y))
         return 1;
     if (page == HID_PAGE_DIGITIZER &&
-        (usage == HID_USAGE_TIP || usage == HID_USAGE_CONTACT))
+        (usage == HID_USAGE_TIP || usage == HID_USAGE_CONTACT ||
+         usage == HID_USAGE_CONTACT_COUNT))
         return 1;
     if (page == HID_PAGE_BUTTON && usage == HID_USAGE_BUTTON1)
         return 1;
@@ -490,7 +498,7 @@ static void hid_parse_report_descriptor(i2c_hid_device_t *h)
             }
         } else if (type == 0U) { /* Main */
             uint8_t rid = (uint8_t)p.report_id;
-            uint32_t *cursor = &p.bitpos[rid < I2C_HID_MAX_REPORT_IDS ? rid : 0];
+            uint32_t *cursor = &p.input_bits[rid];
             if (tag == 8U) { /* Input */
                 int variable = (data & 0x02U) != 0;
                 if (rid && h->report_id_count < I2C_HID_MAX_REPORT_IDS) {
@@ -538,7 +546,6 @@ static void hid_parse_report_descriptor(i2c_hid_device_t *h)
                 p.local_count = 0;
                 p.usage_range = 0;
             } else if (tag == 9U || tag == 11U) { /* Output / Feature */
-                *cursor += p.report_size * p.report_count;
                 p.local_count = 0;
                 p.usage_range = 0;
             } else if (tag == 10U || tag == 12U) { /* Collection / End */
@@ -604,6 +611,45 @@ static int ihid_choose_report(i2c_hid_device_t *h)
         }
     }
     return best;
+}
+
+static int ihid_check_direct_layout(i2c_hid_device_t *h)
+{
+    if (h->hd.vendor_id != 0x1fd2 || h->hd.product_id != 0x3001 ||
+        h->active_report_id != ROMULUS_TOUCH_REPORT ||
+             h->hd.max_input_length < ROMULUS_TOUCH_BYTES + 3U)
+        return -ENODEV;
+    static const struct {
+        uint16_t page, usage, bits, offset;
+    } layout[] = {
+        {HID_PAGE_DIGITIZER, HID_USAGE_TIP, 1, 0},
+        {HID_PAGE_DIGITIZER, HID_USAGE_CONTACT, 8, 8},
+        {HID_PAGE_GENERIC, HID_USAGE_X, 16, 16},
+        {HID_PAGE_GENERIC, HID_USAGE_Y, 16, 32},
+        {HID_PAGE_DIGITIZER, HID_USAGE_CONTACT_COUNT, 8, ROMULUS_TOUCH_CONTACTS *
+                                                       ROMULUS_TOUCH_STRIDE * 8},
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(layout); i++) {
+        unsigned count = i == ARRAY_SIZE(layout) - 1 ? 1 : ROMULUS_TOUCH_CONTACTS;
+        for (unsigned finger = 0; finger < count; finger++) {
+            unsigned offset = layout[i].offset + finger * ROMULUS_TOUCH_STRIDE * 8;
+            unsigned field;
+            for (field = 0; field < h->field_count; field++) {
+                const i2c_hid_field_t *f = &h->fields[field];
+                if (f->report_id == ROMULUS_TOUCH_REPORT && !f->relative &&
+                    f->page == layout[i].page && f->usage == layout[i].usage &&
+                    f->bit_size == layout[i].bits && f->bit_offset == offset)
+                    break;
+            }
+            if (field == h->field_count)
+                return -EPROTONOSUPPORT;
+        }
+    }
+    if (h->fields[h->f_x].logical_max != 32767 ||
+        h->fields[h->f_y].logical_max != 32767 ||
+        h->fields[h->f_x].logical_min || h->fields[h->f_y].logical_min)
+        return -EPROTONOSUPPORT;
+    return 0;
 }
 
 static int ihid_configure_synaptics(i2c_hid_device_t *h)
@@ -718,6 +764,100 @@ static int ihid_publish(i2c_hid_device_t *h, int resync)
     return 1;
 }
 
+static void ihid_direct_frame(i2c_hid_device_t *h, const uint8_t *const *slots,
+                              const uint8_t *primary, bool resync)
+{
+    h->frame_count = 0;
+    if (resync || (primary != NULL) != h->last_tip)
+        ihid_emit(h, EV_KEY, BTN_TOUCH, primary != NULL);
+    if (primary) {
+        ihid_emit(h, EV_ABS, ABS_X, le16(primary + 2));
+        ihid_emit(h, EV_ABS, ABS_Y, le16(primary + 4));
+    }
+    for (unsigned slot = 0; slot < ROMULUS_TOUCH_CONTACTS; slot++) {
+        const uint8_t *finger = slots[slot];
+        bool was_active = (h->last_contacts & (1U << slot)) != 0;
+        if (!resync && !finger && !was_active)
+            continue;
+        ihid_emit(h, EV_ABS, ABS_MT_SLOT, slot);
+        bool replaced = finger && was_active && h->touch_slot_id[slot] != finger[1];
+        if (!resync && replaced)
+            ihid_emit(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+        if (resync || !finger || !was_active || replaced)
+            ihid_emit(h, EV_ABS, ABS_MT_TRACKING_ID, finger ? finger[1] : -1);
+        if (finger) {
+            ihid_emit(h, EV_ABS, ABS_MT_POSITION_X, le16(finger + 2));
+            ihid_emit(h, EV_ABS, ABS_MT_POSITION_Y, le16(finger + 4));
+        }
+    }
+    ihid_emit(h, EV_SYN, SYN_REPORT, 0);
+}
+
+/* Romulus13's panel packs ten Finger collections in one report. Match their
+ * contact IDs across frames, since the order can change when a finger lifts. */
+static void ihid_direct_report(i2c_hid_device_t *h, const uint8_t *data, size_t len)
+{
+    if (len != ROMULUS_TOUCH_BYTES || data[len - 3] > ROMULUS_TOUCH_CONTACTS)
+        return;
+    const uint8_t *active[ROMULUS_TOUCH_CONTACTS] = {0};
+    unsigned count = 0;
+    for (unsigned i = 0; i < ROMULUS_TOUCH_CONTACTS; i++) {
+        const uint8_t *finger = data + i * ROMULUS_TOUCH_STRIDE;
+        if (!(finger[0] & 1U))
+            continue;
+        if (le16(finger + 2) > 32767 || le16(finger + 4) > 32767)
+            return;
+        for (unsigned j = 0; j < count; j++)
+            if (active[j][1] == finger[1])
+                return;
+        active[count++] = finger;
+    }
+    if (count > data[len - 3] || (!count && !h->last_contacts))
+        return;
+
+    const uint8_t *slots[ROMULUS_TOUCH_CONTACTS] = {0};
+    uint16_t occupied = 0;
+    uint16_t assigned = 0;
+    for (unsigned i = 0; i < count; i++) {
+        for (unsigned slot = 0; slot < ROMULUS_TOUCH_CONTACTS; slot++) {
+            if ((h->last_contacts & (1U << slot)) && h->touch_slot_id[slot] == active[i][1]) {
+                slots[slot] = active[i];
+                occupied |= 1U << slot;
+                assigned |= 1U << i;
+                break;
+            }
+        }
+    }
+    for (unsigned i = 0; i < count; i++) {
+        if (assigned & (1U << i))
+            continue;
+        /* Prefer a slot that was already empty so both the old release and
+         * the new press remain visible in this report. */
+        unsigned all_slots = (1U << ROMULUS_TOUCH_CONTACTS) - 1U;
+        unsigned available = all_slots & ~(occupied | h->last_contacts);
+        if (!available)
+            available = all_slots & ~occupied;
+        unsigned slot = __builtin_ctz(available);
+        slots[slot] = active[i];
+        occupied |= 1U << slot;
+    }
+
+    ihid_direct_frame(h, slots, active[0], false);
+    if (!ihid_publish(h, 0)) {
+        ihid_direct_frame(h, slots, active[0], true);
+        (void)ihid_publish(h, 1);
+    }
+    for (unsigned slot = 0; slot < ROMULUS_TOUCH_CONTACTS; slot++)
+        if (slots[slot])
+            h->touch_slot_id[slot] = slots[slot][1];
+    h->last_contacts = occupied;
+    h->last_tip = count != 0;
+    if (count && h->dev && !h->first_event_logged) {
+        h->first_event_logged = 1;
+        kinfo("[I2C-HID] first touchscreen contact queued\n");
+    }
+}
+
 static void ihid_handle_report(i2c_hid_device_t *h, const uint8_t *report,
                                size_t len)
 {
@@ -731,6 +871,10 @@ static void ihid_handle_report(i2c_hid_device_t *h, const uint8_t *report,
     }
     if (rid != h->active_report_id)
         return;
+    if (h->direct) {
+        ihid_direct_report(h, report, len);
+        return;
+    }
 
     int resync = 0;
 build_frame:
@@ -854,8 +998,9 @@ build_frame:
 static void ihid_release_contacts(i2c_hid_device_t *h)
 {
     h->frame_count = 0;
-    if (h->f_x >= 0 && h->fields[h->f_x].count > 1) {
-        unsigned slots = h->fields[h->f_x].count;
+    unsigned slots = h->direct ? ROMULUS_TOUCH_CONTACTS :
+                     h->f_x >= 0 ? h->fields[h->f_x].count : 0;
+    if (slots > 1) {
         if (slots > I2C_HID_MAX_CONTACTS)
             slots = I2C_HID_MAX_CONTACTS;
         for (unsigned i = 0; i < slots; i++) {
@@ -864,7 +1009,8 @@ static void ihid_release_contacts(i2c_hid_device_t *h)
         }
     }
     ihid_emit(h, EV_KEY, BTN_TOUCH, 0);
-    ihid_emit(h, EV_KEY, BTN_TOOL_FINGER, 0);
+    if (!h->direct)
+        ihid_emit(h, EV_KEY, BTN_TOOL_FINGER, 0);
     if (h->f_button >= 0)
         ihid_emit(h, EV_KEY, BTN_LEFT, 0);
     ihid_emit(h, EV_SYN, SYN_REPORT, 0);
@@ -956,6 +1102,10 @@ static int ihid_poll_device(i2c_hid_device_t *h)
     return rc;
 }
 
+#ifndef I2C_HID_WORKERS_READY
+#define I2C_HID_WORKERS_READY() ihid_scheduler_ready
+#endif
+
 void a20_i2c_hid_start_worker(void)
 {
     /* Embedded firmware probes precede the scheduler. Retry deferred clients
@@ -1027,12 +1177,29 @@ static int ihid_input_ioctl(device_t *dev, unsigned long request, void *argument
         return -ENODEV;
     struct input_device_info *info = argument;
     memset(info, 0, sizeof(*info));
-    strncpy(info->name, "I2C HID touchpad", sizeof(info->name) - 1);
+    strncpy(info->name, h->direct ? "Surface touchscreen" : "I2C HID touchpad",
+            sizeof(info->name) - 1);
     info->id.bustype = BUS_I2C;
     info->id.vendor = h->hd.vendor_id;
     info->id.product = h->hd.product_id;
     info->id.version = h->hd.version_id;
     input_info_bit(info, EV_SYN, SYN_REPORT);
+    if (h->direct) {
+        info->properties[0] = 1U << 1; /* INPUT_PROP_DIRECT */
+        input_info_bit(info, EV_KEY, BTN_TOUCH);
+        input_info_bit(info, EV_ABS, ABS_MT_SLOT);
+        input_info_bit(info, EV_ABS, ABS_MT_TRACKING_ID);
+        info->abs[ABS_MT_SLOT].maximum = ROMULUS_TOUCH_CONTACTS - 1;
+        info->abs[ABS_MT_TRACKING_ID].maximum = 255;
+        info->abs[ABS_MT_TRACKING_ID].value = -1;
+        const unsigned axes[] = {ABS_X, ABS_Y, ABS_MT_POSITION_X, ABS_MT_POSITION_Y};
+        for (unsigned i = 0; i < ARRAY_SIZE(axes); i++) {
+            input_info_bit(info, EV_ABS, axes[i]);
+            info->abs[axes[i]].maximum = 32767;
+            info->abs[axes[i]].resolution = i & 1U ? 169 : 112;
+        }
+        return 0;
+    }
     if (h->f_button >= 0)
         input_info_bit(info, EV_KEY, BTN_LEFT);
     i2c_hid_field_t *xf = h->f_x >= 0 ? &h->fields[h->f_x] : NULL;
@@ -1137,19 +1304,22 @@ static void ihid_parse_cmdline(void)
 
 static int ihid_probe_descriptor(i2c_hid_device_t *h, const fw_node_t *node)
 {
-    uint32_t addr = g_ihid_boot_addr;
+    uint32_t addr = h->direct ? 0 : g_ihid_boot_addr;
+    const char *address_property = h->direct ? "reg" : "acpi,i2c-address";
+    const char *descriptor_property = h->direct ? "hid-descr-addr" :
+                                                 "acpi,hid-descriptor-register";
     if (!addr) {
-        int rc = fw_node_read_u32(node, "acpi,i2c-address", &addr);
+        int rc = fw_node_read_u32(node, address_property, &addr);
         if (rc || !addr || addr > 0x7fU) {
-            kerr("[I2C-HID] adapter %d: no valid 7-bit I2C address in _CRS (%d)\n",
+            kerr("[I2C-HID] adapter %d: no valid firmware I2C address (%d)\n",
                  h->adapter->nr, rc);
             return rc ? rc : -EINVAL;
         }
     }
     uint32_t reg = I2C_HID_DESC_REG;
-    int rc = fw_node_read_u32(node, "acpi,hid-descriptor-register", &reg);
-    if ((rc && rc != -ENOENT) || reg > 0xffffU) {
-        kerr("[I2C-HID] adapter %d addr=%02x: _DSM HID descriptor register failed (%d)\n",
+    int rc = fw_node_read_u32(node, descriptor_property, &reg);
+    if ((rc && (h->direct || rc != -ENOENT)) || reg > 0xffffU) {
+        kerr("[I2C-HID] adapter %d addr=%02x: HID descriptor register failed (%d)\n",
              h->adapter->nr, addr, rc);
         return rc ? rc : -EINVAL;
     }
@@ -1157,7 +1327,7 @@ static int ihid_probe_descriptor(i2c_hid_device_t *h, const fw_node_t *node)
     (void)fw_node_read_u32(node, "acpi,i2c-speed", &speed);
     h->addr = (uint16_t)addr;
     kinfo("[I2C-HID] adapter %d addr=%02x speed=%u descriptor=%04x (%s)\n",
-          h->adapter->nr, addr, speed, reg, rc ? "default" : "_DSM");
+          h->adapter->nr, addr, speed, reg, rc ? "default" : "firmware");
     rc = ihid_fetch_descriptor(h, (uint16_t)reg);
     if (rc)
         kerr("[I2C-HID] adapter %d addr=%02x descriptor=%04x read failed (%d)\n",
@@ -1200,7 +1370,7 @@ static int ihid_probe(device_t *dev)
 #ifdef CONFIG_DRIVER_MODULE
     ihid_scheduler_ready = 1;
 #endif
-    if (!ihid_scheduler_ready)
+    if (!I2C_HID_WORKERS_READY())
         return -EPROBE_DEFER;
     ihid_parse_cmdline();
     int error = device_probe_use_remove(dev);
@@ -1217,6 +1387,7 @@ static int ihid_probe(device_t *dev)
     if (!h) { i2c_adapter_put(adapter); return -ENOMEM; }
     h->dev = dev;
     h->adapter = adapter;
+    h->direct = fw_node_match_id(&dev->firmware_node, ROMULUS_TOUCH_COMPAT) == 1;
     h->poll_ms = g_ihid_boot_poll_ms ? g_ihid_boot_poll_ms : 8U;
     spin_init(&h->event_lock);
     mutex_init(&h->io_lock);
@@ -1262,6 +1433,22 @@ static int ihid_probe(device_t *dev)
         error = -ENODEV;
         goto fail;
     }
+    if (h->direct) {
+        error = ihid_check_direct_layout(h);
+        if (error) {
+            kerr("[I2C-HID] unsupported Surface touchscreen report layout (%d)\n", error);
+            goto fail;
+        }
+        h->attention.reg = device_map_mmio(dev, 0);
+        if (!h->attention.reg) {
+            error = -ENXIO;
+            goto fail;
+        }
+        h->attention.mask = 1;
+        h->attention.active_low = 1;
+    } else {
+        ihid_setup_attention(h, &dev->firmware_node);
+    }
 
     /* Size the input buffer from the parsed descriptor as well as the
      * descriptor's own wMaxInputLength: the latter is wrong on some devices
@@ -1276,7 +1463,6 @@ static int ihid_probe(device_t *dev)
     if (h->input_buf_len < 2U)
         h->input_buf_len = 2U;
 
-    ihid_setup_attention(h, &dev->firmware_node);
     /* The descriptor advertises the length expected for an input read. */
     if (h->attention.reg && h->hd.max_input_length >= 2)
         h->input_buf_len = h->hd.max_input_length;
@@ -1860,6 +2046,7 @@ int a20_boot_selftest_i2c_hid(void)
 }
 
 static const firmware_device_id_t ihid_ids[] = {
+    {.id = ROMULUS_TOUCH_COMPAT},
     {.id = "PNP0C50"},   /* HID-over-I2C, generic ACPI id */
     {.id = "SYNA2BA6"},  /* Synaptics touchpad on the target laptop */
     {.id = "SYNA8000"},

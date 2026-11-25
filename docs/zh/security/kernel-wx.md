@@ -33,7 +33,7 @@
 
 - 引导时 `boot_pgdir[0]/[1]` 共享 `boot_l1`；`boot_l1[1]` 是把整个 DRAM （PA 0x40000000 起 1 GiB，含内核映像 PA 0x40080000+）以 EL1 RW+可执行映射的 1 GiB block，entry.S 因此暂时清除 SCTLR_EL1.WXN。
 - finalize：`boot_l1[1]` 降级为共享 L2 表（2 MiB NX block，EL1 RW、 PXN|UXN），映像块再拆 L3 4 KiB；恒等别名走同一张 L1 自动一致。
-- 拆分完成后在 C 中置回 WXN；`entry.S` 从核路径在 qemu-virt 非 NOMMU 构建同步改为置位（从核启用 MMU 时映射已是 W^X 干净状态）。
+- 拆分完成后通常在主核和从核上置回 WXN。Surface 桌面由 `a20.wx` 决定用户态 W^X 策略，保持 WXN 清除，因为该位同时作用于 EL0。内核页表仍对 text、rodata、data 和直映射显式设置执行权限。
 
 ### drvmod 模块
 

@@ -63,6 +63,8 @@ enum resource_type {
 #define IORESOURCE_MMIO_64BIT   0x08
 #define IORESOURCE_DMA_COHERENT 0x10
 #define IORESOURCE_PREFETCH     0x20
+/* Require a read-only, noncacheable mapping of a firmware-owned window. */
+#define IORESOURCE_MMIO_FIRMWARE_RO 0x40
 
 typedef struct resource {
     enum resource_type type;

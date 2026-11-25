@@ -24,7 +24,8 @@ static uint64_t monitor_call(uint64_t command, uint64_t argument)
 
 int hyp_supported(void)
 {
-#ifdef CONFIG_NOMMU
+#if defined(CONFIG_NOMMU) || defined(AARCH64_TIMER_USE_VIRTUAL)
+    /* This EL2 backend uses CNTP for host preemption and gives CNTV to the guest. */
     return 0;
 #else
     unsigned cpu = cpu_current_id();

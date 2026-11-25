@@ -114,9 +114,15 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
             exec_make(inst, target, extra, dry_run)
         case "uefi-image":
             variant = inst.package.variant or "default"
-            target = {"default": "_vbox_image_aarch64_impl",
-                      "text": "_vbox_text_image_aarch64_impl"}[variant]
-            exec_make(inst, target, list(make_args), dry_run)
+            extra = list(make_args)
+            if inst.board == "surface-laptop-7":
+                target = "_surface_laptop_7_image"
+                if inst.target.boot_media:
+                    extra.append(f"SURFACE_UEFI_IMG={inst.target.boot_media[0]}")
+            else:
+                target = {"default": "_vbox_image_aarch64_impl",
+                          "text": "_vbox_text_image_aarch64_impl"}[variant]
+            exec_make(inst, target, extra, dry_run)
         case "kernel-bundle":
             # A board with no block driver: the artifact is the kernel plus the
             # boot-chain commands to load it.  mk_kernel_bundle.sh takes the

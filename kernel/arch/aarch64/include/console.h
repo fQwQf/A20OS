@@ -8,6 +8,8 @@
 #include "board_console.h"
 #else
 
+#include "arch_mmio.h"
+
 #ifndef PL011_BAUD_IBRD
 #define PL011_BAUD_IBRD 13
 #define PL011_BAUD_FBRD 1
@@ -42,34 +44,34 @@ static inline volatile uint32_t *arch_uart_reg32(uint32_t off) {
 }
 
 static inline void arch_uart_init(void) {
-    *arch_uart_reg32(PL011_CR) = 0;
-    *arch_uart_reg32(PL011_ICR) = 0x7FF;
-    *arch_uart_reg32(PL011_IBRD) = PL011_BAUD_IBRD;
-    *arch_uart_reg32(PL011_FBRD) = PL011_BAUD_FBRD;
-    *arch_uart_reg32(PL011_LCRH) = PL011_LCRH_FEN | PL011_LCRH_WLEN8;
-    *arch_uart_reg32(PL011_IMSC) = PL011_IMSC_RXIM | PL011_IMSC_RTIM;
-    *arch_uart_reg32(PL011_CR) = PL011_CR_UARTEN | PL011_CR_TXE | PL011_CR_RXE;
+    aarch64_mmio_write32(arch_uart_reg32(PL011_CR), 0);
+    aarch64_mmio_write32(arch_uart_reg32(PL011_ICR), 0x7FF);
+    aarch64_mmio_write32(arch_uart_reg32(PL011_IBRD), PL011_BAUD_IBRD);
+    aarch64_mmio_write32(arch_uart_reg32(PL011_FBRD), PL011_BAUD_FBRD);
+    aarch64_mmio_write32(arch_uart_reg32(PL011_LCRH), PL011_LCRH_FEN | PL011_LCRH_WLEN8);
+    aarch64_mmio_write32(arch_uart_reg32(PL011_IMSC), PL011_IMSC_RXIM | PL011_IMSC_RTIM);
+    aarch64_mmio_write32(arch_uart_reg32(PL011_CR), PL011_CR_UARTEN | PL011_CR_TXE | PL011_CR_RXE);
 }
 
 static inline void arch_uart_putc(char c) {
-    while (*arch_uart_reg32(PL011_FR) & PL011_FR_TXFF)
+    while (aarch64_mmio_read32(arch_uart_reg32(PL011_FR)) & PL011_FR_TXFF)
         ;
-    *arch_uart_reg32(PL011_DR) = (uint32_t)(uint8_t)c;
+    aarch64_mmio_write32(arch_uart_reg32(PL011_DR), (uint8_t)c);
 }
 
 static inline int arch_uart_poll_getc(void) {
-    if (*arch_uart_reg32(PL011_FR) & PL011_FR_RXFE)
+    if (aarch64_mmio_read32(arch_uart_reg32(PL011_FR)) & PL011_FR_RXFE)
         return -1;
-    return (int)(*arch_uart_reg32(PL011_DR) & 0xFF);
+    return (int)(aarch64_mmio_read32(arch_uart_reg32(PL011_DR)) & 0xFF);
 }
 
 static inline void arch_uart_flush(void) {
-    while (*arch_uart_reg32(PL011_FR) & PL011_FR_BUSY)
+    while (aarch64_mmio_read32(arch_uart_reg32(PL011_FR)) & PL011_FR_BUSY)
         ;
 }
 
 static inline void arch_uart_ack_irq(void) {
-    *arch_uart_reg32(PL011_ICR) = PL011_IMSC_RXIM | PL011_IMSC_RTIM;
+    aarch64_mmio_write32(arch_uart_reg32(PL011_ICR), PL011_IMSC_RXIM | PL011_IMSC_RTIM);
 }
 
 #endif /* board console or PL011 */
