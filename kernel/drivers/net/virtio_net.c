@@ -282,18 +282,6 @@ static uint32_t virtio_net_page_align(uint32_t off)
 }
 
 /*
- * Why the rings are kmalloc()ed instead of declared as static arrays.
- *
- * Under the default DRIVER_DEPLOYMENT=generic profile this driver is not
- * linked into the kernel image: tools/mk/driver-modules.mk packages it as
- * virtio-net.a20drv and drvmod_load() rejects any package whose .text + .data
- * + .bss exceeds DRV_MOD_MAX_SIZE (kernel/include/drvmod/drvmod.h:31,
- * 512 KiB, enforced in kernel/drvmod/loader.c on "bad total_size").  256 slots
- * of header plus payload, twice, is about 800 KiB of .bss on its own -- the
- * statically sized version produced a .bss of 0x1a60e8 bytes and the probe
- * never ran, because the loader refused the module with -ENOEXEC before any
- * code in it was reached.
- *
  * Taking the memory at probe time keeps the package small and sizes the rings
  * to the device.  Two properties make it safe to hand these addresses to the
  * device:

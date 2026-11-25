@@ -107,6 +107,13 @@ int arch_kwx_module_protect(paddr_t base_pa, size_t exec_bytes,
     size_t total_size = ROUND_UP(total_bytes, PAGE_SIZE);
     if (exec_size > total_size)
         return -EINVAL;
+    /* Prepare every page-table block before changing any permissions.
+     * A later allocation failure must leave the image RW+NX. */
+    paddr_t end = base_pa + total_size;
+    for (paddr_t block = ROUND_DOWN(base_pa, PMD_SIZE); block < end; block += PMD_SIZE) {
+        if (!x86_kwx_split_pmd(block + PAGE_OFFSET))
+            return -ENOMEM;
+    }
     if (x86_kwx_set_pages(base_pa, exec_size, PTE_R | PTE_X) < 0)
         return -ENOMEM;
     if (x86_kwx_set_pages(base_pa + exec_size, total_size - exec_size,

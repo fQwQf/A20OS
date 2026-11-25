@@ -17,7 +17,6 @@
  * into an anonymous file so drvmod_load() can read it through the VFS.
  */
 
-#define MODULE_MAX_SIZE  DRV_MOD_MAX_SIZE
 #define MODULE_NAME_MAX  DRV_MOD_MAX_NAME
 
 static int module_requires_priv(void)
@@ -36,7 +35,7 @@ static int module_stage_image(const void *umod, unsigned long len)
 {
     if (!umod || len == 0)
         return -EINVAL;
-    if (len > MODULE_MAX_SIZE)
+    if (len > DRV_MOD_MAX_FILE_SIZE)
         return -E2BIG;
 
     int gfd = anonfd_create(0);
@@ -57,7 +56,7 @@ static int module_stage_image(const void *umod, unsigned long len)
             vfs_close(gfd);
             return -EFAULT;
         }
-        if (vfs_write(gfd, kbuf, chunk) < 0) {
+        if (vfs_write(gfd, kbuf, chunk) != (int)chunk) {
             vfs_close(gfd);
             return -EIO;
         }

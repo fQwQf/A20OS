@@ -28,8 +28,9 @@
 #include "core/types.h"
 #include "drivers/driver_descriptor.h"
 
-#define DRV_MOD_MAX_SIZE       (512 * 1024)
-#define DRV_MOD_BUF_ORDER      7 /* 128 pages >= 512 KiB read buffer */
+/* Bound both the ELF on disk and its executable/data layout, including BSS. */
+#define DRV_MOD_MAX_FILE_SIZE  (4U * 1024 * 1024)
+#define DRV_MOD_MAX_IMAGE_SIZE (4U * 1024 * 1024)
 #define DRV_MOD_MAX_NAME       64
 
 /* ---- loader ---- */

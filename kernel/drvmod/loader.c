@@ -83,7 +83,8 @@ static const char *drvmod_sym_name(const elf_sym_t *sym, const char *strtab,
 {
     if (!strtab || sym->st_name >= strtab_size)
         return NULL;
-    return strtab + sym->st_name;
+    const char *name = strtab + sym->st_name;
+    return memchr(name, '\0', strtab_size - sym->st_name) ? name : NULL;
 }
 
 #define DRV_MOD_MAX_PLACED 8
@@ -103,6 +104,15 @@ static int drvmod_sec_lookup(const drvmod_secmap_t *map, uint32_t nmap,
         }
     }
     return -1;
+}
+
+static uint32_t drvmod_order_for_bytes(size_t bytes)
+{
+    size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    uint32_t order = 0;
+    while (((size_t)1 << order) < pages)
+        order++;
+    return order;
 }
 
 static void drvmod_free_pages(pfn_t pfn, uint32_t order)
@@ -186,40 +196,38 @@ int drvmod_load(int fd, const char *name)
     if (slot < 0)
         return -ENOSPC;
 
-    /* Read buffer from the frame pool, not kmalloc: on some machines
-     * (loongarch64) a kmalloc'd slab for 256 KiB draws from the same
-     * buddy blocks the module's pfa_alloc later hands out, so the module
-     * image can land on top of this buffer; kfree(buf) would then return
-     * the module's own pages to the allocator and the next module (or any
-     * DMA) overwrites the first one's GOT/rodata. */
-    /* The caller may have read the descriptor (or anything else) first;
-     * always read the module image from the start. */
+    /* Size the scratch buffer to this file. Parse only a complete read so
+     * an oversized or concurrently truncated file cannot appear valid. */
+    long file_size = vfs_lseek(fd, 0, SEEK_END);
+    if (file_size < 0)
+        return (int)file_size;
+    if ((unsigned long)file_size > DRV_MOD_MAX_FILE_SIZE)
+        return -E2BIG;
+    if ((size_t)file_size < sizeof(elf_ehdr_t))
+        return -ENOEXEC;
     if (vfs_lseek(fd, 0, SEEK_SET) < 0)
         return -EIO;
 
-    pfn_t buf_pfn = pfa_alloc(DRV_MOD_BUF_ORDER);
-    printf("[DRVMOD] %s: buf phys=0x%lx order=%d\n", name,
-           (unsigned long)pfn_to_phys(buf_pfn), DRV_MOD_BUF_ORDER);
-    if (buf_pfn == PFN_NONE) {
-        printf("[DRVMOD] %s: pfa_alloc buf failed\n", name);
+    uint32_t buf_order = drvmod_order_for_bytes((size_t)file_size);
+    pfn_t buf_pfn = pfa_alloc((int)buf_order);
+    if (buf_pfn == PFN_NONE)
         return -ENOMEM;
-    }
     char *buf = (char *)(PAGE_OFFSET + pfn_to_phys(buf_pfn));
 
     size_t got = 0;
-    while (got < DRV_MOD_MAX_SIZE) {
-        int64_t n = vfs_read(fd, buf + got, DRV_MOD_MAX_SIZE - got);
-        if (n < 0) {
-            drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
-            return (int)n;
+    while (got < (size_t)file_size) {
+        int n = vfs_read(fd, buf + got, (size_t)file_size - got);
+        if (n <= 0) {
+            drvmod_free_pages(buf_pfn, buf_order);
+            return n < 0 ? n : -EIO;
         }
-        if (n == 0)
-            break;
         got += (size_t)n;
     }
-    if (got < sizeof(elf_ehdr_t)) {
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
-        return -ENOEXEC;
+    char tail;
+    int extra = vfs_read(fd, &tail, 1);
+    if (extra != 0) {
+        drvmod_free_pages(buf_pfn, buf_order);
+        return extra < 0 ? extra : -EIO;
     }
 
     elf_ehdr_t *eh = (elf_ehdr_t *)buf;
@@ -228,39 +236,40 @@ int drvmod_load(int fd, const char *name)
     if (memcmp(eh->e_ident, "\x7f" "ELF", 4) != 0 ||
         eh->e_ident[4] != ELFCLASS64 || eh->e_ident[5] != ELFDATA2LSB ||
         eh->e_type != 1 /* ET_REL */ || eh->e_version != 1) {
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
     uint32_t machine = eh->e_machine;
     const arch_module_format_t *format = arch_module_format(machine);
     if (machine != ARCH_ELF_MACHINE || !format) {
         kerr("[DRVMOD] %s: unsupported machine %u\n", name, machine);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
     if (eh->e_shnum == 0 || eh->e_shnum >= SHN_XINDEX) {
         /* Extended section numbering is not supported. */
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
 
     uint32_t nshdrs = eh->e_shnum;
     if (eh->e_shentsize != sizeof(elf_shdr_t) ||
+        eh->e_shoff % __alignof__(elf_shdr_t) ||
         !drvmod_range_ok64(eh->e_shoff,
                            (uint64_t)nshdrs * sizeof(elf_shdr_t), got)) {
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
     elf_shdr_t *shdrs = (elf_shdr_t *)(buf + eh->e_shoff);
 
     if (eh->e_shstrndx >= nshdrs) {
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
     elf_shdr_t *shstr_sh = &shdrs[eh->e_shstrndx];
     if (!drvmod_range_ok64(shstr_sh->sh_offset, shstr_sh->sh_size, got)) {
         kerr("[DRVMOD] %s: shstr escapes file\n", name);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
     const char *shstr = (const char *)(buf + shstr_sh->sh_offset);
@@ -272,10 +281,11 @@ int drvmod_load(int fd, const char *name)
      * name table must stay in bounds ---- */
     for (uint32_t i = 0; i < nshdrs; i++) {
         elf_shdr_t *sh = &shdrs[i];
-        if (sh->sh_name >= shstr_size) {
+        if (sh->sh_name >= shstr_size ||
+            !memchr(shstr + sh->sh_name, '\0', shstr_size - sh->sh_name)) {
             kerr("[DRVMOD] %s: bad section name offset %u\n", name,
                  sh->sh_name);
-            drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+            drvmod_free_pages(buf_pfn, buf_order);
             return -ENOEXEC;
         }
         switch (sh->sh_type) {
@@ -284,7 +294,7 @@ int drvmod_load(int fd, const char *name)
         case SHT_RELA:
             if (!drvmod_range_ok64(sh->sh_offset, sh->sh_size, got)) {
                 kerr("[DRVMOD] %s: section %u escapes file\n", name, i);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             break;
@@ -292,12 +302,13 @@ int drvmod_load(int fd, const char *name)
             break;
         }
         if (strcmp(shstr + sh->sh_name, ".a20drv") == 0) {
-            if (sh->sh_type != SHT_PROGBITS ||
+            if (descriptor || sh->sh_type != SHT_PROGBITS ||
+                sh->sh_offset % __alignof__(a20_driver_descriptor_t) ||
                 sh->sh_size != sizeof(*descriptor)) {
                 kerr("[DRVMOD] %s: bad .a20drv section type=%u size=%llu want=%lu\n",
                      name, sh->sh_type, (unsigned long long)sh->sh_size,
                      sizeof(*descriptor));
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             descriptor = (const a20_driver_descriptor_t *)(buf + sh->sh_offset);
@@ -315,7 +326,7 @@ int drvmod_load(int fd, const char *name)
         kerr("[DRVMOD] %s: driver ABI %u, kernel expects %u -- rebuild the "
              "module against this kernel\n",
              name, descriptor->abi, A20_DRIVER_ABI);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
 
@@ -324,11 +335,11 @@ int drvmod_load(int fd, const char *name)
         descriptor->type < A20_DRIVER_TYPE_RTC ||
         descriptor->type > A20_DRIVER_TYPE_CHAR) {
         kerr("[DRVMOD] %s: missing or invalid kernel driver descriptor\n", name);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
 
-    /* Locate sections and compute the shadow layout. Every loadable section
+    /* Locate sections and compute the in-memory layout. Every loadable section
      * gets its own aligned region; in particular .data must not overlap
      * .rodata strings. */
     uint32_t text_size = 0;
@@ -362,14 +373,15 @@ int drvmod_load(int fd, const char *name)
         elf_shdr_t *sh = &shdrs[i];
         const char *n = shstr + sh->sh_name;
         if (strcmp(n, ".text") == 0) {
-            if (sh->sh_type != SHT_PROGBITS) {
+            if (text_size || sh->sh_type != SHT_PROGBITS || !sh->sh_size ||
+                sh->sh_size > DRV_MOD_MAX_IMAGE_SIZE) {
                 kerr("[DRVMOD] %s: .text type=%u\n", name, sh->sh_type);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             if (nmap >= DRV_MOD_MAX_PLACED) {
                 kerr("[DRVMOD] %s: too many loadable sections\n", name);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             text_size = (uint32_t)sh->sh_size;
@@ -385,7 +397,14 @@ int drvmod_load(int fd, const char *name)
                    strcmp(n, ".eh_frame") != 0) {
             if (nmap >= DRV_MOD_MAX_PLACED) {
                 kerr("[DRVMOD] %s: too many loadable sections\n", name);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
+                return -ENOEXEC;
+            }
+            if (sh->sh_size > DRV_MOD_MAX_IMAGE_SIZE ||
+                sh->sh_addralign > DRV_MOD_MAX_IMAGE_SIZE ||
+                (sh->sh_addralign & (sh->sh_addralign - 1))) {
+                kerr("[DRVMOD] %s: invalid size or alignment for %s\n", name, n);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             secmap[nmap].idx = i;
@@ -393,11 +412,12 @@ int drvmod_load(int fd, const char *name)
             secmap[nmap].size = (uint32_t)sh->sh_size;
             nmap++;
         } else if (sh->sh_type == SHT_SYMTAB) {
-            if (sh->sh_size % sizeof(elf_sym_t) != 0 ||
+            if (syms || sh->sh_offset % __alignof__(elf_sym_t) ||
+                sh->sh_size % sizeof(elf_sym_t) != 0 ||
                 sh->sh_link >= nshdrs) {
                 kerr("[DRVMOD] %s: bad symtab size=%llu link=%u\n", name,
                      (unsigned long long)sh->sh_size, sh->sh_link);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             syms = (elf_sym_t *)(buf + sh->sh_offset);
@@ -405,21 +425,22 @@ int drvmod_load(int fd, const char *name)
             elf_shdr_t *link_sh = &shdrs[sh->sh_link];
             if (!drvmod_range_ok64(link_sh->sh_offset, link_sh->sh_size,
                                    got)) {
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             strtab = (const char *)(buf + link_sh->sh_offset);
             strtab_size = (uint32_t)link_sh->sh_size;
         } else if (sh->sh_type == SHT_RELA) {
-            if (sh->sh_size % sizeof(elf_rela_t) != 0 ||
+            if (sh->sh_offset % __alignof__(elf_rela_t) ||
+                sh->sh_size % sizeof(elf_rela_t) != 0 ||
                 sh->sh_info >= nshdrs) {
                 kerr("[DRVMOD] %s: bad rela\n", name);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             if (nrela_sets >= DRV_MOD_MAX_RELA_SETS) {
                 kerr("[DRVMOD] %s: too many rela sections\n", name);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             rela_sets[nrela_sets].target_sec = sh->sh_info;
@@ -431,7 +452,7 @@ int drvmod_load(int fd, const char *name)
         }
     }
     if (text_size == 0 || !syms || !strtab) {
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
     for (uint32_t i = 0; i < nrela_sets; i++) {
@@ -443,7 +464,7 @@ int drvmod_load(int fd, const char *name)
             if (rela_text) {
                 kerr("[DRVMOD] %s: multiple .text relocation sections\n",
                      name);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             rela_text = rela_sets[i].rela;
@@ -480,13 +501,14 @@ int drvmod_load(int fd, const char *name)
         }
         if (nveneers) {
             veneer_base = (text_size + veneer_align - 1) & ~(veneer_align - 1);
-            if (veneer_base + nveneers * veneer_size > DRV_MOD_MAX_SIZE) {
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+            if (!drvmod_range_ok64(veneer_base, (uint64_t)nveneers * veneer_size,
+                                   DRV_MOD_MAX_IMAGE_SIZE)) {
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             veneer_off = kmalloc(nrela_text * sizeof(uint32_t));
             if (!veneer_off) {
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOMEM;
             }
             memset(veneer_off, 0, nrela_text * sizeof(uint32_t));
@@ -526,6 +548,11 @@ int drvmod_load(int fd, const char *name)
         if (align < 4)
             align = 4;
         total_size = (total_size + align - 1) & ~(align - 1);
+        if (!drvmod_range_ok32(total_size, secmap[k].size, DRV_MOD_MAX_IMAGE_SIZE)) {
+            kfree(veneer_off);
+            drvmod_free_pages(buf_pfn, buf_order);
+            return -E2BIG;
+        }
         secmap[k].load_off = total_size;
         total_size += secmap[k].size;
     }
@@ -542,17 +569,18 @@ int drvmod_load(int fd, const char *name)
                 ngot++;
         if (ngot) {
             total_size = (total_size + 7) & ~7U;
-            if (total_size + ngot * 8U > DRV_MOD_MAX_SIZE) {
+            if (!drvmod_range_ok64(total_size, (uint64_t)ngot * 8U,
+                                   DRV_MOD_MAX_IMAGE_SIZE)) {
                 if (veneer_off)
                     kfree(veneer_off);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             got_off = kmalloc(nrela_text * sizeof(uint32_t));
             if (!got_off) {
                 if (veneer_off)
                     kfree(veneer_off);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOMEM;
             }
             memset(got_off, 0, nrela_text * sizeof(uint32_t));
@@ -584,44 +612,50 @@ int drvmod_load(int fd, const char *name)
         }
     }
     total_size = (total_size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-    if (total_size == 0 || total_size > DRV_MOD_MAX_SIZE) {
+    if (total_size == 0 || total_size > DRV_MOD_MAX_IMAGE_SIZE) {
         kerr("[DRVMOD] %s: bad total_size %u\n", name, total_size);
         if (veneer_off)
             kfree(veneer_off);
         if (got_off)
             kfree(got_off);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
-    /* Shadow buffer in load layout.  Allocated from the frame pool (not
-     * kmalloc): kmalloc slabs draw from the same buddy list the module
-     * pages are taken from, so a kmalloc shadow can silently overlap the
-     * pfa_alloc'd module and freeing it later would release the module's
-     * own pages to the allocator. */
-    uint32_t npages = total_size / PAGE_SIZE;
-    uint32_t alloc_order = 0;
-    while ((1U << alloc_order) < npages)
-        alloc_order++;
-    pfn_t shadow_pfn = pfa_alloc((int)alloc_order);
-    if (shadow_pfn == PFN_NONE) {
-        printf("[DRVMOD] %s: shadow pfa_alloc %u failed\n", name,
-               total_size);
+    /* Fill and relocate the final allocation while it is private to the
+     * loader and writable. Publish it only after applying permissions below. */
+    uint32_t alloc_order = drvmod_order_for_bytes(total_size);
+    pfn_t alloc_pfn = PFN_NONE;
+    uintptr_t load_base = 0;
+    int reserved = arch_drvmod_alloc_reserved(alloc_order, &load_base);
+    if (reserved < 0) {
         if (veneer_off)
             kfree(veneer_off);
         if (got_off)
             kfree(got_off);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
-        return -ENOMEM;
+        drvmod_free_pages(buf_pfn, buf_order);
+        return reserved;
     }
-    uint8_t *shadow = (uint8_t *)(PAGE_OFFSET +
-                                  pfn_to_phys(shadow_pfn));
-    memset(shadow, 0, total_size);
+    if (!reserved) {
+        alloc_pfn = pfa_alloc((int)alloc_order);
+        if (alloc_pfn == PFN_NONE) {
+            if (veneer_off)
+                kfree(veneer_off);
+            if (got_off)
+                kfree(got_off);
+            drvmod_free_pages(buf_pfn, buf_order);
+            return -ENOMEM;
+        }
+        load_base = PAGE_OFFSET + pfn_to_phys(alloc_pfn);
+    }
+
+    uint8_t *image = (uint8_t *)load_base;
+    memset(image, 0, total_size);
     if (veneer_off) {
         for (uint32_t i = 0; i < nrela_text; i++) {
             if (!veneer_off[i])
                 continue;
             for (uint32_t word = 0; word < format->veneer_word_count; word++)
-                *(uint32_t *)(shadow + veneer_off[i] + word * 4) =
+                *(uint32_t *)(image + veneer_off[i] + word * 4) =
                     format->veneer_words[word];
         }
     }
@@ -636,41 +670,12 @@ int drvmod_load(int fd, const char *name)
                     kfree(veneer_off);
                 if (got_off)
                     kfree(got_off);
-                drvmod_free_pages(shadow_pfn, alloc_order);
-                drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+                drvmod_free_image(load_base, alloc_pfn, alloc_order);
+                drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
-            memcpy(shadow + off, buf + sh->sh_offset, (size_t)sh->sh_size);
+            memcpy(image + off, buf + sh->sh_offset, (size_t)sh->sh_size);
         }
-    }
-
-    /* Allocate physical pages first: relocations must be computed against
-     * the FINAL load address (direct-map window: PAGE_OFFSET + PA), since
-     * PC-relative displacements are relative to the runtime PC. */
-    pfn_t alloc_pfn = PFN_NONE;
-    uintptr_t load_base = 0;
-    int reserved = arch_drvmod_alloc_reserved(alloc_order, &load_base);
-    if (reserved < 0) {
-        if (veneer_off)
-            kfree(veneer_off);
-        if (got_off)
-            kfree(got_off);
-        drvmod_free_pages(shadow_pfn, alloc_order);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
-        return reserved;
-    }
-    if (!reserved) {
-        alloc_pfn = pfa_alloc((int)alloc_order);
-        if (alloc_pfn == PFN_NONE) {
-            if (veneer_off)
-                kfree(veneer_off);
-            if (got_off)
-                kfree(got_off);
-            drvmod_free_pages(shadow_pfn, alloc_order);
-            drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
-            return -ENOMEM;
-        }
-        load_base = PAGE_OFFSET + pfn_to_phys(alloc_pfn);
     }
 
     /* RISC-V only: pre-scan PCREL_HI20 targets (LO12 references the HI20
@@ -686,8 +691,7 @@ int drvmod_load(int fd, const char *name)
             if (got_off)
                 kfree(got_off);
             drvmod_free_image(load_base, alloc_pfn, alloc_order);
-            drvmod_free_pages(shadow_pfn, alloc_order);
-            drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+            drvmod_free_pages(buf_pfn, buf_order);
             return -ENOMEM;
         }
         memset(hi_targets, 0, nslots * sizeof(uintptr_t));
@@ -704,13 +708,13 @@ int drvmod_load(int fd, const char *name)
         }
     }
 
-    /* Apply relocations on the shadow, one pass per RELA section. */
+    /* Apply relocations directly, one pass per RELA section. */
     for (uint32_t i = 0; i < nrela_sets; i++) {
         uint32_t off, size;
         if (drvmod_sec_lookup(secmap, nmap, rela_sets[i].target_sec,
                               &off, &size) < 0)
             continue;
-        if (arch_module_apply_reloc(machine, shadow, load_base, secmap, nmap,
+        if (arch_module_apply_reloc(machine, image, load_base, secmap, nmap,
                                strtab, strtab_size, syms, nsyms,
                                rela_sets[i].rela, rela_sets[i].nrela,
                                off, size, hi_targets, nslots,
@@ -724,8 +728,7 @@ int drvmod_load(int fd, const char *name)
             if (got_off)
                 kfree(got_off);
             drvmod_free_image(load_base, alloc_pfn, alloc_order);
-            drvmod_free_pages(shadow_pfn, alloc_order);
-            drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+            drvmod_free_pages(buf_pfn, buf_order);
             return -EINVAL;
         }
     }
@@ -741,7 +744,7 @@ int drvmod_load(int fd, const char *name)
             uint32_t soff, sec_size;
             if (drvmod_sec_lookup(secmap, nmap, sym->st_shndx,
                                   &soff, &sec_size) < 0 ||
-                sec_size == 0 /* must be .text */ ||
+                soff != 0 ||
                 sym->st_value >= sec_size) {
                 kerr("[DRVMOD] %s: DriverEntry not in .text\n", name);
                 entry = 0;
@@ -758,8 +761,7 @@ int drvmod_load(int fd, const char *name)
             kfree(veneer_off);
         if (got_off)
             kfree(got_off);
-        drvmod_free_pages(shadow_pfn, alloc_order);
-        drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+        drvmod_free_pages(buf_pfn, buf_order);
         drvmod_free_image(load_base, alloc_pfn, alloc_order);
         return -ENOENT;
     }
@@ -770,11 +772,9 @@ int drvmod_load(int fd, const char *name)
         kfree(veneer_off);
     if (got_off)
         kfree(got_off);
-    drvmod_free_pages(buf_pfn, DRV_MOD_BUF_ORDER);
+    drvmod_free_pages(buf_pfn, buf_order);
 
-    memcpy((void *)load_base, shadow, total_size);
     arch_flush_icache_range((void *)load_base, total_size);
-    drvmod_free_pages(shadow_pfn, alloc_order);
 
     /* Kernel W^X: the direct map is non-executable, so the module's text
      * region must be marked read-only/executable (and the data region

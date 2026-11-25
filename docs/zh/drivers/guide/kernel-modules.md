@@ -24,7 +24,7 @@ A20OS 现在同时支持三种驱动路径：
 - `flags`：生命周期所有权（`A20_DRIVER_FLAG_SUPERVISED` 表示用户态服务的 spawn/restart/健康由外部服务监督者如 svcmgr 拥有，内核管理器只记录）；
 - `match[]` / `match_count`：该驱动可拥有的设备身份（bus/vendor/device）。
 
-后缀不决定权限域：ELF 类型与 `placement` 共同决定加载器。内核 `drvmod_load()` 只接受 ELF64 `ET_REL` 且 `placement=kernel-module` 的文件；普通 ELF 执行加载器在执行以 `.a20drv` 结尾的文件时只接受 `placement=user-service` 的描述符。因此内核模块不能作为用户程序执行，用户态驱动也不能被映射进内核 direct-map。当前普通 ELF 校验器只接受 RTC、BLOCK、INPUT、AUDIO、SECURITY 五种 user-service type；描述符枚举中的 NET、DISPLAY、USB、CHAR 可供内核模块使用，但用户服务在扩展 `elf_validate_user_driver()` 前会被拒绝。
+后缀不决定权限域：ELF 类型与 `placement` 共同决定加载器。内核 `drvmod_load()` 只接受 ELF64 `ET_REL` 且 `placement=kernel-module` 的文件；普通 ELF 执行加载器在执行以 `.a20drv` 结尾的文件时只接受 `placement=user-service` 的描述符。因此内核模块不能作为用户程序执行，用户态驱动也不能被映射进内核 direct-map。普通 ELF 校验器接受 RTC、BLOCK、INPUT、AUDIO、SECURITY 用户服务，以及由外部监督程序启动且未请求硬件资源的 NET 用户服务。NET 服务凭普通进程权限访问内核驱动发布的设备节点。
 
 统一驱动管理器（`kernel/drivers/core/driver_manager.c`）是可选驱动发现与激活的唯一权威。`driver_manager_init()` 在启动期（`init_kthread`）：
 
@@ -110,7 +110,7 @@ uintptr_t DriverEntry(void)
 | aarch64 | `aarch64-linux-gnu-gcc` | `-mcmodel=large -fno-pic` | `R_AARCH64_CALL26`（±128 MiB，超范围时 loader 自动生成 veneer 跳板）|
 | loongarch64 | `loongarch64-linux-gnu-gcc` | `-mcmodel=medium -fno-pic` | `R_LARCH_CALL36`（±2 GiB）|
 
-加载器按 `e_machine` 在运行时选择重定位解码器，四种架构共用同一份边界检查、符号白名单和生命周期。`rv64g` 是有意选择的：禁用 `C` 扩展可避免把 16 位压缩指令误当作 32 位指令修补。模块必须小于 `DRV_MOD_MAX_SIZE`，并由连续物理页承载，确保 direct-map 地址连续。
+加载器按 `e_machine` 在运行时选择重定位解码器，四种架构共用同一份边界检查、符号白名单和生命周期。`rv64g` 是有意选择的：禁用 `C` 扩展可避免把 16 位压缩指令误当作 32 位指令修补。模块文件最大 4 MiB（`DRV_MOD_MAX_FILE_SIZE`），加载后的映像连同 BSS、跳板和 GOT 最大 4 MiB（`DRV_MOD_MAX_IMAGE_SIZE`）。加载器按文件实际大小分配缓冲区，并直接在最终物理页布局中完成重定位。AArch64 NOMMU 模块从共享的 16 MiB 特权区分配连续空间。
 
 LoongArch64 注意：工具链对局部地址引用使用 `pcalau12i + addi.d`（页相对）而非 `pcaddi`（字节相对），loader 按指令 opcode 自动区分；复杂 64 位 PCALA 链（`lu32i.d`/`lu52i.d` 与 ADD/SUB 表达式重定位）只出现在被丢弃的 `.eh_frame` 中。AArch64 超出 ±128 MiB 的外部 `BL` 会被 loader 改写为模块尾部的 veneer（`ldr x16,[pc,#8]; br x16; .quad S`），因此 kernel 文本与模块窗口的距离不再限制模块。
 
