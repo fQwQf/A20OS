@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,20 +28,13 @@ PLATFORMS = {'x86_64': 'linux/amd64', 'aarch64': 'linux/arm64',
              'riscv64': 'linux/riscv64', 'loongarch64': 'linux/loong64'}
 MACHINES = {'x86_64': 62, 'aarch64': 183, 'riscv64': 243, 'loongarch64': 258}
 
-BUILD = r'''
-set -eu
-test "$(apk --print-arch)" = "$A20_TARGET_ARCH"
-mkdir -p /work/root
-cp -a /bin /etc /lib /sbin /usr /var /work/root/
-mkdir -p /work/root/dev /work/root/tmp /work/root/root /work/root/build
-mknod -m 666 /work/root/dev/null c 1 3
-mknod -m 666 /work/root/dev/zero c 1 5
-mknod -m 666 /work/root/dev/urandom c 1 9
-apk --root /work/root --initdb --no-cache add build-base pkgconf \
-    exo-dev garcon-dev intltool libcanberra-dev libnotify-dev libxcursor-dev \
-    libxfce4ui-dev libxi-dev libxklavier-dev libxrandr-dev xf86-input-libinput-dev
-cp /input/source.tar.bz2 /input/fix.patch /work/root/build/
-chroot /work/root /bin/sh -ec '
+BUILD_DEPS = (
+    'build-base', 'pkgconf', 'exo-dev', 'garcon-dev', 'intltool', 'libcanberra-dev',
+    'libnotify-dev', 'libxcursor-dev', 'libxfce4ui-dev', 'libxi-dev', 'libxklavier-dev',
+    'libxrandr-dev', 'xf86-input-libinput-dev',
+)
+
+COMPILE = r'''
     cd /build
     tar -xjf source.tar.bz2
     cd xfce4-settings-4.20.1
@@ -56,7 +50,20 @@ chroot /work/root /bin/sh -ec '
     make -j4 -C protocols
     make -j4 -C common
     make -j4 -C xfsettingsd
-'
+'''
+
+BUILD = r'''
+set -eu
+test "$(apk --print-arch)" = "$A20_TARGET_ARCH"
+mkdir -p /work/root
+cp -a /bin /etc /lib /sbin /usr /var /work/root/
+mkdir -p /work/root/dev /work/root/tmp /work/root/root /work/root/build
+mknod -m 666 /work/root/dev/null c 1 3
+mknod -m 666 /work/root/dev/zero c 1 5
+mknod -m 666 /work/root/dev/urandom c 1 9
+apk --root /work/root --initdb --no-cache add ''' + shlex.join(BUILD_DEPS) + r'''
+cp /input/source.tar.bz2 /input/fix.patch /work/root/build/
+chroot /work/root /bin/sh -ec ''' + shlex.quote(COMPILE) + r'''
 src=/work/root/build/xfce4-settings-4.20.1
 cp "$src/xfsettingsd/xfsettingsd" /out/xfsettingsd
 cp "$src/COPYING" /out/COPYING
@@ -66,6 +73,43 @@ chroot /work/root cc --version > /out/compiler.txt
 chmod 755 /out/xfsettingsd
 chown "$A20_OUTPUT_UID:$A20_OUTPUT_GID" /out/*
 '''
+
+def build_native(arch: str, work: Path, inputs: Path, products: Path, log) -> None:
+    if os.uname().machine != arch or not shutil.which('bwrap'):
+        raise RuntimeError('xfsettingsd requires Docker or bubblewrap on the target architecture')
+    from mkrootfs import ensure_alpine_keys
+    mirror = 'https://dl-cdn.alpinelinux.org/alpine'
+    keys = ROOT / 'build/cache/alpine-keys'
+    ensure_alpine_keys(mirror, keys)
+    apk = subprocess.check_output([str(Path(__file__).with_name('ensure-apk-static.sh'))],
+                                  text=True).strip().splitlines()[-1]
+    sysroot = work / 'alpine'
+    sysroot.mkdir()
+    cache = ROOT / f'build/cache/apk/{arch}'
+    cache.mkdir(parents=True, exist_ok=True)
+    subprocess.run([apk, '--arch', arch, '--root', str(sysroot), '--initdb', '--usermode',
+                    '--no-scripts', '--keys-dir', str(keys),
+                    '--cache-dir', str(cache), '--cache-packages',
+                    '-X', mirror + '/v3.23/main', '-X', mirror + '/v3.23/community',
+                    'add', 'alpine-base', *BUILD_DEPS], stdout=log, stderr=subprocess.STDOUT, check=True)
+    build_dir = sysroot / 'build'
+    build_dir.mkdir()
+    for path in inputs.iterdir():
+        shutil.copy2(path, build_dir / path.name)
+    finish = r'''
+    src=/build/xfce4-settings-4.20.1
+    cp "$src/xfsettingsd/xfsettingsd" "$src/COPYING" "$src/config.h" /out/
+    apk info -v > /out/build-packages.txt
+    cc --version > /out/compiler.txt
+    chmod 755 /out/xfsettingsd
+    '''
+    subprocess.run(['bwrap', '--unshare-all', '--uid', '0', '--gid', '0', '--die-with-parent',
+                    '--bind', str(sysroot), '/', '--bind', str(products), '/out',
+                    '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+                    '--chdir', '/build', '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin:/usr/sbin:/sbin',
+                    '--setenv', 'HOME', '/root', '--setenv', 'LC_ALL', 'C',
+                    '/bin/sh', '-ec', '/bin/busybox --install -s\n' + COMPILE + finish],
+                   stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
 def digest(path: Path) -> str:
@@ -132,16 +176,21 @@ def build(arch: str, output: Path | None = None) -> Path:
                        '-e', f'A20_OUTPUT_UID={os.getuid()}',
                        '-e', f'A20_OUTPUT_GID={os.getgid()}', IMAGE, 'sh', '-ec', BUILD]
             print(f'xfsettingsd: building {VERSION} with lifecycle patch for {arch}', flush=True)
+            engine = 'docker' if shutil.which('docker') else 'native-alpine-bubblewrap'
             with (output / 'build.log').open('w') as log:
-                result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode:
-                raise RuntimeError(f'xfsettingsd build failed; see {output / "build.log"}')
+                try:
+                    if engine == 'docker':
+                        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+                    else:
+                        build_native(arch, work, inputs, products, log)
+                except subprocess.CalledProcessError as error:
+                    raise RuntimeError(f'xfsettingsd build failed; see {output / "build.log"}') from error
             data = (products / 'xfsettingsd').read_bytes()
             if data[:6] != b'\x7fELF\x02\x01' or int.from_bytes(data[18:20], 'little') != MACHINES[arch]:
                 raise RuntimeError('xfsettingsd builder emitted the wrong ELF architecture')
             for path in products.iterdir():
                 os.replace(path, output / path.name)
-            manifest.write_text(json.dumps({'inputs': key, 'binary_sha256': digest(binary),
+            manifest.write_text(json.dumps({'inputs': key, 'engine': engine, 'binary_sha256': digest(binary),
                 'config_sha256': digest(output / 'config.h'),
                 'packages_sha256': digest(output / 'build-packages.txt')}, indent=2) + '\n')
             return binary

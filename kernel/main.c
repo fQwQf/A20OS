@@ -8,6 +8,7 @@
 extern void acpi_os_start_worker(void);
 #endif
 #include "core/bootargs.h"
+#include "core/errno.h"
 #include "hyp/hyp.h"
 #include "drivers/char/uart.h"
 #include "drivers/char/fbcon.h"
@@ -47,6 +48,7 @@ extern void acpi_os_start_worker(void);
 #include "net/socket.h"
 #include "net/stack.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/core/driver_hwapi.h"
 #include "drivers/core/memory.h"
 #include "drivers/core/runtime_test.h"
 #include "drvmod/drvmod.h"
@@ -78,6 +80,42 @@ __attribute__((weak)) void arch_run_platform_selftests(void) {
 
 __attribute__((weak)) void arch_run_bootarg_selftests(void) {
 }
+
+#ifdef CONFIG_RAMFS_DISTRO
+#define DISTRO_STORAGE_WAIT_MS 3000U
+#define DISTRO_STORAGE_POLL_MS 100U
+
+static int boot_distro_needs_retry;
+
+static int distro_storage_retryable(int rc)
+{
+    /* An unrelated malformed disk may be visible before the boot USB disk. */
+    return rc == -ENODEV || rc == -EIO || rc == -EINVAL;
+}
+
+static int mount_boot_distro(int scheduled)
+{
+    uint64_t start = timer_get_ticks();
+    int rc = mount_ramfs_distro();
+    if (distro_storage_retryable(rc))
+        kinfo("[DISTRO] waiting for boot storage (%s probe %d)\n",
+              scheduled ? "scheduled" : "early", rc);
+    for (unsigned waited = 0; distro_storage_retryable(rc) &&
+         waited < DISTRO_STORAGE_WAIT_MS &&
+         timer_get_ticks() - start < MS_TO_TICKS(DISTRO_STORAGE_WAIT_MS);
+         waited += DISTRO_STORAGE_POLL_MS) {
+#ifndef CONFIG_COOPERATIVE_BOOT
+        if (scheduled)
+            proc_sleep_until(timer_get_ticks() + MS_TO_TICKS(DISTRO_STORAGE_POLL_MS));
+        else
+#endif
+            mdelay(DISTRO_STORAGE_POLL_MS);
+        usb_core_scan();
+        rc = mount_ramfs_distro();
+    }
+    return rc;
+}
+#endif
 
 /*
  * Boot self-tests that belong to a driver but need no device.  Each driver
@@ -291,8 +329,10 @@ void kernel_main(void) {
     boot_advance(BOOT_PHASE_MEMORY, BOOT_PHASE_DEVICES);
     driver_probe_all();
     printf("[INIT] Drivers probed\n");
+#ifndef CONFIG_DRIVER_DEPLOYMENT_GENERIC
     usb_core_scan();
     printf("[INIT] USB devices scanned\n");
+#endif
     /* PS/2 controller (x86_64) is owned by the ps2.a20drv drvmod module;
      * the built-in init was removed by the drvmod migration. */
 #ifdef CONFIG_DRIVER_LIFECYCLE_TEST
@@ -311,6 +351,8 @@ void kernel_main(void) {
     /* The root ramfs is available now. Load only early kernel modules before
      * mounting /bin; user-service packages still wait for proc_init(). */
     driver_manager_early_init();
+    usb_core_scan();
+    printf("[INIT] USB devices scanned\n");
 #endif
 
     /* Storage and the persistent log come before the network stack.  The
@@ -332,8 +374,11 @@ void kernel_main(void) {
         kinfo("[INIT] probing desktop root\n");
         klog_disk_sync();
     }
-    mount_ramfs_distro();
-    if (klog_mode() != KLOG_MODE_ESP)
+    int distro_rc = mount_boot_distro(0);
+    boot_distro_needs_retry = distro_storage_retryable(distro_rc);
+    if (distro_rc && !boot_distro_needs_retry)
+        kwarn("[DISTRO] desktop root unavailable (%d); starting RAM shell\n", distro_rc);
+    if (!boot_distro_needs_retry && klog_mode() != KLOG_MODE_ESP)
         mount_persistent_log();
 #else
     mount_persistent_log();
@@ -483,6 +528,24 @@ void init_kthread(void) {
     task_t *cur = proc_current();
     printf("[INIT] init_kthread started (pid=%d)\n", cur ? cur->pid : 0);
 
+#ifdef CONFIG_RAMFS_DISTRO
+    if (boot_distro_needs_retry) {
+        /* Storage progress can now run alongside init. Select the root
+         * before looking up runtime driver packages or launching PID 1. */
+        int rc = mount_boot_distro(1);
+        if (rc)
+            kwarn("[DISTRO] desktop root unavailable (%d); starting RAM shell\n", rc);
+        if (klog_mode() != KLOG_MODE_ESP) {
+            mount_persistent_log();
+            klog_disk_mark_ready();
+#if CONFIG_KLOG_PERSISTENT && !defined(CONFIG_COOPERATIVE_BOOT)
+            if (klog_disk_ready() && proc_alloc(klog_disk_thread) < 0)
+                kerr("[LOG] failed to spawn persistent log writer\n");
+#endif
+        }
+    }
+#endif
+
     boot_report_start();
     driver_runtime_selftest_boot();
     arch_run_bootarg_selftests();
@@ -514,7 +577,7 @@ void init_kthread(void) {
     int is_distro_shebang = 0;
 
     int distro_via_embedded_init = 0;
-#if defined(CONFIG_WIFI_RTW89) || defined(CONFIG_RAMFS_DESKTOP_TOOLS)
+#if defined(CONFIG_WIFI_RTW89) || defined(CONFIG_WIFI_WCN7850) || defined(CONFIG_RAMFS_DESKTOP_TOOLS)
     /* Stage embedded radio/desktop tools in RAM before executing the
      * distribution's unmodified init; desktop staging is radio-independent. */
     distro_via_embedded_init = 1;

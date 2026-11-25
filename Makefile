@@ -123,6 +123,7 @@ BUSYBOX_MIRROR ?= https://dl-cdn.alpinelinux.org/alpine
 BUSYBOX_CACHE_DIR ?= build/cache/busybox
 RAMFS_FASTFETCH ?= 0
 WIFI_RTW89 ?= 0
+WIFI_WCN7850 ?= 0
 # Generic desktop diagnostics/session tools are independent of the radio.
 RAMFS_DESKTOP_TOOLS ?= $(RAMFS_DISTRO)
 ifeq ($(RAMFS_DESKTOP_TOOLS),1)
@@ -133,6 +134,11 @@ endif
 ifeq ($(WIFI_RTW89),1)
 ifneq ($(ARCH):$(DRIVER_DEPLOYMENT):$(RAMFS_USER),x86_64:embedded:1)
 $(error WIFI_RTW89=1 requires ARCH=x86_64 DRIVER_DEPLOYMENT=embedded RAMFS_USER=1)
+endif
+endif
+ifeq ($(WIFI_WCN7850),1)
+ifneq ($(ARCH):$(BOARD):$(DRIVER_DEPLOYMENT):$(RAMFS_USER):$(SURFACE_DRIVERS):$(RAMFS_DISTRO),aarch64:surface-laptop-7:generic:1:1:1)
+$(error WIFI_WCN7850=1 requires Surface Laptop 7, generic drivers, RAMFS_USER=1, SURFACE_DRIVERS=1 and RAMFS_DISTRO=1)
 endif
 endif
 ifeq ($(filter $(RAMFS_FASTFETCH),0 1),)
@@ -515,7 +521,7 @@ NOMMU_SUPPORTED_ARCHES := $(TRIM_CAP_NOMMU_ARCHES)
 # A diskless MMU shell needs no source-built userland. Keep the established
 # platform init for configurations with distro handoff, drivers or services.
 BUSYBOX_PREBUILT_ARCHES := x86_64 aarch64 riscv64 loongarch64
-RAMFS_LEGACY_REQUIRED = $(filter 1,$(NOMMU) $(RAMFS_DISTRO) $(RAMFS_MEDIA) $(WIFI_RTW89) $(RAMFS_DESKTOP_TOOLS) $(RAMFS_NATIVE_TESTS) $(RAMFS_NET_TESTS) $(STORAGE_READ_ONLY) $(EXTERNAL_ROOT))$(filter router,$(NET_ROLE))
+RAMFS_LEGACY_REQUIRED = $(filter 1,$(NOMMU) $(RAMFS_DISTRO) $(RAMFS_MEDIA) $(WIFI_RTW89) $(WIFI_WCN7850) $(RAMFS_DESKTOP_TOOLS) $(RAMFS_NATIVE_TESTS) $(RAMFS_NET_TESTS) $(STORAGE_READ_ONLY) $(EXTERNAL_ROOT))$(filter router,$(NET_ROLE))
 ifeq ($(filter $(RAMFS_USERLAND),auto busybox legacy),)
 $(error RAMFS_USERLAND must be auto|busybox|legacy)
 endif
@@ -1055,7 +1061,17 @@ endif
 # Preserve established generic and STM32 output paths used by smoke, release,
 # flash, and QEMU runners. Options that change compiled code, including
 # embedded deployment and cooperative boot, get distinct output directories.
-BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
+BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
+
+ifeq ($(SURFACE_GUI),1)
+BUILD_VARIANT := $(BUILD_VARIANT)-gui
+endif
+ifeq ($(SURFACE_DRIVERS),1)
+BUILD_VARIANT := $(BUILD_VARIANT)-surface-drivers
+endif
+ifeq ($(SURFACE_TOUCHPAD),1)
+BUILD_VARIANT := $(BUILD_VARIANT)-touchpad
+endif
 
 ifeq ($(NETFILTER_REWRITE_IMPL),rust)
 BUILD_VARIANT := $(BUILD_VARIANT)-nfrust
@@ -1346,7 +1362,8 @@ USER_BUILD_ID = upstream-busybox-1.37:$(ARCH):$(NOMMU):$(USER_OPT):$(PROFILE):EN
 USER_BUILD_CHECK_DIRS = $(wildcard user/init.c user/cmds user/arch user/init_common \
                         user/external/musl user/crypto tools/packaging/build_busybox.py tools/packaging/stage_busybox.py user/external/apps/fastfetch \
                         user/extra/fastfetch_gen_headers.sh user/diagnostics packages/overlay/xfce) \
-                        $(if $(filter 1,$(WIFI_RTW89)),user/wifi user/external/rtw89 tools/drivers/build_rtw89.py)
+                        $(if $(filter 1,$(WIFI_RTW89)),user/wifi user/external/rtw89 tools/drivers/build_rtw89.py) \
+                        $(if $(filter 1,$(WIFI_WCN7850)),user/wifi user/external/rtw89 tools/drivers/build_wifi_station.py)
 NATIVE_TAG_riscv64     := rv
 NATIVE_TAG_loongarch64 := la
 NATIVE_TAG_loongarch32 := la32
@@ -2548,7 +2565,7 @@ KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
              $(wildcard $(KERNEL_DIR)/drvmod/*.c) \
              $(KERNEL_DIR)/arch/common/module_reloc.c $(KERNEL_DIR)/arch/common/elf_reloc.c \
              $(DRIVER_KERNEL_SRCS) \
-             $(wildcard $(BOARD_DRIVER_DIR)/*.c) \
+             $(if $(filter surface-laptop-7,$(BOARD)),$(SURFACE_BOOT_DRIVER_SRCS),$(wildcard $(BOARD_DRIVER_DIR)/*.c)) \
              $(wildcard $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)/*.c) \
              $(ABI_SRCS) \
              $(wildcard $(KERNEL_DIR)/syscall/*.c) \
@@ -3401,6 +3418,11 @@ ifeq ($(WIFI_RTW89),1)
 RAMFS_USER_PROGRAMS += rtw89d wifi wifi-dhcp rtw89-notices wifi-gui wifi_backend.py wifi_portal.py a20-wifi.desktop
 CFLAGS += -DCONFIG_WIFI_RTW89
 endif
+ifeq ($(WIFI_WCN7850),1)
+RAMFS_USER_PROGRAMS += wifi wifi-dhcp wifi-gui wifi_backend.py wifi_portal.py a20-wifi.desktop
+SURFACE_DRIVER_USER_PROGRAMS := wcn7850d wcn7850-phy.bin wcn7850-notices
+CFLAGS += -DCONFIG_WIFI_WCN7850
+endif
 ifeq ($(RAMFS_DESKTOP_TOOLS),1)
 RAMFS_USER_PROGRAMS += input-probe.py 90-libinput-fuzz-override.rules session-log.py session-power.py 90-a20-ibus.gschema.override
 CFLAGS += -DCONFIG_RAMFS_DESKTOP_TOOLS
@@ -3607,6 +3629,25 @@ RAMFS_USER_PROGRAMS += sched_stress
 CFLAGS += -DCONFIG_RAMFS_RT_TESTS
 endif
 RAMFS_USER_BLOB_DIR := $(BUILD_DIR)/rootfs-user
+ifeq ($(SURFACE_GUI),1)
+ifneq ($(BOARD):$(RAMFS_USER),surface-laptop-7:1)
+$(error SURFACE_GUI=1 requires the Surface Laptop 7 RAMFS)
+endif
+CFLAGS += -DCONFIG_SURFACE_GUI
+RAMFS_USER_PROGRAMS += gui-test
+endif
+ifeq ($(SURFACE_DRIVERS),1)
+ifneq ($(BOARD),surface-laptop-7)
+$(error SURFACE_DRIVERS=1 requires the Surface Laptop 7 board)
+endif
+CFLAGS += -DCONFIG_SURFACE_DRIVERS
+endif
+ifeq ($(SURFACE_TOUCHPAD),1)
+ifneq ($(BOARD):$(SURFACE_DRIVERS),surface-laptop-7:1)
+$(error SURFACE_TOUCHPAD=1 requires the Surface Laptop 7 drivers)
+endif
+CFLAGS += -DCONFIG_SURFACE_TOUCHPAD
+endif
 RAMFS_USER_BLOBS := $(addprefix $(RAMFS_USER_BLOB_DIR)/,$(addsuffix .o,$(RAMFS_USER_PROGRAMS)))
 RAMFS_USER_OBJCOPY_loongarch64 := -O elf64-loongarch -B loongarch
 RAMFS_USER_OBJCOPY_riscv64   := -O elf64-littleriscv -B riscv:rv64
@@ -3672,6 +3713,8 @@ KERNEL_BIN = $(BUILD_DIR)/kernel.bin
 VBOX_AARCH64_EFI = $(BUILD_DIR)/BOOTAA64.EFI
 VBOX_AARCH64_IMG = $(BUILD_DIR)/a20os-vbox-aarch64.img
 VBOX_AARCH64_TEXT_IMG = $(BUILD_DIR)/a20os-vbox-aarch64-text.img
+SURFACE_UEFI_VARIANT = $(if $(filter 1,$(RAMFS_DISTRO)),desktop,$(if $(filter 1,$(SURFACE_DRIVERS)),drivers,$(if $(filter 1,$(SURFACE_GUI)),gui,shell)))$(if $(filter 1,$(SURFACE_TOUCHPAD)),-touchpad,)
+SURFACE_UEFI_IMG ?= build/surface-laptop-7/a20os-surface-laptop-7-$(SURFACE_UEFI_VARIANT).img
 # The aarch64 UEFI loader places the flat image at a fixed address, so that
 # address has to be the one the board's linker script actually linked it at.
 # Restating it here let the two drift apart silently: the loader demanded
@@ -3679,6 +3722,7 @@ VBOX_AARCH64_TEXT_IMG = $(BUILD_DIR)/a20os-vbox-aarch64-text.img
 # 0x40080000, so an AAVMF boot failed in allocate_pages before any kernel code
 # ran.  Read it out of the script instead, and keep it overridable.
 VBOX_AARCH64_LOAD_ADDRESS ?= $(shell sed -n 's/^PROVIDE(PHYS_BASE = \(0x[0-9a-fA-F]*\));.*/\1/p' $(LDSCRIPT) | head -1)
+AARCH64_UEFI_LOAD_ADDRESS ?= $(VBOX_AARCH64_LOAD_ADDRESS)
 VBOX_X86_64_EFI = $(BUILD_DIR)/BOOTX64.EFI
 VBOX_X86_64_IMG = $(BUILD_DIR)/a20os-vbox-x86_64-uefi.img
 

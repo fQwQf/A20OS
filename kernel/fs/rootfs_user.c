@@ -33,9 +33,11 @@ extern const unsigned char _binary_90_libinput_fuzz_override_rules_start[], _bin
 #endif
 #ifdef CONFIG_WIFI_RTW89
 extern const unsigned char _binary_rtw89d_start[], _binary_rtw89d_end[];
+extern const unsigned char _binary_rtw89_notices_start[], _binary_rtw89_notices_end[];
+#endif
+#if defined(CONFIG_WIFI_RTW89) || defined(CONFIG_WIFI_WCN7850)
 extern const unsigned char _binary_wifi_start[], _binary_wifi_end[];
 extern const unsigned char _binary_wifi_dhcp_start[], _binary_wifi_dhcp_end[];
-extern const unsigned char _binary_rtw89_notices_start[], _binary_rtw89_notices_end[];
 extern const unsigned char _binary_wifi_gui_start[], _binary_wifi_gui_end[];
 extern const unsigned char _binary_wifi_backend_py_start[], _binary_wifi_backend_py_end[];
 extern const unsigned char _binary_wifi_portal_py_start[], _binary_wifi_portal_py_end[];
@@ -85,7 +87,15 @@ extern const unsigned char _binary_videoplay_start[], _binary_videoplay_end[];
 extern const unsigned char _binary_audioplay_start[], _binary_audioplay_end[];
 #endif
 
+#if defined(CONFIG_SURFACE_GUI) && defined(CONFIG_SURFACE_DRIVERS) && !defined(CONFIG_RAMFS_DISTRO)
+static const unsigned char ramfs_shell_marker[] = "surface-driver-test\n";
+#else
 static const unsigned char ramfs_shell_marker[] = "ram-only\n";
+#endif
+
+#ifdef CONFIG_SURFACE_GUI
+extern const unsigned char _binary_gui_test_start[], _binary_gui_test_end[];
+#endif
 
 #define USER_ENTRY(path_, name_) \
     { path_, _binary_##name_##_start, \
@@ -95,6 +105,9 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     { "/etc/a20-ramfs-shell", ramfs_shell_marker,
       sizeof(ramfs_shell_marker) - 1, 0644 },
     USER_ENTRY("/bin/busybox", busybox),
+#ifdef CONFIG_SURFACE_GUI
+    USER_ENTRY("/bin/gui-test", gui_test),
+#endif
 #ifdef CONFIG_RAMFS_BUSYBOX
     { "/etc/inittab", _binary_busybox_inittab_start,
       (size_t)(uintptr_t)_binary_busybox_inittab_end, 0644 },
@@ -159,9 +172,11 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
 #endif
 #ifdef CONFIG_WIFI_RTW89
     USER_ENTRY("/bin/rtw89d", rtw89d),
+    USER_ENTRY("/bin/rtw89-notices", rtw89_notices),
+#endif
+#if defined(CONFIG_WIFI_RTW89) || defined(CONFIG_WIFI_WCN7850)
     USER_ENTRY("/bin/wifi", wifi),
     USER_ENTRY("/bin/wifi-dhcp", wifi_dhcp),
-    USER_ENTRY("/bin/rtw89-notices", rtw89_notices),
     USER_ENTRY("/bin/wifi-gui", wifi_gui),
     USER_ENTRY("/bin/wifi_backend.py", wifi_backend_py),
     USER_ENTRY("/bin/wifi_portal.py", wifi_portal_py),

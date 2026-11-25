@@ -24,7 +24,7 @@ int platform_device_unregister(platform_device_t *pdev);
  *   -EINVAL         not a platform device, or a RES_IRQ whose end != start --
  *                   a range is not a line, and request_irq() would interpret
  *                   the whole range as one number;
- *   -ERANGE         a line outside the fixed 256-entry IRQ registry, which
+ *   -ERANGE         a line outside the platform IRQ registry, which
  *                   request_irq() would also reject.  Reported here so the
  *                   fallback decision is made once, in the driver, instead of
  *                   after a register call whose only signal is -EINVAL.
@@ -32,7 +32,12 @@ int platform_device_unregister(platform_device_t *pdev);
  * Only a driver with an explicit polling implementation may treat an absent
  * line as optional. Invalid descriptions must not become guessed IRQs.
  */
+/* GIC provides architectural INTIDs 0..1019 for SGIs, PPIs and SPIs. */
+#ifdef CONFIG_AARCH64
+#define PLATFORM_IRQ_MAX_LINES 1020U
+#else
 #define PLATFORM_IRQ_MAX_LINES 256U
+#endif
 
 int platform_device_irq(device_t *dev);
 

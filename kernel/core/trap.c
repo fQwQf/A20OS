@@ -29,6 +29,12 @@ __attribute__((weak)) int arch_hyp_guest_trap(trap_context_t *ctx)
     return 0;
 }
 
+__attribute__((weak)) int arch_fixup_kernel_mmio(trap_context_t *ctx)
+{
+    (void)ctx;
+    return 0;
+}
+
 __attribute__((weak)) void arch_user_breakpoint(trap_context_t *ctx)
 {
     (void)ctx;
@@ -600,6 +606,8 @@ void kernel_trap_handler(trap_context_t *ctx) {
     /* Architecture guest-trap hooks run before host trap-frame bookkeeping. */
     if (arch_hyp_guest_trap(ctx))
         return;
+    if (!(scause & CAUSE_INTR_MASK) && arch_fixup_kernel_mmio(ctx))
+        return;
 
     TRAP_CTX_KScratch0(ctx) = arch_read_addr_space_token();
     vaddr_t sepc = arch_read_epc();
@@ -673,6 +681,11 @@ void kernel_trap_handler(trap_context_t *ctx) {
             kerr("Kernel Address Error: code=%lu\n", code);
             kerr("Faulting PC (ERA): 0x%lx\n", sepc);
             kerr("Fault Address (BADV): 0x%lx\n", stval);
+#ifdef CONFIG_TRAP_ESR_DIAG
+            uint64_t esr = arch_read_esr();
+            kerr("AArch64 ESR_EL1=0x%lx (EC=0x%lx ISS=0x%lx)\n",
+                 esr, (esr >> 26) & 0x3fUL, esr & 0x1ffffffUL);
+#endif
             kerr("Current Task: pid=%d name=%s\n", cur ? cur->pid : -1, cur ? cur->name : "?");
             dump_trap_context(ctx);
             dump_kernel_backtrace(ctx, sepc, 16);

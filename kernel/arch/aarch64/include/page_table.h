@@ -80,6 +80,9 @@ static inline swap_entry_t pte_to_swp_entry(uint64_t pte) {
 #endif
 
 #define PTE_MAT1           (1UL << A64_ATTRINDX_SHIFT)
+#define PTE_MAT2           (2UL << A64_ATTRINDX_SHIFT)
+#define A64_ATTRINDX_MASK  (7UL << A64_ATTRINDX_SHIFT)
+#define PTE_MEMORY_FLAGS   (PTE_MAT1 | PTE_MAT2)
 
 _Static_assert((PTE_MAT1 & (1UL << 52)) == 0,
                "AArch64 bit 52 is the hardware Contiguous hint");
@@ -131,14 +134,14 @@ _Static_assert(((PTE_LEAF | PTE_W | PTE_X | PTE_COW) &
                 ARCH_PTE_PPN_MASK) == 0,
                "AArch64 software PTE flags overlap the output address");
 #define A64_SEMANTIC_FLAGS (PTE_V | PTE_W | PTE_X | PTE_U | PTE_A | \
-                            PTE_COW | PTE_LEAF | PTE_MAT1)
+                            PTE_COW | PTE_LEAF | A64_ATTRINDX_MASK)
 #define arch_pte_flags(pte) ((pte) & A64_SEMANTIC_FLAGS)
 
 static inline uint64_t arch_pte_leaf(paddr_t pa, uint64_t flags) {
     uint64_t pte = arch_pte_from_pa(pa) | PTE_V |
                    (flags & (PTE_R | PTE_W | PTE_X | PTE_U |
                              PTE_G | PTE_A | PTE_D | PTE_COW |
-                             PTE_LEAF | PTE_MAT1));
+                             PTE_LEAF | A64_ATTRINDX_MASK));
     uint64_t ap;
 
     if (flags & PTE_U)
@@ -149,10 +152,9 @@ static inline uint64_t arch_pte_leaf(paddr_t pa, uint64_t flags) {
     pte |= A64_AF;
     pte |= A64_DESC_TABLE;
     pte |= (ap << A64_AP_SHIFT);
-    pte |= flags & PTE_MAT1;
     if (flags & PTE_U)
         pte |= A64_nG;
-    if (flags & PTE_MAT1)
+    if (flags & A64_ATTRINDX_MASK)
         pte |= (0x3UL << A64_SH_SHIFT);
     if (!(flags & PTE_X))
         pte |= A64_UXN | A64_PXN;

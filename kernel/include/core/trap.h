@@ -30,6 +30,8 @@ void kernel_trap_handler(trap_context_t *ctx);
 /* Return nonzero if guest handling consumed the trap. Called before host
  * frame bookkeeping; the default returns zero and continues host handling. */
 int arch_hyp_guest_trap(trap_context_t *ctx);
+/* Optional board MMIO accessors may have a designated error return PC. */
+int arch_fixup_kernel_mmio(trap_context_t *ctx);
 
 /* Initialization */
 void trap_init(void);

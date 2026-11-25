@@ -25,6 +25,7 @@
 #define USB_PORT_ENUM_ATTEMPTS  0x1fu
 
 #define USB_ENUM_MAX_ATTEMPTS 3U
+#define USB_DEFERRED_RETRY_MS 250U
 
 /* Serialized by the native lifecycle coordinator. Frames reject same-HCD
  * callback reentry; nested operations on a different (e.g. hub) HCD are valid. */
@@ -585,6 +586,10 @@ static int usb_unregister_hcd_locked(usb_hcd_t *hcd)
  */
 static void usb_scan_locked(void)
 {
+    static uint64_t last_deferred_retry;
+    uint64_t now = timer_get_ticks();
+    bool retry_deferred = now - last_deferred_retry >= MS_TO_TICKS(USB_DEFERRED_RETRY_MS);
+
     /* Callbacks may remove another HCD and compact the registry, or add a
      * hub bus. Re-select from current membership; never keep stale slots.
      * At most 32 distinct addresses per pass, no allocation or borrowed list. */
@@ -622,7 +627,20 @@ static void usb_scan_locked(void)
             }
             uint8_t *state = &hcd->port_state[port - 1];
             unsigned failures = *state & USB_PORT_ENUM_ATTEMPTS;
-            if (hcd->port_devices[port - 1] || failures >= USB_ENUM_MAX_ATTEMPTS)
+            usb_device_t *udev = hcd->port_devices[port - 1];
+            if (udev) {
+                /* The connection and descriptors can be ready before the
+                 * storage medium. Reprobe only interfaces that deferred. */
+                if (retry_deferred) {
+                    for (uint8_t i = 0; i < udev->iface_count; i++) {
+                        device_t *dev = udev->ifaces[i].device;
+                        if (dev && !dev->drv && dev->probe_error == -EPROBE_DEFER)
+                            bus_probe_device(dev);
+                    }
+                }
+                continue;
+            }
+            if (failures >= USB_ENUM_MAX_ATTEMPTS)
                 continue;
             /* Disabled hardware slot IDs may be reused by Enable Slot. Keep
              * allocation closed across this physical controller until every
@@ -641,6 +659,8 @@ static void usb_scan_locked(void)
         }
         usb_operations = operation.previous;
     }
+    if (retry_deferred)
+        last_deferred_retry = timer_get_ticks();
 }
 
 static bool usb_hcd_registered(usb_hcd_t *hcd) {

@@ -1,0 +1,35 @@
+name = "surface-laptop-7-desktop"
+description = "Surface Laptop 7 UEFI with XFCE on the USB distro partition"
+arch = "aarch64"
+board = "surface-laptop-7"
+abi = "linux"
+
+[kernel]
+ramfs_user = true
+ramfs_distro = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+smp = 12
+allow_unverified_smp = true
+
+[package]
+kind = "uefi-image"
+variant = "world"
+
+[rootfs]
+world = "xfce"
+world_size_mb = 2560
+
+[net]
+stack = "native"
+
+[log]
+mode = "partition"
+level = "info"
+partition_mb = 64
+loader = true
+boot_report = true
+report = "error"

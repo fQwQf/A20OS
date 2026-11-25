@@ -1,6 +1,7 @@
 #include "core/trace.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/bus/platform_bus.h"
 #include "mm/mm.h"
 #include "mm/frame.h"
 #include "core/errno.h"
@@ -14,10 +15,10 @@
 
 extern const board_config_t *const current_board;
 
-static irq_handler_t irq_handlers[256];
-static void         *irq_priv[256];
-static unsigned long irq_flags[256];
-static unsigned int irq_active[256];
+static irq_handler_t irq_handlers[PLATFORM_IRQ_MAX_LINES];
+static void         *irq_priv[PLATFORM_IRQ_MAX_LINES];
+static unsigned long irq_flags[PLATFORM_IRQ_MAX_LINES];
+static unsigned int irq_active[PLATFORM_IRQ_MAX_LINES];
 static spinlock_t irq_table_lock = SPINLOCK_INIT;
 
 /* IRQ_SHARED_CHAIN_MODEL:
@@ -38,7 +39,7 @@ typedef struct irq_shared_node {
     struct irq_shared_node *next;
 } irq_shared_node_t;
 
-static irq_shared_node_t *irq_shared_chain[256];
+static irq_shared_node_t *irq_shared_chain[PLATFORM_IRQ_MAX_LINES];
 
 /* See IRQ_TRIGGER_MODEL in driver_hwapi.h.  A platform that knows which of
  * its lines are level-triggered overrides this; the default reports edge so
@@ -88,9 +89,6 @@ void ioport_write32(uint16_t port, uint32_t value)
     (void)value;
 #endif
 }
-
-/* DRIVER_IRQ_TABLE_FIXED_LIMIT: platform IRQ lines are capped at 256 until the
- * irq registry is replaced by a dynamically sized irqdomain-style structure. */
 
 /*
  * A message-signalled interrupt needs a line that nothing else is using, and
@@ -161,7 +159,7 @@ void irq_free_vectors(uint32_t first, unsigned count)
 
 int request_irq(uint32_t irq, irq_handler_t handler,
                 unsigned long flags, void *priv) {
-    if (irq >= 256 || !handler)
+    if (irq >= PLATFORM_IRQ_MAX_LINES || !handler)
         return -EINVAL;
 
     /* Allocate the shared-chain node outside the spinlock; it is released
@@ -214,7 +212,7 @@ int request_irq(uint32_t irq, irq_handler_t handler,
 
 int synchronize_irq(uint32_t irq)
 {
-    if (irq >= 256)
+    if (irq >= PLATFORM_IRQ_MAX_LINES)
         return -EINVAL;
     while (__atomic_load_n(&irq_active[irq], __ATOMIC_ACQUIRE) != 0)
         __asm__ volatile("" ::: "memory");
@@ -222,7 +220,7 @@ int synchronize_irq(uint32_t irq)
 }
 
 void free_irq(uint32_t irq, void *priv) {
-    if (irq >= 256)
+    if (irq >= PLATFORM_IRQ_MAX_LINES)
         return;
     extern void kfree(void *);
     irq_shared_node_t *dead = NULL;
@@ -274,7 +272,7 @@ void free_irq(uint32_t irq, void *priv) {
 }
 
 void irq_enable(uint32_t irq) {
-    if (irq >= 256)
+    if (irq >= PLATFORM_IRQ_MAX_LINES)
         return;
     if (current_board && current_board->irqchip &&
         current_board->irqchip->enable_irq)
@@ -282,7 +280,7 @@ void irq_enable(uint32_t irq) {
 }
 
 void irq_disable(uint32_t irq) {
-    if (irq >= 256)
+    if (irq >= PLATFORM_IRQ_MAX_LINES)
         return;
     if (current_board && current_board->irqchip &&
         current_board->irqchip->disable_irq)
@@ -290,7 +288,7 @@ void irq_disable(uint32_t irq) {
 }
 
 void driver_irq_dispatch(uint32_t irq) {
-    if (irq >= 256)
+    if (irq >= PLATFORM_IRQ_MAX_LINES)
         return;
 
     /*

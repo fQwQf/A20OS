@@ -49,7 +49,11 @@ static inline size_t arch_icache_line_size(void) {
 
 static inline void arch_fence_i(void) {
     __asm__ __volatile__("dsb ish\n\t"
+#if CONFIG_NR_CPUS > 1
+                         "ic ialluis\n\t"
+#else
                          "ic iallu\n\t"
+#endif
                          "dsb ish\n\t"
                          "isb" ::
                              : "memory");
@@ -69,11 +73,11 @@ static inline void arch_flush_icache_range(const void *addr, size_t size) {
      * The loader writes through PAGE_OFFSET but EL0 executes through a
      * different virtual alias.  Invalidating by the writer VA alone is not
      * sufficient on all VIPT implementations (including VirtualBox ARM
-     * hosts), so discard the complete local I-cache after the data has
-     * reached PoC.  A20OS currently supports one CPU only.
+     * hosts), so discard the complete I-cache after the data has reached
+     * PoC. On SMP the maintenance must also reach a CPU running the alias.
      */
     (void)iline;
-    __asm__ __volatile__("ic iallu\n\tdsb sy\n\tisb" ::: "memory");
+    arch_fence_i();
 }
 
 static inline unsigned arch_current_cpu_id(void) {

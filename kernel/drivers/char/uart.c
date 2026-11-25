@@ -189,8 +189,7 @@ void uart_init(void) {
 
 void uart_putc(char c) {
     fbcon_capture(&c, 1);
-    /* fbcon_write() presents the whole grid after the byte, so interactive
-     * echo is visible immediately just like a TUI cursor update. */
+    /* Present interactive echo immediately. */
     fbcon_write(&c, 1);
     arch_uart_putc(c);
 }

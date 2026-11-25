@@ -33,7 +33,8 @@ int a64_uefi_memory_ranges(const void *blob, size_t available,
     const a64_uefi_handoff_t *h = blob;
     if (h->magic != A64_UEFI_HANDOFF_MAGIC ||
         h->version != A64_UEFI_HANDOFF_VERSION ||
-        h->header_bytes != sizeof(*h) ||
+        (h->header_bytes != sizeof(*h) &&
+         h->header_bytes != sizeof(a64_uefi_surface_handoff_t)) ||
         h->total_bytes != A64_UEFI_HANDOFF_BYTES ||
         h->total_bytes > available || h->map_offset != A64_UEFI_MAP_OFFSET ||
         h->reserved || h->descriptor_version != 1 ||

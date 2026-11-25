@@ -178,7 +178,13 @@ description = "virtio-rng entropy source as a CHAR device (/dev/hwrng), feeding 
 name = "xhci"
 source = "kernel/drvmod/examples/xhci.c"
 arches = ["x86_64", "aarch64", "loongarch64"]
-description = "xHCI USB host controller"
+description = "PCI xHCI USB host controller"
+
+[[driver]]
+name = "xhci-platform"
+source = "kernel/drvmod/examples/xhci_platform.c"
+arches = ["aarch64"]
+description = "Platform xHCI host controller with firmware-provided resources"
 
 [[driver]]
 name = "usb-hid"
@@ -209,3 +215,45 @@ name = "rtl8139"
 source = "kernel/drvmod/examples/rtl8139.c"
 arches = ["x86_64"]
 description = "Realtek RTL8139 PCI NIC"
+
+[[driver]]
+name = "surface-keyboard"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 SAM keyboard"
+
+[[driver]]
+name = "surface-lid"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 hall switch"
+
+[[driver]]
+name = "surface-usb"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 DWC3 host and Apps SMMU client"
+
+[[driver]]
+name = "surface-touchpad"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 QSPI touchpad and heatmap decoder"
+
+[[driver]]
+name = "surface-geni-i2c"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 GENI I2C controller"
+
+[[driver]]
+name = "surface-i2c-hid"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 HID-over-I2C touchscreen"
+
+[[driver]]
+name = "surface-wcn7850"
+source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+arches = ["aarch64"]
+description = "Surface Laptop 7 WCN7850 PCIe transport and Wi-Fi device"

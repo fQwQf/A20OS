@@ -481,51 +481,6 @@ struct drm_prime_handle {
     int32_t fd;
 };
 
-struct drm_mode_modeinfo {
-    uint32_t clock;
-    uint16_t hdisplay;
-    uint16_t hsync_start;
-    uint16_t hsync_end;
-    uint16_t htotal;
-    uint16_t hskew;
-    uint16_t vdisplay;
-    uint16_t vsync_start;
-    uint16_t vsync_end;
-    uint16_t vtotal;
-    uint16_t vscan;
-    uint32_t vrefresh;
-    uint32_t flags;
-    uint32_t type;
-    char name[32];
-};
-
-struct drm_mode_card_res {
-    uint64_t fb_id_ptr;
-    uint64_t crtc_id_ptr;
-    uint64_t connector_id_ptr;
-    uint64_t encoder_id_ptr;
-    uint32_t count_fbs;
-    uint32_t count_crtcs;
-    uint32_t count_connectors;
-    uint32_t count_encoders;
-    uint32_t min_width;
-    uint32_t max_width;
-    uint32_t min_height;
-    uint32_t max_height;
-};
-
-struct drm_mode_crtc {
-    uint64_t set_connectors_ptr;
-    uint32_t count_connectors;
-    uint32_t crtc_id;
-    uint32_t fb_id;
-    uint32_t x;
-    uint32_t y;
-    uint32_t gamma_size;
-    uint32_t mode_valid;
-    struct drm_mode_modeinfo mode;
-};
-
 struct drm_crtc_gamma {
     uint16_t red;
     uint16_t green;
@@ -538,25 +493,6 @@ struct drm_mode_get_encoder {
     uint32_t crtc_id;
     uint32_t possible_crtcs;
     uint32_t possible_clones;
-};
-
-struct drm_mode_get_connector {
-    uint64_t encoders_ptr;
-    uint64_t modes_ptr;
-    uint64_t props_ptr;
-    uint64_t prop_values_ptr;
-    uint32_t count_modes;
-    uint32_t count_props;
-    uint32_t count_encoders;
-    uint32_t encoder_id;
-    uint32_t connector_id;
-    uint32_t connector_type;
-    uint32_t connector_type_id;
-    uint32_t connection;
-    uint32_t mm_width;
-    uint32_t mm_height;
-    uint32_t subpixel;
-    uint32_t pad;
 };
 
 struct drm_mode_get_property {
@@ -587,16 +523,6 @@ struct drm_mode_connector_set_property {
     uint64_t value;
     uint32_t prop_id;
     uint32_t connector_id;
-};
-
-struct drm_mode_fb_cmd {
-    uint32_t fb_id;
-    uint32_t width;
-    uint32_t height;
-    uint32_t pitch;
-    uint32_t bpp;
-    uint32_t depth;
-    uint32_t handle;
 };
 
 struct drm_mode_fb_cmd2 {
@@ -705,14 +631,6 @@ struct drm_virtgpu_execbuffer {
     uint64_t out_syncobjs;
 };
 
-struct drm_mode_crtc_page_flip {
-    uint32_t crtc_id;
-    uint32_t fb_id;
-    uint32_t flags;
-    uint32_t reserved;
-    uint64_t user_data;
-};
-
 struct drm_event_vblank {
     uint32_t type;
     uint32_t length;
@@ -751,26 +669,6 @@ static void drm_vblank_deliver_due_locked(drm_call_t *call)
     call->device->vblank.flip_pending = 0;
     call->device->vblank.flip_ctx = NULL;
 }
-
-struct drm_mode_create_dumb {
-    uint32_t height;
-    uint32_t width;
-    uint32_t bpp;
-    uint32_t flags;
-    uint32_t handle;
-    uint32_t pitch;
-    uint64_t size;
-};
-
-struct drm_mode_map_dumb {
-    uint32_t handle;
-    uint32_t pad;
-    uint64_t offset;
-};
-
-struct drm_mode_destroy_dumb {
-    uint32_t handle;
-};
 
 struct drm_mode_get_plane_res {
     uint64_t plane_id_ptr;

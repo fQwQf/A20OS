@@ -192,9 +192,10 @@ typedef struct {
 static int gpt_read_table(block_dev_t *parent, gpt_table_t *table) {
     uint8_t header[512], sector[512];
     if (!parent || !table || !parent->read_sector ||
-        parent->sector_size != 512 || parent->capacity < 3 ||
-        parent->read_sector(parent, 1, header, 1)) return -EINVAL;
-    if (memcmp(header, "EFI PART", 8) || read_le32(header + 8) != 0x10000)
+        parent->sector_size != 512 || parent->capacity < 3) return -EINVAL;
+    if (parent->read_sector(parent, 1, header, 1)) return -EIO;
+    if (memcmp(header, "EFI PART", 8)) return -ENODATA;
+    if (read_le32(header + 8) != 0x10000)
         return -EINVAL;
     uint32_t header_bytes = read_le32(header + 12), checksum = read_le32(header + 16);
     if (header_bytes < 92 || header_bytes > sizeof(header) ||
@@ -727,7 +728,8 @@ static int distro_partition_name(const uint8_t entry[128]) {
 static int distro_disk_partition(block_dev_t *disk, partition_block_dev_t *selected) {
     gpt_table_t table;
     uint8_t entry[128], candidate[128];
-    if (gpt_read_table(disk, &table)) return -EINVAL;
+    int rc = gpt_read_table(disk, &table);
+    if (rc) return rc;
     unsigned found = 0, candidate_ordinal = 0;
     /* Scan the complete bounded table, not just the media parser's 16 slots. */
     for (unsigned ordinal = 0; ordinal < table.entry_count; ordinal++) {
@@ -762,6 +764,7 @@ int mount_ramfs_distro(void) {
     static partition_block_dev_t distro;
     partition_block_dev_t candidate;
     int selected_index = -1;
+    int probe_error = -ENODEV;
     for (unsigned index = 0; index < CLASS_BLOCK_HANDLE_BUDGET; index++) {
         block_dev_t *disk = mount_setup_block_device((int)index);
         if (!disk) continue;
@@ -770,7 +773,14 @@ int mount_ramfs_distro(void) {
             printf("[DISTRO] ambiguous A20OS GPT partitions; RAM shell continues\n");
             return rc;
         }
-        if (rc) continue;
+        if (rc) {
+            if (rc != -ENODEV && rc != -ENODATA) {
+                if (probe_error == -ENODEV || rc == -EIO)
+                    probe_error = rc;
+                kdebug("[DISTRO] disk %u GPT probe failed (%d)\n", index, rc);
+            }
+            continue;
+        }
         if (selected_index >= 0) {
             printf("[DISTRO] multiple A20OS distro disks; RAM shell continues\n");
             return -EEXIST;
@@ -779,13 +789,11 @@ int mount_ramfs_distro(void) {
         distro.block.priv = &distro;
         selected_index = (int)index;
     }
-    if (selected_index < 0) {
-        printf("[DISTRO] no unique A20OS distro GPT partition; RAM shell continues\n");
-        return -ENODEV;
-    }
+    if (selected_index < 0)
+        return probe_error;
     int rc = try_mount(&distro.block, "/extra", "ext4");
     if (rc) {
-        printf("[DISTRO] ext4 mount failed (%d); RAM shell continues\n", rc);
+        kwarn("[DISTRO] disk %d ext4 mount failed (%d)\n", selected_index, rc);
         return rc;
     }
     g_distro_disk_index = selected_index;

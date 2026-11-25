@@ -822,6 +822,8 @@ $(OBJ_DIR)/cmds/%.o: cmds/%.c Makefile | build_dir musl_prepare
 $(OBJ_DIR)/cmds/stress/fbdev_map_test.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/stress/fbdev_map_test.o: ../kernel/include/uapi/a20/framebuffer.h
 
+$(OBJ_DIR)/cmds/stress/gui-test.o: CFLAGS += -I../kernel/include -I../kernel/drivers/char
+
 $(OBJ_DIR)/cmds/core/videoplay.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/core/videoplay.o: ../kernel/include/uapi/a20/framebuffer.h
 

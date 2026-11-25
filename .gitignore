@@ -60,6 +60,7 @@ tools/virgl/
 
 # Compiler dependency output accidentally emitted in the repository root or subtrees
 *.d
+!/user/rootfs_busybox/etc/init.d/
 .debug-journal.md
 httpd.log
 # Locally built shared libraries and Python bytecode/cache

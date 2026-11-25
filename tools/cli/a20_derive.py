@@ -53,10 +53,21 @@ def derive_make_vars(inst: Instance) -> list[str]:
         v.append(f"RAMFS_FASTFETCH={_b(k.ramfs_fastfetch)}")
     if k.wifi_rtw89 is not None:
         v.append(f"WIFI_RTW89={_b(k.wifi_rtw89)}")
+    if k.wifi_wcn7850 is not None:
+        v.append(f"WIFI_WCN7850={_b(k.wifi_wcn7850)}")
     if k.ramfs_media is not None:
         v.append(f"RAMFS_MEDIA={_b(k.ramfs_media)}")
     if k.ramfs_distro is not None:
         v.append(f"RAMFS_DISTRO={_b(k.ramfs_distro)}")
+    if inst.board == "surface-laptop-7" and inst.package.kind == "uefi-image":
+        if inst.package.variant in ("gui", "drivers", "world"):
+            v.append("SURFACE_GUI=1")
+        if inst.package.variant in ("drivers", "world"):
+            v.append("SURFACE_DRIVERS=1")
+        if inst.package.variant == "world":
+            v.append("SURFACE_TOUCHPAD=1")
+    if k.wifi_wcn7850 and "SURFACE_DRIVERS=1" not in v:
+        v.append("SURFACE_DRIVERS=1")
     for name in ("profile", "rx_slots", "tx_slots", "buffer_size", "ring_size"):
         value = getattr(k, "virtio_console_" + name)
         if value is not None:

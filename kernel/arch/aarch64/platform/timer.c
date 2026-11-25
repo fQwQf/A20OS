@@ -3,6 +3,7 @@
 #include "core/defs.h"
 #include "core/cpu.h"
 #include "core/timer.h"
+#include "arch_timer_regs.h"
 
 /*
  * Timer IRQ entry samples live outside the CONFIG_COOPERATIVE_BOOT split:
@@ -120,9 +121,9 @@ void timer_set_interval(uint64_t ticks) {
     __asm__ __volatile__("msr cntp_cval_el0, %0\n\tisb" :: "r"(deadline) : "memory");
     timer_enable();
 #else
-    __asm__ __volatile__("msr cntp_tval_el0, %0\n\t"
+    __asm__ __volatile__("msr " A64_TIMER_TVAL ", %0\n\t"
                          "mov x1, #1\n\t"
-                         "msr cntp_ctl_el0, x1" ::"r"(ticks)
+                         "msr " A64_TIMER_CTL ", x1" ::"r"(ticks)
                          : "x1", "memory");
 #endif
 }
@@ -139,7 +140,7 @@ uint64_t timer_get_ticks(void) {
             return val;
     }
 #else
-    __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(val));
+    __asm__ __volatile__("isb\n\tmrs %0, " A64_TIMER_COUNTER : "=r"(val));
 #endif
     return val;
 }
@@ -150,12 +151,12 @@ void timer_irq_tick(void) {
 
 void timer_enable(void) {
     uint64_t ctl = 1;
-    __asm__ __volatile__("msr cntp_ctl_el0, %0" ::"r"(ctl) : "memory");
+    __asm__ __volatile__("msr " A64_TIMER_CTL ", %0" ::"r"(ctl) : "memory");
 }
 
 void timer_disable(void) {
     uint64_t ctl = 0;
-    __asm__ __volatile__("msr cntp_ctl_el0, %0" ::"r"(ctl) : "memory");
+    __asm__ __volatile__("msr " A64_TIMER_CTL ", %0" ::"r"(ctl) : "memory");
 }
 
 #endif /* CONFIG_COOPERATIVE_BOOT */

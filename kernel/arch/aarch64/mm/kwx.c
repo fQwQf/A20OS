@@ -14,8 +14,9 @@
  *     .text RO+EL1X, .rodata RO+NX, .data/.bss RW+NX.
  *   - boot_l1[0] (device MMIO) is already PXN|UXN; nothing to do there.
  *
- * Once the split is done, SCTLR_EL1.WXN is set back from C; the entry.S
- * secondary-core path was changed to set the bit (qemu-virt non-NOMMU builds).
+ * Once the split is done, both boot paths normally set SCTLR_EL1.WXN.
+ * A board using the Linux user W^X policy relies on explicit PXN/UXN for the
+ * kernel because hardware WXN would also forbid writes and execution at EL0.
  *
  * drvmod modules execute through the direct map: arch_kwx_module_protect()
  * splits the module pages into 4 KiB, text=RX, data=RW+NX, restored on unload.
@@ -28,6 +29,7 @@
 #include "core/panic.h"
 #include "core/string.h"
 #include "core/smp.h"
+#include "boot_config.h"
 #include "mm/mm.h"
 #include "mm/frame.h"
 
@@ -164,6 +166,32 @@ void arch_kernel_wx_finalize(void)
         l2[i] = arch_pte_block(dram_base + (paddr_t)i * PMD_SIZE,
                                A64_KFLAGS_DATA);
 
+#if defined(A64_UEFI_SURFACE) && defined(CONFIG_SURFACE_DRIVERS)
+    /* Qualcomm cmd-db uses a noncacheable view of reserved firmware RAM.
+     * Install one read-only alias as the boot RAM block is split. */
+    const paddr_t db = SURFACE_AOP_CMD_DB_BASE;
+    const paddr_t db_block = ROUND_DOWN(SURFACE_AOP_CMD_DB_BASE, PMD_SIZE);
+    const paddr_t db_end = db + SURFACE_AOP_CMD_DB_SIZE;
+    _Static_assert(SURFACE_AOP_CMD_DB_BASE % PAGE_SIZE == 0 &&
+                   SURFACE_AOP_CMD_DB_SIZE % PAGE_SIZE == 0 &&
+                   (SURFACE_AOP_CMD_DB_BASE % PMD_SIZE) +
+                       SURFACE_AOP_CMD_DB_SIZE <= PMD_SIZE &&
+                   SURFACE_AOP_CMD_DB_BASE / PMD_SIZE <
+                       SURFACE_KERNEL_BASE / PMD_SIZE,
+                   "Surface command DB must occupy pages of one block below the kernel");
+    uint64_t *db_l3 = frame_alloc();
+    if (!db_l3)
+        panic("kwx: cannot allocate Surface command DB L3 table");
+    for (unsigned i = 0; i < ARCH_PT_ENTRIES; i++) {
+        paddr_t pa = db_block + (paddr_t)i * PAGE_SIZE;
+        pte_t flags = pa >= db && pa < db_end
+                          ? PTE_R | PTE_MAT2 | PTE_LEAF
+                          : A64_KFLAGS_DATA;
+        db_l3[i] = arch_pte_leaf(pa, flags);
+    }
+    l2[arch_pt_vpn(db, 1)] = arch_pte_from_pa(va_to_pa(db_l3)) | PTE_DIR;
+#endif
+
     for (vaddr_t blk = ROUND_DOWN(img_start, PMD_SIZE); blk < img_end;
          blk += PMD_SIZE) {
         if (arch_pt_vpn(blk, 2) != dram_idx)
@@ -192,10 +220,14 @@ void arch_kernel_wx_finalize(void)
 
     arch_tlb_flush();
 
-    /* 3. no EL1-writable and executable page is left; set WXN back. */
+    /* SCTLR.WXN applies to both EL1 and EL0. Match the secondary boot path. */
     uint64_t sctlr;
     __asm__ __volatile__("mrs %0, sctlr_el1" : "=r"(sctlr));
+#ifdef AARCH64_BOOT_USER_WX_POLICY
+    sctlr &= ~(1UL << 19);
+#else
     sctlr |= 1UL << 19; /* WXN */
+#endif
     __asm__ __volatile__("msr sctlr_el1, %0" :: "r"(sctlr) : "memory");
     __asm__ __volatile__("isb" ::: "memory");
 
@@ -211,9 +243,10 @@ void arch_kernel_wx_finalize(void)
          (li.flags & PTE_W) && !(li.flags & PTE_X);
     if (!ok)
         panic("kwx: aarch64 kernel image permission self-check failed");
-    printf("[KXAN] aarch64: text=ROX rodata=RO data=RW+NX dmap=NX WXN=1 "
+    printf("[KXAN] aarch64: text=ROX rodata=RO data=RW+NX dmap=NX WXN=%u "
            "(image 0x%lx..0x%lx)\n",
-           (unsigned long)img_start, (unsigned long)img_end);
+           (unsigned)((sctlr >> 19) & 1UL), (unsigned long)img_start,
+           (unsigned long)img_end);
 }
 
 #endif /* !CONFIG_NOMMU && !CONFIG_BOARD_VIRTUALBOX_AARCH64 */

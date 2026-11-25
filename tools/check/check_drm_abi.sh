@@ -25,8 +25,9 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 A20OS_HEADER="${REPO_ROOT}/kernel/include/drivers/gpu/drm.h"
+KMS_HEADER="${REPO_ROOT}/kernel/include/uapi/a20/drm_kms.h"
 
 UAPI_DIR=""
 for cand in /usr/src/linux-headers-*/include/uapi/drm; do
@@ -45,7 +46,7 @@ if ! command -v "${CC:-cc}" >/dev/null 2>&1; then
 fi
 
 mapfile -t MACROS < <(
-    grep -oE '^#define[[:space:]]+DRM_IOCTL_[A-Z0-9_]+' "$A20OS_HEADER" \
+    grep -hoE '^#define[[:space:]]+DRM_IOCTL_[A-Z0-9_]+' "$A20OS_HEADER" "$KMS_HEADER" \
         | awk '{print $2}' | sort -u
 )
 if ((${#MACROS[@]} == 0)); then
@@ -92,7 +93,7 @@ declare -A WANT
 while read -r name value; do
     [[ -n "$name" ]] || continue
     WANT["$name"]="${value#0x}"
-done < <(grep -oE '^#define[[:space:]]+DRM_IOCTL_[A-Z0-9_]+[[:space:]]+0x[0-9a-fA-F]+' "$A20OS_HEADER" \
+done < <(grep -hoE '^#define[[:space:]]+DRM_IOCTL_[A-Z0-9_]+[[:space:]]+0x[0-9a-fA-F]+' "$A20OS_HEADER" "$KMS_HEADER" \
          | awk '{print $2, $3}')
 
 bad=0
@@ -187,8 +188,9 @@ check_size() {
     echo 'typedef uint8_t __u8; typedef uint16_t __u16;'
     echo 'typedef uint32_t __u32; typedef uint64_t __u64;'
     echo 'typedef int32_t __s32; typedef int64_t __s64;'
+    cat "$KMS_HEADER"
     awk '
-        /^struct (drm_gem_(close|flink|open)|drm_mode_(fb_cmd|fb_cmd2|crtc|modeinfo)) *\{/ { buf=$0; inb=1; next }
+        /^struct (drm_gem_(close|flink|open)|drm_mode_fb_cmd2) *\{/ { buf=$0; inb=1; next }
         inb { buf = buf "\n" $0
               if ($0 ~ /^\};/) { print buf; inb=0; buf="" } }
     ' "$REPO_ROOT/kernel/drivers/gpu/drm.c"

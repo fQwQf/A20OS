@@ -1,0 +1,28 @@
+name = "surface-laptop-7-gui"
+description = "Surface Laptop 7 13.8-inch GOP DRM/KMS and touchscreen bring-up"
+arch = "aarch64"
+board = "surface-laptop-7"
+abi = "linux"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+smp = 1
+
+[package]
+kind = "uefi-image"
+variant = "gui"
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+loader = true
+boot_report = true
+report = "error"

@@ -14,6 +14,7 @@ def main():
     p.add_argument('--kernel-bin', type=Path, required=True)
     p.add_argument('--kernel-elf', type=Path, required=True)
     p.add_argument('--load-address', required=True)
+    p.add_argument('--board-header', type=Path)
     p.add_argument('--log', default='1')
     p.add_argument('--out', type=Path, required=True)
     a = p.parse_args()
@@ -26,11 +27,16 @@ def main():
     blob = stage / 'kernel.S'
     blob.write_text('.section .kernel,"dr"\n.balign 16\n.global _binary_kernel_bin_start\n_binary_kernel_bin_start:\n.incbin "'+str(a.kernel_bin.resolve())+'"\n.global _binary_kernel_bin_end\n_binary_kernel_bin_end:\n')
     flags = ['--target='+a.arch+'-pc-windows-msvc', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fshort-wchar', '-mno-stack-arg-probe', '-Ikernel/include', '-DKERNEL_MEMORY_BYTES='+memory, '-DA20_LOADER_LOG='+a.log, '-DKERNEL_LOAD_ADDRESS='+a.load_address]
+    if a.board_header:
+        flags += ['-include', str(a.board_header.resolve())]
     if a.arch == 'x86_64':
         flags += ['-mno-red-zone', '-DX86_KERNEL_LOAD_ADDRESS='+a.load_address]
-    for source, target in [(ROOT/f'kernel/arch/{a.arch}/boot/uefi/{a.arch}_loader.c', stage/'loader.obj'), (blob, stage/'kernel.obj')]:
+    objects = [(ROOT/f'kernel/arch/{a.arch}/boot/uefi/{a.arch}_loader.c', stage/'loader.obj'), (blob, stage/'kernel.obj')]
+    if a.board_header:
+        objects.append((ROOT/'kernel/boot/framebuffer.c', stage/'framebuffer.obj'))
+    for source, target in objects:
         subprocess.run([clang, *flags, '-c', str(source), '-o', str(target)], cwd=ROOT, check=True)
-    subprocess.run([prefix+'lld-link'+suffix, '/subsystem:efi_application', '/entry:efi_main', '/nodefaultlib', '/machine:'+('x64' if a.arch == 'x86_64' else 'arm64'), '/out:'+str(a.out), str(stage/'loader.obj'), str(stage/'kernel.obj')], check=True)
+    subprocess.run([prefix+'lld-link'+suffix, '/subsystem:efi_application', '/entry:efi_main', '/nodefaultlib', '/machine:'+('x64' if a.arch == 'x86_64' else 'arm64'), '/out:'+str(a.out), *(str(obj) for _, obj in objects)], check=True)
 
 if __name__ == '__main__':
     main()

@@ -5,6 +5,7 @@
 #include "drivers/core/driver_core.h"
 #include "mm/frame.h"
 #include "platform.h"
+#include "boot_config.h"
 
 /* Boards with stricter identity/topology checks may provide their own ranges.
  * All other DT handoffs still preserve the DTB and firmware reservations. */
@@ -19,9 +20,9 @@ static void firmware_memory_init(void) {
     uint64_t end = current_board ? current_board->ram_end : PHYS_MEMORY_END;
     firmware_ranges[0] = (fw_dt_range_t){base, end - base};
     firmware_range_count = 1;
-#ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
+#ifdef AARCH64_BOOT_UEFI
     if (!b || b->protocol != BOOT_PROTOCOL_UEFI)
-        panic("ARM: VBox requires the versioned UEFI memory map");
+        panic("ARM: platform requires the versioned UEFI memory map");
     extern size_t aarch64_uefi_ram_range_count(void);
     extern int aarch64_uefi_ram_range(size_t, uint64_t *, uint64_t *);
     firmware_range_count = aarch64_uefi_ram_range_count();

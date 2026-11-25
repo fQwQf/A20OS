@@ -8,7 +8,7 @@
  * protocol parsing lives in the usb-hid class driver.
  *
  * Completion delivery is per controller: probe registers the controller's own
- * INTx line and the handler drains the event ring, so the interrupt path is
+ * interrupt line and the handler drains the event ring, so the interrupt path is
  * armed before the rings are and the fallback is explicit.  a20.xhci.poll=1
  * forces the polling fallback for a board whose line the platform does not
  * route.  xhci->lock is real: it serializes the command/endpoint/event ring
@@ -17,6 +17,7 @@
  * lock-order.md).
  */
 #include "drivers/usb/usb.h"
+#include "drivers/usb/xhci_platform.h"
 
 #include "core/bootargs.h"
 #include "core/defs.h"
@@ -28,6 +29,7 @@
 #include "drivers/bus/pci_bus.h"
 #include "drivers/bus/pci_msi.h"
 #include "drivers/bus/pci_msix.h"
+#include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_register.h"
@@ -43,6 +45,9 @@
 #define XHCI_RING_TRBS                256U
 #define XHCI_EVENT_TRBS               256U
 #define XHCI_WAIT_LOOPS               10000000U
+/* USB hub reset can temporarily drop the connection during link recovery. */
+#define XHCI_PORT_RESET_TIMEOUT_MS    800U
+#define XHCI_PORT_RESET_POLL_MS       10U
 #define XHCI_MAX_EPS                  32U
 #define XHCI_BULK_MAX_LENGTH          65536U
 #define XHCI_MAX_ROUTE_DEPTH          5U
@@ -174,6 +179,7 @@ typedef struct xhci_ring {
 typedef struct xhci_ep {
     struct xhci_ep *next;
     void *alloc_ptr;            /* raw kmalloc base (for freeing) */
+    uint8_t *interrupt_stage;   /* owned DMA storage on an isolated platform */
     xhci_ring_t ring;
     uint8_t slot;
     uint8_t dci;
@@ -194,6 +200,9 @@ typedef struct xhci_slot_path {
 
 typedef struct xhci_controller {
     void *alloc_ptr;            /* raw kmalloc base (for freeing) */
+    struct xhci_platform_memory *arena;
+    struct xhci_platform_dma *platform_dma;
+    uint32_t arena_endpoints;
     usb_hcd_t hcd;
     uintptr_t cap;
     size_t mmio_size;
@@ -212,6 +221,9 @@ typedef struct xhci_controller {
     uint8_t running;
     uint8_t hardware_owned;     /* Firmware handoff succeeded. */
     uint8_t halted;             /* Verified terminal stop; never restart. */
+    bool pci_attached;
+    bool split_registers;
+    bool erst_base_hi_lo;
     uint64_t command_ring_pa;
     uint64_t crcr_start;
     uint32_t hcs2_value;
@@ -266,6 +278,20 @@ typedef struct xhci_controller {
     xhci_slot_path_t slot_path[XHCI_MAX_SLOTS + 1U];
 } xhci_controller_t;
 
+struct xhci_platform_endpoint {
+    xhci_ep_t ep;
+    uint8_t interrupt[PAGE_SIZE] ALIGNED(PAGE_SIZE);
+};
+
+struct xhci_platform_memory {
+    xhci_controller_t controller;
+    uint8_t bulk[XHCI_BULK_MAX_LENGTH] ALIGNED(PAGE_SIZE);
+    struct xhci_platform_endpoint endpoints[XHCI_MAX_EPS];
+};
+
+_Static_assert(sizeof(struct xhci_platform_memory) <= XHCI_PLATFORM_DMA_BYTES,
+               "xHCI platform DMA storage exceeds the isolated arena");
+_Static_assert(XHCI_MAX_EPS == 32U, "xHCI arena bitmap holds 32 endpoints");
 _Static_assert(sizeof(xhci_trb_t) == 16, "xHCI TRB must be 16 bytes");
 _Static_assert(sizeof(usb_setup_packet_t) == 8, "USB setup packet must be 8 bytes");
 
@@ -275,8 +301,10 @@ _Static_assert(sizeof(usb_setup_packet_t) == 8, "USB setup packet must be 8 byte
  * window xhci_probe() declared, and report -EOPNOTSUPP when it cannot -- a
  * controller walking rings it cannot decode is a hang, not a slow device.
  * 0 / -ENOMEM keep their previous meaning for a plain allocation failure. */
-static int xhci_alloc_controller(device_t *dev, xhci_controller_t **out);
-static int xhci_alloc_ep(device_t *dev, xhci_ep_t **out);
+static int xhci_alloc_controller(device_t *dev, struct xhci_platform_dma *dma,
+                                 xhci_controller_t **out);
+static int xhci_alloc_ep(xhci_controller_t *xhci, xhci_ep_t **out);
+static void xhci_free_ep(xhci_controller_t *xhci, xhci_ep_t *ep);
 
 static inline uint32_t xhci_read32(uintptr_t base, uint32_t offset) {
     return readl((const volatile void *)(base + offset));
@@ -284,28 +312,34 @@ static inline uint32_t xhci_read32(uintptr_t base, uint32_t offset) {
 static inline void xhci_write32(uintptr_t base, uint32_t offset, uint32_t value) {
     writel(value, (volatile void *)(base + offset));
 }
-/* CRCR/DCBAAP/ERSTBA/ERDP are 64-bit registers.  On a 64-bit build they must
- * be accessed with one 64-bit MMIO operation: splitting CRCR into two 32-bit
- * writes can leave the command ring pointer at zero on controllers that do not
- * merge the halves, which is an immediate HCE before the first command. */
-static inline uint64_t xhci_read64(uintptr_t base, uint32_t offset) {
+/* Preserve native accesses on PCI. Platform wrappers can declare a 32-bit
+ * register aperture, in which case xHCI uses low then high dwords. */
+static inline uint64_t xhci_read64(const xhci_controller_t *xhci, uintptr_t base,
+                                   uint32_t offset) {
 #if defined(__x86_64__) || defined(__aarch64__) || \
     (defined(__riscv) && __riscv_xlen == 64)
-    return *(volatile uint64_t *)(base + offset);
+    if (!xhci->split_registers)
+        return readq((const volatile void *)(base + offset));
 #else
+    (void)xhci;
+#endif
     uint32_t low = xhci_read32(base, offset);
     uint32_t high = xhci_read32(base, offset + 4U);
     return low | ((uint64_t)high << 32);
-#endif
 }
-static inline void xhci_write64(uintptr_t base, uint32_t offset, uint64_t value) {
+static inline void xhci_write64(const xhci_controller_t *xhci, uintptr_t base,
+                                uint32_t offset, uint64_t value) {
 #if defined(__x86_64__) || defined(__aarch64__) || \
     (defined(__riscv) && __riscv_xlen == 64)
-    *(volatile uint64_t *)(base + offset) = value;
+    if (!xhci->split_registers) {
+        writeq(value, (volatile void *)(base + offset));
+        return;
+    }
 #else
+    (void)xhci;
+#endif
     xhci_write32(base, offset, (uint32_t)value);
     xhci_write32(base, offset + 4U, (uint32_t)(value >> 32));
-#endif
 }
 
 static int xhci_wait32(uintptr_t base, uint32_t offset, uint32_t mask,
@@ -381,12 +415,12 @@ static int xhci_next_event(xhci_controller_t *xhci, xhci_trb_t *result) {
         xhci->event_dequeue = 0;
         xhci->event_cycle ^= 1U;
     }
-    xhci_write64(xhci->runtime + XHCI_INTERRUPTER_OFFSET + XHCI_ERDP_OFFSET,
+    xhci_write64(xhci, xhci->runtime + XHCI_INTERRUPTER_OFFSET + XHCI_ERDP_OFFSET,
                  0, va_to_pa(&xhci->event_ring[xhci->event_dequeue]) |
                  XHCI_ERDP_EHB);
     /* Flush the posted ERDP/EHB update before the producer is allowed to
      * consider the segment free. */
-    (void)xhci_read64(xhci->runtime + XHCI_INTERRUPTER_OFFSET,
+    (void)xhci_read64(xhci, xhci->runtime + XHCI_INTERRUPTER_OFFSET,
                       XHCI_ERDP_OFFSET);
     return 1;
 }
@@ -443,9 +477,14 @@ static unsigned xhci_collect_interrupt(xhci_controller_t *xhci,
     if (!urb->complete)
         return 0;
     uint8_t cc = (uint8_t)(event->status >> 24);
-    arch_dma_sync_for_cpu(urb->buf, urb->len);
     urb->status = (cc == XHCI_CC_SUCCESS || cc == XHCI_CC_SHORT_PACKET)
                       ? 0 : (cc ? -cc : -EIO);
+    if (!ep->interrupt_stage) {
+        arch_dma_sync_for_cpu(urb->buf, urb->len);
+    } else if (!urb->status && (ep->addr & USB_DIR_IN) && urb->len) {
+        arch_dma_sync_for_cpu(ep->interrupt_stage, urb->len);
+        memcpy(urb->buf, ep->interrupt_stage, urb->len);
+    }
     ready[0] = urb;
     return 1;
 }
@@ -606,7 +645,7 @@ static int xhci_quiesce_failed(xhci_controller_t *xhci)
     (void)xhci_read32(xhci->op, XHCI_USBCMD);
     /* A software fatal flag alone does not stop DMA into a caller's buffer
      * after the failed transfer returns and that buffer is freed. */
-    if (xhci->hcd.hcd_dev) {
+    if (xhci->pci_attached) {
         uint16_t command = pci_cfg_read16(xhci->hcd.hcd_dev, 4);
         pci_cfg_write16(xhci->hcd.hcd_dev, 4, command & ~4U);
         (void)pci_cfg_read16(xhci->hcd.hcd_dev, 4);
@@ -649,13 +688,14 @@ static int xhci_prepare_remove(void *context) {
     if (!ret) ret = xhci_wait32(xhci->op, XHCI_USBSTS, XHCI_STS_HALTED, XHCI_STS_HALTED);
     if (!ret) ret = xhci_wait32(xhci->op, XHCI_USBSTS, XHCI_STS_CNR, 0);
     if (ret) return ret;
-    /* No device lock around PCI/discovery helpers. Both hardware observations
-     * are required; an inaccessible function is not a successful stop. */
-    uint16_t pci = pci_cfg_read16(dev, 4);
-    if (pci == 0xffffU) return -EIO;
-    pci_cfg_write16(dev, 4, pci & ~4U);
-    pci = pci_cfg_read16(dev, 4);
-    if (pci == 0xffffU || (pci & 4U)) return -EIO;
+    if (xhci->pci_attached) {
+        /* No device lock around PCI config operations. */
+        uint16_t pci = pci_cfg_read16(dev, 4);
+        if (pci == 0xffffU) return -EIO;
+        pci_cfg_write16(dev, 4, pci & ~4U);
+        pci = pci_cfg_read16(dev, 4);
+        if (pci == 0xffffU || (pci & 4U)) return -EIO;
+    }
     flags = spin_lock_irqsave(&xhci->lock);
     xhci->halted = 1;
     spin_unlock_irqrestore(&xhci->lock, flags);
@@ -739,10 +779,10 @@ static int xhci_wait_event(xhci_controller_t *xhci, uint8_t wanted_type,
              "hcs2=0x%x sp=%u\n",
              xhci_read32(xhci->op, XHCI_USBCMD),
              xhci_read32(xhci->op, XHCI_USBSTS),
-             (unsigned long long)xhci_read64(xhci->op, XHCI_CRCR),
+             (unsigned long long)xhci_read64(xhci, xhci->op, XHCI_CRCR),
              (unsigned long long)xhci->crcr_start,
              (unsigned long long)xhci->command_ring_pa,
-             (unsigned long long)xhci_read64(xhci->op, XHCI_DCBAAP),
+             (unsigned long long)xhci_read64(xhci, xhci->op, XHCI_DCBAAP),
              xhci_read32(xhci->op, XHCI_CONFIG), xhci->hcs2_value,
              xhci->sp_count);
         if (xhci->sp_count)
@@ -755,10 +795,10 @@ static int xhci_wait_event(xhci_controller_t *xhci, uint8_t wanted_type,
              xhci_read_intr0(xhci),
              xhci_read32(xhci->runtime + XHCI_INTERRUPTER_OFFSET,
                          XHCI_ERSTSZ_OFFSET),
-             (unsigned long long)xhci_read64(
+             (unsigned long long)xhci_read64(xhci,
                  xhci->runtime + XHCI_INTERRUPTER_OFFSET,
                  XHCI_ERSTBA_OFFSET),
-             (unsigned long long)xhci_read64(
+             (unsigned long long)xhci_read64(xhci,
                  xhci->runtime + XHCI_INTERRUPTER_OFFSET,
                  XHCI_ERDP_OFFSET),
              xhci->event_cycle);
@@ -1065,34 +1105,33 @@ static int xhci_op_reset_port(usb_hcd_t *hcd, unsigned port, uint8_t *speed) {
     }
     if (!(value & XHCI_PORT_CCS))
         return -ENODEV;
-    uint32_t write = value & (XHCI_PORT_PRESERVE | XHCI_PORT_CHANGE_BITS);
-    if (XHCI_PORT_SPEED(value) >= 4)
-        write |= XHCI_PORT_WARM_RESET;
-    else
-        write |= XHCI_PORT_RESET;
-    xhci_write32(xhci->op, offset, write);
-    for (uint32_t i = 0; i < XHCI_WAIT_LOOPS; i++) {
+    const uint32_t reset = XHCI_PORT_RESET | XHCI_PORT_WARM_RESET;
+    const uint32_t ready = XHCI_PORT_CCS | XHCI_PORT_PED;
+    if (!(value & reset)) {
+        uint32_t write = value & (XHCI_PORT_PRESERVE | XHCI_PORT_CHANGE_BITS);
+        write |= XHCI_PORT_SPEED(value) >= 4 ? XHCI_PORT_WARM_RESET : XHCI_PORT_RESET;
+        xhci_write32(xhci->op, offset, write);
+    }
+    for (unsigned elapsed = 0; elapsed < XHCI_PORT_RESET_TIMEOUT_MS;
+         elapsed += XHCI_PORT_RESET_POLL_MS) {
+        mdelay(XHCI_PORT_RESET_POLL_MS);
         value = xhci_read32(xhci->op, offset);
-        if (!(value & XHCI_PORT_CCS))
-            return -ENODEV;
-        if (!(value & (XHCI_PORT_RESET | XHCI_PORT_WARM_RESET)) &&
-            (value & XHCI_PORT_PED)) {
+        if (!(value & reset) && (value & ready) == ready && XHCI_PORT_SPEED(value)) {
             /* PED is RW1CS. A write of one disables the port, so write
              * only the persistent state and the observed change flags. */
             xhci_write32(xhci->op, offset,
                          value & (XHCI_PORT_PRESERVE | XHCI_PORT_CHANGE_BITS));
             value = xhci_read32(xhci->op, offset);
-            if ((value & (XHCI_PORT_CCS | XHCI_PORT_PED)) !=
-                (XHCI_PORT_CCS | XHCI_PORT_PED))
-                return -ENODEV;
+            if ((value & reset) || (value & ready) != ready || !XHCI_PORT_SPEED(value))
+                continue;
             *speed = (uint8_t)XHCI_PORT_SPEED(value);
             kinfo("[XHCI] port %u reset: speed=%u portsc=0x%x\n",
                   port, *speed, value);
             return 0;
         }
-        arch_cpu_relax();
     }
-    return -ETIMEDOUT;
+    kwarn("[XHCI] port %u did not recover after reset: PORTSC=0x%x\n", port, value);
+    return (value & XHCI_PORT_CCS) ? -ETIMEDOUT : -ENODEV;
 }
 
 static int xhci_op_alloc_slot(usb_hcd_t *hcd, unsigned port, uint8_t speed,
@@ -1268,7 +1307,7 @@ static int xhci_op_configure_endpoint(usb_hcd_t *hcd, usb_device_t *dev,
         return -EINVAL;
 
     xhci_ep_t *ep = NULL;
-    int alloc = xhci_alloc_ep(hcd->hcd_dev, &ep);
+    int alloc = xhci_alloc_ep(xhci, &ep);
     if (alloc)
         return alloc;
     xhci_ring_init(&ep->ring);
@@ -1280,14 +1319,14 @@ static int xhci_op_configure_endpoint(usb_hcd_t *hcd, usb_device_t *dev,
      * as one serialised transfer. */
     int result = xhci_xfer_acquire(xhci, XHCI_XFER_HOLD_BUDGET_MS);
     if (result) {
-        kfree(ep->alloc_ptr);
+        xhci_free_ep(xhci, ep);
         return result;
     }
     uint64_t flags = spin_lock_irqsave(&xhci->lock);
     if (!xhci->dcbaa[dev->slot] || xhci_find_ep(xhci, dev->slot, dci)) {
         spin_unlock_irqrestore(&xhci->lock, flags);
         xhci_xfer_release(xhci);
-        kfree(ep->alloc_ptr);
+        xhci_free_ep(xhci, ep);
         return -EBUSY;
     }
     /* Publish cleanup ownership BEFORE the controller can read this ring.
@@ -1405,7 +1444,7 @@ static int xhci_op_release_endpoint(usb_hcd_t *hcd, usb_device_t *dev, uint8_t a
     xhci->ep_count--;
     ep->pending = NULL;
     spin_unlock_irqrestore(&xhci->lock, flags);
-    kfree(ep->alloc_ptr);
+    xhci_free_ep(xhci, ep);
 out:
     if (!software) xhci_xfer_release(xhci);
     return ret > 0 ? -EIO : ret;
@@ -1415,7 +1454,7 @@ static int xhci_op_submit_interrupt(usb_hcd_t *hcd, usb_urb_t *urb) {
     xhci_controller_t *xhci = hcd->priv;
     if (xhci->fatal)
         return -ENODEV;
-    if (!urb || !urb->ep || !urb->dev || !urb->dev->slot ||
+    if (!urb || !urb->ep || !urb->dev || !urb->dev->slot || (urb->len && !urb->buf) ||
         urb->dev->slot > xhci->max_slots)
         return -EINVAL;
     uint64_t flags = spin_lock_irqsave(&xhci->lock);
@@ -1436,11 +1475,24 @@ static int xhci_op_submit_interrupt(usb_hcd_t *hcd, usb_urb_t *urb) {
         spin_unlock_irqrestore(&xhci->lock, flags);
         return ret;
     }
-    memset(urb->buf, 0, urb->len);
-    arch_dma_sync_for_device(urb->buf, urb->len);
+    void *buffer = urb->buf;
+    if (ep->interrupt_stage) {
+        if (urb->len > PAGE_SIZE) {
+            spin_unlock_irqrestore(&xhci->lock, flags);
+            return -EMSGSIZE;
+        }
+        buffer = ep->interrupt_stage;
+    }
+    if (urb->len) {
+        if ((addr & USB_DIR_IN) || !ep->interrupt_stage)
+            memset(buffer, 0, urb->len);
+        else if (buffer != urb->buf)
+            memcpy(buffer, urb->buf, urb->len);
+        arch_dma_sync_for_device(buffer, urb->len);
+    }
     /* A Normal TRB gets its direction from the endpoint context. Bit 16 is
      * reserved here; DIR belongs to a control Data Stage TRB only. */
-    xhci_ring_enqueue(&ep->ring, va_to_pa(urb->buf), (uint32_t)urb->len,
+    xhci_ring_enqueue(&ep->ring, urb->len ? va_to_pa(buffer) : 0, (uint32_t)urb->len,
                       XHCI_TRB_TYPE(XHCI_TRB_NORMAL) | XHCI_TRB_ISP |
                       XHCI_TRB_IOC, 0);
     ep->pending = urb;
@@ -1481,9 +1533,9 @@ static int xhci_op_submit_bulk(usb_hcd_t *hcd, usb_urb_t *urb) {
         result = ep ? -EBUSY : -ENODEV;
         goto unlock;
     }
-    void *stage = driver_dma_buffer_data(xhci->bulk_buffer);
-    uint64_t address = driver_dma_buffer_address(xhci->bulk_buffer);
-    if (!stage || driver_dma_buffer_size(xhci->bulk_buffer) < urb->len) {
+    void *stage = xhci->arena ? xhci->arena->bulk : driver_dma_buffer_data(xhci->bulk_buffer);
+    uint64_t address = xhci->arena ? va_to_pa(stage) : driver_dma_buffer_address(xhci->bulk_buffer);
+    if (!stage) {
         result = -ENODEV;
         goto unlock;
     }
@@ -1643,7 +1695,7 @@ static int xhci_op_abort_slot(usb_hcd_t *hcd, uint8_t slot) {
     while (dead) {
         xhci_ep_t *e = dead;
         dead = e->next;
-        kfree(e->alloc_ptr);
+        xhci_free_ep(xhci, e);
     }
     return 0;
 }
@@ -1760,13 +1812,13 @@ static int xhci_program_crcr(xhci_controller_t *xhci, uint64_t ring_pa) {
              (unsigned long long)ring_pa);
         return -EINVAL;
     }
-    uint64_t current = xhci_read64(xhci->op, XHCI_CRCR);
+    uint64_t current = xhci_read64(xhci, xhci->op, XHCI_CRCR);
     uint64_t value = (current & 0x3fU) | (ring_pa & ~0x3fULL) | 1U;
     /* Write both dwords: QEMU and at least some hardware only latch the
      * command ring dequeue pointer on the complete 64-bit sequence. */
-    xhci_write64(xhci->op, XHCI_CRCR, value);
+    xhci_write64(xhci, xhci->op, XHCI_CRCR, value);
     xhci->command_ring_pa = ring_pa;
-    xhci->crcr_start = xhci_read64(xhci->op, XHCI_CRCR);
+    xhci->crcr_start = xhci_read64(xhci, xhci->op, XHCI_CRCR);
     if ((xhci->crcr_start & ~0x3fULL) == 0)
         kinfo("[XHCI] CRCR readback=0 after writing 0x%llx "
               "(readback quirk; the command ring still completed)\n", value);
@@ -1810,6 +1862,11 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     if (!(page_size & 1U)) {
         kerr("[XHCI] 4 KiB pages unsupported (PAGESIZE=0x%x)\n", page_size);
         return -ENOSYS;
+    }
+    if (xhci->platform_dma && xhci->platform_dma->activate) {
+        int rc = xhci->platform_dma->activate(xhci->platform_dma);
+        if (rc)
+            return rc;
     }
 
     memset(xhci->dcbaa, 0, sizeof(xhci->dcbaa));
@@ -1861,7 +1918,7 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     uint32_t config = xhci_read32(xhci->op, XHCI_CONFIG);
     xhci_write32(xhci->op, XHCI_CONFIG,
                  (config & ~0xffU) | xhci->max_slots);
-    xhci_write64(xhci->op, XHCI_DCBAAP, va_to_pa(xhci->dcbaa));
+    xhci_write64(xhci, xhci->op, XHCI_DCBAAP, va_to_pa(xhci->dcbaa));
     uint64_t cmd_pa = va_to_pa(xhci->command_ring);
     int crcr_rc = xhci_program_crcr(xhci, cmd_pa);
     if (crcr_rc)
@@ -1874,8 +1931,15 @@ static int xhci_op_start(usb_hcd_t *hcd) {
      * any interrupt can be taken. */
     xhci_write32(ir0, 0x00U, XHCI_INTR0_IP);
     xhci_write32(ir0, XHCI_ERSTSZ_OFFSET, 1U);
-    xhci_write64(ir0, XHCI_ERSTBA_OFFSET, va_to_pa(&xhci->erst));
-    xhci_write64(ir0, XHCI_ERDP_OFFSET, va_to_pa(xhci->event_ring));
+    uint64_t erst_base = va_to_pa(&xhci->erst);
+    /* Linux's DWC3 child requests high then low writes for ERSTBA. */
+    if (xhci->erst_base_hi_lo) {
+        xhci_write32(ir0, XHCI_ERSTBA_OFFSET + 4U, (uint32_t)(erst_base >> 32));
+        xhci_write32(ir0, XHCI_ERSTBA_OFFSET, (uint32_t)erst_base);
+    } else {
+        xhci_write64(xhci, ir0, XHCI_ERSTBA_OFFSET, erst_base);
+    }
+    xhci_write64(xhci, ir0, XHCI_ERDP_OFFSET, va_to_pa(xhci->event_ring));
     /* INTE rides along with the Run bit.  USBCMD is a plain write-what-you-mean
      * register, so writing Run alone cleared Interrupt Enable again and the
      * controller posted events without ever asserting INTx -- which is what
@@ -1951,8 +2015,22 @@ static int xhci_dma_ok(device_t *dev, const void *va, size_t size)
     return -EOPNOTSUPP;
 }
 
-static int xhci_alloc_controller(device_t *dev, xhci_controller_t **out)
+static int xhci_alloc_controller(device_t *dev, struct xhci_platform_dma *dma,
+                                 xhci_controller_t **out)
 {
+    if (dma) {
+        struct xhci_platform_memory *arena = dma->base;
+        if (!arena || ((uintptr_t)arena & (PAGE_SIZE - 1U)))
+            return -EINVAL;
+        int ret = xhci_dma_ok(dev, arena, XHCI_PLATFORM_DMA_BYTES);
+        if (ret)
+            return ret;
+        memset(arena, 0, sizeof(*arena));
+        arena->controller.arena = arena;
+        arena->controller.platform_dma = dma;
+        *out = &arena->controller;
+        return 0;
+    }
     size_t sz = sizeof(xhci_controller_t) + XHCI_CTRL_ALIGN - 1UL;
     void *raw = kmalloc(sz);
     if (!raw)
@@ -1971,8 +2049,24 @@ static int xhci_alloc_controller(device_t *dev, xhci_controller_t **out)
     return 0;
 }
 
-static int xhci_alloc_ep(device_t *dev, xhci_ep_t **out)
+static int xhci_alloc_ep(xhci_controller_t *xhci, xhci_ep_t **out)
 {
+    if (xhci->arena) {
+        uint64_t flags = spin_lock_irqsave(&xhci->lock);
+        uint32_t free_slots = ~xhci->arena_endpoints;
+        if (!free_slots) {
+            spin_unlock_irqrestore(&xhci->lock, flags);
+            return -ENOSPC;
+        }
+        unsigned index = __builtin_ctz(free_slots);
+        xhci->arena_endpoints |= 1U << index;
+        spin_unlock_irqrestore(&xhci->lock, flags);
+        struct xhci_platform_endpoint *entry = &xhci->arena->endpoints[index];
+        memset(&entry->ep, 0, sizeof(entry->ep));
+        entry->ep.interrupt_stage = entry->interrupt;
+        *out = &entry->ep;
+        return 0;
+    }
     size_t sz = sizeof(xhci_ep_t) + XHCI_CTRL_ALIGN - 1UL;
     void *raw = kcalloc(1, sz);
     if (!raw)
@@ -1981,7 +2075,7 @@ static int xhci_alloc_ep(device_t *dev, xhci_ep_t **out)
         (((uintptr_t)raw + (XHCI_CTRL_ALIGN - 1UL)) &
          ~(XHCI_CTRL_ALIGN - 1UL));
     ep->alloc_ptr = raw;
-    int ret = xhci_dma_ok(dev, ep, sizeof(*ep));
+    int ret = xhci_dma_ok(xhci->hcd.hcd_dev, ep, sizeof(*ep));
     if (ret) {
         kfree(raw);
         return ret;
@@ -1990,17 +2084,32 @@ static int xhci_alloc_ep(device_t *dev, xhci_ep_t **out)
     return 0;
 }
 
+static void xhci_free_ep(xhci_controller_t *xhci, xhci_ep_t *ep)
+{
+    if (!xhci->arena) {
+        kfree(ep->alloc_ptr);
+        return;
+    }
+    struct xhci_platform_endpoint *entry = (void *)ep;
+    unsigned index = entry - xhci->arena->endpoints;
+    uint64_t flags = spin_lock_irqsave(&xhci->lock);
+    xhci->arena_endpoints &= ~(1U << index);
+    spin_unlock_irqrestore(&xhci->lock, flags);
+}
+
 /* ------------------------------------------------------------------ */
 /* PCI driver                                                          */
 /* ------------------------------------------------------------------ */
 
 /* Narrow the PCI vendor/device match to the xHCI programming interface
  * (base 0x0C, sub 0x03, prog 0x30). */
+#ifndef XHCI_PLATFORM_MODULE
 static int xhci_pci_match(device_t *dev)
 {
     uint32_t cc = pci_class_code(dev);
     return (cc >> 8) == 0x0C03U && (cc & 0xFF) == 0x30U;
 }
+#endif
 
 /* a20.xhci.poll=1 forces the event-ring polling fallback on a board whose INTx
  * line the platform does not route.  It is a diagnostic override, not a
@@ -2079,92 +2188,97 @@ static int xhci_baytrail_route_ports(device_t *dev)
     return 0;
 }
 
-static int xhci_probe(device_t *dev)
+static int xhci_probe_start(device_t *dev, uintptr_t cap, size_t bytes, bool pci,
+                            bool split, bool erst_base_hi_lo, int irq,
+                            struct xhci_platform_dma *dma)
 {
-    int prepare = device_probe_use_remove(dev);
-    if (!prepare) prepare = device_add_remove_prepare(dev, xhci_prepare_remove, dev);
-    if (prepare) return prepare;
-    if (pci_enable_and_assign_bars(dev) != 0)
+    if (!cap || bytes < 0x1000U)
+        return -ENXIO;
+    uint32_t cap_header = xhci_read32(cap, 0);
+    unsigned cap_length = cap_header & 0xffU;
+    uint32_t hcs1 = xhci_read32(cap, 0x04U);
+    unsigned slots = hcs1 & 0xffU;
+    unsigned ports = hcs1 >> 24;
+    slots = slots > XHCI_MAX_SLOTS ? XHCI_MAX_SLOTS : slots;
+    ports = ports > XHCI_MAX_PORTS ? XHCI_MAX_PORTS : ports;
+    unsigned doorbell = xhci_read32(cap, 0x14U) & ~3U;
+    unsigned runtime = xhci_read32(cap, 0x18U) & ~0x1fU;
+    if (cap_length < 0x1c || (cap_length & 3U) || (cap_header >> 16) < 0x0090U ||
+        cap_header == 0xffffffffU || !slots || !ports ||
+        cap_length + XHCI_PORTSC_BASE + ports * XHCI_PORTSC_STRIDE > bytes ||
+        doorbell < cap_length || doorbell > bytes - (slots + 1) * 4U ||
+        runtime < cap_length || runtime > bytes - 0x40U) {
+        kwarn("[XHCI] invalid capability window: cap=0x%x hcs1=0x%x db=0x%x rt=0x%x\n",
+              cap_header, hcs1, doorbell, runtime);
         return -ENODEV;
-    resource_t *bar = pci_get_bar_resource(dev, 0);
-    if (!bar || bar->end < bar->start || bar->end - bar->start + 1U < 0x1000U)
-        return -ENODEV;
+    }
 
-    uintptr_t cap = (uintptr_t)pci_map_bar(dev, 0);
-    if (!cap)
-        return -EIO;
     uint32_t hcc1 = xhci_read32(cap, 0x10U);
     int mask = xhci_configure_dma_mask(dev, hcc1);
     if (mask < 0)
         return mask;
 
     xhci_controller_t *xhci = NULL;
-    int alloc = xhci_alloc_controller(dev, &xhci);
+    int alloc = xhci_alloc_controller(dev, dma, &xhci);
     if (alloc)
         return alloc;
     spin_init(&xhci->lock);
     xhci->cap = cap;
-    xhci->mmio_size = (size_t)(bar->end - bar->start + 1U);
-    uint8_t cap_length = readb((const volatile void *)xhci->cap);
-    uint32_t hcs1 = xhci_read32(xhci->cap, 0x04U);
-    xhci->max_slots = (uint8_t)(hcs1 & 0xffU);
-    xhci->max_ports = (uint8_t)(hcs1 >> 24);
-    if (xhci->max_slots > XHCI_MAX_SLOTS)
-        xhci->max_slots = XHCI_MAX_SLOTS;
-    if (xhci->max_ports > XHCI_MAX_PORTS)
-        xhci->max_ports = XHCI_MAX_PORTS;
+    xhci->mmio_size = bytes;
+    xhci->pci_attached = pci;
+    xhci->split_registers = split;
+    xhci->erst_base_hi_lo = erst_base_hi_lo;
+    xhci->max_slots = slots;
+    xhci->max_ports = ports;
     xhci->context_size = (hcc1 & (1U << 2)) ? 64 : 32;
-    xhci->hci_version = (uint16_t)(xhci_read32(cap, 0) >> 16);
-    xhci->port_power_control = (hcc1 & (1U << 3)) ? 1 : 0;
-    xhci->op = xhci->cap + cap_length;
-    xhci->doorbell = xhci->cap + (xhci_read32(xhci->cap, 0x14U) & ~3U);
-    xhci->runtime = xhci->cap + (xhci_read32(xhci->cap, 0x18U) & ~0x1fU);
-    if (!cap_length || !xhci->max_slots || !xhci->max_ports) {
-        kfree(xhci->alloc_ptr);
-        return -ENODEV;
-    }
+    xhci->hci_version = cap_header >> 16;
+    xhci->port_power_control = (hcc1 & (1U << 3)) != 0;
+    xhci->op = cap + cap_length;
+    xhci->doorbell = cap + doorbell;
+    xhci->runtime = cap + runtime;
+    xhci->irq = -1;
 
     xhci->hcd.ops = &xhci_hcd_ops;
     xhci->hcd.hcd_dev = dev;
     xhci->hcd.max_ports = xhci->max_ports;
     xhci->hcd.priv = xhci;
     dev->drv_priv = xhci;
-    int buffer = driver_dma_buffer_create(dev, XHCI_BULK_MAX_LENGTH,
-                                           PAGE_SIZE, &xhci->bulk_buffer);
-    if (buffer) return buffer;
-
-    /* Firmware commonly leaves MSI/MSI-X enabled on the xHC after booting
-     * from USB.  A20OS uses the controller's INTx line, so clear the stale
-     * MSI/MSI-X state and re-enable INTx in the PCI command register.  A
-     * stale MSI-X table entry pointing at a reclaimed address is a direct
-     * route to USBSTS.HSE on the first port-status event. */
-    pci_msi_info_t msi_info;
-    pci_msix_info_t msix_info;
-    xhci->msi_present = pci_msi_capability(dev, &msi_info) == 0;
-    xhci->msi_enabled = xhci->msi_present && msi_info.enabled;
-    xhci->msix_present = pci_msix_capability(dev, &msix_info) == 0;
-    xhci->msix_enabled = xhci->msix_present && msix_info.enabled;
-    pci_msi_disable(dev);
-    pci_msix_disable(dev);
-    uint32_t pci_command = pci_cfg_read32(dev, 0x04U);
-    if (pci_command & (1U << 10)) {
-        pci_cfg_write32(dev, 0x04U, pci_command & ~(1U << 10));
-        pci_command &= ~(1U << 10);
-        kinfo("[XHCI] enabled INTx (cleared PCI Interrupt Disable)\n");
+    if (!xhci->arena) {
+        int buffer = driver_dma_buffer_create(dev, XHCI_BULK_MAX_LENGTH,
+                                              PAGE_SIZE, &xhci->bulk_buffer);
+        if (buffer)
+            return buffer;
     }
-    xhci->pci_command = pci_command;
-    kinfo("[XHCI] firmware irq state: msi=%u/%u msix=%u/%u pci_cmd=0x%x\n",
-          xhci->msi_present, xhci->msi_enabled,
-          xhci->msix_present, xhci->msix_enabled, pci_command);
 
-    /* Completion delivery: this controller's own INTx line, or the polling
-     * fallback.  Registered before register_hcd() because start() is what arms
-     * INTR0.IE, and IE stays clear until then, so no interrupt can arrive
-     * against rings the driver has not primed yet.  The interrupt is a
-     * level-triggered shared line on the same bus as every other INTx
-     * function, so it is claimed shared for the same reason virtio-blk does. */
+    if (pci) {
+        /* Firmware commonly leaves MSI/MSI-X enabled on the xHC after booting
+         * from USB.  A20OS uses the controller's INTx line, so clear the stale
+         * MSI/MSI-X state and re-enable INTx in the PCI command register.  A
+         * stale MSI-X table entry pointing at a reclaimed address is a direct
+         * route to USBSTS.HSE on the first port-status event. */
+        pci_msi_info_t msi_info;
+        pci_msix_info_t msix_info;
+        xhci->msi_present = pci_msi_capability(dev, &msi_info) == 0;
+        xhci->msi_enabled = xhci->msi_present && msi_info.enabled;
+        xhci->msix_present = pci_msix_capability(dev, &msix_info) == 0;
+        xhci->msix_enabled = xhci->msix_present && msix_info.enabled;
+        pci_msi_disable(dev);
+        pci_msix_disable(dev);
+        uint32_t pci_command = pci_cfg_read32(dev, 0x04U);
+        if (pci_command & (1U << 10)) {
+            pci_cfg_write32(dev, 0x04U, pci_command & ~(1U << 10));
+            pci_command &= ~(1U << 10);
+            kinfo("[XHCI] enabled INTx (cleared PCI Interrupt Disable)\n");
+        }
+        xhci->pci_command = pci_command;
+        kinfo("[XHCI] firmware irq state: msi=%u/%u msix=%u/%u pci_cmd=0x%x\n",
+              xhci->msi_present, xhci->msi_enabled,
+              xhci->msix_present, xhci->msix_enabled, pci_command);
+    }
+
+    /* Register before start() arms INTR0.IE, with a polling fallback for
+     * unwired or unavailable interrupt lines. */
     if (!xhci_cmdline_poll()) {
-        int irq = pci_intx_irq(dev);
         if (irq >= 0 &&
             request_irq((uint32_t)irq, xhci_irq_handler, IRQF_SHARED, xhci) == 0) {
             xhci->irq = irq;
@@ -2183,15 +2297,74 @@ static int xhci_probe(device_t *dev)
         return result; /* Core prepare/remove retains uncertain hardware state. */
     }
 
-    if (xhci_baytrail_route_ports(dev))
+    if (pci && xhci_baytrail_route_ports(dev))
         kerr("[XHCI] Bay Trail port routing incomplete; inspect firmware USB routing\n");
 
-kinfo("[XHCI] controller ready: MMIO=0x%lx slots=%u ports=%u irq=%d "
+    kinfo("[XHCI] controller ready: MMIO=0x%lx slots=%u ports=%u irq=%d "
           "completion=%s\n",
           (unsigned long)xhci->cap, xhci->max_slots, xhci->max_ports,
           xhci->irq, xhci->irq_registered ? "interrupt" : "polling");
+    if (!pci)
+        for (unsigned i = 0; i < xhci->max_ports; i++)
+            kinfo("[XHCI] root port %u PORTSC=0x%x\n", i + 1,
+                  xhci_read32(xhci->op, XHCI_PORTSC_BASE + i * XHCI_PORTSC_STRIDE));
     return 0;
 }
+
+static int xhci_prepare_probe(device_t *dev)
+{
+    int rc = device_probe_use_remove(dev);
+    return rc ? rc : device_add_remove_prepare(dev, xhci_prepare_remove, dev);
+}
+
+#ifndef XHCI_PLATFORM_MODULE
+static int xhci_pci_probe(device_t *dev)
+{
+    int rc = xhci_prepare_probe(dev);
+    if (rc)
+        return rc;
+    if (pci_enable_and_assign_bars(dev))
+        return -ENODEV;
+    resource_t *bar = pci_get_bar_resource(dev, 0);
+    if (!bar || bar->end < bar->start || bar->end - bar->start >= SIZE_MAX)
+        return -ENODEV;
+    uintptr_t cap = (uintptr_t)pci_map_bar(dev, 0);
+    return xhci_probe_start(dev, cap, bar->end - bar->start + 1U,
+                            true, false, false, pci_intx_irq(dev), NULL);
+}
+#endif
+
+#if !defined(CONFIG_DRIVER_MODULE) || defined(XHCI_PLATFORM_MODULE)
+static int xhci_platform_probe(device_t *dev)
+{
+    int rc = xhci_prepare_probe(dev);
+    if (rc)
+        return rc;
+    resource_t *window = device_get_resource(dev, RES_MMIO, 0);
+    if (!window || window->end < window->start ||
+        window->end - window->start >= SIZE_MAX)
+        return -ENODEV;
+    int irq = platform_device_irq(dev);
+    if (irq < 0 && irq != -ENODEV)
+        return irq;
+    struct xhci_platform_dma *dma = NULL;
+    const char *id = dev->firmware_match ? dev->firmware_match->id : "";
+    bool dwc3 = !strcmp(id, "a20,dwc3-xhci");
+    if (dwc3) {
+        const struct xhci_dwc3_platform_data *data = dev->plat_data;
+        if (!data)
+            return -EINVAL;
+        dma = data->dma;
+    } else if (!strcmp(id, "a20,xhci-dma-arena")) {
+        dma = dev->plat_data;
+        if (!dma)
+            return -EINVAL;
+    }
+    uintptr_t cap = (uintptr_t)device_map_resource(dev, window);
+    return xhci_probe_start(dev, cap, window->end - window->start + 1U, false,
+                            (window->flags & IORESOURCE_MMIO_32BIT) != 0, dwc3, irq, dma);
+}
+#endif
 
 static int xhci_remove(device_t *dev)
 {
@@ -2204,10 +2377,12 @@ static int xhci_remove(device_t *dev)
     if (ret) return ret;
     dev->drv_priv = NULL;
     driver_dma_buffer_put(xhci->bulk_buffer);
-    kfree(xhci->alloc_ptr);
+    if (!xhci->arena)
+        kfree(xhci->alloc_ptr);
     return 0;
 }
 
+#ifndef XHCI_PLATFORM_MODULE
 static const device_id_t xhci_ids[] = {
     { .vendor = VENDOR_ANY, .device = DEVICE_ANY,
       .subvendor = VENDOR_ANY, .subdevice = DEVICE_ANY },
@@ -2222,9 +2397,29 @@ static driver_t xhci_driver = {
      * and xhci_pci_match() then dereferences a non-PCI plat_data. */
     .bus = &pci_bus,
     .match = xhci_pci_match,
-    .probe = xhci_probe,
+    .probe = xhci_pci_probe,
     .remove = xhci_remove,
     .class_type = DEV_CLASS_NONE,
 };
 
 DRIVER_REGISTER(xhci_driver);
+#endif
+
+#if !defined(CONFIG_DRIVER_MODULE) || defined(XHCI_PLATFORM_MODULE)
+/* The platform provider grants this binding only after preparing a direct
+ * DMA route and holding the host's clock, reset and PHY state. */
+static const firmware_device_id_t xhci_platform_ids[] = {
+    {.id = "a20,xhci-identity-dma"}, {.id = "a20,xhci-dma-arena"},
+    {.id = "a20,dwc3-xhci"}, {0},
+};
+
+static driver_t xhci_platform_driver = {
+    .name = "xhci-platform",
+    .bus = &platform_bus,
+    .firmware_ids = xhci_platform_ids,
+    .probe = xhci_platform_probe,
+    .remove = xhci_remove,
+    .class_type = DEV_CLASS_NONE,
+};
+DRIVER_REGISTER(xhci_platform_driver);
+#endif
