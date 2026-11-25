@@ -27,6 +27,7 @@ int32_t a20_ubc_test_fail_checkpoint_flush(void)
     return 0;
 }
 
+extern uint32_t a20_ubc_page_capacity(void);
 extern int32_t a20_ubc_create(uint32_t index, void *dev);
 extern void a20_ubc_destroy(uint32_t index);
 extern int32_t a20_ubc_read(uint32_t index, uint64_t byte_off,
@@ -97,6 +98,7 @@ bcache_t *bcache_create(block_dev_t *dev)
             memset(bc, 0, sizeof(*bc));
             return NULL;
         }
+        bc->page_pool_size = (int)a20_ubc_page_capacity();
         return bc;
     }
     return NULL;

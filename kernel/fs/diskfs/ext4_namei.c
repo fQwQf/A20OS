@@ -989,13 +989,16 @@ void ext4_release_vn(vnode_t *vn) {
         ext4_sb_info_t *sb = p->sb;
         rw_mutex_write_lock(&sb->metadata_lock);
         ext4_inode_t cur;
-        int read_ok = ext4_orphan_read_vnode_owner(sb, p->inode_num, &cur) == 0;
+        int preflight = ext4_journal_before_update(sb);
+        if (!preflight)
+            preflight = ext4_orphan_read_vnode_owner(sb, p->inode_num, &cur);
+        int read_ok = preflight == 0;
         /* Reaping by inode number alone is wrong once the entry is gone or the
          * number has been reused: the reap would fail noisily (and poison a
          * healthy journal) or free another file's inode. */
         int owned = read_ok && cur.i_links_count == 0 &&
                     ext4_orphan_vnode_registered(sb, p);
-        int ret = !read_ok ? -EIO : (owned ? ext4_orphan_reap(sb, p->inode_num)
+        int ret = !read_ok ? preflight : (owned ? ext4_orphan_reap(sb, p->inode_num)
                                            : 0);
         if (ret < 0) {
             if (read_ok && sb->journal) (void)ext4_journal_poison(sb);
@@ -1034,7 +1037,8 @@ int ext4_vnode_finalize_unlinked(vnode_t *vn)
     if (!__atomic_load_n(&p->unlinked, __ATOMIC_ACQUIRE)) return 0;
     ext4_sb_info_t *sb = p->sb;
     if (!sb) return -EIO;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     if (!__atomic_load_n(&p->unlinked, __ATOMIC_ACQUIRE)) {
         rw_mutex_write_unlock(&sb->metadata_lock);
         return 0;
@@ -1367,7 +1371,8 @@ int ext4_vn_link_unlocked(vnode_t *dir, const char *name, vnode_t *target) {
 
 int ext4_vn_link(vnode_t *dir, const char *name, vnode_t *target) {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_vn_link_unlocked(dir, name, target);
     rw_mutex_write_unlock(&sb->metadata_lock);
     return r;
@@ -1844,7 +1849,8 @@ static int ext4_vn_chown_unlocked(vnode_t *vn, int uid, int gid) {
 int ext4_vn_chmod(vnode_t *vn, int mode)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)vn->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int ret = ext4_vn_chmod_unlocked(vn, mode);
     rw_mutex_write_unlock(&sb->metadata_lock);
     return ret;
@@ -1854,7 +1860,8 @@ int ext4_vn_chmod(vnode_t *vn, int mode)
 int ext4_vn_chown(vnode_t *vn, int uid, int gid)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)vn->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int ret = ext4_vn_chown_unlocked(vn, uid, gid);
     rw_mutex_write_unlock(&sb->metadata_lock);
     return ret;
@@ -1879,7 +1886,8 @@ int ext4_vn_create(vnode_t *dir, const char *name, int mode,
                           vnode_t **out)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_is_inconsistent(sb) ? -117 :
             ext4_vn_create_unlocked(dir, name, mode, out);
     rw_mutex_write_unlock(&sb->metadata_lock);
@@ -1890,7 +1898,8 @@ int ext4_vn_create(vnode_t *dir, const char *name, int mode,
 int ext4_vn_mkdir(vnode_t *dir, const char *name, int mode)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_vn_mkdir_unlocked(dir, name, mode);
     rw_mutex_write_unlock(&sb->metadata_lock);
     return r;
@@ -1901,7 +1910,8 @@ int ext4_vn_unlink(vnode_t *dir, const char *name)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
     vnode_t *deferred = NULL;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_vn_unlink_unlocked(dir, name, &deferred);
     rw_mutex_write_unlock(&sb->metadata_lock);
     if (deferred)
@@ -1914,7 +1924,8 @@ int ext4_vn_rmdir(vnode_t *dir, const char *name)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
     vnode_t *deferred = NULL;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_vn_rmdir_unlocked(dir, name, &deferred);
     rw_mutex_write_unlock(&sb->metadata_lock);
     if (deferred)
@@ -1931,7 +1942,8 @@ int ext4_vn_rename(vnode_t *old_dir, const char *old_name,
     ext4_sb_info_t *new_sb = ((ext4_vnode_priv_t *)new_dir->fs_data)->sb;
     if (sb != new_sb)
         return -EXDEV;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     vnode_t *deferred = NULL;
     vnode_t *deferred_parent = NULL;
     int r = ext4_vn_rename_unlocked(old_dir, old_name, new_dir, new_name,
@@ -1949,7 +1961,8 @@ int ext4_vn_symlink(vnode_t *dir, const char *name,
                            const char *target)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_vn_symlink_unlocked(dir, name, target);
     rw_mutex_write_unlock(&sb->metadata_lock);
     return r;
@@ -1959,7 +1972,8 @@ int ext4_vn_symlink(vnode_t *dir, const char *name,
 int ext4_vn_truncate(vnode_t *vn, size_t size)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)vn->fs_data)->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int lock_status = ext4_lock_update(sb);
+    if (lock_status < 0) return lock_status;
     int r = ext4_vn_truncate_unlocked(vn, size);
     rw_mutex_write_unlock(&sb->metadata_lock);
     return r;

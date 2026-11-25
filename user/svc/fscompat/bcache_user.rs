@@ -173,6 +173,9 @@ unsafe fn release_page(cache: &mut Cache, index: usize) {
 }
 
 #[no_mangle]
+pub extern "C" fn a20_ubc_page_capacity() -> u32 { PAGE_COUNT as u32 }
+
+#[no_mangle]
 pub unsafe extern "C" fn a20_ubc_create(index: u32, dev: *mut c_void) -> i32 {
     let i = index as usize;
     if i >= CACHE_COUNT || dev.is_null() { return -22; }

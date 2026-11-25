@@ -29,6 +29,7 @@
  */
 
 #include "fs/ext4.h"
+#include "fs/ext4_journal.h"
 #include "fs/ext4_internal.h"
 #include "fs/vfs.h"
 #include "fs/xattr.h"
@@ -322,8 +323,13 @@ static int ea_mutate(vnode_t *vn, uint8_t drop_index, const char *drop_name,
         if (tmp) kfree(tmp);
         return -ENOMEM;
     }
-    rw_mutex_write_lock(&sb->metadata_lock);
-    int ret = inode_raw_read(sb, p->inode_num, raw);
+    int ret = ext4_lock_update(sb);
+    if (ret < 0) {
+        kfree(raw);
+        kfree(tmp);
+        return ret;
+    }
+    ret = inode_raw_read(sb, p->inode_num, raw);
     if (ret == 0) {
         struct ea_scan sc;
         ret = ea_walk(sb, raw, &sc);

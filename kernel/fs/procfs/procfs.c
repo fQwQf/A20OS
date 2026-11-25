@@ -875,13 +875,16 @@ static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
 
     if (p->type == PF_A20_JOURNAL) {
         char tmp[64];
-        size_t n = count < sizeof(tmp) - 1 ? count : sizeof(tmp) - 1;
+        if (count >= sizeof(tmp)) return -EINVAL;
+        size_t n = count;
         memcpy(tmp, buf, n);
         tmp[n] = '\0';
         while (n > 0 && (tmp[n - 1] == '\n' || tmp[n - 1] == '\r'))
             tmp[--n] = '\0';
         if (n == 0)
             return -EINVAL;
+        if (strncmp(tmp, "batch=", 6) == 0)
+            return ext4_journal_set_batch(tmp + 6) < 0 ? -EINVAL : (int)count;
         return ext4_journal_set_crash_point(tmp) < 0 ? -EINVAL : (int)count;
     }
     if (p->type == PF_NET_CONFIG) {

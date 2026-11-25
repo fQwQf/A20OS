@@ -30,7 +30,7 @@ fn allow_clean_readonly(
     inode_blocks: u64,
 ) -> bool {
     if !read_only || ro_compat != 0 || block_size != fs_block_size ||
-       block_size != 4096 || maxlen < 2 || maxlen > 65536 ||
+       block_size != 4096 || maxlen < 2 ||
        maxlen as u64 > inode_blocks || first < 1 || first >= maxlen ||
        start != 0 || (incompat & (INCOMPAT_ASYNC_COMMIT | INCOMPAT_FAST_COMMIT)) != 0 ||
        (incompat & !(KNOWN_BASE_INCOMPAT | INCOMPAT_CHECKSUM_V2 |

@@ -55,6 +55,11 @@ int  ext4_journal_poison(ext4_sb_info_t *fs);
 /* Write, commit and checkpoint the pending transaction.  Idempotent: a commit
  * with nothing pending succeeds without touching the disk. */
 int  ext4_journal_commit(ext4_sb_info_t *fs);
+int  ext4_journal_sync(ext4_sb_info_t *fs);
+/* Called between mutations, with metadata_lock held. */
+int  ext4_journal_before_update(ext4_sb_info_t *fs);
+/* Start a mutation, committing a full batch first. Success owns metadata_lock. */
+int  ext4_lock_update(ext4_sb_info_t *fs);
 
 /* Crash injection for the commit sequence, selected at runtime through
  * /proc/a20/journal or at boot with a20.journal_crash=<point>.  The gate uses
@@ -63,6 +68,7 @@ int  ext4_journal_commit(ext4_sb_info_t *fs);
  * through the command line would have made it pass on four architectures and
  * quietly prove nothing on the fifth.  A name outside the table is rejected
  * rather than stored, so a typo cannot look armed and never fire. */
+int         ext4_journal_set_batch(const char *value);
 int         ext4_journal_set_crash_point(const char *point);
 const char *ext4_journal_crash_point(void);
 int         ext4_journal_crash_points_format(char *buf, size_t bufsz);
