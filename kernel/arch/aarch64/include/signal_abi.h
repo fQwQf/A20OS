@@ -48,8 +48,13 @@ typedef struct arch_ucontext {
     uintptr_t         uc_link;
     arch_stack_t      uc_stack;
     arch_sigset_t     uc_sigmask;
+    /* Linux reserves a 1024-bit signal set in aarch64 ucontext. */
+    uint8_t           sigmask_padding[128 - sizeof(arch_sigset_t)];
     arch_sigcontext_t uc_mcontext;
 } __attribute__((aligned(16))) arch_ucontext_t;
+
+_Static_assert(__builtin_offsetof(arch_ucontext_t, uc_mcontext) == 176,
+               "Linux aarch64 ucontext mcontext offset");
 
 typedef struct {
     uint64_t              flag;

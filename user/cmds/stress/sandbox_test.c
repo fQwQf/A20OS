@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 /* Linux UAPI wire layouts, independent of host kernel headers. */
@@ -30,7 +31,17 @@ struct sock_fprog {
 static volatile sig_atomic_t trap_received;
 
 static void trap_handler(int sig, siginfo_t *info, void *context) {
+#ifdef __aarch64__
+    ucontext_t *uc = context;
+    if (uc->uc_mcontext.pc != (uintptr_t)info->si_call_addr ||
+        uc->uc_mcontext.regs[8] != SYS_getppid) {
+        trap_received = -1;
+        return;
+    }
+    uc->uc_mcontext.regs[0] = -ETXTBSY;
+#else
     (void)context;
+#endif
     trap_received = sig == SIGSYS && info->si_signo == SIGSYS &&
                             info->si_code == 1 && info->si_errno == 42 &&
                             info->si_syscall == SYS_getppid &&
@@ -53,7 +64,13 @@ static int filter_trap_probe(void) {
         prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) ||
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0L, 0L))
         return 1;
+#ifdef __aarch64__
+    errno = 0;
+    if (syscall(SYS_getppid) != -1 || errno != ETXTBSY)
+        return 3;
+#else
     syscall(SYS_getppid);
+#endif
     return trap_received == 1 ? 0 : 2;
 }
 
