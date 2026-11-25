@@ -221,6 +221,7 @@ nav:
   - section: arm-aarch64-platforms
     children:
     - platforms/raspberrypi4
+    - platforms/surface-laptop-7
     - platforms/pine-a64
     - platforms/quartz64-zero
     - platforms/rk3328
