@@ -171,6 +171,7 @@ typedef struct net_iovec {
 #define NET_DEV_CAP_TX_CSUM_OFFLOAD (1u << 1) /* needs_csum/csum_start in the vnet hdr */
 #define NET_DEV_CAP_RX_CSUM_OFFLOAD (1u << 2) /* hdr carries a valid, verified checksum */
 #define NET_DEV_CAP_MRG_RXBUF       (1u << 3) /* device may merge several RX buffers */
+#define NET_DEV_CAP_USER_IPV4       (1u << 4) /* userspace owns IPv4 provisioning */
 
 typedef struct net_dev_ops {
     int            (*open)(struct device *dev);

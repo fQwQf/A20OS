@@ -67,6 +67,7 @@ static unsigned g_pkt_tail;
 static spinlock_t g_pkt_ring_lock = SPINLOCK_INIT;
 static volatile int g_pkt_pending;
 static volatile unsigned g_pkt_drops;
+static int g_pkt_draining;
 
 /*
  * The slot layout the Rust side reads: `len` at 0, `ifindex` at 2, the frame at
@@ -255,7 +256,13 @@ void net_packet_bottom_half_process(void)
 {
     net_packet_ring_t r;
     a20_net_packet_ring_init(&r);
+    /* Scheduler progress and socket waiters can run on different CPUs.
+     * Keep ownership of the shared drain slot through frame delivery. */
+    if (!a20_net_packet_rx_pending(&r) ||
+        __atomic_exchange_n(&g_pkt_draining, 1, __ATOMIC_ACQUIRE))
+        return;
     a20_net_packet_bottom_half_process(&r);
+    __atomic_store_n(&g_pkt_draining, 0, __ATOMIC_RELEASE);
 }
 
 int net_packet_rx_pending(void)

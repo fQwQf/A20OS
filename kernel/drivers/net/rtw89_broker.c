@@ -243,9 +243,16 @@ static int wifi_remove(device_t *device)
     return 0;
 }
 
+static uint32_t wifi_caps(struct device *dev)
+{
+    (void)dev;
+    return NET_DEV_CAP_USER_IPV4;
+}
+
 static const net_dev_ops_t wifi_net_ops = {
     .send = wifi_send, .recv = wifi_recv, .mac = wifi_mac,
     .link_up = wifi_carrier, .rx_irq_driven = wifi_polling,
+    .caps = wifi_caps,
 };
 static const device_id_t wifi_ids[] = {
     {.vendor = 0x10ec, .device = 0xb852, .subvendor = VENDOR_ANY, .subdevice = DEVICE_ANY},

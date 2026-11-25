@@ -210,8 +210,14 @@ static int net_vfile_ifreq_ioctl(void *uarg, unsigned long req)
             a20_lwip_unlock(lf); return -EINVAL;
         }
         ip4_addr_t value = { .addr = ifr.ifr_ifru.addr.sa_addr };
-        if (req == A20_SIOCSIFADDR) netif_set_ipaddr(n, &value);
-        else netif_set_netmask(n, &value);
+        if (req == A20_SIOCSIFADDR) {
+            if (ip4_addr_isany_val(value))
+                netif_set_addr(n, &value, &value, &value);
+            else
+                netif_set_ipaddr(n, &value);
+        } else {
+            netif_set_netmask(n, &value);
+        }
         uint8_t addr[4], mask[4];
         memcpy(addr, netif_ip4_addr(n), 4); memcpy(mask, netif_ip4_netmask(n), 4);
         a20_lwip_unlock(lf);
@@ -412,7 +418,7 @@ int a20_lwip_interface_snapshot(void *outp, int max) {
             e->mask[0] = ip4_addr1(mask); e->mask[1] = ip4_addr2(mask);
             e->mask[2] = ip4_addr3(mask); e->mask[3] = ip4_addr4(mask);
         }
-        if (gw && !ip4_addr_isany_val(*gw)) {
+        if (!e->loopback && gw && !ip4_addr_isany_val(*gw)) {
             e->has_gw = 1;
             e->gw[0] = ip4_addr1(gw); e->gw[1] = ip4_addr2(gw);
             e->gw[2] = ip4_addr3(gw); e->gw[3] = ip4_addr4(gw);

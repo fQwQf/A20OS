@@ -1,17 +1,57 @@
 #!/bin/sh
 # DHCP lease updates for the Wi-Fi interface, called by BusyBox udhcpc.
 umask 077
+set -f
+routes=/run/a20-wifi-routes."$interface"
+
+clear_routes() {
+    if [ -f "$routes" ]; then
+        while read -r destination gateway; do
+            if [ "$gateway" = 0.0.0.0 ]; then
+                ip -4 route del "$destination" dev "$interface" 2>/dev/null || :
+            else
+                ip -4 route del "$destination" via "$gateway" dev "$interface" 2>/dev/null || :
+            fi
+        done < "$routes"
+        rm -f "$routes"
+    else
+        # Leases created by the older hook only installed a default route.
+        ip -4 route del default dev "$interface" 2>/dev/null || :
+    fi
+}
+
+install_routes() {
+    while [ "$#" -ge 2 ]; do
+        if [ "$2" = 0.0.0.0 ]; then
+            ip -4 route replace "$1" dev "$interface" || return 1
+        else
+            ip -4 route replace "$1" via "$2" dev "$interface" || return 1
+        fi
+        printf '%s %s\n' "$1" "$2" >> "$routes" || return 1
+        shift 2
+    done
+    [ "$#" -eq 0 ]
+}
+
 case "$1" in
     deconfig)
         rm -f /run/a20-wifi-lease /run/a20-wifi-capport
+        clear_routes
         ifconfig "$interface" 0.0.0.0 up
         ;;
     bound|renew)
+        rm -f /run/a20-wifi-lease
+        clear_routes
         ifconfig "$interface" "$ip" netmask "$subnet" up || exit 1
-        for gateway in $router; do
-            ip route replace default via "$gateway" dev "$interface" || exit 1
-            break
-        done
+        # BusyBox decodes option 121 into destination/gateway pairs. When
+        # present it takes precedence even if it contains no default route.
+        classless=${staticroutes:-$msstaticroutes}
+        if [ -n "$classless" ]; then
+            install_routes $classless || { clear_routes; exit 1; }
+        elif [ -n "$router" ]; then
+            set -- $router
+            install_routes default "$1" || exit 1
+        fi
         if [ -n "$dns" ]; then
             {
                 for server in $dns; do

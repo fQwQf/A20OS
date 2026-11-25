@@ -765,6 +765,7 @@ static void a20_lwip_register_loopif(void)
 }
 
 static void a20_lwip_register_netifs(void) {
+    const ip4_addr_t no_address = {0};
     ip4_addr_t ipaddr;
     ip4_addr_t netmask;
     ip4_addr_t gw;
@@ -802,6 +803,7 @@ static void a20_lwip_register_netifs(void) {
         netif_binding_clear((unsigned)i);
         g_netif_state[i].idx = i;
         g_netif_state[i].caps = class_net_caps(binding);
+        int user_ipv4 = g_netif_state[i].caps & NET_DEV_CAP_USER_IPV4;
         binding_flags = spin_lock_irqsave(&g_netif_binding_lock);
         g_netif_state[i].dev = dev;
         g_netif_state[i].binding = binding;
@@ -810,7 +812,10 @@ static void a20_lwip_register_netifs(void) {
             netif_binding_offline(binding, &g_netif_state[i]);
             device_put(dev); continue;
         }
-        struct netif *n = netif_add(&g_netifs[i], &ipaddr, &netmask, &gw,
+        struct netif *n = netif_add(&g_netifs[i],
+                                    user_ipv4 ? &no_address : &ipaddr,
+                                    user_ipv4 ? &no_address : &netmask,
+                                    user_ipv4 ? &no_address : &gw,
                                     &g_netif_state[i],
                                     a20_lwip_netif_init_cb,
                                     ethernet_input);
@@ -837,7 +842,7 @@ static void a20_lwip_register_netifs(void) {
             dns_setserver(d, &dns_addr);
         }
 #endif
-        if (configured) {
+        if (configured && !user_ipv4) {
             printf("[LWIP] netif %c%c%d attached to %s ip=%u.%u.%u.%u gw=%u.%u.%u.%u dns_count=%d\n",
                    n->name[0], n->name[1], n->num,
                    dev->name ? dev->name : "net",
@@ -853,7 +858,7 @@ static void a20_lwip_register_netifs(void) {
         }
 
 #if LWIP_DHCP
-        if (g_a20_net_config.dhcp_enable) {
+        if (g_a20_net_config.dhcp_enable && !user_ipv4) {
             dhcp_start(n);
         }
 #endif
@@ -2878,9 +2883,13 @@ const void *a20_lwip_route_gateway_v4(struct netif *netif, const void *dest,
     if (ipv4)
         memcpy(&source, (const uint8_t *)ipv4 + 12, sizeof(source));
     if (a20_net_route_query_v4(source, ((const ip4_addr_t *)dest)->addr, 0,
-                              &route) != 1 || route.gateway == 0 ||
+                              &route) != 1 ||
         route.ifindex != (uint32_t)netif_get_index(netif))
         return NULL;
+    /* Explicit on-link prefixes can extend past the interface's netmask.
+     * ARP for the destination itself, including when another default exists. */
+    if (!route.gateway)
+        return dest;
     unsigned cpu = cpu_current_id();
     if (cpu >= CONFIG_NR_CPUS)
         return NULL;
