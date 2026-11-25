@@ -718,6 +718,23 @@ $(BUILD_DIR)/rtw89d: $(wildcard wifi/*.c wifi/*.h wifi/compat/*/*.h wifi/compat/
 $(BUILD_DIR)/wifi: wifi/wifi.c wifi/control.h | build_dir musl_prepare
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(CRT_START) wifi/wifi.c $(CRT_END) $(LIBC)
 
+$(BUILD_DIR)/wcn7850d: $(wildcard wifi/wcn7850*.c wifi/wcn7850*.h wifi/compat/*/*.h wifi/compat/*.[ch] wifi/compat/*.patch) \
+                      wifi/runtime.c ../tools/drivers/build_wifi_station.py external/rtw89/Makefile | build_dir musl_prepare
+	@test "$(ARCH)" = aarch64
+	$(PYTHON) ../tools/drivers/build_wifi_station.py --arch "$(ARCH)" --cc "$(CC)" \
+		--ar "$(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_PREFIX)llvm-ar$(LLVM_SUFFIX),$(CROSS_COMPILE)ar)" \
+		--musl-build "$(MUSL_BUILD)" --out "$(abspath $(BUILD_DIR))/wcn7850-build" --jobs 8 --radio wcn7850
+	cp $(BUILD_DIR)/wcn7850-build/wcn7850d $@
+	$(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_PREFIX)llvm-strip$(LLVM_SUFFIX),$(CROSS_COMPILE)strip) --strip-debug $@
+
+$(BUILD_DIR)/wcn7850-phy.bin: wifi/wcn7850_phy_table.h ../tools/drivers/pack_wcn7850_phy.py | build_dir
+	$(PYTHON) ../tools/drivers/pack_wcn7850_phy.py $< $@
+
+$(BUILD_DIR)/wcn7850-notices: wifi/qmp-phy-COPYING wifi/wcn7850_phy_table.h wifi/LICENSE external/rtw89/LICENSE external/rtw89/CREDITS.md \
+                            external/rtw89/third_party/hostap/COPYING external/rtw89/third_party/hostap/README \
+                            external/rtw89/third_party/mbedtls/LICENSE | build_dir
+	cat $^ > $@
+
 $(BUILD_DIR)/wifi-dhcp: wifi/wifi-dhcp | build_dir
 	cp $< $@
 	chmod 755 $@

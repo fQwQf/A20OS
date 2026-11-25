@@ -1,0 +1,242 @@
+--- a/rtw89_mlme.c
++++ b/rtw89_mlme.c
+@@ -22,6 +22,7 @@
+  */
+ #include "rtw89_net80211.h"
+ #include "rtw89_crypto.h"
++#include "wcn_bip.h"
+ #include "rtw89_sae.h"
+ 
+ #define MLME_AUTH_TIMEOUT   (HZ / 2)
+@@ -103,6 +104,7 @@
+     u8 sae_token_len;
+ 
+     /* 802.11w: robust management frames from the AP, and SA Query (11.13) */
++    struct wcn_bip bip;
+     u64 mgmt_rx_pn;
+     bool mgmt_rx_pn_valid;
+     bool sa_query_pending;
+@@ -334,6 +336,15 @@
+             }
+         }
+     }
++    if (mlme.sband->band == NL80211_BAND_6GHZ && !*rates) {
++        /* 6 GHz beacons may omit legacy rate elements. */
++        for (j = 0; j < mlme.sband->n_bitrates; j++)
++            if (mlme.sband->bitrates[j].bitrate == 60 ||
++                mlme.sband->bitrates[j].bitrate == 120 ||
++                mlme.sband->bitrates[j].bitrate == 240)
++                *rates |= BIT(j);
++        *basic = *rates;
++    }
+ }
+ 
+ /* What the AP's RSN element allows us to use. Returns 0 if CCMP with WPA2-PSK
+@@ -442,7 +453,7 @@
+ 
+     mlme.mfp = (caps & RSN_CAP_MFPC) &&
+                (mlme.akm != AKM_PSK || (caps & RSN_CAP_MFPR));
+-    if (!mlme.mfp && (caps & RSN_CAP_MFPR)) {
++    if (!mlme.mfp && ((caps & RSN_CAP_MFPR) || mlme.akm == AKM_SAE)) {
+         mlme_info("the network requires management frame protection it cannot negotiate");
+         return -EOPNOTSUPP;
+     }
+@@ -787,6 +798,17 @@
+     wiphy_delayed_work_cancel(mlme.hw->wiphy, &mlme.sa_query_work);
+     mlme.sa_query_pending = false;
+     mlme.mgmt_rx_pn_valid = false;
++    for (i = 0; i < ARRAY_SIZE(mlme.bip.keys); i++) {
++        if (mlme.bip.keys[i].id) {
++            struct ieee80211_key_conf key = {
++                .cipher = WLAN_CIPHER_SUITE_AES_CMAC,
++                .keyidx = mlme.bip.keys[i].id,
++                .link_id = -1,
++            };
++            ops->set_key(mlme.hw, DISABLE_KEY, mlme.vif, NULL, &key);
++        }
++    }
++    wcn_bip_erase(&mlme.bip, sizeof(mlme.bip));
+     mlme.mfp = false;
+ 
+     if (mlme.sta) {
+@@ -2117,6 +2139,15 @@
+     he_oper = mlme.he ? mlme_he_oper_ie(ies, ies_len) : NULL;
+     he_cap = he_oper ? mlme_he_cap_ie(ies, ies_len, &he_cap_len) : NULL;
+     mlme_set_sta_he_cap(he_cap, he_cap_len);
++    if (mlme.sband->band == NL80211_BAND_6GHZ) {
++        const u8 *caps = mlme_ext_elem(WLAN_EID_EXT_HE_6GHZ_CAPA, ies, ies_len,
++                                       sizeof(struct ieee80211_he_6ghz_capa), NULL);
++        if (!mlme.sta->deflink.he_cap.has_he || !caps) {
++            mlme_fail(-EPROTO, "the association response lacks 6 GHz HE capabilities");
++            return;
++        }
++        mlme.sta->deflink.he_6ghz_capa.capa = cpu_to_le16(get_unaligned_le16(caps));
++    }
+     /* 802.11be the same way: both elements in the response */
+     {
+         u8 eht_cap_len = 0;
+@@ -2511,6 +2542,36 @@
+     return false;
+ }
+ 
++/* Install the management key after PTK/GTK, as WCN7850 firmware requires.
++ * Retain an independent receive IPN so retransmission of key data cannot
++ * reset the host's replay protection. The MLME lock serializes both paths. */
++static int mlme_install_igtk(struct wcn_bip_key *igtk)
++{
++    struct wcn_bip_key *installed = &mlme.bip.keys[igtk->id - 4];
++
++    if (installed->id != igtk->id ||
++        !rtw89_crypto_equal(installed->material, igtk->material, sizeof(igtk->material))) {
++        struct ieee80211_key_conf *key;
++        int ret;
++
++        key = kzalloc(sizeof(*key) + sizeof(igtk->material), GFP_KERNEL);
++        if (!key)
++            return -ENOMEM;
++        key->cipher = WLAN_CIPHER_SUITE_AES_CMAC;
++        key->keyidx = igtk->id;
++        key->keylen = sizeof(igtk->material);
++        key->link_id = -1;
++        memcpy(key->key, igtk->material, sizeof(igtk->material));
++        ret = mlme.local->ops->set_key(mlme.hw, SET_KEY, mlme.vif, NULL, key);
++        wcn_bip_erase(key, sizeof(*key) + sizeof(igtk->material));
++        kfree(key);
++        if (ret)
++            return ret;
++    }
++    wcn_bip_install(&mlme.bip, igtk);
++    return 0;
++}
++
+ /* Find the group key in decrypted key data: a KDE dd <len> 00-0f-ac 01
+  * <key id | tx> <reserved> <key>. Returns the key id, or -1. */
+ static int mlme_find_gtk(const u8 *kd, size_t len, const u8 **gtk)
+@@ -2538,7 +2599,8 @@
+     const u8 *k = e + EAPOL_HDR_LEN, *kd, *gtk = NULL;
+     u8 plain[256], copy[512];
+     u16 key_info, body_len, kd_len;
+-    int gtk_idx = -1;
++    int gtk_idx = -1, have_igtk = 0;
++    struct wcn_bip_key igtk = {0};
+     u64 rsc;
+ 
+     if (!mlme.eapol_rx++)
+@@ -2632,6 +2694,11 @@
+             return;
+         }
+         gtk_idx = mlme_find_gtk(plain, kd_len - 8, &gtk);
++        if (mlme.mfp) {
++            have_igtk = wcn_bip_extract(plain, kd_len - 8, &igtk);
++            if (have_igtk < 0)
++                goto out;
++        }
+     }
+ 
+     if (key_info & KEY_INFO_PAIRWISE) {
+@@ -2642,6 +2709,10 @@
+         }
+         if (gtk_idx < 0) {
+             mlme_info("handshake message 3 has no group key");
++            goto out;
++        }
++        if (mlme.mfp && mlme.sta_state < IEEE80211_STA_AUTHORIZED && !have_igtk) {
++            mlme_fail(-EPROTO, "protected management requires an IGTK");
+             goto out;
+         }
+ 
+@@ -2672,6 +2743,10 @@
+             mlme_fail(-EIO, "the driver refused the group key");
+             goto out;
+         }
++        if (have_igtk && mlme_install_igtk(&igtk)) {
++            mlme_fail(-EIO, "the driver refused the management key");
++            goto out;
++        }
+         mlme.snonce_valid = false;      /* the next handshake gets a new one */
+ 
+         if (mlme.sta_state < IEEE80211_STA_AUTHORIZED) {
+@@ -2688,19 +2763,23 @@
+         }
+     } else {
+         /* group key handshake, message 1: a new group key */
+-        if (gtk_idx < 0 || !mlme.ptk_conf)
++        if ((gtk_idx < 0 && !have_igtk) || !mlme.ptk_conf)
+             goto out;
++        if (gtk_idx >= 0 && mlme_gtk_install(gtk_idx, gtk, rsc)) {
++            mlme_info("the driver refused the new group key");
++            goto out;
++        }
++        if (have_igtk && mlme_install_igtk(&igtk)) {
++            mlme_info("the driver refused the new management key");
++            goto out;
++        }
+         mlme_send_eapol_key(&mlme.ptk, e[0], KEY_INFO_SECURE, k + KEY_OFF_REPLAY,
+                             NULL, NULL, 0);
+-        if (mlme_key_is(mlme.gtk_conf[gtk_idx], gtk, (s8)gtk_idx))
+-            goto out;
+-        if (mlme_gtk_install(gtk_idx, gtk, rsc))
+-            mlme_info("the driver refused the new group key");
+-        else
+-            mlme_info("group key renewed");
++        mlme_info("group key renewed");
+     }
+ out:
+-    memset(plain, 0, sizeof(plain));
++    wcn_bip_erase(&igtk, sizeof(igtk));
++    wcn_bip_erase(plain, sizeof(plain));
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -3526,11 +3605,21 @@
+         mlme_rx_beacon(mgmt, len, IEEE80211_SKB_RXCB(skb)->freq);
+         return;
+     }
+-    if (!ether_addr_equal(mgmt->da, mlme.vif->addr))
+-        return;
+-
+-    /* 802.11w: robust frames to us come protected once the keys are in */
+-    if (ieee80211_has_protected(fc)) {
++    bool group = is_multicast_ether_addr(mgmt->da);
++    if (!group && !ether_addr_equal(mgmt->da, mlme.vif->addr))
++        return;
++
++    /* A group robust management frame has an MMIE instead of a CCMP IV.
++     * Always verify it in software, with its own per-IGTK replay counter. */
++    if (group) {
++        if (!mlme.mfp || mlme.sta_state < IEEE80211_STA_AUTHORIZED ||
++            !ether_addr_equal(mgmt->sa, mlme.bss.bssid) || !mlme_robust(skb->data, len))
++            return;
++        len = wcn_bip_receive(&mlme.bip, skb->data, len);
++        if (!len)
++            return;
++        skb_trim(skb, len);
++    } else if (ieee80211_has_protected(fc)) {
+         if (ieee80211_is_auth(fc) || !mlme_unprotect(skb))
+             return;
+         mgmt = (const void *)skb->data;
+@@ -4011,6 +4100,8 @@
+     mlme.held_m1_len = 0;
+     mlme.external = external && elem;
+     mlme.sae_fallback = false;
++    if (mlme.chan->band == NL80211_BAND_6GHZ && (!elem || external))
++        return -EOPNOTSUPP;
+     if (elem && external) {
+         ret = mlme_check_rsn_8021x(elem);
+         if (ret)
+@@ -4037,10 +4128,14 @@
+         ret = mlme_choose_akm(password_len > 0, pmk != NULL);
+         if (ret)
+             return ret;
++        if (mlme.chan->band == NL80211_BAND_6GHZ &&
++            (mlme.akm != AKM_SAE || !mlme.mfp || !mlme_ap_h2e()))
++            return -EOPNOTSUPP;
+         if (pmk)
+             memcpy(mlme.pmk, pmk, sizeof(mlme.pmk));
+         if (mlme.akm == AKM_SAE)
+-            mlme.sae_fallback = pmk && (mlme.ap_akms & (BIT(AKM_PSK) | BIT(AKM_PSK_SHA256)));
++            mlme.sae_fallback = mlme.chan->band != NL80211_BAND_6GHZ && pmk &&
++                                (mlme.ap_akms & (BIT(AKM_PSK) | BIT(AKM_PSK_SHA256)));
+         else
+             mlme.have_pmk = true;
+     } else if (bss->capability & WLAN_CAPABILITY_PRIVACY) {
