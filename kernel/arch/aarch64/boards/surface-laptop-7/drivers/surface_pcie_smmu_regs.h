@@ -1,0 +1,12 @@
+#ifndef A20_SURFACE_PCIE_SMMU_REGS_H
+#define A20_SURFACE_PCIE_SMMU_REGS_H
+
+enum smmu_register {
+    IDR0 = 0x00, IDR1 = 0x04, IDR5 = 0x14, CR0 = 0x20, CR0ACK = 0x24,
+    CR1 = 0x28, CR2 = 0x2c, GBPA = 0x44, IRQ_CTRL = 0x50, IRQ_CTRLACK = 0x54,
+    GERROR = 0x60, GERRORN = 0x64,
+    STRTAB_BASE = 0x80, STRTAB_CFG = 0x88, CMDQ_BASE = 0x90,
+    CMDQ_PROD = 0x98, CMDQ_CONS = 0x9c,
+};
+
+#endif
