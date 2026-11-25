@@ -49,8 +49,11 @@ typedef struct {
     uint64_t sp;
     uint64_t pc;
     uint64_t pstate;
-    uint64_t reserved[512];
+    uint64_t reserved[512] __attribute__((aligned(16)));
 } __attribute__((aligned(16))) arch_sigcontext_t;
+
+_Static_assert(__builtin_offsetof(arch_sigcontext_t, reserved) == 288,
+               "Linux aarch64 sigcontext extension offset");
 
 typedef struct {
     uint32_t magic;
