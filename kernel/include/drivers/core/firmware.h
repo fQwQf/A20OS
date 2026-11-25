@@ -40,6 +40,8 @@ void driver_firmware_source_put(struct driver_firmware_source *source);
  * rejected. Provision real, uncompressed files beneath this directory.
  * Kernel access deliberately bypasses current-task DAC checks. The caller
  * must trust the directory and its writers; this is not a path sandbox. */
+int driver_firmware_source_open_directory(const char *path,
+                                          struct driver_firmware_source **out);
 int driver_firmware_source_create_vfs(struct vfile *directory,
                                       struct driver_firmware_source **out);
 

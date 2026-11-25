@@ -10,6 +10,8 @@
 #include "core/consts.h"
 #include "core/defs.h"
 #include "core/sync.h"
+#include "core/poll.h"
+#include "drivers/core/protocol.h"
 #include "fs/vfs/dcache.h"
 #include "proc/proc.h"
 #include "drivers/core/driver_core.h"
@@ -755,6 +757,97 @@ static vfile_ops_t g_devfs_stdin_ops  = { .read = tty_console_read, .write = tty
 static vfile_ops_t g_devfs_stdout_ops = { .read = devfs_null_read,  .write = tty_console_write, .ioctl = devfs_ioctl };
 static vfile_ops_t g_devfs_stderr_ops = { .read = devfs_null_read,  .write = tty_console_write, .ioctl = devfs_ioctl };
 
+static int devfs_protocol_begin(vfile_t *vf, struct driver_protocol_access *access)
+{
+    const struct driver_protocol_requirement required = {
+        .id = DRIVER_PROTOCOL_DEVFS_FILE,
+        .version = 1,
+        .ops_size = sizeof(struct driver_devfs_file_ops),
+    };
+    return driver_protocol_begin(vf->priv, &required, access);
+}
+
+static int devfs_protocol_open(vfile_t *vf)
+{
+    struct driver_protocol_access access;
+    int rc = devfs_protocol_begin(vf, &access);
+    if (rc)
+        return rc;
+    const struct driver_devfs_file_ops *ops = access.ops;
+    rc = ops->open ? ops->open(vf) : 0;
+    driver_protocol_end(&access);
+    return rc;
+}
+
+static int devfs_protocol_read(vfile_t *vf, char *buf, size_t count)
+{
+    struct driver_protocol_access access;
+    int rc = devfs_protocol_begin(vf, &access);
+    if (rc)
+        return rc;
+    const struct driver_devfs_file_ops *ops = access.ops;
+    rc = ops->file->read ? ops->file->read(vf, buf, count) : -ENOSYS;
+    driver_protocol_end(&access);
+    return rc;
+}
+
+static int devfs_protocol_write(vfile_t *vf, const char *buf, size_t count)
+{
+    struct driver_protocol_access access;
+    int rc = devfs_protocol_begin(vf, &access);
+    if (rc)
+        return rc;
+    const struct driver_devfs_file_ops *ops = access.ops;
+    rc = ops->file->write ? ops->file->write(vf, buf, count) : -ENOSYS;
+    driver_protocol_end(&access);
+    return rc;
+}
+
+static int devfs_protocol_ioctl(vfile_t *vf, unsigned long request, void *arg)
+{
+    struct driver_protocol_access access;
+    int rc = devfs_protocol_begin(vf, &access);
+    if (rc)
+        return rc;
+    const struct driver_devfs_file_ops *ops = access.ops;
+    rc = ops->file->ioctl ? ops->file->ioctl(vf, request, arg) : -ENOTTY;
+    driver_protocol_end(&access);
+    return rc;
+}
+
+static int devfs_protocol_poll(vfile_t *vf, short events)
+{
+    struct driver_protocol_access access;
+    if (devfs_protocol_begin(vf, &access))
+        return POLLHUP;
+    const struct driver_devfs_file_ops *ops = access.ops;
+    int ready = ops->file->poll ? ops->file->poll(vf, events) : 0;
+    driver_protocol_end(&access);
+    return ready;
+}
+
+static int devfs_protocol_close(vfile_t *vf)
+{
+    struct driver_protocol_access access;
+    int rc = 0;
+    if (!devfs_protocol_begin(vf, &access)) {
+        const struct driver_devfs_file_ops *ops = access.ops;
+        if (ops->file->close)
+            rc = ops->file->close(vf);
+        driver_protocol_end(&access);
+    }
+    class_device_put(vf->priv);
+    return rc;
+}
+
+static vfile_ops_t g_devfs_protocol_ops = {
+    .read = devfs_protocol_read,
+    .write = devfs_protocol_write,
+    .ioctl = devfs_protocol_ioctl,
+    .poll = devfs_protocol_poll,
+    .close = devfs_protocol_close,
+};
+
 static int devfs_class_read(vfile_t *vf, char *buf, size_t count)
 {
     class_device_t *cdev = vf ? (class_device_t *)vf->priv : NULL;
@@ -1035,7 +1128,8 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
             vn->ino = 0x10000U + ((uint64_t)cdev->class_type << 8) +
                       cdev->index;
             vn->type = VFS_FT_REGULAR;
-            vn->mode = (cdev->class_type == DEV_CLASS_BLOCK ? S_IFBLK : S_IFCHR) | 0660;
+            vn->mode = (cdev->class_type == DEV_CLASS_BLOCK ? S_IFBLK : S_IFCHR) |
+                       (class_device_has_file_protocol(cdev) ? 0600 : 0660);
             vnode_ref_init(vn, 1);
             vn->parent = dir;
             vnode_get(dir);
@@ -1252,7 +1346,8 @@ static int devfs_stat(vnode_t *vn, kstat_t *st) {
         st->st_nlink = 1;
     } else if (node->kind == DEVFS_CLASS && node->class_dev) {
         st->st_mode = (node->class_dev->class_type == DEV_CLASS_BLOCK ?
-                       S_IFBLK : S_IFCHR) | 0660;
+                       S_IFBLK : S_IFCHR) |
+                      (class_device_has_file_protocol(node->class_dev) ? 0600 : 0660);
         st->st_rdev = node->rdev;
         st->st_uid = 0;
         st->st_gid = 0;
@@ -1382,8 +1477,17 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
             return NULL;
         }
         class_device_get(node->class_dev);
-        vf->ops = &g_devfs_class_ops;
         vf->priv = node->class_dev;
+        if (class_device_has_file_protocol(node->class_dev)) {
+            int rc = devfs_protocol_open(vf);
+            if (rc < 0) {
+                class_device_put(node->class_dev);
+                return devfs_open_failed(vf, rc);
+            }
+            vf->ops = &g_devfs_protocol_ops;
+        } else {
+            vf->ops = &g_devfs_class_ops;
+        }
         break;
     case DEVFS_LOOP: {
         int loop_idx = (int)(node->rdev & 0xFF);
@@ -1498,7 +1602,8 @@ int devfs_is_char_vfile(vfile_t *vf) {
                   vf->ops == &g_devfs_stdout_ops ||
                   vf->ops == &g_devfs_stderr_ops ||
                   vf->ops == &g_devfs_rtc_ops ||
-                  vf->ops == &g_devfs_class_ops);
+                  vf->ops == &g_devfs_class_ops ||
+                  vf->ops == &g_devfs_protocol_ops);
 }
 
 int devfs_is_tty_vfile(vfile_t *vf) {

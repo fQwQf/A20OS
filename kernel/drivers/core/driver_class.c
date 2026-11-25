@@ -143,7 +143,9 @@ int class_device_publish(struct device *dev)
         driver_publication_discard(dev, cdev);
         return ret;
     }
-    cdev->devt = class_devt(cdev->class_type, cdev->index);
+    cdev->devt = class_device_has_file_protocol(cdev) && cdev->class_type == DEV_CLASS_NET
+        ? ((uint64_t)241 << 8) | cdev->index
+        : class_devt(cdev->class_type, cdev->index);
     /* A driver may pick the node name from probe() (device_set_devfs_name);
      * everything else gets the generated "<prefix><index>". */
     if (dev->devfs_name[0])
@@ -282,7 +284,8 @@ int class_device_has_devnode(const class_device_t *cdev)
 {
     return cdev && (cdev->class_type == DEV_CLASS_CHAR ||
                     cdev->class_type == DEV_CLASS_BLOCK ||
-                    cdev->class_type == DEV_CLASS_AUDIO);
+                    cdev->class_type == DEV_CLASS_AUDIO ||
+                    (cdev->class_type == DEV_CLASS_NET && class_device_has_file_protocol(cdev)));
 }
 
 uint8_t class_device_dirent_type(const class_device_t *cdev)

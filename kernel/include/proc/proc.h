@@ -142,6 +142,7 @@ typedef struct proc_cred {
 #define CAP_SETUID           7
 #define CAP_SETPCAP          8
 #define CAP_SYS_MODULE       16
+#define CAP_SYS_RAWIO        17
 #define CAP_SYS_CHROOT       18
 #define CAP_SYS_PTRACE       19
 #define CAP_SYS_NICE         23

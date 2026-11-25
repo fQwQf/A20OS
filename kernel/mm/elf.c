@@ -136,11 +136,16 @@ static int elf_validate_user_driver(int fd, const Elf64_Ehdr *eh)
             vfs_pread(fd, (char *)&desc, sizeof(desc), sh->sh_offset) !=
                 (int)sizeof(desc))
             return -ENOEXEC;
-        return a20_driver_descriptor_sane(&desc) &&
-               desc.placement == A20_DRIVER_PLACEMENT_USER_SERVICE &&
-               desc.type >= A20_DRIVER_TYPE_RTC &&
-               desc.type <= A20_DRIVER_TYPE_SECURITY && desc.name[0] ?
-               0 : -ENOEXEC;
+        if (!a20_driver_descriptor_sane(&desc) ||
+            desc.placement != A20_DRIVER_PLACEMENT_USER_SERVICE)
+            return -ENOEXEC;
+        if (desc.type >= A20_DRIVER_TYPE_RTC && desc.type <= A20_DRIVER_TYPE_SECURITY)
+            return 0;
+        /* Supervised station services use ordinary process credentials and
+         * open a kernel-published endpoint. They request no hardware grant. */
+        return desc.type == A20_DRIVER_TYPE_NET &&
+               desc.flags == A20_DRIVER_FLAG_SUPERVISED &&
+               !desc.resource_mask ? 0 : -ENOEXEC;
     }
     return -ENOEXEC;
 }

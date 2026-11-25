@@ -44,6 +44,7 @@ typedef struct class_device {
 } class_device_t;
 
 int class_device_publish(struct device *dev);
+bool class_device_has_file_protocol(const class_device_t *cdev);
 /* Stop new calls and notify the offline observer, without waiting for old
  * calls. Lifecycle owner then quiesces hardware before unpublish drains. */
 void class_device_mark_offline(struct device *dev);

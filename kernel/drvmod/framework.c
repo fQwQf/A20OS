@@ -32,6 +32,10 @@
 #include "drivers/core/firmware.h"
 #include "drvmod/drvmod.h"
 
+#include "drivers/gpio/firmware_input.h"
+#include "drivers/i2c/i2c.h"
+#include "net/stack.h"
+#include "proc/userns.h"
 #include "core/bootargs.h"
 #ifdef CONFIG_SHARED_DEVICE_CALL
 #include "core/shared_device_call.h"
@@ -298,6 +302,11 @@ uint64_t drv_clock_ticks(void)
     return clock_get_ticks();
 }
 
+bool drv_current_can_access_raw_io(void)
+{
+    return userns_capable(proc_current(), userns_init_ns(), CAP_SYS_RAWIO);
+}
+
 /* ---- unified driver core bridge ---- */
 
 int drv_driver_register(void *drv)
@@ -425,6 +434,7 @@ const struct drv_export drv_export_table[] = {
     { "driver_workqueue_destroy", driver_workqueue_destroy },
     { "driver_firmware_source_create", driver_firmware_source_create },
     { "driver_firmware_source_create_vfs", driver_firmware_source_create_vfs },
+    { "driver_firmware_source_open_directory", driver_firmware_source_open_directory },
     { "driver_firmware_source_get", driver_firmware_source_get },
     { "driver_firmware_source_put", driver_firmware_source_put },
     { "driver_firmware_load", driver_firmware_load },
@@ -499,6 +509,23 @@ const struct drv_export drv_export_table[] = {
      * where an interrupt would otherwise be claimed.  The export has to exist
      * even for a module that never polls: the loader rejects a package with an
      * unresolved symbol rather than let it load and misbehave. */
+    { "drv_current_can_access_raw_io", drv_current_can_access_raw_io },
+    { "driver_retry_deferred", driver_retry_deferred },
+    { "platform_device_register", platform_device_register },
+    { "platform_device_unregister", platform_device_unregister },
+    { "i2c_adapter_alloc_nr", i2c_adapter_alloc_nr },
+    { "i2c_adapter_add_for_device", i2c_adapter_add_for_device },
+    { "i2c_adapter_remove", i2c_adapter_remove },
+    { "i2c_adapter_get_for_device", i2c_adapter_get_for_device },
+    { "i2c_adapter_put", i2c_adapter_put },
+    { "gpio_firmware_input_get", gpio_firmware_input_get },
+    { "gpio_firmware_input_pending", gpio_firmware_input_pending },
+    { "net_stack_attach_interfaces", net_stack_attach_interfaces },
+    { "net_stack_device_hwaddr", net_stack_device_hwaddr },
+    { "proc_sleep_until", proc_sleep_until },
+    { "klog_record_only", klog_record_only },
+    { "memchr", memchr },
+    { "memmove", memmove },
     { "bootargs_get",         (void *)bootargs_get },
     /* A class driver that initialises its own instance (rather than being
      * handed one by a bus scan) has to publish it, or device_find_get_by_class()

@@ -154,4 +154,22 @@ int driver_firmware_source_create_vfs(vfile_t *directory,
     mntns_fileop_leave();
     return ret;
 }
+
+int driver_firmware_source_open_directory(const char *path,
+                                          struct driver_firmware_source **out)
+{
+    if (!out)
+        return -EINVAL;
+    *out = NULL;
+    int fd = vfs_open(path, O_RDONLY | O_DIRECTORY, 0);
+    if (fd < 0)
+        return fd;
+    vfile_t *directory = vfs_get_file_ref(fd);
+    vfs_close(fd);
+    if (!directory)
+        return -EBADF;
+    int rc = driver_firmware_source_create_vfs(directory, out);
+    vfs_put_file(directory);
+    return rc;
+}
 #endif

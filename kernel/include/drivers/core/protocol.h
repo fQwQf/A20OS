@@ -5,6 +5,8 @@
 #include "core/types.h"
 
 struct device;
+struct vfile;
+struct vfile_ops;
 /* One binding publication, shared with legacy class adapters. It is not a
  * device reference or a user capability, and never follows a later rebind. */
 typedef struct class_device driver_endpoint_t;
@@ -17,6 +19,15 @@ typedef struct class_device driver_endpoint_t;
 #define DRIVER_PROTOCOL_AUDIO   0x4132300000000006ULL
 #define DRIVER_PROTOCOL_NET_STATS 0x4132300000010001ULL
 #define DRIVER_PROTOCOL_DISPLAY_MAPPING 0x4132300000010002ULL
+#define DRIVER_PROTOCOL_DEVFS_FILE 0x4132300000010003ULL
+
+/* A class binding may publish a privileged character file under its name.
+ * The callbacks borrow the file while that binding is online. Unbind must
+ * discard any per-file state since close may occur after the binding stops. */
+struct driver_devfs_file_ops {
+    int (*open)(struct vfile *);
+    const struct vfile_ops *file;
+};
 
 struct driver_protocol_info {
     uint64_t id;
