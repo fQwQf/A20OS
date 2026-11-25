@@ -194,11 +194,13 @@ void a20_bsd_host_nic_token_freed(void *context)
     a20_bsd_executor_notify();
 }
 
-static int copy_mac(unsigned index, uint8_t out[6])
+static int read_device_properties(unsigned index, uint8_t mac[6], uint32_t *caps)
 {
     device_t *device = device_find_get_by_class(DEV_CLASS_NET, (int)index);
     class_device_t *binding = device ? class_device_ref_for_device(device) : NULL;
-    int result = binding ? class_net_copy_mac(binding, out) : -ENODEV;
+    int result = binding ? class_net_copy_mac(binding, mac) : -ENODEV;
+    if (result == 0)
+        *caps = class_net_caps(binding);
     class_device_put(binding);
     device_put(device);
     return result;
@@ -353,7 +355,9 @@ static int attach_one_nic(int slot, const a20_net_config_t *config,
     char address[16] = {0}, netmask[16] = {0}, broadcast[16] = {0};
     char gateway[16] = {0};
     uint8_t mac[6];
-    if (copy_mac(slot, mac) < 0) return -ENODEV;
+    uint32_t caps;
+    if (read_device_properties(slot, mac, &caps) < 0) return -ENODEV;
+    configured = configured && !(caps & NET_DEV_CAP_USER_IPV4);
     nics[slot].present = 1;
 
     attach_job_t job;

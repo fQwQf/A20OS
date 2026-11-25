@@ -78,6 +78,8 @@ static void protocol_progress(unsigned budget) {
     (void)budget;
     A20_LWIP_LANE_RX_POLL(budget);
     net_inet_bottom_half_process_all();
+    /* AF_PACKET users such as udhcpc can wait in poll() before recvmsg(). */
+    net_packet_bottom_half_process();
 }
 
 static void timer_tick(void) {
@@ -91,7 +93,7 @@ static void timer_tick(void) {
 }
 
 static int work_pending(void) {
-    return a20_lwip_rx_pending_any() || net_bh_any_pending();
+    return a20_lwip_rx_pending_any() || net_bh_any_pending() || net_packet_rx_pending();
 }
 
 static const net_backend_cycle_ops_t lwip_cycle_ops = {

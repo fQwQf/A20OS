@@ -255,7 +255,7 @@ static int start_dhcp(void)
         return -error;
     const char *script = access("/a20/wifi-dhcp", X_OK) == 0 ?
                          "/a20/wifi-dhcp" : "/bin/wifi-dhcp";
-    char *arguments[] = {"udhcpc", "-f", "-n", "-t", "5", "-O", "114", "-i", interface,
+    char *arguments[] = {"udhcpc", "-f", "-n", "-R", "-t", "5", "-O", "114", "-i", interface,
                          "-s", (char *)script, NULL};
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
