@@ -1,4 +1,4 @@
-//! Rust-owned bounded registry for ext4's currently open JBD2 transaction.
+//! Rust-owned growable registry for ext4's currently open JBD2 transaction.
 //!
 //! This owns transaction membership and its memory lifetime. The C ext4
 //! journal remains responsible for block I/O, checksum encoding and replay.
@@ -40,6 +40,7 @@ struct JournalTxn {
     blocks: *mut u64,
     count: u32,
     capacity: u32,
+    limit: u32,
     phase: u32,
 }
 
@@ -50,14 +51,16 @@ const CHECKPOINTED_NEEDS_LOG_CLEAR: u32 = 3;
 const LOG_CLEARED_NEEDS_RECOVER_CLEAR: u32 = 4;
 const FAULTED: u32 = 5;
 
+const ENOMEM: i32 = -12;
 const ENOSPC: i32 = -28;
 const EINVAL: i32 = -22;
 
 #[no_mangle]
-pub extern "C" fn a20_jbd2_txn_new(capacity: u32) -> *mut c_void {
-    if capacity == 0 || (capacity as usize) > usize::MAX / core::mem::size_of::<u64>() {
+pub extern "C" fn a20_jbd2_txn_new(limit: u32) -> *mut c_void {
+    if limit == 0 {
         return core::ptr::null_mut();
     }
+    let capacity = 1;
     let bytes = capacity as usize * core::mem::size_of::<u64>();
     let blocks = unsafe { alloc(bytes) }.cast::<u64>();
     if blocks.is_null() {
@@ -69,7 +72,7 @@ pub extern "C" fn a20_jbd2_txn_new(capacity: u32) -> *mut c_void {
         return core::ptr::null_mut();
     }
     unsafe {
-        txn.write(JournalTxn { blocks, count: 0, capacity, phase: COLLECTING });
+        txn.write(JournalTxn { blocks, count: 0, capacity, limit, phase: COLLECTING });
     }
     txn.cast()
 }
@@ -95,7 +98,22 @@ pub unsafe extern "C" fn a20_jbd2_txn_record(ptr: *mut c_void, block: u64) -> i3
     for i in 0..txn.count as usize {
         if unsafe { *txn.blocks.add(i) } == block { return 0; }
     }
-    if txn.count == txn.capacity { return ENOSPC; }
+    if txn.count == txn.capacity {
+        if txn.count == txn.limit { return ENOSPC; }
+        let next = txn.capacity.saturating_mul(2).min(txn.limit);
+        let Some(bytes) = (next as usize).checked_mul(core::mem::size_of::<u64>()) else {
+            return ENOMEM;
+        };
+        if bytes > isize::MAX as usize { return ENOMEM; }
+        let blocks = unsafe { alloc(bytes) }.cast::<u64>();
+        if blocks.is_null() { return ENOMEM; }
+        unsafe {
+            core::ptr::copy_nonoverlapping(txn.blocks, blocks, txn.count as usize);
+            free(txn.blocks.cast(), txn.capacity as usize * 8);
+        }
+        txn.blocks = blocks;
+        txn.capacity = next;
+    }
     unsafe { *txn.blocks.add(txn.count as usize) = block; }
     txn.count += 1;
     0
@@ -211,6 +229,23 @@ mod tests {
             assert_eq!(a20_jbd2_txn_mark_log_cleared(txn), 0);
             assert_eq!(a20_jbd2_txn_clear(txn), 0);
             assert_eq!(a20_jbd2_txn_count(txn), 0);
+            a20_jbd2_txn_free(txn);
+        }
+    }
+
+    #[test]
+    fn grows_without_preallocating_the_journal() {
+        let txn = a20_jbd2_txn_new(u32::MAX);
+        assert!(!txn.is_null());
+        unsafe {
+            for i in 0..520 {
+                assert_eq!(a20_jbd2_txn_record(txn, i), 0);
+            }
+            for i in 0..520 {
+                let mut block = 0;
+                assert_eq!(a20_jbd2_txn_block(txn, i, &mut block), 0);
+                assert_eq!(block, u64::from(i));
+            }
             a20_jbd2_txn_free(txn);
         }
     }

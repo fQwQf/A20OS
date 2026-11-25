@@ -138,19 +138,6 @@ static int ext4_sync_plan_flush_full(void *context)
     return bcache_sync_checked(sb->bc);
 }
 
-/* Enter journal commit through the cache's hook guard when that hook is the
- * active ext4 hook. Calling ext4_journal_commit() directly would make its
- * initial bcache_sync_checked() call the hook again while the outer commit
- * still holds a snapshot of the transaction. The nested commit can clear the
- * transaction, after which the outer commit would write that snapshot twice.
- */
-static int ext4_sync_commit_before_plan(ext4_sb_info_t *sb)
-{
-    if (sb && sb->bc && sb->journal &&
-        sb->bc->sync_hook == ext4_journal_sync_hook)
-        return bcache_sync_checked(sb->bc);
-    return ext4_journal_commit(sb);
-}
 #else
 
 /* Append every 4 KiB page covering [byte_start, byte_start + byte_len).
@@ -368,13 +355,6 @@ static int ext4_sync_add_data_extent(ext4_sb_info_t *sb, uint64_t physical,
     return 0;
 }
 
-static int ext4_sync_commit_before_plan(ext4_sb_info_t *sb)
-{
-    if (sb && sb->bc && sb->journal &&
-        sb->bc->sync_hook == ext4_journal_sync_hook)
-        return bcache_sync_checked(sb->bc);
-    return ext4_journal_commit(sb);
-}
 #endif
 
 int ext4_vn_sync(vnode_t *vn)
@@ -394,7 +374,7 @@ int ext4_vn_sync(vnode_t *vn)
      * explicitly here keeps the ordering visible at the call site and means
      * the page set collected below is only advisory -- the metadata it names
      * is already durable once this returns. */
-    int commit_ret = ext4_sync_commit_before_plan(sb);
+    int commit_ret = ext4_journal_sync(sb);
     if (commit_ret < 0)
         return commit_ret;
 
