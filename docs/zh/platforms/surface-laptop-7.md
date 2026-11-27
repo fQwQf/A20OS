@@ -5,6 +5,21 @@
 `microsoft,romulus13` / `qcom,x1e80100`。真机已从 USB-C 启动 XFCE，
 通过内置 WCN7850 扫描、关联真实接入点并取得 DHCP 租约。用户确认桌面可以上网。
 
+## 板型、平台与无线驱动
+
+四个 Surface 实例都选择 `board = "arm-pc"` 和 `[machine] platform = "surface-laptop-7"`。实例名及镜像名沿用原名。定位实现时可按下表从上往下查。
+
+| 位置（相对仓库根目录） | 负责的工作 |
+| --- | --- |
+| `kernel/arch/aarch64/boards/arm-pc/` | AArch64 PC 的板入口、GICv3、定时器和 PSCI。从选定的机器配置取得启动内存布局、CPU 拓扑和设备枚举钩子。当前提供 Romulus13 机器配置。 |
+| `kernel/drivers/platform/surface-laptop-7/` | Romulus13 的资源表、键盘、触控板和 USB。无线绑定负责 RPMh、时钟、QMP PHY、WLAN_EN、PERST#、PCIe4、MSI 接收及 DMA 映射。PCIe PHY 表和许可在这里，构建仍将表单独打包为 `wcn7850-phy.bin`。 |
+| `kernel/drivers/net/wireless/wcn7850/` | 芯片 BAR 软件复位、BHI/BHIE、MHI、QRTR/QMI、板数据选择、WMI/HTT 和收发队列。`wcn7850_runtime.c` 从 IPCR 启动推进到 station 就绪，`wcn7850_bus.h` 声明芯片使用的总线接口。 |
+| `user/wifi/` | `wcn7850d.c` 连接内核 transport，处理监管域、事件和射频状态。`station_network.c` 与 Legion 的 `rtw89d.c` 共用，实现控制请求、扫描结果编码、关联复用和 DHCP 生命周期。 |
+
+平台绑定先建立端点可用的 DMA 域，再把启动区的 CPU 指针和设备地址交给 MHI。后续队列通过总线接口取得设备地址与 MSI 消息。Romulus 的 SMMU 由 A20OS 接管时，映射由 `surface_pcie_smmu.c` 建立；由固件持有时，绑定使用实际分配的低地址缓冲区，固件内部页表仍不可见。停止时须先确认端点不再执行 DMA，随后才能释放已发布的缓冲区或开始下一代 station。
+
+部署仍使用两种包。桌面实例把 USB 启动所需模块留在 RAMFS，把平台绑定与芯片代码链接成 `/lib/drivers/surface-wcn7850.a20drv`，由驱动管理器加载。OpenRC 启动独立的 `/lib/drivers/wcn7850-station.a20drv`。另一个平台要接入同一芯片，需提供相应的总线、供电和复位实现，以及该机器的校准数据。
+
 ## 构建并连接桌面 Wi-Fi
 
 从仓库根目录运行。将 `fw` 设为包含 `ath12k/WCN7850/hw2.0/` 的
@@ -43,6 +58,8 @@ Firefox 打开外部 HTTPS 页面。实际接口名以当次输出为准。
 | 同两次启动的 `WIFI.LOG` | 分别扫描到 23 和 34 个结果，在 2437 MHz 和 5260 MHz 关联开放热点，状态为 `authorized=1`，取得 DHCP 租约，均有双向收发计数。 |
 | Firefox | 真机日志记录了 Firefox 进程，用户确认联网可用。保留了外部 HTTPS 页面截图及正常证书校验记录的测试使用 AArch64 QEMU、XFCE 和 virtio-net。 |
 | 加密热点 | 模拟 AP 验证了 WPA2 四次握手、WPA3 SAE、密钥安装和加密数据收发。上述两次真机连接使用开放热点；实体 AP 的密钥协商仍缺单独记录。 |
+
+目录重构后的回归使用临时镜像。Surface 桌面配置构建出 AArch64 EFI、内核模块和 station 包，并在小型 ext4 根分区逐项读回无线包及固件。QEMU SMMUv3/PCIe EDU 验证 DMA；独立的 CE 测试替换了 MSI 地址、消息数据及 DMA 地址。AArch64 QEMU 的模拟 AP 测试覆盖 WPA2、WPA3 和帧收发。表中的真实热点、DHCP 和桌面上网记录均来自重构前的 Surface 启动。
 
 排障时在 `A20OSLOG` 上按 `CURRENT` 和启动 ID 选取内核记录，再查
 `WIFI.LOG` 中同一 `service starting boot=…` 段。从 MSI、AMSS/M0、
