@@ -101,6 +101,12 @@ tools/a20 deploy x86_64-laptop-uefi \
 [DRM] present handle=... 1280x800 ...
 ```
 
+## Legion 无线服务与 Surface 共用的部分
+
+RTL8852BE 的 PCI 内核模块是 `/lib/drivers/rtw89-pci.a20drv`，OpenRC 运行 `/lib/drivers/rtw89-station.a20drv`。`user/wifi/rtw89d.c` 负责 Realtek 设备访问、收发及状态转换。两台机器的控制套接字请求和 DHCP 现在都进入 `user/wifi/station_network.c`。相同 SSID 和安全类型的已授权连接会复用关联；租约失效时只重新取得地址。桌面显示的 IPv4 地址须同时匹配接口地址和当前 DHCP 租约。
+
+本次 QEMU q35/OVMF 回归从 xHCI USB 盘启动，挂载小型 ext4 测试根分区，加载 `rtw89-pci.a20drv`，在切换根目录后检查 station 包和桌面无线命令可执行，最后进入 ACPI S5。此回归使用模拟 USB 控制器，射频协议的模型覆盖范围见 [Surface 无线回归](surface-laptop-7.md#硬件模型和协议回归)。
+
 ## 自动验证
 
 ```sh
