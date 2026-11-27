@@ -96,7 +96,7 @@ def main():
               ("rtw89_wpabuf", "rtw89_hostap", "rtw89_sae", "rtw89_crypto")]
     units += [(source / "tools/hosttest/selftest.c", driver)]
     units += [(port / name, ["-I" + str(wireless), "-I" + str(ROOT / "kernel/include")])
-              for name in ("runtime.c", "firmware.c", "rtw89d.c")]
+              for name in ("runtime.c", "firmware.c", "station_network.c", "rtw89d.c")]
     assembly = out / "firmware_blob.S"
     assembly.write_text('.section .rodata\n.global a20_rtw89_firmware_begin\n'
                         'a20_rtw89_firmware_begin:\n.incbin "' + str(firmware) +

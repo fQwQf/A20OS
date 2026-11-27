@@ -719,7 +719,7 @@ $(BUILD_DIR)/wifi: wifi/wifi.c wifi/control.h | build_dir musl_prepare
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(CRT_START) wifi/wifi.c $(CRT_END) $(LIBC)
 
 $(BUILD_DIR)/wcn7850d: $(wildcard wifi/wcn7850*.c wifi/wcn7850*.h wifi/compat/*/*.h wifi/compat/*.[ch] wifi/compat/*.patch) \
-                      wifi/runtime.c ../tools/drivers/build_wifi_station.py external/rtw89/Makefile | build_dir musl_prepare
+                      wifi/runtime.c wifi/control.h wifi/station_network.c wifi/station_network.h ../tools/drivers/build_wifi_station.py external/rtw89/Makefile | build_dir musl_prepare
 	@test "$(ARCH)" = aarch64
 	$(PYTHON) ../tools/drivers/build_wifi_station.py --arch "$(ARCH)" --cc "$(CC)" \
 		--ar "$(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_PREFIX)llvm-ar$(LLVM_SUFFIX),$(CROSS_COMPILE)ar)" \

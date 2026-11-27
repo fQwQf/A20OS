@@ -4,6 +4,7 @@
 #define unlink test_unlink
 #define fopen test_fopen
 #define open test_open
+#include "../../../user/wifi/station_network.c"
 #include "../../../user/wifi/wcn7850d.c"
 #undef open
 #undef fopen
@@ -113,10 +114,10 @@ static void test_regulatory_replay(void)
 static void test_lease(void)
 {
     char status[256];
-    snprintf(interface,sizeof(interface),"lo");
-    dhcp_pid=42;
+    snprintf(network.interface,sizeof(network.interface),"lo");
+    network.dhcp_pid=42;
     interrupted=true;
-    assert(dhcp_running() && !cleared);
+    assert(wifi_dhcp_running(&network) && !cleared);
     strcpy(lease_contents,"192.0.2.12\n");
     status_text(status,sizeof(status));
     assert(strstr(status,"ip=none"));
@@ -125,26 +126,59 @@ static void test_lease(void)
     assert(strstr(status,"ip=127.0.0.1"));
     exited=true;
     status_text(status,sizeof(status));
-    assert(strstr(status,"ip=none") && !dhcp_pid && cleared==3);
+    assert(strstr(status,"ip=none") && !network.dhcp_pid && cleared==3);
     puts("PASS: stale or mismatched DHCP leases and captive portal information never mark Wi-Fi online");
 }
 
 static void test_reconnect_security(void)
 {
     struct wifi_command command = {.ssid_length=4,.ssid="test"};
-    memcpy(joined_ssid,command.ssid,command.ssid_length);
-    joined_ssid_length=command.ssid_length;
-    joined_with_password=false;
-    dhcp_pid=42;
+    memcpy(network.joined_ssid,command.ssid,command.ssid_length);
+    network.joined_ssid_length=command.ssid_length;
+    network.joined_with_password=false;
+    network.dhcp_pid=42;
     exited=false;
-    assert(!connect_network(&command) && !scans && !leaves);
-    dhcp_pid=0;
+    assert(!wifi_connect_network(&network, &command) && !scans && !leaves);
+    network.dhcp_pid=0;
     command.password_length=8;
-    assert(connect_network(&command)==-EAGAIN && scans==1 && leaves==1);
+    assert(wifi_connect_network(&network, &command)==-EAGAIN && scans==1 && leaves==1);
     puts("PASS: selecting the protected hotspot leaves an existing open association with the same SSID");
 }
 
+static int scan_report(struct wifi_scan_report *report)
+{
+    const uint8_t ssid[] = {'A', 0, 0xff};
+    wifi_scan_result(report, ssid, sizeof(ssid), -41, 5180, 2);
+    wifi_scan_result(report, "", 0, -72, 2412, 0);
+    return 0;
+}
+
+static void test_control_socket(void)
+{
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    struct wifi_command cmd = {.version = WIFI_COMMAND_VERSION, .operation = WIFI_SCAN_JSON};
+    assert(!wifi_write_full(pair[0], &cmd, sizeof(cmd)));
+    wifi_handle_command(pair[1], &network, status_text, scan_report);
+    struct wifi_reply reply;
+    assert(!wifi_read_full(pair[0], &reply, sizeof(reply)) && !reply.result);
+    const char expected[] =
+        "[{\"ssid_hex\":\"4100ff\",\"signal\":-41,\"frequency\":5180,\"security\":2},"
+        "{\"ssid_hex\":\"\",\"signal\":-72,\"frequency\":2412,\"security\":0}]";
+    char text[sizeof(expected)] = {0};
+    assert(reply.length == sizeof(expected) - 1);
+    assert(!wifi_read_full(pair[0], text, reply.length) && !strcmp(expected, text));
+    cmd.ssid_length = sizeof(cmd.ssid) + 1;
+    assert(!wifi_write_full(pair[0], &cmd, sizeof(cmd)));
+    wifi_handle_command(pair[1], &network, status_text, scan_report);
+    assert(!wifi_read_full(pair[0], &reply, sizeof(reply)) && reply.result == -EINVAL && !reply.length);
+    close(pair[0]);
+    close(pair[1]);
+    puts("PASS: control socket preserves binary and hidden SSIDs and rejects invalid lengths");
+}
+
 int main(void){
+    test_control_socket();
     test_regulatory_replay();
     pthread_t t;atomic_store(&station_live,true);atomic_store(&last_auth_error,-EACCES);
     assert(!pthread_create(&t,NULL,publisher,NULL));

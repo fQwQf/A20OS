@@ -109,7 +109,7 @@ def main():
         radio_units = [(port / "wcn7850_station.c", flags)]
         radio_units += [(port / f"{name}.c", []) for name in
                         ("wcn7850_protocol", "wcn7850_frame", "wcn7850_regulatory",
-                         "wcn7850_transport", "runtime", "wcn7850d")]
+                         "wcn7850_transport", "runtime", "station_network", "wcn7850d")]
         extra = ["-I" + str(port), "-I" + str(ROOT / "kernel/include")]
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
             radio_results = list(pool.map(compile_unit, [(src, opts + extra) for src, opts in radio_units]))
