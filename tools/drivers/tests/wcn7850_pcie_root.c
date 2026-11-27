@@ -1,3 +1,4 @@
+#include "surface_pcie_smmu.h"
 /* Cold DesignWare setup and a warm UEFI handoff on the dedicated WLAN port. */
 #include <assert.h>
 #include <stdint.h>
@@ -124,7 +125,7 @@ void *driver_dma_buffer_data(const struct driver_dma_buffer *buffer)
  return (void *)buffer;
 }
 
-int surface_wcn_chip_reset(struct surface_wcn_pcie *p)
+int wcn7850_chip_reset(struct wcn7850_bus *p, struct wcn7850_reset *reset)
 {
  assert(surface_pcie_dma_ready(&p->dma) && p->dma.firmware_owned);
  assert(!!(cfg[1] & MASTER) == early_master_expected);
@@ -140,20 +141,20 @@ int surface_wcn_chip_reset(struct surface_wcn_pcie *p)
  return 0;
 }
 
-int surface_wcn_chip_reset_finish(struct surface_wcn_pcie *p)
+int wcn7850_chip_reset_finish(struct wcn7850_bus *p, struct wcn7850_reset *reset)
 {
  (void)p;
  return 0;
 }
 
-int surface_wcn_mhi_reset_for_boot(volatile uint8_t *mmio)
+int wcn7850_mhi_reset_for_boot(volatile uint8_t *mmio)
 {
  assert(mmio == (void *)bar && pbl_resets == 1 && !(cfg[EP_MSI_CAP/4] & MSI_ENABLE));
  boot_reset_done = true;
  return 0;
 }
 
-int surface_wcn_mhi_boot(volatile uint8_t *mmio, void *arena, uint32_t dma,
+int wcn7850_mhi_boot(volatile uint8_t *mmio, void *arena, uint32_t dma,
                          const void *image, size_t length, const bool *closing,
                          bool *dma_published)
 {
@@ -188,14 +189,14 @@ int surface_wcn_mhi_boot(volatile uint8_t *mmio, void *arena, uint32_t dma,
  return 0;
 }
 
-int surface_wcn_mhi_reset(volatile uint8_t *mmio)
+int wcn7850_mhi_reset(volatile uint8_t *mmio)
 {
  assert(mmio == (void *)bar);
  resets++;
  return reset_stuck ? -ETIMEDOUT : 0;
 }
 
-int surface_pcie_smmu_stop(struct surface_pcie_smmu *dma)
+int surface_pcie_smmu_stop(struct wcn7850_dma *dma)
 {
  assert(!(cfg[1] & MASTER));
  if (boot_reset_done)
@@ -204,7 +205,7 @@ int surface_pcie_smmu_stop(struct surface_pcie_smmu *dma)
  dma->arena_dma = 0;
  return 0;
 }
-static struct surface_wcn_pcie setup(void){
+static struct wcn7850_bus setup(void){
  memset(dbi,0,sizeof(dbi));writes=fail_at=0;
  memset(atu,0,sizeof(atu));
  dbi[0]=0x011117cb;dbi[4/4]=1U<<20;dbi[0x34/4]=0x70;dbi[0x70/4]=0x10;
@@ -212,7 +213,7 @@ static struct surface_wcn_pcie setup(void){
  dbi[0x100/4]=0x18010001;dbi[0x180/4]=0x00010019;
  dbi[0x890/4]=0x03002001;dbi[0x8a8/4]=0x01ffffff;dbi[0x8ac/4]=0x80000000;
  dbi[0x900/4]=0xffffffffU;
- return (struct surface_wcn_pcie){.dbi=(void*)dbi,.atu=(void*)atu};
+ return (struct wcn7850_bus){.dbi=(void*)dbi,.atu=(void*)atu};
 }
 
 static void test_inbound_windows(void)
@@ -220,7 +221,7 @@ static void test_inbound_windows(void)
  unsigned first = SURFACE_WCN_ATU_INBOUND_CTRL2 / 4;
  unsigned last = first + (SURFACE_WCN_ATU_WINDOWS - 1) * SURFACE_WCN_ATU_STRIDE / 4;
  unsigned expected = 1U | (1U << (SURFACE_WCN_ATU_WINDOWS - 1));
- struct surface_wcn_pcie p = setup();
+ struct wcn7850_bus p = setup();
  atu[first] = ENABLE | 0x80;
  atu[last] = ENABLE | 0x40;
  assert(!surface_wcn_pcie_setup_root(&p) && p.inbound_owned == expected);
@@ -251,9 +252,9 @@ static void setup_endpoint_msi(uint32_t format)
  cfg[data+2] = 0x89abcdefU;
 }
 
-static struct surface_wcn_pcie setup_handoff(void)
+static struct wcn7850_bus setup_handoff(void)
 {
- struct surface_wcn_pcie p = setup();
+ struct wcn7850_bus p = setup();
  memset(atu, 0, sizeof(atu));
  memset(cfg, 0, sizeof(cfg));
  memset(bar, 0, sizeof(bar));
@@ -272,7 +273,7 @@ static struct surface_wcn_pcie setup_handoff(void)
  p.mem = (void *)bar;
  p.parf = (void *)parf;
  p.pcs = (void *)pcs;
- p.dma = (struct surface_pcie_smmu){.arena = (void *)1, .arena_dma = 0xde800000,
+ p.dma = (struct wcn7850_dma){.arena = (void *)1, .arena_dma = 0xde800000,
                                    .firmware_owned = true};
  dbi[0x900/4] = 0xffffffffU;
  dbi[0x80/4] = (1U << 29) | (2U << 20) | (3U << 16) | RCB_128;
@@ -308,12 +309,12 @@ static void test_handoff(void)
 {
  static const char image[] = "firmware";
  uint32_t original[sizeof(atu)/sizeof(*atu)];
- struct surface_wcn_pcie p = setup_handoff();
+ struct wcn7850_bus p = setup_handoff();
  memcpy(original, atu, sizeof(original));
  assert(!surface_wcn_pcie_boot(&p, &power, image, sizeof(image)));
  assert(boot_attempts == 1 && pbl_resets == 1 && p.dma.firmware_owned);
  dbi[SURFACE_WCN_PCIE_MSI_STATUS/4] = 0x80000081U;
- assert(!surface_wcn_pcie_poll_msi(&p));
+ assert(!wcn7850_bus_poll_msi(&p));
  assert(dbi[SURFACE_WCN_PCIE_MSI_STATUS/4] == 0x80000000U);
  assert(!surface_wcn_pcie_restore(&p) && resets == 1 && !p.dma.arena);
  assert(!memcmp(original, atu, sizeof(original)));
@@ -424,7 +425,7 @@ static void test_handoff(void)
  puts("PASS: firmware CFG0/BAR remap, endpoint BME/MSI draining and MHI handoff with both windows restored");
 }
 int main(void){
- struct surface_wcn_pcie p=setup();assert(!surface_wcn_pcie_setup_root(&p));
+ struct wcn7850_bus p=setup();assert(!surface_wcn_pcie_setup_root(&p));
  assert(dbi[0x710/4]==(3U<<16|1U<<5));assert((dbi[0x7c/4]&0x7ff)==0x23);
  assert(dbi[8/4]==0x06040000&&dbi[0x10/4]==4&&dbi[0x8bc/4]==0xa0);
  assert(dbi[0x18c/4] == 0x55555555 && dbi[0x890/4] == 0x2000);

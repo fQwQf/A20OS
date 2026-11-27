@@ -16,7 +16,7 @@ include components/drivers.mk
 # desktop keeps touch and radio packages on the distro filesystem.
 SURFACE_MODULE_NAMES := $(filter surface-%.a20drv,$(DRVMOD_MODULES))
 DRVMOD_MODULES := $(filter-out $(SURFACE_MODULE_NAMES),$(DRVMOD_MODULES))
-ifeq ($(BOARD),surface-laptop-7)
+ifeq ($(BOARD):$(ARM_PC_MACHINE),arm-pc:surface-laptop-7)
 SURFACE_BOOT_MODULES := surface-keyboard.a20drv
 SURFACE_INPUT_MODULES :=
 ifeq ($(SURFACE_GUI),1)
@@ -165,26 +165,30 @@ $(BUILD_DIR)/rootfs-drivers/%.o: $(DRVMOD_BUILD_DIR)/%.a20drv
 	cd $(DRVMOD_BUILD_DIR) && $(OBJCOPY) -I binary -O $(word 1,$(EARLY_DRIVER_BFD)) -B $(word 3,$(EARLY_DRIVER_BFD)) \
 		--rename-section .data=.rodata.rootfs_drivers,alloc,load,readonly,data,contents $*.a20drv $(abspath $@)
 
-ifeq ($(BOARD),surface-laptop-7)
-SURFACE_MODULE_FLAGS := -O2 -I$(BOARD_INCLUDE_DIR) -mgeneral-regs-only -fno-builtin -fno-stack-protector \
+ifeq ($(BOARD):$(ARM_PC_MACHINE),arm-pc:surface-laptop-7)
+SURFACE_MODULE_FLAGS := -O2 -I$(BOARD_INCLUDE_DIR) -I$(ARM_PC_MACHINE_DIR) -I$(WCN7850_DIR) -mgeneral-regs-only -fno-builtin -fno-stack-protector \
     $(if $(filter 1,$(SURFACE_GUI)),-DCONFIG_SURFACE_GUI) \
     $(if $(filter 1,$(SURFACE_DRIVERS)),-DCONFIG_SURFACE_DRIVERS) \
     $(if $(filter 1,$(SURFACE_TOUCHPAD)),-DCONFIG_SURFACE_TOUCHPAD) \
     $(if $(filter 1,$(WIFI_WCN7850)),-DCONFIG_WIFI_WCN7850)
 DRVMOD_CFLAGS += -UCONFIG_NR_CPUS -DCONFIG_NR_CPUS=$(NR_CPUS) $(SURFACE_MODULE_FLAGS)
 
-SURFACE_WCN_SRCS := $(filter-out $(BOARD_DRIVER_DIR)/surface_wcn.c $(BOARD_DRIVER_DIR)/surface_wcn_mmio_policy.c, \
-                     $(wildcard $(BOARD_DRIVER_DIR)/surface_wcn*.c)) $(BOARD_DRIVER_DIR)/surface_pcie_smmu.c
+SURFACE_WCN_SRCS := $(addprefix $(ARM_PC_MACHINE_DIR)/,surface_wcn_platform.c surface_wcn_pcie.c surface_wcn_power.c surface_pcie_smmu.c wcn7850_bus.c) \
+                    $(wildcard $(WCN7850_DIR)/*.c)
 SURFACE_PACKAGE_SRCS_touchpad := surface_qspi.c surface_heatmap.c
 SURFACE_PACKAGE_SRCS_wcn7850 := $(notdir $(SURFACE_WCN_SRCS))
 SURFACE_MODULE_BUILD_DIR := $(DRVMOD_BUILD_DIR)/surface
 
-$(SURFACE_MODULE_BUILD_DIR)/%.o: $(BOARD_DRIVER_DIR)/%.c $(DRVMOD_BUILD_FLAGS)
+$(SURFACE_MODULE_BUILD_DIR)/%.o: $(ARM_PC_MACHINE_DIR)/%.c $(DRVMOD_BUILD_FLAGS)
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(SURFACE_MODULE_BUILD_DIR)/%.o: $(WCN7850_DIR)/%.c $(DRVMOD_BUILD_FLAGS)
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
 SURFACE_ENTRY_OBJS := $(patsubst surface-%.a20drv,$(SURFACE_MODULE_BUILD_DIR)/entry-%.o,$(SURFACE_MODULE_NAMES))
-$(SURFACE_ENTRY_OBJS): $(SURFACE_MODULE_BUILD_DIR)/entry-%.o: $(BOARD_DRIVER_DIR)/module.c $(DRVMOD_BUILD_FLAGS)
+$(SURFACE_ENTRY_OBJS): $(SURFACE_MODULE_BUILD_DIR)/entry-%.o: $(ARM_PC_MACHINE_DIR)/module.c $(DRVMOD_BUILD_FLAGS)
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -DSURFACE_PACKAGE_$(shell printf '%s' '$*' | tr '[:lower:]-' '[:upper:]_') -c $< -o $@
 

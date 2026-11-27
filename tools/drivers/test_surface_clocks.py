@@ -7,7 +7,7 @@ import shlex
 import subprocess
 
 ROOT=Path(__file__).resolve().parents[2]
-BOARD=ROOT/"kernel/arch/aarch64/boards/surface-laptop-7"
+BOARD=ROOT/"kernel/drivers/platform/surface-laptop-7"
 
 def main():
     parser=argparse.ArgumentParser(__doc__)
@@ -18,7 +18,7 @@ def main():
     # must use its protocol, since a duplicate MMIO claim prevents probing.
     shared=((0x152000,0x152033),(0x100000,0x10001b))
     pattern=r"\{\s*(RES_MMIO|FW_RESOURCE_MEMORY),\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+|[0-9]+)"
-    for path in (BOARD/"board.c",BOARD/"drivers/surface_wcn.c"):
+    for path in (BOARD/"machine.c",BOARD/"surface_wcn.c"):
         for kind,start,last in re.findall(pattern,path.read_text()):
             first=int(start,16)
             end=int(last,0) if kind=="RES_MMIO" else first+int(last,0)-1

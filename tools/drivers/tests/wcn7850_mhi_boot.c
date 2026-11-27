@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "core/errno.h"
-#include "surface_wcn_mhi.h"
+#include "wcn7850_mhi.h"
 #include "surface_pcie_smmu.h"
 #define BAR 0x7c400000UL
 #define BHI 0x100U
@@ -164,8 +164,8 @@ static int boot_after_reset(volatile uint8_t *bar, void *memory, uint32_t addres
                             const void *image, size_t bytes, const bool *cancel,
                             bool *published)
 {
-    assert(!surface_wcn_mhi_reset_for_boot(bar));
-    return surface_wcn_mhi_boot(bar, memory, address, image, bytes, cancel, published);
+    assert(!wcn7850_mhi_reset_for_boot(bar));
+    return wcn7850_mhi_boot(bar, memory, address, image, bytes, cancel, published);
 }
 static int receive_packet(void *opaque, const void *packet, size_t bytes)
 {
@@ -179,7 +179,7 @@ static void test_ipcr(const void *image, size_t bytes)
 {
     setup();
     assert(!boot_after_reset((void *)BAR, arena, dma_base, image, bytes, NULL, &dma_published));
-    assert(!surface_wcn_mhi_ipcr_start((void *)BAR, arena));
+    assert(!wcn7850_mhi_ipcr_start((void *)BAR, arena));
     assert(command_count == 2);
     struct mhi_test_context *channels = dma(regs[0x58 / 4], sizeof(*channels) * 128);
     assert(channels[20].event_ring == 1 && channels[21].event_ring == 1);
@@ -189,13 +189,13 @@ static void test_ipcr(const void *image, size_t bytes)
     assert(events[0].event_ring == 1 && events[1].event_ring == 2);
     assert(events[0].config == 0 && events[1].config == (1U << 16));
 
-    assert(!surface_wcn_mhi_send((void *)BAR, arena, "QRTR", 4));
+    assert(!wcn7850_mhi_send((void *)BAR, arena, "QRTR", 4));
     struct mhi_test_tre *tx = dma(channels[20].read, sizeof(*tx));
     assert(tx->data == 4 && !memcmp(dma(tx->ptr, tx->data), "QRTR", 4));
     assert(tx_doorbells == 1);
     regs[0x48 / 4] = 0x301;
     post_event(0, (struct mhi_test_tre){.data = 3U << 24, .flags = 0x20U << 16});
-    assert(!surface_wcn_mhi_poll((void *)BAR, arena, NULL, NULL));
+    assert(!wcn7850_mhi_poll((void *)BAR, arena, NULL, NULL));
     assert(wake_recoveries == 1 && tx_doorbells == 2);
 
     post_event(1, (struct mhi_test_tre){.data = 6U << 24, .flags = 20U << 24 | 0x22U << 16});
@@ -206,9 +206,9 @@ static void test_ipcr(const void *image, size_t bytes)
     post_event(1, (struct mhi_test_tre){.ptr = channels[21].read, .data = 2U << 24 | 4,
                                       .flags = 21U << 24 | 0x22U << 16});
     unsigned delivered = 0;
-    assert(!surface_wcn_mhi_poll((void *)BAR, arena, receive_packet, &delivered));
+    assert(!wcn7850_mhi_poll((void *)BAR, arena, receive_packet, &delivered));
     assert(tx_doorbells == 3 && delivered == 1);
-    assert(!surface_wcn_mhi_send((void *)BAR, arena, "next", 4));
+    assert(!wcn7850_mhi_send((void *)BAR, arena, "next", 4));
     post_event(1, (struct mhi_test_tre){.ptr = channels[20].base + sizeof(*tx), .data = 4U << 24 | 4,
                                       .flags = 20U << 24 | 0x22U << 16});
     post_event(1, (struct mhi_test_tre){.ptr = channels[21].base + sizeof(*rx), .data = 3U << 24 | 9000,
@@ -217,11 +217,11 @@ static void test_ipcr(const void *image, size_t bytes)
     memcpy(dma(rx->ptr, 4), "QRTR", 4);
     post_event(1, (struct mhi_test_tre){.ptr = channels[21].base + 2 * sizeof(*rx), .data = 2U << 24 | 4,
                                       .flags = 21U << 24 | 0x22U << 16});
-    assert(!surface_wcn_mhi_poll((void *)BAR, arena, receive_packet, &delivered));
+    assert(!wcn7850_mhi_poll((void *)BAR, arena, receive_packet, &delivered));
     assert(delivered == 2);
-    assert(!surface_wcn_mhi_send((void *)BAR, arena, "next", 4));
+    assert(!wcn7850_mhi_send((void *)BAR, arena, "next", 4));
     post_event(0, (struct mhi_test_tre){.data = 3U << 24, .flags = 0x40U << 16});
-    assert(surface_wcn_mhi_poll((void *)BAR, arena, NULL, NULL) == -EIO);
+    assert(wcn7850_mhi_poll((void *)BAR, arena, NULL, NULL) == -EIO);
     puts("PASS: MHI BHI/BHIE to IPCR channel start and duplex transfer, bandwidth hints, M1/M2 wake and doorbell replay");
 }
 
@@ -230,7 +230,7 @@ static void test_packaged_firmware(const char *path)
     FILE *file = fopen(path, "rb");
     assert(file && !fseek(file, 0, SEEK_END));
     long size = ftell(file);
-    assert(size > SEGMENT && size <= SURFACE_WCN_MHI_FW_MAX);
+    assert(size > SEGMENT && size <= WCN7850_MHI_FW_MAX);
     assert(!fseek(file, 0, SEEK_SET));
     uint8_t *image = malloc(size);
     assert(image && fread(image, 1, size, file) == (size_t)size);
@@ -261,8 +261,8 @@ static void test_packaged_firmware(const char *path)
 
 int main(int argc, char **argv){
  assert(!posix_memalign((void **)&arena,4096,SURFACE_PCIE_DMA_SIZE));uint8_t *image=calloc(1,SEGMENT+1280);assert(image);memcpy(image,"\177ELF",4);
- setup();assert(surface_wcn_mhi_boot((void*)BAR,arena+1,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,NULL,&dma_published)==-EINVAL&&!reads);
- assert(surface_wcn_mhi_boot((void*)BAR,NULL,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,NULL,&dma_published)==-EINVAL&&!reads);
+ setup();assert(wcn7850_mhi_boot((void*)BAR,arena+1,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,NULL,&dma_published)==-EINVAL&&!reads);
+ assert(wcn7850_mhi_boot((void*)BAR,NULL,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,NULL,&dma_published)==-EINVAL&&!reads);
  setup();bhi_delay=3500;bhie_delay=4200;
  reset_waits_for_bhi=true;
  assert(!boot_after_reset((void*)BAR,arena,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,&closing,&dma_published));
@@ -306,10 +306,10 @@ int main(int argc, char **argv){
  assert(boot_after_reset((void*)BAR,arena,dma_base,image,SEGMENT+1280,NULL,&dma_published)==-EIO);
  assert(!dma_published && !bhi_at && !bhie_at && bhi_source_reads==6);
  puts("PASS: BHI does not give the device DMA ownership when the source address write was lost");
- setup();closing=true;assert(surface_wcn_mhi_boot((void*)BAR,arena,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,&closing,&dma_published)==-ESHUTDOWN&&!reads);
+ setup();closing=true;assert(wcn7850_mhi_boot((void*)BAR,arena,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,&closing,&dma_published)==-ESHUTDOWN&&!reads);
  setup();bhi_delay=10000;cancel_at=17;
  assert(boot_after_reset((void*)BAR,arena,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,&closing,&dma_published)==-ESHUTDOWN&&elapsed==17&&!bhie_at&&dma_published);
- assert(!surface_wcn_mhi_reset((void*)BAR)); /* teardown still progresses with closing set */
+ assert(!wcn7850_mhi_reset((void*)BAR)); /* teardown still progresses with closing set */
  setup();bhie_delay=10000;cancel_at=19;
  assert(boot_after_reset((void*)BAR,arena,SURFACE_PCIE_DMA_BASE,image,SEGMENT+1280,&closing,&dma_published)==-ESHUTDOWN&&elapsed==19&&bhie_at&&dma_published);
  setup();stuck=true;

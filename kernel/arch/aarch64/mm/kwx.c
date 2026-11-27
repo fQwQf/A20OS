@@ -177,7 +177,7 @@ void arch_kernel_wx_finalize(void)
                    (SURFACE_AOP_CMD_DB_BASE % PMD_SIZE) +
                        SURFACE_AOP_CMD_DB_SIZE <= PMD_SIZE &&
                    SURFACE_AOP_CMD_DB_BASE / PMD_SIZE <
-                       SURFACE_KERNEL_BASE / PMD_SIZE,
+                       ARM_PC_KERNEL_BASE / PMD_SIZE,
                    "Surface command DB must occupy pages of one block below the kernel");
     uint64_t *db_l3 = frame_alloc();
     if (!db_l3)

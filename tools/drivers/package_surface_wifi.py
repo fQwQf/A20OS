@@ -16,7 +16,7 @@ import tempfile
 import zlib
 
 ROOT=Path(__file__).resolve().parents[2]
-BOARD = ROOT / "kernel/arch/aarch64/boards/surface-laptop-7"
+CHIP = ROOT / "kernel/drivers/net/wireless/wcn7850"
 SURFACE_BOARD_NAME = (
     "bus=pci,vendor=17cb,device=1107,subsystem-vendor=17cb,"
     "subsystem-device=1107,qmi-chip-id=2,qmi-board-id=255"
@@ -32,9 +32,9 @@ def board_entries(path):
     with tempfile.TemporaryDirectory(prefix="a20-wcn-board-") as temporary:
         library = Path(temporary) / "board.so"
         subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-DCONFIG_SURFACE_DRIVERS",
-                        "-I" + str(ROOT / "kernel/include"), "-I" + str(BOARD),
-                        str(BOARD / "drivers/surface_wcn_board.c"), "-o", str(library)], check=True)
-        find = ctypes.CDLL(str(library)).surface_wcn_board_find
+                        "-I" + str(ROOT / "kernel/include"), "-I" + str(CHIP),
+                        str(CHIP / "wcn7850_board.c"), "-o", str(library)], check=True)
+        find = ctypes.CDLL(str(library)).wcn7850_board_find
         find.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint, ctypes.c_char_p,
                          ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t))
         find.restype = ctypes.c_int

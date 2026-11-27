@@ -7,7 +7,7 @@
 #include "core/errno.h"
 #include "surface_wcn.h"
 #include "surface_wcn_platform.h"
-#include "../../../user/wifi/wcn7850_phy_table.h"
+#include "../../../kernel/drivers/platform/surface-laptop-7/pcie_phy_table.h"
 #define RSC 0x17520000UL
 #define DB 0x81c60000UL
 #define PHY 0x1c0e000UL

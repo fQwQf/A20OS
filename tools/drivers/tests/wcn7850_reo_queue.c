@@ -1,42 +1,43 @@
+#include "surface_pcie_smmu.h"
 /* Actual REO queue lifetimes and TLV64 commands; host DMA/transport model. */
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "core/errno.h"
-#include "surface_wcn_reo.h"
-#include "surface_wcn_htt.h"
-#include "surface_wcn_htc.h"
-#include "surface_wcn_dp.h"
+#include "wcn7850_reo.h"
+#include "wcn7850_htt.h"
+#include "wcn7850_htc.h"
+#include "wcn7850_dp.h"
 #include "surface_wcn_pcie.h"
 #define BASE 0x10000000U
 #define PEER_BYTES (17U*512)
-static struct surface_wcn_reo reo;
-static struct surface_wcn_htt htt;
-static struct surface_wcn_dp dp;
-static struct surface_wcn_pcie port;
+static struct wcn7850_reo reo;
+static struct wcn7850_htt htt;
+static struct wcn7850_dp dp;
+static struct wcn7850_bus port;
 static uint8_t memory[PEER_BYTES*64],submitted[48],status[112];
 static unsigned dma_writes,commands,announced,submissions;
 static int submit_result,status_bytes;
 static uint32_t get(const void *v){uint32_t n;memcpy(&n,v,4);return n;}
 static void put(void *v,uint32_t n){memcpy(v,&n,4);}
 void klog(int level, const char *format, ...) {}
-int surface_pcie_smmu_write(struct surface_pcie_smmu *s,uint32_t p,const void *v,size_t n){assert(s==&port.dma&&p>=BASE&&p-BASE<=sizeof(memory)-n&&n==512);dma_writes++;memcpy(memory+p-BASE,v,n);return 0;}
-int surface_wcn_htc_send(struct surface_wcn_htc *h,unsigned service,const void *v,size_t n){(void)h;assert(service==SURFACE_WCN_HTC_WMI);assert(get(v)==(commands%18?0x6013:0x6004));assert(n==(commands%18?44:28));commands++;return 0;}
-int surface_wcn_dp_submit(struct surface_wcn_dp *d,unsigned r,const void *p,size_t n){assert(d==&dp&&r==11&&n==48);submissions++;memcpy(submitted,p,n);return submit_result;}
-int surface_wcn_dp_receive(struct surface_wcn_dp *d,unsigned r,void *p,size_t n){assert(d==&dp&&r==12&&n==112);if(!status_bytes)return -EAGAIN;memcpy(p,status,n);int result=status_bytes;status_bytes=0;return result;}
-static void ready(const struct surface_wcn_htt_peer *p){assert(p->id==29);announced++;}
-static int step(uint64_t now){return surface_wcn_reo_step(&reo,&htt,&dp,now);}
+int wcn7850_dma_write(struct wcn7850_dma *s,uint32_t p,const void *v,size_t n){assert(s==&port.dma&&p>=BASE&&p-BASE<=sizeof(memory)-n&&n==512);dma_writes++;memcpy(memory+p-BASE,v,n);return 0;}
+int wcn7850_htc_send(struct wcn7850_htc *h,unsigned service,const void *v,size_t n){(void)h;assert(service==WCN7850_HTC_WMI);assert(get(v)==(commands%18?0x6013:0x6004));assert(n==(commands%18?44:28));commands++;return 0;}
+int wcn7850_dp_submit(struct wcn7850_dp *d,unsigned r,const void *p,size_t n){assert(d==&dp&&r==11&&n==48);submissions++;memcpy(submitted,p,n);return submit_result;}
+int wcn7850_dp_receive(struct wcn7850_dp *d,unsigned r,void *p,size_t n){assert(d==&dp&&r==12&&n==112);if(!status_bytes)return -EAGAIN;memcpy(p,status,n);int result=status_bytes;status_bytes=0;return result;}
+static void ready(const struct wcn7850_htt_peer *p){assert(p->id==29);announced++;}
+static int step(uint64_t now){return wcn7850_reo_step(&reo,&htt,&dp,now);}
 static void setup(void){
  memset(&reo,0,sizeof(reo));memset(&htt,0,sizeof(htt));memset(&dp,0,sizeof(dp));memset(memory,0,sizeof(memory));
  dma_writes=commands=announced=submissions=0;submit_result=status_bytes=0;reo.ready=ready;
  htt.configured=true;dp.started=true;dp.port=&port;dp.reo_queues=BASE;
- htt.peer[0]=(struct surface_wcn_htt_peer){.valid=true,.generation=1,.id=29,.mac={2,0,0,0,0,1}};
+ htt.peer[0]=(struct wcn7850_htt_peer){.valid=true,.generation=1,.id=29,.mac={2,0,0,0,0,1}};
  for(unsigned i=0;i<19;i++)assert(!step(100+i));
  assert(announced==1&&commands==18&&dma_writes==17);
 }
 static struct a20_wcn_reorder request(void){return (struct a20_wcn_reorder){.generation=1,.peer=29,.window=64,.ssn=4090,.tid=3,.flags=A20_WCN_REORDER_SET_SSN};}
-static int update(struct a20_wcn_reorder *r,uint32_t id){return surface_wcn_reo_update(&reo,&htt,&dp,r,id);}
+static int update(struct a20_wcn_reorder *r,uint32_t id){return wcn7850_reo_update(&reo,&htt,&dp,r,id);}
 static void completion(unsigned cmd,unsigned execution){memset(status,0,sizeof(status));put(status,(172U<<1)|(8U<<10));put(status+8,cmd|(execution<<26));status_bytes=112;}
 int main(void){
  setup();struct a20_wcn_reorder r=request();uint8_t saved[PEER_BYTES];memcpy(saved,memory,sizeof(saved));
@@ -64,7 +65,7 @@ int main(void){
  for(unsigned i=0;i<19;i++)assert(!step(121+i));
  assert(announced==2&&reo.peer[0].base==BASE+PEER_BYTES&&!memcmp(saved,memory,sizeof(saved)));
  assert(update(&r,3)==-ESTALE);
- for(unsigned generation=3; generation<=SURFACE_WCN_REO_PEERS; generation++){
+ for(unsigned generation=3; generation<=WCN7850_REO_PEERS; generation++){
   htt.peer[0].generation=generation;
   for(unsigned cmd=0; cmd<19; cmd++)assert(!step(200+generation*19+cmd));
   assert(reo.peer[0].base==BASE+(generation-1)*PEER_BYTES);

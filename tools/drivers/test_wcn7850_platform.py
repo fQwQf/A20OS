@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-BOARD = ROOT / "kernel/arch/aarch64/boards/surface-laptop-7"
+BOARD = ROOT / "kernel/drivers/platform/surface-laptop-7"
+CHIP = ROOT / "kernel/drivers/net/wireless/wcn7850"
 TESTS = Path(__file__).resolve().parent / "tests"
 
 
@@ -32,7 +33,7 @@ def verify_linux(source):
         want.extend((base + macros[reg], int(value, 16)) for reg, value in
                     re.findall(r"QMP_PHY_INIT_CFG\((\w+), (0x[0-9a-f]+)\)", body))
     actual = [(int(a, 16), int(b, 16)) for a, b in re.findall(
-        r"\{(0x[0-9a-f]+), (0x[0-9a-f]+)\}", (ROOT / "user/wifi/wcn7850_phy_table.h").read_text())]
+        r"\{(0x[0-9a-f]+), (0x[0-9a-f]+)\}", (ROOT / "kernel/drivers/platform/surface-laptop-7/pcie_phy_table.h").read_text())]
     if actual != want:
         raise ValueError("Surface PHY table differs from the selected Linux gen3x2 table")
     print(f"PASS: {len(actual)} PHY register writes match Linux gen3x2 tables in both-lane order")
@@ -85,22 +86,22 @@ def main():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
     common = [args.cc, "-std=gnu11", "-g", "-O1", "-DCONFIG_SURFACE_DRIVERS",
-              "-I" + str(includes), "-I" + str(BOARD), "-I" + str(ROOT / "kernel/include"),
+              "-I" + str(includes), "-I" + str(BOARD), "-I" + str(CHIP), "-I" + str(ROOT / "kernel/include"),
               "-I" + str(ROOT / "kernel"),
               "-I" + str(ROOT / "kernel/arch/aarch64/include"),
               "-DCONFIG_AARCH64", "-DCONFIG_NR_CPUS=1"]
     for name, units in (("platform", ("surface_wcn_mmio_policy", "surface_wcn_power", "surface_wcn_platform")),
                         ("smmuv3", ("surface_wcn_mmio_policy", "surface_pcie_smmu")),
                         ("pcie_root", ("surface_wcn_pcie",)),
-                        ("chip_reset", ("surface_wcn_reset", "surface_wcn_hal")),
-                        ("mhi_boot", ("surface_wcn_mhi",)),
-                        ("qmi_boot", ("surface_wcn_qmi", "surface_wcn_qrtr", "surface_wcn_ce")),
-                        ("ce_msi", ("surface_wcn_ce",)),
-                        ("bringup", ("surface_wcn_dp", "surface_wcn_wmi")),
-                        ("cookie", ("surface_wcn_cc", "surface_wcn_hal")),
-                        ("htc", ("surface_wcn_htc",)),
-                        ("htt", ("surface_wcn_htc", "surface_wcn_htt")),
-                        ("reo_queue", ("surface_wcn_reo",)),
+                        ("chip_reset", ("wcn7850_reset", "wcn7850_hal")),
+                        ("mhi_boot", ("wcn7850_mhi",)),
+                        ("qmi_boot", ("wcn7850_qmi", "wcn7850_qrtr", "wcn7850_ce")),
+                        ("ce_msi", ("wcn7850_ce",)),
+                        ("bringup", ("wcn7850_dp", "wcn7850_wmi")),
+                        ("cookie", ("wcn7850_cc", "wcn7850_hal")),
+                        ("htc", ("wcn7850_htc",)),
+                        ("htt", ("wcn7850_htc", "wcn7850_htt")),
+                        ("reo_queue", ("wcn7850_reo",)),
                         ("rx_scatter", ())):
         if args.case and name not in args.case:
             continue
@@ -109,7 +110,8 @@ def main():
             subprocess.run([*common, "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
                             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                             str(TESTS / ("wcn7850_" + name + ".c")),
-                            *[str(BOARD / "drivers" / (unit + ".c")) for unit in units],
+                            *([] if name == "ce_msi" else [str(BOARD / "wcn7850_bus.c")]),
+                            *[str((CHIP if unit.startswith("wcn7850_") else BOARD) / (unit + ".c")) for unit in units],
                             "-o", str(binary)], stdout=log, stderr=log, check=True)
         command = [str(binary)]
         if name == "smmuv3":

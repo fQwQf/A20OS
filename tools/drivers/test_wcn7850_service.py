@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-BOARD = ROOT / "kernel/arch/aarch64/boards/surface-laptop-7"
+CHIP = ROOT / "kernel/drivers/net/wireless/wcn7850"
 
 
 def main():
@@ -29,10 +29,10 @@ void spin_unlock_irqrestore(spinlock_t *, uint64_t);
     (headers / "sync.h").unlink(missing_ok=True)
     binary = out / "wcn7850_service"
     with (out / "build.log").open("w") as log:
-        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-DCONFIG_SURFACE_DRIVERS", "-DCONFIG_NR_CPUS=1",
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-DCONFIG_NR_CPUS=1",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I"+str(out/"include"), "-I"+str(ROOT/"kernel/include"),
-                        "-I"+str(ROOT/"kernel"), "-I"+str(BOARD),
+                        "-I"+str(ROOT/"kernel"), "-I"+str(CHIP),
                         "-I"+str(ROOT/"kernel/arch/aarch64/include"),
                         str(Path(__file__).parent/"tests/wcn7850_service.c"), "-o", str(binary)],
                        check=True, stdout=log, stderr=log)

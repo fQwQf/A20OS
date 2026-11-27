@@ -1,16 +1,18 @@
+#include "surface_pcie_smmu.h"
+#include "surface_wcn_pcie.h"
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Execute the real receive path with two in-memory DMA buffers. */
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
-#include "../../../kernel/arch/aarch64/boards/surface-laptop-7/drivers/surface_wcn_rx.c"
+#include "../../../kernel/drivers/net/wireless/wcn7850/wcn7850_rx.c"
 
 #define RX_BASE 0x10000000U
-static struct surface_wcn_pcie port;
-static struct surface_wcn_dp dp={.port=&port, .started=true};
-static struct surface_wcn_cc cc={.enabled=true};
-static struct surface_wcn_rx rx;
-static uint8_t dma[2][SURFACE_WCN_RX_BYTES];
+static struct wcn7850_bus port;
+static struct wcn7850_dp dp={.port=&port, .started=true};
+static struct wcn7850_cc cc={.enabled=true};
+static struct wcn7850_rx rx;
+static uint8_t dma[2][WCN7850_RX_BYTES];
 static unsigned delivered;
 static unsigned allocated, fail_block;
 static const unsigned header=sizeof(struct wcn_hal_rx_desc_wcn7850);
@@ -21,13 +23,13 @@ void klog(int level, const char *format, ...)
     (void)format;
 }
 
-unsigned surface_pcie_dma_blocks_free(const struct surface_pcie_smmu *s)
+unsigned wcn7850_dma_blocks_free(const struct wcn7850_dma *s)
 {
     assert(s==&port.dma);
-    return SURFACE_WCN_RX_BLOCKS+2-allocated;
+    return WCN7850_RX_BLOCKS+2-allocated;
 }
 
-int surface_pcie_smmu_alloc(struct surface_pcie_smmu *s, struct device *dev,
+int wcn7850_dma_alloc(struct wcn7850_dma *s, struct device *dev,
                            size_t bytes, uint32_t *address)
 {
     (void)dev;
@@ -40,7 +42,7 @@ int surface_pcie_smmu_alloc(struct surface_pcie_smmu *s, struct device *dev,
 }
 
 static uint32_t monitor_tp, monitor_tlv;
-int surface_pcie_smmu_write(struct surface_pcie_smmu *s,uint32_t address,const void *data,size_t n)
+int wcn7850_dma_write(struct wcn7850_dma *s,uint32_t address,const void *data,size_t n)
 {
     assert(s==&port.dma);
     for (unsigned i=0;i<2;i++) {
@@ -64,31 +66,31 @@ int surface_pcie_smmu_write(struct surface_pcie_smmu *s,uint32_t address,const v
     assert(0);
     return -EINVAL;
 }
-int surface_pcie_smmu_read(struct surface_pcie_smmu *s,uint32_t address,void *output,size_t n)
+int wcn7850_dma_read(struct wcn7850_dma *s,uint32_t address,void *output,size_t n)
 {
     if (n==4) {
         if (address==dp.lmac[4].device_pointer) put32(output,monitor_tp);
         else {assert(address==rx.monitor_buffers[0]);put32(output,monitor_tlv);}
         return 0;
     }
-    assert(s==&port.dma && n==SURFACE_WCN_RX_BYTES);
+    assert(s==&port.dma && n==WCN7850_RX_BYTES);
     assert(address==RX_BASE || address==RX_BASE+2*SURFACE_PCIE_DMA_BLOCK);
     memcpy(output,dma[address!=RX_BASE],n);
     return 0;
 }
-int surface_wcn_cc_decode(const struct surface_wcn_cc *cc,uint64_t token,bool receive,unsigned *slot,unsigned *generation)
+int wcn7850_cc_decode(const struct wcn7850_cc *cc,uint64_t token,bool receive,unsigned *slot,unsigned *generation)
 {
     (void)cc;(void)token;(void)receive;(void)slot;(void)generation;
     assert(!"test uses unconverted cookies");
     return -EINVAL;
 }
-int surface_wcn_dp_submit(struct surface_wcn_dp *dp,unsigned ring,const void *p,size_t n)
+int wcn7850_dp_submit(struct wcn7850_dp *dp,unsigned ring,const void *p,size_t n)
 {
     (void)dp;(void)ring;(void)p;(void)n;
     assert(!"test uses data buffers");
     return -EINVAL;
 }
-static void deliver(void *ctx,const void *packet,size_t n,const struct surface_wcn_rx_info *info)
+static void deliver(void *ctx,const void *packet,size_t n,const struct wcn7850_rx_info *info)
 {
     (void)ctx;
     const uint8_t *p=packet;
@@ -106,7 +108,7 @@ static void prepare(void)
     memset(dma,0,sizeof(dma));
     delivered=0;
     allocated=0;
-    fail_block=SURFACE_WCN_RX_BLOCKS+2;
+    fail_block=WCN7850_RX_BLOCKS+2;
     for (unsigned i=0;i<2;i++) {
         typeof(dp.lmac[0]) *r=&dp.lmac[4+i];
         r->entries=1024; r->words=2;
@@ -114,8 +116,8 @@ static void prepare(void)
         r->host_pointer=r->descriptors+0x2000;
         r->device_pointer=r->host_pointer+64;
     }
-    assert(!surface_wcn_rx_prepare(&rx,&dp,&cc,NULL));
-    assert(allocated==SURFACE_WCN_RX_BLOCKS+2 && rx.free_count==SURFACE_WCN_RX_BUFFERS);
+    assert(!wcn7850_rx_prepare(&rx,&dp,&cc,NULL));
+    assert(allocated==WCN7850_RX_BLOCKS+2 && rx.free_count==WCN7850_RX_BUFFERS);
     rx.free_count=0; /* Model the two buffers as already removed from the free list. */
     rx.deliver=deliver;
     struct wcn_hal_rx_desc_wcn7850 first={0},last={0};
@@ -128,7 +130,7 @@ static void prepare(void)
     last.msdu_end.phy_meta_data=5180U<<16;
     memcpy(dma[0],&first,sizeof(first));
     memcpy(dma[1],&last,sizeof(last));
-    unsigned first_bytes=SURFACE_WCN_RX_BYTES-header-2;
+    unsigned first_bytes=WCN7850_RX_BYTES-header-2;
     for (unsigned i=0;i<2200;i++) {
         if (i<first_bytes)
             dma[0][header+2+i]=(uint8_t)i;
@@ -140,10 +142,10 @@ static void receive(unsigned ring,unsigned slot,uint32_t msdu,uint32_t peer,bool
 {
     uint8_t entry[32]={0};
     unsigned block = slot;
-    slot *= SURFACE_WCN_RX_BUFFERS_PER_BLOCK;
+    slot *= WCN7850_RX_BUFFERS_PER_BLOCK;
     rx.posted[slot]=true;
     put32(entry,RX_BASE+block*2*SURFACE_PCIE_DMA_BLOCK);
-    put32(entry+4,(SURFACE_WCN_CC_TX_COUNT+slot)<<12);
+    put32(entry+4,(WCN7850_CC_TX_COUNT+slot)<<12);
     put32(entry+8,3U<<28);
     put32(entry+12,peer);
     put32(entry+16,msdu);
@@ -154,9 +156,9 @@ static void receive(unsigned ring,unsigned slot,uint32_t msdu,uint32_t peer,bool
 int main(void)
 {
     fail_block=2;
-    assert(surface_wcn_rx_prepare(&rx,&dp,&cc,NULL)==-ENOMEM);
+    assert(wcn7850_rx_prepare(&rx,&dp,&cc,NULL)==-ENOMEM);
     assert(rx.failed && allocated==2 && !rx.prepared);
-    assert(surface_wcn_rx_prepare(&rx,&dp,&cc,NULL)==-ENODEV && allocated==2);
+    assert(wcn7850_rx_prepare(&rx,&dp,&cc,NULL)==-ENODEV && allocated==2);
     prepare();
     assert(!refill_monitor(&rx,0) && rx.monitor_head[0]==1023);
     monitor_tp=4;

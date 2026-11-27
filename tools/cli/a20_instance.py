@@ -126,6 +126,7 @@ class LogCfg:
 
 @dataclass(frozen=True, slots=True)
 class MachineCfg:
+    platform: str | None = None
     console: str | None = None
     vm_manager: bool | None = None
     accel: str | None = None
