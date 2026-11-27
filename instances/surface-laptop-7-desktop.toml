@@ -1,7 +1,7 @@
 name = "surface-laptop-7-desktop"
 description = "Surface Laptop 7 UEFI with XFCE on the USB distro partition"
 arch = "aarch64"
-board = "surface-laptop-7"
+board = "arm-pc"
 abi = "linux"
 
 [kernel]
@@ -12,6 +12,7 @@ ubsan = false
 swap = false
 
 [machine]
+platform = "surface-laptop-7"
 smp = 12
 allow_unverified_smp = true
 

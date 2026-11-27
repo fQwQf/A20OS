@@ -21,6 +21,8 @@ def derive_make_vars(inst: Instance) -> list[str]:
     v: list[str] = [f"ARCH={inst.arch}", f"BOARD={inst.board}"]
     k, l, m, g, n, r, t = (inst.kernel, inst.log, inst.machine, inst.gui,
                            inst.net, inst.rootfs, inst.test)
+    if m.platform is not None:
+        v.append(f"ARM_PC_MACHINE={m.platform}")
     if inst.abi is not None:
         v.append(f"ABI={inst.abi}")
     if k.profile is not None:
@@ -59,7 +61,7 @@ def derive_make_vars(inst: Instance) -> list[str]:
         v.append(f"RAMFS_MEDIA={_b(k.ramfs_media)}")
     if k.ramfs_distro is not None:
         v.append(f"RAMFS_DISTRO={_b(k.ramfs_distro)}")
-    if inst.board == "surface-laptop-7" and inst.package.kind == "uefi-image":
+    if inst.machine.platform == "surface-laptop-7" and inst.package.kind == "uefi-image":
         if inst.package.variant in ("gui", "drivers", "world"):
             v.append("SURFACE_GUI=1")
         if inst.package.variant in ("drivers", "world"):

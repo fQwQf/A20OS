@@ -138,8 +138,8 @@ static int surface_collect_gop(const struct efi_system_table *st,
         return rc;
     uint64_t end = out->physical + out->aperture_bytes;
     if (end <= 0x40000000 ||
-        (out->physical >= SURFACE_RAM_BASE && end <= SURFACE_RAM_END) ||
-        (out->physical >= SURFACE_RAM_END && end <= 0x100000000ULL))
+        (out->physical >= ARM_PC_RAM_BASE && end <= ARM_PC_RAM_END) ||
+        (out->physical >= ARM_PC_RAM_END && end <= 0x100000000ULL))
         return 0;
     return -1;
 }

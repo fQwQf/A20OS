@@ -1,0 +1,21 @@
+#ifndef A20_ARM_PC_PLATFORM_H
+#define A20_ARM_PC_PLATFORM_H
+#include "board_boot.h"
+
+#define PHYS_MEMORY_BASE ARM_PC_RAM_BASE
+#define PHYS_MEMORY_END ARM_PC_RAM_END
+#define KERNEL_ENTRY ARM_PC_KERNEL_BASE
+#define GICD_BASE (ARM_PC_GICD + PAGE_OFFSET)
+#define GICR_BASE (ARM_PC_GICR + PAGE_OFFSET)
+#define GICR_SIZE ARM_PC_GICR_SIZE
+#define GICR_STRIDE ARM_PC_GICR_STRIDE
+#define CONFIG_AARCH64_GICV3 1
+#define AARCH64_PSCI_USE_SMC 1
+#define AARCH64_TIMER_USE_VIRTUAL 1
+#define ARCH_TIMER_BOOT_MONOTONIC 1
+#define IRQ_S_TIMER 27U
+#define UART0_IRQ (-1)
+uint64_t aarch64_timer_freq(void);
+#define ARCH_TIMER_FREQ aarch64_timer_freq()
+
+#endif

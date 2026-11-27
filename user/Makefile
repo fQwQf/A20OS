@@ -727,10 +727,10 @@ $(BUILD_DIR)/wcn7850d: $(wildcard wifi/wcn7850*.c wifi/wcn7850*.h wifi/compat/*/
 	cp $(BUILD_DIR)/wcn7850-build/wcn7850d $@
 	$(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_PREFIX)llvm-strip$(LLVM_SUFFIX),$(CROSS_COMPILE)strip) --strip-debug $@
 
-$(BUILD_DIR)/wcn7850-phy.bin: wifi/wcn7850_phy_table.h ../tools/drivers/pack_wcn7850_phy.py | build_dir
+$(BUILD_DIR)/wcn7850-phy.bin: ../kernel/drivers/platform/surface-laptop-7/pcie_phy_table.h ../tools/drivers/pack_wcn7850_phy.py | build_dir
 	$(PYTHON) ../tools/drivers/pack_wcn7850_phy.py $< $@
 
-$(BUILD_DIR)/wcn7850-notices: wifi/qmp-phy-COPYING wifi/wcn7850_phy_table.h wifi/LICENSE external/rtw89/LICENSE external/rtw89/CREDITS.md \
+$(BUILD_DIR)/wcn7850-notices: ../kernel/drivers/platform/surface-laptop-7/qmp-phy-COPYING ../kernel/drivers/platform/surface-laptop-7/pcie_phy_table.h wifi/LICENSE external/rtw89/LICENSE external/rtw89/CREDITS.md \
                             external/rtw89/third_party/hostap/COPYING external/rtw89/third_party/hostap/README \
                             external/rtw89/third_party/mbedtls/LICENSE | build_dir
 	cat $^ > $@

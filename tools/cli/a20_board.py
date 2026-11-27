@@ -115,7 +115,7 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
         case "uefi-image":
             variant = inst.package.variant or "default"
             extra = list(make_args)
-            if inst.board == "surface-laptop-7":
+            if inst.machine.platform == "surface-laptop-7":
                 target = "_surface_laptop_7_image"
                 if inst.target.boot_media:
                     extra.append(f"SURFACE_UEFI_IMG={inst.target.boot_media[0]}")

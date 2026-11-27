@@ -11,7 +11,7 @@ extern uint64_t aarch64_boot_acpi_rsdp;
 extern uint64_t aarch64_boot_cmdline, aarch64_boot_uefi_handoff;
 #include "uefi/handoff.h"
 #if defined(A64_UEFI_SURFACE) && defined(CONFIG_SURFACE_DRIVERS)
-#include "surface_wcn.h"
+#include "machine.h"
 #endif
 #include "mm/frame.h"
 static a64_uefi_range_t uefi_ranges[PFA_MAX_RANGES];
@@ -150,12 +150,7 @@ void arch_boot_context_init(void) {
         panic("boot: cannot isolate Surface low and high RAM");
 #endif
 #ifdef CONFIG_SURFACE_DRIVERS
-    if (handoff->header_bytes == sizeof(a64_uefi_surface_handoff_t)) {
-        const a64_uefi_surface_handoff_t *surface = (const void *)handoff;
-        const uint8_t *mac = surface->wifi_mac;
-        if (!(mac[0] & 1U) && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]))
-            surface_wcn.dev.plat_data = (void *)mac;
-    }
+    arm_pc_machine_firmware_devices(handoff);
 #endif
     context.framebuffer = handoff->framebuffer;
     context.framebuffer_memory = BOOT_FRAMEBUFFER_FIRMWARE;

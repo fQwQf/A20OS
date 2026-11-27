@@ -218,43 +218,43 @@ description = "Realtek RTL8139 PCI NIC"
 
 [[driver]]
 name = "surface-keyboard"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 SAM keyboard"
 
 [[driver]]
 name = "surface-lid"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 hall switch"
 
 [[driver]]
 name = "surface-usb"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 DWC3 host and Apps SMMU client"
 
 [[driver]]
 name = "surface-touchpad"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 QSPI touchpad and heatmap decoder"
 
 [[driver]]
 name = "surface-geni-i2c"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 GENI I2C controller"
 
 [[driver]]
 name = "surface-i2c-hid"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 HID-over-I2C touchscreen"
 
 [[driver]]
 name = "surface-wcn7850"
-source = "kernel/arch/aarch64/boards/surface-laptop-7/drivers/module.c"
+source = "kernel/drivers/platform/surface-laptop-7/module.c"
 arches = ["aarch64"]
 description = "Surface Laptop 7 WCN7850 PCIe transport and Wi-Fi device"
 

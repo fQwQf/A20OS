@@ -1,7 +1,7 @@
 /* Exercise the production Surface GetVariable path with the ARM64 EFI ABI. */
 #include <assert.h>
 #include <string.h>
-#include "../../../kernel/arch/aarch64/boards/surface-laptop-7/board_boot.h"
+#include "../../../kernel/drivers/platform/surface-laptop-7/arm_pc_machine_boot.h"
 #define KERNEL_MEMORY_BYTES 4096
 #include "../../../kernel/arch/aarch64/boot/uefi/aarch64_loader.c"
 

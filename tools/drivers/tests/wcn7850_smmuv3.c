@@ -230,7 +230,7 @@ int main(int argc, char **argv)
     edu_init(1, BAR);
     edu_init(2, BAR + 0x100000);
     struct device dev = {0};
-    struct surface_pcie_smmu mmu = {0};
+    struct wcn7850_dma mmu = {0};
     /* Model an enabled UEFI SMMU with inherited interrupt enable. The
      * ordinary attach operation still refuses an active controller. */
     qtest("writel 0x9050044 0x80000000");
@@ -259,33 +259,33 @@ int main(int argc, char **argv)
     assert(!qtest("readq 0x%lx", RAM + SURFACE_PCIE_DMA_SIZE));
     puts("PASS: unauthorized requester and unmapped IOVA were denied");
     uint32_t extra;
-    assert(!surface_pcie_smmu_alloc(&mmu,&dev,0x200001,&extra));
+    assert(!wcn7850_dma_alloc(&mmu,&dev,0x200001,&extra));
     assert(extra == SURFACE_PCIE_DMA_BASE + SURFACE_PCIE_DMA_SIZE && mmu.extra_count == 2);
     qtest("writeq 0x%lx 0x123456789abcdef0", allocations[3]->phys);
     transfer(BAR, extra + 0x200000, 0x40000, 1);
     transfer(BAR, 0x40000, extra + 0x200010, 3);
     assert(qtest("readq 0x%lx", allocations[3]->phys+0x10) == 0x123456789abcdef0ULL);
     uint64_t reread=0;
-    assert(!surface_pcie_smmu_read(&mmu,extra+0x200010,&reread,sizeof(reread)));
+    assert(!wcn7850_dma_read(&mmu,extra+0x200010,&reread,sizeof(reread)));
     assert(reread==0x123456789abcdef0ULL);
     puts("PASS: added contiguous IOVA spans separate physical blocks and permits bidirectional DMA");
     fail_allocation = 1;
-    assert(surface_pcie_smmu_alloc(&mmu,&dev,0x400001,&extra) == -12);
+    assert(wcn7850_dma_alloc(&mmu,&dev,0x400001,&extra) == -12);
     assert(!extra && mmu.extra_count == 2 && !allocations[4]);
     fail_allocation = -1;
     for (unsigned i=0;i<18;i++)
-        assert(!surface_pcie_smmu_alloc(&mmu,&dev,1,&extra));
+        assert(!wcn7850_dma_alloc(&mmu,&dev,1,&extra));
     assert(mmu.command_prod == 9);
     qtest("writeq 0x%lx 0xfedcba9876543210", allocations[21]->phys);
     transfer(BAR, extra, 0x40000, 1);
     transfer(BAR, 0x40000, extra + 8, 3);
     assert(qtest("readq 0x%lx", allocations[21]->phys+8) == 0xfedcba9876543210ULL);
-    assert(surface_pcie_smmu_alloc(&mmu,&dev,(size_t)-1,&extra) == -28 && !extra);
+    assert(wcn7850_dma_alloc(&mmu,&dev,(size_t)-1,&extra) == -28 && !extra);
     puts("PASS: allocation failure rolls back before publication, command ring wraps and bounds hold");
     drop_producer = true;
-    assert(surface_pcie_smmu_alloc(&mmu,&dev,1,&extra) == -110);
+    assert(wcn7850_dma_alloc(&mmu,&dev,1,&extra) == -110);
     assert(!extra && mmu.failed && mmu.extra_count == 21 && allocations[22]);
-    assert(surface_pcie_smmu_alloc(&mmu,&dev,1,&extra) == -19);
+    assert(wcn7850_dma_alloc(&mmu,&dev,1,&extra) == -19);
     drop_producer = false;
     puts("PASS: failed invalidation pins backing memory and blocks further allocation");
 
@@ -298,12 +298,12 @@ int main(int argc, char **argv)
     puts("PASS: stop restored the disabled controller and blocked untranslated writes");
 
     assert(!surface_pcie_dma_start(&mmu, &dev, (void *)SMMU, 8));
-    assert(!surface_pcie_smmu_alloc(&mmu, &dev, 1, &extra));
+    assert(!wcn7850_dma_alloc(&mmu, &dev, 1, &extra));
     unsigned checkpoint = mmu.extra_count;
-    assert(!surface_pcie_smmu_alloc(&mmu, &dev, 1, &extra));
+    assert(!wcn7850_dma_alloc(&mmu, &dev, 1, &extra));
     uint64_t released = allocations[3]->phys;
     qtest("writeq 0x%lx 0", released);
-    assert(!surface_pcie_smmu_release_unpublished(&mmu, checkpoint));
+    assert(!wcn7850_dma_release_unpublished(&mmu, checkpoint));
     assert(mmu.extra_count == 1 && allocations[2] && !allocations[3]);
     transfer(BAR, 0x40000, extra, 3);
     assert(!qtest("readq 0x%lx", released));
@@ -320,19 +320,19 @@ int main(int argc, char **argv)
     assert(!surface_pcie_dma_start(&mmu, &dev, (void *)SMMU, 8));
     assert(mmu.firmware_owned && mmu.arena_dma == RAM && !mmu.programmed);
     const size_t region_bytes = 0x800001;
-    assert(!surface_pcie_smmu_alloc(&mmu, &dev, region_bytes, &extra));
+    assert(!wcn7850_dma_alloc(&mmu, &dev, region_bytes, &extra));
     assert(extra == allocations[2]->phys && mmu.extra_count == 1);
-    assert(surface_pcie_dma_blocks_free(&mmu) == SURFACE_PCIE_DMA_EXTRA_BLOCKS - 5);
+    assert(wcn7850_dma_blocks_free(&mmu) == SURFACE_PCIE_DMA_EXTRA_BLOCKS - 5);
     uint32_t marker = 0xbaadf00d;
     uint32_t observed = 0;
-    assert(!surface_pcie_smmu_write(&mmu, extra + region_bytes - 4, &marker, 4));
-    assert(!surface_pcie_smmu_read(&mmu, extra + region_bytes - 4, &observed, 4));
+    assert(!wcn7850_dma_write(&mmu, extra + region_bytes - 4, &marker, 4));
+    assert(!wcn7850_dma_read(&mmu, extra + region_bytes - 4, &observed, 4));
     assert(observed == marker);
-    assert(surface_pcie_smmu_read(&mmu, extra + region_bytes - 3, &observed, 4) == -22);
-    assert(!surface_pcie_smmu_alloc(&mmu, &dev, 1, &extra));
-    assert(!surface_pcie_smmu_release_unpublished(&mmu, 1));
+    assert(wcn7850_dma_read(&mmu, extra + region_bytes - 3, &observed, 4) == -22);
+    assert(!wcn7850_dma_alloc(&mmu, &dev, 1, &extra));
+    assert(!wcn7850_dma_release_unpublished(&mmu, 1));
     assert(mmu.extra_count == 1 && allocations[2] && !allocations[3]);
-    assert(surface_pcie_dma_blocks_free(&mmu) == SURFACE_PCIE_DMA_EXTRA_BLOCKS - 5);
+    assert(wcn7850_dma_blocks_free(&mmu) == SURFACE_PCIE_DMA_EXTRA_BLOCKS - 5);
     assert(!surface_pcie_smmu_stop(&mmu));
     assert(!mmu.arena_dma && !mmu.firmware_owned && !allocations[1] && !allocations[2]);
     puts("PASS: firmware-owned DMA never touches SMMU configuration and retains exact buffer bounds");

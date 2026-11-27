@@ -365,14 +365,14 @@ $(RTW89_STATION_PACKAGE): $(RTW89_STATION_DESCRIPTOR) $(RAMFS_USER_BUILD_STAMP)
 	chmod 0755 $@
 endif
 
-ifeq ($(BOARD),surface-laptop-7)
+ifeq ($(BOARD):$(ARM_PC_MACHINE),arm-pc:surface-laptop-7)
 ifeq ($(WIFI_WCN7850),1)
 SURFACE_STATION_PACKAGE := $(DRVMOD_BUILD_DIR)/wcn7850-station.a20drv
 SURFACE_STATION_DESCRIPTOR := $(DRVMOD_BUILD_DIR)/surface/wcn7850-station-descriptor.bin
 SURFACE_WCN_FIRMWARE_ROOT ?=
 SURFACE_WCN_BOARD_DATA ?=
 
-$(SURFACE_STATION_DESCRIPTOR): $(BOARD_DRIVER_DIR)/wcn7850-station-descriptor.c $(INCLUDE_DIR)/drivers/driver_descriptor.h
+$(SURFACE_STATION_DESCRIPTOR): user/wifi/wcn7850-station-descriptor.c $(INCLUDE_DIR)/drivers/driver_descriptor.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $(@:.bin=.o)
 	$(OBJCOPY) -O binary -j .a20drv $(@:.bin=.o) $@

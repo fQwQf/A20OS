@@ -7,7 +7,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #define CONFIG_SHARED_MMIO_OWNER 1
-#include "../../../kernel/arch/aarch64/boards/surface-laptop-7/drivers/surface_clocks.c"
+#include "../../../kernel/drivers/platform/surface-laptop-7/surface_clocks.c"
 bus_type_t platform_bus;
 static pthread_mutex_t host_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint32_t words[16],pll[8];static struct clock_state state;

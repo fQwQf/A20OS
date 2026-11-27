@@ -5,10 +5,10 @@
 #include <string.h>
 #include "core/errno.h"
 #include "surface_pcie_smmu.h"
-#include "surface_wcn_board.h"
-#include "surface_wcn_ce.h"
-#include "surface_wcn_mhi.h"
-#include "surface_wcn_qrtr.h"
+#include "wcn7850_board.h"
+#include "wcn7850_ce.h"
+#include "wcn7850_mhi.h"
+#include "wcn7850_qrtr.h"
 
 #define ROUTER 4U
 #define SERVER 9U
@@ -16,8 +16,8 @@
 #define CONTROL 0xfffffffeU
 #define DRAM_DMA 0xe6000000U
 
-static struct surface_wcn_qrtr router;
-static struct surface_pcie_smmu mmu = {.extra_count = 1}; /* M3 precedes RESPOND_MEM. */
+static struct wcn7850_qrtr router;
+static struct wcn7850_dma mmu = {.extra_count = 1}; /* M3 precedes RESPOND_MEM. */
 static uint32_t outgoing[264];
 static unsigned sends;
 static unsigned rollbacks;
@@ -29,7 +29,7 @@ void klog(int level, const char *format, ...)
     (void)format;
 }
 
-int surface_wcn_mhi_send(volatile uint8_t *bar, void *arena, const void *packet,
+int wcn7850_mhi_send(volatile uint8_t *bar, void *arena, const void *packet,
                          size_t length)
 {
     assert(!bar && !arena && length <= sizeof(outgoing));
@@ -39,13 +39,13 @@ int surface_wcn_mhi_send(volatile uint8_t *bar, void *arena, const void *packet,
     return 0;
 }
 
-unsigned surface_pcie_dma_blocks_free(const struct surface_pcie_smmu *dma)
+unsigned wcn7850_dma_blocks_free(const struct wcn7850_dma *dma)
 {
     assert(dma == &mmu);
     return SURFACE_PCIE_DMA_EXTRA_BLOCKS - dma->extra_count;
 }
 
-int surface_pcie_smmu_alloc(struct surface_pcie_smmu *dma, struct device *dev,
+int wcn7850_dma_alloc(struct wcn7850_dma *dma, struct device *dev,
                            size_t n, uint32_t *address)
 {
     assert(dma == &mmu && !dev);
@@ -56,7 +56,7 @@ int surface_pcie_smmu_alloc(struct surface_pcie_smmu *dma, struct device *dev,
     return 0;
 }
 
-int surface_pcie_smmu_release_unpublished(struct surface_pcie_smmu *dma, unsigned first)
+int wcn7850_dma_release_unpublished(struct wcn7850_dma *dma, unsigned first)
 {
     assert(dma == &mmu && first == 1 && dma->extra_count == 2);
     dma->extra_count = first;
@@ -64,7 +64,7 @@ int surface_pcie_smmu_release_unpublished(struct surface_pcie_smmu *dma, unsigne
     return 0;
 }
 
-int surface_wcn_board_find(const void *image, size_t bytes, unsigned kind,
+int wcn7850_board_find(const void *image, size_t bytes, unsigned kind,
                            const char *name, const void **data, size_t *length)
 {
     assert(image == board_data && bytes == sizeof(board_data));
@@ -84,20 +84,20 @@ int surface_wcn_board_find(const void *image, size_t bytes, unsigned kind,
 static void from_server(uint8_t type, uint16_t id, const uint8_t *tlvs,
                         size_t length, bool confirm)
 {
-    uint32_t packet[24] = {1, 1, SERVER, PORT, confirm, 7 + length, 1, SURFACE_WCN_QMI_PORT};
+    uint32_t packet[24] = {1, 1, SERVER, PORT, confirm, 7 + length, 1, WCN7850_QMI_PORT};
     uint16_t tx = type == 2 ? router.qmi.transaction : 0;
     uint8_t *qmi = (uint8_t *)(packet + 8);
     const uint8_t header[7] = {type, tx, tx >> 8, id, id >> 8, length, length >> 8};
     assert(32 + 7 + length <= sizeof(packet));
     memcpy(qmi, header, sizeof(header));
     memcpy(qmi + 7, tlvs, length);
-    assert(!surface_wcn_qrtr_receive(&router, packet, 32 + ((7 + length + 3) & ~3U)));
+    assert(!wcn7850_qrtr_receive(&router, packet, 32 + ((7 + length + 3) & ~3U)));
 }
 
 static const uint8_t *request(uint16_t message)
 {
     unsigned before = sends;
-    assert(!surface_wcn_qmi_step(&router.qmi, &router, 1));
+    assert(!wcn7850_qmi_step(&router.qmi, &router, 1));
     assert(sends == before + 1 && outgoing[6] == SERVER && outgoing[7] == PORT);
     const uint8_t *qmi = (const uint8_t *)(outgoing + 8);
     assert(qmi[3] == (message & 255U) && qmi[4] == message >> 8);
@@ -112,27 +112,27 @@ static void accept(uint16_t message)
 
 int main(void)
 {
-    assert(!surface_wcn_qrtr_hello(&router));
-    assert(!surface_wcn_qrtr_flush(&router) && outgoing[1] == 2 && outgoing[6] == 0xffffffffU);
+    assert(!wcn7850_qrtr_hello(&router));
+    assert(!wcn7850_qrtr_flush(&router) && outgoing[1] == 2 && outgoing[6] == 0xffffffffU);
     const uint32_t bad[] = {1, 2, ROUTER, 0xfffffffeU, 0, 20, 1, 0xfffffffeU, 2};
-    assert(!surface_wcn_qrtr_receive(&router, bad, sizeof(bad)) && router.dropped_bad_packet);
+    assert(!wcn7850_qrtr_receive(&router, bad, sizeof(bad)) && router.dropped_bad_packet);
     const uint32_t hello[13] = {1, 2, ROUTER, 0xfffffffeU, 0, 20, 1, 0xfffffffeU, 2};
-    assert(!surface_wcn_qrtr_receive(&router, hello, sizeof(hello)));
-    assert(!surface_wcn_qrtr_flush(&router) && outgoing[1] == 2 && outgoing[6] == ROUTER);
+    assert(!wcn7850_qrtr_receive(&router, hello, sizeof(hello)));
+    assert(!wcn7850_qrtr_flush(&router) && outgoing[1] == 2 && outgoing[6] == ROUTER);
     unsigned before = sends;
-    assert(!surface_wcn_qrtr_receive(&router, hello, sizeof(hello)));
-    assert(!surface_wcn_qrtr_flush(&router) && sends == before);
+    assert(!wcn7850_qrtr_receive(&router, hello, sizeof(hello)));
+    assert(!wcn7850_qrtr_flush(&router) && sends == before);
     /* A v2 router may advertise a service on a different node. */
     const uint32_t announce[] = {0x00000403, 20, 0xfffe0000U | ROUTER,
                                  0xfffe0001, 4, 0x45, 0x101, SERVER, PORT};
-    assert(!surface_wcn_qrtr_receive(&router, announce, sizeof(announce)));
+    assert(!wcn7850_qrtr_receive(&router, announce, sizeof(announce)));
     assert(router.node == SERVER && router.wlfw_port == PORT);
     request(0x57);
     const uint8_t phy[] = {2, 4, 0, 0, 0, 0, 0, 0x10, 1, 0, 2};
     from_server(2, 0x57, phy, sizeof(phy), true);
-    assert(!surface_wcn_qrtr_flush(&router));
-    assert(outgoing[1] == 7 && outgoing[3] == SURFACE_WCN_QMI_PORT && outgoing[6] == SERVER &&
-           outgoing[7] == PORT && outgoing[9] == 1 && outgoing[10] == SURFACE_WCN_QMI_PORT);
+    assert(!wcn7850_qrtr_flush(&router));
+    assert(outgoing[1] == 7 && outgoing[3] == WCN7850_QMI_PORT && outgoing[6] == SERVER &&
+           outgoing[7] == PORT && outgoing[9] == 1 && outgoing[10] == WCN7850_QMI_PORT);
     request(0x20);
     accept(0x20);
     router.qmi.board_image = board_data;
@@ -146,7 +146,7 @@ int main(void)
                                     0, 0, 0x10, 0, 1, 0, 0, 0, 0,
                                     0, 0, 0x90, 0, 1, 0, 0, 0, 0};
     from_server(4, 0x35, large_memory, sizeof(large_memory), false);
-    assert(!surface_wcn_qmi_allocate_memory(&router.qmi, &mmu, NULL));
+    assert(!wcn7850_qmi_allocate_memory(&router.qmi, &mmu, NULL));
     assert(rollbacks == 1 && mmu.extra_count == 1 && router.qmi.memory_deferred);
     const uint8_t *empty = request(0x36);
     assert(!memcmp(empty, "\x01\x01\x00\x00", 4));
@@ -158,7 +158,7 @@ int main(void)
                               0, 0, 0x20, 0, 1, 0, 0, 0, 0,
                               0, 0, 0x02, 0, 2, 0, 0, 0, 0};
     from_server(4, 0x35, memory, sizeof(memory), false);
-    assert(!surface_wcn_qmi_allocate_memory(&router.qmi, &mmu, NULL));
+    assert(!wcn7850_qmi_allocate_memory(&router.qmi, &mmu, NULL));
     const uint8_t *reply = request(0x36);
     assert(reply[3] == 3 && reply[7] == 0xe6 && reply[14] == 0x10);
     assert(reply[7 + 17] == 0xe6 && reply[6 + 17] == 0x20 && reply[14 + 17] == 0x20);
@@ -173,7 +173,7 @@ int main(void)
     const uint8_t target[] = {2, 4, 0, 0, 0, 0, 0,
                               0x10, 8, 0, 2, 0, 0, 0, 4, 0, 0, 0};
     from_server(2, 0x24, target, sizeof(target), false);
-    assert(!surface_wcn_qmi_select_board(&router.qmi, 0x17cb, 0x1107));
+    assert(!wcn7850_qmi_select_board(&router.qmi, 0x17cb, 0x1107));
     request(0x25);
     accept(0x25);
     request(0x25);
@@ -186,7 +186,7 @@ int main(void)
     accept(0x3c);
     from_server(4, 0x38, memory, 0, false);
     router.qmi.ce_prepared = true;
-    router.qmi.shadow_count = SURFACE_WCN_CE_RINGS;
+    router.qmi.shadow_count = WCN7850_CE_RINGS;
     request(0x2f);
     accept(0x2f);
     const uint8_t *config = request(0x23);
@@ -197,6 +197,6 @@ int main(void)
     assert(router.qmi.mode_accepted);
     const uint32_t remove[] = {1, 5, ROUTER, CONTROL, 0, 20, 1, CONTROL,
                                5, 0x45, 0x101, SERVER, PORT};
-    assert(surface_wcn_qrtr_receive(&router, remove, sizeof(remove)) == -ECONNRESET);
+    assert(wcn7850_qrtr_receive(&router, remove, sizeof(remove)) == -ECONNRESET);
     puts("PASS: QRTR discovery and credits, QMI memory, calibration, M3 and CE configuration");
 }
