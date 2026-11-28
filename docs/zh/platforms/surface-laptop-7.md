@@ -12,13 +12,36 @@
 | 位置（相对仓库根目录） | 负责的工作 |
 | --- | --- |
 | `kernel/arch/aarch64/boards/arm-pc/` | AArch64 PC 的板入口、GICv3、定时器和 PSCI。从选定的机器配置取得启动内存布局、CPU 拓扑和设备枚举钩子。当前提供 Romulus13 机器配置。 |
-| `kernel/drivers/platform/surface-laptop-7/` | Romulus13 的资源表、键盘、触控板和 USB。无线绑定负责 RPMh、时钟、QMP PHY、WLAN_EN、PERST#、PCIe4、MSI 接收及 DMA 映射。PCIe PHY 表和许可在这里，构建仍将表单独打包为 `wcn7850-phy.bin`。 |
+| `kernel/drivers/platform/surface-laptop-7/` | Romulus13 的资源表，以及键盘、触控板和 USB 的平台绑定。无线绑定负责 RPMh、时钟、QMP PHY、WLAN_EN、PERST#、PCIe4、MSI 接收及 DMA 映射。PCIe PHY 表和许可在这里，构建仍将表单独打包为 `wcn7850-phy.bin`。 |
 | `kernel/drivers/net/wireless/wcn7850/` | 芯片 BAR 软件复位、BHI/BHIE、MHI、QRTR/QMI、板数据选择、WMI/HTT 和收发队列。`wcn7850_runtime.c` 从 IPCR 启动推进到 station 就绪，`wcn7850_bus.h` 声明芯片使用的总线接口。 |
 | `user/wifi/` | `wcn7850d.c` 连接内核 transport，处理监管域、事件和射频状态。`station_network.c` 与 Legion 的 `rtw89d.c` 共用，实现控制请求、扫描结果编码、关联复用和 DHCP 生命周期。 |
 
 平台绑定先建立端点可用的 DMA 域，再把启动区的 CPU 指针和设备地址交给 MHI。后续队列通过总线接口取得设备地址与 MSI 消息。Romulus 的 SMMU 由 A20OS 接管时，映射由 `surface_pcie_smmu.c` 建立；由固件持有时，绑定使用实际分配的低地址缓冲区，固件内部页表仍不可见。停止时须先确认端点不再执行 DMA，随后才能释放已发布的缓冲区或开始下一代 station。
 
 部署仍使用两种包。桌面实例把 USB 启动所需模块留在 RAMFS，把平台绑定与芯片代码链接成 `/lib/drivers/surface-wcn7850.a20drv`，由驱动管理器加载。OpenRC 启动独立的 `/lib/drivers/wcn7850-station.a20drv`。另一个平台要接入同一芯片，需提供相应的总线、供电和复位实现，以及该机器的校准数据。
+
+## USB 与输入驱动的复用边界
+
+| 路径 | Romulus13 平台绑定 | 控制器、协议和两机共用的代码 |
+| --- | --- | --- |
+| USB 启动盘和外接设备 | `surface_usb.c` 检查每个端口的固件时钟和电源状态，准备对应的 SMMU 流，注册带有 MMIO、IRQ 和 DMA 资源的 xHCI 子设备。 | `kernel/drivers/usb/host/dwc3-retained.c` 检查已由固件设置的 DWC3 主机模式，保存和恢复各 USB2 PHY 的配置。Legion 经 PCI 发现 xHCI，Surface 经平台总线发现。两者使用同一 xHCI 实现、USB 枚举、hub、存储和 HID 类驱动。 |
+| 内置键盘 | `surface_sam.c` 为 QUP0 SE2 选择 64 MHz 时钟、配置 GPIO8–11，将 GENI UART 收发接给 SAM。 | `kernel/drivers/char/geni-uart.c` 负责 FIFO；`kernel/drivers/input/surface-aggregator/` 负责串口组帧、确认、订阅和 HID 报告。Legion 的 ITE 8910 走 USB。两者经 `kernel/include/drivers/input/hid_keyboard.h` 计算修饰键与普通键的按下/松开，发布相同的 Linux 键码，并向文本控制台送字符。 |
+| 内置触控板 | `surface_qspi.c` 配置 QUP2 SE3、时钟、引脚、电源和两条 DMA 流；`surface_touchpad.c` 提供低有效复位、注意信号与启动延时。 | `kernel/drivers/spi/geni-qspi.c` 负责 GENI/GPI 环和传输；`kernel/drivers/hid/hid-spi.c` 重组 HID 分片；`kernel/drivers/hid/ipts/` 处理微软 `045e:0c77` 的特性报告、热图和触点。Legion 的 Synaptics `06cb:ce78` 走 DesignWare I²C 和 I²C-HID。两种触控板经 `kernel/include/drivers/input/mt-slot.h` 发布多点槽位、跟踪 ID、坐标和释放。 |
+| 触摸屏 | `surface_geni_i2c.c` 为 QUP1 SE0 提供时钟与板级引脚，控制触摸屏复位。 | `kernel/drivers/i2c/geni-i2c.c` 提供 FIFO I²C 主控。上层的 `kernel/drivers/hid/i2c-hid.c` 与 Legion 触控板共用；它为直接触屏和间接指针分别解码报告、声明设备属性。 |
+
+这些控制器和协议实现按源码复用，当前由现有驱动包链接。Surface 桌面实例在 RAMFS 中带 `surface-keyboard.a20drv`、`surface-usb.a20drv`、`xhci-platform.a20drv` 和启动所需的 USB 类驱动。挂载根分区后从 `/lib/drivers` 加载 `surface-touchpad.a20drv`、`surface-geni-i2c.a20drv` 和 `surface-i2c-hid.a20drv`。接入另一台机器时，由它的绑定提供已探测的资源、供电和 DMA 映射。
+
+从仓库根目录可复跑协议与失败恢复用例。第一组运行 USB HID 报告和 I²C 设备生命周期测试；第二组在 AArch64 用户态 QEMU 中执行生产代码，覆盖 DWC3 部分写入后的回滚、SAM 帧校验、SPI 分片超时恢复、IPTS 热图和多点槽位替换。
+
+```sh
+python3 -m unittest tests.tools.tests.test_usb_hid_console tests.tools.tests.test_usb_hid_readiness \
+    tests.tools.tests.test_usb_hid_protocol tests.tools.tests.test_usb_keyboard_leds tests.tools.tests.test_i2c_transport_lifetime
+aarch64-linux-gnu-gcc -static -O2 -std=gnu99 -Ikernel -Ikernel/include \
+    tests/tools/tests/laptop_input_paths.c -o /tmp/laptop_input_paths
+qemu-aarch64 /tmp/laptop_input_paths
+```
+
+本次整机模拟使用 x86 Q35/OVMF，经 xHCI 上的 USB 存储启动 Legion 配置，向 USB 键盘注入 A 键后，内核记录 `[USB-HID] key event: code=30 value=1`，随后进入 ACPI S5。Surface 配置完成 EFI、驱动包构建和镜像读回。Romulus13 的电气时序与真实触点质量仍以本页的真机记录为依据。
 
 ## 构建并连接桌面 Wi-Fi
 
