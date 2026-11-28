@@ -175,7 +175,7 @@ DRVMOD_CFLAGS += -UCONFIG_NR_CPUS -DCONFIG_NR_CPUS=$(NR_CPUS) $(SURFACE_MODULE_F
 
 SURFACE_WCN_SRCS := $(addprefix $(ARM_PC_MACHINE_DIR)/,surface_wcn_platform.c surface_wcn_pcie.c surface_wcn_power.c surface_pcie_smmu.c wcn7850_bus.c) \
                     $(wildcard $(WCN7850_DIR)/*.c)
-SURFACE_PACKAGE_SRCS_touchpad := surface_qspi.c surface_heatmap.c
+SURFACE_PACKAGE_SRCS_touchpad := surface_qspi.c drivers/spi/geni-qspi.c drivers/hid/hid-spi.c drivers/hid/ipts/ipts-touchpad.c drivers/hid/ipts/ipts_heatmap.c
 SURFACE_PACKAGE_SRCS_wcn7850 := $(notdir $(SURFACE_WCN_SRCS))
 SURFACE_MODULE_BUILD_DIR := $(DRVMOD_BUILD_DIR)/surface
 
@@ -187,6 +187,10 @@ $(SURFACE_MODULE_BUILD_DIR)/%.o: $(WCN7850_DIR)/%.c $(DRVMOD_BUILD_FLAGS)
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
+$(SURFACE_MODULE_BUILD_DIR)/drivers/%.o: kernel/drivers/%.c $(DRVMOD_BUILD_FLAGS)
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
 SURFACE_ENTRY_OBJS := $(patsubst surface-%.a20drv,$(SURFACE_MODULE_BUILD_DIR)/entry-%.o,$(SURFACE_MODULE_NAMES))
 $(SURFACE_ENTRY_OBJS): $(SURFACE_MODULE_BUILD_DIR)/entry-%.o: $(ARM_PC_MACHINE_DIR)/module.c $(DRVMOD_BUILD_FLAGS)
 	@mkdir -p $(dir $@)
@@ -194,6 +198,9 @@ $(SURFACE_ENTRY_OBJS): $(SURFACE_MODULE_BUILD_DIR)/entry-%.o: $(ARM_PC_MACHINE_D
 
 SURFACE_TOUCHPAD_OBJS := $(addprefix $(SURFACE_MODULE_BUILD_DIR)/,$(SURFACE_PACKAGE_SRCS_touchpad:.c=.o))
 SURFACE_WCN_OBJS := $(addprefix $(SURFACE_MODULE_BUILD_DIR)/,$(SURFACE_PACKAGE_SRCS_wcn7850:.c=.o))
+$(DRVMOD_BUILD_DIR)/surface-keyboard.a20drv: $(addprefix $(SURFACE_MODULE_BUILD_DIR)/drivers/,char/geni-uart.o input/surface-aggregator/keyboard.o)
+$(DRVMOD_BUILD_DIR)/surface-usb.a20drv: $(SURFACE_MODULE_BUILD_DIR)/drivers/usb/host/dwc3-retained.o
+$(DRVMOD_BUILD_DIR)/surface-geni-i2c.a20drv: $(SURFACE_MODULE_BUILD_DIR)/drivers/i2c/geni-i2c.o
 $(DRVMOD_BUILD_DIR)/surface-touchpad.a20drv: $(SURFACE_TOUCHPAD_OBJS)
 $(DRVMOD_BUILD_DIR)/surface-wcn7850.a20drv: $(SURFACE_WCN_OBJS)
 
@@ -201,7 +208,7 @@ $(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_MODULE_NAMES)): $(DRVMOD_BUILD_DIR)/s
 	$(DRVMOD_GCC) -nostdlib -no-pie -Wl,-r,--build-id=none $(filter %.o,$^) -o $@
 
 .SECONDARY: $(SURFACE_TOUCHPAD_OBJS) $(SURFACE_WCN_OBJS) $(SURFACE_ENTRY_OBJS)
--include $(wildcard $(SURFACE_MODULE_BUILD_DIR)/*.d)
+-include $(wildcard $(SURFACE_MODULE_BUILD_DIR)/*.d $(SURFACE_MODULE_BUILD_DIR)/drivers/*/*.d $(SURFACE_MODULE_BUILD_DIR)/drivers/*/*/*.d)
 endif
 
 $(DRVMOD_BUILD_DIR)/rtc.a20drv: $(DRVMOD_DIR)/goldfish_rtc.c kernel/include/drvmod/drvmod.h

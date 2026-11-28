@@ -146,39 +146,38 @@ static void usb_hid_parse_keyboard(usb_hid_dev_t *h)
 /* 048d:c102 report 1 contains modifiers, one reserved byte, six key usages
  * and a keyboard-usage bitmap. A key can appear in either representation.
  * The other report IDs carry consumer controls and are not keyboard state. */
-static int usb_hid_ite_key_present(const uint8_t *report, unsigned usage)
+struct ite_key_events {
+    usb_hid_dev_t *hid;
+    int forwarded;
+};
+
+static void ite_key_change(void *context, uint8_t usage, uint16_t code, bool down)
 {
-    if (report[ITE_8910_BITMAP + usage / 8U] & (1U << (usage % 8U)))
-        return 1;
-    for (unsigned i = ITE_8910_ARRAY; i < ITE_8910_BITMAP; i++)
-        if (report[i] == usage)
-            return 1;
-    return 0;
+    struct ite_key_events *events = context;
+    usb_hid_emit(events->hid, EV_KEY, code, down);
+    if (usage && down)
+        events->forwarded |= hid_keyboard_console_key(usage, events->hid->report[1]);
+}
+
+static struct hid_key_report ite_key_report(const uint8_t *report)
+{
+    return (struct hid_key_report){
+        .modifiers = report[1], .keys = report + ITE_8910_ARRAY,
+        .key_count = ITE_8910_BITMAP - ITE_8910_ARRAY, .bitmap = report + ITE_8910_BITMAP,
+        .bitmap_bytes = ITE_8910_REPORT_LEN - ITE_8910_BITMAP,
+    };
 }
 
 static int usb_hid_parse_ite_keyboard(usb_hid_dev_t *h)
 {
-    const uint8_t *now = h->report;
-    const uint8_t *old = h->previous;
-    if (now[0] != ITE_8910_REPORT_ID)
+    if (h->report[0] != ITE_8910_REPORT_ID)
         return 0;
-    int forwarded = 0;
-    int changed = usb_hid_keyboard_modifiers(h, old[1], now[1]);
-    for (unsigned usage = 4; usage < ARRAY_SIZE(hid_usage_to_linux); usage++) {
-        if (!hid_usage_to_linux[usage])
-            continue;
-        int pressed = usb_hid_ite_key_present(now, usage);
-        if (pressed == usb_hid_ite_key_present(old, usage))
-            continue;
-        usb_hid_emit(h, EV_KEY, hid_usage_to_linux[usage], pressed);
-        if (pressed)
-            forwarded |= hid_keyboard_console_key((uint8_t)usage, now[1]);
-        changed = 1;
-    }
-    if (changed)
+    struct hid_key_report now = ite_key_report(h->report), old = ite_key_report(h->previous);
+    struct ite_key_events events = {.hid = h};
+    if (hid_key_changes(&old, &now, ite_key_change, &events))
         usb_hid_emit(h, EV_SYN, SYN_REPORT, 0);
-    memcpy(h->previous, now, ITE_8910_REPORT_LEN);
-    return forwarded;
+    memcpy(h->previous, h->report, ITE_8910_REPORT_LEN);
+    return events.forwarded;
 }
 
 static void usb_hid_parse_mouse(usb_hid_dev_t *h)
@@ -394,11 +393,7 @@ static int usb_hid_ioctl(device_t *dev, unsigned long request, void *argument)
     if (h->kind == USB_HID_KBD) {
         for (unsigned i = LED_NUML; i <= LED_SCROLLL; i++)
             input_info_bit(info, EV_LED, i);
-        for (unsigned i = 0; i < ARRAY_SIZE(hid_usage_to_linux); i++)
-            if (hid_usage_to_linux[i])
-                input_info_bit(info, EV_KEY, hid_usage_to_linux[i]);
-        for (unsigned i = 0; i < ARRAY_SIZE(hid_keyboard_modifiers); i++)
-            input_info_bit(info, EV_KEY, hid_keyboard_modifiers[i]);
+        hid_keyboard_set_capabilities(info);
     } else {
         for (unsigned button = BTN_LEFT; button <= BTN_MIDDLE; button++)
             input_info_bit(info, EV_KEY, button);

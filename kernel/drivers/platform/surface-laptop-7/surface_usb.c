@@ -13,20 +13,12 @@
 #define GCC_NOC_FSM_ON (2U << 28)
 #define GCC_CLK_HWCG (1U << 1)
 #define GCC_CLK_ENABLE (1U << 0)
-#define DWC3_HOST_ROLE (1U << 12)
-#define DWC3_ROLE_MASK (3U << 12)
-#define DWC3_SOFT_RESET (1U << 11)
-#define DWC3_USB2_SUSPHY (1U << 6)
-#define DWC3_USB2_ENBLSLPM (1U << 8)
-#define DWC3_USB2_RESET (1U << 31)
-
 struct surface_dwc3 {
-    volatile uint8_t *globals;
+    struct dwc3_retained core;
     bool child_registered;
-    unsigned phys_adjusted;
-    uint32_t usb2_cfg[2];
     struct surface_smmu_route route;
     struct xhci_dwc3_platform_data xhci_data;
+    struct dwc3_usb2_phy phys[];
 };
 
 static bool retained_clock(uint32_t status, bool can_gate)
@@ -56,14 +48,9 @@ static int surface_usb_remove(device_t *dev)
     if (rc)
         return rc;
     port->xhci.dev.plat_data = NULL;
-    for (unsigned i = 0; i < port->usb2_phys; i++) {
-        if (!(host->phys_adjusted & (1U << i)))
-            continue;
-        rc = surface_usb_try_write32(host->globals + SURFACE_USB_PHYCFG(i), host->usb2_cfg[i]);
-        if (rc)
-            return rc;
-        host->phys_adjusted &= ~(1U << i);
-    }
+    rc = dwc3_retained_restore(&host->core);
+    if (rc)
+        return rc;
     dev->drv_priv = NULL;
     kfree(host);
     return 0;
@@ -72,7 +59,7 @@ static int surface_usb_remove(device_t *dev)
 static int surface_usb_probe(device_t *dev)
 {
     struct surface_usb_port *port = dev->plat_data;
-    if (!port || !port->usb2_phys || port->usb2_phys > 2)
+    if (!port || !port->usb2_phys)
         return -EINVAL;
     int rc = device_probe_use_remove(dev);
     if (rc)
@@ -112,34 +99,19 @@ static int surface_usb_probe(device_t *dev)
     rc = surface_smmu_get(dev, port->smmu, &smmu);
     if (rc)
         return rc;
-    uint32_t id, ctl;
-    rc = surface_usb_try_read32(globals + SURFACE_USB_GSNPSID, &id);
-    if (!rc)
-        rc = surface_usb_try_read32(globals + SURFACE_USB_GCTL, &ctl);
-    if (rc) {
-        kwarn("[SURFACE-USB] %s DWC3 registers rejected (%d)\n", dev->name, rc);
-        return rc;
-    }
-    if (((id >> 16) != 0x5533U && (id >> 16) != 0x3331U && (id >> 16) != 0x3332U) ||
-        (ctl & (DWC3_ROLE_MASK | DWC3_SOFT_RESET)) != DWC3_HOST_ROLE) {
-        kinfo("[SURFACE-USB] %s firmware did not leave DWC3 in host mode: id=0x%x gctl=0x%x\n",
-              dev->name, id, ctl);
-        return -EOPNOTSUPP;
-    }
-    struct surface_dwc3 *host = kcalloc(1, sizeof(*host));
+    struct surface_dwc3 *host = kcalloc(1, sizeof(*host) + port->usb2_phys * sizeof(*host->phys));
     if (!host)
         return -ENOMEM;
     dev->drv_priv = host;
-    host->globals = globals;
-    for (unsigned i = 0; i < port->usb2_phys; i++) {
-        rc = surface_usb_try_read32(globals + SURFACE_USB_PHYCFG(i), &host->usb2_cfg[i]);
-        if (rc)
-            return rc;
-        if (host->usb2_cfg[i] & DWC3_USB2_RESET) {
-            kwarn("[SURFACE-USB] %s USB2 PHY %u held in reset (CFG=0x%x)\n",
-                  dev->name, i, host->usb2_cfg[i]);
-            return -EOPNOTSUPP;
-        }
+    host->core = (struct dwc3_retained){
+        .globals = globals, .read32 = surface_usb_try_read32, .write32 = surface_usb_try_write32,
+        .count = port->usb2_phys, .phys = host->phys,
+    };
+    uint32_t id;
+    rc = dwc3_retained_inspect(&host->core, &id);
+    if (rc) {
+        kwarn("[SURFACE-USB] %s DWC3 host handoff unavailable (%d)\n", dev->name, rc);
+        return rc;
     }
     rc = surface_smmu_prepare(&host->route, dev, smmu, port->stream_id);
     if (rc) {
@@ -150,18 +122,9 @@ static int surface_usb_probe(device_t *dev)
     if (host->route.dma.base)
         host->xhci_data.dma = &host->route.dma;
     port->xhci.dev.plat_data = &host->xhci_data;
-    for (unsigned i = 0; i < port->usb2_phys; i++) {
-        uint32_t cfg = host->usb2_cfg[i] & ~(DWC3_USB2_SUSPHY | DWC3_USB2_ENBLSLPM);
-        if (cfg == host->usb2_cfg[i])
-            continue;
-        rc = surface_usb_try_write32(globals + SURFACE_USB_PHYCFG(i), cfg);
-        if (rc) {
-            kwarn("[SURFACE-USB] %s USB2 PHY %u configuration rejected (%d)\n",
-                  dev->name, i, rc);
-            return rc;
-        }
-        host->phys_adjusted |= 1U << i;
-    }
+    rc = dwc3_retained_resume(&host->core);
+    if (rc)
+        return rc;
     port->xhci.dev.parent = dev;
     rc = platform_device_register(&port->xhci);
     if (rc) {
