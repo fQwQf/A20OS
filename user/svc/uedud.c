@@ -229,18 +229,28 @@ static int run_matrix(void)
     }
     log_str("UEDUD: dev1 unaffected\n");
 
-    drv_dma_free(&dma0);
     if (a20_device_release(info0.out_mmio_base) != A20_OK)
         return 28;
     /* Device 1's translation must survive releasing device 0's domain. */
-    if (edu_roundtrip(mmio1, &dma1) < 0) {
+    uint64_t address = 0;
+    uint32_t count = 0;
+    if (a20_device_vmo_phys((a20_handle_t)dma1.cookie, &address, 1, &count) != A20_OK ||
+        count != 1 || address != drv_dma_phys(&dma1, 0) ||
+        edu_roundtrip(mmio1, &dma1) < 0) {
         log_str("UEDUD: dev1 affected by dev0 release\n");
         return 29;
     }
-    drv_dma_free(&dma1);
     if (a20_device_release(info1.out_mmio_base) != A20_OK)
         return 30;
 
+    /* Neither of the detached DMA VMOs may fall back to a physical address. */
+    if (a20_device_vmo_phys((a20_handle_t)dma0.cookie, &address, 1, &count) == A20_OK ||
+        a20_device_vmo_phys((a20_handle_t)dma1.cookie, &address, 1, &count) == A20_OK) {
+        log_str("UEDUD: detached DMA address still visible\n");
+        return 31;
+    }
+    drv_dma_free(&dma0);
+    drv_dma_free(&dma1);
     log_str("UEDUD: domains released\nUEDUD: PASS\n");
     return 0;
 }

@@ -167,22 +167,22 @@ static a20_handle_t g_out = A20_HANDLE_NULL;
 
 static int alloc_page(uint64_t *out_va, uint64_t *out_pa)
 {
-    uint64_t h = (uint64_t)a20_vm_create_object(4096, 0);
-    if ((int32_t)h < 0)
+    a20_status_t h = a20_device_alloc_dma(4096);
+    if (h < 0)
         return 0;
     a20_handle_t vmo = (a20_handle_t)h;
     uint64_t va = 0;
-    if (a20_vm_map(vmo, 4096, 0, 1 | 2, &va) != A20_OK)
-        return 0;
-    for (uint32_t i = 0; i < 4096; i += 64)
-        ((volatile uint8_t *)(uintptr_t)va)[i] = 0;
     uint64_t pa = 0;
     uint32_t cnt = 0;
-    if (a20_device_vmo_phys(vmo, &pa, 1, &cnt) != A20_OK || cnt != 1 || !pa)
-        return 0;
-    *out_va = va;
-    *out_pa = pa;
-    return 1;
+    if (a20_device_vmo_phys(vmo, &pa, 1, &cnt) == A20_OK && cnt == 1 && pa &&
+        a20_vm_map(vmo, 4096, 0, A20_PROT_READ | A20_PROT_WRITE, &va) == A20_OK) {
+        *out_va = va;
+        *out_pa = pa;
+        return 1;
+    }
+    (void)a20_device_free_dma(vmo);
+    a20_hdl_close(vmo);
+    return 0;
 }
 
 static int virtio_init(void)

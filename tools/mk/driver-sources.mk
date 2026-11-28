@@ -9,6 +9,7 @@
 
 DRIVER_CORE_SRCS := \
     $(wildcard $(KERNEL_DIR)/drivers/core/*.c) \
+    $(KERNEL_DIR)/drivers/iommu/core.c \
     $(wildcard $(KERNEL_DIR)/drivers/bus/*.c) \
     $(wildcard $(KERNEL_DIR)/drivers/irqchip/*.c)
 

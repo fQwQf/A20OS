@@ -6,7 +6,6 @@
  * queues; device logic lives in user tasks.
  */
 #include "core/types.h"
-#include "core/string.h"
 #include "proc/proc.h"
 #include "mm/mm.h"
 #include "mm/vm.h"
@@ -22,7 +21,6 @@
 #include "abi/native/ipc_internal.h"
 #include "drivers/core/udriver.h"
 #include "mm/frame.h"
-#include "ipc/objstats.h"
 
 #define A20_ARG(n) (args->arg[(n)])
 
@@ -140,12 +138,10 @@ int64_t sys_a20_device_irq_unlisten(const a20_syscall_args_t *args)
 }
 
 /*
- * sys_a20_device_vmo_phys — DMA contract (M4): a user driver never
- * supplies raw physical addresses; it allocates a VMO through the normal
- * memory syscalls, materializes the pages, and asks the kernel for their
- * device-visible addresses here.  An isolated owner receives IOVAs only;
- * legacy devices retain the physical-address behavior.
- */int64_t sys_a20_device_vmo_phys(const a20_syscall_args_t *args)
+ * Return the device-visible addresses of a DMA allocation. Isolated
+ * requesters receive IOVAs. The legacy heap exposes only contiguous DMA VMOs.
+ */
+int64_t sys_a20_device_vmo_phys(const a20_syscall_args_t *args)
 {
     a20_device_vmo_phys_args_t *uargs =
         (a20_device_vmo_phys_args_t *)(uintptr_t)A20_ARG(0);
@@ -161,10 +157,14 @@ int64_t sys_a20_device_irq_unlisten(const a20_syscall_args_t *args)
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.vmo,
                                                A20_OBJ_MEMORY,
-                                               A20_RIGHT_STAT, &entry);
+                                               A20_RIGHT_STAT | A20_RIGHT_CONTROL, &entry);
     if (r < 0) return r;
 
     struct vmo *v = (struct vmo *)entry.object;
+    if (v->type != VMO_CONTIGUOUS && v->type != VMO_RESIDENT) {
+        a20_object_release(entry.object, entry.type);
+        return -A20_ERR_ACCESS;
+    }
     uint32_t n = v->page_count;
     if (n > kargs.max_pages)
         n = kargs.max_pages;
@@ -279,7 +279,8 @@ int64_t sys_a20_device_release(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     if (!cur)
         return -A20_ERR_BAD_HANDLE;
-    if (udriver_claim_owner(phys) != cur->pid)
+    int owner = udriver_claim_owner(phys);
+    if (owner != cur->pid && owner != -cur->pid)
         return -A20_ERR_PERM;
     /* Revoke register access before disabling and detaching the device. */
     udriver_revoke_mmio(cur->mm, phys);
@@ -292,65 +293,30 @@ int64_t sys_a20_device_release(const a20_syscall_args_t *args)
     return A20_OK;
 }
 
-/* Contiguous DMA heap (04-dual-placement.md): allocate order-N frames
- * and hand them to the driver as a pre-materialized VMO, so the phys
- * table from vmo_phys is guaranteed contiguous — closing the gap with
- * the kernel drv_dma backend. */
+/* Isolated requesters inherit contiguous IOVA backed by resident RAM.
+ * Legacy physical-DMA services keep a physically contiguous extent. */
 int64_t sys_a20_device_alloc_dma(const a20_syscall_args_t *args)
 {
     uint64_t size = A20_ARG(0);
     if (size == 0 || size > 64 * PAGE_SIZE)
         return -A20_ERR_INVALID_ARGUMENT;
-    uint32_t npages = (uint32_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
-    unsigned order = 0;
-    while ((1u << order) < npages)
-        order++;
-
-    pfn_t pfn = pfa_alloc((int)order);
-    if (pfn == PFN_NONE)
-        return -A20_ERR_NO_MEMORY;
-
-    struct vmo *vmo = vmo_create(VMO_ANONYMOUS, (uint64_t)npages * PAGE_SIZE, 0);
-    if (!vmo) {
-        pfa_free(pfn, (int)order);
-        return -A20_ERR_NO_MEMORY;
-    }
-
-    /* VMO slots and IOMMU pins own individual pages, including allocation
-     * tails. Transfer block ownership before publishing any page pointers. */
-    if (pfa_split_allocated(pfn, (int)order) < 0) {
-        vmo_release(vmo);
-        pfa_free(pfn, (int)order);
-        return -A20_ERR_NO_MEMORY;
-    }
-    for (uint32_t i = npages; i < (1u << order); i++)
-        frame_put(pfn + i);
-
-    /* Pre-materialize with the contiguous block; frames are zeroed so
-     * the device never reads stale kernel data. */
-    memset(pfn_to_virt(pfn), 0, (uint64_t)npages * PAGE_SIZE);
-    spin_lock(&vmo->lock);
-    for (uint32_t i = 0; i < npages; i++)
-        vmo->pages[i] = pfn + i;
-    vmo->phys_size = (uint64_t)npages * PAGE_SIZE;
-    a20_objstat_add(&g_a20_objstats.vmo_pages, npages);
-    spin_unlock(&vmo->lock);
-
     task_t *cur = proc_current();
+    struct a20_ht_internal *ht = task_get_a20_ht(cur);
+    if (!ht)
+        return -A20_ERR_BAD_HANDLE;
+    struct vmo *vmo = NULL;
+    int allocation = udriver_dma_requires_iommu(cur->pid)
+                     ? vmo_create_resident((size_t)size, NULL, &vmo)
+                     : vmo_create_contiguous((size_t)size, &vmo);
+    if (allocation)
+        return -A20_ERR_NO_MEMORY;
+
     uint64_t iova = 0;
-    int dma_map = udriver_dma_map(vmo, cur ? cur->pid : -1, &iova);
+    int dma_map = udriver_dma_map(vmo, cur->pid, &iova);
     if (dma_map < 0) {
         vmo_release(vmo);
         return -A20_ERR_ACCESS;
     }
-    struct a20_ht_internal *ht = task_get_a20_ht(cur);
-    if (!ht) {
-        if (dma_map == 0)
-            udriver_dma_unmap(vmo, cur->pid);
-        vmo_release(vmo);
-        return -A20_ERR_BAD_HANDLE;
-    }
-
     int64_t h = a20_handle_install(ht, vmo, A20_OBJ_MEMORY,
                                    A20_RIGHT_READ | A20_RIGHT_WRITE |
                                    A20_RIGHT_MAP | A20_RIGHT_STAT | A20_RIGHT_DUP |

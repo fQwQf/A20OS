@@ -53,6 +53,7 @@ int  udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device);
 int  udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
                              uint32_t index, int pid,
                              udriver_device_info_t *out);
+bool udriver_dma_requires_iommu(int pid);
 int  udriver_dma_map(struct vmo *vmo, int pid, uint64_t *out_iova);
 int  udriver_dma_address(struct vmo *vmo, int pid, uint32_t page,
                          uint64_t *out_addr);

@@ -24,7 +24,7 @@ distro-run:
 	@test -s $(KERNEL_ELF) || (echo "ERROR: $(KERNEL_ELF) is missing/empty" >&2; exit 1)
 	$(MAKE) ARCH=$(ARCH) ALPINE_ROOTFS_OUTPUT=$(ALPINE_ROOTFS_IMG) rootfs-alpine
 	@test -s $(ALPINE_ROOTFS_IMG) || (echo "ERROR: $(ALPINE_ROOTFS_IMG) is missing/empty" >&2; exit 1)
-	$(QEMU) $(patsubst -nographic,-display $(QEMU_GUI_DISPLAY) $(QEMU_GUI_DEVICES) $(QEMU_GUI_AUDIO) -serial stdio,$(QEMU_FLAGS_NO_SDCARD)) \
+	$(QEMU) $(QEMU_GUI_FLAGS_NO_SDCARD) \
 		-drive file=$(ALPINE_ROOTFS_IMG),if=none,format=raw,id=x1 \
 		-device $(QEMU_BLK_SECOND),drive=x1 \
 		-kernel $(KERNEL_ELF)

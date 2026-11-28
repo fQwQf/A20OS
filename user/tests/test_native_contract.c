@@ -471,6 +471,17 @@ static int vmo_lifecycle(void)
 
 static int dma_heap_contiguous(void)
 {
+    a20_status_t ordinary = a20_vm_create_object(4096, 0);
+    if (ordinary < 0)
+        return fail("dma-ordinary-create");
+    uint64_t rejected = 0;
+    uint32_t rejected_count = 0;
+    a20_status_t physical = a20_device_vmo_phys((a20_handle_t)ordinary,
+                                               &rejected, 1, &rejected_count);
+    a20_hdl_close((a20_handle_t)ordinary);
+    if (physical == A20_OK)
+        return fail("dma-ordinary-phys");
+
     a20_status_t create = a20_device_alloc_dma(4 * 4096);
     if (create < 0)
         return fail("dma-create");
