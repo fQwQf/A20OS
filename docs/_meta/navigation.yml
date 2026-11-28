@@ -204,7 +204,6 @@ nav:
   children:
   - platforms/README
   - platforms/x86_64-laptop
-  - platforms/x86_64-laptop-handoff
   - platforms/porting-guide
   - platforms/physical-boards
   - platforms/not-yet-ported
