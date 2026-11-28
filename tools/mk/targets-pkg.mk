@@ -159,7 +159,7 @@ endif
 run-world-gui: $(KERNEL_ELF) $(FAT32_IMG)
 	$(MAKE) ARCH=$(ARCH) PKG_WORLD=$(PKG_WORLD) GUI_MEDIA="$(GUI_MEDIA)" \
 		PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) image-world
-	$(QEMU) $(patsubst -nographic,-display $(QEMU_GUI_DISPLAY) $(QEMU_GUI_DEVICES) $(QEMU_GUI_AUDIO) -serial stdio,$(patsubst -m $(QEMU_MEMORY),-m $(QEMU_MEMORY_WORLD),$(QEMU_FLAGS_NO_SDCARD))) \
+	$(QEMU) $(patsubst -m $(QEMU_MEMORY),-m $(QEMU_MEMORY_WORLD),$(QEMU_GUI_FLAGS_NO_SDCARD)) \
 		-drive file=$(abspath $(PKG_IMAGE_DIR)/$(PKG_WORLD)-$(PKG_ARCH).img),if=none,format=raw,id=xworld \
 		-device $(QEMU_BLK_SECOND),drive=xworld \
 		-kernel $(KERNEL_ELF)

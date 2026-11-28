@@ -43,7 +43,7 @@ void board_configure_devices(void) {
         board_firmware_static_enumerate(&block_tree);
     if (!board_firmware_device_exists(0x10006000, NULL))
         board_firmware_static_enumerate(&input_tree);
-    /* Preserve the board's GUI exception for slot 5, and slot 3 ownership. */
+    /* Apply the same boot ownership policy as the virtio transport. */
     board_firmware_user_owned(0x101000, rtc_id, udriver_mmio_user_owned(0x101000));
     board_firmware_user_owned(0x10004000, NULL, udriver_mmio_user_owned(0x10004000));
     board_firmware_user_owned(0x10006000, NULL, udriver_mmio_user_owned(0x10006000));

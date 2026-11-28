@@ -1893,9 +1893,15 @@ QEMU_FLAGS := $(filter-out -nographic,$(QEMU_FLAGS)) -display none -monitor none
 QEMU_CONSOLE_RUNNER := $(PYTHON) tools/qemu_console.py --
 NET_GUEST_APPEND += a20.console=vport0
 endif
-ifneq ($(strip $(NET_GUEST_APPEND)),)
-QEMU_FLAGS += -append '$(NET_GUEST_APPEND)'
+# A raw -append in EXTRA_QEMU supplies the complete command line. Keep the
+# standard GUI default for launchers that use the generated command line.
+ifeq ($(BOARD):$(filter -append,$(EXTRA_QEMU)),qemu-virt-riscv64:)
+QEMU_GUI_DRIVER_APPEND := a20.driver.mmio.10006000=kernel
 endif
+qemu_guest_append = $(if $(strip $(1)),-append '$(strip $(1))')
+QEMU_GUI_FLAGS_NO_SDCARD := $(patsubst -nographic,-display $(QEMU_GUI_DISPLAY) $(QEMU_GUI_DEVICES) $(QEMU_GUI_AUDIO) -serial stdio,$(QEMU_FLAGS))
+QEMU_GUI_FLAGS_NO_SDCARD += $(call qemu_guest_append,$(NET_GUEST_APPEND) $(QEMU_GUI_DRIVER_APPEND))
+QEMU_FLAGS += $(call qemu_guest_append,$(NET_GUEST_APPEND) $(if $(filter gui,$(DISPLAY_MODE)),$(QEMU_GUI_DRIVER_APPEND)))
 # Snapshot the flags before an optional second disk is appended, so the
 # world-image targets can add theirs without inheriting an strays' disk.
 QEMU_FLAGS_NO_SDCARD := $(QEMU_FLAGS)

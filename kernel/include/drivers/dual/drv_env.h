@@ -169,14 +169,16 @@ static inline int drv_dma_alloc(drv_dma_t *out, uint32_t npages)
     uint64_t va = 0;
     if (a20_status_is_err(a20_vm_map(vmo, (uint64_t)npages * DRV_PAGE_SIZE, 0,
                                      A20_PROT_READ | A20_PROT_WRITE, &va))) {
+        (void)a20_device_free_dma(vmo);
         a20_hdl_close(vmo);
         return -1;
     }
-    /* The contiguous-DMA syscall pre-materializes and zeroes pages. */
+    /* The DMA heap pre-materializes and zeroes all requested pages. */
     uint64_t paddrs[64];
     uint32_t count = 0;
     if (a20_device_vmo_phys(vmo, paddrs, npages, &count) != A20_OK ||
         count != npages) {
+        (void)a20_device_free_dma(vmo);
         a20_vm_unmap(va, (uint64_t)npages * DRV_PAGE_SIZE);
         a20_hdl_close(vmo);
         return -1;

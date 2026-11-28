@@ -25,6 +25,7 @@
 #include "drivers/bus/pci_hal.h"
 #include "drivers/core/riscv_iommu.h"
 #include "drivers/core/riscv_iommu_internal.h"
+#include "drivers/iommu.h"
 #include "drivers/core/dma_mapping.h"
 #include "drivers/core/fence.h"
 #include "core/errno.h"
@@ -697,7 +698,7 @@ int riscv_iommu_domain_claim(uint16_t devid, int owner_pid)
     return owner_pid > 0 && !domain_claim(devid, owner_pid) ? 0 : -1;
 }
 
-static int domain_map(uint16_t devid, int owner_pid, uint64_t phys,
+static int domain_map_pages(uint16_t devid, int owner_pid, const pfn_t *pages,
                         uint32_t npages, uint64_t *out_iova, bool *needs_unmap,
                         enum driver_dma_direction direction)
 {
@@ -705,17 +706,11 @@ static int domain_map(uint16_t devid, int owner_pid, uint64_t phys,
         return -1;
     *out_iova = 0;
     *needs_unmap = false;
-    if (!npages || npages > IOMMU_USER_MAX_PAGES ||
-        (phys & (PAGE_SIZE - 1)) ||
-        phys > ~(uint64_t)0 - ((uint64_t)npages * PAGE_SIZE - 1))
+    if (!pages || !npages || npages > IOMMU_USER_MAX_PAGES)
         return -1;
-    pfn_t pages[IOMMU_USER_MAX_PAGES];
-    for (uint32_t i = 0; i < npages; i++) {
-        uint64_t pa = phys + (uint64_t)i * PAGE_SIZE;
-        pages[i] = phys_to_pfn(pa);
-        if (!pfn_valid(pages[i]) || pfn_to_phys(pages[i]) != pa)
+    for (uint32_t i = 0; i < npages; i++)
+        if (!pfn_valid(pages[i]))
             return -1;
-    }
     uint64_t flags = spin_lock_irqsave(&g_iommu_domain_lock);
     iommu_user_domain_t *d = iommu_domain_for(devid, owner_pid);
     if (!d || d->blocked) {
@@ -739,7 +734,7 @@ static int domain_map(uint16_t devid, int owner_pid, uint64_t phys,
          * order-0 refs because that API has no returned cleanup handle. */
         if (!d->native_device) frame_get(pages[i]);
         d->pinned[first + i] = d->native_device ? PFN_NONE : pages[i];
-        d->l0[first + i] = ((phys + (uint64_t)i * PAGE_SIZE) >> 12)
+        d->l0[first + i] = ((uint64_t)pfn_to_phys(pages[i]) >> 12)
                            << IOMMU_PTE_PPN_SHIFT |
                            IOMMU_PTE_V | IOMMU_PTE_R | IOMMU_PTE_U | IOMMU_PTE_A |
                            (direction == DRIVER_DMA_TO_DEVICE ? 0 : IOMMU_PTE_W | IOMMU_PTE_D);
@@ -764,6 +759,29 @@ static int domain_map(uint16_t devid, int owner_pid, uint64_t phys,
     g_iommu_stats.maps++;
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
     return 0;
+}
+
+static int domain_map(uint16_t devid, int owner_pid, uint64_t phys,
+                      uint32_t npages, uint64_t *out_iova, bool *needs_unmap,
+                      enum driver_dma_direction direction)
+{
+    if (!out_iova)
+        return -1;
+    *out_iova = 0;
+    *needs_unmap = false;
+    if (!npages || npages > IOMMU_USER_MAX_PAGES ||
+        (phys & (PAGE_SIZE - 1)) ||
+        phys > ~(uint64_t)0 - ((uint64_t)npages * PAGE_SIZE - 1))
+        return -1;
+    pfn_t pages[IOMMU_USER_MAX_PAGES];
+    for (uint32_t i = 0; i < npages; i++) {
+        uint64_t pa = phys + (uint64_t)i * PAGE_SIZE;
+        pages[i] = phys_to_pfn(pa);
+        if (!pfn_valid(pages[i]) || pfn_to_phys(pages[i]) != pa)
+            return -1;
+    }
+    return domain_map_pages(devid, owner_pid, pages, npages, out_iova,
+                            needs_unmap, direction);
 }
 
 int riscv_iommu_domain_map(uint16_t devid, int owner_pid, uint64_t phys,
@@ -1097,6 +1115,65 @@ int riscv_iommu_dma_domain_create(device_t *device, struct driver_dma_domain **o
     driver_discovery_end();
     return ret;
 }
+
+static bool riscv_iommu_routes(uint32_t pci_id)
+{
+    return pci_id <= 0xffffU;
+}
+
+static int user_attach_device(uint32_t pci_id, int owner)
+{
+    if (!riscv_iommu_routes(pci_id) || owner <= 0) return -EINVAL;
+    uint16_t requester = (uint16_t)pci_id;
+    int ret = domain_claim(requester, owner);
+    if (!ret) return 0;
+    uint64_t flags = spin_lock_irqsave(&g_iommu_domain_lock);
+    bool retained = iommu_domain_for(requester, owner) != NULL;
+    spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
+    return retained ? -EINPROGRESS : ret;
+}
+
+static int user_detach_device(uint32_t pci_id, int owner)
+{
+    if (!riscv_iommu_routes(pci_id)) return -EINVAL;
+    return riscv_iommu_domain_release((uint16_t)pci_id, owner);
+}
+
+static int user_map_pages(uint32_t pci_id, int owner, const pfn_t *pages,
+                          uint32_t count, uint64_t *iova)
+{
+    if (!iova) return -EINVAL;
+    *iova = 0;
+    if (!riscv_iommu_routes(pci_id) || owner <= 0) return -EINVAL;
+    bool pending;
+    int ret = domain_map_pages((uint16_t)pci_id, owner, pages, count, iova,
+                               &pending, DRIVER_DMA_BIDIRECTIONAL);
+    if (ret) *iova = 0;
+    return ret && pending ? -EINPROGRESS : ret;
+}
+
+static int user_unmap_pages(uint32_t pci_id, int owner, uint64_t iova, uint32_t count)
+{
+    if (!riscv_iommu_routes(pci_id)) return -EINVAL;
+    return riscv_iommu_domain_unmap((uint16_t)pci_id, owner, iova, count);
+}
+
+static int user_fault_poll(uint32_t pci_id, int owner, struct iommu_fault *fault)
+{
+    if (!riscv_iommu_routes(pci_id) || !fault) return -EINVAL;
+    return riscv_iommu_domain_fault((uint16_t)pci_id, owner, &fault->count, &fault->cause,
+                                     &fault->iova, &fault->blocked);
+}
+
+const struct iommu_ops riscv_iommu_pci_ops = {
+    .routes = riscv_iommu_routes,
+    .attach_device = user_attach_device,
+    .detach_device = user_detach_device,
+    .map_pages = user_map_pages,
+    .unmap_pages = user_unmap_pages,
+    .fault_poll = user_fault_poll,
+    .domain_alloc = riscv_iommu_dma_domain_create,
+};
 
 int riscv_iommu_native_identity(device_t *device, uint16_t *devid, int *owner)
 {
