@@ -5,117 +5,90 @@
 #include "core/lock.h"
 #include "core/stdio.h"
 #include "core/string.h"
-#include "mm/slab.h"
+#include "fs/devnum.h"
 #include "net/socket/socket_internal.h"
 
-/* class_allocate_index() hands out a unique (class_type, index) pair per
- * device in 0..255, so the total number of published class devices is bounded
- * by 256 per class type. Block indices are a lifetime budget and never reused;
- * other classes can reuse an index after its publication is removed.
- * Backing the registry with a fixed
- * static array keeps kcalloc/krealloc out of g_class_lock entirely: both
- * allocate through the reclaiming allocator, whose OOM path takes tasklist_lock,
- * a task park_lock and mm->lock, writes swap pages to disk, waits on remote TLB
- * IPIs and can
- * kerr()/proc_force_exit() a task, none of which may run with interrupts
- * disabled.  The bound is exact, not a guess: an index is never reused while
- * its device is published. */
-#define CLASS_INDEX_SPACE     256U
-#define CLASS_DEVICE_MAX      ((DEV_CLASS_AUDIO + 1) * CLASS_INDEX_SPACE)
-
-static class_device_t *g_class_devices[CLASS_DEVICE_MAX];
-static unsigned g_class_count;
-static unsigned g_class_next_index[DEV_CLASS_AUDIO + 1];
+/* Publications carry their own links. Insertion and removal only touch the
+ * ordered registry under the spinlock, with no allocation or reclaim there. */
+static struct class_registry_entry *g_class_devices;
 static spinlock_t g_class_lock = SPINLOCK_INIT;
 
-static const char *class_prefix(uint32_t type)
-{
-    switch (type) {
-    case DEV_CLASS_CHAR: return "char";
-    case DEV_CLASS_BLOCK: return "disk";
-    case DEV_CLASS_NET: return "net";
-    case DEV_CLASS_INPUT: return "event";
-    case DEV_CLASS_DISPLAY: return "fb";
-    case DEV_CLASS_AUDIO: return "audio";
-    default: return NULL;
-    }
-}
+static const struct {
+    const char *prefix;
+    const char *subsystem;
+    unsigned major;
+} class_description[] = {
+    [DEV_CLASS_CHAR]    = {"char",  "char",    240},
+    [DEV_CLASS_BLOCK]   = {"disk",  "block",   8},
+    [DEV_CLASS_NET]     = {"net",   "net",     0},
+    [DEV_CLASS_INPUT]   = {"event", "input",   29},
+    [DEV_CLASS_DISPLAY] = {"fb",    "display", 13},
+    [DEV_CLASS_AUDIO]   = {"audio", "audio",   116},
+};
+#define CLASS_COUNT (sizeof(class_description) / sizeof(class_description[0]))
 
-/* /sys/class/<subsystem> name for a device class (used by udev uevents). */
+static unsigned next_class_index[CLASS_COUNT];
+
 const char *class_device_subsystem(uint32_t type)
 {
-    switch (type) {
-    case DEV_CLASS_CHAR: return "char";
-    case DEV_CLASS_BLOCK: return "block";
-    case DEV_CLASS_NET: return "net";
-    case DEV_CLASS_INPUT: return "input";
-    case DEV_CLASS_DISPLAY: return "display";
-    case DEV_CLASS_AUDIO: return "audio";
-    default: return NULL;
-    }
+    return type < CLASS_COUNT ? class_description[type].subsystem : NULL;
 }
 
-/*
- * Replay a uevent for every currently published class device.  Called by the
- * netlink layer when udevadm trigger asks for a fresh enumeration, so udevd
- * sees the same device set devfs/sysfs already expose.
- */
 void class_device_emit_uevents(const char *action)
 {
     if (!action)
         return;
-    for (uint32_t type = 1; type <= DEV_CLASS_AUDIO; type++) {
+    for (uint32_t type = 1; type < CLASS_COUNT; type++) {
         const char *subsystem = class_device_subsystem(type);
         if (!subsystem)
             continue;
-        for (unsigned index = 0; index < 256; index++) {
-            class_device_t *cdev = class_device_get_by_index(type, index);
-            if (!cdev)
-                continue;
+        unsigned first = 0;
+        class_device_t *cdev;
+        while ((cdev = class_device_get_from_index(type, first))) {
+            first = cdev->index + 1;
             netlink_uevent_emit(action, subsystem, cdev->name, cdev->devt);
             class_device_put(cdev);
         }
     }
 }
 
-static uint64_t class_devt(uint32_t type, uint32_t index)
+static uint64_t class_devt(const class_device_t *cdev)
 {
-    static const uint16_t majors[] = { 0, 240, 8, 0, 13, 29, 116 };
-    /* The input class device must report the devt of the devfs evdev node it
-     * backs (/dev/input/eventN is 29:N+1), otherwise udev/libinput cannot
-     * associate the /sys device with the device node. */
+    uint32_t type = cdev->class_type;
+    unsigned major = class_description[type].major;
+    unsigned minor = cdev->index;
+    /* Leave input minor zero available for the compatibility frontend. */
     if (type == DEV_CLASS_INPUT)
-        return 0x1d01 + (index & 0xffU);
-    return ((uint64_t)majors[type] << 8) | (index & 0xffU);
+        minor++;
+    if (type == DEV_CLASS_NET && class_device_has_file_protocol(cdev))
+        major = 241;
+    return devnum_make(major, minor);
 }
 
 static int class_allocate_index(uint32_t type, uint32_t *index)
 {
-    /* Filesystems and UXFS retain numeric disk identities. A removed disk
-     * index is never reassigned within this boot, including after wraparound. */
-    if (type == DEV_CLASS_BLOCK) {
-        if (g_class_next_index[type] >= CLASS_INDEX_SPACE) return -ENOSPC;
-        *index = g_class_next_index[type];
-        return 0;
-    }
-    unsigned start = g_class_next_index[type] & 0xffU;
-    for (unsigned offset = 0; offset <= 0xffU; offset++) {
-        unsigned candidate = (start + offset) & 0xffU;
-        int used = 0;
-        for (unsigned i = 0; i < g_class_count; i++) {
-            if (g_class_devices[i]->class_type == type &&
-                g_class_devices[i]->index == candidate) {
-                used = 1;
+    unsigned limit = DEVNUM_MAX_MINOR - (type == DEV_CLASS_INPUT);
+    unsigned candidate = next_class_index[type];
+    if (candidate > limit) {
+        /* Filesystems retain stable numeric disk identities for the boot.
+         * Other classes can reuse vacant IDs once the namespace wraps. */
+        if (type == DEV_CLASS_BLOCK)
+            return -ENOSPC;
+        candidate = 0;
+        for (struct class_registry_entry *entry = g_class_devices; entry;
+             entry = entry->next) {
+            class_device_t *device = entry->device;
+            if (device->class_type < type)
+                continue;
+            if (device->class_type > type || device->index > candidate)
                 break;
-            }
+            candidate++;
         }
-        if (!used) {
-            *index = candidate;
-            g_class_next_index[type] = (candidate + 1U) & 0xffU;
-            return 0;
-        }
+        if (candidate > limit)
+            return -ENOSPC;
     }
-    return -ENOSPC;
+    *index = candidate;
+    return 0;
 }
 
 int class_device_publish(struct device *dev)
@@ -132,47 +105,39 @@ int class_device_publish(struct device *dev)
         return 0; /* Native protocols need neither a legacy class nor devfs. */
     }
     uint64_t flags = spin_lock_irqsave(&g_class_lock);
-    if (g_class_count >= CLASS_DEVICE_MAX) {
-        spin_unlock_irqrestore(&g_class_lock, flags);
-        driver_publication_discard(dev, cdev);
-        return -ENOSPC;
-    }
     ret = class_allocate_index(cdev->class_type, &cdev->index);
     if (ret < 0) {
         spin_unlock_irqrestore(&g_class_lock, flags);
         driver_publication_discard(dev, cdev);
         return ret;
     }
-    cdev->devt = class_device_has_file_protocol(cdev) && cdev->class_type == DEV_CLASS_NET
-        ? ((uint64_t)241 << 8) | cdev->index
-        : class_devt(cdev->class_type, cdev->index);
-    /* A driver may pick the node name from probe() (device_set_devfs_name);
-     * everything else gets the generated "<prefix><index>". */
+    cdev->devt = class_devt(cdev);
     if (dev->devfs_name[0])
         snprintf(cdev->name, sizeof(cdev->name), "%s", dev->devfs_name);
     else
         snprintf(cdev->name, sizeof(cdev->name), "%s%u",
-                 class_prefix(cdev->class_type), cdev->index);
-    /* Name resolution is first-match by name (devfs, sysfs, netlink), so a name
-     * that is already published would give this device a node nothing can reach
-     * and can shadow an unrelated one -- a driver-chosen name colliding with
-     * another driver's, or claiming a generated "char3" for itself.  The index
-     * and devt were unique; the name has to be too, or the registry holds two
-     * devices answering to one name.  Refusing here makes the second probe
-     * decline: driver_probe_bound_device() unwinds it like any other publish
-     * failure.  This also covers a driver-chosen name against a generated one
-     * in either order, since it walks every published device. */
-    for (unsigned i = 0; i < g_class_count; i++) {
-        if (strcmp(g_class_devices[i]->name, cdev->name) == 0) {
+                 class_description[cdev->class_type].prefix, cdev->index);
+    /* DevFS and SysFS resolve class names globally. Check the whole registry
+     * for conflicts while locating the sorted insertion position. */
+    struct class_registry_entry **where = &g_class_devices;
+    for (struct class_registry_entry *entry = g_class_devices; entry;
+         entry = entry->next) {
+        const class_device_t *other = entry->device;
+        if (strcmp(other->name, cdev->name) == 0) {
             spin_unlock_irqrestore(&g_class_lock, flags);
             driver_publication_discard(dev, cdev);
             return -EEXIST;
         }
+        if (other->class_type < cdev->class_type ||
+            (other->class_type == cdev->class_type && other->index < cdev->index))
+            where = &entry->next;
     }
-    if (cdev->class_type == DEV_CLASS_BLOCK)
-        g_class_next_index[DEV_CLASS_BLOCK] = cdev->index + 1;
+    if (next_class_index[cdev->class_type] <= cdev->index)
+        next_class_index[cdev->class_type] = cdev->index + 1;
+    struct class_registry_entry *entry = driver_publication_registry_entry(cdev);
+    entry->next = *where;
+    *where = entry;
     __atomic_store_n(&cdev->online, 1, __ATOMIC_RELEASE);
-    g_class_devices[g_class_count++] = cdev;
     dev->class_dev = cdev;
     spin_unlock_irqrestore(&g_class_lock, flags);
 
@@ -191,17 +156,18 @@ void class_device_unpublish(struct device *dev)
         return;
     class_device_mark_offline(dev);
     uint64_t flags = spin_lock_irqsave(&g_class_lock);
-    for (unsigned i = 0; i < g_class_count; i++) {
-        if (g_class_devices[i] == cdev) {
-            g_class_devices[i] = g_class_devices[--g_class_count];
-            break;
-        }
-    }
+    struct class_registry_entry **link = &g_class_devices;
+    while (*link && (*link)->device != cdev)
+        link = &(*link)->next;
+    if (*link)
+        *link = (*link)->next;
     dev->class_dev = NULL;
     spin_unlock_irqrestore(&g_class_lock, flags);
 
-    while (__atomic_load_n(&cdev->active_calls, __ATOMIC_ACQUIRE) != 0)
-        __asm__ volatile("" ::: "memory");
+    driver_publication_drain_calls(cdev);
+    const char *subsystem = class_device_subsystem(cdev->class_type);
+    if (subsystem)
+        netlink_uevent_emit("remove", subsystem, cdev->name, cdev->devt);
     class_device_put(cdev);
 }
 
@@ -231,8 +197,9 @@ static class_device_t *class_device_get_match(const char *name,
     class_device_t *result = NULL;
     unsigned found = 0;
     uint64_t flags = spin_lock_irqsave(&g_class_lock);
-    for (unsigned i = 0; i < g_class_count; i++) {
-        class_device_t *candidate = g_class_devices[i];
+    for (struct class_registry_entry *entry = g_class_devices; entry;
+         entry = entry->next) {
+        class_device_t *candidate = entry->device;
         int match = use_name ? strcmp(candidate->name, name) == 0 :
                                (type == DEV_CLASS_NONE ||
                                 candidate->class_type == type);
@@ -261,20 +228,71 @@ class_device_t *class_device_get_by_type(uint32_t class_type, unsigned index)
 {
     return class_device_get_match(NULL, class_type, index, 0);
 }
-class_device_t *class_device_get_by_index(uint32_t type, unsigned index)
+static class_device_t *class_device_find_from_index(uint32_t type, unsigned first,
+                                                    bool refresh_only)
 {
     class_device_t *result = NULL;
     uint64_t flags = spin_lock_irqsave(&g_class_lock);
-    for (unsigned i = 0; i < g_class_count; i++) {
-        class_device_t *cdev = g_class_devices[i];
-        if (cdev->class_type == type && cdev->index == index &&
+    for (struct class_registry_entry *entry = g_class_devices; entry;
+         entry = entry->next) {
+        class_device_t *cdev = entry->device;
+        if (cdev->class_type > type)
+            break;
+        if (cdev->class_type == type && cdev->index >= first &&
+            (!refresh_only || __atomic_load_n(&entry->display_refresh, __ATOMIC_ACQUIRE)) &&
             __atomic_load_n(&cdev->online, __ATOMIC_ACQUIRE)) {
-            class_device_get(cdev); result = cdev; break;
+            class_device_get(cdev);
+            result = cdev;
+            break;
         }
     }
     spin_unlock_irqrestore(&g_class_lock, flags);
     return result;
 }
+
+class_device_t *class_device_get_from_index(uint32_t type, unsigned first)
+{
+    return class_device_find_from_index(type, first, false);
+}
+
+class_device_t *class_device_get_by_index(uint32_t type, unsigned index)
+{
+    class_device_t *cdev = class_device_get_from_index(type, index);
+    if (cdev && cdev->index != index) {
+        class_device_put(cdev);
+        return NULL;
+    }
+    return cdev;
+}
+
+void class_device_enable_display_refresh(class_device_t *cdev)
+{
+    struct class_registry_entry *entry = driver_publication_registry_entry(cdev);
+    __atomic_store_n(&entry->display_refresh, true, __ATOMIC_RELEASE);
+}
+
+class_device_t *class_device_next_display_refresh(unsigned first)
+{
+    return class_device_find_from_index(DEV_CLASS_DISPLAY, first, true);
+}
+
+class_device_t *class_device_get_by_devt(uint64_t devt)
+{
+    class_device_t *result = NULL;
+    uint64_t flags = spin_lock_irqsave(&g_class_lock);
+    for (struct class_registry_entry *entry = g_class_devices; entry;
+         entry = entry->next) {
+        class_device_t *cdev = entry->device;
+        if (cdev->devt == devt && __atomic_load_n(&cdev->online, __ATOMIC_ACQUIRE)) {
+            class_device_get(cdev);
+            result = cdev;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&g_class_lock, flags);
+    return result;
+}
+
 class_device_t *class_device_get_nth(unsigned index)
 {
     return class_device_get_match(NULL, DEV_CLASS_NONE, index, 0);

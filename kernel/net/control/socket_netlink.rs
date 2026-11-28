@@ -711,8 +711,9 @@ const UEVENT_BUF: usize = UEVENT_MSG_MAX;
 unsafe fn uevent_broadcast(action: &[u8], subsystem: &[u8], name: &[u8],
                            devt: u64) -> i32 {
     let seq = next_uevent_seq();
-    let major = ((devt >> 8) & 0xff) as u32;
-    let minor = (devt & 0xff) as u32;
+    // Linux new_encode_dev, shared with the DevFS/SysFS device numbers.
+    let major = ((devt >> 8) & 0xfff) as u32;
+    let minor = ((devt & 0xff) | ((devt >> 12) & 0xfff00)) as u32;
     let mut m = Buf { b: [0u8; UEVENT_BUF], n: 0 };
     let built = m.put(action)
         && m.put(b"@/class/")
@@ -3266,6 +3267,11 @@ mod tests {
             /* The sequence number really advances. */
             let _ = uevent_broadcast(b"remove", b"net", b"eth0", 0x0301);
             assert!(T_ENQ_BYTES.0[..T_ENQ_LEN].windows(9).any(|w| w == b"SEQNUM=2\0"));
+
+            let _ = uevent_broadcast(b"add", b"input", b"event256", 0x101d01);
+            let payload = &T_ENQ_BYTES.0[..T_ENQ_LEN];
+            assert!(payload.windows(9).any(|w| w == b"MAJOR=29\0"));
+            assert!(payload.windows(10).any(|w| w == b"MINOR=257\0"));
         }
     }
 

@@ -3,7 +3,6 @@
 #include "drivers/gpu/gpu_core.h"
 #include "drivers/core/driver_class.h"
 #include "drivers/core/driver_core.h"
-#include "fs/devfs.h"
 #include "fs/vfs.h"
 #include "proc/proc.h"
 #include "core/timer.h"
@@ -80,11 +79,11 @@ static int fb_apply_layout(struct device *dev, const gpu_dev_ops_t *ops,
  * every userspace, refresh the whole scanout at ~30 Hz once anyone has
  * mmap'd the framebuffer; drivers without a flush op simply skip.
  */
-static volatile int g_fb_autoflush_started;
+static bool g_fb_autoflush_started;
 
-static void fb_autoflush_once(void) {
+static void fb_autoflush_once(class_device_t *publication) {
     struct gpu_device_access access;
-    if (gpu_device_default_begin(&access)) return;
+    if (gpu_device_access_begin(publication, &access)) return;
     const gpu_dev_ops_t *ops = access.ops;
     if (ops->get_info && ops->flush) {
         uint32_t w = 0, h = 0, bpp = 0;
@@ -96,17 +95,23 @@ static void fb_autoflush_once(void) {
 
 static void fb_autoflush_thread(void) {
     for (;;) {
-        fb_autoflush_once();
+        unsigned first = 0;
+        class_device_t *publication;
+        while ((publication = class_device_next_display_refresh(first))) {
+            first = publication->index + 1;
+            fb_autoflush_once(publication);
+            class_device_put(publication);
+        }
         proc_sleep_until(timer_get_ticks() + TICKS_PER_SEC / 30);
     }
 }
 
-static void fb_autoflush_kick(void) {
-    if (g_fb_autoflush_started)
-        return;
-    g_fb_autoflush_started = 1;
-    if (proc_alloc(fb_autoflush_thread) < 0)
-        g_fb_autoflush_started = 0;
+static void fb_autoflush_kick(struct gpu_device_access *access) {
+    if (!access->ops->flush) return;
+    class_device_enable_display_refresh(access->publication);
+    if (!__atomic_exchange_n(&g_fb_autoflush_started, true, __ATOMIC_ACQ_REL) &&
+        proc_alloc(fb_autoflush_thread) < 0)
+        __atomic_store_n(&g_fb_autoflush_started, false, __ATOMIC_RELEASE);
 }
 
 #ifndef CONFIG_NOMMU
@@ -138,7 +143,7 @@ static int64_t fb_map_scanout(struct gpu_device_access *access, uint64_t addr,
     vaddr_t va = mm_mmap_vmo_cap(curr->mm, (vaddr_t)addr, len, effective, flags,
                                 scanout.memory, scanout.offset + off, effective);
     mapped = mm_addr_is_error(va) ? mm_addr_error(va) : (int64_t)va;
-    if (!mm_addr_is_error(va)) fb_autoflush_kick();
+    if (!mm_addr_is_error(va)) fb_autoflush_kick(access);
 out:
     gpu_scanout_put(&scanout);
     return mapped;
@@ -182,8 +187,6 @@ static int64_t fbdev_linux_mmap_active(struct gpu_device_access *access,
 #endif
     if (!ops->get_fb) return -EOPNOTSUPP;
 
-    fb_autoflush_kick();
-
     uintptr_t fb_phys;
     size_t fb_size;
     int r = ops->get_fb(dev, &fb_phys, &fb_size);
@@ -206,17 +209,20 @@ static int64_t fbdev_linux_mmap_active(struct gpu_device_access *access,
      * caller uses the returned physical address directly.
      */
     (void)addr; (void)prot; (void)flags;
+    fb_autoflush_kick(access);
     return (int64_t)(fb_phys + off);
 #else
     task_t *curr = proc_current();
     if (!curr || !curr->mm) return -EFAULT;
-    return fb_map_physical(access, curr->mm, addr, fb_phys + off, len, prot, flags);
+    int64_t mapped = fb_map_physical(access, curr->mm, addr, fb_phys + off, len, prot, flags);
+    if (mapped >= 0) fb_autoflush_kick(access);
+    return mapped;
 #endif
 }
 
-int64_t fbdev_linux_mmap(uint64_t addr, size_t len, int prot, int flags, uint64_t off) {
+static int64_t fb_mmap(vfile_t *vf, uint64_t addr, size_t len, int prot, int flags, uint64_t off) {
     struct gpu_device_access access;
-    int result = gpu_device_default_begin(&access);
+    int result = gpu_device_access_begin(vf->priv, &access);
     if (result) return result;
     int64_t mapped = fbdev_linux_mmap_active(&access, addr, len, prot, flags, off);
     gpu_device_access_end(&access);
@@ -237,9 +243,7 @@ static int fb_write(vfile_t *vf, const char *buf, size_t count) {
     return -ENOSYS;
 }
 
-static int fb_ioctl_active(struct gpu_device_access *access, vfile_t *vf,
-                            unsigned long req, void *arg) {
-    (void)vf;
+static int fb_ioctl_active(struct gpu_device_access *access, unsigned long req, void *arg) {
     struct device *dev = access->device;
     const gpu_dev_ops_t *ops = access->ops;
     if ((req == FBIOGET_VSCREENINFO || req == FBIOPUT_VSCREENINFO ||
@@ -327,8 +331,6 @@ static int fb_ioctl_active(struct gpu_device_access *access, vfile_t *vf,
             int r = ops->get_fb(dev, &fb_phys, &fb_size);
             if (r < 0)
                 return r;
-            fb_autoflush_kick();
-
 #ifdef CONFIG_NOMMU
             /*
              * NOMMU user and kernel code share the physical address space.
@@ -336,6 +338,7 @@ static int fb_ioctl_active(struct gpu_device_access *access, vfile_t *vf,
              * it directly; there is no virtual mapping to install.
              */
             (void)arg;
+            fb_autoflush_kick(access);
             return 0;
 #else
             task_t *curr = proc_current();
@@ -343,6 +346,7 @@ static int fb_ioctl_active(struct gpu_device_access *access, vfile_t *vf,
             int64_t mapped = fb_map_physical(access, curr->mm, (uintptr_t)arg, fb_phys,
                                 fb_size, PROT_READ | PROT_WRITE,
                                 MAP_SHARED | MAP_FIXED_NOREPLACE);
+            if (mapped >= 0) fb_autoflush_kick(access);
             return mapped < 0 ? (int)mapped : 0;
 #endif
         }
@@ -415,20 +419,33 @@ static int fb_ioctl_active(struct gpu_device_access *access, vfile_t *vf,
 
 static int fb_ioctl(vfile_t *vf, unsigned long req, void *arg) {
     struct gpu_device_access access;
-    int result = gpu_device_default_begin(&access);
+    int result = gpu_device_access_begin(vf->priv, &access);
     if (result) return result;
-    result = fb_ioctl_active(&access, vf, req, arg);
+    result = fb_ioctl_active(&access, req, arg);
     gpu_device_access_end(&access);
     return result;
 }
-static int fb_close(vfile_t *vf) {
-    (void)vf;
-    return 0;
-}
-
-vfile_ops_t g_devfs_fb_ops = {
+static vfile_ops_t g_devfs_fb_ops = {
     .read  = fb_read,
     .write = fb_write,
     .ioctl = fb_ioctl,
-    .close = fb_close,
+    .mmap  = fb_mmap,
 };
+
+bool fb_device_has_scanout(class_device_t *publication) {
+    struct gpu_device_access access;
+    if (gpu_device_access_begin(publication, &access)) return false;
+    struct gpu_capabilities caps;
+    bool available = !gpu_device_capabilities_get(&access, &caps) &&
+                     (caps.flags & GPU_CAP_SCANOUT);
+    gpu_device_access_end(&access);
+    return available;
+}
+
+int fb_file_open(vfile_t *vf, class_device_t *publication) {
+    if (!fb_device_has_scanout(publication)) return -ENODEV;
+    /* The vfile holds its vnode, which owns this publication reference. */
+    vf->priv = publication;
+    vf->ops = &g_devfs_fb_ops;
+    return 0;
+}

@@ -5,7 +5,18 @@
 #include "drivers/net/interface.h"
 #include "core/errno.h"
 #include "core/string.h"
+#include "core/sync.h"
 #include "mm/slab.h"
+
+struct class_publication {
+    class_device_t public;
+    struct class_registry_entry registry;
+    completion_t call_drain;
+    volatile int binding_stopped;
+    bool has_stop_contract;
+    size_t protocol_count;
+    struct driver_protocol_descriptor protocols[];
+};
 
 static size_t class_ops_size(uint32_t type)
 {
@@ -42,11 +53,13 @@ int driver_publication_create(struct device *dev, class_device_t **out)
     struct class_publication *p = kcalloc(1, sizeof(*p) + count * sizeof(p->protocols[0]));
     if (!p) return -ENOMEM;
     class_device_t *cdev = &p->public;
+    p->registry.device = cdev;
     cdev->dev = device_get(dev);
     if (!cdev->dev) { kfree(p); return -ENODEV; }
     cdev->class_type = primary ? type : DEV_CLASS_NONE;
     refcount_set(&cdev->refs, 1);
     spin_init(&cdev->state_lock);
+    completion_init(&p->call_drain);
     p->has_stop_contract = dev->drv->remove != NULL;
     p->protocol_count = count;
     device_protocols_copy(dev, p->protocols);
@@ -72,6 +85,11 @@ void driver_publication_discard(struct device *dev, class_device_t *cdev)
 {
     (void)device_release_resource_action(dev, binding_release, cdev);
     class_device_put(cdev);
+}
+struct class_registry_entry *driver_publication_registry_entry(class_device_t *cdev)
+{
+    struct class_publication *publication = (void *)cdev;
+    return &publication->registry;
 }
 bool class_device_has_file_protocol(const class_device_t *cdev)
 {
@@ -147,7 +165,32 @@ int class_device_ops_begin(class_device_t *cdev, uint32_t type, const void **ops
     return 0;
 }
 void class_device_call_end(class_device_t *cdev)
-{ if (cdev) __atomic_sub_fetch(&cdev->active_calls, 1, __ATOMIC_RELEASE); }
+{
+    if (!cdev)
+        return;
+    uint64_t flags = spin_lock_irqsave(&cdev->state_lock);
+    bool signal = __atomic_load_n(&cdev->active_calls, __ATOMIC_RELAXED) == 1 &&
+                  !__atomic_load_n(&cdev->online, __ATOMIC_RELAXED);
+    if (signal)
+        class_device_get(cdev);
+    __atomic_sub_fetch(&cdev->active_calls, 1, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&cdev->state_lock, flags);
+    if (signal) {
+        struct class_publication *publication = (void *)cdev;
+        complete(&publication->call_drain);
+        class_device_put(cdev);
+    }
+}
+
+/* The lifecycle owner has already closed admission and holds the registry's
+ * reference until this check and any wait have finished. */
+void driver_publication_drain_calls(class_device_t *cdev)
+{
+    if (__atomic_load_n(&cdev->active_calls, __ATOMIC_ACQUIRE)) {
+        struct class_publication *publication = (void *)cdev;
+        wait_for_completion(&publication->call_drain);
+    }
+}
 
 driver_endpoint_t *device_endpoint_get(const struct device *dev)
 { return class_device_ref_for_device(dev); }

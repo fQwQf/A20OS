@@ -361,6 +361,8 @@ buffer 分配不取核心 lifecycle mutex，只用既有设备引用/registry �
 
 新异步驱动的 execution stop 先于 class drain，可失败返回，成功项 checkpoint；全部成功后才 quiesce/drain/remove。旧 void quiesce 保持兼容顺序。回调不能等待必须取得 lifecycle mutex 的工作；pre-consumer prepare 更早冻结仍被 consumer 借用的硬件存储，execution stop 不替代它。完整错误/重试契约见[原生运行时](native-runtime.md#可失败的解绑与显式重试)。
 
+Class 发布对象离线后，解绑线程通过 completion 等待最后一个活动调用。最后一个调用退出时短暂保留发布对象引用，并在释放其状态自旋锁后唤醒解绑线程。IRQ 排空等待绑定到具体 IRQ 线，在 dispatch 完成控制器 EOI 后唤醒。调用方在等待前释放完成路径需要的锁。
+
 native queue 的 spinlock 仅保护状态和链表，嵌套 workqueue 调度/fence status 查询，不跨 prepare/issue/retire/stop、fence signal 或 native owner 最后 put。同队列 dispatch lease 串行化任务回调；并发 pump/stop 返回 EBUSY。IRQ complete 只修改状态并调度 work，不调用后端或释放存储。signal 前释放 dispatch lease，允许通知重新查询/推动队列；不承诺通知次序。
 
 ### 提前退出准备

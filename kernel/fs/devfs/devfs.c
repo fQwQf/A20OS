@@ -1,5 +1,6 @@
 #include "fs/tty_control.h"
 #include "fs/devfs.h"
+#include "fs/devnum.h"
 #include "fs/readiness.h"
 #include "devfs_internal.h"
 #include "fs/file.h"
@@ -19,6 +20,7 @@
 #include "drivers/char/uart.h"
 #include "drivers/audio/audio_core.h"
 #include "drivers/input/evdev.h"
+#include "drivers/gpu/framebuffer.h"
 #include "drivers/gpu/gpu_core.h"
 #include "mm/slab.h"
 
@@ -224,6 +226,37 @@ static vnode_t *devfs_dyn_to_vnode(vnode_t *dir, devfs_dyn_t *d)
 }
 
 
+/* Class device inode numbers carry the complete class/index pair. */
+static uint64_t devfs_class_ino(const class_device_t *cdev)
+{
+    return (1ULL << 40) | ((uint64_t)cdev->class_type << 32) | cdev->index;
+}
+
+static int devfs_root_class_kind(class_device_t *cdev)
+{
+    if (cdev->class_type == DEV_CLASS_DISPLAY)
+        return fb_device_has_scanout(cdev) ? DEVFS_FB : -1;
+    return class_device_has_devnode(cdev) ? DEVFS_CLASS : -1;
+}
+
+static int devfs_numbered_class_kind(int directory_kind, class_device_t *cdev)
+{
+    if (cdev->class_type == DEV_CLASS_BLOCK)
+        return directory_kind == DEVFS_BLOCK_DIR ? DEVFS_CLASS : -1;
+    if (directory_kind == DEVFS_BLOCK_DIR)
+        return -1;
+    if (cdev->class_type == DEV_CLASS_INPUT)
+        return DEVFS_INPUT;
+    return devfs_root_class_kind(cdev);
+}
+
+static int devfs_class_mode(int kind, class_device_t *cdev)
+{
+    if (kind == DEVFS_FB)
+        return 0666;
+    return class_device_has_file_protocol(cdev) ? 0600 : 0660;
+}
+
 static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out);
 static int devfs_stat(vnode_t *vn, kstat_t *st);
 static void devfs_release(vnode_t *vn);
@@ -279,11 +312,8 @@ static devfs_node_t g_nodes[] = {
     STATIC_NODE(DEVFS_LOOP, "loop0", 0x700),
     STATIC_NODE(DEVFS_LOOP, "loop1", 0x701),
     STATIC_NODE(DEVFS_LOOP, "loop2", 0x702),
-    STATIC_NODE(DEVFS_FB, "fb0", 0x1d00),
     STATIC_NODE(DEVFS_INPUT, "event0", 0x1d01),
-    /* Linux-compatible evdev location: libseat/seatd only accepts input
-     * devices under /dev/input/event*, so expose the same multiplexer there
-     * (the root-level alias above stays for existing scripts). */
+    /* Published evdev instances live under /dev/input. */
     STATIC_NODE(DEVFS_INPUT_DIR, "input", 0),
     STATIC_NODE(DEVFS_LOOP, "loop3", 0x703),
     STATIC_NODE(DEVFS_LOOP, "loop4", 0x704),
@@ -522,7 +552,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
             class_device_t *cdev = class_device_get_nth(ordinal++);
             if (!cdev)
                 break;
-            if (!class_device_has_devnode(cdev)) {
+            if (devfs_root_class_kind(cdev) < 0) {
                 class_device_put(cdev);
                 continue;
             }
@@ -538,7 +568,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
                 break;
             }
             vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-            d->d_ino = 0x10000U + cdev->index;
+            d->d_ino = devfs_class_ino(cdev);
             d->d_off = (int64_t)(idx + 1);
             d->d_reclen = (uint16_t)reclen;
             d->d_type = class_device_dirent_type(cdev);
@@ -550,18 +580,12 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
     } else if (kind == DEVFS_INPUT_DIR && idx >= nentries) {
         /* Every eventN is the corresponding published physical device.
          * The aggregate compatibility node is only /dev/event0. */
-        unsigned visible = (unsigned)(idx - nentries);
-        unsigned ordinal = 0;
-        for (; ordinal < 256; ordinal++) {
+        unsigned ordinal = (unsigned)(idx - nentries);
+        for (;;) {
             class_device_t *cdev = class_device_get_by_type(DEV_CLASS_INPUT,
-                                                             ordinal);
+                                                             ordinal++);
             if (!cdev)
-                continue;
-            if (visible > 0) {
-                visible--;
-                class_device_put(cdev);
-                continue;
-            }
+                break;
             const char *name = cdev->name;
             size_t namelen = strlen(name);
             size_t reclen = (offsetof(vfs_dirent64_t, d_name) + namelen + 1 + 7) & ~7UL;
@@ -570,8 +594,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
                 break;
             }
             vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-            d->d_ino = 0x20000U + ((uint64_t)DEV_CLASS_INPUT << 8) +
-                       (cdev->index & 0xffU);
+            d->d_ino = devfs_class_ino(cdev);
             d->d_off = (int64_t)(idx + 1);
             d->d_reclen = (uint16_t)reclen;
             d->d_type = DT_CHR;
@@ -583,13 +606,12 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
     } else if ((kind == DEVFS_BLOCK_DIR || kind == DEVFS_CHAR_DIR) && idx >= nentries) {
         /* List all class devices as major:minor, matching Linux /dev/block
          * and /dev/char conventions so eudev can resolve them. */
-        unsigned want_type = (kind == DEVFS_BLOCK_DIR) ? DEV_CLASS_BLOCK : DEV_CLASS_CHAR;
         unsigned visible = (unsigned)(idx - nentries);
         unsigned ordinal = 0;
         for (;;) {
             class_device_t *cdev = class_device_get_nth(ordinal++);
             if (!cdev) break;
-            if (cdev->class_type != want_type) {
+            if (devfs_numbered_class_kind(kind, cdev) < 0) {
                 class_device_put(cdev);
                 continue;
             }
@@ -598,8 +620,8 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
                 class_device_put(cdev);
                 continue;
             }
-            unsigned major = (unsigned)(cdev->devt >> 8);
-            unsigned minor = (unsigned)(cdev->devt & 0xffU);
+            unsigned major = devnum_major(cdev->devt);
+            unsigned minor = devnum_minor(cdev->devt);
             char name[16];
             snprintf(name, sizeof(name), "%u:%u", major, minor);
             size_t namelen = strlen(name);
@@ -609,7 +631,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
                 break;
             }
             vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-            d->d_ino = 0x30000U + cdev->index;
+            d->d_ino = devfs_class_ino(cdev);
             d->d_off = (int64_t)(idx + 1);
             d->d_reclen = (uint16_t)reclen;
             d->d_type = (kind == DEVFS_BLOCK_DIR) ? DT_BLK : DT_CHR;
@@ -1133,6 +1155,35 @@ static int devfs_name_is_static(const char *name)
     return devfs_static_index_find(name) >= 0;
 }
 
+/* Takes the lookup reference and transfers it to the vnode. */
+static int devfs_class_vnode(vnode_t *dir, class_device_t *cdev, int kind,
+                             unsigned mode, vnode_t **out)
+{
+    devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
+    vnode_t *vn = kcalloc(1, sizeof(*vn));
+    if (!dynamic || !vn) {
+        kfree(dynamic);
+        kfree(vn);
+        class_device_put(cdev);
+        return -ENOMEM;
+    }
+    dynamic->kind = kind;
+    dynamic->name = cdev->name;
+    dynamic->rdev = cdev->devt;
+    dynamic->class_dev = cdev;
+    dynamic->dynamic = 1;
+    vn->ino = devfs_class_ino(cdev);
+    vn->type = VFS_FT_REGULAR;
+    vn->mode = (cdev->class_type == DEV_CLASS_BLOCK ? S_IFBLK : S_IFCHR) | mode;
+    vnode_ref_init(vn, 1);
+    vn->parent = dir;
+    vnode_get(dir);
+    vn->fs_data = dynamic;
+    vn->ops = &g_devfs_ops;
+    *out = vn;
+    return 0;
+}
+
 static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     devfs_node_t *node = (devfs_node_t *)dir->fs_data;
     if (!node || !out) return -ENOENT;
@@ -1161,32 +1212,10 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
             return 0;
         }
         class_device_t *cdev = class_device_get_by_name(name);
-        if (cdev && class_device_has_devnode(cdev)) {
-            devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
-            vnode_t *vn = kcalloc(1, sizeof(*vn));
-            if (!dynamic || !vn) {
-                kfree(dynamic);
-                kfree(vn);
-                class_device_put(cdev);
-                return -ENOMEM;
-            }
-            dynamic->kind = DEVFS_CLASS;
-            dynamic->name = cdev->name;
-            dynamic->rdev = cdev->devt;
-            dynamic->class_dev = cdev;
-            dynamic->dynamic = 1;
-            vn->ino = 0x10000U + ((uint64_t)cdev->class_type << 8) +
-                      cdev->index;
-            vn->type = VFS_FT_REGULAR;
-            vn->mode = (cdev->class_type == DEV_CLASS_BLOCK ? S_IFBLK : S_IFCHR) |
-                       (class_device_has_file_protocol(cdev) ? 0600 : 0660);
-            vnode_ref_init(vn, 1);
-            vn->parent = dir;
-            vnode_get(dir);
-            vn->fs_data = dynamic;
-            vn->ops = &g_devfs_ops;
-            *out = vn;
-            return 0;
+        if (cdev) {
+            int kind = devfs_root_class_kind(cdev);
+            if (kind >= 0)
+                return devfs_class_vnode(dir, cdev, kind, devfs_class_mode(kind, cdev), out);
         }
         class_device_put(cdev);
     } else if (node->kind == DEVFS_NET_DIR && strcmp(name, "tun") == 0) {
@@ -1267,49 +1296,10 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
             }
         }
     } else if (node->kind == DEVFS_INPUT_DIR) {
-        if (strncmp(name, "event", 5) == 0 && name[5] != '\0') {
-            char numbuf[16];
-            size_t ni = 0;
-            const char *p = name + 5;
-            while (*p >= '0' && *p <= '9' && ni < sizeof(numbuf) - 1)
-                numbuf[ni++] = *p++;
-            numbuf[ni] = '\0';
-            if (*p == '\0' && ni > 0) {
-                unsigned index = 0;
-                for (size_t k = 0; k < ni; k++)
-                    index = index * 10 + (unsigned)(numbuf[k] - '0');
-                char cname[32];
-                snprintf(cname, sizeof(cname), "event%u", index);
-                class_device_t *cdev = class_device_get_by_name(cname);
-                if (cdev && cdev->class_type == DEV_CLASS_INPUT) {
-                    devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
-                    vnode_t *vn = kcalloc(1, sizeof(*vn));
-                    if (!dynamic || !vn) {
-                        kfree(dynamic);
-                        kfree(vn);
-                        class_device_put(cdev);
-                        return -ENOMEM;
-                    }
-                    dynamic->kind = DEVFS_INPUT;
-                    dynamic->name = cdev->name;
-                    dynamic->rdev = 0x1d01U + (index & 0xffU);
-                    dynamic->class_dev = cdev;
-                    dynamic->dynamic = 1;
-                    vn->ino = 0x20000U + ((uint64_t)DEV_CLASS_INPUT << 8) +
-                              (index & 0xffU);
-                    vn->type = VFS_FT_REGULAR;
-                    vn->mode = S_IFCHR | 0660;
-                    vnode_ref_init(vn, 1);
-                    vn->parent = dir;
-                    vnode_get(dir);
-                    vn->fs_data = dynamic;
-                    vn->ops = &g_devfs_ops;
-                    *out = vn;
-                    return 0;
-                }
-                class_device_put(cdev);
-            }
-        }
+        class_device_t *cdev = class_device_get_by_name(name);
+        if (cdev && cdev->class_type == DEV_CLASS_INPUT)
+            return devfs_class_vnode(dir, cdev, DEVFS_INPUT, 0660, out);
+        class_device_put(cdev);
     } else if (node->kind == DEVFS_SND_DIR) {
         for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
             if ((g_nodes[i].kind == DEVFS_ALSA_CTL ||
@@ -1320,47 +1310,15 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
             }
         }
     } else if (node->kind == DEVFS_BLOCK_DIR || node->kind == DEVFS_CHAR_DIR) {
-        unsigned want_type = (node->kind == DEVFS_BLOCK_DIR) ? DEV_CLASS_BLOCK : DEV_CLASS_CHAR;
-        unsigned major = 0, minor = 0;
-        const char *p = name;
-        while (*p >= '0' && *p <= '9') major = major * 10 + (unsigned)(*p++ - '0');
-        if (*p == ':' && p[1] >= '0' && p[1] <= '9') {
-            p++;
-            while (*p >= '0' && *p <= '9') minor = minor * 10 + (unsigned)(*p++ - '0');
-            if (*p == '\0') {
-                uint64_t want_devt = ((uint64_t)major << 8) | (minor & 0xffU);
-                unsigned ordinal = 0;
-                for (;;) {
-                    class_device_t *cdev = class_device_get_nth(ordinal++);
-                    if (!cdev) break;
-                    if (cdev->class_type == want_type && cdev->devt == want_devt) {
-                        devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
-                        vnode_t *vn = kcalloc(1, sizeof(*vn));
-                        if (!dynamic || !vn) {
-                            kfree(dynamic);
-                            kfree(vn);
-                            class_device_put(cdev);
-                            return -ENOMEM;
-                        }
-                        dynamic->kind = DEVFS_CLASS;
-                        dynamic->name = cdev->name;
-                        dynamic->rdev = cdev->devt;
-                        dynamic->class_dev = cdev;
-                        dynamic->dynamic = 1;
-                        vn->ino = 0x30000U + cdev->index;
-                        vn->type = VFS_FT_REGULAR;
-                        vn->mode = (want_type == DEV_CLASS_BLOCK ? S_IFBLK : S_IFCHR) | 0660;
-                        vnode_ref_init(vn, 1);
-                        vn->parent = dir;
-                        vnode_get(dir);
-                        vn->fs_data = dynamic;
-                        vn->ops = &g_devfs_ops;
-                        *out = vn;
-                        return 0;
-                    }
-                    class_device_put(cdev);
-                }
+        uint32_t devt;
+        if (devnum_parse(name, &devt)) {
+            class_device_t *cdev = class_device_get_by_devt(devt);
+            if (cdev) {
+                int kind = devfs_numbered_class_kind(node->kind, cdev);
+                if (kind >= 0)
+                    return devfs_class_vnode(dir, cdev, kind, devfs_class_mode(kind, cdev), out);
             }
+            class_device_put(cdev);
         }
     }
     return -ENOENT;
@@ -1490,9 +1448,11 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         tty_control_bind(vf, TTY_CONSOLE_ID, 0, flags);
         break;
     case DEVFS_RTC:  vf->ops = &g_devfs_rtc_ops; break;
-    case DEVFS_FB:
-        vf->ops = &g_devfs_fb_ops;
+    case DEVFS_FB: {
+        int rc = fb_file_open(vf, node->class_dev);
+        if (rc < 0) return devfs_open_failed(vf, rc);
         break;
+    }
     case DEVFS_TUN:
         vf->ops = &g_tun_ops;
         if (tun_file_open(vf) < 0) {
@@ -1706,11 +1666,6 @@ int tty_vfile_flush(vfile_t *vf, int queue) {
 int devfs_is_zero_vfile(vfile_t *vf) {
     return vf && vf->ops == &g_devfs_zero_ops;
 }
-
-int devfs_is_fb_vfile(vfile_t *vf) {
-    return vf && vf->ops == &g_devfs_fb_ops;
-}
-
 
 vfile_t *devfs_create_stdio(int fd) {
     if (fd == STDIN_FILENO) return &g_stdin_file;

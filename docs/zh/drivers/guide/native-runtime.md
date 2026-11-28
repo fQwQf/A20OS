@@ -247,7 +247,7 @@ return ret;
 
 这些入口用于任务上下文。成功 begin 必须在所有返回路径配对 end；不能复制 live access 或覆盖尚未 end 的输出，也不能等待需要该 active call 排空的生命周期修改。end 先清零输出，再结束 active call、交还独立 class 引用，允许最后 put 在锁外回收 publication/device；NULL 或已 end 的对象可再次 end。active call 保护调用期间的绑定、实例和操作表，quiesce 仍可封闭硬件提交并使调用报错；它不保证硬件持续运行，不提供 DMA 停止证明，也不保留方法返回的 framebuffer 存储。
 
-fbdev 的一次 ioctl、mmap 安装及后台一次刷新，以及 sysfs GPU 属性的一次内容生成，已捕获同一 publication/device/ops 并在结束时交还。sysfs 只保存复制后的内容，不在读取期间借用已结束的驱动调用；不同 open 的属性仍可观察到不同默认 GPU。fbdev 文件尚不固定到某设备，下一次操作可能选择新默认设备。mmap 安装返回后 active call 已结束；有 get_scanout 的 RAM 路径由普通 VMA 保留 VMO，旧 get_fb 物理路径仍借用 backing。
+fbdev 文件固定到 `/dev/fbN` 指定的 publication。ioctl、mmap 安装、后台刷新和同名 SysFS 属性在该 publication 上取得调用许可。SysFS 保存已复制的属性内容，文件读取无需继续持有调用许可。DRM 的兼容 SysFS 视图使用默认 GPU。mmap 安装返回后 active call 已结束；有 get_scanout 的 RAM 路径由普通 VMA 保留 VMO，旧 get_fb 物理路径仍借用 backing。
 
 `gpu_device_get_default()` 保留为旧的借用快照，使用它必须由外层协调整个使用期间的生命周期，不能据此读取可失效的 ops。DRM 已按下述协议迁移到固定文件 publication、每 publication 状态及显式 scoped access；厂商 BO/context/request/fence 与旧物理映射退役仍需后续实现。上述消费者改造不等于 GPU 热拔插或持久资源生命周期已经完成。四项 access 函数已导出，device/driver 布局不变；RAM scanout 回调引入于 ABI 11；上述能力回调引入于 ABI 12；当前模块 ABI 为 13。
 
@@ -265,7 +265,7 @@ GPU vtable 的 `get_scanout(device, &snapshot)` 引入于 ABI 11；ABI **12** �
 
 virtio-gpu 的 RAM framebuffer 已由该工厂创建；producer、临时 snapshot 和 VMA 分别持有 VMO 引用。MMU fbdev mmap/旧 `FBIO_MAP_FB` 优先走 `get_scanout`，内核 adapter 以 `mm_mmap_vmo_cap()` 接入既有 Rust VMO 放置/权限事务。wrapper 检查初始权限不超 ceiling，负责锁外 TLB begin、MM lock、locked mapper、锁外 finish/deferred release；VMA 自持 VMO，未新增 backing 注册表、VMA 字段或模块释放回调。映射使用 Normal RAM 属性、共享写入并支持 fork/split；mprotect 不得超过创建时有效硬件权限。末页 padding 可见且已清零。旧 ioctl 仍用固定 NOREPLACE。
 
-`get_fb` 继续是借用 CPU PA/可见长度的兼容查询；没有 owning 回调的 simplefb/VRAM 路径继续走下述物理视图，NOMMU 也保留旧直接地址行为。fbdev 的每次操作仍重新选择默认设备，尚未绑定每个 open 的 GPU 身份。RAM VMO 存活不证明 transport 已停止：virtio-gpu 的 reset 读回、失败初始化保留与内部 DMA/IRQ 退役已接入下述协议；DRM 已另按下述协议迁移文件、状态和调用；厂商 BO/VRAM/GPUVM/请求队列仍待实现。
+`get_fb` 继续是借用 CPU PA/可见长度的兼容查询；没有 owning 回调的 simplefb/VRAM 路径继续走下述物理视图，NOMMU 也保留旧直接地址行为。fbdev 在每次打开时固定 GPU 绑定。RAM VMO 存活不证明 transport 已停止：virtio-gpu 的 reset 读回、失败初始化保留与内部 DMA/IRQ 退役已接入下述协议；DRM 已另按下述协议迁移文件、状态和调用；厂商 BO/VRAM/GPUVM/请求队列仍待实现。
 
 ## 固定 resident RAM VMO 与预算 owner
 
@@ -319,7 +319,7 @@ framebuffer 归创建文件所有。RMFB/SETCRTC/PAGE_FLIP 拒绝另一文件的
 
 GEM_FLINK/GEM_OPEN 作为 DRM legacy 显式共享入口保留在 adapter：name 由内核分配、重复 FLINK 稳定，不能用输入 name 覆盖其他对象；最后一个 handle owner 退出时撤销 name，name 本身不保留 backing。它不是原生能力句柄，也不提供保密共享；新原生机制继续使用 VMO/类型化对象。当前尚缺完整 DRM master/auth、DMA-BUF 只读权限传播、命令流验证、预算及厂商请求生命周期，不能将本轮 handle 所有权描述为完整进程/GPU 隔离。
 
-这些消费者更改不扩展公开布局，当前模块 ABI 为 13，不实现厂商 BO/VRAM、驻留/预算、GPUVM、通用 job scheduler、DRM 同步 UAPI、完整模块卸载或实体 GPU 加速。fbdev open 仍按操作选择默认设备，旧 get_fb 持久物理视图仍借用存储。
+这些消费者更改不扩展公开布局，当前模块 ABI 为 13，不实现厂商 BO/VRAM、驻留/预算、GPUVM、通用 job scheduler、DRM 同步 UAPI、完整模块卸载或实体 GPU 加速。旧 get_fb 持久物理视图使用下文的 backing owner 契约。
 
 ## 驱动 CPU 物理映射事务
 

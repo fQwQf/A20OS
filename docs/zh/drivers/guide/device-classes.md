@@ -19,7 +19,7 @@ consumer 按协议 ID、语义版本、实际 ops 前缀和功能位取得 acces
 | 用户指针 | read/write 为内核 buffer；未知 char/block ioctl 的原始 arg 尚未统一封送，需显式 usercopy，不能直接解引用 |
 | 退出 | execution stop 在调用排空前安全解决异步执行；remove 成功后才回收 devres，失败保留绑定与资源 |
 
-`device_find_get_by_class(class, rank)` 返回带引用的设备，rank 是在线列表位置；最终 device_put。class_device_get_by_type/class_device_get_nth 同样是在线 rank，class_device_get_by_index 查询当次 publication 的稳定索引。以上查找不代替在线 access。char/block/audio 自动发布动态 devfs 节点，display/input 使用既有聚合入口；节点和用户 ABI 见[用户接口与 devfs](../classes/userspace-and-devfs.md)。
+`device_find_get_by_class(class, rank)` 返回带引用的设备，rank 是在线列表位置。`class_device_get_by_type` 和 `class_device_get_nth` 同样按在线位置查找。`class_device_get_by_index` 查询发布时的稳定索引，`class_device_get_from_index` 可跳过已经离线的索引。调用者应归还引用，调用 ops 前还要取得在线 access。char、block、audio 和 input 均有按实例发布的节点。节点与用户 ABI 见[用户接口与 devfs](../classes/userspace-and-devfs.md)。
 
 ## Block：`DEV_CLASS_BLOCK`
 
@@ -29,6 +29,7 @@ consumer 按协议 ID、语义版本、实际 ops 前缀和功能位取得 acces
 - read/write 整次成功返回 0，失败为负 errno；不能以 0 表示部分完成。核对容量与乘法溢出，超出硬件命令长度时由后端拆分。
 - flush 返回 0 表示此前成功写入已达到约定的持久性；只有硬件无易失缓存或保证写穿时才可 no-op。
 - `/dev/diskN` 和文件系统 block adapter 由通用层提供，不新增驱动私有 block_dev_t getter。
+- 磁盘编号在当前启动期间只分配一次。借用同一块盘的文件系统和 UXFS 共享块适配器。磁盘下线后，该适配器释放设备引用并报告 `ENODEV`，原指针仍可安全使用。
 - 通用 native queue 可用于新异步后端；既有 VirtIO/NVMe/AHCI 专用队列是否迁移由实际实现决定，不能由框架新增接口推断已迁移。
 
 参考 `virtio_blk.c`、`virtio_scsi.c`、`nvme.c`、`ahci.c`。初始化与退出遵循共同生命周期，停止/映射失效未确认时保留 DMA，不在失败标签中直接 free。

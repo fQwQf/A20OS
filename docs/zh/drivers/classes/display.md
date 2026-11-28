@@ -2,7 +2,7 @@
 
 A20OS 的 display 类（`DEV_CLASS_DISPLAY`，`gpu_dev_ops_t`）包含两层：2D 扫描输出与 framebuffer（本文件主题），以及 virtio-gpu 3D (virgl) 透传（[3D 图形加速栈](../../graphics/3d-graphics.md)）。2D 层只承诺扫描输出；3D 层通过 virtio-gpu 的 `SUBMIT_3D` 把 virgl 命令流转发到 host 端 GL 上下文。
 
-virtio-gpu 已按每个 device 独立分配原生 DMA 实例，内嵌 controlq、锁、等待队列和暂存均由该绑定持有；停止失败保留本实例，不影响其他设备。双设备的逻辑注销/重绑和默认 promotion 已有 QEMU 验证。当前 fbdev/DRM devfs 仍是默认聚合入口，内部实例化不等于多 GPU 节点、跨 GPU PRIME 或显示拓扑管理，详见 [每设备实例](../guide/native-runtime.md#virtio-gpu-的每设备实例)。
+virtio-gpu 已按每个 device 独立分配原生 DMA 实例，内嵌 controlq、锁、等待队列和暂存均由该绑定持有；停止失败保留本实例，不影响其他设备。双设备的逻辑注销/重绑和默认 promotion 已有 QEMU 验证。每个支持扫描输出的实例发布独立的 fbdev 节点。DRM DevFS 当前仍使用默认 GPU。相关绑定契约见 [每设备实例](../guide/native-runtime.md#virtio-gpu-的每设备实例)。
 
 ## 驱动接入
 
@@ -12,7 +12,7 @@ virtio-gpu 已按每个 device 独立分配原生 DMA 实例，内嵌 controlq�
 |---|---|
 | probe 准备 | 选择 managed failed-probe 清理，建立部分实例；先登记 execution stop/native queue，再使硬件访问 ring/backing |
 | 初始化与登记 | 取得映射、backing 和模式，准备缓存角色；在本次 probe 内调用 gpu_device_register，最后返回成功，由核心发布 class |
-| consumer 调用 | fbdev 每次操作捕获默认 publication 的 access；DRM open 固定 publication，GEM/CRTC/EDID/事件按其分区 |
+| consumer 调用 | fbdev 与 DRM 文件均固定到打开时的 publication，GEM/CRTC/EDID/事件按绑定分区 |
 | execution stop | 在 call drain 前关闭刷新/提交生产者，确认硬件、IRQ/后台工作已停并安全退休请求；失败保留实例与全部硬件可达存储 |
 | remove | call drain 后 gpu_device_unregister，交还 producer 的 VMO/queue 等引用及未托管资源；成功后由核心回收 devres |
 
@@ -54,9 +54,9 @@ ABI 11 在 GPU vtable 末尾增加可选 `get_scanout`。RAM producer 用 `vmo_c
 
 消费者用 `gpu_device_scanout_get(&access, &snapshot)`，成功后可结束 class access；VMA 或调用者保留 RAM，最后 `gpu_scanout_put()`。helper 验证类型/范围并清理错误输出；回调即使失败，也交出非空 memory 的一份引用。缺少回调才选旧物理分支，已有回调失败则返回错误。最终 put 只依赖内核 MM，不调用已解绑模块。该接口未覆盖 VRAM、每文件设备身份或硬件停止确认，完整错误与锁契约见 [连续 RAM VMO](../guide/native-runtime.md#连续-ram-vmo-与-owning-scanout)。
 
-## `/dev/fb0` ABI
+## `/dev/fbN` ABI
 
-声明位于 `kernel/include/drivers/gpu/framebuffer.h`：
+`N` 是显示类 publication 的实例号。`/sys/class/fb/fbN` 使用相同编号。声明位于 `kernel/include/uapi/a20/framebuffer.h`。
 
 | ioctl | 行为 |
 |---|---|
@@ -66,7 +66,7 @@ ABI 11 在 GPU vtable 末尾增加可选 `get_scanout`。RAM producer 用 `vmo_c
 | `FBIO_MAP_FB` | 把 framebuffer 映射到参数指定的用户虚拟地址（A20OS 专有）|
 | `FBIO_FLUSH` | 当前提交全屏刷新（A20OS 专有）|
 
-`/dev/fb0` 同时支持标准 `mmap(2)`。MMU 上有 get_scanout 的 RAM 路径由普通 `VM_VMO|VM_SHARED|VM_NATIVE_CAP` VMA 保留 VMO，采用 Normal RAM 属性、支持 fork/split，mprotect 不可超过创建时有效硬件权限。偏移页对齐，覆盖不超过可见长度的页取整范围，末页 padding 已清零。旧 get_fb 分支通过共享 MM/Rust 物理事务安装 `VM_PFNMAP|VM_SHARED|VM_DONTFORK`；CPU 缓存类型按 boot framebuffer 别名策略核准，不能统一假设为 Device 或 Normal。hint 检查整个区间，fixed/NOREPLACE 与回滚复用原生 MM。
+`/dev/fbN` 支持标准 `mmap(2)`。MMU 上有 get_scanout 的 RAM 路径由普通 `VM_VMO|VM_SHARED|VM_NATIVE_CAP` VMA 保留 VMO，采用 Normal RAM 属性、支持 fork/split，mprotect 不可超过创建时有效硬件权限。偏移页对齐，覆盖不超过可见长度的页取整范围，末页 padding 已清零。旧 get_fb 分支通过共享 MM/Rust 物理事务安装 `VM_PFNMAP|VM_SHARED|VM_DONTFORK`；CPU 缓存类型按 boot framebuffer 别名策略核准，不能统一假设为 Device 或 Normal。hint 检查整个区间，fixed/NOREPLACE 与回滚复用原生 MM。
 
 FBIO_MAP_FB 同样优先 owning RAM 路径，映射完整 scanout 页覆盖并使用固定 NOREPLACE；旧 get_fb 分支继续借用物理存储。用户地址须非零、页对齐且整段不超过 USER_VA_LIMIT。NOMMU 不建 VMA，保留 fixed info 的直接地址兼容行为。物理地址暴露是现有兼容 ABI，不应复制到其他类。
 

@@ -62,6 +62,11 @@ class_device_t *class_device_get_by_name(const char *name);
 class_device_t *class_device_get_by_type(uint32_t class_type, unsigned index);
 /* Stable publication index, not the rank among currently online devices. */
 class_device_t *class_device_get_by_index(uint32_t class_type, unsigned index);
+/* First online publication in this class whose stable index is >= first. */
+class_device_t *class_device_get_from_index(uint32_t class_type, unsigned first);
+void class_device_enable_display_refresh(class_device_t *cdev);
+class_device_t *class_device_next_display_refresh(unsigned first);
+class_device_t *class_device_get_by_devt(uint64_t devt);
 /* Same online rank semantics, across all classes. */
 class_device_t *class_device_get_nth(unsigned index);
 void class_device_get(class_device_t *cdev);

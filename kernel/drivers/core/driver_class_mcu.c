@@ -26,8 +26,7 @@ void class_device_unpublish(struct device *dev)
     uint64_t flags = spin_lock_irqsave(&endpoint_lock);
     dev->class_dev = NULL;
     spin_unlock_irqrestore(&endpoint_lock, flags);
-    while (__atomic_load_n(&cdev->active_calls, __ATOMIC_ACQUIRE))
-        __asm__ volatile("" ::: "memory");
+    driver_publication_drain_calls(cdev);
     class_device_put(cdev);
 }
 class_device_t *class_device_ref_for_device(const struct device *dev)
@@ -44,6 +43,13 @@ class_device_t *class_device_get_by_type(uint32_t type, unsigned index)
 { (void)type; (void)index; return NULL; }
 class_device_t *class_device_get_by_index(uint32_t type, unsigned index)
 { (void)type; (void)index; return NULL; }
+class_device_t *class_device_get_from_index(uint32_t type, unsigned first)
+{ (void)type; (void)first; return NULL; }
+void class_device_enable_display_refresh(class_device_t *cdev) { (void)cdev; }
+class_device_t *class_device_next_display_refresh(unsigned first)
+{ (void)first; return NULL; }
+class_device_t *class_device_get_by_devt(uint64_t devt)
+{ (void)devt; return NULL; }
 class_device_t *class_device_get_nth(unsigned index) { (void)index; return NULL; }
 int class_device_has_devnode(const class_device_t *cdev) { (void)cdev; return 0; }
 uint8_t class_device_dirent_type(const class_device_t *cdev) { (void)cdev; return 0; }
