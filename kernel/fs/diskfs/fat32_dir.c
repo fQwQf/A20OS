@@ -349,8 +349,7 @@ void fat32_lfn_set_char(fat32_lfn_t *lfn, int index, uint16_t value) {
 
 
 int fat32_create_dirents(fat32_sb_t *sb, uint32_t dir_cluster,
-                                const char *name, uint8_t attr,
-                                uint32_t first_cluster) {
+                         const char *name, const fat32_dirent_t *record) {
     size_t name_len = strlen(name);
     if (name_len == 0 || name_len > 255)
         return -ENAMETOOLONG;
@@ -430,12 +429,9 @@ int fat32_create_dirents(fat32_sb_t *sb, uint32_t dir_cluster,
             return r;
     }
 
-    fat32_dirent_t de;
-    memset(&de, 0, sizeof(de));
+    fat32_dirent_t de = *record;
     memcpy(de.name, short_name, sizeof(de.name));
-    de.attr = attr;
-    de.fst_clus_hi = (uint16_t)(first_cluster >> 16);
-    de.fst_clus_lo = (uint16_t)first_cluster;
+    de.nt_res = 0;
     return fat32_dir_write(sb, dir_cluster,
                            run_start + lfn_count * sizeof(fat32_dirent_t), &de);
 }

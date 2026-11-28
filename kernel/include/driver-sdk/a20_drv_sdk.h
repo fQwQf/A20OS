@@ -115,6 +115,12 @@ int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec);
 int drv_sdk_unregister_v1(const a20_sdk_driver_v1_t *spec);
 int drv_sdk_dev_get_resource(a20_sdk_dev_t dev, uint32_t type, int index,
                              a20_sdk_resource_t *out);
+/* Probe context. Mapping lives through remove and is released by the core. */
+int drv_sdk_dev_map_mmio(a20_sdk_dev_t dev, int index, void **out);
+/* Probe context. Exclusive IRQ, drained before quiesce/remove. The handler
+ * returns nonzero when serviced. Initialize context before requesting it. */
+int drv_sdk_dev_request_irq(a20_sdk_dev_t dev, int index,
+                            int (*handler)(void *), void *context);
 int drv_sdk_dev_set_devfs_name(a20_sdk_dev_t dev, const char *name);
 void *drv_sdk_dev_get_priv(a20_sdk_dev_t dev);
 void drv_sdk_dev_set_priv(a20_sdk_dev_t dev, void *priv);

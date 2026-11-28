@@ -139,8 +139,10 @@ int fat32_vn_mkdir(vnode_t *dir, const char *name, int mode) {
     fat32_set_dotdot_cluster(&dot, sb, p->first_cluster);
     bcache_write_bytes(sb->bc, new_base + 32, &dot, sizeof(dot));
 
-    int r = fat32_create_dirents(sb, p->first_cluster, name,
-                                 FAT_ATTR_DIRECTORY, new_cluster);
+    fat32_dirent_t entry = {.attr = FAT_ATTR_DIRECTORY,
+                            .fst_clus_hi = (uint16_t)(new_cluster >> 16),
+                            .fst_clus_lo = (uint16_t)new_cluster};
+    int r = fat32_create_dirents(sb, p->first_cluster, name, &entry);
     if (r < 0) {
         fat32_free_cluster_chain(sb, new_cluster);
         fat32_unlock(p->sb);
@@ -181,8 +183,10 @@ int fat32_vn_create(vnode_t *dir, const char *name, int mode, vnode_t **out) {
         return -ENOSPC;
     }
 
-    int r = fat32_create_dirents(sb, p->first_cluster, name,
-                                 FAT_ATTR_ARCHIVE, new_cluster);
+    fat32_dirent_t entry = {.attr = FAT_ATTR_ARCHIVE,
+                            .fst_clus_hi = (uint16_t)(new_cluster >> 16),
+                            .fst_clus_lo = (uint16_t)new_cluster};
+    int r = fat32_create_dirents(sb, p->first_cluster, name, &entry);
     if (r < 0) {
         fat32_free_cluster_chain(sb, new_cluster);
         fat32_unlock(sb);
@@ -477,9 +481,12 @@ int fat32_vn_rename(vnode_t *old_dir, const char *old_name,
         }
     }
 
-    int r = fat32_create_dirents(sb, np->first_cluster, new_name,
-                                 s_is_dir ? FAT_ATTR_DIRECTORY : FAT_ATTR_ARCHIVE,
-                                 src_cluster);
+    fat32_dirent_t source;
+    if (read_raw_dirent(sb, op->first_cluster, s_doff, &source) <= 0) {
+        fat32_unlock(sb);
+        return -EIO;
+    }
+    int r = fat32_create_dirents(sb, np->first_cluster, new_name, &source);
     if (r < 0) {
         fat32_unlock(sb);
         return r;

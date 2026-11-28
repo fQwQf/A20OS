@@ -21,7 +21,7 @@ A20OS 现在同时支持三种驱动路径：
 - `type`：RTC、BLOCK、INPUT、AUDIO、SECURITY、NET、DISPLAY、USB 或 CHAR；
 - `name`：稳定的驱动名；
 - `abi` 与 `resource_mask`：驱动接口版本与资源需求（MMIO/IRQ/IOPORT/DMA）；
-- `flags`：生命周期所有权（`A20_DRIVER_FLAG_SUPERVISED` 表示用户态服务的 spawn/restart/健康由外部服务监督者如 svcmgr 拥有，内核管理器只记录）；
+- `flags` 声明生命周期契约。`A20_DRIVER_FLAG_SUPERVISED` 交由 svcmgr 监督用户态服务。`A20_DRIVER_FLAG_UNLOADABLE` 让满足受管回调契约的 SDK 模块接受动态卸载。
 - `match[]` / `match_count`：该驱动可拥有的设备身份（bus/vendor/device）。
 
 后缀不决定权限域：ELF 类型与 `placement` 共同决定加载器。内核 `drvmod_load()` 只接受 ELF64 `ET_REL` 且 `placement=kernel-module` 的文件；普通 ELF 执行加载器在执行以 `.a20drv` 结尾的文件时只接受 `placement=user-service` 的描述符。因此内核模块不能作为用户程序执行，用户态驱动也不能被映射进内核 direct-map。普通 ELF 校验器接受 RTC、BLOCK、INPUT、AUDIO、SECURITY 用户服务，以及由外部监督程序启动且未请求硬件资源的 NET 用户服务。NET 服务凭普通进程权限访问内核驱动发布的设备节点。
@@ -141,12 +141,16 @@ LoongArch64 注意：工具链对局部地址引用使用 `pcalau12i + addi.d`�
 镜像中的 DriverStore 位于 FAT32 的 `/lib/drivers`，由于开发镜像把 FAT32 挂载到 A20OS 的 `/bin`，运行时路径是 `/bin/lib/drivers`。内核模块和用户态驱动包都放在这里，由统一驱动管理器在启动时按描述符发现与激活。`drvctl` 提供暂存管理：
 
 ```text
-drvctl install MODULE NAME
+drvctl install MODULE NAME [--stage-only]
+drvctl activate NAME
+drvctl unload NAME
 drvctl remove NAME
 drvctl list
 ```
 
-`drvctl install` 校验包内 `.a20drv` 描述符（唯一的元数据，没有 `.a20inf` manifest），把包复制为 `/bin/lib/drivers/NAME.a20drv`，并打印其 placement 与 type；`drvctl list` 从每个包的描述符读出 `placement/type/match`。暂存后由统一驱动管理器在下次启动激活；签名验证和运行时 unload 是下一阶段工作，不能把暂存成功误报为已经运行。
+`drvctl install` 校验包内 `.a20drv` 描述符，在 DriverStore 内写入并同步临时文件，再用 rename 替换目标。内核模块默认立即执行 `DriverEntry`。`--stage-only` 只落盘，之后可以通过 `drvctl activate` 激活。用户态服务包继续由驱动管理器和 svcmgr 按各自的生命周期契约调度。`drvctl list` 显示磁盘上的描述符信息。`drvctl unload` 退出内存中的模块，`drvctl remove` 删除磁盘上的包。
+
+启用 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在 `DriverEntry` 登记镜像内的驱动描述，提供能处理部分初始化状态的 `remove`。可用导入限定为同步调用、受管驱动注册、MMIO 与 IRQ。卸载关闭 probe 准入，停止并排空 IRQ 与类调用，注销所有已登记驱动，再恢复直接映射权限并回收镜像。若解绑失败，模块显示为 `Unloading`，可重复执行 `drvctl unload`。使用原有内核内部导出表的驻留模块仍返回 `EBUSY`。
 
 ## 示例与验证
 
@@ -258,6 +262,6 @@ device_add_protocol、device_endpoint_get、driver_endpoint_get/put、driver_end
    - 使用 `A20_SDK_DRIVER_DESCRIPTOR()` 声明 `A20_DRIVER_ABI_SDK_V1`（`0x00010001`）的模块不嵌入内核内部 `driver_t` / `device_t` / `*_ops_t` 布局，可跨内核内部结构体演进保持二进制兼容。
    - 运行 `make ARCH=<arch> driver-sdk` 可将头文件与 `a20drv.mk` 导出至 `build/driver-sdk-<arch>/`，用于源码树外独立编译 `.a20drv`。
 3. **运行时安装、APK 打包与立即激活（`drvctl`）**：
-   - `sys_init_module` / `sys_finit_module` 在 `drvmod_load()` 后会立即执行 `drvmod_init_all()`，触发 `DriverEntry()` 注册驱动并匹配已枚举设备。
-   - 用户态 `drvctl install <module.a20drv> <name> --activate`（或对已暂存模块执行 `drvctl activate <name>`）可通过 `SYS_finit_module` 在运行期直接加载并激活驱动（`drvctl` 默认暂存路径为 FAT32 用户盘 `/bin/lib/drivers/`）。
+   - `sys_init_module` 和 `sys_finit_module` 在同一次生命周期事务中执行目标模块的 `DriverEntry()`，把初始化结果返回给调用方。
+   - `drvctl install <module.a20drv> <name>` 通过 `SYS_finit_module` 激活已安装的内核模块。FAT32 用户盘上的 DriverStore 位于 `/bin/lib/drivers/`。
    - 运行 `python3 tools/drivers/package_driver_apk.py <name>.a20drv --arch <arch>` 可将 `.a20drv` 打包为安装至 `/lib/drivers/<name>.a20drv` 的标准 `.apk` 分发包；`.apk` 仅作外层分发与签名容器，内核与 `drvmod_load()` 仍只认 `.a20drv` 自身描述符。

@@ -1743,19 +1743,25 @@ int driver_core_list_drivers(char *buf, size_t sz)
 {
     if (!buf)
         return -EINVAL;
+    if (!sz)
+        return 0;
     size_t off = 0;
+    uint64_t flags = spin_lock_irqsave(&g_driver_core_lock);
     for (int i = 0; i < g_driver_count; i++) {
         driver_t *drv = g_drivers[i];
         if (!drv || !drv->name)
             continue;
-        int n = snprintf(buf + off, sz > off ? sz - off : 0, "%s\n",
+        int n = snprintf(buf + off, sz - off, "%s\n",
                          drv->name);
         if (n < 0)
             break;
-        off += (size_t)n;
-        if (off >= sz)
+        if ((size_t)n >= sz - off) {
+            off = sz - 1;
             break;
+        }
+        off += (size_t)n;
     }
+    spin_unlock_irqrestore(&g_driver_core_lock, flags);
     return (int)off;
 }
 
@@ -1764,19 +1770,25 @@ int driver_core_list_devices(char *buf, size_t sz)
 {
     if (!buf)
         return -EINVAL;
+    if (!sz)
+        return 0;
     size_t off = 0;
+    driver_ops_lock();
     for (int i = 0; i < g_device_count; i++) {
         device_t *dev = g_devices[i];
         if (!dev || !dev->name)
             continue;
-        int n = snprintf(buf + off, sz > off ? sz - off : 0,
+        int n = snprintf(buf + off, sz - off,
                          "%s state=%d drv=%s\n", dev->name, dev->state,
                          dev->drv && dev->drv->name ? dev->drv->name : "-");
         if (n < 0)
             break;
-        off += (size_t)n;
-        if (off >= sz)
+        if ((size_t)n >= sz - off) {
+            off = sz - 1;
             break;
+        }
+        off += (size_t)n;
     }
+    driver_ops_unlock();
     return (int)off;
 }

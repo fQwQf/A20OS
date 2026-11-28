@@ -149,6 +149,6 @@ void pt_destroy_user_mm(struct mm_struct *mm);
 void arch_kernel_wx_finalize(void);
 int  arch_kwx_module_protect(paddr_t base_pa, size_t exec_bytes,
                              size_t total_bytes);
-void arch_kwx_module_unprotect(paddr_t base_pa, size_t total_bytes);
+int  arch_kwx_module_unprotect(paddr_t base_pa, size_t total_bytes);
 
 #endif

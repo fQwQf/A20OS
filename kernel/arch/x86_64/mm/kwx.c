@@ -123,11 +123,12 @@ int arch_kwx_module_protect(paddr_t base_pa, size_t exec_bytes,
     return 0;
 }
 
-void arch_kwx_module_unprotect(paddr_t base_pa, size_t total_bytes)
+int arch_kwx_module_unprotect(paddr_t base_pa, size_t total_bytes)
 {
-    if (x86_kwx_set_pages(base_pa, ROUND_UP(total_bytes, PAGE_SIZE),
-                          PTE_R | PTE_W) == 0)
-        x86_kwx_flush_all();
+    int ret = x86_kwx_set_pages(base_pa, ROUND_UP(total_bytes, PAGE_SIZE),
+                                PTE_R | PTE_W);
+    x86_kwx_flush_all();
+    return ret;
 }
 
 void arch_kernel_wx_finalize(void)

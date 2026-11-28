@@ -48,6 +48,7 @@ enum a20_sdk_driver_bus {
 #define A20_DRIVER_RES_DMA    0x8U
 
 #define A20_DRIVER_FLAG_SUPERVISED 0x1U
+#define A20_DRIVER_FLAG_UNLOADABLE 0x2U
 #define A20_DRIVER_MAX_MATCH       4
 
 typedef struct a20_sdk_driver_match_desc {

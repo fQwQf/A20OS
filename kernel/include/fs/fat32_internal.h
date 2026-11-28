@@ -92,8 +92,7 @@ int fat32_make_short_name(fat32_sb_t *sb, uint32_t dir_cluster,
 uint8_t fat32_short_checksum(const uint8_t name[11]);
 void fat32_lfn_set_char(fat32_lfn_t *lfn, int index, uint16_t value);
 int fat32_create_dirents(fat32_sb_t *sb, uint32_t dir_cluster,
-                                const char *name, uint8_t attr,
-                                uint32_t first_cluster);
+                         const char *name, const fat32_dirent_t *record);
 void fat32_delete_dirents(fat32_sb_t *sb, uint32_t dir_cluster,
                                  size_t short_off);
 void fat32_lock(fat32_sb_t *sb);

@@ -9,7 +9,7 @@ A20_SDK_DRIVER_DESCRIPTOR(
     A20_DRIVER_TYPE_CHAR,
     "sdk-char-probe",
     0,
-    0,
+    A20_DRIVER_FLAG_UNLOADABLE,
     0,
     { 0 }
 );
