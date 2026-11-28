@@ -245,3 +245,19 @@ generic 不再保留 `EMBEDDED_DEVICE_DRIVER_SRCS` 中的内建设备驱动。Ea
 新模块通过 device_add_protocol 在自己的 probe 中登记独立版本/大小/能力接口，原生 endpoint 复用原有 publication。框架复制描述符，模块必须保证 ops 及其代码在绑定退出前有效；成功 access 与原有 active call 使用同一个排空计数。offline 后不能取得旧表，消费者保留的元数据不阻止模块在正常解绑后交还代码。
 
 device_add_protocol、device_endpoint_get、driver_endpoint_get/put、driver_endpoint_protocol_count/info、driver_protocol_begin/end 及 class_net_read_stats 已导出。新增扩展不修改 device_t/driver_t 或既有 net 表，保持 ABI 12；公开对象布局或传统表布局的未来变更仍须遵循 ABI 检查。VirtIO-net 与 RTL8139 的真实模块包装器已作为导入边界验证对象，统计不再依赖内建弱符号。完整接口和开发流程见[原生协议](core-model.md#原生协议组合能力而非扩大全局-vtable)。
+
+## 外部驱动目录、稳定 SDK ABI 与运行时激活
+
+为支持“基础镜像启动 + 树外/临时合入驱动后装”，`drvmod` 提供以下隔离与部署能力：
+
+1. **编译器级边界隔离（`drivers/external/`）**：
+   - 每个外部/第三方驱动放在 `drivers/external/<name>/`（含 `driver.toml` 与源码），构建系统通过 `tools/drivers/scan_external_drivers.py` 自动发现并编译，无需修改顶层 `Makefile` 或 `components/drivers.toml`。
+   - 编译使用 `DRVMOD_SDK_CFLAGS`，仅暴露 `-Ikernel/include/driver-sdk`，禁止引用 `-Ikernel` 与 `-Ikernel/include`，从编译期阻止引用内核私有头。
+2. **稳定二进制驱动 SDK（`A20_DRIVER_ABI_SDK_V1`）**：
+   - `kernel/include/driver-sdk/a20_drv_sdk.h` 提供不透明设备句柄（`a20_sdk_dev_t`）与带 `struct_size` 校验的 `drv_sdk_register_v1()` / `drv_sdk_unregister_v1()`，支持 `CHAR`、`BLOCK`、`NET`、`INPUT` 设备类与 `PLATFORM`/`PCI` 总线。
+   - 使用 `A20_SDK_DRIVER_DESCRIPTOR()` 声明 `A20_DRIVER_ABI_SDK_V1`（`0x00010001`）的模块不嵌入内核内部 `driver_t` / `device_t` / `*_ops_t` 布局，可跨内核内部结构体演进保持二进制兼容。
+   - 运行 `make ARCH=<arch> driver-sdk` 可将头文件与 `a20drv.mk` 导出至 `build/driver-sdk-<arch>/`，用于源码树外独立编译 `.a20drv`。
+3. **运行时安装、APK 打包与立即激活（`drvctl`）**：
+   - `sys_init_module` / `sys_finit_module` 在 `drvmod_load()` 后会立即执行 `drvmod_init_all()`，触发 `DriverEntry()` 注册驱动并匹配已枚举设备。
+   - 用户态 `drvctl install <module.a20drv> <name> --activate`（或对已暂存模块执行 `drvctl activate <name>`）可通过 `SYS_finit_module` 在运行期直接加载并激活驱动（`drvctl` 默认暂存路径为 FAT32 用户盘 `/bin/lib/drivers/`）。
+   - 运行 `python3 tools/drivers/package_driver_apk.py <name>.a20drv --arch <arch>` 可将 `.a20drv` 打包为安装至 `/lib/drivers/<name>.a20drv` 的标准 `.apk` 分发包；`.apk` 仅作外层分发与签名容器，内核与 `drvmod_load()` 仍只认 `.a20drv` 自身描述符。
