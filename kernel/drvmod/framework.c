@@ -31,6 +31,7 @@
 #include "drivers/core/workqueue.h"
 #include "drivers/core/firmware.h"
 #include "drvmod/drvmod.h"
+#include "drvmod/lifecycle.h"
 #include "driver-sdk/a20_drv_sdk.h"
 
 #include "drivers/gpio/firmware_input.h"
@@ -340,11 +341,10 @@ void drv_driver_probe_all(void)
 
 /* ---- Stable Binary Driver SDK v1 bridge ---- */
 
-#define SDK_V1_MAX_BINDINGS 32
-
 typedef struct sdk_v1_binding {
     driver_t drv;
-    int used;
+    struct sdk_v1_binding *next;
+    struct drvmod_registration registration;
     const a20_sdk_driver_v1_t *spec;
     device_id_t *id_table;
     firmware_device_id_t *firmware_ids;
@@ -354,7 +354,7 @@ typedef struct sdk_v1_binding {
     input_dev_ops_t input_ops;
 } sdk_v1_binding_t;
 
-static sdk_v1_binding_t sdk_v1_bindings[SDK_V1_MAX_BINDINGS];
+static sdk_v1_binding_t *sdk_v1_bindings;
 
 static sdk_v1_binding_t *sdk_v1_from_dev(device_t *dev)
 {
@@ -366,7 +366,14 @@ static sdk_v1_binding_t *sdk_v1_from_dev(device_t *dev)
 static int sdk_v1_probe(device_t *dev)
 {
     sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
-    if (!b || !b->spec || !b->spec->probe)
+    if (!b || !drvmod_registration_admits_probe(&b->registration))
+        return -ENODEV;
+    if (b->registration.owner) {
+        int ret = device_probe_use_remove(dev);
+        if (ret)
+            return ret;
+    }
+    if (!b->spec->probe)
         return 0;
     return b->spec->probe((a20_sdk_dev_t)dev);
 }
@@ -553,12 +560,38 @@ static int sdk_v1_input_poll(device_t *dev, short events)
     return b->spec->input_ops->poll((a20_sdk_dev_t)dev, events);
 }
 
-int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
+static void sdk_v1_binding_free(sdk_v1_binding_t *binding)
+{
+    drvmod_untrack_registration(&binding->registration);
+    kfree(binding->id_table);
+    kfree(binding->firmware_ids);
+    kfree(binding);
+}
+
+static int sdk_v1_withdraw(struct drvmod_registration *registration)
+{
+    sdk_v1_binding_t *binding = (void *)((char *)registration -
+                                       offsetof(sdk_v1_binding_t, registration));
+    int ret = driver_unregister(&binding->drv);
+    if (ret)
+        return ret;
+    sdk_v1_binding_t **link = &sdk_v1_bindings;
+    while (*link != binding)
+        link = &(*link)->next;
+    *link = binding->next;
+    sdk_v1_binding_free(binding);
+    return 0;
+}
+
+static int sdk_v1_register_locked(const a20_sdk_driver_v1_t *spec)
 {
     if (!spec || spec->struct_size < offsetof(a20_sdk_driver_v1_t, block_ops) ||
         spec->sdk_abi != A20_DRIVER_ABI_SDK_V1 || !spec->name ||
         !spec->name[0])
         return -EINVAL;
+    for (sdk_v1_binding_t *at = sdk_v1_bindings; at; at = at->next)
+        if (at->spec == spec)
+            return -EEXIST;
 
     bus_type_t *bus = NULL;
     if (spec->bus == A20_SDK_BUS_PLATFORM)
@@ -580,20 +613,17 @@ int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
     else if (spec->class_type != A20_SDK_CLASS_NONE)
         return -EINVAL;
 
-    sdk_v1_binding_t *b = NULL;
-    uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
-    for (int i = 0; i < SDK_V1_MAX_BINDINGS; i++) {
-        if (!sdk_v1_bindings[i].used) {
-            b = &sdk_v1_bindings[i];
-            memset(b, 0, sizeof(*b));
-            b->used = 1;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    sdk_v1_binding_t *b = kcalloc(1, sizeof(*b));
     if (!b)
         return -ENOMEM;
 
+    b->registration.withdraw = sdk_v1_withdraw;
+    size_t spec_bytes = spec->struct_size < sizeof(*spec) ? spec->struct_size : sizeof(*spec);
+    int rc = drvmod_track_registration(spec, spec_bytes, &b->registration);
+    if (rc || (b->registration.owner && !spec->remove)) {
+        sdk_v1_binding_free(b);
+        return rc ? rc : -EINVAL;
+    }
     b->spec = spec;
     b->drv.name = spec->name;
     b->drv.bus = bus;
@@ -674,67 +704,46 @@ int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
         b->drv.class_ops = &b->input_ops;
     }
 
-    int rc = driver_register(&b->drv);
-    if (rc < 0) {
-        if (b->id_table)
-            kfree(b->id_table);
-        if (b->firmware_ids)
-            kfree(b->firmware_ids);
-        flags = spin_lock_irqsave(&drv_framework_lock);
-        b->used = 0;
-        spin_unlock_irqrestore(&drv_framework_lock, flags);
+    rc = driver_register(&b->drv);
+    if (rc) {
+        sdk_v1_binding_free(b);
         return rc;
     }
+    b->next = sdk_v1_bindings;
+    sdk_v1_bindings = b;
     return 0;
 
 fail_einval:
-    if (b->id_table)
-        kfree(b->id_table);
-    if (b->firmware_ids)
-        kfree(b->firmware_ids);
-    flags = spin_lock_irqsave(&drv_framework_lock);
-    b->used = 0;
-    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    sdk_v1_binding_free(b);
     return -EINVAL;
 
 fail:
-    if (b->id_table)
-        kfree(b->id_table);
-    if (b->firmware_ids)
-        kfree(b->firmware_ids);
-    flags = spin_lock_irqsave(&drv_framework_lock);
-    b->used = 0;
-    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    sdk_v1_binding_free(b);
     return -ENOMEM;
+}
+
+int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
+{
+    driver_lifecycle_begin();
+    int ret = sdk_v1_register_locked(spec);
+    driver_lifecycle_end();
+    return ret;
 }
 
 int drv_sdk_unregister_v1(const a20_sdk_driver_v1_t *spec)
 {
     if (!spec)
         return -EINVAL;
-    sdk_v1_binding_t *b = NULL;
-    uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
-    for (int i = 0; i < SDK_V1_MAX_BINDINGS; i++) {
-        if (sdk_v1_bindings[i].used && sdk_v1_bindings[i].spec == spec) {
-            b = &sdk_v1_bindings[i];
-            break;
-        }
+    int ret = -ENOENT;
+    driver_lifecycle_begin();
+    for (sdk_v1_binding_t *b = sdk_v1_bindings; b; b = b->next) {
+        if (b->spec != spec)
+            continue;
+        ret = sdk_v1_withdraw(&b->registration);
+        break;
     }
-    spin_unlock_irqrestore(&drv_framework_lock, flags);
-    if (!b)
-        return -ENOENT;
-
-    int rc = driver_unregister(&b->drv);
-    if (rc < 0)
-        return rc;
-    if (b->id_table)
-        kfree(b->id_table);
-    if (b->firmware_ids)
-        kfree(b->firmware_ids);
-    flags = spin_lock_irqsave(&drv_framework_lock);
-    b->used = 0;
-    spin_unlock_irqrestore(&drv_framework_lock, flags);
-    return 0;
+    driver_lifecycle_end();
+    return ret;
 }
 
 int drv_sdk_dev_get_resource(a20_sdk_dev_t dev, uint32_t type, int index,
@@ -764,6 +773,80 @@ int drv_sdk_dev_get_resource(a20_sdk_dev_t dev, uint32_t type, int index,
 int drv_sdk_dev_set_devfs_name(a20_sdk_dev_t dev, const char *name)
 {
     return device_set_devfs_name((device_t *)dev, name);
+}
+
+int drv_sdk_dev_map_mmio(a20_sdk_dev_t dev, int index, void **out)
+{
+    if (!out)
+        return -EINVAL;
+    *out = NULL;
+    device_t *device = (device_t *)dev;
+    int ret = device_probe_use_remove(device);
+    if (ret)
+        return ret;
+    resource_t *resource = device_get_resource(device, RES_MMIO, index);
+    if (!resource)
+        return -ENOENT;
+    return device_map_resource_exclusive(device, resource, out);
+}
+
+struct sdk_v1_irq {
+    int (*handler)(void *);
+    void *context;
+    uint32_t number;
+    bool installed;
+};
+
+static int sdk_v1_irq_dispatch(int irq, void *opaque)
+{
+    struct sdk_v1_irq *action = opaque;
+    (void)irq;
+    return action->handler(action->context) != 0;
+}
+
+static int sdk_v1_irq_stop(void *opaque)
+{
+    struct sdk_v1_irq *action = opaque;
+    if (action->installed) {
+        free_irq(action->number, action);
+        action->installed = false;
+    }
+    return 0;
+}
+
+static void sdk_v1_irq_release(void *opaque)
+{
+    sdk_v1_irq_stop(opaque);
+    kfree(opaque);
+}
+
+int drv_sdk_dev_request_irq(a20_sdk_dev_t dev, int index,
+                            int (*handler)(void *), void *context)
+{
+    if (!dev || !handler)
+        return -EINVAL;
+    device_t *device = (device_t *)dev;
+    resource_t *resource = device_get_resource(device, RES_IRQ, index);
+    if (!resource || resource->start > UINT32_MAX || resource->start != resource->end)
+        return -ENOENT;
+    struct sdk_v1_irq *action = kcalloc(1, sizeof(*action));
+    if (!action)
+        return -ENOMEM;
+    *action = (struct sdk_v1_irq){.handler = handler, .context = context,
+                                 .number = (uint32_t)resource->start};
+    int ret = device_add_execution_action(device, sdk_v1_irq_stop,
+                                          sdk_v1_irq_release, action);
+    if (ret) {
+        kfree(action);
+        return ret;
+    }
+    ret = request_irq(action->number, sdk_v1_irq_dispatch, 0, action);
+    if (ret) {
+        (void)device_release_resource_action(device, sdk_v1_irq_release, action);
+        return ret;
+    }
+    action->installed = true;
+    return 0;
 }
 
 void *drv_sdk_dev_get_priv(a20_sdk_dev_t dev)
@@ -940,6 +1023,8 @@ const struct drv_export drv_export_table[] = {
     { "drv_sdk_register_v1", drv_sdk_register_v1 },
     { "drv_sdk_unregister_v1", drv_sdk_unregister_v1 },
     { "drv_sdk_dev_get_resource", drv_sdk_dev_get_resource },
+    { "drv_sdk_dev_map_mmio", drv_sdk_dev_map_mmio },
+    { "drv_sdk_dev_request_irq", drv_sdk_dev_request_irq },
     { "drv_sdk_dev_set_devfs_name", drv_sdk_dev_set_devfs_name },
     { "drv_sdk_dev_get_priv", drv_sdk_dev_get_priv },
     { "drv_sdk_dev_set_priv", drv_sdk_dev_set_priv },

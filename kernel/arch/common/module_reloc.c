@@ -416,8 +416,9 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
                                 *(uint32_t *)(shadow + sec_load_off +
                                               r->r_offset);
                             uint32_t lo = (uint32_t)off & 0xFFF;
+                            /* S-type immediates occupy bits 31:25 and 11:7. */
                             *(uint32_t *)(shadow + sec_load_off + r->r_offset) =
-                                (insn & 0xFFFFF000) | ((lo & 0x1F) << 7) |
+                                (insn & ~0xFE000F80U) | ((lo & 0x1F) << 7) |
                                 (((lo >> 5) & 0x7F) << 25);
                         }
                         break;

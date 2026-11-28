@@ -2,11 +2,8 @@
  * drvctl - manage A20 driver packages (.a20drv) in the DriverStore.
  *
  * The .a20drv descriptor inside the package is the ONLY driver metadata
- * (there is no sidecar manifest).  drvctl validates the descriptor, stages
- * the package into the persistent DriverStore, and leaves activation to
- * the kernel driver manager on the next boot (driver_manager_init).  The
- * same descriptor is the metadata source for the kernel manager and for
- * `drvctl list`.
+ * (there is no sidecar manifest). drvctl validates and installs the package
+ * into the persistent DriverStore and can activate kernel modules immediately.
  */
 
 #include <dirent.h>
@@ -15,7 +12,9 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -98,8 +97,14 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
     if (fd < 0)
         return -1;
 
+    off_t file_size = lseek(fd, 0, SEEK_END);
+    if (file_size < 0) {
+        close(fd);
+        return -1;
+    }
+    uint64_t length = (uint64_t)file_size;
     Elf64_Ehdr eh;
-    if (read(fd, &eh, sizeof(eh)) != (ssize_t)sizeof(eh)) {
+    if (pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) {
         close(fd);
         return -1;
     }
@@ -112,30 +117,35 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
     }
 
     Elf64_Shdr shdrs[128];
-    if (pread(fd, shdrs, sizeof(Elf64_Shdr) * eh.e_shnum, eh.e_shoff) !=
-        (ssize_t)(sizeof(Elf64_Shdr) * eh.e_shnum)) {
+    size_t shdr_bytes = sizeof(Elf64_Shdr) * eh.e_shnum;
+    if (eh.e_shoff > length || shdr_bytes > length - eh.e_shoff ||
+        pread(fd, shdrs, shdr_bytes, eh.e_shoff) != (ssize_t)shdr_bytes) {
         close(fd);
         return -1;
     }
     Elf64_Shdr *shstr = &shdrs[eh.e_shstrndx];
-    if (shstr->sh_size == 0 || shstr->sh_size > 4096) {
-        close(fd);
-        return -1;
-    }
-    char names[4096];
-    if (pread(fd, names, shstr->sh_size, shstr->sh_offset) !=
-        (ssize_t)shstr->sh_size) {
+    if (shstr->sh_type != SHT_STRTAB || !shstr->sh_size ||
+        shstr->sh_offset > length || shstr->sh_size > length - shstr->sh_offset) {
         close(fd);
         return -1;
     }
 
+    const char descriptor_name[] = ".a20drv";
     for (int i = 0; i < eh.e_shnum; i++) {
         Elf64_Shdr *sh = &shdrs[i];
-        if (sh->sh_name >= shstr->sh_size)
+        if (sh->sh_name >= shstr->sh_size ||
+            sizeof(descriptor_name) > shstr->sh_size - sh->sh_name)
             continue;
-        if (strcmp(names + sh->sh_name, ".a20drv") != 0)
+        char name[sizeof(descriptor_name)];
+        if (pread(fd, name, sizeof(name), shstr->sh_offset + sh->sh_name) !=
+            (ssize_t)sizeof(name)) {
+            close(fd);
+            return -1;
+        }
+        if (memcmp(name, descriptor_name, sizeof(name)) != 0)
             continue;
-        if (sh->sh_type != SHT_PROGBITS || sh->sh_size != sizeof(*out)) {
+        if (sh->sh_type != SHT_PROGBITS || sh->sh_size != sizeof(*out) ||
+            sh->sh_offset > length || sh->sh_size > length - sh->sh_offset) {
             close(fd);
             return -1;
         }
@@ -149,7 +159,8 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
             out->version != A20_DRIVER_DESCRIPTOR_VERSION ||
             (out->abi != A20_DRIVER_ABI &&
              out->abi != A20_DRIVER_ABI_SDK_V1) ||
-            out->match_count > A20_DRIVER_MAX_MATCH || !out->name[0])
+            out->match_count > A20_DRIVER_MAX_MATCH || !out->name[0] ||
+            !memchr(out->name, '\0', sizeof(out->name)))
             return -1;
         return 0;
     }
@@ -157,32 +168,51 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
     return -1;
 }
 
-static int copy_file(const char *src, const char *dst)
+static int write_package(int in, int out)
 {
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return (int)n;
+        size_t sent = 0;
+        while (sent < (size_t)n) {
+            ssize_t written = write(out, buf + sent, (size_t)n - sent);
+            if (written < 0 && errno == EINTR)
+                continue;
+            if (written <= 0)
+                return -1;
+            sent += (size_t)written;
+        }
+    }
+}
+
+static int copy_file(const char *src, const char *dst, a20_driver_desc_t *desc)
+{
+    char stage[160];
+    int length = snprintf(stage, sizeof(stage), "%s.tmp.XXXXXX", dst);
+    if (length < 0 || (size_t)length >= sizeof(stage))
+        return -1;
     int in = open(src, O_RDONLY);
     if (in < 0)
         return -1;
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int out = mkstemp(stage);
     if (out < 0) {
         close(in);
         return -1;
     }
-    char buf[4096];
-    int result = 0;
-    for (;;) {
-        ssize_t n = read(in, buf, sizeof(buf));
-        if (n == 0)
-            break;
-        if (n < 0 || write(out, buf, (size_t)n) != n) {
-            result = -1;
-            break;
-        }
-    }
-    fsync(out);
-    close(out);
+    int result = write_package(in, out);
     close(in);
+    if (!result && (fchmod(out, 0644) < 0 || fsync(out) < 0))
+        result = -1;
+    if (close(out) < 0)
+        result = -1;
+    if (!result && (read_descriptor(stage, desc) < 0 || rename(stage, dst) < 0))
+        result = -1;
     if (result < 0)
-        unlink(dst);
+        unlink(stage);
     return result;
 }
 
@@ -243,14 +273,40 @@ static int install_package(const char *module, const char *name, int activate)
     }
     if (store_path(dst, sizeof(dst), name) < 0)
         return 3;
-    if (copy_file(module, dst) < 0)
+    if (copy_file(module, dst, &desc) < 0) {
+        fprintf(stderr, "drvctl: could not install %s\n", dst);
         return 4;
+    }
+    int dir = open(DRIVER_STORE, O_RDONLY | O_DIRECTORY);
+    int synced = dir < 0 ? -1 : fsync(dir);
+    if (dir >= 0)
+        close(dir);
+    if (synced < 0) {
+        fprintf(stderr, "drvctl: could not sync the DriverStore directory\n");
+        return 4;
+    }
     printf("DRVCTL: staged %s (placement=%s type=%s abi=%s)\n", dst,
            placement_str(desc.placement), type_str(desc.type),
            desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree");
-    if (activate)
+    if (activate && desc.placement == 1)
         return activate_path(dst, &desc);
-    printf("DRVCTL: activation pending next driver-manager pass\n");
+    if (desc.placement == 2)
+        printf("DRVCTL: user service package available to the driver manager\n");
+    return 0;
+}
+
+static int unload_package(const char *name)
+{
+    char path[128];
+    a20_driver_desc_t desc;
+    if (!valid_name(name) || store_path(path, sizeof(path), name) < 0)
+        return 1;
+    const char *package = read_descriptor(path, &desc) == 0 ? desc.name : name;
+    if (syscall(SYS_delete_module, package, 0) < 0) {
+        fprintf(stderr, "drvctl: unload %s failed: %s\n", package, strerror(errno));
+        return 6;
+    }
+    printf("DRVCTL: unloaded %s\n", package);
     return 0;
 }
 
@@ -297,14 +353,20 @@ int main(int argc, char **argv)
         return remove_package(argv[2]);
     if (argc == 3 && strcmp(argv[1], "activate") == 0)
         return activate_package(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "unload") == 0)
+        return unload_package(argv[2]);
     if (argc == 4 && strcmp(argv[1], "install") == 0)
+        return install_package(argv[2], argv[3], 1);
+    if (argc == 5 && strcmp(argv[1], "install") == 0 &&
+        strcmp(argv[4], "--stage-only") == 0)
         return install_package(argv[2], argv[3], 0);
     if (argc == 5 && strcmp(argv[1], "install") == 0 &&
         strcmp(argv[4], "--activate") == 0)
         return install_package(argv[2], argv[3], 1);
 
-    fprintf(stderr, "usage: drvctl install MODULE NAME [--activate]\n");
+    fprintf(stderr, "usage: drvctl install MODULE NAME [--stage-only]\n");
     fprintf(stderr, "       drvctl activate NAME\n");
+    fprintf(stderr, "       drvctl unload NAME\n");
     fprintf(stderr, "       drvctl remove NAME\n");
     fprintf(stderr, "       drvctl list\n");
     return 2;

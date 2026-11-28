@@ -39,11 +39,14 @@
  * id (>= 0) or a negative errno.  Does not run DriverEntry yet. */
 int drvmod_load(int fd, const char *name);
 
-/* Unload an unbound module.  Modules that registered a driver (pinned) are
- * rejected until driver_unregister has been wired for them. */
+/* Load and run this module's entry in one lifecycle transaction. */
+int drvmod_load_and_init(int fd, const char *name);
+
+/* Withdraw opted-in SDK registrations and reclaim the image. A failed
+ * withdrawal retains the module for retry. Resident modules return EBUSY. */
 int drvmod_unload(int id);
 
-/* Unload the first loaded module whose name matches @name. */
+/* Unload by the descriptor name or the requested load name. */
 int drvmod_unload_by_name(const char *name);
 
 /* Run DriverEntry for every loaded module.  Each module registers its

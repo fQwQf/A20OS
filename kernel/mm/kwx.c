@@ -43,9 +43,10 @@ __attribute__((weak)) int arch_kwx_module_protect(paddr_t base_pa,
     return 0;
 }
 
-__attribute__((weak)) void arch_kwx_module_unprotect(paddr_t base_pa,
-                                                     size_t total_bytes)
+__attribute__((weak)) int arch_kwx_module_unprotect(paddr_t base_pa,
+                                                    size_t total_bytes)
 {
     (void)base_pa;
     (void)total_bytes;
+    return 0;
 }

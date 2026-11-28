@@ -15,35 +15,109 @@
 #include "drvmod/drvmod.h"
 #include "drvmod/reloc.h"
 #include "drvmod/export.h"
+#include "drvmod/lifecycle.h"
 
 #include "core/klog.h"
 #include "core/stdio.h"
 #include "core/string.h"
 #include "core/panic.h"
 #include "fs/vfs.h"
+#include "drivers/core/driver_core.h"
 #include "mm/frame.h"
 #include "mm/mm.h"
 #include "mm/slab.h"
-
-#define DRV_MOD_MAX_MODULES  32
 
 #define ELFCLASS64 2
 #define ELFDATA2LSB 1
 #define SHN_XINDEX 0xFFFF
 
+enum drvmod_state {
+    DRVMOD_LOADED,
+    DRVMOD_STARTING,
+    DRVMOD_ACTIVE,
+    DRVMOD_FAILED,
+    DRVMOD_WITHDRAWING,
+    DRVMOD_RETIRING,
+};
+
 typedef struct drv_module {
-    int used;
+    struct drv_module *next;
+    struct drvmod_registration *registrations;
     int id;
+    int entry_status;
+    enum drvmod_state state;
+    bool unloadable;
+    bool withdrawing;
     char name[DRV_MOD_MAX_NAME];
+    char package[sizeof(((a20_driver_descriptor_t *)0)->name)];
     uintptr_t base;         /* load address */
     uintptr_t entry;        /* DriverEntry address */
-    int pinned;             /* set after DriverEntry registers a driver */
     size_t total_size;
     pfn_t alloc_pfn;
     uint32_t alloc_order;
 } drv_module_t;
 
-static drv_module_t drv_modules[DRV_MOD_MAX_MODULES];
+/* Membership, registration ownership and callbacks share lifecycle ordering
+ * with driver_register/unregister. IDs are never reused during a boot. */
+static drv_module_t *drv_modules;
+static int next_module_id;
+static drv_module_t *starting_module;
+
+int drvmod_track_registration(const void *spec, size_t bytes,
+                               struct drvmod_registration *registration)
+{
+    uintptr_t address = (uintptr_t)spec;
+    for (drv_module_t *m = drv_modules; m; m = m->next) {
+        if (!m->unloadable || address < m->base || address - m->base >= m->total_size)
+            continue;
+        if (m != starting_module || m->state != DRVMOD_STARTING)
+            return -EBUSY;
+        if (bytes > m->total_size - (address - m->base))
+            return -EINVAL;
+        registration->owner = m;
+        registration->next = m->registrations;
+        m->registrations = registration;
+        return 0;
+    }
+    return starting_module && starting_module->unloadable ? -EINVAL : 0;
+}
+
+void drvmod_untrack_registration(struct drvmod_registration *registration)
+{
+    if (!registration->owner)
+        return;
+    struct drvmod_registration **link = &registration->owner->registrations;
+    while (*link && *link != registration)
+        link = &(*link)->next;
+    if (*link)
+        *link = registration->next;
+    registration->next = NULL;
+    registration->owner = NULL;
+}
+
+bool drvmod_registration_admits_probe(const struct drvmod_registration *registration)
+{
+    return !registration->owner || registration->owner->state == DRVMOD_ACTIVE ||
+           registration->owner->state == DRVMOD_STARTING;
+}
+
+static bool drvmod_managed_import(const char *name)
+{
+    /* Each import either executes synchronously or installs a registration
+     * that the module/device teardown owns. */
+    static const char *const imports[] = {
+        "memset", "memcpy", "memmove", "memcmp", "strlen",
+        "drv_alloc", "drv_free", "drv_log", "drv_udelay", "drv_mdelay", "drv_clock_ticks",
+        "drv_sdk_register_v1",
+        "drv_sdk_dev_get_resource", "drv_sdk_dev_get_priv", "drv_sdk_dev_set_priv",
+        "drv_sdk_dev_set_devfs_name", "drv_sdk_dev_name",
+        "drv_sdk_dev_map_mmio", "drv_sdk_dev_request_irq",
+    };
+    for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++)
+        if (strcmp(imports[i], name) == 0)
+            return true;
+    return false;
+}
 
 #define SHT_PROGBITS 1
 #define SHT_SYMTAB 2
@@ -181,19 +255,11 @@ int drvmod_sym_addr(const elf_sym_t *sym, const char *strtab,
 }
 
 
-int drvmod_load(int fd, const char *name)
+static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
 {
     if (fd < 0 || !name)
         return -EINVAL;
-
-    int slot = -1;
-    for (int i = 0; i < DRV_MOD_MAX_MODULES; i++) {
-        if (!drv_modules[i].used) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0)
+    if (next_module_id == 0x7fffffff)
         return -ENOSPC;
 
     /* Size the scratch buffer to this file. Parse only a complete read so
@@ -331,12 +397,24 @@ int drvmod_load(int fd, const char *name)
     }
 
     if (!descriptor || !a20_driver_descriptor_sane(descriptor) ||
+        !memchr(descriptor->name, '\0', sizeof(descriptor->name)) ||
         descriptor->placement != A20_DRIVER_PLACEMENT_KERNEL_MODULE ||
         descriptor->type < A20_DRIVER_TYPE_RTC ||
         descriptor->type > A20_DRIVER_TYPE_CHAR) {
         kerr("[DRVMOD] %s: missing or invalid kernel driver descriptor\n", name);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
+    }
+    bool unloadable = (descriptor->flags & A20_DRIVER_FLAG_UNLOADABLE) != 0;
+    if (unloadable && descriptor->abi != A20_DRIVER_ABI_SDK_V1) {
+        drvmod_free_pages(buf_pfn, buf_order);
+        return -EOPNOTSUPP;
+    }
+    for (const drv_module_t *m = drv_modules; m; m = m->next) {
+        if (strcmp(m->package, descriptor->name) == 0) {
+            drvmod_free_pages(buf_pfn, buf_order);
+            return -EEXIST;
+        }
     }
 
     /* Locate sections and compute the in-memory layout. Every loadable section
@@ -454,6 +532,19 @@ int drvmod_load(int fd, const char *name)
     if (text_size == 0 || !syms || !strtab) {
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
+    }
+    if (unloadable) {
+        for (uint32_t i = 1; i < nsyms; i++) {
+            if (syms[i].st_shndx != 0)
+                continue;
+            const char *symbol = drvmod_sym_name(&syms[i], strtab, strtab_size);
+            if (!symbol || !drvmod_managed_import(symbol)) {
+                kerr("[DRVMOD] %s: import '%s' has no managed unload contract\n",
+                     name, symbol ? symbol : "?");
+                drvmod_free_pages(buf_pfn, buf_order);
+                return -EOPNOTSUPP;
+            }
+        }
     }
     for (uint32_t i = 0; i < nrela_sets; i++) {
         uint32_t tidx = rela_sets[i].target_sec;
@@ -766,6 +857,9 @@ int drvmod_load(int fd, const char *name)
         return -ENOENT;
     }
 
+    drv_module_t *m = kcalloc(1, sizeof(*m));
+    if (m)
+        memcpy(m->package, descriptor->name, sizeof(m->package));
     if (hi_targets)
         kfree(hi_targets);
     if (veneer_off)
@@ -773,6 +867,18 @@ int drvmod_load(int fd, const char *name)
     if (got_off)
         kfree(got_off);
     drvmod_free_pages(buf_pfn, buf_order);
+    if (!m) {
+        drvmod_free_image(load_base, alloc_pfn, alloc_order);
+        return -ENOMEM;
+    }
+
+    m->base = load_base;
+    m->entry = entry;
+    m->total_size = total_size;
+    m->alloc_pfn = alloc_pfn;
+    m->alloc_order = alloc_order;
+    m->unloadable = unloadable;
+    strncpy(m->name, name, DRV_MOD_MAX_NAME - 1);
 
     arch_flush_icache_range((void *)load_base, total_size);
 
@@ -789,60 +895,146 @@ int drvmod_load(int fd, const char *name)
         arch_kwx_module_protect(pfn_to_phys(alloc_pfn), text_region_size,
                                 total_size) < 0) {
         kerr("[DRVMOD] %s: cannot mark module text executable\n", name);
+        if (arch_kwx_module_unprotect(pfn_to_phys(alloc_pfn), total_size) < 0) {
+            m->state = DRVMOD_RETIRING;
+            m->id = next_module_id++;
+            m->next = drv_modules;
+            drv_modules = m;
+            return -EIO;
+        }
         drvmod_free_image(load_base, alloc_pfn, alloc_order);
+        kfree(m);
         return -ENOMEM;
     }
 
-    drv_module_t *m = &drv_modules[slot];
-    memset(m, 0, sizeof(*m));
-    m->used = 1;
-    m->id = slot;
-    strncpy(m->name, name, DRV_MOD_MAX_NAME - 1);
-    m->base = load_base;
-    m->entry = entry;
-    m->total_size = total_size;
-    m->alloc_pfn = alloc_pfn;
-    m->alloc_order = alloc_order;
+    m->id = next_module_id++;
+    drv_module_t **end = &drv_modules;
+    while (*end)
+        end = &(*end)->next;
+    *end = m;
+    *out = m;
 
     printf("[DRVMOD] loaded '%s' id=%d base=0x%lx size=%u entry=0x%lx\n",
-           name, slot, (unsigned long)load_base, total_size,
+           name, m->id, (unsigned long)load_base, total_size,
            (unsigned long)entry);
-    return slot;
+    return m->id;
+}
+
+static int drvmod_start_locked(drv_module_t *m)
+{
+    if (m->state == DRVMOD_ACTIVE)
+        return 0;
+    if (m->state == DRVMOD_FAILED)
+        return m->entry_status;
+    if (m->state != DRVMOD_LOADED)
+        return -EBUSY;
+
+    drv_module_t *previous = starting_module;
+    starting_module = m;
+    m->state = DRVMOD_STARTING;
+    uintptr_t (*entry)(void) = (uintptr_t (*)(void))m->entry;
+    arch_flush_icache_range((void *)m->base, m->total_size);
+    arch_mb();
+    intptr_t ret = (intptr_t)entry();
+    starting_module = previous;
+    if (!ret) {
+        m->state = DRVMOD_ACTIVE;
+        kdebug("[DRVMOD] '%s' DriverEntry ok\n", m->name);
+        return 0;
+    }
+
+    m->state = DRVMOD_FAILED;
+    m->entry_status = ret < 0 && ret >= -4095 ? (int)ret : -EIO;
+    kerr("[DRVMOD] '%s' DriverEntry failed (%d)\n", m->name, m->entry_status);
+    return m->entry_status;
+}
+
+static int drvmod_unload_locked(drv_module_t *m)
+{
+    if (m->state == DRVMOD_STARTING || m->withdrawing ||
+        (!m->unloadable && m->state != DRVMOD_LOADED && m->state != DRVMOD_RETIRING))
+        return -EBUSY;
+    m->state = DRVMOD_WITHDRAWING;
+    m->withdrawing = true;
+    while (m->registrations) {
+        int ret = m->registrations->withdraw(m->registrations);
+        if (ret) {
+            m->withdrawing = false;
+            return ret;
+        }
+    }
+    m->withdrawing = false;
+    m->state = DRVMOD_RETIRING;
+
+    /* Restore the module pages to the plain RW+NX direct-map state before
+     * returning them to the allocator, so the next owner never inherits an
+     * executable (or read-only) mapping. */
+    if (m->alloc_pfn != PFN_NONE) {
+        int ret = arch_kwx_module_unprotect(pfn_to_phys(m->alloc_pfn), m->total_size);
+        if (ret)
+            return ret;
+    }
+    drv_module_t **link = &drv_modules;
+    while (*link != m)
+        link = &(*link)->next;
+    *link = m->next;
+    drvmod_free_image(m->base, m->alloc_pfn, m->alloc_order);
+    kinfo("[DRVMOD] unloaded '%s'\n", m->name);
+    kfree(m);
+    return 0;
+}
+
+int drvmod_load(int fd, const char *name)
+{
+    driver_lifecycle_begin();
+    drv_module_t *m;
+    int ret = drvmod_load_locked(fd, name, &m);
+    driver_lifecycle_end();
+    return ret;
+}
+
+int drvmod_load_and_init(int fd, const char *name)
+{
+    driver_lifecycle_begin();
+    drv_module_t *m;
+    int ret = drvmod_load_locked(fd, name, &m);
+    if (ret >= 0) {
+        ret = drvmod_start_locked(m);
+        if (ret && m->unloadable)
+            (void)drvmod_unload_locked(m);
+    }
+    driver_lifecycle_end();
+    return ret;
 }
 
 int drvmod_unload(int id)
 {
-    if (id < 0 || id >= DRV_MOD_MAX_MODULES || !drv_modules[id].used)
-        return -ENOENT;
-    drv_module_t *m = &drv_modules[id];
-    if (m->pinned)
-        return -EBUSY;
-    kdebug("[DRVMOD] unload '%s'\n", m->name);
-    /* Restore the module pages to the plain RW+NX direct-map state before
-     * returning them to the allocator, so the next owner never inherits an
-     * executable (or read-only) mapping. */
-    if (m->alloc_pfn == PFN_NONE) {
-        arch_drvmod_free_reserved(m->base, m->alloc_order);
-    } else {
-        arch_kwx_module_unprotect(pfn_to_phys(m->alloc_pfn), m->total_size);
-        drvmod_free_pages(m->alloc_pfn, m->alloc_order);
+    int ret = -ENOENT;
+    driver_lifecycle_begin();
+    for (drv_module_t *m = drv_modules; m; m = m->next) {
+        if (m->id != id)
+            continue;
+        ret = drvmod_unload_locked(m);
+        break;
     }
-    memset(m, 0, sizeof(*m));
-    return 0;
+    driver_lifecycle_end();
+    return ret;
 }
 
 int drvmod_unload_by_name(const char *name)
 {
     if (!name)
         return -EINVAL;
-    for (int i = 0; i < DRV_MOD_MAX_MODULES; i++) {
-        drv_module_t *m = &drv_modules[i];
-        if (!m->used)
+    int ret = -ENOENT;
+    driver_lifecycle_begin();
+    for (drv_module_t *m = drv_modules; m; m = m->next) {
+        if (strcmp(m->name, name) != 0 && strcmp(m->package, name) != 0)
             continue;
-        if (strcmp(m->name, name) == 0)
-            return drvmod_unload(i);
+        ret = drvmod_unload_locked(m);
+        break;
     }
-    return -ENOENT;
+    driver_lifecycle_end();
+    return ret;
 }
 
 /* Format loaded modules for /proc/modules (Linux format). */
@@ -850,22 +1042,34 @@ int drvmod_list(char *buf, size_t sz)
 {
     if (!buf)
         return -EINVAL;
+    if (!sz)
+        return 0;
+    buf[0] = '\0';
     size_t off = 0;
-    for (int i = 0; i < DRV_MOD_MAX_MODULES; i++) {
-        drv_module_t *m = &drv_modules[i];
-        if (!m->used)
-            continue;
-        int n = snprintf(buf + off, sz > off ? sz - off : 0,
-                         "%s %u 0 %d 0 Live 0x%lx\n",
+    driver_lifecycle_begin();
+    for (const drv_module_t *m = drv_modules; m; m = m->next) {
+        const char *state = "Loading";
+        if (m->state == DRVMOD_ACTIVE)
+            state = "Live";
+        else if (m->state == DRVMOD_FAILED)
+            state = "Failed";
+        else if (m->state == DRVMOD_WITHDRAWING || m->state == DRVMOD_RETIRING)
+            state = "Unloading";
+        int n = snprintf(buf + off, sz - off,
+                         "%s %u 0 %d 0 %s 0x%lx\n",
                          m->name, (unsigned)m->total_size,
-                         m->pinned ? 0 : -1,
+                         m->state == DRVMOD_ACTIVE && !m->unloadable ? 0 : -1,
+                         state,
                          (unsigned long)m->base);
         if (n < 0)
             break;
-        off += (size_t)n;
-        if (off >= sz)
+        if ((size_t)n >= sz - off) {
+            off = sz - 1;
             break;
+        }
+        off += (size_t)n;
     }
+    driver_lifecycle_end();
     return (int)off;
 }
 
@@ -876,30 +1080,11 @@ int drvmod_drivers(char *buf, size_t sz)
     return driver_core_list_drivers(buf, sz);
 }
 
-/* Run DriverEntry for every loaded module.  Each module registers its
- * unified driver_t with the driver core; binding happens through the core's
- * normal match/probe path.  Modules that registered a driver are pinned.
- * Pinned modules are skipped on later scans (e.g. the runtime DriverStore
- * scan must not re-run an early module's DriverEntry). */
 void drvmod_init_all(void)
 {
-    for (int i = 0; i < DRV_MOD_MAX_MODULES; i++) {
-        drv_module_t *m = &drv_modules[i];
-        if (!m->used)
-            continue;
-        if (m->pinned)
-            continue;
-        if (m->entry) {
-            uintptr_t (*DriverEntry)(void) = (uintptr_t (*)(void))m->entry;
-            arch_flush_icache_range((void *)m->base, m->total_size);
-            arch_mb();
-            uintptr_t r = DriverEntry();
-            if (r == 0) {
-                m->pinned = 1;
-                kdebug("[DRVMOD] '%s' DriverEntry ok\n", m->name);
-            } else {
-                printf("[DRVMOD] '%s' DriverEntry failed\n", m->name);
-            }
-        }
-    }
+    driver_lifecycle_begin();
+    for (drv_module_t *m = drv_modules; m; m = m->next)
+        if (m->state == DRVMOD_LOADED)
+            (void)drvmod_start_locked(m);
+    driver_lifecycle_end();
 }

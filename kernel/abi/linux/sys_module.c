@@ -80,12 +80,9 @@ int64_t sys_init_module(const void *umod, unsigned long len, const char *uargs)
     if (gfd < 0)
         return gfd;
 
-    int mid = drvmod_load(gfd, "init_module");
+    int ret = drvmod_load_and_init(gfd, "init_module");
     vfs_close(gfd);
-    if (mid < 0)
-        return mid;
-    drvmod_init_all();
-    return 0;
+    return ret;
 }
 
 int64_t sys_finit_module(int fd, const char *uargs, int flags)
@@ -113,15 +110,9 @@ int64_t sys_finit_module(int fd, const char *uargs, int flags)
     char name[MODULE_NAME_MAX];
     strncpy(name, vf->path[0] ? vf->path : "finit_module", sizeof(name) - 1);
     name[sizeof(name) - 1] = '\0';
+    int ret = drvmod_load_and_init((int)gfd, name);
     vfs_put_file_ref((int)gfd, vf);
-
-    if (vfs_lseek((int)gfd, 0, SEEK_SET) < 0)
-        return -EIO;
-    int mid = drvmod_load((int)gfd, name);
-    if (mid < 0)
-        return mid;
-    drvmod_init_all();
-    return 0;
+    return ret;
 }
 
 int64_t sys_delete_module(const char *name_user, unsigned int flags)

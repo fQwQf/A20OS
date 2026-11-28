@@ -63,19 +63,24 @@
 /* ------------------------------------------------------------------ */
 
 #define DRIVER_MGR_SHT_PROGBITS 1
+#define DRIVER_MGR_SHT_STRTAB   3
 
 int driver_descriptor_read(int fd, a20_driver_descriptor_t *out)
 {
     if (!out || fd < 0)
         return -EINVAL;
+    long file_size = vfs_lseek(fd, 0, SEEK_END);
+    if (file_size < 0)
+        return -EIO;
     if (vfs_lseek(fd, 0, SEEK_SET) < 0)
         return -EIO;
+    uint64_t length = (uint64_t)file_size;
 
     Elf64_Ehdr eh;
     int r = vfs_read(fd, (char *)&eh, sizeof(eh));
     if (r < (int)sizeof(eh))
         return -ENOEXEC;
-    if (*(uint32_t *)eh.e_ident != ELF_MAGIC)
+    if (memcmp(eh.e_ident, "\177ELF", 4) != 0)
         return -ENOEXEC;
     if (eh.e_ident[4] != ELFCLASS64)
         return -ENOEXEC;
@@ -85,26 +90,34 @@ int driver_descriptor_read(int fd, a20_driver_descriptor_t *out)
 
     Elf64_Shdr shdrs[128];
     size_t shdr_bytes = (size_t)eh.e_shnum * sizeof(Elf64_Shdr);
+    if (eh.e_shoff > length || shdr_bytes > length - eh.e_shoff)
+        return -ENOEXEC;
     if (vfs_pread(fd, (char *)shdrs, shdr_bytes, eh.e_shoff) !=
         (int)shdr_bytes)
         return -ENOEXEC;
 
     Elf64_Shdr *shstr = &shdrs[eh.e_shstrndx];
-    if (!shstr->sh_size || shstr->sh_size > 4096)
-        return -ENOEXEC;
-    char names[4096];
-    if (vfs_pread(fd, names, shstr->sh_size, shstr->sh_offset) !=
-        (int)shstr->sh_size)
+    if (shstr->sh_type != DRIVER_MGR_SHT_STRTAB || !shstr->sh_size ||
+        shstr->sh_offset > length || shstr->sh_size > length - shstr->sh_offset)
         return -ENOEXEC;
 
+    /* LLVM can share the symbol and section-name string tables. Read only
+     * enough bytes to compare the descriptor name, including its terminator. */
+    const char descriptor_name[] = ".a20drv";
     for (int i = 0; i < eh.e_shnum; i++) {
         Elf64_Shdr *sh = &shdrs[i];
-        if (sh->sh_name >= shstr->sh_size)
+        if (sh->sh_name >= shstr->sh_size ||
+            sizeof(descriptor_name) > shstr->sh_size - sh->sh_name)
             continue;
-        if (strcmp(names + sh->sh_name, ".a20drv") != 0)
+        char name[sizeof(descriptor_name)];
+        if (vfs_pread(fd, name, sizeof(name), shstr->sh_offset + sh->sh_name) !=
+            (int)sizeof(name))
+            return -ENOEXEC;
+        if (memcmp(name, descriptor_name, sizeof(name)) != 0)
             continue;
         if (sh->sh_type != DRIVER_MGR_SHT_PROGBITS ||
-            sh->sh_size != sizeof(*out))
+            sh->sh_size != sizeof(*out) || sh->sh_offset > length ||
+            sh->sh_size > length - sh->sh_offset)
             return -ENOEXEC;
         if (vfs_pread(fd, (char *)out, sizeof(*out), sh->sh_offset) !=
             (int)sizeof(*out))

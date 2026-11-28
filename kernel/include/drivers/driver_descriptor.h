@@ -90,6 +90,7 @@ enum a20_driver_bus {
                                          * (svcmgr); the kernel driver
                                          * manager records it but does not
                                          * auto-activate it */
+#define A20_DRIVER_FLAG_UNLOADABLE 0x2U /* SDK module using managed callbacks */
 
 #define A20_DRIVER_MAX_MATCH 4
 
