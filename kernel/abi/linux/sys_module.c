@@ -84,6 +84,7 @@ int64_t sys_init_module(const void *umod, unsigned long len, const char *uargs)
     vfs_close(gfd);
     if (mid < 0)
         return mid;
+    drvmod_init_all();
     return 0;
 }
 
@@ -119,6 +120,7 @@ int64_t sys_finit_module(int fd, const char *uargs, int flags)
     int mid = drvmod_load((int)gfd, name);
     if (mid < 0)
         return mid;
+    drvmod_init_all();
     return 0;
 }
 

@@ -11,10 +11,12 @@
 
 #include <dirent.h>
 #include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define DRIVER_STORE "/bin/lib/drivers/"
@@ -24,6 +26,7 @@
 #define A20_DRIVER_DESCRIPTOR_VERSION 2U
 /* Keep in sync with kernel/include/drivers/driver_descriptor.h. */
 #define A20_DRIVER_ABI               13U
+#define A20_DRIVER_ABI_SDK_V1        0x00010001U
 #define A20_DRIVER_MAX_MATCH 4
 
 /* Byte layout mirrors kernel/include/drivers/driver_descriptor.h
@@ -144,7 +147,8 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
         close(fd);
         if (out->magic != A20_DRIVER_DESCRIPTOR_MAGIC ||
             out->version != A20_DRIVER_DESCRIPTOR_VERSION ||
-            out->abi != A20_DRIVER_ABI ||
+            (out->abi != A20_DRIVER_ABI &&
+             out->abi != A20_DRIVER_ABI_SDK_V1) ||
             out->match_count > A20_DRIVER_MAX_MATCH || !out->name[0])
             return -1;
         return 0;
@@ -188,7 +192,45 @@ static int store_path(char *out, size_t cap, const char *name)
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 
-static int install_package(const char *module, const char *name)
+static int activate_path(const char *path, const a20_driver_desc_t *desc)
+{
+    if (desc->placement != 1) {
+        fprintf(stderr, "drvctl: %s is a user-service package; start via "
+                "service manager\n", path);
+        return 5;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "drvctl: open %s failed: %s\n", path,
+                strerror(errno));
+        return 5;
+    }
+    long rc = syscall(SYS_finit_module, fd, "", 0);
+    int saved_errno = errno;
+    close(fd);
+    if (rc < 0) {
+        fprintf(stderr, "drvctl: activate %s failed: %s\n", path,
+                strerror(saved_errno));
+        return 6;
+    }
+    printf("DRVCTL: activated %s\n", path);
+    return 0;
+}
+
+static int activate_package(const char *name)
+{
+    char dst[128];
+    a20_driver_desc_t desc;
+    if (!valid_name(name) || store_path(dst, sizeof(dst), name) < 0)
+        return 1;
+    if (read_descriptor(dst, &desc) < 0) {
+        fprintf(stderr, "drvctl: %s has no valid .a20drv descriptor\n", dst);
+        return 2;
+    }
+    return activate_path(dst, &desc);
+}
+
+static int install_package(const char *module, const char *name, int activate)
 {
     char dst[128];
     a20_driver_desc_t desc;
@@ -203,8 +245,11 @@ static int install_package(const char *module, const char *name)
         return 3;
     if (copy_file(module, dst) < 0)
         return 4;
-    printf("DRVCTL: staged %s (placement=%s type=%s)\n", dst,
-           placement_str(desc.placement), type_str(desc.type));
+    printf("DRVCTL: staged %s (placement=%s type=%s abi=%s)\n", dst,
+           placement_str(desc.placement), type_str(desc.type),
+           desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree");
+    if (activate)
+        return activate_path(dst, &desc);
     printf("DRVCTL: activation pending next driver-manager pass\n");
     return 0;
 }
@@ -232,9 +277,11 @@ static int list_packages(void)
         snprintf(path, sizeof(path), "%s%s", DRIVER_STORE, entry->d_name);
         a20_driver_desc_t desc;
         if (read_descriptor(path, &desc) == 0)
-            printf("%-40s placement=%s type=%s match=%u\n",
+            printf("%-40s placement=%s type=%s abi=%s match=%u\n",
                    entry->d_name, placement_str(desc.placement),
-                   type_str(desc.type), desc.match_count);
+                   type_str(desc.type),
+                   desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree",
+                   desc.match_count);
         else
             printf("%-40s <invalid descriptor>\n", entry->d_name);
     }
@@ -248,10 +295,16 @@ int main(int argc, char **argv)
         return list_packages();
     if (argc == 3 && strcmp(argv[1], "remove") == 0)
         return remove_package(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "activate") == 0)
+        return activate_package(argv[2]);
     if (argc == 4 && strcmp(argv[1], "install") == 0)
-        return install_package(argv[2], argv[3]);
+        return install_package(argv[2], argv[3], 0);
+    if (argc == 5 && strcmp(argv[1], "install") == 0 &&
+        strcmp(argv[4], "--activate") == 0)
+        return install_package(argv[2], argv[3], 1);
 
-    fprintf(stderr, "usage: drvctl install MODULE NAME\n");
+    fprintf(stderr, "usage: drvctl install MODULE NAME [--activate]\n");
+    fprintf(stderr, "       drvctl activate NAME\n");
     fprintf(stderr, "       drvctl remove NAME\n");
     fprintf(stderr, "       drvctl list\n");
     return 2;

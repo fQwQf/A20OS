@@ -46,6 +46,8 @@
  * tables are shorter; all module/service descriptors must be rebuilt. */
 /* 13: usb_urb_t appends synchronous bulk actual_length. Old URBs are shorter. */
 #define A20_DRIVER_ABI 13U
+/* Stable binary Driver SDK v1 ABI; independent of internal driver_t layouts. */
+#define A20_DRIVER_ABI_SDK_V1 0x00010001U
 
 enum a20_driver_placement {
     A20_DRIVER_PLACEMENT_KERNEL_MODULE = 1,
@@ -110,12 +112,18 @@ typedef struct a20_driver_descriptor {
     uint32_t match_count;
 } a20_driver_descriptor_t;
 
+static inline int a20_driver_abi_supported(uint32_t abi)
+{
+    return abi == A20_DRIVER_ABI || abi == A20_DRIVER_ABI_SDK_V1;
+}
+
 /* Placement- and type-independent checks; callers layer their own on top. */
 static inline int a20_driver_descriptor_sane(const a20_driver_descriptor_t *d)
 {
     return d->magic == A20_DRIVER_DESCRIPTOR_MAGIC &&
            d->version == A20_DRIVER_DESCRIPTOR_VERSION &&
-           d->abi == A20_DRIVER_ABI && d->match_count <= A20_DRIVER_MAX_MATCH &&
+           a20_driver_abi_supported(d->abi) &&
+           d->match_count <= A20_DRIVER_MAX_MATCH &&
            d->name[0] != '\0';
 }
 

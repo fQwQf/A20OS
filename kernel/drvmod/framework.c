@@ -31,6 +31,7 @@
 #include "drivers/core/workqueue.h"
 #include "drivers/core/firmware.h"
 #include "drvmod/drvmod.h"
+#include "driver-sdk/a20_drv_sdk.h"
 
 #include "drivers/gpio/firmware_input.h"
 #include "drivers/i2c/i2c.h"
@@ -337,6 +338,450 @@ void drv_driver_probe_all(void)
     driver_probe_all();
 }
 
+/* ---- Stable Binary Driver SDK v1 bridge ---- */
+
+#define SDK_V1_MAX_BINDINGS 32
+
+typedef struct sdk_v1_binding {
+    driver_t drv;
+    int used;
+    const a20_sdk_driver_v1_t *spec;
+    device_id_t *id_table;
+    firmware_device_id_t *firmware_ids;
+    char_dev_ops_t char_ops;
+    net_dev_ops_t net_ops;
+    block_dev_ops_t block_ops;
+    input_dev_ops_t input_ops;
+} sdk_v1_binding_t;
+
+static sdk_v1_binding_t sdk_v1_bindings[SDK_V1_MAX_BINDINGS];
+
+static sdk_v1_binding_t *sdk_v1_from_dev(device_t *dev)
+{
+    if (!dev || !dev->drv)
+        return NULL;
+    return (sdk_v1_binding_t *)dev->drv;
+}
+
+static int sdk_v1_probe(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->probe)
+        return 0;
+    return b->spec->probe((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_remove(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->remove)
+        return 0;
+    return b->spec->remove((a20_sdk_dev_t)dev);
+}
+
+static void sdk_v1_quiesce(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (b && b->spec && b->spec->quiesce)
+        b->spec->quiesce((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_char_read(device_t *dev, void *buf, size_t count)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->char_ops || !b->spec->char_ops->read)
+        return -ENOSYS;
+    return b->spec->char_ops->read((a20_sdk_dev_t)dev, buf, count);
+}
+
+static int sdk_v1_char_write(device_t *dev, const void *buf, size_t count)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->char_ops || !b->spec->char_ops->write)
+        return -ENOSYS;
+    return b->spec->char_ops->write((a20_sdk_dev_t)dev, buf, count);
+}
+
+static int sdk_v1_char_ioctl(device_t *dev, unsigned long req, void *arg)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->char_ops || !b->spec->char_ops->ioctl)
+        return -ENOTTY;
+    return b->spec->char_ops->ioctl((a20_sdk_dev_t)dev, req, arg);
+}
+
+static int sdk_v1_char_poll(device_t *dev, short events)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->char_ops || !b->spec->char_ops->poll)
+        return 0;
+    return b->spec->char_ops->poll((a20_sdk_dev_t)dev, events);
+}
+
+static int sdk_v1_net_open(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->open)
+        return 0;
+    return b->spec->net_ops->open((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_net_stop(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->stop)
+        return 0;
+    return b->spec->net_ops->stop((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_net_send(device_t *dev, const void *pkt, size_t len)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->send)
+        return -ENOSYS;
+    return b->spec->net_ops->send((a20_sdk_dev_t)dev, pkt, len);
+}
+
+static int sdk_v1_net_recv(device_t *dev, void *buf, size_t maxlen)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->recv)
+        return -EAGAIN;
+    return b->spec->net_ops->recv((a20_sdk_dev_t)dev, buf, maxlen);
+}
+
+static const uint8_t *sdk_v1_net_mac(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->mac)
+        return NULL;
+    return b->spec->net_ops->mac((a20_sdk_dev_t)dev);
+}
+
+static void sdk_v1_net_poll(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (b && b->spec && b->spec->net_ops && b->spec->net_ops->poll)
+        b->spec->net_ops->poll((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_net_ioctl(device_t *dev, unsigned long req, void *arg)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->ioctl)
+        return -ENOTTY;
+    return b->spec->net_ops->ioctl((a20_sdk_dev_t)dev, req, arg);
+}
+
+static int sdk_v1_net_link_up(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->net_ops || !b->spec->net_ops->link_up)
+        return 1;
+    return b->spec->net_ops->link_up((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_block_read(device_t *dev, uint64_t lba, void *buf, size_t sectors)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->block_ops || !b->spec->block_ops->read)
+        return -ENOSYS;
+    return b->spec->block_ops->read((a20_sdk_dev_t)dev, lba, buf, sectors);
+}
+
+static int sdk_v1_block_write(device_t *dev, uint64_t lba, const void *buf, size_t sectors)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->block_ops || !b->spec->block_ops->write)
+        return -ENOSYS;
+    return b->spec->block_ops->write((a20_sdk_dev_t)dev, lba, buf, sectors);
+}
+
+static int sdk_v1_block_flush(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->block_ops || !b->spec->block_ops->flush)
+        return 0;
+    return b->spec->block_ops->flush((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_block_ioctl(device_t *dev, unsigned long req, void *arg)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->block_ops || !b->spec->block_ops->ioctl)
+        return -ENOTTY;
+    return b->spec->block_ops->ioctl((a20_sdk_dev_t)dev, req, arg);
+}
+
+static uint64_t sdk_v1_block_capacity(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->block_ops || !b->spec->block_ops->capacity)
+        return 0;
+    return b->spec->block_ops->capacity((a20_sdk_dev_t)dev);
+}
+
+static uint32_t sdk_v1_block_sector_size(device_t *dev)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->block_ops || !b->spec->block_ops->sector_size)
+        return 512;
+    return b->spec->block_ops->sector_size((a20_sdk_dev_t)dev);
+}
+
+static int sdk_v1_input_read(device_t *dev, void *buf, size_t count)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->input_ops || !b->spec->input_ops->read)
+        return -ENOSYS;
+    return b->spec->input_ops->read((a20_sdk_dev_t)dev, buf, count);
+}
+
+static int sdk_v1_input_ioctl(device_t *dev, unsigned long req, void *arg)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->input_ops || !b->spec->input_ops->ioctl)
+        return -ENOTTY;
+    return b->spec->input_ops->ioctl((a20_sdk_dev_t)dev, req, arg);
+}
+
+static int sdk_v1_input_poll(device_t *dev, short events)
+{
+    sdk_v1_binding_t *b = sdk_v1_from_dev(dev);
+    if (!b || !b->spec || !b->spec->input_ops || !b->spec->input_ops->poll)
+        return 0;
+    return b->spec->input_ops->poll((a20_sdk_dev_t)dev, events);
+}
+
+int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
+{
+    if (!spec || spec->struct_size < offsetof(a20_sdk_driver_v1_t, block_ops) ||
+        spec->sdk_abi != A20_DRIVER_ABI_SDK_V1 || !spec->name ||
+        !spec->name[0])
+        return -EINVAL;
+
+    bus_type_t *bus = NULL;
+    if (spec->bus == A20_SDK_BUS_PLATFORM)
+        bus = &platform_bus;
+    else if (spec->bus == A20_SDK_BUS_PCI)
+        bus = &pci_bus;
+    else if (spec->bus != A20_SDK_BUS_NONE)
+        return -EINVAL;
+
+    uint32_t class_type = DEV_CLASS_NONE;
+    if (spec->class_type == A20_SDK_CLASS_CHAR)
+        class_type = DEV_CLASS_CHAR;
+    else if (spec->class_type == A20_SDK_CLASS_BLOCK)
+        class_type = DEV_CLASS_BLOCK;
+    else if (spec->class_type == A20_SDK_CLASS_NET)
+        class_type = DEV_CLASS_NET;
+    else if (spec->class_type == A20_SDK_CLASS_INPUT)
+        class_type = DEV_CLASS_INPUT;
+    else if (spec->class_type != A20_SDK_CLASS_NONE)
+        return -EINVAL;
+
+    sdk_v1_binding_t *b = NULL;
+    uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
+    for (int i = 0; i < SDK_V1_MAX_BINDINGS; i++) {
+        if (!sdk_v1_bindings[i].used) {
+            b = &sdk_v1_bindings[i];
+            memset(b, 0, sizeof(*b));
+            b->used = 1;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    if (!b)
+        return -ENOMEM;
+
+    b->spec = spec;
+    b->drv.name = spec->name;
+    b->drv.bus = bus;
+    b->drv.class_type = class_type;
+    b->drv.irq_optional = spec->irq_optional ? 1 : 0;
+    b->drv.probe = sdk_v1_probe;
+    b->drv.remove = sdk_v1_remove;
+    b->drv.quiesce = spec->quiesce ? sdk_v1_quiesce : NULL;
+
+    if (spec->id_table) {
+        size_t n = 0;
+        while (spec->id_table[n].vendor != 0 || spec->id_table[n].device != 0)
+            n++;
+        b->id_table = kmalloc((n + 1) * sizeof(device_id_t));
+        if (!b->id_table)
+            goto fail;
+        memset(b->id_table, 0, (n + 1) * sizeof(device_id_t));
+        for (size_t i = 0; i < n; i++) {
+            b->id_table[i].vendor = spec->id_table[i].vendor;
+            b->id_table[i].device = spec->id_table[i].device;
+            b->id_table[i].subvendor = spec->id_table[i].subvendor;
+            b->id_table[i].subdevice = spec->id_table[i].subdevice;
+        }
+        b->drv.id_table = b->id_table;
+    }
+
+    if (spec->firmware_ids) {
+        size_t n = 0;
+        while (spec->firmware_ids[n])
+            n++;
+        b->firmware_ids = kmalloc((n + 1) * sizeof(firmware_device_id_t));
+        if (!b->firmware_ids)
+            goto fail;
+        memset(b->firmware_ids, 0, (n + 1) * sizeof(firmware_device_id_t));
+        for (size_t i = 0; i < n; i++)
+            b->firmware_ids[i].id = spec->firmware_ids[i];
+        b->drv.firmware_ids = b->firmware_ids;
+    }
+
+    if (class_type == DEV_CLASS_CHAR && spec->char_ops) {
+        if (spec->char_ops->struct_size < sizeof(*spec->char_ops))
+            goto fail_einval;
+        b->char_ops.read = sdk_v1_char_read;
+        b->char_ops.write = sdk_v1_char_write;
+        b->char_ops.ioctl = sdk_v1_char_ioctl;
+        b->char_ops.poll = sdk_v1_char_poll;
+        b->drv.class_ops = &b->char_ops;
+    } else if (class_type == DEV_CLASS_NET && spec->net_ops) {
+        if (spec->net_ops->struct_size < sizeof(*spec->net_ops))
+            goto fail_einval;
+        b->net_ops.open = sdk_v1_net_open;
+        b->net_ops.stop = sdk_v1_net_stop;
+        b->net_ops.send = sdk_v1_net_send;
+        b->net_ops.recv = sdk_v1_net_recv;
+        b->net_ops.mac = sdk_v1_net_mac;
+        b->net_ops.poll = sdk_v1_net_poll;
+        b->net_ops.ioctl = sdk_v1_net_ioctl;
+        b->net_ops.link_up = sdk_v1_net_link_up;
+        b->drv.class_ops = &b->net_ops;
+    } else if (class_type == DEV_CLASS_BLOCK &&
+               spec->struct_size >= sizeof(*spec) && spec->block_ops) {
+        if (spec->block_ops->struct_size < sizeof(*spec->block_ops))
+            goto fail_einval;
+        b->block_ops.read = sdk_v1_block_read;
+        b->block_ops.write = sdk_v1_block_write;
+        b->block_ops.flush = sdk_v1_block_flush;
+        b->block_ops.ioctl = sdk_v1_block_ioctl;
+        b->block_ops.capacity = sdk_v1_block_capacity;
+        b->block_ops.sector_size = sdk_v1_block_sector_size;
+        b->drv.class_ops = &b->block_ops;
+    } else if (class_type == DEV_CLASS_INPUT &&
+               spec->struct_size >= sizeof(*spec) && spec->input_ops) {
+        if (spec->input_ops->struct_size < sizeof(*spec->input_ops))
+            goto fail_einval;
+        b->input_ops.read = sdk_v1_input_read;
+        b->input_ops.ioctl = sdk_v1_input_ioctl;
+        b->input_ops.poll = sdk_v1_input_poll;
+        b->drv.class_ops = &b->input_ops;
+    }
+
+    int rc = driver_register(&b->drv);
+    if (rc < 0) {
+        if (b->id_table)
+            kfree(b->id_table);
+        if (b->firmware_ids)
+            kfree(b->firmware_ids);
+        flags = spin_lock_irqsave(&drv_framework_lock);
+        b->used = 0;
+        spin_unlock_irqrestore(&drv_framework_lock, flags);
+        return rc;
+    }
+    return 0;
+
+fail_einval:
+    if (b->id_table)
+        kfree(b->id_table);
+    if (b->firmware_ids)
+        kfree(b->firmware_ids);
+    flags = spin_lock_irqsave(&drv_framework_lock);
+    b->used = 0;
+    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    return -EINVAL;
+
+fail:
+    if (b->id_table)
+        kfree(b->id_table);
+    if (b->firmware_ids)
+        kfree(b->firmware_ids);
+    flags = spin_lock_irqsave(&drv_framework_lock);
+    b->used = 0;
+    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    return -ENOMEM;
+}
+
+int drv_sdk_unregister_v1(const a20_sdk_driver_v1_t *spec)
+{
+    if (!spec)
+        return -EINVAL;
+    sdk_v1_binding_t *b = NULL;
+    uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
+    for (int i = 0; i < SDK_V1_MAX_BINDINGS; i++) {
+        if (sdk_v1_bindings[i].used && sdk_v1_bindings[i].spec == spec) {
+            b = &sdk_v1_bindings[i];
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    if (!b)
+        return -ENOENT;
+
+    int rc = driver_unregister(&b->drv);
+    if (rc < 0)
+        return rc;
+    if (b->id_table)
+        kfree(b->id_table);
+    if (b->firmware_ids)
+        kfree(b->firmware_ids);
+    flags = spin_lock_irqsave(&drv_framework_lock);
+    b->used = 0;
+    spin_unlock_irqrestore(&drv_framework_lock, flags);
+    return 0;
+}
+
+int drv_sdk_dev_get_resource(a20_sdk_dev_t dev, uint32_t type, int index,
+                             a20_sdk_resource_t *out)
+{
+    if (!dev || !out)
+        return -EINVAL;
+    enum resource_type rtype = RES_UNUSED;
+    switch (type) {
+    case A20_SDK_RES_IRQ:    rtype = RES_IRQ; break;
+    case A20_SDK_RES_MMIO:   rtype = RES_MMIO; break;
+    case A20_SDK_RES_DMA:    rtype = RES_DMA; break;
+    case A20_SDK_RES_MEM:    rtype = RES_MEM; break;
+    case A20_SDK_RES_IOPORT: rtype = RES_IOPORT; break;
+    default: return -EINVAL;
+    }
+    resource_t *r = device_get_resource((device_t *)dev, rtype, index);
+    if (!r)
+        return -ENOENT;
+    out->type = type;
+    out->flags = r->flags;
+    out->start = r->start;
+    out->end = r->end;
+    return 0;
+}
+
+int drv_sdk_dev_set_devfs_name(a20_sdk_dev_t dev, const char *name)
+{
+    return device_set_devfs_name((device_t *)dev, name);
+}
+
+void *drv_sdk_dev_get_priv(a20_sdk_dev_t dev)
+{
+    return dev ? ((device_t *)dev)->drv_priv : NULL;
+}
+
+void drv_sdk_dev_set_priv(a20_sdk_dev_t dev, void *priv)
+{
+    if (dev)
+        ((device_t *)dev)->drv_priv = priv;
+}
+
+const char *drv_sdk_dev_name(a20_sdk_dev_t dev)
+{
+    return dev ? ((device_t *)dev)->name : NULL;
+}
+
 /* ---- export table (the loader's symbol whitelist) ---- */
 
 /* Ports without module-specific symbols need no additional exports. */
@@ -491,6 +936,14 @@ const struct drv_export drv_export_table[] = {
      * takes a raw pointer instead of being exported directly. */
     { "drv_device_set_devfs_name", drv_device_set_devfs_name },
     { "drv_driver_probe_all", drv_driver_probe_all },
+    /* Stable binary Driver SDK v1 */
+    { "drv_sdk_register_v1", drv_sdk_register_v1 },
+    { "drv_sdk_unregister_v1", drv_sdk_unregister_v1 },
+    { "drv_sdk_dev_get_resource", drv_sdk_dev_get_resource },
+    { "drv_sdk_dev_set_devfs_name", drv_sdk_dev_set_devfs_name },
+    { "drv_sdk_dev_get_priv", drv_sdk_dev_get_priv },
+    { "drv_sdk_dev_set_priv", drv_sdk_dev_set_priv },
+    { "drv_sdk_dev_name", drv_sdk_dev_name },
     { "device_get_resource",  (void *)device_get_resource },
     { "device_find_get_by_class",  (void *)device_find_get_by_class },
     /* platform bus IRQ resource channel.  A module-bound platform device
