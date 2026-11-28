@@ -200,7 +200,6 @@ pages:
   platforms/2k1000: 龙芯 LS2K1000
   platforms/2k0300: 龙芯 2K0300
   platforms/x86_64-laptop: x86_64 UEFI 笔记本
-  platforms/x86_64-laptop-handoff: x86_64 笔记本实机交接与排查
   platforms/x86_64-pc: x86_64 PC 通用机
   platforms/j1900: Intel J1900 工控机
   platforms/virtualbox: VirtualBox

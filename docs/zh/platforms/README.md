@@ -55,8 +55,7 @@
 | 平台文档 | 设备形态 | 特性与用途 |
 |---|---|---|
 | [x86_64-pc.md](x86_64-pc.md) | 通用 PC / 服务器 | UEFI GPT 引导、多核 SMP、AHCI/NVMe 与标准串口 |
-| [x86_64-laptop.md](x86_64-laptop.md) | 无 COM1 的 UEFI 笔记本 / 迷你主机 | 默认启动 XFCE Wayland 桌面（GOP/simplefb 软件渲染）、USB 承载 distro；内部键盘真机是 USB HID ITE 8910，尚未通过 |
-| [x86_64-laptop-handoff.md](x86_64-laptop-handoff.md) | 真机交接与证据 | A20LOG 已验证；xHCI Address Device -17 阻塞键盘/USB/GUI 的完整记录与下一步 |
+| [x86_64-laptop.md](x86_64-laptop.md) | 无 COM1 的 UEFI 笔记本 / 迷你主机 | 默认启动 XFCE Wayland 桌面，含 Lenovo 83EG 硬件适配、构建部署、实机状态与排障说明 |
 | [huawei-ct5100.md](huawei-ct5100.md) | 华为 CT5100 瘦客户机 | x86_64 物理整机实测、UEFI 双盘与 GUI 桌面验证 |
 | [j1900.md](j1900.md) | Intel Celeron J1900 | 工控主板、多网卡与无显示器串口控制台 |
 
