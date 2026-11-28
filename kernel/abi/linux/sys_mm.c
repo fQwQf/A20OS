@@ -9,7 +9,6 @@
 #include "fs/devfs.h"
 #include "fs/memfd.h"
 #include "fs/page_cache.h"
-#include "drivers/gpu/framebuffer.h"
 
 static uint64_t linux_mm_lock(task_t *t)
 {
@@ -66,11 +65,6 @@ int64_t sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, int64_t
                 return -EACCES;
             }
 
-            if (devfs_is_fb_vfile(vf)) {
-                vfs_put_file_ref(gfd, vf);
-                if (off < 0) return -EINVAL;
-                return fbdev_linux_mmap(addr, len, prot, flags, (uint64_t)off);
-            }
             if (vf->ops && vf->ops->mmap) {
                 if (off < 0) { vfs_put_file_ref(gfd, vf); return -EINVAL; }
                 int64_t ret = vf->ops->mmap(vf, addr, len, prot, flags,

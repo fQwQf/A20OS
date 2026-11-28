@@ -8,6 +8,7 @@
 #include "core/lock.h"
 #include "core/refcount.h"
 #include "core/string.h"
+#include "core/sync.h"
 #include "mm/slab.h"
 #ifdef CONFIG_IOPORT
 #include "cpu.h"
@@ -20,6 +21,8 @@ static void         *irq_priv[PLATFORM_IRQ_MAX_LINES];
 static unsigned long irq_flags[PLATFORM_IRQ_MAX_LINES];
 static unsigned int irq_active[PLATFORM_IRQ_MAX_LINES];
 static spinlock_t irq_table_lock = SPINLOCK_INIT;
+static wait_queue_t irq_drain_waiters = WAIT_QUEUE_INIT;
+static unsigned int irq_drain_waiter_count;
 
 /* IRQ_SHARED_CHAIN_MODEL:
  * - A line whose primary registration and the new request both carry
@@ -214,8 +217,29 @@ int synchronize_irq(uint32_t irq)
 {
     if (irq >= PLATFORM_IRQ_MAX_LINES)
         return -EINVAL;
-    while (__atomic_load_n(&irq_active[irq], __ATOMIC_ACQUIRE) != 0)
-        __asm__ volatile("" ::: "memory");
+    while (__atomic_load_n(&irq_active[irq], __ATOMIC_ACQUIRE)) {
+        proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
+        if (!token.task) {
+            /* Early boot can retire an IRQ before a task can park. */
+            arch_cpu_relax();
+            continue;
+        }
+        wait_queue_entry_t entry = {0};
+        uint64_t flags = spin_lock_irqsave(&irq_drain_waiters.lock);
+        /* Pair these observations with the final dispatch's decrement and
+         * waiter check. Either it finds the waiter or this check sees zero. */
+        __atomic_add_fetch(&irq_drain_waiter_count, 1, __ATOMIC_SEQ_CST);
+        bool linked = __atomic_load_n(&irq_active[irq], __ATOMIC_SEQ_CST) &&
+            wait_queue_link_locked(&irq_drain_waiters, &entry, token, (uintptr_t)irq + 1);
+        spin_unlock_irqrestore(&irq_drain_waiters.lock, flags);
+        if (linked)
+            (void)proc_park_commit(token);
+        else
+            (void)proc_park_cancel(token);
+        wait_queue_unlink(&irq_drain_waiters, &entry);
+        __atomic_sub_fetch(&irq_drain_waiter_count, 1, __ATOMIC_RELAXED);
+        proc_park_finish(token);
+    }
     return 0;
 }
 
@@ -349,7 +373,9 @@ void driver_irq_dispatch(uint32_t irq) {
     if (current_board && current_board->irqchip &&
         current_board->irqchip->eoi)
         current_board->irqchip->eoi(irq);
-    __atomic_sub_fetch(&irq_active[irq], 1, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&irq_active[irq], 1, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&irq_drain_waiter_count, __ATOMIC_SEQ_CST))
+        wait_queue_wake_all(&irq_drain_waiters, (uintptr_t)irq + 1, PROC_WAKE_EVENT);
 }
 
 /* DRIVER_DMA_MASK_MODEL (implementation side): a mask is a run of low-order

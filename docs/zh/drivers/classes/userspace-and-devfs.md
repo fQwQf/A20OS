@@ -1,6 +1,6 @@
 # 用户接口与 devfs
 
-A20OS 的 driver class 是内核内部接口，但 class publication 同时驱动动态 devfs/sysfs 视图。char、block、audio 自动生成通用节点；net、input、display 不自动生成同名动态 devfs 节点，分别由内核消费者或既有聚合 ABI 使用。
+A20OS 的 driver class 同时驱动动态 DevFS 和 SysFS 视图。char、block、audio 自动生成通用节点，input 按实例发布 `/dev/input/eventN`。Display 的默认前端继续从已发布的设备中选择。
 
 ## 当前数据路径
 
@@ -13,9 +13,11 @@ userspace read/ioctl
   -> drv_priv / hardware
 ```
 
-`kernel/fs/devfs/devfs.c` 的 `g_nodes[]` 仍定义 `/dev/fb0`、`/dev/event0`、tty、loop 等固定服务节点。除此之外，根目录 lookup/readdir 会查询 class registry，为在线的 char、block、audio 实例动态构造 `/dev/charN`、`/dev/diskN`、`/dev/audioN`。打开文件持有 publication 引用；核心先 offline，已登记的 execution stop 在排空前安全解决请求，随后 quiesce/drain/remove。后续操作返回 ENODEV，旧文件不跟随重绑。
+`kernel/fs/devfs/devfs.c` 的 `g_nodes[]` 定义 `/dev/event0`、tty、loop 等服务节点。根目录 lookup/readdir 查询 class registry，为在线实例动态构造 `/dev/charN`、`/dev/diskN`、`/dev/audioN` 和 `/dev/fbN`。打开文件持有 publication 引用；核心先 offline，已登记的 execution stop 在排空前安全解决请求，随后 quiesce/drain/remove。后续操作返回 ENODEV，旧文件不跟随重绑。
 
-所有 class 还动态出现在 `/sys/class/{char,block,net,input,display,audio}/<name>/dev`；`dev` 内容是该 class device 的 major:minor。既有 `/sys/class/drm` 和 `/sys/block/loopN` 兼容视图独立保留。
+所有 class 还动态出现在 `/sys/class/{char,block,net,input,display,audio}/<name>/dev`；`dev` 内容是该 class device 的 major:minor。`/sys/class/fb/fbN` 提供支持扫描输出的同一显示实例的设备号、模式和步幅。同一 class publication 也可通过 `/dev/char/<major>:<minor>` 或 `/dev/block/<major>:<minor>` 访问。
+
+类注册表随设备发布增长。DevFS 的 `st_rdev`、SysFS 的 `dev` 和 uevent 使用相同的 Linux `dev_t` 编码，次设备号可以超过 255。发布与撤销分别发送 `add` 和 `remove`，冷插拔重放按在线设备枚举。
 
 ## 用户 buffer 边界
 
@@ -26,7 +28,7 @@ read/write 的 VFS/ABI 路径负责用户地址检查和复制，class ops 接�
 当前没有让硬件驱动自选任意节点名的 `devfs_register_device(name, dev, ops)` API。不要从硬件驱动直接修改 `g_nodes` 或持有 vnode。选择顺序应是：
 
 1. char、block、audio 注册 class 后直接获得动态通用节点。
-2. input/display 注册 class 后由固定 `/dev/event0`、`/dev/fb0` 聚合或选择。
+2. input 注册 class 后发布独立的 `/dev/input/eventN`，`/dev/event0` 提供旧程序使用的聚合接口。支持扫描输出的 Display 实例发布独立的 `/dev/fbN`。
 3. 若是内核子系统消费者，例如 network，注册 class 后由 lwIP 消费，不需要 `/dev`。
 4. 无合适 class 的内核服务可发布独立原生协议；确需用户入口时，在 Native broker/通用 ABI adapter 中定义权限、封送和等待，再决定 devfs 或 handle 的表达，不为每个可选功能增加 class。
 5. 单一厂商调试接口应优先放 debug/proc 通道，不要把不稳定寄存器操作发布为长期 ioctl ABI。
@@ -35,7 +37,7 @@ read/write 的 VFS/ABI 路径负责用户地址检查和复制，class ops 接�
 
 ## Display
 
-`/dev/fb0` 每次 ioctl/mmap/刷新捕获默认 GPU 的一次 scoped access，身份与 ops 属于同一绑定；open 不固定一个专属设备。RAM scanout 优先由 owning VMO snapshot/VMA 保留，支持 fork/split；旧 get_fb 物理分支仍借用 backing，没有通用撤销协议。DRM open 则固定 publication，GEM/FB/上下文按 publication 与文件归属管理；退出在安全 stop/退休和 call drain 之后交还实例。详见 [Display](display.md) 与[请求执行](../guide/request-queues.md)。
+`/dev/fbN` 打开时固定对应的 publication，ioctl、mmap 和自动刷新在该绑定上取得调用许可。绑定停止后，已打开文件的 ioctl 和新映射返回 `ENODEV`。RAM scanout 由 VMA 持有 VMO 并支持 fork/split，原有物理映射由受管 mapping owner 持有。DRM 的 GEM、FB 和上下文按 publication 与文件归属管理。详见 [Display](display.md) 与[请求执行](../guide/request-queues.md)。
 
 ## Input
 

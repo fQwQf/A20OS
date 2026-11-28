@@ -204,10 +204,10 @@ typedef int (*irq_handler_t)(int irq, void *priv);
 
 int   request_irq(uint32_t irq, irq_handler_t handler,
                   unsigned long flags, void *priv);
-/* priv is an ownership token and must exactly match request_irq().  free_irq()
- * masks the line and waits for an in-progress handler before returning. */
+/* priv must match request_irq(). Task context, outside locks needed by the
+ * handlers. Detaches the registration and waits for in-progress dispatches. */
 void  free_irq(uint32_t irq, void *priv);
-/* Task context, outside all locks needed by the handler. Wait for complete
+/* Task context, outside all locks needed by the handler. Sleeps for complete
  * dispatches (including controller EOI/rearm) without unregistering. Stop
  * the device's interrupt source first: this is not a barrier against future
  * interrupts and does not cancel deferred work. Never call from this IRQ's

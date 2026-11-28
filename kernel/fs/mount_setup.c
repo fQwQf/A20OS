@@ -5,6 +5,7 @@
 #include "fs/vfs.h"
 #include "fs/mount_setup.h"
 #include "fs/block_cache.h"
+#include "mm/slab.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_class.h"
 
@@ -26,17 +27,16 @@
 
 /* Explicit mounts may use already-probed class devices even in a RAM-root
  * bringup. Automatic root probing below retains its existing profile gate. */
-#define CLASS_BLOCK_HANDLE_BUDGET 256U
-/* Borrowed block_dev handles can outlive unplug in BC/UXFS consumers. Keep a
- * bounded stable descriptor for each class index; retired indices stay offline
- * and are never redirected to a new disk. Device/class references are released
- * at unpublish. Reclaiming descriptors requires owned BC/UXFS handle contracts. */
+/* BC/UXFS borrow block_dev pointers. Allocate a descriptor on first use and
+ * retain its identity for the boot, even after the offline callback drops the
+ * class reference. A retired descriptor never redirects to another disk. */
 typedef struct class_block_dev {
     block_dev_t block;
     class_device_t *binding;
-    int used;
+    int index;
+    struct class_block_dev *next;
 } class_block_dev_t;
-static class_block_dev_t class_blocks[CLASS_BLOCK_HANDLE_BUDGET];
+static class_block_dev_t *class_blocks;
 static spinlock_t class_blocks_lock = SPINLOCK_INIT;
 /* Disk index the distro rootfs was found on, so the log partition prefers the
  * same USB stick over an unrelated old A20OS log on the internal NVMe. */
@@ -84,11 +84,29 @@ CLASS_BLOCK_OPERATION(class_block_flush, (block_dev_t *block),
     ops->flush ? ops->flush(binding->dev) : -EOPNOTSUPP)
 #undef CLASS_BLOCK_OPERATION
 
+static class_block_dev_t *class_block_find(int index)
+{
+    for (class_block_dev_t *handle = class_blocks; handle; handle = handle->next)
+        if (handle->index == index)
+            return handle;
+    return NULL;
+}
+
 block_dev_t *mount_setup_block_device(int index)
 {
-    if (index < 0 || (unsigned)index >= CLASS_BLOCK_HANDLE_BUDGET) return NULL;
+    if (index < 0) return NULL;
     class_device_t *binding = class_device_get_by_index(DEV_CLASS_BLOCK, (unsigned)index);
     if (!binding) return NULL;
+    uint64_t flags = spin_lock_irqsave(&class_blocks_lock);
+    class_block_dev_t *handle = class_block_find(index);
+    if (handle) {
+        block_dev_t *block = handle->binding == binding ? &handle->block : NULL;
+        spin_unlock_irqrestore(&class_blocks_lock, flags);
+        class_device_put(binding);
+        return block;
+    }
+    spin_unlock_irqrestore(&class_blocks_lock, flags);
+
     const void *table;
     if (class_device_ops_begin(binding, DEV_CLASS_BLOCK, &table)) {
         class_device_put(binding); return NULL;
@@ -100,30 +118,48 @@ block_dev_t *mount_setup_block_device(int index)
     int has_batch = ready && ops->write_batch;
     class_device_call_end(binding);
     if (!ready || !capacity || !sector_size) { class_device_put(binding); return NULL; }
-    class_block_dev_t *handle = &class_blocks[index];
-    uint64_t flags = spin_lock_irqsave(&class_blocks_lock);
-    if (handle->used) {
-        int same = handle->binding == binding;
-        spin_unlock_irqrestore(&class_blocks_lock, flags);
+    class_block_dev_t *candidate = kmalloc(sizeof(*candidate));
+    if (!candidate) {
         class_device_put(binding);
-        if (!same) printf("[BLOCK] stable handle index %d retired; descriptor budget exhausted for index\n", index);
-        return same ? &handle->block : NULL;
+        return NULL;
     }
-    handle->used = 1;
-    class_device_get(binding);
-    handle->binding = binding;
-    handle->block = (block_dev_t){.read_sector = class_block_read_sector,
+    candidate->index = index;
+    candidate->binding = binding;
+    candidate->block = (block_dev_t){.read_sector = class_block_read_sector,
         .write_sector = class_block_write_sector, .flush = class_block_flush,
         .write_batch = has_batch ? class_block_write_batch : NULL,
-        .capacity = capacity, .sector_size = sector_size, .priv = handle};
+        .capacity = capacity, .sector_size = sector_size, .priv = candidate};
+
+    flags = spin_lock_irqsave(&class_blocks_lock);
+    handle = class_block_find(index);
+    /* The offline callback acquires class_blocks_lock outside the endpoint's
+     * state lock. Publish only after arming it, while it cannot retire us. */
+    if (!handle && !class_device_set_offline(binding, class_block_offline, candidate)) {
+        class_device_get(binding);
+        candidate->next = class_blocks;
+        class_blocks = candidate;
+        handle = candidate;
+        candidate = NULL;
+    }
+    block_dev_t *block = handle && handle->binding == binding ? &handle->block : NULL;
     spin_unlock_irqrestore(&class_blocks_lock, flags);
-    int rc = class_device_set_offline(binding, class_block_offline, handle);
-    if (rc) class_block_offline(binding, handle);
+    kfree(candidate);
     class_device_put(binding);
-    return rc ? NULL : &handle->block;
+    return block;
 }
 
 #if !defined(BRINGUP) || defined(CONFIG_STORAGE_READ_ONLY) || defined(CONFIG_RAMFS_MEDIA) || defined(CONFIG_RAMFS_DISTRO)
+static int next_block_index(unsigned *cursor, unsigned *index)
+{
+    class_device_t *device = class_device_get_from_index(DEV_CLASS_BLOCK, *cursor);
+    if (!device)
+        return 0;
+    *index = device->index;
+    *cursor = *index + 1;
+    class_device_put(device);
+    return 1;
+}
+
 typedef struct {
     block_dev_t block;
     block_dev_t *parent;
@@ -255,19 +291,48 @@ static void partition_init(partition_block_dev_t *part, block_dev_t *parent,
         .write_sector = partition_write_sector, .flush = partition_flush,
         .capacity = sectors, .sector_size = parent->sector_size, .priv = part};
 }
-static block_dev_t *gpt_partition(block_dev_t *parent, int parent_index,
-                                  int ordinal) {
-    static partition_block_dev_t partitions[16][16];
+
+/* Mounted filesystems borrow their partition view just as they borrow the
+ * whole disk. Keep the published range immutable across subsequent scans. */
+struct partition_view {
+    partition_block_dev_t partition;
+    struct partition_view *next;
+};
+static struct partition_view *partition_views;
+static spinlock_t partition_views_lock = SPINLOCK_INIT;
+
+static block_dev_t *partition_view_get(block_dev_t *parent, uint64_t first,
+                                       uint64_t sectors, int read_only)
+{
+    struct partition_view *candidate = kmalloc(sizeof(*candidate));
+    uint64_t flags = spin_lock_irqsave(&partition_views_lock);
+    for (struct partition_view *view = partition_views; view; view = view->next) {
+        partition_block_dev_t *part = &view->partition;
+        if (part->parent == parent && part->first_lba == first &&
+            part->sectors == sectors && part->read_only == read_only) {
+            spin_unlock_irqrestore(&partition_views_lock, flags);
+            kfree(candidate);
+            return &part->block;
+        }
+    }
+    if (candidate) {
+        partition_init(&candidate->partition, parent, first, sectors, read_only);
+        candidate->next = partition_views;
+        partition_views = candidate;
+    }
+    spin_unlock_irqrestore(&partition_views_lock, flags);
+    return candidate ? &candidate->partition.block : NULL;
+}
+
+static block_dev_t *gpt_partition(block_dev_t *parent, unsigned ordinal,
+                                  int read_only) {
     uint8_t entry[128];
     gpt_table_t table;
-    if (parent_index < 0 || parent_index >= 16 || ordinal < 0 || ordinal >= 16 ||
-        gpt_read_table(parent, &table) ||
-        gpt_read_entry(parent, &table, (unsigned)ordinal, entry) ||
+    if (gpt_read_table(parent, &table) ||
+        gpt_read_entry(parent, &table, ordinal, entry) ||
         !gpt_entry_used(entry) || !gpt_entry_bounds(&table, entry)) return NULL;
-    partition_block_dev_t *part = &partitions[parent_index][ordinal];
     uint64_t first = read_le64(entry + 32), last = read_le64(entry + 40);
-    partition_init(part, parent, first, last - first + 1, 0);
-    return &part->block;
+    return partition_view_get(parent, first, last - first + 1, read_only);
 }
 
 static block_dev_t *first_mbr_linux_partition(block_dev_t *parent,
@@ -385,29 +450,23 @@ static int media_fat32(block_dev_t *disk) {
     return clusters >= 65525 && root >= 2 && root - 2 < clusters &&
            fat_sectors * 128 >= clusters + 2;
 }
-static int mount_media_disk(block_dev_t *disk, int index) {
-    static partition_block_dev_t whole[16];
-    if (!disk || index < 0 || index >= 16 || disk->sector_size != 512) return -ENODEV;
-    partition_block_dev_t *view = &whole[index];
-    *view = (partition_block_dev_t){.parent = disk, .sectors = disk->capacity, .read_only = 1};
-    view->block = (block_dev_t){.read_sector = partition_read_sector,
-        .write_sector = partition_write_sector, .flush = partition_flush,
-        .capacity = disk->capacity, .sector_size = 512, .priv = view};
-    if (media_fat32(&view->block) && !try_mount_read_only(&view->block, "/media", "fat32"))
+static int mount_media_disk(block_dev_t *disk) {
+    if (!disk || disk->sector_size != 512) return -ENODEV;
+    block_dev_t *view = partition_view_get(disk, 0, disk->capacity, 1);
+    if (view && media_fat32(view) && !try_mount_read_only(view, "/media", "fat32"))
         return 0;
-    for (int ordinal = 0; ordinal < 16; ordinal++) {
-        block_dev_t *part = gpt_partition(disk, index, ordinal);
+    for (unsigned ordinal = 0; ordinal < 16; ordinal++) {
+        block_dev_t *part = gpt_partition(disk, ordinal, 1);
         if (!part) continue;
-        ((partition_block_dev_t *)part->priv)->read_only = 1;
         if (media_fat32(part) && !try_mount_read_only(part, "/media", "fat32")) return 0;
     }
     return -ENODEV;
 }
 void mount_ramfs_media(void) {
-    for (int index = 0; index < 16; index++) {
-        block_dev_t *disk = mount_setup_block_device(index);
-        if (!mount_media_disk(disk, index)) {
-            printf("[MEDIA] disk %d FAT32 available read-only at /media; embedded /bin retained\n", index);
+    for (unsigned cursor = 0, index; next_block_index(&cursor, &index);) {
+        block_dev_t *disk = mount_setup_block_device((int)index);
+        if (!mount_media_disk(disk)) {
+            printf("[MEDIA] disk %u FAT32 available read-only at /media; embedded /bin retained\n", index);
             return;
         }
     }
@@ -598,7 +657,7 @@ int mount_persistent_log(void) {
         }
     }
     if (use_log_partition && selected_index < 0) {
-        for (unsigned index = 0; index < CLASS_BLOCK_HANDLE_BUDGET; index++) {
+        for (unsigned cursor = 0, index; next_block_index(&cursor, &index);) {
             block_dev_t *disk = mount_setup_block_device((int)index);
             if (!disk) continue;
             int rc = log_disk_partition(disk, &candidate);
@@ -621,7 +680,7 @@ int mount_persistent_log(void) {
      * is unavailable or explicitly excluded as a log destination. */
     if (mode == KLOG_MODE_ESP ||
         (mode == KLOG_MODE_AUTO && selected_index < 0)) {
-        for (unsigned index = 0; index < CLASS_BLOCK_HANDLE_BUDGET; index++) {
+        for (unsigned cursor = 0, index; next_block_index(&cursor, &index);) {
             if (!block_is_internal((int)index))
                 continue;
             block_dev_t *disk = mount_setup_block_device((int)index);
@@ -765,7 +824,7 @@ int mount_ramfs_distro(void) {
     partition_block_dev_t candidate;
     int selected_index = -1;
     int probe_error = -ENODEV;
-    for (unsigned index = 0; index < CLASS_BLOCK_HANDLE_BUDGET; index++) {
+    for (unsigned cursor = 0, index; next_block_index(&cursor, &index);) {
         block_dev_t *disk = mount_setup_block_device((int)index);
         if (!disk) continue;
         int rc = distro_disk_partition(disk, &candidate);
@@ -807,12 +866,12 @@ int mount_ramfs_distro(void) { return -EOPNOTSUPP; }
 
 void mount_read_only_storage(void) {
     printf("[STORAGE-RO] scanning block devices; writes are disabled\n");
-    for (int i = 0; i < 16; i++) {
-        block_dev_t *disk = mount_setup_block_device(i);
+    for (unsigned cursor = 0, index; next_block_index(&cursor, &index);) {
+        block_dev_t *disk = mount_setup_block_device((int)index);
         if (!disk)
             continue;
-        printf("[STORAGE-RO] disk %d capacity=%lu sectors sector_size=%u\n",
-               i, (unsigned long)disk->capacity, disk->sector_size);
+        printf("[STORAGE-RO] disk %u capacity=%lu sectors sector_size=%u\n",
+               index, (unsigned long)disk->capacity, disk->sector_size);
         uint64_t first = 0, sectors = 0;
         block_dev_t *part = first_mbr_linux_partition(disk, &first, &sectors);
         if (!part)
@@ -876,8 +935,8 @@ void mount_block_devices(void) {
 #endif
     int utilities_ok = 0, system_ok = 0;
 
-    for (int i = 0; i < 16; i++) {
-        block_dev_t *blk = mount_setup_block_device(i);
+    for (unsigned cursor = 0, index; next_block_index(&cursor, &index);) {
+        block_dev_t *blk = mount_setup_block_device((int)index);
         if (!blk)
             continue;
         if (!utilities_ok && try_mount(blk, utilities_path, "fat32") == 0) {
@@ -888,9 +947,9 @@ void mount_block_devices(void) {
             system_ok = 1;
             continue;
         }
-        for (int ordinal = 0; ordinal < 16 && (!utilities_ok || !system_ok);
+        for (unsigned ordinal = 0; ordinal < 16 && (!utilities_ok || !system_ok);
              ordinal++) {
-            block_dev_t *partition = gpt_partition(blk, i, ordinal);
+            block_dev_t *partition = gpt_partition(blk, ordinal, 0);
             if (!partition)
                 continue;
             if (!utilities_ok &&

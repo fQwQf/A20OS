@@ -5,13 +5,12 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/core/protocol.h"
 
-struct class_publication {
-    class_device_t public;
-    volatile int binding_stopped;
-    bool has_stop_contract;
-    size_t protocol_count;
-    struct driver_protocol_descriptor protocols[];
+struct class_registry_entry {
+    class_device_t *device;
+    struct class_registry_entry *next;
+    bool display_refresh;
 };
+
 /* Lifecycle-serialized core helpers, never module exports. */
 static inline uint64_t driver_protocol_class_id(uint32_t type)
 {
@@ -28,4 +27,6 @@ static inline uint64_t driver_protocol_class_id(uint32_t type)
 size_t device_protocols_copy(const struct device *, struct driver_protocol_descriptor *out);
 int driver_publication_create(struct device *, class_device_t **out);
 void driver_publication_discard(struct device *, class_device_t *);
+void driver_publication_drain_calls(class_device_t *);
+struct class_registry_entry *driver_publication_registry_entry(class_device_t *);
 #endif
