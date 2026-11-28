@@ -107,6 +107,16 @@ ifneq ($(filter $(ARCH),riscv64 x86_64 aarch64 loongarch64),)
 DRVMOD_CFLAGS += -DCONFIG_64BIT
 endif
 
+# Isolated SDK CFLAGS for drivers/external/: strips kernel-internal -I paths
+# and exposes ONLY kernel/include/driver-sdk so external drivers cannot include
+# private kernel headers.
+DRVMOD_SDK_CFLAGS := $(filter-out -Ikernel -Ikernel/include -Ikernel/arch/$(ARCH)/include,$(DRVMOD_CFLAGS)) -Ikernel/include/driver-sdk -Wall -Wextra -Werror
+
+EXTERNAL_DRVMOD_MK := $(BUILD_DIR)/external-drivers.mk
+ifeq ($(shell $(PYTHON) tools/drivers/scan_external_drivers.py --arch $(ARCH) --out $(EXTERNAL_DRVMOD_MK) && echo ok),ok)
+include $(EXTERNAL_DRVMOD_MK)
+endif
+
 # Consume the dependency lists those flags generate.  -MP keeps a rule buildable
 # after its header is deleted, and -include (rather than a wildcard prerequisite)
 # is what lets a freshly generated .d file take effect on the next run.
@@ -424,3 +434,8 @@ drvmod-examples:
 	@echo "drvmod-examples: skipped (DRIVER_DEPLOYMENT=embedded)"
 
 endif
+
+.PHONY: driver-sdk
+driver-sdk:
+	$(PYTHON) tools/drivers/export_driver_sdk.py --arch $(ARCH) --out build/driver-sdk-$(ARCH)
+	@echo "Driver SDK exported to build/driver-sdk-$(ARCH)"

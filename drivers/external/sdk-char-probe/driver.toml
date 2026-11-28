@@ -1,0 +1,4 @@
+name = "sdk-char-probe"
+sources = ["sdk_char_probe.c"]
+arches = ["x86_64", "aarch64", "riscv64", "loongarch64"]
+description = "Reference external driver using Stable Driver SDK v1"
