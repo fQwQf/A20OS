@@ -128,12 +128,12 @@ static bool surface_usb_probe_register(uintptr_t va, bool write)
     };
     for (unsigned i = 0; i < ARRAY_SIZE(hosts); i++) {
         uintptr_t off = va - (PAGE_OFFSET + hosts[i].dwc3 + SURFACE_USB_GLOBALS);
-        if (off == SURFACE_USB_PHYCFG(0) ||
-            (hosts[i].phys == 2 && off == SURFACE_USB_PHYCFG(1)))
+        if (off == DWC3_PHYCFG(0) ||
+            (hosts[i].phys == 2 && off == DWC3_PHYCFG(1)))
             return true;
         if (write)
             continue;
-        if (off == SURFACE_USB_GCTL || off == SURFACE_USB_GSNPSID)
+        if (off == DWC3_GCTL || off == DWC3_GSNPSID)
             return true;
         off = va - (PAGE_OFFSET + hosts[i].gcc);
         if (off == SURFACE_USB_GCC_RESET || off == SURFACE_USB_GCC_POWER ||

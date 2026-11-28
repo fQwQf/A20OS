@@ -2,6 +2,7 @@
 #define A20_SURFACE_USB_H
 
 #include "drivers/bus/platform_bus.h"
+#include "drivers/usb/host/dwc3-retained.h"
 
 #define SURFACE_USB_A_BASE   0x0a400000UL
 #define SURFACE_USB_C0_BASE  0x0a600000UL
@@ -16,10 +17,6 @@
 #define SURFACE_USB_MP_CFG_CLK     0x3ccU
 #define SURFACE_USB_SS_CFG_CLK     0x08cU
 #define SURFACE_USB_GLOBALS        0xc100U
-#define SURFACE_USB_GCTL           0x010U
-#define SURFACE_USB_GSNPSID        0x020U
-#define SURFACE_USB_PHYCFG(port)   (0x100U + (port) * 4U)
-
 /* Board description of the DWC3 host window and the DMA route it uses. */
 struct surface_usb_port {
     platform_device_t xhci;

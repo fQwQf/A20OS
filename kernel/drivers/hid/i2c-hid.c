@@ -26,6 +26,7 @@
 #include "drivers/i2c/i2c.h"
 #include "drivers/gpio/firmware_input.h"
 #include "drivers/input/evdev.h"
+#include "drivers/input/mt-slot.h"
 #include "drivers/input/virtio_input.h"
 #include "core/bootargs.h"
 #include "core/errno.h"
@@ -69,12 +70,6 @@ extern void input_mux_wake(void);
 #define BUS_I2C 0x18U
 #define BTN_LEFT 0x110U /* BTN_MOUSE_FIRST, Linux event code */
 #define BTN_TOOL_FINGER 0x145U
-/* Multi-touch axes (Linux event codes); core/input.h only carries the
- * single-pointer ABS_X/Y pair. */
-#define ABS_MT_SLOT        0x2fU
-#define ABS_MT_POSITION_X  0x35U
-#define ABS_MT_POSITION_Y  0x36U
-#define ABS_MT_TRACKING_ID 0x39U
 #define I2C_HID_MAX_CONTACTS 16U
 #define ROMULUS_TOUCH_COMPAT "a20,romulus13-hid-touchscreen"
 #define ROMULUS_TOUCH_CONTACTS 10U
@@ -733,9 +728,10 @@ static int32_t ihid_field_element(i2c_hid_device_t *h, const uint8_t *report,
 }
 
 /* ---- event queue --------------------------------------------------------- */
-static void ihid_emit(i2c_hid_device_t *h, uint16_t type, uint16_t code,
+static void ihid_emit(void *context, uint16_t type, uint16_t code,
                       int32_t value)
 {
+    i2c_hid_device_t *h = context;
     if (h->frame_count < I2C_HID_FRAME_EVENTS)
         h->frame[h->frame_count++] = (struct input_event){
             .type = type, .code = code, .value = value};
@@ -777,18 +773,9 @@ static void ihid_direct_frame(i2c_hid_device_t *h, const uint8_t *const *slots,
     for (unsigned slot = 0; slot < ROMULUS_TOUCH_CONTACTS; slot++) {
         const uint8_t *finger = slots[slot];
         bool was_active = (h->last_contacts & (1U << slot)) != 0;
-        if (!resync && !finger && !was_active)
-            continue;
-        ihid_emit(h, EV_ABS, ABS_MT_SLOT, slot);
-        bool replaced = finger && was_active && h->touch_slot_id[slot] != finger[1];
-        if (!resync && replaced)
-            ihid_emit(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
-        if (resync || !finger || !was_active || replaced)
-            ihid_emit(h, EV_ABS, ABS_MT_TRACKING_ID, finger ? finger[1] : -1);
-        if (finger) {
-            ihid_emit(h, EV_ABS, ABS_MT_POSITION_X, le16(finger + 2));
-            ihid_emit(h, EV_ABS, ABS_MT_POSITION_Y, le16(finger + 4));
-        }
+        input_mt_emit_slot(ihid_emit, h, slot, was_active ? h->touch_slot_id[slot] : -1,
+                           finger ? finger[1] : -1, finger ? le16(finger + 2) : 0,
+                           finger ? le16(finger + 4) : 0, resync);
     }
     ihid_emit(h, EV_SYN, SYN_REPORT, 0);
 }
@@ -916,15 +903,11 @@ build_frame:
                     }
                     any_tip = 1;
                 }
-                ihid_emit(h, EV_ABS, ABS_MT_SLOT, (int32_t)i);
-                if (resync || !was)
-                    ihid_emit(h, EV_ABS, ABS_MT_TRACKING_ID, (int32_t)i + 1);
-                ihid_emit(h, EV_ABS, ABS_MT_POSITION_X, slot_x);
-                ihid_emit(h, EV_ABS, ABS_MT_POSITION_Y, slot_y);
+                input_mt_emit_slot(ihid_emit, h, i, was ? (int)i + 1 : -1, (int)i + 1,
+                                   slot_x, slot_y, resync);
                 sent = 1;
             } else if (resync || was) {
-                ihid_emit(h, EV_ABS, ABS_MT_SLOT, (int32_t)i);
-                ihid_emit(h, EV_ABS, ABS_MT_TRACKING_ID, -1);
+                input_mt_emit_slot(ihid_emit, h, i, was ? (int)i + 1 : -1, -1, 0, 0, resync);
                 sent = 1;
             }
         }

@@ -2,9 +2,8 @@
  * follow linux-surface/iptsd. This driver only consumes touchpad reports. */
 #include "core/errno.h"
 #include "core/string.h"
-#include "surface_heatmap.h"
+#include "ipts_heatmap.h"
 
-#ifdef CONFIG_SURFACE_TOUCHPAD
 #define IPTS_FRAME_HEADER 7U
 #define IPTS_HEATMAP_HEADER 9U
 #define IPTS_REPORT_HEADER 4U
@@ -19,10 +18,10 @@ static uint32_t le32(const uint8_t *p)
 
 static bool valid_size(unsigned rows, unsigned cols)
 {
-    return rows >= 2 && cols >= 2 && rows * cols <= SURFACE_HEATMAP_CELLS;
+    return rows >= 2 && cols >= 2 && rows * cols <= IPTS_HEATMAP_CELLS;
 }
 
-int surface_heatmap_metadata(struct surface_heatmap *map, const uint8_t *data, size_t length)
+int ipts_heatmap_metadata(struct ipts_heatmap *map, const uint8_t *data, size_t length)
 {
     if (length < IPTS_FRAME_HEADER + 105U || data[5] != 2 ||
         le32(data) < IPTS_FRAME_HEADER + 105U || le32(data) > length)
@@ -31,7 +30,7 @@ int surface_heatmap_metadata(struct surface_heatmap *map, const uint8_t *data, s
     unsigned rows = le32(data), cols = le32(data + 4);
     if (rows > 255U || cols > 255U || !valid_size(rows, cols))
         return -EIO;
-    map->format = (struct surface_heatmap_format){rows, cols, 0, 255};
+    map->format = (struct ipts_heatmap_format){rows, cols, 0, 255};
     /* IEEE 754 signs of xx and yy in the device's transform. */
     map->invert_x = (data[20] & 0x80U) != 0;
     map->invert_y = (data[36] & 0x80U) != 0;
@@ -39,14 +38,14 @@ int surface_heatmap_metadata(struct surface_heatmap *map, const uint8_t *data, s
 }
 
 struct ipts_frame {
-    struct surface_heatmap_format dimensions, sample_format;
+    struct ipts_heatmap_format dimensions, sample_format;
     const uint8_t *pixels;
     bool has_button, button;
 };
 
 static int sample_pixels(struct ipts_frame *frame, const uint8_t *data, size_t length)
 {
-    const struct surface_heatmap_format *format = &frame->dimensions;
+    const struct ipts_heatmap_format *format = &frame->dimensions;
     if (!format->rows)
         return 0; /* Wait for metadata or a dimensions record. */
     if ((unsigned)format->rows * format->cols > length)
@@ -71,7 +70,7 @@ static int parse_reports(struct ipts_frame *frame, const uint8_t *data, size_t l
             if (size < 8 || !valid_size(data[0], data[1]) ||
                 (data[7] && data[7] <= data[6]) || data[6] == 255)
                 return -EIO;
-            frame->dimensions = (struct surface_heatmap_format){
+            frame->dimensions = (struct ipts_heatmap_format){
                 data[0], data[1], data[6], data[7] ? data[7] : 255,
             };
             break;
@@ -147,7 +146,7 @@ static unsigned neutral_value(const uint8_t *pixels, unsigned cells)
     return neutral;
 }
 
-static void enqueue(struct surface_heatmap *map, const uint8_t *pixels, unsigned index,
+static void enqueue(struct ipts_heatmap *map, const uint8_t *pixels, unsigned index,
                     unsigned cutoff, unsigned *tail)
 {
     unsigned mask = 1U << (index % 8U);
@@ -157,10 +156,10 @@ static void enqueue(struct surface_heatmap *map, const uint8_t *pixels, unsigned
     map->pending[(*tail)++] = index;
 }
 
-static void add_point(struct surface_heatmap_sample *sample, struct surface_heatmap_point point)
+static void add_point(struct ipts_heatmap_sample *sample, struct ipts_heatmap_point point)
 {
     unsigned slot = sample->count;
-    if (slot == SURFACE_HEATMAP_CONTACTS) {
+    if (slot == IPTS_HEATMAP_CONTACTS) {
         if (point.pressure <= sample->points[slot - 1U].pressure)
             return;
         slot--;
@@ -174,10 +173,10 @@ static void add_point(struct surface_heatmap_sample *sample, struct surface_heat
     sample->points[slot] = point;
 }
 
-static void report_points(struct surface_heatmap *map, const struct ipts_frame *frame,
-                          struct surface_heatmap_sample *sample)
+static void report_points(struct ipts_heatmap *map, const struct ipts_frame *frame,
+                          struct ipts_heatmap_sample *sample)
 {
-    const struct surface_heatmap_format *format = &frame->sample_format;
+    const struct ipts_heatmap_format *format = &frame->sample_format;
     const uint8_t *pixels = frame->pixels;
     unsigned rows = format->rows, cols = format->cols;
     unsigned cells = rows * cols, range = format->max - format->min;
@@ -214,21 +213,21 @@ static void report_points(struct surface_heatmap *map, const struct ipts_frame *
         }
         if (tail < 2)
             continue;
-        unsigned x = (uint64_t)sx * SURFACE_HEATMAP_COORD_MAX / (weight * (cols - 1U));
-        unsigned y = (uint64_t)sy * SURFACE_HEATMAP_COORD_MAX / (weight * (rows - 1U));
+        unsigned x = (uint64_t)sx * IPTS_HEATMAP_COORD_MAX / (weight * (cols - 1U));
+        unsigned y = (uint64_t)sy * IPTS_HEATMAP_COORD_MAX / (weight * (rows - 1U));
         unsigned pressure = peak * 255U / range;
-        add_point(sample, (struct surface_heatmap_point){
-            .x = map->invert_x ? SURFACE_HEATMAP_COORD_MAX - x : x,
-            .y = map->invert_y ? SURFACE_HEATMAP_COORD_MAX - y : y,
+        add_point(sample, (struct ipts_heatmap_point){
+            .x = map->invert_x ? IPTS_HEATMAP_COORD_MAX - x : x,
+            .y = map->invert_y ? IPTS_HEATMAP_COORD_MAX - y : y,
             .pressure = pressure > 255 ? 255 : pressure,
         });
     }
 }
 
-int surface_heatmap_decode(struct surface_heatmap *map, const uint8_t *data, size_t length,
-                           struct surface_heatmap_sample *sample)
+int ipts_heatmap_decode(struct ipts_heatmap *map, const uint8_t *data, size_t length,
+                           struct ipts_heatmap_sample *sample)
 {
-    *sample = (struct surface_heatmap_sample){0};
+    *sample = (struct ipts_heatmap_sample){0};
     if (length < 2U + IPTS_FRAME_HEADER)
         return -EIO;
     /* SPI-HID carries the report ID separately. Skip its 16-bit scan time. */
@@ -245,4 +244,3 @@ int surface_heatmap_decode(struct surface_heatmap *map, const uint8_t *data, siz
         report_points(map, &frame, sample);
     return 0;
 }
-#endif

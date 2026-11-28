@@ -1,7 +1,9 @@
 #ifndef A20_HID_KEYBOARD_H
 #define A20_HID_KEYBOARD_H
 
+#include "core/defs.h"
 #include "core/types.h"
+#include "drivers/input/evdev.h"
 #include "drivers/char/fbcon.h"
 #include "drivers/char/uart.h"
 
@@ -37,6 +39,54 @@ static const uint16_t hid_usage_to_linux[0x74] = {
     [0x5e] = 77, [0x5f] = 71, [0x60] = 72, [0x61] = 73,
     [0x62] = 82, [0x63] = 83, [0x65] = 127,
 };
+
+/* Some HID devices report usages in an array, others in a bitmap or both. */
+struct hid_key_report {
+    uint8_t modifiers;
+    const uint8_t *keys, *bitmap;
+    size_t key_count, bitmap_bytes;
+};
+
+static inline bool hid_key_down(const struct hid_key_report *report, unsigned usage)
+{
+    if (usage / 8 < report->bitmap_bytes && (report->bitmap[usage / 8] & (1U << (usage % 8))))
+        return true;
+    for (size_t i = 0; i < report->key_count; i++)
+        if (report->keys[i] == usage)
+            return true;
+    return false;
+}
+
+/* usage is zero for modifier changes, which have a separate Linux keycode. */
+typedef void (*hid_key_change_fn)(void *, uint8_t usage, uint16_t code, bool down);
+static inline bool hid_key_changes(const struct hid_key_report *old, const struct hid_key_report *now,
+                                   hid_key_change_fn emit, void *context)
+{
+    unsigned modifiers = now->modifiers ^ old->modifiers;
+    for (unsigned bit = 0; bit < 8; bit++)
+        if (modifiers & (1U << bit))
+            emit(context, 0, hid_keyboard_modifiers[bit], !!(now->modifiers & (1U << bit)));
+    bool changed = modifiers != 0;
+    for (unsigned usage = 4; usage < ARRAY_SIZE(hid_usage_to_linux); usage++) {
+        if (!hid_usage_to_linux[usage])
+            continue;
+        bool down = hid_key_down(now, usage);
+        if (down != hid_key_down(old, usage)) {
+            emit(context, usage, hid_usage_to_linux[usage], down);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+static inline void hid_keyboard_set_capabilities(struct input_device_info *info)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(hid_usage_to_linux); i++)
+        if (hid_usage_to_linux[i])
+            input_info_bit(info, EV_KEY, hid_usage_to_linux[i]);
+    for (unsigned i = 0; i < ARRAY_SIZE(hid_keyboard_modifiers); i++)
+        input_info_bit(info, EV_KEY, hid_keyboard_modifiers[i]);
+}
 
 static inline char hid_usage_ascii(uint8_t usage, int shift) {
     if (usage >= 0x04 && usage <= 0x1d)
