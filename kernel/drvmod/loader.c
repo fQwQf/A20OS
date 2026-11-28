@@ -321,11 +321,11 @@ int drvmod_load(int fd, const char *name)
      * for a different kernel and has to be rebuilt.  Without the check the
      * kernel reads vtable fields past the end of a module built against an
      * older net_dev_ops_t and calls them. */
-    if (descriptor && descriptor->abi != A20_DRIVER_ABI &&
+    if (descriptor && !a20_driver_abi_supported(descriptor->abi) &&
         descriptor->magic == A20_DRIVER_DESCRIPTOR_MAGIC) {
-        kerr("[DRVMOD] %s: driver ABI %u, kernel expects %u -- rebuild the "
-             "module against this kernel\n",
-             name, descriptor->abi, A20_DRIVER_ABI);
+        kerr("[DRVMOD] %s: driver ABI 0x%x, kernel expects %u or SDK 0x%x -- "
+             "rebuild the module against this kernel\n",
+             name, descriptor->abi, A20_DRIVER_ABI, A20_DRIVER_ABI_SDK_V1);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
