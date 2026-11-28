@@ -36,10 +36,12 @@
 | 屏幕文本控制台 | `kernel/drivers/char/fbcon.c` | 内核/tty 输出渲染到 UEFI GOP 扫描区；首个 DRM present 后自动让出扫描区，panic 时收回并显示 |
 | 无 COM1 启动 | `x86_64/platform/console.c` | 16550 scratch/loopback 探测；无串口时跳过初始化、IRQ 与轮询 |
 | 键盘/鼠标 | `drvmod/examples/ps2.c` + USB HID | i8042 → tty 与 `/dev/event0`；GSI1/GSI12 优先路由到 IOAPIC，缺少 PS/2 鼠标不影响键盘。Lenovo 83EG 的内置 ITE 8910 USB HID 键盘已在文本 shell 完成实机验收。 |
-| 内部磁盘 | `drvmod/examples/nvme.c`（embedded） | 发布块设备；早期 INTx panic 已修复，见下方验证范围 |
-| USB 存储 | `drivers/usb/*`（embedded） | 启动 U 盘在 ExitBootServices 后重新枚举，承载 `A20OS distro` 分区 |
+| 内部磁盘 | RAMFS 中的 `nvme.a20drv` | 发布块设备；早期 INTx panic 已修复，见下方验证范围 |
+| USB 存储 | RAMFS 中的 `xhci.a20drv`、`usb-hub.a20drv`、`usb-storage.a20drv` | 启动 U 盘在 ExitBootServices 后重新枚举，承载 `A20OS distro` 分区 |
 | 显示 | `simplefb` + `drivers/gpu/drm.c` | 保留的 GOP 扫描区作为 DRM card0，dumb buffer + flush；无 Radeon 硬件加速，桌面为软件渲染 |
 | 高于 4 GiB 的 MMIO | `x86_64/platform/device_mmio.c` | 64 位 PCI BAR 按需建立 2 MiB 非缓存别名；GOP 扫描区高于 4 GiB 时同样可用 |
+
+Lenovo 83EG 和 Surface Laptop 7 在 xHCI、USB 类驱动、键盘按键变化和 evdev 多点槽位上共用实现。Legion 的 ITE 键盘通过 USB 枚举，Synaptics 触控板挂在 AMD 的 DesignWare I²C 主控上。两机各层的源码位置、Surface 控制器与部署位置见 [USB 与输入驱动的复用边界](surface-laptop-7.md#usb-与输入驱动的复用边界)。
 
 用户态有两个来源：内核 RAMFS（`init`、`sh`（BusyBox）与核心工具，作为回退）和`/extra` 上的 Alpine world。`user/init.c` 只在 `/extra/etc/a20-distro` 与`/extra/sbin/init` 都存在时 chroot；否则留在 RAM shell。
 
