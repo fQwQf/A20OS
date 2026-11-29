@@ -21,6 +21,7 @@
 #define _DRIVERS_CORE_UDRIVER_H
 
 #include "core/types.h"
+#include "drivers/core/udriver_policy.h"
 
 struct mm_struct;
 struct a20_eventq;
@@ -61,11 +62,6 @@ struct device *udriver_virtio_device(uint32_t device_id, uint32_t index);
  * stores the ID when the page carries the virtio-mmio magic. */
 int  udriver_virtio_type_at(uint64_t phys, uint32_t *out_device_id);
 int  udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device);
-/* Register a user-claimable MMIO window in the unified policy table.  Boards
- * publish data here instead of exporting their own ownership predicates;
- * bootargs (a20.driver.window=...) can add/override entries as well. */
-int  udriver_policy_add_window(uint64_t base, uint64_t size, uint8_t user_owned,
-                               uint8_t probe_virtio);
 int  udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
                              uint32_t index, int pid,
                              udriver_device_info_t *out);
