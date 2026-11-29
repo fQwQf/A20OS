@@ -525,8 +525,9 @@ int amd_iommu_route_reserve(amd_iommu_route_t *route) {
         if (command == ~(uint32_t)0) { ret = -EIO; goto discard; }
         if (command & 4) { ret = -EBUSY; goto discard; }
     }
-    ret = pci_requester_reserve(route->client, info.unit.segment, view.ids,
-                                view.count, &route->reservation);
+    ret = pci_requester_reserve_segment(route->client, info.unit.segment,
+                                        view.ids, view.count,
+                                        &route->reservation);
     if (!ret) {
         route->peers = peers;
         route->peer_count = view.count;

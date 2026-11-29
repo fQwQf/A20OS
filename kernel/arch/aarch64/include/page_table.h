@@ -112,6 +112,13 @@ static inline uint64_t arch_pte_from_pa(uint64_t pa) {
     return pa & 0x0000FFFFFFFFF000UL;
 }
 
+/* Physical address of an architecture-owned page-table page in the linear
+ * map.  This is page-table construction, not a device DMA address: never use
+ * it to derive a descriptor or buffer address for hardware. */
+static inline uint64_t arch_page_table_pa(const void *page) {
+    return (uint64_t)(uintptr_t)page - PAGE_OFFSET;
+}
+
 static inline uint64_t *arch_pte_to_ptr(uint64_t pte) {
     return (uint64_t *)(uintptr_t)(arch_pte_addr(pte) + PAGE_OFFSET);
 }

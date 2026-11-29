@@ -1,0 +1,153 @@
+# 驱动架构初始审计逐项收尾
+
+本文对初始驱动架构审计清单逐项给出当前完成状态、代码证据和剩余边界。结论以本分支源码为准，不以设计意图代替实现。
+
+- 基线：`main` @ `56fce2781`
+- 工作分支：`drivers/complete-architecture`
+- 审计日期：2026-11-30
+- 状态口径：
+  - **完成**：审计项指出的机制已经由通用实现替代，且有可运行验证或源码约束。
+  - **部分完成**：主路径已完成，但仍存在明确、已记录的边界。
+  - **保留边界**：属于当前 ABI/硬件覆盖范围之外，代码显式失败或拒绝，而不是静默回退。
+
+## 总表
+
+| # | 初始审计项 | 状态 | 当前结论 |
+|---|---|---|---|
+| 1 | `arm-pc` 作为静态 ARM 板 | 完成 | 构建系统直接拒绝 `BOARD=arm-pc`，改用 `aarch64-efi` + `MACHINE_PROFILE=surface-laptop-7` |
+| 2 | `x86_64-pc` 按 QEMU/q35 静态建模 | 完成 | ECAM 来自 ACPI MCFG，INTx 来自 DSDT `_PRT`，命令行来自 multiboot；静态 PS/2 仅在固件缺失时兜底 |
+| 3 | `surface-laptop-7` 机型硬编码 | 部分完成 | 机型常量保留在独立 `machine_profile` 中，generic 构建不链接；硬编码被隔离但未消失 |
+| 4 | 板级策略探测一个设备来决定另一个设备的归属 | 完成 | 所有权按窗口/固件存在性逐项决定，不再通过 `0x10008000` 探测推断 `0x10006000` |
+| 5 | `udriver` 硬编码 QEMU EDU | 完成 | EDU 专用数组/ID 已删除，旧 PCI 路径改为通用 vendor/device/requester 查询 |
+| 6 | 固定 `UDRIVER_CLAIM_MAX/DMA_MAX/IRQ_MAX=8`、`g_active_device` | 完成 | claim、DMA mapping 均为动态链表；`g_active_device` 不存在；仅保留 32 项启动策略表 |
+| 7 | `ubd`/`uinputd` 硬编码 MMIO/物理地址 | 完成 | 用户服务通过 device capability 获取 MMIO、DMA/IOVA 和 IRQ，不再写死槽地址 |
+| 8 | `udisk` 固定实例数/裸物理地址 | 部分完成 | 实例号动态增长并支持重连；有 IOMMU 时走 IOVA，无 IOMMU 时保留显式 identity-DMA 兜底 |
+| 9 | `rtw89_broker` 单例 | 完成 | 全部可变状态移入 `device->drv_priv`，每个 PCI function 一个 broker |
+| 10 | PCIe 扁平拓扑、单一全局 BAR 游标 | 部分完成 | BAR 分配改为可回收区间表和按 bus 的桥窗口；分配钩子仍不带 segment 参数 |
+| 11 | 多 PCI segment 的配置空间/设备查找/requester 预留 | 完成 | x86 MCFG 逐 segment 枚举；config、find、location、requester lease 均带 segment |
+| 12 | 统一 IOMMU 框架缺失 | 部分完成 | 已有统一 provider 接口及 AMD-Vi/VT-d/SMMUv3/RISC-V 实现；AMD-Vi/VT-d/RISC-V 路由仍只覆盖 segment 0 |
+| 13 | AMD-Vi 仅被动 | 部分完成 | `amd_vi.c` 已启用 IOMMU 并注册 active provider；`amd_iommu_owner.c` 仍是 segment 0 的被动资源绑定 |
+| 14 | SMMU 困在 Surface 目录 | 完成 | 通用 `arm_smmu_v3.c` 已存在并接入 `aarch64-efi`；Surface 专用 SMMU 仅保留平台 glue |
+| 15 | 用户态非零 PCI segment ABI | 保留边界 | capability open 与 native syscall 仍固定 segment 0，显式返回 `-EOPNOTSUPP` |
+| 16 | drvmod 模块永久 pinned | 部分完成 | SDK v1/v2 且只导入受管符号的模块可卸载；内部 ABI 模块仍按设计常驻 |
+| 17 | 内部 ABI v13 破坏性变更 | 部分完成 | 不再静默跨界读取：loader 在解析前按 ABI 拒绝旧模块；但内部 ABI 仍要求重编译 |
+| 18 | SDK v1 能力缺口 | 完成 | SDK v2 增加 DMA domain/SG、IRQ drain、PCI config/MSI-X、workqueue/fence，v1 保持源码兼容 |
+| 19 | 混合导出表 | 完成 | loader 只解析 `drv_export_table`、运行时注册表和 arch 表，不再混用任意内核符号 |
+| 20 | 仅启动期驱动扫描 | 完成 | DriverStore 运行期激活、设备热插拔通知和 ACPI PCI notify 都能重新触发绑定/扫描 |
+| 21 | 驱动数据路径直接 `va_to_pa` | 完成 | xHCI arena、Surface 页表已迁移；新增源码门禁禁止驱动目录重新引入裸 `va_to_pa` |
+| 22 | 全局 `g_driver_core_ops` 覆盖 probe | 完成 | 该锁只保护注册表变更；慢 probe/remove 在 `lifecycle_lock` 下执行，注册表锁在回调前释放 |
+| 23 | busy-wait class drain | 完成 | class 调用排水改为 completion 等待；remove 失败保留绑定并可重试，不再进入无界忙等排水 |
+| 24 | 固定 class 容量 256 | 完成 | class 注册表为动态链表，minor 使用 `0xfffff` 范围并按需复用 |
+| 25 | 静态 DevFS 单例节点 | 部分完成 | class/minor/name 已按设备动态发布，但 4 个驱动仍使用固定 `devfs_name`，同名多实例会 `-EEXIST` |
+
+## 逐项证据
+
+### 1. `arm-pc` 与静态板模型
+
+- `Makefile:9-10` 对 `BOARD=arm-pc` 直接报错，提示改用 `aarch64-efi` 和 `MACHINE_PROFILE=surface-laptop-7`。`arm_pc_machine_boot.h` 作为 Surface 平台内部头文件名仍存在，但已不再对应一个可选 BOARD。
+- `kernel/arch/x86_64/boards/x86_64-pc/board.c:11-55` 明确移除 q35 假设：ECAM 由 MCFG 提供，INTx 由 `_PRT` 提供，启动参数由 multiboot 提供。
+- `kernel/arch/x86_64/boards/x86_64-pc/module_devices.c` 只在固件没有发布 `PNP0303` 平台设备时创建 i8042 兜底，不再无条件复制静态设备表。
+- `kernel/arch/x86_64/boards/x86_64-pc/board.c:146-163` 与 `:183-206` 展示 MCFG/多 segment 枚举路径。
+
+### 2. `surface-laptop-7` 机型硬编码
+
+- `Makefile:7`、`Makefile:14` 将机型设为显式 `MACHINE_PROFILE`；`Makefile:2602` 只在 profile 匹配时链接 `SURFACE_PLATFORM_SRCS`。
+- `kernel/drivers/platform/surface-laptop-7/machine.c:380-389` 的 profile 只在该对象被链接时生效，generic 构建没有内建 profile。
+- 机型硬件地址（PCIe DBI/ATU/CFG/MEM、SMMU、GPIO、时钟等）仍集中在 `surface_laptop_7` 平台目录。这是单机型固件知识的显式隔离，不是通用驱动层重新引入板级判断；无法从固件稳定发现的常量保留在该 profile 内。
+
+### 3. 板级所有权策略
+
+- `kernel/drivers/core/udriver.c:76-86` 说明启动策略表只描述窗口：`a20.driver.window=<base>,<size>,<user|kernel>[,probe]`。
+- `kernel/arch/riscv64/boards/qemu-virt-riscv64/module_devices.c:40-54` 逐窗口调用 `board_firmware_user_owned()`，参数来自该窗口自身的 `udriver_mmio_user_owned()`；不再读取 `0x10008000` 的 virtio-gpu 来推断 `0x10006000`。
+- `kernel/arch/aarch64/boards/qemu-virt-aarch64/module_devices.c:14-24` 同样按槽位自身策略发布用户所有权。
+- 残留：`kernel/drvmod/examples/vinput_probe.c:26-27` 的诊断模块仍在 descriptor 的 fixed match 中列出 `0x10006000` 和 `0x0A000A00` 两个已知槽位。它只做只读探测，真正所有权由 capability/board policy 决定；新增槽位需要同步该诊断包，属于已记录的便利性硬编码。
+
+### 4. `udriver`、DMA 配额与 `udisk`/`rtw89`
+
+- `kernel/drivers/core/udriver.c` 中已无 EDU 专用路径，也搜索不到 `UDRIVER_CLAIM_MAX`、`UDRIVER_DMA_MAX`、`UDRIVER_IRQ_MAX` 或 `g_active_device`。
+- `kernel/drivers/core/udriver.c:422-450` 的 window claim 与 PCI claim 使用链表；`:430-443` 的 DMA mapping 也按 claim 挂链表，不再有 8 项固定数组。
+- 启动策略仍受 `UDRIVER_POLICY_MAX`（32 项，`kernel/drivers/core/udriver.c:79`）限制。这是启动参数/板级策略表容量，不是每设备 claim/DMA/IRQ 配额。
+- `user/svc/ubd.c:172-199` 先尝试 `a20_device_map_dma()` 得到 capability IOVA，失败才使用 `a20_device_vmo_phys()` 的显式 identity 地址；用户服务不再写死槽物理地址。
+- `kernel/drivers/block/udisk.c:378-420` 支持按容量重连既有实例，新实例由 `g_udisk_instance_seq` 动态编号；`:263-326` 有 IOMMU 时使用 `device_cap_map_dma()`，无 IOMMU 时才回退到连续 bounce buffer 的物理地址。
+- `kernel/drivers/net/rtw89_broker.c:49-72` 明确每个 PCI function 一个 `wifi_priv`，全部可变状态位于 `device->drv_priv`，不再有文件作用域单例。
+
+### 5. PCIe 拓扑、BAR 与 segment
+
+- `kernel/drivers/bus/pci_bus.c:692-704` 用可回收区间表替代旧的单调 BAR 游标；`:711-720` 的 `arch_pci_mmio_window_for_bus()` 允许平台按总线/桥暴露窗口。
+- `kernel/arch/x86_64/platform/pci_host.c:198-201` 明确记录当前桥窗口分配只覆盖 segment 0；`pci_allocate_mmio()` 的窗口钩子签名只有 `bus`，没有 `segment`。这是多 segment BAR 窗口的剩余边界。
+- `kernel/drivers/bus/pci_bus.c:60-109` 为非零 segment 提供弱 config 钩子；没有平台实现时失败关闭，不会别名到 segment 0。
+- `kernel/arch/x86_64/platform/pci_host.c:18-56` 维护最多 16 个 ECAM segment；`:149-180` 的读写路径按 segment 查表。
+- `kernel/arch/x86_64/boards/x86_64-pc/board.c:183-206` 与 `qemu-virt-x86_64/board.c` 都遍历 MCFG 条目并调用 `pci_enumerate_segment()`。
+- `kernel/drivers/bus/pci_bus.c:191-258` 的 `pci_requester_reserve_segment()` 以 `(segment, requester)` 为命名空间做重叠检查；`:301-317` 的 `pci_device_location_segment()` 返回真实 segment；`:319-327` 的 `pci_device_find_get()` 按 segment 查找。
+- `kernel/drivers/core/amd_iommu_owner.c:528` 已改用 `pci_requester_reserve_segment()`；`kernel/drivers/core/device_cap.c:71-82` 记录 capability 的真实 segment。
+
+**非零 segment 的完成边界**：
+
+1. PCI 核心的枚举、config、查找、location、requester lease 已支持非零 segment。
+2. IOMMU 核心的键包含 segment（`kernel/include/drivers/iommu.h:18-21`）。SMMUv3 的 IORT 路由按 segment 匹配（`kernel/drivers/iommu/arm_smmu_v3.c:119-125`、`:320-340`）。
+3. AMD-Vi、VT-d、RISC-V IOMMU 的 `routes()` 仍只接受 segment 0：
+   - `kernel/drivers/iommu/amd_vi.c:526-529`
+   - `kernel/drivers/iommu/intel_vtd.c:493-496`
+   - `kernel/drivers/core/riscv_iommu.c:1122-1125`
+4. `kernel/drivers/core/amd_iommu_owner.c:16-18` 仍声明 passive binding；`:158`、`:187` 只收集 segment 0 的 IVRS unit，`owner_pci_read()` 在 `:87-89` 拒绝非零 segment。
+5. 用户态 capability ABI 仍固定 segment 0：`kernel/drivers/core/device_cap.c:200-216` 对非零 segment 返回 `-EOPNOTSUPP`，`kernel/abi/native/sys_native_device.c:461` 传 0。因此“用户态非零 segment”是明确未实现，而不是静默别名。
+
+### 6. IOMMU provider 与 AMD-Vi/SMMU
+
+- `kernel/drivers/iommu/core.c:8-16` 注册内建 RISC-V provider；`:47-70` 支持最多 8 个运行时 provider；`:39-43` 用 segment+requester 匹配。
+- `kernel/drivers/iommu/amd_vi.c:573-636` 分配 DTE/命令/事件缓冲并置 `AMD_CONTROL_IOMMU_EN`，随后注册 `amd_vi_ops`；不再是纯被动观察。
+- `kernel/drivers/iommu/intel_vtd.c:539-631` 建立 root/context/identity 表并尝试启用 VT-d；若固件已启用翻译单元则拒绝接管（`:592-596`）。x86 两个板都在初始化时调用 `amd_vi_init()` 与 `intel_vtd_init()`（`kernel/arch/x86_64/boards/x86_64-pc/board.c:185-190`、`qemu-virt-x86_64/board.c:141-146`）。
+- `kernel/drivers/iommu/arm_smmu_v3.c:873-1030` 从 IORT 建立 SMMUv3 路由并注册 provider；`kernel/arch/aarch64/boards/aarch64-efi/board.c:190-200` 调用初始化。
+- Surface 专用 SMMU 代码仍提供机型特定的 bank/ASID/路由 glue，但通用 SMMUv3 provider 已独立存在，不再被 Surface 目录独占。
+
+### 7. drvmod、ABI、SDK 与导出表
+
+- `kernel/drvmod/loader.c:472-474` 只允许声明 `A20_DRIVER_FLAG_UNLOADABLE` 的模块使用 SDK v1/v2 ABI；`:601-612` 要求可卸载模块的每个外部符号都有受管卸载契约。
+- `kernel/drvmod/loader.c:1017-1064` 的卸载路径先撤回注册和驱动，再恢复模块页为 RW+NX 并释放镜像；`:1094-1117` 暴露按 id/name 卸载。
+- `kernel/include/drivers/driver_descriptor.h:48-51` 保留内部 ABI 13 与稳定 SDK v1/v2；`:165-166` 的 `a20_driver_abi_supported()` 明确列出可接受值。`loader.c:458-474` 在解析 vtable 前拒绝不匹配 ABI，避免旧模块被越界读取。
+- SDK v2 的能力范围见 `kernel/include/driver-sdk/a20_drv_sdk_v2.h:1-30`：DMA domain/SG、对齐 DMA buffer、IRQ drain、PCI config/MSI-X、workqueue/fence。
+- `kernel/drvmod/framework.c:5` 声明模块符号只来自 `drv_export_table`；`:898-970` 展示内建表、运行时注册表和 arch 表的统一解析顺序。`kernel/drvmod/loader.c:193-203` 只调用该解析器。
+
+### 8. 发现、probe 锁、class 与 DevFS
+
+- `kernel/drivers/core/driver_manager.c:1-19` 说明 DriverStore 是唯一可选驱动发现/激活入口；`:688-706` 区分 early/runtime 扫描；`kernel/abi/linux/sys_a20_bridge.c:102-118` 提供运行期 `SYS_a20_driver_activate`。非 generic 的嵌入式部署把 DriverStore 扫描裁掉，该 syscall 返回 `-EOPNOTSUPP`；这是部署裁剪，不影响已内建设备的热插拔路径。
+- `kernel/drivers/bus/pci_bus.c:1703-1719` 的 `pci_rescan()` 支持运行期增删，`acpi_pci_hotplug_event()` 直接复用它；`kernel/firmware/acpi/uacpi_host.c:778-833` 将 ACPI notify 接到该钩子。
+- `kernel/drivers/core/driver_core.c:58` 的 `g_driver_core_ops` 已收窄为注册表互斥；`:175-190` 明确说明慢 probe/remove 在释放该锁后执行，并用 per-CPU progress mirror 避免调度路径阻塞。
+- `kernel/drivers/core/driver_core.c:1090-1125` 的 remove 路径先停执行、再排水、再调用 `quiesce`/`remove`；失败保留绑定以便重试，注册表锁在慢回调前释放。
+- `kernel/drivers/core/driver_protocol.c:187-193` 的 class 调用排水使用 completion 等待，不是忙等。
+- `kernel/drivers/core/driver_class.c:13-30` 的 class 注册表为链表；`:69-96` 在 `DEVNUM_MAX_MINOR`（`kernel/include/fs/devnum.h:10`，`0xfffff`）范围内分配并复用 minor，不再有 256 项固定数组。
+- DevFS 名称仍允许驱动覆盖：`kernel/drivers/core/driver_class.c:115-120`。固定名称的残留实例为 `virtio_rng.c:528`（`hwrng`）、`virtio_console.c:661`（`vport0`）、`surface_wcn.c:640`（`wcn7850`）、`rtw89_broker.c:242`（`rtw89`）；同名第二个设备会被 `-EEXIST` 拒绝。核心已具备动态命名能力，这些驱动尚未改为带实例后缀。
+
+### 9. DMA 地址迁移与门禁
+
+- xHCI 平台 arena 不再从内核虚拟地址推导 DMA 地址：`kernel/include/drivers/usb/xhci_platform.h:8-16` 增加 `base_pa`；`kernel/drivers/platform/surface-laptop-7/surface_smmu.c:519` 记录 arena 物理基址；`kernel/drivers/usb/host/xhci.c:2050-2067` 用该基址做范围检查并设置 `dma_base`。
+- Surface 页表构造改用体系结构助手：`kernel/arch/aarch64/include/page_table.h:116-120` 的 `arch_page_table_pa()` 只用于页表页物理地址，不用于设备描述符；`kernel/drivers/platform/surface-laptop-7/machine.c:360-365` 已替换原来的 `va_to_pa()`。
+- `tools/probes/check_driver_dma_paths.py` 扫描 `kernel/drivers/**/*.c` 中的裸 `va_to_pa()`，只允许 `kernel/drivers/core/driver_hwapi.c` 的直接分配器；`Makefile:3847-3854` 提供 `make check-driver-dma-paths`。当前输出：`DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1`。
+- `kernel/drivers/core/driver_hwapi.c:490` 是框架 direct provider 的唯一剩余调用；其余命中仅为注释。
+
+## 保留边界清单
+
+以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
+
+1. **用户态非零 PCI segment**：capability ABI 和 native syscall 只传 segment 0；内核侧的 segment lease 已就绪，但用户 ABI 未扩展。
+2. **AMD-Vi/VT-d/RISC-V 的非零 segment 路由**：provider 接口带 segment，但这三个 `routes()` 仍只接受 segment 0；SMMUv3 已按 IORT segment 匹配。
+3. **segment 感知的 BAR 窗口分配**：`arch_pci_mmio_window_for_bus()` 只有 bus 参数；x86 桥窗口扫描注释明确只覆盖 segment 0。
+4. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
+5. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
+6. **vinput 诊断模块的两个固定槽位**：`kernel/drvmod/examples/vinput_probe.c:26-27`；不影响用户态 capability 路径。
+7. **固定 DevFS 名称**：上述 4 个驱动仍只支持单实例命名；核心注册表本身已动态化。
+8. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+9. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+
+## 本轮验证
+
+| 项目 | 结果 |
+|---|---|
+| `make ARCH=x86_64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
+| `make ARCH=riscv64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
+| `make ARCH=aarch64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
+| `make -s test` | 通过 |
+| `make check-driver-dma-paths` | `DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1` |
+| `make check-acpi-hotplug` | `ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1 crs_changed=1 firmware_rebind=1` |
+
+这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location 和 DMA 源码门禁改动；不把未运行的非零 segment 用户 ABI 或 AMD-Vi/VT-d 多 segment 路由算作已验证。

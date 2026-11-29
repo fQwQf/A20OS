@@ -1288,6 +1288,7 @@ const struct drv_export drv_export_table[] = {
     { "pci_device_find_get", (void *)pci_device_find_get },
     { "pci_device_scope_get", (void *)pci_device_scope_get },
     { "pci_requester_reserve", (void *)pci_requester_reserve },
+    { "pci_requester_reserve_segment", (void *)pci_requester_reserve_segment },
     { "pci_requester_release", (void *)pci_requester_release },
     { "device_is_registered", (void *)device_is_registered },
     { "amd_iommu_scope_get", (void *)amd_iommu_scope_get },

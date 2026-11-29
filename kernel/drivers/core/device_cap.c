@@ -72,11 +72,13 @@ static int device_cap_lookup_pci(const device_t *dev, uint16_t *segment,
                                  uint16_t *requester)
 {
     unsigned bus, slot, function;
+    uint16_t found_segment = 0;
     if (!device_cap_is_pci(dev) ||
-        pci_device_location(dev, &bus, &slot, &function) < 0)
+        pci_device_location_segment(dev, &found_segment, &bus, &slot,
+                                    &function) < 0)
         return -ENODEV;
     if (segment)
-        *segment = 0; /* pci_device_location() is segment 0 today */
+        *segment = found_segment;
     if (requester)
         *requester = (uint16_t)((bus << 8) | (slot << 3) | function);
     return 0;
@@ -202,6 +204,11 @@ int device_cap_open_pci(uint16_t segment, uint16_t vendor, uint16_t device,
     if (!out)
         return -EINVAL;
     *out = NULL;
+    /* The native device-capability ABI carries no segment in its indices; the
+     * kernel-side requester/IOMMU lease is segment-aware
+     * (pci_requester_reserve_segment), but exposing nonzero segments here
+     * would need a matching user ABI change.  Fail closed rather than silently
+     * aliasing segment N onto segment 0. */
     if (segment)
         return -EOPNOTSUPP;
     pci_user_device_info_t info;

@@ -188,9 +188,9 @@ struct pci_requester_reservation {
  * namespace leases, deliberately independent of the published-device slots. */
 static struct pci_requester_reservation *pci_requester_reservations;
 
-int pci_requester_reserve(device_t *owner, uint16_t segment,
-                            const uint16_t *requesters, size_t count,
-                            pci_requester_reservation_t **out) {
+int pci_requester_reserve_segment(device_t *owner, uint16_t segment,
+                                  const uint16_t *requesters, size_t count,
+                                  pci_requester_reservation_t **out) {
     if (!out)
         return -EINVAL;
     *out = NULL;
@@ -198,8 +198,6 @@ int pci_requester_reserve(device_t *owner, uint16_t segment,
         return -EINVAL;
     if (count > PCI_REQUESTER_SET_MAX)
         return -E2BIG;
-    if (segment)
-        return -EOPNOTSUPP;
     driver_discovery_begin();
     int ret = -ENODEV;
     if (!device_is_registered(owner))
@@ -258,6 +256,17 @@ done:
     return ret;
 }
 
+int pci_requester_reserve(device_t *owner, uint16_t segment,
+                            const uint16_t *requesters, size_t count,
+                            pci_requester_reservation_t **out) {
+    /* Legacy user-device path: the ABI carries no segment.  Kernel IOMMU
+     * owners with a validated firmware segment use the explicit variant. */
+    if (segment)
+        return -EOPNOTSUPP;
+    return pci_requester_reserve_segment(owner, segment, requesters, count,
+                                         out);
+}
+
 void pci_requester_release(pci_requester_reservation_t *claim) {
     if (!claim)
         return;
@@ -289,15 +298,22 @@ uint32_t pci_device_id(const device_t *dev) {
     return ((uint32_t)info->vendor << 16) | info->device;
 }
 
-int pci_device_location(const device_t *dev, unsigned *bus,
-                        unsigned *slot, unsigned *function) {
+int pci_device_location_segment(const device_t *dev, uint16_t *segment,
+                                unsigned *bus, unsigned *slot,
+                                unsigned *function) {
     if (!dev || dev->bus != &pci_bus || !dev->plat_data)
         return -ENODEV;
     const pci_dev_info_t *info = (const pci_dev_info_t *)dev->plat_data;
+    if (segment) *segment = info->segment;
     if (bus) *bus = info->bus;
     if (slot) *slot = info->dev;
     if (function) *function = info->func;
     return 0;
+}
+
+int pci_device_location(const device_t *dev, unsigned *bus,
+                        unsigned *slot, unsigned *function) {
+    return pci_device_location_segment(dev, NULL, bus, slot, function);
 }
 
 int pci_device_find_get(uint16_t segment, uint16_t requester, device_t **out) {

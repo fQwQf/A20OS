@@ -516,6 +516,7 @@ static int allocate_tables(struct surface_smmu_route *route, device_t *dev)
         return -ENOMEM;
     if (route->dma_pa & (XHCI_PLATFORM_DMA_BYTES - 1U))
         return -ERANGE;
+    route->dma.base_pa = route->dma_pa;
     if (route->firmware_identity)
         return 0;
     route->tables = dma_alloc_coherent_aligned(dev, 2 * PAGE_SIZE, PAGE_SIZE, &route->tables_pa);
