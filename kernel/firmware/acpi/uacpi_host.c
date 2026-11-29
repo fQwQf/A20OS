@@ -796,7 +796,25 @@ static uacpi_status acpi_hotplug_notify(uacpi_handle context,
     int changed = refresh_subtree(node);
     if (changed < 0)
         printf("[ACPI-HOTPLUG] refresh %s failed: %d\n", r->name, changed);
-    fw_node_t firmware_node = node_for(r);
+    /*
+     * A child notification can change a sibling's _CRS through a shared
+     * container method (for example the memory-hotplug slot status consumed
+     * by a DIMM/container device).  Refresh the immediate parent's device
+     * subtree as well, and let the firmware layer rebind anything whose
+     * resources differ.  The notified node's own log fields stay below.
+     */
+    acpi_node_record_t *firmware_record = r;
+    if (r->parent && r->parent != root_record) {
+        int parent_changed = refresh_subtree(r->parent->handle);
+        if (parent_changed >= 0) {
+            changed += parent_changed;
+            firmware_record = r->parent;
+        } else {
+            printf("[ACPI-HOTPLUG] parent refresh %s failed: %d\n",
+                   r->parent->name, parent_changed);
+        }
+    }
+    fw_node_t firmware_node = node_for(firmware_record);
     int devices = firmware_device_refresh(&firmware_node);
     uint64_t state_flags = spin_lock_irqsave(&r->state_lock);
     size_t resources = r->resource_count;
