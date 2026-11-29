@@ -9,7 +9,8 @@ include tools/mk/manifests.mk
 .PHONY: test host-tests check test-doc-tools
 test host-tests: $(SELFTEST_BINS)
 	@set -e; for binary in $(SELFTEST_BINS); do "$$binary"; done
-	@$(PYTHON) -m unittest selftests.test_elf_load_span
+	@$(PYTHON) -m unittest selftests.test_elf_load_span \
+		selftests.test_surface_profile_boundary
 	@echo 'selftests: PASS'
 
 # Header dependencies matter: a changed production codec must rebuild its test.

@@ -16,7 +16,7 @@
 |---|---|---|---|
 | 1 | `arm-pc` 作为静态 ARM 板 | 完成 | 构建系统直接拒绝 `BOARD=arm-pc`，改用 `aarch64-efi` + `MACHINE_PROFILE=surface-laptop-7` |
 | 2 | `x86_64-pc` 按 QEMU/q35 静态建模 | 完成 | ECAM 来自 ACPI MCFG，INTx 来自 DSDT `_PRT`，命令行来自 multiboot；静态 PS/2 仅在固件缺失时兜底 |
-| 3 | `surface-laptop-7` 机型硬编码 | 部分完成 | 机型常量保留在独立 `machine_profile` 中，generic 构建不链接；硬编码被隔离但未消失 |
+| 3 | `surface-laptop-7` 机型硬编码 | 完成（设计边界） | 单机型 profile 显式选择；固件 DTB/ACPI 节点优先，静态表仅作 fallback；generic aarch64-efi 不链接任何 Surface 源文件，早期 PCIe/SMMU/GPIO 常量只存在于该 profile |
 | 4 | 板级策略探测一个设备来决定另一个设备的归属 | 完成 | 所有权按窗口/固件存在性逐项决定，不再通过 `0x10008000` 探测推断 `0x10006000` |
 | 5 | `udriver` 硬编码 QEMU EDU | 完成 | EDU 专用数组/ID 已删除，旧 PCI 路径改为通用 vendor/device/requester 查询 |
 | 6 | 固定 `UDRIVER_CLAIM_MAX/DMA_MAX/IRQ_MAX=8`、`g_active_device` | 完成 | claim、DMA mapping 均为动态链表；`g_active_device` 不存在；启动策略表也改为动态链表 |
@@ -51,9 +51,10 @@
 
 ### 2. `surface-laptop-7` 机型硬编码
 
-- `Makefile:7`、`Makefile:14` 将机型设为显式 `MACHINE_PROFILE`；`Makefile:2602` 只在 profile 匹配时链接 `SURFACE_PLATFORM_SRCS`。
-- `kernel/drivers/platform/surface-laptop-7/machine.c:380-389` 的 profile 只在该对象被链接时生效，generic 构建没有内建 profile。
-- 机型硬件地址（PCIe DBI/ATU/CFG/MEM、SMMU、GPIO、时钟等）仍集中在 `surface_laptop_7` 平台目录。这是单机型固件知识的显式隔离，不是通用驱动层重新引入板级判断；无法从固件稳定发现的常量保留在该 profile 内。
+- `Makefile` 将 `BOARD=surface-laptop-7` 映射为 `aarch64-efi` + 显式 `MACHINE_PROFILE=surface-laptop-7`；generic 默认值为 `generic`，只在 profile 匹配时把 `SURFACE_PLATFORM_SRCS` 加入 `KERNEL_SRC`。
+- `kernel/drivers/platform/surface-laptop-7/machine.c` 的 `machine_profile_builtin()` 只在该对象被链接时生效；generic aarch64-efi 构建没有内建 profile。`test_surface_profile_boundary` 对两种 `make -pn` 源文件清单做断言。
+- 设备发现优先使用固件 DTB/ACPI 节点：`surface_firmware_has()` / `surface_firmware_mmio_has()` 命中时不再注册同名静态设备；静态资源表只是 ACPI-only 或固件缺失时的 fallback。
+- 早期启动所需的 PCIe DBI/ATU/CFG/MEM、Apps SMMU、GPIO、时钟等常量无法在固件命名空间建立前稳定发现，因此保留在 `surface-laptop-7` 单机型 profile 内；generic 驱动层和 board 不认识这些常量。这是明确的单机型设计边界。
 
 ### 3. 板级所有权策略
 
@@ -143,7 +144,8 @@
 | `make ARCH=x86_64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make ARCH=riscv64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make ARCH=aarch64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
-| `make -s test` | 通过，包含新增的 `pci_segment_test` |
+| `make -s test` | 通过，包含 `pci_segment_test` 与 Surface profile 边界测试 |
+| `python3 -m unittest selftests.test_surface_profile_boundary` | 4 tests PASS：generic `KERNEL_SRC` 无 Surface 源文件，显式 profile 链接 machine/SMMU，静态表只在 firmware fallback 路径使用 |
 | `build/tmp/selftests/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
 | `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
 | `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
