@@ -14,9 +14,22 @@ void arch_pci_config_write32(int bus, int dev, int func, uint32_t reg, uint32_t 
 uintptr_t arch_pci_bar_to_resource(uint64_t bar_addr);
 /* CPU-physical allocation aperture; unavailable platforms return -EOPNOTSUPP. */
 int arch_pci_mmio_window(uint64_t *base, uint64_t *size);
-/* Optional per-bus aperture (root port / bridge window).  The weak default in
- * pci_bus.c returns the host aperture for every bus. */
-int arch_pci_mmio_window_for_bus(int bus, uint64_t *base, uint64_t *length);
+/* Optional per-segment/per-bus aperture (root port / bridge window).  The weak
+ * default in pci_bus.c returns the host aperture for every segment and bus.
+ * A segment-aware implementation must read bridge configuration through the
+ * segment's own ECAM table, not through the segment-zero HAL. */
+int arch_pci_mmio_window_for_bus(uint16_t segment, int bus, uint64_t *base,
+                                 uint64_t *length);
+/* Generic bridge-window scanner used by arch_pci_mmio_window_for_bus().
+ * @read must be the segment-aware configuration reader (returning
+ * 0xffffffff for an absent function).  Returns 0 with the deepest matching
+ * window, -ENODEV when no configured bridge matches, and -EINVAL for bad
+ * arguments.  It never falls back to segment 0. */
+typedef uint32_t (*pci_config_read32_fn)(uint16_t segment, int bus, int dev,
+                                         int func, uint32_t reg);
+int pci_bridge_mmio_window(uint16_t segment, int bus, uint64_t host_base,
+                           uint64_t host_length, pci_config_read32_fn read,
+                           uint64_t *base, uint64_t *length);
 /* Pure mapping/policy check; never touches device registers or assigns a BAR. */
 int arch_pci_bar_reachable(uint64_t base, uint64_t size);
 int arch_pci_intx_irq(int bus, int dev, int func, int pin);

@@ -23,7 +23,7 @@
 | 7 | `ubd`/`uinputd` 硬编码 MMIO/物理地址 | 完成 | 用户服务通过 device capability 获取 MMIO、DMA/IOVA 和 IRQ，不再写死槽地址 |
 | 8 | `udisk` 固定实例数/裸物理地址 | 部分完成 | 实例号动态增长并支持重连；有 IOMMU 时走 IOVA，无 IOMMU 时保留显式 identity-DMA 兜底 |
 | 9 | `rtw89_broker` 单例 | 完成 | 全部可变状态移入 `device->drv_priv`，每个 PCI function 一个 broker |
-| 10 | PCIe 扁平拓扑、单一全局 BAR 游标 | 部分完成 | BAR 分配改为可回收区间表和按 bus 的桥窗口；分配钩子仍不带 segment 参数 |
+| 10 | PCIe 扁平拓扑、单一全局 BAR 游标 | 完成 | BAR 分配使用可回收、按 segment 命名空间的区间表；桥窗口钩子接收 segment 并通过对应 ECAM 读配置 |
 | 11 | 多 PCI segment 的配置空间/设备查找/requester 预留 | 完成 | x86 MCFG 逐 segment 枚举；config、find、location、requester lease 均带 segment |
 | 12 | 统一 IOMMU 框架缺失 | 部分完成 | 已有统一 provider 接口及 AMD-Vi/VT-d/SMMUv3/RISC-V 实现；AMD-Vi/VT-d/RISC-V 路由仍只覆盖 segment 0 |
 | 13 | AMD-Vi 仅被动 | 部分完成 | `amd_vi.c` 已启用 IOMMU 并注册 active provider；`amd_iommu_owner.c` 仍是 segment 0 的被动资源绑定 |
@@ -73,8 +73,8 @@
 
 ### 5. PCIe 拓扑、BAR 与 segment
 
-- `kernel/drivers/bus/pci_bus.c:692-704` 用可回收区间表替代旧的单调 BAR 游标；`:711-720` 的 `arch_pci_mmio_window_for_bus()` 允许平台按总线/桥暴露窗口。
-- `kernel/arch/x86_64/platform/pci_host.c:198-201` 明确记录当前桥窗口分配只覆盖 segment 0；`pci_allocate_mmio()` 的窗口钩子签名只有 `bus`，没有 `segment`。这是多 segment BAR 窗口的剩余边界。
+- `kernel/drivers/bus/pci_bus.c` 用可回收、按 segment 命名空间的区间表替代旧的单调 BAR 游标；`pci_allocate_mmio()` 和 `arch_pci_mmio_window_for_bus()` 均接收 `(segment, bus)`，同地址范围可在不同 segment 独立分配。
+- 桥窗口扫描移入通用 `pci_bridge_mmio_window()`，由平台传入 segment-aware config reader。x86 传入 `arch_pci_config_read32_segment()`，因此非零 segment 读取对应 ECAM，不再用 segment-zero HAL 解码；同时修正 bridge memory/prefetchable base/limit 寄存器的 `[31:20] <- [15:4]` 位移和 64 位类型位判断。主机 aperture 仍作为最终可达性边界。
 - `kernel/drivers/bus/pci_bus.c:60-109` 为非零 segment 提供弱 config 钩子；没有平台实现时失败关闭，不会别名到 segment 0。
 - `kernel/arch/x86_64/platform/pci_host.c:18-56` 维护最多 16 个 ECAM segment；`:149-180` 的读写路径按 segment 查表。
 - `kernel/arch/x86_64/boards/x86_64-pc/board.c:183-206` 与 `qemu-virt-x86_64/board.c` 都遍历 MCFG 条目并调用 `pci_enumerate_segment()`。
@@ -132,11 +132,10 @@
 以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
 
 1. **AMD-Vi/VT-d/RISC-V 的非零 segment 路由**：provider 接口带 segment，但这三个 `routes()` 仍只接受 segment 0；SMMUv3 已按 IORT segment 匹配。
-2. **segment 感知的 BAR 窗口分配**：`arch_pci_mmio_window_for_bus()` 只有 bus 参数；x86 桥窗口扫描注释明确只覆盖 segment 0。
-3. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
-4. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
-5. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-6. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+2. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
+3. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
+4. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+5. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -147,6 +146,7 @@
 | `make ARCH=aarch64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make -s test` | 通过，包含新增的 `pci_segment_test` |
 | `build/tmp/selftests/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
+| `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
 | `make ARCH=x86_64 BOARD=qemu-virt-x86_64 ABI=both BRINGUP=0 NET_STACK=lwip DRIVER_DEPLOYMENT=generic -j8 dev-build` | 通过，用户库 `a20_device_open_pci_segment()` 随 user 构建编译 |
 | `python3 tests/tools/tests/test_class_binding.py` | `class binding lifetime: PASS`，含 `testdev` / `testdev-1` / `testdev-2` 多实例发布与名称复用断言 |
 | `python3 tests/tools/tests/test_virtio_rng_lifecycle.py` | 通过 |
