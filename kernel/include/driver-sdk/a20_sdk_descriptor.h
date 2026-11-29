@@ -83,6 +83,23 @@ typedef struct a20_sdk_driver_match_desc {
     uint32_t device;
 } a20_sdk_driver_match_desc_t;
 
+#define A20_DRIVER_MATCH_TABLE_MAGIC 0x4132304DU /* "A20M" */
+#define A20_DRIVER_MATCH_TABLE_VERSION 1U
+#define A20_DRIVER_MAX_EXTRA_MATCH 8
+
+typedef struct a20_sdk_driver_match_table {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+    a20_sdk_driver_match_desc_t match[A20_DRIVER_MAX_EXTRA_MATCH];
+} a20_sdk_driver_match_table_t;
+
+A20_SDK_STATIC_ASSERT(sizeof(a20_sdk_driver_match_table_t) ==
+                      (4 * 4) + A20_DRIVER_MAX_EXTRA_MATCH *
+                      sizeof(a20_sdk_driver_match_desc_t),
+                      sdk_match_table_size);
+
 typedef struct a20_sdk_driver_descriptor {
     uint32_t magic;
     uint32_t version;
@@ -126,6 +143,15 @@ A20_SDK_STATIC_ASSERT(sizeof(a20_sdk_driver_descriptor_t) == 112, sdk_desc_size)
         .version = A20_DRIVER_ID_TABLE_VERSION,                             \
         .count   = (id_count),                                              \
         .ids     = { __VA_ARGS__ },                                         \
+    }
+
+#define A20_SDK_DRIVER_MATCH_TABLE(match_count, ...)                        \
+    static const a20_sdk_driver_match_table_t __a20_driver_match_table      \
+    __attribute__((used, section(".a20drvm"))) = {                          \
+        .magic   = A20_DRIVER_MATCH_TABLE_MAGIC,                            \
+        .version = A20_DRIVER_MATCH_TABLE_VERSION,                          \
+        .count   = (match_count),                                           \
+        .match   = { __VA_ARGS__ },                                         \
     }
 
 #endif /* !_DRIVERS_DRIVER_DESCRIPTOR_H */
