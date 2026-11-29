@@ -28,7 +28,7 @@
 | 12 | 统一 IOMMU 框架缺失 | 部分完成 | 已有统一 provider 接口及 AMD-Vi/VT-d/SMMUv3/RISC-V 实现；AMD-Vi/VT-d/RISC-V 路由仍只覆盖 segment 0 |
 | 13 | AMD-Vi 仅被动 | 部分完成 | `amd_vi.c` 已启用 IOMMU 并注册 active provider；`amd_iommu_owner.c` 仍是 segment 0 的被动资源绑定 |
 | 14 | SMMU 困在 Surface 目录 | 完成 | 通用 `arm_smmu_v3.c` 已存在并接入 `aarch64-efi`；Surface 专用 SMMU 仅保留平台 glue |
-| 15 | 用户态非零 PCI segment ABI | 保留边界 | capability open 与 native syscall 仍固定 segment 0，显式返回 `-EOPNOTSUPP` |
+| 15 | 用户态非零 PCI segment ABI | 完成 | native `device_open` 的保留字段改为 segment，capability lookup/BME/IOMMU 全程携带 segment |
 | 16 | drvmod 模块永久 pinned | 部分完成 | SDK v1/v2 且只导入受管符号的模块可卸载；内部 ABI 模块仍按设计常驻 |
 | 17 | 内部 ABI v13 破坏性变更 | 部分完成 | 不再静默跨界读取：loader 在解析前按 ABI 拒绝旧模块；但内部 ABI 仍要求重编译 |
 | 18 | SDK v1 能力缺口 | 完成 | SDK v2 增加 DMA domain/SG、IRQ drain、PCI config/MSI-X、workqueue/fence，v1 保持源码兼容 |
@@ -90,7 +90,7 @@
    - `kernel/drivers/iommu/intel_vtd.c:493-496`
    - `kernel/drivers/core/riscv_iommu.c:1122-1125`
 4. `kernel/drivers/core/amd_iommu_owner.c:16-18` 仍声明 passive binding；`:158`、`:187` 只收集 segment 0 的 IVRS unit，`owner_pci_read()` 在 `:87-89` 拒绝非零 segment。
-5. 用户态 capability ABI 仍固定 segment 0：`kernel/drivers/core/device_cap.c:200-216` 对非零 segment 返回 `-EOPNOTSUPP`，`kernel/abi/native/sys_native_device.c:461` 传 0。因此“用户态非零 segment”是明确未实现，而不是静默别名。
+5. 用户态 capability ABI 已携带 segment：`a20_device_open_args_t` 的原保留字段改为 `segment`（布局和 version 1 不变），native syscall 校验 16 位范围后调用 `device_cap_open_pci(segment, ...)`。capability 使用 segment-aware lookup，并把同一 segment 用于 bus-master 控制、IOMMU provider 路由和 map/unmap；用户库提供 `a20_device_open_pci_segment()`。
 
 ### 6. IOMMU provider 与 AMD-Vi/SMMU
 
@@ -131,13 +131,12 @@
 
 以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
 
-1. **用户态非零 PCI segment**：capability ABI 和 native syscall 只传 segment 0；内核侧的 segment lease 已就绪，但用户 ABI 未扩展。
-2. **AMD-Vi/VT-d/RISC-V 的非零 segment 路由**：provider 接口带 segment，但这三个 `routes()` 仍只接受 segment 0；SMMUv3 已按 IORT segment 匹配。
-3. **segment 感知的 BAR 窗口分配**：`arch_pci_mmio_window_for_bus()` 只有 bus 参数；x86 桥窗口扫描注释明确只覆盖 segment 0。
-4. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
-5. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
-6. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-7. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+1. **AMD-Vi/VT-d/RISC-V 的非零 segment 路由**：provider 接口带 segment，但这三个 `routes()` 仍只接受 segment 0；SMMUv3 已按 IORT segment 匹配。
+2. **segment 感知的 BAR 窗口分配**：`arch_pci_mmio_window_for_bus()` 只有 bus 参数；x86 桥窗口扫描注释明确只覆盖 segment 0。
+3. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
+4. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
+5. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+6. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -146,7 +145,9 @@
 | `make ARCH=x86_64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make ARCH=riscv64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make ARCH=aarch64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
-| `make -s test` | 通过 |
+| `make -s test` | 通过，包含新增的 `pci_segment_test` |
+| `build/tmp/selftests/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
+| `make ARCH=x86_64 BOARD=qemu-virt-x86_64 ABI=both BRINGUP=0 NET_STACK=lwip DRIVER_DEPLOYMENT=generic -j8 dev-build` | 通过，用户库 `a20_device_open_pci_segment()` 随 user 构建编译 |
 | `python3 tests/tools/tests/test_class_binding.py` | `class binding lifetime: PASS`，含 `testdev` / `testdev-1` / `testdev-2` 多实例发布与名称复用断言 |
 | `python3 tests/tools/tests/test_virtio_rng_lifecycle.py` | 通过 |
 | `python3 tests/tools/tests/test_virtio_console_lifecycle.py` | 通过 |
@@ -158,4 +159,4 @@
 | `make check-driver-dma-paths` | `DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1` |
 | `make check-acpi-hotplug` | `ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1 crs_changed=1 firmware_rebind=1` |
 
-这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名、vinput 通用 virtio 身份匹配和 DMA 源码门禁改动；不把未运行的非零 segment 用户 ABI 或 AMD-Vi/VT-d 多 segment 路由算作已验证。
+这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名、vinput 通用 virtio 身份匹配、用户态非零 PCI segment ABI 和 DMA 源码门禁改动。`pci_segment_test` 验证了 ABI 字段/范围检查以及 `device_cap_open_pci()` 向 lookup/requester 传递同一 segment；AMD-Vi/VT-d 的多 segment 路由仍未实现，不在此验证范围内。

@@ -1,7 +1,7 @@
 # Bounded, host-only tests. No QEMU, Rust, downloads or cross compiler.
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=gnu99 -O2 -Wall -Wextra
-SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test
+SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test
 SELFTEST_BINS := $(addprefix $(TMPDIR)/selftests/,$(SELFTEST_NAMES))
 
 include tools/mk/manifests.mk
@@ -22,6 +22,23 @@ $(TMPDIR)/selftests/iova_allocator_test: selftests/iova_allocator_test.c \
 		kernel/drivers/core/iova.c kernel/include/drivers/core/iova.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -Ikernel/include -Ikernel $^ -o $@
+
+# Native device_open segment validation and capability lookup propagation.
+# device_cap.c is linked with function sections so only the exercised
+# capability path and its stubs are retained.
+$(TMPDIR)/selftests/pci_segment_test: selftests/pci_segment_test.c \
+		kernel/drivers/core/device_cap.c \
+		kernel/abi/native/device_open_validate.h \
+		kernel/include/abi/native/types.h \
+		kernel/drivers/core/device_cap.h \
+		kernel/include/drivers/bus/pci_bus.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-ffunction-sections -fdata-sections \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/pci_segment_test.c kernel/drivers/core/device_cap.c \
+		-Wl,--gc-sections -o $@
 
 -include $(SELFTEST_BINS:=.d)
 

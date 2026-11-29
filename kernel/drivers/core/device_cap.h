@@ -32,9 +32,11 @@ void device_cap_get(void *cap);
 void device_cap_put(void *cap);
 
 /* Process-context lookup used by the native device_open syscall.  A PCI
- * function is selected by vendor/device/index; a raw MMIO device by the
- * physical base of one of its published resources.  Both paths fail closed
- * unless the function is user-owned or has no kernel driver bound. */
+ * function is selected by segment/vendor/device/index; a raw MMIO device by
+ * the physical base of one of its published resources.  Both paths fail
+ * closed unless the function is user-owned or has no kernel driver bound.
+ * The segment is retained by the capability and used for config access,
+ * bus-master control and IOMMU routing. */
 int device_cap_open_pci(uint16_t segment, uint16_t vendor, uint16_t device,
                         unsigned index, uint32_t rights, int owner_pid,
                         struct a20_device_cap **out);
