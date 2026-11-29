@@ -16,6 +16,7 @@
 #include "drvmod/reloc.h"
 #include "drvmod/export.h"
 #include "drvmod/lifecycle.h"
+#include "drvmod/unload_policy.h"
 
 #include "core/klog.h"
 #include "core/stdio.h"
@@ -1094,6 +1095,17 @@ int drvmod_load_and_init(int fd, const char *name)
     return ret;
 }
 
+/* User-initiated unload is limited to the managed SDK contract.  The
+ * loader keeps drvmod_unload_locked() for its own failed-entry rollback, which
+ * must still reclaim a partially initialized image. */
+static int drvmod_unload_user_locked(drv_module_t *m)
+{
+    int policy = drvmod_user_unload_policy(m->unloadable);
+    if (policy)
+        return policy;
+    return drvmod_unload_locked(m);
+}
+
 int drvmod_unload(int id)
 {
     int ret = -ENOENT;
@@ -1101,7 +1113,7 @@ int drvmod_unload(int id)
     for (drv_module_t *m = drv_modules; m; m = m->next) {
         if (m->id != id)
             continue;
-        ret = drvmod_unload_locked(m);
+        ret = drvmod_unload_user_locked(m);
         break;
     }
     driver_lifecycle_end();
@@ -1117,7 +1129,7 @@ int drvmod_unload_by_name(const char *name)
     for (drv_module_t *m = drv_modules; m; m = m->next) {
         if (strcmp(m->name, name) != 0 && strcmp(m->package, name) != 0)
             continue;
-        ret = drvmod_unload_locked(m);
+        ret = drvmod_unload_user_locked(m);
         break;
     }
     driver_lifecycle_end();
@@ -1145,8 +1157,7 @@ int drvmod_list(char *buf, size_t sz)
         int n = snprintf(buf + off, sz - off,
                          "%s %u 0 %d 0 %s 0x%lx\n",
                          m->name, (unsigned)m->total_size,
-                         m->state == DRVMOD_ACTIVE && !m->unloadable &&
-                         !m->drivers ? 0 : -1,
+                         m->unloadable ? 0 : -1,
                          state,
                          (unsigned long)m->base);
         if (n < 0)
