@@ -3,8 +3,9 @@
  * virtio-blk driver (M4, mainstream hybrid form).
  *
  * Spawns ubd-rv.a20drv (which attaches its ring to the kernel block proxy and
- * causes /ubd to be mounted as FAT32), then:
- *   1. verifies /ubd/big.bin exists (filesystem read through the driver);
+ * lets the kernel choose the mountpoint), then:
+ *   1. verifies big.bin exists in the configured /ubd or the dynamic
+ *      /udisk<instance> mount (filesystem read through the driver);
  *   2. reads it 5x, reporting MB/s — the first read is cold (through the
  *      user driver), later reads should be page-cache warm (the kernel
  *      page cache absorbs the user-driver path, the mainstream claim).
@@ -20,7 +21,6 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#define BIG_PATH  "/ubd/big.bin"
 #define BIG_SIZE  (4u * 1024 * 1024)
 #define READS     5
 #define CHUNK     (1024u * 1024)
@@ -32,46 +32,54 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-int main(void)
+/* The kernel honors a20.udisk.mount= when present and otherwise mounts each
+ * backend at /udisk<instance>.  Probe both contracts so the test does not
+ * depend on a singleton mount path. */
+static const char *find_big(int tries)
 {
-    /* 1. The unified driver manager auto-spawns ubd when the user-reserved
-     *    virtio-blk slot is present (the driver's device).  If /ubd is not
-     *    mounted yet, fall back to spawning the driver on demand. */
-    int mounted = 0;
-    for (int i = 0; i < 500; i++) {
-        struct stat st;
-        if (stat(BIG_PATH, &st) == 0) { mounted = 1; break; }
+    static const char *const candidates[] = {
+        "/ubd/big.bin", "/udisk1/big.bin", "/udisk2/big.bin",
+        "/udisk3/big.bin", "/udisk4/big.bin",
+    };
+    for (int i = 0; i < tries; i++) {
+        for (unsigned c = 0; c < sizeof(candidates) / sizeof(candidates[0]); c++) {
+            struct stat st;
+            if (stat(candidates[c], &st) == 0)
+                return candidates[c];
+        }
         usleep(20000);
     }
-    if (!mounted) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            execl(A20_NATIVE_BIN("ubd") ".a20drv", "ubd", (char *)0);
-            _exit(90);
-        }
-        for (int i = 0; i < 500; i++) {
-            struct stat st;
-            if (stat(BIG_PATH, &st) == 0) { mounted = 1; break; }
-            usleep(20000);
-        }
-    }
+    return NULL;
+}
 
-    /* 2. /ubd must be mounted after the driver attaches. */
-    if (!mounted) {
-        printf("UBD_FS: FAIL /ubd/big.bin not visible\n");
+int main(void)
+{
+    /* 1. The unified driver manager owns the ubd service and injects its
+     *    device capability through StartInfo; this test only observes the
+     *    resulting mount, it never starts the hardware service itself. */
+    const char *big_path = find_big(1000);
+
+    /* 2. The chosen mount must be present after the driver attaches. */
+    if (!big_path) {
+        printf("UBD_FS: FAIL big.bin not visible\n");
         return 1;
     }
-    printf("UBD_FS: /ubd mounted, big.bin present (size=%u)\n", BIG_SIZE);
+    printf("UBD_FS: %s mounted, big.bin present (size=%u)\n", big_path,
+           BIG_SIZE);
 
     /* 3. Read it repeatedly, timing each pass. */
     static char buf[CHUNK];
     uint64_t best = ~0ull;
     for (int pass = 0; pass < READS; pass++) {
-        int fd = open(BIG_PATH, O_RDONLY);
+        printf("UBD_FS: pass#%d open %s\n", pass + 1, big_path);
+        fflush(stdout);
+        int fd = open(big_path, O_RDONLY);
         if (fd < 0) {
             printf("UBD_FS: FAIL open\n");
             return 2;
         }
+        printf("UBD_FS: pass#%d fd=%d reading\n", pass + 1, fd);
+        fflush(stdout);
         uint64_t t0 = now_ns();
         uint64_t total = 0;
         int ok = 1;

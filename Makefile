@@ -1,11 +1,21 @@
 # A20OS top-level build
 
-# Accept the previous direct-make board selector. Instance manifests select
-# the arm-pc family and its machine separately.
+# Accept the previous direct-make board selector.  Surface is now a machine
+# profile on the generic AArch64 EFI board.
 ifeq ($(BOARD),surface-laptop-7)
-override BOARD := arm-pc
-ARM_PC_MACHINE ?= surface-laptop-7
+override BOARD := aarch64-efi
+MACHINE_PROFILE := surface-laptop-7
 endif
+ifeq ($(BOARD),arm-pc)
+$(error arm-pc has been replaced by BOARD=aarch64-efi MACHINE_PROFILE=surface-laptop-7)
+endif
+SURFACE_PLATFORM_DIR = $(KERNEL_DIR)/drivers/platform/surface-laptop-7
+WCN7850_DIR = $(KERNEL_DIR)/drivers/net/wireless/wcn7850
+MACHINE_PROFILE ?= generic
+SURFACE_PLATFORM_SRCS = $(addprefix $(SURFACE_PLATFORM_DIR)/, \
+    machine.c surface_drvmod.c surface_clocks.c surface_pinctrl.c \
+    surface_reset.c surface_smmu.c surface_smmu_mmio.c \
+    surface_wcn_mmio_policy.c)
 
 # ================================================================
 # Host tools and platform defaults
@@ -144,7 +154,7 @@ $(error WIFI_RTW89=1 requires ARCH=x86_64 RAMFS_USER=1)
 endif
 endif
 ifeq ($(WIFI_WCN7850),1)
-ifneq ($(ARCH):$(BOARD):$(ARM_PC_MACHINE):$(DRIVER_DEPLOYMENT):$(RAMFS_USER):$(SURFACE_DRIVERS):$(RAMFS_DISTRO),aarch64:arm-pc:surface-laptop-7:generic:1:1:1)
+ifneq ($(ARCH):$(MACHINE_PROFILE):$(DRIVER_DEPLOYMENT):$(RAMFS_USER):$(SURFACE_DRIVERS):$(RAMFS_DISTRO),aarch64:surface-laptop-7:generic:1:1:1)
 $(error WIFI_WCN7850=1 requires Surface Laptop 7, generic drivers, RAMFS_USER=1, SURFACE_DRIVERS=1 and RAMFS_DISTRO=1)
 endif
 endif
@@ -1375,7 +1385,7 @@ USER_BUILD_CHECK_DIRS = $(wildcard user/init.c user/cmds user/arch user/init_com
                         user/extra/fastfetch_gen_headers.sh user/diagnostics packages/overlay/xfce) \
                         $(if $(filter 1,$(WIFI_RTW89)),user/wifi user/external/rtw89 tools/drivers/build_rtw89.py) \
                         $(if $(filter 1,$(WIFI_WCN7850)),user/wifi user/external/rtw89 tools/drivers/build_wifi_station.py tools/drivers/pack_wcn7850_phy.py \
-                             $(ARM_PC_MACHINE_DIR)/pcie_phy_table.h $(ARM_PC_MACHINE_DIR)/qmp-phy-COPYING)
+                             $(SURFACE_PLATFORM_DIR)/pcie_phy_table.h $(SURFACE_PLATFORM_DIR)/qmp-phy-COPYING)
 NATIVE_TAG_riscv64     := rv
 NATIVE_TAG_loongarch64 := la
 NATIVE_TAG_loongarch32 := la32
@@ -2583,7 +2593,7 @@ KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
              $(wildcard $(KERNEL_DIR)/drvmod/*.c) \
              $(KERNEL_DIR)/arch/common/module_reloc.c $(KERNEL_DIR)/arch/common/elf_reloc.c \
              $(DRIVER_KERNEL_SRCS) \
-             $(if $(filter arm-pc,$(BOARD)),$(ARM_PC_MACHINE_SRCS),$(wildcard $(BOARD_DRIVER_DIR)/*.c)) \
+             $(if $(filter surface-laptop-7,$(MACHINE_PROFILE)),$(SURFACE_PLATFORM_SRCS),$(wildcard $(BOARD_DRIVER_DIR)/*.c)) \
              $(wildcard $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)/*.c) \
              $(ABI_SRCS) \
              $(wildcard $(KERNEL_DIR)/syscall/*.c) \
@@ -3659,20 +3669,20 @@ CFLAGS += -DCONFIG_RAMFS_RT_TESTS
 endif
 RAMFS_USER_BLOB_DIR := $(BUILD_DIR)/rootfs-user
 ifeq ($(SURFACE_GUI),1)
-ifneq ($(BOARD):$(ARM_PC_MACHINE):$(RAMFS_USER),arm-pc:surface-laptop-7:1)
+ifneq ($(MACHINE_PROFILE):$(RAMFS_USER),surface-laptop-7:1)
 $(error SURFACE_GUI=1 requires the Surface Laptop 7 RAMFS)
 endif
 CFLAGS += -DCONFIG_SURFACE_GUI
 RAMFS_USER_PROGRAMS += gui-test
 endif
 ifeq ($(SURFACE_DRIVERS),1)
-ifneq ($(BOARD):$(ARM_PC_MACHINE),arm-pc:surface-laptop-7)
-$(error SURFACE_DRIVERS=1 requires the Surface Laptop 7 board)
+ifneq ($(MACHINE_PROFILE),surface-laptop-7)
+$(error SURFACE_DRIVERS=1 requires the surface-laptop-7 machine profile)
 endif
 CFLAGS += -DCONFIG_SURFACE_DRIVERS
 endif
 ifeq ($(SURFACE_TOUCHPAD),1)
-ifneq ($(BOARD):$(ARM_PC_MACHINE):$(SURFACE_DRIVERS),arm-pc:surface-laptop-7:1)
+ifneq ($(MACHINE_PROFILE):$(SURFACE_DRIVERS),surface-laptop-7:1)
 $(error SURFACE_TOUCHPAD=1 requires the Surface Laptop 7 drivers)
 endif
 CFLAGS += -DCONFIG_SURFACE_TOUCHPAD

@@ -96,10 +96,8 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
     if k.wifi_rtw89 and k.driver_deployment != "embedded" and (
             not k.ramfs_distro or "rtw89-pci" not in (r.drivers or ())):
         e.append("generic RTL8852BE requires a distro root with rtw89-pci in rootfs.drivers")
-    if inst.board == "arm-pc" and m.platform != "surface-laptop-7":
-        e.append("arm-pc requires machine.platform = surface-laptop-7")
-    if m.platform is not None and inst.board != "arm-pc":
-        e.append("machine.platform requires board = arm-pc")
+    if m.platform is not None and inst.board != "aarch64-efi":
+        e.append("machine.platform requires board = aarch64-efi")
     if m.platform == "surface-laptop-7" and k.driver_deployment not in (None, "generic"):
         e.append("Surface Laptop 7 requires generic driver deployment")
     if k.wifi_wcn7850 and (inst.arch != "aarch64" or m.platform != "surface-laptop-7" or
@@ -518,8 +516,10 @@ def _validate_board_sections(inst: Instance, e: list[str], repo_root: Path) -> N
                          "target.media_device, since the image is meant to be "
                          "written to a disk")
         case "uefi-image":
-            if inst.board not in ("virtualbox-aarch64", "arm-pc"):
-                e.append("package.kind uefi-image: requires virtualbox-aarch64 or arm-pc")
+            if inst.board not in ("virtualbox-aarch64", "aarch64-efi"):
+                e.append("package.kind uefi-image: requires virtualbox-aarch64 or aarch64-efi")
+            if inst.board == "aarch64-efi" and inst.machine.platform != "surface-laptop-7":
+                e.append("aarch64-efi uefi-image requires machine.platform = surface-laptop-7")
             variant = p.variant or "default"
             if inst.machine.platform == "surface-laptop-7":
                 if variant not in ("text", "gui", "drivers", "world"):

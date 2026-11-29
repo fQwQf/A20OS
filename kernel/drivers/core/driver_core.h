@@ -14,6 +14,7 @@
 #include "core/types.h"
 #include "firmware/node.h"
 #include "core/defs.h"
+#include "core/sync.h"
 #include "drivers/driver_descriptor.h"
 /* For CLASS_DEVICE_NAME_MAX (the class-device publication object and the
  * devfs_name field of device_t must agree on the name length). */
@@ -149,6 +150,15 @@ typedef struct device {
     struct device *parent_reference; /* Core lifetime pin, released at final put. */
     void (*release)(struct device *);
     int                probe_error; /* last probe result; -EPROBE_DEFER is retriable */
+    /* Per-binding lifecycle lock.  Registry mutations remain serialized by the
+     * core mutex; this lock is the object-local gate that a future parallel
+     * probe path can hold independently.  Appended last so existing field
+     * offsets stay stable for module ABIs. */
+    mutex_t            lifecycle_lock;
+    /* Set while drv->probe() runs with the global lifecycle mutex released.
+     * Registry teardown observes it and refuses to start an unbind rather
+     * than blocking on a probe that may itself need a registry API. */
+    unsigned           probe_active;
 } device_t;
 
 /* Lifecycle observation only; callers pin metadata and use a discovery
@@ -409,6 +419,11 @@ int device_add_dependency(device_t *consumer, device_t *provider);
 device_t *device_find_get_by_firmware(const fw_node_t *node);
 device_t *device_find_get_by_firmware_id(const char *id);
 device_t *device_find_get_by_mmio(uint64_t physical);
+/* Same lookup restricted to devices published on @bus.  Firmware-owned
+ * resources and the transport child created on top of them share an MMIO
+ * base; board policy must act on the canonical platform device, while a
+ * capability open may bind the richer transport object. */
+device_t *device_find_get_by_mmio_bus(uint64_t physical, const bus_type_t *bus);
 void *arch_device_map_mmio(uint64_t physical, size_t size, uint32_t flags);
 void arch_device_unmap_mmio(void *address, size_t size);
 /* Task-context topology/binding coordination; does not suppress probes.
@@ -466,6 +481,10 @@ void driver_manager_init(void);
 
 /* Activate a single driver package from the store (used by rescan). */
 int driver_manager_activate(const char *store_path);
+
+/* Activate an installed package by base name, resolving the runtime or
+ * distro store.  Used by drvctl so install takes effect immediately. */
+int driver_manager_activate_package(const char *name);
 
 /* Spawn a user-service driver as a native user process. */
 int driver_manager_spawn_user(const char *path);

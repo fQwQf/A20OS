@@ -45,7 +45,7 @@ USB HCD 应准确实现 `port_connected` 和 `abort_slot`。`abort_slot` 必须�
 
 ### PCI
 
-PCI 枚举器维护以 BDF（bus/device/function）为身份的稳定 `device_t` 记录。`pci_rescan()` 将当前 ECAM 配置空间与已发布设备集合对账：新 function 自动 ADD，消失的 function 自动 REMOVE，同一 BDF 的 vendor/device 改变则先 REMOVE 再 ADD。REMOVE 失败时保留旧记录和占用，不将槽标为空闲或发布新身份；修复停止条件后再次 rescan 可重试。
+PCI 枚举器维护以 segment/BDF 为身份的稳定 `device_t` 记录；记录按需分配且地址稳定，设备消失后仅在外部引用归零时复用。BAR 分配使用可回收区间分配器（`arch_pci_mmio_window_for_bus()` 可暴露每个 Root Port/桥的窗口），不再依赖单调递增游标；设备移除时释放其 host 分配的 BAR 区间。`pci_rescan()` 将当前 ECAM 配置空间与已发布设备集合对账：新 function 自动 ADD，消失的 function 自动 REMOVE，同一 BDF 的 vendor/device 改变则先 REMOVE 再 ADD。REMOVE 失败时保留旧记录和占用，不将槽标为空闲或发布新身份；修复停止条件后再次 rescan 可重试。
 
 PCIe slot controller 或平台热插拔通知的处理者应在进程上下文调用 `pci_rescan()`，而非在 IRQ 中扫描 ECAM。目前通用 PCI 层不假定所有平台都有统一的 PCIe hot-plug controller，因此不自行高频轮询完整 ECAM 范围。
 
@@ -61,6 +61,8 @@ VirtIO-MMIO 与固定 platform device 通常不是物理可热插拔总线；若
 4. 注册表成员关系、device 引用、offline 和 fence terminal 均不能单独证明硬件已停。停止/失效失败不能释放页面或复用同一硬件身份。
 
 总线检查 REMOVE 返回值，失败不丢弃记录、协议存储或地址占用。成功后也不直接 free 仍有引用的 device；最终 device_put 执行 release，解绑后清除已失效的借用指针。IRQ/URB producer 停止后，还须确认在途回调已返回；在回调中只检查 ready 不能代替代码/context 和 request 的寿命保证。
+
+统一驱动管理器在启动时只解析运行时 DriverStore 的 `.a20drv` 描述符并建立无固定条数上限的索引；无匹配表的模块在启动期激活，带匹配表的模块在对应设备出现后按需加载。`device_hotplug(ADD)` 在设备没有绑定驱动时调用 `driver_manager_device_added()`，由管理器激活索引中匹配的包，因此 `drvctl install` 写入的模块不再需要等下一次重启。早期 DriverStore 仍按启动依赖整包加载。
 
 可加载 `.a20drv` 模块的 `DriverEntry` 仍然只注册 `driver_t`。模块在设备不存在时保持已注册状态；以后设备热插入时，`device_hotplug(ADD)` 会自动匹配并调用它的 `probe`。当前已成功注册的模块会被 pin，不支持运行期卸载或替换模块本身；热插拔针对设备实例，不等同于模块热更新。
 

@@ -1,0 +1,19 @@
+name = "smoke-vtd-x86_64"
+description = "Intel VT-d translation: root/context tables, four-level IOVA map and EDU DMA roundtrip"
+arch = "x86_64"
+abi = "linux"
+
+[kernel]
+bringup = true
+
+[machine]
+memory = "1G"
+smp = 1
+extra_qemu = ["-machine", "q35", "-device", "intel-iommu", "-device", "edu", "-append", "driver.runtime_test=1 driver.vtd_test=1"]
+
+[test]
+expect = ["DRIVER_VTD: PASS attach=1 map=1 dma=1 unmap=1 detach=1", "DRIVER_RUNTIME: PASS"]
+timeout = "60s"
+
+[net]
+stack = "native"

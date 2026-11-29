@@ -9,9 +9,13 @@
 
 DRIVER_CORE_SRCS := \
     $(wildcard $(KERNEL_DIR)/drivers/core/*.c) \
-    $(KERNEL_DIR)/drivers/iommu/core.c \
+    $(wildcard $(KERNEL_DIR)/drivers/iommu/*.c) \
     $(wildcard $(KERNEL_DIR)/drivers/bus/*.c) \
-    $(wildcard $(KERNEL_DIR)/drivers/irqchip/*.c)
+    $(wildcard $(KERNEL_DIR)/drivers/irqchip/*.c) \
+    $(wildcard $(KERNEL_DIR)/drivers/clk/*.c) \
+    $(wildcard $(KERNEL_DIR)/drivers/reset/*.c) \
+    $(wildcard $(KERNEL_DIR)/drivers/pinctrl/*.c) \
+    $(KERNEL_DIR)/drivers/gpio/gpio_core.c
 
 # Kernel services, not migratable device drivers. They provide the substrate
 # used by optional .a20drv packages and remain in the image.

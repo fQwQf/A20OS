@@ -13,6 +13,15 @@
 #include "proc/proc.h"
 #endif
 
+/* Host-side extraction tests compile production lock users as an ordinary
+ * process; privileged IRQ instructions must become no-ops after the real
+ * arch header has supplied its inline definitions. */
+#if CONFIG_LOCK_HOST_TEST
+#define arch_local_irq_disable() ((void)0)
+#define arch_local_irq_enable() ((void)0)
+#define arch_irqs_enabled() 0
+#endif
+
 struct task_t;
 extern struct task_t *proc_current(void);
 extern int proc_task_pid(const void *task);
@@ -308,7 +317,9 @@ static inline void spin_lock_at(spinlock_t *lock, uintptr_t caller_ra) {
                            (unsigned long)waiter_ra, spins,
                            (unsigned long)(elapsed * 1000 / TICKS_PER_SEC));
                     if (owner == cur) {
+#ifndef CONFIG_DRIVER_MODULE
                         extern void kallsyms_print(uint64_t addr);
+#endif
                         struct backtrace_frame frames[32];
                         uint64_t fp =
                             (uint64_t)(uintptr_t)__builtin_frame_address(0);
@@ -318,7 +329,9 @@ static inline void spin_lock_at(spinlock_t *lock, uintptr_t caller_ra) {
                         for (int i = 0; i < n && i < 32; i++) {
                             printf("    [%d] pc=0x%lx ", i,
                                    (unsigned long)frames[i].pc);
+#ifndef CONFIG_DRIVER_MODULE
                             kallsyms_print(frames[i].pc);
+#endif
                             printf("\n");
                         }
                     }

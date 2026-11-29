@@ -180,7 +180,9 @@ static int geni_remove(device_t *dev) {
 }
 
 static const firmware_device_id_t geni_ids[] = {
-    {.id = "a20,romulus13-geni-i2c"}, {0},
+    {.id = "qcom,geni-i2c"},
+    {.id = "a20,romulus13-geni-i2c"},
+    {0},
 };
 
 static const driver_t geni_driver = {

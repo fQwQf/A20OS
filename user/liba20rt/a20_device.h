@@ -90,6 +90,10 @@ static inline a20_status_t a20_device_block_attach(a20_handle_t ring_vmo,
     args._pad         = 0;
     args.capacity     = capacity;
     args.out_doorbell = 0;
+    args.out_instance = 0;
+    args._pad2        = 0;
+    args.device_cap   = A20_HANDLE_NULL;
+    args.flags        = 0;
     a20_status_t r = a20_syscall6(A20_SYS_device_block_attach,
                                   (uint64_t)&args, 0, 0, 0, 0, 0);
     if (a20_status_is_ok(r) && out_doorbell)
@@ -97,9 +101,68 @@ static inline a20_status_t a20_device_block_attach(a20_handle_t ring_vmo,
     return r;
 }
 
+static inline a20_status_t a20_device_block_attach_instance(
+    a20_handle_t ring_vmo, uint64_t capacity, a20_handle_t *out_doorbell,
+    uint32_t *out_instance)
+{
+    a20_device_block_attach_args_t args;
+    args.size         = sizeof(args);
+    args.version      = 1;
+    args.ring_vmo     = ring_vmo;
+    args._pad         = 0;
+    args.capacity     = capacity;
+    args.out_doorbell = 0;
+    args.out_instance = 0;
+    args._pad2        = 0;
+    args.device_cap   = A20_HANDLE_NULL;
+    args.flags        = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_block_attach,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r)) {
+        if (out_doorbell)
+            *out_doorbell = (a20_handle_t)args.out_doorbell;
+        if (out_instance)
+            *out_instance = args.out_instance;
+    }
+    return r;
+}
+
+static inline a20_status_t a20_device_block_attach_instance_cap(
+    a20_handle_t ring_vmo, uint64_t capacity, a20_handle_t device_cap,
+    a20_handle_t *out_doorbell, uint32_t *out_instance)
+{
+    a20_device_block_attach_args_t args;
+    args.size         = sizeof(args);
+    args.version      = 1;
+    args.ring_vmo     = ring_vmo;
+    args._pad         = 0;
+    args.capacity     = capacity;
+    args.out_doorbell = 0;
+    args.out_instance = 0;
+    args._pad2        = 0;
+    args.device_cap   = device_cap;
+    args.flags        = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_block_attach,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r)) {
+        if (out_doorbell)
+            *out_doorbell = (a20_handle_t)args.out_doorbell;
+        if (out_instance)
+            *out_instance = args.out_instance;
+    }
+    return r;
+}
+
 static inline a20_status_t a20_device_block_complete(uint32_t n_done)
 {
     return a20_syscall6(A20_SYS_device_block_complete, n_done, 0, 0, 0, 0, 0);
+}
+
+static inline a20_status_t a20_device_block_complete_instance(uint32_t instance,
+                                                              uint32_t n_done)
+{
+    return a20_syscall6(A20_SYS_device_block_complete_instance,
+                        instance, n_done, 0, 0, 0, 0);
 }
 
 /* Exclusive ownership claim on a whitelisted user-owned device window
@@ -135,6 +198,143 @@ static inline a20_status_t a20_device_get_info(a20_device_info_args_t *info)
     info->version = 1;
     return a20_syscall6(A20_SYS_device_get_info,
                         (uint64_t)info, 0, 0, 0, 0, 0);
+}
+
+/* ---- Capability-bound device handles ---- */
+
+/* Open a PCI function or an MMIO device.  Success returns a handle whose
+ * authority is limited to @rights; every mapping, IRQ and DMA translation is
+ * torn down when the handle or the process goes away. */
+static inline a20_status_t a20_device_open(uint32_t bus, uint32_t vendor,
+                                           uint32_t device, uint32_t index,
+                                           uint32_t rights,
+                                           a20_handle_t *out_handle)
+{
+    a20_device_open_args_t args;
+    args.size = sizeof(args);
+    args.version = 1;
+    args.bus = bus;
+    args.rights = rights;
+    args.vendor = vendor;
+    args.device = device;
+    args.index = index;
+    args._pad = 0;
+    args.phys_base = 0;
+    args.length = 0;
+    args.out_handle = A20_HANDLE_NULL;
+    args._pad2 = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_open,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r) && out_handle)
+        *out_handle = args.out_handle;
+    return r;
+}
+
+static inline a20_status_t a20_device_open_mmio(uint64_t phys_base,
+                                                uint64_t length,
+                                                uint32_t rights,
+                                                a20_handle_t *out_handle)
+{
+    a20_device_open_args_t args;
+    args.size = sizeof(args);
+    args.version = 1;
+    args.bus = A20_DEVICE_BUS_MMIO;
+    args.rights = rights;
+    args.vendor = 0;
+    args.device = 0;
+    args.index = 0;
+    args._pad = 0;
+    args.phys_base = phys_base;
+    args.length = length;
+    args.out_handle = A20_HANDLE_NULL;
+    args._pad2 = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_open,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r) && out_handle)
+        *out_handle = args.out_handle;
+    return r;
+}
+
+static inline a20_status_t a20_device_get_resource(a20_handle_t device,
+                                                   uint32_t type,
+                                                   uint32_t index,
+                                                   a20_device_resource_args_t *out)
+{
+    if (!out)
+        return -A20_ERR_INVALID_ARGUMENT;
+    out->size = sizeof(*out);
+    out->version = 1;
+    out->device = device;
+    out->type = type;
+    out->index = index;
+    out->out_type = 0;
+    out->out_flags = 0;
+    out->out_start = 0;
+    out->out_size = 0;
+    out->_pad = 0;
+    return a20_syscall6(A20_SYS_device_get_resource,
+                        (uint64_t)out, 0, 0, 0, 0, 0);
+}
+
+static inline a20_status_t a20_device_map_resource(a20_handle_t device,
+                                                   uint32_t index,
+                                                   uint32_t prot,
+                                                   uint64_t *out_addr)
+{
+    a20_device_map_resource_args_t args;
+    args.size = sizeof(args);
+    args.version = 1;
+    args.device = device;
+    args.index = index;
+    args.prot = prot;
+    args.out_addr = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_map_resource,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r) && out_addr)
+        *out_addr = args.out_addr;
+    return r;
+}
+
+static inline a20_status_t a20_device_bind_irq(a20_handle_t device,
+                                               uint32_t index,
+                                               a20_handle_t queue,
+                                               uint64_t user_data)
+{
+    a20_device_bind_irq_args_t args;
+    args.size = sizeof(args);
+    args.version = 1;
+    args.device = device;
+    args.queue = queue;
+    args.index = index;
+    args._pad = 0;
+    args.user_data = user_data;
+    return a20_syscall6(A20_SYS_device_bind_irq,
+                        (uint64_t)&args, 0, 0, 0, 0, 0);
+}
+
+static inline a20_status_t a20_device_map_dma(a20_handle_t device,
+                                              a20_handle_t vmo,
+                                              uint32_t flags,
+                                              uint64_t *out_iova,
+                                              uint32_t *out_npages)
+{
+    a20_device_map_dma_args_t args;
+    args.size = sizeof(args);
+    args.version = 1;
+    args.device = device;
+    args.vmo = vmo;
+    args.flags = flags;
+    args.out_npages = 0;
+    args.out_iova = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_map_dma,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r)) {
+        if (out_iova)
+            *out_iova = args.out_iova;
+        if (out_npages)
+            *out_npages = args.out_npages;
+    }
+    return r;
 }
 
 #endif

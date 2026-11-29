@@ -22,7 +22,7 @@ def derive_make_vars(inst: Instance) -> list[str]:
     k, l, m, g, n, r, t = (inst.kernel, inst.log, inst.machine, inst.gui,
                            inst.net, inst.rootfs, inst.test)
     if m.platform is not None:
-        v.append(f"ARM_PC_MACHINE={m.platform}")
+        v.append(f"MACHINE_PROFILE={m.platform}")
     if inst.abi is not None:
         v.append(f"ABI={inst.abi}")
     if k.profile is not None:

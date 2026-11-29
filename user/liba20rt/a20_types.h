@@ -297,6 +297,11 @@ typedef struct a20_start_info {
 
     uint64_t bootstrap_data;
     uint64_t bootstrap_size;
+
+    /* Capability-bound device handle injected by driver_manager for a
+     * hardware service; A20_HANDLE_NULL when the service must discover it. */
+    a20_handle_t device_cap;
+    uint32_t _pad_device_cap;
 } a20_start_info_t;
 
 #define A20_NATIVE_FD_HANDLE_BASE 64u
@@ -1288,6 +1293,82 @@ typedef struct a20_device_info_args {
     uint64_t       out_fault_iova;
 } a20_device_info_args_t;
 
+/* ---- Capability-bound device handles ---- */
+
+#define A20_DEVICE_BUS_PCI  0U
+#define A20_DEVICE_BUS_MMIO 1U
+
+/* Matches kernel enum resource_type for a20_device_get_resource(). */
+#define A20_DEVICE_RES_IRQ    1U
+#define A20_DEVICE_RES_MMIO   2U
+#define A20_DEVICE_RES_DMA    3U
+#define A20_DEVICE_RES_MEM    4U
+#define A20_DEVICE_RES_IOPORT 5U
+
+#define A20_DEVICE_RIGHT_MMIO (1U << 0)
+#define A20_DEVICE_RIGHT_IRQ  (1U << 1)
+#define A20_DEVICE_RIGHT_DMA  (1U << 2)
+#define A20_DEVICE_RIGHT_CFG  (1U << 3)
+#define A20_DEVICE_RIGHT_ALL  (A20_DEVICE_RIGHT_MMIO | A20_DEVICE_RIGHT_IRQ | \
+                               A20_DEVICE_RIGHT_DMA | A20_DEVICE_RIGHT_CFG)
+
+typedef struct a20_device_open_args {
+    uint32_t       size;
+    uint32_t       version;
+    uint32_t       bus;
+    uint32_t       rights;
+    uint32_t       vendor;
+    uint32_t       device;
+    uint32_t       index;
+    uint32_t       _pad;
+    uint64_t       phys_base;
+    uint64_t       length;
+    a20_handle_t   out_handle;
+    uint32_t       _pad2;
+} a20_device_open_args_t;
+
+typedef struct a20_device_resource_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    uint32_t       type;
+    uint32_t       index;
+    uint32_t       out_type;
+    uint32_t       out_flags;
+    uint64_t       out_start;
+    uint64_t       out_size;
+    uint64_t       _pad;
+} a20_device_resource_args_t;
+
+typedef struct a20_device_map_resource_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    uint32_t       index;
+    uint32_t       prot;
+    uint64_t       out_addr;
+} a20_device_map_resource_args_t;
+
+typedef struct a20_device_bind_irq_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    a20_handle_t   queue;
+    uint32_t       index;
+    uint32_t       _pad;
+    uint64_t       user_data;
+} a20_device_bind_irq_args_t;
+
+typedef struct a20_device_map_dma_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    a20_handle_t   vmo;
+    uint32_t       flags;
+    uint32_t       out_npages;
+    uint64_t       out_iova;
+} a20_device_map_dma_args_t;
+
 typedef struct a20_device_block_attach_args {
     uint32_t       size;
     uint32_t       version;
@@ -1295,6 +1376,10 @@ typedef struct a20_device_block_attach_args {
     uint32_t       _pad;
     uint64_t       capacity;
     uint64_t       out_doorbell;
+    uint32_t       out_instance;
+    uint32_t       _pad2;
+    a20_handle_t   device_cap;
+    uint32_t       flags;
 } a20_device_block_attach_args_t;
 
 /* ---- Message flags (channel_send / channel_recv) ---- */

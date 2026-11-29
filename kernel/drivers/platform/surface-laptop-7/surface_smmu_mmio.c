@@ -5,6 +5,9 @@
 #include "surface_pcie_smmu.h"
 #include "surface_usb.h"
 
+extern int surface_usb_try_read32(const volatile void *, uint32_t *);
+extern int surface_usb_try_write32(volatile void *, uint32_t);
+
 /* Firmware mediates this window at EL2. Keep the fault labels on the single
  * MMIO instructions; neither normal memory accesses nor SError are recoverable
  * through these accessors. The original caller receives -EIO on a rejection. */

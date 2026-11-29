@@ -964,7 +964,7 @@ static uint64_t exec_setup_native_abi(task_t *t,
                                stdin_h, stdout_h, stderr_h, self_h,
                                root_h, cwd_h, 0, registry_h,
                                bootstrap ? bootstrap->data : NULL,
-                               bootstrap ? bootstrap->size : 0);
+                               bootstrap ? bootstrap->size : 0, 0);
 }
 #endif /* CONFIG_ABI_NATIVE */
 

@@ -216,7 +216,7 @@ static int ht_grow(struct a20_ht_internal *ht)
 }
 #endif
 
-static const a20_rights_t a20_type_rights[A20_OBJ_HYP_VCPU + 1] = {
+static const a20_rights_t a20_type_rights[A20_OBJ_DEVICE_CAP + 1] = {
     [A20_OBJ_INVALID]          = 0,
     [A20_OBJ_HYP_VM] = A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_CONTROL |
                       A20_RIGHT_STAT | A20_RIGHT_DUP | A20_RIGHT_TRANSFER,
@@ -268,6 +268,9 @@ static const a20_rights_t a20_type_rights[A20_OBJ_HYP_VCPU + 1] = {
                                  A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL,
     [A20_OBJ_MONITOR]          = A20_RIGHT_READ | A20_RIGHT_STAT | A20_RIGHT_DUP |
                                  A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL,
+    [A20_OBJ_DEVICE_CAP]       = A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_MAP |
+                                 A20_RIGHT_STAT | A20_RIGHT_DUP |
+                                 A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL,
 };
 
 a20_rights_t a20_type_valid_rights(uint16_t type)
@@ -280,7 +283,7 @@ a20_rights_t a20_type_valid_rights(uint16_t type)
     )
         return 0;
 #endif
-    if (type > A20_OBJ_HYP_VCPU) return 0;
+    if (type > A20_OBJ_DEVICE_CAP) return 0;
     return a20_type_rights[type];
 }
 

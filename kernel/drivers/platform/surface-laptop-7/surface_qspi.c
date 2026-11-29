@@ -6,10 +6,14 @@
 #include "core/string.h"
 #include "core/timer.h"
 #include "drivers/core/driver_hwapi.h"
+#include "drivers/gpio.h"
+#include "drivers/iommu.h"
+#include "drivers/pinctrl.h"
 #include "mm/slab.h"
 #include "surface_qspi.h"
 #include "drivers/spi/geni-qspi.h"
 #include "surface_clocks.h"
+#include "surface_pinctrl.h"
 #include "surface_smmu.h"
 
 #ifdef CONFIG_SURFACE_TOUCHPAD
@@ -26,17 +30,19 @@
 #define GPI_APPS_MASK 0x3eU
 
 struct qspi_dma {
-    struct surface_smmu_route route;
+    struct iommu_stream_domain *iommu;
     void *base;
     uint64_t pa;
     size_t size;
+    bool provider_dma;
 };
 
 struct surface_qspi {
     struct geni_spi engine;
     volatile uint8_t *se_clock, *ahb_clock;
     struct surface_clock_client clocks;
-    volatile uint8_t *gpio65, *gpio76, *attention, *reset;
+    struct pinctrl *pinctrl;
+    struct gpio_desc *gpio[9];
     struct qspi_dma rings, payload;
     uint32_t rcg_saved;
     uint32_t pin_ctl[9], rail_data, reset_data;
@@ -87,70 +93,130 @@ static int enable_clocks(struct surface_qspi *bus)
     return update_rcg(rcg);
 }
 
-static volatile uint8_t *pin(const struct surface_qspi *bus, unsigned i)
+static unsigned pin_number(unsigned i)
 {
-    if (i < 3)
-        return bus->gpio65 + i * GPIO_STRIDE;
-    if (i < 7)
-        return bus->gpio76 + (i - 3U) * GPIO_STRIDE;
-    return i == 7 ? bus->attention : bus->reset;
+    static const unsigned pins[] = {65, 66, 67, 76, 77, 78, 79, 3, 120};
+    return pins[i];
 }
 
-static void set_gpio(volatile uint8_t *gpio, bool high)
+static int set_gpio(struct surface_qspi *bus, unsigned i, bool high)
 {
-    /* Only the output latch is writable. The input sample is read-only. */
-    writel(high ? GPIO_OUT : 0, gpio + 4);
+    return gpio_set_value(bus->gpio[i], high);
+}
+
+static void release_pins(struct surface_qspi *bus)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(bus->gpio); i++) {
+        if (bus->gpio[i]) {
+            (void)gpio_put(bus->gpio[i]);
+            bus->gpio[i] = NULL;
+        }
+    }
+    if (bus->pinctrl) {
+        (void)pinctrl_put(bus->pinctrl);
+        bus->pinctrl = NULL;
+    }
+}
+
+static int acquire_pins(struct surface_qspi *bus, device_t *dev)
+{
+    int rc = pinctrl_get(dev, SURFACE_PINCTRL_PROVIDER, &bus->pinctrl);
+    if (rc)
+        return rc;
+    for (unsigned i = 0; i < ARRAY_SIZE(bus->gpio); i++) {
+        rc = gpio_get(dev, SURFACE_GPIO_PROVIDER, pin_number(i), &bus->gpio[i]);
+        if (rc) {
+            release_pins(bus);
+            return rc;
+        }
+    }
+    return 0;
 }
 
 static int configure_pins(struct surface_qspi *bus)
 {
     for (unsigned i = 0; i < ARRAY_SIZE(bus->pin_ctl); i++) {
-        bus->pin_ctl[i] = readl(pin(bus, i));
+        int rc = pinctrl_pin_read(bus->pinctrl, pin_number(i),
+                                  &bus->pin_ctl[i]);
+        if (rc)
+            return rc;
         if (bus->pin_ctl[i] == 0xffffffffU)
             return -ENODEV;
     }
-    bus->rail_data = readl(bus->gpio65 + 4);
-    bus->reset_data = readl(bus->reset + 4);
+    int value;
+    int rc = gpio_get_output(bus->gpio[0], &value);
+    if (rc)
+        return rc;
+    bus->rail_data = value ? GPIO_OUT : 0;
+    rc = gpio_get_output(bus->gpio[8], &value);
+    if (rc)
+        return rc;
+    bus->reset_data = value ? GPIO_OUT : 0;
     bus->gpio_owned = true;
-    set_gpio(bus->reset, false);
-    writel((bus->pin_ctl[8] & ~GPIO_CTL_MASK) | GPIO_OE | (7U << 6), bus->reset);
-    for (unsigned i = 1; i < 7; i++)
-        writel((bus->pin_ctl[i] & ~GPIO_CTL_MASK) | (2U << 6) | ((i < 3 ? 2U : 1U) << 2),
-               pin(bus, i));
-    writel((bus->pin_ctl[7] & ~GPIO_CTL_MASK) | 3U, bus->attention);
-    return 0;
+    rc = set_gpio(bus, 8, false);
+    if (!rc)
+        rc = pinctrl_pin_write(bus->pinctrl, pin_number(8),
+                               (bus->pin_ctl[8] & ~GPIO_CTL_MASK) |
+                                   GPIO_OE | (7U << 6));
+    for (unsigned i = 1; !rc && i < 7; i++)
+        rc = pinctrl_pin_write(bus->pinctrl, pin_number(i),
+                               (bus->pin_ctl[i] & ~GPIO_CTL_MASK) |
+                                   (2U << 6) | ((i < 3 ? 2U : 1U) << 2));
+    if (!rc)
+        rc = pinctrl_pin_write(bus->pinctrl, pin_number(7),
+                               (bus->pin_ctl[7] & ~GPIO_CTL_MASK) | 3U);
+    return rc;
 }
 
 void surface_qspi_power_on(struct surface_qspi *bus)
 {
-    set_gpio(bus->gpio65, true);
-    writel((bus->pin_ctl[0] & ~GPIO_CTL_MASK) | GPIO_OE | (bus->pin_ctl[0] & (7U << 6)),
-           bus->gpio65);
+    int rc = set_gpio(bus, 0, true);
+    if (!rc)
+        rc = pinctrl_pin_write(bus->pinctrl, pin_number(0),
+                               (bus->pin_ctl[0] & ~GPIO_CTL_MASK) | GPIO_OE |
+                                   (bus->pin_ctl[0] & (7U << 6)));
+    if (rc)
+        kwarn("[SURFACE-QSPI] power GPIO update failed (%d)\n", rc);
 }
 
 bool surface_qspi_attention(const struct surface_qspi *bus)
 {
-    return !(readl(bus->attention + 4) & GPIO_IN);
+    int value = 0;
+    return gpio_get_value(bus->gpio[7], &value) == 0 && !value;
 }
 
 void surface_qspi_reset(struct surface_qspi *bus, bool asserted)
 {
-    set_gpio(bus->reset, !asserted);
+    int rc = set_gpio(bus, 8, !asserted);
+    if (rc)
+        kwarn("[SURFACE-QSPI] reset GPIO update failed (%d)\n", rc);
 }
 
-static int dma_open(struct qspi_dma *dma, device_t *dev,
-                    struct surface_smmu_controller *smmu, uint16_t sid, size_t size)
+static int dma_open(struct qspi_dma *dma, device_t *dev, uint16_t sid,
+                    size_t size)
 {
-    dma->route.log_prefix = "[SURFACE-QSPI]";
-    int rc = surface_smmu_prepare(&dma->route, dev, smmu, sid);
+    int rc = iommu_stream_attach(dev, SURFACE_SMMU_PROVIDER, sid, 0,
+                                 &dma->iommu);
     if (rc)
         return rc;
-    if (dma->route.dma.base) {
-        if (size > XHCI_PLATFORM_DMA_BYTES)
+    void *dma_base = NULL;
+    void *dma_handle = NULL;
+    uint64_t address = 0;
+    size_t provider_size = 0;
+    rc = iommu_stream_dma_info(dma->iommu, &dma_base, &dma_handle, &address,
+                               &provider_size);
+    (void)dma_handle;
+    if (rc == 0 && dma_base) {
+        if (size > provider_size)
             return -ENOSPC;
-        dma->pa = dma->route.dma_pa;
-        dma->base = dma->route.dma.base;
-        return surface_smmu_activate(&dma->route);
+        dma->pa = address;
+        dma->base = dma_base;
+        dma->provider_dma = true;
+        rc = iommu_stream_activate(dma->iommu);
+        if (!rc)
+            return 0;
+    } else if (rc != -ENODEV) {
+        return rc;
     }
     rc = dma_set_mask(dev, DMA_MASK_32BIT);
     if (rc)
@@ -162,12 +228,14 @@ static int dma_open(struct qspi_dma *dma, device_t *dev,
 
 static int dma_close(struct qspi_dma *dma)
 {
-    int rc = surface_smmu_release(&dma->route);
+    int rc = dma->iommu ? iommu_stream_detach(dma->iommu) : 0;
     if (rc)
         return rc;
-    if (dma->size && dma->base)
+    dma->iommu = NULL;
+    if (!dma->provider_dma && dma->size && dma->base)
         dma_free_coherent_aligned(dma->base, dma->size, dma->pa);
     dma->base = NULL;
+    dma->provider_dma = false;
     return 0;
 }
 
@@ -184,8 +252,6 @@ int surface_qspi_open(device_t *dev, struct surface_qspi **out)
         [SURFACE_QSPI_SE] = &bus->engine.se, [SURFACE_QSPI_QUP] = &bus->engine.qup,
         [SURFACE_QSPI_GPI] = &bus->engine.gp_regs, [SURFACE_QSPI_SE_CLOCK] = &bus->se_clock,
         [SURFACE_QSPI_AHB_CLOCK] = &bus->ahb_clock,
-        [SURFACE_QSPI_GPIO_65] = &bus->gpio65, [SURFACE_QSPI_GPIO_76] = &bus->gpio76,
-        [SURFACE_QSPI_GPIO_ATTN] = &bus->attention, [SURFACE_QSPI_GPIO_RESET] = &bus->reset,
     };
     for (unsigned i = 0; i < ARRAY_SIZE(maps); i++) {
         const resource_t *resource = device_get_resource(dev, RES_MMIO, i);
@@ -198,10 +264,11 @@ int surface_qspi_open(device_t *dev, struct surface_qspi **out)
         }
         *maps[i] = address;
     }
-    struct surface_smmu_controller *smmu;
-    int rc = surface_smmu_get(dev, dev->plat_data, &smmu);
-    if (rc)
+    int rc = acquire_pins(bus, dev);
+    if (rc) {
+        kwarn("[SURFACE-QSPI] pin provider unavailable (%d)\n", rc);
         return rc;
+    }
     const char *stage = "clock voting";
     rc = enable_clocks(bus);
     if (!rc) {
@@ -214,11 +281,11 @@ int surface_qspi_open(device_t *dev, struct surface_qspi **out)
     }
     if (!rc) {
         stage = "GPI DMA stream 0x436";
-        rc = dma_open(&bus->rings, dev, smmu, 0x436, geni_spi_ring_bytes());
+        rc = dma_open(&bus->rings, dev, 0x436, geni_spi_ring_bytes());
     }
     if (!rc) {
         stage = "QUP DMA stream 0x423";
-        rc = dma_open(&bus->payload, dev, smmu, 0x423, geni_spi_payload_bytes());
+        rc = dma_open(&bus->payload, dev, 0x423, geni_spi_payload_bytes());
     }
     if (!rc) {
         stage = "GPI channel start";
@@ -256,13 +323,15 @@ int surface_qspi_close(struct surface_qspi **handle)
     if (bus->gpio_owned) {
         surface_qspi_reset(bus, true);
         for (unsigned i = 1; i < 8; i++)
-            writel(bus->pin_ctl[i], pin(bus, i));
-        set_gpio(bus->gpio65, (bus->rail_data & GPIO_OUT) != 0);
-        writel(bus->pin_ctl[0], bus->gpio65);
-        set_gpio(bus->reset, (bus->reset_data & GPIO_OUT) != 0);
-        writel(bus->pin_ctl[8], bus->reset);
+            (void)pinctrl_pin_write(bus->pinctrl, pin_number(i),
+                                    bus->pin_ctl[i]);
+        (void)set_gpio(bus, 0, (bus->rail_data & GPIO_OUT) != 0);
+        (void)pinctrl_pin_write(bus->pinctrl, pin_number(0), bus->pin_ctl[0]);
+        (void)set_gpio(bus, 8, (bus->reset_data & GPIO_OUT) != 0);
+        (void)pinctrl_pin_write(bus->pinctrl, pin_number(8), bus->pin_ctl[8]);
         bus->gpio_owned = false;
     }
+    release_pins(bus);
     geni_spi_restore(&bus->engine);
     if (bus->rcg_changed) {
         volatile uint8_t *rcg = bus->se_clock + GCC_RCG;
@@ -284,8 +353,9 @@ int surface_qspi_transfer(struct surface_qspi *bus, bool read, uint8_t opcode,
     bool was_broken = bus->engine.broken;
     int rc = geni_spi_transfer(&bus->engine, read, opcode, address, dummy, data, size);
     if (!was_broken && bus->engine.broken) {
-        surface_smmu_report_fault(&bus->rings.route);
-        surface_smmu_report_fault(&bus->payload.route);
+        struct iommu_fault fault;
+        (void)iommu_stream_fault_poll(bus->rings.iommu, &fault);
+        (void)iommu_stream_fault_poll(bus->payload.iommu, &fault);
         (void)geni_spi_stop_gpi(&bus->engine);
     }
     return rc;

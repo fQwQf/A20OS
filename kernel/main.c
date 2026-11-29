@@ -176,6 +176,18 @@ __attribute__((weak)) void arch_publish_user_tls(uint64_t base) {
 
 #if defined(BRINGUP) && !defined(CONFIG_RAMFS_USER)
 static void bringup_smoke_test(void) {
+#ifdef CONFIG_X86_64
+    const char *args = bootargs_get();
+    if (args && strstr(args, "driver.vtd_test=1"))
+        driver_vtd_selftest();
+    if (args && strstr(args, "driver.amdvi_test=1"))
+        driver_amdvi_selftest();
+#endif
+#ifdef CONFIG_AARCH64
+    const char *args = bootargs_get();
+    if (args && strstr(args, "driver.smmu_test=1"))
+        driver_smmu_selftest();
+#endif
     int ok = 1;
     void *p = kmalloc(64);
     if (!p)

@@ -23,7 +23,11 @@ URL = f'https://archive.xfce.org/src/xfce/xfce4-settings/4.20/xfce4-settings-{VE
 SOURCE_SHA512 = 'd29307ab93f4db961154541bddc9cfa80886c7ab7bcd42941995c1b9ff24fd8816e65bd690e35c247e25913c352d653386743663443def0b825d415f40b50ef9'
 PATCH = ROOT / 'packages/patches/xfce4-settings/0001-gtk-helper-bus-lifetime.patch'
 # Multiarch Alpine image used for the native target toolchain, not host glibc.
-IMAGE = 'alpine:3.23@sha256:85fe1e81d6758c208f3e1eed4338a1997e19d4be002d4dd32d3100c9a8c010a0'
+# The digest is the reproducible default; a local registry mirror can be
+# selected for offline builders without changing the pinned content.
+IMAGE = os.environ.get(
+    'A20_XFSETTINGSD_IMAGE',
+    'alpine:3.23@sha256:85fe1e81d6758c208f3e1eed4338a1997e19d4be002d4dd32d3100c9a8c010a0')
 PLATFORMS = {'x86_64': 'linux/amd64', 'aarch64': 'linux/arm64',
              'riscv64': 'linux/riscv64', 'loongarch64': 'linux/loong64'}
 MACHINES = {'x86_64': 62, 'aarch64': 183, 'riscv64': 243, 'loongarch64': 258}

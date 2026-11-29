@@ -18,7 +18,8 @@ static void *normal_alias(const boot_framebuffer_t *fb, uint64_t attribute) {
         fb->aperture_bytes > 0x100000000ULL - fb->physical)
         return NULL;
     if (attribute == PTE_MAT1 &&
-        (fb->physical < PHYS_MEMORY_BASE || fb->physical >= PHYS_MEMORY_END ||
+        ((int64_t)fb->physical < (int64_t)PHYS_MEMORY_BASE ||
+         fb->physical >= PHYS_MEMORY_END ||
          fb->aperture_bytes > PHYS_MEMORY_END - fb->physical))
         return NULL;
     uint64_t mair;

@@ -1,7 +1,7 @@
 name = "surface-laptop-7-shell"
 description = "Surface Laptop 7 13.8-inch UEFI and RAM-shell bring-up"
 arch = "aarch64"
-board = "arm-pc"
+board = "aarch64-efi"
 abi = "linux"
 
 [kernel]

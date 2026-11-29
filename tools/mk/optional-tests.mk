@@ -19,3 +19,14 @@ smoke-% bench-% step%:
 	@exit 2
 endif
 endif
+
+# dev-build emits an ISO9660 fixture, but its rule lives in the optional
+# suite's gate makefiles. A nested `make dev-build` launched by a harness has
+# no test goal in MAKECMDGOALS, so define the rule here when the suite was not
+# loaded; exactly one definition exists in either invocation.
+ifeq ($(strip $(A20_TEST_GOALS)),)
+$(ISOFS_IMG): tools/fs/mkisofs_test.c
+	@mkdir -p $(BUILD_DIR) $(TMPDIR)
+	$(HOST_CC) $(HOST_CFLAGS) $< -o $(TMPDIR)/a20-mkisofs
+	$(TMPDIR)/a20-mkisofs $@
+endif

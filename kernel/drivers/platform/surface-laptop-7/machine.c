@@ -1,4 +1,4 @@
-#include "machine.h"
+#include "drivers/core/machine_profile.h"
 #include "boot/context.h"
 #include "core/arch.h"
 #include "core/bootargs.h"
@@ -17,12 +17,16 @@
 #include "surface_qspi.h"
 #include "surface_wcn_resources.h"
 #include "surface_clocks.h"
+#include "surface_pinctrl.h"
+#include "surface_reset.h"
+int surface_drvmod_register(void);
 #include "surface_workers.h"
 #include "mm/mm.h"
 #include "arch/aarch64/boot/uefi/handoff.h"
 
-unsigned arm_pc_machine_smp_discover(smp_cpu_desc_t *cpus, unsigned capacity,
-                                     uint64_t boot_mpidr)
+static unsigned surface_machine_smp_discover(smp_cpu_desc_t *cpus,
+                                             unsigned capacity,
+                                             uint64_t boot_mpidr)
 {
     const char *args = bootargs_get();
     if (args && strstr(args, "a20.surface.smp=off"))
@@ -49,6 +53,29 @@ bool surface_workers_ready(void)
     return workers_ready;
 }
 
+/* The fallback tables below exist only for firmware that does not describe a
+ * device.  A real DTB/ACPI node with the same compatible/HID is canonical and
+ * must be allowed to bind before the board publishes a synthetic copy. */
+static bool surface_firmware_has(const char *id)
+{
+    if (!id)
+        return false;
+    device_t *dev = device_find_get_by_firmware_id(id);
+    if (!dev)
+        return false;
+    device_put(dev);
+    return true;
+}
+
+static bool surface_firmware_mmio_has(uint64_t physical)
+{
+    device_t *dev = device_find_get_by_mmio_bus(physical, &platform_bus);
+    if (!dev)
+        return false;
+    device_put(dev);
+    return true;
+}
+
 static resource_t surface_sam_resources[] = {
     {RES_MMIO, 0x00b88000, 0x00b8bfff, 0, "GENI UART2"},
     {RES_MMIO, 0x00bc0000, 0x00bc1fff, 0, "QUP0 wrapper"},
@@ -60,7 +87,7 @@ static resource_t surface_sam_resources[] = {
 static platform_device_t surface_keyboard = {
     .dev = {
         .name = "surface-keyboard",
-        .software_id = "a20,romulus13-geni-sam",
+        .software_id = "qcom,geni-uart",
         .res = surface_sam_resources,
         .res_count = ARRAY_SIZE(surface_sam_resources),
     },
@@ -75,16 +102,23 @@ platform_device_t surface_wcn = {
         .res_count = ARRAY_SIZE(wcn_resources),
     },
 };
+#endif
 
-void arm_pc_machine_firmware_devices(const a64_uefi_handoff_t *handoff)
+static void surface_machine_firmware_devices(const a64_uefi_handoff_t *handoff)
 {
+#ifdef CONFIG_SURFACE_DRIVERS
     if (handoff->header_bytes == sizeof(a64_uefi_surface_handoff_t)) {
         const a64_uefi_surface_handoff_t *surface = (const void *)handoff;
         const uint8_t *mac = surface->wifi_mac;
         if (!(mac[0] & 1U) && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]))
             surface_wcn.dev.plat_data = (void *)mac;
     }
+#else
+    (void)handoff;
+#endif
 }
+
+#ifdef CONFIG_SURFACE_DRIVERS
 
 static resource_t surface_smmu_resources[] = {
     /* hamoa.dtsi: includes GR0, GR1 and the context banks. */
@@ -94,7 +128,7 @@ static resource_t surface_smmu_resources[] = {
 static platform_device_t surface_smmu = {
     .dev = {
         .name = "surface-apps-smmu",
-        .software_id = "a20,romulus13-apps-smmu",
+        .software_id = "qcom,x1e80100-smmu-500",
         .res = surface_smmu_resources,
         .res_count = ARRAY_SIZE(surface_smmu_resources),
     },
@@ -105,14 +139,14 @@ static resource_t surface_lid_resources[] = {
 static platform_device_t surface_lid_switch = {
     .dev = {
         .name = "surface-lid",
-        .software_id = "a20,romulus13-lid",
+        .software_id = "gpio-keys",
         .res = surface_lid_resources,
         .res_count = ARRAY_SIZE(surface_lid_resources),
     },
 };
 /* hamoa.dtsi and the X1E80100 GCC driver. The interrupt numbers include
  * the GIC's 32-ID offset for SPIs. Each controller owns a separate SID. */
-#define SURFACE_DWC3_HOST(id, suffix, base, gcc, irq, sid, cfg, phys)             \
+#define SURFACE_DWC3_HOST(id, suffix, base, gcc, irq, sid, cfg, phys, window)    \
     static resource_t surface_xhci_##id##_resources[] = {                     \
         {RES_MMIO, base, (base) + 0x7fff, IORESOURCE_MMIO_32BIT, "DWC3 xHCI"},  \
         {RES_IRQ, irq, irq, IORESOURCE_IRQ_LEVEL, "DWC3 host IRQ"},              \
@@ -124,9 +158,9 @@ static platform_device_t surface_lid_switch = {
             .res = surface_xhci_##id##_resources,                             \
             .res_count = ARRAY_SIZE(surface_xhci_##id##_resources),           \
         },                                                                   \
-        .smmu = &surface_smmu.dev,                                            \
         .stream_id = sid,                                                    \
         .cfg_clk_offset = cfg,                                               \
+        .clock_window = window,                                              \
         .usb2_phys = phys,                                                   \
     };                                                                       \
     static resource_t surface_dwc3_##id##_resources[] = {                     \
@@ -145,11 +179,14 @@ static platform_device_t surface_lid_switch = {
     }
 
 SURFACE_DWC3_HOST(a,  "a",  SURFACE_USB_A_BASE,  SURFACE_USB_A_GCC,
-                 339, 0x1400, SURFACE_USB_MP_CFG_CLK, 2);
+                 339, 0x1400, SURFACE_USB_MP_CFG_CLK, 2,
+                 SURFACE_CLK_WINDOW_USB_A);
 SURFACE_DWC3_HOST(c0, "c0", SURFACE_USB_C0_BASE, SURFACE_USB_C0_GCC,
-                 387, 0x1420, SURFACE_USB_SS_CFG_CLK, 1);
+                 387, 0x1420, SURFACE_USB_SS_CFG_CLK, 1,
+                 SURFACE_CLK_WINDOW_USB_C0);
 SURFACE_DWC3_HOST(c1, "c1", SURFACE_USB_C1_BASE, SURFACE_USB_C1_GCC,
-                 389, 0x1460, SURFACE_USB_SS_CFG_CLK, 1);
+                 389, 0x1460, SURFACE_USB_SS_CFG_CLK, 1,
+                 SURFACE_CLK_WINDOW_USB_C1);
 
 static platform_device_t *const surface_dwc3_hosts[] = {
     &surface_dwc3_a, &surface_dwc3_c0, &surface_dwc3_c1,
@@ -173,16 +210,15 @@ static resource_t surface_touchpad_resources[] = {
 static platform_device_t surface_touchpad = {
     .dev = {
         .name = "surface-touchpad",
-        .software_id = "a20,romulus13-touchpad",
+        .software_id = "hid-over-spi",
         .res = surface_touchpad_resources,
         .res_count = ARRAY_SIZE(surface_touchpad_resources),
-        .plat_data = &surface_smmu.dev,
     },
 };
 #endif
 
 #ifdef CONFIG_SURFACE_GUI
-static const char geni_i2c_compatible[] = "a20,romulus13-geni-i2c";
+static const char geni_i2c_compatible[] = "qcom,geni-i2c";
 static const char touchscreen_compatible[] = "a20,romulus13-hid-touchscreen";
 static const uint32_t touchscreen_address = 0x34;
 static const uint32_t touchscreen_descriptor = 0;
@@ -218,12 +254,25 @@ static const fw_static_node_t touch_nodes[] = {
 static const fw_static_tree_t touch_tree = {touch_nodes, ARRAY_SIZE(touch_nodes)};
 #endif
 
-void arm_pc_machine_enumerate_devices(void) {
-    int clock_status = platform_device_register(&surface_clocks);
+static void surface_machine_enumerate_devices(void) {
+    (void)surface_drvmod_register();
+    int clock_status = 0;
+    if (!surface_firmware_has("qcom,x1e80100-gcc"))
+        clock_status = platform_device_register(&surface_clocks);
     if (clock_status) {
         kwarn("[SURFACE] shared clock enumeration failed (%d)\n", clock_status);
         return;
     }
+    int tlmm_status = 0;
+    if (!surface_firmware_has("qcom,x1e80100-tlmm"))
+        tlmm_status = platform_device_register(&surface_tlmm);
+    if (tlmm_status)
+        kwarn("[SURFACE] TLMM enumeration failed (%d)\n", tlmm_status);
+#ifdef CONFIG_SURFACE_DRIVERS
+    int reset_status = platform_device_register(&surface_pcie_resets);
+    if (reset_status)
+        kwarn("[SURFACE] PCIe reset enumeration failed (%d)\n", reset_status);
+#endif
     const char *args = bootargs_get();
     if (!args || !strstr(args, "a20.surface.keyboard=off")) {
         int rc = platform_device_register(&surface_keyboard);
@@ -231,7 +280,8 @@ void arm_pc_machine_enumerate_devices(void) {
             kwarn("[SURFACE] keyboard enumeration failed (%d)\n", rc);
     }
 #ifdef CONFIG_SURFACE_GUI
-    if (!args || !strstr(args, "a20.surface.touchscreen=off")) {
+    if ((!args || !strstr(args, "a20.surface.touchscreen=off")) &&
+        !surface_firmware_mmio_has(0x00a80000)) {
         fw_node_t root;
         int rc = fw_static_init(&touch_tree, &root);
         if (!rc)
@@ -241,7 +291,9 @@ void arm_pc_machine_enumerate_devices(void) {
     }
 #endif
 #ifdef CONFIG_SURFACE_DRIVERS
-    int lid = platform_device_register(&surface_lid_switch);
+    int lid = 0;
+    if (!surface_firmware_has("gpio-keys"))
+        lid = platform_device_register(&surface_lid_switch);
     if (lid)
         kwarn("[SURFACE] lid enumeration failed (%d)\n", lid);
     if (!args || !strstr(args, "a20.surface.radio=off")) {
@@ -254,7 +306,8 @@ void arm_pc_machine_enumerate_devices(void) {
 #ifdef CONFIG_SURFACE_TOUCHPAD
     touchpad = !args || !strstr(args, "a20.surface.touchpad=off");
 #endif
-    if (usb || touchpad) {
+    if ((usb || touchpad) &&
+        !surface_firmware_has("qcom,x1e80100-smmu-500")) {
         int rc = platform_device_register(&surface_smmu);
         if (rc)
             kwarn("[SURFACE] Apps SMMU enumeration failed (%d)\n", rc);
@@ -277,7 +330,7 @@ void arm_pc_machine_enumerate_devices(void) {
 #endif
 }
 
-void arm_pc_machine_prepare_scheduler(void)
+static void surface_machine_prepare_scheduler(void)
 {
     workers_ready = true;
     (void)driver_retry_deferred();
@@ -314,7 +367,7 @@ static void surface_map_wcn_pcie(void)
 }
 #endif
 
-void arm_pc_machine_early_init(void) {
+static void surface_machine_early_init(void) {
 #ifdef CONFIG_SURFACE_DRIVERS
     const char *args = boot_context_get()->command_line;
     if (!args || !strstr(args, "a20.surface.radio=off"))
@@ -322,4 +375,28 @@ void arm_pc_machine_early_init(void) {
 #endif
     printf("[SURFACE] Romulus13, virtual timer at %lu Hz\n",
            (unsigned long)aarch64_timer_freq());
+}
+
+/* This object is linked only into a MACHINE_PROFILE=surface-laptop-7 build;
+ * the profile therefore names the machine selected by the instance, while
+ * the generic aarch64-efi build has no builtin profile at all. */
+static bool surface_machine_match(void)
+{
+    return true;
+}
+
+static const struct machine_profile surface_laptop_7_profile = {
+    .name = "surface-laptop-7",
+    .priority = 100,
+    .match = surface_machine_match,
+    .smp_discover = surface_machine_smp_discover,
+    .firmware_devices = surface_machine_firmware_devices,
+    .early_init = surface_machine_early_init,
+    .enumerate_devices = surface_machine_enumerate_devices,
+    .prepare_scheduler = surface_machine_prepare_scheduler,
+};
+
+const struct machine_profile *machine_profile_builtin(void)
+{
+    return &surface_laptop_7_profile;
 }

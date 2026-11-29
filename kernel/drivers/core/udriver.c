@@ -112,8 +112,157 @@ static int udriver_mmio_kernel_override(uint64_t phys, uint64_t size)
     return 0;
 }
 
+static spinlock_t g_udr_lock = SPINLOCK_INIT;
+
+/* Boot-time policy table.  A board (or the user's command line) names the
+ * windows available to user-space drivers; the kernel core no longer has to
+ * know a particular qemu-virt slot or PCI function ID.
+ *
+ *   a20.driver.window=<base>,<size>,<user|kernel>[,probe]
+ *   a20.driver.override=<base>=<user|kernel>   (legacy per-page form)
+ */
+#define UDRIVER_POLICY_MAX 32
+struct udriver_policy_window {
+    uint64_t base;
+    uint64_t size;
+    uint8_t user_owned;
+    uint8_t probe_virtio;
+};
+static struct udriver_policy_window g_udriver_policy[UDRIVER_POLICY_MAX];
+static int g_udriver_policy_count;
+static int g_udriver_policy_ready;
+
+static int udriver_policy_hex(const char **text, uint64_t *value)
+{
+    const char *p = *text;
+    uint64_t result = 0;
+    int digits = 0;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+           (*p >= 'A' && *p <= 'F')) {
+        uint64_t digit = (uint64_t)(*p <= '9' ? *p - '0' :
+                         (*p <= 'F' ? *p - 'A' + 10 : *p - 'a' + 10));
+        if (result > (~(uint64_t)0 - digit) / 16U)
+            return -1;
+        result = result * 16U + digit;
+        p++;
+        digits++;
+    }
+    if (!digits)
+        return -1;
+    *value = result;
+    *text = p;
+    return 0;
+}
+
+static void udriver_policy_parse(void)
+{
+    if (g_udriver_policy_ready)
+        return;
+    g_udriver_policy_ready = 1;
+    const char prefix[] = "a20.driver.window=";
+    const char *p = bootargs_get();
+    while (p && *p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        const char *end = p;
+        while (*end && *end != ' ' && *end != '\t')
+            end++;
+        if ((size_t)(end - p) > sizeof(prefix) - 1 &&
+            strncmp(p, prefix, sizeof(prefix) - 1) == 0 &&
+            g_udriver_policy_count < UDRIVER_POLICY_MAX) {
+            const char *q = p + sizeof(prefix) - 1;
+            uint64_t base, size;
+            if (udriver_policy_hex(&q, &base) == 0 && *q == ',') {
+                q++;
+                if (udriver_policy_hex(&q, &size) == 0 && *q == ',' &&
+                    base + size >= base && size) {
+                    q++;
+                    struct udriver_policy_window *window =
+                        &g_udriver_policy[g_udriver_policy_count];
+                    window->base = base;
+                    window->size = size;
+                    window->user_owned =
+                        strncmp(q, "user", 4) == 0;
+                    while (q < end && *q != ',')
+                        q++;
+                    if (q < end && strncmp(q + 1, "probe", 5) == 0)
+                        window->probe_virtio = 1;
+                    g_udriver_policy_count++;
+                }
+            }
+        }
+        p = end;
+    }
+}
+
+int udriver_policy_add_window(uint64_t base, uint64_t size, uint8_t user_owned,
+                              uint8_t probe_virtio)
+{
+    if (!size || base + size < base)
+        return -1;
+    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+    udriver_policy_parse();
+    if (g_udriver_policy_count >= UDRIVER_POLICY_MAX) {
+        spin_unlock_irqrestore(&g_udr_lock, flags);
+        return -1;
+    }
+    struct udriver_policy_window *window =
+        &g_udriver_policy[g_udriver_policy_count++];
+    *window = (struct udriver_policy_window){
+        .base = base, .size = size, .user_owned = user_owned ? 1 : 0,
+        .probe_virtio = probe_virtio ? 1 : 0,
+    };
+    spin_unlock_irqrestore(&g_udr_lock, flags);
+    return 0;
+}
+
+static struct udriver_policy_window *udriver_policy_find(uint64_t phys,
+                                                         uint64_t size)
+{
+    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+    udriver_policy_parse();
+    struct udriver_policy_window *found = NULL;
+    for (int i = 0; i < g_udriver_policy_count; i++) {
+        struct udriver_policy_window *window = &g_udriver_policy[i];
+        if (phys >= window->base && size <= window->size &&
+            phys - window->base <= window->size - size) {
+            found = window;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&g_udr_lock, flags);
+    return found;
+}
+
+/* Hardware presence probe kept generic: a virtio-mmio window is present when
+ * its magic and a nonzero device id decode.  Other declared windows count as
+ * present. */
+static int udriver_policy_present(uint64_t phys)
+{
+    struct udriver_policy_window *window = udriver_policy_find(phys, 1);
+    if (!window || !window->user_owned)
+        return 0;
+    if (!window->probe_virtio)
+        return 1;
+    uintptr_t base = PAGE_OFFSET + window->base;
+    uint32_t magic = readl((const volatile void *)base);
+    uint32_t device = readl((const volatile void *)(base + 0x008));
+    return magic == 0x74726976U && device != 0;
+}
+
 static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
 {
+    if (size == 0 || phys + size < phys)
+        return 0;
+    struct udriver_policy_window *policy = udriver_policy_find(phys, size);
+    if (policy)
+        return policy->user_owned &&
+               !udriver_mmio_kernel_override(phys, size);
+    if (current_board && current_board->user_mmio_allowed &&
+        current_board->user_mmio_allowed(phys, size) &&
+        !udriver_mmio_kernel_override(phys, size))
     if (size == 0 || phys + size < phys)
         return 0;
     if (current_board && current_board->user_mmio_allowed &&
@@ -129,6 +278,9 @@ static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
 
 int udriver_mmio_user_owned(uint64_t phys)
 {
+    struct udriver_policy_window *policy = udriver_policy_find(phys, 1);
+    if (policy)
+        return policy->user_owned && !udriver_mmio_kernel_override(phys, 1);
     if (current_board && current_board->user_mmio_owned &&
         current_board->user_mmio_owned(phys) &&
         !udriver_mmio_kernel_override(phys, 1))
@@ -138,6 +290,9 @@ int udriver_mmio_user_owned(uint64_t phys)
 
 int udriver_window_present(uint64_t phys)
 {
+    if (udriver_policy_find(phys, 1))
+        return udriver_policy_present(phys) &&
+               !udriver_mmio_kernel_override(phys, 1);
     return current_board && current_board->user_mmio_present &&
         !udriver_mmio_kernel_override(phys, 1) &&
         current_board->user_mmio_present(phys);
@@ -213,11 +368,14 @@ void udriver_revoke_mmio(mm_struct_t *mm, uint64_t phys)
  * belongs to the claimant.  The PCI pilot additionally couples ownership to
  * bus mastering, an IOMMU domain and every DMA mapping.
  */
-#define UDRIVER_CLAIM_MAX 8
-
-static spinlock_t g_udr_lock = SPINLOCK_INIT;
-/* Board-specific user windows (not PCI devices) keep using this table. */
-static int g_window_claim_pid[UDRIVER_CLAIM_MAX]; /* 0 = unclaimed */
+/* User windows are not PCI devices; their ownership is a keyed list rather
+ * than a compile-time array. */
+struct udriver_window_claim {
+    struct udriver_window_claim *next;
+    uint64_t base;
+    int pid;
+};
+static struct udriver_window_claim *g_window_claims;
 /* PCI claims and their DMA mappings are serialized with requester discovery.
  * The legacy allocation ABI selects the newest claim belonging to its caller. */
 struct udriver_dma_entry {
@@ -237,17 +395,6 @@ struct udriver_pci_claim {
 
 static struct udriver_pci_claim g_pci_claims[UDRIVER_EDU_MAX];
 static uint64_t g_claim_sequence;
-
-static int udriver_window_index(uint64_t phys)
-{
-    if (current_board && current_board->user_mmio_index &&
-        !udriver_mmio_kernel_override(phys, 1)) {
-        int index = current_board->user_mmio_index(phys);
-        if (index >= 0 && index < UDRIVER_CLAIM_MAX)
-            return index;
-    }
-    return -1;
-}
 
 static void udriver_dma_drop_device(struct udriver_pci_claim *claim)
 {
@@ -310,19 +457,25 @@ int udriver_claim(uint64_t phys, int pid)
         driver_discovery_end();
         return ret;
     }
-    int idx = udriver_window_index(phys);
-    if (idx < 0)
+    if (!udriver_mmio_user_owned(phys))
         return -2; /* not a user-claimable window */
-    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    if (g_window_claim_pid[idx] == pid) {
-        spin_unlock_irqrestore(&g_udr_lock, flags);
-        return 0;
-    }
-    if (g_window_claim_pid[idx] != 0) {
-        spin_unlock_irqrestore(&g_udr_lock, flags);
+    struct udriver_window_claim *entry = kmalloc(sizeof(*entry));
+    if (!entry)
         return -1;
+    entry->base = phys;
+    entry->pid = pid;
+    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+    for (struct udriver_window_claim *claim = g_window_claims; claim;
+         claim = claim->next) {
+        if (claim->base != phys)
+            continue;
+        int ret = claim->pid == pid ? 0 : -1;
+        spin_unlock_irqrestore(&g_udr_lock, flags);
+        kfree(entry);
+        return ret;
     }
-    g_window_claim_pid[idx] = pid;
+    entry->next = g_window_claims;
+    g_window_claims = entry;
     spin_unlock_irqrestore(&g_udr_lock, flags);
     return 0;
 }
@@ -349,16 +502,26 @@ int udriver_release(uint64_t phys, int pid)
         driver_discovery_end();
         return 0;
     }
-    int idx = udriver_window_index(phys);
-    if (idx < 0)
+    if (!udriver_mmio_user_owned(phys))
         return -2;
+    struct udriver_window_claim *dead = NULL;
     uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    if (g_window_claim_pid[idx] != pid) {
-        spin_unlock_irqrestore(&g_udr_lock, flags);
-        return -1;
+    for (struct udriver_window_claim **at = &g_window_claims; *at;
+         at = &(*at)->next) {
+        if ((*at)->base != phys)
+            continue;
+        if ((*at)->pid != pid) {
+            spin_unlock_irqrestore(&g_udr_lock, flags);
+            return -1;
+        }
+        dead = *at;
+        *at = dead->next;
+        break;
     }
-    g_window_claim_pid[idx] = 0;
     spin_unlock_irqrestore(&g_udr_lock, flags);
+    if (!dead)
+        return 0;
+    kfree(dead);
     return 0;
 }
 
@@ -374,11 +537,16 @@ int udriver_claim_owner(uint64_t phys)
         driver_discovery_end();
         return owner;
     }
-    int idx = udriver_window_index(phys);
-    if (idx < 0)
+    if (!udriver_mmio_user_owned(phys))
         return -1;
     uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    int owner = g_window_claim_pid[idx];
+    int owner = 0;
+    for (struct udriver_window_claim *claim = g_window_claims; claim;
+         claim = claim->next)
+        if (claim->base == phys) {
+            owner = claim->pid;
+            break;
+        }
     spin_unlock_irqrestore(&g_udr_lock, flags);
     return owner;
 }
@@ -569,17 +737,18 @@ int udriver_dma_unmap(struct vmo *vmo, int pid)
 
 /* ---- IRQ → event queue delivery ---- */
 
-#define UDRIVER_IRQ_MAX 8
-
-typedef struct {
+/* Registrations are allocated on demand.  The old eight-slot array silently
+ * failed the ninth line and made the number of user drivers a compile-time
+ * constant. */
+typedef struct udriver_irq_entry {
+    struct udriver_irq_entry *next;
     uint32_t         irq;
     a20_eventq_t    *queue;      /* referenced while registered */
     uint64_t         user_data;
     int              owner_pid;
-    uint8_t          active;
 } udriver_irq_entry_t;
 
-static udriver_irq_entry_t g_udr_irq[UDRIVER_IRQ_MAX];
+static udriver_irq_entry_t *g_udr_irqs;
 
 static int udriver_irq_thunk(int irq, void *priv)
 {
@@ -587,7 +756,7 @@ static int udriver_irq_thunk(int irq, void *priv)
     /* Mask at the irqchip first so a level-triggered line cannot storm
      * while the user handler works; it re-arms via udriver_irq_ack(). */
     irq_disable((uint32_t)irq);
-    if (e->active)
+    if (e)
         a20_event_notify((void *)(uintptr_t)e->irq, A20_OBJ_DEVICE,
                          A20_EVENT_SIGNALED, e->user_data, 0);
     return 0;
@@ -599,26 +768,24 @@ int udriver_irq_listen(uint32_t irq, a20_eventq_t *queue,
     if (!queue || irq == 0 || irq >= 1024)
         return -1;
 
+    udriver_irq_entry_t *entry = kmalloc(sizeof(*entry));
+    if (!entry)
+        return -1;
+    *entry = (udriver_irq_entry_t){
+        .irq = irq, .queue = queue, .user_data = user_data,
+        .owner_pid = owner_pid,
+    };
+
     uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    udriver_irq_entry_t *slot = NULL;
-    for (unsigned i = 0; i < UDRIVER_IRQ_MAX; i++) {
-        if (g_udr_irq[i].active && g_udr_irq[i].irq == irq) {
+    for (udriver_irq_entry_t *e = g_udr_irqs; e; e = e->next) {
+        if (e->irq == irq) {
             spin_unlock_irqrestore(&g_udr_lock, flags);
+            kfree(entry);
             return -1; /* already bound */
         }
-        if (!g_udr_irq[i].active && !slot)
-            slot = &g_udr_irq[i];
     }
-    if (!slot) {
-        spin_unlock_irqrestore(&g_udr_lock, flags);
-        return -1;
-    }
-
-    slot->irq = irq;
-    slot->queue = queue;
-    slot->user_data = user_data;
-    slot->owner_pid = owner_pid;
-    slot->active = 1;
+    entry->next = g_udr_irqs;
+    g_udr_irqs = entry;
     a20_objstat_add(&g_a20_objstats.irq_bindings, 1);
     spin_unlock_irqrestore(&g_udr_lock, flags);
 
@@ -627,12 +794,18 @@ int udriver_irq_listen(uint32_t irq, a20_eventq_t *queue,
      * line. A pending interrupt must not be delivered into an unwatched queue.
      * Keep the line masked after dispatch until the user acknowledges it. */
     if (request_irq(irq, udriver_irq_thunk,
-                    IRQF_NO_AUTO_ENABLE | IRQF_ONESHOT, slot) < 0) {
+                    IRQF_NO_AUTO_ENABLE | IRQF_ONESHOT, entry) < 0) {
         flags = spin_lock_irqsave(&g_udr_lock);
-        slot->active = 0;
+        for (udriver_irq_entry_t **at = &g_udr_irqs; *at; at = &(*at)->next) {
+            if (*at == entry) {
+                *at = entry->next;
+                break;
+            }
+        }
         a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
         spin_unlock_irqrestore(&g_udr_lock, flags);
         a20_eventq_release(queue);
+        kfree(entry);
         return -1;
     }
     return 0;
@@ -640,9 +813,9 @@ int udriver_irq_listen(uint32_t irq, a20_eventq_t *queue,
 
 static udriver_irq_entry_t *udriver_find_irq(uint32_t irq)
 {
-    for (unsigned i = 0; i < UDRIVER_IRQ_MAX; i++)
-        if (g_udr_irq[i].active && g_udr_irq[i].irq == irq)
-            return &g_udr_irq[i];
+    for (udriver_irq_entry_t *e = g_udr_irqs; e; e = e->next)
+        if (e->irq == irq)
+            return e;
     return NULL;
 }
 
@@ -659,19 +832,22 @@ int udriver_irq_ack(uint32_t irq)
 
 int udriver_irq_unlisten(uint32_t irq)
 {
+    udriver_irq_entry_t *dead = NULL;
     uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    udriver_irq_entry_t *e = udriver_find_irq(irq);
-    a20_eventq_t *queue = NULL;
-    if (e) {
-        e->active = 0;
-        queue = e->queue;
-        e->queue = NULL;
-        a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
+    for (udriver_irq_entry_t **at = &g_udr_irqs; *at; at = &(*at)->next) {
+        if ((*at)->irq == irq) {
+            dead = *at;
+            *at = dead->next;
+            a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
+            break;
+        }
     }
     spin_unlock_irqrestore(&g_udr_lock, flags);
-    if (!e)
+    if (!dead)
         return -1;
-    free_irq(irq, e);
+    a20_eventq_t *queue = dead->queue;
+    free_irq(irq, dead);
+    kfree(dead);
     if (queue)
         a20_eventq_release(queue);
     return 0;
@@ -679,37 +855,48 @@ int udriver_irq_unlisten(uint32_t irq)
 
 void udriver_task_cleanup(int pid)
 {
-    a20_eventq_t *dead[UDRIVER_IRQ_MAX];
-    uint32_t irqs[UDRIVER_IRQ_MAX];
-    void *privs[UDRIVER_IRQ_MAX];
-    unsigned n = 0;
-
     /* Stop DMA and tear down translations before dropping the VMO pins.  A
      * process may own more than one device; each claim is released through its
      * own domain. */
     for (int di = 0, count = udriver_edu_count(); di < count; di++)
         (void)udriver_release(g_edu[di].bar0_phys, pid);
 
-    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    for (unsigned i = 0; i < UDRIVER_CLAIM_MAX; i++)
-        if (g_window_claim_pid[i] == pid)
-            g_window_claim_pid[i] = 0;
-    for (unsigned i = 0; i < UDRIVER_IRQ_MAX; i++) {
-        if (g_udr_irq[i].active && g_udr_irq[i].owner_pid == pid) {
-            g_udr_irq[i].active = 0;
-            dead[n] = g_udr_irq[i].queue;
-            irqs[n] = g_udr_irq[i].irq;
-            privs[n] = &g_udr_irq[i];
-            g_udr_irq[i].queue = NULL;
-            a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
-            n++;
+    for (;;) {
+        struct udriver_window_claim *dead = NULL;
+        uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+        for (struct udriver_window_claim **at = &g_window_claims; *at;
+             at = &(*at)->next) {
+            if ((*at)->pid != pid)
+                continue;
+            dead = *at;
+            *at = dead->next;
+            break;
         }
+        spin_unlock_irqrestore(&g_udr_lock, flags);
+        if (!dead)
+            break;
+        kfree(dead);
     }
-    spin_unlock_irqrestore(&g_udr_lock, flags);
 
-    for (unsigned i = 0; i < n; i++) {
-        free_irq(irqs[i], privs[i]);
-        if (dead[i])
-            a20_eventq_release(dead[i]);
+    for (;;) {
+        udriver_irq_entry_t *dead = NULL;
+        uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+        for (udriver_irq_entry_t **at = &g_udr_irqs; *at; at = &(*at)->next) {
+            if ((*at)->owner_pid != pid)
+                continue;
+            dead = *at;
+            *at = dead->next;
+            a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
+            break;
+        }
+        spin_unlock_irqrestore(&g_udr_lock, flags);
+        if (!dead)
+            break;
+        uint32_t irq = dead->irq;
+        a20_eventq_t *queue = dead->queue;
+        free_irq(irq, dead);
+        kfree(dead);
+        if (queue)
+            a20_eventq_release(queue);
     }
 }

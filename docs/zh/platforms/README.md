@@ -35,6 +35,7 @@
 |---|---|---|---|
 | [raspberrypi4.md](raspberrypi4.md) | Broadcom BCM2711 | AArch64 (ARMv8-A) | 树莓派 4B (Raspberry Pi 4) 原生端口与 SMP 支持 |
 | [surface-laptop-7.md](surface-laptop-7.md) | Snapdragon X Plus | AArch64 (UEFI) | 13.8 英寸 Romulus13，USB-C 启动 XFCE、触控板及内置 WCN7850 无线联网 |
+| [aarch64-efi.md](aarch64-efi.md) | ACPI 自描述 ARM64 | AArch64 (UEFI) | 通用 UEFI 目标：MADT/MCFG/PSCI 与 UEFI memory map 驱动的板级路径 |
 | [pine-a64.md](pine-a64.md) | Allwinner A64 | AArch64 (ARMv8-A) | Pine A64(+) 单板计算机 |
 | [quartz64-zero.md](quartz64-zero.md) | Rockchip RK3566 | AArch64 (ARMv8-A) | Quartz64 Zero / Pine64 开发板 |
 | [rk3328.md](rk3328.md) | Rockchip RK3328 | AArch64 (ARMv8-A) | 瑞芯微 RK3328 平台接入 |

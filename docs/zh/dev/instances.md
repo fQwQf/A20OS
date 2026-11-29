@@ -228,7 +228,7 @@ log = ".kernel-build/console/board.log"   # 仓库相对路径
 | `kernel.cooperative_boot` / `storage_read_only` / `external_root` / `ramfs_user` | `COOPERATIVE_BOOT` / `STORAGE_READ_ONLY` / `EXTERNAL_ROOT` / `RAMFS_USER` |
 | `kernel.ramfs_media` | `RAMFS_MEDIA`；仅增加现有播放器，不承诺具体板型的显示/音频硬件可用 |
 | `kernel.ramfs_distro` | `RAMFS_DISTRO`；保留内嵌恢复用户态，挂载唯一有效的 `A20OS distro` GPT Linux 分区，再由现有 init 交给 apk world |
-| `machine.platform` | `ARM_PC_MACHINE`，`arm-pc` 实例选用的具体机器，目前为 `surface-laptop-7` |
+| `machine.platform` | `MACHINE_PROFILE`，选择机器 profile（如 `aarch64-efi` 上的 `surface-laptop-7`）及其启动布局 |
 | `machine.smp` / `memory` / `allow_unverified_smp` | `NR_CPUS` / `QEMU_MEMORY` / `ALLOW_UNVERIFIED_SMP` |
 | `gui.display` / `audio_driver` / `audio_device` | `QEMU_GUI_DISPLAY` / `QEMU_GUI_AUDIO_DRIVER` / `QEMU_GUI_AUDIO_DEVICE` |
 | `net.hostfwd` | `NET_HOSTFWD`（逗号连接） |

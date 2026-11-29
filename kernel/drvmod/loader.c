@@ -112,6 +112,21 @@ static bool drvmod_managed_import(const char *name)
         "drv_sdk_dev_get_resource", "drv_sdk_dev_get_priv", "drv_sdk_dev_set_priv",
         "drv_sdk_dev_set_devfs_name", "drv_sdk_dev_name",
         "drv_sdk_dev_map_mmio", "drv_sdk_dev_request_irq",
+        /* Generic subsystem handles own their provider/domain lifetime. */
+        "clk_get", "clk_enable", "clk_disable", "clk_read", "clk_put",
+        "clk_provider_register", "clk_provider_unregister",
+        "reset_control_get", "reset_control_assert", "reset_control_deassert",
+        "reset_control_status", "reset_control_put",
+        "reset_controller_register", "reset_controller_unregister",
+        "gpio_get", "gpio_get_value", "gpio_get_output", "gpio_set_value",
+        "gpio_direction_input", "gpio_direction_output", "gpio_put",
+        "gpio_chip_register", "gpio_chip_unregister",
+        "pinctrl_get", "pinctrl_pin_read", "pinctrl_pin_write",
+        "pinctrl_pin_update", "pinctrl_put",
+        "pinctrl_controller_register", "pinctrl_controller_unregister",
+        "iommu_stream_attach", "iommu_stream_activate", "iommu_stream_detach",
+        "iommu_stream_fault_poll", "iommu_stream_dma_info",
+        "iommu_stream_provider_register", "iommu_stream_provider_unregister",
     };
     for (size_t i = 0; i < sizeof(imports) / sizeof(imports[0]); i++)
         if (strcmp(imports[i], name) == 0)
@@ -406,7 +421,8 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
         return -ENOEXEC;
     }
     bool unloadable = (descriptor->flags & A20_DRIVER_FLAG_UNLOADABLE) != 0;
-    if (unloadable && descriptor->abi != A20_DRIVER_ABI_SDK_V1) {
+    if (unloadable && descriptor->abi != A20_DRIVER_ABI_SDK_V1 &&
+        descriptor->abi != A20_DRIVER_ABI_SDK_V2) {
         drvmod_free_pages(buf_pfn, buf_order);
         return -EOPNOTSUPP;
     }

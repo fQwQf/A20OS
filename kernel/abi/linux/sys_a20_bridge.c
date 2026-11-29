@@ -25,6 +25,7 @@
 #include "hyp/hyp.h"
 #include "hyp/hyp_vcpu.h"
 #include "hyp/hyp_bridge.h"
+#include "drivers/core/driver_core.h"
 
 /* a20_channel_fd_install() returns a task-local fd.  Resolve its global fd
  * before exposing it to userspace so the bridge follows the same acquisition
@@ -93,6 +94,38 @@ int64_t sys_a20_channel_pair(const linux_syscall_args_t *args)
     }
     return 0;
 }
+
+/*
+ * SYS_a20_driver_activate(const char *name) — activate a package that is
+ * already present in the runtime or distro DriverStore.  drvctl uses this
+ * after install/rename so kernel modules bind and user services spawn in the
+ * same boot, instead of waiting for the next driver_manager_init().
+ */
+#ifdef CONFIG_DRIVER_DEPLOYMENT_GENERIC
+int64_t sys_a20_driver_activate(const linux_syscall_args_t *args)
+{
+    task_t *t = proc_current();
+    if (!t)
+        return -ESRCH;
+    if (!proc_has_cap(t, CAP_SYS_MODULE) && t->cred.euid != 0)
+        return -EPERM;
+    const char *uname = (const char *)(uintptr_t)args->arg[0];
+    if (!uname)
+        return -EFAULT;
+    char name[64];
+    if (user_strncpy(name, uname, sizeof(name)) < 0)
+        return -EFAULT;
+    int ret = driver_manager_activate_package(name);
+    return ret < 0 ? ret : 0;
+}
+#else
+int64_t sys_a20_driver_activate(const linux_syscall_args_t *args)
+{
+    (void)args;
+    /* Embedded deployment links the store scan out of the image. */
+    return -EOPNOTSUPP;
+}
+#endif
 
 /*
  * SYS_a20_registry_client(void) — return the well-known service-registry

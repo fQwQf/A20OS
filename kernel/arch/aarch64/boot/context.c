@@ -1,4 +1,5 @@
 #include "core/arch.h"
+#include "drivers/core/machine_profile.h"
 #include "boot_config.h"
 #include "../../common/boot_context.h"
 #ifdef CONFIG_ACPI
@@ -10,9 +11,6 @@ extern uint64_t aarch64_boot_dtb;
 extern uint64_t aarch64_boot_acpi_rsdp;
 extern uint64_t aarch64_boot_cmdline, aarch64_boot_uefi_handoff;
 #include "uefi/handoff.h"
-#if defined(A64_UEFI_SURFACE) && defined(CONFIG_SURFACE_DRIVERS)
-#include "machine.h"
-#endif
 #include "mm/frame.h"
 static a64_uefi_range_t uefi_ranges[PFA_MAX_RANGES];
 static size_t uefi_range_count;
@@ -95,7 +93,7 @@ static void map_surface_extra_ram(void)
 }
 #endif
 
-#ifdef AARCH64_BOOT_UEFI
+#if defined(A64_UEFI_SURFACE) || defined(CONFIG_BOARD_VIRTUALBOX_AARCH64)
 static int reserve_uefi_range(uint64_t physical, size_t bytes) {
     extern char _start[], _end[];
     uint64_t start = (uintptr_t)_start - PAGE_OFFSET,
@@ -149,9 +147,7 @@ void arch_boot_context_init(void) {
         reserve_uefi_range(SURFACE_LOW_RAM_END, SURFACE_HIGH_RAM_BASE - SURFACE_LOW_RAM_END))
         panic("boot: cannot isolate Surface low and high RAM");
 #endif
-#ifdef CONFIG_SURFACE_DRIVERS
-    arm_pc_machine_firmware_devices(handoff);
-#endif
+    machine_profile_firmware_devices(handoff);
     context.framebuffer = handoff->framebuffer;
     context.framebuffer_memory = BOOT_FRAMEBUFFER_FIRMWARE;
     if (boot_framebuffer_validate(&context.framebuffer) ||
@@ -184,17 +180,25 @@ void arch_boot_context_init(void) {
 
 #ifdef CONFIG_ACPI
 #include "firmware/acpi.h"
+/* The UEFI boot map has one 1-GiB Normal-memory L1 block starting at
+ * PHYS_MEMORY_BASE.  ACPI tables handed over by firmware live in that RAM, so
+ * they are reachable through the same PAGE_OFFSET alias without a second
+ * mapping.  Device windows are deliberately not accepted here: table readers
+ * use unaligned byte accesses that are unsafe on Device memory. */
+static bool boot_linear_ram(uint64_t pa, size_t length) {
+    const uint64_t window = 1ULL << 30;
+    uint64_t offset = pa - (uint64_t)PHYS_MEMORY_BASE;
+    return length && pa + length >= pa && offset < window &&
+           length <= window - offset;
+}
+
 static const void *boot_acpi_map(void *opaque, uint64_t pa, size_t length) {
     (void)opaque;
-    if (!length || pa + length < pa)
-        return NULL;
+    if (boot_linear_ram(pa, length))
+        return (const void *)(uintptr_t)(PAGE_OFFSET + pa);
 #ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
-    /* Only ordinary RAM mappings may back ACPI table bytes. Device windows
-     * cannot safely host unaligned byte accesses used by AML/table readers. */
     if (pa < 0x48000000ULL && pa + length <= 0x48000000ULL)
         return (const void *)(uintptr_t)(PAGE_OFFSET + pa);
-#else
-    (void)pa;
 #endif
     return NULL;
 }
@@ -202,6 +206,8 @@ extern void *arch_device_map_mmio(uint64_t, size_t, uint32_t);
 static const void *boot_acpi_map_region(void *opaque, uint64_t pa,
                                         size_t length) {
     (void)opaque;
+    if (boot_linear_ram(pa, length))
+        return (const void *)(uintptr_t)(PAGE_OFFSET + pa);
     return arch_device_map_mmio(pa, length, 0);
 }
 static void boot_acpi_unmap(void *opaque, const void *mapped, size_t length) {

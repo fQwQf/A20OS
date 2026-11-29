@@ -1111,3 +1111,7 @@ Native 程序的 ELF 文件应满足：
 2. 入口点（`e_entry`）不假设栈内容，只假设 a20_start_info 指针在约定寄存器中。
 3. 静态 `liba20rt/liba20c/mlibc` 程序不需要 interpreter；内核已有 Native `PT_INTERP` 栈封装路径，但动态 mlibc/rtld 尚未形成已验证交付。
 4. 不需要 vDSO。所有 syscall 通过直接 trap 进入内核。
+
+## 9. 设备能力句柄注入
+
+`a20_start_info_t` 末尾的 `device_cap` 字段用于把 `device_open()` 创建的 `A20_OBJ_DEVICE_CAP` 句柄直接交给被监管的硬件服务；未注入时为 `A20_HANDLE_NULL`。内核侧 `a20_start_info_set_device_cap()` 在 `elf_setup_stack_a20()` 之后改写初始栈上的 StartInfo，服务因此可以在 `main()` 前拿到已授权设备，而无需知道物理基址或 IRQ 号。该字段追加在结构末尾，`size`/`version` 保持向后兼容；读取方必须以 `size` 校验后再访问。

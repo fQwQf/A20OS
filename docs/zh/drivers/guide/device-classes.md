@@ -90,6 +90,12 @@ UART 的寄存器、收发和 IRQ 属于硬件实现，tty 层负责 termios、�
 
 格式、HDA/VirtIO PCM 进度及当前功能限制见[音频子系统](../classes/audio.md)。
 
+## DevFS 命名来自类注册表
+
+`/dev/dri/cardN`、`/dev/dri/renderD(128+N)`、`/dev/snd/controlCN` 与 `pcmCNDMp/c` 不再由静态节点表提供，而是按 class index 从 `class_device_t` 注册表即时投影；`readdir()` 遍历在线实例生成条目。多 GPU/多声卡因此无需修改 devfs 表；`/dev/fbN`、`/dev/eventN`、`/dev/diskN` 也由 `class_device_publish()` 动态命名，旧单例别名已移除。
+
+sysfs 的 DRM 视图使用同一索引：`/sys/class/drm/cardN`、`cardN-Virtual-1`、`renderD(128+N)` 以及 `/sys/dev/char/226:<minor>` 都按 display class index 生成，`cardN/device` 的 readlink 指向该实例对应的 PCI/platform 设备，`modalias` 与 PCI 属性也从该实例读取。
+
 ## 新增设备类
 
 先判断能否通过既有 class 加独立协议表达需求。确需新增类时，明确跨硬件/独立 consumer 的稳定语义，规定单位、上下文、并发、错误和异步存储所有权；实现 consumer、publication/primary protocol、适用配置与必要的用户 adapter，并验证完整接入。改变既有共享布局按模块 ABI 规则处理，不用厂商命令 blob 或一个可选功能扩大全局类模型。方法见[框架维护与扩展](framework-development.md)。

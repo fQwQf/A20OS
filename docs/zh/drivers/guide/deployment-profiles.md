@@ -21,7 +21,9 @@ generic 只链接驱动核心、总线与 `GENERIC_KERNEL_SERVICE_SRCS` 的显�
 
 板级设备通过 `platform_bus` 注册并携带 `hardware_id`，驱动按 platform id 匹配；驱动核心不再允许无总线设备被任意总线无关驱动抢占，无总线驱动必须提供显式 `match()` 才能绑定（UART 串口服务即按设备名匹配）。不得为了移动源文件而在模块中复制 transport、IRQ、DMA 或 class 服务实现。
 
-IOMMU 属于内核 DMA 隔离基础设施：RISC-V provider 与 x86_64 + ACPI 的 `amdvi-owner` 随 `drivers/core/*.c` 编入。AMD-Vi 当前只做被动 PCI 绑定和 checked aperture 占用，不启用硬件翻译；保留底层所有权与未来 DMA 安全关闭的基础设施，不能按普通外设模块的回收规则提前释放。它使用统一 driver 生命周期，没有为 generic 另建初始化入口。该边界不改变 GPU 协议驱动按设备包部署的原则，也未新增 Linux 源码兼容依赖；具体契约见 [原生驱动运行时](native-runtime.md#被动-pci-绑定与-aperture-所有权)。
+机器相关的时钟、复位、GPIO 和 pin 配置走 `drivers/clk`、`drivers/reset`、`drivers/gpio`、`drivers/pinctrl` 的 provider/consumer 接口。provider 由普通 platform driver 注册，consumer 只持有 opaque handle；模块导入表提供通用 `clk_*` / `reset_*` / `gpio_*` / `pinctrl_*` 符号，而不是机器目录的私有导出。Surface 的 GCC、PCIe reset、TLMM 和 Apps SMMU 已按此模型拆分，`surface_drvmod.c` 不再注入 clock/reset/pin/iommu 私有 helper。
+
+IOMMU 属于内核 DMA 隔离基础设施：RISC-V provider、x86_64 的 Intel VT-d / AMD-Vi provider 与 AArch64 的 SMMUv3 provider 随 `drivers/iommu/*.c` 编入，并统一注册到 `iommu_ops`。VT-d 使用 ACPI DMAR root/context table 与四级 IOVA 页表；AMD-Vi 使用 IVRS、device table、命令/事件环和四级页表；SMMUv3 使用 ACPI IORT 路由、二级 stream table、context descriptor 和四级页表。三者都保留未 attach 设备的 bypass/恒等路径，只有显式 attach 的 requester 进入翻译，避免启用翻译时静默破坏无关 DMA。被动 IVRS 绑定、checked aperture 占用与 DMA 安全关闭的基础设施仍保留，不能按普通外设模块的回收规则提前释放 provider 资源；具体契约见 [原生驱动运行时](native-runtime.md#原生-dma-domain-与页映射)。
 
 ## embedded
 

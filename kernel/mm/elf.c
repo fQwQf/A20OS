@@ -1530,7 +1530,8 @@ vaddr_t elf_setup_stack_a20(vaddr_t stack_top, int argc, char *const argv[],
                             uint32_t root_h, uint32_t cwd_h,
                             uint32_t inherited_fd_limit,
                             uint32_t registry_h,
-                            const void *bootstrap_data, size_t bootstrap_size)
+                            const void *bootstrap_data, size_t bootstrap_size,
+                            uint32_t device_cap)
 {
     if (argc < 0 || argc > MAX_ARG_STRINGS)
         return 0;
@@ -1574,6 +1575,7 @@ vaddr_t elf_setup_stack_a20(vaddr_t stack_top, int argc, char *const argv[],
     si.service_registry = registry_h;
     si.bootstrap_data = bootstrap_size ? stack_top : 0;
     si.bootstrap_size = bootstrap_size;
+    si.device_cap = device_cap;
 
     elf_stack_writer_t writer = {
         .pgdir = pgdir,

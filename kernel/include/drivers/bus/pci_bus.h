@@ -101,6 +101,11 @@ int pci_user_device_find_index(uint16_t vendor, uint16_t device,
                                unsigned index, pci_user_device_info_t *out);
 int pci_user_device_bus_master(uint16_t devid, int enable);
 void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
+/* Enumerate one PCI segment (domain).  Segments share the topology code and
+ * have independent stable device records; a platform without segment-aware
+ * config access (the weak hooks in pci_bus.c) fails nonzero segments closed. */
+void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
+                           int bus_start, int bus_end);
 /* Reconcile ECAM with the published PCI device set.  Call only from process
  * context; additions probe immediately and vanished functions are removed. */
 void pci_rescan(void);

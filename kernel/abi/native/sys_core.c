@@ -710,7 +710,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
                                       &info, child_stdio[0], child_stdio[1],
                                       child_stdio[2], child_self_task,
                                       child_root_h, child_cwd_h,
-                                      child_fd_limit, child_registry, NULL, 0);
+                                      child_fd_limit, child_registry, NULL, 0,
+                                      0);
     free_arg_vector(argv_ks, argc);
     free_arg_vector(envp_ks, envc);
     if (sp == 0) {

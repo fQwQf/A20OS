@@ -44,6 +44,9 @@ typedef enum a20_object_type {
     A20_OBJ_VMAR             = 17,  /* address-region reservation node */
     A20_OBJ_HYP_VM           = 18,
     A20_OBJ_HYP_VCPU         = 19,
+    /* Capability-bound device handle from device_open(); distinct from the
+     * legacy A20_OBJ_DEVICE vfile handle for a /dev node. */
+    A20_OBJ_DEVICE_CAP       = 20,
 } a20_object_type_t;
 
 /* 15 capability rights bits (docs/zh/native-abi/06-security.md §1, plus

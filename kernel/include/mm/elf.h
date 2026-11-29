@@ -313,7 +313,8 @@ vaddr_t elf_setup_stack_a20(vaddr_t stack_top, int argc, char *const argv[],
                              uint32_t root_h, uint32_t cwd_h,
                              uint32_t inherited_fd_limit,
                              uint32_t registry_h,
-                             const void *bootstrap_data, size_t bootstrap_size);
+                             const void *bootstrap_data, size_t bootstrap_size,
+                             uint32_t device_cap);
 vaddr_t elf_setup_stack_a20_dynamic(vaddr_t stack_top, int argc,
                                     char *const argv[], char *const envp[],
                                     const elf_load_info_t *info,

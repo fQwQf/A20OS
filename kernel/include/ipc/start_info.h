@@ -45,6 +45,11 @@ typedef struct a20_start_info {
     /* Opaque runtime startup bytes retained across native exec. */
     uint64_t bootstrap_data;
     uint64_t bootstrap_size;
+
+    /* Capability-bound device handle for a spawned hardware service.  NULL
+     * when the service must discover its device with device_open(). */
+    a20_handle_t device_cap;
+    uint32_t _pad_device_cap;
 } a20_start_info_t;
 
 #endif /* _IPC_START_INFO_H */

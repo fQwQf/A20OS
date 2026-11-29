@@ -33,11 +33,11 @@ def main():
                         "-fsanitize=address,undefined","-fno-sanitize-recover=all",
                         "-ffunction-sections","-fdata-sections","-Wl,--gc-sections",
                         "-I"+str(out/"include"),"-I"+str(ROOT/"kernel/include"),"-I"+str(ROOT/"kernel"),
-                        "-I"+str(ROOT/"kernel/arch/aarch64/include"),"-I"+str(BOARD),
+                        "-I"+str(ROOT/"kernel/arch/x86_64/include"),"-I"+str(BOARD),
                         str(Path(__file__).parent/"tests/surface_clocks.c"),"-o",str(binary)],
                        check=True,stdout=log,stderr=log)
     with (out/"run.log").open("w") as log:
         subprocess.run([str(binary)],check=True,stdout=log,stderr=log,timeout=30)
-    print("PASS: real native protocol, shared bits, posted-write failures and concurrent client accounting (ASan/UBSan)")
+    print("PASS: generic clk handles share GCC votes, preserve firmware bits, retain failed writes, and read GPLL0")
 
 if __name__=="__main__":main()

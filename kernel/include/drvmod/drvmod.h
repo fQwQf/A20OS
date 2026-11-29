@@ -81,6 +81,10 @@ void  drv_out8(uint16_t port, uint8_t value);
  * ...) to allocate inside it; all three are in the framework export table. */
 void *drv_dma_alloc_coherent(size_t size, uint64_t *dma_handle);
 void  drv_dma_free_coherent(void *vaddr, size_t size, uint64_t dma_handle);
+/* End address of the RAM range containing @pa, or 0.  Modules use this to
+ * decide whether a direct-map buffer is physically contiguous without
+ * reaching into the frame allocator's global state. */
+uint64_t drv_dma_range_end(uint64_t pa);
 
 /* Delay / time. */
 void  drv_udelay(unsigned usecs);

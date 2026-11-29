@@ -3,13 +3,17 @@
 #include "firmware/static.h"
 #include "firmware/device.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/bus/platform_bus.h"
 #include "core/panic.h"
 
-/* Deployment policy acts on the canonical firmware device. A compile-time
+/* Deployment policy acts on the canonical firmware device. A user-owned
+ * virtio window may already have a transport child sharing its MMIO base, so
+ * lookups for board policy explicitly select the platform bus. A compile-time
  * fallback is admitted only when firmware did not describe that hardware. */
 static inline int board_firmware_device_exists(uint64_t physical,
                                                const char *id) {
-    device_t *device = physical ? device_find_get_by_mmio(physical) : NULL;
+    device_t *device = physical
+        ? device_find_get_by_mmio_bus(physical, &platform_bus) : NULL;
     if (!device && id)
         device = device_find_get_by_firmware_id(id);
     if (!device)
@@ -19,7 +23,8 @@ static inline int board_firmware_device_exists(uint64_t physical,
 }
 static inline void board_firmware_user_owned(uint64_t physical, const char *id,
                                              int owned) {
-    device_t *device = physical ? device_find_get_by_mmio(physical) : NULL;
+    device_t *device = physical
+        ? device_find_get_by_mmio_bus(physical, &platform_bus) : NULL;
     if (!device && id)
         device = device_find_get_by_firmware_id(id);
     if (device) {
