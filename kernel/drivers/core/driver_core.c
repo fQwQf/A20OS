@@ -1149,6 +1149,9 @@ static int driver_probe_bound_device_impl(driver_t *drv, device_t *dev) {
     /* A retry reconstructs its links. A different matching driver must not
      * inherit dependencies retained by an earlier deferred probe. */
     release_dependencies(dev);
+    /* The next driver chooses its own node name from probe(); never inherit
+     * a literal or indexed request left by the previous binding. */
+    dev->devfs_name[0] = '\0';
     dev->drv = drv;
     int prepared = firmware_device_prepare(dev);
     if (prepared) {
@@ -1724,6 +1727,26 @@ int device_set_devfs_name(device_t *dev, const char *name) {
             return -EINVAL;
     }
     memcpy(dev->devfs_name, name, len + 1);
+    return 0;
+}
+
+int device_set_devfs_name_indexed(device_t *dev, const char *base) {
+    if (!dev || !base || !base[0])
+        return -EINVAL;
+    if (dev->class_dev)
+        return -EEXIST;  /* already published: too late to rename */
+    size_t len = strlen(base);
+    /* Reserve one byte for the private marker and one for the NUL.  The
+     * publication path still checks whether a suffix fits before using it. */
+    if (len + 2 > CLASS_DEVICE_NAME_MAX)
+        return -EINVAL;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)base[i];
+        if (c < 0x20 || c == 0x7f || c == '/')
+            return -EINVAL;
+    }
+    dev->devfs_name[0] = (char)DEVICE_DEVFS_NAME_INDEXED;
+    memcpy(dev->devfs_name + 1, base, len + 1);
     return 0;
 }
 
