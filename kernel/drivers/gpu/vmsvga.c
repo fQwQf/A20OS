@@ -107,8 +107,12 @@ typedef struct vmsvga_device {
     int closing, pending, pending_stop, context_live;
     int pci_touched, configured, published, stopped;
     /* One page is sufficient for the command-buffer header and the small
-     * device-context/update commands used by this framebuffer driver. */
-    uint8_t command_page[PAGE_SIZE] ALIGNED(PAGE_SIZE);
+     * device-context/update commands used by this framebuffer driver.  It is
+     * a driver_dma_buffer allocation: the header/payload addresses below are
+     * device DMA addresses, not direct-map translations of this virtual page. */
+    struct driver_dma_buffer *command_mem;
+    uint8_t *command_page;
+    uint64_t command_dma;
 } vmsvga_device_t;
 
 static vmsvga_device_t g_vmsvga;
@@ -217,11 +221,11 @@ static int vmsvga_submit(vmsvga_device_t *svga, const void *command,
 
     svga3_command_buffer_t *header = (void *)svga->command_page;
     uint8_t *payload = svga->command_page + sizeof(*header);
-    memset(svga->command_page, 0, sizeof(svga->command_page));
+    memset(svga->command_page, 0, PAGE_SIZE);
     memcpy(payload, command, command_size);
     header->flags = SVGA3_CB_FLAG_NO_IRQ;
     header->length = (uint32_t)command_size;
-    header->physical_address = va_to_pa(payload);
+    header->physical_address = svga->command_dma + sizeof(*header);
     if (context == SVGA3_CB_CONTEXT_DEVICE && command_size == sizeof(svga3_start_context_t)) {
         svga3_start_context_t control;
         memcpy(&control, command, sizeof(control));
@@ -232,7 +236,7 @@ static int vmsvga_submit(vmsvga_device_t *svga, const void *command,
     }
     arch_dma_sync_for_device(svga->command_page, sizeof(*header) + command_size);
     wmb();
-    uint64_t header_pa = va_to_pa(header);
+    uint64_t header_pa = svga->command_dma;
     svga->pending = 1;
     vmsvga_write(svga, SVGA3_REG_COMMAND_HI, (uint32_t)(header_pa >> 32));
     vmsvga_write(svga, SVGA3_REG_COMMAND_LO, (uint32_t)header_pa | context);
@@ -459,7 +463,10 @@ out:
 }
 
 static void vmsvga_release(void *context) {
-    memset(context, 0, sizeof(vmsvga_device_t));
+    vmsvga_device_t *svga = context;
+    if (svga->command_mem)
+        driver_dma_buffer_put(svga->command_mem);
+    memset(svga, 0, sizeof(*svga));
 }
 
 static int vmsvga_probe(device_t *dev) {
@@ -474,6 +481,12 @@ static int vmsvga_probe(device_t *dev) {
     mutex_init(&svga->lock);
     int ret = device_add_execution_action(dev, vmsvga_stop, vmsvga_release, svga);
     if (ret) { dev->drv_priv = NULL; memset(svga, 0, sizeof(*svga)); return ret; }
+    ret = driver_dma_buffer_create(dev, PAGE_SIZE, PAGE_SIZE,
+                                   &svga->command_mem);
+    if (ret) return ret;
+    svga->command_page = driver_dma_buffer_data(svga->command_mem);
+    svga->command_dma = driver_dma_buffer_address(svga->command_mem);
+    memset(svga->command_page, 0, PAGE_SIZE);
     svga->pci_touched = 1;
     ret = pci_enable_and_assign_bars(dev);
     if (ret) return ret;

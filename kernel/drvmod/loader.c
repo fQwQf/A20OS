@@ -40,9 +40,15 @@ enum drvmod_state {
     DRVMOD_RETIRING,
 };
 
+struct drvmod_driver_link {
+    driver_t *drv;
+    struct drvmod_driver_link *next;
+};
+
 typedef struct drv_module {
     struct drv_module *next;
     struct drvmod_registration *registrations;
+    struct drvmod_driver_link *drivers;
     int id;
     int entry_status;
     enum drvmod_state state;
@@ -62,6 +68,49 @@ typedef struct drv_module {
 static drv_module_t *drv_modules;
 static int next_module_id;
 static drv_module_t *starting_module;
+
+/* Driver-core ownership hooks.  driver_register() calls these while
+ * DriverEntry() is running, so a later drvmod_unload() can withdraw every
+ * unified driver_t the module installed before reclaiming its image. */
+void *drvmod_current_module(void)
+{
+    return starting_module;
+}
+
+int drvmod_track_driver(driver_t *drv)
+{
+    if (!drv)
+        return -EINVAL;
+    if (!starting_module)
+        return 0;
+    if (starting_module->state != DRVMOD_STARTING || drv->module)
+        return -EBUSY;
+    struct drvmod_driver_link *link = kmalloc(sizeof(*link));
+    if (!link)
+        return -ENOMEM;
+    link->drv = drv;
+    link->next = starting_module->drivers;
+    starting_module->drivers = link;
+    drv->module = starting_module;
+    return 0;
+}
+
+void drvmod_untrack_driver(driver_t *drv)
+{
+    if (!drv || !drv->module)
+        return;
+    drv_module_t *m = drv->module;
+    for (struct drvmod_driver_link **at = &m->drivers; *at;
+         at = &(*at)->next) {
+        if ((*at)->drv != drv)
+            continue;
+        struct drvmod_driver_link *dead = *at;
+        *at = dead->next;
+        kfree(dead);
+        break;
+    }
+    drv->module = NULL;
+}
 
 int drvmod_track_registration(const void *spec, size_t bytes,
                                struct drvmod_registration *registration)
@@ -967,13 +1016,30 @@ static int drvmod_start_locked(drv_module_t *m)
 
 static int drvmod_unload_locked(drv_module_t *m)
 {
-    if (m->state == DRVMOD_STARTING || m->withdrawing ||
-        (!m->unloadable && m->state != DRVMOD_LOADED && m->state != DRVMOD_RETIRING))
+    bool has_drivers = m->drivers != NULL;
+    if (m->state == DRVMOD_STARTING || m->withdrawing)
+        return -EBUSY;
+    if (!m->unloadable && !has_drivers &&
+        m->state != DRVMOD_LOADED && m->state != DRVMOD_RETIRING &&
+        m->state != DRVMOD_FAILED)
         return -EBUSY;
     m->state = DRVMOD_WITHDRAWING;
     m->withdrawing = true;
     while (m->registrations) {
         int ret = m->registrations->withdraw(m->registrations);
+        if (ret) {
+            m->withdrawing = false;
+            return ret;
+        }
+    }
+    while (m->drivers) {
+        driver_t *drv = m->drivers->drv;
+        int ret = driver_unregister(drv);
+        if (ret == -ENOENT) {
+            /* The module already withdrew it; drop the stale link. */
+            drvmod_untrack_driver(drv);
+            continue;
+        }
         if (ret) {
             m->withdrawing = false;
             return ret;
@@ -1016,7 +1082,9 @@ int drvmod_load_and_init(int fd, const char *name)
     int ret = drvmod_load_locked(fd, name, &m);
     if (ret >= 0) {
         ret = drvmod_start_locked(m);
-        if (ret && m->unloadable)
+        /* A failed entry may already have registered drivers.  Withdraw them
+         * and reclaim the image instead of pinning a half-initialized module. */
+        if (ret)
             (void)drvmod_unload_locked(m);
     }
     driver_lifecycle_end();
@@ -1074,7 +1142,8 @@ int drvmod_list(char *buf, size_t sz)
         int n = snprintf(buf + off, sz - off,
                          "%s %u 0 %d 0 %s 0x%lx\n",
                          m->name, (unsigned)m->total_size,
-                         m->state == DRVMOD_ACTIVE && !m->unloadable ? 0 : -1,
+                         m->state == DRVMOD_ACTIVE && !m->unloadable &&
+                         !m->drivers ? 0 : -1,
                          state,
                          (unsigned long)m->base);
         if (n < 0)
@@ -1099,8 +1168,16 @@ int drvmod_drivers(char *buf, size_t sz)
 void drvmod_init_all(void)
 {
     driver_lifecycle_begin();
-    for (drv_module_t *m = drv_modules; m; m = m->next)
-        if (m->state == DRVMOD_LOADED)
+    for (drv_module_t *m = drv_modules; m; ) {
+        drv_module_t *next = m->next;
+        if (m->state == DRVMOD_LOADED) {
             (void)drvmod_start_locked(m);
+            /* Entry failure can leave tracked registrations behind; reclaim
+             * the module now.  @next stays valid even if @m is freed. */
+            if (m->state == DRVMOD_FAILED)
+                (void)drvmod_unload_locked(m);
+        }
+        m = next;
+    }
     driver_lifecycle_end();
 }

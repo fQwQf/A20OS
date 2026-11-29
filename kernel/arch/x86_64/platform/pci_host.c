@@ -14,10 +14,58 @@ static spinlock_t pci_config_lock = SPINLOCK_INIT;
 static uintptr_t pci_ecam_base = PCI_ECAM_BASE;
 static int pci_legacy_only;
 
+#define PCI_HOST_MAX_SEGMENTS 16
+struct pci_host_segment {
+    uint16_t segment;
+    uintptr_t ecam_base;
+    bool used;
+};
+static struct pci_host_segment pci_segments[PCI_HOST_MAX_SEGMENTS];
+
+static struct pci_host_segment *pci_segment_find(uint16_t segment)
+{
+    for (unsigned i = 0; i < PCI_HOST_MAX_SEGMENTS; i++)
+        if (pci_segments[i].used && pci_segments[i].segment == segment)
+            return &pci_segments[i];
+    return NULL;
+}
+
+void arch_pci_segment_init(uint16_t segment, uintptr_t ecam_base)
+{
+    if (!ecam_base || ecam_base < PAGE_OFFSET)
+        return;
+    struct pci_host_segment *entry = pci_segment_find(segment);
+    if (!entry) {
+        for (unsigned i = 0; i < PCI_HOST_MAX_SEGMENTS; i++)
+            if (!pci_segments[i].used) {
+                entry = &pci_segments[i];
+                entry->used = true;
+                entry->segment = segment;
+                break;
+            }
+    }
+    if (entry)
+        entry->ecam_base = ecam_base;
+}
+
+bool arch_pci_segment_supported(uint16_t segment)
+{
+    if (segment == 0 && !pci_legacy_only)
+        return true;
+    return pci_segment_find(segment) != NULL;
+}
+
 void arch_pci_host_init(uintptr_t ecam_base) {
     pci_ecam_base = ecam_base;
     pci_legacy_only = !ecam_base || ecam_base < PAGE_OFFSET ||
         !arch_device_map_mmio(ecam_base - PAGE_OFFSET, 4096, 0);
+    struct pci_host_segment *segment0 = pci_segment_find(0);
+    if (pci_legacy_only) {
+        if (segment0)
+            segment0->used = false;
+    } else if (segment0) {
+        segment0->ecam_base = ecam_base;
+    }
 }
 
 /* Machines predating PCIe have no ECAM window at all, and the 0xCF8/0xCFC
@@ -98,6 +146,40 @@ static void pci_cfg_write32(int bus, int dev, int func, uint32_t reg,
     (void)x86_pci_legacy_access(bus, dev, func, reg, 4, 1, &val);
 }
 
+uint32_t arch_pci_config_read32_segment(uint16_t segment, int bus, int dev,
+                                        int func, uint32_t reg)
+{
+    if (!segment)
+        return arch_pci_config_read32(bus, dev, func, reg);
+    struct pci_host_segment *entry = pci_segment_find(segment);
+    if (!entry || entry->ecam_base < PAGE_OFFSET)
+        return 0xffffffffU;
+    uintptr_t addr = entry->ecam_base
+        | ((uint32_t)bus << 20)
+        | ((uint32_t)dev << 15)
+        | ((uint32_t)func << 12)
+        | (reg & 0xFFC);
+    return *(volatile uint32_t *)addr;
+}
+
+void arch_pci_config_write32_segment(uint16_t segment, int bus, int dev,
+                                     int func, uint32_t reg, uint32_t val)
+{
+    if (!segment) {
+        arch_pci_config_write32(bus, dev, func, reg, val);
+        return;
+    }
+    struct pci_host_segment *entry = pci_segment_find(segment);
+    if (!entry || entry->ecam_base < PAGE_OFFSET)
+        return;
+    uintptr_t addr = entry->ecam_base
+        | ((uint32_t)bus << 20)
+        | ((uint32_t)dev << 15)
+        | ((uint32_t)func << 12)
+        | (reg & 0xFFC);
+    *(volatile uint32_t *)addr = val;
+}
+
 uint32_t arch_pci_config_read32(int bus, int dev, int func, uint32_t reg) {
     return pci_cfg_read32(bus, dev, func, reg);
 }
@@ -108,6 +190,75 @@ void arch_pci_config_write32(int bus, int dev, int func, uint32_t reg, uint32_t 
 
 uintptr_t arch_pci_bar_to_resource(uint64_t bar_addr) {
     return (uintptr_t)arch_device_map_mmio(bar_addr, 1, 0);
+}
+
+/* Return the MMIO aperture of the deepest PCI-to-PCI bridge that contains
+ * @bus.  Firmware normally programs these windows; if it did not, or the
+ * window is outside the host aperture, pci_bus falls back to the host window.
+ * Only segment 0 is covered here; a segment-aware bridge allocator would need
+ * the same table as the ECAM path. */
+int arch_pci_mmio_window_for_bus(int bus, uint64_t *base, uint64_t *length)
+{
+    uint64_t host_base = 0, host_length = 0;
+    if (arch_pci_mmio_window(&host_base, &host_length) < 0 ||
+        !host_length)
+        return -EOPNOTSUPP;
+    uint64_t best_base = 0, best_length = 0;
+    int best_secondary = -1;
+    for (int b = 0; b < 256; b++) {
+        for (int dev = 0; dev < 32; dev++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t id = pci_cfg_read32(b, dev, func, 0);
+                if (id == 0xffffffffU || id == 0)
+                    continue;
+                uint32_t header = pci_cfg_read32(b, dev, func, 0x0c);
+                if (((header >> 16) & 0x7fU) != 1U)
+                    continue;
+                uint32_t buses = pci_cfg_read32(b, dev, func, 0x18);
+                unsigned secondary = (buses >> 8) & 0xffU;
+                unsigned subordinate = (buses >> 16) & 0xffU;
+                if (secondary == 0 || subordinate < secondary ||
+                    (unsigned)bus < secondary || (unsigned)bus > subordinate)
+                    continue;
+                if ((int)secondary <= best_secondary)
+                    continue;
+                uint64_t window_base = 0, window_end = 0;
+                uint32_t pf_lo = pci_cfg_read32(b, dev, func, 0x24);
+                uint32_t pf_lim = pci_cfg_read32(b, dev, func, 0x26);
+                uint64_t pf_base = (uint64_t)(pf_lo & 0xfff0U);
+                uint64_t pf_end = (uint64_t)(pf_lim & 0xfff0U) | 0xfffU;
+                if (pf_lo & 0x1U) { /* 64-bit prefetchable window */
+                    pf_base |= (uint64_t)pci_cfg_read32(b, dev, func, 0x28) << 32;
+                    pf_end |= (uint64_t)pci_cfg_read32(b, dev, func, 0x2c) << 32;
+                }
+                if (pf_end >= pf_base && pf_base) {
+                    window_base = pf_base;
+                    window_end = pf_end;
+                } else {
+                    uint32_t mem_base = pci_cfg_read32(b, dev, func, 0x20);
+                    uint32_t mem_lim = pci_cfg_read32(b, dev, func, 0x22);
+                    uint64_t mb = (uint64_t)(mem_base & 0xfff0U);
+                    uint64_t me = (uint64_t)(mem_lim & 0xfff0U) | 0xfffU;
+                    if (!mb || me < mb)
+                        continue;
+                    window_base = mb;
+                    window_end = me;
+                }
+                /* Do not hand out addresses the host aperture cannot reach. */
+                if (window_base < host_base ||
+                    window_end > host_base + host_length - 1U)
+                    continue;
+                best_base = window_base;
+                best_length = window_end - window_base + 1U;
+                best_secondary = (int)secondary;
+            }
+        }
+    }
+    if (!best_length || !base || !length)
+        return arch_pci_mmio_window(base, length);
+    *base = best_base;
+    *length = best_length;
+    return 0;
 }
 
 #endif

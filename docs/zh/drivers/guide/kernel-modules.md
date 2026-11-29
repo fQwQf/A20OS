@@ -24,6 +24,8 @@ A20OS 现在同时支持三种驱动路径：
 - `flags` 声明生命周期契约。`A20_DRIVER_FLAG_SUPERVISED` 交由 svcmgr 监督用户态服务。`A20_DRIVER_FLAG_UNLOADABLE` 让满足受管回调契约的 SDK 模块接受动态卸载。
 - `match[]` / `match_count`：该驱动可拥有的设备身份（bus/vendor/device）。
 
+ACPI `_HID`/`_CID` 与 DT `compatible` 是字符串，不能塞进 32 位 `vendor/device`。需要 modalias 匹配的包额外生成只读 `.a20drvid` 段：`A20_DRIVER_ID_TABLE(count, A20_DRIVER_ID(A20_DRIVER_BUS_ACPI, "PNP0C0F"), ...)`（或 `A20_DRIVER_BUS_DT`）。该段是可选的，112 字节 v2 描述符布局不变；管理器按 `fw_node_match_id()` 的 HID/CID/compatible 语义匹配，并检查 `fw_node_source()` 以区分 ACPI 与 DT。只有 ID 表、`match_count=0` 的包不会被任意 platform 设备提前激活；`device_hotplug(ADD)` 或启动索引看到匹配的 firmware 节点后才加载/启动它。SDK 对应宏为 `A20_SDK_DRIVER_ID_TABLE()`。
+
 后缀不决定权限域：ELF 类型与 `placement` 共同决定加载器。内核 `drvmod_load()` 只接受 ELF64 `ET_REL` 且 `placement=kernel-module` 的文件；普通 ELF 执行加载器在执行以 `.a20drv` 结尾的文件时只接受 `placement=user-service` 的描述符。因此内核模块不能作为用户程序执行，用户态驱动也不能被映射进内核 direct-map。普通 ELF 校验器接受 RTC、BLOCK、INPUT、AUDIO、SECURITY 用户服务，以及由外部监督程序启动且未请求硬件资源的 NET 用户服务。NET 服务凭普通进程权限访问内核驱动发布的设备节点。
 
 统一驱动管理器（`kernel/drivers/core/driver_manager.c`）是可选驱动发现与激活的唯一权威。`driver_manager_init()` 在启动期（`init_kthread`）：

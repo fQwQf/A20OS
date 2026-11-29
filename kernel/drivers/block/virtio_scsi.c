@@ -80,21 +80,36 @@ typedef struct {
     uint8_t sense[VIRTIO_SCSI_SENSE_SIZE];
 } __attribute__((packed)) virtio_scsi_resp_t;
 
+/*
+ * Every queue is one driver_dma_buffer allocation:
+ *
+ *   [ descriptor table | avail ring | padding | used ring ]
+ *
+ * The three device addresses come from the allocation's DMA address plus
+ * their fixed offsets.  No descriptor, request or response address is derived
+ * from a kernel virtual address, so the driver keeps working when the device
+ * is behind an IOMMU domain that is not an identity mapping.
+ */
 typedef struct {
-    virtq_desc_t desc[VIRTIO_SCSI_QUEUE_SIZE] ALIGNED(64);
-    virtq_avail_t avail ALIGNED(64);
-    virtq_used_t used ALIGNED(64);
-} virtio_scsi_aux_queue_t;
+    struct driver_dma_buffer *mem;
+    virtq_desc_t *desc;
+    virtq_avail_t *avail;
+    virtq_used_t *used;
+    uint64_t desc_dma;
+    uint64_t avail_dma;
+    uint64_t used_dma;
+} virtio_scsi_queue_t;
 
 typedef struct {
     virtio_transport_t vt;
-    virtq_desc_t desc[VIRTIO_SCSI_QUEUE_SIZE] ALIGNED(64);
-    virtq_avail_t avail ALIGNED(64);
-    virtq_used_t used ALIGNED(64);
-    virtio_scsi_req_t req ALIGNED(64);
-    virtio_scsi_resp_t resp ALIGNED(64);
-    virtio_scsi_aux_queue_t control;
-    virtio_scsi_aux_queue_t event;
+    virtio_scsi_queue_t request;
+    virtio_scsi_req_t *req;
+    virtio_scsi_resp_t *resp;
+    struct driver_dma_buffer *cmd_mem;
+    uint64_t req_dma;
+    uint64_t resp_dma;
+    virtio_scsi_queue_t control;
+    virtio_scsi_queue_t event;
     /* Sleepable mutex: the IRQ top-half never takes it, and the command
      * wait path parks while holding it. */
     mutex_t lock;
@@ -126,6 +141,7 @@ typedef struct {
     uint32_t consumer_refs;
     int closing;
     int transport_live;
+    struct driver_dma_buffer *bounce_mem;
     uint8_t *bounce;
     uint64_t bounce_dma;
 } virtio_scsi_dev_t;
@@ -156,9 +172,69 @@ static void put_be32(uint8_t *p, uint32_t value) {
     p[3] = (uint8_t)value;
 }
 
+static void virtio_scsi_free_queue(virtio_scsi_queue_t *queue) {
+    if (!queue)
+        return;
+    if (queue->mem)
+        driver_dma_buffer_put(queue->mem);
+    memset(queue, 0, sizeof(*queue));
+}
+
+static int virtio_scsi_alloc_queue(virtio_scsi_dev_t *dev,
+                                   virtio_scsi_queue_t *queue) {
+    size_t desc_bytes = sizeof(virtq_desc_t) * VIRTIO_SCSI_QUEUE_SIZE;
+    size_t avail_off = desc_bytes;
+    size_t used_off = (avail_off + sizeof(virtq_avail_t) + 3U) & ~(size_t)3U;
+    size_t total = used_off + sizeof(virtq_used_t);
+    struct driver_dma_buffer *mem;
+    int rc = driver_dma_buffer_create(dev->device, total, 64, &mem);
+    if (rc)
+        return rc;
+    uint8_t *base = driver_dma_buffer_data(mem);
+    memset(base, 0, total);
+    queue->mem = mem;
+    queue->desc = (virtq_desc_t *)base;
+    queue->avail = (virtq_avail_t *)(base + avail_off);
+    queue->used = (virtq_used_t *)(base + used_off);
+    uint64_t dma = driver_dma_buffer_address(mem);
+    queue->desc_dma = dma;
+    queue->avail_dma = dma + avail_off;
+    queue->used_dma = dma + used_off;
+    return 0;
+}
+
+static void virtio_scsi_free_cmd(virtio_scsi_dev_t *dev) {
+    if (dev->cmd_mem)
+        driver_dma_buffer_put(dev->cmd_mem);
+    dev->cmd_mem = NULL;
+    dev->req = NULL;
+    dev->resp = NULL;
+    dev->req_dma = 0;
+    dev->resp_dma = 0;
+}
+
+static int virtio_scsi_alloc_cmd(virtio_scsi_dev_t *dev) {
+    _Static_assert(sizeof(virtio_scsi_req_t) <= 64,
+                   "request must fit before the 64-byte response slot");
+    size_t resp_off = 64;
+    size_t total = resp_off + sizeof(virtio_scsi_resp_t);
+    struct driver_dma_buffer *mem;
+    int rc = driver_dma_buffer_create(dev->device, total, 64, &mem);
+    if (rc)
+        return rc;
+    uint8_t *base = driver_dma_buffer_data(mem);
+    memset(base, 0, total);
+    dev->cmd_mem = mem;
+    dev->req = (virtio_scsi_req_t *)base;
+    dev->resp = (virtio_scsi_resp_t *)(base + resp_off);
+    uint64_t dma = driver_dma_buffer_address(mem);
+    dev->req_dma = dma;
+    dev->resp_dma = dma + resp_off;
+    return 0;
+}
+
 static int virtio_scsi_setup_queue(virtio_scsi_dev_t *dev, uint32_t queue,
-                                   virtq_desc_t *desc, virtq_avail_t *avail,
-                                   virtq_used_t *used) {
+                                   virtio_scsi_queue_t *ring) {
     virtio_transport_t *vt = &dev->vt;
     vt->write32(vt, VIRTIO_MMIO_QUEUE_SEL, queue);
     uint32_t queue_max = vt->read32(vt, VIRTIO_MMIO_QUEUE_NUM_MAX);
@@ -169,33 +245,32 @@ static int virtio_scsi_setup_queue(virtio_scsi_dev_t *dev, uint32_t queue,
         return -1;
     }
     vt->write32(vt, VIRTIO_MMIO_QUEUE_NUM, VIRTIO_SCSI_QUEUE_SIZE);
-    memset(desc, 0, sizeof(virtq_desc_t) * VIRTIO_SCSI_QUEUE_SIZE);
-    memset(avail, 0, sizeof(*avail));
-    memset(used, 0, sizeof(*used));
-    arch_dma_sync_for_device(desc, sizeof(*desc) * VIRTIO_SCSI_QUEUE_SIZE);
-    arch_dma_sync_for_device(avail, sizeof(*avail));
-    arch_dma_sync_for_device(used, sizeof(*used));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_LOW, (uint32_t)va_to_pa(desc));
+    memset(ring->desc, 0, sizeof(virtq_desc_t) * VIRTIO_SCSI_QUEUE_SIZE);
+    memset(ring->avail, 0, sizeof(*ring->avail));
+    memset(ring->used, 0, sizeof(*ring->used));
+    arch_dma_sync_for_device(ring->desc,
+                             sizeof(*ring->desc) * VIRTIO_SCSI_QUEUE_SIZE);
+    arch_dma_sync_for_device(ring->avail, sizeof(*ring->avail));
+    arch_dma_sync_for_device(ring->used, sizeof(*ring->used));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_LOW, (uint32_t)ring->desc_dma);
     vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_HIGH,
-                (uint32_t)((uint64_t)va_to_pa(desc) >> 32));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_LOW, (uint32_t)va_to_pa(avail));
+                (uint32_t)(ring->desc_dma >> 32));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_LOW, (uint32_t)ring->avail_dma);
     vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_HIGH,
-                (uint32_t)((uint64_t)va_to_pa(avail) >> 32));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_LOW, (uint32_t)va_to_pa(used));
+                (uint32_t)(ring->avail_dma >> 32));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_LOW, (uint32_t)ring->used_dma);
     vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_HIGH,
-                (uint32_t)((uint64_t)va_to_pa(used) >> 32));
+                (uint32_t)(ring->used_dma >> 32));
     wmb();
     vt->write32(vt, VIRTIO_MMIO_QUEUE_READY, 1);
     return 0;
 }
 
 static int virtio_scsi_setup_queues(virtio_scsi_dev_t *dev) {
-    if (virtio_scsi_setup_queue(dev, 0, dev->control.desc, &dev->control.avail,
-                                &dev->control.used) != 0 ||
-        virtio_scsi_setup_queue(dev, 1, dev->event.desc, &dev->event.avail,
-                                &dev->event.used) != 0 ||
-        virtio_scsi_setup_queue(dev, VIRTIO_SCSI_REQUEST_QUEUE, dev->desc,
-                                &dev->avail, &dev->used) != 0)
+    if (virtio_scsi_setup_queue(dev, 0, &dev->control) != 0 ||
+        virtio_scsi_setup_queue(dev, 1, &dev->event) != 0 ||
+        virtio_scsi_setup_queue(dev, VIRTIO_SCSI_REQUEST_QUEUE,
+                                &dev->request) != 0)
         return -1;
     return 0;
 }
@@ -243,11 +318,11 @@ static int virtio_scsi_irq_handler(int irq, void *priv) {
  * condition is cleared by being reported, so the retry normally succeeds.
  * Called under dev->lock: it reads the shared response buffer. */
 static int virtio_scsi_was_unit_attention(const virtio_scsi_dev_t *dev) {
-    if (dev->resp.response != VIRTIO_SCSI_S_OK ||
-        dev->resp.status != SCSI_STATUS_CHECK_CONDITION ||
-        dev->resp.sense_len < 3U)
+    if (dev->resp->response != VIRTIO_SCSI_S_OK ||
+        dev->resp->status != SCSI_STATUS_CHECK_CONDITION ||
+        dev->resp->sense_len < 3U)
         return 0;
-    const uint8_t *sense = dev->resp.sense;
+    const uint8_t *sense = dev->resp->sense;
     uint8_t key = SCSI_FIXED_SENSE_IS_FIXED(sense)
                       ? SCSI_FIXED_SENSE_KEY(sense)
                       : SCSI_DESCRIPTOR_SENSE_KEY(sense);
@@ -279,63 +354,64 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
             memcpy(dev->bounce, data, bytes);
     }
     dev->commands++;
-    memset(&dev->req, 0, sizeof(dev->req));
-    memset(&dev->resp, 0, sizeof(dev->resp));
-    memcpy(dev->req.cdb, cdb, VIRTIO_SCSI_CDB_SIZE);
+    memset(dev->req, 0, sizeof(*dev->req));
+    memset(dev->resp, 0, sizeof(*dev->resp));
+    memcpy(dev->req->cdb, cdb, VIRTIO_SCSI_CDB_SIZE);
     /* VirtIO-SCSI's simple addressing: format 1, target 0, LUN 0. */
-    dev->req.lun[0] = 1;
-    dev->req.lun[1] = 0;
-    dev->req.tag = (uint64_t)dev->last_used + 1;
+    dev->req->lun[0] = 1;
+    dev->req->lun[1] = 0;
+    dev->req->tag = (uint64_t)dev->last_used + 1;
 
-    dev->desc[0].addr = va_to_pa(&dev->req);
-    dev->desc[0].len = sizeof(dev->req);
+    dev->request.desc[0].addr = dev->req_dma;
+    dev->request.desc[0].len = sizeof(*dev->req);
     if (bytes && !data_in) {
         /* Device-readable descriptors must precede device-writable ones. */
-        dev->desc[0].flags = VIRTQ_DESC_F_NEXT;
-        dev->desc[0].next = 1;
-        dev->desc[1].addr = dev->bounce_dma;
-        dev->desc[1].len = (uint32_t)bytes;
-        dev->desc[1].flags = VIRTQ_DESC_F_NEXT;
-        dev->desc[1].next = 2;
-        dev->desc[2].addr = va_to_pa(&dev->resp);
-        dev->desc[2].len = sizeof(dev->resp);
-        dev->desc[2].flags = VIRTQ_DESC_F_WRITE;
-        dev->desc[2].next = 0;
+        dev->request.desc[0].flags = VIRTQ_DESC_F_NEXT;
+        dev->request.desc[0].next = 1;
+        dev->request.desc[1].addr = dev->bounce_dma;
+        dev->request.desc[1].len = (uint32_t)bytes;
+        dev->request.desc[1].flags = VIRTQ_DESC_F_NEXT;
+        dev->request.desc[1].next = 2;
+        dev->request.desc[2].addr = dev->resp_dma;
+        dev->request.desc[2].len = sizeof(*dev->resp);
+        dev->request.desc[2].flags = VIRTQ_DESC_F_WRITE;
+        dev->request.desc[2].next = 0;
     } else if (bytes) {
         /* VirtIO-SCSI input order is request, response, then data-in.  VBox
          * splits the chain at the first writable descriptor and therefore
          * interprets that first buffer as the response header. */
-        dev->desc[0].flags = VIRTQ_DESC_F_NEXT;
-        dev->desc[0].next = 2;
-        dev->desc[2].addr = va_to_pa(&dev->resp);
-        dev->desc[2].len = sizeof(dev->resp);
-        dev->desc[2].flags = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE;
-        dev->desc[2].next = 1;
-        dev->desc[1].addr = dev->bounce_dma;
-        dev->desc[1].len = (uint32_t)bytes;
-        dev->desc[1].flags = VIRTQ_DESC_F_WRITE;
-        dev->desc[1].next = 0;
+        dev->request.desc[0].flags = VIRTQ_DESC_F_NEXT;
+        dev->request.desc[0].next = 2;
+        dev->request.desc[2].addr = dev->resp_dma;
+        dev->request.desc[2].len = sizeof(*dev->resp);
+        dev->request.desc[2].flags = VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE;
+        dev->request.desc[2].next = 1;
+        dev->request.desc[1].addr = dev->bounce_dma;
+        dev->request.desc[1].len = (uint32_t)bytes;
+        dev->request.desc[1].flags = VIRTQ_DESC_F_WRITE;
+        dev->request.desc[1].next = 0;
     } else {
-        dev->desc[0].flags = VIRTQ_DESC_F_NEXT;
-        dev->desc[0].next = 2;
-        dev->desc[2].addr = va_to_pa(&dev->resp);
-        dev->desc[2].len = sizeof(dev->resp);
-        dev->desc[2].flags = VIRTQ_DESC_F_WRITE;
-        dev->desc[2].next = 0;
+        dev->request.desc[0].flags = VIRTQ_DESC_F_NEXT;
+        dev->request.desc[0].next = 2;
+        dev->request.desc[2].addr = dev->resp_dma;
+        dev->request.desc[2].len = sizeof(*dev->resp);
+        dev->request.desc[2].flags = VIRTQ_DESC_F_WRITE;
+        dev->request.desc[2].next = 0;
     }
 
-    uint16_t used_before = dev->used.idx;
-    uint16_t avail_slot = dev->avail.idx % VIRTIO_SCSI_QUEUE_SIZE;
-    dev->avail.ring[avail_slot] = 0;
+    uint16_t used_before = dev->request.used->idx;
+    uint16_t avail_slot = dev->request.avail->idx % VIRTIO_SCSI_QUEUE_SIZE;
+    dev->request.avail->ring[avail_slot] = 0;
     wmb();
-    dev->avail.idx++;
-    arch_dma_sync_for_device(&dev->req, sizeof(dev->req));
+    dev->request.avail->idx++;
+    arch_dma_sync_for_device(dev->req, sizeof(*dev->req));
     if (bytes)
         arch_dma_sync_for_device(dev->bounce, bytes);
-    arch_dma_sync_for_device(&dev->resp, sizeof(dev->resp));
-    arch_dma_sync_for_device(dev->desc, sizeof(dev->desc));
-    arch_dma_sync_for_device(&dev->avail, sizeof(dev->avail));
-    arch_dma_sync_for_device(&dev->used, sizeof(dev->used));
+    arch_dma_sync_for_device(dev->resp, sizeof(*dev->resp));
+    arch_dma_sync_for_device(dev->request.desc,
+                             sizeof(*dev->request.desc) * VIRTIO_SCSI_QUEUE_SIZE);
+    arch_dma_sync_for_device(dev->request.avail, sizeof(*dev->request.avail));
+    arch_dma_sync_for_device(dev->request.used, sizeof(*dev->request.used));
     dev->vt.write32(&dev->vt, VIRTIO_MMIO_QUEUE_NOTIFY, VIRTIO_SCSI_REQUEST_QUEUE);
 
     uint64_t start = timer_get_ticks();
@@ -347,8 +423,8 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
      * a given workload actually depends on. */
     int completed_while_parked = 0;
     for (;;) {
-        arch_dma_sync_for_cpu(&dev->used, sizeof(dev->used));
-        if (dev->used.idx != used_before)
+        arch_dma_sync_for_cpu(dev->request.used, sizeof(*dev->request.used));
+        if (dev->request.used->idx != used_before)
             break;
         /* VirtualBox's early ARM timer is a software fallback.  Bound the
          * poll even if it is not advancing yet, so a failed controller does
@@ -375,8 +451,8 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
             proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, chunk);
         wait_queue_entry_t entry = {0};
         wait_queue_link(&dev->waiters, &entry, token, 0);
-        arch_dma_sync_for_cpu(&dev->used, sizeof(dev->used));
-        if (dev->used.idx != used_before) {
+        arch_dma_sync_for_cpu(dev->request.used, sizeof(*dev->request.used));
+        if (dev->request.used->idx != used_before) {
             wait_queue_unlink(&dev->waiters, &entry);
             (void)proc_park_cancel(token);
             proc_park_finish(token);
@@ -389,16 +465,16 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
     }
     /* This driver has one outstanding chain headed by descriptor zero.
      * A foreign/stale completion does not hand that chain back to us. */
-    arch_dma_sync_for_cpu(&dev->used, sizeof(dev->used));
-    uint32_t used_bytes = dev->used.ring[used_before % VIRTIO_SCSI_QUEUE_SIZE].len;
+    arch_dma_sync_for_cpu(dev->request.used, sizeof(*dev->request.used));
+    uint32_t used_bytes = dev->request.used->ring[used_before % VIRTIO_SCSI_QUEUE_SIZE].len;
     size_t writable_data = data_in ? bytes : 0;
-    size_t response_header = sizeof(dev->resp) - sizeof(dev->resp.sense);
+    size_t response_header = sizeof(*dev->resp) - sizeof(dev->resp->sense);
     /* QEMU counts data-out in used.len too. Accept that accounting without
      * treating the output-only descriptor as device-writable storage. */
-    if ((uint16_t)(dev->used.idx - used_before) != 1U ||
-        dev->used.ring[used_before % VIRTIO_SCSI_QUEUE_SIZE].id != 0U ||
+    if ((uint16_t)(dev->request.used->idx - used_before) != 1U ||
+        dev->request.used->ring[used_before % VIRTIO_SCSI_QUEUE_SIZE].id != 0U ||
         (!dev->vt.legacy && (used_bytes < response_header ||
-                            used_bytes > sizeof(dev->resp) + bytes))) {
+                            used_bytes > sizeof(*dev->resp) + bytes))) {
         __atomic_store_n(&dev->closing, 1, __ATOMIC_RELEASE);
         mutex_unlock(&dev->lock);
         return -EIO;
@@ -407,15 +483,15 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
         dev->irq_completions++;
     else
         dev->spin_completions++;
-    arch_dma_sync_for_cpu(&dev->resp, sizeof(dev->resp));
+    arch_dma_sync_for_cpu(dev->resp, sizeof(*dev->resp));
     if (bytes)
         arch_dma_sync_for_cpu(dev->bounce, bytes);
-    dev->last_used = dev->used.idx;
-    int valid = dev->resp.sense_len <= VIRTIO_SCSI_SENSE_SIZE && dev->resp.resid <= bytes &&
-                (dev->vt.legacy || used_bytes >= response_header + dev->resp.sense_len);
-    int ok = valid && !dev->resp.resid && dev->resp.response == VIRTIO_SCSI_S_OK &&
-             dev->resp.status == SCSI_STATUS_GOOD &&
-             (!writable_data || dev->vt.legacy || used_bytes == sizeof(dev->resp) + writable_data);
+    dev->last_used = dev->request.used->idx;
+    int valid = dev->resp->sense_len <= VIRTIO_SCSI_SENSE_SIZE && dev->resp->resid <= bytes &&
+                (dev->vt.legacy || used_bytes >= response_header + dev->resp->sense_len);
+    int ok = valid && !dev->resp->resid && dev->resp->response == VIRTIO_SCSI_S_OK &&
+             dev->resp->status == SCSI_STATUS_GOOD &&
+             (!writable_data || dev->vt.legacy || used_bytes == sizeof(*dev->resp) + writable_data);
     *unit_attention = valid && !ok && virtio_scsi_was_unit_attention(dev);
     if (ok && bytes && data_in)
         memcpy(data, dev->bounce, bytes);
@@ -424,8 +500,8 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
     if (!ok && !*unit_attention)
         kerr("[VIRTIO-SCSI] SCSI command %02x failed: response=%u status=%u "
              "sense_len=%u resid=%u\n",
-             cdb[0], dev->resp.response, dev->resp.status, dev->resp.sense_len,
-             dev->resp.resid);
+             cdb[0], dev->resp->response, dev->resp->status, dev->resp->sense_len,
+             dev->resp->resid);
     mutex_unlock(&dev->lock);
     return ok ? 0 : -1;
 }
@@ -555,10 +631,31 @@ static int virtio_scsi_probe(device_t *pdev) {
     ret = virtio_transport_reset(&dev->vt, 100);
     if (ret)
         return ret;
-    dev->bounce = dma_alloc_coherent_aligned(pdev, VIRTIO_SCSI_DMA_BYTES, 512U,
-                                             &dev->bounce_dma);
-    if (!dev->bounce)
-        return -ENOMEM;
+    /*
+     * Rings, the shared request/response area and the bounce buffer all live
+     * in driver_dma_buffer allocations captured in the device's DMA domain.
+     * The virtio device is handed those addresses directly; no kernel virtual
+     * address ever reaches a descriptor.
+     */
+    ret = virtio_scsi_alloc_queue(dev, &dev->control);
+    if (ret)
+        return ret;
+    ret = virtio_scsi_alloc_queue(dev, &dev->event);
+    if (ret)
+        return ret;
+    ret = virtio_scsi_alloc_queue(dev, &dev->request);
+    if (ret)
+        return ret;
+    ret = virtio_scsi_alloc_cmd(dev);
+    if (ret)
+        return ret;
+    ret = driver_dma_buffer_create(pdev, VIRTIO_SCSI_DMA_BYTES, 512U,
+                                   &dev->bounce_mem);
+    if (ret)
+        return ret;
+    dev->bounce = driver_dma_buffer_data(dev->bounce_mem);
+    dev->bounce_dma = driver_dma_buffer_address(dev->bounce_mem);
+    memset(dev->bounce, 0, VIRTIO_SCSI_DMA_BYTES);
     uint32_t status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
     dev->vt.write32(&dev->vt, VIRTIO_MMIO_STATUS, status);
     dev->vt.write32(&dev->vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
@@ -700,8 +797,15 @@ static int virtio_scsi_remove(device_t *pdev) {
     int ret = virtio_scsi_stop(dev);
     if (ret)
         return ret;
-    if (dev->bounce)
-        dma_free_coherent_aligned(dev->bounce, VIRTIO_SCSI_DMA_BYTES, dev->bounce_dma);
+    virtio_scsi_free_queue(&dev->request);
+    virtio_scsi_free_queue(&dev->control);
+    virtio_scsi_free_queue(&dev->event);
+    virtio_scsi_free_cmd(dev);
+    if (dev->bounce_mem)
+        driver_dma_buffer_put(dev->bounce_mem);
+    dev->bounce_mem = NULL;
+    dev->bounce = NULL;
+    dev->bounce_dma = 0;
     pdev->drv_priv = NULL;
     uint64_t flags = spin_lock_irqsave(&g_scsi_instance_lock);
     memset(dev, 0, sizeof(*dev));

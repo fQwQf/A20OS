@@ -48,7 +48,6 @@
 #include "core/shared_device_call.h"
 #include "core/shared_mmio.h"
 #endif
-#include "core/kallsyms.h"
 #include "core/klog.h"
 #include "core/string.h"
 #include "core/stdio.h"
@@ -1417,10 +1416,6 @@ const struct drv_export drv_export_table[] = {
     { "snprintf",            (void *)snprintf },
     { "vsnprintf",           (void *)vsnprintf },
     { "panic",               (void *)panic },
-    /* Symbol lookup remains a driver-facing diagnostic for modules that print
-     * their own backtraces; the stall reporter itself lives in the kernel. */
-    { "kallsyms_lookup",     (void *)kallsyms_lookup },
-    { "kallsyms_print",      (void *)kallsyms_print },
     /* hwapi passthroughs used by module class drivers */
     { "dma_alloc_coherent",  (void *)dma_alloc_coherent },
     { "dma_free_coherent",   (void *)dma_free_coherent },

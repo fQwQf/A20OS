@@ -18,7 +18,6 @@
 #include "proc/proc.h"
 
 #include "mm/mm.h"
-#include "mm/frame.h"
 #include "mm/vmo.h"
 #include "drivers/block/virtio_blk.h"
 #include "sys/usercopy.h"
@@ -28,6 +27,7 @@
 
 typedef struct {
     struct driver_dma_buffer *allocation; /* owns this entire DMA-visible instance */
+    device_t           *dma_owner;
     struct driver_queue *commands;
     virtio_transport_t vt;
     virtq_desc_t       desc[VIRTIO_GPU_QUEUE_SIZE] ALIGNED(64);
@@ -74,6 +74,13 @@ typedef struct {
     size_t             big_req_cap;
     uint8_t           *big_resp;
     size_t             big_resp_cap;
+    /* Dynamic staging owns a device DMA allocation, not a kmalloc object:
+     * va_to_pa() only works for identity-DMA mappings and would hand the
+     * device a kernel virtual address on an IOMMU domain. */
+    struct driver_dma_buffer *big_req_mem;
+    struct driver_dma_buffer *big_resp_mem;
+    uint64_t           big_req_dma;
+    uint64_t           big_resp_dma;
     /* SUBMIT_3D command header staging (DMA-safe, instance-owned).
      *
      * This must be exactly struct virtio_gpu_cmd_submit and nothing more.  The
@@ -100,6 +107,39 @@ static const struct driver_queue_ops virtio_gpu_queue_ops = {
     .size = sizeof(struct driver_queue_ops),
     .issue = virtio_gpu_queue_issue, .stop = virtio_gpu_queue_stop,
 };
+/* Address of a field inside the single instance allocation.  The instance is
+ * one driver_dma_buffer, so its device address is the allocation's base plus
+ * the field offset; deriving it this way stays correct for every DMA-provider
+ * domain instead of assuming the direct-map identity. */
+static uint64_t virtio_gpu_inst_dma(const virtio_gpu_inst_t *inst,
+                                    const void *ptr) {
+    uintptr_t base = (uintptr_t)inst;
+    uintptr_t address = (uintptr_t)ptr;
+    return driver_dma_buffer_address(inst->allocation) + (address - base);
+}
+
+/* Replace one dynamic staging buffer.  @response selects big_resp, otherwise
+ * big_req.  Size is a request, not the rounded allocation size. */
+static int virtio_gpu_grow_big(virtio_gpu_inst_t *inst, int response,
+                               size_t size) {
+    struct driver_dma_buffer *fresh;
+    int rc = driver_dma_buffer_create(inst->dma_owner, size, 64, &fresh);
+    if (rc)
+        return rc;
+    struct driver_dma_buffer **slot =
+        response ? &inst->big_resp_mem : &inst->big_req_mem;
+    uint8_t **data = response ? &inst->big_resp : &inst->big_req;
+    size_t *cap = response ? &inst->big_resp_cap : &inst->big_req_cap;
+    uint64_t *dma = response ? &inst->big_resp_dma : &inst->big_req_dma;
+    if (*slot)
+        driver_dma_buffer_put(*slot);
+    *slot = fresh;
+    *data = driver_dma_buffer_data(fresh);
+    *cap = size;
+    *dma = driver_dma_buffer_address(fresh);
+    return 0;
+}
+
 static int virtio_gpu_claim(device_t *dev) {
     if (!dev) return -EINVAL;
     if (dev->drv_priv) return -EBUSY;
@@ -109,6 +149,7 @@ static int virtio_gpu_claim(device_t *dev) {
     if (result) return result;
     virtio_gpu_inst_t *inst = driver_dma_buffer_data(allocation);
     inst->allocation = allocation;
+    inst->dma_owner = dev;
     mutex_init(&inst->command_lock);
     wait_queue_init(&inst->waiters);
     dev->drv_priv = inst;
@@ -311,12 +352,12 @@ static int virtio_gpu_send_cmd(virtio_gpu_inst_t *inst, void *req, size_t req_le
     uint16_t resp_slot = (slot + 1) % VIRTIO_GPU_QUEUE_SIZE;
 
     // Descriptor for request (device-read)
-    inst->desc[slot].addr  = va_to_pa(inst->command_req);
+    inst->desc[slot].addr  = virtio_gpu_inst_dma(inst, inst->command_req);
     inst->desc[slot].len   = (uint32_t)req_len;
     inst->desc[slot].flags = VIRTQ_DESC_F_NEXT;
     inst->desc[slot].next  = resp_slot;
 
-    inst->desc[resp_slot].addr  = va_to_pa(inst->command_resp);
+    inst->desc[resp_slot].addr  = virtio_gpu_inst_dma(inst, inst->command_resp);
     inst->desc[resp_slot].len   = (uint32_t)resp_len;
     inst->desc[resp_slot].flags = VIRTQ_DESC_F_WRITE;
     inst->desc[resp_slot].next  = 0;
@@ -350,29 +391,23 @@ static int virtio_gpu_send_cmd_big(virtio_gpu_inst_t *inst, const void *req,
     int admission = virtio_gpu_command_begin(inst);
     if (admission) return admission;
     if (req_len > inst->big_req_cap) {
-        uint8_t *nr = kmalloc(req_len);
-        if (!nr) { virtio_gpu_command_end(inst); return -ENOMEM; }
-        if (inst->big_req) kfree(inst->big_req);
-        inst->big_req = nr;
-        inst->big_req_cap = req_len;
+        int rc = virtio_gpu_grow_big(inst, 0, req_len);
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
     }
     if (resp_len > inst->big_resp_cap) {
-        uint8_t *nr = kmalloc(resp_len);
-        if (!nr) { virtio_gpu_command_end(inst); return -ENOMEM; }
-        if (inst->big_resp) kfree(inst->big_resp);
-        inst->big_resp = nr;
-        inst->big_resp_cap = resp_len;
+        int rc = virtio_gpu_grow_big(inst, 1, resp_len);
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
     }
     memcpy(inst->big_req, req, req_len);
     memset(inst->big_resp, 0, resp_len);
 
     uint16_t slot = 0;
     uint16_t resp_slot = 1;
-    inst->desc[slot].addr  = va_to_pa(inst->big_req);
+    inst->desc[slot].addr  = inst->big_req_dma;
     inst->desc[slot].len   = (uint32_t)req_len;
     inst->desc[slot].flags = VIRTQ_DESC_F_NEXT;
     inst->desc[slot].next  = resp_slot;
-    inst->desc[resp_slot].addr  = va_to_pa(inst->big_resp);
+    inst->desc[resp_slot].addr  = inst->big_resp_dma;
     inst->desc[resp_slot].len   = (uint32_t)resp_len;
     inst->desc[resp_slot].flags = VIRTQ_DESC_F_WRITE;
     inst->desc[resp_slot].next  = 0;
@@ -573,10 +608,7 @@ static int gpu_flush(struct device *dev, uint32_t x, uint32_t y, uint32_t w, uin
 
     size_t offset = ((size_t)y * inst->width + x) * (inst->bpp / 8);
     size_t bytes = ((size_t)(h - 1) * inst->width + w) * (inst->bpp / 8);
-    pfn_t fb_pfn = phys_to_pfn(inst->fb_phys);
-    void *fb_virt = pfn_to_virt(fb_pfn);
-    if (!fb_virt)
-        return -1;
+    void *fb_virt = (void *)(PAGE_OFFSET + inst->fb_phys);
     arch_dma_sync_for_device((uint8_t *)fb_virt + offset, bytes);
     
     struct virtio_gpu_transfer_to_host_2d t2h ALIGNED(64);
@@ -828,11 +860,8 @@ static int virtio_gpu_submit_3d(virtio_gpu_inst_t *inst, uint32_t ctx_id,
     int admission = virtio_gpu_command_begin(inst);
     if (admission) return admission;
     if (len > inst->big_req_cap) {
-        uint8_t *nr = kmalloc(len);
-        if (!nr) { virtio_gpu_command_end(inst); return -ENOMEM; }
-        if (inst->big_req) kfree(inst->big_req);
-        inst->big_req = nr;
-        inst->big_req_cap = len;
+        int rc = virtio_gpu_grow_big(inst, 0, len);
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
     }
     memcpy(inst->big_req, cmdbuf, len);
     arch_dma_sync_for_device(inst->big_req, len);
@@ -853,15 +882,15 @@ static int virtio_gpu_submit_3d(virtio_gpu_inst_t *inst, uint32_t ctx_id,
      * this chain before reading the command, so the header descriptor must be
      * exactly that structure -- see the submit_hdr declaration. */
     uint16_t s0 = 0, s1 = 1, s2 = 2;
-    inst->desc[s0].addr  = va_to_pa(&inst->submit_hdr);
+    inst->desc[s0].addr  = virtio_gpu_inst_dma(inst, &inst->submit_hdr);
     inst->desc[s0].len   = sizeof(inst->submit_hdr);
     inst->desc[s0].flags = VIRTQ_DESC_F_NEXT;
     inst->desc[s0].next  = s1;
-    inst->desc[s1].addr  = va_to_pa(inst->big_req);
+    inst->desc[s1].addr  = inst->big_req_dma;
     inst->desc[s1].len   = (uint32_t)len;
     inst->desc[s1].flags = VIRTQ_DESC_F_NEXT;
     inst->desc[s1].next  = s2;
-    inst->desc[s2].addr  = va_to_pa(&inst->submit_resp);
+    inst->desc[s2].addr  = virtio_gpu_inst_dma(inst, &inst->submit_resp);
     inst->desc[s2].len   = sizeof(inst->submit_resp);
     inst->desc[s2].flags = VIRTQ_DESC_F_WRITE;
     inst->desc[s2].next  = 0;
@@ -925,12 +954,8 @@ static int virtio_gpu_resource_attach_backing(virtio_gpu_inst_t *inst,
     int admission = virtio_gpu_command_begin(inst);
     if (admission) return admission;
     if (body > inst->big_req_cap) {
-        uint8_t *nb = kmalloc(body);
-        if (!nb) { virtio_gpu_command_end(inst); return -ENOMEM; }
-        if (inst->big_req)
-            kfree(inst->big_req);
-        inst->big_req = nb;
-        inst->big_req_cap = body;
+        int rc = virtio_gpu_grow_big(inst, 0, body);
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
     }
 
     /* Body filled after the resize so the s0 descriptor below never advertises
@@ -946,22 +971,19 @@ static int virtio_gpu_resource_attach_backing(virtio_gpu_inst_t *inst,
     arch_dma_sync_for_device(inst->big_req, body);
 
     if (inst->big_resp_cap < sizeof(struct virtio_gpu_ctrl_hdr)) {
-        uint8_t *nb = kmalloc(sizeof(struct virtio_gpu_ctrl_hdr));
-        if (!nb) { virtio_gpu_command_end(inst); return -ENOMEM; }
-        if (inst->big_resp) kfree(inst->big_resp);
-        inst->big_resp = nb;
-        inst->big_resp_cap = sizeof(struct virtio_gpu_ctrl_hdr);
+        int rc = virtio_gpu_grow_big(inst, 1, sizeof(struct virtio_gpu_ctrl_hdr));
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
     }
     struct virtio_gpu_ctrl_hdr *resp =
         (struct virtio_gpu_ctrl_hdr *)inst->big_resp;
     memset(resp, 0, sizeof(*resp));
 
     uint16_t s0 = 0, s1 = 1;
-    inst->desc[s0].addr  = va_to_pa(inst->big_req);
+    inst->desc[s0].addr  = inst->big_req_dma;
     inst->desc[s0].len   = (uint32_t)body;
     inst->desc[s0].flags = VIRTQ_DESC_F_NEXT;
     inst->desc[s0].next  = s1;
-    inst->desc[s1].addr  = va_to_pa(resp);
+    inst->desc[s1].addr  = inst->big_resp_dma;
     inst->desc[s1].len   = (uint32_t)sizeof(*resp);
     inst->desc[s1].flags = VIRTQ_DESC_F_WRITE;
     inst->desc[s1].next  = 0;
@@ -1194,9 +1216,9 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
     arch_dma_sync_for_device(&inst->avail, sizeof(inst->avail));
     arch_dma_sync_for_device(&inst->used, sizeof(inst->used));
     
-    uint64_t desc_pa  = va_to_pa(inst->desc);
-    uint64_t avail_pa = va_to_pa(&inst->avail);
-    uint64_t used_pa  = va_to_pa(&inst->used);
+    uint64_t desc_pa  = virtio_gpu_inst_dma(inst, inst->desc);
+    uint64_t avail_pa = virtio_gpu_inst_dma(inst, &inst->avail);
+    uint64_t used_pa  = virtio_gpu_inst_dma(inst, &inst->used);
     vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_LOW,   (uint32_t)(desc_pa));
     vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_HIGH,  (uint32_t)(desc_pa >> 32));
     vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_LOW, (uint32_t)(avail_pa));
@@ -1263,7 +1285,7 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
     if (vmo_contiguous_info(inst->fb_memory, &fb_physical, &fb_extent) ||
         fb_physical > (uintptr_t)-1) goto fail;
     inst->fb_phys = (uintptr_t)fb_physical;
-    arch_dma_sync_for_device(pfn_to_virt(phys_to_pfn(inst->fb_phys)), inst->fb_size);
+    arch_dma_sync_for_device((void *)(PAGE_OFFSET + inst->fb_phys), inst->fb_size);
 
     struct virtio_gpu_resource_create_2d create ALIGNED(64);
     memset(&create, 0, sizeof(create));
@@ -1378,16 +1400,20 @@ static int virtio_gpu_probe(device_t *dev) {
  * DRM independently owns its publication and external GEM backing. */
 static void virtio_gpu_release_buffers(virtio_gpu_inst_t *inst)
 {
-    if (inst->big_req) {
-        kfree(inst->big_req);
-        inst->big_req = NULL;
-        inst->big_req_cap = 0;
+    if (inst->big_req_mem) {
+        driver_dma_buffer_put(inst->big_req_mem);
+        inst->big_req_mem = NULL;
     }
-    if (inst->big_resp) {
-        kfree(inst->big_resp);
-        inst->big_resp = NULL;
-        inst->big_resp_cap = 0;
+    inst->big_req = NULL;
+    inst->big_req_cap = 0;
+    inst->big_req_dma = 0;
+    if (inst->big_resp_mem) {
+        driver_dma_buffer_put(inst->big_resp_mem);
+        inst->big_resp_mem = NULL;
     }
+    inst->big_resp = NULL;
+    inst->big_resp_cap = 0;
+    inst->big_resp_dma = 0;
     inst->virgl = 0;
     inst->context_init = 0;
     inst->width = 0;

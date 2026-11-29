@@ -98,4 +98,12 @@ int acpi_pci_route(const fw_node_t *bus, unsigned dev, unsigned function,
                    unsigned pin, uint32_t *gsi);
 int acpi_namespace_poweroff(void);
 int acpi_namespace_reboot(void);
+/* Re-evaluate _STA/_CRS for @node and every ACPI device below it, then publish
+ * the new resource generation to firmware-node readers.  Callable in task
+ * context after acpi_namespace_initialize(); notification handling does this
+ * automatically.  Returns the number of changed records, or -errno. */
+int acpi_namespace_refresh(const fw_node_t *node);
+/* Weak hook invoked after a notification on a PCI root complex/bridge.  The
+ * PCI bus provides the strong implementation that rescans config space. */
+void acpi_pci_hotplug_event(void);
 #endif

@@ -160,11 +160,13 @@ typedef struct {
     device_t *device; /* Reserves this slot until successful binding cleanup. */
     virtio_net_queue_t rxq;
     virtio_net_queue_t txq;
-    /* Owns every ring, buffer and side table below, in one piece.  Must be the
-     * kmalloc() return value, not a pointer derived from it, because that is
-     * what kfree() takes. */
+    /* Owns every ring, buffer and side table below, in one piece.  It is a
+     * device DMA allocation, not kmalloc, so descriptor addresses come from
+     * the captured DMA domain rather than a flat va_to_pa() rebase. */
+    struct driver_dma_buffer *ring_dma;
     void   *ring_mem;
     size_t  ring_mem_size;
+    uint64_t ring_addr;
     /* Flat arrays with a per-instance stride rather than fixed-stride 2D
      * arrays: the receive stride is negotiated (small buffers when MRG_RXBUF
      * is acknowledged, a whole frame when it is not), and it is decided after
@@ -285,14 +287,12 @@ static uint32_t virtio_net_page_align(uint32_t off)
 
 /*
  * Taking the memory at probe time keeps the package small and sizes the rings
- * to the device.  Two properties make it safe to hand these addresses to the
- * device:
- *
- *   - va_to_pa() (kernel/include/mm/mm.h:26) is a flat subtraction of
- *     PAGE_OFFSET, so any kernel virtual address converts, and
- *   - sizes above SLAB_MAX_OBJ (kernel/mm/slab.c:12) go straight to the buddy
- *     allocator and are returned as whole pages, which is what the legacy
- *     PFN-addressed ring layout needs.
+ * to the device.  The whole ring area is one driver_dma_buffer allocation
+ * captured in the device's DMA domain; descriptor and buffer addresses are
+ * that allocation's device address plus an offset, so the legacy PFN layout
+ * and modern split rings both work on identity-DMA and IOMMU providers alike.
+ * The allocation is page-aligned, which is what the legacy PFN-addressed ring
+ * layout needs.
  *
  * The size is asked for after the feature exchange, so the receive stride
  * (net->rx_buf_size) is already known; nothing here touches the device.
@@ -321,14 +321,22 @@ static size_t virtio_net_ring_bytes(const virtio_net_inst_t *net)
 #define VIRTIO_NET_ALIGN(p, a) \
     ((p) = (void *)(((uintptr_t)(p) + ((a) - 1)) & ~(uintptr_t)((a) - 1)))
 
+static uint64_t virtio_net_ring_dma(const virtio_net_inst_t *net,
+                                    const void *ptr)
+{
+    return net->ring_addr + ((const uint8_t *)ptr -
+                             (const uint8_t *)net->ring_mem);
+}
+
 static void virtio_net_free_ring(virtio_net_inst_t *net)
 {
-    /* Only ring_mem is passed to kfree(); everything else points inside it and
-     * must be cleared rather than freed. */
-    if (net->ring_mem)
-        kfree(net->ring_mem);
+    /* Everything except the allocation handle points inside ring_mem. */
+    if (net->ring_dma)
+        driver_dma_buffer_put(net->ring_dma);
+    net->ring_dma = NULL;
     net->ring_mem = NULL;
     net->ring_mem_size = 0;
+    net->ring_addr = 0;
     net->rx_buf = NULL;
     net->rx_buf_size = 0;
     net->tx_buf = NULL;
@@ -341,15 +349,19 @@ static void virtio_net_free_ring(virtio_net_inst_t *net)
 static int virtio_net_alloc_ring(virtio_net_inst_t *net)
 {
     size_t size = virtio_net_ring_bytes(net);
-    void *raw = kmalloc(size);
-    if (!raw) {
-        kinfo("[VIRTIO-NET%d] no memory for %u-slot rings (%zu bytes)\n",
-              net->slot, VIRTIO_NET_QUEUE_SIZE, size);
+    struct driver_dma_buffer *dma;
+    int rc = driver_dma_buffer_create(net->device, size, 4096, &dma);
+    if (rc) {
+        kinfo("[VIRTIO-NET%d] no DMA memory for %u-slot rings (%zu bytes): %d\n",
+              net->slot, VIRTIO_NET_QUEUE_SIZE, size, rc);
         return -1;
     }
+    void *raw = driver_dma_buffer_data(dma);
     memset(raw, 0, size);
+    net->ring_dma = dma;
     net->ring_mem = raw;
     net->ring_mem_size = size;
+    net->ring_addr = driver_dma_buffer_address(dma);
 
     void *p = raw;
 
@@ -453,15 +465,15 @@ static int virtio_net_setup_queue(virtio_net_inst_t *net, virtio_net_queue_t *q,
             return -1;
         }
 
-        uint64_t vq_pa = va_to_pa(q->legacy_vq);
+        uint64_t vq_pa = virtio_net_ring_dma(net, q->legacy_vq);
         vt->write32(vt, VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096);
         mb();
         vt->write32(vt, VIRTIO_MMIO_QUEUE_PFN, (uint32_t)(vq_pa / 4096));
         mb();
     } else {
-        uint64_t desc_pa = va_to_pa(q->desc);
-        uint64_t avail_pa = va_to_pa(q->avail);
-        uint64_t used_pa = va_to_pa(q->used);
+        uint64_t desc_pa = virtio_net_ring_dma(net, q->desc);
+        uint64_t avail_pa = virtio_net_ring_dma(net, q->avail);
+        uint64_t used_pa = virtio_net_ring_dma(net, q->used);
 
         vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_LOW, (uint32_t)desc_pa);
         vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_HIGH, (uint32_t)(desc_pa >> 32));
@@ -551,7 +563,7 @@ static void virtio_net_submit_rx_locked(virtio_net_inst_t *net, unsigned slot) {
 
     memset(buf, 0, VIRTIO_NET_HDR_MRG);
 
-    desc[slot].addr = va_to_pa(buf);
+    desc[slot].addr = virtio_net_ring_dma(net, buf);
     desc[slot].len = net->rx_buf_size;
     desc[slot].flags = VIRTQ_DESC_F_WRITE;
     desc[slot].next = 0;
@@ -829,7 +841,7 @@ static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const
     virtq_desc_t *desc = queue_desc(net, q);
     virtio_net_avail_t *avail = queue_avail(net, q);
 
-    desc[slot].addr = va_to_pa(buf);
+    desc[slot].addr = virtio_net_ring_dma(net, buf);
     desc[slot].len = (uint32_t)off;
     desc[slot].flags = 0;
     desc[slot].next = 0;

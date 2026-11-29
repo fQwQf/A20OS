@@ -3835,3 +3835,9 @@ endif
 # Fast checks never load the optional integration suite.
 include tools/mk/selftests.mk
 include tools/mk/optional-tests.mk
+
+# ACPI runtime hotplug / _CRS refresh.  Runs its own dev-build with the lwip
+# network backend so the gate is usable without the BSD core toolchain.
+.PHONY: check-acpi-hotplug
+check-acpi-hotplug:
+	$(PYTHON) tools/probes/acpi_hotplug_gate.py

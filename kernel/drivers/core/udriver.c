@@ -19,54 +19,9 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/pci_bus.h"
 #include "drivers/driver_descriptor.h"
+#include "drivers/virtio_ids.h"
 #include "ipc/ipc.h"
 #include "ipc/objstats.h"
-
-#define UDRIVER_EDU_VENDOR 0x1234u
-#define UDRIVER_EDU_DEVICE 0x11e8u
-
-/* Every matching PCI function the user-driver path can claim.  Each has its
- * own BAR window and (on a RISC-V IOMMU board) its own translation domain, so
- * one process may own several of them at once. */
-#define UDRIVER_EDU_MAX 4
-
-static pci_user_device_info_t g_edu[UDRIVER_EDU_MAX];
-static int g_edu_count = -1;    /* -1: not scanned yet */
-
-static int udriver_edu_count(void)
-{
-    return __atomic_load_n(&g_edu_count, __ATOMIC_ACQUIRE);
-}
-
-static int udriver_edu_prepare(void)
-{
-    driver_discovery_begin();
-    int count = udriver_edu_count();
-    if (count < 0) {
-        count = 0;
-        for (unsigned i = 0; i < UDRIVER_EDU_MAX; i++) {
-            if (pci_user_device_find_index(UDRIVER_EDU_VENDOR,
-                                           UDRIVER_EDU_DEVICE, i, &g_edu[i]) < 0)
-                break;
-            /* Keep DMA disabled until a process owns an IOMMU domain. */
-            if (pci_user_device_bus_master(g_edu[i].devid, 0) < 0)
-                break;
-            count++;
-        }
-        __atomic_store_n(&g_edu_count, count, __ATOMIC_RELEASE);
-    }
-    driver_discovery_end();
-    return count > 0;
-}
-
-static int udriver_device_index(uint64_t phys)
-{
-    for (int i = 0, count = udriver_edu_count(); i < count; i++)
-        if (phys >= g_edu[i].bar0_phys &&
-            phys < g_edu[i].bar0_phys + g_edu[i].bar0_size)
-            return i;
-    return -1;
-}
 
 /* A boot profile can return a legacy user window to the kernel. The option
  * names the CPU-physical page in hexadecimal and grants no user access. */
@@ -252,6 +207,99 @@ static int udriver_policy_present(uint64_t phys)
     return magic == 0x74726976U && device != 0;
 }
 
+/* Snapshot the boot policy table.  The table is populated during board
+ * configuration and by bootargs; taking a copy lets virtio probing read the
+ * transport without holding g_udr_lock across an MMIO access. */
+static int udriver_policy_snapshot(struct udriver_policy_window *out, int cap)
+{
+    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+    udriver_policy_parse();
+    int count = g_udriver_policy_count < cap ? g_udriver_policy_count : cap;
+    for (int i = 0; i < count; i++)
+        out[i] = g_udriver_policy[i];
+    spin_unlock_irqrestore(&g_udr_lock, flags);
+    return count;
+}
+
+/* Decode a virtio-mmio transport at a user-owned physical window.  The magic
+ * value is validated before the device ID is trusted, so a random MMIO page
+ * cannot masquerade as a virtio function. */
+static int udriver_virtio_probe_window(uint64_t base, uint64_t size,
+                                       uint32_t *out_device_id)
+{
+    if (!size || size < 0x0c)
+        return -1;
+    uintptr_t va = PAGE_OFFSET + (uintptr_t)base;
+    uint32_t magic = readl((const volatile void *)va);
+    if (magic != VIRTIO_MMIO_MAGIC_VALUE)
+        return -1;
+    uint32_t device_id = readl((const volatile void *)(va + 0x008));
+    if (!device_id)
+        return -1;
+    if (out_device_id)
+        *out_device_id = device_id;
+    return 0;
+}
+
+static int udriver_virtio_find(uint32_t device_id, uint32_t index,
+                               uint64_t *out_base)
+{
+    struct udriver_policy_window windows[UDRIVER_POLICY_MAX];
+    int count = udriver_policy_snapshot(windows, UDRIVER_POLICY_MAX);
+    uint32_t seen = 0;
+    for (int i = 0; i < count; i++) {
+        const struct udriver_policy_window *window = &windows[i];
+        if (!window->user_owned || !window->probe_virtio)
+            continue;
+        uint32_t found_id = 0;
+        if (udriver_virtio_probe_window(window->base, window->size,
+                                        &found_id) < 0)
+            continue;
+        if (found_id != device_id)
+            continue;
+        if (seen++ != index)
+            continue;
+        if (out_base)
+            *out_base = window->base;
+        return 0;
+    }
+    return -1;
+}
+
+int udriver_virtio_present(uint32_t device_id, uint32_t index)
+{
+    return udriver_virtio_find(device_id, index, NULL) == 0;
+}
+
+struct device *udriver_virtio_device(uint32_t device_id, uint32_t index)
+{
+    uint64_t base = 0;
+    if (udriver_virtio_find(device_id, index, &base) < 0)
+        return NULL;
+    return device_find_get_by_mmio(base);
+}
+
+int udriver_virtio_type_at(uint64_t phys, uint32_t *out_device_id)
+{
+    struct udriver_policy_window windows[UDRIVER_POLICY_MAX];
+    int count = udriver_policy_snapshot(windows, UDRIVER_POLICY_MAX);
+    for (int i = 0; i < count; i++) {
+        const struct udriver_policy_window *window = &windows[i];
+        if (!window->user_owned || !window->probe_virtio)
+            continue;
+        if (phys < window->base || phys - window->base >= window->size)
+            continue;
+        return udriver_virtio_probe_window(window->base, window->size,
+                                           out_device_id);
+    }
+    /* A board may authorize a virtio window through its firmware ownership
+     * predicate instead of the policy table.  Probe the device's own resource
+     * only when it is user-accessible. */
+    if (udriver_mmio_user_owned(phys))
+        return udriver_virtio_probe_window(phys, 0x0c, out_device_id);
+    return -1;
+}
+
 static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
 {
     if (size == 0 || phys + size < phys)
@@ -263,17 +311,11 @@ static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
     if (current_board && current_board->user_mmio_allowed &&
         current_board->user_mmio_allowed(phys, size) &&
         !udriver_mmio_kernel_override(phys, size))
-    if (size == 0 || phys + size < phys)
-        return 0;
-    if (current_board && current_board->user_mmio_allowed &&
-        current_board->user_mmio_allowed(phys, size) &&
-        !udriver_mmio_kernel_override(phys, size))
         return 1;
-    for (int i = 0, count = udriver_edu_count(); i < count; i++)
-        if (phys >= g_edu[i].bar0_phys &&
-            phys + size <= g_edu[i].bar0_phys + g_edu[i].bar0_size)
-            return 1;
-    return 0;
+    /* A PCI BAR is user-mappable only when its function is not owned by a
+     * kernel driver.  The syscall still requires an exclusive claim. */
+    pci_user_device_info_t info;
+    return pci_user_device_find_bar(phys, &info) == 0;
 }
 
 int udriver_mmio_user_owned(uint64_t phys)
@@ -285,7 +327,8 @@ int udriver_mmio_user_owned(uint64_t phys)
         current_board->user_mmio_owned(phys) &&
         !udriver_mmio_kernel_override(phys, 1))
         return 1;
-    return udriver_device_index(phys) >= 0;
+    pci_user_device_info_t info;
+    return pci_user_device_find_bar(phys, &info) == 0;
 }
 
 int udriver_window_present(uint64_t phys)
@@ -302,9 +345,15 @@ int udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device)
 {
     if (bus == A20_DRIVER_BUS_MMIO)
         return udriver_window_present(vendor);
-    if (bus == A20_DRIVER_BUS_PCI && vendor == UDRIVER_EDU_VENDOR &&
-        device == UDRIVER_EDU_DEVICE)
-        return udriver_edu_prepare();
+    if (bus == A20_DRIVER_BUS_VIRTIO)
+        return udriver_virtio_present(vendor, device);
+    if (bus == A20_DRIVER_BUS_PCI) {
+        if (vendor > 0xffffU || device > 0xffffU)
+            return 0;
+        pci_user_device_info_t info;
+        return pci_user_device_find((uint16_t)vendor,
+                                    (uint16_t)device, &info) == 0;
+    }
     return 0;
 }
 
@@ -386,6 +435,10 @@ struct udriver_dma_entry {
 };
 
 struct udriver_pci_claim {
+    struct udriver_pci_claim *next;
+    uint16_t devid;
+    uint64_t bar0_phys;
+    uint64_t bar0_size;
     const struct iommu_ops *ops;
     struct udriver_dma_entry *mappings;
     int owner;
@@ -393,7 +446,7 @@ struct udriver_pci_claim {
     uint64_t selected_at;
 };
 
-static struct udriver_pci_claim g_pci_claims[UDRIVER_EDU_MAX];
+static struct udriver_pci_claim *g_pci_claims;
 static uint64_t g_claim_sequence;
 
 static void udriver_dma_drop_device(struct udriver_pci_claim *claim)
@@ -406,36 +459,100 @@ static void udriver_dma_drop_device(struct udriver_pci_claim *claim)
     }
 }
 
-static int udriver_claimed_device(int pid)
+static struct udriver_pci_claim *udriver_pci_claim_find(uint16_t devid)
 {
-    int newest = -1;
-    for (int i = 0, count = udriver_edu_count(); i < count; i++) {
-        struct udriver_pci_claim *claim = &g_pci_claims[i];
+    for (struct udriver_pci_claim *claim = g_pci_claims; claim;
+         claim = claim->next)
+        if (claim->devid == devid)
+            return claim;
+    return NULL;
+}
+
+static void udriver_pci_claim_unlink(struct udriver_pci_claim *claim)
+{
+    for (struct udriver_pci_claim **at = &g_pci_claims; *at;
+         at = &(*at)->next) {
+        if (*at == claim) {
+            *at = claim->next;
+            return;
+        }
+    }
+}
+
+static int udriver_pci_device_claimable(const pci_user_device_info_t *info)
+{
+    if (!info)
+        return 0;
+    device_t *dev = NULL;
+    if (pci_device_find_get(0, info->devid, &dev) < 0)
+        return 0;
+    int claimable = !dev->drv || dev->user_owned;
+    device_put(dev);
+    return claimable;
+}
+
+/* Newest live claim for a process.  DMA allocation uses it so a process that
+ * owns several functions can keep the existing legacy ABI. */
+static struct udriver_pci_claim *udriver_claimed_device(int pid)
+{
+    struct udriver_pci_claim *newest = NULL;
+    for (struct udriver_pci_claim *claim = g_pci_claims; claim;
+         claim = claim->next) {
         if (claim->owner == pid &&
-            (newest < 0 || claim->selected_at > g_pci_claims[newest].selected_at))
-            newest = i;
+            (!newest || claim->selected_at > newest->selected_at))
+            newest = claim;
     }
     return newest;
 }
 
-static int udriver_claim_device_locked(int di, int pid)
+static int udriver_claim_device(const pci_user_device_info_t *info, int pid)
 {
-    struct udriver_pci_claim *claim = &g_pci_claims[di];
-    if (claim->owner && claim->owner != pid)
+    if (!udriver_pci_device_claimable(info))
         return -1;
-
-    uint16_t devid = g_edu[di].devid;
-    const struct iommu_ops *ops = claim->ops ? claim->ops : iommu_pci_provider(0, devid);
-    if (!ops)
-        return -1;
-    if (!claim->ready) {
-        if (claim->mappings)
+    struct udriver_pci_claim *claim = udriver_pci_claim_find(info->devid);
+    bool created = false;
+    if (!claim) {
+        claim = kcalloc(1, sizeof(*claim));
+        if (!claim)
             return -1;
-        int ret = ops->attach_device(devid, pid);
-        if (!ret && pci_user_device_bus_master(devid, 1) < 0)
-            ret = ops->detach_device(devid, pid) < 0 ? -EINPROGRESS : -EIO;
+        claim->devid = info->devid;
+        claim->bar0_phys = info->bar0_phys;
+        claim->bar0_size = info->bar0_size;
+        claim->next = g_pci_claims;
+        g_pci_claims = claim;
+        created = true;
+    }
+    if (claim->owner && claim->owner != pid) {
+        if (created) {
+            udriver_pci_claim_unlink(claim);
+            kfree(claim);
+        }
+        return -1;
+    }
+
+    const struct iommu_ops *ops = claim->ops ? claim->ops
+                                             : iommu_pci_provider(0, info->devid);
+    if (!ops) {
+        if (created) {
+            udriver_pci_claim_unlink(claim);
+            kfree(claim);
+        }
+        return -1;
+    }
+    if (!claim->ready) {
+        if (claim->mappings) {
+            if (created) {
+                udriver_pci_claim_unlink(claim);
+                kfree(claim);
+            }
+            return -1;
+        }
+        int ret = ops->attach_device(info->devid, pid);
+        if (!ret && pci_user_device_bus_master(info->devid, 1) < 0)
+            ret = ops->detach_device(info->devid, pid) < 0 ? -EINPROGRESS : -EIO;
         if (ret && ret != -EINPROGRESS) {
-            *claim = (struct udriver_pci_claim){0};
+            udriver_pci_claim_unlink(claim);
+            kfree(claim);
             return -1;
         }
         claim->ops = ops;
@@ -446,14 +563,28 @@ static int udriver_claim_device_locked(int di, int pid)
     return claim->ready ? 0 : -1;
 }
 
+static int udriver_release_device(struct udriver_pci_claim *claim, int pid)
+{
+    if (!claim || pid <= 0 || claim->owner != pid)
+        return -1;
+    claim->ready = false;
+    (void)pci_user_device_bus_master(claim->devid, 0);
+    if (claim->ops && claim->ops->detach_device(claim->devid, pid) < 0)
+        return -1; /* retain the claim so a retry can finish teardown */
+    udriver_dma_drop_device(claim);
+    udriver_pci_claim_unlink(claim);
+    kfree(claim);
+    return 0;
+}
+
 int udriver_claim(uint64_t phys, int pid)
 {
     if (pid <= 0)
         return -1;
-    int di = udriver_device_index(phys);
-    if (di >= 0) {
+    pci_user_device_info_t pci;
+    if (pci_user_device_find_bar(phys, &pci) == 0) {
         driver_discovery_begin();
-        int ret = udriver_claim_device_locked(di, pid);
+        int ret = udriver_claim_device(&pci, pid);
         driver_discovery_end();
         return ret;
     }
@@ -482,25 +613,13 @@ int udriver_claim(uint64_t phys, int pid)
 
 int udriver_release(uint64_t phys, int pid)
 {
-    int di = udriver_device_index(phys);
-    if (di >= 0) {
+    pci_user_device_info_t pci;
+    if (pci_user_device_find_bar(phys, &pci) == 0) {
         driver_discovery_begin();
-        struct udriver_pci_claim *claim = &g_pci_claims[di];
-        if (pid <= 0 || claim->owner != pid) {
-            driver_discovery_end();
-            return -1;
-        }
-        uint16_t devid = g_edu[di].devid;
-        claim->ready = false;
-        pci_user_device_bus_master(devid, 0);
-        if (claim->ops->detach_device(devid, pid) < 0) {
-            driver_discovery_end();
-            return -1;
-        }
-        udriver_dma_drop_device(claim);
-        *claim = (struct udriver_pci_claim){0};
+        int ret = udriver_release_device(
+            udriver_pci_claim_find(pci.devid), pid);
         driver_discovery_end();
-        return 0;
+        return ret;
     }
     if (!udriver_mmio_user_owned(phys))
         return -2;
@@ -529,11 +648,12 @@ int udriver_release(uint64_t phys, int pid)
  * a user-claimable window.  For kernel probes and diagnostics. */
 int udriver_claim_owner(uint64_t phys)
 {
-    int di = udriver_device_index(phys);
-    if (di >= 0) {
+    pci_user_device_info_t pci;
+    if (pci_user_device_find_bar(phys, &pci) == 0) {
         driver_discovery_begin();
-        const struct udriver_pci_claim *claim = &g_pci_claims[di];
-        int owner = claim->ready ? claim->owner : -claim->owner;
+        const struct udriver_pci_claim *claim =
+            udriver_pci_claim_find(pci.devid);
+        int owner = claim ? (claim->ready ? claim->owner : -claim->owner) : 0;
         driver_discovery_end();
         return owner;
     }
@@ -556,22 +676,25 @@ int udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
                             udriver_device_info_t *out)
 {
     if (!out || bus != A20_DRIVER_BUS_PCI ||
-        vendor != UDRIVER_EDU_VENDOR || device != UDRIVER_EDU_DEVICE ||
-        !udriver_edu_prepare() || index >= (uint32_t)udriver_edu_count())
+        vendor > 0xffffU || device > 0xffffU)
         return -1;
-    pci_user_device_info_t *dev = &g_edu[index];
+    pci_user_device_info_t dev;
+    if (pci_user_device_find_index((uint16_t)vendor, (uint16_t)device,
+                                   (unsigned)index, &dev) < 0)
+        return -1;
     memset(out, 0, sizeof(*out));
-    out->flags = UDRIVER_DEVICE_F_IOMMU;
-    out->devid = dev->devid;
-    out->irq = dev->irq;
-    out->mmio_base = dev->bar0_phys;
-    out->mmio_size = dev->bar0_size;
+    out->devid = dev.devid;
+    out->irq = dev.irq;
+    out->mmio_base = dev.bar0_phys;
+    out->mmio_size = dev.bar0_size;
 
     driver_discovery_begin();
-    struct udriver_pci_claim *claim = &g_pci_claims[index];
-    if (pid > 0 && claim->owner == pid) {
+    if (iommu_pci_provider(0, dev.devid))
+        out->flags |= UDRIVER_DEVICE_F_IOMMU;
+    struct udriver_pci_claim *claim = udriver_pci_claim_find(dev.devid);
+    if (pid > 0 && claim && claim->owner == pid && claim->ops) {
         struct iommu_fault fault = {0};
-        int ret = claim->ops->fault_poll(dev->devid, pid, &fault);
+        int ret = claim->ops->fault_poll(dev.devid, pid, &fault);
         if (ret < 0) {
             driver_discovery_end();
             return -1;
@@ -582,24 +705,27 @@ int udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
         if (fault.blocked) {
             claim->ready = false;
             out->flags |= UDRIVER_DEVICE_F_BLOCKED;
-            pci_user_device_bus_master(dev->devid, 0);
+            (void)pci_user_device_bus_master(dev.devid, 0);
         }
     }
     driver_discovery_end();
     return 0;
 }
 
-static struct udriver_dma_entry **udriver_find_dma(int pid, struct vmo *vmo,
-                                                    int *device_index)
+static struct udriver_dma_entry **udriver_find_dma(
+    int pid, struct vmo *vmo, struct udriver_pci_claim **out_claim)
 {
-    for (int i = 0, count = udriver_edu_count(); i < count; i++) {
-        struct udriver_pci_claim *claim = &g_pci_claims[i];
+    if (out_claim)
+        *out_claim = NULL;
+    for (struct udriver_pci_claim *claim = g_pci_claims; claim;
+         claim = claim->next) {
         if (claim->owner != pid)
             continue;
         for (struct udriver_dma_entry **link = &claim->mappings; *link;
              link = &(*link)->next) {
             if ((*link)->vmo == vmo) {
-                *device_index = i;
+                if (out_claim)
+                    *out_claim = claim;
                 return link;
             }
         }
@@ -612,26 +738,25 @@ bool udriver_dma_requires_iommu(int pid)
     if (pid <= 0)
         return false;
     driver_discovery_begin();
-    bool isolated = udriver_claimed_device(pid) >= 0;
+    bool isolated = udriver_claimed_device(pid) != NULL;
     driver_discovery_end();
     return isolated;
 }
 
 static int udriver_dma_map_locked(struct vmo *vmo, int pid, uint64_t *out_iova)
 {
-    int di;
-    struct udriver_dma_entry **existing = udriver_find_dma(pid, vmo, &di);
+    struct udriver_pci_claim *claim = NULL;
+    struct udriver_dma_entry **existing = udriver_find_dma(pid, vmo, &claim);
     if (existing) {
-        if (!g_pci_claims[di].ready)
+        if (!claim->ready)
             return -1;
         *out_iova = (*existing)->iova;
         return 0;
     }
-    di = udriver_claimed_device(pid);
-    if (di < 0)
+    claim = udriver_claimed_device(pid);
+    if (!claim)
         return vmo->type == VMO_CONTIGUOUS ? 1 : -1;
 
-    struct udriver_pci_claim *claim = &g_pci_claims[di];
     if (!claim->ready || vmo->type != VMO_RESIDENT)
         return -1;
     uint64_t flags = spin_lock_irqsave(&vmo->lock);
@@ -650,14 +775,14 @@ static int udriver_dma_map_locked(struct vmo *vmo, int pid, uint64_t *out_iova)
     uint64_t iova = 0;
     int ret = vmo_pin_pages(vmo, 0, count, pages);
     if (!ret) {
-        ret = claim->ops->map_pages(g_edu[di].devid, pid, pages, count, &iova);
+        ret = claim->ops->map_pages(claim->devid, pid, pages, count, &iova);
         frame_put_many(pages, count);
     }
     kfree(pages);
     if (ret) {
         if (ret == -EINPROGRESS) {
             claim->ready = false;
-            pci_user_device_bus_master(g_edu[di].devid, 0);
+            (void)pci_user_device_bus_master(claim->devid, 0);
         }
         kfree(entry);
         return -1;
@@ -689,18 +814,19 @@ int udriver_dma_address(struct vmo *vmo, int pid, uint32_t page,
     if (!vmo || !out_addr || pid <= 0)
         return -1;
     driver_discovery_begin();
-    int di;
-    struct udriver_dma_entry **link = udriver_find_dma(pid, vmo, &di);
+    struct udriver_pci_claim *claim = NULL;
+    struct udriver_dma_entry **link = udriver_find_dma(pid, vmo, &claim);
     int ret;
     if (link) {
         struct udriver_dma_entry *entry = *link;
         ret = -1;
-        if (g_pci_claims[di].ready && page < entry->npages) {
+        if (claim->ready && page < entry->npages) {
             *out_addr = entry->iova + (uint64_t)page * PAGE_SIZE;
             ret = 0;
         }
     } else {
-        ret = vmo->type == VMO_CONTIGUOUS && udriver_claimed_device(pid) < 0 ? 1 : -1;
+        ret = vmo->type == VMO_CONTIGUOUS &&
+              udriver_claimed_device(pid) == NULL ? 1 : -1;
     }
     driver_discovery_end();
     return ret;
@@ -711,21 +837,21 @@ int udriver_dma_unmap(struct vmo *vmo, int pid)
     if (!vmo || pid <= 0)
         return -1;
     driver_discovery_begin();
-    int di;
-    struct udriver_dma_entry **link = udriver_find_dma(pid, vmo, &di);
+    struct udriver_pci_claim *claim = NULL;
+    struct udriver_dma_entry **link = udriver_find_dma(pid, vmo, &claim);
     if (!link) {
         /* A successfully detached claim already removed its translations. */
         driver_discovery_end();
         return 1;
     }
     struct udriver_dma_entry *entry = *link;
-    int ret = g_pci_claims[di].ops->unmap_pages(g_edu[di].devid, pid,
-                                               entry->iova, entry->npages);
+    int ret = claim->ops->unmap_pages(claim->devid, pid,
+                                      entry->iova, entry->npages);
     if (!ret) {
         *link = entry->next;
     } else {
-        g_pci_claims[di].ready = false;
-        pci_user_device_bus_master(g_edu[di].devid, 0);
+        claim->ready = false;
+        (void)pci_user_device_bus_master(claim->devid, 0);
     }
     driver_discovery_end();
     if (ret)
@@ -857,9 +983,25 @@ void udriver_task_cleanup(int pid)
 {
     /* Stop DMA and tear down translations before dropping the VMO pins.  A
      * process may own more than one device; each claim is released through its
-     * own domain. */
-    for (int di = 0, count = udriver_edu_count(); di < count; di++)
-        (void)udriver_release(g_edu[di].bar0_phys, pid);
+     * own domain.  A failed detach retains the claim for a retry, so the
+     * cleanup path force-drops software state to avoid an unkillable owner. */
+    driver_discovery_begin();
+    for (;;) {
+        struct udriver_pci_claim *claim = NULL;
+        for (struct udriver_pci_claim *at = g_pci_claims; at; at = at->next)
+            if (at->owner == pid) {
+                claim = at;
+                break;
+            }
+        if (!claim)
+            break;
+        if (udriver_release_device(claim, pid) < 0) {
+            udriver_dma_drop_device(claim);
+            udriver_pci_claim_unlink(claim);
+            kfree(claim);
+        }
+    }
+    driver_discovery_end();
 
     for (;;) {
         struct udriver_window_claim *dead = NULL;

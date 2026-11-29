@@ -13,13 +13,14 @@
 #include "liba20rt/crt0_a20.h"
 #include "a20_services_idl.h"
 #include "drivers/driver_descriptor.h"
+#include "drivers/virtio_ids.h"
 #include "drivers/block/virtio_blk_core.h"
 
-/* QEMU virt: virtio-mmio slot 3 is the scratch block device.  The base is
- * only a descriptor-matching identity; MMIO length, IRQ and DMA addresses
- * come from the device capability at runtime. */
-#define UBD_MMIO_BASE     0x10004000ULL
-#define UBD_MMIO_SIZE     0x1000ULL
+/* Match the scratch virtio-mmio block transport by its standard device ID.
+ * The board decides which slot is user-owned; MMIO length and DMA addresses
+ * come from the device capability at runtime.  The virtqueue is polled, so
+ * no IRQ resource is requested. */
+#define UBD_MMIO_MIN_SIZE 0x200ULL
 
 #define UBD_SECTOR_SIZE   512u
 #define UBD_QUEUE_SIZE    64u
@@ -27,12 +28,11 @@
 #define UBD_EIO           (-5)
 
 A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_USER_SERVICE,
-                      A20_DRIVER_TYPE_BLOCK, "virtio-blk-user", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO | A20_DRIVER_RES_IRQ | A20_DRIVER_RES_DMA,
+                      A20_DRIVER_TYPE_BLOCK, "virtio-blk-user", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO | A20_DRIVER_RES_DMA,
                       0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_MMIO,
-                                           0x10004000UL, 0));
+                      A20_DRIVER_MATCH(A20_DRIVER_BUS_VIRTIO,
+                                           VIRTIO_ID_BLOCK, 0));
 
-#define IRQ_TAG 0x55424449ULL /* "UBDI" */
 #define CH_TAG  0x55424443ULL /* "UBDC" */
 
 /* virtio-mmio 1.0 registers (offsets) */
@@ -91,7 +91,6 @@ typedef struct udisk_ring {
 
 static volatile uint32_t *g_mmio;
 static a20_handle_t       g_dev_cap = A20_HANDLE_NULL;
-static uint32_t           g_irq;
 static udisk_ring_t      *g_ring;
 static uint32_t           g_instance;
 static uint32_t           g_last_done; /* highest id completed */
@@ -567,21 +566,31 @@ static int drain_ring(void)
 {
     uint32_t head = __atomic_load_n(&g_ring->head, __ATOMIC_ACQUIRE);
     uint32_t processed = 0;
+    uint32_t next = g_last_done;
     for (uint32_t id = g_last_done; id < head; id++) {
         udisk_req_t *req = &g_ring->reqs[id % UDISK_RING_REQS];
         if (id != req->id)
-            continue; /* slot reuse race; retried on the next drain */
-        if (__atomic_load_n(&req->done, __ATOMIC_ACQUIRE))
+            break; /* slot not observed yet: do not advance past it */
+        if (__atomic_load_n(&req->done, __ATOMIC_ACQUIRE)) {
+            next = id + 1;
             continue;
+        }
         int r = blk_rw_chunked(req->sector, req->dir != 0, req->data_pa,
                                req->sectors);
         __atomic_store_n(&req->result, r == 0 ? 0 : 1, __ATOMIC_RELEASE);
         __atomic_store_n(&req->done, 1, __ATOMIC_RELEASE);
         processed++;
+        next = id + 1;
     }
-    g_last_done = head;
-    if (processed)
-        a20_device_block_complete_instance(g_instance, processed);
+    /* Never skip an id whose slot identity has not been observed: advancing
+     * g_last_done past it would lose the request forever. */
+    g_last_done = next;
+    if (processed) {
+        a20_status_t cr = a20_device_block_complete_instance(g_instance,
+                                                             processed);
+        if (cr < 0)
+            a20_hdl_write_buf(g_out, "UBD COMPLETE FAIL\n", 19, (void *)0);
+    }
     return 0;
 }
 
@@ -622,14 +631,10 @@ int main(int argc, char **argv, char **envp)
     a20_device_resource_args_t res;
     if (a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_MMIO, 0, &res) !=
             A20_OK ||
-        res.out_size < UBD_MMIO_SIZE ||
-        a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_IRQ, 0, &res) !=
-            A20_OK ||
-        !res.out_start || res.out_start > 0xffffffffU) {
+        res.out_size < UBD_MMIO_MIN_SIZE) {
         UBD_LOG("ubd: device resources missing\n");
         return 2;
     }
-    g_irq = (uint32_t)res.out_start;
     uint64_t mmio_va = 0;
     if (a20_device_map_resource(g_dev_cap, 0, 3, &mmio_va) != A20_OK ||
         !mmio_va) {
@@ -681,13 +686,12 @@ int main(int argc, char **argv, char **envp)
     a20_handle_t eq;
     if (a20_event_queue_create(&eq) != A20_OK)
         return 3;
-    if (a20_event_watch(eq, ep, A20_EVENT_MASK(A20_EVENT_MESSAGE_READY),
-                        CH_TAG) != A20_OK)
+    /* Level-triggered: a doorbell queued between the drain and the wait
+     * must not leave the service parked with a non-empty channel. */
+    if (a20_event_watch_level(eq, ep,
+                              A20_EVENT_MASK(A20_EVENT_MESSAGE_READY),
+                              CH_TAG) != A20_OK)
         return 4;
-    if (a20_device_bind_irq(g_dev_cap, 0, eq, IRQ_TAG) != A20_OK) {
-        UBD_LOG("ubd: irq bind failed\n");
-        return 5;
-    }
     UBD_LOG("ubd: virtio-blk ring ready\n");
 
     for (;;) {
@@ -695,15 +699,12 @@ int main(int argc, char **argv, char **envp)
          * processed too (kernel never waits on a stale ring). */
         drain_doorbell(ep);
         a20_event_t ev;
-        a20_time_t inf = { .secs = (uint64_t)-1, .nsecs = 0 };
+        /* Bounded wait: level readiness is checked on every iteration, and a
+         * lost doorbell wake must not park the only block backend forever. */
+        a20_time_t inf = { .secs = 0, .nsecs = 10ULL * 1000 * 1000 };
         if (a20_event_wait(eq, inf, &ev) < 0)
             continue;
-        if (ev.user_data == IRQ_TAG) {
-            uint32_t is = mmio_rd(VMMIO_INTSTATUS);
-            mmio_wr(VMMIO_INTACK, is);
-            a20_device_irq_ack(g_irq);
-            drain_ring(); /* completions may arrive via irq without a doorbell */
-        }
-        /* CH_TAG handled by drain_doorbell at the loop top. */
+        /* Channel doorbells are handled by drain_doorbell at the loop top.
+         * The virtqueue itself is polled synchronously inside blk_rw(). */
     }
 }

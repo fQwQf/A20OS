@@ -99,6 +99,15 @@ int pci_user_device_find(uint16_t vendor, uint16_t device,
 /* Nth (zero-based) matching function.  pci_user_device_find() is index 0. */
 int pci_user_device_find_index(uint16_t vendor, uint16_t device,
                                unsigned index, pci_user_device_info_t *out);
+/* Find the user-viewable PCI function whose BAR0 contains @physical.  Fails
+ * closed when the function is bound to a kernel driver.  This is the legacy
+ * udriver lookup path; capability handles use pci_device_find_get(). */
+int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out);
+/* Find a registered function by vendor/device without requiring BAR0 or a
+ * user-mappable aperture.  Driver-package presence checks use this; a kernel
+ * module can own a function whose first BAR is absent or not yet assigned. */
+device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
+                                    uint16_t device, unsigned index);
 int pci_user_device_bus_master(uint16_t devid, int enable);
 void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
 /* Enumerate one PCI segment (domain).  Segments share the topology code and

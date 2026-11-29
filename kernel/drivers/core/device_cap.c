@@ -147,6 +147,11 @@ struct a20_device_cap *device_cap_create(device_t *dev, uint32_t rights,
 {
     if (!dev || !owner_pid || !rights || (rights & ~A20_DEVICE_CAP_ALL))
         return NULL;
+    /* One owner per function: a live kernel driver excludes a user-service
+     * capability unless the firmware/board explicitly handed the device to
+     * user space.  device_cap_open_pci() applies the same rule. */
+    if (dev->drv && !dev->user_owned)
+        return NULL;
     struct a20_device_cap *cap = kcalloc(1, sizeof(*cap));
     if (!cap)
         return NULL;
@@ -178,6 +183,12 @@ struct a20_device_cap *device_cap_create(device_t *dev, uint32_t rights,
         kfree(cap);
         return NULL; /* one owner per function while a handle is live */
     }
+    /* Do not let firmware or a previous owner keep bus mastering enabled:
+     * the capability is not allowed to DMA until map_dma() attaches an IOMMU
+     * domain and explicitly re-enables it.  Only after the duplicate check so
+     * a rejected second open cannot disturb the live owner. */
+    if (device_cap_is_pci(dev))
+        (void)pci_user_device_bus_master(cap->requester, 0);
     cap->next = g_device_caps;
     g_device_caps = cap;
     mutex_unlock(&g_device_caps_lock);
@@ -475,4 +486,9 @@ int device_cap_unmap_dma(struct a20_device_cap *cap, struct vmo *vmo)
 int device_cap_owner_pid(const struct a20_device_cap *cap)
 {
     return cap && cap->magic == DEVICE_CAP_MAGIC ? cap->owner_pid : 0;
+}
+
+bool device_cap_has_iommu(const struct a20_device_cap *cap)
+{
+    return cap && cap->magic == DEVICE_CAP_MAGIC && cap->ops != NULL;
 }

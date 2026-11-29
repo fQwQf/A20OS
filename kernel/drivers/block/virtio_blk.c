@@ -860,27 +860,14 @@ static void virtio_blk_kick_locked(virtio_blk_inst_t *inst) {
     kernel_progress_note_pending(KERNEL_PROGRESS_PENDING_DEVICE);
 }
 
-static bool virtio_blk_direct_range(paddr_t pa, size_t bytes)
-{
-#ifdef CONFIG_DRIVER_MODULE
-    uint64_t end = drv_dma_range_end(pa);
-#else
-    const pfa_range_t *range = pfa_range_for_pa(pa);
-    uint64_t end = range ? range->end : 0;
-#endif
-    return end && bytes <= end - pa;
-}
-
 static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
                                  uint64_t lba, void *buf, size_t sectors,
                                  int write, int flush, int notify) {
     size_t bytes = flush ? 0 : sectors * VIRTIO_BLK_SECTOR_SIZE;
     uint16_t slot = req->head;
 
-    paddr_t pa = flush ? 0 : va_to_pa(buf);
-    int direct_dma = !flush && virtio_blk_direct_range(pa, bytes);
     int error = 0;
-    if (!flush && !direct_dma && bytes > VIRTIO_BLK_BOUNCE_BYTES) {
+    if (!flush && bytes > VIRTIO_BLK_BOUNCE_BYTES) {
         error = -EINVAL;
     } else if ((write || flush) && inst->writeback_lost) {
         error = -EIO;
@@ -908,23 +895,21 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     req->in_flight_counted = 1;
 
     /*
-     * Kernel buffers live in A20OS's linear direct map.  If this request is
-     * wholly inside one discovered RAM range, virtual contiguity therefore
-     * also guarantees physical contiguity and the synchronous caller keeps
-     * the storage live until completion.  Point VirtIO at that final buffer
-     * directly; retain the bounded coherent bounce slot for non-RAM ranges.
+     * Every data descriptor points at this slot's driver-owned DMA bounce
+     * allocation.  A caller buffer is arbitrary kernel storage: it may span
+     * discontiguous frames, and a direct-map virtual-to-physical translation
+     * is not a device address on an IOMMU domain.  Bouncing is bounded by
+     * VIRTIO_BLK_BOUNCE_BYTES and is the one path that is valid on both
+     * identity and translated DMA providers.  The caller retains its buffer
+     * only until the synchronous wait returns.
      */
-    req->direct_dma = direct_dma;
-    req->io_dma_addr = req->direct_dma ? pa : req->dma_addr;
-    void *io_buf = req->direct_dma ? buf : req->dma_buf;
-    if (req->direct_dma) {
-        a20_perf_count(A20_PERF_VIRTIO_BLK_DIRECT_DMAS);
-    } else {
-        a20_perf_count(A20_PERF_VIRTIO_BLK_BOUNCE_DMAS);
-        a20_perf_add(A20_PERF_VIRTIO_BLK_BOUNCE_BYTES, bytes);
-    }
+    req->direct_dma = 0;
+    req->io_dma_addr = req->dma_addr;
+    void *io_buf = req->dma_buf;
+    a20_perf_count(A20_PERF_VIRTIO_BLK_BOUNCE_DMAS);
+    a20_perf_add(A20_PERF_VIRTIO_BLK_BOUNCE_BYTES, bytes);
 
-    if (write && !flush && !req->direct_dma)
+    if (write && !flush)
         memcpy(req->dma_buf, buf, bytes);
 
     inst->req_hdr[slot].type     = flush ? VIRTIO_BLK_T_FLUSH
@@ -1279,14 +1264,7 @@ static int virtio_blk_transfer(int idx, uint64_t lba, void *buf,
     uint8_t *cursor = buf;
     const size_t bounce_sectors = VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE;
     while (sectors) {
-        size_t chunk = sectors > VIRTIO_BLK_MAX_TRANSFER_SECTORS ?
-            VIRTIO_BLK_MAX_TRANSFER_SECTORS : sectors;
-        /* Keep bulk DMA for direct buffers. A non-direct buffer must fit
-         * into the bounce slot one piece at a time. */
-        if (chunk > bounce_sectors && cursor &&
-            !virtio_blk_direct_range(va_to_pa(cursor),
-                                     chunk * VIRTIO_BLK_SECTOR_SIZE))
-            chunk = bounce_sectors;
+        size_t chunk = sectors > bounce_sectors ? bounce_sectors : sectors;
         ret = virtio_blk_rw(idx, lba, cursor, chunk, write, 0);
         if (ret < 0) break;
         lba += chunk;

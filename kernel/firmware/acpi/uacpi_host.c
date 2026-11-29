@@ -2,14 +2,29 @@
 #include "core/errno.h"
 #ifdef CONFIG_UACPI
 #include "core/defs.h"
+#include "core/sync.h"
+#include "firmware/device.h"
 #include "mm/slab.h"
 #include "core/string.h"
 #include "core/stdio.h"
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 #include <uacpi/resources.h>
+#include <uacpi/notify.h>
+#include <uacpi/event.h>
 #include <uacpi/sleep.h>
 
+struct acpi_irq {
+    uint32_t number, flags;
+};
+
+/*
+ * Resource fields are replaced as a unit by runtime _CRS re-evaluation.  A
+ * per-record spinlock guards the pointers/counts and every firmware-node
+ * accessor copies out under it.  The raw uacpi_resources object exposed by
+ * the _CRS property is retained for the namespace lifetime because that ABI
+ * returns a borrowed pointer and cannot tell us when the caller is done.
+ */
 typedef struct acpi_node_record {
     struct acpi_node_record *all_next, *parent, *first_child, *last_child,
         *next;
@@ -18,9 +33,7 @@ typedef struct acpi_node_record {
     uacpi_namespace_node_info *info;
     uacpi_resources *crs;
     fw_resource_t *resources;
-    struct acpi_irq {
-        uint32_t number, flags;
-    } *irqs;
+    struct acpi_irq *irqs;
     size_t resource_count, irq_count;
     char *cid;
     size_t cid_size;
@@ -31,6 +44,7 @@ typedef struct acpi_node_record {
     uint8_t gpio_active_low;
     int hid_desc_error;
     int sta_error, crs_error;
+    spinlock_t state_lock;
 } acpi_node_record_t;
 static acpi_context_t active_context;
 static acpi_node_record_t *records, *root_record;
@@ -104,6 +118,7 @@ static acpi_node_record_t *record_add(uacpi_namespace_node *handle) {
         return NULL;
     }
     memset(r, 0, sizeof(*r));
+    spin_init(&r->state_lock);
     r->handle = handle;
     r->parent = parent;
     uacpi_object_name name = uacpi_namespace_node_name(handle);
@@ -330,46 +345,44 @@ static int hid_descriptor_register(acpi_node_record_t *r)
     return rc;
 }
 
-static uacpi_iteration_decision
-snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
-    (void)opaque;
-    (void)depth;
-    acpi_node_record_t *r = record_add(node);
-    if (!r)
-        return UACPI_ITERATION_DECISION_BREAK;
-    uacpi_status status = uacpi_get_namespace_node_info(node, &r->info);
-    if (status) {
-        snapshot_error = error(status);
-        return UACPI_ITERATION_DECISION_BREAK;
+/*
+ * Fill all runtime-evaluated fields of @r from @node.  @r may be a scratch
+ * record that has never been linked into the namespace tree; only the state
+ * fields and handle are consumed here.  Metadata (_HID/_CID/_UID/_ADR) is
+ * immutable for a namespace node and therefore fetched only once.
+ */
+static int fill_record(acpi_node_record_t *r, uacpi_namespace_node *node,
+                       int fetch_info) {
+    if (!r || !node)
+        return -EINVAL;
+    r->handle = node;
+    if (fetch_info && !r->info) {
+        uacpi_status status = uacpi_get_namespace_node_info(node, &r->info);
+        if (status)
+            return error(status);
+        size_t cid_size = 0;
+        for (unsigned i = 0; i < r->info->cid.num_ids; i++) {
+            if (r->info->cid.ids[i].size > ~(size_t)0 - cid_size)
+                return -E2BIG;
+            cid_size += r->info->cid.ids[i].size;
+        }
+        if (cid_size) {
+            r->cid = kmalloc(cid_size);
+            if (!r->cid)
+                return -ENOMEM;
+            r->cid_size = cid_size;
+            size_t off = 0;
+            for (unsigned i = 0; i < r->info->cid.num_ids; i++) {
+                uacpi_id_string *id = &r->info->cid.ids[i];
+                memcpy(r->cid + off, id->value, id->size);
+                off += id->size;
+            }
+        }
     }
     r->sta_error = error(uacpi_eval_sta(node, &r->sta));
-    if (r->sta_error || !(r->sta & (1U | 8U)))
-        return UACPI_ITERATION_DECISION_NEXT_PEER;
-    if (!(r->sta & 1U))
-        return UACPI_ITERATION_DECISION_CONTINUE;
-    size_t cid_size = 0;
-    for (unsigned i = 0; i < r->info->cid.num_ids; i++) {
-        if (r->info->cid.ids[i].size > ~(size_t)0 - cid_size) {
-            snapshot_error = -E2BIG;
-            return UACPI_ITERATION_DECISION_BREAK;
-        }
-        cid_size += r->info->cid.ids[i].size;
-    }
-    if (cid_size) {
-        r->cid = kmalloc(cid_size);
-        if (!r->cid) {
-            snapshot_error = -ENOMEM;
-            return UACPI_ITERATION_DECISION_BREAK;
-        }
-        r->cid_size = cid_size;
-        size_t off = 0;
-        for (unsigned i = 0; i < r->info->cid.num_ids; i++) {
-            uacpi_id_string *id = &r->info->cid.ids[i];
-            memcpy(r->cid + off, id->value, id->size);
-            off += id->size;
-        }
-    }
-    status = uacpi_get_current_resources(node, &r->crs);
+    if (r->sta_error || !(r->sta & (1U | 8U)) || !(r->sta & 1U))
+        return 0;
+    uacpi_status status = uacpi_get_current_resources(node, &r->crs);
     if (status != UACPI_STATUS_NOT_FOUND) {
         r->crs_error = error(status);
         if (!status) {
@@ -380,6 +393,23 @@ snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
     }
     if (r->i2c_address && record_matches(r, "PNP0C50"))
         r->hid_desc_error = hid_descriptor_register(r);
+    return 0;
+}
+
+static uacpi_iteration_decision
+snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
+    (void)opaque;
+    (void)depth;
+    acpi_node_record_t *r = record_add(node);
+    if (!r)
+        return UACPI_ITERATION_DECISION_BREAK;
+    int rc = fill_record(r, node, 1);
+    if (rc) {
+        snapshot_error = rc;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    if (r->sta_error || !(r->sta & (1U | 8U)))
+        return UACPI_ITERATION_DECISION_NEXT_PEER;
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
 static const char *node_name(const fw_node_t *n) {
@@ -419,26 +449,40 @@ static int property(const fw_node_t *n, const char *name, fw_property_t *out) {
     acpi_node_record_t *r = record_for(n);
     if (!r || !out || !name)
         return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    int sta_error = r->sta_error, crs_error = r->crs_error;
+    int hid_desc_error = r->hid_desc_error;
+    uint32_t i2c_address = r->i2c_address, i2c_speed = r->i2c_speed;
+    uacpi_resources *crs = r->crs;
     const void *data = NULL;
     size_t size = 0;
     if (!strcmp(name, "acpi,sta") || !strcmp(name, "_STA")) {
-        if (r->sta_error)
-            return r->sta_error;
+        if (sta_error) {
+            spin_unlock_irqrestore(&r->state_lock, flags);
+            return sta_error;
+        }
+        /*
+         * The property ABI is pointer-based.  `sta` and the I2C scalars are
+         * naturally aligned 32-bit values replaced under this lock, so a
+         * caller that copies immediately observes one complete generation.
+         */
         data = &r->sta;
         size = sizeof(r->sta);
     } else if (!strcmp(name, "acpi,tpm2-start-method") && tpm2_method_valid &&
                record_matches(r, "MSFT0101")) {
         data = &tpm2_start_method;
         size = sizeof(tpm2_start_method);
-    } else if (!strcmp(name, "acpi,i2c-address") && r->i2c_address) {
+    } else if (!strcmp(name, "acpi,i2c-address") && i2c_address) {
         data = &r->i2c_address;
         size = sizeof(r->i2c_address);
-    } else if (!strcmp(name, "acpi,i2c-speed") && r->i2c_speed) {
+    } else if (!strcmp(name, "acpi,i2c-speed") && i2c_speed) {
         data = &r->i2c_speed;
         size = sizeof(r->i2c_speed);
     } else if (!strcmp(name, "acpi,hid-descriptor-register")) {
-        if (r->hid_desc_error)
-            return r->hid_desc_error;
+        if (hid_desc_error) {
+            spin_unlock_irqrestore(&r->state_lock, flags);
+            return hid_desc_error;
+        }
         data = &r->hid_desc_register;
         size = sizeof(r->hid_desc_register);
     } else if (r->info) {
@@ -458,13 +502,16 @@ static int property(const fw_node_t *n, const char *name, fw_property_t *out) {
                    (r->info->flags & UACPI_NS_NODE_INFO_HAS_ADR)) {
             data = &r->info->adr;
             size = sizeof(r->info->adr);
-        } else if (!strcmp(name, "_CRS") && r->crs) {
-            if (r->crs_error)
-                return r->crs_error;
-            data = r->crs->entries;
-            size = r->crs->length;
+        } else if (!strcmp(name, "_CRS") && crs) {
+            if (crs_error) {
+                spin_unlock_irqrestore(&r->state_lock, flags);
+                return crs_error;
+            }
+            data = crs->entries;
+            size = crs->length;
         }
     }
+    spin_unlock_irqrestore(&r->state_lock, flags);
     if (!data || !size)
         return -ENOENT;
     *out = (fw_property_t){data, size, FW_ORDER_NATIVE};
@@ -475,52 +522,298 @@ static int reference(const fw_node_t *n, const char *name, const char *cells,
     acpi_node_record_t *r = record_for(n);
     if (!r || !name || !out)
         return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    uint32_t i2c_address = r->i2c_address;
+    uacpi_namespace_node *attention = r->gpio_attention;
+    uint16_t pin = r->gpio_pin;
+    uint8_t active_low = r->gpio_active_low;
+    spin_unlock_irqrestore(&r->state_lock, flags);
     if (!cells || strcmp(cells, "#gpio-cells") || index ||
-        strcmp(name, "acpi,gpio-attention") || !r->i2c_address || !r->gpio_attention)
+        strcmp(name, "acpi,gpio-attention") || !i2c_address || !attention)
         return -ENOENT;
-    acpi_node_record_t *provider = record_find(r->gpio_attention);
-    if (!provider || provider->sta_error || (provider->sta & 3U) != 3U)
+    acpi_node_record_t *provider = record_find(attention);
+    if (!provider)
+        return -ENOENT;
+    uint64_t pflags = spin_lock_irqsave(&provider->state_lock);
+    int sta_error = provider->sta_error;
+    uint32_t sta = provider->sta;
+    spin_unlock_irqrestore(&provider->state_lock, pflags);
+    if (sta_error || (sta & 3U) != 3U)
         return -ENOENT;
     *out = (fw_reference_t){.node = node_for(provider), .count = 2,
-                            .args = {r->gpio_pin, r->gpio_active_low}};
+                            .args = {pin, active_low}};
     return 0;
 }
 static int resource(const fw_node_t *n, size_t index, fw_resource_t *out) {
     acpi_node_record_t *r = record_for(n);
     if (!r || !out)
         return -EINVAL;
-    if (r->crs_error)
-        return r->crs_error;
-    if (index >= r->resource_count)
-        return -ENOENT;
-    *out = r->resources[index];
-    return 0;
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    int rc = r->crs_error;
+    if (!rc && index >= r->resource_count)
+        rc = -ENOENT;
+    if (!rc)
+        *out = r->resources[index];
+    spin_unlock_irqrestore(&r->state_lock, flags);
+    return rc;
 }
 static int irq(const fw_node_t *n, size_t index, fw_reference_t *out) {
     acpi_node_record_t *r = record_for(n);
     if (!r || !out)
         return -EINVAL;
-    if (r->crs_error)
-        return r->crs_error;
-    if (index >= r->irq_count)
-        return -ENOENT;
-    *out =
-        (fw_reference_t){.node = node_for(root_record),
-                         .count = 2,
-                         .args = {r->irqs[index].number, r->irqs[index].flags}};
-    return 0;
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    int rc = r->crs_error;
+    if (!rc && index >= r->irq_count)
+        rc = -ENOENT;
+    if (!rc)
+        *out = (fw_reference_t){.node = node_for(root_record),
+                                .count = 2,
+                                .args = {r->irqs[index].number,
+                                         r->irqs[index].flags}};
+    spin_unlock_irqrestore(&r->state_lock, flags);
+    return rc;
 }
 static int available(const fw_node_t *n) {
     acpi_node_record_t *r = record_for(n);
-    return !r ? -EINVAL : r->sta_error ? r->sta_error : (r->sta & 3U) == 3U;
+    if (!r)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    int rc = r->sta_error ? r->sta_error : (r->sta & 3U) == 3U;
+    spin_unlock_irqrestore(&r->state_lock, flags);
+    return rc;
 }
 static int children_available(const fw_node_t *n) {
     acpi_node_record_t *r = record_for(n);
-    return !r ? -EINVAL : r->sta_error ? r->sta_error : !!(r->sta & (1U | 8U));
+    if (!r)
+        return -EINVAL;
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    int rc = r->sta_error ? r->sta_error : !!(r->sta & (1U | 8U));
+    spin_unlock_irqrestore(&r->state_lock, flags);
+    return rc;
 }
 static int match_id(const fw_node_t *n, const char *id) {
     return record_matches(record_for(n), id);
 }
+
+static int resource_equal(const fw_resource_t *a, const fw_resource_t *b) {
+    return a->type == b->type && a->address == b->address &&
+           a->size == b->size && a->flags == b->flags;
+}
+static int irq_equal(const struct acpi_irq *a, const struct acpi_irq *b) {
+    return a->number == b->number && a->flags == b->flags;
+}
+static int crs_equal(const uacpi_resources *a, const uacpi_resources *b) {
+    if (!a || !b)
+        return a == b;
+    return a->length == b->length &&
+           !memcmp(a->entries, b->entries, a->length);
+}
+
+/*
+ * Re-evaluate one record into a scratch state, compare it with the published
+ * generation, and only then swap the raw arrays under the record lock.  A
+ * changed _CRS also marks the device for a firmware-layer replace/rebind so
+ * drivers cannot keep mapping an aperture the firmware has moved.
+ */
+static int refresh_record(acpi_node_record_t *r, int *changed) {
+    acpi_node_record_t fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.handle = r->handle;
+    fresh.info = r->info;
+    fresh.cid = r->cid;
+    fresh.cid_size = r->cid_size;
+    fresh.hid_desc_error = -ENOENT;
+    int rc = fill_record(&fresh, r->handle, 1);
+    if (rc)
+        return rc;
+
+    uint64_t flags = spin_lock_irqsave(&r->state_lock);
+    int differs = !r->info;
+    if (r->sta != fresh.sta || r->sta_error != fresh.sta_error ||
+        r->crs_error != fresh.crs_error ||
+        r->hid_desc_error != fresh.hid_desc_error ||
+        r->i2c_address != fresh.i2c_address ||
+        r->i2c_speed != fresh.i2c_speed ||
+        r->hid_desc_register != fresh.hid_desc_register ||
+        r->gpio_attention != fresh.gpio_attention ||
+        r->gpio_pin != fresh.gpio_pin ||
+        r->gpio_active_low != fresh.gpio_active_low ||
+        r->resource_count != fresh.resource_count ||
+        r->irq_count != fresh.irq_count ||
+        !crs_equal(r->crs, fresh.crs))
+        differs = 1;
+    for (size_t i = 0; !differs && i < r->resource_count; i++)
+        if (!resource_equal(&r->resources[i], &fresh.resources[i]))
+            differs = 1;
+    for (size_t i = 0; !differs && i < r->irq_count; i++)
+        if (!irq_equal(&r->irqs[i], &fresh.irqs[i]))
+            differs = 1;
+    if (!differs) {
+        spin_unlock_irqrestore(&r->state_lock, flags);
+        kfree(fresh.resources);
+        kfree(fresh.irqs);
+        if (fresh.crs)
+            uacpi_free_resources(fresh.crs);
+        *changed = 0;
+        return 0;
+    }
+
+    fw_resource_t *old_resources = r->resources;
+    struct acpi_irq *old_irqs = r->irqs;
+    if (!r->info)
+        r->info = fresh.info;
+    if (!r->cid) {
+        r->cid = fresh.cid;
+        r->cid_size = fresh.cid_size;
+    }
+    r->sta = fresh.sta;
+    r->sta_error = fresh.sta_error;
+    r->crs_error = fresh.crs_error;
+    r->hid_desc_error = fresh.hid_desc_error;
+    r->i2c_address = fresh.i2c_address;
+    r->i2c_speed = fresh.i2c_speed;
+    r->hid_desc_register = fresh.hid_desc_register;
+    r->gpio_attention = fresh.gpio_attention;
+    r->gpio_pin = fresh.gpio_pin;
+    r->gpio_active_low = fresh.gpio_active_low;
+    r->resources = fresh.resources;
+    r->resource_count = fresh.resource_count;
+    r->irqs = fresh.irqs;
+    r->irq_count = fresh.irq_count;
+    /*
+     * Retain the previous raw _CRS object: property("_CRS") hands out a
+     * borrowed pointer and this ABI cannot know when the caller stops using
+     * it.  Parsed arrays are safe to free because accessors copy under lock.
+     */
+    r->crs = fresh.crs;
+    spin_unlock_irqrestore(&r->state_lock, flags);
+    kfree(old_resources);
+    kfree(old_irqs);
+    *changed = 1;
+    return 0;
+}
+
+struct acpi_refresh_ctx {
+    int changed;
+    int error;
+};
+
+static uacpi_iteration_decision refresh_callback(void *opaque,
+                                                 uacpi_namespace_node *node,
+                                                 uacpi_u32 depth) {
+    (void)depth;
+    struct acpi_refresh_ctx *ctx = opaque;
+    acpi_node_record_t *r = record_add(node);
+    if (!r) {
+        ctx->error = snapshot_error ? snapshot_error : -ENOMEM;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    int changed = 0;
+    int rc = refresh_record(r, &changed);
+    if (rc) {
+        ctx->error = rc;
+        return UACPI_ITERATION_DECISION_BREAK;
+    }
+    ctx->changed += changed;
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+/* Refresh @node and every device below it, adding records for nodes that
+ * were invisible at boot because an ancestor reported _STA=0. */
+static int refresh_subtree(uacpi_namespace_node *node) {
+    acpi_node_record_t *r = record_add(node);
+    if (!r)
+        return snapshot_error ? snapshot_error : -ENOMEM;
+    int changed = 0;
+    /* The namespace root is not a device object and has no _STA/_CRS of its
+     * own; the snapshot below only needs its children. */
+    if (r != root_record) {
+        int rc = refresh_record(r, &changed);
+        if (rc)
+            return rc;
+    }
+    struct acpi_refresh_ctx ctx = {0};
+    uacpi_status status = uacpi_namespace_for_each_child(
+        node, refresh_callback, NULL, UACPI_OBJECT_DEVICE_BIT, 64, &ctx);
+    if (status && status != UACPI_STATUS_NOT_FOUND && !ctx.error)
+        ctx.error = error(status);
+    return ctx.error ? ctx.error : changed + ctx.changed;
+}
+
+int acpi_namespace_refresh(const fw_node_t *node) {
+    if (namespace_state != 1)
+        return -ENOENT;
+    acpi_node_record_t *r = record_for(node);
+    if (!r)
+        return -EINVAL;
+    return refresh_subtree(r->handle);
+}
+
+static int record_is_pci_bridge(acpi_node_record_t *r) {
+    for (; r; r = r->parent)
+        if (record_matches(r, "PNP0A03") || record_matches(r, "PNP0A08"))
+            return 1;
+    return 0;
+}
+
+/*
+ * SCI notifications run from the serialized ACPI worker, never from the
+ * interrupt handler.  Refresh the ACPI snapshot first, then let the firmware
+ * device layer add/remove/replace device_t resources, and finally let the PCI
+ * bus rescan config space when a root complex or bridge reported the event.
+ */
+static void acpi_request_eject(uacpi_namespace_node *node) {
+    uacpi_object *arg = uacpi_object_create_integer(1);
+    if (!arg)
+        return;
+    uacpi_object_array args = {.objects = &arg, .count = 1};
+    uacpi_status status = uacpi_eval(node, "_EJ0", &args, NULL);
+    if (status != UACPI_STATUS_OK && status != UACPI_STATUS_NOT_FOUND)
+        status = uacpi_eval(node, "_EJ0", NULL, NULL);
+    uacpi_object_unref(arg);
+    if (status != UACPI_STATUS_OK && status != UACPI_STATUS_NOT_FOUND)
+        printf("[ACPI-HOTPLUG] _EJ0: %s\n", uacpi_status_to_string(status));
+}
+
+static uacpi_status acpi_hotplug_notify(uacpi_handle context,
+                                        uacpi_namespace_node *node,
+                                        uacpi_u64 value) {
+    (void)context;
+    if (namespace_state != 1)
+        return UACPI_STATUS_OK;
+    acpi_node_record_t *r = record_add(node);
+    if (!r) {
+        printf("[ACPI-HOTPLUG] cannot record notified node: %d\n",
+               snapshot_error);
+        return UACPI_STATUS_OK;
+    }
+    int pci = record_is_pci_bridge(r);
+    /* ACPI eject requests are fulfilled by OSPM calling the slot's _EJ0
+     * method before rescanning: QEMU keeps the function visible until that
+     * write reaches its hotplug register. */
+    if (pci && value == 3)
+        acpi_request_eject(node);
+    int changed = refresh_subtree(node);
+    if (changed < 0)
+        printf("[ACPI-HOTPLUG] refresh %s failed: %d\n", r->name, changed);
+    fw_node_t firmware_node = node_for(r);
+    int devices = firmware_device_refresh(&firmware_node);
+    uint64_t state_flags = spin_lock_irqsave(&r->state_lock);
+    size_t resources = r->resource_count;
+    size_t crs_length = r->crs ? r->crs->length : 0;
+    uint32_t sta = r->sta;
+    spin_unlock_irqrestore(&r->state_lock, state_flags);
+    printf("[ACPI-HOTPLUG] notify %s value=0x%llx sta=0x%x changed=%d "
+           "resources=%zu crs=%zu devices=%d%s\n",
+           r->name, (unsigned long long)value, sta, changed, resources,
+           crs_length, devices, pci ? " pci" : "");
+    if (pci)
+        acpi_pci_hotplug_event();
+    return UACPI_STATUS_OK;
+}
+
+__attribute__((weak)) void acpi_pci_hotplug_event(void) {}
+
 static const fw_node_ops_t acpi_ops = {
     .source = "acpi",
     .name = node_name,
@@ -572,6 +865,24 @@ int acpi_namespace_initialize(const acpi_context_t *context, fw_node_t *out) {
                uacpi_status_to_string(status));
         return error(status);
     }
+    /*
+     * GPEs are disabled until OSPM enables them.  Without this, every SCI
+     * source (including PCI hotplug and the power button) is set up in the
+     * FADT/GPE blocks but never asserted, so notify handlers never run.
+     */
+    status = uacpi_finalize_gpe_initialization();
+    if (status) {
+        printf("[ACPI] cannot finalize GPE initialization: %s\n",
+               uacpi_status_to_string(status));
+    } else {
+        printf("[ACPI] GPE initialization finalized\n");
+    }
+    status = uacpi_enable_all_runtime_gpes();
+    if (status)
+        printf("[ACPI] cannot enable runtime GPEs: %s\n",
+               uacpi_status_to_string(status));
+    else
+        printf("[ACPI] runtime GPEs enabled\n");
     root_record = record_add(uacpi_namespace_root());
     if (!root_record)
         return snapshot_error;
@@ -580,6 +891,19 @@ int acpi_namespace_initialize(const acpi_context_t *context, fw_node_t *out) {
                                             UACPI_MAX_DEPTH_ANY, NULL);
     if (status || snapshot_error)
         return status ? error(status) : snapshot_error;
+    /*
+     * The root handler sees every Notify(), including notifications for
+     * devices that also have a dedicated handler.  uACPI dispatches it from
+     * its worker task after dropping the namespace lock, so the callback may
+     * sleep in the driver lifecycle and rescan firmware devices.
+     */
+    status = uacpi_install_notify_handler(uacpi_namespace_root(),
+                                          acpi_hotplug_notify, NULL);
+    if (status)
+        printf("[ACPI] notify handler unavailable: %s\n",
+               uacpi_status_to_string(status));
+    else
+        printf("[ACPI] runtime notify handler ready\n");
     namespace_state = 1;
     *out = node_for(root_record);
     printf("[ACPI] uACPI %u.%u.%u namespace ready\n", UACPI_MAJOR, UACPI_MINOR,
@@ -736,6 +1060,10 @@ int acpi_pci_route(const fw_node_t *n, unsigned d, unsigned f, unsigned p,
     return -ENOENT;
 }
 int acpi_namespace_poweroff(void) {
+    return -EOPNOTSUPP;
+}
+int acpi_namespace_refresh(const fw_node_t *node) {
+    (void)node;
     return -EOPNOTSUPP;
 }
 #endif

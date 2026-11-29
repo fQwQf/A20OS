@@ -76,7 +76,53 @@ enum a20_driver_bus {
     A20_DRIVER_BUS_PCI = 1,
     A20_DRIVER_BUS_USB = 2,
     A20_DRIVER_BUS_MMIO = 3,
+    /* vendor = VIRTIO_ID_* from <drivers/virtio_ids.h>, device = zero-based
+     * instance among matching user-owned virtio-mmio windows.  The identity
+     * is the transport's device ID, never a board physical address. */
+    A20_DRIVER_BUS_VIRTIO = 4,
+    /* ACPI _HID/_CID modalias; the string lives in the optional .a20drvid
+     * section, because an ACPI hardware ID does not fit in a 32-bit cell. */
+    A20_DRIVER_BUS_ACPI = 5,
+    /* Device-tree "compatible" modalias, also carried in .a20drvid. */
+    A20_DRIVER_BUS_DT = 6,
 };
+
+/* Optional string identity table emitted by A20_DRIVER_ID_TABLE().  The
+ * 112-byte descriptor stays unchanged (and version 2), so existing packages
+ * remain valid; a loader that does not understand .a20drvid simply ignores
+ * packages whose only identity is a modalias. */
+#define A20_DRIVER_ID_MAGIC       0x41323049U /* "A20I" */
+#define A20_DRIVER_ID_TABLE_VERSION 1U
+#define A20_DRIVER_MAX_IDS        8
+#define A20_DRIVER_ID_MAX         32
+
+typedef struct a20_driver_id {
+    uint32_t bus;                 /* A20_DRIVER_BUS_ACPI or BUS_DT */
+    char id[A20_DRIVER_ID_MAX];   /* NUL-terminated HID/CID/compatible */
+} a20_driver_id_t;
+
+typedef struct a20_driver_id_table {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+    a20_driver_id_t ids[A20_DRIVER_MAX_IDS];
+} a20_driver_id_table_t;
+
+static inline int a20_driver_id_table_sane(const a20_driver_id_table_t *t)
+{
+    if (!t || t->magic != A20_DRIVER_ID_MAGIC ||
+        t->version != A20_DRIVER_ID_TABLE_VERSION ||
+        t->count > A20_DRIVER_MAX_IDS)
+        return 0;
+    for (uint32_t i = 0; i < t->count; i++)
+        if ((t->ids[i].bus != A20_DRIVER_BUS_ACPI &&
+             t->ids[i].bus != A20_DRIVER_BUS_DT) ||
+            !t->ids[i].id[0] ||
+            t->ids[i].id[A20_DRIVER_ID_MAX - 1] != '\0')
+            return 0;
+    return 1;
+}
 
 /* Resource requirement flags (resource_mask). */
 #define A20_DRIVER_RES_MMIO    0x1U
@@ -149,6 +195,21 @@ static inline int a20_driver_descriptor_sane(const a20_driver_descriptor_t *d)
         .flags = (driver_flags),                                             \
         .match_count = (driver_nmatch),                                      \
         .match = { __VA_ARGS__ },                                            \
+    }
+
+#define A20_DRIVER_ID(bus_, id_) { (bus_), (id_) }
+
+/* Emit alongside A20_DRIVER_DESCRIPTOR() when the device identity is an ACPI
+ * HID/CID or a DT compatible string.  The count is explicit for the same
+ * reason as the descriptor's: a file-scope compound-literal sizeof is not a
+ * portable constant initializer. */
+#define A20_DRIVER_ID_TABLE(id_count, ...)                                    \
+    static const a20_driver_id_table_t __a20_driver_id_table                  \
+    __attribute__((used, section(".a20drvid"))) = {                           \
+        .magic = A20_DRIVER_ID_MAGIC,                                         \
+        .version = A20_DRIVER_ID_TABLE_VERSION,                               \
+        .count = (id_count),                                                  \
+        .ids = { __VA_ARGS__ },                                               \
     }
 
 #endif /* _DRIVERS_DRIVER_DESCRIPTOR_H */

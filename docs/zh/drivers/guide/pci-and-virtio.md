@@ -166,6 +166,7 @@ PCI 协议驱动只能依赖以下公共输入：
 - `pci_enable_and_assign_bars()` 与 `pci_get_bar_resource()` 发布物理 BAR，`pci_map_bar()` 提供可访问映射；
 - `read*/write*` 提供有序寄存器访问；
 - `dma_alloc_coherent_aligned()` 返回 CPU 地址和设备 DMA handle，`dma_sync_for_*()` 转移可见性；
+- 队列、descriptor table、共享请求/响应区和 bounce 存储应使用 `driver_dma_buffer_create()`：`driver_dma_buffer_address()` 给出的设备地址是该 allocation 的 DMA 域地址，不能再用 `va_to_pa()` 从内核虚拟地址推导；调用者提供的普通 buffer 必须走显式 DMA mapping 或有界 bounce。
 - `request_irq/free_irq` 提供中断能力，或由驱动明确记录轮询模式。
 
 驱动不得包含架构私有 `platform.h`，不得自行加 `PAGE_OFFSET`，也不得假定 DMA handle 等于 CPU 指针。平台若缺少 PCI 枚举、BAR 窗口分配或正确 DMA/cache hook，应在平台层补齐；不能用 `CONFIG_<ARCH>` 把通用协议代码隐藏起来。
