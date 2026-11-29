@@ -86,6 +86,7 @@ struct amd_domain {
 struct amd_vi {
     volatile uint8_t *regs;
     uintptr_t base;
+    uint16_t segment;
     struct amd_dte *dte;
     uint64_t dte_pa;
     uint8_t *cmd_buf;
@@ -281,9 +282,10 @@ static void amd_write_dte_pass(struct amd_dte *dte)
 
 static int amd_attach_device(uint32_t pci_id, int owner)
 {
-    if (!g_amd.ready || (pci_id >> 16))
+    if (!g_amd.ready ||
+        !iommu_pci_id_matches_segment(g_amd.segment, pci_id))
         return -EOPNOTSUPP;
-    uint16_t requester = (uint16_t)pci_id;
+    uint16_t requester = iommu_pci_id_requester(pci_id);
     if (requester >= AMD_DTE_COUNT)
         return -ERANGE;
     int ret = 0;
@@ -322,9 +324,10 @@ out:
 
 static int amd_detach_device(uint32_t pci_id, int owner)
 {
-    if (!g_amd.ready || (pci_id >> 16))
+    if (!g_amd.ready ||
+        !iommu_pci_id_matches_segment(g_amd.segment, pci_id))
         return -EOPNOTSUPP;
-    uint16_t requester = (uint16_t)pci_id;
+    uint16_t requester = iommu_pci_id_requester(pci_id);
     if (requester >= AMD_DTE_COUNT)
         return -ERANGE;
     int ret = -ENODEV;
@@ -412,7 +415,10 @@ static void amd_clear_mapping(struct amd_domain *domain, uint64_t iova,
 static int amd_map_pages(uint32_t pci_id, int owner, const pfn_t *pages,
                          uint32_t count, uint64_t *iova)
 {
-    if (!g_amd.ready || !pages || !count || !iova)
+    if (!g_amd.ready ||
+        !iommu_pci_id_matches_segment(g_amd.segment, pci_id))
+        return -EOPNOTSUPP;
+    if (!pages || !count || !iova)
         return -EINVAL;
     uint64_t base = 0;
     int ret = 0;
@@ -470,7 +476,10 @@ out:
 static int amd_unmap_pages(uint32_t pci_id, int owner, uint64_t iova,
                            uint32_t count)
 {
-    if (!g_amd.ready || !count)
+    if (!g_amd.ready ||
+        !iommu_pci_id_matches_segment(g_amd.segment, pci_id))
+        return -EOPNOTSUPP;
+    if (!count)
         return -EINVAL;
     int ret = 0;
     mutex_lock(&g_amd.lock);
@@ -491,9 +500,11 @@ out:
 static int amd_fault_poll(uint32_t pci_id, int owner,
                           struct iommu_fault *fault)
 {
-    (void)pci_id;
     (void)owner;
-    if (!g_amd.ready || !fault)
+    if (!g_amd.ready ||
+        !iommu_pci_id_matches_segment(g_amd.segment, pci_id))
+        return -EOPNOTSUPP;
+    if (!fault)
         return -EINVAL;
     *fault = (struct iommu_fault){0};
     uint32_t head = amd_read32(AMD_MMIO_EVT_HEAD);
@@ -525,7 +536,8 @@ static int amd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
 
 static bool amd_routes(uint32_t pci_id)
 {
-    return g_amd.ready && (pci_id >> 16) == 0;
+    return g_amd.ready &&
+           iommu_pci_id_matches_segment(g_amd.segment, pci_id);
 }
 
 static const struct iommu_ops amd_vi_ops = {
@@ -539,7 +551,7 @@ static const struct iommu_ops amd_vi_ops = {
     .domain_alloc = amd_domain_alloc,
 };
 
-static int amd_parse_ivrs(uint64_t *base)
+static int amd_parse_ivrs(uint64_t *base, uint16_t *segment)
 {
     const acpi_context_t *acpi = arch_acpi_context();
     if (!acpi)
@@ -556,10 +568,12 @@ static int amd_parse_ivrs(uint64_t *base)
             break;
         if ((type == 0x10 || type == 0x11 || type == 0x40 ||
              type == 0x41 || type == 0x42) && length >= 24) {
-            uint64_t address = 0;
+            uint64_t address = 0, unit_segment = 0;
             acpi_table_read(&table, off + 8, 8, &address);
+            acpi_table_read(&table, off + 16, 2, &unit_segment);
             if (address) {
                 *base = address;
+                *segment = (uint16_t)unit_segment;
                 found = 0;
                 break;
             }
@@ -575,7 +589,8 @@ int amd_vi_init(void)
     if (g_amd.ready)
         return 0;
     uint64_t base = 0;
-    if (amd_parse_ivrs(&base) < 0)
+    uint16_t segment = 0;
+    if (amd_parse_ivrs(&base, &segment) < 0)
         return -ENODEV;
     void *regs = arch_device_map_mmio(base, 0x4000, 0);
     if (!regs)
@@ -583,6 +598,7 @@ int amd_vi_init(void)
     memset(&g_amd, 0, sizeof(g_amd));
     g_amd.regs = regs;
     g_amd.base = (uintptr_t)base;
+    g_amd.segment = segment;
     mutex_init(&g_amd.lock);
 
     pfn_t dte_pfn = pfa_alloc(AMD_DTE_TABLE_ORDER);

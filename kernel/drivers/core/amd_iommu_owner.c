@@ -48,6 +48,7 @@ struct amd_iommu_route {
     struct amdvi_owner *owner;
     size_t unit;
     device_t *client, *dma_client, *scope, *dma_scope;
+    uint16_t segment;
     uint16_t requester;
     pci_requester_reservation_t *reservation;
     struct amdvi_peer *peers;
@@ -85,7 +86,7 @@ static int owner_pci_read(void *context, uint16_t segment, uint16_t requester,
     struct amdvi_transport *transport = context;
     const acpi_ivrs_hardware_t *hardware = &transport->unit->hardware;
     if (segment != hardware->segment || requester != hardware->device_id ||
-        segment || (offset & 3) || offset > 252)
+        (offset & 3) || offset > 252)
         return -EINVAL;
     *out = pci_cfg_read32(transport->owner->device, offset);
     return 0;
@@ -135,7 +136,9 @@ static int unit_claim(struct amdvi_owner *owner, size_t index, uint64_t size) {
 
 static int amdvi_probe(device_t *device) {
     unsigned bus, slot, function;
-    int ret = pci_device_location(device, &bus, &slot, &function);
+    uint16_t device_segment = 0;
+    int ret = pci_device_location_segment(device, &device_segment, &bus,
+                                          &slot, &function);
     if (ret)
         return ret;
     uint16_t requester = bus << 8 | slot << 3 | function;
@@ -155,7 +158,8 @@ static int amdvi_probe(device_t *device) {
         ret = acpi_ivrs_unit_get(&table, i, &hardware);
         if (ret)
             goto table_error;
-        if (!hardware.segment && hardware.device_id == requester)
+        if (hardware.segment == device_segment &&
+            hardware.device_id == requester)
             count++;
     }
     if (!count) {
@@ -184,7 +188,8 @@ static int amdvi_probe(device_t *device) {
             ret = firmware_error(ret);
             goto fail;
         }
-        if (hardware.segment || hardware.device_id != requester)
+        if (hardware.segment != device_segment ||
+            hardware.device_id != requester)
             continue;
         size_t index = owner->count++;
         struct amdvi_unit *unit = &owner->units[index];
@@ -261,9 +266,10 @@ static driver_t amdvi_driver = {
 };
 DRIVER_REGISTER(amdvi_driver);
 
-static int route_resolve(struct amdvi_owner *owner, uint16_t requester,
-                          acpi_ivrs_route_t *policy, size_t *index) {
-    int ret = acpi_ivrs_route(&owner->table, 0, requester, policy);
+static int route_resolve(struct amdvi_owner *owner, uint16_t segment,
+                          uint16_t requester, acpi_ivrs_route_t *policy,
+                          size_t *index) {
+    int ret = acpi_ivrs_route(&owner->table, segment, requester, policy);
     if (ret)
         return firmware_error(ret);
     for (size_t i = 0; i < owner->count; i++) {
@@ -357,7 +363,9 @@ int amd_iommu_route_acquire(device_t *client, amd_iommu_route_t **out) {
         return -EINVAL;
     driver_discovery_begin();
     unsigned bus, slot, function;
-    int ret = pci_device_location(client, &bus, &slot, &function);
+    uint16_t segment = 0;
+    int ret = pci_device_location_segment(client, &segment, &bus, &slot,
+                                          &function);
     if (ret)
         goto done;
     uint16_t requester = bus << 8 | slot << 3 | function;
@@ -367,7 +375,8 @@ int amd_iommu_route_acquire(device_t *client, amd_iommu_route_t **out) {
     for (struct amdvi_owner *owner = amdvi_owners; owner; owner = owner->next) {
         acpi_ivrs_route_t candidate;
         size_t candidate_index;
-        ret = route_resolve(owner, requester, &candidate, &candidate_index);
+        ret = route_resolve(owner, segment, requester, &candidate,
+                            &candidate_index);
         if (ret == -ENODEV)
             continue;
         if (ret)
@@ -396,7 +405,7 @@ int amd_iommu_route_acquire(device_t *client, amd_iommu_route_t **out) {
             *route = (struct amd_iommu_route){.owner = selected, .unit = index,
                 .client = client, .dma_client = view.dma_client,
                 .scope = view.scope, .dma_scope = view.dma_scope,
-                .requester = requester};
+                .segment = segment, .requester = requester};
             selected->routes++;
             *out = route;
         }
@@ -446,7 +455,8 @@ int amd_iommu_route_validate(amd_iommu_route_t *route,
     if (!route->owner->detached) {
         acpi_ivrs_route_t policy;
         size_t index;
-        ret = route_resolve(route->owner, route->requester, &policy, &index);
+        ret = route_resolve(route->owner, route->segment, route->requester,
+                            &policy, &index);
         if (!ret && index != route->unit)
             ret = -ESTALE;
         if (!ret)
@@ -471,8 +481,8 @@ int amd_iommu_route_memory(amd_iommu_route_t *route, size_t index,
     if (!route)
         return -EINVAL;
     driver_discovery_begin();
-    int ret = acpi_ivrs_route_memory(&route->owner->table, 0, route->requester,
-                                     index, out);
+    int ret = acpi_ivrs_route_memory(&route->owner->table, route->segment,
+                                     route->requester, index, out);
     driver_discovery_end();
     return ret ? firmware_error(ret) : 0;
 }
@@ -484,7 +494,8 @@ int amd_iommu_route_requesters(amd_iommu_route_t *route, uint16_t *ids,
     if (!route || (capacity && !ids)) return -EINVAL;
     driver_discovery_begin();
     acpi_ivrs_requesters_t view;
-    int ret = acpi_ivrs_requesters(&route->owner->table, 0, route->requester, &view);
+    int ret = acpi_ivrs_requesters(&route->owner->table, route->segment,
+                                   route->requester, &view);
     if (ret) ret = firmware_error(ret);
     else {
         *count = view.count;

@@ -25,8 +25,8 @@
 | 9 | `rtw89_broker` 单例 | 完成 | 全部可变状态移入 `device->drv_priv`，每个 PCI function 一个 broker |
 | 10 | PCIe 扁平拓扑、单一全局 BAR 游标 | 完成 | BAR 分配使用可回收、按 segment 命名空间的区间表；桥窗口钩子接收 segment 并通过对应 ECAM 读配置 |
 | 11 | 多 PCI segment 的配置空间/设备查找/requester 预留 | 完成 | x86 MCFG 逐 segment 枚举；config、find、location、requester lease 均带 segment |
-| 12 | 统一 IOMMU 框架缺失 | 部分完成 | 已有统一 provider 接口及 AMD-Vi/VT-d/SMMUv3/RISC-V 实现；AMD-Vi/VT-d/RISC-V 路由仍只覆盖 segment 0 |
-| 13 | AMD-Vi 仅被动 | 部分完成 | `amd_vi.c` 已启用 IOMMU 并注册 active provider；`amd_iommu_owner.c` 仍是 segment 0 的被动资源绑定 |
+| 12 | 统一 IOMMU 框架缺失 | 完成 | provider 接口统一；AMD-Vi/VT-d/SMMUv3/RISC-V 均按固件或控制器 segment 路由并传递完整 segment/requester ID |
+| 13 | AMD-Vi 仅被动 | 完成 | `amd_vi.c` active provider 已启用；`amd_iommu_owner.c` 仍只读，但已按设备 segment 选择 IVRS 单元 |
 | 14 | SMMU 困在 Surface 目录 | 完成 | 通用 `arm_smmu_v3.c` 已存在并接入 `aarch64-efi`；Surface 专用 SMMU 仅保留平台 glue |
 | 15 | 用户态非零 PCI segment ABI | 完成 | native `device_open` 的保留字段改为 segment，capability lookup/BME/IOMMU 全程携带 segment |
 | 16 | drvmod 模块永久 pinned | 部分完成 | SDK v1/v2 且只导入受管符号的模块可卸载；内部 ABI 模块仍按设计常驻 |
@@ -85,11 +85,14 @@
 
 1. PCI 核心的枚举、config、查找、location、requester lease 已支持非零 segment。
 2. IOMMU 核心的键包含 segment（`kernel/include/drivers/iommu.h:18-21`）。SMMUv3 的 IORT 路由按 segment 匹配（`kernel/drivers/iommu/arm_smmu_v3.c:119-125`、`:320-340`）。
-3. AMD-Vi、VT-d、RISC-V IOMMU 的 `routes()` 仍只接受 segment 0：
-   - `kernel/drivers/iommu/amd_vi.c:526-529`
-   - `kernel/drivers/iommu/intel_vtd.c:493-496`
-   - `kernel/drivers/core/riscv_iommu.c:1122-1125`
-4. `kernel/drivers/core/amd_iommu_owner.c:16-18` 仍声明 passive binding；`:158`、`:187` 只收集 segment 0 的 IVRS unit，`owner_pci_read()` 在 `:87-89` 拒绝非零 segment。
+3. AMD-Vi、VT-d、RISC-V IOMMU 的 `routes()` 不再硬编码 segment 0：
+   - AMD-Vi 从首个 IVHD 单元读取 firmware segment；
+   - VT-d 从首个 DMAR DRHD 读取 segment；
+   - RISC-V provider 记录其 PCI IOMMU function 所在 segment。
+
+   attach/map/unmap/fault 先校验完整 `(segment, requester)` 与 provider segment 匹配，再对单硬件单元使用 16 位 requester。每个 provider 当前初始化一个固件/控制器单元；多个不同 segment 的 IOMMU 单元同时存在时只路由已初始化的单元。
+
+4. `kernel/drivers/core/amd_iommu_owner.c` 仍声明 passive binding，但已使用设备所在 segment 选择 IVRS 单元，`acpi_ivrs_route()`/`acpi_ivrs_requesters()` 和 requester lease 均携带 segment。
 5. 用户态 capability ABI 已携带 segment：`a20_device_open_args_t` 的原保留字段改为 `segment`（布局和 version 1 不变），native syscall 校验 16 位范围后调用 `device_cap_open_pci(segment, ...)`。capability 使用 segment-aware lookup，并把同一 segment 用于 bus-master 控制、IOMMU provider 路由和 map/unmap；用户库提供 `a20_device_open_pci_segment()`。
 
 ### 6. IOMMU provider 与 AMD-Vi/SMMU
@@ -131,10 +134,9 @@
 
 以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
 
-1. **AMD-Vi/VT-d/RISC-V 的非零 segment 路由**：provider 接口带 segment，但这三个 `routes()` 仍只接受 segment 0；SMMUv3 已按 IORT segment 匹配。
-2. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
-3. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-4. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+1. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
+2. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+3. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -147,6 +149,9 @@
 | `build/tmp/selftests/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
 | `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
 | `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
+| `build/tmp/selftests/iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
+| QEMU `-device intel-iommu` / `-device amd-iommu` | 内核日志出现 `VT-d: DMA remapping` / `AMD-Vi: DMA remapping`，segment 0 初始化无回归 |
+| QEMU RISC-V `-device riscv-iommu-pci` | `[IOMMU] enabled` 与 `translation domain verified`，segment 0 初始化无回归 |
 | `make ARCH=x86_64 BOARD=qemu-virt-x86_64 ABI=both BRINGUP=0 NET_STACK=lwip DRIVER_DEPLOYMENT=generic -j8 dev-build` | 通过，用户库 `a20_device_open_pci_segment()` 随 user 构建编译 |
 | `python3 tests/tools/tests/test_class_binding.py` | `class binding lifetime: PASS`，含 `testdev` / `testdev-1` / `testdev-2` 多实例发布与名称复用断言 |
 | `python3 tests/tools/tests/test_virtio_rng_lifecycle.py` | 通过 |
