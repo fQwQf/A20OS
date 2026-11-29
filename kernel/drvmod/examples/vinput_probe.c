@@ -8,24 +8,24 @@
  * deliberately read-only (config-space queries only), because full device
  * init (status transitions, virtqueues) is destructive and single-owner.
  *
- * The matched platform device identity carries the virtio-mmio slot base
- * address, so one module binary serves every board with a user-owned
- * virtio-input slot (riscv64 slot base 0x10006000, aarch64 slot 5 at
- * 0x0A000A00).  The driver core marks the slot user-owned, and this
- * driver's read_only_probe flag is what allows it to bind at all.
+ * The descriptor identifies the transport by virtio device ID, not by a
+ * board slot address.  Board policy resolves which user-owned virtio-mmio
+ * window carries the device; the module then binds that platform device by
+ * its "virtio,mmio" firmware identity.  The driver core marks the slot
+ * user-owned, and this driver's read_only_probe flag is what allows it to
+ * bind at all.
  */
 
 #define DRV_ENV_DRVMOD 1
 #include "drvmod/drvmod.h"
+#include "drivers/virtio_ids.h"
 #include <stdint.h>
 
 A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
                       A20_DRIVER_TYPE_INPUT, "virtio-input-probe", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO,
-                      0, 2,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_FIXED,
-                                           0x10006000UL, 0),
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_FIXED,
-                                           0x0A000A00UL, 0));
+                      0, 1,
+                      A20_DRIVER_MATCH(A20_DRIVER_BUS_VIRTIO,
+                                           VIRTIO_ID_INPUT, 0));
 #include "drivers/dual/virtio_input.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/platform_bus.h"
