@@ -60,7 +60,7 @@
 - `kernel/drivers/core/udriver.c:76-86` 说明启动策略表只描述窗口：`a20.driver.window=<base>,<size>,<user|kernel>[,probe]`。
 - `kernel/arch/riscv64/boards/qemu-virt-riscv64/module_devices.c:40-54` 逐窗口调用 `board_firmware_user_owned()`，参数来自该窗口自身的 `udriver_mmio_user_owned()`；不再读取 `0x10008000` 的 virtio-gpu 来推断 `0x10006000`。
 - `kernel/arch/aarch64/boards/qemu-virt-aarch64/module_devices.c:14-24` 同样按槽位自身策略发布用户所有权。
-- 残留：`kernel/drvmod/examples/vinput_probe.c:26-27` 的诊断模块仍在 descriptor 的 fixed match 中列出 `0x10006000` 和 `0x0A000A00` 两个已知槽位。它只做只读探测，真正所有权由 capability/board policy 决定；新增槽位需要同步该诊断包，属于已记录的便利性硬编码。
+- `kernel/drvmod/examples/vinput_probe.c` 的 descriptor 已改为 `A20_DRIVER_BUS_VIRTIO` + `VIRTIO_ID_INPUT`，与用户版 `uinputd` 使用同一通用身份；不再列出任何板级 MMIO 槽地址。板级策略负责解析用户拥有的 virtio-mmio 窗口，模块再按 `"virtio,mmio"` 固件身份绑定对应平台设备。
 
 ### 4. `udriver`、DMA 配额与 `udisk`/`rtw89`
 
@@ -136,9 +136,8 @@
 3. **segment 感知的 BAR 窗口分配**：`arch_pci_mmio_window_for_bus()` 只有 bus 参数；x86 桥窗口扫描注释明确只覆盖 segment 0。
 4. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
 5. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
-6. **vinput 诊断模块的两个固定槽位**：`kernel/drvmod/examples/vinput_probe.c:26-27`；不影响用户态 capability 路径。
-7. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-8. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+6. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+7. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -154,7 +153,9 @@
 | `NET_STACK=lwip make smoke-virtio-rng` | PASS，仍从 `/dev/hwrng` 读到熵 |
 | `NET_STACK=lwip make smoke-virtio-console` | PASS，仍通过 `/dev/vport0` 双向传输 |
 | `make ... aarch64 MACHINE_PROFILE=surface-laptop-7 ... surface-wcn7850.a20drv` | 通过，模块引用 `drv_device_set_devfs_name_indexed` |
+| `make ... vinput-probe.a20drv`（riscv64/aarch64） | 通过；`.a20drv` 解码为 `bus=VIRTIO(4)`、`vendor=VIRTIO_ID_INPUT(18)`、`device=0`，无槽位地址 |
+| `NET_STACK=lwip python3 tests/tools/smoke.py smoke-dual-input` | PASS；内核探针与 `uinputd` 同时识别 QEMU virtio keyboard |
 | `make check-driver-dma-paths` | `DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1` |
 | `make check-acpi-hotplug` | `ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1 crs_changed=1 firmware_rebind=1` |
 
-这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名和 DMA 源码门禁改动；不把未运行的非零 segment 用户 ABI 或 AMD-Vi/VT-d 多 segment 路由算作已验证。
+这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名、vinput 通用 virtio 身份匹配和 DMA 源码门禁改动；不把未运行的非零 segment 用户 ABI 或 AMD-Vi/VT-d 多 segment 路由算作已验证。
