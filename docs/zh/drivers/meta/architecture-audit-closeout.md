@@ -19,7 +19,7 @@
 | 3 | `surface-laptop-7` 机型硬编码 | 部分完成 | 机型常量保留在独立 `machine_profile` 中，generic 构建不链接；硬编码被隔离但未消失 |
 | 4 | 板级策略探测一个设备来决定另一个设备的归属 | 完成 | 所有权按窗口/固件存在性逐项决定，不再通过 `0x10008000` 探测推断 `0x10006000` |
 | 5 | `udriver` 硬编码 QEMU EDU | 完成 | EDU 专用数组/ID 已删除，旧 PCI 路径改为通用 vendor/device/requester 查询 |
-| 6 | 固定 `UDRIVER_CLAIM_MAX/DMA_MAX/IRQ_MAX=8`、`g_active_device` | 完成 | claim、DMA mapping 均为动态链表；`g_active_device` 不存在；仅保留 32 项启动策略表 |
+| 6 | 固定 `UDRIVER_CLAIM_MAX/DMA_MAX/IRQ_MAX=8`、`g_active_device` | 完成 | claim、DMA mapping 均为动态链表；`g_active_device` 不存在；启动策略表也改为动态链表 |
 | 7 | `ubd`/`uinputd` 硬编码 MMIO/物理地址 | 完成 | 用户服务通过 device capability 获取 MMIO、DMA/IOVA 和 IRQ，不再写死槽地址 |
 | 8 | `udisk` 固定实例数/裸物理地址 | 部分完成 | 实例号动态增长并支持重连；有 IOMMU 时走 IOVA，无 IOMMU 时保留显式 identity-DMA 兜底 |
 | 9 | `rtw89_broker` 单例 | 完成 | 全部可变状态移入 `device->drv_priv`，每个 PCI function 一个 broker |
@@ -57,7 +57,7 @@
 
 ### 3. 板级所有权策略
 
-- `kernel/drivers/core/udriver.c:76-86` 说明启动策略表只描述窗口：`a20.driver.window=<base>,<size>,<user|kernel>[,probe]`。
+- `kernel/drivers/core/udriver_policy.c` 的启动策略表只描述窗口：`a20.driver.window=<base>,<size>,<user|kernel>[,probe]`。
 - `kernel/arch/riscv64/boards/qemu-virt-riscv64/module_devices.c:40-54` 逐窗口调用 `board_firmware_user_owned()`，参数来自该窗口自身的 `udriver_mmio_user_owned()`；不再读取 `0x10008000` 的 virtio-gpu 来推断 `0x10006000`。
 - `kernel/arch/aarch64/boards/qemu-virt-aarch64/module_devices.c:14-24` 同样按槽位自身策略发布用户所有权。
 - `kernel/drvmod/examples/vinput_probe.c` 的 descriptor 已改为 `A20_DRIVER_BUS_VIRTIO` + `VIRTIO_ID_INPUT`，与用户版 `uinputd` 使用同一通用身份；不再列出任何板级 MMIO 槽地址。板级策略负责解析用户拥有的 virtio-mmio 窗口，模块再按 `"virtio,mmio"` 固件身份绑定对应平台设备。
@@ -65,8 +65,8 @@
 ### 4. `udriver`、DMA 配额与 `udisk`/`rtw89`
 
 - `kernel/drivers/core/udriver.c` 中已无 EDU 专用路径，也搜索不到 `UDRIVER_CLAIM_MAX`、`UDRIVER_DMA_MAX`、`UDRIVER_IRQ_MAX` 或 `g_active_device`。
-- `kernel/drivers/core/udriver.c:422-450` 的 window claim 与 PCI claim 使用链表；`:430-443` 的 DMA mapping 也按 claim 挂链表，不再有 8 项固定数组。
-- 启动策略仍受 `UDRIVER_POLICY_MAX`（32 项，`kernel/drivers/core/udriver.c:79`）限制。这是启动参数/板级策略表容量，不是每设备 claim/DMA/IRQ 配额。
+- `kernel/drivers/core/udriver.c` 的 window claim 与 PCI claim 使用链表（`udriver_window_claim`/`udriver_pci_claim`）；DMA mapping 也按 claim 挂链表，不再有 8 项固定数组。
+- 启动策略窗口表已移到 `kernel/drivers/core/udriver_policy.c`，使用 append-only 链表和按需 snapshot；不再有 `UDRIVER_POLICY_MAX` 固定项数。`udriver_policy_add_window()` 与 `a20.driver.window=` 解析共用同一表，结点分配失败只拒绝该窗口。
 - `user/svc/ubd.c:172-199` 先尝试 `a20_device_map_dma()` 得到 capability IOVA，失败才使用 `a20_device_vmo_phys()` 的显式 identity 地址；用户服务不再写死槽物理地址。
 - `kernel/drivers/block/udisk.c:378-420` 支持按容量重连既有实例，新实例由 `g_udisk_instance_seq` 动态编号；`:263-326` 有 IOMMU 时使用 `device_cap_map_dma()`，无 IOMMU 时才回退到连续 bounce buffer 的物理地址。
 - `kernel/drivers/net/rtw89_broker.c:49-72` 明确每个 PCI function 一个 `wifi_priv`，全部可变状态位于 `device->drv_priv`，不再有文件作用域单例。
@@ -132,10 +132,9 @@
 以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
 
 1. **AMD-Vi/VT-d/RISC-V 的非零 segment 路由**：provider 接口带 segment，但这三个 `routes()` 仍只接受 segment 0；SMMUv3 已按 IORT segment 匹配。
-2. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
-3. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
-4. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-5. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+2. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
+3. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+4. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -147,6 +146,7 @@
 | `make -s test` | 通过，包含新增的 `pci_segment_test` |
 | `build/tmp/selftests/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
 | `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
+| `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
 | `make ARCH=x86_64 BOARD=qemu-virt-x86_64 ABI=both BRINGUP=0 NET_STACK=lwip DRIVER_DEPLOYMENT=generic -j8 dev-build` | 通过，用户库 `a20_device_open_pci_segment()` 随 user 构建编译 |
 | `python3 tests/tools/tests/test_class_binding.py` | `class binding lifetime: PASS`，含 `testdev` / `testdev-1` / `testdev-2` 多实例发布与名称复用断言 |
 | `python3 tests/tools/tests/test_virtio_rng_lifecycle.py` | 通过 |

@@ -69,156 +69,24 @@ static int udriver_mmio_kernel_override(uint64_t phys, uint64_t size)
 
 static spinlock_t g_udr_lock = SPINLOCK_INIT;
 
-/* Boot-time policy table.  A board (or the user's command line) names the
- * windows available to user-space drivers; the kernel core no longer has to
- * know a particular qemu-virt slot or PCI function ID.
- *
+/* The append-only policy table lives in udriver_policy.c.  Window syntax:
  *   a20.driver.window=<base>,<size>,<user|kernel>[,probe]
  *   a20.driver.override=<base>=<user|kernel>   (legacy per-page form)
  */
-#define UDRIVER_POLICY_MAX 32
-struct udriver_policy_window {
-    uint64_t base;
-    uint64_t size;
-    uint8_t user_owned;
-    uint8_t probe_virtio;
-};
-static struct udriver_policy_window g_udriver_policy[UDRIVER_POLICY_MAX];
-static int g_udriver_policy_count;
-static int g_udriver_policy_ready;
-
-static int udriver_policy_hex(const char **text, uint64_t *value)
-{
-    const char *p = *text;
-    uint64_t result = 0;
-    int digits = 0;
-    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
-        p += 2;
-    while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
-           (*p >= 'A' && *p <= 'F')) {
-        uint64_t digit = (uint64_t)(*p <= '9' ? *p - '0' :
-                         (*p <= 'F' ? *p - 'A' + 10 : *p - 'a' + 10));
-        if (result > (~(uint64_t)0 - digit) / 16U)
-            return -1;
-        result = result * 16U + digit;
-        p++;
-        digits++;
-    }
-    if (!digits)
-        return -1;
-    *value = result;
-    *text = p;
-    return 0;
-}
-
-static void udriver_policy_parse(void)
-{
-    if (g_udriver_policy_ready)
-        return;
-    g_udriver_policy_ready = 1;
-    const char prefix[] = "a20.driver.window=";
-    const char *p = bootargs_get();
-    while (p && *p) {
-        while (*p == ' ' || *p == '\t')
-            p++;
-        const char *end = p;
-        while (*end && *end != ' ' && *end != '\t')
-            end++;
-        if ((size_t)(end - p) > sizeof(prefix) - 1 &&
-            strncmp(p, prefix, sizeof(prefix) - 1) == 0 &&
-            g_udriver_policy_count < UDRIVER_POLICY_MAX) {
-            const char *q = p + sizeof(prefix) - 1;
-            uint64_t base, size;
-            if (udriver_policy_hex(&q, &base) == 0 && *q == ',') {
-                q++;
-                if (udriver_policy_hex(&q, &size) == 0 && *q == ',' &&
-                    base + size >= base && size) {
-                    q++;
-                    struct udriver_policy_window *window =
-                        &g_udriver_policy[g_udriver_policy_count];
-                    window->base = base;
-                    window->size = size;
-                    window->user_owned =
-                        strncmp(q, "user", 4) == 0;
-                    while (q < end && *q != ',')
-                        q++;
-                    if (q < end && strncmp(q + 1, "probe", 5) == 0)
-                        window->probe_virtio = 1;
-                    g_udriver_policy_count++;
-                }
-            }
-        }
-        p = end;
-    }
-}
-
-int udriver_policy_add_window(uint64_t base, uint64_t size, uint8_t user_owned,
-                              uint8_t probe_virtio)
-{
-    if (!size || base + size < base)
-        return -1;
-    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    udriver_policy_parse();
-    if (g_udriver_policy_count >= UDRIVER_POLICY_MAX) {
-        spin_unlock_irqrestore(&g_udr_lock, flags);
-        return -1;
-    }
-    struct udriver_policy_window *window =
-        &g_udriver_policy[g_udriver_policy_count++];
-    *window = (struct udriver_policy_window){
-        .base = base, .size = size, .user_owned = user_owned ? 1 : 0,
-        .probe_virtio = probe_virtio ? 1 : 0,
-    };
-    spin_unlock_irqrestore(&g_udr_lock, flags);
-    return 0;
-}
-
-static struct udriver_policy_window *udriver_policy_find(uint64_t phys,
-                                                         uint64_t size)
-{
-    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    udriver_policy_parse();
-    struct udriver_policy_window *found = NULL;
-    for (int i = 0; i < g_udriver_policy_count; i++) {
-        struct udriver_policy_window *window = &g_udriver_policy[i];
-        if (phys >= window->base && size <= window->size &&
-            phys - window->base <= window->size - size) {
-            found = window;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&g_udr_lock, flags);
-    return found;
-}
-
 /* Hardware presence probe kept generic: a virtio-mmio window is present when
  * its magic and a nonzero device id decode.  Other declared windows count as
  * present. */
 static int udriver_policy_present(uint64_t phys)
 {
-    struct udriver_policy_window *window = udriver_policy_find(phys, 1);
-    if (!window || !window->user_owned)
+    struct udriver_policy_window window;
+    if (!udriver_policy_find(phys, 1, &window) || !window.user_owned)
         return 0;
-    if (!window->probe_virtio)
+    if (!window.probe_virtio)
         return 1;
-    uintptr_t base = PAGE_OFFSET + window->base;
+    uintptr_t base = PAGE_OFFSET + window.base;
     uint32_t magic = readl((const volatile void *)base);
     uint32_t device = readl((const volatile void *)(base + 0x008));
     return magic == 0x74726976U && device != 0;
-}
-
-/* Snapshot the boot policy table.  The table is populated during board
- * configuration and by bootargs; taking a copy lets virtio probing read the
- * transport without holding g_udr_lock across an MMIO access. */
-static int udriver_policy_snapshot(struct udriver_policy_window *out, int cap)
-{
-    uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-    udriver_policy_parse();
-    int count = g_udriver_policy_count < cap ? g_udriver_policy_count : cap;
-    for (int i = 0; i < count; i++)
-        out[i] = g_udriver_policy[i];
-    spin_unlock_irqrestore(&g_udr_lock, flags);
-    return count;
 }
 
 /* Decode a virtio-mmio transport at a user-owned physical window.  The magic
@@ -244,8 +112,11 @@ static int udriver_virtio_probe_window(uint64_t base, uint64_t size,
 static int udriver_virtio_find(uint32_t device_id, uint32_t index,
                                uint64_t *out_base)
 {
-    struct udriver_policy_window windows[UDRIVER_POLICY_MAX];
-    int count = udriver_policy_snapshot(windows, UDRIVER_POLICY_MAX);
+    struct udriver_policy_window *windows = NULL;
+    int count = udriver_policy_snapshot(&windows);
+    if (count < 0)
+        return -1;
+    int result = -1;
     uint32_t seen = 0;
     for (int i = 0; i < count; i++) {
         const struct udriver_policy_window *window = &windows[i];
@@ -261,9 +132,11 @@ static int udriver_virtio_find(uint32_t device_id, uint32_t index,
             continue;
         if (out_base)
             *out_base = window->base;
-        return 0;
+        result = 0;
+        break;
     }
-    return -1;
+    kfree(windows);
+    return result;
 }
 
 int udriver_virtio_present(uint32_t device_id, uint32_t index)
@@ -281,17 +154,22 @@ struct device *udriver_virtio_device(uint32_t device_id, uint32_t index)
 
 int udriver_virtio_type_at(uint64_t phys, uint32_t *out_device_id)
 {
-    struct udriver_policy_window windows[UDRIVER_POLICY_MAX];
-    int count = udriver_policy_snapshot(windows, UDRIVER_POLICY_MAX);
-    for (int i = 0; i < count; i++) {
-        const struct udriver_policy_window *window = &windows[i];
-        if (!window->user_owned || !window->probe_virtio)
-            continue;
-        if (phys < window->base || phys - window->base >= window->size)
-            continue;
-        return udriver_virtio_probe_window(window->base, window->size,
-                                           out_device_id);
+    struct udriver_policy_window *windows = NULL;
+    int count = udriver_policy_snapshot(&windows);
+    if (count >= 0) {
+        for (int i = 0; i < count; i++) {
+            const struct udriver_policy_window *window = &windows[i];
+            if (!window->user_owned || !window->probe_virtio)
+                continue;
+            if (phys < window->base || phys - window->base >= window->size)
+                continue;
+            int ret = udriver_virtio_probe_window(window->base, window->size,
+                                                  out_device_id);
+            kfree(windows);
+            return ret;
+        }
     }
+    kfree(windows);
     /* A board may authorize a virtio window through its firmware ownership
      * predicate instead of the policy table.  Probe the device's own resource
      * only when it is user-accessible. */
@@ -304,9 +182,9 @@ static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
 {
     if (size == 0 || phys + size < phys)
         return 0;
-    struct udriver_policy_window *policy = udriver_policy_find(phys, size);
-    if (policy)
-        return policy->user_owned &&
+    struct udriver_policy_window policy;
+    if (udriver_policy_find(phys, size, &policy))
+        return policy.user_owned &&
                !udriver_mmio_kernel_override(phys, size);
     if (current_board && current_board->user_mmio_allowed &&
         current_board->user_mmio_allowed(phys, size) &&
@@ -320,9 +198,9 @@ static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
 
 int udriver_mmio_user_owned(uint64_t phys)
 {
-    struct udriver_policy_window *policy = udriver_policy_find(phys, 1);
-    if (policy)
-        return policy->user_owned && !udriver_mmio_kernel_override(phys, 1);
+    struct udriver_policy_window policy;
+    if (udriver_policy_find(phys, 1, &policy))
+        return policy.user_owned && !udriver_mmio_kernel_override(phys, 1);
     if (current_board && current_board->user_mmio_owned &&
         current_board->user_mmio_owned(phys) &&
         !udriver_mmio_kernel_override(phys, 1))
@@ -333,7 +211,8 @@ int udriver_mmio_user_owned(uint64_t phys)
 
 int udriver_window_present(uint64_t phys)
 {
-    if (udriver_policy_find(phys, 1))
+    struct udriver_policy_window policy;
+    if (udriver_policy_find(phys, 1, &policy))
         return udriver_policy_present(phys) &&
                !udriver_mmio_kernel_override(phys, 1);
     return current_board && current_board->user_mmio_present &&
