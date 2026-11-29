@@ -46,7 +46,12 @@
  * tables are shorter; all module/service descriptors must be rebuilt. */
 /* 13: usb_urb_t appends synchronous bulk actual_length. Old URBs are shorter. */
 #define A20_DRIVER_ABI 13U
-/* Stable binary Driver SDK v1 ABI; independent of internal driver_t layouts. */
+/* Design boundary: A20_DRIVER_ABI is a build-time contract with this kernel,
+ * not a stable binary interface.  Any shape change bumps it and requires every
+ * internal-ABI package to be rebuilt.  The loader rejects a mismatch before
+ * relocation or vtable use, so an old package is never called through the
+ * wrong layout.  Stable external packages use the independently versioned
+ * SDK ABIs below, whose opaque handles do not expose driver_t layouts. */
 #define A20_DRIVER_ABI_SDK_V1 0x00010001U
 #define A20_DRIVER_ABI_SDK_V2 0x00020001U
 

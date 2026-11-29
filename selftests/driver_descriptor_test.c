@@ -49,6 +49,9 @@ int main(void)
     assert(a20_driver_abi_supported(A20_DRIVER_ABI_SDK_V1));
     assert(a20_driver_abi_supported(A20_DRIVER_ABI_SDK_V2));
     assert(!a20_driver_abi_supported(A20_DRIVER_ABI + 1));
+    desc.abi = A20_DRIVER_ABI + 1;
+    assert(!a20_driver_descriptor_sane(&desc));
+    desc.abi = A20_DRIVER_ABI;
 
     desc.match_count = A20_DRIVER_MAX_MATCH + 1;
     assert(!a20_driver_descriptor_sane(&desc));

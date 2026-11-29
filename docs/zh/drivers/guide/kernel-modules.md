@@ -20,7 +20,7 @@ A20OS 现在同时支持三种驱动路径：
 - `placement`：`kernel-module` 或 `user-service`，强边界，不是可互换模式；
 - `type`：RTC、BLOCK、INPUT、AUDIO、SECURITY、NET、DISPLAY、USB 或 CHAR；
 - `name`：稳定的驱动名；
-- `abi` 与 `resource_mask`：驱动接口版本与资源需求（MMIO/IRQ/IOPORT/DMA）；
+- `abi` 与 `resource_mask`：驱动接口版本与资源需求（MMIO/IRQ/IOPORT/DMA）。内部 ABI 是构建期契约，布局变更会 bump 版本并要求全部内部包重建；loader 在重定位/vtable 使用前 fail-closed 拒绝不匹配包。稳定外部包使用独立版本化的 SDK v1/v2；
 - `flags` 声明生命周期契约。`A20_DRIVER_FLAG_SUPERVISED` 交由 svcmgr 监督用户态服务。`A20_DRIVER_FLAG_UNLOADABLE` 让满足受管回调契约的 SDK 模块接受动态卸载。
 - `match[]` / `match_count`：该驱动可拥有的设备身份（bus/vendor/device）。
 
