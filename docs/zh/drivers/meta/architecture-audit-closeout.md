@@ -30,7 +30,7 @@
 | 14 | SMMU 困在 Surface 目录 | 完成 | 通用 `arm_smmu_v3.c` 已存在并接入 `aarch64-efi`；Surface 专用 SMMU 仅保留平台 glue |
 | 15 | 用户态非零 PCI segment ABI | 完成 | native `device_open` 的保留字段改为 segment，capability lookup/BME/IOMMU 全程携带 segment |
 | 16 | drvmod 模块永久 pinned | 完成（设计边界） | 外部卸载只允许 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块；内部 ABI 模块明确常驻，`delete_module`/`drvctl unload` 返回 `-EBUSY`，`/proc/modules` 标记为不可卸载 |
-| 17 | 内部 ABI v13 破坏性变更 | 部分完成 | 不再静默跨界读取：loader 在解析前按 ABI 拒绝旧模块；但内部 ABI 仍要求重编译 |
+| 17 | 内部 ABI v13 破坏性变更 | 完成（设计边界） | 内部 ABI 是构建期契约，布局变更 bump 并要求全部内部包重建；loader 在 relocation/vtable 前 fail-closed 拒绝不匹配 ABI；稳定 SDK v1/v2 独立版本化 |
 | 18 | SDK v1 能力缺口 | 完成 | SDK v2 增加 DMA domain/SG、IRQ drain、PCI config/MSI-X、workqueue/fence，v1 保持源码兼容 |
 | 19 | 混合导出表 | 完成 | loader 只解析 `drv_export_table`、运行时注册表和 arch 表，不再混用任意内核符号 |
 | 20 | 仅启动期驱动扫描 | 完成 | DriverStore 运行期激活、设备热插拔通知和 ACPI PCI notify 都能重新触发绑定/扫描 |
@@ -108,7 +108,7 @@
 - `kernel/drvmod/loader.c:472-474` 只允许声明 `A20_DRIVER_FLAG_UNLOADABLE` 的模块使用 SDK v1/v2 ABI；`:601-612` 要求可卸载模块的每个外部符号都有受管卸载契约。
 - `kernel/drvmod/loader.c:1017-1064` 的卸载路径先撤回注册和驱动，再恢复模块页为 RW+NX 并释放镜像；`:1094-1117` 暴露按 id/name 卸载。
 - 外部 `drvmod_unload()`/`drvmod_unload_by_name()` 经过 `drvmod_user_unload_policy()`：只有 `unloadable` SDK 模块允许；内部 ABI 模块返回 `-EBUSY`。loader 自己的失败入口回滚仍走 `drvmod_unload_locked()`，用于回收未完成初始化的镜像。`/proc/modules` 对内部模块固定输出 `-1`。
-- `kernel/include/drivers/driver_descriptor.h:48-51` 保留内部 ABI 13 与稳定 SDK v1/v2；`:165-166` 的 `a20_driver_abi_supported()` 明确列出可接受值。`loader.c:458-474` 在解析 vtable 前拒绝不匹配 ABI，避免旧模块被越界读取。
+- 内部 ABI 13 是构建期契约，不是稳定二进制接口：布局变化必须 bump `A20_DRIVER_ABI` 并重建全部内部包。`a20_driver_abi_supported()` 只接受当前内部 ABI 与稳定 SDK v1/v2；loader 在重定位和 vtable 使用前 reject 不匹配包。稳定外部包使用独立版本化的 SDK opaque handle，不暴露 driver_t 布局。
 - SDK v2 的能力范围见 `kernel/include/driver-sdk/a20_drv_sdk_v2.h:1-30`：DMA domain/SG、对齐 DMA buffer、IRQ drain、PCI config/MSI-X、workqueue/fence。
 - `kernel/drvmod/framework.c:5` 声明模块符号只来自 `drv_export_table`；`:898-970` 展示内建表、运行时注册表和 arch 表的统一解析顺序。`kernel/drvmod/loader.c:193-203` 只调用该解析器。
 - descriptor 的 4 项内联匹配保持 v2 112 字节布局不变；新增可选 `.a20drvm` 数值匹配扩展表（112 字节，最多 8 项）。driver manager 读取并与 `desc.match` 合并，用于启动 presence 检查和 user-service 匹配；xhci 包把 QEMU q35 ID 放入扩展表，基础表保留四个主 ID，不再需要在 AMD 与 QEMU 之间取舍。
@@ -137,7 +137,6 @@
 以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
 
 1. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-2. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -152,7 +151,7 @@
 | `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
 | `build/tmp/selftests/iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
 | `build/tmp/selftests/drvmod_unload_policy_test` | `DRVMOD_UNLOAD_POLICY_TEST: PASS`：SDK managed 模块可卸载，内部 ABI 模块明确返回 `-EBUSY` |
-| `selftests/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、sanity 和 base+extension 合并迭代断言 |
+| `selftests/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、base+extension 合并迭代、以及 `a20_driver_descriptor_sane()` 拒绝 `A20_DRIVER_ABI+1` 的 fail-closed 断言 |
 | `readelf -SW user/build/x86_64/xhci.a20drv` | `.a20drv` 112 字节（4 项基础匹配）与 `.a20drvm` 112 字节（QEMU ID）并存 |
 | QEMU xHCI 启动日志 | `[DRVMOD] loaded 'xhci.a20drv'` 且绑定 `pci-1b36:000d`，说明 manager 通过扩展表激活了 QEMU ID |
 | QEMU `-device intel-iommu` / `-device amd-iommu` | 内核日志出现 `VT-d: DMA remapping` / `AMD-Vi: DMA remapping`，segment 0 初始化无回归 |
