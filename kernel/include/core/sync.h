@@ -19,6 +19,17 @@ typedef struct wait_queue_entry {
     bool linked;
 } wait_queue_entry_t;
 
+/* A source notification sets a bit. wake_all also forwards the event to
+ * the optional leaf queue. Keep both targets alive until detaching the watch.
+ * A leaf queue cannot itself have source watches. */
+typedef struct wait_queue_watch {
+    struct wait_queue_watch *next;
+    struct wait_queue *queue;
+    unsigned long *pending;
+    unsigned long mask;
+    struct wait_queue *leaf;
+} wait_queue_watch_t;
+
 typedef struct wait_queue {
     spinlock_t lock;
     wait_queue_entry_t *head;
@@ -43,6 +54,10 @@ typedef struct wait_queue {
 
 void wait_queue_init(wait_queue_t *q);
 uint64_t wait_queue_generation(wait_queue_t *q);
+void wait_queue_watch_attach(wait_queue_t *q, wait_queue_watch_t *watch,
+                             unsigned long *pending, unsigned long mask,
+                             wait_queue_t *leaf);
+void wait_queue_watch_detach(wait_queue_watch_t *watch);
 bool wait_queue_link(wait_queue_t *q, wait_queue_entry_t *entry,
                      proc_wait_token_t token, uintptr_t key);
 void wait_queue_unlink(wait_queue_t *q, wait_queue_entry_t *entry);
@@ -58,6 +73,12 @@ unsigned wait_queue_collect_all(wait_queue_t *q, uintptr_t key,
                                 proc_wake_reason_t reason,
                                 proc_wake_q_t *wake_q,
                                 bool *complete);
+
+/* Collect source and notification waiters. Flush and finish with
+ * wait_queue_wake_all if the batch is incomplete. */
+unsigned wait_queue_collect_all_notified(wait_queue_t *q, uintptr_t key,
+                                         proc_wake_reason_t reason,
+                                         proc_wake_q_t *wake_q, bool *complete);
 
 /*
  * Locked variants for waiters that already hold q->lock (e.g. a futex word

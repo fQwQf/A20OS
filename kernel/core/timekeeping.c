@@ -8,6 +8,9 @@
 
 static uint64_t g_boot_ticks;
 static uint64_t g_boot_cycles;
+static uint64_t g_tick_frequency;
+static uint64_t g_tick_ns_numerator;
+static uint64_t g_tick_ns_denominator;
 static uint64_t g_realtime_base_ticks;
 static uint64_t g_realtime_base_cycles;
 static uint64_t g_realtime_base_sec;
@@ -40,12 +43,41 @@ int timekeeping_wallclock_from_hw(void)
     return __atomic_load_n(&g_wallclock_from_hw, __ATOMIC_ACQUIRE);
 }
 
+static void timekeeping_init_tick_scale(uint64_t frequency)
+{
+    const uint64_t ns_per_sec = 1000000000ULL;
+    uint64_t gcd = frequency;
+    for (uint64_t remainder = ns_per_sec % gcd; remainder;) {
+        uint64_t next = gcd % remainder;
+        gcd = remainder;
+        remainder = next;
+    }
+    g_tick_ns_numerator = ns_per_sec / gcd;
+    g_tick_ns_denominator = frequency / gcd;
+    g_tick_frequency = frequency;
+}
+
 static void ticks_to_timespec(uint64_t ticks, uint64_t ts[2]) {
-    ts[0] = ticks / TICKS_PER_SEC;
-    ts[1] = (ticks % TICKS_PER_SEC) * 1000000000ULL / TICKS_PER_SEC;
+    const uint64_t frequency = g_tick_frequency;
+    if (!frequency) {
+        /* Boot logging can read the clock before timekeeping_init(). */
+        const uint64_t early_frequency = TICKS_PER_SEC;
+        ts[0] = ticks / early_frequency;
+        ts[1] = (ticks % early_frequency) * 1000000000ULL / early_frequency;
+        return;
+    }
+
+    const uint64_t seconds = ticks / frequency;
+    const uint64_t subsec = ticks - seconds * frequency;
+    const uint64_t ns = subsec * g_tick_ns_numerator;
+    const uint64_t divisor = g_tick_ns_denominator;
+    ts[0] = seconds;
+    /* Many timebases have an integral nanosecond period. */
+    ts[1] = divisor == 1 ? ns : ns / divisor;
 }
 
 void timekeeping_init(void) {
+    timekeeping_init_tick_scale(TICKS_PER_SEC);
     g_boot_ticks = timer_get_ticks();
     g_boot_cycles = arch_vdso_counter();
 
@@ -86,8 +118,8 @@ void timekeeping_get_realtime(uint64_t ts[2]) {
     ts[0] = base_sec + delta[0];
     ts[1] = base_nsec + delta[1];
     if (ts[1] >= 1000000000ULL) {
-        ts[0] += ts[1] / 1000000000ULL;
-        ts[1] %= 1000000000ULL;
+        ts[0]++;
+        ts[1] -= 1000000000ULL;
     }
 }
 

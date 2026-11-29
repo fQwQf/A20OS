@@ -5,7 +5,7 @@
 #include "core/string.h"
 #include "mm/elf.h"
 
-static int drvmod_range_ok64(uint64_t off, uint64_t len, uint64_t cap) {
+static int drvmod_range_ok32(uint32_t off, uint32_t len, uint32_t cap) {
     return off <= cap && len <= cap - off;
 }
 
@@ -46,11 +46,7 @@ static int drvmod_range_ok64(uint64_t off, uint64_t len, uint64_t cap) {
 #define R_AARCH64_ADR_PREL_LO21 274
 #define R_AARCH64_ADR_PREL_PG_HI21 275
 #define R_AARCH64_ADD_ABS_LO12_NC 277
-#define R_AARCH64_LDST8_ABS_LO12_NC 278
-#define R_AARCH64_LDST16_ABS_LO12_NC 284
-#define R_AARCH64_LDST32_ABS_LO12_NC 285
-#define R_AARCH64_LDST64_ABS_LO12_NC 286
-#define R_AARCH64_LDST128_ABS_LO12_NC 299
+#define R_AARCH64_LDST_ABS_LO12_NC 278
 #define R_AARCH64_RELATIVE 1027
 
 /* LoongArch64 (numbers per the LoongArch ELF psABI) */
@@ -171,7 +167,7 @@ void arch_module_prescan_pcrel(elf_rela_t *rela, uint32_t nrela,
         uint32_t type = ELF_R_TYPE(r->r_info);
         if (type != R_RISCV_PCREL_HI20 && type != R_RISCV_GOT_HI20)
             continue;
-        if (!drvmod_range_ok64(r->r_offset, 4, sec_size))
+        if (!drvmod_range_ok32((uint32_t)r->r_offset, 4, sec_size))
             continue;
         uint32_t symidx = ELF_R_SYM(r->r_info);
         if (symidx >= nsyms)
@@ -224,7 +220,7 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
         uint32_t width = drvmod_reloc_width(machine, type);
         if (width == 0)
             continue; /* marker relocation (e.g. R_LARCH_RELAX) */
-        if (!drvmod_range_ok64(r->r_offset, width, sec_size)) {
+        if (!drvmod_range_ok32((uint32_t)r->r_offset, width, sec_size)) {
             printf("[DRVMOD] reloc offset 0x%lx escapes section\n",
                    (unsigned long)r->r_offset);
             return 0xFFFFFFFFU;
@@ -416,9 +412,10 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
                                 *(uint32_t *)(shadow + sec_load_off +
                                               r->r_offset);
                             uint32_t lo = (uint32_t)off & 0xFFF;
-                            /* S-type immediates occupy bits 31:25 and 11:7. */
+                            /* S-type imm[11:5] and imm[4:0] are split
+                             * around the register, funct3 and opcode bits. */
                             *(uint32_t *)(shadow + sec_load_off + r->r_offset) =
-                                (insn & ~0xFE000F80U) | ((lo & 0x1F) << 7) |
+                                (insn & 0x01FFF07F) | ((lo & 0x1F) << 7) |
                                 (((lo >> 5) & 0x7F) << 25);
                         }
                         break;
@@ -558,20 +555,10 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
                         break;
                     }
                     case R_AARCH64_ADD_ABS_LO12_NC:
-                    case R_AARCH64_LDST8_ABS_LO12_NC:
-                    case R_AARCH64_LDST16_ABS_LO12_NC:
-                    case R_AARCH64_LDST32_ABS_LO12_NC:
-                    case R_AARCH64_LDST64_ABS_LO12_NC:
-                    case R_AARCH64_LDST128_ABS_LO12_NC: {
+                    case R_AARCH64_LDST_ABS_LO12_NC: {
                         uint32_t insn =
                             *(uint32_t *)(shadow + sec_load_off + r->r_offset);
-                        unsigned scale = 0;
-                        if (type >= R_AARCH64_LDST16_ABS_LO12_NC &&
-                            type <= R_AARCH64_LDST64_ABS_LO12_NC)
-                            scale = type - R_AARCH64_LDST16_ABS_LO12_NC + 1;
-                        else if (type == R_AARCH64_LDST128_ABS_LO12_NC)
-                            scale = 4;
-                        uint32_t imm = ((uint32_t)(S + r->r_addend) & 0xFFF) >> scale;
+                        uint32_t imm = (uint32_t)(S + r->r_addend) & 0xFFF;
                         *(uint32_t *)(shadow + sec_load_off + r->r_offset) =
                             (insn & 0xFFC003FF) | (imm << 10);
                         break;

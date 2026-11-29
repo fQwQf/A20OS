@@ -19,7 +19,14 @@
  * Deliberately larger than the demand-fault window: compiler inputs are read
  * sequentially, so a 128 KiB burst lets ext4 merge one contiguous block
  * request instead of several 64 KiB round trips. */
-#define PAGE_CACHE_READAHEAD_PAGES 32
+#define PAGE_CACHE_READAHEAD_ORDER 5
+#define PAGE_CACHE_READAHEAD_PAGES (1U << PAGE_CACHE_READAHEAD_ORDER)
+#ifdef CONFIG_64BIT
+#define PAGE_CACHE_SEQUENTIAL_ORDER 7
+#else
+#define PAGE_CACHE_SEQUENTIAL_ORDER PAGE_CACHE_READAHEAD_ORDER
+#endif
+#define PAGE_CACHE_SEQUENTIAL_PAGES (1U << PAGE_CACHE_SEQUENTIAL_ORDER)
 #define PAGE_CACHE_WRITEBACK_BATCH_PAGES 256
 
 /*
@@ -91,7 +98,12 @@ void page_cache_mark_uptodate(page_cache_page_t *page);
 void page_cache_mark_dirty(page_cache_page_t *page);
 void page_cache_mark_clean(page_cache_page_t *page);
 int  page_cache_is_uptodate(page_cache_page_t *page);
-int  page_cache_read_vfile(vfile_t *vf, char *buf, size_t count);
+/* A NULL buffer fills/checks the cache and advances the position without copying. */
+int  page_cache_read_vfile(vfile_t *vf, char *buf, size_t count, size_t *position);
+/* Copy the available prefix without waiting for a cache fill. */
+size_t page_cache_copy_ready(vfile_t *vf, char *buf, size_t position, size_t count);
+int  page_cache_read_user_resident(vfile_t *vf, char *buf, size_t count,
+                                   size_t *position, bool *complete);
 int  page_cache_write_vfile(vfile_t *vf, const char *buf, size_t count);
 int  page_cache_fill_vfile_page(vfile_t *vf, page_cache_page_t *page);
 int  page_cache_fill_vfile_pages(vfile_t *vf, page_cache_page_t **pages,

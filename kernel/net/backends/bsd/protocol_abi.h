@@ -42,5 +42,7 @@ typedef struct a20_bsd_ready {
     int      fd;
     uint32_t flags;
     void    *tag;
+    uint64_t readable_bytes; /* Read filter data, used only for TCP streams. */
 } a20_bsd_ready_t;
 #define A20_BSD_READY_EOF 1u
+#define A20_BSD_READY_WRITE 2u

@@ -102,6 +102,9 @@ ext4_inode_t *ext4_fctx_inode(ext4_fctx_t *fc) ;
 void ext4_fctx_inode_dirty(ext4_fctx_t *fc) ;
 uint64_t ext4_block_map_cached(ext4_fctx_t *fc, ext4_inode_t *inode,
                                        uint32_t lblk) ;
+/* Return the physical start and consecutive length of a bounded read run. */
+uint64_t ext4_block_read_run(ext4_fctx_t *fc, ext4_inode_t *inode,
+                            uint32_t lblk, uint32_t limit, uint32_t *blocks);
 /* Returns a caller-owned vnode reference on a cache hit. */
 vnode_t *ext4_vnode_cache_lookup(ext4_sb_info_t *sb, uint32_t ino) ;
 /* Return the canonical vnode with the caller's reference (possibly a racing
@@ -126,8 +129,6 @@ size_t ext4_alloc_blocks_uninitialized(ext4_sb_info_t *sb, size_t wanted,
 int ext4_free_block(ext4_sb_info_t *sb, uint64_t phys) ;
 uint32_t ext4_alloc_inode(ext4_sb_info_t *sb) ;
 int ext4_free_inode(ext4_sb_info_t *sb, uint32_t ino) ;
-uint64_t ext4_extent_leaf_search(ext4_extent_t *ex, int cnt, uint32_t lblk) ;
-uint64_t ext4_extent_map(ext4_sb_info_t *sb, ext4_inode_t *inode, uint32_t lblk) ;
 int ext4_extent_grow(ext4_sb_info_t *sb, uint32_t ino, ext4_inode_t *inode,
                              uint32_t lblk, uint64_t pb) ;
 void ext4_extent_truncate(ext4_sb_info_t *sb, uint32_t ino,
@@ -194,7 +195,6 @@ int ext4_dir_update_entry(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino
 int ext4_inode_remove(ext4_sb_info_t *sb, mount_t *mnt, uint32_t dir_ino,
                                ext4_inode_t *di, const char *name, uint32_t ino,
                                vnode_t **deferred_put) ;
-int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) ;
 int ext4_stat(vnode_t *vn, kstat_t *st) ;
 void ext4_release_vn(vnode_t *vn) ;
 int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **out) ;
@@ -211,6 +211,10 @@ int ext4_vn_rename_unlocked(vnode_t *old_dir, const char *old_name,
 int ext4_readlink(vnode_t *vn, char *buf, size_t sz) ;
 int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
                                     const char *target);
+int ext4_vn_set_times(vnode_t *vn, const uint64_t atime[2],
+                     const uint64_t mtime[2], const uint64_t ctime[2]);
+int ext4_write_inode_times(ext4_sb_info_t *sb, uint32_t ino,
+                           ext4_inode_t *inode, bool timestamps_only);
 int ext4_vn_truncate_unlocked(vnode_t *vn, size_t size) ;
 int ext4_vn_chmod(vnode_t *vn, int mode) ;
 int ext4_vn_chown(vnode_t *vn, int uid, int gid) ;
@@ -243,8 +247,8 @@ int ext4_fwrite(vfile_t *vf, const char *buf, size_t count) ;
 long ext4_flseek(vfile_t *vf, long offset, int whence) ;
 int ext4_freaddir(vfile_t *vf, void *dirp, size_t count) ;
 int ext4_fclose(vfile_t *vf) ;
-vnode_t *ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, uint32_t sz,
-                                 int type, vnode_t *parent) ;
+int ext4_make_vnode(ext4_sb_info_t *sb, uint32_t ino, const ext4_inode_t *inode,
+                   int type, vnode_t *parent, vnode_t **out);
 vnode_t *ext4_mount(bcache_t *bc) ;
 vnode_t *ext4_mount_flags(bcache_t *bc, int flags) ;
 int ext4_unmount(vnode_t *root) ;

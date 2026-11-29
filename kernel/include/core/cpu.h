@@ -7,6 +7,24 @@
 #define CONFIG_NR_CPUS 1
 #endif
 
+/* Return whether local interrupts were enabled, then leave them disabled. */
+#if CONFIG_LOCK_HOST_TEST
+/* Host extraction tests run in user space; CLIs/STIs would fault.  The lock
+ * header's no-op IRQ macros come too late to rewrite this already-defined
+ * helper, so provide the host form here. */
+static inline uint64_t arch_local_irq_save(void)
+{
+    return 0;
+}
+#elif !defined(ARCH_HAS_LOCAL_IRQ_SAVE)
+static inline uint64_t arch_local_irq_save(void)
+{
+    uint64_t flags = arch_irqs_enabled() ? 1 : 0;
+    arch_local_irq_disable();
+    return flags;
+}
+#endif
+
 /*
  * Shared CPU-local helpers.
  *

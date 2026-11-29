@@ -1404,6 +1404,7 @@ const struct drv_export drv_export_table[] = {
     /* lock / scheduler primitives used by inline spinlock helpers
      * (arch_irqs_enabled & friends are static inline and compile into
      * the module itself; only the extern calls below are exported) */
+    { "spin_lock_contended", (void *)spin_lock_contended },
     { "proc_current",        (void *)proc_current },
     { "proc_task_pid",       (void *)proc_task_pid },
     { "printf",              (void *)printf },
@@ -1416,9 +1417,8 @@ const struct drv_export drv_export_table[] = {
     { "snprintf",            (void *)snprintf },
     { "vsnprintf",           (void *)vsnprintf },
     { "panic",               (void *)panic },
-    /* Symbol lookup is a driver-facing diagnostic.  The inline stall reporter
-     * no longer emits kernel backtraces inside modules, so the low-level
-     * kallsyms_print/pfa_* symbols are not part of the module contract. */
+    /* Symbol lookup remains a driver-facing diagnostic for modules that print
+     * their own backtraces; the stall reporter itself lives in the kernel. */
     { "kallsyms_lookup",     (void *)kallsyms_lookup },
     { "kallsyms_print",      (void *)kallsyms_print },
     /* hwapi passthroughs used by module class drivers */

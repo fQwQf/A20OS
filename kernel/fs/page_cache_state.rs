@@ -37,6 +37,7 @@ use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 /// Kernel page size (fixed at 4096 on every supported A20OS target).
 const PAGE_SIZE: usize = 4096;
+const MAX_READAHEAD_PAGES: usize = if cfg!(target_pointer_width = "64") { 128 } else { 32 };
 
 // riscv32/arm32 lack 64-bit atomics.  The page cache only touches dirty_gen /
 // invalidate_gen under g_page_cache_lock, so the fallback is a plain access,
@@ -267,6 +268,8 @@ pub type CacheEvictFn = extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut Pag
 pub type CachePressureWritebackFn = extern "C" fn(*mut c_void, usize) -> c_int;
 pub type CachePageZeroFn = extern "C" fn(*mut c_void, *mut PageCachePage);
 pub type CacheVnodeRefFn = extern "C" fn(*mut c_void, *mut c_void);
+// A null destination checks whether the requested range is already readable.
+pub type FilePageReadCachedFn = extern "C" fn(*mut c_void, usize, *mut u8, usize) -> usize;
 pub type FilePageGetFn = extern "C" fn(*mut c_void, u64, c_int) -> *mut PageCachePage;
 pub type FilePageFn = extern "C" fn(*mut c_void, *mut PageCachePage) -> c_int;
 pub type FileReadAheadFn = extern "C" fn(*mut c_void, *mut PageCachePage, usize) -> c_int;
@@ -280,10 +283,13 @@ pub type PageFillLockFn = extern "C" fn(*mut c_void, *mut PageCachePage);
 pub type PageReadyFn = extern "C" fn(*mut c_void, *mut PageCachePage) -> c_int;
 pub type PageGenerationFn = extern "C" fn(*mut c_void, *mut PageCachePage) -> u64;
 pub type PagePublishFn = extern "C" fn(*mut c_void, *mut PageCachePage, u64) -> c_int;
+pub type PageSnapshotRunFn = extern "C" fn(*mut *mut PageCachePage, *mut u64, usize);
+pub type PagePublishRunFn = extern "C" fn(*mut *mut PageCachePage, *const u64, usize) -> c_int;
 pub type PageReadOneFn = extern "C" fn(*mut c_void, *mut PageCachePage, *mut u8) -> c_int;
-pub type PageReadManyFn = extern "C" fn(*mut c_void, u64, *mut u8, usize) -> c_int;
+pub type PageReadManyFn = extern "C" fn(*mut c_void, u64, *mut u8, usize, c_int) -> c_int;
 pub type PageBufferTakeFn = extern "C" fn(*mut c_void, usize) -> *mut u8;
 pub type PageBufferReturnFn = extern "C" fn(*mut c_void, *mut u8);
+pub type PageWindowGetFn = extern "C" fn(*mut c_void, u64, *mut *mut PageCachePage, usize) -> usize;
 pub type PageWindowFillFn = extern "C" fn(*mut c_void, *mut *mut PageCachePage, usize) -> c_int;
 pub type PageWindowPerfFn = extern "C" fn(*mut c_void, usize);
 
@@ -328,20 +334,47 @@ pub unsafe extern "C" fn a20_pagecache_fill_one_transaction(
     }
 }
 
+// Fill locks are held and every slot was observed !uptodate. A task
+// acquiring a new pin cannot map or read such a page until we publish it.
+// An existing mapping holds its own pin and makes the run ineligible.
+unsafe fn direct_fill_data(pages: *mut *mut PageCachePage, count: usize) -> *mut u8 {
+    unsafe {
+        let first = *pages;
+        let data = (*first).data.cast::<u8>();
+        let addr = data as usize;
+        let pfn = (*first).pfn;
+        if addr == 0 || addr % PAGE_SIZE != 0 ||
+            addr.checked_add(count * PAGE_SIZE - 1).is_none() ||
+            pfn.checked_add(count as u32 - 1).is_none() {
+            return core::ptr::null_mut();
+        }
+        for i in 0..count {
+            let page = *pages.add(i);
+            let refs = core::ptr::addr_of!((*page).ref_count).cast::<AtomicI32>();
+            if (*page).pfn != pfn + i as u32 ||
+                (*page).data as usize != addr + i * PAGE_SIZE ||
+                (*refs).load(Ordering::Acquire) != 1 {
+                return core::ptr::null_mut();
+            }
+        }
+        data
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn a20_pagecache_fill_many_transaction(
     context: *mut c_void, pages: *mut *mut PageCachePage, count: usize,
     max_pages: usize, lock: Option<PageFillLockFn>, unlock: Option<PageFillLockFn>,
-    ready: Option<PageReadyFn>, generation: Option<PageGenerationFn>,
-    publish: Option<PagePublishFn>, read_one: Option<PageReadOneFn>,
+    ready: Option<PageReadyFn>, fill_one: Option<FilePageFn>,
     read_many: Option<PageReadManyFn>, take_buffer: Option<PageBufferTakeFn>,
     return_buffer: Option<PageBufferReturnFn>,
+    snapshot_run: Option<PageSnapshotRunFn>, publish_run: Option<PagePublishRunFn>,
 ) -> c_int {
-    let (Some(lock), Some(unlock), Some(ready), Some(generation), Some(publish),
-         Some(read_one), Some(take_buffer), Some(return_buffer)) =
-        (lock, unlock, ready, generation, publish, read_one, take_buffer, return_buffer)
+    let (Some(lock), Some(unlock), Some(ready), Some(fill_one),
+         Some(take_buffer), Some(return_buffer), Some(snapshot_run), Some(publish_run)) =
+        (lock, unlock, ready, fill_one, take_buffer, return_buffer, snapshot_run, publish_run)
         else { return -22; };
-    if pages.is_null() || count == 0 || count > max_pages || max_pages == 0 || max_pages > 32 { return -22; }
+    if pages.is_null() || count == 0 || count > max_pages || max_pages == 0 || max_pages > MAX_READAHEAD_PAGES { return -22; }
     let first = unsafe { *pages };
     if first.is_null() { return -22; }
     let vnode = unsafe { (*first).vnode };
@@ -363,22 +396,15 @@ pub unsafe extern "C" fn a20_pagecache_fill_many_transaction(
             for i in 0..count {
                 let page = unsafe { *pages.add(i) };
                 if ready(context, page) == 0 {
-                    let ret = unsafe { a20_pagecache_fill_one_transaction(
-                        context, page, Some(lock), Some(unlock), Some(ready),
-                        Some(generation), Some(publish), Some(read_one)) };
+                    let ret = fill_one(context, page);
                     if ret < 0 { return ret; }
                 }
             }
             return 0;
         }
     };
-    let buffer = take_buffer(context, max_pages.saturating_mul(PAGE_SIZE));
-    if buffer.is_null() {
-        let first = unsafe { *pages };
-        return unsafe { a20_pagecache_fill_one_transaction(
-            context, first, Some(lock), Some(unlock), Some(ready),
-            Some(generation), Some(publish), Some(read_one)) };
-    }
+    let mut staging: *mut u8 = core::ptr::null_mut();
+    let mut staging_unavailable = false;
     for i in 0..count { lock(context, unsafe { *pages.add(i) }); }
     let mut result = 0;
     loop {
@@ -390,24 +416,48 @@ pub unsafe extern "C" fn a20_pagecache_fill_many_transaction(
             let start = cursor;
             while cursor < count && ready(context, unsafe { *pages.add(cursor) }) == 0 { cursor += 1; }
             let run = cursor - start;
-            let mut generations = [0u64; 32];
-            for j in 0..run { generations[j] = generation(context, unsafe { *pages.add(start + j) }); }
-            let first_page = unsafe { *pages.add(start) };
+            let run_pages = unsafe { pages.add(start) };
+            let mut generations = [0u64; MAX_READAHEAD_PAGES];
+            snapshot_run(run_pages, generations.as_mut_ptr(), run);
+            let first_page = unsafe { *run_pages };
             let bytes = run * PAGE_SIZE;
-            let read = read_many(context, unsafe { (*first_page).index }, buffer, bytes);
+            let dst = unsafe { direct_fill_data(run_pages, run) };
+            let direct = !dst.is_null();
+            let buffer = if direct {
+                dst
+            } else {
+                if staging.is_null() {
+                    staging = take_buffer(context, max_pages * PAGE_SIZE);
+                }
+                if staging.is_null() {
+                    staging_unavailable = true;
+                    break;
+                }
+                staging
+            };
+            let read = read_many(context, unsafe { (*first_page).index }, buffer, bytes, i32::from(direct));
             if read < 0 { result = read; break; }
             let amount = core::cmp::min(read as usize, bytes);
             if amount < bytes { unsafe { core::ptr::write_bytes(buffer.add(amount), 0, bytes - amount); } }
-            for j in 0..run {
-                let page = unsafe { *pages.add(start + j) };
-                unsafe { core::ptr::copy_nonoverlapping(buffer.add(j * PAGE_SIZE), (*page).data as *mut u8, PAGE_SIZE); }
-                if publish(context, page, generations[j]) == 0 { retry = true; }
+            if !direct {
+                for j in 0..run {
+                    let page = unsafe { *run_pages.add(j) };
+                    unsafe { core::ptr::copy_nonoverlapping(buffer.add(j * PAGE_SIZE), (*page).data.cast(), PAGE_SIZE); }
+                }
+            }
+            if publish_run(run_pages, generations.as_ptr(), run) == 0 {
+                retry = true;
             }
         }
-        if result < 0 || !retry { break; }
+        if result < 0 || staging_unavailable || !retry { break; }
     }
     for i in (0..count).rev() { unlock(context, unsafe { *pages.add(i) }); }
-    return_buffer(context, buffer);
+    if !staging.is_null() {
+        return_buffer(context, staging);
+    }
+    if staging_unavailable {
+        return fill_one(context, first);
+    }
     result
 }
 
@@ -417,22 +467,21 @@ pub unsafe extern "C" fn a20_pagecache_fill_many_transaction(
 #[no_mangle]
 pub unsafe extern "C" fn a20_pagecache_readahead_transaction(
     context: *mut c_void, first: *mut PageCachePage, file_size: usize,
-    max_pages: usize, get: Option<FilePageGetFn>, fill: Option<PageWindowFillFn>,
+    max_pages: usize, get: Option<PageWindowGetFn>, fill: Option<PageWindowFillFn>,
     put: Option<FilePagePutFn>, perf: Option<PageWindowPerfFn>,
 ) -> c_int {
     let (Some(get), Some(fill), Some(put), Some(perf)) = (get, fill, put, perf)
         else { return -22; };
-    if context.is_null() || first.is_null() || max_pages == 0 || max_pages > 32 { return -22; }
-    let mut pages = [core::ptr::null_mut(); 32];
+    if context.is_null() || first.is_null() || max_pages == 0 || max_pages > MAX_READAHEAD_PAGES { return -22; }
+    let mut pages = [core::ptr::null_mut(); MAX_READAHEAD_PAGES];
     pages[0] = first;
     let first_index = unsafe { (*first).index };
     let file_pages = file_size.saturating_add(PAGE_SIZE - 1) / PAGE_SIZE;
-    let mut count = 1usize;
-    while count < max_pages && first_index.wrapping_add(count as u64) < file_pages as u64 {
-        let page = get(context, first_index.wrapping_add(count as u64), 1);
-        if page.is_null() { break; }
-        pages[count] = page;
-        count += 1;
+    let next_index = first_index.saturating_add(1);
+    let ahead = core::cmp::min(max_pages - 1, (file_pages as u64).saturating_sub(next_index) as usize);
+    let mut count = 1;
+    if ahead != 0 {
+        count += get(context, next_index, unsafe { pages.as_mut_ptr().add(1) }, ahead);
     }
     perf(context, count);
     let result = fill(context, pages.as_mut_ptr(), count);
@@ -595,12 +644,13 @@ fn scan(account: Option<ScanFn>, entries: usize) {
 
 #[inline]
 fn hash_index(vn: *mut VnodeHead, index: u64) -> usize {
-    let v: u64 = if !vn.is_null() && unsafe { !(*vn).mnt.is_null() } {
-        (unsafe { (*vn).mnt } as usize) as u64 ^ unsafe { (*vn).ino }
-    } else {
-        vn as usize as u64
-    };
-    (((v as u64) >> 4) ^ index ^ (index >> 32)) as usize & (PAGE_CACHE_HASH_BUCKETS - 1)
+    // The bucket compares vnode addresses, and every resident page holds a
+    // reference to its vnode. Mix that identity before combining it with the
+    // offset. Low inode bits and equal page offsets in adjacent files used to
+    // put their entire working sets on top of each other.
+    let file = (vn as usize as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    let key = (file ^ index).wrapping_mul(0x9e3779b97f4a7c15);
+    (key >> (64 - PAGE_CACHE_HASH_BUCKETS.trailing_zeros())) as usize
 }
 
 #[inline]
@@ -792,12 +842,24 @@ pub unsafe extern "C" fn a20_pagecache_find(
     index: u64,
     account: Option<ScanFn>,
 ) -> *mut PageCachePage {
-    if hash.is_null() {
+    unsafe { a20_pagecache_find_hashed(hash, hash_index(vn, index) as u32, vn, index, account) }
+}
+
+/// Look up a page while the caller holds the lock for this hash chain.
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_find_hashed(
+    hash: *mut *mut PageCachePage,
+    hash_idx: u32,
+    vn: *mut VnodeHead,
+    index: u64,
+    account: Option<ScanFn>,
+) -> *mut PageCachePage {
+    let idx = hash_idx as usize;
+    if hash.is_null() || idx >= PAGE_CACHE_HASH_BUCKETS {
         return core::ptr::null_mut();
     }
     // SAFETY: reads a bucket chain; entries belong to the C pool.
     unsafe {
-        let idx = hash_index(vn, index);
         let mut visited = 0usize;
         let mut p = *hash.add(idx);
         while !p.is_null() {
@@ -1721,6 +1783,96 @@ pub unsafe extern "C" fn a20_pagecache_write_plan(
     0
 }
 
+// The caller owns the mapping lock and this page's hash-bucket lock.
+unsafe fn publish_new_page(
+    context: *mut c_void, page: *mut PageCachePage, vn: *mut VnodeHead, index: u64,
+    hash: *mut *mut PageCachePage, valid_pages: *mut usize,
+    bucket_pinned: *mut usize, vnode_get: CacheVnodeRefFn,
+) {
+    unsafe {
+        (*page).vnode = vn.cast();
+        (*page).index = index;
+        (*page).valid = 1;
+        (*page).dirty = 0;
+        (*page).dirty_gen = 0;
+        (*page).invalidate_gen = (*page).invalidate_gen.wrapping_add(1);
+        (*page).uptodate = 0;
+        (*page).accessed = 0;
+        vnode_get(context, vn.cast());
+        a20_pagecache_hash_insert(hash, page);
+        a20_pagecache_mapping_insert(page);
+        *valid_pages = (*valid_pages).wrapping_add(1);
+        a20_pagecache_account_pin(page, bucket_pinned);
+    }
+}
+
+/// Pin an ascending run using resident pages and the free list. The caller
+/// falls back to the ordinary acquisition path when the free list runs out.
+/// Reserved pages stay unpublished while their prior contents are cleared.
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_get_free_run(
+    context: *mut c_void, vn: *mut VnodeHead, first: u64,
+    pages: *mut *mut PageCachePage, count: usize,
+    hash: *mut *mut PageCachePage, lru_head: *mut PageCachePage,
+    free_head: *mut *mut PageCachePage, valid_pages: *mut usize,
+    bucket_pinned: *mut usize, global_lock: CacheLockFn, global_unlock: CacheUnlockFn,
+    bucket_lock: CacheBucketLockFn, bucket_unlock: CacheBucketUnlockFn,
+    zero: CachePageZeroFn, vnode_get: CacheVnodeRefFn, account: Option<ScanFn>,
+) -> usize {
+    unsafe {
+        let mut reserved = 0u32;
+        let mut selected = 0;
+        {
+            let _global = CacheGlobalLockGuard::acquire(context, global_lock, global_unlock);
+            while selected < count.min(u32::BITS as usize) {
+                let index = first + selected as u64;
+                let hash_idx = hash_index(vn, index) as u32;
+                let bucket = bucket_of(hash_idx as usize);
+                let _bucket = CacheBucketLockGuard::acquire(context, bucket, bucket_lock, bucket_unlock);
+                let page = a20_pagecache_find_hashed(hash, hash_idx, vn, index, account);
+                if page.is_null() {
+                    let page = a20_pagecache_free_take(free_head, lru_head);
+                    if page.is_null() { break; }
+                    *pages.add(selected) = page;
+                    reserved |= 1 << selected;
+                } else {
+                    *pages.add(selected) = PagePinGuard::pin(page, bucket_pinned).transfer_to_caller();
+                }
+                selected += 1;
+            }
+        }
+        if reserved == 0 {
+            return selected;
+        }
+
+        let mut pending = reserved;
+        while pending != 0 {
+            let slot = pending.trailing_zeros() as usize;
+            zero(context, *pages.add(slot));
+            pending &= pending - 1;
+        }
+
+        let _global = CacheGlobalLockGuard::acquire(context, global_lock, global_unlock);
+        while reserved != 0 {
+            let slot = reserved.trailing_zeros() as usize;
+            reserved &= reserved - 1;
+            let index = first + slot as u64;
+            let hash_idx = hash_index(vn, index) as u32;
+            let bucket = bucket_of(hash_idx as usize);
+            let _bucket = CacheBucketLockGuard::acquire(context, bucket, bucket_lock, bucket_unlock);
+            let page = *pages.add(slot);
+            let racer = a20_pagecache_find_hashed(hash, hash_idx, vn, index, account);
+            if racer.is_null() {
+                publish_new_page(context, page, vn, index, hash, valid_pages, bucket_pinned, vnode_get);
+            } else {
+                *pages.add(slot) = PagePinGuard::pin(racer, bucket_pinned).transfer_to_caller();
+                a20_pagecache_free_insert(free_head, page);
+            }
+        }
+        selected
+    }
+}
+
 /// Own the page-cache hit/miss and descriptor-publication transaction. Frame
 /// growth/zeroing, vnode references, and the pressure writeback operation are
 /// narrow mechanisms; Rust owns lookup, pinning, bounded eviction retries,
@@ -1839,21 +1991,9 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
                 }
             }
 
-            (*page).vnode = vn as *mut c_void;
-            (*page).index = index;
-            (*page).valid = 1;
-            (*page).dirty = 0;
-            (*page).dirty_gen = 0;
-            (*page).invalidate_gen = (*page).invalidate_gen.wrapping_add(1);
-            (*page).uptodate = 0;
-            (*page).accessed = 0;
-            vget(context, vn as *mut c_void);
             {
                 let _bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
-                a20_pagecache_hash_insert(hash, page);
-                a20_pagecache_mapping_insert(page);
-                *valid_pages = (*valid_pages).wrapping_add(1);
-                a20_pagecache_account_pin(page, bucket_pinned);
+                publish_new_page(context, page, vn, index, hash, valid_pages, bucket_pinned, vget);
             }
             global_guard.release();
             return page;
@@ -1867,25 +2007,38 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
 #[no_mangle]
 pub unsafe extern "C" fn a20_pagecache_read_transaction(
     context: *mut c_void, file_size: usize, start: usize, buffer: *mut u8,
-    count: usize, get: Option<FilePageGetFn>, ready: Option<FilePageFn>,
+    count: usize, try_read: Option<FilePageReadCachedFn>,
+    get: Option<FilePageGetFn>, ready: Option<FilePageFn>,
     fill: Option<FilePageFn>, readahead: Option<FileReadAheadFn>,
     resumes: Option<FileReadHintFn>, record_end: Option<FileReadRecordFn>,
     put: Option<FilePagePutFn>, seek: Option<FileSeekFn>,
 ) -> isize {
-    let (get,ready,fill,readahead,resumes,record,put,seek)=match
-        (get,ready,fill,readahead,resumes,record_end,put,seek) {
-        (Some(a),Some(b),Some(c),Some(d),Some(e),Some(f),Some(g),Some(h)) => (a,b,c,d,e,f,g,h),
+    let (get,ready,fill,readahead,resumes,record,put)=match
+        (get,ready,fill,readahead,resumes,record_end,put) {
+        (Some(a),Some(b),Some(c),Some(d),Some(e),Some(f),Some(g)) => (a,b,c,d,e,f,g),
         _ => return -22,
     };
-    if context.is_null() || (count>0 && buffer.is_null()) { return -22; }
+    if context.is_null() { return -22; }
     if count==0 || start>=file_size { return 0; }
     let count=core::cmp::min(count,file_size-start);
     let mut done=0usize;
     while done<count {
+        if let Some(read_cached) = try_read {
+            let dst = if buffer.is_null() { buffer } else { buffer.add(done) };
+            let cached = read_cached(context, start + done, dst, count - done);
+            if cached != 0 {
+                done += cached;
+                record(context, ((start + done - 1) / PAGE_SIZE) as u64);
+                if done == count { break; }
+            }
+        }
+        // The cached prefix ended at a miss. Pin the first missing page
+        // and recheck it under the ordinary page-fill protocol.
         let pos=start+done;
         let index=(pos/ PAGE_SIZE) as u64;
         let page_off=pos%PAGE_SIZE;
         let chunk=core::cmp::min(PAGE_SIZE-page_off,count-done);
+        let dst = if buffer.is_null() { buffer } else { buffer.add(done) };
         let page=get(context,index,1);
         if page.is_null() { break; }
         if ready(context,page)==0 {
@@ -1894,11 +2047,17 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
             if r<0 { put(context,page); return if done==0 {r as isize} else {done as isize}; }
         }
         record(context,index);
-        core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(page_off),buffer.add(done),chunk);
+        if !dst.is_null() {
+            core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(page_off), dst, chunk);
+        }
         put(context,page);
         done+=chunk;
     }
-    if done>0 { seek(context,(start+done) as u64); }
+    if done > 0 {
+        if let Some(seek) = seek {
+            seek(context, (start + done) as u64);
+        }
+    }
     done as isize
 }
 
@@ -2108,7 +2267,14 @@ mod tests {
         }
     }
 
-    struct FillCtx { locks: usize, unlocks: usize, reads: usize, buffer: Vec<u8> }
+    struct FillCtx {
+        locks: usize,
+        unlocks: usize,
+        reads: usize,
+        direct_reads: usize,
+        buffer: Vec<u8>,
+        invalidate_once: *mut PageCachePage,
+    }
     extern "C" fn fill_lock(ctx: *mut c_void, _: *mut PageCachePage) {
         unsafe { (*(ctx as *mut FillCtx)).locks += 1; }
     }
@@ -2128,15 +2294,39 @@ mod tests {
             1
         }
     }
+    extern "C" fn fill_snapshot_run(pages: *mut *mut PageCachePage, steps: *mut u64, count: usize) {
+        for i in 0..count {
+            unsafe { *steps.add(i) = (**pages.add(i)).invalidate_gen; }
+        }
+    }
+    extern "C" fn fill_publish_run(pages: *mut *mut PageCachePage, steps: *const u64, count: usize) -> c_int {
+        let mut unchanged = 1;
+        for i in 0..count {
+            unchanged &= unsafe { fill_publish(core::ptr::null_mut(), *pages.add(i), *steps.add(i)) };
+        }
+        unchanged
+    }
     extern "C" fn fill_read_one(_: *mut c_void, _: *mut PageCachePage, data: *mut u8) -> c_int {
         unsafe { core::ptr::write_bytes(data, 0x5a, 9); }
         9
     }
-    extern "C" fn fill_read_many(ctx: *mut c_void, _: u64, data: *mut u8, len: usize) -> c_int {
+    extern "C" fn fill_single(ctx: *mut c_void, page: *mut PageCachePage) -> c_int {
+        unsafe {
+            a20_pagecache_fill_one_transaction(ctx, page, Some(fill_lock), Some(fill_unlock),
+                Some(fill_ready), Some(fill_generation), Some(fill_publish), Some(fill_read_one))
+        }
+    }
+    extern "C" fn fill_read_many(ctx: *mut c_void, _: u64, data: *mut u8, len: usize,
+                                  direct: c_int) -> c_int {
         unsafe {
             let state = &mut *(ctx as *mut FillCtx);
             state.reads += 1;
-            core::ptr::write_bytes(data, 0x33, len);
+            state.direct_reads += usize::from(direct != 0);
+            core::ptr::write_bytes(data, 0x32 + state.reads as u8, len);
+            if !state.invalidate_once.is_null() {
+                (*state.invalidate_once).invalidate_gen += 1;
+                state.invalidate_once = core::ptr::null_mut();
+            }
         }
         (len - 2) as c_int
     }
@@ -2146,12 +2336,15 @@ mod tests {
     extern "C" fn fill_return(_: *mut c_void, _: *mut u8) {}
 
     struct WindowCtx { pages: [PageCachePage; 2], gets: usize, puts: usize, filled: usize, perf: usize }
-    extern "C" fn window_get(ctx: *mut c_void, index: u64, _: c_int) -> *mut PageCachePage {
+    extern "C" fn window_get(ctx: *mut c_void, index: u64,
+                               pages: *mut *mut PageCachePage, count: usize) -> usize {
         unsafe {
             let state = &mut *(ctx as *mut WindowCtx);
             state.gets += 1;
-            if index == state.pages[0].index + 1 { &mut state.pages[1] }
-            else { core::ptr::null_mut() }
+            if count != 0 && index == state.pages[0].index + 1 {
+                *pages = &mut state.pages[1];
+                1
+            } else { 0 }
         }
     }
     extern "C" fn window_fill(ctx: *mut c_void, _: *mut *mut PageCachePage, count: usize) -> c_int {
@@ -2174,7 +2367,8 @@ mod tests {
             let mut one = mk();
             one.vnode = vnode;
             one.data = one_data.as_mut_ptr() as *mut c_void;
-            let mut ctx = FillCtx { locks: 0, unlocks: 0, reads: 0, buffer: Vec::new() };
+            let mut ctx = FillCtx { locks: 0, unlocks: 0, reads: 0, direct_reads: 0, buffer: Vec::new(),
+                invalidate_once: core::ptr::null_mut() };
             let one_result = a20_pagecache_fill_one_transaction(
                 &mut ctx as *mut _ as *mut c_void, &mut one,
                 Some(fill_lock), Some(fill_unlock), Some(fill_ready),
@@ -2202,8 +2396,8 @@ mod tests {
             let many_result = a20_pagecache_fill_many_transaction(
                 &mut ctx as *mut _ as *mut c_void, pages.as_mut_ptr(), pages.len(), 32,
                 Some(fill_lock), Some(fill_unlock), Some(fill_ready),
-                Some(fill_generation), Some(fill_publish), Some(fill_read_one),
-                Some(fill_read_many), Some(fill_take), Some(fill_return));
+                Some(fill_single), Some(fill_read_many), Some(fill_take), Some(fill_return),
+                Some(fill_snapshot_run), Some(fill_publish_run));
             assert_eq!(many_result, 0);
             assert_eq!(ctx.reads, 1);
             assert_eq!((ctx.locks, ctx.unlocks), (2, 2));
@@ -2211,6 +2405,72 @@ mod tests {
             assert!(data1[..PAGE_SIZE - 2].iter().all(|v| *v == 0x33));
             assert!(data1[PAGE_SIZE - 2..].iter().all(|v| *v == 0));
             assert!(pages_storage.iter().all(|p| p.uptodate == 1));
+
+            // Invalidate the tail while the device read is in flight. The
+            // leading page may publish, and only the tail must be reread.
+            for page in &mut pages_storage { page.uptodate = 0; }
+            ctx.reads = 0;
+            ctx.invalidate_once = pages[1];
+            let retry_result = a20_pagecache_fill_many_transaction(
+                (&mut ctx as *mut FillCtx).cast(), pages.as_mut_ptr(), pages.len(), 32,
+                Some(fill_lock), Some(fill_unlock), Some(fill_ready),
+                Some(fill_single), Some(fill_read_many), Some(fill_take), Some(fill_return),
+                Some(fill_snapshot_run), Some(fill_publish_run));
+            assert_eq!(retry_result, 0);
+            assert_eq!(ctx.reads, 2);
+            assert_eq!((ctx.locks, ctx.unlocks), (4, 4));
+            assert!(data0.iter().all(|v| *v == 0x33));
+            assert!(data1[..PAGE_SIZE - 2].iter().all(|v| *v == 0x34));
+            assert!(data1[PAGE_SIZE - 2..].iter().all(|v| *v == 0));
+            assert!(pages_storage.iter().all(|p| p.uptodate == 1));
+        }
+    }
+
+    #[test]
+    fn contiguous_exclusive_frames_can_be_filled_without_a_staging_buffer() {
+        #[repr(align(4096))]
+        struct AlignedRun([u8; 2 * PAGE_SIZE]);
+        extern "C" fn unavailable(_: *mut c_void, _: usize) -> *mut u8 {
+            core::ptr::null_mut()
+        }
+        let mut data = AlignedRun([0xa5; 2 * PAGE_SIZE]);
+        let mut storage = [mk(), mk()];
+        let mut ctx = FillCtx { locks: 0, unlocks: 0, reads: 0, direct_reads: 0,
+            buffer: vec![0; 2 * PAGE_SIZE], invalidate_once: core::ptr::null_mut() };
+        unsafe {
+            let mut pages = [core::ptr::null_mut(); 2];
+            for (i, page) in storage.iter_mut().enumerate() {
+                page.ref_count = 1;
+                page.index = i as u64;
+                page.pfn = (4 + i) as u32;
+                page.data = data.0.as_mut_ptr().add(i * PAGE_SIZE).cast();
+                pages[i] = page;
+            }
+            let fill = |ctx: &mut FillCtx, take, pages: &mut [*mut PageCachePage; 2]| {
+                a20_pagecache_fill_many_transaction(
+                    (ctx as *mut FillCtx).cast(), pages.as_mut_ptr(), pages.len(), 32,
+                    Some(fill_lock), Some(fill_unlock), Some(fill_ready), Some(fill_single),
+                    Some(fill_read_many), take, Some(fill_return),
+                    Some(fill_snapshot_run), Some(fill_publish_run))
+            };
+            assert_eq!(fill(&mut ctx, Some(unavailable), &mut pages), 0);
+            assert!(data.0[..2 * PAGE_SIZE - 2].iter().all(|v| *v == 0x33));
+            assert_eq!(&data.0[2 * PAGE_SIZE - 2..], &[0, 0]);
+            for page in pages { (*page).uptodate = 0; }
+            (*pages[1]).ref_count = 2;
+            assert_eq!(fill(&mut ctx, Some(fill_take), &mut pages), 0);
+            assert!(data.0[..2 * PAGE_SIZE - 2].iter().all(|v| *v == 0x34));
+            assert_eq!((ctx.reads, ctx.direct_reads), (2, 1));
+
+            for page in pages { (*page).uptodate = 0; }
+            (*pages[1]).ref_count = 1;
+            ctx.invalidate_once = pages[1];
+            assert_eq!(fill(&mut ctx, Some(unavailable), &mut pages), 0);
+            assert!(data.0[..PAGE_SIZE].iter().all(|v| *v == 0x35));
+            assert!(data.0[PAGE_SIZE..2 * PAGE_SIZE - 2].iter().all(|v| *v == 0x36));
+            assert_eq!(&data.0[2 * PAGE_SIZE - 2..], &[0, 0]);
+            assert_eq!((ctx.reads, ctx.direct_reads), (4, 3));
+            assert!(storage.iter().all(|page| page.uptodate == 1));
         }
     }
 
@@ -2229,6 +2489,7 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
     struct FileHarness {
         page: *mut PageCachePage,
         puts: usize,
@@ -2242,6 +2503,21 @@ mod tests {
     }
     extern "C" fn file_get(ctx:*mut c_void,_:u64,_:c_int)->*mut PageCachePage {
         unsafe { (*(ctx as *mut FileHarness)).page }
+    }
+    extern "C" fn file_read_cached(ctx: *mut c_void, position: usize,
+                                    dst: *mut u8, count: usize) -> usize {
+        unsafe {
+            let page = (*(ctx as *mut FileHarness)).page;
+            if (*page).uptodate == 0 {
+                return 0;
+            }
+            let offset = position % PAGE_SIZE;
+            let count = count.min(PAGE_SIZE - offset);
+            if !dst.is_null() {
+                core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(offset), dst, count);
+            }
+            count
+        }
     }
     extern "C" fn file_ready(_: *mut c_void,p:*mut PageCachePage)->c_int {
         unsafe { (*p).uptodate }
@@ -2280,9 +2556,49 @@ mod tests {
             let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
             let mut out=[0u8;6];
             let n=a20_pagecache_read_transaction(&mut h as *mut _ as *mut c_void,100,2,out.as_mut_ptr(),out.len(),
-                Some(file_get),Some(file_ready),Some(file_fill),Some(file_readahead),Some(file_resumes),Some(file_record),Some(file_put),Some(file_seek));
+                None,Some(file_get),Some(file_ready),Some(file_fill),Some(file_readahead),Some(file_resumes),Some(file_record),Some(file_put),Some(file_seek));
             assert_eq!(n,6); assert_eq!(out,[0xac;6]);
             assert_eq!((h.puts,h.records,h.seek),(1,1,8));
+
+            out.fill(0);
+            h.seek = 0;
+            let n = a20_pagecache_read_transaction(
+                (&mut h as *mut FileHarness).cast(), 100, 2, out.as_mut_ptr(), out.len(),
+                Some(file_read_cached), Some(file_get), Some(file_ready), Some(file_fill),
+                Some(file_readahead), Some(file_resumes), Some(file_record), Some(file_put),
+                Some(file_seek));
+            assert_eq!(n, 6);
+            assert_eq!(out, [0xac; 6]);
+            assert_eq!((h.puts, h.records, h.seek), (1, 2, 8));
+
+            out.fill(0);
+            let n = a20_pagecache_read_transaction(
+                (&mut h as *mut FileHarness).cast(), 100, 6, out.as_mut_ptr(), out.len(),
+                Some(file_read_cached), Some(file_get), Some(file_ready), Some(file_fill),
+                Some(file_readahead), Some(file_resumes), Some(file_record), Some(file_put),
+                None);
+            assert_eq!(n, 6);
+            assert_eq!(out, [0xac; 6]);
+            assert_eq!((h.puts, h.records, h.seek), (1, 3, 8));
+        }
+    }
+
+    #[test]
+    fn discard_read_checks_pages_and_advances_to_eof() {
+        let mut page = mk();
+        page.valid = 1;
+        let mut h = FileHarness { page: &mut page, ..Default::default() };
+        for reads in 1..=2 {
+            let read = unsafe {
+                a20_pagecache_read_transaction(
+                    (&mut h as *mut FileHarness).cast(), 100, 91, core::ptr::null_mut(), 32,
+                    Some(file_read_cached), Some(file_get), Some(file_ready), Some(file_fill),
+                    Some(file_readahead), Some(file_resumes), Some(file_record), Some(file_put),
+                    Some(file_seek),
+                )
+            };
+            assert_eq!(read, 9);
+            assert_eq!((h.fills, h.puts, h.records, h.seek), (1, 1, reads, 100));
         }
     }
 
@@ -2496,6 +2812,27 @@ mod tests {
         }
         let knull = unsafe { a20_pagecache_hash_key(core::ptr::null_mut(), 3) } as usize;
         assert!(knull < PAGE_CACHE_HASH_BUCKETS);
+    }
+
+    #[test]
+    fn sequential_pages_of_adjacent_inodes_spread_across_buckets() {
+        const FILES: usize = 16;
+        const PAGES: usize = 1024;
+        let mut nodes: Vec<_> = (0..FILES).map(|_| mk_vn()).collect();
+        let mut buckets = vec![false; PAGE_CACHE_HASH_BUCKETS];
+        let mut occupied = 0;
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node.ino = (1024 + i) as u64;
+            node.mnt = 0x10000 as _;
+            for index in 0..PAGES {
+                let bucket = hash_index(node, index as u64);
+                if !buckets[bucket] {
+                    buckets[bucket] = true;
+                    occupied += 1;
+                }
+            }
+        }
+        assert!(occupied > FILES * PAGES * 9 / 10, "{occupied} buckets");
     }
 
     #[test]
@@ -2733,6 +3070,97 @@ mod tests {
             a20_pagecache_evict_scan(h.head, h.tail, 128,
                 Some(reclaimable_yes), Some(lock_stub), Some(unlock_stub),
                 h.hash, h.dirty, h.dirty_count, h.valid, Some(scan_stub), deferred)
+        }
+    }
+
+    struct FreeRunHarness {
+        hash: *mut *mut PageCachePage,
+        head: *mut PageCachePage,
+        racer: *mut PageCachePage,
+        valid: *mut usize,
+        locked: bool,
+        zeroes: usize,
+        refs: usize,
+    }
+    extern "C" fn free_run_lock(ctx: *mut c_void) -> u64 {
+        let h = unsafe { &mut *ctx.cast::<FreeRunHarness>() };
+        assert!(!h.locked);
+        h.locked = true;
+        0
+    }
+    extern "C" fn free_run_unlock(ctx: *mut c_void, _: u64) {
+        let h = unsafe { &mut *ctx.cast::<FreeRunHarness>() };
+        assert!(h.locked);
+        h.locked = false;
+    }
+    extern "C" fn free_run_zero(ctx: *mut c_void, page: *mut PageCachePage) {
+        unsafe {
+            let h = &mut *ctx.cast::<FreeRunHarness>();
+            assert!(!h.locked);
+            assert_eq!((*page).valid, 0);
+            h.zeroes += 1;
+            if h.zeroes == 1 {
+                a20_pagecache_hash_insert(h.hash, h.racer);
+                a20_pagecache_mapping_insert(h.racer);
+                a20_pagecache_lru_insert_front(h.head, h.racer);
+                *h.valid += 1;
+            }
+        }
+    }
+    extern "C" fn free_run_vget(ctx: *mut c_void, _: *mut c_void) {
+        unsafe { (*ctx.cast::<FreeRunHarness>()).refs += 1; }
+    }
+
+    #[test]
+    fn free_run_preserves_resident_pages_and_resolves_races_after_clearing() {
+        unsafe {
+            let mut vn = mk_vn();
+            let mut head = mk();
+            let mut tail = mk();
+            head.next = &mut tail;
+            tail.prev = &mut head;
+            let mut hash = vec![core::ptr::null_mut(); PAGE_CACHE_HASH_BUCKETS];
+            let mut pins = vec![0; PAGE_CACHE_BUCKET_LOCKS * PIN_COUNTER_STRIDE / core::mem::size_of::<usize>()];
+            let mut resident = mk();
+            let mut racer = mk();
+            for (page, index) in [(&mut resident, 10), (&mut racer, 12)] {
+                page.vnode = (&mut vn as *mut VnodeHead).cast();
+                page.index = index;
+                page.valid = 1;
+                page.uptodate = 1;
+            }
+            a20_pagecache_hash_insert(hash.as_mut_ptr(), &mut resident);
+            a20_pagecache_mapping_insert(&mut resident);
+            a20_pagecache_lru_insert_front(&mut head, &mut resident);
+            assert_eq!(tail.prev, &mut resident as *mut _);
+            let mut pool = [mk(), mk()];
+            let mut free = core::ptr::null_mut();
+            for page in &mut pool {
+                a20_pagecache_lru_insert_front(&mut head, page);
+                a20_pagecache_free_insert(&mut free, page);
+            }
+            let mut valid = 1;
+            let mut h = FreeRunHarness { hash: hash.as_mut_ptr(), head: &mut head, racer: &mut racer,
+                valid: &mut valid, locked: false, zeroes: 0, refs: 0 };
+            let mut pages = [core::ptr::null_mut(); 4];
+            let count = a20_pagecache_get_free_run(
+                (&mut h as *mut FreeRunHarness).cast(), &mut vn, 10, pages.as_mut_ptr(), pages.len(),
+                hash.as_mut_ptr(), &mut head, &mut free, &mut valid, pins.as_mut_ptr(),
+                free_run_lock, free_run_unlock, get_bucket_lock, get_bucket_unlock,
+                free_run_zero, free_run_vget, None,
+            );
+            assert_eq!(count, 3);
+            assert_eq!(pages[0], &mut resident as *mut _);
+            assert_eq!(pages[1], &mut pool[1] as *mut _);
+            assert_eq!(pages[2], &mut racer as *mut _);
+            assert!(pages[3].is_null());
+            assert_eq!(free, &mut pool[0] as *mut _);
+            assert_eq!((h.zeroes, h.refs, valid), (2, 1, 3));
+            assert_eq!(a20_pagecache_pinned_total(pins.as_ptr()), 3);
+            for page in &pages[..count] {
+                assert_eq!(a20_pagecache_put(*page, pins.as_mut_ptr()), 1);
+            }
+            assert_eq!(a20_pagecache_pinned_total(pins.as_ptr()), 0);
         }
     }
 

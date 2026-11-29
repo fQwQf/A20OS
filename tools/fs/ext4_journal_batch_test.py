@@ -21,7 +21,12 @@ CASES = ("auto", "auto-large", "tuned", "post-recover-flag", "post-journal",
 @contextlib.contextmanager
 def guest(kernel, disk, log):
     args = ["-M", "virt,gic-version=2", "-cpu", "cortex-a57", "-m", "1G",
-            "-nographic", "-monitor", "none", "-global", "virtio-mmio.force-legacy=false",
+            "-nographic", "-monitor", "none",
+            # The commit-size trace is a debug-level klog record. Enable it
+            # explicitly so the gate observes batching without making every
+            # production fsync pay for serial formatting.
+            "-append", "a20.log.level=debug",
+            "-global", "virtio-mmio.force-legacy=false",
             "-kernel", str(kernel), "-drive", f"if=none,file={disk},format=raw,id=d",
             "-device", "virtio-blk-device,bus=virtio-mmio-bus.0,drive=d"]
     vm = pexpect.spawn("qemu-system-aarch64", args, encoding="utf-8",

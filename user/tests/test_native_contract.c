@@ -341,6 +341,16 @@ static int eventq_semantics(void)
     if (a20_event_wait(q, t50, &ev) != -A20_ERR_TIMED_OUT)
         return fail("evqc-timeout");
 
+    uint64_t readable = A20_EVENT_MASK(A20_EVENT_READABLE);
+    if (a20_event_watch(q, rx, readable, 0) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != -A20_ERR_WOULD_BLOCK ||
+        a20_event_watch_level(q, rx, readable, 0x1234) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != 1 || ev.user_data != 0x1234 ||
+        a20_event_watch(q, rx, readable, 0) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != -A20_ERR_WOULD_BLOCK ||
+        a20_event_cancel(q, rx) != A20_OK)
+        return fail("evqc-replace-level");
+
     nb = sizeof(buf);
     a20_channel_recv(rx, buf, &nb, NULL, &nh);
 
@@ -369,9 +379,18 @@ static int eventq_semantics(void)
         !(ev.events & A20_EVENT_MASK(A20_EVENT_READABLE)) ||
         ev.user_data != 0xDDDD)
         return fail("evqc-file-ready");
-    if (a20_status_is_err(a20_event_cancel(q, file)))
+    if (a20_event_watch(q, file, A20_EVENT_MASK(A20_EVENT_EXITED), 0) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != -A20_ERR_WOULD_BLOCK ||
+        a20_event_watch(q, file, readable, 0x2345) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != 1 || ev.user_data != 0x2345)
+        return fail("evqc-replace-file");
+    if (a20_event_cancel(q, file) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != -A20_ERR_WOULD_BLOCK ||
+        a20_event_watch(q, file, readable, 0) != A20_OK)
         return fail("evqc-file-cancel");
-    a20_hdl_close(file);
+    if (a20_hdl_close(file) != A20_OK ||
+        a20_event_wait(q, t0, &ev) != -A20_ERR_WOULD_BLOCK)
+        return fail("evqc-file-destroy");
 
     a20_hdl_close(q);
     a20_hdl_close(rx);

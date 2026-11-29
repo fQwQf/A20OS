@@ -5,6 +5,7 @@
 #include "net/socket/socket_internal.h"
 #include "net/socket_options_state.h"
 #include "core/errno.h"
+#include "core/poll.h"
 #include "core/stdio.h"
 #include "core/string.h"
 #include "core/sync.h"
@@ -36,6 +37,8 @@ typedef struct bsd_socket {
     int closing;
     int connecting;
     int connect_result;
+    int tx_blocked;
+    int loopback;
     char bound_device[16];
     unsigned bound_if; /* private BSD index, owned by the executor */
     completion_t connect_done;
@@ -50,6 +53,7 @@ static void receive_errors(int index);
 static void options_apply(net_socket_t *s, unsigned mask);
 static void connect_clear(bsd_socket_t *state);
 static int ifreq_name_index(const char *name);
+static void loopback_send_progress(void *argument);
 
 static spinlock_t sockets_lock = SPINLOCK_INIT;
 static bsd_socket_t *sockets;
@@ -64,6 +68,7 @@ static int readiness_broken;
  * progress sweep has no work at all, so an idle backend costs one kevent(). */
 static int connecting_count;
 
+#define BSD_INLINE_READY_BATCH 16
 #define BSD_READY_BATCH 64
 #define BSD_READY_ROUNDS 4
 
@@ -79,13 +84,27 @@ static void readiness_add(bsd_socket_t *state, int fd)
         __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
 }
 
+static void arm_write_readiness(bsd_socket_t *state, int fd)
+{
+    if (__atomic_exchange_n(&state->tx_blocked, 1, __ATOMIC_ACQ_REL))
+        return;
+    if (!__atomic_load_n(&readiness_broken, __ATOMIC_ACQUIRE) &&
+        a20_bsd_port_readiness_arm_write(fd, state) < 0)
+        __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
+}
+
+static void publish_write_space(bsd_socket_t *state)
+{
+    if (__atomic_exchange_n(&state->tx_blocked, 0, __ATOMIC_ACQ_REL))
+        wait_queue_wake_all(&state->socket->write_waitq, 0, PROC_WAKE_EVENT);
+}
+
 static int create_job(void *argument)
 {
     net_socket_t *s = argument;
     int fd = a20_bsd_port_socket_create(s->domain, s->type, s->protocol);
     if (fd < 0) return fd;
-    /* Every BSD call must run on the owning executor task: emulated TLS is
-     * bound to that task, and these setsockopts touch it just like socket(). */
+    /* The domain owns emulated TLS for both socket() and these setsockopts. */
     if (s->type == SOCK_DGRAM || s->type == SOCK_RAW)
         (void)a20_bsd_port_socket_enable_pktinfo(fd, s->domain);
     readiness_add(bsd(s), fd);
@@ -320,6 +339,21 @@ static int connect_wait(bsd_socket_t *state)
     }
 }
 
+static bool loopback_peer(const void *address, size_t length)
+{
+    const uint8_t *bytes = address;
+    if (!address || length < sizeof(net_sockaddr_in_t))
+        return false;
+    uint16_t family;
+    memcpy(&family, bytes, sizeof(family));
+    if (family == AF_INET)
+        return bytes[offsetof(net_sockaddr_in_t, sin_addr)] == 127;
+    static const uint8_t loopback_v6[16] = { [15] = 1 };
+    return family == AF_INET6 && length >= sizeof(net_sockaddr_in6_t) &&
+        memcmp(bytes + offsetof(net_sockaddr_in6_t, sin6_addr),
+               loopback_v6, sizeof(loopback_v6)) == 0;
+}
+
 static int connect_transport(net_socket_t *s, const void *address, size_t length,
                              const void *peer, size_t peer_length)
 {
@@ -336,6 +370,9 @@ static int connect_transport(net_socket_t *s, const void *address, size_t length
     net_sock_unlock(s, sf);
     address_job_t job = {state->fd, address, length};
     int result = a20_bsd_executor_call(connect_job, &job);
+    if (result == 0 || result == -EINPROGRESS)
+        __atomic_store_n(&state->loopback, loopback_peer(address, length),
+                         __ATOMIC_RELAXED);
     if (result != -EINPROGRESS) {
         connect_clear(state);
         sf = net_sock_lock(s);
@@ -353,6 +390,7 @@ typedef struct io_job {
     size_t length;
     const void *address;
     size_t address_length;
+    bsd_socket_t *state;
 } io_job_t;
 
 static int send_job(void *argument)
@@ -362,9 +400,13 @@ static int send_job(void *argument)
     const void *address = job->address;
     size_t length = job->address_length;
     int result = scope_to_bsd(&address, &length, &scoped);
-    return result < 0 ? result :
-        a20_bsd_port_socket_send(job->fd, job->buffer, job->length,
-                                 job->flags, address, length);
+    if (result < 0) return result;
+    result = a20_bsd_port_socket_send(job->fd, job->buffer, job->length,
+                                      job->flags, address, length);
+    if (job->state && job->state->kind == BSD_KIND_TCP &&
+        (result == -EAGAIN || (result >= 0 && (size_t)result < job->length)))
+        arm_write_readiness(job->state, job->fd);
+    return result;
 }
 
 static int getsockname_job(void *argument)
@@ -391,21 +433,62 @@ static void publish_local(net_socket_t *s, int fd)
     net_sock_unlock(s, flags);
 }
 
+static int wait_for_write_space(net_socket_t *s, uint64_t generation,
+                                 uint64_t deadline)
+{
+    wait_queue_t *queue = &s->write_waitq;
+    proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE, deadline);
+    if (!token.task)
+        return -EAGAIN;
+
+    wait_queue_entry_t entry = {0};
+    bool linked = wait_queue_link(queue, &entry, token, 0);
+    proc_wake_reason_t reason = PROC_WAKE_CANCEL;
+    /* A write-ready event can arrive while the backend returns EAGAIN.
+     * The generation sampled before the send closes that registration race. */
+    if (linked && generation == wait_queue_generation(queue))
+        reason = proc_park_commit(token);
+    else
+        (void)proc_park_cancel(token);
+    wait_queue_unlink(queue, &entry);
+    proc_park_finish(token);
+    if (proc_wake_reason_is_task_interrupt(reason))
+        return -ERESTARTSYS;
+    return !linked || reason == PROC_WAKE_TIMEOUT ? -EAGAIN : 0;
+}
+
 static int sendto_transport(net_socket_t *s, const void *buffer, size_t length,
                             int flags, const void *address, size_t address_length)
 {
     bsd_socket_t *state = bsd(s);
     if (!state || state->fd < 0) return -EPIPE;
-    io_job_t job = {state->fd, flags, buffer, length, address, address_length};
+    io_job_t job = {state->fd, flags, buffer, length, address, address_length, state};
     uint64_t start = timer_get_ticks();
+    bool tcp = state->kind == BSD_KIND_TCP;
+    bool blocking_tcp = tcp && !s->nonblock && !(flags & MSG_DONTWAIT);
+    a20_bsd_executor_progress_t inline_progress =
+        tcp && __atomic_load_n(&state->loopback, __ATOMIC_RELAXED) ?
+        loopback_send_progress : NULL;
     for (;;) {
-        int result = a20_bsd_executor_call(send_job, &job);
+        uint64_t generation = blocking_tcp ? wait_queue_generation(&s->write_waitq) : 0;
+        int result = tcp ?
+            a20_bsd_executor_call_send(send_job, &job, inline_progress) :
+            a20_bsd_executor_call(send_job, &job);
         if (result != -EAGAIN || s->nonblock || (flags & MSG_DONTWAIT)) {
             if (result >= 0 && !s->bound) publish_local(s, state->fd);
             return result;
         }
         if (net_task_has_unblocked_signal(proc_current())) return -ERESTARTSYS;
-        if (net_socket_wait_expired(s, start, 1)) return -EAGAIN;
+        uint64_t timeout = net_socket_timeout_snapshot(s, 1);
+        uint64_t deadline = timeout ? start + timeout : 0;
+        if (deadline && (int64_t)(timer_get_ticks() - deadline) >= 0)
+            return -EAGAIN;
+        if (blocking_tcp) {
+            result = wait_for_write_space(s, generation, deadline);
+            if (result < 0)
+                return result;
+            continue;
+        }
         a20_bsd_executor_notify();
         proc_sleep_until(timer_get_ticks() + MS_TO_TICKS(1));
     }
@@ -469,6 +552,8 @@ static void accept_pending(bsd_socket_t *state)
         child->nonblock = 0;
         child->snd_buf = listener->snd_buf;
         child->rcv_buf = listener->rcv_buf;
+        child->snd_autotune = listener->snd_autotune;
+        child->rcv_autotune = listener->rcv_autotune;
         child->tcp_nodelay = listener->tcp_nodelay;
         child->tcp_congestion = listener->tcp_congestion;
         child->keepalive = listener->keepalive;
@@ -487,11 +572,16 @@ static void accept_pending(bsd_socket_t *state)
             return;
         }
         child_state->fd = fd;
+        __atomic_store_n(&child_state->loopback, loopback_peer(peer, peer_len),
+                         __ATOMIC_RELAXED);
         readiness_add(child_state, fd);
         list_add(child_state);
-        options_apply(child, (1u << 0) | (1u << 1) | (1u << 2) |
-                             (1u << 3) | (1u << 4) | (1u << 5) |
-                             (1u << 6) | (1u << 7) | (1u << 8));
+        unsigned mask = (1u << 7) - 1;
+        /* TCP attach enables autosizing. Set buffer sizes only for directions
+         * in which the application requested a fixed size on the listener. */
+        if (!child->snd_autotune) mask |= 1u << 7;
+        if (!child->rcv_autotune) mask |= 1u << 8;
+        options_apply(child, mask);
 
         uint8_t local[NET_SOCKADDR_MAX];
         size_t local_len = sizeof(local);
@@ -532,7 +622,8 @@ static unsigned transport_flags(const net_socket_t *s)
     bsd_socket_t *state = bsd((net_socket_t *)s);
     if (!state || state->fd < 0 || __atomic_load_n(&state->closing, __ATOMIC_ACQUIRE))
         return 0;
-    return state->kind;
+    return state->kind | (__atomic_load_n(&state->tx_blocked, __ATOMIC_ACQUIRE)
+                          ? NET_SOCKET_TX_BLOCKED : 0);
 }
 
 static int has_transport(const net_socket_t *s) { return transport_flags(s) != 0; }
@@ -701,7 +792,7 @@ static int raw_job_run(void *argument)
     (void)a20_bsd_port_socket_set_int_freebsd(job->fd, IPPROTO_IP,
                                               2 /* IP_HDRINCL */, one);
     io_job_t io = {job->fd, 0, job->buffer, job->length, job->address,
-                   job->address_length};
+                   job->address_length, NULL};
     return send_job(&io);
 }
 
@@ -714,7 +805,7 @@ static int raw_send_transport(net_socket_t *s, const void *buffer, size_t length
     if (!state || state->fd < 0 || state->kind != BSD_KIND_RAW)
         return -EOPNOTSUPP;
     if (s->domain == AF_INET6) {
-        io_job_t job = {state->fd, 0, buffer, length, address, address_length};
+        io_job_t job = {state->fd, 0, buffer, length, address, address_length, NULL};
         return a20_bsd_executor_call(send_job, &job);
     }
     raw_job_t job = {state->fd, hdrincl, buffer, length, address,
@@ -945,7 +1036,7 @@ static void receive_errors(int index)
     }
 }
 
-static void receive_one(bsd_socket_t *state)
+static void receive_one(bsd_socket_t *state, uint64_t stream_ready)
 {
     net_socket_t *s = state->socket;
     for (unsigned i = 0; i < BSD_RX_DRAIN; ++i) {
@@ -1032,15 +1123,30 @@ static void receive_one(bsd_socket_t *state)
             return;
         }
         wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
+        /*
+         * Once this pass has consumed the readable TCP bytes reported by
+         * kqueue, its level-triggered filter reports any remaining data again.
+         * A zero hint keeps the old drain path for datagrams, EOF and sweeps.
+         */
+        if (stream_ready != 0) {
+            if ((uint64_t)got >= stream_ready)
+                return;
+            stream_ready -= (uint64_t)got;
+        }
     }
 }
 
-static void progress_socket(bsd_socket_t *state, int do_io)
+static void progress_socket(bsd_socket_t *state, int do_io,
+                            uint64_t stream_ready)
 {
     if (__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) || state->fd < 0)
         return;
     net_socket_t *s = net_socket_ref(state->socket);
     if (!s) return;
+    if (__atomic_load_n(&readiness_broken, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&state->tx_blocked, __ATOMIC_ACQUIRE) &&
+        a20_bsd_port_socket_poll(state->fd, POLLOUT) != 0)
+        publish_write_space(state);
     if (__atomic_load_n(&state->connecting, __ATOMIC_ACQUIRE)) {
         uint8_t address[NET_SOCKADDR_MAX];
         size_t length = sizeof(address);
@@ -1055,7 +1161,7 @@ static void progress_socket(bsd_socket_t *state, int do_io)
         if (s->listening && state->kind == BSD_KIND_TCP)
             accept_pending(state);
         else
-            receive_one(state);
+            receive_one(state, stream_ready);
     }
     net_socket_free(s);
 }
@@ -1076,8 +1182,42 @@ static void progress_sweep(int do_io)
         state->next = NULL;
         if (!__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE))
             list_add(state);
-        progress_socket(state, do_io);
+        progress_socket(state, do_io, 0);
     }
+}
+
+static int socket_progress_ready(a20_bsd_ready_t *ready, unsigned capacity)
+{
+    int count = a20_bsd_port_readiness_wait(ready, capacity);
+    for (int i = 0; i < count; ++i) {
+        if (ready[i].tag == &error_readers[0]) { receive_errors(0); continue; }
+        if (ready[i].tag == &error_readers[1]) { receive_errors(1); continue; }
+        bsd_socket_t *state = ready[i].tag;
+        if (!state || state->fd != ready[i].fd)
+            continue;
+        if (ready[i].flags & A20_BSD_READY_WRITE)
+            publish_write_space(state);
+        else {
+            uint64_t stream_ready = state->kind == BSD_KIND_TCP &&
+                                    !(ready[i].flags & A20_BSD_READY_EOF)
+                                        ? ready[i].readable_bytes : 0;
+            progress_socket(state, 1, stream_ready);
+        }
+    }
+    return count;
+}
+
+/* A loopback packet is already in the local protocol domain. Process one
+ * readiness batch so the peer can run without waiting for the worker. */
+static void loopback_send_progress(void *argument)
+{
+    (void)argument;
+    if (__atomic_load_n(&readiness_broken, __ATOMIC_ACQUIRE))
+        return;
+    a20_bsd_port_protocol_progress();
+    a20_bsd_ready_t ready[BSD_INLINE_READY_BATCH];
+    if (socket_progress_ready(ready, ARRAY_SIZE(ready)) < 0)
+        __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
 }
 
 void a20_bsd_socket_progress(void)
@@ -1092,20 +1232,12 @@ void a20_bsd_socket_progress(void)
 
     a20_bsd_ready_t ready[BSD_READY_BATCH];
     for (unsigned round = 0; round < BSD_READY_ROUNDS; ++round) {
-        int count = a20_bsd_port_readiness_wait(ready, BSD_READY_BATCH);
+        int count = socket_progress_ready(ready, BSD_READY_BATCH);
         if (count < 0) {
             /* A broken kqueue must never stall the data plane. */
             __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
             progress_sweep(1);
             return;
-        }
-        if (count == 0) break;
-        for (int i = 0; i < count; ++i) {
-            if (ready[i].tag == &error_readers[0]) { receive_errors(0); continue; }
-            if (ready[i].tag == &error_readers[1]) { receive_errors(1); continue; }
-            bsd_socket_t *state = ready[i].tag;
-            if (state && state->fd == ready[i].fd)
-                progress_socket(state, 1);
         }
         if (count < BSD_READY_BATCH) break;
     }
@@ -1127,7 +1259,6 @@ int a20_bsd_socket_format_status(char *buffer, size_t size)
 static void close_pcb(net_socket_t *s) { socket_destroy(s); }
 static void drop_pcb(net_socket_t *s) { socket_destroy(s); }
 static void accept_child_ready(net_socket_t *s) { (void)s; }
-static void recved(net_socket_t *s, size_t length) { (void)s; (void)length; }
 typedef struct { uint32_t multiaddr, ifaddr; int ifindex; } bsd_ip_mreqn_t;
 typedef struct multicast_job {
     int fd;
@@ -1486,7 +1617,7 @@ const net_socket_ops_t a20_bsd_socket_ops = {
     .send = sendto_transport,
     .shutdown = shutdown_transport,
     .accept_ready = accept_child_ready,
-    .recved = recved,
+    .rx_space = a20_bsd_executor_notify,
     .close_pcb = close_pcb,
     .drop_pcb = drop_pcb,
     .has_transport = has_transport,

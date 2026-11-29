@@ -372,48 +372,17 @@ struct mm_segarr;
  * per-entry names were never exhausted at all (0 nibble-full events).  The
  * binding constraint was the shared array, never the per-entry index.
  *
- * This lives in its own refcounted allocation rather than inline, so the
+ * This lives in its own allocation rather than inline, so the
  * per-node-page segtab is just the index array and both sizes can move
  * independently. */
 #define MM_SEGTAB_MAX 255
 
-/* Per-page-table-page segment table, allocated on first annotation.
- *
- * NO refcount, unlike the mm_segarr beside it.  A segtab is owned by exactly
- * one pt_meta_t, which frees it when that PT page goes away, so a count would
- * be written once and never read.
- *
- * Two allocations rather than one, which is the whole point of this struct
- * having changed shape: `arr` and `idx` were both inline in an order-0 frame,
- * so the index width was whatever the frame had left over after the pointer --
- * MM_SEGTAB_NAMES was frame arithmetic wearing a policy's clothes, and raising
- * it meant either overrunning the frame or landing on a different number per
- * architecture.  Now `arr` is a pointer to a refcounted array and `idx` is a
- * pointer to an allocation sized exactly MM_PT_META_ENTRIES * MM_SEGTAB_NAMES,
- * so the width is chosen once in one place and the two sizes move independently.
- *
- * Both are kcalloc'd rather than frame-backed: a segtab exists only on the PT
- * pages that actually carry a named mapping, and reserving a 4 KiB frame for
- * one to hold 512 bytes of mostly-zero index was the cost of the old layout. */
+/* Per-node segment table, allocated on first annotation. Each node owns its
+ * slot array and packed index, including after a page-table copy. */
 typedef struct mm_segtab {
-    /* The segments named by this node page's entries, shared by all of them.
-     * Refcounted: several node pages can be annotated from one mmap, so the
-     * array outlives any single segtab that points at it. */
     struct mm_segarr *arr;
-    /* Index is 1-based so that 0 means "no segment", which is also the state
-     * of every entry in a table that never needed one.
-     *
-     * ONE byte per name: eight-bit slot numbers.  It was ONE byte holding
-     * four-bit slots, and the packer cast its result back to that width, so
-     * slots three and four were written and read back as nothing.  Nothing
-     * could detect it -- the annotate walk, the lookup and the auditor all read
-     * back the same truncated byte -- and it showed up as a seg_miss that no
-     * amount of walking would close.  segtab_packed_t in pt.c exists so the
-     * next width mistake is a compile error.
-     *
-     * A byte array rather than a packed integer, so the slot accessors index it
-     * directly and a width mistake is a compile error instead of a silent
-     * truncation.  Owned: freed with the segtab in segtab_detach_locked(). */
+    /* One byte per name. Zero is empty, and other values are stable one-based
+     * slot numbers. The index is allocated with this table. */
     uint8_t          *idx;
 } mm_segtab_t;
 
@@ -795,6 +764,9 @@ void mm_pt_note_absent(pte_t *table, int level, int idx);
 int mm_map_private_cache_window(struct mm_struct *mm, vaddr_t start, vaddr_t end,
                                 struct page_cache_page **pages, size_t count,
                                 pte_t flags);
+int mm_map_shared_cache_window(struct mm_struct *mm, vaddr_t start, vaddr_t end,
+                               struct page_cache_page **pages, size_t count,
+                               pte_t flags);
 /* Caller pins the VMO and holds mm->lock. No frame references are acquired;
  * installed slots become PFN_NONE, while the VMO remains their sole owner. */
 int mm_map_borrowed_vmo_window(struct mm_struct *mm, vaddr_t start, vaddr_t end,

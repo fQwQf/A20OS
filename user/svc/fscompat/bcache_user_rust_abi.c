@@ -146,26 +146,37 @@ int bcache_write_bytes(bcache_t *bc, uint64_t byte_off, const void *buf,
 }
 
 static int sync_mode(bcache_t *bc, uint32_t mode, const uint64_t *pages,
-                     size_t count)
+                     size_t count, int run_hook)
 {
     int i = index_of(bc);
     if (i < 0)
         return -1;
-    if (bc->sync_hook && bc->sync_hook_depth == 0) {
-        bc->sync_hook_depth++;
+    if (run_hook && bc->sync_hook) {
         int rc = bc->sync_hook(bc);
-        bc->sync_hook_depth--;
         if (rc < 0)
             return rc;
     }
     return a20_ubc_sync((uint32_t)i, mode, pages, count);
 }
 
-int bcache_sync_checked(bcache_t *bc) { return sync_mode(bc, 0, NULL, 0); }
+int bcache_write_held_bytes(bcache_t *bc, uint64_t byte_off,
+                            const void *buf, size_t len)
+{
+    if (len) {
+        uint64_t first = byte_off / PCACHE_PAGE_SIZE;
+        uint64_t last = (byte_off + len - 1) / PCACHE_PAGE_SIZE;
+        for (uint64_t page = first; page <= last; page++)
+            bcache_hold_page(bc, page);
+    }
+    return bcache_write_bytes(bc, byte_off, buf, len);
+}
+
+int bcache_sync_checked(bcache_t *bc) { return sync_mode(bc, 0, NULL, 0, 1); }
+int bcache_sync_journal_data(bcache_t *bc) { return sync_mode(bc, 0, NULL, 0, 0); }
 void bcache_sync(bcache_t *bc) { (void)bcache_sync_checked(bc); }
 int bcache_sync_scoped(bcache_t *bc, const uint64_t *pages, size_t count)
-{ return sync_mode(bc, 2, pages, count); }
-int bcache_sync_held(bcache_t *bc) { return sync_mode(bc, 1, NULL, 0); }
+{ return sync_mode(bc, 2, pages, count, 1); }
+int bcache_sync_held(bcache_t *bc) { return sync_mode(bc, 1, NULL, 0, 0); }
 
 void bcache_hold_page(bcache_t *bc, uint64_t page_no)
 {

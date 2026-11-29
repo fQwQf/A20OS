@@ -15,6 +15,7 @@
 
 #define LINUX_POLL_WAIT_TICKS (MS_TO_TICKS(1) ? MS_TO_TICKS(1) : 1)
 #define LINUX_POLL_ACTIVE_YIELDS 2
+#define LINUX_MAX_RW_COUNT ((size_t)INT_MAX & ~((size_t)PAGE_SIZE - 1))
 
 static int linux_vfile_uses_shared_offset(vfile_t *vf);
 
@@ -99,6 +100,12 @@ struct linux_pollfd {
     short revents;
 };
 
+#if KERNEL_STACK_SIZE >= 8192
+#define LINUX_POLL_INLINE 8
+#else
+#define LINUX_POLL_INLINE 1
+#endif
+
 static int linux_poll_wait_fds(void *fds, int nfds,
                                uint64_t deadline, bool has_deadline)
 {
@@ -108,77 +115,91 @@ static int linux_poll_wait_fds(void *fds, int nfds,
         return -EFAULT;
 
     struct linux_pollfd *user = fds;
-    readiness_interest_t *items = nfds ?
-        kcalloc((size_t)nfds, sizeof(*items)) : NULL;
-    if (nfds && !items)
-        return -ENOMEM;
-
-    for (int i = 0; i < nfds; i++) {
-        struct linux_pollfd pfd;
-        if (copy_from_user(&pfd, &user[i], sizeof(pfd)) < 0) {
-            kfree(items);
-            return -EFAULT;
-        }
-        items[i].fd = pfd.fd;
-        items[i].events = pfd.events;
+    readiness_interest_t small_items[LINUX_POLL_INLINE];
+    readiness_interest_t *items = small_items;
+    if (nfds > LINUX_POLL_INLINE) {
+        items = kmalloc((size_t)nfds * sizeof(*items));
+        if (!items)
+            return -ENOMEM;
     }
 
     int result;
+    for (int i = 0; i < nfds;) {
+        struct linux_pollfd batch[LINUX_POLL_INLINE];
+        int count = nfds - i;
+        if (count > LINUX_POLL_INLINE)
+            count = LINUX_POLL_INLINE;
+        if (copy_from_user(batch, &user[i], (size_t)count * sizeof(*batch)) < 0) {
+            result = -EFAULT;
+            goto out;
+        }
+        for (int j = 0; j < count; j++)
+            items[i + j] = (readiness_interest_t){
+                .fd = batch[j].fd, .events = batch[j].events,
+            };
+        i += count;
+    }
     do {
         result = readiness_wait_once(items, (size_t)nfds, NULL, 0, 0,
                                      deadline, has_deadline);
     } while (result == READINESS_RETRY);
 
-    if (result >= 0) {
-        for (int i = 0; i < nfds; i++) {
-            if (copy_to_user(&user[i].revents, &items[i].revents,
-                             sizeof(items[i].revents)) < 0) {
-                result = -EFAULT;
-                break;
-            }
-        }
-    }
-    kfree(items);
+    if (result >= 0 && nfds &&
+        copy_to_user_fields(&user[0].revents, sizeof(*user),
+                            &items[0].revents, sizeof(*items),
+                            sizeof(items[0].revents), (size_t)nfds) < 0)
+        result = -EFAULT;
+out:
+    if (items != small_items)
+        kfree(items);
     return result;
 }
 
-static int64_t read_into_user(vfile_t *vf, char *buf, size_t count, int locked)
+static int64_t read_into_user(vfile_t *vf, char *buf, size_t count, int locked,
+                              size_t *position)
 {
     if (!vf)
         return -EBADF;
 
     /*
-     * Read through a kernel buffer and copy to user afterwards, releasing the
-     * shared-offset lock between the two.  copy_to_user() can fault in a
-     * missing page, and if that page backs a mapping of the same file the
-     * fault handler may re-enter the file read and take vf->offset_lock again
-     * - a self-deadlock (LOCK-STALL owner == waiter in sys_read).  The lock
-     * therefore never covers a user access.  `locked` is set when the caller
-     * (pread64) already holds offset_lock for a fixed-offset read.
+     * Resident copies cannot fault and can advance the file offset under its
+     * lock. Stage other data for the faulting copy to user. For read(), unlock
+     * first so faulting in a mapping of the source can read the same file.
+     * pread64 supplies a position, or passes locked for backends which need
+     * a temporary seek.
      */
     if (count == 0)
         /* Still a real operation: cf. the zero-length write TUN uses to report
          * carrier state.  A no-op here would swallow that probe. */
         return vfs_write_file(vf, "", 0);
 
-    int lock_offset = !locked && linux_vfile_uses_shared_offset(vf);
+    int lock_offset = !position && !locked && linux_vfile_uses_shared_offset(vf);
     int64_t total = 0;
     while ((size_t)total < count) {
         size_t chunk = count - (size_t)total;
         if (chunk > LINUX_IO_CHUNK_SIZE)
             chunk = LINUX_IO_CHUNK_SIZE;
-        char *kbuf = proc_scratch_buffer(chunk);
-        if (!kbuf)
-            return total > 0 ? total : -ENOMEM;
-        if (lock_offset)
-            mutex_lock(&vf->offset_lock);
-        int64_t n = vfs_read_file(vf, kbuf, chunk);
-        if (lock_offset)
-            mutex_unlock(&vf->offset_lock);
+        struct vfs_read_staging staging = {0};
+        int n;
+        if (locked || lock_offset || position) {
+            if (lock_offset)
+                mutex_lock(&vf->offset_lock);
+            n = vfs_read_user(vf, buf + total, chunk, locked || lock_offset,
+                               position, &staging);
+            if (lock_offset)
+                mutex_unlock(&vf->offset_lock);
+        } else {
+            staging.buffer = proc_scratch_buffer(chunk);
+            n = staging.buffer ? vfs_read_file(vf, staging.buffer, chunk) : -ENOMEM;
+        }
         if (n <= 0)
             return total > 0 ? total : n;
-        if (copy_to_user(buf + total, kbuf, (size_t)n) < 0)
+        size_t remaining = (size_t)n - staging.copied;
+        if (staging.buffer && remaining &&
+            copy_to_user(buf + total + staging.copied, staging.buffer, remaining) < 0) {
+            total += staging.copied;
             return total > 0 ? total : -EFAULT;
+        }
         total += n;
         if ((size_t)n < chunk)
             break;
@@ -275,45 +296,59 @@ static int o_direct_check(vfile_t *vf, const char *buf, size_t count)
     return 0;
 }
 
+static int linux_io_get_file(int fd, size_t count, int write, vfile_t **file)
+{
+    task_t *task = proc_current();
+    if (env_active(task)) {
+        int ret = fdtable_get(task, fd);
+        if (ret < 0)
+            return ret;
+        ret = env_mediate_use_dir(fd, count, write);
+        if (ret)
+            return ret;
+    }
+    *file = fdtable_get_file_ref(task, fd, NULL);
+    return *file ? 0 : -EBADF;
+}
+
 int64_t sys_read(int fd, char *buf, size_t count) {
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 0);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    int ar = o_direct_check(vf, buf, count);
-    if (ar < 0) { vfs_put_file_ref((int)gfd, vf); return ar; }
-    int64_t r = read_into_user(vf, buf, count, 0);
-    vfs_put_file_ref((int)gfd, vf);
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 0, &vf);
+    if (ret)
+        return ret;
+    ret = o_direct_check(vf, buf, count);
+    int64_t r = ret < 0 ? ret : read_into_user(vf, buf, count, 0, NULL);
+    vfs_put_file(vf);
     return r;
 }
 
 int64_t sys_write(int fd, const char *buf, size_t count) {
-    /* write(fd, NULL, 0) is legal on Linux and has to reach the file: TUN
-     * uses a zero-length write as its up/down probe (EINVAL while the tunnel
-     * is up, ENETDOWN while it is down), and wireguard-go's status listener
-     * does exactly that.  Only a non-empty write with a NULL buffer is EFAULT. */
     static const char empty_buf;
-    if (!buf) {
-        if (count != 0) return -EFAULT;
+    if (!buf && !count)
         buf = &empty_buf;
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 1, &vf);
+    if (ret)
+        return ret;
+    int64_t r;
+    if (devfs_write_discards_payload(vf)) {
+        /* These devices consume only the length. Match the Linux range
+         * check without faulting pages or copying bytes into a bounce buffer. */
+        if ((vf->flags & O_PATH) || !vfs_should_write(vf->flags))
+            r = -EBADF;
+        else if (!user_buffer_range_ok(buf, count))
+            r = -EFAULT;
+        else
+            r = vfs_write_file(vf, NULL, MIN(count, LINUX_MAX_RW_COUNT));
+    } else if (!buf) {
+        r = -EFAULT;
+    } else {
+        ret = o_direct_check(vf, buf, count);
+        r = ret < 0 ? ret : write_from_user(vf, buf, count, 0);
     }
-    if (count == 0 && !buf) return 0;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 1);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    int ar = o_direct_check(vf, buf, count);
-    if (ar < 0) { vfs_put_file_ref((int)gfd, vf); return ar; }
-    int64_t r = write_from_user(vf, buf, count, 0);
-    vfs_put_file_ref((int)gfd, vf);
+    vfs_put_file(vf);
     return r;
 }
 
@@ -322,16 +357,12 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
     if (off < 0) return -EINVAL;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 0);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    if (!vf) return -EBADF;
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 0, &vf);
+    if (ret)
+        return ret;
     if (!vf->ops || !vf->ops->lseek) {
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return -ESPIPE;
     }
     if (vf && (vf->flags & O_DIRECT)) {
@@ -346,29 +377,35 @@ int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
             int align = 512;
             if ((uintptr_t)buf & (align - 1) || (count & (align - 1)) ||
                 (off < 0) || ((long)off & (align - 1))) {
-                vfs_put_file_ref((int)gfd, vf);
+                vfs_put_file(vf);
                 return -EINVAL;
             }
         }
     }
 
+    if (vfs_pread_uses_page_cache(vf)) {
+        size_t position = (size_t)off;
+        int64_t result = read_into_user(vf, buf, count, 0, &position);
+        vfs_put_file(vf);
+        return result;
+    }
     mutex_lock(&vf->offset_lock);
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     if (saved < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return saved;
     }
     long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
     if (seek_r < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return seek_r;
     }
-    int64_t total = read_into_user(vf, buf, count, 1);
+    int64_t total = read_into_user(vf, buf, count, 1, NULL);
     long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
     mutex_unlock(&vf->offset_lock);
-    vfs_put_file_ref((int)gfd, vf);
+    vfs_put_file(vf);
     if (restore_r < 0 && total >= 0)
         return restore_r;
     return total;
@@ -379,16 +416,12 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
     if (off < 0) return -EINVAL;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        int mr = env_mediate_use_dir((int)gfd, count, 1);
-        if (mr) return mr;
-    }
-    vfile_t *vf = vfs_get_file_ref((int)gfd);
-    if (!vf) return -EBADF;
+    vfile_t *vf;
+    int ret = linux_io_get_file(fd, count, 1, &vf);
+    if (ret)
+        return ret;
     if (!vf->ops || !vf->ops->lseek) {
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return -ESPIPE;
     }
     if (vf && (vf->flags & O_DIRECT)) {
@@ -403,7 +436,7 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
             int align = 512;
             if ((uintptr_t)buf & (align - 1) || (count & (align - 1)) ||
                 (off < 0) || ((long)off & (align - 1))) {
-                vfs_put_file_ref((int)gfd, vf);
+                vfs_put_file(vf);
                 return -EINVAL;
             }
         }
@@ -413,13 +446,13 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     if (saved < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return saved;
     }
     long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
     if (seek_r < 0) {
         mutex_unlock(&vf->offset_lock);
-        vfs_put_file_ref((int)gfd, vf);
+        vfs_put_file(vf);
         return seek_r;
     }
     int saved_flags = vf->flags;
@@ -428,7 +461,7 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     vf->flags = saved_flags;
     long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
     mutex_unlock(&vf->offset_lock);
-    vfs_put_file_ref((int)gfd, vf);
+    vfs_put_file(vf);
     if (restore_r < 0 && total >= 0)
         return restore_r;
     return total;
@@ -589,7 +622,7 @@ int64_t sys_readv(int fd, const void *iov, int iovcnt) {
         if (!v.base || v.len == 0) continue;
         int ar = o_direct_check(vf, v.base, v.len);
         if (ar < 0) { total = ar; break; }
-        int64_t n = read_into_user(vf, v.base, v.len, 0);
+        int64_t n = read_into_user(vf, v.base, v.len, 0, NULL);
         if (n <= 0) { total = total > 0 ? total : n; break; }
         total += n;
         if ((size_t)n < v.len) break;
@@ -669,9 +702,12 @@ int64_t sys_close(int fd) {
 
 int64_t sys_lseek(int fd, int64_t offset, int whence) {
     if ((int64_t)(long)offset != offset) return -EOVERFLOW;
-    int gfd = fdtable_get_current(fd);
-    if (gfd < 0) return -EBADF;
-    return vfs_lseek(gfd, offset, whence);
+    vfile_t *vf = fdtable_get_current_file_ref(fd);
+    if (!vf)
+        return -EBADF;
+    long result = vfs_lseek_vfile(vf, offset, whence);
+    vfs_put_file(vf);
+    return result;
 }
 
 int64_t sys_dup(int fd) {
@@ -697,11 +733,12 @@ int64_t sys_fcntl(int fd, int cmd, long arg) {
     if (cmd == F_SETFD) {
         return fdtable_set_cloexec(proc_current(), fd, (arg & FD_CLOEXEC) != 0);
     }
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
-    int64_t r = vfs_fcntl(gfd, cmd, arg);
+    vfile_t *vf = fdtable_get_current_file_ref(fd);
+    if (!vf) return -EBADF;
+    int r = vfs_fcntl_vfile(vf, cmd, arg);
     if (r >= 0 && cmd == F_SETFL)
-        net_set_nonblock((int)gfd, ((int)arg & O_NONBLOCK) != 0);
+        net_set_nonblock_vfile(vf, ((int)arg & O_NONBLOCK) != 0);
+    vfs_put_file(vf);
     return r;
 }
 
@@ -774,24 +811,19 @@ int64_t sys_ioctl_gfd(int64_t gfd, unsigned long req, void *arg)
         return vfs_ioctl((int)gfd, req, arg);
     }
     if (req == FIONBIO) {
-        /* A socket blocks in the net data path, so "non-blocking" has to be
-         * real here.  Go through the same two steps as fcntl(F_SETFL): the
-         * vfile flag for the generic layers, then net_socket_t.nonblock for
-         * the socket data path.  Non-socket vfiles keep the historical
-         * no-op. */
-        if (!net_socket_from_file((int)gfd))
-            return 0;
         int nonblock = 0;
         if (copy_from_user(&nonblock, arg, sizeof(nonblock)) < 0)
             return -EFAULT;
-        int64_t cur = vfs_fcntl((int)gfd, F_GETFL, 0);
-        if (cur < 0)
-            return cur;
-        int flags = ((int)cur & ~O_NONBLOCK) | (nonblock ? O_NONBLOCK : 0);
-        int64_t r = vfs_fcntl((int)gfd, F_SETFL, (long)flags);
-        if (r < 0)
-            return r;
-        return net_set_nonblock((int)gfd, nonblock);
+        vfile_t *vf = vfs_get_file_ref((int)gfd);
+        if (!vf)
+            return -EBADF;
+        if (nonblock)
+            __atomic_fetch_or(&vf->flags, O_NONBLOCK, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_and(&vf->flags, ~O_NONBLOCK, __ATOMIC_RELAXED);
+        int ret = net_is_socket_vfile(vf) ? net_set_nonblock_vfile(vf, nonblock) : 0;
+        vfs_put_file_ref((int)gfd, vf);
+        return ret;
     }
     if (req == FIONREAD) {
         vfile_t *vf = vfs_get_file_ref((int)gfd);
@@ -908,44 +940,23 @@ int64_t sys_truncate(const char *path, int64_t length) {
 }
 
 int64_t sys_sendfile(int out_fd, int in_fd, long *off, size_t count) {
-    if (count == 0) return 0;
-    int64_t out_gfd = fdtable_get_current(out_fd);
-    if (out_gfd < 0) return out_gfd;
-    int64_t in_gfd = fdtable_get_current(in_fd);
-    if (in_gfd < 0) return in_gfd;
-    {
-        vfile_t *ovf = vfs_get_file_ref((int)out_gfd);
-        if (ovf && !vfs_should_write(ovf->flags)) {
-            vfs_put_file_ref((int)out_gfd, ovf);
-            return -EBADF;
-        }
-        vfs_put_file_ref((int)out_gfd, ovf);
-    }
-    long user_off = 0;
-    if (off && copy_from_user(&user_off, off, sizeof(long)) < 0) return -EFAULT;
-    if (off && user_off < 0) return -EINVAL;
-    long cur_off = off ? user_off : vfs_lseek(in_gfd, 0, SEEK_CUR);
-    long saved = off ? vfs_lseek(in_gfd, 0, SEEK_CUR) : 0;
-    int64_t total = 0;
-    char *sbuf = proc_scratch_buffer(LINUX_IO_CHUNK_SIZE);
-    if (!sbuf) return -ENOMEM;
-    while ((size_t)total < count) {
-        size_t chunk = count - (size_t)total;
-        if (chunk > LINUX_IO_CHUNK_SIZE) chunk = LINUX_IO_CHUNK_SIZE;
-        if (off) vfs_lseek(in_gfd, cur_off, SEEK_SET);
-        int64_t n = vfs_read(in_gfd, sbuf, chunk);
-        if (n <= 0) break;
-        int64_t w = vfs_write(out_gfd, sbuf, (size_t)n);
-        if (w < 0) { if (total == 0) total = w; break; }
-        total += w;
-        cur_off += w;
-        if (w < n) break;
-    }
-    if (off) {
-        copy_to_user(off, &cur_off, sizeof(long));
-        vfs_lseek(in_gfd, saved, SEEK_SET);
-    }
-    return total;
+    long position = 0;
+    if (off && copy_from_user(&position, off, sizeof(position)) < 0)
+        return -EFAULT;
+    if (position < 0)
+        return -EINVAL;
+
+    vfile_t *in, *out;
+    int64_t result = fdtable_get_current_file_pair(in_fd, out_fd, &in, &out);
+    if (result < 0)
+        return result;
+    result = vfs_sendfile(in, out, off ? &position : NULL,
+                          MIN(count, LINUX_MAX_RW_COUNT));
+    vfs_put_file(out);
+    vfs_put_file(in);
+    if (result >= 0 && off && copy_to_user(off, &position, sizeof(position)) < 0)
+        return -EFAULT;
+    return result;
 }
 
 int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsize) {

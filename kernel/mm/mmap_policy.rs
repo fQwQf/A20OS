@@ -279,8 +279,8 @@ fn prot_vm_flags(prot: i32) -> u64 {
 }
 
 /// The Linux address contracts, in the order the ABI guarantees them:
-///   - `MAP_FIXED_NOREPLACE` upgrades to `MAP_FIXED` only after proving the
-///     range is free, and answers `-EEXIST` otherwise;
+///   - `MAP_FIXED_NOREPLACE` accepts a free range and reports `-EEXIST`
+///     for a collision;
 ///   - `MAP_FIXED` releases the previous mapping through the ordinary unmap
 ///     transaction and propagates its failure;
 ///   - a plain hint that is out of range or wholly collides is *dropped*, not
@@ -296,14 +296,19 @@ unsafe fn apply_fixed_and_hint(
     flags: i32,
 ) -> Result<usize, i32> {
     let mut addr = addr;
-    let mut flags = flags;
     let limit = unsafe { a20_mmap_user_va_limit() };
 
     if flags & MAP_FIXED_NOREPLACE != 0 && addr != 0 {
         if unsafe { mm_range_overlaps(mm, addr, len, core::ptr::null()) } != 0 {
             return Err(EEXIST);
         }
-        flags |= MAP_FIXED;
+        // All callers hold mm->lock. A range that passed the overlap check
+        // stays empty until the new mapping is installed.
+        return if addr.checked_add(len).is_some_and(|end| end <= limit) {
+            Ok(addr)
+        } else {
+            Err(EINVAL)
+        };
     }
 
     if flags & MAP_FIXED != 0 && addr != 0 {

@@ -830,6 +830,11 @@ int a20_net_poll_peer_rx_count(void *peer) {
 
 int a20_net_poll_max_queue(void) { return NET_MAX_QUEUE; }
 
+int a20_net_poll_transport_tx_blocked(void *sp)
+{
+    return !!(net_inet_transport_flags(sp) & NET_SOCKET_TX_BLOCKED);
+}
+
 int net_poll_file(vfile_t *vf, short events)
 {
     return a20_net_poll_file(vf, events);

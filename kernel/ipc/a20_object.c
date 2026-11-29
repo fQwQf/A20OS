@@ -109,15 +109,6 @@ void a20_object_ref(void *object, uint16_t type)
 #endif
 }
 
-void a20_eventq_on_vfile_destroy(struct vfile *vf)
-{
-    a20_eventq_on_object_destroy(vf, A20_OBJ_FILE);
-    a20_eventq_on_object_destroy(vf, A20_OBJ_DIRECTORY);
-    a20_eventq_on_object_destroy(vf, A20_OBJ_PIPE_ENDPOINT);
-    a20_eventq_on_object_destroy(vf, A20_OBJ_DEVICE);
-    a20_eventq_on_object_destroy(vf, A20_OBJ_SOCKET);
-}
-
 void a20_object_release(void *object, uint16_t type)
 {
 #ifdef A20_TASK_OBJECTS_ENABLED

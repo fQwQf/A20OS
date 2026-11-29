@@ -14,6 +14,28 @@ typedef __PTRDIFF_TYPE__   ssize_t;
 typedef __UINTPTR_TYPE__   uintptr_t;
 typedef __INTPTR_TYPE__    intptr_t;
 
+/* Standard integer limit and constant macros.  The kernel does not include
+ * the hosted <stdint.h> (the typedefs above come from compiler builtins), but
+ * shared driver and allocator code uses the portable spellings.  Guard each
+ * so an architecture header that does include <stdint.h> keeps its version. */
+#ifndef UINT8_MAX
+#define UINT8_MAX   __UINT8_MAX__
+#define UINT16_MAX  __UINT16_MAX__
+#define UINT32_MAX  __UINT32_MAX__
+#define UINT64_MAX  __UINT64_MAX__
+#define INT8_MAX    __INT8_MAX__
+#define INT16_MAX   __INT16_MAX__
+#define INT32_MAX   __INT32_MAX__
+#define INT64_MAX   __INT64_MAX__
+#endif
+#ifndef UINT64_C
+#define UINT8_C(c)  c
+#define UINT16_C(c) c
+#define UINT32_C(c) c##U
+#define UINT64_C(c) c##ULL
+#define INT64_C(c)  c##LL
+#endif
+
 #if defined(CONFIG_32BIT)
 typedef uint32_t           reg_t;
 typedef uint32_t           pte_t;
