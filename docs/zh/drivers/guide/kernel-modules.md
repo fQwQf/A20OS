@@ -154,7 +154,7 @@ drvctl list
 
 `drvctl install` 校验包内 `.a20drv` 描述符，在 DriverStore 内写入并同步临时文件，再用 rename 替换目标。随后它调用 `SYS_a20_driver_activate` 让 `driver_manager` 在当前启动内解析并激活该包：内核模块立即执行 `DriverEntry` 并 probe 已发布设备，用户态服务在匹配设备存在时立即派生，且由管理器通过 StartInfo 注入设备 capability。`--stage-only` 只落盘，之后可以通过 `drvctl activate` 激活，效果与安装时激活相同。`drvctl list` 显示磁盘上的描述符信息。`drvctl unload` 退出内存中的模块，`drvctl remove` 删除磁盘上的包。
 
-启用 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在 `DriverEntry` 登记镜像内的驱动描述，提供能处理部分初始化状态的 `remove`。可用导入限定为同步调用、受管驱动注册、MMIO 与 IRQ。卸载关闭 probe 准入，停止并排空 IRQ 与类调用，注销所有已登记驱动，再恢复直接映射权限并回收镜像。若解绑失败，模块显示为 `Unloading`，可重复执行 `drvctl unload`。使用原有内核内部导出表的驻留模块仍返回 `EBUSY`。
+启用 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在 `DriverEntry` 登记镜像内的驱动描述，提供能处理部分初始化状态的 `remove`。可用导入限定为同步调用、受管驱动注册、MMIO 与 IRQ。卸载关闭 probe 准入，停止并排空 IRQ 与类调用，注销所有已登记驱动，再恢复直接映射权限并回收镜像。若解绑失败，模块显示为 `Unloading`，可重复执行 `drvctl unload`。使用原有内核内部导出表的驻留模块仍返回 `EBUSY`；内部 ABI 模块没有受管导入契约，不能从用户空间卸载，这是明确的设计边界，loader 的失败入口回滚除外。
 
 ### 稳定 SDK v2
 

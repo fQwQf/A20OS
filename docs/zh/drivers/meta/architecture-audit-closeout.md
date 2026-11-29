@@ -29,7 +29,7 @@
 | 13 | AMD-Vi 仅被动 | 完成 | `amd_vi.c` active provider 已启用；`amd_iommu_owner.c` 仍只读，但已按设备 segment 选择 IVRS 单元 |
 | 14 | SMMU 困在 Surface 目录 | 完成 | 通用 `arm_smmu_v3.c` 已存在并接入 `aarch64-efi`；Surface 专用 SMMU 仅保留平台 glue |
 | 15 | 用户态非零 PCI segment ABI | 完成 | native `device_open` 的保留字段改为 segment，capability lookup/BME/IOMMU 全程携带 segment |
-| 16 | drvmod 模块永久 pinned | 部分完成 | SDK v1/v2 且只导入受管符号的模块可卸载；内部 ABI 模块仍按设计常驻 |
+| 16 | drvmod 模块永久 pinned | 完成（设计边界） | 外部卸载只允许 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块；内部 ABI 模块明确常驻，`delete_module`/`drvctl unload` 返回 `-EBUSY`，`/proc/modules` 标记为不可卸载 |
 | 17 | 内部 ABI v13 破坏性变更 | 部分完成 | 不再静默跨界读取：loader 在解析前按 ABI 拒绝旧模块；但内部 ABI 仍要求重编译 |
 | 18 | SDK v1 能力缺口 | 完成 | SDK v2 增加 DMA domain/SG、IRQ drain、PCI config/MSI-X、workqueue/fence，v1 保持源码兼容 |
 | 19 | 混合导出表 | 完成 | loader 只解析 `drv_export_table`、运行时注册表和 arch 表，不再混用任意内核符号 |
@@ -107,6 +107,7 @@
 
 - `kernel/drvmod/loader.c:472-474` 只允许声明 `A20_DRIVER_FLAG_UNLOADABLE` 的模块使用 SDK v1/v2 ABI；`:601-612` 要求可卸载模块的每个外部符号都有受管卸载契约。
 - `kernel/drvmod/loader.c:1017-1064` 的卸载路径先撤回注册和驱动，再恢复模块页为 RW+NX 并释放镜像；`:1094-1117` 暴露按 id/name 卸载。
+- 外部 `drvmod_unload()`/`drvmod_unload_by_name()` 经过 `drvmod_user_unload_policy()`：只有 `unloadable` SDK 模块允许；内部 ABI 模块返回 `-EBUSY`。loader 自己的失败入口回滚仍走 `drvmod_unload_locked()`，用于回收未完成初始化的镜像。`/proc/modules` 对内部模块固定输出 `-1`。
 - `kernel/include/drivers/driver_descriptor.h:48-51` 保留内部 ABI 13 与稳定 SDK v1/v2；`:165-166` 的 `a20_driver_abi_supported()` 明确列出可接受值。`loader.c:458-474` 在解析 vtable 前拒绝不匹配 ABI，避免旧模块被越界读取。
 - SDK v2 的能力范围见 `kernel/include/driver-sdk/a20_drv_sdk_v2.h:1-30`：DMA domain/SG、对齐 DMA buffer、IRQ drain、PCI config/MSI-X、workqueue/fence。
 - `kernel/drvmod/framework.c:5` 声明模块符号只来自 `drv_export_table`；`:898-970` 展示内建表、运行时注册表和 arch 表的统一解析顺序。`kernel/drvmod/loader.c:193-203` 只调用该解析器。
@@ -150,6 +151,7 @@
 | `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
 | `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
 | `build/tmp/selftests/iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
+| `build/tmp/selftests/drvmod_unload_policy_test` | `DRVMOD_UNLOAD_POLICY_TEST: PASS`：SDK managed 模块可卸载，内部 ABI 模块明确返回 `-EBUSY` |
 | `selftests/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、sanity 和 base+extension 合并迭代断言 |
 | `readelf -SW user/build/x86_64/xhci.a20drv` | `.a20drv` 112 字节（4 项基础匹配）与 `.a20drvm` 112 字节（QEMU ID）并存 |
 | QEMU xHCI 启动日志 | `[DRVMOD] loaded 'xhci.a20drv'` 且绑定 `pci-1b36:000d`，说明 manager 通过扩展表激活了 QEMU ID |
