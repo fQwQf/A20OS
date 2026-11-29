@@ -485,6 +485,9 @@ int driver_descriptor_read(int fd, a20_driver_descriptor_t *out);
 /* Read the optional .a20drvid ACPI/DT modalias table.  1 means the package
  * has no table, 0 means @out was filled, negative is a malformed section. */
 int driver_id_table_read(int fd, a20_driver_id_table_t *out);
+/* Read the optional .a20drvm numeric match extension.  1 means absent,
+ * 0 means @out was filled, negative is a malformed section. */
+int driver_match_table_read(int fd, a20_driver_match_table_t *out);
 
 /* Driver manager bootstrap: register module-owned devices, scan the
  * DriverStore (/bin/lib/drivers) and activate every .a20drv package.

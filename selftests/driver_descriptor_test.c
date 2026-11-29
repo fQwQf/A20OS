@@ -25,6 +25,8 @@ int main(void)
                    "modalias bus IDs are appended without renumbering");
     _Static_assert(sizeof(a20_driver_id_table_t) == 304,
                    "optional .a20drvid table is a fixed binary layout");
+    _Static_assert(sizeof(a20_driver_match_table_t) == 112,
+                   "optional .a20drvm table is a fixed binary layout");
 
     a20_driver_match_t match = A20_DRIVER_MATCH(A20_DRIVER_BUS_VIRTIO,
                                                 VIRTIO_ID_BLOCK, 0);
@@ -66,6 +68,30 @@ int main(void)
     ids.ids[0].bus = A20_DRIVER_BUS_ACPI;
     ids.count = A20_DRIVER_MAX_IDS + 1;
     assert(!a20_driver_id_table_sane(&ids));
+
+    desc.match_count = A20_DRIVER_MAX_MATCH;
+    a20_driver_match_table_t extra;
+    memset(&extra, 0, sizeof(extra));
+    extra.magic = A20_DRIVER_MATCH_TABLE_MAGIC;
+    extra.version = A20_DRIVER_MATCH_TABLE_VERSION;
+    extra.count = 2;
+    a20_driver_match_t extra_match =
+        A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x1022, 0x15c1);
+    extra.match[0] = extra_match;
+    extra_match = (a20_driver_match_t)
+        A20_DRIVER_MATCH(A20_DRIVER_BUS_VIRTIO, VIRTIO_ID_INPUT, 0);
+    extra.match[1] = extra_match;
+    assert(a20_driver_match_table_sane(&extra));
+    assert(a20_driver_match_total(&desc, &extra) == 6);
+    assert(a20_driver_match_at(&desc, &extra, 0) == &desc.match[0]);
+    assert(a20_driver_match_at(&desc, &extra, 4) == &extra.match[0]);
+    assert(a20_driver_match_at(&desc, &extra, 5) == &extra.match[1]);
+    assert(a20_driver_match_at(&desc, &extra, 6) == NULL);
+    extra.match[0].bus = A20_DRIVER_BUS_ACPI;
+    assert(!a20_driver_match_table_sane(&extra));
+    extra.match[0].bus = A20_DRIVER_BUS_PCI;
+    extra.count = A20_DRIVER_MAX_EXTRA_MATCH + 1;
+    assert(!a20_driver_match_table_sane(&extra));
 
     return 0;
 }

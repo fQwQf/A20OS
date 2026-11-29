@@ -139,6 +139,19 @@ int driver_id_table_read(int fd, a20_driver_id_table_t *out)
     return a20_driver_id_table_sane(out) ? 0 : -ENOEXEC;
 }
 
+/* 0 = table read, 1 = optional table absent, negative = malformed. */
+int driver_match_table_read(int fd, a20_driver_match_table_t *out)
+{
+    if (!out)
+        return -EINVAL;
+    int r = driver_elf_read_section(fd, ".a20drvm", out, sizeof(*out));
+    if (r == -ENOENT)
+        return 1;
+    if (r)
+        return r;
+    return a20_driver_match_table_sane(out) ? 0 : -ENOEXEC;
+}
+
 /* ------------------------------------------------------------------ */
 /*  Module-owned device registration                                  */
 /* ------------------------------------------------------------------ */
@@ -214,13 +227,18 @@ static int manager_ids_match_entry(const a20_driver_id_table_t *ids,
 }
 
 static device_t *manager_match_device(const a20_driver_descriptor_t *desc,
-                                      const a20_driver_id_table_t *ids)
+                                      const a20_driver_id_table_t *ids,
+                                      const a20_driver_match_table_t *matches)
 {
     device_t *named = manager_usable_device(manager_match_id_table(ids));
     if (named)
         return named;
-    for (uint32_t i = 0; i < desc->match_count && i < A20_DRIVER_MAX_MATCH; i++) {
-        const a20_driver_match_t *match = &desc->match[i];
+    uint32_t total = a20_driver_match_total(desc, matches);
+    for (uint32_t i = 0; i < total; i++) {
+        const a20_driver_match_t *match =
+            a20_driver_match_at(desc, matches, i);
+        if (!match)
+            break;
         if (match->bus == A20_DRIVER_BUS_MMIO && match->vendor) {
             device_t *dev = manager_usable_device(
                 device_find_get_by_mmio(match->vendor));
@@ -270,15 +288,20 @@ static uint32_t manager_cap_rights(const a20_driver_descriptor_t *desc,
 }
 
 static int manager_match_present(const a20_driver_descriptor_t *desc,
-                                 const a20_driver_id_table_t *ids)
+                                 const a20_driver_id_table_t *ids,
+                                 const a20_driver_match_table_t *matches)
 {
     device_t *named = manager_match_id_table(ids);
     if (named) {
         device_put(named);
         return 1;
     }
-    for (uint32_t i = 0; i < desc->match_count && i < A20_DRIVER_MAX_MATCH; i++) {
-        const a20_driver_match_t *match = &desc->match[i];
+    uint32_t total = a20_driver_match_total(desc, matches);
+    for (uint32_t i = 0; i < total; i++) {
+        const a20_driver_match_t *match =
+            a20_driver_match_at(desc, matches, i);
+        if (!match)
+            break;
         if (udriver_match_present(match->bus, match->vendor, match->device))
             return 1;
         /* Fixed-address packages describe the device by its MMIO base.  The
@@ -344,6 +367,16 @@ static int manager_activate_path(const char *path, const char *name,
     }
     const a20_driver_id_table_t *id_table =
         id_status == 0 ? &ids : NULL;
+    a20_driver_match_table_t matches;
+    int match_status = driver_match_table_read(fd, &matches);
+    if (match_status < 0) {
+        kinfo("[DRIVERMGR] %s: invalid .a20drvm table (%d)\n", path,
+              match_status);
+        vfs_close(fd);
+        return match_status;
+    }
+    const a20_driver_match_table_t *match_table =
+        match_status == 0 ? &matches : NULL;
     switch (desc.placement) {
     case A20_DRIVER_PLACEMENT_KERNEL_MODULE: {
         int mid = drvmod_load(fd, name);
@@ -366,15 +399,17 @@ static int manager_activate_path(const char *path, const char *name,
             vfs_close(fd);
             return 1;
         }
-        device_t *dev = manager_match_device(&desc, id_table);
+        device_t *dev = manager_match_device(&desc, id_table, match_table);
         /* A matched user-service package needs a published device: its
          * resources and authority come from the StartInfo capability.  An
          * unfiltered package may still register a service without hardware. */
+        uint32_t total = a20_driver_match_total(&desc, match_table);
         int present = dev != NULL ||
-                      ((desc.match_count == 0 && !id_table) &&
-                       manager_match_present(&desc, id_table));
-        uint32_t bus = desc.match_count ? desc.match[0].bus
-                                        : A20_DRIVER_BUS_FIXED;
+                      ((total == 0 && !id_table) &&
+                       manager_match_present(&desc, id_table, match_table));
+        const a20_driver_match_t *first =
+            a20_driver_match_at(&desc, match_table, 0);
+        uint32_t bus = first ? first->bus : A20_DRIVER_BUS_FIXED;
         uint32_t rights = manager_cap_rights(&desc, bus);
         vfs_close(fd);
         if (!present) {
@@ -449,7 +484,9 @@ struct driver_index_entry {
     char name[64];
     a20_driver_descriptor_t desc;
     a20_driver_id_table_t ids;
+    a20_driver_match_table_t matches;
     int has_ids;
+    int has_matches;
     int activated;
 };
 
@@ -458,7 +495,8 @@ static mutex_t g_driver_index_lock = MUTEX_INIT;
 
 static void manager_index_add(const char *path, const char *name,
                               const a20_driver_descriptor_t *desc,
-                              const a20_driver_id_table_t *ids)
+                              const a20_driver_id_table_t *ids,
+                              const a20_driver_match_table_t *matches)
 {
     struct driver_index_entry *entry = kcalloc(1, sizeof(*entry));
     if (!entry)
@@ -469,6 +507,10 @@ static void manager_index_add(const char *path, const char *name,
     if (ids) {
         entry->ids = *ids;
         entry->has_ids = 1;
+    }
+    if (matches) {
+        entry->matches = *matches;
+        entry->has_matches = 1;
     }
     mutex_lock(&g_driver_index_lock);
     entry->next = g_driver_index;
@@ -504,13 +546,19 @@ static int manager_index_store(const char *store, int optional)
                 if (fd >= 0) {
                     a20_driver_descriptor_t desc;
                     a20_driver_id_table_t ids;
+                    a20_driver_match_table_t matches;
                     int id_status = driver_id_table_read(fd, &ids);
+                    int match_status = driver_match_table_read(fd, &matches);
                     if (id_status < 0)
                         kinfo("[DRIVERMGR] %s: invalid .a20drvid (%d)\n",
                               path, id_status);
+                    else if (match_status < 0)
+                        kinfo("[DRIVERMGR] %s: invalid .a20drvm (%d)\n",
+                              path, match_status);
                     else if (driver_descriptor_read(fd, &desc) == 0)
                         manager_index_add(path, nm, &desc,
-                                          id_status == 0 ? &ids : NULL);
+                                          id_status == 0 ? &ids : NULL,
+                                          match_status == 0 ? &matches : NULL);
                     vfs_close(fd);
                 }
             }
@@ -525,11 +573,16 @@ static int manager_entry_matches_device(const struct driver_index_entry *entry,
                                         int bus, uint32_t vendor,
                                         uint32_t device)
 {
-    if (!entry->desc.match_count)
+    const a20_driver_match_table_t *matches =
+        entry->has_matches ? &entry->matches : NULL;
+    uint32_t total = a20_driver_match_total(&entry->desc, matches);
+    if (!total)
         return !entry->has_ids; /* ACPI/DT-only package needs a firmware match */
-    for (uint32_t i = 0; i < entry->desc.match_count &&
-                       i < A20_DRIVER_MAX_MATCH; i++) {
-        const a20_driver_match_t *match = &entry->desc.match[i];
+    for (uint32_t i = 0; i < total; i++) {
+        const a20_driver_match_t *match =
+            a20_driver_match_at(&entry->desc, matches, i);
+        if (!match)
+            break;
         if (match->bus != (uint32_t)bus)
             continue;
         if (bus == A20_DRIVER_BUS_VIRTIO) {
@@ -555,8 +608,10 @@ static void manager_activate_boot_pass(void)
         if (entry->desc.placement == A20_DRIVER_PLACEMENT_KERNEL_MODULE) {
             const a20_driver_id_table_t *ids =
                 entry->has_ids ? &entry->ids : NULL;
-            if ((entry->desc.match_count || ids) &&
-                !manager_match_present(&entry->desc, ids))
+            const a20_driver_match_table_t *matches =
+                entry->has_matches ? &entry->matches : NULL;
+            if ((a20_driver_match_total(&entry->desc, matches) || ids) &&
+                !manager_match_present(&entry->desc, ids, matches))
                 continue;
             entry->activated = 1;
             mutex_unlock(&g_driver_index_lock);

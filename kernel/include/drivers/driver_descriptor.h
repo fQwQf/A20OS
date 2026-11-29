@@ -147,6 +147,35 @@ typedef struct a20_driver_match {
     uint32_t device;
 } a20_driver_match_t;
 
+/* Optional numeric match extension emitted by A20_DRIVER_MATCH_TABLE().
+ * The v2 descriptor keeps its four inline entries; extra IDs do not change
+ * its 112-byte layout.  The table is metadata read from the package file by
+ * the driver manager, not a module runtime structure. */
+#define A20_DRIVER_MATCH_TABLE_MAGIC 0x4132304DU /* "A20M" */
+#define A20_DRIVER_MATCH_TABLE_VERSION 1U
+#define A20_DRIVER_MAX_EXTRA_MATCH 8
+
+typedef struct a20_driver_match_table {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+    a20_driver_match_t match[A20_DRIVER_MAX_EXTRA_MATCH];
+} a20_driver_match_table_t;
+
+static inline int a20_driver_match_table_sane(
+    const a20_driver_match_table_t *table)
+{
+    if (!table || table->magic != A20_DRIVER_MATCH_TABLE_MAGIC ||
+        table->version != A20_DRIVER_MATCH_TABLE_VERSION ||
+        table->count > A20_DRIVER_MAX_EXTRA_MATCH)
+        return 0;
+    for (uint32_t i = 0; i < table->count; i++)
+        if (table->match[i].bus > A20_DRIVER_BUS_VIRTIO)
+            return 0;
+    return 1;
+}
+
 typedef struct a20_driver_descriptor {
     uint32_t magic;
     uint32_t version;
@@ -174,6 +203,39 @@ static inline int a20_driver_descriptor_sane(const a20_driver_descriptor_t *d)
            a20_driver_abi_supported(d->abi) &&
            d->match_count <= A20_DRIVER_MAX_MATCH &&
            d->name[0] != '\0';
+}
+
+/* Combined base + optional-extension match view.  Invalid or oversized
+ * tables yield zero entries so a malformed optional section cannot widen the
+ * descriptor's four inline matches. */
+static inline uint32_t a20_driver_match_total(
+    const a20_driver_descriptor_t *desc,
+    const a20_driver_match_table_t *extra)
+{
+    if (!desc || desc->match_count > A20_DRIVER_MAX_MATCH)
+        return 0;
+    uint32_t total = desc->match_count;
+    if (extra) {
+        if (extra->count > A20_DRIVER_MAX_EXTRA_MATCH)
+            return 0;
+        total += extra->count;
+    }
+    return total;
+}
+
+static inline const a20_driver_match_t *a20_driver_match_at(
+    const a20_driver_descriptor_t *desc,
+    const a20_driver_match_table_t *extra, uint32_t index)
+{
+    if (!desc || desc->match_count > A20_DRIVER_MAX_MATCH)
+        return NULL;
+    if (index < desc->match_count)
+        return &desc->match[index];
+    index -= desc->match_count;
+    if (!extra || extra->count > A20_DRIVER_MAX_EXTRA_MATCH ||
+        index >= extra->count)
+        return NULL;
+    return &extra->match[index];
 }
 
 
@@ -210,6 +272,18 @@ static inline int a20_driver_descriptor_sane(const a20_driver_descriptor_t *d)
         .version = A20_DRIVER_ID_TABLE_VERSION,                               \
         .count = (id_count),                                                  \
         .ids = { __VA_ARGS__ },                                               \
+    }
+
+/* Emit extra numeric IDs without changing the descriptor's inline four.
+ * The driver manager combines this table with desc.match for package
+ * presence checks and user-service matching. */
+#define A20_DRIVER_MATCH_TABLE(match_count, ...)                              \
+    static const a20_driver_match_table_t __a20_driver_match_table            \
+    __attribute__((used, section(".a20drvm"))) = {                            \
+        .magic = A20_DRIVER_MATCH_TABLE_MAGIC,                                \
+        .version = A20_DRIVER_MATCH_TABLE_VERSION,                            \
+        .count = (match_count),                                               \
+        .match = { __VA_ARGS__ },                                             \
     }
 
 #endif /* _DRIVERS_DRIVER_DESCRIPTOR_H */

@@ -110,6 +110,7 @@
 - `kernel/include/drivers/driver_descriptor.h:48-51` 保留内部 ABI 13 与稳定 SDK v1/v2；`:165-166` 的 `a20_driver_abi_supported()` 明确列出可接受值。`loader.c:458-474` 在解析 vtable 前拒绝不匹配 ABI，避免旧模块被越界读取。
 - SDK v2 的能力范围见 `kernel/include/driver-sdk/a20_drv_sdk_v2.h:1-30`：DMA domain/SG、对齐 DMA buffer、IRQ drain、PCI config/MSI-X、workqueue/fence。
 - `kernel/drvmod/framework.c:5` 声明模块符号只来自 `drv_export_table`；`:898-970` 展示内建表、运行时注册表和 arch 表的统一解析顺序。`kernel/drvmod/loader.c:193-203` 只调用该解析器。
+- descriptor 的 4 项内联匹配保持 v2 112 字节布局不变；新增可选 `.a20drvm` 数值匹配扩展表（112 字节，最多 8 项）。driver manager 读取并与 `desc.match` 合并，用于启动 presence 检查和 user-service 匹配；xhci 包把 QEMU q35 ID 放入扩展表，基础表保留四个主 ID，不再需要在 AMD 与 QEMU 之间取舍。
 
 ### 8. 发现、probe 锁、class 与 DevFS
 
@@ -127,16 +128,15 @@
 
 - xHCI 平台 arena 不再从内核虚拟地址推导 DMA 地址：`kernel/include/drivers/usb/xhci_platform.h:8-16` 增加 `base_pa`；`kernel/drivers/platform/surface-laptop-7/surface_smmu.c:519` 记录 arena 物理基址；`kernel/drivers/usb/host/xhci.c:2050-2067` 用该基址做范围检查并设置 `dma_base`。
 - Surface 页表构造改用体系结构助手：`kernel/arch/aarch64/include/page_table.h:116-120` 的 `arch_page_table_pa()` 只用于页表页物理地址，不用于设备描述符；`kernel/drivers/platform/surface-laptop-7/machine.c:360-365` 已替换原来的 `va_to_pa()`。
-- `tools/probes/check_driver_dma_paths.py` 扫描 `kernel/drivers/**/*.c` 中的裸 `va_to_pa()`，只允许 `kernel/drivers/core/driver_hwapi.c` 的直接分配器；`Makefile:3847-3854` 提供 `make check-driver-dma-paths`。当前输出：`DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1`。
+- `tools/probes/check_driver_dma_paths.py` 扫描 `kernel/drivers/**/*.c` 中的裸 `va_to_pa()`，只允许 `kernel/drivers/core/driver_hwapi.c` 的直接分配器；`Makefile:3847-3854` 提供 `make check-driver-dma-paths`。当前输出：`DRIVER_DMA_PATH_GATE: PASS files=147 framework_exceptions=1`。
 - `kernel/drivers/core/driver_hwapi.c:490` 是框架 direct provider 的唯一剩余调用；其余命中仅为注释。
 
 ## 保留边界清单
 
 以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
 
-1. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
-2. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-3. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+1. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+2. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -150,6 +150,9 @@
 | `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
 | `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
 | `build/tmp/selftests/iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
+| `selftests/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、sanity 和 base+extension 合并迭代断言 |
+| `readelf -SW user/build/x86_64/xhci.a20drv` | `.a20drv` 112 字节（4 项基础匹配）与 `.a20drvm` 112 字节（QEMU ID）并存 |
+| QEMU xHCI 启动日志 | `[DRVMOD] loaded 'xhci.a20drv'` 且绑定 `pci-1b36:000d`，说明 manager 通过扩展表激活了 QEMU ID |
 | QEMU `-device intel-iommu` / `-device amd-iommu` | 内核日志出现 `VT-d: DMA remapping` / `AMD-Vi: DMA remapping`，segment 0 初始化无回归 |
 | QEMU RISC-V `-device riscv-iommu-pci` | `[IOMMU] enabled` 与 `translation domain verified`，segment 0 初始化无回归 |
 | `make ARCH=x86_64 BOARD=qemu-virt-x86_64 ABI=both BRINGUP=0 NET_STACK=lwip DRIVER_DEPLOYMENT=generic -j8 dev-build` | 通过，用户库 `a20_device_open_pci_segment()` 随 user 构建编译 |
@@ -161,7 +164,9 @@
 | `make ... aarch64 MACHINE_PROFILE=surface-laptop-7 ... surface-wcn7850.a20drv` | 通过，模块引用 `drv_device_set_devfs_name_indexed` |
 | `make ... vinput-probe.a20drv`（riscv64/aarch64） | 通过；`.a20drv` 解码为 `bus=VIRTIO(4)`、`vendor=VIRTIO_ID_INPUT(18)`、`device=0`，无槽位地址 |
 | `NET_STACK=lwip python3 tests/tools/smoke.py smoke-dual-input` | PASS；内核探针与 `uinputd` 同时识别 QEMU virtio keyboard |
-| `make check-driver-dma-paths` | `DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1` |
+| `make check-driver-dma-paths` | `DRIVER_DMA_PATH_GATE: PASS files=147 framework_exceptions=1` |
 | `make check-acpi-hotplug` | `ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1 crs_changed=1 firmware_rebind=1` |
 
-这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名、vinput 通用 virtio 身份匹配、用户态非零 PCI segment ABI 和 DMA 源码门禁改动。`pci_segment_test` 验证了 ABI 字段/范围检查以及 `device_cap_open_pci()` 向 lookup/requester 传递同一 segment；AMD-Vi/VT-d 的多 segment 路由仍未实现，不在此验证范围内。
+这些结果覆盖 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名、vinput 通用 virtio 身份匹配、用户态非零 PCI segment ABI、IOMMU provider segment 路由、descriptor 数值匹配扩展和 DMA 源码门禁。IOMMU provider 当前每个实例管理一个固件/控制器单元；多个不同 segment 的单元同时存在时只路由已初始化的单元，未做真实多单元硬件验证。
+
+`smoke-usb-x86_64` 整体未通过：该镜像中的 USB-HID 包没有加载，枚举停在 `usb-iface`。xHCI 的扩展匹配本身已由 `[DRVMOD] loaded 'xhci.a20drv'` 和 `pci-1b36:000d` 绑定日志验证，不把该 smoke 记为通过。

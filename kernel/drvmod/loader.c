@@ -538,6 +538,8 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
                    (sh->sh_type == SHT_PROGBITS ||
                     sh->sh_type == SHT_NOBITS) &&
                    strcmp(n, ".a20drv") != 0 &&
+                   strcmp(n, ".a20drvid") != 0 &&
+                   strcmp(n, ".a20drvm") != 0 &&
                    strcmp(n, ".eh_frame") != 0) {
             if (nmap >= DRV_MOD_MAX_PLACED) {
                 kerr("[DRVMOD] %s: too many loadable sections\n", name);
