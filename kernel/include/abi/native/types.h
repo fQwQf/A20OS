@@ -1013,7 +1013,7 @@ typedef struct a20_device_open_args {
     uint32_t       vendor;          /* PCI vendor */
     uint32_t       device;          /* PCI device */
     uint32_t       index;           /* nth matching function */
-    uint32_t       _pad;
+    uint32_t       segment;         /* PCI segment (0 for legacy callers) */
     uint64_t       phys_base;       /* MMIO bus: window base */
     uint64_t       length;          /* MMIO bus: window length */
     a20_handle_t   out_handle;

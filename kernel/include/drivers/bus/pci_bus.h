@@ -112,9 +112,42 @@ int pci_user_device_find(uint16_t vendor, uint16_t device,
 /* Nth (zero-based) matching function.  pci_user_device_find() is index 0. */
 int pci_user_device_find_index(uint16_t vendor, uint16_t device,
                                unsigned index, pci_user_device_info_t *out);
+/* Segment-aware variant of pci_user_device_find_index().  The returned devid
+ * is still the segment-local requester ID; callers must keep @segment
+ * alongside it for later config/IOMMU operations. */
+int pci_user_device_find_index_segment(uint16_t segment, uint16_t vendor,
+                                       uint16_t device, unsigned index,
+                                       pci_user_device_info_t *out);
+/* Segment is part of the lookup key: the same vendor/device in another
+ * domain is not the requested function.  Kept inline so the host ABI test can
+ * cover the exact predicate used by the production scan. */
+static inline bool pci_user_function_matches(uint16_t slot_segment,
+                                             uint16_t slot_vendor,
+                                             uint16_t slot_device,
+                                             uint16_t segment,
+                                             uint16_t vendor,
+                                             uint16_t device)
+{
+    return slot_segment == segment && slot_vendor == vendor &&
+           slot_device == device;
+}
+/* Match a segment-local requester ID against a published slot.  This is the
+ * bus-master/IOMMU identity rule; two domains may repeat the same BDF. */
+static inline bool pci_user_requester_matches(uint16_t slot_segment,
+                                              uint16_t slot_bus,
+                                              uint16_t slot_dev,
+                                              uint16_t slot_func,
+                                              uint16_t segment,
+                                              uint16_t devid)
+{
+    return slot_segment == segment && slot_bus == (uint16_t)(devid >> 8) &&
+           slot_dev == (uint16_t)((devid >> 3) & 0x1fU) &&
+           slot_func == (uint16_t)(devid & 0x7U);
+}
 /* Find the user-viewable PCI function whose BAR0 contains @physical.  Fails
  * closed when the function is bound to a kernel driver.  This is the legacy
- * udriver lookup path; capability handles use pci_device_find_get(). */
+ * segment-zero udriver lookup path; nonzero domains must use a capability
+ * handle, which retains the segment explicitly. */
 int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out);
 /* Find a registered function by vendor/device without requiring BAR0 or a
  * user-mappable aperture.  Driver-package presence checks use this; a kernel
@@ -122,6 +155,11 @@ int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out);
 device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
                                     uint16_t device, unsigned index);
 int pci_user_device_bus_master(uint16_t devid, int enable);
+/* Enable/disable bus mastering on one segment-local requester.  The legacy
+ * wrapper above is segment zero; capability owners pass their recorded
+ * segment so two domains with the same bus/dev/func never alias. */
+int pci_user_device_bus_master_segment(uint16_t segment, uint16_t devid,
+                                       int enable);
 void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
 /* Enumerate one PCI segment (domain).  Segments share the topology code and
  * have independent stable device records; a platform without segment-aware

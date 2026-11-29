@@ -1042,8 +1042,9 @@ void *pci_map_bar(device_t *dev, unsigned int bar) {
     return device_map_resource(dev, pci_get_bar_resource(dev, bar));
 }
 
-static int pci_user_device_find_index_locked(uint16_t vendor, uint16_t device,
-                               unsigned index, pci_user_device_info_t *out)
+static int pci_user_device_find_index_locked(uint16_t segment, uint16_t vendor,
+                               uint16_t device, unsigned index,
+                               pci_user_device_info_t *out)
 {
     if (!out)
         return -1;
@@ -1051,8 +1052,10 @@ static int pci_user_device_find_index_locked(uint16_t vendor, uint16_t device,
     for (unsigned i = 0; i < g_pci_slot_count; i++) {
         pci_dev_info_t *info = &g_pci_slots[i]->info;
         if (!g_pci_slots[i]->in_use || device_is_stopping(&g_pci_slots[i]->dev) ||
-            !device_is_registered(&g_pci_slots[i]->dev) || info->vendor != vendor ||
-            info->device != device)
+            !device_is_registered(&g_pci_slots[i]->dev) ||
+            !pci_user_function_matches(info->segment, info->vendor,
+                                       info->device, segment, vendor,
+                                       device))
             continue;
         if (seen++ != index)
             continue;
@@ -1081,12 +1084,19 @@ static int pci_user_device_find_index_locked(uint16_t vendor, uint16_t device,
     return -1;
 }
 
-int pci_user_device_find_index(uint16_t vendor, uint16_t device,
-                               unsigned index, pci_user_device_info_t *out) {
+int pci_user_device_find_index_segment(uint16_t segment, uint16_t vendor,
+                                       uint16_t device, unsigned index,
+                                       pci_user_device_info_t *out) {
     driver_discovery_begin();
-    int ret = pci_user_device_find_index_locked(vendor, device, index, out);
+    int ret = pci_user_device_find_index_locked(segment, vendor, device, index,
+                                                out);
     driver_discovery_end();
     return ret;
+}
+
+int pci_user_device_find_index(uint16_t vendor, uint16_t device,
+                               unsigned index, pci_user_device_info_t *out) {
+    return pci_user_device_find_index_segment(0, vendor, device, index, out);
 }
 
 int pci_user_device_find(uint16_t vendor, uint16_t device,
@@ -1108,9 +1118,11 @@ int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out)
     for (unsigned i = 0; i < g_pci_slot_count; i++) {
         pci_dev_info_t *info = &g_pci_slots[i]->info;
         device_t *native = &g_pci_slots[i]->dev;
-        if (!g_pci_slots[i]->in_use || device_is_stopping(native) ||
-            !device_is_registered(native) || !info->bar[0] ||
-            !info->bar_size[0])
+        /* The legacy udriver ABI carries no segment; never authorize its
+         * BAR-by-physical-address path from a different domain. */
+        if (!g_pci_slots[i]->in_use || info->segment ||
+            device_is_stopping(native) || !device_is_registered(native) ||
+            !info->bar[0] || !info->bar_size[0])
             continue;
         if (physical < info->bar[0] ||
             physical - info->bar[0] >= info->bar_size[0])
@@ -1141,25 +1153,35 @@ int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out)
     return ret;
 }
 
-int pci_user_device_bus_master(uint16_t devid, int enable)
+int pci_user_device_bus_master_segment(uint16_t segment, uint16_t devid,
+                                       int enable)
 {
-    uint8_t bus = (uint8_t)(devid >> 8);
-    uint8_t dev = (uint8_t)((devid >> 3) & 0x1f);
-    uint8_t func = (uint8_t)(devid & 0x7);
     for (unsigned i = 0; i < g_pci_slot_count; i++) {
         pci_dev_info_t *info = &g_pci_slots[i]->info;
-        if (!g_pci_slots[i]->in_use || info->bus != bus || info->dev != dev ||
-            info->func != func)
+        if (!g_pci_slots[i]->in_use ||
+            !pci_user_requester_matches(info->segment, info->bus, info->dev,
+                                        info->func, segment, devid))
             continue;
-        uint32_t command = pci_ecam_read(bus, dev, func, 0x04) & 0xffffu;
+        uint8_t bus = (uint8_t)(devid >> 8);
+        uint8_t dev = (uint8_t)((devid >> 3) & 0x1f);
+        uint8_t func = (uint8_t)(devid & 0x7);
+        uint32_t command =
+            pci_ecam_read_seg(segment, bus, dev, func, 0x04) & 0xffffu;
+        if (command == 0xffffu)
+            return -1;
         if (enable)
             command |= 0x4u;
         else
             command &= ~0x4u;
-        pci_ecam_write(bus, dev, func, 0x04, command);
+        pci_ecam_write_seg(segment, bus, dev, func, 0x04, command);
         return 0;
     }
     return -1;
+}
+
+int pci_user_device_bus_master(uint16_t devid, int enable)
+{
+    return pci_user_device_bus_master_segment(0, devid, enable);
 }
 
 static uint32_t pci_virtio_read32(virtio_transport_t *transport, uint32_t off) {

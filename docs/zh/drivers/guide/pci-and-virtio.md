@@ -29,11 +29,11 @@ static const device_id_t ids[] = {
 
 匹配后 `dev->matched_id` 可读取 `driver_data`。`pci_device_id(dev)` 返回 `vendor << 16 | device`；`pci_class_code(dev)` 返回 `class << 16 | subclass << 8 | prog-if`。
 
-通过 `pci_device_find_get(segment, requester, &device)` 可查找已发布的 function，成功取得设备引用后须 `device_put()`；未绑定设备也可查询。当前仅支持 segment 0，非零返回 `-EOPNOTSUPP`，不存在返回 `-ENODEV`，失败清空输出。引用保留元数据，不能冻结物理热插拔或驱动绑定；需要一致的 lookup/config/lifecycle 观察时，用外层 discovery 事务覆盖完整操作。
+通过 `pci_device_find_get(segment, requester, &device)` 可查找已发布的 function，成功取得设备引用后须 `device_put()`；未绑定设备也可查询。查找以 `(segment, requester)` 为键；平台没有该 segment 的 config 访问时不会回退到 segment 0，而是因没有发布记录返回 `-ENODEV`。引用保留元数据，不能冻结物理热插拔或驱动绑定；需要一致的 lookup/config/lifecycle 观察时，用外层 discovery 事务覆盖完整操作。
 
 `pci_device_scope_get(client, scope_bus, first_devfn, last_devfn, &anchor)` 可查询 client 或上游 bridge 是否位于指定 bus/devfn 范围，成功返回需配对 `device_put()` 的引用。它检查核心注册状态、live 身份、唯一父桥、完整窗口包含关系、循环与重叠路由；不会以更宽的 subordinate 区间猜测缺失桥。范围包含 function 位，查询不重扫或写配置，也不自动建立 parent/dependency。引用不保证物理存在或 DMA 隔离；错误与 AMD Range 辅助查询见 [桥路径与作用域](native-runtime.md#pci-桥路径与-amd-range-补充查询)。
 
-`pci_requester_reserve(owner, segment, ids, count, &reservation)` 原子占用复制的显式 requester 集合，同 owner 重叠也拒绝；成功保留 owner 引用，注销/替换不会自动释放，用 `pci_requester_release()` 显式回收。输入最多 128 项，仅支持 segment 0，不要求键已发布、不推断 alias 或授予 DMA。契约见 [集合占用](native-runtime.md#pci-requester-集合占用)。
+`pci_requester_reserve(owner, segment, ids, count, &reservation)` 原子占用复制的显式 requester 集合，同 owner 重叠也拒绝；成功保留 owner 引用，注销/替换不会自动释放，用 `pci_requester_release()` 显式回收。输入最多 128 项；旧入口只接受 segment 0，已经验证固件 segment 的内核 IOMMU/IVRS owner 使用 `pci_requester_reserve_segment()`。不要求键已发布、不推断 alias 或授予 DMA。契约见 [集合占用](native-runtime.md#pci-requester-集合占用)。
 
 RISC-V IOMMU 的原生和用户 domain 都在 DC 发布前接入同一 requester 登记，冲突拒绝，失效失败保留占用。原生成功 shutdown 后直到最后 domain put 才释放占用；用户成功 release 才释放。它只占用显式单个 RID，不推断 alias，见 [原生运行时](native-runtime.md)。
 

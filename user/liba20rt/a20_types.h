@@ -1320,7 +1320,7 @@ typedef struct a20_device_open_args {
     uint32_t       vendor;
     uint32_t       device;
     uint32_t       index;
-    uint32_t       _pad;
+    uint32_t       segment;
     uint64_t       phys_base;
     uint64_t       length;
     a20_handle_t   out_handle;
