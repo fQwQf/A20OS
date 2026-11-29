@@ -53,7 +53,10 @@ acknowledged by evaluating the slot's `_EJ0` before that rescan.
 `make check-acpi-hotplug` (or `python3 tools/probes/acpi_hotplug_gate.py`)
 exercises the complete add/eject path through QEMU's q35 ACPI hotplug GPE (a
 conventional `pci-bridge` at 00:05.0 forces the `_E01` -> `PCNT` path rather
-than PCIe native slot events).
+than PCIe native slot events). It also hot-adds a DIMM: the committed SSDT
+fixture keeps TST0 present from boot but changes its `_CRS` when the slot
+becomes present, so the gate must observe `changed>0`, the fixture driver's
+remove/probe pair, and the new resource range after `firmware_device_refresh()`.
 
 `uacpi_os.c` supplies kernel allocation, monotonic time, waits, synchronization
 and deferred work. Architecture code supplies exact-width port/PCI accesses,

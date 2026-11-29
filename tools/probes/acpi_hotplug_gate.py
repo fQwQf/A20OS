@@ -11,11 +11,19 @@ hotplug GPE (`_E01` -> `PCNT` -> `Notify(Sxx, 1/3)`), so a pass proves:
   * an eject notification triggered `_EJ0` before config-space rescan;
   * `pci_rescan()` published then removed the new function.
 
+It then hot-adds a QEMU pc-dimm.  The committed SSDT fixture
+(tools/probes/fixtures/acpi_crs_test.aml) keeps TST0 present from boot but makes
+its _CRS change from I/O 0x1234..0x1243 to 0x1244..0x1263 when MP00._STA becomes
+present.  The gate requires changed>0, a firmware-device rebind, and the
+fixture driver's remove/probe pair around the new resource.  This is the
+actual resource-change test that the plain PCI notification path cannot supply.
+
 Usage:
     python3 tools/probes/acpi_hotplug_gate.py [--no-build] [--log PATH]
 
-The default build is `ARCH=x86_64 NET_STACK=lwip dev-build`, because this gate
-must run on hosts without clang-19; it is independent of QEMU's network stack.
+The default build is `ARCH=x86_64 NET_STACK=lwip CONFIG_ACPI_CRS_TEST=y
+dev-build`, because this gate must run on hosts without clang-19 and the
+fixture driver is deliberately absent from shipping images.
 """
 
 from __future__ import annotations
@@ -35,15 +43,27 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULT_LOG = REPO / ".kernel-build/smoke/acpi-hotplug-gate.log"
 SMOKE_BUILD_VARS = [
     "ARCH=x86_64", "ABI=both", "BRINGUP=0", "NET_STACK=lwip",
+    "CONFIG_ACPI_CRS_TEST=y",
 ]
 QEMU = "qemu-system-x86_64"
+CRS_FIXTURE = REPO / "tools/probes/fixtures/acpi_crs_test.aml"
 
 READY = re.compile(r"\[ACPI\] runtime notify handler ready")
+BOOT_CRS = re.compile(
+    r"\[ACPI-CRS-TEST\] probe TST0 .*range=0x1234\.\.0x1243")
 ADD = re.compile(r"\[ACPI-HOTPLUG\] notify \S+ value=0x1\b")
 HOT_FN = re.compile(r"\[BUS\] pci 01:00\.0 id=8086:10d3\b")
 FOUND9 = re.compile(r"\[BUS\] pci: found 9 devices")
 EJECT = re.compile(r"\[ACPI-HOTPLUG\] notify \S+ value=0x3\b")
 FOUND8 = re.compile(r"\[BUS\] pci: found 8 devices")
+CRS_CHANGE = re.compile(
+    r"\[ACPI-HOTPLUG\] notify MP00 .*changed=[1-9][0-9]* .*devices=[1-9]")
+FIRMWARE_REFRESH = re.compile(
+    r"\[FIRMWARE\] acpi: [1-9][0-9]* device change\(s\) from notification")
+CRS_REMOVE = re.compile(
+    r"\[ACPI-CRS-TEST\] remove TST0 .*range=0x1234\.\.0x1243")
+CRS_REBIND = re.compile(
+    r"\[ACPI-CRS-TEST\] probe TST0 .*range=0x1244\.\.0x1263")
 BAD = [
     re.compile(r"\[ACPI-HOTPLUG\].*failed"),
     re.compile(r"\[ACPI-HOTPLUG\] _EJ0:"),
@@ -141,14 +161,25 @@ def check_log(text: str) -> bool:
         print("ACPI hotplug gate: FAIL no runtime notify handler",
               file=sys.stderr)
         return False
+    boot_crs = BOOT_CRS.search(text)
     first_add = ADD.search(text)
     first_fn = HOT_FN.search(text)
+    if not boot_crs:
+        print("ACPI hotplug gate: FAIL fixture TST0 not probed at boot",
+              file=sys.stderr)
+        return False
     if not first_add or not first_fn or first_fn.start() <= first_add.start():
         print("ACPI hotplug gate: FAIL function did not arrive after notify",
               file=sys.stderr)
         return False
-    # Ordered sequence, starting at the first add notification.
-    patterns = [ADD, HOT_FN, FOUND9, EJECT, FOUND8]
+    if boot_crs.start() > first_add.start():
+        print("ACPI hotplug gate: FAIL fixture probed after hotplug",
+              file=sys.stderr)
+        return False
+    # Ordered sequence: PCI add/eject first, then the memory-slot _CRS change
+    # and the TST0 firmware-device rebind it triggers.
+    patterns = [ADD, HOT_FN, FOUND9, EJECT, FOUND8,
+                CRS_REMOVE, CRS_REBIND, FIRMWARE_REFRESH, CRS_CHANGE]
     cursor = first_add.start()
     for pattern in patterns:
         match = pattern.search(text, cursor)
@@ -188,8 +219,10 @@ def main() -> int:
             pass
 
     argv = [
-        QEMU, "-machine", "q35", "-m", "1G", "-nographic", "-smp", "1",
-        "-no-reboot",
+        QEMU, "-machine", "q35", "-m", "1G,slots=2,maxmem=2G",
+        "-object", "memory-backend-ram,id=m1,size=512M",
+        "-nographic", "-smp", "1", "-no-reboot",
+        "-acpitable", f"sig=SSDT,file={CRS_FIXTURE}",
         "-global", "ICH9-LPC.acpi-pci-hotplug-with-bridge-support=on",
         "-device", "pci-bridge,id=br1,chassis_nr=1,shpc=off,addr=0x5",
         "-drive", f"file={disk},if=none,format=raw,id=x0",
@@ -215,6 +248,12 @@ def main() -> int:
         time.sleep(4)
         qmp.execute("device_del", {"id": "hot0"})
         time.sleep(4)
+        # Hot-add DIMM slot 0.  QEMU's _E03 handler notifies MP00; the fixture
+        # TST0 (present from boot) changes _CRS from its BOOT to HOT template
+        # while remaining present, which forces a firmware-device rebind.
+        qmp.execute("device_add", {"driver": "pc-dimm", "id": "dimm0",
+                                   "memdev": "m1", "slot": 0})
+        time.sleep(5)
     finally:
         if qmp:
             try:
@@ -234,7 +273,8 @@ def main() -> int:
     text = args.log.read_text(encoding="utf-8", errors="replace")
     if not check_log(text):
         return 1
-    print("ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1")
+    print("ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1 "
+          "crs_changed=1 firmware_rebind=1")
     print(f"log: {args.log}")
     return 0
 
