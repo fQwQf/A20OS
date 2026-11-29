@@ -4,7 +4,7 @@
 
 ## 架构与源码定位
 
-四个 Surface 实例均使用通用 `board = "aarch64-efi"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源：
+四个 Surface 实例均使用通用 `board = "aarch64-efi"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源。通用 `MACHINE_PROFILE=generic` 构建不链接本目录任何源文件；早期 PCIe/SMMU/GPIO/时钟常量只属于这一显式单机型 profile，这是明确的设计边界：
 
 | 位置（相对仓库根目录） | 职责 |
 | --- | --- |
