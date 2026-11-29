@@ -123,6 +123,7 @@ static const device_id_t riscv_iommu_ids[] = {
 };
 
 static uint64_t g_iommu_base;
+static uint16_t g_iommu_segment;
 static uint8_t *g_iommu_ddt;
 static uint64_t *g_iommu_cq;
 static uint64_t *g_iommu_fq;
@@ -419,6 +420,10 @@ static int riscv_iommu_probe(device_t *dev)
 {
     if (!dev)
         return -1;
+    unsigned bus, slot, function;
+    if (pci_device_location_segment(dev, &g_iommu_segment, &bus, &slot,
+                                    &function) < 0)
+        return -ENODEV;
     if (pci_enable_and_assign_bars(dev) != 0) {
         kerr("[IOMMU] %s: BAR setup failed\n", dev->name);
         return -1;
@@ -594,7 +599,8 @@ retry:
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
 
     pci_requester_reservation_t *reservation = NULL;
-    int ret = pci_requester_reserve(device, 0, &devid, 1, &reservation);
+    int ret = pci_requester_reserve_segment(device, g_iommu_segment, &devid,
+                                            1, &reservation);
     if (ret) {
         flags = spin_lock_irqsave(&g_iommu_domain_lock);
         memset(d, 0, sizeof(*d));
@@ -692,7 +698,7 @@ static int domain_claim(uint16_t devid, int owner_pid)
 {
     driver_discovery_begin();
     device_t *device = NULL;
-    int ret = pci_device_find_get(0, devid, &device);
+    int ret = pci_device_find_get(g_iommu_segment, devid, &device);
     if (!ret) ret = domain_claim_locked(devid, owner_pid, device);
     device_put(device);
     driver_discovery_end();
@@ -923,7 +929,8 @@ int riscv_iommu_domain_fault(uint16_t devid, int owner_pid,
             pci_cfg_write16(owner->native_device, 4, command & ~4U);
             disabled = (pci_cfg_read16(owner->native_device, 4) & 4) ? -1 : 0;
         } else {
-            disabled = pci_user_device_bus_master(owner->devid, 0);
+            disabled = pci_user_device_bus_master_segment(
+                g_iommu_segment, owner->devid, 0);
         }
         int invalidated = iommu_context_block(owner->devid);
         owner->isolation_error = disabled || invalidated ? -EIO : 0;
@@ -1055,15 +1062,19 @@ static int native_create(device_t *device, struct driver_dma_domain **out)
     if (device->user_owned)
         return -EBUSY;
     unsigned bus, slot, function;
-    int ret = pci_device_location(device, &bus, &slot, &function);
+    uint16_t segment = 0;
+    int ret = pci_device_location_segment(device, &segment, &bus, &slot,
+                                          &function);
     if (ret)
         return ret;
+    if (segment != g_iommu_segment)
+        return -EOPNOTSUPP;
     if (bus > 255 || slot > 31 || function > 7)
         return -EINVAL;
     uint16_t devid = (bus << 8) | (slot << 3) | function;
     if (!iommu_dc(devid)) return -EOPNOTSUPP;
     device_t *published = NULL;
-    ret = pci_device_find_get(0, devid, &published);
+    ret = pci_device_find_get(g_iommu_segment, devid, &published);
     if (!ret && published != device) ret = -ESTALE;
     device_put(published);
     if (ret) return ret;
@@ -1121,7 +1132,9 @@ int riscv_iommu_dma_domain_create(device_t *device, struct driver_dma_domain **o
 
 static bool riscv_iommu_routes(uint32_t pci_id)
 {
-    return pci_id <= 0xffffU;
+    /* Keep the pre-existing "provider present, attach will validate ready
+     * state" contract; only the segment key becomes strict. */
+    return iommu_pci_id_matches_segment(g_iommu_segment, pci_id);
 }
 
 static int user_attach_device(uint32_t pci_id, int owner)

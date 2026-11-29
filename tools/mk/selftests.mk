@@ -1,7 +1,7 @@
 # Bounded, host-only tests. No QEMU, Rust, downloads or cross compiler.
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=gnu99 -O2 -Wall -Wextra
-SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test udriver_policy_test
+SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test udriver_policy_test iommu_segment_test
 SELFTEST_BINS := $(addprefix $(TMPDIR)/selftests/,$(SELFTEST_NAMES))
 
 include tools/mk/manifests.mk
@@ -64,6 +64,14 @@ $(TMPDIR)/selftests/udriver_policy_test: selftests/udriver_policy_test.c \
 		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
 		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
 		selftests/udriver_policy_test.c -o $@
+
+$(TMPDIR)/selftests/iommu_segment_test: selftests/iommu_segment_test.c \
+		kernel/include/drivers/iommu.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/iommu_segment_test.c -o $@
 
 -include $(SELFTEST_BINS:=.d)
 

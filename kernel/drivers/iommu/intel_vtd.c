@@ -75,6 +75,7 @@ struct vtd_domain {
 struct vtd {
     volatile uint8_t *regs;
     uintptr_t base;
+    uint16_t segment;
     uint64_t *root;
     uint64_t root_pa;
     uint64_t *pass_ctx;
@@ -252,9 +253,10 @@ static uint64_t *vtd_bus_context(uint8_t bus, int private_copy)
 
 static int vtd_attach_device(uint32_t pci_id, int owner)
 {
-    if (!g_vtd.ready || (pci_id >> 16))
+    if (!g_vtd.ready ||
+        !iommu_pci_id_matches_segment(g_vtd.segment, pci_id))
         return -EOPNOTSUPP;
-    uint16_t requester = (uint16_t)pci_id;
+    uint16_t requester = iommu_pci_id_requester(pci_id);
     uint8_t bus = requester >> 8;
     uint8_t devfn = requester & 0xff;
     int ret = 0;
@@ -294,9 +296,10 @@ out:
 
 static int vtd_detach_device(uint32_t pci_id, int owner)
 {
-    if (!g_vtd.ready || (pci_id >> 16))
+    if (!g_vtd.ready ||
+        !iommu_pci_id_matches_segment(g_vtd.segment, pci_id))
         return -EOPNOTSUPP;
-    uint16_t requester = (uint16_t)pci_id;
+    uint16_t requester = iommu_pci_id_requester(pci_id);
     int ret = -ENODEV;
     mutex_lock(&g_vtd.lock);
     struct vtd_domain *domain = vtd_find_domain(owner);
@@ -388,7 +391,10 @@ static int vtd_clear_mapping(struct vtd_domain *domain, uint64_t iova,
 static int vtd_map_pages(uint32_t pci_id, int owner, const pfn_t *pages,
                          uint32_t count, uint64_t *iova)
 {
-    if (!g_vtd.ready || !pages || !count || !iova)
+    if (!g_vtd.ready ||
+        !iommu_pci_id_matches_segment(g_vtd.segment, pci_id))
+        return -EOPNOTSUPP;
+    if (!pages || !count || !iova)
         return -EINVAL;
     uint64_t base = 0;
     int ret = 0;
@@ -443,7 +449,10 @@ out:
 static int vtd_unmap_pages(uint32_t pci_id, int owner, uint64_t iova,
                            uint32_t count)
 {
-    if (!g_vtd.ready || !count)
+    if (!g_vtd.ready ||
+        !iommu_pci_id_matches_segment(g_vtd.segment, pci_id))
+        return -EOPNOTSUPP;
+    if (!count)
         return -EINVAL;
     int ret = 0;
     mutex_lock(&g_vtd.lock);
@@ -464,9 +473,11 @@ out:
 static int vtd_fault_poll(uint32_t pci_id, int owner,
                           struct iommu_fault *fault)
 {
-    (void)pci_id;
     (void)owner;
-    if (!g_vtd.ready || !fault)
+    if (!g_vtd.ready ||
+        !iommu_pci_id_matches_segment(g_vtd.segment, pci_id))
+        return -EOPNOTSUPP;
+    if (!fault)
         return -EINVAL;
     uint32_t status = vtd_read32(VTD_FSTS_REG);
     if (!(status & 3U)) {
@@ -492,7 +503,8 @@ static int vtd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
 
 static bool vtd_routes(uint32_t pci_id)
 {
-    return g_vtd.ready && (pci_id >> 16) == 0;
+    return g_vtd.ready &&
+           iommu_pci_id_matches_segment(g_vtd.segment, pci_id);
 }
 
 static const struct iommu_ops intel_vtd_ops = {
@@ -506,7 +518,7 @@ static const struct iommu_ops intel_vtd_ops = {
     .domain_alloc = vtd_domain_alloc,
 };
 
-static int vtd_parse_dmar(uint64_t *base)
+static int vtd_parse_dmar(uint64_t *base, uint16_t *segment)
 {
     const acpi_context_t *acpi = arch_acpi_context();
     if (!acpi)
@@ -522,10 +534,12 @@ static int vtd_parse_dmar(uint64_t *base)
         if (length < 4 || off + length > table.length)
             break;
         if (type == 0 && length >= 16) {
-            uint64_t address = 0;
+            uint64_t address = 0, unit_segment = 0;
             acpi_table_read(&table, off + 8, 8, &address);
+            acpi_table_read(&table, off + 6, 2, &unit_segment);
             if (address) {
                 *base = address;
+                *segment = (uint16_t)unit_segment;
                 found = 0;
                 break;
             }
@@ -541,7 +555,8 @@ int intel_vtd_init(void)
     if (g_vtd.ready)
         return 0;
     uint64_t base = 0;
-    if (vtd_parse_dmar(&base) < 0)
+    uint16_t segment = 0;
+    if (vtd_parse_dmar(&base, &segment) < 0)
         return -ENODEV;
     void *regs = arch_device_map_mmio(base, 0x1000, 0);
     if (!regs)
@@ -549,6 +564,7 @@ int intel_vtd_init(void)
     memset(&g_vtd, 0, sizeof(g_vtd));
     g_vtd.regs = regs;
     g_vtd.base = (uintptr_t)base;
+    g_vtd.segment = segment;
     mutex_init(&g_vtd.lock);
     g_vtd.cap = vtd_read32(VTD_CAP_REG);
     g_vtd.ecap = vtd_read32(VTD_ECAP_REG);
