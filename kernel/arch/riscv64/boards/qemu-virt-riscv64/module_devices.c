@@ -37,6 +37,11 @@ static const fw_static_tree_t rtc_tree = {rtc_nodes, 2};
 static const fw_static_tree_t block_tree = {block_nodes, 2};
 static const fw_static_tree_t input_tree = {input_nodes, 2};
 void board_configure_devices(void) {
+    /* Data-only policy: the board names windows, the driver core owns the
+     * decision and the boot command line may override it. */
+    udriver_policy_add_window(0x101000, 0x1000, 1, 0);
+    udriver_policy_add_window(0x10004000, 0x1000, 1, 1);
+    udriver_policy_add_window(0x10006000, 0x1000, 1, 1);
     if (!board_firmware_device_exists(0x101000, rtc_id))
         board_firmware_static_enumerate(&rtc_tree);
     if (!board_firmware_device_exists(0x10004000, NULL))

@@ -4,6 +4,7 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/usb/xhci_platform.h"
 
+#define SURFACE_SMMU_PROVIDER "surface-apps-smmu"
 #define SURFACE_APPS_SMMU_BASE 0x15000000UL
 #define SURFACE_APPS_SMMU_SIZE 0x100000UL
 #define SURFACE_SMMU_MAX_BANKS 128U
@@ -36,14 +37,6 @@ struct surface_smmu_controller {
     bool slots[SURFACE_SMMU_MAX_GROUPS];
     unsigned firmware_refs[SURFACE_SMMU_MAX_BANKS];
 };
-
-int surface_smmu_get(device_t *consumer, device_t *provider,
-                     struct surface_smmu_controller **out);
-int surface_smmu_prepare(struct surface_smmu_route *route, device_t *dev,
-                         struct surface_smmu_controller *smmu, uint16_t sid);
-int surface_smmu_activate(struct surface_smmu_route *route);
-void surface_smmu_report_fault(const struct surface_smmu_route *route);
-int surface_smmu_release(struct surface_smmu_route *route);
 
 int surface_smmu_try_read32(const volatile void *reg, uint32_t *value);
 int surface_smmu_try_read64(const volatile void *reg, uint64_t *value);

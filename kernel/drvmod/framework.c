@@ -35,6 +35,11 @@
 #include "driver-sdk/a20_drv_sdk.h"
 
 #include "drivers/gpio/firmware_input.h"
+#include "drivers/iommu.h"
+#include "drivers/clk.h"
+#include "drivers/reset.h"
+#include "drivers/gpio.h"
+#include "drivers/pinctrl.h"
 #include "drivers/i2c/i2c.h"
 #include "net/stack.h"
 #include "proc/userns.h"
@@ -59,6 +64,7 @@
 #include "proc/signal.h"
 #include "sys/usercopy.h"
 #include "drivers/core/driver_core.h"
+#include "driver-sdk/a20_drv_sdk_v2.h"
 #include "drivers/core/memory.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/bus/pci_bus.h"
@@ -103,6 +109,7 @@ typedef struct drv_isr_entry {
 /* Per-device MMIO mapping cache for drv_map_mmio/drv_read32/drv_write32.
  * Keyed by the unified device_t the module bound to. */
 typedef struct drv_mmio_entry {
+    struct drv_mmio_entry *next;
     void *dev;
     uintptr_t va;
     uint64_t size;
@@ -110,7 +117,9 @@ typedef struct drv_mmio_entry {
 
 static spinlock_t drv_framework_lock = SPINLOCK_INIT;
 static drv_isr_entry_t drv_isr_table[DRV_MAX_ISRS];
-static drv_mmio_entry_t drv_mmio_cache[8];
+/* Module MMIO mappings grow with the number of bound devices; the old
+ * eight-entry array silently refused the ninth driver. */
+static drv_mmio_entry_t *drv_mmio_cache;
 
 /* ---- allocation ---- */
 
@@ -139,9 +148,9 @@ void drv_log(const char *fmt, ...)
 
 static drv_mmio_entry_t *drv_mmio_find(void *dev)
 {
-    for (int i = 0; i < (int)(sizeof(drv_mmio_cache) / sizeof(drv_mmio_cache[0])); i++)
-        if (drv_mmio_cache[i].dev == dev)
-            return &drv_mmio_cache[i];
+    for (drv_mmio_entry_t *entry = drv_mmio_cache; entry; entry = entry->next)
+        if (entry->dev == dev)
+            return entry;
     return NULL;
 }
 
@@ -149,24 +158,28 @@ uintptr_t drv_map_mmio(void *dev, uintptr_t phys, size_t size)
 {
     if (!dev || size == 0 || size > 64 * 1024 * 1024)
         return 0;
-    if (drv_mmio_find(dev))
+    drv_mmio_entry_t *entry = kmalloc(sizeof(*entry));
+    if (!entry)
         return 0;
     void *mapping = arch_device_map_mmio(phys, size, 0);
-    if (!mapping) return 0;
-    uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
-    for (int i = 0; i < (int)(sizeof(drv_mmio_cache) / sizeof(drv_mmio_cache[0])); i++) {
-        if (!drv_mmio_cache[i].dev) {
-            drv_mmio_cache[i].dev = dev;
-            drv_mmio_cache[i].va = (uintptr_t)mapping;
-            drv_mmio_cache[i].size = size;
-            uintptr_t va = drv_mmio_cache[i].va;
-            spin_unlock_irqrestore(&drv_framework_lock, flags);
-            return va;
-        }
+    if (!mapping) {
+        kfree(entry);
+        return 0;
     }
+    entry->dev = dev;
+    entry->va = (uintptr_t)mapping;
+    entry->size = size;
+    uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
+    if (drv_mmio_find(dev)) {
+        spin_unlock_irqrestore(&drv_framework_lock, flags);
+        arch_device_unmap_mmio(mapping, size);
+        kfree(entry);
+        return 0;
+    }
+    entry->next = drv_mmio_cache;
+    drv_mmio_cache = entry;
     spin_unlock_irqrestore(&drv_framework_lock, flags);
-    arch_device_unmap_mmio(mapping, size);
-    return 0;
+    return entry->va;
 }
 
 void drv_unmap_mmio(void *dev)
@@ -174,12 +187,19 @@ void drv_unmap_mmio(void *dev)
     if (!dev)
         return;
     uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
-    drv_mmio_entry_t *e = drv_mmio_find(dev);
-    uintptr_t mapping = e ? e->va : 0;
-    size_t size = e ? (size_t)e->size : 0;
-    if (e) memset(e, 0, sizeof(*e));
+    drv_mmio_entry_t *dead = NULL;
+    for (drv_mmio_entry_t **at = &drv_mmio_cache; *at; at = &(*at)->next) {
+        if ((*at)->dev != dev)
+            continue;
+        dead = *at;
+        *at = dead->next;
+        break;
+    }
     spin_unlock_irqrestore(&drv_framework_lock, flags);
-    if (mapping) arch_device_unmap_mmio((void *)mapping, size);
+    if (!dead)
+        return;
+    arch_device_unmap_mmio((void *)dead->va, (size_t)dead->size);
+    kfree(dead);
 }
 
 uint32_t drv_read32(void *dev, uintptr_t off)
@@ -233,6 +253,12 @@ void *drv_dma_alloc_coherent(size_t size, uint64_t *dma_handle)
 void drv_dma_free_coherent(void *vaddr, size_t size, uint64_t dma_handle)
 {
     dma_free_coherent(vaddr, size, dma_handle);
+}
+
+uint64_t drv_dma_range_end(uint64_t pa)
+{
+    const pfa_range_t *range = pfa_range_for_pa(pa);
+    return range ? range->end : 0;
 }
 
 /* ---- interrupts (bridged to hwapi) ---- */
@@ -867,10 +893,85 @@ const char *drv_sdk_dev_name(a20_sdk_dev_t dev)
 
 /* ---- export table (the loader's symbol whitelist) ---- */
 
-/* Ports without module-specific symbols need no additional exports. */
-__attribute__((weak)) const struct drv_export arch_drv_export_table[] = {};
-__attribute__((weak)) const unsigned arch_drv_export_count = 0;
+/* Ports without module-specific symbols need no additional exports.  A
+ * one-entry sentinel keeps bounds-based diagnostics valid in builds whose
+ * architecture does not provide drvmod_exports.c. */
+__attribute__((weak)) const struct drv_export arch_drv_export_table[] = {
+    { "", NULL },
+};
+__attribute__((weak)) const unsigned arch_drv_export_count = 1;
 
+struct drv_export_runtime {
+    struct drv_export_runtime *next;
+    const struct drv_export *table;
+    unsigned count;
+};
+static struct drv_export_runtime *g_drv_exports;
+static spinlock_t g_drv_exports_lock = SPINLOCK_INIT;
+
+int drv_export_register(const struct drv_export *table, unsigned count)
+{
+    if (!table || !count)
+        return -EINVAL;
+    struct drv_export_runtime *entry = kmalloc(sizeof(*entry));
+    if (!entry)
+        return -ENOMEM;
+    entry->table = table;
+    entry->count = count;
+    uint64_t flags = spin_lock_irqsave(&g_drv_exports_lock);
+    for (struct drv_export_runtime *at = g_drv_exports; at; at = at->next) {
+        if (at->table == table) {
+            spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+            kfree(entry);
+            return -EEXIST;
+        }
+    }
+    entry->next = g_drv_exports;
+    g_drv_exports = entry;
+    spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+    return 0;
+}
+
+void drv_export_unregister(const struct drv_export *table)
+{
+    if (!table)
+        return;
+    uint64_t flags = spin_lock_irqsave(&g_drv_exports_lock);
+    for (struct drv_export_runtime **at = &g_drv_exports; *at;
+         at = &(*at)->next) {
+        if ((*at)->table != table)
+            continue;
+        struct drv_export_runtime *dead = *at;
+        *at = dead->next;
+        spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+        kfree(dead);
+        return;
+    }
+    spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+}
+
+const void *drv_export_resolve(const char *name)
+{
+    if (!name)
+        return NULL;
+    for (unsigned i = 0; i < drv_export_count; i++)
+        if (strcmp(drv_export_table[i].name, name) == 0)
+            return drv_export_table[i].addr;
+    uint64_t flags = spin_lock_irqsave(&g_drv_exports_lock);
+    for (struct drv_export_runtime *at = g_drv_exports; at; at = at->next)
+        for (unsigned i = 0; i < at->count; i++)
+            if (strcmp(at->table[i].name, name) == 0) {
+                const void *addr = at->table[i].addr;
+                spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+                return addr;
+            }
+    spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+    for (unsigned i = 0; i < arch_drv_export_count; i++)
+        if (arch_drv_export_table[i].name &&
+            strcmp(arch_drv_export_table[i].name, name) == 0)
+            return arch_drv_export_table[i].addr;
+    return NULL;
+}
 extern bus_type_t platform_bus;
 
 const struct drv_export drv_export_table[] = {
@@ -905,6 +1006,13 @@ const struct drv_export drv_export_table[] = {
     { "riscv_iommu_dma_fault_poll", riscv_iommu_dma_fault_poll },
     { "riscv_iommu_dma_watch_start", riscv_iommu_dma_watch_start },
     { "riscv_iommu_dma_watch_stop", riscv_iommu_dma_watch_stop },
+    { "iommu_stream_provider_register", (void *)iommu_stream_provider_register },
+    { "iommu_stream_provider_unregister", (void *)iommu_stream_provider_unregister },
+    { "iommu_stream_attach", (void *)iommu_stream_attach },
+    { "iommu_stream_activate", (void *)iommu_stream_activate },
+    { "iommu_stream_fault_poll", (void *)iommu_stream_fault_poll },
+    { "iommu_stream_dma_info", (void *)iommu_stream_dma_info },
+    { "iommu_stream_detach", (void *)iommu_stream_detach },
     { "driver_dma_domain_create_direct", driver_dma_domain_create_direct },
     { "driver_dma_domain_get", driver_dma_domain_get },
     { "driver_dma_domain_put", driver_dma_domain_put },
@@ -996,6 +1104,36 @@ const struct drv_export drv_export_table[] = {
     { "device_find_get_by_firmware_id", device_find_get_by_firmware_id },
     { "device_find_get_by_mmio", device_find_get_by_mmio },
     { "device_add_dependency", device_add_dependency },
+    { "clk_provider_register", (void *)clk_provider_register },
+    { "clk_provider_unregister", (void *)clk_provider_unregister },
+    { "clk_get", (void *)clk_get },
+    { "clk_enable", (void *)clk_enable },
+    { "clk_disable", (void *)clk_disable },
+    { "clk_read", (void *)clk_read },
+    { "clk_put", (void *)clk_put },
+    { "reset_controller_register", (void *)reset_controller_register },
+    { "reset_controller_unregister", (void *)reset_controller_unregister },
+    { "reset_control_get", (void *)reset_control_get },
+    { "reset_control_assert", (void *)reset_control_assert },
+    { "reset_control_deassert", (void *)reset_control_deassert },
+    { "reset_control_status", (void *)reset_control_status },
+    { "reset_control_put", (void *)reset_control_put },
+    { "gpio_chip_register", (void *)gpio_chip_register },
+    { "gpio_chip_unregister", (void *)gpio_chip_unregister },
+    { "gpio_get", (void *)gpio_get },
+    { "gpio_get_value", (void *)gpio_get_value },
+    { "gpio_get_output", (void *)gpio_get_output },
+    { "gpio_set_value", (void *)gpio_set_value },
+    { "gpio_direction_input", (void *)gpio_direction_input },
+    { "gpio_direction_output", (void *)gpio_direction_output },
+    { "gpio_put", (void *)gpio_put },
+    { "pinctrl_controller_register", (void *)pinctrl_controller_register },
+    { "pinctrl_controller_unregister", (void *)pinctrl_controller_unregister },
+    { "pinctrl_get", (void *)pinctrl_get },
+    { "pinctrl_pin_read", (void *)pinctrl_pin_read },
+    { "pinctrl_pin_write", (void *)pinctrl_pin_write },
+    { "pinctrl_pin_update", (void *)pinctrl_pin_update },
+    { "pinctrl_put", (void *)pinctrl_put },
     { "device_get", device_get },
     { "device_put", device_put },
     { "drv_unmap_mmio",      drv_unmap_mmio },
@@ -1005,6 +1143,7 @@ const struct drv_export drv_export_table[] = {
     { "drv_out8",            drv_out8 },
     { "drv_dma_alloc_coherent",       drv_dma_alloc_coherent },
     { "drv_dma_free_coherent",        drv_dma_free_coherent },
+    { "drv_dma_range_end",            drv_dma_range_end },
     { "drv_register_isr",    drv_register_isr },
     { "drv_unregister_isr",  drv_unregister_isr },
     { "drv_udelay",          drv_udelay },
@@ -1029,6 +1168,55 @@ const struct drv_export drv_export_table[] = {
     { "drv_sdk_dev_get_priv", drv_sdk_dev_get_priv },
     { "drv_sdk_dev_set_priv", drv_sdk_dev_set_priv },
     { "drv_sdk_dev_name", drv_sdk_dev_name },
+    /* Stable Driver SDK v2: opaque DMA/SG, IRQ, PCI/MSI, workqueue and fence
+     * primitives.  Modules compiled for A20_DRIVER_ABI_SDK_V2 resolve these
+     * names instead of internal driver_t layouts. */
+    { "drv_sdk_v2_dma_domain_create", (void *)drv_sdk_v2_dma_domain_create },
+    { "drv_sdk_v2_dma_domain_create_direct", (void *)drv_sdk_v2_dma_domain_create_direct },
+    { "drv_sdk_v2_dma_domain_destroy", (void *)drv_sdk_v2_dma_domain_destroy },
+    { "drv_sdk_v2_dma_map_pages", (void *)drv_sdk_v2_dma_map_pages },
+    { "drv_sdk_v2_dma_map_vmo", (void *)drv_sdk_v2_dma_map_vmo },
+    { "drv_sdk_v2_dma_mapping_count", (void *)drv_sdk_v2_dma_mapping_count },
+    { "drv_sdk_v2_dma_page_address", (void *)drv_sdk_v2_dma_page_address },
+    { "drv_sdk_v2_dma_sync_for_device", (void *)drv_sdk_v2_dma_sync_for_device },
+    { "drv_sdk_v2_dma_sync_for_cpu", (void *)drv_sdk_v2_dma_sync_for_cpu },
+    { "drv_sdk_v2_dma_unmap", (void *)drv_sdk_v2_dma_unmap },
+    { "drv_sdk_v2_dma_buffer_create", (void *)drv_sdk_v2_dma_buffer_create },
+    { "drv_sdk_v2_dma_buffer_destroy", (void *)drv_sdk_v2_dma_buffer_destroy },
+    { "drv_sdk_v2_dma_buffer_data", (void *)drv_sdk_v2_dma_buffer_data },
+    { "drv_sdk_v2_dma_buffer_address", (void *)drv_sdk_v2_dma_buffer_address },
+    { "drv_sdk_v2_dma_buffer_size", (void *)drv_sdk_v2_dma_buffer_size },
+    { "drv_sdk_v2_irq_sync", (void *)drv_sdk_v2_irq_sync },
+    { "drv_sdk_v2_pci_read8", (void *)drv_sdk_v2_pci_read8 },
+    { "drv_sdk_v2_pci_read16", (void *)drv_sdk_v2_pci_read16 },
+    { "drv_sdk_v2_pci_read32", (void *)drv_sdk_v2_pci_read32 },
+    { "drv_sdk_v2_pci_write16", (void *)drv_sdk_v2_pci_write16 },
+    { "drv_sdk_v2_pci_write32", (void *)drv_sdk_v2_pci_write32 },
+    { "drv_sdk_v2_pci_find_capability", (void *)drv_sdk_v2_pci_find_capability },
+    { "drv_sdk_v2_pci_msix_enable", (void *)drv_sdk_v2_pci_msix_enable },
+    { "drv_sdk_v2_pci_msix_program", (void *)drv_sdk_v2_pci_msix_program },
+    { "drv_sdk_v2_pci_msix_commit", (void *)drv_sdk_v2_pci_msix_commit },
+    { "drv_sdk_v2_pci_msix_disable", (void *)drv_sdk_v2_pci_msix_disable },
+    { "drv_sdk_v2_workqueue_create", (void *)drv_sdk_v2_workqueue_create },
+    { "drv_sdk_v2_work_create", (void *)drv_sdk_v2_work_create },
+    { "drv_sdk_v2_work_get", (void *)drv_sdk_v2_work_get },
+    { "drv_sdk_v2_work_put", (void *)drv_sdk_v2_work_put },
+    { "drv_sdk_v2_work_schedule", (void *)drv_sdk_v2_work_schedule },
+    { "drv_sdk_v2_work_cancel_sync", (void *)drv_sdk_v2_work_cancel_sync },
+    { "drv_sdk_v2_workqueue_flush", (void *)drv_sdk_v2_workqueue_flush },
+    { "drv_sdk_v2_workqueue_destroy", (void *)drv_sdk_v2_workqueue_destroy },
+    { "drv_sdk_v2_fence_create", (void *)drv_sdk_v2_fence_create },
+    { "drv_sdk_v2_fence_get", (void *)drv_sdk_v2_fence_get },
+    { "drv_sdk_v2_fence_put", (void *)drv_sdk_v2_fence_put },
+    { "drv_sdk_v2_fence_signal", (void *)drv_sdk_v2_fence_signal },
+    { "drv_sdk_v2_fence_status", (void *)drv_sdk_v2_fence_status },
+    { "drv_sdk_v2_fence_wait", (void *)drv_sdk_v2_fence_wait },
+    { "drv_sdk_v2_fence_watch_create", (void *)drv_sdk_v2_fence_watch_create },
+    { "drv_sdk_v2_fence_watch_remove", (void *)drv_sdk_v2_fence_watch_remove },
+    { "drv_sdk_v2_register_display", (void *)drv_sdk_v2_register_display },
+    { "drv_sdk_v2_register_audio", (void *)drv_sdk_v2_register_audio },
+    { "drv_sdk_v2_register_usb", (void *)drv_sdk_v2_register_usb },
+    { "drv_sdk_v2_unregister_class", (void *)drv_sdk_v2_unregister_class },
     { "device_get_resource",  (void *)device_get_resource },
     { "device_find_get_by_class",  (void *)device_find_get_by_class },
     /* platform bus IRQ resource channel.  A module-bound platform device
@@ -1228,10 +1416,9 @@ const struct drv_export drv_export_table[] = {
     { "snprintf",            (void *)snprintf },
     { "vsnprintf",           (void *)vsnprintf },
     { "panic",               (void *)panic },
-    /* kallsyms debug name lookup (spinlock self-acquire diagnostics).
-     * kallsyms_print is referenced by the inline spin_lock_at stall reporter
-     * (core/lock.h), so any .a20drv module that includes lock.h needs it
-     * exported or the loader rejects the module with an unresolved symbol. */
+    /* Symbol lookup is a driver-facing diagnostic.  The inline stall reporter
+     * no longer emits kernel backtraces inside modules, so the low-level
+     * kallsyms_print/pfa_* symbols are not part of the module contract. */
     { "kallsyms_lookup",     (void *)kallsyms_lookup },
     { "kallsyms_print",      (void *)kallsyms_print },
     /* hwapi passthroughs used by module class drivers */
@@ -1257,9 +1444,6 @@ const struct drv_export drv_export_table[] = {
     { "irq_enable",          (void *)irq_enable },
     { "irq_disable",         (void *)irq_disable },
     /* frame allocator passthroughs (virtio-gpu framebuffer pages) */
-    { "pfa",                 (void *)&pfa },
-    { "pfa_alloc",           (void *)pfa_alloc },
-    { "pfa_free",            (void *)pfa_free },
     /* GPU class registry (virtio-gpu / vmsvga) */
     { "gpu_device_register",   (void *)gpu_device_register },
     { "gpu_device_physical_mapping_init", (void *)gpu_device_physical_mapping_init },

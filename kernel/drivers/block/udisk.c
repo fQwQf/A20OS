@@ -12,6 +12,8 @@
  */
 #include "core/types.h"
 #include "core/string.h"
+#include "core/stdio.h"
+#include "core/errno.h"
 #include "core/klog.h"
 #include "core/lock.h"
 #include "core/sync.h"
@@ -25,6 +27,9 @@
 #include "ipc/ipc.h"
 #include "proc/proc.h"
 #include "ipc/objstats.h"
+#include "drivers/core/device_cap.h"
+#include "mm/frame.h"
+#include "core/bootargs.h"
 
 #define UDISK_RING_REQS  16
 
@@ -44,9 +49,10 @@ typedef struct udisk_ring {
     udisk_req_t     reqs[UDISK_RING_REQS];
 } udisk_ring_t;
 
-#define UDISK_MAX_INST 4
-
 typedef struct udisk_inst {
+    struct udisk_inst *next;
+    struct udisk_inst *mount_next;
+    uint32_t         instance;
     block_dev_t      bdev;
     struct vmo      *ring_vmo;
     udisk_ring_t    *ring;      /* kernel alias (pfn_to_virt) */
@@ -59,37 +65,88 @@ typedef struct udisk_inst {
     int              owner_pid;
     uint8_t          active;
     uint8_t          driver_dead; /* set at driver exit; cleared at re-attach */
+    struct a20_device_cap *device_cap; /* optional IOMMU-backed owner */
 } udisk_inst_t;
 
-static udisk_inst_t g_insts[UDISK_MAX_INST];
+/* Instances are allocated on attach.  The old four-slot array was an
+ * arbitrary ceiling on the number of user block backends and made completion
+ * routing ambiguous once a second disk existed. */
+static udisk_inst_t *g_insts;
+static mutex_t       g_udisk_lock = MUTEX_INIT;
+static uint32_t      g_udisk_instance_seq;
 #ifndef BRINGUP
-static int          g_udisk_mounted;
-static udisk_inst_t *g_mount_target;
+static udisk_inst_t *g_mount_queue;
+static int           g_mount_thread_running;
 #endif
 
 static int udisk_read_sector(block_dev_t *dev, uint64_t lba, void *buf,
                              size_t count);
 
 #ifndef BRINGUP
+/* Mount policy is explicit configuration, never a singleton compile-time
+ * path: a20.udisk.mount= names the mountpoint, and without it every instance
+ * gets its own /udisk<instance> directory.  Multiple user block backends can
+ * then coexist without the second mount failing on an occupied path. */
+static const char *udisk_mountpoint(udisk_inst_t *u, char *path,
+                                    size_t capacity)
+{
+    const char *args = bootargs_get();
+    const char prefix[] = "a20.udisk.mount=";
+    if (args) {
+        const char *p = args;
+        while (*p) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, prefix, sizeof(prefix) - 1) == 0) {
+                const char *value = p + sizeof(prefix) - 1;
+                const char *end = value;
+                while (*end && *end != ' ' && *end != '\t') end++;
+                size_t length = (size_t)(end - value);
+                if (length && length < capacity) {
+                    memcpy(path, value, length);
+                    path[length] = '\0';
+                    return path;
+                }
+                break;
+            }
+            while (*p && *p != ' ' && *p != '\t') p++;
+        }
+    }
+    snprintf(path, capacity, "/udisk%u", u->instance);
+    return path;
+}
+
 static void udisk_mount_kthread(void)
 {
-    udisk_inst_t *u = g_mount_target;
-    /* Probe + mount.  Block reads park until the user driver services the
-     * ring, so no delay is needed here.  BRINGUP builds have no block
-     * devices and mount_setup.h leaves try_mount undeclared. */
-#ifndef BRINGUP
-    int r = try_mount(&u->bdev, "/ubd", "fat32");
-    if (r == 0)
-        g_udisk_mounted = 1;
-#else
-    (void)u;
-#endif
-    g_mount_target = NULL;
+    for (;;) {
+        mutex_lock(&g_udisk_lock);
+        udisk_inst_t *u = g_mount_queue;
+        if (!u) {
+            g_mount_thread_running = 0;
+            mutex_unlock(&g_udisk_lock);
+            break;
+        }
+        g_mount_queue = u->mount_next;
+        u->mount_next = NULL;
+        mutex_unlock(&g_udisk_lock);
+
+        /* Probe + mount.  Block reads park until the user driver services
+         * the ring, so no delay is needed here. */
+        char path[64];
+        const char *mountpoint = udisk_mountpoint(u, path, sizeof(path));
+        int r = try_mount(&u->bdev, mountpoint, "fat32");
+        if (r == 0)
+            klog(KLOG_INFO, "udisk: instance %u mounted at %s\n",
+                 u->instance, mountpoint);
+        else
+            klog(KLOG_WARN, "udisk: instance %u mount at %s failed: %d\n",
+                 u->instance, mountpoint, r);
+    }
     proc_exit(0);
 }
 #endif
 
-static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count, int dir)
+static int udisk_submit(udisk_inst_t *u, uint64_t lba, size_t count,
+                        int dir, uint64_t data_addr)
 {
     udisk_ring_t *r = u->ring;
     if (!r || u->driver_dead)
@@ -134,7 +191,7 @@ static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count, int 
     req->dir = (uint32_t)dir;
     req->sector = lba;
     req->sectors = (uint32_t)count;
-    req->data_pa = (uint64_t)va_to_pa(buf);
+    req->data_pa = data_addr;
     __atomic_store_n(&req->done, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&req->result, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&r->head, id + 1, __ATOMIC_RELEASE);
@@ -174,6 +231,96 @@ static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count, int 
     }
 }
 
+static void udisk_copy_to_pages(struct vmo *vmo, const void *src, size_t bytes)
+{
+    size_t offset = 0;
+    for (uint32_t page = 0; offset < bytes; page++) {
+        pfn_t pfn = vmo_peek_page(vmo, page);
+        if (pfn == PFN_NONE)
+            break;
+        size_t chunk = bytes - offset;
+        if (chunk > PAGE_SIZE)
+            chunk = PAGE_SIZE;
+        memcpy(pfn_to_virt(pfn), (const uint8_t *)src + offset, chunk);
+        offset += chunk;
+    }
+}
+
+static void udisk_copy_from_pages(struct vmo *vmo, void *dst, size_t bytes)
+{
+    size_t offset = 0;
+    for (uint32_t page = 0; offset < bytes; page++) {
+        pfn_t pfn = vmo_peek_page(vmo, page);
+        if (pfn == PFN_NONE)
+            break;
+        size_t chunk = bytes - offset;
+        if (chunk > PAGE_SIZE)
+            chunk = PAGE_SIZE;
+        memcpy((uint8_t *)dst + offset, pfn_to_virt(pfn), chunk);
+        offset += chunk;
+    }
+}
+
+#define UDISK_BOUNCE_MAX (128U << 10)
+
+/* With an IOMMU-backed capability the device sees only the bounce buffer's
+ * IOVA, never a kernel direct-map address.  Without one the historical
+ * physical-DMA contract is retained for MMIO virtio backends. */
+static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
+                    int dir)
+{
+    if (count > SIZE_MAX / 512U)
+        return -1;
+    size_t bytes = count * 512U;
+
+    struct a20_device_cap *cap = NULL;
+    uint64_t flags = spin_lock_irqsave(&u->lock);
+    if (u->device_cap) {
+        cap = u->device_cap;
+        device_cap_get(cap);
+    }
+    spin_unlock_irqrestore(&u->lock, flags);
+    if (!cap)
+        return udisk_submit(u, lba, count, dir,
+                            (uint64_t)va_to_pa(buf));
+
+    if (!bytes || bytes > UDISK_BOUNCE_MAX) {
+        device_cap_put(cap);
+        return -1;
+    }
+    struct vmo *bounce = NULL;
+    if (vmo_create_resident(bytes, NULL, &bounce)) {
+        device_cap_put(cap);
+        return -1;
+    }
+    uint64_t iova = 0;
+    int owner = device_cap_owner_pid(cap);
+    int map_ret = owner > 0
+        ? device_cap_map_dma(cap, bounce, owner, &iova)
+        : -EINVAL;
+    if (map_ret < 0) {
+        vmo_release(bounce);
+        device_cap_put(cap);
+        /* A capability on a platform without an IOMMU route cannot expose
+         * the bounce buffer as an IOVA, but the legacy physical-DMA
+         * contract for this MMIO device is still valid.  Never widen that
+         * fallback to rights or lifetime failures. */
+        if (map_ret == -EOPNOTSUPP)
+            return udisk_submit(u, lba, count, dir,
+                                (uint64_t)va_to_pa(buf));
+        return -1;
+    }
+    if (dir)
+        udisk_copy_to_pages(bounce, buf, bytes);
+    int ret = udisk_submit(u, lba, count, dir, iova);
+    if (!ret && !dir)
+        udisk_copy_from_pages(bounce, buf, bytes);
+    (void)device_cap_unmap_dma(cap, bounce);
+    vmo_release(bounce);
+    device_cap_put(cap);
+    return ret;
+}
+
 static int udisk_read_sector(block_dev_t *dev, uint64_t lba, void *buf, size_t count)
 {
     udisk_inst_t *u = (udisk_inst_t *)dev->priv;
@@ -188,10 +335,15 @@ static int udisk_write_sector(block_dev_t *dev, uint64_t lba, const void *buf, s
 
 block_dev_t *udisk_get_dev(void)
 {
-    for (int i = 0; i < UDISK_MAX_INST; i++)
-        if (g_insts[i].active)
-            return &g_insts[i].bdev;
-    return NULL;
+    mutex_lock(&g_udisk_lock);
+    block_dev_t *result = NULL;
+    for (udisk_inst_t *u = g_insts; u; u = u->next)
+        if (u->active) {
+            result = &u->bdev;
+            break;
+        }
+    mutex_unlock(&g_udisk_lock);
+    return result;
 }
 
 static void udisk_wake(udisk_inst_t *u)
@@ -201,7 +353,8 @@ static void udisk_wake(udisk_inst_t *u)
 
 /* Attach a driver's ring VMO: create the doorbell pair, bind the device. */
 int udisk_attach(struct vmo *vmo, uint64_t capacity,
-                 a20_channel_ep_t **out_doorbell, int owner_pid)
+                 a20_channel_ep_t **out_doorbell, uint32_t *out_instance,
+                 struct a20_device_cap *device_cap, int owner_pid)
 {
     udisk_ring_t *ring = (udisk_ring_t *)pfn_to_virt(vmo_peek_page(vmo, 0));
     if (!ring)
@@ -216,8 +369,8 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
     /* Re-attach path: replace ring/doorbell on the surviving instance so
      * the block_dev (and any mount built on it) keeps working.  Pending
      * requests were already failed at driver exit. */
-    for (int i = 0; i < UDISK_MAX_INST; i++) {
-        udisk_inst_t *u = &g_insts[i];
+    mutex_lock(&g_udisk_lock);
+    for (udisk_inst_t *u = g_insts; u; u = u->next) {
         if (!u->active || !u->driver_dead || u->capacity != capacity)
             continue;
         memset(ring, 0, PAGE_SIZE);
@@ -230,25 +383,34 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
         u->in_flight = 0;
         u->owner_pid = owner_pid;
         u->driver_dead = 0;
+        struct a20_device_cap *old_cap = u->device_cap;
+        u->device_cap = device_cap;
+        if (device_cap)
+            device_cap_get(device_cap);
         spin_unlock_irqrestore(&u->lock, flags);
+        if (old_cap)
+            device_cap_put(old_cap);
         a20_objstat_add(&g_a20_objstats.channel_eps, 1);
         klog(KLOG_INFO, "udisk: re-attached pid=%d capacity=%lu\n",
              owner_pid, (unsigned long)capacity);
+        mutex_unlock(&g_udisk_lock);
+        if (out_instance)
+            *out_instance = u->instance;
         *out_doorbell = ubd_ep;
         return 0;
     }
 
     /* Fresh instance. */
-    udisk_inst_t *u = NULL;
-    for (int i = 0; i < UDISK_MAX_INST; i++) {
-        if (!g_insts[i].active) { u = &g_insts[i]; break; }
-    }
+    udisk_inst_t *u = kcalloc(1, sizeof(*u));
     if (!u) {
+        mutex_unlock(&g_udisk_lock);
         a20_channel_ep_release(ep0);
         a20_channel_ep_release(ubd_ep);
         return -1;
     }
-    memset(u, 0, sizeof(*u));
+    u->instance = ++g_udisk_instance_seq;
+    u->next = g_insts;
+    g_insts = u;
 
     spin_init(&u->lock);
     wait_queue_init(&u->waiters);
@@ -261,6 +423,10 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
     u->in_flight = 0;
     u->owner_pid = owner_pid;
     u->active = 1;
+    if (device_cap) {
+        u->device_cap = device_cap;
+        device_cap_get(device_cap);
+    }
     u->bdev.read_sector = udisk_read_sector;
     u->bdev.write_sector = udisk_write_sector;
     u->bdev.capacity = capacity;
@@ -273,14 +439,23 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
 
 #ifndef BRINGUP
     /* Auto-mount in a kernel thread so attach returns to the driver
-     * immediately (mount probing blocks on reads the driver must serve). */
-    if (!g_udisk_mounted && !g_mount_target) {
-        g_mount_target = u;
-        if (proc_alloc(udisk_mount_kthread) < 0)
-            g_mount_target = NULL;
+     * immediately (mount probing blocks on reads the driver must serve).
+     * One worker drains a queue, so any number of instances may attach. */
+    u->mount_next = g_mount_queue;
+    g_mount_queue = u;
+    if (!g_mount_thread_running) {
+        g_mount_thread_running = 1;
+        if (proc_alloc(udisk_mount_kthread) < 0) {
+            g_mount_thread_running = 0;
+            g_mount_queue = u->mount_next;
+            u->mount_next = NULL;
+        }
     }
 #endif
 
+    mutex_unlock(&g_udisk_lock);
+    if (out_instance)
+        *out_instance = u->instance;
     *out_doorbell = ubd_ep;
     return 0;
 }
@@ -294,8 +469,8 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
  */
 void udisk_task_exit(int pid)
 {
-    for (int i = 0; i < UDISK_MAX_INST; i++) {
-        udisk_inst_t *u = &g_insts[i];
+    mutex_lock(&g_udisk_lock);
+    for (udisk_inst_t *u = g_insts; u; u = u->next) {
         if (!u->active || u->owner_pid != pid)
             continue;
         uint64_t flags = spin_lock_irqsave(&u->lock);
@@ -311,29 +486,57 @@ void udisk_task_exit(int pid)
             }
         }
         u->driver_dead = 1;
+        struct a20_device_cap *cap = u->device_cap;
+        u->device_cap = NULL;
         spin_unlock_irqrestore(&u->lock, flags);
+        if (cap)
+            device_cap_put(cap);
         wait_queue_wake_all(&u->waiters, 0, PROC_WAKE_EVENT);
         klog(KLOG_WARN, "udisk: driver pid=%d exited; requests failed\n",
              pid);
     }
+    mutex_unlock(&g_udisk_lock);
+}
+
+static int udisk_complete_locked(udisk_inst_t *u, uint32_t n_done)
+{
+    if (!u || !u->active || !u->doorbell)
+        return -1;
+    if (n_done) {
+        uint64_t flags = spin_lock_irqsave(&u->lock);
+        if (u->in_flight >= n_done)
+            u->in_flight -= n_done;
+        else
+            u->in_flight = 0;
+        spin_unlock_irqrestore(&u->lock, flags);
+    }
+    udisk_wake(u);
+    return 0;
+}
+
+int udisk_complete_instance(int pid, uint32_t instance, uint32_t n_done)
+{
+    mutex_lock(&g_udisk_lock);
+    int ret = -1;
+    for (udisk_inst_t *u = g_insts; u; u = u->next)
+        if ((pid <= 0 || u->owner_pid == pid) && u->instance == instance) {
+            ret = udisk_complete_locked(u, n_done);
+            break;
+        }
+    mutex_unlock(&g_udisk_lock);
+    return ret;
 }
 
 int udisk_complete(int pid, uint32_t n_done)
 {
-    (void)pid;
-    for (int i = 0; i < UDISK_MAX_INST; i++) {
-        if (g_insts[i].active && g_insts[i].doorbell) {
-            if (n_done) {
-                uint64_t flags = spin_lock_irqsave(&g_insts[i].lock);
-                if (g_insts[i].in_flight >= n_done)
-                    g_insts[i].in_flight -= n_done;
-                else
-                    g_insts[i].in_flight = 0;
-                spin_unlock_irqrestore(&g_insts[i].lock, flags);
-            }
-            udisk_wake(&g_insts[i]);
-            return 0;
+    mutex_lock(&g_udisk_lock);
+    int ret = -1;
+    for (udisk_inst_t *u = g_insts; u; u = u->next)
+        if (u->active && u->doorbell &&
+            (pid <= 0 || u->owner_pid == pid)) {
+            ret = udisk_complete_locked(u, n_done);
+            break;
         }
-    }
-    return -1;
+    mutex_unlock(&g_udisk_lock);
+    return ret;
 }

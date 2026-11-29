@@ -1,7 +1,7 @@
 name = "surface-laptop-7-gui"
 description = "Surface Laptop 7 13.8-inch GOP DRM/KMS and touchscreen bring-up"
 arch = "aarch64"
-board = "arm-pc"
+board = "aarch64-efi"
 abi = "linux"
 
 [kernel]

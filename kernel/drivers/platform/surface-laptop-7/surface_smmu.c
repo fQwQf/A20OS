@@ -6,6 +6,7 @@
 #include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_register.h"
+#include "drivers/iommu.h"
 #include "mm/slab.h"
 #include "surface_smmu.h"
 
@@ -310,7 +311,7 @@ static int program_stream(struct surface_smmu_route *route)
     return rc;
 }
 
-int surface_smmu_activate(struct surface_smmu_route *route)
+static int surface_smmu_activate(struct surface_smmu_route *route)
 {
     if (!route->dma.activate)
         return -EINVAL;
@@ -326,7 +327,7 @@ int surface_smmu_activate(struct surface_smmu_route *route)
     return rc;
 }
 
-void surface_smmu_report_fault(const struct surface_smmu_route *route)
+static void surface_smmu_report_fault(const struct surface_smmu_route *route)
 {
     if (!route->stream_modified)
         return;
@@ -364,7 +365,7 @@ static int restore_stream(struct surface_smmu_route *route)
     return rc;
 }
 
-int surface_smmu_release(struct surface_smmu_route *route)
+static int surface_smmu_release(struct surface_smmu_route *route)
 {
     if (!route->slot_claimed)
         return 0;
@@ -528,7 +529,7 @@ static int allocate_tables(struct surface_smmu_route *route, device_t *dev)
     return 0;
 }
 
-int surface_smmu_prepare(struct surface_smmu_route *route, device_t *dev,
+static int surface_smmu_prepare(struct surface_smmu_route *route, device_t *dev,
                          struct surface_smmu_controller *smmu, uint16_t sid)
 {
     if (route->slot_claimed)
@@ -631,19 +632,76 @@ int surface_smmu_prepare(struct surface_smmu_route *route, device_t *dev,
     return 0;
 }
 
-int surface_smmu_get(device_t *consumer, device_t *provider,
-                     struct surface_smmu_controller **out)
+static int surface_smmu_stream_attach(void *context, struct device *consumer,
+                                      uint32_t stream_id, int owner,
+                                      void **out)
 {
-    if (!provider)
+    (void)owner;
+    if (!context || !out || stream_id > 0xffffU)
         return -EINVAL;
-    if (!provider->drv_priv)
-        return -EPROBE_DEFER;
-    int rc = device_add_dependency(consumer, provider);
-    if (rc)
+    struct surface_smmu_route *route = kcalloc(1, sizeof(*route));
+    if (!route)
+        return -ENOMEM;
+    route->log_prefix = "[SURFACE-IOMMU]";
+    int rc = surface_smmu_prepare(route, consumer, context, (uint16_t)stream_id);
+    if (rc) {
+        kfree(route);
         return rc;
-    *out = provider->drv_priv;
+    }
+    *out = route;
     return 0;
 }
+
+static int surface_smmu_stream_activate(void *domain)
+{
+    return surface_smmu_activate(domain);
+}
+
+static int surface_smmu_stream_detach(void *domain)
+{
+    struct surface_smmu_route *route = domain;
+    if (!route)
+        return -EINVAL;
+    int rc = surface_smmu_release(route);
+    if (!rc)
+        kfree(route);
+    return rc;
+}
+
+static int surface_smmu_stream_fault(void *domain, struct iommu_fault *fault)
+{
+    if (!domain || !fault)
+        return -EINVAL;
+    *fault = (struct iommu_fault){0};
+    surface_smmu_report_fault(domain);
+    return 0;
+}
+
+static int surface_smmu_stream_dma(void *domain, void **base, void **dma_handle,
+                                   uint64_t *address, size_t *size)
+{
+    struct surface_smmu_route *route = domain;
+    if (!route || !base)
+        return -EINVAL;
+    if (!route->dma.base)
+        return -ENODEV;
+    *base = route->dma.base;
+    if (dma_handle)
+        *dma_handle = &route->dma;
+    if (address)
+        *address = route->dma_pa;
+    if (size)
+        *size = XHCI_PLATFORM_DMA_BYTES;
+    return 0;
+}
+
+static const struct iommu_stream_ops surface_smmu_stream_ops = {
+    .attach = surface_smmu_stream_attach,
+    .activate = surface_smmu_stream_activate,
+    .detach = surface_smmu_stream_detach,
+    .fault_poll = surface_smmu_stream_fault,
+    .dma_info = surface_smmu_stream_dma,
+};
 
 static int surface_smmu_probe(device_t *dev)
 {
@@ -653,25 +711,40 @@ static int surface_smmu_probe(device_t *dev)
     volatile uint8_t *registers = device_map_resource(dev, res);
     if (!registers)
         return -ENXIO;
-    struct surface_smmu_controller *smmu = kmalloc(sizeof(*smmu));
+    struct surface_smmu_controller *smmu = kcalloc(1, sizeof(*smmu));
     if (!smmu)
         return -ENOMEM;
     *smmu = (struct surface_smmu_controller){
         .registers = registers, .size = res->end - res->start + 1U,
     };
+    int rc = iommu_stream_provider_register(dev, SURFACE_SMMU_PROVIDER,
+                                            &surface_smmu_stream_ops, smmu);
+    if (rc) {
+        kfree(smmu);
+        return rc;
+    }
     dev->drv_priv = smmu;
     return 0;
 }
 
 static int surface_smmu_remove(device_t *dev)
 {
+    if (dev->drv_priv) {
+        int rc = iommu_stream_provider_unregister(SURFACE_SMMU_PROVIDER);
+        if (rc)
+            return rc;
+    }
     kfree(dev->drv_priv);
     dev->drv_priv = NULL;
     return 0;
 }
 
 static const firmware_device_id_t smmu_ids[] = {
-    {.id = "a20,romulus13-apps-smmu"}, {0},
+    {.id = "qcom,x1e80100-smmu-500"},
+    {.id = "qcom,smmu-500"},
+    {.id = "arm,mmu-500"},
+    {.id = "a20,romulus13-apps-smmu"},
+    {0},
 };
 static const driver_t surface_smmu_driver = {
     .name = "surface-apps-smmu", .bus = &platform_bus, .firmware_ids = smmu_ids,

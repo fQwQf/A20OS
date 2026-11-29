@@ -856,8 +856,13 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     uint16_t slot = req->head;
 
     paddr_t pa = flush ? 0 : va_to_pa(buf);
+#ifdef CONFIG_DRIVER_MODULE
+    uint64_t range_end = flush ? 0 : drv_dma_range_end(pa);
+#else
     const pfa_range_t *range = flush ? NULL : pfa_range_for_pa(pa);
-    int direct_dma = range && bytes <= range->end - pa;
+    uint64_t range_end = range ? range->end : 0;
+#endif
+    int direct_dma = range_end && bytes <= range_end - pa;
     if (!flush && !direct_dma && bytes > VIRTIO_BLK_BOUNCE_BYTES) {
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
         (void)a20_virtio_blk_queue_cancel(&inst->queue_state, req->queue_slot);

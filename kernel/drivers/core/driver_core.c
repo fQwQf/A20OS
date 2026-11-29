@@ -27,6 +27,13 @@
 #define DEVICE_INITIAL_CAP  64
 #define BUS_INITIAL_CAP     8
 
+/* Optional driver-store hook; the weak default keeps embedded builds free of
+ * the manager (and of filesystem/process dependencies). */
+__attribute__((weak)) void driver_manager_device_added(device_t *dev)
+{
+    (void)dev;
+}
+
 /* DRIVER_CORE_CONCURRENCY_MODEL: registry arrays and count fields are protected
  * by driver_core_lock. Probe/remove callbacks run after binding decisions and
  * must leave dev->drv/dev->state consistent on failure. */
@@ -227,13 +234,53 @@ struct device_probe {
     device_t *device;
     driver_t *driver;
     bool remove_on_error;
+    struct task_t *owner;       /* task that entered probe(), or NULL at boot */
+    unsigned cpu;
     struct device_probe *previous;
 };
 static struct device_probe *device_probes;
-static bool device_probe_active(device_t *dev) {
+/* Probe records are stack objects belonging to independently probing CPUs.
+ * The core registry mutex no longer excludes them, so list membership and
+ * lookups use this short-held spinlock. */
+static spinlock_t g_probe_records_lock = SPINLOCK_INIT;
+
+static struct device_probe *device_probe_find_locked(device_t *dev)
+{
+    struct task_t *owner = proc_current();
+    unsigned cpu = cpu_current_id();
     for (struct device_probe *at = device_probes; at; at = at->previous)
-        if (at->device == dev) return true;
-    return false;
+        if (at->device == dev && at->owner == owner && at->cpu == cpu)
+            return at;
+    return NULL;
+}
+
+static bool device_probe_active(device_t *dev) {
+    uint64_t flags = spin_lock_irqsave(&g_probe_records_lock);
+    bool active = false;
+    for (struct device_probe *at = device_probes; at; at = at->previous)
+        if (at->device == dev) { active = true; break; }
+    spin_unlock_irqrestore(&g_probe_records_lock, flags);
+    return active;
+}
+
+static void device_probe_record(struct device_probe *probe)
+{
+    uint64_t flags = spin_lock_irqsave(&g_probe_records_lock);
+    probe->previous = device_probes;
+    device_probes = probe;
+    spin_unlock_irqrestore(&g_probe_records_lock, flags);
+}
+
+static void device_probe_forget(struct device_probe *probe)
+{
+    uint64_t flags = spin_lock_irqsave(&g_probe_records_lock);
+    for (struct device_probe **at = &device_probes; *at; at = &(*at)->previous) {
+        if (*at != probe)
+            continue;
+        *at = probe->previous;
+        break;
+    }
+    spin_unlock_irqrestore(&g_probe_records_lock, flags);
 }
 static bool device_removal_active(device_t *dev) {
     for (struct device_removal *at = device_removals; at; at = at->previous)
@@ -640,13 +687,15 @@ bool device_is_registered(const device_t *dev) {
 int device_probe_use_remove(device_t *dev) {
     if (!dev) return -EINVAL;
     driver_ops_lock();
-    struct device_probe *probe = device_probes;
+    uint64_t flags = spin_lock_irqsave(&g_probe_records_lock);
+    struct device_probe *probe = device_probe_find_locked(dev);
     int ret = -EINVAL;
-    if (probe && probe->device == dev && probe->driver == dev->drv) {
+    if (probe && probe->driver == dev->drv) {
         ret = !device_is_registered(dev) ? -ENODEV :
               !probe->driver->remove ? -EOPNOTSUPP : 0;
         if (!ret) probe->remove_on_error = true;
     }
+    spin_unlock_irqrestore(&g_probe_records_lock, flags);
     driver_ops_unlock();
     return ret;
 }
@@ -656,9 +705,14 @@ int device_add_protocol(device_t *dev, const struct driver_protocol_descriptor *
     if (!dev || !descriptor || !descriptor->info.id || !descriptor->info.version ||
         !descriptor->info.ops_size || !descriptor->ops) return -EINVAL;
     driver_ops_lock();
-    struct device_probe *probe = device_probes;
+    uint64_t probe_flags = spin_lock_irqsave(&g_probe_records_lock);
+    struct device_probe *probe = device_probe_find_locked(dev);
     int ret = -EINVAL;
-    if (!probe || probe->device != dev || probe->driver != dev->drv) goto done;
+    if (!probe || probe->driver != dev->drv) {
+        spin_unlock_irqrestore(&g_probe_records_lock, probe_flags);
+        goto done;
+    }
+    spin_unlock_irqrestore(&g_probe_records_lock, probe_flags);
     if (!device_is_registered(dev)) { ret = -ENODEV; goto done; }
     if (dev->drv->class_ops && descriptor->info.id == driver_protocol_class_id(dev->drv->class_type)) {
         ret = -EEXIST; goto done;
@@ -685,10 +739,12 @@ done:
 int device_add_remove_prepare(device_t *dev, int (*prepare)(void *), void *context) {
     if (!dev || !prepare) return -EINVAL;
     driver_ops_lock();
-    struct device_probe *probe = device_probes;
+    uint64_t probe_flags = spin_lock_irqsave(&g_probe_records_lock);
+    struct device_probe *probe = device_probe_find_locked(dev);
+    bool remove_on_error = probe && probe->remove_on_error;
     int ret = -EINVAL;
-    if (probe && probe->device == dev && probe->driver == dev->drv &&
-        probe->remove_on_error) {
+    spin_unlock_irqrestore(&g_probe_records_lock, probe_flags);
+    if (probe && probe->driver == dev->drv && remove_on_error) {
         ret = device_is_registered(dev) ? 0 : -ENODEV;
         if (!ret) {
             struct device_resource_action *action = kmalloc(sizeof(*action));
@@ -708,22 +764,28 @@ int device_add_execution_action(device_t *dev, int (*stop)(void *),
                                 void (*release)(void *), void *context) {
     if (!dev || !stop) return -EINVAL;
     driver_ops_lock();
-    struct device_probe *probe = device_probes;
+    uint64_t probe_flags = spin_lock_irqsave(&g_probe_records_lock);
+    struct device_probe *probe = device_probe_find_locked(dev);
     int ret = -EINVAL;
-    if (probe && probe->device == dev && probe->driver == dev->drv) {
+    bool arm = false;
+    if (probe && probe->driver == dev->drv) {
         ret = !device_is_registered(dev) ? -ENODEV :
               !probe->driver->remove ? -EOPNOTSUPP : 0;
         if (!ret) {
             /* Arm rollback before allocation: OOM must not select legacy
              * failed-probe resource release after hardware initialization. */
             probe->remove_on_error = true;
-            struct device_resource_action *action = kmalloc(sizeof(*action));
-            if (!action) ret = -ENOMEM;
-            else {
-                *action = (struct device_resource_action){.stop = stop,
-                    .release = release, .data = context, .next = dev->resource_actions};
-                dev->resource_actions = action;
-            }
+            arm = true;
+        }
+    }
+    spin_unlock_irqrestore(&g_probe_records_lock, probe_flags);
+    if (arm) {
+        struct device_resource_action *action = kmalloc(sizeof(*action));
+        if (!action) ret = -ENOMEM;
+        else {
+            *action = (struct device_resource_action){.stop = stop,
+                .release = release, .data = context, .next = dev->resource_actions};
+            dev->resource_actions = action;
         }
     }
     driver_ops_unlock();
@@ -912,7 +974,9 @@ static void release_dependencies(device_t *dev) {
 /* Called with the lifecycle mutex held. Consumers are quiesced before any
  * provider resource is released; the acyclic link graph bounds recursion. */
 static int device_unbind(device_t *dev) {
-    if (device_removal_active(dev) || device_probe_active(dev)) return -EBUSY;
+    if (device_removal_active(dev) || device_probe_active(dev) ||
+        __atomic_load_n(&dev->probe_active, __ATOMIC_ACQUIRE))
+        return -EBUSY;
     struct device_removal removal = {dev, device_removals};
     device_removals = &removal;
     int result = 0;
@@ -972,12 +1036,13 @@ static int device_unbind(device_t *dev) {
     if (dev->state != DEV_STATE_REMOVING) {
         dev->state = DEV_STATE_REMOVING;
         class_device_mark_offline(dev);
+        mutex_lock(&dev->lifecycle_lock);
         if (drv && drv->quiesce)
             drv->quiesce(dev);
         class_device_unpublish(dev);
-    }
-    if (drv && drv->remove) {
-        int ret = drv->remove(dev);
+        int remove_ret = drv && drv->remove ? drv->remove(dev) : 0;
+        mutex_unlock(&dev->lifecycle_lock);
+        int ret = remove_ret;
         if (ret) {
             ret = ret < 0 ? ret : -EIO;
             kerr("[DRIVER] remove '%s' from '%s' failed: %d; binding retained\n",
@@ -1012,10 +1077,27 @@ static int driver_probe_bound_device_impl(driver_t *drv, device_t *dev) {
         dev->state = prepared == -EPROBE_DEFER ? DEV_STATE_DEFERRED : DEV_STATE_UNINIT;
         return prepared;
     }
-    struct device_probe probe = {dev, drv, false, device_probes};
-    device_probes = &probe;
+    /* The per-device lifecycle lock is the object-local probe gate; the global
+     * registry mutex is dropped so independent devices probe in parallel.
+     * probe_active makes teardown fail closed instead of waiting on a probe
+     * callback that may itself need a registry API. */
+    struct device_probe probe = {
+        .device = dev,
+        .driver = drv,
+        .remove_on_error = false,
+        .owner = proc_current(),
+        .cpu = cpu_current_id(),
+        .previous = NULL,
+    };
+    __atomic_store_n(&dev->probe_active, 1U, __ATOMIC_RELEASE);
+    device_probe_record(&probe);
+    driver_ops_unlock();
+    mutex_lock(&dev->lifecycle_lock);
     int ret = drv->probe ? drv->probe(dev) : 0;
-    device_probes = probe.previous;
+    mutex_unlock(&dev->lifecycle_lock);
+    driver_ops_lock();
+    device_probe_forget(&probe);
+    __atomic_store_n(&dev->probe_active, 0U, __ATOMIC_RELEASE);
     if (ret && probe.remove_on_error) {
         int original = ret < 0 ? ret : -EIO;
         dev->probe_error = original;
@@ -1074,6 +1156,7 @@ static int driver_probe_bound_device(driver_t *drv, device_t *dev) {
  * ============================================================ */
 void driver_core_init(void) {
     spin_init(&g_driver_core_lock);
+    spin_init(&g_probe_records_lock);
     mutex_init(&g_driver_core_ops);
     g_driver_count = 0;
     g_driver_cap   = DRIVER_INITIAL_CAP;
@@ -1323,6 +1406,7 @@ int device_register(device_t *dev) {
     dev->state = DEV_STATE_UNINIT;
 #endif
     if (held_parent) dev->parent_reference = held_parent;
+    mutex_init(&dev->lifecycle_lock);
     if (!dev->references) __atomic_store_n(&dev->references, 1, __ATOMIC_RELAXED);
     if (!device_get(dev)) panic("registering retired device");
     spin_unlock_irqrestore(&g_driver_core_lock, flags);
@@ -1394,6 +1478,11 @@ int device_hotplug(device_t *dev, int event)
         int ret = device_register(dev);
         if (ret == 0 && dev->bus && dev->bus->hotplug)
             dev->bus->hotplug(dev, BUS_EVENT_ADD);
+        /* A device published without a bound driver may have a package in
+         * the runtime store.  Ask the manager after the lifecycle lock has
+         * been released so module registration can probe normally. */
+        if (ret == 0 && !dev->drv)
+            driver_manager_device_added(dev);
         return ret;
     }
     if (event == BUS_EVENT_REMOVE) {
@@ -1581,15 +1670,24 @@ device_t *device_find_get_by_firmware_id(const char *id) {
     driver_ops_unlock();
     return found;
 }
-device_t *device_find_get_by_mmio(uint64_t physical) {
+device_t *device_find_get_by_mmio_bus(uint64_t physical,
+                                      const bus_type_t *bus) {
     device_t *found = NULL;
     driver_ops_lock();
     for (int i = 0; i < g_device_count; i++) {
+        if (bus && g_devices[i]->bus != bus)
+            continue;
         resource_t *resource = device_get_resource(g_devices[i], RES_MMIO, 0);
-        if (resource && resource->start == physical) { found = device_get(g_devices[i]); break; }
+        if (resource && resource->start == physical) {
+            found = device_get(g_devices[i]);
+            break;
+        }
     }
     driver_ops_unlock();
     return found;
+}
+device_t *device_find_get_by_mmio(uint64_t physical) {
+    return device_find_get_by_mmio_bus(physical, NULL);
 }
 int driver_device_count(void) { return g_device_count; }
 void driver_lifecycle_begin(void) { driver_ops_lock(); }
@@ -1614,24 +1712,55 @@ void driver_discovery_end(void) {
     discovery_depth--;
     driver_ops_unlock();
 }
+/* Pinned snapshot of the device registry.  Probe callbacks now run without
+ * the registry mutex, so a loop that re-reads g_devices across a probe could
+ * observe a reallocated backing array.  References keep every entry alive
+ * until the caller drops them, even if another CPU unregisters one. */
+static device_t **driver_device_snapshot(int *out_count)
+{
+    *out_count = 0;
+    uint64_t flags = spin_lock_irqsave(&g_driver_core_lock);
+    int cap = g_device_count;
+    device_t **snapshot = cap ? kmalloc(sizeof(*snapshot) * (size_t)cap) : NULL;
+    int n = 0;
+    if (snapshot) {
+        for (int i = 0; i < cap; i++)
+            if (device_get(g_devices[i]))
+                snapshot[n++] = g_devices[i];
+    }
+    spin_unlock_irqrestore(&g_driver_core_lock, flags);
+    *out_count = n;
+    return snapshot;
+}
+
+static void driver_device_snapshot_free(device_t **snapshot, int count)
+{
+    for (int i = 0; i < count; i++)
+        device_put(snapshot[i]);
+    kfree(snapshot);
+}
+
 int driver_retry_deferred(void) {
     int total = 0, progress;
     static int retrying;
     driver_ops_lock();
     if (discovery_depth || retrying) { driver_ops_unlock(); return 0; }
     retrying = 1;
+    int count = 0;
+    device_t **snapshot = driver_device_snapshot(&count);
     /* Normally each pass binds at least one of this finite device set. A
      * callback may mutate that set; bound retries even in that case. */
-    unsigned passes = (unsigned)g_device_count + 1;
+    unsigned passes = (unsigned)count + 1;
     do {
         progress = 0;
-        for (int i = 0; i < g_device_count; i++) {
-            device_t *dev = g_devices[i];
+        for (int i = 0; i < count; i++) {
+            device_t *dev = snapshot[i];
             if (!dev->drv && dev->probe_error == -EPROBE_DEFER && !bus_probe_device(dev)) {
                 progress++; total++;
             }
         }
     } while (progress && --passes);
+    driver_device_snapshot_free(snapshot, count);
     retrying = 0;
     driver_ops_unlock();
     return total;
@@ -1639,15 +1768,15 @@ int driver_retry_deferred(void) {
 
 void driver_probe_all(void) {
     int probed = 0;
-    driver_ops_lock();
-    for (int i = 0; i < g_device_count; i++) {
-        device_t *dev = g_devices[i];
-        if (dev->drv) continue;
-        if (bus_probe_device(dev) == 0)
+    int count = 0;
+    device_t **snapshot = driver_device_snapshot(&count);
+    for (int i = 0; i < count; i++) {
+        device_t *dev = snapshot[i];
+        if (!dev->drv && bus_probe_device(dev) == 0)
             probed++;
     }
+    driver_device_snapshot_free(snapshot, count);
     probed += driver_retry_deferred();
-    driver_ops_unlock();
     kinfo("[DRIVER] probe_all: %d devices probed\n", probed);
 }
 

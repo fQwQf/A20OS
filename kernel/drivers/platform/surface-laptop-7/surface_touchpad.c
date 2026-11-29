@@ -43,7 +43,11 @@ static int touchpad_probe(device_t *dev)
 }
 
 static const firmware_device_id_t touchpad_ids[] = {
-    {.id = "a20,romulus13-touchpad"}, {0},
+    /* Standard SPI-HID binding; the a20 id describes the ACPI-only fallback
+     * device that also carries the QUP/GPI/clock/GPIO windows. */
+    {.id = "hid-over-spi"},
+    {.id = "a20,romulus13-touchpad"},
+    {0},
 };
 static driver_t touchpad_driver = {
     .name = "surface-touchpad", .bus = &platform_bus, .firmware_ids = touchpad_ids,

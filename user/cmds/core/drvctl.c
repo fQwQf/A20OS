@@ -27,6 +27,10 @@
 #define A20_DRIVER_ABI               13U
 #define A20_DRIVER_ABI_SDK_V1        0x00010001U
 #define A20_DRIVER_MAX_MATCH 4
+/* kernel/include/core/syscall_nr.h: A20 Linux-ABI extension. */
+#ifndef SYS_a20_driver_activate
+#define SYS_a20_driver_activate 925
+#endif
 
 /* Byte layout mirrors kernel/include/drivers/driver_descriptor.h
  * (a20_driver_descriptor_t).  All fields are 4-byte aligned, so the C
@@ -222,28 +226,18 @@ static int store_path(char *out, size_t cap, const char *name)
     return n > 0 && (size_t)n < cap ? 0 : -1;
 }
 
-static int activate_path(const char *path, const a20_driver_desc_t *desc)
+/* Ask driver_manager to load/register the installed package in this boot.
+ * The manager resolves the runtime or distro store and handles both kernel
+ * modules and user-service packages, so install no longer has to wait for
+ * the next driver_manager_init(). */
+static int activate_name(const char *name)
 {
-    if (desc->placement != 1) {
-        fprintf(stderr, "drvctl: %s is a user-service package; start via "
-                "service manager\n", path);
-        return 5;
-    }
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        fprintf(stderr, "drvctl: open %s failed: %s\n", path,
+    if (syscall(SYS_a20_driver_activate, name) < 0) {
+        fprintf(stderr, "drvctl: activate %s failed: %s\n", name,
                 strerror(errno));
-        return 5;
-    }
-    long rc = syscall(SYS_finit_module, fd, "", 0);
-    int saved_errno = errno;
-    close(fd);
-    if (rc < 0) {
-        fprintf(stderr, "drvctl: activate %s failed: %s\n", path,
-                strerror(saved_errno));
         return 6;
     }
-    printf("DRVCTL: activated %s\n", path);
+    printf("DRVCTL: activated %s\n", name);
     return 0;
 }
 
@@ -257,7 +251,7 @@ static int activate_package(const char *name)
         fprintf(stderr, "drvctl: %s has no valid .a20drv descriptor\n", dst);
         return 2;
     }
-    return activate_path(dst, &desc);
+    return activate_name(name);
 }
 
 static int install_package(const char *module, const char *name, int activate)
@@ -288,10 +282,10 @@ static int install_package(const char *module, const char *name, int activate)
     printf("DRVCTL: staged %s (placement=%s type=%s abi=%s)\n", dst,
            placement_str(desc.placement), type_str(desc.type),
            desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree");
-    if (activate && desc.placement == 1)
-        return activate_path(dst, &desc);
+    if (activate)
+        return activate_name(name);
     if (desc.placement == 2)
-        printf("DRVCTL: user service package available to the driver manager\n");
+        printf("DRVCTL: user service package staged for activation\n");
     return 0;
 }
 
@@ -339,7 +333,7 @@ static int list_packages(void)
                    desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree",
                    desc.match_count);
         else
-            printf("%-40s <invalid descriptor>\n", entry->d_name);
+            printf("%s: invalid descriptor\n", entry->d_name);
     }
     closedir(dir);
     return 0;

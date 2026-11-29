@@ -534,7 +534,9 @@ static int wifi_prepare_boot(struct wcn_probe_state *probe, struct surface_wcn_s
         PCIE_PCS, PCIE_REF, PCIE_PARF,
     };
     for (unsigned i = 0; i < WCN_PLAT_COUNT; i++) {
-        if (i == WCN_PLAT_VOTES || i == WCN_PLAT_PLL) continue;
+        if (i == WCN_PLAT_VOTES || i == WCN_PLAT_PLL ||
+            i == WCN_PLAT_RESETS)
+            continue; /* provided by the generic clk/reset frameworks */
         state->platform.base[i] = map_region(probe, platform_regions[i]);
         if (!state->platform.base[i]) return -ENXIO;
     }
@@ -609,6 +611,7 @@ static int wcn_probe(device_t *dev)
     if (!state)
         return -ENOMEM;
     state->dev = dev;
+    state->platform.dev = dev;
     rc = device_add_execution_action(dev, wcn_stop_worker, wcn_release, state);
     if (rc) {
         kfree(state);

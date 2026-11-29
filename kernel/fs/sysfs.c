@@ -172,6 +172,133 @@ static int sysfs_gpu_path(char *buf, size_t size, const char *suffix)
     return n >= 0 && (size_t)n < size ? n : -ENAMETOOLONG;
 }
 
+static int sysfs_gpu_names_at(unsigned index, char *root, size_t root_sz,
+                              char *name, size_t name_sz)
+{
+    class_device_t *cdev =
+        class_device_get_by_index(DEV_CLASS_DISPLAY, index);
+    if (!cdev)
+        return -ENODEV;
+    int result = sysfs_gpu_names_for_device(cdev->dev, root, root_sz,
+                                            name, name_sz);
+    class_device_put(cdev);
+    return result;
+}
+
+static int sysfs_gpu_path_at(unsigned index, char *buf, size_t size,
+                             const char *suffix)
+{
+    char root[32], name[64];
+    if (sysfs_gpu_names_at(index, root, sizeof(root), name, sizeof(name)) < 0)
+        return -ENODEV;
+    int n = snprintf(buf, size, "/sys/devices/%s/%s%s", root, name, suffix);
+    return n >= 0 && (size_t)n < size ? n : -ENAMETOOLONG;
+}
+
+/* DRM card numbering is the display class index: cardN is class instance N,
+ * renderD(128+N) is its render node.  No table of singleton names exists, so
+ * a second GPU appears without editing sysfs. */
+static int sysfs_parse_uint(const char *text, unsigned *value)
+{
+    if (!text || !*text || !value)
+        return -EINVAL;
+    unsigned result = 0;
+    for (const char *p = text; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return -EINVAL;
+        if (result > (~0U - (unsigned)(*p - '0')) / 10U)
+            return -ERANGE;
+        result = result * 10U + (unsigned)(*p - '0');
+    }
+    *value = result;
+    return 0;
+}
+
+static int sysfs_drm_name_parse(const char *name, unsigned *minor,
+                                int *connector)
+{
+    if (!name || !minor)
+        return -EINVAL;
+    if (connector)
+        *connector = 0;
+    if (strncmp(name, "card", 4) == 0) {
+        const char *p = name + 4;
+        unsigned value;
+        if (sysfs_parse_uint(p, &value) < 0)
+            return -EINVAL;
+        while (*p >= '0' && *p <= '9')
+            p++;
+        if (*p) {
+            if (!connector || strcmp(p, "-Virtual-1") != 0)
+                return -EINVAL;
+            *connector = 1;
+        }
+        *minor = value;
+        return 0;
+    }
+    if (strncmp(name, "renderD", 7) == 0) {
+        unsigned value;
+        if (sysfs_parse_uint(name + 7, &value) < 0 || value < 128U)
+            return -EINVAL;
+        *minor = value;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+static unsigned sysfs_drm_gpu_index(unsigned minor)
+{
+    return minor < 128U ? minor : minor - 128U;
+}
+
+static class_device_t *sysfs_display_nth(unsigned nth)
+{
+    unsigned ordinal = 0;
+    for (;;) {
+        class_device_t *cdev = class_device_get_nth(ordinal++);
+        if (!cdev)
+            return NULL;
+        if (cdev->class_type != DEV_CLASS_DISPLAY) {
+            class_device_put(cdev);
+            continue;
+        }
+        if (nth-- == 0)
+            return cdev;
+        class_device_put(cdev);
+    }
+}
+
+static unsigned sysfs_display_count(void)
+{
+    unsigned count = 0;
+    for (;;) {
+        class_device_t *cdev = sysfs_display_nth(count);
+        if (!cdev)
+            break;
+        class_device_put(cdev);
+        count++;
+    }
+    return count;
+}
+
+static int sysfs_drm_node_online(unsigned minor)
+{
+    class_device_t *cdev =
+        class_device_get_by_index(DEV_CLASS_DISPLAY,
+                                  sysfs_drm_gpu_index(minor));
+    if (!cdev)
+        return 0;
+    class_device_put(cdev);
+    return 1;
+}
+
+static int sysfs_drm_node_name(unsigned minor, char *name, size_t size)
+{
+    int n = minor < 128U ? snprintf(name, size, "card%u", minor)
+                         : snprintf(name, size, "renderD%u", minor);
+    return n >= 0 && (size_t)n < size ? 0 : -ENAMETOOLONG;
+}
+
 static int sysfs_devchar_resolve(uint64_t devt, char *name, size_t name_sz,
                                  uint32_t *type_out)
 {
@@ -197,10 +324,12 @@ static int sysfs_devchar_name(uint64_t devt, char *devname, size_t devname_sz,
     const char *subsystem = NULL;
     char name[CLASS_DEVICE_NAME_MAX];
 
-    if (maj == DRM_MAJOR && (min == 0 || min == 128)) {
+    if (maj == DRM_MAJOR && sysfs_drm_node_online(min)) {
         subsystem = "drm";
-        int n = snprintf(devname, devname_sz, "dri/%s",
-                         min == 0 ? "card0" : "renderD128");
+        char node[16];
+        if (sysfs_drm_node_name(min, node, sizeof(node)) < 0)
+            return -ENAMETOOLONG;
+        int n = snprintf(devname, devname_sz, "dri/%s", node);
         if (n < 0 || (size_t)n >= devname_sz)
             return -ENAMETOOLONG;
         *subsystem_out = subsystem;
@@ -230,11 +359,17 @@ static int sysfs_devchar_name(uint64_t devt, char *devname, size_t devname_sz,
  * then every published class device in (type, index) order. */
 static int sysfs_devchar_entry_at(unsigned idx, char *name, size_t name_sz)
 {
-    if (idx < 2) {
-        snprintf(name, name_sz, "226:%u", idx ? 128 : 0);
+    unsigned displays = sysfs_display_count();
+    if (idx < displays * 2U) {
+        class_device_t *cdev = sysfs_display_nth(idx / 2U);
+        if (!cdev)
+            return -1;
+        unsigned minor = (idx & 1U) ? 128U + cdev->index : cdev->index;
+        class_device_put(cdev);
+        snprintf(name, name_sz, "%u:%u", DRM_MAJOR, minor);
         return 0;
     }
-    class_device_t *cdev = class_device_get_nth(idx - 2);
+    class_device_t *cdev = class_device_get_nth(idx - displays * 2U);
     if (!cdev)
         return -1;
     snprintf(name, name_sz, "%u:%u", devnum_major(cdev->devt), devnum_minor(cdev->devt));
@@ -296,12 +431,21 @@ static sysfs_priv_t *sysfs_priv_create(resource_namespace_t *net_ns, sf_type_t t
      * may change during these callbacks; never mix its replacement into this
      * open's immutable content snapshot. Non-GPU attributes take no GPU call. */
     struct gpu_device_access access = {0};
+    class_device_t *gpu_publication = NULL;
     if (type >= SF_FB_NAME && type <= SF_FB_MODE) {
         if (gpu_device_access_begin(publication, &access))
             return p;
     } else if (type == SF_DRM_MODALIAS || type == SF_DEV_CHAR_DEVICE_ATTR ||
                type == SF_DEV_CHAR_DEVICE_CONFIG || type == SF_DEV_CHAR_DEVICE_UEVENT) {
-        (void)gpu_device_default_begin(&access);
+        if (devnum_major(devt) == DRM_MAJOR) {
+            gpu_publication = class_device_get_by_index(
+                DEV_CLASS_DISPLAY, sysfs_drm_gpu_index(devnum_minor(devt)));
+        }
+        if (gpu_publication) {
+            (void)gpu_device_access_begin(gpu_publication, &access);
+        } else {
+            (void)gpu_device_default_begin(&access);
+        }
     }
     device_t *dev = access.device;
     const gpu_dev_ops_t *ops = access.ops;
@@ -641,10 +785,13 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
         child_idx = sysfs_pci_attr_index(name);
         if (child_idx < 0)
             return -ENOENT;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM &&
-               (strcmp(name, "card0") == 0 || strcmp(name, "renderD128") == 0)) {
+    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM) {
+        unsigned minor;
+        if (sysfs_drm_name_parse(name, &minor, NULL) < 0 ||
+            !sysfs_drm_node_online(minor))
+            return -ENOENT;
         child_type = SF_DEV_CHAR_DEVICE_DRM_ENTRY;
-        child_idx = (DRM_MAJOR << 8) | (!strcmp(name, "card0") ? 0 : 128);
+        child_idx = (DRM_MAJOR << 8) | (int)minor;
     } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM_ENTRY) {
         child_idx = dm->loop_idx;
         if (!strcmp(name, "device")) child_type = SF_DRM_CARD_DEVICE;
@@ -739,12 +886,14 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
         dynamic_class = dm->class_type;
         dynamic_cdev = dm->class_dev;
         class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_DRM &&
-               (!strcmp(name, "card0") || !strcmp(name, "renderD128"))) {
-        child_type = SF_DRM_CARD;
-        child_idx = (DRM_MAJOR << 8) | (!strcmp(name, "card0") ? 0 : 128);
-    } else if (dm->type == SF_DRM && strcmp(name, "card0-Virtual-1") == 0) {
-        child_type = SF_DRM_CONNECTOR;
+    } else if (dm->type == SF_DRM) {
+        unsigned minor;
+        int connector = 0;
+        if (sysfs_drm_name_parse(name, &minor, &connector) < 0 ||
+            !sysfs_drm_node_online(minor))
+            return -ENOENT;
+        child_type = connector ? SF_DRM_CONNECTOR : SF_DRM_CARD;
+        child_idx = (DRM_MAJOR << 8) | (int)minor;
     } else if (dm->type == SF_DRM_CONNECTOR) {
         if (strcmp(name, "enabled") == 0) child_type = SF_DRM_ENABLED;
         else if (strcmp(name, "status") == 0) child_type = SF_DRM_STATUS;
@@ -956,11 +1105,24 @@ static int sysfs_readlink(vnode_t *vn, char *buf, size_t sz)
     if (!dm)
         return -EINVAL;
 
-    if (dm->type == SF_DRM_CARD_DEVICE || dm->type == SF_BUS_PCI_DEV)
+    if (dm->type == SF_DRM_CARD_DEVICE) {
+        unsigned minor = (unsigned)(dm->loop_idx & 0xff);
+        return sysfs_gpu_path_at(sysfs_drm_gpu_index(minor), buf, sz, "");
+    }
+    if (dm->type == SF_BUS_PCI_DEV)
         return sysfs_gpu_path(buf, sz, "");
     if (dm->type == SF_DRM_CARD) {
-        return sysfs_gpu_path(buf, sz, (dm->loop_idx & 0xff) == 0 ?
-                              "/drm/card0" : "/drm/renderD128");
+        char node[16];
+        if (sysfs_drm_node_name((unsigned)(dm->loop_idx & 0xff), node,
+                                sizeof(node)) < 0)
+            return -ENAMETOOLONG;
+        char suffix[32];
+        int n = snprintf(suffix, sizeof(suffix), "/drm/%s", node);
+        if (n < 0 || (size_t)n >= sizeof(suffix))
+            return -ENAMETOOLONG;
+        return sysfs_gpu_path_at(sysfs_drm_gpu_index(
+                                     (unsigned)(dm->loop_idx & 0xff)),
+                                 buf, sz, suffix);
     }
     if (dm->type == SF_GPU_NODE_SUBSYS) {
         const char *target = "/sys/class/drm";
@@ -1011,9 +1173,19 @@ static int sysfs_readlink(vnode_t *vn, char *buf, size_t sz)
             devt = (uint32_t)dm->loop_idx;
         if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) < 0)
             return -ENOENT;
-        if (devnum_major(devt) == DRM_MAJOR)
-            return sysfs_gpu_path(buf, sz, devnum_minor(devt) == 0 ?
-                                  "/drm/card0" : "/drm/renderD128");
+        if (devnum_major(devt) == DRM_MAJOR) {
+            char node[16];
+            if (sysfs_drm_node_name(devnum_minor(devt), node,
+                                    sizeof(node)) < 0)
+                return -ENAMETOOLONG;
+            char suffix[32];
+            int n = snprintf(suffix, sizeof(suffix), "/drm/%s", node);
+            if (n < 0 || (size_t)n >= sizeof(suffix))
+                return -ENAMETOOLONG;
+            return sysfs_gpu_path_at(sysfs_drm_gpu_index(
+                                         devnum_minor(devt)),
+                                     buf, sz, suffix);
+        }
         const char *base = strrchr(devname, '/');
         base = base ? base + 1 : devname;
         int n = snprintf(buf, sz, !strcmp(subsystem, "input") ?
@@ -1205,7 +1377,9 @@ static int sysfs_freaddir(vfile_t *vf, void *dirp, size_t count)
     struct {
         const char *name;
         uint8_t dtype;
-    } entries[16];
+    } entries[64];
+    char drm_names[48][20];
+    unsigned ndrm_names = 0;
     int nent = 0;
     char gpu_root[32], gpu_name[64];
     int gpu_pci = sysfs_gpu_names(gpu_root, sizeof(gpu_root),
@@ -1257,8 +1431,13 @@ static int sysfs_freaddir(vfile_t *vf, void *dirp, size_t count)
             }
         }
     } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM) {
-        entries[nent].name = "card0"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "renderD128"; entries[nent].dtype = 4; nent++;
+        unsigned minor = (unsigned)(dm->loop_idx & 0xff);
+        unsigned index = sysfs_drm_gpu_index(minor);
+        snprintf(drm_names[ndrm_names], sizeof(drm_names[0]), "card%u", index);
+        entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
+        snprintf(drm_names[ndrm_names], sizeof(drm_names[0]), "renderD%u",
+                 128U + index);
+        entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
     } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM_ENTRY) {
         entries[nent].name = "device"; entries[nent].dtype = 10; nent++;
         entries[nent].name = "subsystem"; entries[nent].dtype = 10; nent++;
@@ -1314,9 +1493,25 @@ static int sysfs_freaddir(vfile_t *vf, void *dirp, size_t count)
             entries[nent].name = input_caps_names[i]; entries[nent].dtype = 8; nent++;
         }
     } else if (dm->type == SF_DRM) {
-        entries[nent].name = "card0"; entries[nent].dtype = 10; nent++;
-        entries[nent].name = "renderD128"; entries[nent].dtype = 10; nent++;
-        entries[nent].name = "card0-Virtual-1"; entries[nent].dtype = 4; nent++;
+        unsigned displays = sysfs_display_count();
+        if (displays > 20)
+            displays = 20; /* drm_names[] holds 48 names */
+        for (unsigned i = 0; i < displays && ndrm_names + 3 <= 48; i++) {
+            class_device_t *cdev = sysfs_display_nth(i);
+            if (!cdev)
+                break;
+            unsigned index = cdev->index;
+            class_device_put(cdev);
+            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]),
+                     "card%u", index);
+            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 10; nent++;
+            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]),
+                     "renderD%u", 128U + index);
+            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 10; nent++;
+            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]),
+                     "card%u-Virtual-1", index);
+            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
+        }
     } else if (dm->type == SF_DRM_CONNECTOR) {
         entries[nent].name = "enabled"; entries[nent].dtype = 8; nent++;
         entries[nent].name = "status"; entries[nent].dtype = 8; nent++;

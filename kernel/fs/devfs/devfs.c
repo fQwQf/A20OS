@@ -40,6 +40,7 @@ typedef struct {
     class_device_t *class_dev;
     int dynamic;
     devfs_dyn_t *dyn;
+    char name_storage[CLASS_DEVICE_NAME_MAX];
 } devfs_node_t;
 
 /* Registry of runtime-created (udev) entries.  Entries are keyed by a
@@ -308,11 +309,9 @@ static devfs_node_t g_nodes[] = {
     STATIC_NODE(DEVFS_TTY, "tty2", 0x402),
     STATIC_NODE(DEVFS_TTY, "tty3", 0x403),
     STATIC_NODE(DEVFS_RTC, "rtc", 0xfe00),
-    STATIC_NODE(DEVFS_RTC, "rtc0", 0xfe00),
     STATIC_NODE(DEVFS_LOOP, "loop0", 0x700),
     STATIC_NODE(DEVFS_LOOP, "loop1", 0x701),
     STATIC_NODE(DEVFS_LOOP, "loop2", 0x702),
-    STATIC_NODE(DEVFS_INPUT, "event0", 0x1d01),
     /* Published evdev instances live under /dev/input. */
     STATIC_NODE(DEVFS_INPUT_DIR, "input", 0),
     STATIC_NODE(DEVFS_LOOP, "loop3", 0x703),
@@ -331,12 +330,7 @@ static devfs_node_t g_nodes[] = {
     STATIC_NODE(DEVFS_WIFI, "rtw89", 0xf001),
 #endif
     STATIC_NODE(DEVFS_DRI_DIR, "dri", 0),
-    STATIC_NODE(DEVFS_DRM, "card0", 0xe200),
-    STATIC_NODE(DEVFS_DRM, "renderD128", 0xe280),
     STATIC_NODE(DEVFS_SND_DIR, "snd", 0),
-    STATIC_NODE(DEVFS_ALSA_CTL, "controlC0", 0x1400),
-    STATIC_NODE(DEVFS_ALSA_PCM, "pcmC0D0p", 0x1401),
-    STATIC_NODE(DEVFS_ALSA_PCM, "pcmC0D0c", 0x1402),
     STATIC_NODE(DEVFS_PTS, "0", 0x8000),
     STATIC_NODE(DEVFS_PTS, "1", 0x8001),
     STATIC_NODE(DEVFS_PTS, "2", 0x8002),
@@ -434,7 +428,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
         { "null", DT_CHR }, { "zero", DT_CHR }, { "tty", DT_CHR },
         { "random", DT_CHR }, { "urandom", DT_CHR },
         { "cpu_dma_latency", DT_CHR },
-        { "rtc", DT_CHR }, { "rtc0", DT_CHR },
+        { "rtc", DT_CHR },
         { "console", DT_CHR },
         { "loop0", DT_BLK }, { "loop1", DT_BLK },
         { "loop2", DT_BLK }, { "loop3", DT_BLK },
@@ -475,8 +469,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
         const char *name;
         uint8_t type;
     } dri_entries[] = {
-        { ".", DT_DIR }, { "..", DT_DIR }, { "card0", DT_CHR },
-        { "renderD128", DT_CHR },
+        { ".", DT_DIR }, { "..", DT_DIR },
     };
     static const struct {
         const char *name;
@@ -489,7 +482,6 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
         uint8_t type;
     } snd_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR },
-        { "controlC0", DT_CHR }, { "pcmC0D0p", DT_CHR }, { "pcmC0D0c", DT_CHR },
     };
 
     int kind = (int)(intptr_t)vf->priv;
@@ -640,6 +632,62 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
             idx++;
             class_device_put(cdev);
         }
+    } else if ((kind == DEVFS_DRI_DIR || kind == DEVFS_SND_DIR) &&
+               idx >= nentries) {
+        /* Both directories are projections of the class registry: every
+         * online display/audio instance contributes its Linux names. */
+        unsigned visible = (unsigned)(idx - nentries);
+        unsigned first = 0;
+        for (;;) {
+            uint32_t type = kind == DEVFS_DRI_DIR ? DEV_CLASS_DISPLAY
+                                                  : DEV_CLASS_AUDIO;
+            class_device_t *cdev =
+                class_device_get_from_index(type, first);
+            if (!cdev)
+                break;
+            first = cdev->index + 1;
+            const char *patterns[3];
+            unsigned pattern_count = 0;
+            char names[3][CLASS_DEVICE_NAME_MAX];
+            if (kind == DEVFS_DRI_DIR) {
+                snprintf(names[0], sizeof(names[0]), "card%u", cdev->index);
+                patterns[pattern_count++] = names[0];
+                snprintf(names[1], sizeof(names[1]), "renderD%u",
+                         128U + cdev->index);
+                patterns[pattern_count++] = names[1];
+            } else {
+                snprintf(names[0], sizeof(names[0]), "controlC%u", cdev->index);
+                patterns[pattern_count++] = names[0];
+                snprintf(names[1], sizeof(names[1]), "pcmC%uD0p", cdev->index);
+                patterns[pattern_count++] = names[1];
+                snprintf(names[2], sizeof(names[2]), "pcmC%uD0c", cdev->index);
+                patterns[pattern_count++] = names[2];
+            }
+            for (unsigned n = 0; n < pattern_count; n++) {
+                if (visible > 0) {
+                    visible--;
+                    continue;
+                }
+                const char *entry = patterns[n];
+                size_t namelen = strlen(entry);
+                size_t reclen = (offsetof(vfs_dirent64_t, d_name) +
+                                 namelen + 1 + 7) & ~7UL;
+                if (total + reclen > count) {
+                    class_device_put(cdev);
+                    goto class_done;
+                }
+                vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
+                d->d_ino = devfs_class_ino(cdev);
+                d->d_off = (int64_t)(idx + 1);
+                d->d_reclen = (uint16_t)reclen;
+                d->d_type = DT_CHR;
+                memcpy(d->d_name, entry, namelen + 1);
+                total += reclen;
+                idx++;
+            }
+            class_device_put(cdev);
+        }
+class_done: ;
     }
     vf->offset = idx;
     return (int)total;
@@ -1156,8 +1204,9 @@ static int devfs_name_is_static(const char *name)
 }
 
 /* Takes the lookup reference and transfers it to the vnode. */
-static int devfs_class_vnode(vnode_t *dir, class_device_t *cdev, int kind,
-                             unsigned mode, vnode_t **out)
+static int devfs_class_vnode_named(vnode_t *dir, class_device_t *cdev,
+                                   int kind, unsigned mode, const char *name,
+                                   uint64_t rdev, vnode_t **out)
 {
     devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
     vnode_t *vn = kcalloc(1, sizeof(*vn));
@@ -1168,8 +1217,20 @@ static int devfs_class_vnode(vnode_t *dir, class_device_t *cdev, int kind,
         return -ENOMEM;
     }
     dynamic->kind = kind;
-    dynamic->name = cdev->name;
-    dynamic->rdev = cdev->devt;
+    if (name) {
+        size_t length = strlen(name);
+        if (length >= sizeof(dynamic->name_storage)) {
+            kfree(dynamic);
+            kfree(vn);
+            class_device_put(cdev);
+            return -ENAMETOOLONG;
+        }
+        memcpy(dynamic->name_storage, name, length + 1);
+        dynamic->name = dynamic->name_storage;
+    } else {
+        dynamic->name = cdev->name;
+    }
+    dynamic->rdev = rdev ? rdev : cdev->devt;
     dynamic->class_dev = cdev;
     dynamic->dynamic = 1;
     vn->ino = devfs_class_ino(cdev);
@@ -1182,6 +1243,88 @@ static int devfs_class_vnode(vnode_t *dir, class_device_t *cdev, int kind,
     vn->ops = &g_devfs_ops;
     *out = vn;
     return 0;
+}
+
+static int devfs_class_vnode(vnode_t *dir, class_device_t *cdev, int kind,
+                             unsigned mode, vnode_t **out)
+{
+    return devfs_class_vnode_named(dir, cdev, kind, mode, NULL, 0, out);
+}
+
+/* Parse a decimal suffix, failing closed on an empty or mixed string. */
+static int devfs_parse_index(const char *text, unsigned *out)
+{
+    if (!text || !*text || !out)
+        return -EINVAL;
+    unsigned value = 0;
+    for (const char *p = text; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return -EINVAL;
+        if (value > (~0U - (unsigned)(*p - '0')) / 10U)
+            return -ERANGE;
+        value = value * 10U + (unsigned)(*p - '0');
+    }
+    *out = value;
+    return 0;
+}
+
+/* /dev/dri/cardN and /dev/dri/renderD(128+N) both name display class
+ * instance N.  This is the Linux-facing spelling of a registry that already
+ * carries any number of GPUs; no singleton node has to exist in the table. */
+static int devfs_lookup_dri(vnode_t *dir, const char *name, vnode_t **out)
+{
+    unsigned index;
+    if (strncmp(name, "card", 4) == 0) {
+        if (devfs_parse_index(name + 4, &index) < 0)
+            return -ENOENT;
+    } else if (strncmp(name, "renderD", 7) == 0) {
+        if (devfs_parse_index(name + 7, &index) < 0 || index < 128U)
+            return -ENOENT;
+        index -= 128U;
+    } else {
+        return -ENOENT;
+    }
+    class_device_t *cdev = class_device_get_by_index(DEV_CLASS_DISPLAY, index);
+    if (!cdev)
+        return -ENOENT;
+    return devfs_class_vnode_named(dir, cdev, DEVFS_DRM, 0660, name, 0, out);
+}
+
+/* ALSA card N is audio class instance N.  controlCN and pcmCNDMp/c are
+ * generated from the same registry, so a second card appears without any
+ * table edit. */
+static int devfs_lookup_snd(vnode_t *dir, const char *name, vnode_t **out)
+{
+    unsigned index = 0;
+    int kind = -1;
+    if (strncmp(name, "controlC", 8) == 0) {
+        if (devfs_parse_index(name + 8, &index) < 0)
+            return -ENOENT;
+        kind = DEVFS_ALSA_CTL;
+    } else if (strncmp(name, "pcmC", 4) == 0) {
+        const char *p = name + 4;
+        if (devfs_parse_index(p, &index) < 0)
+            return -ENOENT;
+        while (*p >= '0' && *p <= '9')
+            p++;
+        if (*p++ != 'D')
+            return -ENOENT;
+        unsigned device;
+        if (devfs_parse_index(p, &device) < 0)
+            return -ENOENT;
+        (void)device;
+        while (*p >= '0' && *p <= '9')
+            p++;
+        if ((*p != 'p' && *p != 'c') || p[1])
+            return -ENOENT;
+        kind = DEVFS_ALSA_PCM;
+    } else {
+        return -ENOENT;
+    }
+    class_device_t *cdev = class_device_get_by_index(DEV_CLASS_AUDIO, index);
+    if (!cdev)
+        return -ENOENT;
+    return devfs_class_vnode_named(dir, cdev, kind, 0660, name, 0, out);
 }
 
 static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
@@ -1289,26 +1432,14 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
             return 0;
         }
     } else if (node->kind == DEVFS_DRI_DIR) {
-        for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
-            if (g_nodes[i].kind == DEVFS_DRM && strcmp(name, g_nodes[i].name) == 0) {
-                *out = node_to_vnode(i);
-                return 0;
-            }
-        }
+        return devfs_lookup_dri(dir, name, out);
     } else if (node->kind == DEVFS_INPUT_DIR) {
         class_device_t *cdev = class_device_get_by_name(name);
         if (cdev && cdev->class_type == DEV_CLASS_INPUT)
             return devfs_class_vnode(dir, cdev, DEVFS_INPUT, 0660, out);
         class_device_put(cdev);
     } else if (node->kind == DEVFS_SND_DIR) {
-        for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
-            if ((g_nodes[i].kind == DEVFS_ALSA_CTL ||
-                 g_nodes[i].kind == DEVFS_ALSA_PCM) &&
-                strcmp(name, g_nodes[i].name) == 0) {
-                *out = node_to_vnode(i);
-                return 0;
-            }
-        }
+        return devfs_lookup_snd(dir, name, out);
     } else if (node->kind == DEVFS_BLOCK_DIR || node->kind == DEVFS_CHAR_DIR) {
         uint32_t devt;
         if (devnum_parse(name, &devt)) {
@@ -1552,7 +1683,8 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         return avf;
     }
     case DEVFS_ALSA_PCM: {
-        int playback = strcmp(node->name, "pcmC0D0c") != 0;
+        size_t name_len = node->name ? strlen(node->name) : 0;
+        int playback = !(name_len && node->name[name_len - 1] == 'c');
         extern struct vfile *alsa_pcm_create_vfile(int playback);
         vfile_t *avf = alsa_pcm_create_vfile(playback);
         if (!avf) {
@@ -1576,7 +1708,7 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
             vfile_free(vf);
             return NULL;
         }
-        if (node->name && strcmp(node->name, "renderD128") == 0)
+        if (node->name && strncmp(node->name, "renderD", 7) == 0)
             drm_vfile_set_render_only(drm);
         /* Adopt the devfs vnode so stat/fstat on the fd works. */
         vnode_put(vf->vnode);

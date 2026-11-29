@@ -20,13 +20,10 @@
 /* Board description of the DWC3 host window and the DMA route it uses. */
 struct surface_usb_port {
     platform_device_t xhci;
-    device_t *smmu;
     uint16_t stream_id;
     uint16_t cfg_clk_offset;
+    uint8_t clock_window;
     uint8_t usb2_phys;
 };
-
-int surface_usb_try_read32(const volatile void *reg, uint32_t *value);
-int surface_usb_try_write32(volatile void *reg, uint32_t value);
 
 #endif

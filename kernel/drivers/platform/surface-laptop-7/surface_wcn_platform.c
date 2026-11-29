@@ -7,6 +7,7 @@
 #include "surface_wcn.h"
 #include "surface_wcn_platform.h"
 #include "surface_wcn_phy_regs.h"
+#include "surface_reset.h"
 #ifdef CONFIG_SURFACE_DRIVERS
 static int read_reg(volatile uint8_t *r,uint32_t *v)
 {
@@ -74,10 +75,15 @@ static int update(volatile uint8_t *r,uint32_t mask,uint32_t value)
     if(!rc)rc=poll(r,mask,value&mask,1000);
     return rc;
 }
+static int reset_vote(struct surface_wcn_platform *p, unsigned window,
+                      unsigned offset, uint32_t mask, uint32_t value);
+
 static int change(struct surface_wcn_platform *p,unsigned region,unsigned off,uint32_t mask,uint32_t value)
 {
     if(region==WCN_PLAT_VOTES)
         return surface_clock_vote(&p->clocks,off,mask,(value&mask)==mask);
+    if(region==WCN_PLAT_RESETS)
+        return reset_vote(p,SURFACE_RESET_WINDOW_PCIE,off,mask,value);
     volatile uint8_t *r=p->base[region]+off;
     uint32_t saved;int rc=read_reg(r,&saved);
     if(rc || (saved&mask)==(value&mask)) return rc;
@@ -90,6 +96,48 @@ static int change(struct surface_wcn_platform *p,unsigned region,unsigned off,ui
     p->changes[n].mask|=mask;
     return update(r,mask,value);
 }
+static int reset_vote(struct surface_wcn_platform *p, unsigned window,
+                      unsigned offset, uint32_t mask, uint32_t value)
+{
+    if (!p->dev)
+        return -ENODEV;
+    for (unsigned bit = 0; bit < 32; bit++) {
+        uint32_t one = 1U << bit;
+        if (!(mask & one))
+            continue;
+        uint32_t line = SURFACE_RESET_LINE(window, offset, bit);
+        unsigned n;
+        for (n = 0; n < p->reset_count; n++)
+            if (p->resets[n].line == line)
+                break;
+        if (n == p->reset_count) {
+            if (n == ARRAY_SIZE(p->resets))
+                return -ENOSPC;
+            struct reset_control *control;
+            int rc = reset_control_get(p->dev, SURFACE_RESET_PROVIDER, line,
+                                       &control);
+            if (rc)
+                return rc;
+            int original;
+            rc = reset_control_status(control, &original);
+            if (rc) {
+                (void)reset_control_put(control);
+                return rc;
+            }
+            p->resets[n] = (typeof(p->resets[n])){
+                .control = control, .line = line, .original = original,
+            };
+            p->reset_count++;
+        }
+        int rc = (value & one) ? reset_control_assert(p->resets[n].control)
+                               : reset_control_deassert(p->resets[n].control);
+        if (rc)
+            return rc;
+        p->resets[n].changed = true;
+    }
+    return 0;
+}
+
 static int domain(struct surface_wcn_platform *p,unsigned region,unsigned offset,unsigned wait)
 {
     /* GDSCR, not CFG_GDSCR. Retain FF is bit11 in GDSCR itself. */
@@ -231,7 +279,7 @@ int surface_wcn_platform_stop(struct surface_wcn_platform *p)
     /* Caller has stopped endpoint DMA, restored SMMU abort, and asserted PERST. */
     int rc=0;
     if(p->cold_phy) {
-        rc=update(p->base[WCN_PLAT_RESETS]+12,1,1);
+        rc=reset_vote(p,SURFACE_RESET_WINDOW_PCIE,12,1,1);
         if(rc)return rc;
         p->cold_phy=false;
     }
@@ -263,6 +311,19 @@ int surface_wcn_platform_stop(struct surface_wcn_platform *p)
     }
     rc=surface_clock_clear(&p->clocks);
     if(rc)return rc;
+    while(p->reset_count) {
+        unsigned n=p->reset_count-1;
+        typeof(p->resets[n]) *r=&p->resets[n];
+        if(r->changed) {
+            rc=r->original?reset_control_assert(r->control)
+                          :reset_control_deassert(r->control);
+            if(rc)return rc;
+            r->changed=false;
+        }
+        rc=reset_control_put(r->control);
+        if(rc)return rc;
+        p->reset_count--;
+    }
     p->ready=false;
     /* A timed-out RPMh transaction has only controller-owned state. The
      * power engine rejects retry without blocking PCIe or GPIO cleanup. */

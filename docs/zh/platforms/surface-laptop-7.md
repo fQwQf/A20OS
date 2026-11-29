@@ -4,11 +4,12 @@
 
 ## 架构与源码定位
 
-四个 Surface 实例均使用 `board = "arm-pc"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）：
+四个 Surface 实例均使用通用 `board = "aarch64-efi"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源：
 
 | 位置（相对仓库根目录） | 职责 |
 | --- | --- |
-| `kernel/arch/aarch64/boards/arm-pc/` | AArch64 PC 板级入口、GICv3、ARM 虚拟定时器与 PSCI；从所选机器配置读取内存布局、CPU 拓扑与设备枚举钩子 |
+| `kernel/arch/aarch64/boards/aarch64-efi/` | 通用 UEFI 板级入口；按 `MACHINE_PROFILE` 选择 Surface 启动布局，GICv3/ACPI/PSCI 与机器 profile 钩子 |
+| `kernel/drivers/platform/surface-laptop-7/machine.c` | 运行时 `machine_profile`：平台设备、资源表、SMP 拓扑与设备枚举 |
 | `kernel/drivers/platform/surface-laptop-7/` | Romulus13 静态资源表、共享时钟（`surface-clocks`）、Apps/PCIe SMMU 接管，以及 USB、键盘、触控板、触摸屏、合盖与 WCN7850 的平台绑定；含 PCIe QMP PHY 表（打包为 `wcn7850-phy.bin`） |
 | `kernel/drivers/net/wireless/wcn7850/` | WCN7850 芯片驱动：BAR 软件复位、BHI/BHIE、MHI、QRTR/QMI、板数据选择、CE/HTC/WMI/HTT 与 REO/DP 收发队列；`wcn7850_bus.h` 定义总线抽象 |
 | `user/wifi/` | 用户态 `wcn7850d.c` 连接 `/dev/wcn7850`，处理监管域与射频状态；控制请求、扫描编码与 DHCP 生命周期通过 `station_network.c` 与联想拯救者 `rtw89d.c` 共用 |
@@ -100,7 +101,7 @@ mcopy -o -i build/surface-laptop-7/a20os-surface-laptop-7-shell.img@@1048576 \
 - **仅模拟验证 / 待真机复测**：
   - **加密热点**：WPA2 四次握手、WPA3 SAE/H2E、BIP-CMAC 与加密收发目前仅在 AArch64 用户态 QEMU 模拟 AP 下通过，实体加密 AP 仍缺真机记录。
   - **硬件特性缺口**：蓝牙（QUP1 SE6 UART14 仅检查能力，未实现 HCI 栈）、6 GHz 真机收发、标准功率/甚低功率 AP 功率控制以及系统休眠唤醒（suspend/resume）尚未实现或验收。
-  - **重构后回归**：`arm-pc` 与驱动拆目录重构后，已通过镜像读回、QEMU SMMUv3/EDU DMA、CE/MHI/QMI/WMI/REO 模型及模拟 AP 回归；部分物理时序与热图手感以上一次真机记录为基准。
+  - **重构后回归**：迁移到 `aarch64-efi` + `machine_profile` 并拆分驱动目录后，已通过镜像读回、QEMU SMMUv3/EDU DMA、CE/MHI/QMI/WMI/REO 模型及模拟 AP 回归；部分物理时序与热图手感以上一次真机记录为基准。
 
 ### 硬件模型和协议回归
 

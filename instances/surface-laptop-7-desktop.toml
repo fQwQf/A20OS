@@ -1,7 +1,7 @@
 name = "surface-laptop-7-desktop"
 description = "Surface Laptop 7 UEFI with XFCE on the USB distro partition"
 arch = "aarch64"
-board = "arm-pc"
+board = "aarch64-efi"
 abi = "linux"
 
 [kernel]

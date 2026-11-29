@@ -82,6 +82,27 @@ return ret;
 
 网络统计是实际扩展协议：VirtIO-net、RTL8139 通过 NET_STATS 提供非阻塞计数快照，class_net_read_stats 隐藏版本/大小检查；lwIP 消费者不依赖具体驱动符号。模块与内建走相同查找与离线保护。它说明了扩展标准方式；队列、设备专属能力和其他类也应在这一模型上组合，而不是新增架构专有 getter 或重复注册表。
 
+## 板级基座与机器 profile
+
+板文件只描述内核如何进入：boot handoff、物理加载窗口、GIC/PSCI/PCIe ECAM 和最初的 MMIO 映射。机器自己的平台设备、CPU topology 与启动时序由 `machine_profile` 在运行时提供：profile 通过 `machine_profile_register()`（或 builtin weak hook）登记，启动早期按 `match()` 与优先级选中一次，再由板文件通过 `machine_profile_*` 分发。Surface 使用通用 `aarch64-efi` board；`machine.platform = "surface-laptop-7"` 只选择其 `MACHINE_PROFILE` 启动布局和 builtin profile。X1E80100 的 GCC/reset/TLMM/SMMU 是普通 provider，GENI/QSPI 等资源由 profile 发布。新增机器不应复制板文件，也不应让 board 认识具体机型的设备名。
+
+## 通用 clk / reset / GPIO / pinctrl provider
+
+时钟、复位、GPIO 与 pin 配置不再是板级私有符号或裸 MMIO：
+
+- `drivers/clk`：provider 注册带编号的 clock line，core 负责 `clk_get/enable/disable/read/put` 的句柄与投票计数；enable 失败仍保留句柄，以便调用者执行 disable/readback 清理。
+- `drivers/reset`：provider 注册 numbered reset line，consumer 使用 `reset_control_get/assert/deassert/status/put`，不再直接写 reset 寄存器。
+- `drivers/gpio`：`gpio_chip_register` 发布 line，consumer 使用 `gpio_get/get_value/get_output/set_value/direction_*`。
+- `drivers/pinctrl`：provider 暴露 `pin_read/pin_write`，consumer 以 `pinctrl_pin_read/update/write` 保存并恢复 pin mux/bias 配置。
+
+provider 按 consumer 的 `device_add_dependency()` 记录 probe 顺序，无法解析时返回 `-EPROBE_DEFER`。Surface 的 GCC provider（`surface-gcc`）、PCIe reset provider（`surface-pcie-resets`）和 TLMM provider（`surface-tlmm` / `surface-gpio`）都通过该框架发布；`surface-usb`、`surface-wcn7850`、`surface-lid`、`surface-touchpad` 只导入 `clk_*`、`reset_*`、`gpio_*`、`pinctrl_*` 通用符号，`surface_drvmod.c` 不再导出 private clock/reset/pin helpers。
+
+## 并发 probe
+
+`g_driver_core_ops` 不再跨越 `drv->probe()` 持有。每个设备在 probe 期间置 `probe_active` 并登记一条 thread-owned probe record；独立设备可并行 probe，而 unbind/remove 看到活动 probe 会返回 `-EBUSY`，不会阻塞在一个可能需要 registry API 的回调上。probe 失败清理、class publish 和 binding 状态更新仍在重新取得的 registry mutex 下完成。遍历注册表的启动/重试路径先取 pinned snapshot，避免 probe 释放 mutex 期间数组扩容造成悬空指针。
+
+排空路径也不再用无界自旋：`synchronize_irq()` 与 completion/class call drain 都使用 `proc_park_prepare/commit` + wait queue 睡眠，只有调度器尚未启动、无法挂起任务的早期启动才退回 `arch_cpu_relax()`。模块卸载不是永久 pin：带 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在加载时逐项验证 managed import，`drvmod_unload()` 先 withdraw 所有 `driver_t` 注册、等待设备 unbind/调用排空，再 `arch_kwx_module_unprotect()` 后把页帧归还分配器。generic `clk_*`、`reset_*`、`gpio_*`、`pinctrl_*`、`iommu_stream_*` 已加入 managed import 白名单，使用这些句柄的模块可安全卸载。
+
 ## 完整开发流程
 
 ```mermaid

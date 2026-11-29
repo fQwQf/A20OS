@@ -96,19 +96,6 @@ static const irqchip_ops_t pc_irqchip_ops = {
     .eoi         = pc_irqchip_eoi,
 };
 
-static uint64_t pc_timer_read_ticks(void) {
-    return timer_get_ticks();
-}
-
-static uint64_t pc_timer_ticks_per_sec(void) {
-    return ARCH_TIMER_FREQ;
-}
-
-static const timer_ops_t pc_timer_ops = {
-    .read_ticks    = pc_timer_read_ticks,
-    .ticks_per_sec = pc_timer_ticks_per_sec,
-};
-
 static unsigned pc_smp_discover(smp_cpu_desc_t *cpus, unsigned capacity,
                                 uint64_t boot_hw_id) {
     uint32_t apic_ids[CONFIG_NR_CPUS];
@@ -193,8 +180,12 @@ static void pc_reboot(void) {
 }
 
 extern void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
+extern int intel_vtd_init(void);
+extern int amd_vi_init(void);
 
 static void pc_enumerate_buses(void) {
+    (void)intel_vtd_init();
+    (void)amd_vi_init();
     pci_enumerate(pc_ecam_base,
                   pc_bus_start, pc_bus_end);
 }
@@ -210,10 +201,7 @@ static void pc_configure_devices(void) {
 static const board_config_t x86_64_pc = {
     .configure_devices = pc_configure_devices,
     .name              = "x86_64-pc",
-    .ram_base          = PHYS_MEMORY_BASE,
-    .ram_end           = PHYS_MEMORY_END,
     .irqchip           = &pc_irqchip_ops,
-    .timer             = &pc_timer_ops,
     .smp               = &pc_smp_ops,
     .early_init        = pc_early_init,
     .poweroff          = pc_poweroff,

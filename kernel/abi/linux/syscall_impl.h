@@ -323,6 +323,7 @@ int64_t sys_a20_channel_pair(const linux_syscall_args_t *args);
 int64_t sys_linux_task_checkpoint(const linux_syscall_args_t *args);
 int64_t sys_linux_task_restore(const linux_syscall_args_t *args);
 int64_t sys_a20_registry_client_fd(const linux_syscall_args_t *args);
+int64_t sys_a20_driver_activate(const linux_syscall_args_t *args);
 int64_t sys_a20_envelope_create(const linux_syscall_args_t *args);
 int64_t sys_a20_envelope_enter(const linux_syscall_args_t *args);
 int64_t sys_a20_envelope_revoke(const linux_syscall_args_t *args);

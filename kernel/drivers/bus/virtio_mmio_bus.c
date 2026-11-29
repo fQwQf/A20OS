@@ -53,25 +53,31 @@ static int register_transport(uint64_t physical, size_t size, int irq,
     if (irq >= 0 && (unsigned)irq >= PLATFORM_IRQ_MAX_LINES)
         return -ERANGE;
     extern int udriver_mmio_user_owned(uint64_t phys);
-    if (udriver_mmio_user_owned(physical))
-        return 0;
-    void *mapping = arch_device_map_mmio(physical, size, 0);
-    if (!mapping)
-        return -EFAULT;
-    uintptr_t base = (uintptr_t)mapping;
-    uint32_t magic = readl((const volatile void *)base);
-    uint32_t version = readl((const volatile void *)(base + 4));
-    uint32_t type = readl((const volatile void *)(base + 8));
-    arch_device_unmap_mmio(mapping, size);
-    if (magic != 0x74726976U || (version != 1 && version != 2))
-        return -ENODEV;
-    if (!type)
-        return 0;
+    bool user_owned = udriver_mmio_user_owned(physical) != 0;
+    uint32_t type = 0;
+    if (!user_owned) {
+        void *mapping = arch_device_map_mmio(physical, size, 0);
+        if (!mapping)
+            return -EFAULT;
+        uintptr_t base = (uintptr_t)mapping;
+        uint32_t magic = readl((const volatile void *)base);
+        uint32_t version = readl((const volatile void *)(base + 4));
+        type = readl((const volatile void *)(base + 8));
+        arch_device_unmap_mmio(mapping, size);
+        if (magic != 0x74726976U || (version != 1 && version != 2))
+            return -ENODEV;
+        if (!type)
+            return 0;
+    }
     virtio_mmio_device_t *transport = kcalloc(1, sizeof(*transport));
     if (!transport)
         return -ENOMEM;
-    snprintf(transport->name, sizeof(transport->name), "virtio-%u@%llx", type,
-             (unsigned long long)physical);
+    if (user_owned)
+        snprintf(transport->name, sizeof(transport->name),
+                 "virtio-user@%llx", (unsigned long long)physical);
+    else
+        snprintf(transport->name, sizeof(transport->name),
+                 "virtio-%u@%llx", type, (unsigned long long)physical);
     transport->resources[0] = (resource_t){.type = RES_MMIO,
                                            .start = physical,
                                            .end = physical + size - 1,
@@ -88,6 +94,7 @@ static int register_transport(uint64_t physical, size_t size, int irq,
     dev->res = transport->resources;
     dev->res_count = irq >= 0 ? 2 : 1;
     dev->plat_data = (void *)(uintptr_t)type;
+    dev->user_owned = user_owned ? 1 : 0;
     dev->release = transport_release;
     int rc = bus_register(&virtio_mmio_bus);
     if (rc && rc != -EEXIST) {
@@ -108,6 +115,13 @@ static int firmware_transport_probe(device_t *dev) {
     if (!memory || memory->end < memory->start ||
         memory->end - memory->start >= SIZE_MAX)
         return -EINVAL;
+    /* A user-owned window is published by the board scan as a capability
+     * target.  Do not create a second transport for it: the canonical
+     * platform device is reserved for the read-only kernel probe, while the
+     * user driver binds the transport that carries the IRQ resource. */
+    extern int udriver_mmio_user_owned(uint64_t phys);
+    if (dev->user_owned || udriver_mmio_user_owned(memory->start))
+        return 0;
     int irq = platform_device_irq(dev);
     if (irq < 0 && irq != -ENODEV)
         return irq;

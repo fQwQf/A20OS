@@ -347,7 +347,7 @@ fbdev 的旧 get_fb mmap 和 `FBIO_MAP_FB` 分支委托此事务，后者使用�
 
 现有 `device_map_resource()`、`device_map_mmio()` 及 `pci_map_bar()` 已接入相同申请路径；它们仍以 NULL 表示失败，不会在冲突时绕开登记重新映射。显式 claim 和同 owner 的受管映射拥有各自的引用，提前释放其中一份不会解除其余占用。正常 unbind 在 quiesce、class drain、remove 之后逆序回收受管映射；probe 失败也会回收。受管申请及 devres 链更新须处于串行化的 probe/lifecycle 上下文，不能与同设备的 devres 回收并发修改链表。显式句柄的全局冲突检查/释放使用 registry spinlock；分配、owner finalizer 和 MMIO 回调在该锁之外执行。
 
-基础 claim 列表仍是参与者之间的占用登记；普通申请/受管映射不自动将未绑定设备的声明变成 busy，checked 申请才额外核对当前已发布资源。启动已导入 PFA 受管 RAM 与 ACPI 表所在页作为独立存储保留区；未覆盖未纳入 PFA 的 RAM、全部 DT/其他固件保留区，也未实现 PCI host window 树或 page cache 属性仲裁。raw architecture 映射、旧 `drv_map_mmio()` 和直接 port I/O 仍不自动登记。x86 architecture unmap 的共享永久映射契约仍然有效，claim 释放不撤销旧指针。AMD-Vi 的只读报告本身不持有 claim；独立的被动 PCI 驱动已通过 checked 接口保留完整 aperture，见下文。其他未导入区间的核对及 AMD-Vi DMA 隔离仍待完成。
+基础 claim 列表仍是参与者之间的占用登记；普通申请/受管映射不自动将未绑定设备的声明变成 busy，checked 申请才额外核对当前已发布资源。启动已导入 PFA 受管 RAM 与 ACPI 表所在页作为独立存储保留区；未覆盖未纳入 PFA 的 RAM、全部 DT/其他固件保留区，也未实现 PCI host window 树或 page cache 属性仲裁。raw architecture 映射、旧 `drv_map_mmio()` 和直接 port I/O 仍不自动登记。x86 architecture unmap 的共享永久映射契约仍然有效，claim 释放不撤销旧指针。AMD-Vi 的只读报告本身不持有 claim；独立的被动 PCI 驱动已通过 checked 接口保留完整 aperture，见下文。其他未导入区间的核对仍待完成；AMD-Vi/VT-d/SMMUv3 的硬件翻译已由 `iommu_ops` provider 提供，但尚未接入通用 `driver_dma_domain` 后端。
 
 `driver_resource_check_range(owner, resource, &busy_end)` 是观察接口，核对当前已发布声明、active claims 和物理存储保留区；owner 为 NULL 时不忽略任何设备。`driver_resource_check_claims()` 核对 active claims 与物理存储保留区，供处理已有固件 BAR 等场景使用；两者均不忽略存储保留区。`RES_MEM` 声明按物理 MMIO namespace 核对；busy_end 仅在 `-EBUSY` 时给出最大冲突 inclusive end，其他返回清零，端点 0 仍可合法。查询不建立 lease。总线必须在 `driver_discovery_begin/end` 事务中完成查询、硬件变更与清单更新；checked 申请使用相同 lifecycle mutex。绕开事务修改 `dev->res` 或直接重编程硬件不受这项保证保护。
 
@@ -465,7 +465,7 @@ managed domain 的 `driver_dma_domain_shutdown()` 在任务上下文永久关闭
 
 同一个 managed domain 的 map、unmap 和 shutdown 回调由每 domain mutex 串行化，回调可睡眠，但不得递归调用同一 domain 的这些接口，也不能在持有回调需要的锁时调用。shutdown 关闭提交后，已有 mapping 的清理仍可进行；没有强制释放或后台自动 detach。不同 domain 之间没有这把锁，旧 provider 保持独立映射并发契约。其他类的 domain 调用 shutdown 返回 `-EOPNOTSUPP`。
 
-probe/解除绑定的错误路径同样要保留清理句柄、provider context、硬件资源和模块代码；不能返回失败后让 devres 释放失效命令仍需访问的资源。旧 provider 的 `release` 仍是不可失败的软件 context 销毁；managed provider 将可失败 detach 放入 `deactivate`，`release` 只在确认完成后销毁软件 context。本接口没有自动隔离区或后台恢复 worker，已提供显式的 RISC-V PCI managed provider，将失败页清理与硬件 detach 交给通用生命周期，而非包装成旧 map callback。AMD-Vi 后端也尚未提供。
+probe/解除绑定的错误路径同样要保留清理句柄、provider context、硬件资源和模块代码；不能返回失败后让 devres 释放失效命令仍需访问的资源。旧 provider 的 `release` 仍是不可失败的软件 context 销毁；managed provider 将可失败 detach 放入 `deactivate`，`release` 只在确认完成后销毁软件 context。本接口没有自动隔离区或后台恢复 worker，已提供显式的 RISC-V PCI managed provider，将失败页清理与硬件 detach 交给通用生命周期，而非包装成旧 map callback。AMD-Vi/VT-d/SMMUv3 的 managed `driver_dma_domain` 后端尚未提供；它们当前通过 `iommu_ops` 的显式 attach/map 路径服务 `device_cap`。
 
 provider context、ops 所在模块及硬件资源的生命周期由 provider/驱动协调，直到最后一个 domain 引用释放。domain 引用只保持 device 对象和 context 的软件生命周期，不保持驱动绑定或硬件在线。创建/映射/提交必须与设备撤销串行化，解除绑定前停止 DMA 并销毁 mapping。
 
@@ -542,6 +542,18 @@ adapter 在任何 provider 调用前取得一份 VMO 引用，用局部输出接
 `driver_dma_map_pages()` 在 pin 任何 frame、分配 mapping 或调用 provider 前，先对全部输入页执行物理地址转换与整页权限检查。一个受限字节也约束整个 DMA 页；后面的页被拒绝不会使前面的页先进入 provider。成功返回的 IOVA 继续检查页对齐、完整 mask 和 identity；违反地址要求返回 `-ERANGE` 并进入既有可失败回滚。失效失败仍交出不可提交的清理句柄，保留所有页、domain 和 policy，try_unmap/shutdown 的关闭、重试与 CPU 同步时序不变。
 
 provider 必须在发布翻译前落实方向权限和 identity 地址分配，可在 context 中查询同一 policy；核心检查不读取硬件 PTE，也不能撤销回调返回前已经发生的错误 DMA。对象不自动建立 Unity 映射、Unity 存储保留、排除旁路或 IOMMU 页表。它仅提供可执行的映射入口约束，不替代 provider 的 requester、硬件状态与停止协议。
+
+### x86_64 VT-d / AMD-Vi 与 AArch64 SMMUv3 的真实翻译
+
+`kernel/drivers/iommu/` 下的 provider 都实现同一组 `iommu_ops`：`routes`、`attach_device`、`detach_device`、`map_pages`、`unmap_pages`、`fault_poll` 和 `iotlb_sync`。未 attach 的 requester 保留固件/HW 的 bypass 或恒等映射；显式 attach 后才切换到带 IOVA 页表的 domain，因此启用 provider 本身不会让无关启动设备失去 DMA。
+
+- `intel_vtd.c`：从 ACPI DMAR 选择 first DRHD，建立 root table、context table 和显式恒等表；attach 后使用四级 IOVA 页表，context/IOTLB 失效经 CCMD 完成，fault 从 FSTS/FEADDR/FEDATA 轮询。
+- `amd_vi.c`：从 ACPI IVRS 选择 IVHD，建立 DTE table、命令环/事件环；attach 写 DTE 的 mode-4 root，map 使用四级页表，命令完成由 completion-wait semaphore 确认。AMD IOMMU v1 PTE 的 present/next-level 在低位、读写权限在 bit 61/62，不能按 x86 PTE 编码。
+- `arm_smmu_v3.c`：从 ACPI IORT 解析 SMMUv3 节点和 PCI root-complex ID mapping，把 input RID 映射为 StreamID；使用二级 stream table（共享 bypass L2 模板，attach 时替换为私有表）、线性 context descriptor 和四级 stage-1 页表。STE 变化发 CFGI_STE，页表变化发 TLBI_NH_ASID，均以 CMD_SYNC 等待完成；事件队列由 `fault_poll` 排空。
+
+这些 provider 的 `domain_alloc` 仍返回 `-EOPNOTSUPP`，因为现有 `driver_dma_domain` 后端还没有把通用 domain 生命周期接到需要逐设备 attach/失效确认的硬件 provider。需要硬件翻译的调用者应通过 `device_cap_map_dma()` 等已存在的 attach/map 路径，而不是回退到恒等 DMA。
+
+非 PCI 的 StreamID 设备使用 `iommu_stream_provider_register()` 发布的通用 stream domain：provider 负责 context bank、StreamID 和 DMA arena，consumer 只持有 opaque `iommu_stream_domain`，通过 `attach/activate/detach/fault_poll/dma_info` 操作。Surface Apps SMMU 已迁移到该接口，USB 与 QSPI 模块导入通用 `iommu_stream_*`，不再注入 `surface_smmu_*` 私有符号；detach 失败时 domain 保持有效，调用者必须重试，不能提前释放模块或 DMA backing。
 
 ## AMD-Vi 的 IVRS 发现与路由候选
 

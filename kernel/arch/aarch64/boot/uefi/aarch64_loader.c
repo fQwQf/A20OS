@@ -296,6 +296,34 @@ static void esp_open(struct efi_system_table *st, efi_handle_t image) {
     esp_log_text("\n=== A20OS UEFI boot (aarch64) ===\n");
 }
 
+/* UEFI firmware that boots the application directly may not supply
+ * LoadOptions.  In that case an ESP file gives the same platform a boot
+ * command line without baking a machine policy into the kernel or loader. */
+static efi_status_t collect_cmdline_file(a64_uefi_handoff_t *handoff,
+                                         uint64_t physical) {
+    if (!g_esp_root)
+        return EFI_SUCCESS;
+    efi_file_protocol_t *file = 0;
+    efi_status_t status = g_esp_root->open(
+        g_esp_root, &file, L"\\A20OS\\cmdline", EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(status) || !file)
+        return EFI_SUCCESS;
+    uint8_t *out = (uint8_t *)handoff + A64_UEFI_CMDLINE_OFFSET;
+    efi_uintn_t bytes = A64_UEFI_CMDLINE_CAPACITY - 1;
+    status = file->read(file, &bytes, out);
+    (void)file->close(file);
+    if (EFI_ERROR(status) || !bytes)
+        return EFI_SUCCESS;
+    size_t chars = 0;
+    while (chars < bytes && out[chars] && out[chars] != '\r' &&
+           out[chars] != '\n')
+        chars++;
+    out[chars] = 0;
+    handoff->cmdline_physical = physical + A64_UEFI_CMDLINE_OFFSET;
+    handoff->cmdline_bytes = chars + 1;
+    return EFI_SUCCESS;
+}
+
 /* The command line shares the bounded handoff allocation. No late firmware
  * allocation can invalidate the GetMemoryMap/ExitBootServices transaction. */
 static efi_status_t collect_load_options(struct efi_system_table *st,
@@ -308,7 +336,7 @@ static efi_status_t collect_load_options(struct efi_system_table *st,
     if (EFI_ERROR(status))
         return status;
     if (!li || !li->load_options_size)
-        return EFI_SUCCESS;
+        return collect_cmdline_file(handoff, physical);
     if (!li->load_options || (li->load_options_size & 1))
         return EFI_INVALID_PARAMETER;
     size_t available = li->load_options_size / sizeof(efi_char16_t);

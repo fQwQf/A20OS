@@ -221,6 +221,7 @@ nav:
     children:
     - platforms/raspberrypi4
     - platforms/surface-laptop-7
+    - platforms/aarch64-efi
     - platforms/pine-a64
     - platforms/quartz64-zero
     - platforms/rk3328

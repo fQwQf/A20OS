@@ -10,6 +10,7 @@
 #include "drivers/core/workqueue.h"
 #include "drivers/core/firmware.h"
 #include "drivers/core/amd_iommu.h"
+#include "drivers/iommu.h"
 #include "drivers/core/dma_mapping.h"
 #include "drivers/core/memory.h"
 #include "drivers/bus/pci_bus.h"
@@ -1095,6 +1096,78 @@ static void exercise_driver_protocols(void)
     kinfo("DRIVER_PROTOCOLS: PASS primary=1 extension=1 send=1 stats=1\n");
 }
 
+#if defined(CONFIG_X86_64) || defined(CONFIG_AARCH64)
+static int vtd_edu_wait(volatile uint8_t *mmio)
+{
+    for (unsigned i = 0; i < 1000000; i++)
+        if (!(*(volatile uint32_t *)(mmio + 0x98) & 1U))
+            return 0;
+    return -1;
+}
+
+static void driver_iommu_edu_roundtrip(const char *provider_name,
+                                       const char *witness)
+{
+    extern void *arch_device_map_mmio(uint64_t, size_t, uint32_t);
+    pci_user_device_info_t info;
+    CHECK(!pci_user_device_find(0x1234, 0x11e8, &info));
+    CHECK(!pci_user_device_bus_master(info.devid, 1));
+    volatile uint8_t *mmio = arch_device_map_mmio(info.bar0_phys,
+                                                   info.bar0_size, 0);
+    CHECK(mmio != NULL);
+    const struct iommu_ops *ops = iommu_pci_provider(0, info.devid);
+    CHECK(ops && ops->name && !strcmp(ops->name, provider_name));
+    int owner = 0x565444;
+    CHECK(!ops->attach_device(info.devid, owner));
+    pfn_t page = pfa_alloc_page();
+    CHECK(page != PFN_NONE);
+    volatile uint8_t *buf = pfn_to_virt(page);
+    CHECK(buf != NULL);
+    for (unsigned i = 0; i < 64; i++)
+        buf[i] = (uint8_t)(0x5aU ^ i);
+    uint64_t iova = 0;
+    CHECK(!ops->map_pages(info.devid, owner, &page, 1, &iova));
+    CHECK(iova && iova < 0x100000000ULL);
+    *(volatile uint32_t *)(mmio + 0x80) = (uint32_t)iova;
+    *(volatile uint32_t *)(mmio + 0x88) = 0x40000U;
+    *(volatile uint32_t *)(mmio + 0x90) = 64;
+    *(volatile uint32_t *)(mmio + 0x98) = 1;
+    CHECK(!vtd_edu_wait(mmio));
+    for (unsigned i = 0; i < 64; i++)
+        buf[i] = 0;
+    __sync_synchronize();
+    *(volatile uint32_t *)(mmio + 0x80) = 0x40000U;
+    *(volatile uint32_t *)(mmio + 0x88) = (uint32_t)iova;
+    *(volatile uint32_t *)(mmio + 0x90) = 64;
+    *(volatile uint32_t *)(mmio + 0x98) = 3;
+    CHECK(!vtd_edu_wait(mmio));
+    __sync_synchronize();
+    for (unsigned i = 0; i < 64; i++)
+        CHECK(buf[i] == (uint8_t)(0x5aU ^ i));
+    CHECK(!ops->unmap_pages(info.devid, owner, iova, 1));
+    CHECK(!ops->detach_device(info.devid, owner));
+    pfa_free_page(page);
+    pci_user_device_bus_master(info.devid, 0);
+    kinfo("%s: PASS attach=1 map=1 dma=1 unmap=1 detach=1\n", witness);
+}
+
+void driver_vtd_selftest(void)
+{
+    driver_iommu_edu_roundtrip("intel-vtd", "DRIVER_VTD");
+}
+
+void driver_amdvi_selftest(void)
+{
+    driver_iommu_edu_roundtrip("amd-vi", "DRIVER_AMDVI");
+}
+#ifdef CONFIG_AARCH64
+void driver_smmu_selftest(void)
+{
+    driver_iommu_edu_roundtrip("arm-smmu-v3", "DRIVER_SMMU");
+}
+#endif
+#endif
+
 void driver_runtime_selftest_runtime(void)
 {
     if (!boot_flag(bootargs_get(), "driver.protocol_test=1")) return;
@@ -1140,6 +1213,16 @@ void driver_runtime_selftest_boot(void)
         exercise_xhci_remove();
     if (boot_flag(args, "driver.iommu_native_test=1"))
         driver_iommu_native_selftest();
+#ifdef CONFIG_X86_64
+    if (boot_flag(args, "driver.vtd_test=1"))
+        driver_vtd_selftest();
+    if (boot_flag(args, "driver.amdvi_test=1"))
+        driver_amdvi_selftest();
+#endif
+#ifdef CONFIG_AARCH64
+    if (boot_flag(args, "driver.smmu_test=1"))
+        driver_smmu_selftest();
+#endif
     bool amdvi_owner = boot_flag(args, "driver.amdvi_owner_test=1");
     if (amdvi_owner)
         CHECK(!amd_iommu_owner_selftest());

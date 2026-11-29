@@ -61,19 +61,6 @@ static const irqchip_ops_t x86_64_irqchip_ops = {
     .eoi        = x86_64_irqchip_eoi,
 };
 
-static uint64_t x86_64_timer_read_ticks(void) {
-    return timer_get_ticks();
-}
-
-static uint64_t x86_64_timer_ticks_per_sec(void) {
-    return ARCH_TIMER_FREQ;
-}
-
-static const timer_ops_t x86_64_timer_ops = {
-    .read_ticks    = x86_64_timer_read_ticks,
-    .ticks_per_sec = x86_64_timer_ticks_per_sec,
-};
-
 static unsigned x86_64_smp_discover(smp_cpu_desc_t *cpus, unsigned capacity,
                                      uint64_t boot_hw_id) {
 #ifdef CONFIG_QEMU_SHARED_SMP
@@ -149,8 +136,12 @@ static void x86_64_reboot(void) {
 }
 
 extern void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
+extern int intel_vtd_init(void);
+extern int amd_vi_init(void);
 
 static void x86_64_enumerate_buses(void) {
+    (void)intel_vtd_init();
+    (void)amd_vi_init();
     /* MCFG bus numbers are inclusive; the PCI scanner takes an exclusive end.
      * Without MCFG, CF8/CFC is the PC-compatible config-space mechanism. */
     uintptr_t ecam = firmware_acpi_mcfg_base();
@@ -176,10 +167,7 @@ static void x86_64_configure_devices(void) {
 static const board_config_t qemu_virt_x86_64 = {
     .configure_devices = x86_64_configure_devices,
     .name              = "qemu-virt-x86_64",
-    .ram_base          = PHYS_MEMORY_BASE,
-    .ram_end           = PHYS_MEMORY_END,
     .irqchip           = &x86_64_irqchip_ops,
-    .timer             = &x86_64_timer_ops,
     .smp               = &x86_64_smp_ops,
     .early_init        = x86_64_early_init,
     .poweroff          = x86_64_poweroff,

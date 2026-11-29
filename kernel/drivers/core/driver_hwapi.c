@@ -1,4 +1,5 @@
 #include "core/trace.h"
+#include "core/timer.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/platform_bus.h"
@@ -683,29 +684,36 @@ void dma_sync_for_cpu(void *vaddr, size_t size) {
         arch_dma_sync_for_cpu(vaddr, size);
 }
 
-uint64_t clock_get_ticks(void) {
+static uint64_t platform_ticks(void) {
     if (current_board && current_board->timer &&
         current_board->timer->read_ticks)
         return current_board->timer->read_ticks();
-    return 0;
+    /* Self-describing platforms publish their timebase through the arch
+     * timer layer instead of a board-local ops table. */
+    return timer_get_ticks();
 }
 
-uint64_t clock_ticks_per_sec(void) {
+static uint64_t platform_ticks_per_sec(void) {
     if (current_board && current_board->timer &&
         current_board->timer->ticks_per_sec)
         return current_board->timer->ticks_per_sec();
-    return 10000000;
+    return TICKS_PER_SEC;
+}
+
+uint64_t clock_get_ticks(void) {
+    return platform_ticks();
+}
+
+uint64_t clock_ticks_per_sec(void) {
+    return platform_ticks_per_sec();
 }
 
 void udelay(unsigned usecs) {
-    if (current_board && current_board->timer &&
-        current_board->timer->read_ticks) {
-        uint64_t freq = clock_ticks_per_sec();
-        uint64_t wait = (freq / 1000000ULL) * usecs;
-        uint64_t start = current_board->timer->read_ticks();
-        while ((current_board->timer->read_ticks() - start) < wait)
-            ;
-    }
+    uint64_t freq = platform_ticks_per_sec();
+    uint64_t wait = (freq / 1000000ULL) * usecs;
+    uint64_t start = platform_ticks();
+    while ((platform_ticks() - start) < wait)
+        ;
 }
 
 void mdelay(unsigned msecs) {

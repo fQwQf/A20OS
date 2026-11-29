@@ -193,17 +193,9 @@ static void rv64_enumerate_buses(void) {
 }
 
 void board_configure_devices(void);
-int board_user_mmio_allowed(uint64_t phys, uint64_t size);
-int board_user_mmio_owned(uint64_t phys);
-int board_user_mmio_present(uint64_t phys);
-int board_user_mmio_index(uint64_t phys);
 
 static const board_config_t qemu_virt_rv64 = {
     .configure_devices = board_configure_devices,
-    .user_mmio_allowed = board_user_mmio_allowed,
-    .user_mmio_owned = board_user_mmio_owned,
-    .user_mmio_present = board_user_mmio_present,
-    .user_mmio_index = board_user_mmio_index,
     .name              = "qemu-virt-rv64",
     .ram_base          = PHYS_MEMORY_BASE,
     .ram_end           = PHYS_MEMORY_MAX_END,

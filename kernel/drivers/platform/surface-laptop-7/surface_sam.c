@@ -228,7 +228,9 @@ static int surface_remove(device_t *dev) {
 }
 
 static const firmware_device_id_t surface_ids[] = {
-    {.id = "a20,romulus13-geni-sam"}, {0},
+    {.id = "qcom,geni-uart"},
+    {.id = "a20,romulus13-geni-sam"},
+    {0},
 };
 
 static driver_t surface_sam_driver = {

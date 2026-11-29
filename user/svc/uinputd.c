@@ -22,13 +22,16 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_USER_SERVICE,
                       A20_DRIVER_MATCH(A20_DRIVER_BUS_MMIO,
                                            0x10006000UL, 0));
 
+/* Descriptor matching identity only: MMIO length, IRQ and DMA addresses come
+ * from the device capability that the open call resolves at runtime. */
 #define VINPUT_DUAL_PHYS 0x10006000ULL
 #define VINPUT_DUAL_SIZE 0x1000ULL
-#define VINPUT_DUAL_IRQ  6u  /* virtio-mmio slot 5: irq_base(1) + 5 */
 
 #define IRQ_TAG 0x55494E49ULL /* "UINI" */
 
 static a20_handle_t g_out = A20_HANDLE_NULL;
+static a20_handle_t g_dev_cap = A20_HANDLE_NULL;
+static uint32_t g_irq;
 
 static void log_str(const char *s)
 {
@@ -79,20 +82,37 @@ int main(int argc, char **argv, char **envp)
     if (g_out == A20_HANDLE_NULL)
         return 1;
 
-    /* Exclusive ownership: destructive init belongs to the claimant.
-     * The claim is auto-released at task death; normal exits first stop DMA. */
-    a20_status_t cr = a20_device_claim(VINPUT_DUAL_PHYS);
-    if (cr != A20_OK) {
-        log_str("UINPUTD: claim failed\n");
+    /* driver_manager injects the matched device capability through StartInfo.
+     * A hardware service never rediscovers or maps a physical base itself. */
+    g_dev_cap = si ? si->device_cap : A20_HANDLE_NULL;
+    if (g_dev_cap == A20_HANDLE_NULL) {
+        log_str("UINPUTD: no StartInfo device capability\n");
         return 10;
     }
-    log_str("UINPUTD: claimed\n");
-
-    uint64_t base = drv_mmio_map(VINPUT_DUAL_PHYS, VINPUT_DUAL_SIZE, 3);
-    if (!base) {
+    log_str("UINPUTD: using StartInfo device capability\n");
+    a20_device_resource_args_t res;
+    if (a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_MMIO, 0, &res) !=
+            A20_OK ||
+        res.out_size < VINPUT_DUAL_SIZE) {
+        log_str("UINPUTD: MMIO resource missing\n");
+        return 2;
+    }
+    uint64_t base = 0;
+    if (a20_device_map_resource(g_dev_cap, 0, 3, &base) != A20_OK ||
+        !base) {
         log_str("UINPUTD: map failed\n");
         return 2;
     }
+    if (a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_IRQ, 0, &res) !=
+            A20_OK ||
+        !res.out_start || res.out_start > 0xffffffffU) {
+        log_str("UINPUTD: IRQ resource missing\n");
+        return 2;
+    }
+    g_irq = (uint32_t)res.out_start;
+    log_str("UINPUTD: claimed via device capability irq=");
+    log_dec(g_irq);
+    log_str("\n");
 
     vmmio_probe_t p;
     if (vmmio_probe(base, &p) != 0 || p.device_id != VIRTIO_INPUT_DEVICE_ID) {
@@ -146,11 +166,12 @@ int main(int argc, char **argv, char **envp)
         uinputd_stop(base);
         return 8;
     }
-    if (a20_device_irq_listen(VINPUT_DUAL_IRQ, eq, IRQ_TAG) != A20_OK) {
-        log_str("UINPUTD: irq listen failed\n");
+    if (a20_device_bind_irq(g_dev_cap, 0, eq, IRQ_TAG) != A20_OK) {
+        log_str("UINPUTD: irq bind failed\n");
         uinputd_stop(base);
         return 9;
     }
+    log_str("UINPUTD: irq bound\n");
     log_str("UINPUTD: ready\n");
 
     for (;;) {
@@ -182,7 +203,7 @@ int main(int argc, char **argv, char **envp)
             continue;
 
         virtq_irq_ack(&evq);
-        a20_device_irq_ack(VINPUT_DUAL_IRQ);
+        a20_device_irq_ack(g_irq);
 
         uint32_t id, len;
         while (virtq_poll_used(&evq, &id, &len)) {

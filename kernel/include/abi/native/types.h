@@ -993,6 +993,75 @@ typedef struct a20_device_info_args {
     uint64_t       out_fault_iova;
 } a20_device_info_args_t;
 
+/* ---- Capability-bound device handles ---- */
+
+#define A20_DEVICE_BUS_PCI  0U
+#define A20_DEVICE_BUS_MMIO 1U
+
+#define A20_DEVICE_RIGHT_MMIO (1U << 0)
+#define A20_DEVICE_RIGHT_IRQ  (1U << 1)
+#define A20_DEVICE_RIGHT_DMA  (1U << 2)
+#define A20_DEVICE_RIGHT_CFG  (1U << 3)
+#define A20_DEVICE_RIGHT_ALL  (A20_DEVICE_RIGHT_MMIO | A20_DEVICE_RIGHT_IRQ | \
+                               A20_DEVICE_RIGHT_DMA | A20_DEVICE_RIGHT_CFG)
+
+typedef struct a20_device_open_args {
+    uint32_t       size;
+    uint32_t       version;
+    uint32_t       bus;             /* A20_DEVICE_BUS_* */
+    uint32_t       rights;          /* A20_DEVICE_RIGHT_* */
+    uint32_t       vendor;          /* PCI vendor */
+    uint32_t       device;          /* PCI device */
+    uint32_t       index;           /* nth matching function */
+    uint32_t       _pad;
+    uint64_t       phys_base;       /* MMIO bus: window base */
+    uint64_t       length;          /* MMIO bus: window length */
+    a20_handle_t   out_handle;
+    uint32_t       _pad2;
+} a20_device_open_args_t;
+
+typedef struct a20_device_resource_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    uint32_t       type;            /* A20_SDK_RES_* / resource_type */
+    uint32_t       index;           /* nth resource of that type */
+    uint32_t       out_type;
+    uint32_t       out_flags;
+    uint64_t       out_start;       /* inclusive physical address / IRQ */
+    uint64_t       out_size;        /* MMIO byte length, 1 for IRQ */
+    uint64_t       _pad;
+} a20_device_resource_args_t;
+
+typedef struct a20_device_map_resource_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    uint32_t       index;           /* resource array index (MMIO only) */
+    uint32_t       prot;            /* bit0 read, bit1 write */
+    uint64_t       out_addr;
+} a20_device_map_resource_args_t;
+
+typedef struct a20_device_bind_irq_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    a20_handle_t   queue;
+    uint32_t       index;           /* nth IRQ resource */
+    uint32_t       _pad;
+    uint64_t       user_data;
+} a20_device_bind_irq_args_t;
+
+typedef struct a20_device_map_dma_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   device;
+    a20_handle_t   vmo;
+    uint32_t       flags;
+    uint32_t       out_npages;
+    uint64_t       out_iova;
+} a20_device_map_dma_args_t;
+
 /* ---- Message flags (channel_send / channel_recv) ---- */
 
 

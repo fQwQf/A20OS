@@ -10,17 +10,21 @@
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_register.h"
 #include "drivers/core/workqueue.h"
+#include "drivers/gpio.h"
 #include "drivers/input/evdev.h"
 #include "drivers/input/virtio_input.h"
+#include "drivers/pinctrl.h"
 #include "mm/slab.h"
+#include "surface_pinctrl.h"
 
 #define TLMM_GPIO_MODE_MASK 0x23fU /* mux, bias and output enable */
-#define TLMM_GPIO_IN 1U
+#define LID_PIN 2U
 #define LID_POLL_MS 15
 #define LID_DEBOUNCE_MS 30
 
 struct surface_lid {
-    volatile uint8_t *gpio;
+    struct pinctrl *pinctrl;
+    struct gpio_desc *gpio;
     struct driver_workqueue *queue;
     struct driver_work *work;
     spinlock_t event_lock;
@@ -36,7 +40,10 @@ static void lid_work(void *context)
     struct surface_lid *lid = context;
     if (__atomic_load_n(&lid->closing, __ATOMIC_ACQUIRE))
         return;
-    bool closed = !(readl(lid->gpio + 4) & TLMM_GPIO_IN);
+    int level = 0;
+    if (gpio_get_value(lid->gpio, &level) < 0)
+        level = 0;
+    bool closed = !level;
     uint64_t now = timer_get_ticks();
     if (closed != lid->sample) {
         lid->sample = closed;
@@ -65,6 +72,10 @@ static void lid_release(void *context)
     struct surface_lid *lid = context;
     if (lid->work)
         driver_work_put(lid->work);
+    if (lid->gpio)
+        (void)gpio_put(lid->gpio);
+    if (lid->pinctrl)
+        (void)pinctrl_put(lid->pinctrl);
     kfree(lid);
 }
 
@@ -72,7 +83,7 @@ static int lid_remove(device_t *dev)
 {
     struct surface_lid *lid = dev->drv_priv;
     if (lid && lid->configured)
-        writel(lid->saved_ctl, lid->gpio);
+        (void)pinctrl_pin_write(lid->pinctrl, LID_PIN, lid->saved_ctl);
     dev->drv_priv = NULL;
     return 0;
 }
@@ -84,27 +95,53 @@ static int lid_probe(device_t *dev)
     int ret = device_probe_use_remove(dev);
     if (ret)
         return ret;
-    volatile uint8_t *gpio = device_map_mmio(dev, 0);
-    if (!gpio)
-        return -ENXIO;
-    uint32_t config = readl(gpio);
-    if (config == 0xffffffffU || readl(gpio + 4) == 0xffffffffU)
-        return -ENODEV;
+    struct pinctrl *pinctrl;
+    ret = pinctrl_get(dev, SURFACE_PINCTRL_PROVIDER, &pinctrl);
+    if (ret)
+        return ret;
+    struct gpio_desc *gpio;
+    ret = gpio_get(dev, SURFACE_GPIO_PROVIDER, LID_PIN, &gpio);
+    if (ret) {
+        (void)pinctrl_put(pinctrl);
+        return ret;
+    }
+    uint32_t config;
+    ret = pinctrl_pin_read(pinctrl, LID_PIN, &config);
+    if (ret || config == 0xffffffffU) {
+        (void)gpio_put(gpio);
+        (void)pinctrl_put(pinctrl);
+        return ret ? ret : -ENODEV;
+    }
+    int level;
+    ret = gpio_get_value(gpio, &level);
+    if (ret) {
+        (void)gpio_put(gpio);
+        (void)pinctrl_put(pinctrl);
+        return ret;
+    }
     struct surface_lid *lid = kcalloc(1, sizeof(*lid));
-    if (!lid)
+    if (!lid) {
+        (void)gpio_put(gpio);
+        (void)pinctrl_put(pinctrl);
         return -ENOMEM;
+    }
     spin_init(&lid->event_lock);
+    lid->pinctrl = pinctrl;
     lid->gpio = gpio;
     lid->saved_ctl = config;
     ret = device_add_execution_action(dev, lid_stop, lid_release, lid);
     if (ret) {
         kfree(lid);
+        (void)gpio_put(gpio);
+        (void)pinctrl_put(pinctrl);
         return ret;
     }
     dev->drv_priv = lid;
-    writel(config & ~TLMM_GPIO_MODE_MASK, gpio);
+    ret = pinctrl_pin_update(pinctrl, LID_PIN, TLMM_GPIO_MODE_MASK, 0);
+    if (ret)
+        return ret;
     lid->configured = true;
-    lid->closed = lid->sample = !(readl(gpio + 4) & TLMM_GPIO_IN);
+    lid->closed = lid->sample = !level;
     lid->pending = true; /* Initial state is available to an evdev open. */
     lid->queue = driver_workqueue_create();
     if (!lid->queue)
@@ -162,7 +199,9 @@ static const input_dev_ops_t lid_ops = {
     .poll = lid_poll,
 };
 static const firmware_device_id_t lid_ids[] = {
-    {.id = "a20,romulus13-lid"}, {0},
+    {.id = "gpio-keys"},
+    {.id = "a20,romulus13-lid"},
+    {0},
 };
 static driver_t lid_driver = {
     .name = "surface-lid",

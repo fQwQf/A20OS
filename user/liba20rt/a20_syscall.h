@@ -285,6 +285,12 @@ static inline int64_t a20_syscall6(uint64_t nr, uint64_t a0, uint64_t a1,
 #define A20_SYS_device_alloc_dma 0x0C09
 #define A20_SYS_device_free_dma 0x0C0A
 #define A20_SYS_device_get_info 0x0C0B
+#define A20_SYS_device_open 0x0C0C
+#define A20_SYS_device_get_resource 0x0C0D
+#define A20_SYS_device_map_resource 0x0C0E
+#define A20_SYS_device_bind_irq 0x0C0F
+#define A20_SYS_device_map_dma 0x0C10
+#define A20_SYS_device_block_complete_instance 0x0C11
 
 /* ===== Pager (0x0D00) ===== */
 #define A20_SYS_pager_create 0x0D00

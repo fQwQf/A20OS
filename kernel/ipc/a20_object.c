@@ -28,6 +28,11 @@ a20_objstats_t g_a20_objstats;
 
 __attribute__((weak)) void a20_timer_object_ref(int slot) { (void)slot; }
 __attribute__((weak)) void a20_timer_object_release(int slot) { (void)slot; }
+/* The concrete device capability lives in drivers/core; these hooks keep the
+ * IPC object table independent of the driver model in configurations that do
+ * not link it. */
+__attribute__((weak)) void a20_device_cap_get(void *object) { (void)object; }
+__attribute__((weak)) void a20_device_cap_put(void *object) { (void)object; }
 
 int a20_object_is_vfile_backed(uint16_t type)
 {
@@ -93,6 +98,9 @@ void a20_object_ref(void *object, uint16_t type)
         break;
     case A20_OBJ_VMAR:
         vmar_acquire((vmar_t *)object);
+        break;
+    case A20_OBJ_DEVICE_CAP:
+        a20_device_cap_get(object);
         break;
     default:
         /* No owned backing object for this type. */
@@ -168,6 +176,9 @@ void a20_object_release(void *object, uint16_t type)
         break;
     case A20_OBJ_VMAR:
         vmar_release((vmar_t *)object);
+        break;
+    case A20_OBJ_DEVICE_CAP:
+        a20_device_cap_put(object);
         break;
     case A20_OBJ_EXT_PROG:
         /* Dropping the last handle releases the extension program; the

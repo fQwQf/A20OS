@@ -46,7 +46,7 @@ A20OS 现在同时支持三种驱动路径：
 - 内存与日志：`drv_alloc`、`drv_free`、`drv_log`。
 - MMIO：`drv_map_mmio`（返回校验后的 direct-map VA）、`drv_unmap_mmio`、`drv_read32`、`drv_write32`。
 - 端口 I/O（x86）：`drv_in8`、`drv_out8`。
-- DMA：`drv_dma_alloc_coherent`、`drv_dma_free_coherent`（coherent，稳定设备地址）。该入口不受 mask 约束（drv_env 契约在内核/用户/模块三种放置下逐字节一致，都没有 `device_t`），恒定按 64 位全通分配；持有 `device_t` 的模块驱动必须改用导出的 `dma_set_mask()` + `dma_alloc_coherent(dev, ...)`。
+- DMA：`drv_dma_alloc_coherent`、`drv_dma_free_coherent`（coherent，稳定设备地址）。该入口不受 mask 约束（drv_env 契约在内核/用户/模块三种放置下逐字节一致，都没有 `device_t`），恒定按 64 位全通分配；持有 `device_t` 的模块驱动必须改用导出的 `dma_set_mask()` + `dma_alloc_coherent(dev, ...)`。`drv_dma_range_end(pa)` 返回包含该物理地址的 RAM 区间末端（无匹配返回 0），供共享驱动判断 direct-map 缓冲是否物理连续，模块无需访问 `pfa` 全局。
 - 延时/时间：`drv_udelay`、`drv_mdelay`、`drv_clock_ticks`。
 - 中断：`drv_register_isr`、`drv_unregister_isr`（桥接 hwapi `request_irq`，向量在注册时校验范围，arch IRQ 分发真实投递）。
 - 板级 IRQ 资源与内核参数：`platform_device_irq`、`bootargs_get`。前者是模块驱动读自己 IRQ 线号的唯一入口，返回 `>= 0` 表示可用线号、`-ENODEV` 表示板级没发布 `RES_IRQ`（应当轮询，不是错误）；后者读 `a20.*` 内核参数串，配合导出表里已有的 `memcmp` 手工切 token，避免为一次参数解析再引入 `strncmp` 依赖。`usb_device_poll` 和 `usb_interface_release_endpoints` 另导出给 USB class 模块；后者用于当前 remove，在 class drain 后逐项永久释放 endpoint，错误保留 URB/实例/模块所有权并显式重试。前者的调用者持有协议存储，忙时返回 `-EAGAIN`；不得从 active class 调用直接阻塞等待拓扑锁。
@@ -148,9 +148,22 @@ drvctl remove NAME
 drvctl list
 ```
 
-`drvctl install` 校验包内 `.a20drv` 描述符，在 DriverStore 内写入并同步临时文件，再用 rename 替换目标。内核模块默认立即执行 `DriverEntry`。`--stage-only` 只落盘，之后可以通过 `drvctl activate` 激活。用户态服务包继续由驱动管理器和 svcmgr 按各自的生命周期契约调度。`drvctl list` 显示磁盘上的描述符信息。`drvctl unload` 退出内存中的模块，`drvctl remove` 删除磁盘上的包。
+`drvctl install` 校验包内 `.a20drv` 描述符，在 DriverStore 内写入并同步临时文件，再用 rename 替换目标。随后它调用 `SYS_a20_driver_activate` 让 `driver_manager` 在当前启动内解析并激活该包：内核模块立即执行 `DriverEntry` 并 probe 已发布设备，用户态服务在匹配设备存在时立即派生，且由管理器通过 StartInfo 注入设备 capability。`--stage-only` 只落盘，之后可以通过 `drvctl activate` 激活，效果与安装时激活相同。`drvctl list` 显示磁盘上的描述符信息。`drvctl unload` 退出内存中的模块，`drvctl remove` 删除磁盘上的包。
 
 启用 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在 `DriverEntry` 登记镜像内的驱动描述，提供能处理部分初始化状态的 `remove`。可用导入限定为同步调用、受管驱动注册、MMIO 与 IRQ。卸载关闭 probe 准入，停止并排空 IRQ 与类调用，注销所有已登记驱动，再恢复直接映射权限并回收镜像。若解绑失败，模块显示为 `Unloading`，可重复执行 `drvctl unload`。使用原有内核内部导出表的驻留模块仍返回 `EBUSY`。
+
+### 稳定 SDK v2
+
+`A20_DRIVER_ABI_SDK_V2`（`kernel/include/driver-sdk/a20_drv_sdk_v2.h`）在 v1 的不透明句柄之上补齐真实 PCIe/DMA 驱动所需的原语，模块不再直接引用 `struct device`/`driver_t` 的布局：
+
+- DMA 域与页级映射：`drv_sdk_v2_dma_domain_create()`、`drv_sdk_v2_dma_map_pages()`、`drv_sdk_v2_dma_map_vmo()`、`drv_sdk_v2_dma_page_address()`、同步与 `drv_sdk_v2_dma_unmap()`；非连续 resident VMO 与 scatter/gather 页数组均可映射。
+- 对齐 DMA 缓冲：`drv_sdk_v2_dma_buffer_*`。
+- IRQ 排空：`drv_sdk_v2_irq_sync()`。
+- PCI 配置与 MSI-X：`drv_sdk_v2_pci_read*/write*`、`drv_sdk_v2_pci_find_capability()`、`drv_sdk_v2_pci_msix_*`。
+- workqueue 与一次性 fence：`drv_sdk_v2_work*`、`drv_sdk_v2_fence*`。
+- Display/Audio/USB 类适配器：`drv_sdk_v2_register_display()`、`drv_sdk_v2_register_audio()`、`drv_sdk_v2_register_usb()`。模块只提供以 `a20_sdk_dev_t`/不透明 USB 上下文为参数的 v2 回调，内核 binding 负责生成内部 `gpu_dev_ops_t`、`audio_dev_ops_t` 和 `usb_hcd_ops_t`。
+
+v2 符号通过 `drv_export_table` 解析；loader 接受 v1/v2 描述符，v2 模块同样可用 `A20_DRIVER_FLAG_UNLOADABLE` 进入受管卸载流程。
 
 ## 示例与验证
 
@@ -263,5 +276,5 @@ device_add_protocol、device_endpoint_get、driver_endpoint_get/put、driver_end
    - 运行 `make ARCH=<arch> driver-sdk` 可将头文件与 `a20drv.mk` 导出至 `build/driver-sdk-<arch>/`，用于源码树外独立编译 `.a20drv`。
 3. **运行时安装、APK 打包与立即激活（`drvctl`）**：
    - `sys_init_module` 和 `sys_finit_module` 在同一次生命周期事务中执行目标模块的 `DriverEntry()`，把初始化结果返回给调用方。
-   - `drvctl install <module.a20drv> <name>` 通过 `SYS_finit_module` 激活已安装的内核模块。FAT32 用户盘上的 DriverStore 位于 `/bin/lib/drivers/`。
+   - `drvctl install <module.a20drv> <name>` 落盘后通过 `SYS_a20_driver_activate` 让 `driver_manager` 立即激活内核模块或匹配的用户态服务；FAT32 用户盘上的 DriverStore 位于 `/bin/lib/drivers/`，发行版启动时回退到 `/extra/lib/drivers/`。
    - 运行 `python3 tools/drivers/package_driver_apk.py <name>.a20drv --arch <arch>` 可将 `.a20drv` 打包为安装至 `/lib/drivers/<name>.a20drv` 的标准 `.apk` 分发包；`.apk` 仅作外层分发与签名容器，内核与 `drvmod_load()` 仍只认 `.a20drv` 自身描述符。

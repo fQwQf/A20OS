@@ -23,8 +23,30 @@ void aarch64_kexec_ipi(void);
 static uint32_t aarch64_gic_iar[CONFIG_NR_CPUS];
 #endif
 
+/* GICv3 bases are runtime platform data: ACPI/FDT describes them on a
+ * generic EFI target while embedded boards keep their compiled defaults. */
+static uintptr_t aarch64_gicd_base = GICD_BASE;
+#ifdef CONFIG_AARCH64_GICV3
+static uintptr_t aarch64_gicr_base = GICR_BASE;
+#ifdef GICR_SIZE
+static uintptr_t aarch64_gicr_size = GICR_SIZE;
+#else
+static uintptr_t aarch64_gicr_size;
+#endif
+
+void aarch64_gicv3_set_bases(uintptr_t gicd, uintptr_t gicr, uintptr_t size)
+{
+    if (gicd)
+        aarch64_gicd_base = gicd;
+    if (gicr) {
+        aarch64_gicr_base = gicr;
+        aarch64_gicr_size = size;
+    }
+}
+#endif
+
 static inline volatile uint32_t *gicd_reg32(uint32_t off) {
-    return (volatile uint32_t *)(uintptr_t)(GICD_BASE + off);
+    return (volatile uint32_t *)(uintptr_t)(aarch64_gicd_base + off);
 }
 
 #ifndef CONFIG_AARCH64_GICV3
@@ -34,7 +56,7 @@ static inline volatile uint32_t *gicc_reg32(uint32_t off) {
 #endif
 
 static inline volatile uint8_t *gicd_reg8(uint32_t off) {
-    return (volatile uint8_t *)(uintptr_t)(GICD_BASE + off);
+    return (volatile uint8_t *)(uintptr_t)(aarch64_gicd_base + off);
 }
 
 #ifdef CONFIG_AARCH64_GICV3
@@ -48,8 +70,10 @@ static uintptr_t gicv3_cpu_redistributor(void) {
 #ifdef GICR_SIZE
     uint64_t mpidr = arch_smp_boot_hw_id();
     uint32_t affinity = (mpidr & 0xffffffU) | ((mpidr >> 8) & 0xff000000U);
-    for (uintptr_t offset = 0; offset + 0x20000 <= GICR_SIZE;) {
-        uintptr_t base = GICR_BASE + offset;
+    if (!aarch64_gicr_size)
+        return aarch64_gicr_base;
+    for (uintptr_t offset = 0; offset + 0x20000 <= aarch64_gicr_size;) {
+        uintptr_t base = aarch64_gicr_base + offset;
         uint64_t typer = aarch64_mmio_read64((const void *)(base + 8));
         if ((uint32_t)(typer >> 32) == affinity)
             return base;
@@ -63,7 +87,7 @@ static uintptr_t gicv3_cpu_redistributor(void) {
     }
     return 0;
 #else
-    return GICR_BASE;
+    return aarch64_gicr_base;
 #endif
 }
 

@@ -15,11 +15,11 @@
 #include "drivers/driver_descriptor.h"
 #include "drivers/block/virtio_blk_core.h"
 
-/* QEMU virt: virtio-mmio slot 3 = bus.3, IRQ = irq_base(1) + slot = 4
- * (driver-private placement, not service protocol). */
+/* QEMU virt: virtio-mmio slot 3 is the scratch block device.  The base is
+ * only a descriptor-matching identity; MMIO length, IRQ and DMA addresses
+ * come from the device capability at runtime. */
 #define UBD_MMIO_BASE     0x10004000ULL
 #define UBD_MMIO_SIZE     0x1000ULL
-#define UBD_MMIO_IRQ      4u
 
 #define UBD_SECTOR_SIZE   512u
 #define UBD_QUEUE_SIZE    64u
@@ -90,7 +90,10 @@ typedef struct udisk_ring {
 } udisk_ring_t;
 
 static volatile uint32_t *g_mmio;
+static a20_handle_t       g_dev_cap = A20_HANDLE_NULL;
+static uint32_t           g_irq;
 static udisk_ring_t      *g_ring;
+static uint32_t           g_instance;
 static uint32_t           g_last_done; /* highest id completed */
 static uint16_t           g_desc_head;
 static uint16_t           g_queue_size;
@@ -174,12 +177,26 @@ static int alloc_page(uint64_t *out_va, uint64_t *out_pa)
     uint64_t va = 0;
     uint64_t pa = 0;
     uint32_t cnt = 0;
-    if (a20_device_vmo_phys(vmo, &pa, 1, &cnt) == A20_OK && cnt == 1 && pa &&
-        a20_vm_map(vmo, 4096, 0, A20_PROT_READ | A20_PROT_WRITE, &va) == A20_OK) {
+    if (a20_vm_map(vmo, 4096, 0, A20_PROT_READ | A20_PROT_WRITE, &va) != A20_OK)
+        goto fail;
+    /* Prefer a capability-domain IOVA so the device never sees a raw kernel
+     * physical address.  Fall back to the legacy DMA-visible address only
+     * when the platform has no IOMMU route for this capability. */
+    uint64_t iova = 0;
+    uint32_t mapped = 0;
+    if (g_dev_cap != A20_HANDLE_NULL &&
+        a20_device_map_dma(g_dev_cap, vmo, 0, &iova, &mapped) == A20_OK &&
+        mapped == 1 && iova) {
+        *out_va = va;
+        *out_pa = iova;
+        return 1;
+    }
+    if (a20_device_vmo_phys(vmo, &pa, 1, &cnt) == A20_OK && cnt == 1 && pa) {
         *out_va = va;
         *out_pa = pa;
         return 1;
     }
+fail:
     (void)a20_device_free_dma(vmo);
     a20_hdl_close(vmo);
     return 0;
@@ -564,7 +581,7 @@ static int drain_ring(void)
     }
     g_last_done = head;
     if (processed)
-        a20_device_block_complete(processed);
+        a20_device_block_complete_instance(g_instance, processed);
     return 0;
 }
 
@@ -596,12 +613,26 @@ int main(int argc, char **argv, char **envp)
 #define UBD_LOG(msg) a20_hdl_write_buf(out, msg, sizeof(msg) - 1, (void *)0)
     UBD_LOG("ubd: start\n");
 
-    if (a20_device_claim(UBD_MMIO_BASE) != A20_OK) {
-        UBD_LOG("ubd: claim failed\n");
+    g_dev_cap = si ? si->device_cap : A20_HANDLE_NULL;
+    if (g_dev_cap == A20_HANDLE_NULL) {
+        UBD_LOG("ubd: no StartInfo device capability\n");
         return 2;
     }
+    UBD_LOG("ubd: using StartInfo device capability\n");
+    a20_device_resource_args_t res;
+    if (a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_MMIO, 0, &res) !=
+            A20_OK ||
+        res.out_size < UBD_MMIO_SIZE ||
+        a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_IRQ, 0, &res) !=
+            A20_OK ||
+        !res.out_start || res.out_start > 0xffffffffU) {
+        UBD_LOG("ubd: device resources missing\n");
+        return 2;
+    }
+    g_irq = (uint32_t)res.out_start;
     uint64_t mmio_va = 0;
-    if (a20_device_map_mmio(UBD_MMIO_BASE, UBD_MMIO_SIZE, 3, &mmio_va) != A20_OK) {
+    if (a20_device_map_resource(g_dev_cap, 0, 3, &mmio_va) != A20_OK ||
+        !mmio_va) {
         UBD_LOG("ubd: mmio map failed\n");
         return 2;
     }
@@ -641,7 +672,8 @@ int main(int argc, char **argv, char **envp)
     __atomic_store_n(&g_ring->cap, UDISK_RING_REQS, __ATOMIC_RELAXED);
 
     a20_handle_t ep = A20_HANDLE_NULL;
-    if (a20_device_block_attach(ring_vmo, capacity, &ep) != A20_OK) {
+    if (a20_device_block_attach_instance_cap(ring_vmo, capacity, g_dev_cap,
+                                             &ep, &g_instance) != A20_OK) {
         UBD_LOG("ubd: block attach failed\n");
         return 9;
     }
@@ -652,8 +684,8 @@ int main(int argc, char **argv, char **envp)
     if (a20_event_watch(eq, ep, A20_EVENT_MASK(A20_EVENT_MESSAGE_READY),
                         CH_TAG) != A20_OK)
         return 4;
-    if (a20_device_irq_listen(UBD_MMIO_IRQ, eq, IRQ_TAG) != A20_OK) {
-        UBD_LOG("ubd: irq listen failed\n");
+    if (a20_device_bind_irq(g_dev_cap, 0, eq, IRQ_TAG) != A20_OK) {
+        UBD_LOG("ubd: irq bind failed\n");
         return 5;
     }
     UBD_LOG("ubd: virtio-blk ring ready\n");
@@ -669,7 +701,7 @@ int main(int argc, char **argv, char **envp)
         if (ev.user_data == IRQ_TAG) {
             uint32_t is = mmio_rd(VMMIO_INTSTATUS);
             mmio_wr(VMMIO_INTACK, is);
-            a20_device_irq_ack(UBD_MMIO_IRQ);
+            a20_device_irq_ack(g_irq);
             drain_ring(); /* completions may arrive via irq without a doorbell */
         }
         /* CH_TAG handled by drain_doorbell at the loop top. */

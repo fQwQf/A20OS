@@ -108,3 +108,19 @@ Native ABI 成为研究本体的前提是其语义**显式、可测、防退化*
 - 性能结论标注中位数与异常值，注明 TCG/真实硬件来源；
 - 任何阶段不得为了让测试通过而修改测试本身、预触页、固定睡眠或关闭 SMP；
 - 实施推进时同步更新各阶段验收状态与能力清单。
+
+## 驱动架构债务清理（2026-11）
+
+本轮针对“嵌入式 bring-up → 通用 PC/桌面 → 混合内核用户态驱动”演进中遗留的硬编码债务，按五个正交方向落地了以下结构：
+
+1. **设备对象与授权**：新增 `A20_OBJ_DEVICE_CAP` 句柄与 `device_open/get_resource/map_resource/bind_irq/map_dma`（0x0C0C–0x0C10）。句柄绑定 `device_t`、rights 与 owner，关闭或进程退出时撤销 MMIO 映射、IRQ 绑定和 IOMMU 翻译；`a20_start_info_t.device_cap` 由 `driver_manager` 在派生用户态服务时按其描述符 resource mask 创建并注入，`uinputd`/`ubd` 直接使用该句柄，物理基址只保留为脱离管理器手工启动的兼容匹配键。
+2. **用户态驱动配额去固定化**：`udriver` 的窗口 claim 与 IRQ 注册改为动态链表；`udisk` 实例改为按需分配，并新增按实例完成请求的 `device_block_complete_instance`（0x0C11）；`rtw89_broker` 的传输状态移入 `dev->drv_priv`，支持多网卡。
+3. **总线与 IOMMU 框架**：PCI 设备记录改为稳定地址的按需分配，扫描用 epoch 记录、不再使用固定 128 槽位；支持 `pci_enumerate_segment()` 与 segment-aware 配置访问弱钩子；BAR 分配改为可回收区间分配器，并提供 `arch_pci_mmio_window_for_bus()` 逐窗口钩子。IOMMU provider 增加运行时注册表与 `iotlb_sync` 可选操作。
+4. **驱动模块与部署**：新增稳定 SDK v2（DMA 域/SG、IRQ drain、PCI config/MSI-X、workqueue、fence）并通过 `drv_export_table` 导出；`A20_DRIVER_FLAG_UNLOADABLE` 接受 SDK v2。运行时 DriverStore 改为解析描述符建立无固定上限索引，设备出现且未绑定驱动时由 `driver_manager_device_added()` 按需加载；boot pass 在索引 store 时也会按 MMIO、PCI 与固定地址匹配已发布设备，因此固定地址模块（例如 `vinput-probe.a20drv`）不再等待一个永远不会发生的热插拔通知；原生服务进程创建移入 `kernel/proc/service_spawn.c`。
+5. **DevFS 与策略**：`/dev/dri/cardN`、`renderD(128+N)`、`/dev/snd/controlCN`、`pcmCNDMp/c` 以及 `/dev/fbN`、`eventN` 由 class 注册表动态投影，静态单例节点已移除；用户窗口白名单可由 `a20.driver.window=<base>,<size>,<user|kernel>[,probe]` 启动参数提供，内核框架不再必须认识某个 qemu-virt 槽位。
+
+此外，sysfs 的 DRM 节点已改为按 display class index 生成 `cardN`/`renderD(128+N)`；SDK v2 已加入 Display/Audio/USB 类适配器；udisk 在传入 `device_cap` 时通过 resident VMO + `device_cap_map_dma()` 走 IOVA bounce 路径，平台没有 IOMMU 路由（`-EOPNOTSUPP`）时回退到既有 PA 契约，其他错误不降级；挂载点由 `a20.udisk.mount=` 显式指定，缺省按实例生成 `/udisk<instance>`，不再写死 `/ubd`。`uinputd`/`ubd` 已改为 `device_open_mmio` + `get_resource`/`map_resource`/`bind_irq`，MMIO 长度、IRQ 与 DMA 地址都来自 capability。驱动核心为每个 `device_t` 增加了生命周期互斥锁（全局注册表锁仍保留，尚未把 probe 释放到全局锁之外）。
+
+通用 `aarch64-efi` 板级目标已落地：内存来自 UEFI handoff，GICv3/MCFG 来自 ACPI MADT/MCFG，CPU bring-up 走 PSCI。`x86_64-pc` 与 `qemu-virt-x86_64` 的 `board_config_t` 已移除 `ram_base`/`ram_end`/timer ops：RAM 由 Multiboot/ACPI 平台层提供，TSC/HPET/PIT 时基由 x86 平台 timer 校准，`clock_get_ticks()`/`clock_ticks_per_sec()` 在 board 未提供 ops 时回退到架构时基。Surface 四个实例已迁移到 `board = "aarch64-efi"` + `machine.platform = "surface-laptop-7"`；X1E80100 启动布局由 profile 头选择，运行期资源由 `machine_profile` 注入，GCC/reset/TLMM/Apps SMMU 已分别注册为通用 clk/reset/pinctrl/iommu_stream provider，`surface_drvmod.c` 不再导出这些私有符号。驱动核心已把 probe 释放到全局注册表锁之外，使用 per-device probe guard 与 pinned snapshot。`drv_export_table` 已移除 `pfa`/`pfa_alloc`/`pfa_free`/`kallsyms_print`，其余底层符号仍需逐项审计；共享的 `virtio-blk` 模块改用新导出的 `drv_dma_range_end()` 判断直接映射缓冲的物理连续性，不再通过内联 helper 间接引用 `pfa` 全局。
+
+Surface 的 GCC、TLMM、GENI I2C、GENI UART、Apps SMMU、Hall lid 与 QSPI HID 分别使用 mainline DTB compatible `qcom,x1e80100-gcc`/`qcom,x1e80100-tlmm`/`qcom,geni-i2c`/`qcom,geni-uart`/`qcom,x1e80100-smmu-500`/`gpio-keys`/`hid-over-spi` 并优先绑定 firmware 已发布设备。只有 firmware 未描述时才发布机器静态回退，ACPI-only 机器的 fallback 节点携带 QUP/GPI/clock/GPIO 窗口。PCIe 的 segment-aware 枚举、按总线 aperture 分配和 BAR 热拔除回收已由 `test_pci_resources` 的 27 个生产路径用例覆盖（含多 BAR、桥、64 位 BAR、回收和别名检查）。`udisk` 已使用动态实例链表、按实例完成路由和单 worker 挂载队列；驱动退出时实例保留以支持同一块设备的 supervisor 重启重挂载，这是 crash-recovery 契约的一部分。代码、构建与门禁验证已覆盖本轮修改；实体 Surface Laptop 7 启动验收按用户要求暂缓，不作为本轮代码交付的阻塞项。

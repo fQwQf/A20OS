@@ -435,4 +435,6 @@
  * (kernel/proc/checkpoint.c, kernel/proc/ckpt_restore.c). */
 #define SYS_a20_task_checkpoint 923
 #define SYS_a20_task_restore   924
+/* Activate an installed .a20drv package (driver_manager) immediately. */
+#define SYS_a20_driver_activate 925
 #endif /* _CORE_SYSCALL_NR_H */

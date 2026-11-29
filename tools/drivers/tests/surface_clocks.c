@@ -1,79 +1,162 @@
-/* Native clock protocol and real provider vote accounting; host MMIO only. */
+/* Generic clk-core + Surface GCC provider; host MMIO only. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
-#include <stdatomic.h>
+
 #define CONFIG_SHARED_MMIO_OWNER 1
+#include "../../../kernel/drivers/clk/clk_core.c"
 #include "../../../kernel/drivers/platform/surface-laptop-7/surface_clocks.c"
+
 bus_type_t platform_bus;
-static pthread_mutex_t host_lock=PTHREAD_MUTEX_INITIALIZER;
-static uint32_t words[16],pll[8];static struct clock_state state;
-static atomic_uint refs,calls,dependencies;static bool offline;
-static volatile void *drop;
-void mutex_init(mutex_t *m){memset(m,0,sizeof(*m));}
-void mutex_lock(mutex_t *m){(void)m;assert(!pthread_mutex_lock(&host_lock));}
-void mutex_unlock(mutex_t *m){(void)m;assert(!pthread_mutex_unlock(&host_lock));}
-uint64_t shared_mmio_read(unsigned owner,const volatile void *p,unsigned width){assert(owner==1&&width==4);return *(volatile const uint32_t*)p;}
-void shared_mmio_write(unsigned owner,volatile void *p,unsigned width,uint64_t value){assert(owner==1&&width==4);if(p!=drop)*(volatile uint32_t*)p=value;}
-int device_add_dependency(device_t *consumer,device_t *provider){assert(consumer&&provider==&surface_clocks.dev);atomic_fetch_add(&dependencies,1);return 0;}
-driver_endpoint_t *device_endpoint_get(const device_t *dev){assert(dev==&surface_clocks.dev);atomic_fetch_add(&refs,1);return (void*)1;}
-void driver_endpoint_put(driver_endpoint_t *p){assert(p==(void*)1&&atomic_load(&refs));atomic_fetch_sub(&refs,1);}
-int driver_protocol_begin(driver_endpoint_t *p,const struct driver_protocol_requirement *r,struct driver_protocol_access *a){
- assert(p==(void*)1&&r->id==CLOCK_PROTOCOL&&r->version==1&&r->ops_size==sizeof(operations));
- if(offline){memset(a,0,sizeof(*a));return -ENODEV;}
- *a=(struct driver_protocol_access){.endpoint=p,.device=&surface_clocks.dev,.ops=&operations};atomic_fetch_add(&calls,1);return 0;
+static uint32_t words[16], pll[8];
+static struct clock_state state;
+static atomic_uint dependencies;
+static void *drop;
+
+static void mutex_host_init(mutex_t *m) { memset(m, 0, sizeof(*m)); }
+void mutex_init(mutex_t *m) { mutex_host_init(m); }
+void mutex_lock(mutex_t *m) { (void)m; }
+void mutex_unlock(mutex_t *m) { (void)m; }
+
+uint64_t shared_mmio_read(unsigned owner, const volatile void *p, unsigned width)
+{
+    assert(owner == 1 && width == 4);
+    return *(volatile const uint32_t *)p;
 }
-void driver_protocol_end(struct driver_protocol_access *a){assert(a->endpoint==(void*)1&&atomic_load(&calls));atomic_fetch_sub(&calls,1);memset(a,0,sizeof(*a));}
-/* Registration paths are linked by ASan global metadata. The vote tests use
- * an already published provider; unexpected registration is a test failure. */
-void kfree(void *p){(void)p;assert(!"unexpected provider release");}
-void *kcalloc(size_t n,size_t size){(void)n;(void)size;assert(!"unexpected provider allocation");return NULL;}
-int device_probe_use_remove(device_t *dev){(void)dev;assert(!"unexpected probe");return -EINVAL;}
-int device_add_resource_action(device_t *dev,void (*fn)(void*),void *ctx){(void)dev;(void)fn;(void)ctx;assert(!"unexpected resource registration");return -EINVAL;}
-void *device_map_mmio(device_t *dev,int index){(void)dev;(void)index;assert(!"unexpected map");return NULL;}
-int device_add_protocol(device_t *dev,const struct driver_protocol_descriptor *d){(void)dev;(void)d;assert(!"unexpected publication");return -EINVAL;}
-static void setup(void){
- assert(!atomic_load(&refs)&&!atomic_load(&calls));memset(&state,0,sizeof(state));memset(words,0,sizeof(words));memset(pll,0,sizeof(pll));
- state.votes=(void*)words;state.pll=(void*)pll;mutex_init(&state.lock);surface_clocks.dev.drv_priv=&state;offline=false;drop=NULL;
+
+void shared_mmio_write(unsigned owner, volatile void *p, unsigned width,
+                       uint64_t value)
+{
+    assert(owner == 1 && width == 4);
+    if (p != drop)
+        *(volatile uint32_t *)p = (uint32_t)value;
 }
-struct concurrent {device_t dev;struct surface_clock_client c;};
-static void *toggle(void *ctx){struct concurrent *p=ctx;assert(!surface_clock_get(&p->dev,&p->c));
- for(unsigned n=0;n<10000;n++){assert(!surface_clock_vote(&p->c,0x30,1,true));assert(!surface_clock_vote(&p->c,0x30,1,false));}
- assert(!surface_clock_put(&p->c));return NULL;
+
+void *kcalloc(size_t n, size_t size)
+{
+    void *p = calloc(n, size);
+    assert(p);
+    return p;
 }
-int main(void){
- setup();device_t keyboard={0},wifi={0},touchpad={0};struct surface_clock_client k={0},w={0},t={0};
- assert(!surface_clock_get(&keyboard,&k)&&!surface_clock_get(&wifi,&w)&&!surface_clock_get(&touchpad,&t));
- assert(atomic_load(&dependencies)==3&&atomic_load(&refs)==3);
- assert(!surface_clock_vote(&k,0x30,1,true)&&!surface_clock_vote(&w,0x30,1,true));
- assert(state.users[5][0]==2&&words[12]==1);
- assert(!surface_clock_vote(&w,0x30,1,true)&&state.users[5][0]==2);
- assert(!surface_clock_put(&k)&&words[12]==1&&state.users[5][0]==1);
- words[4]=1U<<19;assert(!surface_clock_vote(&t,0x10,0x87,true)&&!surface_clock_vote(&w,0x10,1U<<27,true));
- assert(!surface_clock_put(&w)&&words[12]==0&&(words[4]&0x87)==0x87&&!(words[4]&(1U<<27)));
- assert(!surface_clock_put(&t)&&words[4]==1U<<19&&!atomic_load(&refs));
- puts("PASS: keyboard/Wi-Fi share PLL; touchpad/Wi-Fi share a vote word without removing each other's clocks or firmware bits");
- setup();state.initial[5]=words[12]=1;
- assert(!surface_clock_get(&wifi,&w)&&!surface_clock_vote(&w,0x30,1,true)&&!surface_clock_put(&w)&&words[12]==1);
- setup();assert(!surface_clock_get(&wifi,&w));drop=&words[12];
- assert(surface_clock_vote(&w,0x30,1,true)==-EIO&&w.votes[5]==1&&state.users[5][0]==1);
- drop=NULL;assert(!surface_clock_vote(&w,0x30,1,true));drop=&words[12];
- assert(surface_clock_put(&w)==-EIO&&w.endpoint&&w.votes[5]&&atomic_load(&refs)==1);
- assert(remove_device(&surface_clocks.dev)==-EBUSY);drop=NULL;
- offline=true;assert(surface_clock_put(&w)==-ENODEV&&w.endpoint);
- offline=false;assert(!surface_clock_put(&w)&&!atomic_load(&refs)&&!words[12]);
- puts("PASS: firmware-on votes survive; ignored writes/offline provider retain cleanup ownership until a successful retry");
- setup();assert(!surface_clock_get(&wifi,&w));uint32_t status;pll[0]=1U<<31;
- assert(!surface_clock_read(&w,SURFACE_CLOCK_PLL,&status)&&status==(1U<<31));
- assert(surface_clock_read(&w,SURFACE_CLOCK_PLL+4,&status)==-EINVAL&&surface_clock_vote(&w,0,1,true)==-EINVAL);
- assert(!surface_clock_put(&w));
- struct concurrent a={0},b={0};pthread_t threads[2];
- assert(!pthread_create(&threads[0],NULL,toggle,&a)&&!pthread_create(&threads[1],NULL,toggle,&b));
- pthread_join(threads[0],NULL);pthread_join(threads[1],NULL);
- assert(!atomic_load(&refs)&&!atomic_load(&calls)&&!words[12]&&!state.users[5][0]);
- assert(!remove_device(&surface_clocks.dev));
- puts("PASS: native protocol scopes balance under 20000 concurrent acquire/release cycles; unsupported bits are rejected");
+
+void kfree(void *p) { free(p); }
+
+int device_add_dependency(device_t *consumer, device_t *provider)
+{
+    assert(consumer && provider == &surface_clocks.dev);
+    dependencies++;
+    return 0;
+}
+
+/* Probe/resource paths are linked by the driver descriptor but not executed by
+ * this fixture. */
+int device_probe_use_remove(device_t *dev) { (void)dev; return -EINVAL; }
+int device_add_resource_action(device_t *dev, void (*release)(void *),
+                               void *context)
+{
+    (void)dev; (void)release; (void)context;
+    return -EINVAL;
+}
+resource_t *device_get_resource(device_t *dev, enum resource_type type,
+                                int index)
+{
+    (void)dev; (void)type; (void)index;
+    return NULL;
+}
+void *device_map_resource(device_t *dev, const resource_t *res)
+{
+    (void)dev; (void)res;
+    return NULL;
+}
+
+static void setup(void)
+{
+    memset(&state, 0, sizeof(state));
+    memset(words, 0, sizeof(words));
+    memset(pll, 0, sizeof(pll));
+    state.base[0] = (void *)words;
+    state.bytes[0] = sizeof(words);
+    state.base[1] = (void *)pll;
+    state.bytes[1] = sizeof(pll);
+    state.base[2] = state.base[3] = state.base[4] = (void *)words;
+    state.bytes[2] = state.bytes[3] = state.bytes[4] = sizeof(words);
+    mutex_host_init(&state.lock);
+    drop = NULL;
+    dependencies = 0;
+}
+
+int main(void)
+{
+    setup();
+    assert(!clk_provider_register(&surface_clocks.dev, SURFACE_CLK_PROVIDER,
+                                  &clock_operations, &state));
+    device_t keyboard = {0}, wifi = {0};
+    struct clk *k = NULL, *w = NULL;
+    uint32_t line = SURFACE_CLK_GATE_LINE(0x30, 0);
+    assert(!clk_get(&keyboard, SURFACE_CLK_PROVIDER, line, &k));
+    assert(!clk_get(&wifi, SURFACE_CLK_PROVIDER, line, &w));
+    assert(__atomic_load_n(&dependencies, __ATOMIC_RELAXED) == 2);
+    assert(!clk_enable(k) && !clk_enable(w));
+    assert(state.users[5][0] == 2 && (words[12] & 1U));
+    assert(!clk_disable(k) && state.users[5][0] == 1 && (words[12] & 1U));
+    assert(!clk_disable(w) && state.users[5][0] == 0 && !(words[12] & 1U));
+    assert(!clk_put(k) && !clk_put(w));
+
+    /* Multiple lines in one vote word: dropping one consumer must not clear a
+     * clock or firmware-owned bit that another still owns. */
+    words[4] = 1U << 19;
+    k = w = NULL;
+    assert(!clk_get(&keyboard, SURFACE_CLK_PROVIDER,
+                    SURFACE_CLK_GATE_LINE(0x10, 1), &k));
+    assert(!clk_get(&wifi, SURFACE_CLK_PROVIDER,
+                    SURFACE_CLK_GATE_LINE(0x10, 27), &w));
+    assert(!clk_enable(k) && !clk_enable(w));
+    assert((words[4] & ((1U << 1) | (1U << 27))) ==
+           ((1U << 1) | (1U << 27)));
+    assert(!clk_disable(k) && (words[4] & (1U << 27)));
+    assert(!clk_put(k));
+    assert(!clk_disable(w) && !(words[4] & (1U << 27)) &&
+           (words[4] & (1U << 19)));
+    assert(!clk_put(w));
+
+    /* A firmware-owned bit survives the last vote. */
+    setup();
+    state.initial[5] = words[12] = 1;
+    w = NULL;
+    assert(!clk_get(&wifi, SURFACE_CLK_PROVIDER, line, &w));
+    assert(!clk_enable(w) && !clk_disable(w) && (words[12] & 1U));
+    assert(!clk_put(w));
+
+    /* A rejected write keeps the vote and the handle enabled for cleanup. */
+    setup();
+    w = NULL;
+    assert(!clk_get(&wifi, SURFACE_CLK_PROVIDER, line, &w));
+    drop = &words[12];
+    assert(clk_enable(w) == -EIO);
+    assert(state.users[5][0] == 1);
+    assert(clk_put(w) == -EBUSY);
+    drop = NULL;
+    assert(!clk_disable(w) && !words[12] && !clk_put(w));
+
+    /* PLL observation uses the same provider, with invalid lines rejected. */
+    setup();
+    pll[0] = 1U << 31;
+    w = NULL;
+    assert(!clk_get(&wifi, SURFACE_CLK_PROVIDER,
+                    SURFACE_CLK_PLL_LINE(0), &w));
+    uint32_t value = 0;
+    assert(!clk_read(w, &value) && value == (1U << 31));
+    assert(!clk_put(w));
+    assert(!clk_get(&wifi, SURFACE_CLK_PROVIDER, 0xffffffffU, &w));
+    assert(clk_read(w, &value) == -EINVAL);
+    assert(!clk_put(w));
+
+    assert(!clk_provider_unregister(SURFACE_CLK_PROVIDER));
+    puts("PASS: generic clk handles share GCC votes, preserve firmware bits, "
+         "retain failed writes, and read GPLL0 without private Surface symbols");
+    return 0;
 }

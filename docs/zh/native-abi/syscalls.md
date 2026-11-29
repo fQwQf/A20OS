@@ -709,6 +709,12 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0C09 | `A20_SYS_device_alloc_dma` | `int64_t device_alloc_dma(uint32_t npages, a20_handle_t *out)` | 标量+指针 | 分配预物化连续 DMA heap（上限 64 页，帧清零） |
 | 0x0C0A | `A20_SYS_device_free_dma` | `int64_t device_free_dma(a20_handle_t h)` | 纯标量 | 释放 `device_alloc_dma` 分配的 DMA heap（需 `CONTROL`；先解 IOMMU 映射再释放 VMO） |
 | 0x0C0B | `A20_SYS_device_get_info` | `int64_t device_get_info(a20_device_info_args_t *args)` | 结构体/指针 | 按 bus/vendor/device/index 查设备：flags、devid、irq、MMIO 窗口与 IOMMU fault 计数；fault 记录由此拉取，不经中断投递 |
+| 0x0C0C | `A20_SYS_device_open` | `int64_t device_open(a20_device_open_args_t *args)` | 结构体/指针 | 从已发布设备创建能力句柄（`A20_OBJ_DEVICE_CAP`）；rights 限定 MMIO/IRQ/DMA/CFG 权限，句柄关闭或进程退出时撤销全部映射、IRQ 与 IOMMU 翻译 |
+| 0x0C0D | `A20_SYS_device_get_resource` | `int64_t device_get_resource(a20_device_resource_args_t *args)` | 结构体/指针 | 查询句柄上第 N 个指定类型资源（MMIO/IRQ），返回物理区间或 IRQ 与 flags |
+| 0x0C0E | `A20_SYS_device_map_resource` | `int64_t device_map_resource(a20_device_map_resource_args_t *args)` | 结构体/指针 | 将句柄授权的 MMIO 资源映射到调用者地址空间；不再依赖白名单裸物理地址 |
+| 0x0C0F | `A20_SYS_device_bind_irq` | `int64_t device_bind_irq(a20_device_bind_irq_args_t *args)` | 结构体/指针 | 把句柄授权的第 N 个 IRQ 绑定到 EventQ：内核安装 SIGNALED watch 并确认线路以解除屏蔽；注销或进程退出时取消 watch 并解绑 |
+| 0x0C10 | `A20_SYS_device_map_dma` | `int64_t device_map_dma(a20_device_map_dma_args_t *args)` | 结构体/指针 | 把 VMO 映射进设备的 IOMMU 域并返回设备可见 IOVA；无 provider 时失败，不回退裸 PA |
+| 0x0C11 | `A20_SYS_device_block_complete_instance` | `int64_t device_block_complete_instance(uint32_t instance, uint32_t n_done)` | 标量 | 按实例完成用户块后端请求，多个 udisk 实例互不消费对方的在飞配额 |
 
 ### Pager / monitor (0x0D00)
 

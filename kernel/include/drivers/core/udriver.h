@@ -50,6 +50,11 @@ int  udriver_mmio_user_owned(uint64_t phys);
  * decide whether to activate a user-service driver. */
 int  udriver_window_present(uint64_t phys);
 int  udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device);
+/* Register a user-claimable MMIO window in the unified policy table.  Boards
+ * publish data here instead of exporting their own ownership predicates;
+ * bootargs (a20.driver.window=...) can add/override entries as well. */
+int  udriver_policy_add_window(uint64_t base, uint64_t size, uint8_t user_owned,
+                               uint8_t probe_virtio);
 int  udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
                              uint32_t index, int pid,
                              udriver_device_info_t *out);
