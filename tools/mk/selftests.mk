@@ -1,7 +1,7 @@
 # Bounded, host-only tests. No QEMU, Rust, downloads or cross compiler.
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=gnu99 -O2 -Wall -Wextra
-SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test
+SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test
 SELFTEST_BINS := $(addprefix $(TMPDIR)/selftests/,$(SELFTEST_NAMES))
 
 include tools/mk/manifests.mk
@@ -38,6 +38,20 @@ $(TMPDIR)/selftests/pci_segment_test: selftests/pci_segment_test.c \
 		-ffunction-sections -fdata-sections \
 		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
 		selftests/pci_segment_test.c kernel/drivers/core/device_cap.c \
+		-Wl,--gc-sections -o $@
+
+# The production PCI MMIO allocator is included as a translation unit so its
+# static segment-namespaced interval list is exercised directly.
+$(TMPDIR)/selftests/pci_mmio_segment_test: selftests/pci_mmio_segment_test.c \
+		kernel/drivers/bus/pci_bus.c \
+		kernel/include/drivers/bus/pci_bus.h \
+		kernel/include/drivers/bus/pci_hal.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-ffunction-sections -fdata-sections \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/pci_mmio_segment_test.c \
 		-Wl,--gc-sections -o $@
 
 -include $(SELFTEST_BINS:=.d)

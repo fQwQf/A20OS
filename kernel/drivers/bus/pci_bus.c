@@ -690,31 +690,36 @@ static uint64_t pci_bar_address(const pci_dev_info_t *info, int bar,
     return address;
 }
 
-/* Allocation policy is host-owned.  A reclaimable interval list replaces the
- * old monotonic cursor: assigned BARs are released when a function disappears,
- * and arch_pci_mmio_window_for_bus() lets a platform expose one aperture per
- * root port / bridge instead of a single global window. */
+/* Allocation policy is host-owned.  A reclaimable, segment-namespaced
+ * interval list replaces the old monotonic cursor: assigned BARs are released
+ * when a function disappears, and arch_pci_mmio_window_for_bus() lets a
+ * platform expose one aperture per segment/root port/bridge instead of a
+ * single global window. */
 struct pci_mmio_interval {
     struct pci_mmio_interval *next;
+    uint16_t segment;
     uint64_t start, end;
 };
 static struct pci_mmio_interval *g_pci_mmio_used;
 static mutex_t g_pci_mmio_lock = MUTEX_INIT;
 
-/* Weak fallback: one host window for every bus.  A platform with bridge
- * apertures overrides this with the window decoded for that bus. */
+/* Weak fallback: one host window for every segment and bus.  A platform with
+ * bridge apertures overrides this with the window decoded for that
+ * segment/bus. */
 __attribute__((weak)) int
-arch_pci_mmio_window_for_bus(int bus, uint64_t *base, uint64_t *length)
+arch_pci_mmio_window_for_bus(uint16_t segment, int bus, uint64_t *base,
+                             uint64_t *length)
 {
+    (void)segment;
     (void)bus;
     return arch_pci_mmio_window(base, length);
 }
 
-static int pci_mmio_find_locked(uint64_t start, uint64_t end,
-                                uint64_t *busy_end)
+static int pci_mmio_find_locked(uint16_t segment, uint64_t start,
+                                uint64_t end, uint64_t *busy_end)
 {
     for (struct pci_mmio_interval *it = g_pci_mmio_used; it; it = it->next)
-        if (start <= it->end && it->start <= end) {
+        if (it->segment == segment && start <= it->end && it->start <= end) {
             if (busy_end)
                 *busy_end = it->end;
             return 1;
@@ -722,11 +727,13 @@ static int pci_mmio_find_locked(uint64_t start, uint64_t end,
     return 0;
 }
 
-static int pci_mmio_reserve_locked(uint64_t start, uint64_t size)
+static int pci_mmio_reserve_locked(uint16_t segment, uint64_t start,
+                                   uint64_t size)
 {
     struct pci_mmio_interval *node = kmalloc(sizeof(*node));
     if (!node)
         return -ENOMEM;
+    node->segment = segment;
     node->start = start;
     node->end = start + size - 1U;
     struct pci_mmio_interval **at = &g_pci_mmio_used;
@@ -737,7 +744,7 @@ static int pci_mmio_reserve_locked(uint64_t start, uint64_t size)
     return 0;
 }
 
-static void pci_mmio_release(uint64_t start, uint64_t size)
+static void pci_mmio_release(uint16_t segment, uint64_t start, uint64_t size)
 {
     if (!size)
         return;
@@ -745,7 +752,8 @@ static void pci_mmio_release(uint64_t start, uint64_t size)
     mutex_lock(&g_pci_mmio_lock);
     for (struct pci_mmio_interval **at = &g_pci_mmio_used; *at;
          at = &(*at)->next) {
-        if ((*at)->start == start && (*at)->end == end) {
+        if ((*at)->segment == segment && (*at)->start == start &&
+            (*at)->end == end) {
             struct pci_mmio_interval *dead = *at;
             *at = dead->next;
             kfree(dead);
@@ -762,16 +770,86 @@ static void pci_mmio_release_bars(pci_dev_info_t *info)
     for (int bar = 0; bar < 6; bar++) {
         if (!(info->bar_host_mask & (1U << bar)))
             continue;
-        pci_mmio_release(info->bar[bar], info->bar_size[bar]);
+        pci_mmio_release(info->segment, info->bar[bar], info->bar_size[bar]);
         info->bar_host_mask &= ~(1U << bar);
     }
 }
 
-static int pci_allocate_mmio(int bus, uint64_t size, int is_64,
-                             uint64_t *address)
+int pci_bridge_mmio_window(uint16_t segment, int bus, uint64_t host_base,
+                           uint64_t host_length, pci_config_read32_fn read,
+                           uint64_t *base, uint64_t *length)
+{
+    if (!read || !base || !length || !host_length ||
+        host_length > ~(uint64_t)0 - host_base)
+        return -EINVAL;
+    uint64_t best_base = 0, best_length = 0;
+    int best_secondary = -1;
+    for (int b = 0; b < 256; b++) {
+        for (int dev = 0; dev < 32; dev++) {
+            for (int func = 0; func < 8; func++) {
+                uint32_t id = read(segment, b, dev, func, 0);
+                if (id == 0xffffffffU || id == 0)
+                    continue;
+                uint32_t header = read(segment, b, dev, func, 0x0c);
+                if (((header >> 16) & 0x7fU) != 1U)
+                    continue;
+                uint32_t buses = read(segment, b, dev, func, 0x18);
+                unsigned secondary = (buses >> 8) & 0xffU;
+                unsigned subordinate = (buses >> 16) & 0xffU;
+                if (secondary == 0 || subordinate < secondary ||
+                    (unsigned)bus < secondary || (unsigned)bus > subordinate)
+                    continue;
+                if ((int)secondary <= best_secondary)
+                    continue;
+
+                uint32_t pf_lo = read(segment, b, dev, func, 0x24);
+                uint32_t pf_lim = read(segment, b, dev, func, 0x26);
+                uint64_t pf_base = ((uint64_t)(pf_lo & 0xfff0U)) << 16;
+                uint64_t pf_end =
+                    (((uint64_t)(pf_lim & 0xfff0U)) << 16) | 0xfffffU;
+                if ((pf_lo & 0x6U) == 0x4U) { /* 64-bit prefetchable window */
+                    pf_base |= (uint64_t)read(segment, b, dev, func, 0x28)
+                               << 32;
+                    pf_end |= (uint64_t)read(segment, b, dev, func, 0x2c)
+                              << 32;
+                }
+
+                uint64_t window_base = 0, window_end = 0;
+                if (pf_base && pf_end >= pf_base) {
+                    window_base = pf_base;
+                    window_end = pf_end;
+                } else {
+                    uint32_t mem_base = read(segment, b, dev, func, 0x20);
+                    uint32_t mem_lim = read(segment, b, dev, func, 0x22);
+                    uint64_t mb = ((uint64_t)(mem_base & 0xfff0U)) << 16;
+                    uint64_t me =
+                        (((uint64_t)(mem_lim & 0xfff0U)) << 16) | 0xfffffU;
+                    if (!mb || me < mb)
+                        continue;
+                    window_base = mb;
+                    window_end = me;
+                }
+                if (window_base < host_base ||
+                    window_end > host_base + host_length - 1U)
+                    continue;
+                best_base = window_base;
+                best_length = window_end - window_base + 1U;
+                best_secondary = (int)secondary;
+            }
+        }
+    }
+    if (!best_length)
+        return -ENODEV;
+    *base = best_base;
+    *length = best_length;
+    return 0;
+}
+
+static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
+                             int is_64, uint64_t *address)
 {
     uint64_t base, length;
-    int rc = arch_pci_mmio_window_for_bus(bus, &base, &length);
+    int rc = arch_pci_mmio_window_for_bus(segment, bus, &base, &length);
     if (rc)
         return rc;
     if (!size || !length || length > (~(uint64_t)0) - base)
@@ -793,7 +871,7 @@ static int pci_allocate_mmio(int bus, uint64_t size, int is_64,
         uint64_t busy_end = 0;
 
         mutex_lock(&g_pci_mmio_lock);
-        if (pci_mmio_find_locked(aligned, end, &busy_end)) {
+        if (pci_mmio_find_locked(segment, aligned, end, &busy_end)) {
             mutex_unlock(&g_pci_mmio_lock);
             if (busy_end == ~(uint64_t)0)
                 return -ERANGE;
@@ -807,6 +885,8 @@ static int pci_allocate_mmio(int bus, uint64_t size, int is_64,
             if (!g_pci_slots[slot]->in_use)
                 continue;
             const pci_dev_info_t *info = &g_pci_slots[slot]->info;
+            if (info->segment != segment)
+                continue;
             for (int i = 0; i < 6; i++) {
                 uint64_t bar = info->bar[i], bar_size = info->bar_size[i];
                 if (info->bar_io[i] || !bar || !bar_size)
@@ -851,7 +931,7 @@ static int pci_allocate_mmio(int bus, uint64_t size, int is_64,
             return -ERANGE;
 
         mutex_lock(&g_pci_mmio_lock);
-        rc = pci_mmio_reserve_locked(aligned, size);
+        rc = pci_mmio_reserve_locked(segment, aligned, size);
         mutex_unlock(&g_pci_mmio_lock);
         if (rc)
             return rc;
@@ -939,7 +1019,8 @@ static int pci_assign_bars_locked(device_t *dev, int bus_master) {
 
         if (!is_io && (!addr || !arch_pci_bar_reachable(addr, size))) {
             uint64_t aligned;
-            int rc = pci_allocate_mmio(info->bus, size, is_64, &aligned);
+            int rc = pci_allocate_mmio(info->segment, info->bus, size, is_64,
+                                       &aligned);
             if (rc) {
                 kerr("[PCI] %02x:%02x.%x BAR%d has no usable host MMIO "
                      "allocation: %d\n",

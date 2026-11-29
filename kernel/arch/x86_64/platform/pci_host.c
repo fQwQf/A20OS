@@ -193,72 +193,21 @@ uintptr_t arch_pci_bar_to_resource(uint64_t bar_addr) {
 }
 
 /* Return the MMIO aperture of the deepest PCI-to-PCI bridge that contains
- * @bus.  Firmware normally programs these windows; if it did not, or the
- * window is outside the host aperture, pci_bus falls back to the host window.
- * Only segment 0 is covered here; a segment-aware bridge allocator would need
- * the same table as the ECAM path. */
-int arch_pci_mmio_window_for_bus(int bus, uint64_t *base, uint64_t *length)
+ * @bus in @segment.  Firmware normally programs these windows; if it did not,
+ * or the window is outside the host aperture, pci_bus falls back to the host
+ * window.  The generic scanner reads bridge configuration through the
+ * segment's ECAM table, never through the segment-zero HAL. */
+int arch_pci_mmio_window_for_bus(uint16_t segment, int bus, uint64_t *base,
+                                 uint64_t *length)
 {
     uint64_t host_base = 0, host_length = 0;
     if (arch_pci_mmio_window(&host_base, &host_length) < 0 ||
         !host_length)
         return -EOPNOTSUPP;
-    uint64_t best_base = 0, best_length = 0;
-    int best_secondary = -1;
-    for (int b = 0; b < 256; b++) {
-        for (int dev = 0; dev < 32; dev++) {
-            for (int func = 0; func < 8; func++) {
-                uint32_t id = pci_cfg_read32(b, dev, func, 0);
-                if (id == 0xffffffffU || id == 0)
-                    continue;
-                uint32_t header = pci_cfg_read32(b, dev, func, 0x0c);
-                if (((header >> 16) & 0x7fU) != 1U)
-                    continue;
-                uint32_t buses = pci_cfg_read32(b, dev, func, 0x18);
-                unsigned secondary = (buses >> 8) & 0xffU;
-                unsigned subordinate = (buses >> 16) & 0xffU;
-                if (secondary == 0 || subordinate < secondary ||
-                    (unsigned)bus < secondary || (unsigned)bus > subordinate)
-                    continue;
-                if ((int)secondary <= best_secondary)
-                    continue;
-                uint64_t window_base = 0, window_end = 0;
-                uint32_t pf_lo = pci_cfg_read32(b, dev, func, 0x24);
-                uint32_t pf_lim = pci_cfg_read32(b, dev, func, 0x26);
-                uint64_t pf_base = (uint64_t)(pf_lo & 0xfff0U);
-                uint64_t pf_end = (uint64_t)(pf_lim & 0xfff0U) | 0xfffU;
-                if (pf_lo & 0x1U) { /* 64-bit prefetchable window */
-                    pf_base |= (uint64_t)pci_cfg_read32(b, dev, func, 0x28) << 32;
-                    pf_end |= (uint64_t)pci_cfg_read32(b, dev, func, 0x2c) << 32;
-                }
-                if (pf_end >= pf_base && pf_base) {
-                    window_base = pf_base;
-                    window_end = pf_end;
-                } else {
-                    uint32_t mem_base = pci_cfg_read32(b, dev, func, 0x20);
-                    uint32_t mem_lim = pci_cfg_read32(b, dev, func, 0x22);
-                    uint64_t mb = (uint64_t)(mem_base & 0xfff0U);
-                    uint64_t me = (uint64_t)(mem_lim & 0xfff0U) | 0xfffU;
-                    if (!mb || me < mb)
-                        continue;
-                    window_base = mb;
-                    window_end = me;
-                }
-                /* Do not hand out addresses the host aperture cannot reach. */
-                if (window_base < host_base ||
-                    window_end > host_base + host_length - 1U)
-                    continue;
-                best_base = window_base;
-                best_length = window_end - window_base + 1U;
-                best_secondary = (int)secondary;
-            }
-        }
-    }
-    if (!best_length || !base || !length)
-        return arch_pci_mmio_window(base, length);
-    *base = best_base;
-    *length = best_length;
-    return 0;
+    int ret = pci_bridge_mmio_window(segment, bus, host_base, host_length,
+                                     arch_pci_config_read32_segment, base,
+                                     length);
+    return ret ? arch_pci_mmio_window(base, length) : 0;
 }
 
 #endif
