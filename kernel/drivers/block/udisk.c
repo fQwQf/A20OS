@@ -23,6 +23,7 @@
 #include "mm/vmo.h"
 #include "fs/block_cache.h"
 #include "drivers/block/block_dev.h"
+#include "drivers/block/udisk_dma.h"
 #include "fs/mount_setup.h"
 #include "ipc/ipc.h"
 #include "proc/proc.h"
@@ -74,6 +75,7 @@ typedef struct udisk_inst {
 static udisk_inst_t *g_insts;
 static mutex_t       g_udisk_lock = MUTEX_INIT;
 static uint32_t      g_udisk_instance_seq;
+static int           g_udisk_identity_warned;
 #ifndef BRINGUP
 static udisk_inst_t *g_mount_queue;
 static int           g_mount_thread_running;
@@ -262,10 +264,19 @@ static void udisk_copy_from_pages(struct vmo *vmo, void *dst, size_t bytes)
 
 #define UDISK_BOUNCE_MAX (1U << 20)
 
+/* Identity DMA is the explicit no-IOMMU platform policy.  The address always
+ * belongs to udisk's private contiguous bounce buffer, never to a VFS page or
+ * arbitrary kernel pointer.  Operators that require isolation can disable the
+ * fallback with a20.udisk.dma=require-iommu. */
+static bool udisk_identity_dma_allowed(void)
+{
+    const char *args = bootargs_get();
+    return !(args && strstr(args, "a20.udisk.dma=require-iommu"));
+}
+
 /* The device only ever receives an address belonging to a private bounce
  * buffer: an IOVA when the capability has an IOMMU route, otherwise the
- * contiguous bounce buffer's physical address.  A kernel VFS buffer address is
- * never exposed to the user-space block backend. */
+ * contiguous bounce buffer's physical address under the policy above. */
 static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
                     int dir)
 {
@@ -283,7 +294,19 @@ static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
     }
     spin_unlock_irqrestore(&u->lock, flags);
 
-    bool isolated = device_cap_has_iommu(cap);
+    enum udisk_dma_mode dma_mode =
+        udisk_dma_select(device_cap_has_iommu(cap),
+                         udisk_identity_dma_allowed());
+    if (dma_mode == UDISK_DMA_UNSUPPORTED) {
+        if (cap)
+            device_cap_put(cap);
+        return -1;
+    }
+    bool isolated = dma_mode == UDISK_DMA_IOMMU;
+    if (!isolated &&
+        !__atomic_exchange_n(&g_udisk_identity_warned, 1, __ATOMIC_RELAXED))
+        klog(KLOG_WARN, "udisk: no IOMMU route; using private identity-DMA "
+                        "bounce buffer (a20.udisk.dma=require-iommu disables)\n");
     struct vmo *bounce = NULL;
     int create = isolated ? vmo_create_resident(bytes, NULL, &bounce)
                           : vmo_create_contiguous(bytes, &bounce);
