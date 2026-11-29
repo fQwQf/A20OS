@@ -5,6 +5,7 @@
 #include "core/bootargs.h"
 #include "core/errno.h"
 #include "core/panic.h"
+#include "core/klog.h"
 #include "core/string.h"
 #include "core/stdio.h"
 #include "core/arch.h"
@@ -53,6 +54,7 @@
 #define JBD2_CHECKSUM_TAIL_BYTES      4U
 #define JBD2_SUPERBLOCK_BYTES         1024U
 #define JBD2_SUPERBLOCK_CHECKSUM_OFF  252U
+#define JBD2_MAX_JOURNAL_BLOCKS       65536U
 
 #ifdef CONFIG_UFSD_RUST_JBD2_POLICY
 extern int a20_jbd2_allow_clean_legacy_readonly(
@@ -65,6 +67,12 @@ extern int a20_jbd2_allow_clean_legacy_readonly(
 #define JBD2_SB_SEQUENCE_OFF          24U
 #define JBD2_SB_START_OFF             28U
 #define JBD2_SB_HEAD_OFF              88U
+/* Descriptor payload available for tags: one 12-byte header, a trailing
+ * checksum, and 16 bytes of UUID per tag.  Capped below what that allows so a
+ * transaction can never come within one block of not fitting. */
+#define JBD2_MAX_TAGS_PER_DESCRIPTOR  240U
+#define JBD2_MAX_RECORD_ACTIONS       255U
+
 #define EXT4_SUPERBLOCK_CHECKSUM_OFF  1020U
 
 enum jbd2_recovery_pass {
@@ -117,6 +125,27 @@ extern int a20_jbd2_parse_revoke(const uint8_t *bytes, size_t len,
 
 /* ---- writer state ----------------------------------------------------- */
 
+enum jbd2_recover_state {
+    JBD2_RECOVERY_CLEAN,
+    JBD2_RECOVERY_PREPARED,
+    JBD2_RECOVERY_ACTIVE,
+    JBD2_RECOVERY_CLEARING,
+};
+
+enum jbd2_checkpoint_state {
+    JBD2_CHECKPOINT_IDLE,
+    JBD2_CHECKPOINT_HOME,
+    JBD2_CHECKPOINT_CLEAR,
+};
+
+enum jbd2_target_kind {
+    JBD2_METADATA_MOVABLE,
+    JBD2_METADATA_FIXED,
+    JBD2_METADATA_TIMESTAMP,
+};
+
+#define JBD2_CHECKPOINT_LOG_BUDGET 128U
+
 struct ext4_journal {
     jbd2_t     j;
     mutex_t    lock;
@@ -132,20 +161,25 @@ struct ext4_journal {
     int        txn_faulted;
     uint32_t   txn_phase; /* survives I/O failures after durable commit */
 #endif
-    /* True once EXT4_FEATURE_INCOMPAT_RECOVER has been written and flushed
-     * for this dirty period.  The on-disk flag is what makes a crash between
-     * the commit block and the checkpoint replayable, so it is set before the
-     * log is touched and cleared only after the checkpoint is durable. */
-    int        recover_flag;
+    enum jbd2_recover_state recovery;
+    enum jbd2_checkpoint_state checkpoint;
+    ext4_superblock_t recovery_superblock;
+    uint32_t   live_blocks;
+    uint32_t   checkpoint_limit;
+    bool       has_data_metadata;
+    bool       has_movable_metadata;
     int        enabled;
     /* Log block the next transaction starts at.  Kept apart from j.start,
      * which is the *on-disk* pointer that recovery reads: while a transaction
      * is in flight the two differ, and mixing them up is how a log ends up
      * claiming a replay that nobody committed. */
     uint32_t   head;
-    uint32_t   tags_per_descriptor, max_payload;
+    uint32_t   tags_per_descriptor;
+    uint32_t   max_payload;
     uint64_t   commits;
     uint64_t   committed_blocks;
+    uint32_t   last_commit_blocks; /* for post-checkpoint crash diagnostics */
+    uint8_t   *superblock; /* validated image owned by the journal writer */
     char       crash_point[24];
 };
 
@@ -153,7 +187,7 @@ static uint32_t crc32c_table[256];
 static int crc32c_table_ready;
 
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
-extern void *a20_jbd2_txn_new(uint32_t journal_limit);
+extern void *a20_jbd2_txn_new(uint32_t capacity);
 extern void a20_jbd2_txn_free(void *txn);
 extern int a20_jbd2_txn_record(void *txn, uint64_t block);
 extern uint32_t a20_jbd2_txn_count(const void *txn);
@@ -162,14 +196,9 @@ extern int a20_jbd2_txn_clear(void *txn);
 extern uint32_t a20_jbd2_txn_phase(const void *txn);
 extern int a20_jbd2_txn_start_commit(void *txn);
 extern int a20_jbd2_txn_mark_committed(void *txn);
-extern int a20_jbd2_txn_mark_checkpointed(void *txn);
-extern int a20_jbd2_txn_mark_log_cleared(void *txn);
 extern int a20_jbd2_txn_poison(void *txn);
 #define JBD2_TXN_COLLECTING 0U
 #define JBD2_TXN_WRITING_LOG 1U
-#define JBD2_TXN_COMMITTED_NEEDS_CHECKPOINT 2U
-#define JBD2_TXN_CHECKPOINTED_NEEDS_LOG_CLEAR 3U
-#define JBD2_TXN_LOG_CLEARED_NEEDS_RECOVER_CLEAR 4U
 #define JBD2_TXN_FAULTED 5U
 
 static uint32_t jbd2_txn_count(const ext4_journal_t *ej)
@@ -189,9 +218,6 @@ static uint32_t jbd2_txn_count(const ext4_journal_t *ej)
 
 #define JBD2_TXN_COLLECTING 0U
 #define JBD2_TXN_WRITING_LOG 1U
-#define JBD2_TXN_COMMITTED_NEEDS_CHECKPOINT 2U
-#define JBD2_TXN_CHECKPOINTED_NEEDS_LOG_CLEAR 3U
-#define JBD2_TXN_LOG_CLEARED_NEEDS_RECOVER_CLEAR 4U
 #define JBD2_TXN_FAULTED 5U
 
 static int jbd2_txn_block(const ext4_journal_t *ej, uint32_t i, uint64_t *out)
@@ -270,8 +296,9 @@ static uint32_t jbd2_advance(const jbd2_t *j, uint32_t block)
 
 static uint32_t jbd2_advance_n(const jbd2_t *j, uint32_t block, uint32_t count)
 {
-    uint32_t remaining = j->maxlen - block;
-    return count < remaining ? block + count : j->first + (count - remaining);
+    for (uint32_t i = 0; i < count; i++)
+        block = jbd2_advance(j, block);
+    return block;
 }
 
 static int jbd2_read_block(jbd2_t *j, uint32_t logical, void *buffer)
@@ -449,7 +476,7 @@ static int jbd2_process_descriptor(jbd2_t *j, uint8_t *descriptor,
     size_t action_count = 0;
     int parsed = a20_jbd2_parse_descriptor(
         descriptor, limit, !!(j->incompat & JBD2_FEATURE_INCOMPAT_64BIT),
-        j->fs->blocks_count, actions, (limit - JBD2_HEADER_BYTES) / JBD2_TAG3_BYTES,
+        j->fs->blocks_count, actions, JBD2_MAX_RECORD_ACTIONS,
         &action_count);
     if (parsed < 0)
         return parsed;
@@ -671,7 +698,7 @@ static int jbd2_load_superblock(jbd2_t *j)
     j->checksum_seed = ext4_crc32c(0xffffffffU, j->uuid, sizeof(j->uuid));
 
     if (j->block_size != j->fs->block_size || j->block_size != 4096 ||
-        j->maxlen < 2 ||
+        j->maxlen < 2 || j->maxlen > JBD2_MAX_JOURNAL_BLOCKS ||
         j->first < 1 || j->first >= j->maxlen ||
         (j->start && (j->start < j->first || j->start >= j->maxlen)) ||
         ext4_inode_size(&j->journal_inode) /
@@ -699,14 +726,25 @@ static int jbd2_mark_empty(jbd2_t *j)
     return jbd2_write_block(j, 0, j->meta);
 }
 
-/* Validate and checksum both the committed home copy and the newer cached
- * superblock independently. Their free counters can differ until checkpoint. */
-static int ext4_update_recover_flag(ext4_superblock_t *sb, int set)
+/*
+ * Update the primary superblock's recovery flag in cache. The writer takes
+ * its first snapshot before any transaction can hold allocation counters.
+ *
+ * The metadata_csum checksum covering the first 1020 bytes is verified on the
+ * way in and recomputed on the way out, so a superblock we did not understand
+ * is never silently rewritten.
+ */
+static int ext4_set_recover_feature(jbd2_t *j, ext4_superblock_t *disk_sb,
+                                    int set)
 {
-    if (sb->s_magic != EXT4_DISK_MAGIC)
+    ext4_superblock_t updated;
+    if (bcache_read_bytes(j->fs->bc, 1024, &updated,
+                          sizeof(updated)) < 0)
+        return -EIO;
+    if (updated.s_magic != EXT4_DISK_MAGIC)
         return -EINVAL;
-    uint8_t *raw = (uint8_t *)sb;
-    if (sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
+    uint8_t *raw = (uint8_t *)&updated;
+    if (updated.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
         uint32_t stored = (uint32_t)raw[EXT4_SUPERBLOCK_CHECKSUM_OFF] |
                           ((uint32_t)raw[EXT4_SUPERBLOCK_CHECKSUM_OFF + 1] << 8) |
                           ((uint32_t)raw[EXT4_SUPERBLOCK_CHECKSUM_OFF + 2] << 16) |
@@ -717,54 +755,13 @@ static int ext4_update_recover_flag(ext4_superblock_t *sb, int set)
             return -EIO;
     }
     if (set)
-        sb->s_feature_incompat |= EXT4_FEATURE_INCOMPAT_RECOVER;
+        updated.s_feature_incompat |= EXT4_FEATURE_INCOMPAT_RECOVER;
     else
-        sb->s_feature_incompat &= ~EXT4_FEATURE_INCOMPAT_RECOVER;
-    if (sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
+        updated.s_feature_incompat &= ~EXT4_FEATURE_INCOMPAT_RECOVER;
+    if (updated.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_METADATA_CSUM) {
         uint32_t checksum = ext4_crc32c(0xffffffffU, raw,
                                    EXT4_SUPERBLOCK_CHECKSUM_OFF);
         put_le32(raw + EXT4_SUPERBLOCK_CHECKSUM_OFF, checksum);
-    }
-    return 0;
-}
-
-static int ext4_set_recover_feature(jbd2_t *j, ext4_superblock_t *disk_sb,
-                                    int set)
-{
-    ext4_superblock_t updated;
-    if (bcache_read_bytes(j->fs->bc, 1024, &updated, sizeof(updated)) < 0)
-        return -EIO;
-    int ret = ext4_update_recover_flag(&updated, set);
-    if (ret < 0)
-        return ret;
-
-    /* When block zero belongs to this transaction its cache page must stay
-     * held. Publish only RECOVER and its checksum on the old home image;
-     * flushing the cached free counters here would violate atomicity. The
-     * caller's subsequent barrier precedes every journal payload write. */
-    if (set) {
-        ext4_journal_t *ej = j->fs->journal;
-        uint32_t count = jbd2_txn_count(ej);
-        for (uint32_t i = 0; i < count; i++) {
-            uint64_t target;
-            if (jbd2_txn_block(ej, i, &target) < 0)
-                return -EIO;
-            if (target != 0)
-                continue;
-            block_dev_t *dev = j->fs->bc->dev;
-            const uint32_t sector = 1024 / BCACHE_BLOCK_SIZE;
-            const uint32_t sectors = sizeof(updated) / BCACHE_BLOCK_SIZE;
-            _Static_assert(sizeof(updated) == 1024, "ext4 superblock size");
-            if (!dev || !dev->read_sector || !dev->write_sector ||
-                dev->read_sector(dev, sector, j->data, sectors) < 0)
-                return -EIO;
-            ret = ext4_update_recover_flag((ext4_superblock_t *)j->data, 1);
-            if (ret < 0)
-                return ret;
-            if (dev->write_sector(dev, sector, j->data, sectors) < 0)
-                return -EIO;
-            break;
-        }
     }
     if (bcache_write_bytes(j->fs->bc, 1024, &updated,
                            sizeof(updated)) < 0)
@@ -794,7 +791,7 @@ int ext4_journal_recover(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb)
     j.block_size = fs->block_size;
     uint64_t journal_blocks = ext4_inode_size(&j.journal_inode) /
                               j.block_size;
-    if (journal_blocks < 2 || journal_blocks > (uint32_t)-1)
+    if (journal_blocks < 2 || journal_blocks > JBD2_MAX_JOURNAL_BLOCKS)
         return -EINVAL;
     /* Bootstrap the bounds check used to read logical block zero.  The
      * on-disk s_maxlen replaces this value after its checksum is verified. */
@@ -835,12 +832,8 @@ int ext4_journal_recover(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb)
                    "discarding it\n");
         if (j.scan_revoke_records) {
             j.revoke_capacity = j.scan_revoke_records;
-            size_t bytes;
-            if (__builtin_mul_overflow((size_t)j.revoke_capacity, sizeof(*j.revokes), &bytes)) {
-                ret = -ENOMEM;
-                goto out;
-            }
-            j.revokes = kmalloc(bytes);
+            j.revokes = (jbd2_revoke_entry_t *)kmalloc(
+                (size_t)j.revoke_capacity * sizeof(*j.revokes));
             if (!j.revokes) {
                 ret = -ENOMEM;
                 goto out;
@@ -915,32 +908,16 @@ out:
  * Writer: ordered-mode transactions
  * =====================================================================
  *
- * The commit sequence below is the whole design.  Each step is separated by a
- * device flush, so "durable" means durable rather than "handed to a controller
- * that may reorder it":
+ * Writer durability boundaries:
+ *   1. Ordered data, recovery flag, journal start, descriptor and payload.
+ *   2. Commit record. Recovery can now replay the complete transaction.
+ *   3. Checkpoint. Hold home metadata until the commit record is durable.
+ *   4. Empty journal and clear the recovery flag. Home metadata is already
+ *      durable, so either of these writes can reach disk first.
  *
- *   1  flush the cache          data (and any unheld page) reaches disk first;
- *                                held metadata pages are skipped by the block
- *                                cache, so ordering is real rather than hoped
- *                                for
- *   2  RECOVER flag + flush     the next mount is now required to replay
- *   3  descriptor, data, flush  the log holds a self-sufficient copy of every
- *                                metadata block the transaction touches
- *   4  s_start, commit, flush   only now may the metadata go home
- *   5  release holds + flush    the checkpoint
- *   6  s_start=0, flag, flush   the transaction is now fully resolved and
- *                                the log is empty again
- *
- * A crash before step 4 has written nothing that matters: the log is
- * incomplete, so it is discarded, and no metadata reached its home location.
- * A crash between 4 and 6 leaves a committed transaction and a raised flag, so
- * the next mount replays it -- which is idempotent, because replay is a blind
- * full-block copy of exactly the bytes the checkpoint would have written.
- *
- * The log itself is written with unbuffered device I/O rather than through the
- * block cache.  The cache flushes in pool order, which cannot express
- * "descriptor before data before commit"; the log needs that order to be
- * reconstructible rather than merely present.
+ * Log writes bypass the cache. The ordered data flush also covers direct
+ * writes sent to the same device before it. Held metadata stays out of that
+ * flush, including the superblock if it was journaled.
  */
 
 /* The point the next commit should die at, or "" for none.  Two sources set
@@ -977,7 +954,8 @@ static int jbd2_crash_point_known(const char *point)
 int ext4_journal_crash_points_format(char *buf, size_t bufsz)
 {
     if (!bufsz) return 0;
-    int n = snprintf(buf, bufsz, "batch_blocks: %u (0=auto)\ncrash_point: %s\npoints:",
+    int n = snprintf(buf, bufsz,
+                     "batch_blocks: %u (0=auto)\ncrash_point: %s\npoints:",
                      __atomic_load_n(&journal_batch_override, __ATOMIC_RELAXED),
                      g_journal_crash_point[0] ? g_journal_crash_point : "none");
     if (n < 0)
@@ -1032,18 +1010,73 @@ const char *ext4_journal_crash_point(void)
     return g_journal_crash_point;
 }
 
+/* A soft batching threshold, checked between filesystem operations. Leave
+ * headroom for one operation to exceed it without splitting its metadata. */
+static uint32_t jbd2_commit_target(ext4_sb_info_t *fs, uint32_t limit)
+{
+    uint32_t budget = limit;
+    if (fs->bc->page_pool_size > 0 && (uint32_t)fs->bc->page_pool_size < budget)
+        budget = fs->bc->page_pool_size;
+    uint32_t target = __atomic_load_n(&journal_batch_override, __ATOMIC_RELAXED);
+    if (!target)
+        target = budget / 4;
+    else if (target > budget / 2)
+        target = budget / 2;
+    return target ? target : 1;
+}
+
+/* The hook guard must be active when the commit flushes its own cache. */
+int ext4_journal_sync(ext4_sb_info_t *fs)
+{
+    if (fs && fs->journal && fs->bc->sync_hook == ext4_journal_sync_hook)
+        return bcache_sync_checked(fs->bc);
+    return ext4_journal_commit(fs);
+}
+
+int ext4_journal_before_update(ext4_sb_info_t *fs)
+{
+    ext4_journal_t *ej = fs->journal;
+    if (!ej || !ej->enabled)
+        return 0;
+    mutex_lock(&ej->lock);
+    int due = jbd2_txn_count(ej) >= jbd2_commit_target(fs, ej->max_payload);
+    mutex_unlock(&ej->lock);
+    if (!due)
+        return 0;
+    return ext4_journal_sync(fs);
+}
+
+int ext4_lock_update(ext4_sb_info_t *fs)
+{
+    rw_mutex_write_lock(&fs->metadata_lock);
+    int ret = ext4_journal_before_update(fs);
+    if (ret < 0)
+        rw_mutex_write_unlock(&fs->metadata_lock);
+    return ret;
+}
+
 /* halt the machine at a named point in the commit sequence.
  * The only way to be sure a crash-consistency claim is true is to actually
  * crash at each step and check what the next mount makes of the result. */
-static void jbd2_crash_point(ext4_journal_t *ej, const char *point)
+static bool jbd2_crash_armed(const ext4_journal_t *ej, const char *point)
 {
     const char *armed = g_journal_crash_point[0] ? g_journal_crash_point
                                                  : ej->crash_point;
-    if (!armed[0] || strcmp(armed, point) != 0)
+    return armed[0] && strcmp(armed, point) == 0;
+}
+
+static void jbd2_crash_point(ext4_journal_t *ej, const char *point)
+{
+    if (!jbd2_crash_armed(ej, point))
         return;
     printf("[EXT4/JBD2] crash injection at %s: halting\n", point);
+    /* The transaction has already been retired at post-checkpoint, so report
+     * the batch that was checkpointed rather than the now-empty collector. */
+    uint32_t blocks = jbd2_txn_count(ej);
+    if (!blocks)
+        blocks = ej->last_commit_blocks;
     printf("[EXT4/JBD2] CRASH-INJECT %s blocks=%u sequence=%u\n", point,
-           jbd2_txn_count(ej), ej->j.sequence);
+           blocks, ej->j.sequence);
     /* panic() halts without touching the block cache or syncing a filesystem,
      * so the image is left exactly as the last successful flush made it. */
     panic("a20.journal_crash=%s", point);
@@ -1116,33 +1149,19 @@ static int jbd2_record_block(ext4_journal_t *ej, uint64_t block)
     for (uint32_t i = 0; i < ej->tx_count; i++)
         if (ej->tx[i] == block)
             return 0;
-    if (ej->tx_count == ej->tx_capacity) {
-        if (ej->tx_count == ej->max_payload)
-            return -ENOSPC;
-        uint32_t next = ej->tx_capacity > ej->max_payload / 2 ? ej->max_payload :
-                        (ej->tx_capacity ? ej->tx_capacity * 2 : 1);
-        size_t bytes;
-        if (__builtin_mul_overflow((size_t)next, sizeof(*ej->tx), &bytes))
-            return -ENOMEM;
-        uint64_t *blocks = kmalloc(bytes);
-        if (!blocks)
-            return -ENOMEM;
-        if (ej->tx_count)
-            memcpy(blocks, ej->tx, (size_t)ej->tx_count * sizeof(*blocks));
-        kfree(ej->tx);
-        ej->tx = blocks;
-        ej->tx_capacity = next;
-    }
+    if (ej->tx_count >= ej->tx_capacity)
+        return -ENOSPC;
     ej->tx[ej->tx_count++] = block;
     return 0;
 #endif
 }
 
-int ext4_journal_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
-                            const void *buf, size_t len)
+static int jbd2_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
+                           const void *buf, size_t len, enum jbd2_target_kind kind)
 {
+    if (!fs) return -EINVAL;
     if (ext4_is_inconsistent(fs)) return -117;
-    ext4_journal_t *ej = fs ? fs->journal : NULL;
+    ext4_journal_t *ej = fs->journal;
     if (!ej || !ej->enabled)
         return bcache_write_bytes(fs->bc, byte_off, buf, len);
     if (len == 0)
@@ -1151,43 +1170,67 @@ int ext4_journal_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
         return -EINVAL;
 
     mutex_lock(&ej->lock);
-#ifdef CONFIG_UFSD_RUST_JBD2_TXN
-    /* A failed commit owns the pending metadata image. Freeze subsequent
-     * mutations until its retry reaches the empty-log state. */
-    if (jbd2_txn_phase(ej) != JBD2_TXN_COLLECTING) {
+    if (jbd2_txn_phase(ej) != JBD2_TXN_COLLECTING ||
+        ej->checkpoint != JBD2_CHECKPOINT_IDLE) {
         mutex_unlock(&ej->lock);
         return -EIO;
     }
-#else
-    /* The C collector also owns the failed transaction's cache image. Never
-     * mutate it after poison, even if a later write reuses a recorded block. */
-    if (ej->txn_faulted || ej->txn_phase != JBD2_TXN_COLLECTING) {
-        mutex_unlock(&ej->lock);
-        return -EIO;
+    if (ej->recovery == JBD2_RECOVERY_CLEAN ||
+        ej->recovery == JBD2_RECOVERY_CLEARING) {
+        /* Freeze the primary superblock before journaling counters in it.
+         * It can then be published independently of their held cache page. */
+        int ret = ext4_set_recover_feature(&ej->j, &ej->recovery_superblock, 1);
+        if (ret < 0) {
+            mutex_unlock(&ej->lock);
+            return ret;
+        }
+        ej->recovery = JBD2_RECOVERY_PREPARED;
     }
-#endif
-    uint64_t first = byte_off / fs->block_size;
-    uint64_t last = (byte_off + len - 1) / fs->block_size;
-    int ret = 0;
-    for (uint64_t blk = first; blk <= last; blk++) {
-        ret = jbd2_record_block(ej, blk);
-        if (ret < 0)
-            break;
+    if (kind != JBD2_METADATA_TIMESTAMP)
+        ej->has_data_metadata = true;
+    if (kind == JBD2_METADATA_MOVABLE)
+        ej->has_movable_metadata = true;
+    int ret = bcache_write_held_bytes(fs->bc, byte_off, buf, len);
+    if (ret == 0 && byte_off == 1024 && len == sizeof(ext4_superblock_t) &&
+        !(((const ext4_superblock_t *)buf)->s_feature_incompat &
+          EXT4_FEATURE_INCOMPAT_RECOVER)) {
+        /* The first write may itself be a superblock image assembled
+         * before we staged the recovery bit. Preserve its new counters
+         * and recompute the checksum with the bit set. */
+        ext4_superblock_t updated;
+        ret = ext4_set_recover_feature(&ej->j, &updated, 1);
     }
     if (ret == 0) {
-#ifdef CONFIG_UFSD_RUST_JBD2_POLICY
-        /* This backend writes through unless the page is already held. */
-        for (uint64_t blk = first; blk <= last; blk++)
-            bcache_hold_page(fs->bc, blk * fs->block_size / PCACHE_PAGE_SIZE);
+        /* Hold and record every filesystem block the write touched.  Doing
+         * this under the journal lock is what closes the window in which a
+         * concurrent commit could checkpoint metadata this write has just
+         * made, but has not yet logged. */
+        uint64_t first = byte_off / fs->block_size;
+        uint64_t last = (byte_off + len - 1) / fs->block_size;
+        for (uint64_t blk = first; blk <= last; blk++) {
+            ret = jbd2_record_block(ej, blk);
+            if (ret < 0)
+                break;
+        }
+        if (ret < 0) {
+            /* A transaction that cannot grow is refused rather than silently
+             * shrunk: a commit missing a block would replay a filesystem whose
+             * inode and bitmap disagree. */
+            printf("[EXT4/JBD2] transaction record failed offset=%llu rc=%d; "
+                   "refusing further writes; retained held pages\n",
+                   (unsigned long long)byte_off, ret);
+#ifdef CONFIG_UFSD_RUST_JBD2_TXN
+            (void)a20_jbd2_txn_poison(ej->txn);
+#else
+            ej->txn_faulted = 1;
 #endif
-        ret = bcache_write_bytes(fs->bc, byte_off, buf, len);
-        for (uint64_t blk = first; blk <= last; blk++)
-            bcache_hold_page(fs->bc, blk * fs->block_size / PCACHE_PAGE_SIZE);
-    }
-    if (ret < 0) {
-        printf("[EXT4/JBD2] metadata update failed offset=%llu rc=%d pending=%u "
-               "journal capacity=%u; transaction poisoned\n",
-               (unsigned long long)byte_off, ret, jbd2_txn_count(ej), ej->max_payload);
+        }
+    } else {
+        printf("[EXT4/JBD2] metadata write failed offset=%llu length=%llu rc=%d; transaction poisoned\n",
+               (unsigned long long)byte_off, (unsigned long long)len, ret);
+        /* A failed metadata mutation may have left earlier blocks from the
+         * same filesystem operation dirty. Do not let a later commit claim a
+         * partial transaction complete. */
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
         (void)a20_jbd2_txn_poison(ej->txn);
 #else
@@ -1196,6 +1239,38 @@ int ext4_journal_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
     }
     mutex_unlock(&ej->lock);
     return ret;
+}
+
+int ext4_journal_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
+                            const void *buf, size_t len)
+{
+    return jbd2_meta_write(fs, byte_off, buf, len, JBD2_METADATA_MOVABLE);
+}
+
+int ext4_journal_fixed_write(ext4_sb_info_t *fs, uint64_t byte_off,
+                             const void *buf, size_t len)
+{
+    return jbd2_meta_write(fs, byte_off, buf, len, JBD2_METADATA_FIXED);
+}
+
+int ext4_journal_time_write(ext4_sb_info_t *fs, uint64_t byte_off,
+                            const void *buf, size_t len)
+{
+    return jbd2_meta_write(fs, byte_off, buf, len, JBD2_METADATA_TIMESTAMP);
+}
+
+bool ext4_journal_can_sync_data(ext4_sb_info_t *fs)
+{
+    ext4_journal_t *ej = fs->journal;
+    if (!ej || !ej->enabled)
+        return false;
+
+    mutex_lock(&ej->lock);
+    bool ready = jbd2_txn_phase(ej) == JBD2_TXN_COLLECTING &&
+                 ej->checkpoint == JBD2_CHECKPOINT_IDLE &&
+                 !ej->has_data_metadata;
+    mutex_unlock(&ej->lock);
+    return ready;
 }
 
 int ext4_journal_poison(ext4_sb_info_t *fs)
@@ -1217,58 +1292,44 @@ int ext4_journal_poison(ext4_sb_info_t *fs)
     return ret;
 }
 
-static int jbd2_write_descriptor(ext4_journal_t *ej, uint32_t logical,
-                                 uint32_t first, uint32_t count)
+static int jbd2_format_descriptor(ext4_journal_t *ej, uint8_t *descriptor,
+                                   uint32_t first, uint32_t count,
+                                   uint8_t *payload)
 {
     jbd2_t *j = &ej->j;
-    uint8_t *block = j->meta;
+    uint8_t *block = descriptor;
     memset(block, 0, j->block_size);
     put_be32(block, JBD2_MAGIC_NUMBER);
     put_be32(block + 4, JBD2_DESCRIPTOR_BLOCK);
     put_be32(block + 8, j->sequence);
 
     uint32_t offset = JBD2_HEADER_BYTES;
-    if (!count || count > ej->tags_per_descriptor)
-        return -EINVAL;
     for (uint32_t i = 0; i < count; i++) {
         uint64_t target;
         if (jbd2_txn_block(ej, first + i, &target) < 0)
             return -EIO;
         if (target >= j->fs->blocks_count)
             return -EINVAL;
-        uint32_t flags = 0;
+        uint32_t flags = i ? JBD2_FLAG_SAME_UUID : 0;
         if (i == count - 1)
             flags |= JBD2_FLAG_LAST_TAG;
-        /* tag3: blocknr_lo, flags, blocknr_hi, checksum.  Every tag carries
-         * the full UUID rather than JBD2_FLAG_SAME_UUID: one 16-byte copy per
-         * block is cheap next to the 4 KiB data block it describes, and it
-         * keeps the format identical to what e2fsprogs writes. */
+        uint8_t *image = payload ? payload + i * j->block_size : j->data;
+        int ret = jbd2_metadata_image(ej, target, image);
+        if (ret < 0)
+            return ret;
         put_be32(block + offset, (uint32_t)target);
         put_be32(block + offset + 4, flags);
         put_be32(block + offset + 8, (uint32_t)(target >> 32));
-        put_be32(block + offset + 12, 0);
+        put_be32(block + offset + 12,
+                 jbd2_data_checksum(j, image, j->sequence));
         offset += JBD2_TAG3_BYTES;
-        memcpy(block + offset, j->uuid, 16);
-        offset += 16;
-    }
-    /* The data checksums depend on the sequence and on the block contents, so
-     * they can only be computed once the descriptor is laid out -- do it here
-     * and rewrite the tags' checksum field in place.  The descriptor's own
-     * checksum comes last, because those rewrites change bytes it covers. */
-    uint32_t tag_offset = JBD2_HEADER_BYTES;
-    for (uint32_t i = 0; i < count; i++) {
-        uint64_t target;
-        if (jbd2_txn_block(ej, first + i, &target) < 0)
-            return -EIO;
-        int ret = jbd2_metadata_image(ej, target, j->data);
-        if (ret < 0)
-            return ret;
-        put_be32(block + tag_offset + 12,
-                 jbd2_data_checksum(j, j->data, j->sequence));
-        tag_offset += JBD2_TAG3_BYTES + 16;
+        if (!i) {
+            memcpy(block + offset, j->uuid, sizeof(j->uuid));
+            offset += sizeof(j->uuid);
+        }
     }
     jbd2_metadata_checksum_put(j, block);
-    return jbd2_direct_write(j, logical, block);
+    return 0;
 }
 
 static int jbd2_write_transaction_data(ext4_journal_t *ej, uint32_t first_log,
@@ -1339,6 +1400,59 @@ out:
     return ret < 0 ? ret : 0;
 }
 
+/* A small descriptor and its payload usually occupy one physical run.
+ * Build the checksums from the same snapshot submitted to the device. */
+static int jbd2_write_log_group(ext4_journal_t *ej, uint32_t logical,
+                                uint32_t first, uint32_t count)
+{
+    jbd2_t *j = &ej->j;
+    block_dev_t *dev = j->fs->bc ? j->fs->bc->dev : NULL;
+    if (!dev || !dev->write_sector)
+        return -EIO;
+    if (!count || count > ej->tags_per_descriptor)
+        return -EINVAL;
+    uint64_t physical;
+    int ret = jbd2_physical_block(j, logical, &physical);
+    if (ret < 0)
+        return ret;
+    /* Limit the snapshot to 64 KiB and keep ring wrap on the existing path. */
+    uint32_t window = (64U * 1024U) / j->block_size;
+    bool contiguous = count < window && count < j->maxlen - logical;
+    for (uint32_t i = 1; contiguous && i <= count; i++) {
+        uint64_t next;
+        ret = jbd2_physical_block(j, logical + i, &next);
+        if (ret < 0)
+            return ret;
+        contiguous = next == physical + i;
+    }
+    if (contiguous) {
+        uint8_t *image = kmalloc((count + 1) * j->block_size);
+        if (image) {
+            ret = jbd2_format_descriptor(ej, image, first, count,
+                                          image + j->block_size);
+            if (ret == 0) {
+                for (uint32_t i = 0; i <= count; i++)
+                    bcache_invalidate_page(j->fs->bc,
+                        (physical + i) * j->block_size / PCACHE_PAGE_SIZE);
+                ret = dev->write_sector(dev,
+                    physical * j->block_size / BCACHE_BLOCK_SIZE, image,
+                    (count + 1) * (j->block_size / BCACHE_BLOCK_SIZE));
+            }
+            kfree(image);
+            return ret < 0 ? ret : 0;
+        }
+    }
+
+    ret = jbd2_format_descriptor(ej, j->meta, first, count, NULL);
+    if (ret < 0)
+        return ret;
+    ret = jbd2_direct_write(j, logical, j->meta);
+    if (ret < 0)
+        return ret;
+    return jbd2_write_transaction_data(ej, jbd2_advance(j, logical),
+                                       first, count);
+}
+
 static int jbd2_write_commit(ext4_journal_t *ej, uint32_t logical)
 {
     jbd2_t *j = &ej->j;
@@ -1360,19 +1474,16 @@ static int jbd2_write_commit(ext4_journal_t *ej, uint32_t logical)
 static int jbd2_write_journal_superblock(ext4_journal_t *ej, uint32_t start,
                                           uint32_t sequence, uint32_t head)
 {
-    jbd2_t *j = &ej->j;
-    int ret = jbd2_read_block(j, 0, j->meta);
-    if (ret < 0)
-        return ret;
-    if (!jbd2_superblock_checksum_ok(j->meta))
-        return -EIO;
-    put_be32(j->meta + JBD2_SB_SEQUENCE_OFF, sequence);
-    put_be32(j->meta + JBD2_SB_START_OFF, start);
-    put_be32(j->meta + JBD2_SB_HEAD_OFF, head);
-    put_be32(j->meta + JBD2_SUPERBLOCK_CHECKSUM_OFF, 0);
-    put_be32(j->meta + JBD2_SUPERBLOCK_CHECKSUM_OFF,
-             ext4_crc32c(0xffffffffU, j->meta, JBD2_SUPERBLOCK_BYTES));
-    return jbd2_direct_write(j, 0, j->meta);
+    /* Mount has validated this block. The writer owns it until close, so
+     * retries can reconstruct it even after a failed write to the disk. */
+    uint8_t *block = ej->superblock;
+    put_be32(block + JBD2_SB_SEQUENCE_OFF, sequence);
+    put_be32(block + JBD2_SB_START_OFF, start);
+    put_be32(block + JBD2_SB_HEAD_OFF, head);
+    put_be32(block + JBD2_SUPERBLOCK_CHECKSUM_OFF, 0);
+    put_be32(block + JBD2_SUPERBLOCK_CHECKSUM_OFF,
+             ext4_crc32c(0xffffffffU, block, JBD2_SUPERBLOCK_BYTES));
+    return jbd2_direct_write(&ej->j, 0, block);
 }
 
 static void jbd2_arm_crash_point(ext4_journal_t *ej)
@@ -1408,51 +1519,6 @@ static void jbd2_arm_crash_point(ext4_journal_t *ej)
     }
 }
 
-/* A soft batching threshold, checked between filesystem operations. Leave
- * headroom for one operation to exceed it without splitting its metadata. */
-static uint32_t jbd2_commit_target(ext4_sb_info_t *fs, uint32_t limit)
-{
-    uint32_t budget = limit;
-    if (fs->bc->page_pool_size > 0 && (uint32_t)fs->bc->page_pool_size < budget)
-        budget = fs->bc->page_pool_size;
-    uint32_t target = __atomic_load_n(&journal_batch_override, __ATOMIC_RELAXED);
-    if (!target)
-        target = budget / 4;
-    else if (target > budget / 2)
-        target = budget / 2;
-    return target ? target : 1;
-}
-
-/* The hook guard must be active when the commit flushes its own cache. */
-int ext4_journal_sync(ext4_sb_info_t *fs)
-{
-    if (fs && fs->journal && fs->bc->sync_hook == ext4_journal_sync_hook)
-        return bcache_sync_checked(fs->bc);
-    return ext4_journal_commit(fs);
-}
-
-int ext4_journal_before_update(ext4_sb_info_t *fs)
-{
-    ext4_journal_t *ej = fs->journal;
-    if (!ej || !ej->enabled)
-        return 0;
-    mutex_lock(&ej->lock);
-    int due = jbd2_txn_count(ej) >= jbd2_commit_target(fs, ej->max_payload);
-    mutex_unlock(&ej->lock);
-    if (!due)
-        return 0;
-    return ext4_journal_sync(fs);
-}
-
-int ext4_lock_update(ext4_sb_info_t *fs)
-{
-    rw_mutex_write_lock(&fs->metadata_lock);
-    int ret = ext4_journal_before_update(fs);
-    if (ret < 0)
-        rw_mutex_write_unlock(&fs->metadata_lock);
-    return ret;
-}
-
 int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
 {
     const ext4_superblock_t *disk_sb = (const ext4_superblock_t *)disk_sb_ptr;
@@ -1468,13 +1534,24 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
     memset(ej, 0, sizeof(*ej));
     mutex_init(&ej->lock);
     ej->j.fs = fs;
+#ifdef CONFIG_UFSD_RUST_JBD2_TXN
+    ej->txn = a20_jbd2_txn_new(JBD2_MAX_TAGS_PER_DESCRIPTOR);
+    if (!ej->txn) {
+#else
+    ej->tx_capacity = JBD2_MAX_TAGS_PER_DESCRIPTOR;
+    ej->tx = (uint64_t *)kmalloc(sizeof(uint64_t) * ej->tx_capacity);
+    if (!ej->tx) {
+#endif
+        kfree(ej);
+        return -ENOMEM;
+    }
     int ret = ext4_read_inode(fs, disk_sb->s_journal_inum, &ej->j.journal_inode);
     if (ret < 0)
         goto fail;
     ej->j.block_size = fs->block_size;
     uint64_t journal_blocks = ext4_inode_size(&ej->j.journal_inode) /
                               ej->j.block_size;
-    if (journal_blocks < 2 || journal_blocks > (uint32_t)-1) {
+    if (journal_blocks < 2 || journal_blocks > JBD2_MAX_JOURNAL_BLOCKS) {
         ret = -EINVAL;
         goto fail;
     }
@@ -1511,38 +1588,71 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
         ret = -EIO;
         goto fail;
     }
-    /* Each descriptor contains (tag3, UUID) pairs. Leave space for a
-     * commit and one unused ring block so even a wrapped log has an end. */
-    ej->tags_per_descriptor = (fs->block_size - JBD2_HEADER_BYTES -
-                               JBD2_CHECKSUM_TAIL_BYTES) / (JBD2_TAG3_BYTES + 16);
+    ej->superblock = kmalloc(ej->j.block_size);
+    if (!ej->superblock) {
+        ret = -ENOMEM;
+        goto fail;
+    }
+    memcpy(ej->superblock, ej->j.meta, ej->j.block_size);
+    /* Each descriptor contains (tag3, UUID) pairs. Leave space for a commit
+     * and one unused ring block so even a wrapped log has an end. */
+    ej->tags_per_descriptor = (ej->j.block_size - JBD2_HEADER_BYTES -
+                               JBD2_CHECKSUM_TAIL_BYTES) /
+                              (JBD2_TAG3_BYTES + 16);
     uint32_t ring = ej->j.maxlen - ej->j.first;
-    if (ring < 4) {
+    if (ring < ej->tags_per_descriptor + 2) {
         ret = -EINVAL;
         goto fail;
     }
     uint32_t budget = ring - 2;
     ej->max_payload = (uint64_t)budget * ej->tags_per_descriptor /
                       (ej->tags_per_descriptor + 1);
+    if (!ej->max_payload) {
+        ret = -EINVAL;
+        goto fail;
+    }
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
-    ej->txn = a20_jbd2_txn_new(ej->max_payload);
-    if (!ej->txn) {
+    void *txn = a20_jbd2_txn_new(ej->max_payload);
+    if (!txn) {
         ret = -ENOMEM;
         goto fail;
     }
+    a20_jbd2_txn_free(ej->txn);
+    ej->txn = txn;
+#else
+    uint64_t *tx = kmalloc(sizeof(uint64_t) * ej->max_payload);
+    if (!tx) {
+        ret = -ENOMEM;
+        goto fail;
+    }
+    kfree(ej->tx);
+    ej->tx = tx;
+    ej->tx_capacity = ej->max_payload;
 #endif
+    /* Leave room for the next maximum-size transaction and one unused slot. */
+    uint32_t reserve = ej->tags_per_descriptor + 2;
+    if (ring > reserve)
+        ej->checkpoint_limit = ring - reserve;
+    if (ej->checkpoint_limit > JBD2_CHECKPOINT_LOG_BUDGET)
+        ej->checkpoint_limit = JBD2_CHECKPOINT_LOG_BUDGET;
+    if (fs->bc->page_pool_size <=
+        (int)(ej->tags_per_descriptor + ej->checkpoint_limit))
+        ej->checkpoint_limit = 0;
+
     ej->head = get_be32(ej->j.meta + JBD2_SB_HEAD_OFF);
     if (ej->head < ej->j.first || ej->head >= ej->j.maxlen)
         ej->head = ej->j.first;
-    ej->j.start = ej->head;
     ej->enabled = 1;
     fs->journal = ej;
     jbd2_arm_crash_point(ej);
     printf("[EXT4/JBD2] writer ready: %u log blocks, block %u, head %u, "
-           "sequence %u, batch target %u metadata blocks\n", ej->j.maxlen,
-           ej->j.block_size, ej->head, ej->j.sequence, jbd2_commit_target(fs, ej->max_payload));
+           "sequence %u\n", ej->j.maxlen, ej->j.block_size, ej->head,
+           ej->j.sequence);
     return 0;
 
 fail:
+    if (ej->superblock)
+        kfree(ej->superblock);
     if (ej->j.meta)
         kfree(ej->j.meta);
     if (ej->j.data)
@@ -1558,15 +1668,18 @@ fail:
     return ret;
 }
 
+static int ext4_journal_commit_policy(ext4_sb_info_t *fs, bool closing);
+
 int ext4_journal_close(ext4_sb_info_t *fs)
 {
     ext4_journal_t *ej = fs ? fs->journal : NULL;
     if (!ej)
         return 0;
-    int ret = ext4_journal_sync(fs);
+    int ret = ext4_journal_commit_policy(fs, true);
     if (ret < 0)
         return ret;
     fs->journal = NULL;
+    kfree(ej->superblock);
     if (ej->j.meta)
         kfree(ej->j.meta);
     if (ej->j.data)
@@ -1599,7 +1712,7 @@ void ext4_journal_report(ext4_sb_info_t *fs)
            "sequence=%u recover_flag=%d\n",
            (unsigned long long)ej->commits,
            (unsigned long long)ej->committed_blocks, jbd2_txn_count(ej),
-           ej->head, ej->j.sequence, ej->recover_flag);
+           ej->head, ej->j.sequence, ej->recovery != JBD2_RECOVERY_CLEAN);
 }
 
 /* Does the on-disk journal still hold a transaction?
@@ -1631,7 +1744,7 @@ static int jbd2_legacy_readonly_allowed_c(
     const uint32_t known_base = JBD2_FEATURE_INCOMPAT_REVOKE |
                                 JBD2_FEATURE_INCOMPAT_64BIT;
     if (!read_only || ro_compat != 0 || block_size != fs_block_size ||
-        block_size != 4096U || maxlen < 2U ||
+        block_size != 4096U || maxlen < 2U || maxlen > 65536U ||
         (uint64_t)maxlen > inode_blocks || first < 1U || first >= maxlen ||
         start != 0 ||
         (incompat & (JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT |
@@ -1688,7 +1801,7 @@ static int jbd2_clean_unchecked_upgrade_allowed(const jbd2_t *j,
         (m[80] == 0 || m[80] == JBD2_CRC32C_CHKSUM) &&
         !memcmp(m + 48, sb->s_uuid, 16) &&
         size == j->fs->block_size && size == 4096 &&
-        maxlen >= 2 &&
+        maxlen >= 2 && maxlen <= JBD2_MAX_JOURNAL_BLOCKS &&
         first >= 1 && first < maxlen &&
         ext4_inode_size(&j->journal_inode) / size >= maxlen;
 }
@@ -1725,7 +1838,7 @@ int ext4_journal_log_pending(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb,
     j.block_size = fs->block_size;
     uint64_t journal_blocks = ext4_inode_size(&j.journal_inode) /
                               j.block_size;
-    if (journal_blocks < 2 || journal_blocks > (uint32_t)-1)
+    if (journal_blocks < 2 || journal_blocks > JBD2_MAX_JOURNAL_BLOCKS)
         return -EINVAL;
     j.maxlen = (uint32_t)journal_blocks;
     j.meta = (uint8_t *)kmalloc(j.block_size);
@@ -1774,225 +1887,210 @@ int ext4_journal_log_pending(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb,
     return pending;
 }
 
-int ext4_journal_commit(ext4_sb_info_t *fs)
+/* Replay can still reach every committed record until all home metadata is
+ * stable. Also remember a partially completed checkpoint across I/O errors. */
+static int jbd2_checkpoint_locked(ext4_journal_t *ej)
 {
-    if (ext4_is_inconsistent(fs)) return -117;
-    ext4_journal_t *ej = fs ? fs->journal : NULL;
-    if (!ej || !ej->enabled)
-        return 0;
-    mutex_lock(&ej->lock);
     jbd2_t *j = &ej->j;
-    ext4_superblock_t disk_sb;
-
-    uint32_t tx_count = jbd2_txn_count(ej);
-    uint32_t txn_phase = jbd2_txn_phase(ej);
-    if (txn_phase == JBD2_TXN_FAULTED) {
-        mutex_unlock(&ej->lock);
-        return -EIO;
+    int ret;
+    if (ej->checkpoint == JBD2_CHECKPOINT_IDLE)
+        ej->checkpoint = JBD2_CHECKPOINT_HOME;
+    if (ej->checkpoint == JBD2_CHECKPOINT_HOME) {
+#ifdef CONFIG_UFSD_RUST_JBD2_POLICY
+        /* The host adapter retains an independent checkpoint snapshot. */
+        bcache_release_holds(j->fs->bc);
+#endif
+        ret = bcache_sync_held(j->fs->bc);
+        if (ret < 0)
+            return ret;
+#ifndef CONFIG_UFSD_RUST_JBD2_POLICY
+        bcache_release_holds(j->fs->bc);
+#endif
+        ej->checkpoint = JBD2_CHECKPOINT_CLEAR;
+        jbd2_crash_point(ej, "post-checkpoint");
     }
-    if (tx_count == 0 && txn_phase == JBD2_TXN_COLLECTING &&
-        !ej->recover_flag) {
-        mutex_unlock(&ej->lock);
-        return 0;
-    }
-    if (tx_count == 0 && txn_phase == JBD2_TXN_COLLECTING) {
-        /* Nothing to write, but a previous commit raised the flag and did not
-         * get to lower it.  Finish that now rather than leaving the next
-         * mount a replay to do. */
-        int ret = bcache_read_bytes(fs->bc, 1024, &disk_sb, sizeof(disk_sb));
-        if (ret == 0)
-            ret = ext4_set_recover_feature(j, &disk_sb, 0);
-        if (ret == 0)
-            ret = bcache_sync_checked(fs->bc);
-        if (ret == 0)
-            ej->recover_flag = 0;
-        mutex_unlock(&ej->lock);
+    ret = jbd2_write_journal_superblock(ej, 0, j->sequence, ej->head);
+    if (ret < 0)
         return ret;
-    }
+    ret = jbd2_direct_flush(j);
+    if (ret < 0)
+        return ret;
+    ej->live_blocks = 0;
+    ej->checkpoint = JBD2_CHECKPOINT_IDLE;
+    return 0;
+}
+
+static int jbd2_commit_log_locked(ext4_journal_t *ej, uint32_t count,
+                                  uint64_t *ordered_ticks)
+{
+    jbd2_t *j = &ej->j;
+    bcache_t *bc = j->fs->bc;
+    if (!bc || !bc->dev || !bc->dev->write_sector || !bc->dev->flush)
+        return -EOPNOTSUPP;
 
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
     int start = a20_jbd2_txn_start_commit(ej->txn);
-    if (start < 0) {
-        mutex_unlock(&ej->lock);
-        return start;
-    }
-    txn_phase = jbd2_txn_phase(ej);
+    if (start)
+        return start < 0 ? start : -EIO;
 #else
-    if (ej->txn_phase == JBD2_TXN_COLLECTING)
-        ej->txn_phase = JBD2_TXN_WRITING_LOG;
-    txn_phase = ej->txn_phase;
+    ej->txn_phase = JBD2_TXN_WRITING_LOG;
 #endif
 
-    int ret = 0;
-    uint64_t started = timer_get_ticks();
-    uint64_t ordered_done = started, log_done = started;
-    uint64_t checkpoint_done = started;
-    uint32_t committed_sequence = j->sequence;
-    uint32_t blocks = tx_count;
-    if (txn_phase == JBD2_TXN_WRITING_LOG) {
-    /* 1. Ordered mode: the data a transaction's metadata refers to is forced
-     *    out first.  Held pages are skipped by the block cache, so what
-     *    lands here is data (and any page no transaction covers). */
-    ret = bcache_sync_checked(fs->bc);
-    if (ret < 0)
-        goto out;
-
-    /* 2. From here on a crash must be recoverable, so say so on disk. */
-    if (!ej->recover_flag) {
-        ret = bcache_read_bytes(fs->bc, 1024, &disk_sb, sizeof(disk_sb));
+    if (ej->recovery == JBD2_RECOVERY_PREPARED) {
+        /* The held superblock may contain new allocation counters. Publish
+         * only the snapshot taken before those counters were changed. */
+        int ret = bc->dev->write_sector(bc->dev, 1024 / BCACHE_BLOCK_SIZE,
+                                       &ej->recovery_superblock,
+                                       sizeof(ej->recovery_superblock) / BCACHE_BLOCK_SIZE);
         if (ret < 0)
-            goto out;
-        ret = ext4_set_recover_feature(j, &disk_sb, 1);
-        if (ret < 0)
-            goto out;
-        ret = bcache_sync_checked(fs->bc);
-        if (ret < 0)
-            goto out;
-        ej->recover_flag = 1;
+            return ret;
     }
-    jbd2_crash_point(ej, "post-recover-flag");
-    ordered_done = timer_get_ticks();
+    if (jbd2_crash_armed(ej, "post-recover-flag")) {
+        int ret = bcache_sync_journal_data(bc);
+        if (ret < 0)
+            return ret;
+        jbd2_crash_point(ej, "post-recover-flag");
+    }
 
-    /* 3. Flush all descriptor/data groups before publishing the commit. */
     uint32_t log = ej->head;
-    for (uint32_t start = 0; start < tx_count; ) {
-        uint32_t count = tx_count - start;
-        if (count > ej->tags_per_descriptor)
-            count = ej->tags_per_descriptor;
-        ret = jbd2_write_descriptor(ej, log, start, count);
-        if (ret < 0)
-            goto out;
-        log = jbd2_advance(j, log);
-        ret = jbd2_write_transaction_data(ej, log, start, count);
-        if (ret < 0)
-            goto out;
-        log = jbd2_advance_n(j, log, count);
-        start += count;
-    }
-    ret = jbd2_direct_flush(j);
-    if (ret < 0)
-        goto out;
-    jbd2_crash_point(ej, "post-journal");
+    uint32_t groups = (count + ej->tags_per_descriptor - 1) /
+                      ej->tags_per_descriptor;
+    uint32_t log_blocks = count + groups + 1;
+    uint32_t ring = j->maxlen - j->first;
+    if (ej->live_blocks >= ring || log_blocks >= ring - ej->live_blocks)
+        return -ENOSPC;
 
-    /* 4. Point the superblock at the transaction, then make it committed.
-     *    s_start must be durable *before* the commit block: it is the only
-     *    thing that tells the next mount a log is waiting to be replayed, and
-     *    the metadata this transaction covers has not reached disk yet. */
-    ret = jbd2_write_journal_superblock(ej, ej->head, j->sequence, ej->head);
+    for (uint32_t first = 0; first < count; ) {
+        uint32_t n = count - first;
+        if (n > ej->tags_per_descriptor)
+            n = ej->tags_per_descriptor;
+        int wrote = jbd2_write_log_group(ej, log, first, n);
+        if (wrote < 0)
+            return wrote;
+        log = jbd2_advance_n(j, log, n + 1);
+        first += n;
+    }
+    /* Appended records use the original recovery pointer. A prefix starting
+     * on the current transaction is needed only after a checkpoint. */
+    if (!ej->live_blocks) {
+        int ret = jbd2_write_journal_superblock(ej, ej->head, j->sequence, ej->head);
+        if (ret < 0)
+            return ret;
+    }
+
+    uint64_t ordered_start = ordered_ticks ? timer_get_ticks() : 0;
+    int ret = bcache_sync_journal_data(bc);
     if (ret < 0)
-        goto out;
-    ret = jbd2_direct_flush(j);
-    if (ret < 0)
-        goto out;
+        return ret;
+    ej->recovery = JBD2_RECOVERY_ACTIVE;
+    if (ordered_ticks)
+        *ordered_ticks = timer_get_ticks() - ordered_start;
+    jbd2_crash_point(ej, "post-journal");
     ret = jbd2_write_commit(ej, log);
     if (ret < 0)
-        goto out;
+        return ret;
     ret = jbd2_direct_flush(j);
     if (ret < 0)
-        goto out;
-    uint32_t new_head = jbd2_advance(j, log);  /* commit block consumed */
+        return ret;
+
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
     ret = a20_jbd2_txn_mark_committed(ej->txn);
     if (ret < 0)
-        goto out;
+        return ret;
 #endif
+    ej->live_blocks += log_blocks;
+    ej->head = jbd2_advance(j, log);
     ej->j.sequence++;
-    ej->head = new_head;
     ej->commits++;
-    ej->committed_blocks += blocks;
+    ej->committed_blocks += count;
+    ej->last_commit_blocks = count;
     jbd2_crash_point(ej, "post-commit");
+    return jbd2_txn_clear(ej);
+}
 
-    txn_phase = JBD2_TXN_COMMITTED_NEEDS_CHECKPOINT;
-#ifndef CONFIG_UFSD_RUST_JBD2_TXN
-    ej->txn_phase = txn_phase;
-#endif
-    }
-    log_done = timer_get_ticks();
+static int ext4_journal_commit_policy(ext4_sb_info_t *fs, bool closing)
+{
+    if (ext4_is_inconsistent(fs))
+        return -117;
+    ext4_journal_t *ej = fs ? fs->journal : NULL;
+    if (!ej || !ej->enabled)
+        return 0;
 
-    /* 5. Checkpoint.  The transaction is durable in the log, so the metadata
-     *    may now reach its home location; the hold exists only to enforce the
-     *    order above, and the checkpoint replays into the same bytes anyway. */
-    if (txn_phase == JBD2_TXN_COMMITTED_NEEDS_CHECKPOINT) {
-#ifdef CONFIG_UFSD_RUST_JBD2_POLICY
-        /* The user Rust cache snapshots its held set into a retained
-         * checkpoint list on release; sync_held consumes that list. */
-        bcache_release_holds(fs->bc);
-#endif
-        /* The kernel cache selects directly by hold bits, so it must retain
-         * them until home writes and their flush succeed. The user adapter's
-         * independent checkpoint snapshot survives a failed flush/retry. */
-        ret = bcache_sync_held(fs->bc);
-        if (ret < 0)
-            goto out;
-#ifndef CONFIG_UFSD_RUST_JBD2_POLICY
-        bcache_release_holds(fs->bc);
-#endif
-#ifdef CONFIG_UFSD_RUST_JBD2_TXN
-        ret = a20_jbd2_txn_mark_checkpointed(ej->txn);
-        if (ret < 0)
-            goto out;
-#endif
-        txn_phase = JBD2_TXN_CHECKPOINTED_NEEDS_LOG_CLEAR;
-#ifndef CONFIG_UFSD_RUST_JBD2_TXN
-    ej->txn_phase = txn_phase;
-#endif
-        jbd2_crash_point(ej, "post-checkpoint");
+    mutex_lock(&ej->lock);
+    if (jbd2_txn_phase(ej) == JBD2_TXN_FAULTED) {
+        mutex_unlock(&ej->lock);
+        return -EIO;
     }
-    checkpoint_done = timer_get_ticks();
 
-    /* 6. Resolve the transaction: the log is empty again and the recover flag
-     *    can come down. */
-    if (txn_phase == JBD2_TXN_CHECKPOINTED_NEEDS_LOG_CLEAR) {
-        ret = jbd2_write_journal_superblock(ej, 0, j->sequence, ej->head);
+    uint32_t count = jbd2_txn_count(ej);
+    /* Batch-size tracing is part of the journal acceptance contract, not just
+     * a debug aid: the gate parses this line to prove one large transaction
+     * was committed as a single atomic batch. */
+    bool trace_commit = count != 0;
+    uint64_t started = trace_commit ? timer_get_ticks() : 0;
+    uint64_t ordered_ticks = 0;
+    uint32_t sequence = ej->j.sequence;
+    int ret = 0;
+    bool checkpoint = closing || ej->checkpoint != JBD2_CHECKPOINT_IDLE;
+    if (count) {
+        ret = jbd2_commit_log_locked(ej, count, trace_commit ? &ordered_ticks : NULL);
         if (ret < 0)
             goto out;
-        ret = jbd2_direct_flush(j);
-        if (ret < 0)
-            goto out;
-#ifdef CONFIG_UFSD_RUST_JBD2_TXN
-        ret = a20_jbd2_txn_mark_log_cleared(ej->txn);
-        if (ret < 0)
-            goto out;
-#endif
-        txn_phase = JBD2_TXN_LOG_CLEARED_NEEDS_RECOVER_CLEAR;
-#ifndef CONFIG_UFSD_RUST_JBD2_TXN
-    ej->txn_phase = txn_phase;
-#endif
+        /* Movable metadata may later be freed and recycled as data. Retire
+         * those targets before admitting another transaction. Fixed
+         * metadata can be replayed as a prefix without overwriting data. */
+        checkpoint |= ej->has_movable_metadata ||
+                      ej->live_blocks >= ej->checkpoint_limit ||
+                      jbd2_crash_armed(ej, "post-checkpoint");
+        ej->has_movable_metadata = false;
+        ej->has_data_metadata = false;
     }
-    if (txn_phase == JBD2_TXN_LOG_CLEARED_NEEDS_RECOVER_CLEAR) {
-        ret = bcache_read_bytes(fs->bc, 1024, &disk_sb, sizeof(disk_sb));
+    uint64_t log_done = trace_commit ? timer_get_ticks() : 0;
+
+    if (checkpoint && ej->live_blocks) {
+        ret = jbd2_checkpoint_locked(ej);
         if (ret < 0)
             goto out;
-        ret = ext4_set_recover_feature(j, &disk_sb, 0);
-        if (ret < 0)
-            goto out;
-        ret = bcache_sync_checked(fs->bc);
-        if (ret < 0)
-            goto out;
-        ej->recover_flag = 0;
-#ifdef CONFIG_UFSD_RUST_JBD2_TXN
-        ret = jbd2_txn_clear(ej);
-        if (ret < 0)
-            goto out;
-#else
-        (void)jbd2_txn_clear(ej);
-#endif
     }
-    printf("[EXT4/JBD2] commit %u: %u metadata blocks, sequence %u->%u, "
-           "head %u; ms ordered=%llu log=%llu checkpoint=%llu finish=%llu\n",
-           (unsigned)ej->commits, blocks, committed_sequence, j->sequence,
-           ej->head,
-           (unsigned long long)((ordered_done - started) * 1000 / TICKS_PER_SEC),
-           (unsigned long long)((log_done - ordered_done) * 1000 / TICKS_PER_SEC),
-           (unsigned long long)((checkpoint_done - log_done) * 1000 / TICKS_PER_SEC),
-           (unsigned long long)((timer_get_ticks() - checkpoint_done) * 1000 / TICKS_PER_SEC));
+    uint64_t checkpoint_done = trace_commit ? timer_get_ticks() : 0;
+
+    if (closing && ej->recovery != JBD2_RECOVERY_CLEAN) {
+        /* A failed clean shutdown can be retried. If ordinary mutations
+         * resume first, they must rebuild the recovery snapshot. */
+        ej->recovery = JBD2_RECOVERY_CLEARING;
+        ret = ext4_set_recover_feature(&ej->j, &ej->recovery_superblock, 0);
+        if (ret < 0)
+            goto out;
+        ret = bcache_sync_journal_data(fs->bc);
+        if (ret < 0)
+            goto out;
+        ej->recovery = JBD2_RECOVERY_CLEAN;
+    }
+
+    unsigned commits = (unsigned)ej->commits;
+    uint32_t next_sequence = ej->j.sequence;
+    uint32_t head = ej->head;
+    uint64_t finished = trace_commit ? timer_get_ticks() : 0;
+    mutex_unlock(&ej->lock);
+    if (trace_commit)
+        printf("[EXT4/JBD2] commit %u: %u metadata blocks, sequence %u->%u, "
+               "head %u; ms ordered=%llu log=%llu checkpoint=%llu finish=%llu\n",
+               commits, count, sequence, next_sequence, head,
+               (unsigned long long)(ordered_ticks * 1000 / TICKS_PER_SEC),
+               (unsigned long long)((log_done - started - ordered_ticks) * 1000 / TICKS_PER_SEC),
+               (unsigned long long)((checkpoint_done - log_done) * 1000 / TICKS_PER_SEC),
+               (unsigned long long)((finished - checkpoint_done) * 1000 / TICKS_PER_SEC));
+    return 0;
 
 out:
-    if (ret < 0)
-        printf("[EXT4/JBD2] commit failed: %d (transaction stays pending)\n",
-               ret);
     mutex_unlock(&ej->lock);
+    printf("[EXT4/JBD2] commit failed: %d (transaction stays pending)\n", ret);
     return ret;
+}
+
+int ext4_journal_commit(ext4_sb_info_t *fs)
+{
+    return ext4_journal_commit_policy(fs, false);
 }
 
 /* Pre-sync hook: a sync() or fsync() must not let metadata out ahead of its

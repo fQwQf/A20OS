@@ -1,7 +1,9 @@
 #define LINUX_SYSCALL_DECLARE_PROTOTYPES
 #include "syscall_impl.h"
+#include "fs/file.h"
 #include "ipc/envelope.h"
 #include "ipc/ipc.h"
+#include "net/socket/socket_internal.h"
 
 static int copy_sockaddr_from_user(uint8_t storage[NET_SOCKADDR_MAX],
                                    const void *uaddr, size_t addrlen) {
@@ -196,23 +198,43 @@ int64_t sys_getpeername(int fd, void *addr, void *addrlen) {
 int64_t sys_sendto(int fd, const void *buf, size_t len, int flags,
                    const void *addr, size_t addrlen) {
     if (!buf && len) return -EFAULT;
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
     if (env_active(proc_current())) {
+        int gfd = fdtable_get_current(fd);
+        if (gfd < 0) return gfd;
         int mr = env_mediate_use_dir((int)gfd, len, 1);
         if (mr) return mr;
     }
+    vfile_t *file;
+    net_socket_t *sock;
+    int result = net_socket_pin_current_fd(fd, &file, &sock);
+    if (result < 0)
+        return result;
+
+    /* An Internet stream can accept a prefix of a send. Bound its staging
+     * independently of the caller's buffer and keep datagrams whole. */
+    if (sock->type == SOCK_STREAM && (sock->domain == AF_INET || sock->domain == AF_INET6)) {
+        result = -EFAULT;
+        if (!user_buffer_range_ok(buf, len))
+            goto out;
+        len = MIN(len, (size_t)LINUX_IO_CHUNK_SIZE);
+    }
     uint8_t *kbuf = (uint8_t *)proc_scratch_buffer(len ? len : 1);
-    if (!kbuf) return -ENOMEM;
-    if (len && copy_from_user(kbuf, buf, len) < 0) return -EFAULT;
+    result = -ENOMEM;
+    if (!kbuf) goto out;
+    result = -EFAULT;
+    if (len && copy_from_user(kbuf, buf, len) < 0) goto out;
     uint8_t kaddr[NET_SOCKADDR_MAX];
     const void *ka = NULL;
     if (addr) {
-        int r = copy_sockaddr_from_user(kaddr, addr, addrlen);
-        if (r < 0) return r;
+        result = copy_sockaddr_from_user(kaddr, addr, addrlen);
+        if (result < 0) goto out;
         ka = kaddr;
     }
-    return net_sendto((int)gfd, kbuf, len, flags, ka, addrlen);
+    result = net_sendto_sock(sock, kbuf, len, flags, ka, addrlen);
+out:
+    net_socket_free(sock);
+    vfs_put_file(file);
+    return result;
 }
 
 int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,

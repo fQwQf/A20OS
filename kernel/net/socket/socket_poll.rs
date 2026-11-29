@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn a20_net_poll_peer_rx_count(peer: *mut c_void) -> i32;
     fn a20_net_poll_max_queue() -> i32;
     fn a20_net_poll_error_pending(s: *mut c_void) -> i32;
+    fn a20_net_poll_transport_tx_blocked(s: *mut c_void) -> i32;
 }
 
 fn zero_view() -> PollView {
@@ -167,7 +168,7 @@ pub unsafe extern "C" fn a20_net_poll_file(vf: *mut c_void, events: i16) -> i32 
              * reader that contends with the peer's data path.  The only
              * consequence of reading a slightly stale depth is one extra or one
              * missing POLLOUT in this single call. */
-        } else {
+        } else if a20_net_poll_transport_tx_blocked(s) == 0 {
             revents |= POLLOUT;
         }
     }
@@ -191,6 +192,7 @@ mod tests {
         connected: i32,
         local_tcp: i32,
         tcp_connecting: i32,
+        transport_tx_blocked: i32,
         pending_error: i32,
         error_count: i32,
         rx_count: i32,
@@ -207,6 +209,11 @@ mod tests {
         (s.pending_error != 0 || s.error_count != 0) as i32
     }
 
+    #[no_mangle]
+    extern "C" fn a20_net_poll_transport_tx_blocked(s: *mut c_void) -> i32 {
+        unsafe { (*(s as *const Sock)).transport_tx_blocked }
+    }
+
     impl Sock {
         const fn new() -> Sock {
             Sock {
@@ -219,6 +226,7 @@ mod tests {
                 connected: 1,
                 local_tcp: 0,
                 tcp_connecting: 0,
+                transport_tx_blocked: 0,
                 pending_error: 0,
                 error_count: 0,
                 rx_count: 0,
@@ -423,6 +431,20 @@ mod tests {
             T_CH_WR = 0;
             me().rx_count = 4;
             assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT), 0);
+        }
+    }
+
+    #[test]
+    fn transport_backpressure_suppresses_pollout_until_write_space_returns() {
+        unsafe {
+            let _serial = serial();
+            reset();
+            me().ch_ep = ptr::null_mut();
+            me().domain = 2;
+            me().transport_tx_blocked = 1;
+            assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT), 0);
+            me().transport_tx_blocked = 0;
+            assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT), POLLOUT as i32);
         }
     }
 

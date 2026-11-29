@@ -13,6 +13,10 @@ void vnode_ref_init(vnode_t *vn, int refs)
     vn->cache_dirty_pages = NULL;
     vn->cache_dirty_tail = NULL;
     vn->cache_dirty_root = NULL;
+#ifndef CONFIG_NOMMU
+    vn->file_resize_seq = 0;
+    vn->has_file_mappings = false;
+#endif
     mutex_init(&vn->write_lock);
     refcount_set(&vn->ref_count, refs);
     if (refs > 0)

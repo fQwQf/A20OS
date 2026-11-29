@@ -153,6 +153,11 @@ void a20_mmap_seg_fill(void *vma_ptr, const struct a20_mmap_seg_spec *spec,
     vma->file = spec->file;
     vma->backing_offset = spec->backing_offset;
     vma->file_vnode = spec->file_vnode;
+    if (vma->file_vnode &&
+        (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
+            (VM_FILE | VM_SHARED | VM_WRITE))
+        __atomic_store_n(&vma->file_vnode->shared_file_write_seen, true,
+                         __ATOMIC_RELEASE);
     vma->vmo = spec->vmo;
     vma->vmar_owner = spec->vmar_owner;
 #ifdef CONFIG_NOMMU
@@ -409,13 +414,11 @@ void mm_sync_shared_dirty_for_vnode(vnode_t *vn)
     if (!vn)
         return;
 
-    /*
-     * Fast path: no MAP_SHARED file VMA references this vnode, so there is
-     * nothing to harvest.  The full scan below visits every task, every VMA
-     * and every page table, so the common case (build inputs read through
-     * the page cache but never mmap'd shared) must not pay it per read.
-     */
-    if (__atomic_load_n(&vn->shared_file_maps, __ATOMIC_ACQUIRE) == 0)
+    /* A file with only read-only shared mappings cannot have dirty PTEs.
+     * Remember any prior write permission because mprotect may leave a
+     * dirty bit on a leaf that is now read-only. */
+    if (!__atomic_load_n(&vn->shared_file_write_seen, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&vn->shared_file_maps, __ATOMIC_ACQUIRE) == 0)
         return;
 
     /* E2: tasklist_lock walks the global list; the address space is pinned

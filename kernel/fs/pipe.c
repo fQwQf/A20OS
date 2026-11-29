@@ -5,6 +5,7 @@
 #include "core/sync.h"
 #include "fs/file.h"
 #include "fs/fdtable.h"
+#include "fs/page_cache.h"
 #include "fs/readiness.h"
 #include "mm/slab.h"
 #include "proc/proc.h"
@@ -28,8 +29,6 @@ typedef struct pipe_buf {
     unsigned        readers, writers;
     uint64_t        reader_generation, writer_generation;
     wait_queue_t    open_waiters;
-    int             read_fd;        /* global fd of the read endpoint */
-    int             write_fd;       /* global fd of the write endpoint */
     /* Protected by lock. Poll-source flags are sticky: once a readiness
      * subscriber has seen a queue we keep publishing every notification.
      * Direct blocking waiters are counted across link/commit/unlink. */
@@ -47,18 +46,13 @@ static vfile_ops_t g_fifo_path_ops;
 
 static void pipe_wake_readers(pipe_buf_t *pb, int queued)
 {
+    /* Native handles and Linux descriptors use the same readiness source. */
     if (queued) wait_queue_wake_all(&pb->read_waiters, 0, PROC_WAKE_EVENT);
-    if (pb->read_fd >= 0)
-        a20_event_notify((void *)(uintptr_t)pb->read_fd,
-                         A20_OBJ_PIPE_ENDPOINT, A20_EVENT_READABLE, 0, 0);
 }
 
 static void pipe_wake_writers(pipe_buf_t *pb, int queued)
 {
     if (queued) wait_queue_wake_all(&pb->write_waiters, 0, PROC_WAKE_EVENT);
-    if (pb->write_fd >= 0)
-        a20_event_notify((void *)(uintptr_t)pb->write_fd,
-                         A20_OBJ_PIPE_ENDPOINT, A20_EVENT_WRITABLE, 0, 0);
 }
 
 static int pipe_wait_interruptible_locked(pipe_buf_t *pb, wait_queue_t *wq,
@@ -167,57 +161,119 @@ static int pipe_read(vfile_t *vf, char *buf, size_t count)
     return (int)n;
 }
 
-static int pipe_write(vfile_t *vf, const char *buf, size_t count)
+static int pipe_broken(void)
+{
+    task_t *t = proc_current();
+    if (t && t->abi_mode == 0)
+        signal_send_thread(t->pid, SIGPIPE);
+    return -EPIPE;
+}
+
+static int pipe_wait_room_locked(pipe_buf_t *pb, vfile_t *vf, size_t needed)
+{
+    while (!pb->reader_closed && pb->capacity - pb->used < needed) {
+        if (vf->flags & O_NONBLOCK)
+            return -EAGAIN;
+        int result = pipe_wait_interruptible_locked(pb, &pb->write_waiters, needed);
+        if (result < 0)
+            return result;
+    }
+    return pb->reader_closed ? -EPIPE : 0;
+}
+
+int pipe_transfer_room(vfile_t *vf)
+{
+    pipe_buf_t *pb = vf->priv;
+    if (!pb)
+        return -EBADF;
+    spin_lock(&pb->lock);
+    int result = pipe_wait_room_locked(pb, vf, 1);
+    if (!result)
+        result = (int)(pb->capacity - pb->used);
+    spin_unlock(&pb->lock);
+    return result == -EPIPE ? pipe_broken() : result;
+}
+
+static bool pipe_commit_write_locked(pipe_buf_t *pb, size_t length)
+{
+    pb->head += length;
+    if (pb->head >= pb->capacity)
+        pb->head -= pb->capacity;
+    pb->used += length;
+    return pb->waiting_readers || pb->polled_readers;
+}
+
+static int pipe_write_data(vfile_t *vf, const char *buf, size_t count,
+                           bool transfer)
 {
     pipe_buf_t *pb = (pipe_buf_t *)vf->priv;
     if (!pb) return -EBADF;
     if (!count) return 0;
     size_t n = 0;
     /* Atomicity applies to the original write, not a large write's tail. */
-    size_t needed = count <= PIPE_BUF_SIZE ? count : 1;
+    size_t needed = !transfer && count <= PIPE_BUF_SIZE ? count : 1;
     spin_lock(&pb->lock);
     while (n < count) {
         /* Recheck even when space is available: a reader can close while
          * this writer drops the lock to publish a wakeup. */
-        if (pb->reader_closed) {
+        int result = pipe_wait_room_locked(pb, vf, needed);
+        if (result < 0) {
             spin_unlock(&pb->lock);
-            task_t *t = proc_current();
-            if (t && t->abi_mode == 0)
-                signal_send_thread(t->pid, SIGPIPE);
-            return n ? (int)n : -EPIPE;
+            if (result == -EPIPE)
+                result = pipe_broken();
+            return n ? (int)n : result;
         }
         size_t space = pb->capacity - pb->used;
-        if (space < needed) {
-            if (vf->flags & O_NONBLOCK) {
-                spin_unlock(&pb->lock);
-                return n ? (int)n : -EAGAIN;
-            }
-            int wr = pipe_wait_interruptible_locked(pb, &pb->write_waiters, needed);
-            if (wr < 0) {
-                spin_unlock(&pb->lock);
-                return n ? (int)n : wr;
-            }
-            continue;
-        }
         size_t chunk = count - n;
         if (chunk > space) chunk = space;
         size_t first = pb->capacity - pb->head;
         if (first > chunk) first = chunk;
         memcpy(pb->data + pb->head, buf + n, first);
         if (chunk > first) memcpy(pb->data, buf + n + first, chunk - first);
-        pb->head += chunk;
-        if (pb->head >= pb->capacity) pb->head -= pb->capacity;
-        pb->used += chunk;
+        bool queued = pipe_commit_write_locked(pb, chunk);
         n += chunk;
-        int queued = pb->waiting_readers || pb->polled_readers;
         spin_unlock(&pb->lock);
         pipe_wake_readers(pb, queued);
         /* A completed write needs no further ownership of the ring. */
-        if (n == count) return (int)n;
+        if (transfer || n == count) return (int)n;
         spin_lock(&pb->lock);
     }
     spin_unlock(&pb->lock);
     return (int)n;
+}
+
+static int pipe_write(vfile_t *vf, const char *buf, size_t count)
+{
+    return pipe_write_data(vf, buf, count, false);
+}
+
+int pipe_write_transfer(vfile_t *vf, const char *buf, size_t count)
+{
+    return pipe_write_data(vf, buf, count, true);
+}
+
+int pipe_write_cached_file(vfile_t *vf, vfile_t *source, size_t position,
+                            size_t count)
+{
+    pipe_buf_t *pb = vf->priv;
+    if (!pb)
+        return -EBADF;
+    spin_lock(&pb->lock);
+    if (pb->reader_closed) {
+        spin_unlock(&pb->lock);
+        return pipe_broken();
+    }
+    size_t length = MIN(count, pb->capacity - pb->used);
+    size_t first = MIN(length, pb->capacity - pb->head);
+    size_t done = page_cache_copy_ready(source, pb->data + pb->head,
+                                         position, first);
+    if (done == first && first < length)
+        done += page_cache_copy_ready(source, pb->data, position + first,
+                                       length - first);
+    bool queued = done && pipe_commit_write_locked(pb, done);
+    spin_unlock(&pb->lock);
+    pipe_wake_readers(pb, queued);
+    return (int)done;
 }
 
 static int pipe_null_read(vfile_t *vf, char *buf, size_t count)
@@ -349,11 +405,15 @@ static size_t pipe_poll_sources(vfile_t *vf, short events,
 
 static vfile_ops_t g_pipe_read_ops  = {
     .read = pipe_read, .write = pipe_null_write, .poll = pipe_poll_events,
-    .poll_sources = pipe_poll_sources, .close = pipe_close
+    .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .poll_notify_sources = pipe_poll_sources,
+    .close = pipe_close,
 };
 static vfile_ops_t g_pipe_write_ops = {
     .read = pipe_null_read, .write = pipe_write, .poll = pipe_poll_events,
-    .poll_sources = pipe_poll_sources, .close = pipe_close
+    .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .poll_notify_sources = pipe_poll_sources,
+    .close = pipe_close,
 };
 
 /* Peek up to count bytes from a pipe without consuming them.  Blocks while
@@ -461,7 +521,6 @@ int pipe_create_vfiles(vfile_t **read_end, vfile_t **write_end, int flags)
     pipe_buf_t *pb = (pipe_buf_t *)kmalloc(sizeof(pipe_buf_t));
     if (!pb) return -ENOMEM;
     memset(pb, 0, sizeof(*pb));
-    pb->read_fd = pb->write_fd = -1;
     spin_init(&pb->lock);
     wait_queue_init(&pb->read_waiters);
     wait_queue_init(&pb->write_waiters);
@@ -508,7 +567,6 @@ int pipe_create(int pipefd[2])
     int error = pipe_create_vfiles(&rd, &wr, 0);
     if (error < 0)
         return error;
-    pipe_buf_t *pb = rd->priv;
     int fdrd = fdtable_install_current_vfile(rd, 0);
     int fdwr = fdtable_install_current_vfile(wr, 0);
     if (fdrd < 0 || fdwr < 0) {
@@ -520,8 +578,6 @@ int pipe_create(int pipefd[2])
     }
     pipefd[0] = fdrd;
     pipefd[1] = fdwr;
-    pb->read_fd = fdrd;
-    pb->write_fd = fdwr;
     return 0;
 }
 
@@ -531,7 +587,8 @@ int pipe_create(int pipefd[2])
  * a pinned inode prevents reuse until the last open description is closed. */
 static vfile_ops_t g_fifo_ops = {
     .read = pipe_read, .write = pipe_write, .poll = pipe_poll_events,
-    .poll_sources = pipe_poll_sources, .close = pipe_close,
+    .poll_sources = pipe_poll_sources, .poll_sources_fixed = true,
+    .close = pipe_close,
 };
 
 vfile_t *fifo_open_vnode(vnode_t *vn, int flags)
@@ -565,7 +622,6 @@ vfile_t *fifo_open_vnode(vnode_t *vn, int flags)
         wait_queue_init(&pb->write_waiters);
         wait_queue_init(&pb->open_waiters);
         pb->capacity = pb->logical_size = PIPE_DEFAULT_SIZE;
-        pb->read_fd = pb->write_fd = -1;
         pb->reader_closed = pb->writer_closed = 1;
         pb->fifo_inode = vn;
         vnode_get(vn);
@@ -614,11 +670,17 @@ fail:
     return NULL;
 }
 
+bool fifo_open_needs_finish(const vfile_t *vf)
+{
+    return vf && vf->ops == &g_fifo_ops && !(vf->flags & O_NONBLOCK) &&
+           (vf->flags & O_ACCMODE) != O_RDWR;
+}
+
 int fifo_finish_open(vfile_t *vf)
 {
-    if (!vf || vf->ops != &g_fifo_ops || (vf->flags & O_NONBLOCK)) return 0;
+    if (!fifo_open_needs_finish(vf))
+        return 0;
     int access = vf->flags & O_ACCMODE;
-    if (access == O_RDWR) return 0;
     pipe_buf_t *pb = vf->priv;
     task_t *task = proc_current();
     for (;;) {

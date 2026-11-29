@@ -2907,7 +2907,18 @@ static void context_switch_locked(task_t *next) {
      * selected task or an owned task and never an unowned dequeue gap.
      */
     int had_dispatch_ref = __atomic_load_n(&next->dispatching, __ATOMIC_RELAXED);
-    mm_context_enter(next->mm, cpu);
+    mm_struct_t *next_mm = next->mm;
+    /*
+     * Switching between threads of an active address space keeps this
+     * CPU in the shootdown mask, including while the old stack unwinds.
+     * Switch completion leaves the old mm only when its identity changes.
+     * Check that the bit is still set since exit can detach the local CPU
+     * from an mm before clearing the outgoing task's pointer.
+     */
+    if (next_mm && (!prev || prev->mm != next_mm ||
+                    !(__atomic_load_n(&next_mm->active_cpus, __ATOMIC_RELAXED) &
+                      (1U << cpu))))
+        mm_context_enter(next_mm, cpu);
     task_t *old = proc_set_current(next);
     uint64_t nf = spin_lock_irqsave(&next->park_lock);
     next->state  = PROC_RUNNING;
@@ -3187,4 +3198,29 @@ void proc_yield(void) {
         spin_unlock_irqrestore(&cur->park_lock, flags);
     }
     sched();
+}
+
+void proc_yield_user(void)
+{
+    task_t *cur = proc_current();
+    if (!cur || cur == proc_idle_task()) {
+        proc_yield();
+        return;
+    }
+
+    /* A lone fair task has nobody to yield to. Keep the normal scheduling
+     * path for policy accounting, runnable peers and pending kernel work.
+     * A concurrent enqueue can still request rescheduling after this check. */
+    uint64_t flags = spin_lock_irqsave(&cur->park_lock);
+    unsigned cpu = cpu_current_id();
+    bool keep = cur->sched_policy == SCHED_NORMAL && cur->state == PROC_RUNNING &&
+                cur->on_cpu && cur->owner_cpu == cpu && !cur->on_rq &&
+                !cur->affinity_migrate_pending && !cur->suspend_pending &&
+                !cur->cg_throttled &&
+                !__atomic_load_n(&sched_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&sched_zombies_pending, __ATOMIC_ACQUIRE) &&
+                proc_runq_load_sum() == 0 && !kernel_progress_work_pending();
+    spin_unlock_irqrestore(&cur->park_lock, flags);
+    if (!keep)
+        proc_yield();
 }

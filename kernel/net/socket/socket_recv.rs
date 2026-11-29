@@ -6,7 +6,7 @@
 //!
 //! The C side keeps the primitives this module calls: the queue dequeue and peek
 //! copies, the channel read, the park protocol, the locks, the timers, the
-//! wait-queue collects and `net_tcp_recved`.
+//! wait-queue collects and transport receive accounting.
 //!
 //! This is the densest edge-case surface of the socket layer, which is why it is
 //! Rust: every decision below encodes an ordering that a wrong answer turns into
@@ -16,6 +16,7 @@
 use core::ffi::c_void;
 use core::ptr;
 
+const AF_UNIX: i32 = 1;
 const AF_ALG: i32 = 38;
 const SOCK_STREAM: i32 = 1;
 
@@ -43,6 +44,7 @@ pub struct RecvView {
     pub ch_ep: *mut *mut c_void,
     pub rx_head: *mut *mut c_void,
     pub rx_count: *mut i32,
+    pub rx_queue_limit: i32,
 }
 
 unsafe extern "C" {
@@ -74,7 +76,7 @@ unsafe extern "C" {
     fn a20_net_recv_collect_read(s: *mut c_void, wake_q: *mut c_void) -> i32;
     fn a20_net_recv_wakeq_init(wake_q: *mut c_void);
     fn a20_net_recv_wakeq_flush(wake_q: *mut c_void);
-    fn a20_net_recv_recved(s: *mut c_void, len: usize);
+    fn a20_net_recv_consumed(s: *mut c_void, stream_bytes: usize, queue_reopened: i32);
     fn a20_net_recv_park(s: *mut c_void, wait_deadline: u64, channel: i32,
                          dontwait: i32) -> i32;
 }
@@ -93,6 +95,7 @@ fn zero_view() -> RecvView {
         ch_ep: ptr::null_mut(),
         rx_head: ptr::null_mut(),
         rx_count: ptr::null_mut(),
+        rx_queue_limit: 0,
     }
 }
 
@@ -140,7 +143,6 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
          * messages on the legacy queue.  Drain legacy first so fd-carrying
          * messages keep their delivery order. */
         loop {
-            a20_net_recv_poll_waiter();
             let mut r: i32 = -EAGAIN;
             let irq = a20_net_recv_lock(s);
             let head = *v.rx_head;
@@ -221,7 +223,9 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
     }
 
     loop {
-        a20_net_recv_poll_waiter();
+        if *v.domain != AF_UNIX {
+            a20_net_recv_poll_waiter();
+        }
         let mut wake_q = WakeQ::new();
         a20_net_recv_wakeq_init(wake_q.as_mut_ptr());
         let irq = a20_net_recv_lock(s);
@@ -276,14 +280,16 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
             {
                 r = 0;
             }
-            /* Accounting is deliberately outside the socket lock: net_tcp_recved
+            /* Accounting is deliberately outside the socket lock: net_inet_rx_consumed
              * takes the lwIP lock, and the two must never nest.  A peeked stream
              * message is charged too -- the bytes are in the receive queue
              * either way, and never charging them would stall the window once
              * the queue filled.  The cost is that repeated peeks of the same
              * head keep re-charging it. */
             let recved = if r > 0 && *v.sock_type == SOCK_STREAM { r } else { 0 };
-            if r > 0 && *v.rx_count < rx_count_before {
+            let freed_slot = *v.rx_count < rx_count_before;
+            let queue_reopened = freed_slot && rx_count_before >= v.rx_queue_limit;
+            if r > 0 && freed_slot {
                 a20_net_recv_collect_write(s, wake_q.as_mut_ptr());
             }
             if r > 0 && !(*v.rx_head).is_null() {
@@ -291,8 +297,8 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
             }
             a20_net_recv_unlock(s, irq);
             a20_net_recv_wakeq_flush(wake_q.as_mut_ptr());
-            if recved != 0 {
-                a20_net_recv_recved(s, recved as usize);
+            if recved != 0 || queue_reopened {
+                a20_net_recv_consumed(s, recved as usize, queue_reopened as i32);
             }
             return r;
         }
@@ -442,6 +448,8 @@ mod tests {
     static mut T_COLLECT_WRITE: i32 = 0;
     static mut T_COLLECT_READ: i32 = 0;
     static mut T_RECVED: i32 = 0;
+    static mut T_QUEUE_REOPENED: i32 = 0;
+    static mut T_DEQ_RELEASE_SLOT: bool = false;
     static mut T_PARK_CALLS: i32 = 0;
     static mut T_PARK_RC: [i32; 4] = [0; 4];
     static mut T_PARK_AT: usize = 0;
@@ -491,6 +499,8 @@ mod tests {
         T_COLLECT_WRITE = 0;
         T_COLLECT_READ = 0;
         T_RECVED = 0;
+        T_QUEUE_REOPENED = 0;
+        T_DEQ_RELEASE_SLOT = false;
         T_PARK_CALLS = 0;
         T_PARK_RC = [0; 4];
         T_PARK_AT = 0;
@@ -521,6 +531,7 @@ mod tests {
             ch_ep: &mut k.ch_ep,
             rx_head: &mut k.rx_head,
             rx_count: &mut k.rx_count,
+            rx_queue_limit: 128,
         };
     }
     #[no_mangle]
@@ -575,7 +586,7 @@ mod tests {
         let e = T_ERROR; T_ERROR = 0; e
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_recv_dequeue(_s: *mut c_void, _b: *mut c_void,
+    unsafe extern "C" fn a20_net_recv_dequeue(s: *mut c_void, _b: *mut c_void,
                                               len: usize, _a: *mut c_void,
                                               _al: *mut usize,
                                               _m: *mut c_void) -> i32 {
@@ -586,6 +597,9 @@ mod tests {
         } else {
             T_DEQ_RC
         };
+        if rc >= 0 && T_DEQ_RELEASE_SLOT {
+            (*s.cast::<Sock>()).rx_count -= 1;
+        }
         if rc > 0 {
             let n = (rc as usize).min(len);
             T_DEQ_TOTAL += n;
@@ -628,8 +642,10 @@ mod tests {
     #[no_mangle]
     unsafe extern "C" fn a20_net_recv_wakeq_flush(_w: *mut c_void) {}
     #[no_mangle]
-    unsafe extern "C" fn a20_net_recv_recved(_s: *mut c_void, _l: usize) {
-        T_RECVED += 1;
+    unsafe extern "C" fn a20_net_recv_consumed(_s: *mut c_void, stream_bytes: usize,
+                                               queue_reopened: i32) {
+        T_RECVED += (stream_bytes != 0) as i32;
+        T_QUEUE_REOPENED += queue_reopened;
     }
     #[no_mangle]
     unsafe extern "C" fn a20_net_recv_park(_s: *mut c_void, _wd: u64,
@@ -723,6 +739,25 @@ mod tests {
                         12, 0, ptr::null_mut(), ptr::null_mut(),
                         ptr::null_mut(), 0), 4);
             assert_eq!(T_DEQ_CALLS, 1);
+            assert_eq!(T_RECVED, 0);
+        }
+    }
+
+    #[test]
+    fn a_dequeued_empty_datagram_reopens_only_a_full_queue() {
+        unsafe {
+            let _serial = serial();
+            reset();
+            let s = sock().cast::<Sock>();
+            (*s).sock_type = 2;
+            (*s).rx_count = 128;
+            T_DEQ_RELEASE_SLOT = true;
+            for _ in 0..2 {
+                assert_eq!(a20_net_recvfrom_socket_meta_until(sock(), ptr::null_mut(),
+                            4, 0, ptr::null_mut(), ptr::null_mut(),
+                            ptr::null_mut(), 0), 0);
+            }
+            assert_eq!(T_QUEUE_REOPENED, 1);
             assert_eq!(T_RECVED, 0);
         }
     }
@@ -885,6 +920,7 @@ mod tests {
                         5, 0, ptr::null_mut(), ptr::null_mut(),
                         ptr::null_mut(), 0), 5);
             assert_eq!((T_DEQ_CALLS, T_CH_CALLS), (0, 1));
+            assert_eq!(T_POLL_WAITER, 0);
         }
     }
 

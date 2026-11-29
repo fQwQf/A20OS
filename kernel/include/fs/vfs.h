@@ -165,6 +165,9 @@ typedef struct vnode_ops {
     int     (*sync_vnode)(struct vnode *vn);
     int     (*chmod)(struct vnode *vn, int mode);
     int     (*chown)(struct vnode *vn, int uid, int gid);
+    /* A NULL atime or mtime leaves that timestamp unchanged. */
+    int     (*set_times)(struct vnode *vn, const uint64_t atime[2],
+                        const uint64_t mtime[2], const uint64_t ctime[2]);
     /* Optional on-disk extended attributes.  A filesystem that provides these
      * only needs to handle the names it can store durably; returning
      * -EOPNOTSUPP makes the VFS fall back to its volatile table for that name,
@@ -178,6 +181,11 @@ typedef struct vnode_ops {
     int     (*xattr_remove)(struct vnode *vn, const char *name);
     struct vfile *(*open)(struct vnode *vn, int flags);
     void    (*release)(struct vnode *vn);
+    /* Optional fdatasync/O_DSYNC operation. Falls back to sync_vnode. */
+    int     (*sync_data_vnode)(struct vnode *vn);
+    /* Regular-file size is kept current on the canonical vnode, including
+     * buffered growth. Mapped faults can check EOF without calling stat. */
+    bool    regular_size_authoritative;
 } vnode_ops_t;
 
 /*
@@ -204,6 +212,14 @@ typedef struct vfile_ops {
     int     (*close)(struct vfile *vf);
     int64_t (*mmap)(struct vfile *vf, uint64_t addr, size_t len, int prot,
                     int flags, uint64_t offset);
+    /* With a referenced file and unchanged events, poll_sources always
+     * returns the same queues, keys and deadlines. */
+    bool poll_sources_fixed;
+    /* Stable, untimed sources that publish every transition into
+     * readiness, including errors and hangup, through notification wakes.
+     * Return zero for files without complete notification coverage. */
+    size_t (*poll_notify_sources)(struct vfile *vf, short events,
+                                   struct readiness_source *sources, size_t max);
 } vfile_ops_t;
 
 /*
@@ -252,6 +268,14 @@ typedef struct vnode {
      * resolving through normal path text; openat2 RESOLVE_NO_MAGICLINKS must
      * refuse to traverse them. */
     uint32_t        link_flags;
+#ifndef CONFIG_NOMMU
+    /* Odd while a VFS resize is in progress under write_lock. */
+    uint32_t        file_resize_seq;
+    bool            has_file_mappings;
+#endif
+    /* Sticky until vnode reclamation: a write-permitted shared leaf can
+     * retain a hardware dirty bit after mprotect removes VM_WRITE. */
+    bool            shared_file_write_seen;
 } vnode_t;
 
 #define VNODE_MAGICLINK 0x1u    /* /proc/<pid>/fd/N style jump link */
@@ -289,6 +313,7 @@ typedef struct vfile {
      * it follows the open-file object across dup/fork and is never cleared by
      * closing one descriptor alias. */
     uint8_t         envelope_kind;
+    uint8_t         envelope_shadowed; /* sticky after a successful grant */
     uint8_t         mount_open_counted;
     uint8_t         shutdown_registered;
     uint8_t         shutdown_deferred_close;
@@ -305,6 +330,7 @@ typedef struct vfile {
     mutex_t         backend_close_lock;
     struct vfile   *shutdown_next;
     int             flags;
+    unsigned        fd_slots;       /* descriptor slots, excluding temporary pins */
     size_t          offset;
     mutex_t         offset_lock;
     refcount_t      ref_count;
@@ -487,9 +513,19 @@ int      vfs_open_vnode(struct vnode *vn, int flags);
 int      vfs_read(int fd, char *buf, size_t count);
 int      vfs_write(int fd, const char *buf, size_t count);
 int      vfs_read_file(vfile_t *vf, char *buf, size_t count);
+struct vfs_read_staging {
+    char *buffer;
+    size_t copied;
+};
+/* With offset_locked or a private position, a resident prefix may go
+ * directly into buf. The caller copies the staged remainder out. */
+int      vfs_read_user(vfile_t *vf, char *buf, size_t count, bool offset_locked,
+                        size_t *position, struct vfs_read_staging *staging);
+bool     vfs_pread_uses_page_cache(const vfile_t *vf);
 int      vfs_write_file(vfile_t *vf, const char *buf, size_t count);
 int      vfs_pread(int fd, char *buf, size_t count, uint64_t offset);
 int      vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset);
+int      vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count);
 int      vfs_pwrite_file(vfile_t *vf, const char *buf, size_t count, uint64_t offset);
 long     vfs_lseek(int fd, long offset, int whence);
 long     vfs_lseek_vfile(vfile_t *vf, long offset, int whence);
@@ -589,6 +625,7 @@ void     vfs_release_process_file_locks(vfile_t *vf, int pid);
 
 /* Truncate */
 int      vfs_truncate(const char *path, size_t size);
+int      vfs_truncate_vnode(vnode_t *vn, size_t size);
 int      vfs_ftruncate(int fd, size_t size);
 
 #endif /* _VFS_H */

@@ -24,6 +24,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 
 pub const VFS_FT_DIR: c_int = 2;
 pub const VFS_FT_SYMLINK: c_int = 3;
@@ -34,10 +35,9 @@ pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 pub const RESOLVE_BENEATH: u64 = 0x08;
 pub const RESOLVE_IN_ROOT: u64 = 0x10;
 pub const RESOLVE_CACHED: u64 = 0x20;
+const WALK_NOFOLLOW_FINAL: u64 = 1 << 63;
 
 pub const VNODE_MAGICLINK: u32 = 0x1;
-
-pub const X_OK: c_int = 1;
 
 pub const ENOENT: c_int = -2;
 pub const EAGAIN: c_int = -11;
@@ -64,22 +64,17 @@ pub struct VfsWalkOps {
     pub vn_link_flags: unsafe extern "C" fn(vn: *const c_void) -> u32,
     pub vn_parent: unsafe extern "C" fn(vn: *const c_void) -> *mut c_void,
     pub vn_mnt: unsafe extern "C" fn(vn: *const c_void) -> *mut c_void,
-    /// `dir->ops && dir->ops->lookup`.
-    pub has_lookup: unsafe extern "C" fn(dir: *const c_void) -> c_int,
-    /// `dir->ops->lookup(dir, name, &out)`; 0 with `*out` set on success.
-    pub lookup: unsafe extern "C" fn(
+    /// Directory and search checks, then a referenced component or errno.
+    pub lookup_component: unsafe extern "C" fn(
         dir: *mut c_void,
         name: *const u8,
+        cached_only: c_int,
         out: *mut *mut c_void,
     ) -> c_int,
     /// `vn->ops && vn->ops->readlink`.
     pub has_readlink: unsafe extern "C" fn(vn: *const c_void) -> c_int,
     /// `vn->ops->readlink(vn, buf, sz)`; byte count or negative errno.
     pub readlink: unsafe extern "C" fn(vn: *mut c_void, buf: *mut u8, sz: usize) -> c_int,
-    pub permission: unsafe extern "C" fn(vn: *mut c_void, mask: c_int) -> c_int,
-    /// Referenced vnode, or null.
-    pub dcache_lookup: unsafe extern "C" fn(dir: *mut c_void, name: *const u8) -> *mut c_void,
-    pub dcache_insert: unsafe extern "C" fn(dir: *mut c_void, name: *const u8, vn: *mut c_void),
     pub find_mount: unsafe extern "C" fn(path: *const u8) -> *mut c_void,
     pub mount_parent: unsafe extern "C" fn(mnt: *mut c_void) -> *mut c_void,
     /// Pointer into `path` (valid for the call), or `path` itself.
@@ -110,10 +105,22 @@ fn c_len(s: &[u8]) -> usize {
 }
 
 #[inline]
-fn set(dst: &mut [u8], src: &[u8]) {
+fn set(dst: &mut [u8], src: &[u8]) -> usize {
     let n = core::cmp::min(src.len(), dst.len() - 1);
     dst[..n].copy_from_slice(&src[..n]);
     dst[n] = 0;
+    n
+}
+
+/// Write a terminated path without assuming its output storage is initialized.
+unsafe fn store_path(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize {
+    let n = core::cmp::min(len, cap - 1);
+    // SAFETY: src supplies len initialized bytes and dst has cap writable bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, n);
+        dst.add(n).write(0);
+    }
+    n
 }
 
 #[inline]
@@ -128,11 +135,18 @@ unsafe fn load(dst: &mut [u8], src: *const u8) {
         return;
     }
     // SAFETY: the caller guarantees a NUL-terminated source.
-    let n = unsafe { slen(src) };
-    let n = core::cmp::min(n, dst.len() - 1);
-    // SAFETY: n bytes are readable at src and fit in dst.
-    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
-    dst[n] = 0;
+    unsafe { store_path(dst.as_mut_ptr(), dst.len(), src, slen(src)) };
+}
+
+/// Snapshot a boundary, initializing exactly its bytes and its terminator.
+unsafe fn snapshot_boundary<'a>(dst: &'a mut [MaybeUninit<u8>; SCRATCH],
+                                 src: *const u8) -> &'a [u8] {
+    // SAFETY: src is a live C string and n bytes plus the terminator fit.
+    unsafe {
+        let out = dst.as_mut_ptr().cast::<u8>();
+        let n = store_path(out, SCRATCH, src, slen(src));
+        core::slice::from_raw_parts(out, n + 1)
+    }
 }
 
 #[inline]
@@ -159,33 +173,27 @@ fn rfind_slash(s: &[u8]) -> Option<usize> {
 }
 
 /// `vfs_path_join` semantics for a caller-provided destination.
-fn join_into(dst: &mut [u8], base: &[u8], path: &[u8]) {
-    let mut out = [0u8; SCRATCH];
-    let mut used = 0usize;
-    let push = |out: &mut [u8; SCRATCH], used: &mut usize, src: &[u8]| {
-        let take = core::cmp::min(src.len(), SCRATCH - 1 - *used);
-        out[*used..*used + take].copy_from_slice(&src[..take]);
-        *used += take;
-    };
+fn join_into(dst: &mut [u8; SCRATCH], base: &[u8], path: &[u8]) {
     let base = if base.is_empty() { b"/" as &[u8] } else { base };
-    if eq(base, b"/") {
-        push(&mut out, &mut used, b"/");
-    } else if *base.last().unwrap() == b'/' {
-        push(&mut out, &mut used, base);
-    } else {
-        push(&mut out, &mut used, base);
-        push(&mut out, &mut used, b"/");
-    }
-    push(&mut out, &mut used, path);
-    set(dst, &out[..used]);
+    set(dst, base);
+    append_component(dst, core::cmp::min(base.len(), SCRATCH - 1), path);
 }
 
-fn trim_trailing_slashes(s: &mut [u8]) {
+fn append_component(dst: &mut [u8; SCRATCH], mut used: usize, component: &[u8]) -> usize {
+    if used < SCRATCH - 1 && (used == 0 || dst[used - 1] != b'/') {
+        dst[used] = b'/';
+        used += 1;
+    }
+    used + set(&mut dst[used..], component)
+}
+
+fn trim_trailing_slashes(s: &mut [u8]) -> usize {
     let mut len = c_len(s);
     while len > 1 && s[len - 1] == b'/' {
         len -= 1;
         s[len] = 0;
     }
+    len
 }
 
 fn count_path_components(path: &[u8]) -> i32 {
@@ -213,22 +221,22 @@ fn count_path_components(path: &[u8]) -> i32 {
 
 struct Walk<'a> {
     ops: &'a VfsWalkOps,
-    start: [u8; SCRATCH],
-    root_path: [u8; SCRATCH],
+    start: &'a [u8],
+    root_path: &'a [u8],
 }
 
 impl<'a> Walk<'a> {
     #[inline]
-    unsafe fn is_beneath(&self, resolved: &[u8]) -> bool {
-        // SAFETY: both are NUL-terminated local buffers.
-        unsafe { (self.ops.is_beneath)(self.start.as_ptr(), resolved.as_ptr()) != 0 }
+    unsafe fn is_beneath(&self, resolved: *const u8) -> bool {
+        // SAFETY: the caller supplies a NUL-terminated path.
+        unsafe { (self.ops.is_beneath)(self.start.as_ptr(), resolved) != 0 }
     }
 
     #[inline]
-    unsafe fn normalize(&self, path: &mut [u8], floor: &[u8]) -> bool {
+    unsafe fn normalize(&self, path: *mut u8, floor: &[u8]) -> bool {
         // SAFETY: `path` is a NUL-terminated buffer of max_path_len bytes.
         unsafe {
-            (self.ops.normalize_with_root)(path.as_mut_ptr(), floor.as_ptr(), self.ops.max_path_len)
+            (self.ops.normalize_with_root)(path, floor.as_ptr(), self.ops.max_path_len)
                 >= 0
         }
     }
@@ -257,8 +265,8 @@ impl<'a> Walk<'a> {
 /// `ops` points at a live vtable whose callbacks obey the documented
 /// reference-transfer contract; `path`, `start` and `root_path` are
 /// NUL-terminated; `resolved_out` is valid for `resolved_out_sz` bytes and
-/// `lookup_err` is writable.  On success the returned vnode is referenced and
-/// the caller owns that reference.
+/// has space for `ops.max_path_len` bytes. `lookup_err` is writable. On
+/// success the returned vnode is referenced and the caller owns that reference.
 #[no_mangle]
 pub unsafe extern "C" fn a20_vfs_walk_path(
     ops: *const VfsWalkOps,
@@ -289,23 +297,30 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
     // SAFETY: checked non-null above.
     unsafe { *lookup_err = 0 };
 
-    let mut w = Walk {
-        ops,
-        start: [0u8; SCRATCH],
-        root_path: [0u8; SCRATCH],
+    /* Ordinary absolute resolution uses neither a start boundary nor a
+     * non-default root. Snapshot other roots before calling into the VFS. */
+    let mut start_buf;
+    let start: &[u8] = if (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT | RESOLVE_NO_XDEV)) != 0 {
+        start_buf = [MaybeUninit::uninit(); SCRATCH];
+        unsafe { snapshot_boundary(&mut start_buf, start) }
+    } else {
+        b"/\0"
     };
-    // SAFETY: NUL-terminated by contract.
-    unsafe {
-        load(&mut w.start, start);
-        load(&mut w.root_path, root_path);
-    }
+    let mut root_buf;
+    let root_path: &[u8] = if unsafe { *root_path == b'/' && *root_path.add(1) == 0 } {
+        b"/\0"
+    } else {
+        root_buf = [MaybeUninit::uninit(); SCRATCH];
+        unsafe { snapshot_boundary(&mut root_buf, root_path) }
+    };
+    let w = Walk { ops, start, root_path };
 
     let out = resolved_out;
     let outsz = resolved_out_sz;
-    // SAFETY: out is valid for outsz bytes.
-    unsafe { load(core::slice::from_raw_parts_mut(out, outsz), path) };
+    // SAFETY: out supplies separate writable storage and path is terminated.
+    unsafe { store_path(out, outsz, path, slen(path)) };
     // SAFETY: out is a NUL-terminated buffer of outsz bytes.
-    if !unsafe { w.normalize(core::slice::from_raw_parts_mut(out, outsz), &w.root_path) } {
+    if !unsafe { w.normalize(out, w.root_path) } {
         // SAFETY: lookup_err is writable.
         unsafe { *lookup_err = ENAMETOOLONG };
         return core::ptr::null_mut();
@@ -313,10 +328,12 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
 
     // SAFETY: all vtable calls below follow the documented contract.
     unsafe {
-        let mut start_mnt = (ops.find_mount)(w.start.as_ptr());
-        if start_mnt.is_null() {
-            start_mnt = (ops.find_mount)(b"/\0".as_ptr());
-        }
+        let start_mnt = if (resolve & RESOLVE_NO_XDEV) != 0 {
+            let mnt = (ops.find_mount)(w.start.as_ptr());
+            if mnt.is_null() { (ops.find_mount)(b"/\0".as_ptr()) } else { mnt }
+        } else {
+            core::ptr::null_mut()
+        };
         let mnt = (ops.find_mount)(out);
         if mnt.is_null() || (ops.mnt_root)(mnt).is_null() {
             *lookup_err = ENOENT;
@@ -326,9 +343,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
             *lookup_err = EXDEV;
             return core::ptr::null_mut();
         }
-        if (resolve & RESOLVE_BENEATH) != 0
-            && !w.is_beneath(core::slice::from_raw_parts(out, c_len(core::slice::from_raw_parts(out, outsz))))
-        {
+        if (resolve & RESOLVE_BENEATH) != 0 && !w.is_beneath(out) {
             *lookup_err = EXDEV;
             return core::ptr::null_mut();
         }
@@ -336,69 +351,52 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
         let mut cur = (ops.mnt_root)(mnt);
         (ops.vnode_get)(cur);
 
-        if c_len(core::slice::from_raw_parts(out, outsz)) == 1
-            && *out == b'/'
-        {
+        if *out == b'/' && outsz > 1 && *out.add(1) == 0 {
             return cur;
         }
 
-        let mut cur_abs_path = [0u8; SCRATCH];
-        load(&mut cur_abs_path, (ops.mnt_path)(mnt));
-        trim_trailing_slashes(&mut cur_abs_path);
-        if cur_abs_path[0] == 0 {
-            set(&mut cur_abs_path, b"/");
-        }
+        // The suffix points into the writable canonical C string. Advance
+        // only up to its terminator; storage beyond it need not be initialized.
+        let mut component = (ops.strip_mount_prefix)(out, mnt).cast_mut();
 
-        let mut buf = [0u8; SCRATCH];
-        load(&mut buf, (ops.strip_mount_prefix)(out, mnt));
-
-        let mut link_target = [0u8; SCRATCH];
+        // The resolved parent of an ordinary component is already the prefix
+        // of out. Only the defensive ".." walk can diverge from that prefix.
+        let mut rewritten_parent = None;
         let mut depth = 0i32;
         let mut symlink_depth = 0i32;
-        let mut p = 0usize;
-        while buf[p] == b'/' {
-            p += 1;
+        while *component == b'/' {
+            component = component.add(1);
         }
 
-        loop {
-            if buf[p] == 0 {
-                break;
+        while *component != 0 {
+            let mut end = component;
+            while *end != b'/' && *end != 0 {
+                end = end.add(1);
             }
-            // Split off the next component.
-            let mut sep: Option<usize> = None;
-            let mut i = p;
-            while buf[i] != 0 {
-                if buf[i] == b'/' {
-                    sep = Some(i);
-                    break;
-                }
-                i += 1;
-            }
-            if let Some(s) = sep {
-                buf[s] = 0;
-            }
-            let comp_len = c_len(&buf[p..]);
-            let mut comp = [0u8; SCRATCH];
-            comp[..comp_len].copy_from_slice(&buf[p..p + comp_len]);
-            comp[comp_len] = 0;
+            let has_more = *end == b'/';
+            let comp_len = end.offset_from(component) as usize;
 
             if comp_len == 0 {
                 // empty component: skipped
-            } else if comp_len == 1 && comp[0] == b'.' {
+            } else if comp_len == 1 && *component == b'.' {
                 // ".": skipped
-            } else if comp_len == 2 && comp[0] == b'.' && comp[1] == b'.' {
+            } else if comp_len == 2 && *component == b'.' && *component.add(1) == b'.' {
+                let (cur_abs_path, cur_abs_len) = rewritten_parent.get_or_insert_with(|| {
+                    let prefix = core::slice::from_raw_parts(out, component.offset_from(out) as usize);
+                    let mut parent = [0u8; SCRATCH];
+                    set(&mut parent, prefix);
+                    let len = trim_trailing_slashes(&mut parent);
+                    (parent, len)
+                });
                 let parent = (ops.vn_parent)(cur);
                 if depth > 0 && !parent.is_null() && parent != cur {
                     (ops.vnode_get)(parent);
                     (ops.vnode_put)(cur);
                     cur = parent;
                     depth -= 1;
-                    if let Some(s) = rfind_slash(&cur_abs_path) {
-                        if s == 0 {
-                            cur_abs_path[1] = 0;
-                        } else {
-                            cur_abs_path[s] = 0;
-                        }
+                    if let Some(s) = cur_abs_path[..*cur_abs_len].iter().rposition(|&b| b == b'/') {
+                        *cur_abs_len = core::cmp::max(s, 1);
+                        cur_abs_path[*cur_abs_len] = 0;
                     }
                 } else if w.is_mount_root(cur) {
                     let cur_mnt = (ops.vn_mnt)(cur);
@@ -427,13 +425,13 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         load(&mut pm_path, (ops.mnt_path)(parent_mnt));
                         join_into(&mut new_path, &pm_path[..c_len(&pm_path)],
                                   &parent_rel[..c_len(&parent_rel)]);
-                        if !w.normalize(&mut new_path, &w.root_path) {
+                        if !w.normalize(new_path.as_mut_ptr(), w.root_path) {
                             (ops.vnode_put)(cur);
                             *lookup_err = ENAMETOOLONG;
                             return core::ptr::null_mut();
                         }
                         if (resolve & RESOLVE_BENEATH) != 0
-                            && !w.is_beneath(&new_path[..c_len(&new_path)])
+                            && !w.is_beneath(new_path.as_ptr())
                         {
                             (ops.vnode_put)(cur);
                             *lookup_err = EXDEV;
@@ -452,7 +450,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                             return core::ptr::null_mut();
                         }
                         depth = count_path_components(&parent_rel);
-                        set(&mut cur_abs_path, &new_path[..c_len(&new_path)]);
+                        *cur_abs_len = set(cur_abs_path, &new_path[..c_len(&new_path)]);
                     }
                 }
             } else {
@@ -461,40 +459,32 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     *lookup_err = ENAMETOOLONG;
                     return core::ptr::null_mut();
                 }
-                let cur_type = (ops.vn_type)(cur);
-                if cur_type != VFS_FT_DIR || (ops.has_lookup)(cur) == 0 {
-                    (ops.vnode_put)(cur);
-                    *lookup_err = ENOTDIR;
-                    return core::ptr::null_mut();
+                let mut next = core::ptr::null_mut();
+                // Borrow the component from the canonical path. The lookup
+                // callback consumes a C string, so restore the separator
+                // before processing results or following a symlink.
+                if has_more {
+                    *end = 0;
                 }
-                if (ops.permission)(cur, X_OK) < 0 {
-                    (ops.vnode_put)(cur);
-                    *lookup_err = EACCES;
-                    return core::ptr::null_mut();
+                let r = (ops.lookup_component)(
+                    cur, component, ((resolve & RESOLVE_CACHED) != 0) as c_int, &mut next,
+                );
+                if has_more {
+                    *end = b'/';
                 }
-
-                let mut next = (ops.dcache_lookup)(cur, comp.as_ptr());
-                if next.is_null() {
-                    if (resolve & RESOLVE_CACHED) != 0 {
-                        (ops.vnode_put)(cur);
-                        *lookup_err = EAGAIN;
-                        return core::ptr::null_mut();
-                    }
-                    let mut looked: *mut c_void = core::ptr::null_mut();
-                    let r = (ops.lookup)(cur, comp.as_ptr(), &mut looked);
-                    if r < 0 || looked.is_null() {
-                        (ops.vnode_put)(cur);
-                        *lookup_err = if r < 0 { r } else { ENOENT };
-                        return core::ptr::null_mut();
-                    }
-                    next = looked;
-                    (ops.dcache_insert)(cur, comp.as_ptr(), next);
+                if r < 0 || next.is_null() {
+                    (ops.vnode_put)(cur);
+                    *lookup_err = if r < 0 { r } else { ENOENT };
+                    return core::ptr::null_mut();
                 }
 
                 let parent = cur;
                 cur = next;
 
-                if (ops.vn_type)(cur) == VFS_FT_SYMLINK {
+                let next_type = (ops.vn_type)(cur);
+                if next_type == VFS_FT_SYMLINK
+                    && (resolve & WALK_NOFOLLOW_FINAL == 0 || has_more)
+                {
                     let mut follow = true;
                     if (resolve & RESOLVE_NO_SYMLINKS) != 0 {
                         follow = false;
@@ -523,6 +513,7 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         *lookup_err = ENOSYS;
                         return core::ptr::null_mut();
                     }
+                    let mut link_target = [0u8; SCRATCH];
                     let len = (ops.readlink)(cur, link_target.as_mut_ptr(), SCRATCH - 1);
                     if len < 0 || (len as usize) >= SCRATCH - 1 {
                         (ops.vnode_put)(parent);
@@ -546,15 +537,14 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                         let take = core::cmp::min(lt_len, SCRATCH - 1);
                         rest[..take].copy_from_slice(&link_target[..take]);
                         let mut used = take;
-                        if let Some(s) = sep {
-                            // remainder of the original component buffer
-                            let rem_start = s + 1;
-                            let rem_len = c_len(&buf[rem_start..]);
+                        if has_more {
+                            let rem_start = end.add(1);
+                            let rem_len = slen(rem_start);
                             if used + 1 + rem_len < SCRATCH {
                                 rest[used] = b'/';
                                 used += 1;
                                 rest[used..used + rem_len]
-                                    .copy_from_slice(&buf[rem_start..rem_start + rem_len]);
+                                    .copy_from_slice(core::slice::from_raw_parts(rem_start, rem_len));
                                 used += rem_len;
                             }
                         }
@@ -572,9 +562,9 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     let mut new_path = [0u8; SCRATCH];
                     if rest[0] == b'/' {
                         let floor: &[u8] = if (resolve & RESOLVE_IN_ROOT) != 0 {
-                            &w.start
+                            w.start
                         } else {
-                            &w.root_path
+                            w.root_path
                         };
                         let fl = c_len(floor);
                         if fl == 1 && floor[0] == b'/' {
@@ -591,25 +581,26 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                             set(&mut new_path, &t[..used]);
                         }
                     } else {
-                        join_into(
-                            &mut new_path,
-                            &cur_abs_path[..c_len(&cur_abs_path)],
-                            &rest[..rest_len],
-                        );
+                        let base = if let Some((parent_path, len)) = &rewritten_parent {
+                            &parent_path[..*len]
+                        } else {
+                            core::slice::from_raw_parts(out, component.offset_from(out) as usize)
+                        };
+                        join_into(&mut new_path, base, &rest[..rest_len]);
                     }
 
                     let floor: &[u8] = if (resolve & RESOLVE_IN_ROOT) != 0 {
-                        &w.start
+                        w.start
                     } else {
-                        &w.root_path
+                        w.root_path
                     };
-                    if !w.normalize(&mut new_path, floor) {
+                    if !w.normalize(new_path.as_mut_ptr(), floor) {
                         (ops.vnode_put)(old);
                         (ops.vnode_put)(parent);
                         *lookup_err = ENAMETOOLONG;
                         return core::ptr::null_mut();
                     }
-                    if (resolve & RESOLVE_BENEATH) != 0 && !w.is_beneath(&new_path[..c_len(&new_path)]) {
+                    if (resolve & RESOLVE_BENEATH) != 0 && !w.is_beneath(new_path.as_ptr()) {
                         (ops.vnode_put)(old);
                         (ops.vnode_put)(parent);
                         *lookup_err = EXDEV;
@@ -631,38 +622,31 @@ pub unsafe extern "C" fn a20_vfs_walk_path(
                     cur = (ops.mnt_root)(new_mnt);
                     (ops.vnode_get)(cur);
                     depth = 0;
-                    load(&mut cur_abs_path, (ops.mnt_path)(new_mnt));
-                    trim_trailing_slashes(&mut cur_abs_path);
-                    if cur_abs_path[0] == 0 {
-                        set(&mut cur_abs_path, b"/");
-                    }
-                    set(
-                        core::slice::from_raw_parts_mut(out, outsz),
-                        &new_path[..c_len(&new_path)],
-                    );
-                    load(&mut buf, (ops.strip_mount_prefix)(out, new_mnt));
+                    rewritten_parent = None;
+                    store_path(out, outsz, new_path.as_ptr(), c_len(&new_path));
+                    component = (ops.strip_mount_prefix)(out, new_mnt).cast_mut();
                     (ops.vnode_put)(old);
                     (ops.vnode_put)(parent);
-                    p = 0;
-                    while buf[p] == b'/' {
-                        p += 1;
+                    while *component == b'/' {
+                        component = component.add(1);
                     }
                     continue;
                 }
 
-                if (ops.vn_type)(cur) == VFS_FT_DIR {
+                if next_type == VFS_FT_DIR {
                     depth += 1;
-                    let mut tmp = [0u8; SCRATCH];
-                    join_into(&mut tmp, &cur_abs_path[..c_len(&cur_abs_path)], &comp[..comp_len]);
-                    set(&mut cur_abs_path, &tmp[..c_len(&tmp)]);
+                    if let Some((parent_path, len)) = &mut rewritten_parent {
+                        let name = core::slice::from_raw_parts(component, comp_len);
+                        *len = append_component(parent_path, *len, name);
+                    }
                 }
                 (ops.vnode_put)(parent);
             }
 
-            match sep {
-                Some(s) => p = s + 1,
-                None => break,
+            if !has_more {
+                break;
             }
+            component = end.add(1);
         }
 
         cur
@@ -693,11 +677,13 @@ mod tests {
     static ABS: N = N { ino: 6, ty: VFS_FT_SYMLINK, parent: 0, mnt: 0, link: Some("/a/b"), magic: false };
     static LOOP: N = N { ino: 7, ty: VFS_FT_SYMLINK, parent: 0, mnt: 0, link: Some("loop"), magic: false };
     static MAGIC: N = N { ino: 8, ty: VFS_FT_SYMLINK, parent: 0, mnt: 0, link: Some("a/f"), magic: true };
+    static PEER: N = N { ino: 9, ty: VFS_FT_SYMLINK, parent: 1, mnt: 0, link: Some("f"), magic: false };
     static SUB: N = N { ino: 1, ty: VFS_FT_DIR, parent: -1, mnt: 1, link: None, magic: false };
 
-    static ALL: [(&N, &str); 8] = [
+    static ALL: [(&N, &str); 9] = [
         (&ROOT, ""), (&A, "a"), (&B, "b"), (&F, "f"),
         (&REL, "rel"), (&ABS, "abs"), (&LOOP, "loop"), (&MAGIC, "magic"),
+        (&PEER, "peer"),
     ];
 
     fn all() -> &'static [(&'static N, &'static str)] {
@@ -723,7 +709,11 @@ mod tests {
         let m = unsafe { (*(vn as *const N)).mnt };
         if m == 0 { 0x1000 as *mut c_void } else { 0x2000 as *mut c_void }
     }
-    unsafe extern "C" fn t_lookup(dir: *mut c_void, name: *const u8, out: *mut *mut c_void) -> c_int {
+    unsafe extern "C" fn t_lookup_component(
+        dir: *mut c_void, name: *const u8, cached_only: c_int, out: *mut *mut c_void,
+    ) -> c_int {
+        if unsafe { t_type(dir) } != VFS_FT_DIR { return ENOTDIR; }
+        if cached_only != 0 { return EAGAIN; }
         let want = unsafe { core::slice::from_raw_parts(name, slen(name)) };
         let dn = unsafe { (*(dir as *const N)).ino };
         for (n, nm) in all() {
@@ -745,13 +735,9 @@ mod tests {
             None => -22,
         }
     }
-    unsafe extern "C" fn t_perm(_vn: *mut c_void, _mask: c_int) -> c_int { 0 }
-    unsafe extern "C" fn t_has_lookup(_d: *const c_void) -> c_int { 1 }
     unsafe extern "C" fn t_has_readlink(vn: *const c_void) -> c_int {
         (unsafe { (*(vn as *const N)).link }.is_some()) as c_int
     }
-    unsafe extern "C" fn t_dc_lookup(_d: *mut c_void, _n: *const u8) -> *mut c_void { core::ptr::null_mut() }
-    unsafe extern "C" fn t_dc_insert(_d: *mut c_void, _n: *const u8, _vn: *mut c_void) {}
     unsafe extern "C" fn t_find_mount(path: *const u8) -> *mut c_void {
         let s = unsafe { core::slice::from_raw_parts(path, slen(path)) };
         if s.starts_with(b"/sub") { 0x2000 as *mut c_void } else { 0x1000 as *mut c_void }
@@ -763,19 +749,12 @@ mod tests {
         if mnt as usize == 0x2000 {
             let s = unsafe { core::slice::from_raw_parts(path, slen(path)) };
             if s.starts_with(b"/sub") {
-                let rest = &s[4..];
-                let rest = if rest.first() == Some(&b'/') { &rest[1..] } else { rest };
-                // point into a static so the pointer stays valid
-                static NUL: u8 = 0;
-                let _ = NUL;
-                unsafe { core::ptr::copy_nonoverlapping(rest.as_ptr(), STRIP_BUF.as_ptr() as *mut u8, rest.len()) };
-                unsafe { STRIP_BUF.as_mut_ptr().add(rest.len()).write(0) };
-                return STRIP_BUF.as_ptr();
+                let prefix = 4 + usize::from(s.get(4) == Some(&b'/'));
+                return unsafe { path.add(prefix) };
             }
         }
         path
     }
-    static mut STRIP_BUF: [u8; 64] = [0u8; 64];
     unsafe extern "C" fn t_mnt_root(mnt: *const c_void) -> *mut c_void {
         if mnt as usize == 0x2000 { as_vn(&SUB) } else { as_vn(&ROOT) }
     }
@@ -880,10 +859,9 @@ mod tests {
         VfsWalkOps {
             vnode_get: t_get, vnode_put: t_put, vn_type: t_type, vn_ino: t_ino,
             vn_link_flags: t_link, vn_parent: t_parent, vn_mnt: t_mnt,
-            has_lookup: t_has_lookup, lookup: t_lookup,
+            lookup_component: t_lookup_component,
             has_readlink: t_has_readlink, readlink: t_readlink,
-            permission: t_perm, dcache_lookup: t_dc_lookup,
-            dcache_insert: t_dc_insert, find_mount: t_find_mount, mount_parent: t_mount_parent,
+            find_mount: t_find_mount, mount_parent: t_mount_parent,
             strip_mount_prefix: t_strip, mnt_root: t_mnt_root, mnt_path: t_mnt_path,
             lookup_path: t_lookup_path, lookup_errno: t_errno,
             normalize_with_root: t_norm, is_beneath: t_beneath,
@@ -932,6 +910,13 @@ mod tests {
     }
 
     #[test]
+    fn metadata_lookup_keeps_only_the_final_symlink() {
+        assert_eq!(walk("/rel", WALK_NOFOLLOW_FINAL), (5, 0, "/rel".into()));
+        assert_eq!(walk("/abs", WALK_NOFOLLOW_FINAL), (6, 0, "/abs".into()));
+        assert_eq!(walk("/abs/nope", WALK_NOFOLLOW_FINAL), (-1, ENOENT, "/a/b/nope".into()));
+    }
+
+    #[test]
     fn resolves_through_a_second_mount() {
         // "/sub" is a second mount; the walk selects it and its own root.
         assert_eq!(walk("/sub", 0), (1, 0, "/sub".into()));
@@ -941,6 +926,7 @@ mod tests {
         assert_eq!(walk("/sub/..", 0), (1, 0, "/".into()));
         assert_eq!(walk("/sub/../a", 0), (2, 0, "/a".into()));
         assert_eq!(walk("/sub/nope", 0), (-1, ENOENT, "/sub/nope".into()));
+        assert_eq!(walk("/sub/a/peer", 0), (4, 0, "/sub/a/f".into()));
     }
 
     #[test]

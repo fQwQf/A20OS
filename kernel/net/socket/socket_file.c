@@ -1,5 +1,6 @@
 #include "net/socket/socket_internal.h"
 #include "net/tun.h"
+#include "net/backend.h"
 #include "net/socket_file_state.h"
 #include "proc/userns.h"
 #include "ipc/ipc.h"
@@ -176,6 +177,32 @@ static size_t net_vfile_poll_sources(vfile_t *vf, short events,
     return count;
 }
 
+#ifdef CONFIG_NET_BACKEND_BSD
+static size_t net_vfile_notify_sources(vfile_t *vf, short events,
+                                       readiness_source_t *sources, size_t max)
+{
+    extern const net_backend_t a20_bsd_backend;
+    (void)events;
+    net_socket_t *s = vf->priv;
+    if (net_backend_current() != &a20_bsd_backend || max < 3 || !s ||
+        s->type != SOCK_STREAM || (s->domain != AF_INET && s->domain != AF_INET6))
+        return 0;
+
+    /* A listener publishes accepts, and a connected stream publishes data
+     * and send space. Watch all three queues for shutdown and errors. */
+    uint64_t flags = net_sock_lock(s);
+    bool eligible = !s->local_tcp && !s->tcp_connecting &&
+                    (s->listening || s->connected);
+    net_sock_unlock(s, flags);
+    if (!eligible)
+        return 0;
+    sources[0] = (readiness_source_t){ .queue = &s->read_waitq };
+    sources[1] = (readiness_source_t){ .queue = &s->write_waitq };
+    sources[2] = (readiness_source_t){ .queue = &s->accept_waitq };
+    return 3;
+}
+#endif
+
 static int net_vfile_ioctl(vfile_t *vf, unsigned long req, void *arg) {
     return net_inet_interface_ioctl(vf ? vf->priv : NULL, req, arg);
 }
@@ -187,6 +214,9 @@ static vfile_ops_t g_net_ops = {
     .ioctl = net_vfile_ioctl,
     .poll = net_poll_file,
     .poll_sources = net_vfile_poll_sources,
+#ifdef CONFIG_NET_BACKEND_BSD
+    .poll_notify_sources = net_vfile_notify_sources,
+#endif
     .close = net_socket_close_file,
 };
 

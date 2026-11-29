@@ -1,3 +1,5 @@
+#include <stdint.h>
+
 #include "fs/ext4.h"
 #include "fs/ext4_internal.h"
 #include "fs/ext4_journal.h"
@@ -148,18 +150,48 @@ static int ext4_dir_make_linear(ext4_sb_info_t *sb, ext4_inode_t *di,
     return ret;
 }
 
-int ext4_dir_find(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
-                          const char *name, uint32_t *out_ino, uint8_t *out_ft) {
+static ext4_negative_dirent_t *ext4_negative_slot(ext4_sb_info_t *sb,
+                                                  uint32_t dir_ino,
+                                                  const char *name, size_t *len)
+{
+    uint32_t hash = dir_ino;
+    size_t i = 0;
+    for (; i <= EXT4_NAME_MAX && name[i]; i++)
+        hash = (hash ^ (uint8_t)name[i]) * 16777619u;
+    *len = i;
+    if (i == 0 || i > EXT4_NAME_MAX)
+        return NULL;
+    hash ^= hash >> 16;
+    return &sb->negative[hash % EXT4_NEGATIVE_CACHE_SLOTS];
+}
+
+static bool ext4_negative_matches(const ext4_negative_dirent_t *entry,
+                                  uint32_t dir_ino, const char *name, size_t len)
+{
+    return entry->dir_ino == dir_ino && entry->name_len == len &&
+           memcmp(entry->name, name, len) == 0;
+}
+
+static int ext4_dir_scan(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
+                         const char *name, uint32_t *out_ino, uint8_t *out_ft,
+                         bool *confirmed_absent)
+{
     uint32_t bs = sb->block_size, nb = (dsz + bs - 1) / bs;
     size_t nl = strlen(name);
-    if (nl > 255) return -ENAMETOOLONG;
+    if (nl > EXT4_NAME_MAX) return -ENAMETOOLONG;
+    bool complete = true;
     /* One scratch buffer reused for every block of the directory: a per-block
      * kmalloc here is on the shared slab lock that eight parallel rustc
      * processes all pay on each cold directory miss. */
     char *blk = (char *)kmalloc(bs);
     if (!blk) return -ENOMEM;
     for (uint32_t b = 0; b < nb; b++) {
-        uint64_t p = ext4_block_map(sb, di, b); if (!p) continue;
+        uint64_t p = ext4_block_map(sb, di, b);
+        if (!p) {
+            /* The block mapper can return zero on a transient error. */
+            complete = false;
+            continue;
+        }
         if (bcache_read_bytes(sb->bc, p * bs, blk, bs) < 0) { kfree(blk); return -EIO; }
         uint32_t off = 0;
         while (off < bs) {
@@ -177,7 +209,15 @@ int ext4_dir_find(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
         }
     }
     kfree(blk);
+    if (confirmed_absent)
+        *confirmed_absent = complete;
     return -ENOENT;
+}
+
+int ext4_dir_find(ext4_sb_info_t *sb, ext4_inode_t *di, uint64_t dsz,
+                  const char *name, uint32_t *out_ino, uint8_t *out_ft)
+{
+    return ext4_dir_scan(sb, di, dsz, name, out_ino, out_ft, NULL);
 }
 
 
@@ -185,12 +225,18 @@ int ext4_dir_add(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino,
                          uint64_t *dsz, const char *name, uint32_t ino,
                          uint8_t ft) {
     uint32_t bs = sb->block_size;
-    size_t nl = strlen(name);
+    size_t nl;
+    ext4_negative_dirent_t *entry = ext4_negative_slot(sb, dir_ino, name, &nl);
     if (nl == 0) return -EINVAL;
-    if (nl > 255) return -ENAMETOOLONG;
+    if (nl > EXT4_NAME_MAX) return -ENAMETOOLONG;
     uint16_t need = (uint16_t)((8 + nl + 3) & ~3);
     size_t reserve = ext4_dir_tail_reserve(sb);
     if (need + reserve > bs) return -ENAMETOOLONG;
+    /* Invalidate under the metadata write lock before publishing the name. */
+    spin_lock(&sb->negative_lock);
+    if (ext4_negative_matches(entry, dir_ino, name, nl))
+        entry->name_len = 0;
+    spin_unlock(&sb->negative_lock);
     int linear = ext4_dir_make_linear(sb, di, dir_ino, *dsz);
     if (linear < 0) return linear;
     uint32_t nb = (*dsz + bs - 1) / bs;
@@ -862,9 +908,17 @@ int ext4_inode_remove(ext4_sb_info_t *sb, mount_t *mnt,
     vnode_t *live = ext4_vnode_cache_remove(sb, ino);
     if (live) {
         ext4_vnode_priv_t *vp = (ext4_vnode_priv_t *)live->fs_data;
-        printf("[EXT4] unlink orphan ino=%u refs=%d vfile_opens=%u\n", ino,
-               vnode_ref_read(live), vp ?
-               __atomic_load_n(&vp->open_count, __ATOMIC_ACQUIRE) : 0);
+        unsigned int opens = vp ?
+            __atomic_load_n(&vp->open_count, __ATOMIC_ACQUIRE) : 0;
+        /* Only a live file description makes orphan retention visible to
+         * callers. A vnode held by the cache is routine; keep its record at
+         * debug level instead of printing every removal under this lock. */
+        if (opens)
+            printf("[EXT4] unlink orphan ino=%u refs=%d vfile_opens=%u\n",
+                   ino, vnode_ref_read(live), opens);
+        else
+            kdebug("[EXT4] unlink orphan ino=%u refs=%d vfile_opens=0\n",
+                   ino, vnode_ref_read(live));
         if (vp) ext4_orphan_register_vnode(sb, vp);
         /* The final link is gone, but open descriptors must retain dirty data
          * until their last close.  With no open descriptor, discard unpinned
@@ -887,7 +941,9 @@ int ext4_inode_remove(ext4_sb_info_t *sb, mount_t *mnt,
 }
 
 
-int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) {
+static int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out,
+                               bool *confirmed_absent)
+{
     ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)dir->fs_data;
     if (p->type != VFS_FT_DIR) return -ENOTDIR;
 
@@ -906,37 +962,56 @@ int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out) {
     if (ext4_read_inode(p->sb, p->inode_num, &di) < 0) return -EIO;
 
     uint32_t child_ino; uint8_t ft;
-    int r = ext4_dir_find(p->sb, &di, ext4_inode_size(&di), name, &child_ino, &ft);
+    int r = ext4_dir_scan(p->sb, &di, ext4_inode_size(&di), name, &child_ino, &ft,
+                          confirmed_absent);
     if (r < 0) return r;
-
-    ext4_inode_t ci;
-    if (ext4_read_inode(p->sb, child_ino, &ci) < 0) return -EIO;
 
     int type = VFS_FT_REGULAR;
     if (ft == EXT4_FT_DIR) type = VFS_FT_DIR;
     else if (ft == EXT4_FT_SYMLINK) type = VFS_FT_SYMLINK;
     else if (ft == EXT4_FT_FIFO) type = VFS_FT_FIFO;
-    *out = ext4_make_vnode(p->sb, child_ino, ext4_inode_size(&ci), type, dir);
-    if (!*out) return -ENOMEM;
-    /* parent ref_count bumped in make_vnode */
-    return 0;
+    return ext4_make_vnode(p->sb, child_ino, NULL, type, dir, out);
 }
 
 
+static uint64_t ext4_time_sec(uint32_t sec, uint32_t extra)
+{
+    return (uint64_t)((int64_t)(int32_t)sec + ((int64_t)(extra & 3) << 32));
+}
+
+static uint32_t ext4_time_extra(const uint64_t time[2])
+{
+    uint64_t low = (uint64_t)(int64_t)(int32_t)time[0];
+    uint32_t epoch = (uint32_t)((time[0] - low) >> 32) & 3;
+    return ((uint32_t)time[1] << 2) | epoch;
+}
+
+static int ext4_write_new_inode(ext4_sb_info_t *sb, uint32_t ino,
+                                ext4_inode_t *inode)
+{
+    uint64_t now[2];
+    timekeeping_get_realtime(now);
+    inode->i_atime = inode->i_mtime = inode->i_ctime = (uint32_t)now[0];
+    inode->i_atime_extra = inode->i_mtime_extra = inode->i_ctime_extra =
+        ext4_time_extra(now);
+    return ext4_write_inode_times(sb, ino, inode, false);
+}
+
+static bool ext4_has_extra_times(const ext4_inode_t *inode)
+{
+    return inode->i_extra_isize >=
+           offsetof(ext4_inode_t, i_crtime) - EXT4_INODE_SIZE_STATIC;
+}
+
 int ext4_stat(vnode_t *vn, kstat_t *st) {
     ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)vn->fs_data;
-    uint64_t sz = p->file_size;
-    if (vn->size > sz)
-        sz = vn->size;
     ext4_inode_t dinode;
     memset(&dinode, 0, sizeof(dinode));
-    if (ext4_read_inode(p->sb, p->inode_num, &dinode) == 0) {
-        uint64_t disk_size = ext4_inode_size(&dinode);
-        if (disk_size > sz)
-            sz = disk_size;
-        p->file_size = sz;
-        vn->size = sz;
-    }
+    int inode_read = ext4_read_inode(p->sb, p->inode_num, &dinode);
+    uint64_t sz = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
+    if (vn->type != VFS_FT_REGULAR && inode_read == 0 &&
+        sz < ext4_inode_size(&dinode))
+        sz = ext4_inode_size(&dinode);
     memset(st, 0, sizeof(*st));
     st->st_ino  = vn->ino;
     st->st_size = sz;
@@ -958,9 +1033,15 @@ int ext4_stat(vnode_t *vn, kstat_t *st) {
      * on-disk count so UFSD can distinguish a last unlink from a hard link. */
     st->st_nlink = dinode.i_links_count;
     /* Keep metadata fingerprints stable by exposing the on-disk inode times. */
-    st->st_atime = dinode.i_atime;
-    st->st_mtime = dinode.i_mtime;
-    st->st_ctime = dinode.i_ctime;
+    bool extra = ext4_has_extra_times(&dinode);
+    st->st_atime = ext4_time_sec(dinode.i_atime, extra ? dinode.i_atime_extra : 0);
+    st->st_mtime = ext4_time_sec(dinode.i_mtime, extra ? dinode.i_mtime_extra : 0);
+    st->st_ctime = ext4_time_sec(dinode.i_ctime, extra ? dinode.i_ctime_extra : 0);
+    if (extra) {
+        st->st_atime_nsec = dinode.i_atime_extra >> 2;
+        st->st_mtime_nsec = dinode.i_mtime_extra >> 2;
+        st->st_ctime_nsec = dinode.i_ctime_extra >> 2;
+    }
     return 0;
 }
 
@@ -1152,15 +1233,15 @@ int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **
         memcpy(raw, &hdr, sizeof(hdr));
     }
     }
-    if (ext4_write_inode(p->sb, new_ino, &ni) < 0)
+    if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0)
         return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -EIO);
 
     vnode_t *created = NULL;
     if (out) {
-        created = ext4_make_vnode(p->sb, new_ino, 0,
-            (ni.i_mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO : VFS_FT_REGULAR, dir);
-        if (!created)
-            return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -ENOMEM);
+        int type = (ni.i_mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO : VFS_FT_REGULAR;
+        int result = ext4_make_vnode(p->sb, new_ino, &ni, type, dir, &created);
+        if (result < 0)
+            return ext4_discard_unpublished(p->sb, new_ino, 0, 0, result);
     }
 
     /* Add dir entry */
@@ -1240,7 +1321,7 @@ int ext4_vn_mkdir_unlocked(vnode_t *dir, const char *name, int mode) {
     /* i_blocks has to describe the one block the new directory just claimed. */
     ext4_inode_sync_i_blocks(p->sb, &ni);
 
-    if (ext4_write_inode(p->sb, new_ino, &ni) < 0) {
+    if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0) {
         return ext4_discard_unpublished(p->sb, new_ino, blk, 1, -EIO);
     }
 
@@ -1735,7 +1816,7 @@ int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
     ni.i_links_count = 1;
     ext4_inode_set_size(&ni, tlen);
     memcpy(ni.i_block.i_data.i_block, target, tlen);
-    if (ext4_write_inode(p->sb, new_ino, &ni) < 0)
+    if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0)
         return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -EIO);
 
     uint64_t dsz = ext4_inode_size(&di);
@@ -1846,6 +1927,43 @@ static int ext4_vn_chown_unlocked(vnode_t *vn, int uid, int gid) {
 }
 
 
+int ext4_vn_set_times(vnode_t *vn, const uint64_t atime[2],
+                     const uint64_t mtime[2], const uint64_t ctime[2])
+{
+    ext4_vnode_priv_t *p = vn->fs_data;
+    ext4_sb_info_t *sb = p->sb;
+    rw_mutex_write_lock(&sb->metadata_lock);
+    ext4_inode_t inode;
+    int ret = ext4_read_inode(sb, p->inode_num, &inode);
+    if (ret == 0) {
+        const uint64_t *times[] = {atime, mtime, ctime};
+        bool wide = sb->inode_size >= offsetof(ext4_inode_t, i_crtime) &&
+                    (!inode.i_extra_isize || ext4_has_extra_times(&inode));
+        int64_t max = wide ? INT32_MAX + (3LL << 32) : INT32_MAX;
+        for (unsigned i = 0; i < 3; i++) {
+            if (times[i] && ((int64_t)times[i][0] < INT32_MIN ||
+                             (int64_t)times[i][0] > max)) {
+                ret = -EOVERFLOW;
+                goto out;
+            }
+        }
+        if (atime) {
+            inode.i_atime = (uint32_t)atime[0];
+            inode.i_atime_extra = ext4_time_extra(atime);
+        }
+        if (mtime) {
+            inode.i_mtime = (uint32_t)mtime[0];
+            inode.i_mtime_extra = ext4_time_extra(mtime);
+        }
+        inode.i_ctime = (uint32_t)ctime[0];
+        inode.i_ctime_extra = ext4_time_extra(ctime);
+        ret = ext4_write_inode_times(sb, p->inode_num, &inode, true);
+    }
+out:
+    rw_mutex_write_unlock(&sb->metadata_lock);
+    return ret;
+}
+
 int ext4_vn_chmod(vnode_t *vn, int mode)
 {
     ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)vn->fs_data)->sb;
@@ -1870,13 +1988,32 @@ int ext4_vn_chown(vnode_t *vn, int uid, int gid)
 
 int ext4_lookup(vnode_t *dir, const char *name, vnode_t **out)
 {
-    ext4_sb_info_t *sb = ((ext4_vnode_priv_t *)dir->fs_data)->sb;
-    /* Read mode: lookup is read-only through the block cache and the
-     * independently locked vnode cache, so cold lookups on different
-     * directories (or names) may run concurrently across CPUs.  It remains
-     * mutually exclusive with every namespace mutation below. */
+    ext4_vnode_priv_t *p = dir->fs_data;
+    ext4_sb_info_t *sb = p->sb;
+    size_t len = 0;
+    ext4_negative_dirent_t *entry = NULL;
+    if (p->type == VFS_FT_DIR)
+        entry = ext4_negative_slot(sb, p->inode_num, name, &len);
+    if (entry) {
+        spin_lock(&sb->negative_lock);
+        bool absent = ext4_negative_matches(entry, p->inode_num, name, len);
+        spin_unlock(&sb->negative_lock);
+        if (absent)
+            return -ENOENT;
+    }
+
+    /* Publish a confirmed miss while excluding directory writers. Writers
+     * invalidate it before making a name visible. */
+    bool confirmed_absent = false;
     rw_mutex_read_lock(&sb->metadata_lock);
-    int r = ext4_lookup_unlocked(dir, name, out);
+    int r = ext4_lookup_unlocked(dir, name, out, &confirmed_absent);
+    if (entry && confirmed_absent) {
+        spin_lock(&sb->negative_lock);
+        entry->dir_ino = p->inode_num;
+        entry->name_len = (uint8_t)len;
+        memcpy(entry->name, name, len);
+        spin_unlock(&sb->negative_lock);
+    }
     rw_mutex_read_unlock(&sb->metadata_lock);
     return r;
 }

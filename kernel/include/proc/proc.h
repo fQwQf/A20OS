@@ -826,6 +826,7 @@ void     proc_check_exit_pending(void);
 int      proc_wait4(int pid, int *status, int options);
 int      proc_wait4_task(task_t *target_task, int *status, int options);
 void     proc_yield(void);
+void     proc_yield_user(void);
 int      proc_sched_get(task_t *t, proc_sched_config_t *out);
 /* May yield when the current task excludes its executing CPU. That case
  * requires IRQs enabled and no spinlock/hardirq context; migration is only

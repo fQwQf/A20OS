@@ -33,11 +33,6 @@ typedef struct vfile vfile_t;
  */
 typedef struct files_struct {
     spinlock_t lock;
-    /* fdtable registry membership protects scans of both published and
-     * private/in-progress tables. Never acquire the registry lock while
-     * holding this table's lock. */
-    struct files_struct *registry_next;
-    bool registry_registered;
     wait_queue_t readiness_waiters;
     refcount_t refcount;
     int     owners;
@@ -88,6 +83,9 @@ void fdtable_close_on_exec(task_t *task);
  * failing that, the current task's table) is used. */
 struct vfile *fdtable_get_file_ref(task_t *task, int fd, int *cloexec);
 struct vfile *fdtable_get_current_file_ref(int fd);
+/* On success both descriptors are pinned from one table snapshot. */
+int fdtable_get_current_file_pair(int first_fd, int second_fd,
+                                  struct vfile **first, struct vfile **second);
 /* Run a short nonblocking callback while local_fd still names expected_vf.
  * The callback runs with files_struct.lock held (therefore it may take
  * envelope.lock, but must never allocate, sleep, copy user data, signal tasks,
@@ -133,10 +131,9 @@ wait_queue_t *fdtable_current_readiness_queue(void);
 /* Global wake source for readiness watches that retain a VFile directly and
  * must observe its final descriptor-slot close in any task's table. */
 wait_queue_t *fdtable_global_close_readiness_queue(void);
-/* True when @fd currently resolves to the same open file (same vfile and
- * identity) it had when @vf/@identity were recorded. */
+/* True when @fd currently resolves to the pinned @vf and @identity. */
 bool fdtable_current_matches_file(int fd, vfile_t *vf, uint64_t identity);
-/* True if any live task/boot descriptor slot currently owns this vfile. */
+/* True if a descriptor slot currently owns this file. The caller pins vf. */
 bool fdtable_file_has_open_slot(vfile_t *vf);
 /* System-wide count of open fd slots across every task table (plus the boot
  * table).  Backs /proc-style fd accounting. */

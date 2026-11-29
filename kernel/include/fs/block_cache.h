@@ -19,7 +19,11 @@
 #define PCACHE_TARGET_FRAME_DIVISOR 32
 #define PCACHE_HASH_BUCKETS 4096
 #define PCACHE_FILL_LOCKS   64
-#define BCACHE_READ_BATCH_MAX_PAGES 16
+#ifdef CONFIG_64BIT
+#define BCACHE_READ_BATCH_MAX_PAGES 128
+#else
+#define BCACHE_READ_BATCH_MAX_PAGES 32
+#endif
 /* Per-hash-group spinlocks for both the 512-byte and 4 KiB pools.  A warm hit
  * only takes its bucket lock, never bc->lock, so concurrent metadata lookups
  * in different buckets do not serialize on the mount-wide lock. */
@@ -100,13 +104,9 @@ typedef struct bcache {
      * may issue block I/O concurrently. */
     mutex_t          fill_locks[PCACHE_FILL_LOCKS];
     rw_mutex_t       writeback_lock;
-    /* Called at the top of every sync, before any page is written, so a
-     * filesystem can commit its own log first (ext4's JBD2 transaction).
-     * A nonzero return fails the sync instead of writing anything out.
-     * sync_hook_depth makes the hook reentrant-safe: the hook's own
-     * internal syncs see the depth and skip the hook. */
+    /* Called before ordinary syncs so the filesystem commits its log first.
+     * Journal-owned data flushes and checkpoints bypass this hook. */
     int            (*sync_hook)(struct bcache *);
-    int              sync_hook_depth;
     /* When a device write fails (after the driver's own retry budget), further
      * flush attempts are suppressed until this tick deadline.  Dirty data
      * stays in cache so reads and in-memory writes keep working while the
@@ -147,6 +147,8 @@ int       bcache_sync_scoped(bcache_t *bc, const uint64_t *page_nos,
 /* Flush only the journal-held pages: the checkpoint half of a committed
  * filesystem transaction.  Leaves every other dirty page alone. */
 int       bcache_sync_held(bcache_t *bc);
+/* Flush ordinary journal data without re-entering the sync hook. */
+int       bcache_sync_journal_data(bcache_t *bc);
 void      bcache_sync(bcache_t *bc);
 void      bcache_invalidate(bcache_t *bc, uint64_t lba);
 /* Drop one 4 KiB page from the cache.  Used after synchronous unbuffered I/O
@@ -158,6 +160,8 @@ void      bcache_invalidate_page(bcache_t *bc, uint64_t page_no);
  * a page that is not resident is a no-op: the caller only holds pages it has
  * just written through this cache, so a miss means it was never cached. */
 void      bcache_hold_page(bcache_t *bc, uint64_t page_no);
+int       bcache_write_held_bytes(bcache_t *bc, uint64_t byte_off,
+                                  const void *buf, size_t len);
 void      bcache_release_holds(bcache_t *bc);
 size_t    bcache_held_pages(const bcache_t *bc);
 /* Install the pre-sync hook together with the filesystem it belongs to.

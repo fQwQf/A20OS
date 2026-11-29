@@ -57,13 +57,19 @@ extern bcache_entry_t *a20_bcache_evict_transaction(
 extern pcache_entry_t *a20_pcache_evict_transaction(
     pcache_entry_t *, pcache_entry_t *, pcache_entry_t **, void *, int,
     uint64_t (*)(void *, uint64_t), void (*)(void *, uint64_t, uint64_t));
+typedef struct {
+    size_t slot;
+    uint64_t page_no;
+    uint64_t generation;
+} bcache_sync_page_t;
+
 extern int a20_bcache_sync_transaction(
     void *, size_t, size_t, const uint64_t *, size_t, int,
     pcache_entry_t *, pcache_dirty_set_t *, bcache_entry_t *,
     uint64_t (*)(void *),
     void (*)(void *, uint64_t),
     void (*)(void *, size_t, uint64_t, uint64_t),
-    void (*)(void *, const size_t *, const uint64_t *, const uint64_t *, size_t),
+    void (*)(void *, const bcache_sync_page_t *, size_t),
     int (*)(void *, uint64_t, const uint8_t *, size_t),
     int (*)(void *, const block_write_t *, size_t), int (*)(void *),
     void (*)(void *), void (*)(void *), void (*)(void *),
@@ -520,17 +526,19 @@ enum bcache_sync_mode {
 
 static uint64_t bcache_sync_cache_lock(void *ctx) { return spin_lock_irqsave(&((bcache_t *)ctx)->lock); }
 static void bcache_sync_cache_unlock(void *ctx, uint64_t flags) { spin_unlock_irqrestore(&((bcache_t *)ctx)->lock,flags); }
-static void bcache_sync_clear_pages(void *ctx, const size_t *indices,
-                                    const uint64_t *nos, const uint64_t *gens,
+static void bcache_sync_clear_pages(void *ctx, const bcache_sync_page_t *pages,
                                     size_t count)
 {
-    bcache_t *bc=ctx; uint64_t f=spin_lock_irqsave(&bc->lock);
-    for (size_t j=0;j<count;j++) {
-        pcache_entry_t *e=&bc->page_pool[indices[j]];
-        if (e->valid && e->page_no==nos[j] && e->dirty_gen==gens[j])
-            bcache_set_page_dirty_locked(bc,e,0);
+    bcache_t *bc = ctx;
+    uint64_t flags = spin_lock_irqsave(&bc->lock);
+    for (size_t i = 0; i < count; i++) {
+        const bcache_sync_page_t *page = &pages[i];
+        pcache_entry_t *entry = &bc->page_pool[page->slot];
+        if (entry->valid && entry->page_no == page->page_no &&
+            entry->dirty_gen == page->generation)
+            bcache_set_page_dirty_locked(bc, entry, 0);
     }
-    spin_unlock_irqrestore(&bc->lock,f);
+    spin_unlock_irqrestore(&bc->lock, flags);
 }
 static void bcache_sync_clear_block(void *ctx, size_t i, uint64_t lba, uint64_t gen)
 {
@@ -606,13 +614,12 @@ static void bcache_sync_release_buffer(void *ctx, uint8_t *buffer)
 }
 
 static int bcache_sync_common(bcache_t *bc, const uint64_t *page_nos,
-                              size_t page_count, enum bcache_sync_mode mode)
+                              size_t page_count, enum bcache_sync_mode mode,
+                              bool run_hook)
 {
     if (!bc || !bc->dev) return -EINVAL;
-    if (bc->sync_hook && bc->sync_hook_depth == 0) {
-        bc->sync_hook_depth++;
-        int r=bc->sync_hook(bc);
-        bc->sync_hook_depth--;
+    if (run_hook && bc->sync_hook) {
+        int r = bc->sync_hook(bc);
         if (r < 0) return r;
     }
     if (bcache_write_quarantined(bc)) return -EIO;
@@ -629,7 +636,11 @@ static int bcache_sync_common(bcache_t *bc, const uint64_t *page_nos,
 }
 
 int bcache_sync_checked(bcache_t *bc) {
-    return bcache_sync_common(bc, NULL, 0, BC_SYNC_ALL);
+    return bcache_sync_common(bc, NULL, 0, BC_SYNC_ALL, true);
+}
+
+int bcache_sync_journal_data(bcache_t *bc) {
+    return bcache_sync_common(bc, NULL, 0, BC_SYNC_ALL, false);
 }
 
 /*
@@ -640,7 +651,7 @@ int bcache_sync_checked(bcache_t *bc) {
  * Ordering (writeback_lock + per-page dirty_gen) is identical to a full sync.
  */
 int bcache_sync_scoped(bcache_t *bc, const uint64_t *page_nos, size_t count) {
-    return bcache_sync_common(bc, page_nos, count, BC_SYNC_SCOPED);
+    return bcache_sync_common(bc, page_nos, count, BC_SYNC_SCOPED, true);
 }
 
 /*
@@ -651,7 +662,7 @@ int bcache_sync_scoped(bcache_t *bc, const uint64_t *page_nos, size_t count) {
  * Clearing them first would select no pages and lose the checkpoint.
  */
 int bcache_sync_held(bcache_t *bc) {
-    return bcache_sync_common(bc, NULL, 0, BC_SYNC_HELD);
+    return bcache_sync_common(bc, NULL, 0, BC_SYNC_HELD, false);
 }
 
 
@@ -790,7 +801,7 @@ static pcache_entry_t *pcache_get(bcache_t *bc, uint64_t page_no,
         hit = hit->hnext;
     if (hit) {
         cache_ref_get(&hit->ref);
-        hit->accessed = 1;
+        __atomic_store_n(&hit->accessed, 1, __ATOMIC_RELAXED);
         pcache_bucket_unlock_irqrestore(bc, page_no, bf);
         return hit;
     }
@@ -840,20 +851,53 @@ int bcache_read_bytes_batch(bcache_t *bc, uint64_t byte_off, void *buf,
                             size_t len) {
     if (!bc || !buf || len == 0)
         return len == 0 ? 0 : -EINVAL;
-    return a20_bcache_read_batch_transaction(
-        bc, byte_off, buf, len, PCACHE_PAGE_SIZE, BCACHE_BLOCK_SIZE,
-        BCACHE_READ_BATCH_MAX_PAGES, bc->page_hash, &bc->page_lru_head,
-        pcache_get_global_lock, pcache_get_global_unlock,
-        pcache_read_batch_wb_lock, pcache_read_batch_wb_unlock,
-        pcache_read_batch_find, pcache_read_batch_io,
-        pcache_read_batch_fallback, pcache_read_batch_perf);
+    if ((uint64_t)len > UINT64_MAX - byte_off)
+        return -EOVERFLOW;
+
+    /* Filesystem readahead windows can exceed the device batch limit. Keep
+     * each command within that limit while preserving multi-page I/O. */
+    const size_t limit = BCACHE_READ_BATCH_MAX_PAGES * PCACHE_PAGE_SIZE;
+    uint8_t *dst = buf;
+    while (len) {
+        size_t chunk = len < limit ? len : limit;
+        int ret = a20_bcache_read_batch_transaction(
+            bc, byte_off, dst, chunk, PCACHE_PAGE_SIZE, BCACHE_BLOCK_SIZE,
+            BCACHE_READ_BATCH_MAX_PAGES, bc->page_hash, &bc->page_lru_head,
+            pcache_get_global_lock, pcache_get_global_unlock,
+            pcache_read_batch_wb_lock, pcache_read_batch_wb_unlock,
+            pcache_read_batch_find, pcache_read_batch_io,
+            pcache_read_batch_fallback, pcache_read_batch_perf);
+        if (ret < 0)
+            return ret;
+        byte_off += chunk;
+        dst += chunk;
+        len -= chunk;
+    }
+    return 0;
 }
 
 #define READAHEAD_PAGES 1
 
+static bool pcache_copy_hit(bcache_t *bc, uint64_t page_no, size_t offset,
+                            void *dst, size_t len)
+{
+    /* Cache membership and payload writes both serialize on this lock.
+     * A bounded copy can use the entry without taking a separate pin. */
+    uint64_t flags = spin_lock_irqsave(&bc->lock);
+    pcache_entry_t *e = pcache_find_locked(bc, page_no);
+    if (e) {
+        __atomic_store_n(&e->accessed, 1, __ATOMIC_RELAXED);
+        memcpy(dst, e->data + offset, len);
+    }
+    spin_unlock_irqrestore(&bc->lock, flags);
+    return e != NULL;
+}
+
 int bcache_read_bytes(bcache_t *bc, uint64_t byte_off, void *buf, size_t len) {
     if (len == 0)
         return 0;
+    if (!bc)
+        return -1;
     char *dst = (char *)buf;
     uint64_t first_page = byte_off / PCACHE_PAGE_SIZE;
     uint64_t last_page = (byte_off + len - 1) / PCACHE_PAGE_SIZE;
@@ -864,12 +908,14 @@ int bcache_read_bytes(bcache_t *bc, uint64_t byte_off, void *buf, size_t len) {
         size_t off = byte_off % PCACHE_PAGE_SIZE;
         size_t chunk = PCACHE_PAGE_SIZE - off;
         if (chunk > len) chunk = len;
-        pcache_entry_t *e = pcache_get(bc, page_no, NULL);
-        if (!e) return -1;
-        uint64_t flags = spin_lock_irqsave(&bc->lock);
-        memcpy(dst, e->data + off, chunk);
-        spin_unlock_irqrestore(&bc->lock, flags);
-        pcache_release(e);
+        if (!pcache_copy_hit(bc, page_no, off, dst, chunk)) {
+            pcache_entry_t *e = pcache_get(bc, page_no, NULL);
+            if (!e) return -1;
+            uint64_t flags = spin_lock_irqsave(&bc->lock);
+            memcpy(dst, e->data + off, chunk);
+            spin_unlock_irqrestore(&bc->lock, flags);
+            pcache_release(e);
+        }
         dst += chunk; byte_off += chunk; len -= chunk;
     }
     if (sequential && READAHEAD_PAGES > 0) {
@@ -882,7 +928,9 @@ int bcache_read_bytes(bcache_t *bc, uint64_t byte_off, void *buf, size_t len) {
     return 0;
 }
 
-int bcache_write_bytes(bcache_t *bc, uint64_t byte_off, const void *buf, size_t len) {
+static int bcache_write_bytes_common(bcache_t *bc, uint64_t byte_off,
+                                     const void *buf, size_t len, bool held)
+{
     if (!bc || len == 0)
         return 0;
     const char *src = (const char *)buf;
@@ -895,6 +943,8 @@ int bcache_write_bytes(bcache_t *bc, uint64_t byte_off, const void *buf, size_t 
         pcache_entry_t *e = pcache_get(bc, page_no, full_overwrite);
         if (!e) return -1;
         uint64_t flags = spin_lock_irqsave(&bc->lock);
+        if (held)
+            e->held = 1;
         memcpy(e->data + off, src, chunk);
         bcache_set_page_dirty_locked(bc, e, 1);
         spin_unlock_irqrestore(&bc->lock, flags);
@@ -902,6 +952,17 @@ int bcache_write_bytes(bcache_t *bc, uint64_t byte_off, const void *buf, size_t 
         src += chunk; byte_off += chunk; len -= chunk;
     }
     return 0;
+}
+
+int bcache_write_bytes(bcache_t *bc, uint64_t byte_off, const void *buf, size_t len)
+{
+    return bcache_write_bytes_common(bc, byte_off, buf, len, false);
+}
+
+int bcache_write_held_bytes(bcache_t *bc, uint64_t byte_off,
+                            const void *buf, size_t len)
+{
+    return bcache_write_bytes_common(bc, byte_off, buf, len, true);
 }
 
 /*
@@ -932,7 +993,7 @@ void bcache_invalidate_page(bcache_t *bc, uint64_t page_no)
         pcache_hash_remove_locked(bc, e);
         e->valid = 0;
         e->held = 0;
-        e->accessed = 0;
+        __atomic_store_n(&e->accessed, 0, __ATOMIC_RELAXED);
         bcache_set_page_dirty_locked(bc, e, 0);
         /* The entry stays on the LRU and keeps e->ref.  Off the hash and
          * valid == 0, so pcache_find_locked() can never hand it out again,

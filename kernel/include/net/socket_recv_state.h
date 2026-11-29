@@ -10,7 +10,7 @@
  * C owns the primitives: the queue peek/dequeue copies, the channel read, the
  * socket and lwIP locks, the tick clock, the signal test, the park protocol
  * (proc_park_* plus the wait-queue link/commit/unlink), the wake-queue collects
- * and net_tcp_recved.
+ * and transport receive accounting.
  */
 #ifndef _NET_SOCKET_RECV_STATE_H
 #define _NET_SOCKET_RECV_STATE_H
@@ -33,6 +33,7 @@ typedef struct net_recv_view {
     void **ch_ep;
     void **rx_head;
     int *rx_count;
+    int rx_queue_limit;
 } net_recv_view_t;
 
 /* proc_wake_q_t storage the Rust frame owns; must be at least
@@ -63,7 +64,7 @@ int  a20_net_recv_collect_write(void *s, void *wake_q);
 int  a20_net_recv_collect_read(void *s, void *wake_q);
 void a20_net_recv_wakeq_init(void *wake_q);
 void a20_net_recv_wakeq_flush(void *wake_q);
-void a20_net_recv_recved(void *s, size_t len);
+void a20_net_recv_consumed(void *s, size_t stream_bytes, int queue_reopened);
 
 /*
  * The park protocol for one retry of the receive loop.  channel selects the

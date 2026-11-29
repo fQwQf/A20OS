@@ -6,6 +6,7 @@
 #include "core/klog.h"
 #include "core/bootargs.h"
 #include "core/string.h"
+#include "mm/mm.h"
 #include "cpu.h"
 #include "platform.h"
 #include "firmware.h"
@@ -36,7 +37,7 @@ struct cpu_clock_anchor {
     unsigned ready, verified;
 } __attribute__((aligned(64)));
 static struct cpu_clock_anchor cpu_clock[CONFIG_NR_CPUS];
-static uint64_t hpet_clock_highwater;
+static uint64_t reference_clock_highwater;
 static unsigned baytrail_tsc_known;
 /*
  * Per-CPU high-water mark. Each CPU owns a distinct cache line so its
@@ -174,6 +175,104 @@ static uint64_t read_tsc(void) {
     uint32_t lo, hi;
     __asm__ __volatile__("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
     return ((uint64_t)hi << 32) | lo;
+}
+
+#ifndef CONFIG_QEMU_SHARED_SMP
+#define KVM_CPUID_SIGNATURE       0x40000000U
+#define KVM_CPUID_FEATURES        0x40000001U
+#define KVM_FEATURE_CLOCKSOURCE2  (1U << 3)
+#define MSR_KVM_SYSTEM_TIME_NEW   0x4b564d01U
+
+/* One cache line per vCPU. KVM updates only the leading 32-byte ABI record. */
+struct kvm_clock_slot {
+    uint32_t version, pad0;
+    uint64_t tsc_timestamp, system_time;
+    uint32_t multiplier;
+    int8_t shift;
+    uint8_t flags, pad[2];
+    bool registered;
+} __attribute__((aligned(64)));
+_Static_assert(__builtin_offsetof(struct kvm_clock_slot, registered) == 32,
+               "KVM clock record layout");
+_Static_assert(ARCH_TIMER_FREQ == 1000000000ULL,
+               "KVM clock result is already in timer ticks");
+static struct kvm_clock_slot kvm_clock[CONFIG_NR_CPUS];
+static bool use_kvm_clock;
+static uint64_t kvm_clock_offset;
+
+static bool kvm_clock_available(void) {
+    uint32_t eax, ebx, ecx, edx;
+    cpuid(KVM_CPUID_SIGNATURE, 0, &eax, &ebx, &ecx, &edx);
+    if (eax < KVM_CPUID_FEATURES ||
+        ebx != 0x4b4d564bU || ecx != 0x564b4d56U || edx != 0x4dU)
+        return false;
+    cpuid(KVM_CPUID_FEATURES, 0, &eax, &ebx, &ecx, &edx);
+    return !!(eax & KVM_FEATURE_CLOCKSOURCE2);
+}
+
+/* The caller is pinned to the vCPU whose TSC is described by this record.
+ * The acquire loads and x86 load ordering keep the snapshot between version
+ * reads. Read TSC there too, since KVM can change the conversion after a pause. */
+static bool kvm_clock_read(const struct kvm_clock_slot *slot, uint64_t *ns) {
+    uint32_t version, multiplier;
+    uint64_t tsc, stamp, base;
+    int shift;
+    for (;;) {
+        version = __atomic_load_n(&slot->version, __ATOMIC_ACQUIRE);
+        if (version & 1) {
+            cpu_relax();
+            continue;
+        }
+        stamp = __atomic_load_n(&slot->tsc_timestamp, __ATOMIC_RELAXED);
+        base = __atomic_load_n(&slot->system_time, __ATOMIC_RELAXED);
+        multiplier = __atomic_load_n(&slot->multiplier, __ATOMIC_RELAXED);
+        shift = __atomic_load_n(&slot->shift, __ATOMIC_RELAXED);
+        tsc = read_tsc();
+        if (version == __atomic_load_n(&slot->version, __ATOMIC_RELAXED))
+            break;
+    }
+    if (!multiplier || shift <= -64 || shift >= 64)
+        return false;
+    uint64_t delta = tsc >= stamp ? tsc - stamp : 0;
+    delta = shift < 0 ? delta >> -shift : delta << shift;
+    *ns = base + (uint64_t)(((__uint128_t)delta * multiplier) >> 32);
+    return true;
+}
+
+static bool kvm_clock_register(unsigned cpu, uint64_t *ns) {
+    struct kvm_clock_slot *slot = &kvm_clock[cpu];
+    wrmsr(MSR_KVM_SYSTEM_TIME_NEW, va_to_pa(slot) | 1);
+    if (!kvm_clock_read(slot, ns)) {
+        wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0);
+        return false;
+    }
+    slot->registered = true;
+    return true;
+}
+
+static bool kvm_clock_ticks(uint64_t *ticks) {
+    bool irqs = arch_irqs_enabled();
+    if (irqs)
+        arch_local_irq_disable();
+    const struct kvm_clock_slot *slot = &kvm_clock[cpu_current_id()];
+    uint64_t ns;
+    bool ok = slot->registered && kvm_clock_read(slot, &ns);
+    if (irqs)
+        arch_local_irq_enable();
+    if (ok)
+        *ticks = ns + kvm_clock_offset;
+    return ok;
+}
+#endif
+
+void x86_64_timer_quiesce(void) {
+#ifndef CONFIG_QEMU_SHARED_SMP
+    struct kvm_clock_slot *slot = &kvm_clock[cpu_current_id()];
+    if (slot->registered) {
+        wrmsr(MSR_KVM_SYSTEM_TIME_NEW, 0);
+        slot->registered = false;
+    }
+#endif
 }
 
 static uint64_t hpet_read(uint32_t reg) {
@@ -332,9 +431,8 @@ static void refresh_cpu_clock(int initialize) {
     }
 }
 
-/* Invariant rate does not imply a common epoch on different CPUs. Until
- * synchronization or a real pvclock implementation validates that epoch,
- * SMP uses the shared HPET where available, including under KVM. */
+/* Invariant rate does not imply a common epoch on different CPUs. Use HPET
+ * as the hardware reference where available. */
 static uint64_t calibrate_tsc_with_pit(void) {
     uint8_t speaker = inb(0x61);
     outb(0x61, speaker & ~3U);
@@ -455,25 +553,44 @@ static void calibrate_lapic(void) {
 
 void timer_init(void) {
     ensure_tsc_freq();
-    if (arch_current_cpu_id() == 0 && use_hpet && hpet_counter_64) {
+    unsigned cpu = cpu_current_id();
+    bool force_hpet32 = false;
+    if (cpu == 0) {
         /* Exercise real wrap handling on 64-bit emulators too. Preserve the
          * hardware epoch so this diagnostic option never rewinds early time. */
         const char *args = bootargs_get();
         const char *force = args ? strstr(args, "a20.hpet32=1") : NULL;
-        if (force && (force == args || force[-1] == ' ') &&
-            (!force[12] || force[12] == ' ')) {
+        force_hpet32 = force && (force == args || force[-1] == ' ') &&
+                       (!force[12] || force[12] == ' ');
+        if (force_hpet32 && use_hpet && hpet_counter_64) {
             hpet_extended_counter = hpet_read(HPET_COUNTER);
             hpet_counter_64 = 0;
         }
     }
-    if (arch_current_cpu_id() == 0)
+    bool kvm = false;
+#ifndef CONFIG_QEMU_SHARED_SMP
+    uint64_t ns;
+    if (cpu == 0 && !force_hpet32 && kvm_clock_available() &&
+        kvm_clock_register(cpu, &ns)) {
+        /* Keep the epoch of early reads and of the hardware fallback. */
+        kvm_clock_offset = timer_get_ticks() - ns;
+        __atomic_store_n(&use_kvm_clock, true, __ATOMIC_RELEASE);
+        kvm = true;
+    } else if (cpu && __atomic_load_n(&use_kvm_clock, __ATOMIC_ACQUIRE)) {
+        kvm = kvm_clock_register(cpu, &ns);
+        if (!kvm)
+            klog_record_only(KLOG_WARN, "[TIME] cpu=%u KVM clock unavailable; using hardware reference\n", cpu);
+    }
+#endif
+    if (cpu == 0)
         kinfo("[TIME] clocksource=%s frequency=%llu counter_bits=%u TSC-invariant=%d; %s\n",
-              use_hpet ? "HPET" : "TSC",
-              (unsigned long long)(use_hpet ? hpet_freq : tsc_freq),
-              use_hpet && !hpet_counter_64 ? 32U : 64U,
-              has_invariant_tsc(), use_hpet ? "user TSC vDSO disabled" : "TSC counter selected");
+              kvm ? "kvm-clock" : use_hpet ? "HPET" : "TSC",
+              (unsigned long long)(kvm ? 1000000000ULL : use_hpet ? hpet_freq : tsc_freq),
+              !kvm && use_hpet && !hpet_counter_64 ? 32U : 64U,
+              has_invariant_tsc(),
+              kvm || use_hpet ? "user TSC vDSO disabled" : "TSC counter selected");
     calibrate_lapic();
-    if (use_hpet && has_invariant_tsc()) {
+    if (!kvm && use_hpet && has_invariant_tsc()) {
         refresh_cpu_clock(1);
         kinfo("[TIME] cpu=%u TSC anchor initialized=%u; verification pending; user TSC vDSO disabled\n",
               arch_current_cpu_id(), cpu_clock[arch_current_cpu_id()].ready);
@@ -519,13 +636,16 @@ uint64_t timer_get_ticks(void) {
         return __atomic_load_n(&shared_clock_ticks, __ATOMIC_ACQUIRE);
 #endif
     ensure_tsc_freq();
-    uint64_t ticks = use_hpet ? read_reference_clock()
-                             : scale_ticks_reduced(read_tsc());
+    uint64_t ticks;
 #ifdef CONFIG_QEMU_SHARED_SMP
+    ticks = use_hpet ? read_reference_clock() : scale_ticks_reduced(read_tsc());
     volatile uint64_t *last = &shared_clock_ticks;
 #else
-    volatile uint64_t *last = use_hpet ? &hpet_clock_highwater
-                                     : &last_ticks[cpu_current_id()].ticks;
+    bool kvm = __atomic_load_n(&use_kvm_clock, __ATOMIC_ACQUIRE);
+    if (!kvm || !kvm_clock_ticks(&ticks))
+        ticks = use_hpet ? read_reference_clock() : scale_ticks_reduced(read_tsc());
+    volatile uint64_t *last = kvm || use_hpet ? &reference_clock_highwater
+                                            : &last_ticks[cpu_current_id()].ticks;
 #endif
 
     uint64_t previous = __atomic_load_n(last, __ATOMIC_RELAXED);
@@ -537,6 +657,13 @@ uint64_t timer_get_ticks(void) {
 }
 
 void timer_irq_tick(void) {
+#ifndef CONFIG_QEMU_SHARED_SMP
+    /* Keep extending a 32-bit hardware reference across wraps while KVM
+     * provides the primary clock. It still serves an unavailable vCPU page. */
+    if (use_hpet && !hpet_counter_64 &&
+        __atomic_load_n(&use_kvm_clock, __ATOMIC_ACQUIRE))
+        (void)read_hpet_clock();
+#endif
     if (use_hpet)
         refresh_cpu_clock(0);
 }
@@ -565,7 +692,7 @@ uint64_t arch_vdso_counter_freq(void)
     /* When HPET is the time source user space cannot read it; report no
      * usable counter so the vDSO stays off rather than disagreeing with the
      * syscall path. */
-    if (use_hpet)
+    if (use_hpet || __atomic_load_n(&use_kvm_clock, __ATOMIC_ACQUIRE))
         return 0;
     return tsc_freq ? tsc_freq : ARCH_TIMER_FREQ;
 #endif

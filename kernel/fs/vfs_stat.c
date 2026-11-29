@@ -58,49 +58,37 @@ static int vfs_proc_fd_stat(const char *path, kstat_t *st, int *matched)
     return r;
 }
 
-int vfs_statx(const char *path, kstat_t *st, unsigned int mask, int sync_hint) {
-    int proc_fd_match = 0;
-    int proc_fd_result = vfs_proc_fd_stat(path, st, &proc_fd_match);
-    if (proc_fd_match)
-        return proc_fd_result;
-    vnode_t *vn = vfs_resolve(path);
-    if (!vn) return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
-    if (sync_hint == AT_STATX_FORCE_SYNC) {
-        page_cache_writeback_vnode(vn, NULL, NULL);
+static int vfs_stat_path(const char *path, kstat_t *st, int flags)
+{
+    bool nofollow = flags & AT_SYMLINK_NOFOLLOW;
+    if (!nofollow) {
+        int proc_fd_match = 0;
+        int proc_fd_result = vfs_proc_fd_stat(path, st, &proc_fd_match);
+        if (proc_fd_match)
+            return proc_fd_result;
     }
+    vnode_t *vn = nofollow ? vfs_resolve_stat_nofollow(path) : vfs_resolve(path);
+    if (!vn) return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
+    if ((flags & AT_STATX_SYNC_TYPE) == AT_STATX_FORCE_SYNC)
+        page_cache_writeback_vnode(vn, NULL, NULL);
     int r = vfs_vnode_stat(vn, st);
     vnode_put(vn);
-    (void)mask;
     return r;
+}
+
+int vfs_statx(const char *path, kstat_t *st, unsigned int mask, int sync_hint) {
+    (void)mask;
+    return vfs_stat_path(path, st, sync_hint & AT_STATX_SYNC_TYPE);
 }
 
 int vfs_fstatx(int dirfd, const char *path, kstat_t *st, int flags, unsigned int mask) {
     (void)dirfd;
-    int sync_hint = flags & AT_STATX_SYNC_TYPE;
-    if (flags & AT_SYMLINK_NOFOLLOW) {
-        vnode_t *vn = vfs_resolve_no_follow_final(path);
-        if (vn) {
-            if (sync_hint == AT_STATX_FORCE_SYNC)
-                page_cache_writeback_vnode(vn, NULL, NULL);
-            int r = vfs_vnode_stat(vn, st);
-            vnode_put(vn);
-            (void)mask;
-            return r;
-        }
-    }
-    return vfs_statx(path, st, mask, sync_hint);
+    (void)mask;
+    return vfs_stat_path(path, st, flags);
 }
 
 int vfs_stat(const char *path, kstat_t *st) {
-    int proc_fd_match = 0;
-    int proc_fd_result = vfs_proc_fd_stat(path, st, &proc_fd_match);
-    if (proc_fd_match)
-        return proc_fd_result;
-    vnode_t *vn = vfs_resolve(path);
-    if (!vn) return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
-    int r = vfs_vnode_stat(vn, st);
-    vnode_put(vn);
-    return r;
+    return vfs_stat_path(path, st, 0);
 }
 
 int vfs_fstat(int fd, kstat_t *st) {
@@ -146,15 +134,7 @@ int vfs_statfs(vnode_t *vn, kstatfs_t *st) {
 
 int vfs_fstatat(int dirfd, const char *path, kstat_t *st, int flags) {
     (void)dirfd;
-    if (flags & AT_SYMLINK_NOFOLLOW) {
-        vnode_t *vn = vfs_resolve_no_follow_final(path);
-        if (vn) {
-            int r = vfs_vnode_stat(vn, st);
-            vnode_put(vn);
-            return r;
-        }
-    }
-    return vfs_stat(path, st);
+    return vfs_stat_path(path, st, flags & AT_SYMLINK_NOFOLLOW);
 }
 
 int vfs_faccessat(int dirfd, const char *path, int mode) {

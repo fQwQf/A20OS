@@ -41,18 +41,25 @@ static uint64_t walk_vn_ino(const void *vn) { return ((const vnode_t *)vn)->ino;
 static uint32_t walk_vn_link_flags(const void *vn) { return ((const vnode_t *)vn)->link_flags; }
 static void *walk_vn_parent(const void *vn) { return ((const vnode_t *)vn)->parent; }
 static void *walk_vn_mnt(const void *vn) { return ((const vnode_t *)vn)->mnt; }
-static int walk_has_lookup(const void *dir)
+static int walk_lookup_component(void *dir, const char *name, int cached_only,
+                                  void **out)
 {
-    const vnode_t *d = (const vnode_t *)dir;
-    return d->ops && d->ops->lookup ? 1 : 0;
-}
-static int walk_lookup(void *dir, const char *name, void **out)
-{
-    vnode_t *d = (vnode_t *)dir;
-    vnode_t *n = NULL;
-    int r = d->ops->lookup(d, name, &n);
-    *out = n;
-    return r;
+    vnode_t *d = dir;
+    if (d->type != VFS_FT_DIR || !d->ops || !d->ops->lookup)
+        return -ENOTDIR;
+    if (vfs_vnode_permission(d, X_OK) < 0)
+        return -EACCES;
+    vnode_t *vn = vfs_dcache_lookup(d, name);
+    if (!vn) {
+        if (cached_only)
+            return -EAGAIN;
+        int err = d->ops->lookup(d, name, &vn);
+        if (err < 0 || !vn)
+            return err < 0 ? err : -ENOENT;
+        vfs_dcache_insert(d, name, vn);
+    }
+    *out = vn;
+    return 0;
 }
 static int walk_has_readlink(const void *vn)
 {
@@ -63,15 +70,6 @@ static int walk_readlink(void *vn, char *buf, size_t sz)
 {
     vnode_t *v = (vnode_t *)vn;
     return v->ops->readlink(v, buf, sz);
-}
-static int walk_permission(void *vn, int mask) { return vfs_vnode_permission((vnode_t *)vn, mask); }
-static void *walk_dcache_lookup(void *dir, const char *name)
-{
-    return vfs_dcache_lookup((vnode_t *)dir, name);
-}
-static void walk_dcache_insert(void *dir, const char *name, void *vn)
-{
-    vfs_dcache_insert((vnode_t *)dir, name, (vnode_t *)vn);
 }
 static void *walk_find_mount(const char *path) { return vfs_find_mount(path); }
 static void *walk_mount_parent(void *mnt) { return vfs_mount_parent((mount_t *)mnt); }
@@ -104,13 +102,9 @@ static const struct vfs_walk_ops g_walk_ops = {
     .vn_link_flags = walk_vn_link_flags,
     .vn_parent = walk_vn_parent,
     .vn_mnt = walk_vn_mnt,
-    .has_lookup = walk_has_lookup,
-    .lookup = walk_lookup,
+    .lookup_component = walk_lookup_component,
     .has_readlink = walk_has_readlink,
     .readlink = walk_readlink,
-    .permission = walk_permission,
-    .dcache_lookup = walk_dcache_lookup,
-    .dcache_insert = walk_dcache_insert,
     .find_mount = walk_find_mount,
     .mount_parent = walk_mount_parent,
     .strip_mount_prefix = walk_strip_mount_prefix,
@@ -166,40 +160,63 @@ vnode_t *vnode_lookup_path(mount_t *mnt, const char *path) {
     return vn;
 }
 
-vnode_t *vfs_resolve(const char *path) {
-    task_t *cur = proc_current();
-    const char *cwd = (cur && cur->fs.cwd[0]) ? cur->fs.cwd : "/";
-    return vfs_resolve_at(path, cwd);
-}
-
 vnode_t *vfs_resolve_no_follow(const char *path) {
     return vfs_resolve_no_follow_final(path);
 }
 
-vnode_t *vfs_resolve_at(const char *path, const char *cwd) {
-    char resolved[MAX_PATH_LEN];
-
-    if (vfs_path_join(cwd, path, resolved, sizeof(resolved)) < 0)
-        return NULL;
-
-    task_t *cur = proc_current();
+static vnode_t *vfs_walk_at(task_t *cur, const char *path, const char *cwd,
+                            uint64_t resolve)
+{
     const char *root = (cur && cur->fs.root_path[0]) ? cur->fs.root_path : "/";
-    if (strcmp(root, "/") != 0 && !path_is_beneath(root, resolved)) {
-        char rooted[MAX_PATH_LEN];
-        if (strcmp(resolved, "/") == 0)
-            snprintf(rooted, sizeof(rooted), "%s", root);
-        else
-            snprintf(rooted, sizeof(rooted), "%s%s", root, resolved);
-        strncpy(resolved, rooted, sizeof(resolved) - 1);
-        resolved[sizeof(resolved) - 1] = '\0';
+    bool rooted = strcmp(root, "/") != 0;
+    const char *absolute = path;
+    char resolved[MAX_PATH_LEN];
+    int error = 0;
+
+    /* The walk already copies an absolute path into its canonical buffer. */
+    if (!path || path[0] != '/' || (rooted && !path_is_beneath(root, path))) {
+        error = vfs_path_join(cwd, path, resolved, sizeof(resolved));
+        if (error < 0) {
+            vfs_set_lookup_errno(error);
+            return NULL;
+        }
+        absolute = resolved;
+        if (rooted && !path_is_beneath(root, resolved)) {
+            char under_root[MAX_PATH_LEN];
+            if (strcmp(resolved, "/") == 0)
+                snprintf(under_root, sizeof(under_root), "%s", root);
+            else
+                snprintf(under_root, sizeof(under_root), "%s%s", root, resolved);
+            strncpy(resolved, under_root, sizeof(resolved) - 1);
+            resolved[sizeof(resolved) - 1] = '\0';
+        }
     }
-    if (vfs_path_normalize_absolute_with_root(resolved, root) < 0)
+    char canonical[MAX_PATH_LEN];
+    vnode_t *vn = vnode_lookup_path_openat2(absolute, root, root, resolve,
+                                          canonical, sizeof(canonical), &error);
+    vfs_set_lookup_errno(error);
+    return vn;
+}
+
+vnode_t *vfs_resolve_at(const char *path, const char *cwd)
+{
+    return vfs_walk_at(proc_current(), path, cwd, 0);
+}
+
+vnode_t *vfs_resolve(const char *path)
+{
+    task_t *cur = proc_current();
+    const char *cwd = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
+    return vfs_walk_at(cur, path, cwd, 0);
+}
+
+vnode_t *vfs_resolve_stat_nofollow(const char *path)
+{
+    if (!path || !*path) {
+        vfs_set_lookup_errno(-ENOENT);
         return NULL;
-
-    /* Find best matching mount */
-    mount_t *mnt = vfs_find_mount(resolved);
-    if (!mnt) return NULL;
-
-    const char *rel = vfs_strip_mount_prefix(resolved, mnt);
-    return vnode_lookup_path(mnt, rel);
+    }
+    task_t *cur = proc_current();
+    const char *cwd = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
+    return vfs_walk_at(cur, path, cwd, VFS_WALK_NOFOLLOW_FINAL);
 }

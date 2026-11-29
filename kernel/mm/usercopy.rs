@@ -195,6 +195,61 @@ unsafe fn copy_loop(
 
 #[no_mangle]
 /// # Safety
+/// `task` is current and `mm` stays pinned. The caller validates both strided
+/// spans for overflow and the user range. Strides are at least `width`, which
+/// is nonzero. Each source field is readable and disjoint from the output.
+pub unsafe extern "C" fn a20_usercopy_copy_fields_rust(
+    task: *mut c_void,
+    mm: *mut c_void,
+    dst: *mut c_void,
+    dst_stride: usize,
+    src: *const c_void,
+    src_stride: usize,
+    width: usize,
+    count: usize,
+) -> i32 {
+    let context = CopyContext { task, mm };
+    let source = src.cast::<u8>();
+    let mut copied = 0;
+    while copied < count {
+        let address = (dst as usize).wrapping_add(copied * dst_stride);
+        let access = match context.access(address, true) {
+            Ok(access) => access,
+            Err(error) if error.status == NEED_FAULT => {
+                if context.resolve(address, true, &error) < 0 {
+                    return EFAULT as i32;
+                }
+                continue;
+            }
+            Err(_) => return EFAULT as i32,
+        };
+        if access.chunk < width {
+            drop(access);
+            // SAFETY: the checked field straddles two user pages. The common
+            // copy loop translates and releases each part independently.
+            if unsafe { copy_loop(&context, source.add(copied * src_stride).cast_mut(),
+                                  address, width, true) } < 0 {
+                return EFAULT as i32;
+            }
+            copied += 1;
+            continue;
+        }
+        let fields = (1 + (access.chunk - width) / dst_stride).min(count - copied);
+        for i in 0..fields {
+            // SAFETY: every field in this group fits inside the pinned page
+            // span. The caller guarantees the matching source fields.
+            unsafe {
+                ptr::copy_nonoverlapping(source.add((copied + i) * src_stride),
+                                         access.kernel_address.add(i * dst_stride), width);
+            }
+        }
+        copied += fields;
+    }
+    0
+}
+
+#[no_mangle]
+/// # Safety
 /// The C caller holds a reference to `mm`, guarantees `task` is the current
 /// task bound to that address space for this syscall, has validated the user
 /// range, and supplies a kernel buffer of `length` bytes. Buffers do not

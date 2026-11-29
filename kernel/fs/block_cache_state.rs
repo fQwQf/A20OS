@@ -15,7 +15,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_int, c_uint};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 pub const BCACHE_HASH_BUCKETS: usize = 1024;
 pub const PCACHE_MIN_PAGES: usize = 2000;
@@ -151,7 +151,14 @@ pub type BcacheBatchPerfFn = extern "C" fn(*mut core::ffi::c_void, usize);
 
 pub type SyncCacheLockFn = extern "C" fn(*mut core::ffi::c_void) -> u64;
 pub type SyncCacheUnlockFn = extern "C" fn(*mut core::ffi::c_void, u64);
-pub type SyncClearPageBatchFn = extern "C" fn(*mut core::ffi::c_void, *const usize, *const u64, *const u64, usize);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SyncPage {
+    pub slot: usize,
+    pub page_no: u64,
+    pub generation: u64,
+}
+pub type SyncClearPageBatchFn = extern "C" fn(*mut core::ffi::c_void, *const SyncPage, usize);
 pub type SyncClearBlockFn = extern "C" fn(*mut core::ffi::c_void, usize, u64, u64);
 pub type SyncWriteFn = extern "C" fn(*mut core::ffi::c_void, u64, *const u8, usize) -> c_int;
 #[repr(C)]
@@ -297,95 +304,89 @@ pub unsafe extern "C" fn a20_bcache_sync_transaction(
     writeback_lock(context);
     let mut linear: *mut u8 = core::ptr::null_mut();
     let mut i = 0usize;
-    while i < page_count {
-        if linear.is_null() {
-            // Avoid allocating the large scratch buffer when dirty pages are
-            // all held or outside this scoped sync. Recheck the candidate in
-            // the batch loop after unlocking in case concurrent state changed.
+    let mut pages = [SyncPage { slot: 0, page_no: 0, generation: 0 }; BATCH];
+    'scan: while i < page_count {
+        let mut count = 0;
+        while i < page_count && count < BATCH {
             let lock = cache_lock(context);
-            let candidate = unsafe {
+            let next = unsafe {
                 pcache_next_selected_dirty_slot(
-                    dirty_set,
-                    page_pool,
-                    page_count,
-                    mode,
-                    page_nos,
-                    selected_count,
-                    i,
+                    dirty_set, page_pool, page_count, mode, page_nos, selected_count, i,
                 )
             };
-            if let Some(index) = candidate {
-                i = index;
+            if let Some(slot) = next {
+                let entry = unsafe { &*page_pool.add(slot) };
+                pages[count] = SyncPage { slot, page_no: entry.page_no, generation: 0 };
+                count += 1;
+                i = slot + 1;
             } else {
                 i = page_count;
             }
             cache_unlock(context, lock);
-            if i >= page_count {
+        }
+        if count == 0 { break; }
+
+        // Cache slots reflect reuse rather than on-disk order. Sort a bounded
+        // window before copying so adjacent disk pages share an I/O vector.
+        pages[..count].sort_unstable_by_key(|page| page.page_no);
+        if linear.is_null() {
+            linear = alloc(context, BATCH * PAGE);
+            if linear.is_null() {
+                first_error = -12;
                 break;
             }
-            /* The exclusive writeback lock is held for this transaction; the
-             * borrowed scratch remains valid until released below. */
-            linear = alloc(context, BATCH * PAGE);
-            if linear.is_null() { first_error = -12; break; }
         }
-        let mut numbers = [0u64; BATCH];
-        let mut generations = [0u64; BATCH];
-        let mut indices = [0usize; BATCH];
-        let mut vectors = [SyncWrite { lba: 0, buf: core::ptr::null(), count: 0 }; VECTOR_BATCH];
-        let mut count = 0usize;
-        let mut vector_count = 0usize;
-        while i < page_count && count < BATCH {
-            let lock = cache_lock(context);
-            let next = unsafe { pcache_next_dirty_slot(dirty_set, i) };
-            let next = match next {
-                Some(index) => index,
-                None => {
+
+        let mut next = 0;
+        while next < count {
+            let mut vectors = [SyncWrite { lba: 0, buf: core::ptr::null(), count: 0 }; VECTOR_BATCH];
+            let mut nr_vectors = 0;
+            let mut copied = 0;
+            while next < count {
+                let mut page = pages[next];
+                let lock = cache_lock(context);
+                let entry = unsafe { &*page_pool.add(page.slot) };
+                let selected = entry.page_no == page.page_no &&
+                    a20_bcache_sync_select(mode, entry.valid, entry.dirty, entry.held,
+                                           page_nos, selected_count, entry.page_no) != 0;
+                if !selected {
                     cache_unlock(context, lock);
-                    i = page_count;
+                    next += 1;
+                    continue;
+                }
+
+                let lba = page.page_no.wrapping_mul(PAGE as u64 / BLOCK as u64);
+                let adjacent = nr_vectors != 0 &&
+                    vectors[nr_vectors - 1].lba.wrapping_add(vectors[nr_vectors - 1].count as u64) == lba;
+                if nr_vectors == VECTOR_BATCH && !adjacent {
+                    cache_unlock(context, lock);
                     break;
                 }
-            };
-            i = next;
-            let entry = unsafe { &mut *page_pool.add(i) };
-            let selected = a20_bcache_sync_select(mode, entry.valid, entry.dirty,
-                entry.held, page_nos, selected_count, entry.page_no) != 0;
-            if !selected {
+                let buffer = unsafe { linear.add(copied * PAGE) };
+                unsafe { core::ptr::copy_nonoverlapping(entry.data, buffer, PAGE); }
+                page.generation = entry.dirty_gen;
                 cache_unlock(context, lock);
-                i += 1;
-                continue;
+
+                if adjacent {
+                    vectors[nr_vectors - 1].count += PAGE / BLOCK;
+                } else {
+                    vectors[nr_vectors] = SyncWrite { lba, buf: buffer, count: PAGE / BLOCK };
+                    nr_vectors += 1;
+                }
+                // Compact copied entries into the beginning of the window.
+                // All slots below next have already been consumed.
+                pages[copied] = page;
+                copied += 1;
+                next += 1;
             }
-            let page_no = entry.page_no;
-            let generation = entry.dirty_gen;
-            let lba = page_no.wrapping_mul(PAGE as u64 / BLOCK as u64);
-            let adjacent = vector_count != 0 &&
-                vectors[vector_count - 1].lba.wrapping_add(vectors[vector_count - 1].count as u64) == lba;
-            if vector_count == VECTOR_BATCH && !adjacent {
-                cache_unlock(context, lock);
-                break; // keep i at this selected page for the next transaction
+            if copied == 0 { continue; }
+            let ret = write_many(context, vectors.as_ptr(), nr_vectors);
+            if ret < 0 {
+                first_error = ret;
+                note_error(context);
+                break 'scan;
             }
-            let buffer = unsafe { linear.add(count * PAGE) };
-            unsafe { core::ptr::copy_nonoverlapping(entry.data, buffer, PAGE); }
-            cache_unlock(context, lock);
-            if adjacent {
-                vectors[vector_count - 1].count += PAGE / BLOCK;
-            } else {
-                vectors[vector_count] = SyncWrite { lba, buf: buffer, count: PAGE / BLOCK };
-                vector_count += 1;
-            }
-            numbers[count] = page_no;
-            generations[count] = generation;
-            indices[count] = i;
-            count += 1;
-            i += 1;
-        }
-        if count == 0 { continue; }
-        let ret = write_many(context, vectors.as_ptr(), vector_count);
-        if ret >= 0 {
-            clear_pages(context, indices.as_ptr(), numbers.as_ptr(), generations.as_ptr(), count);
-        } else {
-            first_error = ret;
-            note_error(context);
-            break;
+            clear_pages(context, pages.as_ptr(), copied);
         }
     }
     /* Release the scratch borrow before dropping writeback_lock. The later
@@ -1043,12 +1044,16 @@ pub unsafe extern "C" fn a20_pcache_evict_transaction(
                         if a20_bcache_ref_read(core::ptr::addr_of!((*e).ref_)) == 0
                             && (*e).valid != 0
                         {
+                            let accessed = AtomicU8::from_ptr(
+                                core::ptr::addr_of_mut!((*e).accessed),
+                            );
                             let take = a20_bcache_evict_decide(
                                 quarantined != 0, true, (*e).dirty != 0,
-                                (*e).accessed != 0, (*e).held != 0, true,
+                                accessed.load(Ordering::Relaxed) != 0,
+                                (*e).held != 0, true,
                             );
                             if take == EVICT_SECOND_CHANCE {
-                                (*e).accessed = 0;
+                                accessed.store(0, Ordering::Relaxed);
                                 cleared = true;
                                 unlockb(context, (*e).page_no, flags);
                                 e = prev;
@@ -1153,7 +1158,8 @@ pub unsafe extern "C" fn a20_pcache_get_transaction(
         let mut e = a20_pcache_find_locked(hash, page_no);
         if !e.is_null() {
             a20_bcache_ref_get(core::ptr::addr_of_mut!((*e).ref_));
-            (*e).accessed = 1;
+            AtomicU8::from_ptr(core::ptr::addr_of_mut!((*e).accessed))
+                .store(1, Ordering::Relaxed);
             unlockb(context, page_no, flags);
             return e;
         }
@@ -1225,12 +1231,14 @@ pub unsafe extern "C" fn a20_pcache_get_transaction(
                 f(context, page_no);
             }
             let flags = lockg(context);
+            let bucket = lockb(context, old_page);
             (*e).page_no = old_page;
             (*e).valid = 1;
             (*e).ref_ = 0;
             a20_bcache_set_page_dirty(dirty_pages, e, 1);
             a20_pcache_hash_insert_locked(hash, e);
             a20_pcache_lru_insert_front(lru_head, e);
+            unlockb(context, old_page, bucket);
             unlockg(context, flags);
             unwback(context, page_no);
             unfill(context, page_no);
@@ -1295,12 +1303,14 @@ pub unsafe extern "C" fn a20_pcache_get_transaction(
             unfill(context, page_no);
             return dup;
         }
+        let bucket = lockb(context, page_no);
         (*e).page_no = page_no;
         a20_bcache_set_page_dirty(dirty_pages, e, 0);
         (*e).dirty_gen = 0;
         (*e).valid = 1;
         a20_pcache_hash_insert_locked(hash, e);
         a20_pcache_lru_insert_front(lru_head, e);
+        unlockb(context, page_no, bucket);
         unlockg(context, flags);
         unfill(context, page_no);
         e
@@ -1448,8 +1458,8 @@ pub unsafe extern "C" fn a20_pcache_flush_transaction(
 
 /// Own eligibility, device-read/overlay ordering, and fallback selection for
 /// the page-aligned multi-page fast path. Device access and accounting remain
-/// narrow callbacks; dirty cached versions always overlay disk bytes while the
-/// writeback read lock prevents a concurrent flush from invalidating them.
+/// narrow callbacks. Copy cached leading pages before issuing I/O, then overlay
+/// cached versions on the device-read suffix under the cache lock.
 #[no_mangle]
 pub unsafe extern "C" fn a20_bcache_read_batch_transaction(
     context: *mut core::ffi::c_void, byte_offset: u64, buffer: *mut u8, len: usize,
@@ -1474,18 +1484,40 @@ pub unsafe extern "C" fn a20_bcache_read_batch_transaction(
         return fallback(context,byte_offset,buffer,len);
     }
     unsafe {
-        if let Some(f)=perf { f(context,pages); }
         wb_lock(context,0);
-        let result=read(context,lba,buffer,sectors);
+        let copy_cached = |index: usize| {
+            let entry = find(context, first.wrapping_add(index as u64));
+            if entry.is_null() {
+                return false;
+            }
+            core::ptr::copy_nonoverlapping((*entry).data,
+                buffer.add(index * page_size as usize), page_size as usize);
+            a20_pcache_lru_remove(entry);
+            a20_pcache_lru_insert_front(lru_head, entry);
+            true
+        };
+        let flags = lock(context);
+        let mut cached = 0;
+        while cached < pages && copy_cached(cached) {
+            cached += 1;
+        }
+        unlock(context, flags);
+        if cached == pages {
+            wb_unlock(context, 0);
+            return 0;
+        }
+
+        let skip_bytes = cached * page_size as usize;
+        let skip_sectors = skip_bytes / block_size as usize;
+        if let Some(f) = perf {
+            f(context, pages - cached);
+        }
+        let result = read(context, lba + skip_sectors as u64,
+                          buffer.add(skip_bytes), sectors - skip_sectors);
         if result>=0 {
             let flags=lock(context);
-            for i in 0..pages {
-                let entry=find(context,first.wrapping_add(i as u64));
-                if !entry.is_null() {
-                    core::ptr::copy_nonoverlapping((*entry).data,buffer.add(i*page_size as usize),page_size as usize);
-                    a20_pcache_lru_remove(entry);
-                    a20_pcache_lru_insert_front(lru_head,entry);
-                }
+            for i in cached..pages {
+                copy_cached(i);
             }
             unlock(context,flags);
         }
@@ -1519,7 +1551,7 @@ pub unsafe extern "C" fn a20_bcache_read_batch_plan(
         return 0;
     }
     let ps = page_size;
-    if byte_off % ps != 0 || (len as u64) % ps != 0 {
+    if ps % block_size != 0 || byte_off % ps != 0 || (len as u64) % ps != 0 {
         return 0;
     }
     let page_count = len / page_size as usize;

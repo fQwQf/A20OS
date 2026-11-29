@@ -1084,7 +1084,7 @@ int net_sendto_sock(net_socket_t *s, const void *buf, size_t len, int flags,
  * surface cannot perform itself: a lock, a copy out of the queue, a clock read,
  * a signal test, a park, a wake-queue collect or the lwIP receive accounting.
  * The lock discipline is Rust's -- it holds net_sock_lock across the decisions
- * and releases it before the wake-queue flush and before net_tcp_recved.
+ * and releases it before the wake-queue flush and transport accounting.
  */
 #include "net/socket_recv_state.h"
 #include "proc/park.h"
@@ -1106,6 +1106,7 @@ void a20_net_recv_view_init(void *sp, net_recv_view_t *out) {
     out->ch_ep = (void **)&s->ch_ep;
     out->rx_head = (void **)&s->rx_head;
     out->rx_count = &s->rx_count;
+    out->rx_queue_limit = NET_MAX_QUEUE;
 }
 
 int a20_net_recv_flags_check(int flags) { return net_msg_flags_check(flags); }
@@ -1240,8 +1241,21 @@ void a20_net_recv_wakeq_flush(void *wq) {
     (void)proc_wake_q_flush((proc_wake_q_t *)wq);
 }
 
-void a20_net_recv_recved(void *sp, size_t len) {
-    net_tcp_recved((net_socket_t *)sp, len);
+void a20_net_recv_consumed(void *sp, size_t stream_bytes, int queue_reopened) {
+    net_socket_t *s = sp;
+    if (queue_reopened && s->domain == AF_UNIX && s->type == SOCK_STREAM) {
+        /* A direct sender sleeps on this receive socket's queue. Poll
+         * watches the sending socket, so a full-to-writable transition
+         * must also reach that peer's own write wait queue. */
+        uint64_t flags = net_sock_lock(s);
+        net_socket_t *sender = net_socket_ref(s->peer);
+        net_sock_unlock(s, flags);
+        if (sender) {
+            wait_queue_wake_all(&sender->write_waitq, 0, PROC_WAKE_EVENT);
+            net_socket_free(sender);
+        }
+    }
+    net_inet_rx_consumed(s, stream_bytes, queue_reopened != 0);
 }
 
 int a20_net_recv_park(void *sp, uint64_t wait_deadline, int channel,

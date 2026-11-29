@@ -115,38 +115,9 @@ int64_t sys_getcwd(char *buf, size_t size) {
     return (int64_t)len;
 }
 
-static int path_is_shebang_script(const char *path)
-{
-    int fd = vfs_open(path, O_RDONLY, 0);
-    if (fd < 0)
-        return 0;
-    char magic[2];
-    int n = vfs_read(fd, magic, sizeof(magic));
-    vfs_close(fd);
-    return n >= 2 && magic[0] == '#' && magic[1] == '!';
-}
-
-static void kstat_apply_script_exec(const char *path, kstat_t *kst)
-{
-    if (!path || !kst)
-        return;
-    if ((kst->st_mode & S_IFMT) != S_IFREG)
-        return;
-    /* Empty/one-byte files cannot contain a shebang. In particular, dynamic
-     * procfs diagnostics report size zero: stat must not read and arm them. */
-    if (kst->st_size < 2)
-        return;
-    if (kst->st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))
-        return;
-    if (path_is_shebang_script(path))
-        kst->st_mode |= S_IXUSR | S_IXGRP | S_IXOTH;
-}
-
 int64_t sys_fstat(int fd, void *st) {
-    int64_t gfd = fdtable_get_current(fd);
-    if (gfd < 0) return gfd;
     kstat_t kst;
-    int r = vfs_fstat(gfd, &kst);
+    int r = vfs_fstat(fd, &kst);
     if (r < 0) return r;
     if (!st) return -EFAULT;
     arch_copy_kstat_to_user(st, &kst);
@@ -161,16 +132,12 @@ int64_t sys_fstatat(int dirfd, const char *path, void *st, int flags) {
     kstat_t kst;
     int r;
     if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
-        int64_t gfd = fdtable_get_current(dirfd);
-        if (gfd < 0) return gfd;
-        r = vfs_fstat((int)gfd, &kst);
+        r = vfs_fstat(dirfd, &kst);
     } else {
         char full[MAX_PATH_LEN];
         int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
         if (pr < 0) return pr;
         r = vfs_fstatat(AT_FDCWD, full, &kst, flags);
-        if (r == 0)
-            kstat_apply_script_exec(full, &kst);
     }
     if (r < 0) return r;
     arch_copy_kstat_to_user(st, &kst);
@@ -323,8 +290,6 @@ int64_t sys_statx(int dirfd, const char *path, int flags, unsigned mask, void *b
         int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
         if (pr < 0) return pr;
         r = vfs_fstatx(AT_FDCWD, full, &kst, flags, mask);
-        if (r == 0)
-            kstat_apply_script_exec(full, &kst);
     }
     if (r < 0) return r;
 

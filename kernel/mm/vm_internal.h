@@ -16,12 +16,24 @@ int  vma_ref_file(mm_seg_t *vma);
 int  vma_ref_fork(mm_seg_t *vma);
 int  vma_ref_aux(mm_seg_t *vma);
 void mm_seg_index_invalidate(mm_struct_t *mm);
+/* Drop the index's reference before unlinking a mapping. Caller holds mm->lock. */
+void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma);
+/* Caller holds mm->lock. */
+mm_seg_t *mm_first_vma_ending_after(mm_struct_t *mm, vaddr_t addr);
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+/* Detach a run of ordinary frame-backed leaves and return their mapping refs. */
+int pt_unmap_frame_run(mm_struct_t *mm, vaddr_t va, int max_pages, pfn_t *frames);
+int mm_tlb_unmap_frame_run(mm_struct_t *mm, vaddr_t va, size_t pages);
+#endif
 mm_seg_t *vma_split(mm_struct_t *mm, mm_seg_t *vma, vaddr_t split);
 mm_seg_t *vma_try_merge(mm_struct_t *mm, mm_seg_t *vma);
 struct page_cache_page *mm_file_cache_mapping_get(mm_seg_t *vma,
                                                    vaddr_t va, pfn_t pfn);
 
 void free_vma_pages(mm_struct_t *mm, mm_seg_t *vma);
+#ifndef CONFIG_NOMMU
+void mm_file_zap_tail(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte);
+#endif
 
 #ifdef CONFIG_SWAP
 /* Source mm lock required; duplicate a non-present slot reference, not a zero page. */

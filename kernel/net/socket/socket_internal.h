@@ -900,7 +900,7 @@ net_wait_queue_collect_all_locked(wait_queue_t *q,
                                   proc_wake_q_t *wake_q)
 {
     bool complete = false;
-    (void)wait_queue_collect_all(q, 0, reason, wake_q, &complete);
+    (void)wait_queue_collect_all_notified(q, 0, reason, wake_q, &complete);
     return !complete;
 }
 
@@ -1208,7 +1208,8 @@ void     net_event_notify(net_socket_t *s, uint32_t event, uint64_t data0,
                           uint64_t data1);
 int      net_socket_close_file(vfile_t *vf);
 
-void net_tcp_recved(net_socket_t *s, size_t len);
+void net_inet_rx_consumed(net_socket_t *s, size_t stream_bytes,
+                          bool queue_reopened);
 
 /* Internal IPC bridge (AF_UNIX socketpair): plain data flows through the
  * internal channel; SCM_RIGHTS messages fall back to the legacy queue.

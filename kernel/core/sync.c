@@ -5,6 +5,117 @@
 #include "proc/proc.h"
 #include "proc/lifetime.h"
 
+#if CONFIG_A20_METRICS
+/* GCC/clang expose no atomic fetch-max builtin, so a monotonic max needs a CAS
+ * loop.  Contended path only, matching the counter discipline above. */
+static inline void spin_atomic_max(uint64_t *slot, uint64_t value) {
+    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (cur < value) {
+        if (__atomic_compare_exchange_n(slot, &cur, value, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+}
+#endif
+
+void spin_lock_contended(spinlock_t *lock, uintptr_t waiter_ra, bool irqs_off,
+                          bool manage_preempt)
+{
+    uint64_t spins = 0;
+    /* A failed exchange has already identified a contended lock. Sample
+     * the waiter and its telemetry slot once across all retries. */
+    uint64_t stall_start = timer_get_ticks();
+    uint64_t next_report = stall_start + MS_TO_TICKS(5000);
+    struct task_t *cur = proc_current();
+#if CONFIG_A20_METRICS
+    lock_callsite_sample_t *site = NULL;
+    spinlock_t *counters = lock->counter_sink ? lock->counter_sink : lock;
+    lock_callsite_sample_t *samples =
+        __atomic_load_n(&counters->samples, __ATOMIC_ACQUIRE);
+    if (samples) {
+        unsigned slot = (unsigned)(((waiter_ra >> 4) ^ (waiter_ra >> 20)) &
+                                   (LOCK_CALLSITE_SAMPLES - 1));
+        site = &samples[slot];
+        uintptr_t expect = 0;
+        __atomic_compare_exchange_n(&site->ra, &expect, waiter_ra, 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&site->ra, __ATOMIC_RELAXED) != waiter_ra)
+            site = NULL;
+    }
+#endif
+    for (;;) {
+#if CONFIG_A20_METRICS
+        uint64_t spun_before = spins;
+        __atomic_fetch_add(&counters->contended_acquires, 1, __ATOMIC_RELAXED);
+        if (site)
+            __atomic_fetch_add(&site->contended, 1, __ATOMIC_RELAXED);
+#endif
+        while (__atomic_load_n(&lock->locked, __ATOMIC_RELAXED)) {
+            if ((++spins & ((1UL << 20) - 1)) == 0) {
+                uint64_t now = timer_get_ticks();
+                uint64_t elapsed = now - stall_start;
+                if (now >= next_report) {
+                    struct task_t *owner = (struct task_t *)lock->owner;
+                    printf("[LOCK-STALL] cpu=%u lock=%p name=%s waiter=%d owner=%d owner_ra=0x%lx waiter_ra=0x%lx spins=%lu elapsed_ms=%lu\n",
+                           cpu_current_id(), (void *)lock,
+                           lock->name ? lock->name : "?",
+                           cur ? proc_task_pid(cur) : -1,
+                           owner ? proc_task_pid(owner) : -1,
+                           (unsigned long)lock->owner_ra,
+                           (unsigned long)waiter_ra, spins,
+                           (unsigned long)(elapsed * 1000 / TICKS_PER_SEC));
+                    if (owner == cur) {
+                        extern void kallsyms_print(uint64_t addr);
+                        struct backtrace_frame frames[32];
+                        uint64_t fp =
+                            (uint64_t)(uintptr_t)__builtin_frame_address(0);
+                        int n = arch_unwind_frames(fp, frames, 32);
+                        printf("  self-deadlock backtrace irq=%d (%d frames):\n",
+                               arch_irqs_enabled() ? 1 : 0, n);
+                        for (int i = 0; i < n && i < 32; i++) {
+                            printf("    [%d] pc=0x%lx ", i,
+                                   (unsigned long)frames[i].pc);
+                            kallsyms_print(frames[i].pc);
+                            printf("\n");
+                        }
+                    }
+                    next_report = now + MS_TO_TICKS(5000);
+                }
+            }
+            arch_cpu_relax();
+        }
+#if CONFIG_A20_METRICS
+        if (site)
+            __atomic_fetch_add(&site->spins, spins - spun_before,
+                               __ATOMIC_RELAXED);
+#endif
+        /* Driver modules can compile the inline unlock without preemption
+         * accounting. Match the caller's acquire/unlock contract. */
+        if (manage_preempt) {
+            if (irqs_off)
+                preempt_disable_irqs_off();
+            else
+                preempt_disable();
+        }
+        if (!__atomic_exchange_n(&lock->locked, 1, __ATOMIC_ACQUIRE))
+            break;
+        if (manage_preempt)
+            preempt_enable();
+    }
+#if CONFIG_A20_METRICS
+    if (spins) {
+        __atomic_fetch_add(&counters->contended_spins, spins, __ATOMIC_RELAXED);
+        spin_atomic_max(&counters->contended_max_spins, spins);
+        if (site)
+            spin_atomic_max(&site->max_spins, spins);
+    }
+#endif
+#if CONFIG_DEBUG_LOCKS
+    lock->owner = cur;
+    lock->owner_ra = waiter_ra;
+#endif
+}
+
 #define COMPLETION_DONE_ALL ((unsigned)-1)
 
 #ifdef CONFIG_COMPLETION_RUST
@@ -88,11 +199,106 @@ void wait_queue_init(wait_queue_t *q) {
     q->generation = 0;
 }
 
+/* The top generation bit indicates an attached notification. Rare
+ * attachments live in a table so embedded wait queues keep their layout. */
+#define WAIT_QUEUE_WATCHED (UINT64_C(1) << 63)
+#define WAIT_QUEUE_WATCH_BUCKETS 256
+
+typedef struct {
+    spinlock_t lock;
+    wait_queue_watch_t *head;
+} wait_queue_watch_bucket_t;
+
+static wait_queue_watch_bucket_t wait_queue_watch_buckets[WAIT_QUEUE_WATCH_BUCKETS];
+
+static wait_queue_watch_bucket_t *wait_queue_watch_bucket(wait_queue_t *q)
+{
+    uintptr_t address = (uintptr_t)q;
+    return &wait_queue_watch_buckets[((address >> 4) ^ (address >> 12)) &
+                                     (WAIT_QUEUE_WATCH_BUCKETS - 1)];
+}
+
 uint64_t wait_queue_generation(wait_queue_t *q)
 {
     if (!q)
         return 0;
-    return __atomic_load_n(&q->generation, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&q->generation, __ATOMIC_ACQUIRE) & ~WAIT_QUEUE_WATCHED;
+}
+
+static unsigned wait_queue_collect_entries_locked(wait_queue_t *q,
+                                                    uintptr_t key,
+                                                    proc_wake_reason_t reason,
+                                                    proc_wake_q_t *wake_q,
+                                                    bool *complete);
+
+/* Source lock -> watch bucket -> leaf lock. The outer caller flushes the
+ * collected task references after dropping these locks. */
+static bool wait_queue_signal_locked(wait_queue_t *q, proc_wake_q_t *forward)
+{
+    uint64_t previous = __atomic_load_n(&q->generation, __ATOMIC_RELAXED);
+    uint64_t watched = previous & WAIT_QUEUE_WATCHED;
+    uint64_t next = ((previous + 1) & ~WAIT_QUEUE_WATCHED) | watched;
+    __atomic_store_n(&q->generation, next, __ATOMIC_RELEASE);
+    if (!watched)
+        return true;
+
+    bool complete = true;
+    wait_queue_watch_bucket_t *bucket = wait_queue_watch_bucket(q);
+    spin_lock(&bucket->lock);
+    for (wait_queue_watch_t *watch = bucket->head; watch; watch = watch->next) {
+        if (watch->queue != q)
+            continue;
+        __atomic_fetch_or(watch->pending, watch->mask, __ATOMIC_RELEASE);
+        if (forward && watch->leaf) {
+            bool drained;
+            spin_lock(&watch->leaf->lock);
+            wait_queue_collect_entries_locked(watch->leaf, 0, PROC_WAKE_EVENT,
+                                              forward, &drained);
+            spin_unlock(&watch->leaf->lock);
+            complete &= drained;
+        }
+    }
+    spin_unlock(&bucket->lock);
+    return complete;
+}
+
+void wait_queue_watch_attach(wait_queue_t *q, wait_queue_watch_t *watch,
+                             unsigned long *pending, unsigned long mask,
+                             wait_queue_t *leaf)
+{
+    wait_queue_watch_bucket_t *bucket = wait_queue_watch_bucket(q);
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    spin_lock(&bucket->lock);
+    *watch = (wait_queue_watch_t){
+        .next = bucket->head, .queue = q, .pending = pending,
+        .mask = mask, .leaf = leaf,
+    };
+    bucket->head = watch;
+    __atomic_fetch_or(&q->generation, WAIT_QUEUE_WATCHED, __ATOMIC_RELAXED);
+    spin_unlock(&bucket->lock);
+    spin_unlock_irqrestore(&q->lock, flags);
+}
+
+void wait_queue_watch_detach(wait_queue_watch_t *watch)
+{
+    wait_queue_t *q = watch->queue;
+    wait_queue_watch_bucket_t *bucket = wait_queue_watch_bucket(q);
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    spin_lock(&bucket->lock);
+    wait_queue_watch_t **link = &bucket->head;
+    bool another = false;
+    while (*link) {
+        if (*link == watch) {
+            *link = watch->next;
+        } else {
+            another |= (*link)->queue == q;
+            link = &(*link)->next;
+        }
+    }
+    if (!another)
+        __atomic_fetch_and(&q->generation, ~WAIT_QUEUE_WATCHED, __ATOMIC_RELAXED);
+    spin_unlock(&bucket->lock);
+    spin_unlock_irqrestore(&q->lock, flags);
 }
 
 #ifndef CONFIG_WAIT_QUEUE_RUST
@@ -273,9 +479,8 @@ unsigned wait_queue_wake_all(wait_queue_t *q, uintptr_t key,
         proc_wake_q_t wake_q;
         proc_wake_q_init(&wake_q);
         bool complete = false;
-        unsigned collected =
-            wait_queue_collect_all(q, key, reason, &wake_q, &complete);
-        if (!collected)
+        wait_queue_collect_all_notified(q, key, reason, &wake_q, &complete);
+        if (!wake_q.count)
             break;
         woke += proc_wake_q_flush(&wake_q);
         if (complete)
@@ -312,7 +517,7 @@ unsigned wait_queue_collect_one(wait_queue_t *q, uintptr_t key,
         return 0;
 
     uint64_t flags = spin_lock_irqsave(&q->lock);
-    __atomic_add_fetch(&q->generation, 1, __ATOMIC_RELEASE);
+    wait_queue_signal_locked(q, NULL);
     wait_queue_entry_t *entry = q->head;
     while (entry && key && entry->key != key)
         entry = entry->next;
@@ -327,27 +532,20 @@ unsigned wait_queue_collect_one(wait_queue_t *q, uintptr_t key,
     return collected;
 }
 
-unsigned wait_queue_collect_all(wait_queue_t *q, uintptr_t key,
-                                proc_wake_reason_t reason,
-                                proc_wake_q_t *wake_q,
-                                bool *complete)
+static unsigned wait_queue_collect_entries_locked(wait_queue_t *q,
+                                                    uintptr_t key,
+                                                    proc_wake_reason_t reason,
+                                                    proc_wake_q_t *wake_q,
+                                                    bool *complete)
 {
-    if (complete)
-        *complete = false;
-    if (!q || !wake_q)
-        return 0;
-
     unsigned collected = 0;
-    bool drained = true;
-    uint64_t flags = spin_lock_irqsave(&q->lock);
-    __atomic_add_fetch(&q->generation, 1, __ATOMIC_RELEASE);
+    *complete = true;
     wait_queue_entry_t *entry = q->head;
     while (entry) {
         wait_queue_entry_t *next = entry->next;
         if (!key || entry->key == key) {
-            if (!proc_wake_q_add(wake_q, entry->task, entry->wait_seq,
-                                 reason)) {
-                drained = false;
+            if (!proc_wake_q_add(wake_q, entry->task, entry->wait_seq, reason)) {
+                *complete = false;
                 break;
             }
             proc_lifetime_note_wait_to_wake();
@@ -356,10 +554,45 @@ unsigned wait_queue_collect_all(wait_queue_t *q, uintptr_t key,
         }
         entry = next;
     }
+    return collected;
+}
+
+static unsigned wait_queue_collect_all_internal(wait_queue_t *q, uintptr_t key,
+                                                 proc_wake_reason_t reason,
+                                                 proc_wake_q_t *wake_q,
+                                                 bool *complete, bool forward)
+{
+    if (complete)
+        *complete = false;
+    if (!q || !wake_q)
+        return 0;
+
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    bool forwarded = wait_queue_signal_locked(q, forward ? wake_q : NULL);
+    bool drained;
+    unsigned collected = wait_queue_collect_entries_locked(q, key, reason,
+                                                           wake_q, &drained);
     spin_unlock_irqrestore(&q->lock, flags);
     if (complete)
-        *complete = drained;
+        *complete = drained && forwarded;
     return collected;
+}
+
+unsigned wait_queue_collect_all(wait_queue_t *q, uintptr_t key,
+                                proc_wake_reason_t reason,
+                                proc_wake_q_t *wake_q,
+                                bool *complete)
+{
+    return wait_queue_collect_all_internal(q, key, reason, wake_q, complete,
+                                            false);
+}
+
+unsigned wait_queue_collect_all_notified(wait_queue_t *q, uintptr_t key,
+                                         proc_wake_reason_t reason,
+                                         proc_wake_q_t *wake_q, bool *complete)
+{
+    return wait_queue_collect_all_internal(q, key, reason, wake_q, complete,
+                                            true);
 }
 
 unsigned wait_queue_collect_matching_locked(wait_queue_t *q,
