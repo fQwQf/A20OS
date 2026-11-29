@@ -21,7 +21,7 @@
 | 5 | `udriver` 硬编码 QEMU EDU | 完成 | EDU 专用数组/ID 已删除，旧 PCI 路径改为通用 vendor/device/requester 查询 |
 | 6 | 固定 `UDRIVER_CLAIM_MAX/DMA_MAX/IRQ_MAX=8`、`g_active_device` | 完成 | claim、DMA mapping 均为动态链表；`g_active_device` 不存在；启动策略表也改为动态链表 |
 | 7 | `ubd`/`uinputd` 硬编码 MMIO/物理地址 | 完成 | 用户服务通过 device capability 获取 MMIO、DMA/IOVA 和 IRQ，不再写死槽地址 |
-| 8 | `udisk` 固定实例数/裸物理地址 | 部分完成 | 实例号动态增长并支持重连；有 IOMMU 时走 IOVA，无 IOMMU 时保留显式 identity-DMA 兜底 |
+| 8 | `udisk` 固定实例数/裸物理地址 | 完成（设计边界） | 实例动态链表/编号与重连；IOMMU IOVA 优先，无 IOMMU 时按 `udisk_dma_select()` 使用私有连续 bounce buffer 的 identity DMA，可用 `a20.udisk.dma=require-iommu` 禁用 |
 | 9 | `rtw89_broker` 单例 | 完成 | 全部可变状态移入 `device->drv_priv`，每个 PCI function 一个 broker |
 | 10 | PCIe 扁平拓扑、单一全局 BAR 游标 | 完成 | BAR 分配使用可回收、按 segment 命名空间的区间表；桥窗口钩子接收 segment 并通过对应 ECAM 读配置 |
 | 11 | 多 PCI segment 的配置空间/设备查找/requester 预留 | 完成 | x86 MCFG 逐 segment 枚举；config、find、location、requester lease 均带 segment |
@@ -68,7 +68,7 @@
 - `kernel/drivers/core/udriver.c` 的 window claim 与 PCI claim 使用链表（`udriver_window_claim`/`udriver_pci_claim`）；DMA mapping 也按 claim 挂链表，不再有 8 项固定数组。
 - 启动策略窗口表已移到 `kernel/drivers/core/udriver_policy.c`，使用 append-only 链表和按需 snapshot；不再有 `UDRIVER_POLICY_MAX` 固定项数。`udriver_policy_add_window()` 与 `a20.driver.window=` 解析共用同一表，结点分配失败只拒绝该窗口。
 - `user/svc/ubd.c:172-199` 先尝试 `a20_device_map_dma()` 得到 capability IOVA，失败才使用 `a20_device_vmo_phys()` 的显式 identity 地址；用户服务不再写死槽物理地址。
-- `kernel/drivers/block/udisk.c:378-420` 支持按容量重连既有实例，新实例由 `g_udisk_instance_seq` 动态编号；`:263-326` 有 IOMMU 时使用 `device_cap_map_dma()`，无 IOMMU 时才回退到连续 bounce buffer 的物理地址。
+- `kernel/drivers/block/udisk.c` 支持按容量重连既有实例，新实例由 `g_udisk_instance_seq` 动态编号；`udisk_dma_select()` 在 IOMMU 路由存在时使用 `device_cap_map_dma()`，否则按显式策略使用私有连续 bounce buffer 的 identity 地址。首次 identity 路径输出一次告警，`a20.udisk.dma=require-iommu` 可使其 fail-closed。
 - `kernel/drivers/net/rtw89_broker.c:49-72` 明确每个 PCI function 一个 `wifi_priv`，全部可变状态位于 `device->drv_priv`，不再有文件作用域单例。
 
 ### 5. PCIe 拓扑、BAR 与 segment
@@ -134,9 +134,7 @@
 
 ## 保留边界清单
 
-以下不是“已静默完成”，而是当前版本明确不支持或需要后续 ABI/硬件工作：
-
-1. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+当前没有未收敛的保留边界。无 IOMMU 的 identity-DMA 已收敛为 `udisk` 的显式策略：IOMMU IOVA 永远优先；没有 IOMMU 时只对 udisk 私有的连续 bounce buffer 使用 identity DMA，且 `a20.udisk.dma=require-iommu` 可让该路径 fail-closed。它不是新的 `va_to_pa` 派生，也不暴露 VFS 页或任意内核指针。
 
 ## 本轮验证
 
@@ -151,6 +149,8 @@
 | `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
 | `build/tmp/selftests/iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
 | `build/tmp/selftests/drvmod_unload_policy_test` | `DRVMOD_UNLOAD_POLICY_TEST: PASS`：SDK managed 模块可卸载，内部 ABI 模块明确返回 `-EBUSY` |
+| `build/tmp/selftests/udisk_dma_policy_test` | `UDISK_DMA_POLICY_TEST: PASS`：IOMMU 优先，无 IOMMU 时 identity 由策略允许，require-iommu 时失败关闭 |
+| `NET_STACK=lwip python3 tests/tools/smoke.py smoke-native-ubd` | PASS；无 IOMMU 的 RISC-V 运行走 identity 路径，日志出现 `udisk: no IOMMU route; using private identity-DMA bounce buffer` |
 | `selftests/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、base+extension 合并迭代、以及 `a20_driver_descriptor_sane()` 拒绝 `A20_DRIVER_ABI+1` 的 fail-closed 断言 |
 | `readelf -SW user/build/x86_64/xhci.a20drv` | `.a20drv` 112 字节（4 项基础匹配）与 `.a20drvm` 112 字节（QEMU ID）并存 |
 | QEMU xHCI 启动日志 | `[DRVMOD] loaded 'xhci.a20drv'` 且绑定 `pci-1b36:000d`，说明 manager 通过扩展表激活了 QEMU ID |
