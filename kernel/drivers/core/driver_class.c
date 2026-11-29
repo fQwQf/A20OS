@@ -91,6 +91,32 @@ static int class_allocate_index(uint32_t type, uint32_t *index)
     return 0;
 }
 
+static bool class_name_taken_locked(const char *name)
+{
+    for (struct class_registry_entry *entry = g_class_devices; entry;
+         entry = entry->next)
+        if (strcmp(entry->device->name, name) == 0)
+            return true;
+    return false;
+}
+
+/* Called with g_class_lock held.  The first free candidate is the bare base
+ * name, so an existing single-instance consumer keeps /dev/vport0. */
+static int class_pick_indexed_name_locked(const char *base, char *out,
+                                          size_t capacity)
+{
+    for (unsigned suffix = 0; suffix <= 0xffffU; suffix++) {
+        int written = suffix
+                          ? snprintf(out, capacity, "%s-%u", base, suffix)
+                          : snprintf(out, capacity, "%s", base);
+        if (written < 0 || (size_t)written >= capacity)
+            return -ENAMETOOLONG;
+        if (!class_name_taken_locked(out))
+            return 0;
+    }
+    return -ENOSPC;
+}
+
 int class_device_publish(struct device *dev)
 {
     if (device_is_stopping(dev)) return -ESHUTDOWN;
@@ -112,11 +138,22 @@ int class_device_publish(struct device *dev)
         return ret;
     }
     cdev->devt = class_devt(cdev);
-    if (dev->devfs_name[0])
-        snprintf(cdev->name, sizeof(cdev->name), "%s", dev->devfs_name);
-    else
+    bool indexed = dev->devfs_name[0] == (char)DEVICE_DEVFS_NAME_INDEXED;
+    const char *name = indexed ? dev->devfs_name + 1 : dev->devfs_name;
+    if (indexed) {
+        ret = class_pick_indexed_name_locked(name, cdev->name,
+                                             sizeof(cdev->name));
+        if (ret < 0) {
+            spin_unlock_irqrestore(&g_class_lock, flags);
+            driver_publication_discard(dev, cdev);
+            return ret;
+        }
+    } else if (name[0]) {
+        snprintf(cdev->name, sizeof(cdev->name), "%s", name);
+    } else {
         snprintf(cdev->name, sizeof(cdev->name), "%s%u",
                  class_description[cdev->class_type].prefix, cdev->index);
+    }
     /* DevFS and SysFS resolve class names globally. Check the whole registry
      * for conflicts while locating the sorted insertion position. */
     struct class_registry_entry **where = &g_class_devices;

@@ -359,6 +359,11 @@ int drv_device_set_devfs_name(void *dev, const char *name)
     return device_set_devfs_name((device_t *)dev, name);
 }
 
+int drv_device_set_devfs_name_indexed(void *dev, const char *base)
+{
+    return device_set_devfs_name_indexed((device_t *)dev, base);
+}
+
 void drv_driver_probe_all(void)
 {
     driver_probe_all();
@@ -1156,6 +1161,7 @@ const struct drv_export drv_export_table[] = {
      * name string itself has to live in the module's own memory, so the core
      * takes a raw pointer instead of being exported directly. */
     { "drv_device_set_devfs_name", drv_device_set_devfs_name },
+    { "drv_device_set_devfs_name_indexed", drv_device_set_devfs_name_indexed },
     { "drv_driver_probe_all", drv_driver_probe_all },
     /* Stable binary Driver SDK v1 */
     { "drv_sdk_register_v1", drv_sdk_register_v1 },

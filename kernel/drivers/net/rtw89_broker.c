@@ -239,7 +239,7 @@ static int wifi_probe_locked(device_t *device)
         .info = {DRIVER_PROTOCOL_DEVFS_FILE, 1, sizeof(wifi_endpoint), DRIVER_DEVFS_RETAIN_OPEN},
         .ops = &wifi_endpoint,
     };
-    int rc = drv_device_set_devfs_name(device, "rtw89");
+    int rc = drv_device_set_devfs_name_indexed(device, "rtw89");
     if (!rc)
         rc = device_add_protocol(device, &protocol);
     if (rc)

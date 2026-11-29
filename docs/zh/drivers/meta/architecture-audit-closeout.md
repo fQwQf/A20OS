@@ -38,7 +38,7 @@
 | 22 | 全局 `g_driver_core_ops` 覆盖 probe | 完成 | 该锁只保护注册表变更；慢 probe/remove 在 `lifecycle_lock` 下执行，注册表锁在回调前释放 |
 | 23 | busy-wait class drain | 完成 | class 调用排水改为 completion 等待；remove 失败保留绑定并可重试，不再进入无界忙等排水 |
 | 24 | 固定 class 容量 256 | 完成 | class 注册表为动态链表，minor 使用 `0xfffff` 范围并按需复用 |
-| 25 | 静态 DevFS 单例节点 | 部分完成 | class/minor/name 已按设备动态发布，但 4 个驱动仍使用固定 `devfs_name`，同名多实例会 `-EEXIST` |
+| 25 | 静态 DevFS 单例节点 | 完成 | class 名称在发布时原子选择：首个保留旧名，后续使用 `<base>-N`；4 个驱动均已改用 indexed API |
 
 ## 逐项证据
 
@@ -116,7 +116,9 @@
 - `kernel/drivers/core/driver_core.c:1090-1125` 的 remove 路径先停执行、再排水、再调用 `quiesce`/`remove`；失败保留绑定以便重试，注册表锁在慢回调前释放。
 - `kernel/drivers/core/driver_protocol.c:187-193` 的 class 调用排水使用 completion 等待，不是忙等。
 - `kernel/drivers/core/driver_class.c:13-30` 的 class 注册表为链表；`:69-96` 在 `DEVNUM_MAX_MINOR`（`kernel/include/fs/devnum.h:10`，`0xfffff`）范围内分配并复用 minor，不再有 256 项固定数组。
-- DevFS 名称仍允许驱动覆盖：`kernel/drivers/core/driver_class.c:115-120`。固定名称的残留实例为 `virtio_rng.c:528`（`hwrng`）、`virtio_console.c:661`（`vport0`）、`surface_wcn.c:640`（`wcn7850`）、`rtw89_broker.c:242`（`rtw89`）；同名第二个设备会被 `-EEXIST` 拒绝。核心已具备动态命名能力，这些驱动尚未改为带实例后缀。
+- DevFS 名称由驱动在 probe 内选择。新增 `device_set_devfs_name_indexed()`：首个发布实例保留裸名（`/dev/hwrng`、`/dev/vport0` 等），后续实例由 `class_device_publish()` 在 class 锁内选择第一个空闲的 `<base>-N`。选择与发布在同一临界区完成，因此并行 probe 不会竞争同一节点；实例移除后其名称可被下一次发布复用。每次绑定新驱动前都会清空上一绑定的 `devfs_name`，避免未重新命名时继承旧节点。
+- `virtio_rng.c`、`virtio_console.c`、`surface_wcn.c`、`rtw89_broker.c` 均已改用 `drv_device_set_devfs_name_indexed()`。RNG/console 仍保留各自的单实例绑定策略，但命名已不再依赖“全局唯一固定字符串”；rtw89/WCN 本身按设备实例保存状态。
+- 新增 class 主机测试覆盖：发布三个 indexed 设备得到 `testdev`、`testdev-1`、`testdev-2`，删除首个后新设备重新获得 `testdev`；同时验证 `class_device_get_by_name("testdev")` 仍解析到首个实例。
 
 ### 9. DMA 地址迁移与门禁
 
@@ -135,9 +137,8 @@
 4. **启动策略表 32 项上限**：`UDRIVER_POLICY_MAX=32`，属于板级/命令行策略容量，不是运行期 claim 配额。
 5. **descriptor fixed match 上限 4**：`A20_DRIVER_MAX_MATCH=4`（`kernel/include/drivers/driver_descriptor.h:142`）；xHCI 包因此需要在 AMD 与 QEMU ID 之间取舍。
 6. **vinput 诊断模块的两个固定槽位**：`kernel/drvmod/examples/vinput_probe.c:26-27`；不影响用户态 capability 路径。
-7. **固定 DevFS 名称**：上述 4 个驱动仍只支持单实例命名；核心注册表本身已动态化。
-8. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
-9. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
+7. **无 IOMMU 平台的 identity-DMA 兜底**：`udisk`/`ubd` 在 capability 没有 IOMMU 路由时显式使用连续物理地址，这是平台能力边界，不是新的 `va_to_pa` 路径。
+8. **内部驱动 ABI 兼容性**：ABI 13 模块必须与内核同步重编译；loader 的职责是拒绝不匹配模块，而不是兼容旧 vtable。
 
 ## 本轮验证
 
@@ -147,7 +148,13 @@
 | `make ARCH=riscv64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make ARCH=aarch64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make -s test` | 通过 |
+| `python3 tests/tools/tests/test_class_binding.py` | `class binding lifetime: PASS`，含 `testdev` / `testdev-1` / `testdev-2` 多实例发布与名称复用断言 |
+| `python3 tests/tools/tests/test_virtio_rng_lifecycle.py` | 通过 |
+| `python3 tests/tools/tests/test_virtio_console_lifecycle.py` | 通过 |
+| `NET_STACK=lwip make smoke-virtio-rng` | PASS，仍从 `/dev/hwrng` 读到熵 |
+| `NET_STACK=lwip make smoke-virtio-console` | PASS，仍通过 `/dev/vport0` 双向传输 |
+| `make ... aarch64 MACHINE_PROFILE=surface-laptop-7 ... surface-wcn7850.a20drv` | 通过，模块引用 `drv_device_set_devfs_name_indexed` |
 | `make check-driver-dma-paths` | `DRIVER_DMA_PATH_GATE: PASS files=146 framework_exceptions=1` |
 | `make check-acpi-hotplug` | `ACPI hotplug gate: PASS notify=2 hot_add=1 hot_remove=1 crs_changed=1 firmware_rebind=1` |
 
-这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location 和 DMA 源码门禁改动；不把未运行的非零 segment 用户 ABI 或 AMD-Vi/VT-d 多 segment 路由算作已验证。
+这些结果覆盖本轮 xHCI arena、Surface 页表助手、segment lease/location、实例化 DevFS 命名和 DMA 源码门禁改动；不把未运行的非零 segment 用户 ABI 或 AMD-Vi/VT-d 多 segment 路由算作已验证。

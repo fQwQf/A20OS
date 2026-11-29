@@ -524,8 +524,9 @@ static int vrng_init_transport(device_t *dev, const virtio_transport_t *vt_in,
     }
 
     /* The core publishes the class device right after this returns 0; asking
-     * for the node name here is the only place a driver may choose one. */
-    int ret = drv_device_set_devfs_name(dev, "hwrng");
+     * for the node name here is the only place a driver may choose one.  The
+     * first instance keeps /dev/hwrng; later instances get /dev/hwrng-N. */
+    int ret = drv_device_set_devfs_name_indexed(dev, "hwrng");
     if (ret < 0)
         return vrng_fail(p, ret);
 

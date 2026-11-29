@@ -454,6 +454,19 @@ int driver_core_shutdown_all(void);
  */
 int device_set_devfs_name(device_t *dev, const char *name);
 
+/*
+ * Choose an instance-aware devfs node name.  The first publication gets
+ * @base unchanged (preserving /dev/vport0 and /dev/hwrng for existing
+ * consumers); later publications get the first free "<base>-N".  The name is
+ * selected atomically with class publication, so two devices probing in
+ * parallel cannot reserve the same node.  Callable only from probe().
+ */
+int device_set_devfs_name_indexed(device_t *dev, const char *base);
+/* Internal encoding for device_set_devfs_name_indexed(); a literal name can
+ * never start with this control byte because device_set_devfs_name() rejects
+ * control characters. */
+#define DEVICE_DEVFS_NAME_INDEXED 0x01
+
 /* IRQ-safe lookup by rank among currently published devices of this class.
  * Returned device carries a reference for device_put. Persistent disk handles
  * use class_device_get_by_index and its stable class index instead. */

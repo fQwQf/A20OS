@@ -160,6 +160,7 @@ static bool drvmod_managed_import(const char *name)
         "drv_sdk_register_v1",
         "drv_sdk_dev_get_resource", "drv_sdk_dev_get_priv", "drv_sdk_dev_set_priv",
         "drv_sdk_dev_set_devfs_name", "drv_sdk_dev_name",
+        "drv_device_set_devfs_name_indexed",
         "drv_sdk_dev_map_mmio", "drv_sdk_dev_request_irq",
         /* Generic subsystem handles own their provider/domain lifetime. */
         "clk_get", "clk_enable", "clk_disable", "clk_read", "clk_put",
