@@ -2048,25 +2048,22 @@ static int xhci_dma_ok_addr(device_t *dev, uint64_t address, size_t size)
     return -EOPNOTSUPP;
 }
 
-static int xhci_dma_ok(device_t *dev, const void *va, size_t size)
-{
-    return xhci_dma_ok_addr(dev, va_to_pa(va), size);
-}
-
 static int xhci_alloc_controller(device_t *dev, struct xhci_platform_dma *dma,
                                  xhci_controller_t **out)
 {
     if (dma) {
         struct xhci_platform_memory *arena = dma->base;
-        if (!arena || ((uintptr_t)arena & (PAGE_SIZE - 1U)))
+        if (!arena || ((uintptr_t)arena & (PAGE_SIZE - 1U)) ||
+            !dma->base_pa)
             return -EINVAL;
-        int ret = xhci_dma_ok(dev, arena, XHCI_PLATFORM_DMA_BYTES);
+        int ret = xhci_dma_ok_addr(dev, dma->base_pa,
+                                   XHCI_PLATFORM_DMA_BYTES);
         if (ret)
             return ret;
         memset(arena, 0, sizeof(*arena));
         arena->controller.arena = arena;
         arena->controller.platform_dma = dma;
-        arena->controller.dma_base = va_to_pa(arena);
+        arena->controller.dma_base = dma->base_pa;
         *out = &arena->controller;
         return 0;
     }

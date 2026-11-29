@@ -3844,6 +3844,11 @@ include tools/mk/optional-tests.mk
 
 # ACPI runtime hotplug / _CRS refresh.  Runs its own dev-build with the lwip
 # network backend so the gate is usable without the BSD core toolchain.
-.PHONY: check-acpi-hotplug
+.PHONY: check-acpi-hotplug check-driver-dma-paths
 check-acpi-hotplug:
 	$(PYTHON) tools/probes/acpi_hotplug_gate.py
+
+# Source-level guard: no driver data path may reintroduce a direct-map
+# va_to_pa() derivation.  The generic DMA framework is the only exception.
+check-driver-dma-paths:
+	$(PYTHON) tools/probes/check_driver_dma_paths.py

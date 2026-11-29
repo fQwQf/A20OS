@@ -45,12 +45,18 @@ uint32_t pci_class_code(const device_t *dev);
 /* PCI vendor/device as vendor << 16 | device. */
 uint32_t pci_device_id(const device_t *dev);
 /* Published function address, without exposing the private enumeration record.
- * Returns -ENODEV for devices on another bus. */
+ * Returns -ENODEV for devices on another bus.  The segment-aware variant keeps
+ * segment identity available to capability/IOMMU consumers; the legacy
+ * variant remains segment-zero for callers whose ABI carries no segment. */
 int pci_device_location(const device_t *dev, unsigned *bus,
                         unsigned *slot, unsigned *function);
+int pci_device_location_segment(const device_t *dev, uint16_t *segment,
+                                unsigned *bus, unsigned *slot,
+                                unsigned *function);
 /* Process-context lookup of a published function. Returns a device reference
- * (device_put by caller), or clears out on failure. Current hosts support only
- * segment zero (-EOPNOTSUPP otherwise); missing functions return -ENODEV.
+ * (device_put by caller), or clears out on failure. The lookup is keyed by the
+ * full segment/requester pair; a segment the platform cannot access has no
+ * published records, so it returns -ENODEV rather than aliasing segment zero.
  * The reference pins metadata, not physical presence or a driver binding.
  * Serialize lookup AND subsequent binding/config use with a discovery
  * transaction when they must describe the same lifecycle observation. */
@@ -65,10 +71,17 @@ typedef struct pci_requester_reservation pci_requester_reservation_t;
  * deduplicates 1..MAX IDs, then reserves the whole set atomically. Overlap is
  * -EBUSY even for the same owner. Nonzero segment -> -EOPNOTSUPP; too many
  * input IDs -> -E2BIG. Failure clears out. Pins owner, not its binding; the
- * reservation survives unregister, BDF replacement and controller rebind. */
+ * reservation survives unregister, BDF replacement and controller rebind.
+ * The legacy user-device ABI is segment-zero only; kernel IOMMU/IVRS owners
+ * that have already validated a firmware segment use the explicit variant. */
 int pci_requester_reserve(device_t *owner, uint16_t segment,
                             const uint16_t *requesters, size_t count,
                             pci_requester_reservation_t **out);
+/* Same lease semantics with an explicit validated segment namespace.  Callers
+ * must obtain the segment from firmware/controller policy, not guess it. */
+int pci_requester_reserve_segment(device_t *owner, uint16_t segment,
+                                  const uint16_t *requesters, size_t count,
+                                  pci_requester_reservation_t **out);
 /* Task context, exclusive release. DMA/context invalidation must already be
  * confirmed by the provider; preserve this handle on uncertain hardware stop.
  * No automatic release on device teardown and no hardware access here. */
