@@ -136,6 +136,28 @@ uintptr_t firmware_acpi_mcfg_base(void) {
     acpi_mcfg_entry_t e;
     return x86_mcfg(&e) ? 0 : (uintptr_t)(PAGE_OFFSET + e.base);
 }
+
+int firmware_acpi_mcfg_count(size_t *out) {
+    if (!out)
+        return -1;
+    acpi_table_t table;
+    if (x86_find_table("MCFG", &table))
+        return -1;
+    int rc = acpi_mcfg_count(&table, out) ? -1 : 0;
+    x86_release(&table);
+    return rc;
+}
+
+int firmware_acpi_mcfg_get(size_t index, acpi_mcfg_entry_t *out) {
+    if (!out)
+        return -1;
+    acpi_table_t table;
+    if (x86_find_table("MCFG", &table))
+        return -1;
+    int rc = acpi_mcfg_get(&table, index, out) ? -1 : 0;
+    x86_release(&table);
+    return rc;
+}
 int firmware_acpi_mcfg_bus_range(uint8_t *start, uint8_t *end) {
     acpi_mcfg_entry_t e;
     if (!start || !end || x86_mcfg(&e))

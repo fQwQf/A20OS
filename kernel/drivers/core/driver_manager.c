@@ -56,20 +56,18 @@
 #define DRIVER_MGR_SHT_PROGBITS 1
 #define DRIVER_MGR_SHT_STRTAB   3
 
-int driver_descriptor_read(int fd, a20_driver_descriptor_t *out)
+static int driver_elf_read_section(int fd, const char *target, void *out,
+                                   size_t out_size)
 {
-    if (!out || fd < 0)
+    if (!target || !out || !out_size || fd < 0)
         return -EINVAL;
     long file_size = vfs_lseek(fd, 0, SEEK_END);
     if (file_size < 0)
         return -EIO;
-    if (vfs_lseek(fd, 0, SEEK_SET) < 0)
-        return -EIO;
     uint64_t length = (uint64_t)file_size;
 
     Elf64_Ehdr eh;
-    int r = vfs_read(fd, (char *)&eh, sizeof(eh));
-    if (r < (int)sizeof(eh))
+    if (vfs_pread(fd, (char *)&eh, sizeof(eh), 0) != (int)sizeof(eh))
         return -ENOEXEC;
     if (memcmp(eh.e_ident, "\177ELF", 4) != 0)
         return -ENOEXEC;
@@ -93,31 +91,52 @@ int driver_descriptor_read(int fd, a20_driver_descriptor_t *out)
         return -ENOEXEC;
 
     /* LLVM can share the symbol and section-name string tables. Read only
-     * enough bytes to compare the descriptor name, including its terminator. */
-    const char descriptor_name[] = ".a20drv";
+     * enough bytes to compare the requested name, including its terminator. */
+    size_t name_size = strlen(target) + 1;
+    if (name_size > 64)
+        return -EINVAL;
     for (int i = 0; i < eh.e_shnum; i++) {
         Elf64_Shdr *sh = &shdrs[i];
         if (sh->sh_name >= shstr->sh_size ||
-            sizeof(descriptor_name) > shstr->sh_size - sh->sh_name)
+            name_size > shstr->sh_size - sh->sh_name)
             continue;
-        char name[sizeof(descriptor_name)];
-        if (vfs_pread(fd, name, sizeof(name), shstr->sh_offset + sh->sh_name) !=
-            (int)sizeof(name))
+        char name[64];
+        if (vfs_pread(fd, name, name_size, shstr->sh_offset + sh->sh_name) !=
+            (int)name_size)
             return -ENOEXEC;
-        if (memcmp(name, descriptor_name, sizeof(name)) != 0)
+        if (memcmp(name, target, name_size) != 0)
             continue;
         if (sh->sh_type != DRIVER_MGR_SHT_PROGBITS ||
-            sh->sh_size != sizeof(*out) || sh->sh_offset > length ||
+            sh->sh_size != out_size || sh->sh_offset > length ||
             sh->sh_size > length - sh->sh_offset)
             return -ENOEXEC;
-        if (vfs_pread(fd, (char *)out, sizeof(*out), sh->sh_offset) !=
-            (int)sizeof(*out))
-            return -ENOEXEC;
-        if (!a20_driver_descriptor_sane(out))
+        if (vfs_pread(fd, (char *)out, out_size, sh->sh_offset) !=
+            (int)out_size)
             return -ENOEXEC;
         return 0;
     }
-    return -ENOEXEC;
+    return -ENOENT;
+}
+
+int driver_descriptor_read(int fd, a20_driver_descriptor_t *out)
+{
+    int r = driver_elf_read_section(fd, ".a20drv", out, sizeof(*out));
+    if (r)
+        return r == -ENOENT ? -ENOEXEC : r;
+    return a20_driver_descriptor_sane(out) ? 0 : -ENOEXEC;
+}
+
+/* 0 = table read, 1 = optional table absent, negative = malformed. */
+int driver_id_table_read(int fd, a20_driver_id_table_t *out)
+{
+    if (!out)
+        return -EINVAL;
+    int r = driver_elf_read_section(fd, ".a20drvid", out, sizeof(*out));
+    if (r == -ENOENT)
+        return 1;
+    if (r)
+        return r;
+    return a20_driver_id_table_sane(out) ? 0 : -ENOEXEC;
 }
 
 /* ------------------------------------------------------------------ */
@@ -133,18 +152,84 @@ int driver_manager_spawn_user(const char *path)
     return proc_spawn_native_service(path);
 }
 
-static device_t *manager_match_device(const a20_driver_descriptor_t *desc)
+/* A user-service driver may only own a device that has no kernel driver, or
+ * one the firmware/board explicitly marked user-owned.  Returning a bound
+ * kernel device here would let the manager install a capability over a live
+ * kernel driver and defeat the one-owner rule. */
+static device_t *manager_usable_device(device_t *dev)
 {
+    if (!dev)
+        return NULL;
+    if (dev->drv && !dev->user_owned) {
+        device_put(dev);
+        return NULL;
+    }
+    return dev;
+}
+
+static int driver_id_matches_device(const a20_driver_id_t *id, device_t *dev)
+{
+    if (!id || !dev || !fw_node_valid(&dev->firmware_node))
+        return 0;
+    const char *source = fw_node_source(&dev->firmware_node);
+    if (id->bus == A20_DRIVER_BUS_ACPI) {
+        if (!source || strcmp(source, "acpi"))
+            return 0;
+    } else if (id->bus == A20_DRIVER_BUS_DT) {
+        if (source && !strcmp(source, "acpi"))
+            return 0;
+    } else {
+        return 0;
+    }
+    return fw_node_match_id(&dev->firmware_node, id->id) > 0;
+}
+
+/* Return a referenced device matching one of the modalias entries.  The
+ * source check keeps an ACPI HID table from claiming a DT node (and vice
+ * versa) when both trees happen to publish the same string. */
+static device_t *manager_match_id_table(const a20_driver_id_table_t *ids)
+{
+    if (!ids)
+        return NULL;
+    for (uint32_t i = 0; i < ids->count && i < A20_DRIVER_MAX_IDS; i++) {
+        device_t *dev = device_find_get_by_firmware_id(ids->ids[i].id);
+        if (!dev)
+            continue;
+        if (driver_id_matches_device(&ids->ids[i], dev))
+            return dev;
+        device_put(dev);
+    }
+    return NULL;
+}
+
+static int manager_ids_match_entry(const a20_driver_id_table_t *ids,
+                                   device_t *dev)
+{
+    if (!ids || !dev)
+        return 0;
+    for (uint32_t i = 0; i < ids->count && i < A20_DRIVER_MAX_IDS; i++)
+        if (driver_id_matches_device(&ids->ids[i], dev))
+            return 1;
+    return 0;
+}
+
+static device_t *manager_match_device(const a20_driver_descriptor_t *desc,
+                                      const a20_driver_id_table_t *ids)
+{
+    device_t *named = manager_usable_device(manager_match_id_table(ids));
+    if (named)
+        return named;
     for (uint32_t i = 0; i < desc->match_count && i < A20_DRIVER_MAX_MATCH; i++) {
         const a20_driver_match_t *match = &desc->match[i];
         if (match->bus == A20_DRIVER_BUS_MMIO && match->vendor) {
-            device_t *dev = device_find_get_by_mmio(match->vendor);
+            device_t *dev = manager_usable_device(
+                device_find_get_by_mmio(match->vendor));
             if (dev)
                 return dev;
         }
         if (match->bus == A20_DRIVER_BUS_FIXED && match->vendor) {
-            device_t *dev = device_find_get_by_mmio_bus(
-                match->vendor, &platform_bus);
+            device_t *dev = manager_usable_device(
+                device_find_get_by_mmio_bus(match->vendor, &platform_bus));
             if (dev)
                 return dev;
         }
@@ -153,7 +238,16 @@ static device_t *manager_match_device(const a20_driver_descriptor_t *desc)
             device_t *dev = NULL;
             if (pci_user_device_find((uint16_t)match->vendor,
                                      (uint16_t)match->device, &info) == 0 &&
-                pci_device_find_get(0, info.devid, &dev) == 0)
+                pci_device_find_get(0, info.devid, &dev) == 0) {
+                dev = manager_usable_device(dev);
+                if (dev)
+                    return dev;
+            }
+        }
+        if (match->bus == A20_DRIVER_BUS_VIRTIO) {
+            device_t *dev = manager_usable_device(
+                udriver_virtio_device(match->vendor, match->device));
+            if (dev)
                 return dev;
         }
     }
@@ -175,8 +269,14 @@ static uint32_t manager_cap_rights(const a20_driver_descriptor_t *desc,
     return rights ? rights : A20_DEVICE_CAP_ALL;
 }
 
-static int manager_match_present(const a20_driver_descriptor_t *desc)
+static int manager_match_present(const a20_driver_descriptor_t *desc,
+                                 const a20_driver_id_table_t *ids)
 {
+    device_t *named = manager_match_id_table(ids);
+    if (named) {
+        device_put(named);
+        return 1;
+    }
     for (uint32_t i = 0; i < desc->match_count && i < A20_DRIVER_MAX_MATCH; i++) {
         const a20_driver_match_t *match = &desc->match[i];
         if (udriver_match_present(match->bus, match->vendor, match->device))
@@ -197,7 +297,19 @@ static int manager_match_present(const a20_driver_descriptor_t *desc)
             if (pci_user_device_find((uint16_t)match->vendor,
                                      (uint16_t)match->device, &info) == 0)
                 return 1;
+            /* BAR0-absent functions (some virtio display devices) are still
+             * present and load a kernel module; the user-capability lookup
+             * above requires a mappable BAR0 and must not gate that path. */
+            device_t *dev = pci_device_find_get_by_id(
+                0, (uint16_t)match->vendor, (uint16_t)match->device, 0);
+            if (dev) {
+                device_put(dev);
+                return 1;
+            }
         }
+        if (match->bus == A20_DRIVER_BUS_VIRTIO &&
+            udriver_virtio_present(match->vendor, match->device))
+            return 1;
     }
     return 0;
 }
@@ -222,6 +334,16 @@ static int manager_activate_path(const char *path, const char *name,
         vfs_close(fd);
         return r;
     }
+    a20_driver_id_table_t ids;
+    int id_status = driver_id_table_read(fd, &ids);
+    if (id_status < 0) {
+        kinfo("[DRIVERMGR] %s: invalid .a20drvid table (%d)\n", path,
+              id_status);
+        vfs_close(fd);
+        return id_status;
+    }
+    const a20_driver_id_table_t *id_table =
+        id_status == 0 ? &ids : NULL;
     switch (desc.placement) {
     case A20_DRIVER_PLACEMENT_KERNEL_MODULE: {
         int mid = drvmod_load(fd, name);
@@ -244,8 +366,13 @@ static int manager_activate_path(const char *path, const char *name,
             vfs_close(fd);
             return 1;
         }
-        device_t *dev = manager_match_device(&desc);
-        int present = dev != NULL || manager_match_present(&desc);
+        device_t *dev = manager_match_device(&desc, id_table);
+        /* A matched user-service package needs a published device: its
+         * resources and authority come from the StartInfo capability.  An
+         * unfiltered package may still register a service without hardware. */
+        int present = dev != NULL ||
+                      ((desc.match_count == 0 && !id_table) &&
+                       manager_match_present(&desc, id_table));
         uint32_t bus = desc.match_count ? desc.match[0].bus
                                         : A20_DRIVER_BUS_FIXED;
         uint32_t rights = manager_cap_rights(&desc, bus);
@@ -321,6 +448,8 @@ struct driver_index_entry {
     char path[160];
     char name[64];
     a20_driver_descriptor_t desc;
+    a20_driver_id_table_t ids;
+    int has_ids;
     int activated;
 };
 
@@ -328,7 +457,8 @@ static struct driver_index_entry *g_driver_index;
 static mutex_t g_driver_index_lock = MUTEX_INIT;
 
 static void manager_index_add(const char *path, const char *name,
-                              const a20_driver_descriptor_t *desc)
+                              const a20_driver_descriptor_t *desc,
+                              const a20_driver_id_table_t *ids)
 {
     struct driver_index_entry *entry = kcalloc(1, sizeof(*entry));
     if (!entry)
@@ -336,6 +466,10 @@ static void manager_index_add(const char *path, const char *name,
     snprintf(entry->path, sizeof(entry->path), "%s", path);
     snprintf(entry->name, sizeof(entry->name), "%s", name);
     entry->desc = *desc;
+    if (ids) {
+        entry->ids = *ids;
+        entry->has_ids = 1;
+    }
     mutex_lock(&g_driver_index_lock);
     entry->next = g_driver_index;
     g_driver_index = entry;
@@ -369,8 +503,14 @@ static int manager_index_store(const char *store, int optional)
                 int fd = vfs_open(path, O_RDONLY, 0);
                 if (fd >= 0) {
                     a20_driver_descriptor_t desc;
-                    if (driver_descriptor_read(fd, &desc) == 0)
-                        manager_index_add(path, nm, &desc);
+                    a20_driver_id_table_t ids;
+                    int id_status = driver_id_table_read(fd, &ids);
+                    if (id_status < 0)
+                        kinfo("[DRIVERMGR] %s: invalid .a20drvid (%d)\n",
+                              path, id_status);
+                    else if (driver_descriptor_read(fd, &desc) == 0)
+                        manager_index_add(path, nm, &desc,
+                                          id_status == 0 ? &ids : NULL);
                     vfs_close(fd);
                 }
             }
@@ -386,13 +526,20 @@ static int manager_entry_matches_device(const struct driver_index_entry *entry,
                                         uint32_t device)
 {
     if (!entry->desc.match_count)
-        return 1; /* unfiltered package: activate with the first probe pass */
+        return !entry->has_ids; /* ACPI/DT-only package needs a firmware match */
     for (uint32_t i = 0; i < entry->desc.match_count &&
                        i < A20_DRIVER_MAX_MATCH; i++) {
-        if (entry->desc.match[i].bus != (uint32_t)bus)
+        const a20_driver_match_t *match = &entry->desc.match[i];
+        if (match->bus != (uint32_t)bus)
             continue;
-        if (entry->desc.match[i].vendor == vendor &&
-            entry->desc.match[i].device == device)
+        if (bus == A20_DRIVER_BUS_VIRTIO) {
+            /* The notification carries the virtio device ID; the instance
+             * index in the descriptor is resolved by manager_match_present(). */
+            if (match->vendor == vendor)
+                return 1;
+            continue;
+        }
+        if (match->vendor == vendor && match->device == device)
             return 1;
     }
     return 0;
@@ -406,8 +553,10 @@ static void manager_activate_boot_pass(void)
         if (entry->activated)
             continue;
         if (entry->desc.placement == A20_DRIVER_PLACEMENT_KERNEL_MODULE) {
-            if (entry->desc.match_count &&
-                !manager_match_present(&entry->desc))
+            const a20_driver_id_table_t *ids =
+                entry->has_ids ? &entry->ids : NULL;
+            if ((entry->desc.match_count || ids) &&
+                !manager_match_present(&entry->desc, ids))
                 continue;
             entry->activated = 1;
             mutex_unlock(&g_driver_index_lock);
@@ -451,12 +600,38 @@ static void manager_activate_matching(int bus, uint32_t vendor,
     mutex_unlock(&g_driver_index_lock);
 }
 
+/* ACPI/DT modalias activation.  The module/user-service package may have no
+ * numeric match entry at all; its identity is the firmware node itself. */
+static void manager_activate_firmware_device(device_t *dev)
+{
+    if (!dev || !fw_node_valid(&dev->firmware_node))
+        return;
+    mutex_lock(&g_driver_index_lock);
+    for (struct driver_index_entry *entry = g_driver_index; entry;
+         entry = entry->next) {
+        if (entry->activated || !entry->has_ids)
+            continue;
+        if (!manager_ids_match_entry(&entry->ids, dev))
+            continue;
+        int user = entry->desc.placement ==
+                   A20_DRIVER_PLACEMENT_USER_SERVICE;
+        entry->activated = 1;
+        mutex_unlock(&g_driver_index_lock);
+        int ret = manager_activate_path(entry->path, entry->name, user);
+        if (ret != 0)
+            entry->activated = 0;
+        mutex_lock(&g_driver_index_lock);
+    }
+    mutex_unlock(&g_driver_index_lock);
+}
+
 /* Defined by driver_core.  Runs after a device has been published without a
  * matching driver, in task context and outside the driver lifecycle lock. */
 void driver_manager_device_added(device_t *dev)
 {
     if (!dev)
         return;
+    manager_activate_firmware_device(dev);
     if (dev->bus == &pci_bus) {
         uint32_t id = pci_device_id(dev);
         manager_activate_matching(A20_DRIVER_BUS_PCI, id >> 16, id & 0xffffU);
@@ -465,6 +640,10 @@ void driver_manager_device_added(device_t *dev)
     if (dev->res_count > 0) {
         for (int i = 0; i < dev->res_count; i++)
             if (dev->res[i].type == RES_MMIO) {
+                uint32_t virtio_id = 0;
+                if (udriver_virtio_type_at(dev->res[i].start, &virtio_id) == 0)
+                    manager_activate_matching(A20_DRIVER_BUS_VIRTIO,
+                                              virtio_id, 0);
                 manager_activate_matching(A20_DRIVER_BUS_MMIO,
                                           (uint32_t)dev->res[i].start, 0);
                 break;

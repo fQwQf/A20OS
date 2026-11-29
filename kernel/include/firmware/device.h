@@ -5,6 +5,10 @@ struct device;
 /* Materialize enabled, identifiable firmware devices independently of driver
  * availability. Re-enumeration is idempotent by firmware-node identity. */
 int firmware_device_enumerate(const fw_node_t *root);
+/* Re-read a notified firmware subtree: remove devices that became unavailable,
+ * add devices that became available, and unbind/rebind devices whose _CRS
+ * resources changed.  Task context; returns the number of published changes. */
+int firmware_device_refresh(const fw_node_t *root);
 int firmware_device_prepare(struct device *device);
 /* Translate an auxiliary device's IRQ before it has a driver binding. Uses
  * already published resources or its firmware reference and registered domain;

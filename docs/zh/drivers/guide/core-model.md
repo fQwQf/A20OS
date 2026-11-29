@@ -99,7 +99,7 @@ provider 按 consumer 的 `device_add_dependency()` 记录 probe 顺序，无法
 
 ## 并发 probe
 
-`g_driver_core_ops` 不再跨越 `drv->probe()` 持有。每个设备在 probe 期间置 `probe_active` 并登记一条 thread-owned probe record；独立设备可并行 probe，而 unbind/remove 看到活动 probe 会返回 `-EBUSY`，不会阻塞在一个可能需要 registry API 的回调上。probe 失败清理、class publish 和 binding 状态更新仍在重新取得的 registry mutex 下完成。遍历注册表的启动/重试路径先取 pinned snapshot，避免 probe 释放 mutex 期间数组扩容造成悬空指针。
+`g_driver_core_ops` 不再跨越 `drv->probe()`、`quiesce()`、class drain 或 `remove()` 持有。每个设备在 probe 期间置 `probe_active` 并登记一条 thread-owned probe record；独立设备可并行 probe，而 unbind/remove 看到活动 probe 会返回 `-EBUSY`，不会阻塞在一个可能需要 registry API 的回调上。移除路径先置 `REMOVING` 并登记 removal record，再释放 registry mutex 执行 quiesce/class drain/remove；同一设备的重复解绑、注册和依赖挂接会失败关闭，不同设备仍可继续注册/probe。失败 remove 保留绑定，重试只重跑 remove，不重复 quiesce/class drain。probe 失败清理、class publish 和 binding 状态更新仍在重新取得的 registry mutex 下完成。遍历注册表的启动/重试路径先取 pinned snapshot，避免 probe 释放 mutex 期间数组扩容造成悬空指针。
 
 排空路径也不再用无界自旋：`synchronize_irq()` 与 completion/class call drain 都使用 `proc_park_prepare/commit` + wait queue 睡眠，只有调度器尚未启动、无法挂起任务的早期启动才退回 `arch_cpu_relax()`。模块卸载不是永久 pin：带 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在加载时逐项验证 managed import，`drvmod_unload()` 先 withdraw 所有 `driver_t` 注册、等待设备 unbind/调用排空，再 `arch_kwx_module_unprotect()` 后把页帧归还分配器。generic `clk_*`、`reset_*`、`gpio_*`、`pinctrl_*`、`iommu_stream_*` 已加入 managed import 白名单，使用这些句柄的模块可安全卸载。
 

@@ -7,7 +7,11 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
                       0, 4, A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x8086, 0x1e31),
                       A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x1022, 0x15b9),
                       A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x1022, 0x15ba),
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x1022, 0x15c1));
+                      /* QEMU q35's xHCI function.  The driver's .match
+                       * callback still narrows by class 0C0330; this entry
+                       * only lets the manager load the package when that
+                       * function is present. */
+                      A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x1b36, 0x000d));
 #undef DRIVER_REGISTER
 #define DRIVER_REGISTER(drv) \
     uintptr_t DriverEntry(void) { return (uintptr_t)drv_driver_register(&(drv)); }

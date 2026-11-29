@@ -36,8 +36,24 @@ high/low = 4/8. `available` requires `_STA` present and enabled;
 including a functioning parent whose present bit is clear. MSFT0101 nodes expose
 the native `acpi,tpm2-start-method` value from a validated TPM2 table so drivers
 can distinguish TIS from CRB before mapping any register window. Nodes remain
-alive for the kernel lifetime. Static resource snapshots do not implement ACPI
-hotplug or dynamic `_CRS` refresh.
+alive for the kernel lifetime.
+
+Runtime notifications are installed on the namespace root after the initial
+snapshot. GPE initialization is finalized and runtime GPEs are enabled at the
+same point; without both steps QEMU (and real firmware) leaves `_E0x`/`_L0x`
+sources programmed but never asserts SCI. The root handler receives every
+`Notify()` from uACPI's serialized worker. It re-evaluates `_STA` and `_CRS`
+for the notified node and descendants (adding records for nodes that were
+invisible at boot), publishes a new parsed resource array under the per-record
+lock, and calls `firmware_device_refresh()` so changed firmware devices are
+unbound/rebound with their new resources. An ACPI notification on a PCI root
+complex or bridge then invokes `acpi_pci_hotplug_event()`, whose PCI
+implementation rescans config space. Eject requests (`Notify(..., 3)`) are
+acknowledged by evaluating the slot's `_EJ0` before that rescan.
+`make check-acpi-hotplug` (or `python3 tools/probes/acpi_hotplug_gate.py`)
+exercises the complete add/eject path through QEMU's q35 ACPI hotplug GPE (a
+conventional `pci-bridge` at 00:05.0 forces the `_E01` -> `PCNT` path rather
+than PCIe native slot events).
 
 `uacpi_os.c` supplies kernel allocation, monotonic time, waits, synchronization
 and deferred work. Architecture code supplies exact-width port/PCI accesses,

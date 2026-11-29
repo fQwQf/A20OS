@@ -25,6 +25,7 @@
 struct mm_struct;
 struct a20_eventq;
 struct vmo;
+struct device;
 
 #define UDRIVER_DEVICE_F_IOMMU  (1u << 0)
 #define UDRIVER_DEVICE_F_BLOCKED (1u << 1)
@@ -49,6 +50,16 @@ int  udriver_mmio_user_owned(uint64_t phys);
  * devices (goldfish RTC) count as present.  Used by the driver manager to
  * decide whether to activate a user-service driver. */
 int  udriver_window_present(uint64_t phys);
+/* Match a user-owned virtio-mmio transport by its standard device ID
+ * (VIRTIO_ID_*) and zero-based instance among matching policy windows.
+ * No board physical address is involved. */
+int  udriver_virtio_present(uint32_t device_id, uint32_t index);
+/* Return a referenced device for the matching virtio-mmio window, or NULL.
+ * The caller owns one reference and must device_put() it. */
+struct device *udriver_virtio_device(uint32_t device_id, uint32_t index);
+/* Decode the virtio device ID of the window containing @phys.  Returns 0 and
+ * stores the ID when the page carries the virtio-mmio magic. */
+int  udriver_virtio_type_at(uint64_t phys, uint32_t *out_device_id);
 int  udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device);
 /* Register a user-claimable MMIO window in the unified policy table.  Boards
  * publish data here instead of exporting their own ownership predicates;

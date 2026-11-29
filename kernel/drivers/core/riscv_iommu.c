@@ -27,6 +27,7 @@
 #include "drivers/core/riscv_iommu_internal.h"
 #include "drivers/iommu.h"
 #include "drivers/core/dma_mapping.h"
+#include "drivers/core/iova.h"
 #include "drivers/core/fence.h"
 #include "core/errno.h"
 #include "mm/slab.h"
@@ -114,7 +115,7 @@
 #define IOMMU_CMD_DID_SHIFT  40u
 
 #define IOMMU_USER_IOVA      0x01000000ull
-#define IOMMU_USER_MAX_PAGES 64u
+#define IOMMU_USER_MAX_PAGES 512u
 
 static const device_id_t riscv_iommu_ids[] = {
     { RISCV_IOMMU_VENDOR, RISCV_IOMMU_DEVICE, VENDOR_ANY, DEVICE_ANY, 0 },
@@ -147,7 +148,9 @@ typedef struct iommu_user_domain {
     pfn_t l1_pfn;
     pfn_t l0_pfn;
     uint64_t *l0;
-    uint64_t mapped_pages;
+    uint32_t mapped_count;
+    struct iova_allocator iova;
+    uint64_t iova_bitmap[(IOMMU_USER_MAX_PAGES + 63u) / 64u];
     /* User refs per IOVA; PFN_NONE for RAM retained by a native mapping. */
     pfn_t pinned[IOMMU_USER_MAX_PAGES];
     uint64_t fault_count;
@@ -652,6 +655,9 @@ retry:
     d->l1_pfn = l1_pfn;
     d->l0_pfn = l0_pfn;
     d->l0 = l0;
+    (void)iova_allocator_init(&d->iova, IOMMU_USER_IOVA,
+                              IOMMU_USER_MAX_PAGES, d->iova_bitmap,
+                              PAGE_SIZE);
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
     uint32_t pscid = (uint32_t)(d - g_user_domains) + 1U;
     if (iommu_context_translate(devid, pfn_to_phys(root_pfn), pscid) < 0) {
@@ -718,16 +724,13 @@ static int domain_map_pages(uint16_t devid, int owner_pid, const pfn_t *pages,
         spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
         return -1;
     }
-    uint64_t run = npages == 64 ? ~0ull : (1ull << npages) - 1;
-    uint32_t first = 0;
-    while (first + npages <= IOMMU_USER_MAX_PAGES &&
-           (d->mapped_pages & (run << first)))
-        first++;
-    if (first + npages > IOMMU_USER_MAX_PAGES) {
+    uint64_t iova = 0;
+    if (iova_alloc(&d->iova, npages, 1, &iova) < 0) {
         g_iommu_stats.map_failures++;
         spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
         return -1;
     }
+    uint32_t first = (uint32_t)((iova - IOMMU_USER_IOVA) / PAGE_SIZE);
     for (uint32_t i = 0; i < npages; i++) {
         /* Native mapping owns either frame refs or an entire order-N buffer.
          * Never frame_get its allocation tails. User quarantine owns its own
@@ -739,9 +742,9 @@ static int domain_map_pages(uint16_t devid, int owner_pid, const pfn_t *pages,
                            IOMMU_PTE_V | IOMMU_PTE_R | IOMMU_PTE_U | IOMMU_PTE_A |
                            (direction == DRIVER_DMA_TO_DEVICE ? 0 : IOMMU_PTE_W | IOMMU_PTE_D);
     }
-    d->mapped_pages |= run << first;
+    d->mapped_count += npages;
     g_iommu_stats.mapped_pages += npages;
-    *out_iova = IOMMU_USER_IOVA + (uint64_t)first * PAGE_SIZE;
+    *out_iova = iova;
     *needs_unmap = true;
     wmb();
     if (iommu_cmd(IOMMU_CMD_IOTINVAL, 0) < 0 ||
@@ -809,10 +812,7 @@ static int domain_unmap(uint16_t devid, int owner_pid, uint64_t iova,
     uint32_t first = (uint32_t)((iova - IOMMU_USER_IOVA) / PAGE_SIZE);
     uint64_t flags = spin_lock_irqsave(&g_iommu_domain_lock);
     iommu_user_domain_t *d = iommu_domain_for(devid, owner_pid);
-    uint64_t run = npages == 64 ? ~0ull : (1ull << npages) - 1;
-    uint64_t mask = first < IOMMU_USER_MAX_PAGES ? run << first : 0;
-    if (!d || first + npages > IOMMU_USER_MAX_PAGES ||
-        (d->mapped_pages & mask) != mask) {
+    if (!d || !iova_range_allocated(&d->iova, iova, npages)) {
         spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
         return -1;
     }
@@ -822,12 +822,15 @@ static int domain_unmap(uint16_t devid, int owner_pid, uint64_t iova,
     int r = iommu_cmd(IOMMU_CMD_IOTINVAL, 0) < 0 ||
             iommu_cmd(IOMMU_CMD_IOFENCE, 0) < 0 ? -1 : 0;
     if (r == 0) {
-        d->mapped_pages &= ~mask;
+        (void)iova_free(&d->iova, iova, npages);
+        d->mapped_count -= npages;
         g_iommu_stats.unmaps++;
         g_iommu_stats.mapped_pages -= npages;
         for (uint32_t i = 0; i < npages; i++)
-            if (d->pinned[first + i] != PFN_NONE)
+            if (d->pinned[first + i] != PFN_NONE) {
                 frame_put(d->pinned[first + i]);
+                d->pinned[first + i] = PFN_NONE;
+            }
     }
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
     return r;
@@ -956,7 +959,7 @@ static int domain_detach(uint16_t devid, int owner_pid,
     pfn_t root_pfn = d->root_pfn;
     pfn_t l1_pfn = d->l1_pfn;
     pfn_t l0_pfn = d->l0_pfn;
-    uint64_t mapped = d->mapped_pages;
+    uint32_t mapped = d->mapped_count;
     pci_requester_reservation_t *reservation = d->reservation;
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
 
@@ -968,7 +971,7 @@ static int domain_detach(uint16_t devid, int owner_pid,
         return -1;
     }
     for (unsigned i = 0; i < IOMMU_USER_MAX_PAGES; i++)
-        if ((mapped & (1ull << i)) && d->pinned[i] != PFN_NONE)
+        if (d->pinned[i] != PFN_NONE)
             frame_put(d->pinned[i]);
     pfa_free_page(root_pfn);
     pfa_free_page(l1_pfn);

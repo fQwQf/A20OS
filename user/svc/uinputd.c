@@ -15,17 +15,17 @@
 #include "liba20rt/a20_sdk.h"
 #include "liba20rt/crt0_a20.h"
 #include "drivers/driver_descriptor.h"
+#include "drivers/virtio_ids.h"
 
 A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_USER_SERVICE,
                       A20_DRIVER_TYPE_INPUT, "virtio-input-user", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO | A20_DRIVER_RES_IRQ | A20_DRIVER_RES_DMA,
                       0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_MMIO,
-                                           0x10006000UL, 0));
+                      A20_DRIVER_MATCH(A20_DRIVER_BUS_VIRTIO,
+                                           VIRTIO_ID_INPUT, 0));
 
 /* Descriptor matching identity only: MMIO length, IRQ and DMA addresses come
  * from the device capability that the open call resolves at runtime. */
-#define VINPUT_DUAL_PHYS 0x10006000ULL
-#define VINPUT_DUAL_SIZE 0x1000ULL
+#define VINPUT_DUAL_MIN_SIZE 0x200ULL
 
 #define IRQ_TAG 0x55494E49ULL /* "UINI" */
 
@@ -93,7 +93,7 @@ int main(int argc, char **argv, char **envp)
     a20_device_resource_args_t res;
     if (a20_device_get_resource(g_dev_cap, A20_DEVICE_RES_MMIO, 0, &res) !=
             A20_OK ||
-        res.out_size < VINPUT_DUAL_SIZE) {
+        res.out_size < VINPUT_DUAL_MIN_SIZE) {
         log_str("UINPUTD: MMIO resource missing\n");
         return 2;
     }

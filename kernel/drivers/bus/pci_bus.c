@@ -75,21 +75,36 @@ arch_pci_config_write32_segment(uint16_t segment, int bus, int dev, int func,
     (void)segment; (void)bus; (void)dev; (void)func; (void)reg; (void)val;
 }
 
+__attribute__((weak)) void
+arch_pci_segment_init(uint16_t segment, uintptr_t ecam_base)
+{
+    (void)segment; (void)ecam_base;
+}
+
+__attribute__((weak)) bool arch_pci_segment_supported(uint16_t segment)
+{
+    (void)segment;
+    return false;
+}
+
 static uint32_t pci_ecam_read_seg(uint16_t segment, int bus, int dev, int func,
                                   uint32_t reg)
 {
+    if (arch_pci_segment_supported(segment))
+        return arch_pci_config_read32_segment(segment, bus, dev, func, reg);
     if (!segment)
         return pci_ecam_read(bus, dev, func, reg);
-    return arch_pci_config_read32_segment(segment, bus, dev, func, reg);
+    return 0xffffffffU;
 }
 
 static void pci_ecam_write_seg(uint16_t segment, int bus, int dev, int func,
                                uint32_t reg, uint32_t val)
 {
-    if (!segment)
-        pci_ecam_write(bus, dev, func, reg, val);
-    else
+    if (arch_pci_segment_supported(segment)) {
         arch_pci_config_write32_segment(segment, bus, dev, func, reg, val);
+    } else if (!segment) {
+        pci_ecam_write(bus, dev, func, reg, val);
+    }
 }
 
 typedef struct pci_dev_info {
@@ -303,6 +318,27 @@ int pci_device_find_get(uint16_t segment, uint16_t requester, device_t **out) {
     }
     driver_discovery_end();
     return *out ? 0 : -ENODEV;
+}
+
+device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
+                                    uint16_t device, unsigned index) {
+    device_t *found = NULL;
+    unsigned seen = 0;
+    driver_discovery_begin();
+    for (unsigned i = 0; i < g_pci_slot_count; i++) {
+        pci_dev_info_t *info = &g_pci_slots[i]->info;
+        device_t *dev = &g_pci_slots[i]->dev;
+        if (g_pci_slots[i]->segment != segment || !g_pci_slots[i]->in_use ||
+            info->vendor != vendor || info->device != device ||
+            device_is_stopping(dev) || !device_is_registered(dev))
+            continue;
+        if (seen++ != index)
+            continue;
+        found = device_get(dev);
+        break;
+    }
+    driver_discovery_end();
+    return found;
 }
 
 int pci_device_scope_get(device_t *client, uint8_t scope_bus, uint8_t first,
@@ -1043,6 +1079,52 @@ int pci_user_device_find(uint16_t vendor, uint16_t device,
     return pci_user_device_find_index(vendor, device, 0, out);
 }
 
+/* The legacy udriver ABI authorizes a BAR by physical address.  Resolve that
+ * address back to the owning function instead of keeping a vendor/device or
+ * slot table in udriver.c.  A kernel-bound function is not user-mappable; the
+ * capability path (device_cap_open_pci) enforces the same rule. */
+int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out)
+{
+    if (!out)
+        return -1;
+    driver_discovery_begin();
+    int ret = -1;
+    for (unsigned i = 0; i < g_pci_slot_count; i++) {
+        pci_dev_info_t *info = &g_pci_slots[i]->info;
+        device_t *native = &g_pci_slots[i]->dev;
+        if (!g_pci_slots[i]->in_use || device_is_stopping(native) ||
+            !device_is_registered(native) || !info->bar[0] ||
+            !info->bar_size[0])
+            continue;
+        if (physical < info->bar[0] ||
+            physical - info->bar[0] >= info->bar_size[0])
+            continue;
+        if (native->drv && !native->user_owned)
+            break;
+        out->vendor = info->vendor;
+        out->device = info->device;
+        out->devid = ((uint16_t)info->bus << 8) |
+                     ((uint16_t)info->dev << 3) | info->func;
+        int irq = -1;
+        if (native->drv || native->user_owned) {
+            for (int r = 0; r < native->res_count; r++)
+                if (native->res[r].type == RES_IRQ) {
+                    irq = (int)native->res[r].start;
+                    break;
+                }
+        } else {
+            irq = pci_intx_irq(native);
+        }
+        out->irq = irq < 0 ? 0xffffu : (uint16_t)irq;
+        out->bar0_phys = info->bar[0];
+        out->bar0_size = info->bar_size[0];
+        ret = 0;
+        break;
+    }
+    driver_discovery_end();
+    return ret;
+}
+
 int pci_user_device_bus_master(uint16_t devid, int enable)
 {
     uint8_t bus = (uint8_t)(devid >> 8);
@@ -1585,7 +1667,9 @@ void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
     g_pci_data.bus_start = bus_start;
     g_pci_data.bus_end   = bus_end;
 
-    arch_pci_host_init(ecam_base);
+    arch_pci_segment_init(segment, ecam_base);
+    if (!segment)
+        arch_pci_host_init(ecam_base);
 
     int registered = bus_register(&pci_bus);
     if (registered < 0 && registered != -EEXIST)
@@ -1608,4 +1692,12 @@ void pci_rescan(void)
     pci_scan_current(1);
     driver_discovery_end();
     driver_retry_deferred();
+}
+
+/* Strong implementation of the firmware/ACPI notify hook.  A notification on
+ * a PCI root complex or bridge means config space may have changed, so reuse
+ * the post-boot rescan path that removes vanished functions as well. */
+void acpi_pci_hotplug_event(void)
+{
+    pci_rescan();
 }

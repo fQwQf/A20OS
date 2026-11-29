@@ -113,6 +113,7 @@ _Static_assert(__builtin_offsetof(a20_pending_event_t, fs_name) == 48,
 _Static_assert(sizeof(a20_pending_event_t) == 80,
                "Rust event queue event size");
 
+
 uint64_t a20_eventq_cancel_lock_queue(a20_eventq_t *eq)
 { return spin_lock_irqsave(&eq->lock); }
 void a20_eventq_cancel_unlock_queue(a20_eventq_t *eq, uint64_t flags)
@@ -289,7 +290,11 @@ uint64_t a20_eventq_level_bits(const void *object, uint16_t type)
     switch (type) {
     case A20_OBJ_CHANNEL_ENDPOINT: {
         const a20_channel_ep_t *ep = (const a20_channel_ep_t *)object;
-        if (ep->msg_count > 0)
+        /* The channel writer publishes msg_count under ep->lock; the event
+         * queue does not hold that lock (and must not invert the order).  An
+         * acquire load keeps level readiness from observing a stale zero and
+         * parking the only receiver while a doorbell is already queued. */
+        if (__atomic_load_n(&ep->msg_count, __ATOMIC_ACQUIRE) > 0)
             active |= (1ull << A20_EVENT_READABLE) |
                       (1ull << A20_EVENT_MESSAGE_READY);
         if (ep->peer_closed)

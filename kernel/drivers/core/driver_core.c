@@ -34,6 +34,21 @@ __attribute__((weak)) void driver_manager_device_added(device_t *dev)
     (void)dev;
 }
 
+/* Optional drvmod hooks; embedded builds without modules keep these no-ops.
+ * A .a20drv module registers its driver_t while the loader's starting_module
+ * is active, so the loader can withdraw every registration before reclaiming
+ * the module image. */
+__attribute__((weak)) void *drvmod_current_module(void) { return NULL; }
+__attribute__((weak)) int drvmod_track_driver(driver_t *drv)
+{
+    (void)drv;
+    return 0;
+}
+__attribute__((weak)) void drvmod_untrack_driver(driver_t *drv)
+{
+    (void)drv;
+}
+
 /* DRIVER_CORE_CONCURRENCY_MODEL: registry arrays and count fields are protected
  * by driver_core_lock. Probe/remove callbacks run after binding decisions and
  * must leave dev->drv/dev->state consistent on failure. */
@@ -157,7 +172,8 @@ static void *driver_registry_grow_bus(void *old, size_t size)
 
 /* The scheduler bridge runs driver_progress_class() from every CPU on every
  * pass, and it must never block or skip a device, so it cannot take
- * g_driver_core_ops -- a mutex held across probe/remove -- to walk the
+ * g_driver_core_ops -- the registry mutex, which is dropped around slow
+ * probe/remove callbacks but still serializes registry mutation -- to walk the
  * registry.  Each CPU therefore keeps a private mirror of the bound devices
  * that have a progress callback, rebuilt under that mutex only when
  * g_progress_epoch moves.  The mirror is a caching hint, never the lifetime
@@ -224,12 +240,22 @@ static void driver_progress_refresh(unsigned cpu)
                      __ATOMIC_RELEASE);
 }
 
-/* Lifecycle intent is stack-scoped under driver_ops_lock, without a public
- * layout change. Unrelated nested teardowns can still make progress. */
-struct driver_withdrawal { driver_t *driver; struct driver_withdrawal *previous; };
+/* Lifecycle intent is stack-scoped, without a public layout change.  The
+ * registry mutex is dropped around probe/remove callbacks so unrelated devices
+ * can make progress; these short-held locks protect the intent lists that
+ * same-device re-entry checks and the parallel probe path read. */
+struct driver_withdrawal {
+    driver_t *driver;
+    struct driver_withdrawal *next;
+};
 static struct driver_withdrawal *driver_withdrawals;
-struct device_removal { device_t *device; struct device_removal *previous; };
+static spinlock_t g_withdrawal_records_lock = SPINLOCK_INIT;
+struct device_removal {
+    device_t *device;
+    struct device_removal *next;
+};
 static struct device_removal *device_removals;
+static spinlock_t g_removal_records_lock = SPINLOCK_INIT;
 struct device_probe {
     device_t *device;
     driver_t *driver;
@@ -283,14 +309,58 @@ static void device_probe_forget(struct device_probe *probe)
     spin_unlock_irqrestore(&g_probe_records_lock, flags);
 }
 static bool device_removal_active(device_t *dev) {
-    for (struct device_removal *at = device_removals; at; at = at->previous)
-        if (at->device == dev) return true;
-    return false;
+    uint64_t flags = spin_lock_irqsave(&g_removal_records_lock);
+    bool active = false;
+    for (struct device_removal *at = device_removals; at; at = at->next)
+        if (at->device == dev) { active = true; break; }
+    spin_unlock_irqrestore(&g_removal_records_lock, flags);
+    return active;
+}
+static void device_removal_push(struct device_removal *removal)
+{
+    uint64_t flags = spin_lock_irqsave(&g_removal_records_lock);
+    removal->next = device_removals;
+    device_removals = removal;
+    spin_unlock_irqrestore(&g_removal_records_lock, flags);
+}
+static void device_removal_pop(struct device_removal *removal)
+{
+    uint64_t flags = spin_lock_irqsave(&g_removal_records_lock);
+    for (struct device_removal **at = &device_removals; *at;
+         at = &(*at)->next) {
+        if (*at != removal)
+            continue;
+        *at = removal->next;
+        break;
+    }
+    spin_unlock_irqrestore(&g_removal_records_lock, flags);
 }
 static bool driver_withdrawing(driver_t *drv) {
-    for (struct driver_withdrawal *at = driver_withdrawals; at; at = at->previous)
-        if (at->driver == drv) return true;
-    return false;
+    uint64_t flags = spin_lock_irqsave(&g_withdrawal_records_lock);
+    bool withdrawing = false;
+    for (struct driver_withdrawal *at = driver_withdrawals; at; at = at->next)
+        if (at->driver == drv) { withdrawing = true; break; }
+    spin_unlock_irqrestore(&g_withdrawal_records_lock, flags);
+    return withdrawing;
+}
+static void driver_withdrawal_push(struct driver_withdrawal *withdrawal)
+{
+    uint64_t flags = spin_lock_irqsave(&g_withdrawal_records_lock);
+    withdrawal->next = driver_withdrawals;
+    driver_withdrawals = withdrawal;
+    spin_unlock_irqrestore(&g_withdrawal_records_lock, flags);
+}
+static void driver_withdrawal_pop(struct driver_withdrawal *withdrawal)
+{
+    uint64_t flags = spin_lock_irqsave(&g_withdrawal_records_lock);
+    for (struct driver_withdrawal **at = &driver_withdrawals; *at;
+         at = &(*at)->next) {
+        if (*at != withdrawal)
+            continue;
+        *at = withdrawal->next;
+        break;
+    }
+    spin_unlock_irqrestore(&g_withdrawal_records_lock, flags);
 }
 
 static int driver_matches_device(driver_t *drv, device_t *dev)
@@ -977,8 +1047,8 @@ static int device_unbind(device_t *dev) {
     if (device_removal_active(dev) || device_probe_active(dev) ||
         __atomic_load_n(&dev->probe_active, __ATOMIC_ACQUIRE))
         return -EBUSY;
-    struct device_removal removal = {dev, device_removals};
-    device_removals = &removal;
+    struct device_removal removal = { .device = dev, .next = NULL };
+    device_removal_push(&removal);
     int result = 0;
     if (dev->state == DEV_STATE_PROBE_CLEANUP)
         class_device_mark_offline(dev);
@@ -1036,15 +1106,28 @@ static int device_unbind(device_t *dev) {
     if (dev->state != DEV_STATE_REMOVING) {
         dev->state = DEV_STATE_REMOVING;
         class_device_mark_offline(dev);
+        /* The removal intent record and the atomic probe flag make same-device
+         * re-entry fail closed.  Drop the registry mutex so an unrelated
+         * device can register/probe while a slow quiesce/drain runs. */
+        driver_ops_unlock();
         mutex_lock(&dev->lifecycle_lock);
         if (drv && drv->quiesce)
             drv->quiesce(dev);
         class_device_unpublish(dev);
-        int remove_ret = drv && drv->remove ? drv->remove(dev) : 0;
         mutex_unlock(&dev->lifecycle_lock);
-        int ret = remove_ret;
-        if (ret) {
-            ret = ret < 0 ? ret : -EIO;
+        driver_ops_lock();
+    }
+    /* A failed remove retains the binding for retry.  Quiesce and the class
+     * drain already ran for this teardown, but remove() itself must run again
+     * until it confirms teardown. */
+    if (drv && drv->remove) {
+        driver_ops_unlock();
+        mutex_lock(&dev->lifecycle_lock);
+        int remove_ret = drv->remove(dev);
+        mutex_unlock(&dev->lifecycle_lock);
+        driver_ops_lock();
+        if (remove_ret) {
+            int ret = remove_ret < 0 ? remove_ret : -EIO;
             kerr("[DRIVER] remove '%s' from '%s' failed: %d; binding retained\n",
                  drv->name, dev->name, ret);
             result = ret;
@@ -1058,7 +1141,7 @@ static int device_unbind(device_t *dev) {
     dev->state = DEV_STATE_REMOVED;
     driver_progress_binding_changed();
 done:
-    device_removals = removal.previous;
+    device_removal_pop(&removal);
     return result;
 }
 
@@ -1210,8 +1293,17 @@ int driver_register(driver_t *drv) {
     if (!drv || !drv->name)
         return -EINVAL;
 
+    bool module_tracked = false;
+    if (drvmod_current_module()) {
+        int ret = drvmod_track_driver(drv);
+        if (ret)
+            return ret;
+        module_tracked = true;
+    }
+
     driver_ops_lock();
     if (g_driver_shutdown_active) {
+        if (module_tracked) drvmod_untrack_driver(drv);
         driver_ops_unlock(); return -ESHUTDOWN;
     }
     uint64_t flags = spin_lock_irqsave(&g_driver_core_lock);
@@ -1220,6 +1312,7 @@ int driver_register(driver_t *drv) {
         &g_driver_count, &g_driver_cap, drv, driver_registry_grow_driver);
     if (insert == -EEXIST) {
         spin_unlock_irqrestore(&g_driver_core_lock, flags);
+        if (module_tracked) drvmod_untrack_driver(drv);
         driver_ops_unlock();
         return insert;
     }
@@ -1227,6 +1320,7 @@ int driver_register(driver_t *drv) {
         kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=driver capacity=%d error=%d\n",
              g_driver_cap, insert);
         spin_unlock_irqrestore(&g_driver_core_lock, flags);
+        if (module_tracked) drvmod_untrack_driver(drv);
         driver_ops_unlock();
         return insert;
     }
@@ -1234,6 +1328,7 @@ int driver_register(driver_t *drv) {
     for (int i = 0; i < g_driver_count; i++) {
         if (g_drivers[i] == drv) {
             spin_unlock_irqrestore(&g_driver_core_lock, flags);
+            if (module_tracked) drvmod_untrack_driver(drv);
             driver_ops_unlock();
             return -EEXIST;
         }
@@ -1247,6 +1342,7 @@ int driver_register(driver_t *drv) {
             kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=driver capacity=%d error=%d\n",
                  g_driver_cap, -ENOMEM);
             spin_unlock_irqrestore(&g_driver_core_lock, flags);
+            if (module_tracked) drvmod_untrack_driver(drv);
             driver_ops_unlock();
             return -ENOMEM;
         }
@@ -1289,8 +1385,8 @@ int driver_unregister(driver_t *drv) {
     for (int i = 0; i < g_driver_count; i++)
         if (g_drivers[i] == drv) { registered = 1; break; }
     if (!registered) { driver_ops_unlock(); return -ENOENT; }
-    struct driver_withdrawal withdrawal = {drv, driver_withdrawals};
-    driver_withdrawals = &withdrawal;
+    struct driver_withdrawal withdrawal = { .driver = drv, .next = NULL };
+    driver_withdrawal_push(&withdrawal);
     int ret = 0;
     for (;;) {
         device_t *bound = NULL;
@@ -1312,8 +1408,14 @@ int driver_unregister(driver_t *drv) {
     }
 #endif
     spin_unlock_irqrestore(&g_driver_core_lock, flags);
+    if (!ret) {
+        /* The module may now be reclaimed: no device is bound and the driver
+         * is out of the registry.  The loader drops its link on success. */
+        drvmod_untrack_driver(drv);
+        drv->module = NULL;
+    }
 done:
-    driver_withdrawals = withdrawal.previous;
+    driver_withdrawal_pop(&withdrawal);
     driver_ops_unlock();
     return ret;
 }

@@ -8,10 +8,20 @@
 #include "core/sync.h"
 #include "mm/mm.h"
 
+/* Runtime device publication asks the driver manager to activate an indexed
+ * .a20drv package exactly like device_hotplug(ADD) does. */
+extern void driver_manager_device_added(device_t *dev);
+
 typedef struct firmware_device {
     platform_device_t platform;
     size_t memory_count, irq_count;
     int resource_error;
+    /* Fingerprint used by runtime _CRS refresh to decide whether the device
+     * must be unbound and rebuilt.  The raw _CRS copy catches changes that do
+     * not alter the generic memory-resource list (for example IRQ routing). */
+    uint64_t irq_signature;
+    void *crs_snapshot;
+    size_t crs_size;
     struct firmware_device *next;
     struct firmware_device *transaction_next;
 } firmware_device_t;
@@ -30,6 +40,7 @@ static void firmware_device_release(device_t *dev) {
     firmware_device_t *owned = (firmware_device_t *)dev;
     unlink_device(owned);
     kfree(dev->res);
+    kfree(owned->crs_snapshot);
     kfree(owned);
 }
 
@@ -191,6 +202,125 @@ static int has_identity(const fw_node_t *node) {
     }
     return 0;
 }
+static uint64_t firmware_hash_mix(uint64_t hash, uint64_t value) {
+    hash ^= value;
+    return hash * 1099511628211ULL;
+}
+
+/*
+ * Count and fingerprint the resources a firmware node currently advertises.
+ * The IRQ signature covers the reference (provider + cells), not the resolved
+ * GSI: resolution happens in firmware_device_prepare() because it may defer.
+ */
+static int firmware_count_resources(const fw_node_t *node, size_t *memory_count,
+                                    size_t *irq_count, int *resource_error,
+                                    uint64_t *irq_signature) {
+    *memory_count = 0;
+    *irq_count = 0;
+    *resource_error = 0;
+    *irq_signature = 1469598103934665603ULL;
+    fw_resource_t range;
+    int rc;
+    while (!(rc = fw_node_resource(node, *memory_count, &range)))
+        (*memory_count)++;
+    if (rc == -EOPNOTSUPP) {
+        *resource_error = rc;
+        *memory_count = 0;
+    } else if (rc != -ENOENT) {
+        /* ACPI firmware is hostile input: one device with a range or an
+         * unparseable _CRS must not abort discovery for every other node.
+         * Static/FDT trees stay strict so a malformed test tree still fails
+         * closed and rolls back. */
+        *resource_error = rc;
+        kerr("[FIRMWARE] %s _CRS: %d; continuing\n",
+             fw_node_name(node) ? fw_node_name(node) : "?", rc);
+        if (!fw_node_source(node) || strcmp(fw_node_source(node), "acpi") != 0)
+            return rc;
+    }
+    fw_reference_t reference;
+    while (!(rc = fw_node_irq(node, *irq_count, &reference))) {
+        *irq_signature = firmware_hash_mix(*irq_signature, reference.node.id);
+        *irq_signature = firmware_hash_mix(*irq_signature, reference.count);
+        for (size_t i = 0; i < reference.count &&
+                           i < FW_REFERENCE_MAX_ARGS; i++)
+            *irq_signature = firmware_hash_mix(*irq_signature,
+                                                reference.args[i]);
+        (*irq_count)++;
+    }
+    *irq_signature = firmware_hash_mix(*irq_signature, (uint64_t)(uint32_t)rc);
+    if (rc == -EOPNOTSUPP) {
+        *resource_error = rc;
+        *irq_count = 0;
+    } else if (rc != -ENOENT) {
+        *resource_error = rc;
+        kerr("[FIRMWARE] %s IRQ: %d; continuing\n",
+             fw_node_name(node) ? fw_node_name(node) : "?", rc);
+        if (!fw_node_source(node) || strcmp(fw_node_source(node), "acpi") != 0)
+            return rc;
+    }
+    if (*memory_count > 0x7fffffffU ||
+        *irq_count > 0x7fffffffU - *memory_count ||
+        *memory_count + *irq_count > SIZE_MAX / sizeof(resource_t))
+        return -EOVERFLOW;
+    return 0;
+}
+
+static int firmware_build_resources(const fw_node_t *node,
+                                    size_t memory_count, size_t irq_count,
+                                    resource_t **out) {
+    size_t total = memory_count + irq_count;
+    resource_t *res = total ? kcalloc(total, sizeof(*res)) : NULL;
+    if (total && !res)
+        return -ENOMEM;
+    for (size_t i = 0; i < memory_count; i++) {
+        fw_resource_t range;
+        int rc = fw_node_resource(node, i, &range);
+        if (rc) {
+            kfree(res);
+            return rc;
+        }
+        res[i] = (resource_t){
+            .type = range.type == FW_RESOURCE_IO ? RES_IOPORT : RES_MMIO,
+            .start = range.address,
+            .end = range.address + range.size - 1,
+            .flags = range.flags,
+            .name = range.name};
+    }
+    *out = res;
+    return 0;
+}
+
+/* Keep the raw _CRS bytes so a notification that only changes interrupt
+ * routing or resource descriptors is still detected even when the generic
+ * memory-resource list looks identical. */
+static int firmware_crs_snapshot(const fw_node_t *node, void **out,
+                                 size_t *out_size) {
+    *out = NULL;
+    *out_size = 0;
+    fw_property_t property;
+    int rc = fw_node_property(node, "_CRS", &property);
+    if (rc == -ENOENT || rc == -EOPNOTSUPP)
+        return 0;
+    if (rc)
+        return rc;
+    if (!property.size)
+        return 0;
+    void *copy = kmalloc(property.size);
+    if (!copy)
+        return -ENOMEM;
+    memcpy(copy, property.data, property.size);
+    *out = copy;
+    *out_size = property.size;
+    return 0;
+}
+
+static int firmware_crs_equal(const void *a, size_t a_size, const void *b,
+                              size_t b_size) {
+    if (!a || !b)
+        return a == b && a_size == b_size;
+    return a_size == b_size && !memcmp(a, b, a_size);
+}
+
 static int register_node(const fw_node_t *node, device_t *parent,
                          firmware_device_t **created) {
     device_t *existing = firmware_device_find(node);
@@ -207,45 +337,18 @@ static int register_node(const fw_node_t *node, device_t *parent,
         return 0;
     size_t memory_count = 0, irq_count = 0;
     int resource_error = 0;
-    fw_resource_t range;
-    fw_reference_t reference;
-    while (!(rc = fw_node_resource(node, memory_count, &range)))
-        memory_count++;
-    if (rc == -EOPNOTSUPP) {
-        resource_error = rc;
-        memory_count = 0;
-    } else if (rc != -ENOENT) {
-        /* ACPI firmware is hostile input: one device with a range or an
-         * unparseable _CRS must not abort discovery for every other node.
-         * Static/FDT trees stay strict so a malformed test tree still fails
-         * closed and rolls back. */
-        resource_error = rc;
-        kerr("[FIRMWARE] %s _CRS: %d; continuing\n",
-             fw_node_name(node) ? fw_node_name(node) : "?", rc);
-        if (!fw_node_source(node) || strcmp(fw_node_source(node), "acpi") != 0)
-            return rc;
-    }
-    while (!(rc = fw_node_irq(node, irq_count, &reference)))
-        irq_count++;
-    if (rc == -EOPNOTSUPP) {
-        resource_error = rc;
-        irq_count = 0;
-    } else if (rc != -ENOENT) {
-        resource_error = rc;
-        kerr("[FIRMWARE] %s IRQ: %d; continuing\n",
-             fw_node_name(node) ? fw_node_name(node) : "?", rc);
-        if (!fw_node_source(node) || strcmp(fw_node_source(node), "acpi") != 0)
-            return rc;
-    }
-    if (memory_count > 0x7fffffffU || irq_count > 0x7fffffffU - memory_count ||
-        memory_count + irq_count > SIZE_MAX / sizeof(resource_t))
-        return -EOVERFLOW;
+    uint64_t irq_signature = 0;
+    rc = firmware_count_resources(node, &memory_count, &irq_count,
+                                  &resource_error, &irq_signature);
+    if (rc)
+        return rc;
     firmware_device_t *owned = kcalloc(1, sizeof(*owned));
     if (!owned)
         return -ENOMEM;
     owned->memory_count = memory_count;
     owned->irq_count = irq_count;
     owned->resource_error = resource_error;
+    owned->irq_signature = irq_signature;
     device_t *dev = &owned->platform.dev;
     dev->name = fw_node_name(node);
     if (!dev->name) {
@@ -256,23 +359,16 @@ static int register_node(const fw_node_t *node, device_t *parent,
     dev->release = firmware_device_release;
     dev->parent = parent;
     dev->res_count = (int)(memory_count + irq_count);
-    if (dev->res_count) {
-        dev->res = kcalloc((size_t)dev->res_count, sizeof(resource_t));
-        if (!dev->res) {
-            kfree(owned);
-            return -ENOMEM;
-        }
+    rc = firmware_build_resources(node, memory_count, irq_count, &dev->res);
+    if (rc) {
+        kfree(owned);
+        return rc;
     }
-    for (size_t i = 0; i < memory_count; i++) {
-        rc = fw_node_resource(node, i, &range);
-        if (rc)
-            goto failed;
-        dev->res[i] = (resource_t){
-            .type = range.type == FW_RESOURCE_IO ? RES_IOPORT : RES_MMIO,
-            .start = range.address,
-            .end = range.address + range.size - 1,
-            .flags = range.flags,
-            .name = range.name};
+    rc = firmware_crs_snapshot(node, &owned->crs_snapshot, &owned->crs_size);
+    if (rc) {
+        kfree(dev->res);
+        kfree(owned);
+        return rc;
     }
     /* Publish ownership before registration, since registration can probe. */
     mutex_lock(&devices_lock);
@@ -287,8 +383,8 @@ static int register_node(const fw_node_t *node, device_t *parent,
         return 0;
     }
     unlink_device(owned);
-failed:
     kfree(dev->res);
+    kfree(owned->crs_snapshot);
     kfree(owned);
     return rc;
 }
@@ -349,6 +445,195 @@ static int walk(const fw_node_t *node, device_t *parent, unsigned depth,
     }
     return 0;
 }
+
+/* Borrowed lookup: the caller holds a reference to @dev, which keeps the
+ * firmware_device_t allocation (and its list membership) alive. */
+static firmware_device_t *firmware_owned_find(device_t *dev) {
+    firmware_device_t *owned;
+    mutex_lock(&devices_lock);
+    for (owned = devices; owned; owned = owned->next)
+        if (&owned->platform.dev == dev)
+            break;
+    mutex_unlock(&devices_lock);
+    return owned;
+}
+
+static int firmware_memory_equal(const resource_t *old, size_t old_count,
+                                 const resource_t *fresh,
+                                 size_t fresh_count) {
+    if (old_count != fresh_count)
+        return 0;
+    for (size_t i = 0; i < fresh_count; i++)
+        if (old[i].type != fresh[i].type ||
+            old[i].start != fresh[i].start ||
+            old[i].end != fresh[i].end ||
+            old[i].flags != fresh[i].flags)
+            return 0;
+    return 1;
+}
+
+/*
+ * Replace a live firmware device's resource generation.  The driver is
+ * unbound through the normal core teardown before its resource array changes,
+ * then re-registered so probe() sees the new addresses/IRQs.  A failed remove
+ * retains the old binding and generation; the next notification retries.
+ */
+static int firmware_refresh_one(const fw_node_t *node,
+                                firmware_device_t *owned, int *changed) {
+    size_t memory_count = 0, irq_count = 0;
+    int resource_error = 0;
+    uint64_t irq_signature = 0;
+    int rc = firmware_count_resources(node, &memory_count, &irq_count,
+                                      &resource_error, &irq_signature);
+    if (rc)
+        return rc;
+    resource_t *fresh = NULL;
+    rc = firmware_build_resources(node, memory_count, irq_count, &fresh);
+    if (rc)
+        return rc;
+    void *fresh_crs = NULL;
+    size_t fresh_crs_size = 0;
+    rc = firmware_crs_snapshot(node, &fresh_crs, &fresh_crs_size);
+    if (rc) {
+        kfree(fresh);
+        return rc;
+    }
+    device_t *dev = &owned->platform.dev;
+    int differs =
+        owned->memory_count != memory_count ||
+        owned->irq_count != irq_count ||
+        owned->resource_error != resource_error ||
+        owned->irq_signature != irq_signature ||
+        !firmware_memory_equal(dev->res, owned->memory_count, fresh,
+                               memory_count) ||
+        !firmware_crs_equal(owned->crs_snapshot, owned->crs_size, fresh_crs,
+                            fresh_crs_size);
+    if (!differs) {
+        kfree(fresh);
+        kfree(fresh_crs);
+        return 0;
+    }
+
+    rc = device_unregister(dev);
+    if (rc) {
+        kfree(fresh);
+        kfree(fresh_crs);
+        return rc;
+    }
+    resource_t *old_res = dev->res;
+    void *old_crs = owned->crs_snapshot;
+    dev->res = fresh;
+    dev->res_count = (int)(memory_count + irq_count);
+    owned->memory_count = memory_count;
+    owned->irq_count = irq_count;
+    owned->resource_error = resource_error;
+    owned->irq_signature = irq_signature;
+    owned->crs_snapshot = fresh_crs;
+    owned->crs_size = fresh_crs_size;
+    rc = device_register(dev);
+    if (!rc && !dev->drv)
+        driver_manager_device_added(dev);
+    kfree(old_res);
+    kfree(old_crs);
+    if (!rc)
+        (*changed)++;
+    return rc;
+}
+
+/*
+ * Walk a notified firmware subtree.  Existing devices whose _STA became
+ * unavailable are unregistered, newly available ones are registered (even if
+ * an earlier boot skipped them), and changed resources trigger a rebind.
+ * ACPI permits functioning children below a non-present parent, so the walk
+ * descends regardless of the parent's _STA.
+ */
+static int firmware_refresh_node(const fw_node_t *node, device_t *fallback_parent,
+                                 unsigned depth, int *changed) {
+    if (depth > 64) {
+        kerr("[FIRMWARE] %s: refresh depth limit; skipping subtree\n",
+             fw_node_name(node) ? fw_node_name(node) : "?");
+        return 0;
+    }
+    device_t *existing = firmware_device_find(node);
+    int avail = fw_node_available(node);
+    if (avail < 0) {
+        kwarn("[FIRMWARE] %s _STA: %d; retaining current device\n",
+              fw_node_name(node) ? fw_node_name(node) : "?", avail);
+    } else if (!avail) {
+        if (existing) {
+            int rc = device_hotplug(existing, BUS_EVENT_REMOVE);
+            if (rc) {
+                kwarn("[FIRMWARE] %s remove: %d; retained\n",
+                      fw_node_name(node) ? fw_node_name(node) : "?", rc);
+            } else {
+                (*changed)++;
+                device_put(existing);
+                existing = NULL;
+            }
+        }
+    } else if (!existing) {
+        firmware_device_t *created = NULL;
+        int rc = register_node(node, fallback_parent, &created);
+        if (rc < 0) {
+            kwarn("[FIRMWARE] %s hot-add: %d\n",
+                  fw_node_name(node) ? fw_node_name(node) : "?", rc);
+        } else if (created) {
+            (*changed)++;
+            existing = firmware_device_find(node);
+            if (existing && !existing->drv)
+                driver_manager_device_added(existing);
+        }
+    } else {
+        firmware_device_t *owned = firmware_owned_find(existing);
+        if (owned) {
+            int rc = firmware_refresh_one(node, owned, changed);
+            if (rc)
+                kwarn("[FIRMWARE] %s resource refresh: %d; retained\n",
+                      fw_node_name(node) ? fw_node_name(node) : "?", rc);
+        }
+    }
+
+    device_t *child_parent = existing ? existing : fallback_parent;
+    fw_node_t child, previous;
+    int has_previous = 0;
+    int rc;
+    while ((rc = fw_node_next_child(node, has_previous ? &previous : NULL,
+                                    &child)) == 0) {
+        previous = child;
+        has_previous = 1;
+        int child_rc =
+            firmware_refresh_node(&child, child_parent, depth + 1, changed);
+        if (child_rc)
+            kwarn("[FIRMWARE] %s child refresh: %d; continuing\n",
+                  fw_node_name(node) ? fw_node_name(node) : "?", child_rc);
+    }
+    if (rc != -ENOENT)
+        kwarn("[FIRMWARE] %s next child: %d; refresh incomplete\n",
+              fw_node_name(node) ? fw_node_name(node) : "?", rc);
+    if (existing)
+        device_put(existing);
+    return 0;
+}
+
+int firmware_device_refresh(const fw_node_t *root) {
+    if (!fw_node_valid(root))
+        return -EINVAL;
+    device_t *parent = NULL;
+    fw_node_t parent_node;
+    if (!fw_node_parent(root, &parent_node))
+        parent = firmware_device_find(&parent_node);
+    int changed = 0;
+    int rc = firmware_refresh_node(root, parent, 0, &changed);
+    if (parent)
+        device_put(parent);
+    if (rc)
+        return rc;
+    if (changed)
+        kinfo("[FIRMWARE] %s: %d device change(s) from notification\n",
+              fw_node_source(root), changed);
+    return changed;
+}
+
 int firmware_device_enumerate(const fw_node_t *root) {
     if (!fw_node_valid(root))
         return -EINVAL;

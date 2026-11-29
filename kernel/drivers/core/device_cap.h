@@ -62,5 +62,9 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
  * performed by the provider before the call returns. */
 int device_cap_unmap_dma(struct a20_device_cap *cap, struct vmo *vmo);
 int device_cap_owner_pid(const struct a20_device_cap *cap);
+/* True when map_dma() has an IOMMU provider and will return an IOVA.  A false
+ * result means the caller must use an explicitly identity-DMA path; it must
+ * never infer that from a failed map after exposing a raw address. */
+bool device_cap_has_iommu(const struct a20_device_cap *cap);
 
 #endif /* _DRIVERS_CORE_DEVICE_CAP_H */
