@@ -4,6 +4,7 @@
 #include "net/lwip_stack.h"
 #include "net/lwip_concurrency.h"
 #include "net/net_config.h"
+#include "net/netns.h"
 #include "proc/proc.h"
 #include "proc/signal.h"
 #include "core/klog.h"
@@ -2260,7 +2261,8 @@ static int net_namespace_target(net_socket_t *s, const void *addr, size_t len)
         static const uint8_t loopback[16] = { [15] = 1 };
         if (memcmp(in->sin6_addr, loopback, 16)) return -ENETUNREACH;
     } else return -EAFNOSUPPORT;
-    return __atomic_load_n(&s->net_ns->loopback_up, __ATOMIC_ACQUIRE) ? 0 : -ENETUNREACH;
+    return (s->net_ns->netns && a20_netns_loopback_up(s->net_ns->netns))
+               ? 0 : -ENETUNREACH;
 }
 
 
@@ -3297,9 +3299,9 @@ int a20_lwip_transport_bound_device(net_socket_t *s, char name[16])
 
 /* lwIP's current output permits IPv4 fragmentation (DF clear). Expose that
  * actual mode; WANT/DO/PROBE require PMTU/DF plumbing and must not fake success. */
-int a20_lwip_transport_pmtu_discover(net_socket_t *s, int mode, int set)
+int a20_lwip_transport_pmtu_discover(net_socket_t *s, int family, int mode, int set)
 {
-    if (!s || s->domain != AF_INET) return -EOPNOTSUPP;
+    if (!s || s->domain != AF_INET || family != AF_INET) return -EOPNOTSUPP;
 #if IP_FRAG
     return !set || mode == 0 ? 0 : -EOPNOTSUPP;
 #else

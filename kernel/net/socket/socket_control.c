@@ -422,8 +422,8 @@ _Static_assert(__builtin_offsetof(net_socket_t, ipv6_recv_2292_dstopts) -
                "the IPv6 RECV* flags must stay one contiguous run of int: the "
                "Rust option state machine indexes them as such");
 
-int a20_net_option_pmtu(void *sp, int mode, int set) {
-    return net_inet_pmtu_discover((net_socket_t *)sp, mode, set);
+int a20_net_option_pmtu(void *sp, int family, int mode, int set) {
+    return net_inet_pmtu_discover((net_socket_t *)sp, family, mode, set);
 }
 
 static void net_option_view_init(net_socket_t *s, net_option_view_t *v)
@@ -464,6 +464,7 @@ static void net_option_view_init(net_socket_t *s, net_option_view_t *v)
     v->send_timeout_ticks = &s->send_timeout_ticks;
     v->passcred = &s->passcred;
     v->ipv4_recv_pktinfo = &s->ipv4_recv_pktinfo;
+    v->ipv4_recv_tos = &s->ipv4_recv_tos;
     v->peer_pid = &s->peer_pid;
     v->peer_uid = &s->peer_uid;
     v->peer_gid = &s->peer_gid;
@@ -523,8 +524,12 @@ static int net_option_cap_supported(int level, int optname)
         return net_backend_has(NET_CAP_CONGESTION);
     if (level == IPPROTO_IP && optname == 10 /* IP_MTU_DISCOVER */)
         return net_backend_has(NET_CAP_PMTU);
+    if (level == IPPROTO_IPV6 && optname == IPV6_MTU_DISCOVER)
+        return net_backend_has(NET_CAP_PMTU);
     if (level == IPPROTO_IP && optname == 8 /* IP_PKTINFO */)
         return net_backend_has(NET_CAP_PKTINFO);
+    if (level == IPPROTO_IP && optname == IP_RECVTOS)
+        return net_backend_has(NET_CAP_IPV4_RECVTOS);
     if (level == IPPROTO_IPV6 && optname == 49 /* IPV6_RECVPKTINFO */)
         return net_backend_has(NET_CAP_PKTINFO);
     return 1;
@@ -582,6 +587,9 @@ int net_getsockopt_sock(net_socket_t *s, int level, int optname,
         return -ENOTSOCK;
     if (!optval || !optlen)
         return -EINVAL;
+    if (level == IPPROTO_IP && optname == IP_RECVTOS &&
+        !net_option_cap_supported(level, optname))
+        return -ENOPROTOOPT;
     if (level == SOL_SOCKET && optname == 25 /* SO_BINDTODEVICE */) {
         char name[16];
         int result = net_inet_bound_device(s, name);

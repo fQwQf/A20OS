@@ -1,6 +1,7 @@
 # Explicit ownership manifests; never recursively collect backend sources.
 A20_NET_COMMON_SRC := \
     $(KERNEL_DIR)/net/core/backend.c \
+    $(KERNEL_DIR)/net/core/netns.c \
     $(KERNEL_DIR)/net/core/stack.c \
     $(KERNEL_DIR)/net/core/transport.c \
     $(KERNEL_DIR)/net/socket/net_lock_probe.c \

@@ -35,6 +35,8 @@
 #include "abi/native/vmo.h"
 #include "abi/native/vmar.h"
 #include "abi/native/ipc_internal.h"
+#include "security/mls.h"
+#include "security/biba.h"
 #include "abi/native/resource.h"
 #include "channel_recv_txn.h"
 
@@ -83,6 +85,8 @@ extern int64_t a20_handle_lookup_ref_internal(struct a20_ht_internal *ht,
                                                a20_handle_entry_t *out);
 extern int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
 extern uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
+extern uint16_t a20_ht_get_categories(struct a20_ht_internal *ht);
+extern uint32_t a20_ht_get_integrity(struct a20_ht_internal *ht);
 extern void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
 /* Cluster proxy errno mapping (kernel/abi/native/sys_native_cluster.c,
  * docs/zh/cluster/03-kernel-impl.md §1). */
@@ -102,7 +106,8 @@ extern int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
                                                    uint64_t expiry_tick,
                                                    uint32_t remaining_ops,
                                                    uint32_t temporal_flags,
-                                                   uint8_t security_label);
+                                                   uint8_t security_label,
+                                                   uint16_t security_categories);
 extern void a20_object_release(void *object, uint16_t type);
 
 /* ===== IPC (0x0500) ===== */
@@ -322,6 +327,10 @@ int64_t sys_a20_channel_create(const a20_syscall_args_t *args)
         return (h0 < 0) ? h0 : h1;
     }
 
+    uint32_t integrity = a20_ht_get_integrity(ht);
+    a20_channel_ep_raise_integrity(ep0, integrity);
+    a20_channel_ep_raise_integrity(ep1, integrity);
+
     kargs.out_endpoints[0] = (a20_handle_t)h0;
     kargs.out_endpoints[1] = (a20_handle_t)h1;
     if (a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0) {
@@ -350,11 +359,20 @@ int64_t sys_a20_channel_send(const a20_syscall_args_t *args)
                                                A20_RIGHT_WRITE, &entry);
     if (r < 0) return r;
 
-    if (a20_ht_get_label(ht) > entry.security_label) {
+    if (!mls_clearance_access_ok(a20_ht_get_clearance(ht),
+                       entry.security_label, entry.security_categories,
+                       A20_RIGHT_WRITE)) {
         r = -A20_ERR_ACCESS;
         goto out_ep;
     }
     a20_channel_ep_t *ep = (a20_channel_ep_t *)entry.object;
+    /* Biba no write up: a low-integrity sender may not inject into a peer
+     * channel owned by a higher-integrity receiver. */
+    if (!biba_may_write(a20_ht_get_integrity(ht),
+                        a20_channel_peer_integrity(ep))) {
+        r = -A20_ERR_ACCESS;
+        goto out_ep;
+    }
 
     void *kdata = NULL;
     if (kargs.data_len > 0) {
@@ -419,6 +437,7 @@ int64_t sys_a20_channel_send(const a20_syscall_args_t *args)
             hinfos[actual_hcount].remaining_ops = he.remaining_ops;
             hinfos[actual_hcount].temporal_flags = he.temporal_flags;
             hinfos[actual_hcount].security_label = he.security_label;
+            hinfos[actual_hcount].security_categories = he.security_categories;
             actual_hcount++;
             if (hinfos[actual_hcount - 1].transfer_rights == 0) {
                 r = -A20_ERR_ACCESS;
@@ -465,7 +484,9 @@ int64_t sys_a20_channel_recv(const a20_syscall_args_t *args)
                                                A20_RIGHT_READ, &entry);
     if (r < 0) return r;
 
-    if (a20_ht_get_label(ht) < entry.security_label) {
+    if (!mls_clearance_access_ok(a20_ht_get_clearance(ht),
+                       entry.security_label, entry.security_categories,
+                       A20_RIGHT_READ)) {
         r = -A20_ERR_ACCESS;
         goto out_ep;
     }
@@ -522,13 +543,20 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
                                                &entry);
     if (r < 0) return r;
 
-    /* Combined BLP: write requires no-write-down... the send and recv
-     * checks together reduce to label equality with the endpoint. */
-    if (a20_ht_get_label(ht) != entry.security_label) {
+    /* Combined BLP: the lookup below requires READ|WRITE, which in the MLS
+     * lattice means the endpoint classification must equal the clearance. */
+    if (!mls_clearance_access_ok(a20_ht_get_clearance(ht),
+                       entry.security_label, entry.security_categories,
+                       A20_RIGHT_READ | A20_RIGHT_WRITE)) {
         r = -A20_ERR_ACCESS;
         goto out_ep;
     }
     a20_channel_ep_t *ep = (a20_channel_ep_t *)entry.object;
+    if (!biba_may_write(a20_ht_get_integrity(ht),
+                        a20_channel_peer_integrity(ep))) {
+        r = -A20_ERR_ACCESS;
+        goto out_ep;
+    }
 
     /* ---- Send stage (mirrors sys_a20_channel_send) ---- */
     void *kdata = NULL;
@@ -593,6 +621,7 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
             hinfos[actual_hcount].remaining_ops = he.remaining_ops;
             hinfos[actual_hcount].temporal_flags = he.temporal_flags;
             hinfos[actual_hcount].security_label = he.security_label;
+            hinfos[actual_hcount].security_categories = he.security_categories;
             actual_hcount++;
             if (hinfos[actual_hcount - 1].transfer_rights == 0) {
                 r = -A20_ERR_ACCESS;
@@ -631,6 +660,57 @@ out_data:
 out_ep:
     a20_object_release(entry.object, entry.type);
     return r;
+}
+
+/*
+ * channel_peer_creds — identity of the sender of the most recently dequeued
+ * message on this endpoint.
+ *
+ * This is the authentication primitive for the service bus: a registry or
+ * service receiver calls it immediately after channel_recv and gets the
+ * kernel's pid/uid/gid snapshot for that message.  Because the snapshot is
+ * written by recv (not by send), a different sender cannot overwrite it
+ * between the two calls.  valid == 0 means no message has been received yet.
+ */
+int64_t sys_a20_channel_peer_creds(const a20_syscall_args_t *args)
+{
+    a20_peer_creds_args_t *uargs =
+        (a20_peer_creds_args_t *)(uintptr_t)A20_ARG(0);
+    if (!uargs) return -A20_ERR_FAULT;
+    a20_peer_creds_args_t kargs;
+    A20_VALIDATE_AND_COPY(uargs, kargs);
+    if (kargs._reserved != 0)
+        return -A20_ERR_INVALID_ARGUMENT;
+
+    task_t *cur = proc_current();
+    struct a20_ht_internal *ht = task_get_a20_ht(cur);
+    if (!ht) return -A20_ERR_BAD_HANDLE;
+
+    a20_handle_entry_t entry;
+    int64_t r = a20_handle_lookup_ref_internal(ht, kargs.channel,
+                                               A20_OBJ_CHANNEL_ENDPOINT,
+                                               A20_RIGHT_READ, &entry);
+    if (r < 0) return r;
+
+    a20_channel_ep_t *ep = (a20_channel_ep_t *)entry.object;
+    uint64_t flags = spin_lock_irqsave(&ep->lock);
+    kargs.valid = (uint32_t)(ep->last_valid != 0);
+    kargs.pid = (int32_t)ep->last_pid;
+    kargs.uid = (int32_t)ep->last_uid;
+    kargs.euid = (int32_t)ep->last_euid;
+    kargs.gid = (int32_t)ep->last_gid;
+    kargs.egid = (int32_t)ep->last_egid;
+    kargs.ngroups = ep->last_ngroups;
+    for (uint32_t i = 0; i < A20_PEER_CREDS_MAX_GROUPS; i++)
+        kargs.groups[i] = ep->last_groups[i];
+    kargs.cap_effective = ep->last_cap_effective;
+    kargs.cap_permitted = ep->last_cap_permitted;
+    kargs.cap_ambient = ep->last_cap_ambient;
+    spin_unlock_irqrestore(&ep->lock, flags);
+    a20_object_release(entry.object, entry.type);
+
+    return a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0
+        ? -A20_ERR_FAULT : A20_OK;
 }
 
 int64_t sys_a20_event_watch_fs(const a20_syscall_args_t *args)

@@ -38,6 +38,12 @@ const EFBIG: i32 = 27;
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
 const ENOSPC: i32 = 28;
+const EACCES: i32 = 13;
+const EPERM: i32 = 1;
+const CAP_IPC_OWNER: i32 = 15;
+const CAP_SYS_ADMIN: i32 = 21;
+const SEC_DAC_WRITE: u32 = 0o2;
+const SEC_DAC_READ: u32 = 0o4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -85,6 +91,10 @@ unsafe extern "C" {
     fn a20_sysv_sem_txn_pid(context: *mut c_void) -> i32;
     fn a20_sysv_sem_txn_uid(context: *mut c_void) -> u32;
     fn a20_sysv_sem_txn_gid(context: *mut c_void) -> u32;
+    fn a20_sysv_sem_txn_cap(cap: i32) -> i32;
+    fn a20_dac_may_current(obj_uid: u32, obj_cuid: u32, obj_gid: u32,
+                           obj_cgid: u32, mode: u32, need: u32,
+                           owner_only: i32, bypass: i32) -> i32;
     fn a20_sysv_sem_txn_waitq_init(set: *mut c_void);
     fn a20_sysv_sem_txn_copy_to_user(
         context: *mut c_void,
@@ -156,6 +166,21 @@ const _: () = {
     assert!(size_of::<SemInfo>() == 40);
 };
 
+/// SysV semaphore-set permission check, same uid/gid/mode rules as the other
+/// IPC objects.  CAP_IPC_OWNER/CAP_SYS_ADMIN in the initial user namespace
+/// bypass the mode bits.  The mode algebra and group matching live in
+/// kernel/security/dac.c.
+unsafe fn sem_may(set: &SemSet, _context: *mut c_void, write: bool,
+                  owner_only: bool) -> bool {
+    let bypass = (unsafe { a20_sysv_sem_txn_cap(CAP_IPC_OWNER) } != 0 ||
+                  unsafe { a20_sysv_sem_txn_cap(CAP_SYS_ADMIN) } != 0) as i32;
+    let need = if write { SEC_DAC_WRITE } else { SEC_DAC_READ };
+    unsafe {
+        a20_dac_may_current(set.uid, set.cuid, set.gid, set.cgid,
+                            set.mode, need, owner_only as i32, bypass) != 0
+    }
+}
+
 /// Resolve or create a semaphore set while Rust owns namespace/key/id
 /// uniqueness and initializes the ABI-visible set metadata.
 #[no_mangle]
@@ -175,7 +200,9 @@ pub unsafe extern "C" fn a20_sysv_sem_get_txn(
     for index in 0..set_count {
         let set = unsafe { &*sets.add(index) };
         if set.used != 0 && set.namespace_ino == namespace && key != 0 && set.key == key {
-            let result = if semflg & IPC_CREAT != 0 && semflg & IPC_EXCL != 0 {
+            let result = if !unsafe { sem_may(set, context, false, false) } {
+                -EACCES
+            } else if semflg & IPC_CREAT != 0 && semflg & IPC_EXCL != 0 {
                 -EEXIST
             } else if nsems > 0 && nsems > set.nsems {
                 -EINVAL
@@ -277,6 +304,20 @@ pub unsafe extern "C" fn a20_sysv_sem_control_txn(
         unsafe { a20_sysv_sem_txn_unlock(context, flags) };
         return -EINVAL;
     }
+    /* Map each semctl command onto the permission it exercises.  The old
+     * handler checked nothing, so any process in the IPC namespace could
+     * SETVAL/SETALL or delete another user's semaphore set. */
+    let (write, owner_only) = match cmd {
+        IPC_RMID | IPC_SET => (true, true),
+        SETVAL | SETALL => (true, false),
+        GETVAL | GETPID | GETNCNT | GETZCNT | GETALL | IPC_STAT |
+        SEM_STAT | SEM_STAT_ANY => (false, false),
+        _ => (false, false),
+    };
+    if !unsafe { sem_may(set, context, write, owner_only) } {
+        unsafe { a20_sysv_sem_txn_unlock(context, flags) };
+        return if owner_only { -EPERM } else { -EACCES };
+    }
     if semnum < 0 || (semnum >= set.nsems && !matches!(cmd, IPC_RMID | IPC_STAT | SEM_STAT | SEM_STAT_ANY | SEM_INFO)) {
         unsafe { a20_sysv_sem_txn_unlock(context, flags) };
         return -EINVAL;
@@ -315,6 +356,10 @@ pub unsafe extern "C" fn a20_sysv_sem_control_txn(
             let flags = unsafe { a20_sysv_sem_txn_lock(context) };
             let set = unsafe { &mut *sets.add(semid as usize) };
             if set.used == 0 || set.namespace_ino != unsafe { a20_sysv_sem_txn_namespace(context) } { unsafe { a20_sysv_sem_txn_unlock(context, flags) }; return -EINVAL; }
+            if !unsafe { sem_may(set, context, true, false) } {
+                unsafe { a20_sysv_sem_txn_unlock(context, flags) };
+                return -EACCES;
+            }
             set.val[..count].copy_from_slice(&values[..count]);
             set.last_pid = unsafe { a20_sysv_sem_txn_pid(context) };
             unsafe { a20_sysv_sem_txn_unlock(context, flags) };
@@ -329,6 +374,15 @@ pub unsafe extern "C" fn a20_sysv_sem_control_txn(
             let flags = unsafe { a20_sysv_sem_txn_lock(context) };
             let set = unsafe { &mut *sets.add(semid as usize) };
             if set.used == 0 || set.namespace_ino != unsafe { a20_sysv_sem_txn_namespace(context) } { unsafe { a20_sysv_sem_txn_unlock(context, flags) }; return -EINVAL; }
+            if !unsafe { sem_may(set, context, true, true) } {
+                unsafe { a20_sysv_sem_txn_unlock(context, flags) };
+                return -EPERM;
+            }
+            let cap = unsafe { a20_sysv_sem_txn_cap(CAP_SYS_ADMIN) } != 0;
+            if !cap && (ds.perm.uid != set.uid || ds.perm.gid != set.gid) {
+                unsafe { a20_sysv_sem_txn_unlock(context, flags) };
+                return -EPERM;
+            }
             set.uid = ds.perm.uid;
             set.gid = ds.perm.gid;
             set.mode = (set.mode & !0o777) | (ds.perm.mode & 0o777);
@@ -438,6 +492,11 @@ pub unsafe extern "C" fn a20_sysv_sem_timedop_txn(
             return -EINVAL;
         }
         let set = unsafe { &mut *sets.add(semid as usize) };
+        if !unsafe { sem_may(set, context, true, false) } {
+            unsafe { a20_sysv_sem_txn_unlock(context, flags) };
+            unsafe { sem_finish_prepared(waiter) };
+            return -EACCES;
+        }
         let can_apply = match sem_ops_can_apply(set, ops) {
             Err(error) => {
                 unsafe { a20_sysv_sem_txn_unlock(context, flags) };
@@ -615,6 +674,17 @@ mod tests {
     unsafe extern "C" fn a20_sysv_sem_txn_gid(context: *mut c_void) -> u32 {
         unsafe { (*(context as *mut MockSem)).gid }
     }
+
+    /* Existing semaphore transactions are exercised as a privileged caller. */
+    #[no_mangle]
+    unsafe extern "C" fn a20_sysv_sem_txn_cap(_cap: i32) -> i32 { 1 }
+    /* This mock keeps the pre-existing transactions privileged; the shared
+     * DAC algebra is exercised by the SysV SHM policy tests. */
+    #[no_mangle]
+    unsafe extern "C" fn a20_dac_may_current(_obj_uid: u32, _obj_cuid: u32,
+                                             _obj_gid: u32, _obj_cgid: u32,
+                                             _mode: u32, _need: u32,
+                                             _owner_only: i32, _bypass: i32) -> i32 { 1 }
 
     #[no_mangle]
     unsafe extern "C" fn a20_sysv_sem_txn_waitq_init(_set: *mut c_void) {}

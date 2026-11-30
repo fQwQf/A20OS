@@ -157,11 +157,11 @@ int net_inet_recverr(net_socket_t *s, int enable) {
     return (ops && ops->recverr) ? ops->recverr(s, enable) : -EOPNOTSUPP;
 }
 
-int net_inet_pmtu_discover(net_socket_t *s, int mode, int set) {
+int net_inet_pmtu_discover(net_socket_t *s, int family, int mode, int set) {
     const net_endpoint_ops_t *ops = endpoint_ops();
     if (!net_backend_has(NET_CAP_PMTU))
         return -EOPNOTSUPP;
-    return (ops && ops->pmtu) ? ops->pmtu(s, mode, set) : -EOPNOTSUPP;
+    return (ops && ops->pmtu) ? ops->pmtu(s, family, mode, set) : -EOPNOTSUPP;
 }
 
 int net_inet_send_raw_packet(net_socket_t *s, const void *b, size_t n,

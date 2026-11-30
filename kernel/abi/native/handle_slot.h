@@ -20,7 +20,8 @@ int32_t a20_rust_handle_slot_install(a20_handle_entry_t *entry, void *object,
                                      uint64_t expiry_tick,
                                      uint32_t remaining_ops,
                                      uint32_t temporal_flags,
-                                     uint8_t security_label);
+                                     uint8_t security_label,
+                                     uint16_t security_categories);
 int32_t a20_rust_handle_slot_reserve(a20_handle_entry_t *entry);
 int32_t a20_rust_handle_slot_abort(a20_handle_entry_t *entry);
 int32_t a20_rust_handle_slot_commit(a20_handle_entry_t *entry, void *object,
@@ -28,7 +29,8 @@ int32_t a20_rust_handle_slot_commit(a20_handle_entry_t *entry, void *object,
                                     uint64_t expiry_tick,
                                     uint32_t remaining_ops,
                                     uint32_t temporal_flags,
-                                    uint8_t security_label);
+                                    uint8_t security_label,
+                                    uint16_t security_categories);
 int32_t a20_rust_handle_slot_remove(a20_handle_entry_t *entry,
                                     void **object, uint16_t *type);
 int64_t a20_rust_handle_slot_lookup(a20_handle_entry_t *entry,
@@ -45,7 +47,7 @@ int32_t a20_rust_handle_slot_get_temporal(const a20_handle_entry_t *entry,
                                           uint32_t *remaining_ops,
                                           uint32_t *temporal_flags);
 int32_t a20_rust_handle_slot_set_label(a20_handle_entry_t *entry,
-                                       uint8_t label);
+                                       uint8_t label, uint16_t categories);
 /* Returns 1 if AUTO_CLOSE detached an object, 0 if unchanged/marked expired. */
 int32_t a20_rust_handle_slot_expire(a20_handle_entry_t *entry, uint64_t now,
                                     void **object, uint16_t *type);

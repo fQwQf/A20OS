@@ -11,7 +11,7 @@
 #include "core/string.h"
 #include "core/timer.h"
 #include "firmware.h"
-extern const irqchip_ops_t quartz64_zero_gic_ops;
+#include "gicv3_device.h"
 #include "smp_boot.h"
 
 /* UART/GIC/counter/firmware RAM plus the canonical DT SDMMC0 host. */
@@ -76,7 +76,7 @@ static const board_config_t quartz64_zero_board = {
     .name = "quartz64-zero",
     .ram_base = PHYS_MEMORY_BASE,
     .ram_end = PHYS_MEMORY_END,
-    .irqchip = &quartz64_zero_gic_ops,
+    .irqchip = &aarch64_gicv3_ops,
     .timer = &quartz64_zero_timer,
     .smp = NULL,
     .early_init = quartz64_zero_early_init,

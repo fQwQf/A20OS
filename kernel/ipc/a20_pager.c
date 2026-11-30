@@ -27,6 +27,7 @@
 #include "proc/signal.h"
 #include "ipc/ipc.h"
 #include "ipc/objstats.h"
+#include "security/mls.h"
 
 extern int64_t a20_pager_supply_pages_rust(a20_pager_t *pager,
                                             struct vmo *vmo,
@@ -79,7 +80,7 @@ static void pager_watch_peer_closed(void *ctx)
  * message safe (label 0 = lowest) when the Native ABI is absent. */
 __attribute__((weak)) void *task_get_a20_ht(struct task_t *t)
 { (void)t; return NULL; }
-__attribute__((weak)) uint8_t a20_ht_get_label(void *ht)
+__attribute__((weak)) uint32_t a20_ht_get_clearance(void *ht)
 { (void)ht; return 0; }
 
 /* The request channel endpoint is created by a20_pager_create; the peer is
@@ -306,7 +307,9 @@ int a20_pager_request_page(struct vmo *vmo, uint32_t index, int write_access)
                             A20_RIGHT_STAT | A20_RIGHT_CONTROL | A20_RIGHT_DUP |
                             A20_RIGHT_TRANSFER;
     task_t *t = proc_current();
-    hinfo.security_label = t ? a20_ht_get_label(task_get_a20_ht(t)) : 0;
+    uint32_t clearance = t ? a20_ht_get_clearance(task_get_a20_ht(t)) : 0;
+    hinfo.security_label = mls_level(clearance);
+    hinfo.security_categories = mls_categories(clearance);
 
     int rc = a20_channel_send_dwc(pager->requests, &req, sizeof(req), &hinfo, 1,
                                   NULL, A20_MSG_NONBLOCK, 0);

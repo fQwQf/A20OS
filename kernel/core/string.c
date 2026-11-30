@@ -93,8 +93,42 @@ void *memset(void *s, int c, size_t n) {
 
 void *memcpy(void *d, const void *s, size_t n) {
     unsigned char *dp = d; const unsigned char *sp = s;
-    if (n >= 64 && !((uintptr_t)dp & 7) && !((uintptr_t)sp & 7)) {
-        uint64_t *dw = (uint64_t *)dp; const uint64_t *sw = (const uint64_t *)sp;
+    typedef uint64_t copy_word_t __attribute__((__may_alias__));
+#ifdef CONFIG_RISCV64
+    if (n >= 32) {
+        while ((uintptr_t)dp & 7) {
+            *dp++ = *sp++;
+            n--;
+        }
+    }
+    if (n >= 24 && !((uintptr_t)dp & 7) && ((uintptr_t)sp & 7)) {
+        /* Start with one bytewise word so an aligned load can never read
+         * before the source. The upper load must also fit entirely in
+         * the source, including on machines that trap on unaligned access. */
+        for (unsigned i = 0; i < 8; i++)
+            *dp++ = *sp++;
+        n -= 8;
+        unsigned offset = (uintptr_t)sp & 7;
+        unsigned shift = offset * 8;
+        const copy_word_t *words = (const copy_word_t *)((uintptr_t)sp & ~(uintptr_t)7);
+        uint64_t low = *words++;
+        while (n >= 16 - offset) {
+            uint64_t high = *words++;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            *(copy_word_t *)dp = (low >> shift) | (high << (64 - shift));
+#else
+            *(copy_word_t *)dp = (low << shift) | (high >> (64 - shift));
+#endif
+            low = high;
+            dp += 8;
+            sp += 8;
+            n -= 8;
+        }
+    }
+#endif
+    if (n >= 8 && !((uintptr_t)dp & 7) && !((uintptr_t)sp & 7)) {
+        copy_word_t *dw = (copy_word_t *)dp;
+        const copy_word_t *sw = (const copy_word_t *)sp;
         while (n >= 64) {
             dw[0] = sw[0]; dw[1] = sw[1]; dw[2] = sw[2]; dw[3] = sw[3];
             dw[4] = sw[4]; dw[5] = sw[5]; dw[6] = sw[6]; dw[7] = sw[7];
@@ -109,12 +143,6 @@ void *memcpy(void *d, const void *s, size_t n) {
             dw++; sw++; n -= 8;
         }
         dp = (unsigned char *)dw; sp = (const unsigned char *)sw;
-    } else {
-        while (n >= 8 && !((uintptr_t)dp & 7) && !((uintptr_t)sp & 7)) {
-            *(uint64_t *)dp = *(const uint64_t *)sp;
-            if (n == 8) return d;
-            dp += 8; sp += 8; n -= 8;
-        }
     }
     while (n > 1) { *dp++ = *sp++; n--; }
     if (n) *dp = *sp;

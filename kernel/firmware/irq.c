@@ -75,7 +75,13 @@ static int trigger(uint32_t type, uint32_t *flags) {
 }
 static int gic_decode(const fw_reference_t *r, uint32_t *hardware,
                       uint32_t *flags) {
-    if (r->count != 3 || r->args[0] > 1)
+    /* GICv3 may supply a fourth cell. A nonzero value describes a PPI
+     * partition, which needs per-CPU routing that this domain lacks. */
+    if (r->count != 3 &&
+        (r->count != 4 || r->args[3] ||
+         fw_node_match_id(&r->node, "arm,gic-v3") != 1))
+        return -EOPNOTSUPP;
+    if (r->args[0] > 1)
         return -EOPNOTSUPP;
     if ((r->args[0] == 0 && r->args[1] >= 988) ||
         (r->args[0] == 1 && r->args[1] >= 16))

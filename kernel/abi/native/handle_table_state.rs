@@ -28,13 +28,14 @@ extern "C" {
         entry: *mut c_void, object: *mut c_void, object_type: u16, rights: u64,
         expiry_tick: u64, remaining_ops: u32, temporal_flags: u32,
         security_label: u8,
+        security_categories: u16,
     ) -> i32;
     fn a20_rust_handle_slot_reserve(entry: *mut c_void) -> i32;
     fn a20_rust_handle_slot_abort(entry: *mut c_void) -> i32;
     fn a20_rust_handle_slot_commit(
         entry: *mut c_void, object: *mut c_void, object_type: u16, rights: u64,
         expiry_tick: u64, remaining_ops: u32, temporal_flags: u32,
-        security_label: u8,
+        security_label: u8, security_categories: u16,
     ) -> i32;
     fn a20_rust_handle_slot_remove(
         entry: *mut c_void, object: *mut *mut c_void, object_type: *mut u16,
@@ -54,7 +55,8 @@ extern "C" {
         entry: *const c_void, expiry_tick: *mut u64, remaining_ops: *mut u32,
         temporal_flags: *mut u32,
     ) -> i32;
-    fn a20_rust_handle_slot_set_label(entry: *mut c_void, label: u8) -> i32;
+    fn a20_rust_handle_slot_set_label(entry: *mut c_void, label: u8,
+                                      categories: u16) -> i32;
     fn a20_rust_handle_slot_expire(
         entry: *mut c_void, now: u64, object: *mut *mut c_void,
         object_type: *mut u16,
@@ -430,6 +432,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_install(
     remaining_ops: u32,
     temporal_flags: u32,
     security_label: u8,
+    security_categories: u16,
 ) -> i64 {
     let Some(state) = (unsafe { state_mut(opaque) }) else { return ERR_INVALID as i64 };
     if object.is_null() { return ERR_INVALID as i64; }
@@ -443,7 +446,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_install(
     // SAFETY: state lock and slot pointer contract are inherited from caller.
     if unsafe { a20_rust_handle_slot_install(entry_ptr(state, slot), object,
             object_type, rights, expiry_tick, remaining_ops, temporal_flags,
-            security_label) } != 1 {
+            security_label, security_categories) } != 1 {
         clear_bit(state, slot);
         state.free_hint = old_hint;
         return -5;
@@ -462,7 +465,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_install(
 pub unsafe extern "C" fn a20_rust_handle_table_install_at(
     opaque: *mut OpaqueHandleTableState, slot: u32, object: *mut c_void,
     object_type: u16, rights: u64, expiry_tick: u64, remaining_ops: u32,
-    temporal_flags: u32, security_label: u8,
+    temporal_flags: u32, security_label: u8, security_categories: u16,
 ) -> i64 {
     if object.is_null() { return ERR_INVALID as i64; }
     let status = unsafe { reserve_at(opaque, slot) };
@@ -472,7 +475,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_install_at(
     // the matching CLOSING -> ACTIVE transition.
     if unsafe { a20_rust_handle_slot_commit(entry_ptr(state, slot), object,
             object_type, rights, expiry_tick, remaining_ops, temporal_flags,
-            security_label) } == 1 {
+            security_label, security_categories) } == 1 {
         return slot as i64;
     }
     unsafe { abort_slot(opaque, slot); }
@@ -488,7 +491,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_install_at(
 pub unsafe extern "C" fn a20_rust_handle_table_commit(
     opaque: *mut OpaqueHandleTableState, slot: u32, object: *mut c_void,
     object_type: u16, rights: u64, expiry_tick: u64, remaining_ops: u32,
-    temporal_flags: u32, security_label: u8,
+    temporal_flags: u32, security_label: u8, security_categories: u16,
 ) -> i32 {
     let Some(state) = (unsafe { state_mut(opaque) }) else { return ERR_INVALID };
     if slot >= state.capacity || !bit_is_set(state, slot) || object.is_null() {
@@ -497,7 +500,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_commit(
     // SAFETY: caller holds table lock and owns object transfer on success.
     if unsafe { a20_rust_handle_slot_commit(entry_ptr(state, slot), object,
         object_type, rights, expiry_tick, remaining_ops, temporal_flags,
-        security_label) } == 1 {
+        security_label, security_categories) } == 1 {
         0
     } else {
         ERR_INVALID
@@ -610,10 +613,12 @@ pub unsafe extern "C" fn a20_rust_handle_table_get_temporal(
 /// Caller holds table lock and state is live.
 pub unsafe extern "C" fn a20_rust_handle_table_set_label(
     opaque: *mut OpaqueHandleTableState, slot: u32, label: u8,
+    categories: u16,
 ) -> i32 {
     let Some(state) = (unsafe { state_mut(opaque) }) else { return ERR_INVALID };
     if slot >= state.capacity || !bit_is_set(state, slot) { return -5; }
-    unsafe { a20_rust_handle_slot_set_label(entry_ptr(state, slot), label) }
+    unsafe { a20_rust_handle_slot_set_label(entry_ptr(state, slot), label,
+                                             categories) }
 }
 
 #[no_mangle]

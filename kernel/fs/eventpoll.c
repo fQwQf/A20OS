@@ -16,7 +16,6 @@
 #include "proc/signal.h"
 
 
-#define EPOLL_MAX_FDS  1024
 #define EPOLL_MAX_NESTING 4
 #define EPOLL_WORD_BITS (sizeof(unsigned long) * 8)
 #define EPOLL_READY_WORDS ((EPOLL_MAX_FDS + EPOLL_WORD_BITS - 1) / EPOLL_WORD_BITS)

@@ -141,6 +141,7 @@ void signal_init(signal_state_t *ss) {
     spin_init(&ss->lock);
     spin_set_debug(&ss->lock, "signal_state", ss);
     wait_queue_init(&ss->readiness_waiters);
+    ss->rlim_fsize[0] = ss->rlim_fsize[1] = UINT64_MAX;
 }
 
 /* Copy the signal state, so that fork inherits the parent's handlers. */
@@ -152,6 +153,7 @@ void signal_copy(const signal_state_t *src, signal_state_t *dst) {
     uint64_t flags = spin_lock_irqsave(&mutable_src->lock);
     memcpy(dst->actions, src->actions, sizeof(dst->actions));
     dst->rlim_core = src->rlim_core;
+    memcpy(dst->rlim_fsize, src->rlim_fsize, sizeof(dst->rlim_fsize));
     spin_unlock_irqrestore(&mutable_src->lock, flags);
 }
 
@@ -186,6 +188,34 @@ static int signal_action_fatal_locked(task_t *t, signal_state_t *ss,
                                    signum);
 }
 
+
+/* tasklist_lock and ss->lock protect membership and waiter registration. */
+static task_t *signal_group_recipient_locked(task_t *target, signal_state_t *ss,
+                                             int signum)
+{
+    uint64_t bit = signal_mask_bit(signum);
+    uint64_t handler = ss->actions[signum].sa_handler;
+    /* Park and wait paths take park_lock before the signal lock. State here
+     * only guides wakeup selection; the signal itself stays group-pending. */
+    if (__atomic_load_n(&target->state, __ATOMIC_ACQUIRE) != PROC_ZOMBIE &&
+        (a20_signal_action_deliverable(target->sig_blocked, handler, signum) ||
+         (target->sigwait_active && (target->sigwait_mask & bit))))
+        return target;
+
+    task_t *leader = target->tg_leader ? target->tg_leader : target;
+    task_t *blocked = NULL;
+    for (task_t *member = leader; member; member = member->tg_next) {
+        int state = __atomic_load_n(&member->state, __ATOMIC_ACQUIRE);
+        if (state == PROC_UNUSED || state == PROC_ZOMBIE || member->signals != ss)
+            continue;
+        if ((member->sigwait_active && (member->sigwait_mask & bit)) ||
+            a20_signal_action_deliverable(member->sig_blocked, handler, signum))
+            return member;
+        if (!blocked && (member->sig_blocked & bit))
+            blocked = member;
+    }
+    return blocked ? blocked : target;
+}
 
 static int signal_queue_one(task_t *t, int signum, const void *info,
                              size_t info_size, int thread_directed)
@@ -233,7 +263,16 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
         if (!candidate) return -ENOMEM;
         memset(candidate, 0, sizeof(*candidate));
     }
+    task_t *recipient_ref = NULL;
+    uint64_t list_flags = 0;
+    if (!thread_directed && is_user)
+        list_flags = spin_lock_irqsave(&tasklist_lock);
     uint64_t flags = spin_lock_irqsave(&ss->lock);
+    if (!thread_directed && is_user) {
+        task_t *recipient = signal_group_recipient_locked(t, ss, signum);
+        if (recipient != t && (recipient_ref = proc_get(recipient)))
+            t = recipient_ref;
+    }
     /* Rust owns the whole queue transaction: generation-cancel in both
      * scopes, discard decision, coalescing + siginfo write, pending bit.
      * The C side contributes only the lock and the lazy object install. */
@@ -255,10 +294,14 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
     sigwait_match = result.sigwait_match;
     int discarded = result.discard;
     spin_unlock_irqrestore(&ss->lock, flags);
+    if (!thread_directed && is_user)
+        spin_unlock_irqrestore(&tasklist_lock, list_flags);
 
     kfree(candidate);
-    if (discarded)
+    if (discarded) {
+        if (recipient_ref) proc_put(recipient_ref);
         return 0;
+    }
 
     wait_queue_wake_all(&ss->readiness_waiters, 0, PROC_WAKE_EVENT);
 
@@ -281,6 +324,7 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
 
     if (!is_user && t == proc_current())
         signal_deliver();
+    if (recipient_ref) proc_put(recipient_ref);
     return 0;
 }
 
@@ -554,6 +598,13 @@ int signal_send_task(void *task, int signum)
     if (signum <= 0 || signum >= NSIG)
         return -EINVAL;
     return signal_queue_task((task_t *)task, signum, NULL, 0, 0);
+}
+
+int signal_send_thread_task(void *task, int signum)
+{
+    if (signum <= 0 || signum >= NSIG)
+        return -EINVAL;
+    return signal_queue_task((task_t *)task, signum, NULL, 0, 1);
 }
 
 int signal_task_blocks_or_ignores(void *task, int sig) {
@@ -836,6 +887,40 @@ void signal_task_set_rlim_core(void *task, uint64_t soft)
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     ss->rlim_core = soft;
     spin_unlock_irqrestore(&ss->lock, flags);
+}
+
+void signal_task_get_rlim_fsize(void *task, uint64_t pair[2])
+{
+    task_t *t = task;
+    if (!t || !t->signals) {
+        pair[0] = pair[1] = UINT64_MAX;
+        return;
+    }
+    signal_state_t *ss = t->signals;
+    uint64_t flags = spin_lock_irqsave(&ss->lock);
+    memcpy(pair, ss->rlim_fsize, sizeof(ss->rlim_fsize));
+    spin_unlock_irqrestore(&ss->lock, flags);
+}
+
+int signal_task_set_rlim_fsize(void *task, uint64_t soft, uint64_t hard)
+{
+    task_t *t = task;
+    if (soft > hard)
+        return -EINVAL;
+    if (!t || !t->signals)
+        return -ESRCH;
+    bool can_raise = userns_capable(proc_current(), userns_init_ns(), CAP_SYS_RESOURCE);
+    signal_state_t *ss = t->signals;
+    uint64_t flags = spin_lock_irqsave(&ss->lock);
+    int ret = 0;
+    if (hard > ss->rlim_fsize[1] && !can_raise) {
+        ret = -EPERM;
+    } else {
+        ss->rlim_fsize[0] = soft;
+        ss->rlim_fsize[1] = hard;
+    }
+    spin_unlock_irqrestore(&ss->lock, flags);
+    return ret;
 }
 
 /* Deliver a signal.  Used by kernel threads. */

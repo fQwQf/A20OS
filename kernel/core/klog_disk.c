@@ -50,6 +50,7 @@ static uint64_t g_bytes;
 static uint64_t g_last_fsync_tick;
 static int g_ready;
 static int g_full;
+static bool g_quiesced;
 static const char *g_state = "booting";
 static int g_diag_write;
 static int g_diag_current;
@@ -136,7 +137,7 @@ static int write_text_once(const char *path, const char *text) {
     if (fd < 0)
         return fd;
     size_t len = strlen(text);
-    int r = vfs_write(fd, text, len);
+    int r = vfs_kernel_write(fd, text, len);
     if (r >= 0)
         (void)vfs_fsync(fd);
     vfs_close(fd);
@@ -168,7 +169,7 @@ static void write_current(const char *state) {
      * leave the tail of a longer "booting" behind. */
     n = (int)sizeof(buf);
     (void)vfs_lseek_vfile(g_current_vf, 0, SEEK_SET);
-    int wr = vfs_write_file(g_current_vf, buf, (size_t)n);
+    int wr = vfs_kernel_write_file(g_current_vf, buf, (size_t)n);
     if (wr < 0 || wr != n) {
         __atomic_store_n(&g_io_error, wr < 0 ? wr : -EIO, __ATOMIC_RELEASE);
         if (!g_diag_current) kerr("[LOG] CURRENT write incomplete: %d/%d\n", wr, n);
@@ -293,12 +294,12 @@ static int flush_batch(const char *buf, size_t len) {
         static const char tail[] =
             "{\"v\":1,\"lvl\":\"warn\",\"src\":\"A20LOG\","
             "\"msg\":\"log size cap reached; further records dropped\"}\n";
-        (void)vfs_write_file(g_boot_vf, tail, sizeof(tail) - 1);
+        (void)vfs_kernel_write_file(g_boot_vf, tail, sizeof(tail) - 1);
         g_full = 1;
         return 0;
     }
     (void)vfs_lseek_vfile(g_boot_vf, 0, SEEK_END);
-    int r = vfs_write_file(g_boot_vf, buf, len);
+    int r = vfs_kernel_write_file(g_boot_vf, buf, len);
     if (r > 0)
         g_bytes += (uint64_t)r;
     if (r < 0 || (size_t)r != len) {
@@ -375,10 +376,11 @@ static void klog_disk_drain_locked(int force) {
 }
 
 static void klog_disk_drain(int force) {
-    if (!g_ready || g_full)
+    if (!g_ready)
         return;
     mutex_lock(&g_disk_lock);
-    klog_disk_drain_locked(force);
+    if (!g_quiesced)
+        klog_disk_drain_locked(force);
     mutex_unlock(&g_disk_lock);
 }
 
@@ -393,10 +395,15 @@ void klog_disk_panic(void) {
      * failed trylock must not turn the panic into a deadlock. */
     if (!mutex_trylock(&g_disk_lock))
         return;
-    klog_disk_drain_locked(1);
-    g_state = "panic";
-    write_current(g_state);
-    klog_sync_file(g_boot_vf);
+    if (!g_quiesced) {
+        g_state = "panic";
+        if (g_full) {
+            klog_sync_file(g_boot_vf);
+            write_current(g_state);
+        } else {
+            klog_disk_drain_locked(1);
+        }
+    }
     mutex_unlock(&g_disk_lock);
 }
 
@@ -407,22 +414,34 @@ void klog_disk_poll(void) {
 void klog_disk_mark_ready(void) {
     if (!g_ready)
         return;
-    klog_disk_sync();
     mutex_lock(&g_disk_lock);
+    g_quiesced = false;
     g_state = "ready";
-    write_current(g_state);
-    klog_sync_file(g_boot_vf);
+    if (g_full) {
+        klog_sync_file(g_boot_vf);
+        write_current(g_state);
+    } else {
+        klog_disk_drain_locked(1);
+    }
     mutex_unlock(&g_disk_lock);
 }
 
 void klog_disk_mark_clean(void) {
     if (!g_ready)
         return;
-    klog_disk_sync();
     mutex_lock(&g_disk_lock);
-    g_state = "clean";
-    write_current(g_state);
-    klog_sync_file(g_boot_vf);
+    if (!g_quiesced) {
+        /* Publish the final log and CURRENT while VFS admits writes. Keep
+         * the background drain stopped until an aborted shutdown resumes it. */
+        g_state = "clean";
+        if (g_full) {
+            klog_sync_file(g_boot_vf);
+            write_current(g_state);
+        } else {
+            klog_disk_drain_locked(1);
+        }
+        g_quiesced = true;
+    }
     mutex_unlock(&g_disk_lock);
 }
 

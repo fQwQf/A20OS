@@ -15,8 +15,9 @@
 #include "core/lock.h"
 #include "core/string.h"
 #include "fs/fdtable.h"
-#include "ipc/envelope.h"
-#include "ipc/envelope_acquire_race_test.h"
+#include "security/envelope.h"
+#include "security/envelope_acquire_race_test.h"
+#include "security/audit.h"
 #include "ipc/ipc.h"
 #include "ipc/channel_fd.h"
 #include "proc/checkpoint.h"
@@ -107,7 +108,7 @@ int64_t sys_a20_driver_activate(const linux_syscall_args_t *args)
     task_t *t = proc_current();
     if (!t)
         return -ESRCH;
-    if (!proc_has_cap(t, CAP_SYS_MODULE) && t->cred.euid != 0)
+    if (!proc_has_cap(t, CAP_SYS_MODULE))
         return -EPERM;
     const char *uname = (const char *)(uintptr_t)args->arg[0];
     if (!uname)
@@ -205,6 +206,49 @@ int64_t sys_a20_envelope_audit(const linux_syscall_args_t *args)
 {
     extern int64_t env_audit(struct a20_env_audit *out);
     return env_audit((struct a20_env_audit *)(uintptr_t)args->arg[0]);
+}
+
+/* Linux-ABI view of the security audit ring.  The Native ABI serves the same
+ * queue through a20_security_audit_read; this extension exists so ordinary
+ * Linux programs (and the in-guest audit probe) can consume it with syscall().
+ * Requires CAP_AUDIT_READ (or CAP_SYS_ADMIN); bounded and non-blocking. */
+int64_t sys_a20_audit_read(const linux_syscall_args_t *args)
+{
+    void *uargs = (void *)(uintptr_t)args->arg[0];
+    if (!uargs)
+        return -EFAULT;
+    a20_audit_read_args_t kargs;
+    if (copy_from_user(&kargs, uargs, sizeof(kargs)) < 0)
+        return -EFAULT;
+    _Static_assert(sizeof(a20_audit_event_t) == sizeof(sec_audit_event_t),
+                   "audit event ABI drift");
+    if (kargs.size < sizeof(kargs) || kargs.version != 1 ||
+        kargs.flags != 0 || kargs.max_events == 0 ||
+        kargs.max_events > 64 || kargs.events == 0)
+        return -EINVAL;
+    task_t *cur = proc_current();
+    if (!sec_audit_read_allowed(cur))
+        return -EACCES;
+
+    size_t bytes = (size_t)kargs.max_events * sizeof(sec_audit_event_t);
+    sec_audit_event_t *events = kmalloc(bytes);
+    if (!events)
+        return -ENOMEM;
+    uint32_t lost = 0;
+    uint32_t count = sec_audit_snapshot(events, kargs.max_events,
+                                        kargs.after_seq, &lost);
+    if (count &&
+        copy_to_user((void *)(uintptr_t)kargs.events, events,
+                     (size_t)count * sizeof(sec_audit_event_t)) < 0) {
+        kfree(events);
+        return -EFAULT;
+    }
+    kfree(events);
+    kargs.count = count;
+    kargs.lost = lost;
+    if (copy_to_user(uargs, &kargs, sizeof(kargs)) < 0)
+        return -EFAULT;
+    return 0;
 }
 
 /* Test-only deterministic injection at the descriptor-install/mediation
@@ -349,10 +393,14 @@ static hyp_vcpu_t *hyp_bridge_vcpu(int64_t id)
 
 /* Guest creation and execution are host-level authority with no envelope
  * delegation or resource accounting contract.  Deny the entire hyp_* syscall
- * family before validating arguments, probing hardware, or looking up slots. */
+ * family before validating arguments, probing hardware, or looking up slots.
+ * Being outside an Envelope is not authority by itself: the caller also needs
+ * CAP_SYS_ADMIN in the initial user namespace, which is what owning EL2 and
+ * the guest's pinned memory actually requires. */
 static int hyp_envelope_denied(void)
 {
-    return env_active(proc_current());
+    task_t *t = proc_current();
+    return env_active(t) || !t || !proc_has_cap(t, CAP_SYS_ADMIN);
 }
 
 /* SYS_hyp_vm_create(mem_size) -> vm id >= 0, or a negative errno. */

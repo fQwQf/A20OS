@@ -2,6 +2,7 @@
 #include "syscall_impl.h"
 #include "core/version.h"
 #include "mm/frame.h"
+#include "security/audit.h"
 
 #define LINUX_GRND_NONBLOCK 0x0001U
 #define LINUX_GRND_RANDOM   0x0002U
@@ -114,6 +115,8 @@ int64_t sys_setgroups(size_t size, const int *list) {
     for (size_t i = 0; i < size; i++)
         t->cred.groups[i] = kg[i];
     t->cred.ngroups = (int)size;
+    sec_audit_log(SEC_AUDIT_SETGROUPS, 0, (uint64_t)size, 0);
+    cred_snapshot_publish(t);
     return 0;
 }
 
@@ -167,6 +170,15 @@ static int64_t syslog_read_ring(char *buf, int len, int clear_after)
 }
 
 int64_t sys_syslog(int type, char *buf, int len) {
+    /* OPEN/CLOSE are bookkeeping; every other operation reads the kernel log,
+     * clears it, or changes console verbosity.  Linux gates those on CAP_SYSLOG
+     * (CAP_SYS_ADMIN also suffices for compatibility).  The old handler let any
+     * process dump the ring buffer and silence the console. */
+    if (type != 0 && type != 1) {
+        task_t *t = proc_current();
+        if (!t || (!proc_has_cap(t, CAP_SYSLOG) && !proc_has_cap(t, CAP_SYS_ADMIN)))
+            return -EPERM;
+    }
     switch (type) {
     case 0: /* CLOSE */
     case 1: /* OPEN */

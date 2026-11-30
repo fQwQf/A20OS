@@ -2794,9 +2794,10 @@ int ext4_block_truncate_checked(ext4_sb_info_t *sb, uint32_t ino,
     if (!sb || !inode)
         return -EOPNOTSUPP;
     if (ext4_is_inconsistent(sb)) return -117;
-    /* FIFOs have no on-disk payload or extent tree. Their live bytes belong
-     * to the VFS pipe ring; final unlink only reclaims inode metadata. */
-    if ((inode->i_mode & S_IFMT) == S_IFIFO &&
+    /* FIFO and socket data live in memory. Their empty on-disk inodes have
+     * no extent tree to walk during final unlink or orphan recovery. */
+    uint16_t type = inode->i_mode & S_IFMT;
+    if ((type == S_IFIFO || type == S_IFSOCK) &&
         !(inode->i_flags & EXT4_EXTENTS_FL) &&
         ext4_inode_size(inode) == 0 && inode->i_blocks_lo == 0)
         return 0;
@@ -2804,7 +2805,7 @@ int ext4_block_truncate_checked(ext4_sb_info_t *sb, uint32_t ino,
      * Firefox's profile lock is one such inode. There are no data blocks to
      * reclaim; interpreting its target as a tree stranded it on the orphan
      * chain and made the next mount fail with EOPNOTSUPP. */
-    if ((inode->i_mode & S_IFMT) == S_IFLNK &&
+    if (type == S_IFLNK &&
         !(inode->i_flags & EXT4_EXTENTS_FL) &&
         ext4_inode_size(inode) <= sizeof(inode->i_block) &&
         inode->i_blocks_lo == 0)

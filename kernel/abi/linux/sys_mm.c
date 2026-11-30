@@ -25,12 +25,24 @@ int64_t sys_brk(uint64_t addr) {
 }
 
 int64_t sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, int64_t off) {
+    const int sharing_mask = 0x0f;
+    const int shared_validate = 0x03;
+    int sharing = flags & sharing_mask;
     if (!(flags & MAP_ANONYMOUS) && (int64_t)(long)off != off) return -EOVERFLOW;
-    if ((flags & (MAP_SHARED | MAP_PRIVATE)) == 0 ||
-        (flags & (MAP_SHARED | MAP_PRIVATE)) == (MAP_SHARED | MAP_PRIVATE)) {
+    if (len == 0) return -EINVAL;
+    if (sharing == shared_validate) {
+        if (flags & MAP_ANONYMOUS)
+            return -EINVAL;
+        /* A validated request must never mistake a regular file mapping
+         * for MAP_SYNC persistent memory. */
+        const int supported = sharing_mask | MAP_FIXED | MAP_FIXED_NOREPLACE |
+                              MAP_POPULATE | MAP_STACK | MAP_HUGETLB;
+        if (flags & ~supported)
+            return -EOPNOTSUPP;
+        flags = (flags & ~sharing_mask) | MAP_SHARED;
+    } else if (sharing != MAP_SHARED && sharing != MAP_PRIVATE) {
         return -EINVAL;
     }
-    if (len == 0) return -EINVAL;
 
     int gfd = fd;
     if (!(flags & MAP_ANONYMOUS)) {

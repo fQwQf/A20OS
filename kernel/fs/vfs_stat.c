@@ -3,6 +3,7 @@
 #include "fs/vfs/path.h"
 #include "fs/vfs/stat_perm.h"
 #include "fs/vfs/mount.h"
+#include "fs/vfs/mntns.h"
 #include "fs/file.h"
 #include "fs/fdtable.h"
 #include "fs/page_cache.h"
@@ -163,23 +164,15 @@ int vfs_faccessat2(int dirfd, const char *path, int mode, int flags) {
                                             : (cur ? (uint32_t)cur->cred.uid : 0);
         uint32_t gid = (flags & AT_EACCESS) ? (cur ? (uint32_t)cur->cred.egid : 0)
                                             : (cur ? (uint32_t)cur->cred.gid : 0);
-        /* access() uses real uid/gid without capability bypass unless AT_EACCESS */
+        /* access(X_OK) is a permission-bit check.  Recognising a shebang
+         * here and answering "executable" for a file with no execute bits
+         * made access(2) disagree with execve(2)'s own check and trained
+         * callers to try files the kernel would then refuse.  Scripts follow
+         * the same rule as every other file: they need an execute bit. */
         if (flags & AT_EACCESS)
             r = vfs_mode_has_perm_ids(st.st_mode, st.st_uid, st.st_gid, uid, gid, mode);
         else
             r = vfs_mode_has_perm_ids_nocap(st.st_mode, st.st_uid, st.st_gid, uid, gid, mode);
-        if (r == -EACCES && mode == X_OK &&
-            (st.st_mode & S_IFMT) == S_IFREG &&
-            !(st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))) {
-            int fd = vfs_open(path, O_RDONLY, 0);
-            if (fd >= 0) {
-                char magic[2];
-                int n = vfs_read(fd, magic, sizeof(magic));
-                vfs_close(fd);
-                if (n >= 2 && magic[0] == '#' && magic[1] == '!')
-                    r = 0;
-            }
-        }
     }
     vnode_put(vn);
     return r;
@@ -232,13 +225,21 @@ static int vfs_chown_vnode(vnode_t *vn, int uid, int gid) {
     kstat_t st;
     int r = vfs_vnode_stat(vn, &st);
     if (r < 0) return r;
-    if (vn->mnt && (vn->mnt->flags & 1))
+    if (vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY))
         return -EROFS;
 
     if (!proc_has_cap(cur, CAP_CHOWN)) {
+        /* Two separate requirements, both from setattr_prepare(): the caller
+         * must be the file's owner, and a named uid must be the one already
+         * stored.  The old code checked only the second, so any user who
+         * passed the current owner's uid as the "new" uid got through and the
+         * backend chown() still cleared S_ISUID/S_ISGID and touched ctime on
+         * a file they did not own. */
+        if (!cur || (uint32_t)cur->cred.fsuid != st.st_uid)
+            return -EPERM;
         if (uid != -1 && (uint32_t)uid != st.st_uid)
             return -EPERM;
-        if (gid != -1 && !((uint32_t)cur->cred.fsuid == st.st_uid && vfs_task_in_group(cur, (uint32_t)gid)))
+        if (gid != -1 && !vfs_task_in_group(cur, (uint32_t)gid))
             return -EPERM;
     }
     if (vn->ops && vn->ops->chown) {
@@ -267,33 +268,48 @@ int vfs_fchown(int fd, int uid, int gid) {
     return r;
 }
 
+static int vfs_update_times(vnode_t *vn, const uint64_t times[4])
+{
+    if (times && times[1] == LINUX_UTIME_OMIT && times[3] == LINUX_UTIME_OMIT)
+        return 0;
+    if (vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY))
+        return -EROFS;
+    bool current = !times ||
+                   (times[1] == LINUX_UTIME_NOW && times[3] == LINUX_UTIME_NOW);
+    if (!vfs_current_owns(vn)) {
+        if (!current)
+            return -EPERM;
+        int ret = vfs_vnode_permission(vn, W_OK);
+        if (ret < 0)
+            return ret;
+    }
+    return vfs_set_times(vn, times);
+}
+
 int vfs_utimensat(int dirfd, const char *path, const uint64_t times[4], int flags) {
     (void)dirfd;
     if (!path) return -EFAULT;
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -EINVAL;
-    vnode_t *vn = (flags & AT_SYMLINK_NOFOLLOW) ? vfs_resolve_no_follow_final(path) : vfs_resolve(path);
-    if (!vn) return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
-    if (vfs_vnode_permission(vn, W_OK) < 0 && !vfs_current_owns(vn)) {
+    int r = mntns_mutation_enter();
+    if (r < 0) return r;
+    vnode_t *vn = (flags & AT_SYMLINK_NOFOLLOW)
+                      ? vfs_resolve_no_follow_final(path) : vfs_resolve(path);
+    if (vn) {
+        r = vfs_update_times(vn, times);
         vnode_put(vn);
-        return -EACCES;
+    } else {
+        r = vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
     }
-    int r = vfs_set_times(vn, times);
-    vnode_put(vn);
+    mntns_mutation_leave();
     return r;
 }
 
 int vfs_futimens(int fd, const uint64_t times[4]) {
+    int r = mntns_mutation_enter();
+    if (r < 0) return r;
     vfile_t *vf = vfs_get_file_ref(fd);
-    if (!vf || !vf->vnode) {
-        vfs_put_file_ref(fd, vf);
-        return -EBADF;
-    }
-    vnode_t *vn = vf->vnode;
-    int r;
-    if (vfs_vnode_permission(vn, W_OK) < 0 && !vfs_current_owns(vn))
-        r = -EACCES;
-    else
-        r = vfs_set_times(vn, times);
+    r = vf && vf->vnode ? vfs_update_times(vf->vnode, times) : -EBADF;
     vfs_put_file_ref(fd, vf);
+    mntns_mutation_leave();
     return r;
 }

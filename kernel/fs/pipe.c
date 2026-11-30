@@ -11,7 +11,7 @@
 #include "proc/proc.h"
 #include "proc/signal.h"
 #include "ipc/ipc.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 
 #define PIPE_DEFAULT_SIZE (16 * PIPE_BUF_SIZE)
 

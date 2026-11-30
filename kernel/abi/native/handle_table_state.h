@@ -34,15 +34,18 @@ int32_t a20_rust_handle_table_reserve_many(
 int64_t a20_rust_handle_table_install(
     a20_rust_handle_table_state_t *state, void *object, uint16_t object_type,
     uint64_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
-    uint32_t temporal_flags, uint8_t security_label);
+    uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
 int64_t a20_rust_handle_table_install_at(
     a20_rust_handle_table_state_t *state, uint32_t slot, void *object,
     uint16_t object_type, uint64_t rights, uint64_t expiry_tick,
-    uint32_t remaining_ops, uint32_t temporal_flags, uint8_t security_label);
+    uint32_t remaining_ops, uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
 int32_t a20_rust_handle_table_commit(
     a20_rust_handle_table_state_t *state, uint32_t slot, void *object,
     uint16_t object_type, uint64_t rights, uint64_t expiry_tick,
-    uint32_t remaining_ops, uint32_t temporal_flags, uint8_t security_label);
+    uint32_t remaining_ops, uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
 uint32_t a20_rust_handle_table_abort_many(
     a20_rust_handle_table_state_t *state, const uint32_t *slots, uint32_t count);
 int32_t a20_rust_handle_table_remove(
@@ -58,7 +61,8 @@ int32_t a20_rust_handle_table_get_temporal(
     a20_rust_handle_table_state_t *state, uint32_t slot, uint64_t *expiry_tick,
     uint32_t *remaining_ops, uint32_t *temporal_flags);
 int32_t a20_rust_handle_table_set_label(
-    a20_rust_handle_table_state_t *state, uint32_t slot, uint8_t label);
+    a20_rust_handle_table_state_t *state, uint32_t slot, uint8_t label,
+    uint16_t categories);
 int32_t a20_rust_handle_table_expire(
     a20_rust_handle_table_state_t *state, uint32_t slot, uint64_t now,
     void **object, uint16_t *object_type);

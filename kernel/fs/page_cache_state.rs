@@ -108,11 +108,12 @@ pub struct PageCachePage {
 }
 
 /// Leading fields of `vnode_t` the page cache state model reads.  The C adapter
-/// asserts `ino == 0`, `mnt == 48`, `cache_pages == 72` (LP64) / `36`/`48`
+/// asserts `ino == 0`, `mnt == 56`, `cache_pages == 80` (LP64) / `44`/`56`
 /// (ILP32) so this mirror can never silently drift.
 #[repr(C)]
 pub struct VnodeHead {
     pub ino: u64,
+    pub generation: u64,
     pub vtype: c_int,
     pub mode: u32,
     pub uid: u32,
@@ -2021,6 +2022,9 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
     if context.is_null() { return -22; }
     if count==0 || start>=file_size { return 0; }
     let count=core::cmp::min(count,file_size-start);
+    let hint = resumes(context, start as u64);
+    let read_limit = if hint > 0 { file_size } else { start + count };
+    let last_page = ((read_limit - 1) / PAGE_SIZE) as u64;
     let mut done=0usize;
     while done<count {
         if let Some(read_cached) = try_read {
@@ -2028,7 +2032,6 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
             let cached = read_cached(context, start + done, dst, count - done);
             if cached != 0 {
                 done += cached;
-                record(context, ((start + done - 1) / PAGE_SIZE) as u64);
                 if done == count { break; }
             }
         }
@@ -2042,11 +2045,20 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
         let page=get(context,index,1);
         if page.is_null() { break; }
         if ready(context,page)==0 {
-            let r=if resumes(context,index)!=0 { readahead(context,page,file_size) }
-                 else { fill(context,page) };
-            if r<0 { put(context,page); return if done==0 {r as isize} else {done as isize}; }
+            let r = if hint >= 0 && index < last_page &&
+                readahead(context, page, read_limit) >= 0 {
+                0
+            } else {
+                // Failure elsewhere in the batch is not an error for
+                // this page. Retry the demanded page on its own.
+                fill(context, page)
+            };
+            if r < 0 {
+                put(context, page);
+                if done == 0 { return r as isize; }
+                break;
+            }
         }
-        record(context,index);
         if !dst.is_null() {
             core::ptr::copy_nonoverlapping((*page).data.cast::<u8>().add(page_off), dst, chunk);
         }
@@ -2054,8 +2066,10 @@ pub unsafe extern "C" fn a20_pagecache_read_transaction(
         done+=chunk;
     }
     if done > 0 {
+        let end = (start + done) as u64;
+        if hint >= 0 { record(context, end); }
         if let Some(seek) = seek {
-            seek(context, (start + done) as u64);
+            seek(context, end);
         }
     }
     done as isize
@@ -2250,6 +2264,7 @@ mod tests {
     fn mk_vn() -> VnodeHead {
         VnodeHead {
             ino: 0,
+            generation: 0,
             vtype: 0,
             mode: 0,
             uid: 0,
@@ -2496,6 +2511,7 @@ mod tests {
         fills: usize,
         records: usize,
         seek: u64,
+        read_limit: usize,
         locked: usize,
         unlocked: usize,
         commits: usize,
@@ -2526,7 +2542,10 @@ mod tests {
         unsafe { (*(ctx as *mut FileHarness)).fills+=1; (*p).uptodate=1; }
         0
     }
-    extern "C" fn file_readahead(_: *mut c_void,_:*mut PageCachePage,_:usize)->c_int { 0 }
+    extern "C" fn file_readahead(ctx: *mut c_void, _: *mut PageCachePage, limit: usize) -> c_int {
+        unsafe { (*(ctx as *mut FileHarness)).read_limit = limit; }
+        -5
+    }
     extern "C" fn file_resumes(_: *mut c_void,_:u64)->c_int { 0 }
     extern "C" fn file_record(ctx:*mut c_void,_:u64) { unsafe { (*(ctx as *mut FileHarness)).records+=1; } }
     extern "C" fn file_put(ctx:*mut c_void,_:*mut PageCachePage) { unsafe { (*(ctx as *mut FileHarness)).puts+=1; } }
@@ -2553,7 +2572,7 @@ mod tests {
         unsafe {
             let mut data=[0xacu8;PAGE_SIZE];
             let mut page=mk(); page.valid=1; page.uptodate=1; page.data=data.as_mut_ptr().cast();
-            let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
+            let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,read_limit:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
             let mut out=[0u8;6];
             let n=a20_pagecache_read_transaction(&mut h as *mut _ as *mut c_void,100,2,out.as_mut_ptr(),out.len(),
                 None,Some(file_get),Some(file_ready),Some(file_fill),Some(file_readahead),Some(file_resumes),Some(file_record),Some(file_put),Some(file_seek));
@@ -2584,6 +2603,28 @@ mod tests {
     }
 
     #[test]
+    fn first_read_batches_only_requested_pages_and_retries_failed_prefetch() {
+        unsafe {
+            let mut data = [0xabu8; PAGE_SIZE];
+            let mut page = mk();
+            page.valid = 1;
+            page.data = data.as_mut_ptr().cast();
+            let mut h = FileHarness { page: &mut page, puts: 0, fills: 0, records: 0,
+                seek: 0, read_limit: 0, locked: 0, unlocked: 0, commits: 0, perf_pages: 0 };
+            let mut out = [0u8; PAGE_SIZE + 8];
+            let count = a20_pagecache_read_transaction(
+                (&mut h as *mut FileHarness).cast(), 8 * PAGE_SIZE, 2,
+                out.as_mut_ptr(), out.len(), Some(file_read_cached), Some(file_get), Some(file_ready),
+                Some(file_fill), Some(file_readahead), Some(file_resumes),
+                Some(file_record), Some(file_put), Some(file_seek));
+            assert_eq!(count, out.len() as isize);
+            assert_eq!(out, [0xab; PAGE_SIZE + 8]);
+            assert_eq!(h.read_limit, PAGE_SIZE + 10);
+            assert_eq!((h.fills, h.records, h.seek), (1, 1, (PAGE_SIZE + 10) as u64));
+        }
+    }
+
+    #[test]
     fn discard_read_checks_pages_and_advances_to_eof() {
         let mut page = mk();
         page.valid = 1;
@@ -2607,7 +2648,7 @@ mod tests {
         unsafe {
             let mut data=[0x55u8;PAGE_SIZE];
             let mut page=mk(); page.valid=1; page.data=data.as_mut_ptr().cast();
-            let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
+            let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,read_limit:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
             let input=*b"hello";
             let n=a20_pagecache_write_transaction(&mut h as *mut _ as *mut c_void,0,0,input.as_ptr(),input.len(),
                 Some(file_get),Some(file_ready),Some(file_fill),Some(file_lock),Some(file_unlock),Some(file_dirty),Some(file_zero),Some(file_uptodate),Some(file_put),Some(file_seek),Some(file_commit),Some(file_perf));
@@ -2622,7 +2663,7 @@ mod tests {
         unsafe {
             let mut data=[0x55u8;PAGE_SIZE];
             let mut page=mk(); page.data=data.as_mut_ptr().cast();
-            let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
+            let mut h=FileHarness { page:&mut page, puts:0,fills:0,records:0,seek:0,read_limit:0,locked:0,unlocked:0,commits:0,perf_pages:0 };
             let input=*b"xy";
             a20_pagecache_update_after_write(&mut h as *mut _ as *mut c_void,4096,0,input.as_ptr(),input.len(),
                 Some(file_get),Some(file_ready),Some(file_lock),Some(file_unlock),Some(file_uptodate),Some(file_clean),Some(file_put),Some(file_perf));
@@ -2794,10 +2835,10 @@ mod tests {
             assert_eq!(core::mem::offset_of!(PageCachePage, dirty_children), 144);
             assert_eq!(core::mem::offset_of!(PageCachePage, dirty_parent_color), 160);
             assert_eq!(core::mem::size_of::<PageCachePage>(), 168);
-            assert_eq!(core::mem::offset_of!(VnodeHead, mnt), 48);
-            assert_eq!(core::mem::offset_of!(VnodeHead, cache_pages), 72);
-            assert_eq!(core::mem::offset_of!(VnodeHead, cache_dirty_tail), 88);
-            assert_eq!(core::mem::offset_of!(VnodeHead, cache_dirty_root), 96);
+            assert_eq!(core::mem::offset_of!(VnodeHead, mnt), 56);
+            assert_eq!(core::mem::offset_of!(VnodeHead, cache_pages), 80);
+            assert_eq!(core::mem::offset_of!(VnodeHead, cache_dirty_tail), 96);
+            assert_eq!(core::mem::offset_of!(VnodeHead, cache_dirty_root), 104);
         }
     }
 

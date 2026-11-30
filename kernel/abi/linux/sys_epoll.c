@@ -2,6 +2,7 @@
 #include "syscall_impl.h"
 #include "fs/eventpoll.h"
 #include "sys/usercopy.h"
+#include <limits.h>
 
 /*
  * A20OS Linux ABI epoll — wire translation only.
@@ -57,15 +58,20 @@ static int64_t epoll_wait_common(int epfd, void *events, int maxevents,
                                  int timeout_ms, const void *sigmask,
                                  size_t sigsetsize)
 {
-    if (!events || maxevents <= 0 || maxevents > 1024)
+    if (maxevents <= 0 ||
+        (size_t)maxevents > (size_t)INT_MAX / sizeof(wire_epoll_event_t))
         return -EINVAL;
+    if (!events)
+        return -EFAULT;
 
+    /* The user buffer may hold more events than this instance can produce. */
+    int capacity = maxevents > EPOLL_MAX_FDS ? EPOLL_MAX_FDS : maxevents;
     struct eventpoll_event *out =
-        proc_scratch_buffer((size_t)maxevents * sizeof(*out));
+        proc_scratch_buffer((size_t)capacity * sizeof(*out));
     if (!out)
         return -ENOMEM;
 
-    int n = eventpoll_wait(epfd, out, maxevents, timeout_ms,
+    int n = eventpoll_wait(epfd, out, capacity, timeout_ms,
                            sigmask, sigsetsize);
     if (n <= 0)
         return n;
@@ -115,11 +121,11 @@ int64_t sys_epoll_pwait2(int epfd, void *events, int maxevents,
             return -EFAULT;
         if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
             return -EINVAL;
-        uint64_t total_ns = (uint64_t)ts.tv_sec * 1000000000ULL +
-                            (uint64_t)ts.tv_nsec;
         /* Round up: a sub-millisecond timeout must still wait. */
-        uint64_t ms = (total_ns + 999999ULL) / 1000000ULL;
-        timeout_ms = ms > (uint64_t)0x7fffffff ? 0x7fffffff : (int)ms;
+        uint64_t ms = (uint64_t)ts.tv_sec > INT_MAX / 1000
+            ? INT_MAX
+            : (uint64_t)ts.tv_sec * 1000 + ((uint64_t)ts.tv_nsec + 999999) / 1000000;
+        timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
     }
     return epoll_wait_common(epfd, events, maxevents, timeout_ms,
                              sigmask, sigsetsize);

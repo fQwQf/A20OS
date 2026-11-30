@@ -1211,7 +1211,10 @@ int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **
     ext4_inode_t ni;
     memset(&ni, 0, sizeof(ni));
     task_t *cur = proc_current();
-    ni.i_mode = ((mode & S_IFMT) == S_IFIFO ? S_IFIFO : S_IFREG) | (mode & 07777);
+    int file_mode = mode & S_IFMT;
+    if (file_mode != S_IFIFO && file_mode != S_IFSOCK)
+        file_mode = S_IFREG;
+    ni.i_mode = file_mode | (mode & 07777);
     ni.i_uid = cur ? (uint16_t)cur->cred.fsuid : 0;
     ni.i_gid = (di.i_mode & S_ISGID) ? di.i_gid : (cur ? (uint16_t)cur->cred.fsgid : 0);
     ni.i_links_count = 1;
@@ -1246,7 +1249,9 @@ int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **
 
     /* Add dir entry */
     uint64_t dsz = ext4_inode_size(&di);
-    int r = ext4_dir_add(p->sb, &di, p->inode_num, &dsz, name, new_ino, (ni.i_mode & S_IFMT) == S_IFIFO ? EXT4_FT_FIFO : EXT4_FT_REG_FILE);
+    int entry_type = file_mode == S_IFIFO ? EXT4_FT_FIFO :
+                     (file_mode == S_IFSOCK ? EXT4_FT_SOCK : EXT4_FT_REG_FILE);
+    int r = ext4_dir_add(p->sb, &di, p->inode_num, &dsz, name, new_ino, entry_type);
     if (r < 0) {
         /* This unpublished vnode is not an orphan and cannot re-enter
          * metadata_lock during release; dir still has the caller's ref. */
@@ -1932,9 +1937,12 @@ int ext4_vn_set_times(vnode_t *vn, const uint64_t atime[2],
 {
     ext4_vnode_priv_t *p = vn->fs_data;
     ext4_sb_info_t *sb = p->sb;
-    rw_mutex_write_lock(&sb->metadata_lock);
+    int ret = ext4_lock_update(sb);
+    if (ret < 0)
+        return ret;
     ext4_inode_t inode;
-    int ret = ext4_read_inode(sb, p->inode_num, &inode);
+    if (ret == 0)
+        ret = ext4_read_inode(sb, p->inode_num, &inode);
     if (ret == 0) {
         const uint64_t *times[] = {atime, mtime, ctime};
         bool wide = sb->inode_size >= offsetof(ext4_inode_t, i_crtime) &&

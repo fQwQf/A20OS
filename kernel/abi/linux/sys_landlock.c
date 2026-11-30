@@ -1,6 +1,6 @@
 #include "syscall_impl.h"
 
-#include "ipc/landlock.h"
+#include "security/landlock.h"
 
 int64_t sys_landlock_create_ruleset(const void *attr, size_t size,
                                     unsigned flags)

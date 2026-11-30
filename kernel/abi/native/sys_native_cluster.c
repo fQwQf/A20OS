@@ -9,9 +9,11 @@
  *
  * Authority (01-abi §3: cluster_set_self/export/route need
  * A20_RIGHT_CLUSTER_ADMIN): the tree has no task-level A20 rights bitmask
- * -- rights live on handles -- so the admin authority is carried by
- * effective uid 0 (clusterd runs as root); registered in 01-abi 落地状态
- * (2026-10).  connect/event_subscribe/link_status stay unprivileged.
+ * -- rights live on handles -- so the admin authority is the host-global
+ * CAP_SYS_ADMIN (clusterd runs with that capability).  A raw euid==0 test
+ * would let a task that dropped every capability keep the authority and
+ * would ignore a non-root clusterd that legitimately holds the capability.
+ * connect/event_subscribe/link_status stay unprivileged.
  *
  * errno mapping follows 01-abi 落地状态: ALREADY_EXISTS->A20_ERR_EXISTS(10),
  * RESOURCE_LIMIT->A20_ERR_NO_SPACE(13), INVALID_ARGS->A20_ERR_INVALID_ARGUMENT(12).
@@ -121,7 +123,7 @@ static int clx_node_is_local(const a20_node_id_t *id) {
 static int clx_admin_ok(void) {
     task_t *cur = proc_current();
 
-    return cur && cur->cred.euid == 0;
+    return cur && proc_has_cap(cur, CAP_SYS_ADMIN);
 }
 
 static int clx_is_cluster_remote_send_err(int64_t r,

@@ -236,6 +236,10 @@ typedef struct vfile_ops {
  */
 typedef struct vnode {
     uint64_t        ino;            /* inode number */
+    /* Non-reused identity assigned once when the vnode is initialised.
+     * Security policy anchors (Landlock) bind to (generation, mnt_id, ino) so
+     * an inode number recycled by the filesystem cannot inherit a stale rule. */
+    uint64_t        generation;
     int             type;           /* VFS_FT_* */
     uint32_t        mode;           /* permissions */
     uint32_t        uid;
@@ -428,7 +432,18 @@ typedef struct mount {
     unsigned int    detached;
 } mount_t;
 
+/* mount_t::flags bits.  The low four are deliberately identical to Linux's
+ * MS_RDONLY/MS_NOSUID/MS_NODEV/MS_NOEXEC so mount(2) and fsmount(2) flags can
+ * be masked straight in.  They are security attributes, not namespace state:
+ * every mount-creating path must preserve them and every VFS check that can
+ * cross the mount boundary must consult them. */
 #define VFS_MOUNT_RDONLY  0x1
+#define VFS_MOUNT_NOSUID  0x2
+#define VFS_MOUNT_NODEV   0x4
+#define VFS_MOUNT_NOEXEC  0x8
+#define VFS_MOUNT_ATTR_MASK \
+    (VFS_MOUNT_RDONLY | VFS_MOUNT_NOSUID | VFS_MOUNT_NODEV | VFS_MOUNT_NOEXEC)
+/* VFS_MOUNT_NS_SHARED (object lifetime) is defined in fs/vfs/mount.h. */
 
 /* ---- Open file table (global) ---- */
 #define VFS_MAX_OPEN   8192
@@ -523,6 +538,10 @@ int      vfs_read_user(vfile_t *vf, char *buf, size_t count, bool offset_locked,
                         size_t *position, struct vfs_read_staging *staging);
 bool     vfs_pread_uses_page_cache(const vfile_t *vf);
 int      vfs_write_file(vfile_t *vf, const char *buf, size_t count);
+int      vfs_write_file_progress(vfile_t *vf, const char *buf, size_t count, bool written);
+int      vfs_kernel_write_file(vfile_t *vf, const char *buf, size_t count);
+int      vfs_kernel_write(int fd, const char *buf, size_t count);
+int      vfs_check_fsize_growth(vnode_t *vn, uint64_t size);
 int      vfs_pread(int fd, char *buf, size_t count, uint64_t offset);
 int      vfs_pread_file(vfile_t *vf, char *buf, size_t count, uint64_t offset);
 int      vfs_sendfile(vfile_t *in, vfile_t *out, long *offset, size_t count);

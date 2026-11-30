@@ -3,9 +3,9 @@
 #include "net/socket/socket_internal.h"
 #include "fs/fdtable.h"
 #include "fs/file.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
-#include "ipc/envelope_acquire_race_test.h"
+#include "security/envelope_acquire_race_test.h"
 #endif
 #include "abi/linux/scm_rights.h"
 #ifdef CONFIG_LINUX_MMSG_TXN_RUST
@@ -70,6 +70,7 @@ typedef struct {
 
 typedef struct {
     int has_ipv4_pktinfo;
+    int has_ipv4_tos;
     int has_pktinfo;
     int has_hoplimit;
     int has_tclass;
@@ -302,6 +303,20 @@ static int parse_send_control(const socket_msghdr_t *mh, int *ttl, int *tclass,
             control->ifindex = (uint32_t)info.ifindex;
             memcpy(&control->source_v4, info.spec_dst, 4);
             *have_control = 1;
+        } else if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_TOS) {
+            size_t length = cmsg->cmsg_len - need;
+            int tos;
+            if (length == 1)
+                tos = *(const uint8_t *)cmsg_data_const(cmsg);
+            else if (length == sizeof(tos))
+                memcpy(&tos, cmsg_data_const(cmsg), sizeof(tos));
+            else
+                return -EINVAL;
+            if (tos < 0 || tos > 255)
+                return -EINVAL;
+            control->has_tos = 1;
+            control->tos = (uint8_t)tos;
+            *have_control = 1;
         } else if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_HOPLIMIT) {
             if (cmsg->cmsg_len < cmsg_len(sizeof(int)))
                 return -EINVAL;
@@ -431,6 +446,18 @@ static size_t build_recv_control(const socket_msghdr_t *mh,
             memcpy(info.addr, meta->pktinfo.ipv4.destination, 4);
         }
         memcpy(cmsg_data(cmsg), &info, sizeof(info));
+        used += need;
+    }
+
+    if (out->has_ipv4_tos) {
+        size_t need = cmsg_space(sizeof(uint8_t));
+        if (used + need > mh->msg_controllen)
+            return used;
+        cmsg = (socket_cmsghdr_t *)(dst + used);
+        cmsg->cmsg_level = IPPROTO_IP;
+        cmsg->cmsg_type = IP_TOS;
+        cmsg->cmsg_len = cmsg_len(sizeof(uint8_t));
+        *(uint8_t *)cmsg_data(cmsg) = meta->tclass;
         used += need;
     }
 
@@ -1059,6 +1086,7 @@ static int64_t linux_recvmsg_with_socket_header(
     int sock_passcred = sock->passcred;
     int sock_recv_pktinfo = sock->ipv6_recv_pktinfo;
     int sock_recv_ipv4_pktinfo = sock->ipv4_recv_pktinfo;
+    int sock_recv_ipv4_tos = sock->ipv4_recv_tos;
     int sock_recv_hoplimit = sock->ipv6_recv_hoplimit;
     int sock_recv_tclass = sock->ipv6_recv_tclass;
     int sock_recv_2292_pktinfo = sock->ipv6_recv_2292_pktinfo;
@@ -1112,11 +1140,17 @@ static int64_t linux_recvmsg_with_socket_header(
             int want_control = meta.scm_nfiles > 0;
             if (sock_passcred && meta.has_cred)
                 want_control = 1;
-            if (sock_domain == AF_INET && sock_recv_ipv4_pktinfo) {
+            if (sock_recv_ipv4_pktinfo &&
+                (sock_domain == AF_INET || meta.pktinfo_family == AF_INET)) {
                 recv_meta.has_ipv4_pktinfo = 1;
                 want_control = 1;
             }
-            if (sock_domain == AF_INET6 &&
+            if (sock_recv_ipv4_tos && meta.has_tclass &&
+                meta.pktinfo_family == AF_INET) {
+                recv_meta.has_ipv4_tos = 1;
+                want_control = 1;
+            }
+            if (sock_domain == AF_INET6 && meta.pktinfo_family != AF_INET &&
                 (sock_recv_pktinfo || sock_recv_hoplimit ||
                  sock_recv_tclass || sock_recv_2292_pktinfo ||
                  sock_recv_2292_hoplimit)) {
@@ -1165,7 +1199,8 @@ static int64_t linux_recvmsg_with_socket_header(
                 /* Ancillary headers use native size_t on the Linux wire.
                  * Clear alignment padding as well as initializing every field. */
                 memset(cbuf, 0, mh.msg_controllen);
-                if (recv_meta.has_ipv4_pktinfo || recv_meta.has_pktinfo || recv_meta.has_hoplimit ||
+                if (recv_meta.has_ipv4_pktinfo || recv_meta.has_ipv4_tos ||
+                    recv_meta.has_pktinfo || recv_meta.has_hoplimit ||
                     recv_meta.has_tclass || recv_meta.has_2292_pktinfo ||
                     recv_meta.has_2292_hoplimit || recv_meta.has_cred) {
                     socket_msghdr_t cmh = mh;

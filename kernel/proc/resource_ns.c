@@ -5,6 +5,7 @@
 #include "core/string.h"
 #include "core/stdio.h"
 #include "mm/slab.h"
+#include "net/netns.h"
 
 static resource_namespace_t initial[8];
 static spinlock_t ns_lock = SPINLOCK_INIT;
@@ -27,8 +28,6 @@ void resource_ns_init(void) {
         initial[i].owner = userns_init_ns();
         refcount_set(&initial[i].refs, 1);
         spin_init(&initial[i].lock);
-        initial[i].loopback_up = 1;
-        initial[i].loopback_mtu = 65536;
         strcpy(initial[i].hostname, "A20OS");
     }
 }
@@ -52,6 +51,8 @@ void resource_ns_put(resource_namespace_t *ns) {
     if (ns->cgroup_root)
         __atomic_fetch_sub(&ns->cgroup_root->namespace_refs, 1,
                            __ATOMIC_RELEASE);
+    if (ns->netns)
+        a20_netns_state_destroy(ns->netns);
     userns_put(ns->owner);
     kfree(ns);
 }
@@ -88,7 +89,17 @@ static resource_namespace_t *new_ns(task_t *t, int kind, uint64_t ino) {
     refcount_set(&ns->refs, 1);
     spin_init(&ns->lock);
     ns->owner = userns_task_get(t);
-    ns->loopback_mtu = 65536;
+    if (kind == PROCNS_NET) {
+        /* Every non-initial network namespace starts with its own down
+         * loopback.  The initial namespace is represented by the real
+         * backend tables instead, so it never allocates this state. */
+        ns->netns = a20_netns_state_create(ino);
+        if (!ns->netns) {
+            userns_put(ns->owner);
+            kfree(ns);
+            return NULL;
+        }
+    }
     if (kind == PROCNS_UTS) {
         resource_namespace_t *old = resource_ns_task_get(t, kind);
         uint64_t irq = spin_lock_irqsave(&old->lock);

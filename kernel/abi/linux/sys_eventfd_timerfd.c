@@ -3,7 +3,7 @@
 #include "fs/inotify.h"
 #include "ipc/eventfd.h"
 #include "ipc/timerfd.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "ipc/ipc.h"
 
 int64_t sys_eventfd2(unsigned initval, int flags)

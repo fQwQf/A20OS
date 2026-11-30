@@ -28,6 +28,8 @@
 #include "fs/tty.h"
 #include "fs/locks.h"
 #include "fs/xattr.h"
+#include "security/mls.h"
+#include "security/audit.h"
 #include "net/socket.h"
 #include "sys/usercopy.h"
 
@@ -72,7 +74,7 @@ extern int64_t a20_handle_get_temporal(struct a20_ht_internal *ht, a20_handle_t 
                                        uint64_t *expiry_tick, uint32_t *remaining_ops,
                                        uint32_t *temporal_flags);
 extern int64_t a20_handle_set_label(struct a20_ht_internal *ht, a20_handle_t h,
-                                    uint8_t label);
+                                    uint8_t label, uint16_t categories);
 
 extern int copy_path_from_user(char *dst, const char *uptr, uint32_t len);
 extern void resolve_path(const char *in, char *out);
@@ -610,8 +612,16 @@ int64_t sys_a20_handle_control(const a20_syscall_args_t *args)
     if (!ht) return -A20_ERR_BAD_HANDLE;
 
     a20_handle_entry_t entry;
+    /* Temporal management is tightening-only: DUP is sufficient, so a holder
+     * of a channel endpoint can attach its own expiry/op budget without
+     * receiving CONTROL (which endpoint objects deliberately do not expose). */
+    a20_rights_t required =
+        (op == A20_HANDLE_CTRL_SET_TEMPORAL ||
+         op == A20_HANDLE_CTRL_GET_TEMPORAL)
+            ? A20_RIGHT_DUP
+            : A20_RIGHT_CONTROL;
     int64_t r = a20_handle_lookup_ref_internal(ht, h, A20_OBJ_INVALID,
-                                               A20_RIGHT_CONTROL, &entry);
+                                               required, &entry);
     if (r < 0) return r;
 
     /* Temporal capability management (docs/zh/native-abi/03-handle.md §2.6).
@@ -688,8 +698,14 @@ int64_t sys_a20_handle_control(const a20_syscall_args_t *args)
             r = -A20_ERR_FAULT;
             goto out_entry;
         }
+        uint32_t packed = (uint32_t)ci.value;
+        if (mls_level(packed) > MLS_LEVEL_MAX) {
+            r = -A20_ERR_INVALID_ARGUMENT;
+            goto out_entry;
+        }
         a20_object_release(entry.object, entry.type);
-        return a20_handle_set_label(ht, h, (uint8_t)ci.value);
+        return a20_handle_set_label(ht, h, mls_level(packed),
+                                    mls_categories(packed));
     }
 
     if (op == A20_HANDLE_CTRL_CHDIR) {
@@ -984,8 +1000,19 @@ int64_t sys_a20_fs_mount(const a20_syscall_args_t *args)
     int path_r = syscall_path_at(AT_FDCWD, ktgt, full_tgt, sizeof(full_tgt));
     if (path_r < 0) return a20_native_vfs_result(path_r);
 
+    /* Native mount is the same host-global operation as mount(2); handles do
+     * not convey the authority to publish a filesystem over a path. */
+    task_t *cur = proc_current();
+    if (!cur || !proc_has_cap(cur, CAP_SYS_ADMIN)) {
+        sec_audit_log(SEC_AUDIT_MOUNT, -EPERM, sec_audit_hash(full_tgt),
+                      sec_audit_hash(kfs));
+        return -A20_ERR_PERM;
+    }
     int r = vfs_mount(ksrc[0] ? ksrc : NULL, full_tgt,
-                       kfs[0] ? kfs : "ext2", (int)kargs.flags, NULL);
+                       kfs[0] ? kfs : "ext2",
+                       (int)kargs.flags & VFS_MOUNT_ATTR_MASK, NULL);
+    sec_audit_log(SEC_AUDIT_MOUNT, r < 0 ? r : 0, sec_audit_hash(full_tgt),
+                  sec_audit_hash(kfs));
     if (r < 0) return -A20_ERR_IO;
     return A20_OK;
 }
@@ -1004,7 +1031,15 @@ int64_t sys_a20_fs_umount(const a20_syscall_args_t *args)
     int path_r = syscall_path_at(AT_FDCWD, ktgt, full_tgt, sizeof(full_tgt));
     if (path_r < 0) return a20_native_vfs_result(path_r);
 
+    task_t *cur = proc_current();
+    if (!cur || !proc_has_cap(cur, CAP_SYS_ADMIN)) {
+        sec_audit_log(SEC_AUDIT_UMOUNT, -EPERM, sec_audit_hash(full_tgt),
+                      flags);
+        return -A20_ERR_PERM;
+    }
     int r = vfs_umount(full_tgt);
+    sec_audit_log(SEC_AUDIT_UMOUNT, r < 0 ? r : 0,
+                  sec_audit_hash(full_tgt), flags);
     if (r < 0) return -A20_ERR_IO;
     return A20_OK;
 }
@@ -1135,6 +1170,12 @@ int64_t sys_a20_fs_serve(const a20_syscall_args_t *args)
     if (path_r < 0) return a20_native_vfs_result(path_r);
 
     task_t *cur = proc_current();
+    /* Publishing a userspace filesystem registers a server that answers every
+     * VFS operation under @target and claims a block-device index.  That is an
+     * administrative mount operation; an ordinary task must not be able to
+     * interpose on /etc or read raw sectors through the resulting mount. */
+    if (!cur || !proc_has_cap(cur, CAP_SYS_ADMIN))
+        return -A20_ERR_PERM;
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
 
@@ -1241,4 +1282,17 @@ int64_t sys_a20_fs_block_io(const a20_syscall_args_t *args)
     }
     kfree(kbuf);
     return A20_OK;
+}
+
+/* Native tasks inherit task_t::fs.umask just like Linux tasks; expose the
+ * setter so a service that creates a world-accessible AF_UNIX socket can bind
+ * with mode 0777 instead of inheriting the image's 022. */
+int64_t sys_a20_fs_umask(const a20_syscall_args_t *args)
+{
+    task_t *t = proc_current();
+    if (!t)
+        return -A20_ERR_INVALID_ARGUMENT;
+    int old = t->fs.umask;
+    t->fs.umask = (int)A20_ARG(0) & 0777;
+    return old;
 }

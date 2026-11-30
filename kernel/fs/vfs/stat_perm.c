@@ -1,4 +1,5 @@
 #include "fs/vfs/stat_perm.h"
+#include "security/dac.h"
 #include "core/lock.h"
 #include "core/perf.h"
 #include "core/string.h"
@@ -130,28 +131,44 @@ int vfs_task_in_group(task_t *t, uint32_t gid)
 {
     if (!t)
         return gid == 0;
-    if ((uint32_t)t->cred.fsgid == gid ||
-        (uint32_t)t->cred.egid == gid ||
-        (uint32_t)t->cred.gid == gid)
+    sec_cred_t *sc = task_cred_snapshot(t);
+    if (!sc)
+        return 0;
+    if ((uint32_t)sc->v.fsgid == gid ||
+        (uint32_t)sc->v.egid == gid ||
+        (uint32_t)sc->v.gid == gid)
         return 1;
-    for (int i = 0; i < t->cred.ngroups && i < MAX_GROUPS; i++) {
-        if ((uint32_t)t->cred.groups[i] == gid)
+    for (int i = 0; i < sc->v.ngroups && i < MAX_GROUPS; i++) {
+        if ((uint32_t)sc->v.groups[i] == gid)
             return 1;
     }
     return 0;
 }
 
-static int vfs_ids_in_group(const task_t *t, uint32_t primary_gid, uint32_t gid)
+/* Borrow the caller-selected uid/gid view but always the task's current
+ * supplementary group set.  The mode algebra itself is kernel/security/dac.c;
+ * this file must not grow another (mode >> shift) copy. */
+static void vfs_dac_cred(const task_t *cur, uint32_t uid, uint32_t gid,
+                         int bypass, sec_dac_cred_t *cred)
 {
-    if (primary_gid == gid)
-        return 1;
-    if (!t)
-        return gid == 0;
-    for (int i = 0; i < t->cred.ngroups && i < MAX_GROUPS; i++) {
-        if ((uint32_t)t->cred.groups[i] == gid)
-            return 1;
-    }
-    return 0;
+    cred->uid = uid;
+    cred->gid = gid;
+    sec_cred_t *sc = cur ? task_cred_snapshot(cur) : 0;
+    cred->groups = sc ? (const int *)sc->v.groups : 0;
+    cred->ngroups = sc && sc->v.ngroups > 0 ? (uint32_t)sc->v.ngroups : 0;
+    cred->bypass = bypass ? 1 : 0;
+}
+
+static uint32_t vfs_dac_need(int mask)
+{
+    uint32_t need = 0;
+    if (mask & R_OK)
+        need |= SEC_DAC_READ;
+    if (mask & W_OK)
+        need |= SEC_DAC_WRITE;
+    if (mask & X_OK)
+        need |= SEC_DAC_EXEC;
+    return need;
 }
 
 static int vfs_task_mode_has_perm(const task_t *cur, uint32_t st_mode,
@@ -161,22 +178,18 @@ static int vfs_task_mode_has_perm(const task_t *cur, uint32_t st_mode,
     if (mask == F_OK)
         return 0;
 
-    if (proc_has_cap(cur, CAP_DAC_OVERRIDE) ||
-        (!(mask & W_OK) && proc_has_cap(cur, CAP_DAC_READ_SEARCH))) {
-        if ((mask & X_OK) && ((st_mode & S_IFMT) == S_IFREG) &&
-            !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
-            return -EACCES;
-        return 0;
-    }
+    int bypass = proc_has_cap(cur, CAP_DAC_OVERRIDE) ||
+                 (!(mask & W_OK) && proc_has_cap(cur, CAP_DAC_READ_SEARCH));
+    /* CAP_DAC_OVERRIDE may bypass the permission bits, but never the rule
+     * that a regular file needs at least one execute bit to be executed. */
+    if (bypass && (mask & X_OK) && ((st_mode & S_IFMT) == S_IFREG) &&
+        !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
+        return -EACCES;
 
-    int shift = 0;
-    if (uid == file_uid)
-        shift = 6;
-    else if (vfs_ids_in_group(cur, gid, file_gid))
-        shift = 3;
-
-    uint32_t need = mask & (R_OK | W_OK | X_OK);
-    return (((st_mode >> shift) & need) == need) ? 0 : -EACCES;
+    sec_dac_cred_t cred;
+    vfs_dac_cred(cur, uid, gid, bypass, &cred);
+    return sec_dac_may(&cred, file_uid, file_uid, file_gid, file_gid,
+                       st_mode, vfs_dac_need(mask), 0) ? 0 : -EACCES;
 }
 
 int vfs_mode_has_perm_ids(uint32_t st_mode, uint32_t file_uid,
@@ -198,31 +211,19 @@ int vfs_mode_has_perm_ids_nocap(uint32_t st_mode, uint32_t file_uid,
     if (mask == F_OK)
         return 0;
 
-    int shift = 0;
-    if (uid == file_uid)
-        shift = 6;
-    else if (uid == 0 || gid == file_gid)
-        shift = 3;
+    /* access(2) without AT_EACCESS uses the real uid/gid already supplied in
+     * @uid/@gid and gets no effective capabilities; the supplementary group
+     * set still applies.  Real uid 0 keeps the traditional root read/write
+     * rule, but execute still requires a real x bit. */
+    sec_dac_cred_t cred;
+    vfs_dac_cred(proc_current(), uid, gid, uid == 0, &cred);
 
-    uint32_t need = 0;
-    if (mask & R_OK)
-        need |= 4;
-    if (mask & W_OK)
-        need |= 2;
-    if (mask & X_OK)
-        need |= 1;
-
-    /* root can read/write anything, but NOT execute files without x bit */
-    if (uid == 0 && !(mask & X_OK))
-        return 0;
-    if (uid == 0 && (mask & X_OK)) {
-        /* root can execute if ANY execute bit is set */
-        if (st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))
-            return 0;
+    if (uid == 0 && (mask & X_OK) &&
+        !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
         return -EACCES;
-    }
 
-    return (((st_mode >> shift) & need) == need) ? 0 : -EACCES;
+    return sec_dac_may(&cred, file_uid, file_uid, file_gid, file_gid,
+                       st_mode, vfs_dac_need(mask), 0) ? 0 : -EACCES;
 }
 
 static int vfs_mode_has_perm(uint32_t st_mode, uint32_t uid,
@@ -252,6 +253,12 @@ int vfs_vnode_stat(vnode_t *vn, kstat_t *st)
         st->st_gid = vn->gid;
         st->st_size = vn->size;
         st->st_nlink = 1;
+    }
+    if (!st->st_dev && vn->mnt) {
+        /* The mount ID is copied with namespace aliases. Use it as a
+         * synthetic Linux device minor for filesystems without a device ID. */
+        uint64_t minor = vn->mnt->mnt_id;
+        st->st_dev = (minor & 0xff) | ((minor & ~0xffULL) << 12);
     }
     if (vn->ops && vn->ops->set_times)
         return 0;

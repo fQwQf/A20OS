@@ -41,11 +41,16 @@ pub struct LimitsView {
     pub nproc: *mut u64,
     pub rtprio: *mut u64,
     pub rtprio_max: *mut u64,
+    pub stack_max: *mut u64,
+    pub nofile_max: *mut u64,
+    pub as_max: *mut u64,
+    pub nproc_max: *mut u64,
+    pub core_max: *mut u64,
     pub uid: *const i32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<LimitsView>() == 7 * core::mem::size_of::<usize>());
+    assert!(core::mem::size_of::<LimitsView>() == 12 * core::mem::size_of::<usize>());
 };
 
 extern "C" {
@@ -72,7 +77,7 @@ pub unsafe extern "C" fn a20_rlimit_get(t: *mut core::ffi::c_void, view: *const 
             RLIMIT_STACK => USER_STACK_MAX_SIZE,
             RLIMIT_CORE => core,
             RLIMIT_NOFILE => MAX_FILES,
-            RLIMIT_AS => 0,
+            RLIMIT_AS => u64::MAX,
             RLIMIT_NPROC => u64::MAX,
             RLIMIT_RTPRIO => return ESRCH,
             _ => return ENOSYS,
@@ -88,15 +93,15 @@ pub unsafe extern "C" fn a20_rlimit_get(t: *mut core::ffi::c_void, view: *const 
         *paired = values;
         return 0;
     }
-    let value = match resource {
-        RLIMIT_STACK => unsafe { *view.stack },
-        RLIMIT_CORE => core,
-        RLIMIT_NOFILE => unsafe { *view.nofile },
-        RLIMIT_AS => unsafe { *view.aspace },
-        RLIMIT_NPROC => unsafe { *view.nproc },
+    let (soft, hard) = match resource {
+        RLIMIT_STACK => (unsafe { *view.stack }, unsafe { *view.stack_max }),
+        RLIMIT_CORE => (core, unsafe { *view.core_max }),
+        RLIMIT_NOFILE => (unsafe { *view.nofile }, unsafe { *view.nofile_max }),
+        RLIMIT_AS => (unsafe { *view.aspace }, unsafe { *view.as_max }),
+        RLIMIT_NPROC => (unsafe { *view.nproc }, unsafe { *view.nproc_max }),
         _ => return ENOSYS,
     };
-    *paired = [value, value];
+    *paired = [soft, hard];
     0
 }
 
@@ -116,11 +121,10 @@ pub unsafe extern "C" fn a20_rlimit_set(t: *mut core::ffi::c_void, view: *const 
         return EINVAL;
     }
     let view = unsafe { &*view };
+    let cap = unsafe { a20_rl_has_cap(unsafe { a20_rl_current() }, CAP_SYS_RESOURCE) } != 0;
     if resource == RLIMIT_RTPRIO {
         let flags = unsafe { a20_rl_park_lock(t) };
-        if max > unsafe { *view.rtprio_max }
-            && unsafe { a20_rl_has_cap(unsafe { a20_rl_current() }, CAP_SYS_RESOURCE) } == 0
-        {
+        if max > unsafe { *view.rtprio_max } && !cap {
             unsafe { a20_rl_park_unlock(t, flags) };
             return EPERM;
         }
@@ -133,22 +137,52 @@ pub unsafe extern "C" fn a20_rlimit_set(t: *mut core::ffi::c_void, view: *const 
     }
     match resource {
         RLIMIT_STACK => unsafe {
-            *view.stack = clamp(cur, max, USER_STACK_MAX_SIZE)
+            update_limit(view.stack, view.stack_max, cur, max,
+                         USER_STACK_MAX_SIZE, cap)
         },
-        RLIMIT_CORE => unsafe { a20_rl_core_set(t, cur) },
+        RLIMIT_CORE => unsafe {
+            if max > *view.core_max && !cap {
+                EPERM
+            } else {
+                a20_rl_core_set(t, cur);
+                *view.core_max = max;
+                0
+            }
+        },
         RLIMIT_NOFILE => unsafe {
-            *view.nofile = clamp(cur, max, MAX_FILES)
+            update_limit(view.nofile, view.nofile_max, cur, max, MAX_FILES, cap)
         },
-        RLIMIT_AS => unsafe { *view.aspace = cur },
-        RLIMIT_NPROC => unsafe { *view.nproc = cur },
-        _ => return EINVAL,
+        RLIMIT_AS => unsafe {
+            update_limit(view.aspace, view.as_max, cur, max, u64::MAX, cap)
+        },
+        RLIMIT_NPROC => unsafe {
+            update_limit(view.nproc, view.nproc_max, cur, max, u64::MAX, cap)
+        },
+        _ => EINVAL,
     }
-    0
 }
 
-fn clamp(cur: u64, max: u64, ceiling: u64) -> u64 {
-    let limit = if cur < max { cur } else { max };
-    if limit > ceiling { ceiling } else { limit }
+/// Install @cur/@max into one soft/hard pair.
+///
+/// Raising the hard half above its previous value is the privileged act: an
+/// unprivileged caller may only lower or keep it.  Both halves are clamped to
+/// the resource's kernel ceiling, and the soft half can never end up above the
+/// hard half.
+unsafe fn update_limit(soft: *mut u64, hard: *mut u64, cur: u64, max: u64,
+                       ceiling: u64, cap: bool) -> i32 {
+    if max > unsafe { *hard } && !cap {
+        return EPERM;
+    }
+    let new_hard = if max > ceiling { ceiling } else { max };
+    let mut new_soft = if cur > ceiling { ceiling } else { cur };
+    if new_soft > new_hard {
+        new_soft = new_hard;
+    }
+    unsafe {
+        *soft = new_soft;
+        *hard = new_hard;
+    }
+    0
 }
 
 /// May the caller change `view`'s limits?  Changing another task's limits is a
@@ -186,6 +220,11 @@ mod tests {
         nproc: u64,
         rtprio: u64,
         rtprio_max: u64,
+        stack_max: u64,
+        nofile_max: u64,
+        as_max: u64,
+        nproc_max: u64,
+        core_max: u64,
         uid: i32,
         park_depth: i32,
     }
@@ -193,10 +232,15 @@ mod tests {
     static mut TASK: FakeTask = FakeTask {
         stack: 0,
         nofile: 0,
-        aspace: 0,
+        aspace: u64::MAX,
         nproc: 0,
         rtprio: 0,
         rtprio_max: 0,
+        stack_max: USER_STACK_MAX_SIZE,
+        nofile_max: MAX_FILES,
+        as_max: u64::MAX,
+        nproc_max: u64::MAX,
+        core_max: u64::MAX,
         uid: 0,
         park_depth: 0,
     };
@@ -207,8 +251,12 @@ mod tests {
     fn reset() -> std::sync::MutexGuard<'static, ()> {
         let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            TASK = FakeTask { stack: 0, nofile: 0, aspace: 0, nproc: 0,
-                              rtprio: 0, rtprio_max: 0, uid: 1000, park_depth: 0 };
+            TASK = FakeTask { stack: 0, nofile: 0, aspace: u64::MAX, nproc: 0,
+                              rtprio: 0, rtprio_max: 0,
+                              stack_max: USER_STACK_MAX_SIZE,
+                              nofile_max: MAX_FILES,
+                              as_max: u64::MAX, nproc_max: u64::MAX,
+                              core_max: u64::MAX, uid: 1000, park_depth: 0 };
             SELF_UID = 1000;
             HAS_CAP = 0;
             CORE_SET = 0;
@@ -225,6 +273,11 @@ mod tests {
                 nproc: &mut TASK.nproc,
                 rtprio: &mut TASK.rtprio,
                 rtprio_max: &mut TASK.rtprio_max,
+                stack_max: &mut TASK.stack_max,
+                nofile_max: &mut TASK.nofile_max,
+                as_max: &mut TASK.as_max,
+                nproc_max: &mut TASK.nproc_max,
+                core_max: &mut TASK.core_max,
                 uid: &TASK.uid,
             }
         }
@@ -269,14 +322,19 @@ mod tests {
     }
 
     #[test]
-    fn stack_is_clamped_to_the_hard_ceiling() {
+    fn hard_limits_need_the_capability_and_clamp_to_the_ceiling() {
         let _g = reset();
         assert_eq!(set(RLIMIT_STACK, 4 * 1024 * 1024, 8 * 1024 * 1024), 0);
         assert_eq!(unsafe { TASK.stack }, 4 * 1024 * 1024);
+        assert_eq!(unsafe { TASK.stack_max }, 8 * 1024 * 1024);
+        // Raising the hard half without CAP_SYS_RESOURCE is refused.
+        assert_eq!(set(RLIMIT_STACK, 4 * 1024 * 1024, 16 * 1024 * 1024), EPERM);
+        unsafe { HAS_CAP = 1 };
         assert_eq!(set(RLIMIT_STACK, 64 * 1024 * 1024, 64 * 1024 * 1024), 0);
         assert_eq!(unsafe { TASK.stack }, USER_STACK_MAX_SIZE);
+        assert_eq!(unsafe { TASK.stack_max }, USER_STACK_MAX_SIZE);
+        // Inverted pairs are still rejected.
         assert_eq!(set(RLIMIT_STACK, 8 * 1024 * 1024, 2 * 1024 * 1024), EINVAL);
-        assert_eq!(unsafe { TASK.stack }, USER_STACK_MAX_SIZE);
         let (rc, pair) = get(RLIMIT_STACK, 0);
         assert_eq!(rc, 0);
         assert_eq!(pair, [USER_STACK_MAX_SIZE, USER_STACK_MAX_SIZE]);
@@ -298,25 +356,35 @@ mod tests {
     #[test]
     fn nofile_is_clamped_to_max_files() {
         let _g = reset();
+        assert_eq!(set(RLIMIT_NOFILE, 100000, 100000), EPERM);
+        unsafe { HAS_CAP = 1 };
         assert_eq!(set(RLIMIT_NOFILE, 100000, 100000), 0);
         assert_eq!(unsafe { TASK.nofile }, MAX_FILES);
         assert_eq!(get(RLIMIT_NOFILE, 0).1, [MAX_FILES, MAX_FILES]);
     }
 
     #[test]
-    fn as_and_nproc_are_stored_as_given() {
+    fn as_and_nproc_store_both_halves() {
         let _g = reset();
+        assert_eq!(get(RLIMIT_AS, 0).1, [u64::MAX, u64::MAX]);
+        assert_eq!(set(RLIMIT_AS, 0, 0), 0);
+        assert_eq!(get(RLIMIT_AS, 0).1, [0, 0]);
+        // Growing the hard half back needs the capability.
+        assert_eq!(set(RLIMIT_AS, 123, 456), EPERM);
+        unsafe { HAS_CAP = 1 };
         assert_eq!(set(RLIMIT_AS, 123, 456), 0);
         assert_eq!(unsafe { TASK.aspace }, 123);
+        assert_eq!(unsafe { TASK.as_max }, 456);
         assert_eq!(set(RLIMIT_NPROC, 7, 9), 0);
         assert_eq!(unsafe { TASK.nproc }, 7);
-        assert_eq!(get(RLIMIT_NPROC, 0).1, [7, 7]);
+        assert_eq!(unsafe { TASK.nproc_max }, 9);
+        assert_eq!(get(RLIMIT_NPROC, 0).1, [7, 9]);
     }
 
     #[test]
     fn the_core_limit_is_the_signal_machinerys() {
         let _g = reset();
-        assert_eq!(get(RLIMIT_CORE, 99).1, [99, 99]);
+        assert_eq!(get(RLIMIT_CORE, 99).1, [99, u64::MAX]);
         assert_eq!(set(RLIMIT_CORE, 42, 42), 0);
         assert_eq!(unsafe { CORE_SET }, 42);
     }
@@ -371,7 +439,7 @@ mod tests {
         assert_eq!(unsafe { a20_rlimit_get(core::ptr::null_mut(), core::ptr::null(), RLIMIT_NOFILE, 0, pair.as_mut_ptr()) }, 0);
         assert_eq!(pair, [MAX_FILES, MAX_FILES]);
         assert_eq!(unsafe { a20_rlimit_get(core::ptr::null_mut(), core::ptr::null(), RLIMIT_AS, 0, pair.as_mut_ptr()) }, 0);
-        assert_eq!(pair, [0, 0]);
+        assert_eq!(pair, [u64::MAX, u64::MAX]);
         assert_eq!(unsafe { a20_rlimit_get(core::ptr::null_mut(), core::ptr::null(), RLIMIT_NPROC, 0, pair.as_mut_ptr()) }, 0);
         assert_eq!(pair, [u64::MAX, u64::MAX]);
         assert_eq!(unsafe { a20_rlimit_get(core::ptr::null_mut(), core::ptr::null(), RLIMIT_RTPRIO, 0, pair.as_mut_ptr()) }, ESRCH);

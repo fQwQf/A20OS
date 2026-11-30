@@ -147,7 +147,7 @@ int       bcache_sync_scoped(bcache_t *bc, const uint64_t *page_nos,
 /* Flush only the journal-held pages: the checkpoint half of a committed
  * filesystem transaction.  Leaves every other dirty page alone. */
 int       bcache_sync_held(bcache_t *bc);
-/* Flush ordinary journal data without re-entering the sync hook. */
+/* Journal-owned flush of ordinary dirty pages, without entering the hook. */
 int       bcache_sync_journal_data(bcache_t *bc);
 void      bcache_sync(bcache_t *bc);
 void      bcache_invalidate(bcache_t *bc, uint64_t lba);

@@ -211,12 +211,12 @@ int ext4_vn_rename_unlocked(vnode_t *old_dir, const char *old_name,
 int ext4_readlink(vnode_t *vn, char *buf, size_t sz) ;
 int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
                                     const char *target);
+int ext4_vn_truncate_unlocked(vnode_t *vn, size_t size) ;
+int ext4_vn_chmod(vnode_t *vn, int mode) ;
 int ext4_vn_set_times(vnode_t *vn, const uint64_t atime[2],
                      const uint64_t mtime[2], const uint64_t ctime[2]);
 int ext4_write_inode_times(ext4_sb_info_t *sb, uint32_t ino,
                            ext4_inode_t *inode, bool timestamps_only);
-int ext4_vn_truncate_unlocked(vnode_t *vn, size_t size) ;
-int ext4_vn_chmod(vnode_t *vn, int mode) ;
 int ext4_vn_chown(vnode_t *vn, int uid, int gid) ;
 int ext4_lookup(vnode_t *dir, const char *name, vnode_t **out)
 ;

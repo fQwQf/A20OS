@@ -32,7 +32,8 @@ struct HandleInfo {
     remaining_ops: u32,
     temporal_flags: u32,
     security_label: u8,
-    pad2: [u8; 7],
+    security_categories: u16,
+    pad2: [u8; 4],
 }
 
 impl HandleInfo {
@@ -45,7 +46,8 @@ impl HandleInfo {
         remaining_ops: 0,
         temporal_flags: 0,
         security_label: 0,
-        pad2: [0; 7],
+        security_categories: 0,
+        pad2: [0; 4],
     };
 }
 
@@ -66,7 +68,8 @@ const _: () = {
     assert!(offset_of!(HandleInfo, remaining_ops) == if usize::BITS == 64 { 32 } else { 24 });
     assert!(offset_of!(HandleInfo, temporal_flags) == if usize::BITS == 64 { 36 } else { 28 });
     assert!(offset_of!(HandleInfo, security_label) == if usize::BITS == 64 { 40 } else { 32 });
-    assert!(offset_of!(HandleInfo, pad2) == if usize::BITS == 64 { 41 } else { 33 });
+    assert!(offset_of!(HandleInfo, security_categories) == if usize::BITS == 64 { 42 } else { 34 });
+    assert!(offset_of!(HandleInfo, pad2) == if usize::BITS == 64 { 44 } else { 36 });
 };
 
 type Publish = unsafe extern "C" fn(*mut c_void, u32, u32) -> i32;
@@ -104,6 +107,7 @@ unsafe extern "C" {
         remaining_ops: u32,
         temporal_flags: u32,
         security_label: u8,
+        security_categories: u16,
     ) -> i64;
     fn a20_handle_remove(ht: *mut c_void, handle: Handle) -> i64;
     fn a20_object_release(object: *mut c_void, object_type: u16);
@@ -315,6 +319,7 @@ pub unsafe extern "C" fn a20_rust_channel_recv_txn(
                 info.remaining_ops,
                 info.temporal_flags,
                 info.security_label,
+                info.security_categories,
             )
         };
         if commit < 0 {

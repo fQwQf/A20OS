@@ -63,6 +63,12 @@ pub struct MqQueue {
     notify_sig: u64,
     notify_pid: i32,
     notify_pending: i32,
+    /* Creator identity and mode.  POSIX mqueue objects are named IPC objects
+     * with ownership, not a flat namespace where every process may open or
+     * unlink every queue. */
+    uid: u32,
+    gid: u32,
+    mode: u32,
     _mechanisms: [usize; if usize::BITS == 64 { 34 } else { 50 }],
 }
 
@@ -74,7 +80,7 @@ const _: () = {
     assert!(core::mem::offset_of!(MqQueue, notify_sig) == if usize::BITS == 64 { 328 } else { 320 });
     assert!(core::mem::offset_of!(MqQueue, notify_pid) == if usize::BITS == 64 { 336 } else { 328 });
     assert!(core::mem::offset_of!(MqQueue, notify_pending) == if usize::BITS == 64 { 340 } else { 332 });
-    assert!(core::mem::size_of::<MqQueue>() == if usize::BITS == 64 { 616 } else { 536 });
+    assert!(core::mem::size_of::<MqQueue>() == if usize::BITS == 64 { 632 } else { 548 });
 };
 
 #[repr(C)]
@@ -89,9 +95,13 @@ pub struct MqAttr {
 unsafe extern "C" {
     fn a20_posix_mq_desc_get(context: *mut c_void, mqd: i32) -> *mut MqQueue;
     fn a20_posix_mq_desc_snapshot(context: *mut c_void, mqd: i32, nonblock: *mut i32) -> *mut MqQueue;
-    fn a20_posix_mq_desc_install(context: *mut c_void, queue: *mut MqQueue, nonblock: i32) -> i32;
+    fn a20_posix_mq_desc_install(context: *mut c_void, queue: *mut MqQueue, nonblock: i32, accmode: i32) -> i32;
     fn a20_posix_mq_desc_take(context: *mut c_void, mqd: i32) -> *mut MqQueue;
     fn a20_posix_mq_desc_set_nonblock(context: *mut c_void, mqd: i32, queue: *mut MqQueue, value: i32) -> i32;
+    fn a20_posix_mq_desc_accmode(context: *mut c_void, mqd: i32) -> i32;
+    fn a20_dac_may_current(obj_uid: u32, obj_cuid: u32, obj_gid: u32,
+                           obj_cgid: u32, mode: u32, need: u32,
+                           owner_only: i32, bypass: i32) -> i32;
     fn a20_posix_mq_queue_reset(context: *mut c_void, queue: *mut MqQueue);
     fn a20_posix_mq_namespace(context: *mut c_void) -> u64;
     fn a20_posix_mq_pid(context: *mut c_void) -> i32;
@@ -123,6 +133,30 @@ unsafe extern "C" {
     fn a20_posix_mq_wait_finish(waiter: *mut c_void, linked: bool, commit: bool) -> bool;
     fn a20_posix_mq_wake(context: *mut c_void, queue: *mut MqQueue, send: bool);
     fn a20_posix_mq_signal(context: *mut c_void, pid: i32, signo: i32);
+    fn a20_posix_mq_creds(uid: *mut u32, gid: *mut u32);
+    fn a20_posix_mq_cap(cap: i32) -> i32;
+}
+
+const CAP_IPC_OWNER: i32 = 15;
+const CAP_SYS_ADMIN: i32 = 21;
+const SEC_DAC_WRITE: u32 = 0o2;
+const SEC_DAC_READ: u32 = 0o4;
+const EACCES: i32 = 13;
+const EPERM: i32 = 1;
+
+/// POSIX MQ permission check.  `write` selects the write bit; the access mode
+/// passed to mq_open decides which bits apply.  CAP_IPC_OWNER/CAP_SYS_ADMIN in
+/// the initial user namespace bypass the mode bits.  The mode algebra and
+/// supplementary-group matching are the shared kernel/security/dac.c
+/// primitive.
+unsafe fn mq_may(queue: &MqQueue, write: bool, owner_only: bool) -> bool {
+    let bypass = (unsafe { a20_posix_mq_cap(CAP_IPC_OWNER) } != 0 ||
+                  unsafe { a20_posix_mq_cap(CAP_SYS_ADMIN) } != 0) as i32;
+    let need = if write { SEC_DAC_WRITE } else { SEC_DAC_READ };
+    unsafe {
+        a20_dac_may_current(queue.uid, queue.uid, queue.gid, queue.gid,
+                            queue.mode, need, owner_only as i32, bypass) != 0
+    }
 }
 
 fn name_matches(queue_name: &[u8; MQ_NAME_MAX], name: *const u8) -> bool {
@@ -154,6 +188,7 @@ pub unsafe extern "C" fn a20_posix_mq_open_txn(
     context: *mut c_void,
     mut name: *const u8,
     oflag: i32,
+    mode: i32,
     attr: *const MqAttr,
 ) -> i32 {
     if queues.is_null() || count != MQ_MAX_QUEUES || name.is_null() { return -EINVAL; }
@@ -172,6 +207,17 @@ pub unsafe extern "C" fn a20_posix_mq_open_txn(
     if !queue.is_null() && oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
         unsafe { a20_posix_mq_txn_unlock(context, flags) };
         return -EEXIST;
+    }
+    if !queue.is_null() {
+        /* Opening an existing queue exercises the access mode in oflag. */
+        let acc = oflag & 3;
+        let need_read = acc == 0 || acc == 2;
+        let need_write = acc == 1 || acc == 2;
+        if (need_read && !unsafe { mq_may(&*queue, false, false) })
+            || (need_write && !unsafe { mq_may(&*queue, true, false) }) {
+            unsafe { a20_posix_mq_txn_unlock(context, flags) };
+            return -EACCES;
+        }
     }
     let mut created = false;
     if queue.is_null() {
@@ -202,10 +248,19 @@ pub unsafe extern "C" fn a20_posix_mq_open_txn(
             (*queue).mq_curmsgs = 0;
             (*queue).head = core::ptr::null_mut();
             (*queue).tail = core::ptr::null_mut();
+            let mut uid = 0u32;
+            let mut gid = 0u32;
+            a20_posix_mq_creds(&mut uid, &mut gid);
+            (*queue).uid = uid;
+            (*queue).gid = gid;
+            (*queue).mode = (mode as u32) & 0o777;
         }
         created = true;
     }
-    let mqd = unsafe { a20_posix_mq_desc_install(context, queue, ((oflag & MQ_O_NONBLOCK as i32) != 0) as i32) };
+    let mqd = unsafe { a20_posix_mq_desc_install(
+        context, queue, ((oflag & MQ_O_NONBLOCK as i32) != 0) as i32,
+        oflag & 3,
+    ) };
     if mqd < 0 {
         if created { unsafe { a20_posix_mq_queue_reset(context, queue) }; }
         unsafe { a20_posix_mq_txn_unlock(context, flags) };
@@ -236,6 +291,10 @@ pub unsafe extern "C" fn a20_posix_mq_unlink_txn(
         }
     }
     if queue.is_null() { unsafe { a20_posix_mq_txn_unlock(context, flags) }; return -ENOENT; }
+    if !unsafe { mq_may(&*queue, true, true) } {
+        unsafe { a20_posix_mq_txn_unlock(context, flags) };
+        return -EPERM;
+    }
     unsafe {
         (*queue).unlinked = 1;
         (*queue).name = [0; MQ_NAME_MAX];
@@ -364,6 +423,13 @@ pub unsafe extern "C" fn a20_posix_mq_send_txn(
     if queue.is_null() {
         return -EBADF;
     }
+    /* The descriptor's open mode, not the queue's permission bits, decides
+     * which operations this handle may perform.  O_WRONLY (1) and O_RDWR (2)
+     * permit mq_send; O_RDONLY does not. */
+    let accmode = unsafe { a20_posix_mq_desc_accmode(context, mqd) };
+    if accmode != 1 && accmode != 2 {
+        return -EBADF;
+    }
     let node = unsafe { a20_posix_mq_message_alloc(context, msg, msg_len, prio) };
     if node.is_null() {
         return -ENOMEM;
@@ -467,6 +533,11 @@ pub unsafe extern "C" fn a20_posix_mq_receive_txn(
     if queue.is_null() {
         return -EBADF as i64;
     }
+    /* O_RDONLY (0) and O_RDWR (2) permit mq_receive. */
+    let accmode = unsafe { a20_posix_mq_desc_accmode(context, mqd) };
+    if accmode != 0 && accmode != 2 {
+        return -EBADF as i64;
+    }
     loop {
         let flags = unsafe { a20_posix_mq_txn_lock(context) };
         let current = unsafe { &mut *queue };
@@ -550,6 +621,7 @@ mod tests {
         now: u64,
         descriptors: [*mut MqQueue; 4],
         nonblock: [i32; 4],
+        accmode: [i32; 4],
         desc_calls: usize,
         prepares: usize,
         links: usize,
@@ -571,6 +643,7 @@ mod tests {
                 now: 0,
                 descriptors: [queue, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()],
                 nonblock: [0; 4],
+                accmode: [2; 4],
                 desc_calls: 0,
                 prepares: 0,
                 links: 0,
@@ -606,6 +679,9 @@ mod tests {
             notify_sig: 0,
             notify_pid: 0,
             notify_pending: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o666,
             _mechanisms: [0; if usize::BITS == 64 { 34 } else { 45 }],
         }
     }
@@ -657,14 +733,33 @@ mod tests {
     }
 
     #[no_mangle]
-    unsafe extern "C" fn a20_posix_mq_desc_install(context: *mut c_void, queue: *mut MqQueue, nonblock: i32) -> i32 {
+    unsafe extern "C" fn a20_posix_mq_desc_install(context: *mut c_void, queue: *mut MqQueue, nonblock: i32, accmode: i32) -> i32 {
         let mock = unsafe { &mut *(context as *mut MockMq) };
         if let Some(index) = mock.descriptors.iter().position(|entry| entry.is_null()) {
             mock.descriptors[index] = queue;
             mock.nonblock[index] = nonblock;
+            mock.accmode[index] = accmode & 3;
             index as i32
         } else { -EMFILE }
     }
+
+    #[no_mangle]
+    unsafe extern "C" fn a20_posix_mq_desc_accmode(context: *mut c_void, mqd: i32) -> i32 {
+        let mock = unsafe { &mut *(context as *mut MockMq) };
+        if mqd < 0 || mqd as usize >= mock.descriptors.len() || mock.descriptors[mqd as usize].is_null() {
+            return -1;
+        }
+        mock.accmode[mqd as usize]
+    }
+
+    /* Capability mocks below make every caller privileged, so the shared DAC
+     * primitive is a permit-all here; its algebra is covered by the SysV SHM
+     * policy tests in kernel/ipc/sysv_shm.rs. */
+    #[no_mangle]
+    unsafe extern "C" fn a20_dac_may_current(_obj_uid: u32, _obj_cuid: u32,
+                                             _obj_gid: u32, _obj_cgid: u32,
+                                             _mode: u32, _need: u32,
+                                             _owner_only: i32, _bypass: i32) -> i32 { 1 }
 
     #[no_mangle]
     unsafe extern "C" fn a20_posix_mq_desc_take(context: *mut c_void, mqd: i32) -> *mut MqQueue {
@@ -673,6 +768,7 @@ mod tests {
         let queue = mock.descriptors[mqd as usize];
         mock.descriptors[mqd as usize] = core::ptr::null_mut();
         mock.nonblock[mqd as usize] = 0;
+        mock.accmode[mqd as usize] = -1;
         queue
     }
 
@@ -694,6 +790,14 @@ mod tests {
 
     #[no_mangle]
     unsafe extern "C" fn a20_posix_mq_pid(_context: *mut c_void) -> i32 { 55 }
+
+    #[no_mangle]
+    unsafe extern "C" fn a20_posix_mq_creds(uid: *mut u32, gid: *mut u32) {
+        if !uid.is_null() { unsafe { *uid = 1000; } }
+        if !gid.is_null() { unsafe { *gid = 1000; } }
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_posix_mq_cap(_cap: i32) -> i32 { 1 }
 
     #[no_mangle]
     unsafe extern "C" fn a20_posix_mq_txn_lock(context: *mut c_void) -> u64 {
@@ -983,11 +1087,29 @@ mod tests {
         let context = &mut mock as *mut MockMq as *mut c_void;
         let name = b"lifecycle\0";
         let attr = MqAttr { mq_flags: 0, mq_maxmsg: 2, mq_msgsize: 32, mq_curmsgs: 0 };
-        let mqd0 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr(), O_CREAT | MQ_O_NONBLOCK as i32, &attr) };
-        let mqd1 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr(), 0, core::ptr::null()) };
+        let mqd0 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr(), O_CREAT | MQ_O_NONBLOCK as i32, 0o666, &attr) };
+        let mqd1 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr(), 0, 0o666, core::ptr::null()) };
         assert_eq!((mqd0, mqd1), (0, 1));
         assert_eq!((queues[0].refcount, queues[0].mq_maxmsg, queues[0].mq_msgsize), (2, 2, 32));
         assert_eq!((mock.nonblock[0], mock.nonblock[1]), (1, 0));
+        assert_eq!((mock.accmode[0], mock.accmode[1]), (0, 0));
+        // An O_RDONLY handle cannot send, and an O_WRONLY handle cannot
+        // receive, even though the queue mode is 0666.
+        let byte = [0u8; 1];
+        unsafe { assert_eq!(a20_posix_mq_send_txn(context, mqd0,
+                                                 byte.as_ptr().cast(), 1, 1, 0),
+                            -EBADF) };
+        let mqd2 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES,
+                                                  context, name.as_ptr(), 1, 0o666,
+                                                  core::ptr::null()) };
+        assert_eq!(mqd2, 2);
+        assert_eq!(mock.accmode[2], 1);
+        let mut out = [0u8; 1];
+        unsafe { assert_eq!(a20_posix_mq_receive_txn(context, mqd2,
+                                                    out.as_mut_ptr().cast(), 1,
+                                                    core::ptr::null_mut(), 0),
+                            -EBADF as i64) };
+        unsafe { assert_eq!(a20_posix_mq_close_txn(context, mqd2), 0) };
         let mut event = [0u8; 24];
         event[8..12].copy_from_slice(&10i32.to_ne_bytes());
         unsafe { assert_eq!(a20_posix_mq_notify_txn(context, mqd0, event.as_ptr()), 0) };

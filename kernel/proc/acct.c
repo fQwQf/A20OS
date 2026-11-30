@@ -13,7 +13,7 @@
 /*
  * Linux acct(2) record (struct acct, 64-bit wire layout, version 3).
  * All times are in jiffies (TICKS_PER_SEC).  A20OS keeps the file open as a
- * global VFS fd; writes go through vfs_write() and never recurse into the
+ * global VFS fd; writes go through vfs_kernel_write() and never recurse into the
  * exiting task's own fd table.
  */
 
@@ -145,7 +145,7 @@ void acct_task_exit(struct task_t *t)
     strncpy(rec.ac_comm, t->name, ACCT_COMM_LEN);
     rec.ac_comm[ACCT_COMM_LEN] = '\0';
 
-    (void)vfs_write(gfd, (const char *)&rec, sizeof(rec));
+    (void)vfs_kernel_write(gfd, (const char *)&rec, sizeof(rec));
     (void)vfs_fsync(gfd);
     spin_unlock_irqrestore(&g_acct_lock, flags);
 }

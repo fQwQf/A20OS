@@ -42,6 +42,10 @@ const EACCES: i32 = -13;
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
+/// PROT_* bits a normal Linux mapping may grow to through mprotect.  The
+/// initial prot is deliberately not the ceiling: PROT_NONE-then-mprotect is a
+/// standard allocator/JIT pattern.  Only the backing grant narrows it.
+const PROT_FULL: u32 = (PROT_READ | PROT_WRITE | PROT_EXEC) as u32;
 
 const MAP_SHARED: i32 = 0x01;
 const MAP_FIXED: i32 = 0x10;
@@ -73,7 +77,7 @@ struct SegSpec {
     end: usize,
     vm_flags: u64,
     pte_flags: usize,
-    vmar_cap: u32,
+    max_prot: u32,
     reserved: u32,
     file: *mut c_void,
     backing_offset: u64,
@@ -119,6 +123,7 @@ unsafe extern "C" {
     fn a20_mmap_memlock_limit() -> u64;
     fn a20_mmap_has_cap_admin() -> i32;
     fn a20_mmap_file_vnode(file: *mut c_void) -> *mut c_void;
+    fn a20_mmap_file_writable(file: *mut c_void) -> i32;
     fn a20_mmap_vmo_size(vmo: *mut c_void) -> u64;
     fn a20_mmap_vnode_shared_map_inc(vn: *mut c_void);
     fn a20_mmap_provision_anon(mm: *mut c_void, start: usize, end: usize, ptef: usize);
@@ -214,7 +219,7 @@ unsafe fn mmap_physical(
             start: va, end: va + len,
             vm_flags: VM_SHARED | VM_PFNMAP | VM_DONTFORK | VM_NATIVE_CAP |
                 if owner.is_null() { 0 } else { VM_PHYSICAL_OWNER } | prot_vm_flags(effective),
-            pte_flags: pte, vmar_cap: effective as u32, backing_offset: physical,
+            pte_flags: pte, max_prot: effective as u32, backing_offset: physical,
             file: owner, // C record's mutually exclusive physical_owner union slot.
             ..SegSpec::default()
         };
@@ -433,6 +438,14 @@ pub unsafe extern "C" fn a20_mmap_anon_rust(
     if prot < 0 {
         return errno(prot);
     }
+    let max_prot = if native_cap >= 0 {
+        native_cap as u32
+    } else {
+        PROT_FULL
+    };
+    if prot as u32 & !max_prot != 0 {
+        return errno(EACCES);
+    }
 
     let ptef = unsafe { mm_prot_to_pte_flags(prot) };
     let mut vmf = VM_ANON | prot_vm_flags(prot);
@@ -487,11 +500,7 @@ pub unsafe extern "C" fn a20_mmap_anon_rust(
         end: placed.addr + len,
         vm_flags: vmf,
         pte_flags: ptef,
-        vmar_cap: if native_cap >= 0 {
-            native_cap as u32
-        } else {
-            (unsafe { mm_pte_flags_to_prot(ptef) }) as u32
-        },
+        max_prot,
         reserved: 0,
         file: core::ptr::null_mut(),
         backing_offset: 0,
@@ -537,6 +546,19 @@ pub unsafe extern "C" fn a20_mmap_file_rust(
     let prot = unsafe { mm_wx_filter_prot(prot, c"mmap_file".as_ptr()) };
     if prot < 0 {
         return errno(prot);
+    }
+    // A MAP_SHARED mapping of a file opened without write access must not be
+    // able to acquire VM_WRITE later through mprotect.  MAP_PRIVATE is
+    // copy-on-write, so a read-only descriptor still permits PROT_WRITE.
+    let max_prot = if native_cap >= 0 {
+        native_cap as u32
+    } else if flags & MAP_SHARED != 0 && unsafe { a20_mmap_file_writable(file) } == 0 {
+        (PROT_READ | PROT_EXEC) as u32
+    } else {
+        PROT_FULL
+    };
+    if prot as u32 & !max_prot != 0 {
+        return errno(EACCES);
     }
 
     let addr = match unsafe { apply_fixed_and_hint(mm, addr, len, flags) } {
@@ -587,7 +609,7 @@ pub unsafe extern "C" fn a20_mmap_file_rust(
         end: placed.addr + len,
         vm_flags: vmf,
         pte_flags: unsafe { mm_prot_to_pte_flags(prot) },
-        vmar_cap: if native_cap >= 0 { native_cap as u32 } else { prot as u32 },
+        max_prot,
         reserved: 0,
         file,
         backing_offset: file_offset,
@@ -645,6 +667,14 @@ pub unsafe extern "C" fn a20_mmap_vmo_rust(
     if prot < 0 {
         return errno(prot);
     }
+    let max_prot = if native_cap >= 0 {
+        native_cap as u32
+    } else {
+        PROT_FULL
+    };
+    if prot as u32 & !max_prot != 0 {
+        return errno(EACCES);
+    }
 
     let addr = match unsafe { apply_fixed_and_hint(mm, addr, len, flags) } {
         Ok(addr) => addr,
@@ -676,7 +706,7 @@ pub unsafe extern "C" fn a20_mmap_vmo_rust(
         end: placed.addr + len,
         vm_flags: vmf,
         pte_flags: unsafe { mm_prot_to_pte_flags(prot) },
-        vmar_cap: if native_cap >= 0 { native_cap as u32 } else { prot as u32 },
+        max_prot,
         reserved: 0,
         file: core::ptr::null_mut(),
         backing_offset: vmo_offset,

@@ -18,7 +18,8 @@ pub struct Entry {
     pub(crate) temporal_flags: u32,
     pub(crate) security_label: u8,
     pub(crate) state: u8,
-    pub(crate) pad2: [u8; 6],
+    pub(crate) security_categories: u16,
+    pub(crate) pad2: [u8; 4],
 }
 
 const _: () = {

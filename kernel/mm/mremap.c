@@ -73,7 +73,7 @@ static int mm_remap_copy_backing(mm_struct_t *mm, mm_seg_t *dst,
     dst->vm_flags = src->vm_flags;
     if (dst->vm_flags & VM_LOCKED) mm->locked_vm += dst->end - dst->start;
     dst->pte_flags = src->pte_flags;
-    dst->vmar_cap = src->vmar_cap;
+    dst->max_prot = src->max_prot;
     dst->vmar_owner = src->vmar_owner;
     dst->sysv_shmid = src->sysv_shmid;
     dst->file = src->file;
@@ -698,15 +698,16 @@ static int mm_mremap_impl_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_s
         return -EINVAL;
 #endif
     int force_copy = reprot >= 0 && reprot != mm_pte_flags_to_prot(vma->pte_flags);
+    /* The protection ceiling belongs to the mapping grant, not to one ABI. */
     if (reprot >= 0 && ((reprot & ~7) ||
-        ((vma->vm_flags & VM_NATIVE_CAP) && ((uint32_t)reprot & ~vma->vmar_cap))))
+        ((uint32_t)reprot & ~vma->max_prot)))
         return -EACCES;
     size_t extra = (old_size == 0 || (flags & MREMAP_DONTUNMAP)) ? new_len :
                    (new_len > old_len ? new_len - old_len : 0);
     task_t *cur = proc_current();
     if (cur && cur->mm == mm) {
         uint64_t limit = cur->limits.as / PAGE_SIZE;
-        if (extra && cur->limits.as &&
+        if (extra && cur->limits.as != UINT64_MAX &&
             (mm->total_vm > limit || extra / PAGE_SIZE > limit - mm->total_vm))
             return -ENOMEM;
         if (extra && (vma->vm_flags & VM_LOCKED) &&

@@ -220,6 +220,15 @@ typedef struct elf_load_info {
     /* Borrowed path used as AT_EXECFN on the initial stack; NULL for images
      * loaded from a buffer. */
     const char *path;
+    /* Post-exec credentials published through the auxiliary vector.  The
+     * loader only lays out the stack; the credential planner owns these
+     * values, and putting them here lets the stack builder publish what the
+     * Creds phase will actually install instead of a second guess. */
+    uint64_t  aux_uid;
+    uint64_t  aux_euid;
+    uint64_t  aux_gid;
+    uint64_t  aux_egid;
+    uint64_t  aux_secure;
 #ifdef CONFIG_NOMMU
     void     *nommu_allocs[NOMMU_ALLOC_MAX];
     size_t    nommu_alloc_sizes[NOMMU_ALLOC_MAX];

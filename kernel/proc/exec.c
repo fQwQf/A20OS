@@ -24,7 +24,11 @@
 #include "fs/fdtable.h"
 #include "fs/vfs.h"
 #include "fs/vfs/path.h"
-#include "ipc/landlock.h"
+#include "fs/vfs/stat_perm.h"
+#include "security/landlock.h"
+#include "security/file_caps.h"
+#include "security/mls.h"
+#include "security/audit.h"
 #include "mm/elf.h"
 #include "mm/mm.h"
 #include "mm/vdso.h"
@@ -74,17 +78,30 @@ typedef struct {
 } exec_bprm_t;
 
 /* ================================================================== */
-/*  Helpers: credential application (unchanged logic)                  */
+/*  Helpers: credential planning and application                      */
 /* ================================================================== */
 
-static void proc_apply_exec_creds(task_t *t, const kstat_t *st)
+/*
+ * Plan the credential transition for an exec of @st.
+ *
+ * The decision itself (set-id elevation, no_new_privs, capability
+ * reconstruction, AT_SECURE) is Rust-owned.  This collects the facts the
+ * decision needs, including the three that suppress set-id elevation: the
+ * exec must not be cross-mount from a nosuid filesystem, must not be traced,
+ * and the file's owner/group must be representable in the task's user
+ * namespace.  Without the last one a setuid file owned by a host uid the
+ * container never mapped would hand out a credential that cannot even be
+ * reported inside the namespace.
+ */
+static int proc_plan_exec_creds(task_t *t, const kstat_t *st, int mount_flags,
+                                const file_caps_t *fcaps,
+                                a20_elf_cred_plan_t *out)
 {
-    if (!t || !st)
-        return;
-
-    /* The transition decision (set-id elevation, no_new_privs stickiness,
-     * capability reconstruction, dumpable flip) is Rust-owned; this applies
-     * the planned values to the task credential. */
+    if (!t || !st || !out)
+        return -EINVAL;
+    user_namespace_t *ns = userns_task_own(t);
+    int setid_mapped = userns_kuid_mapped(ns, (int)st->st_uid) &&
+                       userns_kgid_mapped(ns, (int)st->st_gid);
     a20_elf_cred_input_t in = {
         .no_new_privs  = t->policy.no_new_privs ? 1 : 0,
         .uid           = t->cred.uid,
@@ -97,29 +114,48 @@ static void proc_apply_exec_creds(task_t *t, const kstat_t *st)
         .st_uid        = (int32_t)st->st_uid,
         .st_gid        = (int32_t)st->st_gid,
         .st_mode       = st->st_mode,
+        .securebits    = t->cred.securebits,
         .cap_bounding  = t->cred.cap_bounding,
         .cap_permitted = t->cred.cap_permitted,
         .cap_effective = t->cred.cap_effective,
+        .cap_ambient   = t->cred.cap_ambient,
+        .cap_inheritable = t->cred.cap_inheritable,
+        .fcap_permitted = fcaps ? fcaps->permitted : 0,
+        .fcap_inheritable = fcaps ? fcaps->inheritable : 0,
+        .nosuid        = (mount_flags & VFS_MOUNT_NOSUID) ? 1 : 0,
+        .traced        = proc_debug_is_traced(t) ? 1 : 0,
+        .setid_mapped  = setid_mapped ? 1 : 0,
+        .fcap_valid    = fcaps ? fcaps->valid : 0,
+        .fcap_effective = fcaps ? fcaps->effective : 0,
     };
-    a20_elf_cred_plan_t p;
-    if (a20_elf_plan_creds(&in, &p) < 0)
-        return; /* the planner cannot fail; defensive only */
-    t->cred.euid          = p.euid;
-    t->cred.suid          = p.suid;
-    t->cred.fsuid         = p.fsuid;
-    t->cred.egid          = p.egid;
-    t->cred.fsgid         = p.fsgid;
-    t->cred.sgid          = p.sgid;
-    t->cred.cap_permitted = p.cap_permitted;
-    t->cred.cap_effective = p.cap_effective;
+    return a20_elf_plan_creds(&in, out) < 0 ? -EINVAL : 0;
+}
+
+static void proc_apply_exec_creds(task_t *t, const a20_elf_cred_plan_t *p)
+{
+    if (!t || !p)
+        return;
+    t->cred.euid          = p->euid;
+    t->cred.suid          = p->suid;
+    t->cred.fsuid         = p->fsuid;
+    t->cred.egid          = p->egid;
+    t->cred.fsgid         = p->fsgid;
+    t->cred.sgid          = p->sgid;
+    t->cred.cap_inheritable = p->cap_inheritable;
+    t->cred.cap_permitted = p->cap_permitted;
+    t->cred.cap_effective = p->cap_effective;
+    t->cred.cap_ambient   = p->cap_ambient;
     /* SECBIT_KEEP_CAPS is documented as "cleared on execve()" (securebits.h):
      * it exists so a program can prctl it on, change uid and drop caps inside
      * one process, not so it survives into the next program.  A locked bit
      * stays, the same way the *_LOCKED bits freeze the rest of the policy. */
     if (!(t->cred.securebits & (SECBIT_KEEP_CAPS << 1)))
         t->cred.securebits &= ~SECBIT_KEEP_CAPS;
-    if (p.make_undumpable)
+    if (p->make_undumpable)
         mm_set_dumpable(t->mm, 0);
+    sec_audit_log(SEC_AUDIT_EXEC, 0, (uint64_t)(uint32_t)p->euid,
+                  (uint64_t)(uint32_t)p->egid);
+    cred_snapshot_publish(t);
 }
 
 /* ================================================================== */
@@ -260,6 +296,8 @@ static int exec_copy_args(char *const *src, char **out, int *out_count,
  * Returns fd >= 0 on success, negative errno on failure.
  */
 static int exec_open_and_check(const char *path, kstat_t *st_out,
+                               int *mnt_flags_out,
+                               file_caps_t *fcaps_out,
                                char resolved[MAX_PATH_LEN])
 {
     /* openat2 records the path after following all symlinks on the very file
@@ -275,7 +313,18 @@ static int exec_open_and_check(const char *path, kstat_t *st_out,
     }
     strncpy(resolved, vf->path, MAX_PATH_LEN - 1);
     resolved[MAX_PATH_LEN - 1] = '\0';
+    /* The mount the opened file lives on decides noexec/nosuid.  Capture it
+     * from the pinned vnode now: the path could be rebound before the file is
+     * executed, and mount attributes must follow the inode, not the name. */
+    int mnt_flags = (vf->vnode && vf->vnode->mnt) ? vf->vnode->mnt->flags : 0;
     vfs_put_file(vf);
+
+    if (mnt_flags & VFS_MOUNT_NOEXEC) {
+        vfs_close(fd);
+        return -EACCES;
+    }
+    if (mnt_flags_out)
+        *mnt_flags_out = mnt_flags;
 
     kstat_t st;
     int sr = vfs_fstat(fd, &st);
@@ -291,15 +340,47 @@ static int exec_open_and_check(const char *path, kstat_t *st_out,
         vfs_close(fd);
         return -EACCES;
     }
-    if (st.st_mode & 0111) {
-        int xr = vfs_faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS);
-        if (xr < 0) {
-            vfs_close(fd);
-            return xr;
-        }
-    } else {
-        /* No execute bit — only allowed if it's a script (checked later) */
+    /* execve requires execute permission on the file being executed, scripts
+     * included.  Check the opened inode's mode, not the original pathname:
+     * re-resolving `path` for access(2) let a writable directory swap the
+     * executable between the open and the permission check, so the file
+     * actually mapped could be one the caller had no X_OK right to.  The
+     * fstat above and this check describe the same inode. */
+    task_t *cur = proc_current();
+    int xr = vfs_mode_has_perm_ids(st.st_mode, st.st_uid, st.st_gid,
+                                   cur ? (uint32_t)cur->cred.fsuid : 0,
+                                   cur ? (uint32_t)cur->cred.fsgid : 0,
+                                   X_OK);
+    if (xr < 0) {
+        vfs_close(fd);
+        return xr;
     }
+    /* O_RDONLY above asks Landlock for READ_FILE; executing the image is a
+     * separate right and must be checked against the same canonical path and
+     * the opened inode's hierarchy. */
+    vnode_t *ll_vn = NULL;
+    vfile_t *ll_vf = fdtable_get_current_file_ref(fd);
+    if (ll_vf) {
+        ll_vn = ll_vf->vnode;
+        if (ll_vn) vnode_get(ll_vn);
+        vfs_put_file(ll_vf);
+    }
+    int ll = landlock_check_object(resolved, ll_vn,
+                                   LANDLOCK_ACCESS_FS_EXECUTE);
+    if (ll < 0) {
+        vnode_put(ll_vn);
+        vfs_close(fd);
+        return ll;
+    }
+    if (fcaps_out) {
+        /* Same open file description, after the type/exec checks.  A missing
+         * or malformed attribute leaves valid == 0 and grants nothing. */
+        if (ll_vn)
+            (void)file_caps_read(ll_vn, fcaps_out);
+        else
+            memset(fcaps_out, 0, sizeof(*fcaps_out));
+    }
+    vnode_put(ll_vn);
     if (st_out)
         *st_out = st;
 
@@ -780,7 +861,8 @@ static void exec_native_publish(task_t *task, exec_native_handles_t *state)
     for (uint32_t i = 0; i < state->staged_count; i++) {
         int64_t r = a20_handle_commit_reserved_temporal(
             state->table, state->reserved[i], state->staged[i].object,
-            state->staged[i].type, state->staged[i].rights, UINT64_MAX, 0, 0, 0);
+            state->staged[i].type, state->staged[i].rights, UINT64_MAX, 0, 0,
+            0, 0);
         if (r == A20_OK)
             state->staged[i].object = NULL; /* table owns the reference */
     }
@@ -820,6 +902,11 @@ static uint64_t exec_setup_native_abi(task_t *t,
     if (!ht) {
         ht = a20_ht_create();
         state->created = ht != NULL;
+        /* A Linux-ABI login carries its fixed session ceiling in task policy;
+         * the Native table created at exec inherits that supervisor bound. */
+        if (ht && t->policy.mls_ceiling_set)
+            a20_ht_set_ceiling(ht, mls_level(t->policy.mls_ceiling),
+                               mls_categories(t->policy.mls_ceiling));
     }
     state->table = ht;
     if (ht && !(preserve && t->a20_stdio_adopted)) {
@@ -1025,6 +1112,8 @@ typedef struct {
     const exec_bprm_t *bprm;
     const char *path;
     const kstat_t *stat;
+    int mount_flags;
+    const a20_elf_cred_plan_t *cred_plan;
     uint64_t sp;
     uintptr_t auxv[A20_AUXV_MAX_PAIRS][2];
     uint32_t auxv_n;
@@ -1224,7 +1313,11 @@ static void exec_cb_creds(void *opaque)
     exec_rust_context_t *c = opaque;
     c->task->exec_load_addr = c->info->load_addr;
     c->task->exec_load_size = c->info->load_size;
-    if (c->stat) proc_apply_exec_creds(c->task, c->stat);
+    /* The plan was computed before the transaction started, against the same
+     * file metadata the stack builder used, so AT_SECURE/AT_UID and the
+     * installed credential can never disagree. */
+    if (c->stat && c->cred_plan)
+        proc_apply_exec_creds(c->task, c->cred_plan);
 }
 
 static void exec_cb_enter(void *opaque)
@@ -1301,11 +1394,14 @@ static int exec_install_process(task_t *t,
                                  const elf_load_info_t *info,
                                  const exec_bprm_t *bprm,
                                  const char *abs_path,
-                                 const kstat_t *st)
+                                 const kstat_t *st,
+                                 int mount_flags,
+                                 const a20_elf_cred_plan_t *cred_plan)
 {
     exec_rust_context_t c = {
         .task = t, .info = info, .bprm = bprm, .path = abs_path,
-        .stat = st, .old_abi = t->abi_mode,
+        .stat = st, .mount_flags = mount_flags, .cred_plan = cred_plan,
+        .old_abi = t->abi_mode,
     };
     const a20_elf_exec_ops_t ops = {
         .build_linux_stack = exec_cb_linux_stack,
@@ -1428,10 +1524,14 @@ int proc_exec_with_bootstrap(const char *path, char *const argv[], char *const e
 
     /* ---- 3. Iterative format resolution loop ---- */
     kstat_t exec_st;
+    file_caps_t exec_caps;
 
     for (bprm.depth = 0; bprm.depth < EXEC_MAX_DEPTH; bprm.depth++) {
         /* Open and validate the file */
-        int fd = exec_open_and_check(bprm.path, &exec_st, abs_path);
+        int exec_mnt_flags = 0;
+        memset(&exec_caps, 0, sizeof(exec_caps));
+        int fd = exec_open_and_check(bprm.path, &exec_st, &exec_mnt_flags,
+                                     &exec_caps, abs_path);
         if (fd < 0) {
             bprm_free(&bprm);
             return fd;
@@ -1448,8 +1548,25 @@ int proc_exec_with_bootstrap(const char *path, char *const argv[], char *const e
              * select a replacement inode and apply its set-id credentials. */
             vfs_close(fd);
 
+            /* Decide the credential transition once, before the transaction:
+             * the stack builder needs the resulting AT_UID/AT_SECURE values
+             * and the Creds phase applies exactly the same plan. */
+            a20_elf_cred_plan_t cred_plan;
+            int cpr = proc_plan_exec_creds(t, &exec_st, exec_mnt_flags,
+                                           &exec_caps, &cred_plan);
+            if (cpr < 0) {
+                bprm_free(&bprm);
+                return cpr;
+            }
+            info.aux_uid = (uint64_t)(uint32_t)cred_plan.uid;
+            info.aux_euid = (uint64_t)(uint32_t)cred_plan.euid;
+            /* The real gid is not part of the transition plan. */
+            info.aux_gid = (uint64_t)(uint32_t)t->cred.gid;
+            info.aux_egid = (uint64_t)(uint32_t)cred_plan.egid;
+            info.aux_secure = cred_plan.secure;
+
             r = exec_install_process(t, &info, &bprm, abs_path,
-                                      &exec_st);
+                                      &exec_st, exec_mnt_flags, &cred_plan);
             bprm_free_strings(&bprm);
             kfree(bprm.path);
             if (r == 0)

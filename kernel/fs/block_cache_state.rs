@@ -259,6 +259,7 @@ pub unsafe extern "C" fn a20_bcache_sync_transaction(
     page_pool: *mut PcacheEntry,
     dirty_set: *mut PcacheDirtySet,
     block_pool: *mut BcacheEntry,
+    dirty_blocks: *const usize,
     cache_lock: Option<SyncCacheLockFn>,
     cache_unlock: Option<SyncCacheUnlockFn>,
     clear_block: Option<SyncClearBlockFn>,
@@ -285,6 +286,7 @@ pub unsafe extern "C" fn a20_bcache_sync_transaction(
         || page_pool.is_null()
         || dirty_set.is_null()
         || block_pool.is_null()
+        || dirty_blocks.is_null()
     {
         return -22;
     }
@@ -394,13 +396,29 @@ pub unsafe extern "C" fn a20_bcache_sync_transaction(
     if !linear.is_null() { free(context, linear); }
     if first_error == 0 && mode != SYNC_HELD {
         let mut tmp = [0u8; BLOCK];
-        for i in 0..block_count {
+        let mut i = 0;
+        while i < block_count {
             let lock = cache_lock(context);
-            let e = unsafe { &mut *block_pool.add(i) };
-            if e.valid == 0 || e.dirty == 0 {
+            // The dirty count and each entry are protected by cache_lock.
+            // A clean sector pool needs no scan, but still needs the device
+            // barrier below. Bound the scan of a sparse pool under the lock.
+            if unsafe { *dirty_blocks } == 0 {
+                cache_unlock(context, lock);
+                break;
+            }
+            let end = i.saturating_add(32).min(block_count);
+            while i < end {
+                let candidate = unsafe { &*block_pool.add(i) };
+                if candidate.valid != 0 && candidate.dirty != 0 {
+                    break;
+                }
+                i += 1;
+            }
+            if i == end {
                 cache_unlock(context, lock);
                 continue;
             }
+            let e = unsafe { &mut *block_pool.add(i) };
             let lba = e.lba;
             let generation = e.dirty_gen;
             unsafe { core::ptr::copy_nonoverlapping(e.data.as_ptr(), tmp.as_mut_ptr(), BLOCK); }
@@ -409,6 +427,7 @@ pub unsafe extern "C" fn a20_bcache_sync_transaction(
             if ret >= 0 {
                 clear_block(context, i, lba, generation);
             } else { first_error = ret; note_error(context); break; }
+            i += 1;
         }
     }
     writeback_unlock(context);

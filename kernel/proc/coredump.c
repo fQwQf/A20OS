@@ -106,7 +106,7 @@ static int cd_write_full(int fd, const void *buf, size_t len)
     const char *p = (const char *)buf;
     size_t done = 0;
     while (done < len) {
-        int n = vfs_write(fd, p + done, len - done);
+        int n = vfs_kernel_write(fd, p + done, len - done);
         if (n <= 0)
             return n < 0 ? n : -EIO;
         done += (size_t)n;

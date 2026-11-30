@@ -11,7 +11,7 @@
 #include "core/perf.h"
 #include "core/timer.h"
 #include "proc/signal.h"
-#include "ipc/seccomp.h"
+#include "security/seccomp.h"
 #include "proc/debug.h"
 #include "ext/kep.h"
 #include "sys/syscall.h"

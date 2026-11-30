@@ -13,6 +13,7 @@
 #include "proc/proc.h"
 #include "proc/proc_internal.h"
 #include "core/string.h"
+#include "core/mman.h"
 #include "core/panic.h"
 #include "core/klog.h"
 #include "core/errno.h"
@@ -643,13 +644,16 @@ vaddr_t mm_brk_locked(mm_struct_t *mm, vaddr_t newbrk) {
     if (new_brk_page < newbrk)
         return mm->brk;
 
-    if (newbrk > mm->brk) {
-        vaddr_t old_brk = ROUND_UP(mm->brk, PAGE_SIZE);
-        vaddr_t new_brk = ROUND_UP(newbrk, PAGE_SIZE);
-        if (new_brk > old_brk) {
-            if (mm_range_overlaps(mm, old_brk, new_brk - old_brk, NULL))
+    if (new_brk_page > old_brk_page) {
+        size_t growth = new_brk_page - old_brk_page;
+        task_t *cur = proc_current();
+        if (cur && cur->mm == mm && cur->limits.as != UINT64_MAX) {
+            uint64_t limit = cur->limits.as / PAGE_SIZE;
+            if (mm->total_vm > limit || growth / PAGE_SIZE > limit - mm->total_vm)
                 return mm->brk;
         }
+        if (mm_range_overlaps(mm, old_brk_page, growth, NULL))
+            return mm->brk;
     }
 
     if (newbrk < mm->brk) {
@@ -715,6 +719,9 @@ vaddr_t mm_brk_locked(mm_struct_t *mm, vaddr_t newbrk) {
             vma->start = map_start;
             vma->end = map_end;
             vma->vm_flags = VM_ANON | VM_READ | VM_WRITE;
+            /* Anonymous heap memory is a full Linux-style grant: a JIT or a
+             * runtime may mprotect it to add execute. */
+            vma->max_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
             vma->pte_flags = mm_user_brk_pte_flags();
             mm_insert_vma(mm, vma);
             mm->total_vm += (map_end - map_start) / PAGE_SIZE;

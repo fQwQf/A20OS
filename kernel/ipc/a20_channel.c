@@ -23,6 +23,7 @@
 #include "core/sync.h"
 #include "mm/slab.h"
 #include "sys/usercopy.h"
+#include "security/biba.h"
 #include "ipc/ipc.h"
 #include "proc/proc.h"
 #include "core/panic.h"
@@ -129,6 +130,38 @@ static a20_ch_message_t *ch_msg_alloc(const void *data, uint32_t data_len,
     msg->data_len = data_len;
     msg->handle_count = handle_count;
     msg->next = NULL;
+    /* Capture the sender while the syscall context still identifies it.  A
+     * channel endpoint can be shared by many tasks through handle transfer,
+     * so this per-message snapshot is the only correct attribution. */
+    task_t *sender = proc_current();
+    sec_cred_t *sc = task_cred_snapshot(sender);
+    if (sender && sc) {
+        msg->sender_pid = (uint32_t)sender->pid;
+        msg->sender_uid = (uint32_t)sc->v.uid;
+        msg->sender_euid = (uint32_t)sc->v.euid;
+        msg->sender_gid = (uint32_t)sc->v.gid;
+        msg->sender_egid = (uint32_t)sc->v.egid;
+        uint32_t ngroups = (uint32_t)sc->v.ngroups;
+        if (ngroups > 32)
+            ngroups = 32;
+        msg->sender_ngroups = ngroups;
+        for (uint32_t i = 0; i < ngroups; i++)
+            msg->sender_groups[i] = (uint32_t)sc->v.groups[i];
+        for (uint32_t i = ngroups; i < 32; i++)
+            msg->sender_groups[i] = 0;
+        msg->sender_cap_effective = sc->v.cap_effective;
+        msg->sender_cap_permitted = sc->v.cap_permitted;
+        msg->sender_cap_ambient = sc->v.cap_ambient;
+    } else {
+        msg->sender_pid = msg->sender_uid = msg->sender_euid = 0;
+        msg->sender_gid = msg->sender_egid = 0;
+        msg->sender_ngroups = 0;
+        memset(msg->sender_groups, 0, sizeof(msg->sender_groups));
+        msg->sender_cap_effective = 0;
+        msg->sender_cap_permitted = 0;
+        msg->sender_cap_ambient = 0;
+    }
+    msg->sender_pad = 0;
     if (data_len > 0 && data)
         memcpy(msg->data, data, data_len);
     if (handle_count > 0 && handles) {
@@ -207,6 +240,35 @@ a20_channel_ep_t *a20_channel_create(uint32_t msg_cap, const a20_channel_type_t 
 
     a20_objstat_add(&g_a20_objstats.channel_eps, 2);
     return ep0;
+}
+
+void a20_channel_ep_raise_integrity(a20_channel_ep_t *ep, uint32_t integrity)
+{
+    if (!ep || integrity > A20_INTEGRITY_MAX)
+        return;
+    uint32_t old = __atomic_load_n(&ep->integrity, __ATOMIC_ACQUIRE);
+    while (old < integrity &&
+           !__atomic_compare_exchange_n(&ep->integrity, &old, integrity,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+    }
+}
+
+uint32_t a20_channel_ep_integrity(const a20_channel_ep_t *ep)
+{
+    return ep ? __atomic_load_n(&ep->integrity, __ATOMIC_ACQUIRE) : 0;
+}
+
+uint32_t a20_channel_peer_integrity(a20_channel_ep_t *ep)
+{
+    if (!ep)
+        return 0;
+    spin_lock(&g_ch_lock);
+    a20_channel_ep_t *peer = ep->peer;
+    uint32_t integrity = peer ? __atomic_load_n(&peer->integrity,
+                                                __ATOMIC_ACQUIRE) : 0;
+    spin_unlock(&g_ch_lock);
+    return integrity;
 }
 
 /*
@@ -432,6 +494,27 @@ void a20_channel_recv_copy(a20_ch_message_t *msg, void *data,
     if (msg->handle_count)
         memcpy(handles, msg->data + msg->data_len,
                msg->handle_count * sizeof(a20_ch_handle_info_t));
+}
+
+/* Called with the endpoint lock held after a message is dequeued.  The
+ * receiver queries this snapshot through channel_peer_creds; because only a
+ * receive updates it, a concurrent sender cannot change the answer. */
+void a20_channel_recv_note_sender(a20_channel_ep_t *ep, a20_ch_message_t *msg)
+{
+    if (!ep || !msg)
+        return;
+    ep->last_pid = msg->sender_pid;
+    ep->last_uid = msg->sender_uid;
+    ep->last_euid = msg->sender_euid;
+    ep->last_gid = msg->sender_gid;
+    ep->last_egid = msg->sender_egid;
+    ep->last_ngroups = msg->sender_ngroups > 32 ? 32 : msg->sender_ngroups;
+    for (uint32_t i = 0; i < 32; i++)
+        ep->last_groups[i] = msg->sender_groups[i];
+    ep->last_cap_effective = msg->sender_cap_effective;
+    ep->last_cap_permitted = msg->sender_cap_permitted;
+    ep->last_cap_ambient = msg->sender_cap_ambient;
+    ep->last_valid = 1;
 }
 void a20_channel_recv_wake_sender(a20_channel_ep_t *ep)
 { wait_queue_wake_one(&ep->waiters, A20_CH_WAIT_SEND, PROC_WAKE_EVENT); }
@@ -757,6 +840,7 @@ int64_t a20_channel_recv_finish(a20_channel_ep_t *ep, void *data,
         if (!ep->msg_head) ep->msg_tail = NULL;
         ep->msg_count--;
         ep->total_data -= out_len;
+        a20_channel_recv_note_sender(ep, msg);
         wait_queue_wake_one(&ep->waiters, A20_CH_WAIT_SEND, PROC_WAKE_EVENT);
         spin_unlock(&ep->lock);
         if (out_len > 0)

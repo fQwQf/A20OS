@@ -49,9 +49,10 @@ typedef struct a20_handle_entry {
     uint64_t        expiry_tick;
     uint32_t        remaining_ops;
     uint32_t        temporal_flags;
-    uint8_t         security_label; /* L=0, M=1, H=2 (Bell-LaPadula) */
+    uint8_t         security_label; /* MLS level 0..7 (Bell-LaPadula) */
     uint8_t         state;          /* a20_handle_state_t */
-    uint8_t         _pad2[6];
+    uint16_t        security_categories; /* MLS category set (16 bits) */
+    uint8_t         _pad2[4];
 } a20_handle_entry_t;
 
 struct a20_ht_internal;
@@ -131,7 +132,8 @@ int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
                                             uint64_t expiry_tick,
                                             uint32_t remaining_ops,
                                             uint32_t temporal_flags,
-                                            uint8_t security_label);
+                                            uint8_t security_label,
+                                            uint16_t security_categories);
 int64_t a20_handle_set_temporal(struct a20_ht_internal *ht, a20_handle_t h,
                                 uint64_t expiry_tick, uint32_t remaining_ops,
                                 uint32_t temporal_flags);
@@ -139,14 +141,39 @@ int64_t a20_handle_get_temporal(struct a20_ht_internal *ht, a20_handle_t h,
                                 uint64_t *expiry_tick, uint32_t *remaining_ops,
                                 uint32_t *temporal_flags);
 int64_t a20_handle_set_label(struct a20_ht_internal *ht, a20_handle_t h,
-                             uint8_t label);
+                             uint8_t label, uint16_t categories);
+/* Install a handle carrying an explicit MLS classification.  The plain
+ * install/install_at entry points use category set 0 for new objects. */
+int64_t a20_handle_install_temporal_class(
+    struct a20_ht_internal *ht, void *object, uint16_t type,
+    a20_rights_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
+    uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
+int64_t a20_handle_install_at_temporal_class(
+    struct a20_ht_internal *ht, a20_handle_t slot, void *object,
+    uint16_t type, a20_rights_t rights, uint64_t expiry_tick,
+    uint32_t remaining_ops, uint32_t temporal_flags,
+    uint8_t security_label, uint16_t security_categories);
 
 /* ---- Per-task accessors ---- */
 
 struct a20_ht_internal *task_get_a20_ht(task_t *t);
 struct a20_ht_internal *task_get_a20_ht_ref(task_t *t);
 uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
+uint16_t a20_ht_get_categories(struct a20_ht_internal *ht);
+/* Atomic packed clearance: level | (categories << 8). */
+uint32_t a20_ht_get_clearance(struct a20_ht_internal *ht);
+/* Fixed at task creation; never raised by a runtime syscall. */
+uint32_t a20_ht_get_ceiling(struct a20_ht_internal *ht);
+void a20_ht_set_ceiling(struct a20_ht_internal *ht, uint8_t level,
+                        uint16_t categories);
+/* Biba integrity level (0..A20_INTEGRITY_MAX). */
+uint32_t a20_ht_get_integrity(struct a20_ht_internal *ht);
+void a20_ht_set_integrity(struct a20_ht_internal *ht, uint32_t integrity);
 void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
+/* Raise-only and ceiling-bounded.  Returns 0 or -A20_ERR_ACCESS. */
+int a20_ht_set_clearance(struct a20_ht_internal *ht, uint8_t level,
+                         uint16_t categories);
 
 /* Checkpoint-based signal simulation (no async signals on the native ABI). */
 void     a20_ht_sig_pend(struct a20_ht_internal *ht, int sig);

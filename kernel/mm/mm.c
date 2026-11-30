@@ -309,12 +309,12 @@ int mm_query_leaf(pt_root_t *pgdir, vaddr_t va, mm_leaf_info_t *out) {
     vaddr_t base = 0;
     size_t size = 0;
     pte_t *pte = pt_lookup_leaf(pgdir, va, &level, &base, &size);
-    if (!pte || !(*pte & PTE_V) || !arch_pte_is_leaf(*pte))
-        return 0;
-
     out->level = level;
     out->base = base;
     out->size = size;
+    if (!pte || !(*pte & PTE_V) || !arch_pte_is_leaf(*pte))
+        return 0;
+
     out->pa = arch_pte_addr(*pte) + (va - base);
     out->flags = arch_pte_flags(*pte);
     out->dirty = (*pte & PTE_D) != 0;

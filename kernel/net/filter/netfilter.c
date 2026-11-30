@@ -30,6 +30,7 @@
  */
 
 #include "net/netfilter.h"
+#include "security/audit.h"
 #include "net/filter/netfilter_internal.h"
 #include "core/lock.h"
 #include "core/seqlock.h"
@@ -344,6 +345,8 @@ int netfilter_add_rule(const netfilter_rule_t *rule)
     spin_unlock_irqrestore(&g_netfilter_lock, flags);
     if (r == 0)
         netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, r < 0 ? r : 0,
+                  SEC_AUDIT_NETFILTER_FILTER_ADD, (uint32_t)r);
     return r;
 }
 
@@ -354,6 +357,8 @@ int netfilter_del_rule(unsigned index)
     spin_unlock_irqrestore(&g_netfilter_lock, flags);
     if (r == 0)
         netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, r < 0 ? r : 0,
+                  SEC_AUDIT_NETFILTER_FILTER_DEL, (uint32_t)index);
     return r;
 }
 
@@ -363,6 +368,8 @@ void netfilter_reset(void)
     a20_netfilter_rule_reset(net_filter_view());
     spin_unlock_irqrestore(&g_netfilter_lock, flags);
     netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, 0,
+                  SEC_AUDIT_NETFILTER_FILTER_RESET, 0);
 }
 
 int netfilter_get_rule(unsigned index, netfilter_rule_t *out)

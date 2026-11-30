@@ -13,7 +13,7 @@
 #include "fs/quota.h"
 #include "fs/vfs.h"
 #include "core/kexec.h"
-#include "ipc/seccomp.h"
+#include "security/seccomp.h"
 #include "mm/fault.h"
 #include "mm/mm.h"
 #include "mm/process_vm.h"
@@ -21,6 +21,7 @@
 #include "mm/vm.h"
 #include "proc/proc.h"
 #include "proc/rseq.h"
+#include "security/audit.h"
 #include "sys/usercopy.h"
 
 /*
@@ -477,16 +478,20 @@ int64_t sys_seccomp(unsigned op, unsigned flags, const void *uargs)
 int64_t sys_kexec_load(uint64_t entry, uint64_t nr_segments,
                        const void *segments, uint64_t flags)
 {
-    return kexec_load_segments(entry, nr_segments, segments,
-                               (unsigned long)flags);
+    int64_t r = kexec_load_segments(entry, nr_segments, segments,
+                                    (unsigned long)flags);
+    sec_audit_log(SEC_AUDIT_KEXEC, r < 0 ? (int32_t)r : 0, 0, flags);
+    return r;
 }
 
 int64_t sys_kexec_file_load(int kernel_fd, int initrd_fd,
                             uint64_t cmdline_len, const void *cmdline,
                             uint64_t flags)
 {
-    return kexec_load_file(kernel_fd, initrd_fd, cmdline_len, cmdline,
-                           (unsigned long)flags);
+    int64_t r = kexec_load_file(kernel_fd, initrd_fd, cmdline_len, cmdline,
+                                (unsigned long)flags);
+    sec_audit_log(SEC_AUDIT_KEXEC, r < 0 ? (int32_t)r : 0, 1, flags);
+    return r;
 }
 
 int64_t sys_nfsservctl(int cmd, const void *arg, void *res)

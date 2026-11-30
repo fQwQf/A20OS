@@ -3,6 +3,7 @@
  * See kernel/include/fs/vfs/mntns.h for the reference model.
  */
 #include "fs/vfs/mntns.h"
+#include "proc/nsproxy.h"
 #include "fs/vfs/mntns_lifecycle.h"
 #include "fs/vfs/mount.h"
 #include "proc/proc_internal.h"
@@ -306,8 +307,7 @@ mnt_namespace_t *mntns_current(void)
     if (t) {
         /* All writers take g_mntns_lock; read with matching acquire so the
          * pointer and the table it points at are seen consistently. */
-        mnt_namespace_t *ns = (mnt_namespace_t *)__atomic_load_n(
-            &t->mnt_ns, __ATOMIC_ACQUIRE);
+        mnt_namespace_t *ns = t->nsproxy ? t->nsproxy->mnt_ns : NULL;
         if (ns)
             return ns;
     }
@@ -319,10 +319,20 @@ uint64_t mntns_task_ino(const task_t *t)
     if (!t)
         return MNTNS_INIT_INO;
     uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
-    const mnt_namespace_t *ns = (const mnt_namespace_t *)t->mnt_ns;
+    const mnt_namespace_t *ns = t->nsproxy ? t->nsproxy->mnt_ns : NULL;
     uint64_t ino = ns ? ns->ino : MNTNS_INIT_INO;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     return ino;
+}
+
+mnt_namespace_t *mntns_get(mnt_namespace_t *ns)
+{
+    if (!ns || ns == &g_init_ns)
+        return &g_init_ns;
+    uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
+    refcount_inc(&ns->refs);
+    spin_unlock_irqrestore(&g_mntns_lock, flags);
+    return ns;
 }
 
 mnt_namespace_t *mntns_task_get(task_t *t)
@@ -330,7 +340,7 @@ mnt_namespace_t *mntns_task_get(task_t *t)
     if (!t)
         return &g_init_ns;
     uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
-    mnt_namespace_t *ns = (mnt_namespace_t *)t->mnt_ns;
+    mnt_namespace_t *ns = t->nsproxy ? t->nsproxy->mnt_ns : NULL;
     if (ns)
         refcount_inc(&ns->refs);
     spin_unlock_irqrestore(&g_mntns_lock, flags);
@@ -412,8 +422,10 @@ int mntns_unshare(task_t *t)
 {
     if (!t)
         return -ESRCH;
-    mnt_namespace_t *cur = t->mnt_ns ? (mnt_namespace_t *)t->mnt_ns
-                                     : &g_init_ns;
+    if (nsproxy_task_ensure(t) < 0)
+        return -ENOMEM;
+    mnt_namespace_t *cur = t->nsproxy->mnt_ns
+        ? t->nsproxy->mnt_ns : &g_init_ns;
     mnt_namespace_t *ns = mntns_alloc();
     if (!ns)
         return mntns_shutdown_active() ? -ESHUTDOWN : -ENOMEM;
@@ -425,8 +437,8 @@ int mntns_unshare(task_t *t)
         mntns_put(ns);
         return -ESHUTDOWN;
     }
-    mnt_namespace_t *old = (mnt_namespace_t *)t->mnt_ns;
-    t->mnt_ns = ns;  /* takes over the fresh reference */
+    mnt_namespace_t *old = t->nsproxy->mnt_ns;
+    t->nsproxy->mnt_ns = ns;  /* takes over the fresh reference */
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     mntns_create_done();
     if (old)
@@ -434,12 +446,25 @@ int mntns_unshare(task_t *t)
     return 0;
 }
 
+mnt_namespace_t *mntns_create_copy(task_t *t)
+{
+    mnt_namespace_t *src = (t && t->nsproxy && t->nsproxy->mnt_ns)
+        ? t->nsproxy->mnt_ns : &g_init_ns;
+    mnt_namespace_t *ns = mntns_alloc();
+    if (!ns)
+        return NULL;
+    mntns_copy_mounts(ns, src);
+    return ns;
+}
+
 int mntns_fork(task_t *child, task_t *parent, uint64_t clone_flags)
 {
     if (!child)
         return -EINVAL;
-    mnt_namespace_t *pns = (parent && parent->mnt_ns)
-                               ? (mnt_namespace_t *)parent->mnt_ns
+    if (nsproxy_task_ensure(child) < 0)
+        return -ENOMEM;
+    mnt_namespace_t *pns = (parent && parent->nsproxy && parent->nsproxy->mnt_ns)
+                               ? parent->nsproxy->mnt_ns
                                : &g_init_ns;
     if (clone_flags & CLONE_NEWNS) {
         mnt_namespace_t *ns = mntns_alloc();
@@ -453,7 +478,7 @@ int mntns_fork(task_t *child, task_t *parent, uint64_t clone_flags)
             mntns_put(ns);
             return -ESHUTDOWN;
         }
-        child->mnt_ns = ns;
+        child->nsproxy->mnt_ns = ns;
         spin_unlock_irqrestore(&g_mntns_lock, flags);
         mntns_create_done();
         return 0;
@@ -464,7 +489,7 @@ int mntns_fork(task_t *child, task_t *parent, uint64_t clone_flags)
             spin_unlock_irqrestore(&g_mntns_lock, flags);
             return -ESHUTDOWN;
         }
-        child->mnt_ns = NULL;  /* initial namespace: no reference needed */
+        child->nsproxy->mnt_ns = NULL;  /* initial: no reference needed */
         spin_unlock_irqrestore(&g_mntns_lock, flags);
         return 0;
     }
@@ -474,7 +499,7 @@ int mntns_fork(task_t *child, task_t *parent, uint64_t clone_flags)
         return -ESHUTDOWN;
     }
     refcount_inc(&pns->refs);
-    child->mnt_ns = pns;
+    child->nsproxy->mnt_ns = pns;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     return 0;
 }
@@ -483,15 +508,17 @@ int mntns_join(task_t *t, mnt_namespace_t *ns)
 {
     if (!t || !ns)
         return -EINVAL;
+    if (nsproxy_task_ensure(t) < 0)
+        return -ENOMEM;
     int to_init = (ns == &g_init_ns);
     uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
     if (g_shutdown_active) {
         spin_unlock_irqrestore(&g_mntns_lock, flags);
         return -ESHUTDOWN;
     }
-    mnt_namespace_t *old = (mnt_namespace_t *)t->mnt_ns;
+    mnt_namespace_t *old = t->nsproxy->mnt_ns;
     /* NULL means the initial namespace; its reference is not tracked. */
-    t->mnt_ns = to_init ? NULL : ns;
+    t->nsproxy->mnt_ns = to_init ? NULL : ns;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     if (to_init) {
         /* The initial namespace is statically pinned, but changing membership
@@ -637,8 +664,9 @@ void mntns_release_task(task_t *t)
     if (!t)
         return;
     uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
-    mnt_namespace_t *old = (mnt_namespace_t *)t->mnt_ns;
-    t->mnt_ns = NULL;
+    mnt_namespace_t *old = t->nsproxy ? t->nsproxy->mnt_ns : NULL;
+    if (t->nsproxy)
+        t->nsproxy->mnt_ns = NULL;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     if (old)
         mntns_put(old);

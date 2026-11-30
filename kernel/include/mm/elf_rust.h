@@ -243,6 +243,13 @@ typedef struct {
     uint64_t vdso_ehdr;
     uint64_t clktck;
     uint64_t secure;
+    /* Real/effective ids after the exec credential transition.  AT_UID and
+     * friends describe the process the loader is starting, so they come from
+     * the same plan that will be applied in the Creds phase. */
+    uint64_t uid;
+    uint64_t euid;
+    uint64_t gid;
+    uint64_t egid;
 } a20_elf_auxv_input_t;
 
 typedef struct {
@@ -285,10 +292,25 @@ typedef struct {
     int32_t  st_uid;
     int32_t  st_gid;
     uint32_t st_mode;
-    uint32_t _pad1;
+    uint32_t securebits;
     uint64_t cap_bounding;
     uint64_t cap_permitted;
     uint64_t cap_effective;
+    uint64_t cap_ambient;
+    uint64_t cap_inheritable;
+    /* Decoded security.capability: revision-2 permitted/inheritable masks and
+     * the effective flag.  valid == 0 means no attribute or unusable value. */
+    uint64_t fcap_permitted;
+    uint64_t fcap_inheritable;
+    /* Set-id suppression inputs, decided by the caller from the mount and
+     * tracing state: a nosuid mount, a traced task, and a target id that the
+     * task's user namespace cannot represent all forbid elevation. */
+    uint8_t  nosuid;
+    uint8_t  traced;
+    uint8_t  setid_mapped;
+    uint8_t  fcap_valid;
+    uint8_t  fcap_effective;
+    uint8_t  _pad1[3];
 } a20_elf_cred_input_t;
 
 typedef struct {
@@ -299,8 +321,13 @@ typedef struct {
     int32_t  fsuid;
     int32_t  fsgid;
     int32_t  sgid;
+    uint64_t cap_inheritable;
     uint64_t cap_permitted;
     uint64_t cap_effective;
+    uint64_t cap_ambient;
+    /* AT_SECURE for the new image: an id transition or an honoured set-id
+     * bit means the dynamic loader must ignore LD_* environment overrides. */
+    uint64_t secure;
     uint8_t  make_undumpable;
     uint8_t  _pad0[7];
 } a20_elf_cred_plan_t;
@@ -396,7 +423,7 @@ _Static_assert(sizeof(a20_elf_interpreter_ops_t) == 64, "elf_rust ABI drift");
 _Static_assert(sizeof(a20_elf_interpreter_ops_t) == 40, "elf_rust ABI drift");
 #endif
 _Static_assert(sizeof(a20_elf_auxv_pair_t) == 16, "elf_rust ABI drift");
-_Static_assert(sizeof(a20_elf_auxv_input_t) == 88, "elf_rust ABI drift");
+_Static_assert(sizeof(a20_elf_auxv_input_t) == 120, "elf_rust ABI drift");
 _Static_assert(sizeof(a20_elf_stack_plan_t) ==
                    48 + 2 * A20_ELF_MAX_ARG_STRINGS * 8 +
                        A20_ELF_AUXV_MAX_PAIRS * 16,
@@ -404,8 +431,8 @@ _Static_assert(sizeof(a20_elf_stack_plan_t) ==
 _Static_assert(sizeof(a20_elf_start_info_plan_t) ==
                    48 + 2 * A20_ELF_MAX_ARG_STRINGS * 8,
                "elf_rust ABI drift");
-_Static_assert(sizeof(a20_elf_cred_input_t) == 80, "elf_rust ABI drift");
-_Static_assert(sizeof(a20_elf_cred_plan_t) == 56, "elf_rust ABI drift");
+_Static_assert(sizeof(a20_elf_cred_input_t) == 120, "elf_rust ABI drift");
+_Static_assert(sizeof(a20_elf_cred_plan_t) == 80, "elf_rust ABI drift");
 _Static_assert(sizeof(a20_elf_dyn_info_t) == 64, "elf_rust ABI drift");
 _Static_assert(sizeof(a20_elf_foreign_key_t) == 6, "elf_rust ABI drift");
 _Static_assert(sizeof(a20_elf_shebang_plan_t) == 24, "elf_rust ABI drift");

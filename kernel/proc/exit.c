@@ -50,11 +50,6 @@ static int proc_ignores_sigchld(task_t *parent)
     return signal_task_sigchld_auto_reap(parent);
 }
 
-static int proc_task_tgid(task_t *t)
-{
-    return t ? (t->tgid > 0 ? t->tgid : t->pid) : -1;
-}
-
 /* A zombie thread-group leader must not be reaped while any of its live
  * member threads remain.  The leader anchors the tg_next chain -- its own
  * proc_tg_unlink_locked() is a no-op because it has no tg_prev_ptr -- so
@@ -472,7 +467,6 @@ static void exit_robust_list_stage(void *opaque)
 static void exit_release_locks(void *opaque)
 {
     task_t *t = exit_ctx(opaque)->task;
-    vfs_release_process_locks(t->pid);
     kep_release_process(t->pid);
 }
 
@@ -549,13 +543,19 @@ static void exit_parent_bookkeeping(void *opaque)
     task_exit_context_t *ctx = exit_ctx(opaque);
     task_t *t = ctx->task;
     uint64_t lf;
+    task_t *group_leader = ctx->thread_leader ? ctx->thread_leader : t;
+    lf = spin_lock_irqsave(&tasklist_lock);
+    bool group_dead = proc_task_state_get(group_leader) == PROC_ZOMBIE &&
+                      proc_tg_group_dead_locked(group_leader);
+    spin_unlock_irqrestore(&tasklist_lock, lf);
+    if (group_dead)
+        vfs_release_process_locks(proc_task_tgid(group_leader));
 #ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
     int completed_signal = 0;
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
     ctx->hyp_drop.count = 0;
 #endif
     lf = spin_lock_irqsave(&tasklist_lock);
-    task_t *group_leader = ctx->thread_leader ? ctx->thread_leader : t;
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
     if (proc_task_state_get(group_leader) == PROC_ZOMBIE &&
         proc_tg_group_dead_locked(group_leader) &&

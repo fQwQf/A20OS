@@ -127,12 +127,14 @@ struct net_socket;
 #define IPV6_DSTOPTS        59
 #define IPV6_FLOWINFO       11
 #define IPV6_RECVERR        25
+#define IPV6_MTU_DISCOVER   23
 #define IPV6_ROUTER_ALERT   22
 
 /* IPPROTO_IP options this stack actually honours.  Anything not listed here
  * is refused by setsockopt/getsockopt rather than silently accepted. */
 #define IP_TOS                   1
 #define IP_TTL                   2
+#define IP_RECVTOS              13
 #define IP_MULTICAST_TTL         10
 #define IP_MULTICAST_LOOP        11
 
@@ -210,6 +212,7 @@ int net_set_nonblock(int gfd, int nonblock);
 int net_set_nonblock_vfile(struct vfile *vf, int nonblock);
 int net_poll_events(int gfd, short events);
 int net_is_socket_vfile(struct vfile *vf);
+int net_socket_set_async_owner(struct vfile *vf, int type, int pid);
 struct kstat;
 int net_socket_stat_vfile(struct vfile *vf, struct kstat *st);
 struct net_socket *net_socket_from_vfile(struct vfile *vf);

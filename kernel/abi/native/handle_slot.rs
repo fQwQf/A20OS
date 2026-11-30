@@ -50,6 +50,7 @@ fn clear(e: &mut Entry) {
     e.remaining_ops = 0;
     e.temporal_flags = 0;
     e.security_label = 0;
+    e.security_categories = 0;
     e.state = FREE;
 }
 
@@ -68,7 +69,7 @@ pub extern "C" fn a20_rust_handle_slot_quota_allows(
 pub unsafe extern "C" fn a20_rust_handle_slot_install(
     entry: *mut Entry, object: *mut c_void, object_type: u16, rights: Rights,
     expiry_tick: u64, remaining_ops: u32, temporal_flags: u32,
-    security_label: u8,
+    security_label: u8, security_categories: u16,
 ) -> i32 {
     // SAFETY: caller must satisfy the lock and pointer contract in handle_slot.h.
     let Some(e) = (unsafe { entry_mut(entry) }) else { return 0 };
@@ -80,6 +81,7 @@ pub unsafe extern "C" fn a20_rust_handle_slot_install(
     e.remaining_ops = remaining_ops;
     e.temporal_flags = temporal_flags;
     e.security_label = security_label;
+    e.security_categories = security_categories;
     e.state = ACTIVE;
     1
 }
@@ -114,7 +116,7 @@ pub unsafe extern "C" fn a20_rust_handle_slot_abort(entry: *mut Entry) -> i32 {
 pub unsafe extern "C" fn a20_rust_handle_slot_commit(
     entry: *mut Entry, object: *mut c_void, object_type: u16, rights: Rights,
     expiry_tick: u64, remaining_ops: u32, temporal_flags: u32,
-    security_label: u8,
+    security_label: u8, security_categories: u16,
 ) -> i32 {
     // SAFETY: caller must satisfy the lock and pointer contract in handle_slot.h.
     let Some(e) = (unsafe { entry_mut(entry) }) else { return 0 };
@@ -126,6 +128,7 @@ pub unsafe extern "C" fn a20_rust_handle_slot_commit(
     e.remaining_ops = remaining_ops;
     e.temporal_flags = temporal_flags;
     e.security_label = security_label;
+    e.security_categories = security_categories;
     e.state = ACTIVE;
     1
 }
@@ -211,13 +214,20 @@ pub unsafe extern "C" fn a20_rust_handle_slot_get_temporal(
 #[no_mangle]
 /// # Safety
 /// `entry` must identify a live, aligned table slot while its table lock is held.
-pub unsafe extern "C" fn a20_rust_handle_slot_set_label(entry: *mut Entry, label: u8) -> i32 {
+pub unsafe extern "C" fn a20_rust_handle_slot_set_label(entry: *mut Entry, label: u8,
+                                                        categories: u16) -> i32 {
     // SAFETY: caller must satisfy the lock and pointer contract in handle_slot.h.
     let Some(e) = (unsafe { entry_mut(entry) }) else { return -12 };
-    if label > 2 { return -12; }
+    if label > 7 { return -12; }
     if e.object.is_null() || e.state != ACTIVE { return -5; }
-    if label < e.security_label { return -7; }
+    /* Raise-only in the dominance order: a transition may add level or
+     * categories, never remove either. */
+    if !(label >= e.security_label &&
+         (categories & e.security_categories) == e.security_categories) {
+        return -7;
+    }
     e.security_label = label;
+    e.security_categories = categories;
     0
 }
 
@@ -267,7 +277,8 @@ mod tests {
         Entry {
             object: ptr::null_mut(), object_type: OBJ_INVALID, pad: 0, rights: 0,
             expiry_tick: 0, remaining_ops: 0, temporal_flags: 0,
-            security_label: 0, state: FREE, pad2: [0; 6],
+            security_label: 0, state: FREE, security_categories: 0,
+            pad2: [0; 4],
         }
     }
 
@@ -291,10 +302,10 @@ mod tests {
             assert_eq!(e.state, CLOSING);
             assert_eq!(a20_rust_handle_slot_commit(&mut e, object, 4, 7, 100, 2,
                                                     TEMP_EXPIRY | TEMP_OP_COUNT,
-                                                    1), 1);
+                                                    1, 0), 1);
             assert_eq!(a20_rust_handle_slot_commit(&mut e, object, 4, 7, 100, 2,
                                                     TEMP_EXPIRY | TEMP_OP_COUNT,
-                                                    1), 0);
+                                                    1, 0), 0);
             assert_eq!(a20_rust_handle_slot_lookup(&mut e, 4, 1, 10, &mut out), 0);
             assert_eq!(e.remaining_ops, 1);
             assert_eq!(out.rights, 7);
@@ -323,7 +334,7 @@ mod tests {
             assert_eq!(a20_rust_handle_slot_abort(&mut e), 0);
             assert_eq!(a20_rust_handle_slot_install(&mut e, object, 6, 3, 0, 0,
                                                      TEMP_OP_COUNT | TEMP_AUTO_CLOSE,
-                                                     0), 1);
+                                                     0, 0), 1);
             assert_eq!(a20_rust_handle_slot_expire(&mut e, 0, &mut detached,
                                                     &mut detached_type), 1);
             assert_eq!(detached, object);
@@ -331,6 +342,26 @@ mod tests {
             assert_eq!(e.state, FREE);
             assert_eq!(a20_rust_handle_slot_expire(&mut e, 0, &mut detached,
                                                     &mut detached_type), 0);
+        }
+    }
+
+    #[test]
+    fn classification_is_raise_only_in_dominance_order() {
+        let mut e = empty();
+        let object = 0x3000usize as *mut c_void;
+        unsafe {
+            assert_eq!(a20_rust_handle_slot_install(&mut e, object, 4, 1, 0, 0, 0,
+                                                    1, 0b0011), 1);
+            // Same level, adds a category: allowed (more restricted).
+            assert_eq!(a20_rust_handle_slot_set_label(&mut e, 1, 0b1011), 0);
+            assert_eq!((e.security_label, e.security_categories), (1, 0b1011));
+            // Removing a category is a declassification: refused.
+            assert_eq!(a20_rust_handle_slot_set_label(&mut e, 1, 0b0011), -7);
+            // Lowering the level is refused as well.
+            assert_eq!(a20_rust_handle_slot_set_label(&mut e, 0, 0b1011), -7);
+            // Raising both is allowed.
+            assert_eq!(a20_rust_handle_slot_set_label(&mut e, 2, 0xFFFF), 0);
+            assert_eq!((e.security_label, e.security_categories), (2, 0xFFFF));
         }
     }
 }

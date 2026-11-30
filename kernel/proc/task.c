@@ -2,6 +2,7 @@
 #include "proc/proc.h"
 #include "fs/tty_control.h"
 #include "proc/proc_internal.h"
+#include "proc/nsproxy.h"
 #include "proc/lifetime.h"
 #include "proc/task_object.h"
 #ifdef CONFIG_TASK_EXIT_RUST
@@ -11,10 +12,10 @@
 #include "proc/task_construction.h"
 #endif
 #ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
-#include "ipc/envelope_acquire_race_test.h"
+#include "security/envelope_acquire_race_test.h"
 #endif
 #include "proc/signal.h"
-#include "ipc/seccomp.h"
+#include "security/seccomp.h"
 #include "drivers/core/udriver.h"
 #include "fs/fdtable.h"
 #include "fs/vfs.h"
@@ -26,11 +27,11 @@
 #include "core/timekeeping.h"
 #include "core/lock_counters.h"
 #include "cg/cgroup.h"
-#include "ipc/keyring.h"
-#include "ipc/landlock.h"
-#include "ipc/envelope.h"
+#include "security/keyring.h"
+#include "security/landlock.h"
+#include "security/envelope.h"
 #ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
-#include "ipc/envelope_acquire_race_test.h"
+#include "security/envelope_acquire_race_test.h"
 #endif
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
 #include "ipc/handle_table.h"
@@ -220,6 +221,8 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->pi_saved_nice = 0;
     t->pi_saved_reset_on_fork = 0;
     spin_init(&t->pi_lock);
+    spin_init(&t->nsproxy_lock);
+    (void)nsproxy_task_init(t);
     t->sched_lock_depth = 0;
     t->fault_storm_pc = 0;
     t->fault_storm_va = 0;
@@ -256,6 +259,7 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->child_stime = 0;
     t->pgid      = parent ? (parent_pgid > 0 ? parent_pgid : parent->pid) : t->pid;
     t->sid       = parent ? (parent_sid > 0 ? parent_sid : parent->pid) : t->pid;
+    t->loginuid  = parent ? parent->loginuid : A20_LOGINUID_UNSET;
     if (t->pgid <= 0)
         t->pgid = t->pid;
     if (t->sid <= 0)
@@ -276,10 +280,15 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->cred.cap_effective = parent ? parent->cred.cap_effective : ~(uint64_t)0;
     t->cred.cap_permitted = parent ? parent->cred.cap_permitted : ~(uint64_t)0;
     t->cred.cap_inheritable = parent ? parent->cred.cap_inheritable : 0;
-    t->cred.cap_bounding = parent ? parent->cred.cap_bounding : ~(uint64_t)0;
+    t->cred.cap_bounding = parent ? parent->cred.cap_bounding
+                                  : CAP_BOUNDING_VALID;
+    t->cred.cap_ambient = parent ? parent->cred.cap_ambient : 0;
+    cred_snapshot_init(t);
     t->policy.oom_score_adj = parent ? parent->policy.oom_score_adj : 0;
     t->policy.thp_disabled = parent ? parent->policy.thp_disabled : 0;
     t->policy.no_new_privs = parent ? parent->policy.no_new_privs : 0;
+    t->policy.mls_ceiling = parent ? parent->policy.mls_ceiling : 0;
+    t->policy.mls_ceiling_set = parent ? parent->policy.mls_ceiling_set : 0;
     t->clone_flags = 0;
     t->exit_signal = SIGCHLD;
 #ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
@@ -313,11 +322,16 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->limits.stack = parent ? parent->limits.stack : USER_STACK_MAX_SIZE;
     t->limits.nofile = parent ? parent->limits.nofile : MAX_FILES;
     t->limits.memlock = parent ? parent->limits.memlock : (64 * 1024);
-    /* Inherit the parent's limits. AS still uses the legacy zero sentinel;
-     * NPROC uses UINT64_MAX so an explicit Linux zero remains a real limit.
-     * NPROC is enforced at fork time against a uid-wide count. */
-    t->limits.as = parent ? parent->limits.as : 0;
+    /* Inherit the parent's soft and hard limits.  AS and NPROC both use
+     * UINT64_MAX as "unlimited" so an explicit Linux zero remains a real
+     * limit; NPROC is enforced at fork time against a uid-wide count. */
+    t->limits.as = parent ? parent->limits.as : UINT64_MAX;
     t->limits.nproc = parent ? parent->limits.nproc : UINT64_MAX;
+    t->limits.stack_max = parent ? parent->limits.stack_max : USER_STACK_MAX_SIZE;
+    t->limits.nofile_max = parent ? parent->limits.nofile_max : MAX_FILES;
+    t->limits.as_max = parent ? parent->limits.as_max : UINT64_MAX;
+    t->limits.nproc_max = parent ? parent->limits.nproc_max : UINT64_MAX;
+    t->limits.core_max = parent ? parent->limits.core_max : UINT64_MAX;
     t->limits.rtprio = 0;
     t->limits.rtprio_max = 0;
     if (parent) {
@@ -667,6 +681,7 @@ static void free_task_storage(void *opaque)
 {
     task_t *t = release_task(opaque);
     proc_lifetime_note_task_free();
+    cred_snapshot_release(t);
     memset(t, 0, sizeof(*t));
     kfree(t);
 }
@@ -836,6 +851,7 @@ void proc_put(task_t *t)
     a20_task_object_task_release(t);
     proc_pid_final_release(t);
     proc_lifetime_note_task_free();
+    cred_snapshot_release(t);
     memset(t, 0, sizeof(*t));
     kfree(t);
 #endif
@@ -867,15 +883,18 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
     task_t *b = (task_t *)target;
     uint64_t cf = 0, tf = 0;
     proc_lock_two_tasks(a, b, &cf, &tf);
-    int allowed = caller->tgid == target->tgid ||
-        userns_capable(caller, userns_task_own((task_t *)target), CAP_SYS_PTRACE) ||
-        (mm_dumpable(target->mm) == 1 &&
-         caller->cred.fsgid == target->cred.gid &&
-         caller->cred.fsgid == target->cred.egid &&
-         caller->cred.fsgid == target->cred.sgid &&
-         caller->cred.fsuid == target->cred.uid &&
-         caller->cred.fsuid == target->cred.euid &&
-         caller->cred.fsuid == target->cred.suid);
+    sec_cred_t *cc = task_cred_snapshot(caller);
+    sec_cred_t *tc = task_cred_snapshot(target);
+    int allowed = (cc && tc) &&
+        (caller->tgid == target->tgid ||
+         userns_capable(caller, userns_task_own((task_t *)target), CAP_SYS_PTRACE) ||
+         (mm_dumpable(target->mm) == 1 &&
+          cc->v.fsgid == tc->v.gid &&
+          cc->v.fsgid == tc->v.egid &&
+          cc->v.fsgid == tc->v.sgid &&
+          cc->v.fsuid == tc->v.uid &&
+          cc->v.fsuid == tc->v.euid &&
+          cc->v.fsuid == tc->v.suid));
     proc_unlock_two_tasks(a, b, cf, tf);
     return allowed;
 }

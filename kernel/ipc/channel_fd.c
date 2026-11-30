@@ -21,7 +21,7 @@
 #include "fs/anonfd.h"
 #include "ipc/ipc.h"
 #include "ipc/channel_fd.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 
 static vfile_ops_t a20_ch_fd_ops;
 

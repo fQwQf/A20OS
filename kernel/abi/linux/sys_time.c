@@ -1,5 +1,6 @@
 #include "syscall_impl.h"
 #include "proc/proc_internal.h"
+#include "proc/userns.h"
 
 #define LINUX_USER_HZ 100ULL
 
@@ -52,6 +53,8 @@ static int clock_is_monotonic(int clk) {
 int64_t sys_clock_settime(int clk, void *tp) {
     int64_t ts[2];
     if (clk != CLOCK_REALTIME_ID) return -EINVAL;
+    if (!userns_capable(proc_current(), userns_init_ns(), CAP_SYS_TIME))
+        return -EPERM;
     if (!tp) return -EFAULT;
     if (copy_from_user(ts, tp, sizeof(ts)) < 0) return -EFAULT;
     if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL) return -EINVAL;
@@ -116,11 +119,13 @@ int64_t sys_gettimeofday(void *tv, void *tz) {
 }
 
 int64_t sys_settimeofday(void *tv, void *tz) {
-    uint64_t t[2];
+    int64_t t[2];
     (void)tz;
+    if (!userns_capable(proc_current(), userns_init_ns(), CAP_SYS_TIME))
+        return -EPERM;
     if (!tv) return -EINVAL;
     if (copy_from_user(t, tv, sizeof(t)) < 0) return -EFAULT;
-    if (t[1] >= 1000000ULL) return -EINVAL;
+    if (t[0] < 0 || t[1] < 0 || t[1] >= 1000000LL) return -EINVAL;
     return timekeeping_set_realtime(t[0], t[1] * 1000ULL);
 }
 

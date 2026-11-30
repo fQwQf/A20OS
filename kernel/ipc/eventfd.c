@@ -1,5 +1,5 @@
 #include "ipc/eventfd.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "ipc/ipc.h"
 
 #include "core/consts.h"

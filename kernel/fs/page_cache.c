@@ -187,9 +187,9 @@ _Static_assert(__builtin_offsetof(page_cache_page_t, prev) > 52,
 _Static_assert(__builtin_offsetof(vnode_t, ino) == 0,
                "page cache state mirror: vnode.ino offset");
 #if __SIZEOF_POINTER__ == 8
-_Static_assert(__builtin_offsetof(vnode_t, mnt) == 48,
+_Static_assert(__builtin_offsetof(vnode_t, mnt) == 56,
                "page cache state mirror: vnode.mnt offset (LP64)");
-_Static_assert(__builtin_offsetof(vnode_t, cache_pages) == 72,
+_Static_assert(__builtin_offsetof(vnode_t, cache_pages) == 80,
                "page cache state mirror: vnode.cache_pages offset (LP64)");
 _Static_assert(__builtin_offsetof(page_cache_page_t, accessed) == 52,
                "page cache state mirror: accessed offset (LP64)");
@@ -198,9 +198,9 @@ _Static_assert(__builtin_offsetof(page_cache_page_t, pfn) == 56,
 _Static_assert(__builtin_offsetof(page_cache_page_t, prev) == 72,
                "page cache state mirror: prev offset (LP64)");
 #else
-_Static_assert(__builtin_offsetof(vnode_t, mnt) == 36,
+_Static_assert(__builtin_offsetof(vnode_t, mnt) == 44,
                "page cache state mirror: vnode.mnt offset (ILP32)");
-_Static_assert(__builtin_offsetof(vnode_t, cache_pages) == 48,
+_Static_assert(__builtin_offsetof(vnode_t, cache_pages) == 56,
                "page cache state mirror: vnode.cache_pages offset (ILP32)");
 #endif
 
@@ -257,7 +257,7 @@ static spinlock_t g_readahead_buffer_lock = SPINLOCK_INIT;
 #define PAGE_CACHE_READ_STATE_STRIPES 64
 struct page_cache_read_state {
     uintptr_t vfile;
-    uint64_t end_index;
+    uint64_t end_offset;
 };
 static struct page_cache_read_state
     g_read_state[PAGE_CACHE_READ_STATE_STRIPES];
@@ -838,33 +838,29 @@ static int page_cache_readahead_vfile(vfile_t *vf,
     return result;
 }
 
-/* Where the previous read(2) on this open file stopped, striped by vfile
- * pointer.  The window is worth its read amplification only when the stream
- * is walking forward: an unconditional window made a 4 KiB random read pay for
- * 32 pages, of which 31 were never looked at.  Two indices equal means this
- * read resumes exactly where the last one ended, which is what a sequential
- * scan, and only a sequential scan, produces.  The first page of a stream has
- * no evidence and fetches alone; the second page already has it.
+/* Where the previous read on this open file stopped, striped by vfile
+ * pointer. Batch the pages a caller requested even on a new stream, and
+ * prefetch beyond that request only when the next read resumes at this byte.
  *
  * A collision between two vfiles sharing a stripe, or a torn read of the pair,
  * can only mis-fire the hint into an unnecessary or a missed prefetch.  It
  * cannot affect correctness, which is why the two fields are not published
  * atomically. */
-static int page_cache_read_resumes(vfile_t *vf, uint64_t index)
+static int page_cache_read_resumes(vfile_t *vf, uint64_t offset)
 {
     struct page_cache_read_state *s = &g_read_state[
         ((uintptr_t)vf >> 4) & (PAGE_CACHE_READ_STATE_STRIPES - 1)];
     if (__atomic_load_n(&s->vfile, __ATOMIC_ACQUIRE) != (uintptr_t)vf)
         return 0;
-    return __atomic_load_n(&s->end_index, __ATOMIC_RELAXED) == index;
+    return __atomic_load_n(&s->end_offset, __ATOMIC_RELAXED) == offset;
 }
 
-static void page_cache_record_read_end(vfile_t *vf, uint64_t index)
+static void page_cache_record_read_end(vfile_t *vf, uint64_t offset)
 {
     struct page_cache_read_state *s = &g_read_state[
         ((uintptr_t)vf >> 4) & (PAGE_CACHE_READ_STATE_STRIPES - 1)];
     __atomic_store_n(&s->vfile, (uintptr_t)vf, __ATOMIC_RELAXED);
-    __atomic_store_n(&s->end_index, index + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->end_offset, offset, __ATOMIC_RELEASE);
 }
 
 pfn_t page_cache_pfn(page_cache_page_t *page)
@@ -948,7 +944,7 @@ size_t page_cache_copy_ready(vfile_t *vf, char *buf, size_t position, size_t cou
 {
     size_t done = page_cache_file_read_cached(vf, position, (uint8_t *)buf, count);
     if (done)
-        page_cache_record_read_end(vf, (position + done - 1) / PAGE_SIZE);
+        page_cache_record_read_end(vf, position + done);
     return done;
 }
 
@@ -969,10 +965,15 @@ static int page_cache_file_fill(void *ctx, page_cache_page_t *page)
 { return page_cache_fill_vfile_page(ctx,page); }
 static int page_cache_file_readahead(void *ctx, page_cache_page_t *page, size_t size)
 { return page_cache_readahead_vfile(ctx,page,size); }
-static int page_cache_file_resumes(void *ctx, uint64_t index)
-{ vfile_t *vf=ctx; return vf->vnode->ops && vf->vnode->ops->readpages && page_cache_read_resumes(vf,index); }
-static void page_cache_file_record_end(void *ctx, uint64_t index)
-{ page_cache_record_read_end(ctx,index); }
+static int page_cache_file_resumes(void *ctx, uint64_t offset)
+{
+    vfile_t *vf = ctx;
+    if (!vf->vnode->ops || !vf->vnode->ops->readpages)
+        return -1;
+    return page_cache_read_resumes(vf, offset);
+}
+static void page_cache_file_record_end(void *ctx, uint64_t offset)
+{ page_cache_record_read_end(ctx,offset); }
 static void page_cache_file_put(void *ctx, page_cache_page_t *page)
 { (void)ctx; page_cache_put(page); }
 static void page_cache_file_seek(void *ctx, uint64_t offset)
@@ -1116,7 +1117,7 @@ int page_cache_read_user_resident(vfile_t *vf, char *buf, size_t count,
 
     size_t end = read.start + (size_t)copied;
     *complete = denied || (size_t)copied == wanted;
-    page_cache_record_read_end(vf, (end - 1) / PAGE_SIZE);
+    page_cache_record_read_end(vf, end);
     if (position)
         *position = end;
     else

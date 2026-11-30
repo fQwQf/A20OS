@@ -91,6 +91,8 @@ void *a20_net_unix_alloc(void);
 void *a20_net_unix_find_bound(void *ns, int domain, int sock_type,
                              const uint8_t *addr, size_t addrlen);
 int  a20_net_unix_creds(int32_t *pid, int32_t *uid, int32_t *gid);
+/* SO_PEERCRED view: effective uid/egid captured at bind/connect/socketpair. */
+int  a20_net_unix_peer_creds(int32_t *pid, int32_t *uid, int32_t *gid);
 void a20_net_unix_cwd(char *out, size_t outsz);
 int  a20_net_unix_path_is_dir(const char *path);
 /* Raw vfs_stat result: 0 when the path exists, -errno otherwise.  Kept as the

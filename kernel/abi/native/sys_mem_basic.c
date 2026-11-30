@@ -63,7 +63,8 @@ int64_t sys_a20_vm_alloc(const a20_syscall_args_t *args) {
     uint64_t pages = ROUND_UP((size_t)kargs.length, PAGE_SIZE) / PAGE_SIZE;
     uint64_t limit = cur->limits.as / PAGE_SIZE;
     uint64_t addr;
-    if (cur->limits.as && (mm->total_vm > limit || pages > limit - mm->total_vm))
+    if (cur->limits.as != UINT64_MAX &&
+        (mm->total_vm > limit || pages > limit - mm->total_vm))
         addr = (vaddr_t)-ENOMEM;
     else
         addr = mm_mmap_native_locked(mm, (vaddr_t)kargs.addr_hint,

@@ -1,7 +1,7 @@
 #define LINUX_SYSCALL_DECLARE_PROTOTYPES
 #include "syscall_impl.h"
 #include "fs/file.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "ipc/ipc.h"
 #include "net/socket/socket_internal.h"
 
@@ -246,6 +246,11 @@ int64_t sys_recvfrom(int fd, void *buf, size_t len, int flags,
         int mr = env_mediate_use_dir((int)gfd, len, 0);
         if (mr) return mr;
     }
+    /* A regular stream receive may return a short read. Bound its bounce
+     * buffer independently of the user buffer, while still fitting a full
+     * supported datagram. MSG_WAITALL retains its blocking semantics. */
+    if (!(flags & MSG_WAITALL) && len > LINUX_IO_CHUNK_SIZE)
+        len = LINUX_IO_CHUNK_SIZE;
     uint8_t *kbuf = (uint8_t *)proc_scratch_buffer(len ? len : 1);
     if (!kbuf) return -ENOMEM;
     uint8_t kaddr[NET_SOCKADDR_MAX];

@@ -229,13 +229,28 @@ typedef struct a20_ch_handle_info {
     uint32_t        remaining_ops;
     uint32_t        temporal_flags;
     uint8_t         security_label;
-    uint8_t         _pad2[7];
+    uint16_t        security_categories;
+    uint8_t         _pad2[4];
 } a20_ch_handle_info_t;
 
 typedef struct a20_ch_message {
     uint32_t                data_len;
     uint32_t                handle_count;
     struct a20_ch_message  *next;
+    /* Kernel-attested sender credentials, captured at send time.  A shared
+     * endpoint can carry messages from many processes, so the receiver needs
+     * per-message identity rather than an endpoint-level guess. */
+    uint32_t                sender_pid;
+    uint32_t                sender_uid;
+    uint32_t                sender_euid;
+    uint32_t                sender_gid;
+    uint32_t                sender_egid;
+    uint32_t                sender_ngroups;
+    uint32_t                sender_pad;
+    uint64_t                sender_cap_effective;
+    uint64_t                sender_cap_permitted;
+    uint64_t                sender_cap_ambient;
+    uint32_t                sender_groups[32];
     uint8_t                 data[];
 } a20_ch_message_t;
 
@@ -247,6 +262,24 @@ typedef struct a20_channel_ep {
     wait_queue_t            waiters;
     struct a20_channel_ep  *peer;
     int                     peer_closed;
+    /* Biba integrity of this endpoint.  Raised (never lowered) when the
+     * endpoint is installed into a higher-integrity task; channel_send
+     * compares the sender task's integrity with the peer endpoint's. */
+    uint32_t                integrity;
+    /* Credentials of the sender of the most recently dequeued message.  Set
+     * by channel_recv, not by send, so another sender cannot overwrite it
+     * between a receive and the peer_creds query. */
+    uint32_t                last_pid;
+    uint32_t                last_uid;
+    uint32_t                last_euid;
+    uint32_t                last_gid;
+    uint32_t                last_egid;
+    uint32_t                last_ngroups;
+    uint32_t                last_groups[32];
+    uint64_t                last_cap_effective;
+    uint64_t                last_cap_permitted;
+    uint64_t                last_cap_ambient;
+    int                     last_valid;
     a20_channel_type_t     *chan_type;         /* NULL or &chan_type_storage */
     a20_channel_type_t      chan_type_storage; /* per-endpoint copy */
 
@@ -380,6 +413,11 @@ void a20_eventq_on_vfile_destroy(struct vfile *vf);
 /* ---- Channel API ---- */
 
 a20_channel_ep_t *a20_channel_create(uint32_t msg_cap, const a20_channel_type_t *type);
+/* Raise (never lower) an endpoint's Biba integrity. */
+void a20_channel_ep_raise_integrity(a20_channel_ep_t *ep, uint32_t integrity);
+uint32_t a20_channel_ep_integrity(const a20_channel_ep_t *ep);
+/* Peer integrity read under the channel lifetime lock. */
+uint32_t a20_channel_peer_integrity(a20_channel_ep_t *ep);
 int64_t a20_channel_send(a20_channel_ep_t *ep, const void *data, uint32_t data_len,
                          a20_ch_handle_info_t *handles, uint32_t handle_count,
                          struct a20_ht_internal *sender_ht, uint32_t flags);

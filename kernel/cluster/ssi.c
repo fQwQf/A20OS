@@ -19,6 +19,7 @@
 #include "net/net_config.h"
 #include "../net/socket/socket_internal.h"
 #include "sys/syscall.h"
+#include "proc/proc.h"
 #include "proc/signal.h"
 
 struct ssi_page {
@@ -388,7 +389,10 @@ static void worker(void) {
 static int64_t configure_inner(uint64_t address_ptr) {
     task_t *t = proc_current();
     struct a20_ssi_config c;
-    if (!t || t->cred.euid != 0)
+    /* SSI reconfigures a host-global service, so the authority is the
+     * host-global administrator capability.  euid 0 with the capability set
+     * dropped must not retain it. */
+    if (!t || !proc_has_cap(t, CAP_SYS_ADMIN))
         return -EPERM;
     if (copy_from_user(&c, (void *)(uintptr_t)address_ptr, sizeof(c)) < 0)
         return -EFAULT;

@@ -4,7 +4,7 @@
 #include "fs/file.h"
 #include "fs/devfs.h"
 #include "fs/vfs/mntns.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "proc/proc_internal.h"
 #include "core/consts.h"
 #include "core/panic.h"
@@ -560,7 +560,7 @@ static files_struct_t *fdtable_publish_private_locked(
     task->files = replacement;
     if (old) {
         uint64_t old_flags = spin_lock_irqsave(&old->lock);
-        int remaining = fdtable_owner_release_locked(old, task->pid);
+        int remaining = fdtable_owner_release_locked(old, proc_task_tgid(task));
         if (remaining < 0) {
             spin_unlock_irqrestore(&old->lock, old_flags);
             panic("fdtable publish: invalid old owner count");
@@ -731,7 +731,7 @@ int fdtable_unshare(task_t *task)
         return -EAGAIN;
     }
     uint64_t old_flags = spin_lock_irqsave(&old->lock);
-    int remaining = fdtable_owner_release_locked(old, task->pid);
+    int remaining = fdtable_owner_release_locked(old, proc_task_tgid(task));
     if (remaining < 0) {
         spin_unlock_irqrestore(&old->lock, old_flags);
         spin_unlock_irqrestore(&task->park_lock, task_flags);
@@ -757,7 +757,7 @@ void fdtable_release_files(task_t *task)
     task->files = NULL;
     if (files) {
         uint64_t files_flags = spin_lock_irqsave(&files->lock);
-        int remaining = fdtable_owner_release_locked(files, task->pid);
+        int remaining = fdtable_owner_release_locked(files, proc_task_tgid(task));
         spin_unlock_irqrestore(&files->lock, files_flags);
         if (remaining < 0) {
             spin_unlock_irqrestore(&task->park_lock, flags);
@@ -784,6 +784,7 @@ void fdtable_close_all(task_t *task)
      * that outlives its last task would keep its parent pinned. */
     resource_ns_release_task(task);
     userns_release_task(task);
+    nsproxy_task_release(task);
     /* Release the per-process root/cwd references.  Idempotent, so the
      * exit and destroy paths that both reach this hook are safe. */
     vfs_task_fs_pins_release(task);
@@ -834,7 +835,7 @@ void fdtable_close_on_exec(task_t *task)
              * stack; notify eventpoll and finalize outside files_struct.lock. */
             wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
             fdtable_wake_if_last_slot(vf);
-            vfs_release_process_file_locks(vf, task->pid);
+            vfs_release_process_file_locks(vf, proc_task_tgid(task));
             fdtable_slot_put(vf);
             closed_any = true;
             flags = spin_lock_irqsave(&files->lock);
@@ -858,7 +859,7 @@ void fdtable_close_on_exec(task_t *task)
     }
     for (int i = 0; i < close_count; i++) {
         fdtable_wake_if_last_slot(to_close[i]);
-        vfs_release_process_file_locks(to_close[i], task->pid);
+        vfs_release_process_file_locks(to_close[i], proc_task_tgid(task));
         fdtable_slot_put(to_close[i]);
     }
     if (to_close != small_close) kfree(to_close);
@@ -1093,7 +1094,7 @@ int fdtable_close(task_t *task, int fd)
 {
     if (!task || !task->files)
         return -EBADF;
-    return fdtable_close_files((files_struct_t *)task->files, fd, task->pid);
+    return fdtable_close_files((files_struct_t *)task->files, fd, proc_task_tgid(task));
 }
 
 /*
@@ -1152,7 +1153,7 @@ int fdtable_close_if_file(task_t *task, int fd, vfile_t *expected_vf)
     if (!task || !task->files)
         return -EBADF;
     return fdtable_close_files_if_file((files_struct_t *)task->files, fd,
-                                       task->pid, expected_vf);
+                                       proc_task_tgid(task), expected_vf);
 }
 
 int fdtable_close_current_if_file(int fd, vfile_t *expected_vf)
@@ -1188,7 +1189,7 @@ int fdtable_test_replace_current_if_file(int fd, vfile_t *expected_vf,
     env_kind_unregister(fd);
     wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
     fdtable_wake_if_last_slot(expected_vf);
-    vfs_release_process_file_locks(expected_vf, task->pid);
+    vfs_release_process_file_locks(expected_vf, proc_task_tgid(task));
     return fdtable_slot_put(expected_vf);
 }
 #endif
@@ -1288,7 +1289,7 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
     if (old_new_vf) {
         env_kind_unregister(newfd);
         fdtable_wake_if_last_slot(old_new_vf);
-        vfs_release_process_file_locks(old_new_vf, task->pid);
+        vfs_release_process_file_locks(old_new_vf, proc_task_tgid(task));
         fdtable_slot_put(old_new_vf);
     }
     return rust_result;

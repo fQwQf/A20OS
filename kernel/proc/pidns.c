@@ -4,6 +4,7 @@
  * See kernel/include/proc/pidns.h for the reference model.
  */
 #include "proc/pidns.h"
+#include "proc/nsproxy.h"
 #include "proc/proc.h"
 #include "proc/proc_internal.h"
 #include "core/lock.h"
@@ -31,6 +32,7 @@ extern int a20_pidns_unshare(void *task);
 extern int a20_pidns_fork(void *child, void *parent, uint64_t clone_flags);
 extern int a20_pidns_join(void *task, void *ns);
 extern void a20_pidns_release_task(void *task);
+void *a20_pidns_alloc_linked(void *parent);
 
 int a20_pidns_level(const void *ns)
 {
@@ -97,8 +99,11 @@ void *a20_pidns_task_own(void *task)
 
 void *a20_pidns_task_children(void *task)
 {
-    return __atomic_load_n(&((task_t *)task)->pid_ns_for_children,
-                           __ATOMIC_ACQUIRE);
+    task_t *t = (task_t *)task;
+    return t && t->nsproxy
+        ? (void *)__atomic_load_n(&t->nsproxy->pid_ns_for_children,
+                                  __ATOMIC_ACQUIRE)
+        : NULL;
 }
 
 int a20_pidns_task_level(void *task)
@@ -129,8 +134,12 @@ void a20_pidns_task_set_own(void *task, void *ns)
 
 void a20_pidns_task_set_children(void *task, void *ns)
 {
-    __atomic_store_n(&((task_t *)task)->pid_ns_for_children,
-                     (pid_namespace_t *)ns, __ATOMIC_RELEASE);
+    task_t *t = (task_t *)task;
+    if (t && !t->nsproxy)
+        (void)nsproxy_task_ensure(t);
+    if (t && t->nsproxy)
+        __atomic_store_n(&t->nsproxy->pid_ns_for_children,
+                         (pid_namespace_t *)ns, __ATOMIC_RELEASE);
 }
 
 
@@ -188,6 +197,30 @@ pid_namespace_t *pidns_get(pid_namespace_t *ns)
     refcount_inc(&ns->refs);
     spin_unlock_irqrestore(&g_pidns_lock, flags);
     return ns;
+}
+
+pid_namespace_t *pidns_create_child(task_t *t)
+{
+    if (!t)
+        return NULL;
+    pid_namespace_t *parent = pidns_task_own(t);
+    if (parent->level + 1 >= PID_MAX_LEVELS)
+        return NULL;
+    return (pid_namespace_t *)a20_pidns_alloc_linked(parent);
+}
+
+pid_namespace_t *pidns_task_children_get(task_t *t)
+{
+    if (!t)
+        return pidns_init_ns();
+    nsproxy_t *p = nsproxy_task_get(t);
+    pid_namespace_t *ns = p
+        ? (pid_namespace_t *)__atomic_load_n(&p->pid_ns_for_children,
+                                             __ATOMIC_ACQUIRE)
+        : NULL;
+    pidns_get(ns);
+    nsproxy_put(p);
+    return ns ? ns : pidns_init_ns();
 }
 
 pid_namespace_t *pidns_task_get(task_t *t)
@@ -429,16 +462,28 @@ void pidns_put(pid_namespace_t *ns)
 
 int pidns_unshare(task_t *t)
 {
+    if (!t)
+        return -ESRCH;
+    if (nsproxy_task_ensure(t) < 0)
+        return -ENOMEM;
     return a20_pidns_unshare(t);
 }
 
 int pidns_fork(task_t *child, task_t *parent, uint64_t clone_flags)
 {
+    if (!child)
+        return -EINVAL;
+    if (nsproxy_task_ensure(child) < 0)
+        return -ENOMEM;
     return a20_pidns_fork(child, parent, clone_flags);
 }
 
 int pidns_join(task_t *t, pid_namespace_t *ns)
 {
+    if (!t)
+        return -ESRCH;
+    if (nsproxy_task_ensure(t) < 0)
+        return -ENOMEM;
     return a20_pidns_join(t, ns);
 }
 

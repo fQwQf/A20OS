@@ -10,6 +10,7 @@
 #include "ipc/handle_table.h"
 #include "proc/proc.h"
 #include "sys/usercopy.h"
+#include "security/mls.h"
 #include "abi/native/types.h"
 #include "abi/native/errno.h"
 #include "abi/native/rights.h"
@@ -283,8 +284,9 @@ static int64_t a20_file_io(const a20_syscall_args_t *args, int writing) {
         a20_object_release(entry.object, entry.type);
         return -A20_ERR_INVALID_ARGUMENT;
     }
-    if (writing ? a20_ht_get_label(ht) > entry.security_label
-                : a20_ht_get_label(ht) < entry.security_label) {
+    if (!mls_clearance_access_ok(a20_ht_get_clearance(ht),
+                       entry.security_label, entry.security_categories,
+                       writing ? A20_RIGHT_WRITE : A20_RIGHT_READ)) {
         a20_object_release(entry.object, entry.type);
         return -A20_ERR_ACCESS;
     }

@@ -7,6 +7,20 @@ extern const unsigned char _binary_busybox_start[], _binary_busybox_end[];
 extern const unsigned char _binary_busybox_inittab_start[], _binary_busybox_inittab_end[];
 extern const unsigned char _binary_busybox_rcS_start[], _binary_busybox_rcS_end[];
 extern const unsigned char _binary_busybox_profile_start[], _binary_busybox_profile_end[];
+extern const unsigned char _binary_a20_console_start[], _binary_a20_console_end[];
+extern const unsigned char _binary_a20_login_start[], _binary_a20_login_end[];
+extern const unsigned char _binary_a20_su_start[], _binary_a20_su_end[];
+extern const unsigned char _binary_a20_passwd_start[], _binary_a20_passwd_end[];
+extern const unsigned char _binary_a20_authd_start[], _binary_a20_authd_end[];
+extern const unsigned char _binary_a20_useradd_start[], _binary_a20_useradd_end[];
+extern const unsigned char _binary_a20_userdel_start[], _binary_a20_userdel_end[];
+extern const unsigned char _binary_a20_groupadd_start[], _binary_a20_groupadd_end[];
+extern const unsigned char _binary_a20_usermod_start[], _binary_a20_usermod_end[];
+#ifdef CONFIG_RAMFS_SESSION_BROKER
+extern const unsigned char _binary_sessiond_rv_start[], _binary_sessiond_rv_end[];
+extern const unsigned char _binary_session_worker_rv_start[], _binary_session_worker_rv_end[];
+extern const unsigned char _binary_session_exec_rv_start[], _binary_session_exec_rv_end[];
+#endif
 #endif
 
 extern const unsigned char _binary_init_start[], _binary_init_end[];
@@ -100,6 +114,16 @@ extern const unsigned char _binary_gui_test_start[], _binary_gui_test_end[];
 #define USER_ENTRY(path_, name_) \
     { path_, _binary_##name_##_start, \
       (size_t)(uintptr_t)_binary_##name_##_end, 0755 }
+#define USER_ENTRY_MODE(path_, name_, mode_) \
+    { path_, _binary_##name_##_start, \
+      (size_t)(uintptr_t)_binary_##name_##_end, mode_ }
+
+#ifdef CONFIG_RAMFS_CONSOLE_DEV
+static const unsigned char ramfs_console_dev_marker[] =
+    "Development image: /bin/a20-console starts an unauthenticated root shell.\n"
+    "Remove this file and rebuild with RAMFS_CONSOLE_AUTH=1 for authenticated\n"
+    "console login.\n";
+#endif
 
 rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     { "/etc/a20-ramfs-shell", ramfs_shell_marker,
@@ -114,6 +138,29 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     USER_ENTRY("/etc/init.d/rcS", busybox_rcS),
     { "/etc/profile", _binary_busybox_profile_start,
       (size_t)(uintptr_t)_binary_busybox_profile_end, 0644 },
+    USER_ENTRY("/bin/a20-console", a20_console),
+    USER_ENTRY_MODE("/bin/a20-login", a20_login, 0700),
+    /* a20-su is a non-setuid client of the Native session broker. */
+    USER_ENTRY("/bin/a20-su", a20_su),
+    /* a20-passwd no longer needs setuid root: the daemon owns shadow. */
+    USER_ENTRY("/bin/a20-passwd", a20_passwd),
+    USER_ENTRY("/bin/a20-authd", a20_authd),
+    USER_ENTRY("/bin/a20-useradd", a20_useradd),
+    USER_ENTRY("/bin/a20-userdel", a20_userdel),
+    USER_ENTRY("/bin/a20-groupadd", a20_groupadd),
+    USER_ENTRY("/bin/a20-usermod", a20_usermod),
+#ifdef CONFIG_RAMFS_SESSION_BROKER
+    USER_ENTRY("/bin/sessiond-rv", sessiond_rv),
+    USER_ENTRY("/bin/session-worker-rv", session_worker_rv),
+    USER_ENTRY("/bin/session-exec-rv", session_exec_rv),
+#endif
+#ifdef CONFIG_RAMFS_CONSOLE_DEV
+    /* Like every entry after index 0, the size field starts as an end
+     * address; rootfs_user_overlay_init() turns it into a byte count. */
+    { "/etc/a20/console-dev", ramfs_console_dev_marker,
+      (size_t)(uintptr_t)(ramfs_console_dev_marker +
+                          sizeof(ramfs_console_dev_marker) - 1), 0644 },
+#endif
 #else
     USER_ENTRY("/bin/init", init),
 #endif

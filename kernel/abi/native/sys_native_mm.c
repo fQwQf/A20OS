@@ -13,6 +13,7 @@
 #include "core/mman.h"
 #include "core/timer.h"
 #include "core/random.h"
+#include "security/mls.h"
 #include "trap_frame.h"
 #include "proc/proc.h"
 #include "mm/mm.h"
@@ -50,6 +51,11 @@ extern int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *obj
                                            uint16_t type, a20_rights_t rights,
                                            uint64_t expiry_tick, uint32_t remaining_ops,
                                            uint32_t temporal_flags, uint8_t security_label);
+extern int64_t a20_handle_install_temporal_class(
+    struct a20_ht_internal *ht, void *object, uint16_t type,
+    a20_rights_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
+    uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
 extern int64_t a20_handle_lookup_internal(struct a20_ht_internal *ht, a20_handle_t h,
                                            uint16_t expected_type, a20_rights_t required_rights,
                                            a20_handle_entry_t *out);
@@ -199,8 +205,8 @@ int64_t sys_a20_vm_map(const a20_syscall_args_t *args)
     mm_tlb_invalidate_begin(mm);
     uint64_t lock_flags = spin_lock_irqsave(&mm->lock);
     uint64_t limit = cur->limits.as / PAGE_SIZE;
-    if (cur->limits.as && (mm->total_vm > limit ||
-                          length / PAGE_SIZE > limit - mm->total_vm)) {
+    if (cur->limits.as != UINT64_MAX &&
+        (mm->total_vm > limit || length / PAGE_SIZE > limit - mm->total_vm)) {
         r = -A20_ERR_NO_MEMORY;
         goto unlock;
     }
@@ -358,8 +364,13 @@ int64_t sys_a20_vm_share(const a20_syscall_args_t *args)
         }
     }
 
-    /* Bell-LaPadula No Read Up for either the current or target process. */
-    if (a20_ht_get_label(target_ht) < vmo_entry.security_label) {
+    /* Bell-LaPadula No Read Up for the receiving process: its clearance must
+     * dominate the VMO classification, including categories. */
+    uint32_t target_clearance = a20_ht_get_clearance(target_ht);
+    if (!mls_dominates(mls_level(target_clearance),
+                       mls_categories(target_clearance),
+                       vmo_entry.security_label,
+                       vmo_entry.security_categories)) {
         r = -A20_ERR_ACCESS;
         goto out_target;
     }
@@ -370,12 +381,13 @@ int64_t sys_a20_vm_share(const a20_syscall_args_t *args)
         goto out_target;
     }
 
-    int64_t new_h = a20_handle_install_temporal(target_ht, vmo_entry.object,
+    int64_t new_h = a20_handle_install_temporal_class(target_ht, vmo_entry.object,
                                                 vmo_entry.type, child_rights,
                                                 vmo_entry.expiry_tick,
                                                 vmo_entry.remaining_ops,
                                                 vmo_entry.temporal_flags,
-                                                vmo_entry.security_label);
+                                                vmo_entry.security_label,
+                                                vmo_entry.security_categories);
     if (new_h < 0) {
         r = new_h;
         goto out_target;
@@ -569,8 +581,10 @@ retry_native_remap:
         goto remap_out;
     }
     /* Reject permission errors before a move can invalidate the old address.
-     * Source validation and remap share the lock with protect and unmap. */
-    if (prot && (source->vm_flags & VM_NATIVE_CAP) && (prot & ~source->vmar_cap)) {
+     * Source validation and remap share the lock with protect and unmap.  The
+     * ceiling applies to every mapping, so a native remap cannot widen a Linux
+     * shmat(SHM_RDONLY) or read-only shared file mapping either. */
+    if (prot && (prot & ~source->max_prot)) {
         r = -EACCES;
         goto remap_out;
     }

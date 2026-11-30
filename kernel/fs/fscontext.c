@@ -26,8 +26,12 @@ typedef struct fscontext_file {
     int  flags;
 } fscontext_file_t;
 
-/* fsmount(2) mount attributes (the ms_flags argument). */
+/* fsmount(2) mount attributes (the ms_flags argument).  The enforced subset
+ * shares numeric values with the matching MS_* bits. */
 #define MOUNT_ATTR_RDONLY 0x00000001
+#define MOUNT_ATTR_NOSUID 0x00000002
+#define MOUNT_ATTR_NODEV  0x00000004
+#define MOUNT_ATTR_NOEXEC 0x00000008
 
 static int fscontext_read(vfile_t *vf, char *buf, size_t count)
 {
@@ -254,8 +258,20 @@ int fscontext_fsmount(int gfd, int flags, int mnt_flags, const char *target)
     int cflags = fc->flags;
     vfs_put_file_ref(gfd, vf);
 
+    /* MOUNT_ATTR_* shares the low nibble with MS_* by design.  Each attribute
+     * the VFS can enforce is carried into mount_t::flags; unsupported ones
+     * are ignored rather than creating a mount that lies about its policy. */
     if (mnt_flags & MOUNT_ATTR_RDONLY)
         cflags |= VFS_MOUNT_RDONLY;
+    if (mnt_flags & MOUNT_ATTR_NOSUID)
+        cflags |= VFS_MOUNT_NOSUID;
+    if (mnt_flags & MOUNT_ATTR_NODEV)
+        cflags |= VFS_MOUNT_NODEV;
+    if (mnt_flags & MOUNT_ATTR_NOEXEC)
+        cflags |= VFS_MOUNT_NOEXEC;
+    /* fc->flags comes from SET_FLAG options; only the attributes the VFS can
+     * enforce may enter mount_t::flags. */
+    cflags &= VFS_MOUNT_ATTR_MASK;
 
     if (!target)
         return fscontext_fsmount_detached(source, fstype, cflags, options);

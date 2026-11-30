@@ -50,6 +50,8 @@ struct vfs_mutate_ops {
 
     int (*permission)(void *vn, int mask);
     int (*sticky_may_remove)(void *dir, void *victim);
+    /* Landlock hierarchy check: (canonical path, resolved parent, access). */
+    int (*landlock_parent)(const char *path, void *dir, uint64_t access);
 
     void (*notify_delete)(void *dir, const char *name, int is_dir);
     void (*notify_rename)(void *old_dir, const char *old_name, void *new_dir,

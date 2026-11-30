@@ -97,6 +97,7 @@ struct ff_dpdk_if_context {
     nic_token_t tokens[NIC_RX_TOKENS];
     nic_token_t *free_tokens;
     unsigned rx_outstanding;
+    bool rx_waiting_for_token;
     uint8_t tx_frame[NIC_FRAME_BYTES];
     a20_bsd_nic_stats_t stats;
 };
@@ -321,9 +322,11 @@ static void token_return(nic_token_t *token, int protocol_released)
     token->next = ctx->free_tokens;
     ctx->free_tokens = token;
     if (ctx->rx_outstanding) ctx->rx_outstanding--;
-    /* An empty device queue is not new work. Only a frame leaving protocol
-     * ownership opens a slot that may still have a pending IRQ behind it. */
-    if (protocol_released) port_host_nic_token_freed(ctx);
+    /* A release only creates new RX work if the drain ran out of tokens. */
+    if (protocol_released && ctx->rx_waiting_for_token) {
+        ctx->rx_waiting_for_token = false;
+        port_host_nic_token_freed(ctx);
+    }
 }
 
 static nic_token_t *token_take(struct ff_dpdk_if_context *ctx)
@@ -390,17 +393,22 @@ int ff_dpdk_if_send(struct ff_dpdk_if_context *ctx, void *m, int total)
     ff_mbuf_tx_offload(m, &offload);
     int unsupported = offload.ip_csum || offload.tcp_csum || offload.udp_csum ||
                       offload.sctp_csum || offload.tso_seg_size;
-    int result = 0;
-    if (unsupported || ff_mbuf_copydata(m, ctx->tx_frame, 0, total) < 0) {
-        result = EOPNOTSUPP;
-    } else if (port_host_nic_send(ctx, ctx->tx_frame, total) < 0) {
-        result = ENOBUFS;
-    } else {
-        ctx->stats.tx_frames++;
+    const void *frame = NULL;
+    if (!unsupported) {
+        struct mbuf *packet = m;
+        if (packet->m_len >= total)
+            frame = mtod(packet, const void *);
+        else if (ff_mbuf_copydata(m, ctx->tx_frame, 0, total) >= 0)
+            frame = ctx->tx_frame;
     }
-    if (result) ctx->stats.tx_errors++;
+    int result = !frame ? EOPNOTSUPP :
+                 port_host_nic_send(ctx, frame, total) < 0 ? ENOBUFS : 0;
+    if (result)
+        ctx->stats.tx_errors++;
+    else
+        ctx->stats.tx_frames++;
     /* if_transmit consumes the mbuf on every return path. The class driver has
-     * copied tx_frame into its own DMA slot before host_nic_send returns. */
+     * finished consuming the borrowed frame before host_nic_send returns. */
     ff_mbuf_free(m);
     return result;
 }
@@ -548,24 +556,25 @@ void *port_nic_attach(const a20_bsd_nic_config_t *config)
     return context;
 }
 
-void port_nic_progress(void *context, unsigned budget)
+int port_nic_progress(void *context, unsigned budget)
 {
     struct ff_dpdk_if_context *ctx = context;
-    if (!ctx) return;
+    if (!ctx) return 0;
     port_host_nic_poll(ctx);
     nic_poll_rs(ctx);
     if (!budget) budget = 32;
     for (unsigned i = 0; i < budget; ++i) {
         nic_token_t *token = token_take(ctx);
         if (!token) {
+            ctx->rx_waiting_for_token = true;
             ctx->stats.rx_starved++;
-            return;
+            return 0;
         }
         int length = port_host_nic_recv(ctx, token->frame, NIC_FRAME_BYTES);
         if (length <= 0) {
             token_return(token, 0);
             if (length < 0) ctx->stats.rx_drops++;
-            return;
+            return 0;
         }
         if (length > NIC_FRAME_BYTES) {
             ctx->stats.rx_drops++;
@@ -584,6 +593,7 @@ void port_nic_progress(void *context, unsigned budget)
         /* FreeBSD owns both mbuf and token after this call. */
         ff_veth_process_packet(ctx->ifp, m);
     }
+    return 1;
 }
 
 void port_nic_stats(void *context, a20_bsd_nic_stats_t *out)

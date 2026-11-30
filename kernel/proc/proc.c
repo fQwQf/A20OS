@@ -477,6 +477,7 @@ void proc_init(void) {
     idle->fs.root_path[1] = '\0';
     idle->pgid   = 0;
     idle->sid    = 0;
+    idle->loginuid = A20_LOGINUID_UNSET;
     idle->fs.umask  = 022;
     idle->cred.uid    = 0;
     idle->cred.euid   = 0;
@@ -490,14 +491,21 @@ void proc_init(void) {
     idle->cred.cap_effective = ~(uint64_t)0;
     idle->cred.cap_permitted = ~(uint64_t)0;
     idle->cred.cap_inheritable = 0;
-    idle->cred.cap_bounding = ~(uint64_t)0;
+    idle->cred.cap_bounding = CAP_BOUNDING_VALID;
+    idle->cred.cap_ambient = 0;
+    cred_snapshot_init(idle);
     idle->policy.oom_score_adj = 0;
     idle->policy.thp_disabled = 0;
     idle->limits.stack = USER_STACK_MAX_SIZE;
     idle->limits.nofile = MAX_FILES;
     idle->limits.memlock = 64 * 1024;
-    idle->limits.as = 0;
+    idle->limits.as = UINT64_MAX;
     idle->limits.nproc = UINT64_MAX;
+    idle->limits.stack_max = USER_STACK_MAX_SIZE;
+    idle->limits.nofile_max = MAX_FILES;
+    idle->limits.as_max = UINT64_MAX;
+    idle->limits.nproc_max = UINT64_MAX;
+    idle->limits.core_max = UINT64_MAX;
     idle->cpus_allowed = CONFIG_NR_CPUS >= 32
                          ? ~0U : (1U << CONFIG_NR_CPUS) - 1U;
     proc_set_name(idle, "idle");
@@ -926,36 +934,13 @@ int proc_kill(int pid, int signum) {
     return signal_send_user(pid, signum);
 }
 
-int proc_kill_pgid(int pgid, int signum, int skip_self) {
-    if (signum <= 0 || signum >= NSIG) return -EINVAL;
-    task_t *self = proc_current();
-    int count = 0;
-    int pids[64];
-
-    for (;;) {
-        int pid_count = 0;
-        int seen = 0;
-        uint64_t flags = spin_lock_irqsave(&tasklist_lock);
-        for (task_t *t = proc_first_task_locked(); t; t = proc_next_task_locked(t)) {
-            if (t == proc_idle_task()) continue;
-            if (proc_task_state_get(t) == PROC_UNUSED) continue;
-            if (t->pgid != pgid) continue;
-            if (skip_self && t == self) continue;
-            if (seen++ < count) continue;
-            pids[pid_count++] = t->pid;
-            if (pid_count == (int)(sizeof(pids) / sizeof(pids[0])))
-                break;
-        }
-        spin_unlock_irqrestore(&tasklist_lock, flags);
-
-        if (pid_count == 0)
-            break;
-        for (int i = 0; i < pid_count; i++)
-            signal_send_user(pids[i], signum);
-        count += pid_count;
-    }
-    return count > 0 ? count : -ESRCH;
-}
+/*
+ * Group signal delivery intentionally lives in the kill(2) syscall wrapper
+ * (signal_send_pgid_checked in abi/linux/sys_signal.c), which applies the
+ * same credential check as the single-pid path.  The old unchecked
+ * proc_kill_pgid() primitive had no remaining in-kernel callers and merely
+ * offered a way to reintroduce the bypass.
+ */
 
 /* ============================================================
  * mmap / brk
@@ -1002,7 +987,7 @@ vaddr_t proc_mmap_vfile(vaddr_t addr, size_t len, int prot, int flags,
     }
 
     uint64_t as_limit = t->limits.as;
-    if (as_limit) {
+    if (as_limit != UINT64_MAX) {
         uint64_t vm_now = t->mm->total_vm;
         uint64_t vm_add = map_len / PAGE_SIZE;
         if (vm_now + vm_add > as_limit / PAGE_SIZE) {
@@ -1056,7 +1041,7 @@ vaddr_t proc_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, long of
      * only under-count and let a later mapping slip through, never over-count
      * and reject a mapping that would have fit. */
     uint64_t as_limit = t->limits.as;
-    if (as_limit) {
+    if (as_limit != UINT64_MAX) {
         uint64_t vm_now = t->mm->total_vm;
         uint64_t vm_add = map_len / PAGE_SIZE;
         if (vm_now + vm_add > as_limit / PAGE_SIZE)

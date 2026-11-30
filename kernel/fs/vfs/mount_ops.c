@@ -21,6 +21,7 @@
 #include "fs/ntfs.h"
 #include "fs/isofs.h"
 #include "fs/uxfs.h"
+#include "security/landlock.h"
 #include "fs/ramfs.h"
 #include "fs/devfs.h"
 #include "fs/procfs.h"
@@ -672,8 +673,30 @@ int vfs_truncate_vnode(vnode_t *vn, size_t size)
 int vfs_truncate(const char *path, size_t size) {
     vnode_t *vn = vfs_resolve(path);
     if (!vn) return -ENOENT;
+    /* truncate(2) is a write to file data, not just a metadata update: it
+     * needs W_OK, a writable mount, and Landlock's TRUNCATE right.  The old
+     * path checked none of them, so a read-only descriptor (or no permission
+     * at all) could shorten any file it could name. */
+    if (vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY)) {
+        vnode_put(vn);
+        return -EROFS;
+    }
+    int perm = vfs_vnode_permission(vn, W_OK);
+    if (perm < 0) {
+        vnode_put(vn);
+        return perm;
+    }
+    int ll = landlock_check_object(path, vn, LANDLOCK_ACCESS_FS_TRUNCATE);
+    if (ll < 0) {
+        vnode_put(vn);
+        return ll;
+    }
     int r = -ENOSYS;
-    if (vn->ops && vn->ops->truncate) r = vfs_truncate_vnode(vn, size);
+    if (vn->ops && vn->ops->truncate) {
+        r = vfs_check_fsize_growth(vn, size);
+        if (r == 0)
+            r = vfs_truncate_vnode(vn, size);
+    }
     vnode_put(vn);
     return r;
 }
@@ -685,12 +708,17 @@ int vfs_ftruncate(int fd, size_t size) {
     size_t old_size = vf->vnode ? vf->vnode->size : 0;
     if (!vfs_should_write(vf->flags)) r = -EINVAL;
     else if (!vf->vnode || !vf->vnode->ops || !vf->vnode->ops->truncate) r = -EINVAL;
+    else if (vf->vnode->mnt && (vf->vnode->mnt->flags & VFS_MOUNT_RDONLY)) r = -EROFS;
     else if ((vf->seals & F_SEAL_SHRINK) && size < vf->vnode->size) r = -EPERM;
     else if ((vf->seals & F_SEAL_GROW) && size > vf->vnode->size) r = -EPERM;
     else if (vf->seals & F_SEAL_WRITE) r = -EPERM;
     else if (size > old_size &&
              quota_check_space(vf->vnode, size - old_size) < 0) r = -EDQUOT;
-    else r = vfs_truncate_vnode(vf->vnode, size);
+    else {
+        r = vfs_check_fsize_growth(vf->vnode, size);
+        if (r == 0)
+            r = vfs_truncate_vnode(vf->vnode, size);
+    }
     if (r == 0) {
         if (vf->vnode && size > old_size)
             quota_account_space(vf->vnode, size - old_size);

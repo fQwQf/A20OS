@@ -29,7 +29,7 @@ struct MergeSnapshot {
     backing_offset: u64,
     vm_flags: u64,
     pte_flags: usize,
-    vmar_cap: u32,
+    max_prot: u32,
     reserved: u32,
     vmar_owner: *const c_void,
     file: *const c_void,
@@ -242,7 +242,7 @@ fn mergeable(a: &MergeSnapshot, b: &MergeSnapshot) -> bool {
         || ((a.vm_flags | b.vm_flags) & VM_SYSV_SHM) != 0
         || a.vm_flags != b.vm_flags
         || a.pte_flags != b.pte_flags
-        || a.vmar_cap != b.vmar_cap
+        || a.max_prot != b.max_prot
         || a.vmar_owner != b.vmar_owner
     {
         return false;
@@ -439,16 +439,16 @@ mod tests {
     #[test]
     fn merge_policy_preserves_backing_and_capability_identity() {
         let left = MergeSnapshot { start: 0x1000, end: 0x2000, backing_offset: 0x4000,
-            vm_flags: VM_FILE, pte_flags: 0x25, vmar_cap: 7,
+            vm_flags: VM_FILE, pte_flags: 0x25, max_prot: 7,
             vmar_owner: 1usize as *const c_void, file: 2usize as *const c_void, ..MergeSnapshot::default() };
         let right = MergeSnapshot { start: 0x2000, end: 0x3000, backing_offset: 0x5000,
-            vm_flags: VM_FILE, pte_flags: 0x25, vmar_cap: 7,
+            vm_flags: VM_FILE, pte_flags: 0x25, max_prot: 7,
             vmar_owner: 1usize as *const c_void, file: 2usize as *const c_void, ..MergeSnapshot::default() };
         assert!(mergeable(&left, &right));
         assert!(!mergeable(&left, &MergeSnapshot { backing_offset: 0x6000, ..right }));
         assert!(!mergeable(&left, &MergeSnapshot { file: 3usize as *const c_void, ..right }));
         assert!(!mergeable(&left, &MergeSnapshot { pte_flags: 0x27, ..right }));
-        assert!(!mergeable(&left, &MergeSnapshot { vmar_cap: 3, ..right }));
+        assert!(!mergeable(&left, &MergeSnapshot { max_prot: 3, ..right }));
         assert!(!mergeable(&left, &MergeSnapshot { vm_flags: VM_FILE | VM_SYSV_SHM, ..right }));
         let anonymous = MergeSnapshot { vm_flags: 0, backing_offset: u64::MAX, ..left };
         assert!(mergeable(&anonymous, &MergeSnapshot { start: anonymous.end, ..anonymous }));

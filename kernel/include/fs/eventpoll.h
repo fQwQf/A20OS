@@ -19,6 +19,9 @@
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
 
+/* Maximum number of registrations in one eventpoll instance. */
+#define EPOLL_MAX_FDS 1024
+
 #define EPOLLIN     0x001
 #define EPOLLOUT    0x004
 #define EPOLLERR    0x008

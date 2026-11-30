@@ -185,11 +185,14 @@ pub const ESRCH: i32 = -3;
 pub const EACCES: i32 = -13;
 pub const ENOMEM: i32 = -12;
 
-/// procns kinds for `resource_kind`.
-pub const PROCNS_UTS: i32 = 1;
-pub const PROCNS_IPC: i32 = 2;
-pub const PROCNS_NET: i32 = 3;
-pub const PROCNS_CGROUP: i32 = 4;
+/// procns kinds for `resource_kind`.  These are the task resource-slot
+/// numbers from kernel/include/fs/procfs.h (PROCNS_UTS=3, IPC=5, NET=6,
+/// CGROUP=7), not a private compact enumeration: the value is handed straight
+/// to resource_ns_task_get().
+pub const PROCNS_UTS: i32 = 3;
+pub const PROCNS_IPC: i32 = 5;
+pub const PROCNS_NET: i32 = 6;
+pub const PROCNS_CGROUP: i32 = 7;
 
 // ---------------------------------------------------------------------------
 // name helpers
@@ -1123,6 +1126,8 @@ pub struct A20PidRaw {
     pub rss_kb: u64,
     pub vmlck_kb: u64,
     pub vmdata_kb: u64,
+    pub mls_clearance: u32,
+    pub mls_ceiling: u32,
 }
 
 #[repr(C)]
@@ -1191,6 +1196,7 @@ pub type PidRawFn = extern "C" fn(c_int, *mut A20PidRaw) -> c_int;
 pub type PidStrFn = extern "C" fn(c_int, c_int, *mut c_char, usize) -> c_int;
 pub type PidIoFn = extern "C" fn(c_int, *mut A20PidIoRaw) -> c_int;
 pub type SessionIdFn = extern "C" fn(c_int) -> c_int;
+pub type LoginUidFn = extern "C" fn(c_int) -> u32;
 pub type PidNsInoFn = extern "C" fn(c_int, c_int) -> u64;
 pub type FormatHelperFn = extern "C" fn(c_int, *mut c_char, usize) -> c_int;
 pub type PidOomFn = extern "C" fn(c_int, *mut c_int) -> c_int;
@@ -1315,6 +1321,7 @@ pub struct A20ProcfsGen {
     pub pid_str: Option<PidStrFn>,
     pub pid_io: Option<PidIoFn>,
     pub pid_sessionid: Option<SessionIdFn>,
+    pub pid_loginuid: Option<LoginUidFn>,
     pub pid_ns_ino: Option<PidNsInoFn>,
     pub format_helper: Option<FormatHelperFn>,
     pub hyp_selftest: Option<GenI32Fn>,
@@ -1530,6 +1537,7 @@ struct Gen<'a> {
     pid_str: &'a PidStrFn,
     pid_io: &'a PidIoFn,
     pid_sessionid: &'a SessionIdFn,
+    pid_loginuid: &'a LoginUidFn,
     pid_ns_ino: &'a PidNsInoFn,
     format_helper: &'a FormatHelperFn,
     hyp_selftest: &'a GenI32Fn,
@@ -1598,6 +1606,7 @@ impl<'a> Gen<'a> {
             pid_str: t.pid_str.as_ref()?,
             pid_io: t.pid_io.as_ref()?,
             pid_sessionid: t.pid_sessionid.as_ref()?,
+            pid_loginuid: t.pid_loginuid.as_ref()?,
             pid_ns_ino: t.pid_ns_ino.as_ref()?,
             format_helper: t.format_helper.as_ref()?,
             hyp_selftest: t.hyp_selftest.as_ref()?,
@@ -1894,6 +1903,8 @@ fn zero_pid() -> A20PidRaw {
         rss_kb: 0,
         vmlck_kb: 0,
         vmdata_kb: 0,
+        mls_clearance: 0,
+        mls_ceiling: 0,
     }
 }
 
@@ -2537,7 +2548,7 @@ pub unsafe extern "C" fn a20_procfs_generate(
                 }
                 let _ = write!(
                     w,
-                    "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nSid:\t{}\nTgid:\t{}\nNgid:\t0\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nThreads:\t1\nVmRSS:\t{} kB\nVmLck:\t{} kB\nVmData:\t{} kB\n",
+                    "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nSid:\t{}\nTgid:\t{}\nNgid:\t0\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nMlsClr:\t{:08x}\nMlsCeil:\t{:08x}\nLoginuid:\t{}\nThreads:\t1\nVmRSS:\t{} kB\nVmLck:\t{} kB\nVmData:\t{} kB\n",
                     core::str::from_utf8(zero_terminated(&p.name)).unwrap_or(""),
                     p.pid,
                     p.ppid,
@@ -2558,6 +2569,9 @@ pub unsafe extern "C" fn a20_procfs_generate(
                     p.cap_prm,
                     p.cap_eff,
                     p.cap_bnd,
+                    p.mls_clearance,
+                    p.mls_ceiling,
+                    (g.pid_loginuid)(pid),
                     p.rss_kb,
                     p.vmlck_kb,
                     p.vmdata_kb
@@ -2608,7 +2622,7 @@ pub unsafe extern "C" fn a20_procfs_generate(
             true
         }
         PF_PID_LOGINUID => {
-            let _ = w.bytes(b"4294967295\n");
+            let _ = write!(w, "{}\n", (g.pid_loginuid)(pid));
             true
         }
         PF_PID_SESSIONID => {
@@ -3606,6 +3620,9 @@ mod tests {
     extern "C" fn g_pid_sessionid(pid: c_int) -> c_int {
         CW.with(|w| if w.borrow().pid_present { pid } else { 0 })
     }
+    extern "C" fn g_pid_loginuid(_pid: c_int) -> u32 {
+        0xFFFF_FFFF
+    }
 
     extern "C" fn g_pid_ns_ino(pid: c_int, kind: c_int) -> u64 {
         CW.with(|w| {
@@ -3814,6 +3831,7 @@ mod tests {
             pid_str: Some(g_pid_str),
             pid_io: Some(g_pid_io),
             pid_sessionid: Some(g_pid_sessionid),
+            pid_loginuid: Some(g_pid_loginuid),
             pid_ns_ino: Some(g_pid_ns_ino),
             format_helper: Some(g_format_helper),
             hyp_selftest: Some(g_hyp_selftest),

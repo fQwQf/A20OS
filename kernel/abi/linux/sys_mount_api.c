@@ -21,7 +21,7 @@ static int fs_mount_priv_check(void)
     task_t *t = proc_current();
     if (!t)
         return -EPERM;
-    if (!proc_has_cap(t, CAP_SYS_ADMIN) && t->cred.euid != 0)
+    if (!proc_has_cap(t, CAP_SYS_ADMIN))
         return -EPERM;
     return 0;
 }
@@ -133,6 +133,12 @@ int64_t sys_fspick(int dirfd, const char *path, unsigned flags)
 int64_t sys_open_tree(int dirfd, const char *path, unsigned flags)
 {
     (void)flags;
+    /* OPEN_TREE_CLONE creates a detached copy of a mount that a later
+     * move_mount() can publish.  That is a mount-table mutation even before
+     * the move, so it needs the same authority as mounting. */
+    int priv = fs_mount_priv_check();
+    if (priv < 0)
+        return priv;
     if (!path)
         return -EFAULT;
 

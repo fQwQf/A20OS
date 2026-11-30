@@ -76,6 +76,10 @@ pid_namespace_t     *pidns_task_own(struct task_t *t);
 /* Reference-taking accessors; pidns_put() releases. */
 pid_namespace_t     *pidns_task_get(struct task_t *t);
 pid_namespace_t     *pidns_get(pid_namespace_t *ns);
+/* Referenced namespace a fork() would place children in. */
+pid_namespace_t     *pidns_task_children_get(struct task_t *t);
+/* Create a fresh child namespace linked to the task's own (creating ref). */
+pid_namespace_t     *pidns_create_child(struct task_t *t);
 void                 pidns_put(pid_namespace_t *ns);
 uint64_t             pidns_task_ino(struct task_t *t);
 

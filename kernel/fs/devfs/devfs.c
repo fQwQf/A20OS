@@ -6,6 +6,7 @@
 #include "fs/file.h"
 #include "fs/tty.h"
 #include "mm/mm.h"
+#include "core/stat.h"
 #include "core/string.h"
 #include "core/stdio.h"
 #include "core/consts.h"
@@ -39,6 +40,7 @@ static bool g_devfs_birth_initialized;
 
 static vnode_ops_t g_devfs_ops;
 static int devfs_name_is_static(const char *name);
+static vnode_t *devfs_dyn_to_vnode(vnode_t *dir, devfs_dyn_t *d);
 
 typedef struct {
     int kind;
@@ -53,16 +55,18 @@ typedef struct {
 /* Registry of runtime-created (udev) entries.  Entries are keyed by a
  * stable parent token (the static node or the parent dynamic entry), never
  * by vnode, because each lookup mints a fresh vnode for dynamic nodes.
- * Removed entries are marked and hidden but never freed: devfs lives for
- * the whole boot and udev creates only a bounded set of links. */
+ * Directory and symlink entries retain their existing stable keys.
+ * Unlinked sockets release the registry's reference immediately. */
 struct devfs_dyn_s {
     devfs_dyn_t *next;
     const void *parent_key;
-    int   kind;             /* DEVFS_DYN_DIR / DEVFS_DYN_SYMLINK */
+    refcount_t refs;
+    int   kind;
     int   removed;
     uint64_t ino;
     char *name;
     char *target;           /* symlinks only */
+    uint32_t mode, uid, gid;
 };
 
 static devfs_dyn_t *g_devfs_dyn;
@@ -73,6 +77,15 @@ static uint64_t g_devfs_dyn_ino = 0x40000;
  * overwhelmingly common case of "no runtime entries exist at all" is answered
  * by this single relaxed load instead of a lock acquisition. */
 static int g_devfs_dyn_count;
+
+static void devfs_dyn_put(devfs_dyn_t *d)
+{
+    if (d && refcount_dec_and_test(&d->refs)) {
+        kfree(d->name);
+        kfree(d->target);
+        kfree(d);
+    }
+}
 
 static const void *devfs_parent_key(vnode_t *dir)
 {
@@ -101,7 +114,7 @@ static char *devfs_strdup(const char *s)
 }
 
 static int devfs_dyn_create(vnode_t *dir, const char *name, int kind,
-                            const char *target)
+                            const char *target, int mode, vnode_t **out)
 {
     if (!dir || !name || !*name || strchr(name, '/'))
         return -EINVAL;
@@ -137,6 +150,19 @@ static int devfs_dyn_create(vnode_t *dir, const char *name, int kind,
     d->parent_key = key;
     d->kind = kind;
     d->ino = g_devfs_dyn_ino++;
+    refcount_set(&d->refs, 1);
+    if (kind == DEVFS_DYN_SOCKET) {
+        task_t *task = proc_current();
+        d->mode = mode;
+        d->uid = task ? task->cred.fsuid : 0;
+        d->gid = task ? task->cred.fsgid : 0;
+        *out = devfs_dyn_to_vnode(dir, d);
+        if (!*out) {
+            spin_unlock_irqrestore(&g_devfs_dyn_lock, irq);
+            devfs_dyn_put(d);
+            return -ENOMEM;
+        }
+    }
     d->next = g_devfs_dyn;
     g_devfs_dyn = d;
     __atomic_fetch_add(&g_devfs_dyn_count, 1, __ATOMIC_RELAXED);
@@ -152,7 +178,7 @@ static int devfs_dyn_remove(vnode_t *dir, const char *name, int kind)
         return -ENOENT;
     uint64_t irq = spin_lock_irqsave(&g_devfs_dyn_lock);
     devfs_dyn_t *d = devfs_dyn_find(key, name);
-    if (!d || d->kind != kind) {
+    if (!d || (d->kind == DEVFS_DYN_DIR) != (kind == DEVFS_DYN_DIR)) {
         spin_unlock_irqrestore(&g_devfs_dyn_lock, irq);
         return -ENOENT;
     }
@@ -164,8 +190,17 @@ static int devfs_dyn_remove(vnode_t *dir, const char *name, int kind)
             }
     }
     d->removed = 1;
+    bool socket = d->kind == DEVFS_DYN_SOCKET;
+    if (socket) {
+        devfs_dyn_t **link = &g_devfs_dyn;
+        while (*link != d)
+            link = &(*link)->next;
+        *link = d->next;
+    }
     __atomic_fetch_sub(&g_devfs_dyn_count, 1, __ATOMIC_RELAXED);
     spin_unlock_irqrestore(&g_devfs_dyn_lock, irq);
+    if (socket)
+        devfs_dyn_put(d);
     vfs_dcache_invalidate_all();
     return 0;
 }
@@ -173,12 +208,19 @@ static int devfs_dyn_remove(vnode_t *dir, const char *name, int kind)
 static int devfs_mkdir(vnode_t *dir, const char *name, int mode)
 {
     (void)mode;
-    return devfs_dyn_create(dir, name, DEVFS_DYN_DIR, NULL);
+    return devfs_dyn_create(dir, name, DEVFS_DYN_DIR, NULL, 0, NULL);
 }
 
 static int devfs_symlink(vnode_t *dir, const char *name, const char *target)
 {
-    return devfs_dyn_create(dir, name, DEVFS_DYN_SYMLINK, target);
+    return devfs_dyn_create(dir, name, DEVFS_DYN_SYMLINK, target, 0, NULL);
+}
+
+static int devfs_create(vnode_t *dir, const char *name, int mode, vnode_t **out)
+{
+    if ((mode & S_IFMT) != S_IFSOCK)
+        return -EOPNOTSUPP;
+    return devfs_dyn_create(dir, name, DEVFS_DYN_SOCKET, NULL, mode, out);
 }
 
 static int devfs_unlink(vnode_t *dir, const char *name)
@@ -216,10 +258,16 @@ static vnode_t *devfs_dyn_to_vnode(vnode_t *dir, devfs_dyn_t *d)
     node->name = d->name;
     node->dynamic = 1;
     node->dyn = d;
+    refcount_inc(&d->refs);
     vn->ino = d->ino;
     if (d->kind == DEVFS_DYN_DIR) {
         vn->type = VFS_FT_DIR;
         vn->mode = S_IFDIR | 0755;
+    } else if (d->kind == DEVFS_DYN_SOCKET) {
+        vn->type = VFS_FT_REGULAR;
+        vn->mode = __atomic_load_n(&d->mode, __ATOMIC_RELAXED);
+        vn->uid = __atomic_load_n(&d->uid, __ATOMIC_RELAXED);
+        vn->gid = __atomic_load_n(&d->gid, __ATOMIC_RELAXED);
     } else {
         vn->type = VFS_FT_SYMLINK;
         vn->mode = S_IFLNK | 0777;
@@ -230,6 +278,7 @@ static vnode_t *devfs_dyn_to_vnode(vnode_t *dir, devfs_dyn_t *d)
     vnode_get(dir);
     vn->fs_data = node;
     vn->ops = &g_devfs_ops;
+    vn->mnt = dir->mnt;
     return vn;
 }
 
@@ -274,6 +323,9 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags);
 static int devfs_chmod(vnode_t *vn, int mode) {
     if (!vn) return -ENOENT;
     vn->mode = (vn->mode & ~07777u) | ((uint32_t)mode & 07777u);
+    devfs_node_t *node = vn->fs_data;
+    if (node && node->kind == DEVFS_DYN_SOCKET)
+        __atomic_store_n(&node->dyn->mode, vn->mode, __ATOMIC_RELAXED);
     return 0;
 }
 
@@ -281,6 +333,13 @@ static int devfs_chown(vnode_t *vn, int uid, int gid) {
     if (!vn) return -ENOENT;
     if (uid >= 0) vn->uid = (uint32_t)uid;
     if (gid >= 0) vn->gid = (uint32_t)gid;
+    devfs_node_t *node = vn->fs_data;
+    if (node && node->kind == DEVFS_DYN_SOCKET) {
+        if (uid >= 0)
+            __atomic_store_n(&node->dyn->uid, vn->uid, __ATOMIC_RELAXED);
+        if (gid >= 0)
+            __atomic_store_n(&node->dyn->gid, vn->gid, __ATOMIC_RELAXED);
+    }
     return 0;
 }
 
@@ -292,6 +351,7 @@ static vnode_ops_t g_devfs_ops = {
     .chmod = devfs_chmod,
     .chown = devfs_chown,
     .mkdir = devfs_mkdir,
+    .create = devfs_create,
     .symlink = devfs_symlink,
     .unlink = devfs_unlink,
     .rmdir = devfs_rmdir,
@@ -386,10 +446,7 @@ static int devfs_dyn_readdir(vfile_t *vf, void *dirp, size_t count)
         devfs_dyn_t *snap[DEVFS_DYN_SNAPSHOT];
         int nsnap = 0;
         int seen = 0;
-        /* Snapshot the child pointers in one pass; entries are never freed,
-         * only hidden, so a pointer stays valid (and its name immutable) once
-         * the lock is dropped.  Rendering the dirents into the caller's
-         * buffer therefore happens with interrupts on. */
+        /* Pin the snapshot so rendering can run with interrupts enabled. */
         uint64_t irq = spin_lock_irqsave(&g_devfs_dyn_lock);
         for (devfs_dyn_t *d = g_devfs_dyn; d; d = d->next) {
             if (d->removed || d->parent_key != key)
@@ -398,17 +455,19 @@ static int devfs_dyn_readdir(vfile_t *vf, void *dirp, size_t count)
                 continue;
             if (nsnap == DEVFS_DYN_SNAPSHOT)
                 break;
+            refcount_inc(&d->refs);
             snap[nsnap++] = d;
         }
         spin_unlock_irqrestore(&g_devfs_dyn_lock, irq);
 
         for (int i = 0; i < nsnap; i++) {
             const char *name = snap[i]->name;
-            uint8_t dtype = (snap[i]->kind == DEVFS_DYN_DIR) ? DT_DIR : DT_LNK;
+            uint8_t dtype = snap[i]->kind == DEVFS_DYN_DIR ? DT_DIR :
+                            (snap[i]->kind == DEVFS_DYN_SOCKET ? DT_SOCK : DT_LNK);
             size_t nlen = strlen(name);
             size_t reclen = (offsetof(vfs_dirent64_t, d_name) + nlen + 1 + 7) & ~7UL;
             if (total + reclen > count)
-                goto done;
+                break;
             vfs_dirent64_t *de = (vfs_dirent64_t *)(out + total);
             memset(de, 0, reclen);
             de->d_ino = idx + 1;
@@ -419,6 +478,8 @@ static int devfs_dyn_readdir(vfile_t *vf, void *dirp, size_t count)
             total += reclen;
             idx++;
         }
+        for (int i = 0; i < nsnap; i++)
+            devfs_dyn_put(snap[i]);
     }
 
 done:
@@ -1345,9 +1406,12 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     if (key && __atomic_load_n(&g_devfs_dyn_count, __ATOMIC_RELAXED)) {
         uint64_t irq = spin_lock_irqsave(&g_devfs_dyn_lock);
         devfs_dyn_t *d = devfs_dyn_find(key, name);
+        if (d)
+            refcount_inc(&d->refs);
         spin_unlock_irqrestore(&g_devfs_dyn_lock, irq);
         if (d) {
             vnode_t *vn = devfs_dyn_to_vnode(dir, d);
+            devfs_dyn_put(d);
             if (!vn)
                 return -ENOMEM;
             *out = vn;
@@ -1464,12 +1528,36 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
 
 static void fill_char_kstat(kstat_t *st, uint64_t rdev) {
     memset(st, 0, sizeof(*st));
-    st->st_mode = S_IFCHR | 0666;
+    st->st_mode = S_IFCHR | 0600;
     st->st_rdev = rdev;
     st->st_uid = 0;
     st->st_gid = 0;
     st->st_nlink = 1;
     st->st_blksize = 4096;
+}
+
+/* Mode for a static device node.
+ *
+ * A single 0666 default made every hardware and control node world-writable:
+ * /dev/kmsg (kernel log), /dev/console, the framebuffer, input evdev nodes,
+ * loop disks and /dev/net/tun.  Only the nodes whose semantics are "safe for
+ * any process" keep 0666; everything that can read kernel state, inject input,
+ * or drive a block device is root-only until the system has a device-group
+ * policy.  Dynamic class/socket nodes carry their own owner/mode and are not
+ * touched here. */
+static uint32_t devfs_static_device_mode(int kind)
+{
+    switch (kind) {
+    case DEVFS_NULL:
+    case DEVFS_ZERO:
+    case DEVFS_RANDOM:
+    case DEVFS_FULL:
+    case DEVFS_CTTY:      /* /dev/tty: the caller's own controlling tty */
+    case DEVFS_PTMX:      /* slave opened through the pty layer, not by path */
+        return 0666;
+    default:
+        return 0600;
+    }
 }
 
 static int devfs_stat(vnode_t *vn, kstat_t *st) {
@@ -1489,6 +1577,11 @@ static int devfs_stat(vnode_t *vn, kstat_t *st) {
     } else if (node->kind == DEVFS_DYN_SYMLINK && node->dyn) {
         st->st_mode = S_IFLNK | 0777;
         st->st_size = strlen(node->dyn->target);
+        st->st_nlink = 1;
+    } else if (node->kind == DEVFS_DYN_SOCKET) {
+        st->st_mode = __atomic_load_n(&node->dyn->mode, __ATOMIC_RELAXED);
+        st->st_uid = __atomic_load_n(&node->dyn->uid, __ATOMIC_RELAXED);
+        st->st_gid = __atomic_load_n(&node->dyn->gid, __ATOMIC_RELAXED);
         st->st_nlink = 1;
     } else if (node->kind == DEVFS_CLASS && node->class_dev) {
         st->st_mode = (node->class_dev->class_type == DEV_CLASS_BLOCK ?
@@ -1521,6 +1614,11 @@ static int devfs_stat(vnode_t *vn, kstat_t *st) {
         st->st_atime_nsec = st->st_mtime_nsec = st->st_ctime_nsec = g_devfs_birth[1];
         spin_unlock_irqrestore(&g_devfs_birth_lock, flags);
     }
+    /* Static device nodes get their policy here rather than in each branch
+     * above, so a newly added kind cannot silently inherit 0666. */
+    uint32_t fmt = st->st_mode & S_IFMT;
+    if (!node->dynamic && (fmt == S_IFCHR || fmt == S_IFBLK))
+        st->st_mode = fmt | devfs_static_device_mode(node->kind);
     return 0;
 }
 
@@ -1531,6 +1629,7 @@ static void devfs_release(vnode_t *vn) {
     if (vn->parent)
         vnode_put(vn->parent);
     class_device_put(node->class_dev);
+    devfs_dyn_put(node->dyn);
     kfree(node);
     kfree(vn);
 }
@@ -1678,6 +1777,8 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
     case DEVFS_DYN_SYMLINK:
         vf->ops = &g_devfs_dir_ops;
         break;
+    case DEVFS_DYN_SOCKET:
+        return devfs_open_failed(vf, -ENXIO);
     case DEVFS_SND_DIR:
         vf->ops = &g_devfs_dir_ops;
         break;
@@ -1879,7 +1980,10 @@ vnode_t *devfs_mount(void) {
                          || g_nodes[i].kind == DEVFS_CHAR_DIR
                          || g_nodes[i].kind == DEVFS_NET_DIR)
                      ? VFS_FT_DIR : VFS_FT_REGULAR;
-        g_vnodes[i].mode = (g_vnodes[i].type == VFS_FT_DIR) ? (S_IFDIR | 0555) : (S_IFCHR | 0666);
+        g_vnodes[i].mode = (g_vnodes[i].type == VFS_FT_DIR)
+            ? (S_IFDIR | 0555)
+            : ((g_nodes[i].kind == DEVFS_LOOP ? S_IFBLK : S_IFCHR) |
+               devfs_static_device_mode(g_nodes[i].kind));
         vnode_ref_init(&g_vnodes[i], 1);
         g_vnodes[i].parent = (i == 0) ? &g_vnodes[0] : &g_vnodes[0];
         if (g_nodes[i].kind == DEVFS_RTC && strcmp(g_nodes[i].name, "rtc") == 0)

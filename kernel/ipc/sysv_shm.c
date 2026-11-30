@@ -33,6 +33,7 @@
 #include "core/consts.h"
 #include "core/defs.h"
 #include "core/lock.h"
+#include "core/mman.h"
 #include "core/string.h"
 #include "mm/frame.h"
 #include "mm/mm.h"
@@ -50,6 +51,11 @@
 #define SHM_STAT      13
 #define SHM_INFO      14
 
+/* shmat(2) attach flag.  The attach transaction (Rust) checks the DAC bits
+ * for read-only versus read-write, so the mapping must honour the same
+ * choice instead of always installing VM_WRITE. */
+#define SHM_RDONLY    010000
+
 #define SYSV_SHM_MAX 32
 #define SHM_MAX_PAGES 1024
 
@@ -62,15 +68,16 @@ typedef struct {
     pfn_t *pages;
     size_t npages;
     int nattach;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
 } sysv_shm_t;
 
-#ifdef CONFIG_SYSV_SHM_RUST
 STATIC_ASSERT(__builtin_offsetof(sysv_shm_t, namespace_ino) == (sizeof(void *) == 8 ? 8 : 8), sysv_shm_rust_namespace);
 STATIC_ASSERT(__builtin_offsetof(sysv_shm_t, marked_delete) == (sizeof(void *) == 8 ? 16 : 16), sysv_shm_rust_delete);
 STATIC_ASSERT(__builtin_offsetof(sysv_shm_t, size) == (sizeof(void *) == 8 ? 24 : 24), sysv_shm_rust_size);
 STATIC_ASSERT(__builtin_offsetof(sysv_shm_t, pages) == (sizeof(void *) == 8 ? 32 : 28), sysv_shm_rust_pages);
-STATIC_ASSERT(sizeof(sysv_shm_t) == (sizeof(void *) == 8 ? 56 : 40), sysv_shm_rust_layout);
-#endif
+STATIC_ASSERT(sizeof(sysv_shm_t) == (sizeof(void *) == 8 ? 64 : 56), sysv_shm_rust_layout);
 
 /* Reply layout for SHM_INFO, matching musl and glibc `struct shm_info`:
  * int __used_ids, then shm_tot/shm_rss/shm_swp/__swap_attempts/
@@ -96,11 +103,10 @@ static spinlock_t g_shm_lock = SPINLOCK_INIT;
 static void sysv_shm_free_pages(pfn_t *pages, size_t npages);
 static pfn_t *sysv_shm_alloc_pages(size_t npages);
 
-#ifdef CONFIG_SYSV_SHM_RUST
 int a20_sysv_shm_get_txn(void *, void *, int, size_t, int);
 int a20_sysv_shm_control_txn(void *, void *, int, int, void *);
 int a20_sysv_shm_ref_txn(void *, void *, int, int);
-int a20_sysv_shm_attach_txn(void *, void *, int);
+int a20_sysv_shm_attach_txn(void *, void *, int, int);
 int a20_sysv_shm_size_txn(void *, void *, int, size_t *);
 int a20_sysv_shm_count_txn(void *, void *);
 void a20_sysv_shm_namespace_destroy_txn(void *, void *, uint64_t);
@@ -111,8 +117,15 @@ uint64_t a20_sysv_shm_namespace(void *ctx) { (void)ctx; return resource_ns_ino(P
 pfn_t *a20_sysv_shm_alloc_pages(void *ctx, size_t npages) { (void)ctx; return sysv_shm_alloc_pages(npages); }
 void a20_sysv_shm_free_pages(void *ctx, pfn_t *pages, size_t npages) { (void)ctx; sysv_shm_free_pages(pages, npages); }
 int a20_sysv_shm_copy_out(void *ctx, void *dst, const void *src, size_t len) { (void)ctx; return copy_to_user(dst, src, len); }
+int a20_sysv_shm_copy_in(void *ctx, void *dst, const void *src, size_t len) { (void)ctx; return copy_from_user(dst, src, len); }
 int a20_sysv_shm_pid(void *ctx) { (void)ctx; task_t *t = proc_current(); return t ? t->pid : 0; }
-#endif
+void a20_sysv_shm_creds(uint32_t *uid, uint32_t *gid) {
+    task_t *t = proc_current();
+    sec_cred_t *sc = task_cred_snapshot(t);
+    if (uid) *uid = sc ? (uint32_t)sc->v.euid : 0;
+    if (gid) *gid = sc ? (uint32_t)sc->v.egid : 0;
+}
+int a20_sysv_shm_cap(int cap) { return proc_has_cap(proc_current(), cap) ? 1 : 0; }
 
 static void sysv_shm_free_pages(pfn_t *pages, size_t npages)
 {
@@ -123,14 +136,6 @@ static void sysv_shm_free_pages(pfn_t *pages, size_t npages)
     kfree(pages);
 }
 
-#ifndef CONFIG_SYSV_SHM_RUST
-static void sysv_shm_free_locked(int shmid, pfn_t **pages, size_t *npages)
-{
-    *pages = g_shm[shmid].pages;
-    *npages = g_shm[shmid].npages;
-    memset(&g_shm[shmid], 0, sizeof(sysv_shm_t));
-}
-#endif
 
 static pfn_t *sysv_shm_alloc_pages(size_t npages)
 {
@@ -179,174 +184,34 @@ static int sysv_shm_range_overlaps(mm_struct_t *mm, uint64_t start, size_t len)
 
 void sysv_shm_unref_attach(int shmid)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     (void)a20_sysv_shm_ref_txn(g_shm, NULL, shmid, -1);
-#else
-    pfn_t *free_pages = NULL;
-    size_t free_npages = 0;
-    uint64_t flags = spin_lock_irqsave(&g_shm_lock);
-    if (shmid >= 0 && shmid < SYSV_SHM_MAX && g_shm[shmid].used) {
-        if (g_shm[shmid].nattach > 0)
-            g_shm[shmid].nattach--;
-        if (g_shm[shmid].marked_delete && g_shm[shmid].nattach == 0)
-            sysv_shm_free_locked(shmid, &free_pages, &free_npages);
-    }
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    sysv_shm_free_pages(free_pages, free_npages);
-#endif
 }
 
 int sysv_shm_ref_attach(int shmid)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     return a20_sysv_shm_ref_txn(g_shm, NULL, shmid, 1);
-#else
-    uint64_t flags = spin_lock_irqsave(&g_shm_lock);
-    if (shmid < 0 || shmid >= SYSV_SHM_MAX || !g_shm[shmid].used) {
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -EINVAL;
-    }
-    g_shm[shmid].nattach++;
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    return 0;
-#endif
 }
 
 int sysv_shm_get(int key, size_t size, int shmflg)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     return a20_sysv_shm_get_txn(g_shm, NULL, key, size, shmflg);
-#else
-    uint64_t flags = spin_lock_irqsave(&g_shm_lock);
-
-    if (key != 0 && !(shmflg & IPC_CREAT)) {
-        for (int i = 0; i < SYSV_SHM_MAX; i++) {
-            if (g_shm[i].used && g_shm[i].namespace_ino == resource_ns_ino(PROCNS_IPC) && !g_shm[i].marked_delete && g_shm[i].key == key) {
-                if (size > g_shm[i].size) {
-                    spin_unlock_irqrestore(&g_shm_lock, flags);
-                    return -EINVAL;
-                }
-                spin_unlock_irqrestore(&g_shm_lock, flags);
-                return i;
-            }
-        }
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -ENOENT;
-    }
-
-    if (key != 0) {
-        for (int i = 0; i < SYSV_SHM_MAX; i++) {
-            if (g_shm[i].used && g_shm[i].namespace_ino == resource_ns_ino(PROCNS_IPC) && !g_shm[i].marked_delete && g_shm[i].key == key) {
-                if (size > g_shm[i].size) {
-                    spin_unlock_irqrestore(&g_shm_lock, flags);
-                    return -EINVAL;
-                }
-                if (shmflg & IPC_EXCL) {
-                    spin_unlock_irqrestore(&g_shm_lock, flags);
-                    return -EEXIST;
-                }
-                spin_unlock_irqrestore(&g_shm_lock, flags);
-                return i;
-            }
-        }
-    }
-
-    if (size == 0) {
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -EINVAL;
-    }
-    if (size > SHM_MAX_PAGES * PAGE_SIZE) {
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -ENOMEM;
-    }
-    size_t npages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (npages > SHM_MAX_PAGES) {
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -ENOMEM;
-    }
-
-    int slot = -1;
-    for (int i = 0; i < SYSV_SHM_MAX; i++) {
-        if (!g_shm[i].used) {
-            slot = i;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    if (slot < 0)
-        return -ENOSPC;
-
-    pfn_t *pages = sysv_shm_alloc_pages(npages);
-    if (!pages)
-        return -ENOMEM;
-
-    flags = spin_lock_irqsave(&g_shm_lock);
-    if (key != 0) {
-        for (int i = 0; i < SYSV_SHM_MAX; i++) {
-            if (g_shm[i].used && g_shm[i].namespace_ino == resource_ns_ino(PROCNS_IPC) && !g_shm[i].marked_delete && g_shm[i].key == key) {
-                size_t existing_size = g_shm[i].size;
-                int existing_id = i;
-                spin_unlock_irqrestore(&g_shm_lock, flags);
-                sysv_shm_free_pages(pages, npages);
-                if (size > existing_size)
-                    return -EINVAL;
-                return (shmflg & IPC_EXCL) ? -EEXIST : existing_id;
-            }
-        }
-    }
-    if (g_shm[slot].used) {
-        for (slot = 0; slot < SYSV_SHM_MAX; slot++)
-            if (!g_shm[slot].used)
-                break;
-        if (slot >= SYSV_SHM_MAX) {
-            spin_unlock_irqrestore(&g_shm_lock, flags);
-            sysv_shm_free_pages(pages, npages);
-            return -ENOSPC;
-        }
-    }
-    g_shm[slot].used = 1;
-    g_shm[slot].namespace_ino = resource_ns_ino(PROCNS_IPC);
-    g_shm[slot].marked_delete = 0;
-    g_shm[slot].key = key;
-    g_shm[slot].size = npages * PAGE_SIZE;
-    g_shm[slot].pages = pages;
-    g_shm[slot].npages = npages;
-    g_shm[slot].nattach = 0;
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    return slot;
-#endif
 }
 
 int sysv_shm_size(int shmid, size_t *size)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     return a20_sysv_shm_size_txn(g_shm, NULL, shmid, size);
-#else
-    if (!size) return -EINVAL;
-    uint64_t flags = spin_lock_irqsave(&g_shm_lock);
-    if (shmid < 0 || shmid >= SYSV_SHM_MAX || (!g_shm[shmid].used || g_shm[shmid].namespace_ino != resource_ns_ino(PROCNS_IPC))) {
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -EINVAL;
-    }
-    *size = g_shm[shmid].size;
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    return 0;
-#endif
 }
 
 uint64_t sysv_shm_at(int shmid, uint64_t shmaddr, int shmflg)
 {
-    (void)shmflg;
+    int readonly = (shmflg & SHM_RDONLY) != 0;
 
     task_t *t = proc_current();
     if (!t || !t->mm) return (uint64_t)-EINVAL;
 
-#ifdef CONFIG_SYSV_SHM_RUST
-    if (a20_sysv_shm_attach_txn(g_shm, NULL, shmid) < 0)
-#else
-    if (sysv_shm_ref_attach(shmid) < 0)
-#endif
-        return (uint64_t)-EINVAL;
+    int attach_rc = a20_sysv_shm_attach_txn(g_shm, NULL, shmid, shmflg);
+    if (attach_rc < 0)
+        return (uint64_t)(int64_t)attach_rc;
     uint64_t lk = spin_lock_irqsave(&g_shm_lock);
     if (shmid < 0 || shmid >= SYSV_SHM_MAX ||
         (!g_shm[shmid].used || g_shm[shmid].namespace_ino != resource_ns_ino(PROCNS_IPC))) {
@@ -360,7 +225,9 @@ uint64_t sysv_shm_at(int shmid, uint64_t shmaddr, int shmflg)
     size_t shm_size = g_shm[shmid].size;
     spin_unlock_irqrestore(&g_shm_lock, lk);
 
-    uint64_t vm_flags = VM_SHARED | VM_READ | VM_WRITE | VM_SYSV_SHM;
+    uint64_t vm_flags = VM_SHARED | VM_READ | VM_SYSV_SHM;
+    if (!readonly)
+        vm_flags |= VM_WRITE;
     uint64_t flags = mm_vm_flags_to_pte_flags(vm_flags);
 
     uint64_t addr = shmaddr;
@@ -398,6 +265,11 @@ uint64_t sysv_shm_at(int shmid, uint64_t shmaddr, int shmflg)
     vma->start = addr;
     vma->end = addr + shm_size;
     vma->vm_flags = vm_flags;
+    /* SHM_RDONLY is an attach-time grant, not a starting point: mprotect must
+     * not be able to promote this mapping back to writable.  A read-write
+     * attach may still drop and re-add write/read, but this SysV path has no
+     * SHM_EXEC, so execute is outside the grant. */
+    vma->max_prot = readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
     vma->pte_flags = flags;
     vma->file = NULL;
     vma->sysv_shmid = shmid;
@@ -432,135 +304,15 @@ int sysv_shm_detach(const void *shmaddr)
 
 int sysv_shm_control(int shmid, int cmd, void *buf)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     return a20_sysv_shm_control_txn(g_shm, NULL, shmid, cmd, buf);
-#else
-    uint64_t flags = spin_lock_irqsave(&g_shm_lock);
-    if (shmid < 0 || shmid >= SYSV_SHM_MAX || (!g_shm[shmid].used || g_shm[shmid].namespace_ino != resource_ns_ino(PROCNS_IPC))) {
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return -EINVAL;
-    }
-
-    cmd &= ~IPC_64_BIT;
-
-    if (cmd == IPC_RMID) {
-        pfn_t *pages = NULL;
-        size_t npages = 0;
-        if (g_shm[shmid].nattach > 0) {
-            g_shm[shmid].marked_delete = 1;
-            spin_unlock_irqrestore(&g_shm_lock, flags);
-            return 0;
-        }
-        sysv_shm_free_locked(shmid, &pages, &npages);
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        sysv_shm_free_pages(pages, npages);
-        return 0;
-    }
-
-    if ((cmd == IPC_STAT || cmd == SHM_STAT || cmd == SHM_STAT_ANY) && buf) {
-        task_t *cur = proc_current();
-        int pid = cur ? cur->pid : 0;
-        int key = g_shm[shmid].key;
-        size_t segsz = g_shm[shmid].size;
-        unsigned long nattch = (unsigned long)g_shm[shmid].nattach;
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        /*
-         * Byte-exact replica of musl's `struct shmid_ds` (112 bytes).  Field
-         * offsets, which the anonymous members below are arranged to produce:
-         *
-         *    0  perm.k        key_t   int    4
-         *    4  perm.u        uid_t          4
-         *    8  perm.g        gid_t          4
-         *   12  perm.cu       uid_t          4
-         *   16  perm.cg       gid_t          4
-         *   20  perm.m        mode_t         4
-         *   24  perm.s        int            4   (musl __ipc_perm_seq)
-         *   28                implicit 4-byte pad to reach the long alignment
-         *   32  perm.p1       long           8   (musl __pad1)
-         *   40  perm.p2       long           8   (musl __pad2)   -> perm = 48
-         *   48  segsz         size_t         8
-         *   56  at            time_t         8   (shm_atime)
-         *   64  dt            time_t         8   (shm_dtime)
-         *   72  ct            time_t         8   (shm_ctime)
-         *   80  cpid          pid_t          4
-         *   84  lpid          pid_t          4
-         *   88  nattch        unsigned long  8
-         *   96  pad1          unsigned long  8
-         *  104  pad2          unsigned long  8
-         *
-         * The three timestamps and both pad slots are reported as 0 because
-         * this implementation does not track them; musl and glibc only read
-         * them, so leaving them zeroed is safe.  The pad slots must stay in the
-         * struct: they are part of the userspace layout, and dropping them
-         * would move nothing (they are last) but dropping perm.p1/p2 would
-         * shift segsz and corrupt the whole reply.
-         */
-        struct {
-            struct { int k; unsigned u,g,cu,cg; unsigned m; int s; long p1,p2; } perm;
-            size_t segsz;
-            long at, dt, ct;
-            int cpid, lpid;
-            unsigned long nattch, pad1, pad2;
-        } ds;
-        memset(&ds, 0, sizeof(ds));
-        ds.perm.k = key;
-        ds.perm.u = 0;
-        ds.perm.g = 0;
-        ds.perm.cu = 0;
-        ds.perm.cg = 0;
-        ds.perm.m = 0666;
-        ds.perm.s = shmid;
-        ds.segsz = segsz;
-        ds.cpid = pid;
-        ds.lpid = pid;
-        ds.nattch = nattch;
-        if (copy_to_user(buf, &ds, sizeof(ds)) < 0)
-            return -EFAULT;
-        return 0;
-    }
-
-    if (cmd == SHM_INFO && buf) {
-        sysv_shminfo_t info;
-        memset(&info, 0, sizeof(info));
-        spin_unlock_irqrestore(&g_shm_lock, flags);
-        return copy_to_user(buf, &info, sizeof(info)) < 0 ? -EFAULT : 0;
-    }
-
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    return 0;
-#endif
 }
 
 int sysv_shm_count(void)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     return a20_sysv_shm_count_txn(g_shm, NULL);
-#else
-    int n = 0;
-    uint64_t flags = spin_lock_irqsave(&g_shm_lock);
-    for (int i = 0; i < SYSV_SHM_MAX; i++)
-        if (g_shm[i].used && g_shm[i].namespace_ino == resource_ns_ino(PROCNS_IPC))
-            n++;
-    spin_unlock_irqrestore(&g_shm_lock, flags);
-    return n;
-#endif
 }
 
 void sysv_shm_namespace_destroy(uint64_t ino)
 {
-#ifdef CONFIG_SYSV_SHM_RUST
     a20_sysv_shm_namespace_destroy_txn(g_shm, NULL, ino);
-#else
-    for (int i = 0; i < SYSV_SHM_MAX; i++) {
-        pfn_t *pages = NULL;
-        size_t npages = 0;
-        uint64_t irq = spin_lock_irqsave(&g_shm_lock);
-        if (g_shm[i].used && g_shm[i].namespace_ino == ino) {
-            g_shm[i].marked_delete = 1;
-            if (!g_shm[i].nattach) sysv_shm_free_locked(i, &pages, &npages);
-        }
-        spin_unlock_irqrestore(&g_shm_lock, irq);
-        sysv_shm_free_pages(pages, npages);
-    }
-#endif
 }

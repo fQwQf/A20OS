@@ -7,6 +7,7 @@
 #include "abi/linux/stat_abi.h"
 #include "fs/devfs.h"
 #include "proc/proc_internal.h"
+#include "security/audit.h"
 
 static uint32_t user_visible_mode(uint32_t mode) {
     return mode;
@@ -351,9 +352,11 @@ int64_t sys_statx(int dirfd, const char *path, int flags, unsigned mask, void *b
         *(uint32_t *)(stx + 120) = (uint32_t)kst.st_mtime_nsec;
     }
 
-    u32[32] = (uint32_t)(kst.st_rdev >> 8);
+    u32[32] = (uint32_t)((kst.st_rdev >> 8) & 0xfff) |
+              (uint32_t)((kst.st_rdev >> 32) & 0xfffff000);
     u32[33] = (uint32_t)(kst.st_rdev & 0xff) | (uint32_t)((kst.st_rdev >> 12) & 0xffffff00);
-    u32[34] = (uint32_t)(kst.st_dev >> 8);
+    u32[34] = (uint32_t)((kst.st_dev >> 8) & 0xfff) |
+              (uint32_t)((kst.st_dev >> 32) & 0xfffff000);
     u32[35] = (uint32_t)(kst.st_dev & 0xff) | (uint32_t)((kst.st_dev >> 12) & 0xffffff00);
 
     if (copy_to_user(buf, stx, 256) < 0) return -EFAULT;
@@ -440,22 +443,56 @@ int64_t sys_fstatfs(int fd, void *buf) {
     return arch_copy_statfs64_to_user(buf, &st) < 0 ? -EFAULT : 0;
 }
 
+static int64_t audit_mount_result(int64_t r, const char *target,
+                                  const char *fstype)
+{
+    sec_audit_log(SEC_AUDIT_MOUNT, r < 0 ? (int32_t)r : 0,
+                  sec_audit_hash(target), sec_audit_hash(fstype));
+    return r;
+}
+
+static int64_t audit_umount_result(int64_t r, const char *target,
+                                   uint64_t flags)
+{
+    sec_audit_log(SEC_AUDIT_UMOUNT, r < 0 ? (int32_t)r : 0,
+                  sec_audit_hash(target), flags);
+    return r;
+}
+
 int64_t sys_mount(const char *src, const char *target,
                    const char *fstype, int flags, const char *data) {
-    if (!target || !fstype) return -EFAULT;
-    char ksrc[MAX_PATH_LEN], ktarget[MAX_PATH_LEN], kfstype[32];
-    char kdata[256];
+    /* Mounting is a host-global namespace operation.  The dispatcher below
+     * had no authority check at all, so any process could mount a filesystem
+     * (or remount an existing one) over any directory. */
+    task_t *mt = proc_current();
+    if (!mt || !proc_has_cap(mt, CAP_SYS_ADMIN)) {
+        sec_audit_log(SEC_AUDIT_MOUNT, -EPERM, 0, 0);
+        return -EPERM;
+    }
+    if (!target || !fstype) {
+        sec_audit_log(SEC_AUDIT_MOUNT, -EFAULT, 0, 0);
+        return -EFAULT;
+    }
+    /* Keep only the mount attributes the VFS actually enforces.  Everything
+     * else (MS_BIND, MS_REMOUNT, MS_SILENT, ...) selects an operation or a
+     * policy this implementation does not have; letting those bits land in
+     * mount_t::flags would make them collide with future attribute bits. */
+    flags &= VFS_MOUNT_ATTR_MASK;
+    char ksrc[MAX_PATH_LEN] = {0}, ktarget[MAX_PATH_LEN] = {0}, kfstype[32] = {0};
+    char kdata[256] = {0};
     if (src) {
         long prp13 = user_path_strncpy(ksrc, src, MAX_PATH_LEN);
-    if (prp13 < 0) return prp13;
+    if (prp13 < 0) return audit_mount_result(prp13, ktarget, kfstype);
     } else {
         ksrc[0] = '\0';
     }
     long prp14 = user_path_strncpy(ktarget, target, MAX_PATH_LEN);
-    if (prp14 < 0) return prp14;
-    if (user_strncpy(kfstype, fstype, 32) < 0) return -EFAULT;
+    if (prp14 < 0) return audit_mount_result(prp14, ktarget, kfstype);
+    if (user_strncpy(kfstype, fstype, 32) < 0)
+        return audit_mount_result(-EFAULT, ktarget, kfstype);
     if (data) {
-        if (user_strncpy(kdata, data, sizeof(kdata)) < 0) return -EFAULT;
+        if (user_strncpy(kdata, data, sizeof(kdata)) < 0)
+            return audit_mount_result(-EFAULT, ktarget, kfstype);
     } else {
         kdata[0] = '\0';
     }
@@ -476,21 +513,34 @@ int64_t sys_mount(const char *src, const char *target,
     {
         char rooted[MAX_PATH_LEN];
         int pr = syscall_path_at(AT_FDCWD, ktarget, rooted, sizeof(rooted));
-        if (pr < 0) return pr;
+        if (pr < 0) return audit_mount_result(pr, ktarget, kfstype);
         strncpy(ktarget, rooted, sizeof(ktarget) - 1);
         ktarget[sizeof(ktarget) - 1] = '\0';
     }
-    return vfs_mount(ksrc, ktarget, kfstype, flags, kdata);
+    return audit_mount_result(
+        vfs_mount(ksrc, ktarget, kfstype, flags, kdata), ktarget, kfstype);
 }
 
 int64_t sys_umount2(const char *target, int flags) {
+    /* Unmounting tears down a host-global object; no unprivileged caller may
+     * name one, regardless of where it sits in the mount tree. */
+    task_t *ut = proc_current();
+    if (!ut || !proc_has_cap(ut, CAP_SYS_ADMIN)) {
+        sec_audit_log(SEC_AUDIT_UMOUNT, -EPERM, 0, 0);
+        return -EPERM;
+    }
     /* The Linux MNT_* bits map straight onto the VFS flags. */
-    if (flags & ~(VFS_UMOUNT_FORCE | VFS_UMOUNT_DETACH | VFS_UMOUNT_EXPIRE))
+    if (flags & ~(VFS_UMOUNT_FORCE | VFS_UMOUNT_DETACH | VFS_UMOUNT_EXPIRE)) {
+        sec_audit_log(SEC_AUDIT_UMOUNT, -EINVAL, 0, (uint64_t)(uint32_t)flags);
         return -EINVAL;
-    if (!target) return -EFAULT;
-    char ktarget[MAX_PATH_LEN];
+    }
+    if (!target) {
+        sec_audit_log(SEC_AUDIT_UMOUNT, -EFAULT, 0, (uint64_t)(uint32_t)flags);
+        return -EFAULT;
+    }
+    char ktarget[MAX_PATH_LEN] = {0};
     long prp15 = user_path_strncpy(ktarget, target, MAX_PATH_LEN);
-    if (prp15 < 0) return prp15;
+    if (prp15 < 0) return audit_umount_result(prp15, ktarget, flags);
     if (ktarget[0] != '/') {
         char abs[MAX_PATH_LEN];
         task_t *t = proc_current();
@@ -507,11 +557,12 @@ int64_t sys_umount2(const char *target, int flags) {
     {
         char rooted[MAX_PATH_LEN];
         int pr = syscall_path_at(AT_FDCWD, ktarget, rooted, sizeof(rooted));
-        if (pr < 0) return pr;
+        if (pr < 0) return audit_umount_result(pr, ktarget, flags);
         strncpy(ktarget, rooted, sizeof(ktarget) - 1);
         ktarget[sizeof(ktarget) - 1] = '\0';
     }
-    return vfs_umount_flags(ktarget, flags);
+    return audit_umount_result(vfs_umount_flags(ktarget, flags),
+                                ktarget, flags);
 }
 
 int64_t sys_utimensat(int dirfd, const char *path, void *times, int flags) {

@@ -21,6 +21,8 @@
 #include "fs/ext4_journal.h"
 #include "fs/page_cache.h"
 #include "ipc/objstats.h"
+#include "ipc/handle_table.h"
+#include "security/mls.h"
 #include "proc/proc.h"
 #include "proc/proc_internal.h"
 #include "proc/lifetime.h"
@@ -726,6 +728,13 @@ static int gen_pid_raw(int pid, struct a20_pid_raw *o)
     o->cap_prm = (uint64_t)t->cred.cap_permitted;
     o->cap_eff = (uint64_t)t->cred.cap_effective;
     o->cap_bnd = (uint64_t)t->cred.cap_bounding;
+    struct a20_ht_internal *mls_ht = task_get_a20_ht(t);
+    o->mls_clearance = mls_ht ? a20_ht_get_clearance(mls_ht) : 0;
+    o->mls_ceiling = t->policy.mls_ceiling_set
+                         ? t->policy.mls_ceiling
+                         : (mls_ht ? a20_ht_get_ceiling(mls_ht)
+                                   : mls_pack(MLS_LEVEL_MAX,
+                                              MLS_CATEGORY_MASK));
     uint32_t ng = 0;
     for (int i = 0; i < t->cred.ngroups && i < MAX_GROUPS && ng < 64; i++)
         o->groups[ng++] = (int32_t)t->cred.groups[i];
@@ -789,6 +798,16 @@ static int gen_pid_sessionid(int pid)
     return s;
 }
 
+static uint32_t gen_pid_loginuid(int pid)
+{
+    task_t *t = proc_find_get(pid);
+    uint32_t uid = t ? __atomic_load_n(&t->loginuid, __ATOMIC_RELAXED)
+                     : A20_LOGINUID_UNSET;
+    if (t)
+        proc_put(t);
+    return uid;
+}
+
 static uint64_t gen_pid_ns_ino(int pid, int kind)
 {
     task_t *t = proc_find_get(pid);
@@ -800,8 +819,10 @@ static uint64_t gen_pid_ns_ino(int pid, int kind)
     case 1: {
         uint64_t i = PIDNS_INIT_INO;
         if (t) {
-            pid_namespace_t *ns = (pid_namespace_t *)__atomic_load_n(
-                &t->pid_ns_for_children, __ATOMIC_ACQUIRE);
+            pid_namespace_t *ns = t->nsproxy
+                ? (pid_namespace_t *)__atomic_load_n(
+                      &t->nsproxy->pid_ns_for_children, __ATOMIC_ACQUIRE)
+                : NULL;
             i = ns ? ns->ino : PIDNS_INIT_INO;
         }
         ino = i;
@@ -819,8 +840,19 @@ static uint64_t gen_pid_ns_ino(int pid, int kind)
     return ino;
 }
 
+/* The initial namespace owns the backend device/route tables.  A non-initial
+ * namespace has its own software tables (visible through rtnetlink); returning
+ * the backend renderer here would leak the host interface list and routes. */
+static int netns_procfs_backend_visible(void)
+{
+    return resource_ns_is_initial(resource_ns_current(PROCNS_NET));
+}
+
 static int gen_format_helper(int which, char *buf, size_t size)
 {
+    if ((which == 13 || which == 14 || which == 15) &&
+        !netns_procfs_backend_visible())
+        return 0;
     switch (which) {
     case 1:
         coredump_get_pattern(buf, size);
@@ -1011,6 +1043,13 @@ static int gen_pid_auxv(int pid, unsigned char *buf, uint32_t cap)
     task_t *t = proc_find_get(pid);
     if (!t)
         return 0;
+    /* auxv contains the loader's stack hints and AT_RANDOM's address; it is
+     * process-private state, not public /proc metadata.  Use the same
+     * ptrace-style gate as environ. */
+    if (!proc_task_may_access(proc_current(), t)) {
+        proc_put(t);
+        return -EACCES;
+    }
     mm_struct_t *mm = proc_task_get_mm(t);
     if (!mm) {
         proc_put(t);
@@ -1083,6 +1122,7 @@ static const struct a20_procfs_gen g_procfs_gen = {
     .pid_str = gen_pid_str,
     .pid_io = gen_pid_io,
     .pid_sessionid = gen_pid_sessionid,
+    .pid_loginuid = gen_pid_loginuid,
     .pid_ns_ino = gen_pid_ns_ino,
     .format_helper = gen_format_helper,
     .hyp_selftest = gen_hyp_selftest,
@@ -1099,7 +1139,7 @@ static const struct a20_procfs_gen g_procfs_gen = {
     .net_snapshot = gen_net_snapshot,
     .net_snapshot_free = gen_net_snapshot_free,
 };
-_Static_assert(sizeof(g_procfs_gen) / sizeof(void *) == 58,
+_Static_assert(sizeof(g_procfs_gen) / sizeof(void *) == 59,
                "procfs content mirror: bridge table field count");
 
 int generate_content(pf_type_t type, int pid, char *buf, size_t bufsz)

@@ -94,6 +94,7 @@ typedef struct net_option_view {
     uint64_t   *send_timeout_ticks;
     int        *passcred;
     int        *ipv4_recv_pktinfo;
+    int        *ipv4_recv_tos;
     const int32_t *peer_pid;
     const int32_t *peer_uid;
     const int32_t *peer_gid;

@@ -2,6 +2,7 @@
 #include "syscall_impl.h"
 #include "proc/proc_internal.h"
 #include "proc/posix_timer.h"
+#include "proc/userns.h"
 
 /*
  * Linux ABI POSIX-timer surface — wire translation only.
@@ -49,6 +50,8 @@ typedef struct {
 #define ADJ_TICK               0x4000U
 #define ADJ_OFFSET_SINGLESHOT  0x8001U
 #define ADJ_OFFSET_SS_READ     0xa001U
+#define STA_UNSYNC             0x0040
+#define STA_NANO               0x2000
 #define ADJ_VALID_BASE_MODES   (ADJ_OFFSET | ADJ_FREQUENCY | ADJ_MAXERROR | \
                                 ADJ_ESTERROR | ADJ_STATUS | ADJ_TIMECONST | \
                                 ADJ_TAI | ADJ_SETOFFSET | ADJ_MICRO | \
@@ -60,19 +63,33 @@ static int posix_clock_is_realtime(int clk)
 }
 
 /* Persistent adjtimex state so repeated reads reflect prior writes. */
-static kernel_timex_t g_adjtimex_state;
-static int g_adjtimex_inited;
+static spinlock_t g_adjtimex_lock = SPINLOCK_INIT;
+static kernel_timex_t g_adjtimex_state = {
+    .maxerror = 16000000L,
+    .esterror = 16000000L,
+    .status = STA_UNSYNC,
+    .constant = 4,
+    .tick = 10000L,
+    .precision = 1L,
+    .tolerance = 500000L,
+};
 
-static void adjtimex_state_init(kernel_timex_t *tx)
+static int adjtimex_step(const kernel_timex_t *tx)
 {
-    memset(tx, 0, sizeof(*tx));
-    tx->maxerror = 16000000L;
-    tx->esterror = 16000000L;
-    tx->status   = 64; /* STA_UNSYNC */
-    tx->constant = 4;
-    tx->tick     = 10000L;
-    tx->precision = 1L;
-    tx->tolerance = 500000L;
+    const int64_t units = (tx->modes & ADJ_NANO) ? 1000000000LL : 1000000LL;
+    if (tx->time_usec < 0 || tx->time_usec >= units)
+        return -EINVAL;
+
+    uint64_t now[2];
+    timekeeping_get_realtime(now);
+    uint64_t nsec = now[1] + (uint64_t)tx->time_usec * (1000000000ULL / units);
+    int64_t sec;
+    if (now[0] > INT64_MAX ||
+        __builtin_add_overflow((int64_t)now[0], tx->time_sec, &sec) ||
+        __builtin_add_overflow(sec, (int64_t)(nsec / 1000000000ULL), &sec) ||
+        sec < 0)
+        return -EINVAL;
+    return timekeeping_set_realtime((uint64_t)sec, nsec % 1000000000ULL);
 }
 
 static uint64_t timeval_to_ticks(uint64_t sec, uint64_t usec)
@@ -319,78 +336,59 @@ int64_t sys_adjtimex(void *buf)
     kernel_timex_t tx;
     if (copy_from_user(&tx, buf, sizeof(tx)) < 0) return -EFAULT;
 
-    if (!g_adjtimex_inited) {
-        adjtimex_state_init(&g_adjtimex_state);
-        g_adjtimex_inited = 1;
-    }
-
     uint32_t modes = tx.modes;
     if (modes == 0x8000U) return -EINVAL;
     if (modes != 0 && modes != ADJ_OFFSET_SINGLESHOT && modes != ADJ_OFFSET_SS_READ &&
         (modes & ~ADJ_VALID_BASE_MODES))
         return -EINVAL;
     task_t *cur = proc_current();
-    if (modes && modes != ADJ_OFFSET_SS_READ && !proc_has_cap(cur, CAP_SYS_ADMIN))
+    if (modes && modes != ADJ_OFFSET_SS_READ &&
+        !userns_capable(cur, userns_init_ns(), CAP_SYS_TIME))
         return -EPERM;
-    if (modes == ADJ_TICK && (tx.tick < 9000 || tx.tick > 11000))
+    if (modes != ADJ_OFFSET_SS_READ && modes != ADJ_OFFSET_SINGLESHOT &&
+        (modes & ADJ_TICK) && (tx.tick < 9000 || tx.tick > 11000))
         return -EINVAL;
 
+    uint64_t flags = spin_lock_irqsave(&g_adjtimex_lock);
     if (modes && modes != ADJ_OFFSET_SS_READ && modes != ADJ_OFFSET_SINGLESHOT) {
+        if (modes & ADJ_SETOFFSET) {
+            int ret = adjtimex_step(&tx);
+            if (ret < 0) {
+                spin_unlock_irqrestore(&g_adjtimex_lock, flags);
+                return ret;
+            }
+        }
         if (modes & ADJ_MAXERROR)   g_adjtimex_state.maxerror  = tx.maxerror;
         if (modes & ADJ_ESTERROR)   g_adjtimex_state.esterror  = tx.esterror;
-        if (modes & ADJ_STATUS)     g_adjtimex_state.status    = tx.status;
+        if (modes & ADJ_STATUS)     g_adjtimex_state.status =
+            (tx.status & ~STA_NANO) | (g_adjtimex_state.status & STA_NANO);
+        if (modes & ADJ_MICRO)      g_adjtimex_state.status   &= ~STA_NANO;
+        if (modes & ADJ_NANO)       g_adjtimex_state.status   |= STA_NANO;
         if (modes & ADJ_TIMECONST)  g_adjtimex_state.constant  = tx.constant;
-        if (modes & ADJ_TAI)        g_adjtimex_state.tai       = tx.tai;
+        if (modes & ADJ_TAI)        g_adjtimex_state.tai       = tx.constant;
         if (modes & ADJ_TICK)       g_adjtimex_state.tick      = tx.tick;
         if (modes & ADJ_FREQUENCY)  g_adjtimex_state.freq      = tx.freq;
         if (modes & ADJ_OFFSET)     g_adjtimex_state.offset    = tx.offset;
-        if (modes & ADJ_SETOFFSET) {
-            g_adjtimex_state.offset = tx.offset;
-            uint64_t ts[2];
-            timekeeping_get_realtime(ts);
-            int64_t delta_usec = tx.offset;
-            if (delta_usec > 0) {
-                ts[0] += (uint64_t)delta_usec / 1000000ULL;
-                ts[1] += (uint64_t)(delta_usec % 1000000ULL) * 1000ULL;
-            } else {
-                uint64_t abs_usec = (uint64_t)(-delta_usec);
-                uint64_t delta_sec = abs_usec / 1000000ULL;
-                uint64_t delta_nsec = (abs_usec % 1000000ULL) * 1000ULL;
-                if (ts[1] >= delta_nsec) {
-                    ts[1] -= delta_nsec;
-                } else if (ts[0] > 0) {
-                    ts[0]--;
-                    ts[1] = ts[1] + 1000000000ULL - delta_nsec;
-                }
-                if (ts[0] >= delta_sec)
-                    ts[0] -= delta_sec;
-                else
-                    ts[0] = 0;
-            }
-            if (ts[1] >= 1000000000ULL) {
-                ts[0] += ts[1] / 1000000000ULL;
-                ts[1] %= 1000000000ULL;
-            }
-            timekeeping_set_realtime(ts[0], ts[1]);
-            g_adjtimex_state.offset = 0;
-        }
-        g_adjtimex_state.modes = modes;
     }
 
-    uint64_t now = timer_get_ticks();
-    g_adjtimex_state.time_sec  = (int64_t)(now / TICKS_PER_SEC);
-    g_adjtimex_state.time_usec = (int64_t)((now % TICKS_PER_SEC) * 1000000ULL / TICKS_PER_SEC);
+    uint64_t now[2];
+    timekeeping_get_realtime(now);
+    tx = g_adjtimex_state;
+    spin_unlock_irqrestore(&g_adjtimex_lock, flags);
 
+    tx.modes = modes;
+    tx.time_sec = (int64_t)now[0];
+    tx.time_usec = (int64_t)((tx.status & STA_NANO) ? now[1] : now[1] / 1000ULL);
     if (modes == ADJ_OFFSET_SS_READ || modes == ADJ_OFFSET_SINGLESHOT)
-        g_adjtimex_state.offset = 0;
+        tx.offset = 0;
 
-    if (copy_to_user(buf, &g_adjtimex_state, sizeof(g_adjtimex_state)) < 0)
+    if (copy_to_user(buf, &tx, sizeof(tx)) < 0)
         return -EFAULT;
     /* Return NTP synchronization state (not an error code):
      * TIME_OK(0), TIME_INS(1), TIME_DEL(2), TIME_OOP(3),
      * TIME_WAIT(4), TIME_ERROR(5).
      * STA_UNSYNC(0x40) means clock is not synchronized -> TIME_ERROR(5). */
-    if (g_adjtimex_state.status & 0x40U) /* STA_UNSYNC */
+    if (tx.status & STA_UNSYNC)
         return 5; /* TIME_ERROR */
     return 0; /* TIME_OK */
 }

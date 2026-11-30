@@ -84,7 +84,7 @@ struct a20_mprotect_rec {
     uintptr_t end;
     uint64_t  vm_flags;
     uintptr_t pte_flags;
-    uint32_t  vmar_cap;
+    uint32_t  max_prot;
     uint32_t  reserved;
 };
 struct a20_mprotect_leaf {
@@ -147,7 +147,7 @@ int a20_mprotect_record_from(const void *mm_ptr, uintptr_t va,
         out->end = v->end;
         out->vm_flags = v->vm_flags;
         out->pte_flags = v->pte_flags;
-        out->vmar_cap = v->vmar_cap;
+        out->max_prot = v->max_prot;
         return 1;
     }
     return 0;
