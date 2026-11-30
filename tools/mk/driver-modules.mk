@@ -262,7 +262,8 @@ $(DRVMOD_BUILD_DIR)/ps2.a20drv: $(DRVMOD_DIR)/ps2.c kernel/drivers/input/ps2.c k
 
 $(DRVMOD_BUILD_DIR)/vinput-probe.a20drv: $(DRVMOD_DIR)/vinput_probe.c \
 		kernel/include/drvmod/drvmod.h kernel/include/drivers/dual/drv_env.h \
-		kernel/include/drivers/dual/virtio_input.h kernel/include/drivers/dual/virtio_mmio.h
+		kernel/include/drivers/dual/virtio_input.h kernel/include/drivers/dual/virtio_mmio.h \
+		kernel/include/drivers/virtio_ids.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 

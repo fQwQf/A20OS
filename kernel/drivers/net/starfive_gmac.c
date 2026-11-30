@@ -188,10 +188,16 @@ typedef struct {
     mutex_t control_lock;
     spinlock_t lock;
 
-    dma_desc_t tx_desc[GMAC_DESC_NUM] ALIGNED(64);
-    dma_desc_t rx_desc[GMAC_DESC_NUM] ALIGNED(64);
-    uint8_t    tx_buf[GMAC_DESC_NUM][GMAC_BUF_SIZE] ALIGNED(64);
-    uint8_t    rx_buf[GMAC_DESC_NUM][GMAC_BUF_SIZE] ALIGNED(64);
+    /* Rings and payload buffers are one device DMA allocation.  Descriptor
+     * and tail-pointer addresses are derived from ring_dma_base plus an
+     * offset instead of translating their kernel virtual addresses. */
+    struct driver_dma_buffer *ring_dma;
+    void      *ring_mem;
+    uint64_t   ring_dma_base;
+    dma_desc_t *tx_desc;
+    dma_desc_t *rx_desc;
+    uint8_t   (*tx_buf)[GMAC_BUF_SIZE];
+    uint8_t   (*rx_buf)[GMAC_BUF_SIZE];
 
     uint32_t   tx_busy;
     uint32_t   tx_clean;
@@ -225,6 +231,50 @@ static starfive_gmac_priv_t *gmac_alloc_instance(device_t *owner)
         }
     }
     return NULL;
+}
+
+static inline uint64_t gmac_dma_addr(const starfive_gmac_priv_t *priv,
+                                     const void *ptr) {
+    return priv->ring_dma_base + ((const uint8_t *)ptr -
+                                  (const uint8_t *)priv->ring_mem);
+}
+
+static void gmac_free_rings(starfive_gmac_priv_t *priv) {
+    if (priv->ring_dma)
+        driver_dma_buffer_put(priv->ring_dma);
+    priv->ring_dma = NULL;
+    priv->ring_mem = NULL;
+    priv->ring_dma_base = 0;
+    priv->tx_desc = NULL;
+    priv->rx_desc = NULL;
+    priv->tx_buf = NULL;
+    priv->rx_buf = NULL;
+}
+
+static int gmac_alloc_rings(device_t *dev, starfive_gmac_priv_t *priv) {
+    size_t desc_bytes = sizeof(dma_desc_t) * GMAC_DESC_NUM;
+    size_t buf_bytes = GMAC_BUF_SIZE * GMAC_DESC_NUM;
+    size_t total = desc_bytes * 2U + buf_bytes * 2U + 64U * 4U;
+    struct driver_dma_buffer *dma;
+    int rc = driver_dma_buffer_create(dev, total, 64, &dma);
+    if (rc)
+        return rc;
+    uint8_t *raw = driver_dma_buffer_data(dma);
+    memset(raw, 0, total);
+    priv->ring_dma = dma;
+    priv->ring_mem = raw;
+    priv->ring_dma_base = driver_dma_buffer_address(dma);
+    uint8_t *p = raw;
+    p = (uint8_t *)(((uintptr_t)p + 63U) & ~(uintptr_t)63U);
+    priv->tx_desc = (dma_desc_t *)p;
+    p += desc_bytes;
+    priv->rx_desc = (dma_desc_t *)p;
+    p += desc_bytes;
+    p = (uint8_t *)(((uintptr_t)p + 63U) & ~(uintptr_t)63U);
+    priv->tx_buf = (uint8_t (*)[GMAC_BUF_SIZE])p;
+    p += buf_bytes;
+    priv->rx_buf = (uint8_t (*)[GMAC_BUF_SIZE])p;
+    return 0;
 }
 
 static inline uint32_t gmac_read(uintptr_t base, uint32_t off) {
@@ -310,15 +360,15 @@ static int gmac_phy_ext_write(starfive_gmac_priv_t *priv, int phy_addr,
  * DMA Descriptor Management
  * ============================================================ */
 static void gmac_init_desc(uintptr_t base, starfive_gmac_priv_t *priv) {
-    memset(priv->tx_desc, 0, sizeof(priv->tx_desc));
-    memset(priv->rx_desc, 0, sizeof(priv->rx_desc));
+    memset(priv->tx_desc, 0, sizeof(dma_desc_t) * GMAC_DESC_NUM);
+    memset(priv->rx_desc, 0, sizeof(dma_desc_t) * GMAC_DESC_NUM);
 
-    paddr_t tx_desc_pa = va_to_pa((const void *)priv->tx_desc);
-    paddr_t rx_desc_pa = va_to_pa((const void *)priv->rx_desc);
+    uint64_t tx_desc_pa = gmac_dma_addr(priv, priv->tx_desc);
+    uint64_t rx_desc_pa = gmac_dma_addr(priv, priv->rx_desc);
 
     for (int i = 0; i < GMAC_DESC_NUM; i++) {
-        paddr_t tx_buf_pa = va_to_pa((const void *)priv->tx_buf[i]);
-        paddr_t rx_buf_pa = va_to_pa((const void *)priv->rx_buf[i]);
+        uint64_t tx_buf_pa = gmac_dma_addr(priv, priv->tx_buf[i]);
+        uint64_t rx_buf_pa = gmac_dma_addr(priv, priv->rx_buf[i]);
 
         /* des0/des1 are the low and high halves of the buffer address.  A
          * transmit descriptor starts with OWN clear -- the CPU owns it and
@@ -338,13 +388,16 @@ static void gmac_init_desc(uintptr_t base, starfive_gmac_priv_t *priv) {
         priv->rx_desc[i].des2 = 0;
         priv->rx_desc[i].des3 = DESC3_OWN | DESC3_BUF1V;
     }
-    dma_sync_for_device(priv->rx_buf, sizeof(priv->rx_buf));
-    dma_sync_for_device(priv->tx_desc, sizeof(priv->tx_desc));
-    dma_sync_for_device(priv->rx_desc, sizeof(priv->rx_desc));
+    dma_sync_for_device(priv->rx_buf,
+                        sizeof(uint8_t) * GMAC_BUF_SIZE * GMAC_DESC_NUM);
+    dma_sync_for_device(priv->tx_desc,
+                        sizeof(dma_desc_t) * GMAC_DESC_NUM);
+    dma_sync_for_device(priv->rx_desc,
+                        sizeof(dma_desc_t) * GMAC_DESC_NUM);
 
     /* The descriptor-list base is a 64-bit *physical* address written as a
-     * low/high pair, which is why it has to go through va_to_pa() and not the
-     * kernel virtual address. */
+     * low/high pair, which is why it comes from the ring allocation's DMA
+     * base rather than the kernel virtual address. */
     gmac_write(base, DMA_CH0_TXDESC_LIST_ADDR, (uint32_t)tx_desc_pa);
     gmac_write(base, DMA_CH0_TXDESC_LIST_HADDR,
                (uint32_t)((uint64_t)tx_desc_pa >> 32));
@@ -611,7 +664,7 @@ int starfive_gmac_send(uintptr_t base, const void *pkt, size_t len)
     dma_sync_for_device(priv->tx_buf[idx], len);
     /* Writeback may replace address words (e.g. timestamps). Always rebuild
      * the read format before handing the descriptor back to the DMA. */
-    uint64_t buffer = va_to_pa(priv->tx_buf[idx]);
+    uint64_t buffer = gmac_dma_addr(priv, priv->tx_buf[idx]);
     desc->des0 = (uint32_t)buffer;
     desc->des1 = (uint32_t)(buffer >> 32);
     desc->des2 = (uint32_t)len;
@@ -621,7 +674,8 @@ int starfive_gmac_send(uintptr_t base, const void *pkt, size_t len)
     uint32_t next = (idx + 1) % GMAC_DESC_NUM;
     /* List HADDR supplies the upper bits. Probe excludes a ring that crosses
      * its 4-GiB low-tail window, not a valid ring above 4 GiB. */
-    gmac_write(base, DMA_CH0_TXDESC_TAIL_PTR, (uint32_t)va_to_pa(&priv->tx_desc[next]));
+    gmac_write(base, DMA_CH0_TXDESC_TAIL_PTR,
+                   (uint32_t)gmac_dma_addr(priv, &priv->tx_desc[next]));
     priv->tx_pending++;
     priv->tx_busy = next;
     spin_unlock_irqrestore(&priv->lock, flags);
@@ -662,14 +716,15 @@ int starfive_gmac_recv(uintptr_t base, void *buf, size_t maxlen)
         result = (int)len;
     }
     dma_sync_for_device(priv->rx_buf[idx], GMAC_BUF_SIZE);
-    uint64_t buffer = va_to_pa(priv->rx_buf[idx]);
+    uint64_t buffer = gmac_dma_addr(priv, priv->rx_buf[idx]);
     desc->des0 = (uint32_t)buffer;
     desc->des1 = (uint32_t)(buffer >> 32);
     desc->des2 = 0;
     __sync_synchronize();
     desc->des3 = DESC3_OWN | DESC3_BUF1V;
     dma_sync_for_device(desc, sizeof(*desc));
-    gmac_write(base, DMA_CH0_RXDESC_TAIL_PTR, (uint32_t)va_to_pa(desc));
+    gmac_write(base, DMA_CH0_RXDESC_TAIL_PTR,
+                   (uint32_t)gmac_dma_addr(priv, desc));
     priv->rx_busy = (idx + 1) % GMAC_DESC_NUM;
     spin_unlock_irqrestore(&priv->lock, flags);
     return result;
@@ -777,15 +832,16 @@ out:
 static void starfive_gmac_release(void *context)
 {
     /* Final devres release follows successful stop, class drain and remove. */
-    memset(context, 0, sizeof(starfive_gmac_priv_t));
+    starfive_gmac_priv_t *priv = context;
+    gmac_free_rings(priv);
+    memset(priv, 0, sizeof(*priv));
 }
 
-static int gmac_ring_address_ok(device_t *dev, const void *ring, size_t bytes)
+static int gmac_ring_address_ok(device_t *dev, uint64_t address, size_t bytes)
 {
-    uint64_t first = va_to_pa(ring);
-    if (!dma_range_ok(dev, first, bytes))
+    if (!dma_range_ok(dev, address, bytes))
         return 0;
-    return (first >> 32) == ((first + bytes - 1) >> 32);
+    return (address >> 32) == ((address + bytes - 1) >> 32);
 }
 
 static int starfive_gmac_driver_probe(device_t *dev) {
@@ -823,10 +879,17 @@ static int starfive_gmac_driver_probe(device_t *dev) {
     ret = dma_set_mask(dev, (1ULL << address_bits) - 1);
     if (ret)
         return ret;
-    if (!gmac_ring_address_ok(dev, priv->tx_desc, sizeof(priv->tx_desc)) ||
-        !gmac_ring_address_ok(dev, priv->rx_desc, sizeof(priv->rx_desc)) ||
-        !dma_range_ok(dev, va_to_pa(priv->tx_buf), sizeof(priv->tx_buf)) ||
-        !dma_range_ok(dev, va_to_pa(priv->rx_buf), sizeof(priv->rx_buf)))
+    ret = gmac_alloc_rings(dev, priv);
+    if (ret)
+        return ret;
+    if (!gmac_ring_address_ok(dev, gmac_dma_addr(priv, priv->tx_desc),
+                              sizeof(dma_desc_t) * GMAC_DESC_NUM) ||
+        !gmac_ring_address_ok(dev, gmac_dma_addr(priv, priv->rx_desc),
+                              sizeof(dma_desc_t) * GMAC_DESC_NUM) ||
+        !dma_range_ok(dev, gmac_dma_addr(priv, priv->tx_buf),
+                      GMAC_BUF_SIZE * GMAC_DESC_NUM) ||
+        !dma_range_ok(dev, gmac_dma_addr(priv, priv->rx_buf),
+                      GMAC_BUF_SIZE * GMAC_DESC_NUM))
         return -ERANGE;
     mutex_lock(&priv->control_lock);
     ret = starfive_gmac_hw_init(priv);

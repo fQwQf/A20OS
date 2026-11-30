@@ -20,6 +20,21 @@ static inline uint32_t iommu_pci_id(uint16_t segment, uint16_t requester)
     return ((uint32_t)segment << 16) | requester;
 }
 
+/* Provider route check: the firmware/controller segment must match the
+ * segment carried in the full requester identity.  Providers that own one
+ * hardware unit use this to reject other domains instead of masking the
+ * high half to zero. */
+static inline bool iommu_pci_id_matches_segment(uint16_t segment,
+                                                uint32_t pci_id)
+{
+    return (uint16_t)(pci_id >> 16) == segment;
+}
+
+static inline uint16_t iommu_pci_id_requester(uint32_t pci_id)
+{
+    return (uint16_t)pci_id;
+}
+
 /* A built-in PCI provider owns a firmware-defined segment/requester route.
  * Map and unmap return only after IOTLB sync. On an uncertain invalidation,
  * the provider retains backing references and blocks the requester. */

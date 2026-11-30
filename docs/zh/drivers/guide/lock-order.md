@@ -357,7 +357,7 @@ buffer 分配不取核心 lifecycle mutex，只用既有设备引用/registry �
 
 ### 可失败的驱动退出
 
-`g_driver_core_ops` 仍是 lifecycle mutex，`g_driver_core_lock` 仅在数组/claim 变更时持有；quiesce/remove/class drain 与 bus 通知不持 registry spinlock。驱动退出和设备递归移除的意图栈只在 lifecycle mutex 下读写，不分配公开生命周期对象。正在退出的驱动拒绝新匹配，正在移除的 provider/parent 链拒绝新消费关系；递归退出同一对象返回 `-EBUSY`。
+`g_driver_core_ops` 仍是 registry lifecycle mutex，`g_driver_core_lock` 仅在数组/claim 变更时持有；probe、quiesce、class drain 与 remove 回调执行期间释放 registry mutex，改由每设备 `lifecycle_lock` 串行化同一对象。驱动退出和设备递归移除的意图栈由短持有的 `g_withdrawal_records_lock` / `g_removal_records_lock` 保护，不分配公开生命周期对象；可并行 probe/remove 的不同设备不会互相覆盖栈。正在退出的驱动拒绝新匹配，正在移除的 provider/parent 链拒绝新消费关系；递归退出同一对象返回 `-EBUSY`。
 
 新异步驱动的 execution stop 先于 class drain，可失败返回，成功项 checkpoint；全部成功后才 quiesce/drain/remove。旧 void quiesce 保持兼容顺序。回调不能等待必须取得 lifecycle mutex 的工作；pre-consumer prepare 更早冻结仍被 consumer 借用的硬件存储，execution stop 不替代它。完整错误/重试契约见[原生运行时](native-runtime.md#可失败的解绑与显式重试)。
 

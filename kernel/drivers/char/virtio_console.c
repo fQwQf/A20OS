@@ -657,8 +657,9 @@ static int vport_probe(device_t *dev)
     }
 
     /* The core publishes the class device right after this returns 0; asking
-     * for the node name here is the only place a driver may choose one. */
-    int ret = drv_device_set_devfs_name(dev, "vport0");
+     * for the node name here is the only place a driver may choose one.  The
+     * first instance keeps /dev/vport0; later instances get /dev/vport0-N. */
+    int ret = drv_device_set_devfs_name_indexed(dev, "vport0");
     if (ret < 0) return vport_fail(p, ret);
 
     status |= VPORT_STATUS_DRIVER_OK;

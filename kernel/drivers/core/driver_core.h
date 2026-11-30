@@ -151,9 +151,9 @@ typedef struct device {
     void (*release)(struct device *);
     int                probe_error; /* last probe result; -EPROBE_DEFER is retriable */
     /* Per-binding lifecycle lock.  Registry mutations remain serialized by the
-     * core mutex; this lock is the object-local gate that a future parallel
-     * probe path can hold independently.  Appended last so existing field
-     * offsets stay stable for module ABIs. */
+     * core mutex, while probe/quiesce/remove callbacks run with that mutex
+     * released and this object-local lock held.  Appended last so existing
+     * field offsets stay stable for module ABIs. */
     mutex_t            lifecycle_lock;
     /* Set while drv->probe() runs with the global lifecycle mutex released.
      * Registry teardown observes it and refuses to start an unbind rather
@@ -454,6 +454,19 @@ int driver_core_shutdown_all(void);
  */
 int device_set_devfs_name(device_t *dev, const char *name);
 
+/*
+ * Choose an instance-aware devfs node name.  The first publication gets
+ * @base unchanged (preserving /dev/vport0 and /dev/hwrng for existing
+ * consumers); later publications get the first free "<base>-N".  The name is
+ * selected atomically with class publication, so two devices probing in
+ * parallel cannot reserve the same node.  Callable only from probe().
+ */
+int device_set_devfs_name_indexed(device_t *dev, const char *base);
+/* Internal encoding for device_set_devfs_name_indexed(); a literal name can
+ * never start with this control byte because device_set_devfs_name() rejects
+ * control characters. */
+#define DEVICE_DEVFS_NAME_INDEXED 0x01
+
 /* IRQ-safe lookup by rank among currently published devices of this class.
  * Returned device carries a reference for device_put. Persistent disk handles
  * use class_device_get_by_index and its stable class index instead. */
@@ -469,6 +482,12 @@ void driver_progress_class(uint32_t class_type);
 
 /* Read the .a20drv descriptor section from an open ELF file. */
 int driver_descriptor_read(int fd, a20_driver_descriptor_t *out);
+/* Read the optional .a20drvid ACPI/DT modalias table.  1 means the package
+ * has no table, 0 means @out was filled, negative is a malformed section. */
+int driver_id_table_read(int fd, a20_driver_id_table_t *out);
+/* Read the optional .a20drvm numeric match extension.  1 means absent,
+ * 0 means @out was filled, negative is a malformed section. */
+int driver_match_table_read(int fd, a20_driver_match_table_t *out);
 
 /* Driver manager bootstrap: register module-owned devices, scan the
  * DriverStore (/bin/lib/drivers) and activate every .a20drv package.

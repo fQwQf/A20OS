@@ -180,14 +180,30 @@ static void pc_reboot(void) {
 }
 
 extern void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
+extern void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
+                                  int bus_start, int bus_end);
 extern int intel_vtd_init(void);
 extern int amd_vi_init(void);
 
 static void pc_enumerate_buses(void) {
     (void)intel_vtd_init();
     (void)amd_vi_init();
-    pci_enumerate(pc_ecam_base,
-                  pc_bus_start, pc_bus_end);
+    size_t count = 0;
+    int enumerated = 0;
+    if (firmware_acpi_mcfg_count(&count) == 0) {
+        for (size_t i = 0; i < count; i++) {
+            acpi_mcfg_entry_t e;
+            if (firmware_acpi_mcfg_get(i, &e) < 0 ||
+                e.end_bus < e.start_bus ||
+                e.base > ~(uint64_t)0 - (((uint64_t)e.end_bus + 1) << 20))
+                continue;
+            pci_enumerate_segment(e.segment, (uintptr_t)(PAGE_OFFSET + e.base),
+                                  e.start_bus, (int)e.end_bus + 1);
+            enumerated = 1;
+        }
+    }
+    if (!enumerated)
+        pci_enumerate(pc_ecam_base, pc_bus_start, pc_bus_end);
 }
 
 

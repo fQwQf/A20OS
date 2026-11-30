@@ -110,6 +110,10 @@ void  drv_driver_probe_all(void);
  * /dev/vport0 instead of the generated /dev/charN).  Callable from probe()
  * only: publication copies the name when probe returns 0. */
 int   drv_device_set_devfs_name(void *dev, const char *name);
+/* Instance-aware variant: the first published device gets @base unchanged,
+ * later ones get the first free "<base>-N".  Selection happens atomically
+ * with class publication under the class registry lock. */
+int   drv_device_set_devfs_name_indexed(void *dev, const char *base);
 
 /* Arch hook (kernel/arch/<arch>/platform/arch_hooks.c): validates that the
  * physical range lies inside the platform's direct-map window.  Returns 0

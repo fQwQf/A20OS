@@ -37,11 +37,36 @@ enum a20_sdk_driver_type {
 };
 
 enum a20_sdk_driver_bus {
-    A20_DRIVER_BUS_FIXED = 0,
-    A20_DRIVER_BUS_PCI   = 1,
-    A20_DRIVER_BUS_USB   = 2,
-    A20_DRIVER_BUS_MMIO  = 3,
+    A20_DRIVER_BUS_FIXED  = 0,
+    A20_DRIVER_BUS_PCI    = 1,
+    A20_DRIVER_BUS_USB    = 2,
+    A20_DRIVER_BUS_MMIO   = 3,
+    A20_DRIVER_BUS_VIRTIO = 4,
+    A20_DRIVER_BUS_ACPI   = 5,
+    A20_DRIVER_BUS_DT     = 6,
 };
+
+#define A20_DRIVER_ID_MAGIC        0x41323049U /* "A20I" */
+#define A20_DRIVER_ID_TABLE_VERSION 1U
+#define A20_DRIVER_MAX_IDS         8
+#define A20_DRIVER_ID_MAX          32
+
+typedef struct a20_sdk_driver_id {
+    uint32_t bus;
+    char     id[A20_DRIVER_ID_MAX];
+} a20_sdk_driver_id_t;
+
+typedef struct a20_sdk_driver_id_table {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+    a20_sdk_driver_id_t ids[A20_DRIVER_MAX_IDS];
+} a20_sdk_driver_id_table_t;
+
+A20_SDK_STATIC_ASSERT(sizeof(a20_sdk_driver_id_table_t) ==
+                      (4 * 4) + A20_DRIVER_MAX_IDS *
+                      sizeof(a20_sdk_driver_id_t), sdk_id_table_size);
 
 #define A20_DRIVER_RES_MMIO   0x1U
 #define A20_DRIVER_RES_IRQ    0x2U
@@ -57,6 +82,23 @@ typedef struct a20_sdk_driver_match_desc {
     uint32_t vendor;
     uint32_t device;
 } a20_sdk_driver_match_desc_t;
+
+#define A20_DRIVER_MATCH_TABLE_MAGIC 0x4132304DU /* "A20M" */
+#define A20_DRIVER_MATCH_TABLE_VERSION 1U
+#define A20_DRIVER_MAX_EXTRA_MATCH 8
+
+typedef struct a20_sdk_driver_match_table {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t count;
+    uint32_t reserved;
+    a20_sdk_driver_match_desc_t match[A20_DRIVER_MAX_EXTRA_MATCH];
+} a20_sdk_driver_match_table_t;
+
+A20_SDK_STATIC_ASSERT(sizeof(a20_sdk_driver_match_table_t) ==
+                      (4 * 4) + A20_DRIVER_MAX_EXTRA_MATCH *
+                      sizeof(a20_sdk_driver_match_desc_t),
+                      sdk_match_table_size);
 
 typedef struct a20_sdk_driver_descriptor {
     uint32_t magic;
@@ -90,6 +132,26 @@ A20_SDK_STATIC_ASSERT(sizeof(a20_sdk_driver_descriptor_t) == 112, sdk_desc_size)
         .flags         = (driver_flags),                                    \
         .match_count   = (driver_nmatch),                                   \
         .match         = { __VA_ARGS__ },                                   \
+    }
+
+#define A20_SDK_DRIVER_ID(bus_, id_) { (bus_), (id_) }
+
+#define A20_SDK_DRIVER_ID_TABLE(id_count, ...)                              \
+    static const a20_sdk_driver_id_table_t __a20_driver_id_table            \
+    __attribute__((used, section(".a20drvid"))) = {                         \
+        .magic   = A20_DRIVER_ID_MAGIC,                                     \
+        .version = A20_DRIVER_ID_TABLE_VERSION,                             \
+        .count   = (id_count),                                              \
+        .ids     = { __VA_ARGS__ },                                         \
+    }
+
+#define A20_SDK_DRIVER_MATCH_TABLE(match_count, ...)                        \
+    static const a20_sdk_driver_match_table_t __a20_driver_match_table      \
+    __attribute__((used, section(".a20drvm"))) = {                          \
+        .magic   = A20_DRIVER_MATCH_TABLE_MAGIC,                            \
+        .version = A20_DRIVER_MATCH_TABLE_VERSION,                          \
+        .count   = (match_count),                                           \
+        .match   = { __VA_ARGS__ },                                         \
     }
 
 #endif /* !_DRIVERS_DRIVER_DESCRIPTOR_H */

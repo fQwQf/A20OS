@@ -3,6 +3,10 @@
 #include "core/types.h"
 #include <uacpi/kernel_api.h>
 #include "core/arch.h"
+
+/* stdio.h cannot be included here: uACPI pulls in the compiler's stdarg.h
+ * first, whose va_* macros collide with the kernel header's equivalents. */
+extern void printf(const char *fmt, ...);
 #include "firmware/acpi.h"
 #include "firmware/irq.h"
 #include "drivers/core/driver_hwapi.h"
@@ -158,8 +162,10 @@ uacpi_status uacpi_kernel_install_interrupt_handler(
     if (!handler || !out)
         return UACPI_STATUS_INVALID_ARGUMENT;
     int mapped_irq = arch_firmware_irq_map(irq, ARCH_ACPI_SCI_FLAGS);
-    if (mapped_irq < 0)
+    if (mapped_irq < 0) {
+        printf("[ACPI] SCI GSI %u mapping failed: %d\n", irq, mapped_irq);
         return UACPI_STATUS_UNIMPLEMENTED;
+    }
     arch_acpi_irq_t *sci = kmalloc(sizeof(*sci));
     if (!sci)
         return UACPI_STATUS_OUT_OF_MEMORY;
@@ -167,9 +173,11 @@ uacpi_status uacpi_kernel_install_interrupt_handler(
         .handler = handler, .context = context, .irq = (uint32_t)mapped_irq};
     if (request_irq((uint32_t)mapped_irq, arch_acpi_sci, IRQF_SHARED, sci) <
         0) {
+        printf("[ACPI] SCI vector %d request failed\n", mapped_irq);
         kfree(sci);
         return UACPI_STATUS_INTERNAL_ERROR;
     }
+    printf("[ACPI] SCI GSI %u -> vector %d\n", irq, mapped_irq);
     *out = sci;
     return UACPI_STATUS_OK;
 }

@@ -1,4 +1,5 @@
 #include "../../../common/module_devices.h"
+#include "drivers/core/udriver.h"
 static const char virtio_id[] = "virtio,mmio";
 static const fw_static_property_t properties[] = {
     {"compatible", {virtio_id, sizeof(virtio_id), FW_ORDER_NATIVE}},
@@ -13,6 +14,9 @@ static const fw_static_node_t nodes[] = {
 };
 static const fw_static_tree_t tree = {nodes, sizeof(nodes)/sizeof(nodes[0])};
 void board_configure_devices(void) {
+    /* Data-only policy: the user-owned virtio-input slot is identified by its
+     * transport device ID, not by a driver-side physical address. */
+    udriver_policy_add_window(0x0a000a00, 0x200, 1, 1);
     if (!board_firmware_device_exists(0x0a000a00, NULL))
         board_firmware_static_enumerate(&tree);
     board_firmware_user_owned(0x0a000a00, NULL, 1);

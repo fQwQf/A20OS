@@ -72,14 +72,24 @@ static int device_cap_lookup_pci(const device_t *dev, uint16_t *segment,
                                  uint16_t *requester)
 {
     unsigned bus, slot, function;
+    uint16_t found_segment = 0;
     if (!device_cap_is_pci(dev) ||
-        pci_device_location(dev, &bus, &slot, &function) < 0)
+        pci_device_location_segment(dev, &found_segment, &bus, &slot,
+                                    &function) < 0)
         return -ENODEV;
     if (segment)
-        *segment = 0; /* pci_device_location() is segment 0 today */
+        *segment = found_segment;
     if (requester)
         *requester = (uint16_t)((bus << 8) | (slot << 3) | function);
     return 0;
+}
+
+/* Providers key routes and requesters by the full 32-bit segment/requester
+ * identity; passing the bare 16-bit requester would silently select segment
+ * zero on a segment-aware SMMU. */
+static uint32_t device_cap_pci_id(const struct a20_device_cap *cap)
+{
+    return iommu_pci_id(cap->segment, cap->requester);
 }
 
 static void device_cap_unlink_locked(struct a20_device_cap *cap)
@@ -105,7 +115,7 @@ static void device_cap_teardown(struct a20_device_cap *cap)
         struct device_cap_dma *entry = cap->dma;
         cap->dma = entry->next;
         if (cap->ops && cap->iommu_attached)
-            (void)cap->ops->unmap_pages(cap->requester, cap->owner_pid,
+            (void)cap->ops->unmap_pages(device_cap_pci_id(cap), cap->owner_pid,
                                         entry->iova, entry->npages);
         vmo_release(entry->vmo);
         kfree(entry);
@@ -120,9 +130,10 @@ static void device_cap_teardown(struct a20_device_cap *cap)
         kfree(entry);
     }
     if (cap->bus_master)
-        (void)pci_user_device_bus_master(cap->requester, 0);
+        (void)pci_user_device_bus_master_segment(cap->segment,
+                                                 cap->requester, 0);
     if (cap->ops && cap->iommu_attached)
-        (void)cap->ops->detach_device(cap->requester, cap->owner_pid);
+        (void)cap->ops->detach_device(device_cap_pci_id(cap), cap->owner_pid);
     if (cap->dev)
         device_put(cap->dev);
     cap->magic = 0;
@@ -146,6 +157,11 @@ struct a20_device_cap *device_cap_create(device_t *dev, uint32_t rights,
                                          int owner_pid)
 {
     if (!dev || !owner_pid || !rights || (rights & ~A20_DEVICE_CAP_ALL))
+        return NULL;
+    /* One owner per function: a live kernel driver excludes a user-service
+     * capability unless the firmware/board explicitly handed the device to
+     * user space.  device_cap_open_pci() applies the same rule. */
+    if (dev->drv && !dev->user_owned)
         return NULL;
     struct a20_device_cap *cap = kcalloc(1, sizeof(*cap));
     if (!cap)
@@ -178,6 +194,13 @@ struct a20_device_cap *device_cap_create(device_t *dev, uint32_t rights,
         kfree(cap);
         return NULL; /* one owner per function while a handle is live */
     }
+    /* Do not let firmware or a previous owner keep bus mastering enabled:
+     * the capability is not allowed to DMA until map_dma() attaches an IOMMU
+     * domain and explicitly re-enables it.  Only after the duplicate check so
+     * a rejected second open cannot disturb the live owner. */
+    if (device_cap_is_pci(dev))
+        (void)pci_user_device_bus_master_segment(cap->segment,
+                                                 cap->requester, 0);
     cap->next = g_device_caps;
     g_device_caps = cap;
     mutex_unlock(&g_device_caps_lock);
@@ -191,10 +214,13 @@ int device_cap_open_pci(uint16_t segment, uint16_t vendor, uint16_t device,
     if (!out)
         return -EINVAL;
     *out = NULL;
-    if (segment)
-        return -EOPNOTSUPP;
+    /* The lookup is segment-keyed; the returned devid is segment-local, so
+     * keep @segment with the capability for config/IOMMU/bus-master calls.
+     * A segment the platform cannot access has no published records and
+     * therefore fails closed as -ENODEV rather than aliasing segment zero. */
     pci_user_device_info_t info;
-    if (pci_user_device_find_index(vendor, device, index, &info) < 0)
+    if (pci_user_device_find_index_segment(segment, vendor, device, index,
+                                           &info) < 0)
         return -ENODEV;
     device_t *dev = NULL;
     int ret = pci_device_find_get(segment, info.devid, &dev);
@@ -386,12 +412,15 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
         return -E2BIG;
 
     if (!cap->iommu_attached) {
-        int ret = cap->ops->attach_device(cap->requester, cap->owner_pid);
+        int ret = cap->ops->attach_device(device_cap_pci_id(cap),
+                                          cap->owner_pid);
         if (ret && ret != -EINPROGRESS)
             return -EIO;
         if (ret == 0) {
-            if (pci_user_device_bus_master(cap->requester, 1) < 0) {
-                (void)cap->ops->detach_device(cap->requester, cap->owner_pid);
+            if (pci_user_device_bus_master_segment(cap->segment,
+                                                   cap->requester, 1) < 0) {
+                (void)cap->ops->detach_device(device_cap_pci_id(cap),
+                                              cap->owner_pid);
                 return -EIO;
             }
             cap->bus_master = 1;
@@ -411,7 +440,7 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
     uint64_t iova = 0;
     int ret = vmo_pin_pages(vmo, 0, count, pages);
     if (!ret) {
-        ret = cap->ops->map_pages(cap->requester, cap->owner_pid, pages,
+        ret = cap->ops->map_pages(device_cap_pci_id(cap), cap->owner_pid, pages,
                                   count, &iova);
         frame_put_many(pages, count);
     }
@@ -463,7 +492,7 @@ int device_cap_unmap_dma(struct a20_device_cap *cap, struct vmo *vmo)
         return -ENOENT;
     int ret = 0;
     if (cap->ops && cap->iommu_attached)
-        ret = cap->ops->unmap_pages(cap->requester, cap->owner_pid,
+        ret = cap->ops->unmap_pages(device_cap_pci_id(cap), cap->owner_pid,
                                     dead->iova, dead->npages);
     if (ret)
         return -EIO; /* retain the record so a retry can finish invalidation */
@@ -475,4 +504,9 @@ int device_cap_unmap_dma(struct a20_device_cap *cap, struct vmo *vmo)
 int device_cap_owner_pid(const struct a20_device_cap *cap)
 {
     return cap && cap->magic == DEVICE_CAP_MAGIC ? cap->owner_pid : 0;
+}
+
+bool device_cap_has_iommu(const struct a20_device_cap *cap)
+{
+    return cap && cap->magic == DEVICE_CAP_MAGIC && cap->ops != NULL;
 }

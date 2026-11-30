@@ -171,6 +171,10 @@ typedef struct xhci_ring {
      * followed immediately by the event ring can make the prefetch interpret
      * event TRBs as commands and raise HCE. */
     xhci_trb_t trbs[XHCI_RING_TRBS] ALIGNED(PAGE_SIZE);
+    /* Device address of trbs[0].  Every TRB address handed to the controller
+     * is this base plus the TRB index; the ring may live in the controller
+     * allocation, a separate endpoint allocation, or a platform arena. */
+    uint64_t dma_base;
     uint16_t enqueue;
     uint8_t cycle;
 } xhci_ring_t;
@@ -178,8 +182,11 @@ typedef struct xhci_ring {
 /* A configured non-EP0 endpoint (interrupt/bulk) with its transfer ring. */
 typedef struct xhci_ep {
     struct xhci_ep *next;
-    void *alloc_ptr;            /* raw kmalloc base (for freeing) */
-    uint8_t *interrupt_stage;   /* owned DMA storage on an isolated platform */
+    struct driver_dma_buffer *allocation;
+    struct driver_dma_buffer *stage_buffer;
+    uint64_t dma_base;
+    uint64_t stage_dma;
+    uint8_t *interrupt_stage;   /* owned DMA storage for interrupt URB data */
     xhci_ring_t ring;
     uint8_t slot;
     uint8_t dci;
@@ -199,7 +206,8 @@ typedef struct xhci_slot_path {
 } xhci_slot_path_t;
 
 typedef struct xhci_controller {
-    void *alloc_ptr;            /* raw kmalloc base (for freeing) */
+    struct driver_dma_buffer *allocation;
+    uint64_t dma_base;          /* device address of this structure */
     struct xhci_platform_memory *arena;
     struct xhci_platform_dma *platform_dma;
     uint32_t arena_endpoints;
@@ -354,10 +362,28 @@ static int xhci_wait32(uintptr_t base, uint32_t offset, uint32_t mask,
     return -ETIMEDOUT;
 }
 
-static void xhci_ring_init(xhci_ring_t *ring) {
+static inline uint64_t xhci_dma_addr(const xhci_controller_t *xhci,
+                                     const void *ptr) {
+    return xhci->dma_base + ((const uint8_t *)ptr -
+                             (const uint8_t *)xhci);
+}
+
+static inline uint64_t xhci_ep_dma_addr(const xhci_ep_t *ep,
+                                        const void *ptr) {
+    return ep->dma_base + ((const uint8_t *)ptr -
+                           (const uint8_t *)ep);
+}
+
+static inline uint64_t xhci_ring_trb_addr(const xhci_ring_t *ring,
+                                          uint16_t index) {
+    return ring->dma_base + (uint64_t)index * sizeof(xhci_trb_t);
+}
+
+static void xhci_ring_init(xhci_ring_t *ring, uint64_t dma_base) {
     memset(ring, 0, sizeof(*ring));
+    ring->dma_base = dma_base;
     ring->cycle = 1;
-    ring->trbs[XHCI_RING_TRBS - 1U].parameter = va_to_pa(ring->trbs);
+    ring->trbs[XHCI_RING_TRBS - 1U].parameter = ring->dma_base;
     ring->trbs[XHCI_RING_TRBS - 1U].control =
         XHCI_TRB_TYPE(XHCI_TRB_LINK) | XHCI_TRB_ENT | XHCI_TRB_CYCLE;
     arch_dma_sync_for_device(ring->trbs, sizeof(ring->trbs));
@@ -375,7 +401,7 @@ static uint64_t xhci_ring_enqueue(xhci_ring_t *ring, uint64_t parameter,
     trb->control = control | ((ring->cycle ^ defer_cycle) ? XHCI_TRB_CYCLE : 0U);
     arch_dma_sync_for_device(trb, sizeof(*trb));
     wmb();
-    uint64_t address = va_to_pa(trb);
+    uint64_t address = xhci_ring_trb_addr(ring, ring->enqueue);
     index++;
     if (index == XHCI_RING_TRBS - 1U) {
         xhci_trb_t *link = &ring->trbs[index];
@@ -416,7 +442,8 @@ static int xhci_next_event(xhci_controller_t *xhci, xhci_trb_t *result) {
         xhci->event_cycle ^= 1U;
     }
     xhci_write64(xhci, xhci->runtime + XHCI_INTERRUPTER_OFFSET + XHCI_ERDP_OFFSET,
-                 0, va_to_pa(&xhci->event_ring[xhci->event_dequeue]) |
+                 0, xhci_dma_addr(xhci,
+                                  &xhci->event_ring[xhci->event_dequeue]) |
                  XHCI_ERDP_EHB);
     /* Flush the posted ERDP/EHB update before the producer is allowed to
      * consider the segment free. */
@@ -787,7 +814,7 @@ static int xhci_wait_event(xhci_controller_t *xhci, uint8_t wanted_type,
              xhci->sp_count);
         if (xhci->sp_count)
             kerr("[XHCI] sp: array=0x%llx dcbaa0=0x%llx first=0x%llx\n",
-                 (unsigned long long)va_to_pa(xhci->scratchpad_array),
+                 (unsigned long long)xhci_dma_addr(xhci, xhci->scratchpad_array),
                  (unsigned long long)xhci->dcbaa[0],
                  (unsigned long long)xhci->scratchpad_array[0]);
         kerr("[XHCI] event: iman=0x%x erstsz=0x%x erstba=0x%llx "
@@ -828,11 +855,11 @@ static int xhci_command_locked(xhci_controller_t *xhci, uint64_t parameter,
     command->control = control |
         (xhci->command_cycle ? XHCI_TRB_CYCLE : 0U);
     arch_dma_sync_for_device(command, sizeof(*command));
-    uint64_t pointer = va_to_pa(command);
+    uint64_t pointer = xhci_dma_addr(xhci, command);
     index++;
     if (index == XHCI_RING_TRBS - 1U) {
         xhci_trb_t *link = &xhci->command_ring[index];
-        link->parameter = va_to_pa(xhci->command_ring);
+        link->parameter = xhci_dma_addr(xhci, xhci->command_ring);
         link->status = 0;
         link->control = XHCI_TRB_TYPE(XHCI_TRB_LINK) | XHCI_TRB_ENT |
                         (xhci->command_cycle ? XHCI_TRB_CYCLE : 0U);
@@ -856,6 +883,7 @@ static int xhci_command_locked(xhci_controller_t *xhci, uint64_t parameter,
  * xfer_busy across queueing and the completion wait. */
 static uint64_t xhci_control_locked(xhci_controller_t *xhci, uint8_t slot,
                                const usb_setup_packet_t *setup, void *data,
+                               uint64_t data_dma,
                                xhci_transfer_trbs_t *control) {
     uint64_t flags = spin_lock_irqsave(&xhci->lock);
     xhci_ring_t *ring = &xhci->ep0_ring[slot];
@@ -872,7 +900,7 @@ static uint64_t xhci_control_locked(xhci_controller_t *xhci, uint8_t slot,
         uint32_t data_control = XHCI_TRB_TYPE(XHCI_TRB_DATA);
         if (setup->request_type & USB_DIR_IN)
             data_control |= XHCI_TRB_DIR_IN | XHCI_TRB_ISP;
-        control->data = xhci_ring_enqueue(ring, va_to_pa(data), setup->length,
+        control->data = xhci_ring_enqueue(ring, data_dma, setup->length,
                                           data_control, 0);
     }
     uint32_t status_control = XHCI_TRB_TYPE(XHCI_TRB_STATUS) | XHCI_TRB_IOC;
@@ -923,8 +951,9 @@ static int xhci_control(xhci_controller_t *xhci, uint8_t slot,
     }
     xhci_transfer_trbs_t control = {0};
     xhci_trb_t event = {0};
+    uint64_t stage_dma = setup->length ? xhci_dma_addr(xhci, stage) : 0;
     uint64_t status_pointer = xhci_control_locked(xhci, slot, setup, stage,
-                                                  &control);
+                                                  stage_dma, &control);
     r = xhci_wait_event(xhci, XHCI_TRB_TRANSFER_EVENT, status_pointer, &event,
                         &control);
     if (r)
@@ -1036,7 +1065,7 @@ static void xhci_fill_ep_context(xhci_controller_t *xhci, uint8_t dci,
      * cycle bit of the TRB it reads against the one here and stops fetching
      * once the ring has wrapped, which is why the pointer has to track
      * ring->enqueue/ring->cycle. */
-    uint64_t dequeue = va_to_pa(&ring->trbs[ring->enqueue]) |
+    uint64_t dequeue = xhci_ring_trb_addr(ring, ring->enqueue) |
                        (ring->cycle ? XHCI_TRB_CYCLE : 0U);
     ep[2] = (uint32_t)dequeue;
     ep[3] = (uint32_t)(dequeue >> 32);
@@ -1170,17 +1199,18 @@ static int xhci_op_alloc_slot(usb_hcd_t *hcd, unsigned port, uint8_t speed,
     uint32_t *control = xhci_input_context(xhci, 0);
     control[1] = (1U << 0) | (1U << 1);
     xhci_fill_slot_context(xhci, &path);
-    xhci_ring_init(&xhci->ep0_ring[slot]);
+    xhci_ring_init(&xhci->ep0_ring[slot],
+                   xhci_dma_addr(xhci, xhci->ep0_ring[slot].trbs));
     uint16_t mps = xhci_mps_value(speed, xhci_default_mps(speed));
     xhci_fill_ep_context(xhci, 1, &xhci->ep0_ring[slot], 4, mps, 0);
     memset(xhci->output_context[slot], 0, sizeof(xhci->output_context[slot]));
-    xhci->dcbaa[slot] = va_to_pa(xhci->output_context[slot]);
+    xhci->dcbaa[slot] = xhci_dma_addr(xhci, xhci->output_context[slot]);
     arch_dma_sync_for_device(xhci->output_context[slot],
                              sizeof(xhci->output_context[slot]));
     arch_dma_sync_for_device(xhci->input_context, sizeof(xhci->input_context));
     arch_dma_sync_for_device(xhci->dcbaa, sizeof(xhci->dcbaa));
     xhci_trb_t completion = {0};
-    result = xhci_command_locked(xhci, va_to_pa(xhci->input_context), 0,
+    result = xhci_command_locked(xhci, xhci_dma_addr(xhci, xhci->input_context), 0,
                                  XHCI_TRB_TYPE(XHCI_TRB_ADDRESS_DEVICE) |
                                  ((uint32_t)slot << 24), &completion);
     if (result) {
@@ -1242,7 +1272,7 @@ static int xhci_op_configure_hub(usb_hcd_t *hcd, usb_device_t *dev,
         command = XHCI_TRB_CONFIGURE_ENDPOINT;
     }
     arch_dma_sync_for_device(xhci->input_context, sizeof(xhci->input_context));
-    result = xhci_command_locked(xhci, va_to_pa(xhci->input_context), 0,
+    result = xhci_command_locked(xhci, xhci_dma_addr(xhci, xhci->input_context), 0,
                                  XHCI_TRB_TYPE(command) |
                                  ((uint32_t)dev->slot << 24), NULL);
     xhci_xfer_release(xhci);
@@ -1265,7 +1295,7 @@ static int xhci_op_update_ep0_mps(usb_hcd_t *hcd, uint8_t slot,
     memcpy(in_ep0, out_ep0, xhci->context_size);
     in_ep0[1] = (in_ep0[1] & 0x0000ffffU) | ((uint32_t)max_packet << 16);
     arch_dma_sync_for_device(xhci->input_context, sizeof(xhci->input_context));
-    r = xhci_command_locked(xhci, va_to_pa(xhci->input_context), 0,
+    r = xhci_command_locked(xhci, xhci_dma_addr(xhci, xhci->input_context), 0,
                             XHCI_TRB_TYPE(XHCI_TRB_EVALUATE_CONTEXT) |
                             ((uint32_t)slot << 24), NULL);
     xhci_xfer_release(xhci);
@@ -1310,7 +1340,7 @@ static int xhci_op_configure_endpoint(usb_hcd_t *hcd, usb_device_t *dev,
     int alloc = xhci_alloc_ep(xhci, &ep);
     if (alloc)
         return alloc;
-    xhci_ring_init(&ep->ring);
+    xhci_ring_init(&ep->ring, xhci_ep_dma_addr(ep, ep->ring.trbs));
     ep->slot = dev->slot;
     ep->dci = dci;
     ep->addr = addr;
@@ -1351,7 +1381,7 @@ static int xhci_op_configure_endpoint(usb_hcd_t *hcd, usb_device_t *dev,
      * BOT commonly configures OUT EP2 (DCI4) before IN EP1 (DCI3). */
     xhci_slot_add_context(in_slot, dci);
     arch_dma_sync_for_device(xhci->input_context, sizeof(xhci->input_context));
-    result = xhci_command_locked(xhci, va_to_pa(xhci->input_context), 0,
+    result = xhci_command_locked(xhci, xhci_dma_addr(xhci, xhci->input_context), 0,
                                  XHCI_TRB_TYPE(XHCI_TRB_CONFIGURE_ENDPOINT) |
                                  ((uint32_t)dev->slot << 24), NULL);
     flags = spin_lock_irqsave(&xhci->lock);
@@ -1396,7 +1426,7 @@ static int xhci_op_release_endpoint(usb_hcd_t *hcd, usb_device_t *dev, uint8_t a
                 uint32_t command = state == 1U ? XHCI_TRB_STOP_ENDPOINT : state == 2U ? XHCI_TRB_RESET_ENDPOINT : XHCI_TRB_SET_TR_DEQUEUE;
                 if (state < 1U || state > 4U) { ret = -EIO; goto out; }
                 uint64_t pointer = state == 4U ?
-                    va_to_pa(&ep->ring.trbs[ep->ring.enqueue]) | ep->ring.cycle : 0;
+                    xhci_ring_trb_addr(&ep->ring, ep->ring.enqueue) | ep->ring.cycle : 0;
                 ret = xhci_command_locked(xhci, pointer, 0,
                     XHCI_TRB_TYPE(command) | ((uint32_t)dci << 16) |
                     ((uint32_t)dev->slot << 24), NULL);
@@ -1421,7 +1451,7 @@ static int xhci_op_release_endpoint(usb_hcd_t *hcd, usb_device_t *dev, uint8_t a
                     last = other->dci;
             slot[0] = (slot[0] & 0x07ffffffU) | (last << 27);
             arch_dma_sync_for_device(xhci->input_context, sizeof(xhci->input_context));
-            ret = xhci_command_locked(xhci, va_to_pa(xhci->input_context), 0,
+            ret = xhci_command_locked(xhci, xhci_dma_addr(xhci, xhci->input_context), 0,
                 XHCI_TRB_TYPE(XHCI_TRB_CONFIGURE_ENDPOINT) |
                 ((uint32_t)dev->slot << 24), NULL);
             if (ret) goto out;
@@ -1475,24 +1505,26 @@ static int xhci_op_submit_interrupt(usb_hcd_t *hcd, usb_urb_t *urb) {
         spin_unlock_irqrestore(&xhci->lock, flags);
         return ret;
     }
-    void *buffer = urb->buf;
-    if (ep->interrupt_stage) {
-        if (urb->len > PAGE_SIZE) {
-            spin_unlock_irqrestore(&xhci->lock, flags);
-            return -EMSGSIZE;
-        }
-        buffer = ep->interrupt_stage;
+    if (!ep->interrupt_stage) {
+        spin_unlock_irqrestore(&xhci->lock, flags);
+        return -ENODEV;
     }
+    if (urb->len > PAGE_SIZE) {
+        spin_unlock_irqrestore(&xhci->lock, flags);
+        return -EMSGSIZE;
+    }
+    void *buffer = ep->interrupt_stage;
     if (urb->len) {
-        if ((addr & USB_DIR_IN) || !ep->interrupt_stage)
+        if (addr & USB_DIR_IN)
             memset(buffer, 0, urb->len);
-        else if (buffer != urb->buf)
+        else
             memcpy(buffer, urb->buf, urb->len);
         arch_dma_sync_for_device(buffer, urb->len);
     }
     /* A Normal TRB gets its direction from the endpoint context. Bit 16 is
      * reserved here; DIR belongs to a control Data Stage TRB only. */
-    xhci_ring_enqueue(&ep->ring, urb->len ? va_to_pa(buffer) : 0, (uint32_t)urb->len,
+    uint64_t buffer_dma = ep->stage_dma;
+    xhci_ring_enqueue(&ep->ring, urb->len ? buffer_dma : 0, (uint32_t)urb->len,
                       XHCI_TRB_TYPE(XHCI_TRB_NORMAL) | XHCI_TRB_ISP |
                       XHCI_TRB_IOC, 0);
     ep->pending = urb;
@@ -1534,7 +1566,8 @@ static int xhci_op_submit_bulk(usb_hcd_t *hcd, usb_urb_t *urb) {
         goto unlock;
     }
     void *stage = xhci->arena ? xhci->arena->bulk : driver_dma_buffer_data(xhci->bulk_buffer);
-    uint64_t address = xhci->arena ? va_to_pa(stage) : driver_dma_buffer_address(xhci->bulk_buffer);
+    uint64_t address = xhci->arena ? xhci_dma_addr(xhci, stage)
+                                   : driver_dma_buffer_address(xhci->bulk_buffer);
     if (!stage) {
         result = -ENODEV;
         goto unlock;
@@ -1883,8 +1916,8 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     if (scratchpads) {
         kinfo("[XHCI] scratchpad buffers=%u\n", scratchpads);
         for (unsigned i = 0; i < scratchpads; i++)
-            xhci->scratchpad_array[i] = va_to_pa(xhci->scratchpads[i]);
-        xhci->dcbaa[0] = va_to_pa(xhci->scratchpad_array);
+            xhci->scratchpad_array[i] = xhci_dma_addr(xhci, xhci->scratchpads[i]);
+        xhci->dcbaa[0] = xhci_dma_addr(xhci, xhci->scratchpad_array);
         arch_dma_sync_for_device(xhci->scratchpads,
                                  scratchpads * sizeof(xhci->scratchpads[0]));
         arch_dma_sync_for_device(xhci->scratchpad_array,
@@ -1894,14 +1927,14 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     memset(xhci->command_ring, 0, sizeof(xhci->command_ring));
     xhci->command_cycle = 1;
     xhci->command_enqueue = 0;
-    xhci->command_ring[XHCI_RING_TRBS - 1U].parameter = va_to_pa(xhci->command_ring);
+    xhci->command_ring[XHCI_RING_TRBS - 1U].parameter = xhci_dma_addr(xhci, xhci->command_ring);
     xhci->command_ring[XHCI_RING_TRBS - 1U].control =
         XHCI_TRB_TYPE(XHCI_TRB_LINK) | XHCI_TRB_ENT | XHCI_TRB_CYCLE;
     memset(xhci->event_ring, 0, sizeof(xhci->event_ring));
     xhci->event_cycle = 1;
     xhci->event_dequeue = 0;
     memset(&xhci->erst, 0, sizeof(xhci->erst));
-    xhci->erst.address = va_to_pa(xhci->event_ring);
+    xhci->erst.address = xhci_dma_addr(xhci, xhci->event_ring);
     xhci->erst.size = XHCI_EVENT_TRBS;
     xhci->erst.reserved = 0;
     arch_dma_sync_for_device(xhci->command_ring, sizeof(xhci->command_ring));
@@ -1918,8 +1951,8 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     uint32_t config = xhci_read32(xhci->op, XHCI_CONFIG);
     xhci_write32(xhci->op, XHCI_CONFIG,
                  (config & ~0xffU) | xhci->max_slots);
-    xhci_write64(xhci, xhci->op, XHCI_DCBAAP, va_to_pa(xhci->dcbaa));
-    uint64_t cmd_pa = va_to_pa(xhci->command_ring);
+    xhci_write64(xhci, xhci->op, XHCI_DCBAAP, xhci_dma_addr(xhci, xhci->dcbaa));
+    uint64_t cmd_pa = xhci_dma_addr(xhci, xhci->command_ring);
     int crcr_rc = xhci_program_crcr(xhci, cmd_pa);
     if (crcr_rc)
         return crcr_rc;
@@ -1931,7 +1964,7 @@ static int xhci_op_start(usb_hcd_t *hcd) {
      * any interrupt can be taken. */
     xhci_write32(ir0, 0x00U, XHCI_INTR0_IP);
     xhci_write32(ir0, XHCI_ERSTSZ_OFFSET, 1U);
-    uint64_t erst_base = va_to_pa(&xhci->erst);
+    uint64_t erst_base = xhci_dma_addr(xhci, &xhci->erst);
     /* Linux's DWC3 child requests high then low writes for ERSTBA. */
     if (xhci->erst_base_hi_lo) {
         xhci_write32(ir0, XHCI_ERSTBA_OFFSET + 4U, (uint32_t)(erst_base >> 32));
@@ -1939,7 +1972,7 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     } else {
         xhci_write64(xhci, ir0, XHCI_ERSTBA_OFFSET, erst_base);
     }
-    xhci_write64(xhci, ir0, XHCI_ERDP_OFFSET, va_to_pa(xhci->event_ring));
+    xhci_write64(xhci, ir0, XHCI_ERDP_OFFSET, xhci_dma_addr(xhci, xhci->event_ring));
     /* INTE rides along with the Run bit.  USBCMD is a plain write-what-you-mean
      * register, so writing Run alone cleared Interrupt Enable again and the
      * controller posted events without ever asserting INTx -- which is what
@@ -1960,9 +1993,9 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     kinfo("[XHCI] rings: cmd=0x%llx crcr=0x%llx ev=0x%llx erst=0x%llx "
           "dcbaa=0x%llx\n",
           (unsigned long long)cmd_pa, (unsigned long long)crcr_readback,
-          (unsigned long long)va_to_pa(xhci->event_ring),
-          (unsigned long long)va_to_pa(&xhci->erst),
-          (unsigned long long)va_to_pa(xhci->dcbaa));
+          (unsigned long long)xhci_dma_addr(xhci, xhci->event_ring),
+          (unsigned long long)xhci_dma_addr(xhci, &xhci->erst),
+          (unsigned long long)xhci_dma_addr(xhci, xhci->dcbaa));
     kinfo("[XHCI] controller running: slots=%u ports=%u context=%u sts=0x%x "
           "hcs2=0x%x completion=%s\n",
           xhci->max_slots, xhci->max_ports, xhci->context_size,
@@ -2005,13 +2038,13 @@ static const usb_hcd_ops_t xhci_hcd_ops = {
 /* Every address handed to the controller lies inside one of these blocks, so
  * one range check over the block covers the rings, the contexts, the DCBAA and
  * the scratchpads without having to re-check each pointer at every call site. */
-static int xhci_dma_ok(device_t *dev, const void *va, size_t size)
+static int xhci_dma_ok_addr(device_t *dev, uint64_t address, size_t size)
 {
-    if (dma_range_ok(dev, va_to_pa(va), size))
+    if (dma_range_ok(dev, address, size))
         return 0;
-    kerr("[XHCI] DMA range 0x%lx..0x%lx outside the declared window\n",
-         (unsigned long)va_to_pa(va),
-         (unsigned long)(va_to_pa(va) + size - 1UL));
+    kerr("[XHCI] DMA range 0x%llx..0x%llx outside the declared window\n",
+         (unsigned long long)address,
+         (unsigned long long)(address + size - 1UL));
     return -EOPNOTSUPP;
 }
 
@@ -2020,29 +2053,38 @@ static int xhci_alloc_controller(device_t *dev, struct xhci_platform_dma *dma,
 {
     if (dma) {
         struct xhci_platform_memory *arena = dma->base;
-        if (!arena || ((uintptr_t)arena & (PAGE_SIZE - 1U)))
+        if (!arena || ((uintptr_t)arena & (PAGE_SIZE - 1U)) ||
+            !dma->base_pa)
             return -EINVAL;
-        int ret = xhci_dma_ok(dev, arena, XHCI_PLATFORM_DMA_BYTES);
+        int ret = xhci_dma_ok_addr(dev, dma->base_pa,
+                                   XHCI_PLATFORM_DMA_BYTES);
         if (ret)
             return ret;
         memset(arena, 0, sizeof(*arena));
         arena->controller.arena = arena;
         arena->controller.platform_dma = dma;
+        arena->controller.dma_base = dma->base_pa;
         *out = &arena->controller;
         return 0;
     }
-    size_t sz = sizeof(xhci_controller_t) + XHCI_CTRL_ALIGN - 1UL;
-    void *raw = kmalloc(sz);
-    if (!raw)
-        return -ENOMEM;
-    xhci_controller_t *xhci = (xhci_controller_t *)
-        (((uintptr_t)raw + (XHCI_CTRL_ALIGN - 1UL)) &
-         ~(XHCI_CTRL_ALIGN - 1UL));
+    /*
+     * The controller struct contains the DCBAA, contexts, command/event
+     * rings, scratchpads and EP0 rings.  It is one device DMA allocation, so
+     * every address the controller walks is its DMA base plus a fixed offset
+     * rather than a direct-map translation of a kernel virtual address.
+     */
+    struct driver_dma_buffer *buffer;
+    int ret = driver_dma_buffer_create(dev, sizeof(xhci_controller_t),
+                                       XHCI_CTRL_ALIGN, &buffer);
+    if (ret)
+        return ret;
+    xhci_controller_t *xhci = driver_dma_buffer_data(buffer);
     memset(xhci, 0, sizeof(*xhci));
-    xhci->alloc_ptr = raw;
-    int ret = xhci_dma_ok(dev, xhci, sizeof(*xhci));
+    xhci->allocation = buffer;
+    xhci->dma_base = driver_dma_buffer_address(buffer);
+    ret = xhci_dma_ok_addr(dev, xhci->dma_base, sizeof(*xhci));
     if (ret) {
-        kfree(raw);
+        driver_dma_buffer_put(buffer);
         return ret;
     }
     *out = xhci;
@@ -2064,22 +2106,36 @@ static int xhci_alloc_ep(xhci_controller_t *xhci, xhci_ep_t **out)
         struct xhci_platform_endpoint *entry = &xhci->arena->endpoints[index];
         memset(&entry->ep, 0, sizeof(entry->ep));
         entry->ep.interrupt_stage = entry->interrupt;
+        entry->ep.dma_base = xhci_dma_addr(xhci, &entry->ep);
+        entry->ep.stage_dma = xhci_dma_addr(xhci, entry->interrupt);
         *out = &entry->ep;
         return 0;
     }
-    size_t sz = sizeof(xhci_ep_t) + XHCI_CTRL_ALIGN - 1UL;
-    void *raw = kcalloc(1, sz);
-    if (!raw)
-        return -ENOMEM;
-    xhci_ep_t *ep = (xhci_ep_t *)
-        (((uintptr_t)raw + (XHCI_CTRL_ALIGN - 1UL)) &
-         ~(XHCI_CTRL_ALIGN - 1UL));
-    ep->alloc_ptr = raw;
-    int ret = xhci_dma_ok(xhci->hcd.hcd_dev, ep, sizeof(*ep));
+    struct driver_dma_buffer *buffer;
+    int ret = driver_dma_buffer_create(xhci->hcd.hcd_dev, sizeof(xhci_ep_t),
+                                       XHCI_CTRL_ALIGN, &buffer);
+    if (ret)
+        return ret;
+    xhci_ep_t *ep = driver_dma_buffer_data(buffer);
+    memset(ep, 0, sizeof(*ep));
+    ep->allocation = buffer;
+    ep->dma_base = driver_dma_buffer_address(buffer);
+    ret = xhci_dma_ok_addr(xhci->hcd.hcd_dev, ep->dma_base, sizeof(*ep));
     if (ret) {
-        kfree(raw);
+        driver_dma_buffer_put(buffer);
         return ret;
     }
+    struct driver_dma_buffer *stage;
+    ret = driver_dma_buffer_create(xhci->hcd.hcd_dev, PAGE_SIZE, PAGE_SIZE,
+                                   &stage);
+    if (ret) {
+        driver_dma_buffer_put(buffer);
+        return ret;
+    }
+    ep->stage_buffer = stage;
+    ep->interrupt_stage = driver_dma_buffer_data(stage);
+    ep->stage_dma = driver_dma_buffer_address(stage);
+    memset(ep->interrupt_stage, 0, PAGE_SIZE);
     *out = ep;
     return 0;
 }
@@ -2087,7 +2143,10 @@ static int xhci_alloc_ep(xhci_controller_t *xhci, xhci_ep_t **out)
 static void xhci_free_ep(xhci_controller_t *xhci, xhci_ep_t *ep)
 {
     if (!xhci->arena) {
-        kfree(ep->alloc_ptr);
+        if (ep->stage_buffer)
+            driver_dma_buffer_put(ep->stage_buffer);
+        if (ep->allocation)
+            driver_dma_buffer_put(ep->allocation);
         return;
     }
     struct xhci_platform_endpoint *entry = (void *)ep;
@@ -2378,7 +2437,7 @@ static int xhci_remove(device_t *dev)
     dev->drv_priv = NULL;
     driver_dma_buffer_put(xhci->bulk_buffer);
     if (!xhci->arena)
-        kfree(xhci->alloc_ptr);
+        driver_dma_buffer_put(xhci->allocation);
     return 0;
 }
 
