@@ -1,6 +1,9 @@
 # BusyBox owns PID 1, child reaping, shell restart and shutdown.
 ::sysinit:/bin/sh /etc/init.d/rcS
-::respawn:-/bin/sh
+# a20-console is the single console policy point: development images carry
+# /etc/a20/console-dev and get a root shell; production images omit it and
+# start the authenticated a20-login instead.
+::respawn:/bin/a20-console
 ::ctrlaltdel:/bin/reboot
 ::shutdown:/bin/sync
 # The kernel's reboot syscall performs the final VFS shutdown.

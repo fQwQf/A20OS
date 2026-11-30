@@ -1,6 +1,8 @@
 /* Narrow Native SDK/syscall adapters for the Rust svcmgr state machine. */
 #include "liba20rt/a20_sdk.h"
 #include "a20_services_idl.h"
+#include "svcmgr_manifest.h"
+#include "svcmgr_mint.h"
 #include "svcmgr_rust_abi.h"
 
 /* Defined once by rust_peer_crt0.c, alongside the shared Rust Native CRT. */
@@ -102,6 +104,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
                               uint32_t service_slot,
                               svcmgr_handle_t ping_child, uint32_t ping_slot,
                               svcmgr_handle_t stdout_handle,
+                              uint32_t uid, uint32_t gid, uint64_t caps,
                               svcmgr_handle_t *out_task)
 {
     if (!argv || argc == 0 || !out_task)
@@ -116,7 +119,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
     };
     a20_task_spawn_args_t spawn = {0};
     spawn.size = sizeof(spawn);
-    spawn.version = 2;
+    spawn.version = 3;
     spawn.image = image;
     spawn.root_dir = root;
     spawn.cwd_dir = A20_HANDLE_NULL;
@@ -129,11 +132,60 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
     spawn.stdin_handle = A20_HANDLE_NULL;
     spawn.stdout_handle = stdout_handle;
     spawn.stderr_handle = stdout_handle;
+    /* The service principal: uid/gid plus exactly the capabilities the
+     * manifest grants.  sys_a20_task_spawn verifies the caller owns them. */
+    spawn.uid = (int32_t)uid;
+    spawn.gid = (int32_t)gid;
+    spawn.credential_flags = A20_SPAWN_SET_CREDENTIALS;
+    spawn.cap_effective = caps;
+    spawn.cap_permitted = caps;
+    spawn.cap_bounding = caps;
     a20_status_t status = a20_syscall6(A20_SYS_task_spawn,
                           (uint64_t)(uintptr_t)&spawn, 0, 0, 0, 0, 0);
     if (status >= 0)
         *out_task = spawn.out_task;
     return status;
+}
+
+int64_t a20_svcmgr_mint_handle(svcmgr_handle_t source, uint32_t rights,
+                               uint32_t op_budget, uint32_t ttl_ms,
+                               svcmgr_handle_t *out_minted,
+                               uint32_t *out_rights)
+{
+    if (!out_minted || !out_rights)
+        return -A20_ERR_INVALID_ARGUMENT;
+    a20_rights_t minted_rights = 0;
+    a20_status_t st = svcmgr_mint_handle(source, rights, op_budget, ttl_ms,
+                                         out_minted, &minted_rights);
+    if (st >= 0)
+        *out_rights = (uint32_t)minted_rights;
+    return st;
+}
+
+int64_t a20_svcmgr_peer_creds(svcmgr_handle_t endpoint,
+                              svcmgr_peer_creds_t *out)
+{
+    if (!out)
+        return -A20_ERR_INVALID_ARGUMENT;
+    a20_peer_creds_args_t pc;
+    a20_memset(&pc, 0, sizeof(pc));
+    a20_status_t status = a20_channel_peer_creds(endpoint, &pc);
+    if (a20_status_is_err(status))
+        return status;
+    out->valid = pc.valid;
+    out->pid = pc.pid;
+    out->uid = pc.uid;
+    out->euid = pc.euid;
+    out->gid = pc.gid;
+    out->egid = pc.egid;
+    out->ngroups = pc.ngroups > SVCMGR_PEER_MAX_GROUPS
+                       ? SVCMGR_PEER_MAX_GROUPS : pc.ngroups;
+    for (uint32_t i = 0; i < SVCMGR_PEER_MAX_GROUPS; i++)
+        out->groups[i] = pc.groups[i];
+    out->cap_effective = pc.cap_effective;
+    out->cap_permitted = pc.cap_permitted;
+    out->cap_ambient = pc.cap_ambient;
+    return A20_OK;
 }
 
 int64_t a20_svcmgr_channel_send(svcmgr_handle_t endpoint,
@@ -169,6 +221,41 @@ int64_t a20_svcmgr_registry_reply(svcmgr_handle_t endpoint, int64_t result,
     return a20_channel_send_flags(endpoint, &result, sizeof(result),
                                   has_endpoint ? &service_endpoint : 0,
                                   has_endpoint ? 1 : 0, A20_MSG_NONBLOCK);
+}
+
+int64_t a20_svcmgr_registry_reply_to(svcmgr_handle_t reply_endpoint,
+                                     int64_t result,
+                                     svcmgr_handle_t service_endpoint,
+                                     uint32_t has_endpoint)
+{
+    return a20_channel_send_flags(reply_endpoint, &result, sizeof(result),
+                                  has_endpoint ? &service_endpoint : 0,
+                                  has_endpoint ? 1 : 0, A20_MSG_NONBLOCK);
+}
+
+int64_t a20_svcmgr_registry_reply_rights_to(svcmgr_handle_t reply_endpoint,
+                                            int64_t result,
+                                            svcmgr_handle_t service_endpoint,
+                                            uint32_t has_endpoint,
+                                            uint32_t transfer_rights)
+{
+    if (!has_endpoint)
+        return a20_channel_send_flags(reply_endpoint, &result, sizeof(result),
+                                      0, 0, A20_MSG_NONBLOCK);
+    a20_rights_t rights = (a20_rights_t)transfer_rights;
+    a20_msg_send_args_t args;
+    a20_memset(&args, 0, sizeof(args));
+    args.size = sizeof(args);
+    args.version = 1;
+    args.channel = reply_endpoint;
+    args.data = (uint64_t)(uintptr_t)&result;
+    args.data_len = sizeof(result);
+    args.flags = A20_MSG_NONBLOCK;
+    args.handles = (uint64_t)(uintptr_t)&service_endpoint;
+    args.handle_count = 1;
+    args.transfer_rights = (uint64_t)(uintptr_t)&rights;
+    return a20_syscall6(A20_SYS_channel_send, (uint64_t)(uintptr_t)&args,
+                        0, 0, 0, 0, 0);
 }
 
 int64_t a20_svcmgr_close(svcmgr_handle_t handle)
@@ -229,8 +316,7 @@ void a20_svcmgr_panic_exit(int32_t code)
 
 int64_t a20_svcmgr_read_cmdline(uint8_t *out_bytes, uint32_t capacity,
                                 uint32_t *out_length)
-{
-    if (!out_bytes || !capacity || !out_length)
+{    if (!out_bytes || !capacity || !out_length)
         return -A20_ERR_INVALID_ARGUMENT;
     *out_length = 0;
 
@@ -254,5 +340,46 @@ int64_t a20_svcmgr_read_cmdline(uint8_t *out_bytes, uint32_t capacity,
     if (status < 0)
         return A20_OK; /* same fallback as the C implementation */
     *out_length = got < capacity ? (uint32_t)got : capacity;
+    return A20_OK;
+}
+
+int64_t a20_svcmgr_manifest_load(void *entries, uint32_t capacity,
+                                 uint32_t ufsd_blk, uint32_t *out_count,
+                                 char *err, uint32_t err_cap)
+{
+    if (!entries || !out_count || !capacity)
+        return -A20_ERR_INVALID_ARGUMENT;
+    return svcmgr_manifest_load((svcmgr_manifest_entry_t *)entries, capacity,
+                                ufsd_blk, out_count, err, err_cap);
+}
+
+int64_t a20_svcmgr_spawn_linux(const char *path, svcmgr_handle_t root,
+                               svcmgr_handle_t *out_task)
+{
+    if (!path || !out_task)
+        return -A20_ERR_INVALID_ARGUMENT;
+
+    a20_clone_args_t ca;
+    a20_memset(&ca, 0, sizeof(ca));
+    ca.size = sizeof(ca);
+    ca.version = 1;
+    ca.flags = A20_CLONE_COW_VM;
+    ca.root_dir = root;
+    ca.cwd_dir = A20_HANDLE_NULL;
+    ca.stack = 0;
+    ca.out_task = A20_HANDLE_NULL;
+    ca.out_root = A20_HANDLE_NULL;
+    ca.out_cwd = A20_HANDLE_NULL;
+    ca.out_self = A20_HANDLE_NULL;
+
+    a20_status_t pid = a20_task_clone(&ca);
+    if (pid == 0) {
+        char *argv[2] = { (char *)path, NULL };
+        (void)a20_task_execve(path, argv, NULL, NULL);
+        a20_task_exit(127);
+    }
+    if (pid < 0)
+        return pid;
+    *out_task = ca.out_task;
     return A20_OK;
 }

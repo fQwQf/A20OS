@@ -1,41 +1,110 @@
 #!/bin/sh
 # A20OS stage-2 init for the server world.  The kernel already mounted
 # devtmpfs/proc/sysfs under /extra before the chroot, so /dev /proc /sys
-# are live here.  Starts the minimum server daemons (all busybox/dropbear/
-# chrony from Alpine upstream) and then opens a root console shell —
-# deliberately minimal until A20OS grows an authenticated login path
-# (no getty/PAM yet, see docs/zh/status/current/server-readiness.md §五).
+# are live here.  Starts the minimum server daemons (busybox/dropbear/chrony
+# from Alpine upstream), then the A20OS authentication daemon, and finally
+# hands the console to a20-login.  The Alpine BusyBox login/passwd applets are
+# deliberately not used: the same a20-authd policy, rate limiting, LOOKUP and
+# first-boot enrolment as the RAMFS image are the only console path.
 
 export HOME=/root
 export SHELL=/bin/sh
 export TERM=vt100
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-mkdir -p /run /tmp /var/log /var/empty /etc/dropbear /var/lib/chrony 2>/dev/null || true
+mkdir -p /home /run /tmp /var/tmp /var/log /var/empty /etc/dropbear /etc/crontabs
+chmod 1777 /tmp /var/tmp
 mkdir -p /dev/pts 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs tmpfs /run 2>/dev/null || true
-
-# Kernel timestamps start at the build constant and there is no RTC driver
-# yet (docs/zh/status/current/server-readiness.md §七); chrony -q steps the clock once from
-# the configured NTP source so logs/ certificates get sane times.  Failure
-# (no network / no server reachable) must not block boot.
-chronyd -f -q 2>/dev/null &
-sleep 2
-
-# Kernel log to a file so post-mortem does not depend on the serial console.
-syslogd -O /var/log/messages 2>/dev/null || true
-
-# First boot generates dropbear host keys; subsequent boots reuse them.
-if [ ! -f /etc/dropbear/dropbear_rsa_host_key ]; then
-    dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key 2>/dev/null
+if [ ! -e /var/run ] && [ ! -L /var/run ]; then
+    ln -s /run /var/run
 fi
-# SSH on 22; the qemu-riscv64-server instance forwards host port 2222.
-dropbear -p 22 2>/dev/null || echo "[server-init] dropbear failed to start"
+
+# Keep userspace syslog alongside the kernel's own persistent logs.
+syslogd -O /var/log/messages || echo "[server-init] syslogd failed to start" >&2
+
+# Authentication is shared with the RAMFS image.  Prefer the Native
+# supervisor (it owns exit/restart supervision); if it was not packaged,
+# start the daemon directly.  Either way the AF_UNIX endpoint and the
+# account policy are identical, and the console fails closed without it.
+mkdir -p /run/a20-auth
+chmod 700 /run/a20-auth
+# apk --usermode applies the build umask to extracted files and drops setuid,
+# so re-assert the privilege boundary explicitly.  a20-login is init-only;
+# a20-su is the remaining setuid entry point until the session broker lands.
+chmod 0700 /bin/a20-login 2>/dev/null || true
+chmod 0755 /bin/a20-su 2>/dev/null || true
+chmod 0600 /etc/shadow 2>/dev/null || true
+chmod 0644 /etc/passwd /etc/group 2>/dev/null || true
+rm -f /run/a20-authd.ready
+if [ -x /bin/a20-svcmgr ]; then
+    /bin/a20-svcmgr --authd-only &
+elif [ -x /bin/a20-authd ]; then
+    /bin/a20-authd &
+else
+    echo "[server-init] a20-authd missing; refusing an unauthenticated console" >&2
+    exit 1
+fi
+i=0
+while [ ! -e /run/a20-authd.ready ] && [ "$i" -lt 50 ]; do
+    i=$((i + 1))
+    sleep 0.1 2>/dev/null || sleep 1
+done
+if [ ! -e /run/a20-authd.ready ]; then
+    echo "[server-init] a20-authd failed to become ready" >&2
+    exit 1
+fi
+
+# Privileged session broker: a20-su is non-setuid and reaches this socket;
+# the broker verifies through authd and spawns the shell with task_spawn v3.
+if [ -x /bin/a20-sessiond ]; then
+    /bin/a20-sessiond &
+else
+    echo "[server-init] a20-sessiond missing; su is unavailable" >&2
+fi
+
+# Remove the Alpine login/passwd applets so a stray invocation cannot
+# reintroduce a second, unratelimited shadow path behind a20-authd's back.
+# Account changes go through a20-passwd (daemon-mediated) or the a20-user*
+# administration tools.
+rm -f /bin/login /bin/passwd /usr/bin/passwd 2>/dev/null || true
+
+# Chronyd creates its command socket directory with the service credentials.
+chronyd -n &
+
+# SSH starts in the background: host-key generation must not delay the
+# console, and a slow first-boot RSA key made the console look dead.  ed25519
+# is the normal path; RSA remains a fallback for older dropbearkey builds.
+# Password auth goes through a20-authd via the LD_PRELOAD shim; without the
+# shim Dropbear would read /etc/shadow itself, so SSH is disabled rather than
+# falling back to a second authentication path.
+(
+    if [ ! -f /etc/dropbear/dropbear_ed25519_host_key ]; then
+        dropbearkey -t ed25519 -f /etc/dropbear/dropbear_ed25519_host_key ||
+            dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key
+    fi
+    if [ ! -f /usr/lib/liba20authshim.so ]; then
+        echo "[server-init] a20 Dropbear auth shim missing; SSH disabled" >&2
+    else
+        LD_PRELOAD=/usr/lib/liba20authshim.so dropbear -p 22 ||
+            echo "[server-init] dropbear failed to start" >&2
+    fi
+) &
 
 # Periodic jobs (busybox crond uses /etc/crontabs/root).
-mkdir -p /etc/crontabs 2>/dev/null || true
-echo '*/10 * * * * chronyd -q' > /etc/crontabs/root 2>/dev/null || true
-crond 2>/dev/null || true
+crond -c /etc/crontabs || echo "[server-init] crond failed to start" >&2
 
-exec /bin/sh -l
+# a20-login owns first-boot enrolment: while /etc/a20/firstboot exists and
+# root has no verifier it prompts for a new password, calls authd ENROLL and
+# removes the marker.  A missing login binary must fail closed; falling back
+# to a shell would turn a packaging error into an unauthenticated root
+# console, and an operator can still repair the image offline.
+if [ ! -x /bin/a20-login ]; then
+    echo "[server-init] /bin/a20-login missing; refusing an unauthenticated console" >&2
+    exit 1
+fi
+while :; do
+    /bin/a20-login
+    sleep 1
+done

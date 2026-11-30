@@ -335,8 +335,13 @@ static int test_epoll_validation(void)
     unlink("/tmp/poll_edge_reg.tmp");
 
     /* Duplicate ADD is EEXIST; MOD/DEL of a missing fd is ENOENT. */
+    static struct epoll_event large_out[10000];
     if (epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) != 0)
         return fail("epoll_ctl ADD", errno);
+    if (write(p[1], "x", 1) != 1 ||
+        epoll_wait(ep, large_out, sizeof(large_out) / sizeof(large_out[0]), 0) != 1 ||
+        !(large_out[0].events & EPOLLIN))
+        return fail("epoll_wait large output array", errno);
     if (epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) != -1 || errno != EEXIST)
         return fail("epoll_ctl re-ADD", errno);
     if (epoll_ctl(ep, EPOLL_CTL_MOD, p[1], &ev) != -1 || errno != ENOENT)

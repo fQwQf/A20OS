@@ -2,7 +2,7 @@
  * Linux-ABI extension smoke test: keyring, AIO, acct, fanotify, pidfd.
  *
  * Exercises the syscalls added in the A20OS "complete the Linux ABI" work:
- *   add_key/request_key/keyctl     kernel/ipc/keyring.c
+ *   add_key/request_key/keyctl     kernel/security/keyring.c
  *   io_setup/io_submit/io_getevents/io_destroy   kernel/fs/aio.c
  *   acct                            kernel/proc/acct.c
  *   fanotify_init/fanotify_mark     kernel/fs/inotify.c

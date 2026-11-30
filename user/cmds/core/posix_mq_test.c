@@ -288,6 +288,46 @@ static int bench_roundtrip(void)
     return 0;
 }
 
+/*
+ * The queue mode decides who may open at all; the descriptor's O_RDONLY /
+ * O_WRONLY / O_RDWR decides what that particular handle may do.  A 0666
+ * queue opened O_RDONLY must not accept mq_send, and an O_WRONLY handle must
+ * not accept mq_receive.
+ */
+static int test_descriptor_access_mode(void)
+{
+    const char *name = "/a20_mq_mode";
+    mq_unlink(name);
+    struct mq_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.mq_maxmsg = 4;
+    attr.mq_msgsize = 16;
+    mqd_t rw = mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0666, &attr);
+    CHK(rw >= 0, "mq_open O_RDWR");
+    mqd_t ro = mq_open(name, O_RDONLY);
+    CHK(ro >= 0, "mq_open O_RDONLY");
+    mqd_t wo = mq_open(name, O_WRONLY);
+    CHK(wo >= 0, "mq_open O_WRONLY");
+
+    char message[8] = { 0 };
+    errno = 0;
+    CHK(mq_send(ro, message, sizeof(message), 0) == -1 && errno == EBADF,
+        "mq_send on O_RDONLY");
+    CHK(mq_send(rw, message, sizeof(message), 0) == 0, "mq_send O_RDWR");
+
+    errno = 0;
+    CHK(mq_receive(wo, message, sizeof(message), NULL) == -1 &&
+        errno == EBADF, "mq_receive on O_WRONLY");
+    CHK(mq_receive(ro, message, sizeof(message), NULL) ==
+        (ssize_t)sizeof(message), "mq_receive O_RDONLY");
+
+    CHK(mq_close(ro) == 0 && mq_close(wo) == 0 && mq_close(rw) == 0,
+        "mq_close mode handles");
+    CHK(mq_unlink(name) == 0, "mq_unlink mode");
+    puts("POSIX_MQ_TEST: descriptor access mode PASS");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0)
@@ -306,6 +346,10 @@ int main(int argc, char **argv)
         return 1;
     }
     puts("POSIX_MQ_TEST: notification PASS");
+    if (test_descriptor_access_mode()) {
+        puts("POSIX_MQ_TEST: FAIL");
+        return 1;
+    }
     if (test_pressure()) {
         puts("POSIX_MQ_TEST: FAIL");
         return 1;

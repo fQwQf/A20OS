@@ -155,6 +155,23 @@ static void id_child(int fd) {
     _exit(0);
 }
 
+/* The authorization snapshot retired chain is bounded at 256.  A task that
+ * keeps publishing credentials beyond that bound must fail closed rather
+ * than allocate-and-drop one snapshot per transition.  The first operation
+ * that needs CAP_SETUID after the bound must be refused. */
+static void snapshot_bound_child(void) {
+    for (int i = 0; i < 300; i++) {
+        if (setuid(getuid()) != 0)
+            _exit(1);
+    }
+    errno = 0;
+    if (setuid(1000) != -1 || errno != EPERM)
+        _exit(2);
+    if (geteuid() != 0)
+        _exit(3);
+    _exit(0);
+}
+
 int main(void) {
     printf("CRED_STATE_TEST: start\n");
 
@@ -186,6 +203,20 @@ int main(void) {
         if (step != 0)
             return fail("capset-matrix", step);
         printf("CRED_STATE_TEST: capset-matrix PASS\n");
+    }
+
+    {
+        pid_t pid = fork();
+        if (pid < 0)
+            return fail("snapshot-bound-fork", 0);
+        if (pid == 0)
+            snapshot_bound_child();
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid)
+            return fail("snapshot-bound-wait", 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            return fail("snapshot-bound", status);
+        printf("CRED_STATE_TEST: snapshot-bound PASS\n");
     }
 
     if (getresuid(&ruid, &euid, &suid) != 0)
