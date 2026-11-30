@@ -21,6 +21,9 @@
 #include "mm/slab.h"
 #include "firmware/acpi.h"
 #include "drivers/iommu.h"
+#include "drivers/bus/pci_bus.h"
+#include "drivers/core/dma_mapping.h"
+#include "drivers/core/driver_core.h"
 
 #define VTD_CAP_REG          0x08
 #define VTD_ECAP_REG         0x10
@@ -483,11 +486,208 @@ static int vtd_fault_poll(uint32_t pci_id, int owner,
     return 0;
 }
 
+/* ---- kernel-owned DMA domains (SDK / in-kernel PCI drivers) ---- */
+
+struct vtd_kernel_domain {
+    device_t *device;
+    uint16_t requester;
+    int owner;
+    bool attached;
+};
+
+static int g_vtd_native_owner = -1;
+/* A kernel domain is attached outside g_vtd.lock (attach takes it itself), so
+ * reserve the requester here to keep two domain_alloc() callers from stealing
+ * each other's context entry in that window. */
+static uint32_t g_vtd_kernel_requester[(1U << 16) / 32U];
+
+static bool vtd_kernel_reserved(uint16_t requester)
+{
+    return (g_vtd_kernel_requester[requester / 32U] &
+            (1U << (requester % 32U))) != 0;
+}
+
+static void vtd_kernel_reserve(uint16_t requester, bool reserved)
+{
+    if (reserved)
+        g_vtd_kernel_requester[requester / 32U] |= 1U << (requester % 32U);
+    else
+        g_vtd_kernel_requester[requester / 32U] &= ~(1U << (requester % 32U));
+}
+
+static void vtd_free_table(uint64_t pa, int level)
+{
+    uint64_t *table = vtd_virt(pa);
+    if (!table)
+        return;
+    if (level > 0) {
+        for (unsigned i = 0; i < 512; i++)
+            if (table[i] & VTD_PTE_R)
+                vtd_free_table(table[i] & VTD_PAGE_MASK, level - 1);
+    }
+    pfa_free_page(phys_to_pfn(pa & VTD_PAGE_MASK));
+}
+
+static void vtd_destroy_domain(int owner)
+{
+    struct vtd_domain **link = &g_vtd.domains;
+    while (*link && (*link)->owner != owner)
+        link = &(*link)->next;
+    struct vtd_domain *domain = *link;
+    if (!domain)
+        return;
+    *link = domain->next;
+    while (domain->requesters) {
+        struct vtd_requester *dead = domain->requesters;
+        domain->requesters = dead->next;
+        kfree(dead);
+    }
+    while (domain->iova) {
+        struct vtd_iova *dead = domain->iova;
+        domain->iova = dead->next;
+        kfree(dead);
+    }
+    vtd_free_table(domain->pml4_pa, 3);
+    kfree(domain);
+}
+
+static bool vtd_requester_in_use(uint32_t pci_id)
+{
+    for (struct vtd_domain *domain = g_vtd.domains; domain; domain = domain->next)
+        if (vtd_domain_has_requester(domain, pci_id))
+            return true;
+    return false;
+}
+
+static int vtd_kernel_map(void *opaque, uint64_t physical,
+                          enum driver_dma_direction direction,
+                          uint64_t *address, bool *needs_unmap)
+{
+    (void)direction;
+    struct vtd_kernel_domain *context = opaque;
+    if (!address || (physical & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    pfn_t pfn = phys_to_pfn(physical);
+    if (pfn == PFN_NONE)
+        return -EINVAL;
+    uint64_t iova = 0;
+    int ret = vtd_map_pages(context->requester, context->owner, &pfn, 1, &iova);
+    if (ret)
+        return ret;
+    *address = iova;
+    if (needs_unmap)
+        *needs_unmap = true;
+    return 0;
+}
+
+static int vtd_kernel_unmap(void *opaque, uint64_t address,
+                            enum driver_dma_direction direction)
+{
+    (void)direction;
+    struct vtd_kernel_domain *context = opaque;
+    return vtd_unmap_pages(context->requester, context->owner, address, 1);
+}
+
+static int vtd_kernel_deactivate(void *opaque)
+{
+    struct vtd_kernel_domain *context = opaque;
+    if (pci_cfg_read16(context->device, 0x04) & 4)
+        return -EBUSY;
+    if (!context->attached)
+        return 0;
+    int ret = vtd_detach_device(context->requester, context->owner);
+    if (!ret)
+        context->attached = false;
+    return ret;
+}
+
+static void vtd_kernel_release(void *opaque)
+{
+    struct vtd_kernel_domain *context = opaque;
+    if (!context)
+        return;
+    if (context->attached)
+        (void)vtd_detach_device(context->requester, context->owner);
+    mutex_lock(&g_vtd.lock);
+    vtd_destroy_domain(context->owner);
+    vtd_kernel_reserve(context->requester, false);
+    mutex_unlock(&g_vtd.lock);
+    kfree(context);
+}
+
 static int vtd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
 {
-    (void)dev;
-    (void)out;
-    return -EOPNOTSUPP;
+    if (!out)
+        return -EINVAL;
+    *out = NULL;
+    if (!dev)
+        return -EINVAL;
+    if (!g_vtd.ready)
+        return -ENODEV;
+    if (dev->user_owned)
+        return -EBUSY;
+    unsigned bus, slot, function;
+    int ret = pci_device_location(dev, &bus, &slot, &function);
+    if (ret)
+        return ret;
+    if (bus > 255 || slot > 31 || function > 7)
+        return -EINVAL;
+    uint16_t requester = (uint16_t)((bus << 8) | (slot << 3) | function);
+    if (requester >> 16)
+        return -EOPNOTSUPP;
+    if (pci_cfg_read16(dev, 0x04) & 4)
+        return -EBUSY;
+
+    struct vtd_kernel_domain *context = kcalloc(1, sizeof(*context));
+    if (!context)
+        return -ENOMEM;
+    mutex_lock(&g_vtd.lock);
+    if (vtd_requester_in_use(requester) || vtd_kernel_reserved(requester)) {
+        mutex_unlock(&g_vtd.lock);
+        kfree(context);
+        return -EBUSY;
+    }
+    if (g_vtd_native_owner == (int)0x80000000U) {
+        mutex_unlock(&g_vtd.lock);
+        kfree(context);
+        return -ENOSPC;
+    }
+    vtd_kernel_reserve(requester, true);
+    context->owner = --g_vtd_native_owner;
+    context->requester = requester;
+    context->device = dev;
+    mutex_unlock(&g_vtd.lock);
+
+    ret = vtd_attach_device(requester, context->owner);
+    if (ret) {
+        mutex_lock(&g_vtd.lock);
+        vtd_destroy_domain(context->owner);
+        vtd_kernel_reserve(requester, false);
+        mutex_unlock(&g_vtd.lock);
+        kfree(context);
+        return ret;
+    }
+    context->attached = true;
+
+    const struct driver_dma_managed_ops ops = {
+        .map_page = vtd_kernel_map,
+        .unmap_page = vtd_kernel_unmap,
+        .deactivate = vtd_kernel_deactivate,
+        .release = vtd_kernel_release,
+    };
+    struct driver_dma_domain *domain = NULL;
+    ret = driver_dma_domain_create_managed(dev, &ops, context, &domain);
+    if (ret) {
+        (void)vtd_detach_device(requester, context->owner);
+        mutex_lock(&g_vtd.lock);
+        vtd_destroy_domain(context->owner);
+        vtd_kernel_reserve(requester, false);
+        mutex_unlock(&g_vtd.lock);
+        kfree(context);
+        return ret;
+    }
+    *out = domain;
+    return 0;
 }
 
 static bool vtd_routes(uint32_t pci_id)

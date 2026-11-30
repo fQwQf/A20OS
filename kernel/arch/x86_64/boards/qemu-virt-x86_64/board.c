@@ -136,14 +136,40 @@ static void x86_64_reboot(void) {
 }
 
 extern void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
+extern void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
+                                  int bus_start, int bus_end);
 extern int intel_vtd_init(void);
 extern int amd_vi_init(void);
 
 static void x86_64_enumerate_buses(void) {
     (void)intel_vtd_init();
     (void)amd_vi_init();
+#ifdef CONFIG_ACPI
+    (void)acpi_pci_register_mmio_apertures();
+#endif
     /* MCFG bus numbers are inclusive; the PCI scanner takes an exclusive end.
      * Without MCFG, CF8/CFC is the PC-compatible config-space mechanism. */
+    int segments = firmware_acpi_mcfg_count();
+    if (segments > 0) {
+        int scanned = 0;
+        for (int i = 0; i < segments; i++) {
+            uint16_t segment = 0;
+            uintptr_t ecam = 0;
+            uint8_t first = 0, last = 0;
+            if (firmware_acpi_mcfg_segment((size_t)i, &segment, &ecam,
+                                           &first, &last))
+                continue;
+            if (!segment) {
+                printf("[PCI] MCFG ECAM configuration, buses %d..%d\n",
+                       (int)first, (int)last);
+            }
+            pci_enumerate_segment(segment, ecam, (int)first,
+                                  (int)last + 1);
+            scanned++;
+        }
+        if (scanned)
+            return;
+    }
     uintptr_t ecam = firmware_acpi_mcfg_base();
     int bus_start = 0, bus_end = 256;
     uint8_t first, last;

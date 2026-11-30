@@ -51,6 +51,7 @@ extern void acpi_os_start_worker(void);
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/memory.h"
 #include "drivers/core/runtime_test.h"
+#include "drivers/bus/pci_aperture_test.h"
 #include "drvmod/drvmod.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/usb_storage.h"
@@ -560,6 +561,7 @@ void init_kthread(void) {
 
     boot_report_start();
     driver_runtime_selftest_boot();
+    pci_aperture_selftest_boot();
     arch_run_bootarg_selftests();
     a20_driver_boot_selftests();
     hyp_boot_selftest();

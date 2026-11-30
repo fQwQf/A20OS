@@ -24,6 +24,7 @@ static const struct {
     [DEV_CLASS_INPUT]   = {"event", "input",   29},
     [DEV_CLASS_DISPLAY] = {"fb",    "display", 13},
     [DEV_CLASS_AUDIO]   = {"audio", "audio",   116},
+    [DEV_CLASS_RTC]     = {"rtc",   "rtc",     254},
 };
 #define CLASS_COUNT (sizeof(class_description) / sizeof(class_description[0]))
 
@@ -303,6 +304,7 @@ int class_device_has_devnode(const class_device_t *cdev)
     return cdev && (cdev->class_type == DEV_CLASS_CHAR ||
                     cdev->class_type == DEV_CLASS_BLOCK ||
                     cdev->class_type == DEV_CLASS_AUDIO ||
+                    cdev->class_type == DEV_CLASS_RTC ||
                     (cdev->class_type == DEV_CLASS_NET && class_device_has_file_protocol(cdev)));
 }
 

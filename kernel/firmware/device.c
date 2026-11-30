@@ -349,6 +349,158 @@ static int walk(const fw_node_t *node, device_t *parent, unsigned depth,
     }
     return 0;
 }
+/* Remove firmware devices whose _STA now reports absent.  The caller has
+ * already refreshed the ACPI records, and PCIe removal is handled separately
+ * by pci_rescan(); this covers dock/tablet/hot-removed non-PCI devices. */
+void firmware_device_prune_absent(void)
+{
+    size_t count = 0;
+    mutex_lock(&devices_lock);
+    for (firmware_device_t *owned = devices; owned; owned = owned->next)
+        count++;
+    if (!count) {
+        mutex_unlock(&devices_lock);
+        return;
+    }
+    device_t **snapshot = kmalloc(count * sizeof(*snapshot));
+    if (!snapshot) {
+        mutex_unlock(&devices_lock);
+        return;
+    }
+    size_t used = 0;
+    for (firmware_device_t *owned = devices; owned && used < count;
+         owned = owned->next)
+        if (device_get(&owned->platform.dev))
+            snapshot[used++] = &owned->platform.dev;
+    mutex_unlock(&devices_lock);
+
+    for (size_t i = 0; i < used; i++) {
+        device_t *dev = snapshot[i];
+        if (!device_is_registered(dev))
+            continue;
+        int available = fw_node_available(&dev->firmware_node);
+        if (available != 0)
+            continue;
+        int rc = device_unregister(dev);
+        if (rc)
+            kwarn("[FIRMWARE] %s remove failed: %d; binding retained\n",
+                  dev->name ? dev->name : "?", rc);
+        else
+            kinfo("[FIRMWARE] %s removed (_STA absent)\n",
+                  dev->name ? dev->name : "?");
+    }
+    for (size_t i = 0; i < used; i++)
+        device_put(snapshot[i]);
+    kfree(snapshot);
+}
+
+/* Apply a refreshed _CRS to devices that are not currently bound.  A bound
+ * driver owns its parsed resource view; changing it underneath the driver
+ * would require a full rebind, so the old copy is retained and logged. */
+void firmware_device_refresh_resources(void)
+{
+    size_t count = 0;
+    mutex_lock(&devices_lock);
+    for (firmware_device_t *owned = devices; owned; owned = owned->next)
+        count++;
+    if (!count) {
+        mutex_unlock(&devices_lock);
+        return;
+    }
+    device_t **snapshot = kmalloc(count * sizeof(*snapshot));
+    if (!snapshot) {
+        mutex_unlock(&devices_lock);
+        return;
+    }
+    size_t used = 0;
+    for (firmware_device_t *owned = devices; owned && used < count;
+         owned = owned->next) {
+        if (!device_get(&owned->platform.dev))
+            continue;
+        snapshot[used++] = &owned->platform.dev;
+    }
+    mutex_unlock(&devices_lock);
+
+    for (size_t d = 0; d < used; d++) {
+        device_t *dev = snapshot[d];
+        if (dev->drv || device_is_stopping(dev))
+            continue;
+        mutex_lock(&dev->lifecycle_lock);
+        if (dev->drv) {
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        const fw_node_t *node = &dev->firmware_node;
+        size_t memory_count = 0, irq_count = 0;
+        fw_resource_t range;
+        fw_reference_t reference;
+        int count_rc;
+        while ((count_rc = fw_node_resource(node, memory_count, &range)) == 0)
+            memory_count++;
+        if (count_rc != -ENOENT) {
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        while ((count_rc = fw_node_irq(node, irq_count, &reference)) == 0)
+            irq_count++;
+        if (count_rc != -ENOENT) {
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        if (memory_count > 0x7fffffffU || irq_count > 0x7fffffffU - memory_count ||
+            memory_count + irq_count > SIZE_MAX / sizeof(resource_t)) {
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        resource_t *fresh = kcalloc(memory_count + irq_count, sizeof(*fresh));
+        if (!fresh) {
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        int read_error = 0;
+        for (size_t i = 0; i < memory_count; i++) {
+            if (fw_node_resource(node, i, &range)) {
+                read_error = 1;
+                break;
+            }
+            fresh[i] = (resource_t){
+                .type = range.type == FW_RESOURCE_IO ? RES_IOPORT : RES_MMIO,
+                .start = range.address,
+                .end = range.address + range.size - 1,
+                .flags = range.flags,
+                .name = range.name,
+            };
+        }
+        if (read_error) {
+            kfree(fresh);
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        bool changed = dev->res_count != (int)(memory_count + irq_count);
+        for (size_t i = 0; !changed && i < memory_count; i++)
+            changed = dev->res[i].type != fresh[i].type ||
+                      dev->res[i].start != fresh[i].start ||
+                      dev->res[i].end != fresh[i].end ||
+                      dev->res[i].flags != fresh[i].flags;
+        if (!changed) {
+            kfree(fresh);
+            mutex_unlock(&dev->lifecycle_lock);
+            continue;
+        }
+        kfree(dev->res);
+        dev->res = fresh;
+        dev->res_count = (int)(memory_count + irq_count);
+        /* IRQ entries are zeroed and materialized by firmware_device_prepare()
+         * on the next probe, exactly like a freshly registered device. */
+        kinfo("[FIRMWARE] %s: _CRS refreshed (%zu mem, %zu irq)\n",
+              dev->name ? dev->name : "?", memory_count, irq_count);
+        mutex_unlock(&dev->lifecycle_lock);
+    }
+    for (size_t d = 0; d < used; d++)
+        device_put(snapshot[d]);
+    kfree(snapshot);
+}
+
 int firmware_device_enumerate(const fw_node_t *root) {
     if (!fw_node_valid(root))
         return -EINVAL;

@@ -26,6 +26,7 @@
 /* Keep in sync with kernel/include/drivers/driver_descriptor.h. */
 #define A20_DRIVER_ABI               13U
 #define A20_DRIVER_ABI_SDK_V1        0x00010001U
+#define A20_DRIVER_ABI_SDK_V2        0x00020001U
 #define A20_DRIVER_MAX_MATCH 4
 /* kernel/include/core/syscall_nr.h: A20 Linux-ABI extension. */
 #ifndef SYS_a20_driver_activate
@@ -162,7 +163,8 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
         if (out->magic != A20_DRIVER_DESCRIPTOR_MAGIC ||
             out->version != A20_DRIVER_DESCRIPTOR_VERSION ||
             (out->abi != A20_DRIVER_ABI &&
-             out->abi != A20_DRIVER_ABI_SDK_V1) ||
+             out->abi != A20_DRIVER_ABI_SDK_V1 &&
+             out->abi != A20_DRIVER_ABI_SDK_V2) ||
             out->match_count > A20_DRIVER_MAX_MATCH || !out->name[0] ||
             !memchr(out->name, '\0', sizeof(out->name)))
             return -1;
@@ -170,6 +172,15 @@ static int read_descriptor(const char *path, a20_driver_desc_t *out)
     }
     close(fd);
     return -1;
+}
+
+static const char *abi_str(uint32_t abi)
+{
+    if (abi == A20_DRIVER_ABI_SDK_V1)
+        return "sdk-v1";
+    if (abi == A20_DRIVER_ABI_SDK_V2)
+        return "sdk-v2";
+    return "in-tree";
 }
 
 static int write_package(int in, int out)
@@ -281,7 +292,7 @@ static int install_package(const char *module, const char *name, int activate)
     }
     printf("DRVCTL: staged %s (placement=%s type=%s abi=%s)\n", dst,
            placement_str(desc.placement), type_str(desc.type),
-           desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree");
+           abi_str(desc.abi));
     if (activate)
         return activate_name(name);
     if (desc.placement == 2)
@@ -330,7 +341,7 @@ static int list_packages(void)
             printf("%-40s placement=%s type=%s abi=%s match=%u\n",
                    entry->d_name, placement_str(desc.placement),
                    type_str(desc.type),
-                   desc.abi == A20_DRIVER_ABI_SDK_V1 ? "sdk-v1" : "in-tree",
+                   abi_str(desc.abi),
                    desc.match_count);
         else
             printf("%s: invalid descriptor\n", entry->d_name);

@@ -2,11 +2,12 @@
 
 `aarch64-efi` 是不绑定具体整机的 AArch64 UEFI 目标。Surface Laptop 7 也使用该目标，通过 `machine.platform = "surface-laptop-7"` 选择 X1E80100 的 `machine_profile` 与对应启动布局：
 
-- 内存窗口来自 UEFI handoff 的 memory map，`board_boot.h` 只保留加载窗口与引导映射边界。
+- 内存窗口来自 UEFI handoff 的 memory map；`board_config_t` 不再携带 `ram_base`/`ram_end`，`board_boot.h` 的 `ARM_PC_RAM_*` 只保留加载窗口与引导映射边界。
 - GICv3 distributor/redistributor 基址由 ACPI MADT 的 GICD/GICR 记录提供；`aarch64_gicv3_set_bases()` 在 `early_init` 中覆盖架构默认值。
-- PCIe ECAM 与总线范围来自 ACPI MCFG；没有 MCFG 时不枚举 PCI。
+- PCIe ECAM 与总线范围来自 ACPI MCFG；遍历全部 segment，非零 segment 使用各自 ECAM。`arch_pci_mmio_window()` 在此平台返回不可用，因此枚举前 `acpi_pci_register_mmio_apertures()` 会从 PNP0A03/PNP0A08 host bridge `_CRS` 注册 segment 0 和非零 segment 的 MMIO aperture；未声明窗口的 segment 仍只接受固件已分配 BAR。没有 MCFG 时不枚举 PCI。
 - CPU 发现读取 MADT GICC 的 MPIDR 与 enabled 标志，CPU 启动通过 PSCI；无 MADT 时只启动 BSP。
 - 命令行走 UEFI `LoadOptions`/handoff，板级不再维护 QEMU 专用默认网络参数。
+- ACPI 根节点安装 `Notify()` handler：运行期重扫 `_STA`/`_CRS`、注册新设备、注销缺席设备并重扫 PCI；已绑定设备需要显式 rebind 才采用新 `_CRS`。
 
 ## 构建
 

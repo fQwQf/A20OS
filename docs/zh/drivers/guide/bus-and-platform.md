@@ -63,7 +63,7 @@ if (!regs)
 
 映射 helper 为设备登记回收动作，在已安全清理的 probe 失败或成功 remove 后逆序回收；停止/失效失败则随绑定保留。架构层验证映射属性与可达性；驱动不加减 `PAGE_OFFSET`。
 
-PCI BAR 使用 `pci_get_bar_resource(dev, physical_bar_number)` 和 `pci_map_bar()`，不能按资源数组下标猜 BAR 编号。host 配置访问、可达性及分配窗口由架构接口提供；普通驱动不扫描 ECAM 或修改其他设备的 BAR。具体规则见 [PCI 与 VirtIO](pci-and-virtio.md)。
+PCI BAR 使用 `pci_get_bar_resource(dev, physical_bar_number)` 和 `pci_map_bar()`，不能按资源数组下标猜 BAR 编号。host 配置访问、可达性及分配窗口由架构接口提供；平台用 `pci_mmio_aperture_register()` 为非零 segment 发布 MMIO 窗口，未发布时该 segment 只接受固件已分配 BAR。普通驱动不扫描 ECAM 或修改其他设备的 BAR。具体规则见 [PCI 与 VirtIO](pci-and-virtio.md)。
 
 ## IRQ 与 provider 依赖
 

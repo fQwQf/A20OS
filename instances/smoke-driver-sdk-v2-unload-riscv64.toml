@@ -1,0 +1,49 @@
+# Stable SDK v2 external driver gate: install -> activate -> bind -> unload.
+#
+# pci-testdev gives the driver a real device to bind, so the unload path runs
+# driver_unregister(), device_unbind(), the SDK remove callback and module page
+# reclaim instead of only withdrawing an empty registration.
+name = "smoke-driver-sdk-v2-unload-riscv64"
+description = "drvctl install/activate/unload of the SDK v2 external probe with real bind/unbind and page reclaim"
+arch = "riscv64"
+abi = "both"
+
+[kernel]
+driver_deployment = "generic"
+
+[machine]
+memory = "1G"
+smp = 2
+extra_qemu = ["-device", "pci-testdev"]
+
+[test]
+# The first unload may fail if the runtime store did not auto-activate the
+# module; the install below is the authoritative load.  Commands run in order.
+commands = [
+  "drvctl unload sdk-v2-probe",
+  "drvctl install /bin/lib/drivers/sdk-v2-probe.a20drv sdk-v2-probe --stage-only",
+  "drvctl activate sdk-v2-probe",
+  "drvctl unload sdk-v2-probe",
+  "poweroff",
+]
+expect = [
+  "SDK-V2-PROBE] registered via Stable Driver SDK v2",
+  "DRVCTL: staged /bin/lib/drivers/sdk-v2-probe.a20drv",
+  "DRVCTL: activated sdk-v2-probe",
+  "SDK-V2-PROBE] probe dev=",
+  "DRVCTL: unloaded sdk-v2-probe",
+  "from withdrawing driver 'sdk-v2-probe'",
+  "SDK-V2-PROBE] remove dev=",
+  "registrations withdrawn",
+  "pages reclaimed bytes=",
+  "unloaded 'sdk-v2-probe.a20drv'",
+  "System is going down for power-off NOW",
+]
+timeout = "150s"
+input_delay = 12
+require_clean_exit = true
+
+[net]
+# The unload gate does not exercise the network personality; lwip keeps the
+# fixture independent of the BSD host probe.
+stack = "lwip"

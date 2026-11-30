@@ -20,6 +20,7 @@
 #include "drivers/core/driver_class.h"
 #include "drivers/char/uart.h"
 #include "drivers/audio/audio_core.h"
+#include "drivers/audio/alsa.h"
 #include "drivers/input/evdev.h"
 #include "drivers/gpu/framebuffer.h"
 #include "drivers/gpu/gpu_core.h"
@@ -47,6 +48,11 @@ typedef struct {
     class_device_t *class_dev;
     int dynamic;
     devfs_dyn_t *dyn;
+    /* ALSA class binding: the card index and, for PCM nodes, the PCM device
+     * index within that card. */
+    unsigned alsa_card;
+    unsigned alsa_device;
+    uint8_t alsa_playback;
     char name_storage[CLASS_DEVICE_NAME_MAX];
 } devfs_node_t;
 
@@ -244,6 +250,8 @@ static int devfs_root_class_kind(class_device_t *cdev)
 {
     if (cdev->class_type == DEV_CLASS_DISPLAY)
         return fb_device_has_scanout(cdev) ? DEVFS_FB : -1;
+    if (cdev->class_type == DEV_CLASS_RTC)
+        return DEVFS_RTC;
     return class_device_has_devnode(cdev) ? DEVFS_CLASS : -1;
 }
 
@@ -283,6 +291,31 @@ static int devfs_chown(vnode_t *vn, int uid, int gid) {
     if (gid >= 0) vn->gid = (uint32_t)gid;
     return 0;
 }
+
+static int devfs_rtc_class_read(vfile_t *vf, char *buf, size_t count)
+{
+    (void)vf; (void)buf; (void)count;
+    return 0;
+}
+
+static int devfs_rtc_class_write(vfile_t *vf, const char *buf, size_t count)
+{
+    (void)vf; (void)buf;
+    return (int)count;
+}
+
+static int devfs_rtc_class_ops_ioctl(vfile_t *vf, unsigned long req, void *arg)
+{
+    devfs_node_t *node = vf && vf->vnode ? (devfs_node_t *)vf->vnode->fs_data : NULL;
+    return devfs_rtc_class_ioctl(node ? node->class_dev : NULL, req, arg);
+}
+
+static vfile_ops_t g_devfs_rtc_class_ops = {
+    .read = devfs_rtc_class_read,
+    .write = devfs_rtc_class_write,
+    .lseek = devfs_noop_lseek,
+    .ioctl = devfs_rtc_class_ops_ioctl,
+};
 
 static vnode_ops_t g_devfs_ops = {
     .lookup = devfs_lookup,
@@ -424,6 +457,32 @@ static int devfs_dyn_readdir(vfile_t *vf, void *dirp, size_t count)
 done:
     vf->offset = idx;
     return (int)total;
+}
+
+/* Emit the next directory entry after skipping @visible already-emitted
+ * entries.  Shared by the ALSA projection so one card can contribute any
+ * number of PCM names without a fixed patterns[] table. */
+static int devfs_emit_visible(char *out, size_t count, size_t *total,
+                              size_t *idx, unsigned *visible,
+                              uint64_t ino, const char *name, uint8_t dtype)
+{
+    if (*visible) {
+        (*visible)--;
+        return 0;
+    }
+    size_t namelen = strlen(name);
+    size_t reclen = (offsetof(vfs_dirent64_t, d_name) + namelen + 1 + 7) & ~7UL;
+    if (*total + reclen > count)
+        return -ENOSPC;
+    vfs_dirent64_t *d = (vfs_dirent64_t *)(out + *total);
+    d->d_ino = ino;
+    d->d_off = (int64_t)(*idx + 1);
+    d->d_reclen = (uint16_t)reclen;
+    d->d_type = dtype;
+    memcpy(d->d_name, name, namelen + 1);
+    *total += reclen;
+    (*idx)++;
+    return 0;
 }
 
 static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
@@ -639,62 +698,78 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
             idx++;
             class_device_put(cdev);
         }
-    } else if ((kind == DEVFS_DRI_DIR || kind == DEVFS_SND_DIR) &&
-               idx >= nentries) {
-        /* Both directories are projections of the class registry: every
-         * online display/audio instance contributes its Linux names. */
+    } else if (kind == DEVFS_DRI_DIR && idx >= nentries) {
+        /* Display names are a projection of the class registry. */
         unsigned visible = (unsigned)(idx - nentries);
         unsigned first = 0;
         for (;;) {
-            uint32_t type = kind == DEVFS_DRI_DIR ? DEV_CLASS_DISPLAY
-                                                  : DEV_CLASS_AUDIO;
             class_device_t *cdev =
-                class_device_get_from_index(type, first);
+                class_device_get_from_index(DEV_CLASS_DISPLAY, first);
             if (!cdev)
                 break;
             first = cdev->index + 1;
-            const char *patterns[3];
-            unsigned pattern_count = 0;
-            char names[3][CLASS_DEVICE_NAME_MAX];
-            if (kind == DEVFS_DRI_DIR) {
-                snprintf(names[0], sizeof(names[0]), "card%u", cdev->index);
-                patterns[pattern_count++] = names[0];
-                snprintf(names[1], sizeof(names[1]), "renderD%u",
-                         128U + cdev->index);
-                patterns[pattern_count++] = names[1];
-            } else {
-                snprintf(names[0], sizeof(names[0]), "controlC%u", cdev->index);
-                patterns[pattern_count++] = names[0];
-                snprintf(names[1], sizeof(names[1]), "pcmC%uD0p", cdev->index);
-                patterns[pattern_count++] = names[1];
-                snprintf(names[2], sizeof(names[2]), "pcmC%uD0c", cdev->index);
-                patterns[pattern_count++] = names[2];
-            }
-            for (unsigned n = 0; n < pattern_count; n++) {
-                if (visible > 0) {
-                    visible--;
-                    continue;
-                }
-                const char *entry = patterns[n];
-                size_t namelen = strlen(entry);
-                size_t reclen = (offsetof(vfs_dirent64_t, d_name) +
-                                 namelen + 1 + 7) & ~7UL;
-                if (total + reclen > count) {
+            char names[2][CLASS_DEVICE_NAME_MAX];
+            snprintf(names[0], sizeof(names[0]), "card%u", cdev->index);
+            snprintf(names[1], sizeof(names[1]), "renderD%u",
+                     128U + cdev->index);
+            for (unsigned n = 0; n < 2; n++) {
+                if (devfs_emit_visible(out, count, &total, &idx, &visible,
+                                       devfs_class_ino(cdev), names[n],
+                                       DT_CHR)) {
                     class_device_put(cdev);
                     goto class_done;
                 }
-                vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-                d->d_ino = devfs_class_ino(cdev);
-                d->d_off = (int64_t)(idx + 1);
-                d->d_reclen = (uint16_t)reclen;
-                d->d_type = DT_CHR;
-                memcpy(d->d_name, entry, namelen + 1);
-                total += reclen;
-                idx++;
             }
             class_device_put(cdev);
         }
 class_done: ;
+    } else if (kind == DEVFS_SND_DIR && idx >= nentries) {
+        /* controlCN names the card; pcmCNDM{p,c} names each published PCM
+         * device M on that card.  A card without the optional multi-PCM
+         * protocol contributes one PCM at M=0. */
+        unsigned visible = (unsigned)(idx - nentries);
+        unsigned first = 0;
+        for (;;) {
+            class_device_t *cdev =
+                class_device_get_from_index(DEV_CLASS_AUDIO, first);
+            if (!cdev)
+                break;
+            first = cdev->index + 1;
+            char name[CLASS_DEVICE_NAME_MAX];
+            snprintf(name, sizeof(name), "controlC%u", cdev->index);
+            if (devfs_emit_visible(out, count, &total, &idx, &visible,
+                                   devfs_class_ino(cdev), name, DT_CHR)) {
+                class_device_put(cdev);
+                goto snd_done;
+            }
+            int pcm_count = alsa_pcm_device_count(cdev);
+            for (unsigned device = 0;
+                 device < (unsigned)pcm_count && device < 1024; device++) {
+                uint32_t flags = 0;
+                if (alsa_pcm_device_info(cdev, device, &flags, NULL) < 0)
+                    continue;
+                if (flags & A20_AUDIO_PCM_PLAYBACK) {
+                    snprintf(name, sizeof(name), "pcmC%uD%up", cdev->index,
+                             device);
+                    if (devfs_emit_visible(out, count, &total, &idx, &visible,
+                                           devfs_class_ino(cdev), name, DT_CHR)) {
+                        class_device_put(cdev);
+                        goto snd_done;
+                    }
+                }
+                if (flags & A20_AUDIO_PCM_CAPTURE) {
+                    snprintf(name, sizeof(name), "pcmC%uD%uc", cdev->index,
+                             device);
+                    if (devfs_emit_visible(out, count, &total, &idx, &visible,
+                                           devfs_class_ino(cdev), name, DT_CHR)) {
+                        class_device_put(cdev);
+                        goto snd_done;
+                    }
+                }
+            }
+            class_device_put(cdev);
+        }
+snd_done: ;
     }
     vf->offset = idx;
     return (int)total;
@@ -1275,6 +1350,27 @@ static int devfs_parse_index(const char *text, unsigned *out)
     return 0;
 }
 
+/* Parse a leading decimal index and leave *text on the first non-digit.
+ * Used by ALSA names where the index is followed by D<device><p|c>. */
+static int devfs_parse_index_prefix(const char **text, unsigned *out)
+{
+    if (!text || !*text || !**text || !out)
+        return -EINVAL;
+    const char *p = *text;
+    unsigned value = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (value > (~0U - (unsigned)(*p - '0')) / 10U)
+            return -ERANGE;
+        value = value * 10U + (unsigned)(*p - '0');
+        p++;
+    }
+    if (p == *text)
+        return -EINVAL;
+    *out = value;
+    *text = p;
+    return 0;
+}
+
 /* /dev/dri/cardN and /dev/dri/renderD(128+N) both name display class
  * instance N.  This is the Linux-facing spelling of a registry that already
  * carries any number of GPUs; no singleton node has to exist in the table. */
@@ -1303,6 +1399,8 @@ static int devfs_lookup_dri(vnode_t *dir, const char *name, vnode_t **out)
 static int devfs_lookup_snd(vnode_t *dir, const char *name, vnode_t **out)
 {
     unsigned index = 0;
+    unsigned device = 0;
+    int playback = 0;
     int kind = -1;
     if (strncmp(name, "controlC", 8) == 0) {
         if (devfs_parse_index(name + 8, &index) < 0)
@@ -1310,20 +1408,13 @@ static int devfs_lookup_snd(vnode_t *dir, const char *name, vnode_t **out)
         kind = DEVFS_ALSA_CTL;
     } else if (strncmp(name, "pcmC", 4) == 0) {
         const char *p = name + 4;
-        if (devfs_parse_index(p, &index) < 0)
+        if (devfs_parse_index_prefix(&p, &index) < 0 || *p++ != 'D')
             return -ENOENT;
-        while (*p >= '0' && *p <= '9')
-            p++;
-        if (*p++ != 'D')
+        if (devfs_parse_index_prefix(&p, &device) < 0)
             return -ENOENT;
-        unsigned device;
-        if (devfs_parse_index(p, &device) < 0)
-            return -ENOENT;
-        (void)device;
-        while (*p >= '0' && *p <= '9')
-            p++;
         if ((*p != 'p' && *p != 'c') || p[1])
             return -ENOENT;
+        playback = *p == 'p';
         kind = DEVFS_ALSA_PCM;
     } else {
         return -ENOENT;
@@ -1331,7 +1422,24 @@ static int devfs_lookup_snd(vnode_t *dir, const char *name, vnode_t **out)
     class_device_t *cdev = class_device_get_by_index(DEV_CLASS_AUDIO, index);
     if (!cdev)
         return -ENOENT;
-    return devfs_class_vnode_named(dir, cdev, kind, 0660, name, 0, out);
+    if (kind == DEVFS_ALSA_PCM) {
+        uint32_t flags = 0;
+        uint32_t need = playback ? A20_AUDIO_PCM_PLAYBACK
+                                 : A20_AUDIO_PCM_CAPTURE;
+        if (alsa_pcm_device_info(cdev, device, &flags, NULL) < 0 ||
+            !(flags & need)) {
+            class_device_put(cdev);
+            return -ENOENT;
+        }
+    }
+    int ret = devfs_class_vnode_named(dir, cdev, kind, 0660, name, 0, out);
+    if (!ret) {
+        devfs_node_t *node = (*out)->fs_data;
+        node->alsa_card = index;
+        node->alsa_device = device;
+        node->alsa_playback = (uint8_t)playback;
+    }
+    return ret;
 }
 
 static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
@@ -1591,7 +1699,9 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         vf->ops = &g_devfs_tty_ops;
         tty_control_bind(vf, TTY_CONSOLE_ID, 0, flags);
         break;
-    case DEVFS_RTC:  vf->ops = &g_devfs_rtc_ops; break;
+    case DEVFS_RTC:
+        vf->ops = node->class_dev ? &g_devfs_rtc_class_ops : &g_devfs_rtc_ops;
+        break;
     case DEVFS_FB: {
         int rc = fb_file_open(vf, node->class_dev);
         if (rc < 0) return devfs_open_failed(vf, rc);
@@ -1682,8 +1792,7 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         vf->ops = &g_devfs_dir_ops;
         break;
     case DEVFS_ALSA_CTL: {
-        extern struct vfile *alsa_control_create_vfile(void);
-        vfile_t *avf = alsa_control_create_vfile();
+        vfile_t *avf = alsa_control_create_vfile(node->alsa_card);
         if (!avf) {
             vnode_put(vf->vnode);
             vfile_free(vf);
@@ -1696,10 +1805,8 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         return avf;
     }
     case DEVFS_ALSA_PCM: {
-        size_t name_len = node->name ? strlen(node->name) : 0;
-        int playback = !(name_len && node->name[name_len - 1] == 'c');
-        extern struct vfile *alsa_pcm_create_vfile(int playback);
-        vfile_t *avf = alsa_pcm_create_vfile(playback);
+        vfile_t *avf = alsa_pcm_create_vfile(node->alsa_card, node->alsa_device,
+                                             node->alsa_playback);
         if (!avf) {
             vnode_put(vf->vnode);
             vfile_free(vf);

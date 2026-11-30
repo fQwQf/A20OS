@@ -21,6 +21,7 @@ static inline uint64_t driver_protocol_class_id(uint32_t type)
     case DEV_CLASS_INPUT: return DRIVER_PROTOCOL_INPUT;
     case DEV_CLASS_DISPLAY: return DRIVER_PROTOCOL_DISPLAY;
     case DEV_CLASS_AUDIO: return DRIVER_PROTOCOL_AUDIO;
+    case DEV_CLASS_RTC: return DRIVER_PROTOCOL_RTC;
     default: return 0;
     }
 }

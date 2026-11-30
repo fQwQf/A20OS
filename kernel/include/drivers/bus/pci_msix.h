@@ -96,6 +96,16 @@ int pci_msix_commit(device_t *dev);
 /* Quiesce the function: mask every programmed entry, then drop Enable. */
 void pci_msix_disable(device_t *dev);
 
+/* Allocate/free a contiguous IRQ-vector range through the PCI core.  The core
+ * records the range per function; device_unbind()/pci bus cleanup disables
+ * MSI-X and frees whatever is still owned, so a hot-removed function returns
+ * its vectors to the allocator even if the driver's remove path did not. */
+int pci_msix_alloc_vectors(device_t *dev, unsigned count, int *base_out);
+void pci_msix_free_vectors(device_t *dev);
+/* Disable the MSI-X capability and free the recorded vector range.  Idempotent
+ * across a driver remove followed by the bus cleanup. */
+void pci_msix_release(device_t *dev);
+
 /* Affinity: which logical CPU a programmed entry's message is aimed at.
  *
  * The entry has to be masked, its message address rewritten and the local

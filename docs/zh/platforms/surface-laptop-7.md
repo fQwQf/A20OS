@@ -4,7 +4,7 @@
 
 ## 架构与源码定位
 
-四个 Surface 实例均使用通用 `board = "aarch64-efi"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源：
+四个 Surface 实例均使用通用 `board = "aarch64-efi"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源。GCC、reset、TLMM、Apps SMMU 作为启动关键的通用 `clk`/`reset`/`pinctrl`/`iommu_stream` provider 编入内核服务；键盘、合盖、USB、触控板、GENI I2C/i2c-hid 与 WCN7850 等可移动设备打包为 `.a20drv`：
 
 | 位置（相对仓库根目录） | 职责 |
 | --- | --- |

@@ -297,7 +297,7 @@ virtio-net 驱动位于 `kernel/drivers/net/virtio_net.c`，每个实例持有 `
 
 ### 驱动模型（`kernel/drivers/`）
 
-驱动模型按发现、绑定、协议、资源、执行和部署组织：固件/总线发布 device；每次绑定拥有独立 endpoint/publication；传统六类自动提供 primary protocol，无 class 服务可发布独立协议。consumer 持引用并通过 active access 调用，不缓存可跨卸载的裸 ops，也不让旧引用跟随重绑。
+驱动模型按发现、绑定、协议、资源、执行和部署组织：固件/总线发布 device；每次绑定拥有独立 endpoint/publication；传统七类（char/block/net/input/display/audio/rtc）自动提供 primary protocol，无 class 服务可发布独立协议。consumer 持引用并通过 active access 调用，不缓存可跨卸载的裸 ops，也不让旧引用跟随重绑。
 
 CPU/平台提供 MMIO、IRQ、DMA/cache 能力，硬件地址来自资源描述并经受管映射访问，不把板级常量当作通用驱动接口。native VMO/buffer、mapping、请求与 fence 各自持有明确的所有权；协议 capability 描述功能，用户权限由 Native broker/ABI adapter 验证。
 

@@ -143,19 +143,26 @@ static const smp_platform_ops_t pc_smp_ops = {
 static void pc_early_init(void) {
     x86_64_enable_fpu_sse();
 
-    pc_ecam_base = firmware_acpi_mcfg_base();
-    if (pc_ecam_base) {
-        arch_pci_host_init(pc_ecam_base);
+    int segments = firmware_acpi_mcfg_count();
+    pc_ecam_base = 0;
+    for (int i = 0; i < segments; i++) {
+        uint16_t segment = 0;
+        uintptr_t ecam = 0;
         uint8_t first = 0, last = 0;
-        if (firmware_acpi_mcfg_bus_range(&first, &last) == 0) {
+        if (firmware_acpi_mcfg_segment((size_t)i, &segment, &ecam,
+                                       &first, &last))
+            continue;
+        if (!segment) {
+            pc_ecam_base = ecam;
             pc_bus_start = first;
-            pc_bus_end   = (int)last + 1;
-        } else {
-            pc_bus_start = 0;
-            pc_bus_end   = 256;
+            pc_bus_end = (int)last + 1;
+            arch_pci_host_init(ecam);
+            break;
         }
-        printf("[PCI] ECAM 0x%lx buses %d..%d\n",
-               (unsigned long)pc_ecam_base, pc_bus_start, pc_bus_end);
+    }
+    if (pc_ecam_base) {
+        printf("[PCI] %d MCFG segment(s); segment 0 ECAM 0x%lx buses %d..%d\n",
+               segments, (unsigned long)pc_ecam_base, pc_bus_start, pc_bus_end);
     } else {
         /* No MCFG: either a pre-PCIe machine, in which case pci_host.c falls
          * back to the 0xCF8/0xCFC pair, or a firmware that publishes no
@@ -180,14 +187,33 @@ static void pc_reboot(void) {
 }
 
 extern void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
+extern void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
+                                  int bus_start, int bus_end);
 extern int intel_vtd_init(void);
 extern int amd_vi_init(void);
 
 static void pc_enumerate_buses(void) {
     (void)intel_vtd_init();
     (void)amd_vi_init();
-    pci_enumerate(pc_ecam_base,
-                  pc_bus_start, pc_bus_end);
+    int segments = firmware_acpi_mcfg_count();
+#ifdef CONFIG_ACPI
+    /* Nonzero segments have no architecture host window; publish the MMIO
+     * ranges their ACPI host bridges declare before scanning them. */
+    (void)acpi_pci_register_mmio_apertures();
+#endif
+    if (!segments) {
+        pci_enumerate(0, 0, 256);
+        return;
+    }
+    for (int i = 0; i < segments; i++) {
+        uint16_t segment = 0;
+        uintptr_t ecam = 0;
+        uint8_t first = 0, last = 0;
+        if (firmware_acpi_mcfg_segment((size_t)i, &segment, &ecam,
+                                       &first, &last))
+            continue;
+        pci_enumerate_segment(segment, ecam, (int)first, (int)last + 1);
+    }
 }
 
 

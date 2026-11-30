@@ -12,7 +12,7 @@ pci_enumerate(ecam_kernel_va, first_bus, last_bus_exclusive);
 
 枚举器注册 `pci_bus`，扫描 bus/device/function，为每个 function 创建长生命周期 `device_t`、PCI 私有 `plat_data` 和资源数组，然后 `device_register()`。此时 BAR 只被记录，尚未保证启用/分配；具体驱动 probe 调用 `pci_enable_and_assign_bars(dev)`。
 
-VirtualBox ARM64 的 ECAM 来自 UEFI ACPI RSDP -> XSDT/RSDT -> MCFG。平台只接受 segment 0、bootstrap 页表已覆盖且低于 4 GiB 的 ECAM，目前只枚举首个可用 segment。x86_64 的 host 配置由架构 PCI host 实现提供。
+VirtualBox ARM64 的 ECAM 来自 UEFI ACPI RSDP -> XSDT/RSDT -> MCFG。aarch64-efi 与 x86_64-pc 现在遍历 MCFG 的全部 segment：segment 0 走架构 PCI host HAL（含 legacy 回退），非零 segment 使用各自 ECAM 的直接映射访问。平台用 `pci_mmio_aperture_register(segment, base, length)` 为某个 segment 注册 CPU 物理 MMIO aperture；未注册的非零 segment 仍 fail closed，只使用固件已分配 BAR。ACPI 平台在枚举前调用 `acpi_pci_register_mmio_apertures()`，从 PNP0A03/PNP0A08 host bridge 的 `_CRS` 自动提取 memory window（优先低于 4 GiB 的窗口，确保 32 位 BAR 也能分配）：非零 segment 总是尝试注册；segment 0 只在架构没有 host window 时注册，因此 x86 保持既有窗口，aarch64-efi 则用 `_CRS` 覆盖未分配 BAR。弱符号 `arch_pci_mmio_window_for_bus(segment, bus, ...)` 将注册窗口与解码该总线的桥窗口求交；架构仍可整体覆盖该符号。
 
 ## PCI ID 表
 
@@ -29,11 +29,11 @@ static const device_id_t ids[] = {
 
 匹配后 `dev->matched_id` 可读取 `driver_data`。`pci_device_id(dev)` 返回 `vendor << 16 | device`；`pci_class_code(dev)` 返回 `class << 16 | subclass << 8 | prog-if`。
 
-通过 `pci_device_find_get(segment, requester, &device)` 可查找已发布的 function，成功取得设备引用后须 `device_put()`；未绑定设备也可查询。当前仅支持 segment 0，非零返回 `-EOPNOTSUPP`，不存在返回 `-ENODEV`，失败清空输出。引用保留元数据，不能冻结物理热插拔或驱动绑定；需要一致的 lookup/config/lifecycle 观察时，用外层 discovery 事务覆盖完整操作。
+通过 `pci_device_find_get(segment, requester, &device)` 可查找已发布的 function，成功取得设备引用后须 `device_put()`；未绑定设备也可查询。查找按 segment + requester 精确匹配已发布的槽位，不存在的 segment/function 返回 `-ENODEV`，失败清空输出。引用保留元数据，不能冻结物理热插拔或驱动绑定；需要一致的 lookup/config/lifecycle 观察时，用外层 discovery 事务覆盖完整操作。
 
 `pci_device_scope_get(client, scope_bus, first_devfn, last_devfn, &anchor)` 可查询 client 或上游 bridge 是否位于指定 bus/devfn 范围，成功返回需配对 `device_put()` 的引用。它检查核心注册状态、live 身份、唯一父桥、完整窗口包含关系、循环与重叠路由；不会以更宽的 subordinate 区间猜测缺失桥。范围包含 function 位，查询不重扫或写配置，也不自动建立 parent/dependency。引用不保证物理存在或 DMA 隔离；错误与 AMD Range 辅助查询见 [桥路径与作用域](native-runtime.md#pci-桥路径与-amd-range-补充查询)。
 
-`pci_requester_reserve(owner, segment, ids, count, &reservation)` 原子占用复制的显式 requester 集合，同 owner 重叠也拒绝；成功保留 owner 引用，注销/替换不会自动释放，用 `pci_requester_release()` 显式回收。输入最多 128 项，仅支持 segment 0，不要求键已发布、不推断 alias 或授予 DMA。契约见 [集合占用](native-runtime.md#pci-requester-集合占用)。
+`pci_requester_reserve(owner, segment, ids, count, &reservation)` 原子占用复制的显式 requester 集合，同 owner 重叠也拒绝；成功保留 owner 引用，注销/替换不会自动释放，用 `pci_requester_release()` 显式回收。输入最多 128 项，segment 作为占用键的一部分参与冲突检查，不要求键已发布、不推断 alias 或授予 DMA。契约见 [集合占用](native-runtime.md#pci-requester-集合占用)。
 
 RISC-V IOMMU 的原生和用户 domain 都在 DC 发布前接入同一 requester 登记，冲突拒绝，失效失败保留占用。原生成功 shutdown 后直到最后 domain put 才释放占用；用户成功 release 才释放。它只占用显式单个 RID，不推断 alias，见 [原生运行时](native-runtime.md)。
 
@@ -67,15 +67,17 @@ BAR 更新由 `driver_discovery_begin/end` 生命周期事务串行化。新 MMI
 `kernel/drivers/bus/pci_msix.c` 提供与协议无关的 MSI-X 层：解析能力、按平台提供的信息编排表项、分配向量。协议驱动只声明"我要几个向量"。
 
 ```c
-int r = pci_msix_enable(dev, vectors);          /* 关 Enable + 置 function mask */
+int base = 0;
+int r = pci_msix_alloc_vectors(dev, vectors, &base); /* PCI core owns range */
+if (!r) r = pci_msix_enable(dev, vectors);           /* 关 Enable + 置 function mask */
 for (i = 0; i < vectors; i++)
-    pci_msix_program_vector(dev, i, base + i);  /* 表项初值，先 masked */
-request_irq(base + i, handler, 0, dev);        /* 装 handler */
-pci_msix_set_vector_mask(dev, i, 0);            /* 逐项解除 mask */
-pci_msix_commit(dev);                           /* 清 function mask，置 Enable */
+    pci_msix_program_vector(dev, i, base + i);      /* 表项初值，先 masked */
+request_irq(base + i, handler, 0, dev);             /* 装 handler */
+pci_msix_set_vector_mask(dev, i, 0);                 /* 逐项解除 mask */
+pci_msix_commit(dev);                                /* 清 function mask，置 Enable */
 ```
 
-失败一律回到 `-EOPNOTSUPP`/`-EINVAL` 等负 errno，由驱动退回 INTx 或轮询；不允许"半装好"的中间态存在。
+失败一律回到 `-EOPNOTSUPP`/`-EINVAL` 等负 errno，由驱动退回 INTx 或轮询；不允许"半装好"的中间态存在。`pci_msix_release(dev)` 负责关闭 capability 并归还该范围；`device_unbind()` 在驱动 `remove()` 成功后、probe 失败清理时都会先调用 PCI bus 的 cleanup，因此热拔除/驱动卸载/失败探测即使驱动路径忘记释放，也会由 core 回收向量。`pci_msix_alloc_vectors()` 记录首次可用范围并在同一 function 重新绑定时复用；门禁 `smoke-msix-vector-reuse-x86_64` 要求第二次分配出现 `allocated reused=1`。重复 `pci_msix_release()` 是幂等的。
 
 ### 表在哪里：两个字段，两种编码
 

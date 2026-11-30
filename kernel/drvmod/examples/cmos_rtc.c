@@ -42,6 +42,7 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 
 #include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/core/driver_class.h"
 #include "core/errno.h"
 #include "core/string.h"
 #include "core/timekeeping.h"
@@ -347,6 +348,27 @@ static void cmos_rtc_shutdown(device_t *dev)
     (void)dev;
 }
 
+static int cmos_rtc_class_read(device_t *dev, uint64_t *seconds)
+{
+    cmos_rtc_t *rtc = dev ? (cmos_rtc_t *)dev->drv_priv : NULL;
+    if (!rtc || !seconds)
+        return -EINVAL;
+    uint64_t epoch = 0;
+    int century_fallback = 0;
+    int rc = cmos_rtc_read(rtc, &epoch, &century_fallback);
+    if (!rc) {
+        rtc->have_time = 1;
+        rtc->epoch = epoch;
+        *seconds = epoch;
+    }
+    return rc;
+}
+
+static const rtc_dev_ops_t cmos_rtc_class_ops = {
+    .read_time = cmos_rtc_class_read,
+    /* The driver is deliberately read-only: firmware owns the clock. */
+};
+
 static const firmware_device_id_t firmware_ids[] = {
     {.id = "PNP0B00"}, {0}
 };
@@ -357,12 +379,11 @@ static driver_t cmos_rtc_driver = {
     .probe = cmos_rtc_probe,
     .remove = cmos_rtc_remove,
     .shutdown = cmos_rtc_shutdown,
-    /* No RTC class ops exist in the unified model yet (driver_class.h defines
-     * char/block/net/input/display/audio only), so this binds as a platform
-     * device with no class device, exactly like the goldfish RTC module.
-     * Consumers reach the time through timekeeping_get_realtime(), i.e.
-     * /dev/rtc and /proc/stat, not through a class vtable. */
-    .class_type = DEV_CLASS_NONE,
+    /* Publish a read-only RTC class device: the registry assigns rtcN and
+     * devfs exposes /dev/rtcN, while /dev/rtc remains the aggregate kernel
+     * wall-clock compatibility node. */
+    .class_type = DEV_CLASS_RTC,
+    .class_ops = &cmos_rtc_class_ops,
 };
 
 uintptr_t DriverEntry(void)

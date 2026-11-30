@@ -27,6 +27,7 @@ static size_t class_ops_size(uint32_t type)
     case DEV_CLASS_INPUT: return sizeof(input_dev_ops_t);
     case DEV_CLASS_DISPLAY: return sizeof(gpu_dev_ops_t);
     case DEV_CLASS_AUDIO: return sizeof(audio_dev_ops_t);
+    case DEV_CLASS_RTC: return sizeof(rtc_dev_ops_t);
     default: return 0;
     }
 }
@@ -44,7 +45,7 @@ int driver_publication_create(struct device *dev, class_device_t **out)
     if (dev->class_dev) return -EEXIST;
     uint32_t type = dev->drv->class_type;
     bool primary = type != DEV_CLASS_NONE && dev->drv->class_ops;
-    if (type > DEV_CLASS_AUDIO) return -EINVAL;
+    if (type > DEV_CLASS_RTC) return -EINVAL;
     size_t added = device_protocols_copy(dev, NULL), count;
     if (__builtin_add_overflow(added, (size_t)primary, &count) ||
         count > (SIZE_MAX - sizeof(struct class_publication)) /

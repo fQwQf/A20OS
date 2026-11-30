@@ -5,10 +5,15 @@
 #include "mm/slab.h"
 #include "core/string.h"
 #include "core/stdio.h"
+#include "firmware/device.h"
+#include "drivers/bus/pci_bus.h"
+#include "drivers/bus/pci_hal.h"
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 #include <uacpi/resources.h>
 #include <uacpi/sleep.h>
+#include <uacpi/notify.h>
+#include <uacpi/kernel_api.h>
 
 typedef struct acpi_node_record {
     struct acpi_node_record *all_next, *parent, *first_child, *last_child,
@@ -330,28 +335,21 @@ static int hid_descriptor_register(acpi_node_record_t *r)
     return rc;
 }
 
-static uacpi_iteration_decision
-snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
-    (void)opaque;
-    (void)depth;
-    acpi_node_record_t *r = record_add(node);
-    if (!r)
-        return UACPI_ITERATION_DECISION_BREAK;
+/* Populate identity and resources once.  Called for devices that were present
+ * at boot and for devices that only became present after a hotplug notify;
+ * an already-populated record is never overwritten. */
+static int snapshot_fill(acpi_node_record_t *r, uacpi_namespace_node *node)
+{
     uacpi_status status = uacpi_get_namespace_node_info(node, &r->info);
     if (status) {
         snapshot_error = error(status);
-        return UACPI_ITERATION_DECISION_BREAK;
+        return -1;
     }
-    r->sta_error = error(uacpi_eval_sta(node, &r->sta));
-    if (r->sta_error || !(r->sta & (1U | 8U)))
-        return UACPI_ITERATION_DECISION_NEXT_PEER;
-    if (!(r->sta & 1U))
-        return UACPI_ITERATION_DECISION_CONTINUE;
     size_t cid_size = 0;
     for (unsigned i = 0; i < r->info->cid.num_ids; i++) {
         if (r->info->cid.ids[i].size > ~(size_t)0 - cid_size) {
             snapshot_error = -E2BIG;
-            return UACPI_ITERATION_DECISION_BREAK;
+            return -1;
         }
         cid_size += r->info->cid.ids[i].size;
     }
@@ -359,7 +357,7 @@ snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
         r->cid = kmalloc(cid_size);
         if (!r->cid) {
             snapshot_error = -ENOMEM;
-            return UACPI_ITERATION_DECISION_BREAK;
+            return -1;
         }
         r->cid_size = cid_size;
         size_t off = 0;
@@ -380,7 +378,149 @@ snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
     }
     if (r->i2c_address && record_matches(r, "PNP0C50"))
         r->hid_desc_error = hid_descriptor_register(r);
+    return 0;
+}
+
+static uacpi_iteration_decision
+snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
+    (void)opaque;
+    (void)depth;
+    acpi_node_record_t *r = record_add(node);
+    if (!r)
+        return UACPI_ITERATION_DECISION_BREAK;
+    r->sta_error = error(uacpi_eval_sta(node, &r->sta));
+    if (r->sta_error || !(r->sta & (1U | 8U)))
+        return UACPI_ITERATION_DECISION_NEXT_PEER;
+    if (!(r->sta & 1U))
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    if (snapshot_fill(r, node))
+        return UACPI_ITERATION_DECISION_BREAK;
     return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static void record_resources_free(acpi_node_record_t *r)
+{
+    kfree(r->resources);
+    kfree(r->irqs);
+    uacpi_free_resources(r->crs);
+    r->resources = NULL;
+    r->irqs = NULL;
+    r->crs = NULL;
+    r->resource_count = 0;
+    r->irq_count = 0;
+}
+
+static bool record_resources_equal(const acpi_node_record_t *a,
+                                   const acpi_node_record_t *b)
+{
+    if (a->resource_count != b->resource_count ||
+        a->irq_count != b->irq_count)
+        return false;
+    if (a->resource_count &&
+        memcmp(a->resources, b->resources,
+               a->resource_count * sizeof(*a->resources)))
+        return false;
+    if (a->irq_count &&
+        memcmp(a->irqs, b->irqs, a->irq_count * sizeof(*a->irqs)))
+        return false;
+    return true;
+}
+
+/* Re-read _CRS.  Returns 1 when the cached resources changed, 0 when they are
+ * identical, and -1 when the firmware evaluation failed (keep the old copy). */
+static int refresh_record_resources(acpi_node_record_t *r,
+                                    uacpi_namespace_node *node)
+{
+    acpi_node_record_t fresh = {0};
+    uacpi_status status = uacpi_get_current_resources(node, &fresh.crs);
+    if (status == UACPI_STATUS_NOT_FOUND) {
+        /* Keep the last valid resource view; a present device losing _CRS
+         * entirely is not a reason to publish an empty resource set. */
+        record_resources_free(&fresh);
+        return 0;
+    }
+    if (status) {
+        record_resources_free(&fresh);
+        return -1;
+    }
+    status = uacpi_for_each_resource(fresh.crs, resource_snapshot, &fresh);
+    if (status) {
+        fresh.crs_error = error(status);
+        record_resources_free(&fresh);
+        return -1;
+    }
+    if (record_resources_equal(r, &fresh)) {
+        record_resources_free(&fresh);
+        return 0;
+    }
+    record_resources_free(r);
+    r->resources = fresh.resources;
+    r->resource_count = fresh.resource_count;
+    r->irqs = fresh.irqs;
+    r->irq_count = fresh.irq_count;
+    r->crs = fresh.crs;
+    r->crs_error = fresh.crs_error;
+    return 1;
+}
+
+/* ACPI Notify() may make a previously absent device present (dock, PCIe
+ * hotplug slot, tablet-mode controller).  Refresh _STA for the whole
+ * namespace, fill records that did not exist at boot, and re-read _CRS.
+ * A device that is already bound keeps its published resource copy; the
+ * device layer only applies the new _CRS while the device is unbound. */
+static uacpi_iteration_decision
+refresh_snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
+    (void)opaque;
+    (void)depth;
+    acpi_node_record_t *r = record_find(node);
+    if (!r) {
+        r = record_add(node);
+        if (!r)
+            return UACPI_ITERATION_DECISION_BREAK;
+    }
+    r->sta_error = error(uacpi_eval_sta(node, &r->sta));
+    if (r->sta_error || (r->sta & 3U) != 3U)
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    if (!r->info) {
+        if (snapshot_fill(r, node))
+            return UACPI_ITERATION_DECISION_BREAK;
+    } else if (refresh_record_resources(r, node) < 0) {
+        /* A stale but valid copy is safer than dropping a working device. */
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static uacpi_handle acpi_hotplug_work;
+static int acpi_hotplug_pending;
+
+static void acpi_hotplug_run(uacpi_handle context)
+{
+    (void)context;
+    __atomic_store_n(&acpi_hotplug_pending, 0, __ATOMIC_RELEASE);
+    (void)acpi_namespace_rescan();
+}
+
+static uacpi_status acpi_notify_handler(uacpi_handle context,
+                                        uacpi_namespace_node *node,
+                                        uacpi_u64 value)
+{
+    (void)context;
+    (void)node;
+    /* Bus check (0x00), device check (0x01), eject request (0x03) and the
+     * legacy 0x80 bus-check value.  Battery/thermal notifications are not
+     * topology changes and must not trigger a full rescan. */
+    if (value != 0x00 && value != 0x01 && value != 0x03 && value != 0x80)
+        return UACPI_STATUS_OK;
+    if (__atomic_exchange_n(&acpi_hotplug_pending, 1, __ATOMIC_ACQ_REL))
+        return UACPI_STATUS_OK;
+    if (!acpi_hotplug_work) {
+        __atomic_store_n(&acpi_hotplug_pending, 0, __ATOMIC_RELEASE);
+        return UACPI_STATUS_OK;
+    }
+    uacpi_kernel_schedule_work(UACPI_WORK_NOTIFICATION, acpi_hotplug_work,
+                               acpi_hotplug_run, NULL);
+    return UACPI_STATUS_OK;
 }
 static const char *node_name(const fw_node_t *n) {
     return record_for(n)->name;
@@ -582,9 +722,45 @@ int acpi_namespace_initialize(const acpi_context_t *context, fw_node_t *out) {
         return status ? error(status) : snapshot_error;
     namespace_state = 1;
     *out = node_for(root_record);
+    /* Root-scoped handler receives every Notify(), including notifications
+     * from bridges that did not exist when the namespace was snapshotted. */
+    if (!acpi_hotplug_work)
+        acpi_hotplug_work = uacpi_kernel_create_work_item();
+    if (acpi_hotplug_work &&
+        uacpi_install_notify_handler(uacpi_namespace_root(),
+                                     acpi_notify_handler, NULL) ==
+            UACPI_STATUS_OK)
+        printf("[ACPI] hotplug notify handler installed\n");
+    else
+        printf("[ACPI] hotplug notify handler unavailable\n");
     printf("[ACPI] uACPI %u.%u.%u namespace ready\n", UACPI_MAJOR, UACPI_MINOR,
            UACPI_PATCH);
     return 0;
+}
+
+int acpi_namespace_rescan(void)
+{
+    if (namespace_state != 1)
+        return -ENOENT;
+    uacpi_status status = uacpi_namespace_for_each_child(
+        uacpi_namespace_root(), refresh_snapshot, NULL,
+        UACPI_OBJECT_DEVICE_BIT, UACPI_MAX_DEPTH_ANY, NULL);
+    if (status)
+        return error(status);
+    fw_node_t root;
+    int rc = acpi_namespace_root(&root);
+    if (rc)
+        return rc;
+    firmware_device_prune_absent();
+    rc = firmware_device_enumerate(&root);
+    firmware_device_refresh_resources();
+    /* A newly present host bridge may describe a segment that did not exist
+     * at boot; publish its _CRS aperture before rescanning BARs. */
+    (void)acpi_pci_register_mmio_apertures();
+    /* PCIe hotplug is not represented by a new firmware device in every
+     * firmware; reread topology after the ACPI view was refreshed. */
+    pci_rescan();
+    return rc;
 }
 int acpi_pci_root(unsigned segment, unsigned bus, fw_node_t *out) {
     if (!out || namespace_state != 1)
@@ -607,6 +783,170 @@ int acpi_pci_root(unsigned segment, unsigned bus, fw_node_t *out) {
     }
     return -ENOENT;
 }
+struct pci_aperture_pick {
+    uint64_t base, length;
+    int below_4g;
+    int found;
+};
+
+static void pci_aperture_consider(struct pci_aperture_pick *pick,
+                                  uint64_t start, uint64_t length)
+{
+    if (!length || length - 1U > ~(uint64_t)0 - start)
+        return;
+    int below_4g = start + length - 1U <= 0xffffffffULL;
+    if (pick->found && pick->below_4g == below_4g &&
+        length <= pick->length)
+        return;
+    if (pick->found && !below_4g && pick->below_4g)
+        return;
+    pick->base = start;
+    pick->length = length;
+    pick->below_4g = below_4g;
+    pick->found = 1;
+}
+
+static void pci_aperture_address(struct pci_aperture_pick *pick,
+                                 const uacpi_resource_address_common *common,
+                                 uint64_t min, uint64_t max,
+                                 uint64_t translation)
+{
+    if (common->type != UACPI_RANGE_MEMORY || max < min ||
+        translation > ~(uint64_t)0 - min)
+        return;
+    uint64_t start = min + translation;
+    uint64_t end = max + translation;
+    if (end < start)
+        return;
+    pci_aperture_consider(pick, start, end - start + 1U);
+}
+
+static uacpi_iteration_decision pci_aperture_resource(void *opaque,
+                                                      uacpi_resource *res)
+{
+    struct pci_aperture_pick *pick = opaque;
+    switch (res->type) {
+    case UACPI_RESOURCE_TYPE_MEMORY24:
+        if (res->memory24.maximum >= res->memory24.minimum)
+            pci_aperture_consider(
+                pick, (uint64_t)res->memory24.minimum << 8,
+                ((uint64_t)res->memory24.maximum -
+                 res->memory24.minimum + 1U) << 8);
+        break;
+    case UACPI_RESOURCE_TYPE_MEMORY32:
+        if (res->memory32.maximum >= res->memory32.minimum)
+            pci_aperture_consider(
+                pick, res->memory32.minimum,
+                (uint64_t)res->memory32.maximum -
+                    res->memory32.minimum + 1U);
+        break;
+    case UACPI_RESOURCE_TYPE_FIXED_MEMORY32:
+        pci_aperture_consider(pick, res->fixed_memory32.address,
+                              res->fixed_memory32.length);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS16:
+        pci_aperture_address(pick, &res->address16.common,
+                             res->address16.minimum, res->address16.maximum,
+                             res->address16.translation_offset);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS32:
+        pci_aperture_address(pick, &res->address32.common,
+                             res->address32.minimum, res->address32.maximum,
+                             res->address32.translation_offset);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS64:
+        pci_aperture_address(pick, &res->address64.common,
+                             res->address64.minimum, res->address64.maximum,
+                             res->address64.translation_offset);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS64_EXTENDED:
+        pci_aperture_address(pick, &res->address64_extended.common,
+                             res->address64_extended.minimum,
+                             res->address64_extended.maximum,
+                             res->address64_extended.translation_offset);
+        break;
+    default:
+        break;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+/* Decode one host-bridge record into its segment and MMIO aperture. */
+static int acpi_pci_aperture_record(acpi_node_record_t *r, uint16_t *segment,
+                                    uint64_t *base, uint64_t *length)
+{
+    fw_node_t n = node_for(r);
+    if ((!match_id(&n, "PNP0A03") && !match_id(&n, "PNP0A08")) ||
+        available(&n) != 1)
+        return -ENOENT;
+    uacpi_u64 seg = 0;
+    uacpi_status status = uacpi_eval_simple_integer(r->handle, "_SEG", &seg);
+    if (status && status != UACPI_STATUS_NOT_FOUND)
+        return -ENOENT;
+    if (seg > 0xffffU)
+        return -EINVAL;
+    struct pci_aperture_pick pick = {0};
+    status = uacpi_for_each_device_resource(r->handle, "_CRS",
+                                            pci_aperture_resource, &pick);
+    if (status || !pick.found)
+        return -ENOENT;
+    *segment = (uint16_t)seg;
+    *base = pick.base;
+    *length = pick.length;
+    return 0;
+}
+
+int acpi_pci_mmio_aperture(unsigned segment, uint64_t *base, uint64_t *length)
+{
+    if (!base || !length || namespace_state != 1)
+        return -ENOENT;
+    for (acpi_node_record_t *r = records; r; r = r->all_next) {
+        uint16_t found_segment;
+        uint64_t found_base, found_length;
+        if (acpi_pci_aperture_record(r, &found_segment, &found_base,
+                                     &found_length))
+            continue;
+        if (found_segment != segment)
+            continue;
+        *base = found_base;
+        *length = found_length;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+int acpi_pci_register_mmio_apertures(void)
+{
+    if (namespace_state != 1)
+        return -ENOENT;
+    int registered = 0;
+    for (acpi_node_record_t *r = records; r; r = r->all_next) {
+        uint16_t segment;
+        uint64_t base, length;
+        if (acpi_pci_aperture_record(r, &segment, &base, &length))
+            continue;
+        if (!segment) {
+            /* Keep the architecture host window when it exists; segment 0 is
+             * special because arch_pci_mmio_window() is its documented
+             * source.  AArch64 has no such window, so _CRS fills the gap. */
+            uint64_t host_base, host_length;
+            if (!arch_pci_mmio_window(&host_base, &host_length) &&
+                host_length)
+                continue;
+        }
+        int rc = pci_mmio_aperture_register(segment, base, length);
+        if (!rc) {
+            registered++;
+            kinfo("[ACPI] PCI segment %u MMIO aperture from _CRS\n",
+                  segment);
+        } else if (rc != -EEXIST) {
+            kwarn("[ACPI] PCI segment %u: cannot register MMIO aperture: %d\n",
+                  segment, rc);
+        }
+    }
+    return registered;
+}
+
 int acpi_pci_child(const fw_node_t *n, unsigned dev, unsigned function,
                    fw_node_t *out) {
     acpi_node_record_t *p = record_for(n);
@@ -713,6 +1053,9 @@ int acpi_namespace_root(fw_node_t *n) {
     (void)n;
     return -ENOENT;
 }
+int acpi_namespace_rescan(void) {
+    return -EOPNOTSUPP;
+}
 int acpi_pci_root(unsigned s, unsigned b, fw_node_t *n) {
     (void)s;
     (void)b;
@@ -734,6 +1077,16 @@ int acpi_pci_route(const fw_node_t *n, unsigned d, unsigned f, unsigned p,
     (void)p;
     (void)g;
     return -ENOENT;
+}
+int acpi_pci_mmio_aperture(unsigned segment, uint64_t *base,
+                           uint64_t *length) {
+    (void)segment;
+    (void)base;
+    (void)length;
+    return -EOPNOTSUPP;
+}
+int acpi_pci_register_mmio_apertures(void) {
+    return -EOPNOTSUPP;
 }
 int acpi_namespace_poweroff(void) {
     return -EOPNOTSUPP;

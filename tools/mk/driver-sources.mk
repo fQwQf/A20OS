@@ -42,9 +42,11 @@ GENERIC_KERNEL_SERVICE_SRCS := \
     $(KERNEL_DIR)/drivers/input/input_mux.c \
     $(KERNEL_DIR)/drivers/usb/core/usb_core.c
 
-ifeq ($(WIFI_RTW89):$(DRIVER_DEPLOYMENT),1:embedded)
+ifeq ($(WIFI_RTW89),1)
 # The resident broker owns DMA lifetime and transports Ethernet frames for
-# the independent userspace radio service.
+# the independent userspace radio service.  It is a kernel service in both
+# deployment profiles: the radio itself is user-space, while the broker is
+# the transport that pins DMA and injects frames into the kernel stack.
 GENERIC_KERNEL_SERVICE_SRCS += $(KERNEL_DIR)/drivers/net/rtw89_broker.c
 endif
 

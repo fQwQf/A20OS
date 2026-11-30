@@ -58,7 +58,7 @@ DT 和 ACPI 可同时存在于交接信息中。当前启动策略优先使用�
 
 PCI 和 USB 继续使用原生总线模型。VirtIO-MMIO 的固件节点绑定 transport bridge，再发布 VirtIO 子设备；静态 slot 扫描只用于明确声明的无固件 fallback。板级 `configure_devices` 可标记用户态拥有的设备，或附加已验证的 `software_id` 勘误；它应复用已有 canonical 节点。
 
-固件 provider 使用不可变的启动快照；运行期 PCI/USB 变化由原生总线的重扫和撤销路径处理。DT overlay 和 ACPI 动态 `_CRS` 刷新不属于当前 provider 接口。
+DT provider 使用不可变的启动快照；ACPI provider 在根节点安装 `Notify()` handler，收到 bus check/device check/eject request 后重扫 `_STA`、为启动时缺席的设备补齐 `_CRS`、注册新设备，并注销刷新后 `_STA` 为缺席的设备（remove 失败则保留绑定）；已绑定设备的资源视图在 rebind 前保持不变。运行期 PCI/USB 变化由原生总线的重扫和撤销路径处理。DT overlay 仍不属于当前 provider 接口。
 
 provider 的原始描述、属性和名称必须活到所有引用它们的设备释放。DTB 因此属于保留内存；ACPI namespace 快照和静态表也不能在枚举返回时销毁。
 
