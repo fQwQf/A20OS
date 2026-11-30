@@ -130,6 +130,7 @@ static const struct {
     {NET_CAP_SNDBUF, "sndbuf"},
     {NET_CAP_RCVBUF, "rcvbuf"},
     {NET_CAP_PKTINFO, "pktinfo"},
+    {NET_CAP_IPV4_RECVTOS, "ipv4-recvtos"},
     {NET_CAP_BINDTODEVICE, "bindtodev"},
     {NET_CAP_UDP_CONTROL, "udpctrl"},
     {NET_CAP_PMTU, "pmtu"},

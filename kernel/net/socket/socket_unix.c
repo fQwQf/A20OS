@@ -119,8 +119,26 @@ int a20_net_unix_creds(int32_t *pid, int32_t *uid, int32_t *gid)
     if (!cur)
         return -1;
     *pid = cur->tgid;
+    /* SCM_CREDENTIALS carries the real ids: Linux stamps default ancillary
+     * credentials from current_uid_gid(), not from the effective set. */
     *uid = (int32_t)cur->cred.uid;
     *gid = (int32_t)cur->cred.gid;
+    return 0;
+}
+
+int a20_net_unix_peer_creds(int32_t *pid, int32_t *uid, int32_t *gid)
+{
+    task_t *cur = proc_current();
+    if (!cur)
+        return -1;
+    *pid = cur->tgid;
+    /* SO_PEERCRED exposes effective ids.  Linux's cred_to_ucred() copies
+     * cred->euid/cred->egid, and the distinction is security-relevant: the
+     * real uid stays 0 across a setuid-root tool's drop to an unprivileged
+     * caller, while a process that raised its effective uid must not be
+     * reduced to the real identity it kept for later recovery. */
+    *uid = (int32_t)cur->cred.euid;
+    *gid = (int32_t)cur->cred.egid;
     return 0;
 }
 
@@ -149,12 +167,40 @@ int a20_net_unix_path_stat(const char *path)
 
 int a20_net_unix_path_create(const char *path)
 {
-    return vfs_open(path, O_CREAT | O_EXCL | O_RDWR, S_IFSOCK | 0777);
+    return vfs_mknod(path, S_IFSOCK | 0777);
 }
 
-void a20_net_unix_path_close(int fd)
+/*
+ * Pathname Unix sockets are filesystem objects.  The lookup that finds a
+ * bound socket must therefore be preceded by the same check connect(2) makes
+ * on every other Unix: write permission on the socket node (and, inside
+ * vfs_resolve, execute permission on each directory on the way).  The table
+ * lookup alone ignored both, so a socket in a 0700 directory was reachable
+ * by any process that could spell its path.
+ */
+int a20_net_unix_path_access(const char *path)
 {
-    vfs_close(fd);
+    if (!path || !path[0])
+        return -EINVAL;
+    return vfs_faccessat2(AT_FDCWD, path, W_OK, AT_EACCESS);
+}
+
+/* Apply the filesystem permission check to a raw sockaddr_un.  Abstract
+ * addresses (sun_path[0] == 0) have no inode and take the table path only. */
+int a20_net_unix_sockaddr_access(const void *addr, size_t addrlen)
+{
+    if (!addr || addrlen <= 2)
+        return -EINVAL;
+    const uint8_t *p = (const uint8_t *)addr;
+    if (p[2] == '\0')
+        return 0;
+    char path[MAX_PATH_LEN];
+    size_t n = addrlen - 2;
+    if (n >= sizeof(path))
+        return -ENAMETOOLONG;
+    memcpy(path, p + 2, n);
+    path[n] = '\0';
+    return a20_net_unix_path_access(path);
 }
 
 int a20_net_unix_accept_push(void *listener, void *child)
@@ -185,6 +231,7 @@ void a20_net_unix_read_wake_all(void *s)
     net_socket_t *sk = (net_socket_t *)s;
     net_event_notify(sk, A20_EVENT_READABLE, 0, 0);
     wait_queue_wake_all(&sk->read_waitq, 0, PROC_WAKE_EVENT);
+    a20_net_unix_notify_async(sk);
 }
 
 void a20_net_unix_channel_release(const net_unix_view_t *v)

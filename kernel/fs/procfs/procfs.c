@@ -33,6 +33,8 @@
 #include "fs/vfs/mntns.h"
 #include "proc/pidns.h"
 #include "proc/proc.h"
+#include "security/audit.h"
+#include "proc/nsproxy.h"
 #include "proc/proc_internal.h"
 #include "proc/coredump.h"
 /* Unconditional on purpose: without CONFIG_XLATOR the header supplies
@@ -422,9 +424,13 @@ static procfs_priv_t *procfs_priv_create(pf_type_t type, int pid, int fd, int fl
             else if (type == PF_PID_NS_USER)
                 p->ns_ref = userns_task_get(target);
             else {
-                pid_namespace_t *fc = (pid_namespace_t *)__atomic_load_n(
-                    &target->pid_ns_for_children, __ATOMIC_ACQUIRE);
+                nsproxy_t *np = nsproxy_task_get(target);
+                pid_namespace_t *fc = np
+                    ? (pid_namespace_t *)__atomic_load_n(
+                          &np->pid_ns_for_children, __ATOMIC_ACQUIRE)
+                    : NULL;
                 p->ns_ref = pidns_get(fc);
+                nsproxy_put(np);
             }
             p->ns_owner_uid = target->cred.uid;
             p->owner_userns = userns_task_get(target);
@@ -592,6 +598,25 @@ static int procfs_stat(vnode_t *vn, kstat_t *st) {
     st->st_mode = vn->mode;
     st->st_uid = 0;
     st->st_gid = 0;
+    /* The user-map control files belong to the process whose namespace they
+     * describe, not to root.  Without the dynamic owner an unprivileged
+     * creator could never write its own child's map (mode 0644, owner 0), and
+     * the only way to make user namespaces usable would be to loosen the mode
+     * for everyone.  Ownership is read at open/stat time, so a same-uid
+     * process can open the file and the payload check in userns_write_map()
+     * still decides what it may put there. */
+    procfs_meta_t *meta = (procfs_meta_t *)vn->fs_data;
+    if (meta && (meta->type == PF_UID_MAP || meta->type == PF_GID_MAP ||
+                 meta->type == PF_SETGROUPS)) {
+        task_t *owner = meta->pid > 0 ? proc_find_get(meta->pid)
+                                      : proc_current();
+        if (owner) {
+            st->st_uid = owner->cred.euid;
+            st->st_gid = owner->cred.egid;
+            if (meta->pid > 0)
+                proc_put(owner);
+        }
+    }
     st->st_size = vn->size;
     st->st_nlink = 1;
     return 0;
@@ -642,6 +667,68 @@ static int procfs_readlink(vnode_t *vn, char *buf, size_t sz)
         memcpy(buf, target, tlen);
         proc_put(exe_task);
         return (int)tlen;
+    }
+
+    /* Namespace files are Linux "magic links": readlink returns
+     * "mnt:[402653...]".  The setns path uses the pinned vfile instead, but
+     * userspace and the QEMU gates need the same observable spelling. */
+    if (meta->type >= PF_PID_NS_PID && meta->type <= PF_PID_NS_CGROUP) {
+        int pid = meta->pid == -1
+            ? (proc_current() ? proc_current()->pid : 0) : meta->pid;
+        task_t *task = proc_find_get(pid);
+        if (!task)
+            return -ENOENT;
+        if (!proc_task_may_access(proc_current(), task)) {
+            proc_put(task);
+            return -EACCES;
+        }
+        const char *name = "ns";
+        uint64_t ino = 0;
+        switch (meta->type) {
+        case PF_PID_NS_MNT:
+            name = "mnt";
+            ino = mntns_task_ino(task);
+            break;
+        case PF_PID_NS_PID:
+            name = "pid";
+            ino = pidns_task_ino(task);
+            break;
+        case PF_PID_NS_PID_FOR_CHILDREN: {
+            name = "pid";
+            pid_namespace_t *fc = pidns_task_children_get(task);
+            ino = fc ? fc->ino : PIDNS_INIT_INO;
+            pidns_put(fc);
+            break;
+        }
+        case PF_PID_NS_USER:
+            name = "user";
+            ino = userns_task_ino(task);
+            break;
+        case PF_PID_NS_UTS:
+            name = "uts";
+            ino = resource_ns_task_ino(task, PROCNS_UTS);
+            break;
+        case PF_PID_NS_IPC:
+            name = "ipc";
+            ino = resource_ns_task_ino(task, PROCNS_IPC);
+            break;
+        case PF_PID_NS_NET:
+            name = "net";
+            ino = resource_ns_task_ino(task, PROCNS_NET);
+            break;
+        case PF_PID_NS_CGROUP:
+            name = "cgroup";
+            ino = resource_ns_task_ino(task, PROCNS_CGROUP);
+            break;
+        default:
+            break;
+        }
+        proc_put(task);
+        int n = snprintf(buf, sz, "%s:[%llu]", name,
+                         (unsigned long long)ino);
+        if (n < 0 || (size_t)n >= sz)
+            return -ENAMETOOLONG;
+        return n;
     }
 
     if (meta->type != PF_PID_FD)
@@ -818,9 +905,84 @@ static void procfs_chomp(char *s)
         s[--n] = '\0';
 }
 
+/*
+ * /proc/<pid>/loginuid: publish the audit login uid.
+ *
+ * A task may set its own loginuid from UNSET only while it has host root
+ * (the login/su credential transition), and only CAP_AUDIT_CONTROL may
+ * change an already-set value or write another task.  That is stricter than
+ * Linux's "any task may set its own from -1" rule: an ordinary process must
+ * not be able to forge the session identity that audit consumers trust.
+ */
+static int procfs_loginuid_write(task_t *target, const char *buf, size_t count)
+{
+    if (!target)
+        return -ESRCH;
+    if (count == 0 || count >= 32)
+        return -EINVAL;
+    char tmp[32];
+    memcpy(tmp, buf, count);
+    tmp[count] = '\0';
+    char *p = tmp;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    char *end = p + strlen(p);
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t' ||
+                       end[-1] == '\n' || end[-1] == '\r'))
+        *--end = '\0';
+    uint32_t value;
+    if (strcmp(p, "-1") == 0) {
+        value = A20_LOGINUID_UNSET;
+    } else {
+        if (!*p)
+            return -EINVAL;
+        uint64_t v = 0;
+        for (char *q = p; *q; q++) {
+            if (*q < '0' || *q > '9')
+                return -EINVAL;
+            v = v * 10 + (uint64_t)(*q - '0');
+            if (v > 0xFFFFFFFEULL)
+                return -EINVAL;
+        }
+        value = (uint32_t)v;
+    }
+
+    task_t *cur = proc_current();
+    int privileged = proc_has_cap(cur, CAP_AUDIT_CONTROL);
+    uint32_t old = __atomic_load_n(&target->loginuid, __ATOMIC_RELAXED);
+    if (cur != target && !privileged)
+        return -EPERM;
+    if (old != A20_LOGINUID_UNSET && value != old && !privileged)
+        return -EPERM;
+    if (value == A20_LOGINUID_UNSET && old != A20_LOGINUID_UNSET &&
+        !privileged)
+        return -EPERM;
+    /* Self-enrolment still needs host-administrator authority.  Expressing
+     * it as euid==0 let a task keep the right after dropping every
+     * capability; the capability test is the actual privilege boundary. */
+    if (cur != target || (!privileged && !proc_has_cap(cur, CAP_SYS_ADMIN)))
+        return -EPERM;
+
+    /* loginuid is a host-global audit field.  A namespace-local id cannot be
+     * published as one without a translation that could name an id the
+     * namespace does not own, so only the initial namespace may write it. */
+    if (userns_task_own(cur) != userns_init_ns())
+        return -EPERM;
+    __atomic_store_n(&target->loginuid, value, __ATOMIC_RELEASE);
+    return (int)count;
+}
+
 static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
     if (!vf || !vf->priv) return -EBADF;
     procfs_priv_t *p = (procfs_priv_t *)vf->priv;
+    if (p->type == PF_PID_LOGINUID) {
+        task_t *target = proc_find_get(p->pid);
+        if (!target)
+            return -ESRCH;
+        int r = procfs_loginuid_write(target, buf, count);
+        proc_put(target);
+        return r;
+    }
     if (p->type == PF_UID_MAP || p->type == PF_GID_MAP ||
         p->type == PF_SETGROUPS) {
         /* Writing the id maps is how a namespace creator tells the kernel
@@ -828,12 +990,33 @@ static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
          * live in userns_write_map() rather than here: they need the namespace
          * and the caller's position in the chain, not just the bytes. */
         int owned = p->pid > 0;
+        int is_gid = p->type == PF_GID_MAP;
+        int is_setgroups = p->type == PF_SETGROUPS;
+        uint32_t audit_pid = owned ? (uint32_t)p->pid : 0;
         task_t *target = owned ? proc_find_get(p->pid) : proc_current();
-        if (!target)
+        if (!target) {
+            sec_audit_log(SEC_AUDIT_USERNS_MAP, -ESRCH, audit_pid,
+                          ((uint64_t)(uint32_t)is_gid << 32) |
+                              ((uint64_t)(uint32_t)is_setgroups << 16));
             return -ESRCH;
+        }
+        audit_pid = (uint32_t)target->pid;
+        /* The inode mode/owner check happened at open time on the *vnode*;
+         * this is the process-to-process gate.  Without it any process that
+         * can reach the fd (inherited, SCM_RIGHTS, a stale open before an
+         * euid change) could rewrite another process's namespace map. */
+        if (owned && !proc_task_may_access(proc_current(), target)) {
+            proc_put(target);
+            sec_audit_log(SEC_AUDIT_USERNS_MAP, -EPERM, audit_pid,
+                          ((uint64_t)(uint32_t)is_gid << 32) |
+                              ((uint64_t)(uint32_t)is_setgroups << 16));
+            return -EPERM;
+        }
         user_namespace_t *ns = userns_task_own(target);
         int r;
-        if (p->type == PF_SETGROUPS) {
+        uint64_t detail = ((uint64_t)(uint32_t)is_gid << 32) |
+                          ((uint64_t)(uint32_t)is_setgroups << 16);
+        if (is_setgroups) {
             /* Exactly one keyword, and trailing junk is EINVAL rather than
              * silently ignored -- a typo in a security-relevant one-way switch
              * must not read as success. */
@@ -843,23 +1026,28 @@ static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
             tmp[n] = '\0';
             char *nl = strchr(tmp, '\n');
             if (nl) *nl = '\0';
-            if (strcmp(tmp, "deny") == 0)
+            if (strcmp(tmp, "deny") == 0) {
+                detail |= 1u;
                 r = userns_write_setgroups(proc_current(), ns, 1);
-            else if (strcmp(tmp, "allow") == 0)
+            } else if (strcmp(tmp, "allow") == 0) {
                 r = userns_write_setgroups(proc_current(), ns, 0);
-            else
+            } else {
                 r = -EINVAL;
+            }
         } else {
             uint32_t ext[USERNS_MAP_MAX * 3];
             int next = procfs_parse_map(buf, count, ext);
             if (next < 0) {
                 if (owned) proc_put(target);
+                sec_audit_log(SEC_AUDIT_USERNS_MAP, -EINVAL, audit_pid,
+                              detail);
                 return -EINVAL;
             }
-            r = userns_write_map(proc_current(), ns,
-                                  p->type == PF_GID_MAP, ext, next);
+            detail |= (uint32_t)next;
+            r = userns_write_map(proc_current(), ns, is_gid, ext, next);
         }
         if (owned) proc_put(target);
+        sec_audit_log(SEC_AUDIT_USERNS_MAP, r < 0 ? r : 0, audit_pid, detail);
         return r < 0 ? r : (int)count;
     }
 #if CONFIG_A20_TRACE
@@ -888,6 +1076,11 @@ static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
         return ext4_journal_set_crash_point(tmp) < 0 ? -EINVAL : (int)count;
     }
     if (p->type == PF_NET_CONFIG) {
+        /* Network mode is host-global state.  The inode mode keeps ordinary
+         * writers out, but the handler owns the authority check so a future
+         * mode change (or a reopened descriptor) cannot silently widen it. */
+        if (!proc_has_cap(proc_current(), CAP_NET_ADMIN))
+            return -EPERM;
         int r = a20_net_config_write(buf, count);
         if (r < 0)
             return r;
@@ -906,6 +1099,12 @@ static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
         return -EINVAL;
     }
     if (p->type == PF_A20_NETFILTER) {
+        /* Firewall/NAT/conntrack state is host-global. */
+        if (!proc_has_cap(proc_current(), CAP_NET_ADMIN)) {
+            sec_audit_log(SEC_AUDIT_NETFILTER, -EPERM,
+                          SEC_AUDIT_NETFILTER_DENIED, 0);
+            return -EPERM;
+        }
         char tmp[192];
         size_t n = count < sizeof(tmp) - 1 ? count : sizeof(tmp) - 1;
         memcpy(tmp, buf, n);

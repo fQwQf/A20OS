@@ -185,6 +185,13 @@ typedef struct net_socket {
     int connected;
     int ever_connected;
     int listening;
+    task_t *async_owner;
+    int async_uid;
+    int async_euid;
+    /* Effective uid that created the socket.  Binding/port-sharing policy
+     * needs it after the creator has exited its syscall, when proc_current()
+     * no longer names the owner. */
+    int owner_euid;
     uint8_t local[NET_SOCKADDR_MAX];
     size_t local_len;
     uint8_t peer_addr[NET_SOCKADDR_MAX];
@@ -236,6 +243,7 @@ typedef struct net_socket {
     uint8_t snd_autotune;
     uint8_t rcv_autotune;
     int ipv4_recv_pktinfo;
+    int ipv4_recv_tos;
     int reuseaddr;
     int reuseport;
     /* SO_BROADCAST: recorded so getsockopt() reports what the caller set.
@@ -278,8 +286,8 @@ typedef struct net_socket {
     int ipv6_recv_2292_dstopts;
     int passcred;   /* SO_PASSCRED: deliver SCM_CREDENTIALS on recvmsg */
     int32_t peer_pid;   /* SO_PEERCRED: peer pid captured on connect/accept */
-    int32_t peer_uid;
-    int32_t peer_gid;
+    int32_t peer_uid;   /* effective id captured at bind/connect/socketpair */
+    int32_t peer_gid;   /* effective id captured at bind/connect/socketpair */
     int32_t owner_pid;  /* binder creds: what a connecting peer reports */
     int32_t owner_uid;
     int32_t owner_gid;
@@ -1144,7 +1152,7 @@ int      net_inet_interface_ioctl(net_socket_t *, unsigned long, void *);
 void     net_inet_options_apply(net_socket_t *s, unsigned mask);
 uint32_t net_inet_buffer_default(int send);
 int      net_inet_option_validate(net_socket_t *, int, int, const void *, size_t);
-int      net_inet_pmtu_discover(net_socket_t *s, int mode, int set);
+int      net_inet_pmtu_discover(net_socket_t *s, int family, int mode, int set);
 int      net_inet_recverr(net_socket_t *s, int enable);
 int      net_error_enqueue(net_socket_t *s, const net_extended_error_t *error,
                            const void *destination, const void *offender,
@@ -1204,6 +1212,7 @@ uint32_t net_socket_buf_in_force(net_socket_t *s, int is_snd);
 net_socket_t *net_socket_from_file(int gfd);
 int net_poll_file(vfile_t *vf, short events);
 int      net_socket_install_file(net_socket_t *s, int flags);
+void     a20_net_unix_notify_async(void *socket);
 void     net_event_notify(net_socket_t *s, uint32_t event, uint64_t data0,
                           uint64_t data1);
 int      net_socket_close_file(vfile_t *vf);

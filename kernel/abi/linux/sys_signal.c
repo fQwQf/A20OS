@@ -3,23 +3,79 @@
 #include "proc/signal_core.h"
 
 static int signal_send_permission(task_t *self, task_t *target) {
+    sec_cred_t *ss = task_cred_snapshot(self);
+    sec_cred_t *ts = task_cred_snapshot(target);
+    if (!ss || !ts)
+        return -EPERM;
     return a20_signal_kill_permission(proc_has_cap(self, CAP_KILL),
-                                      (uint32_t)self->cred.uid,
-                                      (uint32_t)self->cred.euid,
-                                      (uint32_t)target->cred.uid,
-                                      (uint32_t)target->cred.suid);
+                                      (uint32_t)ss->v.uid,
+                                      (uint32_t)ss->v.euid,
+                                      (uint32_t)ts->v.uid,
+                                      (uint32_t)ts->v.suid);
+}
+
+/*
+ * Process-group signal delivery for the kill(2) path.
+ *
+ * By default a process-group send must apply the same credential rule as
+ * kill(pid, sig).  The old unchecked proc_kill_pgid() primitive let a task
+ * that ended up sharing a pgid with a process of another uid signal it; it
+ * had no remaining in-kernel callers and was removed rather than kept as a
+ * bypass.  signum == 0 is the permission probe and sends nothing.
+ */
+static int signal_send_pgid_checked(task_t *self, int pgid, int signum,
+                                    int skip_self) {
+    int count = 0;
+    int max_pid = proc_pid_max();
+    for (int p = 2; p <= max_pid; p++) {
+        task_t *target = proc_find_get_user(p);
+        if (!target)
+            continue;
+        int match = target->pgid == pgid && (!skip_self || target != self);
+        if (match && signal_send_permission(self, target) >= 0) {
+            if (signum == 0)
+                count++;
+            else if (signal_send_user(target->pid, signum) == 0)
+                count++;
+        }
+        proc_put(target);
+    }
+    return count ? 0 : -ESRCH;
 }
 
 int64_t sys_kill(int pid, int sig) {
     if (sig < 0 || sig >= NSIG) return -EINVAL;
     if (sig == 0) {
+        /* kill(pid, 0) is a pure permission probe.  Returning 0 before the
+         * permission check made every pid observable and contradicted the
+         * non-zero-signal path, which does check. */
+        task_t *self = proc_current();
+        if (!self) return -ESRCH;
         if (pid > 0) {
             task_t *target = proc_find_get_user(pid);
             if (!target)
                 return -ESRCH;
+            int perm = signal_send_permission(self, target);
+            proc_put(target);
+            return perm < 0 ? perm : 0;
+        }
+        if (pid == 0)
+            return signal_send_pgid_checked(self, self->pgid, 0, 0);
+        if (pid < -1)
+            return signal_send_pgid_checked(self, -pid, 0, 0);
+        int max_pid = proc_pid_max();
+        for (int p = 2; p <= max_pid; p++) {
+            task_t *target = proc_find_get_user(p);
+            if (!target)
+                continue;
+            if (target != self && target->mm != NULL &&
+                signal_send_permission(self, target) >= 0) {
+                proc_put(target);
+                return 0;
+            }
             proc_put(target);
         }
-        return 0;
+        return -ESRCH;
     }
     if (pid > 0) {
         task_t *self = proc_current();
@@ -33,12 +89,12 @@ int64_t sys_kill(int pid, int sig) {
     if (pid == 0) {
         task_t *self = proc_current();
         if (!self) return -ESRCH;
-        int r = proc_kill_pgid(self->pgid, sig, 0);
-        return r < 0 ? r : 0;
+        return signal_send_pgid_checked(self, self->pgid, sig, 0);
     }
     if (pid < -1) {
-        int r = proc_kill_pgid(-pid, sig, 0);
-        return r < 0 ? r : 0;
+        task_t *self = proc_current();
+        if (!self) return -ESRCH;
+        return signal_send_pgid_checked(self, -pid, sig, 0);
     }
 
     task_t *self = proc_current();
@@ -303,7 +359,7 @@ int64_t sys_sigtimedwait(const uint64_t *set, void *info, const void *timeout, s
             (a20_signal_pending_union(ss->pending, t->thread_pending) & mask) != 0;
         spin_unlock_irqrestore(&ss->lock, signal_flags);
 
-        if (reason == PROC_WAKE_TIMEOUT)
+        if (reason == PROC_WAKE_TIMEOUT && !has_matching)
             return -EAGAIN;
         if (proc_wake_reason_is_task_interrupt(reason) &&
             !has_matching &&

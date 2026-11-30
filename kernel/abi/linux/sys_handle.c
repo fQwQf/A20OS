@@ -77,6 +77,15 @@ int64_t sys_open_by_handle_at(int mount_fd, struct linux_file_handle *handle,
     if (!handle)
         return -EFAULT;
 
+    /* A file handle names an inode without going through path resolution, so
+     * opening one is an explicit DAC bypass.  Linux requires
+     * CAP_DAC_READ_SEARCH; without that check any user could call
+     * name_to_handle_at() on a path it can see and reopen an unreadable file.
+     * CAP_DAC_READ_SEARCH is scoped to the initial user namespace. */
+    task_t *cur = proc_current();
+    if (!cur || !proc_has_cap(cur, CAP_DAC_READ_SEARCH))
+        return -EPERM;
+
     uint32_t ub = 0;
     uint64_t h = 0;
     if (copy_from_user(&ub, &handle->handle_bytes, sizeof(ub)) < 0)

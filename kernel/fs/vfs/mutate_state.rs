@@ -35,6 +35,11 @@ pub const RENAME_EXCHANGE: u32 = 2;
 pub const W_OK: c_int = 2;
 pub const X_OK: c_int = 1;
 
+/* Landlock access bits used by directory mutations (Linux ABI values). */
+pub const LANDLOCK_ACCESS_FS_REMOVE_DIR: u64 = 1 << 4;
+pub const LANDLOCK_ACCESS_FS_REMOVE_FILE: u64 = 1 << 5;
+pub const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
+
 pub const ENOENT: c_int = -2;
 pub const EACCES: c_int = -13;
 pub const EEXIST: c_int = -17;
@@ -99,6 +104,16 @@ pub struct VfsMutateOps {
     pub permission: unsafe extern "C" fn(vn: *mut c_void, mask: c_int) -> c_int,
     pub sticky_may_remove:
         unsafe extern "C" fn(dir: *mut c_void, victim: *mut c_void) -> c_int,
+    /// Landlock path check: (canonical path, access mask).  Directory
+    /// mutations are MAC operations too; DAC alone does not express a
+    /// path-based sandbox.
+    /// Landlock check against the resolved parent directory vnode:
+    /// `(canonical path, parent, access mask)`.
+    pub landlock_parent: unsafe extern "C" fn(
+        path: *const u8,
+        dir: *mut c_void,
+        access: u64,
+    ) -> c_int,
     // side effects
     pub notify_delete: unsafe extern "C" fn(dir: *mut c_void, name: *const u8, is_dir: c_int),
     pub notify_rename: unsafe extern "C" fn(
@@ -184,6 +199,8 @@ unsafe fn resolve_parent_unlink(
         if pr < 0 {
             return Err(pr);
         }
+        let _ = (ops.normalize_with_root)(resolved.as_mut_ptr(), b"/\0".as_ptr(),
+                                          ops.max_path_len);
         let mnt = (ops.find_mount)(resolved.as_ptr());
         if mnt.is_null() || (ops.mnt_root)(mnt).is_null() {
             return Err(ENOENT);
@@ -208,6 +225,12 @@ unsafe fn resolve_parent_unlink(
             return Err(if e != 0 { e } else { ENOENT });
         }
         check_parent(ops, parent, ENOTDIR, ops.has_unlink)?;
+        if (ops.landlock_parent)(resolved.as_ptr(), parent,
+                                 LANDLOCK_ACCESS_FS_REMOVE_FILE) < 0
+        {
+            (ops.vnode_put)(parent);
+            return Err(EACCES);
+        }
         Ok(Parent { dir: parent, name })
     }
 }
@@ -227,6 +250,8 @@ unsafe fn resolve_parent_rmdir(
         if pr < 0 {
             return Err(pr);
         }
+        let _ = (ops.normalize_with_root)(resolved.as_mut_ptr(), b"/\0".as_ptr(),
+                                          ops.max_path_len);
         let mut parent_path = [0u8; SCRATCH];
         let mut name = [0u8; SCRATCH];
         let sr = (ops.split_parent_name)(
@@ -250,6 +275,12 @@ unsafe fn resolve_parent_rmdir(
             return Err(if e != 0 { e } else { ENOENT });
         }
         check_parent(ops, parent, ENOSYS, ops.has_rmdir)?;
+        if (ops.landlock_parent)(resolved.as_ptr(), parent,
+                                 LANDLOCK_ACCESS_FS_REMOVE_DIR) < 0
+        {
+            (ops.vnode_put)(parent);
+            return Err(EACCES);
+        }
         Ok(Parent { dir: parent, name })
     }
 }
@@ -497,6 +528,15 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             (ops.vnode_put)(new_dir);
             return ENOTDIR;
         }
+        if (ops.landlock_parent)(old_resolved.as_ptr(), old_dir,
+                                 LANDLOCK_ACCESS_FS_REFER) < 0
+            || (ops.landlock_parent)(new_resolved.as_ptr(), new_dir,
+                                     LANDLOCK_ACCESS_FS_REFER) < 0
+        {
+            (ops.vnode_put)(old_dir);
+            (ops.vnode_put)(new_dir);
+            return EACCES;
+        }
         if (ops.permission)(old_dir, W_OK | X_OK) < 0
             || (ops.permission)(new_dir, W_OK | X_OK) < 0
         {
@@ -733,6 +773,7 @@ mod tests {
     unsafe extern "C" fn t_do_rmdir(_d: *mut c_void, _n: *const u8) -> c_int { note(b"rmdir "); 0 }
     unsafe extern "C" fn t_do_rename(_a: *mut c_void, _an: *const u8, _b: *mut c_void, _bn: *const u8, _f: u32) -> c_int { note(b"rename "); 0 }
     static mut DENY_PARENT: bool = false;
+    static mut DENY_LANDLOCK: bool = false;
     unsafe extern "C" fn t_perm(v: *mut c_void, _m: c_int) -> c_int {
         if vi(v) == 0 && unsafe { DENY_PARENT } {
             return EACCES;
@@ -741,6 +782,9 @@ mod tests {
     }
     unsafe extern "C" fn t_sticky(d: *mut c_void, v: *mut c_void) -> c_int {
         if unsafe { node(d).sticky || node(v).sticky } { -1 } else { 0 }
+    }
+    unsafe extern "C" fn t_landlock(_p: *const u8, _d: *mut c_void, _a: u64) -> c_int {
+        if unsafe { DENY_LANDLOCK } { EACCES } else { 0 }
     }
     unsafe extern "C" fn t_notify_delete(_d: *mut c_void, _n: *const u8, is_dir: c_int) {
         note(if is_dir != 0 { b"del-dir " } else { b"del " });
@@ -765,7 +809,8 @@ mod tests {
             vn_size: t_size, vn_mnt: t_mnt, has_lookup: t_has_lookup, lookup: t_lookup,
             has_unlink: t_has_unlink, has_rmdir: t_has_rmdir, has_rename: t_has_rename,
             do_unlink: t_do_unlink, do_rmdir: t_do_rmdir, do_rename: t_do_rename,
-            permission: t_perm, sticky_may_remove: t_sticky, notify_delete: t_notify_delete,
+            permission: t_perm, sticky_may_remove: t_sticky, landlock_parent: t_landlock,
+            notify_delete: t_notify_delete,
             notify_rename: t_notify_rename, notify_self_delete: t_notify_self,
             quota_remove: t_quota, dcache_invalidate: t_dc_inv,
             dcache_invalidate_all: t_dc_inv_all, max_path_len: 512, max_name_len: 256,
@@ -796,6 +841,16 @@ mod tests {
         unsafe {
             a20_vfs_rename_flags(&o, b"/\0".as_ptr(), b"/\0".as_ptr(), a.as_ptr(), b.as_ptr(), flags)
         }
+    }
+
+    #[test]
+    fn landlock_denial_blocks_directory_mutations() {
+        let _g = serial();
+        unsafe { DENY_LANDLOCK = true };
+        assert_eq!(call("/f", 0), EACCES);
+        assert_eq!(call("/d", 1), EACCES);
+        assert_eq!(call_rename("/f", "/g", 0), EACCES);
+        unsafe { DENY_LANDLOCK = false };
     }
 
     #[test]

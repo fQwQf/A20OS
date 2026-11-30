@@ -550,6 +550,12 @@ static int cg_create(vnode_t *dir, const char *name, int mode, vnode_t **out)
 static int cg_mkdir(vnode_t *dir, const char *name, int mode)
 {
     (void)mode;
+    /* Creating a cgroup creates a scheduling/resource domain that other
+     * processes can later be moved into.  It is a host-global control-plane
+     * operation, not something an unprivileged writer of a delegated file may
+     * do implicitly. */
+    if (!proc_has_cap(proc_current(), CAP_SYS_ADMIN))
+        return -EPERM;
     cg_node_t *parent = (cg_node_t *)dir->fs_data;
     cg_sb_t *sb = cg_get_sb(dir);
     if (!parent || !sb) return -ENOENT;
@@ -601,6 +607,8 @@ static int cg_rmdir(vnode_t *dir, const char *name)
 {
     cg_node_t *parent = (cg_node_t *)dir->fs_data;
     if (!parent) return -ENOENT;
+    if (!proc_has_cap(proc_current(), CAP_SYS_ADMIN))
+        return -EPERM;
 
     for (int i = 0; i < parent->child_count; i++) {
         if (parent->children[i] && strcmp(parent->children[i]->name, name) == 0) {
@@ -738,6 +746,12 @@ static int cg_fwrite(vfile_t *vf, const char *buf, size_t count)
     cg_priv_t *p = (cg_priv_t *)vf->priv;
     if (!p) return -EBADF;
     if (!cg_file_writable(p->type)) return -EINVAL;
+    /* Every writable cgroup file changes host-global resource policy or moves
+     * a task between groups (tasks/cgroup.procs), or kills a whole domain
+     * (cgroup.kill).  The inode mode is root-owned today, but the handler owns
+     * the check so delegation cannot become an authorization bypass later. */
+    if (!proc_has_cap(proc_current(), CAP_SYS_ADMIN))
+        return -EPERM;
 
     if ((p->type == CF_TASKS || p->type == CF_CGROUP_PROCS) && p->node && buf) {
         int pid = cg_parse_int(buf, count);

@@ -2,7 +2,7 @@
 #include "syscall_impl.h"
 
 #include "core/string.h"
-#include "ipc/landlock.h"
+#include "security/landlock.h"
 #include "proc/proc.h"
 
 /*

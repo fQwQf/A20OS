@@ -65,7 +65,7 @@ typedef struct {
 
 extern int a20_bcache_sync_transaction(
     void *, size_t, size_t, const uint64_t *, size_t, int,
-    pcache_entry_t *, pcache_dirty_set_t *, bcache_entry_t *,
+    pcache_entry_t *, pcache_dirty_set_t *, bcache_entry_t *, const size_t *,
     uint64_t (*)(void *),
     void (*)(void *, uint64_t),
     void (*)(void *, size_t, uint64_t, uint64_t),
@@ -626,7 +626,7 @@ static int bcache_sync_common(bcache_t *bc, const uint64_t *page_nos,
     return a20_bcache_sync_transaction(
         bc, (size_t)bc->page_pool_size, (size_t)bc->pool_size,
         page_nos, page_count, (int)mode, bc->page_pool, &bc->dirty_pages,
-        bc->pool,
+        bc->pool, &bc->dirty_blocks,
         bcache_sync_cache_lock, bcache_sync_cache_unlock,
         bcache_sync_clear_block, bcache_sync_clear_pages, bcache_sync_write,
         bcache_sync_write_many,

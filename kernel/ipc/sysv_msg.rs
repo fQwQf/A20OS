@@ -39,6 +39,26 @@ const EINVAL: i32 = 22;
 const EIDRM: i32 = 43;
 const ENOMSG: i32 = 42;
 const EINTR: i32 = 4;
+const EACCES: i32 = 13;
+const EPERM: i32 = 1;
+const CAP_IPC_OWNER: i32 = 15;
+const CAP_SYS_ADMIN: i32 = 21;
+const SEC_DAC_WRITE: u32 = 0o2;
+const SEC_DAC_READ: u32 = 0o4;
+
+/// SysV queue permission check against the stored creator uid/gid and mode.
+/// CAP_IPC_OWNER/CAP_SYS_ADMIN in the initial user namespace bypass the bits.
+/// The mode algebra and group matching live in kernel/security/dac.c.
+unsafe fn msg_may(perm: &SysvIpcPerm, _context: *mut c_void, write: bool,
+                  owner_only: bool) -> bool {
+    let bypass = (unsafe { a20_sysv_msg_txn_cap(CAP_IPC_OWNER) } != 0 ||
+                  unsafe { a20_sysv_msg_txn_cap(CAP_SYS_ADMIN) } != 0) as i32;
+    let need = if write { SEC_DAC_WRITE } else { SEC_DAC_READ };
+    unsafe {
+        a20_dac_may_current(perm.uid, perm.cuid, perm.gid, perm.cgid,
+                            perm.mode, need, owner_only as i32, bypass) != 0
+    }
+}
 
 #[repr(C)]
 pub struct SysvMsgNode {
@@ -101,7 +121,8 @@ pub unsafe extern "C" fn a20_sysv_msg_get_txn(
     for id in 0..count {
         let queue = unsafe { &*queues.add(id) };
         if queue_state(queue) == USED_ACTIVE && queue.namespace_ino == namespace && key != 0 && queue.key == key {
-            let result = if msgflg & IPC_CREAT != 0 && msgflg & IPC_EXCL != 0 { -17 } else { id as i32 };
+            let result = if !unsafe { msg_may(&queue.perm, context, false, false) } { -EACCES }
+                else if msgflg & IPC_CREAT != 0 && msgflg & IPC_EXCL != 0 { -17 } else { id as i32 };
             unsafe { a20_sysv_msg_txn_unlock(context, flags) };
             return result;
         }
@@ -155,11 +176,19 @@ pub unsafe extern "C" fn a20_sysv_msg_control_txn(
     }
     match cmd {
         IPC_RMID => {
+            if !unsafe { msg_may(&queue.perm, context, true, true) } {
+                unsafe { a20_sysv_msg_txn_unlock(context, flags) };
+                return -EPERM;
+            }
             unsafe { a20_sysv_msg_remove_locked(context, queue) };
             unsafe { a20_sysv_msg_txn_unlock(context, flags) };
             0
         }
         IPC_STAT | MSG_STAT | MSG_STAT_ANY => {
+            if !unsafe { msg_may(&queue.perm, context, false, false) } {
+                unsafe { a20_sysv_msg_txn_unlock(context, flags) };
+                return -EACCES;
+            }
             let ds = SysvMsqidDs {
                 perm: unsafe { core::ptr::read(&queue.perm) },
                 stime: queue.stime as i64,
@@ -188,6 +217,18 @@ pub unsafe extern "C" fn a20_sysv_msg_control_txn(
             if queue_state(queue) != USED_ACTIVE || queue.namespace_ino != unsafe { a20_sysv_msg_txn_namespace(context) } {
                 unsafe { a20_sysv_msg_txn_unlock(context, flags) };
                 return -EINVAL;
+            }
+            /* Only the owner may change the mode; changing the owning uid/gid
+             * is a privileged handover.  Without this any same-namespace user
+             * could IPC_SET someone else's queue and redirect its ownership. */
+            if !unsafe { msg_may(&queue.perm, context, true, true) } {
+                unsafe { a20_sysv_msg_txn_unlock(context, flags) };
+                return -EPERM;
+            }
+            let cap = unsafe { a20_sysv_msg_txn_cap(CAP_SYS_ADMIN) } != 0;
+            if !cap && (ds.perm.uid != queue.perm.uid || ds.perm.gid != queue.perm.gid) {
+                unsafe { a20_sysv_msg_txn_unlock(context, flags) };
+                return -EPERM;
             }
             queue.perm.uid = ds.perm.uid;
             queue.perm.gid = ds.perm.gid;
@@ -239,6 +280,10 @@ unsafe extern "C" {
     fn a20_sysv_msg_txn_pid(context: *mut c_void) -> i32;
     fn a20_sysv_msg_txn_uid(context: *mut c_void) -> u32;
     fn a20_sysv_msg_txn_gid(context: *mut c_void) -> u32;
+    fn a20_sysv_msg_txn_cap(cap: i32) -> i32;
+    fn a20_dac_may_current(obj_uid: u32, obj_cuid: u32, obj_gid: u32,
+                           obj_cgid: u32, mode: u32, need: u32,
+                           owner_only: i32, bypass: i32) -> i32;
     fn a20_sysv_msg_txn_now(context: *mut c_void) -> u64;
     fn a20_sysv_msg_queue_init(queue: *mut c_void);
     fn a20_sysv_msg_copy_from_user(context: *mut c_void, dst: *mut c_void, src: *const c_void, len: usize) -> i32;
@@ -406,6 +451,14 @@ pub unsafe extern "C" fn a20_sysv_msg_send_txn(
             unsafe { a20_sysv_msg_message_free(context, node) };
             return if after_wait { -EIDRM } else { -EINVAL };
         }
+        /* msgsnd is a write to the queue: its mode must grant write to the
+         * sender.  Rechecked after every wake because IPC_SET may have run
+         * while this sender slept. */
+        if !unsafe { msg_may(&(*queue).perm, context, true, false) } {
+            unsafe { a20_sysv_msg_txn_unlock(context, flags) };
+            unsafe { a20_sysv_msg_message_free(context, node) };
+            return -EACCES;
+        }
         let has_space = msgsz <= unsafe { (*queue).qbytes.saturating_sub((*queue).cbytes) };
         if has_space {
             unsafe {
@@ -496,6 +549,10 @@ pub unsafe extern "C" fn a20_sysv_msg_receive_txn(
         if queue.is_null() {
             unsafe { a20_sysv_msg_txn_unlock(context, flags) };
             return if after_wait { -EIDRM as i64 } else { -EINVAL as i64 };
+        }
+        if !unsafe { msg_may(&(*queue).perm, context, false, false) } {
+            unsafe { a20_sysv_msg_txn_unlock(context, flags) };
+            return -EACCES as i64;
         }
         let node = find_match(queue, msgtyp);
         if !node.is_null() {
@@ -823,6 +880,18 @@ mod tests {
     unsafe extern "C" fn a20_sysv_msg_txn_gid(context: *mut c_void) -> u32 {
         unsafe { (*(context as *mut MockMsg)).gid }
     }
+
+    /* The existing transactions are tested as a privileged caller; the DAC
+     * rules themselves are covered by the SysV SHM policy tests. */
+    #[no_mangle]
+    unsafe extern "C" fn a20_sysv_msg_txn_cap(_cap: i32) -> i32 { 1 }
+    /* This mock keeps the pre-existing transactions privileged; the shared
+     * DAC algebra is exercised by the SysV SHM policy tests. */
+    #[no_mangle]
+    unsafe extern "C" fn a20_dac_may_current(_obj_uid: u32, _obj_cuid: u32,
+                                             _obj_gid: u32, _obj_cgid: u32,
+                                             _mode: u32, _need: u32,
+                                             _owner_only: i32, _bypass: i32) -> i32 { 1 }
 
     #[no_mangle]
     unsafe extern "C" fn a20_sysv_msg_txn_now(context: *mut c_void) -> u64 {

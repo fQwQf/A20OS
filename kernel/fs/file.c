@@ -16,7 +16,7 @@
 #include "mm/objcache.h"
 #include "ipc/objstats.h"
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #endif
 
 extern int a20_vfile_close_begin(uint32_t *state);

@@ -51,6 +51,7 @@
 #define TIOCSIG       0x40045436
 #define TIOCGPTPEER   0x5441
 #define FIOCLEX       0x5451
+#define FIOASYNC      0x5452
 #define FIONCLEX      0x5450
 #define TIOCGICOUNT   0x545D
 

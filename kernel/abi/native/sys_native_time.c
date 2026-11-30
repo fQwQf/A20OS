@@ -316,9 +316,10 @@ int64_t sys_a20_clock_set(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
-    /* Wall-clock adjustment is reserved for the system security label
-     * (label lattice: lower = more privileged; 0 = system). */
-    if (a20_ht_get_label(ht) != 0)
+    /* Wall-clock adjustment is a host-global privilege.  A security label is
+     * not a substitute: any task starts at label 0, so the old check let
+     * every process change the realtime clock. */
+    if (!proc_has_cap(cur, CAP_SYS_TIME))
         return -A20_ERR_PERM;
     /* CLOCK_REALTIME only: CLOCK_MONOTONIC has no settable epoch. */
     if (clock_id != 0)

@@ -91,6 +91,12 @@ int64_t sys_a20_hyp_vm_create(const a20_syscall_args_t *args)
 {
     if (!hyp_supported())
         return -A20_ERR_NOT_SUPPORTED;
+    /* A VM is a hardware-isolation object.  Handles are the capability for
+     * using one once it exists, but creating the first one is an
+     * administrative act: it pins guest memory and enters EL2. */
+    task_t *cur = proc_current();
+    if (!cur || !proc_has_cap(cur, CAP_SYS_ADMIN))
+        return -A20_ERR_PERM;
     uint64_t mem_size = A20_ARG(0);
     if (mem_size == 0)
         return -A20_ERR_INVALID_ARGUMENT;

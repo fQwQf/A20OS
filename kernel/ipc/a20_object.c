@@ -15,6 +15,8 @@
 #include "mm/slab.h"
 #include "fs/vfs.h"
 #include "ipc/ipc.h"
+#include "proc/nsproxy.h"
+#include "abi/native/types.h"
 #include "ipc/handle_table.h"
 #include "mm/vmo.h"
 #include "ipc/objstats.h"
@@ -147,12 +149,16 @@ void a20_object_release(void *object, uint16_t type)
     case A20_OBJ_TIMER:
         a20_timer_object_release((int)(uintptr_t)object - 1);
         break;
-    case A20_OBJ_NAMESPACE:
-        if (refcount_dec_and_test(&((struct a20_namespace *)object)->refcount)) {
+    case A20_OBJ_NAMESPACE: {
+        struct a20_namespace *ns = (struct a20_namespace *)object;
+        if (refcount_dec_and_test(&ns->refcount)) {
+            if (ns->ns_type == A20_NS_PROXY && ns->isolated_data)
+                nsproxy_put((nsproxy_t *)ns->isolated_data);
             a20_eventq_on_object_destroy(object, A20_OBJ_NAMESPACE);
             kfree(object);
         }
         break;
+    }
     case A20_OBJ_PAGER:
         a20_pager_put((a20_pager_t *)object);
         break;

@@ -17,7 +17,10 @@
 #include "fs/vfs.h"
 #include "fs/vfs/stat_perm.h"
 #include "core/kexec.h"
-#include "ipc/seccomp.h"
+#include "security/seccomp.h"
+#include "security/mls.h"
+#include "security/audit.h"
+#include "ipc/handle_table.h"
 #include "sys/usercopy.h"
 #include "proc/proc_internal.h"
 #include "proc/task_construction.h"
@@ -114,7 +117,7 @@ static int linux_clone_newns_perm_check(void) {
     task_t *t = proc_current();
     if (!t)
         return -ESRCH;
-    if (!proc_has_cap(t, CAP_SYS_ADMIN) && t->cred.euid != 0)
+    if (!proc_has_cap(t, CAP_SYS_ADMIN))
         return -EPERM;
     return 0;
 }
@@ -203,9 +206,9 @@ int64_t sys_get_robust_list(int pid, void *head_ptr, size_t *len_ptr) {
         t = proc_find_get_user(pid);
         if (!t) return -ESRCH;
         task_t *cur = proc_current();
-        if (cur && t->cred.uid != cur->cred.uid &&
-            t->cred.euid != cur->cred.euid &&
-            !proc_has_cap(cur, CAP_SETUID)) {
+        /* get_robust_list exposes a userland pointer from another task's mm;
+         * Linux gates it on ptrace access, not on CAP_SETUID. */
+        if (!proc_task_may_access(cur, t)) {
             proc_put(t);
             return -EPERM;
         }
@@ -488,12 +491,13 @@ int64_t sys_setdomainname(const char *name, size_t len) {
     return linux_kernel_set_domainname(buf, len);
 }
 
-static unsigned int g_personality;
-
 int64_t sys_personality(unsigned int persona) {
-    unsigned int old = g_personality;
+    task_t *t = proc_current();
+    if (!t)
+        return -ESRCH;
+    unsigned int old = t->policy.personality;
     if (persona != 0xffffffffU)
-        g_personality = persona;
+        t->policy.personality = persona;
     return (int64_t)old;
 }
 
@@ -527,7 +531,7 @@ int64_t sys_unshare(int flags) {
         task_t *t = proc_current();
         if (!t)
             return -ESRCH;
-        if (!proc_has_cap(t, CAP_SYS_ADMIN) && t->cred.euid != 0)
+        if (!proc_has_cap(t, CAP_SYS_ADMIN))
             return -EPERM;
     }
     task_t *t = proc_current();
@@ -537,7 +541,7 @@ int64_t sys_unshare(int flags) {
      * allocation failure restores all previous memberships and credentials. */
     user_namespace_t *old_user = userns_task_get(t);
     mnt_namespace_t *old_mnt = mntns_task_get(t);
-    pid_namespace_t *old_pid = pidns_get(t->pid_ns_for_children);
+    pid_namespace_t *old_pid = pidns_task_children_get(t);
     proc_cred_t old_cred = t->cred;
     int r = 0;
     if (flags & (int)LINUX_CLONE_NEWUSER) r = userns_unshare(t);
@@ -1104,7 +1108,7 @@ int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd) {
     task_t *t = proc_current();
     if (!t)
         return -ESRCH;
-    if (!proc_has_cap(t, CAP_SYS_BOOT) && t->cred.euid != 0)
+    if (!proc_has_cap(t, CAP_SYS_BOOT))
         return -EPERM;
 
     if (magic1 == LINUX_REBOOT_CMD ||
@@ -1112,7 +1116,9 @@ int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd) {
          (magic2 == LINUX_REBOOT_MAGIC2 || magic2 == LINUX_REBOOT_MAGIC2A ||
           magic2 == LINUX_REBOOT_MAGIC2B || magic2 == LINUX_REBOOT_MAGIC2C) &&
          cmd == LINUX_REBOOT_CMD_KEXEC)) {
-        return kexec_execute();
+        int64_t r = kexec_execute();
+        sec_audit_log(SEC_AUDIT_KEXEC, r < 0 ? (int32_t)r : 0, 2, cmd);
+        return r;
     } else if (magic1 == LINUX_REBOOT_CMD ||
         (magic1 == LINUX_REBOOT_MAGIC1 &&
          (magic2 == LINUX_REBOOT_MAGIC2 || magic2 == LINUX_REBOOT_MAGIC2A ||
@@ -1297,14 +1303,32 @@ int a20_pp_has_cap(task_t *t, int cap) { return proc_has_cap(t, cap) ? 1 : 0; }
 
 uint64_t a20_pp_cap_bounding(task_t *t) { return t->cred.cap_bounding; }
 
+uint64_t a20_pp_cap_permitted(task_t *t) { return t->cred.cap_permitted; }
+
+uint64_t a20_pp_cap_inheritable(task_t *t) { return t->cred.cap_inheritable; }
+
+uint64_t a20_pp_cap_ambient(task_t *t) { return t->cred.cap_ambient; }
+
+void a20_pp_set_cap_ambient(task_t *t, uint64_t bits)
+{
+    t->cred.cap_ambient = bits;
+    cred_snapshot_publish(t);
+}
+
 void a20_pp_cap_drop(task_t *t, uint32_t bit)
 {
     t->cred.cap_bounding &= ~(1ULL << bit);
+    /* An ambient bit cannot outlive the bounding set it was raised under. */
+    t->cred.cap_ambient &= ~(1ULL << bit);
+    cred_snapshot_publish(t);
 }
 
 uint32_t a20_pp_get_securebits(task_t *t) { return t->cred.securebits; }
 
-void a20_pp_set_securebits(task_t *t, uint32_t bits) { t->cred.securebits = bits; }
+void a20_pp_set_securebits(task_t *t, uint32_t bits) {
+    t->cred.securebits = bits;
+    cred_snapshot_publish(t);
+}
 
 int a20_pp_nnps(task_t *t) { return t->policy.no_new_privs; }
 
@@ -1365,6 +1389,43 @@ int64_t sys_prctl(int op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
         return proc_task_construction_test_arm(t, (unsigned)a1);
     }
 #endif
+    /* A20 extension: one-way narrowing of the session MLS ceiling.  The
+     * supervisor (login, before it drops privileges) may lower the fixed
+     * bound; it can never raise it.  Stored in task policy so a later Native
+     * exec starts its handle table under the same ceiling. */
+    if ((unsigned)op == 0xA211u) {
+        if (a2 || a3 || a4)
+            return -EINVAL;
+        uint32_t packed = (uint32_t)a1;
+        if ((packed & ~(uint32_t)(MLS_LEVEL_MASK |
+                                  (MLS_CATEGORY_MASK << MLS_CATEGORY_SHIFT)))
+            != 0)
+            return -EINVAL;
+        task_t *t = proc_current();
+        if (!t || !proc_has_cap(t, CAP_SYS_ADMIN))
+            return -EPERM;
+        struct a20_ht_internal *ht = task_get_a20_ht(t);
+        uint32_t current = t->policy.mls_ceiling_set
+                               ? t->policy.mls_ceiling
+                               : (ht ? a20_ht_get_ceiling(ht)
+                                     : mls_pack(MLS_LEVEL_MAX,
+                                                MLS_CATEGORY_MASK));
+        if (!mls_dominates(mls_level(current), mls_categories(current),
+                           mls_level(packed), mls_categories(packed)))
+            return -EACCES;
+        if (ht) {
+            uint32_t clearance = a20_ht_get_clearance(ht);
+            if (!mls_dominates(mls_level(packed), mls_categories(packed),
+                               mls_level(clearance),
+                               mls_categories(clearance)))
+                return -EACCES;
+            a20_ht_set_ceiling(ht, mls_level(packed),
+                               mls_categories(packed));
+        }
+        t->policy.mls_ceiling = packed;
+        t->policy.mls_ceiling_set = 1;
+        return 0;
+    }
     return a20_prctl((uint64_t)op, a1, a2, a3, a4);
 }
 
@@ -1385,6 +1446,11 @@ int a20_rl_view_fill(const task_t *t, rlimit_view_t *out)
     out->nproc = (uint64_t *)&t->limits.nproc;
     out->rtprio = (uint64_t *)&t->limits.rtprio;
     out->rtprio_max = (uint64_t *)&t->limits.rtprio_max;
+    out->stack_max = (uint64_t *)&t->limits.stack_max;
+    out->nofile_max = (uint64_t *)&t->limits.nofile_max;
+    out->as_max = (uint64_t *)&t->limits.as_max;
+    out->nproc_max = (uint64_t *)&t->limits.nproc_max;
+    out->core_max = (uint64_t *)&t->limits.core_max;
     out->uid = &t->cred.uid;
     return 1;
 }
@@ -1426,6 +1492,10 @@ task_t *a20_rl_current(void)
  */
 static int rlimit_get(task_t *t, int resource, uint64_t pair[2])
 {
+    if (resource == RLIMIT_FSIZE) {
+        signal_task_get_rlim_fsize(t, pair);
+        return 0;
+    }
     rlimit_view_t view;
     int valid = a20_rl_view_fill(t, &view);
     uint64_t core = resource == RLIMIT_CORE ? signal_task_rlim_core(t) : 0;
@@ -1440,6 +1510,8 @@ static int rlimit_get(task_t *t, int resource, uint64_t pair[2])
  */
 static int rlimit_set(task_t *t, int resource, uint64_t cur, uint64_t max)
 {
+    if (resource == RLIMIT_FSIZE)
+        return signal_task_set_rlim_fsize(t, cur, max);
     rlimit_view_t view;
     int valid = a20_rl_view_fill(t, &view);
     return a20_rlimit_set(valid ? t : NULL, valid ? &view : NULL, resource, cur,

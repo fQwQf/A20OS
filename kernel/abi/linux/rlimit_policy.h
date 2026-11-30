@@ -19,10 +19,15 @@ typedef struct rlimit_view {
     uint64_t *nproc;
     uint64_t *rtprio;
     uint64_t *rtprio_max;
+    uint64_t *stack_max;
+    uint64_t *nofile_max;
+    uint64_t *as_max;
+    uint64_t *nproc_max;
+    uint64_t *core_max;
     const int *uid;
 } rlimit_view_t;
 
-_Static_assert(sizeof(rlimit_view_t) == 7 * sizeof(void *),
+_Static_assert(sizeof(rlimit_view_t) == 12 * sizeof(void *),
                "rlimit_view_t layout must match the Rust LimitsView");
 
 struct task_t;

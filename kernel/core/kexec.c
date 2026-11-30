@@ -1,11 +1,13 @@
 #include "core/kexec.h"
 
 #include "core/lock.h"
+#include "core/klog.h"
 #include "core/stdio.h"
 #include "core/string.h"
 #include "drivers/core/driver_core.h"
 #include "fs/fdtable.h"
 #include "fs/vfs.h"
+#include "fs/vfs/mntns.h"
 #include "mm/elf.h"
 #include "mm/frame.h"
 #include "mm/mm.h"
@@ -34,7 +36,7 @@ static int kexec_may_manage(void)
     task_t *task = proc_current();
     if (!task)
         return -ESRCH;
-    if (!proc_has_cap(task, CAP_SYS_BOOT) && task->cred.euid != 0)
+    if (!proc_has_cap(task, CAP_SYS_BOOT))
         return -EPERM;
     return 0;
 }
@@ -470,9 +472,13 @@ int kexec_execute(void)
     if (rc < 0)
         goto fail;
     kinfo("[KEXEC] closing filesystems before stopping devices\n");
+    klog_disk_mark_clean();
     rc = vfs_system_shutdown();
-    if (rc < 0)
+    if (rc < 0) {
+        if (!mntns_shutdown_active())
+            klog_disk_mark_ready();
         goto fail;
+    }
     rc = driver_core_shutdown_all();
     if (rc < 0) {
         kinfo("[KEXEC] device stop failed (%d); handoff refused\n", rc);

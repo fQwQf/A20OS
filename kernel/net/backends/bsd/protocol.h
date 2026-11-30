@@ -39,8 +39,7 @@ int a20_bsd_port_socket_recv_meta(int fd, void *buffer, size_t length,
 int a20_bsd_port_socket_send_control(int fd, const void *buffer, size_t length,
                                      int flags, const void *address,
                                      size_t address_length,
-                                     uint32_t ifindex,
-                                     const uint8_t source_v4[4]);
+                                     const uint8_t source_v4[4], int tos);
 int a20_bsd_port_socket_error(int fd);
 int a20_bsd_port_socket_poll(int fd, int events);
 int a20_bsd_port_socket_getpeername(int fd, void *address, size_t *length);
@@ -79,7 +78,8 @@ typedef struct a20_bsd_nic_stats {
 } a20_bsd_nic_stats_t;
 
 void *a20_bsd_port_nic_attach(const a20_bsd_nic_config_t *config);
-void a20_bsd_port_nic_progress(void *context, unsigned budget);
+/* Nonzero when the receive budget was exhausted and more frames may be queued. */
+int a20_bsd_port_nic_progress(void *context, unsigned budget);
 void a20_bsd_port_nic_stats(void *context, a20_bsd_nic_stats_t *out);
 int a20_bsd_port_nic_set_mtu(void *context, int mtu);
 int a20_bsd_port_nic_set_hwaddr(void *context, const uint8_t mac[6]);

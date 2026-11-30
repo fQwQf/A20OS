@@ -19,7 +19,8 @@ extern int a20_lwip_transport_has_tcp(const net_socket_t *s);
 extern int a20_lwip_transport_bind_device(net_socket_t *s, const char *name);
 extern int a20_lwip_transport_bound_device(net_socket_t *s, char name[16]);
 extern int a20_lwip_transport_send_udp_control(net_socket_t *s, const void *b, size_t n, int f, const void *a, size_t an, const net_datagram_control_t *c);
-extern int a20_lwip_transport_pmtu_discover(net_socket_t *s, int mode, int set);
+extern int a20_lwip_transport_pmtu_discover(net_socket_t *s, int family,
+                                            int mode, int set);
 extern int a20_lwip_transport_send_raw_packet(net_socket_t *s, const void *b, size_t n, const void *a, size_t an, int h, int t);
 extern int a20_lwip_transport_interface_ioctl(net_socket_t *s, unsigned long request, void *a);
 extern unsigned a20_lwip_transport_flags(const net_socket_t *s);

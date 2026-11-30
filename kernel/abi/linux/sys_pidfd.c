@@ -1,8 +1,8 @@
 #include "syscall_impl.h"
 
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
-#include "ipc/envelope_acquire_race_test.h"
+#include "security/envelope_acquire_race_test.h"
 #endif
 #include "ipc/ipc.h"
 #include "fs/anonfd.h"

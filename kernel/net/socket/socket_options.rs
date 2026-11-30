@@ -19,7 +19,6 @@
 //!
 //! Two pre-existing behaviours are preserved verbatim rather than fixed, because
 //! changing them is a semantic change and not part of a migration:
-//!   * `IPV6_V6ONLY` is stored by `setsockopt` but `getsockopt` reports 0.
 //!   * the IPv6 `RECV*` flags, `IPV6_V6ONLY`, `IPV6_CHECKSUM`, `SO_PASSCRED` and
 //!     `ICMP6_FILTER` are written without the socket lock, exactly as before.
 
@@ -116,10 +115,12 @@ const IPV6_TCLASS: i32 = 67;
 const IPV6_UNICAST_IF: i32 = 76;
 
 const IP_TOS: i32 = 1;
+const IP_RECVTOS: i32 = 13;
 const IP_TTL: i32 = 2;
 const IP_PKTINFO: i32 = 8;
 const IP_RECVERR: i32 = 11;
 const IP_MTU_DISCOVER: i32 = 10;
+const IPV6_MTU_DISCOVER: i32 = 23;
 const A20_IP_MULTICAST_TTL_WIRE: i32 = 33;
 const A20_IP_MULTICAST_LOOP_WIRE: i32 = 34;
 const IP_ADD_MEMBERSHIP: i32 = 35;
@@ -213,6 +214,7 @@ pub struct NetOptionView {
     pub send_timeout_ticks: *mut u64,
     pub passcred: *mut i32,
     pub ipv4_recv_pktinfo: *mut i32,
+    pub ipv4_recv_tos: *mut i32,
     pub peer_pid: *const i32,
     pub peer_uid: *const i32,
     pub peer_gid: *const i32,
@@ -246,7 +248,7 @@ const LIVE_KEEP_INTVL: i32 = 2;
 const LIVE_KEEP_CNT: i32 = 3;
 
 unsafe extern "C" {
-    fn a20_net_option_pmtu(s: *mut c_void, mode: i32, set: i32) -> i32;
+    fn a20_net_option_pmtu(s: *mut c_void, family: i32, mode: i32, set: i32) -> i32;
     fn a20_net_option_recverr(s: *mut c_void, family: i32, value: i32, set: i32) -> i32;
     /// Socket lock primitives; this module decides *when* they are taken.
     fn a20_net_option_lock(s: *mut c_void, flags: *mut u64);
@@ -471,18 +473,26 @@ pub unsafe extern "C" fn a20_net_setsockopt_state(
         return unsafe { a20_net_option_recverr(v.s, family, read_i32(optval), 1) };
     }
 
+    if (level == IPPROTO_IP && optname == IP_MTU_DISCOVER)
+        || (level == IPPROTO_IPV6 && optname == IPV6_MTU_DISCOVER) {
+        if optval.is_null() || optlen < 4 { return -EINVAL; }
+        let family = if level == IPPROTO_IP { AF_INET } else { AF_INET6 };
+        return unsafe { a20_net_option_pmtu(v.s, family, read_i32(optval), 1) };
+    }
+
     if level == IPPROTO_IP {
-        if optname == IP_MTU_DISCOVER {
-            if optval.is_null() || optlen < 4 { return -EINVAL; }
-            return unsafe { a20_net_option_pmtu(v.s, read_i32(optval), 1) };
-        }
-        if optname == IP_PKTINFO {
-            if domain != AF_INET { return -EOPNOTSUPP; }
-            if optval.is_null() || optlen < 4 { return -EINVAL; }
+        if optname == IP_PKTINFO || optname == IP_RECVTOS {
+            if domain != AF_INET && domain != AF_INET6 { return -EOPNOTSUPP; }
+            if optval.is_null() || optlen == 0 { return -EINVAL; }
+            if optname == IP_PKTINFO && optlen < 4 { return -EINVAL; }
+            let value = unsafe {
+                if optlen >= 4 { read_i32(optval) } else { *optval as i32 }
+            };
+            let field = if optname == IP_PKTINFO { v.ipv4_recv_pktinfo } else { v.ipv4_recv_tos };
             let mut flags = 0;
             unsafe {
                 a20_net_option_lock(v.s, &mut flags);
-                *v.ipv4_recv_pktinfo = (read_i32(optval) != 0) as i32;
+                *field = (value != 0) as i32;
                 a20_net_option_unlock(v.s, flags);
             }
             return 0;
@@ -586,6 +596,9 @@ pub unsafe extern "C" fn a20_net_setsockopt_state(
         }
         if optname == IPV6_V6ONLY {
             if optval.is_null() || optlen < 4 {
+                return -EINVAL;
+            }
+            if unsafe { *v.bound != 0 || *v.connected != 0 } {
                 return -EINVAL;
             }
             let val = unsafe { read_i32(optval) };
@@ -1022,15 +1035,16 @@ pub unsafe extern "C" fn a20_net_getsockopt_state(
         return -ENOPROTOOPT;
     } else if level == IPPROTO_IP {
         if optname == IP_MTU_DISCOVER {
-            let mode = unsafe { a20_net_option_pmtu(v.s, 0, 0) };
+            let mode = unsafe { a20_net_option_pmtu(v.s, AF_INET, 0, 0) };
             return if mode < 0 { mode } else { report_int(rep, optlen, mode) };
         }
-        if optname == IP_PKTINFO {
-            if domain != AF_INET { return -EOPNOTSUPP; }
+        if optname == IP_PKTINFO || optname == IP_RECVTOS {
+            if domain != AF_INET && domain != AF_INET6 { return -EOPNOTSUPP; }
+            let field = if optname == IP_PKTINFO { v.ipv4_recv_pktinfo } else { v.ipv4_recv_tos };
             let mut flags = 0;
             let value = unsafe {
                 a20_net_option_lock(v.s, &mut flags);
-                let value = *v.ipv4_recv_pktinfo;
+                let value = *field;
                 a20_net_option_unlock(v.s, flags);
                 value
             };
@@ -1142,9 +1156,11 @@ pub unsafe extern "C" fn a20_net_getsockopt_state(
         }
     } else if domain == AF_INET6 && level == IPPROTO_IPV6 {
         match optname {
-            /* Reported as 0 even when setsockopt stored 1: the old handler did
-             * that and this migration does not change observable values. */
-            IPV6_V6ONLY => val = 0,
+            IPV6_MTU_DISCOVER => {
+                let mode = unsafe { a20_net_option_pmtu(v.s, AF_INET6, 0, 0) };
+                return if mode < 0 { mode } else { report_int(rep, optlen, mode) };
+            }
+            IPV6_V6ONLY => val = unsafe { *v.ipv6_v6only },
             IPV6_UNICAST_IF | IPV6_MULTICAST_IF | IPV6_TCLASS | IPV6_FLOWINFO => val = 0,
             IPV6_MULTICAST_HOPS | IPV6_HOPLIMIT => val = -1,
             IPV6_MULTICAST_LOOP => val = 1,

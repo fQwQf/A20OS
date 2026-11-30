@@ -60,6 +60,12 @@ int64_t sys_a20_device_map_mmio(const a20_syscall_args_t *args)
 
     task_t *cur = proc_current();
     if (!cur || !cur->mm) return -A20_ERR_BAD_HANDLE;
+    /* Mapping a physical device window is raw hardware access.  The board
+     * allow-list bounds where it may point, but it does not say who may point
+     * it: any task that reached this syscall could claim an unclaimed device
+     * before its real driver and drive the hardware. */
+    if (!proc_has_cap(cur, CAP_SYS_RAWIO))
+        return -A20_ERR_PERM;
 
     extern int udriver_mmio_user_owned(uint64_t phys);
     extern int udriver_claim_owner(uint64_t phys);
@@ -92,6 +98,8 @@ int64_t sys_a20_device_irq_listen(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
+    if (!proc_has_cap(cur, CAP_SYS_RAWIO))
+        return -A20_ERR_PERM;
 
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.queue,
@@ -157,6 +165,9 @@ int64_t sys_a20_device_vmo_phys(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
+
+    if (!proc_has_cap(cur, CAP_SYS_RAWIO))
+        return -A20_ERR_PERM;
 
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.vmo,
@@ -227,6 +238,8 @@ int64_t sys_a20_device_block_attach(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
+    if (!proc_has_cap(cur, CAP_SYS_RAWIO))
+        return -A20_ERR_PERM;
 
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.ring_vmo,
@@ -304,6 +317,8 @@ int64_t sys_a20_device_claim(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     if (!cur)
         return -A20_ERR_BAD_HANDLE;
+    if (!proc_has_cap(cur, CAP_SYS_RAWIO))
+        return -A20_ERR_PERM;
     extern int udriver_claim(uint64_t phys, int pid);
     int r = udriver_claim(phys, cur->pid);
     if (r == -2)
@@ -341,6 +356,10 @@ int64_t sys_a20_device_alloc_dma(const a20_syscall_args_t *args)
     if (size == 0 || size > 64 * PAGE_SIZE)
         return -A20_ERR_INVALID_ARGUMENT;
     task_t *cur = proc_current();
+    if (!cur)
+        return -A20_ERR_BAD_HANDLE;
+    if (!proc_has_cap(cur, CAP_SYS_RAWIO))
+        return -A20_ERR_PERM;
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht)
         return -A20_ERR_BAD_HANDLE;
@@ -350,7 +369,6 @@ int64_t sys_a20_device_alloc_dma(const a20_syscall_args_t *args)
                      : vmo_create_contiguous((size_t)size, &vmo);
     if (allocation)
         return -A20_ERR_NO_MEMORY;
-
     uint64_t iova = 0;
     int dma_map = udriver_dma_map(vmo, cur->pid, &iova);
     if (dma_map < 0) {

@@ -81,6 +81,8 @@ user_namespace_t        *userns_init_ns(void);
 user_namespace_t        *userns_task_own(struct task_t *t);
 user_namespace_t        *userns_current(void);
 user_namespace_t        *userns_task_get(struct task_t *t);
+/* Create a fresh child namespace owned by the task's namespace (creating ref). */
+user_namespace_t        *userns_create_child(struct task_t *t);
 user_namespace_t        *userns_get(user_namespace_t *ns);
 void                     userns_put(user_namespace_t *ns);
 uint64_t                 userns_task_ino(struct task_t *t);
@@ -104,6 +106,7 @@ int                      userns_from_kgid(user_namespace_t *ns, int kgid);
  * rather than the overflow id, because "no representation" and "uid 65534"
  * must not be conflated. */
 int                      userns_kuid_mapped(user_namespace_t *ns, int kuid);
+int                      userns_kgid_mapped(user_namespace_t *ns, int kgid);
 
 /* ---- Capability scoping ----
  *

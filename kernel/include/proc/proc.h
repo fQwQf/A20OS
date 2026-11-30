@@ -6,6 +6,7 @@
 #include "core/trap.h"
 #include "core/defs.h"
 #include "core/refcount.h"
+#include "proc/nsproxy.h"
 #include "core/sync.h"
 #include "proc/park.h"
 #include "proc/pidns.h"
@@ -114,12 +115,35 @@ typedef struct proc_cred {
     uint64_t cap_permitted;
     uint64_t cap_inheritable;
     uint64_t cap_bounding;
+    /* Linux ambient set: capabilities that survive a non-privileged execve()
+     * and are added to the new permitted/effective sets.  Always a subset of
+     * permitted and inheritable; PR_CAP_AMBIENT maintains that invariant. */
+    uint64_t cap_ambient;
     /* Linux securebits (SECBIT_*): per-credential policy that modifies how a
      * uid transition and execve treat the capability sets.  prctl(PR_SET_
      * SECUREBITS)/PR_SET_KEEPCAPS write it; SECBIT_KEEP_CAPS is what the
      * capability-aware tools (iputils' ping among them) rely on. */
     uint32_t securebits;
 } proc_cred_t;
+
+/*
+ * Immutable credential snapshot used by authorization decisions.
+ *
+ * `task_t::cred` remains the writable field projection (ABI output, procfs,
+ * audit), but a security check never reads it directly.  Every credential
+ * mutation publishes a fresh snapshot; readers load the current pointer
+ * atomically and never observe a half-updated uid/gid/capability tuple.
+ * Snapshots are immutable after publication and are reclaimed with the task,
+ * which keeps a lock-free reader from racing a free.  The retired chain is
+ * bounded; when it is full the task fails closed (its live snapshot is
+ * cleared) and one last snapshot is parked for teardown, so repeated
+ * credential transitions cannot grow kernel memory.
+ */
+typedef struct sec_cred {
+    refcount_t refs;
+    struct sec_cred *next;   /* task-local retired chain; owner-only */
+    proc_cred_t v;
+} sec_cred_t;
 
 /* Linux securebits (include/uapi/linux/securebits.h).  Each *_LOCKED bit sits
  * immediately above the policy bit it freezes, which is what lets callers
@@ -133,34 +157,74 @@ typedef struct proc_cred {
 #define SECBIT_NO_CAP_AMBIENT_RAISE        0x40
 #define SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED 0x80
 
+/* Linux capability numbers.  Keep this list contiguous with the kernel
+ * capability ABI: a number that is missing here cannot be named by a caller,
+ * while a number that is wrong silently grants a different privilege.  The
+ * kernel currently models the traditional 41-capability space; numbers above
+ * CAP_CHECKPOINT_RESTORE are intentionally absent rather than guessed. */
 #define CAP_CHOWN            0
 #define CAP_DAC_OVERRIDE     1
 #define CAP_DAC_READ_SEARCH  2
 #define CAP_FOWNER           3
+#define CAP_FSETID           4
 #define CAP_KILL             5
 #define CAP_SETGID           6
 #define CAP_SETUID           7
 #define CAP_SETPCAP          8
+#define CAP_LINUX_IMMUTABLE  9
+#define CAP_NET_BIND_SERVICE 10
+#define CAP_NET_BROADCAST    11
+#define CAP_NET_ADMIN        12
+#define CAP_NET_RAW          13
+#define CAP_IPC_LOCK         14
+#define CAP_IPC_OWNER        15
 #define CAP_SYS_MODULE       16
 #define CAP_SYS_RAWIO        17
 #define CAP_SYS_CHROOT       18
 #define CAP_SYS_PTRACE       19
-#define CAP_SYS_NICE         23
+#define CAP_SYS_PACCT        20
 #define CAP_SYS_ADMIN        21
-#define CAP_SYS_RESOURCE     24
-#define CAP_SYS_TTY_CONFIG   26
 #define CAP_SYS_BOOT         22
-#define CAP_NET_ADMIN        12
-#define CAP_NET_RAW          13
+#define CAP_SYS_NICE         23
+#define CAP_SYS_RESOURCE     24
+#define CAP_SYS_TIME         25
+#define CAP_SYS_TTY_CONFIG   26
+#define CAP_MKNOD            27
+#define CAP_LEASE            28
+#define CAP_AUDIT_WRITE      29
+#define CAP_AUDIT_CONTROL    30
+#define CAP_SETFCAP          31
+#define CAP_MAC_OVERRIDE     32
+#define CAP_MAC_ADMIN        33
+#define CAP_SYSLOG           34
+#define CAP_WAKE_ALARM       35
+#define CAP_BLOCK_SUSPEND    36
+#define CAP_AUDIT_READ       37
+#define CAP_PERFMON          38
+#define CAP_BPF              39
+#define CAP_CHECKPOINT_RESTORE 40
+#define CAP_LAST_CAP         CAP_CHECKPOINT_RESTORE
+/* Linux's bounding set only contains valid capability bits; the high 23 bits
+ * of a u64 are not capabilities and must never surface through CapBnd or an
+ * exec plan. */
+#define CAP_BOUNDING_VALID   ((1ULL << (CAP_LAST_CAP + 1)) - 1)
 
 typedef struct proc_limits {
     uint64_t stack;
     uint64_t nofile;
     uint64_t memlock;
-    uint64_t as;      /* RLIMIT_AS: address-space bytes, 0 = unlimited */
+    uint64_t as;      /* RLIMIT_AS: address-space bytes, UINT64_MAX = unlimited */
     uint64_t nproc;   /* RLIMIT_NPROC: processes per uid, UINT64_MAX = unlimited */
     uint64_t rtprio;  /* RLIMIT_RTPRIO: zero forbids unprivileged RT entry */
-    uint64_t rtprio_max; /* Hard ceiling; both fields guarded by park_lock. */
+    uint64_t rtprio_max; /* Hard ceilings.  A soft limit is never raised above
+                          * its hard value; raising a hard value itself needs
+                          * CAP_SYS_RESOURCE.  getrlimit() must report the two
+                          * separately, so both halves are stored. */
+    uint64_t stack_max;
+    uint64_t nofile_max;
+    uint64_t as_max;
+    uint64_t nproc_max;
+    uint64_t core_max;
 } proc_limits_t;
 
 typedef struct proc_policy {
@@ -169,6 +233,15 @@ typedef struct proc_policy {
     int no_new_privs;
     int mempolicy_mode;
     uint64_t mempolicy_nmask;
+    /* Supervisor-fixed MLS ceiling for the task.  Kept outside the Native
+     * handle table so a Linux-ABI task (which has no table) can carry the
+     * session ceiling into a later Native exec.  Packed level/categories. */
+    uint32_t mls_ceiling;
+    uint8_t  mls_ceiling_set;
+    uint8_t  _mls_pad[3];
+    /* Linux personality bits are per-task state.  A global word let one
+     * process change how every other process's exec/mmap behaved. */
+    unsigned int personality;
 } proc_policy_t;
 
 typedef struct proc_ns_context {
@@ -295,6 +368,8 @@ _Static_assert(offsetof(eevdf_node_t, min_vruntime) == 16 &&
 #else
 #error "Unsupported pointer width for the EEVDF node ABI"
 #endif
+
+#define A20_LOGINUID_UNSET 0xFFFFFFFFu
 
 typedef struct task_t {
     /*
@@ -430,9 +505,22 @@ typedef struct task_t {
 
     int       pgid;
     int       sid;
+    /* Audit login uid, inherited across fork/exec while set.  UNSET until an
+     * authenticated login (or CAP_AUDIT_CONTROL) publishes the session uid. */
+    uint32_t  loginuid;
 
     proc_limits_t limits;
     proc_cred_t   cred;
+    /* Authorization snapshot: immutable after publication, atomically
+     * replaced by every credential transition.  Readers never take the task
+     * lock, so a concurrent setuid cannot tear a capability decision. */
+    sec_cred_t   *sec_cred;
+    sec_cred_t   *sec_cred_retired;
+    uint32_t      sec_cred_retired_count;
+    /* At most one snapshot that was live when the retired chain reached its
+     * bound.  It cannot be linked, but a reader may still hold it, so it is
+     * kept until task teardown instead of being freed. */
+    sec_cred_t   *sec_cred_orphan;
     proc_policy_t policy;
     int       clone_flags;
     int       exit_signal;
@@ -518,47 +606,38 @@ typedef struct task_t {
     uint32_t       abi_mode;        /* 0 = Linux ABI, 1 = Native ABI */
     struct vmo *stack_vmo;
     struct vmo *heap_vmo;
-    /* Mount namespace membership (kernel/fs/vfs/mntns.c).  NULL means the
-     * initial namespace, which is statically pinned and needs no reference.
-     * A non-NULL pointer owns one mnt_namespace reference, taken at
-     * fork/unshare/setns and released by mntns_release_task() from the
-     * per-task teardown in fdtable_close_all(). */
-    struct mnt_namespace *mnt_ns;
-    /* User namespace membership (kernel/proc/userns.c).  Credentials in
-     * proc_cred_t are stored as GLOBAL ids and translated through this
-     * namespace's uid_map/gid_map at the syscall and procfs boundary; NULL
-     * means the initial namespace, which maps ids to themselves.  Same
-     * ownership rule as mnt_ns: one reference, released by
-     * userns_release_task() from fdtable_close_all(). */
-    struct user_namespace *user_ns;
+    /* Mount + pid-for-children + user namespace bundle
+     * (kernel/proc/nsproxy.c).  The bundle is task-private and owns one
+     * reference on each non-initial namespace.  A single nsproxy_apply()
+     * swaps all three members under nsproxy_lock, which is what makes a
+     * combined setns() atomic; individual fork/unshare paths update one
+     * member at a time. */
+    struct nsproxy *nsproxy;
+    spinlock_t       nsproxy_lock;
     struct resource_namespace *resource_ns[8];
     proc_ns_context_t ns_ctx;
 
-    /* PID namespace membership (kernel/proc/pidns.c).  pid_ns is the
-     * namespace this task is a member of -- its deepest one -- and is what
-     * its own ids are reported in; pid_ns_for_children is the namespace a
-     * fork() places the next child in.  The two differ exactly between
-     * unshare(CLONE_NEWPID) and the next fork.  Each non-NULL pointer owns
-     * one pid_namespace reference; NULL means the initial namespace, which is
-     * statically pinned. */
+    /* The task's own PID namespace membership (kernel/proc/pidns.c).  The
+     * namespace a fork() places children in lives in nsproxy, because
+     * setns(CLONE_NEWPID) changes only that half.  NULL means the initial
+     * namespace; a non-NULL pointer owns one reference. */
     struct pid_namespace *pid_ns;
-    struct pid_namespace *pid_ns_for_children;
     /* One id per namespace LEVEL the task is visible in.  Level 0 is the
      * initial namespace and is task_t::pid itself; entries 1..pid_ns_level
      * are the container-local ids. */
     int          ns_pid[PID_MAX_LEVELS];
     int          pid_ns_level;
 
-    /* Kernel keyring subsystem (kernel/ipc/keyring.c).  Owning reference to a
+    /* Kernel keyring subsystem (kernel/security/keyring.c).  Owning reference to a
      * keyring object, shared with children at fork and released at teardown. */
     void           *session_keyring;
 
-    /* Seccomp state (kernel/ipc/seccomp.c): SECCOMP_MODE_* plus a refcounted
+    /* Seccomp state (kernel/security/seccomp.c): SECCOMP_MODE_* plus a refcounted
      * newest-first classic-BPF filter chain shared with children at fork. */
     void           *seccomp_chain;
     uint32_t        seccomp_mode;
 
-    /* Landlock LSM ruleset list (kernel/ipc/landlock.c), process-local. */
+    /* Landlock LSM ruleset list (kernel/security/landlock.c), process-local. */
     void           *landlock_rulesets;
 
     /* Capability envelope (kernel/abi/linux/envelope.c): budgeted-capability
@@ -687,6 +766,11 @@ typedef struct task_t {
     uint64_t           ctty_generation;
 } task_t;
 
+static inline int proc_task_tgid(const task_t *task)
+{
+    return task ? (task->tgid > 0 ? task->tgid : task->pid) : -1;
+}
+
 _Static_assert(sizeof(proc_park_state_t) == sizeof(int32_t) &&
                sizeof(proc_wait_mode_t) == sizeof(int32_t) &&
                sizeof(proc_wake_reason_t) == sizeof(int32_t),
@@ -736,11 +820,49 @@ typedef struct proc_sched_config {
     uint32_t dl_overrun;
 } proc_sched_config_t;
 
+/* Immutable authorization snapshot accessors (kernel/security/cred.c). */
+sec_cred_t *task_cred_snapshot(const task_t *t);
+void cred_snapshot_init(task_t *t);
+void cred_snapshot_publish(task_t *t);
+void cred_snapshot_release(task_t *t);
+
+/* Does @t hold @cap with respect to @ns?
+ *
+ * This is the namespace-aware form.  Authority over a namespace belongs to
+ * tasks whose own user namespace is @ns or an ancestor of it; a process that
+ * unshared CLONE_NEWUSER has a full capability set in its new namespace but
+ * none in the namespace it came from.  See userns_capable(). */
+static inline int proc_has_cap_in_ns(const task_t *t, user_namespace_t *ns, int cap)
+{
+    if (!t) return 1;   /* kernel threads carry the initial credentials */
+    if (!ns || cap < 0 || cap >= 64) return 0;
+    return userns_capable(t, ns, cap);
+}
+
+/* Does @t hold @cap in the initial (host) user namespace?
+ *
+ * Almost every caller is guarding a host-global resource: a mount, a module,
+ * a raw socket, another process's memory.  Such a check must use the initial
+ * namespace, exactly like Linux's capable().  Reading the raw cap_effective
+ * word here would let unshare(CLONE_NEWUSER) manufacture host root, because
+ * userns_unshare() fills that word with all ones inside the new namespace.
+ * Namespace-scoped callers use proc_has_cap_in_ns() with the namespace that
+ * owns the resource instead. */
 static inline int proc_has_cap(const task_t *t, int cap)
 {
-    if (!t) return 1;
+    if (!t) return 1;   /* kernel threads carry the initial credentials */
     if (cap < 0 || cap >= 64) return 0;
-    return (t->cred.cap_effective & (1ULL << cap)) != 0;
+    /* Fast path: a task that never entered a user namespace has the initial
+     * namespace as its own, so the scoping walk is a single bit test.  This is
+     * the overwhelmingly common case and keeps the DAC hot path unchanged. */
+    user_namespace_t *own = ((task_t *)t)->nsproxy
+        ? __atomic_load_n(&((task_t *)t)->nsproxy->user_ns, __ATOMIC_ACQUIRE)
+        : NULL;
+    if (!own) {
+        sec_cred_t *sc = task_cred_snapshot(t);
+        return sc && (sc->v.cap_effective & (1ULL << cap)) != 0;
+    }
+    return userns_capable(t, userns_init_ns(), cap);
 }
 
 /* Charge the calling task for one read/write of `bytes` transferred.
@@ -866,8 +988,14 @@ void     sched_note_timer_deadline(uint64_t deadline);
 void     sched_set_posix_deadline(uint64_t deadline);
 void     proc_dump(void);
 int      proc_kill(int pid, int signum);
-int      proc_kill_pgid(int pgid, int signum, int skip_self);
 int      proc_pgid_alive(int pgid);
+/* Effective-credential DAC check used by IPC objects.  The algebra lives in
+ * kernel/security/dac.c; @bypass is the caller's CAP_IPC_OWNER/CAP_SYS_ADMIN
+ * decision. */
+int      a20_dac_may_current(uint32_t obj_uid, uint32_t obj_cuid,
+                             uint32_t obj_gid, uint32_t obj_cgid,
+                             uint32_t mode, uint32_t need, int owner_only,
+                             int bypass);
 void     proc_set_name(task_t *t, const char *name);
 void     proc_make_ready(task_t *t);
 void    *proc_scratch_buffer(size_t size);

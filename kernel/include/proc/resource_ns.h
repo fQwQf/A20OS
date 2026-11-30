@@ -9,6 +9,7 @@
 struct task_t;
 struct user_namespace;
 struct cg_node;
+struct netns_state;
 
 /* UTS, IPC, network and cgroup namespace lifetime. Resource implementations
  * use the immutable inode as a domain key; open namespace fds pin the object.
@@ -23,8 +24,9 @@ typedef struct resource_namespace {
     char hostname[65];
     char domainname[65];
     struct cg_node *cgroup_root;
-    unsigned loopback_up;
-    unsigned loopback_mtu;
+    /* Non-initial network namespaces own this interface/route instance.  The
+     * initial namespace keeps the real backend tables and leaves this NULL. */
+    struct netns_state *netns;
 } resource_namespace_t;
 
 #define RESOURCE_NS_FLAGS                                                      \

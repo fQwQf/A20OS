@@ -24,6 +24,7 @@
 #include "fs/xattr.h"
 #include "net/socket.h"
 #include "sys/usercopy.h"
+#include "security/mls.h"
 
 #include "abi/native/types.h"
 #include "abi/native/errno.h"
@@ -114,9 +115,15 @@ int64_t sys_a20_handle_transfer(const a20_syscall_args_t *args)
                                        &dst);
     if (r < 0) goto out_src;
 
-    /* Bell-LaPadula: read from src (No Read Up) + write to dst (No Write Down) */
-    uint8_t plabel = a20_ht_get_label(ht);
-    if (plabel < src.security_label || plabel > dst.security_label) {
+    /* Bell-LaPadula: read from src (No Read Up) + write to dst (No Write
+     * Down), with category sets participating in dominance. */
+    uint32_t pc = a20_ht_get_clearance(ht);
+    uint8_t plabel = mls_level(pc);
+    uint16_t pcats = mls_categories(pc);
+    if (!mls_dominates(plabel, pcats, src.security_label,
+                       src.security_categories) ||
+        !mls_dominates(dst.security_label, dst.security_categories,
+                       plabel, pcats)) {
         r = -A20_ERR_ACCESS;
         goto out_both;
     }

@@ -6,7 +6,7 @@
 #include "ipc/sysv_sem.h"
 #include "ipc/sysv_msg.h"
 #include "core/timer.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "ipc/ipc.h"
 
 struct linux_timespec64 {

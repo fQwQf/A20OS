@@ -9,7 +9,11 @@
 #include "drivers/core/driver_class.h"
 
 #include "net/interface.h"
+#include "net/netns.h"
 #include "net/stack.h"
+#include "fs/fdtable.h"
+#include "fs/procfs.h"
+#include "proc/pidns.h"
 
 #define NLMSG_DONE              3
 #define NLM_F_MULTI             0x2
@@ -202,7 +206,8 @@ int a20_net_netlink_ns_initial(void *ns)
 
 void *a20_net_netlink_current_ns(void)
 {
-    return resource_ns_task_get(NULL, PROCNS_NET);
+    /* Borrowed: callers already run in the task's context and never put it. */
+    return resource_ns_current(PROCNS_NET);
 }
 
 int a20_net_netlink_capable(void *ns)
@@ -237,24 +242,17 @@ void a20_net_netlink_class_put(void *cdev)
     class_device_put((class_device_t *)cdev);
 }
 
-/* Copy the interface list out of lwIP.  The lock contract forbids holding
- * g_lwip_lock together with a net lock, so the snapshot is taken and the lwIP
- * lock dropped before any reply is enqueued. */
+/* Copy the interface list out of the namespace's own table, or out of lwIP for
+ * the initial namespace.  The lock contract forbids holding g_lwip_lock
+ * together with a net lock, so the snapshot is taken and the lwIP lock
+ * dropped before any reply is enqueued. */
 int a20_net_netlink_snapshot(void *nsp, void *outp, int max)
 {
     resource_namespace_t *ns = (resource_namespace_t *)nsp;
-    nl_link_out_t *out = (nl_link_out_t *)outp;
     if (!resource_ns_is_initial(ns)) {
-        if (max < 1) return 0;
-        nl_link_out_t *e = &out[0];
-        memset(e, 0, sizeof(*e));
-        strcpy(e->name, "lo"); e->index = 1; e->loopback = 1;
-        e->mtu = __atomic_load_n(&ns->loopback_mtu, __ATOMIC_ACQUIRE);
-        e->flags = NLRT_IF_FLAGS_LOOPBACK;
-        if (__atomic_load_n(&ns->loopback_up, __ATOMIC_ACQUIRE))
-            e->flags |= NLRT_IF_FLAGS_UP | NLRT_IF_FLAGS_RUNNING;
-        e->has_ip = 1; e->ip[0] = 127; e->ip[3] = 1; e->mask[0] = 255;
-        return 1;
+        if (!ns || !ns->netns)
+            return 0;
+        return a20_netns_snapshot(ns->netns, (nl_link_out_t *)outp, max);
     }
     return net_stack_interface_snapshot(outp, max);
 }
@@ -272,26 +270,191 @@ uint32_t a20_net_netlink_event_index(const void *eventsp, int i)
     return events[i].index;
 }
 
+int a20_net_netlink_if_set_mtu_ns(void *nsp, uint32_t ifindex, uint16_t mtu)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!resource_ns_is_initial(ns))
+        return ns && ns->netns
+                   ? a20_netns_link_set_mtu(ns->netns, ifindex, mtu)
+                   : -ENODEV;
+    return net_stack_if_set_mtu((unsigned)ifindex, mtu);
+}
+
+int a20_net_netlink_if_set_flags_ns(void *nsp, uint32_t ifindex,
+                                    uint32_t value, uint32_t mask)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!resource_ns_is_initial(ns))
+        return ns && ns->netns
+                   ? a20_netns_link_set_flags(ns->netns, ifindex, value, mask)
+                   : -ENODEV;
+    return net_stack_if_set_flags((unsigned)ifindex, value, mask);
+}
+
+int a20_net_netlink_if_get_addr_ns(void *nsp, uint32_t ifindex, uint8_t *ip,
+                                   uint8_t *mask, uint8_t *gw)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!resource_ns_is_initial(ns))
+        return ns && ns->netns
+                   ? a20_netns_link_get_addr(ns->netns, ifindex, ip, mask, gw)
+                   : -ENODEV;
+    return net_stack_if_get_addr((unsigned)ifindex, ip, mask, gw);
+}
+
+int a20_net_netlink_if_set_addr_ns(void *nsp, uint32_t ifindex,
+                                   const uint8_t *ip, const uint8_t *mask,
+                                   const uint8_t *gw)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!resource_ns_is_initial(ns))
+        return ns && ns->netns
+                   ? a20_netns_link_set_addr(ns->netns, ifindex, ip, mask, gw)
+                   : -ENODEV;
+    return net_stack_if_set_addr((unsigned)ifindex, ip, mask, gw);
+}
+
 int a20_net_netlink_if_set_mtu(uint32_t ifindex, uint16_t mtu)
 {
-    return net_stack_if_set_mtu((unsigned)ifindex, mtu);
+    resource_namespace_t *ns = resource_ns_task_get(NULL, PROCNS_NET);
+    int rc = a20_net_netlink_if_set_mtu_ns(ns, ifindex, mtu);
+    resource_ns_put(ns);
+    return rc;
 }
 
 int a20_net_netlink_if_set_flags(uint32_t ifindex, uint32_t value, uint32_t mask)
 {
-    return net_stack_if_set_flags((unsigned)ifindex, value, mask);
+    resource_namespace_t *ns = resource_ns_task_get(NULL, PROCNS_NET);
+    int rc = a20_net_netlink_if_set_flags_ns(ns, ifindex, value, mask);
+    resource_ns_put(ns);
+    return rc;
 }
 
 int a20_net_netlink_if_get_addr(uint32_t ifindex, uint8_t *ip, uint8_t *mask,
                                 uint8_t *gw)
 {
-    return net_stack_if_get_addr((unsigned)ifindex, ip, mask, gw);
+    resource_namespace_t *ns = resource_ns_task_get(NULL, PROCNS_NET);
+    int rc = a20_net_netlink_if_get_addr_ns(ns, ifindex, ip, mask, gw);
+    resource_ns_put(ns);
+    return rc;
 }
 
 int a20_net_netlink_if_set_addr(uint32_t ifindex, const uint8_t *ip,
                                 const uint8_t *mask, const uint8_t *gw)
 {
-    return net_stack_if_set_addr((unsigned)ifindex, ip, mask, gw);
+    resource_namespace_t *ns = resource_ns_task_get(NULL, PROCNS_NET);
+    int rc = a20_net_netlink_if_set_addr_ns(ns, ifindex, ip, mask, gw);
+    resource_ns_put(ns);
+    return rc;
+}
+
+int a20_net_netlink_link_add(void *nsp, const char *name, uint32_t kind,
+                             const char *peer_name, uint32_t *index_out,
+                             uint32_t *peer_index_out)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!ns || resource_ns_is_initial(ns) || !ns->netns)
+        return -EOPNOTSUPP;
+    return a20_netns_link_add(ns->netns, name, kind, peer_name, index_out,
+                              peer_index_out);
+}
+
+int a20_net_netlink_link_del(void *nsp, uint32_t ifindex)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!ns || resource_ns_is_initial(ns) || !ns->netns)
+        return -EOPNOTSUPP;
+    return a20_netns_link_del(ns->netns, ifindex);
+}
+
+int a20_net_netlink_route_ns_update(void *nsp, const net_route_v4_t *route,
+                                    int remove, uint32_t flags)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!ns || !ns->netns)
+        return -ENODEV;
+    return a20_netns_route_update(ns->netns, route, remove, flags);
+}
+
+unsigned a20_net_netlink_route_ns_snapshot(void *nsp, net_route_v4_t *out,
+                                           unsigned capacity)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!ns || !ns->netns)
+        return 0;
+    return a20_netns_route_snapshot(ns->netns, out, capacity);
+}
+
+int a20_net_netlink_route_ns_query(void *nsp, uint32_t source,
+                                   uint32_t destination, uint32_t mark,
+                                   net_route_v4_t *out)
+{
+    resource_namespace_t *ns = (resource_namespace_t *)nsp;
+    if (!ns || !ns->netns)
+        return -ENODEV;
+    return a20_netns_route_query(ns->netns, source, destination, mark, out);
+}
+
+static resource_namespace_t *netns_from_fd(int fd)
+{
+    vfile_t *vf = fdtable_get_current_file_ref(fd);
+    if (!vf)
+        return NULL;
+    int kind = procfs_ns_file_kind(vf);
+    resource_namespace_t *ns =
+        kind == PROCNS_NET ? procfs_ns_file_resource_get(vf) : NULL;
+    vfs_put_file(vf);
+    return ns;
+}
+
+static resource_namespace_t *netns_from_pid(int pid)
+{
+    task_t *task = proc_find_get_user(pid);
+    if (!task)
+        return NULL;
+    resource_namespace_t *ns = resource_ns_task_get(task, PROCNS_NET);
+    proc_put(task);
+    return ns;
+}
+
+int a20_net_netlink_link_move(void *nsp, uint32_t ifindex, int target_fd,
+                              int target_pid, uint32_t *new_index)
+{
+    resource_namespace_t *src = (resource_namespace_t *)nsp;
+    if (!src || resource_ns_is_initial(src) || !src->netns || !new_index)
+        return -EOPNOTSUPP;
+    resource_namespace_t *dst = target_fd >= 0 ? netns_from_fd(target_fd)
+                                               : netns_from_pid(target_pid);
+    if (!dst)
+        return -EBADF;
+    int rc = -EOPNOTSUPP;
+    if (!resource_ns_is_initial(dst) && dst->netns &&
+        userns_capable(proc_current(), dst->owner, CAP_SYS_ADMIN))
+        rc = a20_netns_link_move(src->netns, ifindex, dst->netns, new_index);
+    else if (resource_ns_is_initial(dst))
+        rc = -EOPNOTSUPP; /* initial namespace has no software iface table */
+    resource_ns_put(dst);
+    return rc;
+}
+
+uint32_t a20_net_netlink_loopback_mtu(void *ns, uint32_t value, int set)
+{
+    resource_namespace_t *r = (resource_namespace_t *)ns;
+    if (!r || !r->netns)
+        return 65536;
+    if (set)
+        (void)a20_netns_loopback_set_mtu(r->netns, value);
+    return a20_netns_loopback_mtu(r->netns);
+}
+
+uint32_t a20_net_netlink_loopback_up(void *ns, uint32_t value, int set)
+{
+    resource_namespace_t *r = (resource_namespace_t *)ns;
+    if (!r || !r->netns)
+        return 0;
+    if (set)
+        (void)a20_netns_loopback_set_up(r->netns, value);
+    return a20_netns_loopback_up(r->netns);
 }
 
 int a20_net_netlink_if_set_addr6(uint32_t ifindex, const uint8_t *addr,
@@ -304,22 +467,6 @@ int a20_net_netlink_if_set_addr6(uint32_t ifindex, const uint8_t *addr,
 int a20_net_netlink_if_del_addr6(uint32_t ifindex, const uint8_t *addr)
 {
     return net_stack_if_del_addr6((unsigned)ifindex, addr);
-}
-
-uint32_t a20_net_netlink_loopback_mtu(void *ns, uint32_t value, int set)
-{
-    resource_namespace_t *r = (resource_namespace_t *)ns;
-    if (set)
-        __atomic_store_n(&r->loopback_mtu, value, __ATOMIC_RELEASE);
-    return __atomic_load_n(&r->loopback_mtu, __ATOMIC_ACQUIRE);
-}
-
-uint32_t a20_net_netlink_loopback_up(void *ns, uint32_t value, int set)
-{
-    resource_namespace_t *r = (resource_namespace_t *)ns;
-    if (set)
-        __atomic_store_n(&r->loopback_up, value, __ATOMIC_RELEASE);
-    return __atomic_load_n(&r->loopback_up, __ATOMIC_ACQUIRE);
 }
 
 void a20_net_netlink_klog_uevent(const char *action, const char *subsystem,

@@ -8,7 +8,7 @@
 //!   * the argument contract: the known-prot mask, the pointer-signature hint
 //!     bits (a hint is not an access bit, so it is dropped before the W^X
 //!     policy or the page table can read it as one), alignment and rounding;
-//!   * the range contract: full coverage, the Native capability ceiling, and
+//!   * the range contract: full coverage, the mapping's max_prot ceiling, and
 //!     the mseal refusal -- all before a single PTE or record is touched;
 //!   * the split of the address range at both edges, so exactly what the
 //!     caller named changes;
@@ -62,7 +62,7 @@ struct Rec {
     end: usize,
     vm_flags: u64,
     pte_flags: usize,
-    vmar_cap: u32,
+    max_prot: u32,
     reserved: u32,
 }
 
@@ -329,7 +329,12 @@ pub unsafe extern "C" fn a20_mprotect_locked_rust(
         if r.start >= end {
             break;
         }
-        if r.vm_flags & VM_NATIVE_CAP != 0 && (prot as u32 & !r.vmar_cap) != 0 {
+        // The ceiling is a property of the backing grant, not of the ABI that
+        // created the mapping.  A Linux shmat(SHM_RDONLY) or a MAP_SHARED
+        // mapping of an O_RDONLY file sets max_prot without VM_NATIVE_CAP;
+        // letting mprotect add VM_WRITE there would bypass the attach/open
+        // permission check entirely.
+        if (prot as u32 & !r.max_prot) != 0 {
             return EACCES;
         }
         if r.vm_flags & VM_SEALED != 0 {

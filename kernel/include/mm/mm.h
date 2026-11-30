@@ -119,6 +119,7 @@ typedef struct mm_leaf_info {
     int dirty;
 } mm_leaf_info_t;
 
+/* On a miss, base/size may describe the absent subtree; size is otherwise 0. */
 int mm_query_leaf(pt_root_t *pgdir, vaddr_t va, mm_leaf_info_t *out);
 uint64_t mm_pagemap_entry(pt_root_t *pgdir, vaddr_t va);
 int mm_query_leaf_kaddr(pt_root_t *pgdir, vaddr_t va, void **kaddr_out,

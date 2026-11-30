@@ -113,6 +113,8 @@ net_socket_t *net_socket_alloc(void) {
     net_socket_t *s = (net_socket_t *)obj_cache_alloc_zero(&g_net_socket_cache);
     if (s) {
         s->net_ns = resource_ns_task_get(proc_current(), PROCNS_NET);
+        task_t *owner = proc_current();
+        s->owner_euid = owner ? owner->cred.euid : 0;
         s->ipv6_checksum_offset = -1;
         s->reg_idx = -1;
         /* SO_SNDBUF / SO_RCVBUF defaults.  Zero has to mean "never set" for
@@ -344,10 +346,19 @@ static int net_bind_reuse_allowed(const net_find_arg_t *a,
         return 0;
     if (new_s->type == SOCK_RAW)
         return new_s->protocol == old_s->protocol;
+    /* SO_REUSEPORT lets a second socket share a listening port, so it must
+     * never be a way to take over another user's port.  Linux requires every
+     * socket in the group to have the same effective uid; REUSEADDR alone
+     * remains available for the wildcard/specific-address overlap case. */
+    if (a->want_reuseport && old_s->reuseport &&
+        new_s->owner_euid != old_s->owner_euid)
+        return 0;
     if (new_s->type == SOCK_STREAM)
         return a->want_reuseport && old_s->reuseport;
-    return (a->want_reuseaddr && old_s->reuseaddr) ||
-           (a->want_reuseport && old_s->reuseport);
+    if ((a->want_reuseaddr && old_s->reuseaddr) ||
+        (a->want_reuseport && old_s->reuseport))
+        return new_s->owner_euid == old_s->owner_euid;
+    return 0;
 }
 
 static bool net_find_conflict_slot(net_socket_t *s, int idx, void *arg)
@@ -534,14 +545,19 @@ int net_socket_create(int domain, int type, int protocol) {
             return -EPROTONOSUPPORT;
         if (base_type == SOCK_RAW) {
             task_t *cur = proc_current();
-            if (!cur || !(cur->cred.cap_effective & (1ULL << CAP_NET_RAW)))
+            if (!cur || !proc_has_cap(cur, CAP_NET_RAW))
                 return -EACCES;
         }
     }
 
-    if (domain == AF_PACKET && base_type == SOCK_RAW) {
+    /* Every AF_PACKET socket is a layer-2 capability: SOCK_DGRAM strips the
+     * Ethernet header but still receives every frame the bind filter matches
+     * and can transmit arbitrary protocol payloads, so it needs exactly the
+     * same CAP_NET_RAW as SOCK_RAW.  Checking only SOCK_RAW left an
+     * unprivileged sniffer/injector behind. */
+    if (domain == AF_PACKET) {
         task_t *cur = proc_current();
-        if (!cur || !(cur->cred.cap_effective & (1ULL << CAP_NET_RAW)))
+        if (!cur || !proc_has_cap(cur, CAP_NET_RAW))
             return -EACCES;
     }
 
@@ -620,13 +636,14 @@ int net_socketpair_create(int domain, int type, int protocol, int out_gfd[2]) {
     sa->ever_connected = 1;
     sb->connected = 1;
     sb->ever_connected = 1;
-    /* SO_PEERCRED for socketpair: both ends belong to this task. */
+    /* SO_PEERCRED for socketpair: both ends belong to this task, and the
+     * exposed ids are the effective ones (Linux cred_to_ucred()). */
     {
         task_t *cur = proc_current();
         if (cur) {
             int32_t pid = cur->tgid;
-            int32_t uid = cur->cred.uid;
-            int32_t gid = cur->cred.gid;
+            int32_t uid = cur->cred.euid;
+            int32_t gid = cur->cred.egid;
             sa->peer_pid = pid; sa->peer_uid = uid; sa->peer_gid = gid;
             sb->peer_pid = pid; sb->peer_uid = uid; sb->peer_gid = gid;
         }
@@ -684,12 +701,6 @@ int net_bind_sock(net_socket_t *s, const void *addr, size_t addrlen) {
                  ((const uint8_t *)&in->sin_addr)[0] != 127) ||
                 (resource_ns_is_initial(s->net_ns) && !net_sockaddr_in_local(in)))
                 return -EADDRNOTAVAIL;
-            if (net_sockaddr_port(bind_addr, addrlen, &port) == 0 &&
-                net_ntohs(port) < 1024 && net_ntohs(port) != 0) {
-                task_t *cur = proc_current();
-                if (cur && cur->cred.euid != 0)
-                    return -EACCES;
-            }
         }
         if (s->domain == AF_INET6 && !resource_ns_is_initial(s->net_ns)) {
             const net_sockaddr_in6_t *in = (const net_sockaddr_in6_t *)bind_addr;
@@ -698,6 +709,16 @@ int net_bind_sock(net_socket_t *s, const void *addr, size_t addrlen) {
             if (memcmp(in->sin6_addr, any, 16) &&
                 memcmp(in->sin6_addr, loopback, 16))
                 return -EADDRNOTAVAIL;
+        }
+        /* Privileged ports are a property of the port number, not of the
+         * address family.  The check used to sit inside the AF_INET branch,
+         * so binding [::]:80 or [::]:22 was unprivileged -- and with the
+         * default dual-stack wildcard that also occupied the IPv4 port. */
+        if (net_sockaddr_port(bind_addr, addrlen, &port) == 0 &&
+            net_ntohs(port) != 0 && net_ntohs(port) < 1024) {
+            task_t *cur = proc_current();
+            if (!cur || !proc_has_cap(cur, CAP_NET_BIND_SERVICE))
+                return -EACCES;
         }
         if (net_sockaddr_port(bind_addr, addrlen, &port) == 0 && port == 0)
             net_sockaddr_set_port(bind_addr, addrlen, net_alloc_ephemeral_port_locked());
@@ -936,7 +957,8 @@ int net_sendto_control(net_socket_t *s, const void *buf, size_t len, int flags,
 {
     if (!s) return -ENOTSOCK;
     if (!control) return net_sendto_sock(s, (void *)buf, len, flags, addr, addrlen);
-    if (s->domain != AF_INET || s->type != SOCK_DGRAM) return -EOPNOTSUPP;
+    if ((s->domain != AF_INET && s->domain != AF_INET6) ||
+        s->type != SOCK_DGRAM) return -EOPNOTSUPP;
     int rc = net_msg_flags_check(flags);
     if (rc) return rc;
     if (len > NET_MAX_PAYLOAD) return -EMSGSIZE;

@@ -120,7 +120,7 @@ struct a20_mmap_seg_spec {
     uintptr_t end;
     uint64_t  vm_flags;
     uintptr_t pte_flags;
-    uint32_t  vmar_cap;
+    uint32_t  max_prot;
     uint32_t  reserved;
     void     *file;
     uint64_t  backing_offset;
@@ -149,7 +149,7 @@ void a20_mmap_seg_fill(void *vma_ptr, const struct a20_mmap_seg_spec *spec,
     vma->end = spec->end;
     vma->vm_flags = spec->vm_flags;
     vma->pte_flags = spec->pte_flags;
-    vma->vmar_cap = spec->vmar_cap;
+    vma->max_prot = spec->max_prot;
     vma->file = spec->file;
     vma->backing_offset = spec->backing_offset;
     vma->file_vnode = spec->file_vnode;
@@ -224,6 +224,15 @@ void *a20_mmap_file_vnode(void *file_ptr)
 {
     struct vfile *file = file_ptr;
     return file ? file->vnode : NULL;
+}
+
+/* O_ACCMODE is 3, not a bit: O_RDONLY is 0, O_WRONLY is 1 and O_RDWR is 2.
+ * A MAP_SHARED mapping of an O_RDONLY file gets a read/execute-only max_prot
+ * so mprotect cannot turn it into a writable view behind the open check. */
+int a20_mmap_file_writable(void *file_ptr)
+{
+    struct vfile *file = file_ptr;
+    return file && (file->flags & 3) != 0;
 }
 
 uint64_t a20_mmap_vmo_size(void *vmo_ptr)
@@ -440,22 +449,17 @@ void mm_sync_shared_dirty_for_vnode(vnode_t *vn)
                 continue;
             for (uint64_t va = vma->start; va < vma->end; ) {
                 mm_leaf_info_t leaf;
-                if (!mm_query_leaf(mm->pgdir, va, &leaf)) {
-                    va += PAGE_SIZE;
-                    continue;
+                if (mm_query_leaf(mm->pgdir, va, &leaf) && leaf.dirty) {
+                    uint64_t idx = (vma->backing_offset + (va - vma->start)) / PAGE_SIZE;
+                    page_cache_page_t *pcp = page_cache_get(vn, idx, 0);
+                    if (pcp) {
+                        page_cache_mark_dirty(pcp);
+                        page_cache_put(pcp);
+                    }
                 }
-                int dirty = leaf.dirty;
-                uint64_t idx = vma->backing_offset + (va - vma->start);
-                idx /= PAGE_SIZE;
-                va = leaf.base + leaf.size;
-                if (!dirty)
-                    continue;
-
-                page_cache_page_t *pcp = page_cache_get(vn, idx, 0);
-                if (pcp) {
-                    page_cache_mark_dirty(pcp);
-                    page_cache_put(pcp);
-                }
+                /* Large shared file reservations often have only a few PTEs.
+                 * Skip absent subtrees while retaining the dirty-leaf checks. */
+                va = leaf.size ? leaf.base + leaf.size : va + PAGE_SIZE;
             }
         }
         spin_unlock(&mm->lock);

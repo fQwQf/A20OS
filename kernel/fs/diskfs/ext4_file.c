@@ -2,6 +2,7 @@
 #include "fs/ext4.h"
 #include "fs/ext4_journal.h"
 #include "fs/ext4_internal.h"
+#include "fs/ext4_journal.h"
 #include "fs/file.h"
 #include "fs/vfs.h"
 #include "fs/block_cache.h"
@@ -481,7 +482,9 @@ long ext4_flseek(vfile_t *vf, long offset, int whence) {
     long new_off;
     switch (whence) {
         case SEEK_SET: new_off = offset; break;
-        case SEEK_CUR: new_off = (long)vf->offset + offset; break;
+        case SEEK_CUR:
+            new_off = (long)(fc->is_dir ? fc->dir_off : vf->offset) + offset;
+            break;
         case SEEK_END:
             if (vf->vnode && vf->vnode->size > fc->file_size)
                 fc->file_size = vf->vnode->size;
@@ -492,6 +495,8 @@ long ext4_flseek(vfile_t *vf, long offset, int whence) {
     if (new_off < 0) return -EINVAL;
     vf->offset   = (size_t)new_off;
     fc->file_off = (size_t)new_off;
+    if (fc->is_dir)
+        fc->dir_off = (size_t)new_off;
     return new_off;
 }
 
@@ -521,7 +526,12 @@ int ext4_freaddir(vfile_t *vf, void *dirp, size_t count) {
             ext4_dir_entry_t *de = (ext4_dir_entry_t *)(blk + off);
             if (ext4_dir_entry_check(de, off, bs, NULL) < 0)
                 break;
-            if (de->inode == 0) { off += de->rec_len; continue; }
+            size_t next = (size_t)b * bs + off + de->rec_len;
+            if (de->inode == 0) {
+                off += de->rec_len;
+                fc->dir_off = next;
+                continue;
+            }
 
             char fname[256];
             size_t nl = de->name_len;
@@ -535,21 +545,23 @@ int ext4_freaddir(vfile_t *vf, void *dirp, size_t count) {
 
             vfs_dirent64_t *dent = (vfs_dirent64_t *)(out + total);
             dent->d_ino    = de->inode;
-            dent->d_off    = (int64_t)(b * bs + off);
+            dent->d_off    = (int64_t)next;
             dent->d_reclen = (uint16_t)reclen;
             dent->d_type   = (de->file_type == EXT4_FT_DIR) ? DT_DIR :
                              (de->file_type == EXT4_FT_SYMLINK) ? DT_LNK :
-                             (de->file_type == EXT4_FT_FIFO) ? DT_FIFO : DT_REG;
+                             (de->file_type == EXT4_FT_FIFO) ? DT_FIFO :
+                             (de->file_type == EXT4_FT_SOCK) ? DT_SOCK : DT_REG;
             memcpy(dent->d_name, fname, nl + 1);
             total += reclen;
 
             off += de->rec_len;
-            fc->dir_off = b * bs + off;
+            fc->dir_off = next;
         }
         kfree(blk);
     }
 
 out:
+    vf->offset = fc->dir_off;
     return (int)total;
 }
 

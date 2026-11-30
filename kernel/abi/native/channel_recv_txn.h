@@ -21,7 +21,8 @@ typedef struct a20_ch_handle_info {
     uint32_t remaining_ops;
     uint32_t temporal_flags;
     uint8_t security_label;
-    uint8_t _pad2[7];
+    uint16_t security_categories;
+    uint8_t _pad2[4];
 } a20_ch_handle_info_t;
 int64_t a20_channel_recv_begin(a20_channel_ep_t *, uint32_t, uint32_t *, uint32_t *);
 int64_t a20_channel_recv_begin_donate(a20_channel_ep_t *, uint32_t, uint32_t *, uint32_t *);

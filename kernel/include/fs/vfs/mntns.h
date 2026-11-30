@@ -66,6 +66,10 @@ uint64_t         mntns_task_ino(const struct task_t *t);
  * private one) with a reference held; mntns_put() releases it. */
 mnt_namespace_t *mntns_task_get(struct task_t *t);
 /* unshare(CLONE_NEWNS): give @t a private deep copy of its namespace. */
+/* Take a reference on @ns, or return the statically pinned initial namespace. */
+mnt_namespace_t *mntns_get(mnt_namespace_t *ns);
+/* Snapshot the task's mount table into a new namespace (creating reference). */
+mnt_namespace_t *mntns_create_copy(struct task_t *t);
 int              mntns_unshare(struct task_t *t);
 /* Clone-time inheritance: shares the parent's namespace, or deep-copies it
  * when clone_flags carries CLONE_NEWNS. */

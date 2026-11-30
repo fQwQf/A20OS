@@ -14,6 +14,7 @@
 #include "proc/debug.h"
 #include "abi/linux/ptrace_layout.h"
 #include "core/errno.h"
+#include "security/audit.h"
 
 /* ptrace request numbers (Linux ABI) */
 #define PTRACE_TRACEME      0
@@ -55,7 +56,7 @@
  * calls those hooks.  Buffer sizes use the worst-case counts so the caller
  * never needs arch branches. */
 
-int64_t sys_ptrace(int request, int pid, void *addr, void *data)
+static int64_t ptrace_impl(int request, int pid, void *addr, void *data)
 {
     switch (request) {
     case PTRACE_TRACEME:
@@ -320,4 +321,42 @@ int64_t sys_ptrace(int request, int pid, void *addr, void *data)
     default:
         return -EIO;
     }
+}
+
+/*
+ * Audit the operations that change trace state or tracee memory/registers.
+ * Read-only PEEK/GET requests are deliberately excluded: a polling debugger
+ * would otherwise evict every other security event from the bounded ring.
+ */
+static int ptrace_request_is_sensitive(int request)
+{
+    switch (request) {
+    case PTRACE_TRACEME:
+    case PTRACE_POKETEXT:
+    case PTRACE_POKEDATA:
+    case PTRACE_POKEUSER:
+    case PTRACE_ATTACH:
+    case PTRACE_SEIZE:
+    case PTRACE_INTERRUPT:
+    case PTRACE_KILL:
+    case PTRACE_DETACH:
+    case PTRACE_SETREGS:
+    case PTRACE_SETFPREGS:
+    case PTRACE_SETOPTIONS:
+    case PTRACE_SETSIGINFO:
+    case PTRACE_SETREGSET:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int64_t sys_ptrace(int request, int pid, void *addr, void *data)
+{
+    int64_t r = ptrace_impl(request, pid, addr, data);
+    if (ptrace_request_is_sensitive(request)) {
+        sec_audit_log(SEC_AUDIT_PTRACE, r < 0 ? (int32_t)r : 0,
+                      (uint64_t)(uint32_t)request, (uint64_t)(uint32_t)pid);
+    }
+    return r;
 }

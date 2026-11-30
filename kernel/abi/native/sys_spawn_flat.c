@@ -9,6 +9,8 @@
 #include "fs/flat_files.h"
 #include "proc/proc.h"
 #include "ipc/handle_table.h"
+#include "security/mls.h"
+#include "security/biba.h"
 #include "ipc/start_info.h"
 #include "abi/native/syscall_entry.h"
 #include "abi/native/errno.h"
@@ -102,6 +104,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
         return result;
     if (args.argc > FLAT_ARG_COUNT || args.envc > FLAT_ARG_COUNT)
         return -A20_ERR_INVALID_ARGUMENT;
+    if (args.credential_flags & A20_SPAWN_SET_CREDENTIALS)
+        return -A20_ERR_NOT_SUPPORTED;
     if (args.root_dir != A20_HANDLE_NULL || args.cwd_dir != A20_HANDLE_NULL ||
         args.event_queue != A20_HANDLE_NULL || args.handle_count ||
         (args.version == 2 && (args.stdin_handle != A20_HANDLE_NULL ||
@@ -111,6 +115,31 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
     struct a20_ht_internal *ht = task_get_a20_ht(proc_current());
     if (!ht)
         return -A20_ERR_BAD_HANDLE;
+    uint32_t parent_clearance = a20_ht_get_clearance(ht);
+    uint32_t parent_ceiling = a20_ht_get_ceiling(ht);
+    uint32_t parent_integrity = a20_ht_get_integrity(ht);
+    uint32_t child_integrity = parent_integrity;
+    if (args.version >= 7 &&
+        (args.integrity_flags & A20_SPAWN_SET_INTEGRITY)) {
+        if (!proc_has_cap(proc_current(), CAP_SYS_ADMIN) ||
+            args.integrity > A20_INTEGRITY_MAX)
+            return -A20_ERR_ACCESS;
+        child_integrity = args.integrity;
+    }
+    uint32_t child_ceiling = parent_ceiling;
+    if (args.version >= 5 &&
+        (args.clearance_flags & A20_SPAWN_SET_CLEARANCE_CEILING))
+        child_ceiling = args.clearance_ceiling;
+    if (!mls_dominates(mls_level(parent_ceiling),
+                       mls_categories(parent_ceiling),
+                       mls_level(child_ceiling),
+                       mls_categories(child_ceiling)))
+        return -A20_ERR_ACCESS;
+    if (!mls_dominates(mls_level(child_ceiling),
+                       mls_categories(child_ceiling),
+                       mls_level(parent_clearance),
+                       mls_categories(parent_clearance)))
+        return -A20_ERR_INVALID_ARGUMENT;
     a20_handle_entry_t image;
     int64_t status = a20_handle_lookup_ref_internal(
         ht, args.image, A20_OBJ_FILE, A20_RIGHT_READ | A20_RIGHT_EXEC, &image);
@@ -148,6 +177,23 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
         return result;
     }
     task_t *child = created.task;
+    struct a20_ht_internal *child_ht = task_get_a20_ht(child);
+    if (!child_ht) {
+        kfree(copied);
+        proc_free_pid(child->pid);
+        proc_put(child);
+        return -A20_ERR_BAD_HANDLE;
+    }
+    a20_ht_set_ceiling(child_ht, mls_level(child_ceiling),
+                       mls_categories(child_ceiling));
+    a20_ht_set_integrity(child_ht, child_integrity);
+    if (a20_ht_set_clearance(child_ht, mls_level(parent_clearance),
+                             mls_categories(parent_clearance)) < 0) {
+        kfree(copied);
+        proc_free_pid(child->pid);
+        proc_put(child);
+        return -A20_ERR_ACCESS;
+    }
     int64_t self = a20_handle_install_task(
         task_get_a20_ht(child), child, A20_OBJ_TASK,
         A20_RIGHT_WAIT | A20_RIGHT_SIGNAL | A20_RIGHT_STAT | A20_RIGHT_CONTROL);

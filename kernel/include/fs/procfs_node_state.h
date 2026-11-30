@@ -321,6 +321,8 @@ struct a20_pid_raw {
     uint64_t rss_kb;
     uint64_t vmlck_kb;
     uint64_t vmdata_kb;
+    uint32_t mls_clearance;
+    uint32_t mls_ceiling;
 };
 
 struct a20_map_ent {
@@ -438,6 +440,7 @@ struct a20_procfs_gen {
     int (*pid_str)(int pid, int which, char *out, size_t size);
     int (*pid_io)(int pid, struct a20_pid_io_raw *out);
     int (*pid_sessionid)(int pid);
+    uint32_t (*pid_loginuid)(int pid);
     uint64_t (*pid_ns_ino)(int pid, int kind);
     int (*format_helper)(int which, char *buf, size_t size);
     int (*hyp_selftest)(void);

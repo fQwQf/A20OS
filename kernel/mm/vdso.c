@@ -14,6 +14,7 @@
  * and the vDSO read the same free-running time CSR.
  */
 #include "core/arch.h"
+#include "core/mman.h"
 #include "core/types.h"
 #include "drivers/core/driver_core.h"
 #include "core/timer.h"
@@ -215,9 +216,11 @@ int vdso_map_image(pt_root_t *pgdir, mm_seg_t **list)
     code->start = A20_VDSO_VA;
     code->end = A20_VDSO_VA + (vaddr_t)g_vdso_pages * PAGE_SIZE;
     code->vm_flags = VM_READ | VM_EXEC | VM_SHARED | VM_PFNMAP | VM_DONTFORK;
+    code->max_prot = PROT_READ | PROT_EXEC;
     data->start = A20_VVAR_VA;
     data->end = A20_VVAR_VA + PAGE_SIZE;
     data->vm_flags = VM_READ | VM_SHARED | VM_PFNMAP | VM_DONTFORK;
+    data->max_prot = PROT_READ;
     vdso_append_vma(list, code);
     vdso_append_vma(list, data);
     return 0;

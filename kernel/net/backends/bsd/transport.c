@@ -41,6 +41,7 @@ typedef struct bsd_socket {
     int loopback;
     char bound_device[16];
     unsigned bound_if; /* private BSD index, owned by the executor */
+    uint8_t pmtu_mode[2]; /* Executor-owned Linux mode plus one, zero = default. */
     completion_t connect_done;
 } bsd_socket_t;
 
@@ -672,6 +673,7 @@ static int option_validate(net_socket_t *s, int level, int option,
     else if (level == IPPROTO_IPV6 &&
              (option == IPV6_MULTICAST_IF || option == IPV6_MULTICAST_HOPS ||
               option == IPV6_MULTICAST_LOOP || option == IPV6_TCLASS ||
+              option == IPV6_V6ONLY ||
               (option == IPV6_CHECKSUM && s->type == SOCK_RAW)))
         needed = sizeof(int);
     else
@@ -752,28 +754,46 @@ static uint32_t buffer_ceiling(net_socket_t *s, int is_snd)
     return 65536;
 }
 
-typedef struct pmtu_job { int fd, mode, set; int result; } pmtu_job_t;
+enum {
+    PMTUDISC_DONT = 0,
+    PMTUDISC_WANT = 1,
+    PMTUDISC_DO = 2,
+    PMTUDISC_PROBE = 3,
+};
+typedef struct pmtu_job {
+    bsd_socket_t *state;
+    int family, mode, set;
+} pmtu_job_t;
 
 static int pmtu_job_run(void *argument)
 {
     pmtu_job_t *job = argument;
-    if (!job->set) {
-        int df = 0;
-        int rc = a20_bsd_port_socket_get_int_freebsd(
-            job->fd, IPPROTO_IP, 67 /* IP_DONTFRAG */, &df);
-        if (rc < 0) return rc;
-        return df ? 2 /* IP_PMTUDISC_DO */ : 1 /* IP_PMTUDISC_DONT */;
-    }
-    int df = job->mode == 1 ? 0 : 1;
-    return a20_bsd_port_socket_set_int_freebsd(
-        job->fd, IPPROTO_IP, 67 /* IP_DONTFRAG */, df);
+    bool ipv6 = job->family == AF_INET6;
+    uint8_t *stored = &job->state->pmtu_mode[ipv6];
+    if (job->state->fd < 0) return -ENOTSOCK;
+    if (!job->set)
+        return *stored ? *stored - 1 : PMTUDISC_WANT;
+    if (job->mode < PMTUDISC_DONT || job->mode > 5)
+        return -EINVAL;
+    if (job->mode > PMTUDISC_PROBE)
+        return -EOPNOTSUPP;
+    int rc = a20_bsd_port_socket_set_int_freebsd(
+        job->state->fd, ipv6 ? IPPROTO_IPV6 : IPPROTO_IP,
+        ipv6 ? 62 /* IPV6_DONTFRAG */ : 67 /* IP_DONTFRAG */,
+        job->mode >= PMTUDISC_DO);
+    if (rc == 0)
+        *stored = (uint8_t)(job->mode + 1);
+    return rc;
 }
 
-static int pmtu_transport(net_socket_t *s, int mode, int set)
+static int pmtu_transport(net_socket_t *s, int family, int mode, int set)
 {
     bsd_socket_t *state = bsd(s);
-    if (!state || state->fd < 0 || s->domain != AF_INET) return -EOPNOTSUPP;
-    pmtu_job_t job = {state->fd, mode, set, 0};
+    if (!state || state->fd < 0 ||
+        (s->domain != family &&
+         (family != AF_INET || s->domain != AF_INET6 || s->ipv6_v6only)))
+        return -EOPNOTSUPP;
+    pmtu_job_t job = {state, family, mode, set};
     return a20_bsd_executor_call(pmtu_job_run, &job);
 }
 
@@ -1107,7 +1127,7 @@ static void receive_one(bsd_socket_t *state, uint64_t stream_ready)
                 meta.has_hoplimit = 1;
                 meta.hoplimit = pinfo.hoplimit;
             }
-            if (pinfo.tclass) {
+            if (pinfo.has_tclass) {
                 meta.has_tclass = 1;
                 meta.tclass = pinfo.tclass;
             }
@@ -1296,12 +1316,11 @@ int a20_net_option_group_membership(void *sp, const void *request, int join)
 }
 
 typedef struct control_job {
-    int fd, flags;
+    int fd, flags, tos;
     const void *buffer;
     size_t length;
     const void *address;
     size_t address_length;
-    uint32_t ifindex;
     uint8_t source_v4[4];
 } control_job_t;
 
@@ -1310,7 +1329,7 @@ static int control_job_run(void *argument)
     control_job_t *job = argument;
     return a20_bsd_port_socket_send_control(
         job->fd, job->buffer, job->length, job->flags, job->address,
-        job->address_length, job->ifindex, job->source_v4);
+        job->address_length, job->source_v4, job->tos);
 }
 
 static int send_udp_control(net_socket_t *s, const void *b, size_t n, int f,
@@ -1318,7 +1337,8 @@ static int send_udp_control(net_socket_t *s, const void *b, size_t n, int f,
                             const net_datagram_control_t *c)
 {
     bsd_socket_t *state = bsd(s);
-    if (!state || state->fd < 0 || s->domain != AF_INET ||
+    if (!state || state->fd < 0 ||
+        (s->domain != AF_INET && s->domain != AF_INET6) ||
         s->type != SOCK_DGRAM)
         return -EOPNOTSUPP;
     control_job_t job;
@@ -1329,8 +1349,8 @@ static int send_udp_control(net_socket_t *s, const void *b, size_t n, int f,
     job.length = n;
     job.address = a;
     job.address_length = an;
+    job.tos = c && c->has_tos ? c->tos : -1;
     if (c) {
-        job.ifindex = c->ifindex;
         memcpy(job.source_v4, &c->source_v4, 4);
         /* FreeBSD has no per-datagram interface selector for IPv4.  Choosing
          * the interface's source address selects the same route in practice
@@ -1516,6 +1536,18 @@ static int interface_set_arp(net_socket_t *s, void *argument)
 static int interface_ioctl(net_socket_t *s, unsigned long request, void *argument)
 {
     if (!argument) return -EFAULT;
+    /* Every S* request changes host interface state.  The BSD backend has no
+     * per-netns device set, so authority is CAP_NET_ADMIN in the initial user
+     * namespace; the G* requests remain readable to everyone. */
+    switch (request) {
+    case BSD_SIOCSIFMTU: case BSD_SIOCSIFFLAGS: case BSD_SIOCSIFADDR:
+    case BSD_SIOCSIFNETMASK: case BSD_SIOCSIFTXQLEN:
+        if (!proc_has_cap(proc_current(), CAP_NET_ADMIN))
+            return -EPERM;
+        break;
+    default:
+        break;
+    }
     if (request == BSD_SIOCGIFCONF) return ifconf_fill(argument);
     if (request == BSD_SIOCSARP) return interface_set_arp(s, argument);
     struct bsd_ifreq ifr;

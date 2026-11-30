@@ -28,6 +28,8 @@
 #include "abi/native/vmo.h"
 #include "abi/native/objects.h"
 #include "ipc/objstats.h"
+#include "security/mls.h"
+#include "security/biba.h"
 #include "proc/proc.h"
 #include "handle_table.h"
 #include "proc/signal_core.h"
@@ -60,7 +62,15 @@ struct a20_ht_internal {
     uint32_t            max_handles;
 #endif
     spinlock_t          lock;
-    uint8_t             security_label; /* Bell-LaPadula process label: 0=L, 1=M, 2=H */
+    /* Packed MLS clearance: level in bits 0..2, categories in 8..23.  One
+     * atomic word so a lookup cannot observe a level from one transition and
+     * a category set from another. */
+    uint32_t            security_clearance;
+    /* Packed ceiling fixed by the creator.  Defaults to the top of the
+     * lattice so legacy v1-v4 tasks retain their old self-raise behavior. */
+    uint32_t            security_ceiling;
+    /* Biba integrity level (0..3).  Independent of BLP clearance. */
+    uint32_t            security_integrity;
     refcount_t          refcount;       /* shared by all threads of a process */
     struct a20_ht_internal *registry_next; /* global sweeper registry */
     /* Checkpoint-based signal simulation (native ABI has no async signals).
@@ -141,15 +151,84 @@ static inline int a20_blp_write_ok(uint8_t proc_label, uint8_t obj_label)
     return proc_label <= obj_label;
 }
 
+uint32_t a20_ht_get_clearance(struct a20_ht_internal *ht)
+{
+    if (!ht)
+        return 0;
+    return __atomic_load_n(&ht->security_clearance, __ATOMIC_ACQUIRE);
+}
+
+uint32_t a20_ht_get_ceiling(struct a20_ht_internal *ht)
+{
+    if (!ht)
+        return 0;
+    return __atomic_load_n(&ht->security_ceiling, __ATOMIC_ACQUIRE);
+}
+
+uint32_t a20_ht_get_integrity(struct a20_ht_internal *ht)
+{
+    if (!ht)
+        return 0;
+    return __atomic_load_n(&ht->security_integrity, __ATOMIC_ACQUIRE);
+}
+
+void a20_ht_set_integrity(struct a20_ht_internal *ht, uint32_t integrity)
+{
+    if (!ht || integrity > A20_INTEGRITY_MAX)
+        return;
+    __atomic_store_n(&ht->security_integrity, integrity, __ATOMIC_RELEASE);
+}
+
+/* Creation-time only.  A live task never receives a new ceiling: lowering it
+ * after the task observed high-classification state would not retract that
+ * observation, and raising it would bypass the supervisor's fixed bound. */
+void a20_ht_set_ceiling(struct a20_ht_internal *ht, uint8_t level,
+                        uint16_t categories)
+{
+    if (!ht || level > MLS_LEVEL_MAX)
+        return;
+    __atomic_store_n(&ht->security_ceiling, mls_pack(level, categories),
+                     __ATOMIC_RELEASE);
+}
+
 uint8_t a20_ht_get_label(struct a20_ht_internal *ht)
 {
-    return ht ? ht->security_label : 0;
+    return mls_level(a20_ht_get_clearance(ht));
+}
+
+uint16_t a20_ht_get_categories(struct a20_ht_internal *ht)
+{
+    return mls_categories(a20_ht_get_clearance(ht));
 }
 
 void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label)
 {
-    if (ht && label <= 2)
-        ht->security_label = label;
+    if (!ht || label > MLS_LEVEL_MAX)
+        return;
+    (void)a20_ht_set_clearance(ht, label, a20_ht_get_categories(ht));
+}
+
+/* Clearance transitions are raise-only in the dominance order and may never
+ * exceed the creator-fixed ceiling: a task may add level or categories (more
+ * restricted), never remove either or cross the supervisor's bound.  The
+ * packed word is updated with a compare-exchange so a concurrent lookup sees
+ * either the old or the new clearance, never a mixture. */
+int a20_ht_set_clearance(struct a20_ht_internal *ht, uint8_t level,
+                         uint16_t categories)
+{
+    if (!ht || level > MLS_LEVEL_MAX)
+        return -A20_ERR_INVALID_ARGUMENT;
+    uint32_t ceiling = __atomic_load_n(&ht->security_ceiling, __ATOMIC_ACQUIRE);
+    uint32_t old = __atomic_load_n(&ht->security_clearance, __ATOMIC_ACQUIRE);
+    uint32_t want = mls_pack(level, categories);
+    for (;;) {
+        if (!mls_clearance_transition_ok(old, ceiling, want))
+            return -A20_ERR_ACCESS;
+        if (__atomic_compare_exchange_n(&ht->security_clearance, &old, want,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            return 0;
+    }
 }
 
 #ifndef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
@@ -295,7 +374,9 @@ struct a20_ht_internal *a20_ht_create(void)
      * state as well as slots before publishing this table. */
     memset(ht, 0, sizeof(*ht));
 
-    ht->security_label = 0; /* default: L (docs/zh/native-abi/06-security.md §5.1) */
+    ht->security_clearance = 0; /* default clearance: L, no categories */
+    ht->security_ceiling = mls_pack(MLS_LEVEL_MAX, MLS_CATEGORY_MASK);
+    ht->security_integrity = 0; /* untrusted until a supervisor raises it */
     refcount_set(&ht->refcount, 1);
     spin_init(&ht->lock);
     spin_set_debug(&ht->lock, "a20_handle_table", ht);
@@ -464,7 +545,7 @@ int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
     uint64_t flags = spin_lock_irqsave(&ht->lock);
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
     int64_t slot = a20_rust_handle_table_install(
-        ht->rust_state, object, type, rights, 0, 0, 0, 0);
+        ht->rust_state, object, type, rights, 0, 0, 0, 0, 0);
     if (slot >= 0)
         a20_objstat_add(&g_a20_objstats.handles, 1);
     spin_unlock_irqrestore(&ht->lock, flags);
@@ -488,6 +569,7 @@ int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
     ht->entries[slot].remaining_ops = 0;
     ht->entries[slot].temporal_flags = 0;
     ht->entries[slot].security_label = 0;
+    ht->entries[slot].security_categories = 0;
     ht->entries[slot].state = A20_HS_ACTIVE;
     ht->count++;
     a20_objstat_add(&g_a20_objstats.handles, 1);
@@ -501,12 +583,15 @@ int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
  * from a source handle. Enforces non-refreshability (docs/zh/native-abi/06-security.md §6.4):
  * the new handle's expiry ≤ source expiry, ops ≤ source remaining_ops.
  */
-int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
-                                     uint16_t type, a20_rights_t rights,
-                                     uint64_t expiry_tick, uint32_t remaining_ops,
-                                     uint32_t temporal_flags, uint8_t security_label)
+int64_t a20_handle_install_temporal_class(
+    struct a20_ht_internal *ht, void *object, uint16_t type,
+    a20_rights_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
+    uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories)
 {
     if (!ht || !object)
+        return -A20_ERR_INVALID_ARGUMENT;
+    if (security_label > MLS_LEVEL_MAX)
         return -A20_ERR_INVALID_ARGUMENT;
 
     a20_rights_t valid = a20_type_valid_rights(type);
@@ -517,7 +602,7 @@ int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
     int64_t slot = a20_rust_handle_table_install(
         ht->rust_state, object, type, rights, expiry_tick, remaining_ops,
-        temporal_flags, security_label);
+        temporal_flags, security_label, security_categories);
     if (slot >= 0)
         a20_objstat_add(&g_a20_objstats.handles, 1);
     spin_unlock_irqrestore(&ht->lock, flags);
@@ -541,6 +626,7 @@ int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
     ht->entries[slot].remaining_ops = remaining_ops;
     ht->entries[slot].temporal_flags = temporal_flags;
     ht->entries[slot].security_label = security_label;
+    ht->entries[slot].security_categories = security_categories;
     ht->entries[slot].state = A20_HS_ACTIVE;
     ht->count++;
     a20_objstat_add(&g_a20_objstats.handles, 1);
@@ -549,18 +635,26 @@ int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
 #endif
 }
 
+int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
+                                     uint16_t type, a20_rights_t rights,
+                                     uint64_t expiry_tick, uint32_t remaining_ops,
+                                     uint32_t temporal_flags, uint8_t security_label)
+{
+    return a20_handle_install_temporal_class(ht, object, type, rights,
+        expiry_tick, remaining_ops, temporal_flags, security_label, 0);
+}
+
 /* Install at a caller-selected slot for Native fd inheritance.  The reserved
  * range is kept separate from ordinary allocation so libc can reconstruct
  * fd-to-handle mapping from the startup count. */
-int64_t a20_handle_install_at_temporal(struct a20_ht_internal *ht,
-                                       a20_handle_t slot, void *object,
-                                       uint16_t type, a20_rights_t rights,
-                                       uint64_t expiry_tick,
-                                       uint32_t remaining_ops,
-                                       uint32_t temporal_flags,
-                                       uint8_t security_label)
+int64_t a20_handle_install_at_temporal_class(
+    struct a20_ht_internal *ht, a20_handle_t slot, void *object,
+    uint16_t type, a20_rights_t rights, uint64_t expiry_tick,
+    uint32_t remaining_ops, uint32_t temporal_flags,
+    uint8_t security_label, uint16_t security_categories)
 {
-    if (!ht || !object || slot >= A20_HT_MAX_CAP)
+    if (!ht || !object || slot >= A20_HT_MAX_CAP ||
+        security_label > MLS_LEVEL_MAX)
         return -A20_ERR_INVALID_ARGUMENT;
 
     a20_rights_t valid = a20_type_valid_rights(type);
@@ -571,7 +665,7 @@ int64_t a20_handle_install_at_temporal(struct a20_ht_internal *ht,
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
     int64_t result = a20_rust_handle_table_install_at(
         ht->rust_state, slot, object, type, rights, expiry_tick,
-        remaining_ops, temporal_flags, security_label);
+        remaining_ops, temporal_flags, security_label, security_categories);
     if (result >= 0)
         a20_objstat_add(&g_a20_objstats.handles, 1);
     spin_unlock_irqrestore(&ht->lock, flags);
@@ -605,12 +699,25 @@ int64_t a20_handle_install_at_temporal(struct a20_ht_internal *ht,
     ht->entries[slot].remaining_ops = remaining_ops;
     ht->entries[slot].temporal_flags = temporal_flags;
     ht->entries[slot].security_label = security_label;
+    ht->entries[slot].security_categories = security_categories;
     ht->entries[slot].state = A20_HS_ACTIVE;
     a20_objstat_add(&g_a20_objstats.handles, 1);
     ht->count++;
     spin_unlock_irqrestore(&ht->lock, flags);
     return (int64_t)slot;
 #endif
+}
+
+int64_t a20_handle_install_at_temporal(struct a20_ht_internal *ht,
+                                       a20_handle_t slot, void *object,
+                                       uint16_t type, a20_rights_t rights,
+                                       uint64_t expiry_tick,
+                                       uint32_t remaining_ops,
+                                       uint32_t temporal_flags,
+                                       uint8_t security_label)
+{
+    return a20_handle_install_at_temporal_class(ht, slot, object, type,
+        rights, expiry_tick, remaining_ops, temporal_flags, security_label, 0);
 }
 
 static int64_t a20_handle_lookup_ref_mode(struct a20_ht_internal *ht,
@@ -628,6 +735,14 @@ static int64_t a20_handle_lookup_ref_mode(struct a20_ht_internal *ht,
     }
     int64_t rust_result = a20_rust_handle_table_lookup(
         ht->rust_state, h, expected_type, required_rights, a20_current_tick(), out);
+    uint32_t clearance = __atomic_load_n(&ht->security_clearance,
+                                         __ATOMIC_ACQUIRE);
+    if (rust_result == A20_OK &&
+        !mls_access_ok(mls_level(clearance), mls_categories(clearance),
+                       out->security_label, out->security_categories,
+                       required_rights)) {
+        rust_result = -A20_ERR_ACCESS;
+    }
     if (rust_result == A20_OK && take_ref)
         a20_object_ref(out->object, out->type);
     spin_unlock_irqrestore(&ht->lock, flags);
@@ -656,6 +771,14 @@ static int64_t a20_handle_lookup_ref_mode(struct a20_ht_internal *ht,
     }
     a20_rights_t effective = a20_effective_rights(e);
     if ((effective & required_rights) != required_rights) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_ACCESS;
+    }
+    uint32_t clearance = __atomic_load_n(&ht->security_clearance,
+                                         __ATOMIC_ACQUIRE);
+    if (!mls_access_ok(mls_level(clearance), mls_categories(clearance),
+                       e->security_label, e->security_categories,
+                       required_rights)) {
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_ACCESS;
     }
@@ -834,9 +957,10 @@ int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
                                             uint64_t expiry_tick,
                                             uint32_t remaining_ops,
                                             uint32_t temporal_flags,
-                                            uint8_t security_label)
+                                            uint8_t security_label,
+                                            uint16_t security_categories)
 {
-    if (!ht || !object)
+    if (!ht || !object || security_label > MLS_LEVEL_MAX)
         return -A20_ERR_INVALID_ARGUMENT;
 
     a20_rights_t valid = a20_type_valid_rights(type);
@@ -847,7 +971,8 @@ int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
     if (a20_rust_handle_table_commit(ht->rust_state, h, object, type, rights,
                                      expiry_tick, remaining_ops,
-                                     temporal_flags, security_label) != 0) {
+                                     temporal_flags, security_label,
+                                     security_categories) != 0) {
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_BAD_HANDLE;
     }
@@ -865,6 +990,7 @@ int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
     e->remaining_ops = remaining_ops;
     e->temporal_flags = temporal_flags;
     e->security_label = security_label;
+    e->security_categories = security_categories;
     e->state = A20_HS_ACTIVE;
 #endif
     a20_objstat_add(&g_a20_objstats.handles, 1);
@@ -995,14 +1121,14 @@ int64_t a20_handle_get_temporal(struct a20_ht_internal *ht, a20_handle_t h,
  * writability for lower-label processes), so labels are raise-only.
  */
 int64_t a20_handle_set_label(struct a20_ht_internal *ht, a20_handle_t h,
-                             uint8_t label)
+                             uint8_t label, uint16_t categories)
 {
-    if (label > 2) return -A20_ERR_INVALID_ARGUMENT;
+    if (label > MLS_LEVEL_MAX) return -A20_ERR_INVALID_ARGUMENT;
 
     uint64_t flags = spin_lock_irqsave(&ht->lock);
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
     int64_t rust_result = a20_rust_handle_table_set_label(
-        ht->rust_state, h, label);
+        ht->rust_state, h, label, categories);
     spin_unlock_irqrestore(&ht->lock, flags);
     return rust_result;
 #else
@@ -1015,11 +1141,13 @@ int64_t a20_handle_set_label(struct a20_ht_internal *ht, a20_handle_t h,
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_BAD_HANDLE;
     }
-    if (label < e->security_label) {
+    if (!mls_dominates(label, categories, e->security_label,
+                       e->security_categories)) {
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_ACCESS;
     }
     e->security_label = label;
+    e->security_categories = categories;
     spin_unlock_irqrestore(&ht->lock, flags);
     return A20_OK;
 #endif

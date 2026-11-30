@@ -1,7 +1,8 @@
 #include "fs/io_uring.h"
 
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "core/errno.h"
+#include "core/mman.h"
 #include "core/string.h"
 #include "fs/anonfd.h"
 #include "fs/fdtable.h"
@@ -164,6 +165,8 @@ static int io_uring_map_page(mm_struct_t *mm, pfn_t pfn, uint64_t *va_out)
     vma->start = addr;
     vma->end = addr + PAGE_SIZE;
     vma->vm_flags = VM_SHARED | VM_READ | VM_WRITE;
+    /* Shared kernel ring: writable data, never executable. */
+    vma->max_prot = PROT_READ | PROT_WRITE;
     vma->pte_flags = flags;
     vma->file = NULL;
     uint64_t mm_flags = spin_lock_irqsave(&mm->lock);

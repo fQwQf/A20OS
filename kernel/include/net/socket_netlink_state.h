@@ -61,12 +61,33 @@ uint64_t a20_net_netlink_class_devt(void *cdev);
 void a20_net_netlink_class_put(void *cdev);
 int  a20_net_netlink_snapshot(void *ns, void *out, int max);
 uint32_t a20_net_netlink_event_index(const void *events, int i);
+int  a20_net_netlink_if_set_mtu_ns(void *ns, uint32_t ifindex, uint16_t mtu);
+int  a20_net_netlink_if_set_flags_ns(void *ns, uint32_t ifindex, uint32_t value,
+                                     uint32_t mask);
+int  a20_net_netlink_if_get_addr_ns(void *ns, uint32_t ifindex, uint8_t *ip,
+                                    uint8_t *mask, uint8_t *gw);
+int  a20_net_netlink_if_set_addr_ns(void *ns, uint32_t ifindex,
+                                    const uint8_t *ip, const uint8_t *mask,
+                                    const uint8_t *gw);
 int  a20_net_netlink_if_set_mtu(uint32_t ifindex, uint16_t mtu);
 int  a20_net_netlink_if_set_flags(uint32_t ifindex, uint32_t value, uint32_t mask);
 int  a20_net_netlink_if_get_addr(uint32_t ifindex, uint8_t *ip, uint8_t *mask,
                                  uint8_t *gw);
 int  a20_net_netlink_if_set_addr(uint32_t ifindex, const uint8_t *ip,
                                  const uint8_t *mask, const uint8_t *gw);
+int  a20_net_netlink_link_add(void *ns, const char *name, uint32_t kind,
+                              const char *peer_name, uint32_t *index_out,
+                              uint32_t *peer_index_out);
+int  a20_net_netlink_link_del(void *ns, uint32_t ifindex);
+int  a20_net_netlink_link_move(void *ns, uint32_t ifindex, int target_fd,
+                               int target_pid, uint32_t *new_index);
+int  a20_net_netlink_route_ns_update(void *ns, const net_route_v4_t *route,
+                                     int remove, uint32_t flags);
+unsigned a20_net_netlink_route_ns_snapshot(void *ns, net_route_v4_t *out,
+                                           unsigned capacity);
+int  a20_net_netlink_route_ns_query(void *ns, uint32_t source,
+                                    uint32_t destination, uint32_t mark,
+                                    net_route_v4_t *out);
 int  a20_net_netlink_if_set_addr6(uint32_t ifindex, const uint8_t *addr,
                                   uint8_t prefixlen, uint32_t valid, uint32_t preferred,
                                   int exclusive);

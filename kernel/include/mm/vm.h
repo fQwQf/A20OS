@@ -40,8 +40,10 @@ struct page_cache_page;
  * in the core MM mutation paths (mm_mmap_locked / mm_mprotect_locked /
  * mm_munmap_locked / mm_mremap_locked), not in the ABI layer. */
 #define VM_SEALED    (1UL << 18)
-/* Explicit mapping permission ceiling: Native handles (including PROT_NONE)
- * and borrowed CPU physical views. Independent of the caller's ABI. */
+/* The mapping was created through a Native handle/VMAR route.  The universal
+ * permission ceiling is mm_seg_t::max_prot for every mapping; this bit only
+ * records that the ceiling came from a Native rights algebra and that a zero
+ * max_prot means a real PROT_NONE grant rather than an ordinary Linux VMA. */
 #define VM_NATIVE_CAP (1UL << 19)
 /* Optional resource reference for eager CPU physical mappings. */
 #define VM_PHYSICAL_OWNER (1UL << 20)
@@ -129,14 +131,18 @@ struct mm_seg {
     pte_t            pte_flags;
     /* Policy metadata that is NOT backing-object state:
      *
-     *   vmar_cap   native VMAR's ceiling -- protect() may not grant a bit that
-     *              was available when mapped. VM_NATIVE_CAP distinguishes a zero
-     *              ceiling from an uncapped Linux mapping.
+     *   max_prot   the mapping's universal PROT_* ceiling.  mprotect/mremap
+     *              may shrink protection but never grow past the bits granted
+     *              when the backing object was mapped.  It is set for every
+     *              VMA, not only Native ones: an oracle-backed or read-only
+     *              shared mapping must not become writable through mprotect.
+     *              Native VMAR rights narrow it further, and for those mappings
+     *              VM_NATIVE_CAP also makes max_prot == 0 a real PROT_NONE cap.
      *   sysv_shmid SysV shared memory identity, so a fault can name the shmid
      *              without walking back to a mapping record.
      *
      * VM_SEALED is not here: it is a VM_* bit, so it rides in vm_flags. */
-    uint32_t         vmar_cap;
+    uint32_t         max_prot;
     struct vmar     *vmar_owner; /* referenced immutable placement boundary */
     int32_t          sysv_shmid; /* -1 = not SysV shared memory */
     /* FILE: the record owns one reference to the open file description it was

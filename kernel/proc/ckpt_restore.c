@@ -90,6 +90,9 @@ static int ckpt_load_vma(int in_fd, mm_struct_t *m, pt_root_t *pgdir,
     vma->start = (vaddr_t)v->start;
     vma->end = (vaddr_t)v->end;
     vma->vm_flags = vm;
+    /* The checkpoint records the anonymous mapping's access bits; restore
+     * those as the ceiling so a later mprotect follows the saved grant. */
+    vma->max_prot = (uint32_t)(v->vm_flags & (VM_READ | VM_WRITE | VM_EXEC));
     vma->pte_flags = pf;
     vma->file = NULL;
     uint64_t flags = spin_lock_irqsave(&m->lock);
@@ -185,8 +188,11 @@ int proc_ckpt_restore(int in_fd)
     if (rc < 0)
         return rc;
     /* Never let a checkpoint smuggle in another identity: the restored task
-     * keeps the RESTORER's credentials; the recorded uid is only a guard. */
-    if ((uint32_t)t->cred.uid != hdr.uid && t->cred.uid != 0)
+     * keeps the RESTORER's credentials; the recorded uid is only a guard.
+     * A restorer that carries a different identity needs the administrator
+     * capability, not merely a uid of 0 with the capability set empty. */
+    if ((uint32_t)t->cred.uid != hdr.uid &&
+        !proc_has_cap(t, CAP_SYS_ADMIN))
         return -EPERM;
 
     long file_size = vfs_lseek(in_fd, 0, SEEK_END);

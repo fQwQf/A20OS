@@ -1,6 +1,6 @@
 #include "syscall_impl.h"
 
-#include "ipc/keyring.h"
+#include "security/keyring.h"
 
 /*
  * Linux keyring syscalls.  This file only translates the Linux wire shapes

@@ -1,7 +1,7 @@
 #define LINUX_SYSCALL_DECLARE_PROTOTYPES
 #include "syscall_impl.h"
 #include "ipc/signalfd.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "ipc/ipc.h"
 
 int64_t sys_signalfd4(int fd, const void *mask, size_t sigsetsize, int flags) {

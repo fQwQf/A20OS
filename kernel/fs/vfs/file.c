@@ -18,6 +18,7 @@
 #include "ipc/ipc.h"
 #include "mm/vm.h"
 #include "proc/proc.h"
+#include "proc/signal.h"
 #include "core/timer.h"
 #include "core/klog.h"
 
@@ -186,13 +187,41 @@ static int vfs_read_file_gated(vfile_t *vf, char *buf, size_t count)
     return ret;
 }
 
+static uint64_t current_file_size_limit(void)
+{
+    uint64_t limits[2];
+    signal_task_get_rlim_fsize(proc_current(), limits);
+    return limits[0];
+}
+
+static int file_size_limit_exceeded(void)
+{
+    (void)signal_send_thread_task(proc_current(), SIGXFSZ);
+    return -EFBIG;
+}
+
+int vfs_check_fsize_growth(vnode_t *vn, uint64_t size)
+{
+    if ((vn->mode & S_IFMT) == S_IFREG && size > vn->size &&
+        size > current_file_size_limit())
+        return file_size_limit_exceeded();
+    return 0;
+}
+
+enum vfs_write_context {
+    VFS_WRITE_START,
+    VFS_WRITE_CONTINUE,
+    VFS_WRITE_KERNEL,
+};
+
 static void vfs_notify_write(vnode_t *vn)
 {
     inotify_vnode_event(vn, NULL, IN_MODIFY);
     a20_fs_notify(vn, A20_EVENT_FS_MODIFY, NULL, 0, 0);
 }
 
-static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
+static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
+                               enum vfs_write_context context)
 {
     if (!vf)
         return -EBADF;
@@ -246,6 +275,19 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
             vf->offset = vf->vnode->size;
         size_t write_start = vf->offset;
         size_t old_size = vf->vnode ? vf->vnode->size : 0;
+        if (context != VFS_WRITE_KERNEL && count && vf->vnode &&
+            (vf->vnode->mode & S_IFMT) == S_IFREG) {
+            uint64_t limit = current_file_size_limit();
+            if (write_start >= limit) {
+                if (write_lock)
+                    mutex_unlock(write_lock);
+                /* Linux reports a short write if this syscall already
+                 * reached the limit in an earlier internal chunk. */
+                return context == VFS_WRITE_CONTINUE ? 0 : file_size_limit_exceeded();
+            }
+            if (count > limit - write_start)
+                count = (size_t)(limit - write_start);
+        }
         if (vf->vnode && write_start + count > old_size &&
             quota_check_space(vf->vnode,
                               (uint64_t)(write_start + count) - old_size) <
@@ -284,7 +326,8 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count)
 
 static int vfs_fsync_vfile_impl(vfile_t *vf, bool data_only);
 
-static int vfs_write_file_gated(vfile_t *vf, const char *buf, size_t count)
+static int vfs_write_file_gated(vfile_t *vf, const char *buf, size_t count,
+                                enum vfs_write_context context)
 {
     bool gated = vfs_rw_needs_mount_gate(vf);
     if (gated) {
@@ -292,8 +335,9 @@ static int vfs_write_file_gated(vfile_t *vf, const char *buf, size_t count)
         if (ret < 0)
             return ret;
     }
-    int ret = vfs_write_file_impl(vf, buf, count);
-    /* Both O_SYNC and O_DSYNC require data and its allocation metadata. */
+    int ret = vfs_write_file_impl(vf, buf, count, context);
+    /* O_SYNC includes O_DSYNC. Both require the data and its allocation
+     * metadata to be durable before reporting a successful regular write. */
     if (ret > 0 && (vf->flags & O_DSYNC) && vf->vnode &&
         (vf->vnode->mode & S_IFMT) == S_IFREG) {
         int sync = vfs_fsync_vfile_impl(vf, (vf->flags & O_SYNC) != O_SYNC);
@@ -311,6 +355,7 @@ int vfs_read_file(vfile_t *vf, char *buf, size_t count) {
     a20_trace_end(span, ret);
     return ret;
 }
+
 static int vfs_read_traced(vfile_t *vf, char *buf, size_t count, bool offset_locked,
                            size_t *position, struct vfs_read_staging *staging)
 {
@@ -335,10 +380,31 @@ int vfs_read_user(vfile_t *vf, char *buf, size_t count, bool offset_locked,
         return 0;
     return vfs_read_traced(vf, buf, count, offset_locked, position, staging);
 }
-int vfs_write_file(vfile_t *vf, const char *buf, size_t count) {
+int vfs_write_file_progress(vfile_t *vf, const char *buf, size_t count,
+                            bool written)
+{
     a20_trace_token_t span = a20_trace_begin(A20_TRACE_IO, count, ((uint64_t)proc_task_pid(proc_current()) << 1) | 1);
-    int ret = vfs_write_file_gated(vf, buf, count);
+    int ret = vfs_write_file_gated(vf, buf, count,
+                                   written ? VFS_WRITE_CONTINUE : VFS_WRITE_START);
     a20_trace_end(span, ret);
+    return ret;
+}
+
+int vfs_write_file(vfile_t *vf, const char *buf, size_t count)
+{
+    return vfs_write_file_progress(vf, buf, count, false);
+}
+
+int vfs_kernel_write_file(vfile_t *vf, const char *buf, size_t count)
+{
+    return vfs_write_file_gated(vf, buf, count, VFS_WRITE_KERNEL);
+}
+
+int vfs_kernel_write(int fd, const char *buf, size_t count)
+{
+    vfile_t *vf = vfs_get_file_ref(fd);
+    int ret = vfs_kernel_write_file(vf, buf, count);
+    vfs_put_file_ref(fd, vf);
     return ret;
 }
 

@@ -3,6 +3,7 @@
 //! arrays; only the FFI shell touches shared storage, under an IRQ-safe guard.
 //! No reference into the FIB survives a transaction or backend call.
 use core::cell::UnsafeCell;
+use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -247,6 +248,29 @@ impl<A: Address> Fib<A> {
 unsafe extern "C" {
     fn a20_net_route_lock() -> u64;
     fn a20_net_route_unlock(flags: u64);
+    fn a20_net_netlink_current_ns() -> *mut c_void;
+    fn a20_net_netlink_ns_initial(ns: *mut c_void) -> i32;
+    fn a20_net_netlink_route_ns_update(
+        ns: *mut c_void, route: *const Route, remove: i32, flags: u32,
+    ) -> i32;
+    fn a20_net_netlink_route_ns_snapshot(
+        ns: *mut c_void, out: *mut Route, capacity: u32,
+    ) -> u32;
+    fn a20_net_netlink_route_ns_query(
+        ns: *mut c_void, source: u32, destination: u32, mark: u32, out: *mut Route,
+    ) -> i32;
+}
+
+/* Non-initial network namespaces have their own software FIB.  The C side
+ * owns that table; these helpers keep the exported entry points below from
+ * ever touching the initial namespace's global FIB. */
+unsafe fn per_netns_fib() -> Option<*mut c_void> {
+    let ns = unsafe { a20_net_netlink_current_ns() };
+    if ns.is_null() || unsafe { a20_net_netlink_ns_initial(ns) } != 0 {
+        None
+    } else {
+        Some(ns)
+    }
 }
 struct Guard(u64);
 impl Guard {
@@ -346,6 +370,9 @@ unsafe fn update_rule<A: Address>(
 
 #[no_mangle]
 pub unsafe extern "C" fn a20_net_route_update_v4(r: *const Route, remove: i32, flags: u32) -> i32 {
+    if let Some(ns) = unsafe { per_netns_fib() } {
+        return unsafe { a20_net_netlink_route_ns_update(ns, r, remove, flags) };
+    }
     unsafe { update_route(&FIB, r, remove, flags) }
 }
 #[no_mangle]
@@ -361,6 +388,9 @@ pub unsafe extern "C" fn a20_net_route_query_v4(
 ) -> i32 {
     if out.is_null() {
         return -EINVAL;
+    }
+    if let Some(ns) = unsafe { per_netns_fib() } {
+        return unsafe { a20_net_netlink_route_ns_query(ns, src, dst, mark, out) };
     }
     let _guard = Guard::acquire();
     match unsafe { (&*FIB.0.get()).lookup(src, dst, mark) } {
@@ -390,6 +420,9 @@ unsafe fn snapshot<A: Address, T: Copy>(
 
 #[no_mangle]
 pub unsafe extern "C" fn a20_net_route_snapshot_v4(out: *mut Route, cap: u32) -> u32 {
+    if let Some(ns) = unsafe { per_netns_fib() } {
+        return unsafe { a20_net_netlink_route_ns_snapshot(ns, out, cap) };
+    }
     unsafe { snapshot(&FIB, out, cap, |f| &f.routes, |r| r.table) }
 }
 #[no_mangle]

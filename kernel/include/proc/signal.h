@@ -69,6 +69,7 @@ typedef struct signal_state {
      * signal struct).  Inherited across fork via signal_copy(), preserved by
      * signal_exec_reset().  0 suppresses core dumps. */
     uint64_t    rlim_core;
+    uint64_t    rlim_fsize[2]; /* soft, hard; shared by the thread group */
 
 } signal_state_t;
 
@@ -106,6 +107,7 @@ int signal_exec_unshare(void *task);
 int  signal_send(int pid, int signum);
 /* Caller must hold a task reference for the duration of this call. */
 int  signal_send_task(void *task, int signum);
+int  signal_send_thread_task(void *task, int signum);
 /* Process-directed signal with siginfo to the exact referenced task; never
  * resolves a PID. Caller holds the task reference through this call. */
 int  signal_send_task_info(void *task, int signum, const void *info,
@@ -157,6 +159,8 @@ uint64_t signal_task_pending_blocked(void *task);
  * lock).  Used by the rlimit syscalls and the fatal-signal coredump hook. */
 uint64_t signal_task_rlim_core(void *task);
 void     signal_task_set_rlim_core(void *task, uint64_t soft);
+void     signal_task_get_rlim_fsize(void *task, uint64_t pair[2]);
+int      signal_task_set_rlim_fsize(void *task, uint64_t soft, uint64_t hard);
 
 /* Fatal-signal classification helpers shared with the trap.c unhandled-fault
  * fast path: whether the default action dumps core, and the wait-status

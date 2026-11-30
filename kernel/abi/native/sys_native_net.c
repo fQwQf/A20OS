@@ -25,6 +25,8 @@
 #include "net/socket/socket_internal.h"
 #include "fs/fdtable.h"
 #include "sys/usercopy.h"
+#include "security/mls.h"
+#include "security/envelope.h"
 
 #include "abi/native/types.h"
 #include "abi/native/errno.h"
@@ -432,8 +434,9 @@ static int64_t native_net_message(const a20_syscall_args_t *args, int receiving)
     char *buffer = NULL;
     net_recv_meta_t meta;
     memset(&meta, 0, sizeof(meta));
-    if (receiving ? a20_ht_get_label(ht) < entry.security_label :
-                    a20_ht_get_label(ht) > entry.security_label) {
+    if (!mls_clearance_access_ok(a20_ht_get_clearance(ht),
+                       entry.security_label, entry.security_categories,
+                       receiving ? A20_RIGHT_READ : A20_RIGHT_WRITE)) {
         result = -A20_ERR_ACCESS; goto out;
     }
     if (count > 8) {
@@ -532,6 +535,61 @@ static int64_t native_net_message(const a20_syscall_args_t *args, int receiving)
                 if (result < 0) goto out;
                 if (copy_to_user((void *)(uintptr_t)address, &native, sizeof(native)) < 0) { result = -A20_ERR_FAULT; goto out; }
                 recv.out_addr_len = sizeof(native);
+            }
+        }
+        /*
+         * Native receive-side SCM_RIGHTS: turn each received vfile into a
+         * handle instead of dropping it.  This is what lets a Native session
+         * broker receive a caller's stdio and hand the same open files to the
+         * spawned session.  Envelope-governed tasks keep the old drop
+         * behavior unless the object class is mediated; dropping is fail
+         * closed and reported as truncated metadata.
+         */
+        if (header[1] == 2 && control_length && meta.scm_nfiles > 0) {
+            a20_net_scm_rights_t ctl;
+            memset(&ctl, 0, sizeof(ctl));
+            if (control_length < sizeof(ctl) || env_active(proc_current())) {
+                recv.out_flags |= A20_NET_METADATA_TRUNCATED;
+            } else {
+                int delivered = 0;
+                int dropped = 0;
+                for (int i = 0; i < meta.scm_nfiles; i++) {
+                    vfile_t *vf = meta.scm_files[i];
+                    if (!vf)
+                        continue;
+                    if (delivered >= A20_NET_SCM_MAX_FDS) {
+                        dropped = 1;
+                        continue;
+                    }
+                    meta.scm_files[i] = NULL;
+                    uint16_t type = net_socket_from_vfile(vf)
+                                        ? A20_OBJ_SOCKET : A20_OBJ_FILE;
+                    int64_t nh = a20_handle_install(
+                        ht, vf, type,
+                        A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
+                        A20_RIGHT_SEEK | A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
+                    if (nh < 0) {
+                        vfs_put_file(vf);
+                        dropped = 1;
+                        continue;
+                    }
+                    ctl.handles[delivered++] = (int32_t)nh;
+                }
+                if (dropped || delivered < meta.scm_nfiles)
+                    recv.out_flags |= A20_NET_METADATA_TRUNCATED;
+                ctl.magic = A20_NET_SCM_RIGHTS_MAGIC;
+                ctl.count = (uint32_t)delivered;
+                if (delivered > 0) {
+                    if (copy_to_user((void *)(uintptr_t)recv.control, &ctl,
+                                     sizeof(ctl)) < 0) {
+                        for (int i = 0; i < delivered; i++)
+                            a20_handle_remove(ht,
+                                              (a20_handle_t)ctl.handles[i]);
+                        recv.out_flags |= A20_NET_METADATA_TRUNCATED;
+                    } else {
+                        recv.control_len = sizeof(ctl);
+                    }
+                }
             }
         }
         result = recv.out_received;
@@ -647,6 +705,51 @@ int64_t sys_a20_net_getname(const a20_syscall_args_t *args)
     }
     return a20_native_net_result(r);
 
+}
+
+int64_t sys_a20_net_peer_creds(const a20_syscall_args_t *args)
+{
+    a20_handle_t h = (a20_handle_t)A20_ARG(0);
+    a20_net_peer_creds_args_t *out =
+        (a20_net_peer_creds_args_t *)(uintptr_t)A20_ARG(1);
+    if (!out)
+        return -A20_ERR_FAULT;
+
+    a20_net_peer_creds_args_t kargs;
+    if (copy_from_user(&kargs, out, sizeof(kargs)) < 0)
+        return -A20_ERR_FAULT;
+    if (kargs.size < sizeof(kargs) || kargs.version != 1 ||
+        kargs.reserved != 0)
+        return -A20_ERR_INVALID_ARGUMENT;
+
+    task_t *cur = proc_current();
+    struct a20_ht_internal *ht = task_get_a20_ht(cur);
+    if (!ht)
+        return -A20_ERR_BAD_HANDLE;
+
+    a20_handle_entry_t entry;
+    int64_t r = native_socket_lookup(ht, h, A20_RIGHT_STAT, &entry);
+    if (r < 0)
+        return r;
+
+    net_socket_t *socket = native_sock_of(&entry);
+    uint64_t flags = net_sock_lock(socket);
+    int32_t pid = socket->peer_pid;
+    int32_t uid = socket->peer_uid;
+    int32_t gid = socket->peer_gid;
+    net_sock_unlock(socket, flags);
+    a20_object_release(entry.object, entry.type);
+
+    if (pid <= 0)
+        return -A20_ERR_NOT_SUPPORTED;
+
+    kargs.pid = pid;
+    kargs.uid = uid;
+    kargs.gid = gid;
+    kargs.valid = 1;
+    kargs.reserved = 0;
+    return copy_to_user(out, &kargs, sizeof(kargs)) < 0
+               ? -A20_ERR_FAULT : A20_OK;
 }
 
 int64_t sys_a20_net_shutdown(const a20_syscall_args_t *args)

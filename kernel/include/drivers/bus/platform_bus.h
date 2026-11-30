@@ -2,6 +2,7 @@
 #define _DRIVERS_BUS_PLATFORM_BUS_H
 
 #include "drivers/core/driver_core.h"
+#include "drivers/core/irq_limits.h"
 
 extern bus_type_t platform_bus;
 
@@ -24,7 +25,7 @@ int platform_device_unregister(platform_device_t *pdev);
  *   -EINVAL         not a platform device, or a RES_IRQ whose end != start --
  *                   a range is not a line, and request_irq() would interpret
  *                   the whole range as one number;
- *   -ERANGE         a line outside the platform IRQ registry, which
+ *   -ERANGE         a line outside the platform's IRQ registry, which
  *                   request_irq() would also reject.  Reported here so the
  *                   fallback decision is made once, in the driver, instead of
  *                   after a register call whose only signal is -EINVAL.

@@ -46,8 +46,11 @@ _Static_assert(__builtin_offsetof(a20_ch_handle_info_t, temporal_flags) ==
 _Static_assert(__builtin_offsetof(a20_ch_handle_info_t, security_label) ==
                (sizeof(void *) == 8 ? 40 : 32),
                "C/Rust handle-info label offset mismatch");
+_Static_assert(__builtin_offsetof(a20_ch_handle_info_t, security_categories) ==
+               (sizeof(void *) == 8 ? 42 : 34),
+               "C/Rust handle-info categories offset mismatch");
 _Static_assert(__builtin_offsetof(a20_ch_handle_info_t, _pad2) ==
-               (sizeof(void *) == 8 ? 41 : 33),
+               (sizeof(void *) == 8 ? 44 : 36),
                "C/Rust handle-info tail-pad offset mismatch");
 
 extern int64_t a20_handle_reserve_many(struct a20_ht_internal *ht,
@@ -57,7 +60,8 @@ extern void a20_handle_abort_reserved(struct a20_ht_internal *ht,
 extern int64_t a20_handle_commit_reserved_temporal(
     struct a20_ht_internal *ht, a20_handle_t h, void *object, uint16_t type,
     a20_rights_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
-    uint32_t temporal_flags, uint8_t security_label);
+    uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
 extern int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
 
 #ifdef A20_CHANNEL_RECV_TXN_HOST_TEST
@@ -141,7 +145,7 @@ int64_t a20_channel_recv_txn_c(a20_channel_ep_t *ep,
             ht, reserved[i], infos[i].object, infos[i].type,
             infos[i].transfer_rights, infos[i].expiry_tick,
             infos[i].remaining_ops, infos[i].temporal_flags,
-            infos[i].security_label);
+            infos[i].security_label, infos[i].security_categories);
         if (r < 0) {
             a20_object_release(infos[i].object, infos[i].type);
             for (uint32_t j = i + 1; j < out_count; j++)

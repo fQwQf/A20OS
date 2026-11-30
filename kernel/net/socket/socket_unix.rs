@@ -124,15 +124,17 @@ unsafe extern "C" {
     fn a20_net_unix_find_bound(ns: *mut c_void, domain: i32, sock_type: i32,
                                addr: *const u8, addrlen: usize) -> *mut c_void;
     fn a20_net_unix_creds(pid: *mut i32, uid: *mut i32, gid: *mut i32) -> i32;
+    fn a20_net_unix_peer_creds(pid: *mut i32, uid: *mut i32, gid: *mut i32) -> i32;
     fn a20_net_unix_cwd(out: *mut u8, outsz: usize);
     fn a20_net_unix_path_is_dir(path: *const i8) -> i32;
     fn a20_net_unix_path_stat(path: *const i8) -> i32;
     fn a20_net_unix_path_create(path: *const i8) -> i32;
-    fn a20_net_unix_path_close(fd: i32);
+    fn a20_net_unix_sockaddr_access(addr: *const c_void, addrlen: usize) -> i32;
     fn a20_net_unix_accept_push(listener: *mut c_void, child: *mut c_void) -> i32;
     fn a20_net_unix_accept_collect(listener: *mut c_void, wake_q: *mut c_void) -> i32;
     fn a20_net_unix_read_collect(s: *mut c_void, wake_q: *mut c_void) -> i32;
     fn a20_net_unix_read_wake_all(s: *mut c_void);
+    fn a20_net_unix_notify_async(s: *mut c_void);
     fn a20_net_unix_channel_release(v: *const UnixView);
     fn a20_net_unix_channel_send(ep: *mut c_void, buf: *const u8, len: u32,
                                  flags: u32) -> i64;
@@ -384,7 +386,7 @@ pub unsafe extern "C" fn a20_net_unix_socket_bind(s: *mut c_void, addr: *const c
     let mut pid = 0i32;
     let mut uid = 0i32;
     let mut gid = 0i32;
-    let have_creds = a20_net_unix_creds(&mut pid, &mut uid, &mut gid) == 0;
+    let have_creds = a20_net_unix_peer_creds(&mut pid, &mut uid, &mut gid) == 0;
     let sock_type = *v.sock_type;
     /* Whole-table scan: it takes one bucket at a time and comes back with a
      * reference, and it never mutates, so publishing the address afterwards
@@ -412,8 +414,8 @@ pub unsafe extern "C" fn a20_net_unix_socket_bind(s: *mut c_void, addr: *const c
     a20_net_unix_unlock(s, flags);
 
     if pathname {
-        let fd = a20_net_unix_path_create(unix_path.as_ptr() as *const i8);
-        if fd < 0 {
+        let result = a20_net_unix_path_create(unix_path.as_ptr() as *const i8);
+        if result < 0 {
             /* The address was published first, so a failed node creation has to
              * take it back out of the table before returning. */
             let mut undo = 0u64;
@@ -421,9 +423,8 @@ pub unsafe extern "C" fn a20_net_unix_socket_bind(s: *mut c_void, addr: *const c
             *v.bound = 0;
             *v.local_len = 0;
             a20_net_unix_unlock(s, undo);
-            return if fd == -EEXIST { -EADDRINUSE } else { fd };
+            return if result == -EEXIST { -EADDRINUSE } else { result };
         }
-        a20_net_unix_path_close(fd);
     }
     0
 }
@@ -446,6 +447,13 @@ pub unsafe extern "C" fn a20_net_unix_socket_connect(s: *mut c_void,
                                            &mut peer_len, ptr::null_mut(), 0, max_path);
     if ur < 0 {
         return ur;
+    }
+    /* A pathname socket is a filesystem object: connecting to it requires
+     * write permission on the node and search permission on its directories,
+     * even though the bound-socket table is what actually finds the peer. */
+    let ar = a20_net_unix_sockaddr_access(addr, addrlen);
+    if ar < 0 {
+        return ar;
     }
 
     let mut wake_q = WakeQ::new();
@@ -544,7 +552,7 @@ pub unsafe extern "C" fn a20_net_unix_socket_connect(s: *mut c_void,
             let mut pid = 0i32;
             let mut uid = 0i32;
             let mut gid = 0i32;
-            if a20_net_unix_creds(&mut pid, &mut uid, &mut gid) == 0 {
+            if a20_net_unix_peer_creds(&mut pid, &mut uid, &mut gid) == 0 {
                 let p = *v.peer;
                 if !p.is_null() {
                     let pv = view_of(p);
@@ -561,6 +569,9 @@ pub unsafe extern "C" fn a20_net_unix_socket_connect(s: *mut c_void,
         }
     }
     a20_net_unix_unlock2(&mut pair);
+    if rc == 0 && !child.is_null() {
+        a20_net_unix_notify_async(listener);
+    }
     /* Only the reference this function took.  s->peer and child->peer are plain
      * back-pointers with no reference of their own. */
     a20_net_unix_free(listener);
@@ -643,6 +654,10 @@ pub unsafe extern "C" fn a20_net_unix_socket_sendto(s: *mut c_void, buf: *const 
         a20_net_unix_unlock(s, sf);
     }
     if dst.is_null() && !dst_addr.is_null() {
+        let ar = a20_net_unix_sockaddr_access(dst_addr as *const c_void, dst_len);
+        if ar < 0 {
+            return ar;
+        }
         dst = a20_net_unix_find_bound(v.net_ns, AF_UNIX, sock_type, dst_addr, dst_len);
     }
     if dst.is_null() {
@@ -712,6 +727,9 @@ pub unsafe extern "C" fn a20_net_unix_socket_sendto(s: *mut c_void, buf: *const 
     }
     a20_net_unix_unlock2(&mut pair);
     a20_net_unix_wakeq_flush(wake_q.as_mut_ptr());
+    if r >= 0 {
+        a20_net_unix_notify_async(dst);
+    }
     a20_net_unix_free(dst);
     r
 }
@@ -995,7 +1013,6 @@ mod tests {
     static mut T_READ_COLLECT: i32 = 0;
     static mut T_ACCEPT_COLLECT: i32 = 0;
     static mut T_WAKEQ_FLUSH: i32 = 0;
-    static mut T_CLOSE_FD: i32 = -99;
     static mut T_LAST_PATH: [u8; 128] = [0; 128];
     static mut T_ENQ_RC: i32 = 0;
     static mut T_ENQ_CALLS: i32 = 0;
@@ -1053,7 +1070,6 @@ mod tests {
         T_READ_COLLECT = 0;
         T_ACCEPT_COLLECT = 0;
         T_WAKEQ_FLUSH = 0;
-        T_CLOSE_FD = -99;
         T_LAST_PATH = [0; 128];
         T_ENQ_RC = 0;
         T_ENQ_CALLS = 0;
@@ -1190,6 +1206,18 @@ mod tests {
     }
 
     #[no_mangle]
+    unsafe extern "C" fn a20_net_unix_peer_creds(pid: *mut i32, uid: *mut i32,
+                                                 gid: *mut i32) -> i32 {
+        if T_CREDS != 0 {
+            return -1;
+        }
+        *pid = 1000;
+        *uid = 1001;
+        *gid = 1002;
+        0
+    }
+
+    #[no_mangle]
     unsafe extern "C" fn a20_net_unix_cwd(out: *mut u8, outsz: usize) {
         let n = slen(T_CWD.as_ptr() as *const i8, 63);
         copy_cstr(out, outsz, &T_CWD[..n]);
@@ -1214,9 +1242,8 @@ mod tests {
     }
 
     #[no_mangle]
-    unsafe extern "C" fn a20_net_unix_path_close(fd: i32) {
-        T_CLOSE_FD = fd;
-    }
+    unsafe extern "C" fn a20_net_unix_sockaddr_access(_a: *const c_void,
+                                                      _l: usize) -> i32 { 0 }
 
     #[no_mangle]
     unsafe extern "C" fn a20_net_unix_accept_push(_l: *mut c_void,
@@ -1243,6 +1270,9 @@ mod tests {
     unsafe extern "C" fn a20_net_unix_read_wake_all(_s: *mut c_void) {
         T_WAKE_ALL += 1;
     }
+
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_unix_notify_async(_s: *mut c_void) {}
 
     #[no_mangle]
     unsafe extern "C" fn a20_net_unix_channel_release(v: *const UnixView) {
@@ -1455,7 +1485,6 @@ mod tests {
             assert_eq!(&s.local[2..s.local_len], cstr("/tmp/sock\0"));
             assert_eq!(s.owner_pid, 1000);
             assert_eq!((s.owner_uid, s.owner_gid), (1001, 1002));
-            assert_eq!(T_CLOSE_FD, 5);
             assert_eq!(T_FIND_CALLS, 1);
             /* The parent directory was checked and the node path stat'd first. */
             assert_eq!(&T_LAST_PATH[..9], cstr("/tmp/sock"));
@@ -1473,7 +1502,6 @@ mod tests {
             assert_eq!(a20_net_unix_socket_bind(s.p(), a.as_ptr() as *const c_void, alen,
                                                512), -EADDRINUSE);
             assert_eq!((s.bound, s.local_len), (0, 0));
-            assert_eq!(T_CLOSE_FD, -99);
 
             /* A non-EEXIST failure is passed through and still rolled back. */
             reset();

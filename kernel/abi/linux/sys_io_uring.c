@@ -2,7 +2,7 @@
 #include "syscall_impl.h"
 
 #include "fs/io_uring.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "ipc/ipc.h"
 #include "proc/proc.h"
 

@@ -71,6 +71,11 @@ int64_t sys_a20_registry_claim(const a20_syscall_args_t *args)
         return -A20_ERR_NOT_SUPPORTED;
 
     task_t *cur = proc_current();
+    /* Taking the service registry means becoming the peer every Native
+     * service connects to.  A successor must be an administrator, not simply
+     * the next process to call claim() after the old owner exits. */
+    if (!cur || !proc_has_cap(cur, CAP_SYS_ADMIN))
+        return -A20_ERR_PERM;
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
 

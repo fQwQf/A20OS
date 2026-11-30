@@ -27,7 +27,7 @@
 #include "fs/locks.h"
 #include "fs/page_cache.h"
 #include "fs/inotify.h"
-#include "ipc/landlock.h"
+#include "security/landlock.h"
 #include "ipc/ipc.h"
 #include "fs/pipe.h"
 #include "fs/ramfs.h"
@@ -36,6 +36,8 @@
 #include "fs/ext4.h"
 #include "mm/mm.h"
 #include "proc/proc.h"
+#include "proc/signal.h"
+#include <limits.h>
 #include "core/string.h"
 #include "core/stdio.h"
 #include "core/panic.h"
@@ -167,7 +169,7 @@ invalid:
 
 /* Called on the canonical path of the same pinned vnode that open will
  * use, before create/truncate/backend open can have any side effects. */
-static int vfs_landlock_open(const char *path, int flags, int type)
+static uint64_t vfs_landlock_need(int flags, int type)
 {
     uint64_t need = 0;
     if (type == VFS_FT_DIR)
@@ -177,7 +179,21 @@ static int vfs_landlock_open(const char *path, int flags, int type)
         if (vfs_should_write(flags) || (flags & O_TRUNC))
             need |= LANDLOCK_ACCESS_FS_WRITE_FILE;
     }
-    return landlock_check_path(path, need);
+    return need;
+}
+
+static int vfs_landlock_open(const char *path, const vnode_t *vn, int flags,
+                             int type)
+{
+    return landlock_check_object(path, vn, vfs_landlock_need(flags, type));
+}
+
+/* A missing final component is checked against the pinned parent directory;
+ * the anchor hierarchy is the same one the eventual child would occupy. */
+static int vfs_landlock_create(const char *path, const vnode_t *parent,
+                               int flags, int type)
+{
+    return landlock_check_parent(path, parent, vfs_landlock_need(flags, type));
 }
 
 static int vfs_install_open_fd(vfile_t *vf, int fd_flags, bool *finish_fifo)
@@ -224,7 +240,7 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
     proc_put(task);
     if (!vn)
         return -ENXIO;
-    int lr = vfs_landlock_open(target_path, flags, vn->type);
+    int lr = vfs_landlock_open(target_path, vn, flags, vn->type);
     if (lr < 0) { vnode_put(vn); return lr; }
 
     if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR) {
@@ -286,11 +302,41 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
     return opened_fd;
 }
 
+/* Mount-level device policy, checked before a vnode's own mode.
+ *
+ * MS_NODEV is a property of the mount, not of the inode: opening a device
+ * node through a filesystem mounted with it must fail even when the node's
+ * mode allows the caller.  Without this check a user could mount a filesystem
+ * image (or reach an attached one) and open nodes by inode number that the
+ * mount explicitly marked unusable. */
+static int vfs_open_mount_policy(vnode_t *vn)
+{
+    if (!vn || !vn->mnt)
+        return 0;
+    if (!(vn->mnt->flags & VFS_MOUNT_NODEV))
+        return 0;
+    uint32_t mode = vn->mode;
+    if (!mode) {
+        kstat_t st;
+        if (vfs_vnode_stat(vn, &st) == 0)
+            mode = st.st_mode;
+    }
+    uint32_t fmt = mode & S_IFMT;
+    if (fmt == S_IFCHR || fmt == S_IFBLK)
+        return -EACCES;
+    return 0;
+}
+
 static int vfs_open_vnode_impl(struct vnode *vn, int flags, bool *finish_fifo)
 {
     if (!vn || !vn->ops || !vn->ops->open) {
         if (vn) vnode_put(vn);
         return -ENXIO;
+    }
+    int policy = vfs_open_mount_policy(vn);
+    if (policy < 0) {
+        vnode_put(vn);
+        return policy;
     }
     vfile_t *opened = vn->ops->open(vn, flags);
     if (!opened) {
@@ -344,6 +390,19 @@ int vfs_open_vnode(struct vnode *vn, int flags)
     return vfs_finish_open(ret, finish_fifo);
 }
 
+static int vfs_root_absolute_path(char path[MAX_PATH_LEN], const char *root)
+{
+    if (strcmp(root, "/") != 0 && !path_is_beneath(root, path)) {
+        char rooted[MAX_PATH_LEN];
+        int len = snprintf(rooted, sizeof(rooted), "%s%s", root,
+                           strcmp(path, "/") == 0 ? "" : path);
+        if (len < 0 || len >= (int)sizeof(rooted))
+            return -ENAMETOOLONG;
+        memcpy(path, rooted, (size_t)len + 1);
+    }
+    return vfs_path_normalize_absolute_with_root(path, root);
+}
+
 static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fifo) {
     task_t *cur = proc_current();
     if (cur)
@@ -357,17 +416,9 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
         return pr;
 
     const char *root = cur && cur->fs.root_path[0] ? cur->fs.root_path : "/";
-    if (strcmp(root, "/") != 0 && !path_is_beneath(root, requested)) {
-        char rooted[MAX_PATH_LEN];
-        if (strcmp(requested, "/") == 0)
-            snprintf(rooted, sizeof(rooted), "%s", root);
-        else
-            snprintf(rooted, sizeof(rooted), "%s%s", root, requested);
-        strncpy(requested, rooted, sizeof(requested) - 1);
-        requested[sizeof(requested) - 1] = '\0';
-    }
-    if (vfs_path_normalize_absolute_with_root(requested, root) < 0)
-        return -ENAMETOOLONG;
+    pr = vfs_root_absolute_path(requested, root);
+    if (pr < 0)
+        return pr;
 
     if (strcmp(requested, "/proc/self/exe") == 0) {
         task_t *cur = proc_current();
@@ -394,7 +445,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
         return -ENOENT;
     int type = vn ? vn->type :
         ((mode & S_IFMT) == S_IFDIR ? VFS_FT_DIR : VFS_FT_REGULAR);
-    int lr = vfs_landlock_open(resolved, flags, type);
+    int lr = vn ? vfs_landlock_open(resolved, vn, flags, type) : 0;
     if (lr < 0) { vnode_put(vn); return lr; }
     if (vn && exclusive) { vnode_put(vn); return -EEXIST; }
     if (!vn) {
@@ -423,7 +474,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
         /* A missing target needs a second walk for its parent. Bind this
          * check to that pinned parent, even if an alias changed meanwhile. */
         sr = vfs_path_join(requested, fname, resolved, sizeof(resolved));
-        if (!sr) sr = vfs_landlock_open(resolved, flags, type);
+        if (!sr) sr = vfs_landlock_create(resolved, parent, flags, type);
         if (sr < 0) { vnode_put(parent); return sr; }
         mnt = vfs_find_mount(resolved);
         if (!mnt || (mnt->flags & 1)) {
@@ -462,6 +513,11 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
         if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR) {
             vnode_put(vn);
             return -ENOTDIR;
+        }
+        int policy = vfs_open_mount_policy(vn);
+        if (policy < 0) {
+            vnode_put(vn);
+            return policy;
         }
         int mask = 0;
         if (vfs_should_read(flags)) mask |= R_OK;
@@ -615,7 +671,7 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
                                             resolved, sizeof(resolved), &lookup_err);
     int type = vn ? vn->type :
         ((mode & S_IFMT) == S_IFDIR ? VFS_FT_DIR : VFS_FT_REGULAR);
-    int lr = vfs_landlock_open(resolved, flags, type);
+    int lr = vn ? vfs_landlock_open(resolved, vn, flags, type) : 0;
     if (lr < 0) { vnode_put(vn); return lr; }
     if (vn && exclusive) { vnode_put(vn); return -EEXIST; }
 
@@ -639,7 +695,7 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
                 return lookup_err ? lookup_err : -ENOTDIR;
             }
             int cr = vfs_path_join(parent_canonical, fname, resolved, sizeof(resolved));
-            if (!cr) cr = vfs_landlock_open(resolved, flags, type);
+            if (!cr) cr = vfs_landlock_create(resolved, parent, flags, type);
             if (cr < 0) { vnode_put(parent); return cr; }
             mnt = vfs_find_mount(resolved);
             if (!mnt || (mnt->flags & 1)) {
@@ -686,6 +742,11 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
     if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR) {
         vnode_put(vn);
         return -ENOTDIR;
+    }
+    int policy = vfs_open_mount_policy(vn);
+    if (policy < 0) {
+        vnode_put(vn);
+        return policy;
     }
     int mask = 0;
     if (vfs_should_read(flags)) mask |= R_OK;
@@ -752,9 +813,11 @@ int vfs_mknod(const char *path, int mode)
     char resolved[MAX_PATH_LEN], parent_path[MAX_PATH_LEN], name[MAX_NAME_LEN];
     ret = vfs_path_join(task ? task->fs.cwd : "/", path, resolved, sizeof(resolved));
     if (ret < 0) goto out;
+    const char *root = task && task->fs.root_path[0] ? task->fs.root_path : "/";
+    ret = vfs_root_absolute_path(resolved, root);
+    if (ret < 0) goto out;
     ret = vfs_path_split_parent_name(resolved, parent_path, sizeof(parent_path), name, sizeof(name));
     if (ret < 0) goto out;
-    const char *root = task && task->fs.root_path[0] ? task->fs.root_path : "/";
     char canonical[MAX_PATH_LEN];
     int lookup_error = 0;
     parent = vnode_lookup_path_openat2(parent_path, root, root, 0,
@@ -770,8 +833,21 @@ int vfs_mknod(const char *path, int mode)
     }
     ret = vfs_vnode_permission(parent, W_OK | X_OK);
     if (ret < 0) goto out;
-    ret = landlock_check_path(resolved, (mode & S_IFMT) == S_IFIFO ?
-        LANDLOCK_ACCESS_FS_MAKE_FIFO : LANDLOCK_ACCESS_FS_MAKE_REG);
+    uint64_t right = LANDLOCK_ACCESS_FS_MAKE_REG;
+    if ((mode & S_IFMT) == S_IFIFO)
+        right = LANDLOCK_ACCESS_FS_MAKE_FIFO;
+    else if ((mode & S_IFMT) == S_IFSOCK)
+        right = LANDLOCK_ACCESS_FS_MAKE_SOCK;
+    else if ((mode & S_IFMT) == S_IFCHR) {
+        right = LANDLOCK_ACCESS_FS_MAKE_CHAR;
+        /* Device nodes are not ordinary files: creating one can expose a
+         * kernel driver path, so Linux requires CAP_MKNOD. */
+        if (!proc_has_cap(task, CAP_MKNOD)) { ret = -EPERM; goto out; }
+    } else if ((mode & S_IFMT) == S_IFBLK) {
+        right = LANDLOCK_ACCESS_FS_MAKE_BLOCK;
+        if (!proc_has_cap(task, CAP_MKNOD)) { ret = -EPERM; goto out; }
+    }
+    ret = landlock_check_parent(resolved, parent, right);
     if (ret < 0) goto out;
     if (!parent->ops || !parent->ops->create) { ret = -EOPNOTSUPP; goto out; }
     if (task && quota_check_inode_mnt(parent->mnt, task->cred.euid, task->cred.egid) < 0) {
@@ -892,6 +968,8 @@ int vfs_mkdir(const char *path, int mode) {
 
     mount_t *mnt = vfs_find_mount(resolved);
     if (!mnt || !mnt->root) return -ENOENT;
+    if (mnt->flags & VFS_MOUNT_RDONLY)
+        return -EROFS;
 
     const char *rel = vfs_strip_mount_prefix(resolved, mnt);
     if (!rel[0])
@@ -926,6 +1004,12 @@ int vfs_mkdir(const char *path, int mode) {
     if (vfs_vnode_permission(parent, W_OK | X_OK) < 0) {
         vnode_put(parent);
         return -EACCES;
+    }
+    int ll = landlock_check_parent(resolved, parent,
+                                   LANDLOCK_ACCESS_FS_MAKE_DIR);
+    if (ll < 0) {
+        vnode_put(parent);
+        return ll;
     }
     int cmode = (mode & 07777) & ~(cur ? cur->fs.umask : 022);
     if (cur && quota_check_inode_mnt(mnt, (uint32_t)cur->cred.euid,
@@ -1029,6 +1113,10 @@ static int mut_do_rename(void *od, const char *on, void *nd, const char *nn, uin
     return ((vnode_t *)od)->ops->rename((vnode_t *)od, on, (vnode_t *)nd, nn, f);
 }
 static int mut_perm(void *v, int mask) { return vfs_vnode_permission((vnode_t *)v, mask); }
+static int mut_landlock_parent(const char *path, void *dir, uint64_t access)
+{
+    return landlock_check_parent(path, (vnode_t *)dir, access);
+}
 static int mut_sticky(void *d, void *victim)
 {
     return vfs_sticky_may_remove((vnode_t *)d, (vnode_t *)victim);
@@ -1058,7 +1146,8 @@ static const struct vfs_mutate_ops g_mutate_ops = {
     .vn_size = mut_size, .vn_mnt = mut_mnt, .has_lookup = mut_has_lookup, .lookup = mut_lookup,
     .has_unlink = mut_has_unlink, .has_rmdir = mut_has_rmdir, .has_rename = mut_has_rename,
     .do_unlink = mut_do_unlink, .do_rmdir = mut_do_rmdir, .do_rename = mut_do_rename,
-    .permission = mut_perm, .sticky_may_remove = mut_sticky, .notify_delete = mut_notify_delete,
+    .permission = mut_perm, .sticky_may_remove = mut_sticky,
+    .landlock_parent = mut_landlock_parent, .notify_delete = mut_notify_delete,
     .notify_rename = mut_notify_rename, .notify_self_delete = mut_notify_self,
     .quota_remove = mut_quota, .dcache_invalidate = mut_dc_inv,
     .dcache_invalidate_all = mut_dc_inv_all,
@@ -1367,6 +1456,28 @@ int vfs_link(const char *oldpath, const char *newpath) {
     mount_t *mnt = vfs_find_mount(parent_path);
     if (!mnt) { vnode_put(target); return -ENOENT; }
     if (target->mnt != mnt) { vnode_put(target); return -EXDEV; }
+    if (mnt->flags & VFS_MOUNT_RDONLY) {
+        vnode_put(target);
+        return -EROFS;
+    }
+
+    /* Protected hardlinks: a user that does not own the source may not create
+     * another name for a set-id file, and otherwise needs write permission.
+     * Without this a user could hardlink someone else's setuid binary into a
+     * directory they control, then replace or exploit it. */
+    if (!vfs_current_owns(target)) {
+        uint32_t tmode = target->mode;
+        if (!tmode) {
+            kstat_t tst;
+            if (vfs_vnode_stat(target, &tst) == 0)
+                tmode = tst.st_mode;
+        }
+        if ((tmode & (S_ISUID | S_ISGID)) ||
+            vfs_vnode_permission(target, W_OK) < 0) {
+            vnode_put(target);
+            return -EPERM;
+        }
+    }
 
     vnode_t *parent = vnode_lookup_path(mnt, vfs_strip_mount_prefix(parent_path, mnt));
     if (!parent || parent->type != VFS_FT_DIR) {
@@ -1375,6 +1486,15 @@ int vfs_link(const char *oldpath, const char *newpath) {
         return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
     }
     if (vfs_vnode_permission(parent, W_OK | X_OK) < 0) {
+        vnode_put(parent);
+        vnode_put(target);
+        return -EACCES;
+    }
+    /* Creating a hard link moves a name between directories; Landlock treats
+     * that as REFER for both the source and the new path. */
+    if (landlock_check_object(oldpath, target, LANDLOCK_ACCESS_FS_REFER) < 0 ||
+        landlock_check_parent(resolved, parent,
+                              LANDLOCK_ACCESS_FS_REFER) < 0) {
         vnode_put(parent);
         vnode_put(target);
         return -EACCES;
@@ -1414,6 +1534,8 @@ int vfs_symlink(const char *target, const char *linkpath) {
 
     mount_t *mnt = vfs_find_mount(parent_path);
     if (!mnt) return -ENOENT;
+    if (mnt->flags & VFS_MOUNT_RDONLY)
+        return -EROFS;
     const char *rel = vfs_strip_mount_prefix(parent_path, mnt);
     vnode_t *parent = vnode_lookup_path(mnt, rel);
     if (!parent || parent->type != VFS_FT_DIR) {
@@ -1421,6 +1543,20 @@ int vfs_symlink(const char *target, const char *linkpath) {
         return -ENOENT;
     }
 
+    /* Creating a symlink writes a new directory entry: it needs W_OK|X_OK on
+     * the parent and must honour both the read-only mount and Landlock's
+     * MAKE_SYM right.  The old body called the backend directly, which made
+     * symlink(2) the one create path with no DAC at all. */
+    if (vfs_vnode_permission(parent, W_OK | X_OK) < 0) {
+        vnode_put(parent);
+        return -EACCES;
+    }
+    int ll = landlock_check_parent(resolved, parent,
+                                   LANDLOCK_ACCESS_FS_MAKE_SYM);
+    if (ll < 0) {
+        vnode_put(parent);
+        return ll;
+    }
     if (!parent->ops || !parent->ops->symlink) {
         vnode_put(parent);
         return -ENOSYS;
@@ -1727,17 +1863,46 @@ int vfs_fcntl(int fd, int cmd, long arg) {
 /* fcntl on an already-resolved vfile (native ABI file handles).  The caller
  * owns @vf's reference.  F_DUPFD/F_DUPFD_CLOEXEC need an fd to duplicate and
  * are only reachable through the fd-level vfs_fcntl(). */
+/* May the caller make async I/O signals for @vf's owner go to (@type,@pid)?
+ *
+ * F_SETOWN was an arbitrary-pid write: a process could name any task, which
+ * turns SIGIO/SIGURG delivery into a signal-injection primitive outside the
+ * normal kill(2) permission rules.  Apply the same uid/capability test here,
+ * using CAP_KILL in the initial namespace because the signal crosses task
+ * boundaries rather than a namespace-owned resource. */
+static int vfs_fcntl_owner_allowed(int type, int pid)
+{
+    task_t *self = proc_current();
+    if (!self || pid <= 0)
+        return -EINVAL;
+    if (proc_has_cap(self, CAP_KILL))
+        return 0;
+    if (type == F_OWNER_PGRP)
+        return pid == self->pgid ? 0 : -EPERM;
+    task_t *target = proc_find_get_user(pid);
+    if (!target)
+        return -ESRCH;
+    int same = target->pid == self->pid ||
+               (uint64_t)(uint32_t)target->cred.uid == (uint32_t)self->cred.uid ||
+               (uint32_t)target->cred.euid == (uint32_t)self->cred.euid ||
+               (uint32_t)target->cred.suid == (uint32_t)self->cred.euid;
+    proc_put(target);
+    return same ? 0 : -EPERM;
+}
+
 int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
     if (!vf) return -EBADF;
     task_t *t = proc_current();
-    int owner = t ? t->pid : 0;
+    int owner = t ? proc_task_tgid(t) : 0;
 #define VFS_FCNTL_RETURN(expr) do { int _vfs_fcntl_r = (expr); return _vfs_fcntl_r; } while (0)
 
     if (cmd == F_GETFL)
-        VFS_FCNTL_RETURN(vf->flags);
+        VFS_FCNTL_RETURN(__atomic_load_n(&vf->flags, __ATOMIC_RELAXED));
     if (cmd == F_SETFL) {
-        int accmode = vf->flags & O_ACCMODE;
-        vf->flags = accmode | ((int)arg & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC));
+        int fixed = __atomic_load_n(&vf->flags, __ATOMIC_RELAXED) & (O_ACCMODE | O_SYNC);
+        __atomic_store_n(&vf->flags,
+            fixed | ((int)arg & ~(O_ACCMODE | O_SYNC | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC)),
+            __ATOMIC_RELAXED);
         VFS_FCNTL_RETURN(0);
     }
     if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
@@ -1759,8 +1924,18 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
         VFS_FCNTL_RETURN(vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf, 1));
 
     if (cmd == F_SETOWN) {
-        vf->owner_type = arg < 0 ? F_OWNER_PGRP : F_OWNER_PID;
-        vf->owner_pid = arg < 0 ? -(int)arg : (int)arg;
+        if (arg > INT_MAX || arg < -INT_MAX)
+            VFS_FCNTL_RETURN(-EINVAL);
+        int type = arg < 0 ? F_OWNER_PGRP : F_OWNER_PID;
+        int pid = arg < 0 ? -(int)arg : (int)arg;
+        int allowed = vfs_fcntl_owner_allowed(type, pid);
+        if (allowed < 0)
+            VFS_FCNTL_RETURN(allowed);
+        int handled = net_socket_set_async_owner(vf, type, pid);
+        if (handled != 0)
+            VFS_FCNTL_RETURN(handled < 0 ? handled : 0);
+        vf->owner_type = type;
+        vf->owner_pid = pid;
         VFS_FCNTL_RETURN(0);
     }
     if (cmd == F_GETOWN)
@@ -1771,6 +1946,12 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
         if (copy_from_user(&own, (void *)arg, sizeof(own)) < 0) VFS_FCNTL_RETURN(-EFAULT);
         if (own.type < F_OWNER_TID || own.type > F_OWNER_PGRP || own.pid < 0)
             VFS_FCNTL_RETURN(-EINVAL);
+        int allowed = vfs_fcntl_owner_allowed(own.type, own.pid);
+        if (allowed < 0)
+            VFS_FCNTL_RETURN(allowed);
+        int handled = net_socket_set_async_owner(vf, own.type, own.pid);
+        if (handled != 0)
+            VFS_FCNTL_RETURN(handled < 0 ? handled : 0);
         vf->owner_type = own.type;
         vf->owner_pid = own.pid;
         VFS_FCNTL_RETURN(0);
@@ -1778,17 +1959,19 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
     if (cmd == F_GETOWN_EX) {
         if (!arg) VFS_FCNTL_RETURN(-EFAULT);
         vfs_fowner_t own = {
-            .type = vf->owner_type ? vf->owner_type : F_OWNER_PID,
+            .type = vf->owner_pid ? vf->owner_type : F_OWNER_PID,
             .pid = vf->owner_pid,
         };
         VFS_FCNTL_RETURN(copy_to_user((void *)arg, &own, sizeof(own)) < 0 ? -EFAULT : 0);
     }
     if (cmd == F_SETSIG) {
-        vf->owner_signal = (int)arg;
+        if (arg < 0 || arg >= NSIG)
+            VFS_FCNTL_RETURN(-EINVAL);
+        __atomic_store_n(&vf->owner_signal, (int)arg, __ATOMIC_RELAXED);
         VFS_FCNTL_RETURN(0);
     }
     if (cmd == F_GETSIG)
-        VFS_FCNTL_RETURN(vf->owner_signal);
+        VFS_FCNTL_RETURN(__atomic_load_n(&vf->owner_signal, __ATOMIC_RELAXED));
     if (cmd == F_GETOWNER_UIDS) {
         if (!arg) VFS_FCNTL_RETURN(-EFAULT);
         int ids[2] = { t ? t->cred.uid : 0, t ? t->cred.euid : 0 };
@@ -1813,9 +1996,20 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
     if (cmd == F_GET_SEALS)
         VFS_FCNTL_RETURN(vf->seals);
     if (cmd == F_ADD_SEALS) {
+        /* Seals are a promise made by the file's owner about future writes:
+         * require the descriptor to be open for writing and the inode to be
+         * sealable (ramfs/memfd), and reject unknown seal bits instead of
+         * silently masking them away. */
+        if (!vfs_should_write(vf->flags))
+            VFS_FCNTL_RETURN(-EPERM);
+        if (!vf->vnode || !vf->vnode->mnt || vf->vnode->mnt->type != FS_TYPE_RAMFS)
+            VFS_FCNTL_RETURN(-EINVAL);
+        int seal_mask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW |
+                        F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+        if (arg & ~seal_mask)
+            VFS_FCNTL_RETURN(-EINVAL);
         if (vf->seals & F_SEAL_SEAL) VFS_FCNTL_RETURN(-EPERM);
-        vf->seals |= (int)arg & (F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW |
-                                 F_SEAL_WRITE | F_SEAL_FUTURE_WRITE);
+        vf->seals |= (int)arg & seal_mask;
         VFS_FCNTL_RETURN(0);
     }
 

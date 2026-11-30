@@ -1157,6 +1157,7 @@ static int ramfs_freaddir(vfile_t *vf, void *dirp, size_t count) {
                 if (child->type == FT_DIRECTORY) d->d_type = DT_DIR;
                 else if (child->type == FT_SYMLINK) d->d_type = DT_LNK;
                 else if ((child->mode & S_IFMT) == S_IFIFO) d->d_type = DT_FIFO;
+                else if ((child->mode & S_IFMT) == S_IFSOCK) d->d_type = DT_SOCK;
                 else if (child->type == FT_REGULAR) d->d_type = DT_REG;
             }
             memcpy(d->d_name, de->name, namelen + 1);

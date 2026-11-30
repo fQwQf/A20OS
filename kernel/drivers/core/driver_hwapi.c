@@ -2,6 +2,7 @@
 #include "core/timer.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/core/irq_limits.h"
 #include "drivers/bus/platform_bus.h"
 #include "mm/mm.h"
 #include "mm/frame.h"

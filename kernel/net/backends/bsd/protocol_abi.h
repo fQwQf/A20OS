@@ -12,6 +12,7 @@ typedef struct a20_bsd_pktinfo {
     uint8_t  tclass;
     uint32_t ifindex;
     uint8_t  address[16]; /* IPv4 dst / IPv6 pktinfo address */
+    uint8_t  has_tclass;
 } a20_bsd_pktinfo_t;
 
 /* Private to the BSD port. Both Ethernet and TUN own a FreeBSD ifnet. */

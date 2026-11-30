@@ -23,6 +23,10 @@ static inline uint64_t arch_local_irq_save(void)
     arch_local_irq_disable();
     return flags;
 }
+#else
+/* The architecture provides the implementation out of line (or as a prior
+ * static inline).  Generic callers still need a visible prototype. */
+uint64_t arch_local_irq_save(void);
 #endif
 
 /*

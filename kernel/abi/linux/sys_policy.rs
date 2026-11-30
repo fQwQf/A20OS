@@ -33,6 +33,15 @@ pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
 pub const PR_GET_NO_NEW_PRIVS: i32 = 39;
 pub const PR_SET_THP_DISABLE: i32 = 41;
 pub const PR_GET_THP_DISABLE: i32 = 42;
+pub const PR_CAP_AMBIENT: i32 = 47;
+
+pub const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+pub const PR_CAP_AMBIENT_RAISE: u64 = 2;
+pub const PR_CAP_AMBIENT_LOWER: u64 = 3;
+pub const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
+
+/// CAP_CHECKPOINT_RESTORE is the highest implemented capability.
+const CAP_LAST_CAP: u64 = 40;
 
 /// Linux securebits, in the order they are defined in
 /// `include/uapi/linux/securebits.h`.  Each `*_LOCKED` bit is the bit
@@ -86,6 +95,10 @@ extern "C" {
     fn a20_pp_copy_out_sig(addr: u64, sig: i32) -> i32;
     fn a20_pp_has_cap(t: *mut core::ffi::c_void, cap: i32) -> i32;
     fn a20_pp_cap_bounding(t: *mut core::ffi::c_void) -> u64;
+    fn a20_pp_cap_permitted(t: *mut core::ffi::c_void) -> u64;
+    fn a20_pp_cap_inheritable(t: *mut core::ffi::c_void) -> u64;
+    fn a20_pp_cap_ambient(t: *mut core::ffi::c_void) -> u64;
+    fn a20_pp_set_cap_ambient(t: *mut core::ffi::c_void, bits: u64);
     fn a20_pp_cap_drop(t: *mut core::ffi::c_void, bit: u32);
     fn a20_pp_get_securebits(t: *mut core::ffi::c_void) -> u32;
     fn a20_pp_set_securebits(t: *mut core::ffi::c_void, bits: u32);
@@ -163,14 +176,14 @@ pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
             0
         }
         PR_CAPBSET_READ => {
-            if t.is_null() || a1 >= NSIG {
+            if t.is_null() || a1 > CAP_LAST_CAP {
                 return EINVAL;
             }
             let bounding = unsafe { a20_pp_cap_bounding(t) };
             if bounding & (1u64 << a1) != 0 { 1 } else { 0 }
         }
         PR_CAPBSET_DROP => {
-            if t.is_null() || a1 >= NSIG {
+            if t.is_null() || a1 > CAP_LAST_CAP {
                 return EINVAL;
             }
             if unsafe { a20_pp_has_cap(t, CAP_SETPCAP) } == 0 {
@@ -178,6 +191,51 @@ pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
             }
             unsafe { a20_pp_cap_drop(t, a1 as u32) };
             0
+        }
+        PR_CAP_AMBIENT => {
+            if t.is_null() {
+                return ESRCH;
+            }
+            let sub = a1;
+            let cap = a2;
+            if sub == PR_CAP_AMBIENT_CLEAR_ALL {
+                unsafe { a20_pp_set_cap_ambient(t, 0) };
+                return 0;
+            }
+            if sub != PR_CAP_AMBIENT_IS_SET
+                && sub != PR_CAP_AMBIENT_RAISE
+                && sub != PR_CAP_AMBIENT_LOWER
+            {
+                return EINVAL;
+            }
+            if cap > CAP_LAST_CAP {
+                return EINVAL;
+            }
+            let bit = 1u64 << cap;
+            let ambient = unsafe { a20_pp_cap_ambient(t) };
+            match sub {
+                PR_CAP_AMBIENT_IS_SET => ((ambient & bit) != 0) as i64,
+                PR_CAP_AMBIENT_RAISE => {
+                    if unsafe { a20_pp_get_securebits(t) } & SECBIT_NO_CAP_AMBIENT_RAISE != 0 {
+                        return EPERM;
+                    }
+                    let permitted = unsafe { a20_pp_cap_permitted(t) };
+                    let inheritable = unsafe { a20_pp_cap_inheritable(t) };
+                    if permitted & bit == 0 || inheritable & bit == 0 {
+                        return EPERM;
+                    }
+                    unsafe { a20_pp_set_cap_ambient(t, ambient | bit) };
+                    0
+                }
+                PR_CAP_AMBIENT_LOWER => {
+                    if ambient & bit == 0 {
+                        return EPERM;
+                    }
+                    unsafe { a20_pp_set_cap_ambient(t, ambient & !bit) };
+                    0
+                }
+                _ => EINVAL,
+            }
         }
         PR_GET_SECUREBITS => {
             if t.is_null() {
@@ -408,6 +466,9 @@ mod tests {
         last_sig: i32,
         has_cap: i32,
         bounding: u64,
+        cap_permitted: u64,
+        cap_inheritable: u64,
+        cap_ambient: u64,
         securebits: u32,
         nnps: i32,
         thp: i32,
@@ -420,7 +481,8 @@ mod tests {
 
     static mut F: Fake = Fake {
         has_mm: 1, dumpable: 0, parent_alive: 1, pdeathsig: 0, copy_rc: 0,
-        last_sig: 0, has_cap: 0, bounding: 0, securebits: 0, nnps: 0, thp: 0,
+        last_sig: 0, has_cap: 0, bounding: 0, cap_permitted: 0,
+        cap_inheritable: 0, cap_ambient: 0, securebits: 0, nnps: 0, thp: 0,
         seccomp_mode: 0, seccomp_strict_calls: 0, seccomp_filter_addr: 0,
         name_addr: 0, name_calls: 0,
     };
@@ -431,7 +493,8 @@ mod tests {
         let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         *fix() = Fake {
             has_mm: 1, dumpable: 0, parent_alive: 1, pdeathsig: 0, copy_rc: 0,
-            last_sig: 0, has_cap: 0, bounding: 0, securebits: 0, nnps: 0, thp: 0,
+            last_sig: 0, has_cap: 0, bounding: 0, cap_permitted: 0,
+            cap_inheritable: 0, cap_ambient: 0, securebits: 0, nnps: 0, thp: 0,
             seccomp_mode: 0, seccomp_strict_calls: 0, seccomp_filter_addr: 0,
             name_addr: 0, name_calls: 0,
         };
@@ -457,8 +520,15 @@ mod tests {
     }
     #[no_mangle] unsafe extern "C" fn a20_pp_has_cap(_t: *mut core::ffi::c_void, _c: i32) -> i32 { fix().has_cap }
     #[no_mangle] unsafe extern "C" fn a20_pp_cap_bounding(_t: *mut core::ffi::c_void) -> u64 { fix().bounding }
+    #[no_mangle] unsafe extern "C" fn a20_pp_cap_permitted(_t: *mut core::ffi::c_void) -> u64 { fix().cap_permitted }
+    #[no_mangle] unsafe extern "C" fn a20_pp_cap_inheritable(_t: *mut core::ffi::c_void) -> u64 { fix().cap_inheritable }
+    #[no_mangle] unsafe extern "C" fn a20_pp_cap_ambient(_t: *mut core::ffi::c_void) -> u64 { fix().cap_ambient }
+    #[no_mangle] unsafe extern "C" fn a20_pp_set_cap_ambient(_t: *mut core::ffi::c_void, bits: u64) {
+        fix().cap_ambient = bits;
+    }
     #[no_mangle] unsafe extern "C" fn a20_pp_cap_drop(_t: *mut core::ffi::c_void, bit: u32) {
         fix().bounding &= !(1u64 << bit);
+        fix().cap_ambient &= !(1u64 << bit);
     }
     #[no_mangle] unsafe extern "C" fn a20_pp_get_securebits(_t: *mut core::ffi::c_void) -> u32 {
         fix().securebits
@@ -672,6 +742,41 @@ mod tests {
         assert_eq!(a20_setns_kind_flag(0), 0);
         assert_eq!(a20_setns_kind_flag(99), 0);
         assert_eq!(a20_setns_nstype_ok(0, 0), EINVAL as i32);
+    }
+
+    #[test]
+    fn ambient_caps_are_bounded_and_require_permitted_and_inheritable() {
+        let _g = reset();
+        fix().cap_permitted = 1 << 10;
+        fix().cap_inheritable = 1 << 10;
+        /* Raise: only a capability present in both P and I. */
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_RAISE, 10, 0, 0) }, 0);
+        assert_eq!(fix().cap_ambient, 1 << 10);
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_IS_SET, 10, 0, 0) }, 1);
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_RAISE, 11, 0, 0) }, EPERM);
+        /* SECBIT_NO_CAP_AMBIENT_RAISE freezes further raises. */
+        fix().securebits = SECBIT_NO_CAP_AMBIENT_RAISE;
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_RAISE, 10, 0, 0) }, EPERM);
+        fix().securebits = 0;
+        /* Lower removes exactly one bit and cannot lower an absent one. */
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_LOWER, 10, 0, 0) }, 0);
+        assert_eq!(fix().cap_ambient, 0);
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_LOWER, 10, 0, 0) }, EPERM);
+        /* Bounds are the capability space, not the signal namespace. */
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_IS_SET, 41, 0, 0) }, EINVAL);
+        assert_eq!(unsafe { a20_prctl(PR_CAPBSET_READ as u64, 41, 0, 0, 0) }, EINVAL);
+        /* CLEAR_ALL drops the whole set. */
+        fix().cap_ambient = 0x3;
+        assert_eq!(unsafe { a20_prctl(PR_CAP_AMBIENT as u64,
+                                      PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) }, 0);
+        assert_eq!(fix().cap_ambient, 0);
     }
 
     #[test]

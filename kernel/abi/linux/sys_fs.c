@@ -1,7 +1,7 @@
 #include <limits.h>
 #include "syscall_impl.h"
 #include "abi/linux/ioctl.h"
-#include "ipc/envelope.h"
+#include "security/envelope.h"
 #include "core/sync.h"
 #include "ipc/ipc.h"
 #include "drivers/char/uart.h"
@@ -208,7 +208,7 @@ static int64_t read_into_user(vfile_t *vf, char *buf, size_t count, int locked,
 }
 
 static int64_t write_from_user(vfile_t *vf, const char *buf, size_t count,
-                               int locked)
+                               int locked, bool written)
 {
     if (!vf)
         return -EBADF;
@@ -254,7 +254,7 @@ static int64_t write_from_user(vfile_t *vf, const char *buf, size_t count,
             return total > 0 ? total : -EFAULT;
         if (lock_offset)
             mutex_lock(&vf->offset_lock);
-        int64_t n = vfs_write_file(vf, kbuf, chunk);
+        int64_t n = vfs_write_file_progress(vf, kbuf, chunk, written || total > 0);
         if (lock_offset)
             mutex_unlock(&vf->offset_lock);
         if (n <= 0)
@@ -346,7 +346,7 @@ int64_t sys_write(int fd, const char *buf, size_t count) {
         r = -EFAULT;
     } else {
         ret = o_direct_check(vf, buf, count);
-        r = ret < 0 ? ret : write_from_user(vf, buf, count, 0);
+        r = ret < 0 ? ret : write_from_user(vf, buf, count, 0, false);
     }
     vfs_put_file(vf);
     return r;
@@ -457,7 +457,7 @@ int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
     }
     int saved_flags = vf->flags;
     vf->flags &= ~O_APPEND;
-    int64_t total = write_from_user(vf, buf, count, 1);
+    int64_t total = write_from_user(vf, buf, count, 1, false);
     vf->flags = saved_flags;
     long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
     mutex_unlock(&vf->offset_lock);
@@ -580,8 +580,8 @@ int64_t sys_writev(int fd, const void *iov, int iovcnt) {
         if (!v.base || v.len == 0) continue;
         int ar = o_direct_check(vf, v.base, v.len);
         if (ar < 0) { total = ar; break; }
-        int64_t n = write_from_user(vf, v.base, v.len, 0);
-        if (n < 0) { total = n; break; }
+        int64_t n = write_from_user(vf, v.base, v.len, lock_offset, total > 0);
+        if (n < 0) { if (!total) total = n; break; }
         total += n;
         if ((size_t)n < v.len) break;
     }

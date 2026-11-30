@@ -290,6 +290,7 @@ static void stack_progress(void *argument)
 {
     (void)argument;
     unsigned due = __atomic_exchange_n(&clock_due, 0, __ATOMIC_ACQ_REL);
+    bool poll_nics = due != 0;
     /* Catch up real elapsed ticks, but keep one wakeup bounded. Timer ticks
      * themselves are accounted by the monotonic clock, never by poll count. */
     if (due > 100) {
@@ -316,8 +317,14 @@ static void stack_progress(void *argument)
                                           __ATOMIC_ACQ_REL);
     for (unsigned i = 0; i < BSD_MAX_NICS; ++i) {
         if (!nics[i].context) continue;
-        __atomic_store_n(&nics[i].rx_pending, 0, __ATOMIC_RELEASE);
-        a20_bsd_port_nic_progress(nics[i].context, budget);
+        unsigned pending = __atomic_exchange_n(&nics[i].rx_pending, 0, __ATOMIC_ACQ_REL);
+        /* Timer ticks still service IRQ-less devices and IPv6 timers. A
+         * socket job by itself does not require polling an idle NIC. */
+        if ((pending || poll_nics) &&
+            a20_bsd_port_nic_progress(nics[i].context, budget)) {
+            __atomic_store_n(&nics[i].rx_pending, 1, __ATOMIC_RELEASE);
+            a20_bsd_executor_notify();
+        }
     }
     a20_bsd_port_protocol_progress();
     net_packet_bottom_half_process();
@@ -1534,6 +1541,7 @@ const net_backend_t a20_bsd_backend = {
             NET_CAP_LISTEN | NET_CAP_SHUTDOWN |
             NET_CAP_SNDBUF | NET_CAP_RCVBUF |
             NET_CAP_PKTINFO | NET_CAP_UDP_CONTROL | NET_CAP_TUN |
+            NET_CAP_IPV4_RECVTOS |
             NET_CAP_BINDTODEVICE |
             NET_CAP_IF_DYNAMIC | NET_CAP_IF_ADDR6 | NET_CAP_ROUTE |
             NET_CAP_PMTU | NET_CAP_RAW | NET_CAP_RAW_TX | NET_CAP_RAW_IPV6_TX |

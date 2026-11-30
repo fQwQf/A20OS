@@ -38,11 +38,23 @@ struct CloseView {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MessageAuth {
+    pid: u32,
+    uid: u32,
+    euid: u32,
+    gid: u32,
+    egid: u32,
+    pad: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct MessageHeader {
     data_len: u32,
     handle_count: u32,
     next: *mut MessageHeader,
+    auth: MessageAuth,
 }
 
 unsafe extern "C" {
@@ -162,7 +174,8 @@ pub struct HandleInfo {
     remaining_ops: u32,
     temporal_flags: u32,
     security_label: u8,
-    pad2: [u8; 7],
+    security_categories: u16,
+    pad2: [u8; 4],
 }
 
 #[repr(C)]
@@ -190,8 +203,8 @@ const _: () = {
     assert!(offset_of!(HandleInfo, remaining_ops) == if usize::BITS == 64 { 32 } else { 24 });
     assert!(offset_of!(HandleInfo, temporal_flags) == if usize::BITS == 64 { 36 } else { 28 });
     assert!(offset_of!(HandleInfo, security_label) == if usize::BITS == 64 { 40 } else { 32 });
-    assert!(offset_of!(HandleInfo, pad2) == if usize::BITS == 64 { 41 } else { 33 });
-    assert!(size_of::<MessageHeader>() == 8 + size_of::<usize>());
+    assert!(offset_of!(HandleInfo, pad2) == if usize::BITS == 64 { 44 } else { 36 });
+    assert!(size_of::<MessageHeader>() == 8 + size_of::<usize>() + 24);
     assert!(offset_of!(MessageHeader, next) == 8);
     assert!(size_of::<QueueView>() == 6 * size_of::<usize>());
 };
@@ -406,6 +419,7 @@ unsafe extern "C" {
     fn a20_channel_recv_contract(ep: *mut c_void, types: *mut u32, typed: *mut i32);
     fn a20_channel_recv_copy(msg: *mut c_void, data: *mut c_void,
                              handles: *mut HandleInfo);
+    fn a20_channel_recv_note_sender(ep: *mut c_void, msg: *mut c_void);
     fn a20_channel_recv_wake_sender(ep: *mut c_void);
     fn a20_channel_recv_unlock(ep: *mut c_void);
     fn a20_channel_recv_release_ep(ep: *mut c_void);
@@ -424,6 +438,7 @@ trait RecvOps {
     unsafe fn contract(&mut self, ep: *mut c_void, types: &mut u32, typed: &mut i32);
     unsafe fn copy_out(&mut self, msg: *mut c_void, data: *mut c_void,
                        handles: *mut HandleInfo);
+    unsafe fn note_sender(&mut self, ep: *mut c_void, msg: *mut c_void);
     unsafe fn wake_sender(&mut self, ep: *mut c_void);
     unsafe fn unlock(&mut self, ep: *mut c_void);
     unsafe fn put_ep(&mut self, ep: *mut c_void);
@@ -449,6 +464,9 @@ impl RecvOps for KernelRecvOps {
     }
     unsafe fn copy_out(&mut self, msg: *mut c_void, data: *mut c_void, handles: *mut HandleInfo) {
         unsafe { a20_channel_recv_copy(msg, data, handles); }
+    }
+    unsafe fn note_sender(&mut self, ep: *mut c_void, msg: *mut c_void) {
+        unsafe { a20_channel_recv_note_sender(ep, msg); }
     }
     unsafe fn wake_sender(&mut self, ep: *mut c_void) { unsafe { a20_channel_recv_wake_sender(ep); } }
     unsafe fn unlock(&mut self, ep: *mut c_void) { unsafe { a20_channel_recv_unlock(ep); } }
@@ -647,6 +665,7 @@ unsafe fn recv_finish_with<O: RecvOps>(ops: &mut O, ep: *mut c_void,
         if next.is_null() { view.tail.write(ptr::null_mut()); }
         view.count.write(view.count.read().wrapping_sub(1));
         view.total_data.write(view.total_data.read().wrapping_sub(out_len));
+        lease.ops.note_sender(ep, msg);
         lease.ops.wake_sender(ep);
         lease.unlock();
         lease.ops.copy_out(msg, data, handles);
@@ -833,7 +852,8 @@ mod tests {
                         _handles: *const HandleInfo, count: u32) -> *mut c_void {
             if self.alloc_ok {
                 self.msg_header = MessageHeader { data_len: len, handle_count: count,
-                                                 next: ptr::null_mut() };
+                                                 next: ptr::null_mut(),
+                                                 auth: MessageAuth::default() };
                 ptr::addr_of_mut!(self.msg_header).cast()
             } else { ptr::null_mut() }
         }
@@ -860,8 +880,10 @@ mod tests {
         Mock { alloc_ok: true, max_data: 0, max_handles: 0, send_types: 0,
                typed: 0, queue_count: 0, queue_cap: 1, head: ptr::null_mut(),
                tail: ptr::null_mut(), total: 0, closed: 0, notifications: 0,
-               msg_header: MessageHeader { data_len: 0, handle_count: 0, next: ptr::null_mut() },
-               old_tail_header: MessageHeader { data_len: 0, handle_count: 0, next: ptr::null_mut() },
+               msg_header: MessageHeader { data_len: 0, handle_count: 0, next: ptr::null_mut(),
+                                           auth: MessageAuth::default() },
+               old_tail_header: MessageHeader { data_len: 0, handle_count: 0, next: ptr::null_mut(),
+                                                auth: MessageAuth::default() },
                refs: 0, puts: 0, frees: 0,
                waits: 0, endpoint_refs: 0, wait_result: 0 }
     }
@@ -875,7 +897,8 @@ mod tests {
         let ep = Box::new(CloseMockEndpoint {
             id: 1, peer: ptr::null_mut(), peer_closed: 0, hook: None,
             ctx_ref: None, ctx_put: None, hook_ctx: ptr::null_mut(),
-            message_head: Box::into_raw(Box::new(MessageHeader { data_len: 9, handle_count: 0, next: ptr::null_mut() })), refs: 0,
+            message_head: Box::into_raw(Box::new(MessageHeader { data_len: 9, handle_count: 0,
+                next: ptr::null_mut(), auth: MessageAuth::default() })), refs: 0,
         });
         let mut peer = Box::new(CloseMockEndpoint {
             id: 2, peer: ptr::null_mut(), peer_closed: 0, hook: Some(close_test_hook),
@@ -949,6 +972,7 @@ mod tests {
             unsafe {
                 self.head.cast::<MessageHeader>().write(MessageHeader {
                     data_len: len, handle_count: handles, next: ptr::null_mut(),
+                    auth: MessageAuth::default(),
                 });
                 for i in 0..handles as usize {
                     self.head.cast::<u8>().add(size_of::<MessageHeader>() + len as usize +
@@ -982,6 +1006,7 @@ mod tests {
         }
         unsafe fn copy_out(&mut self, _msg: *mut c_void, _data: *mut c_void,
                            _handles: *mut HandleInfo) { self.copies += 1; }
+        unsafe fn note_sender(&mut self, _ep: *mut c_void, _msg: *mut c_void) {}
         unsafe fn wake_sender(&mut self, _ep: *mut c_void) { self.wakes += 1; }
         unsafe fn unlock(&mut self, _ep: *mut c_void) {
             assert!(self.locked); self.locked = false; self.unlocks += 1;
@@ -1005,7 +1030,8 @@ mod tests {
         let msg_ptr = ptr::addr_of_mut!(ops.msg_header).cast::<c_void>();
         let handles = [HandleInfo { object: 1usize as *mut c_void, ty: 7, pad: 0,
             transfer_rights: 0, expiry_tick: 0, remaining_ops: 0,
-            temporal_flags: 0, security_label: 0, pad2: [0; 7] }];
+            temporal_flags: 0, security_label: 0, security_categories: 0,
+            pad2: [0; 4] }];
         let result = unsafe { send_with(&mut ops, 1usize as *mut c_void,
             ptr::null(), 0, handles.as_ptr(), 1, 0, 0) };
         assert_eq!(result, 0);
@@ -1032,7 +1058,8 @@ mod tests {
     fn allocation_and_nonblocking_failures_release_each_reference_once() {
         let handles = [HandleInfo { object: 1usize as *mut c_void, ty: 7, pad: 0,
             transfer_rights: 0, expiry_tick: 0, remaining_ops: 0,
-            temporal_flags: 0, security_label: 0, pad2: [0; 7] }];
+            temporal_flags: 0, security_label: 0, security_categories: 0,
+            pad2: [0; 4] }];
         let mut oom = mock(); oom.alloc_ok = false;
         let r = unsafe { send_with(&mut oom, 1usize as *mut c_void,
             ptr::null(), 0, handles.as_ptr(), 1, 0, 0) };
@@ -1050,7 +1077,8 @@ mod tests {
     fn type_contract_and_interrupted_wait_leave_no_reference_behind() {
         let handles = [HandleInfo { object: 1usize as *mut c_void, ty: 7, pad: 0,
             transfer_rights: 0, expiry_tick: 0, remaining_ops: 0,
-            temporal_flags: 0, security_label: 0, pad2: [0; 7] }];
+            temporal_flags: 0, security_label: 0, security_categories: 0,
+            pad2: [0; 4] }];
         let mut mismatch = mock(); mismatch.typed = 1; mismatch.send_types = 1 << 6;
         let r = unsafe { send_with(&mut mismatch, 1usize as *mut c_void,
             ptr::null(), 0, handles.as_ptr(), 1, 0, 0) };

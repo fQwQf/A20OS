@@ -15,8 +15,8 @@
 #include "mm/process_vm.h"
 #include "mm/vm.h"
 #include "sys/usercopy.h"
-#include "ipc/envelope.h"
-#include "ipc/keyring.h"
+#include "security/envelope.h"
+#include "security/keyring.h"
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
 #include "ipc/handle_table.h"
 #endif

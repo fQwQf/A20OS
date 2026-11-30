@@ -384,7 +384,7 @@ static int quota_cmd_on_mnt(mount_t *mnt, uint32_t base_cmd, int type,
         if (!addr)
             return -EFAULT;
         task_t *cur = proc_current();
-        if (!cur || !proc_has_cap(cur, 16 /*CAP_SYS_ADMIN*/))
+        if (!cur || !proc_has_cap(cur, CAP_SYS_ADMIN))
             return -EPERM;
         struct if_dqblk blk;
         if (copy_from_user(&blk, addr, sizeof(blk)) < 0)

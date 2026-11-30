@@ -1,5 +1,6 @@
 #include "syscall_impl.h"
 #include "proc/cred.h"
+#include "security/audit.h"
 
 /* LINUX_ABI_CAPABILITY_BOUNDARY: capget/capset map to A20 task credentials
  * (effective/permitted/inheritable/bounding sets) with Linux capability-set
@@ -86,6 +87,13 @@ int64_t sys_capget(void *hdrp, void *datap)
         target_ref = proc_find_get_user(hdr.pid);
         target = target_ref;
         if (!target) return -ESRCH;
+        /* capget on another process reveals its privilege state.  Linux
+         * requires ptrace-style access for that query; without it any user
+         * could read every process's capabilities. */
+        if (target != cur && !proc_task_may_access(cur, target)) {
+            proc_put(target_ref);
+            return -EPERM;
+        }
     }
     if (!datap) {
         proc_put(target_ref);
@@ -138,7 +146,11 @@ int64_t sys_capset(void *hdrp, const void *datap)
         new_inheritable |= cur->cred.cap_inheritable & 0xffffffff00000000ULL;
     }
 
-    return cred_capset_apply(&cur->cred, new_effective, new_permitted,
-                             new_inheritable);
+    int rc = cred_capset_apply(&cur->cred, new_effective, new_permitted,
+                               new_inheritable);
+    sec_audit_log(SEC_AUDIT_CAPSET, rc, new_effective, new_permitted);
+    if (rc == 0)
+        cred_snapshot_publish(cur);
+    return rc;
 }
 

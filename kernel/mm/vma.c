@@ -39,7 +39,7 @@ struct a20_vma_merge_snapshot {
     uint64_t backing_offset;
     uint64_t vm_flags;
     uintptr_t pte_flags;
-    uint32_t vmar_cap;
+    uint32_t max_prot;
     uint32_t reserved;
     const void *vmar_owner;
     const void *file;
@@ -91,7 +91,7 @@ int a20_vma_merge_snapshot(const void *node,
     out->backing_offset = v->backing_offset;
     out->vm_flags = v->vm_flags;
     out->pte_flags = v->pte_flags;
-    out->vmar_cap = v->vmar_cap;
+    out->max_prot = v->max_prot;
     out->reserved = 0;
     out->vmar_owner = v->vmar_owner;
     out->file = v->file;

@@ -28,6 +28,7 @@
 #include "drivers/core/driver_class.h"
 #include "drivers/bus/pci_bus.h"
 #include "net/socket/socket_internal.h"
+#include "net/netns.h"
 #include "drivers/gpu/framebuffer.h"
 #include "drivers/gpu/gpu_core.h"
 #include "drivers/input/evdev.h"
@@ -452,11 +453,14 @@ static sysfs_priv_t *sysfs_priv_create(resource_namespace_t *net_ns, sf_type_t t
 
     /* Generate content on open */
     if (type == SF_NET_LOOPBACK_ATTR) {
-        unsigned up = __atomic_load_n(&net_ns->loopback_up, __ATOMIC_ACQUIRE);
+        unsigned up = net_ns && net_ns->netns
+                          ? a20_netns_loopback_up(net_ns->netns) : 1;
+        unsigned mtu = net_ns && net_ns->netns
+                           ? a20_netns_loopback_mtu(net_ns->netns) : 65536;
         int n = 0;
         switch (loop_idx) {
         case 0: n = snprintf(p->content, sizeof(p->content), "1\n"); break;
-        case 1: n = snprintf(p->content, sizeof(p->content), "%u\n", __atomic_load_n(&net_ns->loopback_mtu, __ATOMIC_ACQUIRE)); break;
+        case 1: n = snprintf(p->content, sizeof(p->content), "%u\n", mtu); break;
         case 2: n = snprintf(p->content, sizeof(p->content), "0x%x\n", 8 | (up ? 1 | 64 : 0)); break;
         case 3: n = snprintf(p->content, sizeof(p->content), "00:00:00:00:00:00\n"); break;
         case 4: n = snprintf(p->content, sizeof(p->content), "%s\n", up ? "unknown" : "down"); break;

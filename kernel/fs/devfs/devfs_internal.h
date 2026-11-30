@@ -53,6 +53,7 @@ enum {
      * symlinks created at runtime under /dev. */
     DEVFS_DYN_DIR,
     DEVFS_DYN_SYMLINK,
+    DEVFS_DYN_SOCKET,
     DEVFS_WIFI,
 };
 

@@ -119,7 +119,18 @@ int port_socket_create(int domain, int type, int protocol)
 {
     /* Linux SOCK_NONBLOCK. All protocol waits are owned by A20OS's frontend;
      * the single BSD worker must always remain runnable. */
-    return result(ff_socket(domain, type | 0x800, protocol));
+    int fd = result(ff_socket(domain, type | 0x800, protocol));
+    if (fd >= 0 && domain == A20_LINUX_AF_INET6 &&
+        (type == SOCK_STREAM || type == SOCK_DGRAM)) {
+        int dual_stack = 0;
+        int rc = result(ff_setsockopt_freebsd(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                                             &dual_stack, sizeof(dual_stack)));
+        if (rc < 0) {
+            ff_close(fd);
+            return rc;
+        }
+    }
+    return fd;
 }
 
 int port_socket_bind(int fd, const void *address, size_t length)
@@ -205,6 +216,8 @@ int port_socket_enable_pktinfo(int fd, int domain)
         return rc;
     }
     if (domain == A20_LINUX_AF_INET6) {
+        /* Dual-stack sockets obtain IPv4 control messages on mapped input. */
+        (void)port_socket_enable_pktinfo(fd, AF_INET);
         rc = result(ff_setsockopt_freebsd(fd, IPPROTO_IPV6, IPV6_RECVPKTINFO,
                                           &one, sizeof(one)));
         if (rc < 0) return rc;
@@ -261,6 +274,7 @@ int port_socket_ipv6_option(int fd, int level, int option,
         case 19: native = IPV6_MULTICAST_LOOP; break;
         case 20: native = IPV6_JOIN_GROUP; break;
         case 21: native = IPV6_LEAVE_GROUP; break;
+        case 26: native = IPV6_V6ONLY; break;
         case 67: native = IPV6_TCLASS; break;
         default: return -92;
         }
@@ -336,6 +350,8 @@ int port_socket_recv_meta(int fd, void *buffer, size_t length, int flags,
                     info->valid = 1;
                 } else if (c->cmsg_type == RECV_CMSG_IP_TOS && payload >= 1) {
                     info->tclass = data[0];
+                    info->has_tclass = 1;
+                    info->family = AF_INET;
                     info->valid = 1;
                 }
             } else if (c->cmsg_level == IPPROTO_IPV6) {
@@ -352,6 +368,8 @@ int port_socket_recv_meta(int fd, void *buffer, size_t length, int flags,
                     info->valid = 1;
                 } else if (c->cmsg_type == IPV6_TCLASS && payload >= 4) {
                     info->tclass = (uint8_t)*(int *)data;
+                    info->has_tclass = 1;
+                    info->family = A20_LINUX_AF_INET6;
                     info->valid = 1;
                 }
             }
@@ -363,12 +381,12 @@ int port_socket_recv_meta(int fd, void *buffer, size_t length, int flags,
 
 int port_socket_send_control(int fd, const void *buffer, size_t length,
                              int flags, const void *address,
-                             size_t address_length, uint32_t ifindex,
-                             const uint8_t source_v4[4])
+                             size_t address_length,
+                             const uint8_t source_v4[4], int tos)
 {
     struct iovec iov = { .iov_base = (void *)buffer, .iov_len = length };
-    struct msghdr msg;
-    uint8_t control[128];
+    struct port_linux_msghdr msg;
+    _Alignas(uint64_t) uint8_t control[128];
     memset(&msg, 0, sizeof(msg));
     memset(control, 0, sizeof(control));
     msg.msg_name = (void *)address;
@@ -376,7 +394,7 @@ int port_socket_send_control(int fd, const void *buffer, size_t length,
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control;
-    msg.msg_controllen = sizeof(control);
+    msg.msg_controllen = 0;
 
     /* ff_sendmsg() is F-Stack's Linux-facing entry point: it reads the
      * control buffer with Linux cmsghdr layout (8-byte length, level at 8,
@@ -384,36 +402,32 @@ int port_socket_send_control(int fd, const void *buffer, size_t length,
      * it a FreeBSD cmsghdr made the translator read the length from the wrong
      * offset and the send never returned.  IPv4 source selection has no
      * translation entry, so the type is the FreeBSD IP_SENDSRCADDR value and
-     * the payload is copied verbatim; IPv6 uses Linux's IPV6_PKTINFO, which
-     * the translator maps to the FreeBSD constant. */
+     * the payload is copied verbatim. */
     struct send_cmsg_linux {
         uint64_t cmsg_len;
         int cmsg_level;
         int cmsg_type;
     } *c = (struct send_cmsg_linux *)(void *)control;
-    int family = address ? ((const struct sockaddr *)address)->sa_family
-                         : AF_UNSPEC;
-    if (family == AF_INET && source_v4 && (source_v4[0] || source_v4[1] ||
-                                           source_v4[2] || source_v4[3])) {
+    if (source_v4 && (source_v4[0] || source_v4[1] ||
+                      source_v4[2] || source_v4[3])) {
         c->cmsg_level = IPPROTO_IP;
         c->cmsg_type = IP_SENDSRCADDR;
         c->cmsg_len = sizeof(*c) + sizeof(struct in_addr); /* 20 */
         memcpy(control + sizeof(*c), source_v4, sizeof(struct in_addr));
         msg.msg_controllen = sizeof(*c) + 8; /* CMSG_SPACE(4) in Linux */
-    } else if (family == AF_INET6 && ifindex) {
-        c->cmsg_level = IPPROTO_IPV6;
-        c->cmsg_type = 50; /* Linux IPV6_PKTINFO */
-        c->cmsg_len = sizeof(*c) + sizeof(struct in6_pktinfo);
-        struct in6_pktinfo *pi = (struct in6_pktinfo *)(void *)(control + sizeof(*c));
-        memset(pi, 0, sizeof(*pi));
-        pi->ipi6_ifindex = (unsigned)ifindex;
-        msg.msg_controllen = sizeof(*c) + ((sizeof(struct in6_pktinfo) + 7) & ~7u);
-    } else {
-        msg.msg_control = NULL;
-        msg.msg_controllen = 0;
     }
+    if (tos >= 0) {
+        c = (struct send_cmsg_linux *)(void *)(control + msg.msg_controllen);
+        c->cmsg_level = IPPROTO_IP;
+        c->cmsg_type = 1; /* Linux IP_TOS, translated to FreeBSD IP_TOS. */
+        c->cmsg_len = sizeof(*c) + 1;
+        *((uint8_t *)(c + 1)) = (uint8_t)tos;
+        msg.msg_controllen += sizeof(*c) + 8;
+    }
+    if (!msg.msg_controllen)
+        msg.msg_control = NULL;
 
-    ssize_t sent = ff_sendmsg(fd, &msg, flags);
+    ssize_t sent = ff_sendmsg(fd, (const struct msghdr *)(const void *)&msg, flags);
     return sent < 0 ? -port_linux_errno(port_last_error()) : (int)sent;
 }
 

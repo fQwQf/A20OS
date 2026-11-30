@@ -3,10 +3,13 @@
 #include "net/backend.h"
 #include "net/socket_file_state.h"
 #include "proc/userns.h"
+#include "proc/pidns.h"
+#include "proc/signal.h"
 #include "ipc/ipc.h"
 #include "net/stack.h"
 #include "core/consts.h"
 #include "core/klog.h"
+#include "core/ioctl.h"
 #include "core/string.h"
 #include "fs/file.h"
 #include "fs/fdtable.h"
@@ -204,6 +207,19 @@ static size_t net_vfile_notify_sources(vfile_t *vf, short events,
 #endif
 
 static int net_vfile_ioctl(vfile_t *vf, unsigned long req, void *arg) {
+    if (req == FIOASYNC) {
+        net_socket_t *s = vf->priv;
+        if (!s || s->domain != AF_UNIX)
+            return -EOPNOTSUPP;
+        int enabled;
+        if (copy_from_user(&enabled, arg, sizeof(enabled)) < 0)
+            return -EFAULT;
+        if (enabled)
+            __atomic_fetch_or(&vf->flags, O_ASYNC, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_and(&vf->flags, ~O_ASYNC, __ATOMIC_RELAXED);
+        return 0;
+    }
     return net_inet_interface_ioctl(vf ? vf->priv : NULL, req, arg);
 }
 
@@ -223,6 +239,75 @@ static vfile_ops_t g_net_ops = {
 int net_is_socket_vfile(struct vfile *vf)
 {
     return vf && vf->ops == &g_net_ops && vf->priv;
+}
+
+/* Resolve in the setter's PID namespace and retain the identity across PID
+ * reuse. A notification checks the saved owner credentials again after exec. */
+int net_socket_set_async_owner(vfile_t *vf, int type, int pid)
+{
+    if (!net_is_socket_vfile(vf))
+        return 0;
+    net_socket_t *s = vf->priv;
+    if (s->domain != AF_UNIX)
+        return 0;
+    if (pid && type == F_OWNER_PGRP)
+        return -EOPNOTSUPP;
+
+    task_t *setter = proc_current();
+    task_t *target = pid ? proc_find_get_user(pid) : NULL;
+    if (pid && !target)
+        return -ESRCH;
+    int uid = setter ? setter->cred.uid : -1;
+    int euid = setter ? setter->cred.euid : -1;
+    if (target && (!setter ||
+        (userns_task_own(setter) != userns_task_own(target)) ||
+        a20_signal_kill_permission(euid == 0, uid, euid,
+                                   target->cred.uid, target->cred.suid) < 0)) {
+        proc_put(target);
+        return -EPERM;
+    }
+    uint64_t flags = net_sock_lock(s);
+    task_t *old = s->async_owner;
+    s->async_owner = target;
+    s->async_uid = uid;
+    s->async_euid = euid;
+    vf->owner_type = type;
+    vf->owner_pid = pid;
+    net_sock_unlock(s, flags);
+    if (old)
+        proc_put(old);
+    return 1;
+}
+
+/* Called after publishing a readable local socket and dropping socket locks. */
+void a20_net_unix_notify_async(void *socket)
+{
+    net_socket_t *s = socket;
+    uint64_t flags = net_sock_lock(s);
+    vfile_t *vf = s->vf;
+    task_t *owner = NULL;
+    int signum = SIGIO;
+    bool thread = false;
+    if (s->async_owner && vf &&
+        (__atomic_load_n(&vf->flags, __ATOMIC_RELAXED) & O_ASYNC)) {
+        task_t *target = s->async_owner;
+        if (a20_signal_kill_permission(s->async_euid == 0,
+                                       s->async_uid, s->async_euid,
+                                       target->cred.uid, target->cred.suid) == 0)
+            owner = proc_get(target);
+        int configured = __atomic_load_n(&vf->owner_signal, __ATOMIC_RELAXED);
+        if (configured)
+            signum = configured;
+        thread = vf->owner_type == F_OWNER_TID;
+    }
+    net_sock_unlock(s, flags);
+    if (owner) {
+        if (thread)
+            (void)signal_send_thread_task(owner, signum);
+        else
+            (void)signal_send_task(owner, signum);
+        proc_put(owner);
+    }
 }
 
 int net_socket_stat_vfile(struct vfile *vf, kstat_t *st)
@@ -473,6 +558,15 @@ int net_socket_close_file(vfile_t *vf)
     net_close_view_t v;
     if (!vf)
         return 0;
+    net_socket_t *s = vf->priv;
+    if (s && s->domain == AF_UNIX) {
+        uint64_t flags = net_sock_lock(s);
+        task_t *owner = s->async_owner;
+        s->async_owner = NULL;
+        net_sock_unlock(s, flags);
+        if (owner)
+            proc_put(owner);
+    }
     proc_wake_q_init(&wake_q);
     a20_net_close_view_init(vf->priv, &v);
     v.vf_priv = &vf->priv;

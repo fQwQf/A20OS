@@ -50,6 +50,7 @@ const NLMSG_ERROR: u16 = 2;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
+const RTM_SETLINK: u16 = 19;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_GETADDR: u16 = 22;
@@ -67,6 +68,14 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_OPERSTATE: u16 = 5;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_NET_NS_PID: u16 = 19;
+const IFLA_NET_NS_FD: u16 = 20;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const VETH_INFO_PEER: u16 = 1;
+const NLRT_IF_VETH: u32 = 2;
+const NLRT_IF_DUMMY: u32 = 3;
 
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
@@ -98,6 +107,7 @@ const EAGAIN: i32 = 11;
 const EINVAL: i32 = 22;
 const EEXIST: i32 = 17;
 const ENOSYS: i32 = 38;
+#[cfg(test)]
 const ENODEV: i32 = 19;
 const EOPNOTSUPP: i32 = 95;
 const EPROTONOSUPPORT: i32 = 93;
@@ -315,24 +325,36 @@ unsafe extern "C" {
     fn a20_net_netlink_class_put(cdev: *mut c_void);
     fn a20_net_netlink_addr6_snapshot(ns: *mut c_void, out: *mut NlrtAddr6, max: i32) -> i32;
     fn a20_net_netlink_snapshot(ns: *mut c_void, out: *mut NlrtLink, max: i32) -> i32;
-    fn a20_net_route_add(dst: u32, prefix: u8, ifindex: u16) -> i32;
-    fn a20_net_route_del(dst: u32, prefix: u8, ifindex: u16) -> i32;
     fn a20_net_netlink_event_index(events: *const c_void, i: i32) -> u32;
-    fn a20_net_netlink_if_set_mtu(ifindex: u32, mtu: u16) -> i32;
-    fn a20_net_netlink_if_set_flags(ifindex: u32, value: u32, mask: u32) -> i32;
-    fn a20_net_netlink_if_get_addr(ifindex: u32, ip: *mut u8, mask: *mut u8,
-                                   gw: *mut u8) -> i32;
+    fn a20_net_netlink_if_set_mtu_ns(ns: *mut c_void, ifindex: u32, mtu: u16) -> i32;
+    fn a20_net_netlink_if_set_flags_ns(ns: *mut c_void, ifindex: u32,
+                                       value: u32, mask: u32) -> i32;
+    fn a20_net_netlink_if_get_addr_ns(ns: *mut c_void, ifindex: u32,
+                                      ip: *mut u8, mask: *mut u8,
+                                      gw: *mut u8) -> i32;
+    fn a20_net_netlink_if_set_addr_ns(ns: *mut c_void, ifindex: u32,
+                                      ip: *const u8, mask: *const u8,
+                                      gw: *const u8) -> i32;
+    fn a20_net_netlink_link_add(ns: *mut c_void, name: *const u8, kind: u32,
+                                peer_name: *const u8, index_out: *mut u32,
+                                peer_index_out: *mut u32) -> i32;
+    fn a20_net_netlink_link_del(ns: *mut c_void, ifindex: u32) -> i32;
+    fn a20_net_netlink_link_move(ns: *mut c_void, ifindex: u32, target_fd: i32,
+                                 target_pid: i32, new_index: *mut u32) -> i32;
+    fn a20_net_netlink_route_ns_update(ns: *mut c_void, route: *const RouteV4,
+                                       remove: i32, flags: u32) -> i32;
+    fn a20_net_netlink_route_ns_snapshot(ns: *mut c_void, out: *mut RouteV4,
+                                         capacity: u32) -> u32;
+    fn a20_net_netlink_route_ns_query(ns: *mut c_void, source: u32,
+                                      destination: u32, mark: u32,
+                                      out: *mut RouteV4) -> i32;
     fn net_stack_policy_update_v4(route: *const RouteV4, remove: i32, flags: u32) -> i32;
     fn net_stack_route_update_v4(dst: *const u8, prefix: u8,
                                  gateway: *const u8, ifindex: u16,
                                  remove: i32) -> i32;
-    fn a20_net_netlink_if_set_addr(ifindex: u32, ip: *const u8, mask: *const u8,
-                                   gw: *const u8) -> i32;
     fn a20_net_netlink_if_set_addr6(ifindex: u32, addr: *const u8, prefixlen: u8,
                                    valid: u32, preferred: u32, exclusive: i32) -> i32;
     fn a20_net_netlink_if_del_addr6(ifindex: u32, addr: *const u8) -> i32;
-    fn a20_net_netlink_loopback_mtu(ns: *mut c_void, value: u32, set: i32) -> u32;
-    fn a20_net_netlink_loopback_up(ns: *mut c_void, value: u32, set: i32) -> u32;
     fn a20_net_netlink_klog_uevent(action: *const i8, subsystem: *const i8,
                                    name: *const i8, major: u32, minor: u32,
                                    delivered: i32);
@@ -834,6 +856,12 @@ pub unsafe extern "C" fn a20_net_netlink_uevent_send(requester: *mut c_void,
     if *rv.domain != AF_NETLINK as i32 || *rv.protocol != NETLINK_KOBJECT_UEVENT {
         return -EPROTONOSUPPORT;
     }
+    /* uevent injection drives udev: replaying the published set or emitting a
+     * class event is a system-wide control-plane action.  Netlink socket
+     * creation alone must not confer it. */
+    if a20_net_netlink_capable(*rv.net_ns) == 0 {
+        return -EPERM;
+    }
     if buf.is_null() || len == 0 || len > UEVENT_MSG_MAX {
         return -EINVAL;
     }
@@ -1295,9 +1323,13 @@ unsafe fn apply_rule6(msg_type: u16, h: &RtMsg, attrs: &[u8]) -> i32 {
     net_stack_rule_update_v6(&rule, remove as i32)
 }
 
-unsafe fn apply_route(msg_type: u16, flags: u16, body: *const u8, attrs: &[u8]) -> i32 {
+unsafe fn apply_route(ns: *mut c_void, msg_type: u16, flags: u16,
+                      body: *const u8, attrs: &[u8]) -> i32 {
     let rt = ptr::read_unaligned(body as *const RtMsg);
     if rt.family as i32 == AF_INET6 {
+        if a20_net_netlink_ns_initial(ns) == 0 {
+            return -EOPNOTSUPP;
+        }
         return apply_route6(msg_type, flags, &rt, attrs);
     }
     if rt.family as i32 != AF_INET {
@@ -1352,7 +1384,8 @@ unsafe fn apply_route(msg_type: u16, flags: u16, body: *const u8, attrs: &[u8]) 
         let mut ip = [0u8; 4];
         let mut mask = [0u8; 4];
         let mut gw = [0u8; 4];
-        let rc = a20_net_netlink_if_get_addr(
+        let rc = a20_net_netlink_if_get_addr_ns(
+            ns,
             r.ifindex,
             ip.as_mut_ptr(),
             mask.as_mut_ptr(),
@@ -1361,6 +1394,13 @@ unsafe fn apply_route(msg_type: u16, flags: u16, body: *const u8, attrs: &[u8]) 
         if rc < 0 {
             return rc;
         }
+    }
+    if a20_net_netlink_ns_initial(ns) == 0 {
+        /* The namespace's software FIB is the only route database here; the
+         * initial namespace's policy FIB and backend RIB must not be touched. */
+        return a20_net_netlink_route_ns_update(
+            ns, &r, (msg_type == RTM_DELROUTE) as i32, update_flags,
+        );
     }
     if r.table != RT_TABLE_MAIN {
         let rc = net_stack_policy_update_v4(&r, (msg_type == RTM_DELROUTE) as i32, update_flags);
@@ -1629,7 +1669,8 @@ impl RouteQuery {
 }
 /* Validate/copy routing data before locking the requesting socket. Error
  * returns must never strand a socket lock or call the backend under it. */
-unsafe fn route_query_values(body: *const u8, len: usize, dump: bool) -> Result<RouteQuery, i32> {
+unsafe fn route_query_values(ns: *mut c_void, body: *const u8, len: usize,
+                             dump: bool) -> Result<RouteQuery, i32> {
     let mut q = RouteQuery::empty();
     let mut dst = 0;
     let mut src = 0;
@@ -1649,8 +1690,15 @@ unsafe fn route_query_values(body: *const u8, len: usize, dump: bool) -> Result<
             return Err(-EINVAL);
         }
     }
+    let per_netns = a20_net_netlink_ns_initial(ns) == 0;
     if dump {
-        let n = a20_net_route_snapshot_v4(q.routes.as_mut_ptr(), q.routes.len() as u32) as usize;
+        let n = if per_netns {
+            a20_net_netlink_route_ns_snapshot(ns, q.routes.as_mut_ptr(),
+                                              q.routes.len() as u32) as usize
+        } else {
+            a20_net_route_snapshot_v4(q.routes.as_mut_ptr(),
+                                      q.routes.len() as u32) as usize
+        };
         for i in 0..n {
             let r = q.routes[i];
             if q.table == 0 || q.table == r.table {
@@ -1662,7 +1710,13 @@ unsafe fn route_query_values(body: *const u8, len: usize, dump: bool) -> Result<
         if q.table != 0 {
             return Err(-EOPNOTSUPP);
         }
-        q.count = (a20_net_route_query_v4(src, dst, 0, q.routes.as_mut_ptr()) == 1) as usize;
+        q.count = if per_netns {
+            (a20_net_netlink_route_ns_query(ns, src, dst, 0,
+                                            q.routes.as_mut_ptr()) == 1) as usize
+        } else {
+            (a20_net_route_query_v4(src, dst, 0,
+                                    q.routes.as_mut_ptr()) == 1) as usize
+        };
     }
     Ok(q)
 }
@@ -1731,15 +1785,13 @@ unsafe fn rule_dump(requester: *mut c_void, req: &NlMsghdr, len: usize, family: 
         return -EOPNOTSUPP;
     }
     let v = view_of(requester);
-    if a20_net_netlink_ns_initial(*v.net_ns) == 0 {
-        return -EOPNOTSUPP;
-    }
+    let per_netns = a20_net_netlink_ns_initial(*v.net_ns) == 0;
     let mut rules = [RuleV4::default(); 16];
     let mut rules6 = [RuleV6::default(); 16];
-    let n4 = if family == AF_INET6 { 0 } else {
+    let n4 = if per_netns || family == AF_INET6 { 0 } else {
         a20_net_rule_snapshot_v4(rules.as_mut_ptr(), rules.len() as u32) as usize
     };
-    let n6 = if family == AF_INET { 0 } else {
+    let n6 = if per_netns || family == AF_INET { 0 } else {
         net_stack_rule_snapshot_v6(rules6.as_mut_ptr(), rules6.len() as u32) as usize
     };
     let mut flags = 0;
@@ -1846,9 +1898,118 @@ unsafe fn enqueue_ack(requester: *mut c_void, req: &NlMsghdr, portid: u32) {
                             NET_SOCKADDR_NL_SIZE);
 }
 
-unsafe fn apply_newlink(ns: *mut c_void, ifi: &IfInfoMsg, attrs: &[u8]) -> i32 {
-    if ifi.index <= 0 {
+fn copy_ifname(payload: &[u8], out: &mut [u8; A20_NETNS_NAME_MAX]) -> bool {
+    let mut len = payload.len();
+    while len > 0 && payload[len - 1] == 0 {
+        len -= 1;
+    }
+    if len == 0 || len >= out.len() || payload[..len].contains(&0) {
+        return false;
+    }
+    out[..len].copy_from_slice(&payload[..len]);
+    out[len] = 0;
+    true
+}
+
+const A20_NETNS_NAME_MAX: usize = 16;
+
+/* RTM_NEWLINK with index 0 creates a software interface.  Only a non-initial
+ * network namespace has an interface table to add it to; the initial
+ * namespace's netifs belong to the real backend and are not hot-pluggable
+ * through this skeleton. */
+unsafe fn apply_link_create(ns: *mut c_void, attrs: &[u8]) -> i32 {
+    if a20_net_netlink_ns_initial(ns) != 0 {
+        return -EOPNOTSUPP;
+    }
+    let mut name = [0u8; A20_NETNS_NAME_MAX];
+    let mut peer = [0u8; A20_NETNS_NAME_MAX];
+    let mut have_name = false;
+    let mut have_peer = false;
+    let mut kind = 0u32;
+    let mut it = AttrIter::new(attrs);
+    while let Some((type_, payload)) = it.next() {
+        match type_ {
+            IFLA_IFNAME => {
+                if !copy_ifname(payload, &mut name) {
+                    return -EINVAL;
+                }
+                have_name = true;
+            }
+            IFLA_LINKINFO => {
+                let mut li = AttrIter::new(payload);
+                while let Some((lt, lp)) = li.next() {
+                    match lt {
+                        IFLA_INFO_KIND => {
+                            /* Linux carries the kind as a NUL-terminated
+                             * string; iproute2 includes the terminator. */
+                            let name = lp.strip_suffix(&[0]).unwrap_or(lp);
+                            kind = if name == b"veth" {
+                                NLRT_IF_VETH
+                            } else if name == b"dummy" {
+                                NLRT_IF_DUMMY
+                            } else {
+                                return -EOPNOTSUPP;
+                            };
+                        }
+                        IFLA_INFO_DATA => {
+                            let mut di = AttrIter::new(lp);
+                            while let Some((dt, dp)) = di.next() {
+                                if dt != VETH_INFO_PEER {
+                                    continue;
+                                }
+                                /* VETH_INFO_PEER starts with one ifinfomsg. */
+                                if dp.len() < core::mem::size_of::<IfInfoMsg>() {
+                                    return -EINVAL;
+                                }
+                                let mut pi = AttrIter::new(
+                                    &dp[core::mem::size_of::<IfInfoMsg>()..],
+                                );
+                                while let Some((pt, pp)) = pi.next() {
+                                    if pt == IFLA_IFNAME {
+                                        if !copy_ifname(pp, &mut peer) {
+                                            return -EINVAL;
+                                        }
+                                        have_peer = true;
+                                    }
+                                }
+                                if pi.bad {
+                                    return -EINVAL;
+                                }
+                            }
+                            if di.bad {
+                                return -EINVAL;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if li.bad {
+                    return -EINVAL;
+                }
+            }
+            _ => {}
+        }
+    }
+    if it.bad || !have_name || kind == 0 {
         return -EINVAL;
+    }
+    if kind == NLRT_IF_VETH && !have_peer {
+        return -EINVAL;
+    }
+    let mut index = 0u32;
+    let mut peer_index = 0u32;
+    a20_net_netlink_link_add(ns, name.as_ptr(), kind, peer.as_ptr(),
+                             &mut index, &mut peer_index)
+}
+
+unsafe fn apply_newlink(ns: *mut c_void, msg_type: u16, ifi: &IfInfoMsg,
+                        attrs: &[u8]) -> i32 {
+    if ifi.index <= 0 {
+        return if msg_type == RTM_NEWLINK {
+            apply_link_create(ns, attrs)
+        } else {
+            -EINVAL
+        };
     }
     let ifindex = ifi.index as u32;
     /* IFF_UP is the only flag a netif here can be told about. */
@@ -1857,24 +2018,51 @@ unsafe fn apply_newlink(ns: *mut c_void, ifi: &IfInfoMsg, attrs: &[u8]) -> i32 {
     }
     let mut have_mtu = false;
     let mut mtu = 0u32;
+    let mut move_fd: Option<i32> = None;
+    let mut move_pid: Option<i32> = None;
     let mut it = AttrIter::new(attrs);
     while let Some((type_, payload)) = it.next() {
-        if type_ == IFLA_MTU {
-            if payload.len() != 4 {
-                return -EINVAL;
+        match type_ {
+            IFLA_MTU => {
+                mtu = match attr_u32(payload) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                have_mtu = true;
             }
-            mtu = u32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            have_mtu = true;
-        } else if type_ == IFLA_OPERSTATE {
-            /* Carrier belongs to the driver, which re-derives it on every poll;
-             * a user-written operstate would be reverted on the next tick. */
-            return -EOPNOTSUPP;
+            IFLA_OPERSTATE => {
+                /* Carrier belongs to the driver, which re-derives it on every
+                 * poll; a user-written operstate would be reverted. */
+                return -EOPNOTSUPP;
+            }
+            IFLA_NET_NS_FD => {
+                move_fd = match attr_u32(payload) {
+                    Ok(v) => Some(v as i32),
+                    Err(e) => return e,
+                };
+            }
+            IFLA_NET_NS_PID => {
+                move_pid = match attr_u32(payload) {
+                    Ok(v) => Some(v as i32),
+                    Err(e) => return e,
+                };
+            }
+            _ => {}
         }
     }
     if it.bad {
         return -EINVAL;
     }
-    if have_mtu && (mtu < NLRT_MIN_MTU || mtu > 0xffff) {
+    if move_fd.is_some() || move_pid.is_some() {
+        if have_mtu || (ifi.change & NLRT_IF_FLAGS_UP) != 0 {
+            return -EOPNOTSUPP;
+        }
+        let mut moved = 0u32;
+        return a20_net_netlink_link_move(
+            ns, ifindex, move_fd.unwrap_or(-1), move_pid.unwrap_or(-1), &mut moved,
+        );
+    }
+    if have_mtu && (mtu < NLRT_MIN_MTU || mtu > 0x10000) {
         return -EINVAL;
     }
     let want_up = if ifi.change & NLRT_IF_FLAGS_UP != 0 {
@@ -1883,31 +2071,31 @@ unsafe fn apply_newlink(ns: *mut c_void, ifi: &IfInfoMsg, attrs: &[u8]) -> i32 {
         0
     };
 
-    if a20_net_netlink_ns_initial(ns) == 0 {
-        if ifindex != 1 {
-            return -ENODEV;
-        }
-        if have_mtu {
-            a20_net_netlink_loopback_mtu(ns, mtu, 1);
-        }
-        if ifi.change & NLRT_IF_FLAGS_UP != 0 {
-            a20_net_netlink_loopback_up(ns, want_up, 1);
-        }
-        return 0;
-    }
+    /* The namespace comes from the netlink socket, not from the caller's
+     * current task: a socket created in one namespace must not mutate another
+     * namespace's interface after setns. */
     let mut rc = 0;
     if have_mtu {
-        rc = a20_net_netlink_if_set_mtu(ifindex, mtu as u16);
+        rc = a20_net_netlink_if_set_mtu_ns(ns, ifindex, mtu as u16);
         if rc < 0 {
             return rc;
         }
     }
     if ifi.change & NLRT_IF_FLAGS_UP != 0 {
-        rc = a20_net_netlink_if_set_flags(ifindex,
-                                          if want_up != 0 { NLRT_IF_FLAGS_UP } else { 0 },
-                                          NLRT_IF_FLAGS_UP);
+        rc = a20_net_netlink_if_set_flags_ns(
+            ns, ifindex,
+            if want_up != 0 { NLRT_IF_FLAGS_UP } else { 0 },
+            NLRT_IF_FLAGS_UP,
+        );
     }
     rc
+}
+
+unsafe fn apply_dellink(ns: *mut c_void, ifi: &IfInfoMsg) -> i32 {
+    if ifi.index <= 0 {
+        return -EINVAL;
+    }
+    a20_net_netlink_link_del(ns, ifi.index as u32)
 }
 
 unsafe fn apply_addr6(msg_type: u16, flags: u16, ifa: &IfAddrMsg, attrs: &[u8]) -> i32 {
@@ -1973,9 +2161,14 @@ unsafe fn apply_addr6(msg_type: u16, flags: u16, ifa: &IfAddrMsg, attrs: &[u8]) 
                                  valid, preferred, (flags & NLM_F_EXCL != 0) as i32)
 }
 
-unsafe fn apply_addr(msg_type: u16, flags: u16, ifa: &IfAddrMsg,
-                     attrs: &[u8]) -> i32 {
+unsafe fn apply_addr(ns: *mut c_void, msg_type: u16, flags: u16,
+                     ifa: &IfAddrMsg, attrs: &[u8]) -> i32 {
     if ifa.family as i32 == AF_INET6 {
+        /* The skeleton has no per-namespace IPv6 address table; forwarding
+         * this to the initial backend would mutate another namespace. */
+        if a20_net_netlink_ns_initial(ns) == 0 {
+            return -EOPNOTSUPP;
+        }
         return apply_addr6(msg_type, flags, ifa, attrs);
     }
     if ifa.family as i32 != AF_INET {
@@ -2028,8 +2221,9 @@ unsafe fn apply_addr(msg_type: u16, flags: u16, ifa: &IfAddrMsg,
     let mut cur = [0u8; 4];
     let mut cur_mask = [0u8; 4];
     let mut cur_gw = [0u8; 4];
-    let rc = a20_net_netlink_if_get_addr(ifindex, cur.as_mut_ptr(),
-                                         cur_mask.as_mut_ptr(), cur_gw.as_mut_ptr());
+    let rc = a20_net_netlink_if_get_addr_ns(ns, ifindex, cur.as_mut_ptr(),
+                                            cur_mask.as_mut_ptr(),
+                                            cur_gw.as_mut_ptr());
     if rc < 0 {
         return rc;
     }
@@ -2038,8 +2232,8 @@ unsafe fn apply_addr(msg_type: u16, flags: u16, ifa: &IfAddrMsg,
             return -EADDRNOTAVAIL;
         }
         let none = [0u8; 4];
-        return a20_net_netlink_if_set_addr(ifindex, none.as_ptr(),
-                                           ptr::null(), ptr::null());
+        return a20_net_netlink_if_set_addr_ns(ns, ifindex, none.as_ptr(),
+                                              ptr::null(), ptr::null());
     }
     if !ip4_isany(&cur) && flags & NLM_F_EXCL != 0 {
         return -EEXIST;
@@ -2053,7 +2247,8 @@ unsafe fn apply_addr(msg_type: u16, flags: u16, ifa: &IfAddrMsg,
     for i in 0..ifa.prefixlen as usize {
         mask[i / 8] |= 0x80u8 >> (i % 8);
     }
-    a20_net_netlink_if_set_addr(ifindex, want.as_ptr(), mask.as_ptr(), ptr::null())
+    a20_net_netlink_if_set_addr_ns(ns, ifindex, want.as_ptr(), mask.as_ptr(),
+                                   ptr::null())
 }
 
 #[no_mangle]
@@ -2093,7 +2288,9 @@ pub unsafe extern "C" fn a20_net_netlink_route_request(requester: *mut c_void,
      * 17-byte rtgenmsg form.  The dump replies below are built from the
      * interface snapshot, never from these request fields, so accepting the
      * short form loses nothing. */
-    let want = if type_ == RTM_NEWLINK {
+    let want = if type_ == RTM_NEWLINK || type_ == RTM_SETLINK
+        || type_ == RTM_DELLINK
+    {
         core::mem::size_of::<IfInfoMsg>()
     } else if type_ == RTM_NEWADDR || type_ == RTM_DELADDR {
         core::mem::size_of::<IfAddrMsg>()
@@ -2118,7 +2315,8 @@ pub unsafe extern "C" fn a20_net_netlink_route_request(requester: *mut c_void,
     }
 
     /* Write requests run before any reply is built and hold no lock. */
-    if type_ == RTM_NEWLINK || type_ == RTM_NEWADDR || type_ == RTM_DELADDR
+    if type_ == RTM_NEWLINK || type_ == RTM_SETLINK || type_ == RTM_DELLINK
+        || type_ == RTM_NEWADDR || type_ == RTM_DELADDR
         || type_ == RTM_NEWROUTE || type_ == RTM_DELROUTE
         || type_ == RTM_NEWRULE || type_ == RTM_DELRULE
     {
@@ -2131,19 +2329,17 @@ pub unsafe extern "C" fn a20_net_netlink_route_request(requester: *mut c_void,
         let body = (buf as *const u8).add(hdr_size);
         let blen = req.len as usize - hdr_size - want;
         let attrs = core::slice::from_raw_parts(body.add(want), blen);
-        let rc = if type_ == RTM_NEWLINK {
+        let rc = if type_ == RTM_NEWLINK || type_ == RTM_SETLINK {
             let ifi = ptr::read_unaligned(body as *const IfInfoMsg);
-            apply_newlink(*rv.net_ns, &ifi, attrs)
+            apply_newlink(*rv.net_ns, type_, &ifi, attrs)
+        } else if type_ == RTM_DELLINK {
+            let ifi = ptr::read_unaligned(body as *const IfInfoMsg);
+            apply_dellink(*rv.net_ns, &ifi)
         } else if type_ == RTM_NEWADDR || type_ == RTM_DELADDR {
-            if a20_net_netlink_ns_initial(*rv.net_ns) == 0 {
-                -EOPNOTSUPP
-            } else {
-                let ifa = ptr::read_unaligned(body as *const IfAddrMsg);
-                apply_addr(type_, req.flags, &ifa, attrs)
-            }
+            let ifa = ptr::read_unaligned(body as *const IfAddrMsg);
+            apply_addr(*rv.net_ns, type_, req.flags, &ifa, attrs)
         } else if type_ == RTM_NEWROUTE || type_ == RTM_DELROUTE {
-            if a20_net_netlink_ns_initial(*rv.net_ns) == 0 { -EOPNOTSUPP }
-            else { apply_route(type_, req.flags, body, attrs) }
+            apply_route(*rv.net_ns, type_, req.flags, body, attrs)
         } else {
             if a20_net_netlink_ns_initial(*rv.net_ns) == 0 { -EOPNOTSUPP }
             else { apply_rule(type_,body,attrs) }
@@ -2189,10 +2385,10 @@ pub unsafe extern "C" fn a20_net_netlink_route_request(requester: *mut c_void,
     let mut from = [0u8; NET_SOCKADDR_NL_SIZE];
     ptr::write_unaligned(from.as_mut_ptr() as *mut u16, AF_NETLINK);
 
-    let route_query=if type_==RTM_GETROUTE && family!=AF_INET6
-        && a20_net_netlink_ns_initial(*rv.net_ns)!=0 {
+    let route_query=if type_==RTM_GETROUTE && family!=AF_INET6 {
         let body=(buf as *const u8).add(hdr_size);
-        match route_query_values(body,payload,req.flags & NLM_F_DUMP != 0) {
+        match route_query_values(*rv.net_ns, body, payload,
+                                 req.flags & NLM_F_DUMP != 0) {
             Ok(q)=>q,Err(e)=>return e,
         }
     } else {RouteQuery::empty()};
@@ -2851,13 +3047,64 @@ mod tests {
         T_EVENT_INDEX[i as usize]
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_netlink_if_set_mtu(_i: u32, _m: u16) -> i32 {
+    unsafe extern "C" fn a20_net_netlink_if_set_mtu_ns(_n: *mut c_void, _i: u32,
+                                                       _m: u16) -> i32 {
         T_SET_MTU += 1;
         0
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_netlink_if_set_flags(_i: u32, _v: u32, _m: u32) -> i32 {
+    unsafe extern "C" fn a20_net_netlink_if_set_flags_ns(_n: *mut c_void, _i: u32,
+                                                         _v: u32, _m: u32) -> i32 {
         T_SET_FLAGS += 1;
+        0
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_if_get_addr_ns(_n: *mut c_void, _i: u32,
+                                                        ip: *mut u8, _m: *mut u8,
+                                                        _g: *mut u8) -> i32 {
+        ptr::copy_nonoverlapping(T_GET_ADDR_IP.as_ptr(), ip, 4);
+        T_GET_ADDR_RC
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_if_set_addr_ns(_n: *mut c_void, _i: u32,
+                                                        _ip: *const u8,
+                                                        _m: *const u8,
+                                                        _g: *const u8) -> i32 {
+        0
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_link_add(_n: *mut c_void, _name: *const u8,
+                                                  _kind: u32, _peer: *const u8,
+                                                  _i: *mut u32, _p: *mut u32) -> i32 {
+        -EOPNOTSUPP
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_link_del(_n: *mut c_void, _i: u32) -> i32 {
+        -EOPNOTSUPP
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_link_move(_n: *mut c_void, _i: u32,
+                                                   _fd: i32, _pid: i32,
+                                                   _ni: *mut u32) -> i32 {
+        -EOPNOTSUPP
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_route_ns_update(_n: *mut c_void,
+                                                         _r: *const RouteV4,
+                                                         _remove: i32,
+                                                         _flags: u32) -> i32 {
+        0
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_route_ns_snapshot(_n: *mut c_void,
+                                                           _r: *mut RouteV4,
+                                                           _cap: u32) -> u32 {
+        0
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_netlink_route_ns_query(_n: *mut c_void, _s: u32,
+                                                        _d: u32, _m: u32,
+                                                        _r: *mut RouteV4) -> i32 {
         0
     }
     #[no_mangle]

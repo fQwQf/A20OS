@@ -4,11 +4,14 @@
 #include "ipc/ipc.h"
 
 static size_t g_vnode_live;
+static uint64_t g_vnode_generation;
 
 void vnode_ref_init(vnode_t *vn, int refs)
 {
     if (!vn)
         return;
+    vn->generation = __atomic_add_fetch(&g_vnode_generation, 1,
+                                        __ATOMIC_RELAXED);
     vn->cache_pages = NULL;
     vn->cache_dirty_pages = NULL;
     vn->cache_dirty_tail = NULL;

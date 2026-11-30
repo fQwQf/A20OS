@@ -5,6 +5,7 @@
 #include "net/lwip_stack.h"
 #include "net/lwip_stack_state.h"
 #include "net/stack.h"
+#include "net/netns.h"
 #include "proc/userns.h"
 #include "core/string.h"
 #include "core/stdio.h"
@@ -194,6 +195,18 @@ static int net_ifreq_put_addr(void *uarg, uint16_t family,
 
 static int net_vfile_ifreq_ioctl(void *uarg, unsigned long req)
 {
+    /* Configuration requests mutate the host interface; read-only requests
+     * (SIOCGIF*) do not.  The host stack is not owned by any subordinate user
+     * namespace, so authority is CAP_NET_ADMIN in the initial namespace. */
+    switch (req) {
+    case A20_SIOCSIFADDR: case A20_SIOCSIFNETMASK:
+    case A20_SIOCSIFMTU: case A20_SIOCSIFFLAGS:
+        if (!userns_capable(proc_current(), userns_init_ns(), CAP_NET_ADMIN))
+            return -EPERM;
+        break;
+    default:
+        break;
+    }
     struct a20_ifreq ifr;
     if (copy_from_user(&ifr, uarg, sizeof(ifr)) < 0) return -EFAULT;
     ifr.ifr_name[A20_IFNAMSIZ - 1] = 0;
@@ -271,52 +284,94 @@ static int net_vfile_ifreq_ioctl(void *uarg, unsigned long req)
 
 /* A newly created network namespace owns an initially-down loopback and no
  * physical NIC. The fd's namespace is used even after its owner calls setns. */
+static unsigned netns_if_flags(const a20_netns_iface_view_t *view)
+{
+    unsigned flags = 0;
+    if (view->flags & NLRT_IF_FLAGS_LOOPBACK)
+        flags |= A20_IFF_LOOPBACK;
+    if (view->flags & NLRT_IF_FLAGS_UP)
+        flags |= A20_IFF_UP;
+    if (view->flags & NLRT_IF_FLAGS_RUNNING)
+        flags |= A20_IFF_RUNNING;
+    return flags;
+}
+
+/* A newly created network namespace owns its own interface and route
+ * instances.  The initial namespace keeps the real backend; this path only
+ * ever sees states allocated by resource_ns.c. */
 static int net_namespace_ioctl(resource_namespace_t *ns, unsigned long req, void *uarg)
 {
+    if (!ns || !ns->netns)
+        return -ENODEV;
     if (req == A20_SIOCGIFCONF) {
         struct a20_ifconf ifc;
         if (copy_from_user(&ifc, uarg, sizeof(ifc)) < 0) return -EFAULT;
-        if (!ifc.ifc_buf) ifc.ifc_len = sizeof(struct a20_ifreq);
-        else if (ifc.ifc_len >= (int)sizeof(struct a20_ifreq)) {
-            struct a20_ifreq ifr = {0};
-            strcpy(ifr.ifr_name, "lo");
-            ifr.ifr_ifru.addr.sa_family = A20_AF_INET;
-            ifr.ifr_ifru.addr.sa_addr = 0x0100007f;
-            if (copy_to_user(ifc.ifc_buf, &ifr, sizeof(ifr)) < 0) return -EFAULT;
-            ifc.ifc_len = sizeof(ifr);
-        } else ifc.ifc_len = 0;
+        nl_link_out_t links[A20_NETNS_MAX_IFACES];
+        int n = a20_netns_snapshot(ns->netns, links, A20_NETNS_MAX_IFACES);
+        int room = ifc.ifc_len / (int)sizeof(struct a20_ifreq);
+        if (room > n) room = n;
+        if (room < 0) room = 0;
+        if (!ifc.ifc_buf) {
+            ifc.ifc_len = n * (int)sizeof(struct a20_ifreq);
+        } else {
+            for (int i = 0; i < room; i++) {
+                struct a20_ifreq out = {0};
+                strncpy(out.ifr_name, links[i].name, A20_IFNAMSIZ - 1);
+                out.ifr_ifru.addr.sa_family = A20_AF_INET;
+                if (links[i].has_ip)
+                    memcpy(&out.ifr_ifru.addr.sa_addr, links[i].ip, 4);
+                if (copy_to_user((char *)ifc.ifc_buf + i * sizeof(out), &out,
+                                 sizeof(out)) < 0)
+                    return -EFAULT;
+            }
+            ifc.ifc_len = room * (int)sizeof(struct a20_ifreq);
+        }
         return copy_to_user(uarg, &ifc, sizeof(ifc)) < 0 ? -EFAULT : 0;
     }
     struct a20_ifreq ifr;
     if (copy_from_user(&ifr, uarg, sizeof(ifr)) < 0) return -EFAULT;
     ifr.ifr_name[A20_IFNAMSIZ - 1] = 0;
+    uint32_t index = 0;
     if (req == A20_SIOCGIFNAME) {
-        int index; memcpy(&index, ifr.ifr_ifru.raw, sizeof(index));
-        if (index != 1) return -ENODEV;
-        strcpy(ifr.ifr_name, "lo");
+        int wanted; memcpy(&wanted, ifr.ifr_ifru.raw, sizeof(wanted));
+        if (wanted <= 0) return -ENODEV;
+        index = (uint32_t)wanted;
+    } else {
+        int rc = a20_netns_link_find(ns->netns, ifr.ifr_name, &index);
+        if (rc < 0) return rc;
+    }
+    a20_netns_iface_view_t view;
+    int rc = a20_netns_link_info(ns->netns, index, &view);
+    if (rc < 0) return rc;
+    if (req == A20_SIOCGIFNAME) {
+        strncpy(ifr.ifr_name, view.name, A20_IFNAMSIZ - 1);
+        ifr.ifr_name[A20_IFNAMSIZ - 1] = '\0';
         return copy_to_user(uarg, &ifr, sizeof(ifr)) < 0 ? -EFAULT : 0;
     }
-    if (strcmp(ifr.ifr_name, "lo")) return -ENODEV;
     uint32_t value = 0;
     switch (req) {
-    case A20_SIOCGIFINDEX: value = 1; break;
-    case A20_SIOCGIFMTU: value = __atomic_load_n(&ns->loopback_mtu, __ATOMIC_ACQUIRE); break;
+    case A20_SIOCGIFINDEX: value = view.index; break;
+    case A20_SIOCGIFMTU: value = view.mtu; break;
     case A20_SIOCGIFFLAGS:
-        value = 8 | (__atomic_load_n(&ns->loopback_up, __ATOMIC_ACQUIRE) ? A20_IFF_UP | A20_IFF_RUNNING : 0);
+        value = netns_if_flags(&view);
         return copy_to_user((char *)uarg + A20_IFNAMSIZ, &value, sizeof(short)) < 0 ? -EFAULT : 0;
-    case A20_SIOCGIFADDR: value = 0x0100007f; return net_ifreq_put_addr(uarg, A20_AF_INET, &value, 4);
-    case A20_SIOCGIFNETMASK: value = 0x000000ff; return net_ifreq_put_addr(uarg, A20_AF_INET, &value, 4);
-    case A20_SIOCGIFHWADDR: { uint8_t zero[6] = {0}; return net_ifreq_put_addr(uarg, 772, zero, 6); }
+    case A20_SIOCGIFADDR:
+        memcpy(&value, view.ip, 4);
+        return net_ifreq_put_addr(uarg, A20_AF_INET, &value, 4);
+    case A20_SIOCGIFNETMASK:
+        memcpy(&value, view.mask, 4);
+        return net_ifreq_put_addr(uarg, A20_AF_INET, &value, 4);
+    case A20_SIOCGIFHWADDR:
+        return net_ifreq_put_addr(uarg, 772, view.mac, 6);
     case A20_SIOCSIFFLAGS:
     case A20_SIOCSIFMTU:
         if (!userns_capable(proc_current(), ns->owner, CAP_NET_ADMIN)) return -EPERM;
         memcpy(&value, ifr.ifr_ifru.raw, req == A20_SIOCSIFFLAGS ? sizeof(short) : sizeof(int));
-        if (req == A20_SIOCSIFFLAGS) __atomic_store_n(&ns->loopback_up, !!(value & A20_IFF_UP), __ATOMIC_RELEASE);
-        else {
-            if (value < 68 || value > 65536) return -EINVAL;
-            __atomic_store_n(&ns->loopback_mtu, value, __ATOMIC_RELEASE);
-        }
-        return 0;
+        if (req == A20_SIOCSIFFLAGS)
+            return a20_netns_link_set_flags(ns->netns, index,
+                                            (value & A20_IFF_UP) ? NLRT_IF_FLAGS_UP : 0,
+                                            NLRT_IF_FLAGS_UP);
+        return a20_netns_link_set_mtu(ns->netns, index, value);
     default: return -EOPNOTSUPP;
     }
     return copy_to_user((char *)uarg + A20_IFNAMSIZ, &value, sizeof(value)) < 0 ? -EFAULT : 0;

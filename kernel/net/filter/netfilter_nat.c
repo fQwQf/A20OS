@@ -15,6 +15,7 @@
 #include "core/timer.h"
 
 #include "net/netfilter_nat_state.h"
+#include "security/audit.h"
 
 /* The host harness links this file without netfilter.c.  The strong
  * definition in netfilter.c wins in the kernel; this fallback keeps the
@@ -355,6 +356,9 @@ void netfilter_conntrack_set_timeouts(unsigned tcp_new_ms, unsigned tcp_est_ms,
                                       unsigned udp_ms)
 {
     a20_netfilter_ct_set_timeouts(net_ct_view(), tcp_new_ms, tcp_est_ms, udp_ms);
+    sec_audit_log(SEC_AUDIT_NETFILTER, 0,
+                  SEC_AUDIT_NETFILTER_CT_TIMEOUT,
+                  ((uint64_t)tcp_new_ms << 32) | udp_ms);
 }
 
 int netfilter_conntrack_count(void)
@@ -379,6 +383,9 @@ int netfilter_conntrack_inject(uint32_t src, uint32_t dst, uint16_t sport,
                                     proto, state);
     if (r == 0)
         netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, r < 0 ? r : 0,
+                  SEC_AUDIT_NETFILTER_CT_INJECT,
+                  ((uint64_t)src << 32) | dst);
     return r;
 }
 
@@ -391,6 +398,8 @@ void netfilter_conntrack_flush(void)
 {
     a20_netfilter_ct_flush(net_ct_view());
     netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, 0,
+                  SEC_AUDIT_NETFILTER_CT_FLUSH, 0);
 }
 
 void netfilter_conntrack_get_stats(net_conntrack_stats_t *out)
@@ -404,6 +413,8 @@ void netfilter_conntrack_set_enabled(int on)
     /* cton is also the explicit "track even with no rules" request; ctoff
      * stops new entries but leaves existing NAT bindings in force. */
     netfilter_busy_force(on);
+    sec_audit_log(SEC_AUDIT_NETFILTER, 0,
+                  SEC_AUDIT_NETFILTER_CT_ENABLE, on ? 1u : 0u);
 }
 
 int netfilter_conntrack_enabled(void)
@@ -449,6 +460,8 @@ int netfilter_nat_add_rule(const net_nat_rule_t *rule)
     spin_unlock_irqrestore(&g_netfilter_lock, flags);
     if (r == 0)
         netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, r < 0 ? r : 0,
+                  SEC_AUDIT_NETFILTER_NAT_ADD, (uint32_t)r);
     return r;
 }
 
@@ -459,6 +472,8 @@ int netfilter_nat_del_rule(unsigned index)
     spin_unlock_irqrestore(&g_netfilter_lock, flags);
     if (r == 0)
         netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, r < 0 ? r : 0,
+                  SEC_AUDIT_NETFILTER_NAT_DEL, (uint32_t)index);
     return r;
 }
 
@@ -468,6 +483,7 @@ void netfilter_nat_reset(void)
     a20_netfilter_nat_reset(net_ct_view());
     spin_unlock_irqrestore(&g_netfilter_lock, flags);
     netfilter_busy_refresh();
+    sec_audit_log(SEC_AUDIT_NETFILTER, 0, SEC_AUDIT_NETFILTER_NAT_RESET, 0);
 }
 
 int netfilter_nat_parse_rule(const char *line, size_t len,

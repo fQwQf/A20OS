@@ -72,6 +72,7 @@ struct device;
 #define NET_CAP_MULTI_QUEUE (1u << 20)  /* more than one RX/TX queue       */
 #define NET_CAP_OFFLOAD_SG (1u << 21)   /* scatter-gather transmit         */
 #define NET_CAP_RAW_IPV6_TX (1u << 23) /* wire IPv6 raw transmit */
+#define NET_CAP_IPV4_RECVTOS (1u << 24) /* IPv4 traffic-class ancillary data */
 #define NET_CAP_OFFLOAD_CSUM (1u << 22) /* checksum offload negotiated     */
 
 /* ------------------------------------------------------------------ *
@@ -174,7 +175,7 @@ typedef struct net_endpoint_ops {
     int (*udp_control)(struct net_socket *s, const void *buf, size_t len,
                        int flags, const void *addr, size_t addr_len,
                        const net_datagram_control_t *control);
-    int (*pmtu)(struct net_socket *s, int mode, int set);
+    int (*pmtu)(struct net_socket *s, int family, int mode, int set);
     int (*recverr)(struct net_socket *s, int enable);
     int (*raw_send)(struct net_socket *s, const void *buf, size_t len,
                     const void *addr, size_t addr_len, int hdrincl,

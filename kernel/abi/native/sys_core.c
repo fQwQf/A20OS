@@ -45,8 +45,12 @@
 #include "abi/native/types.h"
 #include "abi/native/errno.h"
 #include "abi/native/rights.h"
+#include "abi/native/resource.h"
 #include "abi/native/syscall_entry.h"
 #include "abi/native/startup.h"
+#include "security/mls.h"
+#include "security/biba.h"
+#include "security/landlock.h"
 #include "abi/linux/fcntl.h"
 #include "abi/linux/errno.h"
 #include "sys_validate.h"
@@ -72,6 +76,16 @@ int64_t a20_handle_install_at_temporal(struct a20_ht_internal *ht,
                                        uint32_t remaining_ops,
                                        uint32_t temporal_flags,
                                        uint8_t security_label);
+int64_t a20_handle_install_temporal_class(
+    struct a20_ht_internal *ht, void *object, uint16_t type,
+    a20_rights_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
+    uint32_t temporal_flags, uint8_t security_label,
+    uint16_t security_categories);
+int64_t a20_handle_install_at_temporal_class(
+    struct a20_ht_internal *ht, a20_handle_t slot, void *object,
+    uint16_t type, a20_rights_t rights, uint64_t expiry_tick,
+    uint32_t remaining_ops, uint32_t temporal_flags,
+    uint8_t security_label, uint16_t security_categories);
 int64_t a20_handle_lookup_internal(struct a20_ht_internal *ht, a20_handle_t h,
                                     uint16_t expected_type, a20_rights_t required_rights,
                                     a20_handle_entry_t *out);
@@ -85,6 +99,13 @@ void a20_object_ref(void *object, uint16_t type);
 void a20_object_release(void *object, uint16_t type);
 struct a20_ht_internal *task_get_a20_ht(task_t *t);
 uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
+uint16_t a20_ht_get_categories(struct a20_ht_internal *ht);
+void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
+uint32_t a20_ht_get_ceiling(struct a20_ht_internal *ht);
+void a20_ht_set_ceiling(struct a20_ht_internal *ht, uint8_t level,
+                        uint16_t categories);
+int a20_ht_set_clearance(struct a20_ht_internal *ht, uint8_t level,
+                         uint16_t categories);
 
 /* ===== Core (0x0000) ===== */
 
@@ -174,9 +195,10 @@ int64_t sys_a20_handle_dup(const a20_syscall_args_t *args)
     }
 
     a20_rights_t new_rights = kargs.rights_mask ? kargs.rights_mask : src.rights;
-    int64_t new_h = a20_handle_install_temporal(ht, src.object, src.type, new_rights,
+    int64_t new_h = a20_handle_install_temporal_class(ht, src.object, src.type, new_rights,
                                                 src.expiry_tick, src.remaining_ops,
-                                                src.temporal_flags, src.security_label);
+                                                src.temporal_flags, src.security_label,
+                                                src.security_categories);
     if (new_h < 0) {
         a20_object_release(src.object, src.type);
         return new_h;
@@ -243,9 +265,10 @@ int64_t sys_a20_handle_replace(const a20_syscall_args_t *args)
     }
 
     a20_rights_t new_rights = rights ? rights : src.rights;
-    int64_t new_h = a20_handle_install_temporal(ht, src.object, src.type, new_rights,
+    int64_t new_h = a20_handle_install_temporal_class(ht, src.object, src.type, new_rights,
                                                 src.expiry_tick, src.remaining_ops,
-                                                src.temporal_flags, src.security_label);
+                                                src.temporal_flags, src.security_label,
+                                                src.security_categories);
     if (new_h < 0) {
         a20_object_release(src.object, src.type);
         return new_h;
@@ -411,6 +434,164 @@ static void free_arg_vector(char **vec, int count)
 
 #include "spawn_params.h"
 
+_Static_assert(A20_SPAWN_CLEARANCE_VALID ==
+                   (MLS_LEVEL_MASK |
+                    (MLS_CATEGORY_MASK << MLS_CATEGORY_SHIFT)),
+               "spawn clearance mask drifted from the MLS lattice");
+
+/*
+ * Apply the optional v3 service-principal credentials to a freshly loaded
+ * child.  This is a privileged operation: the caller must be able to set
+ * both ids, and may only grant capabilities it already holds.  Failing here
+ * aborts the spawn before the child is made runnable.
+ */
+/*
+ * Apply the optional v6 Landlock baseline.  Rules are copied from the caller
+ * and canonicalized by the kernel; the child gets the layer before it becomes
+ * runnable, and the layer survives the later exec into the target program.
+ */
+static int spawn_apply_landlock(task_t *child,
+                                const a20_task_spawn_args_t *args)
+{
+    if (!child || !args || args->version < 6 ||
+        args->landlock_handled_access == 0)
+        return 0;
+    if (!args->landlock_rules || args->landlock_rule_count == 0 ||
+        args->landlock_rule_count > A20_SPAWN_LANDLOCK_MAX_RULES)
+        return -A20_ERR_INVALID_ARGUMENT;
+
+    landlock_spawn_rule_t rules[A20_SPAWN_LANDLOCK_MAX_RULES];
+    memset(rules, 0, sizeof(rules));
+    for (uint32_t i = 0; i < args->landlock_rule_count; i++) {
+        a20_spawn_landlock_rule_t src;
+        if (copy_from_user(&src,
+                           (const void *)(uintptr_t)(args->landlock_rules +
+                               (uint64_t)i * sizeof(src)),
+                           sizeof(src)) < 0)
+            return -A20_ERR_FAULT;
+        if (src.reserved || src.path_len == 0 ||
+            src.path_len >= sizeof(rules[i].path) || !src.path ||
+            (src.allowed_access & ~(uint64_t)args->landlock_handled_access))
+            return -A20_ERR_INVALID_ARGUMENT;
+        if (copy_from_user(rules[i].path, (const void *)(uintptr_t)src.path,
+                           src.path_len) < 0)
+            return -A20_ERR_FAULT;
+        rules[i].path[src.path_len] = '\0';
+        rules[i].access = src.allowed_access;
+    }
+    int rc = landlock_install_task_rules(child,
+                                         args->landlock_handled_access,
+                                         rules,
+                                         args->landlock_rule_count);
+    return rc < 0 ? rc : 0;
+}
+
+/*
+ * Apply the v4 session rlimit baseline.  The caller may lower a child's hard
+ * limits freely; raising one above the caller's own hard limit needs
+ * CAP_SYS_RESOURCE, exactly like setrlimit(2).  This runs before the child is
+ * made runnable, so exec observes one complete boundary.
+ */
+static int spawn_apply_limits(task_t *caller, task_t *child,
+                              const a20_task_spawn_args_t *args)
+{
+    if (args->rlimit_mask == 0)
+        return 0;
+    if (args->version < 4 || !caller || !child)
+        return -A20_ERR_INVALID_ARGUMENT;
+    int can_raise = proc_has_cap(caller, CAP_SYS_RESOURCE);
+
+    for (int i = 0; i < A20_SPAWN_RLIMIT_COUNT; i++) {
+        if (!(args->rlimit_mask & A20_SPAWN_RLIMIT_BIT(i)))
+            continue;
+        uint64_t soft = args->rlimit_soft[i];
+        uint64_t hard = args->rlimit_hard[i];
+        if (soft > hard)
+            return -A20_ERR_INVALID_ARGUMENT;
+        switch (i) {
+        case A20_SPAWN_RLIMIT_NOFILE:
+            if (hard > A20_LIMIT_HANDLES_ABSOLUTE)
+                return -A20_ERR_INVALID_ARGUMENT;
+            if (!can_raise && hard > caller->limits.nofile_max)
+                return -A20_ERR_PERM;
+            child->limits.nofile = soft;
+            child->limits.nofile_max = hard;
+            break;
+        case A20_SPAWN_RLIMIT_NPROC:
+            if (!can_raise && hard > caller->limits.nproc_max)
+                return -A20_ERR_PERM;
+            child->limits.nproc = soft;
+            child->limits.nproc_max = hard;
+            break;
+        case A20_SPAWN_RLIMIT_AS:
+            if (hard > A20_LIMIT_MEMORY_ABSOLUTE)
+                return -A20_ERR_INVALID_ARGUMENT;
+            if (!can_raise && hard > caller->limits.as_max)
+                return -A20_ERR_PERM;
+            child->limits.as = soft;
+            child->limits.as_max = hard;
+            break;
+        case A20_SPAWN_RLIMIT_CORE:
+            if (!can_raise && hard > caller->limits.core_max)
+                return -A20_ERR_PERM;
+            signal_task_set_rlim_core(child, soft);
+            child->limits.core_max = hard;
+            break;
+        case A20_SPAWN_RLIMIT_STACK:
+            if (soft > USER_STACK_MAX_SIZE || hard > USER_STACK_MAX_SIZE)
+                return -A20_ERR_INVALID_ARGUMENT;
+            if (!can_raise && hard > caller->limits.stack_max)
+                return -A20_ERR_PERM;
+            child->limits.stack = soft;
+            child->limits.stack_max = hard;
+            break;
+        default:
+            return -A20_ERR_INVALID_ARGUMENT;
+        }
+    }
+    return 0;
+}
+
+static int spawn_apply_credentials(task_t *caller, task_t *child,
+                                   const a20_task_spawn_args_t *args)
+{
+    if (!(args->credential_flags & A20_SPAWN_SET_CREDENTIALS))
+        return 0;
+    if (args->version < 3 || !caller || !child)
+        return -A20_ERR_INVALID_ARGUMENT;
+    if (args->uid < 0 || args->gid < 0)
+        return -A20_ERR_INVALID_ARGUMENT;
+    if (!proc_has_cap(caller, CAP_SETUID) ||
+        !proc_has_cap(caller, CAP_SETGID))
+        return -A20_ERR_PERM;
+    if ((args->cap_effective & ~args->cap_permitted) != 0 ||
+        (args->cap_permitted & ~caller->cred.cap_permitted) != 0 ||
+        (args->cap_bounding & ~caller->cred.cap_bounding) != 0)
+        return -A20_ERR_PERM;
+
+    child->cred.uid = args->uid;
+    child->cred.euid = args->uid;
+    child->cred.suid = args->uid;
+    child->cred.fsuid = args->uid;
+    child->cred.gid = args->gid;
+    child->cred.egid = args->gid;
+    child->cred.sgid = args->gid;
+    child->cred.fsgid = args->gid;
+    child->cred.cap_effective = args->cap_effective;
+    child->cred.cap_permitted = args->cap_permitted;
+    child->cred.cap_bounding = args->cap_bounding & CAP_BOUNDING_VALID;
+    child->cred.cap_inheritable = 0;
+    child->cred.cap_ambient = 0;
+    /* A service principal starts with no supplementary groups.  Inheriting
+     * the supervisor's groups would leak its group authority into a task that
+     * was just dropped to another uid (notably the session broker's root
+     * groups).  A future v4 can carry explicit supplementary groups. */
+    child->cred.ngroups = 0;
+    memset(child->cred.groups, 0, sizeof(child->cred.groups));
+    cred_snapshot_publish(child);
+    return 0;
+}
+
 int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
 {
     a20_task_spawn_args_t *uargs = (a20_task_spawn_args_t *)(uintptr_t)A20_ARG(0);
@@ -422,6 +603,38 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
+
+    uint32_t parent_integrity = a20_ht_get_integrity(ht);
+    uint32_t child_integrity = parent_integrity;
+    if (kargs.version >= 7 &&
+        (kargs.integrity_flags & A20_SPAWN_SET_INTEGRITY)) {
+        if (!proc_has_cap(cur, CAP_SYS_ADMIN) ||
+            kargs.integrity > A20_INTEGRITY_MAX)
+            return -A20_ERR_ACCESS;
+        child_integrity = kargs.integrity;
+    }
+
+    /* The supervisor fixes the child's clearance ceiling at creation.  It may
+     * only narrow its own bound, and it must still dominate the clearance the
+     * child inherits; otherwise the child would start outside its ceiling. */
+    uint32_t parent_clearance = a20_ht_get_clearance(ht);
+    uint32_t parent_ceiling = a20_ht_get_ceiling(ht);
+    uint32_t child_ceiling = parent_ceiling;
+    if (kargs.version >= 5 &&
+        (kargs.clearance_flags & A20_SPAWN_SET_CLEARANCE_CEILING))
+        child_ceiling = kargs.clearance_ceiling;
+    /* The child may narrow its creator's ceiling, never widen it. */
+    if (!mls_dominates(mls_level(parent_ceiling),
+                       mls_categories(parent_ceiling),
+                       mls_level(child_ceiling),
+                       mls_categories(child_ceiling)))
+        return -A20_ERR_ACCESS;
+    /* It must still be allowed to inherit the creator's clearance. */
+    if (!mls_dominates(mls_level(child_ceiling),
+                       mls_categories(child_ceiling),
+                       mls_level(parent_clearance),
+                       mls_categories(parent_clearance)))
+        return -A20_ERR_INVALID_ARGUMENT;
 
     a20_handle_entry_t img_entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.image, A20_OBJ_FILE,
@@ -531,6 +744,20 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
         return -A20_ERR_NO_MEMORY;
     }
     __atomic_store_n(&new_task->a20_ht, new_ht, __ATOMIC_RELEASE);
+    /* Fix the ceiling before installing the inherited clearance.  Both were
+     * validated above, so the child starts inside the supervisor's bound. */
+    a20_ht_set_ceiling(new_ht, mls_level(child_ceiling),
+                       mls_categories(child_ceiling));
+    a20_ht_set_integrity(new_ht, child_integrity);
+    new_task->policy.mls_ceiling = child_ceiling;
+    new_task->policy.mls_ceiling_set = 1;
+    if (a20_ht_set_clearance(new_ht, mls_level(parent_clearance),
+                             mls_categories(parent_clearance)) < 0) {
+        proc_force_exit(new_task, 1);
+        proc_make_ready(new_task);
+        proc_put(new_task);
+        return -A20_ERR_ACCESS;
+    }
 
     a20_handle_entry_t root_entry;
     a20_handle_t child_root_h = A20_HANDLE_NULL;
@@ -646,26 +873,31 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
             int64_t child_h;
             if (sh->target_slot >= A20_NATIVE_FD_HANDLE_BASE &&
                 sh->target_slot - A20_NATIVE_FD_HANDLE_BASE < 1024) {
-                child_h = a20_handle_install_at_temporal(
+                child_h = a20_handle_install_at_temporal_class(
                     new_ht, sh->target_slot, src.object, src.type,
                     child_rights, src.expiry_tick, src.remaining_ops,
-                    src.temporal_flags, src.security_label);
+                    src.temporal_flags, src.security_label,
+                    src.security_categories);
                 if (child_h >= 0) {
                     uint32_t fd = sh->target_slot - A20_NATIVE_FD_HANDLE_BASE;
                     if (fd + 1 > child_fd_limit)
                         child_fd_limit = fd + 1;
                 }
             } else {
-                child_h = a20_handle_install_temporal(
+                child_h = a20_handle_install_temporal_class(
                     new_ht, src.object, src.type, child_rights,
                     src.expiry_tick, src.remaining_ops,
-                    src.temporal_flags, src.security_label);
+                    src.temporal_flags, src.security_label,
+                    src.security_categories);
             }
             a20_object_release(src.object, src.type);
             if (child_h < 0) {
                 a20_object_release(src.object, src.type);
                 continue;
             }
+            if (src.type == A20_OBJ_CHANNEL_ENDPOINT)
+                a20_channel_ep_raise_integrity(
+                    (a20_channel_ep_t *)src.object, child_integrity);
 
         }
     }
@@ -727,6 +959,34 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     TRAP_CTX_SP(trap) = sp;
     TRAP_CTX_SET_ARG0(trap, sp);
 
+    /* Apply the service-principal credentials last: every capability check on
+     * the spawn path above runs as the parent, and a rejected credential
+     * grant must not leave a runnable half-configured child. */
+    int cred_rc = spawn_apply_credentials(proc_current(), new_task, &kargs);
+    if (cred_rc < 0) {
+        a20_handle_remove(ht, (a20_handle_t)task_h);
+        proc_force_exit(new_task, 1);
+        proc_make_ready(new_task);
+        proc_put(new_task);
+        return cred_rc;
+    }
+    int limit_rc = spawn_apply_limits(proc_current(), new_task, &kargs);
+    if (limit_rc < 0) {
+        a20_handle_remove(ht, (a20_handle_t)task_h);
+        proc_force_exit(new_task, 1);
+        proc_make_ready(new_task);
+        proc_put(new_task);
+        return limit_rc;
+    }
+    int landlock_rc = spawn_apply_landlock(new_task, &kargs);
+    if (landlock_rc < 0) {
+        a20_handle_remove(ht, (a20_handle_t)task_h);
+        proc_force_exit(new_task, 1);
+        proc_make_ready(new_task);
+        proc_put(new_task);
+        return landlock_rc;
+    }
+
     proc_make_ready(new_task);
     proc_put(new_task);
     return task_h;
@@ -753,9 +1013,10 @@ static int64_t a20_clone_install(struct a20_ht_internal *source,
         a20_object_release(entry.object, entry.type);
         return -A20_ERR_ACCESS;
     }
-    result = a20_handle_install_temporal(dest, entry.object, entry.type,
+    result = a20_handle_install_temporal_class(dest, entry.object, entry.type,
         requested ? requested : entry.rights, entry.expiry_tick,
-        entry.remaining_ops, entry.temporal_flags, entry.security_label);
+        entry.remaining_ops, entry.temporal_flags, entry.security_label,
+        entry.security_categories);
     if (result < 0) a20_object_release(entry.object, entry.type);
     return result;
 }
@@ -788,7 +1049,16 @@ int64_t sys_a20_task_clone(const a20_syscall_args_t *args)
     }
     new_ht = a20_ht_create();
     if (!new_ht) goto out;
-    a20_ht_set_label(new_ht, a20_ht_get_label(ht));
+    uint32_t parent_clearance = a20_ht_get_clearance(ht);
+    uint32_t parent_ceiling = a20_ht_get_ceiling(ht);
+    a20_ht_set_ceiling(new_ht, mls_level(parent_ceiling),
+                       mls_categories(parent_ceiling));
+    a20_ht_set_integrity(new_ht, a20_ht_get_integrity(ht));
+    if (a20_ht_set_clearance(new_ht, mls_level(parent_clearance),
+                             mls_categories(parent_clearance)) < 0) {
+        result = -A20_ERR_ACCESS;
+        goto out;
+    }
     a20_handle_t child_root = A20_HANDLE_NULL, child_cwd = A20_HANDLE_NULL;
     if (kargs.root_dir != A20_HANDLE_NULL) {
         result = a20_clone_install(ht, new_ht, kargs.root_dir, A20_OBJ_DIRECTORY, 0);
