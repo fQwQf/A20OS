@@ -23,6 +23,7 @@
 #include "mm/vmo.h"
 #include "fs/block_cache.h"
 #include "drivers/block/block_dev.h"
+#include "drivers/block/udisk_dma.h"
 #include "fs/mount_setup.h"
 #include "ipc/ipc.h"
 #include "proc/proc.h"
@@ -74,6 +75,7 @@ typedef struct udisk_inst {
 static udisk_inst_t *g_insts;
 static mutex_t       g_udisk_lock = MUTEX_INIT;
 static uint32_t      g_udisk_instance_seq;
+static int           g_udisk_identity_warned;
 #ifndef BRINGUP
 static udisk_inst_t *g_mount_queue;
 static int           g_mount_thread_running;
@@ -200,7 +202,6 @@ static int udisk_submit(udisk_inst_t *u, uint64_t lba, size_t count,
     /* Doorbell: one byte through the channel to the driver. */
     uint8_t b = 1;
     a20_channel_send_dwc(u->doorbell, &b, 1, 0, 0, NULL, 0, 0);
-
     /* Wait for this request's completion. */
     for (;;) {
         if (__atomic_load_n(&req->done, __ATOMIC_ACQUIRE))
@@ -261,17 +262,29 @@ static void udisk_copy_from_pages(struct vmo *vmo, void *dst, size_t bytes)
     }
 }
 
-#define UDISK_BOUNCE_MAX (128U << 10)
+#define UDISK_BOUNCE_MAX (1U << 20)
 
-/* With an IOMMU-backed capability the device sees only the bounce buffer's
- * IOVA, never a kernel direct-map address.  Without one the historical
- * physical-DMA contract is retained for MMIO virtio backends. */
+/* Identity DMA is the explicit no-IOMMU platform policy.  The address always
+ * belongs to udisk's private contiguous bounce buffer, never to a VFS page or
+ * arbitrary kernel pointer.  Operators that require isolation can disable the
+ * fallback with a20.udisk.dma=require-iommu. */
+static bool udisk_identity_dma_allowed(void)
+{
+    const char *args = bootargs_get();
+    return !(args && strstr(args, "a20.udisk.dma=require-iommu"));
+}
+
+/* The device only ever receives an address belonging to a private bounce
+ * buffer: an IOVA when the capability has an IOMMU route, otherwise the
+ * contiguous bounce buffer's physical address under the policy above. */
 static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
                     int dir)
 {
     if (count > SIZE_MAX / 512U)
         return -1;
     size_t bytes = count * 512U;
+    if (!bytes || bytes > UDISK_BOUNCE_MAX)
+        return -1;
 
     struct a20_device_cap *cap = NULL;
     uint64_t flags = spin_lock_irqsave(&u->lock);
@@ -280,44 +293,63 @@ static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
         device_cap_get(cap);
     }
     spin_unlock_irqrestore(&u->lock, flags);
-    if (!cap)
-        return udisk_submit(u, lba, count, dir,
-                            (uint64_t)va_to_pa(buf));
 
-    if (!bytes || bytes > UDISK_BOUNCE_MAX) {
-        device_cap_put(cap);
+    enum udisk_dma_mode dma_mode =
+        udisk_dma_select(device_cap_has_iommu(cap),
+                         udisk_identity_dma_allowed());
+    if (dma_mode == UDISK_DMA_UNSUPPORTED) {
+        if (cap)
+            device_cap_put(cap);
         return -1;
     }
+    bool isolated = dma_mode == UDISK_DMA_IOMMU;
+    if (!isolated &&
+        !__atomic_exchange_n(&g_udisk_identity_warned, 1, __ATOMIC_RELAXED))
+        klog(KLOG_WARN, "udisk: no IOMMU route; using private identity-DMA "
+                        "bounce buffer (a20.udisk.dma=require-iommu disables)\n");
     struct vmo *bounce = NULL;
-    if (vmo_create_resident(bytes, NULL, &bounce)) {
-        device_cap_put(cap);
+    int create = isolated ? vmo_create_resident(bytes, NULL, &bounce)
+                          : vmo_create_contiguous(bytes, &bounce);
+    if (create) {
+        if (cap)
+            device_cap_put(cap);
         return -1;
     }
-    uint64_t iova = 0;
-    int owner = device_cap_owner_pid(cap);
-    int map_ret = owner > 0
-        ? device_cap_map_dma(cap, bounce, owner, &iova)
-        : -EINVAL;
-    if (map_ret < 0) {
-        vmo_release(bounce);
-        device_cap_put(cap);
-        /* A capability on a platform without an IOMMU route cannot expose
-         * the bounce buffer as an IOVA, but the legacy physical-DMA
-         * contract for this MMIO device is still valid.  Never widen that
-         * fallback to rights or lifetime failures. */
-        if (map_ret == -EOPNOTSUPP)
-            return udisk_submit(u, lba, count, dir,
-                                (uint64_t)va_to_pa(buf));
-        return -1;
+
+    uint64_t address = 0;
+    if (isolated) {
+        int owner = device_cap_owner_pid(cap);
+        int map_ret = owner > 0
+            ? device_cap_map_dma(cap, bounce, owner, &address)
+            : -EINVAL;
+        if (map_ret < 0) {
+            vmo_release(bounce);
+            device_cap_put(cap);
+            return -1;
+        }
+    } else {
+        /* Explicit identity-DMA platform: the bounce VMO is contiguous, so
+         * its first PFN covers the whole request. */
+        pfn_t pfn = vmo_peek_page(bounce, 0);
+        if (pfn == PFN_NONE) {
+            vmo_release(bounce);
+            if (cap)
+                device_cap_put(cap);
+            return -1;
+        }
+        address = (uint64_t)pfn_to_phys(pfn);
     }
+
     if (dir)
         udisk_copy_to_pages(bounce, buf, bytes);
-    int ret = udisk_submit(u, lba, count, dir, iova);
+    int ret = udisk_submit(u, lba, count, dir, address);
     if (!ret && !dir)
         udisk_copy_from_pages(bounce, buf, bytes);
-    (void)device_cap_unmap_dma(cap, bounce);
+    if (isolated)
+        (void)device_cap_unmap_dma(cap, bounce);
     vmo_release(bounce);
-    device_cap_put(cap);
+    if (cap)
+        device_cap_put(cap);
     return ret;
 }
 

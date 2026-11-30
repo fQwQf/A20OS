@@ -49,6 +49,8 @@ PCI 枚举器维护以 segment/BDF 为身份的稳定 `device_t` 记录；记录
 
 PCIe slot controller 或平台热插拔通知的处理者应在进程上下文调用 `pci_rescan()`，而非在 IRQ 中扫描 ECAM。目前通用 PCI 层不假定所有平台都有统一的 PCIe hot-plug controller，因此不自行高频轮询完整 ECAM 范围。
 
+ACPI 平台走统一的 `Notify()` 路径：`uacpi_host.c` 在命名空间根安装处理器，初始化结束时调用 `uacpi_finalize_gpe_initialization()` 并启用运行期 GPE；否则固件已编程的 `_E01`/`_L0x` 永远不会拉高 SCI。处理器在 uACPI 的串行 worker 中重算被通知节点及其子树的 `_STA`/`_CRS`，给启动时不可见的节点补建记录，再由 `firmware_device_refresh()` 对资源变化的 firmware device 执行正常 unbind/rebind。若节点位于 PCI root complex/桥下，处理器最后调用 `acpi_pci_hotplug_event()` 进入同一个 `pci_rescan()`；收到 `Notify(..., 3)` 时先求值 slot 的 `_EJ0`，QEMU 才会真正弹出 function。`make check-acpi-hotplug`（脚本 `tools/probes/acpi_hotplug_gate.py`）用 q35 冷插 `pci-bridge` 后 QMP `device_add`/`device_del` 验证添加、`_EJ0` 和移除全序列；随后热插 DIMM，借助已提交的 SSDT fixture 让一个启动时已存在的 TST0 保持 present 但把 `_CRS` 从 `0x1234..0x1243` 改成 `0x1244..0x1263`，要求 `changed>0`、firmware device rebind 及 fixture 驱动 remove/probe 顺序出现。
+
 VirtIO-MMIO 与固定 platform device 通常不是物理可热插拔总线；若平台确实支持设备动态出现，平台枚举器应创建长期有效的 `device_t` 和资源数组后调用 `device_hotplug`。
 
 ## 驱动编写要求

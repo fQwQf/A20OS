@@ -20,9 +20,13 @@ A20OS 现在同时支持三种驱动路径：
 - `placement`：`kernel-module` 或 `user-service`，强边界，不是可互换模式；
 - `type`：RTC、BLOCK、INPUT、AUDIO、SECURITY、NET、DISPLAY、USB 或 CHAR；
 - `name`：稳定的驱动名；
-- `abi` 与 `resource_mask`：驱动接口版本与资源需求（MMIO/IRQ/IOPORT/DMA）；
+- `abi` 与 `resource_mask`：驱动接口版本与资源需求（MMIO/IRQ/IOPORT/DMA）。内部 ABI 是构建期契约，布局变更会 bump 版本并要求全部内部包重建；loader 在重定位/vtable 使用前 fail-closed 拒绝不匹配包。稳定外部包使用独立版本化的 SDK v1/v2；
 - `flags` 声明生命周期契约。`A20_DRIVER_FLAG_SUPERVISED` 交由 svcmgr 监督用户态服务。`A20_DRIVER_FLAG_UNLOADABLE` 让满足受管回调契约的 SDK 模块接受动态卸载。
 - `match[]` / `match_count`：该驱动可拥有的设备身份（bus/vendor/device）。
+
+ACPI `_HID`/`_CID` 与 DT `compatible` 是字符串，不能塞进 32 位 `vendor/device`。需要 modalias 匹配的包额外生成只读 `.a20drvid` 段：`A20_DRIVER_ID_TABLE(count, A20_DRIVER_ID(A20_DRIVER_BUS_ACPI, "PNP0C0F"), ...)`（或 `A20_DRIVER_BUS_DT`）。该段是可选的，112 字节 v2 描述符布局不变；管理器按 `fw_node_match_id()` 的 HID/CID/compatible 语义匹配，并检查 `fw_node_source()` 以区分 ACPI 与 DT。只有 ID 表、`match_count=0` 的包不会被任意 platform 设备提前激活；`device_hotplug(ADD)` 或启动索引看到匹配的 firmware 节点后才加载/启动它。SDK 对应宏为 `A20_SDK_DRIVER_ID_TABLE()`。
+
+数值身份超过 descriptor 内联 4 项时，用可选 `.a20drvm` 扩展段：`A20_DRIVER_MATCH_TABLE(count, A20_DRIVER_MATCH(...), ...)`，固定 112 字节、最多 8 项。descriptor v2 布局不变；loader 不把该元数据段放进模块镜像，driver manager 从包文件读取并与 `desc.match` 合并。SDK 对应宏为 `A20_SDK_DRIVER_MATCH_TABLE()`。
 
 后缀不决定权限域：ELF 类型与 `placement` 共同决定加载器。内核 `drvmod_load()` 只接受 ELF64 `ET_REL` 且 `placement=kernel-module` 的文件；普通 ELF 执行加载器在执行以 `.a20drv` 结尾的文件时只接受 `placement=user-service` 的描述符。因此内核模块不能作为用户程序执行，用户态驱动也不能被映射进内核 direct-map。普通 ELF 校验器接受 RTC、BLOCK、INPUT、AUDIO、SECURITY 用户服务，以及由外部监督程序启动且未请求硬件资源的 NET 用户服务。NET 服务凭普通进程权限访问内核驱动发布的设备节点。
 
@@ -150,7 +154,7 @@ drvctl list
 
 `drvctl install` 校验包内 `.a20drv` 描述符，在 DriverStore 内写入并同步临时文件，再用 rename 替换目标。随后它调用 `SYS_a20_driver_activate` 让 `driver_manager` 在当前启动内解析并激活该包：内核模块立即执行 `DriverEntry` 并 probe 已发布设备，用户态服务在匹配设备存在时立即派生，且由管理器通过 StartInfo 注入设备 capability。`--stage-only` 只落盘，之后可以通过 `drvctl activate` 激活，效果与安装时激活相同。`drvctl list` 显示磁盘上的描述符信息。`drvctl unload` 退出内存中的模块，`drvctl remove` 删除磁盘上的包。
 
-启用 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在 `DriverEntry` 登记镜像内的驱动描述，提供能处理部分初始化状态的 `remove`。可用导入限定为同步调用、受管驱动注册、MMIO 与 IRQ。卸载关闭 probe 准入，停止并排空 IRQ 与类调用，注销所有已登记驱动，再恢复直接映射权限并回收镜像。若解绑失败，模块显示为 `Unloading`，可重复执行 `drvctl unload`。使用原有内核内部导出表的驻留模块仍返回 `EBUSY`。
+启用 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块在 `DriverEntry` 登记镜像内的驱动描述，提供能处理部分初始化状态的 `remove`。可用导入限定为同步调用、受管驱动注册、MMIO 与 IRQ。卸载关闭 probe 准入，停止并排空 IRQ 与类调用，注销所有已登记驱动，再恢复直接映射权限并回收镜像。若解绑失败，模块显示为 `Unloading`，可重复执行 `drvctl unload`。使用原有内核内部导出表的驻留模块仍返回 `EBUSY`；内部 ABI 模块没有受管导入契约，不能从用户空间卸载，这是明确的设计边界，loader 的失败入口回滚除外。
 
 ### 稳定 SDK v2
 

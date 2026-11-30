@@ -357,12 +357,12 @@ static void surface_map_wcn_pcie(void)
         arch_pte_leaf(SURFACE_WCN_PCIE_ATU_BASE, flags);
     l3[arch_pt_vpn(SURFACE_WCN_PCIE_CFG_BASE, 0)] =
         arch_pte_leaf(SURFACE_WCN_PCIE_CFG_BASE, flags);
-    l2[arch_pt_vpn(pa, 1)] = arch_pte_from_pa(va_to_pa(l3)) | PTE_DIR;
+    l2[arch_pt_vpn(pa, 1)] = arch_pte_from_pa(arch_page_table_pa(l3)) | PTE_DIR;
     for (uint64_t bar = SURFACE_WCN_PCIE_MEM_BASE;
          bar < SURFACE_WCN_PCIE_MEM_END; bar += PMD_SIZE)
         l2[arch_pt_vpn(bar, 1)] = arch_pte_block(bar, flags);
     arch_wmb();
-    *slot = arch_pte_from_pa(va_to_pa(l2)) | PTE_DIR;
+    *slot = arch_pte_from_pa(arch_page_table_pa(l2)) | PTE_DIR;
     arch_tlb_flush();
 }
 #endif

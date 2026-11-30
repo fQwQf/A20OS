@@ -304,17 +304,18 @@ UART_CMDLINE ?= n
 XLATOR_SUPPORTED_ARCHES := $(TRIM_CAP_XLATOR_ARCHES)
 
 # Synthetic driver lifecycle test, the platform-bus IRQ resource self-check,
-# and the HDA/NVMe in-probe smoke builds.
-# All four default to off and are enabled with the on-value their existing
-# callers already pass (tests/tools/smoke_cases.py and docs/zh/drivers/meta/
-# testing-and-submission.md use `=y`), so the BUILD_VARIANT components below
-# and the gate invocations keep working unchanged.
+# the HDA/NVMe in-probe smoke builds, and the ACPI _CRS refresh fixture.
+# All default to off and are enabled with the on-value their callers already
+# pass (tests/tools/smoke_cases.py, tools/probes/acpi_hotplug_gate.py and
+# docs/zh/drivers/meta/testing-and-submission.md use `=y`), so the
+# BUILD_VARIANT components below and the gate invocations keep working.
 CONFIG_DRIVER_LIFECYCLE_TEST ?= 0
 CONFIG_PLATFORM_IRQ_TEST ?= 0
 CONFIG_PCI_PIRQ_TEST ?= 0
 CONFIG_CHANNEL_DONATE_TEST ?= n
 CONFIG_HDA_SMOKE_TEST ?= 0
 CONFIG_NVME_SMOKE_TEST ?= 0
+CONFIG_ACPI_CRS_TEST ?= 0
 
 # Slab integrity checking.  At 0 the allocator trusts its free lists; at 1
 # every kmalloc/kfree walks the page's free list and panics on a node that is
@@ -2468,6 +2469,11 @@ ifeq ($(CONFIG_PCI_PIRQ_TEST),y)
 CFLAGS += -DCONFIG_PCI_PIRQ_TEST
 endif
 
+# Fixture-only probe/remove observer for the ACPI _CRS refresh gate.
+ifeq ($(CONFIG_ACPI_CRS_TEST),y)
+CFLAGS += -DCONFIG_ACPI_CRS_TEST
+endif
+
 # Deterministic regression hook for the channel-call deferred-wake fallback.
 # Enabled only by smoke-native-ipc-wake-race.
 ifeq ($(CONFIG_CHANNEL_DONATE_TEST),y)
@@ -3877,3 +3883,14 @@ endif
 # Fast checks never load the optional integration suite.
 include tools/mk/selftests.mk
 include tools/mk/optional-tests.mk
+
+# ACPI runtime hotplug / _CRS refresh.  Runs its own dev-build with the lwip
+# network backend so the gate is usable without the BSD core toolchain.
+.PHONY: check-acpi-hotplug check-driver-dma-paths
+check-acpi-hotplug:
+	$(PYTHON) tools/probes/acpi_hotplug_gate.py
+
+# Source-level guard: no driver data path may reintroduce a direct-map
+# va_to_pa() derivation.  The generic DMA framework is the only exception.
+check-driver-dma-paths:
+	$(PYTHON) tools/probes/check_driver_dma_paths.py

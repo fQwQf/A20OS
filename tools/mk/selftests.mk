@@ -1,7 +1,7 @@
 # Bounded, host-only tests. No QEMU, Rust, downloads or cross compiler.
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=gnu99 -O2 -Wall -Wextra
-SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart
+SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test udriver_policy_test iommu_segment_test drvmod_unload_policy_test udisk_dma_policy_test
 SELFTEST_BINS := $(addprefix $(TMPDIR)/selftests/,$(SELFTEST_NAMES))
 
 include tools/mk/manifests.mk
@@ -9,13 +9,70 @@ include tools/mk/manifests.mk
 .PHONY: test host-tests check check-honesty-policy check-security-host test-doc-tools
 test host-tests: $(SELFTEST_BINS)
 	@set -e; for binary in $(SELFTEST_BINS); do "$$binary"; done
-	@$(PYTHON) -m unittest selftests.test_elf_load_span
+	@$(PYTHON) -m unittest selftests.test_elf_load_span \
+		selftests.test_surface_profile_boundary
 	@echo 'selftests: PASS'
 
 # Header dependencies matter: a changed production codec must rebuild its test.
 $(TMPDIR)/selftests/%: selftests/%.c
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -Ikernel/include -Ikernel $< -o $@
+
+# The IOVA allocator is a kernel translation unit; link it into its host test.
+$(TMPDIR)/selftests/iova_allocator_test: selftests/iova_allocator_test.c \
+		kernel/drivers/core/iova.c kernel/include/drivers/core/iova.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -Ikernel/include -Ikernel $^ -o $@
+
+# Native device_open segment validation and capability lookup propagation.
+# device_cap.c is linked with function sections so only the exercised
+# capability path and its stubs are retained.
+$(TMPDIR)/selftests/pci_segment_test: selftests/pci_segment_test.c \
+		kernel/drivers/core/device_cap.c \
+		kernel/abi/native/device_open_validate.h \
+		kernel/include/abi/native/types.h \
+		kernel/drivers/core/device_cap.h \
+		kernel/include/drivers/bus/pci_bus.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-ffunction-sections -fdata-sections \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/pci_segment_test.c kernel/drivers/core/device_cap.c \
+		-Wl,--gc-sections -o $@
+
+# The production PCI MMIO allocator is included as a translation unit so its
+# static segment-namespaced interval list is exercised directly.
+$(TMPDIR)/selftests/pci_mmio_segment_test: selftests/pci_mmio_segment_test.c \
+		kernel/drivers/bus/pci_bus.c \
+		kernel/include/drivers/bus/pci_bus.h \
+		kernel/include/drivers/bus/pci_hal.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-ffunction-sections -fdata-sections \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/pci_mmio_segment_test.c \
+		-Wl,--gc-sections -o $@
+
+# The policy table is included as a translation unit so its append-only list
+# and bootarg parsing are exercised without the rest of udriver.c.
+$(TMPDIR)/selftests/udriver_policy_test: selftests/udriver_policy_test.c \
+		kernel/drivers/core/udriver_policy.c \
+		kernel/include/drivers/core/udriver_policy.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/udriver_policy_test.c -o $@
+
+$(TMPDIR)/selftests/iommu_segment_test: selftests/iommu_segment_test.c \
+		kernel/include/drivers/iommu.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		selftests/iommu_segment_test.c -o $@
 
 -include $(SELFTEST_BINS:=.d)
 

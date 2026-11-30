@@ -32,9 +32,11 @@ void device_cap_get(void *cap);
 void device_cap_put(void *cap);
 
 /* Process-context lookup used by the native device_open syscall.  A PCI
- * function is selected by vendor/device/index; a raw MMIO device by the
- * physical base of one of its published resources.  Both paths fail closed
- * unless the function is user-owned or has no kernel driver bound. */
+ * function is selected by segment/vendor/device/index; a raw MMIO device by
+ * the physical base of one of its published resources.  Both paths fail
+ * closed unless the function is user-owned or has no kernel driver bound.
+ * The segment is retained by the capability and used for config access,
+ * bus-master control and IOMMU routing. */
 int device_cap_open_pci(uint16_t segment, uint16_t vendor, uint16_t device,
                         unsigned index, uint32_t rights, int owner_pid,
                         struct a20_device_cap **out);
@@ -62,5 +64,9 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
  * performed by the provider before the call returns. */
 int device_cap_unmap_dma(struct a20_device_cap *cap, struct vmo *vmo);
 int device_cap_owner_pid(const struct a20_device_cap *cap);
+/* True when map_dma() has an IOMMU provider and will return an IOVA.  A false
+ * result means the caller must use an explicitly identity-DMA path; it must
+ * never infer that from a failed map after exposing a raw address. */
+bool device_cap_has_iommu(const struct a20_device_cap *cap);
 
 #endif /* _DRIVERS_CORE_DEVICE_CAP_H */

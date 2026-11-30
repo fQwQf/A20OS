@@ -29,11 +29,11 @@ static const device_id_t ids[] = {
 
 匹配后 `dev->matched_id` 可读取 `driver_data`。`pci_device_id(dev)` 返回 `vendor << 16 | device`；`pci_class_code(dev)` 返回 `class << 16 | subclass << 8 | prog-if`。
 
-通过 `pci_device_find_get(segment, requester, &device)` 可查找已发布的 function，成功取得设备引用后须 `device_put()`；未绑定设备也可查询。当前仅支持 segment 0，非零返回 `-EOPNOTSUPP`，不存在返回 `-ENODEV`，失败清空输出。引用保留元数据，不能冻结物理热插拔或驱动绑定；需要一致的 lookup/config/lifecycle 观察时，用外层 discovery 事务覆盖完整操作。
+通过 `pci_device_find_get(segment, requester, &device)` 可查找已发布的 function，成功取得设备引用后须 `device_put()`；未绑定设备也可查询。查找以 `(segment, requester)` 为键；平台没有该 segment 的 config 访问时不会回退到 segment 0，而是因没有发布记录返回 `-ENODEV`。引用保留元数据，不能冻结物理热插拔或驱动绑定；需要一致的 lookup/config/lifecycle 观察时，用外层 discovery 事务覆盖完整操作。
 
 `pci_device_scope_get(client, scope_bus, first_devfn, last_devfn, &anchor)` 可查询 client 或上游 bridge 是否位于指定 bus/devfn 范围，成功返回需配对 `device_put()` 的引用。它检查核心注册状态、live 身份、唯一父桥、完整窗口包含关系、循环与重叠路由；不会以更宽的 subordinate 区间猜测缺失桥。范围包含 function 位，查询不重扫或写配置，也不自动建立 parent/dependency。引用不保证物理存在或 DMA 隔离；错误与 AMD Range 辅助查询见 [桥路径与作用域](native-runtime.md#pci-桥路径与-amd-range-补充查询)。
 
-`pci_requester_reserve(owner, segment, ids, count, &reservation)` 原子占用复制的显式 requester 集合，同 owner 重叠也拒绝；成功保留 owner 引用，注销/替换不会自动释放，用 `pci_requester_release()` 显式回收。输入最多 128 项，仅支持 segment 0，不要求键已发布、不推断 alias 或授予 DMA。契约见 [集合占用](native-runtime.md#pci-requester-集合占用)。
+`pci_requester_reserve(owner, segment, ids, count, &reservation)` 原子占用复制的显式 requester 集合，同 owner 重叠也拒绝；成功保留 owner 引用，注销/替换不会自动释放，用 `pci_requester_release()` 显式回收。输入最多 128 项；旧入口只接受 segment 0，已经验证固件 segment 的内核 IOMMU/IVRS owner 使用 `pci_requester_reserve_segment()`。不要求键已发布、不推断 alias 或授予 DMA。契约见 [集合占用](native-runtime.md#pci-requester-集合占用)。
 
 RISC-V IOMMU 的原生和用户 domain 都在 DC 发布前接入同一 requester 登记，冲突拒绝，失效失败保留占用。原生成功 shutdown 后直到最后 domain put 才释放占用；用户成功 release 才释放。它只占用显式单个 RID，不推断 alias，见 [原生运行时](native-runtime.md)。
 
@@ -58,7 +58,7 @@ LoongArch 分配必须完全落在 `PCIE_MMIO_BASE..PCIE_MMIO_BASE+PCIE_MMIO_SIZ
 
 64 位 BAR 占两个配置 BAR slot，但只生成一个 MMIO resource，所以必须用 `pci_get_bar_resource(dev, physical_bar_number)`。校验 `end >= start` 和最小 aperture 大小后才能访问。资源中的 BAR 地址是 CPU 物理地址；驱动用 `pci_map_bar(dev, physical_bar_number)` 获取受管映射，不能直接访问资源地址。
 
-BAR 更新由 `driver_discovery_begin/end` 生命周期事务串行化。新 MMIO 分配跳过已发布设备声明、active claims 和物理存储保留区；已有非零 BAR 先核对其他 owner 的 active claims 与物理存储，再调用可能建立映射的 reachability hook。受管 RAM 与 ACPI 表页由启动导入保护；其他可信存储可使用独立的 `driver_memory_reserve()` 对象。全部 BAR 规划通过后，才写入新的分配地址并发布资源表。规划失败会恢复原 command，保留原 BAR 和资源元数据；单调分配游标可能前移。sizing 本身仍会临时写 BAR，此保证不涵盖设备消失或 PCI 配置写入失效。
+BAR 更新由 `driver_discovery_begin/end` 生命周期事务串行化。新 MMIO 分配跳过已发布设备声明、active claims 和物理存储保留区；已有非零 BAR 先核对其他 owner 的 active claims 与物理存储，再调用可能建立映射的 reachability hook。受管 RAM 与 ACPI 表页由启动导入保护；其他可信存储可使用独立的 `driver_memory_reserve()` 对象。全部 BAR 规划通过后，才写入新的分配地址并发布资源表。规划失败会恢复原 command，保留原 BAR 和资源元数据；失败前已预留的区间记录可能保留到设备移除。sizing 本身仍会临时写 BAR，此保证不涵盖设备消失或 PCI 配置写入失效。
 
 `pci_map_bar()` 通过受管映射申请资源占用；MMIO 映射撤销完成后才释放占用。它使用基本 claim，不自动核对全部未绑定设备声明。需要保留非 BAR aperture 的调用者，应另行使用 `driver_resource_request_checked()` 并管理完整窗口的生命周期。AMD-Vi 被动 PCI 驱动已采用此路径，保留固件视图与完整窗口占用；只读启动报告本身不保留占用，也不承担硬件接管。详细接口与限制见 [原生驱动运行时](native-runtime.md#资源占用与受管映射)。
 
@@ -166,6 +166,7 @@ PCI 协议驱动只能依赖以下公共输入：
 - `pci_enable_and_assign_bars()` 与 `pci_get_bar_resource()` 发布物理 BAR，`pci_map_bar()` 提供可访问映射；
 - `read*/write*` 提供有序寄存器访问；
 - `dma_alloc_coherent_aligned()` 返回 CPU 地址和设备 DMA handle，`dma_sync_for_*()` 转移可见性；
+- 队列、descriptor table、共享请求/响应区和 bounce 存储应使用 `driver_dma_buffer_create()`：`driver_dma_buffer_address()` 给出的设备地址是该 allocation 的 DMA 域地址，不能再用 `va_to_pa()` 从内核虚拟地址推导；调用者提供的普通 buffer 必须走显式 DMA mapping 或有界 bounce。
 - `request_irq/free_irq` 提供中断能力，或由驱动明确记录轮询模式。
 
 驱动不得包含架构私有 `platform.h`，不得自行加 `PAGE_OFFSET`，也不得假定 DMA handle 等于 CPU 指针。平台若缺少 PCI 枚举、BAR 窗口分配或正确 DMA/cache hook，应在平台层补齐；不能用 `CONFIG_<ARCH>` 把通用协议代码隐藏起来。

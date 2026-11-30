@@ -48,6 +48,12 @@ ifeq ($(WIFI_RTW89):$(DRIVER_DEPLOYMENT),1:embedded)
 GENERIC_KERNEL_SERVICE_SRCS += $(KERNEL_DIR)/drivers/net/rtw89_broker.c
 endif
 
+ifeq ($(CONFIG_ACPI_CRS_TEST),y)
+# Probe/remove observer for the QEMU ACPI _CRS-changing fixture.  It matches
+# only the fixture HID and is absent from shipping images.
+GENERIC_KERNEL_SERVICE_SRCS += $(KERNEL_DIR)/drivers/platform/acpi_crs_test.c
+endif
+
 # Complete device-driver set, statically linked only for the embedded
 # profile.  The generic profile builds each of these as a .a20drv package
 # (see tools/mk/driver-modules.mk).

@@ -239,7 +239,7 @@ static int wifi_probe_locked(device_t *device)
         .info = {DRIVER_PROTOCOL_DEVFS_FILE, 1, sizeof(wifi_endpoint), DRIVER_DEVFS_RETAIN_OPEN},
         .ops = &wifi_endpoint,
     };
-    int rc = drv_device_set_devfs_name(device, "rtw89");
+    int rc = drv_device_set_devfs_name_indexed(device, "rtw89");
     if (!rc)
         rc = device_add_protocol(device, &protocol);
     if (rc)
@@ -541,7 +541,7 @@ static int64_t wifi_mmap(vfile_t *file, uint64_t address, size_t length,
         for (unsigned i = 0; i < WIFI_DMA_SLOTS; i++) {
             struct wifi_dma *buffer = &wifi->dma[i];
             if (buffer->memory && buffer->token == token && buffer->size == length && !buffer->mapped) {
-                result = wifi_map(wifi->owner, va_to_pa(buffer->memory), length, 0);
+                result = wifi_map(wifi->owner, buffer->bus, length, 0);
                 if (result > 0)
                     buffer->mapped = result;
                 break;

@@ -14,6 +14,7 @@
 #include "core/errno.h"
 
 #include "abi/native/types.h"
+#include "abi/native/device_open_validate.h"
 #include "abi/native/errno.h"
 #include "abi/native/rights.h"
 #include "abi/native/syscall_entry.h"
@@ -458,8 +459,7 @@ int64_t sys_a20_device_open(const a20_syscall_args_t *args)
         return -A20_ERR_FAULT;
     a20_device_open_args_t kargs;
     A20_VALIDATE_AND_COPY(uargs, kargs);
-    if (kargs.size != sizeof(kargs) || kargs.version != 1 ||
-        !kargs.rights || (kargs.rights & ~A20_DEVICE_RIGHT_ALL))
+    if (!a20_device_open_args_valid(&kargs))
         return -A20_ERR_INVALID_ARGUMENT;
 
     task_t *cur = proc_current();
@@ -476,7 +476,8 @@ int64_t sys_a20_device_open(const a20_syscall_args_t *args)
     struct a20_device_cap *cap = NULL;
     int ret;
     if (kargs.bus == A20_DEVICE_BUS_PCI) {
-        ret = device_cap_open_pci(0, (uint16_t)kargs.vendor,
+        ret = device_cap_open_pci((uint16_t)kargs.segment,
+                                  (uint16_t)kargs.vendor,
                                   (uint16_t)kargs.device, kargs.index,
                                   kargs.rights, cur->pid, &cap);
     } else if (kargs.bus == A20_DEVICE_BUS_MMIO) {

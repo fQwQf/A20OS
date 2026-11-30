@@ -218,7 +218,37 @@ static inline a20_status_t a20_device_open(uint32_t bus, uint32_t vendor,
     args.vendor = vendor;
     args.device = device;
     args.index = index;
-    args._pad = 0;
+    args.segment = 0;
+    args.phys_base = 0;
+    args.length = 0;
+    args.out_handle = A20_HANDLE_NULL;
+    args._pad2 = 0;
+    a20_status_t r = a20_syscall6(A20_SYS_device_open,
+                                  (uint64_t)&args, 0, 0, 0, 0, 0);
+    if (a20_status_is_ok(r) && out_handle)
+        *out_handle = args.out_handle;
+    return r;
+}
+
+/* PCI-only variant with an explicit segment/domain.  The segment must be
+ * carried with the handle for config, IRQ and DMA operations; it is never
+ * inferred from a bus/dev/func that could repeat in another domain. */
+static inline a20_status_t a20_device_open_pci_segment(uint16_t segment,
+                                                       uint32_t vendor,
+                                                       uint32_t device,
+                                                       uint32_t index,
+                                                       uint32_t rights,
+                                                       a20_handle_t *out_handle)
+{
+    a20_device_open_args_t args;
+    args.size = sizeof(args);
+    args.version = 1;
+    args.bus = A20_DEVICE_BUS_PCI;
+    args.rights = rights;
+    args.vendor = vendor;
+    args.device = device;
+    args.index = index;
+    args.segment = segment;
     args.phys_base = 0;
     args.length = 0;
     args.out_handle = A20_HANDLE_NULL;
@@ -243,7 +273,7 @@ static inline a20_status_t a20_device_open_mmio(uint64_t phys_base,
     args.vendor = 0;
     args.device = 0;
     args.index = 0;
-    args._pad = 0;
+    args.segment = 0;
     args.phys_base = phys_base;
     args.length = length;
     args.out_handle = A20_HANDLE_NULL;

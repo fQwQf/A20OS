@@ -48,7 +48,6 @@
 #include "core/shared_device_call.h"
 #include "core/shared_mmio.h"
 #endif
-#include "core/kallsyms.h"
 #include "core/klog.h"
 #include "core/string.h"
 #include "core/stdio.h"
@@ -358,6 +357,11 @@ void *drv_device_get_resource(void *dev, int type, int index)
 int drv_device_set_devfs_name(void *dev, const char *name)
 {
     return device_set_devfs_name((device_t *)dev, name);
+}
+
+int drv_device_set_devfs_name_indexed(void *dev, const char *base)
+{
+    return device_set_devfs_name_indexed((device_t *)dev, base);
 }
 
 void drv_driver_probe_all(void)
@@ -1157,6 +1161,7 @@ const struct drv_export drv_export_table[] = {
      * name string itself has to live in the module's own memory, so the core
      * takes a raw pointer instead of being exported directly. */
     { "drv_device_set_devfs_name", drv_device_set_devfs_name },
+    { "drv_device_set_devfs_name_indexed", drv_device_set_devfs_name_indexed },
     { "drv_driver_probe_all", drv_driver_probe_all },
     /* Stable binary Driver SDK v1 */
     { "drv_sdk_register_v1", drv_sdk_register_v1 },
@@ -1289,6 +1294,7 @@ const struct drv_export drv_export_table[] = {
     { "pci_device_find_get", (void *)pci_device_find_get },
     { "pci_device_scope_get", (void *)pci_device_scope_get },
     { "pci_requester_reserve", (void *)pci_requester_reserve },
+    { "pci_requester_reserve_segment", (void *)pci_requester_reserve_segment },
     { "pci_requester_release", (void *)pci_requester_release },
     { "device_is_registered", (void *)device_is_registered },
     { "amd_iommu_scope_get", (void *)amd_iommu_scope_get },
@@ -1417,10 +1423,6 @@ const struct drv_export drv_export_table[] = {
     { "snprintf",            (void *)snprintf },
     { "vsnprintf",           (void *)vsnprintf },
     { "panic",               (void *)panic },
-    /* Symbol lookup remains a driver-facing diagnostic for modules that print
-     * their own backtraces; the stall reporter itself lives in the kernel. */
-    { "kallsyms_lookup",     (void *)kallsyms_lookup },
-    { "kallsyms_print",      (void *)kallsyms_print },
     /* hwapi passthroughs used by module class drivers */
     { "dma_alloc_coherent",  (void *)dma_alloc_coherent },
     { "dma_free_coherent",   (void *)dma_free_coherent },

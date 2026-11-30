@@ -45,12 +45,18 @@ uint32_t pci_class_code(const device_t *dev);
 /* PCI vendor/device as vendor << 16 | device. */
 uint32_t pci_device_id(const device_t *dev);
 /* Published function address, without exposing the private enumeration record.
- * Returns -ENODEV for devices on another bus. */
+ * Returns -ENODEV for devices on another bus.  The segment-aware variant keeps
+ * segment identity available to capability/IOMMU consumers; the legacy
+ * variant remains segment-zero for callers whose ABI carries no segment. */
 int pci_device_location(const device_t *dev, unsigned *bus,
                         unsigned *slot, unsigned *function);
+int pci_device_location_segment(const device_t *dev, uint16_t *segment,
+                                unsigned *bus, unsigned *slot,
+                                unsigned *function);
 /* Process-context lookup of a published function. Returns a device reference
- * (device_put by caller), or clears out on failure. Current hosts support only
- * segment zero (-EOPNOTSUPP otherwise); missing functions return -ENODEV.
+ * (device_put by caller), or clears out on failure. The lookup is keyed by the
+ * full segment/requester pair; a segment the platform cannot access has no
+ * published records, so it returns -ENODEV rather than aliasing segment zero.
  * The reference pins metadata, not physical presence or a driver binding.
  * Serialize lookup AND subsequent binding/config use with a discovery
  * transaction when they must describe the same lifecycle observation. */
@@ -65,10 +71,17 @@ typedef struct pci_requester_reservation pci_requester_reservation_t;
  * deduplicates 1..MAX IDs, then reserves the whole set atomically. Overlap is
  * -EBUSY even for the same owner. Nonzero segment -> -EOPNOTSUPP; too many
  * input IDs -> -E2BIG. Failure clears out. Pins owner, not its binding; the
- * reservation survives unregister, BDF replacement and controller rebind. */
+ * reservation survives unregister, BDF replacement and controller rebind.
+ * The legacy user-device ABI is segment-zero only; kernel IOMMU/IVRS owners
+ * that have already validated a firmware segment use the explicit variant. */
 int pci_requester_reserve(device_t *owner, uint16_t segment,
                             const uint16_t *requesters, size_t count,
                             pci_requester_reservation_t **out);
+/* Same lease semantics with an explicit validated segment namespace.  Callers
+ * must obtain the segment from firmware/controller policy, not guess it. */
+int pci_requester_reserve_segment(device_t *owner, uint16_t segment,
+                                  const uint16_t *requesters, size_t count,
+                                  pci_requester_reservation_t **out);
 /* Task context, exclusive release. DMA/context invalidation must already be
  * confirmed by the provider; preserve this handle on uncertain hardware stop.
  * No automatic release on device teardown and no hardware access here. */
@@ -99,7 +112,54 @@ int pci_user_device_find(uint16_t vendor, uint16_t device,
 /* Nth (zero-based) matching function.  pci_user_device_find() is index 0. */
 int pci_user_device_find_index(uint16_t vendor, uint16_t device,
                                unsigned index, pci_user_device_info_t *out);
+/* Segment-aware variant of pci_user_device_find_index().  The returned devid
+ * is still the segment-local requester ID; callers must keep @segment
+ * alongside it for later config/IOMMU operations. */
+int pci_user_device_find_index_segment(uint16_t segment, uint16_t vendor,
+                                       uint16_t device, unsigned index,
+                                       pci_user_device_info_t *out);
+/* Segment is part of the lookup key: the same vendor/device in another
+ * domain is not the requested function.  Kept inline so the host ABI test can
+ * cover the exact predicate used by the production scan. */
+static inline bool pci_user_function_matches(uint16_t slot_segment,
+                                             uint16_t slot_vendor,
+                                             uint16_t slot_device,
+                                             uint16_t segment,
+                                             uint16_t vendor,
+                                             uint16_t device)
+{
+    return slot_segment == segment && slot_vendor == vendor &&
+           slot_device == device;
+}
+/* Match a segment-local requester ID against a published slot.  This is the
+ * bus-master/IOMMU identity rule; two domains may repeat the same BDF. */
+static inline bool pci_user_requester_matches(uint16_t slot_segment,
+                                              uint16_t slot_bus,
+                                              uint16_t slot_dev,
+                                              uint16_t slot_func,
+                                              uint16_t segment,
+                                              uint16_t devid)
+{
+    return slot_segment == segment && slot_bus == (uint16_t)(devid >> 8) &&
+           slot_dev == (uint16_t)((devid >> 3) & 0x1fU) &&
+           slot_func == (uint16_t)(devid & 0x7U);
+}
+/* Find the user-viewable PCI function whose BAR0 contains @physical.  Fails
+ * closed when the function is bound to a kernel driver.  This is the legacy
+ * segment-zero udriver lookup path; nonzero domains must use a capability
+ * handle, which retains the segment explicitly. */
+int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out);
+/* Find a registered function by vendor/device without requiring BAR0 or a
+ * user-mappable aperture.  Driver-package presence checks use this; a kernel
+ * module can own a function whose first BAR is absent or not yet assigned. */
+device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
+                                    uint16_t device, unsigned index);
 int pci_user_device_bus_master(uint16_t devid, int enable);
+/* Enable/disable bus mastering on one segment-local requester.  The legacy
+ * wrapper above is segment zero; capability owners pass their recorded
+ * segment so two domains with the same bus/dev/func never alias. */
+int pci_user_device_bus_master_segment(uint16_t segment, uint16_t devid,
+                                       int enable);
 void pci_enumerate(uintptr_t ecam_base, int bus_start, int bus_end);
 /* Enumerate one PCI segment (domain).  Segments share the topology code and
  * have independent stable device records; a platform without segment-aware

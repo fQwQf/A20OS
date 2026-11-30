@@ -27,6 +27,7 @@
 #include "drivers/core/riscv_iommu_internal.h"
 #include "drivers/iommu.h"
 #include "drivers/core/dma_mapping.h"
+#include "drivers/core/iova.h"
 #include "drivers/core/fence.h"
 #include "core/errno.h"
 #include "mm/slab.h"
@@ -114,7 +115,7 @@
 #define IOMMU_CMD_DID_SHIFT  40u
 
 #define IOMMU_USER_IOVA      0x01000000ull
-#define IOMMU_USER_MAX_PAGES 64u
+#define IOMMU_USER_MAX_PAGES 512u
 
 static const device_id_t riscv_iommu_ids[] = {
     { RISCV_IOMMU_VENDOR, RISCV_IOMMU_DEVICE, VENDOR_ANY, DEVICE_ANY, 0 },
@@ -122,6 +123,7 @@ static const device_id_t riscv_iommu_ids[] = {
 };
 
 static uint64_t g_iommu_base;
+static uint16_t g_iommu_segment;
 static uint8_t *g_iommu_ddt;
 static uint64_t *g_iommu_cq;
 static uint64_t *g_iommu_fq;
@@ -147,7 +149,9 @@ typedef struct iommu_user_domain {
     pfn_t l1_pfn;
     pfn_t l0_pfn;
     uint64_t *l0;
-    uint64_t mapped_pages;
+    uint32_t mapped_count;
+    struct iova_allocator iova;
+    uint64_t iova_bitmap[(IOMMU_USER_MAX_PAGES + 63u) / 64u];
     /* User refs per IOVA; PFN_NONE for RAM retained by a native mapping. */
     pfn_t pinned[IOMMU_USER_MAX_PAGES];
     uint64_t fault_count;
@@ -416,6 +420,10 @@ static int riscv_iommu_probe(device_t *dev)
 {
     if (!dev)
         return -1;
+    unsigned bus, slot, function;
+    if (pci_device_location_segment(dev, &g_iommu_segment, &bus, &slot,
+                                    &function) < 0)
+        return -ENODEV;
     if (pci_enable_and_assign_bars(dev) != 0) {
         kerr("[IOMMU] %s: BAR setup failed\n", dev->name);
         return -1;
@@ -591,7 +599,8 @@ retry:
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
 
     pci_requester_reservation_t *reservation = NULL;
-    int ret = pci_requester_reserve(device, 0, &devid, 1, &reservation);
+    int ret = pci_requester_reserve_segment(device, g_iommu_segment, &devid,
+                                            1, &reservation);
     if (ret) {
         flags = spin_lock_irqsave(&g_iommu_domain_lock);
         memset(d, 0, sizeof(*d));
@@ -652,6 +661,9 @@ retry:
     d->l1_pfn = l1_pfn;
     d->l0_pfn = l0_pfn;
     d->l0 = l0;
+    (void)iova_allocator_init(&d->iova, IOMMU_USER_IOVA,
+                              IOMMU_USER_MAX_PAGES, d->iova_bitmap,
+                              PAGE_SIZE);
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
     uint32_t pscid = (uint32_t)(d - g_user_domains) + 1U;
     if (iommu_context_translate(devid, pfn_to_phys(root_pfn), pscid) < 0) {
@@ -686,7 +698,7 @@ static int domain_claim(uint16_t devid, int owner_pid)
 {
     driver_discovery_begin();
     device_t *device = NULL;
-    int ret = pci_device_find_get(0, devid, &device);
+    int ret = pci_device_find_get(g_iommu_segment, devid, &device);
     if (!ret) ret = domain_claim_locked(devid, owner_pid, device);
     device_put(device);
     driver_discovery_end();
@@ -718,16 +730,13 @@ static int domain_map_pages(uint16_t devid, int owner_pid, const pfn_t *pages,
         spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
         return -1;
     }
-    uint64_t run = npages == 64 ? ~0ull : (1ull << npages) - 1;
-    uint32_t first = 0;
-    while (first + npages <= IOMMU_USER_MAX_PAGES &&
-           (d->mapped_pages & (run << first)))
-        first++;
-    if (first + npages > IOMMU_USER_MAX_PAGES) {
+    uint64_t iova = 0;
+    if (iova_alloc(&d->iova, npages, 1, &iova) < 0) {
         g_iommu_stats.map_failures++;
         spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
         return -1;
     }
+    uint32_t first = (uint32_t)((iova - IOMMU_USER_IOVA) / PAGE_SIZE);
     for (uint32_t i = 0; i < npages; i++) {
         /* Native mapping owns either frame refs or an entire order-N buffer.
          * Never frame_get its allocation tails. User quarantine owns its own
@@ -739,9 +748,9 @@ static int domain_map_pages(uint16_t devid, int owner_pid, const pfn_t *pages,
                            IOMMU_PTE_V | IOMMU_PTE_R | IOMMU_PTE_U | IOMMU_PTE_A |
                            (direction == DRIVER_DMA_TO_DEVICE ? 0 : IOMMU_PTE_W | IOMMU_PTE_D);
     }
-    d->mapped_pages |= run << first;
+    d->mapped_count += npages;
     g_iommu_stats.mapped_pages += npages;
-    *out_iova = IOMMU_USER_IOVA + (uint64_t)first * PAGE_SIZE;
+    *out_iova = iova;
     *needs_unmap = true;
     wmb();
     if (iommu_cmd(IOMMU_CMD_IOTINVAL, 0) < 0 ||
@@ -809,10 +818,7 @@ static int domain_unmap(uint16_t devid, int owner_pid, uint64_t iova,
     uint32_t first = (uint32_t)((iova - IOMMU_USER_IOVA) / PAGE_SIZE);
     uint64_t flags = spin_lock_irqsave(&g_iommu_domain_lock);
     iommu_user_domain_t *d = iommu_domain_for(devid, owner_pid);
-    uint64_t run = npages == 64 ? ~0ull : (1ull << npages) - 1;
-    uint64_t mask = first < IOMMU_USER_MAX_PAGES ? run << first : 0;
-    if (!d || first + npages > IOMMU_USER_MAX_PAGES ||
-        (d->mapped_pages & mask) != mask) {
+    if (!d || !iova_range_allocated(&d->iova, iova, npages)) {
         spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
         return -1;
     }
@@ -822,12 +828,15 @@ static int domain_unmap(uint16_t devid, int owner_pid, uint64_t iova,
     int r = iommu_cmd(IOMMU_CMD_IOTINVAL, 0) < 0 ||
             iommu_cmd(IOMMU_CMD_IOFENCE, 0) < 0 ? -1 : 0;
     if (r == 0) {
-        d->mapped_pages &= ~mask;
+        (void)iova_free(&d->iova, iova, npages);
+        d->mapped_count -= npages;
         g_iommu_stats.unmaps++;
         g_iommu_stats.mapped_pages -= npages;
         for (uint32_t i = 0; i < npages; i++)
-            if (d->pinned[first + i] != PFN_NONE)
+            if (d->pinned[first + i] != PFN_NONE) {
                 frame_put(d->pinned[first + i]);
+                d->pinned[first + i] = PFN_NONE;
+            }
     }
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
     return r;
@@ -920,7 +929,8 @@ int riscv_iommu_domain_fault(uint16_t devid, int owner_pid,
             pci_cfg_write16(owner->native_device, 4, command & ~4U);
             disabled = (pci_cfg_read16(owner->native_device, 4) & 4) ? -1 : 0;
         } else {
-            disabled = pci_user_device_bus_master(owner->devid, 0);
+            disabled = pci_user_device_bus_master_segment(
+                g_iommu_segment, owner->devid, 0);
         }
         int invalidated = iommu_context_block(owner->devid);
         owner->isolation_error = disabled || invalidated ? -EIO : 0;
@@ -956,7 +966,7 @@ static int domain_detach(uint16_t devid, int owner_pid,
     pfn_t root_pfn = d->root_pfn;
     pfn_t l1_pfn = d->l1_pfn;
     pfn_t l0_pfn = d->l0_pfn;
-    uint64_t mapped = d->mapped_pages;
+    uint32_t mapped = d->mapped_count;
     pci_requester_reservation_t *reservation = d->reservation;
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
 
@@ -968,7 +978,7 @@ static int domain_detach(uint16_t devid, int owner_pid,
         return -1;
     }
     for (unsigned i = 0; i < IOMMU_USER_MAX_PAGES; i++)
-        if ((mapped & (1ull << i)) && d->pinned[i] != PFN_NONE)
+        if (d->pinned[i] != PFN_NONE)
             frame_put(d->pinned[i]);
     pfa_free_page(root_pfn);
     pfa_free_page(l1_pfn);
@@ -1052,15 +1062,19 @@ static int native_create(device_t *device, struct driver_dma_domain **out)
     if (device->user_owned)
         return -EBUSY;
     unsigned bus, slot, function;
-    int ret = pci_device_location(device, &bus, &slot, &function);
+    uint16_t segment = 0;
+    int ret = pci_device_location_segment(device, &segment, &bus, &slot,
+                                          &function);
     if (ret)
         return ret;
+    if (segment != g_iommu_segment)
+        return -EOPNOTSUPP;
     if (bus > 255 || slot > 31 || function > 7)
         return -EINVAL;
     uint16_t devid = (bus << 8) | (slot << 3) | function;
     if (!iommu_dc(devid)) return -EOPNOTSUPP;
     device_t *published = NULL;
-    ret = pci_device_find_get(0, devid, &published);
+    ret = pci_device_find_get(g_iommu_segment, devid, &published);
     if (!ret && published != device) ret = -ESTALE;
     device_put(published);
     if (ret) return ret;
@@ -1118,7 +1132,9 @@ int riscv_iommu_dma_domain_create(device_t *device, struct driver_dma_domain **o
 
 static bool riscv_iommu_routes(uint32_t pci_id)
 {
-    return pci_id <= 0xffffU;
+    /* Keep the pre-existing "provider present, attach will validate ready
+     * state" contract; only the segment key becomes strict. */
+    return iommu_pci_id_matches_segment(g_iommu_segment, pci_id);
 }
 
 static int user_attach_device(uint32_t pci_id, int owner)

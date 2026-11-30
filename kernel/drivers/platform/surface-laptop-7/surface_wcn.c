@@ -637,7 +637,7 @@ static int wcn_probe(device_t *dev)
             .info = {DRIVER_PROTOCOL_DEVFS_FILE, 1, sizeof(wcn7850_file_ops), 0},
             .ops = &wcn7850_file_ops,
         };
-        rc = drv_device_set_devfs_name(dev, "wcn7850");
+        rc = drv_device_set_devfs_name_indexed(dev, "wcn7850");
         if (!rc)
             rc = device_add_protocol(dev, &protocol);
         if (rc)

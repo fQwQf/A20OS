@@ -288,9 +288,12 @@ typedef struct {
     e1000_tx_desc_t *tx;
     uint8_t (*rx_buf)[E1000_BUF_SIZE];
     uint8_t (*tx_buf)[E1000_BUF_SIZE];
-    /* Owns the four arrays above in one piece; this is the kmalloc() pointer
-     * itself, because that is what kfree() takes. */
+    /* Owns the four arrays above in one driver_dma_buffer allocation.  The
+     * ring base and every descriptor address below are that allocation's DMA
+     * base plus an offset, never a direct-map translation of ring_mem. */
+    struct driver_dma_buffer *ring_dma;
     void *ring_mem;
+    uint64_t ring_dma_base;
     /* Interrupt throttle interval programmed into ITR, in microseconds, or 0
      * when the part has no ITR.  Reported on the ready line so a diff of two
      * boots shows whether throttling is in force. */
@@ -375,10 +378,10 @@ static int e1000_hardware_stop(e1000_device_t *nic)
  * Allocate the DMA rings at probe time so each bound controller owns its
  * descriptors and payload storage.
  *
- * va_to_pa() (kernel/include/mm/mm.h:26) is a flat subtraction of PAGE_OFFSET,
- * so any kernel virtual address converts; and a request above SLAB_MAX_OBJ
- * (kernel/mm/slab.c:12) goes straight to the buddy allocator and comes back as
- * whole pages, which is the 16-byte ring-base alignment RDBAL/RDBAL need.
+ * One driver_dma_buffer keeps both descriptor rings and both bounce-buffer
+ * arrays in a single device-visible allocation.  The ring bases and every
+ * descriptor payload address are that allocation's DMA address plus an
+ * offset, so the NIC never receives a kernel direct-map address.
  */
 static size_t e1000_ring_bytes(void)
 {
@@ -391,11 +394,20 @@ static size_t e1000_ring_bytes(void)
 #define E1000_ALIGN(p, a) \
     ((p) = (void *)(((uintptr_t)(p) + ((a) - 1)) & ~(uintptr_t)((a) - 1)))
 
+static uint64_t e1000_dma_addr(const e1000_device_t *nic,
+                               const void *ptr)
+{
+    return nic->ring_dma_base + ((const uint8_t *)ptr -
+                                 (const uint8_t *)nic->ring_mem);
+}
+
 static void e1000_free_rings(e1000_device_t *nic)
 {
-    if (nic->ring_mem)
-        kfree(nic->ring_mem);
+    if (nic->ring_dma)
+        driver_dma_buffer_put(nic->ring_dma);
+    nic->ring_dma = NULL;
     nic->ring_mem = NULL;
+    nic->ring_dma_base = 0;
     nic->rx = NULL;
     nic->tx = NULL;
     nic->rx_buf = NULL;
@@ -405,25 +417,18 @@ static void e1000_free_rings(e1000_device_t *nic)
 static int e1000_alloc_rings(e1000_device_t *nic, device_t *dev)
 {
     size_t size = e1000_ring_bytes();
-    void *raw = kmalloc(size);
-    if (!raw) {
-        kinfo("[E1000] no memory for %u-entry rings (%zu bytes)\n",
-              (unsigned)E1000_RING_SIZE, size);
-        return -1;
+    struct driver_dma_buffer *ring_dma;
+    int rc = driver_dma_buffer_create(dev, size, 64, &ring_dma);
+    if (rc) {
+        kinfo("[E1000] no DMA memory for %u-entry rings (%zu bytes): %d\n",
+              (unsigned)E1000_RING_SIZE, size, rc);
+        return rc;
     }
+    void *raw = driver_dma_buffer_data(ring_dma);
     memset(raw, 0, size);
+    nic->ring_dma = ring_dma;
     nic->ring_mem = raw;
-
-    /* One block backs both rings and both bounce-buffer arrays, so a single
-     * range check covers every address programmed below: RDBAL/RDBAH,
-     * TDBAL/TDBAH and all 512 descriptor addresses. */
-    if (!dma_range_ok(dev, va_to_pa(raw), size)) {
-        kinfo("[E1000] ring block 0x%lx..0x%lx is outside the declared DMA "
-              "window\n", (unsigned long)va_to_pa(raw),
-              (unsigned long)(va_to_pa(raw) + size - 1));
-        e1000_free_rings(nic);
-        return -EOPNOTSUPP;
-    }
+    nic->ring_dma_base = driver_dma_buffer_address(ring_dma);
 
     void *p = raw;
     /* The rings go first and page aligned: RDBAL is the low 32 bits of a 64-bit
@@ -1065,8 +1070,8 @@ static int e1000_probe(device_t *dev)
     e1000_write(nic, E1000_RAH0, rah);
 
     for (uint32_t i = 0; i < E1000_RING_SIZE; i++) {
-        nic->rx[i].address = va_to_pa(nic->rx_buf[i]);
-        nic->tx[i].address = va_to_pa(nic->tx_buf[i]);
+        nic->rx[i].address = e1000_dma_addr(nic, nic->rx_buf[i]);
+        nic->tx[i].address = e1000_dma_addr(nic, nic->tx_buf[i]);
         /* Pre-arm the TX DD bits while building the ring; see the DD note on
          * E1000_TXD_STAT_DD above. */
         nic->tx[i].status = E1000_TXD_STAT_DD;
@@ -1078,7 +1083,7 @@ static int e1000_probe(device_t *dev)
     arch_dma_sync_for_device(nic->rx, (size_t)E1000_RING_SIZE * sizeof(nic->rx[0]));
     arch_dma_sync_for_device(nic->tx, (size_t)E1000_RING_SIZE * sizeof(nic->tx[0]));
 
-    uint64_t rx_pa = va_to_pa(nic->rx);
+    uint64_t rx_pa = e1000_dma_addr(nic, nic->rx);
     /* The ring base is a 64-bit physical address split into the low and the
      * high 32-bit half.  RDLEN is the ring's *byte* length, so the descriptor
      * count has to be multiplied by the 16-byte wire stride: the device walks
@@ -1091,7 +1096,7 @@ static int e1000_probe(device_t *dev)
     e1000_write(nic, E1000_RDH, 0);
     e1000_write(nic, E1000_RDT, E1000_RING_SIZE - 1U);
 
-    uint64_t tx_pa = va_to_pa(nic->tx);
+    uint64_t tx_pa = e1000_dma_addr(nic, nic->tx);
     /* Same 64-bit split and the same byte units on transmit.  TDH is
      * the descriptor the device is retiring and TDT the next one it should
      * send, so an empty ring is both 0. */

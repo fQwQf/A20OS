@@ -54,7 +54,7 @@
 
 | 文档 | 说明 |
 |---|---|
-| 驱动实现符合性与限制 | 当前实现矩阵：已迁移模块、不可迁移边界、驱动类状态 |
+| [驱动架构初始审计收尾](meta/architecture-audit-closeout.md) | 初始审计清单逐项状态、代码证据与保留边界 |
 | [文档范围与一致性](meta/documentation-consistency.md) | 跨页面共同口径、权威入口和历史记录边界 |
 | [构建、测试与提交](meta/testing-and-submission.md) | 编译矩阵、失败清理和提交证据 |
 

@@ -51,7 +51,7 @@ NET_STATS 是独立协议扩展，VirtIO-net、RTL8139 已提供；consumer 用 
 
 操作表为 `char_dev_ops_t`，read/write 返回实际字节数，非阻塞无进展返回 EAGAIN；poll 观察 readiness，不消费数据或睡眠。未知 ioctl 返回 ENOTTY；原始 arg 需按已知 ABI 明确封送。
 
-类默认生成 `/dev/charN`；probe 内可用 `device_set_devfs_name()` 选择本实例名称（例如 vport0）。名字复制到 publication，拒绝空、超长、含斜杠或冲突的名字，发布后不能改名。它不提供任意 vnode/权限/用户 ABI 注册。名称冲突属于 publication 失败，进入可失败退出；不能保证硬件清理一定一次成功。
+类默认生成 `/dev/charN`；probe 内可用 `device_set_devfs_name()` 选择本实例名称（例如 vport0），或用 `device_set_devfs_name_indexed()` 让首个发布实例保留裸名、后续实例自动获得第一个空闲的 `<base>-N`。名字复制到 publication，拒绝空、超长、含斜杠或冲突的名字，发布后不能改名。后者的名称分配与 publication 在同一 class 锁内完成，并行 probe 不会争到同一节点。它不提供任意 vnode/权限/用户 ABI 注册。名称冲突属于 publication 失败，进入可失败退出；不能保证硬件清理一定一次成功。
 
 UART 的寄存器、收发和 IRQ 属于硬件实现，tty 层负责 termios、行编辑与前台进程组。参考[用户接口](../classes/userspace-and-devfs.md)与[virtio-console](../classes/virtio-console.md)。
 
