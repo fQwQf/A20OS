@@ -30,6 +30,10 @@ uintptr_t firmware_acpi_mcfg_base(void);
  * these records so a host bridge in a nonzero PCI segment is visible. */
 int firmware_acpi_mcfg_count(size_t *out);
 int firmware_acpi_mcfg_get(size_t index, acpi_mcfg_entry_t *out);
+/* Single-record convenience form: segment plus ECAM base/bus range. */
+int firmware_acpi_mcfg_segment(size_t index, uint16_t *segment,
+                               uintptr_t *ecam_va, uint8_t *start_bus,
+                               uint8_t *end_bus);
 /* "BIOS" or "UEFI": whether a boot path handed over an RSDP address.  That only
  * happens under UEFI, so when one was given it is the answer rather than an
  * inference; otherwise it falls back to whether the legacy search succeeds.  A

@@ -260,6 +260,24 @@ int drv_sdk_v2_pci_find_capability(a20_sdk_dev_t dev, uint8_t cap_id,
     return 0;
 }
 
+int drv_sdk_v2_pci_msix_vectors_alloc(a20_sdk_dev_t dev, unsigned count,
+                                      uint32_t *base_out)
+{
+    if (!dev || !base_out || !count)
+        return -EINVAL;
+    int base = 0;
+    int ret = pci_msix_alloc_vectors(sdk_v2_device(dev), count, &base);
+    if (!ret)
+        *base_out = (uint32_t)base;
+    return ret;
+}
+
+void drv_sdk_v2_pci_msix_release(a20_sdk_dev_t dev)
+{
+    if (dev)
+        pci_msix_release(sdk_v2_device(dev));
+}
+
 int drv_sdk_v2_pci_msix_enable(a20_sdk_dev_t dev, unsigned vectors)
 {
     return dev ? pci_msix_enable(sdk_v2_device(dev), vectors) : -EINVAL;

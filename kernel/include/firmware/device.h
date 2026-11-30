@@ -9,6 +9,11 @@ int firmware_device_enumerate(const fw_node_t *root);
  * add devices that became available, and unbind/rebind devices whose _CRS
  * resources changed.  Task context; returns the number of published changes. */
 int firmware_device_refresh(const fw_node_t *root);
+/* Re-read resources after an ACPI rescan.  Only unbound devices are updated;
+ * a bound driver keeps its parsed resource view until it is rebound. */
+void firmware_device_refresh_resources(void);
+/* Remove firmware devices whose refreshed _STA reports absent. */
+void firmware_device_prune_absent(void);
 int firmware_device_prepare(struct device *device);
 /* Translate an auxiliary device's IRQ before it has a driver binding. Uses
  * already published resources or its firmware reference and registered domain;

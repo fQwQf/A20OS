@@ -15,11 +15,24 @@ uintptr_t arch_pci_bar_to_resource(uint64_t bar_addr);
 /* CPU-physical allocation aperture; unavailable platforms return -EOPNOTSUPP. */
 int arch_pci_mmio_window(uint64_t *base, uint64_t *size);
 /* Optional per-segment/per-bus aperture (root port / bridge window).  The weak
- * default in pci_bus.c returns the host aperture for every segment and bus.
- * A segment-aware implementation must read bridge configuration through the
- * segment's own ECAM table, not through the segment-zero HAL. */
+ * default in pci_bus.c prefers a registered segment aperture (see below) and
+ * otherwise the host aperture, intersected with the narrowest bridge window.
+ * A nonzero segment with no registered aperture fails closed.  A segment-aware
+ * implementation must read bridge configuration through the segment's own
+ * ECAM table, not through the segment-zero HAL. */
 int arch_pci_mmio_window_for_bus(uint16_t segment, int bus, uint64_t *base,
                                  uint64_t *length);
+/* Register a platform/firmware MMIO aperture for one PCI segment.  The range
+ * is CPU-physical and inclusive; a segment can be registered once.  This is
+ * how a platform covers nonzero segments whose ECAM is known but whose BAR
+ * window is not described by arch_pci_mmio_window().  Duplicate registration
+ * returns -EEXIST; zero/overflowing ranges return -EINVAL. */
+int pci_mmio_aperture_register(uint16_t segment, uint64_t base,
+                               uint64_t length);
+/* Look up a registered segment aperture.  Returns -ENOENT when the platform
+ * did not provide one. */
+int pci_mmio_aperture_lookup(uint16_t segment, uint64_t *base,
+                             uint64_t *length);
 /* Generic bridge-window scanner used by arch_pci_mmio_window_for_bus().
  * @read must be the segment-aware configuration reader (returning
  * 0xffffffff for an absent function).  Returns 0 with the deepest matching

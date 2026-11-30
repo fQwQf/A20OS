@@ -27,8 +27,6 @@ extern void aarch64_gicv3_set_bases(uintptr_t gicd, uintptr_t gicr,
 extern void aarch64_gicv3_send_reschedule(uint64_t mpidr);
 extern void aarch64_boot_clean_page_tables(void);
 
-static uintptr_t efi_ecam_base;
-static int efi_bus_start, efi_bus_end;
 
 static uint64_t efi_timer_read_ticks(void) { return timer_get_ticks(); }
 static uint64_t efi_timer_ticks_per_sec(void) { return aarch64_timer_freq(); }
@@ -69,29 +67,6 @@ static int acpi_gicv3_bases(uintptr_t *gicd, uintptr_t *gicr, uintptr_t *size)
     *gicr = (uintptr_t)(gr + PAGE_OFFSET);
     *size = (uintptr_t)gr_size;
     return 0;
-}
-
-static void acpi_pci_window(void)
-{
-    const acpi_context_t *acpi = arch_acpi_context();
-    if (!acpi)
-        return;
-    acpi_table_t table;
-    if (acpi_table_find(acpi, "MCFG", 0, &table) != ACPI_OK)
-        return;
-    if (table.length >= 60) {
-        uint64_t base = 0;
-        uint64_t start = 0, end = 0;
-        acpi_table_read(&table, 44, 8, &base);
-        acpi_table_read(&table, 54, 1, &start);
-        acpi_table_read(&table, 55, 1, &end);
-        if (base && end >= start) {
-            efi_ecam_base = (uintptr_t)base;
-            efi_bus_start = (int)start;
-            efi_bus_end = (int)end + 1;
-        }
-    }
-    acpi_table_release(acpi, &table);
 }
 
 static unsigned efi_smp_discover(smp_cpu_desc_t *cpus, unsigned capacity,
@@ -170,7 +145,6 @@ static void efi_early_init(void)
     uintptr_t gicd, gicr, gicr_size;
     if (acpi_gicv3_bases(&gicd, &gicr, &gicr_size) == 0)
         aarch64_gicv3_set_bases(gicd, gicr, gicr_size);
-    acpi_pci_window();
     machine_profile_early_init();
 }
 
@@ -188,6 +162,31 @@ static void efi_enumerate_devices(void)
 }
 
 extern int arm_smmu_v3_init(void);
+extern void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
+                                  int bus_start, int bus_end);
+
+static void acpi_pci_enumerate_windows(void)
+{
+    const acpi_context_t *acpi = arch_acpi_context();
+    if (!acpi)
+        return;
+    acpi_table_t table;
+    if (acpi_table_find(acpi, "MCFG", 0, &table) != ACPI_OK)
+        return;
+    size_t count = 0;
+    if (acpi_mcfg_count(&table, &count) == ACPI_OK) {
+        (void)acpi_pci_register_mmio_apertures();
+        for (size_t i = 0; i < count; i++) {
+            acpi_mcfg_entry_t entry;
+            if (acpi_mcfg_get(&table, i, &entry) != ACPI_OK)
+                continue;
+            pci_enumerate_segment(entry.segment,
+                                  (uintptr_t)(entry.base + PAGE_OFFSET),
+                                  entry.start_bus, (int)entry.end_bus + 1);
+        }
+    }
+    acpi_table_release(acpi, &table);
+}
 
 static void efi_enumerate_buses(void)
 {
@@ -198,9 +197,7 @@ static void efi_enumerate_buses(void)
     if (machine_profile_active())
         return;
     (void)arm_smmu_v3_init();
-    if (efi_ecam_base)
-        pci_enumerate((uintptr_t)(efi_ecam_base + PAGE_OFFSET),
-                      efi_bus_start, efi_bus_end);
+    acpi_pci_enumerate_windows();
 }
 
 const char *arch_bootargs_get(void)
@@ -216,8 +213,9 @@ int arch_cpuinfo_fields(char *buf, size_t size)
 
 static const board_config_t aarch64_efi = {
     .name = "aarch64-efi",
-    .ram_base = ARM_PC_RAM_BASE,
-    .ram_end = ARM_PC_RAM_END,
+    /* RAM is described by the UEFI memory map in boot_context, not by a
+     * compile-time board window.  ARM_PC_RAM_BASE/END remain only the loader
+     * link/load agreement (see board_boot.h), never an allocator aperture. */
     .irqchip = &aarch64_gicv3_ops,
     .timer = &efi_timer_ops,
     .smp = &efi_smp_ops,

@@ -39,6 +39,18 @@ int arch_pci_bar_reachable(uint64_t base, uint64_t size)
     return 1;
 }
 
+uint32_t arch_pci_config_read32(int bus, int dev, int func, uint32_t reg)
+{
+    (void)bus; (void)dev; (void)func; (void)reg;
+    return 0xffffffffU;
+}
+
+void arch_pci_config_write32(int bus, int dev, int func, uint32_t reg,
+                             uint32_t val)
+{
+    (void)bus; (void)dev; (void)func; (void)reg; (void)val;
+}
+
 int driver_resource_check_range(device_t *owner, const resource_t *resource,
                                 uint64_t *busy_end)
 {
@@ -51,6 +63,14 @@ int driver_resource_check_range(device_t *owner, const resource_t *resource,
 
 void mutex_lock(mutex_t *lock) { (void)lock; }
 void mutex_unlock(mutex_t *lock) { (void)lock; }
+
+int klog_level;
+int klog_write_ex(int level, const char *fmt, ...)
+{
+    (void)level;
+    (void)fmt;
+    return 0;
+}
 
 /* One type-1 bridge at 00:01.0 in segment 0 and 1 with different memory
  * windows.  Register values carry the address bits in [31:20] at [15:4], as
@@ -81,6 +101,11 @@ int main(void)
 {
     uint64_t seg1_first = 0, seg2_first = 0, seg1_second = 0, seg2_second = 0;
     uint64_t reused = 0;
+
+    /* A nonzero segment has no architecture host window: the platform must
+     * publish its aperture before BAR allocation may use it. */
+    assert(!pci_mmio_aperture_register(1, 0x10000000ULL, 0x10000ULL));
+    assert(!pci_mmio_aperture_register(2, 0x10000000ULL, 0x10000ULL));
 
     assert(!pci_allocate_mmio(1, 0, 0x1000, 0, &seg1_first));
     assert(!pci_allocate_mmio(2, 0, 0x1000, 0, &seg2_first));

@@ -78,7 +78,7 @@ MMIO 使用 `pci_map_bar()` 或受管映射 API。`resource.start` 是 CPU 物�
 
 每条异步请求持有自己的存储所有权。IRQ 确认设备已经交还请求后调用 complete；任务 retire 完成缓存/映射/cookie 清理后才发布 fence。等待超时不取消 DMA，不授权回收页面。worker 模式在调度器初始化后启动，多个队列可共享 workqueue；早期启动用有界 poll 驱动同一个后端。
 
-consumer 持 endpoint 引用并配对 `driver_protocol_begin/end`，在 access 内调用 ops。异步方法可以返回独立 fence 引用并结束 access，但已接受请求必须自持 backing。现有六类优先用 class adapter，新增功能可发布独立协议，完整调用示例见[原生协议](core-model.md#原生协议组合能力而非扩大全局-vtable)。
+consumer 持 endpoint 引用并配对 `driver_protocol_begin/end`，在 access 内调用 ops。异步方法可以返回独立 fence 引用并结束 access，但已接受请求必须自持 backing。现有七类（char/block/net/input/display/audio/rtc）优先用 class adapter，新增功能可发布独立协议，完整调用示例见[原生协议](core-model.md#原生协议组合能力而非扩大全局-vtable)。
 
 类操作的返回值按[设备类接口](device-classes.md)实现：例如网络 send 成功返回字节数，块 read/write 成功返回 0；不能统一套用一个成功值。类方法接收内核 buffer，用户地址检查属于 ABI adapter。display 的默认选择和 scanout backing 另见[显示类](../classes/display.md)。
 

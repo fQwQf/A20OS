@@ -7,12 +7,17 @@
 #include "mm/slab.h"
 #include "core/string.h"
 #include "core/stdio.h"
+#include "firmware/device.h"
+#include "drivers/bus/pci_bus.h"
+#include "drivers/bus/pci_hal.h"
 #include <uacpi/uacpi.h>
 #include <uacpi/utilities.h>
 #include <uacpi/resources.h>
 #include <uacpi/notify.h>
 #include <uacpi/event.h>
 #include <uacpi/sleep.h>
+#include <uacpi/notify.h>
+#include <uacpi/kernel_api.h>
 
 struct acpi_irq {
     uint32_t number, flags;
@@ -412,6 +417,9 @@ snapshot(void *opaque, uacpi_namespace_node *node, uacpi_u32 depth) {
         return UACPI_ITERATION_DECISION_NEXT_PEER;
     return UACPI_ITERATION_DECISION_CONTINUE;
 }
+
+
+
 static const char *node_name(const fw_node_t *n) {
     return record_for(n)->name;
 }
@@ -814,6 +822,9 @@ static uacpi_status acpi_hotplug_notify(uacpi_handle context,
                    r->parent->name, parent_changed);
         }
     }
+    /* A hot-added host bridge may publish a segment aperture that did not
+     * exist at boot; register it before the PCI rescan allocates BARs. */
+    (void)acpi_pci_register_mmio_apertures();
     fw_node_t firmware_node = node_for(firmware_record);
     int devices = firmware_device_refresh(&firmware_node);
     uint64_t state_flags = spin_lock_irqsave(&r->state_lock);
@@ -928,6 +939,7 @@ int acpi_namespace_initialize(const acpi_context_t *context, fw_node_t *out) {
            UACPI_PATCH);
     return 0;
 }
+
 int acpi_pci_root(unsigned segment, unsigned bus, fw_node_t *out) {
     if (!out || namespace_state != 1)
         return -ENOENT;
@@ -949,6 +961,170 @@ int acpi_pci_root(unsigned segment, unsigned bus, fw_node_t *out) {
     }
     return -ENOENT;
 }
+struct pci_aperture_pick {
+    uint64_t base, length;
+    int below_4g;
+    int found;
+};
+
+static void pci_aperture_consider(struct pci_aperture_pick *pick,
+                                  uint64_t start, uint64_t length)
+{
+    if (!length || length - 1U > ~(uint64_t)0 - start)
+        return;
+    int below_4g = start + length - 1U <= 0xffffffffULL;
+    if (pick->found && pick->below_4g == below_4g &&
+        length <= pick->length)
+        return;
+    if (pick->found && !below_4g && pick->below_4g)
+        return;
+    pick->base = start;
+    pick->length = length;
+    pick->below_4g = below_4g;
+    pick->found = 1;
+}
+
+static void pci_aperture_address(struct pci_aperture_pick *pick,
+                                 const uacpi_resource_address_common *common,
+                                 uint64_t min, uint64_t max,
+                                 uint64_t translation)
+{
+    if (common->type != UACPI_RANGE_MEMORY || max < min ||
+        translation > ~(uint64_t)0 - min)
+        return;
+    uint64_t start = min + translation;
+    uint64_t end = max + translation;
+    if (end < start)
+        return;
+    pci_aperture_consider(pick, start, end - start + 1U);
+}
+
+static uacpi_iteration_decision pci_aperture_resource(void *opaque,
+                                                      uacpi_resource *res)
+{
+    struct pci_aperture_pick *pick = opaque;
+    switch (res->type) {
+    case UACPI_RESOURCE_TYPE_MEMORY24:
+        if (res->memory24.maximum >= res->memory24.minimum)
+            pci_aperture_consider(
+                pick, (uint64_t)res->memory24.minimum << 8,
+                ((uint64_t)res->memory24.maximum -
+                 res->memory24.minimum + 1U) << 8);
+        break;
+    case UACPI_RESOURCE_TYPE_MEMORY32:
+        if (res->memory32.maximum >= res->memory32.minimum)
+            pci_aperture_consider(
+                pick, res->memory32.minimum,
+                (uint64_t)res->memory32.maximum -
+                    res->memory32.minimum + 1U);
+        break;
+    case UACPI_RESOURCE_TYPE_FIXED_MEMORY32:
+        pci_aperture_consider(pick, res->fixed_memory32.address,
+                              res->fixed_memory32.length);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS16:
+        pci_aperture_address(pick, &res->address16.common,
+                             res->address16.minimum, res->address16.maximum,
+                             res->address16.translation_offset);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS32:
+        pci_aperture_address(pick, &res->address32.common,
+                             res->address32.minimum, res->address32.maximum,
+                             res->address32.translation_offset);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS64:
+        pci_aperture_address(pick, &res->address64.common,
+                             res->address64.minimum, res->address64.maximum,
+                             res->address64.translation_offset);
+        break;
+    case UACPI_RESOURCE_TYPE_ADDRESS64_EXTENDED:
+        pci_aperture_address(pick, &res->address64_extended.common,
+                             res->address64_extended.minimum,
+                             res->address64_extended.maximum,
+                             res->address64_extended.translation_offset);
+        break;
+    default:
+        break;
+    }
+    return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+/* Decode one host-bridge record into its segment and MMIO aperture. */
+static int acpi_pci_aperture_record(acpi_node_record_t *r, uint16_t *segment,
+                                    uint64_t *base, uint64_t *length)
+{
+    fw_node_t n = node_for(r);
+    if ((!match_id(&n, "PNP0A03") && !match_id(&n, "PNP0A08")) ||
+        available(&n) != 1)
+        return -ENOENT;
+    uacpi_u64 seg = 0;
+    uacpi_status status = uacpi_eval_simple_integer(r->handle, "_SEG", &seg);
+    if (status && status != UACPI_STATUS_NOT_FOUND)
+        return -ENOENT;
+    if (seg > 0xffffU)
+        return -EINVAL;
+    struct pci_aperture_pick pick = {0};
+    status = uacpi_for_each_device_resource(r->handle, "_CRS",
+                                            pci_aperture_resource, &pick);
+    if (status || !pick.found)
+        return -ENOENT;
+    *segment = (uint16_t)seg;
+    *base = pick.base;
+    *length = pick.length;
+    return 0;
+}
+
+int acpi_pci_mmio_aperture(unsigned segment, uint64_t *base, uint64_t *length)
+{
+    if (!base || !length || namespace_state != 1)
+        return -ENOENT;
+    for (acpi_node_record_t *r = records; r; r = r->all_next) {
+        uint16_t found_segment;
+        uint64_t found_base, found_length;
+        if (acpi_pci_aperture_record(r, &found_segment, &found_base,
+                                     &found_length))
+            continue;
+        if (found_segment != segment)
+            continue;
+        *base = found_base;
+        *length = found_length;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+int acpi_pci_register_mmio_apertures(void)
+{
+    if (namespace_state != 1)
+        return -ENOENT;
+    int registered = 0;
+    for (acpi_node_record_t *r = records; r; r = r->all_next) {
+        uint16_t segment;
+        uint64_t base, length;
+        if (acpi_pci_aperture_record(r, &segment, &base, &length))
+            continue;
+        if (!segment) {
+            /* Keep the architecture host window when it exists; segment 0 is
+             * special because arch_pci_mmio_window() is its documented
+             * source.  AArch64 has no such window, so _CRS fills the gap. */
+            uint64_t host_base, host_length;
+            if (!arch_pci_mmio_window(&host_base, &host_length) &&
+                host_length)
+                continue;
+        }
+        int rc = pci_mmio_aperture_register(segment, base, length);
+        if (!rc) {
+            registered++;
+            kinfo("[ACPI] PCI segment %u MMIO aperture from _CRS\n",
+                  segment);
+        } else if (rc != -EEXIST) {
+            kwarn("[ACPI] PCI segment %u: cannot register MMIO aperture: %d\n",
+                  segment, rc);
+        }
+    }
+    return registered;
+}
+
 int acpi_pci_child(const fw_node_t *n, unsigned dev, unsigned function,
                    fw_node_t *out) {
     acpi_node_record_t *p = record_for(n);
@@ -1076,6 +1252,16 @@ int acpi_pci_route(const fw_node_t *n, unsigned d, unsigned f, unsigned p,
     (void)p;
     (void)g;
     return -ENOENT;
+}
+int acpi_pci_mmio_aperture(unsigned segment, uint64_t *base,
+                           uint64_t *length) {
+    (void)segment;
+    (void)base;
+    (void)length;
+    return -EOPNOTSUPP;
+}
+int acpi_pci_register_mmio_apertures(void) {
+    return -EOPNOTSUPP;
 }
 int acpi_namespace_poweroff(void) {
     return -EOPNOTSUPP;

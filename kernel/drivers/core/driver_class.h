@@ -258,6 +258,19 @@ typedef struct input_dev_ops {
 } input_dev_ops_t;
 
 /* ============================================================
+ * RTC device operations
+ *
+ * Used by: /dev/rtcN, hwclock and timekeeping seed paths.
+ * read_time returns seconds since the Unix epoch.  set_time is optional;
+ * a read-only RTC (for example CMOS on a machine whose firmware owns the
+ * clock) leaves it NULL and userspace gets -EOPNOTSUPP.
+ * ============================================================ */
+typedef struct rtc_dev_ops {
+    int     (*read_time)(struct device *dev, uint64_t *seconds);
+    int     (*set_time)(struct device *dev, uint64_t seconds);
+} rtc_dev_ops_t;
+
+/* ============================================================
  * Display/GPU device operations
  *
  * Used by: framebuffer / graphics subsystem

@@ -239,7 +239,7 @@ ramfs 相对 Linux ABI 的缺口：
 
 ### 3.6 devfs（`kernel/fs/devfs/devfs.c`）
 
-devfs 是合成设备树。`g_nodes` 提供编译期静态节点；驱动核心虽注册 char/block/net/input/display/audio 六类 class 设备，但通用动态 devfs 节点只为 char/block/audio 生成 `/dev/charN`、`diskN`、`audioN`。input/display 继续通过静态 `/dev/event0` 与 `/dev/fb0` 聚合节点消费，net 没有通用动态 devfs 节点。
+devfs 是合成设备树。`g_nodes` 只保留 tty、loop、pts、misc、`/dev/rtc` 聚合节点等基础设施；驱动核心注册 char/block/net/input/display/audio/rtc 七类 class 设备，其中 char/block/input/display/audio/rtc 的节点由 `class_device_t` 注册表动态投影为 `/dev/charN`、`diskN`、`eventN`、`fbN`、`cardN`/`renderD(128+N)`、`controlCN`/`pcmCNDMp/c`、`rtcN`。net class 仍没有通用 devfs 节点，`/dev/net/tun` 是内核服务的固定节点。
 
 | Op | Support | Errno | 说明 / 代码引用 |
 |----|---------|-------|------------------------|

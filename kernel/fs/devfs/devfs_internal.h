@@ -71,6 +71,10 @@ extern vfile_ops_t g_devfs_kmsg_ops;
 /* ops table defined in devfs_rtc.c */
 extern vfile_ops_t g_devfs_rtc_ops;
 int devfs_rtc_ioctl(unsigned long req, void *arg);
+/* /dev/rtcN: route the Linux RTC ioctl subset to the published RTC class
+ * device instead of the aggregate kernel wall clock. */
+struct class_device;
+int devfs_rtc_class_ioctl(struct class_device *cdev, unsigned long req, void *arg);
 
 /* shared no-op lseek (defined in devfs.c) */
 long devfs_noop_lseek(vfile_t *vf, long offset, int whence);

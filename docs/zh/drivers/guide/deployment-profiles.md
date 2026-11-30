@@ -17,7 +17,7 @@ Early DriverStore 是解除“模块在根盘上、根盘驱动又是模块”�
 
 启动生命周期已经分为两个实际入口：`driver_manager_early_init()` 在 `vfs_init()` 之后、`mount_block_devices()` 之前仅扫描 `/boot/drivers` 并只激活内核模块；`driver_manager_init()` 在 `proc_init()` 后注册 runtime board device 并扫描 `/bin/lib/drivers`，此时才允许生成用户服务。这样 early 包无法错误地在进程子系统尚未初始化时启动用户态代码。
 
-generic 只链接驱动核心、总线与 `GENERIC_KERNEL_SERVICE_SRCS` 的显式内核服务： I²C注册表、固件GPIO输入适配、loop/udisk/tun、pty/uart/fbcon、framebuffer/simplefb/ lsdc-boot/gpu_core/DRM、audio_core/ALSA、input_mux和USB core。simplefb及lsdc-boot是保留固件scanout的启动例外，不是把所有显示硬件驱动静态链接的许可。设备包由 `components/drivers.toml` 和 `tools/mk/driver-modules.mk` 按架构列出，不能把`EMBEDDED_DEVICE_DRIVER_SRCS` 自动等同于generic包集合。Early集合按架构不同；Runtime 只接收该架构模块清单扣除Early集合后的包。StarFive/LS2K GMAC、DesignWare I²C与I²C-HID 目前没有generic包；RTW broker的构建开关当前限定x86 embedded。新增服务、embedded设备或 generic包必须分别进入对应账本，说明启动依赖和资源所有权。
+generic 只链接驱动核心、总线与 `GENERIC_KERNEL_SERVICE_SRCS` 的显式内核服务： I²C注册表、固件GPIO输入适配、loop/udisk/tun、pty/uart/fbcon、framebuffer/simplefb/ lsdc-boot/gpu_core/DRM、audio_core/ALSA、input_mux和USB core。simplefb及lsdc-boot是保留固件scanout的启动例外，不是把所有显示硬件驱动静态链接的许可。设备包由 `components/drivers.toml` 和 `tools/mk/driver-modules.mk` 按架构列出，不能把`EMBEDDED_DEVICE_DRIVER_SRCS` 自动等同于generic包集合。Early集合按架构不同；Runtime 只接收该架构模块清单扣除Early集合后的包。StarFive/LS2K GMAC、DesignWare I²C与I²C-HID 目前没有generic包；RTW broker 在 `WIFI_RTW89=1` 时作为 `GENERIC_KERNEL_SERVICE_SRCS` 进入 embedded 与 generic 两种 profile，不再是 embedded 专属。新增服务、embedded设备或 generic包必须分别进入对应账本，说明启动依赖和资源所有权。
 
 板级设备通过 `platform_bus` 注册并携带 `hardware_id`，驱动按 platform id 匹配；驱动核心不再允许无总线设备被任意总线无关驱动抢占，无总线驱动必须提供显式 `match()` 才能绑定（UART 串口服务即按设备名匹配）。不得为了移动源文件而在模块中复制 transport、IRQ、DMA 或 class 服务实现。
 

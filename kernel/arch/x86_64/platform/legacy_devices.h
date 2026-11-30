@@ -1,8 +1,12 @@
 #ifndef A20_X86_LEGACY_DEVICES_H
 #define A20_X86_LEGACY_DEVICES_H
 #include "../../common/module_devices.h"
-/* PC-AT fixed I/O fallback. ACPI HIDs are canonical when present. */
+/* PC-AT fixed I/O fallback. ACPI HIDs are canonical when present; the
+ * synthetic nodes are only published when the user explicitly asks for the
+ * legacy escape hatch with a20.x86.legacy=1. */
 static inline void x86_legacy_configure_devices(void) {
+    if (!board_legacy_fallback_enabled())
+        return;
     static const char speaker_id[] = "PNP0800", rtc_id[] = "PNP0B00";
     static const fw_static_property_t speaker_properties[] =
         {

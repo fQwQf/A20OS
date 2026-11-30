@@ -25,7 +25,7 @@ flowchart TD
 |---|---|---|
 | 发现与归属 | firmware node、bus match、device_register、dependency | 一个硬件实例由一个枚举者发布；驱动不重新扫描/配置已归属硬件 |
 | 绑定与服务 | device_add_protocol、device_endpoint_get、driver_protocol_begin/end | 每次绑定有独立不可变协议快照；离线拒绝新调用，排空后才能回收实例/代码 |
-| 传统设备类 | class_ops、原生 primary protocol、class adapter | 六类既有驱动自动提供协议；扩展能力无需修改所有类的公共 vtable |
+| 传统设备类 | class_ops、原生 primary protocol、class adapter | 七类既有驱动自动提供协议；扩展能力无需修改所有类的公共 vtable |
 | CPU/设备资源 | checked MMIO/port claim、IRQ、DMA domain/mapping、原生 buffer/VMO | 地址空间、访问许可、缓存交接、存储引用和硬件停止分别管理；错误不得静默退化成裸物理 DMA |
 | 执行与完成 | queue/request、IRQ、fence、watch、共享 workqueue | 有界 admission 与并行 active、FIFO 依赖、排队取消；IRQ complete 后任务退休成功才 signal fence，stop 失败保留绑定与请求 |
 | 部署与用户边界 | 同一 driver_t、.a20drv、用户态服务代理 | 内建和模块同一生命周期；用户服务还要经过 Native 权限/资源仲裁，协议 ID 本身不授权硬件访问 |
@@ -151,7 +151,7 @@ flowchart TD
 
 `driver_t` 代表一种驱动实现，通常是一个文件内的静态对象。一份驱动可以绑定多个设备。`class_type` 和 `class_ops` 向块层、网络栈、输入层、显示层或音频层提供稳定接口。
 
-`bus_type_t` 决定某个 `device_t` 是否匹配某个 `driver_t`。PCI、VirtIO-MMIO 和 platform bus 已有公共实现。固件设备通过统一 `fw_node_t` 枚举器发布；没有 DT/ACPI 的固定硬件使用静态 provider。原生总线负责自身子设备，不应为每个设备定义私有 bus。启动与完整发现契约见 [启动模型](../../dev/boot-model.md)。
+`bus_type_t` 决定某个 `device_t` 是否匹配某个 `driver_t`。PCI、VirtIO-MMIO 和 platform bus 已有公共实现。总线可在 `cleanup(dev)` 中回收 core 拥有的 per-device 状态：驱动 `remove()` 成功返回后和 probe 失败清理时都会调用它，且发生在 devres 释放之前；PCI 用它禁用 MSI-X 并归还向量范围，即使驱动忘记释放也不会泄漏。固件设备通过统一 `fw_node_t` 枚举器发布；没有 DT/ACPI 的固定硬件使用静态 provider。原生总线负责自身子设备，不应为每个设备定义私有 bus。启动与完整发现契约见 [启动模型](../../dev/boot-model.md)。
 
 ## 四层边界
 

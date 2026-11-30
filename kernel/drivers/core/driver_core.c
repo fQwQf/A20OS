@@ -1134,6 +1134,11 @@ static int device_unbind(device_t *dev) {
             goto done;
         }
     }
+    /* Bus-owned resources outlive driver-owned ones: the driver may have
+     * moved IRQ handlers/vectors, but the PCI core owns the allocated MSI-X
+     * range.  Run after remove so the driver can stop hardware first. */
+    if (dev->bus && dev->bus->cleanup)
+        dev->bus->cleanup(dev);
     device_release_resources(dev);
     release_dependencies(dev);
     dev->drv = NULL; dev->drv_priv = NULL;
@@ -1211,6 +1216,8 @@ static int driver_probe_bound_device_impl(driver_t *drv, device_t *dev) {
         return 0;
     }
     /* DRIVER_PROBE_FAILURE_CLEANUP: failed probes leave no half-bound device. */
+    if (dev->bus && dev->bus->cleanup)
+        dev->bus->cleanup(dev);
     device_release_resources(dev);
     if (ret != -EPROBE_DEFER) release_dependencies(dev);
     dev->drv = NULL;
@@ -1398,6 +1405,8 @@ int driver_unregister(driver_t *drv) {
         if (!bound) break;
         ret = device_unbind(bound);
         if (ret) goto done;
+        kinfo("[DRIVER] unbound '%s' from withdrawing driver '%s'\n",
+              bound->name, drv->name);
     }
     uint64_t flags = spin_lock_irqsave(&g_driver_core_lock);
 #ifdef CONFIG_DRIVER_REGISTRY_RUST
@@ -1418,6 +1427,8 @@ int driver_unregister(driver_t *drv) {
         drv->module = NULL;
     }
 done:
+    if (!ret)
+        kinfo("[DRIVER] driver '%s' withdrawn\n", drv->name);
     driver_withdrawal_pop(&withdrawal);
     driver_ops_unlock();
     return ret;

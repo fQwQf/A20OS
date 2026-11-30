@@ -1,0 +1,37 @@
+# Nonzero PCI segment aperture gate.
+#
+# QEMU PC machines expose only segment 0, so this boots a synthetic segment
+# through the production platform-aperture registry and BAR interval allocator:
+# segment 7 has a registered aperture and must allocate/release/reuse from it;
+# segment 8 has no aperture and must still fail closed.  The selftest is gated
+# by the boot argument, so ordinary boots never register a synthetic segment.
+name = "smoke-pci-segment-aperture-x86_64"
+description = "Platform MMIO aperture covers unassigned nonzero-segment BARs"
+arch = "x86_64"
+abi = "both"
+
+[kernel]
+driver_deployment = "generic"
+
+[machine]
+memory = "1G"
+smp = 2
+extra_qemu = ["-append", "pci.aperture_test=1"]
+
+[test]
+commands = [
+  "poweroff",
+]
+expect = [
+  "[PCI-APERTURE] selftest: START",
+  "[PCI] segment 7 MMIO aperture 0xd0000000..0xd00fffff",
+  "[PCI-APERTURE] PASS segment=7 base=0xd0000000 length=0x100000",
+  "allocated=0xd0000000 reused=0xd0000000",
+  "System is going down for power-off NOW",
+]
+timeout = "150s"
+input_delay = 12
+require_clean_exit = true
+
+[net]
+stack = "lwip"
