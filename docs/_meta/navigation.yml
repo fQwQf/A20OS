@@ -166,10 +166,10 @@ nav:
   - security/hardening
   - security/kernel-wx
   - security/release-acceptance
+  - security/user-model
 - section: driver-development
   children:
   - drivers/README
-  - drivers/classes/rtl8852be-wifi
   - section: developer-guides
     children:
     - drivers/guide/getting-started
@@ -195,6 +195,7 @@ nav:
     - drivers/classes/virtio-console
     - drivers/classes/usb-design
     - drivers/classes/userspace-and-devfs
+    - drivers/classes/rtl8852be-wifi
   - section: engineering-practices
     children:
     - drivers/meta/testing-and-submission
@@ -224,6 +225,7 @@ nav:
     - platforms/aarch64-efi
     - platforms/pine-a64
     - platforms/quartz64-zero
+    - platforms/rk3588
     - platforms/rk3328
     - platforms/sun50i-h616
     - platforms/huawei-ct5100
@@ -243,21 +245,21 @@ nav:
     - platforms/virtualbox-aarch64
 - section: build-and-test
   children:
-  - dev/documentation-i18n
   - dev/README
   - dev/build
-  - dev/llvm-toolchain
-  - dev/busybox-ramfs
-  - dev/userland-cleanup-validation
-  - dev/boot-model
+  - dev/test-submodule
   - testing-gates
+  - dev/instances
   - dev/debug
   - kernel/debugging-internals
-  - dev/instances
+  - dev/boot-model
+  - dev/busybox-ramfs
+  - dev/llvm-toolchain
   - dev/userland-submodules
+  - dev/userland-cleanup-validation
   - dev/tooling-internals
-  - dev/test-submodule
   - dev/external-dependencies
+  - dev/documentation-i18n
 - section: packaging-and-distribution
   children:
   - packaging/README
@@ -285,8 +287,15 @@ nav:
   - releases/v1.0
   - releases/v1.0-validation
   - releases/v1.0-comparison
+  - releases/v0.21
+  - releases/v0.20
   - releases/v0.18
   - releases/v0.17
+  - releases/v0.16
+  - releases/v0.11
+  - releases/v0.8
+  - releases/v0.5
+  - releases/v0.4
 - section: contributing
   children:
   - CONTRIBUTING

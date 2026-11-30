@@ -202,6 +202,24 @@ $$\rho_{recv} = \rho_{send} \cap \rho_{transfer}$$
    - 释放本端未读消息和 handle 引用
    - 释放 endpoint 结构
 
+### 2.9 Peer 凭证认证（channel_peer_creds）
+
+```c
+typedef struct a20_peer_creds_args {
+    uint32_t size, version;
+    a20_handle_t channel;
+    uint32_t valid;
+    int32_t pid, uid, euid, gid, egid;
+    uint32_t _reserved;
+} a20_peer_creds_args_t;
+
+int64_t channel_peer_creds(a20_peer_creds_args_t *args); /* 0x0509 */
+```
+
+每个 channel 消息在 **send 时**由内核捕获发送者的 pid/uid/euid/gid/egid；`channel_recv` 把该快照发布到接收 endpoint。接收方随后调用 `channel_peer_creds` 取得**刚刚取出的那条消息**的发送者身份，而不是共享 endpoint 上"最近一个发送者"的猜测。由于快照由 recv 写入，其他并发发送者无法在 recv 与该查询之间篡改答案。
+
+服务注册表使用同一原语做准入，并额外要求查询方提供私有 reply endpoint：服务句柄不会在共享 registry endpoint 上广播，只有发起查询的客户端能收到。
+
 ---
 
 ## 3. Event Queue（事件队列）

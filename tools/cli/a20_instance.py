@@ -30,7 +30,7 @@ QEMU_RUNNABLE_ARCHES: Final = (
 )
 PHYSICAL_ONLY_BOARDS: Final = frozenset({
     "hi3861", "pine-a64", "licheerv-nano", "ls2k0300", "m0sense-bl702",
-    "lichee-pi-zero", "quartz64-zero", "ox64",
+    "lichee-pi-zero", "quartz64-zero", "rock5b", "ox64",
 })
 # Capability arch matrices (nommu, swap, xlator, ramfs-user, smp-verified-qemu)
 # moved to components/trim.toml -- the same registry the Makefile consumes via
@@ -45,6 +45,7 @@ PREPARE_TARGETS: Final = {"pine-a64": "pine-a64-prepare",
                           "licheerv-nano": "licheerv-nano-prepare",
                           "lichee-pi-zero": "lichee-pi-zero-prepare",
                           "quartz64-zero": "quartz64-zero-prepare",
+                          "rock5b": "rock5b-prepare",
                           "ox64": "ox64-prepare",
                           "m0sense-bl702": "m0sense-recovery-assets",
                           "esp32-c3": "esp32-c3-prepare",

@@ -67,7 +67,7 @@ struct mm_seg {
     uint64_t         backing_offset; /* 映射在后备对象中的起始偏移（VFS vnode 或 VMO） */
     uint64_t         vm_flags;       /* VM_* 保护与行为标志 */
     pte_t            pte_flags;      /* 架构底层页表标志快照 */
-    uint32_t         vmar_cap;       /* Native VMAR 权限天花板 */
+    uint32_t         max_prot;       /* 通用 PROT_* 上限（Native VMAR 与 Linux backing grant） */
     struct vmar     *vmar_owner;     /* 所属 VMAR 层次域 */
     struct vfile    *file;           /* 映射源打开文件描述符引用 */
     struct vnode    *file_vnode;     /* 映射目标 VFS 节点 */

@@ -637,6 +637,8 @@ typedef struct a20_spawn_handle {
 
 /* Kill this child when its spawning parent exits. */
 #define A20_SPAWN_PARENT_BOUND (1u << 0)
+/* Version 3: apply uid/gid/capability fields to the child. */
+#define A20_SPAWN_SET_CREDENTIALS (1u << 1)
 
 typedef struct a20_task_spawn_args {
     uint32_t       size;
@@ -658,7 +660,45 @@ typedef struct a20_task_spawn_args {
     a20_handle_t   stdout_handle;
     a20_handle_t   stderr_handle;
     uint32_t       reserved;
+    /* ---- version 3: service-principal credentials ---- */
+    int32_t        uid;
+    int32_t        gid;
+    uint32_t       credential_flags;
+    uint32_t       reserved2;
+    uint64_t       cap_effective;
+    uint64_t       cap_permitted;
+    uint64_t       cap_bounding;
+    /* ---- version 4: session rlimit baseline (indices match
+     * a20auth/session_policy.h) ---- */
+    uint32_t       rlimit_mask;
+    uint32_t       reserved3;
+    uint64_t       rlimit_soft[5];
+    uint64_t       rlimit_hard[5];
+    /* ---- version 5: fixed MLS clearance ceiling (packed label). ---- */
+    uint32_t       clearance_ceiling;
+    uint32_t       clearance_flags;
+    /* ---- version 6: Landlock directory baseline ---- */
+    uint64_t       landlock_rules;
+    uint32_t       landlock_rule_count;
+    uint32_t       landlock_handled_access;
+    /* ---- version 7: Biba integrity (0..3) ---- */
+    uint32_t       integrity;
+    uint32_t       integrity_flags;
 } a20_task_spawn_args_t;
+
+#define A20_SPAWN_SET_INTEGRITY (1u << 0)
+#define A20_SPAWN_INTEGRITY_MAX 3u
+
+#define A20_SPAWN_LANDLOCK_MAX_RULES 8
+typedef struct a20_spawn_landlock_rule {
+    uint64_t path;
+    uint32_t path_len;
+    uint32_t reserved;
+    uint64_t allowed_access;
+} a20_spawn_landlock_rule_t;
+
+#define A20_SPAWN_SET_CLEARANCE_CEILING (1u << 0)
+#define A20_SPAWN_CLEARANCE_VALID       0x00FFFF07u
 
 /* Explicit continuation manifest, shared with task_clone. No handles other
  * than this manifest, root/cwd and self are inherited by the child. */
@@ -1182,6 +1222,14 @@ typedef struct a20_channel_type {
 #define A20_NS_NETWORK    1
 #define A20_NS_PID        2
 #define A20_NS_DEVICE     3
+/* Whole mnt + pid-for-children + user bundle.  Optional flags create fresh
+ * namespaces instead of snapshotting the caller's current ones. */
+#define A20_NS_PROXY      4
+#define A20_NS_PROXY_NEW_MNT  (1u << 0)
+#define A20_NS_PROXY_NEW_PID  (1u << 1)
+#define A20_NS_PROXY_NEW_USER (1u << 2)
+#define A20_NS_PROXY_VALID_FLAGS \
+    (A20_NS_PROXY_NEW_MNT | A20_NS_PROXY_NEW_PID | A20_NS_PROXY_NEW_USER)
 
 typedef struct a20_channel_create_args {
     uint32_t       size;
@@ -1191,6 +1239,54 @@ typedef struct a20_channel_create_args {
     uint64_t       type;            /* a20_channel_type_t* or 0 */
     a20_handle_t   out_endpoints[2];
 } a20_channel_create_args_t;
+
+/* Kernel-attested sender identity of the last message received on a channel.
+ * valid == 0 means nothing has been dequeued yet. */
+#define A20_PEER_CREDS_MAX_GROUPS 32
+
+typedef struct a20_peer_creds_args {
+    uint32_t       size;
+    uint32_t       version;
+    a20_handle_t   channel;
+    uint32_t       valid;
+    int32_t        pid;
+    int32_t        uid;
+    int32_t        euid;
+    int32_t        gid;
+    int32_t        egid;
+    uint32_t       ngroups;
+    uint32_t       _reserved;
+    uint32_t       groups[A20_PEER_CREDS_MAX_GROUPS];
+    uint64_t       cap_effective;
+    uint64_t       cap_permitted;
+    uint64_t       cap_ambient;
+} a20_peer_creds_args_t;
+
+typedef struct a20_audit_event {
+    uint64_t seq;
+    uint64_t timestamp;
+    uint32_t type;
+    int32_t  result;
+    int32_t  pid;
+    uint32_t uid;
+    uint32_t euid;
+    uint32_t loginuid;
+    uint32_t _pad;
+    uint64_t cap_effective;
+    uint64_t arg0;
+    uint64_t arg1;
+} a20_audit_event_t;
+
+typedef struct a20_audit_read_args {
+    uint32_t size;
+    uint32_t version;
+    uint64_t events;
+    uint32_t max_events;
+    uint32_t flags;
+    uint64_t after_seq;
+    uint32_t count;
+    uint32_t lost;
+} a20_audit_read_args_t;
 
 typedef struct a20_msg_send_args {
     uint32_t       size;
@@ -1454,6 +1550,28 @@ typedef struct a20_net_recvmsg_args {
     uint32_t addr_capacity; /* v2 input; out_addr_len reports full size */
     uint32_t out_flags;     /* v2: A20_NET_*_TRUNCATED */
 } a20_net_recvmsg_args_t;
+
+/* Native receive-side SCM_RIGHTS: the kernel installs received files as
+ * A20_OBJ_FILE handles and reports their ids in this control buffer. */
+#define A20_NET_SCM_MAX_FDS 8
+#define A20_NET_SCM_RIGHTS_MAGIC 0x53434d48u /* "SCMH" */
+
+typedef struct a20_net_scm_rights {
+    uint32_t magic;
+    uint32_t count;
+    int32_t  handles[A20_NET_SCM_MAX_FDS];
+} a20_net_scm_rights_t;
+
+/* Peer credentials captured by the kernel at connect/accept. */
+typedef struct a20_net_peer_creds_args {
+    uint32_t size;
+    uint32_t version;
+    int32_t  pid;
+    int32_t  uid;
+    int32_t  gid;
+    uint32_t valid;
+    uint32_t reserved;
+} a20_net_peer_creds_args_t;
 
 typedef struct a20_net_socketpair_args {
     uint32_t       size;

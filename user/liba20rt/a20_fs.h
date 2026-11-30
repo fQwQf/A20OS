@@ -30,6 +30,14 @@ static inline a20_status_t a20_path_create(a20_path_create_args_t *args)
                         0, 0);
 }
 
+/* Set the task's umask; returns the previous value. */
+static inline int a20_umask(int mask)
+{
+    return (int)a20_syscall6(A20_SYS_fs_umask,
+                             (uint64_t)(uint32_t)(mask & 0777),
+                             0, 0, 0, 0, 0);
+}
+
 static inline a20_status_t a20_path_unlink(a20_handle_t dir, const char *name,
                                             uint32_t name_len)
 {

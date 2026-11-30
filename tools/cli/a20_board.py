@@ -65,6 +65,7 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
                       "licheerv-nano": "licheerv-nano-sdcard",
                       "lichee-pi-zero": "lichee-pi-zero-sdcard",
                       "quartz64-zero": "quartz64-zero-sdcard",
+                      "rock5b": "rock5b-sdcard",
                       "ox64": "ox64-sdcard"}.get(inst.board)
             if target is None:
                 raise A20Error(f"no SD-card packager for board {inst.board}")
@@ -75,6 +76,7 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
             image_variable = {"pine-a64": "PINE_A64_IMAGE",
                               "lichee-pi-zero": "LICHEE_PI_ZERO_IMAGE",
                               "quartz64-zero": "QUARTZ64_ZERO_IMAGE",
+                              "rock5b": "ROCK5B_IMAGE",
                               "licheerv-nano": "LICHEERV_NANO_IMAGE",
                               "ox64": "OX64_IMAGE"}.get(inst.board)
             if image_variable and inst.target.boot_media:

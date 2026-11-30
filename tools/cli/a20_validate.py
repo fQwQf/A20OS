@@ -125,7 +125,7 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
         e.append(f"board: no kernel/arch/{inst.arch}/boards/{inst.board} directory")
     physical_arch = {"hi3861": "riscv32",
                      "pine-a64": "aarch64", "ls2k0300": "loongarch64",
-                     "lichee-pi-zero": "arm32", "quartz64-zero": "aarch64",
+                     "lichee-pi-zero": "arm32", "quartz64-zero": "aarch64", "rock5b": "aarch64",
                      "ox64": "riscv64",
                      "m0sense-bl702": "riscv32"}.get(inst.board)
     if physical_arch and inst.arch != physical_arch:
@@ -552,7 +552,7 @@ def _validate_board_sections(inst: Instance, e: list[str], repo_root: Path) -> N
                 e.append("package.kind kernel-bundle: not used with "
                          "target.boot_media; this kind exists for boards with no medium")
         case "board-sdcard":
-            if inst.board not in {"pine-a64", "licheerv-nano", "lichee-pi-zero", "quartz64-zero", "ox64"}:
+            if inst.board not in {"pine-a64", "licheerv-nano", "lichee-pi-zero", "quartz64-zero", "rock5b", "ox64"}:
                 e.append("package.kind board-sdcard: no packager for this board")
             if p.variant is not None and not (inst.board == "quartz64-zero" and p.variant == "video"):
                 e.append("package.variant: board-sdcard only supports quartz64-zero video")

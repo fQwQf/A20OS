@@ -1,0 +1,41 @@
+name = "rk3588"
+description = "Radxa ROCK 5B (RK3588) microSD and serial BusyBox RAMFS"
+arch = "aarch64"
+board = "rock5b"
+abi = "linux"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "embedded"
+ubsan = false
+swap = false
+
+[machine]
+smp = 1
+
+[target]
+serial = "/dev/ttyUSB0"
+baud = 1500000
+boot_timeout = "120s"
+console_check = ["[ROCK 5B] allocator RAM=", "A20OS BusyBox RAMFS"]
+commands = ["printf 'A20_ROCK5B_%s\\n' OK"]
+expect = ["A20_ROCK5B_OK"]
+boot_media = ["build/rock5b/a20os-rock5b-sdcard.img"]
+
+[package]
+kind = "board-sdcard"
+
+[handoff]
+method = "mmc"
+commands = [
+    "setenv fdt_addr_r 0x0a000000",
+    "setenv fdt_high 0x3fffffff",
+    "setenv bootargs a20.hostname=rock5b",
+    "fatload mmc 1:1 ${loadaddr} kernel.bin",
+    "fatload mmc 1:1 ${fdt_addr_r} rk3588-rock-5b.dtb",
+    "booti ${loadaddr} - ${fdt_addr_r}",
+]
+note = """ROCK 5B microSD is mmc1 in the prepared U-Boot. Confirm numbering
+with mmc list if using other firmware. Stop on a failed load. See
+docs/zh/platforms/rk3588.md for wiring and the hardware acceptance procedure.
+"""

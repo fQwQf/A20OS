@@ -77,7 +77,7 @@ VMO 的核心属性可以形式化为四元组 `(pages, size, type, physical lay
 
 ### 3.1 定义
 
-层级 VMAR 的核心对象是 `vmar_t`（`kernel/mm/vmar.c`、`include/mm/vmar.h`）。它维护一棵保留区间树，子节点区间必须落在父节点内且与兄弟不相交。能力天花板（`VMAR_CAN_MAP_*`）沿树单调收窄；经 VMAR 路由的映射把天花板写入映射记录的 `vmar_cap`，使后续 `vm_protect` 不越过当初授权范围。syscall `A20_SYS_vm_create_vmar (0x030b)` 创建根（parent=NULL）或子节点并发布 `A20_OBJ_VMAR` 句柄，`vm_map` args 按 E-APPEND 追加 `vmar` 字段选择路由，含 `SPECIFIC` 定点检查，越界在任何替换映射之前返回 NO_SPACE。关闭句柄仅减引用：子节点持有父引用，映射持有所属节点引用，树随最后一个引用消亡。
+层级 VMAR 的核心对象是 `vmar_t`（`kernel/mm/vmar.c`、`include/mm/vmar.h`）。它维护一棵保留区间树，子节点区间必须落在父节点内且与兄弟不相交。能力天花板（`VMAR_CAN_MAP_*`）沿树单调收窄；经 VMAR 路由的映射把天花板写入映射记录的通用 `max_prot` 字段，使后续 `vm_protect` 不越过当初授权范围。syscall `A20_SYS_vm_create_vmar (0x030b)` 创建根（parent=NULL）或子节点并发布 `A20_OBJ_VMAR` 句柄，`vm_map` args 按 E-APPEND 追加 `vmar` 字段选择路由，含 `SPECIFIC` 定点检查，越界在任何替换映射之前返回 NO_SPACE。关闭句柄仅减引用：子节点持有父引用，映射持有所属节点引用，树随最后一个引用消亡。
 
 Native VMAR 操作的地址空间语义仍直接作用于核心映射记录，与后端相关的字段可简化为：
 
@@ -89,7 +89,7 @@ struct mm_seg {
     uint64_t     backing_offset;/* 后端对象内的偏移：VM_FILE 对 vnode，VM_VMO 对 vmo */
     struct vfile *file;         /* VM_FILE 后端，持有引用 */
     struct vmo  *vmo;           /* 仅 VM_VMO 后端非 NULL */
-    /* 另有 magic、共用 refcount、vmar_cap、sysv_shmid、链表指针等 */
+    /* 另有 magic、共用 refcount、max_prot、sysv_shmid、链表指针等 */
 };
 ```
 
@@ -172,8 +172,8 @@ int64_t vm_protect(uint64_t addr, uint64_t length, uint32_t prot);
 
 语义：
 1. 校验地址、长度和保护位，进入核心 `mm_mprotect`
-2. 核心在 `mm->lock` 内检查整个覆盖区间：带 `VM_NATIVE_CAP` 的记录要求 `new_prot` 不超出 `vmar_cap`，零 cap 代表真实的 `PROT_NONE`，超限返回 `ACCESS`
-3. 检查通过后才拆分记录、更新 PTE 和执行 TLB invalidation；Linux `mprotect` 同样不能放宽 Native 映射。普通 Linux 映射没有 `VM_NATIVE_CAP`，仍遵守 Linux 的保护变更语义。fork、拆分与 remap 保留 cap，只有 cap 与其他后端属性一致的相邻记录才可合并
+2. 核心在 `mm->lock` 内检查整个覆盖区间：每条记录都要求 `new_prot` 不超出 `max_prot`，超限返回 `ACCESS`。Native VMAR 路由把节点天花板写入 `max_prot`；Linux 侧同样记录 backing grant 的上限（`shmat(SHM_RDONLY)` 为只读、`O_RDONLY` 文件的 `MAP_SHARED` 不含写），所以 `mprotect` 不能把只读附加升级为可写。Native 映射的零 cap 代表真实的 `PROT_NONE`，由 `VM_NATIVE_CAP` 与普通 Linux 映射区分
+3. 检查通过后才拆分记录、更新 PTE 和执行 TLB invalidation；fork、拆分与 remap 保留 `max_prot`，只有 cap 与其他后端属性一致的相邻记录才可合并
 
 回归测试在 `user/tests/test_native_mm.c` 第 6 分区：先经 VMAR 以 `R|W` 映射失败（cap 不含 WRITE）、以 `R` 成功，随后对该区间 `vm_protect(R|W)` 必须被拒。
 
@@ -226,7 +226,7 @@ sequenceDiagram
     Note over ProcA,ProcB: 双方通过 addr_A 与 addr_B 零拷贝访问同一组规范 VMO 物理帧
 ```
 
-权限传递上，`vm_share` 的 `rights` 参数限制接收方 handle 权限：只有 READ 时，首次 `vm_map` 的 WRITE 会被清除。此后 `vm_protect` 受该 VMA 建立时盖下的 `vmar_cap` 约束，不能把映射放宽到 cap 之外（§4.4）。
+权限传递上，`vm_share` 的 `rights` 参数限制接收方 handle 权限：只有 READ 时，首次 `vm_map` 的 WRITE 会被清除。此后 `vm_protect` 受该 VMA 建立时盖下的 `max_prot` 约束，不能把映射放宽到 cap 之外（§4.4）。
 
 ---
 
@@ -267,4 +267,4 @@ sequenceDiagram
 
 保护位在映射时由以下因素共同决定：
 
-请求保护位必须符合 VMAR 的能力天花板，再与 source handle 的 READ/WRITE/EXEC rights 求交。有效保护位在映射插入及合并前登记为 `vmar_cap`；`VM_NATIVE_CAP` 区分零权限与未设置上限。后续 protect 不能超出这个创建时上限；W^X 仍由核心 MM 独立执行。VMAR 的区间约束用于 map 的选址准入，映射在插入/合并前持有 `vmar_owner`，fork、拆分和 remap 复制引用；不同节点的映射不合并。核心 remap 的原地扩展、目标空隙与显式固定移动都受原节点区间约束，关闭 handle 不撤销约束。
+请求保护位必须符合 VMAR 的能力天花板，再与 source handle 的 READ/WRITE/EXEC rights 求交。有效保护位在映射插入及合并前登记为 `max_prot`；`VM_NATIVE_CAP` 区分零权限与未设置上限。后续 protect 不能超出这个创建时上限；W^X 仍由核心 MM 独立执行。VMAR 的区间约束用于 map 的选址准入，映射在插入/合并前持有 `vmar_owner`，fork、拆分和 remap 复制引用；不同节点的映射不合并。核心 remap 的原地扩展、目标空隙与显式固定移动都受原节点区间约束，关闭 handle 不撤销约束。

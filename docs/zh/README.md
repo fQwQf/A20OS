@@ -44,12 +44,14 @@
 
 - [architecture.md](architecture.md)：总体架构、双重 ABI 与模块组织
 - [dev/instances.md](dev/instances.md)：实例化构建/运行/冒烟声明（`instances/*.toml` 与 `tools/a20`）与组件注册表
+- [dev/test-submodule.md](dev/test-submodule.md)：可选测试子仓库解耦机制（`tests/` submodule 与轻量宿主自测）
 - [kernel/process-scheduler.md](kernel/process-scheduler.md)：当前进程状态、CPU 所有权、Park/Wake、timeout、信号与 SMP 调度协议
 - [testing-gates.md](testing-gates.md)：本地 smoke 测试与门禁检查
+- [releases/README.md](releases/README.md)：版本发布与演化历程总览（v0.1 ~ v0.21 大事记与架构里程碑）
+- [releases/v0.21.md](releases/v0.21.md)：v0.21 里程碑（外设驱动 Checked Teardown、测试套件 submodule 解耦、全仓瘦身）
 - [releases/v1.0.md](releases/v1.0.md)：稳定版范围、子系统完成清单、实现选择与接口冻结
 - [releases/v1.0-validation.md](releases/v1.0-validation.md)：可重建参照、行为验收、性能测量与发布阻塞
 - [releases/v1.0-comparison.md](releases/v1.0-comparison.md)：成对比较 runner 的 JSON 协议、统计方法和证据规则
-- [releases/v0.17.md](releases/v0.17.md)：v0.17 候选版本范围、构建修正与发布检查
 - [CONTRIBUTING.md](CONTRIBUTING.md)：贡献流程，以及代码与注释规范（语言、格式、何时该写注释、锁序与 ABI 注释约定）
 - [drivers/guide/getting-started.md](drivers/guide/getting-started.md)：从第一个驱动开始理解内核接入方式
 

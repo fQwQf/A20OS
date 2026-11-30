@@ -10,14 +10,42 @@ $(NATIVE_REGISTRY_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SR
 		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
 	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/tests/test_native_registry.c,$@)
 
-$(NATIVE_SVCMGR_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) user/svc/svcmgr.c user/liba20rt/a20_registry.h $(A20_SERVICES_IDL_HDR) \
-		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
-	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/svc/svcmgr.c,$@)
-
-native-registry-arch: $(NATIVE_REGISTRY_BIN) $(NATIVE_SVCMGR_BIN)
+native-registry-arch: $(NATIVE_REGISTRY_BIN) $(if $(filter 1,$(NATIVE_RUST_SVCMGR)),$(NATIVE_SVCMGR_BIN))
 
 native-registry-rv:
 	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-registry-arch
+
+# Session broker: Native listener, per-connection worker and the
+# already-dropped exec shim.  They share the a20auth wire headers under user/lib.
+define NATIVE_SESSION_RECIPE
+@mkdir -p $(dir $(5))
+$(1) -ffreestanding -nostdlib -static $(2) \
+    -Iuser -Iuser/liba20rt -Iuser/lib -T$(NATIVE_LD) \
+    $(3) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+    $(4) $(NATIVE_LIBS) -o $(5)
+endef
+
+SESSION_PROTO_HDR := user/lib/a20auth/session_protocol.h
+AUTHD_PROTO_HDR   := user/lib/a20auth/authd_protocol.h
+
+$(NATIVE_SESSIOND_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/svc/sessiond.c $(SESSION_PROTO_HDR) \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SESSION_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/svc/sessiond.c,$@)
+
+$(NATIVE_SESSION_WORKER_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/svc/session_worker.c $(SESSION_PROTO_HDR) $(AUTHD_PROTO_HDR) \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SESSION_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/svc/session_worker.c,$@)
+
+$(NATIVE_SESSION_EXEC_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/svc/session_exec.c \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SESSION_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/svc/session_exec.c,$@)
+
+native-session-arch: $(NATIVE_SESSIOND_BIN) $(NATIVE_SESSION_WORKER_BIN) $(NATIVE_SESSION_EXEC_BIN)
+native-session-rv:
+	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-session-arch
 
 $(NATIVE_ISOLATION_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) user/tests/test_native_isolation.c $(A20_SERVICES_IDL_HDR) \
 		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
@@ -161,6 +189,56 @@ native-abi-behavior-arch: $(NATIVE_ABI_BEHAVIOR_BIN)
 
 native-abi-behavior-rv:
 	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-abi-behavior-arch
+
+$(NATIVE_MLS_CEILING_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/tests/test_native_mls_ceiling.c \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/tests/test_native_mls_ceiling.c,$@)
+
+native-mls-ceiling-arch: $(NATIVE_MLS_CEILING_BIN)
+
+native-mls-ceiling-rv:
+	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-mls-ceiling-arch
+
+$(NATIVE_LANDLOCK_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/tests/test_native_landlock_vnode.c \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/tests/test_native_landlock_vnode.c,$@)
+
+native-landlock-vnode-arch: $(NATIVE_LANDLOCK_BIN)
+
+native-landlock-vnode-rv:
+	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-landlock-vnode-arch
+
+$(NATIVE_AUDITD_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/svc/auditd.c \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/svc/auditd.c,$@)
+
+native-auditd-arch: $(NATIVE_AUDITD_BIN)
+
+native-auditd-rv:
+	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-auditd-arch
+
+$(NATIVE_AUDIT_TEST_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/tests/test_native_audit.c \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/tests/test_native_audit.c,$@)
+
+native-audit-rv:
+	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-audit-test-arch
+
+native-audit-test-arch: $(NATIVE_AUDIT_TEST_BIN)
+
+$(NATIVE_NSPROXY_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
+		user/tests/test_native_nsproxy.c \
+		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h
+	$(call NATIVE_SVC_RECIPE,$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),user/tests/test_native_nsproxy.c,$@)
+
+native-nsproxy-arch: $(NATIVE_NSPROXY_BIN)
+
+native-nsproxy-rv:
+	$(MAKE) ARCH=riscv64 NOMMU=$(NOMMU) native-nsproxy-arch
 
 native-ubd-arch: $(NATIVE_UBDD_BIN)
 

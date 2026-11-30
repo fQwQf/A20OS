@@ -9,6 +9,7 @@ This directory contains standalone host probes, socket loopback validators, ABI 
 - `rtl8139_host_probe.py`: Realtek RTL8139 host-side packet round-trip verifier.
 - `lwip_lane_host_probe.py`: Parallel hostfwd multi-lane TCP traffic generator.
 - `net_udp_host_probe.py`: Host-side UDP echo and packet integrity probe.
+- `netns_route_probe.py`: Per-network-namespace veth/interface/route isolation gate (`/bin/netns_route_test`).
 
 ### 2. NAT & Conntrack Verifiers
 - `netnat_host_probe.py`: Hostfwd DNAT port-forwarding verification probe.

@@ -201,6 +201,7 @@ static inline int64_t a20_syscall6(uint64_t nr, uint64_t a0, uint64_t a1,
 #define A20_SYS_path_readlink_at 0x0415
 #define A20_SYS_fs_serve 0x0416
 #define A20_SYS_fs_block_io 0x0417
+#define A20_SYS_fs_umask 0x0418
 
 /* ===== Event / IPC (0x0500) ===== */
 #define A20_SYS_event_queue_create 0x0500
@@ -212,6 +213,7 @@ static inline int64_t a20_syscall6(uint64_t nr, uint64_t a0, uint64_t a1,
 #define A20_SYS_channel_recv 0x0506
 #define A20_SYS_event_watch_fs 0x0507
 #define A20_SYS_channel_call 0x0508
+#define A20_SYS_channel_peer_creds 0x0509
 
 /* ===== Cluster (0x0520, docs/zh/cluster/01-abi.md) ===== */
 #define A20_SYS_cluster_set_self 0x0520
@@ -231,6 +233,7 @@ static inline int64_t a20_syscall6(uint64_t nr, uint64_t a0, uint64_t a1,
 #define A20_SYS_net_sendmsg 0x0605
 #define A20_SYS_net_recvmsg 0x0606
 #define A20_SYS_net_socketpair 0x0607
+#define A20_SYS_net_peer_creds 0x060A
 #define A20_SYS_net_getname 0x0608
 #define A20_SYS_net_shutdown 0x0609
 
@@ -248,6 +251,7 @@ static inline int64_t a20_syscall6(uint64_t nr, uint64_t a0, uint64_t a1,
 #define A20_SYS_ns_apply 0x0801
 #define A20_SYS_security_get_context 0x0802
 #define A20_SYS_security_set_context 0x0803
+#define A20_SYS_security_audit_read 0x0804
 
 /* ===== Debug (0x0900) ===== */
 #define A20_SYS_debug_attach 0x0900

@@ -152,7 +152,7 @@ rustup component add --toolchain 1.96.0 rust-src
 
 - LoongArch64：Ubuntu 24.04 的 apt 源没有 `gcc-loongarch64-linux-gnu`，需要单独安装 Loongson 官方交叉工具链。
 - LoongArch32（LA32R）和 PPC64LE 已从当前构建环境清单退出；历史资料不代表当前支持，如需复现，使用 `v0.18` 的干净 checkout。
-- 交叉 gcc 只把 `libc6-dev-*-cross` 列为 **Recommends**：用`--no-install-recommends` 装出来的是一个头文件不全的编译器。内核里有几处会包含 libc 头（例如 `kernel/ipc/keyring.c` 的 `<limits.h>`），所以上面把对应的 `libc6-dev-*-cross` 显式写进来；它们同时带来`linux-libc-dev-*-cross`（UAPI 头）。
+- 交叉 gcc 只把 `libc6-dev-*-cross` 列为 **Recommends**：用`--no-install-recommends` 装出来的是一个头文件不全的编译器。内核里有几处会包含 libc 头（例如 `内核中的少量 libc 头` 的 `<limits.h>`），所以上面把对应的 `libc6-dev-*-cross` 显式写进来；它们同时带来`linux-libc-dev-*-cross`（UAPI 头）。
 - arm32：`libc6-dev-armhf-cross` 提供内核与用户态需要的 libc/UAPI 头。若只把交叉工具链解包到临时目录，可把 `FF_LINUX_UAPI_ROOT` 指向包含`<triple>/include` 的根目录，例如`make FF_LINUX_UAPI_ROOT=/tmp/arm-root/usr check-build-matrix`；这个变量只影响**用户态**的 UAPI 头搜索（`user/Makefile`），不解决内核侧的 libc 头。 ARMv7-M 另走 STM32 目标，工具链不同。
 - ARM32 定时器回归夹具的维护约束见 [时间 ABI](tooling-internals.md#arm32-time-abi)。
 - Python：Makefile 默认调用 `python3`（Python 3.11 或更新版本，仅需标准库）。不需要 Conda，也不会因机器安装了 Conda 而自动切换解释器。可通过 `make PYTHON=/path/to/python3 ...` 显式指定其他解释器。

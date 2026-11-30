@@ -190,11 +190,6 @@ def cmd_native(a) -> int:
         raise SystemExit("error: --native-rust-echod must be 0 or 1")
     if native_rust_echod == "1" and a.arch not in ("riscv64", "riscv32", "aarch64", "x86_64"):
         raise SystemExit("error: Rust echod requires ARCH=riscv64, riscv32, aarch64, or x86_64")
-    native_rust_svcmgr = str(getattr(a, "native_rust_svcmgr", "0"))
-    if native_rust_svcmgr not in ("0", "1"):
-        raise SystemExit("error: --native-rust-svcmgr must be 0 or 1")
-    if native_rust_svcmgr == "1" and a.arch not in ("riscv64", "riscv32", "aarch64", "x86_64"):
-        raise SystemExit("error: Rust svcmgr requires ARCH=riscv64, riscv32, aarch64, or x86_64")
     native_rust_rtcd = str(getattr(a, "native_rust_rtcd", "0"))
     if native_rust_rtcd not in ("0", "1"):
         raise SystemExit("error: --native-rust-rtcd must be 0 or 1")
@@ -277,8 +272,6 @@ def cmd_native(a) -> int:
     service_test_path = generated_user_binary(rust_service_test_binary, "Rust IDL service test")
     rust_echod_path = generated_user_binary(
         getattr(a, "rust_echod_binary", ""), "Rust echod")
-    rust_svcmgr_path = generated_user_binary(
-        getattr(a, "rust_svcmgr_binary", ""), "Rust svcmgr")
     rust_rtcd_path = generated_user_binary(
         getattr(a, "rust_rtcd_binary", ""), "Rust rtcd")
     rust_ufsd_path = generated_user_binary(
@@ -298,7 +291,6 @@ def cmd_native(a) -> int:
         effective_build_id = (f"{a.build_id}\nNATIVE_RUST_PEER={native_rust_peer}"
                               f"\nNATIVE_RUST_IDL_SERVICE={native_rust_idl_service}"
                               f"\nNATIVE_RUST_ECHOD={native_rust_echod}"
-                              f"\nNATIVE_RUST_SVCMGR={native_rust_svcmgr}"
                               f"\nNATIVE_RUST_RTCD={native_rust_rtcd}"
                               f"\nNATIVE_RUST_UFSD={native_rust_ufsd}"
                               f"\nNATIVE_RUST_UFSD_EXT4_ORPHAN={native_rust_ufsd_ext4_orphan}"
@@ -309,7 +301,6 @@ def cmd_native(a) -> int:
         effective_build_id += f"\nNATIVE_RUST_UFSD_TEST_CLOSE_TOKEN_DROP_ACK_ONCE={test_close_token_drop_ack}"
         effective_build_id += f"\nNATIVE_RUST_UFSD_TEST_EXT4_TRUNC_FREE_FAIL_ONCE={test_ext4_trunc_free}"
         old_build_id = stamp_id(stamp)
-        old_rust_svcmgr = "NATIVE_RUST_SVCMGR=1" in old_build_id.splitlines()
         old_rust_echod = "NATIVE_RUST_ECHOD=1" in old_build_id.splitlines()
         native_tag = {"riscv64": "rv", "riscv32": "rv32",
                       "aarch64": "aarch64", "x86_64": "x86_64"}.get(a.arch)
@@ -317,10 +308,6 @@ def cmd_native(a) -> int:
                         if native_tag is not None else None)
         echod_c_reference = (resolved_build_dir / f"svc-echod-c-{native_tag}"
                              if native_tag is not None else None)
-        manager_binary = (resolved_build_dir / f"svcmgr-{native_tag}"
-                          if native_tag is not None else None)
-        manager_c_reference = (resolved_build_dir / f"svcmgr-c-{native_tag}"
-                               if native_tag is not None else None)
         rtcd_binary = (resolved_build_dir / f"rtcd-{native_tag}.a20drv"
                        if a.arch in ("riscv64", "aarch64") and native_tag is not None else None)
         rtcd_c_reference = (resolved_build_dir / f"rtcd-c-{native_tag}.a20drv"
@@ -344,11 +331,6 @@ def cmd_native(a) -> int:
             # A direct service target can create both top-level artifacts
             # without changing the native stamp. A later disabled dev-build
             # must refresh the image inputs and remove those generated files.
-            need_build = True
-        elif (native_rust_svcmgr == "0" and rust_svcmgr_path is not None and
-              (rust_svcmgr_path.exists() or rust_svcmgr_path.is_symlink())):
-            # A direct Rust supervisor target may leave an ELF in the shared
-            # image input directory. A disabled dev-build must remove it.
             need_build = True
         elif (native_rust_echod == "0" and rust_echod_path is not None and
               (rust_echod_path.exists() or rust_echod_path.is_symlink())):
@@ -380,7 +362,6 @@ def cmd_native(a) -> int:
         if not need_build:
             print(f"[NATIVE] {a.build_id} up to date")
             return 0
-        selector_changed = (old_rust_svcmgr != (native_rust_svcmgr == "1"))
         echod_selector_changed = (old_rust_echod != (native_rust_echod == "1"))
         old_rust_rtcd = "NATIVE_RUST_RTCD=1" in old_build_id.splitlines()
         rtcd_selector_changed = (old_rust_rtcd != (native_rust_rtcd == "1"))
@@ -393,17 +374,6 @@ def cmd_native(a) -> int:
                 shutil.copy2(echod_c_reference, echod_binary)
             elif echod_selector_changed:
                 echod_binary.unlink(missing_ok=True)
-        if manager_binary is not None and manager_c_reference is not None:
-            # Seed the normal make target with the preserved C output before
-            # submake.  That gives incremental dependency checks a C artifact
-            # to compare against, while a C-source change still rebuilds it.
-            # When switching from Rust without a reference (for example an
-            # interrupted first opt-in build), remove the wrong implementation
-            # so make cannot accept it as the requested C target.
-            if manager_c_reference.is_file():
-                shutil.copy2(manager_c_reference, manager_binary)
-            elif selector_changed:
-                manager_binary.unlink(missing_ok=True)
         if rtcd_binary is not None and rtcd_c_reference is not None:
             if rtcd_c_reference.is_file():
                 shutil.copy2(rtcd_c_reference, rtcd_binary)
@@ -418,7 +388,6 @@ def cmd_native(a) -> int:
                       f"NATIVE_RUST_PEER={native_rust_peer}",
                       f"NATIVE_RUST_IDL_SERVICE={native_rust_idl_service}",
                       f"NATIVE_RUST_ECHOD={native_rust_echod}",
-                      f"NATIVE_RUST_SVCMGR={native_rust_svcmgr}",
                       f"NATIVE_RUST_RTCD={native_rust_rtcd}",
                       f"NATIVE_RUST_UFSD={native_rust_ufsd}",
                       f"NATIVE_RUST_UFSD_EXT4_ORPHAN={native_rust_ufsd_ext4_orphan}",
@@ -432,6 +401,13 @@ def cmd_native(a) -> int:
                       "native-programs"])
         if rc != 0:
             return rc
+        if native_tag is not None:
+            # Retired supervisor artifacts from the old C/Rust selector.  The
+            # image builder copies every top-level user build file, so leaving
+            # either name behind would ship a second implementation.
+            for stale_name in (f"svcmgr-c-{native_tag}",
+                               f"svcmgr-rust-{native_tag}"):
+                (resolved_build_dir / stale_name).unlink(missing_ok=True)
         # The FAT image builder copies every top-level user build file. Remove
         # only this generated opt-in artifact after a successful C-only build;
         # otherwise a 1→0 transition would silently package a stale peer.
@@ -442,8 +418,6 @@ def cmd_native(a) -> int:
                 service_test_path.unlink(missing_ok=True)
             if native_rust_echod == "0" and service_path is not None:
                 service_path.unlink(missing_ok=True)
-        if native_rust_svcmgr == "0" and rust_svcmgr_path is not None:
-            rust_svcmgr_path.unlink(missing_ok=True)
         if native_rust_rtcd == "0" and rust_rtcd_path is not None:
             rust_rtcd_path.unlink(missing_ok=True)
         if native_rust_ufsd == "0" and rust_ufsd_path is not None:
@@ -452,18 +426,6 @@ def cmd_native(a) -> int:
             rust_ufsd_test_close_token_path.unlink(missing_ok=True)
         if test_ext4_trunc_free == "0" and rust_ufsd_test_ext4_trunc_path is not None:
             rust_ufsd_test_ext4_trunc_path.unlink(missing_ok=True)
-        if manager_binary is not None and manager_c_reference is not None:
-            if native_rust_svcmgr == "1":
-                # Keep the C implementation available for behavior comparison,
-                # but publish Rust at the pathname consumed by smoke scripts
-                # and runtime service launchers.  Preserve the last C-linked
-                # output across repeated opt-in builds before replacing it.
-                shutil.copy2(manager_binary, manager_c_reference)
-                if rust_svcmgr_path is None or not rust_svcmgr_path.is_file():
-                    raise SystemExit("error: Rust svcmgr build succeeded without its ELF")
-                shutil.copy2(rust_svcmgr_path, manager_binary)
-            else:
-                manager_c_reference.unlink(missing_ok=True)
         if echod_binary is not None and echod_c_reference is not None:
             if native_rust_echod == "1":
                 if not echod_binary.is_file():
@@ -657,8 +619,6 @@ def main() -> int:
             s.add_argument("--rust-service-test-binary", default="")
             s.add_argument("--native-rust-echod", choices=("0", "1"), default="0")
             s.add_argument("--rust-echod-binary", default="")
-            s.add_argument("--native-rust-svcmgr", choices=("0", "1"), default="0")
-            s.add_argument("--rust-svcmgr-binary", default="")
             s.add_argument("--native-rust-rtcd", choices=("0", "1"), default="0")
             s.add_argument("--rust-rtcd-binary", default="")
             s.add_argument("--native-rust-ufsd", choices=("0", "1"), default="0")

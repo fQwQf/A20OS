@@ -1015,7 +1015,7 @@ endif
 
 # The envelope adapter retains task/envelope lookup, shadow-table locking and
 # telemetry; Rust owns the scalar expiry/quota/propagation transitions.
-RUST_ENVELOPE_POLICY_SRC := kernel/ipc/envelope_policy.rs
+RUST_ENVELOPE_POLICY_SRC := kernel/security/envelope_policy.rs
 RUST_ENVELOPE_POLICY_TARGET_x86_64 := x86_64-unknown-none
 RUST_ENVELOPE_POLICY_TARGET_aarch64 := $(RUST_AARCH64_TARGET)
 RUST_ENVELOPE_POLICY_TARGET_loongarch64 := loongarch64-unknown-none
@@ -1026,7 +1026,7 @@ RUST_ENVELOPE_POLICY_TARGET_armv7m := thumbv7m-none-eabi
 RUST_ENVELOPE_POLICY_TARGET := $(RUST_ENVELOPE_POLICY_TARGET_$(ARCH))
 RUST_ENVELOPE_POLICY_OBJECT := $(BUILD_DIR)/rust/envelope_policy.o
 
-ifneq ($(filter $(KERNEL_DIR)/ipc/envelope.c,$(KERNEL_SRC)),)
+ifneq ($(filter $(KERNEL_DIR)/security/envelope.c,$(KERNEL_SRC)),)
 ifeq ($(ENVELOPE_POLICY_IMPL),rust)
 ifeq ($(strip $(RUST_ENVELOPE_POLICY_TARGET)),)
 $(error ENVELOPE_POLICY_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
@@ -1050,7 +1050,7 @@ $(RUST_ENVELOPE_POLICY_FLAGS_STAMP): FORCE_RUST_ENVELOPE_POLICY_FLAGS
 	@mkdir -p $(dir $@)
 	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_ENVELOPE_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ENVELOPE_POLICY_CODE_MODEL) $(RUST_ENVELOPE_POLICY_EXTRA) -C target-feature=$(RUST_ENVELOPE_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
-$(RUST_ENVELOPE_POLICY_OBJECT): $(RUST_ENVELOPE_POLICY_SRC) kernel/include/ipc/envelope_policy.h tools/mk/rust-kernel.mk $(RUST_ENVELOPE_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
+$(RUST_ENVELOPE_POLICY_OBJECT): $(RUST_ENVELOPE_POLICY_SRC) kernel/include/security/envelope_policy.h tools/mk/rust-kernel.mk $(RUST_ENVELOPE_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
 	$(RUST_TARGET_BOOTSTRAP) $(RUSTC) --edition=2021 --crate-type lib --emit=obj \
 		--target $(RUST_ENVELOPE_POLICY_TARGET) $(RUST_TARGET_OBJECT_FLAGS) \
@@ -3446,7 +3446,7 @@ $(RUST_PTRACE_STATE_OBJECT): $(RUST_PTRACE_STATE_SRC) kernel/proc/ptrace_state.h
 # and filesystem-id writes, the uid-transition capability recalculation and the
 # capset(2) matrix. C retains syscall argument validation, the user-namespace id
 # mapping, the borrowed credential view and the mm->dumpable call.
-RUST_CRED_STATE_SRC := kernel/proc/cred_state.rs
+RUST_CRED_STATE_SRC := kernel/security/cred_state.rs
 RUST_CRED_STATE_TARGET := $(RUST_TASK_LIFECYCLE_TARGET)
 RUST_CRED_STATE_OBJECT := $(BUILD_DIR)/rust/cred_state.o
 RUST_CRED_STATE_CODE_MODEL_x86_64 := large
@@ -3479,7 +3479,7 @@ $(RUST_CRED_STATE_FLAGS_STAMP): FORCE_RUST_CRED_STATE_FLAGS
 	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_CRED_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CRED_STATE_CODE_MODEL) $(RUST_CRED_STATE_EXTRA) -C target-feature=$(RUST_CRED_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
-$(RUST_CRED_STATE_OBJECT): $(RUST_CRED_STATE_SRC) kernel/proc/cred_state.h tools/mk/rust-kernel.mk $(RUST_CRED_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
+$(RUST_CRED_STATE_OBJECT): $(RUST_CRED_STATE_SRC) kernel/security/cred_state.h tools/mk/rust-kernel.mk $(RUST_CRED_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
 	$(RUST_TARGET_BOOTSTRAP) $(RUSTC) --edition=2021 --crate-type lib --emit=obj \
 		--target $(RUST_CRED_STATE_TARGET) \
@@ -3495,7 +3495,7 @@ $(RUST_CRED_STATE_OBJECT): $(RUST_CRED_STATE_SRC) kernel/proc/cred_state.h tools
 # the unprivileged-map exception and map validation/append. C retains the namespace
 # objects, their refcounts and registry, the per-namespace lock, the /proc wire
 # parsing and the task/mount membership changes.
-RUST_USERNS_POLICY_SRC := kernel/proc/userns_policy.rs
+RUST_USERNS_POLICY_SRC := kernel/security/userns_policy.rs
 RUST_USERNS_POLICY_TARGET := $(RUST_TASK_LIFECYCLE_TARGET)
 RUST_USERNS_POLICY_OBJECT := $(BUILD_DIR)/rust/userns_policy.o
 RUST_USERNS_POLICY_CODE_MODEL_x86_64 := large
@@ -3975,8 +3975,8 @@ endif
 
 # KEYRING owns object-map semantics, refcounted ring membership and searches;
 # the C bridge retains the task/credential, locking and allocator boundary.
-RUST_KEYRING_SRC := kernel/ipc/keyring.rs
-RUST_KEYRING_BRIDGE_SRC := kernel/ipc/keyring_rust_bridge.c
+RUST_KEYRING_SRC := kernel/security/keyring.rs
+RUST_KEYRING_BRIDGE_SRC := kernel/security/keyring_rust_bridge.c
 RUST_KEYRING_TARGET_x86_64 := x86_64-unknown-none
 RUST_KEYRING_TARGET_aarch64 := $(RUST_AARCH64_TARGET)
 RUST_KEYRING_TARGET_loongarch64 := loongarch64-unknown-none
@@ -3986,11 +3986,12 @@ RUST_KEYRING_TARGET_arm32 := armv7a-none-eabihf
 RUST_KEYRING_TARGET_armv7m := thumbv7m-none-eabi
 RUST_KEYRING_TARGET := $(RUST_KEYRING_TARGET_$(ARCH))
 RUST_KEYRING_OBJECT := $(BUILD_DIR)/rust/keyring.o
+ifneq ($(PROFILE),mcu)
 ifeq ($(KEYRING_IMPL),rust)
 ifeq ($(strip $(RUST_KEYRING_TARGET)),)
 $(error KEYRING_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
 endif
-ifeq ($(filter $(KERNEL_DIR)/ipc/keyring_rust_bridge.c,$(KERNEL_SRC)),)
+ifeq ($(filter $(KERNEL_DIR)/security/keyring_rust_bridge.c,$(KERNEL_SRC)),)
 $(error KEYRING_IMPL=rust requires the keyring Rust bridge in this profile)
 endif
 RUST_KEYRING_FLAGS_STAMP := $(BUILD_DIR)/rust/.keyring-flags
@@ -4002,13 +4003,14 @@ $(RUST_KEYRING_FLAGS_STAMP): FORCE_RUST_KEYRING_FLAGS
 	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_KEYRING_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
-$(RUST_KEYRING_OBJECT): $(RUST_KEYRING_SRC) kernel/include/ipc/keyring.h tools/mk/rust-kernel.mk $(RUST_KEYRING_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
+$(RUST_KEYRING_OBJECT): $(RUST_KEYRING_SRC) kernel/include/security/keyring.h tools/mk/rust-kernel.mk $(RUST_KEYRING_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
 	$(RUST_TARGET_BOOTSTRAP) $(RUSTC) --edition=2021 --crate-type lib --emit=obj \
 		--target $(RUST_KEYRING_TARGET) $(RUST_TARGET_OBJECT_FLAGS) \
 		-C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) \
 		-C codegen-units=1 -C relocation-model=static $< -o $@
 endif
+endif # PROFILE != mcu
 
 # VFS_LIFECYCLE owns the system-shutdown phase and per-vfile close outcome
 # state; C retains registries, references, locks, RPC facts, and I/O callbacks.
@@ -4670,7 +4672,7 @@ $(RUST_SIGNAL_CORE_OBJECT): $(RUST_SIGNAL_CORE_SRC) $(RUST_SIGNAL_CORE_HDR) tool
 		$(RUST_SIGNAL_CORE_EXTRA) \
 		$(if $(RUST_SIGNAL_CORE_FEATURES),-C target-feature=$(RUST_SIGNAL_CORE_FEATURES)) \
 		$< -o $@
-RUST_LANDLOCK_SRC := kernel/ipc/landlock.rs
+RUST_LANDLOCK_SRC := kernel/security/landlock.rs
 RUST_LANDLOCK_TARGET_x86_64 := x86_64-unknown-none
 RUST_LANDLOCK_TARGET_aarch64 := $(RUST_AARCH64_TARGET)
 RUST_LANDLOCK_TARGET_loongarch64 := loongarch64-unknown-none
@@ -4694,7 +4696,7 @@ RUST_LANDLOCK_EXTRA := $(RUST_LANDLOCK_EXTRA_$(ARCH))
 RUST_LANDLOCK_FEATURES := $(RUST_LANDLOCK_FEATURES_$(ARCH))
 $(eval $(call RUST_FD_ABI_STATE_RULE,RUST_LANDLOCK))
 
-RUST_SECCOMP_SRC := kernel/ipc/seccomp.rs
+RUST_SECCOMP_SRC := kernel/security/seccomp.rs
 RUST_SECCOMP_TARGET_x86_64 := x86_64-unknown-none
 RUST_SECCOMP_TARGET_aarch64 := $(RUST_AARCH64_TARGET)
 RUST_SECCOMP_TARGET_loongarch64 := loongarch64-unknown-none

@@ -55,7 +55,7 @@ graph TD
 |------|------|------|
 | `channel_call` 融合 RPC | `syscall 0x0508` | 一次陷入完成请求发送 + 回复等待 |
 | 时间片捐赠 | `proc_park_commit_donate` | 同步 IPC 把剩余时间片直接交给被调者（仅 UP） |
-| 服务监管 svcmgr | `user/svc/svcmgr.c` | 清单拉起、健康探针、崩溃检测、指数退避重启、注册表 serve |
+| 服务监管 svcmgr | `user/svc/svcmgr.rs` | 清单拉起、健康探针、崩溃检测、指数退避重启、注册表 serve |
 | 服务注册表 | `syscall 0x0A03` | 按名解析服务端点，崩溃后自动重绑 |
 | 共享内存 SPSC 环 | `user/liba20rt/a20_shmring.h` | 跨进程数据面，非满非空路径零 syscall |
 | 用户态驱动框架 | `syscall 0x0C00–0x0C09` | MMIO 白名单授权 + IRQ→EventQ + DMA 缓冲契约 + 所有权 claim/release |
@@ -106,7 +106,7 @@ graph TD
 
 svcmgr 以声明式清单拉起服务（stdio 继承 + 固定槽位端点传递），用 EventQ 监控服务退出，按指数退避重启；注册表提供按名解析与崩溃重绑；健康探针（ping + 超时强杀）保证服务真实可用。资源隔离由对象配额 + 泄漏审计保障。
 
-> 命名注意：仓库同时存在 `user/svc/svcmgr.c`（带全局注册表与清单的系统监管者）与 `user/svc/svcman.c`（早期的最小自愈演示，只拉起 echod）。本文档与 [01-mechanisms.md](01-mechanisms.md) 中的"服务监管者"指 `svcmgr`；`svcman` 仅由 `smoke-native-svc` 用作最小回归。
+> 命名注意：仓库存在 `user/svc/svcmgr.rs`（带全局注册表与清单的系统监管者）与 `user/svc/svcman.c`（早期的最小自愈演示，只拉起 echod）。本文档与 [01-mechanisms.md](01-mechanisms.md) 中的"服务监管者"指 `svcmgr`；`svcman` 仅由 `smoke-native-svc` 用作最小回归。
 
 ### 共享内存数据面
 

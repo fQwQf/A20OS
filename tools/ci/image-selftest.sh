@@ -46,7 +46,7 @@ cc_object() { # cc_object <label> <cc> [flags...]
 
 # 交叉 gcc 只把 libc6-dev-*-cross 列为 Recommends，而构建用
 # --no-install-recommends：于是编译器在、头文件不在。内核里确实有包含 libc
-# 头的文件（kernel/ipc/keyring.c 的 <limits.h> 就是 arm32 曾经报的那个错），
+# 头的文件（内核中的少量 libc 头 的 <limits.h> 就是 arm32 曾经报的那个错），
 # 所以这一项要显式检查，不能等某个架构碰巧用到才发现。
 cc_libc_headers() { # cc_libc_headers <cc>
     command -v "$1" >/dev/null 2>&1 || fail "$1 missing"

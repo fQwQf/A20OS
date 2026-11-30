@@ -1,7 +1,7 @@
 # 服务器最小形态实例（apk world 'server'，distro 模式）：Alpine 上游包
 # dropbear（SSH）/ chrony（NTP）/ busybox syslogd+crond 由 mkrootfs 组进
 # build/images/server-riscv64.img。首次组装需要从 Alpine 镜像站拉取上游包。
-# 声明层就绪；端到端组装与 SSH 登录验证是待办（见 world/server.world 头注）。
+# SSH 公钥通过镜像构建参数 SSH_PUBKEY 注入。
 #
 #   tools/a20 build server-riscv64   # 组镜像
 #   tools/a20 run server-riscv64     # 组镜像并启动；host:2222 -> guest:22
@@ -15,7 +15,10 @@ smp = 2
 
 [net]
 stack = "bsd"
-hostfwd = ["tcp::2222-:22"]
+guest_ip = "10.0.2.15"
+guest_netmask = "255.255.255.0"
+guest_gateway = "10.0.2.2"
+hostfwd = ["tcp:127.0.0.1:2222-10.0.2.15:22"]
 
 [rootfs]
 world = "server"

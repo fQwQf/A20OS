@@ -220,6 +220,15 @@ static inline a20_status_t a20_thread_signal_mask(uint64_t mask, uint64_t *old,
 static inline a20_status_t a20_task_clone(a20_clone_args_t *args) {
     return a20_syscall6(A20_SYS_task_clone, (uint64_t)(uintptr_t)args, 0, 0, 0, 0, 0);
 }
+/* Declare the task's current Native stdio/root/cwd/self handles so a
+ * subsequent exec maps them to Linux fds.  Order is fixed:
+ * {stdin, stdout, stderr, root, cwd, self}. */
+static inline a20_status_t a20_task_adopt(const a20_handle_t in[6])
+{
+    return a20_syscall6(A20_SYS_task_adopt, (uint64_t)(uintptr_t)in,
+                        0, 0, 0, 0, 0);
+}
+
 static inline a20_status_t a20_task_execve(const char *path,
         char *const argv[], char *const envp[], const a20_exec_bootstrap_args_t *bootstrap) {
     if (!bootstrap) return a20_syscall6(A20_SYS_execve, (uint64_t)(uintptr_t)path,

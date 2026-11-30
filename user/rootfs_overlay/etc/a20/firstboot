@@ -1,0 +1,3 @@
+Remove this file after setting the root password.  a20-login offers a
+first-boot root password enrolment while the marker exists and the root
+shadow entry is still locked.

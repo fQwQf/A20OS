@@ -9,7 +9,7 @@
 #   make pkg-key       # 生成本地开发签名密钥（build/keys/，不提交）
 #
 # 常用变量：
-#   PKG_RECIPES   要打包的 recipe 名列表（默认核心四件）
+#   PKG_RECIPES   要打包的 recipe 名列表（默认核心五件）
 #   PKG_WORLD     packages/world/ 下的清单名（默认 base）
 #   PKG_SIZE_MB   镜像大小（默认 512；桌面 world 见 PKG_SIZE_MB_GUI）
 #   PKG_ALPINE    image-world 是否引入 Alpine 仓库（默认 1；纯本地组合设 0）
@@ -30,7 +30,7 @@ PKG_IMAGE_DIR ?= build/images
 # a20-base 与 a20-min 是**互斥的替代**用户态（都 provide a20-userland），
 # 默认两个都打：CI 的 pkg-repo 由此验证两个 recipe 都能构建，并让 min.world
 # 在发布的仓库里可用。只想要其中一个时覆盖本变量即可。
-PKG_RECIPES   ?= a20-base a20-min a20-corpus-tools $(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(PC_WORLD_STORE)),,a20-drivers) a20-kernel
+PKG_RECIPES   ?= a20-base a20-min a20-auth a20-corpus-tools $(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(PC_WORLD_STORE)),,a20-drivers) a20-kernel
 PKG_WORLD     ?= base
 PKG_SIZE_MB_DEFAULT ?= 512
 PKG_SIZE_MB   ?= $(PKG_SIZE_MB_DEFAULT)
@@ -101,7 +101,9 @@ pkgs-check:
 #   pkg-key 生成签名密钥 → pkgs 打包（需先有内核与用户态构建产物）→
 #   pkg-repo 建 repo → image-world 组镜像。重构进 pkg.py 时这些边曾被丢掉，
 #   导致干净树上 `make pkg-repo` 复制空目录并让 mka20repo.sh 直接失败。
-pkgs: $(USER_BUILD_STAMP) $(KERNEL_ELF) $(if $(PKG_SIGN_KEY),pkg-key,)
+# a20-auth packages Native sessiond/worker/exec, so the Native build stamp is
+# part of the store build (not only the kernel/user stamps).
+pkgs: $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(KERNEL_ELF) $(if $(PKG_SIGN_KEY),pkg-key,)
 pkgs:
 	$(PYTHON) tools/pkg.py pkgs  \
 	--recipes "$(PKG_RECIPES)" --arch "$(PKG_ARCH)" --variant "$(PKG_VARIANT)" \
