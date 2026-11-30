@@ -106,6 +106,7 @@ static void vbox_aa64_enumerate_devices(void) {
     }
     size_t count;
     int enumerated = 0;
+    (void)acpi_pci_register_mmio_apertures();
     if (!acpi_mcfg_count(&mcfg, &count)) {
         for (size_t i = 0; i < count; i++) {
             acpi_mcfg_entry_t e;

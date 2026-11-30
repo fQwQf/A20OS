@@ -76,7 +76,7 @@
 ## GPU/音频子系统
 
 - **DRM/KMS**（新增 `kernel/drivers/gpu/drm.c`）：`/dev/dri/card0` 提供 Linux 标准 DRM ioctl 子集，映射到 `gpu_dev_ops_t`（virtio-gpu/vmsvga）：VERSION、GET_CAP、GEM_CLOSE、MODE_GETRESOURCES/GETCRTC/SETCRTC/GETCONNECTOR/GETENCODER/GETPLANE/GETPLANERESOURCES/GETFB/ADDFB/RMFB/PAGE_FLIP/DPMS/GETPROPERTY/SETPROPERTY/CREATE_DUMB/MAP_DUMB/DESTROY_DUMB/GETGAMMA/ATOMIC(test)。dumb buffer 用 VMO 支持 mmap。
-- **ALSA**（新增 `kernel/drivers/audio/alsa.c`）：`/dev/snd/controlC0`、`/dev/snd/pcmC0D0p`、`/dev/snd/pcmC0D0c` 提供 SNDRV_CTL_IOCTL_PVERSION/CARD_INFO/PCM_NEXT_DEVICE/PCM_INFO 与 SNDRV_PCM_IOCTL_HW_PARAMS/SW_PARAMS/STATUS/WRITEI_FRAMES/READI_FRAMES/PREPARE/START/DRAIN/DROP/PAUSE，映射到 `audio_dev_ops_t`（virtio-snd）。ioctl 路径支持；mmap 播放环列为后续工作。
+- **ALSA**（新增 `kernel/drivers/audio/alsa.c`）：`/dev/snd/controlC<card>` 与 `/dev/snd/pcmC<card>D<device>p|c` 提供 SNDRV_CTL_IOCTL_PVERSION/CARD_INFO/PCM_NEXT_DEVICE/PCM_INFO 与 SNDRV_PCM_IOCTL_HW_PARAMS/SW_PARAMS/STATUS/WRITEI_FRAMES/READI_FRAMES/PREPARE/START/DRAIN/DROP/PAUSE。无 `DRIVER_PROTOCOL_AUDIO_PCM` 的卡片由一个 D0 映射到 `audio_dev_ops_t`（virtio-snd）；实现该协议的卡片按 PCM 条目逐个投影 D0..DN，并可用各自的 `audio_pcm_ops_t`。ioctl 路径支持；mmap 播放环列为后续工作。
 
 ## 维护规则
 

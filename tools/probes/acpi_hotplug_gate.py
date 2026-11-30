@@ -53,9 +53,9 @@ BOOT_CRS = re.compile(
     r"\[ACPI-CRS-TEST\] probe TST0 .*range=0x1234\.\.0x1243")
 ADD = re.compile(r"\[ACPI-HOTPLUG\] notify \S+ value=0x1\b")
 HOT_FN = re.compile(r"\[BUS\] pci 01:00\.0 id=8086:10d3\b")
-FOUND9 = re.compile(r"\[BUS\] pci: found 9 devices")
+FOUND9 = re.compile(r"\[BUS\] pci: (?:segment \d+ )?found 9 devices")
 EJECT = re.compile(r"\[ACPI-HOTPLUG\] notify \S+ value=0x3\b")
-FOUND8 = re.compile(r"\[BUS\] pci: found 8 devices")
+FOUND8 = re.compile(r"\[BUS\] pci: (?:segment \d+ )?found 8 devices")
 CRS_CHANGE = re.compile(
     r"\[ACPI-HOTPLUG\] notify MP00 .*changed=[1-9][0-9]* .*devices=[1-9]")
 FIRMWARE_REFRESH = re.compile(

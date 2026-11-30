@@ -46,6 +46,18 @@ typedef struct pci_msix_state {
 
 static pci_msix_state_t g_msix[PCI_MSIX_MAX_FUNCTIONS];
 
+/* IRQ-vector ownership is separate from the table state: a driver may call
+ * pci_msix_disable() before remove returns, and the bus cleanup must still
+ * find the range to return. */
+struct pci_msix_vectors {
+    device_t *dev;
+    int base;
+    unsigned count;
+};
+static struct pci_msix_vectors g_msix_vectors[PCI_MSIX_MAX_FUNCTIONS];
+static struct pci_msix_vectors g_msix_last_freed;
+static mutex_t g_msix_vectors_lock = MUTEX_INIT;
+
 static pci_msix_state_t *msix_state(device_t *dev, int create);
 
 int __attribute__((weak)) arch_msix_message_address(uint32_t vector, int cpu,
@@ -363,6 +375,83 @@ void pci_msix_disable(device_t *dev)
     st->table = 0;
     st->programed = 0;
     st->dev = NULL;
+}
+
+static struct pci_msix_vectors *pci_msix_vector_owner(device_t *dev)
+{
+    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++)
+        if (g_msix_vectors[i].dev == dev)
+            return &g_msix_vectors[i];
+    return NULL;
+}
+
+int pci_msix_alloc_vectors(device_t *dev, unsigned count, int *base_out)
+{
+    if (!dev || !base_out || !count)
+        return -EINVAL;
+    mutex_lock(&g_msix_vectors_lock);
+    if (pci_msix_vector_owner(dev)) {
+        mutex_unlock(&g_msix_vectors_lock);
+        return -EBUSY;
+    }
+    struct pci_msix_vectors *slot = NULL;
+    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++)
+        if (!g_msix_vectors[i].dev) {
+            slot = &g_msix_vectors[i];
+            break;
+        }
+    if (!slot) {
+        mutex_unlock(&g_msix_vectors_lock);
+        return -ENOSPC;
+    }
+    int base = irq_alloc_vectors(count);
+    if (base < 0) {
+        mutex_unlock(&g_msix_vectors_lock);
+        return base;
+    }
+    bool reused = g_msix_last_freed.dev == dev &&
+                  g_msix_last_freed.base == base &&
+                  g_msix_last_freed.count == count;
+    if (reused)
+        g_msix_last_freed = (struct pci_msix_vectors){0};
+    *slot = (struct pci_msix_vectors){
+        .dev = dev, .base = base, .count = count,
+    };
+    *base_out = base;
+    kinfo("[MSI-X] %s: vectors %d..%d allocated reused=%d\n",
+          dev->name ? dev->name : "?", base,
+          base + (int)count - 1, reused ? 1 : 0);
+    mutex_unlock(&g_msix_vectors_lock);
+    return 0;
+}
+
+void pci_msix_free_vectors(device_t *dev)
+{
+    mutex_lock(&g_msix_vectors_lock);
+    struct pci_msix_vectors *slot = pci_msix_vector_owner(dev);
+    if (!slot) {
+        mutex_unlock(&g_msix_vectors_lock);
+        return;
+    }
+    int base = slot->base;
+    unsigned count = slot->count;
+    irq_free_vectors((uint32_t)base, count);
+    g_msix_last_freed = *slot;
+    *slot = (struct pci_msix_vectors){0};
+    kinfo("[MSI-X] %s: vectors %d..%d freed\n",
+          dev && dev->name ? dev->name : "?", base,
+          base + (int)count - 1);
+    mutex_unlock(&g_msix_vectors_lock);
+}
+
+void pci_msix_release(device_t *dev)
+{
+    if (!dev)
+        return;
+    /* Even without a driver-owned table, firmware may have left Enable set;
+     * clear it before the function can be rebound elsewhere. */
+    pci_msix_disable(dev);
+    pci_msix_free_vectors(dev);
 }
 
 int pci_msix_get_affinity(device_t *dev, unsigned index, int *cpu)

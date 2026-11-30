@@ -38,6 +38,11 @@ endif
 DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES))
 endif
 
+# Test card with two PCM devices.  DriverEntry stays inert unless the
+# instance sets audio.pcm_test=1, so it can be packaged without changing a
+# normal boot's device set.
+DRVMOD_MODULES += audio-pcm-test.a20drv
+
 ifeq ($(ARCH),x86_64)
 ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
 EARLY_DRVMOD_MODULES := $(EARLY_DRIVER_SELECTION)
@@ -226,6 +231,11 @@ $(DRVMOD_BUILD_DIR)/rtc.a20drv: $(DRVMOD_DIR)/goldfish_rtc.c kernel/include/drvm
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/abi-probe.a20drv: $(DRVMOD_DIR)/abi_probe.c kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/audio-pcm-test.a20drv: $(DRVMOD_DIR)/audio_pcm_test.c \
+		kernel/include/drvmod/drvmod.h kernel/include/drivers/audio/audio_core.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 

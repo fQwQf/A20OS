@@ -3,12 +3,14 @@
 #include "core/errno.h"
 #include "core/timekeeping.h"
 #include "core/string.h"
+#include "core/stdio.h"
 #include "core/poll.h"
 #include "core/sync.h"
 #include "core/timer.h"
 #include "drivers/audio/audio_core.h"
 #include "drivers/audio/backend.h"
 #include "drivers/core/driver_class.h"
+#include "drivers/core/protocol.h"
 #include "fs/anonfd.h"
 #include "fs/file.h"
 #include "fs/vfs.h"
@@ -83,9 +85,27 @@ typedef struct {
     uint32_t underruns;
     int tstamp_type;
     mutex_t lock;
+    unsigned card;
+    unsigned device_index;
     class_device_t *device;
     audio_dev_ops_t *active_ops;
+    const audio_pcm_ops_t *pcm_ops;
+    struct driver_protocol_access pcm_access;
+    driver_endpoint_t *pcm_endpoint;
+    int pcm_protocol_active;
+    int stream_open;
 } alsa_pcm_ctx_t;
+
+static int alsa_pcm_stream_set_format(alsa_pcm_ctx_t *ctx,
+                                      const a20_audio_format_t *format);
+static int alsa_pcm_stream_ioctl(alsa_pcm_ctx_t *ctx, unsigned long req,
+                                 void *arg);
+static int alsa_pcm_stream_write(alsa_pcm_ctx_t *ctx,
+                                 const audio_backend_write_t *write);
+static int alsa_pcm_stream_read(alsa_pcm_ctx_t *ctx, void *buf, size_t bytes);
+static int alsa_pcm_stream_stop(alsa_pcm_ctx_t *ctx);
+static int alsa_pcm_stream_drain(alsa_pcm_ctx_t *ctx);
+static void alsa_pcm_stream_close(alsa_pcm_ctx_t *ctx);
 
 /* ALSA wire structs (Linux ABI, 64-bit). */
 struct snd_mask { uint32_t bits[8]; };
@@ -194,43 +214,113 @@ struct snd_pcm_sync_ptr {
     } c;
 };
 
-/* Find the A20 audio device + ops. */
-static class_device_t *alsa_audio_select(void)
+/* Begin the optional multi-PCM protocol on a published audio card.  The
+ * caller owns *endpoint_out and must driver_protocol_end()+put it. */
+static int alsa_pcm_protocol_begin(class_device_t *cdev,
+                                   driver_endpoint_t **endpoint_out,
+                                   struct driver_protocol_access *access,
+                                   const audio_pcm_set_ops_t **set_out)
 {
-    for (unsigned i = 0; i < 16; i++) {
-        class_device_t *cdev = class_device_get_by_type(DEV_CLASS_AUDIO, i);
-        if (!cdev)
-            break;
-        const void *table;
-        if (class_device_ops_begin(cdev, DEV_CLASS_AUDIO, &table) == 0) {
-            const audio_dev_ops_t *ops = table;
-            int pcm = ops && (ops->caps.flags & A20_AUDIO_CAP_PCM);
-            class_device_call_end(cdev);
-            if (pcm)
-                return cdev;
-        }
-        class_device_put(cdev);
+    *endpoint_out = NULL;
+    *set_out = NULL;
+    if (!cdev || !cdev->dev)
+        return -EINVAL;
+    driver_endpoint_t *endpoint = device_endpoint_get(cdev->dev);
+    if (!endpoint)
+        return -ENODEV;
+    const struct driver_protocol_requirement required = {
+        .id = DRIVER_PROTOCOL_AUDIO_PCM,
+        .version = 1,
+        .ops_size = sizeof(audio_pcm_set_ops_t),
+        .capabilities = 0,
+    };
+    int ret = driver_protocol_begin(endpoint, &required, access);
+    if (ret) {
+        driver_endpoint_put(endpoint);
+        return ret;
     }
-    return NULL;
+    const audio_pcm_set_ops_t *set = access->ops;
+    if (!set || set->struct_size < sizeof(*set) || !set->count || !set->pcm) {
+        driver_protocol_end(access);
+        driver_endpoint_put(endpoint);
+        return -EINVAL;
+    }
+    *endpoint_out = endpoint;
+    *set_out = set;
+    return 0;
 }
 
-/* The outer file operation owns both ctx->lock and a live class binding. */
-static int alsa_audio_get(alsa_pcm_ctx_t *ctx, device_t **dev_out,
-                           audio_dev_ops_t **ops_out)
+int alsa_pcm_device_count(class_device_t *cdev)
 {
-    if (!ctx->device || !ctx->active_ops)
+    driver_endpoint_t *endpoint;
+    struct driver_protocol_access access;
+    const audio_pcm_set_ops_t *set;
+    int ret = alsa_pcm_protocol_begin(cdev, &endpoint, &access, &set);
+    if (ret == 0) {
+        unsigned count = set->count;
+        driver_protocol_end(&access);
+        driver_endpoint_put(endpoint);
+        return (int)count;
+    }
+    if (ret != -EOPNOTSUPP)
+        return 0;
+    const void *table;
+    if (!cdev || class_device_ops_begin(cdev, DEV_CLASS_AUDIO, &table) != 0)
+        return 0;
+    const audio_dev_ops_t *ops = table;
+    int pcm = ops && (ops->caps.flags & A20_AUDIO_CAP_PCM);
+    class_device_call_end(cdev);
+    return pcm ? 1 : 0;
+}
+
+int alsa_pcm_device_info(class_device_t *cdev, unsigned device,
+                         uint32_t *flags, const char **name)
+{
+    if (!cdev)
+        return -EINVAL;
+    driver_endpoint_t *endpoint;
+    struct driver_protocol_access access;
+    const audio_pcm_set_ops_t *set;
+    int ret = alsa_pcm_protocol_begin(cdev, &endpoint, &access, &set);
+    if (ret == 0) {
+        if (device >= set->count || !set->pcm[device] ||
+            set->pcm[device]->struct_size < sizeof(audio_pcm_ops_t)) {
+            driver_protocol_end(&access);
+            driver_endpoint_put(endpoint);
+            return -ENOENT;
+        }
+        const audio_pcm_ops_t *pcm = set->pcm[device];
+        if (flags)
+            *flags = pcm->flags ? pcm->flags
+                                : (A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE);
+        if (name)
+            *name = pcm->name ? pcm->name : "A20 PCM";
+        driver_protocol_end(&access);
+        driver_endpoint_put(endpoint);
+        return 0;
+    }
+    if (ret != -EOPNOTSUPP)
+        return ret;
+    const void *table;
+    if (class_device_ops_begin(cdev, DEV_CLASS_AUDIO, &table) != 0)
         return -ENODEV;
-    *dev_out = ctx->device->dev;
-    *ops_out = ctx->active_ops;
+    const audio_dev_ops_t *ops = table;
+    int pcm = ops && (ops->caps.flags & A20_AUDIO_CAP_PCM);
+    class_device_call_end(cdev);
+    if (!pcm || device != 0)
+        return -ENOENT;
+    if (flags)
+        *flags = A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE;
+    if (name)
+        *name = "A20 PCM";
     return 0;
 }
 
 static int alsa_pcm_snapshot(alsa_pcm_ctx_t *ctx, audio_backend_status_t *status)
 {
-    audio_dev_ops_t *ops = ctx->active_ops;
-    if (!ctx->playback || !ops || !ops->ioctl)
+    if (!ctx->playback)
         return -EOPNOTSUPP;
-    int ret = ops->ioctl(ctx->device->dev, AUDIO_BACKEND_QUERY, status);
+    int ret = alsa_pcm_stream_ioctl(ctx, AUDIO_BACKEND_QUERY, status);
     if (ret < 0)
         return ret == -ENOTTY ? -EOPNOTSUPP : ret;
     if (!status->frame_bytes || status->queued_bytes > status->capacity_bytes ||
@@ -292,16 +382,34 @@ static void hw_params_interval_set(struct snd_interval *itv, unsigned int lo,
     itv->integer = 1;
 }
 
-static void hw_params_fill_supported(struct snd_pcm_hw_params *hp,
-                                     audio_dev_ops_t *ops)
+static const a20_audio_caps_t *alsa_stream_caps(alsa_pcm_ctx_t *ctx)
 {
-    unsigned int rate_min = ops->caps.min_rate ? ops->caps.min_rate : 8000;
-    unsigned int rate_max = ops->caps.max_rate ? ops->caps.max_rate : 48000;
+    if (ctx->pcm_ops && (ctx->pcm_ops->caps.flags & A20_AUDIO_CAP_PCM))
+        return &ctx->pcm_ops->caps;
+    return &ctx->active_ops->caps;
+}
+
+static const a20_audio_format_t *alsa_stream_format(alsa_pcm_ctx_t *ctx)
+{
+    if (ctx->pcm_ops &&
+        (ctx->pcm_ops->pcm_format.rate || ctx->pcm_ops->pcm_format.channels ||
+         ctx->pcm_ops->pcm_format.format))
+        return &ctx->pcm_ops->pcm_format;
+    return &ctx->active_ops->pcm_format;
+}
+
+static void hw_params_fill_supported(struct snd_pcm_hw_params *hp,
+                                     alsa_pcm_ctx_t *ctx)
+{
+    const a20_audio_caps_t *caps = alsa_stream_caps(ctx);
+    const a20_audio_format_t *format = alsa_stream_format(ctx);
+    unsigned int rate_min = caps->min_rate ? caps->min_rate : 8000;
+    unsigned int rate_max = caps->max_rate ? caps->max_rate : 48000;
     unsigned int channels_min = 1, channels_max = 2;
-    if (ops->pcm_format.rate)
-        rate_min = rate_max = ops->pcm_format.rate;
-    if (ops->pcm_format.channels)
-        channels_min = channels_max = ops->pcm_format.channels;
+    if (format->rate)
+        rate_min = rate_max = format->rate;
+    if (format->channels)
+        channels_min = channels_max = format->channels;
 
     hw_params_mask_set(&hp->masks[HW_PARAM_MASK_IDX(SNDRV_PCM_HW_PARAM_ACCESS)],
                        SNDRV_PCM_ACCESS_RW_INTERLEAVED);
@@ -445,11 +553,11 @@ static int hw_params_duration(struct snd_pcm_hw_params *hp,
 }
 
 static int hw_params_refine_constraints(struct snd_pcm_hw_params *hp,
-                                         audio_dev_ops_t *ops)
+                                         alsa_pcm_ctx_t *ctx)
 {
     struct snd_pcm_hw_params supported;
     memset(&supported, 0, sizeof(supported));
-    hw_params_fill_supported(&supported, ops);
+    hw_params_fill_supported(&supported, ctx);
     for (unsigned i = 0; i < 3; i++)
         if (hw_params_mask_refine(&hp->masks[i], &supported.masks[i]) < 0)
             return -EINVAL;
@@ -484,17 +592,11 @@ static int hw_params_refine_constraints(struct snd_pcm_hw_params *hp,
 static int alsa_pcm_hw_refine(alsa_pcm_ctx_t *ctx, void *arg)
 {
     struct snd_pcm_hw_params hp;
-    device_t *dev;
-    audio_dev_ops_t *ops;
     int r;
 
-    (void)ctx;
     if (copy_from_user(&hp, arg, sizeof(hp)) < 0)
         return -EFAULT;
-    r = alsa_audio_get(ctx, &dev, &ops);
-    if (r < 0)
-        return r;
-    if (!(ops->caps.flags & A20_AUDIO_CAP_PCM))
+    if (!(alsa_stream_caps(ctx)->flags & A20_AUDIO_CAP_PCM))
         return -EOPNOTSUPP;
 
     /* Refine must intersect the application's constraints with what the
@@ -503,7 +605,7 @@ static int alsa_pcm_hw_refine(alsa_pcm_ctx_t *ctx, void *arg)
      * the object. */
     r = alsa_pcm_limit_buffer(ctx, &hp);
     if (r == 0)
-        r = hw_params_refine_constraints(&hp, ops);
+        r = hw_params_refine_constraints(&hp, ctx);
     if (r < 0)
         return r;
     hp.flags = 0;
@@ -521,6 +623,8 @@ static int alsa_pcm_info(alsa_pcm_ctx_t *ctx, void *arg)
     memcpy(info.id, "A20PCM", 6);
     memcpy(info.name, "A20OS Audio", 11);
     memcpy(info.subname, "A20 PCM", 7);
+    info.card = ctx->card;
+    info.device = ctx->device_index;
     info.stream = ctx->playback ? 0 : 1;
     info.subdevices_count = 1;
     info.subdevices_avail = 1;
@@ -552,17 +656,13 @@ static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
     if (copy_from_user(&hp, arg, sizeof(hp)) < 0)
         return -EFAULT;
 
-    device_t *dev;
-    audio_dev_ops_t *ops;
-    int r = alsa_audio_get(ctx, &dev, &ops);
-    if (r < 0)
-        return r;
-    if (!(ops->caps.flags & A20_AUDIO_CAP_PCM))
+    int r;
+    if (!(alsa_stream_caps(ctx)->flags & A20_AUDIO_CAP_PCM))
         return -EOPNOTSUPP;
 
     r = alsa_pcm_limit_buffer(ctx, &hp);
     if (r == 0)
-        r = hw_params_refine_constraints(&hp, ops);
+        r = hw_params_refine_constraints(&hp, ctx);
     if (r < 0)
         return r;
 
@@ -589,7 +689,7 @@ static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
     hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_CHANNELS)], channels, channels);
     hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_RATE)], rate, rate);
     hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIOD_SIZE)], period, period);
-    if (hw_params_refine_constraints(&hp, ops) < 0)
+    if (hw_params_refine_constraints(&hp, ctx) < 0)
         return -EINVAL;
     uint64_t buffer_candidate = hw_params_div_ceil(buffer_itv->min, period) * period;
     if (buffer_candidate > 0xffffffffU)
@@ -598,7 +698,7 @@ static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
     if (!hw_params_interval_allows(buffer_itv, buffer))
         return -EINVAL;
     hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_BUFFER_SIZE)], buffer, buffer);
-    if (hw_params_refine_constraints(&hp, ops) < 0)
+    if (hw_params_refine_constraints(&hp, ctx) < 0)
         return -EINVAL;
 
     ctx->format = SNDRV_PCM_FORMAT_S16_LE;
@@ -648,11 +748,9 @@ static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
     fmt.rate = ctx->rate;
     fmt.channels = (uint16_t)ctx->channels;
     fmt.format = A20_AUDIO_FORMAT_S16_LE;
-    if (ops->set_format) {
-        r = ops->set_format(dev, &fmt);
-        if (r < 0)
-            return r;
-    }
+    r = alsa_pcm_stream_set_format(ctx, &fmt);
+    if (r < 0)
+        return r;
 
     ctx->state = SNDRV_PCM_STATE_SETUP;
     return copy_to_user(arg, &hp, sizeof(hp)) < 0 ? -EFAULT : 0;
@@ -714,13 +812,7 @@ static int alsa_pcm_writei(alsa_pcm_ctx_t *ctx, void *arg)
         return copy_to_user(arg, &x, sizeof(x)) < 0 ? -EFAULT : 0;
     }
 
-    device_t *dev;
-    audio_dev_ops_t *ops;
-    int r = alsa_audio_get(ctx, &dev, &ops);
-    if (r < 0)
-        return r;
-    if (!ops->write)
-        return -EOPNOTSUPP;
+    int r;
     if (ctx->state != SNDRV_PCM_STATE_PREPARED &&
         ctx->state != SNDRV_PCM_STATE_RUNNING)
         return ctx->state == SNDRV_PCM_STATE_XRUN ? -EPIPE : -EBADFD;
@@ -749,7 +841,7 @@ static int alsa_pcm_writei(alsa_pcm_ctx_t *ctx, void *arg)
         if (need <= bytes / frame_bytes)
             write.start_after_bytes = (size_t)need * frame_bytes;
     }
-    int n = ops->ioctl(dev, AUDIO_BACKEND_WRITE_NONBLOCK, &write);
+    int n = alsa_pcm_stream_write(ctx, &write);
     if (n < 0)
         return n;
     if ((size_t)n > bytes || (size_t)n % frame_bytes)
@@ -771,19 +863,12 @@ static int alsa_pcm_readi(alsa_pcm_ctx_t *ctx, void *arg)
         x.result = 0;
         return copy_to_user(arg, &x, sizeof(x)) < 0 ? -EFAULT : 0;
     }
-    device_t *dev;
-    audio_dev_ops_t *ops;
-    int r = alsa_audio_get(ctx, &dev, &ops);
-    if (r < 0)
-        return r;
-    if (!ops->read)
-        return -EOPNOTSUPP;
     size_t frame_bytes = ctx->channels * (ctx->format == SNDRV_PCM_FORMAT_S16_LE ? 2 : 1);
     size_t bytes = (size_t)x.frames * frame_bytes;
     char *kbuf = proc_scratch_buffer(bytes ? bytes : 1);
     if (!kbuf)
         return -ENOMEM;
-    int n = ops->read(dev, kbuf, bytes);
+    int n = alsa_pcm_stream_read(ctx, kbuf, bytes);
     if (n < 0)
         return n;
     if (n > 0 && copy_to_user(x.buf, kbuf, (size_t)n) < 0)
@@ -824,7 +909,7 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
         return alsa_pcm_readi(ctx, arg);
     case SNDRV_PCM_IOCTL_PREPARE:
     case SNDRV_PCM_IOCTL_RESET: {
-        int ret = ctx->active_ops->stop ? ctx->active_ops->stop(ctx->device->dev) : -EOPNOTSUPP;
+        int ret = alsa_pcm_stream_stop(ctx);
         if (ret < 0)
             return ret;
         ctx->submitted_frames = ctx->hw_ptr = ctx->appl_ptr = 0;
@@ -842,8 +927,7 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
             return -EBADFD;
         if (ctx->playback && ctx->submitted_frames == 0)
             return -EPIPE;
-        int ret = ctx->active_ops->ioctl ?
-            ctx->active_ops->ioctl(ctx->device->dev, AUDIO_BACKEND_START, NULL) : -EOPNOTSUPP;
+        int ret = alsa_pcm_stream_ioctl(ctx, AUDIO_BACKEND_START, NULL);
         if (ret < 0)
             return ret;
         ctx->state = SNDRV_PCM_STATE_RUNNING;
@@ -852,7 +936,7 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
     case SNDRV_PCM_IOCTL_XRUN:
     case SNDRV_PCM_IOCTL_DROP:
     case SNDRV_PCM_IOCTL_HW_FREE: {
-        int ret = ctx->active_ops->stop ? ctx->active_ops->stop(ctx->device->dev) : -EOPNOTSUPP;
+        int ret = alsa_pcm_stream_stop(ctx);
         if (ret < 0)
             return ret;
         ctx->hw_ptr = ctx->appl_ptr = ctx->submitted_frames = 0;
@@ -862,7 +946,7 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
     }
     case SNDRV_PCM_IOCTL_DRAIN: {
         ctx->state = SNDRV_PCM_STATE_DRAINING;
-        int ret = ctx->active_ops->drain ? ctx->active_ops->drain(ctx->device->dev) : -EOPNOTSUPP;
+        int ret = alsa_pcm_stream_drain(ctx);
         if (ret < 0)
             return ret;
         ctx->hw_ptr = ctx->appl_ptr;
@@ -936,17 +1020,164 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
     }
 }
 
+static int alsa_pcm_stream_set_format(alsa_pcm_ctx_t *ctx,
+                                      const a20_audio_format_t *format)
+{
+    if (ctx->pcm_ops)
+        return ctx->pcm_ops->set_format
+                   ? ctx->pcm_ops->set_format(ctx->device->dev, format) : 0;
+    return ctx->active_ops->set_format
+               ? ctx->active_ops->set_format(ctx->device->dev, format) : 0;
+}
+
+static int alsa_pcm_stream_ioctl(alsa_pcm_ctx_t *ctx, unsigned long req,
+                                 void *arg)
+{
+    if (ctx->pcm_ops)
+        return ctx->pcm_ops->ioctl
+                   ? ctx->pcm_ops->ioctl(ctx->device->dev, req, arg)
+                   : -EOPNOTSUPP;
+    return ctx->active_ops->ioctl
+               ? ctx->active_ops->ioctl(ctx->device->dev, req, arg)
+               : -EOPNOTSUPP;
+}
+
+static int alsa_pcm_stream_write(alsa_pcm_ctx_t *ctx,
+                                 const audio_backend_write_t *write)
+{
+    if (ctx->pcm_ops) {
+        if (ctx->pcm_ops->ioctl)
+            return ctx->pcm_ops->ioctl(ctx->device->dev,
+                                       AUDIO_BACKEND_WRITE_NONBLOCK,
+                                       (void *)write);
+        return ctx->pcm_ops->write
+                   ? ctx->pcm_ops->write(ctx->device->dev, write->data,
+                                         write->bytes)
+                   : -EOPNOTSUPP;
+    }
+    return ctx->active_ops->ioctl
+               ? ctx->active_ops->ioctl(ctx->device->dev,
+                                        AUDIO_BACKEND_WRITE_NONBLOCK,
+                                        (void *)write)
+               : -EOPNOTSUPP;
+}
+
+static int alsa_pcm_stream_read(alsa_pcm_ctx_t *ctx, void *buf, size_t bytes)
+{
+    if (ctx->pcm_ops)
+        return ctx->pcm_ops->read
+                   ? ctx->pcm_ops->read(ctx->device->dev, buf, bytes)
+                   : -EOPNOTSUPP;
+    return ctx->active_ops->read
+               ? ctx->active_ops->read(ctx->device->dev, buf, bytes)
+               : -EOPNOTSUPP;
+}
+
+static int alsa_pcm_stream_stop(alsa_pcm_ctx_t *ctx)
+{
+    if (ctx->pcm_ops)
+        return ctx->pcm_ops->stop
+                   ? ctx->pcm_ops->stop(ctx->device->dev) : -EOPNOTSUPP;
+    return ctx->active_ops->stop
+               ? ctx->active_ops->stop(ctx->device->dev) : -EOPNOTSUPP;
+}
+
+static int alsa_pcm_stream_drain(alsa_pcm_ctx_t *ctx)
+{
+    if (ctx->pcm_ops)
+        return ctx->pcm_ops->drain
+                   ? ctx->pcm_ops->drain(ctx->device->dev) : -EOPNOTSUPP;
+    return ctx->active_ops->drain
+               ? ctx->active_ops->drain(ctx->device->dev) : -EOPNOTSUPP;
+}
+
+static void alsa_pcm_stream_close(alsa_pcm_ctx_t *ctx)
+{
+    if (ctx->pcm_ops) {
+        if (!ctx->stream_open)
+            return;
+        if (ctx->pcm_ops->close)
+            (void)ctx->pcm_ops->close(ctx->device->dev);
+        ctx->stream_open = 0;
+    } else if (ctx->active_ops && ctx->active_ops->close) {
+        /* Legacy single-PCM card: audio_dev_ops_t::close owns the backend
+         * shutdown even though there is no per-PCM open callback. */
+        (void)ctx->active_ops->close(ctx->device->dev);
+    }
+}
+
+static void alsa_pcm_end(alsa_pcm_ctx_t *ctx)
+{
+    ctx->active_ops = NULL;
+    ctx->pcm_ops = NULL;
+    if (ctx->pcm_protocol_active) {
+        driver_protocol_end(&ctx->pcm_access);
+        driver_endpoint_put(ctx->pcm_endpoint);
+        ctx->pcm_endpoint = NULL;
+        ctx->pcm_protocol_active = 0;
+    }
+    if (ctx->device)
+        class_device_call_end(ctx->device);
+}
+
 static int alsa_pcm_begin(alsa_pcm_ctx_t *ctx)
 {
-    if (!ctx->device)
-        ctx->device = alsa_audio_select();
-    if (!ctx->device)
-        return -ENODEV;
+    if (!ctx->device) {
+        ctx->device = class_device_get_by_index(DEV_CLASS_AUDIO, ctx->card);
+        if (!ctx->device)
+            return -ENODEV;
+    }
     const void *table;
     int ret = class_device_ops_begin(ctx->device, DEV_CLASS_AUDIO, &table);
-    if (ret == 0)
-        ctx->active_ops = (audio_dev_ops_t *)table;
-    return ret;
+    if (ret)
+        return ret;
+    ctx->active_ops = (audio_dev_ops_t *)table;
+
+    if (!ctx->pcm_protocol_active) {
+        driver_endpoint_t *endpoint;
+        struct driver_protocol_access access;
+        const audio_pcm_set_ops_t *set;
+        int protocol = alsa_pcm_protocol_begin(ctx->device, &endpoint, &access,
+                                               &set);
+        if (protocol == 0) {
+            if (ctx->device_index >= set->count || !set->pcm[ctx->device_index] ||
+                set->pcm[ctx->device_index]->struct_size <
+                    sizeof(audio_pcm_ops_t)) {
+                driver_protocol_end(&access);
+                driver_endpoint_put(endpoint);
+                goto failed;
+            }
+            ctx->pcm_ops = set->pcm[ctx->device_index];
+            ctx->pcm_access = access;
+            ctx->pcm_endpoint = endpoint;
+            ctx->pcm_protocol_active = 1;
+        } else if (protocol != -EOPNOTSUPP) {
+            goto failed;
+        }
+    }
+    if (!ctx->pcm_ops && ctx->device_index != 0)
+        goto failed;
+    if (ctx->pcm_ops) {
+        uint32_t flags = ctx->pcm_ops->flags
+                             ? ctx->pcm_ops->flags
+                             : (A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE);
+        uint32_t need = ctx->playback ? A20_AUDIO_PCM_PLAYBACK
+                                      : A20_AUDIO_PCM_CAPTURE;
+        if (!(flags & need))
+            goto failed;
+        if (!ctx->stream_open) {
+            if (ctx->pcm_ops->open) {
+                ret = ctx->pcm_ops->open(ctx->device->dev, ctx->playback);
+                if (ret)
+                    goto failed;
+            }
+            ctx->stream_open = 1;
+        }
+    }
+    return 0;
+failed:
+    alsa_pcm_end(ctx);
+    return -ENODEV;
 }
 
 static int alsa_pcm_ioctl(vfile_t *vf, unsigned long req, void *arg)
@@ -973,8 +1204,7 @@ static int alsa_pcm_ioctl(vfile_t *vf, unsigned long req, void *arg)
                 break;
             }
         }
-        ctx->active_ops = NULL;
-        class_device_call_end(ctx->device);
+        alsa_pcm_end(ctx);
     }
     mutex_unlock(&ctx->lock);
     return ret;
@@ -999,8 +1229,7 @@ static int alsa_pcm_poll(vfile_t *vf, short events)
                      alsa_pcm_avail(ctx, &status) >= ctx->avail_min)
                 ready = POLLOUT;
         }
-        ctx->active_ops = NULL;
-        class_device_call_end(ctx->device);
+        alsa_pcm_end(ctx);
     }
     if (ret < 0 && ret != -EAGAIN)
         ready = POLLERR;
@@ -1028,13 +1257,10 @@ static int alsa_pcm_close(vfile_t *vf)
     alsa_pcm_ctx_t *ctx = vf ? vf->priv : NULL;
     if (ctx) {
         mutex_lock(&ctx->lock);
-        if (ctx->buffer_size && alsa_pcm_begin(ctx) == 0) {
-            if (ctx->active_ops->stop)
-                (void)ctx->active_ops->stop(ctx->device->dev);
-            if (ctx->active_ops->close)
-                (void)ctx->active_ops->close(ctx->device->dev);
-            ctx->active_ops = NULL;
-            class_device_call_end(ctx->device);
+        if (ctx->device && alsa_pcm_begin(ctx) == 0) {
+            (void)alsa_pcm_stream_stop(ctx);
+            alsa_pcm_stream_close(ctx);
+            alsa_pcm_end(ctx);
         }
         if (ctx->device)
             class_device_put(ctx->device);
@@ -1055,9 +1281,28 @@ static vfile_ops_t g_alsa_pcm_ops = {
 
 /* ---- control ioctls ---- */
 
+typedef struct {
+    unsigned card;
+    class_device_t *device;
+} alsa_ctl_ctx_t;
+
+static int alsa_ctl_close(vfile_t *vf)
+{
+    alsa_ctl_ctx_t *ctx = vf ? vf->priv : NULL;
+    if (ctx) {
+        if (ctx->device)
+            class_device_put(ctx->device);
+        kfree(ctx);
+        vf->priv = NULL;
+    }
+    return 0;
+}
+
 static int alsa_control_ioctl(vfile_t *vf, unsigned long req, void *arg)
 {
-    (void)vf;
+    alsa_ctl_ctx_t *ctx = vf ? vf->priv : NULL;
+    if (!ctx || !ctx->device)
+        return -ENODEV;
     switch (req) {
     case SNDRV_CTL_IOCTL_PVERSION: {
         int ver = SNDRV_CTL_VERSION;
@@ -1066,7 +1311,7 @@ static int alsa_control_ioctl(vfile_t *vf, unsigned long req, void *arg)
     case SNDRV_CTL_IOCTL_CARD_INFO: {
         struct snd_ctl_card_info info;
         memset(&info, 0, sizeof(info));
-        info.card = 0;
+        info.card = ctx->card;
         strncpy((char *)info.id, "a20", sizeof(info.id) - 1);
         strncpy((char *)info.driver, "a20sound", sizeof(info.driver) - 1);
         strncpy((char *)info.name, "A20OS Audio", sizeof(info.name) - 1);
@@ -1078,31 +1323,39 @@ static int alsa_control_ioctl(vfile_t *vf, unsigned long req, void *arg)
         int dev;
         if (copy_from_user(&dev, arg, sizeof(dev)) < 0)
             return -EFAULT;
-        class_device_t *audio = alsa_audio_select();
-        if (!audio)
-            return -ENODEV;
-        class_device_put(audio);
-        /* One PCM device: -1 starts the scan at 0, any non-negative index
-         * ends it. */
-        dev = dev < 0 ? 0 : -1;
+        int count = alsa_pcm_device_count(ctx->device);
+        int next = dev < 0 ? 0 : dev + 1;
+        uint32_t flags = 0;
+        while (next < count &&
+               alsa_pcm_device_info(ctx->device, (unsigned)next, &flags,
+                                    NULL) < 0)
+            next++;
+        dev = next < count ? next : -1;
         return copy_to_user(arg, &dev, sizeof(dev)) < 0 ? -EFAULT : 0;
     }
     case SNDRV_CTL_IOCTL_PCM_INFO: {
         struct snd_pcm_info info;
         if (copy_from_user(&info, arg, sizeof(info)) < 0)
             return -EFAULT;
-        if (info.device != 0)
-            return -ENOENT;
         if (info.stream != 0 && info.stream != 1)
             return -EINVAL;
+        uint32_t flags = 0;
+        const char *name = NULL;
+        if (alsa_pcm_device_info(ctx->device, info.device, &flags, &name) < 0)
+            return -ENOENT;
+        uint32_t need = info.stream == 0 ? A20_AUDIO_PCM_PLAYBACK
+                                         : A20_AUDIO_PCM_CAPTURE;
+        if (!(flags & need))
+            return -ENOENT;
         info.subdevice = 0;
-        info.card = 0;
+        info.card = ctx->card;
         memset(info.id, 0, sizeof(info.id));
         memset(info.name, 0, sizeof(info.name));
         memset(info.subname, 0, sizeof(info.subname));
-        strncpy((char *)info.id, "A20PCM", sizeof(info.id) - 1);
-        strncpy((char *)info.name, "A20OS Audio", sizeof(info.name) - 1);
-        strncpy((char *)info.subname, "A20 PCM", sizeof(info.subname) - 1);
+        snprintf((char *)info.id, sizeof(info.id), "A20PCM");
+        snprintf((char *)info.name, sizeof(info.name), "%s",
+                 name ? name : "A20OS Audio");
+        snprintf((char *)info.subname, sizeof(info.subname), "A20 PCM");
         info.dev_class = 0;
         info.dev_subclass = 0;
         info.subdevices_count = 1;
@@ -1127,24 +1380,38 @@ static vfile_ops_t g_alsa_ctl_ops = {
     .read = alsa_pcm_read,
     .write = alsa_pcm_write,
     .ioctl = alsa_control_ioctl,
-    .close = alsa_pcm_close,
+    .close = alsa_ctl_close,
 };
 
-int alsa_pcm_create_file(int playback)
+int alsa_pcm_create_file(unsigned card, unsigned device, int playback)
 {
-    vfile_t *vf = alsa_pcm_create_vfile(playback);
+    vfile_t *vf = alsa_pcm_create_vfile(card, device, playback);
     if (!vf)
         return -ENOMEM;
     return anonfd_install_vfile(vf, 0);
 }
 
-vfile_t *alsa_pcm_create_vfile(int playback)
+vfile_t *alsa_pcm_create_vfile(unsigned card, unsigned device, int playback)
 {
     alsa_pcm_ctx_t *ctx = kcalloc(1, sizeof(*ctx));
     vfile_t *vf = vfile_alloc();
     if (!ctx || !vf) {
         if (ctx) kfree(ctx);
         if (vf) vfile_free(vf);
+        return NULL;
+    }
+    ctx->card = card;
+    ctx->device_index = device;
+    ctx->device = class_device_get_by_index(DEV_CLASS_AUDIO, card);
+    uint32_t flags = 0;
+    if (!ctx->device ||
+        alsa_pcm_device_info(ctx->device, device, &flags, NULL) != 0 ||
+        !(flags & (playback ? A20_AUDIO_PCM_PLAYBACK
+                            : A20_AUDIO_PCM_CAPTURE))) {
+        if (ctx->device)
+            class_device_put(ctx->device);
+        kfree(ctx);
+        vfile_free(vf);
         return NULL;
     }
     ctx->playback = playback;
@@ -1159,21 +1426,34 @@ vfile_t *alsa_pcm_create_vfile(int playback)
     return vf;
 }
 
-int alsa_control_create_file(void)
+int alsa_control_create_file(unsigned card)
 {
-    vfile_t *vf = alsa_control_create_vfile();
+    vfile_t *vf = alsa_control_create_vfile(card);
     if (!vf)
         return -ENOMEM;
     return anonfd_install_vfile(vf, 0);
 }
 
-vfile_t *alsa_control_create_vfile(void)
+vfile_t *alsa_control_create_vfile(unsigned card)
 {
+    alsa_ctl_ctx_t *ctx = kcalloc(1, sizeof(*ctx));
     vfile_t *vf = vfile_alloc();
-    if (!vf)
+    if (!ctx || !vf) {
+        kfree(ctx);
+        if (vf)
+            vfile_free(vf);
         return NULL;
+    }
+    ctx->device = class_device_get_by_index(DEV_CLASS_AUDIO, card);
+    if (!ctx->device) {
+        kfree(ctx);
+        vfile_free(vf);
+        return NULL;
+    }
+    ctx->card = card;
     vfile_ref_init(vf, 1);
     vf->flags = O_RDWR;
     vf->ops = &g_alsa_ctl_ops;
+    vf->priv = ctx;
     return vf;
 }

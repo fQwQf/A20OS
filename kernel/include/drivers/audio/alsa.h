@@ -4,9 +4,11 @@
 /*
  * Minimal Linux ALSA-compatible layer (kernel/drivers/audio/alsa.c).
  *
- * Exposes the standard ALSA PCM/control ioctls on /dev/snd/controlC0 and
- * /dev/snd/pcmC0D0p|c mapped onto the A20 audio_dev_ops_t backend, so
- * ALSA-based userland can open a PCM playback/capture stream.  Supports the
+ * Exposes the standard ALSA PCM/control ioctls on /dev/snd/controlC<card> and
+ * /dev/snd/pcmC<card>D<device>p|c.  A card without the optional
+ * DRIVER_PROTOCOL_AUDIO_PCM has one PCM device 0 backed by audio_dev_ops_t;
+ * a card with that protocol exposes each audio_pcm_ops_t as its own device.
+ * Supports the
  * ioctl path (SNDRV_PCM_IOCTL_WRITEI_FRAMES / READI_FRAMES). mmap PCM and
  * mmap status/control pages are not implemented; alsa-lib uses SYNC_PTR.
  */
@@ -51,14 +53,24 @@
 #define SNDRV_CTL_IOCTL_PCM_INFO     0xc1205531
 #define SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE 0x40045532
 
-/* Create the ALSA PCM node backend (playback=1 or capture=0). */
-int alsa_pcm_create_file(int playback);
+struct class_device;
 
-/* Create the ALSA control node backend. */
-int alsa_control_create_file(void);
+/* Number of PCM devices published by one audio card, and their stream flags
+ * (A20_AUDIO_PCM_PLAYBACK/CAPTURE).  A card without the optional
+ * DRIVER_PROTOCOL_AUDIO_PCM has one PCM device 0 backed by audio_dev_ops_t. */
+int alsa_pcm_device_count(struct class_device *card);
+int alsa_pcm_device_info(struct class_device *card, unsigned device,
+                         uint32_t *flags, const char **name);
+
+/* Create the ALSA PCM node backend (playback=1 or capture=0).  card/device
+ * select the class publication and the PCM index within it. */
+int alsa_pcm_create_file(unsigned card, unsigned device, int playback);
+
+/* Create the ALSA control node backend for a card index. */
+int alsa_control_create_file(unsigned card);
 
 /* vfile variants used by the /dev/snd devfs open path. */
-struct vfile *alsa_pcm_create_vfile(int playback);
-struct vfile *alsa_control_create_vfile(void);
+struct vfile *alsa_pcm_create_vfile(unsigned card, unsigned device, int playback);
+struct vfile *alsa_control_create_vfile(unsigned card);
 
 #endif /* _DRIVERS_AUDIO_ALSA_H */

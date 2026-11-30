@@ -17,7 +17,7 @@
 | 固件 GPIO 输入适配 | `kernel/drivers/gpio/firmware_input.c` | 目前只理解 `AMDI0030` 的只读 PinStatus；其他控制器返回不支持，HID 可按无 attention 的方式轮询 |
 | 固件 framebuffer 控制台 | `kernel/drivers/char/fbcon.c` | 渲染通用字符网格；映射、缓存属性在 x86 架构层，DRM 负责显示交接 |
 | R8169 | `kernel/drivers/net/r8169.c` | 每设备状态和 DMA ring；模块自动选择目前限定 `10ec:8168`，其他静态注册 ID 不等于已验证硅片兼容 |
-| RTW8852BE 传输端 | `kernel/drivers/net/rtw89_broker.c` | PCI 资源、用户 MM 归属、DMA 撤销和 Ethernet class；当前明确只允许一个无线设备/服务所有者 |
+| RTW8852BE 传输端 | `kernel/drivers/net/rtw89_broker.c` | 每个 PCI function 独立的 `dev->drv_priv` 状态，负责 PCI 资源、用户 MM 归属、DMA 撤销和 Ethernet class；用户服务仍按设备 owner 绑定 |
 | 上游无线协议服务 | `user/wifi/` | 独立 Linux-ABI 进程；通过公开 `uapi/a20/wifi.h` 操作受控传输端，不把 Linux/macOS 内核环境搬进 A20OS 内核 |
 | 桌面配置/诊断 | `packages/overlay/xfce/`、`user/diagnostics/` | OpenRC、IBus、libinput、会话日志和输入诊断；不属于无线协议或硬件驱动 |
 | 存储压力工具 | `user/cmds/stress/nvme_stress.c` | 显式选择测试设备；不在普通 probe 中破坏性写盘 |

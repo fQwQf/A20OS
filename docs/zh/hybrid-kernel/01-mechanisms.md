@@ -80,8 +80,8 @@
 - DriverStore：`/boot/drivers`（early，不含用户服务）与 `/bin/lib/drivers`（runtime，含用户服务包）两个普通目录，由 `kernel/drivers/core/driver_manager.c` 扫描 `.a20drv` 描述段；
 - 描述段：`.a20drv` 段（`A20_DRIVER_DESCRIPTOR_MAGIC "A20D"`，版本 2）声明 `placement`（内核模块 / 用户服务）、设备类型、稳定驱动名、匹配表与标志；`SUPERVISED` 标志的用户包生命周期归 svcmgr，管理器只记录；
 - 统一 `driver_t`：`driver_core.c` 的模块模型：`match/probe/remove` + class 设备发布；`read_only_probe` 允许内核探针绑定 user-owned 设备（一个设备只有一个 owner，破坏性初始化归用户壳）；
-- class 设备：char/block/net/input/display/audio 统一注册（major 240/8/0/13/29/116），命名 `char0`/`disk0`/`event0` 等；`input_mux.c` 提供传输无关的 `/dev/event0` evdev 服务；
-- drvmod 装载：`kernel/drvmod/loader.c` 把内核态驱动模块（ET_REL）装入内核直接映射，解析重定位、生成 aarch64/riscv64 veneer 与 loongarch64 GOT，`DriverEntry()` 返回 0 后 pin 该模块；~80 个导出符号（MMIO/IRQ/DMA/park/wake/pfa/PCI/lwIP 桥）是模块唯一 API 面。
+- class 设备：char/block/net/input/display/audio/rtc 统一注册（major 240/8/0/13/29/116/254），命名 `char0`/`disk0`/`event0`/`rtc0` 等；`input_mux.c` 提供传输无关的 `/dev/event0` evdev 服务，RTC class 提供 `/dev/rtcN`，`/dev/rtc` 保留为聚合兼容节点；
+- drvmod 装载：`kernel/drvmod/loader.c` 把内核态驱动模块（ET_REL）装入内核直接映射，解析重定位、生成 aarch64/riscv64 veneer 与 loongarch64 GOT，`DriverEntry()` 返回 0 后模块保持装载；声明 `A20_DRIVER_FLAG_UNLOADABLE` 的 SDK 模块可在 `driver_unregister`/设备解绑与页回收后卸载。导出表（MMIO/IRQ/DMA/park/wake/PCI/lwIP 桥及稳定 SDK v2）是模块唯一 API 面。
 
 ## vDSO
 

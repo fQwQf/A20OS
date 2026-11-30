@@ -45,7 +45,7 @@ USB HCD 应准确实现 `port_connected` 和 `abort_slot`。`abort_slot` 必须�
 
 ### PCI
 
-PCI 枚举器维护以 segment/BDF 为身份的稳定 `device_t` 记录；记录按需分配且地址稳定，设备消失后仅在外部引用归零时复用。BAR 分配使用可回收区间分配器（`arch_pci_mmio_window_for_bus()` 可暴露每个 Root Port/桥的窗口），不再依赖单调递增游标；设备移除时释放其 host 分配的 BAR 区间。`pci_rescan()` 将当前 ECAM 配置空间与已发布设备集合对账：新 function 自动 ADD，消失的 function 自动 REMOVE，同一 BDF 的 vendor/device 改变则先 REMOVE 再 ADD。REMOVE 失败时保留旧记录和占用，不将槽标为空闲或发布新身份；修复停止条件后再次 rescan 可重试。
+PCI 枚举器维护以 segment/BDF 为身份的稳定 `device_t` 记录；记录按需分配且地址稳定，设备消失后仅在外部引用归零时复用。BAR 分配使用可回收区间分配器（`pci_mmio_aperture_register()` 可为非零 segment 发布平台/固件窗口，`arch_pci_mmio_window_for_bus()` 再与每个 Root Port/桥的窗口求交），不再依赖单调递增游标；设备移除时释放其 host 分配的 BAR 区间。`pci_rescan()` 将当前 ECAM 配置空间与已发布设备集合对账：新 function 自动 ADD，消失的 function 自动 REMOVE，同一 BDF 的 vendor/device 改变则先 REMOVE 再 ADD。REMOVE 失败时保留旧记录和占用，不将槽标为空闲或发布新身份；修复停止条件后再次 rescan 可重试。
 
 PCIe slot controller 或平台热插拔通知的处理者应在进程上下文调用 `pci_rescan()`，而非在 IRQ 中扫描 ECAM。目前通用 PCI 层不假定所有平台都有统一的 PCIe hot-plug controller，因此不自行高频轮询完整 ECAM 范围。
 

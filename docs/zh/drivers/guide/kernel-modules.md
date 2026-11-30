@@ -10,7 +10,7 @@ A20OS 现在同时支持三种驱动路径：
 
 `drvmod` 是 A20OS 的可加载内核模块机制：模块是 ELF64 `ET_REL` 可重定位对象，由内核加载进 direct-map，运行时只允许解析驱动框架（`kernel/drvmod/framework.c`）的导出符号白名单。加载器、框架与示例位于 `kernel/drvmod/`，模块 ABI 定义在 `kernel/include/drvmod/drvmod.h`。
 
-原生 `queue.h` 的 request/queue 与 `device_add_execution_action` 通过 framework 导出；generic 模块与 embedded 共用相同的 admission、完成、退休和可失败停止。新增导出未改变既有 device/driver/class 布局，ABI 12 不变；queue ops 自带实际 size。开发流程见[原生请求与队列](request-queues.md)。
+原生 `queue.h` 的 request/queue 与 `device_add_execution_action` 通过 framework 导出；generic 模块与 embedded 共用相同的 admission、完成、退休和可失败停止。新增导出未改变既有 device/driver/class 布局，当前内部 ABI 为 13；稳定 SDK v1/v2 的类 vtable 保持独立，queue ops 自带实际 size。开发流程见[原生请求与队列](request-queues.md)。
 
 ## 统一 `.a20drv` 格式与统一驱动管理器
 
@@ -274,9 +274,11 @@ device_add_protocol、device_endpoint_get、driver_endpoint_get/put、driver_end
 1. **编译器级边界隔离（`drivers/external/`）**：
    - 每个外部/第三方驱动放在 `drivers/external/<name>/`（含 `driver.toml` 与源码），构建系统通过 `tools/drivers/scan_external_drivers.py` 自动发现并编译，无需修改顶层 `Makefile` 或 `components/drivers.toml`。
    - 编译使用 `DRVMOD_SDK_CFLAGS`，仅暴露 `-Ikernel/include/driver-sdk`，禁止引用 `-Ikernel` 与 `-Ikernel/include`，从编译期阻止引用内核私有头。
-2. **稳定二进制驱动 SDK（`A20_DRIVER_ABI_SDK_V1`）**：
+2. **稳定二进制驱动 SDK（`A20_DRIVER_ABI_SDK_V1` / `V2`）**：
    - `kernel/include/driver-sdk/a20_drv_sdk.h` 提供不透明设备句柄（`a20_sdk_dev_t`）与带 `struct_size` 校验的 `drv_sdk_register_v1()` / `drv_sdk_unregister_v1()`，支持 `CHAR`、`BLOCK`、`NET`、`INPUT` 设备类与 `PLATFORM`/`PCI` 总线。
    - 使用 `A20_SDK_DRIVER_DESCRIPTOR()` 声明 `A20_DRIVER_ABI_SDK_V1`（`0x00010001`）的模块不嵌入内核内部 `driver_t` / `device_t` / `*_ops_t` 布局，可跨内核内部结构体演进保持二进制兼容。
+   - `a20_drv_sdk_v2.h` 增加不透明 DMA 域/SG、IRQ drain、PCI config/MSI-X、workqueue、fence 与 Display/Audio/USB 类适配器；使用 `A20_SDK_DRIVER_DESCRIPTOR_V2()` 与 `drv_sdk_register_v2()` 声明 `A20_DRIVER_ABI_SDK_V2`（`0x00020001`），类 vtable 布局仍与 v1 兼容。`drivers/external/sdk-v2-probe/` 是参考实现，匹配 QEMU `pci-testdev`；`drvctl` 的 descriptor 校验同时接受 v1/v2。
+   - `A20_DRIVER_FLAG_UNLOADABLE` 模块的每个 undefined import 都必须在装载器 managed-import 表中。SDK v2 句柄 API 已全部加入；`tools/a20 test smoke-driver-sdk-v2-unload-riscv64` 覆盖 install → activate → unload、设备解绑、remove、注册撤销和页回收。
    - 运行 `make ARCH=<arch> driver-sdk` 可将头文件与 `a20drv.mk` 导出至 `build/driver-sdk-<arch>/`，用于源码树外独立编译 `.a20drv`。
 3. **运行时安装、APK 打包与立即激活（`drvctl`）**：
    - `sys_init_module` 和 `sys_finit_module` 在同一次生命周期事务中执行目标模块的 `DriverEntry()`，把初始化结果返回给调用方。

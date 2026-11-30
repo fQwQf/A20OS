@@ -31,6 +31,12 @@ typedef uint32_t a20_handle_t;
 
 #define A20_DRIVER_ABI_SDK_V2 0x00020001U
 
+/* Register a driver whose descriptor advertises A20_DRIVER_ABI_SDK_V2.  The
+ * registration record is the v1 one because the class vtables are unchanged;
+ * this entry point only makes the ABI commitment explicit.  Pair it with
+ * A20_SDK_DRIVER_DESCRIPTOR_V2() so the package descriptor and runtime agree. */
+int drv_sdk_register_v2(const a20_sdk_driver_v1_t *spec);
+
 typedef struct a20_sdk_dma_domain *a20_sdk_dma_domain_t;
 typedef struct a20_sdk_dma_mapping *a20_sdk_dma_mapping_t;
 typedef struct a20_sdk_dma_buffer *a20_sdk_dma_buffer_t;
@@ -96,6 +102,14 @@ int drv_sdk_v2_pci_write16(a20_sdk_dev_t dev, uint32_t offset, uint16_t value);
 int drv_sdk_v2_pci_write32(a20_sdk_dev_t dev, uint32_t offset, uint32_t value);
 int drv_sdk_v2_pci_find_capability(a20_sdk_dev_t dev, uint8_t cap_id,
                                    uint8_t *out_offset);
+/* Allocate a PCI-core-owned MSI-X vector range.  The range stays owned by
+ * core until drv_sdk_v2_pci_msix_release() or device unbind; drivers must not
+ * call irq_free_vectors() on it themselves. */
+int drv_sdk_v2_pci_msix_vectors_alloc(a20_sdk_dev_t dev, unsigned count,
+                                      uint32_t *base_out);
+/* Disable MSI-X and return the PCI-core-owned vector range.  The core also
+ * runs this on device unbind, so a driver need not duplicate it. */
+void drv_sdk_v2_pci_msix_release(a20_sdk_dev_t dev);
 int drv_sdk_v2_pci_msix_enable(a20_sdk_dev_t dev, unsigned vectors);
 int drv_sdk_v2_pci_msix_program(a20_sdk_dev_t dev, unsigned index,
                                 uint32_t vector);

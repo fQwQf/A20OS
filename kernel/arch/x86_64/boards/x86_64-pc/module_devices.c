@@ -17,6 +17,8 @@ static const fw_static_node_t nodes[] = {
 };
 static const fw_static_tree_t tree = {nodes, sizeof(nodes)/sizeof(nodes[0])};
 void board_configure_devices(void) {
+    if (!board_legacy_fallback_enabled())
+        return;
     /* ACPI may describe PNP0303 on a bus the ps2 driver cannot bind (its
      * driver_t is platform-only).  The old check only asked whether *any*
      * device with that firmware ID existed, so it skipped the platform

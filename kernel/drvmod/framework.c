@@ -613,11 +613,10 @@ static int sdk_v1_withdraw(struct drvmod_registration *registration)
     return 0;
 }
 
-static int sdk_v1_register_locked(const a20_sdk_driver_v1_t *spec)
+static int sdk_register_locked(const a20_sdk_driver_v1_t *spec, uint32_t abi)
 {
     if (!spec || spec->struct_size < offsetof(a20_sdk_driver_v1_t, block_ops) ||
-        spec->sdk_abi != A20_DRIVER_ABI_SDK_V1 || !spec->name ||
-        !spec->name[0])
+        spec->sdk_abi != abi || !spec->name || !spec->name[0])
         return -EINVAL;
     for (sdk_v1_binding_t *at = sdk_v1_bindings; at; at = at->next)
         if (at->spec == spec)
@@ -674,8 +673,14 @@ static int sdk_v1_register_locked(const a20_sdk_driver_v1_t *spec)
         for (size_t i = 0; i < n; i++) {
             b->id_table[i].vendor = spec->id_table[i].vendor;
             b->id_table[i].device = spec->id_table[i].device;
-            b->id_table[i].subvendor = spec->id_table[i].subvendor;
-            b->id_table[i].subdevice = spec->id_table[i].subdevice;
+            /* SDK match entries leave subsystem fields zero when they mean
+             * "any"; the core uses VENDOR_ANY/DEVICE_ANY, not zero. */
+            b->id_table[i].subvendor = spec->id_table[i].subvendor
+                                           ? spec->id_table[i].subvendor
+                                           : VENDOR_ANY;
+            b->id_table[i].subdevice = spec->id_table[i].subdevice
+                                           ? spec->id_table[i].subdevice
+                                           : DEVICE_ANY;
         }
         b->drv.id_table = b->id_table;
     }
@@ -755,7 +760,20 @@ fail:
 int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
 {
     driver_lifecycle_begin();
-    int ret = sdk_v1_register_locked(spec);
+    int ret = sdk_register_locked(spec, A20_DRIVER_ABI_SDK_V1);
+    driver_lifecycle_end();
+    return ret;
+}
+
+/* SDK v2 keeps the v1 registration record layout: the stable class vtables
+ * remain the only way to publish a device, while the v2 primitives are
+ * resolved as individual exported functions.  A separate entry point makes
+ * the ABI declaration explicit instead of silently accepting a v2 spec
+ * through the v1 symbol. */
+int drv_sdk_register_v2(const a20_sdk_driver_v1_t *spec)
+{
+    driver_lifecycle_begin();
+    int ret = sdk_register_locked(spec, A20_DRIVER_ABI_SDK_V2);
     driver_lifecycle_end();
     return ret;
 }
@@ -1165,6 +1183,7 @@ const struct drv_export drv_export_table[] = {
     { "drv_driver_probe_all", drv_driver_probe_all },
     /* Stable binary Driver SDK v1 */
     { "drv_sdk_register_v1", drv_sdk_register_v1 },
+    { "drv_sdk_register_v2", drv_sdk_register_v2 },
     { "drv_sdk_unregister_v1", drv_sdk_unregister_v1 },
     { "drv_sdk_dev_get_resource", drv_sdk_dev_get_resource },
     { "drv_sdk_dev_map_mmio", drv_sdk_dev_map_mmio },
@@ -1198,6 +1217,8 @@ const struct drv_export drv_export_table[] = {
     { "drv_sdk_v2_pci_write16", (void *)drv_sdk_v2_pci_write16 },
     { "drv_sdk_v2_pci_write32", (void *)drv_sdk_v2_pci_write32 },
     { "drv_sdk_v2_pci_find_capability", (void *)drv_sdk_v2_pci_find_capability },
+    { "drv_sdk_v2_pci_msix_vectors_alloc", (void *)drv_sdk_v2_pci_msix_vectors_alloc },
+    { "drv_sdk_v2_pci_msix_release", (void *)drv_sdk_v2_pci_msix_release },
     { "drv_sdk_v2_pci_msix_enable", (void *)drv_sdk_v2_pci_msix_enable },
     { "drv_sdk_v2_pci_msix_program", (void *)drv_sdk_v2_pci_msix_program },
     { "drv_sdk_v2_pci_msix_commit", (void *)drv_sdk_v2_pci_msix_commit },

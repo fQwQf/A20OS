@@ -11,6 +11,8 @@
 #include "core/errno.h"
 #include "core/string.h"
 #include "core/timekeeping.h"
+#include "drivers/core/driver_class.h"
+#include "drivers/core/driver_core.h"
 #include "sys/usercopy.h"
 
 #define RTC_RD_TIME    0x80247009UL
@@ -135,6 +137,87 @@ int devfs_rtc_ioctl(unsigned long req, void *arg) {
     default:
         return -ENOTTY;
     }
+}
+
+int devfs_rtc_class_ioctl(struct class_device *cdev, unsigned long req, void *arg)
+{
+    if (!cdev)
+        return -ENODEV;
+    const void *table = NULL;
+    int rc = class_device_ops_begin(cdev, DEV_CLASS_RTC, &table);
+    if (rc)
+        return rc;
+    const rtc_dev_ops_t *ops = table;
+    switch (req) {
+    case RTC_RD_TIME: {
+        if (!arg) {
+            rc = -EFAULT;
+            break;
+        }
+        if (!ops->read_time) {
+            rc = -EOPNOTSUPP;
+            break;
+        }
+        uint64_t seconds = 0;
+        rc = ops->read_time(cdev->dev, &seconds);
+        if (!rc) {
+            krtc_time_t tm;
+            unix_seconds_to_rtc_time(seconds, &tm);
+            if (copy_to_user(arg, &tm, sizeof(tm)) < 0)
+                rc = -EFAULT;
+        }
+        break;
+    }
+    case RTC_SET_TIME: {
+        if (!arg) {
+            rc = -EFAULT;
+            break;
+        }
+        if (!ops->set_time) {
+            rc = -EOPNOTSUPP;
+            break;
+        }
+        krtc_time_t tm;
+        uint64_t seconds;
+        if (copy_from_user(&tm, arg, sizeof(tm)) < 0) {
+            rc = -EFAULT;
+            break;
+        }
+        if (rtc_time_to_unix_seconds(&tm, &seconds) < 0) {
+            rc = -EINVAL;
+            break;
+        }
+        rc = ops->set_time(cdev->dev, seconds);
+        if (!rc)
+            rc = timekeeping_set_realtime(seconds, 0);
+        break;
+    }
+    case RTC_IRQP_READ: {
+        if (!arg) {
+            rc = -EFAULT;
+            break;
+        }
+        unsigned long irqp = 1;
+        if (copy_to_user(arg, &irqp, sizeof(irqp)) < 0)
+            rc = -EFAULT;
+        break;
+    }
+    case RTC_EPOCH_READ: {
+        if (!arg) {
+            rc = -EFAULT;
+            break;
+        }
+        unsigned long epoch = 1900;
+        if (copy_to_user(arg, &epoch, sizeof(epoch)) < 0)
+            rc = -EFAULT;
+        break;
+    }
+    default:
+        rc = -ENOTTY;
+        break;
+    }
+    class_device_call_end(cdev);
+    return rc;
 }
 
 /* RTC has no read/write payload; reuse the devfs null semantics. */

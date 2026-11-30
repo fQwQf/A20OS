@@ -26,19 +26,55 @@
 #define PCI_MAX_BUS   256
 #define PCI_MAX_DEV   32
 #define PCI_MAX_FUNC  8
+#define PCI_MAX_SEGMENTS 8
 
 /* DRIVER_ENUMERATION_FAILURE_MODEL: PCI enumeration publishes bounded static
  * device records; driver_core rolls failed probes back to unbound devices. */
 
-typedef struct pci_bus_data {
-    uintptr_t ecam_base;
+typedef struct pci_segment_data {
+    uintptr_t ecam_base;   /* kernel virtual address of the segment ECAM */
     int       bus_start;
     int       bus_end;
     uint16_t  segment;
-} pci_bus_data_t;
+    uint8_t   in_use;
+} pci_segment_data_t;
 
-static pci_bus_data_t g_pci_data;
+/* Segments are append-only: a segment is registered during platform bring-up
+ * and never removed.  Readers therefore need no lock, while the writer is
+ * serialized by the driver discovery transaction that owns enumeration. */
+static pci_segment_data_t g_pci_segments[PCI_MAX_SEGMENTS];
+static unsigned g_pci_segment_count;
 static int g_pci_initialized;
+
+extern void *arch_device_map_mmio(uint64_t pa, size_t length, uint32_t flags);
+
+static pci_segment_data_t *pci_segment_find(uint16_t segment)
+{
+    for (unsigned i = 0; i < g_pci_segment_count; i++)
+        if (g_pci_segments[i].in_use && g_pci_segments[i].segment == segment)
+            return &g_pci_segments[i];
+    return NULL;
+}
+
+static pci_segment_data_t *pci_segment_register(uint16_t segment,
+                                                uintptr_t ecam_base,
+                                                int bus_start, int bus_end)
+{
+    pci_segment_data_t *entry = pci_segment_find(segment);
+    if (!entry) {
+        if (g_pci_segment_count >= PCI_MAX_SEGMENTS)
+            return NULL;
+        entry = &g_pci_segments[g_pci_segment_count++];
+    }
+    *entry = (pci_segment_data_t){
+        .ecam_base = ecam_base,
+        .bus_start = bus_start,
+        .bus_end = bus_end,
+        .segment = segment,
+        .in_use = 1,
+    };
+    return entry;
+}
 
 /* Config-space access goes through the arch HAL, which decides between an ECAM
  * memory window and the legacy 0xCF8/0xCFC port pair once per access by probing
@@ -57,9 +93,11 @@ static void pci_ecam_write(int bus, int dev, int func, uint32_t reg, uint32_t va
     arch_pci_config_write32(bus, dev, func, reg, val);
 }
 
-/* Segment 0 keeps the historic arch HAL.  A segment-aware platform overrides
- * the weak hooks below; without one a nonzero segment fails closed instead of
- * aliasing segment 0 and reading the wrong function. */
+/* Segment 0 keeps the historic arch HAL, including the legacy 0xCF8/0xCFC
+ * fallback.  A nonzero segment is addressed through the direct-mapped ECAM
+ * registered with pci_enumerate_segment(); an unregistered segment fails
+ * closed instead of aliasing segment 0 and reading the wrong function. */
+
 __attribute__((weak)) uint32_t
 arch_pci_config_read32_segment(uint16_t segment, int bus, int dev, int func,
                                uint32_t reg)
@@ -635,9 +673,19 @@ static int pci_match(device_t *dev, const driver_t *drv) {
     return 0;
 }
 
+/* The core calls this after a successful driver remove (or failed probe
+ * cleanup), before devres/device release.  MSI-X table/Enable and the vector
+ * range the PCI core allocated are bus-owned, so they are reclaimed even when
+ * a driver's remove path forgot them. */
+static void pci_bus_cleanup(device_t *dev)
+{
+    pci_msix_release(dev);
+}
+
 bus_type_t pci_bus = {
     .name  = "pci",
     .match = pci_match,
+    .cleanup = pci_bus_cleanup,
 };
 
 bus_type_t *get_pci_bus(void) {
@@ -703,16 +751,110 @@ struct pci_mmio_interval {
 static struct pci_mmio_interval *g_pci_mmio_used;
 static mutex_t g_pci_mmio_lock = MUTEX_INIT;
 
-/* Weak fallback: one host window for every segment and bus.  A platform with
- * bridge apertures overrides this with the window decoded for that
- * segment/bus. */
-__attribute__((weak)) int
-arch_pci_mmio_window_for_bus(uint16_t segment, int bus, uint64_t *base,
+/* Platform/firmware apertures for segments whose BAR window is not the
+ * segment-0 host window.  Registration happens during bring-up; lookup runs
+ * from BAR planning, so both are serialized. */
+typedef struct pci_segment_aperture {
+    uint16_t segment;
+    uint64_t base, length;
+    uint8_t in_use;
+} pci_segment_aperture_t;
+static pci_segment_aperture_t g_pci_apertures[PCI_MAX_SEGMENTS];
+static mutex_t g_pci_aperture_lock = MUTEX_INIT;
+
+int pci_mmio_aperture_register(uint16_t segment, uint64_t base,
+                               uint64_t length)
+{
+    if (!length || length - 1U > ~(uint64_t)0 - base)
+        return -EINVAL;
+    mutex_lock(&g_pci_aperture_lock);
+    pci_segment_aperture_t *slot = NULL;
+    for (unsigned i = 0; i < PCI_MAX_SEGMENTS; i++) {
+        if (g_pci_apertures[i].in_use) {
+            if (g_pci_apertures[i].segment == segment) {
+                mutex_unlock(&g_pci_aperture_lock);
+                return -EEXIST;
+            }
+        } else if (!slot) {
+            slot = &g_pci_apertures[i];
+        }
+    }
+    if (!slot) {
+        mutex_unlock(&g_pci_aperture_lock);
+        return -ENOSPC;
+    }
+    *slot = (pci_segment_aperture_t){
+        .segment = segment, .base = base, .length = length, .in_use = 1,
+    };
+    kinfo("[PCI] segment %u MMIO aperture 0x%llx..0x%llx\n", segment,
+          (unsigned long long)base,
+          (unsigned long long)(base + length - 1U));
+    mutex_unlock(&g_pci_aperture_lock);
+    return 0;
+}
+
+int pci_mmio_aperture_lookup(uint16_t segment, uint64_t *base,
                              uint64_t *length)
 {
-    (void)segment;
-    (void)bus;
-    return arch_pci_mmio_window(base, length);
+    if (!base || !length)
+        return -EINVAL;
+    int rc = -ENOENT;
+    mutex_lock(&g_pci_aperture_lock);
+    for (unsigned i = 0; i < PCI_MAX_SEGMENTS; i++) {
+        if (!g_pci_apertures[i].in_use ||
+            g_pci_apertures[i].segment != segment)
+            continue;
+        *base = g_pci_apertures[i].base;
+        *length = g_pci_apertures[i].length;
+        rc = 0;
+        break;
+    }
+    mutex_unlock(&g_pci_aperture_lock);
+    return rc;
+}
+
+/* Default: a registered segment aperture (or the segment-0 host window),
+ * intersected with the narrowest bridge window that decodes the bus.  An
+ * unregistered nonzero segment fails closed instead of aliasing segment 0. */
+__attribute__((weak)) int
+arch_pci_mmio_window_for_bus(uint16_t segment, int bus,
+                             uint64_t *base, uint64_t *length)
+{
+    uint64_t host_base = 0, host_length = 0;
+    int rc;
+    if (segment) {
+        rc = pci_mmio_aperture_lookup(segment, &host_base, &host_length);
+        /* A nonzero segment without a registered aperture has no safe
+         * window; fail closed instead of aliasing segment 0. */
+        if (rc)
+            return -EOPNOTSUPP;
+    } else {
+        rc = arch_pci_mmio_window(&host_base, &host_length);
+        if (rc)
+            return rc;
+    }
+    if (!host_length)
+        return -ENOSPC;
+    uint64_t bridge_base = 0, bridge_length = 0;
+    rc = pci_bridge_mmio_window(segment, bus, host_base, host_length,
+                                pci_ecam_read_seg, &bridge_base,
+                                &bridge_length);
+    if (rc == -ENODEV) {
+        *base = host_base;
+        *length = host_length;
+        return 0;
+    }
+    if (rc)
+        return rc;
+    uint64_t start = host_base > bridge_base ? host_base : bridge_base;
+    uint64_t host_end = host_base + host_length - 1U;
+    uint64_t bridge_end = bridge_base + bridge_length - 1U;
+    uint64_t end = host_end < bridge_end ? host_end : bridge_end;
+    if (start > end)
+        return -ENOSPC;
+    *base = start;
+    *length = end - start + 1U;
+    return 0;
 }
 
 static int pci_mmio_find_locked(uint16_t segment, uint64_t start,
@@ -938,6 +1080,18 @@ static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
         *address = aligned;
         return 0;
     }
+}
+
+int pci_mmio_allocate_for_test(uint16_t segment, uint64_t size, int is_64,
+                               uint64_t *address)
+{
+    return pci_allocate_mmio(segment, 0, size, is_64, address);
+}
+
+void pci_mmio_release_for_test(uint16_t segment, uint64_t address,
+                               uint64_t size)
+{
+    pci_mmio_release(segment, address, size);
 }
 
 static int pci_assign_bars_locked(device_t *dev, int bus_master) {
@@ -1388,17 +1542,17 @@ static int pci_virtio_msix_prepare(virtio_transport_t *t, unsigned vectors)
         return r;
     }
 
-    int base = irq_alloc_vectors(vectors);
-    if (base < 0) {
+    int base = 0;
+    r = pci_msix_alloc_vectors(dev, vectors, &base);
+    if (r < 0) {
         pci_msix_disable(dev);
-        return base;
+        return r;
     }
 
     for (unsigned i = 0; i < vectors; i++) {
         r = pci_msix_program_vector(dev, i, (uint32_t)(base + (int)i));
         if (r) {
-            irq_free_vectors((uint32_t)base, vectors);
-            pci_msix_disable(dev);
+            pci_msix_release(dev);
             return r;
         }
         /* queue_msix_vector lives in common config at 0x1A and names which
@@ -1440,8 +1594,7 @@ static void pci_virtio_msix_teardown(virtio_transport_t *t)
     device_t *dev = vt->device;
     if (!dev || t->msix_vectors <= 0)
         return;
-    pci_msix_disable(dev);
-    irq_free_vectors((uint32_t)t->msix_base, (unsigned)t->msix_vectors);
+    pci_msix_release(dev);
     t->msix_base = -1;
     t->msix_vectors = 0;
 }
@@ -1712,11 +1865,17 @@ static int pci_publish_bdf(uint16_t segment, int bus, int dev, int func,
     return is_bridge;
 }
 
-static void pci_scan_current(int remove_missing)
+static uint32_t pci_scan_epoch_next(void)
 {
     uint32_t epoch = __atomic_add_fetch(&g_pci_scan_epoch, 1, __ATOMIC_RELAXED);
     if (!epoch)
         epoch = __atomic_add_fetch(&g_pci_scan_epoch, 1, __ATOMIC_RELAXED);
+    return epoch;
+}
+
+static int pci_scan_segment(const pci_segment_data_t *segment_data,
+                            uint32_t epoch)
+{
     int found = 0;
 
     /*
@@ -1729,7 +1888,7 @@ static void pci_scan_current(int remove_missing)
     uint8_t visited[PCI_MAX_BUS] = {0};
     int pending[PCI_MAX_BUS];
     int npending = 0;
-    for (int b = g_pci_data.bus_start; b < g_pci_data.bus_end; b++)
+    for (int b = segment_data->bus_start; b < segment_data->bus_end; b++)
         if (b >= 0 && b < PCI_MAX_BUS && !visited[b]) {
             visited[b] = 1;
             pending[npending++] = b;
@@ -1739,10 +1898,12 @@ static void pci_scan_current(int remove_missing)
         int bus = pending[--npending];
         for (int dev = 0; dev < PCI_MAX_DEV; dev++) {
             for (int func = 0; func < PCI_MAX_FUNC; func++) {
-                if (!pci_publish_bdf(g_pci_data.segment, bus, dev, func, epoch, &found))
+                if (!pci_publish_bdf(segment_data->segment, bus, dev, func,
+                                     epoch, &found))
                     continue;
                 /* Bridge: enqueue every bus in [secondary, subordinate]. */
-                uint32_t br = pci_ecam_read_seg(g_pci_data.segment, bus, dev, func, 0x18);
+                uint32_t br = pci_ecam_read_seg(segment_data->segment, bus, dev,
+                                                func, 0x18);
                 int secondary = (br >> 8) & 0xFF;
                 int subordinate = (br >> 16) & 0xFF;
                 if (secondary == 0 || subordinate < secondary)
@@ -1757,6 +1918,23 @@ static void pci_scan_current(int remove_missing)
         }
     }
 
+    kinfo("[BUS] pci: segment %u found %d devices (ecam=0x%lx, bus %d-%d, bridges walked)\n",
+          segment_data->segment, found,
+          (unsigned long)segment_data->ecam_base,
+          segment_data->bus_start, segment_data->bus_end);
+    return found;
+}
+
+static void pci_scan_all(int remove_missing)
+{
+    uint32_t epoch = pci_scan_epoch_next();
+    int found = 0;
+    for (unsigned i = 0; i < g_pci_segment_count; i++)
+        if (g_pci_segments[i].in_use)
+            found += pci_scan_segment(&g_pci_segments[i], epoch);
+
+    /* Removal is a whole-platform decision: a slot seen by any segment scan
+     * is present, so this must run after every registered segment was walked. */
     if (remove_missing) {
         for (unsigned i = 0; i < g_pci_slot_count; i++) {
             if (g_pci_slots[i]->in_use && g_pci_slots[i]->seen_epoch != epoch) {
@@ -1771,20 +1949,18 @@ static void pci_scan_current(int remove_missing)
             }
         }
     }
-
-    kinfo("[BUS] pci: found %d devices (ecam=0x%lx, bus %d-%d, bridges walked)\n",
-          found, (unsigned long)g_pci_data.ecam_base, g_pci_data.bus_start,
-          g_pci_data.bus_end);
 }
 
 void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
                            int bus_start, int bus_end) {
     if (bus_start < 0 || bus_end > 256 || bus_start >= bus_end)
         return;
-    g_pci_data.segment = segment;
-    g_pci_data.ecam_base = ecam_base;
-    g_pci_data.bus_start = bus_start;
-    g_pci_data.bus_end   = bus_end;
+    pci_segment_data_t *entry =
+        pci_segment_register(segment, ecam_base, bus_start, bus_end);
+    if (!entry) {
+        kerr("[PCI] segment %u dropped: segment table full\n", segment);
+        return;
+    }
 
     arch_pci_segment_init(segment, ecam_base);
     if (!segment)
@@ -1795,7 +1971,7 @@ void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
         return;
     g_pci_initialized = 1;
     driver_discovery_begin();
-    pci_scan_current(0);
+    (void)pci_scan_segment(entry, pci_scan_epoch_next());
     driver_discovery_end();
 }
 
@@ -1808,7 +1984,7 @@ void pci_rescan(void)
     if (!g_pci_initialized)
         return;
     driver_discovery_begin();
-    pci_scan_current(1);
+    pci_scan_all(1);
     driver_discovery_end();
     driver_retry_deferred();
 }

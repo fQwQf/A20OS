@@ -5,6 +5,24 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/platform_bus.h"
 #include "core/panic.h"
+#include "core/bootargs.h"
+#include "core/string.h"
+
+/* PC-AT fixed I/O nodes (i8042, PIT/speaker, CMOS RTC) are firmware devices
+ * on every ACPI machine that has them.  A board may still publish synthetic
+ * copies as an explicit debug escape hatch, but never by default: the old
+ * unconditional injection made a generic PC look like a board description. */
+static inline int board_legacy_fallback_enabled(void) {
+#ifdef CONFIG_BOARD_QEMU_VIRT_X86_64
+    /* QEMU's virtual board is a fixed test fixture; its synthetic PS/2,
+     * PIT/speaker and CMOS nodes are part of the fixture, not a claim about
+     * generic PC hardware. */
+    return 1;
+#else
+    const char *args = bootargs_get();
+    return args && strstr(args, "a20.x86.legacy=1") != NULL;
+#endif
+}
 
 /* Deployment policy acts on the canonical firmware device. A user-owned
  * virtio window may already have a transport child sharing its MMIO base, so

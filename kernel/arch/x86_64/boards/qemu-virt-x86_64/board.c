@@ -144,17 +144,12 @@ extern int amd_vi_init(void);
 static void x86_64_enumerate_buses(void) {
     (void)intel_vtd_init();
     (void)amd_vi_init();
-    /* MCFG bus numbers are inclusive; the PCI scanner takes an exclusive end.
-     * Without MCFG, CF8/CFC is the PC-compatible config-space mechanism. */
-    uintptr_t ecam = firmware_acpi_mcfg_base();
-    int bus_start = 0, bus_end = 256;
-    uint8_t first, last;
-    if (ecam && firmware_acpi_mcfg_bus_range(&first, &last) == 0) {
-        bus_start = first;
-        bus_end = (int)last + 1;
-    }
-    printf("[PCI] %s configuration, buses %d..%d\n",
-           ecam ? "MCFG ECAM" : "legacy CF8/CFC", bus_start, bus_end - 1);
+#ifdef CONFIG_ACPI
+    /* Publish firmware-declared MMIO apertures before BAR allocation so a
+     * nonzero segment whose bridge window is only known from _CRS is usable. */
+    (void)acpi_pci_register_mmio_apertures();
+#endif
+    /* MCFG bus numbers are inclusive; the PCI scanner takes an exclusive end. */
     size_t count = 0;
     int enumerated = 0;
     if (firmware_acpi_mcfg_count(&count) == 0) {
@@ -169,8 +164,19 @@ static void x86_64_enumerate_buses(void) {
             enumerated = 1;
         }
     }
-    if (!enumerated)
-        pci_enumerate(ecam, bus_start, bus_end);
+    if (enumerated)
+        return;
+    /* Without MCFG, CF8/CFC is the PC-compatible config-space mechanism. */
+    uintptr_t ecam = firmware_acpi_mcfg_base();
+    int bus_start = 0, bus_end = 256;
+    uint8_t first, last;
+    if (ecam && firmware_acpi_mcfg_bus_range(&first, &last) == 0) {
+        bus_start = first;
+        bus_end = (int)last + 1;
+    }
+    printf("[PCI] %s configuration, buses %d..%d\n",
+           ecam ? "MCFG ECAM" : "legacy CF8/CFC", bus_start, bus_end - 1);
+    pci_enumerate(ecam, bus_start, bus_end);
 }
 
 

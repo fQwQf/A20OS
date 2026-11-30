@@ -188,6 +188,11 @@ extern int amd_vi_init(void);
 static void pc_enumerate_buses(void) {
     (void)intel_vtd_init();
     (void)amd_vi_init();
+#ifdef CONFIG_ACPI
+    /* Publish firmware-declared MMIO apertures before BAR allocation so a
+     * nonzero segment whose bridge window is only known from _CRS is usable. */
+    (void)acpi_pci_register_mmio_apertures();
+#endif
     size_t count = 0;
     int enumerated = 0;
     if (firmware_acpi_mcfg_count(&count) == 0) {

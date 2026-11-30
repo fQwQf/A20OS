@@ -201,13 +201,29 @@ int arch_pci_mmio_window_for_bus(uint16_t segment, int bus, uint64_t *base,
                                  uint64_t *length)
 {
     uint64_t host_base = 0, host_length = 0;
-    if (arch_pci_mmio_window(&host_base, &host_length) < 0 ||
-        !host_length)
+    int rc;
+    if (segment) {
+        /* A nonzero segment has no architecture host window; only a firmware
+         * or platform registered aperture can cover it. */
+        rc = pci_mmio_aperture_lookup(segment, &host_base, &host_length);
+        if (rc)
+            return -EOPNOTSUPP;
+    } else {
+        rc = arch_pci_mmio_window(&host_base, &host_length);
+        if (rc)
+            return rc;
+    }
+    if (!host_length)
         return -EOPNOTSUPP;
     int ret = pci_bridge_mmio_window(segment, bus, host_base, host_length,
                                      arch_pci_config_read32_segment, base,
                                      length);
-    return ret ? arch_pci_mmio_window(base, length) : 0;
+    if (ret == -ENODEV) {
+        *base = host_base;
+        *length = host_length;
+        return 0;
+    }
+    return ret;
 }
 
 #endif
@@ -220,8 +236,11 @@ int arch_pci_mmio_window(uint64_t *base, uint64_t *size) {
     *base = 0xc0000000ULL; *size = 0x30000000ULL;
     return 0;
 #else
-    *base = 0; *size = 0;
-    return -EOPNOTSUPP;
+    /* Generic PC: the 32-bit PCI MMIO aperture below the usual 0xE0000000
+     * ECAM window.  Published firmware BARs are excluded by the allocator,
+     * so this is only used for functions firmware left unassigned. */
+    *base = 0xc0000000ULL; *size = 0x20000000ULL;
+    return 0;
 #endif
 }
 int arch_pci_bar_reachable(uint64_t base, uint64_t size) {

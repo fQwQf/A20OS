@@ -1,10 +1,10 @@
 # 设备类接口
 
-设备类提供块、网络、字符、输入、显示和音频的稳定消费语义。完整结构和成员顺序以 `kernel/drivers/core/driver_class.h` 为准；音频表另见 `kernel/include/drivers/audio/audio_core.h`。本页规定单位、成功值、存储借用与类特有约束，不再维护各类重复的 probe/remove 模板。完整生命周期使用[核心模型](core-model.md#可编译的-pci-网络驱动骨架)或[原生请求与队列](request-queues.md#接入骨架)。
+设备类提供块、网络、字符、输入、显示、音频和 RTC 的稳定消费语义。完整结构和成员顺序以 `kernel/drivers/core/driver_class.h` 为准；音频表另见 `kernel/include/drivers/audio/audio_core.h`。本页规定单位、成功值、存储借用与类特有约束，不再维护各类重复的 probe/remove 模板。完整生命周期使用[核心模型](core-model.md#可编译的-pci-网络驱动骨架)或[原生请求与队列](request-queues.md#接入骨架)。
 
 ## 原生协议与传统 class
 
-驱动选择 `driver_t.class_type` 并提供匹配的 class_ops；核心为六类自动发布相应 primary protocol。无传统 class 的服务可在 probe 中用 `device_add_protocol()` 发布独立协议。endpoint 与现有 publication 共用身份、引用和 active call，没有第二个设备注册表。
+驱动选择 `driver_t.class_type` 并提供匹配的 class_ops；核心为七类自动发布相应 primary protocol。无传统 class 的服务可在 probe 中用 `device_add_protocol()` 发布独立协议。endpoint 与现有 publication 共用身份、引用和 active call，没有第二个设备注册表。
 
 consumer 按协议 ID、语义版本、实际 ops 前缀和功能位取得 access，借用 caller 的 endpoint 引用直到 end；离线后新调用失败，旧引用不转向重绑。独立扩展优先使用新协议，而不是扩大所有设备的 vtable。协议 capability 不是用户 rights。具体入口见[原生协议](core-model.md#原生协议组合能力而非扩大全局-vtable)。
 
@@ -19,7 +19,7 @@ consumer 按协议 ID、语义版本、实际 ops 前缀和功能位取得 acces
 | 用户指针 | read/write 为内核 buffer；未知 char/block ioctl 的原始 arg 尚未统一封送，需显式 usercopy，不能直接解引用 |
 | 退出 | execution stop 在调用排空前安全解决异步执行；remove 成功后才回收 devres，失败保留绑定与资源 |
 
-`device_find_get_by_class(class, rank)` 返回带引用的设备，rank 是在线列表位置。`class_device_get_by_type` 和 `class_device_get_nth` 同样按在线位置查找。`class_device_get_by_index` 查询发布时的稳定索引，`class_device_get_from_index` 可跳过已经离线的索引。调用者应归还引用，调用 ops 前还要取得在线 access。char、block、audio 和 input 均有按实例发布的节点。节点与用户 ABI 见[用户接口与 devfs](../classes/userspace-and-devfs.md)。
+`device_find_get_by_class(class, rank)` 返回带引用的设备，rank 是在线列表位置。`class_device_get_by_type` 和 `class_device_get_nth` 同样按在线位置查找。`class_device_get_by_index` 查询发布时的稳定索引，`class_device_get_from_index` 可跳过已经离线的索引。调用者应归还引用，调用 ops 前还要取得在线 access。char、block、audio、input 和 RTC 均有按实例发布的节点。节点与用户 ABI 见[用户接口与 devfs](../classes/userspace-and-devfs.md)。
 
 ## Block：`DEV_CLASS_BLOCK`
 
@@ -88,11 +88,22 @@ UART 的寄存器、收发和 IRQ 属于硬件实现，tty 层负责 termios、�
 - audio_core 负责通用 ioctl usercopy 和 close 的 drain/stop 策略，驱动实现硬件动作。
 - stream STOP 与绑定 execution stop 不同；后者还须覆盖 IRQ、后台工作、DMA 与失败初始化。现有音频后端有各自 ring/等待路径，不宣称已迁移 native queue。
 
+`/dev/snd/controlCN` 的 card 序号 N 按 audio class 实例动态生成；`/dev/snd/pcmCNDMp/c` 的 device 序号 M 来自卡片发布的 PCM 实例，而不是固定 D0。没有 `DRIVER_PROTOCOL_AUDIO_PCM` 的旧驱动默认提供一个 D0（由 `audio_dev_ops_t` 承载）；驱动在 probe 中注册该协议后，每个 `audio_pcm_ops_t` 描述独立的 flags/name/format 与流回调，devfs/ALSA 按 M 逐个投影并打开，因此一个 card 可以同时有 D0、D1……，且 playback/capture 能力可以不同。控制节点的 `PCM_NEXT_DEVICE`/`PCM_INFO` 也遍历同一 PCM 集合。
+
 格式、HDA/VirtIO PCM 进度及当前功能限制见[音频子系统](../classes/audio.md)。
+
+## RTC：`DEV_CLASS_RTC`
+
+操作表为 `rtc_dev_ops_t`，`read_time` 返回 Unix epoch 秒，`set_time` 可选。只读硬件（例如由固件维护时钟的 CMOS）将 `set_time` 留空，用户写入返回 `EOPNOTSUPP`。
+
+- 每个实例发布为 `rtcN`，devfs 动态提供 `/dev/rtcN`；`/dev/rtc` 保留为指向内核 wall clock 的聚合兼容节点，不是 class 实例。
+- `RTC_RD_TIME`、`RTC_SET_TIME`、`RTC_IRQP_READ`、`RTC_EPOCH_READ` 走 class adapter；设置成功后同步更新内核 realtime，失败不更新。
+- `set_time` 为空的实例仍可读；驱动不得为了满足 ioctl 而伪造写入成功。
+- goldfish RTC 的用户态 `rtcd` 仍拥有 alarm/写入；内核 class 只提供只读采样，二者通过 owner 契约共存。
 
 ## DevFS 命名来自类注册表
 
-`/dev/dri/cardN`、`/dev/dri/renderD(128+N)`、`/dev/snd/controlCN` 与 `pcmCNDMp/c` 不再由静态节点表提供，而是按 class index 从 `class_device_t` 注册表即时投影；`readdir()` 遍历在线实例生成条目。多 GPU/多声卡因此无需修改 devfs 表；`/dev/fbN`、`/dev/eventN`、`/dev/diskN` 也由 `class_device_publish()` 动态命名，旧单例别名已移除。
+`/dev/dri/cardN`、`/dev/dri/renderD(128+N)`、`/dev/snd/controlCN`、`pcmCNDMp/c` 与 `/dev/rtcN` 不再由静态节点表提供，而是按 class index 与每卡 PCM 集合从 `class_device_t` 注册表即时投影；`readdir()` 遍历在线实例和 `DRIVER_PROTOCOL_AUDIO_PCM` 条目生成条目。多 GPU/多声卡/多 PCM/多 RTC 因此无需修改 devfs 表；`/dev/fbN`、`/dev/eventN`、`/dev/diskN` 也由 `class_device_publish()` 动态命名，旧单例别名已移除。
 
 sysfs 的 DRM 视图使用同一索引：`/sys/class/drm/cardN`、`cardN-Virtual-1`、`renderD(128+N)` 以及 `/sys/dev/char/226:<minor>` 都按 display class index 生成，`cardN/device` 的 readlink 指向该实例对应的 PCI/platform 设备，`modalias` 与 PCI 属性也从该实例读取。
 

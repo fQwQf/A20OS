@@ -118,7 +118,7 @@ SPSC 字节环（全相对偏移，跨进程不同虚拟地址可用；acquire/r
 
 ### 统一驱动框架与双态部署
 
-`kernel/drivers/core` 提供统一的 `driver_t` 模块模型：DriverStore（`/boot/drivers` 与 `/bin/lib/drivers`）扫描 `.a20drv` 描述段，`drvmod` 把内核态驱动模块装载为 ET_REL，char/block/net/input/display/audio class 设备统一注册。devfs 的通用动态 class 节点目前只覆盖 char/block/audio；input/display 继续使用旧聚合节点，net 没有通用动态 devfs 节点。`drv_env.h` 提供三种环境后端；当前 virtio-input 的内核只读 probe 与用户驱动共享协议头，但完整内核驱动使用另一套实现，goldfish RTC 内核模块也仍复制寄存器常量。因此“完整同一驱动源码双态部署”仍是阶段目标，见 [04-dual-placement.md](04-dual-placement.md)。
+`kernel/drivers/core` 提供统一的 `driver_t` 模块模型：DriverStore（`/boot/drivers` 与 `/bin/lib/drivers`）扫描 `.a20drv` 描述段，`drvmod` 把内核态驱动模块装载为 ET_REL，char/block/net/input/display/audio/rtc class 设备统一注册。devfs 的 class 节点由注册表动态投影（`cardN`/`renderD`、`fbN`、`eventN`、`diskN`、`audioN`、`rtcN` 等），`/dev/rtc` 等聚合别名仅作兼容；net class 没有通用 devfs 节点，`/dev/net/tun` 是内核服务节点。`drv_env.h` 提供三种环境后端；当前 virtio-input 的内核只读 probe 与用户驱动共享协议头，但完整内核驱动使用另一套实现，goldfish RTC 的 alarm/写入仍归用户态 `rtcd`，内核 RTC class 只发布只读采样。因此“完整同一驱动源码双态部署”仍是阶段目标，见 [04-dual-placement.md](04-dual-placement.md)。
 
 ### IOMMU 硬件 DMA 隔离
 

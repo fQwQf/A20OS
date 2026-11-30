@@ -17,6 +17,8 @@ static const fw_static_node_t nodes[] = {
 };
 static const fw_static_tree_t tree = {nodes, sizeof(nodes)/sizeof(nodes[0])};
 void board_configure_devices(void) {
+    if (!board_legacy_fallback_enabled())
+        return;
     device_t *ps2 = device_find_get_by_firmware_id(ps2_id);
     int firmware = ps2 != NULL;
     int on_platform = ps2 && ps2->bus == &platform_bus;
