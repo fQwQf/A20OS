@@ -3,6 +3,7 @@
 #include "core/consts.h"
 #include "core/lock.h"
 #include "core/string.h"
+#include "fs/vfs/stat_perm.h"
 #include "proc/proc.h"
 
 #define XATTR_TABLE_MAX 1024
@@ -126,6 +127,31 @@ static int xattr_backend_available(vnode_t *vn)
            vn->ops->xattr_list && vn->ops->xattr_remove;
 }
 
+/* Namespace policy for an xattr operation on @vn.
+ *
+ * `user.*` attributes are ordinary file data and follow the inode's read or
+ * write permission.  `system.*`, `trusted.*` and `security.*` are kernel or
+ * security-module namespaces and are never writable by an unprivileged
+ * process.  Without this, any user could attach `security.capability` or
+ * `system.*` state to a file they could not even write, and the attribute
+ * store would become a privilege-confusion channel. */
+static int xattr_perm_check(vnode_t *vn, const char *name, int write)
+{
+    if (!vn)
+        return -ENOENT;
+    if (write && vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY))
+        return -EROFS;
+    if (strncmp(name, XATTR_USER_PREFIX, strlen(XATTR_USER_PREFIX)) == 0) {
+        /* user.* is only meaningful on regular files and directories. */
+        if (vn->type != VFS_FT_REGULAR && vn->type != VFS_FT_DIR)
+            return -EPERM;
+        return vfs_vnode_permission(vn, write ? W_OK : R_OK);
+    }
+    if (strncmp(name, XATTR_SYSTEM_PREFIX, strlen(XATTR_SYSTEM_PREFIX)) == 0)
+        return proc_has_cap(proc_current(), CAP_SYS_ADMIN) ? 0 : -EPERM;
+    return 0;   /* trusted and security namespaces are gated by needs_cap */
+}
+
 int64_t xattr_set_vnode(vnode_t *vn, const char *name,
                         const void *value, size_t size, int flags)
 {
@@ -136,6 +162,8 @@ int64_t xattr_set_vnode(vnode_t *vn, const char *name,
     if (nr < 0) return nr;
     if (needs_cap && (!proc_current() || !proc_has_cap(proc_current(), CAP_SYS_ADMIN)))
         return -EPERM;
+    int pr = xattr_perm_check(vn, name, 1);
+    if (pr < 0) return pr;
     if (size > XATTR_VALUE_MAX_LOCAL) return -ENOSPC;
     if (size && !value) return -EINVAL;
 
@@ -175,6 +203,11 @@ int64_t xattr_get_vnode(vnode_t *vn, const char *name,
     if (!vn) return -ENOENT;
     int nr = xattr_check_namespace(name, NULL);
     if (nr < 0) return nr;
+    if (strncmp(name, XATTR_TRUSTED_PREFIX, strlen(XATTR_TRUSTED_PREFIX)) == 0 &&
+        (!proc_current() || !proc_has_cap(proc_current(), CAP_SYS_ADMIN)))
+        return -EPERM;
+    int pr = xattr_perm_check(vn, name, 0);
+    if (pr < 0) return pr;
     if (xattr_backend_available(vn)) {
         int r = vn->ops->xattr_get(vn, name, value, size);
         if (r != -EOPNOTSUPP)
@@ -198,6 +231,10 @@ int64_t xattr_get_vnode(vnode_t *vn, const char *name,
 int64_t xattr_list_vnode(vnode_t *vn, char *list, size_t size)
 {
     if (!vn) return -ENOENT;
+    /* Listing exposes names that may describe security state, and Linux
+     * requires read permission on the inode for it. */
+    int pr = vfs_vnode_permission(vn, R_OK);
+    if (pr < 0) return pr;
 
     /* The filesystem's durable names come first, then whatever stayed in the
      * volatile table.  A name only ever lives in one of the two layers. */
@@ -253,6 +290,8 @@ int64_t xattr_remove_vnode(vnode_t *vn, const char *name)
     if (nr < 0) return nr;
     if (needs_cap && (!proc_current() || !proc_has_cap(proc_current(), CAP_SYS_ADMIN)))
         return -EPERM;
+    int pr = xattr_perm_check(vn, name, 1);
+    if (pr < 0) return pr;
     if (xattr_backend_available(vn)) {
         int r = vn->ops->xattr_remove(vn, name);
         if (r != -EOPNOTSUPP)
