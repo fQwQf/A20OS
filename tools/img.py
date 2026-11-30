@@ -451,6 +451,33 @@ def _build_ext4(a, *, journal: bool, journal_checksums: bool = True) -> int:
         (etc / "protocols").write_text("\n".join(shlex.split(a.protocols)) + "\n")
         (etc / "os-release").write_text(unescape(a.os_release))
 
+        # Account/auth database for the disk-backed userland.  The RAMFS
+        # builder has its own kernel-embedded copy; an ext4 root needs these
+        # files or a20-login cannot resolve any account.
+        overlay_etc = REPO / "user/rootfs_overlay/etc"
+        for name in ("passwd", "group", "shadow", "login.defs", "securetty"):
+            src = overlay_etc / name
+            if src.is_file():
+                dst = etc / name
+                shutil.copy2(src, dst)
+                os.chmod(dst, 0o600 if name == "shadow" else 0o644)
+        for name in ("a20", "skel"):
+            src = overlay_etc / name
+            if src.is_dir():
+                shutil.copytree(src, etc / name, dirs_exist_ok=True)
+        auth_conf = etc / "a20/auth.conf"
+        if auth_conf.is_file():
+            os.chmod(auth_conf, 0o644)
+        firstboot = etc / "a20/firstboot"
+        if firstboot.is_file():
+            os.chmod(firstboot, 0o644)
+
+        # setuid tools must not rely on the source checkout's mode.
+        for name in ("a20-login", "a20-su", "a20-passwd"):
+            path = staging / name
+            if path.is_file():
+                os.chmod(path, 0o4755)
+
         must(["dd", "if=/dev/zero", f"of={tmp}", "bs=1048576", f"count={a.ext4_mb}"])
         # The `^` binds to has_journal only; the rest are enables.  Passed
         # through verbatim because the on-disk feature set is what the guest
@@ -465,7 +492,24 @@ def _build_ext4(a, *, journal: bool, journal_checksums: bool = True) -> int:
             # (and the block cache page) all agree on 4 KiB.  Anything else
             # would mean copying a whole page into every log block.
             cmd += ["-b", "4096"]
-        must(cmd + ["-d", str(staging), str(tmp)])
+        mkfs_cmd = cmd + ["-d", str(staging), str(tmp)]
+        # mke2fs copies the host uid/gid of the staging tree.  A developer
+        # checkout is normally owned by uid 1000, which would make /etc/shadow
+        # readable by the first ordinary account and would turn the setuid
+        # auth tools into setuid-1000.  fakeroot lets an unprivileged image
+        # build present the staging tree as root:root to mke2fs.  When it is
+        # not installed, mke2fs's root_owner option at least fixes the root
+        # directory; the build still warns rather than pretending the mode is
+        # safe.
+        fakeroot = shutil.which("fakeroot")
+        if fakeroot:
+            quoted = " ".join(shlex.quote(part) for part in mkfs_cmd)
+            must([fakeroot, "sh", "-c",
+                  f"chown -R 0:0 {shlex.quote(str(staging))} && {quoted}"])
+        else:
+            print("img: warning: fakeroot not found; ext4 staging keeps host "
+                  "ownership (setuid auth tools would be unsafe)", file=sys.stderr)
+            must(cmd + ["-E", "root_owner=0:0", "-d", str(staging), str(tmp)])
         if journal and journal_checksums:
             enable_journal_checksums(tmp)
         elif journal:

@@ -6,7 +6,7 @@
 
 ## 1. Verified Deliverables
 
-### 1.1 Kernel Mediator (`kernel/ipc/envelope.c`, ~670 lines)
+### 1.1 Kernel Mediator (`kernel/security/envelope.c`, ~670 lines)
 
 | Component | Status | Notes |
 |-----------|--------|-------|

@@ -17,5 +17,6 @@ This directory contains board-specific deployment, firmware flashing, boot bundl
 | **Loongson 2K1000** | LoongArch 64 | `ls2k1000-uboot-stop.runscript` | Minicom automation script to halt U-Boot autoboot |
 | **Bouffalo BL702 (M0Sense)** | RISC-V 32 | `m0sense_deploy_uf2.py`, `m0sense_recovery_assets.py`, `mk_m0sense_uf2.py` | UF2 volume deployment, recovery assets, and USB flashing |
 | **Rockchip RK3566 (Quartz64 Zero)**| AArch64 | `quartz64_zero.py` | Firmware packaging, video configuration, and SD card writing |
+| **Rockchip RK3588 (Radxa ROCK 5B)** | AArch64 | `rock5b.py`, `rockchip_sd.py` | Pinned U-Boot firmware and microSD image packaging for the serial RAMFS |
 | **Raspberry Pi 4** | AArch64 | `raspberrypi4_fixture.py`, `check-raspberrypi4.py`, `check-fdt-view.py` | DeviceTree fixture generator, hardware handoff validator, and FDT reader sanitizer check |
 | **Huawei CT5100** | x86_64 | `collect_pc_windows.ps1` | PowerShell diagnostic hardware information collector |

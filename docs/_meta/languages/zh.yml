@@ -191,6 +191,7 @@ pages:
   platforms/surface-laptop-7: Microsoft Surface Laptop 7
   platforms/pine-a64: Pine64 PINE A64
   platforms/quartz64-zero: Pine64 Quartz64-Zero
+  platforms/rk3588: Radxa ROCK 5B (RK3588)
   platforms/rk3328: 友善 NanoPi R2S (RK3328)
   platforms/sun50i-h616: 全志 H616 (Orange Pi Zero 2)
   platforms/huawei-ct5100: 华为 CT5100 瘦客户机
@@ -237,8 +238,15 @@ pages:
   releases/v1.0: v1.0 正式版
   releases/v1.0-validation: v1.0 验证报告
   releases/v1.0-comparison: v1.0 对照基准
+  releases/v0.21: v0.21 里程碑
+  releases/v0.20: v0.20 里程碑
   releases/v0.18: v0.18 里程碑
   releases/v0.17: v0.17 里程碑
+  releases/v0.16: v0.16 里程碑
+  releases/v0.11: v0.11 里程碑
+  releases/v0.8: v0.8 里程碑
+  releases/v0.5: v0.5 里程碑
+  releases/v0.4: v0.4 里程碑
   CONTRIBUTING: 贡献指南
   ACKNOWLEDGMENTS: 致谢
   THIRD_PARTY_NOTICES: 第三方声明

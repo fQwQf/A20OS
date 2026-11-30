@@ -165,6 +165,19 @@ static inline a20_status_t a20_net_shutdown(a20_handle_t socket, int how)
                         (uint64_t)(uint32_t)how, 0, 0, 0, 0);
 }
 
+/* Kernel-attested effective identity of the peer at the other end of an
+ * AF_UNIX connection.  Returns -A20_ERR_NOT_SUPPORTED for non-Unix sockets. */
+static inline a20_status_t a20_net_peer_creds(
+    a20_handle_t socket, a20_net_peer_creds_args_t *out)
+{
+    if (!out) return -A20_ERR_INVALID_ARGUMENT;
+    out->size = sizeof(*out);
+    out->version = 1;
+    out->valid = 0;
+    return a20_syscall6(A20_SYS_net_peer_creds, socket,
+                        (uint64_t)(uintptr_t)out, 0, 0, 0, 0);
+}
+
 #ifdef __cplusplus
 }
 #endif

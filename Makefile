@@ -134,6 +134,11 @@ ABI ?= both
 BRINGUP ?= 0
 RAMFS_USER ?= 0
 RAMFS_USERLAND ?= auto
+# 1 (default): the inittab console starts the authenticated /bin/a20-login.
+# 0: explicitly opt a development image into the historic unauthenticated
+#    root console via /etc/a20/console-dev.  Secure by default; the insecure
+#    marker can no longer be produced by forgetting to pass a variable.
+RAMFS_CONSOLE_AUTH ?= 1
 RAMFS_DIAGNOSTICS ?= 0
 BUSYBOX_BINARY ?=
 BUSYBOX_MIRROR ?= https://dl-cdn.alpinelinux.org/alpine
@@ -498,8 +503,7 @@ ifeq ($(filter $(NET_STACK),lwip native bsd none),)
 $(error NET_STACK must be lwip, native, bsd or none)
 endif
 ifeq ($(NET_STACK),none)
-ifeq ($(PROFILE),mcu)
-else
+ifneq ($(PROFILE),mcu)
 $(error NET_STACK=none currently requires the MCU profile)
 endif
 else
@@ -648,7 +652,9 @@ help:
 	  '  make kernel-only / dev-build / image-world  build artifacts' \
 	  '  make run / debug-riscv64                   boot or debug a guest' \
 	  '  make test                                 quick host selftests' \
-	  '  make check                                manifests and selftests' \
+	  '  make check                                manifests, selftests, security gates' \
+	  '  make check-honesty-policy                 negative security invariants' \
+	  '  make check-security-host                  C/Rust policy host unit tests' \
 	  '  make check-docs                           documentation consistency' \
 	  '  make clean                                clean current build variant' \
 	  '  make release-rv / release-la               explicit release builds' \
@@ -896,9 +902,9 @@ EXT4_EXTENT_TXN_IMPL ?= $(if $(filter full,$(PROFILE)),rust,c)
 ifeq ($(filter $(EXT4_EXTENT_TXN_IMPL),c rust),)
 $(error EXT4_EXTENT_TXN_IMPL must be c or rust)
 endif
-KEYRING_IMPL ?= c
-ifeq ($(filter $(KEYRING_IMPL),c rust),)
-$(error KEYRING_IMPL must be c or rust)
+KEYRING_IMPL ?= rust
+ifneq ($(KEYRING_IMPL),rust)
+$(error KEYRING_IMPL=c is no longer supported; the keyring policy is Rust-only)
 endif
 VFS_LIFECYCLE_IMPL ?= rust
 ifneq ($(VFS_LIFECYCLE_IMPL),rust)
@@ -985,8 +991,12 @@ $(error LINUX_MMSG_TXN_IMPL=rust requires ABI=linux or ABI=both)
 endif
 endif
 ifeq ($(KEYRING_IMPL),rust)
+# The MCU trim has no keyring and links no keyring Rust object; the ABI check
+# applies only to profiles that actually carry the Linux syscall surface.
+ifneq ($(PROFILE),mcu)
 ifeq ($(filter $(ABI),linux both),)
 $(error KEYRING_IMPL=rust requires ABI=linux or ABI=both)
+endif
 endif
 endif
 RUST_FS_STATE_ACTIVE = $(if $(filter $(KERNEL_DIR)/fs/%,$(KERNEL_SRC)),rust,)
@@ -1380,7 +1390,7 @@ USER_BUILD_ID = upstream-busybox-1.37:$(ARCH):$(NOMMU):$(USER_OPT):$(PROFILE):EN
 # $(wildcard) drops uninitialized git submodules (fastfetch).  The
 # build must not fail when a tarball export or a non-recursive clone
 # leaves those directories absent entirely.
-USER_BUILD_CHECK_DIRS = $(wildcard user/init.c user/cmds user/arch user/init_common \
+USER_BUILD_CHECK_DIRS = $(wildcard user/init.c user/cmds user/lib user/arch user/init_common \
                         user/external/musl user/crypto tools/packaging/build_busybox.py tools/packaging/stage_busybox.py user/external/apps/fastfetch \
                         user/extra/fastfetch_gen_headers.sh user/diagnostics packages/overlay/xfce) \
                         $(if $(filter 1,$(WIFI_RTW89)),user/wifi user/external/rtw89 tools/drivers/build_rtw89.py) \
@@ -1421,6 +1431,16 @@ NATIVE_RTCD_BIN        := $(NATIVE_BUILD_DIR)/native-rtcd-$(NATIVE_TAG)
 NATIVE_RTCDD_BIN       := $(NATIVE_BUILD_DIR)/rtcd-$(NATIVE_TAG).a20drv
 NATIVE_REGISTRY_BIN    := $(NATIVE_BUILD_DIR)/native-registry-$(NATIVE_TAG)
 NATIVE_SVCMGR_BIN      := $(NATIVE_BUILD_DIR)/svcmgr-$(NATIVE_TAG)
+# svcmgr has one implementation: the Rust supervisor.  The C supervisor is
+# retired; the shared manifest/mint mechanisms stay in C.  Targets without a
+# Rust user target simply do not build svcmgr.
+NATIVE_RUST_SVCMGR ?= $(if $(filter riscv64 riscv32 aarch64 x86_64,$(ARCH)),1,0)
+NATIVE_SESSIOND_BIN    := $(NATIVE_BUILD_DIR)/sessiond-$(NATIVE_TAG)
+NATIVE_SESSION_WORKER_BIN := $(NATIVE_BUILD_DIR)/session-worker-$(NATIVE_TAG)
+NATIVE_SESSION_EXEC_BIN := $(NATIVE_BUILD_DIR)/session-exec-$(NATIVE_TAG)
+NATIVE_AUDITD_BIN      := $(NATIVE_BUILD_DIR)/auditd-$(NATIVE_TAG)
+NATIVE_AUDIT_TEST_BIN  := $(NATIVE_BUILD_DIR)/native-audit-$(NATIVE_TAG)
+NATIVE_NSPROXY_BIN     := $(NATIVE_BUILD_DIR)/native-nsproxy-$(NATIVE_TAG)
 NATIVE_ISOLATION_BIN   := $(NATIVE_BUILD_DIR)/native-isolation-$(NATIVE_TAG)
 NATIVE_UBDD_BIN        := $(NATIVE_BUILD_DIR)/ubd-$(NATIVE_TAG).a20drv
 NATIVE_UFSD_BIN        := $(NATIVE_BUILD_DIR)/ufsd-$(NATIVE_TAG)
@@ -1428,6 +1448,8 @@ NATIVE_UINPUTD_BIN     := $(NATIVE_BUILD_DIR)/uinputd-$(NATIVE_TAG).a20drv
 NATIVE_UEDUD_BIN       := $(NATIVE_BUILD_DIR)/uedud-$(NATIVE_TAG).a20drv
 NATIVE_PERSONALITY_BIN := $(NATIVE_BUILD_DIR)/native-personality-$(NATIVE_TAG)
 NATIVE_ABI_BEHAVIOR_BIN := $(NATIVE_BUILD_DIR)/native-abi-behavior-$(NATIVE_TAG)
+NATIVE_MLS_CEILING_BIN := $(NATIVE_BUILD_DIR)/native-mls-ceiling-$(NATIVE_TAG)
+NATIVE_LANDLOCK_BIN := $(NATIVE_BUILD_DIR)/native-landlock-vnode-$(NATIVE_TAG)
 NATIVE_LINUX_BIN       := $(NATIVE_BUILD_DIR)/native-linux-$(NATIVE_TAG)
 NATIVE_CHESS_BIN       := $(NATIVE_BUILD_DIR)/native-chess-$(NATIVE_TAG)
 NATIVE_CLUSTER_BIN     := $(NATIVE_BUILD_DIR)/native-cluster-$(NATIVE_TAG)
@@ -1460,12 +1482,19 @@ NATIVE_OUTPUTS         := $(NATIVE_HANDLE_BIN) \
                           $(NATIVE_SHMRING_BIN) $(NATIVE_SHMRINGD_BIN) \
                           $(NATIVE_CHAND_BIN) $(NATIVE_RTCD_BIN) \
                           $(NATIVE_RTCDD_BIN) $(NATIVE_REGISTRY_BIN) \
-                          $(NATIVE_SVCMGR_BIN) $(NATIVE_ISOLATION_BIN) \
+                          $(if $(filter 1,$(NATIVE_RUST_SVCMGR)),$(NATIVE_SVCMGR_BIN)) $(NATIVE_ISOLATION_BIN) \
+                          $(NATIVE_SESSIOND_BIN) $(NATIVE_SESSION_WORKER_BIN) \
+                          $(NATIVE_SESSION_EXEC_BIN) \
+                          $(NATIVE_AUDITD_BIN) \
+                          $(NATIVE_AUDIT_TEST_BIN) \
+                          $(NATIVE_NSPROXY_BIN) \
                           $(NATIVE_UBDD_BIN) $(NATIVE_UINPUTD_BIN) \
                           $(NATIVE_UEDUD_BIN) \
                           $(NATIVE_UFSD_BIN) \
                           $(NATIVE_PERSONALITY_BIN) $(NATIVE_LINUX_BIN) \
                           $(NATIVE_ABI_BEHAVIOR_BIN) \
+                          $(NATIVE_MLS_CEILING_BIN) \
+                          $(NATIVE_LANDLOCK_BIN) \
                           $(NATIVE_DEBUG_BIN) $(NATIVE_EXT_BIN) $(NATIVE_KEXEC_BIN) \
                           $(NATIVE_CHESS_BIN) $(NATIVE_CLUSTER_BIN) \
                           $(NATIVE_CLUSTER_AGENT_BIN) $(NATIVE_CLUSTER_PROBE_BIN) \
@@ -2074,10 +2103,6 @@ endif
 ifeq ($(EVENT_DESCRIPTOR_STATE_IMPL),rust)
 CFLAGS += -DCONFIG_EVENT_DESCRIPTOR_STATE_RUST
 endif
-CFLAGS += -DCONFIG_SYSV_SEM_RUST
-CFLAGS += -DCONFIG_POSIX_MQ_RUST
-CFLAGS += -DCONFIG_SYSV_MSG_RUST
-CFLAGS += -DCONFIG_SYSV_SHM_RUST
 ifeq ($(USERFAULTFD_STATE_IMPL),rust)
 CFLAGS += -DCONFIG_USERFAULTFD_STATE_RUST
 endif
@@ -2586,6 +2611,7 @@ KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
              $(filter-out $(KERNEL_DIR)/fs/rootfs_overlay.c,$(wildcard $(KERNEL_DIR)/fs/*.c)) \
              $(wildcard $(KERNEL_DIR)/fs/*/*.c) \
              $(wildcard $(KERNEL_DIR)/ipc/*.c) \
+             $(wildcard $(KERNEL_DIR)/security/*.c) \
              $(A20_NET_SRC) \
              $(wildcard $(KERNEL_DIR)/cluster/*.c) \
              $(wildcard $(KERNEL_DIR)/bpf/*.c) \
@@ -2630,20 +2656,18 @@ include $(KERNEL_DIR)/net/backends/lwip/sources.mk
 include $(KERNEL_DIR)/external/littlefs/sources.mk
 endif
 
-ifeq ($(PROFILE),mcu)
-else
-KERNEL_SRC := $(filter-out $(KERNEL_DIR)/ipc/envelope_acquire_race_test.c,$(KERNEL_SRC))
+ifneq ($(PROFILE),mcu)
+# The MCU decoupling stub is only linked by the trim profile; the rich kernel
+# has the real security/userns.c.
+KERNEL_SRC := $(filter-out $(KERNEL_DIR)/security/security_mcu_stub.c,$(KERNEL_SRC))
+KERNEL_SRC := $(filter-out $(KERNEL_DIR)/security/envelope_acquire_race_test.c,$(KERNEL_SRC))
 ifeq ($(ENVELOPE_ACQUIRE_RACE_TEST),1)
-KERNEL_SRC += $(KERNEL_DIR)/ipc/envelope_acquire_race_test.c
+KERNEL_SRC += $(KERNEL_DIR)/security/envelope_acquire_race_test.c
 endif
-KERNEL_SRC := $(filter-out $(KERNEL_DIR)/ipc/keyring_rust_bridge.c,$(KERNEL_SRC))
-ifeq ($(KEYRING_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/ipc/keyring.c,$(KERNEL_SRC)),)
-$(error KEYRING_IMPL=rust requires kernel/ipc/keyring.c in this profile)
-endif
-KERNEL_SRC := $(filter-out $(KERNEL_DIR)/ipc/keyring.c,$(KERNEL_SRC))
-KERNEL_SRC += $(KERNEL_DIR)/ipc/keyring_rust_bridge.c
-endif
+# The keyring policy is Rust-only; keyring.c is gone.  Always link the bridge
+# that supplies the task/lock/slab plumbing.
+KERNEL_SRC := $(filter-out $(KERNEL_DIR)/security/keyring_rust_bridge.c,$(KERNEL_SRC))
+KERNEL_SRC += $(KERNEL_DIR)/security/keyring_rust_bridge.c
 endif
 
 ifneq ($(filter $(KERNEL_DIR)/net/control/route.c,$(KERNEL_SRC)),)
@@ -2852,17 +2876,17 @@ RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
 KERNEL_OBJ += $(RUST_ELF_CORE_OBJECT)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-# cred.c, userns.c, timer_posix.c and resource_ns.c now always call into Rust:
-# the C policies were deleted with their selectors, so these objects are linked
-# wherever the C file they serve is built.  The Rust panic runtime follows them
+# security/cred.c, security/userns.c, timer_posix.c and resource_ns.c always
+# call into Rust: the C policies were deleted with their selectors, so these
+# objects are linked wherever the C file they serve is built.  The Rust panic runtime follows them
 # -- without it a checked arithmetic path in a Rust object would fail to link in
 # the all-C-selector default profile.  Only the PID id space keeps a selector,
 # because the MCU profile still uses the small C space.
-ifneq ($(filter $(KERNEL_DIR)/proc/cred.c,$(KERNEL_SRC)),)
+ifneq ($(filter $(KERNEL_DIR)/security/cred.c,$(KERNEL_SRC)),)
 KERNEL_OBJ += $(RUST_CRED_STATE_OBJECT)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
-ifneq ($(filter $(KERNEL_DIR)/proc/userns.c,$(KERNEL_SRC)),)
+ifneq ($(filter $(KERNEL_DIR)/security/userns.c,$(KERNEL_SRC)),)
 KERNEL_OBJ += $(RUST_USERNS_POLICY_OBJECT)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
@@ -3050,7 +3074,7 @@ KERNEL_OBJ += $(RUST_VIRTIO_BLK_CORE_OBJECT)
 endif
 endif
 ifeq ($(ENVELOPE_POLICY_IMPL),rust)
-ifneq ($(filter $(KERNEL_DIR)/ipc/envelope.c,$(KERNEL_SRC)),)
+ifneq ($(filter $(KERNEL_DIR)/security/envelope.c,$(KERNEL_SRC)),)
 KERNEL_OBJ += $(RUST_ENVELOPE_POLICY_OBJECT)
 endif
 endif
@@ -3334,12 +3358,14 @@ $(error EXT4_EXTENT_TXN_IMPL=rust requires kernel/fs/diskfs/ext4.c in this profi
 endif
 KERNEL_OBJ += $(RUST_EXT4_EXTENT_TXN_OBJECT)
 endif
+ifneq ($(PROFILE),mcu)
 ifeq ($(KEYRING_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/ipc/keyring_rust_bridge.c,$(KERNEL_SRC)),)
-$(error KEYRING_IMPL=rust requires kernel/ipc/keyring_rust_bridge.c in this profile)
+ifeq ($(filter $(KERNEL_DIR)/security/keyring_rust_bridge.c,$(KERNEL_SRC)),)
+$(error KEYRING_IMPL=rust requires kernel/security/keyring_rust_bridge.c in this profile)
 endif
 KERNEL_OBJ += $(RUST_KEYRING_OBJECT)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
+endif
 endif
 ifeq ($(filter $(KERNEL_DIR)/proc/signal.c,$(KERNEL_SRC)),)
 $(error signal core requires kernel/proc/signal.c in this profile)
@@ -3430,10 +3456,25 @@ endif
 # ELF is linked as read-only kernel data, then copied into the root ramfs by
 # kernel/fs/rootfs_user.c.  Keep this opt-in so normal disk-backed images do
 # not grow and existing submission artifacts remain unchanged.
+RAMFS_NATIVE_PROGRAMS :=
 ifeq ($(RAMFS_BUSYBOX),1)
-RAMFS_USER_PROGRAMS := busybox busybox_inittab busybox_rcS busybox_profile
+RAMFS_USER_PROGRAMS := busybox busybox_inittab busybox_rcS busybox_profile \
+                       a20-console a20-login a20-su a20-passwd a20-authd \
+                       a20-useradd a20-userdel a20-groupadd a20-usermod
+# The non-setuid su client needs the Native session broker.  Embed it by
+# default so the RAMFS image has the same session-switch capability as the
+# server world; set RAMFS_SESSION_BROKER=0 to omit it.
+RAMFS_SESSION_BROKER ?= 1
+ifeq ($(RAMFS_SESSION_BROKER),1)
+RAMFS_NATIVE_PROGRAMS := sessiond-rv session-worker-rv session-exec-rv
+RAMFS_USER_PROGRAMS += $(RAMFS_NATIVE_PROGRAMS)
+CFLAGS += -DCONFIG_RAMFS_SESSION_BROKER
+endif
 ifeq ($(RAMFS_DIAGNOSTICS),1)
 RAMFS_USER_PROGRAMS += timer_preempt timer_idle nvme_stress
+endif
+ifneq ($(RAMFS_CONSOLE_AUTH),1)
+CFLAGS += -DCONFIG_RAMFS_CONSOLE_DEV
 endif
 else
 RAMFS_USER_PROGRAMS := init busybox sh help timer_preempt timer_idle nvme_stress
@@ -3778,6 +3819,7 @@ include tools/mk/hi3861.mk
 include tools/mk/pine-a64.mk
 include tools/mk/licheerv-nano.mk
 include tools/mk/quartz64-zero.mk
+include tools/mk/rock5b.mk
 include tools/mk/lichee-pi-zero.mk
 include tools/mk/ox64.mk
 include tools/mk/raspberrypi4.mk

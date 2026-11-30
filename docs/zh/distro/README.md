@@ -40,9 +40,15 @@ make run-gui-riscv64 GUI_MEDIA=~/Videos/demo.mp4       # 其他架构同理
 - **JVM**：world 装了 `openjdk21-jre`。`/usr/bin/java` 是 overlay 提供的封装（直接 exec 真实路径并传递默认堆参数）。`java -version` 可用。
 - **图形 API**：world 装了 Mesa（`mesa`/`mesa-dri-gallium`/`mesa-gl`/ `mesa-gles`/`mesa-egl`/`mesa-gbm` + `mesa-utils`/`mesa-demos`）与`virglrenderer`，镜像里有 `swrast`/`kms_swrast`/`virtio_gpu`/`zink` DRI 驱动和 `libGL/libEGL/libgbm`。**GL 客户端目前出不了图**：内核的 DRM 是 dumb-buffer KMS，缺 GEM 对象分配与 render node，PRIME 也只是 memfd 拷贝。细节与 Minecraft 的前置条件见[../graphics/3d-graphics.md](../graphics/3d-graphics.md) 第 8 节。
 
-## 阅读顺序
+## 文档索引与阅读指引
 
-- [`build.md`](build.md)：rootfs 是怎么构建出来的，以及构建环境里踩过的坑。
-- [`boot.md`](boot.md)：从 A20OS init 到 XFCE 桌面的一整条启动链路。
-- [`kernel-requirements.md`](kernel-requirements.md)：发行版对内核提出了哪些要求、内核分别在哪里满足。
-- [`../graphics/3d-graphics.md`](../graphics/3d-graphics.md)：桌面与 3D 图形呈现、Mesa 集成与排查进展。
+| 文档 | 说明 |
+|---|---|
+| [build.md](build.md) | 发行版 rootfs 构建指南（Alpine apk world 装配、依赖安装与已知坑点） |
+| [boot.md](boot.md) | 完整启动链路解析（从 A20OS 内核/init 到 labwc/XFCE 桌面就绪） |
+| [kernel-requirements.md](kernel-requirements.md) | 发行版对内核行为的要求台账（Netlink、KMS、PRCTL 与各子系统支撑点） |
+| [xfce-input.md](xfce-input.md) | XFCE 桌面环境下的键盘、鼠标输入映射与热键交互规范 |
+| [minecraft.md](minecraft.md) | Minecraft 运行环境搭建与 LWJGL/Wayland 启动验证 |
+| [minecraft-components.md](minecraft-components.md) | Minecraft 依赖组件状态矩阵（JVM、OpenAL、Mesa 渲染支持） |
+| [source-software-porting.md](source-software-porting.md) | 源码软件移植与第三方应用编译接入指南 |
+| [../graphics/3d-graphics.md](../graphics/3d-graphics.md) | 桌面与 3D 图形呈现、Mesa 集成与硬件加速排查进展 |

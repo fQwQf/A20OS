@@ -215,7 +215,7 @@ Sweeper 与正常操作的竞争通过同一把 `ht->lock` 串行化，保证过
 | 3 | `A20_HANDLE_CTRL_GET_TEMPORAL` | arg0 = `a20_handle_temporal_args_t*` | 查询当前时态参数 |
 | 4 | `A20_HANDLE_CTRL_SET_LABEL` | arg0 = 新标签（0/1/2） | 上调 handle 条目的 Bell-LaPadula 标签（仅可上调） |
 
-用户态 ABI 中 `expiry_ns` 以 `CLOCK_MONOTONIC` 纳秒表示（0 = 无过期）；内核条目内部以 tick 存储。`remaining_ops` 仅在 `A20_TEMPORAL_OP_COUNT` 置位时有意义，此时 **0 表示已耗尽**（$ho_{eff} = \emptyset$）；flag 未置位时该字段被忽略（即"无限"由 flag 缺省表达，而非特殊值 0）。
+用户态 ABI 中 `expiry_ns` 以 `CLOCK_MONOTONIC` 纳秒表示（0 = 无过期）；内核条目内部以 tick 存储。`remaining_ops` 仅在 `A20_TEMPORAL_OP_COUNT` 置位时有意义，此时 **0 表示已耗尽**（$ho_{eff} = \emptyset$）；flag 未置位时该字段被忽略（即"无限"由 flag 缺省表达，而非特殊值 0）。`SET_TEMPORAL`/`GET_TEMPORAL` 只要求 `A20_RIGHT_DUP` 而不是 `CONTROL`：约束只能收紧，持有可复制句柄的进程给自己的副本加预算不会扩大权限，而 channel endpoint 等对象刻意不暴露 `CONTROL`。svcmgr 的 capability minting 依赖这一点：复制完整服务端点、加 op/TTL 预算，再以显式 receiver-rights 掩码传给客户端/子进程。
 
 Channel 传递、dup、replace、spawn 转移、`vm_share` 都继承源 handle 的时态参数与安全标签，任何路径都不能刷新约束（§6.4 不可刷新性的完整实现）。
 
@@ -583,8 +583,8 @@ L0 (IRQ) < L1 (handle table) < L2 (内核对象) < L3 (调度器) < L4 (mm)
 
 | 编号 | 名称 | 签名 | 说明 |
 |------|------|------|------|
-| 0x0800 | `ns_create` | `int64_t ns_create(uint32_t ns_type, a20_flags_t flags)` | 创建 namespace；namespace handle 由返回值交付（无输出参数）。只有 filesystem 类型可被 `ns_apply` 应用 |
-| 0x0801 | `ns_apply` | `int64_t ns_apply(a20_handle_t ns, a20_handle_t target)` | 应用 namespace；network/PID/device 返回 `A20_ERR_NOT_SUPPORTED`（见 [06-security.md](06-security.md) §7） |
+| 0x0800 | `ns_create` | `int64_t ns_create(uint32_t ns_type, a20_flags_t flags)` | 创建 namespace；namespace handle 由返回值交付（无输出参数）。filesystem 与 proxy 类型可被 `ns_apply` 应用；proxy 支持 `A20_NS_PROXY_NEW_{MNT,PID,USER}` |
+| 0x0801 | `ns_apply` | `int64_t ns_apply(a20_handle_t ns, a20_handle_t target)` | 应用 namespace；proxy 一次原子切换 mnt/pid-for-children/user 并要求 `CAP_SYS_ADMIN`；network/独立 PID/device 返回 `A20_ERR_NOT_SUPPORTED`（见 [06-security.md](06-security.md) §7） |
 | 0x0802 | `security_get_context` | `int64_t security_get_context(a20_security_context_t *out)` | 查询安全上下文（身份/能力） |
 | 0x0803 | `security_set_context` | `int64_t security_set_context(const a20_security_context_t *in)` | 修改安全上下文 |
 

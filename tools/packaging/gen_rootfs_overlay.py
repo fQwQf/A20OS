@@ -54,6 +54,27 @@ void rootfs_driver_overlay_init(void);
     )
 
 
+# Configuration files whose mode is security-relevant must not inherit the
+# checkout's umask.  Everything else follows the git convention (0644, or 0755
+# when executable); /etc/shadow is never group- or world-readable.
+FORCED_MODES = {
+    "/etc/shadow": 0o600,
+    "/etc/passwd": 0o644,
+    "/etc/group": 0o644,
+    "/etc/login.defs": 0o644,
+    "/etc/securetty": 0o644,
+    "/etc/a20/auth.conf": 0o644,
+    "/etc/a20/firstboot": 0o644,
+}
+
+
+def entry_mode(path: str, item: pathlib.Path) -> int:
+    if path in FORCED_MODES:
+        return FORCED_MODES[path]
+    mode = item.stat().st_mode
+    return 0o755 if mode & 0o111 else 0o644
+
+
 def collect_entries(root: pathlib.Path) -> list[tuple[str, pathlib.Path, bytes]]:
     entries: list[tuple[str, pathlib.Path, bytes]] = []
     for item in sorted(root.rglob("*")):
@@ -90,7 +111,7 @@ def write_source(out_c: pathlib.Path, root: pathlib.Path) -> None:
 
     lines.append("const rootfs_overlay_entry_t g_rootfs_overlay[] = {")
     for path, item, data in entries:
-        mode = item.stat().st_mode & 0o777
+        mode = entry_mode(path, item)
         lines.append(f'    {{ "{path}", {c_ident(path)}, {len(data)}, 0{mode:o} }},')
     lines.append("};")
     lines.append("")

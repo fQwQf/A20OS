@@ -182,6 +182,45 @@ typedef struct a20_task_spawn_args {
 } a20_task_spawn_args_t;
 ```
 
+`version` 2 追加 `stdin_handle/stdout_handle/stderr_handle` 与 `reserved`；version 3 追加 `uid/gid/credential_flags`、`cap_effective/cap_permitted/cap_bounding`；version 4 追加：
+
+```c
+uint32_t rlimit_mask;        /* A20_SPAWN_RLIMIT_BIT() */
+uint32_t reserved3;
+uint64_t rlimit_soft[5];     /* NOFILE, NPROC, AS, CORE, STACK */
+uint64_t rlimit_hard[5];
+```
+
+v4 的 rlimit 在子进程 runnable 前由内核应用；`A20_SPAWN_SET_CREDENTIALS` 会同时清空 supplementary groups。`A20_TASK_SPAWN_ARGS_V4_SIZE` 为 216 字节。
+
+version 5 追加固定 MLS clearance ceiling：
+
+```c
+uint32_t clearance_ceiling;  /* packed level | (categories << 8) */
+uint32_t clearance_flags;    /* A20_SPAWN_SET_CLEARANCE_CEILING */
+```
+
+`A20_TASK_SPAWN_ARGS_V5_SIZE` 为 224 字节。ceiling 必须被父进程当前 ceiling 支配（只能收窄），且必须支配子进程继承的父 clearance；否则 `task_spawn` 分别返回 `A20_ERR_ACCESS`/`A20_ERR_INVALID_ARGUMENT`。未设置 flag 时子进程继承父 ceiling；v1-v4 任务默认 ceiling 为格顶 `(7, 0xFFFF)`。ceil 没有运行期修改入口。
+
+version 6 追加 Landlock 目录基线：
+
+```c
+uint64_t landlock_rules;         /* a20_spawn_landlock_rule_t[] */
+uint32_t landlock_rule_count;    /* <= A20_SPAWN_LANDLOCK_MAX_RULES */
+uint32_t landlock_handled_access;
+```
+
+`A20_TASK_SPAWN_ARGS_V6_SIZE` 为 240 字节。每条 `a20_spawn_landlock_rule_t` 是 `{path, path_len, reserved, allowed_access}`；`allowed_access` 必须是 `handled_access` 子集，路径必须是绝对目录。内核在子进程 runnable 前按**子进程 root** 解析路径，把目录 vnode 的 `(generation, mnt_id, ino)` 安装为一层 Landlock 锚点规则；不存在的目录跳过，全部不可用时 spawn 失败。`handled_access=0` 表示禁用。
+
+version 7 追加 Biba 完整性标签：
+
+```c
+uint32_t integrity;         /* 0..3 */
+uint32_t integrity_flags;   /* A20_SPAWN_SET_INTEGRITY */
+```
+
+`A20_TASK_SPAWN_ARGS_V7_SIZE` 为 248 字节。显式设置需要 `CAP_SYS_ADMIN`；未设置时子进程继承父任务 integrity。通道发送执行 Biba no-write-up：发送者 integrity 必须不低于 peer endpoint 的 integrity，否则返回 `A20_ERR_ACCESS`。
+
 ### a20_thread_create_args_t — 线程创建
 
 ```c

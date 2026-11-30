@@ -73,7 +73,7 @@
 
 进展（2026-08）：状态机核心已建模并全绿
 
-模型：`docs/zh/research/verification/Envelope.tla`（+ `Envelope.cfg`），抽象自 `kernel/ipc/envelope.c`。
+模型：`docs/zh/research/verification/Envelope.tla`（+ `Envelope.cfg`），抽象自 `kernel/security/envelope.c`。
 
 动作全集对应实现语义：Enter（单调进入，无 Leave，execve 不可摆脱）/ Acquire（A1-A3 创建获取，权利 ⊆ 类上限且逐次计费）/ TransferIn（A6 接收 + A7 pidfd_getfd：授权 clamp 到类上限，空授权即拒绝）/ Reopen（A8 重开权利 = 请求 ∩ 源影子，不可提权）/ SendOut（A6 发送侧 propagation_types 门控）/ Use · UseX（已跟踪影子强制方向位；祖父级豁免方向检查但照常计费）/ LazyExpire · Revoke（惰性过期与主动撤销）/ Kill（KILL_ON_EXPIRE 一次性标志）。
 

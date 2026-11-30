@@ -1,0 +1,13 @@
+# A20OS account defaults.  a20_auth_policy_load() reads these keys; values not
+# listed here fall back to the compiled defaults in auth.c.
+UMASK           022
+HOME_MODE       0755
+UID_MIN         1000
+UID_MAX         60000
+GID_MIN         1000
+GID_MAX         60000
+PASS_MAX_DAYS   99999
+PASS_MIN_DAYS   0
+PASS_WARN_AGE   7
+ENCRYPT_METHOD  SHA512
+SHA_CRYPT_MIN_ROUNDS 10000

@@ -1,0 +1,14 @@
+# Terminals on which root may log in.  Keep console/ttyS0 for the serial
+# images and tty1 for a local virtual console.  Remove this file to allow
+# root on every terminal (not recommended).
+console
+ttyS0
+ttyS1
+ttyAMA0
+hvc0
+tty1
+tty2
+tty3
+tty4
+tty5
+tty6

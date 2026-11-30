@@ -1,3 +1,6 @@
 root:x:0:
 daemon:x:1:
+a20-rawio:x:2:
+a20-fs:x:3:
+a20-admin:x:4:
 nobody:x:65534:

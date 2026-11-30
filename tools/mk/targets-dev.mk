@@ -40,7 +40,6 @@ $(NATIVE_BUILD_STAMP): $(USER_BUILD_STAMP) force_native_build
 		--native-rust-peer "$(NATIVE_RUST_PEER)" \
 		--native-rust-idl-service "$(NATIVE_RUST_IDL_SERVICE)" \
 		--native-rust-echod "$(NATIVE_RUST_ECHOD)" \
-		--native-rust-svcmgr "$(NATIVE_RUST_SVCMGR)" \
 		--native-rust-rtcd "$(NATIVE_RUST_RTCD)" \
 		--native-rust-ufsd "$(NATIVE_RUST_UFSD)" \
 		--native-rust-ufsd-ext4-orphan "$(NATIVE_RUST_UFSD_EXT4_ORPHAN)" \
@@ -55,7 +54,6 @@ $(NATIVE_BUILD_STAMP): $(USER_BUILD_STAMP) force_native_build
 		--rust-service-binary "$(RUST_USER_SERVICE_BIN)" \
 		--rust-service-test-binary "$(RUST_USER_SERVICE_TEST_BIN)" \
 		--rust-echod-binary "$(RUST_USER_SERVICE_BIN)" \
-		--rust-svcmgr-binary "$(RUST_USER_SVCMGR_BIN)" \
 		--rust-rtcd-binary "$(RUST_USER_RTCD_BIN)" \
 		--rust-ufsd-binary "$(RUST_USER_UFSD_BIN)" \
 		--rust-ufsd-test-close-token-binary "$(RUST_USER_UFSD_TEST_CLOSE_TOKEN_BIN)" \

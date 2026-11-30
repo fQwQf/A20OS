@@ -148,12 +148,12 @@ def install_ssh_pubkeys(staging: Path, pubkeys: list[Path],
 
 def normalize_overlay_modes(overlay: Path, staging: Path,
                             sudo: list[str]) -> None:
-    """Force overlay entries to 0644/0755.
+    """Force overlay entries to safe modes.
 
     `cp -a` and `tar -x` preserve the source mode, so a developer umask of 002
     leaks group-writable configuration files (and 0775 scripts) into the
-    image.  Normalise to what git would check out: 0755 for directories and
-    executables, 0644 otherwise.
+    image.  Normalise to 0755 for directories and executables, 0644 otherwise,
+    except for account secrets (0600) and the root home directory (0700).
     """
     for src in sorted(overlay.rglob("*")):
         if src.is_symlink():
@@ -162,7 +162,10 @@ def normalize_overlay_modes(overlay: Path, staging: Path,
         if not dst.exists():
             continue
         if src.is_dir():
-            mode = 0o755
+            mode = 0o700 if src.relative_to(overlay).as_posix() == "root" else 0o755
+        elif src.relative_to(overlay).as_posix() in ("etc/shadow", "etc/gshadow"):
+            # Account secrets must never inherit a checkout umask.
+            mode = 0o600
         elif src.lstat().st_mode & 0o111:
             mode = 0o755
         else:

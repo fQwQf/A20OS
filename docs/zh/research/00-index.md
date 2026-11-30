@@ -161,7 +161,7 @@
 
 - 设计规格：`docs/zh/native-abi/`（00-09），当前接口契约以源码为准。
 - 架构与混合内核：`docs/zh/architecture.md`、`docs/zh/hybrid-kernel/`。
-- 实现：`kernel/abi/native/`、`kernel/ipc/`、`kernel/mm/`；信封调解器核心位于 `kernel/ipc/envelope.c`，钩子分布于 `kernel/abi/linux/` 各 syscall 文件与 `kernel/fs/io_uring.c`。
+- 实现：`kernel/abi/native/`、`kernel/ipc/`、`kernel/mm/`；信封调解器核心位于 `kernel/security/envelope.c`，钩子分布于 `kernel/abi/linux/` 各 syscall 文件与 `kernel/fs/io_uring.c`。
 - **"设计已证明"与"126 个入口全部被证明"必须明确区分**（06 §11）。
 
 ---

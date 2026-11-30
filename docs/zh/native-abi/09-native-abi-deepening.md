@@ -17,7 +17,7 @@
 | process_vm_readv/writev | `mm/process_vm.c` | task_mem_read / task_mem_write（TASK handle + rights） | P5.1 最小权限；debug 接口只覆盖已停止目标，新增运行时权限化访问 |
 | pidfd | `abi/linux/sys_pidfd.c` | 已有 TASK handle 等价物（`task_wait/kill/info` + `event_watch(EXITED)`） | — |
 | memfd / memfd_secret | `fs/memfd.c` | 已有 MEMORY handle 等价物（`vm_create_object` + `vm_map`） | — |
-| namespace（mount/pid/user） | `kernel/fs/vfs/mntns.c`、`kernel/proc/pidns.c`、`kernel/proc/userns.c` | 扩 `ns_create`/`ns_apply`（0x0800-0x0801）到 pid/user，发布可降级的 namespace handle（network 无核心 namespace 对象，不在扩展之列） | P1.1 + P2.3：三者在核心已是引用计数对象（`mnt_namespace_t`/`pid_namespace_t`/`user_namespace_t`，fork 时继承并 unshare）。当前 `ns_apply` 走的却是往 target 写 `fs.root_path` 字符串（`ns_ctx.pid_offset` 之类字段全仓无消费者），那正是 P2.3 要拒绝的全局状态投影；对象已经存在，没有理由再以字符串模拟 |
+| namespace（mount/pid/user） | `kernel/proc/nsproxy.c`、`kernel/fs/vfs/mntns.c`、`kernel/proc/pidns.c`、`kernel/security/userns.c` | ~~扩 `ns_create`/`ns_apply` 到 pid/user~~ **已落地**：`A20_NS_PROXY`（类型 4）把 mnt/pid-for-children/user 聚合成任务私有引用计数 bundle，`ns_create` 按 `A20_NS_PROXY_NEW_*` 创建新成员，`ns_apply` 一次原子安装三元组；单类型 filesystem 仍保留并同步 `(mount,vnode)` root | P1.1 + P2.3：三者在核心已是引用计数对象（`mnt_namespace_t`/`pid_namespace_t`/`user_namespace_t`，fork 时继承并 unshare），代理把“往 target 写散字段”的全局状态投影换成了完整的对象引用交换；network 无核心 namespace 对象，不在扩展之列 |
 | mseal | `kernel/mm/mseal.c`（`VM_SEALED`） | 新增区间封存。注意核心 `mm_mseal` 目前拒绝 `VM_VMO` 区间（与 `VM_SYSV_SHM`/`VM_PFNMAP` 一并），而 Native MEMORY 映射正是 `VM_VMO`——包装前要先给 VMO 侧封存语义或放宽该拒绝 | P5.3 sandbox 是原生能力：封存是 VMA 上一次性、单调的属性，不引入全局 ID 也不需要叠加层。拒绝点分层：`mm_munmap`/`mm_mprotect`/`mm_mremap` 在核心检查 `VM_SEALED`，页释放类 advice（DONTNEED/FREE/REMOVE）由 Linux ABI 层拒绝（`kernel/abi/linux/sys_mm.c` 的 `sys_madvise`），核心 madvise 不查；核心另与 `MM_SAFE_NO_FA` 交叉核对，`kernel/mm/mseal.c` 头部自己写明 "future Native ABI paths" |
 | setsockopt / getsockopt | `kernel/net/socket/socket_control.c` | `handle_control` 的版本化 op，按类型发散 | P6：`level`/`optname`/`optval` 三元组是 ioctl 式的大杂烩，数值空间随 Linux 单调增长。03-handle §2.7 已有的类型化控制面（WINSIZE/TCFLUSH/SET_FLAGS）是同一件事的干净形式 |
 
@@ -38,7 +38,7 @@
 | rseq | A20 无任意迁移中断保证需求 | thread_get_cpu |
 | drvmod / init_module | 特权加载面 | ext_prog (KEP) + device syscalls |
 | PSI | 全局压力统计 | monitor 的全局计数模式 |
-| pkeys（pkey_alloc/free/mprotect） | P5.1 最小权限。内核侧只剩每 task 16 个 key 的位图（`pkey_bitset`，`kernel/proc/sched_compat.c`）；`sys_pkey_mprotect` 校验 key 合法后直接转 `sys_mprotect`，key 不写入 PTE，CR4.PKE 也从未置位——即便补全硬件面，protection key 也是一条不经过 handle rights 代数的旁路授权 | handle rights（14 位）+ `vmar_cap` 收紧 |
+| pkeys（pkey_alloc/free/mprotect） | P5.1 最小权限。内核侧只剩每 task 16 个 key 的位图（`pkey_bitset`，`kernel/proc/sched_compat.c`）；`sys_pkey_mprotect` 校验 key 合法后直接转 `sys_mprotect`，key 不写入 PTE，CR4.PKE 也从未置位——即便补全硬件面，protection key 也是一条不经过 handle rights 代数的旁路授权 | handle rights（14 位）+ `max_prot` 收紧 |
 | capabilities（capget/capset） | P5.1 最小权限 + P5.3。capability 挂在进程身份上，不随 handle 降级、过期或关闭而失效，与 rights 代数的单调递减冲突；Native 侧也尚无此面：`a20_security_context_t.cap_effective` 字段存在但 `security_get_context` 从不填（结构体清零后只写 uid/gid/euid/egid/label），`kernel/abi/native/` 下无一处调用 `proc_has_cap` | handle rights + 时态权限（expiry_tick / remaining_ops）+ BLP 标签 |
 
 ### 1.3 已有等价物（不新增）
@@ -217,9 +217,9 @@ typedef struct a20_task_mem_args {
    - `addr/length` 必须页对齐，且区间完整落在单个 VM_VMO VMA 内；
    - `out_handle` 为新 MEMORY handle，rights = VMA prot ∩ 请求 rights，恒含 MAP/STAT/DUP/TRANSFER/CONTROL；
    - 非 VM_VMO 区间返回 `NOT_SUPPORTED`。
-2. vm_protect capability：VMA 记录创建时 prot（`vmar_cap`，mmap 与 vm_map 均记录），`vm_protect` 只允许请求 ≤ 已存 cap；`vm_map` 的 EXEC 按 source handle 的 EXEC right 收紧（MEMORY 类型新增 EXEC right）。
+2. vm_protect capability：VMA 记录创建时 prot（`max_prot`，mmap 与 vm_map 均记录），`vm_protect` 只允许请求 ≤ 已存 cap；`vm_map` 的 EXEC 按 source handle 的 EXEC right 收紧（MEMORY 类型新增 EXEC right）。
 3. vm_flush(CLEAN)：文件映射区间走缓存写回（全量 sync 覆盖文件范围）；VM_VMO 区间由 VMO 自持帧、无范围写回。
-4. VMAR 层级（部分）：`vmar_cap` 落地为可查询能力位，完整 VMAR 树在 `vm_create_vmar` 单独演进。
+4. VMAR 层级（部分）：`max_prot` 落地为每条 VMA 的通用保护上限，完整 VMAR 树在 `vm_create_vmar` 单独演进。
 
 理由：收口 08-runtime-status §7 列出的内存壳接口；prot_eff 契约（04-memory §4.2）真正生效。
 
@@ -230,7 +230,7 @@ typedef struct a20_task_mem_args {
 | `thread_create` 返回类型 | ~~返回 TASK handle~~ **已落地**：proc_create_thread 发布专用 `A20_OBJ_THREAD`（02 §4.2 编号）；全部 task 类查找点经 `a20_handle_lookup_*_task_like` 接受 THREAD∪TASK（task_wait/kill/info/sched/limits、debug 目标、vm/pager/security 目标；handle_poll 原生双类型）；THREAD 权限天花板与 TASK 对齐（WAIT/SIGNAL/ADMIN 等，join 与 debug_attach 可用）。fork/exec 主任务句柄保持 TASK。回归：smoke-native-handle/contract/ipc + smoke-mlibc-fork 全 PASS |
 | `task_wait` flags | ~~忽略 flags~~ **已落地（05854979a）**：A20_TASK_WAIT_NONBLOCK 映射 WNOHANG，未知位拒绝；按 task 集合等待待需求明确后设计 |
 | `handle_stat` 非文件类型 | ~~全零结构~~ **已落地**：MEMORY→total_blocks=size/4096、CHANNEL_ENDPOINT→total_files=msg_count，FILE/DIR 维持 block_size |
-| `namespace` 强制 | `ns_apply` 只对 filesystem 写 `fs.root_path` 字符串（不更新 `root_vn`/`root_mnt`）；network/pid/device 返回 `A20_ERR_NOT_SUPPORTED`，尽管 `mntns`/`pidns`/`userns` 三个对象已在核心就位（判定见 §1.4） | pid/fs namespace 的路径解析与进程树可见性强制（逐步） |
+| `namespace` 强制 | ~~`ns_apply` 只对 filesystem 写字符串~~ **已落地**：filesystem 经 `vfs_task_root_set()` 同步 `(mount,vnode)`、root_path 与 cwd；`A20_NS_PROXY` 原子切换 mnt/pid-for-children/user。network/独立 pid/device 仍返回 `A20_ERR_NOT_SUPPORTED`（判定见 §1.4） | cgroup/uts/ipc/net/time 的 namespace 对象化（后续） |
 | `event_watch_fs` 路径过滤 | 无 | 前缀匹配（本期后） |
 | `clock_set` | ~~恒 PERM~~ **已落地**：安全标签 0（system）可设 CLOCK_REALTIME；monotonic 拒绝 INVALID_ARGUMENT |
 | EventQ 电平模式 | ~~事件为边沿触发~~ **已落地**：`event_watch` args 按 E-APPEND 追加 `flags`，bit0=`A20_WATCH_LEVEL`（未知位拒绝）；等待侧 park 前（且不进入 readiness 子系统）对非 vfile 类型的 level watch 直接查询对象就绪位（通道端点：msg_count/peer_closed，与 handle_poll 分派一致），就绪即返回、不要求注册后发生状态迁移。回归：test_native_ipc 新增 level/edge 对照分区，同一已就绪端点上 edge watch 零超时返回 WOULDBLOCK、level watch 立即返回 READABLE+user_data。 |

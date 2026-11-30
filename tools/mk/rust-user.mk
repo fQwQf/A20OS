@@ -28,7 +28,6 @@ RUSTC ?= rustc
 NATIVE_RUST_PEER ?= 0
 NATIVE_RUST_IDL_SERVICE ?= 0
 NATIVE_RUST_ECHOD ?= 0
-NATIVE_RUST_SVCMGR ?= 0
 NATIVE_RUST_RTCD ?= 0
 NATIVE_RUST_UFSD ?= 0
 # Keep the recovery record parser independently switchable for paired C/Rust
@@ -81,12 +80,12 @@ RUST_USER_SERVICE_TEST_BIN := $(USER_BUILD_DIR)/native-rust-idl-service-$(NATIVE
 RUST_USER_SVCMGR_SRC := user/svc/svcmgr.rs
 RUST_USER_SVCMGR_LIFECYCLE_SRC := user/svc/svcmgr_lifecycle.rs
 RUST_USER_SVCMGR_ABI_SRC := user/svc/svcmgr_rust_abi.c
-RUST_USER_SVCMGR_ABI_HDR := user/svc/svcmgr_rust_abi.h
+RUST_USER_SVCMGR_MANIFEST_SRC := user/svc/svcmgr_manifest.c user/svc/svcmgr_manifest_parse.c user/svc/svcmgr_mint.c
+RUST_USER_SVCMGR_ABI_HDR := user/svc/svcmgr_rust_abi.h user/svc/svcmgr_manifest.h user/svc/svcmgr_mint.h
 RUST_USER_SVCMGR_OBJ := $(RUST_USER_OBJ_DIR)/svcmgr.o
-# Keep the Rust build as a separately inspectable artifact.  The dev-image
-# selector in stamps.py installs this ELF at the established svcmgr-rv name
-# only after C and Rust native-programs have both linked successfully.
-RUST_USER_SVCMGR_BIN := $(USER_BUILD_DIR)/svcmgr-rust-$(NATIVE_TAG)
+# Single primary implementation: svcmgr is built directly at the established
+# svcmgr-<tag> path consumed by packaging and probes.  There is no C twin.
+RUST_USER_SVCMGR_BIN := $(NATIVE_SVCMGR_BIN)
 RUST_USER_RTCD_SRC := user/svc/rtcd.rs
 RUST_USER_RTCD_ABI_SRC := user/svc/rtcd_rust_abi.c
 RUST_USER_RTCD_ABI_HDR := user/svc/rtcd_rust_abi.h
@@ -364,19 +363,18 @@ $(RUST_USER_SVCMGR_OBJ): $(RUST_USER_SVCMGR_SRC) $(RUST_USER_SVCMGR_LIFECYCLE_SR
 		-C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_USER_CODE_MODEL) \
 		$< -o $@
 
-$(RUST_USER_SVCMGR_BIN): $(RUST_USER_SVCMGR_OBJ) $(RUST_USER_CRT0_SRC) $(RUST_USER_SVCMGR_ABI_SRC) $(RUST_USER_SVCMGR_ABI_HDR) \
+$(RUST_USER_SVCMGR_BIN): $(RUST_USER_SVCMGR_OBJ) $(RUST_USER_CRT0_SRC) $(RUST_USER_SVCMGR_ABI_SRC) $(RUST_USER_SVCMGR_MANIFEST_SRC) $(RUST_USER_SVCMGR_ABI_HDR) \
 		$(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) \
 		$(NATIVE_LD) $(A20_SERVICES_IDL_HDR) $(NATIVE_SDK_HDRS) tools/mk/rust-user.mk
-	$(call RUST_USER_PEER_RECIPE,$@,$(RUST_USER_SVCMGR_OBJ),$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),$(RUST_USER_CRT0_SRC) $(RUST_USER_SVCMGR_ABI_SRC))
+	$(call RUST_USER_PEER_RECIPE,$@,$(RUST_USER_SVCMGR_OBJ),$(NATIVE_CC),$(NATIVE_CFLAGS),$(NATIVE_CRT0),$(RUST_USER_CRT0_SRC) $(RUST_USER_SVCMGR_ABI_SRC) $(RUST_USER_SVCMGR_MANIFEST_SRC))
 
-NATIVE_OUTPUTS += $(RUST_USER_SVCMGR_BIN)
 native-programs: $(RUST_USER_SVCMGR_BIN)
 .PHONY: native-rust-svcmgr
 native-rust-svcmgr: $(RUST_USER_SVCMGR_BIN)
 else
 .PHONY: native-rust-svcmgr
 native-rust-svcmgr:
-	@echo "native-rust-svcmgr requires NATIVE_RUST_SVCMGR=1 and a supported Native architecture" >&2
+	@echo "svcmgr requires a supported Native Rust target (riscv64/riscv32/aarch64/x86_64)" >&2
 	@exit 2
 endif
 .PHONY: native-rust-svcmgr-rv32 native-rust-svcmgr-aarch64 native-rust-svcmgr-x86_64

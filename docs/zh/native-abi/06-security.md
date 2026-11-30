@@ -157,33 +157,49 @@ typedef struct a20_spawn_handle {
 
 这是实现 sandbox 的核心机制：父进程只传递子进程需要的最小资源集合。
 
+`task_spawn` v3 的 `A20_SPAWN_SET_CREDENTIALS` 同时把子任务的 uid/gid（real/effective/saved/fs）设为目标值、把 capability 集设为请求值，并**清空 supplementary groups**。v3 结构没有 groups 字段；继承 supervisor 的组会把 root/broker 的附加组泄漏给刚降权的服务或会话。需要附加组的调用方必须使用后续 ABI 或由会话启动器在 exec 前调用 `setgroups`。
+
+v4 在凭证字段之后追加 `rlimit_mask` 与 NOFILE/NPROC/AS/CORE/STACK 的 soft/hard 数组。内核在 `proc_make_ready()` 前调用 `spawn_apply_limits()`：无 `CAP_SYS_RESOURCE` 的调用方只能降低自己的硬限制；NOFILE 受 `A20_LIMIT_HANDLES_ABSOLUTE` 约束，STACK 受 `USER_STACK_MAX_SIZE` 约束。这样 cap_bounding、uid/gid、rlimits 在同一个创建边界装配，exec 不会看到半配置状态。
+
+Linux `execve` 额外支持一个最小的 `security.capability` 只读子集：`kernel/security/file_caps.c` 在已打开的 inode 上调用 `xattr_get_vnode()`，`file_caps_parse.c` 只接受 revision 2 的 64 位 `permitted`/`inheritable` 与 effective flag，拒绝 revision 1/3、未知 flag、错误长度和 0..40 之外的位。`proc_plan_exec_creds()` 把解码结果填入 `a20_elf_cred_input_t`，Rust `plan_exec_creds()` 统一计算 `pP'=(pI&fI)|(fP&bounding)`、`pE'=effective?pP':0`、`pA'=0`，并保留 `cap_inheritable`；`proc_apply_exec_creds()` 在 Creds 阶段发布。`nosuid`、被 trace、owner 不在 user namespace、`no_new_privs` 和 honoured set-id 都抑制文件能力；root 的有效 exec 仍按 bounding 处理。内核没有 setcap/写入 API，缺失或畸形 xattr 只会得到 `valid=0`，不会授予能力。
+
 ---
 
 ## 5. 安全标签格（信息流控制）
 
 ### 5.1 标签定义
 
-A20OS 定义三值安全格：
+A20OS 定义 8 级分类与 16 位类别集组成的 MLS 格：
 
-$$\mathcal{L} = \{L, M, H\}, \quad L \sqsubseteq M \sqsubseteq H$$
+$$\mathcal{L} = \{(l, C) \mid l \in \{0,\dots,7\},\ C \subseteq \{0,\dots,15\}\}$$
 
-- $L$ (Low)：公开数据
-- $M$ (Medium)：内部数据
-- $H$ (High)：机密数据
+$(l_1,C_1) \sqsubseteq (l_2,C_2)$ 当且仅当 $l_1 \le l_2$ 且 $C_1 \subseteq C_2$。传统三值 L/M/H 对应 $l=0/1/2$ 且 $C=\varnothing$，保持兼容。打包形式为 `label = level | (categories << 8)`，由 `security_get/set_context` 的 `label` 字段承载。
+
+- $0$：公开数据
+- $1$：内部数据
+- $2$：机密数据
+- $3..7$：更细的敏感级
+- category 位用于同一级内的 compartment（如部门、项目）。
 
 ### 5.2 标签传播规则
 
-每个对象携带安全标签 $\ell \in \mathcal{L}$。Handle 操作遵循 Bell-LaPadula 规则，三条规则及其内核检查点如下。
+每个对象携带分类 $(l_o,C_o)$，主体携带 clearance $(l_p,C_p)$。Handle 查找统一在 `a20_handle_lookup_internal()` 中按请求的 rights 执行 Bell-LaPadula 检查：
 
-简单安全性（No Read Up）：$$read(p, o) \implies \ell(p) \geq \ell(o)$$
+简单安全性（No Read Up）：$$read(p, o) \implies (l_p,C_p) \sqsupseteq (l_o,C_o)$$
 
-> `handle_read`、`channel_recv` 在 `a20_handle_lookup_internal` 之后检查 `ht->security_label >= entry.security_label`。违反时返回 `A20_ERR_ACCESS`。
+星属性（No Write Down）：$$write(p, o) \implies (l_o,C_o) \sqsupseteq (l_p,C_p)$$
 
-星属性（No Write Down）：$$write(p, o) \implies \ell(p) \leq \ell(o)$$
+同时请求读写（如 `channel_call`）在两种支配关系同时成立时只可能是分类相等，因此等价于等式检查。
 
-> `handle_write`、`channel_send`、`handle_transfer` 检查 `ht->security_label <= entry.security_label`。违反时返回 `A20_ERR_ACCESS`。`vm_share` 在共享 VMO 给目标 task 时检查目标标签不低于 VMO 标签。
+> `handle_read`、`handle_write`、`channel_send/recv/call`、`vm_share` 等路径均先经过同一 lookup 检查；各子系统原有的方向性检查保留为第二道防线。`handle_transfer` 仍要求接收方 clearance 支配源 handle 分类，且目标 handle 分类支配发送方 clearance。
 
-Transfer 规则：$$transfer(p_1 \to p_2, o) \implies \ell(p_1) \leq \ell(p_2) \text{ 或 } \ell(o) = L$$
+分类变更只允许提升：`handle_control(SET_LABEL)` 与 `security_set_context` 要求新标签在 dominance 序上不低于旧标签，且 handle 的 category 只能增加。spawn、clone、channel handle 传递与 `vm_share` 保留源分类（包括 categories），不能静默降级。
+
+**固定 ceiling**：每个任务在 handle table 中除 clearance 外还有一个创建时固定的 `clearance_ceiling`（同一 packed 布局）。默认值为格顶 `(7, 0xFFFF)`，因此 v1-v4 的旧任务保持原有自升能力。`task_spawn` v5 追加 `clearance_ceiling`/`clearance_flags`：`A20_SPAWN_SET_CLEARANCE_CEILING` 生效时，子进程 ceiling 必须同时满足两点——被父进程 ceiling 支配（只能收窄、不能放宽），且支配子进程将要继承的父 clearance（不能创建一开始就低于继承分类的 ceiling）。`task_clone` 继承父 ceiling。`a20_ht_set_clearance()` 是 raise-only 且 ceiling-bounded；`security_set_context` 在超出 ceiling 时返回 `A20_ERR_ACCESS`，而不是静默忽略存储。ceiling 没有运行期修改入口：事后降低不能撤回已观察的高分类状态，事后提高则等于绕过监督者。task policy 另存一份 session ceiling，使 Linux-ABI login 可以在 drop 前用 `A20_PR_MLS_CEILING` 单向收窄，并在之后 Native exec 创建 handle table 时继承。
+
+**Landlock 基线**：`task_spawn` v6 追加 `landlock_rules`/`landlock_rule_count`/`landlock_handled_access`。内核在子进程 runnable 前按子进程 root 解析绝对目录规则，并安装为新的 Landlock 层（规则锚定目录 vnode 身份）；规则 access 必须是 handled 子集，缺失目录跳过，全不可用时 spawn 失败。会话策略编译器把 `/etc/a20/auth.conf` 的 `session_landlock_handled`/`session_landlock_rule` 与 `session_mls_ceiling` 一起发给 login 与 broker；login 用 Linux Landlock syscalls 在 drop 前安装，broker 通过 v6 在 spawn 边界安装。规则在安装时解析为目录 vnode 的 `(generation, mnt_id, ino)` 锚点，执行时沿目标 vnode 的祖先链逐级匹配（跨 mount 经 mountpoint vnode）；rename 锚点后规则随 vnode 生效，旧路径上的新 inode 不会继承规则。当前内核只强制 `READ_FILE`/`WRITE_FILE`/`MAKE_FIFO` 子集，示例基线使用 `WRITE_FILE`。
+
+**Biba 完整性**：`kernel/include/security/biba.h` 定义 4 级完整性（0 untrusted .. 3 critical）。handle table 有 task integrity，channel endpoint 记录自身 integrity；endpoint 安装进更高完整性任务时只升不降。`channel_send`/`channel_call` 在 BLP 检查之后执行 no-write-up：发送任务的 integrity 必须 ≥ peer endpoint 的 integrity，否则返回 `A20_ERR_ACCESS`。`task_spawn` v7 的 `A20_SPAWN_SET_INTEGRITY` 允许持有 `CAP_SYS_ADMIN` 的监督者为子任务固定 integrity；未设置时继承父任务。该模型与 BLP clearance 正交：完整性防止低可信数据污染高可信服务，机密性仍由 clearance/categories 控制。
 
 ### 5.3 $\mathcal{L}$-Noninterference
 
@@ -268,10 +284,11 @@ Handle 过期后有两种行为：
 
 | 类型 | 说明 | 隔离内容 | 当前状态 |
 |------|------|---------|---------|
-| filesystem | 文件系统命名空间 | 路径解析根 | 部分接入：`ns_apply` 只把 `root_path` 字符串写入 target 的 `fs.root_path`，路径解析逐次读取；不更新 `root_vn`/`root_mnt`，不重置 cwd（见 7.2） |
-| network | 网络命名空间 | socket 地址空间 | 未接入：`ns_apply` 返回 `A20_ERR_NOT_SUPPORTED` |
-| pid | PID 命名空间 | task 编号空间 | 未接入：`ns_apply` 返回 `A20_ERR_NOT_SUPPORTED` |
-| device | 设备命名空间 | 设备可见性 | 未接入：`ns_apply` 返回 `A20_ERR_NOT_SUPPORTED` |
+| filesystem (0) | 文件系统命名空间 | 路径解析根 | 已接入：`ns_apply` 把 `root_path` 解析为 `(mount, vnode)`，经 `vfs_task_root_set()` 同步 `root_vn`/`root_mnt`/`root_path` 并把 cwd 重置到新 root；解析失败或目标非目录时拒绝 |
+| network (1) | 网络命名空间 | socket 地址空间 | 未接入：`ns_apply` 返回 `A20_ERR_NOT_SUPPORTED` |
+| pid (2) | PID 编号对象 | task 编号空间 | 未接入：单类型对象仍返回 `A20_ERR_NOT_SUPPORTED`；pid-for-children 通过 proxy 类型切换 |
+| device (3) | 设备命名空间 | 设备可见性 | 未接入：`ns_apply` 返回 `A20_ERR_NOT_SUPPORTED` |
+| proxy (4) | 原子命名空间三元组 | mnt + pid-for-children + user | 已接入：`ns_create` 快照当前代理并按 `A20_NS_PROXY_NEW_*` 创建新成员；`ns_apply` 一次安装全部成员 |
 
 ### 7.2 Namespace 操作
 
@@ -283,17 +300,19 @@ int64_t ns_create(uint32_t ns_type, a20_flags_t flags);
 int64_t ns_apply(a20_handle_t ns, a20_handle_t target);
 ```
 
-`ns_create` 只读 arg0（`ns_type`，取值 0..3，越界返回 `A20_ERR_INVALID_ARGUMENT`）和 arg1（`flags`，内核取其低 32 位，存进对象后当前无人读取），成功时返回 namespace handle，失败时返回负的错误码；它没有输出参数。
+`ns_create` 读 arg0（`ns_type`，取值 0..4，越界返回 `A20_ERR_INVALID_ARGUMENT`）和 arg1（低 32 位 flags）。普通类型把 flags 原样存进对象；`A20_NS_PROXY` 只接受 `A20_NS_PROXY_NEW_MNT`、`A20_NS_PROXY_NEW_PID`、`A20_NS_PROXY_NEW_USER`，未知位返回 `A20_ERR_INVALID_ARGUMENT`。成功时返回 namespace handle，失败时返回负的错误码；没有输出参数。
 
 `ns_apply` 需要 namespace handle 的 `ADMIN` 和 target task handle 的 `CONTROL`。Namespace 是 handle，可以传递和降级。
 
-`ns_apply` 只对 `A20_NS_FILESYSTEM` 生效：`root_path` 写入 target 的 `fs.root_path` 与 `ns_ctx.fs_root`，路径解析由此获得隔离根。但它只写字符串，不走 `vfs_task_root_set()`（`kernel/fs/vfs.c`），因此 `root_vn`/`root_mnt` 仍描述旧 root，cwd 也不重置——同一 task 上 `fs.root_path` 与 `root_vn`/`root_mnt` 会指向不同的 root，直到下一次 chroot/pivot_root 覆盖二者。依赖对象的那两条语义因此不成立：`pivot_root` 用 `root_vn`/`root_mnt` 算 old_root，"已在该 root 内则拒绝"与"摘掉旧 root"会作用在旧 root 上。
+PROXY 是原子形式：`ns_create` 先 `nsproxy_capture_task()` 复制调用者的 mnt/pid-for-children/user 成员引用，再按 flag 分别用 `mntns_create_copy()`、`pidns_create_child()`、`userns_create_child()` 替换对应成员。`ns_apply` 对 PROXY 额外要求调用者持初始命名空间的 `CAP_SYS_ADMIN`（不是 euid 0），随后 `nsproxy_apply()` 先取得 source bundle 与全部成员的引用，再在 `task->nsproxy_lock` 下一次性替换三个字段并释放旧成员。任何分配失败都发生在修改任务字段之前，因此不存在只切换一部分成员的半隔离状态；成功后任务自己的 pid 编号不变，只有之后创建的子进程进入新的 pid namespace。
 
-network/PID/device 三个类型没有任何消费点——写入的 `ns_ctx.net_ifindex`、`ns_ctx.pid_offset`、`ns_ctx.dev_access_mask` 全仓无人读取，因此这三个类型返回 `A20_ERR_NOT_SUPPORTED`。Linux ABI 侧对未实现类型返回 `EINVAL`（`kernel/abi/linux/sys_proc.c` 的 `sys_unshare`），本 ABI 拒绝未实现类型的行为一致，但 errno 不同：本 ABI 的 `A20_ERR_NOT_SUPPORTED` 映射到 `ENOSYS`（[02-errors.md](02-errors.md)）。Linux 侧也没有与 `ns_apply` 对应的 syscall。`ns_create` 对这三种类型仍会返回 handle，但该 handle 无法被 `ns_apply` 使用。
+FILESYSTEM 仍是单 root 操作：`ns_apply` 把 `root_path` 解析为 `(mount, vnode)`，调用 `vfs_task_root_set()` 更新 `root_vn`/`root_mnt`/`root_path`，把 cwd 重置到新 root，并设置 `ns_ctx.fs_root` 与 active 位。解析失败或目标非目录时拒绝，而不是记录一个无法解析的路径。
+
+network/device 与独立 PID 类型没有可组合的消费点——`ns_ctx.net_ifindex`、`ns_ctx.pid_offset`、`ns_ctx.dev_access_mask` 全仓无人读取，因此返回 `A20_ERR_NOT_SUPPORTED`。Linux ABI 侧对未实现类型返回 `EINVAL`（`kernel/abi/linux/sys_proc.c` 的 `sys_unshare`），本 ABI 的 `A20_ERR_NOT_SUPPORTED` 映射到 `ENOSYS`（[02-errors.md](02-errors.md)）。Linux 侧没有与 `ns_apply` 对应的多成员原子 syscall；`setns()` 一次只接收一个 fd，但每个 join 都只改任务私有 nsproxy 的对应成员。
 
 ### 7.3 Spawn 中的 Namespace
 
-`task_spawn` 的 `flags` 支持 `A20_SPAWN_PARENT_BOUND`（bit0，父退出时 SIGKILL 子进程），`task_clone` 支持 `A20_CLONE_COW_VM` 与 `A20_CLONE_STACK`；都没有 namespace 选择位。子进程无条件从父进程复制 `fs.root_path`（`kernel/proc/task.c`），即继承父进程的 filesystem namespace；子进程自己的 namespace 需要在创建后用 `ns_apply` 设置。
+`task_spawn` 的 `flags` 支持 `A20_SPAWN_PARENT_BOUND`（bit0，父退出时 SIGKILL 子进程），`task_clone` 支持 `A20_CLONE_COW_VM` 与 `A20_CLONE_STACK`；都没有 namespace 选择位。子进程无条件继承父进程当前的 mnt/pid-for-children/user 成员（`mntns_fork()`/`pidns_fork()`/`userns_fork()` 经 nsproxy 复制引用），`fs.root_path` 也随任务复制；子进程自己的 namespace 需要在创建后用 `ns_apply` 设置，或由监督者把一个 PROXY handle 交给子进程自行安装。
 
 ---
 
@@ -324,6 +343,16 @@ int64_t debug_map_memory(a20_handle_t dbg, uint64_t addr, uint64_t len, uint32_t
 ### 8.2 Handle 查询审计
 
 `handle_query` 允许进程查询自己持有的 handle 的类型和权限，但不能查询其他进程的 handle。这是最小权限审计：每个进程只能看到自己的权限。
+
+### 8.3 通道发送者凭证与服务 ACL
+
+`a20_channel_peer_creds` 返回内核在 send 时捕获的发送者快照：pid、uid/euid、gid/egid、主/补充组列表，以及 `cap_effective`/`cap_permitted`/`cap_ambient`。快照随消息保存，recv 把它复制到端点，因此共享端点上的不同发送者不会互相覆盖身份。svcmgr 从受保护清单 `/etc/a20/services.conf` 读取三种路由：`allow_uid`、`allow_gid`（匹配主组或任一补充组；组名在加载期按 `/etc/group` 的 `name:password:gid:members` 解析）、`allow_caps`（要求 effective 集包含指定掩码），任一匹配即通过。请求方无法伪造这些字段，`SO_PEERCRED`/`channel_peer_creds` 的值都来自内核任务凭证。
+
+**Capability minting**：`A20_REG_OP_MINT_DIRECT` 在通过同样的服务准入后，由 svcmgr 复制服务端点、仅保留请求的 `A20_RIGHT_*` 交集，并附加 handle 级 temporal 预算（op 数 + TTL）。原句柄保留完整权利，只有接收方得到显式 transfer-rights 掩码；句柄的预算随 channel transfer 复制，不能刷新。客户端可用 `a20_registry_mint()` 预取后把 minted handle 放进 `task_spawn` 的 handle manifest 固定槽位，子进程无需运行期再查注册表。
+
+### 8.4 安全审计读取
+
+`kernel/security/audit.c` 提供有界只读 ring，记录 `set*id`、`capset`、`setgroups`、`exec`、Landlock 拒绝，以及 mount/umount、module load/unload、kexec、敏感 ptrace、userns map 与 netfilter 变更。Native ABI 用 `security_audit_read (0x0804)`，Linux ABI 用扩展号 `SYS_a20_audit_read (926)` 读取；两者要求初始命名空间的 `CAP_AUDIT_READ` 或 `CAP_SYS_ADMIN`，因此主动清空能力的 euid 0 任务不能继续读取，而通过 ambient capability 获得 `CAP_AUDIT_READ` 的非 root 进程可以读取。事件身份取自不可变凭证快照；返回 `seq/timestamp/type/result/pid/uid/euid/loginuid/cap_effective/arg0/arg1`，并在 `lost` 中报告 ring 覆盖数量。`user/svc/auditd` 仅持 `CAP_AUDIT_READ`，把事件追加到 0600 的 `/var/log/a20-audit.log`（打不开时回退继承的串口句柄）；authd/login 的 `a20_auth_audit()` 也追加到同一文件，认证与内核敏感动作共享一个受保护时间线；ring 本身仍不做磁盘持久化、远端汇聚、签名或轮转，定位是本机内核安全事件的低开销追溯。
 
 ---
 

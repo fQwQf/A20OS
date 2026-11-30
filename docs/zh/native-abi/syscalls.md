@@ -500,7 +500,7 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 编号 | 宏定义 | 签名 | 传参形式 | 说明 |
 |---|---|---|---|---|
 | 0x0200 | `A20_SYS_task_exit` | `void task_exit(int32_t code)` | 纯标量 | 退出当前 task |
-| 0x0201 | `A20_SYS_task_spawn` | `int64_t task_spawn(a20_task_spawn_args_t *args)` | 结构体/指针 | 创建新 task |
+| 0x0201 | `A20_SYS_task_spawn` | `int64_t task_spawn(a20_task_spawn_args_t *args)` | 结构体/指针 | 创建新 task。v2 传 stdio；v3 设置 uid/gid/capabilities；v4 追加 cap_bounding 与 rlimit 基线，内核在 runnable 前应用；v5 追加固定的 MLS clearance_ceiling（只能收窄父 ceiling）；v6 追加 Landlock 目录规则基线；v7 追加 Biba integrity（0..3） |
 | 0x0202 | `A20_SYS_task_wait` | `int64_t task_wait(a20_handle_t task, a20_flags_t flags, a20_task_status_t *out)` | 标量+指针 | 等待 task 退出 |
 | 0x0203 | `A20_SYS_task_kill` | `int64_t task_kill(a20_handle_t task, int32_t signal, uint64_t flags)` | 纯标量 | 信号/强制退出；flags=0 保留原调用 |
 | 0x0204 | `A20_SYS_task_info` | `int64_t task_info(a20_handle_t task, a20_task_info_t *out)` | 标量+指针 | 查询 task 信息 |
@@ -578,6 +578,7 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0415 | `A20_SYS_path_readlink_at` | `int64_t path_readlink_at(a20_handle_t dir, const char *name, uint32_t len, char *buf, uint64_t buf_len)` | 标量+指针 | 相对目录 handle 读取符号链接目标 |
 | 0x0416 | `A20_SYS_fs_serve` | `int64_t fs_serve(a20_fs_serve_args_t *args)` | 结构体/指针 | 注册 uxfs 服务：把 channel 端点（需 `READ\|WRITE`）的所有权转交给挂载作为请求队列；注册是异步完成的，调用方就是服务自身（见 [../hybrid-kernel/06-user-fs.md](../hybrid-kernel/06-user-fs.md)） |
 | 0x0417 | `A20_SYS_fs_block_io` | `int64_t fs_block_io(a20_fs_block_io_args_t *args)` | 结构体/指针 | 受控块 IO；`count == 0` 是容量查询（`buf` 收到 u64 扇区数），否则单次上限 4096 扇区 / 1 MiB；只有注册该挂载的服务任务可以发起 |
+| 0x0418 | `A20_SYS_fs_umask` | `int64_t fs_umask(uint32_t mask)` | 纯标量 | 设置当前 task 的 `fs.umask`，返回旧值；使 Native 服务能创建 group/other 可连接的 AF_UNIX socket |
 
 ### Event / IPC (0x0500)
 
@@ -625,6 +626,9 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0607 | `A20_SYS_net_socketpair` | `int64_t net_socketpair(int domain, int type, int protocol, a20_handle_t out[2])` | 纯标量 | 创建已连接的套接字对 |
 | 0x0608 | `A20_SYS_net_getname` | `int64_t net_getname(a20_handle_t sock, uint32_t flags, a20_net_addr_t *out)` | 标量+指针 | 获取套接字本地/对端地址 |
 | 0x0609 | `A20_SYS_net_shutdown` | `int64_t net_shutdown(a20_handle_t sock, uint32_t how)` | 纯标量 | 关闭套接字读写方向 |
+| 0x060A | `A20_SYS_net_peer_creds` | `int64_t net_peer_creds(a20_handle_t sock, a20_net_peer_creds_args_t *out)` | 标量+指针 | 返回内核在 connect/accept 时捕获的 AF_UNIX peer pid/euid/egid；非 Unix socket 返回 NOT_SUPPORTED |
+
+`net_recvmsg` v2 的 `control` 可指向 `a20_net_scm_rights_t`。收到 SCM_RIGHTS 时，内核把每个 vfile 安装成 `A20_OBJ_FILE`/`A20_OBJ_SOCKET` handle，并在该结构里返回 handle 号；`control_len` 报告实际写入长度。envelope 生效的任务仍按 fail-closed 丢弃，并置 `A20_NET_METADATA_TRUNCATED`。这让 Native 服务能接收调用者的 stdio（包括 tty、管道和 socket）并转交给 `task_spawn`。
 
 ### Time (0x0700)
 
@@ -645,8 +649,8 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 
 | 编号 | 宏定义 | 签名 | 传参形式 | 说明 |
 |---|---|---|---|---|
-| 0x0800 | `A20_SYS_ns_create` | `int64_t ns_create(uint32_t ns_type, a20_flags_t flags)` | 纯标量 | 创建 namespace；namespace handle 由返回值交付（无输出参数）。只有 filesystem 类型可被 `ns_apply` 应用 |
-| 0x0801 | `A20_SYS_ns_apply` | `int64_t ns_apply(a20_handle_t ns, a20_handle_t target)` | 纯标量 | 应用 namespace；network/PID/device 返回 `A20_ERR_NOT_SUPPORTED`（见 [06-security.md](06-security.md) §7） |
+| 0x0800 | `A20_SYS_ns_create` | `int64_t ns_create(uint32_t ns_type, a20_flags_t flags)` | 纯标量 | 创建 namespace；namespace handle 由返回值交付（无输出参数）。filesystem 与 proxy 类型可被 `ns_apply` 应用；proxy 支持 `A20_NS_PROXY_NEW_{MNT,PID,USER}` |
+| 0x0801 | `A20_SYS_ns_apply` | `int64_t ns_apply(a20_handle_t ns, a20_handle_t target)` | 纯标量 | 应用 namespace；proxy 一次原子切换 mnt/pid-for-children/user 并要求 `CAP_SYS_ADMIN`；network/独立 PID/device 返回 `A20_ERR_NOT_SUPPORTED`（见 [06-security.md](06-security.md) §7） |
 | 0x0802 | `A20_SYS_security_get_context` | `int64_t security_get_context(a20_security_context_t *out)` | 结构体/指针 | 查询安全上下文（身份/能力） |
 | 0x0803 | `A20_SYS_security_set_context` | `int64_t security_set_context(const a20_security_context_t *in)` | 结构体/指针 | 修改安全上下文 |
 

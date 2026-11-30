@@ -28,6 +28,8 @@ A20OS 网络子系统支持双栈（IPv4/IPv6）以及可插拔协议栈后端�
 |---|---|
 | [routing.md](routing.md) | 核心路由分发、策略路由与多网卡转发机制 |
 | [router.md](router.md) | 软件路由器实现、校验和重算与差错处理 |
+| [router-completion.md](router-completion.md) | 软路由功能闭环与多网卡转发验收标准 |
+| [pppoe.md](pppoe.md) | PPPoE 客户端协议栈、双栈协商与宽带接入 |
 | [nat.md](nat.md) | NAT 基础机制与地址端口转换规则 |
 | [conntrack-nat.md](conntrack-nat.md) | 连接跟踪（conntrack）与动态 NAPT 状态机 |
 | [nat-host-oracle.md](nat-host-oracle.md) | NAT 行为与 Linux 参照对比验证基准 |

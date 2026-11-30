@@ -74,7 +74,7 @@ PCI BAR 使用 `pci_get_bar_resource(dev, physical_bar_number)` 和 `pci_map_bar
 | `>= 0` | 可交给 `request_irq()` 的驱动中断编号 |
 | `-ENODEV` | 没有发布中断资源 |
 | `-EINVAL` | 非 platform 设备或中断资源不是单点 |
-| `-ERANGE` | 超过当前 256 项驱动 IRQ registry |
+| `-ERANGE` | 超过该架构的驱动 IRQ 表上限 |
 
 provider 未就绪在进入 probe 前返回 `-EPROBE_DEFER`；有轮询实现的驱动可显式声明 `irq_optional`。错误的 IRQ 编码、无支持的触发方式和越界不能静默当成“没有中断”。驱动不得猜 GSI、GIC SPI 或 PLIC 编号。
 

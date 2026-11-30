@@ -206,7 +206,7 @@ SCM_RIGHTS 使权威跨进程持久存在，直接威胁过期原子性。语义
 ## 7. 实现状态与工作量
 
 - [x] 信封调解器核心已实现（2026-08，分支 `research/osdi-envelopes`）：
-  - `kernel/ipc/envelope.c`（双 ABI 常驻构建）：policy 快照 + 影子 handle 表（按全局 fd 键控）+ 获取/使用双向调解 + 惰性过期清扫 + KILL_ON_EXPIRE + 主动撤销 + 观测计数器；
+  - `kernel/security/envelope.c`（双 ABI 常驻构建）：policy 快照 + 影子 handle 表（按全局 fd 键控）+ 获取/使用双向调解 + 惰性过期清扫 + KILL_ON_EXPIRE + 主动撤销 + 观测计数器；
   - 控制面 syscall `sys_a20_envelope_{create,enter,revoke,stats}`（902-905）：supervisor create → fork → child enter → execve 部署模式，enter 单调（二次进入 -EINVAL）；
   - fork 共享根预算继承（refcounted）、execve 不可摆脱、task 退出自动释放；
   - 钩子全覆盖（§2.5 A1-A10）：openat（A1 权利推导 + A8 重开权利交集、跨 pid fail-closed）/socket（A2）/pipe·memfd·eventfd·timerfd·signalfd 创建即调解并入类登记表（A3）/shmat MEMORY 类检查（A5）/SCM_RIGHTS 发送 propagation 检查 + 接收安装前裁决（A6，被拒 fd 按 Linux 语义关闭并置 MSG_CTRUNC）/pidfd_getfd 全新获取裁决（A7）/io_uring READ·WRITE·FSYNC 执行点带方向位调解 + REGISTER_FILES 对信封任务 fail-closed（A9/A10）；

@@ -132,7 +132,7 @@ MUSL_INC = -isystem $(MUSL_BUILD)/obj/include \
 # the build.  The .d files are read back by DEP_FILES at the end of this file,
 # the same way the kernel side wires CFLAGS -MMD -MP into DEP_FILES.
 CFLAGS = -Wall -Wextra $(OPT) -ffreestanding -nostdinc -MMD -MP $(MUSL_INC) \
-          -Iinit_common -Icmds $(ARCH_CFLAGS)
+          -Iinit_common -Icmds -Ilib $(ARCH_CFLAGS)
 ifeq ($(ENVELOPE_ACQUIRE_RACE_TEST),1)
 CFLAGS += -DENVELOPE_ACQUIRE_RACE_TEST
 endif
@@ -619,7 +619,16 @@ INIT_MAIN_SRC := init.c
 INIT_EXTRA_OBJS := $(INIT_COMMON_OBJS)
 INIT_OBJ := $(OBJ_DIR)/init.o
 
+# Shared account/authentication library.  It lives under lib/ so it is
+# compiled as a library object, not as another command binary, and can gain
+# additional users (authd and future session helpers) without a cmds/ import.
+AUTH_LIB_OBJS := $(OBJ_DIR)/lib/a20auth/auth.o \
+                 $(OBJ_DIR)/lib/a20auth/auth_cli.o \
+                 $(OBJ_DIR)/lib/a20auth/authd_client.o
+AUTHD_SERVER_OBJ := $(OBJ_DIR)/lib/a20auth/authd_server.o
+
 USER_INTERMEDIATE_TARGETS := $(INIT_OBJ) $(INIT_EXTRA_OBJS) $(LOCAL_CMD_OBJS) $(ARCH_CMD_OBJS) \
+    $(AUTH_LIB_OBJS) $(AUTHD_SERVER_OBJ) $(OBJ_DIR)/svc/authd/authd.o \
     $(FF_MAIN_OBJ) $(FF_LIB_OBJS) $(FF_LIB) $(HYP_GUEST_OBJ) $(OBJ_DIR)/crypto/md5.o
 
 ifneq ($(wildcard $(FF_DIR)/src/fastfetch.c),)
@@ -790,6 +799,54 @@ $(BUILD_DIR)/$(basename $(notdir $(1))): $(patsubst cmds/%.c,$(OBJ_DIR)/cmds/%.o
 	$(CC) $(LDFLAGS) -o $$@ $(CRT_START) $$^ $(CRT_END) $(LIBC)
 endef
 $(foreach src,$(LOCAL_CMD_SRCS),$(eval $(call LOCAL_CMD_RULE,$(src))))
+
+# Commands that use the shared authentication library.  The LOCAL_CMD_RULE
+# link line uses $^, so appending prerequisites here makes each binary link
+# both library objects without a second link recipe.
+AUTH_TOOLS := a20-login a20-su a20-passwd a20-useradd a20-userdel a20-groupadd a20-usermod a20-authd
+define AUTH_LINK_RULE
+$(BUILD_DIR)/$(1): $(AUTH_LIB_OBJS)
+endef
+$(foreach tool,$(AUTH_TOOLS),$(eval $(call AUTH_LINK_RULE,$(tool))))
+
+# a20-authd's entry point lives in svc/authd (it is a service, not a generic
+# command).  It is still a Linux-ABI musl binary so the AF_UNIX protocol stays
+# usable by every account tool; svcmgr supervises it as a Linux daemon.
+AUTHD_ENTRY_SRC := svc/authd/authd.c
+AUTHD_ENTRY_OBJ := $(OBJ_DIR)/svc/authd/authd.o
+$(BUILD_DIR)/a20-authd: $(AUTHD_ENTRY_OBJ) $(AUTHD_SERVER_OBJ) $(AUTH_LIB_OBJS) | build_dir musl_prepare
+	@mkdir -p $(dir $@)
+	$(CC) $(LDFLAGS) -o $@ $(CRT_START) $^ $(CRT_END) $(LIBC)
+$(OBJ_DIR)/svc/authd/%.o: svc/authd/%.c Makefile | build_dir musl_prepare
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+LOCAL_CMDS += $(BUILD_DIR)/a20-authd
+# `all:` expanded LOCAL_CMDS before this target existed; add it explicitly so
+# a clean `make -C user` still produces the daemon used by RAMFS and packages.
+all: $(BUILD_DIR)/a20-authd
+
+# Dropbear's stock Alpine binary has no authd callback.  This LD_PRELOAD
+# object interposes getspnam()/crypt() and performs the VERIFY over
+# /run/a20-authd.sock; it is freestanding and resolves libc symbols from the
+# host process at load time.  Kept riscv64-only until the server world grows a
+# non-riscv64 target.
+# The bare-metal cross ld cannot emit shared objects; a Linux-target cross
+# compiler produces the same ELF ABI and the object has no libc NEEDED entry.
+# Skip the shim when that compiler is absent: the server init then disables
+# SSH rather than falling back to Dropbear's own shadow check.
+A20_SHIM_CC ?= $(shell command -v riscv64-linux-gnu-gcc 2>/dev/null)
+AUTH_SHIM_SO := $(BUILD_DIR)/liba20authshim.so
+ifeq ($(ARCH),riscv64)
+ifneq ($(A20_SHIM_CC),)
+all: $(AUTH_SHIM_SO)
+$(AUTH_SHIM_SO): svc/dropbear_authshim.c lib/a20auth/authd_protocol.h | build_dir
+	@mkdir -p $(dir $@)
+	$(A20_SHIM_CC) -shared -fPIC -O2 -Wall -Wextra -Werror \
+		-fno-stack-protector -nostdlib -Wl,--allow-shlib-undefined \
+		-march=rv64gc -mabi=lp64d -Ilib -o $@ $<
+endif
+endif
+
 $(BUILD_DIR)/pppoe: $(OBJ_DIR)/crypto/md5.o
 $(OBJ_DIR)/cmds/net/pppoe.o: crypto/md5.h
 $(OBJ_DIR)/crypto/%.o: crypto/%.c crypto/md5.h | build_dir musl_prepare
@@ -819,9 +876,14 @@ $(OBJ_DIR)/cmds/%.o: cmds/%.c Makefile | build_dir musl_prepare
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
+$(OBJ_DIR)/lib/%.o: lib/%.c Makefile | build_dir musl_prepare
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
 $(OBJ_DIR)/cmds/stress/fbdev_map_test.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/stress/fbdev_map_test.o: ../kernel/include/uapi/a20/framebuffer.h
 
+$(OBJ_DIR)/cmds/core/audit_read_test.o: CFLAGS += -Iliba20rt
 $(OBJ_DIR)/cmds/stress/gui-test.o: CFLAGS += -I../kernel/include -I../kernel/drivers/char
 
 $(OBJ_DIR)/cmds/core/videoplay.o: CFLAGS += -I../kernel/include
