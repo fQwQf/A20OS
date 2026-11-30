@@ -48,7 +48,9 @@ invisible at boot), publishes a new parsed resource array under the per-record
 lock, and calls `firmware_device_refresh()` so changed firmware devices are
 unbound/rebound with their new resources. An ACPI notification on a PCI root
 complex or bridge then invokes `acpi_pci_hotplug_event()`, whose PCI
-implementation rescans config space. Eject requests (`Notify(..., 3)`) are
+implementation rescans config space. Before that rescan the handler calls
+`acpi_pci_register_mmio_apertures()`, so a newly present host bridge publishes
+its `_CRS` MMIO window for BAR allocation. Eject requests (`Notify(..., 3)`) are
 acknowledged by evaluating the slot's `_EJ0` before that rescan.
 `make check-acpi-hotplug` (or `python3 tools/probes/acpi_hotplug_gate.py`)
 exercises the complete add/eject path through QEMU's q35 ACPI hotplug GPE (a

@@ -199,6 +199,7 @@ nav:
   - section: engineering-practices
     children:
     - drivers/meta/testing-and-submission
+    - drivers/meta/architecture-audit-closeout
     - drivers/meta/v1-pc-qemu-scope
     - drivers/meta/documentation-consistency
 - section: platforms-and-porting
