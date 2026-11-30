@@ -1,0 +1,38 @@
+# ALSA multi-PCM gate: a test card publishes two PCM devices through
+# DRIVER_PROTOCOL_AUDIO_PCM, and devfs must expose/open D0 and D1 rather than
+# a hardcoded pcmC0D0 node.
+name = "smoke-audio-pcm-multi-riscv64"
+description = "ALSA multi-PCM devfs projection and per-device open"
+arch = "riscv64"
+abi = "both"
+
+[kernel]
+driver_deployment = "generic"
+
+[machine]
+memory = "1G"
+smp = 2
+extra_qemu = ["-append", "audio.pcm_test=1"]
+
+[test]
+# Split the literal marker so terminal echo of the command cannot satisfy
+# the expect list; only the successful printf proves the node opened.
+commands = [
+  ": > /dev/snd/pcmC0D0p && printf 'AUDIO_PCM_%s\\n' D0P_OK",
+  ": > /dev/snd/pcmC0D1p && printf 'AUDIO_PCM_%s\\n' D1P_OK",
+  "cat /dev/snd/pcmC0D1c >/dev/null && printf 'AUDIO_PCM_%s\\n' D1C_OK",
+  "poweroff",
+]
+expect = [
+  "[AUDIO-PCM-TEST] two PCM devices published",
+  "AUDIO_PCM_D0P_OK",
+  "AUDIO_PCM_D1P_OK",
+  "AUDIO_PCM_D1C_OK",
+  "System is going down for power-off NOW",
+]
+timeout = "150s"
+input_delay = 12
+require_clean_exit = true
+
+[net]
+stack = "lwip"

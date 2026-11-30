@@ -26,6 +26,13 @@ size_t firmware_acpi_apic_ids(uint32_t *ids, size_t capacity,
  * no usable MCFG exists, which is the normal case under QEMU and the only way
  * to reach a real chipset's configuration space. */
 uintptr_t firmware_acpi_mcfg_base(void);
+/* Enumerate every MCFG allocation, including nonzero PCI segments.  The
+ * older single-window accessors above remain for callers that only know
+ * segment 0. */
+int firmware_acpi_mcfg_count(void);
+int firmware_acpi_mcfg_segment(size_t index, uint16_t *segment,
+                               uintptr_t *ecam_va, uint8_t *start_bus,
+                               uint8_t *end_bus);
 /* "BIOS" or "UEFI": whether a boot path handed over an RSDP address.  That only
  * happens under UEFI, so when one was given it is the answer rather than an
  * inference; otherwise it falls back to whether the legacy search succeeds.  A

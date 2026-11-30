@@ -42,6 +42,9 @@ void board_configure_devices(void) {
     udriver_policy_add_window(0x101000, 0x1000, 1, 0);
     udriver_policy_add_window(0x10004000, 0x1000, 1, 1);
     udriver_policy_add_window(0x10006000, 0x1000, 1, 1);
+    /* QEMU's edu test function is this board's legacy allocation-ABI pilot.
+     * The generic udriver core no longer knows the vendor/device ID. */
+    udriver_pci_user_policy_add(0x1234, 0x11e8);
     if (!board_firmware_device_exists(0x101000, rtc_id))
         board_firmware_static_enumerate(&rtc_tree);
     if (!board_firmware_device_exists(0x10004000, NULL))

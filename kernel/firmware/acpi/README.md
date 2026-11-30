@@ -36,8 +36,16 @@ high/low = 4/8. `available` requires `_STA` present and enabled;
 including a functioning parent whose present bit is clear. MSFT0101 nodes expose
 the native `acpi,tpm2-start-method` value from a validated TPM2 table so drivers
 can distinguish TIS from CRB before mapping any register window. Nodes remain
-alive for the kernel lifetime. Static resource snapshots do not implement ACPI
-hotplug or dynamic `_CRS` refresh.
+alive for the kernel lifetime. A root-scoped `Notify()` handler schedules a
+rescan (bus check, device check and eject-request values). The rescan
+re-evaluates `_STA`, fills resources for devices that were absent at boot,
+re-reads `_CRS`, registers newly present firmware devices and walks PCI
+topology again. `_CRS` changes are applied to unbound devices; a device that
+is already bound keeps its parsed resource view until it is rebound, because
+replacing it under a running driver is not a hotplug operation. New
+non-PCI ACPI devices are registered, and a device whose refreshed `_STA`
+reports absent is unregistered (a failed driver remove retains the binding;
+PCIe removal is also handled by `pci_rescan()`).
 
 `uacpi_os.c` supplies kernel allocation, monotonic time, waits, synchronization
 and deferred work. Architecture code supplies exact-width port/PCI accesses,

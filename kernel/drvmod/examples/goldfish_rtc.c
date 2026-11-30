@@ -13,6 +13,7 @@
 #include "core/string.h"
 #include "core/errno.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/core/driver_class.h"
 #include "drivers/bus/platform_bus.h"
 
 #define GOLDFISH_RTC_BASE 0x101000UL
@@ -57,6 +58,29 @@ static int rtc_remove(device_t *dev)
 }
 
 
+static int rtc_class_read(device_t *dev, uint64_t *seconds)
+{
+    if (!dev || !seconds)
+        return -EINVAL;
+    resource_t *res = device_get_resource(dev, RES_MMIO, 0);
+    if (!res || res->end < res->start || res->end - res->start < 7 ||
+        (res->start & 3u))
+        return -ENODEV;
+    uintptr_t va = drv_map_mmio(dev, (uintptr_t)res->start, 8);
+    if (!va)
+        return -EIO;
+    uint32_t lo = drv_read32(dev, RTC_TIME_LOW);
+    uint32_t hi = drv_read32(dev, RTC_TIME_HIGH);
+    drv_unmap_mmio(dev);
+    *seconds = (((uint64_t)hi << 32) | lo) / 1000000000ULL;
+    return 0;
+}
+
+static const rtc_dev_ops_t rtc_class_ops = {
+    .read_time = rtc_class_read,
+    /* The user-space rtcd service owns alarm programming and set_time. */
+};
+
 static const firmware_device_id_t firmware_ids[] = {
     {.id = "google,goldfish-rtc"}, {0}
 };
@@ -69,7 +93,8 @@ static driver_t rtc_driver = {
     .probe = rtc_probe,
     .remove = rtc_remove,
     .shutdown = rtc_shutdown,
-    .class_type = DEV_CLASS_NONE,
+    .class_type = DEV_CLASS_RTC,
+    .class_ops = &rtc_class_ops,
 };
 
 uintptr_t DriverEntry(void)

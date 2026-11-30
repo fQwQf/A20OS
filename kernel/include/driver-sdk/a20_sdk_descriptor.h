@@ -76,21 +76,38 @@ A20_SDK_STATIC_ASSERT(sizeof(a20_sdk_driver_descriptor_t) == 112, sdk_desc_size)
 #define A20_DRIVER_MATCH(bus_, vendor_, device_) \
     { (bus_), (vendor_), (device_) }
 
-#define A20_SDK_DRIVER_DESCRIPTOR(driver_type, driver_name, driver_resmask, \
-                                  driver_flags, driver_nmatch, ...)         \
-    static const a20_sdk_driver_descriptor_t __a20_driver_descriptor        \
-    __attribute__((used, section(".a20drv"))) = {                           \
-        .magic         = A20_DRIVER_DESCRIPTOR_MAGIC,                       \
-        .version       = A20_DRIVER_DESCRIPTOR_VERSION,                     \
-        .placement     = A20_DRIVER_PLACEMENT_KERNEL_MODULE,                \
-        .type          = (driver_type),                                     \
-        .name          = (driver_name),                                     \
-        .abi           = A20_DRIVER_ABI_SDK_V1,                             \
-        .resource_mask = (driver_resmask),                                  \
-        .flags         = (driver_flags),                                    \
-        .match_count   = (driver_nmatch),                                   \
-        .match         = { __VA_ARGS__ },                                   \
+#define A20_SDK_DRIVER_DESCRIPTOR_ABI(driver_abi, driver_type, driver_name,   \
+                                      driver_resmask, driver_flags,           \
+                                      driver_nmatch, ...)                     \
+    static const a20_sdk_driver_descriptor_t __a20_driver_descriptor          \
+    __attribute__((used, section(".a20drv"))) = {                             \
+        .magic         = A20_DRIVER_DESCRIPTOR_MAGIC,                         \
+        .version       = A20_DRIVER_DESCRIPTOR_VERSION,                       \
+        .placement     = A20_DRIVER_PLACEMENT_KERNEL_MODULE,                  \
+        .type          = (driver_type),                                       \
+        .name          = (driver_name),                                       \
+        .abi           = (driver_abi),                                        \
+        .resource_mask = (driver_resmask),                                    \
+        .flags         = (driver_flags),                                      \
+        .match_count   = (driver_nmatch),                                     \
+        .match         = { __VA_ARGS__ },                                     \
     }
+
+#define A20_SDK_DRIVER_DESCRIPTOR(driver_type, driver_name, driver_resmask,   \
+                                  driver_flags, driver_nmatch, ...)           \
+    A20_SDK_DRIVER_DESCRIPTOR_ABI(A20_DRIVER_ABI_SDK_V1, driver_type,         \
+                                  driver_name, driver_resmask, driver_flags,  \
+                                  driver_nmatch, __VA_ARGS__)
+
+/* SDK v2 modules use the same descriptor layout and class registration
+ * record; only the ABI word differs.  The v2 primitives are separate
+ * exported functions, so an otherwise-v1 driver can opt into them without
+ * moving any vtable. */
+#define A20_SDK_DRIVER_DESCRIPTOR_V2(driver_type, driver_name, driver_resmask, \
+                                     driver_flags, driver_nmatch, ...)         \
+    A20_SDK_DRIVER_DESCRIPTOR_ABI(A20_DRIVER_ABI_SDK_V2, driver_type,          \
+                                  driver_name, driver_resmask, driver_flags,   \
+                                  driver_nmatch, __VA_ARGS__)
 
 #endif /* !_DRIVERS_DRIVER_DESCRIPTOR_H */
 

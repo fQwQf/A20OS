@@ -1,0 +1,43 @@
+# MSI-X vector ownership gate: the PCI core allocates the range, device_unbind
+# disables MSI-X and frees it, and a rebind after unbind must be able to reuse
+# the same vector range.  The driver deliberately does not free in remove.
+name = "smoke-msix-vector-reuse-x86_64"
+description = "PCI-core MSI-X vector reclaim and reuse after device unbind"
+arch = "x86_64"
+abi = "both"
+
+[kernel]
+driver_deployment = "generic"
+
+[machine]
+memory = "1G"
+smp = 2
+extra_qemu = ["-device", "pci-testdev"]
+
+[test]
+commands = [
+  "drvctl unload sdk-v2-probe",
+  "drvctl install /bin/lib/drivers/sdk-v2-probe.a20drv sdk-v2-probe --stage-only",
+  "drvctl activate sdk-v2-probe",
+  "drvctl unload sdk-v2-probe",
+  "drvctl install /bin/lib/drivers/sdk-v2-probe.a20drv sdk-v2-probe --stage-only",
+  "drvctl activate sdk-v2-probe",
+  "drvctl unload sdk-v2-probe",
+  "poweroff",
+]
+expect = [
+  "[SDK-V2-PROBE] vectors base=",
+  "allocated reused=0",
+  "allocated reused=1",
+  "[MSI-X] pci-1b36:0005",
+  " freed",
+  "DRVCTL: activated sdk-v2-probe",
+  "DRVCTL: unloaded sdk-v2-probe",
+  "System is going down for power-off NOW",
+]
+timeout = "180s"
+input_delay = 12
+require_clean_exit = true
+
+[net]
+stack = "lwip"

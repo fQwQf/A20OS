@@ -301,14 +301,11 @@ static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
     if (map_ret < 0) {
         vmo_release(bounce);
         device_cap_put(cap);
-        /* A capability on a platform without an IOMMU route cannot expose
-         * the bounce buffer as an IOVA, but the legacy physical-DMA
-         * contract for this MMIO device is still valid.  Never widen that
-         * fallback to rights or lifetime failures. */
-        if (map_ret == -EOPNOTSUPP)
-            return udisk_submit(u, lba, count, dir,
-                                (uint64_t)va_to_pa(buf));
-        return -1;
+        /* A capability exists, so this device is expected to be isolated.
+         * Do not silently demote to a raw physical address when the platform
+         * has no IOMMU route or the mapping failed: that would turn a failed
+         * isolation guarantee into a kernel-memory DMA grant. */
+        return -EOPNOTSUPP;
     }
     if (dir)
         udisk_copy_to_pages(bounce, buf, bytes);

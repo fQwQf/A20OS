@@ -230,6 +230,61 @@ RISC-V 原生 EDU 门禁现在对 resident 分支采用 owned 视图：交还 ca
 
 `tools/a20 test smoke-driver-runtime-x86_64` 及 `tools/a20 test smoke-driver-runtime-smp2-x86_64` 要求 `DRIVER_FENCE_WATCH: PASS notify=1 cancel=1 error=1 work=1`：实际原生 fence 的成功/错误通知调度真实 kernel worker，并检查 pending 撤销和 terminal 拒绝。signal 在测试任务上下文执行，不将其称为真实硬件 IRQ 完成验证。继续运行 embedded 双核 GPU stop、generic 模块显示及 RISC-V PRIME；跨架构编译另行记录。该基础不表示已接入 GPU 请求队列、Linux pending sync-file 或实体 GPU。
 
+## SDK v2 模块卸载门禁
+
+`tools/a20 test smoke-driver-sdk-v2-unload-riscv64` 构建 generic RISC-V 镜像，加入 QEMU `pci-testdev`，从 runtime DriverStore 安装、激活并卸载外部 `sdk-v2-probe`：
+
+```sh
+drvctl unload sdk-v2-probe
+drvctl install /bin/lib/drivers/sdk-v2-probe.a20drv sdk-v2-probe --stage-only
+drvctl activate sdk-v2-probe
+drvctl unload sdk-v2-probe
+poweroff
+```
+
+门禁要求日志同时出现 SDK v2 注册、`pci-testdev` probe/remove、`DRVCTL: activated`、`DRVCTL: unloaded`、`from withdrawing driver 'sdk-v2-probe'`、`registrations withdrawn`、`pages reclaimed bytes=` 与 `unloaded 'sdk-v2-probe'`。因此它覆盖真实 `driver_unregister()`、设备解绑、SDK remove 回调、模块注册撤销和页帧回收，而不只是空注册表的撤回。它不证明实体 PCI 热拔插；`pci-testdev` 是 QEMU 夹具。
+
+## MSI-X 向量回收与复用门禁
+
+`tools/a20 test smoke-msix-vector-reuse-x86_64` 启动 generic x86_64 + QEMU `pci-testdev`，由 `sdk-v2-probe` 在 probe 中通过 `drv_sdk_v2_pci_msix_vectors_alloc()` 申请 2 个向量，并故意不在 remove 中释放。门禁连续执行 unload → install/activate → unload：
+
+```sh
+drvctl unload sdk-v2-probe
+drvctl install /bin/lib/drivers/sdk-v2-probe.a20drv sdk-v2-probe --stage-only
+drvctl activate sdk-v2-probe
+drvctl unload sdk-v2-probe
+# ... repeat once more ...
+poweroff
+```
+
+要求日志出现 `[SDK-V2-PROBE] vectors base=`、`allocated reused=0`、设备解绑后的 `vectors ... freed`、重新绑定后的 `allocated reused=1`、`DRVCTL: activated/unloaded` 与干净关机。它验证 `device_unbind()` 的 PCI bus cleanup 在驱动 remove 之外禁用了 MSI-X 并归还 vector range，且下一次绑定复用同一范围；不证明实体设备 MSI-X 投递。
+
+## PCI 多 segment aperture 门禁
+
+`tools/a20 test smoke-pci-segment-aperture-x86_64` 用启动参数 `pci.aperture_test=1` 启用内核 selftest。QEMU PC 机器只提供 segment 0，因此 selftest 通过生产路径的 `pci_mmio_aperture_register()` 注册合成 segment 7 aperture，再用真实 BAR 区间分配器连续分配两个范围、验证未注册的 segment 8 返回 `-EOPNOTSUPP`、释放后重新分配复用原地址；同时调用 `acpi_pci_mmio_aperture()` 打印 firmware `_CRS` 解析结果。要求日志出现：
+
+```text
+[PCI-APERTURE] selftest: START
+[PCI-APERTURE] ACPI segment 0 aperture=...
+[PCI] segment 7 MMIO aperture 0xd0000000..0xd00fffff
+[PCI-APERTURE] PASS segment=7 base=0xd0000000 length=0x100000 allocated=0xd0000000 reused=0xd0000000
+```
+
+普通启动不注册合成 segment。该门禁验证注册表、非零 segment fail-closed 策略、分配/释放/复用和 ACPI `_CRS` 解析；真实多 segment 硬件仍需在对应机器上确认 ECAM、host bridge 窗口和 BAR 访存。`python3 -m unittest tests.tools.tests.test_pci_resources` 另用包含 `pci_bus.c` 的 host fixture 验证 segment 间隔离与复用（需要检出 tests 子模块）。
+
+## ALSA 多 PCM 门禁
+
+`tools/a20 test smoke-audio-pcm-multi-riscv64` 在 generic RISC-V 镜像中用 `audio-pcm-test.a20drv` 发布一张带两个 `DRIVER_PROTOCOL_AUDIO_PCM` 条目的测试声卡，然后执行：
+
+```sh
+: > /dev/snd/pcmC0D0p && printf 'AUDIO_PCM_%s\n' D0P_OK
+: > /dev/snd/pcmC0D1p && printf 'AUDIO_PCM_%s\n' D1P_OK
+cat /dev/snd/pcmC0D1c >/dev/null && printf 'AUDIO_PCM_%s\n' D1C_OK
+poweroff
+```
+
+要求日志出现 `[AUDIO-PCM-TEST] two PCM devices published`、`AUDIO_PCM_D0P_OK`、`AUDIO_PCM_D1P_OK`、`AUDIO_PCM_D1C_OK` 和干净关机。它验证 devfs 从每卡 PCM 集合生成 `pcmC0D0p`/`pcmC0D1p`/`pcmC0D1c`、ALSA 按 card+device 打开对应条目，而不是固定 D0；测试卡只在 `audio.pcm_test=1` 时激活。它不证明真实声卡的多 substream DMA。
+
 ## 通用协议与驱动架构验收
 
 原生协议按完整使用流程验证：`python3 -m unittest tools.tests.test_driver_protocol tools.tests.test_class_binding tools.tests.test_driver_remove tools.tests.test_class_stop tools.tests.test_gpu_access tools.tests.test_drm_binding tools.tests.test_pc_module_boundary`。新集成夹具运行生产 driver core/publication/protocol，在完整与 MCU 两种 backend 下执行无 class 服务、primary+扩展互通、版本/大小/能力拒绝、重绑快照、在途调用排空、发布 OOM 与失败 probe/remove 保留。模型边界为 allocator、firmware、IRQ/Park 与系统发布，不能代替硬件停止验证。

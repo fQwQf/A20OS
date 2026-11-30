@@ -75,7 +75,9 @@ clean:
 
     readme = f"""# A20OS Driver SDK ({args.arch})
 
-用于**在内核源码树外**独立编译符合 `A20_DRIVER_ABI_SDK_V1` 的 `.a20drv` 二进制驱动。
+用于**在内核源码树外**独立编译符合 `A20_DRIVER_ABI_SDK_V1` 或 `A20_DRIVER_ABI_SDK_V2` 的 `.a20drv` 二进制驱动。
+
+v2 在 v1 的类 vtable 之外增加了 DMA 域/SG、IRQ drain、PCI config/MSI-X、workqueue 与 fence 原语；使用 `A20_SDK_DRIVER_DESCRIPTOR_V2` 和 `drv_sdk_register_v2()` 声明并注册，见 `include/a20_drv_sdk_v2.h`。
 
 ## 快速使用
 

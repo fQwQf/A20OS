@@ -108,10 +108,38 @@ static bool drvmod_managed_import(const char *name)
     static const char *const imports[] = {
         "memset", "memcpy", "memmove", "memcmp", "strlen",
         "drv_alloc", "drv_free", "drv_log", "drv_udelay", "drv_mdelay", "drv_clock_ticks",
-        "drv_sdk_register_v1",
+        "drv_sdk_register_v1", "drv_sdk_unregister_v1", "drv_sdk_register_v2",
         "drv_sdk_dev_get_resource", "drv_sdk_dev_get_priv", "drv_sdk_dev_set_priv",
         "drv_sdk_dev_set_devfs_name", "drv_sdk_dev_name",
         "drv_sdk_dev_map_mmio", "drv_sdk_dev_request_irq",
+        /* SDK v2 primitives.  Every handle they return is owned by the
+         * caller, and the module's remove path/driver_unregister teardown
+         * must release it before unload; the loader cannot inspect that
+         * relation, so these names are the explicit managed contract. */
+        "drv_sdk_v2_dma_domain_create", "drv_sdk_v2_dma_domain_create_direct",
+        "drv_sdk_v2_dma_domain_destroy", "drv_sdk_v2_dma_map_pages",
+        "drv_sdk_v2_dma_map_vmo", "drv_sdk_v2_dma_mapping_count",
+        "drv_sdk_v2_dma_page_address", "drv_sdk_v2_dma_sync_for_device",
+        "drv_sdk_v2_dma_sync_for_cpu", "drv_sdk_v2_dma_unmap",
+        "drv_sdk_v2_dma_buffer_create", "drv_sdk_v2_dma_buffer_destroy",
+        "drv_sdk_v2_dma_buffer_data", "drv_sdk_v2_dma_buffer_address",
+        "drv_sdk_v2_dma_buffer_size", "drv_sdk_v2_irq_sync",
+        "drv_sdk_v2_pci_read8", "drv_sdk_v2_pci_read16",
+        "drv_sdk_v2_pci_read32", "drv_sdk_v2_pci_write16",
+        "drv_sdk_v2_pci_write32", "drv_sdk_v2_pci_find_capability",
+        "drv_sdk_v2_pci_msix_vectors_alloc", "drv_sdk_v2_pci_msix_release",
+        "drv_sdk_v2_pci_msix_enable", "drv_sdk_v2_pci_msix_program",
+        "drv_sdk_v2_pci_msix_commit", "drv_sdk_v2_pci_msix_disable",
+        "drv_sdk_v2_workqueue_create", "drv_sdk_v2_work_create",
+        "drv_sdk_v2_work_get", "drv_sdk_v2_work_put",
+        "drv_sdk_v2_work_schedule", "drv_sdk_v2_work_cancel_sync",
+        "drv_sdk_v2_workqueue_flush", "drv_sdk_v2_workqueue_destroy",
+        "drv_sdk_v2_fence_create", "drv_sdk_v2_fence_get",
+        "drv_sdk_v2_fence_put", "drv_sdk_v2_fence_signal",
+        "drv_sdk_v2_fence_status", "drv_sdk_v2_fence_wait",
+        "drv_sdk_v2_fence_watch_create", "drv_sdk_v2_fence_watch_remove",
+        "drv_sdk_v2_register_display", "drv_sdk_v2_register_audio",
+        "drv_sdk_v2_register_usb", "drv_sdk_v2_unregister_class",
         /* Generic subsystem handles own their provider/domain lifetime. */
         "clk_get", "clk_enable", "clk_disable", "clk_read", "clk_put",
         "clk_provider_register", "clk_provider_unregister",
@@ -404,9 +432,10 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
      * older net_dev_ops_t and calls them. */
     if (descriptor && !a20_driver_abi_supported(descriptor->abi) &&
         descriptor->magic == A20_DRIVER_DESCRIPTOR_MAGIC) {
-        kerr("[DRVMOD] %s: driver ABI 0x%x, kernel expects %u or SDK 0x%x -- "
-             "rebuild the module against this kernel\n",
-             name, descriptor->abi, A20_DRIVER_ABI, A20_DRIVER_ABI_SDK_V1);
+        kerr("[DRVMOD] %s: driver ABI 0x%x, kernel expects %u, SDK v1 0x%x "
+             "or SDK v2 0x%x -- rebuild the module against this kernel\n",
+             name, descriptor->abi, A20_DRIVER_ABI, A20_DRIVER_ABI_SDK_V1,
+             A20_DRIVER_ABI_SDK_V2);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
@@ -979,6 +1008,7 @@ static int drvmod_unload_locked(drv_module_t *m)
             return ret;
         }
     }
+    kinfo("[DRVMOD] '%s': registrations withdrawn\n", m->name);
     m->withdrawing = false;
     m->state = DRVMOD_RETIRING;
 
@@ -995,6 +1025,7 @@ static int drvmod_unload_locked(drv_module_t *m)
         link = &(*link)->next;
     *link = m->next;
     drvmod_free_image(m->base, m->alloc_pfn, m->alloc_order);
+    kinfo("[DRVMOD] '%s': pages reclaimed bytes=%u\n", m->name, m->total_size);
     kinfo("[DRVMOD] unloaded '%s'\n", m->name);
     kfree(m);
     return 0;

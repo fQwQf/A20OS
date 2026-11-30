@@ -5,7 +5,8 @@ A20OS 音频栈把设备发现、通用用户接口和具体硬件协议分开�
 ## 代码边界
 
 - `kernel/include/uapi/a20/audio.h`：用户态可见的 capability、PCM format 和 ioctl。
-- `kernel/include/drivers/audio/audio_core.h` 与 `kernel/drivers/audio/audio_core.c`：内核内部 `audio_dev_ops_t`、通用 ioctl 参数封送、capability/format 校验和 close 策略。
+- `kernel/include/drivers/audio/audio_core.h` 与 `kernel/drivers/audio/audio_core.c`：内核内部 `audio_dev_ops_t`、可选 `DRIVER_PROTOCOL_AUDIO_PCM`（`audio_pcm_ops_t`/`audio_pcm_set_ops_t`）、通用 ioctl 参数封送、capability/format 校验和 close 策略。
+- `kernel/drivers/audio/alsa.c`：ALSA PCM/control 兼容层；按 card 与 PCM device 选择 class publication/协议条目。
 - `kernel/drivers/core/driver_class.c`：audio class 编号与发布。
 - `kernel/fs/devfs/devfs.c`：`/dev/audioN` 的 read/write、ioctl 和 close 转发。
 - `kernel/drvmod/examples/hda.c (hda.a20drv)`：PCI Intel HDA controller、输出 stream、PCM DMA 与 codec 拓扑（`hda_codec.c` 已并入该模块）。
@@ -16,6 +17,8 @@ A20OS 音频栈把设备发现、通用用户接口和具体硬件协议分开�
 HDA 是架构无关的 PCI class 驱动，匹配 PCI class `04:03:00`。源码不得包含 CPU 架构门禁；平台负责提供 ECAM、可映射 BAR、DMA handle、cache 同步和必要的中断或轮询能力。
 
 ## 用户接口
+
+ALSA 路径 `/dev/snd/pcmC<card>D<device>p|c` 的 device 来自卡片的 PCM 集合，而不是固定 D0。驱动可以继续只实现 `audio_dev_ops_t`（默认一个 D0，p/c 都可），或在 probe 中通过 `device_add_protocol(DRIVER_PROTOCOL_AUDIO_PCM)` 发布多个 `audio_pcm_ops_t`；每个条目有独立 flags/name/format 与 read/write/set_format/stop/drain/poll/ioctl/open/close。`controlC<card>` 的 `PCM_NEXT_DEVICE`/`PCM_INFO` 枚举同一集合，`pcmC<card>D<device>p|c` 只在该条目的 flags 允许时出现。测试卡 `audio-pcm-test.a20drv` 在 `audio.pcm_test=1` 时发布两个 PCM，门禁为 `smoke-audio-pcm-multi-riscv64`。
 
 客户端依次打开 `/dev/audio0`、`/dev/audio1` 等节点，并首先调用 `A20_AUDIO_IOCTL_GET_CAPS`：
 

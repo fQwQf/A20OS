@@ -7,7 +7,7 @@
 | 主题 | 当前约定 | 权威入口 |
 |---|---|---|
 | 发现与身份 | 固件/原生总线唯一发布硬件；功能驱动不重复扫描或自行抢配 BAR | [启动模型](../../dev/boot-model.md)、[总线](../guide/bus-and-platform.md) |
-| 绑定与协议 | endpoint 属于当次绑定，传统六类提供 primary；扩展按 ID/version/实际 ops_size/功能位协商 | [核心模型](../guide/core-model.md)、[设备类](../guide/device-classes.md) |
+| 绑定与协议 | endpoint 属于当次绑定，传统七类提供 primary；扩展按 ID/version/实际 ops_size/功能位协商 | [核心模型](../guide/core-model.md)、[设备类](../guide/device-classes.md) |
 | 调用与存储 | device、publication、active call、backing/mapping 各自持有引用；旧引用不随重绑，access 不保留返回数据 | [运行时契约](../guide/runtime-contracts.md) |
 | 完成与退休 | native queue 的 IRQ complete 记录硬件交还，任务 retire 成功后发布最终 fence；超时不授权释放 DMA | [请求与队列](../guide/request-queues.md) |
 | 退出与失败 | 可选 prepare → consumer/child → offline → 可失败 execution stop → quiesce → call drain → remove → devres；失败保留、显式重试 | [核心生命周期](../guide/core-model.md#生命周期的精确语义)、[热插拔](../guide/hotplug-and-pnp.md) |

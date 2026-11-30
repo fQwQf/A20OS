@@ -120,8 +120,11 @@ int arch_pci_mmio_window(uint64_t *base, uint64_t *size) {
     *base = 0xc0000000ULL; *size = 0x30000000ULL;
     return 0;
 #else
-    *base = 0; *size = 0;
-    return -EOPNOTSUPP;
+    /* Generic PC: the 32-bit PCI MMIO aperture below the usual 0xE0000000
+     * ECAM window.  Published firmware BARs are excluded by the allocator,
+     * so this is only used for functions firmware left unassigned. */
+    *base = 0xc0000000ULL; *size = 0x20000000ULL;
+    return 0;
 #endif
 }
 int arch_pci_bar_reachable(uint64_t base, uint64_t size) {

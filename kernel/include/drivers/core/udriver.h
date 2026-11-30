@@ -55,6 +55,10 @@ int  udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device);
  * bootargs (a20.driver.window=...) can add/override entries as well. */
 int  udriver_policy_add_window(uint64_t base, uint64_t size, uint8_t user_owned,
                                uint8_t probe_virtio);
+/* Legacy allocation ABI eligibility for a PCI function.  The platform (not
+ * the generic core) names IDs such as a QEMU test device; every matching
+ * function is discovered dynamically. */
+int  udriver_pci_user_policy_add(uint16_t vendor, uint16_t device);
 int  udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
                              uint32_t index, int pid,
                              udriver_device_info_t *out);

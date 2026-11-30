@@ -183,6 +183,7 @@ static inline bool device_is_stopping(const device_t *dev) {
 #define DEV_CLASS_INPUT  4
 #define DEV_CLASS_DISPLAY 5
 #define DEV_CLASS_AUDIO  6
+#define DEV_CLASS_RTC    7
 
 typedef struct driver {
     const char         *name;      /* e.g. "virtio-net" */
@@ -256,6 +257,11 @@ typedef struct bus_type {
 
     /* hotplug notification (optional) */
     void  (*hotplug)(device_t *dev, int event);
+
+    /* Core-owned teardown after a driver's remove() succeeded (or a probe
+     * failed before a remove existed).  The bus releases resources it handed
+     * out itself, such as MSI-X vector ranges and the enabled capability. */
+    void  (*cleanup)(device_t *dev);
 } bus_type_t;
 
 /* bus hotplug events */

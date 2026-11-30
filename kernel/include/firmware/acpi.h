@@ -92,10 +92,27 @@ arch_acpi_context(void); /* Architecture mapping/discovery only. */
 int acpi_namespace_initialize(const acpi_context_t *, fw_node_t *root);
 int acpi_namespace_root(fw_node_t *root);
 int acpi_pci_root(unsigned segment, unsigned bus, fw_node_t *out);
+/* Firmware-declared MMIO window for one PCI segment, derived from the
+ * PNP0A03/PNP0A08 host bridge _CRS.  Prefers a window that ends below 4 GiB
+ * so both 32-bit and 64-bit BARs can use it.  Returns -ENOENT when the
+ * namespace has no matching host bridge or no usable memory range. */
+int acpi_pci_mmio_aperture(unsigned segment, uint64_t *base,
+                           uint64_t *length);
+/* Register apertures for every nonzero segment whose host bridge _CRS
+ * publishes a usable memory window.  Segment 0 is registered only when the
+ * architecture has no host window (for example aarch64-efi), so x86 keeps its
+ * established host window.  Called by platform bus enumeration after the ACPI
+ * namespace is available.  Returns the number registered, or a negative errno
+ * when the namespace is unavailable. */
+int acpi_pci_register_mmio_apertures(void);
 int acpi_pci_child(const fw_node_t *parent, unsigned dev, unsigned function,
                    fw_node_t *out);
 int acpi_pci_route(const fw_node_t *bus, unsigned dev, unsigned function,
                    unsigned pin, uint32_t *gsi);
 int acpi_namespace_poweroff(void);
 int acpi_namespace_reboot(void);
+/* Re-evaluate _STA after an ACPI Notify(), register newly present firmware
+ * devices, and rescan PCI topology.  Existing device resources remain cached;
+ * a device whose _CRS changes while bound must be rebound explicitly. */
+int acpi_namespace_rescan(void);
 #endif

@@ -143,6 +143,38 @@ int firmware_acpi_mcfg_bus_range(uint8_t *start, uint8_t *end) {
     *start = e.start_bus; *end = e.end_bus;
     return 0;
 }
+int firmware_acpi_mcfg_count(void) {
+    acpi_table_t table;
+    if (x86_find_table("MCFG", &table))
+        return 0;
+    size_t count = 0;
+    int rc = acpi_mcfg_count(&table, &count);
+    x86_release(&table);
+    return rc ? 0 : (int)count;
+}
+int firmware_acpi_mcfg_segment(size_t index, uint16_t *segment,
+                               uintptr_t *ecam_va, uint8_t *start,
+                               uint8_t *end) {
+    acpi_table_t table;
+    if (!segment || !ecam_va || !start || !end ||
+        x86_find_table("MCFG", &table))
+        return -1;
+    acpi_mcfg_entry_t e;
+    int rc = acpi_mcfg_get(&table, index, &e);
+    if (!rc) {
+        uint64_t size = ((uint64_t)e.end_bus + 1U) << 20;
+        if (!e.base || size - 1U > (~(uint64_t)0) - e.base) {
+            rc = -1;
+        } else {
+            *segment = e.segment;
+            *ecam_va = (uintptr_t)(PAGE_OFFSET + e.base);
+            *start = e.start_bus;
+            *end = e.end_bus;
+        }
+    }
+    x86_release(&table);
+    return rc ? -1 : 0;
+}
 static uint64_t acpi_field(const acpi_table_t *table, size_t off, unsigned width) {
     uint64_t n = 0;
     acpi_table_read(table, off, width, &n);

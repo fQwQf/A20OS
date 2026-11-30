@@ -1,6 +1,6 @@
 # 用户接口与 devfs
 
-A20OS 的 driver class 同时驱动动态 DevFS 和 SysFS 视图。char、block、audio 自动生成通用节点，input 按实例发布 `/dev/input/eventN`。Display 的默认前端继续从已发布的设备中选择。
+A20OS 的 driver class 同时驱动动态 DevFS 和 SysFS 视图。char、block、audio、rtc 自动生成通用节点，input 按实例发布 `/dev/input/eventN`。Display 的默认前端继续从已发布的设备中选择。
 
 ## 当前数据路径
 
@@ -13,9 +13,9 @@ userspace read/ioctl
   -> drv_priv / hardware
 ```
 
-`kernel/fs/devfs/devfs.c` 的 `g_nodes[]` 定义 `/dev/event0`、tty、loop 等服务节点。根目录 lookup/readdir 查询 class registry，为在线实例动态构造 `/dev/charN`、`/dev/diskN`、`/dev/audioN` 和 `/dev/fbN`。打开文件持有 publication 引用；核心先 offline，已登记的 execution stop 在排空前安全解决请求，随后 quiesce/drain/remove。后续操作返回 ENODEV，旧文件不跟随重绑。
+`kernel/fs/devfs/devfs.c` 的 `g_nodes[]` 只保留 tty、loop、pts、misc 与 `/dev/rtc` 聚合节点等基础设施。根目录 lookup/readdir 查询 class registry，为在线实例动态构造 `/dev/charN`、`/dev/diskN`、`/dev/eventN`、`/dev/fbN`、`/dev/audioN`、`/dev/rtcN` 以及 `/dev/dri/cardN` / `renderD(128+N)` / `/dev/snd/controlCN`。打开文件持有 publication 引用；核心先 offline，已登记的 execution stop 在排空前安全解决请求，随后 quiesce/drain/remove。后续操作返回 ENODEV，旧文件不跟随重绑。
 
-所有 class 还动态出现在 `/sys/class/{char,block,net,input,display,audio}/<name>/dev`；`dev` 内容是该 class device 的 major:minor。`/sys/class/fb/fbN` 提供支持扫描输出的同一显示实例的设备号、模式和步幅。同一 class publication 也可通过 `/dev/char/<major>:<minor>` 或 `/dev/block/<major>:<minor>` 访问。
+所有 class 还动态出现在 `/sys/class/{char,block,net,input,display,audio,rtc}/<name>/dev`；`dev` 内容是该 class device 的 major:minor。`/sys/class/fb/fbN` 提供支持扫描输出的同一显示实例的设备号、模式和步幅。同一 class publication 也可通过 `/dev/char/<major>:<minor>` 或 `/dev/block/<major>:<minor>` 访问。
 
 类注册表随设备发布增长。DevFS 的 `st_rdev`、SysFS 的 `dev` 和 uevent 使用相同的 Linux `dev_t` 编码，次设备号可以超过 255。发布与撤销分别发送 `add` 和 `remove`，冷插拔重放按在线设备枚举。
 
@@ -27,7 +27,7 @@ read/write 的 VFS/ABI 路径负责用户地址检查和复制，class ops 接�
 
 当前没有让硬件驱动自选任意节点名的 `devfs_register_device(name, dev, ops)` API。不要从硬件驱动直接修改 `g_nodes` 或持有 vnode。选择顺序应是：
 
-1. char、block、audio 注册 class 后直接获得动态通用节点。
+1. char、block、audio、rtc 注册 class 后直接获得动态通用节点。
 2. input 注册 class 后发布独立的 `/dev/input/eventN`，`/dev/event0` 提供旧程序使用的聚合接口。支持扫描输出的 Display 实例发布独立的 `/dev/fbN`。
 3. 若是内核子系统消费者，例如 network，注册 class 后由 lwIP 消费，不需要 `/dev`。
 4. 无合适 class 的内核服务可发布独立原生协议；确需用户入口时，在 Native broker/通用 ABI adapter 中定义权限、封送和等待，再决定 devfs 或 handle 的表达，不为每个可选功能增加 class。

@@ -645,7 +645,7 @@ out:
  * DEV_CLASS_NONE if unknown. */
 static uint32_t sysfs_class_type_by_subsystem(const char *name)
 {
-    for (uint32_t type = 1; type <= DEV_CLASS_AUDIO; type++) {
+    for (uint32_t type = 1; type <= DEV_CLASS_RTC; type++) {
         const char *sub = class_device_subsystem(type);
         if (sub && strcmp(sub, name) == 0)
             return type;
@@ -832,6 +832,7 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
             { "char", DEV_CLASS_CHAR }, { "block", DEV_CLASS_BLOCK },
             { "net", DEV_CLASS_NET }, { "input", DEV_CLASS_INPUT },
             { "display", DEV_CLASS_DISPLAY }, { "audio", DEV_CLASS_AUDIO },
+            { "rtc", DEV_CLASS_RTC },
         };
         for (size_t i = 0; i < ARRAY_SIZE(classes); i++) {
             if (strcmp(name, classes[i].name) == 0) {

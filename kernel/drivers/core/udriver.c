@@ -22,38 +22,106 @@
 #include "ipc/ipc.h"
 #include "ipc/objstats.h"
 
-#define UDRIVER_EDU_VENDOR 0x1234u
-#define UDRIVER_EDU_DEVICE 0x11e8u
+/* PCI functions that the legacy allocation ABI may claim.  Which IDs are
+ * eligible is a platform policy registered by the board (normally a QEMU
+ * test device); the generic core has no vendor/device constant of its own.
+ * The policy list, device list and claim array all grow from the actual
+ * number of matching functions, so neither "how many NICs" nor "how many
+ * user drivers" is a compile-time constant. */
+struct udriver_pci_policy {
+    struct udriver_pci_policy *next;
+    uint16_t vendor;
+    uint16_t device;
+};
 
-/* Every matching PCI function the user-driver path can claim.  Each has its
- * own BAR window and (on a RISC-V IOMMU board) its own translation domain, so
- * one process may own several of them at once. */
-#define UDRIVER_EDU_MAX 4
+static struct udriver_pci_policy *g_pci_policies;
+static pci_user_device_info_t *g_pci_devices;
+static int g_pci_device_count = -1;    /* -1: not scanned yet */
+static unsigned g_pci_claim_capacity;
+static struct udriver_pci_claim *g_pci_claims;
+static int udriver_claims_alloc(unsigned count);
 
-static pci_user_device_info_t g_edu[UDRIVER_EDU_MAX];
-static int g_edu_count = -1;    /* -1: not scanned yet */
-
-static int udriver_edu_count(void)
+int udriver_pci_user_policy_add(uint16_t vendor, uint16_t device)
 {
-    return __atomic_load_n(&g_edu_count, __ATOMIC_ACQUIRE);
+    if (!vendor || !device)
+        return -1;
+    for (struct udriver_pci_policy *policy = g_pci_policies; policy;
+         policy = policy->next)
+        if (policy->vendor == vendor && policy->device == device)
+            return 0;
+    struct udriver_pci_policy *policy = kmalloc(sizeof(*policy));
+    if (!policy)
+        return -1;
+    *policy = (struct udriver_pci_policy){
+        .next = g_pci_policies, .vendor = vendor, .device = device,
+    };
+    g_pci_policies = policy;
+    __atomic_store_n(&g_pci_device_count, -1, __ATOMIC_RELEASE);
+    return 0;
 }
 
-static int udriver_edu_prepare(void)
+static bool udriver_pci_policy_matches(uint32_t vendor, uint32_t device)
 {
-    driver_discovery_begin();
-    int count = udriver_edu_count();
-    if (count < 0) {
-        count = 0;
-        for (unsigned i = 0; i < UDRIVER_EDU_MAX; i++) {
-            if (pci_user_device_find_index(UDRIVER_EDU_VENDOR,
-                                           UDRIVER_EDU_DEVICE, i, &g_edu[i]) < 0)
+    for (struct udriver_pci_policy *policy = g_pci_policies; policy;
+         policy = policy->next)
+        if (policy->vendor == vendor && policy->device == device)
+            return true;
+    return false;
+}
+
+static int udriver_pci_count(void)
+{
+    return __atomic_load_n(&g_pci_device_count, __ATOMIC_ACQUIRE);
+}
+
+static unsigned udriver_pci_matching_count(void)
+{
+    unsigned count = 0;
+    for (struct udriver_pci_policy *policy = g_pci_policies; policy;
+         policy = policy->next) {
+        for (unsigned index = 0;; index++) {
+            pci_user_device_info_t info;
+            if (pci_user_device_find_index(policy->vendor, policy->device,
+                                           index, &info) < 0)
                 break;
-            /* Keep DMA disabled until a process owns an IOMMU domain. */
-            if (pci_user_device_bus_master(g_edu[i].devid, 0) < 0)
-                break;
+            if (count == ~0U)
+                return count;
             count++;
         }
-        __atomic_store_n(&g_edu_count, count, __ATOMIC_RELEASE);
+    }
+    return count;
+}
+
+static int udriver_pci_prepare(void)
+{
+    driver_discovery_begin();
+    int count = udriver_pci_count();
+    if (count < 0) {
+        unsigned total = udriver_pci_matching_count();
+        if (total) {
+            g_pci_devices = kcalloc(total, sizeof(*g_pci_devices));
+            if (!g_pci_devices || udriver_claims_alloc(total) < 0) {
+                kfree(g_pci_devices);
+                g_pci_devices = NULL;
+                driver_discovery_end();
+                return 0;
+            }
+        }
+        count = 0;
+        for (struct udriver_pci_policy *policy = g_pci_policies; policy;
+             policy = policy->next) {
+            for (unsigned index = 0; (unsigned)count < total; index++) {
+                pci_user_device_info_t info;
+                if (pci_user_device_find_index(policy->vendor, policy->device,
+                                               index, &info) < 0)
+                    break;
+                /* Keep DMA disabled until a process owns an IOMMU domain. */
+                if (pci_user_device_bus_master(info.devid, 0) < 0)
+                    break;
+                g_pci_devices[count++] = info;
+            }
+        }
+        __atomic_store_n(&g_pci_device_count, count, __ATOMIC_RELEASE);
     }
     driver_discovery_end();
     return count > 0;
@@ -61,9 +129,9 @@ static int udriver_edu_prepare(void)
 
 static int udriver_device_index(uint64_t phys)
 {
-    for (int i = 0, count = udriver_edu_count(); i < count; i++)
-        if (phys >= g_edu[i].bar0_phys &&
-            phys < g_edu[i].bar0_phys + g_edu[i].bar0_size)
+    for (int i = 0, count = udriver_pci_count(); i < count; i++)
+        if (phys >= g_pci_devices[i].bar0_phys &&
+            phys < g_pci_devices[i].bar0_phys + g_pci_devices[i].bar0_size)
             return i;
     return -1;
 }
@@ -263,15 +331,10 @@ static int udriver_mmio_allowed(uint64_t phys, uint64_t size)
     if (current_board && current_board->user_mmio_allowed &&
         current_board->user_mmio_allowed(phys, size) &&
         !udriver_mmio_kernel_override(phys, size))
-    if (size == 0 || phys + size < phys)
-        return 0;
-    if (current_board && current_board->user_mmio_allowed &&
-        current_board->user_mmio_allowed(phys, size) &&
-        !udriver_mmio_kernel_override(phys, size))
         return 1;
-    for (int i = 0, count = udriver_edu_count(); i < count; i++)
-        if (phys >= g_edu[i].bar0_phys &&
-            phys + size <= g_edu[i].bar0_phys + g_edu[i].bar0_size)
+    for (int i = 0, count = udriver_pci_count(); i < count; i++)
+        if (phys >= g_pci_devices[i].bar0_phys &&
+            phys + size <= g_pci_devices[i].bar0_phys + g_pci_devices[i].bar0_size)
             return 1;
     return 0;
 }
@@ -302,9 +365,9 @@ int udriver_match_present(uint32_t bus, uint32_t vendor, uint32_t device)
 {
     if (bus == A20_DRIVER_BUS_MMIO)
         return udriver_window_present(vendor);
-    if (bus == A20_DRIVER_BUS_PCI && vendor == UDRIVER_EDU_VENDOR &&
-        device == UDRIVER_EDU_DEVICE)
-        return udriver_edu_prepare();
+    if (bus == A20_DRIVER_BUS_PCI &&
+        udriver_pci_policy_matches(vendor, device))
+        return udriver_pci_prepare();
     return 0;
 }
 
@@ -393,8 +456,22 @@ struct udriver_pci_claim {
     uint64_t selected_at;
 };
 
-static struct udriver_pci_claim g_pci_claims[UDRIVER_EDU_MAX];
 static uint64_t g_claim_sequence;
+
+/* Called after the matching-device count is known.  The claim storage is a
+ * boot-lifetime allocation; policies are registered before scanning. */
+static int udriver_claims_alloc(unsigned count)
+{
+    if (!count)
+        return 0;
+    if (g_pci_claims)
+        return count <= g_pci_claim_capacity ? 0 : -ENOSPC;
+    g_pci_claims = kcalloc(count, sizeof(*g_pci_claims));
+    if (!g_pci_claims)
+        return -ENOMEM;
+    g_pci_claim_capacity = count;
+    return 0;
+}
 
 static void udriver_dma_drop_device(struct udriver_pci_claim *claim)
 {
@@ -409,7 +486,7 @@ static void udriver_dma_drop_device(struct udriver_pci_claim *claim)
 static int udriver_claimed_device(int pid)
 {
     int newest = -1;
-    for (int i = 0, count = udriver_edu_count(); i < count; i++) {
+    for (int i = 0, count = udriver_pci_count(); i < count; i++) {
         struct udriver_pci_claim *claim = &g_pci_claims[i];
         if (claim->owner == pid &&
             (newest < 0 || claim->selected_at > g_pci_claims[newest].selected_at))
@@ -424,7 +501,7 @@ static int udriver_claim_device_locked(int di, int pid)
     if (claim->owner && claim->owner != pid)
         return -1;
 
-    uint16_t devid = g_edu[di].devid;
+    uint16_t devid = g_pci_devices[di].devid;
     const struct iommu_ops *ops = claim->ops ? claim->ops : iommu_pci_provider(0, devid);
     if (!ops)
         return -1;
@@ -490,7 +567,7 @@ int udriver_release(uint64_t phys, int pid)
             driver_discovery_end();
             return -1;
         }
-        uint16_t devid = g_edu[di].devid;
+        uint16_t devid = g_pci_devices[di].devid;
         claim->ready = false;
         pci_user_device_bus_master(devid, 0);
         if (claim->ops->detach_device(devid, pid) < 0) {
@@ -556,10 +633,12 @@ int udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
                             udriver_device_info_t *out)
 {
     if (!out || bus != A20_DRIVER_BUS_PCI ||
-        vendor != UDRIVER_EDU_VENDOR || device != UDRIVER_EDU_DEVICE ||
-        !udriver_edu_prepare() || index >= (uint32_t)udriver_edu_count())
+        !udriver_pci_policy_matches(vendor, device) ||
+        !udriver_pci_prepare() || index >= (uint32_t)udriver_pci_count())
         return -1;
-    pci_user_device_info_t *dev = &g_edu[index];
+    pci_user_device_info_t *dev = &g_pci_devices[index];
+    if (dev->vendor != vendor || dev->device != device)
+        return -1;
     memset(out, 0, sizeof(*out));
     out->flags = UDRIVER_DEVICE_F_IOMMU;
     out->devid = dev->devid;
@@ -592,7 +671,7 @@ int udriver_device_get_info(uint32_t bus, uint32_t vendor, uint32_t device,
 static struct udriver_dma_entry **udriver_find_dma(int pid, struct vmo *vmo,
                                                     int *device_index)
 {
-    for (int i = 0, count = udriver_edu_count(); i < count; i++) {
+    for (int i = 0, count = udriver_pci_count(); i < count; i++) {
         struct udriver_pci_claim *claim = &g_pci_claims[i];
         if (claim->owner != pid)
             continue;
@@ -650,14 +729,14 @@ static int udriver_dma_map_locked(struct vmo *vmo, int pid, uint64_t *out_iova)
     uint64_t iova = 0;
     int ret = vmo_pin_pages(vmo, 0, count, pages);
     if (!ret) {
-        ret = claim->ops->map_pages(g_edu[di].devid, pid, pages, count, &iova);
+        ret = claim->ops->map_pages(g_pci_devices[di].devid, pid, pages, count, &iova);
         frame_put_many(pages, count);
     }
     kfree(pages);
     if (ret) {
         if (ret == -EINPROGRESS) {
             claim->ready = false;
-            pci_user_device_bus_master(g_edu[di].devid, 0);
+            pci_user_device_bus_master(g_pci_devices[di].devid, 0);
         }
         kfree(entry);
         return -1;
@@ -719,13 +798,13 @@ int udriver_dma_unmap(struct vmo *vmo, int pid)
         return 1;
     }
     struct udriver_dma_entry *entry = *link;
-    int ret = g_pci_claims[di].ops->unmap_pages(g_edu[di].devid, pid,
+    int ret = g_pci_claims[di].ops->unmap_pages(g_pci_devices[di].devid, pid,
                                                entry->iova, entry->npages);
     if (!ret) {
         *link = entry->next;
     } else {
         g_pci_claims[di].ready = false;
-        pci_user_device_bus_master(g_edu[di].devid, 0);
+        pci_user_device_bus_master(g_pci_devices[di].devid, 0);
     }
     driver_discovery_end();
     if (ret)
@@ -858,8 +937,8 @@ void udriver_task_cleanup(int pid)
     /* Stop DMA and tear down translations before dropping the VMO pins.  A
      * process may own more than one device; each claim is released through its
      * own domain. */
-    for (int di = 0, count = udriver_edu_count(); di < count; di++)
-        (void)udriver_release(g_edu[di].bar0_phys, pid);
+    for (int di = 0, count = udriver_pci_count(); di < count; di++)
+        (void)udriver_release(g_pci_devices[di].bar0_phys, pid);
 
     for (;;) {
         struct udriver_window_claim *dead = NULL;

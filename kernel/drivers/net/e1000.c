@@ -786,18 +786,18 @@ static int e1000_msix_setup(device_t *dev, e1000_device_t *nic)
         return r;
     }
 
-    int base = irq_alloc_vectors(2);
-    if (base < 0) {
+    int base = 0;
+    r = pci_msix_alloc_vectors(dev, 2, &base);
+    if (r < 0) {
         pci_msix_disable(dev);
-        return base;
+        return r;
     }
     /* Both entries start masked; unmasking is request_irq()'s job once a
      * handler is actually installed on the line. */
     for (unsigned i = 0; i < 2; i++) {
         r = pci_msix_program_vector(dev, i, (uint32_t)(base + (int)i));
         if (r) {
-            irq_free_vectors((uint32_t)base, 2);
-            pci_msix_disable(dev);
+            pci_msix_release(dev);
             return r;
         }
     }
@@ -837,8 +837,7 @@ static void e1000_msix_teardown(device_t *dev, e1000_device_t *nic)
 {
     if (nic->msix_vectors <= 0)
         return;
-    pci_msix_disable(dev);
-    irq_free_vectors((uint32_t)nic->msix_base, (unsigned)nic->msix_vectors);
+    pci_msix_release(dev);
     nic->msix_base = -1;
     nic->msix_vectors = 0;
 }
