@@ -1,0 +1,95 @@
+/*
+ * Shared service-manifest model for the A20 supervisor.
+ *
+ * The manifest is root-owned policy, not build-time data.  The Rust
+ * supervisor (svcmgr.rs) is the single implementation and consumes exactly
+ * this parser, applying the resulting uid/gid/capability record at the
+ * process-creation boundary.  Group names
+ * are resolved against /etc/group while the manifest is loaded; the running
+ * manager never performs a name lookup.
+ */
+#ifndef A20_SVCMGR_MANIFEST_H
+#define A20_SVCMGR_MANIFEST_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define SVCMGR_MANIFEST_MAX_SERVICES 8u
+#define SVCMGR_MANIFEST_NAME_MAX     32u
+#define SVCMGR_MANIFEST_PATH_MAX     128u
+#define SVCMGR_MANIFEST_ARGS_MAX     160u
+
+#define SVCMGR_MANIFEST_ANY_UID 0xFFFFFFFFu
+#define SVCMGR_MANIFEST_ANY_GID 0xFFFFFFFFu
+
+/* The kernel's Native credential space ends at CAP_CHECKPOINT_RESTORE (40).
+ * A manifest may not name or set bits outside this mask. */
+#define SVCMGR_MANIFEST_CAP_VALID ((1ULL << 41) - 1)
+
+/* These mirror A20_SVC_ENDPOINT_SLOT and A20_RTCD_EP_SLOT; the managers
+ * static-assert that the generated IDL still agrees. */
+#define SVCMGR_MANIFEST_SLOT_SERVICE 104u
+#define SVCMGR_MANIFEST_SLOT_RTCD    107u
+
+enum svcmgr_manifest_ping {
+    SVCMGR_MANIFEST_PING_ECHO = 0,
+    SVCMGR_MANIFEST_PING_TIME = 1,
+    SVCMGR_MANIFEST_PING_NONE = 2,
+};
+
+typedef struct svcmgr_manifest_entry {
+    char     name[SVCMGR_MANIFEST_NAME_MAX];
+    char     path[SVCMGR_MANIFEST_PATH_MAX];
+    char     args[SVCMGR_MANIFEST_ARGS_MAX];
+    uint32_t endpoint_slot;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t allowed_uid;
+    uint32_t allowed_gid;
+    uint64_t caps;
+    uint64_t allowed_caps;
+    uint8_t  ping_kind;
+    uint8_t  linux_abi;
+    uint8_t  reserved[6];
+} svcmgr_manifest_entry_t;
+
+/*
+ * Resolve one group name.  Returns 0 and stores the numeric gid on success,
+ * non-zero when the name is unknown.  The parser calls this only for group
+ * values that are not decimal numbers.
+ */
+typedef int (*svcmgr_group_lookup_fn)(void *ctx, const char *name,
+                                      uint32_t *out_gid);
+
+/*
+ * Resolve `name` in raw /etc/group text.  Exposed separately so the host test
+ * exercises the real name:password:gid:members field layout.
+ */
+int svcmgr_group_text_lookup(const char *text, uint32_t text_len,
+                             const char *name, uint32_t *out_gid);
+
+/*
+ * Pure, allocation-free parser.  `%ARCH%` and `%A20_UFSD_BLK%` are expanded
+ * in path/args.  Returns 0 on success; on failure returns -1 and writes a
+ * bound, line-numbered diagnostic into err.
+ */
+int svcmgr_manifest_parse(const char *text, uint32_t text_len,
+                          const char *arch_tag,
+                          svcmgr_group_lookup_fn group_lookup,
+                          void *group_ctx, uint32_t ufsd_blk,
+                          svcmgr_manifest_entry_t *entries,
+                          uint32_t capacity, uint32_t *out_count,
+                          char *err, uint32_t err_cap);
+
+/*
+ * Load /etc/a20/services.conf after checking that it is a regular file owned
+ * by uid 0 with no group/other write permission.  /etc/group is read lazily
+ * (and checked the same way) only when the manifest uses a group name.
+ */
+int svcmgr_manifest_load(svcmgr_manifest_entry_t *entries, uint32_t capacity,
+                         uint32_t ufsd_blk, uint32_t *out_count,
+                         char *err, uint32_t err_cap);
+
+#define A20_SVCMGR_MANIFEST_PATH "/etc/a20/services.conf"
+
+#endif /* A20_SVCMGR_MANIFEST_H */

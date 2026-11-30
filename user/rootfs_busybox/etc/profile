@@ -1,6 +1,14 @@
+# A20OS /etc/profile: keep the login-provided HOME for ordinary users and
+# only fall back to /root when the environment did not establish one.
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
-export HOME=/root
-export SHELL=/bin/sh
-export TERM=vt100
-export PS1='# '
-cd /root
+if [ -z "$HOME" ]; then
+    export HOME=/root
+fi
+export SHELL=${SHELL:-/bin/sh}
+export TERM=${TERM:-vt100}
+if [ "$(id -u 2>/dev/null)" = "0" ]; then
+    export PS1='# '
+else
+    export PS1='$ '
+fi
+cd "$HOME" 2>/dev/null

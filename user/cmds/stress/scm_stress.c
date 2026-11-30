@@ -727,7 +727,77 @@ static int threaded_credentials_test(void) {
     return 0;
 }
 
+/* Linux SO_PEERCRED reports the peer's effective ids, captured when the
+ * socketpair is created or the connection is established.  Using the real
+ * ids here made a20-authd trust a saved uid 0 across a drop and made
+ * setuid-root tools look unprivileged. */
+static int peercred_effective_ids_test(void) {
+    if (geteuid() != 0)
+        return 0;
+
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0)
+        return fail("peercred listener");
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1,
+             "scm-euid-%d", (int)getpid());
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 +
+                                 strlen(addr.sun_path + 1));
+    if (bind(listener, (struct sockaddr *)&addr, alen) < 0 ||
+        listen(listener, 1) < 0)
+        return fail("peercred bind/listen");
+
+    pid_t child = fork();
+    if (child < 0)
+        return fail("peercred fork");
+    if (child == 0) {
+        /* Keep real uid 0 but make the effective ids unprivileged. */
+        if (setresgid(0, 4321, 0) != 0 || setresuid(0, 1234, 0) != 0)
+            _exit(10);
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+            _exit(11);
+        struct ucred uc;
+        socklen_t ulen = sizeof(uc);
+        if (getsockopt(sv[1], SOL_SOCKET, SO_PEERCRED, &uc, &ulen) != 0 ||
+            uc.uid != 1234 || uc.gid != 4321)
+            _exit(12);
+        close(sv[0]);
+        close(sv[1]);
+        int c = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (c < 0 || connect(c, (struct sockaddr *)&addr, alen) != 0 ||
+            send(c, "x", 1, 0) != 1)
+            _exit(13);
+        _exit(0);
+    }
+
+    int accepted = accept(listener, NULL, NULL);
+    if (accepted < 0)
+        return fail("peercred accept");
+    struct ucred pc;
+    socklen_t pcl = sizeof(pc);
+    if (getsockopt(accepted, SOL_SOCKET, SO_PEERCRED, &pc, &pcl) < 0)
+        return fail("peercred getsockopt");
+    int status = 0;
+    if (waitpid(child, &status, 0) != child)
+        return fail("peercred wait");
+    close(accepted);
+    close(listener);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("SCM_STRESS: FAIL peercred child status=%d\n", status);
+        return 1;
+    }
+    if (pc.pid != child || pc.uid != 1234 || pc.gid != 4321)
+        return fail("SO_PEERCRED effective ids");
+    puts("SCM_STRESS: effective-peercred PASS");
+    return 0;
+}
+
 int main(void) {
+    if (peercred_effective_ids_test())
+        return 1;
     if (threaded_credentials_test())
         return 1;
     int sv[2];
@@ -892,13 +962,17 @@ int main(void) {
         return fail("missing SCM_CREDENTIALS cmsg");
     if (peer.pid <= 0 || peer.uid > 65535)
         return fail("SCM_CREDENTIALS bogus values");
+    if (peer.uid != (uid_t)getuid() || peer.gid != (gid_t)getgid())
+        return fail("SCM_CREDENTIALS must carry real ids");
 
     struct ucred pc;
     socklen_t pcl = sizeof(pc);
     if (getsockopt(cv[1], SOL_SOCKET, SO_PEERCRED, &pc, &pcl) < 0)
         return fail("getsockopt SO_PEERCRED");
-    if (pc.pid != peer.pid || pc.uid != peer.uid || pc.gid != peer.gid)
-        return fail("SO_PEERCRED mismatch");
+    if (pc.pid != peer.pid)
+        return fail("SO_PEERCRED pid mismatch");
+    if (pc.uid != (uid_t)geteuid() || pc.gid != (gid_t)getegid())
+        return fail("SO_PEERCRED must carry effective ids");
 
     close(cv[0]);
     close(cv[1]);

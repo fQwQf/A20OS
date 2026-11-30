@@ -1,14 +1,43 @@
 #!/bin/sh
 # A20OS mounts /proc, /sys and /dev before starting PID 1.
-# Derive command links from the binary's actual applet set.
-/bin/busybox mkdir -p /bin /sbin /usr/bin /usr/sbin /tmp /run /var/run /root
-# Preserve BusyBox's standard bin/sbin layout. Putting every applet into /bin
-# would exceed the small RAMFS per-directory entry limit.
+/bin/busybox mkdir -p /bin /sbin /usr/bin /usr/sbin /tmp /run /var/run /root \
+    /home /var/log /var/mail
+# Retain the standard layout to stay within the RAMFS directory limit.
 /bin/busybox --install -s
-# Existing board probes use these historical paths.
 ln -s /bin/busybox /bin/poweroff
 ln -s /bin/busybox /bin/reboot
 chmod 1777 /tmp
+chmod 700 /root
+# The account tools are built for this image; make the privilege boundary
+# explicit even if a packaging step copied them with a plain 0755 mode.
+# a20-login is only ever started by init/a20-console as root, so it does not
+# need a setuid bit at all.  a20-su is a non-setuid client of the Native
+# session broker; the broker spawns the target-uid child.  a20-passwd,
+# a20-authd and the broker are 0755.
+chmod 0700 /bin/a20-login 2>/dev/null || true
+chmod 0755 /bin/a20-su 2>/dev/null || true
+chmod 0755 /bin/a20-passwd /bin/a20-authd 2>/dev/null || true
+chmod 0600 /etc/shadow 2>/dev/null || true
+chmod 0644 /etc/passwd /etc/group 2>/dev/null || true
+mkdir -p /run/a20-auth
+chmod 700 /run/a20-auth
+if [ -x /bin/a20-authd ]; then
+    # a20-authd writes this marker after listen(), so console login cannot
+    # race the bind/listen window or start before the daemon is reachable.
+    rm -f /run/a20-authd.ready
+    /bin/a20-authd &
+    i=0
+    while [ ! -e /run/a20-authd.ready ] && [ "$i" -lt 20 ]; do
+        i=$((i + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+fi
+if [ -x /bin/a20-sessiond ]; then
+    /bin/a20-sessiond &
+elif [ -x /bin/sessiond-rv ]; then
+    # RAMFS embeds Native outputs under their architecture-tagged names.
+    /bin/sessiond-rv &
+fi
 echo
 echo 'A20OS BusyBox RAMFS'
 

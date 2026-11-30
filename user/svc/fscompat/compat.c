@@ -618,3 +618,16 @@ _Bool __atomic_compare_exchange_8(volatile void *ptr, void *expected,
     return 0;
 }
 #endif
+
+/* The journal crash-injection path is compiled into the user-space ufsd.
+ * Userspace cannot mask IRQs or power off firmware; the fault-injection
+ * endpoint parks the server instead, which is the observable equivalent for
+ * the test harness and keeps the kernel diskfs sources linkable. */
+void arch_local_irq_disable(void) {}
+void firmware_shutdown(void) {}
+void arch_halt(void)
+{
+    for (;;) {
+        __asm__ __volatile__("" ::: "memory");
+    }
+}

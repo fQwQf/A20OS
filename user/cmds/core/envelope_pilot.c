@@ -34,7 +34,7 @@
 
 
 
-/* Must match kernel landlock_attr_path_beneath_t (kernel/ipc/landlock.c). */
+/* Must match kernel landlock_attr_path_beneath_t (kernel/security/landlock.c). */
 struct ll_attr_pb {
     unsigned long long allowed_access;
     int parent_fd;

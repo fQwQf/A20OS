@@ -1,0 +1,160 @@
+/*
+ * a20-passwd — change or lock an account password.
+ *
+ * Not setuid: a20-authd owns the shadow database and authenticates the
+ * caller from the kernel's effective-uid peer credential.  The real uid is
+ * still used locally to choose the default target account.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1
+#endif
+#include "a20auth/auth.h"
+#include "a20auth/auth_cli.h"
+#include "a20auth/authd_client.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void usage(const char *argv0)
+{
+    fprintf(stderr,
+            "usage: %s [-l|-u] [--stdin] [user]\n"
+            "  -l  lock the account (real root only)\n"
+            "  -u  unlock the account (real root only)\n",
+            argv0);
+}
+
+int main(int argc, char **argv)
+{
+    int lock = 0, unlock = 0, use_stdin = 0;
+    const char *target = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-l") == 0) {
+            lock = 1;
+        } else if (strcmp(argv[i], "-u") == 0) {
+            unlock = 1;
+        } else if (strcmp(argv[i], "--stdin") == 0) {
+            use_stdin = 1;
+        } else if (argv[i][0] == '-') {
+            usage(argv[0]);
+            return 2;
+        } else if (!target) {
+            target = argv[i];
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+    }
+    if (lock && unlock) {
+        usage(argv[0]);
+        return 2;
+    }
+    if (!a20_authd_available()) {
+        fprintf(stderr,
+                "a20-passwd: a20-authd is not running; refusing to touch "
+                "the password database without the privilege boundary\n");
+        return 1;
+    }
+    uid_t real_uid = getuid();
+    int admin = real_uid == 0;
+
+    a20_account_t self;
+    if (a20_auth_lookup_uid("", real_uid, &self) != A20_AUTH_OK) {
+        fprintf(stderr, "a20-passwd: caller has no account\n");
+        return 1;
+    }
+    if (!target)
+        target = self.name;
+    if (!a20_auth_valid_name(target)) {
+        fprintf(stderr, "a20-passwd: unknown account\n");
+        return 1;
+    }
+
+    a20_account_t acct;
+    int rc = a20_auth_lookup("", target, &acct);
+    if (rc != A20_AUTH_OK) {
+        fprintf(stderr, "a20-passwd: %s\n", a20_auth_strerror(rc));
+        return 1;
+    }
+
+    int target_self = real_uid == acct.uid;
+    if (!admin && !target_self) {
+        fprintf(stderr, "a20-passwd: permission denied\n");
+        a20_auth_audit(target, "passwd-denied", "non-root target change");
+        return 1;
+    }
+    if ((lock || unlock) && !admin) {
+        fprintf(stderr, "a20-passwd: only root may lock or unlock accounts\n");
+        return 1;
+    }
+
+    if (lock || unlock) {
+        char err[256];
+        rc = a20_authd_lock(target, lock, err, sizeof(err));
+        if (rc != A20_AUTH_OK) {
+            fprintf(stderr, "a20-passwd: %s\n", err);
+            return 1;
+        }
+        printf("Password for %s %s.\n", target, lock ? "locked" : "unlocked");
+        return 0;
+    }
+
+    if (!use_stdin && !a20_fd_is_console(STDIN_FILENO)) {
+        int tty = a20_open_console();
+        if (tty < 0) {
+            fprintf(stderr, "a20-passwd: no terminal: %s\n", strerror(-tty));
+            return 1;
+        }
+        if (tty != STDIN_FILENO) {
+            (void)dup2(tty, STDIN_FILENO);
+            close(tty);
+        }
+    }
+
+    int fd = STDIN_FILENO;
+    char oldpw[256] = "";
+    if (!admin && target_self) {
+        int n = a20_read_line_fd(fd, "Current password: ", 0, oldpw,
+                                 sizeof(oldpw));
+        if (n < 0) {
+            memset(oldpw, 0, sizeof(oldpw));
+            fprintf(stderr, "a20-passwd: cannot read password\n");
+            return 1;
+        }
+    }
+
+    char newpw[256], err[256], why[160];
+    if (a20_read_password_twice(fd, "New password: ", newpw, sizeof(newpw),
+                                err, sizeof(err)) < 0) {
+        memset(oldpw, 0, sizeof(oldpw));
+        fprintf(stderr, "a20-passwd: %s\n", err);
+        return 1;
+    }
+    a20_auth_policy_t policy;
+    a20_auth_policy_load("", &policy);
+    rc = a20_auth_check_quality(&policy, target, newpw, why, sizeof(why));
+    if (rc != A20_AUTH_OK) {
+        memset(oldpw, 0, sizeof(oldpw));
+        memset(newpw, 0, sizeof(newpw));
+        fprintf(stderr, "a20-passwd: %s\n", why);
+        return 1;
+    }
+
+    rc = a20_authd_change(target, oldpw, newpw, err, sizeof(err));
+    memset(oldpw, 0, sizeof(oldpw));
+    memset(newpw, 0, sizeof(newpw));
+    if (rc != A20_AUTH_OK) {
+        fprintf(stderr, "a20-passwd: %s\n", err);
+        return 1;
+    }
+    printf("Password for %s changed.\n", target);
+    printf("Password updated for %s.\n", target);
+    return 0;
+}

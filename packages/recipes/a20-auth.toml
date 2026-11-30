@@ -1,0 +1,104 @@
+# a20-auth — the shared A20OS account/authentication userland.
+#
+# This package is what lets the Alpine server world stop using BusyBox
+# login/passwd: the same a20-authd password policy, rate limiting, audit trail
+# and session transition that the RAMFS image uses are installed here.
+#
+# The daemon is a Linux-ABI musl binary and keeps the AF_UNIX protocol at
+# /run/a20-authd.sock, so every existing account tool can call it without a
+# Native client library.  liba20authshim.so routes Dropbear's getspnam()/crypt()
+# password path through the same socket.  svcmgr-rv is optional: when present,
+# server stage-2 starts it in --authd-only mode so authd is crash-restarted by
+# the supervisor; otherwise init starts authd directly.
+
+[package]
+name = "a20-auth"
+version = "0.1.0"
+release = 0
+description = "A20OS authentication daemon, account tools and server login"
+url = "https://github.com/fQwQf/A20OS"
+license = "Apache-2.0"
+maintainer = "A20OS developers"
+archs = ["riscv64", "aarch64", "x86_64", "loongarch64", "riscv32", "arm32"]
+depends = ["musl"]
+provides = ["a20-auth-userland"]
+
+[[files]]
+src = "{build_dir}/a20-authd"
+dest = "/bin/a20-authd"
+mode = "0755"
+
+# login is started by init as root and must not be setuid.
+[[files]]
+src = "{build_dir}/a20-login"
+dest = "/bin/a20-login"
+mode = "0700"
+
+# su is a broker client: no setuid bit.  The privileged Native sessiond
+# creates the target-uid child through task_spawn v3.
+[[files]]
+src = "{build_dir}/a20-su"
+dest = "/bin/a20-su"
+mode = "0755"
+
+[[files]]
+src = "{build_dir}/a20-passwd"
+dest = "/bin/a20-passwd"
+mode = "0755"
+
+[[files]]
+src = "{build_dir}/a20-useradd"
+dest = "/bin/a20-useradd"
+mode = "0755"
+
+[[files]]
+src = "{build_dir}/a20-userdel"
+dest = "/bin/a20-userdel"
+mode = "0755"
+
+[[files]]
+src = "{build_dir}/a20-groupadd"
+dest = "/bin/a20-groupadd"
+mode = "0755"
+
+[[files]]
+src = "{build_dir}/a20-usermod"
+dest = "/bin/a20-usermod"
+mode = "0755"
+
+# Native supervisor, if this variant built one.  Installed under a fixed name
+# so stage-2 init does not need the architecture tag.
+[[files]]
+src = "{build_dir}/svcmgr-rv"
+dest = "/bin/a20-svcmgr"
+mode = "0755"
+optional = true
+
+# Dropbear password-auth interposer (riscv64 server world): getspnam()/crypt()
+# route through /run/a20-authd.sock instead of reading /etc/shadow.
+[[files]]
+src = "{build_dir}/liba20authshim.so"
+dest = "/usr/lib/liba20authshim.so"
+mode = "0755"
+optional = true
+
+# Native session broker.  sessiond listens on /run/a20-session.sock; each
+# connection runs a worker that authenticates via authd and spawns
+# session-exec with the target credentials through task_spawn v3.
+[[files]]
+src = "{build_dir}/sessiond-rv"
+dest = "/bin/a20-sessiond"
+mode = "0755"
+optional = true
+
+[[files]]
+src = "{build_dir}/session-worker-rv"
+dest = "/bin/a20-session-worker"
+mode = "0755"
+optional = true
+
+[[files]]
+src = "{build_dir}/session-exec-rv"
+dest = "/bin/a20-session-exec"
+mode = "0755"
+optional = true

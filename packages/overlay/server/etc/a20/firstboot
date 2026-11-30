@@ -1,0 +1,3 @@
+Set the root password at the first console login, then remove this file.
+While it exists and the root shadow entry is locked, the server stage-2
+init offers an interactive root password enrolment before starting login.

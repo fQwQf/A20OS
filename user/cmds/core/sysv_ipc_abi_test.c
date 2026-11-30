@@ -17,10 +17,14 @@
  */
 
 #include <errno.h>
+#include <grp.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ipc.h>
+#include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
@@ -236,6 +240,171 @@ static int test_semop_transactions(void)
     return 0;
 }
 
+static sigjmp_buf g_shm_fault_jmp;
+
+static void shm_fault_handler(int signo)
+{
+    (void)signo;
+    siglongjmp(g_shm_fault_jmp, 1);
+}
+
+/*
+ * SHM_RDONLY has to mean read-only in the page tables, and the DAC check
+ * has to distinguish it from a read-write attach.  Root owns the segment and
+ * narrows it with IPC_SET, then an unprivileged child verifies both halves.
+ */
+static int test_shm_readonly_mapping(void)
+{
+    int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0666);
+    CHK(id >= 0, "shmget readonly");
+    char *owner = shmat(id, NULL, 0);
+    CHK(owner != (void *)-1, "owner rw shmat");
+    memset(owner, 'A', 4096);
+
+    struct shmid_ds ds;
+    memset(&ds, 0, sizeof(ds));
+    CHK(shmctl(id, IPC_STAT, &ds) == 0, "IPC_STAT before IPC_SET");
+    ds.shm_perm.mode = 0444;
+    CHK(shmctl(id, IPC_SET, &ds) == 0, "IPC_SET mode 0444");
+    memset(&ds, 0, sizeof(ds));
+    CHK(shmctl(id, IPC_STAT, &ds) == 0, "IPC_STAT after IPC_SET");
+    CHK((ds.shm_perm.mode & 0777) == 0444, "IPC_SET persisted");
+
+    pid_t child = fork();
+    CHK(child >= 0, "fork readonly child");
+    if (child == 0) {
+        if (setgid(1000) < 0 || setuid(1000) < 0)
+            _exit(10);
+        void *ro = shmat(id, NULL, SHM_RDONLY);
+        if (ro == (void *)-1)
+            _exit(11);
+        if (memcmp(ro, "AAAA", 4) != 0)
+            _exit(12);
+
+        /* mprotect is the second half of the SHM_RDONLY contract: the attach
+         * grant is the ceiling, so writing the VMA back to RW must fail even
+         * though the caller owns the address range. */
+        errno = 0;
+        if (mprotect(ro, 4096, PROT_READ | PROT_WRITE) == 0 || errno != EACCES)
+            _exit(14);
+
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = shm_fault_handler;
+        sigemptyset(&sa.sa_mask);
+        if (sigaction(SIGSEGV, &sa, NULL) < 0)
+            _exit(13);
+        if (sigsetjmp(g_shm_fault_jmp, 1) == 0) {
+            *(volatile char *)ro = 'B';
+            _exit(15); /* SHM_RDONLY was mapped writable */
+        }
+        if (shmdt(ro) < 0)
+            _exit(16);
+
+        /* The same 0444 segment must reject a read-write attach. */
+        void *rw = shmat(id, NULL, 0);
+        if (rw != (void *)-1) {
+            shmdt(rw);
+            _exit(17);
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    CHK(waitpid(child, &status, 0) == child, "wait readonly child");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("SYSV_IPC_ABI: FAIL readonly child status=%d "
+               "(10=setuid,11=no ro attach,12=bad bytes,13=sigaction,"
+               "14=mprotect widened,15=write succeeded,16=detach,"
+               "17=rw attach allowed)\n",
+               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 1;
+    }
+    CHK(shmdt(owner) == 0, "owner detach");
+    CHK(shmctl(id, IPC_RMID, NULL) == 0, "shmctl RMID readonly");
+    puts("  shmat(SHM_RDONLY): read-only PTE, mprotect refused, write fault, "
+         "DAC write denied");
+    return 0;
+}
+
+/*
+ * A supplementary group must grant the same group-class access as the
+ * primary gid, and dropping it must remove that access.  Root narrows the
+ * segment to 0440 root:gid100, then two unprivileged children attach: one
+ * keeps gid 100 only in its supplementary set, the other has no such group.
+ */
+static int test_shm_supplementary_group(void)
+{
+    int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0660);
+    CHK(id >= 0, "shmget group");
+    char *owner = shmat(id, NULL, 0);
+    CHK(owner != (void *)-1, "owner shmat group");
+    memset(owner, 'G', 4096);
+
+    struct shmid_ds ds;
+    memset(&ds, 0, sizeof(ds));
+    CHK(shmctl(id, IPC_STAT, &ds) == 0, "IPC_STAT group");
+    ds.shm_perm.gid = 100;
+    ds.shm_perm.mode = 0440;
+    CHK(shmctl(id, IPC_SET, &ds) == 0, "IPC_SET group 100 mode 0440");
+
+    pid_t child = fork();
+    CHK(child >= 0, "fork supplementary child");
+    if (child == 0) {
+        gid_t extra = 100;
+        if (setgroups(1, &extra) < 0)
+            _exit(20);
+        if (setgid(2000) < 0 || setuid(1000) < 0)
+            _exit(21);
+        void *ro = shmat(id, NULL, SHM_RDONLY);
+        if (ro == (void *)-1)
+            _exit(22);
+        if (memcmp(ro, "GGGG", 4) != 0)
+            _exit(23);
+        if (shmdt(ro) < 0)
+            _exit(24);
+        _exit(0);
+    }
+    int status = 0;
+    CHK(waitpid(child, &status, 0) == child, "wait supplementary child");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("SYSV_IPC_ABI: FAIL supplementary child status=%d "
+               "(20=setgroups,21=setgid/setuid,22=attach,23=bytes,24=detach)\n",
+               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 1;
+    }
+
+    child = fork();
+    CHK(child >= 0, "fork excluded child");
+    if (child == 0) {
+        if (setgroups(0, NULL) < 0)
+            _exit(30);
+        if (setgid(2000) < 0 || setuid(1000) < 0)
+            _exit(31);
+        errno = 0;
+        void *ro = shmat(id, NULL, SHM_RDONLY);
+        if (ro != (void *)-1) {
+            shmdt(ro);
+            _exit(32);
+        }
+        if (errno != EACCES)
+            _exit(33);
+        _exit(0);
+    }
+    status = 0;
+    CHK(waitpid(child, &status, 0) == child, "wait excluded child");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("SYSV_IPC_ABI: FAIL excluded child status=%d "
+               "(30=setgroups,31=setgid/setuid,32=attach allowed,33=errno)\n",
+               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 1;
+    }
+    CHK(shmdt(owner) == 0, "owner detach group");
+    CHK(shmctl(id, IPC_RMID, NULL) == 0, "shmctl RMID group");
+    puts("  supplementary group: group read granted, group removal denied");
+    return 0;
+}
+
 static int test_shm_attach_after_rmid(void)
 {
     int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
@@ -257,7 +426,9 @@ static int test_shm_attach_after_rmid(void)
 
 int main(void)
 {
-    if (test_shm_info() || test_shm_stat() || test_shm_attach_after_rmid() || test_msg_stat() ||
+    if (test_shm_info() || test_shm_stat() || test_shm_readonly_mapping() ||
+        test_shm_supplementary_group() ||
+        test_shm_attach_after_rmid() || test_msg_stat() ||
         test_sem_stat() || test_semop_transactions()) {
         printf("SYSV_IPC_ABI: FAIL\n");
         return 1;
