@@ -28,6 +28,8 @@ const EINVAL: i32 = 22;
 
 /// `capset(2)` may only grow the inheritable set with `CAP_SETPCAP`.
 const CAP_SETPCAP: u64 = 8;
+const SECBIT_NO_SETUID_FIXUP: u32 = 0x04;
+const SECBIT_KEEP_CAPS: u32 = 0x10;
 
 /// Borrowed view of the live credential fields a transition can touch.
 ///
@@ -48,6 +50,8 @@ pub struct CredView {
     pub cap_permitted: *mut u64,
     pub cap_inheritable: *mut u64,
     pub cap_bounding: *mut u64,
+    pub cap_ambient: *mut u64,
+    pub securebits: *const u32,
 }
 
 impl CredView {
@@ -64,6 +68,8 @@ impl CredView {
             && !self.cap_permitted.is_null()
             && !self.cap_inheritable.is_null()
             && !self.cap_bounding.is_null()
+            && !self.cap_ambient.is_null()
+            && !self.securebits.is_null()
     }
 }
 
@@ -100,16 +106,22 @@ fn gid_is_current(v: &CredView, gid: i32) -> bool {
 /// `old_*` are the ids as they were before the transition; the current ids are
 /// read back from the view.
 fn update_uid_caps(v: &CredView, old_uid: i32, old_euid: i32, old_suid: i32) {
+    let securebits = unsafe { core::ptr::read(v.securebits) };
+    if securebits & SECBIT_NO_SETUID_FIXUP != 0 {
+        return;
+    }
     let old_had_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
     let new_has_root = ld(v.uid) == 0 || ld(v.euid) == 0 || ld(v.suid) == 0;
 
-    if old_had_root && !new_has_root {
+    if old_had_root && !new_has_root && securebits & SECBIT_KEEP_CAPS == 0 {
         stu(v.cap_effective, 0);
         stu(v.cap_permitted, 0);
+        stu(v.cap_ambient, 0);
         return;
     }
     if old_euid == 0 && ld(v.euid) != 0 {
         stu(v.cap_effective, 0);
+        stu(v.cap_ambient, 0);
         return;
     }
     if old_euid != 0 && ld(v.euid) == 0 {
@@ -468,11 +480,19 @@ pub unsafe extern "C" fn a20_cred_capset_apply(
     let old_effective = ldu(v.cap_effective);
     let old_permitted = ldu(v.cap_permitted);
     let old_inheritable = ldu(v.cap_inheritable);
+    let old_ambient = ldu(v.cap_ambient);
 
     if (new_effective & !new_permitted) != 0 {
         return -EPERM;
     }
     if (new_permitted & !old_permitted) != 0 {
+        return -EPERM;
+    }
+    /* Ambient is defined as a subset of both permitted and inheritable.
+     * Linux refuses a capset that would leave the existing ambient set
+     * outside the new sets rather than silently granting it back. */
+    if (old_ambient & !new_permitted) != 0 ||
+       (old_ambient & !new_inheritable) != 0 {
         return -EPERM;
     }
     let mut inheritable_allowed = old_inheritable | old_permitted;
@@ -508,6 +528,8 @@ mod tests {
         cap_permitted: u64,
         cap_inheritable: u64,
         cap_bounding: u64,
+        cap_ambient: u64,
+        securebits: u32,
     }
 
     impl Fake {
@@ -519,6 +541,8 @@ mod tests {
                 cap_permitted: u64::MAX,
                 cap_inheritable: 0,
                 cap_bounding: u64::MAX,
+                cap_ambient: 0,
+                securebits: 0,
             }
         }
 
@@ -528,6 +552,7 @@ mod tests {
                 gid: 100, egid: 100, sgid: 100, fsgid: 100,
                 cap_effective: 0, cap_permitted: 0,
                 cap_inheritable: 0, cap_bounding: u64::MAX,
+                cap_ambient: 0, securebits: 0,
             }
         }
 
@@ -541,6 +566,8 @@ mod tests {
                 cap_permitted: &mut self.cap_permitted,
                 cap_inheritable: &mut self.cap_inheritable,
                 cap_bounding: &mut self.cap_bounding,
+                cap_ambient: &mut self.cap_ambient,
+                securebits: &self.securebits,
             }
         }
     }
@@ -561,6 +588,23 @@ mod tests {
         assert_eq!(f.cap_effective, 0);
         assert_eq!(f.cap_permitted, 0);
         assert_eq!(flags, CRED_FLAG_CLEAR_DUMPABLE);
+    }
+
+    #[test]
+    fn keepcaps_keeps_permitted_but_clears_effective_on_root_drop() {
+        let mut f = Fake::root();
+        f.securebits = SECBIT_KEEP_CAPS;
+        let previous = f.cap_permitted;
+        let (rc, _) = call(&mut f, |v, o| unsafe { a20_cred_setuid(v, 1000, 1, o) });
+        assert_eq!(rc, 0);
+        assert_eq!(f.cap_effective, 0);
+        assert_eq!(f.cap_permitted, previous);
+        let cap_sys_time = 1 << 25;
+        assert_eq!(unsafe {
+            a20_cred_capset_apply(&mut f.view(), cap_sys_time, cap_sys_time, 0)
+        }, 0);
+        assert_eq!(f.cap_effective, cap_sys_time);
+        assert_eq!(f.cap_permitted, cap_sys_time);
     }
 
     #[test]
@@ -748,6 +792,34 @@ mod tests {
         let (rc, _) = call(&mut f, |v, _| unsafe { a20_cred_capset_apply(v, 0b1010, 0b1010, 0b1000) });
         assert_eq!(rc, 0);
         assert_eq!(f.cap_inheritable, 0b1000);
+    }
+
+    #[test]
+    fn capset_cannot_orphan_an_ambient_bit() {
+        let mut f = Fake::root();
+        f.cap_permitted = 0b11;
+        f.cap_effective = 0b11;
+        f.cap_inheritable = 0b11;
+        f.cap_ambient = 0b10;
+        let (rc, _) = call(&mut f, |v, _| unsafe {
+            a20_cred_capset_apply(v, 0b01, 0b01, 0b01)
+        });
+        assert_eq!(rc, -EPERM);
+        assert_eq!(f.cap_ambient, 0b10);
+        let (rc, _) = call(&mut f, |v, _| unsafe {
+            a20_cred_capset_apply(v, 0b11, 0b11, 0b11)
+        });
+        assert_eq!(rc, 0);
+        assert_eq!(f.cap_ambient, 0b10);
+    }
+
+    #[test]
+    fn setuid_root_drop_clears_ambient() {
+        let mut f = Fake::root();
+        f.cap_ambient = 0b100;
+        let (rc, _) = call(&mut f, |v, o| unsafe { a20_cred_setuid(v, 1000, 1, o) });
+        assert_eq!(rc, 0);
+        assert_eq!(f.cap_ambient, 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 #include "proc/proc.h"
 
 /*
- * Kernel-internal POSIX credential transitions (kernel/proc/cred.c).
+ * Kernel-internal POSIX credential transitions (kernel/security/cred.c).
  *
  * The saved-id semantics, root/capability privilege rules and the
  * uid-transition capability recalculation are process-subsystem policy;

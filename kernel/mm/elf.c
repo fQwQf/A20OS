@@ -19,6 +19,7 @@
 #include "fs/vfs.h"
 #include "fs/pathutil.h"
 #include "core/string.h"
+#include "core/mman.h"
 #include "core/stdio.h"
 #include "core/panic.h"
 #include "core/consts.h"
@@ -165,6 +166,10 @@ static int elf_add_vma(mm_struct_t *mm, vaddr_t start, vaddr_t end,
     vma->end       = end;
     vma->vm_flags  = vm_flags;
     vma->pte_flags = pte_flags;
+    /* Exec image segments are private mappings.  Linux gives private mappings
+     * the full MAY_* set even when a segment starts read-only, so loaders that
+     * temporarily relax a segment are not broken; W^X still applies. */
+    vma->max_prot  = PROT_READ | PROT_WRITE | PROT_EXEC;
     vma->file      = NULL;
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     mm_insert_vma(mm, vma);
@@ -1487,7 +1492,11 @@ vaddr_t elf_setup_stack(vaddr_t stack_top, int argc, char *const argv[],
         .hwcap2      = 0,
         .vdso_ehdr   = (uint64_t)vdso_ehdr,
         .clktck      = 100,
-        .secure      = 0,
+        .secure      = info->aux_secure,
+        .uid         = info->aux_uid,
+        .euid        = info->aux_euid,
+        .gid         = info->aux_gid,
+        .egid        = info->aux_egid,
     };
 
     elf_stack_writer_t writer = {

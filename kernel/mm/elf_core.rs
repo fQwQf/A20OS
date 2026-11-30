@@ -71,6 +71,7 @@ pub const PROT_EXEC: i32 = 4;
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
+pub const S_IXGRP: u32 = 0o0010;
 
 pub const EHDR32_SIZE: usize = 52;
 pub const EHDR64_SIZE: usize = 64;
@@ -1453,6 +1454,10 @@ pub struct AuxvInput {
     pub vdso_ehdr: u64,
     pub clktck: u64,
     pub secure: u64,
+    pub uid: u64,
+    pub euid: u64,
+    pub gid: u64,
+    pub egid: u64,
 }
 
 /// Build the fixed Linux auxiliary vector, substituting the addresses the
@@ -1499,10 +1504,10 @@ pub fn build_auxv(
     push(AT_BASE, aux.interp_base);
     push(AT_FLAGS, 0);
     push(AT_ENTRY, aux.exec_entry);
-    push(AT_UID, 0);
-    push(AT_EUID, 0);
-    push(AT_GID, 0);
-    push(AT_EGID, 0);
+    push(AT_UID, aux.uid);
+    push(AT_EUID, aux.euid);
+    push(AT_GID, aux.gid);
+    push(AT_EGID, aux.egid);
     push(AT_PLATFORM, platform_va);
     push(AT_HWCAP, aux.hwcap);
     push(AT_CLKTCK, aux.clktck);
@@ -1703,10 +1708,20 @@ pub struct CredInput {
     pub st_uid: i32,
     pub st_gid: i32,
     pub st_mode: u32,
-    pub _pad1: u32,
+    pub securebits: u32,
     pub cap_bounding: u64,
     pub cap_permitted: u64,
     pub cap_effective: u64,
+    pub cap_ambient: u64,
+    pub cap_inheritable: u64,
+    pub fcap_permitted: u64,
+    pub fcap_inheritable: u64,
+    pub nosuid: u8,
+    pub traced: u8,
+    pub setid_mapped: u8,
+    pub fcap_valid: u8,
+    pub fcap_effective: u8,
+    pub _pad1: [u8; 3],
 }
 
 #[repr(C)]
@@ -1719,15 +1734,28 @@ pub struct CredPlan {
     pub fsuid: i32,
     pub fsgid: i32,
     pub sgid: i32,
+    pub cap_inheritable: u64,
     pub cap_permitted: u64,
     pub cap_effective: u64,
+    pub cap_ambient: u64,
+    pub secure: u64,
     pub make_undumpable: u8,
     pub _pad0: [u8; 7],
 }
 
+const SECBIT_NOROOT: u32 = 0x01;
+
 /// Decision form of `proc_apply_exec_creds()`: setuid/setgid elevation,
-/// `no_new_privs` stickiness, capability reconstruction, and the dumpable
-/// transition. The caller applies the returned values to the task credential.
+/// `no_new_privs` stickiness, capability reconstruction, AT_SECURE, and the
+/// dumpable transition. The caller applies the returned values to the task
+/// credential and publishes the ids/`secure` through the auxiliary vector.
+///
+/// Elevation is refused when any of the three caller-supplied restrictions
+/// applies: the file lives on a `nosuid` mount, the task is being traced, or
+/// the file's owner is not represented in the task's user namespace.  Those
+/// are the same constraints Linux enforces in `cap_bprm_creds_from_file()`;
+/// omitting them turns any writable setuid file into an uncontrolled
+/// privilege transition.
 pub fn plan_exec_creds(input: &CredInput) -> CredPlan {
     let mut p = CredPlan {
         uid: input.uid,
@@ -1737,48 +1765,127 @@ pub fn plan_exec_creds(input: &CredInput) -> CredPlan {
         fsuid: input.fsuid,
         fsgid: input.fsgid,
         sgid: input.sgid,
+        cap_inheritable: input.cap_inheritable,
         cap_permitted: input.cap_permitted,
         cap_effective: input.cap_effective,
+        cap_ambient: input.cap_ambient,
+        secure: 0,
         make_undumpable: 0,
         _pad0: [0; 7],
     };
 
+    let old_euid = input.euid;
+    let old_egid = input.egid;
+    let elevation_allowed = input.no_new_privs == 0
+        && input.nosuid == 0
+        && input.traced == 0
+        && input.setid_mapped != 0;
+
+    let mut honoured_setid = false;
+    if elevation_allowed {
+        if input.st_mode & S_ISUID != 0 {
+            p.euid = input.st_uid;
+            p.suid = p.euid;
+            p.fsuid = p.euid;
+            honoured_setid = true;
+        }
+        /* Linux ignores the setgid bit when group execute is clear: without
+         * S_IXGRP the bit only carried mandatory-locking semantics, which
+         * this kernel does not implement.  Honouring it anyway handed the
+         * file owner's group to a caller that could not execute the file as
+         * that group. */
+        if input.st_mode & S_ISGID != 0 && input.st_mode & S_IXGRP != 0 {
+            p.egid = input.st_gid;
+            p.sgid = p.egid;
+            p.fsgid = p.egid;
+            honoured_setid = true;
+        }
+    }
+
+    /* Only a transition that actually changes the ids needs the dumpable
+     * reset and the AT_SECURE environment scrub.  A setuid bit naming the
+     * already-current user grants nothing, but honouring it still counts as
+     * a privileged exec: the loader must not trust LD_PRELOAD for it. */
+    if p.euid != old_euid || p.egid != old_egid {
+        p.make_undumpable = 1;
+    }
+    if honoured_setid
+        || p.euid != old_euid
+        || p.egid != old_egid
+        || p.fsuid != input.fsuid
+        || p.fsgid != input.fsgid
+        || p.suid != input.suid
+        || p.sgid != input.sgid
+    {
+        p.secure = 1;
+    }
+
     if input.no_new_privs != 0 {
+        /* no_new_privs forbids every privilege *gain*.  Exec still rebuilds
+         * the sets from what is already permitted, which can only shrink. */
         p.suid = p.euid;
         p.sgid = p.egid;
+        p.cap_permitted &= input.cap_bounding;
+        p.cap_effective &= p.cap_permitted;
+        p.cap_ambient &= p.cap_permitted;
+        p.cap_effective |= p.cap_ambient;
         return p;
     }
 
-    let old_uid = input.uid;
-    let old_euid = input.euid;
-    let old_suid = input.suid;
-    let old_egid = input.egid;
+    let old_had_root = old_euid == 0 || old_egid == 0;
+    let noroot = input.securebits & SECBIT_NOROOT != 0;
+    let new_is_root = p.euid == 0 && !noroot;
+    /* A file capability is a privilege transition of the same kind as a
+     * set-id bit: nosuid, tracing, an unmapped owner and no_new_privs all
+     * suppress it.  no_new_privs returned above and never reaches here. */
+    let file_caps = elevation_allowed && input.fcap_valid != 0;
 
-    if input.st_mode & S_ISUID != 0 {
-        p.euid = input.st_uid;
-        p.suid = p.euid;
-        p.fsuid = p.euid;
-    }
-    if input.st_mode & S_ISGID != 0 {
-        p.egid = input.st_gid;
-        p.sgid = p.egid;
-        p.fsgid = p.egid;
-    }
-
-    if old_euid != p.euid || old_egid != p.egid {
-        p.make_undumpable = 1;
-    }
-
-    let old_had_root = old_uid == 0 || old_euid == 0 || old_suid == 0;
-    let new_has_root = p.uid == 0 || p.euid == 0 || p.suid == 0;
-    if old_had_root && !new_has_root {
-        p.cap_effective = 0;
-        p.cap_permitted = 0;
-    } else if p.euid == 0 {
+    if new_is_root && !noroot {
+        /* Legacy root semantics: an exec by euid 0 re-grants the bounding
+         * set.  SECBIT_NOROOT turns this off so a root process can drop
+         * capabilities permanently; without consulting the bit the drop was
+         * undone by the next exec.  Root already holds the bounding set, so
+         * file capabilities add nothing here. */
         p.cap_permitted = input.cap_bounding;
         p.cap_effective = p.cap_permitted;
-    } else if old_euid == 0 {
+        p.cap_ambient &= p.cap_permitted;
+    } else if honoured_setid || old_had_root && !new_is_root {
+        /* Any honoured set-id transition is a privileged exec: capability
+         * state, including ambient, must not cross it. */
+        p.cap_permitted = 0;
         p.cap_effective = 0;
+        p.cap_ambient = 0;
+    } else if file_caps {
+        /* Linux's file-capability formula:
+         *   pP' = (pI & fI) | (fP & bounding)
+         *   pE' = f_effective ? pP' : 0
+         *   pA' = 0
+         * The file inheritable mask can only combine with the caller's
+         * inheritable set; the file permitted mask is bounded by the task's
+         * bounding set.  Nothing here can exceed the caller's ceiling. */
+        p.cap_permitted = (input.cap_inheritable & input.fcap_inheritable)
+            | (input.fcap_permitted & input.cap_bounding);
+        p.cap_effective = if input.fcap_effective != 0 {
+            p.cap_permitted
+        } else {
+            0
+        };
+        p.cap_ambient = 0;
+    } else {
+        /* A non-root unprivileged exec has no file capabilities.  Linux
+         * computes pP' = (pI & fI) | pA and pE' = pA, so the ambient set is
+         * the only capability set that crosses this exec. */
+        p.cap_permitted = input.cap_ambient;
+        p.cap_effective = input.cap_ambient;
+        p.cap_ambient = input.cap_ambient;
+    }
+
+    /* Linux sets AT_SECURE when a root effective id is acquired by a process
+     * whose real id is not root (secureexec).  The loader must scrub
+     * LD_PRELOAD/LD_LIBRARY_PATH for that exec even when no id changed in
+     * this particular transition. */
+    if p.euid == 0 && input.uid != 0 && !noroot {
+        p.secure = 1;
     }
     p
 }
@@ -4191,8 +4298,8 @@ const _: () = {
     assert!(size_of::<Ehdr>() == 32);
     assert!(size_of::<SegmentPlan>() == 64);
     assert!(size_of::<AuxvPair>() == 16);
-    assert!(size_of::<CredInput>() == 80);
-    assert!(size_of::<CredPlan>() == 56);
+    assert!(size_of::<CredInput>() == 120);
+    assert!(size_of::<CredPlan>() == 80);
     assert!(size_of::<DynInfo>() == 64);
     assert!(size_of::<ForeignKey>() == 6);
     assert!(size_of::<Layout>() == 72);
@@ -4206,7 +4313,7 @@ const _: () = {
     assert!(size_of::<InterpreterOps>() == 64);
     #[cfg(target_pointer_width = "32")]
     assert!(size_of::<InterpreterOps>() == 40);
-    assert!(size_of::<AuxvInput>() == 88);
+    assert!(size_of::<AuxvInput>() == 120);
     assert!(size_of::<StartInfoPlan>() == 48 + 2 * MAX_ARG_STRINGS * 8);
     assert!(size_of::<KexecSegmentWire>() == 32);
     assert!(size_of::<BprmLimits>() == 24);
@@ -4891,6 +4998,10 @@ mod tests {
             vdso_ehdr: 0,
             clktck: 100,
             secure: 0,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
         };
         let plan = plan_stack(0x3FFFF000, 8, &argv, &envp, b"riscv64", b"/bin/app", &aux).unwrap();
         assert_eq!(plan.sp & 15, 0);
@@ -4953,6 +5064,7 @@ mod tests {
             st_mode: S_ISUID,
             st_uid: 0,
             cap_bounding: 0xff,
+            setid_mapped: 1,
             ..Default::default()
         };
         let p = plan_exec_creds(&input);
@@ -4962,6 +5074,178 @@ mod tests {
         assert_eq!(p.make_undumpable, 1);
         assert_eq!(p.cap_permitted, 0xff);
         assert_eq!(p.cap_effective, 0xff);
+        assert_eq!(p.secure, 1);
+    }
+
+    #[test]
+    fn creds_nosuid_traced_unmapped_block_elevation() {
+        let base = CredInput {
+            uid: 1000,
+            euid: 1000,
+            suid: 1000,
+            egid: 1000,
+            st_mode: S_ISUID,
+            st_uid: 0,
+            cap_bounding: 0xff,
+            setid_mapped: 1,
+            ..Default::default()
+        };
+        let check = |input: &CredInput| {
+            let p = plan_exec_creds(input);
+            assert_eq!(p.euid, 1000, "set-id must not elevate");
+            assert_eq!(p.cap_permitted, 0);
+            assert_eq!(p.secure, 0);
+        };
+        let mut nosuid = base;
+        nosuid.nosuid = 1;
+        check(&nosuid);
+        let mut traced = base;
+        traced.traced = 1;
+        check(&traced);
+        let mut unmapped = base;
+        unmapped.setid_mapped = 0;
+        check(&unmapped);
+    }
+
+    #[test]
+    fn creds_noroot_prevents_capability_regrant() {
+        let input = CredInput {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            egid: 0,
+            securebits: SECBIT_NOROOT,
+            cap_bounding: 0xff,
+            cap_permitted: 0,
+            cap_effective: 0,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.cap_permitted, 0);
+        assert_eq!(p.cap_effective, 0);
+        assert_eq!(p.secure, 0);
+    }
+
+    #[test]
+    fn creds_nonroot_exec_does_not_reactivate_permitted() {
+        // After prctl(SECBIT_KEEP_CAPS) + setuid(1000) a process can hold
+        // permitted capabilities with effective clear.  Executing an ordinary
+        // non-setuid file must not move permitted back into effective.
+        let input = CredInput {
+            uid: 1000,
+            euid: 1000,
+            suid: 1000,
+            egid: 1000,
+            fsuid: 1000,
+            fsgid: 1000,
+            sgid: 1000,
+            st_uid: 1000,
+            st_gid: 1000,
+            st_mode: 0o100644,
+            cap_bounding: 0xff,
+            cap_permitted: 0xff,
+            cap_effective: 0,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.cap_permitted, 0);
+        assert_eq!(p.cap_effective, 0);
+        assert_eq!(p.secure, 0);
+    }
+
+    #[test]
+    fn creds_ambient_survives_only_an_unprivileged_exec() {
+        // Ambient is the capability channel across a normal exec.
+        let ordinary = CredInput {
+            uid: 1000, euid: 1000, suid: 1000, egid: 1000,
+            fsuid: 1000, fsgid: 1000, sgid: 1000,
+            st_uid: 1000, st_gid: 1000, st_mode: 0o100755,
+            cap_permitted: 1 << 10, cap_effective: 0, cap_ambient: 1 << 10,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&ordinary);
+        assert_eq!(p.cap_ambient, 1 << 10);
+        assert_eq!(p.cap_permitted, 1 << 10);
+        assert_eq!(p.cap_effective, 1 << 10);
+
+        // A setuid exec is privileged even when it does not cross uid 0.
+        let setid = CredInput {
+            st_mode: S_ISUID, st_uid: 0, setid_mapped: 1, ..ordinary
+        };
+        let p = plan_exec_creds(&setid);
+        assert_eq!(p.cap_ambient, 0);
+        assert_eq!(p.cap_permitted, 0);
+        assert_eq!(p.cap_effective, 0);
+    }
+
+    #[test]
+    fn creds_no_new_privs_keeps_ambient_only_as_an_existing_grant() {
+        let input = CredInput {
+            no_new_privs: 1,
+            uid: 1000, euid: 1000, suid: 1000, egid: 1000,
+            fsuid: 1000, fsgid: 1000, sgid: 1000,
+            cap_bounding: 1 << 10, cap_permitted: 1 << 10,
+            cap_ambient: 1 << 10,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.cap_ambient, 1 << 10);
+        assert_eq!(p.cap_effective, 1 << 10);
+    }
+
+    #[test]
+    fn creds_setgid_requires_group_execute() {
+        let base = CredInput {
+            uid: 1000,
+            euid: 1000,
+            suid: 1000,
+            egid: 1000,
+            fsuid: 1000,
+            fsgid: 1000,
+            sgid: 1000,
+            st_gid: 50,
+            st_mode: S_ISGID,
+            cap_bounding: 0xff,
+            setid_mapped: 1,
+            ..Default::default()
+        };
+        // setgid without S_IXGRP is the mandatory-locking form; it must not
+        // change the effective group.
+        let p = plan_exec_creds(&base);
+        assert_eq!(p.egid, 1000);
+        assert_eq!(p.sgid, 1000);
+        assert_eq!(p.secure, 0);
+
+        let mut executable = base;
+        executable.st_mode |= S_IXGRP;
+        let p = plan_exec_creds(&executable);
+        assert_eq!(p.egid, 50);
+        assert_eq!(p.sgid, 50);
+        assert_eq!(p.fsgid, 50);
+        assert_eq!(p.secure, 1);
+    }
+
+    #[test]
+    fn creds_root_effective_for_nonroot_real_uid_is_secure() {
+        // euid 0 with real uid 1000: no id change during this exec, but the
+        // loader still must ignore LD_PRELOAD because the resulting process
+        // keeps effective root.
+        let input = CredInput {
+            uid: 1000,
+            euid: 0,
+            suid: 0,
+            egid: 0,
+            fsuid: 0,
+            fsgid: 0,
+            sgid: 0,
+            st_mode: 0o100755,
+            cap_bounding: 0xff,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.euid, 0);
+        assert_eq!(p.cap_permitted, 0xff);
+        assert_eq!(p.secure, 1);
     }
 
     #[test]
@@ -4978,12 +5262,100 @@ mod tests {
             cap_bounding: 0xff,
             cap_permitted: 0xff,
             cap_effective: 0xff,
+            setid_mapped: 1,
             ..Default::default()
         };
         let p = plan_exec_creds(&input);
         assert_eq!(p.euid, 1000);
         assert_eq!(p.cap_effective, 0);
         assert_eq!(p.cap_permitted, 0);
+    }
+
+    #[test]
+    fn creds_file_caps_fill_permitted_from_inheritable_and_bounding() {
+        let input = CredInput {
+            uid: 1000, euid: 1000, suid: 1000, egid: 1000,
+            fsuid: 1000, fsgid: 1000, sgid: 1000,
+            st_uid: 0, st_gid: 1000, st_mode: 0o100755,
+            cap_bounding: (1 << 10) | (1 << 13),
+            cap_inheritable: 1 << 10,
+            fcap_permitted: 1 << 13,
+            fcap_inheritable: 1 << 10,
+            fcap_valid: 1, fcap_effective: 1, setid_mapped: 1,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.cap_inheritable, 1 << 10);
+        assert_eq!(p.cap_permitted, (1 << 10) | (1 << 13));
+        assert_eq!(p.cap_effective, (1 << 10) | (1 << 13));
+        assert_eq!(p.cap_ambient, 0);
+        assert_eq!(p.secure, 0);
+    }
+
+    #[test]
+    fn creds_file_caps_without_effective_flag_leave_effective_empty() {
+        let input = CredInput {
+            uid: 1000, euid: 1000, suid: 1000, egid: 1000,
+            fsuid: 1000, fsgid: 1000, sgid: 1000,
+            st_mode: 0o100755, cap_bounding: 1 << 13,
+            fcap_permitted: 1 << 13, fcap_valid: 1,
+            fcap_effective: 0, setid_mapped: 1,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.cap_permitted, 1 << 13);
+        assert_eq!(p.cap_effective, 0);
+        assert_eq!(p.cap_ambient, 0);
+    }
+
+    #[test]
+    fn creds_file_caps_are_suppressed_by_nosuid_nnp_and_setid() {
+        let base = CredInput {
+            uid: 1000, euid: 1000, suid: 1000, egid: 1000,
+            fsuid: 1000, fsgid: 1000, sgid: 1000,
+            st_mode: 0o100755, cap_bounding: 0xff,
+            cap_permitted: 1 << 5,
+            cap_ambient: 1 << 5,
+            fcap_permitted: 1 << 13, fcap_valid: 1,
+            fcap_effective: 1, setid_mapped: 1,
+            ..Default::default()
+        };
+        // nosuid ignores the file capability and keeps the ordinary ambient
+        // channel.
+        let p = plan_exec_creds(&CredInput { nosuid: 1, ..base });
+        assert_eq!(p.cap_permitted, 1 << 5);
+        assert_eq!(p.cap_effective, 1 << 5);
+        assert_eq!(p.cap_ambient, 1 << 5);
+
+        // no_new_privs cannot gain the file's permitted bit either.
+        let p = plan_exec_creds(&CredInput { no_new_privs: 1, ..base });
+        assert_eq!(p.cap_permitted, 1 << 5);
+        assert_eq!(p.cap_ambient, 1 << 5);
+        assert_eq!(p.cap_effective, 1 << 5);
+
+        // An honoured set-id transition is privileged: no capability crosses.
+        let mut setid = CredInput { st_mode: S_ISUID, st_uid: 1001, ..base };
+        setid.cap_ambient = 0;
+        let p = plan_exec_creds(&setid);
+        assert_eq!(p.euid, 1001);
+        assert_eq!(p.cap_permitted, 0);
+        assert_eq!(p.cap_effective, 0);
+        assert_eq!(p.cap_ambient, 0);
+    }
+
+    #[test]
+    fn creds_root_keeps_bounding_instead_of_file_caps() {
+        let input = CredInput {
+            uid: 0, euid: 0, suid: 0, egid: 0,
+            fsuid: 0, fsgid: 0, sgid: 0,
+            st_mode: 0o100755, cap_bounding: 0xff,
+            fcap_permitted: 1 << 13, fcap_valid: 1,
+            fcap_effective: 1, setid_mapped: 1,
+            ..Default::default()
+        };
+        let p = plan_exec_creds(&input);
+        assert_eq!(p.cap_permitted, 0xff);
+        assert_eq!(p.cap_effective, 0xff);
     }
 
     #[test]

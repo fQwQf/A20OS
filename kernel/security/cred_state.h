@@ -4,7 +4,7 @@
 #include "core/types.h"
 
 /*
- * C/Rust ABI for the credential transition policy in kernel/proc/cred_state.rs.
+ * C/Rust ABI for the credential transition policy in kernel/security/cred_state.rs.
  *
  * `cred_view_t` borrows the live credential fields of one task.  The adapter
  * fills every pointer from `task_t::cred` and keeps whatever lock already
@@ -31,11 +31,13 @@ typedef struct cred_view {
     uint64_t *cap_permitted;
     uint64_t *cap_inheritable;
     uint64_t *cap_bounding;
+    uint64_t *cap_ambient;
+    const uint32_t *securebits;
 } cred_view_t;
 
-/* The Rust view is a fixed sequence of twelve pointers. Keep the C mirror
+/* The Rust view is a fixed sequence of pointers. Keep the C mirror
  * byte-compatible: a field reorder or an added pointer must fail to build. */
-_Static_assert(sizeof(cred_view_t) == 12 * sizeof(void *),
+_Static_assert(sizeof(cred_view_t) == 14 * sizeof(void *),
                "cred_view_t must match the Rust CredView layout");
 _Static_assert(__builtin_offsetof(cred_view_t, uid) == 0,
                "cred_view_t.uid offset");
@@ -51,6 +53,12 @@ _Static_assert(__builtin_offsetof(cred_view_t, cap_effective) ==
 _Static_assert(__builtin_offsetof(cred_view_t, cap_bounding) ==
                    11 * sizeof(void *),
                "cred_view_t.cap_bounding offset");
+_Static_assert(__builtin_offsetof(cred_view_t, cap_ambient) ==
+                   12 * sizeof(void *),
+               "cred_view_t.cap_ambient offset");
+_Static_assert(__builtin_offsetof(cred_view_t, securebits) ==
+                   13 * sizeof(void *),
+               "cred_view_t.securebits offset");
 
 int a20_cred_setuid(cred_view_t *v, int uid, int has_cap_setuid,
                     uint32_t *out_flags);
