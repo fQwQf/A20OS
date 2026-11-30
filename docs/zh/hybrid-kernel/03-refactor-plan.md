@@ -127,11 +127,11 @@ Surface 的 GCC、TLMM、GENI I2C、GENI UART、Apps SMMU、Hall lid 与 QSPI HI
 
 本轮收尾还补齐了以下此前仅停留在“框架”层面的能力：
 
-- **ACPI 运行期重扫**：uACPI 根节点安装 `Notify()` handler，收到 bus check/device check/eject request 后调度工作项，重新求值 `_STA`、为启动时缺席的设备补齐 `_HID`/`_CRS`、注册新出现的 firmware device，并重新扫描 PCI 拓扑。已绑定设备的 `_CRS` 不会在驱动运行中被替换；未绑定设备会采用新资源，绑定设备需要显式 rebind。新出现的非 PCI ACPI 设备会注册；刷新后 `_STA` 报告缺席的设备会走 `device_unregister()`（remove 失败则保留绑定），PCIe 拔出另由 `pci_rescan()` 处理。见 `kernel/firmware/acpi/README.md`。
+- **ACPI 运行期重扫**：uACPI 根节点安装 `Notify()` handler，收到 bus check/device check/eject request 后在串行 worker 中重新求值 `_STA`、为启动时缺席的设备补齐 `_HID`/`_CRS`、注册新出现的 firmware device、注册新主机桥的 `_CRS` aperture，并重新扫描 PCI 拓扑。已绑定设备在 `_CRS` 变化时经正常 teardown 解绑并按新资源重绑；remove 失败则保留旧绑定并在下次通知重试。新出现的非 PCI ACPI 设备会注册；刷新后 `_STA` 报告缺席的设备会走 `device_unregister()`，PCIe 拔出另由 `pci_rescan()` 处理。见 `kernel/firmware/acpi/README.md`。
 - **SDK v2 可注册**：新增 `drv_sdk_register_v2()` 与 `A20_SDK_DRIVER_DESCRIPTOR_V2`；`drivers/external/sdk-v2-probe` 使用 v2 descriptor、注册入口、workqueue 和 fence，匹配 QEMU `pci-testdev` 并标记 `A20_DRIVER_FLAG_UNLOADABLE`。装载器的 managed-import 白名单已覆盖 SDK v2 句柄 API，否则可卸载模块会因“无托管卸载契约”被拒绝。
 - **SDK v2 卸载门禁**：`tools/a20 test smoke-driver-sdk-v2-unload-riscv64` 通过 `drvctl install --stage-only → activate → unload` 验证真实 `driver_unregister()`、`pci-testdev` 设备解绑、SDK remove 回调、注册撤销、页回收（`pages reclaimed bytes=8192`）与干净关机；门禁已在 QEMU 上 PASS。
 - **RTC class**：新增 `DEV_CLASS_RTC`/`rtc_dev_ops_t`，CMOS 与 goldfish RTC 发布 `rtc0` class 设备，devfs 通过 class 注册表动态提供 `/dev/rtc0`；`/dev/rtc` 仍是聚合兼容节点。
 - **ALSA 多 PCM**：新增 `DRIVER_PROTOCOL_AUDIO_PCM` 与 `audio_pcm_ops_t`；`/dev/snd/pcmC<card>D<device>p|c` 由卡片 PCM 集合投影，旧驱动仍默认 D0。`smoke-audio-pcm-multi-riscv64` 用双 PCM 测试卡验证 D0/D1 playback 与 D1 capture 的真实打开，门禁已在 QEMU 上 PASS。
 - **MSI-X 向量回收**：`pci_msix_alloc_vectors()/free_vectors()/release()` 由 PCI core 记录向量范围；`device_unbind()` 在 remove 后、probe 失败清理时都调用 `bus_type::cleanup`，PCI cleanup 禁用 MSI-X 并归还向量。`smoke-msix-vector-reuse-x86_64` 通过 PCI `pci-testdev` 的重复绑定验证 `allocated reused=0 → freed → allocated reused=1`，门禁已在 QEMU 上 PASS。
-- **udriver PCI 白名单去硬编码**：通用核心不再包含 `0x1234:0x11e8`；QEMU 板通过 `udriver_pci_user_policy_add()` 注册其 edu 测试设备。
+- **udriver PCI 白名单**：通用核心不再包含 `0x1234:0x11e8`；legacy allocation ABI 按已发布的 PCI function 动态查找，QEMU 板只通过 `udriver_policy_add_window()` 发布 MMIO 窗口策略。
 - **导出表收口**：`drv_export_table` 已移除 `pfa`/`pfa_alloc`/`pfa_free`/`kallsyms_lookup`/`kallsyms_print`；剩余 `kmalloc/kfree/printf`、`vmo_*`、`proc_*` 等是模块运行所需的底层 substrate，保留项仍按驱动契约逐项审计。
