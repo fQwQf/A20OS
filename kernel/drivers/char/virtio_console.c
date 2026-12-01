@@ -2,7 +2,7 @@
  * virtio-console (virtio-serial) — port 0 of one PCI function, published as a
  * CHAR class device.  drvmod package `virtio-console.a20drv`; the only
  * difference from a built-in driver is the registration backend in
- * kernel/drvmod/examples/virtio_console.c.
+ * kernel/drvmod/modules/virtio_console.c.
  *
  * Queue layout of a non-multiport virtio-serial device.  QEMU's
  * virtio_serial_device_realize (hw/char/virtio-serial-bus.c) adds, in order,

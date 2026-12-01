@@ -81,7 +81,7 @@ endif
 #
 # The stamp's mtime is set FROM the elf's, not to "now", so this rule does not
 # manufacture a spurious mtime bump.  It does NOT make $(FAT32_IMG) incremental:
-# that target also depends on the phony drvmod-examples (tools/mk/driver-modules.mk
+# that target also depends on the phony drvmod-modules (tools/mk/driver-modules.mk
 # :193,:199), so the image is rebuilt on every invocation whatever this stamp
 # says.  Keeping the stamp honest still matters -- it is what makes "did the
 # ramfs guest kernel change?" answerable at all, which is the question this rule

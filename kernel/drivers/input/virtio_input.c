@@ -1,32 +1,12 @@
 /*
- * virtio-input full driver — drvmod module (riscv64/aarch64/x86_64/
- * loongarch64).  Migrated from kernel/drivers/input/virtio_input.c
- * (removed): the complete device init (status transitions, event
- * virtqueue) now runs as a module and publishes an input class device
- * through the unified driver core; the /dev/event0 multiplexer service
- * lives in kernel/drivers/input/input_mux.c and consumes the class
- * device.  The slot-5 dual-placement sample stays user-owned for
- * uinputd (udriver whitelist), so this driver binds every other
- * virtio-input device.
- *
- * The event queue DMA area (desc/avail/used/events) is one coherent
- * allocation, so descriptor addresses are computed from the DMA handle
- * instead of va_to_pa().
+ * VirtIO input driver (riscv64/aarch64/x86_64/loongarch64).
+ * Module packaging lives in kernel/drvmod/modules/vinput.c.
  */
 
-#ifdef CONFIG_DRIVER_DEPLOYMENT_EMBEDDED
+#ifndef DRV_ENV_DRVMOD
 #define DRV_ENV_KERNEL 1
-#include "drivers/core/driver_register.h"
-#else
-#define DRV_ENV_DRVMOD 1
-#include "drvmod/drvmod.h"
-
-A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
-                      A20_DRIVER_TYPE_INPUT, "virtio-input", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO | A20_DRIVER_RES_IRQ,
-                      0, 2,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_MMIO, 0, 18),
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI, 0x1AF4, 0x1052));
 #endif
+#include "drivers/core/driver_register.h"
 #include "drivers/dual/virtio_mmio.h"
 #include "drivers/input/virtio_input.h"
 
@@ -38,6 +18,7 @@ extern void input_mux_wake(void);
 #include "drivers/core/driver_hwapi.h"
 #include "core/errno.h"
 #include "drivers/input/evdev.h"
+#include "core/klog.h"
 #include "core/lock.h"
 #include "core/stdio.h"
 #include "core/string.h"
@@ -45,13 +26,8 @@ extern void input_mux_wake(void);
 #include "core/timer.h"
 #include "proc/proc.h"
 
-#ifdef CONFIG_DRIVER_DEPLOYMENT_EMBEDDED
+#ifndef DRV_ENV_DRVMOD
 #define drv_device_get_resource device_get_resource
-#else
-#undef kinfo
-#undef kerr
-#define kinfo(...) drv_log(__VA_ARGS__)
-#define kerr(...) drv_log(__VA_ARGS__)
 #endif
 
 #define VIRTIO_INPUT_QUEUE_SIZE 32
@@ -575,13 +551,4 @@ static driver_t vinput_driver = {
     .class_type = DEV_CLASS_INPUT,
 };
 
-#ifdef CONFIG_DRIVER_DEPLOYMENT_EMBEDDED
 DRIVER_REGISTER(vinput_driver);
-#else
-uintptr_t DriverEntry(void)
-{
-    int r = drv_driver_register(&vinput_driver);
-    drv_log("[VINPUT] driver registered in core: %d\n", r);
-    return r == 0 ? 0 : 1;
-}
-#endif

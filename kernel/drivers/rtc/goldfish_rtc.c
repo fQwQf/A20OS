@@ -1,30 +1,53 @@
 /*
- * Example driver module: goldfish RTC (QEMU virt, MMIO 0x101000).
+ * Goldfish RTC driver (QEMU virt, MMIO 0x101000).
+ * Module packaging lives in kernel/drvmod/modules/goldfish_rtc.c.
  *
- * Registers the SAME unified driver_t model as built-in drivers through
- * drv_driver_register(); the driver core binds it to the goldfish-rtc
- * platform device the kernel registered.  The probe is read-only: the
- * full device ownership belongs to the user-space rtcd service
- * (dual-placement), so this kernel shell only reads the clock.
+ * The probe is read-only: full device ownership belongs to the user-space
+ * rtcd service (dual-placement), so this kernel placement only reads the clock.
  */
 
-#include "drvmod/drvmod.h"
 #include <stdint.h>
 #include "core/string.h"
 #include "core/errno.h"
+#include "drivers/core/driver_register.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_class.h"
 #include "drivers/bus/platform_bus.h"
 
-#define GOLDFISH_RTC_BASE 0x101000UL
 #define RTC_TIME_LOW  0x00
 #define RTC_TIME_HIGH 0x04
 
-A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
-                      A20_DRIVER_TYPE_RTC, "goldfish-rtc", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO,
-                      0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_FIXED,
-                                           GOLDFISH_RTC_BASE, 0));
+#if defined(A20_KERNEL_BUILD) && !defined(CONFIG_DRIVER_MODULE)
+#include "drivers/core/driver_hwapi.h"
+#include "core/klog.h"
+#define drv_log(...) kinfo(__VA_ARGS__)
+static int goldfish_read_ns(device_t *dev, uint64_t phys, size_t size,
+                            uint64_t *ns_out)
+{
+    (void)dev;
+    volatile uint8_t *va = (volatile uint8_t *)arch_device_map_mmio(phys, size, 0);
+    if (!va)
+        return -EIO;
+    uint32_t lo = readl(va + RTC_TIME_LOW);
+    uint32_t hi = readl(va + RTC_TIME_HIGH);
+    arch_device_unmap_mmio((void *)va, size);
+    *ns_out = ((uint64_t)hi << 32) | lo;
+    return 0;
+}
+#else
+static int goldfish_read_ns(device_t *dev, uint64_t phys, size_t size,
+                            uint64_t *ns_out)
+{
+    uintptr_t va = drv_map_mmio(dev, (uintptr_t)phys, size);
+    if (!va)
+        return -EIO;
+    uint32_t lo = drv_read32(dev, RTC_TIME_LOW);
+    uint32_t hi = drv_read32(dev, RTC_TIME_HIGH);
+    drv_unmap_mmio(dev);
+    *ns_out = ((uint64_t)hi << 32) | lo;
+    return 0;
+}
+#endif
 
 static int rtc_probe(device_t *dev)
 {
@@ -36,24 +59,23 @@ static int rtc_probe(device_t *dev)
     if (!res || res->end < res->start || res->end > UINTPTR_MAX ||
         (res->start & 3u) || res->end - res->start < RTC_TIME_HIGH + 3u)
         return -ENODEV;
-    uintptr_t va = drv_map_mmio(dev, (uintptr_t)res->start,
-                                RTC_TIME_HIGH + sizeof(uint32_t));
-    if (!va)
-        return -EIO;
-    uint32_t lo = drv_read32(dev, RTC_TIME_LOW);
-    uint32_t hi = drv_read32(dev, RTC_TIME_HIGH);
-    uint64_t t = ((uint64_t)hi << 32) | lo;
-    /* Nothing uses the mapping after this synchronous diagnostic read. The
-     * user service retains exclusive ownership of alarms and IRQ state. */
-    drv_unmap_mmio(dev);
+    uint64_t t = 0;
+    int rc = goldfish_read_ns(dev, res->start,
+                              RTC_TIME_HIGH + sizeof(uint32_t), &t);
+    if (rc)
+        return rc;
     drv_log("[GOLDFISH-RTC] probe ok: epoch_ns=%llu\n", (unsigned long long)t);
     return 0;
 }
 
 static int rtc_remove(device_t *dev)
 {
+#if defined(A20_KERNEL_BUILD) && !defined(CONFIG_DRIVER_MODULE)
+    (void)dev;
+#else
     if (dev)
         drv_unmap_mmio(dev);
+#endif
     return 0;
 }
 
@@ -66,13 +88,11 @@ static int rtc_class_read(device_t *dev, uint64_t *seconds)
     if (!res || res->end < res->start || res->end - res->start < 7 ||
         (res->start & 3u))
         return -ENODEV;
-    uintptr_t va = drv_map_mmio(dev, (uintptr_t)res->start, 8);
-    if (!va)
-        return -EIO;
-    uint32_t lo = drv_read32(dev, RTC_TIME_LOW);
-    uint32_t hi = drv_read32(dev, RTC_TIME_HIGH);
-    drv_unmap_mmio(dev);
-    *seconds = (((uint64_t)hi << 32) | lo) / 1000000000ULL;
+    uint64_t t = 0;
+    int rc = goldfish_read_ns(dev, res->start, 8, &t);
+    if (rc)
+        return rc;
+    *seconds = t / 1000000000ULL;
     return 0;
 }
 
@@ -97,9 +117,4 @@ static driver_t rtc_driver = {
     .class_ops = &rtc_class_ops,
 };
 
-uintptr_t DriverEntry(void)
-{
-    int r = drv_driver_register(&rtc_driver);
-    drv_log("[GOLDFISH-RTC] driver registered in core: %d\n", r);
-    return r == 0 ? 0 : 1;
-}
+DRIVER_REGISTER(rtc_driver);

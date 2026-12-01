@@ -2,7 +2,7 @@
  * virtio-rng — VIRTIO_ID_RNG (4) entropy source, published as a CHAR class
  * device named /dev/hwrng.  drvmod package `virtio-rng.a20drv`; the only
  * difference from a built-in driver is the registration backend in
- * kernel/drvmod/examples/virtio_rng.c.
+ * kernel/drvmod/modules/virtio_rng.c.
  *
  * Two transports, one data plane.  The driver binds `dev->bus == &pci_bus`
  * through pci_virtio_transport_init() (x86_64, loongarch64) and everything

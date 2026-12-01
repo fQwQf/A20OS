@@ -8,6 +8,7 @@ abi = "both"
 
 [kernel]
 driver_deployment = "generic"
+selftests = true
 
 [machine]
 memory = "1G"

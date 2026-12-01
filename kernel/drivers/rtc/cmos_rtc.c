@@ -1,11 +1,6 @@
 /*
- * CMOS RTC (MC146818) — drvmod module (x86_64).
- *
- * The x86 wall clock source: the board files declare an `cmos-rtc` platform
- * device carrying the two fixed I/O ports (index 0x70, data 0x71), and this
- * driver binds to it through the same unified driver_t path every other
- * driver uses (drv_driver_register -> driver core -> platform_bus.match).
- * There is no second registration route and no private bus.
+ * CMOS RTC (MC146818, x86_64).
+ * Module packaging lives in kernel/drvmod/modules/cmos_rtc.c.
  *
  * Scope of this driver, deliberately narrow:
  *   - read-only: index selection writes port 0x70; CMOS data and the SET
@@ -26,26 +21,26 @@
  * keeps its build-time seed; both outcomes are logged.
  */
 
-#include "drvmod/drvmod.h"
-
-/* The identity constants are needed by the descriptor below, so this header
- * comes first (pc_spkr.c orders it the same way). */
-#include "drivers/char/cmos_rtc.h"
-
-A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
-                      A20_DRIVER_TYPE_RTC, "cmos-rtc", A20_DRIVER_ABI,
-                      A20_DRIVER_RES_IOPORT,
-                      0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_FIXED,
-                                           A20_PLATFORM_VENDOR,
-                                           A20_DEVICE_CMOS_RTC));
-
+#include "drivers/core/driver_register.h"
+#include "drivers/rtc/cmos_rtc.h"
 #include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_class.h"
+#include "drivers/core/driver_hwapi.h"
 #include "core/errno.h"
 #include "core/string.h"
 #include "core/timekeeping.h"
+
+#if defined(A20_KERNEL_BUILD) && !defined(CONFIG_DRIVER_MODULE)
+#include "core/klog.h"
+#include "mm/slab.h"
+#define drv_alloc kmalloc
+#define drv_free kfree
+#define drv_in8 ioport_read8
+#define drv_out8 ioport_write8
+#define drv_udelay udelay
+#define drv_log(...) kinfo(__VA_ARGS__)
+#endif
 
 /* Retry at most 20ms of delays; never hold an IRQ-off lock across UIP waits. */
 #define CMOS_UIP_POLL_US    10U
@@ -386,9 +381,4 @@ static driver_t cmos_rtc_driver = {
     .class_ops = &cmos_rtc_class_ops,
 };
 
-uintptr_t DriverEntry(void)
-{
-    int r = drv_driver_register(&cmos_rtc_driver);
-    drv_log("[CMOS-RTC] driver registered in core: %d\n", r);
-    return r == 0 ? 0 : 1;
-}
+DRIVER_REGISTER(cmos_rtc_driver);

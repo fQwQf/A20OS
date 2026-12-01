@@ -11,208 +11,208 @@
 
 [[driver]]
 name = "rtc"
-source = "kernel/drvmod/examples/goldfish_rtc.c"
+source = "kernel/drvmod/modules/goldfish_rtc.c"
 arches = ["riscv64", "aarch64", "loongarch64"]
 early_arches = ["riscv64", "aarch64", "loongarch64"]
 description = "Goldfish RTC clock"
 
 [[driver]]
 name = "virtio-blk"
-source = "kernel/drvmod/examples/virtio_blk.c"
+source = "kernel/drvmod/modules/virtio_blk.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 early_arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio block device (boot disk candidate)"
 
 [[driver]]
 name = "virtio-scsi"
-source = "kernel/drvmod/examples/virtio_scsi.c"
+source = "kernel/drvmod/modules/virtio_scsi.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 early_arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio SCSI host (boot disk candidate)"
 
 [[driver]]
 name = "dw-sdio"
-source = "kernel/drvmod/examples/dw_sdio.c"
+source = "kernel/drvmod/modules/dw_sdio.c"
 arches = ["riscv64", "aarch64"]
 early_arches = ["riscv64", "aarch64"]
 description = "DesignWare MSHC SD card (VisionFive 2 / Quartz64 Zero)"
 
 [[driver]]
 name = "sunxi-mmc"
-source = "kernel/drvmod/examples/sunxi_mmc.c"
+source = "kernel/drvmod/modules/sunxi_mmc.c"
 arches = ["aarch64"]
 early_arches = ["aarch64"]
 description = "Allwinner MMC0 SD card (PINE A64 / Lichee Pi Zero V3s)"
 
 [[driver]]
 name = "sdhci"
-source = "kernel/drvmod/examples/sdhci.c"
+source = "kernel/drvmod/modules/sdhci.c"
 arches = ["riscv64"]
 early_arches = ["riscv64"]
 description = "PIO SDHCI SD card (SG2002 / BL808)"
 
 [[driver]]
 name = "ahci"
-source = "kernel/drvmod/examples/ahci.c"
+source = "kernel/drvmod/modules/ahci.c"
 arches = ["x86_64"]
 early_arches = ["x86_64"]
 description = "AHCI SATA (boot disk candidate)"
 
 [[driver]]
 name = "pc-spkr"
-source = "kernel/drvmod/examples/pc_spkr.c"
+source = "kernel/drvmod/modules/pc_spkr.c"
 arches = ["x86_64"]
 early_arches = ["x86_64"]
 description = "PC speaker"
 
 [[driver]]
 name = "cmos-rtc"
-source = "kernel/drvmod/examples/cmos_rtc.c"
+source = "kernel/drvmod/modules/cmos_rtc.c"
 arches = ["x86_64"]
 early_arches = ["x86_64"]
 description = "MC146818 CMOS RTC (x86_64 wall clock)"
 
 [[driver]]
 name = "virtio-net"
-source = "kernel/drvmod/examples/virtio_net.c"
+source = "kernel/drvmod/modules/virtio_net.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio network device"
 
 [[driver]]
 name = "virtio-gpu"
-source = "kernel/drvmod/examples/virtio_gpu.c"
+source = "kernel/drvmod/modules/virtio_gpu.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio GPU"
 
 [[driver]]
 name = "virtio-snd"
-source = "kernel/drvmod/examples/virtio_snd.c"
+source = "kernel/drvmod/modules/virtio_snd.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio sound device"
 
 [[driver]]
 name = "sunxi-codec"
-source = "kernel/drvmod/examples/sunxi_audio.c"
+source = "kernel/drvmod/modules/sunxi_audio.c"
 arches = ["aarch64"]
 description = "Allwinner internal codec PCM playback (PINE A64)"
 
 [[driver]]
 name = "rk817-codec"
-source = "kernel/drvmod/examples/rk817_audio.c"
+source = "kernel/drvmod/modules/rk817_audio.c"
 arches = ["aarch64"]
 description = "RK3566 I2S1 / RK817 headphone PCM (Quartz64 Zero)"
 
 [[driver]]
 name = "sg2002-audio"
-source = "kernel/drvmod/examples/sg2002_audio.c"
+source = "kernel/drvmod/modules/sg2002_audio.c"
 arches = ["riscv64"]
 description = "SG2002 internal DAC PCM with C906 DMA cache handoff"
 
 [[driver]]
 name = "vinput"
-source = "kernel/drvmod/examples/vinput.c"
+source = "kernel/drvmod/modules/vinput.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio input (keyboard/mouse)"
 
 [[driver]]
 name = "vinput-probe"
-source = "kernel/drvmod/examples/vinput_probe.c"
+source = "kernel/drvmod/probes/vinput_probe.c"
 arches = ["riscv64", "aarch64"]
 description = "virtio input prober"
 
 [[driver]]
 name = "abi-probe"
-source = "kernel/drvmod/examples/abi_probe.c"
+source = "kernel/drvmod/probes/abi_probe.c"
 arches = ["riscv64"]
 description = "Negative fixture: claims a mismatched A20_DRIVER_ABI and must be refused at load"
 
 [[driver]]
 name = "hda"
-source = "kernel/drvmod/examples/hda.c"
+source = "kernel/drvmod/modules/hda.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "Intel HDA audio"
 
 [[driver]]
 name = "nvme"
-source = "kernel/drvmod/examples/nvme.c"
+source = "kernel/drvmod/modules/nvme.c"
 arches = ["x86_64", "loongarch64"]
 description = "NVMe block device"
 
 [[driver]]
 name = "ps2"
-source = "kernel/drvmod/examples/ps2.c"
+source = "kernel/drvmod/modules/ps2.c"
 arches = ["x86_64"]
 description = "PS/2 keyboard/mouse controller"
 
 [[driver]]
 name = "tpm"
-source = "kernel/drvmod/examples/tpm.c"
+source = "kernel/drvmod/modules/tpm.c"
 arches = ["x86_64"]
 description = "TPM device"
 
 [[driver]]
 name = "e1000"
-source = "kernel/drvmod/examples/e1000.c"
+source = "kernel/drvmod/modules/e1000.c"
 arches = ["x86_64"]
 description = "Intel e1000 NIC"
 
 [[driver]]
 name = "vmsvga"
-source = "kernel/drvmod/examples/vmsvga.c"
+source = "kernel/drvmod/modules/vmsvga.c"
 arches = ["x86_64"]
 description = "VMware SVGA II GPU"
 
 [[driver]]
 name = "virtio-console"
-source = "kernel/drvmod/examples/virtio_console.c"
+source = "kernel/drvmod/modules/virtio_console.c"
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 description = "virtio-serial console port 0 as a CHAR device (/dev/vport0)"
 
 [[driver]]
 name = "virtio-rng"
-source = "kernel/drvmod/examples/virtio_rng.c"
+source = "kernel/drvmod/modules/virtio_rng.c"
 arches = ["riscv64", "x86_64"]
 description = "virtio-rng entropy source as a CHAR device (/dev/hwrng), feeding kernel/core/random.c"
 
 [[driver]]
 name = "xhci"
-source = "kernel/drvmod/examples/xhci.c"
+source = "kernel/drvmod/modules/xhci.c"
 arches = ["x86_64", "aarch64", "loongarch64"]
 description = "PCI xHCI USB host controller"
 
 [[driver]]
 name = "xhci-platform"
-source = "kernel/drvmod/examples/xhci_platform.c"
+source = "kernel/drvmod/modules/xhci_platform.c"
 arches = ["aarch64"]
 description = "Platform xHCI host controller with firmware-provided resources"
 
 [[driver]]
 name = "usb-hid"
-source = "kernel/drvmod/examples/usb_hid.c"
+source = "kernel/drvmod/modules/usb_hid.c"
 arches = ["x86_64", "aarch64", "loongarch64"]
 description = "USB HID class driver"
 
 [[driver]]
 name = "usb-storage"
-source = "kernel/drvmod/examples/usb_storage.c"
+source = "kernel/drvmod/modules/usb_storage.c"
 arches = ["x86_64", "aarch64", "loongarch64"]
 description = "USB mass-storage class driver"
 
 [[driver]]
 name = "usb-hub"
-source = "kernel/drvmod/examples/usb_hub.c"
+source = "kernel/drvmod/modules/usb_hub.c"
 arches = ["x86_64", "aarch64", "loongarch64"]
 description = "USB hub class driver"
 
 [[driver]]
 name = "r8169"
-source = "kernel/drvmod/examples/r8169.c"
+source = "kernel/drvmod/modules/r8169.c"
 arches = ["x86_64"]
 description = "Realtek RTL8168/8111 PCIe NIC (r8169 family)"
 
 [[driver]]
 name = "rtl8139"
-source = "kernel/drvmod/examples/rtl8139.c"
+source = "kernel/drvmod/modules/rtl8139.c"
 arches = ["x86_64"]
 description = "Realtek RTL8139 PCI NIC"
 
@@ -260,18 +260,18 @@ description = "Surface Laptop 7 WCN7850 PCIe transport and Wi-Fi device"
 
 [[driver]]
 name = "i2c-designware"
-source = "kernel/drvmod/examples/i2c-designware.c"
+source = "kernel/drvmod/modules/i2c-designware.c"
 arches = ["x86_64"]
 description = "DesignWare I2C controller"
 
 [[driver]]
 name = "i2c-hid"
-source = "kernel/drvmod/examples/i2c-hid.c"
+source = "kernel/drvmod/modules/i2c-hid.c"
 arches = ["x86_64"]
 description = "ACPI HID over I2C input"
 
 [[driver]]
 name = "rtw89-pci"
-source = "kernel/drvmod/examples/rtw89-pci.c"
+source = "kernel/drvmod/modules/rtw89-pci.c"
 arches = ["x86_64"]
 description = "RTL8852BE PCI and DMA transport"

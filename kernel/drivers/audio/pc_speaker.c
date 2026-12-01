@@ -1,29 +1,26 @@
 /*
- * PC speaker tone backend — drvmod module (x86_64).
- *
- * Migrated from kernel/drivers/audio/pc_speaker.c: the same driver_t
- * object is registered into the unified driver core through the framework
- * bridge (drv_driver_register), so userspace still reaches it through the
- * audio class (/dev/audioN).  Resource access is port I/O only
- * (drv_in8/drv_out8); no MMIO or IRQ is used.
+ * PC speaker tone backend (x86_64).
+ * Module packaging lives in kernel/drvmod/modules/pc_spkr.c.
  */
 
-#include "drvmod/drvmod.h"
-#include "drivers/audio/pc_speaker.h"
-
-A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
-                      A20_DRIVER_TYPE_AUDIO, "pc-speaker", A20_DRIVER_ABI, A20_DRIVER_RES_IOPORT,
-                      0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_FIXED,
-                                           A20_PLATFORM_VENDOR,
-                                           A20_DEVICE_PC_SPEAKER));
-
+#include "drivers/core/driver_register.h"
 #include "drivers/audio/audio_core.h"
 #include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_core.h"
+#include "drivers/core/driver_hwapi.h"
 #include "core/errno.h"
 #include "core/string.h"
 #include "core/lock.h"
+
+#if defined(A20_KERNEL_BUILD) && !defined(CONFIG_DRIVER_MODULE)
+#include "mm/slab.h"
+#define drv_alloc kmalloc
+#define drv_free kfree
+#define drv_in8 ioport_read8
+#define drv_out8 ioport_write8
+#define drv_mdelay mdelay
+#define drv_device_get_resource device_get_resource
+#endif
 
 #define PIT_INPUT_HZ 1193182U
 #define PC_SPEAKER_MIN_HZ ((PIT_INPUT_HZ + 0xffffU - 1U) / 0xffffU)
@@ -242,9 +239,4 @@ static driver_t pc_speaker_driver = {
     .class_type = DEV_CLASS_AUDIO,
 };
 
-uintptr_t DriverEntry(void)
-{
-    int r = drv_driver_register(&pc_speaker_driver);
-    drv_log("[PC-SPKR] driver registered in core: %d\n", r);
-    return r == 0 ? 0 : 1;
-}
+DRIVER_REGISTER(pc_speaker_driver);
