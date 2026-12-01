@@ -19,7 +19,9 @@
 #include "drivers/bus/pci_msix.h"
 #include "core/errno.h"
 #include "core/klog.h"
+#include "core/lock.h"
 #include "core/string.h"
+#include "mm/slab.h"
 
 /* One record per MSI-X function the kernel has programmed.  The table address
  * is resolved once, at enable time: the BARs are already assigned by then and
@@ -27,9 +29,8 @@
  * path does.  Records are keyed by the published device_t, whose address is
  * stable for as long as the function stays enumerated, so no part of the
  * enumeration record's private layout has to be visible here. */
-#define PCI_MSIX_MAX_FUNCTIONS 32
-
 typedef struct pci_msix_state {
+    struct pci_msix_state *next;
     device_t *dev;
     uint8_t  table_size;
     uint8_t  table_bir;
@@ -44,21 +45,23 @@ typedef struct pci_msix_state {
     uint16_t vector[PCI_MSIX_AFFINITY_VECTORS];
 } pci_msix_state_t;
 
-static pci_msix_state_t g_msix[PCI_MSIX_MAX_FUNCTIONS];
+static pci_msix_state_t *g_msix;
+static mutex_t g_msix_lock = MUTEX_INIT;
 
 /* IRQ-vector ownership is separate from the table state: a driver may call
  * pci_msix_disable() before remove returns, and the bus cleanup must still
  * find the range to return. */
 struct pci_msix_vectors {
+    struct pci_msix_vectors *next;
     device_t *dev;
     int base;
     unsigned count;
 };
-static struct pci_msix_vectors g_msix_vectors[PCI_MSIX_MAX_FUNCTIONS];
+static struct pci_msix_vectors *g_msix_vectors;
 static struct pci_msix_vectors g_msix_last_freed;
 static mutex_t g_msix_vectors_lock = MUTEX_INIT;
 
-static pci_msix_state_t *msix_state(device_t *dev, int create);
+static pci_msix_state_t *msix_state_locked(device_t *dev, int create);
 
 int __attribute__((weak)) arch_msix_message_address(uint32_t vector, int cpu,
                                                    uint32_t *addr_lo,
@@ -147,28 +150,36 @@ int pci_msix_capability(const device_t *dev, pci_msix_info_t *out)
     return 0;
 }
 
-static pci_msix_state_t *msix_state(device_t *dev, int create)
+static pci_msix_state_t *msix_state_locked(device_t *dev, int create)
 {
     if (!dev)
         return NULL;
 
-    int free_slot = -1;
-    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++) {
-        if (!g_msix[i].dev) {
-            if (free_slot < 0)
-                free_slot = i;
-            continue;
-        }
-        if (g_msix[i].dev == dev)
-            return &g_msix[i];
-    }
-    if (!create || free_slot < 0)
+    for (pci_msix_state_t *st = g_msix; st; st = st->next)
+        if (st->dev == dev)
+            return st;
+    if (!create)
         return NULL;
 
-    pci_msix_state_t *st = &g_msix[free_slot];
-    memset(st, 0, sizeof(*st));
+    pci_msix_state_t *st = kcalloc(1, sizeof(*st));
+    if (!st)
+        return NULL;
     st->dev = dev;
+    st->next = g_msix;
+    g_msix = st;
     return st;
+}
+
+static void msix_state_remove_locked(device_t *dev)
+{
+    for (pci_msix_state_t **at = &g_msix; *at; at = &(*at)->next) {
+        if ((*at)->dev != dev)
+            continue;
+        pci_msix_state_t *dead = *at;
+        *at = dead->next;
+        kfree(dead);
+        return;
+    }
 }
 
 static void msix_control_write(const device_t *dev, uint8_t offset,
@@ -200,16 +211,9 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
         return -EINVAL;
     }
 
-    pci_msix_state_t *st = msix_state(dev, 1);
-    if (!st) {
-        kerr("[MSI-X] %s: state table full (%d functions)\n",
-             dev->name, PCI_MSIX_MAX_FUNCTIONS);
-        return -ENOSPC;
-    }
-
-    /* Neither field names a table: the function, and there is nothing
-     * to program.  Saying so is the honest answer -- guessing BIR 0 here would
-     * write entries over whatever BAR0 happens to hold. */
+    /* Neither field names a table: there is nothing to program.  Saying so is
+     * the honest answer -- guessing BIR 0 here would write entries over
+     * whatever BAR0 happens to hold. */
     if (info.table_bir == 0 && info.table_offset == 0) {
         kinfo("[MSI-X] %s: capability names no table (Vector Control and "
               "Message Address Low both read zero); keeping the legacy "
@@ -224,6 +228,17 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
         return -EINVAL;
     }
 
+    uintptr_t mapping = (uintptr_t)pci_map_bar(dev, info.table_bir);
+    if (!mapping)
+        return -EIO;
+
+    mutex_lock(&g_msix_lock);
+    pci_msix_state_t *st = msix_state_locked(dev, 1);
+    if (!st) {
+        mutex_unlock(&g_msix_lock);
+        return -ENOMEM;
+    }
+
     /* Quiesce before touching anything: clearing Enable while a change is
      * half-written is exactly how a device ends up posting a message with a
      * stale data value. */
@@ -231,10 +246,9 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
                        PCI_MSIX_FUNCTION_MASK, PCI_MSIX_ENABLE);
 
     st->table_size = info.table_size;
-    uintptr_t mapping = (uintptr_t)pci_map_bar(dev, info.table_bir);
-    if (!mapping) return -EIO;
     st->table = mapping + info.table_offset;
     st->programed = 0;
+    mutex_unlock(&g_msix_lock);
 
     kinfo("[MSI-X] %s: capability at 0x%02x, table %u entries in BAR%u+0x%x "
           "(%s, pba BAR%u), %u requested\n",
@@ -248,17 +262,20 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
 
 int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
 {
-    pci_msix_state_t *st = msix_state(dev, 0);
-    if (!st || !st->table)
+    mutex_lock(&g_msix_lock);
+    pci_msix_state_t *st = msix_state_locked(dev, 0);
+    if (!st || !st->table || index >= st->table_size) {
+        mutex_unlock(&g_msix_lock);
         return -EINVAL;
-    if (index >= st->table_size)
-        return -EINVAL;
+    }
 
     uint32_t addr_lo, addr_hi;
     int r = arch_msix_message_address(vector, PCI_MSIX_CPU_BOOT, &addr_lo,
                                       &addr_hi);
-    if (r)
+    if (r) {
+        mutex_unlock(&g_msix_lock);
         return r;
+    }
 
     volatile uint32_t *entry = (volatile uint32_t *)
         (st->table + (uintptr_t)index * 16U);
@@ -267,8 +284,10 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
      * message for this vector, and it starts masked for the same reason the
      * table entry does: request_irq() is what unmasks either. */
     r = arch_msix_vector_setup(vector, PCI_MSIX_CPU_BOOT, 1);
-    if (r)
+    if (r) {
+        mutex_unlock(&g_msix_lock);
         return r;
+    }
 
     writel(addr_lo, (volatile void *)&entry[0]);
     writel(addr_hi, (volatile void *)&entry[1]);
@@ -287,6 +306,7 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
              "table\n",
              dev->name, index, entry[0], entry[1], entry[2], entry[3],
              addr_lo, addr_hi, vector, PCI_MSIX_ENTRY_MASK);
+        mutex_unlock(&g_msix_lock);
         return -EIO;
     }
 
@@ -296,12 +316,13 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
         st->vector[index] = (uint16_t)vector;
         st->target_cpu[index] = PCI_MSIX_CPU_BOOT;
     }
+    mutex_unlock(&g_msix_lock);
     return 0;
 }
 
-void pci_msix_set_vector_mask(device_t *dev, unsigned index, int masked)
+static void msix_set_vector_mask_state(pci_msix_state_t *st, unsigned index,
+                                       int masked)
 {
-    pci_msix_state_t *st = msix_state(dev, 0);
     if (!st || !st->table || index >= st->table_size)
         return;
 
@@ -320,6 +341,13 @@ void pci_msix_set_vector_mask(device_t *dev, unsigned index, int masked)
     *ctrl = value;
 }
 
+void pci_msix_set_vector_mask(device_t *dev, unsigned index, int masked)
+{
+    mutex_lock(&g_msix_lock);
+    msix_set_vector_mask_state(msix_state_locked(dev, 0), index, masked);
+    mutex_unlock(&g_msix_lock);
+}
+
 int pci_msix_commit(device_t *dev)
 {
     pci_msix_info_t info;
@@ -327,9 +355,12 @@ int pci_msix_commit(device_t *dev)
     if (r)
         return r;
 
-    pci_msix_state_t *st = msix_state(dev, 0);
-    if (!st || !st->programed)
+    mutex_lock(&g_msix_lock);
+    pci_msix_state_t *st = msix_state_locked(dev, 0);
+    if (!st || !st->programed) {
+        mutex_unlock(&g_msix_lock);
         return -EINVAL;
+    }
 
     msix_control_write(dev, info.cap_offset,
                        PCI_MSIX_ENABLE, PCI_MSIX_FUNCTION_MASK);
@@ -344,19 +375,19 @@ int pci_msix_commit(device_t *dev)
         if (*ctrl & PCI_MSIX_ENTRY_MASK) {
             kerr("[MSI-X] %s: entry %u is still masked after unmasking; "
                  "not enabling the function\n", dev->name, i);
+            mutex_unlock(&g_msix_lock);
             pci_msix_disable(dev);
             return -EIO;
         }
     }
     kinfo("[MSI-X] %s: enabled, %u vector(s) armed\n", dev->name,
           st->programed);
+    mutex_unlock(&g_msix_lock);
     return 0;
 }
 
 void pci_msix_disable(device_t *dev)
 {
-    pci_msix_state_t *st = msix_state(dev, 0);
-
     /* A function can leave firmware with MSI-X enabled even though no A20OS
      * driver ever called pci_msix_enable(), so the capability must still be
      * cleared when st is NULL.  Mask the whole function first, then clear
@@ -366,22 +397,21 @@ void pci_msix_disable(device_t *dev)
     if (pci_msix_capability(dev, &info) == 0)
         msix_control_write(dev, info.cap_offset,
                            PCI_MSIX_FUNCTION_MASK, PCI_MSIX_ENABLE);
-    if (!st)
-        return;
-
-    for (unsigned i = 0; i < st->programed && i < st->table_size; i++)
-        pci_msix_set_vector_mask(dev, i, 1);
-
-    st->table = 0;
-    st->programed = 0;
-    st->dev = NULL;
+    mutex_lock(&g_msix_lock);
+    pci_msix_state_t *st = msix_state_locked(dev, 0);
+    if (st) {
+        for (unsigned i = 0; i < st->programed && i < st->table_size; i++)
+            msix_set_vector_mask_state(st, i, 1);
+        msix_state_remove_locked(dev);
+    }
+    mutex_unlock(&g_msix_lock);
 }
 
-static struct pci_msix_vectors *pci_msix_vector_owner(device_t *dev)
+static struct pci_msix_vectors **pci_msix_vector_link(device_t *dev)
 {
-    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++)
-        if (g_msix_vectors[i].dev == dev)
-            return &g_msix_vectors[i];
+    for (struct pci_msix_vectors **at = &g_msix_vectors; *at; at = &(*at)->next)
+        if ((*at)->dev == dev)
+            return at;
     return NULL;
 }
 
@@ -390,23 +420,19 @@ int pci_msix_alloc_vectors(device_t *dev, unsigned count, int *base_out)
     if (!dev || !base_out || !count)
         return -EINVAL;
     mutex_lock(&g_msix_vectors_lock);
-    if (pci_msix_vector_owner(dev)) {
+    if (pci_msix_vector_link(dev)) {
         mutex_unlock(&g_msix_vectors_lock);
         return -EBUSY;
     }
-    struct pci_msix_vectors *slot = NULL;
-    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++)
-        if (!g_msix_vectors[i].dev) {
-            slot = &g_msix_vectors[i];
-            break;
-        }
+    struct pci_msix_vectors *slot = kcalloc(1, sizeof(*slot));
     if (!slot) {
         mutex_unlock(&g_msix_vectors_lock);
-        return -ENOSPC;
+        return -ENOMEM;
     }
     int base = irq_alloc_vectors(count);
     if (base < 0) {
         mutex_unlock(&g_msix_vectors_lock);
+        kfree(slot);
         return base;
     }
     bool reused = g_msix_last_freed.dev == dev &&
@@ -415,8 +441,9 @@ int pci_msix_alloc_vectors(device_t *dev, unsigned count, int *base_out)
     if (reused)
         g_msix_last_freed = (struct pci_msix_vectors){0};
     *slot = (struct pci_msix_vectors){
-        .dev = dev, .base = base, .count = count,
+        .next = g_msix_vectors, .dev = dev, .base = base, .count = count,
     };
+    g_msix_vectors = slot;
     *base_out = base;
     kinfo("[MSI-X] %s: vectors %d..%d allocated reused=%d\n",
           dev->name ? dev->name : "?", base,
@@ -428,16 +455,20 @@ int pci_msix_alloc_vectors(device_t *dev, unsigned count, int *base_out)
 void pci_msix_free_vectors(device_t *dev)
 {
     mutex_lock(&g_msix_vectors_lock);
-    struct pci_msix_vectors *slot = pci_msix_vector_owner(dev);
-    if (!slot) {
+    struct pci_msix_vectors **link = pci_msix_vector_link(dev);
+    if (!link) {
         mutex_unlock(&g_msix_vectors_lock);
         return;
     }
+    struct pci_msix_vectors *slot = *link;
+    *link = slot->next;
     int base = slot->base;
     unsigned count = slot->count;
     irq_free_vectors((uint32_t)base, count);
-    g_msix_last_freed = *slot;
-    *slot = (struct pci_msix_vectors){0};
+    g_msix_last_freed = (struct pci_msix_vectors){
+        .dev = dev, .base = base, .count = count,
+    };
+    kfree(slot);
     kinfo("[MSI-X] %s: vectors %d..%d freed\n",
           dev && dev->name ? dev->name : "?", base,
           base + (int)count - 1);
@@ -458,23 +489,30 @@ int pci_msix_get_affinity(device_t *dev, unsigned index, int *cpu)
 {
     if (!cpu)
         return -EINVAL;
-    pci_msix_state_t *st = msix_state(dev, 0);
-    if (!st || index >= st->programed)
+    mutex_lock(&g_msix_lock);
+    pci_msix_state_t *st = msix_state_locked(dev, 0);
+    if (!st || index >= st->programed) {
+        mutex_unlock(&g_msix_lock);
         return -ENOENT;
-    if (index >= PCI_MSIX_AFFINITY_VECTORS)
+    }
+    if (index >= PCI_MSIX_AFFINITY_VECTORS) {
+        mutex_unlock(&g_msix_lock);
         return -ERANGE;
+    }
     *cpu = st->target_cpu[index];
+    mutex_unlock(&g_msix_lock);
     return 0;
 }
 
-int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu)
+static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
+                                    int cpu)
 {
-    pci_msix_state_t *st = msix_state(dev, 0);
     if (!st || !st->table || index >= st->programed)
         return -EINVAL;
     if (index >= PCI_MSIX_AFFINITY_VECTORS)
         return -ERANGE;
 
+    device_t *dev = st->dev;
     uint32_t vector = st->vector[index];
     int from_cpu = st->target_cpu[index];
     if (from_cpu == cpu)
@@ -511,7 +549,7 @@ int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu)
      * two writes would be aimed at a CPU whose controller entry is still
      * masked, and a message into a masked vector is lost, not queued. */
     if (was_unmasked)
-        pci_msix_set_vector_mask(dev, index, 1);
+        msix_set_vector_mask_state(st, index, 1);
 
     writel(addr_lo, (volatile void *)&entry[0]);
     writel(addr_hi, (volatile void *)&entry[1]);
@@ -536,7 +574,7 @@ int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu)
                      "(%d); the vector stays masked\n",
                      dev->name, index, vector, from_cpu, back);
             } else {
-                pci_msix_set_vector_mask(dev, index, 0);
+                msix_set_vector_mask_state(st, index, 0);
             }
         }
         return -EIO;
@@ -552,7 +590,7 @@ int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu)
                  "masked\n", dev->name, index, vector, cpu, r);
             return r;
         }
-        pci_msix_set_vector_mask(dev, index, 0);
+        msix_set_vector_mask_state(st, index, 0);
     }
 
     /* The vector may only be left behind on the CPU it used to point at:
@@ -566,6 +604,14 @@ int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu)
     return 0;
 }
 
+int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu)
+{
+    mutex_lock(&g_msix_lock);
+    int r = msix_set_affinity_locked(msix_state_locked(dev, 0), index, cpu);
+    mutex_unlock(&g_msix_lock);
+    return r;
+}
+
 int pci_msix_set_all_affinity(int cpu)
 {
     if (cpu < 0 || cpu >= arch_irq_msix_cpu_count()) {
@@ -576,13 +622,11 @@ int pci_msix_set_all_affinity(int cpu)
 
     int first_error = 0;
     unsigned moved = 0;
-    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++) {
-        pci_msix_state_t *st = &g_msix[i];
-        if (!st->dev)
-            continue;
+    mutex_lock(&g_msix_lock);
+    for (pci_msix_state_t *st = g_msix; st; st = st->next) {
         for (unsigned index = 0; index < st->programed &&
                                 index < PCI_MSIX_AFFINITY_VECTORS; index++) {
-            int r = pci_msix_set_affinity(st->dev, index, cpu);
+            int r = msix_set_affinity_locked(st, index, cpu);
             if (r) {
                 if (!first_error)
                     first_error = r;
@@ -594,6 +638,7 @@ int pci_msix_set_all_affinity(int cpu)
                 moved++;
         }
     }
+    mutex_unlock(&g_msix_lock);
     if (first_error)
         return first_error;
     kinfo("[MSI-X] affinity: %u vector(s) now target cpu %d\n", moved, cpu);
@@ -604,10 +649,8 @@ unsigned pci_msix_affinity_snapshot(pci_msix_affinity_entry_t *out,
                                     unsigned max)
 {
     unsigned total = 0;
-    for (int i = 0; i < PCI_MSIX_MAX_FUNCTIONS; i++) {
-        pci_msix_state_t *st = &g_msix[i];
-        if (!st->dev)
-            continue;
+    mutex_lock(&g_msix_lock);
+    for (pci_msix_state_t *st = g_msix; st; st = st->next) {
         for (unsigned index = 0; index < st->programed &&
                                 index < PCI_MSIX_AFFINITY_VECTORS; index++) {
             if (total < max && out) {
@@ -619,5 +662,6 @@ unsigned pci_msix_affinity_snapshot(pci_msix_affinity_entry_t *out,
             total++;
         }
     }
+    mutex_unlock(&g_msix_lock);
     return total;
 }

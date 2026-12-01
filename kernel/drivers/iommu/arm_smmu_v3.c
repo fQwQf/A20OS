@@ -25,6 +25,9 @@
 #include "mm/slab.h"
 #include "firmware/acpi.h"
 #include "drivers/iommu.h"
+#include "drivers/bus/pci_bus.h"
+#include "drivers/core/dma_mapping.h"
+#include "drivers/core/driver_core.h"
 #include "cpu.h"
 
 #define SMMU_IDR0               0x000
@@ -431,6 +434,10 @@ static int smmu_attach_device(uint32_t pci_id, int owner)
         void *ttbr;
         uint64_t ttbr_pa = smmu_alloc(PAGE_SIZE, &ttbr);
         if (!cd_pa || !ttbr_pa) {
+            if (cd_pa)
+                pfa_free_page(phys_to_pfn(cd_pa & SMMU_PAGE_MASK));
+            if (ttbr_pa)
+                pfa_free_page(phys_to_pfn(ttbr_pa & SMMU_PAGE_MASK));
             kfree(domain);
             ret = -ENOMEM;
             goto out;
@@ -724,11 +731,234 @@ static int smmu_fault_poll(uint32_t pci_id, int owner,
     return 0;
 }
 
+struct smmu_kernel_requester {
+    struct smmu_kernel_requester *next;
+    uint32_t pci_id;
+};
+
+struct smmu_kernel_domain {
+    device_t *device;
+    uint32_t pci_id;
+    int owner;
+    bool attached;
+};
+
+static int g_smmu_native_owner = -1;
+static struct smmu_kernel_requester *g_smmu_kernel_requesters;
+
+static bool smmu_kernel_reserved_locked(uint32_t pci_id)
+{
+    for (struct smmu_kernel_requester *r = g_smmu_kernel_requesters; r;
+         r = r->next)
+        if (r->pci_id == pci_id)
+            return true;
+    return false;
+}
+
+static void smmu_kernel_unreserve_locked(uint32_t pci_id)
+{
+    for (struct smmu_kernel_requester **at = &g_smmu_kernel_requesters; *at;
+         at = &(*at)->next) {
+        if ((*at)->pci_id != pci_id)
+            continue;
+        struct smmu_kernel_requester *dead = *at;
+        *at = dead->next;
+        kfree(dead);
+        return;
+    }
+}
+
+static void smmu_free_table(uint64_t pa, int level)
+{
+    uint64_t *table = smmu_phys_to_virt(pa);
+    if (!table)
+        return;
+    if (level > 0) {
+        for (unsigned i = 0; i < 512; i++)
+            if (table[i] & SMMU_PTE_TABLE)
+                smmu_free_table(table[i] & SMMU_PAGE_MASK, level - 1);
+    }
+    pfa_free_page(phys_to_pfn(pa & SMMU_PAGE_MASK));
+}
+
+static void smmu_destroy_domain(int owner)
+{
+    struct smmu_domain **link = &g_smmu.domains;
+    while (*link && (*link)->owner != owner)
+        link = &(*link)->next;
+    struct smmu_domain *domain = *link;
+    if (!domain)
+        return;
+    *link = domain->next;
+    while (domain->requesters) {
+        struct smmu_requester *dead = domain->requesters;
+        domain->requesters = dead->next;
+        kfree(dead);
+    }
+    while (domain->iova) {
+        struct smmu_iova *dead = domain->iova;
+        domain->iova = dead->next;
+        kfree(dead);
+    }
+    if (domain->ttbr_pa)
+        smmu_free_table(domain->ttbr_pa, 3);
+    if (domain->cd_pa)
+        pfa_free_page(phys_to_pfn(domain->cd_pa & SMMU_PAGE_MASK));
+    kfree(domain);
+}
+
+static bool smmu_requester_in_use_locked(uint32_t pci_id)
+{
+    for (struct smmu_domain *d = g_smmu.domains; d; d = d->next)
+        for (struct smmu_requester *r = d->requesters; r; r = r->next)
+            if (r->requester == pci_id)
+                return true;
+    return false;
+}
+
+static int smmu_kernel_map(void *opaque, uint64_t physical,
+                           enum driver_dma_direction direction,
+                           uint64_t *address, bool *needs_unmap)
+{
+    (void)direction;
+    struct smmu_kernel_domain *context = opaque;
+    if (!address || (physical & (PAGE_SIZE - 1U)))
+        return -EINVAL;
+    pfn_t pfn = phys_to_pfn(physical);
+    if (pfn == PFN_NONE)
+        return -EINVAL;
+    uint64_t iova = 0;
+    int ret = smmu_map_pages(context->pci_id, context->owner, &pfn, 1, &iova);
+    if (ret)
+        return ret;
+    *address = iova;
+    if (needs_unmap)
+        *needs_unmap = true;
+    return 0;
+}
+
+static int smmu_kernel_unmap(void *opaque, uint64_t address,
+                             enum driver_dma_direction direction)
+{
+    (void)direction;
+    struct smmu_kernel_domain *context = opaque;
+    return smmu_unmap_pages(context->pci_id, context->owner, address, 1);
+}
+
+static int smmu_kernel_deactivate(void *opaque)
+{
+    struct smmu_kernel_domain *context = opaque;
+    if (pci_cfg_read16(context->device, 0x04) & 4)
+        return -EBUSY;
+    if (!context->attached)
+        return 0;
+    int ret = smmu_detach_device(context->pci_id, context->owner);
+    if (!ret)
+        context->attached = false;
+    return ret;
+}
+
+static void smmu_kernel_release(void *opaque)
+{
+    struct smmu_kernel_domain *context = opaque;
+    if (!context)
+        return;
+    if (context->attached)
+        (void)smmu_detach_device(context->pci_id, context->owner);
+    mutex_lock(&g_smmu.lock);
+    smmu_destroy_domain(context->owner);
+    smmu_kernel_unreserve_locked(context->pci_id);
+    mutex_unlock(&g_smmu.lock);
+    kfree(context);
+}
+
 static int smmu_domain_alloc(struct device *dev, struct driver_dma_domain **out)
 {
-    (void)dev;
-    (void)out;
-    return -EOPNOTSUPP;
+    if (!out)
+        return -EINVAL;
+    *out = NULL;
+    if (!dev)
+        return -EINVAL;
+    if (!g_smmu.ready)
+        return -ENODEV;
+    if (dev->user_owned)
+        return -EBUSY;
+    uint16_t segment = 0;
+    unsigned bus, slot, function;
+    int ret = pci_device_location_segment(dev, &segment, &bus, &slot,
+                                          &function);
+    if (ret)
+        return ret;
+    if (bus > 255 || slot > 31 || function > 7)
+        return -EINVAL;
+    uint16_t requester = (uint16_t)((bus << 8) | (slot << 3) | function);
+    uint32_t pci_id = iommu_pci_id(segment, requester);
+    uint16_t sid = 0;
+    ret = smmu_route_lookup(pci_id, &sid);
+    if (ret)
+        return ret;
+    if (pci_cfg_read16(dev, 0x04) & 4)
+        return -EBUSY;
+
+    struct smmu_kernel_domain *context = kcalloc(1, sizeof(*context));
+    struct smmu_kernel_requester *req = kcalloc(1, sizeof(*req));
+    if (!context || !req) {
+        kfree(context);
+        kfree(req);
+        return -ENOMEM;
+    }
+    mutex_lock(&g_smmu.lock);
+    if (smmu_requester_in_use_locked(pci_id) ||
+        smmu_kernel_reserved_locked(pci_id)) {
+        mutex_unlock(&g_smmu.lock);
+        kfree(context);
+        kfree(req);
+        return -EBUSY;
+    }
+    if (g_smmu_native_owner == (int)0x80000000U) {
+        mutex_unlock(&g_smmu.lock);
+        kfree(context);
+        kfree(req);
+        return -ENOSPC;
+    }
+    req->pci_id = pci_id;
+    req->next = g_smmu_kernel_requesters;
+    g_smmu_kernel_requesters = req;
+    context->owner = --g_smmu_native_owner;
+    context->pci_id = pci_id;
+    context->device = dev;
+    mutex_unlock(&g_smmu.lock);
+
+    ret = smmu_attach_device(pci_id, context->owner);
+    if (ret) {
+        mutex_lock(&g_smmu.lock);
+        smmu_destroy_domain(context->owner);
+        smmu_kernel_unreserve_locked(pci_id);
+        mutex_unlock(&g_smmu.lock);
+        kfree(context);
+        return ret;
+    }
+    context->attached = true;
+
+    const struct driver_dma_managed_ops ops = {
+        .map_page = smmu_kernel_map,
+        .unmap_page = smmu_kernel_unmap,
+        .deactivate = smmu_kernel_deactivate,
+        .release = smmu_kernel_release,
+    };
+    struct driver_dma_domain *domain = NULL;
+    ret = driver_dma_domain_create_managed(dev, &ops, context, &domain);
+    if (ret) {
+        (void)smmu_detach_device(pci_id, context->owner);
+        mutex_lock(&g_smmu.lock);
+        smmu_destroy_domain(context->owner);
+        smmu_kernel_unreserve_locked(pci_id);
+        mutex_unlock(&g_smmu.lock);
+        kfree(context);
+        return ret;
+    }
+    *out = domain;
+    return 0;
 }
 
 static bool smmu_routes(uint32_t pci_id)

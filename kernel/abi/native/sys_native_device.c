@@ -565,7 +565,7 @@ int64_t sys_a20_device_map_resource(const a20_syscall_args_t *args)
         return r;
     uint64_t va = 0;
     int ret = device_cap_map_resource(entry.object, cur->mm, (int)kargs.index,
-                                      kargs.prot, &va);
+                                      kargs.prot, cur->pid, &va);
     a20_object_release(entry.object, entry.type);
     if (ret < 0)
         return a20_device_cap_error(ret);

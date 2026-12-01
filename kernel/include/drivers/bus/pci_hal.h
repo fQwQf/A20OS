@@ -46,5 +46,7 @@ int pci_bridge_mmio_window(uint16_t segment, int bus, uint64_t host_base,
 /* Pure mapping/policy check; never touches device registers or assigns a BAR. */
 int arch_pci_bar_reachable(uint64_t base, uint64_t size);
 int arch_pci_intx_irq(int bus, int dev, int func, int pin);
+int arch_pci_intx_irq_segment(uint16_t segment, int bus, int dev, int func,
+                              int pin);
 
 #endif

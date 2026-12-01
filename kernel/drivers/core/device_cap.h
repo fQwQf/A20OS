@@ -50,7 +50,8 @@ int device_cap_get_resource(struct a20_device_cap *cap, uint32_t type,
                             int index, resource_t *out);
 /* Map resource[index] (an MMIO resource) into the caller address space. */
 int device_cap_map_resource(struct a20_device_cap *cap, struct mm_struct *mm,
-                            int index, uint32_t prot, uint64_t *out_va);
+                            int index, uint32_t prot, int owner_pid,
+                            uint64_t *out_va);
 /* Bind IRQ resource[index] to an event queue. */
 int device_cap_bind_irq(struct a20_device_cap *cap, int index,
                         struct a20_eventq *queue, uint64_t user_data,

@@ -72,16 +72,16 @@ int klog_write_ex(int level, const char *fmt, ...)
     return 0;
 }
 
-/* One type-1 bridge at 00:01.0 in segment 0 and 1 with different memory
- * windows.  Register values carry the address bits in [31:20] at [15:4], as
- * real PCI bridge windows do. */
+/* One type-1 bridge at 00:01.0 in segment 0 and 1 with different multi-MiB
+ * memory windows; segment 3 exposes a 64-bit prefetchable window above 4 GiB
+ * alongside a fallback 32-bit window.  Reads require dword alignment like real
+ * ECAM: memory base is [15:0] and memory limit is [31:16] of dword 0x20. */
 static uint32_t fake_bridge_read(uint16_t segment, int bus, int dev, int func,
                                  uint32_t reg)
 {
-    if (bus != 0 || dev != 1 || func != 0 ||
-        (segment != 0 && segment != 1))
+    if ((reg & 3U) || bus != 0 || dev != 1 || func != 0 ||
+        (segment != 0 && segment != 1 && segment != 3 && segment != 4))
         return 0xffffffffU;
-    uint32_t window = segment ? 0x3000U : 0x2000U;
     switch (reg) {
     case 0:
         return 0x12345678U;
@@ -90,8 +90,31 @@ static uint32_t fake_bridge_read(uint16_t segment, int bus, int dev, int func,
     case 0x18:
         return (0x10U << 8) | (0x1fU << 16); /* secondary..subordinate */
     case 0x20:
-    case 0x22:
-        return window;
+        if (segment == 0)
+            return 0x2000U | (0x2030U << 16); /* 0x20000000..0x203fffff */
+        if (segment == 1)
+            return 0x3000U | (0x30f0U << 16); /* 0x30000000..0x30ffffff */
+        if (segment == 4)
+            return 0x4000U | (0x4070U << 16); /* fallback 32-bit window */
+        return 0;
+    case 0x24:
+        if (segment == 3)
+            return 0x1001U | (0x11f1U << 16); /* 64-bit prefetchable cap (bit 0) */
+        if (segment == 4)
+            return 0x0001U | (0x0ff1U << 16); /* above 4 GiB prefetchable */
+        return 0;
+    case 0x28:
+        if (segment == 3)
+            return 0x10U;
+        if (segment == 4)
+            return 0x20U;
+        return 0;
+    case 0x2c:
+        if (segment == 3)
+            return 0x10U;
+        if (segment == 4)
+            return 0x20U;
+        return 0;
     default:
         return 0;
     }
@@ -125,11 +148,21 @@ int main(void)
     assert(!pci_bridge_mmio_window(1, 0x11, 0x10000000ULL, 0x40000000ULL,
                                    fake_bridge_read, &window_base,
                                    &window_length));
-    assert(window_base == 0x30000000ULL && window_length == 0x100000ULL);
+    assert(window_base == 0x30000000ULL && window_length == 0x01000000ULL);
     assert(!pci_bridge_mmio_window(0, 0x11, 0x10000000ULL, 0x40000000ULL,
                                    fake_bridge_read, &window_base,
                                    &window_length));
-    assert(window_base == 0x20000000ULL && window_length == 0x100000ULL);
+    assert(window_base == 0x20000000ULL && window_length == 0x00400000ULL);
+    assert(!pci_bridge_mmio_window(3, 0x11, 0x1000000000ULL, 0x100000000ULL,
+                                   fake_bridge_read, &window_base,
+                                   &window_length));
+    assert(window_base == 0x1010000000ULL && window_length == 0x02000000ULL);
+    /* A 64-bit prefetchable window outside a 32-bit host aperture must not
+     * mask an in-range 32-bit non-prefetchable bridge window. */
+    assert(!pci_bridge_mmio_window(4, 0x11, 0x10000000ULL, 0x40000000ULL,
+                                   fake_bridge_read, &window_base,
+                                   &window_length));
+    assert(window_base == 0x40000000ULL && window_length == 0x00800000ULL);
     assert(pci_bridge_mmio_window(2, 0x11, 0x10000000ULL, 0x40000000ULL,
                                   fake_bridge_read, &window_base,
                                   &window_length) == -ENODEV);
