@@ -99,7 +99,7 @@ int   drv_register_isr(uint32_t irq, void (*isr)(void *ctx), void *ctx);
 void  drv_unregister_isr(uint32_t irq, void *ctx);
 
 /* ---- unified driver core bridge (module class drivers) ----
- * A module registers a full driver_t (kernel/drivers/core/driver_core.h)
+ * A module registers a full driver_t (kernel/include/drivers/core/driver_core.h)
  * into the kernel's unified driver model; probe/remove/class_ops live in
  * module memory and are called through the core like built-in drivers. */
 int   drv_driver_register(void *drv);

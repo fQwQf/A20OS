@@ -79,7 +79,7 @@ def main():
         "core/timer.h": '#pragma once\n#include "core/types.h"\n#define MS_TO_TICKS(ms) ((uint64_t)(ms))\n#define TICKS_PER_SEC 1000\nuint64_t timer_get_ticks(void);\n',
         "proc/proc.h": '#pragma once\n#include "core/types.h"\nvoid proc_sleep_until(uint64_t wake_time);\n',
         "drivers/bus/platform_bus.h": '#pragma once\n#include "core/types.h"\ntypedef struct platform_device platform_device_t;\n',
-        "drivers/core/driver_hwapi.h": '#pragma once\n#include "core/types.h"\n#include "drivers/core/dma_buffer.h"\n#include "core/defs.h"\n#define ALIGNED(n) __attribute__((aligned(n)))\n#define DMA_MASK_32BIT 0xffffffffULL\nint dma_set_mask(struct device*,uint64_t);\nvoid dma_sync_for_device(void*,size_t);\nvoid dma_sync_for_cpu(void*,size_t);\nvoid udelay(unsigned);\n',
+        "drivers/core/driver_hwapi.h": '#pragma once\n#include "core/types.h"\n#include "drivers/dma/dma_buffer.h"\n#include "core/defs.h"\n#define ALIGNED(n) __attribute__((aligned(n)))\n#define DMA_MASK_32BIT 0xffffffffULL\nint dma_set_mask(struct device*,uint64_t);\nvoid dma_sync_for_device(void*,size_t);\nvoid dma_sync_for_cpu(void*,size_t);\nvoid udelay(unsigned);\n',
     }
     for filename, content in files.items():
         path = includes / filename

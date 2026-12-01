@@ -1,4 +1,4 @@
-#include "drivers/core/machine_profile.h"
+#include "drivers/platform/machine_profile.h"
 #include "boot/context.h"
 #include "core/arch.h"
 #include "core/bootargs.h"

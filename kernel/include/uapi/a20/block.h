@@ -31,7 +31,7 @@ typedef __UINT64_TYPE__ a20_blk_u64;
  * block file is the only way to reach a driver's capacity and flush ops
  * without a filesystem on top (fsync(2) on a raw device node has no vnode,
  * so vfs_fsync_vfile() has nothing to sync and returns success without ever
- * asking the driver).  kernel/drivers/core/driver_class.h aliases its
+ * asking the driver).  kernel/include/drivers/core/driver_class.h aliases its
  * internal BLK_IOCTL_* names onto these, so there is one value per request. */
 
 #define A20_BLK_IOCTL_GET_CAPACITY 0x1001U

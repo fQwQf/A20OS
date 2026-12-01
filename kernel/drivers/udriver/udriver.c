@@ -1,6 +1,6 @@
 /*
  * A20OS user-space driver (udriver) support — kernel side.
- * See kernel/include/drivers/core/udriver.h for the design.
+ * See kernel/include/drivers/udriver/udriver.h for the design.
  */
 #include "core/types.h"
 #include "core/errno.h"
@@ -15,7 +15,7 @@
 #include "mm/vmo.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/iommu.h"
-#include "drivers/core/udriver.h"
+#include "drivers/udriver/udriver.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/pci_bus.h"
 #include "drivers/driver_descriptor.h"

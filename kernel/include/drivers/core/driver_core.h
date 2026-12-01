@@ -361,7 +361,7 @@ typedef struct driver_resource_claim driver_resource_claim_t;
  * Manual claims survive unbind and must be released explicitly, exactly once.
  * The owner pin protects storage, not a live binding: callers must serialize
  * admission with their device's stopping/removal state.
- * All MMIO claims also reject storage protected by drivers/core/memory.h.
+ * All MMIO claims also reject storage protected by drivers/dma/memory.h.
  * This is not a physical-page reservation, allocator or CPU access revocation;
  * raw architecture mapping/port access does not participate automatically. */
 int driver_resource_request(device_t *owner, const resource_t *,

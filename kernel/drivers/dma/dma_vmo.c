@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef CONFIG_MCU
-#include "drivers/core/dma_mapping.h"
-#include "drivers/core/dma_mapping_internal.h"
+#include "drivers/dma/dma_mapping.h"
+#include "drivers/dma/dma_mapping_internal.h"
 #include "mm/vmo.h"
 #include "mm/slab.h"
 #include "core/errno.h"

@@ -22,7 +22,7 @@
 #include "firmware/acpi.h"
 #include "drivers/iommu.h"
 #include "drivers/bus/pci_bus.h"
-#include "drivers/core/dma_mapping.h"
+#include "drivers/dma/dma_mapping.h"
 #include "drivers/core/driver_core.h"
 
 #define VTD_CAP_REG          0x08

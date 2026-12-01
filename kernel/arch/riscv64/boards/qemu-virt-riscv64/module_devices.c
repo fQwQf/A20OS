@@ -1,5 +1,5 @@
 #include "../../../common/module_devices.h"
-#include "drivers/core/udriver.h"
+#include "drivers/udriver/udriver.h"
 
 static const char rtc_id[] = "google,goldfish-rtc";
 static const char virtio_id[] = "virtio,mmio";

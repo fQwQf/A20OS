@@ -1,5 +1,5 @@
 #include "../../../common/module_devices.h"
-#include "drivers/core/udriver.h"
+#include "drivers/udriver/udriver.h"
 static const char virtio_id[] = "virtio,mmio";
 static const fw_static_property_t properties[] = {
     {"compatible", {virtio_id, sizeof(virtio_id), FW_ORDER_NATIVE}},

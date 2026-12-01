@@ -12,7 +12,7 @@
 #include "mm/elf.h"
 #include "ipc/ipc.h"
 #include "ipc/handle_table.h"
-#include "drivers/core/device_cap.h"
+#include "drivers/udriver/device_cap.h"
 
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
 

@@ -28,7 +28,7 @@
 #include "ipc/ipc.h"
 #include "proc/proc.h"
 #include "ipc/objstats.h"
-#include "drivers/core/device_cap.h"
+#include "drivers/udriver/device_cap.h"
 #include "mm/frame.h"
 #include "core/bootargs.h"
 

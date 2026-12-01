@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef CONFIG_MCU
-#include "drivers/core/memory.h"
+#include "drivers/dma/memory.h"
 #include "core/errno.h"
 #include "core/klog.h"
 #include "mm/frame.h"

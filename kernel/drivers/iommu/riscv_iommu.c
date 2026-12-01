@@ -26,7 +26,7 @@
 #include "drivers/iommu/riscv_iommu.h"
 #include "drivers/iommu/riscv_iommu_internal.h"
 #include "drivers/iommu.h"
-#include "drivers/core/dma_mapping.h"
+#include "drivers/dma/dma_mapping.h"
 #include "drivers/iommu/iova.h"
 #include "drivers/core/fence.h"
 #include "core/errno.h"

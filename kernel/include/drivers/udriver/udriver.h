@@ -21,7 +21,7 @@
 #define _DRIVERS_CORE_UDRIVER_H
 
 #include "core/types.h"
-#include "drivers/core/udriver_policy.h"
+#include "drivers/udriver/udriver_policy.h"
 
 struct mm_struct;
 struct a20_eventq;

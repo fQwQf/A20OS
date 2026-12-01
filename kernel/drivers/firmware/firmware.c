@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef CONFIG_MCU
-#include "drivers/core/firmware.h"
+#include "drivers/firmware/firmware.h"
 #include "core/errno.h"
 #include "core/refcount.h"
 #include "core/string.h"

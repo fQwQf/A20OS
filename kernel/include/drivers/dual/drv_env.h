@@ -36,7 +36,7 @@ static inline void drv_mmio_unmap(uint64_t va, uint64_t size)
 #include "liba20rt/a20_sdk.h"
 
 /* User placement: the kernel maps the whitelisted window into the driver
- * task (PFNMAP) via the udriver contract (kernel/include/drivers/core/udriver.h). */
+ * task (PFNMAP) via the udriver contract (kernel/include/drivers/udriver/udriver.h). */
 static inline uint64_t drv_mmio_map(uint64_t phys, uint64_t size, uint32_t prot)
 {
     uint64_t va = 0;

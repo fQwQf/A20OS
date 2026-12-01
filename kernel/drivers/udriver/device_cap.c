@@ -23,9 +23,9 @@
 #include "mm/vmo.h"
 #include "ipc/ipc.h"
 #include "drivers/iommu.h"
-#include "drivers/core/device_cap.h"
+#include "drivers/udriver/device_cap.h"
 #include "drivers/core/driver_core.h"
-#include "drivers/core/udriver.h"
+#include "drivers/udriver/udriver.h"
 #include "drivers/bus/pci_bus.h"
 #include "firmware/irq.h"
 

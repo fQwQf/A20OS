@@ -6,8 +6,8 @@
  */
 #include "drivers/core/driver_core.h"
 #include "driver-sdk/a20_drv_sdk_v2.h"
-#include "drivers/core/dma_mapping.h"
-#include "drivers/core/dma_buffer.h"
+#include "drivers/dma/dma_mapping.h"
+#include "drivers/dma/dma_buffer.h"
 #include "drivers/core/workqueue.h"
 #include "drivers/core/fence.h"
 #include "drivers/core/driver_hwapi.h"

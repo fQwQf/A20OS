@@ -1,5 +1,5 @@
 #include "core/arch.h"
-#include "drivers/core/machine_profile.h"
+#include "drivers/platform/machine_profile.h"
 #include "boot_config.h"
 #include "../../common/boot_context.h"
 #ifdef CONFIG_ACPI

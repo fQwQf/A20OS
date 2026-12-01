@@ -21,7 +21,7 @@
  */
 
 #include "drvmod/export.h"
-#include "drivers/core/dma_mapping.h"
+#include "drivers/dma/dma_mapping.h"
 #include "mm/vmo.h"
 #include "drivers/iommu/riscv_iommu.h"
 #include "drivers/iommu/amd_iommu.h"
@@ -29,7 +29,7 @@
 #include "drivers/core/queue.h"
 #include "drivers/core/protocol.h"
 #include "drivers/core/workqueue.h"
-#include "drivers/core/firmware.h"
+#include "drivers/firmware/firmware.h"
 #include "drvmod/drvmod.h"
 #include "drvmod/lifecycle.h"
 #include "driver-sdk/a20_drv_sdk.h"
@@ -64,7 +64,7 @@
 #include "sys/usercopy.h"
 #include "drivers/core/driver_core.h"
 #include "driver-sdk/a20_drv_sdk_v2.h"
-#include "drivers/core/memory.h"
+#include "drivers/dma/memory.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/bus/pci_bus.h"
 #include "drivers/bus/pci_msix.h"
