@@ -134,7 +134,7 @@ python3 tools/cmsis_trim.py list --profile mcu
 ```sh
 make -C user/cmsis_rtos2 test                     # POSIX + Native 两个后端
 make -C user/cmsis_rtos2 freestanding PROFILE=mcu-min CC_RISCV32=<prefix>
-python3 -m unittest tools.tests.test_cmsis_trim   # manifest/生成器/校验器
+python3 -m unittest tests.tools.tests.test_cmsis_trim   # manifest/生成器/校验器
 ```
 
 同一套行为用例跑两遍：

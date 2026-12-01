@@ -299,6 +299,6 @@ mount 现在同时以两种方式表达，二者一起维护、不会对同一�
 必须增加或扩展以下 smoke / stress 门禁：
 
 - `smoke-vfs-edge`：当前 RISC-V64 单核目标，覆盖 openat2 的 `BENEATH`/`NO_SYMLINKS`/`NO_MAGICLINKS`/`CACHED`、ramfs renameat2、statx、xattr、symlink loop、mount `..` crossing、chroot 等选定场景；不覆盖全部 resolve flag 组合、全部文件系统后端或其他架构。
-- 现有门禁（`smoke-abi-linux`、`check-vfs-abstraction`）必须保持通过。
+- 现有门禁（`smoke-abi-linux`、`smoke-vfs-stress`）必须保持通过（已退役的历史源码门禁 `check-vfs-abstraction` 已移除）。
 
 `smoke-vfs-fs-specific`（每后端 unsupported-op errno 矩阵）不属于 P1 范围；后端能力差异继续记录在 `docs/zh/fs/fs-consistency-model.md`。

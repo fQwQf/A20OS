@@ -1,6 +1,6 @@
 # 核心设备与驱动模型
 
-`device_t`、`driver_t`、`bus_type_t` 三个对象如何配合，probe/remove 的完整回滚流程，以及一份可直接编译的 PCI 网络驱动骨架。具体声明以 `kernel/drivers/core/driver_core.h`、`driver_class.h`、`driver_register.h` 为准。
+`device_t`、`driver_t`、`bus_type_t` 三个对象如何配合，probe/remove 的完整回滚流程，以及一份可直接编译的 PCI 网络驱动骨架。具体声明以 `kernel/include/drivers/core/driver_core.h`、`driver_class.h`、`driver_register.h` 为准。
 
 开发具体设备的路线见[第一个驱动](getting-started.md)，修改公共机制的路线见[框架维护与扩展](framework-development.md)。本页集中说明对象、生命周期和同步 PCI 骨架；异步后端使用[请求与队列](request-queues.md)。
 
@@ -90,10 +90,10 @@ return ret;
 
 时钟、复位、GPIO 与 pin 配置不再是板级私有符号或裸 MMIO：
 
-- `drivers/clk`：provider 注册带编号的 clock line，core 负责 `clk_get/enable/disable/read/put` 的句柄与投票计数；enable 失败仍保留句柄，以便调用者执行 disable/readback 清理。
-- `drivers/reset`：provider 注册 numbered reset line，consumer 使用 `reset_control_get/assert/deassert/status/put`，不再直接写 reset 寄存器。
-- `drivers/gpio`：`gpio_chip_register` 发布 line，consumer 使用 `gpio_get/get_value/get_output/set_value/direction_*`。
-- `drivers/pinctrl`：provider 暴露 `pin_read/pin_write`，consumer 以 `pinctrl_pin_read/update/write` 保存并恢复 pin mux/bias 配置。
+- `kernel/drivers/clk`：provider 注册带编号的 clock line，core 负责 `clk_get/enable/disable/read/put` 的句柄与投票计数；enable 失败仍保留句柄，以便调用者执行 disable/readback 清理。
+- `kernel/drivers/reset`：provider 注册 numbered reset line，consumer 使用 `reset_control_get/assert/deassert/status/put`，不再直接写 reset 寄存器。
+- `kernel/drivers/gpio`：`gpio_chip_register` 发布 line，consumer 使用 `gpio_get/get_value/get_output/set_value/direction_*`。
+- `kernel/drivers/pinctrl`：provider 暴露 `pin_read/pin_write`，consumer 以 `pinctrl_pin_read/update/write` 保存并恢复 pin mux/bias 配置。
 
 provider 按 consumer 的 `device_add_dependency()` 记录 probe 顺序，无法解析时返回 `-EPROBE_DEFER`。Surface 的 GCC provider（`surface-gcc`）、PCIe reset provider（`surface-pcie-resets`）和 TLMM provider（`surface-tlmm` / `surface-gpio`）都通过该框架发布；`surface-usb`、`surface-wcn7850`、`surface-lid`、`surface-touchpad` 只导入 `clk_*`、`reset_*`、`gpio_*`、`pinctrl_*` 通用符号，`surface_drvmod.c` 不再导出 private clock/reset/pin helpers。
 

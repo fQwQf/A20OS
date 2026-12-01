@@ -118,7 +118,7 @@ tools/a20 deploy quartz64-zero --dry-run
 
 Zero 原理图的 SD 插座电源直接接 `VCC3V3_SYS`，检测脚为 GPIO0_A4。设备树启用 SDMMC0 四位总线，固定 3.3 V、最高 25 MHz，并禁用 1.8 V 切换；不复制 Model A 的 GPIO 控制 SD 电源。保留已有 PMIC 电源状态，不执行未经核实的 PMIC/DVFS 调节。 eMMC、SPI、USB 和其他板级外设不作为启动依赖。OP-TEE 不是此路径的组成部分。
 
-内核沿用 DT 枚举出的 SDMMC0 设备，不再创建另一份板级设备。`arch/aarch64/boards/quartz64-zero/storage.c`负责 SD 管脚复用、上拉、驱动强度、时钟门控和复位；选择 24 MHz 晶振，计入 Rockchip 集成层固定二分频后向通用驱动提供 12 MHz 输入。通用 `drivers/block/dw_sdio.c`完成有界控制器复位、卡枚举、CSD 容量解析、块/字节寻址和单扇区读写。它不进行 UHS/1.8 V 切换、DMA、四线提速或热插卡。无卡、CRC 或数据超时会返回错误；I/O 失败后停止该卡继续传输，重新绑定会重新枚举。默认实例仍是内核初始化检查，未增加持久 rootfs；SD 镜像第一分区由 U-Boot 读取内核，内核能绑定 SD 控制器并不代表已建立用户态根文件系统。固件 manifest 记录本地 DTS 的哈希；Model A/B 的 DTB 无法通过包的板型校验。
+内核沿用 DT 枚举出的 SDMMC0 设备，不再创建另一份板级设备。`kernel/arch/aarch64/boards/quartz64-zero/storage.c`负责 SD 管脚复用、上拉、驱动强度、时钟门控和复位；选择 24 MHz 晶振，计入 Rockchip 集成层固定二分频后向通用驱动提供 12 MHz 输入。通用 `kernel/drivers/block/dw_sdio.c`完成有界控制器复位、卡枚举、CSD 容量解析、块/字节寻址和单扇区读写。它不进行 UHS/1.8 V 切换、DMA、四线提速或热插卡。无卡、CRC 或数据超时会返回错误；I/O 失败后停止该卡继续传输，重新绑定会重新枚举。默认实例仍是内核初始化检查，未增加持久 rootfs；SD 镜像第一分区由 U-Boot 读取内核，内核能绑定 SD 控制器并不代表已建立用户态根文件系统。固件 manifest 记录本地 DTS 的哈希；Model A/B 的 DTB 无法通过包的板型校验。
 
 ## 写入 microSD
 
@@ -239,7 +239,7 @@ audioplay --tone 440 --duration 1000
 videoplay --test 320 240 30
 ```
 
-PCM WAV 可交给 `audioplay /tmp/clip.wav`；默认 RAM 镜像不包含外部媒体文件。无需窗口管理器；播放器、帧缓冲和音频类接口沿用公共子系统。`python3 -m unittest tools.tests.test_rk817_audio` 执行生产 I2C/时钟/codec 代码模型和 PL330 bytecode 解释模型，覆盖连续周期、背压、尾部排空、manager/channel fault 和失败恢复。这些测试不模拟板上电气或真正 DMA 握手，耳机持续发声仍无实机验收记录。
+PCM WAV 可交给 `audioplay /tmp/clip.wav`；默认 RAM 镜像不包含外部媒体文件。无需窗口管理器；播放器、帧缓冲和音频类接口沿用公共子系统。`python3 -m unittest tests.tools.tests.test_rk817_audio` 执行生产 I2C/时钟/codec 代码模型和 PL330 bytecode 解释模型，覆盖连续周期、背压、尾部排空、manager/channel fault 和失败恢复。这些测试不模拟板上电气或真正 DMA 握手，耳机持续发声仍无实机验收记录。
 
 协议和寄存器依据：[Linux v6.17 I2S/TDM](https://github.com/torvalds/linux/blob/v6.17/sound/soc/rockchip/rockchip_i2s_tdm.c)、[RK817 codec](https://github.com/torvalds/linux/blob/v6.17/sound/soc/codecs/rk817_codec.c)、[PL330](https://github.com/torvalds/linux/blob/v6.17/drivers/dma/pl330.c)、[RK817 DT binding](https://github.com/torvalds/linux/blob/v6.17/Documentation/devicetree/bindings/mfd/rockchip,rk817.yaml)及下列 Zero 原理图。A20 内核驱动独立实现；U-Boot 第三方补丁的许可证单独记录。
 

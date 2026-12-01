@@ -36,7 +36,7 @@ A20OS 的 Linux ABI 兼容层可运行已验证范围内的 musl/Alpine 程序�
                 ↑ 数据全部来自现有构建系统（make 不变）
 ```
 
-**构建系统本身不变**：内核与用户态仍由根 `Makefile` 构建。新体系只消费构建产物（`user/build/<variant>/`、`.kernel-build/.../kernel.elf` 等），把它们变成可组合、可签名、可分发的包。
+**构建系统本身不变**：内核与用户态仍由根 `Makefile` 构建。新体系只消费构建产物（`build/user/<variant>/`、`build/kernel/.../kernel.elf` 等），把它们变成可组合、可签名、可分发的包。
 
 ## 四个核心概念
 

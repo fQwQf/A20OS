@@ -48,10 +48,10 @@
 | RV64 | `riscv64-final-network-02` | `3c8873a49a1b642c` |
 | LoongArch64 | `loongarch64-final-network-02` | `a50b0a61892bbd30` |
 
-复现构建：`make -j6 ARCH=<架构> NET_STACK=bsd NR_CPUS=2 DRIVER_DEPLOYMENT=embedded RAMFS_USER=1 RAMFS_NET_TESTS=1 kernel-only`， LoongArch64 追加 `UART_CMDLINE=y`。测试命令为`python3 tools/net/tests/test-bsd-backend-qemu.py --arch <架构> --kernel <实际生成的内核路径> --out <新证据目录>`。
+复现构建：`make -j6 ARCH=<架构> NET_STACK=bsd NR_CPUS=2 DRIVER_DEPLOYMENT=embedded RAMFS_USER=1 RAMFS_NET_TESTS=1 kernel-only`， LoongArch64 追加 `UART_CMDLINE=y`。测试命令为`python3 tests/tools/net/tests/test-bsd-backend-qemu.py --arch <架构> --kernel <实际生成的内核路径> --out <新证据目录>`。
 
 - `tools/a20 check`：全部 103 个实例通过。
-- `python3 -m unittest discover -s tools/tests -p test_a20.py`：共 212 项， 211 项通过、1 项跳过；最新 32/64 位策略又单独通过 `TestRepositoryInstances`。
+- `python3 -m unittest discover -s tests/tools/tests -p test_a20.py`：共 212 项， 211 项通过、1 项跳过；最新 32/64 位策略又单独通过 `TestRepositoryInstances`。
 - `runtime-host-01`：内存、编译器 TLS、显式 TLS 的 ASan/UBSan 测试全部通过，`inputs.json` 的源码哈希已复核。
 - `tools/a20 test smoke-arm32` 与 `tools/a20 test smoke-riscv32`：lwIP 构建、启动检查与正常关机通过；这两项不是 32 位完整网络性能验收。
 
@@ -91,7 +91,7 @@ BSD TUN 支持 IPv4 接口路由。配置 TUN 的 /32 地址后，可通过`RTM_
 
 `tun-route-wire-07` 用双网口 x86_64 QEMU、无 IPv4 地址的 WAN 网卡和固定 PPPoE 会话验证了 1492 字节 MTU、LAN 出口 NAT、回包以及关闭后重新安装默认路由。会话封装和 MTU 依据 [RFC 2516](https://www.rfc-editor.org/rfc/rfc2516)。证据目录包含两侧抓包和内核哈希。此回归使用固定会话参数，PADI/PADO、 LCP、PAP/CHAP 和 IPCP 的对端协商见下一节。
 
-构建方法与分片回归相同，运行`python3 tools/net/tests/test-bsd-router-tun.py --kernel <kernel.bin> --out <新证据目录>`。四架构网络回归位于 `tun-socket-<arch>-dataplane`，分片转发复测位于 `tun-fragment-final`。
+构建方法与分片回归相同，运行`python3 tests/tools/net/tests/test-bsd-router-tun.py --kernel <kernel.bin> --out <新证据目录>`。四架构网络回归位于 `tun-socket-<arch>-dataplane`，分片转发复测位于 `tun-fragment-final`。
 
 ## PPPoE 拨号与认证
 

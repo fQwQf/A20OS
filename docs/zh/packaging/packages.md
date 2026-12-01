@@ -77,9 +77,9 @@ symlink = "/busybox"
 |--------|--------|
 | `{arch}` | 目标架构（apk 语义，如 `riscv64`） |
 | `{variant}` | 用户态构建变体（`riscv64` 或 `riscv64-nommu`） |
-| `{build_dir}` | `user/build/{variant}` |
-| `{extra_dir}` | `user/build/extra/{arch}` |
-| `{kernel_build}` | 内核构建目录（make 集成时传入 `.kernel-build/...`） |
+| `{build_dir}` | `build/user/{variant}` |
+| `{extra_dir}` | `build/user/extra/{arch}` |
+| `{kernel_build}` | 内核构建目录（make 集成时传入 `build/kernel/...`） |
 | `{repo}` | 仓库根目录 |
 | `{name}` / `{version}` | 本包的 name / version |
 | 自定义 | `[vars]` 表与命令行 `--set key=value` |

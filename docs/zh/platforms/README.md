@@ -1,6 +1,6 @@
 # 平台与硬件支持文档索引
 
-本目录汇集 A20OS 支持的真实硬件开发板、整机设备与虚拟机环境的移植与操作参考。每篇独立说明适用硬件、当前设备支持范围、固件依赖、构建产物、启动部署与排障验证。
+本目录汇集 A20OS 支持的通用固件平台（UEFI / ACPI / Multiboot）、整机机型适配（`machine_profile`）、嵌入式开发板与虚拟机环境的移植与操作参考。每篇独立说明适用硬件、当前设备支持范围、固件依赖、构建产物、启动部署与排障验证。
 
 ---
 
@@ -8,13 +8,13 @@
 
 | 文档 | 说明 |
 |---|---|
-| [porting-guide.md](porting-guide.md) | **板级移植指南**：架构抽象层、Board 接口、串口与时钟接入 |
+| [porting-guide.md](porting-guide.md) | **平台与板级移植指南**：通用固件目标、`machine_profile`、Board 接口、串口与时钟接入 |
 | [physical-boards.md](physical-boards.md) | **物理开发板总览**：多架构开发板烧录、部署与外设验证原则 |
-| [not-yet-ported.md](not-yet-ported.md) | 待移植与计划中板卡边界说明 |
+| [not-yet-ported.md](not-yet-ported.md) | 待移植与计划中硬件边界说明 |
 
 ---
 
-## 硬件与开发板列表
+## 目标平台与硬件列表
 
 ### 1. RISC-V 架构平台
 
@@ -26,16 +26,17 @@
 | [ox64.md](ox64.md) | Bouffalo BL808 | RV64 (MMU/NOMMU) | Pine64 Ox64 双核 RISC-V 开发板 |
 | [m0sense-bl702.md](m0sense-bl702.md) | Bouffalo BL702 | RV32 (MCU) | M0sense RISC-V 极简开发板与探针 |
 | [esp32-c3.md](esp32-c3.md) | ESP32-C3 | RV32 (MCU) | 乐鑫 ESP32-C3 裸机与轻量内核 |
+| [hi3861.md](hi3861.md) | HiSilicon Hi3861 | RV32 (MCU) | 华为海思 Hi3861 WLAN SoC 嵌入式接入 |
 | [d1s-f133.md](d1s-f133.md) | Allwinner D1s / F133 | RV64 (XuanTie C906) | 全志 D1s 哪吒开发板支持状态 |
 | [k230.md](k230.md) | Kendryte K230 | RV64 (Dual Core) | 嘉楠堪智 K230 勘智开发板 |
 
 ### 2. ARM / AArch64 架构平台
 
-| 平台文档 | SoC / 芯片 | 架构 / Profile | 说明 |
+| 平台文档 | 芯片 / 定位 | 架构 / Profile | 说明 |
 |---|---|---|---|
+| [aarch64-efi.md](aarch64-efi.md) | ACPI / UEFI 自描述 ARM64 | AArch64 (UEFI) | 通用固件目标：MADT/MCFG/IORT/PSCI 与 UEFI memory map 驱动 |
+| [surface-laptop-7.md](surface-laptop-7.md) | Snapdragon X Plus | AArch64 (UEFI + `machine_profile`) | 复用 `aarch64-efi` 与 `machine_profile`，13.8 英寸整机适配（XFCE/触控/WCN7850） |
 | [raspberrypi4.md](raspberrypi4.md) | Broadcom BCM2711 | AArch64 (ARMv8-A) | 树莓派 4B (Raspberry Pi 4) 原生端口与 SMP 支持 |
-| [surface-laptop-7.md](surface-laptop-7.md) | Snapdragon X Plus | AArch64 (UEFI) | 13.8 英寸 Romulus13，USB-C 启动 XFCE、触控板及内置 WCN7850 无线联网 |
-| [aarch64-efi.md](aarch64-efi.md) | ACPI 自描述 ARM64 | AArch64 (UEFI) | 通用 UEFI 目标：MADT/MCFG/PSCI 与 UEFI memory map 驱动的板级路径 |
 | [pine-a64.md](pine-a64.md) | Allwinner A64 | AArch64 (ARMv8-A) | Pine A64(+) 单板计算机 |
 | [quartz64-zero.md](quartz64-zero.md) | Rockchip RK3566 | AArch64 (ARMv8-A) | Quartz64 Zero / Pine64 开发板 |
 | [rk3588.md](rk3588.md) | Rockchip RK3588 | AArch64 (ARMv8-A) | Radxa ROCK 5B，microSD 镜像与串口 RAMFS，真机待验收 |
@@ -43,7 +44,6 @@
 | [sun50i-h616.md](sun50i-h616.md) | Allwinner H616 | AArch64 (ARMv8-A) | 全志 H616 电视盒子/单板计算机 |
 | [lichee-pi-zero.md](lichee-pi-zero.md) | Allwinner V3s | ARM32 (ARMv7-A) | 荔枝派 Zero ARM32 紧凑型开发板 |
 | [stm32f103-port.md](stm32f103-port.md) | STM32F103 | ARMv7-M (MCU) | STM32 微控制器嵌入式内核与集群叶子 |
-| [hi3861.md](hi3861.md) | HiSilicon Hi3861 | RISC-V / LiteOS | 华为海思 Hi3861 WLAN IoT 模块接入 |
 
 ### 3. LoongArch 龙芯架构平台
 

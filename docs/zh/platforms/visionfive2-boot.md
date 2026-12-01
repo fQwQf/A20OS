@@ -215,6 +215,6 @@ make ARCH=riscv64 BOARD=visionfive2 ABI=linux BRINGUP=1 NOMMU=1 \
   DRIVER_DEPLOYMENT=embedded LDSCRIPT=kernel/arch/riscv64/boards/visionfive2/ldscript-nommu.ld kernel-only
 ```
 
-不要手写可能变化的 `.kernel-build` 子目录；用相同选项执行 `make -s ... print-build-dir`查出目录，再用其中的 ELF 做 `addr2line`。平台构建检查为 `make check-visionfive2-build`。相关接口见[板级接口参考](physical-boards.md)、[平台约定](README.md)。
+不要手写可能变化的 `build/kernel` 子目录；用相同选项执行 `make -s ... print-build-dir` 查出目录，再用其中的 ELF 做 `addr2line`。平台构建检查为 `make check-visionfive2-build`。相关接口见[板级接口参考](physical-boards.md)、[平台约定](README.md)。
 
 SD 时钟 glue 位于 `kernel/arch/riscv64/boards/visionfive2/storage.c`，只配置 SDIO1 局部分频和门控，不重编程共享 PLL 或总线。保留由 SD 启动固件设置的 pinmux、供电和采样相位；不宣称从未配置的裸 SoC 或其他启动介质恢复 SD 接口。卡协议和 PIO 收敛到通用 DW-MSHC 驱动；当前不支持 eMMC、SDIO function、UHS 电压切换或热插卡。 CRC/数据超时会使当前卡停止传输并返回错误，显式重新绑定后重新枚举。依据为 [Linux v6.12 StarFive MMC](https://github.com/torvalds/linux/blob/v6.12/drivers/mmc/host/dw_mmc-starfive.c)、[系统时钟](https://github.com/torvalds/linux/blob/v6.12/drivers/clk/starfive/clk-starfive-jh7110-sys.c) 和[PLL 寄存器计算](https://github.com/torvalds/linux/blob/v6.12/drivers/clk/starfive/clk-starfive-jh7110-pll.c)。

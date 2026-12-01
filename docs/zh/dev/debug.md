@@ -8,21 +8,21 @@ A20OS 的调试信息主要来自串口输出、QEMU 日志和 GDB。
 
 ```bash
 make debug-riscv64
-# 也可替换为 debug-loongarch64 / debug-arm64 / debug-x86_64 / debug-arm32 / debug-riscv32 / debug-ppc64le
+# 也可替换为 debug-loongarch64 / debug-arm64 / debug-x86_64 / debug-arm32 / debug-riscv32
 # 这些目标是实例系统的薄包装；等价的实例写法：tools/a20 debug qemu-riscv64（见 instances.md）
 ```
 
 在另一个终端启动 GDB：
 
 ```bash
-gdb-multiarch .kernel-build/riscv64-qemu-virt-riscv64-both-dev/kernel.elf
+gdb-multiarch build/kernel/riscv64-qemu-virt-riscv64-both-dev/kernel.elf
 (gdb) target remote :1234
 (gdb) break panic
 (gdb) continue
 ```
 
 - 默认使用端口 `1234`。
-- 默认 `ABI=both BRINGUP=0`，因此 RISC-V64 ELF 如上。若显式使用 `BRINGUP=1`，对应路径是 `.kernel-build/riscv64-qemu-virt-riscv64-both-bringup/kernel.elf`；其他 ABI、SMP、NOMMU 或 embedded 组合会改变 variant 后缀。
+- 默认 `ABI=both BRINGUP=0`，因此 RISC-V64 ELF 如上。若显式使用 `BRINGUP=1`，对应路径是 `build/kernel/riscv64-qemu-virt-riscv64-both-bringup/kernel.elf`；其他 ABI、SMP、NOMMU 或 embedded 组合会改变 variant 后缀。
 
 常用 GDB 命令：
 
@@ -41,7 +41,7 @@ A20OS 使用 UART 输出启动日志；panic 会把消息打印到串口后尝�
 日志来源：
 
 - 手动运行：`make run-*` 直接把串口输出打印到终端。
-- smoke 测试：日志保存在 `.kernel-build/smoke/<target>.log`。
+- smoke 测试：日志保存在 `build/smoke/<target>.log`。
 - 崩溃时先看日志末尾的 `[PANIC]` 或 `========== KERNEL PANIC ==========` 行。
 
 ## 如何阅读一次崩溃
@@ -69,8 +69,8 @@ Makefile 只允许 RISC-V64、AArch64、LoongArch64 和 x86_64 的同名 QEMU vi
 # 已验证的 RISC-V64 QEMU SMP 不需要额外开关
 make ARCH=riscv64 BOARD=qemu-virt-riscv64 NR_CPUS=2 run
 
-# 未验证平台仅在明确 bring-up 实验中放行
-make ARCH=ppc64le BOARD=qemu-virt-ppc64le NR_CPUS=2 \
+# 未验证平台仅在明确 bring-up 实验中放行（例如其他 ARM64/RISC-V 开发板）
+make ARCH=aarch64 BOARD=pine-a64 NR_CPUS=2 \
     ALLOW_UNVERIFIED_SMP=1 BRINGUP=1 kernel-only
 ```
 
@@ -97,7 +97,7 @@ git submodule update --init --recursive
 - `debug-*` 目标默认使用 `BRINGUP=0`；如只需要内核，请指定 `make ARCH=riscv64 BRINGUP=1 debug-riscv64`。
 - 发布构建使用 `-O3`，可能内联或优化变量，导致 GDB 中变量值与源码不一致。
 - QEMU 的 `-s` 监听所有网络接口，不要在不可信网络中使用。
-- 崩溃时先保存 `.kernel-build/smoke/` 或终端日志，再重新编译，避免覆盖现场。
+- 崩溃时先保存 `build/smoke/` 或终端日志，再重新编译，避免覆盖现场。
 
 ## 用户态进程调试
 

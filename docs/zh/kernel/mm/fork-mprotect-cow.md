@@ -27,7 +27,7 @@ RV64 内核态 trap 入口在分配 trap frame 后，需要先保存原始 `t0`�
 `vm_fault_test` 新增三个线程持续原子递增、主线程执行 64 次 fork 的检查。旧内核记录 `actual=26810828 expected=26812229`；修复后的完整 x86_64 smoke 记录 `actual=13837809 expected=13837809`，其余 MM、信号、GS、eventfd、SCM 和 socket 检查通过，关机审计为 0。宿主确定性交错检查运行命令为：
 
 ```sh
-python3 tools/tests/test_tlb_transaction_races.py
+python3 tests/tools/tests/test_tlb_transaction_races.py
 ```
 
 本机原始日志保存在 `build/browser-followup/cow-race-negative-guest.log` 与`cow2-full-guest.log`，不纳入源码提交。
@@ -49,8 +49,8 @@ The internal `user_buffer_segment` borrowed-pointer interface has been removed. 
 Deterministic host probes exercise a pending mapping replacement at the copy boundary and a replacement during VFS I/O:
 
 ```sh
-python3 tools/tests/test_usercopy_mapping_races.py
-python3 tools/tests/test_aio_user_mapping_races.py
+python3 tests/tools/tests/test_usercopy_mapping_races.py
+python3 tests/tools/tests/test_aio_user_mapping_races.py
 ```
 
 The 4-CPU preemptible x86_64 full VM smoke and RISC-V VM/AIO probes pass (`build/browser-followup/usercopy-aio-guest.log`, `usercopy-rv-guest.log`). The added guest `copy-protection` case also passed on the preceding kernel; it is permission regression coverage, not evidence of reproducing the copy race. Firefox ESR still crashes after this change, so this fix does not establish the cause of its heap corruption.
@@ -86,22 +86,22 @@ fork 可以省略可从后备恢复的子 PTE。目前仅对至少 1 MiB、非�
 宿主检查覆盖真实 C/Rust 适配器的分配失败、并发首次触页、计费与生命周期；guest 检查覆盖内容、权限、别名、驻留、COW、帧复用和回收事件。可执行：
 
 ```sh
-python3 tools/tests/test_file_cache_window.py
-python3 tools/tests/test_shared_fault_around.py
-python3 tools/tests/test_shared_anon_host.py
-python3 tools/tests/test_vmo_page_host.py
-python3 tools/tests/test_anon_final_destroy_host.py
-python3 tools/tests/test_cow_snapshot_token.py
-python3 tools/tests/test_pt_mcs_preempt_window.py
-python3 tools/tests/test_pt_cache_owner.py
-python3 tools/tests/test_cow_clone_range.py
-python3 tools/tests/test_cow_private_copy_status.py
-python3 tools/tests/test_cow_anon_child_batch.py
-python3 tools/tests/test_reap_ready_host.py
-bash tools/host-tests/test-mmap-policy-host.sh
-bash tools/host-tests/test-mseal-policy-host.sh
+python3 tests/tools/tests/test_file_cache_window.py
+python3 tests/tools/tests/test_shared_fault_around.py
+python3 tests/tools/tests/test_shared_anon_host.py
+python3 tests/tools/tests/test_vmo_page_host.py
+python3 tests/tools/tests/test_anon_final_destroy_host.py
+python3 tests/tools/tests/test_cow_snapshot_token.py
+python3 tests/tools/tests/test_pt_mcs_preempt_window.py
+python3 tests/tools/tests/test_pt_cache_owner.py
+python3 tests/tools/tests/test_cow_clone_range.py
+python3 tests/tools/tests/test_cow_private_copy_status.py
+python3 tests/tools/tests/test_cow_anon_child_batch.py
+python3 tests/tools/tests/test_reap_ready_host.py
+bash tests/tools/host-tests/test-mmap-policy-host.sh
+bash tests/tools/host-tests/test-mseal-policy-host.sh
 # 已构建本仓库 x86_64 musl 后，生成两侧 guest 共用的静态程序：
-bash tools/host-tests/build-fork-exit-probes.sh
+bash tests/tools/host-tests/build-fork-exit-probes.sh
 ```
 
 `fork-exit-bench` 接受 `file|shared-sparse|shared-dense`、轮数、MiB、子进程读取模式四个参数（0：不读；1：逐页读取；2：每隔 1 MiB 读取；3：只读首个页面）。父进程在计时前触页（`shared-sparse` 除外）；结果包含整个 fork/wait 周期和父进程侧累计 fork、wait 时间。两侧应使用同一二进制、相同 vCPU/内存/CPU affinity 和透明大页设置，并把诊断计数与正式计时分开。
@@ -118,12 +118,12 @@ bash tools/host-tests/build-fork-exit-probes.sh
 
 扩大测试还发现高 FD 数退出反复扫描空文件锁表。文件锁表现在维护原子发布的条目数，无 POSIX 锁时进程/每 FD 清理直接返回；非空表仍持原锁执行原有操作。最终文件关闭仍处理 OFD 和 BSD flock，不能只因 POSIX 表为空就跳过。随机分裂/合并、容量/OOM 回滚、并发清理和 guest 跨 fork 生命周期测试验证计数与所有权。
 
-`tools/tests/fork_matrix.c` 与 `tools/host-tests/bench-fork-matrix.py` 提供 58 项共同 Linux/A20 负载，覆盖 1/16/64 MiB、私有文件/匿名/共享/稀疏映射、子进程无访问/读/写、首次 fork、 256/1024 个 VMA、64/512/4090 个 FD、2/4 个 worker、8/32/128 个突发子进程、wait-any/wait-pid、 exec 和 stress-ng。fork/wait 延迟包含子进程工作，不等于单独 fork 系统调用耗时；并发另报墙钟吞吐。`file-first` 每次重新 mmap 和预触页，单独记录 setup（含 unmap）与总耗时，避免把转移到准备/拆除阶段的成本隐藏掉。4090 个 FD 给标准描述符留出空间，4096 会触及当前固定 `MAX_FILES=4096` 限制。
+`tests/tools/tests/fork_matrix.c` 与 `tests/tools/host-tests/bench-fork-matrix.py` 提供 58 项共同 Linux/A20 负载，覆盖 1/16/64 MiB、私有文件/匿名/共享/稀疏映射、子进程无访问/读/写、首次 fork、 256/1024 个 VMA、64/512/4090 个 FD、2/4 个 worker、8/32/128 个突发子进程、wait-any/wait-pid、 exec 和 stress-ng。fork/wait 延迟包含子进程工作，不等于单独 fork 系统调用耗时；并发另报墙钟吞吐。`file-first` 每次重新 mmap 和预触页，单独记录 setup（含 unmap）与总耗时，避免把转移到准备/拆除阶段的成本隐藏掉。4090 个 FD 给标准描述符留出空间，4096 会触及当前固定 `MAX_FILES=4096` 限制。
 
-复现时先运行 `tools/host-tests/build-fork-exit-probes.sh OUT_DIR`，然后使用：
+复现时先运行 `tests/tools/host-tests/build-fork-exit-probes.sh OUT_DIR`，然后使用：
 
 ```sh
-python3 tools/host-tests/bench-fork-matrix.py \
+python3 tests/tools/host-tests/bench-fork-matrix.py \
   --image BENCHMARK_EXT4 --fat BOOT_FAT \
   --linux-kernel VMLINUZ --linux-initrd INITRD \
   --probe OUT_DIR/fork-matrix --kernel ABSOLUTE_KERNEL_ELF \

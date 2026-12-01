@@ -25,14 +25,14 @@
 | 位置 | 用途 |
 |---|---|
 | `kernel/drivers/<class>/` | 硬件协议、每实例状态和类操作 |
-| `kernel/drivers/core/driver_core.h`、`driver_class.h`、`driver_hwapi.h` | 核心生命周期、既有类与硬件访问声明 |
-| `kernel/include/drivers/core/` | protocol、queue、fence、workqueue、DMA、firmware 公共接口 |
+| `kernel/include/drivers/core/` | `driver_core.h`、`driver_class.h`、`driver_hwapi.h`、`driver_register.h`、protocol、queue、fence、workqueue 公共接口 |
+| `kernel/include/drivers/{dma,udriver,firmware,iommu}/` | DMA buffer/mapping、用户态驱动、固件加载与 IOMMU 公共接口 |
 | `kernel/include/drivers/bus/`、`kernel/drivers/bus/` | 总线接口、枚举与 transport |
 | `kernel/include/drivers/<class>/` | 跨实现共享的功能接口 |
-| `kernel/drvmod/examples/` | generic 模块的描述符和包装入口 |
+| `kernel/drvmod/modules/`、`kernel/drvmod/probes/` | generic `.a20drv` 模块包装与探测/测试模块（`DRIVER_PROBES`） |
 | `tools/mk/driver-sources.mk`、`driver-modules.mk` | embedded 源码账本、generic 模块规则与架构清单 |
 | `kernel/arch/<arch>/boards/<board>/` | 板级资源、固件来源与平台适配 |
-| `tools/tests/`、`instances/` | 主机工作流和实际启动/I/O 验证 |
+| `selftests/drivers/`、`tests/tools/tests/`、`instances/` | 主仓驱动宿主自检、可选集成测试工作流（需 `tests/` 子模块）与实际启动/I/O 验证 |
 
 先选一个机制相近的参考实现，阅读其 probe、停止、remove 和模块包装，不必从头阅读整个驱动目录。VirtIO GPU 可参考 `virtio_gpu.c` 的 native queue 接入；网络扩展可参考 `virtio_net.c`、`rtl8139.c` 的 NET_STATS 与 lwIP 消费者。旧驱动有各自的历史限制，新的所有权和退出契约以[核心模型](core-model.md)与[运行时契约](runtime-contracts.md)为准。
 
@@ -84,7 +84,7 @@ consumer 持 endpoint 引用并配对 `driver_protocol_begin/end`，在 access �
 
 ## 6. 接入构建与部署
 
-默认 hosted generic 构建从 DriverStore 加载设备模块。以 `kernel/drvmod/examples/rtl8139.c` 为包装参考：复用共享 `.c`，登记精确描述符，由 DriverEntry 注册同一 `driver_t`。补齐 `driver-modules.mk` 的规则和实际支持架构清单；embedded 则补齐 `driver-sources.mk` 的显式设备源码账本。把文件放进类目录不会自动完成接入。
+默认 hosted generic 构建从 DriverStore 加载设备模块。以 `kernel/drvmod/modules/rtl8139.c` 为包装参考：复用共享 `.c`，登记精确描述符，由 DriverEntry 注册同一 `driver_t`。补齐 `driver-modules.mk` 的规则和实际支持架构清单；embedded 则补齐 `driver-sources.mk` 的显式设备源码账本。把文件放进类目录不会自动完成接入。
 
 在仓库根目录执行下列命令，按目标平台替换 ARCH/BOARD：
 

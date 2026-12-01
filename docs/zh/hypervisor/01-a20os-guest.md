@@ -257,7 +257,7 @@ v2 的 guest 是会装页表的（A20OS 的启动路径一定会写 `satp`），
 
 ### 8.1 为什么不用日志
 
-v1 的 gate 靠两行 console 输出交叉比对：`^HYP$` 与 `HYP_VCPU_TEST: PASS`（`tools/smoke_cases.py:526-534`）。那是可行的，因为 v1 的 guest 只打三个字符。 v2 的 guest 会打出整个内核启动日志，而宿主自己的日志与之共享同一个 console 通道：两者的行会交错，`[FDT]` 这类前缀在两边都可能出现。这种判据在日志变长之后不再是判据。
+v1 的 gate 靠两行 console 输出交叉比对：`^HYP$` 与 `HYP_VCPU_TEST: PASS`（`tests/tools/smoke_cases.py:526-534`）。那是可行的，因为 v1 的 guest 只打三个字符。 v2 的 guest 会打出整个内核启动日志，而宿主自己的日志与之共享同一个 console 通道：两者的行会交错，`[FDT]` 这类前缀在两边都可能出现。这种判据在日志变长之后不再是判据。
 
 ### 8.2 marker 机制
 
@@ -282,14 +282,14 @@ v1 的 gate 靠两行 console 输出交叉比对：`^HYP$` 与 `HYP_VCPU_TEST: P
 
 用 guest 自己最早打印的一行、且这行只可能在"启动真的走通"时出现的一行。理由是 marker 的强度等于它所证明的事情的强度：打在启动早期的短串只证明"进了 C 代码并能写串口"，打在内存子系统就绪之后的串才顺带证明窗口填充成功。**进行中**：`user/cmds/core/hyp_boot.c` 选了 `"A20OS Kernel"`，也就是 guest 最早的 banner 行。
 
-**PASS 的定义是"guest 到达了自己的 banner"，不是"guest 引导完成"。**这轮门禁构建的是 `RAMFS_USER=0` 镜像（`tools/smoke_cases.py:630`），guest 没有块设备、挂不上 rootfs，会死在 `init_kthread` 里——那是真实到达，不是失败。**当前实测的终点正是那里**：`smoke-hyp-a20os` 当前日志（632 行）里 guest 走完 banner、`[INIT] entering scheduler...`、driver manager，停在`[INIT] Cannot open /bin/init: -2` → `init: no init program found` → `KERNEL PANIC` → `HYP_A20OS: PASS`。**更早两轮的终点更靠前**（slab 层的 `kfree`、进调度器时的栈页 use-after-free），两个根因都已修（§8.3 第五次）。这条边界必须写进 gate，否则两件坏事之一必然发生：
+**PASS 的定义是"guest 到达了自己的 banner"，不是"guest 引导完成"。**这轮门禁构建的是 `RAMFS_USER=0` 镜像（`tests/tools/smoke_cases.py:630`），guest 没有块设备、挂不上 rootfs，会死在 `init_kthread` 里——那是真实到达，不是失败。**当前实测的终点正是那里**：`smoke-hyp-a20os` 当前日志（632 行）里 guest 走完 banner、`[INIT] entering scheduler...`、driver manager，停在`[INIT] Cannot open /bin/init: -2` → `init: no init program found` → `KERNEL PANIC` → `HYP_A20OS: PASS`。**更早两轮的终点更靠前**（slab 层的 `kfree`、进调度器时的栈页 use-after-free），两个根因都已修（§8.3 第五次）。这条边界必须写进 gate，否则两件坏事之一必然发生：
 
 - 把 `PANIC` 放进 forbid：guest 的 panic 文本与宿主的**逐字节相同**，一条正确的运行会被判红；
 - 不写清楚 PASS 的含义：读者会以为 gate 覆盖了 guest 的完整启动。
 
-门禁 `tools/smoke_cases.py` 的 `smoke-hyp-a20os`：`forbid` 规则不含 `PANIC`，只列 `LOCK-STALL`、`MCS DEADLOCK`、`HYP_A20OS: FAIL`；宿主死锁或故障由“未输出 `HYP_A20OS: PASS` 标志”捕获。该门禁超时时间设为 300 s，以适配虚拟化多层陷入开销。
+门禁 `tests/tools/smoke_cases.py` 的 `smoke-hyp-a20os`：`forbid` 规则不含 `PANIC`，只列 `LOCK-STALL`、`MCS DEADLOCK`、`HYP_A20OS: FAIL`；宿主死锁或故障由“未输出 `HYP_A20OS: PASS` 标志”捕获。该门禁超时时间设为 300 s，以适配虚拟化多层陷入开销。
 
-**guest 在 banner 之后走到哪儿，与判据无关。** 判据只看 marker，不看退出原因。五次实测（前三次是 `.kernel-build/smoke/hyp-a20os-riscv64.log`，第四、五次是`hyp-shell-riscv64.log`），五次门禁都 PASS——**但第五次是 guest 真的通了，前四次是 marker 与 guest 崩溃同时出现**：
+**guest 在 banner 之后走到哪儿，与判据无关。** 判据只看 marker，不看退出原因。五次实测（前三次记录在 `hyp-a20os-riscv64.log`，第四、五次记录在 `hyp-shell-riscv64.log`，当前统一落在 `build/smoke/`），五次门禁都 PASS——**但第五次是 guest 真的通了，前四次是 marker 与 guest 崩溃同时出现**：
 
 **第一次（日志可读，全文 573 行）**，guest 走到根 ramfs 就绪，然后：
 
@@ -320,15 +320,15 @@ v1 的 gate 靠两行 console 输出交叉比对：`^HYP$` 与 `HYP_VCPU_TEST: P
 > [!NOTE] 启动调试阶段演进历史
 > 早期阶段曾经历从 RAMFS 指针非法释放到内核栈内存故障的排查。当前版本在 `make smoke-hyp-shell` 中已实现端到端全绿：guest 完整走完初始化步骤并创建用户态 init（pid=3），拉起 shell，响应测试交互并优雅 `exit` 关机。合成 FDT 的 4 字节对齐补齐与 guest 浮点寄存器上下文修复参见 [00-design.md](00-design.md) 与 [03-usage.md §3.3](03-usage.md)。
 
-**控制台输入门禁 `smoke-hyp-console-p0`（`tools/smoke_cases.py:572-611`）**：验证 guest 控制台双向交互契约（v3）。通过向 QEMU stdin 顺序发送测试序列，断言 guest 轮询 LSR、读取宿主输入字节并经 SBI 输出回显 `HYP`，随后正常 shutdown，门禁状态为 PASS。
+**控制台输入门禁 `smoke-hyp-console-p0`（`tests/tools/smoke_cases.py:572-611`）**：验证 guest 控制台双向交互契约（v3）。通过向 QEMU stdin 顺序发送测试序列，断言 guest 轮询 LSR、读取宿主输入字节并经 SBI 输出回显 `HYP`，随后正常 shutdown，门禁状态为 PASS。
 
 > **它一度是红的，而红的不是通道。** 第一版 `hyp_test.c` 里`memcpy(code + n, guest_echo, sizeof(guest_echo) / sizeof(guest_echo[0]))`把**元素个数当成了字节数**——拷了 13 字节（三个整字加第四个字的头一个字节）。 guest 于是把 `andi a1,a1,1` 取成 `0x00000093`，解成 `addi ra,x0,0`，带着过期的 LSR 字节跳进镜像后面的零填充，在 `pc=0` 取指失败。**这条编译不报、运行不报、头一个字还对**，四步之外的 `trap #1 scause=14 pc=0` 是它唯一的表现，而那四步全都"看起来对"——解码出的 `va`、`gpa`、`rd` 一项不差。
 
-**第三条门禁 `smoke-hyp-console`（`tools/smoke_cases.py:742-808`）** 是端到端那条：用 `-k /bin/boot/guest-kernel-ramfs.elf` 引导 `RAMFS_USER=1` 的 guest 内核（userland 直接链进镜像，因此背后没有块设备也有 `/bin/init` 可 exec），并要求`HYPVM:` 行上的 `rx_bytes` 非零。**实跑 PASS，`rx_bytes=20`**——`echo roundtrip` 的 15 个字节加 `exit\n` 的 5 个。`rx_bytes` 是设备模型自己的入口计数器，只在`hyp_dev_pump_rx()` 里、只在真的从 `uart_try_getc()` 拿到字节时递增，而 pump 只在 guest trap 上跑，所以宿主伪造不了它。**这条门禁的判据本身不声称 guest 把它们读回来了**——虽然当前实跑里 guest 确实走到了 shell 并把 `roundtrip` 打了出来（日志 630-631 行），判据没变；要断言"guest 读了"看第四条。
+**第三条门禁 `smoke-hyp-console`（`tests/tools/smoke_cases.py:742-808`）** 是端到端那条：用 `-k /bin/boot/guest-kernel-ramfs.elf` 引导 `RAMFS_USER=1` 的 guest 内核（userland 直接链进镜像，因此背后没有块设备也有 `/bin/init` 可 exec），并要求`HYPVM:` 行上的 `rx_bytes` 非零。**实跑 PASS，`rx_bytes=20`**——`echo roundtrip` 的 15 个字节加 `exit\n` 的 5 个。`rx_bytes` 是设备模型自己的入口计数器，只在`hyp_dev_pump_rx()` 里、只在真的从 `uart_try_getc()` 拿到字节时递增，而 pump 只在 guest trap 上跑，所以宿主伪造不了它。**这条门禁的判据本身不声称 guest 把它们读回来了**——虽然当前实跑里 guest 确实走到了 shell 并把 `roundtrip` 打了出来（日志 630-631 行），判据没变；要断言"guest 读了"看第四条。
 
-**第四条门禁 `smoke-hyp-shell`（`tools/smoke_cases.py:810-962`，`tools/mk/targets-smoke.mk:202-213`）** 是"guest 能进 shell 并且能交互"那条目标的验收点，第三条覆盖不到的那一半就是它。**实跑 PASS（当前）。** 它在第三条的`rx_bytes` 之外**另外**要求：guest 走到 shell 提示符、执行门禁敲进去的`echo AAAABBBBCCCC` 与 `echo DDEEEEEEFFFF`、把两个 token 打印回来、回到提示符，最后由 `exit` 触发 `user/init.c:264-283` 的 `do_shutdown()` 收尾。**"字节进了环"和"guest 读了"是两条分开的断言**——第三条只断言了第一条。当前实测：`rx_bytes=41`（两条 `echo` 加 `exit` 共 18+19+4 字节），两个 token 都在 guest 区原样回显，`grep -cE 'SLAB BUG|KERNEL PANIC'` = 0（日志 630-641 行，见上文"第五次"）。**它此前是红的**，红点与根因也见"第五次"；门禁本身一度还会因为死锁而假红（健康 guest 敲 `exit` 前不自退，原 steps 等 `HYPVM: PASS` 才发`poweroff`，实测 300 s 超时），已把 guest `exit` 加为独立一步（`tools/smoke_cases.py`）。逐行对账见 [03-usage.md §3.4.2](03-usage.md)，路线图上的状态见 [02-roadmap.md](02-roadmap.md)。
+**第四条门禁 `smoke-hyp-shell`（`tests/tools/smoke_cases.py:810-962`，`tests/tools/mk/targets-smoke.mk:202-213`）** 是"guest 能进 shell 并且能交互"那条目标的验收点，第三条覆盖不到的那一半就是它。**实跑 PASS（当前）。** 它在第三条的`rx_bytes` 之外**另外**要求：guest 走到 shell 提示符、执行门禁敲进去的`echo AAAABBBBCCCC` 与 `echo DDEEEEEEFFFF`、把两个 token 打印回来、回到提示符，最后由 `exit` 触发 `user/init.c:264-283` 的 `do_shutdown()` 收尾。**"字节进了环"和"guest 读了"是两条分开的断言**——第三条只断言了第一条。当前实测：`rx_bytes=41`（两条 `echo` 加 `exit` 共 18+19+4 字节），两个 token 都在 guest 区原样回显，`grep -cE 'SLAB BUG|KERNEL PANIC'` = 0（日志 630-641 行，见上文"第五次"）。**它此前是红的**，红点与根因也见"第五次"；门禁本身一度还会因为死锁而假红（健康 guest 敲 `exit` 前不自退，原 steps 等 `HYPVM: PASS` 才发`poweroff`，实测 300 s 超时），已把 guest `exit` 加为独立一步（`tests/tools/smoke_cases.py`）。逐行对账见 [03-usage.md §3.4.2](03-usage.md)，路线图上的状态见 [02-roadmap.md](02-roadmap.md)。
 
-> **命令行入口的行前缀是 `HYPVM:`，不是 `HYP_A20OS:`。** 本节与`tools/smoke_cases.py` 记的是硬编码装载器 `user/cmds/core/hyp_boot.c` 的`HYP_A20OS:` 前缀。带参数的 CLI 工具 `hypvm` 另起一套 `HYPVM:` 前缀的行，其参数、DTB 放置规则、输出逐行含义、限制与排查表见[03-usage.md](03-usage.md)。门禁 `smoke-hyp-a20os` 断言的仍是装载器那条`HYP_A20OS: PASS`；`hypvm` 的判据行是 `HYPVM: PASS`。集成时若两者行文另有出入，以实现为准并回来改这两篇。
+> **命令行入口的行前缀是 `HYPVM:`，不是 `HYP_A20OS:`。** 本节与`tests/tools/smoke_cases.py` 记的是硬编码装载器 `user/cmds/core/hyp_boot.c` 的`HYP_A20OS:` 前缀。带参数的 CLI 工具 `hypvm` 另起一套 `HYPVM:` 前缀的行，其参数、DTB 放置规则、输出逐行含义、限制与排查表见[03-usage.md](03-usage.md)。门禁 `smoke-hyp-a20os` 断言的仍是装载器那条`HYP_A20OS: PASS`；`hypvm` 的判据行是 `HYPVM: PASS`。集成时若两者行文另有出入，以实现为准并回来改这两篇。
 
 ### 8.4 一条纪律
 
@@ -367,7 +367,7 @@ capability 叙事的正主在 [02-roadmap.md 的 §3](02-roadmap.md)（零拷贝
 3. **无 guest 页保护。** 窗口页一律 RWX。guest 之间的隔离要等 vmid 侧的真隔离语义才有意义，而本设计一次只跑一个 guest。
 4. **GPA 上限 512 GiB。** hgatp 是 Sv39x4 但只编程根表 [0,512)（`kernel/include/hyp/hyp.h:26-30`）。见 [02-roadmap.md](02-roadmap.md) 的 x4 根表项。
 5. **VMID 只增不重用**（`hyp.h:26-30` 与 `hyp_arch.c:50-54`）：宽度是 WARL，环绕是文档化限制。
-6. **设备模型是寄存器级的，不是 virtio 的。** 这直接决定了 PASS 的定义只能是"到达 banner"而不是"引导完成"（§8.3）。**但"guest 挂不上 rootfs"这句话要分情况**：`RAMFS_USER=0`（默认，`Makefile:111`）镜像的根 ramfs 里没有 `/bin/init`，`init_kthread()` 会 `panic("init: no init program found")`（`kernel/main.c:352,361`）；`RAMFS_USER=1` 镜像则把 `init`、`sh`（BusyBox）、`ls`、`cat`、`ps` 等直接嵌进内核 ramfs，**那种 guest 不需要块设备也能起 init**。门禁 `smoke-hyp-a20os` 的构建变量是`RAMFS_USER=0`（`tools/smoke_cases.py:630`），所以对门禁而言原话成立。**RAMFS_USER=1 的 guest 支持完整独立引导**：`make smoke-hyp-console` 与 `make smoke-hyp-shell` 基于该配置构建（`HYPVM: guest=/bin/boot/guest-kernel-ramfs.elf`），可直接执行至交互式 shell 并通过命令交互验收（§8.3 第五次）。真 rootfs（读镜像上的文件、持久写）仍然要 virtio-blk，属于[02-roadmap.md](02-roadmap.md)。**guest 的 virtio-blk 是内核内驱动**—— `kernel/drvmod/examples/virtio_blk.c` 只是 `#include` 了`kernel/drivers/block/virtio_blk.c` 的 16 行注册壳（`components/drivers.toml:20-24` 把它登记成 early `.a20drv`，`kernel/arch/riscv64/platform/early_drivers.c:33` 从 `/boot/drivers` 加载），不存在"guest 的 virtio 驱动是用户态程序"这回事。
+6. **设备模型是寄存器级的，不是 virtio 的。** 这直接决定了 PASS 的定义只能是"到达 banner"而不是"引导完成"（§8.3）。**但"guest 挂不上 rootfs"这句话要分情况**：`RAMFS_USER=0`（默认，`Makefile:111`）镜像的根 ramfs 里没有 `/bin/init`，`init_kthread()` 会 `panic("init: no init program found")`（`kernel/main.c:352,361`）；`RAMFS_USER=1` 镜像则把 `init`、`sh`（BusyBox）、`ls`、`cat`、`ps` 等直接嵌进内核 ramfs，**那种 guest 不需要块设备也能起 init**。门禁 `smoke-hyp-a20os` 的构建变量是`RAMFS_USER=0`（`tests/tools/smoke_cases.py:630`），所以对门禁而言原话成立。**RAMFS_USER=1 的 guest 支持完整独立引导**：`make smoke-hyp-console` 与 `make smoke-hyp-shell` 基于该配置构建（`HYPVM: guest=/bin/boot/guest-kernel-ramfs.elf`），可直接执行至交互式 shell 并通过命令交互验收（§8.3 第五次）。真 rootfs（读镜像上的文件、持久写）仍然要 virtio-blk，属于[02-roadmap.md](02-roadmap.md)。**guest 的 virtio-blk 是内核内驱动**—— `kernel/drvmod/modules/virtio_blk.c` 只是 `#include` 了`kernel/drivers/block/virtio_blk.c` 的 16 行注册壳（`components/drivers.toml:19-24` 把它登记成 early `.a20drv`，`kernel/arch/riscv64/platform/early_drivers.c:33` 从 `/boot/drivers` 加载），不存在"guest 的 virtio 驱动是用户态程序"这回事。
 7. ~~**R|W|X 叶页依赖 QEMU 的具体行为**~~ —— **已推翻并修正，见[00-design.md §5.3 第 3 条](00-design.md)。** 原结论说 W 与 X 同时置位在叶 PTE 里是保留组合、G-stage 走查直接拒；QEMU 10.0.13 的 `get_physical_address()` 只特判`rwx==6`（W|X）与 `rwx==2`（W），`rwx==7`（R|W|X）落到`PAGE_READ|PAGE_WRITE|PAGE_EXEC`，正常翻译。工作树按`HYP_RAM_PAGE_PROT (PTE_R|PTE_W|PTE_X)` 装 guest RAM。本条此前还写着"vendored 的 QEMU 树里没有 `target/` 目录，无法核对"—— **该目录存在**（`/tmp/qs/qemu-10.0.13/target/`），核对方式是读`target/riscv/cpu_helper.c`。
 8. **`smoke-hyp-a20os` 已经跑过，PASS。** 本条此前写的是"本文写作时尚未运行，本文关于 v2 行为的一切描述都是推演"。运行结论与逐行日志见[03-usage.md §3.3](03-usage.md)（`smoke-hyp-a20os` 与手工 `hypvm` 两次真跑， guest 侧结果逐字段相同）。仍然只验到 banner 一层，banner 之后的事见 §10 第 9 条。
 9. **同一宿主的重复双 guest 已通过本轮验收。** 2026-11-16 修复 RUN 寄存器恢复、EEVDF、线程组停止/继续、虚拟 UART 等问题后，同一宿主完成双 VM × 双 vCPU 的 100 次完整生命周期；管理进程 5 ms 睡眠审计最大耗时 139 ms，门限 150 ms。历史超时与回退行为记录完备，详见当前验证说明。`smoke-hyp-vm` 与 `smoke-hyp-vm-96` 仍使用各自的 QEMU 启动作为独立冒烟。

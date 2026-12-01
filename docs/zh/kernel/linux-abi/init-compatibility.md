@@ -51,15 +51,15 @@ RV64 QEMU virt、ABI=both、SMP2 的精简客体直接运行上述原版 OpenRC 
 ## 验证
 
 ```sh
-python3 -m tools.tests.test_boot_init_pid
-python3 -m tools.tests.test_kill_broadcast
-python3 tools/native/check-native-task-object.py
-python3 tools/tests/test_session_power.py
-python3 -m unittest tools.tests.test_mount_flag_namespace tools.tests.test_jbd2_payload_batch
+python3 -m tests.tools.tests.test_boot_init_pid
+python3 -m tests.tools.tests.test_kill_broadcast
+python3 tests/tools/native/check-native-task-object.py
+python3 tests/tools/tests/test_session_power.py
+python3 -m unittest tests.tools.tests.test_mount_flag_namespace tests.tools.tests.test_jbd2_payload_batch
 # 以下三个脚本在 A20OS 测试客体中运行；前两个也可在 Linux 上作对照。
-python3 tools/tests/fifo_guest.py
-python3 tools/tests/proc_environ_guest.py
-python3 tools/tests/openrc_supervision_guest.py
+python3 tests/tools/tests/fifo_guest.py
+python3 tests/tools/tests/proc_environ_guest.py
+python3 tests/tools/tests/openrc_supervision_guest.py
 ```
 
 FIFO 客体测试覆盖两种文件系统、两套 x86_64 系统调用入口、打开/关闭竞争、信号中断、原子写入、多写者、硬链接与路径复用。环境测试覆盖独立 exec、16 KiB 环境、原始用户页修改和 fork。OpenRC 测试用临时服务验证启动、子进程异常退出后重新拉起、状态及通过控制 FIFO 向子进程发送信号、再次拉起，以及正常服务停止；退出后删除测试服务。

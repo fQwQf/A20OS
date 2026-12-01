@@ -12,7 +12,7 @@ pci_enumerate(ecam_kernel_va, first_bus, last_bus_exclusive);
 
 枚举器注册 `pci_bus`，扫描 bus/device/function，为每个 function 创建长生命周期 `device_t`、PCI 私有 `plat_data` 和资源数组，然后 `device_register()`。此时 BAR 只被记录，尚未保证启用/分配；具体驱动 probe 调用 `pci_enable_and_assign_bars(dev)`。
 
-VirtualBox ARM64 的 ECAM 来自 UEFI ACPI RSDP -> XSDT/RSDT -> MCFG。aarch64-efi 与 x86_64-pc 现在遍历 MCFG 的全部 segment：segment 0 走架构 PCI host HAL（含 legacy 回退），非零 segment 使用各自 ECAM 的直接映射访问。平台用 `pci_mmio_aperture_register(segment, base, length)` 为某个 segment 注册 CPU 物理 MMIO aperture；未注册的非零 segment 仍 fail closed，只使用固件已分配 BAR。ACPI 平台在枚举前调用 `acpi_pci_register_mmio_apertures()`，从 PNP0A03/PNP0A08 host bridge 的 `_CRS` 自动提取 memory window（优先低于 4 GiB 的窗口，确保 32 位 BAR 也能分配）：非零 segment 总是尝试注册；segment 0 只在架构没有 host window 时注册，因此 x86 保持既有窗口，aarch64-efi 则用 `_CRS` 覆盖未分配 BAR。弱符号 `arch_pci_mmio_window_for_bus(segment, bus, ...)` 将注册窗口与解码该总线的桥窗口求交；架构仍可整体覆盖该符号。
+VirtualBox ARM64 的 ECAM 来自 UEFI ACPI RSDP -> XSDT/RSDT -> MCFG。`aarch64-efi` 与 `x86_64-pc` 遍历 MCFG 的全部 segment：AArch64（`kernel/arch/aarch64/platform/pci_host.c`）与 x86_64 均实现 `arch_pci_segment_init()` / `arch_pci_segment_supported()` / `arch_pci_config_read32_segment()`，segment 0 保留各自架构 HAL（含 x86 legacy 回退），非零 segment 使用各自 ECAM 访问；INTx 通过弱符号 `arch_pci_intx_irq_segment()` 路由（未提供跨段路由的平台对非零 segment fail-closed 返回 `-1`）。平台用 `pci_mmio_aperture_register(segment, base, length)` 为某个 segment 注册 CPU 物理 MMIO aperture；未注册的非零 segment 仍 fail closed，只使用固件已分配 BAR。ACPI 平台在枚举前调用 `acpi_pci_register_mmio_apertures()`，从 PNP0A03/PNP0A08 host bridge 的 `_CRS` 自动提取 memory window（优先低于 4 GiB 的窗口，确保 32 位 BAR 也能分配）：非零 segment 总是尝试注册；segment 0 只在架构没有 host window 时注册，因此 x86 保持既有窗口，aarch64-efi 则用 `_CRS` 覆盖未分配 BAR。`pci_bridge_mmio_window()` 按 4 字节对齐读取 Type-1 桥 `0x20`/`0x24` 寄存器（以 `(pf_lo & 0xfU) == 0x1U` 判定 64 位 prefetchable），在 prefetchable 超出 host aperture 时继续尝试 `0x20` 非 prefetchable 窗口，再由弱符号 `arch_pci_mmio_window_for_bus(segment, bus, ...)` 与对应总线窗口求交；架构仍可整体覆盖该符号。
 
 ## PCI ID 表
 
@@ -64,7 +64,7 @@ BAR 更新由 `driver_discovery_begin/end` 生命周期事务串行化。新 MMI
 
 ## MSI-X
 
-`kernel/drivers/bus/pci_msix.c` 提供与协议无关的 MSI-X 层：解析能力、按平台提供的信息编排表项、分配向量。协议驱动只声明"我要几个向量"。
+`kernel/drivers/bus/pci_msix.c` 提供与协议无关的 MSI-X 层：解析能力、按平台提供的信息编排表项、分配向量。每设备 MSI-X 状态（`pci_msix_state_t`）与向量范围登记（`struct pci_msix_vectors`）均采用互斥锁保护的动态链表，没有固定 32 设备上限；`pci_msix_disable()` / `pci_msix_free_vectors()` 释放对应节点（映射失败不留悬空条目），且 mask/affinity 辅助路径避免持 `g_msix_lock` 自死锁。协议驱动只声明"我要几个向量"。
 
 ```c
 int base = 0;
@@ -181,6 +181,7 @@ PCI 协议驱动只能依赖以下公共输入：
 | QEMU LoongArch64 virt | ECAM 与 `0x40000000` PCI MMIO 窗口分配 | HDA BDL DMA；NVMe queue/Identify、跨 chunk 写入/flush/读回已联合验证 |
 | QEMU RISC-V64 virt | ECAM 与高半核映射的 PCI MMIO BAR 窗口 | HDA 环形 PCM 与 Wayland/PulseAudio 已验证；virtio-sound MMIO probe 已验证 |
 | VirtualBox AArch64 | ACPI MCFG；依赖固件预分配且低于已映射范围的 BAR | 通用驱动可编译，尚无 HDA/NVMe 运行日志 |
+| 通用 AArch64 EFI（`aarch64-efi`） | ACPI MCFG 多段 ECAM 与 `_CRS` aperture，支持 SMMUv3 `domain_alloc` | 已通过内核编译矩阵与宿主测试，尚未完成实体 ACPI 机器启动验收 |
 | QEMU AArch64 virt | 当前 board 只枚举 VirtIO-MMIO | 驱动可编译，不构成 PCI 运行支持 |
 
 LoongArch 验证入口是 `make smoke-pci-portability`。它在同一客户机挂载 HDA codec 与 NVMe namespace，要求 HDA PCM DMA 完成且两个 class 驱动都绑定。目标自动创建 128 MiB 可丢弃 NVMe 镜像，并以 `CONFIG_NVME_SMOKE_TEST` 写入 LBA 0 开始的 17 个 512 字节扇区，强制跨越 8 KiB bounce chunk，再执行 flush、读回和逐字节比较。该配置会改写介质，禁止对普通镜像或真实磁盘启用。
@@ -284,7 +285,7 @@ VirtIO-MMIO 的固件 bridge 在 probe 中建立子设备，并用 devres 在 br
 
 ## 查询已持有的 function
 
-`pci_user_device_find/index()` 对已绑定（包括只读 probe）或 `user_owned` 的 function 只读取现有 BAR/IRQ 清单，保持配置空间、BME、资源声明和 IRQ 路由。尚未被持有的 function 仍可走受 discovery 协调的 BAR 准备。查询不能重编程运行中设备；显式 BAR/BME 改动仍需要拥有者先停止硬件。相关测试见 `test_pci_resources`，行为边界见 [原生运行时](native-runtime.md#已持有-pci-function-的查询)。
+`pci_user_device_find_index()` / `pci_user_device_find_index_segment()` 对已绑定（包括只读 probe）或 `user_owned` 的 function 只读取现有 BAR/IRQ 清单，保持配置空间、BME、资源声明和 IRQ 路由。跨 segment 查找或内核热插拔/运行时匹配另提供 `pci_user_device_find_any()`、`pci_user_device_prepare()` 与 `pci_device_find_get_any_by_id()`。尚未被持有的 function 仍可走受 discovery 协调的 BAR 准备。查询不能重编程运行中设备；显式 BAR/BME 改动仍需要拥有者先停止硬件。相关测试见 `selftests/pci_segment_test.c`、`selftests/pci_mmio_segment_test.c` 及子模块中的 `test_pci_resources`，行为边界见 [原生运行时](native-runtime.md#已持有-pci-function-的查询)。
 
 ## 失败定位
 

@@ -37,7 +37,7 @@ git
 
 ### `min` 与 `base` 怎么选
 
-`base` 把 `user/build/<arch>` 下的程序平铺进根文件系统，包括开发诊断工具。`min` 用 recipe 的 `include` 正向列举启动、文件操作和诊断命令，排除压力测试。当前两者均用 BusyBox ash 和通用 applet；FAT 上的命令是调用同目录 BusyBox 的小型 POSIX 脚本，`sh` 为实际 ELF。过去基于 mksh/sbase 的大小数据不再适用于当前构建。
+`base` 把 `build/user/<arch>` 下的程序平铺进根文件系统，包括开发诊断工具。`min` 用 recipe 的 `include` 正向列举启动、文件操作和诊断命令，排除压力测试。当前两者均用 BusyBox ash 和通用 applet；FAT 上的命令是调用同目录 BusyBox 的小型 POSIX 脚本，`sh` 为实际 ELF。过去基于 mksh/sbase 的大小数据不再适用于当前构建。
 
 集合标准：能启动到 shell、做基本文件操作、提供 `ls`/`cat`/`ps`/`grep`/`head`/ `tail`/`wc`/`date`/`uname` 诊断链并正常关机。启动需 `init`、`busybox` 和 `sh`； RAMFS 用符号链接安装 applet，FAT 用脚本包装。最小包的可见命令清单刻意不含网络工具与编译器（BusyBox 二进制仍包含其配置启用的 applet）。
 

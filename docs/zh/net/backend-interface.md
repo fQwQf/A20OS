@@ -247,8 +247,8 @@ lwip: stream,dgram,raw,ipv6,listen,shutdown,...
 
 ## 10. 验证
 ```sh
-# 接口/注册表本身的宿主测试（不依赖 lwIP/FreeBSD）
-tools/tests/net_backend_host.sh
+# 接口/注册表本身的宿主测试（需 tests/ 子模块，不依赖 lwIP/FreeBSD）
+make check-net-backend-host   # 或 bash tests/tools/tests/net_backend_host.sh
 
 # 实例选择与构建目录
 make -s NET_INSTANCE=xfce-x86_64 print-build-dir
@@ -258,9 +258,6 @@ make -s NET_INSTANCE=release-riscv64 print-build-dir
 make NET_INSTANCE=release-riscv64 ABI=linux BRINGUP=1 kernel-only   # lwip
 make ARCH=riscv64 ... NET_STACK=native kernel-only                  # native
 make NET_INSTANCE=xfce-x86_64 ABI=linux BRINGUP=1 kernel-only       # bsd
-
-python3 tools/check-network-backend-boundary.py
-python3 tools/check-network-backend-boundary.py --check-upstream
 ```
 
 

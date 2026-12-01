@@ -37,7 +37,7 @@ The historical migration only ensures the version tag and the build source code 
 
 ```sh
 make check-upgrade-userland-smokes
-python3 -m unittest discover -s tools/tests -p test_riscv32_linux_abi.py -v
+python3 -m unittest discover -s tests/tools/tests -p test_riscv32_linux_abi.py -v
 make -C user ARCH=riscv32 stock-musl-abi
 ```
 

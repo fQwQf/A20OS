@@ -127,12 +127,12 @@ tools/a20 package huawei-ct5100-bios -- -j2
 已有验收覆盖完整发行版挂载、XFCE 终端中的 USB 键盘命令、实际屏幕像素变化，以及经内核关机审计的 ACPI S5 退出。镜像使用快照运行，源镜像和固件变量模板的哈希在验收前后保持一致。可在具备 QEMU/OVMF 的宿主重复执行：
 
 ```sh
-python3 tools/qemu/check_uefi_world.py \
+python3 tests/tools/qemu/check_uefi_world.py \
   --image build/huawei-ct5100/a20os-uefi.img \
-  --output .kernel-build/smoke/ct5100/ahci-world
-python3 tools/qemu/check_uefi_world.py \
+  --output build/smoke/ct5100/ahci-world
+python3 tests/tools/qemu/check_uefi_world.py \
   --image build/huawei-ct5100/a20os-uefi.img --storage usb \
-  --output .kernel-build/smoke/ct5100/usb-world
+  --output build/smoke/ct5100/usb-world
 ```
 
 媒体验收通过现有 apk `ffplay` 播放 12 秒彩条与 48 kHz 双声道 440 Hz 合成音，检测实际 GOP 七色像素和 HDA 输出波形，播放器正常退出。该测试采用软件呈现，记录到 300 帧中掉帧 116 帧及两次音频 underrun；尚未达到流畅播放或任意媒体兼容性的验收标准。恢复实例另通过只读 FAT 文件、实际 GOP 像素和原生 PCM 输出检查；BIOS 实例通过串口 shell、文件操作、进程与定时器及关机检查。

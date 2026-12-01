@@ -70,8 +70,8 @@ tools/a20log bootlog --image build/x86_64-pc/a20os-laptop-uefi.img
 ## 开发验证与局限
 
 ```sh
-python3 -m unittest tools.tests.test_a20log tools.tests.test_laptop_recovery \
-  tools.tests.test_desktop_session_log
+python3 -m unittest tests.tools.tests.test_a20log tests.tools.tests.test_laptop_recovery \
+  tests.tools.tests.test_desktop_session_log
 make smoke-laptop-esp-log
 ```
 

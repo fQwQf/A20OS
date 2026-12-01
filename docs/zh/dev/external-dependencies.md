@@ -57,10 +57,10 @@
 ## 用户态导入项
 
 - `EXTERNAL_USERLAND_UPGRADE_CHECKLIST`：修改 musl 或可选 Native ABI 测试样本的构建规则后，接受升级前必须运行 Linux 门禁组：`make check-upgrade-userland-smokes` 聚合 `smoke-abi-linux`（syscall）、`smoke-mlibc-mksh`（shell）、`smoke-mlibc-sbase`（coreutils）；lwIP 另见网络节。mksh/sbase 仅作为按需下载的测试样本，不是生产依赖。
-- `EXTERNAL_STATIC_LINK_REBUILD_CONTRACT`：musl、ABI wrapper、启动代码或 syscall 布局变化要求重建所有静态链接的用户程序；`user/build/<arch>[-nommu]/.build-id` 和 Makefile 源文件时间戳检查会发现陈旧二进制。各架构/MMU 变体使用独立目录，可并行构建而不会互相清理或混入错误 ABI 的程序。
+- `EXTERNAL_STATIC_LINK_REBUILD_CONTRACT`：musl、ABI wrapper、启动代码或 syscall 布局变化要求重建所有静态链接的用户程序；`build/user/<arch>[-nommu]/.build-id` 和 Makefile 源文件时间戳检查会发现陈旧二进制。各架构/MMU 变体使用独立目录，可并行构建而不会互相清理或混入错误 ABI 的程序。
 
 ## BusyBox wget 与 PPPoE
 
-TLSe 和自有 wget 已移除；源码构建的 BusyBox wget 开启上游内置 TLS，关闭独立用户态中不存在的 OpenSSL helper。HTTP 重定向、错误状态和 HTTPS 下载由`tools/tests/check_upstream_downloads.py` 对本地对端验证。内置 TLS 不校验服务器证书，下载成功不代表认证成功；需要证书验证时应使用 world 的上游 curl/wget 及 CA 包。普通精简 RAMFS 的 Alpine busybox-static 未启用 HTTPS。
+TLSe 和自有 wget 已移除；源码构建的 BusyBox wget 开启上游内置 TLS，关闭独立用户态中不存在的 OpenSSL helper。HTTP 重定向、错误状态和 HTTPS 下载由`tests/tools/tests/check_upstream_downloads.py` 对本地对端验证。内置 TLS 不校验服务器证书，下载成功不代表认证成功；需要证书验证时应使用 world 的上游 curl/wget 及 CA 包。普通精简 RAMFS 的 Alpine busybox-static 未启用 HTTPS。
 
-PPPoE 仍是 A20 的 BSD TUN 适配工具；其 CHAP-MD5 直接链接 `user/crypto/md5.c`中的公共领域实现，保留原认证协议，不再依赖整套 sbase。真实 Linux pppd/pppoe-server 对端回归入口为 `tools/net/tests/test-bsd-pppoe-kvm.py`，需要 `NET_ROLE=router` 内核。
+PPPoE 仍是 A20 的 BSD TUN 适配工具；其 CHAP-MD5 直接链接 `user/crypto/md5.c`中的公共领域实现，保留原认证协议，不再依赖整套 sbase。真实 Linux pppd/pppoe-server 对端回归入口为 `tests/tools/net/tests/test-bsd-pppoe-kvm.py`，需要 `NET_ROLE=router` 内核。

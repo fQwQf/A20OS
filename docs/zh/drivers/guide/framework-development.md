@@ -14,16 +14,17 @@ A20 的内部模型围绕设备身份、当次绑定、显式存储和执行所�
 
 | 关注点 | 实现与声明 | 配套文档 |
 |---|---|---|
-| 注册、匹配、probe/退出、devres、依赖 | `kernel/drivers/core/driver_core.c` 与同目录 `driver_core.h` | [核心模型](core-model.md) |
-| publication、class registry、devfs 桥 | `driver_class.c`、`driver_class_mcu.c`、`driver_class.h` | [设备类](device-classes.md) |
+| 注册、匹配、probe/退出、devres、依赖 | `kernel/drivers/core/driver_core.c` 与公共头 `kernel/include/drivers/core/driver_core.h` | [核心模型](core-model.md) |
+| publication、class registry、devfs 桥 | `driver_class.c`、`driver_class_mcu.c`、`kernel/include/drivers/core/driver_class.h` | [设备类](device-classes.md) |
 | 协议快照、版本/大小检查、active call | `driver_protocol.c`、私有 `driver_protocol_internal.h`、公共 `protocol.h` | [原生协议](core-model.md#原生协议组合能力而非扩大全局-vtable) |
 | 请求状态、依赖、完成/退休、执行停止 | `queue.c`、公共 `queue.h` | [请求与队列](request-queues.md) |
 | 完成通知、任务工作、IRQ 排空 | `fence.c`、`workqueue.c`、`driver_hwapi.c` 及相应声明 | [运行时契约](runtime-contracts.md)、[锁顺序](lock-order.md) |
-| native 存储、映射和失败清理句柄 | `driver_hwapi.c`、`dma_mapping.c`、`dma_vmo.c`；`kernel/mm/vmo.c` | [原生运行时](native-runtime.md) |
-| 总线/固件、板级来源 | `kernel/drivers/bus/`、`kernel/firmware/`、`kernel/include/drivers/bus/` | [总线与平台](bus-and-platform.md) |
-| 模块 exports、descriptor、包与部署 | `kernel/drvmod/framework.c`、`kernel/include/drivers/driver_descriptor.h`、`tools/mk/driver-*.mk` | [内核模块](kernel-modules.md)、[部署配置](deployment-profiles.md) |
+| native 存储、映射与用户态驱动、固件 | `kernel/drivers/dma/`、`kernel/drivers/udriver/`、`kernel/drivers/firmware/`、`kernel/mm/vmo.c` | [原生运行时](native-runtime.md) |
+| IOMMU provider 与核心调度 | `kernel/drivers/iommu/`、`kernel/include/drivers/iommu/` | [原生运行时](native-runtime.md) |
+| 总线/固件、板级来源、整机 profile | `kernel/drivers/bus/`、`kernel/drivers/platform/machine_profile.c`、`kernel/firmware/`、`kernel/include/drivers/bus/` | [总线与平台](bus-and-platform.md) |
+| 模块 exports、descriptor、包与部署 | `kernel/drvmod/framework.c`、`kernel/drvmod/{modules,probes}/`、`kernel/include/drivers/driver_descriptor.h`、`tools/mk/driver-*.mk` | [内核模块](kernel-modules.md)、[部署配置](deployment-profiles.md) |
 
-表中未写全路径的 `.c` 位于 `kernel/drivers/core/`；公共 protocol/queue/fence/workqueue/DMA 头位于 `kernel/include/drivers/core/`。先顺读一次 probe→publication→access→stop→remove，再看所扩展机制；不必先读所有平台后端。
+表中未写全路径的 `.c` 位于 `kernel/drivers/core/`；公共核心、DMA、udriver、firmware 与 IOMMU 头文件已统一收口于 `kernel/include/drivers/{core,dma,udriver,firmware,iommu}/`。先顺读一次 probe→publication→access→stop→remove，再看所扩展机制；不必先读所有平台后端。
 
 ## 3. 把改动放在合适的层
 
@@ -87,9 +88,9 @@ registry spinlock 只保护短元数据操作。lifecycle mutex 可以覆盖绑�
 快速运行示例（仓库根目录）：
 
 ```sh
-python3 -m unittest tools.tests.test_driver_protocol tools.tests.test_driver_queue
-python3 -m unittest tools.tests.test_driver_fence tools.tests.test_driver_workqueue
-python3 -m unittest tools.tests.test_pc_module_boundary
+python3 -m unittest tests.tools.tests.test_driver_protocol tests.tools.tests.test_driver_queue
+python3 -m unittest tests.tools.tests.test_driver_fence tests.tools.tests.test_driver_workqueue
+python3 -m unittest tests.tools.tests.test_pc_module_boundary
 ```
 
 需要实际内核执行时，`tools/a20 test smoke-driver-gpu-stop-x86_64` 覆盖 native worker、请求停止重试、调用排空及真实 VirtIO GPU 退出；`make PYTHON=python3 smoke-gpu-access-x86_64` 覆盖 generic GPU 模块接入。它们不替代实体 GPU 的停止/故障证据。完整门禁选择见[测试与提交](../meta/testing-and-submission.md)。

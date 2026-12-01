@@ -131,7 +131,7 @@ rx lane / rx / drop / staged
 |---|---|
 | `make smoke-net-lanes` | 验证多 Lane 配置下状态接口渲染与参数一致性 |
 | `make smoke-net-lanes-n1` | 验证单 Lane 与多 Lane 构建下基准网络负载结果一致 |
-| `make check-net-lane-ownership` | 编译期断言哈希映射一致性 |
+| `make full-host-tests`（`test_net_lane_concurrency`） | 编译真实 `net_lane.c` 并通过 `tests/tools/tests/test_net_lane_concurrency.c` 做宿主并发与哈希断言（需 `tests/` 子模块） |
 | `make smoke-network-suite` | 完整端到端 TCP/UDP 压力套件 |
 
 ### 噪声带与基准纪律

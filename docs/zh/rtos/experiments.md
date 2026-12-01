@@ -99,11 +99,11 @@ MCU 单核上 `osKernelSuspend()` 通过 `kernel_idle` syscall 获取当前任�
 make -C user/cmsis_rtos2 test                     # 对象语义，POSIX + Native 宿主
 tools/a20 test qemu-riscv32-mcu                   # 4.1–4.9 调度/时延语义
 python3 tools/cmsis_trim.py check --profile mcu --elf <kernel.elf>
-python3 -m unittest tools.tests.test_cmsis_trim
+python3 -m unittest tests.tools.tests.test_cmsis_trim
 make check-manifests
 ```
 
-宿主测试不验证优先级（pthread 策略由宿主决定）；调度语义以 QEMU 4.5–4.9 为准。宿主回归同时覆盖 `msg_prio` 排序、`osThreadGetAffinity`、`osThreadGetStackSpace` 高水位与跨线程 suspend/resume。CI 的 `host-tests` job 直接运行 `make -C user/cmsis_rtos2 test`、`trim PROFILE=mcu` 与 `tools.tests.test_cmsis_trim`。
+宿主测试不验证优先级（pthread 策略由宿主决定）；调度语义以 QEMU 4.5–4.9 为准。宿主回归同时覆盖 `msg_prio` 排序、`osThreadGetAffinity`、`osThreadGetStackSpace` 高水位与跨线程 suspend/resume。CI 的 `host-tests` job 直接运行 `make -C user/cmsis_rtos2 test`、`trim PROFILE=mcu` 与 `tests.tools.tests.test_cmsis_trim`。
 
 SMP 侧已用 AArch64 `NR_CPUS=2`、`RAMFS_USER=1 RAMFS_RT_TESTS=1` 启动 `/bin/sched_stress`，`smp-runqueue`（迁移/IPI）、`lock-split` 和 `deadline` 均 PASS；这验证 RT runqueue 与 `SCHED_DEADLINE` 的 SMP 结构路径。`RAMFS_NATIVE_TESTS=1` 的 `/bin/native-futex` 还包含加强后的 `NATIVE_SMP_PI`：owner 固定在 CPU0，两个不同优先级的捐赠者在 CPU1 并发各捐赠 64 次，验证多捐赠合并到最大值、链式 `priority=0` 传播、boosted owner 跨核迁移后优先级/亲和性不变，并确认提升后的 owner 真正抢占了原本饿死它的 CPU0 spinner。
 

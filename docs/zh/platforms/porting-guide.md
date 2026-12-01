@@ -1,10 +1,14 @@
-# A20OS 平台移植指南
+# A20OS 平台与板级移植指南
 
-本页是开发者接口参考，不声明某个设备的支持状态或部署方法。已有架构上的新开发板主要通过 `kernel/arch/<arch>/boards/<board>/` 接入；板级地址和拓扑由平台提供，架构入口通过明确的板级头文件和 hook 接收启动参数。
+本页是开发者接口参考，不声明某个设备的支持状态或部署方法。A20OS 将硬件平台接入口按性质分为三类，避免把通用 ACPI/UEFI PC 或整机错误套入固定开发板模板：
+
+- **通用自描述固件目标**：如 `x86_64-pc`、`aarch64-efi`；依赖 Multiboot/UEFI、ACPI（MADT/MCFG/IORT/`_PRT`）与 UEFI/Firmware memory map 在运行期发现内存、中断控制器和 PCIe 总线，不绑定单一主板。
+- **可选整机 Profile（`machine_profile`）**：对于依赖上述通用 UEFI/ACPI 目标、但仍存在固件缺漏或需要机型专属拓扑/纠错表（如 `surface-laptop-7`）的整机设备，通过 `kernel/drivers/platform/<profile>/` 实现 `machine_profile` 并配合 `MACHINE_PROFILE=<name>` 链接，而不复制板目录或污染通用构建。
+- **固定 SoC/MCU 开发板（`boards/<board>/`）**：已有架构上的独立单板主要通过 `kernel/arch/<arch>/boards/<board>/` 接入；板级地址和拓扑由平台提供，架构入口通过明确的板级头文件和 hook 接收启动参数。
 
 ## 代码边界
 
-`kernel/arch/<arch>/` 负责指令集机制：异常入口、寄存器访问、页表切换、secondary trampoline 和读取硬件 CPU ID。`kernel/arch/<arch>/boards/<board>/` 负责板级事实：RAM/MMIO 布局、CPU 拓扑、固件启动方法、中断控制器实例、设备资源和关机方式。可复用设备协议放在 `kernel/drivers/`，调度、online 状态和启动编排放在 `kernel/core/` 与 `kernel/proc/`。
+`kernel/arch/<arch>/` 负责指令集机制：异常入口、寄存器访问、页表切换、secondary trampoline、ECAM/IOMMU 机制和读取硬件 CPU ID。`kernel/arch/<arch>/boards/<board>/` 负责目标平台/板级事实：RAM/MMIO 布局、CPU 拓扑、固件启动方法、中断控制器实例、设备资源和关机方式；整机机型额外表由 `kernel/drivers/platform/<profile>/` 提供。可复用设备协议放在 `kernel/drivers/`，调度、online 状态和启动编排放在 `kernel/core/` 与 `kernel/proc/`。
 
 新板不得通过 `CONFIG_BOARD_*` 在 `kernel/arch/<arch>/platform/smp.c` 中增加启动分支。若架构缺少一种通用指令机制，应先增加架构 helper，再由 platform hook 选择和提供参数。
 
@@ -69,7 +73,7 @@ proc_init_secondary
 
 固定设备由 platform 构造 `device_t` 和 `resource_t`；PCI、VirtIO MMIO 等总线优先调用已有枚举器。可复用驱动不得读取 `CONFIG_BOARD_*`，也不得硬编码某块板的 IRQ 或 MMIO 地址。
 
-`board_config_t.ram_base/ram_end` 目前不是内存分配器的唯一来源。新板仍需核对架构启动页表、`platform.h` 和链接脚本中的 RAM 映射，直到内存布局也完全改为运行时平台描述。
+`board_config_t` 仍保留了 `ram_base`/`ram_end` 与 `timer` 字段供静态嵌入式单板使用，但已不再是内存分配器或时基的唯一来源：`x86_64-pc`、`qemu-virt-x86_64` 与 `aarch64-efi` 等通用平台会将这些字段留空，改为由 UEFI/Multiboot 内存图、ACPI 表及架构时钟提供。新板仍需核对架构启动页表、`platform.h` 和链接脚本中的 RAM 映射，确保早期映射窗口与运行时描述一致。
 
 ## Bring-up 顺序
 
@@ -85,9 +89,9 @@ proc_init_secondary
 make ARCH=<arch> BOARD=<board> ABI=both BRINGUP=1 NR_CPUS=1 kernel-only
 make ARCH=<arch> BOARD=<board> ABI=linux BRINGUP=0 NR_CPUS=2 \
     ALLOW_UNVERIFIED_SMP=1 dev-build
-make check-smp-platform-boundary
-make check-arch-boundary
-make check-concurrency-foundation
+make check                         # 主仓轻量门禁（manifests + test + honesty-policy + security-host）
+make ARCH=<arch> check-<arch>-bringup
+# 若已初始化 tests/ 子模块，可追加：make check-integration-host / make full-host-tests
 ```
 
 新平台在完成运行时多核验证前，需要显式设置 `ALLOW_UNVERIFIED_SMP=1`。不要仅凭成功链接就把平台加入已验证列表。

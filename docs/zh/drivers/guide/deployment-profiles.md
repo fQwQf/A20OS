@@ -10,7 +10,7 @@ generic 有两个 DriverStore 层次：
 
 | 目录 | 目的 | 当前状态 |
 |---|---|---|
-| `/boot/drivers` | Early DriverStore；构建时把选定 `.a20drv` 以只读 blob 链入 root ramfs，在挂载真实根盘前加载 | 当前由各架构 `early_drivers.c` 暴露，可缺失或为空 |
+| `/boot/drivers` | Early DriverStore；构建时把选定 `.a20drv` 以只读 blob 链入 root ramfs，在挂载真实根盘前加载 | 当前由各架构（如 RISC-V64、`x86_64`、`aarch64`、`loongarch64`）`early_drivers.c` 暴露（其中 `x86_64` 与 `aarch64` 统一消费生成的 `early-list.h`），可缺失或为空 |
 | `/bin/lib/drivers` | Runtime DriverStore；根文件系统可用后的常规模块与用户服务 | 当前 FAT32 镜像使用 |
 
 Early DriverStore 是解除“模块在根盘上、根盘驱动又是模块”的 bootstrap 循环的唯一允许手段。启动策略可以指定早期加载顺序，但设备 identity、资源和 placement 仍只能出现在 ELF `.a20drv` 描述符中，不能恢复旁车 manifest。
@@ -21,15 +21,15 @@ generic 只链接驱动核心、总线与 `GENERIC_KERNEL_SERVICE_SRCS` 的显�
 
 板级设备通过 `platform_bus` 注册并携带 `hardware_id`，驱动按 platform id 匹配；驱动核心不再允许无总线设备被任意总线无关驱动抢占，无总线驱动必须提供显式 `match()` 才能绑定（UART 串口服务即按设备名匹配）。不得为了移动源文件而在模块中复制 transport、IRQ、DMA 或 class 服务实现。
 
-机器相关的时钟、复位、GPIO 和 pin 配置走 `drivers/clk`、`drivers/reset`、`drivers/gpio`、`drivers/pinctrl` 的 provider/consumer 接口。provider 由普通 platform driver 注册，consumer 只持有 opaque handle；模块导入表提供通用 `clk_*` / `reset_*` / `gpio_*` / `pinctrl_*` 符号，而不是机器目录的私有导出。Surface 的 GCC、PCIe reset、TLMM 和 Apps SMMU 已按此模型拆分，`surface_drvmod.c` 不再注入 clock/reset/pin/iommu 私有 helper。
+机器相关的时钟、复位、GPIO 和 pin 配置走 `kernel/drivers/clk`、`kernel/drivers/reset`、`kernel/drivers/gpio`、`kernel/drivers/pinctrl` 的 provider/consumer 接口。provider 由普通 platform driver 注册，consumer 只持有 opaque handle；模块导入表提供通用 `clk_*` / `reset_*` / `gpio_*` / `pinctrl_*` 符号，而不是机器目录的私有导出。Surface 的 GCC、PCIe reset、TLMM 和 Apps SMMU 已按此模型拆分，`surface_drvmod.c` 不再注入 clock/reset/pin/iommu 私有 helper。
 
-IOMMU 属于内核 DMA 隔离基础设施：RISC-V provider、x86_64 的 Intel VT-d / AMD-Vi provider 与 AArch64 的 SMMUv3 provider 随 `drivers/iommu/*.c` 编入，并统一注册到 `iommu_ops`。VT-d 使用 ACPI DMAR root/context table 与四级 IOVA 页表；AMD-Vi 使用 IVRS、device table、命令/事件环和四级页表；SMMUv3 使用 ACPI IORT 路由、二级 stream table、context descriptor 和四级页表。三者都保留未 attach 设备的 bypass/恒等路径，只有显式 attach 的 requester 进入翻译，避免启用翻译时静默破坏无关 DMA。被动 IVRS 绑定、checked aperture 占用与 DMA 安全关闭的基础设施仍保留，不能按普通外设模块的回收规则提前释放 provider 资源；具体契约见 [原生驱动运行时](native-runtime.md#原生-dma-domain-与页映射)。
+IOMMU 属于内核 DMA 隔离基础设施：RISC-V provider、x86_64 的 Intel VT-d / AMD-Vi provider 与 AArch64 的 SMMUv3 provider 随 `kernel/drivers/iommu/*.c` 编入，并统一注册到 `iommu_ops`。VT-d 使用 ACPI DMAR root/context table 与四级 IOVA 页表；AMD-Vi 使用 IVRS、device table、命令/事件环和四级页表；SMMUv3 使用 ACPI IORT 路由、二级 stream table、context descriptor 和四级页表。三者都保留未 attach 设备的 bypass/恒等路径，只有显式 attach 的 requester 进入翻译，避免启用翻译时静默破坏无关 DMA。被动 IVRS 绑定、checked aperture 占用与 DMA 安全关闭的基础设施仍保留，不能按普通外设模块的回收规则提前释放 provider 资源；具体契约见 [原生驱动运行时](native-runtime.md#原生-dma-domain-与页映射)。
 
 ## embedded
 
-full profile 的 `DRIVER_DEPLOYMENT=embedded` 将 `EMBEDDED_DEVICE_DRIVER_SRCS` 与内核服务静态链接到内核，过滤掉 `driver_manager.c`，不构建 `.a20drv` 包，也不填充或扫描 DriverStore。该静态账本不是 generic 包的并集：RTC、PC speaker、TPM、HDA、vinput 和 vinput-probe 等 module-only 实现当前不会出现在 embedded 镜像。NVMe在x86_64/loongarch64、PS/2在x86_64由embedded显式选择对应的共享实现；DesignWare I²C、I²C-HID与R8169也在静态账本中。
+full profile 的 `DRIVER_DEPLOYMENT=embedded` 将 `EMBEDDED_DEVICE_DRIVER_SRCS` 与内核服务静态链接到内核，过滤掉 `driver_manager.c`，不构建 `.a20drv` 包，也不填充或扫描 DriverStore。该静态账本不是 generic 包的精确全集：`abi-probe`、`audio-pcm-test` 与 `vinput-probe` 等位于 `kernel/drvmod/probes/` 的探针模块只由 generic/测试构建；此前仅存在于模块目录的 `goldfish_rtc.c`、`cmos_rtc.c`、`pc_speaker.c`、`hda.c`、`virtio_input.c` 与 `tpm.c` 已抽离至 `kernel/drivers/` 成为共享实现，供 `kernel/drvmod/modules/` 包装与适用架构的 `EMBEDDED_DEVICE_DRIVER_SRCS` 共同复用。
 
-MCU profile 是构建图例外：`armv7m` 强制 `PROFILE=mcu`，直接通配 `BOARD_DRIVER_DIR`（当前为 `kernel/arch/armv7m/boards/stm32f103/drivers/*.c`）和板级平台源码，不消费 full profile 的 `DRIVER_KERNEL_SRCS`。armv7m、arm32、riscv32 默认 embedded；实际源码选择还须区分 MCU 和 full-profile 分支。PPC64LE 已退休，不列入当前支持矩阵。其他架构可显式选择 embedded，但必须按实际构建分支核对所需能力。
+MCU profile 是构建图例外：`armv7m` 强制 `PROFILE=mcu`，直接通配 `BOARD_DRIVER_DIR`（当前为 `kernel/arch/armv7m/boards/stm32f103/drivers/*.c`）和板级平台源码，不消费 full profile 的 `DRIVER_KERNEL_SRCS`。armv7m、arm32、riscv32 默认 embedded；实际源码选择还须区分 MCU 和 full-profile 分支。`ppc64le` 与 `loongarch32` 已退休并从源码树移除，不再列入支持矩阵。其他架构可显式选择 embedded，但必须按实际构建分支核对所需能力。
 
 模块包装通常通过包含 `kernel/drivers/` 下的共享实现并改写 `DRIVER_REGISTER` 来复用同一协议源码；只有在 `tools/mk/driver-modules.mk` 明确提供包装和架构清单项时，这种双部署才成立。embedded 不是第二个驱动模型，也不应产生只适用于 STM32 的部署 API。
 

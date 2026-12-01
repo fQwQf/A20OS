@@ -66,7 +66,7 @@
 
 统一驱动管理器（`kernel/drivers/core/driver_manager.c`）从 DriverStore `/bin/lib/drivers` 读取用户服务包的描述符，并在其设备真实存在时直接生成该用户进程（`driver_manager_spawn_user`）；描述符声明 `SUPERVISED` 的包（如 rtcd）生命周期归服务监督者 svcmgr，管理器只记录。每个设备只有一个 owner：用户拥有的窗口（`udriver_mmio_user_owned`）只允许内核 read-only 探针绑定。完整的跨权限域 `.a20drv` 格式见 [`kernel-modules.md`](../drivers/guide/kernel-modules.md)。
 
-`kernel/drivers/core/udriver.c` + syscall `0x0C00–0x0C09`（处理在 `kernel/abi/native/sys_native_device.c`）：
+`kernel/drivers/udriver/udriver.c` + syscall `0x0C00–0x0C09`（处理在 `kernel/abi/native/sys_native_device.c`）：
 
 - MMIO 授权：`device_map_mmio` 只允许映射白名单内的设备物理窗口（窗口表按板静态注册），任务无法映射任意内存或其他设备；`user_owned` 窗口在映射前强制当前任务先 `device_claim`；
 - 所有权仲裁：`device_claim/release`（`0x0C07/0x0C08`）按窗口记录 owner pid，同一设备只有一个用户 owner；`udriver_task_cleanup` 在任务退出时自动释放 claim 与 IRQ 绑定，监管者重启的新驱动不会撞上旧注册；
@@ -95,7 +95,7 @@
 
 ## IOMMU 硬件 DMA 隔离
 
-`kernel/drivers/core/riscv_iommu.c` 实现 RISC-V IOMMU（QEMU `riscv-iommu-pci`）的 bring-up 与静态翻译探测：
+`kernel/drivers/iommu/riscv_iommu.c` 实现 RISC-V IOMMU（QEMU `riscv-iommu-pci`）的 bring-up 与静态翻译探测：
 
 - BAR/capability 解析（version 16，spec 1.0），分配 DDT(1LVL)/CQ/FQ 并编程使能（CQON/FQON/DDTP 完成）；
 - devid 1（IOMMU 自身）保持 passthrough DC；devid 0 配置 SV39 翻译域（3 级页表），经 TR_REQ 验证已映射 IOVA 精确翻译、未映射 IOVA 被硬件拒绝（fault=1, cause=13）；

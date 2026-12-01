@@ -49,7 +49,7 @@ echo hello > /tmp/hello
 ```sh
 make ARCH=arm32 BOARD=qemu-virt-arm32 ABI=both BRINGUP=0 RAMFS_USER=1 RAMFS_FPU_TESTS=1 \
   DRIVER_DEPLOYMENT=embedded kernel-only -j2
-python3 tools/qemu/check_serial_shell.py --arch arm32 --kernel 构建输出目录/kernel.elf \
+python3 tests/tools/qemu/check_serial_shell.py --arch arm32 --kernel 构建输出目录/kernel.elf \
   --memory-mb 64 --fpu --timers --stress-forks 40
 ```
 
@@ -163,7 +163,7 @@ tools/a20 console lichee-pi-zero --serial /dev/ttyUSB0 --auto-handoff
 生产代码宿主测试入口为：
 
 ```sh
-python3 -m unittest tools.tests.test_sunxi_mmc
+python3 -m unittest tests.tools.tests.test_sunxi_mmc
 ```
 
 ASan/UBSan fixtures 检查 SDHC/SDSC 读写、容量/地址边界、写保护、无卡、CRC/FIFO/ clock/power/状态超时、分配失败及 probe/remove 清理。实际管脚时序、卡片兼容性、供电和持久性仍待真机验证。
@@ -174,7 +174,7 @@ ASan/UBSan fixtures 检查 SDHC/SDSC 读写、容量/地址边界、写保护、
 
 驱动由内部 DAC FIFO 和 sun6i 风格 DMA 组成，固定 48 kHz stereo S16_LE， DMA channel 0 独占，使用 DRQ15、32 KiB 环形缓冲。写入有背压，支持尾部排空，欠载或无法可靠判断已消费的周期返回错误；停止超时时保留仍可能被 DMA 使用的内存。不支持录音、混音、HDMI 或自动切换采样率。板级时钟配置仅修改音频和 DMA 相关位，拒绝接管不匹配的活跃音频 PLL。明确连接的设备可通过现有 `/dev/audioN` 接口播放。
 
-默认 shell 镜像不含播放器；验证外接音频时，可在现有 shell 构建/打包命令末尾添加`-- RAMFS_MEDIA=1`，将已有 `audioplay` 和 `videoplay` 一并嵌入。这些命令仍须使用与实际 Dock/接线匹配的 DTB；不能只改布尔属性就代替供电、引脚和线路。进入 shell 后可运行 `audioplay --tone 440 --duration 1000`。`python3 -m unittest tools.tests.test_sunxi_audio` 检查生产驱动的 codec、DMA、背压、欠载和错误清理；测试不代表 Dock 电气输出已经验收。
+默认 shell 镜像不含播放器；验证外接音频时，可在现有 shell 构建/打包命令末尾添加`-- RAMFS_MEDIA=1`，将已有 `audioplay` 和 `videoplay` 一并嵌入。这些命令仍须使用与实际 Dock/接线匹配的 DTB；不能只改布尔属性就代替供电、引脚和线路。进入 shell 后可运行 `audioplay --tone 440 --duration 1000`。`python3 -m unittest tests.tools.tests.test_sunxi_audio` 检查生产驱动的 codec、DMA、背压、欠载和错误清理；测试不代表 Dock 电气输出已经验收。
 
 显示侧可消费固件提供的标准 DT simple-framebuffer，接入已有 GPU/fbdev；其宽高、stride、格式、显存预留均来自真实交接。ARM32 对 RAM 帧缓冲还保留其覆盖的完整 1 MiB section，并统一内核别名与用户映射属性；无法安全处理的映射拒绝接管。目前本板固件配置没有初始化具体 LCD，A20 也没有 V3s TCON/DE2 原生驱动。 LCD 面板型号、RGB 时序、背光和复位接线确定前，默认配置仍为串口输出。
 

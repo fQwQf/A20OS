@@ -157,13 +157,13 @@ make ARCH=riscv64 image-world PKG_WORLD=base   # 打包 → 建库 → 组镜像
 完整文档：[docs/zh/packaging/](docs/zh/packaging/overview.md)（总览、recipe 参考、world 组装、仓库与签名、CI/CD、迁移路线）。
 
 ## 测试与质量保证
-作为一个严肃的底层项目，A20OS 建立了一套完备的测试门禁。开发者在提交代码前可通过 `Makefile` 目标进行本地校验：
+作为一个严肃的底层项目，A20OS 建立了一套完备的测试门禁。开发者在提交代码前可通过 `Makefile` 目标进行本地校验（主仓直接运行宿主自检；`smoke-*`、`test-nat-rewrite` 等系统级与集成门禁需先初始化 `tests/` 子模块）：
 * **基础 bring-up**：`make smoke-riscv64` 只启动 `BRINGUP=1` 的 kernel-only 镜像，要求串口日志出现 `part ok` 与 `System is going down for power-off NOW`，即内核跑完 bring-up 并主动关机；超时退出码 124 视为失败。它不验证系统调用。
 * **系统调用测试**：运行 `make smoke-abi-linux`，在 QEMU 中验证 Linux ABI syscall smoke；`smoke-syscall-ext` 覆盖 keyring/AIO/acct/fanotify/pidfd/io_uring/landlock/userfaultfd/perf/fileattr 等扩展 syscall。
 * **高负载压力测试**：包含 `smoke-sched-stress`、`smoke-vfs-stress` 等并发压力校验，用于捕获隐蔽的死锁或崩溃。
 * **用户态服务测试**：运行 `make smoke-native-fs-all`，验证 svcmgr 托管的用户态文件系统宿主 ufsd 四种后端（FAT/ext4 读写、ISO9660/NTFS 只读）及 SIGKILL 崩溃恢复；`smoke-native-svc`/`smoke-native-registry` 覆盖监管自愈与按名重绑。
-* **架构合规性验证**：例如 `make check-concurrency-foundation`，在编译期严格审查代码是否符合 SMP 锁模型契约。
-* **网络门禁**：`make smoke-network-suite` 覆盖 socket 与协议栈；`smoke-net-accept` 覆盖真实 lwIP LISTEN pcb 的入站 accept；`smoke-netfilter-nat` 用 QEMU `hostfwd` 打通 DNAT（宿主 18081 → guest 18082）并由宿主侧探针收到回显；`smoke-ct-capacity` 把 conntrack 表填到 `ct_capacity` 断言 LRU 淘汰的是最久未用的那一条、再用短超时断言回收；`test-nat-rewrite` 在主机侧对 SNAT/MASQUERADE 的地址与端口改写、回程元组做单元断言；`smoke-net-tcp-lanes` 是多 lane 下的 TCP 结构性门禁。
+* **宿主自检与安全门禁**：主仓直接提供 `make check`（聚合 `check-manifests` 清单校验、`test` 轻量宿主单测、`check-honesty-policy` 21 条安全不变量、`check-security-host` 宿主安全策略单测）与 `make check-docs`；初始化 `tests/` 子模块后还可运行 `make check-integration-host` 与 `make full-host-tests`。
+* **网络门禁**：`make smoke-network-suite` 覆盖 socket 与协议栈；`make smoke-net-accept` 覆盖真实 lwIP LISTEN pcb 的入站 accept；`make smoke-netfilter-nat` 用 QEMU `hostfwd` 打通 DNAT（宿主 18081 → guest 18082）并由宿主侧探针收到回显；`make smoke-ct-capacity` 把 conntrack 表填到 `ct_capacity` 断言 LRU 淘汰的是最久未用的那一条、再用短超时断言回收；`make test-nat-rewrite` 在主机侧对 SNAT/MASQUERADE 的地址与端口改写、回程元组做单元断言；`make smoke-net-tcp-lanes` 是多 lane 下的 TCP 结构性门禁。
 
 ## 参与贡献
 我们非常欢迎来自开源社区的代码贡献，共同探索下一代操作系统架构！
@@ -182,22 +182,27 @@ make ARCH=riscv64 image-world PKG_WORLD=base   # 打包 → 建库 → 组镜像
 │   ├── arch/         # 指令集机制 (trap, page table, context switch)
 │   ├── boot/         # 启动路径与链接脚本
 │   ├── core/         # 核心基础设施 (锁, timekeeping, panic)
-│   ├── drivers/      # 混合设备驱动抽象与实现
-│   ├── drvmod/       # 驱动包 (a20drv) 装载框架与示例
+│   ├── drivers/      # 混合设备驱动核心 (core/dma/udriver/firmware/iommu/platform)、总线与设备实现
+│   ├── drvmod/       # 驱动包 (a20drv) 装载框架、modules 包装与 probes 探针
 │   ├── ext/          # 内核可编程扩展点 (KEP)
 │   ├── fs/           # 模块化 VFS 框架与各文件系统实现
 │   ├── include/      # 跨架构共享的公共头文件
-│   ├── ipc/          # 高级通道通信 (Channels, Events, SysV)
+│   ├── ipc/          # 高级通道通信 (Channels, Events, SysV/POSIX)
 │   ├── mcu/          # 无 MMU 的 MCU (STM32) bring-up
 │   ├── mm/           # 内存管理, Native VMO/VMAR, OOM, Page Cache
-│   ├── net/          # Socket 层与异步网络进度驱动
-│   ├── proc/         # 任务调度与状态机
+│   ├── net/          # Socket 层与异步网络进度驱动 (含 protocol/ lwIP 改动说明 DIVERGENCE.md)
+│   ├── proc/         # 任务调度、进程状态机与 nsproxy
+│   ├── security/     # 凭证快照、DAC、capabilities/userns、Landlock、seccomp、keyring、MLS/Biba、审计环
 │   ├── syscall/      # syscall 分发与追踪
 │   ├── vdso/         # 各架构 vDSO 时间快路径
-│   └── external/     # vendored 第三方源码；lwIP 已带 A20OS 自有改动，见其 DIVERGENCE.md
+│   └── external/     # 第三方源码与可选子模块 (f-stack、lwip-upstream 等)
 ├── kernel/arch/*/boards/  # 板级内存、设备、IRQ、timer 与 SMP 启动
+├── user/             # 用户态服务 (svcmgr/sessiond/authd/auditd)、CLI、a20auth 与 Native SDK
+├── selftests/        # 主仓轻量宿主自检（含 drivers/ 驱动宿主回归与文档工具测试）
+├── tools/            # 构建规则 (mk/)、a20 runner、check/ 静态门禁、probes/ 与文档工具
+├── build/            # 统一构建与缓存根目录 (kernel/, user/, packages/, cache/, tmp/)
 ├── docs/             # 设计方案与技术专题说明文档
-└── Makefile          # 高度定制化跨平台构建脚本
+└── Makefile          # 跨平台构建与主仓检查入口
 ```
 
 ## 许可协议与鸣谢

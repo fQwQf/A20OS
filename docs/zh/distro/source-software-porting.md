@@ -60,7 +60,7 @@ git -C user/external/apps/example rev-parse HEAD
 
 ### 4.1 基础命令：放入 `user/Makefile`
 
-把单个 C 文件放入 `user/cmds/<group>/name.c`，当前 Makefile 会通过 `cmds/*/*.c` 自动发现本地命令。它会使用当前 `ARCH`、musl 头文件、CRT 和 `LIBC` 链接，并将二进制放进对应的 `user/build/<variant>/`。这种方式适合小型、启动后总是存在的命令；不要把大型第三方工程硬塞进通配符规则。
+把单个 C 文件放入 `user/cmds/<group>/name.c`，当前 Makefile 会通过 `cmds/*/*.c` 自动发现本地命令。它会使用当前 `ARCH`、musl 头文件、CRT 和 `LIBC` 链接，并将二进制放进对应的 `build/user/<variant>/`。这种方式适合小型、启动后总是存在的命令；不要把大型第三方工程硬塞进通配符规则。
 
 ### 4.2 可选软件：作为 Alpine 上游包写进 world 清单
 

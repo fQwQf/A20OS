@@ -4,7 +4,7 @@
 
 ## 架构与源码定位
 
-四个 Surface 实例均使用通用 `board = "aarch64-efi"` 和 `[machine] platform = "surface-laptop-7"`（实例名与 `build/surface-laptop-7/` 输出路径沿用旧名）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源。通用 `MACHINE_PROFILE=generic` 构建不链接本目录任何源文件；早期 PCIe/SMMU/GPIO/时钟常量只属于这一显式单机型 profile，这是明确的设计边界：
+四个 Surface 实例均使用通用 `board = "aarch64-efi"`、`[machine] platform = "surface-laptop-7"`，并通过各实例 `[rootfs]` 的 `early_drivers`/`drivers` 显式声明早期与运行时 `.a20drv` 模块（实例名与 `build/surface-laptop-7/` 输出路径沿用既有命名）。Early DriverStore 与 `x86_64` 一致，由 `kernel/arch/aarch64/platform/early_drivers.c` 消费构建生成的 `early-list.h`，不再通过 `SURFACE_GUI`/`SURFACE_DRIVERS`/`SURFACE_TOUCHPAD` 等机型衍生开关或 `#ifdef` 选择模块与测试前端（测试前端改用通用的 `ramfs_gui_test` / `ramfs_driver_test`）。`machine_profile` 注入 X1E80100 的内存布局、CPU 拓扑与 ACPI-only 机器的 board fallback；GCC、TLMM、GENI I2C、Apps SMMU 与合盖节点先按 mainline DTB compatible（`qcom,x1e80100-gcc`、`qcom,x1e80100-tlmm`、`qcom,geni-i2c`、`qcom,x1e80100-smmu-500`、`gpio-keys`）匹配 firmware 设备，缺失时才发布静态资源。Apps SMMUv2 通用硬件逻辑已抽离至 `kernel/drivers/iommu/arm_smmu_v2.c`（`kernel/include/drivers/iommu/arm_smmu_v2.h`），`surface_smmu.c` 只保留 EL2 访问器与平台绑定。通用 `MACHINE_PROFILE=generic` 构建不链接本目录任何源文件；早期 PCIe/SMMU/GPIO/时钟常量只属于这一显式单机型 profile，这是明确的设计边界：
 
 | 位置（相对仓库根目录） | 职责 |
 | --- | --- |
@@ -71,7 +71,7 @@ ip -4 route
 | --- | --- | --- |
 | `surface-laptop-7-shell` | 仅 RAMFS BusyBox + 内置键盘 | `tools/a20 package surface-laptop-7-shell -- -j8` |
 | `surface-laptop-7-gui` | RAMFS + `gui-test`（GOP/DRM 色条与触摸屏/键盘测试） | `tools/a20 package surface-laptop-7-gui -- -j8` |
-| `surface-laptop-7-drivers` | RAMFS 外设验收界面（USB 存储只读、触控板、合盖、RTC） | `tools/a20 package surface-laptop-7-drivers -- -j8 SURFACE_TOUCHPAD=1` |
+| `surface-laptop-7-drivers` | RAMFS 外设验收界面（USB 存储只读、触控板、合盖、RTC） | `tools/a20 package surface-laptop-7-drivers -- -j8` |
 
 若仅更新 FAT32 U 盘上的引导程序，可从对应 `.img` 提取 `BOOTAA64.EFI` 放到 U 盘 `EFI/BOOT/BOOTAA64.EFI`：
 
@@ -117,16 +117,16 @@ aarch64-linux-gnu-gcc -static -O2 -std=gnu99 -Ikernel -Ikernel/include \
     tests/tools/tests/laptop_input_paths.c -o /tmp/laptop_input_paths
 qemu-aarch64 /tmp/laptop_input_paths
 
-# WCN7850 平台、服务与共享时钟回归
-python3 tools/drivers/test_wcn7850_platform.py \
+# WCN7850 平台、服务与共享时钟回归（其中 test_wcn7850_service 与 test_surface_clocks 已接入 make test）
+python3 selftests/drivers/test_wcn7850_platform.py \
   --linux-source ~/sl7-linux/linux-upstream \
   --out build/evidence/surface-laptop-7/wifi-runtime/platform-regressions
-python3 tools/drivers/test_wcn7850_service.py
-python3 tools/drivers/test_surface_clocks.py \
+python3 selftests/drivers/test_wcn7850_service.py
+python3 selftests/drivers/test_surface_clocks.py \
   --out build/evidence/surface-laptop-7/wifi-runtime/shared-clock-regressions
 ```
 
-用户态连接服务集成测试（`tools/drivers/test_wcn7850_station.py`）可配合 `--radio wcn7850` 构建目录运行。
+用户态连接服务集成测试（`selftests/drivers/test_wcn7850_station.py`）可配合 `--radio wcn7850` 构建目录运行。
 
 ## 排障定位
 

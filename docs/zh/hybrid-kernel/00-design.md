@@ -63,7 +63,7 @@ graph TD
 | 统一驱动框架 | `kernel/drivers/core/driver_core.c` | `driver_t` 模块模型、class 设备、DriverStore 扫描 |
 | drvmod 模块加载 | `kernel/drvmod/loader.c` | ELF ET_REL 装载 + `.a20drv` 描述段 + DriverEntry |
 | 双态部署环境层 | `kernel/include/drivers/dual/drv_env.h` | 提供 `KERNEL/USER/DRVMOD` 三后端；当前样板实际使用 USER 与 DRVMOD，尚非完整同源双态驱动 |
-| IOMMU bring-up | `kernel/drivers/core/riscv_iommu.c` | RISC-V IOMMU DDT/CQ/FQ、动态原生/用户 per-device domain、map/unmap 与 fault 消费；已有 QEMU EDU DMA/隔离验证，AMD-Vi 翻译后端仍未实现 |
+| IOMMU bring-up | `kernel/drivers/iommu/riscv_iommu.c` | RISC-V IOMMU DDT/CQ/FQ、动态原生/用户 per-device domain、map/unmap 与 fault 消费；已有 QEMU EDU DMA/隔离验证，AMD-Vi 翻译后端仍未实现 |
 | 对象统计与配额 | `/proc/a20/objects` | 七项实时对象计数 + 累计计数审计 + 句柄硬配额 |
 | vDSO | `kernel/vdso/riscv64/vdso.S` | `clock_gettime` 等零陷入读取 |
 | 用户态文件系统层 | `kernel/fs/uxfs/` + `user/svc/ufsd.c` | uxfs 代理把 vnode ops 经 Channel 转发给 ufsd 多人格宿主（fat/ext4/iso9660/ntfs-ro）；块 IO 经受控 fs_block_io 进入内核块层 |
@@ -122,7 +122,7 @@ SPSC 字节环（全相对偏移，跨进程不同虚拟地址可用；acquire/r
 
 ### IOMMU 硬件 DMA 隔离
 
-`kernel/drivers/core/riscv_iommu.c` 完成 RISC-V IOMMU bring-up：DDT(1LVL)/CQ/FQ 编程与使能，devid 0 配置静态 SV39 翻译域并经 TR_REQ 验证已映射/未映射 IOVA，devid 1 保持 passthrough。该静态 probe 是早期 bring-up；后续已实现用户驱动 per-device domain 的动态 claim/map/unmap/release 与 fault 队列消费，PCI EDU 的授权内 DMA、越界 fault 阻断及重新 claim 已有 QEMU 门禁。当前适用范围和剩余限制见 [驱动运行时](../drivers/guide/native-runtime.md) 与 混合内核现状。
+`kernel/drivers/iommu/riscv_iommu.c` 完成 RISC-V IOMMU bring-up：DDT(1LVL)/CQ/FQ 编程与使能，devid 0 配置静态 SV39 翻译域并经 TR_REQ 验证已映射/未映射 IOVA，devid 1 保持 passthrough。该静态 probe 是早期 bring-up；后续已实现用户驱动 per-device domain 的动态 claim/map/unmap/release 与 fault 队列消费，PCI EDU 的授权内 DMA、越界 fault 阻断及重新 claim 已有 QEMU 门禁。当前适用范围和剩余限制见 [驱动运行时](../drivers/guide/native-runtime.md) 与 混合内核现状。
 
 ### Linux ABI 透明获益
 

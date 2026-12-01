@@ -143,7 +143,7 @@ CUBIC 的范围与未做的部分逐条登记在 `kernel/external/lwip/DIVERGENC
 - **§4.2 的 TCP-friendly 区域已落地**（`8115a0c1a`）。`tcp_cubic_w_est()` 按`W_max*beta_cubic + alpha_aimd*(t/RTT)` 算 Eq. 4，两条曲线取**较大者**作为目标（4.2 原文是 "cwnd SHOULD be set to W_est(t)"，所以友好线是地板不是天花板）。`alpha_aimd` 由 `BETA` 导出（`3(1-b)/(1+b) = 542/1024`）而不是抄写，因此不会与上面的 beta 走散。此前那个"Reno 速率近似"（W_cubic 不给增长就每确认 cwnd 加 1 MSS）已删除：那是一个**速率**而不是**目标**，它既不看 `t/RTT` 也不看流量自己的 `W_max`，在平台上以 1/cwnd 段每 RTT 的速度无限爬，比 Eq. 4 所派生的 AIMD(alpha_aimd, beta_cubic) 慢，也就是说"至少不差于 Standard TCP"这条性质此前只是**声称**、没有交付。
 - **没有做的部分**：HyStart / TCP-AQ / DCTCP / Prague、ECN、`W_max` 跨 pcb 持久化。平台分支保留 1 MSS 的地板，理由也改了：它不再是 4.2 的近似，而是 4.2 在`W_cubic(t)` 与 `W_est(t)` **双双不高于 cwnd** 时唯一给出的进展（此时 `(W_cubic(t+RTT)-cwnd)/cwnd` 为负，RFC 没说话）。
 - **必须一起读的边界**（登记在 `tcp_cubic_priv.h` 与 DIVERGENCE §2.7）：lwIP 2.2.x 的`struct tcp_pcb` **没有 `rtt` 字段**，本栈唯一能测的 RTT 是 `pcb->sa`，以整个`TCP_SLOW_INTERVAL`（500 ms）为单位采样，所以 Eq. 4 的分母在 0.5 s 以下没有分辨率。`sa == 0`（回环、大多数局域网）被兜底成一个 tick，于是 `alpha/0.5s = 1.07` 段/秒。这反过来界定了这一区域能在哪里起约束作用：Eq. 4 只在 `alpha*K/RTT > 0.3*W_max`时压过 Eq. 1，也就是 `W_max` 低于约 3.25 段。**所以 4.2 是真的，但只在窗口量级的低端决定窗口**——在 CUBIC 真正要对付的大窗口传输上它不会成为约束项。毫秒级 RTT 需要在 `tcp_in.c` 里更新一个新 pcb 字段，未做。
-- 主机侧门禁 `tools/host-tests/test-tcp-cubic-host.sh`，`test_tcp_friendly()` 跨 (t, RTT) 钉住 Eq. 4，`test_friendly_region_binding()` 在 `sa=1` 与 `sa=40` 下把区域选择推过真实的 ACK 路径。
+- 主机侧门禁 `tests/tools/host-tests/test-tcp-cubic-host.sh`，`test_tcp_friendly()` 跨 (t, RTT) 钉住 Eq. 4，`test_friendly_region_binding()` 在 `sa=1` 与 `sa=40` 下把区域选择推过真实的 ACK 路径。
 
 ### 运行时控制面：`/proc/a20/netfilter` 的 conntrack 与 NAT 动词
 
@@ -167,7 +167,7 @@ NAT 规则的语法、连接跟踪表的结构、以及**诚实的边界**（无
 | `SO_SNDBUF` | 被接受然后忽略 | 直接写 pcb 的 `snd_buf`，约束该 socket 能排进 lwIP 的字节数；`getsockopt` 回读夹紧后的生效值 |
 | `SO_RCVBUF` | 被接受然后忽略 | 经 pcb 的 `wnd_limit` 字段约束该连接的接收窗口；`getsockopt` 回读生效值 |
 
-**必须一起说的限制**，否则名字会骗人（理由写在`kernel/net/backends/lwip/socket_inet.c` 的 `net_inet_tcp_buf_apply()` 函数头注释里，lwIP 侧的分歧登记在 `kernel/external/lwip/DIVERGENCE.md` §2.10）：
+**必须一起说的限制**，否则名字会骗人（理由写在`kernel/net/backends/lwip/socket_inet.c` 的 `net_inet_tcp_buf_apply()` 函数头注释里，native 衍生 lwIP 侧的分歧登记在 `kernel/net/backends/native/protocol/DIVERGENCE.md` §2.10）：
 
 - `SO_SNDBUF` 只约束**已排队未确认**的字节，**不约束在途飞行字节**——在途由拥塞控制（cwnd / `pcb->cwnd`）负责，在这里也管它会与算法对着干。抬高位子不会放宽 cwnd。
 - **抬高对既有连接立即生效**（`272c80a2f`）。ceiling 双向写进 `pcb->snd_buf`：lwIP 原生没有在途增长 `snd_buf` 的接口，内核实现了该动态写入（`socket_inet.c:1688` 的 `net_inet_tcp_buf_apply()`），并把依赖的不变量登记进 DIVERGENCE §2.10。改动修正了发送路径预留空间计算逻辑，避免在空发送队列上阻塞。下调操作等待未确认数据收到 ACK 后让出空间。
@@ -253,7 +253,7 @@ MTU 是配置面的关键路径之一。`a20_lwip_if_set_mtu()` 按档位帧缓�
 
 `/proc/net/` 下另有 `tcp6` 与 `udp6` 两个文件（`procfs.c:464-469`），按 v6 的四字布局渲染，与 `tcp` / `udp` 分开，v4 文件不再混入 v6 行。这一对文件是 `c34ddd7f8`（AF_INET6 socket 真正拿到 pcb）带进来的——在那之前 v6 的 bind/listen/accept 走不通，把它们渲染出来只会显示一张空表，把"v6 入站不可达"这件事藏起来。
 
-**`[tx_csum_offload:off]` 与 `[rx_csum_offload:off]` 是设计结果，不是没做完。**两个能力位已定义（`kernel/drivers/core/driver_class.h:171-172`）但**永不置位**。理由（已按源码复核，见 `docs/zh/net/checksum-offload.md`）：lwIP 2.2.2 **确实带**承载该握手的位（`netif.h:140-153` 的 `NETIF_CHECKSUM_GEN_*/CHECKSUM_*` 与 `:340-342` 的`netif->chksum_flags`），但被 `LWIP_CHECKSUM_CTRL_PER_NETIF` 关着（`opt.h:2371-2373`默认 0），而且打开它也不够：TCP 发送路径 `tcp_out.c:1587-1596` 无条件写完整校验和，`recv()` 这条 HAL 没有逐帧传递"验过了"的通道，而 QEMU 的 virtio-net 从不设置`VIRTIO_NET_HDR_F_DATA_VALID`。贸然置位会让 lwIP 去验一个设备根本没算的校验和，属于静默损坏。`MRG_RXBUF` 不同：它是纯设备侧的接收属性，lwIP 从来看不见，所以协商了的驱动**应该**上报它（virtio-net 就是这样，且现已由真实跨缓冲收帧验证）。
+**`[tx_csum_offload:off]` 与 `[rx_csum_offload:off]` 是设计结果，不是没做完。**两个能力位已定义（`kernel/include/drivers/core/driver_class.h:177-178`）但**永不置位**。理由（已按源码复核，见 `docs/zh/net/checksum-offload.md`）：lwIP 2.2.2 **确实带**承载该握手的位（`netif.h:140-153` 的 `NETIF_CHECKSUM_GEN_*/CHECKSUM_*` 与 `:340-342` 的`netif->chksum_flags`），但被 `LWIP_CHECKSUM_CTRL_PER_NETIF` 关着（`opt.h:2371-2373`默认 0），而且打开它也不够：TCP 发送路径 `tcp_out.c:1587-1596` 无条件写完整校验和，`recv()` 这条 HAL 没有逐帧传递"验过了"的通道，而 QEMU 的 virtio-net 从不设置`VIRTIO_NET_HDR_F_DATA_VALID`。贸然置位会让 lwIP 去验一个设备根本没算的校验和，属于静默损坏。`MRG_RXBUF` 不同：它是纯设备侧的接收属性，lwIP 从来看不见，所以协商了的驱动**应该**上报它（virtio-net 就是这样，且现已由真实跨缓冲收帧验证）。
 
 ## 用户命令消费方式
 
@@ -294,7 +294,7 @@ DHCP 作为 lwIP timeout 处理的一部分运行。它在更新 netif 地址和
 - [x] 命令行解析器识别全部六个 `a20.*` 键。
 - [x] `a20.dhcp=1` 触发 DHCP 并覆盖静态值。
 - [x] `/proc/net/config` 暴露生效配置。
-- [x] `user/cmds/net/wget.c` 从 `/proc/net/config` 读取 DNS。
+- [x] 原独立 `user/cmds/net/wget.c` 已退役（HTTP 下载改用 BusyBox `wget`），`/proc/net/config` DNS 读取由 `user/cmds/net/dns_test.c` 与下述 `ping.c` 覆盖。
 - [x] `user/cmds/net/ping.c` 从 `/proc/net/config` 读取 DNS。
 - [x] `user/cmds/net/udpsend.c` 能容忍未配置状态下的 `-ENETUNREACH`。
 - [x] 需要 NAT 配置的部分 QEMU run/smoke 目标传入 `a20.ip=10.0.2.15 a20.netmask=255.255.255.0 a20.gateway=10.0.2.2 a20.dns=10.0.2.3 a20.hostname=a20os`；两个 AArch64 板级目标使用上述编译期 bootargs。

@@ -17,8 +17,8 @@
 
 | 消费路径 | 已验证行为 | 当前直接证据 |
 | --- | --- | --- |
-| musl getentropy/getrandom 调用者 | 合法零长度 NULL 返回 0；非法 flag 仍拒绝；首次复制失败为 EFAULT，后续分块失败返回此前完整复制的前缀。 | `python3 -m unittest tools.tests.test_getrandom_abi`，1 项通过；实际 Linux 对照与生产 A20 适配函数实现提交见 `18c25c123`。RNG/usercopy 为替代边界，不证明整个应用或熵质量。 |
-| shell ulimit / prlimit 调用者 | soft > hard 拒绝且不修改状态；新旧值共用缓冲区正确；跨 uid 查询拒绝；显式 self pid 的引用归还；无效 pid 不因空请求而成功。 | `python3 tools/tests/test_rlimit_policy_host.py` 11 项、`python3 -m unittest tools.tests.test_prlimit_abi` 1 项通过，实现提交见 `23add78a3`。现有软硬限制单值映射及简化凭据匹配的 partial 边界仍保留在覆盖表。 |
+| musl getentropy/getrandom 调用者 | 合法零长度 NULL 返回 0；非法 flag 仍拒绝；首次复制失败为 EFAULT，后续分块失败返回此前完整复制的前缀。 | `python3 -m unittest tests.tools.tests.test_getrandom_abi`，1 项通过；实际 Linux 对照与生产 A20 适配函数实现提交见 `18c25c123`。RNG/usercopy 为替代边界，不证明整个应用或熵质量。 |
+| shell ulimit / prlimit 调用者 | soft > hard 拒绝且不修改状态；新旧值共用缓冲区正确；跨 uid 查询拒绝；显式 self pid 的引用归还；无效 pid 不因空请求而成功。 | `python3 tests/tools/tests/test_rlimit_policy_host.py` 11 项、`python3 -m unittest tests.tools.tests.test_prlimit_abi` 1 项通过，实现提交见 `23add78a3`。现有软硬限制单值映射及简化凭据匹配的 partial 边界仍保留在覆盖表。 |
 
 ## 本轮真实客体运行（2026-11-16）
 

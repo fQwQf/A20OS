@@ -6,7 +6,7 @@
 
 ```sh
 make ARCH=riscv64          # 等同 kernel-only，不运行测试
-make test                 # 5 个宿主 C 单测和 ELF 解析测试
+make test                 # 12 个宿主 C 单测（含 PCI/IOMMU/SDK）和 6 项 Python 自检
 make host-tests           # make test 的兼容入口
 make check                # 清单检查和轻量测试
 make check-docs           # 文档一致性

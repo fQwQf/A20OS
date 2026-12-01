@@ -80,7 +80,7 @@ link status 包含 state、rtt_us、帧数、丢弃数、retransmits 和 HELLO �
 make check-cluster-unit
 make check-cluster-loopback
 make smoke-native-cluster
-python3 tools/cluster/check-cluster-udp.py --faults --restart
+python3 tests/tools/cluster/check-cluster-udp.py --faults --restart
 ```
 
 集群验证与门禁运行见 [运维部署与排障](10-operator-guide.md)。

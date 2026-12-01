@@ -6,12 +6,12 @@ This acceptance test utilizes two independent RISC-V QEMU kernels to implement t
 
 ```bash
 make check-cluster-udp
-python3 tools/cluster/check-cluster-udp.py --faults --restart
+python3 tests/tools/cluster/check-cluster-udp.py --faults --restart
 ```
 
 The script automatically generates the configuration `ARCH=riscv64 BRINGUP=1 RAMFS_USER=1 DRIVER_DEPLOYMENT=embedded`, retrieves the QEMU parameters from the Makefile, installs virtio-net, and configures the guest addresses `10.0.3.2/24` and `10.0.3.3/24`. The configuration of the embedded driver is essential: failures caused by unbound network interfaces cannot be attributed to the cluster handshake when only a generic kernel is available without a NIC module.
 
-The host's L2 UDP port is automatically assigned, and the guest's CL port is set to 44020. The default log directory is `.kernel-build/cluster/udp`, which can be overridden using the `--log-dir` option. The `--skip-build` option uses the current build output. The script only cleans up the QEMU processes and sockets it created; it does not terminate other instances.
+The host's L2 UDP port is automatically assigned, and the guest's CL port is set to 44020. The default log directory is `build/cluster/udp`, which can be overridden using the `--log-dir` option. The `--skip-build` option uses the current build output. The script only cleans up the QEMU processes and sockets it created; it does not terminate other instances.
 
 ## 2. Verification Steps
 
@@ -29,4 +29,4 @@ The fault injector only forwards or modifies the timing of requests; it does not
 
 This is evidence of independent kernel functionality and fault recovery in TCG/QEMU, not evidence of the performance of physical MCUs, real switches, wireless serial ports, or large-scale servers. The old `tools/cluster/cluster-net-up.sh` script can still be used for L2 connectivity troubleshooting, but its ping results cannot replace the results of this acceptance test.
 
-The current automatic fixture runs services within kernel threads and does not yet replace the actual operational acceptance of subsequent clusterd/jobd and Native user-space agents. For the complete remaining content, see [../status/current/cluster-implementation-status.md](../status/current/cluster-implementation-status.md).
+For userspace service architecture and Native runtime integration, see [05-userspace.md](05-userspace.md).

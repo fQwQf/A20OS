@@ -126,7 +126,7 @@ v2 flags：NONBLOCK=1、PEEK=2、WAIT_ALL=4、FULL_LENGTH=8；发送只接受 NO
 
 ## 7. 验证与贡献边界
 
-- `make check-native-abi-coverage check-abi-boundary` 检查入口与分层，不证明全部运行语义。
+- `make check-abi-boundary`（位于可选 `tests/` 子模块）检查 Linux syscall 覆盖表与登记表一致，主仓 `make check` 校验 Native ABI 宿主侧构建与门禁；均不代替 QEMU 运行语义验证。
 - `test_mlibc_semantics.c` 检查旧 scalar exit/exec 的非零未使用寄存器、类型化配置非法选择、版本拒绝、并发 wait 的稳定身份、exec 后子任务归属/忽略动作/信号掩码、实际 fd/对象生命周期、共享/COW、等待、锁、信号与线程回收。
 - `test_mlibc_network.c` 检查 IPv4/IPv6/Unix、向量 datagram、truncation/peek、TCP/EOF。
 - `check-mlibc-runtime.py` 保存 kernel/image/program 哈希、输出、退出码及自然关机结果，支持 RV64/AArch64；可选 host-network 路径的失败同样必须保留，不计为通过。

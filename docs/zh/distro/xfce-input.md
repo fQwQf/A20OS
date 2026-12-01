@@ -12,14 +12,14 @@ VirtIO 键盘还需要 `EVIOCGREP` 才能通过 libevdev 初始化。共享层�
 
 ```sh
 make -j12 ARCH=x86_64 ABI=both NR_CPUS=4 CONFIG_KERNEL_PREEMPT=1 dev-build
-python3 tools/tests/evdev-stream-smoke.py --arch x86_64
+python3 tests/tools/tests/evdev-stream-smoke.py --arch x86_64
 make -j12 ARCH=riscv64 ABI=both NR_CPUS=4 CONFIG_KERNEL_PREEMPT=1 dev-build
-python3 tools/tests/evdev-stream-smoke.py --arch riscv64
+python3 tests/tools/tests/evdev-stream-smoke.py --arch riscv64
 ```
 
 两个测试均通过：物理设备能力、三条 sysfs 路径、两个独立读者和聚合流、持键时打开新读者、grab/ungrab、revoke/poll HUP、溢出及状态恢复。测试固定私有内核和 FAT 镜像副本，并通过串口 READY 标记同步 QEMU 输入。 RISC-V 的 MMIO slot 5 留给独立的用户态 uinputd 测试。
 
-在已启动的 XFCE 会话内运行 `python3 tools/tests/xfce-input-smoke.py`，检查真实 libevdev 初始化、udev 分类和 sysfs 能力一致性。这个测试脚本需要复制到测试客体，不安装进生产镜像。
+在已启动的 XFCE 会话内运行 `python3 tests/tools/tests/xfce-input-smoke.py`，检查真实 libevdev 初始化、udev 分类和 sysfs 能力一致性。这个测试脚本需要复制到测试客体，不安装进生产镜像。
 
 FAT32 小缓冲区 getdents 曾漏掉下一条目录记录，导致 xHCI 等模块未加载。修复后 `vfs_stress --fat32-dir` 及 USB 键盘/鼠标中断输入 smoke 通过。完整枚举也暴露了用户驱动控制台句柄错误：native FILE 句柄必须持有 vfile 引用，不能保存 Linux fd 数字。修复后四核 RISC-V 自动启动 uinputd、接收按键、退出和关机通过。
 
@@ -37,7 +37,7 @@ QEMU GTK、4 CPU/4 GiB、virtio-gpu/virgl，使用生产 XFCE 镜像快照：
 
 进一步检查发现 ext4 的 `bg_itable_unused` 曾被写成 inode 的位图下标，释放 inode 时还会错误地增大它，导致仍然存在的 inode 落入“未初始化”区间。现在分配时使用 `组内有效 inode 数 - 下标 - 1`，释放时保留初始化高水位。这同时保护桌面配置和 Minecraft 存档，不增加架构或应用例外。
 
-`python3 tools/tests/ext4-inode-tail-smoke.py` 使用密集 inode 表，实际分配、删除中间文件并复用 inode，关机后检查文件与宿主机 `e2fsck -fn`。旧内核负对照失败，新内核通过；磁盘为私有副本且禁用 QEMU snapshot，因此检查的是落盘后的元数据。重建的生产 XFCE 镜像也通过只读 fsck。
+`python3 tests/tools/tests/ext4-inode-tail-smoke.py` 使用密集 inode 表，实际分配、删除中间文件并复用 inode，关机后检查文件与宿主机 `e2fsck -fn`。旧内核负对照失败，新内核通过；磁盘为私有副本且禁用 QEMU snapshot，因此检查的是落盘后的元数据。重建的生产 XFCE 镜像也通过只读 fsck。
 
 ## 浏览器与游戏追加验收
 

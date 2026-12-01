@@ -54,9 +54,9 @@ mksh/sbase 只在显式 Native ABI 测试中作为按需下载的上游样本，
 ## 验证
 
 ```bash
-python3 -m unittest discover -s tools/tests -p test_busybox_ramfs.py
-python3 -m unittest discover -s tools/tests -p test_serial_shell_smoke.py
-python3 tools/qemu/check_serial_shell.py --arch riscv64 \
+python3 -m unittest discover -s tests/tools/tests -p test_busybox_ramfs.py
+python3 -m unittest discover -s tests/tools/tests -p test_serial_shell_smoke.py
+python3 tests/tools/qemu/check_serial_shell.py --arch riscv64 \
   --kernel "$(make -s ARCH=riscv64 RAMFS_USER=1 print-build-dir)/kernel.elf" \
   --memory-mb 256 --busybox --stress-forks 32
 ```
@@ -68,11 +68,11 @@ BusyBox 为 GPL-2.0-only 的独立用户态程序，静态版本也包含 musl�
 源码 BusyBox 和 PPPoE 相关回归：
 
 ```bash
-python3 -m unittest tools.tests.test_upstream_userland
-python3 tools/tests/check_upstream_downloads.py \
-  --busybox user/build/x86_64-ramfs/busybox \
+python3 -m unittest tests.tools.tests.test_upstream_userland
+python3 tests/tools/tests/check_upstream_downloads.py \
+  --busybox build/user/x86_64-ramfs/busybox \
   --kernel /absolute/path/to/platform-init-kernel.elf --out build/check-downloads
-# PPPoE 对端及 router 内核的运行方法见 tools/net/tests/test-bsd-pppoe-kvm.py --help
+# PPPoE 对端及 router 内核的运行方法见 tests/tools/net/tests/test-bsd-pppoe-kvm.py --help
 ```
 
 源码构建发布时同样需要附带 GPL 许可证、精确归档和构建配置。

@@ -20,7 +20,7 @@ ARM32 musl 的 `time_t` 是 64 位，直接 syscall 回归 `timer_edge` 因此�
 
 ## 并发构建契约 {#concurrent-builds}
 
-顶层构建可能同时从磁盘镜像与 RAMFS guest kernel 进入用户构建。`tools/stamps.py` 会按共享的 `user/build/<arch>[-nommu]` 输出根使用跨进程锁，并在拿锁后重新检查 stamp；因此不同 `OPT`/profile 或 user/native stamp 的独立 make 进程不会并发清理或写入同一目录。锁文件位于该目录的父目录，不会随变体 clean 一起删除。
+顶层构建可能同时从磁盘镜像与 RAMFS guest kernel 进入用户构建。`tools/stamps.py` 会按共享的 `build/user/<arch>[-nommu]` 输出根使用跨进程锁，并在拿锁后重新检查 stamp；因此不同 `OPT`/profile 或 user/native stamp 的独立 make 进程不会并发清理或写入同一目录。锁文件位于该目录的父目录，不会随变体 clean 一起删除。
 
 ## 串口传输与平台编码 {#serial-transport}
 
@@ -30,7 +30,7 @@ ARM32 musl 的 `time_t` 是 64 位，直接 syscall 回归 `timer_edge` 因此�
 
 ## 同实例互斥 {#instance-exclusion}
 
-`a20 test` 在构建前取得 `.kernel-build/smoke/<name>.lock` 的非阻塞 `flock`。锁覆盖构建与运行会话；推迟到构建之后取锁会让两个进程先写入同一 `BUILD_DIR`，即使随后拒绝其中一个会话，也已无法保护构建产物。
+`a20 test` 在构建前取得 `build/smoke/<name>.lock` 的非阻塞 `flock`。锁覆盖构建与运行会话；推迟到构建之后取锁会让两个进程先写入同一 `BUILD_DIR`，即使随后拒绝其中一个会话，也已无法保护构建产物。
 
 获取锁失败向用户报告 `InstanceBusy`，退出码为 1，诊断包含锁路径。
 

@@ -8,7 +8,7 @@ A20OS 现在同时支持三种驱动路径：
 | `drvmod` (`*.a20drv`) | 内核态、内核 direct-map | 运行时可分发的原生驱动模块 |
 | 用户态驱动（`*.a20drv`）| 用户态 | 双驻留驱动（hybrid-kernel）的用户侧，见 `docs/zh/hybrid-kernel/04-dual-placement.md` |
 
-`drvmod` 是 A20OS 的可加载内核模块机制：模块是 ELF64 `ET_REL` 可重定位对象，由内核加载进 direct-map，运行时只允许解析驱动框架（`kernel/drvmod/framework.c`）的导出符号白名单。加载器、框架与示例位于 `kernel/drvmod/`，模块 ABI 定义在 `kernel/include/drvmod/drvmod.h`。
+`drvmod` 是 A20OS 的可加载内核模块机制：模块是 ELF64 `ET_REL` 可重定位对象，由内核加载进 direct-map，运行时只允许解析驱动框架（`kernel/drvmod/framework.c`）的导出符号白名单。加载器与框架位于 `kernel/drvmod/`，generic 模块包装位于 `kernel/drvmod/modules/`，探测/测试模块位于 `kernel/drvmod/probes/`（由 `DRIVER_PROBES ?= $(KERNEL_SELFTESTS)` 门控），模块 ABI 定义在 `kernel/include/drvmod/drvmod.h`。
 
 原生 `queue.h` 的 request/queue 与 `device_add_execution_action` 通过 framework 导出；generic 模块与 embedded 共用相同的 admission、完成、退休和可失败停止。新增导出未改变既有 device/driver/class 布局，当前内部 ABI 为 13；稳定 SDK v1/v2 的类 vtable 保持独立，queue ops 自带实际 size。开发流程见[原生请求与队列](request-queues.md)。
 
@@ -101,7 +101,7 @@ uintptr_t DriverEntry(void)
 
 ## 双驻留共享代码（drv_env）
 
-`kernel/include/drivers/dual/drv_env.h` 为同一设备协议提供三种部署后端：`DRV_ENV_KERNEL`（内建内核驱动）、`DRV_ENV_USER`（用户态服务）、`DRV_ENV_DRVMOD`（模块）。模块用第三种后端的共享头（如 `virtio_input.h`）与用户态 `uinputd` 共享同一份协议源码，见 `kernel/drvmod/examples/vinput_probe.c`。
+`kernel/include/drivers/dual/drv_env.h` 为同一设备协议提供三种部署后端：`DRV_ENV_KERNEL`（内建内核驱动）、`DRV_ENV_USER`（用户态服务）、`DRV_ENV_DRVMOD`（模块）。模块用第三种后端的共享头（如 `virtio_input.h`）与用户态 `uinputd` 共享同一份协议源码，见 `kernel/drvmod/probes/vinput_probe.c`。
 
 ## 构建约束
 
@@ -169,9 +169,9 @@ drvctl list
 
 v2 符号通过 `drv_export_table` 解析；loader 接受 v1/v2 描述符，v2 模块同样可用 `A20_DRIVER_FLAG_UNLOADABLE` 进入受管卸载流程。
 
-## 示例与验证
+## 模块包装与验证
 
-`kernel/drvmod/examples/` 中的包入口及历史示例如下。NVMe、PS/2、R8169只保留描述符和入口，实际实现位于 `kernel/drivers/<class>/`，embedded与模块共用。`make check-pc-drivers` 实际编译这些模块并检查导出依赖；这不代替模块加载和硬件验收。
+`kernel/drvmod/modules/` 中的包包装及 `kernel/drvmod/probes/` 中的探测/测试包如下（构建规则与 `drvmod-modules` 目标位于 `tools/mk/driver-modules.mk`，探测包受 `DRIVER_PROBES ?= $(KERNEL_SELFTESTS)` 门控）。包装文件只保留描述符与入口，实际实现统一位于 `kernel/drivers/<class>/`，generic 与 embedded 共用同一协议代码。`make check-pc-drivers` 实际编译这些模块并检查导出依赖；这不代替模块加载和硬件验收。
 
 | 模块 | 架构 | 说明 |
 |---|---|---|
@@ -205,7 +205,7 @@ make smoke-virtio-rng                                # virtio-rng.a20drv + /dev/
 make smoke-net-rtl8139                               # rtl8139.a20drv + hostfwd 端到端回环与中断计数
 ```
 
-`smoke-rtc-cmos` 额外做了一件其它门禁不做的事：门禁内的 `expect` 只能证明来客打出了某一行，无法证明那行里的时间是真实时间，所以它把 `/bin/date` 的输出交给宿主侧的 `tools/check_rtc_wallclock.py` 复核（≥ 2026-01-01，与宿主相差 ≤ 300s）。
+`smoke-rtc-cmos` 额外做了一件其它门禁不做的事：门禁内的 `expect` 只能证明来客打出了某一行，无法证明那行里的时间是真实时间，所以它把 `/bin/date` 的输出交给宿主侧的 `tools/check/check_rtc_wallclock.py` 复核（≥ 2026-01-01，与宿主相差 ≤ 300s）。
 
 这些门禁构建 dev 镜像、在对应架构 QEMU 中验证模块加载、DriverEntry、绑定与 probe。
 
@@ -215,30 +215,30 @@ make smoke-net-rtl8139                               # rtl8139.a20drv + hostfwd 
 
 | 驱动 | 原内建位置 | 模块 | 架构 | 状态 |
 |---|---|---|---|---|
-| goldfish RTC | `kernel/drivers/char/goldfish_rtc_kdrv.c`（已删除）| `kernel/drvmod/examples/goldfish_rtc.c` | riscv64/aarch64/loongarch64 | 已迁移；只绑定固件声明的 Goldfish RTC，AArch64 QEMU virt 的 PL031 不适用 |
-| PC speaker | `kernel/drivers/audio/pc_speaker.c`（已删除）| `kernel/drvmod/examples/pc_spkr.c` | x86_64 | 已迁移；统一驱动核心桥接注册 AUDIO 类并绑定 platform 设备 |
-| CMOS RTC (MC146818) | 无内建位置（新增）| `kernel/drvmod/examples/cmos_rtc.c` | x86_64（Early）| 新增；x86_64 墙钟来源，绑定两块 x86_64 板级声明的 platform 设备；限制见 实现状态 |
-| virtio-input 内核探针 | `kernel/drivers/input/virtio_input_kprobe.c`（已删除）| `kernel/drvmod/examples/vinput_probe.c` | riscv64/aarch64 | 已迁移；`smoke-dual-input` 验证与用户态 uinputd 读到同一设备身份 |
-| virtio-input 完整驱动 | `kernel/drivers/input/virtio_input.c`（已删除）| `kernel/drvmod/examples/vinput.c` | 四架构 | 已迁移；`/dev/event0` 的 devfs mux 服务拆分至 `kernel/drivers/input/input_mux.c`（class 设备消费 + EVIOCG* ioctl 面），模块 ISR 经 `input_mux_wake` 唤醒 mux；riscv64 MMIO 与 x86_64 PCI 路径 QEMU 实测事件流（`[INPUT] event type=...` + EV_SYN）|
-| PS/2 键鼠控制器 | `kernel/drivers/input/ps2.c`（共享实现）| `kernel/drvmod/examples/ps2.c` | x86_64 | 已迁移；arch IRQ 分发经 hwapi 投递到模块 ISR，`smoke-drvmod-x86_64` 验证初始化与双向量注册 |
-| NVMe | `kernel/drivers/block/nvme.c`（共享实现）| `kernel/drvmod/examples/nvme.c` | x86_64/loongarch64 | 已迁移；PCI 类标准驱动，`smoke-pci-portability`（loongarch64 dev 镜像 + `DRVMOD_SMOKE=1`）验证绑定与 NVME_CAP/IO_SMOKE |
-| TPM 2.0 | `kernel/drivers/security/tpm.c`（已删除）| `kernel/drvmod/examples/tpm.c` | x86_64 | 已迁移；ACPI TPM2 发现 + TIS FIFO，无设备时优雅失败 |
-| Intel HDA | `kernel/drivers/audio/hda_codec.c`（已删除）| `kernel/drvmod/examples/hda.c` | 四架构 | 已迁移；PCI 类 audio 驱动，`smoke-hda` 验证流 smoke + 绑定 |
-| virtio-blk | `kernel/drivers/block/virtio_blk.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_blk.c` | 四架构（Early）| 已迁移；早期模块嵌入 `/boot/drivers`，根盘挂载前加载并绑定，解除 bootstrap 循环；generic 根挂载与 swap 统一走 block-class 查询 |
-| virtio-scsi | `kernel/drivers/block/virtio_scsi.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_scsi.c` | 四架构（Early）| 已迁移；PCI 1af4:1048/1008，Early DriverStore |
-| AHCI | `kernel/drivers/block/ahci.c`（generic 不再内建）| `kernel/drvmod/examples/ahci.c` | x86_64（Early）| 已迁移；PCI 8086:2922/2829，Q35/VBox 根盘路径 |
-| DW SDIO | `kernel/drivers/block/dw_sdio.c`（generic 不再内建）| `kernel/drvmod/examples/dw_sdio.c` | riscv64（Early）| 已迁移；platform bus + `hardware_id` 绑定 VF2 SDIO |
-| virtio-net | `kernel/drivers/net/virtio_net.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_net.c` | riscv64/aarch64/loongarch64 | 已迁移；lwIP 桥接符号导出，loongarch64 QEMU 实测绑定；x86_64 generic 清单当前未列出 |
-| E1000 | `kernel/drivers/net/e1000.c`（generic 不再内建）| `kernel/drvmod/examples/e1000.c` | x86_64 | 已迁移；PCI 8086:100e |
-| virtio-gpu | `kernel/drivers/gpu/virtio_gpu.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_gpu.c` | 四架构 | 已迁移；GPU class 与 owning RAM scanout；x86_64 generic 的双核 2D 门禁实际加载 virtio-gpu 模块 |
-| VMSVGA | `kernel/drivers/gpu/vmsvga.c`（generic 不再内建）| `kernel/drvmod/examples/vmsvga.c` | x86_64 | 已迁移 |
-| virtio-snd | `kernel/drivers/audio/virtio_snd.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_snd.c` | riscv64/aarch64/loongarch64 | 已迁移；x86_64 generic 清单当前未列出 |
-| xHCI | `kernel/drivers/usb/host/xhci.c`（generic 不再内建）| `kernel/drvmod/examples/xhci.c` | x86_64/aarch64/loongarch64 | 已迁移；USB core 桥接符号导出；riscv64 generic 清单当前未列出 |
-| USB HID | `kernel/drivers/usb/class/usb_hid.c`（generic 不再内建）| `kernel/drvmod/examples/usb_hid.c` | x86_64/aarch64/loongarch64 | 已迁移；riscv64 generic 清单当前未列出 |
-| USB storage | `kernel/drivers/usb/class/usb_storage.c`（generic 不再内建）| `kernel/drvmod/examples/usb_storage.c` | x86_64/aarch64/loongarch64 | 已迁移；riscv64 generic 清单当前未列出 |
-| virtio-console | `kernel/drivers/char/virtio_console.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_console.c` | riscv64/x86_64/aarch64/loongarch64 | 新增；PCI 1af4:1043/1003，CHAR 类 `/dev/vport0`（`device_set_devfs_name()`），rx 中断 / tx 同步，默认把接收字节镜像进控制台输入。**single-port、无 MULTIPORT、单静态实例、无 MSI-X**；门禁 `smoke-virtio-console` 已实跑 PASS |
+| `goldfish RTC` | `kernel/drivers/rtc/goldfish_rtc.c`（共享实现）| `kernel/drvmod/modules/goldfish_rtc.c` | riscv64/aarch64/loongarch64 | 已迁移；只绑定固件声明的 Goldfish RTC，AArch64 QEMU virt 的 PL031 不适用 |
+| PC speaker | `kernel/drivers/audio/pc_speaker.c`（共享实现）| `kernel/drvmod/modules/pc_spkr.c` | x86_64 | 已迁移；统一驱动核心桥接注册 AUDIO 类并绑定 platform 设备 |
+| CMOS RTC (MC146818) | `kernel/drivers/rtc/cmos_rtc.c`（共享实现）| `kernel/drvmod/modules/cmos_rtc.c` | x86_64（Early）| 新增；x86_64 墙钟来源，绑定两块 x86_64 板级声明的 platform 设备；限制见 实现状态 |
+| virtio-input 内核探针 | 模块专用探针 | `kernel/drvmod/probes/vinput_probe.c` | riscv64/aarch64 | 已迁移（受 `DRIVER_PROBES` 门控）；`smoke-dual-input` 验证与用户态 uinputd 读到同一设备身份 |
+| virtio-input 完整驱动 | `kernel/drivers/input/virtio_input.c`（共享实现）| `kernel/drvmod/modules/vinput.c` | 四架构 | 已迁移；`/dev/event0` 的 devfs mux 服务拆分至 `kernel/drivers/input/input_mux.c`（class 设备消费 + EVIOCG* ioctl 面），模块 ISR 经 `input_mux_wake` 唤醒 mux；riscv64 MMIO 与 x86_64 PCI 路径 QEMU 实测事件流（`[INPUT] event type=...` + EV_SYN）|
+| PS/2 键鼠控制器 | `kernel/drivers/input/ps2.c`（共享实现）| `kernel/drvmod/modules/ps2.c` | x86_64 | 已迁移；arch IRQ 分发经 hwapi 投递到模块 ISR，`smoke-drvmod-x86_64` 验证初始化与双向量注册 |
+| NVMe | `kernel/drivers/block/nvme.c`（共享实现）| `kernel/drvmod/modules/nvme.c` | x86_64/loongarch64 | 已迁移；PCI 类标准驱动，`smoke-pci-portability`（loongarch64 dev 镜像 + `DRVMOD_SMOKE=1`）验证绑定与 NVME_CAP/IO_SMOKE |
+| TPM 2.0 | `kernel/drivers/security/tpm.c`（共享实现）| `kernel/drvmod/modules/tpm.c` | x86_64 | 已迁移；ACPI TPM2 发现 + TIS FIFO，无设备时优雅失败 |
+| Intel HDA | `kernel/drivers/audio/hda.c`（共享实现）| `kernel/drvmod/modules/hda.c` | 四架构 | 已迁移；PCI 类 audio 驱动，`smoke-hda` 验证流 smoke + 绑定 |
+| virtio-blk | `kernel/drivers/block/virtio_blk.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_blk.c` | 四架构（Early）| 已迁移；早期模块嵌入 `/boot/drivers`，根盘挂载前加载并绑定，解除 bootstrap 循环；generic 根挂载与 swap 统一走 block-class 查询 |
+| virtio-scsi | `kernel/drivers/block/virtio_scsi.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_scsi.c` | 四架构（Early）| 已迁移；PCI 1af4:1048/1008，Early DriverStore |
+| AHCI | `kernel/drivers/block/ahci.c`（generic 不再内建）| `kernel/drvmod/modules/ahci.c` | x86_64（Early）| 已迁移；PCI 8086:2922/2829，Q35/VBox 根盘路径 |
+| DW SDIO | `kernel/drivers/block/dw_sdio.c`（generic 不再内建）| `kernel/drvmod/modules/dw_sdio.c` | riscv64（Early）| 已迁移；platform bus + `hardware_id` 绑定 VF2 SDIO |
+| virtio-net | `kernel/drivers/net/virtio_net.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_net.c` | riscv64/aarch64/loongarch64 | 已迁移；lwIP 桥接符号导出，loongarch64 QEMU 实测绑定；x86_64 generic 清单当前未列出 |
+| E1000 | `kernel/drivers/net/e1000.c`（generic 不再内建）| `kernel/drvmod/modules/e1000.c` | x86_64 | 已迁移；PCI 8086:100e |
+| virtio-gpu | `kernel/drivers/gpu/virtio_gpu.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_gpu.c` | 四架构 | 已迁移；GPU class 与 owning RAM scanout；x86_64 generic 的双核 2D 门禁实际加载 virtio-gpu 模块 |
+| VMSVGA | `kernel/drivers/gpu/vmsvga.c`（generic 不再内建）| `kernel/drvmod/modules/vmsvga.c` | x86_64 | 已迁移 |
+| virtio-snd | `kernel/drivers/audio/virtio_snd.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_snd.c` | riscv64/aarch64/loongarch64 | 已迁移；x86_64 generic 清单当前未列出 |
+| xHCI | `kernel/drivers/usb/host/xhci.c`（generic 不再内建）| `kernel/drvmod/modules/xhci.c` | x86_64/aarch64/loongarch64 | 已迁移；USB core 桥接符号导出；riscv64 generic 清单当前未列出 |
+| USB HID | `kernel/drivers/usb/class/usb_hid.c`（generic 不再内建）| `kernel/drvmod/modules/usb_hid.c` | x86_64/aarch64/loongarch64 | 已迁移；riscv64 generic 清单当前未列出 |
+| USB storage | `kernel/drivers/usb/class/usb_storage.c`（generic 不再内建）| `kernel/drvmod/modules/usb_storage.c` | x86_64/aarch64/loongarch64 | 已迁移；riscv64 generic 清单当前未列出 |
+| virtio-console | `kernel/drivers/char/virtio_console.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_console.c` | riscv64/x86_64/aarch64/loongarch64 | 新增；PCI 1af4:1043/1003，CHAR 类 `/dev/vport0`（`device_set_devfs_name()`），rx 中断 / tx 同步，默认把接收字节镜像进控制台输入。**single-port、无 MULTIPORT、单静态实例、无 MSI-X**；门禁 `smoke-virtio-console` 已实跑 PASS |
 | StarFive/LS2K GMAC | embedded 静态 | 无（板级 platform 驱动）| 板级 | 通过 `platform_bus` + `hardware_id` 绑定，不再无总线通配匹配 |
-| virtio-rng | `kernel/drivers/char/virtio_rng.c`（generic 不再内建）| `kernel/drvmod/examples/virtio_rng.c` | riscv64/x86_64 | 新增；PCI 1af4:1044/1005 与 virtio-mmio（device-id 4）双 transport，CHAR 类 `/dev/hwrng`（`device_set_devfs_name()`），读到的字节经新导出的 `random_reseed` 折进 `kernel/core/random.c`。**单静态实例、缓冲按需挂载、熵池只在 read 路径喂、无 MSI-X**；门禁 `smoke-virtio-rng` 已实跑 PASS |
+| virtio-rng | `kernel/drivers/char/virtio_rng.c`（generic 不再内建）| `kernel/drvmod/modules/virtio_rng.c` | riscv64/x86_64 | 新增；PCI 1af4:1044/1005 与 virtio-mmio（device-id 4）双 transport，CHAR 类 `/dev/hwrng`（`device_set_devfs_name()`），读到的字节经新导出的 `random_reseed` 折进 `kernel/core/random.c`。**单静态实例、缓冲按需挂载、熵池只在 read 路径喂、无 MSI-X**；门禁 `smoke-virtio-rng` 已实跑 PASS |
 
 当前迁移账本受启动顺序约束：只有真正的设备驱动进入 `.a20drv` 迁移表。`loop`、`udisk`、`pty`、`uart`、`framebuffer`/`gpu_core`、`audio_core`、`input_mux` 和 `usb_core` 是内核服务或 class 聚合层，继续静态链接，不应标为 “不可迁移设备驱动”。
 
@@ -246,7 +246,7 @@ generic 不再保留 `EMBEDDED_DEVICE_DRIVER_SRCS` 中的内建设备驱动。Ea
 
 框架 API 现状：DMA 对象（coherent/aligned/sync）与地址 mask（`dma_set_mask`/`dma_addr_ok`/`dma_range_ok`）、PCI BAR 访问（`pci_get_bar_resource`/`pci_enable_and_assign_bars`/`pci_intx_irq`/`pci_class_code`）、block/net/input/audio/display class 操作（统一核心桥接 + 头文件）、调度/等待原语（park/wait_queue/mutex）、`firmware_acpi_tpm2`、`random_reseed`、virtq（双驻留共享层）、`clock_ticks_per_sec` 与 `input_mux_wake` 均为可导出 API；NVMe、TPM、HDA、virtio-input 完整事件投递（`vinput.a20drv` + `input_mux.c`）与 virtio-rng（`virtio-rng.a20drv` → `/dev/hwrng`）即以模块形式实现并受 smoke 门禁覆盖。
 
-其余设备包：`tools/mk/driver-modules.mk` 的每架构 `DRVMOD_MODULES` 是 generic 包的权威清单，不能从 `kernel/drvmod/examples/` 中存在某个包装文件推断所有架构都会部署它。PCI/MMIO/platform bus、USB core、framebuffer 和各类 mux/class consumer 仍是内核框架服务。`tools/mk/driver-sources.mk` 的 `EMBEDDED_DEVICE_DRIVER_SRCS` 只表示 embedded 当前显式静态集合，不是 generic 模块清单或两种 profile 的能力并集。
+其余设备包：`tools/mk/driver-modules.mk` 的每架构 `DRVMOD_MODULES` 是 generic 包的权威清单，不能从 `kernel/drvmod/modules/` 中存在某个包装文件推断所有架构都会部署它（位于 `kernel/drvmod/probes/` 的探针/测试包默认由 `DRIVER_PROBES ?= $(KERNEL_SELFTESTS)` 门控）。PCI/MMIO/platform bus、USB core、framebuffer 和各类 mux/class consumer 仍是内核框架服务。`tools/mk/driver-sources.mk` 的 `EMBEDDED_DEVICE_DRIVER_SRCS` 只表示 embedded 当前显式静态集合，不是 generic 模块清单或两种 profile 的能力并集。
 
 迁移顺序（每步都必须有等价回归证据）：
 

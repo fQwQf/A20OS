@@ -34,7 +34,7 @@ dnsmasq --no-daemon --user=root --no-resolv --no-hosts \
 把 `tools/probes/net-socket-abi-probe.c` 用与 microbench 相同的 musl 静态工具链编译，保存源码、命令和 ELF 哈希。再运行：
 
 ```sh
-python3 tools/net/tests/test-net-router-kvm.py \
+python3 tests/tools/net/tests/test-net-router-kvm.py \
   --baseline <基线manifest.json> --router-kernel <冻结router kernel.elf> \
   --binary <静态Linux net-microbench ELF> \
   --socket-probe <静态Linux net-socket-abi-probe ELF> \
@@ -50,7 +50,7 @@ python3 tools/net/tests/test-net-router-kvm.py \
 以下测试将同一静态 dnsmasq 2.91 安装在 A20OS 路由器与 Linux WAN 对端。Linux LAN 用 BusyBox 获取地址、默认网关和 DNS，并查询 WAN 对端提供的记录。复验同时记录 DHCP 抓包和服务重启后的第二次 DNS 查询。路由器的租约文件保存在可写的 `/extra`。
 
 ```sh
-python3 tools/net/tests/test-bsd-lan-services.py \
+python3 tests/tools/net/tests/test-bsd-lan-services.py \
   --kernel <F-Stack-router的kernel.bin> --linux <匹配的Linux内核> \
   --peer-initrd <Linux测试对端的peer-initramfs.cpio.gz> --busybox <静态BusyBox> \
   --dnsmasq <静态dnsmasq> --out <新的证据目录>

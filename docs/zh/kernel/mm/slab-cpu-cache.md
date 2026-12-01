@@ -7,7 +7,7 @@
 两条路径现在都把最初的关中断保持到这段有界的 cache 事务结束，解锁后再恢复调用者原来的中断状态。不需要任何架构专属策略。
 
 ```sh
-python3 tools/tests/test_slab_cpu_migration.py
+python3 tests/tools/tests/test_slab_cpu_migration.py
 ```
 
 该 host 探针抽取真实的 refill/drain 代码，在中断已开启的时刻注入迁移，断言两条路径都保持 CPU 归属，并覆盖本来就关中断进入的调用者。x86_64 全 VM 冒烟与 RISC-V 四 CPU 抢占式下的 `mtcorrupt_test`、`vm_fault_test`、描述符传递与网络选项探针同样覆盖这些路径。

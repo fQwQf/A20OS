@@ -50,7 +50,7 @@ make -C kernel/external/f-stack/lib -n all
 ```sh
 cc -std=gnu99 -Wall -Wextra -Werror \
   -Ikernel/include -Ikernel/external/f-stack/lib \
-  kernel/net/backends/bsd/runtime/clock.c tools/tests/bsd_clock_host.c \
+  kernel/net/backends/bsd/runtime/clock.c tests/tools/tests/bsd_clock_host.c \
   -o /tmp/a20-bsd-clock-host
 /tmp/a20-bsd-clock-host
 ```
@@ -91,8 +91,8 @@ Clang 的 `-femulated-tls` 使真实 `__thread` 访问经过 `__emutls_get_addre
 
 ```sh
 python3 tools/probes/probe-bsd-core.py --cc /path/to/clang --emulated-tls --net-profile 2 --out <新目录>
-python3 tools/host-tests/test-bsd-runtime-host.py --clang /path/to/clang --out <新目录>
-python3 tools/host-tests/test-bsd-runtime-host.py --clang /path/to/clang --sanitize --out <另一新目录>
+python3 tests/tools/host-tests/test-bsd-runtime-host.py --clang /path/to/clang --out <新目录>
+python3 tests/tools/host-tests/test-bsd-runtime-host.py --clang /path/to/clang --sanitize --out <另一新目录>
 ```
 
 本机使用 Debian Clang19.1.7，工具包解压在 `build/toolchains/bsd-clang19/`，未修改系统工具链。证据为 `bsd-release125-runtime-host` 和最终的 `bsd-release125-runtime-final`（ASan/UBSan）：内存对齐/清零/预算耗尽、后端分配失败、realloc 回滚、16,000次四线程分配释放通过；真实 Clang TLS 访问器的初始化、64字节对齐、四任务隔离、宿主 TLS canary、跨任务拒绝、8槽耗尽回滚、解绑回收通过，ASan/UBSan 无错误。预期的未绑定访问由子进程验证为失败，不提供假成功。测试没有运行 BSD TCP/IP 状态机。

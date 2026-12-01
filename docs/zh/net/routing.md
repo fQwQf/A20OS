@@ -41,9 +41,9 @@ IPv4 rtnetlink 支持 unicast 路由、32 位表号、网关、出口和 metric�
 ## 验证
 
 ```sh
-sh tools/host-tests/test-net-route-host.sh
-sh tools/host-tests/test-socket-netlink-host.sh
-python3 tools/net/tests/test-net-control-kvm.py --baseline <网络基线manifest.json> \
+sh tests/tools/host-tests/test-net-route-host.sh
+sh tests/tools/host-tests/test-socket-netlink-host.sh
+python3 tests/tools/net/tests/test-net-control-kvm.py --baseline <网络基线manifest.json> \
   --kernel <冻结kernel.elf> --out <新的证据目录>
 ```
 
@@ -52,20 +52,20 @@ python3 tools/net/tests/test-net-control-kvm.py --baseline <网络基线manifest
 F-Stack 路由器的三网口 QEMU 回归使用实际 BusyBox `ip` 配置策略，通过抓包验证同一目的地址的双 WAN 分流、反向转发、空表回退、最长前缀、metric 接管与替换、ICMP 差错和错误网关拒绝。
 
 ```sh
-python3 tools/net/tests/test-bsd-policy-v4.py --kernel <x86_64-router-kernel.bin> \
+python3 tests/tools/net/tests/test-bsd-policy-v4.py --kernel <x86_64-router-kernel.bin> \
   --busybox <静态BusyBox> --out <新的证据目录>
 ```
 
 IPv6 回归给两个 WAN 使用相同的链路本地网关地址，检查邻居发现、源与目的前缀匹配、回程和 ICMPv6 超时。测试也验证删除一个地址族的路由时保留同表的另一地址族。
 
 ```sh
-python3 tools/net/tests/test-bsd-policy-v6.py --kernel <x86_64-router-kernel.bin> \
+python3 tests/tools/net/tests/test-bsd-policy-v6.py --kernel <x86_64-router-kernel.bin> \
   --busybox <静态BusyBox> --out <新的证据目录>
 ```
 
 本机套接字回归保持连接打开，增删规则后在两条 WAN 上抓包。测试涵盖绑定源地址的双栈 TCP 和 UDP、仅存在于附加表的目的路由、IPv6 显式绑定出口，以及较小 WAN MTU 对 TCP SYN MSS 的影响。
 
 ```sh
-python3 tools/net/tests/test-bsd-policy-local.py --kernel <x86_64-router-kernel.bin> \
+python3 tests/tools/net/tests/test-bsd-policy-local.py --kernel <x86_64-router-kernel.bin> \
   --busybox <静态BusyBox> --out <新的证据目录>
 ```

@@ -42,7 +42,7 @@ pd-lan /usr/sbin/odhcp6c ppp-wan 56 en2:0x2a
 从本机匹配的 Linux 内核、模块、`pppd`、PPPoE 插件及`pppoe-server` 制作独立对端 initramfs。工具使用测试账号，无需加载宿主 PPP 模块或配置宿主网卡。
 
 ```sh
-python3 tools/net/tests/build-pppoe-peer.py \
+python3 tests/tools/net/tests/build-pppoe-peer.py \
   --server <pppoe-server路径> --pppd <pppd路径> --plugin <pppoe.so路径> \
   --kver <Linux内核版本> --legacy-provider <OpenSSL的legacy.so路径> \
   --out <对端构建目录>
@@ -50,7 +50,7 @@ python3 tools/net/tests/build-pppoe-peer.py \
 make ARCH=x86_64 NET_STACK=bsd NET_ROLE=router NR_CPUS=2 \
   DRIVER_DEPLOYMENT=embedded RAMFS_USER=1 RAMFS_NET_TESTS=1 kernel-only
 
-python3 tools/net/tests/test-bsd-pppoe-kvm.py \
+python3 tests/tools/net/tests/test-bsd-pppoe-kvm.py \
   --kernel <A20OS的kernel.bin> --linux <匹配的Linux内核> \
   --peer-initrd <对端构建目录>/peer-initramfs.cpio.gz --auth pap \
   --out <新的证据目录>

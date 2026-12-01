@@ -1,12 +1,14 @@
 # Build and Run Guide
 
-This guide covers toolchain prerequisites, build/run commands and common configuration. See [module status](../status/current/module-status.md) for implementation and validation, and the [1.0 plan](../releases/v1.0.md) for implementation choices and release conditions. The [1.0 platform scope](../releases/v1.0.md#2-平台范围) excludes LoongArch32/PPC64LE. Active Make, instance, CI and test matrices no longer include these historical targets, and normal builds explicitly reject them. Historical sources and instances remain for reference. To reproduce them, check out `v0.18` in a clean checkout and follow the platform documents; historical build records are not current support commitments.
+This guide introduces environment setup, building from source, and running A20OS in QEMU. New users are recommended to start with the **RISC-V 64 interactive serial image**, which requires no physical board, host GUI, or hardware virtualization.
 
-Run the common A20OS build and execution commands from the repository root. See [architecture.md](../architecture.md) for detailed design.
+Run the common A20OS build and execution commands from the repository root. See [System Architecture](../architecture.md) for architecture details and the [1.0 Plan](../releases/v1.0.md) for release scope and acceptance criteria.
 
-> Build/run/smoke configurations can also be declared as TOML instances under `instances/`, driven by `tools/a20 run|build|debug|test <实例>`. Per-architecture `run-*`/`debug-*`/`smoke-*` make targets are thin wrappers. See [instances.md](instances.md) for fields, component registries and validation checks.
+> Build/run/smoke configurations can also be declared as TOML instance manifests under `instances/`, driven by `tools/a20 run|build|debug|test <实例>`; per-architecture `run-*`/`debug-*`/`smoke-*` make targets are thin wrappers. See [instances.md](instances.md) for fields, component registries, and validation gates.
 
-> See [packaging/overview.md](../packaging/overview.md) for apk packaging, manifest-based image assembly and publishing; see [packaging/ci.md](../packaging/ci.md) for CI containers and reproducible build environments.
+> See [packaging/overview.md](../packaging/overview.md) for packaging build outputs as apk packages, assembling images from manifests, and publishing repositories; see [packaging/ci.md](../packaging/ci.md) for CI containers and reproducible build environments.
+
+For a diskless shell focused purely on kernel development, use [BusyBox Slim RAMFS](busybox-ramfs.md): `make ARCH=riscv64 RAMFS_USER=1 run`. This mode reuses upstream static userland and skips building the full userland and disk images below.
 
 ## First run: Linux + RISC-V 64 {#首次运行linux--risc-v-64}
 
@@ -33,7 +35,7 @@ This list prepares only the RISC-V64 serial development image; it does not requi
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
     build-essential git curl ca-certificates xz-utils file python3 \
-    dosfstools e2fsprogs mtools util-linux \
+    dosfstools e2fsprogs mtools util-linux clang-19 \
     gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf \
     gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
 
@@ -43,7 +45,7 @@ sudo apt-get install -y qemu-system-riscv
 # sudo apt-get install -y qemu-system-misc
 ```
 
-Python must be 3.11 or newer, with only its standard library required. This path does not require pip, Conda, CMake or GRUB. `riscv64-unknown-elf-gcc` compiles the kernel and static user space; Linux cross toolchains and headers serve builds including fastfetch. Install cross libc headers explicitly so `--no-install-recommends` does not leave a compiler without headers.
+Python must be 3.11 or newer, with only its standard library required; pip, Conda, CMake, and GRUB are not required on this path. `riscv64-unknown-elf-gcc` compiles the kernel and static user space; the default BSD network backend requires the `clang-19` frontend; Linux cross toolchains and headers serve builds including fastfetch. Install cross libc headers explicitly so `--no-install-recommends` does not leave a compiler without headers.
 
 Rust is managed through rustup. If rustup is not installed, run:
 
@@ -88,9 +90,9 @@ The complete flow can also be checked automatically:
 make -j4 smoke-quickstart
 ```
 
-This check uses the same both-ABI development image as the first-run path. It validates shell built-ins, the external `/bin/echo` program, the shutdown marker and QEMU exit code 0. Timeouts and abnormal exits fail. Results are in `.kernel-build/smoke/smoke-quickstart.log`. `make smoke-riscv64` only checks kernel-only bring-up and cannot replace user-space acceptance.
+This check uses the same both-ABI development image as the first-run path. It validates shell built-ins, the external `/bin/echo` program, the shutdown marker and QEMU exit code 0. Timeouts and abnormal exits fail. Results are in `build/smoke/smoke-quickstart.log`. `make smoke-riscv64` only checks kernel-only bring-up and cannot replace user-space acceptance.
 
-Bare `make` / `make all` performs the RISC-V64 + LoongArch64 release build, not the first-run path. Use `tools/a20 build qemu-riscv64 -- -j4` to build without launching.
+Bare `make` / `make all` builds `ARCH`'s `kernel-only` target (default RISC-V64) and runs no tests. Use `tools/a20 build qemu-riscv64 -- -j4` to build without launching.
 
 ### Optional: use a build container
 
@@ -104,7 +106,7 @@ python3 tools/check_quickstart.py
 tools/a20 run qemu-riscv64 -- -j4
 ```
 
-The script builds the image and checks its toolchain. The Dockerfile pins Rust, but Debian packages follow repository updates; this is not an environment frozen by package hashes. By default the container writes mounted directories as root, so artifacts may be root-owned. When returning to host builds, exit the container and, if needed, run `sudo chown -R "$(id -u):$(id -g)" .kernel-build user/build build`. See [CI/CD](../packaging/ci.md) for images, caches and CI details.
+The script builds the image and checks its toolchain. The Dockerfile pins Rust, but Debian packages follow repository updates; this is not an environment frozen by package hashes. By default the container writes mounted directories as root, so artifacts may be root-owned. When returning to host builds, exit the container and, if needed, run `sudo chown -R "$(id -u):$(id -g)" build`. See [CI/CD](../packaging/ci.md) for images, caches and CI details.
 
 ### Common blockers
 
@@ -123,7 +125,7 @@ The script builds the image and checks its toolchain. The Dockerfile pins Rust, 
 
 ## Other platforms and current limitations
 
-The native Linux quick path is this page's acceptance focus. Windows users may try a Linux VM or WSL2; macOS users may try a Linux container. These host combinations have not received end-to-end acceptance here, and native command portability is not promised. A booting desktop, successful kernel bring-up, a working shell and usable physical hardware are distinct levels. Consult the [delivery baseline](../status/current/delivery-baseline.md) and [gap tracker](../status/gaps/README.md). STM32 currently has a Rust-target parsing blocker for `ARCH=armv7m`; installing ARM gcc does not resolve it. Its commands are maintenance entry points only; see [driver gaps](../status/gaps/drivers.md).
+The native Linux quick path is this page's primary experience focus. Windows users may try a Linux VM or WSL2, and macOS users may try a Linux container. Support levels vary across architectures: serial shell interaction, multi-core SMP, graphical desktop, and physical hardware bring-up have distinct prerequisites. For example, STM32 (`ARCH=armv7m`) is an embedded lightweight profile relying on a specific embedded Rust target toolchain configuration.
 
 To add architectures after installing common tools and rustup, install the corresponding dependencies:
 
@@ -148,7 +150,7 @@ Notes:
 
 - LoongArch64: Ubuntu 24.04 apt repositories lack `gcc-loongarch64-linux-gnu`; install the official Loongson cross toolchain separately.
 - LoongArch32 (LA32R) and PPC64LE have left the current build-environment inventory. Historical material does not establish current support; use a clean `v0.18` checkout for reproduction.
-- Cross gcc lists `libc6-dev-*-cross` only as **Recommends**: `--no-install-recommends` can install a compiler with incomplete headers. Some kernel files include libc headers, such as `kernel/ipc/keyring.c` including `<limits.h>`, so the corresponding `libc6-dev-*-cross` packages are listed explicitly. They also bring `linux-libc-dev-*-cross` UAPI headers.
+- Cross gcc lists `libc6-dev-*-cross` only as **Recommends**: `--no-install-recommends` installs a compiler with incomplete headers. A few kernel files include libc headers (such as `内核中的少量 libc 头`'s `<limits.h>`), so the corresponding `libc6-dev-*-cross` packages are listed above; they also bring `linux-libc-dev-*-cross` (UAPI headers).
 - arm32: `libc6-dev-armhf-cross` provides libc/UAPI headers for kernel and user space. If you only unpack a cross toolchain into a temporary directory, point `FF_LINUX_UAPI_ROOT` at the root containing `<triple>/include`, for example `make FF_LINUX_UAPI_ROOT=/tmp/arm-root/usr check-build-matrix`. This variable only affects **user-space** UAPI header lookup (`user/Makefile`), not kernel headers. ARMv7-M uses the separate STM32 target and a different toolchain.
 - See [time ABI](tooling-internals.md#arm32-time-abi) for ARM32 timer regression-fixture maintenance.
 - Python: the Makefile defaults to `python3` (Python 3.11 or newer, standard library only). Conda is unnecessary and is not selected automatically when installed. Override the interpreter explicitly with `make PYTHON=/path/to/python3 ...`.
@@ -166,7 +168,7 @@ Notes:
 | `make ARCH=riscv64 BRINGUP=1 run` | Build only the kernel and boot QEMU | Kernel bring-up |
 | `make ARCH=riscv64 NOMMU=1 run` | Run in NOMMU mode | NOMMU testing |
 | `make debug-riscv64` | Build with `-O0 -g -DDEBUG` and start QEMU waiting for GDB | Source debugging |
-| `make all` | Build dual-architecture release artifacts: `kernel-rv`, `kernel-la`, `disk.img`, `disk-la.img` | Release builds |
+| `make all` | Build the kernel for the selected `ARCH` | Default build entrypoint |
 | `make dev-build` | Produce kernel, FAT32 and ext4 images | Complete user space |
 | `make kernel-only` | Produce only the kernel | Fast compilation checks |
 | `make stm32f103-bringup` | Produce STM32F103 firmware for 64 KiB Flash / 20 KiB SRAM | Initial MCU work |
@@ -201,7 +203,7 @@ Use `tools/a20 trim <实例>` to see an instance's complete plan: profile, capab
 - `BOARD`: defaults to `qemu-virt-<ARCH>`; STM32 uses `stm32f103`.
 - `BRINGUP`: `1` builds only the kernel; `0` builds complete user space.
 - `ABI`: `linux` / `native` / `both`, default `both`.
-- `NR_CPUS`: default `1`. Only the corresponding QEMU virt boards for `riscv64`, `aarch64`, `loongarch64` and `x86_64` are on the verified SMP allowlist, defined in `components/trim.toml` by its `smp-verified-qemu` matrix.
+- `NR_CPUS`: default `1`. Only the corresponding QEMU virt boards for `riscv64`, `aarch64`, `loongarch64`, `x86_64`, `arm32`, and `riscv32` are on the verified SMP allowlist, defined in `components/trim.toml` by its `smp-verified-qemu` matrix.
 - `CONFIG_KERNEL_PREEMPT`: default `1`, enabling kernel preemption on hosted architectures; see `docs/zh/kernel/process-scheduler.md` §4.1. The MCU profile (armv7m) disables it. Set `0` for a cooperative kernel. This switch participates in `BUILD_VARIANT` (the `-preempt` directory suffix), so changing it does not reuse stale objects from the old configuration.
 - `NOMMU`: `1` enables NOMMU. Build support includes `riscv64`, `riscv32`, `aarch64`, `arm32` and `armv7m`, as defined in `components/trim.toml` by its `nommu` matrix. The hosted MMU/NOMMU runtime matrix covers only the first four; ARMv7-M uses its own MCU entry point.
 - `DRIVER_DEPLOYMENT`: hosted development usually defaults to `generic`, packaging discoverable drivers as `.a20drv`; `embedded` statically links the complete driver set. ARMv7-M and release builds use embedded.
@@ -231,9 +233,18 @@ WAV input must be 48 kHz, stereo, S16_LE PCM. Use `audioplay --raw file.pcm` for
 
 - `BRINGUP=1` does not generate file system images; `BRINGUP=0` triggers user-space and disk builds.
 - Builds sharing a user-space output directory are serialized. Different optimization settings or profiles can be requested concurrently; waiting builds proceed when the directory is available. See the [concurrent-build contract](tooling-internals.md#concurrent-builds) when maintaining this wiring.
-- `make clean` removes the checkout's configured `.kernel-build` contents. If that path is a symlink to dedicated external build storage, it preserves the link and clears architecture build directories in its target. Before using external storage, verify that it is dedicated to A20OS and create a marker with `printf 'a20-build-root-v1\n' > /path/to/cache/.a20-build-root`. Cleanup validates the marker, rejects links to the repository or its parents, and rejects unexpected architecture-directory names to avoid deleting unrelated files.
+- `make clean` removes `build/kernel/`, `build/user/` (plus legacy `.kernel-build/` and `user/build/` leftovers), and generated images, temporaries, and logs in `build/`, preserving only `build/cache/`, `build/toolchains/`, and `build/downloads/`. `make distclean` deletes those caches too, wiping `build/` completely. Cleanup failures return errors instead of silently skipping.
+- External cache symlinks for `build/kernel` (and legacy `.kernel-build`) follow the same contract: if the path is a symlink to dedicated external build storage, cleanup preserves the link and clears architecture build directories inside its target. Before using external storage, verify it is dedicated to A20OS and create the marker file `printf 'a20-build-root-v1\n' > /path/to/cache/.a20-build-root`. Cleanup validates the marker, rejects links to the repository or its parents, and rejects unexpected directory names to avoid deleting unrelated files.
 - `NR_CPUS=1` is the default. RISC-V 64, AArch64, LoongArch64 and x86_64 QEMU virt platforms have verified SMP and accept `NR_CPUS>1` directly. Other architectures or boards are rejected unless `ALLOW_UNVERIFIED_SMP=1` is explicitly set.
-- The `make all` release build targets RISC-V64 and LoongArch64 with `PROFILE=benchmark NR_CPUS=8 DRIVER_DEPLOYMENT=embedded EXTERNAL_ROOT=1`, producing `kernel-rv`, `kernel-la`, `disk.img` and `disk-la.img` at the root. Optimization still defaults to `OPT=-O3`; use `OPT` to change it.
+- Release builds use `make release-rv` and `make release-la` for RISC-V64 and LoongArch64 respectively, with `PROFILE=benchmark NR_CPUS=8 DRIVER_DEPLOYMENT=embedded EXTERNAL_ROOT=1`, outputting `kernel-rv`, `kernel-la`, `disk.img`, and `disk-la.img` at the repository root. Default optimization still comes from `OPT=-O3`; override `OPT` to change it.
 - `ARCH=armv7m` requires `arm-none-eabi-gcc` or `clang` + `llvm-objcopy`.
 - Graphical QEMU targets require host display support; use ordinary `run-*` targets without a GUI.
 - Avoid writing QEMU commands by copying parameters outside the Makefile; this can omit essential options such as `-bios default`.
+
+## Optional Clang / LLVM Toolchain
+
+GCC remains the default. Use `TOOLCHAIN=llvm` to select Clang; see [Clang / LLVM Toolchain](llvm-toolchain.md) for installation steps, architecture scope, compiler-rt runtime setup, and boot verification commands.
+
+## Optional Integration Tests
+
+Smoke, stress, and full host gates require initializing the optional submodule first with `git submodule update --init tests`. The main repository's `make test` always runs only lightweight unit tests. See [Optional Test Submodule](test-submodule.md).

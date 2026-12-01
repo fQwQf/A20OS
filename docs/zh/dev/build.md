@@ -92,7 +92,7 @@ poweroff
 make -j4 smoke-quickstart
 ```
 
-该门禁使用与首次运行相同的 both ABI 开发镜像，验证 shell 内置命令、外部程序`/bin/echo`、关机标记和 QEMU 的 0 退出码；超时或异常退出都失败。结果在 `.kernel-build/smoke/smoke-quickstart.log`。`make smoke-riscv64` 只验证 kernel-only bring-up，不能代替这项用户态验收。
+该门禁使用与首次运行相同的 both ABI 开发镜像，验证 shell 内置命令、外部程序`/bin/echo`、关机标记和 QEMU 的 0 退出码；超时或异常退出都失败。结果在 `build/smoke/smoke-quickstart.log`。`make smoke-riscv64` 只验证 kernel-only bring-up，不能代替这项用户态验收。
 
 裸 `make` / `make all` 等同于所选 `ARCH` 的 `kernel-only`，默认 RISC-V64；不运行测试。只编译不启动可用 `tools/a20 build qemu-riscv64 -- -j4`。
 
@@ -108,7 +108,7 @@ python3 tools/check_quickstart.py
 tools/a20 run qemu-riscv64 -- -j4
 ```
 
-脚本先构建镜像，再自检其工具链；Dockerfile 固定 Rust 版本，但 Debian 包随仓库更新，这不是按包哈希冻结的环境。容器默认以 root 写挂载目录，产物可能归 root；需要改回宿主构建时，在退出容器后按需执行 `sudo chown -R "$(id -u):$(id -g)" .kernel-build user/build build`。更多镜像、缓存和 CI 说明见 [CI/CD](../packaging/ci.md)。
+脚本先构建镜像，再自检其工具链；Dockerfile 固定 Rust 版本，但 Debian 包随仓库更新，这不是按包哈希冻结的环境。容器默认以 root 写挂载目录，产物可能归 root；需要改回宿主构建时，在退出容器后按需执行 `sudo chown -R "$(id -u):$(id -g)" build`。更多镜像、缓存和 CI 说明见 [CI/CD](../packaging/ci.md)。
 
 ### 常见阻塞
 
@@ -235,8 +235,8 @@ WAV 输入必须是 48 kHz、双声道、S16_LE PCM；原始 PCM 使用 `audiopl
 
 - `BRINGUP=1` 不生成文件系统镜像；`BRINGUP=0` 才会触发用户态和磁盘构建。
 - 共享用户态输出目录的构建会串行执行。不同优化选项或 profile 可同时发起构建，等待中的构建将在目录可用后继续；维护接线时见 [并发构建契约](tooling-internals.md#concurrent-builds)。
-- `make clean` 清理所有架构的 `.kernel-build/`、`user/build/`，以及 `build/` 中的生成镜像、临时文件和日志；只保留 `build/cache/`、`build/toolchains/`、`build/downloads/`。`make distclean` 连这三类缓存一起删除，彻底清空 `build/`。清理失败会返回错误，不会静默跳过。
-- `.kernel-build` 的外部缓存链接继续按原有约定处理。若该路径是指向专用外部构建缓存的符号链接，命令会保留链接并清空其目标中的架构构建目录。首次使用外部缓存时，先确认目标目录专用于 A20OS，再创建标记文件：`printf 'a20-build-root-v1\n' > /path/to/cache/.a20-build-root`。清理会验证该标记、拒绝指向仓库本身/父目录的链接，并拒绝不符合架构构建目录命名约定的内容，以免误删无关文件。
+- `make clean` 清理 `build/kernel/`、`build/user/`（及历史残留 `.kernel-build/`、`user/build/`），以及 `build/` 中的生成镜像、临时文件和日志；只保留 `build/cache/`、`build/toolchains/`、`build/downloads/`。`make distclean` 连这三类缓存一起删除，彻底清空 `build/`。清理失败会返回错误，不会静默跳过。
+- `build/kernel`（以及兼容的 `.kernel-build`）的外部缓存链接继续按原有约定处理。若该路径是指向专用外部构建缓存的符号链接，命令会保留链接并清空其目标中的架构构建目录。首次使用外部缓存时，先确认目标目录专用于 A20OS，再创建标记文件：`printf 'a20-build-root-v1\n' > /path/to/cache/.a20-build-root`。清理会验证该标记、拒绝指向仓库本身/父目录的链接，并拒绝不符合架构构建目录命名约定的内容，以免误删无关文件。
 - 默认 `NR_CPUS=1`。RISC-V 64、AArch64、LoongArch64 和 x86_64 的 QEMU virt 平台已验证 SMP，可直接设置 `NR_CPUS>1`。其他架构或板卡仍会被构建系统拒绝，除非显式设置 `ALLOW_UNVERIFIED_SMP=1`。
 - 发布构建分别使用 `make release-rv` 与 `make release-la` 构建 RISC-V64 与 LoongArch64，使用 `PROFILE=benchmark NR_CPUS=8 DRIVER_DEPLOYMENT=embedded EXTERNAL_ROOT=1`，输出根目录的 `kernel-rv`、`kernel-la`、`disk.img`、`disk-la.img`。默认优化仍来自 `OPT=-O3`；若需要改变优化必须使用 `OPT`。
 - `ARCH=armv7m` 需要 `arm-none-eabi-gcc` 或 `clang` + `llvm-objcopy`。

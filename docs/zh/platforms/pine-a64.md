@@ -176,7 +176,7 @@ booti ${loadaddr} - ${fdt_addr_r}
 
 首次建议先 `prepare`、`package`、`deploy --no-console` 写卡，然后再接入板子运行`console --interactive` 并上电；卡上 `boot.scr` 自动启动，手动输入仅用于救援。`tools/a20 deploy pine-a64 --interactive --media-device ...` 可把写卡和后续串口监听串起来，操作员仍需在写完后移卡、上电。也可以用 picocom 等终端独立操作和记录日志。串口只能由一个程序占用，启动 interactive 之前退出已有串口终端。
 
-`console --interactive` 在全部 `console_check` 标记出现后退出；Ctrl-] 提前中止，日志默认保存于 `.kernel-build/console/pine-a64.log`。120 秒启动超时包括人工输入时间，准备阶段较长时复制一个本地实例，把 `target.boot_timeout` 调大。不要在内核已经启动完之后才运行自动 console：它只能检查本次连接收到的输出，不能验证此前的历史日志。
+`console --interactive` 在全部 `console_check` 标记出现后退出；Ctrl-] 提前中止，日志默认保存于 `build/console/pine-a64.log`。120 秒启动超时包括人工输入时间，准备阶段较长时复制一个本地实例，把 `target.boot_timeout` 调大。不要在内核已经启动完之后才运行自动 console：它只能检查本次连接收到的输出，不能验证此前的历史日志。
 
 启动检查：
 
@@ -197,7 +197,7 @@ booti ${loadaddr} - ${fdt_addr_r}
 生产代码宿主验证命令：
 
 ```sh
-python3 -m unittest tools.tests.test_sunxi_mmc
+python3 -m unittest tests.tools.tests.test_sunxi_mmc
 ```
 
 测试用例覆盖 SDHC/SDSC 容量及地址转换、非对齐读写、多扇区拆分、SDXC 最大 LBA、CSD 写保护、错误/超时注入、类适配以及探测失败回滚；启用 ASan/UBSan 检查。实机接入时建议核对 `[SUNXI-MMC]` 启动日志与物理卡容量，并通过扇区内容读写对比进一步验证存储稳定性。
@@ -227,7 +227,7 @@ audioplay --tone 440 --duration 1000
 
 首条播放命令连续更新 10 秒测试画面后退出。RGB24 文件可用`videoplay /tmp/clip.rgb 320 240 30` 播放；PCM WAV 可用 `audioplay /tmp/clip.wav`。默认 RAM 镜像不含这些文件，也没有 MP4/H.264 解码或音画同步承诺。驱动输出固定为 48 kHz 双声道 S16_LE，支持写入背压、尾部排空和欠载报错；不是 HDMI 音频或麦克风录音接口。通过现有音频类接口提供 `/dev/audioN` 及 PCM 兼容入口。
 
-主机可运行 `python3 -m unittest tools.tests.test_sunxi_audio`，执行实际生产驱动的 DMA/codec/供电/PLL 模型，覆盖错误和失败清理。通用 DT 帧缓冲另有 QEMU 实际像素检查。这些测试不替代板上的 HDMI 首屏、持续更新、耳机波形、DMA 缓存一致性和中断延迟验收。目前 PINE 实机显示及发声均未验证。
+主机可运行 `python3 -m unittest tests.tools.tests.test_sunxi_audio`，执行实际生产驱动的 DMA/codec/供电/PLL 模型，覆盖错误和失败清理。通用 DT 帧缓冲另有 QEMU 实际像素检查。这些测试不替代板上的 HDMI 首屏、持续更新、耳机波形、DMA 缓存一致性和中断延迟验收。目前 PINE 实机显示及发声均未验证。
 
 音频寄存器与拓扑依据：[Linux v6.17 I2S](https://github.com/torvalds/linux/blob/v6.17/sound/soc/sunxi/sun4i-i2s.c)、[A64 数字 codec](https://github.com/torvalds/linux/blob/v6.17/sound/soc/sunxi/sun8i-codec.c)、[模拟 codec](https://github.com/torvalds/linux/blob/v6.17/sound/soc/sunxi/sun50i-codec-analog.c)、[sun6i DMA](https://github.com/torvalds/linux/blob/v6.17/drivers/dma/sun6i-dma.c)。显示交接依据 [U-Boot v2025.10 DE2](https://github.com/u-boot/u-boot/blob/v2025.10/drivers/video/sunxi/sunxi_de2.c)。上述公开实现用于核对寄存器与协议，没有将 Linux GPL 实现链接进 A20 内核。
 
