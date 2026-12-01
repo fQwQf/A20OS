@@ -13,7 +13,6 @@ LLVM_TARGET_x86_64 := x86_64-unknown-linux-gnu
 LLVM_TARGET_arm32 := arm-linux-gnueabihf
 LLVM_TARGET_armv7m := arm-none-eabi
 LLVM_TARGET_loongarch64 := loongarch64-unknown-linux-gnu
-LLVM_TARGET_ppc64le := powerpc64le-unknown-linux-gnu
 ifeq ($(TOOLCHAIN),llvm)
 ifeq ($(LLVM_TARGET_$(ARCH)),)
 $(error TOOLCHAIN=llvm is not supported for ARCH=$(ARCH))

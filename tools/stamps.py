@@ -536,7 +536,7 @@ def cmd_clean(a) -> int:
                     "(initialize a dedicated build cache with .a20-build-root containing a20-build-root-v1)"
                 )
             allowed = re.compile(
-                r"^(?:aarch64|arm32|armv7m|loongarch32|loongarch64|ppc64le|riscv32|riscv64|x86_64)-.*|smoke$"
+                r"^(?:aarch64|arm32|armv7m|loongarch64|riscv32|riscv64|x86_64)-.*|smoke$"
             )
             children = [p for p in target.iterdir() if p != marker]
             unexpected = [p.name for p in children if not allowed.fullmatch(p.name)]

@@ -15,7 +15,7 @@ PYTHON ?= python3
 override MAKEOVERRIDES =
 MUSL_MAKE_JOBS := $(if $(filter -j%,$(MAKEFLAGS)),,-j$(NPROC))
 
-SUPPORTED_ARCHES := riscv64 loongarch64 aarch64 x86_64 arm32 riscv32 ppc64le
+SUPPORTED_ARCHES := riscv64 loongarch64 aarch64 x86_64 arm32 riscv32
 ifeq ($(filter $(ARCH),$(SUPPORTED_ARCHES)),)
 $(error Unsupported ARCH '$(ARCH)'; expected one of: $(SUPPORTED_ARCHES))
 endif

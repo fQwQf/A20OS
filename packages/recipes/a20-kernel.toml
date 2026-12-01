@@ -14,7 +14,7 @@ description = "A20OS hybrid kernel (ELF and flat binary)"
 url = "https://github.com/fQwQf/A20OS"
 license = "Apache-2.0"
 maintainer = "A20OS developers"
-archs = ["riscv64", "aarch64", "x86_64", "loongarch64", "riscv32", "arm32", "ppc64le"]
+archs = ["riscv64", "aarch64", "x86_64", "loongarch64", "riscv32", "arm32"]
 
 [[files]]
 src = "{kernel_build}/kernel.elf"

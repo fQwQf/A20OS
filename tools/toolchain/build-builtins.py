@@ -26,7 +26,6 @@ TARGETS = {
     'loongarch64': ('loongarch64-unknown-elf', '-march=loongarch64 -mabi=lp64d'),
     'arm32': ('arm-none-eabihf', '-march=armv7-a -marm -mfpu=vfpv3-d16 -mfloat-abi=hard'),
     'armv7m': ('arm-none-eabi', '-mcpu=cortex-m3 -mthumb -mfloat-abi=soft'),
-    'ppc64le': ('powerpc64le-none-elf', '-mcpu=power8 -mabi=elfv2'),
 }
 
 def tool(name):

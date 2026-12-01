@@ -567,7 +567,7 @@ endif
 
 # Swap needs a PTE encoding for the 64-bit swap entry (pte_is_swap /
 # pte_to_swp_entry / swp_entry_to_pte in kernel/arch/<arch>/include/page_table.h).
-# riscv32 and loongarch32 have not defined one, so CONFIG_SWAP=y does not merely
+# riscv32 has not defined one, so CONFIG_SWAP=y does not merely
 # leave them featureless there -- kernel/mm/{fault,mm,munmap}.c and
 # kernel/proc/exit.c fail to compile.  Mirrors the NOMMU gate above: force the
 # feature off outside the supported set instead of letting the build break.
@@ -1399,13 +1399,11 @@ USER_BUILD_CHECK_DIRS = $(wildcard user/init.c user/cmds user/lib user/arch user
                              $(SURFACE_PLATFORM_DIR)/pcie_phy_table.h $(SURFACE_PLATFORM_DIR)/qmp-phy-COPYING)
 NATIVE_TAG_riscv64     := rv
 NATIVE_TAG_loongarch64 := la
-NATIVE_TAG_loongarch32 := la32
 NATIVE_TAG_aarch64     := aarch64
 NATIVE_TAG_x86_64      := x86_64
 NATIVE_TAG_arm32       := arm32
 NATIVE_TAG_armv7m      := armv7m
 NATIVE_TAG_riscv32     := rv32
-NATIVE_TAG_ppc64le     := ppc64le
 NATIVE_TAG             := $(NATIVE_TAG_$(ARCH))
 NATIVE_BUILD_DIR       := $(USER_BUILD_DIR)
 NATIVE_HANDLE_BIN      := $(NATIVE_BUILD_DIR)/native-handle-$(NATIVE_TAG)
@@ -1581,22 +1579,18 @@ RISCV_ELF_RV32_MULTIDIR := $(if $(filter gcc,$(TOOLCHAIN)),$(shell if command -v
 fi))
 CROSS_PREFIX_riscv64     := $(RISCV_ELF_PREFIX)
 CROSS_PREFIX_loongarch64 := loongarch64-linux-gnu-
-CROSS_PREFIX_loongarch32 := $(if $(shell command -v loongarch32-linux-gnu-gcc 2>/dev/null),loongarch32-linux-gnu-,loongarch32-unknown-elf-)
 CROSS_PREFIX_aarch64     := aarch64-linux-gnu-
 CROSS_PREFIX_x86_64      := x86_64-linux-gnu-
 CROSS_PREFIX_arm32       := $(if $(shell command -v arm-linux-gnueabihf-gcc 2>/dev/null),arm-linux-gnueabihf-,$(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-,arm-linux-gnueabihf-))
 CROSS_PREFIX_armv7m      := $(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-,)
 CROSS_PREFIX_riscv32     := $(if $(filter-out .,$(RISCV_ELF_RV32_MULTIDIR)),$(RISCV_ELF_PREFIX),$(if $(shell command -v riscv32-linux-gnu-gcc 2>/dev/null),riscv32-linux-gnu-,riscv64-linux-gnu-))
-CROSS_PREFIX_ppc64le     := powerpc64le-linux-gnu-
 
 ARCH_CFLAGS_riscv64     := -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -mcmodel=medany
 ARCH_CFLAGS_loongarch64 := -march=loongarch64 -mabi=lp64d -mcmodel=normal -fno-pic -static -mstrict-align
-ARCH_CFLAGS_loongarch32 := -march=la32v1.0 -mabi=ilp32s -mcmodel=normal -fno-pic -static -fno-store-merging
 ARCH_CFLAGS_aarch64     := -march=armv8-a -mgeneral-regs-only -fno-pic -mcmodel=large -mno-outline-atomics
 # The canary lives at the absolute address of the global guard symbol: the
 # kernel never touches FS or GS bases for stack protection, so the syscall and
 # IRQ entry paths need no FS-base save/swap/restore round trip per crossing.
-# PPC64LE needs the same =global form because it is PIC.
 ARCH_CFLAGS_x86_64      := -m64 -mcmodel=large -mno-red-zone -fno-pic -fno-pie -mgeneral-regs-only -fno-omit-frame-pointer \
                            -mstack-protector-guard=global
 ARCH_CFLAGS_arm32       := -march=armv7-a -marm -mfpu=vfpv3-d16 -mfloat-abi=hard -fno-short-enums -fno-pic -static -mno-unaligned-access -fno-omit-frame-pointer
@@ -1604,23 +1598,14 @@ ARCH_CFLAGS_armv7m      := -mcpu=cortex-m3 -mthumb -mfloat-abi=soft -fno-short-e
                            -ffunction-sections -fdata-sections -fno-unwind-tables \
                            -fno-asynchronous-unwind-tables
 ARCH_CFLAGS_riscv32     := -march=rv32imafdc -mabi=ilp32d -mcmodel=medany -fno-pic -static
-# ppc64le 独自需要 -mstack-protector-guard=global：PPC64 ELFv2 的 GCC 默认把
-# canary 当成 TLS 变量经 r13 取（ld 9,-28688(13)），而内核的 __stack_chk_guard
-# 是 kernel/core/stack_protector.c 里的普通 .data 全局，且 r13 已被
-# arch_set_task_pointer() 征用为 task 指针、从不指向 TLS 基址。带 r13 取值的
-# __stack_chk_guard 会在 kernel_main 的第一个 printf 里直接 DSEG（canary 读到
-# 垃圾页，随后程序校验杀死内核）。其余架构的 GCC 默认就是 global，无需覆盖。
-ARCH_CFLAGS_ppc64le     := -m64 -mcpu=power8 -mtune=power8 -mlong-double-64 -fno-pic -static -mno-vsx -mno-altivec -fno-tree-vectorize -mstack-protector-guard=global
 
 PHYS_BASE_aarch64     := 0x40080000
 PHYS_BASE_arm32       := 0x40080000
 PHYS_BASE_armv7m      := 0x20000000
-PHYS_BASE_ppc64le     := 0x00400000
 PHYS_BASE_riscv32     := 0x80200000
 PHYS_BASE_riscv64     := 0x80200000
 PHYS_BASE_x86_64      := $(X86_KERNEL_LOAD_ADDRESS_CANONICAL)
 PHYS_BASE_loongarch64 := 0x9000000000000000
-PHYS_BASE_loongarch32 := 0x80000000
 
 ifeq ($(NOMMU),1)
 LDFLAGS_NOMMU := -Wl,--defsym=VIRT_BASE=$(PHYS_BASE_$(ARCH))
@@ -2403,7 +2388,7 @@ CFLAGS += -DCONFIG_MCU_NATIVE_PROGRAM -DCONFIG_NATIVE_TASK_HANDLES_ONLY -DCONFIG
 CFLAGS += -DMCU_DEMO_ELF_PATH=\"$(BUILD_DIR)/liteos-demo.elf\"
 endif
 endif
-ifeq ($(filter $(ARCH),arm32 armv7m riscv32 loongarch32),)
+ifeq ($(filter $(ARCH),arm32 armv7m riscv32),)
 CFLAGS += -DCONFIG_64BIT
 else
 CFLAGS += -DCONFIG_32BIT
@@ -3754,7 +3739,7 @@ endif
 KERNEL_OBJ += $(RAMFS_USER_BLOBS)
 endif
 
-# vDSO user image (riscv64/loongarch64/x86_64/aarch64/ppc64le): built
+# vDSO user image (riscv64/loongarch64/x86_64/aarch64): built
 # out-of-tree of ASM_SRC on purpose, it is user code linked with its own
 # script.  The vdso.elf FILE is embedded verbatim: p_offset == p_vaddr makes
 # file layout == memory layout, ELF header included (objcopy -O binary would
@@ -3763,17 +3748,15 @@ VDSO_CC_riscv64       ?= $(CCACHE_PREFIX)$(RISCV_GNU_CC)
 VDSO_CC_loongarch64   ?= $(CCACHE_PREFIX)loongarch64-linux-gnu-gcc
 VDSO_CC_x86_64        ?= $(CCACHE_PREFIX)x86_64-linux-gnu-gcc
 VDSO_CC_aarch64       ?= $(CCACHE_PREFIX)aarch64-linux-gnu-gcc
-VDSO_CC_ppc64le       ?= $(CCACHE_PREFIX)powerpc64le-linux-gnu-gcc
 VDSO_CC               ?= $(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_CC) $(LLVM_LINK),$(VDSO_CC_$(ARCH)))
 VDSO_OBJCOPY_riscv64     := -O elf64-littleriscv -B riscv:rv64
 VDSO_OBJCOPY_loongarch64 := -O elf64-loongarch -B loongarch
 VDSO_OBJCOPY_x86_64      := -O elf64-x86-64 -B i386:x86-64
 VDSO_OBJCOPY_aarch64     := -O elf64-littleaarch64 -B aarch64
-VDSO_OBJCOPY_ppc64le     := -O elf64-powerpcle -B powerpc:common64
 VDSO_SRC_DIR := $(KERNEL_DIR)/vdso/$(ARCH)
 VDSO_ELF  := $(BUILD_DIR)/vdso/vdso.elf
 VDSO_BLOB := $(BUILD_DIR)/vdso/vdso_blob.o
-ifneq ($(filter riscv64 loongarch64 x86_64 aarch64 ppc64le,$(ARCH)),)
+ifneq ($(filter riscv64 loongarch64 x86_64 aarch64,$(ARCH)),)
 KERNEL_OBJ += $(VDSO_BLOB)
 endif
 
