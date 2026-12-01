@@ -110,7 +110,7 @@ arches = ["riscv64", "riscv32", "aarch64", "arm32", "armv7m"]
 
 # Swap needs a PTE encoding for the 64-bit swap entry (pte_is_swap /
 # pte_to_swp_entry / swp_entry_to_pte in kernel/arch/<arch>/include/page_table.h);
-# riscv32 and loongarch32 have not defined one.
+# riscv32 has not defined one.
 [capability.swap]
 arches = ["riscv64", "loongarch64", "aarch64", "x86_64", "arm32"]
 

@@ -5,7 +5,7 @@ import argparse
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
-ARCHES = ('aarch64', 'arm32', 'armv7m', 'riscv32', 'riscv64', 'loongarch32', 'loongarch64', 'ppc64le', 'x86_64')
+ARCHES = ('aarch64', 'arm32', 'armv7m', 'riscv32', 'riscv64', 'loongarch64', 'x86_64')
 INCLUDE = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]', re.M)
 DIRECT_ISA_HEADER = re.compile(r'^(?:kernel/)?arch/(?:' + '|'.join(ARCHES) + r')/')
 ASM_INSTRUCTION = re.compile(r'\b(?:__asm__|asm)\s+(?:__volatile__|volatile)\s*\(\s*"([^"\n]+)')

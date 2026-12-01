@@ -1,5 +1,5 @@
 #include "drivers/core/driver_core.h"
-#include "arch/common/rk3566_audio.h"
+#include "drivers/soc/rk3566_audio.h"
 #include "core/arch.h"
 #include "firmware/devicetree.h"
 #include "boot/context.h"

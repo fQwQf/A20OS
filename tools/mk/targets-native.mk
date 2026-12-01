@@ -20,14 +20,12 @@ NATIVE_CRT0_AARCH64 := user/liba20rt/crt0_aarch64.S
 NATIVE_CRT0_X86_64  := user/liba20rt/crt0_x86_64.S
 NATIVE_CRT0_ARM32   := user/liba20rt/crt0_arm32.S
 NATIVE_CRT0_RV32    := user/liba20rt/crt0_rv64.S
-NATIVE_CRT0_PPC64LE := user/liba20rt/crt0_ppc64le.S
 NATIVE_CC_riscv64     := $(RISCV_ELF_PREFIX)gcc
 NATIVE_CC_loongarch64 := loongarch64-linux-gnu-gcc
 NATIVE_CC_aarch64     := aarch64-linux-gnu-gcc
 NATIVE_CC_x86_64      := x86_64-linux-gnu-gcc
 NATIVE_CC_arm32       := $(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-gcc,arm-linux-gnueabihf-gcc)
 NATIVE_CC_riscv32     := $(CROSS_PREFIX_riscv32)gcc
-NATIVE_CC_ppc64le     := powerpc64le-linux-gnu-gcc
 NATIVE_CC := $(CCACHE_PREFIX)$(NATIVE_CC_$(ARCH))
 NATIVE_CFLAGS_riscv64     := -march=rv64gc -mabi=lp64d -mcmodel=medany
 NATIVE_CFLAGS_loongarch64 := -march=loongarch64 -mabi=lp64d -mcmodel=normal -fno-pic
@@ -35,7 +33,6 @@ NATIVE_CFLAGS_aarch64     := -march=armv8-a -fno-pic -mno-outline-atomics
 NATIVE_CFLAGS_x86_64      := -m64 -mno-red-zone -fno-pic -fno-pie -no-pie
 NATIVE_CFLAGS_arm32       := -march=armv7-a -marm -mfpu=vfpv3-d16 -mfloat-abi=hard -fno-pic -fno-builtin
 NATIVE_CFLAGS_riscv32     := -march=rv32imafdc -mabi=ilp32d -mcmodel=medany -fno-builtin
-NATIVE_CFLAGS_ppc64le     := -m64 -mcpu=power8 -mabi=elfv2 -fno-pic -mno-vsx -mno-altivec
 NATIVE_CFLAGS := $(NATIVE_CFLAGS_$(ARCH)) -std=gnu99
 NATIVE_LIBS_arm32 := -Wl,--start-group -lgcc -Wl,--end-group
 NATIVE_LIBS := $(if $(NATIVE_LIBS_$(ARCH)),$(NATIVE_LIBS_$(ARCH)),-lgcc)
@@ -51,7 +48,6 @@ NATIVE_CRT0_aarch64     := $(NATIVE_CRT0_AARCH64)
 NATIVE_CRT0_x86_64      := $(NATIVE_CRT0_X86_64)
 NATIVE_CRT0_arm32       := $(NATIVE_CRT0_ARM32)
 NATIVE_CRT0_riscv32     := $(NATIVE_CRT0_RV32)
-NATIVE_CRT0_ppc64le     := $(NATIVE_CRT0_PPC64LE)
 NATIVE_CRT0 := $(NATIVE_CRT0_$(ARCH))
 NATIVE_SDK_SRC   := user/liba20rt/a20_malloc.c
 NATIVE_COMPILER_RT_SRC := user/liba20rt/a20_compiler_rt.c

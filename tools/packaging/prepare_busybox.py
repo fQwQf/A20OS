@@ -14,8 +14,7 @@ import urllib.request
 
 LOCK = Path(__file__).with_name("busybox.lock.json")
 MACHINES = {"x86_64": (2, 62), "aarch64": (2, 183), "riscv64": (2, 243),
-            "loongarch64": (2, 258), "arm32": (1, 40), "riscv32": (1, 243),
-            "ppc64le": (2, 21)}
+            "loongarch64": (2, 258), "arm32": (1, 40), "riscv32": (1, 243)}
 
 
 def validate_elf(data: bytes, arch: str) -> None:

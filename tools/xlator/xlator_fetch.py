@@ -86,7 +86,6 @@ HOST_MACHINES = {
     "aarch64": 183,
     "x86_64": 62,
     "loongarch64": 258,
-    "ppc64le": 21,
 }
 
 # Alpine publishes the linux-user emulators as qemu-<guest>, one package

@@ -1,5 +1,5 @@
-#include "arch/common/sunxi_mmc0.h"
-#include "arch/common/sunxi_audio.h"
+#include "drivers/soc/sunxi_mmc0.h"
+#include "drivers/soc/sunxi_audio.h"
 #include "core/arch.h"
 #include "firmware/devicetree.h"
 #include "boot/context.h"

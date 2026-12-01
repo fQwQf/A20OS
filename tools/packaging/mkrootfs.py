@@ -41,7 +41,6 @@ ELF_MACHINES = {
     "x86_64": 62,
     "loongarch64": 258,
     "arm32": 40, "armv7m": 40,
-    "ppc64le": 21,
 }
 
 DEFAULT_ALPINE_MIRROR = "https://mirrors.ustc.edu.cn/alpine"

@@ -20,7 +20,7 @@
 #include "core/poll.h"
 #include "mm/slab.h"
 #include "pcm_period_ring.h"
-#include "../dma/pl330_audio_program.h"
+#include "pl330_audio_program.h"
 #define DATA_BYTES (PL330_AUDIO_PERIODS * PL330_AUDIO_PERIOD_BYTES)
 _Static_assert(PCM_PERIODS == PL330_AUDIO_PERIODS &&
                    PCM_PERIOD_BYTES * 2 == PL330_AUDIO_PERIOD_BYTES,

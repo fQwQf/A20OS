@@ -333,7 +333,7 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
     if r.world is not None:
         if k.bringup:
             e.append("rootfs.world: cannot combine with kernel.bringup (world images carry userspace)")
-        if inst.arch in ("armv7m", "loongarch32"):
+        if inst.arch == "armv7m":
             e.append(f"rootfs.world: apk world images are only supported on hosted arches, not {inst.arch}")
         if has_test:
             e.append("rootfs.world: cannot combine with [test] (world images boot via run-world, "

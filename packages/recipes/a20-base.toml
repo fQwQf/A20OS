@@ -13,7 +13,7 @@ description = "A20OS base userland: init, shell, core commands and native servic
 url = "https://github.com/fQwQf/A20OS"
 license = "Apache-2.0 AND GPL-2.0-only AND MIT"
 maintainer = "A20OS developers"
-archs = ["riscv64", "aarch64", "x86_64", "loongarch64", "riscv32", "arm32", "ppc64le"]
+archs = ["riscv64", "aarch64", "x86_64", "loongarch64", "riscv32", "arm32"]
 # 虚拟包：任何实现了"根文件系统里有可用用户态"这一点的包都 provide 它。
 # a20-drivers 依赖 a20-userland 而不是 a20-base，这样 min/base 两种
 # 用户态都能满足它——之前硬依赖 a20-base 会把 a20-min 顶回冲突。

@@ -338,7 +338,7 @@ $(DRVMOD_BUILD_DIR)/sunxi-codec.a20drv: $(DRVMOD_DIR)/sunxi_audio.c \
 
 $(DRVMOD_BUILD_DIR)/rk817-codec.a20drv: $(DRVMOD_DIR)/rk817_audio.c \
 		kernel/drivers/audio/rk817_audio.c kernel/drivers/audio/pcm_period_ring.h \
-		kernel/drivers/dma/pl330_audio_program.h \
+		kernel/drivers/audio/pl330_audio_program.h \
 		kernel/include/drivers/audio/rk817_audio.h kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@

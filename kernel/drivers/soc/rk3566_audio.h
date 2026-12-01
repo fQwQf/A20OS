@@ -10,7 +10,7 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/bus/platform_bus.h"
-#include "drivers/bus/rk3x_i2c_register.h"
+#include "drivers/i2c/rk3x_i2c_register.h"
 #include "firmware/node.h"
 #include "firmware/device.h"
 #include "core/string.h"
