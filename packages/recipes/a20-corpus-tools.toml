@@ -10,7 +10,7 @@
 # 于是 pynode world 在任何非 riscv64 目标上都会直接失败。走 apk 包则由
 # {build_dir} 按目标架构产出，天然可移植。
 #
-# 构建前提：`make ARCH=<arch> dev-build`（或任何产出 user/build/<variant> 的目标）。
+# 构建前提：`make ARCH=<arch> dev-build`（或任何产出 build/user/<variant> 的目标）。
 
 [package]
 name = "a20-corpus-tools"

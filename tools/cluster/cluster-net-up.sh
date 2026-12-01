@@ -29,7 +29,7 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-LOG_DIR="$ROOT/.kernel-build/cluster"
+LOG_DIR="$ROOT/build/cluster"
 INST_A=qemu-riscv64-cluster-a
 INST_B=qemu-riscv64-cluster-b
 TAG_A=a20os-cluster-a
@@ -141,7 +141,7 @@ rm -f "$FIFO_A" "$FIFO_B" "$LOG_A" "$LOG_B"
 mkfifo "$FIFO_A" "$FIFO_B"
 
 # argv_for INSTANCE: print the QEMU command line make derives for the
-# instance, and record it verbatim under .kernel-build/cluster/ (the recorded
+# instance, and record it verbatim under build/cluster/ (the recorded
 # launch parameters).  The line is shell-syntax by contract (tools/mk/run-targets.mk
 # _qemu_argv); eval turns it into an argv vector, single-quoted -append value
 # included.

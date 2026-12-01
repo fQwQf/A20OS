@@ -46,7 +46,7 @@ A run prints sent / matched / corrupted and exits non-zero when corrupted is
 non-zero, so it can be used as a gate directly.
 
 Usage:
-    tools/serial_fidelity.py --kernel-dir .kernel-build/<dir> [--count 300]
+    tools/serial_fidelity.py --kernel-dir build/kernel/<dir> [--count 300]
                              [--payload 96] [--blast 0] [--load CMD]
                              [--log FILE] [--timeout 900] [--qemu-arg A]...
 """

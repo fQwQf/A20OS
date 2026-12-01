@@ -33,8 +33,8 @@ def main():
     parser.add_argument('--kernel', type=Path)
     parser.add_argument('--image', type=Path)
     parser.add_argument('--program', type=Path)
-    parser.add_argument('--mlibc-build', default='.kernel-build/mlibc-rv64')
-    parser.add_argument('--sysroot', default='.kernel-build/mlibc-sysroot-rv64')
+    parser.add_argument('--mlibc-build', default='build/user/mlibc-rv64')
+    parser.add_argument('--sysroot', default='build/user/mlibc-sysroot-rv64')
     args = parser.parse_args()
     if min(args.cycles, args.jobs, args.timeout) <= 0 or bool(args.kernel) != bool(args.image):
         parser.error('positive cycles/jobs/timeout and paired --kernel/--image required')

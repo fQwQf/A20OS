@@ -10,7 +10,7 @@ No network access is required: the kernel ELF already embeds the rootfs.
 
 Example:
     python3 tools/probes/ramfs_console_probe.py \\
-        --kernel .kernel-build/riscv64-qemu-virt-riscv64-both-*/kernel.elf
+        --kernel build/kernel/riscv64-qemu-virt-riscv64-both-*/kernel.elf
 """
 from __future__ import annotations
 

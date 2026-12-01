@@ -29,7 +29,7 @@ from a20_instance import Instance
 from a20_make import REPO_ROOT, build_instance
 from a20_resource import Policy, preflight
 
-SMOKE_LOG_DIR = REPO_ROOT / ".kernel-build" / "smoke"
+SMOKE_LOG_DIR = REPO_ROOT / "build" / "smoke"
 DEFAULT_TIMEOUT_S = 20.0
 DEFAULT_INPUT_DELAY_S = 8
 _TERM_GRACE_S = 5.0

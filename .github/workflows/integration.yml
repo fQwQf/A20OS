@@ -46,6 +46,6 @@ jobs:
         if: always()
         with:
           name: integration-logs
-          path: .kernel-build/smoke/
+          path: build/smoke/
           include-hidden-files: true
           if-no-files-found: ignore

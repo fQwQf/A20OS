@@ -31,4 +31,4 @@ boot_timeout = "20s"
 console_check = ["A20OS RV32 M-mode MCU board=hi3861", "A20OS MCU READY"]
 commands = ["info", "heap", "ticks", "tasks", "test"]
 expect = ["board=hi3861", "heap free=", "[MCU TEST] PASS"]
-log = ".kernel-build/hi3861/console.log"
+log = "build/kernel/hi3861/console.log"

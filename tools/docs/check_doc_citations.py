@@ -37,7 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 # Directories never worth searching for a cited basename: build output, the
 # unpacked qemu source, and VCS metadata.  Descending into them is slow and any
 # match found there is noise, not a documentation target.
-SKIP_DIRS = {".git", ".kernel-build", "qemu-10.0.13+ds", "node_modules",
+SKIP_DIRS = {".git", ".kernel-build", "build", "qemu-10.0.13+ds", "node_modules",
              "user/build", "__pycache__"}
 
 # Source extensions a citation may legitimately point at.

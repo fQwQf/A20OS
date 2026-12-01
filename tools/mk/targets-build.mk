@@ -83,7 +83,7 @@ vf2-image: vf2-extra-sources vf2-world-image
 		$(VF2_IMAGE_BUILD_DIR)/fat32.img kernel-only
 	@if [ -f user/external/apps/fastfetch/src/fastfetch.c ]; then \
 		$(MAKE) -C user ARCH=riscv64 NOMMU=1 OPT="-O3" PROFILE=full \
-			BUILD_DIR=build/riscv64-nommu fastfetch; \
+			BUILD_DIR="$(abspath build/user/riscv64-nommu)" fastfetch; \
 	fi
 	tools/boards/vf2/make-boot-image.sh \
 		$(VF2_IMAGE_BUILD_DIR)/kernel.bin \
@@ -120,14 +120,14 @@ ifeq ($(VF2_MMU),1)
 VF2_ABI             := both
 VF2_NOMMU           := 0
 VF2_LDSCRIPT        :=
-VF2_USER_BUILD_DIR  := user/build/riscv64
+VF2_USER_BUILD_DIR  := build/user/riscv64
 # The MMU (dev) kernel compiles warning-clean; keep -Werror as-is.
 VF2_KERNEL_WERROR   :=
 else
 VF2_ABI             := linux
 VF2_NOMMU           := 1
 VF2_LDSCRIPT        := LDSCRIPT=kernel/arch/riscv64/boards/visionfive2/ldscript-nommu.ld
-VF2_USER_BUILD_DIR  := user/build/riscv64-nommu
+VF2_USER_BUILD_DIR  := build/user/riscv64-nommu
 # NOMMU leaves MMU-only code (elf seg_start, pte_to_vm_flags, aslr) unused;
 # the validated VF2 build already relaxes -Werror for the same reason.
 VF2_KERNEL_WERROR   := KERNEL_WERROR=0
@@ -159,7 +159,7 @@ _vf2_build_fastfetch: _vf2_build_base
 	@test -f user/external/apps/fastfetch/src/fastfetch.c || \
 	    { echo "error: fastfetch source missing; run 'make vf2-extra-sources' or restore user/external/apps/fastfetch" >&2; exit 1; }
 	$(MAKE) -C user ARCH=riscv64 NOMMU=$(VF2_NOMMU) OPT="-O3" PROFILE=full \
-		BUILD_DIR=$(VF2_USER_BUILD_DIR) fastfetch
+		BUILD_DIR="$(abspath $(VF2_USER_BUILD_DIR))" fastfetch
 
 vf2-sdcard: _vf2_check_firmware _vf2_build_base $(VF2_SDCARD_EXTRA_PREREQ)
 	@test -n "$(VF2_EXTRA_IMAGE)" || \
@@ -256,7 +256,7 @@ check-release-build:
 
 
 # End-to-end observability gate. These paths isolate images from daily runs.
-OBSERVABILITY_GATE_DIR ?= .kernel-build/smoke/observability-gate
+OBSERVABILITY_GATE_DIR ?= build/smoke/observability-gate
 
 .PHONY: release-rv release-la _release_build _release_disk
 release-rv:

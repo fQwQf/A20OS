@@ -54,7 +54,7 @@ console_check = ["System ready", "[DISTRO]", "[DRM] present"]
 # Write this whole image to the disposable USB stick, never a partition.
 boot_media = ["build/x86_64-pc/a20os-laptop-uefi.img"]
 media_device = "/dev/sdX"
-log = ".kernel-build/console/x86_64-laptop-uefi.log"
+log = "build/console/x86_64-laptop-uefi.log"
 
 [rootfs]
 early_drivers = ["usb-storage", "usb-hub", "usb-hid", "xhci", "cmos-rtc", "nvme"]

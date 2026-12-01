@@ -74,7 +74,7 @@
  * to the 16550 at 0x10000000 directly (arch_uart_putc), so it is counted by the
  * device model's console byte counter.  A prefix of the host's own identical
  * banner cannot be confused with it: the marker is scanned over guest bytes
- * only.  Log evidence: .kernel-build/smoke/mm-stress-riscv64.log line 66. */
+ * only.  Log evidence: build/smoke/mm-stress-riscv64.log line 66. */
 #define GUEST_MARKER "A20OS Kernel"
 
 static int fail(const char *what, long rc)

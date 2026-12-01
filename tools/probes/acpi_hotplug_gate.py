@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_LOG = REPO / ".kernel-build/smoke/acpi-hotplug-gate.log"
+DEFAULT_LOG = REPO / "build/smoke/acpi-hotplug-gate.log"
 SMOKE_BUILD_VARS = [
     "ARCH=x86_64", "ABI=both", "BRINGUP=0", "NET_STACK=lwip",
     "CONFIG_ACPI_CRS_TEST=y",

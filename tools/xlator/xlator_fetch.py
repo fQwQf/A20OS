@@ -210,7 +210,7 @@ def main():
                     help="build host architecture, e.g. riscv64")
     ap.add_argument("--guest", required=True, choices=sorted(GUESTS))
     ap.add_argument("--dest-dir",
-                    help="FAT32 staging directory (user/build/<variant>)")
+                    help="FAT32 staging directory (build/user/<variant>)")
     args = ap.parse_args()
 
     if args.check_guest:

@@ -3,7 +3,7 @@
 # 内容对齐旧 mcopy 时代的 FAT32 根文件系统：全部用户态程序平铺在 /，
 # init、busybox 和 sh 在根上，通用命令通过小型脚本调用 BusyBox。详见 docs/zh/packaging/packages.md。
 #
-# 构建前提：`make ARCH=<arch> dev-build`（或任何产出 user/build/<variant> 的目标）。
+# 构建前提：`make ARCH=<arch> dev-build`（或任何产出 build/user/<variant> 的目标）。
 
 [package]
 name = "a20-base"

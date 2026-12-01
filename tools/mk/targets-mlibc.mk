@@ -2,8 +2,8 @@
 # mlibc port (sysdeps/a20) — full libc on the native ABI
 # ----------------------------------------------------------------
 MLIBC_DIR      := user/external/mlibc
-MLIBC_BUILD    := $(MLIBC_DIR)/build-a20-riscv64
-MLIBC_SYSROOT  := user/build/mlibc-sysroot
+MLIBC_BUILD    := build/user/mlibc-build-a20-riscv64
+MLIBC_SYSROOT  := build/user/mlibc-sysroot
 MLIBC_HELLO_BIN := $(NATIVE_BUILD_DIR)/mlibc-hello-$(NATIVE_TAG)
 MLIBC_CHILD_BIN := $(NATIVE_BUILD_DIR)/mlibc-child-$(NATIVE_TAG)
 MLIBC_FAST_TYPE_FLAGS := \
@@ -19,7 +19,7 @@ ifeq ($(TOOLCHAIN),llvm)
 MLIBC_BUILD := build/toolchains/mlibc-static
 MLIBC_SOURCE_DIR := build/toolchains/mlibc-source
 MLIBC_SOURCE_STAMP := $(MLIBC_SOURCE_DIR)/.prepared
-MLIBC_SYSROOT := user/build/mlibc-sysroot-llvm
+MLIBC_SYSROOT := build/user/mlibc-sysroot-llvm
 MLIBC_CROSS_FILE := build/toolchains/mlibc-llvm.cross-file
 MLIBC_LIBRT := $(LLVM_RT_ROOT)/riscv64-user/builtins.a
 MLIBC_CC := $(CLANG) --target=riscv64-linux-gnu $(LLVM_LINK)
@@ -58,8 +58,8 @@ mlibc-sysroot: $(MLIBC_SYSROOT)/lib/libc.a
 # link: the C library itself is still the A20 sysdeps build, and every link
 # runs with -nostdlib so no host libc is involved.
 # ------------------------------------------------------------------
-MLIBC_SHARED_BUILD    := $(MLIBC_DIR)/build-a20-shared$(if $(filter llvm,$(TOOLCHAIN)),-llvm,)
-MLIBC_SHARED_SYSROOT  := user/build/mlibc-shared-sysroot$(if $(filter llvm,$(TOOLCHAIN)),-llvm,)
+MLIBC_SHARED_BUILD    := build/user/mlibc-build-a20-shared$(if $(filter llvm,$(TOOLCHAIN)),-llvm,)
+MLIBC_SHARED_SYSROOT  := build/user/mlibc-shared-sysroot$(if $(filter llvm,$(TOOLCHAIN)),-llvm,)
 MLIBC_SHARED_CROSS    := $(if $(filter llvm,$(TOOLCHAIN)),$(MLIBC_CROSS_FILE),user/mlibc/a20-shared.cross-file)
 MLIBC_SHARED_DEPS     := $(MLIBC_SOURCE_DEPS) \
                          $(wildcard $(MLIBC_DIR)/options/rtld/riscv64/*) \

@@ -192,7 +192,7 @@ $(addprefix $(RAMFS_USER_BLOB_DIR)/,native_futex.o native_spawn.o native_input.o
 # full development userland (nor pull fastfetch/media dependencies into a
 # 64 MiB shell image).
 RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi)$(if $(filter 1,$(SURFACE_GUI)),-gui)
-RAMFS_USER_BUILD_DIR = user/build/$(RAMFS_USER_VARIANT)
+RAMFS_USER_BUILD_DIR = build/user/$(RAMFS_USER_VARIANT)
 RAMFS_USER_BUILD_STAMP = $(RAMFS_USER_BUILD_DIR)/.ramfs-build-id
 RAMFS_BUSYBOX_FILES := busybox busybox_inittab busybox_rcS busybox_profile
 # Native broker binaries are built by the native rules, not by user/Makefile;
@@ -239,7 +239,7 @@ RAMFS_USER_BUILD_STAMP = $(USER_BUILD_STAMP)
 RAMFS_SESSION_BINS := $(NATIVE_SESSIOND_BIN) $(NATIVE_SESSION_WORKER_BIN) \
                       $(NATIVE_SESSION_EXEC_BIN)
 # Build the Native broker AFTER the user stamp.  stamps.py may run a clean
-# rebuild of user/build, which would delete prerequisites linked before it.
+# rebuild of build/user, which would delete prerequisites linked before it.
 RAMFS_SESSION_STAMP := $(RAMFS_USER_BLOB_DIR)/.session-built
 $(RAMFS_SESSION_STAMP): $(RAMFS_USER_BUILD_STAMP) $(RAMFS_SESSION_BINS)
 	@mkdir -p $(dir $@)
@@ -254,7 +254,7 @@ $(RAMFS_USER_BUILD_STAMP): user/Makefile force_user_build | $(USER_BUILD_CHECK_D
 		--user-opt="$(USER_OPT)" --profile "$(PROFILE)" \
 		--targets "$(RAMFS_LOCAL_PROGRAMS) $(SURFACE_DRIVER_USER_PROGRAMS) $(RUNTIME_DRIVER_USER_PROGRAMS)" \
 		--roots "user/Makefile $(USER_BUILD_CHECK_DIRS)" \
-		--skip "*/.git user/build user/external/musl/build-*"
+		--skip "*/.git build/user user/build user/external/musl/build-*"
 endif
 
 $(RAMFS_USER_BLOB_DIR)/%.o: $(RAMFS_USER_BUILD_STAMP)
@@ -591,6 +591,8 @@ $(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.S $(BUILD_FLAGS_STAMP) Makefile | $(BUILD_TIME
 clean:
 	@$(PYTHON) tools/stamps.py clean \
 		--find-root "$(KERNEL_DIR)" \
+		--rm-rf build/kernel \
+		--rm-rf build/user \
 		--rm-rf .kernel-build \
 		--rm-rf user/build \
 		--build-root build \

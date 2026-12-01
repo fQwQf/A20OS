@@ -20,4 +20,4 @@ boot_timeout = "20s"
 console_check = ["A20OS MCU READY"]
 commands = ["info", "heap", "test"]
 expect = ["board=esp32-c3", "heap free=", "[MCU TEST] PASS"]
-log = ".kernel-build/esp32-c3/console.log"
+log = "build/kernel/esp32-c3/console.log"

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from raspberrypi4_fixture import board_dtb
 
-output = ROOT / ".kernel-build/cluster/fdt-view"
+output = ROOT / "build/cluster/fdt-view"
 output.mkdir(parents=True, exist_ok=True)
 blob = output / "fixture.dtb"
 blob.write_bytes(board_dtb())
