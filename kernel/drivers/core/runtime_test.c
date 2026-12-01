@@ -9,7 +9,7 @@
 #include "drivers/net/interface.h"
 #include "drivers/core/workqueue.h"
 #include "drivers/core/firmware.h"
-#include "drivers/core/amd_iommu.h"
+#include "drivers/iommu/amd_iommu.h"
 #include "drivers/iommu.h"
 #include "drivers/core/dma_mapping.h"
 #include "drivers/core/memory.h"

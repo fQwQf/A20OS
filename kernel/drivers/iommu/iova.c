@@ -2,7 +2,7 @@
 #include "core/types.h"
 #include "core/errno.h"
 #include "core/string.h"
-#include "drivers/core/iova.h"
+#include "drivers/iommu/iova.h"
 
 static bool iova_page_set(const struct iova_allocator *a, uint32_t page)
 {

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef CONFIG_MCU
-#include "drivers/core/amd_iommu.h"
+#include "drivers/iommu/amd_iommu.h"
 #include "drivers/bus/pci_bus.h"
 #include "core/errno.h"
 

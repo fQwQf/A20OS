@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #ifndef CONFIG_MCU
-#include "drivers/core/riscv_iommu_internal.h"
+#include "drivers/iommu/riscv_iommu_internal.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/workqueue.h"

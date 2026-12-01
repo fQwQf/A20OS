@@ -7,6 +7,7 @@
 #include "mm/slab.h"
 #include "surface_clocks.h"
 #include "surface_usb.h"
+#include "drivers/usb/xhci_platform.h"
 #include "surface_smmu.h"
 
 static int usb_mmio_read32(const volatile void *reg, uint32_t *value)

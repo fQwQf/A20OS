@@ -4,7 +4,7 @@
 #ifdef CONFIG_ACPI
 #include "firmware/acpi.h"
 #include "firmware/ivrs.h"
-#include "drivers/core/amd_iommu.h"
+#include "drivers/iommu/amd_iommu.h"
 extern void acpi_os_start_worker(void);
 #endif
 #include "core/bootargs.h"
