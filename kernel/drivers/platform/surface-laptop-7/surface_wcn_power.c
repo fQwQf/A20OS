@@ -10,7 +10,6 @@
 #include "arm_pc_machine_boot.h"
 #include "surface_wcn.h"
 #include "surface_wcn_power.h"
-#ifdef CONFIG_SURFACE_DRIVERS
 #include "surface_wcn_power_regs.h"
 
 #define BCM_SLAVE 5U
@@ -318,4 +317,3 @@ int surface_wcn_power_start(struct surface_wcn_power *p)
     if (!rc) {p->ready=true;kinfo("[SURFACE-WCN] RPMh PHY supplies, CX nominal and XO ready\n");}
     return rc;
 }
-#endif

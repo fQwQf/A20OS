@@ -130,7 +130,7 @@ pkg-media-overlay:
 	--keys-dir "$(PKG_KEYS_DIR)" --sign-key "$(PKG_SIGN_KEY)" \
 	--key-name "$(PKG_KEY_NAME)" --world "$(PKG_WORLD)" \
 	--size-mb "$(PKG_SIZE_MB_WORLD)" --alpine "$(PKG_ALPINE)"
-WORLD_DRIVER_PACKAGES = $(addprefix $(or $(DRVMOD_BUILD_DIR),$(USER_BUILD_DIR))/,$(if $(PC_WORLD_STORE),$(PC_WORLD_MODULES),$(or $(SURFACE_RUNTIME_MODULES),$(DRIVER_SELECTION))))
+WORLD_DRIVER_PACKAGES = $(addprefix $(or $(DRVMOD_BUILD_DIR),$(USER_BUILD_DIR))/,$(if $(PC_WORLD_STORE),$(PC_WORLD_MODULES),$(if $(filter 1,$(RAMFS_DISTRO)),$(or $(SURFACE_RUNTIME_MODULES),$(DRIVER_SELECTION)),$(DRIVER_SELECTION))))
 
 ifneq ($(PC_WORLD_STORE),)
 pc-uefi-world-disk: $(WORLD_DRIVER_PACKAGES) $(RTW89_STATION_PACKAGE)

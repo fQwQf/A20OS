@@ -10,6 +10,9 @@ driver_deployment = "generic"
 ubsan = false
 swap = false
 
+[rootfs]
+early_drivers = ["rtc", "virtio-blk", "virtio-scsi", "surface-keyboard"]
+
 [machine]
 platform = "surface-laptop-7"
 smp = 1

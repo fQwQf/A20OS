@@ -191,7 +191,7 @@ $(addprefix $(RAMFS_USER_BLOB_DIR)/,native_futex.o native_spawn.o native_input.o
 # separate userspace output root so its stamp cannot clean or invalidate the
 # full development userland (nor pull fastfetch/media dependencies into a
 # 64 MiB shell image).
-RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi)$(if $(filter 1,$(SURFACE_GUI)),-gui)
+RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest)
 RAMFS_USER_BUILD_DIR = build/user/$(RAMFS_USER_VARIANT)
 RAMFS_USER_BUILD_STAMP = $(RAMFS_USER_BUILD_DIR)/.ramfs-build-id
 RAMFS_BUSYBOX_FILES := busybox busybox_inittab busybox_rcS busybox_profile
@@ -376,8 +376,8 @@ $(RTW89_STATION_PACKAGE): $(RTW89_STATION_DESCRIPTOR) $(RAMFS_USER_BUILD_STAMP)
 	chmod 0755 $@
 endif
 
-ifeq ($(MACHINE_PROFILE),surface-laptop-7)
-ifeq ($(WIFI_WCN7850),1)
+ifeq ($(BOARD),aarch64-efi)
+ifeq ($(MACHINE_PROFILE):$(WIFI_WCN7850),surface-laptop-7:1)
 SURFACE_STATION_PACKAGE := $(DRVMOD_BUILD_DIR)/wcn7850-station.a20drv
 SURFACE_STATION_DESCRIPTOR := $(DRVMOD_BUILD_DIR)/surface/wcn7850-station-descriptor.bin
 SURFACE_WCN_FIRMWARE_ROOT ?=
@@ -395,21 +395,22 @@ $(SURFACE_STATION_PACKAGE): $(SURFACE_STATION_DESCRIPTOR) $(RAMFS_USER_BUILD_STA
 endif
 
 ifeq ($(RAMFS_DISTRO),1)
-SURFACE_PACKAGED_WORLD = $(WORLD_IMAGE)
+AARCH64_PACKAGED_WORLD = $(WORLD_IMAGE)
 ifeq ($(PREBUILT_WORLD),1)
 ifeq ($(WIFI_WCN7850),1)
-SURFACE_PACKAGED_WORLD = $(BUILD_DIR)/surface-xfce-runtime.img
+AARCH64_PACKAGED_WORLD = $(BUILD_DIR)/surface-xfce-runtime.img
 endif
 endif
 endif
 
-.PHONY: _surface_laptop_7_image
-_surface_laptop_7_image: $(VBOX_AARCH64_EFI) $(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_RUNTIME_MODULES)) $(SURFACE_STATION_PACKAGE)
+.PHONY: aarch64-uefi-image _surface_laptop_7_image
+_surface_laptop_7_image: aarch64-uefi-image
+aarch64-uefi-image: $(VBOX_AARCH64_EFI) $(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_RUNTIME_MODULES)) $(SURFACE_STATION_PACKAGE)
 ifeq ($(RAMFS_DISTRO),1)
 ifeq ($(PREBUILT_WORLD),1)
 	@test -s "$(WORLD_IMAGE)" || { echo "Missing desktop world: $(WORLD_IMAGE)" >&2; exit 1; }
 ifeq ($(WIFI_WCN7850),1)
-	cp --reflink=auto --sparse=always "$(WORLD_IMAGE)" "$(SURFACE_PACKAGED_WORLD)"
+	cp --reflink=auto --sparse=always "$(WORLD_IMAGE)" "$(AARCH64_PACKAGED_WORLD)"
 endif
 else
 	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) image-world
@@ -417,18 +418,20 @@ endif
 ifeq ($(WIFI_WCN7850),1)
 	@test -n "$(SURFACE_WCN_FIRMWARE_ROOT)" || { echo "Set SURFACE_WCN_FIRMWARE_ROOT to a linux-firmware checkout" >&2; exit 1; }
 	$(PYTHON) tools/drivers/package_surface_wifi.py \
-		--world "$(SURFACE_PACKAGED_WORLD)" --firmware-root "$(SURFACE_WCN_FIRMWARE_ROOT)" \
+		--world "$(AARCH64_PACKAGED_WORLD)" --firmware-root "$(SURFACE_WCN_FIRMWARE_ROOT)" \
 		$(if $(SURFACE_WCN_BOARD_DATA),--board-data "$(SURFACE_WCN_BOARD_DATA)") \
 		--efi "$<" --manifest "$(BUILD_DIR)/surface-wcn7850-manifest.json" \
 		--station "$(SURFACE_STATION_PACKAGE)" --phy "$(RAMFS_USER_BUILD_DIR)/wcn7850-phy.bin" \
 		--station-notices "$(RAMFS_USER_BUILD_DIR)/wcn7850-notices" \
 		$(foreach m,$(WORLD_DRIVER_PACKAGES),--module "$(m)")
 endif
-	tools/boot/mk_uefi_fat_image.sh $< "$(SURFACE_UEFI_IMG)" - BOOTAA64.EFI "$(SURFACE_PACKAGED_WORLD)" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"
+	@mkdir -p "$(dir $(AARCH64_UEFI_OUTPUT))"
+	tools/boot/mk_uefi_fat_image.sh $< "$(AARCH64_UEFI_OUTPUT)" - BOOTAA64.EFI "$(AARCH64_PACKAGED_WORLD)" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"
 else
-	tools/boot/mk_uefi_fat_image.sh $< "$(SURFACE_UEFI_IMG)" - BOOTAA64.EFI
+	@mkdir -p "$(dir $(AARCH64_UEFI_OUTPUT))"
+	tools/boot/mk_uefi_fat_image.sh $< "$(AARCH64_UEFI_OUTPUT)" - BOOTAA64.EFI
 endif
-	@echo "Surface Laptop 7 image ready: $(SURFACE_UEFI_IMG)"
+	@echo "AArch64 UEFI image ready: $(AARCH64_UEFI_OUTPUT)"
 endif
 
 # ---- kallsyms: two-pass link ----

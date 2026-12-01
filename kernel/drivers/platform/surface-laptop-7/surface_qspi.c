@@ -16,7 +16,6 @@
 #include "surface_pinctrl.h"
 #include "surface_smmu.h"
 
-#ifdef CONFIG_SURFACE_TOUCHPAD
 #define GCC_VOTES (BIT(7) | BIT(2) | BIT(1) | BIT(0))
 #define GCC_OFF BIT(31)
 #define GCC_RCG 0x14
@@ -360,4 +359,3 @@ int surface_qspi_transfer(struct surface_qspi *bus, bool read, uint8_t opcode,
     }
     return rc;
 }
-#endif

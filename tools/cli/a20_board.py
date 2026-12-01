@@ -117,10 +117,15 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
         case "uefi-image":
             variant = inst.package.variant or "default"
             extra = list(make_args)
-            if inst.machine.platform == "surface-laptop-7":
-                target = "_surface_laptop_7_image"
+            if inst.board == "aarch64-efi":
+                target = "aarch64-uefi-image"
                 if inst.target.boot_media:
-                    extra.append(f"SURFACE_UEFI_IMG={inst.target.boot_media[0]}")
+                    extra.append(f"AARCH64_UEFI_OUTPUT={inst.target.boot_media[0]}")
+                elif inst.machine.platform == "surface-laptop-7":
+                    slug = {"text": "shell"}.get(variant, "desktop" if variant == "world" else variant)
+                    extra.append(f"AARCH64_UEFI_OUTPUT=build/surface-laptop-7/a20os-surface-laptop-7-{slug}.img")
+                else:
+                    extra.append(f"AARCH64_UEFI_OUTPUT=build/aarch64-efi/a20os-aarch64-efi-{variant}.img")
             else:
                 target = {"default": "_vbox_image_aarch64_impl",
                           "text": "_vbox_text_image_aarch64_impl"}[variant]

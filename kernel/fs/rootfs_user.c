@@ -101,13 +101,13 @@ extern const unsigned char _binary_videoplay_start[], _binary_videoplay_end[];
 extern const unsigned char _binary_audioplay_start[], _binary_audioplay_end[];
 #endif
 
-#if defined(CONFIG_SURFACE_GUI) && defined(CONFIG_SURFACE_DRIVERS) && !defined(CONFIG_RAMFS_DISTRO)
+#if defined(CONFIG_RAMFS_GUI_TEST) && defined(CONFIG_RAMFS_DRIVER_TEST) && !defined(CONFIG_RAMFS_DISTRO)
 static const unsigned char ramfs_shell_marker[] = "surface-driver-test\n";
 #else
 static const unsigned char ramfs_shell_marker[] = "ram-only\n";
 #endif
 
-#ifdef CONFIG_SURFACE_GUI
+#ifdef CONFIG_RAMFS_GUI_TEST
 extern const unsigned char _binary_gui_test_start[], _binary_gui_test_end[];
 #endif
 
@@ -129,7 +129,7 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     { "/etc/a20-ramfs-shell", ramfs_shell_marker,
       sizeof(ramfs_shell_marker) - 1, 0644 },
     USER_ENTRY("/bin/busybox", busybox),
-#ifdef CONFIG_SURFACE_GUI
+#ifdef CONFIG_RAMFS_GUI_TEST
     USER_ENTRY("/bin/gui-test", gui_test),
 #endif
 #ifdef CONFIG_RAMFS_BUSYBOX

@@ -6,7 +6,6 @@
 #include "surface_qspi.h"
 #include "surface_workers.h"
 
-#ifdef CONFIG_SURFACE_TOUCHPAD
 static int transfer(void *context, bool read, uint8_t opcode, uint32_t address,
                     unsigned dummy, void *data, size_t size)
 {
@@ -55,4 +54,3 @@ static driver_t touchpad_driver = {
     .class_type = DEV_CLASS_INPUT, .class_ops = &ipts_input_ops,
 };
 DRIVER_REGISTER(touchpad_driver);
-#endif

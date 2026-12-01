@@ -8,7 +8,6 @@
 #include "surface_wcn_platform.h"
 #include "surface_wcn_phy_regs.h"
 #include "surface_reset.h"
-#ifdef CONFIG_SURFACE_DRIVERS
 static int read_reg(volatile uint8_t *r,uint32_t *v)
 {
     int rc=surface_wcn_try_read32(r,v);
@@ -329,4 +328,3 @@ int surface_wcn_platform_stop(struct surface_wcn_platform *p)
      * power engine rejects retry without blocking PCIe or GPIO cleanup. */
     return 0;
 }
-#endif

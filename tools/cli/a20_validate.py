@@ -96,14 +96,21 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
     if k.wifi_rtw89 and k.driver_deployment != "embedded" and (
             not k.ramfs_distro or "rtw89-pci" not in (r.drivers or ())):
         e.append("generic RTL8852BE requires a distro root with rtw89-pci in rootfs.drivers")
+    if k.ramfs_gui_test and k.ramfs_user is not True:
+        e.append("kernel.ramfs_gui_test requires kernel.ramfs_user=true")
+    if k.ramfs_driver_test:
+        if k.ramfs_gui_test is not True:
+            e.append("kernel.ramfs_driver_test requires kernel.ramfs_gui_test=true")
+        if k.ramfs_distro:
+            e.append("kernel.ramfs_driver_test conflicts with kernel.ramfs_distro")
     if m.platform is not None and inst.board != "aarch64-efi":
         e.append("machine.platform requires board = aarch64-efi")
     if m.platform == "surface-laptop-7" and k.driver_deployment not in (None, "generic"):
         e.append("Surface Laptop 7 requires generic driver deployment")
     if k.wifi_wcn7850 and (inst.arch != "aarch64" or m.platform != "surface-laptop-7" or
                           k.driver_deployment not in (None, "generic") or k.ramfs_user is not True or
-                          k.ramfs_distro is not True):
-        e.append("kernel.wifi_wcn7850 requires Surface Laptop 7, generic drivers and a RAMFS distro boot")
+                          k.ramfs_distro is not True or "surface-wcn7850" not in (r.drivers or ())):
+        e.append("kernel.wifi_wcn7850 requires Surface Laptop 7, generic drivers, a RAMFS distro boot, and surface-wcn7850 in rootfs.drivers")
     if k.ramfs_media and k.ramfs_user is not True:
         e.append("kernel.ramfs_media requires kernel.ramfs_user=true")
     if k.ramfs_distro:
@@ -518,19 +525,18 @@ def _validate_board_sections(inst: Instance, e: list[str], repo_root: Path) -> N
         case "uefi-image":
             if inst.board not in ("virtualbox-aarch64", "aarch64-efi"):
                 e.append("package.kind uefi-image: requires virtualbox-aarch64 or aarch64-efi")
-            if inst.board == "aarch64-efi" and inst.machine.platform != "surface-laptop-7":
-                e.append("aarch64-efi uefi-image requires machine.platform = surface-laptop-7")
             variant = p.variant or "default"
-            if inst.machine.platform == "surface-laptop-7":
-                if variant not in ("text", "gui", "drivers", "world"):
-                    e.append("Surface uefi-image supports text, gui, drivers and world")
-                if variant != "text" and (not inst.kernel.ramfs_user or
-                                           inst.kernel.driver_deployment not in (None, "generic")):
-                    e.append("Surface graphics requires RAMFS and generic driver deployment")
+            if inst.board == "aarch64-efi":
+                if variant not in ("default", "text", "gui", "drivers", "world"):
+                    e.append("aarch64-efi uefi-image supports default, text, gui, drivers and world")
+                if variant not in ("default", "text") and (
+                        not inst.kernel.ramfs_user or
+                        inst.kernel.driver_deployment not in (None, "generic")):
+                    e.append("aarch64-efi graphics requires RAMFS and generic driver deployment")
                 if variant == "world" and not inst.kernel.ramfs_distro:
-                    e.append("Surface uefi-image world requires kernel.ramfs_distro")
+                    e.append("aarch64-efi uefi-image world requires kernel.ramfs_distro")
                 if variant != "world" and inst.kernel.ramfs_distro:
-                    e.append("Surface ramfs_distro requires uefi-image world")
+                    e.append("aarch64-efi ramfs_distro requires uefi-image world")
             elif variant not in _UEFI_VARIANTS:
                 e.append(f"package.variant: unsupported '{variant}' for uefi-image; "
                          f"supported: {', '.join(_UEFI_VARIANTS)}")

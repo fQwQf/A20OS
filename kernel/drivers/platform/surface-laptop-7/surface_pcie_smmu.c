@@ -6,8 +6,6 @@
 #include "surface_pcie_smmu.h"
 #include "surface_wcn.h"
 
-#ifdef CONFIG_SURFACE_DRIVERS
-
 /* ARM IHI 0070. The PCIe SMMUv3 is independent of the board's Apps SMMU. */
 #include "surface_pcie_smmu_regs.h"
 
@@ -538,5 +536,3 @@ int surface_pcie_dma_start(struct wcn7850_dma *smmu, struct device *dev,
           smmu->arena_dma, SURFACE_PCIE_DMA_SIZE);
     return 0;
 }
-
-#endif

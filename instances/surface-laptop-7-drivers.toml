@@ -6,9 +6,18 @@ abi = "linux"
 
 [kernel]
 ramfs_user = true
+ramfs_gui_test = true
+ramfs_driver_test = true
 driver_deployment = "generic"
 ubsan = false
 swap = false
+
+[rootfs]
+early_drivers = [
+  "rtc", "virtio-blk", "virtio-scsi", "surface-keyboard",
+  "usb-storage", "usb-hub", "usb-hid", "xhci-platform",
+  "surface-usb", "surface-lid", "surface-geni-i2c", "surface-i2c-hid",
+]
 
 [machine]
 platform = "surface-laptop-7"

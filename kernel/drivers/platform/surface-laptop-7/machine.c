@@ -67,7 +67,6 @@ static bool surface_firmware_has(const char *id)
     return true;
 }
 
-#ifdef CONFIG_SURFACE_GUI
 static bool surface_firmware_mmio_has(uint64_t physical)
 {
     device_t *dev = device_find_get_by_mmio_bus(physical, &platform_bus);
@@ -76,7 +75,6 @@ static bool surface_firmware_mmio_has(uint64_t physical)
     device_put(dev);
     return true;
 }
-#endif
 
 static resource_t surface_sam_resources[] = {
     {RES_MMIO, 0x00b88000, 0x00b8bfff, 0, "GENI UART2"},
@@ -95,7 +93,6 @@ static platform_device_t surface_keyboard = {
     },
 };
 
-#ifdef CONFIG_SURFACE_DRIVERS
 platform_device_t surface_wcn = {
     .dev = {
         .name = "surface-wcn7850",
@@ -104,23 +101,16 @@ platform_device_t surface_wcn = {
         .res_count = ARRAY_SIZE(wcn_resources),
     },
 };
-#endif
 
 static void surface_machine_firmware_devices(const a64_uefi_handoff_t *handoff)
 {
-#ifdef CONFIG_SURFACE_DRIVERS
     if (handoff->header_bytes == sizeof(a64_uefi_surface_handoff_t)) {
         const a64_uefi_surface_handoff_t *surface = (const void *)handoff;
         const uint8_t *mac = surface->wifi_mac;
         if (!(mac[0] & 1U) && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]))
             surface_wcn.dev.plat_data = (void *)mac;
     }
-#else
-    (void)handoff;
-#endif
 }
-
-#ifdef CONFIG_SURFACE_DRIVERS
 
 static resource_t surface_smmu_resources[] = {
     /* hamoa.dtsi: includes GR0, GR1 and the context banks. */
@@ -194,9 +184,7 @@ static platform_device_t *const surface_dwc3_hosts[] = {
     &surface_dwc3_a, &surface_dwc3_c0, &surface_dwc3_c1,
 };
 #undef SURFACE_DWC3_HOST
-#endif
 
-#ifdef CONFIG_SURFACE_TOUCHPAD
 /* hamoa.dtsi and x1e80100-microsoft-romulus13.dts. */
 static resource_t surface_touchpad_resources[] = {
     [SURFACE_QSPI_SE] = {RES_MMIO, 0x0088c000, 0x0088ffff, 0, "GENI QUP2 SE3"},
@@ -217,9 +205,7 @@ static platform_device_t surface_touchpad = {
         .res_count = ARRAY_SIZE(surface_touchpad_resources),
     },
 };
-#endif
 
-#ifdef CONFIG_SURFACE_GUI
 static const char geni_i2c_compatible[] = "qcom,geni-i2c";
 static const char touchscreen_compatible[] = "a20,romulus13-hid-touchscreen";
 static const uint32_t touchscreen_address = 0x34;
@@ -254,7 +240,6 @@ static const fw_static_node_t touch_nodes[] = {
      .resources = touchscreen_resources, .resource_count = ARRAY_SIZE(touchscreen_resources)},
 };
 static const fw_static_tree_t touch_tree = {touch_nodes, ARRAY_SIZE(touch_nodes)};
-#endif
 
 static void surface_machine_enumerate_devices(void) {
     (void)surface_drvmod_register();
@@ -270,18 +255,15 @@ static void surface_machine_enumerate_devices(void) {
         tlmm_status = platform_device_register(&surface_tlmm);
     if (tlmm_status)
         kwarn("[SURFACE] TLMM enumeration failed (%d)\n", tlmm_status);
-#ifdef CONFIG_SURFACE_DRIVERS
     int reset_status = platform_device_register(&surface_pcie_resets);
     if (reset_status)
         kwarn("[SURFACE] PCIe reset enumeration failed (%d)\n", reset_status);
-#endif
     const char *args = bootargs_get();
     if (!args || !strstr(args, "a20.surface.keyboard=off")) {
         int rc = platform_device_register(&surface_keyboard);
         if (rc)
             kwarn("[SURFACE] keyboard enumeration failed (%d)\n", rc);
     }
-#ifdef CONFIG_SURFACE_GUI
     if ((!args || !strstr(args, "a20.surface.touchscreen=off")) &&
         !surface_firmware_mmio_has(0x00a80000)) {
         fw_node_t root;
@@ -291,8 +273,6 @@ static void surface_machine_enumerate_devices(void) {
         if (rc < 0)
             kwarn("[SURFACE] touchscreen enumeration failed (%d)\n", rc);
     }
-#endif
-#ifdef CONFIG_SURFACE_DRIVERS
     int lid = 0;
     if (!surface_firmware_has("gpio-keys"))
         lid = platform_device_register(&surface_lid_switch);
@@ -304,10 +284,7 @@ static void surface_machine_enumerate_devices(void) {
             kwarn("[SURFACE] WCN7850 enumeration failed (%d)\n", rc);
     }
     bool usb = !args || !strstr(args, "a20.surface.usb=off");
-    bool touchpad = false;
-#ifdef CONFIG_SURFACE_TOUCHPAD
-    touchpad = !args || !strstr(args, "a20.surface.touchpad=off");
-#endif
+    bool touchpad = !args || !strstr(args, "a20.surface.touchpad=off");
     if ((usb || touchpad) &&
         !surface_firmware_has("qcom,x1e80100-smmu-500")) {
         int rc = platform_device_register(&surface_smmu);
@@ -322,14 +299,11 @@ static void surface_machine_enumerate_devices(void) {
                 kwarn("[SURFACE] %s enumeration failed (%d)\n", host->dev.name, rc);
         }
     }
-#ifdef CONFIG_SURFACE_TOUCHPAD
     if (touchpad) {
         int rc = platform_device_register(&surface_touchpad);
         if (rc)
             kwarn("[SURFACE] touchpad enumeration failed (%d)\n", rc);
     }
-#endif
-#endif
 }
 
 static void surface_machine_prepare_scheduler(void)
@@ -338,7 +312,6 @@ static void surface_machine_prepare_scheduler(void)
     (void)driver_retry_deferred();
 }
 
-#ifdef CONFIG_SURFACE_DRIVERS
 static void surface_map_wcn_pcie(void)
 {
     static uint64_t l2[ARCH_PT_ENTRIES] ALIGNED(PAGE_SIZE);
@@ -367,14 +340,11 @@ static void surface_map_wcn_pcie(void)
     *slot = arch_pte_from_pa(arch_page_table_pa(l2)) | PTE_DIR;
     arch_tlb_flush();
 }
-#endif
 
 static void surface_machine_early_init(void) {
-#ifdef CONFIG_SURFACE_DRIVERS
     const char *args = boot_context_get()->command_line;
     if (!args || !strstr(args, "a20.surface.radio=off"))
         surface_map_wcn_pcie();
-#endif
     printf("[SURFACE] Romulus13, virtual timer at %lu Hz\n",
            (unsigned long)aarch64_timer_freq());
 }
