@@ -80,8 +80,8 @@ C906 DMA 缓存维护在设备 probe 前授权：核对 SG2002/C906 和 SBI vend
 生产代码模型可执行：
 
 ```sh
-python3 -m unittest tools.tests.test_sg2002_audio tools.tests.test_riscv_dma_cache \
-  tools.tests.test_dma_arch_readiness
+python3 -m unittest tests.tools.tests.test_sg2002_audio tests.tools.tests.test_riscv_dma_cache \
+  tests.tools.tests.test_dma_arch_readiness
 ```
 
 检查覆盖 PCM 队列、环末边界、LLI、缓存物理地址、精准异常恢复、失败清理和未就绪 DMA 拒绝。模型与交叉构建不能验证板上 S-mode 权限、真实 DMA 握手、声学输出或供电时序，尚无实机发声记录。
@@ -262,7 +262,7 @@ SDHCI 已有独立的 SD 卡块驱动，支持 SDSC、SDHC/SDXC 的容量解码�
 
 板级 `arch/riscv64/boards/licheerv-nano/storage.c` 为公共 DT 设备添加平台机制：开启 SD0 时钟门、明确选择 25 MHz 晶振旁路，配置 SD0 引脚复用与默认速率 PHY；保留本页 SD 启动 U-Boot 已建立的 3.3 V pad 电压与驱动强度，不支持从任意 1.8 V 固件状态接管。协议代码位于`kernel/drivers/block/sdhci_core.c`，绑定/class/受管资源位于 `sdhci.c`。支持旧 U-Boot 的`sophgo,cv1800b-dwcmshc` 和新 Linux 的 `sophgo,sg2002-dwcmshc`，不会匹配 dw-mci。当前板层仅配置 SD0，其他 SDHCI 实例仍不具备板级电源和引脚支持。
 
-`python3 -m unittest tools.tests.test_sdhci` 对生产协议引擎和两板寄存器机制运行宿主硬件模型，覆盖分频、命令/数据错误、超时、非对齐缓冲区、SDSC 字节地址及 class 绑定生命周期。它不能验证真实电气时序。实机需要先读取镜像已知扇区比对哈希，再在专用测试分区做写入/读回；仅看到 `[SDHCI] ... sectors` 不足以宣布存储验证通过。
+`python3 -m unittest tests.tools.tests.test_sdhci` 对生产协议引擎和两板寄存器机制运行宿主硬件模型，覆盖分频、命令/数据错误、超时、非对齐缓冲区、SDSC 字节地址及 class 绑定生命周期。它不能验证真实电气时序。实机需要先读取镜像已知扇区比对哈希，再在专用测试分区做写入/读回；仅看到 `[SDHCI] ... sectors` 不足以宣布存储验证通过。
 
 目前仍不提供 SG2002 网卡、通用 DMA broker、NPU、视频或第二核驱动。音频 DMA 与 C906 缓存维护已有专门实现，其他 DMA 设备仍需自己的所有权和地址约束。 PLIC 的边沿中断扩展也未覆盖；SBI TIME/SRST 和 T-Head MMU/cache 设置需实机记录。
 

@@ -58,12 +58,10 @@ aarch64 NOMMU 的身份映射即全部，无高半区可分，保持现状。
 
 loongarch64 的内核空间经 DMW 直译窗口，完全绕过多级页表（见`pt_map_kernel` 注释），没有可按段打权限的页表层级；要做需要改用页表映射内核映像窗口（大改启动路径），本次未动。
 
-ppc64le 的 radix MMU 平台代码在`kernel/arch/ppc64le/platform/radix_mmu.c`，smoke 无覆盖、无 QEMU 验证路径，未动；机制上可仿照 x86_64 拆 radix 大页。
-
-arm32 / riscv32 / loongarch32 / armv7m 属 32 位或 MCU 平台，内核映像映射机制各异（arm32 有 `mm/pgtbl.c`），无 smoke 验证路径，未动。
+arm32 / riscv32 / armv7m 属 32 位或 MCU 平台，内核映像映射机制各异（arm32 有 `mm/pgtbl.c`），无 smoke 验证路径，未动；历史 `ppc64le`（曾有 `radix_mmu.c`）与 `loongarch32` 移植已退休并从源码树移除。
 
 ## 验证
 
-- 六个 hosted 架构 `kernel-only` 零警告构建（`-Werror`）：riscv64、riscv32、loongarch64、aarch64、x86_64、ppc64le。arm32 与 loongarch32 本机无交叉工具链、未在此复核，由 CI 与 loongarch32 专用门禁覆盖；armv7m 由 STM32 目标覆盖。
+- 历史构建期曾验证六个架构的 `kernel-only` 零警告构建（`-Werror`）；当前活跃内核构建矩阵为六个 hosted 架构（`riscv64`、`riscv32`、`loongarch64`、`aarch64`、`x86_64`、`arm32`，`ppc64le` 与 `loongarch32` 已退休移除）及 `armv7m` MCU。
 - `make smoke-riscv64`、`make smoke-abi-linux`、`make smoke-x86_64`、`make smoke-aarch64`、`make smoke-smp-bringup`（riscv64 NR_CPUS=2）PASS；
 - 引导日志可见 `[KXAN] <arch>: text=ROX rodata=RO data=RW+NX dmap=NX`自检行；drvmod 模块（rtc/virtio-blk/virtio-scsi/pc-spkr/ahci 等）加载并执行 DriverEntry 正常。

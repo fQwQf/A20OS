@@ -9,9 +9,9 @@ A20OS 音频栈把设备发现、通用用户接口和具体硬件协议分开�
 - `kernel/drivers/audio/alsa.c`：ALSA PCM/control 兼容层；按 card 与 PCM device 选择 class publication/协议条目。
 - `kernel/drivers/core/driver_class.c`：audio class 编号与发布。
 - `kernel/fs/devfs/devfs.c`：`/dev/audioN` 的 read/write、ioctl 和 close 转发。
-- `kernel/drvmod/examples/hda.c (hda.a20drv)`：PCI Intel HDA controller、输出 stream、PCM DMA 与 codec 拓扑（`hda_codec.c` 已并入该模块）。
-- `kernel/drivers/audio/virtio_snd.c`：VirtIO 1.2 sound 共享实现；generic 由 `kernel/drvmod/examples/virtio_snd.c` 包装为 `virtio-snd.a20drv`，embedded 静态链接。
-- `kernel/drvmod/examples/pc_spkr.c (pc-spkr.a20drv)`：只支持 tone 的 x86 PC Speaker。
+- `kernel/drivers/audio/hda.c`（generic 模块包装 `kernel/drvmod/modules/hda.c` → `hda.a20drv`，embedded 静态链接）：PCI Intel HDA controller、输出 stream、PCM DMA 与 codec 拓扑。
+- `kernel/drivers/audio/virtio_snd.c`：VirtIO 1.2 sound 共享实现；generic 由 `kernel/drvmod/modules/virtio_snd.c` 包装为 `virtio-snd.a20drv`，embedded 静态链接。
+- `kernel/drivers/audio/pc_speaker.c`（generic 模块包装 `kernel/drvmod/modules/pc_spkr.c` → `pc-spkr.a20drv`，x86_64 embedded 静态链接）：只支持 tone 的 x86 PC Speaker。
 - `user/cmds/core/audioplay.c`：WAV、raw PCM 和测试 tone 客户端。
 
 HDA 是架构无关的 PCI class 驱动，匹配 PCI class `04:03:00`。源码不得包含 CPU 架构门禁；平台负责提供 ECAM、可映射 BAR、DMA handle、cache 同步和必要的中断或轮询能力。

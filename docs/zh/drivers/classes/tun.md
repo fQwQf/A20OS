@@ -1,6 +1,6 @@
 # TUN：Linux ABI 与可替换协议后端
 
-TUN 是由 `open("/dev/net/tun")` 和 `TUNSETIFF` 创建的内核服务，没有可探测的硬件。`drivers/net/tun.c` 拥有名字、文件 ABI、等待与有界报文队列；协议接口、路由、IP 输入和协议缓冲由当前后端拥有。公共头 `net/tun.h` 不包含 netif/pbuf/mbuf。
+TUN 是由 `open("/dev/net/tun")` 和 `TUNSETIFF` 创建的内核服务，没有可探测的硬件。`kernel/drivers/net/tun.c` 拥有名字、文件 ABI、等待与有界报文队列；协议接口、路由、IP 输入和协议缓冲由当前后端拥有。公共头 `net/tun.h` 不包含 netif/pbuf/mbuf。
 
 TUN 的 file/网络域/报文队列属于纯软件服务，沿用自己的 close 与回调互斥协议；native 硬件请求队列不会自动替代它。功能与用户 CAP_NET_ADMIN 授权分别检查，不能把原生协议的 capability 位当作访问权。通用模型边界见[框架维护](../guide/framework-development.md#1-设计边界)。
 

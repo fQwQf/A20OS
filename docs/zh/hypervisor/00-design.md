@@ -58,7 +58,7 @@ A20OS 的 hypervisor 不是 KVM 的复刻。它是 capability 叙事下的最小
 
 ### 5.2 验证
 
-`make smoke-hyp-vcpu`：`hyp_test`（`user/cmds/core/hyp_test.c`）建 VM、装 56 字节手写 RISC-V 机器码、跑 guest，断言退出原因是 `HYP_EXIT_SHUTDOWN`，并且 console 上必须出现 guest 自己打出的独立一行 `HYP`（`tools/smoke_cases.py:533` 用`^HYP$` 锚定，裸 `HYP` 已被 `HYP_VCPU_TEST` 包含而不成立）。同一条 gate 必须带`-cpu rv64,h=true`：默认 rv64 CPU 不暴露 H，`hyp_supported()` 会让所有调用 SKIP，gate 就变成"过了但什么都没测"。
+`make smoke-hyp-vcpu`：`hyp_test`（`user/cmds/core/hyp_test.c`）建 VM、装 56 字节手写 RISC-V 机器码、跑 guest，断言退出原因是 `HYP_EXIT_SHUTDOWN`，并且 console 上必须出现 guest 自己打出的独立一行 `HYP`（`tests/tools/smoke_cases.py:533` 用`^HYP$` 锚定，裸 `HYP` 已被 `HYP_VCPU_TEST` 包含而不成立）。同一条 gate 必须带`-cpu rv64,h=true`：默认 rv64 CPU 不暴露 H，`hyp_supported()` 会让所有调用 SKIP，gate 就变成"过了但什么都没测"。
 
 ### 5.3 评审发现与遗留
 
@@ -82,7 +82,7 @@ A20OS 的 hypervisor 不是 KVM 的复刻。它是 capability 叙事下的最小
 | stage-2/出借/审计自测 | `make smoke-hyp-selftest` |
 | vcpu 运行循环端到端 | `make smoke-hyp-vcpu` |
 | 大页叶建模 | `make smoke-mm-stress`（huge_install>=1 + 审计全零） |
-| 无锁 COW | 同上（cow_from_status>=1）+ `make check-mm-pt-lock-order`（32 条） |
-| 锁模型回归 | `make check-mm-lock-model`（14 条） |
+| 无锁 COW | 同上（cow_from_status>=1）+ 页表/COW 宿主并发测试（原 `check-mm-pt-lock-order` 静态脚本已退休） |
+| 锁模型回归 | `make check-pt-mcs-preempt-window` 等 `tests/` 宿主门禁（原 `make check-mm-lock-model` 已退休，见 [testing-gates.md](../testing-gates.md)） |
 | **guest 控制台输入（设备边界那一段）** | `make smoke-hyp-console-p0`——**绿**，但它的 guest 是 13 条指令的合成程序，只证明设备模型，不证明 A20OS-as-guest 能交互 |
-| **guest 走到用户态 shell 并能交互** | `make smoke-hyp-shell`——**绿**（实测通过，`.kernel-build/smoke/hyp-shell-riscv64.log`）。真 guest 走到 shell 提示符，执行门禁敲入的 `echo AAAABBBBCCCC` / `echo DDEEEEEEFFFF` 并把两个 token 打回来（日志 630-633 行），`exit` 收尾、`[init] shutting down`、`HYPVM: … rx_bytes=41 exit=1(shutdown)`、`System is going down for power-off NOW`，`grep -cE 'SLAB BUG\|KERNEL PANIC'` = 0。此前两次红是两个不同的根因，都已修：(1)**kfree(magic=0x0)**——合成 FDT 的 4 字节对齐 padding 用 `blob_u32()` 写 4 字节，`len & 3` 永不归零，结构块失步、guest 解析失败回退板级 16 GiB 窗口后越窗分配（修 `user/cmds/core/hyp/hyp_guest.c` 的 `blob_name`/`blob_value`，逐字节补零）；(2)**内核栈页 use-after-free / `corrupted kernel sp`**——guest 入口帧把 `mstatus.FS` 置 Off（`kernel/arch/riscv64/hyp/hyp_vcpu_asm.S`），而 VS 模式下 guest 自己的 `csrs sstatus` 只写 `vsstatus`，它的非法指令处理程序连保存 FP 帧的 `fsd` 都开不出来，同一点 359 次重入把栈打穿（修：入口帧 FS=Initial + `hyp_vcpu.c` 解 FP 访存形 fill-and-retry）。逐行对账见 [03-usage.md](03-usage.md) |
+| **guest 走到用户态 shell 并能交互** | `make smoke-hyp-shell`——**绿**（实测通过，日志默认写入 `build/smoke/hyp-shell-riscv64.log`）。真 guest 走到 shell 提示符，执行门禁敲入的 `echo AAAABBBBCCCC` / `echo DDEEEEEEFFFF` 并把两个 token 打回来（日志 630-633 行），`exit` 收尾、`[init] shutting down`、`HYPVM: … rx_bytes=41 exit=1(shutdown)`、`System is going down for power-off NOW`，`grep -cE 'SLAB BUG\|KERNEL PANIC'` = 0。此前两次红是两个不同的根因，都已修：(1)**kfree(magic=0x0)**——合成 FDT 的 4 字节对齐 padding 用 `blob_u32()` 写 4 字节，`len & 3` 永不归零，结构块失步、guest 解析失败回退板级 16 GiB 窗口后越窗分配（修 `user/cmds/core/hyp/hyp_guest.c` 的 `blob_name`/`blob_value`，逐字节补零）；(2)**内核栈页 use-after-free / `corrupted kernel sp`**——guest 入口帧把 `mstatus.FS` 置 Off（`kernel/arch/riscv64/hyp/hyp_vcpu_asm.S`），而 VS 模式下 guest 自己的 `csrs sstatus` 只写 `vsstatus`，它的非法指令处理程序连保存 FP 帧的 `fsd` 都开不出来，同一点 359 次重入把栈打穿（修：入口帧 FS=Initial + `hyp_vcpu.c` 解 FP 访存形 fill-and-retry）。逐行对账见 [03-usage.md](03-usage.md) |

@@ -60,7 +60,7 @@ tools/a20 run raspberrypi4-qemu
 
 QEMU machine 是 `raspi4b`，固定 2 GiB RAM、四个物理核；不是通用 `virt`。内核默认配置四核。bring-up 结束后内核停机，QEMU 不会因板级 poweroff 自动退出；需要从宿主结束该模拟器会话。
 
-构建产物位于 `.kernel-build/aarch64-raspberrypi4-*/`，末行 `Kernel-only build complete:` 显示本次准确 `kernel.bin` 路径。同目录包括：
+构建产物位于 `build/kernel/aarch64-raspberrypi4-*/`，末行 `Kernel-only build complete:` 显示本次准确 `kernel.bin` 路径。同目录包括：
 
 - `kernel.bin`：带 AArch64 Image 头的内核，入口为 `0x80000`。
 - `kernel.elf`：符号和 load segment 信息，用于调试及确认完整内存占用。
@@ -80,7 +80,7 @@ make -j8 check-raspberrypi4
 make check-fdt-view
 ```
 
-板模型检查在 `.kernel-build/cluster/raspberrypi4/` 写入 `report.json`、DTB fixture 和逐用例串口日志。它覆盖正常/乱序/稀疏 CPU、静态保留区及错误板型/CPU 描述的接受或拒绝路径，并要求公共 SMP 自检证明线程迁移、共享堆对象、timer IRQ、IPI、Park/Wake 和退出回收。FDT 宿主报告位于 `.kernel-build/cluster/fdt-view/`。这些是模拟器/宿主测试，不是实体固件或电气验收。
+板模型检查在 `build/cluster/raspberrypi4/` 写入 `report.json`、DTB fixture 和逐用例串口日志。它覆盖正常/乱序/稀疏 CPU、静态保留区及错误板型/CPU 描述的接受或拒绝路径，并要求公共 SMP 自检证明线程迁移、共享堆对象、timer IRQ、IPI、Park/Wake 和退出回收。FDT 宿主报告位于 `build/cluster/fdt-view/`。这些是模拟器/宿主测试，不是实体固件或电气验收。
 
 ## 物理构建与部署边界
 
@@ -111,7 +111,7 @@ tools/a20 show-vars raspberrypi4
 tools/a20 console raspberrypi4 --serial /dev/ttyUSB0 --interactive
 ```
 
-默认等待 60 秒并检查 `[RPi4] firmware CPUs=4`、`4/4 configured CPUs online` 和 `System ready`。日志默认写入 `.kernel-build/console/raspberrypi4.log`；`Ctrl-]` 退出。只有固件输出或 CPU 数不匹配时检查会失败；需要改变核数、超时或验收字符串时复制并修改物理实例，保留与内核构建一致的配置。没有自动 reset 线路，已经发生的串口输出不会重放。
+默认等待 60 秒并检查 `[RPi4] firmware CPUs=4`、`4/4 configured CPUs online` 和 `System ready`。日志默认写入 `build/console/raspberrypi4.log`；`Ctrl-]` 退出。只有固件输出或 CPU 数不匹配时检查会失败；需要改变核数、超时或验收字符串时复制并修改物理实例，保留与内核构建一致的配置。没有自动 reset 线路，已经发生的串口输出不会重放。
 
 应保留从上电开始的日志，包括固件版本、RAM 裁剪范围、counter 频率、实际在线核和异常信息。`System ready (bringup, no userspace)` 表示内核初始化完成；不代表有用户态 shell、磁盘或网络。
 

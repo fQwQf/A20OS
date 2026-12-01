@@ -254,7 +254,22 @@ pages:
   kernel/linux-abi/application-contracts: "目标应用的 Linux ABI 契约与证据"
   kernel/linux-abi/cli-console: "CLI 控制台会话"
   kernel/linux-abi/udp-error-queue: "UDP 扩展错误队列"
+  kernel/linux-abi/tty-jobcontrol: "控制终端与作业控制"
+  kernel/linux-abi/init-compatibility: "原版 init 的内核接口"
+  security/user-model: "用户、认证与权限验证模型"
+  drivers/guide/x86-hardware-reuse: "x86 实机驱动复用"
+  drivers/guide/framework-development: "驱动框架维护与扩展"
+  drivers/guide/native-runtime: "原生驱动运行时"
+  drivers/guide/request-queues: "原生请求与队列"
+  drivers/classes/rtl8852be-wifi: "RTL8852BE 无线网卡"
+  drivers/meta/architecture-audit-closeout: "驱动架构初始审计逐项收尾"
+  drivers/meta/documentation-consistency: "驱动文档范围与一致性"
   drivers/meta/v1-pc-qemu-scope: "1.0 常见 PC 与 QEMU 驱动范围"
+  platforms/aarch64-efi: "通用 AArch64 EFI 平台"
+  dev/test-submodule: "可选测试子仓库"
+  dev/busybox-ramfs: "BusyBox 精简 RAMFS"
+  dev/llvm-toolchain: "Clang / LLVM 工具链"
+  dev/userland-cleanup-validation: "用户态依赖清理与验证"
 site_name: A20OS 文档
 language_tag: zh-CN
 contents: 目录

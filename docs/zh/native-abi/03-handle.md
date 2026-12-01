@@ -627,7 +627,7 @@ L0 (IRQ) < L1 (handle table) < L2 (内核对象) < L3 (调度器) < L4 (mm)
 
 ### Device / user-space drivers (0x0C00)
 
-用户态驱动框架（`kernel/drivers/core/udriver.c`，syscall 处理在 `sys_native_device.c`）。语义见 [../hybrid-kernel/01-mechanisms.md](../hybrid-kernel/01-mechanisms.md) 的用户态驱动契约。
+用户态驱动框架（`kernel/drivers/udriver/udriver.c`，syscall 处理在 `sys_native_device.c`）。语义见 [../hybrid-kernel/01-mechanisms.md](../hybrid-kernel/01-mechanisms.md) 的用户态驱动契约。
 
 | 编号 | 名称 | 签名 | 说明 |
 |------|------|------|------|
@@ -690,4 +690,4 @@ L0 (IRQ) < L1 (handle table) < L2 (内核对象) < L3 (调度器) < L4 (mm)
 | 0x0F0D | `hyp_stats` | `int64_t hyp_stats(struct hyp_stats *out)` | 读取 hypervisor 统计快照 |
 | 0x0F0E | `hyp_vm_smp` | `int64_t hyp_vm_smp(a20_handle_t vm, uint64_t count)` | 配置有上限的 guest vCPU 数量 |
 
-总计：178 个 syscall（`syscall_table.def` 当前登记数）。
+总计：本节仅作 178 项历史概览；完整 188 个 `syscall_table.def` 登记项以 [系统调用手册 (syscalls.md)](syscalls.md) 为准。

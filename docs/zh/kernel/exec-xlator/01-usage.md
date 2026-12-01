@@ -44,14 +44,14 @@
 |---|---|
 | `NOMMU=1` | 没有 MMU 可以按需调入 guest 内存 |
 | `PROFILE=mcu` | MCU 档不提供外来架构翻译 |
-| `ARCH` 不在 `riscv64 loongarch64 aarch64 x86_64 ppc64le` 里 | 翻译器要 JIT guest 代码，需要 64 位 MMU 宿主和 `mprotect(RWX)`；32 位或 NOMMU 宿主做不到 |
+| `ARCH` 不在 `riscv64 loongarch64 aarch64 x86_64` 里 | 翻译器要 JIT guest 代码，需要 64 位 MMU 宿主和 `mprotect(RWX)`；32 位或 NOMMU 宿主做不到 |
 
 验证裁剪真的生效（不依赖 QEMU）：
 
 ```
 make ARCH=riscv64 CONFIG_XLATOR=0 dev-build
-nm .kernel-build/riscv64-qemu-virt-riscv64-linux-dev/kernel.elf | grep xlator   # 无输出
-ls .kernel-build/riscv64-qemu-virt-riscv64-linux-dev/kernel/proc/xlator.o       # 不存在
+nm build/kernel/riscv64-qemu-virt-riscv64-linux-dev/kernel.elf | grep xlator   # 无输出
+ls build/kernel/riscv64-qemu-virt-riscv64-linux-dev/kernel/proc/xlator.o       # 不存在
 ```
 
 `make smoke-exec-xlator-off` 用**完全相同的命令行**（仍然写着 `a20.xlator=1` 和翻译器路径）启动 `CONFIG_XLATOR=0` 的内核，断言外来探针是 `ENOEXEC`、日志里没有任何 `[XLATOR]` 行、`/proc/a20/xlator` 不存在。传了等于没传，才说明关掉的是编译而不是加了个运行时 no-op。
@@ -136,11 +136,11 @@ a20.xlator.x86_64.native=/bin/prism-x86_64     # 同一架构的第二个 ABI
 
 | 架构 / 板子 | 内核从哪里拿命令行 | 在 QEMU 上怎么传 |
 |---|---|---|
-| riscv64 / ppc64le / riscv32 | FDT 的 `/chosen/bootargs` | QEMU `-append '…'` |
+| riscv64 / riscv32 | FDT 的 `/chosen/bootargs` | QEMU `-append '…'` |
 | aarch64（QEMU virt、VirtualBox） | QEMU `-kernel` 交进来的 DTB 的 `/chosen/bootargs` | QEMU `-append '…'` |
 | x86_64（QEMU、x86_64-pc） | `-append` 经 fw_cfg，或 multiboot 命令行 | QEMU `-append '…'` |
 | loongarch64 | 固件给的 DTB 的 `/chosen/bootargs`；DTB 里没有时，按需从串口收（`UART_CMDLINE=y`） | QEMU virt 见下 |
-| arm32 / loongarch32 | 无（`arch_bootargs_get()` 显式返回 NULL） | 这些架构上本通道无法从命令行配置 |
+| arm32 | 无（`arch_bootargs_get()` 显式返回 NULL） | 这些架构上本通道无法从命令行配置 |
 
 **loongarch64 单独说一句。** 内核侧已经接上了：它从固件给的 DTB 里读 `/chosen/bootargs`，和别的架构走同一个 `fdt_extract_bootargs()`。但 QEMU 的 loongarch virt **根本不往内核送命令行**——实测过四条路都不通：全局 `-append`、`-machine virt,append=`、`-machine virt,dtb=<带 bootargs 的文件>`（QEMU 会重建 DTB 并丢掉它），以及 fw_cfg（这个二进制里根本没有 `qemu,cmdline` 项）。在运行中的 guest 里 dump 0x100000 那份 DTB，`bootargs` 这个字符串连影子都没有。
 
@@ -322,8 +322,8 @@ XLATE_SHIM: argv[3]=/tmp/guest_aarch64
 
 guest 需要的 syscall 覆盖见 `kernel/abi/linux/syscall_coverage.md`。失败时分别查看：
 
-- `.kernel-build/smoke/exec-xlator-riscv64.log`：翻译器门禁日志。
-- `.kernel-build/smoke/exec-xlator-shim-riscv64.log`：shim 用例日志。
+- `build/smoke/exec-xlator-riscv64.log`：翻译器门禁日志。
+- `build/smoke/exec-xlator-shim-riscv64.log`：shim 用例日志。
 
 ### W^X 配置与验证
 

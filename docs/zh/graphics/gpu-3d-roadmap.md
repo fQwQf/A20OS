@@ -338,7 +338,7 @@ tools/build-virglrenderer.sh env      # 打印要用的 LD_LIBRARY_PATH
 
 同时更正一条旧文档的错误结论：旧版本文档称 `MODE_GETFB2` "已加"，因此"不是空洞"。它是空洞：ioctl 号错了，从来没被命中过。
 
-### 6.3 门禁：`tools/check-drm-abi.sh`
+### 6.3 门禁：`tools/check/check_drm_abi.sh`
 
 这个门禁做两件事，都必须做：
 
@@ -466,7 +466,7 @@ GPU3D_TEST: SKIP host cannot render (no capset), so the pixel mismatch (4096/409
 
 > 上表为历史测试证据。当前门禁提交 76 字节的真实 `VIRGL_CCMD_CLEAR` 并要求 `pixel readback ok`，`expect[]` 约束相应收紧；正反双向实测见 §7.2。
 
-新增的 UAPI 门禁（`tools/check-drm-abi.sh`）同样双向实测会失败，见 §6.3。
+新增的 UAPI 门禁（`tools/check/check_drm_abi.sh`）同样双向实测会失败，见 §6.3。
 
 仍然不能说的话（因此"3D 可用"这句话要限定在传输层与 UAPI 层）：见 §7。
 
@@ -518,7 +518,7 @@ GPU3D_TEST: SKIP host cannot render (no capset), so the pixel mismatch (4096/409
 | 目标 | 实例 | 备注 |
 |---|---|---|
 | 内核 3D 传输 | `tools/a20 test smoke-gpu3d-riscv64` | 需要宿主 virgl；已双向验证 |
-| DRM UAPI ABI | `tools/check-drm-abi.sh` | 纯宿主检查，不需要 QEMU |
+| DRM UAPI ABI | `tools/check/check_drm_abi.sh` | 纯宿主检查，不需要 QEMU |
 | Mesa 3D 挂载 | `GPU_3D=1` + xfce world | 需完整镜像，最重；目前被宿主 renderer 挡住 |
 | 桌面回归 | `GPU_3D=0` + `xfce-*` | 每次 DRM 改动必跑 |
 | 引导 | `smoke-riscv64` / `smoke-abi-linux` | 便宜，可频繁跑 |
@@ -526,7 +526,7 @@ GPU3D_TEST: SKIP host cannot render (no capset), so the pixel mismatch (4096/409
 ```bash
 tools/a20 test smoke-gpu3d-riscv64              # 期望 PASS
 tools/a20 test smoke-gpu3d-riscv64 GPU_3D=0     # 期望 FAIL（反向验证门禁有效）
-tools/check-drm-abi.sh                          # 期望 0 退出
+tools/check/check_drm_abi.sh                    # 期望 0 退出
 ```
 
 迭代目标选择：x86_64 + KVM 是唯一快的环境（LWJGL 也只提供 x86_64/aarch64 native，Minecraft 本来就只能在这两个架构上跑）。riscv64 只有 TCG，适合验证 3D 通路，不适合验证性能。
@@ -556,7 +556,7 @@ tools/check-drm-abi.sh                          # 期望 0 退出
 2. KMS 对象模型真实化：CRTC 绑定、`GETCRTC` 回写、`GETFB2` 从后备 GEM 应答、`PAGE_FLIP` 不再把 fb_id 当 GEM handle（§4.2）
 3. `DRM_CAP` 四个缺失能力位显式应答；3D 资源生命周期修正；`EXECBUFFER` 解析`bo_handles`（§4.2）
 4. `virtio_gpu.c`：`CONTEXT_INIT` 真正协商、`GET_DISPLAY_INFO` 真正查询（§4.2）
-5. UAPI ABI 缺陷修复 + `tools/check-drm-abi.sh` 门禁（§6）
+5. UAPI ABI 缺陷修复 + `tools/check/check_drm_abi.sh` 门禁（§6）
 6. lwIP raw RX 路径双重释放修复（`kernel/net/backends/lwip/socket_inet.c`，见IPv6 pbuf 诊断）
 7. Minecraft 切到 Wayland 后端（§9.1）
 8. `tools/build-virglrenderer.sh` 与宿主资源预检落地（§5.1 / §10；预检现居 `tools/cli/a20_resource.py`）

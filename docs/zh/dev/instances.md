@@ -92,6 +92,9 @@ external_root = false
 ramfs_user = false           # 支持范围见 components/trim.toml 的 ramfs-user 矩阵
 ramfs_media = false          # 需要 ramfs_user=true；嵌入已有 videoplay/audioplay
 ramfs_distro = false         # 需要 ramfs_user=true、rootfs.world；只接管具名 A20OS GPT 发行版分区
+ramfs_gui_test = false       # true = 嵌入通用 RAMFS GUI/触摸诊断界面（RAMFS_GUI_TEST）
+ramfs_driver_test = false    # true = 嵌入通用 RAMFS 外设诊断界面（RAMFS_DRIVER_TEST）
+selftests = false            # true = 编译并启用内核内自检与探测模块（KERNEL_SELFTESTS / DRIVER_PROBES）
 virtio_console_profile = "throughput" # 默认；compact 减少队列与缓冲区内存
 # virtio_console_rx_slots = 2         # 可单独覆盖预设，必须为 1～16 的 2 次幂
 # virtio_console_tx_slots = 2
@@ -161,6 +164,7 @@ ext4_size_mb = 128
 # world = "base"               # packages/world/<name>.world 必须存在；设置后走 apk 镜像流程
 # world_size_mb = 4096         # world 镜像大小（→ PKG_SIZE_MB），第二个 ext4 槽只能用它定尺寸
 # alpine = true                # world 组装是否引入 Alpine 上游仓库（→ PKG_ALPINE）
+early_drivers = ["ahci", "cmos-rtc"]  # 可选：显式指定 Early DriverStore 子集（x86_64/aarch64）
 drivers = ["virtio-net", "hda"]   # 运行时驱动子集，见下文"组件注册表"
 
 [test]                       # 冒烟测试实例（a20 test）
@@ -205,7 +209,7 @@ commands = ["cat /etc/os-release", "poweroff"]        # 注入命令
 expect = ["A20OS", "poweroff"]                        # 必须出现的子串
 boot_media = ["build/vf2-firmware/a20os-sd.img"]     # 要写进板子的镜像
 media_device = "/dev/sda"     # 写到哪里；不写就不写启动介质
-log = ".kernel-build/console/board.log"   # 仓库相对路径
+log = "build/console/board.log"   # 仓库相对路径
 ```
 
 ### 字段到 make 变量的映射
@@ -458,13 +462,13 @@ make ARCH=riscv64 BOARD=qemu-virt-riscv64 ABI=both BRINGUP=0 _qemu_argv
 $ tools/a20 ledger qemu-riscv64
 instance : qemu-riscv64
 arch     : riscv64   board: qemu-virt-riscv64   abi: both
-build    : .kernel-build/riscv64-qemu-virt-riscv64-both-dev
+build    : build/kernel/riscv64-qemu-virt-riscv64-both-dev
 git      : 47192790cb81 on embedded/instance-manager
 
 role                   size  sha256                                                           path
-kernel-elf          4.0 MiB  9c52b54a0b45bbe0ef58d71def3315be1e598e8c315900e8e08113600ae393e9  .kernel-build/.../kernel.elf
-rootfs-fat32      128.0 MiB  c14b40170fc1a9dceaafafd84fa10b5c8dac1011e8f1b412d1f9f37cc162b127  .kernel-build/.../fat32.img
-rootfs-ext4       128.0 MiB  2c0c24e196957a8c682026c7cd4eb5f2324efb483b57407c5216c044bc8e32a9  .kernel-build/.../ext4.img
+kernel-elf          4.0 MiB  9c52b54a0b45bbe0ef58d71def3315be1e598e8c315900e8e08113600ae393e9  build/kernel/.../kernel.elf
+rootfs-fat32      128.0 MiB  c14b40170fc1a9dceaafafd84fa10b5c8dac1011e8f1b412d1f9f37cc162b127  build/kernel/.../fat32.img
+rootfs-ext4       128.0 MiB  2c0c24e196957a8c682026c7cd4eb5f2324efb483b57407c5216c044bc8e32a9  build/kernel/.../ext4.img
 ```
 
 带 world 的实例多报一行 world 镜像，未构建的产物照样显式列出：
@@ -475,8 +479,8 @@ role                   size  sha256                                             
 world-xfce          4.0 GiB  a7beeb021edc4fcced047a515751aec27f0e20c6adc45f7e25f07817ee0d1f63  build/images/xfce-riscv64.img
 
 not built yet:
-  .kernel-build/.../kernel.elf
-  .kernel-build/.../fat32.img
+  build/kernel/.../kernel.elf
+  build/kernel/.../fat32.img
 ```
 
 三种格式：`--format table`（人读，默认）、`json`（机器读）、`markdown`（可直接贴进平台文档的表格块）；`--out FILE` 写文件。**路径一律仓库相对**：正是绝对路径让旧的板级验收记录不可移植。未构建的产物显式列出，退出码非 0，不假装齐全。
@@ -576,7 +580,7 @@ a20: waiting to run qemu-riscv64 -- host resources are short
 
 带 `[test]` 段的实例就是一个冒烟测试。`a20 test` 先构建并启动该实例，等待 `input_delay` 秒后经串口注入 `commands`，在 `timeout` 内等待退出或终止超时会话。`bringup = true` 只构建内核，其他实例构建开发镜像；额外的 QEMU 参数由 `machine.extra_qemu` 声明。参数生成契约见 [工具技术参考](tooling-internals.md#qemu-arguments)。
 
-默认保留旧的标记判定：日志中 `expect` 的全部子串都出现即 PASS，超时杀掉但日志已齐也算 PASS。需要验证完整启动和关机的实例应设置 `[test].require_clean_exit = true`，此时还要求 QEMU 在时限内自然退出且状态为 0，打印标记后卡死或异常退出均失败。`smoke-quickstart` 使用此严格模式。失败打印日志末尾 80 行；日志保存在`.kernel-build/smoke/<实例名>.log`。
+默认保留旧的标记判定：日志中 `expect` 的全部子串都出现即 PASS，超时杀掉但日志已齐也算 PASS。需要验证完整启动和关机的实例应设置 `[test].require_clean_exit = true`，此时还要求 QEMU 在时限内自然退出且状态为 0，打印标记后卡死或异常退出均失败。`smoke-quickstart` 使用此严格模式。失败打印日志末尾 80 行；日志保存在 `build/smoke/<实例名>.log`。
 
 把旧冒烟迁移成实例只需三步：
 
@@ -593,7 +597,7 @@ a20: waiting to run qemu-riscv64 -- host resources are short
 ```toml
 [[driver]]
 name = "virtio-net"          # 包名 = <name>.a20drv
-source = "kernel/drvmod/examples/virtio_net.c"  # 必须存在的源文件
+source = "kernel/drvmod/modules/virtio_net.c"  # 必须存在的源文件
 arches = ["riscv64", "x86_64", "aarch64", "loongarch64"]
 early_arches = ["riscv64"]   # 可选：嵌入内核 root ramfs 的架构（启动盘驱动）
 description = "virtio network device"
@@ -659,7 +663,7 @@ x86_64 = ["-DCONFIG_IOPORT", "-DCONFIG_AHCI", "-DCONFIG_PCI_MMIO_BASE_LEGACY"]
 | `make check-instance-matrix` | 校验每个 `SUPPORTED_HOSTED_ARCHES` 成员至少有一个有效实例，矩阵与实例目录不漂移 |
 | `make check-component-registry` | 校验驱动注册表并与 Makefile 构建清单交叉比对 |
 | `make check-flash-backend-registry` | 校验烧录后端注册表，并交叉比对每个 `make_target` 在 makefile 中存在、且 a20 确实能派发到它 |
-| `make check-a20-tests` | a20 工具自身的单元测试（stdlib unittest，见 `tools/tests/test_a20.py`） |
+| `make check-a20-tests` | a20 工具自身的单元测试（stdlib unittest，需 `tests/` 子模块，见 `tests/tools/tests/test_a20.py`） |
 
 ## 宿主侧门禁（不启动 guest）
 
@@ -667,7 +671,7 @@ x86_64 = ["-DCONFIG_IOPORT", "-DCONFIG_AHCI", "-DCONFIG_PCI_MMIO_BASE_LEGACY"]
 
 | 脚本 | 作用 | 需要 root |
 |---|---|---|
-| `tools/check-drm-abi.sh` | 每个 DRM ioctl 号与结构体布局对 Linux UAPI 逐条比对，漂移时 exit 1 | 否 |
+| `tools/check/check_drm_abi.sh` | 每个 DRM ioctl 号与结构体布局对 Linux UAPI 逐条比对，漂移时 exit 1 | 否 |
 | `tools/build-virglrenderer.sh check` | 报告宿主 QEMU、两版 virglrenderer、`/dev/dri/renderD128` 是否真的可访问 | 否 |
 | `tools/build-virglrenderer.sh build` | 构建宿主 virglrenderer ≥ 0.11 到 `tools/virgl/install`（Makefile 自动拾取） | **是** |
 | `tools/cli/a20_resource.py` | 不直接调用：`tools/a20 run/debug/test` 在启动前采样宿主 RAM/负载/磁盘，放不下就**等待**（`A20_PREFLIGHT=0` 跳过）。`tools/a20 check` 会校验它与 Makefile 默认值的副本未漂移。原 `a20_preflight.py` 已合并进本文件 | 否 |

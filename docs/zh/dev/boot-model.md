@@ -35,7 +35,7 @@ flowchart LR
 
 `boot_context_advance(expected, next)` 只接受相邻阶段，重复或越级返回错误。硬件根节点必须在进入 DEVICES 前确定。小型 MCU profile 使用自身启动路径，但发布相同的上下文和有序阶段。
 
-当前 21 个活跃操作系统板型的 Make 源图均包含公共启动上下文与对应架构适配器。20 个 hosted 板型使用公共设备图；STM32 的小容量 MCU profile 保留架构目录内的直接外围服务，裁剪掉完整驱动核心。BL702 是独立 SRAM 探针，不能计作完整操作系统适配；LoongArch32/PPC64LE 已退出活跃构建。`tools.tests.test_arch_layout` 遍历实际板目录并检查每个活跃目标的源图，新增板型会自动纳入。
+当前通用/单板布局审计覆盖 22 个活跃内核板目录的 Make 源图（21 个 hosted 目标，含通用 `aarch64-efi` 与 `x86_64-pc`，加上 1 个 ARMv7-M `stm32f103` MCU profile；另有 RV32 MCU 目标与 `m0sense-bl702` 独立 SRAM 探针），均发布公共启动上下文与对应架构适配器。21 个 hosted 目标使用公共设备图，`machine_profile`（如 `surface-laptop-7`）在通用目标上按运行时匹配按需注入整机设备表；STM32 的小容量 MCU profile 保留架构目录内的直接外围服务，裁剪掉完整驱动核心。LoongArch32/PPC64LE 已退出活跃构建。初始化 `tests/` 子模块后，可用 `tests.tools.tests.test_arch_layout` 遍历实际板目录并检查每个活跃目标的源图，新增目标会自动纳入。
 
 hosted 公共启动在 PFA 与 `driver_core_init()` 完成后、发布普通设备前调用 `driver_memory_protect_boot()`，一次性保护受管 RAM 和 ACPI 表所在物理页。导入失败停止设备初始化，避免只保护部分清单后继续分配 MMIO；存储对象存续至内核结束。这份 MMIO 冲突清单不替代早期 PFA 保留，也不代表所有固件/DT 保留来源已导入；详见 [物理存储保留对象](../drivers/guide/native-runtime.md#物理存储保留对象)。
 
@@ -92,12 +92,13 @@ probe 可以通过 `device_add_resource_action()` 登记回收动作。映射 he
 
 页分配器最多保留 64 段 RAM，描述超过容量时明确失败，不截断。当前驱动 IRQ registry 为 256 项；自动 domain 支持单个主 GIC/PLIC 或 ACPI GSI，多个主控制器须显式注册互不冲突的 domain。x86 当前 GSI 路由只覆盖现有向量分区容纳的 0..23。DT `interrupt-map-pass-thru`、需要固件分配的动态 reserved-memory 尚不支持，会明确返回错误；PCI 三 cell 地址资源交给原生 PCI bus，不作为普通 platform MMIO 猜测转换。新增 provider 不会自动补齐这些硬件能力。
 
-宿主验证直接链接生产解析器、设备核心及 uACPI，替换分配器和真实硬件访问：
+宿主验证直接链接生产解析器、设备核心及 uACPI，替换分配器和真实硬件访问（需 `tests/` 子模块）：
 
 ```sh
 make check-firmware-model
-python3 tools/gates.py check-arch-boundary
 ```
+
+通用主仓静态/宿主检查运行 `make check`。
 
 `make smoke-uefi-x86_64` 使用 OVMF 从临时 ESP 启动独立 UEFI loader，验证内存图、ACPI namespace、bring-up 和 S5 退出；可通过 `OVMF_CODE`、`OVMF_VARS` 指定固件文件。
 

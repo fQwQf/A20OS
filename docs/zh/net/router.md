@@ -45,7 +45,7 @@ PATH="$PATH:/usr/sbin" tools/a20 package router-x86_64-pc -- RAMFS_DISTRO=1
 原版 BusyBox `udhcpc` 可在 F-Stack 路由器的第二张网卡上获取 IPv4 租约。初次发现使用链路层广播，续租使用绑定 WAN 的 IPv4 UDP 套接字。租约的地址、路由和 DNS 通过客户端脚本应用。VirtIO 与 E1000 系列驱动的载波变化可由`RTM_NEWLINK` 或 `SIOCGIFFLAGS` 读取。
 
 ```sh
-python3 tools/net/tests/test-bsd-dhcp4-wan.py --kernel <路由内核的kernel.bin> \
+python3 tests/tools/net/tests/test-bsd-dhcp4-wan.py --kernel <路由内核的kernel.bin> \
   --busybox <静态BusyBox> --out <新的证据目录>
 ```
 
@@ -76,7 +76,7 @@ resolver=/etc/resolv.conf
 `gateway` 和 `dns` 在静态模式下可省略。省略 `resolver` 时使用`/tmp/wan-resolv.conf`。指定 `/etc/resolv.conf` 会为系统 DNS 客户端发布地址，该路径需要预留给服务使用。服务以独占方式添加地址和默认路由，保留已有配置。收到 DHCP 续租时更新 DNS 或网络配置。载波消失、租约到期、客户端退出或服务正常停止时，撤销该服务拥有的地址、默认路由和 DNS 文件。链路恢复后重新应用静态配置或开始 DHCP，客户端意外退出后自动重启。当前每台系统运行一个 IPv4 以太网 WAN 监督进程。IPv6 RA、DHCPv6-PD 和 PPPoE 的配置见各自章节。
 
 ```sh
-python3 tools/net/tests/test-bsd-wan-config.py --kernel <路由内核的kernel.bin> \
+python3 tests/tools/net/tests/test-bsd-wan-config.py --kernel <路由内核的kernel.bin> \
   --busybox <静态BusyBox> --out <新的证据目录>
 ```
 
@@ -87,7 +87,7 @@ python3 tools/net/tests/test-bsd-wan-config.py --kernel <路由内核的kernel.b
 可在测试镜像中用 `netctl set-ipv6 en2 2001:db8:10::1 64` 配置 LAN 地址。以下测试用两个隔离以太网链路验证 WAN 地址、默认路由和 LAN 双向转发。
 
 ```sh
-python3 tools/net/tests/test-bsd-router-ipv6-ra.py \
+python3 tests/tools/net/tests/test-bsd-router-ipv6-ra.py \
   --kernel <路由内核的kernel.bin> --out <新的证据目录>
 ```
 
@@ -100,14 +100,14 @@ BSD 的 `RTM_GETADDR` 返回链路本地地址和 SLAAC 地址，包括作用域
 用 `--odhcp6c <静态odhcp6c路径>` 可验证仅前缀续租。原版 odhcp6c 通过 `-N none -P 56 -F` 向 Kea 请求并续租 /56，四报文交换和续租均只含 IA_PD。客户端脚本收到 `bound` 和 `updated` 事件，携带前缀、首选寿命和有效寿命。WAN RA/SLAAC 由内核处理。该互操作测试手动配置 LAN 地址和上游返程路由。[OpenWrt odhcp6c](https://github.com/openwrt/odhcp6c)
 
 ```sh
-python3 tools/net/tests/build-dhcp6-peer.py \
+python3 tests/tools/net/tests/build-dhcp6-peer.py \
   --kea <kea-dhcp6路径> --radvd <radvd路径> --busybox <静态BusyBox路径> \
   --kver <Linux内核版本> --out <新的对端目录>
 
 make ARCH=x86_64 NET_STACK=bsd NET_ROLE=router NR_CPUS=2 \
   DRIVER_DEPLOYMENT=embedded RAMFS_USER=1 RAMFS_NET_TESTS=1 RAMFS_DISTRO=1 kernel-only
 
-python3 tools/net/tests/test-bsd-dhcp6-pd.py \
+python3 tests/tools/net/tests/test-bsd-dhcp6-pd.py \
   --kernel <A20OS的kernel.bin> --linux <匹配的Linux内核> \
   --peer-initrd <对端目录>/peer-initramfs.cpio.gz --busybox <静态BusyBox路径> \
   --out <新的证据目录>
@@ -128,7 +128,7 @@ python3 tools/net/tests/test-bsd-dhcp6-pd.py \
 以下测试复用上述 Kea 对端镜像，分别启动 Linux WAN 和 LAN 虚拟机。 Linux LAN 通过 SLAAC 配置自己的地址及默认路由，测试只在模拟 ISP 配置委派前缀的返程路由。
 
 ```sh
-python3 tools/net/tests/test-bsd-pd-lan.py \
+python3 tests/tools/net/tests/test-bsd-pd-lan.py \
   --kernel <A20OS的kernel.bin> --linux <匹配的Linux内核> \
   --peer-initrd <对端目录>/peer-initramfs.cpio.gz --busybox <静态BusyBox路径> \
   --odhcp6c <静态odhcp6c路径> --out <新的证据目录>
@@ -156,7 +156,7 @@ ip -6 addr add fd42:20::1/64 dev en3
 ## 可复现验证
 
 ```sh
-python3 tools/net/tests/test-net-router-kvm.py \
+python3 tests/tools/net/tests/test-net-router-kvm.py \
   --baseline <网络基线manifest.json> --router-kernel <冻结router kernel.elf> \
   --binary <静态Linux net-microbench ELF> --out <新证据目录>
 ```
@@ -170,7 +170,7 @@ LAN 节点用两个地址模拟两个客户端，显式绑定同一 UDP 源端�
 - 源策略规则把192.168.10.3导向表100，经10.20.0.2网关到WAN的198.51.100.5/32；匹配源TCP回显成功，不匹配源192.168.10.2无法建立连接。
 - 四份pcap独立重算IPv4/TCP/UDP校验和；WAN捕获证明不存在匹配UDP/TCP的LAN源地址泄漏。
 
-`tools/bench/net-microbench.c` 的 client 模式支持末尾可选的 `SOURCE_IP SOURCE_PORT`，默认调用方式保持不变。构建成同一个静态Linux ELF后用于各端点；源码和ELF哈希随证据保存。
+`tests/tools/bench/net-microbench.c` 的 client 模式支持末尾可选的 `SOURCE_IP SOURCE_PORT`，默认调用方式保持不变。构建成同一个静态Linux ELF后用于各端点；源码和ELF哈希随证据保存。
 
 ## 当前 lwIP 分叉中的必要修正
 

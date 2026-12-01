@@ -113,7 +113,7 @@ capability 叙事的核心主张是"资源以能力的形式出借，宿主与�
 
 ### 3.3 阻塞项
 
-- **COW 语义**。宿主 VMO 的页被借出去之后，宿主自己写它怎么办？今天的`mm_cow_from_status()`（`a455e3d3d`）是针对共享匿名页的；借出的页需要一条"借出期间不可写的页被写 → 先解除借用再 COW"的路径。这条路径的锁序要重新过`make check-mm-pt-lock-order`。
+- **COW 语义**。宿主 VMO 的页被借出去之后，宿主自己写它怎么办？今天的`mm_cow_from_status()`（`a455e3d3d`）是针对共享匿名页的；借出的页需要一条"借出期间不可写的页被写 → 先解除借用再 COW"的路径。这条路径的锁序需继续遵守单级页表锁与 `MM_AS_CURSOR_ONLY_ENTRY_BYPASSES` 约定（原 `make check-mm-pt-lock-order` 静态脚本已退休）。
 - **引用计数要跨 VM**。一个 VMO 页可以被两个 VM 同时借（一页两借）。今天帧的引用计数天然支持这件事，但 `FRAME_F_GUEST` 是布尔语义，不是"借给谁"的记录。审计要能回答"这一页借给了几个 VM"。
 - **回收**。宿主任务退出时 VMO 销毁，被借出的页不能跟着回收。这是 VMO 销毁路径上的一个"外借引用"，形状与现有的 `charge_cg` 引用不同（`vmo.h:54`）。
 
@@ -143,13 +143,13 @@ capability 叙事的核心主张是"资源以能力的形式出借，宿主与�
 | `RAMFS_USER=1` | 有。`init`、`sh`（BusyBox）及常用核心工具被内嵌为内核数据并铺进根 ramfs，包含 `/bin/sh` 与 `/bin/init` | **不需要**。`init_kthread()` 的默认 init 路径就是 `/bin/init`（`kernel/main.c:352`），会在根 ramfs 上命中 |
 | `RAMFS_USER=0`（默认，`Makefile:111`） | 没有 | 需要。否则 `panic("init: no init program found")`（`kernel/main.c:361`） |
 
-门禁 `smoke-hyp-a20os` 的构建变量是 `ARCH=riscv64 ABI=linux BRINGUP=0`（`tools/smoke_cases.py`），即 `RAMFS_USER=0`，所以门禁里那条 "forbid 不含 PANIC" 的理由对门禁成立。在采用 `RAMFS_USER=1` 构建的 guest 中（通过 `/boot/guest-kernel-ramfs.elf` 验证），系统成功进入 shell 并通过 `make smoke-hyp-shell` 门禁验证（[03-usage.md §3.4.2](03-usage.md)）。所以上表第二列"有 `/bin/init`"与第三列"不需要块设备"成立。此前排查中解决的关键问题包括合成 FDT 的 4 字节补齐与 guest 入口帧浮点寄存器权限初始设置（[03-usage.md §3.3 第五次](03-usage.md)）。
+门禁 `smoke-hyp-a20os` 的构建变量是 `ARCH=riscv64 ABI=linux BRINGUP=0`（`tests/tools/smoke_cases.py`），即 `RAMFS_USER=0`，所以门禁里那条 "forbid 不含 PANIC" 的理由对门禁成立。在采用 `RAMFS_USER=1` 构建的 guest 中（通过 `/boot/guest-kernel-ramfs.elf` 验证），系统成功进入 shell 并通过 `make smoke-hyp-shell` 门禁验证（[03-usage.md §3.4.2](03-usage.md)）。所以上表第二列"有 `/bin/init`"与第三列"不需要块设备"成立。此前排查中解决的关键问题包括合成 FDT 的 4 字节补齐与 guest 入口帧浮点寄存器权限初始设置（[03-usage.md §3.3 第五次](03-usage.md)）。
 
 **这条结论改变了本节的优先级**：如果目标只是"guest 能进 shell、跑 `ls`/`cat`/`ps`"，那么本节可以整体推迟，改去做 §4.2 的 ramfs-user guest 那条路；如果目标是"guest 读镜像上的文件、能持久写"，本节仍然是硬前提。**先说清哪个是要的，再决定顺序**——本文件此前默认了后者而没有说明。
 
 ### 4.2 三条降低 virtio 必要性的事实
 
-1. **guest 的 virtio-blk 是内核内驱动，不是用户态程序。** `kernel/drvmod/examples/virtio_blk.c` 是 16 行注册壳，`#include` 了`kernel/drivers/block/virtio_blk.c`（1154 行实现），声明为`A20_DRIVER_PLACEMENT_KERNEL_MODULE`（`components/drivers.toml:20-24` 登记成 early `.a20drv`，`kernel/arch/riscv64/platform/early_drivers.c:33` 从`/boot/drivers` 加载）。所以这一项**不需要 guest 侧新增任何用户态代码**，需要的是设备侧把那套驱动能驱动起来。
+1. **guest 的 virtio-blk 是内核内驱动，不是用户态程序。** `kernel/drvmod/modules/virtio_blk.c` 是 16 行注册壳，`#include` 了 `kernel/drivers/block/virtio_blk.c`，声明为 `A20_DRIVER_PLACEMENT_KERNEL_MODULE`（`components/drivers.toml:19-24` 登记成 early `.a20drv`，`kernel/arch/riscv64/platform/early_drivers.c:33` 从 `/boot/drivers` 加载）。所以这一项**不需要 guest 侧新增任何用户态代码**，需要的是设备侧把那套驱动能驱动起来。
 2. **中断注入不是块设备能工作的硬前提。** `virtio_blk_wait_req()` 在`!inst->irq_registered` 时直接抽 used ring、`proc_wake_q_flush()` 唤醒并`continue`（`kernel/drivers/block/virtio_blk.c:749-763`，注释明写"Poll-only transports cannot wake a blocked task through an IRQ"）。也就是说一个纯轮询的 virtio-mmio 设备模型就够 guest 把块设备用起来，§2 的外部中断注入可以排在它后面。
 3. **`RAMFS_USER=1` 的 guest 根本不需要块设备**（§4.1 第一行）。
 

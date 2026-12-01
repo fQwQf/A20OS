@@ -16,13 +16,13 @@ Landlock create 的最小输入是 8 字节 `handled_access_fs`。flags 必须�
 | size > 一页或非零扩展字段 | E2BIG |
 | 不可读用户内存 | EFAULT |
 | handled=0 | ENOMSG |
-| 含 READ_FILE/WRITE_FILE 之外的 handled 位 | EOPNOTSUPP |
+| 含 `READ_FILE \| WRITE_FILE \| MAKE_FIFO` 之外的 handled 位 | EOPNOTSUPP |
 
-校验在 ruleset 分配前完成。零扩展可接受；网络、scoping、执行、目录修改与 ioctl 限制不被静默丢弃。未提供标准 Landlock ABI 版本查询，也不宣称完整 Linux Landlock ABI v1。
+校验在 ruleset 分配前完成。零扩展可接受；网络、scoping、ioctl 等未覆盖扩展或非零尾部不被静默丢弃。未提供标准 Landlock ABI 版本查询，也不宣称完整 Linux Landlock ABI。
 
-每任务至多安装一个 ruleset；fork 在子任务发布前取得引用，exec 保留限制，关闭 ruleset fd 不解除限制。首次安装冻结规则，其他任务可重复安装同一冻结 fd，后续 add_rule 报 EINVAL。策略最多 64 个、每个 255 字节的绝对路径前缀；过长报 ENAMETOOLONG，不截断成更宽的授权。匹配按目录分量边界检查，多个命中规则的权限取并集。C 叶锁串行化策略修改/冻结/读取，引用计数独立原子维护；不在锁内执行 VFS、分配或 usercopy。
+`landlock_restrict_self` 支持多层累积叠加；fork/clone 在子任务发布前取得层链头引用，exec 保留限制，关闭 ruleset fd 不解除限制。首次安装冻结规则，其他任务可重复安装同一冻结 fd，后续 add_rule 报 EINVAL。策略每个 ruleset 最多 64 条规则，规则不再保存路径字符串，而是锚定目录 vnode 的 `(generation, mnt_id, ino)` 标识；C 叶锁串行化策略修改/冻结/读取，引用计数独立原子维护，不在锁内执行 VFS、分配或 usercopy。
 
-规则目录和 open 目标都解析为 canonical path。普通 open 与 openat2 在同一次遍历返回的 vnode 上执行检查，再进入 create/truncate/backend open；proc fd 重开也检查保留的目标路径。测试既允许目录内读写，又拒绝文件/目录符号链接、相对别名、 openat2 与 proc fd 的外部目标，验证拒绝不截断、不创建。安装前已有描述符按原契约保留权限；该路径子集不是 Linux 的 inode 锚定 LSM，不约束 rename/link/mount 等未支持的目录拓扑修改，也不撤销已有文件描述符。因此仅靠 READ_FILE/WRITE_FILE 规则不足以承载允许不可信进程修改目录拓扑的完整 Linux Landlock 沙箱；应用需要同时限制这些未授权的系统调用。设计边界不计作已覆盖的隔离功能。
+规则目录和目标均先经过 VFS canonical path 与 vnode 解析，随后沿 `parent`（跨挂载经 `mnt_mp`）收集至多 64 级祖先链：单层内命中锚点取并集，多个叠加层之间取交集；普通文件按规范路径的命名父目录判定，使硬链接别名无法借用其他父目录授权。`open`/`openat2`/proc fd 重开、`truncate`/`mkdir`/`mknod`/`symlink`/`link`/`unlink`/`rmdir`/`rename` 均走 vnode 锚定检查：目录重命名后规则随 vnode 保留，旧路径新建 inode 不继承规则，`generation` 防止 inode 号重用误匹配。安装前已有描述符保留原能力，且 `mount` 等命名空间/挂载操作不属于 Landlock FS 范围；上述已实现的有限子集不宣称为完整 Linux Landlock ABI 覆盖。
 
 RV64 MMU 的信号 restorer 通过匿名 VMO 的 RX 映射持有，权限上限也是 RX，不请求可写栈执行，不增加 W^X 豁免。VMO/VMA 生命周期负责 fork、失败与退出清理；分配失败保留原有终止行为，不降级安全策略。
 
@@ -36,21 +36,21 @@ RV64 MMU 的信号 restorer 通过匿名 VMO 的 RX 映射持有，权限上限�
 
 ## 配置和命令
 
-在仓库工作目录中运行以下自动化测试与门禁：
+在仓库工作目录中运行以下自动化测试与门禁（`tests/` 脚本及 QEMU 冒烟目标需先初始化 `tests/` 子模块）：
 
 ```sh
-python3 tools/tests/test_landlock_create_host.py
-python3 tools/tests/test_security_mmio_host.py
-python3 tools/tests/test_udriver_mmio_rollback_host.py
-python3 tools/tests/test_pt_table_empty.py
-python3 tools/tests/test_pt_mcs_preempt_window.py
+python3 tests/tools/tests/test_landlock_create_host.py
+python3 tests/tools/tests/test_security_mmio_host.py
+python3 tests/tools/tests/test_udriver_mmio_rollback_host.py
+python3 tests/tools/tests/test_pt_table_empty.py
+python3 tests/tools/tests/test_pt_mcs_preempt_window.py
 make check-honesty-policy check-smoke-cases
 make smoke-security-release
-python3 tools/smoke.py smoke-security-release --nr-cpus 2
+python3 tests/tools/smoke.py smoke-security-release --nr-cpus 2
 make smoke-wx-aslr
-python3 tools/release/security_release.py boot
-python3 tools/release/security_release.py perf-off
-python3 tools/release/security_release.py perf-on
+python3 tests/tools/release/security_release.py boot
+python3 tests/tools/release/security_release.py perf-off
+python3 tests/tools/release/security_release.py perf-on
 ```
 
 测试脚本复用现有的 QEMU lease、超时控制与断言逻辑。所有产物均保存在构建缓存目录中。

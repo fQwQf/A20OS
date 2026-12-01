@@ -108,7 +108,7 @@ CI 从环境变量读取密钥，GitHub Actions 使用加密 Secret。本地也�
 ```bash
 python3 tools/docs/doc_translator.py --adopt --files dev/build
 make check-docs
-python3 -m unittest tools.tests.test_doc_translator
+python3 -m unittest selftests.test_doc_translator
 python3 -m pip install -r site/requirements.txt
 bash site/build.sh
 ```

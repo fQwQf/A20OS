@@ -22,8 +22,8 @@ graph TD
     end
 
     subgraph ABILayer["双 ABI 兼容与抽象层"]
-        LinuxABI["Linux ABI 转换层<br>(384 Syscalls, musl 兼容)"]
-        NativeABI["Native ABI 权能层<br>(175 Syscalls, Handle/Capability)"]
+        LinuxABI["Linux ABI 转换层<br>(386 Syscalls, musl 兼容)"]
+        NativeABI["Native ABI 权能层<br>(188 Syscalls, Handle/Capability)"]
     end
 
     subgraph KernelSpace["A20OS 混合内核空间 (Kernel Space)"]
@@ -62,10 +62,10 @@ graph TD
 
 A20OS 是一个内核、两套用户接口：
 
-* **Linux ABI**（`kernel/abi/linux/`）：384 个系统调用（`syscall_table.def` 登记），可直接运行 git、vim、fastfetch、busybox 等静态链接 musl 程序，无需重新编译。
-* **Native ABI**（`kernel/abi/native/`）：175 个系统调用（`syscall_table.def` 登记），基于 handle、capability 和显式内存对象，是面向 A20OS 新程序的现代接口。
+* **Linux ABI**（`kernel/abi/linux/`）：386 个系统调用（`syscall_table.def` 登记），可直接运行 git、vim、fastfetch、busybox 等静态链接 musl 程序，无需重新编译。
+* **Native ABI**（`kernel/abi/native/`）：188 个系统调用（`syscall_table.def` 登记），基于 handle、capability 和显式内存对象，是面向 A20OS 新程序的现代接口。
 
-内核代码位于 `kernel/`，约 18 万行（含头文件），分布在 800 余个源文件中；第三方代码（musl、lwIP、git、vim 等）隔离在 `user/external/` 和 `kernel/external/`。
+内核代码位于 `kernel/`；自有协议栈（含 lwIP 衍生实现）位于 `kernel/net/backends/`，第三方源码与可选子模块（如 `musl`、`mlibc`、`lwip-upstream`、`f-stack`）隔离在 `user/external/` 和 `kernel/external/`。
 
 ---
 
@@ -113,8 +113,8 @@ sequenceDiagram
 
 | ABI | 系统调用数 | 路径 | 使用场景 |
 |-----|-----------|------|---------|
-| Linux ABI | 384 | `kernel/abi/linux/` | 运行现有 musl 程序，无需改动。 |
-| Native ABI | 175 | `kernel/abi/native/` | 编写面向 A20OS 的新程序，使用 handle/capability 接口。 |
+| Linux ABI | 386 | `kernel/abi/linux/` | 运行现有 musl 程序，无需改动。 |
+| Native ABI | 188 | `kernel/abi/native/` | 编写面向 A20OS 的新程序，使用 handle/capability 接口。 |
 
 两层 ABI 的用户线格式分开维护，`kernel/abi/linux/` 和 `kernel/abi/native/` 尽量把调用翻译成共同的内核内部 API。
 
@@ -154,19 +154,20 @@ Native ABI 的完整规范见 [docs/zh/native-abi/00-overview.md](native-abi/00-
 
 ## 构建目标与已验证平台
 
-A20OS 当前六个 hosted 架构都进入内核和用户态构建矩阵；ARMv7-M 使用独立 MCU profile：
+A20OS 当前六个 hosted 架构都进入内核和用户态构建矩阵；ARMv7-M 与 RV32 MCU 使用独立 MCU profile。平台层按“**自描述通用固件目标** vs **固定硬件单板（SoC/MCU boards）**”区分组织：标准 PC 与通用 UEFI 系统依赖固件交接（Multiboot/UEFI + ACPI MADT/MCFG/IORT 或 DTB）运行期发现硬件，必要时由可选 `machine_profile` 注入单机型拓扑或兜底表，而不是把整机 PC 硬塞进静态开发板模型：
 
-* RISC-V 64：QEMU `qemu-virt-riscv64` 和 StarFive VisionFive 2 开发板
-* ARM64：QEMU `qemu-virt-aarch64`
-* x86_64：QEMU `qemu-virt-x86_64`
-* LoongArch 64：QEMU `qemu-virt-loongarch64` 和龙芯 LS2K1000 开发板
-* ARM32：QEMU `qemu-virt-arm32`
-* RISC-V 32：QEMU `qemu-virt-riscv32`
-* ARMv7-M：STM32F103 MCU profile（Cortex-M3、NOMMU，不属于 hosted 用户态矩阵）
+* **通用固件与仿真目标**：
+  * `riscv64`：QEMU `qemu-virt-riscv64`
+  * `aarch64`：QEMU `qemu-virt-aarch64`、VirtualBox `virtualbox-aarch64` 与通用 UEFI/ACPI 目标 `aarch64-efi`（可选 `MACHINE_PROFILE=surface-laptop-7`）
+  * `x86_64`：QEMU `qemu-virt-x86_64` 与通用 PC 目标 `x86_64-pc`（Multiboot/UEFI + ACPI，涵盖通用 PC/笔记本及瘦客户机实例）
+  * `loongarch64`：QEMU `qemu-virt-loongarch64`
+  * `arm32`：QEMU `qemu-virt-arm32`
+  * `riscv32`：QEMU `qemu-virt-riscv32`
+* **物理开发板与嵌入式 MCU**：
+  * 已有单板验收基线：`visionfive2`（StarFive VisionFive 2）、`ls2k1000`（龙芯 LS2K1000）及 MCU `stm32f103`（Cortex-M3、NOMMU）/ `esp32-c3`
+  * 另有若干具备**交叉构建或局部验证基线**的物理开发板与整机适配：`rock5b`（RK3588）、`quartz64-zero`（RK3566）、`raspberrypi4`、`pine-a64`、`rk3328`、`sun50i-h616`、`licheerv-nano`、`milk-v-duo`（NOMMU）、`ox64`、`ls2k0300` 等（构建通过与真机运行验收是不同层级；详情见 [平台文档索引](platforms/README.md) 与 [not-yet-ported.md](platforms/not-yet-ported.md)）。
 
-另有五块板仅具备**构建验证**，其门禁仅断言编译正确性（`check-lao64-board-builds` / `check-arm-board-builds` / `check-x86_64-pc-build`）：LicheeRV Nano、Milk-V Duo（NOMMU）、Rockchip RK3328、全志 H616、x86_64 PC（实体瘦客户机）。其中前四块暂未列入 1.0 运行矩阵（源码与构建目标保留）。Kendryte K230 与全志 D1s/F133 未移植原因参见 [platforms/not-yet-ported.md](platforms/not-yet-ported.md)。
-
-PPC64LE 是保留源码的历史移植，不属于当前构建矩阵；Makefile 会在解析阶段拒绝它。构建支持与运行验证是不同层级。`Makefile` 的已验证 SMP 白名单只包含 `riscv64`、`aarch64`、`loongarch64`、`x86_64` 及其同名 `qemu-virt-*` 板；其他活跃组合的 `NR_CPUS>1` 会被拒绝，除非明确设置 `ALLOW_UNVERIFIED_SMP=1` 做 bring-up。
+PPC64LE 与 LoongArch32 是保留源码的历史移植，不属于当前构建矩阵；Makefile 会在解析阶段拒绝它们。构建支持与运行验证是不同层级。`Makefile` 的已验证 SMP 白名单只包含 `riscv64`、`aarch64`、`loongarch64`、`x86_64` 及其同名 `qemu-virt-*` 板；其他活跃组合的 `NR_CPUS>1` 会被拒绝，除非明确设置 `ALLOW_UNVERIFIED_SMP=1` 做 bring-up。
 
 NOMMU 构建支持集合为 `riscv64`、`riscv32`、`aarch64`、`arm32` 与 `armv7m`（`NOMMU_SUPPORTED_ARCHES`，声明于 `components/trim.toml` 的能力矩阵，经生成的 `components/trim.mk` 进入构建；实例校验读同一份 TOML）。其中 hosted 运行矩阵 `smoke-arch-mmu-matrix` 只覆盖前四个 hosted 架构的 MMU/NOMMU 组合；ARMv7-M 由 STM32 目标单独覆盖。LoongArch64 与 x86_64 的 NOMMU 构建在入口被拒绝；PPC64LE/LoongArch32 则由退休架构 guard 在构建入口拒绝。
 
@@ -324,11 +325,11 @@ Channel 传递 handle 时，接收方权限为 `receiver_rights = sender_rights 
 
 什么时候用 Linux ABI？需要直接运行现有 musl 程序（git、vim、fastfetch、busybox）而不重新编译时。什么时候用 Native ABI？编写面向 A20OS 的新程序，需要更小、基于 capability 的接口时。
 
-两套 ABI 各有多少系统调用？Linux ABI 384 个，Native ABI 175 个（均为 `syscall_table.def` 当前登记数）。
+两套 ABI 各有多少系统调用？Linux ABI 386 个，Native ABI 188 个（均为 `syscall_table.def` 当前登记数）。
 
-支持哪些构建目标？六个 hosted 架构：RISC-V64、LoongArch64、AArch64、x86_64、ARM32、RISC-V32；另有 ARMv7-M STM32 MCU profile。LoongArch32/PPC64LE 是不参与当前构建的历史移植。物理板源码包括 VisionFive 2 和 LS2K1000。构建支持不自动等于 SMP 或完整运行验证。
+支持哪些构建目标？六个 hosted 架构：RISC-V64、LoongArch64、AArch64、x86_64、ARM32、RISC-V32；另有 ARMv7-M 与 RV32 MCU profile。LoongArch32/PPC64LE 是不参与当前构建的历史移植。通用固件目标包括 `x86_64-pc` 与 `aarch64-efi`（配合可选 `machine_profile`，如 `surface-laptop-7`），物理单板源码包括 VisionFive 2、LS2K1000、ROCK 5B 等。构建支持不自动等于 SMP 或完整运行验证。
 
-SMP 并发如何保证安全？通过文档化的锁顺序、per-CPU 运行队列、显式 `on_rq/dispatching/on_cpu` 所有权、带序号 Park/Wake、异步 task 引用和持久抢占请求。`make check-concurrency-foundation` 检查基础契约；`make check-proc-step8-local` 执行双架构 1 核/8 核累计压力矩阵。
+SMP 并发如何保证安全？通过文档化的锁顺序、per-CPU 运行队列、显式 `on_rq/dispatching/on_cpu` 所有权、带序号 Park/Wake、异步 task 引用和持久抢占请求。验证见 [testing-gates.md](testing-gates.md)（主仓 `make check` 及可选 `tests/` 下的 `make check-pt-mcs-preempt-window`、`make check-proc-wait-window`、`make check-integration-host` 等）。
 
 Native ABI 内存共享怎么工作？先用 `vm_create_object` 创建 VMO，再用 `vm_map` 把它映射到一个或多个 VMAR。最终生效的保护位是请求保护、handle rights 和 VMAR 标志三者的交集。Native IPC 如何处理通知？进程间通知通过 Channel 消息，已接入事件通过 EventQ 等待，子进程终止通过 `task_wait`。Linux POSIX 信号由 `kernel/proc/signal.c` 及 Linux signal syscall 路径直接管理，不建立在 EventQ 上。
 
@@ -347,14 +348,17 @@ Native ABI 完整规范在哪里？见 [docs/zh/native-abi/00-overview.md](nativ
 * 驱动锁顺序：[drivers/guide/lock-order.md](drivers/guide/lock-order.md)
 * 构建与运行：[README.md](../../README.md)
 * 测试门禁与质量验收：[testing-gates.md](testing-gates.md)
+* 安全架构与用户认证模型：[security/README.md](security/README.md)
 * 源码布局：
   * `kernel/abi/`：两套 ABI
   * `kernel/arch/` 和 `kernel/arch/<arch>/boards/`：HAL 与板级初始化
   * `kernel/mm/`：VMO/VMAR、页缓存、COW、OOM
-  * `kernel/proc/`：任务、调度器、信号、Futex、cgroup
+  * `kernel/proc/`：任务、调度器、信号、Futex、nsproxy、cgroup
+  * `kernel/security/` 与 `kernel/include/security/`：DAC 代数、不可变凭证快照、capability/userns、Landlock、seccomp、keyring、MLS/Biba 与审计环
   * `kernel/fs/`：VFS、FAT32、ext4、NTFS、ISO9660、ramfs、伪文件系统
-  * `kernel/net/`：Socket 层、lwIP 集成、DHCP
-  * `kernel/drivers/`：驱动核心、总线、聚合服务和 embedded 设备驱动源码
-  * `kernel/drvmod/examples/`：generic profile 的 `.a20drv` 包装与可加载驱动
+  * `kernel/net/`：Socket 层、lwIP 集成、DHCP、per-netns 控制面
+  * `kernel/drivers/`：驱动核心（`core/`）、DMA/VMO（`dma/`）、用户态驱动框（`udriver/`）、固件加载（`firmware/`）、IOMMU（`iommu/`）、整机 profile（`platform/`）、内建自检（`tests/`，受 `KERNEL_SELFTESTS ?= 0` 门控）、总线、聚合服务与共享/embedded 设备驱动源码
+  * `kernel/drvmod/`：`drvmod` 装载框架与 `modules/`（generic `.a20drv` 包装）、`probes/`（探测/测试模块，受 `DRIVER_PROBES ?= $(KERNEL_SELFTESTS)` 门控）
   * `kernel/ipc/`：Channel、EventQ
   * `kernel/core/`：锁、时间、panic、progress bottom-half
+  * `user/lib/a20auth/` 与 `user/svc/`：认证库、`a20-authd`、session broker 与 Rust `svcmgr`

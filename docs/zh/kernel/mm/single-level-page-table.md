@@ -114,7 +114,7 @@ if (mm_addrspace_lock(mm, va_start, len, MM_CURSOR_WRITE, &cur) == 0) {
 1. **禁止裸指针逃逸**：任何内核代码不得使用 `pt_walk()` 或 `pt_lookup_leaf()` 获取裸 `pte_t*` 并在锁外、阻塞调用后或返回用户态时保留该指针。
 2. **中间节点元数据保证**：游标创建中间页表页时，必须同步初始化并绑定 `pt_meta_t`，确保整棵基数树所有分支节点均处于互斥锁覆盖之下。
 3. **内核空间隔离**：内核页表由所有地址空间共享（`pt_map_kernel()` 复制）。游标拒绝接受任何与内核空间相交的虚拟地址区间，内核映射绝不通过游标变更。
-4. **受控的临时绕过名单（Bypasses）**：对于极少数因性能或特殊执行上下文无法构建完整区间游标的操作（如 `pt_unmap_leaf`、COW 重写、`mprotect` 快速刷新），代码强制采用 `mm_pt_node_lock` 直接锁定目标叶节点，并通过 `check-mm-pt-lock-order` 门禁严格钉死，防止产生未受保护的并发读写。
+4. **受控的临时绕过名单（Bypasses）**：对于极少数因性能或特殊执行上下文无法构建完整区间游标的操作（如 `pt_unmap_leaf`、COW 重写、`mprotect` 快速刷新），代码强制采用 `mm_pt_node_lock` 直接锁定目标叶节点，并在源码 `MM_AS_CURSOR_ONLY_ENTRY_BYPASSES` 清单与宿主页表锁并发测试（如 `tests/` 的 `make check-pt-mcs-preempt-window`）中约束，防止产生未受保护的并发读写。
 
 ---
 
@@ -168,8 +168,8 @@ flowchart TD
 
 ## 6. 验证与回归门禁
 
-单级页表模型的正确性由以下严格的工程门禁保障：
+单级页表模型的正确性由以下工程门禁（需 `tests/` 测试子模块）保障：
 
-1. **锁序与绕过契约静态检查**：运行 `tools/check-mm-pt-lock-order`，断言源码中的页表锁获取顺序及游标绕过清单（`MM_AS_CURSOR_ONLY_ENTRY_BYPASSES`）与设计规范逐项一致。
-2. **端到端内存压力测试**：运行 `tools/a20 test smoke-mm-stress`，在高负载多线程并发分配、大页升降级及换页场景下，验证物理页与状态无泄漏。
+1. **页表 MCS 锁与抢占窗口检查**：运行 `make check-pt-mcs-preempt-window`（`tests/tools/tests/test_pt_mcs_preempt_window.py`），在宿主侧验证页表锁与抢占窗口不变量；源码中的游标绕过清单见 `MM_AS_CURSOR_ONLY_ENTRY_BYPASSES`（历史静态脚本 `tools/check-mm-pt-lock-order` 已移除）。
+2. **端到端内存压力测试**：运行 `make smoke-mm-stress`（或 `tools/a20 test smoke-mm-stress`），在高负载多线程并发分配、大页升降级及换页场景下，验证物理页与状态无泄漏。
 3. **系统关机全量一致性审计**：在系统停机钩子中调用 `mm_pt_audit_addrspace()`，遍历所有活动地址空间，验证硬件 PTE、状态字节与段表区间记录 100% 吻合。

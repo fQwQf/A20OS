@@ -143,7 +143,7 @@ echo 50 > /proc/a20/sched_base_slice # 更大的虚拟 deadline slice
 - nice 历史观察：旧记录声称同窗内 `nice -20` 相对 `nice 19` 获得约 100000 倍 CPU；当前权重表两端是 43020/88（约 489 倍），且本页没有绑定该数字的原始日志，因此不能把 100000 倍继续表述为理论比例或 HEAD 验证结果。
 - 负载均衡：8 个忙任务分布在全部 8 核（busy_cores=8），此前堆在一核。
 - 8 核压力：`sched_stress` 的 `smp-runqueue` 与 `lock-split` 全 PASS，空闲窃取以 `runqueue_migrations` 计数正常触发。
-- 全量门禁：历史记录包含双架构构建与启动、5 架构构建、`check-doc-test-gates` 聚合目标以及 procfs/sched/futex/proc/mm/vfs 压力测试。`check-doc-test-gates` 不只是文档检查；其依赖包含构建和 QEMU runtime smoke，范围较广且可能耗时较长。
+- 全量门禁：历史记录包含双架构构建与启动、5 架构构建、当时的 `check-doc-test-gates` 聚合目标（该聚合目标已退休）以及 procfs/sched/futex/proc/mm/vfs 压力测试。当时的 `check-doc-test-gates` 不只是文档检查；其依赖包含构建和 QEMU runtime smoke，范围较广且可能耗时较长。
 - 虚拟 slice 旋钮：历史样本在 2 ms/50 ms 值下保持稳定；该结果不表示实际 tick 抢占周期随之变化。
 
 ## 9. 已知限制与后续工作

@@ -24,7 +24,7 @@
 ```sh
 make -j4 host-tests check-a20-tests
 make -j4 check-observability
-python tools/qemu/check_boot_report.py --x86
+python tests/tools/qemu/check_boot_report.py --x86
 ```
 
 本地这次对第二条增加了 `OBSERVABILITY_GATE_DIR=.kernel-build/smoke/observability`。普通 gate 默认放在独立的 `observability-gate` 目录。

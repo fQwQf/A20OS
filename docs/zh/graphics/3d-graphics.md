@@ -52,7 +52,7 @@ sequenceDiagram
 | 3D 传输通路端到端 | 已支持（三架构验证） | `tools/a20 test smoke-gpu3d-{riscv64,x86_64,aarch64}`：guest 协商到 VIRGL 并从 host virglrenderer 读取 `capset[0] id=1 ver=1 size=308`；反向（`GPU_3D=0`）门禁验证 FAIL。三架构像素回读均获得确定性颜色值。依赖 display 使用 GLX 后端（`gtk,gl=on`）；`egl-headless` 下 QEMU 会降级为 2D-only，见 [gpu-3d-roadmap.md §5.0](gpu-3d-roadmap.md) |
 | 3D 资源挂载 backing | 已实现并验证 | VIRTGPU 资源由 GEM handle 承载，DRM 预分配固定 resident RAM VMO，attach 查询已物化页并转为 `virtio_gpu_mem_entry[]` 下发 `RESOURCE_ATTACH_BACKING`；实测 host 正常接受：`3D resource 2 created with host backing` |
 | 命令流提交与像素回读 | 已实现（像素回读验证） | `gpu3d_test` 提交真实 `VIRGL_CCMD_CLEAR`（`CREATE_OBJECT(SURFACE)` → `SET_FRAMEBUFFER_STATE` → `CLEAR`，76 字节），并回读像素比对：双遍颜色均命中（红 `0xffff0000`、蓝 `0xff0000ff`，各 4096 像素）。规范约束见 §0.5 |
-| 上游 `DRM_IOCTL_VIRTGPU_*` UAPI | 已实现 | `GETPARAM`/`GET_CAPS`/`RESOURCE_CREATE`/`RESOURCE_INFO`/`EXECBUFFER`/`WAIT`/`MAP`/`CONTEXT_INIT`/`TRANSFER_*`；ioctl 编号与 Linux UAPI 一致（`tools/check-drm-abi.sh`），未与 legacy `DRM_IOCTL_VIRGL_*` 混淆（[gpu-3d-roadmap.md §1](gpu-3d-roadmap.md)） |
+| 上游 `DRM_IOCTL_VIRTGPU_*` UAPI | 已实现 | `GETPARAM`/`GET_CAPS`/`RESOURCE_CREATE`/`RESOURCE_INFO`/`EXECBUFFER`/`WAIT`/`MAP`/`CONTEXT_INIT`/`TRANSFER_*`；ioctl 编号与 Linux UAPI 一致（`tools/check/check_drm_abi.sh`），未与 legacy `DRM_IOCTL_VIRGL_*` 混淆（[gpu-3d-roadmap.md §1](gpu-3d-roadmap.md)） |
 | `GET_CAPS` 宿主能力获取 | 已实测可用 | 客户机读取 `GET_CAPS returned a 308 byte capset`。`GET_CAPSET_INFO` 按索引寻址，`GET_CAPS` 按 id 寻址（见 [gpu-3d-roadmap.md §5.0.1](gpu-3d-roadmap.md)） |
 | stock Mesa 实际挂载 | 已挂载 virgl | `smoke-mesa-attach` 确认 `attached: yes`，renderer 为 `virgl (…radeonsi…)`。`VIRTGPU_GETPARAM` 遵循用户态指针写穿规范，`version_major=0`（Mesa `virgl_drm_get_version()` 要求 major=0）。详见 §0.8 |
 | guest 里的 GL/GLES 客户端 | 已可用（llvmpipe） | `es2gears_wayland` 在 Wayland 路径运行，`eglinfo -p wayland` 报告 `OpenGL ES profile version: OpenGL ES 3.2 Mesa 25.2.7`（llvmpipe，LLVM 21.1.2） |
@@ -81,7 +81,7 @@ sequenceDiagram
 2. **动态设备重选与降级防护**：当活动显示设备离线时，`gpu_device_unregister()` 触发设备重选，遍历在线显示设备列表，依据 gpu_select.h 与缓存原生角色选择新后端：
    - 候选须支持 SCANOUT，先比较 RENDER，同级优先非 BOOT_SCANOUT，等分稳定；headless 不占默认，不能从 virgl 回调表推断角色；
    - 重选逻辑不抢占扫描期间已被并发注册成功占用的槽位；
-   - 决策谓词由 `tools/tests/gpu_select_test.c` 提供单元测试覆盖。
+   - 决策谓词由 `tests/tools/tests/gpu_select_test.c` 提供单元测试覆盖。
 
 ---
 
@@ -319,7 +319,7 @@ boot 日志应出现：
 | `kernel/drvmod/framework.c` | drvmod 导出表（含 `copy_from_user/to_user`） |
 | `user/cmds/core/gpu3d_test.c` | 用户态 3D 自测（走门禁 `tools/a20 test smoke-gpu3d-{riscv64,x86_64,aarch64}`，三条都要求像素回读） |
 | `user/cmds/core/egl_test.c` | 已删除（曾被 `user/Makefile` 从 `LOCAL_CMD_SRCS` filter 掉） |
-| `tools/check-drm-abi.sh` | DRM UAPI 门禁：ioctl 号 + 结构体布局对 Linux UAPI 双向可证伪（§8.1） |
+| `tools/check/check_drm_abi.sh` | DRM UAPI 门禁：ioctl 号 + 结构体布局对 Linux UAPI 双向可证伪（§8.1） |
 | `tools/build-virglrenderer.sh` | 宿主侧 virglrenderer 构建（已运行，装出 1.3.0；Mesa 仍因宿主 EGL 未 attach） |
 | `tools/cli/a20_resource.py` | 启动前宿主资源门禁（RAM/负载/磁盘；a20_preflight.py 已合并进去） |
 | `docs/zh/graphics/gpu-3d-roadmap.md` | 路线图与排序论证 |
@@ -443,7 +443,7 @@ libEGL warning: egl: failed to create dri2 screen
 2. **当前"EGL 能用"这件事，是靠 libdrm 找不到设备、从而 Mesa 回退到 surfaceless/llvmpipe 撑着的。** 这是一条此前完全没被记录、且**正在承重**的隐式依赖：任何让 libdrm"成功"识别本设备的改动，都会先拆掉这条回退，在驱动真正能用之前把桌面弄坏。
 3. 因此修法顺序必须反过来：**先把 `virtio_gpu_dri.so` 需要的内核侧能力补齐，再补 sysfs 入口**；先补 sysfs 只会得到一个更早、更响的失败。
 
-针对驱动挂载的自动化检验使用 `make smoke-mesa-attach` 门禁（基于 `packages/world/mesa-probe.world` 与 `tools/tests/mesa-probe-overlay/`），在一个**不带 `/etc/a20-distro` 标记**的最小 world 里运行 stock Mesa，逐级打印 libdrm 的枚举路径。
+针对驱动挂载的自动化检验使用 `make smoke-mesa-attach` 门禁（基于 `packages/world/mesa-probe.world` 与 `tests/tools/tests/mesa-probe-overlay/`，需 `tests/` 子模块），在一个**不带 `/etc/a20-distro` 标记**的最小 world 里运行 stock Mesa，逐级打印 libdrm 的枚举路径。
 
 ### 8.1 DRM UAPI 与 ABI 规范对齐约束 {#81-drm-uapi-abi-alignment}
 
@@ -468,7 +468,7 @@ libEGL warning: egl: failed to create dri2 screen
 
 同时更正一条旧文档的错误结论：早期版本与旧路线图称 `MODE_GETFB2` "已加"，因此"不是空洞"。它是空洞：ioctl 号错了，从来没被命中过。
 
-门禁是 `tools/check-drm-abi.sh`（用法见[host-tools.md](host-tools.md)），它做两件事，缺一不可：
+门禁是 `tools/check/check_drm_abi.sh`（用法见[host-tools.md](host-tools.md)），它做两件事，缺一不可：
 
 1. 把 `drm.h` 里的 `DRM_IOCTL_*` 名字抓出来，针对本机`/usr/src/linux-headers-*/include/uapi/drm` 编译探针打印上游值再逐条比对。不问编译器就等于重新实现一遍 `_IOWR()`，而结构体大小正是这里的关键。
 2. 从 `drm.c` 里把结构体定义 lift 出来编译并量 `sizeof` / `offsetof`。正确的 ioctl 号配错误的布局照样静默破坏数据：libdrm 按 UAPI 说的偏移写字段，驱动按自己那份结构体读，两边都"成功"。

@@ -41,27 +41,27 @@ PPPoE 对端使用 Linux `pppd` / `pppoe-server`，两台 KVM QEMU 通过虚拟�
 ## 复现入口
 
 ```sh
-python3 -m unittest tools.tests.test_stamps_clean tools.tests.test_board_shell_profiles \
-  tools.tests.test_busybox_ramfs tools.tests.test_pc_package_paths \
-  tools.tests.test_serial_shell_smoke tools.tests.test_upstream_userland \
-  tools.tests.test_uart_readiness tools.tests.test_uart_tx \
-  tools.tests.test_musl_build_identity tools.tests.test_pkg_make_dependencies \
-  tools.tests.test_usercopy_nommu_host tools.tests.test_riscv_hyp_nommu
+python3 -m unittest tests.tools.tests.test_stamps_clean tests.tools.tests.test_board_shell_profiles \
+  tests.tools.tests.test_busybox_ramfs tests.tools.tests.test_pc_package_paths \
+  tests.tools.tests.test_serial_shell_smoke tests.tools.tests.test_upstream_userland \
+  tests.tools.tests.test_uart_readiness tests.tools.tests.test_uart_tx \
+  tests.tools.tests.test_musl_build_identity tests.tools.tests.test_pkg_make_dependencies \
+  tests.tools.tests.test_usercopy_nommu_host tests.tools.tests.test_riscv_hyp_nommu
 
 make ARCH=riscv64 RAMFS_USER=1 RAMFS_FASTFETCH=1 -j4 kernel-only
-python3 tools/qemu/check_serial_shell.py --arch riscv64 --busybox --stress-forks 32 \
+python3 tests/tools/qemu/check_serial_shell.py --arch riscv64 --busybox --stress-forks 32 \
   --memory-mb 256 --kernel "$(make -s ARCH=riscv64 RAMFS_USER=1 RAMFS_FASTFETCH=1 print-build-dir)/kernel.elf"
 
 make ARCH=riscv64 NOMMU=1 RAMFS_USER=1 DRIVER_DEPLOYMENT=embedded -j4 kernel-only
-python3 tools/qemu/check_serial_shell.py --arch riscv64 --stress-forks 32 \
+python3 tests/tools/qemu/check_serial_shell.py --arch riscv64 --stress-forks 32 \
   --memory-mb 256 --kernel "$(make -s ARCH=riscv64 NOMMU=1 RAMFS_USER=1 DRIVER_DEPLOYMENT=embedded print-build-dir)/kernel.elf"
 
 make ARCH=x86_64 RAMFS_USER=1 RAMFS_USERLAND=legacy RAMFS_NET_TESTS=1 \
   DRIVER_DEPLOYMENT=embedded NET_ROLE=router -j4 kernel-only
 # 本地 HTTP/TLS 服务与真实 Linux PPPoE 对端的参数：
-python3 tools/tests/check_upstream_downloads.py --help
-python3 tools/net/tests/build-pppoe-peer.py --help
-python3 tools/net/tests/test-bsd-pppoe-kvm.py --help
+python3 tests/tools/tests/check_upstream_downloads.py --help
+python3 tests/tools/net/tests/build-pppoe-peer.py --help
+python3 tests/tools/net/tests/test-bsd-pppoe-kvm.py --help
 ```
 
 ## 日常入口补充回归（2026-11-15）

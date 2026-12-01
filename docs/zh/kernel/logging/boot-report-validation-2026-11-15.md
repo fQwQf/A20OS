@@ -48,7 +48,7 @@ QEMU 使用私有磁盘镜像；默认入口仍为 `tools/a20 run qemu-riscv64`�
 ```sh
 make -j4 check
 make -j4 check-boot-report
-python3 tools/qemu/check_boot_report.py --x86 --output .kernel-build/smoke/log-modular/guest-final
+python3 tests/tools/qemu/check_boot_report.py --x86 --output .kernel-build/smoke/log-modular/guest-final
 
 # 日常启动、手动报告、紧凑屏幕诊断：
 tools/a20 run qemu-riscv64

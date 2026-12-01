@@ -97,7 +97,7 @@ python3 tools/toolchain/build-builtins.py --arch riscv64 --kind user \
 
 ## 产物隔离
 
-LLVM 内核 variant 包含 `llvm-rt-`，长 variant 可能显示为 `llvm-<hash>`；用户态位于 `user/build/llvm-rt-<arch>`，与 GCC、上一版混合工具链的产物分开。使用下面的命令查询路径：
+LLVM 内核 variant 包含 `llvm-rt-`，长 variant 可能显示为 `llvm-<hash>`；用户态位于 `build/user/llvm-rt-<arch>`，与 GCC、上一版混合工具链的产物分开。使用下面的命令查询路径：
 
 ```sh
 make -s TOOLCHAIN=llvm ARCH=x86_64 BRINGUP=1 NET_STACK=lwip print-build-dir
@@ -108,10 +108,10 @@ musl 缓存记录编译器真实路径、版本、目标参数和构建配置。
 ## 构建、启动和 GNU 工具调用审计
 
 ```sh
-python3 tools/check-llvm.py --jobs 4
+python3 tools/check/check_llvm.py --jobs 4
 # Linux 下安装 strace 后，跟踪完整构建进程树；禁用 ccache 命中隐藏编译过程
-python3 tools/check-llvm.py --audit --jobs 4
-python3 tools/check-llvm.py --audit --strace /path/to/strace --arches x86_64 aarch64
+python3 tools/check/check_llvm.py --audit --jobs 4
+python3 tools/check/check_llvm.py --audit --strace /path/to/strace --arches x86_64 aarch64
 ```
 
 脚本固定 `TOOLCHAIN=llvm BRINGUP=1 NET_STACK=lwip`。每个架构构建后，从 Makefile 的 `_qemu_argv` 读取真实 QEMU 命令，默认最多等待 60 秒；正常退出且同时出现 `part ok` 和关机标记才算启动通过。审计会拒绝 GCC/G++、GNU 汇编器、链接器和 binutils（含绝对路径及交叉前缀）；GNU Make 是例外。任何构建、审计或启动失败均返回非零。
@@ -137,6 +137,6 @@ bring-up 模式不进入用户态，不能用它替代普通 shell、桌面、SM
 
 上述补充日志位于 `build/llvm-pure/`。mlibc 源码、交叉文件及构建目录均由 LLVM 专用入口生成，不复用旧 GNU 构建结果。
 
-普通启动验证也已通过：`TOOLCHAIN=llvm tools/a20 test smoke-quickstart` 在默认 BSD 网络后端、both ABI、磁盘根文件系统配置下进入 shell，执行 shell 内建及外部 `/bin/echo`，并正常关机。日志为 `.kernel-build/smoke/smoke-quickstart.log`。
+普通启动验证也已通过：`TOOLCHAIN=llvm tools/a20 test smoke-quickstart` 在默认 BSD 网络后端、both ABI、磁盘根文件系统配置下进入 shell，执行 shell 内建及外部 `/bin/echo`，并正常关机。日志为 `build/smoke/smoke-quickstart.log`。
 
 最后一次普通启动复测同时跟踪了整个构建进程树：默认 BSD 后端、主内核和镜像附带的 guest 内核、完整 Native 服务构建、shell 内建/外部命令及关机均通过，审计未发现 GNU 编译工具调用。补充汇总见 `build/llvm-pure/results.json`，原始进程日志为 `quickstart-exec.log`。

@@ -1,6 +1,6 @@
 # 设备类接口
 
-设备类提供块、网络、字符、输入、显示、音频和 RTC 的稳定消费语义。完整结构和成员顺序以 `kernel/drivers/core/driver_class.h` 为准；音频表另见 `kernel/include/drivers/audio/audio_core.h`。本页规定单位、成功值、存储借用与类特有约束，不再维护各类重复的 probe/remove 模板。完整生命周期使用[核心模型](core-model.md#可编译的-pci-网络驱动骨架)或[原生请求与队列](request-queues.md#接入骨架)。
+设备类提供块、网络、字符、输入、显示、音频和 RTC 的稳定消费语义。完整结构和成员顺序以 `kernel/include/drivers/core/driver_class.h` 为准；音频表另见 `kernel/include/drivers/audio/audio_core.h`。本页规定单位、成功值、存储借用与类特有约束，不再维护各类重复的 probe/remove 模板。完整生命周期使用[核心模型](core-model.md#可编译的-pci-网络驱动骨架)或[原生请求与队列](request-queues.md#接入骨架)。
 
 ## 原生协议与传统 class
 

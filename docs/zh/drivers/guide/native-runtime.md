@@ -65,7 +65,7 @@ Linux/Native reboot/poweroff 必须检查停止结果，错误时不进入 firmw
 
 VirtIO blk/net 的 remove 现用已有 `virtio_transport_reset(..., 100)` 发起复位并等待 STATUS 读回零，再退休 IRQ/MSI-X 和驱动状态。网卡 ring 也只在确认成功后释放。ETIMEDOUT 保留原 `drv_priv`、IRQ 和全部硬件可达队列，调用方按核心失败保留协议重试同一绑定；不能把一次 STATUS 写操作当成停止证明。离线网卡 IRQ 继续确认 ISR，但不进入网络栈。
 
-2026-11-16 提交 `d528c8958`，针对性检查 `tools.tests.test_virtio_stop_ack` 编译生产 reset/remove/IRQ 函数，以寄存器/时钟模型检查超时、延迟确认、迟到中断及 INTx/MSI-X 的退休顺序，结果在 `build/evidence/v1-closeout-20261116/virtio-stop-ack/report.json`。公开布局/ABI 12 不变。这一结果不扩展到实体设备、class drain 前的活跃请求停止或私有入口的全部寿命协议。网卡与块设备受管 failed-probe 见下节；块设备整次 I/O 引用、活跃停止和 DMA 退休见下节；旧元数据消费引用/槽位复用已按下节接入。
+2026-11-16 提交 `d528c8958`，针对性检查 `tests.tools.tests.test_virtio_stop_ack` 编译生产 reset/remove/IRQ 函数，以寄存器/时钟模型检查超时、延迟确认、迟到中断及 INTx/MSI-X 的退休顺序，结果在 `build/evidence/v1-closeout-20261116/virtio-stop-ack/report.json`。公开布局/ABI 12 不变。这一结果不扩展到实体设备、class drain 前的活跃请求停止或私有入口的全部寿命协议。网卡与块设备受管 failed-probe 见下节；块设备整次 I/O 引用、活跃停止和 DMA 退休见下节；旧元数据消费引用/槽位复用已按下节接入。
 
 ### VirtIO 网卡的失败 probe 与槽位保留
 
@@ -207,7 +207,7 @@ EP0 MPS、descriptor/configuration、解析/分配或部分 interface 发布失�
 
 ## 原生 GPU 能力与默认选择
 
-`gpu_dev_ops_t.get_capabilities(dev, &out)` 在模块 ABI 12 末尾追加，返回内核内部 `struct gpu_capabilities { uint64_t flags; }`，定义在 `drivers/gpu/capabilities.h`。它声明当前绑定已建立的实现角色，不推断寄存器潜在功能、驱动名或 virgl 回调表；不是用户 ABI，也不是 MM/DMA 访问授权。
+`gpu_dev_ops_t.get_capabilities(dev, &out)` 在模块 ABI 12 末尾追加，返回内核内部 `struct gpu_capabilities { uint64_t flags; }`，定义在 `kernel/include/drivers/gpu/capabilities.h`。它声明当前绑定已建立的实现角色，不推断寄存器潜在功能、驱动名或 virgl 回调表；不是用户 ABI，也不是 MM/DMA 访问授权。
 
 | 标志 | 含义与约束 |
 |---|---|
@@ -337,7 +337,7 @@ fbdev 的旧 get_fb mmap 和 `FBIO_MAP_FB` 分支委托此事务，后者使用�
 
 ## 资源占用与受管映射
 
-`kernel/drivers/core/driver_core.h` / `driver_core.c` 提供 owner 绑定的地址区间申请，并通过模块导出表供 `.a20drv` 使用，没有修改 `device_t` / `driver_t` 布局。
+`kernel/include/drivers/core/driver_core.h` / `kernel/drivers/core/driver_core.c` 提供 owner 绑定的地址区间申请，并通过模块导出表供 `.a20drv` 使用，没有修改 `device_t` / `driver_t` 布局。
 
 - `driver_resource_request(owner, resource, &claim)`：复制 inclusive type/start/end，保留一份 device 引用，返回显式句柄。同一 namespace 中不同 owner 的区间重叠返回 `-EBUSY`；同一 owner 可持有重叠的独立句柄。MMIO 还必须避开物理存储保留区，该限制没有同 owner 豁免。支持 `RES_MMIO` 和 16-bit `RES_IOPORT`，二者使用独立 namespace；其他类型或反向区间返回 `-EINVAL`。申请失败清空输出，分配失败返回 `-ENOMEM`，无法保留 owner 引用返回 `-ENODEV`。
 - `driver_resource_request_checked(owner, resource, &claim)`：owner 必须已注册。在生命周期 mutex 内核对其他已发布设备的地址声明及 active claims，再建立占用，避免检查与设备发布之间的空隙。MMIO 同时核对 `RES_MEM` 物理区间，port I/O 保持独立；未绑定设备也参与检查，畸形清单返回 `-EINVAL`，未注册/正在移除的 owner 返回 `-ENODEV`。同 owner 的声明不构成冲突，parent/window 则没有隐式豁免。句柄存续期间，冲突的新设备注册返回 `-EBUSY`；owner 注销不会自动撤销保留句柄。
@@ -365,7 +365,7 @@ PCI 分配新 MMIO 地址时先避开已有 PCI BAR，再按 busy_end 跳过其�
 
 ## 物理存储保留对象
 
-头文件：`kernel/include/drivers/core/memory.h`；保留对象与 claim 共用 `driver_core.c` 的 registry 锁，启动导入位于 `kernel/drivers/core/memory_boot.c`。这是原生 CPU 物理存储清单，独立于 device/binding；RAM 无须伪装成设备，驱动结构布局和 ABI 10 保持不变。reserve/release 已进入模块导出表，启动导入函数只供内核启动路径使用。
+头文件：`kernel/include/drivers/dma/memory.h`；保留对象与 claim 共用 `driver_core.c` 的 registry 锁，启动导入位于 `kernel/drivers/dma/memory_boot.c`。这是原生 CPU 物理存储清单，独立于 device/binding；RAM 无须伪装成设备，驱动结构布局和 ABI 10 保持不变。reserve/release 已进入模块导出表，启动导入函数只供内核启动路径使用。
 
 `driver_memory_reserve(ranges, count, &reservation)` 在任务上下文复制非空数组，每项为 inclusive `start/end`。地址 0 和 `UINT64_MAX` 均有效，反向区间返回 `-EINVAL`，分配尺寸溢出返回 `-EOVERFLOW`，分配失败返回 `-ENOMEM`。输入只需在函数返回前保持有效且不可变，输出不保留借用指针。副本在锁外排序并合并相邻/重叠区间，锁内使用二分查询；不建立 Linux resource tree 或推断父窗口共享。
 
@@ -381,7 +381,7 @@ hosted 启动在 PFA 和 `driver_core_init()` 完成后、发布设备前调用 
 
 ## 独立 DMA buffer 所有权
 
-头文件：`kernel/include/drivers/core/dma_buffer.h`，由 `driver_hwapi.h` 引入。`driver_dma_buffer_create(device, size, alignment, &buffer)` 在任务上下文分配清零、物理连续的 RAM，保存实际 compact PFN 和分配阶数；size 和 DMA 地址对齐要求可以独立，33 字节、64 KiB 对齐也会按实际高阶块回收。对齐须为非零二次幂，size/alignment 上限为 `PAGE_SIZE << MAX_ORDER`（当前 8 MiB）。旧 raw aligned helper 仍限制对齐不超过 PAGE_SIZE，释放协议保持不变。
+头文件：`kernel/include/drivers/dma/dma_buffer.h`，由 `driver_hwapi.h` 引入。`driver_dma_buffer_create(device, size, alignment, &buffer)` 在任务上下文分配清零、物理连续的 RAM，保存实际 compact PFN 和分配阶数；size 和 DMA 地址对齐要求可以独立，33 字节、64 KiB 对齐也会按实际高阶块回收。对齐须为非零二次幂，size/alignment 上限为 `PAGE_SIZE << MAX_ORDER`（当前 8 MiB）。旧 raw aligned helper 仍限制对齐不超过 PAGE_SIZE，释放协议保持不变。
 
 对象捕获设备 DMA mask，通过受限 PFA 选择块，并核对整个分配块的物理窗口和请求对齐。失败清空输出：参数/mask 错误 `-EINVAL`，超上限 `-E2BIG`，架构未就绪 `-EOPNOTSUPP`，owner 不可用 `-ENODEV`，元数据/页分配失败 `-ENOMEM`，不可用 allocator 地址 `-ERANGE`，分配期间 mask 改变 `-EAGAIN`。分配后 owner 停止或已注销也会撤销分配。注册/stopping 检查只是快照，不是绑定租约；调用者另持 device 引用并协调 mask、请求提交和退出。
 
@@ -437,7 +437,7 @@ bulk 不运行 complete 回调：0 表示完整长度完成；短包返回 `-EMS
 
 ## 原生 DMA domain 与页映射
 
-头文件：`kernel/include/drivers/core/dma_mapping.h`；实现：`kernel/drivers/core/dma_mapping.c`。
+头文件：`kernel/include/drivers/dma/dma_mapping.h`；实现：`kernel/drivers/dma/dma_mapping.c`。
 
 - `driver_dma_domain_create(dev, ops, context, &domain)`：建立显式地址转换 domain，复制 provider ops，保留 device 引用和 DMA mask 快照。成功接管 context 的一份所有权；失败不调用 provider release。
 - `driver_dma_domain_create_checked()`：接收独立的 `driver_dma_checked_ops`，允许解除映射返回错误，保留原有 provider 结构与模块 ABI。
@@ -465,7 +465,7 @@ managed domain 的 `driver_dma_domain_shutdown()` 在任务上下文永久关闭
 
 同一个 managed domain 的 map、unmap 和 shutdown 回调由每 domain mutex 串行化，回调可睡眠，但不得递归调用同一 domain 的这些接口，也不能在持有回调需要的锁时调用。shutdown 关闭提交后，已有 mapping 的清理仍可进行；没有强制释放或后台自动 detach。不同 domain 之间没有这把锁，旧 provider 保持独立映射并发契约。其他类的 domain 调用 shutdown 返回 `-EOPNOTSUPP`。
 
-probe/解除绑定的错误路径同样要保留清理句柄、provider context、硬件资源和模块代码；不能返回失败后让 devres 释放失效命令仍需访问的资源。旧 provider 的 `release` 仍是不可失败的软件 context 销毁；managed provider 将可失败 detach 放入 `deactivate`，`release` 只在确认完成后销毁软件 context。本接口没有自动隔离区或后台恢复 worker，已提供显式的 RISC-V PCI managed provider，将失败页清理与硬件 detach 交给通用生命周期，而非包装成旧 map callback。AMD-Vi/VT-d/SMMUv3 的 managed `driver_dma_domain` 后端尚未提供；它们当前通过 `iommu_ops` 的显式 attach/map 路径服务 `device_cap`。
+probe/解除绑定的错误路径同样要保留清理句柄、provider context、硬件资源和模块代码；不能返回失败后让 devres 释放失效命令仍需访问的资源。旧 provider 的 `release` 仍是不可失败的软件 context 销毁；managed provider 将可失败 detach 放入 `deactivate`，`release` 只在确认完成后销毁软件 context。本接口没有自动隔离区或后台恢复 worker；当前 RISC-V IOMMU 提供 managed `driver_dma_domain` 后端，而 AMD-Vi、Intel VT-d 与 ARM SMMUv3 也已实现 `iommu_ops.domain_alloc`（分别由 `amd_domain_alloc`、`vtd_domain_alloc`、`smmu_domain_alloc` 按设备真实 PCI segment 创建并接入 IOMMU 硬件翻译页表），同时继续通过 `iommu_ops` 显式 attach/map 路径服务 `device_cap` 与 `sdk_v2`。
 
 provider context、ops 所在模块及硬件资源的生命周期由 provider/驱动协调，直到最后一个 domain 引用释放。domain 引用只保持 device 对象和 context 的软件生命周期，不保持驱动绑定或硬件在线。创建/映射/提交必须与设备撤销串行化，解除绑定前停止 DMA 并销毁 mapping。
 
@@ -547,11 +547,11 @@ provider 必须在发布翻译前落实方向权限和 identity 地址分配，�
 
 `kernel/drivers/iommu/` 下的 provider 都实现同一组 `iommu_ops`：`routes`、`attach_device`、`detach_device`、`map_pages`、`unmap_pages`、`fault_poll` 和 `iotlb_sync`。未 attach 的 requester 保留固件/HW 的 bypass 或恒等映射；显式 attach 后才切换到带 IOVA 页表的 domain，因此启用 provider 本身不会让无关启动设备失去 DMA。
 
-- `intel_vtd.c`：从 ACPI DMAR 选择 first DRHD，建立 root table、context table 和显式恒等表；attach 后使用四级 IOVA 页表，context/IOTLB 失效经 CCMD 完成，fault 从 FSTS/FEADDR/FEDATA 轮询。
-- `amd_vi.c`：从 ACPI IVRS 选择 IVHD，建立 DTE table、命令环/事件环；attach 写 DTE 的 mode-4 root，map 使用四级页表，命令完成由 completion-wait semaphore 确认。AMD IOMMU v1 PTE 的 present/next-level 在低位、读写权限在 bit 61/62，不能按 x86 PTE 编码。
-- `arm_smmu_v3.c`：从 ACPI IORT 解析 SMMUv3 节点和 PCI root-complex ID mapping，把 input RID 映射为 StreamID；使用二级 stream table（共享 bypass L2 模板，attach 时替换为私有表）、线性 context descriptor 和四级 stage-1 页表。STE 变化发 CFGI_STE，页表变化发 TLBI_NH_ASID，均以 CMD_SYNC 等待完成；事件队列由 `fault_poll` 排空。
+- `intel_vtd.c`：从 ACPI DMAR 选择 DRHD，建立 root table、context table 和显式恒等表；实现 `vtd_domain_alloc` 并按设备真实 PCI segment 校验匹配的单元、以 32 位 `segment:requester` 编码上下文，attach 后使用四级 IOVA 页表，context/IOTLB 失效经 CCMD 完成，fault 从 FSTS/FEADDR/FEDATA 轮询。
+- `amd_vi.c`：从 ACPI IVRS 选择 IVHD，建立 DTE table、命令环/事件环；实现 `amd_domain_alloc` 并按设备 PCI segment 与 `AMD_DTE_COUNT` 边界校验上下文，attach 写 DTE 的 mode-4 root，map 使用四级页表，命令完成由 completion-wait semaphore 确认。AMD IOMMU v1 PTE 的 present/next-level 在低位、读写权限在 bit 61/62，不能按 x86 PTE 编码。
+- `arm_smmu_v3.c`：从 ACPI IORT 解析 SMMUv3 节点和 PCI root-complex ID mapping，把 input `segment:RID` 映射为 StreamID；实现 `smmu_domain_alloc` 及配套 map/unmap/deactivate/release（含 requester 预留与 OOM 清理）；使用二级 stream table（共享 bypass L2 模板，attach 时替换为私有表）、线性 context descriptor 和四级 stage-1 页表。STE 变化发 CFGI_STE，页表变化发 TLBI_NH_ASID，均以 CMD_SYNC 等待完成；事件队列由 `fault_poll` 排空。
 
-这些 provider 的 `domain_alloc` 仍返回 `-EOPNOTSUPP`，因为现有 `driver_dma_domain` 后端还没有把通用 domain 生命周期接到需要逐设备 attach/失效确认的硬件 provider。需要硬件翻译的调用者应通过 `device_cap_map_dma()` 等已存在的 attach/map 路径，而不是回退到恒等 DMA。
+以上三个 provider 的 `domain_alloc` 均已接通并通过各自硬件翻译页表与 `iotlb_sync` 服务内核消费者（如 `drv_sdk_v2_dma_domain_create()`）；其中每个单元当前绑定到一个已初始化的硬件控制域并校验调用设备的 segment 与之匹配。用户态 `device_cap_map_dma()` 与 `device_cap_bind_irq()` 在 per-cap 互斥锁（`cap->lock`）串行化下操作，并在资源/中断接口中校验 `owner_pid`；IRQ 队列引用由内核独立持有至 `udriver_irq_unlisten()` 完成之后再释放。
 
 非 PCI 的 StreamID 设备使用 `iommu_stream_provider_register()` 发布的通用 stream domain：provider 负责 context bank、StreamID 和 DMA arena，consumer 只持有 opaque `iommu_stream_domain`，通过 `attach/activate/detach/fault_poll/dma_info` 操作。Surface Apps SMMU 已迁移到该接口，USB 与 QSPI 模块导入通用 `iommu_stream_*`，不再注入 `surface_smmu_*` 私有符号；detach 失败时 domain 保持有效，调用者必须重试，不能提前释放模块或 DMA backing。
 
@@ -584,7 +584,7 @@ x86 启动时调用 `amd_iommu_firmware_report()`，先完成全表校验，再�
 
 ### PCI 与 MMIO 只读探测
 
-`drivers/core/amd_iommu.h` 与 `kernel/drivers/core/amd_iommu_probe.c` 提供 `amd_iommu_probe_unit()`。调用者提供已校验的 IVHD 和只读 transport，返回不含借用指针的 `amd_iommu_snapshot_t`。transport 的 PCI dword 读取须支持指定 segment/requester；MMIO callback 只对已开启 decoder 的单元执行 uncached、对齐的 64-bit 读取，offset 限于 control（18h）和 EFR（30h）。callback 返回负 errno，正数失败规范化为 `-EIO`；调用者负责设备、固件和映射的生命周期及串行化。
+`kernel/include/drivers/iommu/amd_iommu.h` 与 `kernel/drivers/iommu/amd_iommu_probe.c` 提供 `amd_iommu_probe_unit()`。调用者提供已校验的 IVHD 和只读 transport，返回不含借用指针的 `amd_iommu_snapshot_t`。transport 的 PCI dword 读取须支持指定 segment/requester；MMIO callback 只对已开启 decoder 的单元执行 uncached、对齐的 64-bit 读取，offset 限于 control（18h）和 EFR（30h）。callback 返回负 errno，正数失败规范化为 `-EIO`；调用者负责设备、固件和映射的生命周期及串行化。
 
 探测检查 PCI vendor 是否有效、class `08:06:00`、type-0 header、完整 capability 链以及 IVHD 指定的精确偏移。链表越界、未对齐、循环、匹配项后的损坏链尾和指向目标 capability payload 的其他 header 均拒绝；不能只取第一个 ID 为 `0Fh` 的 capability。目标须为 Secure Device/type 3、interface revision 1，并有完整的 20-byte 或 CapExt 24-byte 空间。PCI base 须与 IVHD 一致，地址宽度须为当前支持的 PA 40/48/52、VA 32/40/48/64。Range register 只描述同一 bus 的 integrated device/root port 范围，不能直接用它判断下游 requester 是否覆盖。
 
@@ -594,7 +594,7 @@ x86 启动时调用 `amd_iommu_firmware_report()`，先完成全表校验，再�
 
 没有对应函数/capability 返回 `-ENODEV`；不支持的 class/header/interface/address width 返回 `-EOPNOTSUPP`；畸形链或 aperture 返回 `-EINVAL`；base 或 PCSup 矛盾返回 `-EIO`；transport 错误原样传播。错误清空整个 snapshot。探测成功不等于资源已独占或设备已接管，也不保证后续时刻的硬件状态；硬件初始化时必须重新验证。
 
-PCI host 枚举后，x86 调用 `amd_iommu_pci_report()`，对去重候选做上述探测。当前架构 PCI HAL 没有 segment 参数，启动适配器明确拒绝非零 segment。适配器在 discovery 事务内先检查 active claims/存储保留，再按需映射首个 16-KiB 寄存器窗口并配对 unmap（x86 映射仍遵循架构既有的共享、永久映射契约）。日志报告原始 control/EFR、地址宽度和 aperture；`verified` 只统计只读探测成功的单元。该诊断不建立持久占用。下述被动驱动负责与已发布声明/claims 核对完整 aperture。PCI 路径/Range、IVRS/绑定路由及 requester 集合占用已提供，IVMD 可转换为独立约束并用于通用映射检查。全部 alias peer 的停止/归属协调、硬件 PTE/Unity/Exclusion 和 DMA domain provider 仍待实现。
+PCI host 枚举后，x86 调用 `amd_iommu_pci_report()` 对去重候选做只读探测。尽管 x86_64 与 AArch64 的 PCI 底层 HAL 已提供 `arch_pci_config_read32_segment()`，启动只读报告适配器中的 `probe_pci_read()` 仍保留对非零 segment 返回 `-EOPNOTSUPP` 的限制；适配器在 discovery 事务内先检查 active claims/存储保留，再按需映射首个 16-KiB 寄存器窗口并配对 unmap（x86 映射仍遵循架构既有的共享、永久映射契约）。日志报告原始 control/EFR、地址宽度和 aperture；`verified` 只统计只读探测成功的单元。该诊断不建立持久占用；被动 owner 与主动 DMA 翻译 provider（`amd_vi.c`）分别负责完整 aperture 核对与 DTE/页表管理。IVMD 另可转换为独立 `driver_dma_policy` 约束，全部 alias peer 的停机协调仍由各成员所属驱动负责。
 
 两类报告都不建立 device table、队列或页表，不改变 DMA 路径。`driver_enabled=0` 表示这条发现路径没有启用 AMD-Vi 翻译；它不表示固件此前未开启硬件，也不表示下述软件驱动没有绑定。
 
@@ -610,7 +610,7 @@ PCI host 枚举后，x86 调用 `amd_iommu_pci_report()`，对去重候选做上
 
 没有 client/匹配 scope 返回 `-ENODEV`；重叠 sibling 或重复父桥返回 `-EBUSY`；反向范围、primary 不符及畸形窗口返回 `-EINVAL`；路径循环返回 `-ELOOP`。当前全局视图中任何已发布 function 的 live PCI ID 与元数据不一致都会拒绝查询，避免悄悄省略消失/替换的桥；应先通过正常 rescan 调和设备集。不可读 header 返回 `-EIO`，不支持的 bridge class 返回 `-EOPNOTSUPP`。未配置的零 secondary/subordinate 不作为路由。
 
-`kernel/drivers/core/amd_iommu_scope.c` 的 `amd_iommu_scope_get(snapshot, client, &anchor)` 消费已验证的只读 snapshot，仅提供 Range 寄存器的补充证据。按 [AMD IOMMU 3.10 的 Capability Offset 0Ch](https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-3.10.pdf)，有效范围描述同一 bus 上的集成设备与 root port；下游 client 必须通过上述桥路径落到范围内的 PCIe root port。辅助查询检查完整 capability 链、唯一 PCIe capability、version 1/2、Root Port 类型及所需结构边界，链尾损坏、循环、重复或 payload 内的其他 header 均拒绝。PCIe 字段布局另对照 [QEMU 固定版本的 PCI 定义](https://github.com/qemu/qemu/blob/v10.0.0/include/standard-headers/linux/pci_regs.h)，未导入其实现代码。
+`kernel/drivers/iommu/amd_iommu_scope.c` 的 `amd_iommu_scope_get(snapshot, client, &anchor)` 消费已验证的只读 snapshot，仅提供 Range 寄存器的补充证据。按 [AMD IOMMU 3.10 的 Capability Offset 0Ch](https://kib.kiev.ua/x86docs/AMD/IOMMU/48882-3.10.pdf)，有效范围描述同一 bus 上的集成设备与 root port；下游 client 必须通过上述桥路径落到范围内的 PCIe root port。辅助查询检查完整 capability 链、唯一 PCIe capability、version 1/2、Root Port 类型及所需结构边界，链尾损坏、循环、重复或 payload 内的其他 header 均拒绝。PCIe 字段布局另对照 [QEMU 固定版本的 PCI 定义](https://github.com/qemu/qemu/blob/v10.0.0/include/standard-headers/linux/pci_regs.h)，未导入其实现代码。
 
 `RngValid=0` 时规范要求使用 I/O 固件拓扑；该辅助函数返回 `-EOPNOTSUPP`，不将未定义字段当作覆盖，也不表示 IOMMU 本身不受支持。真正的 provider 还需结合 IVRS 路由。非零 segment 仍拒绝；没有覆盖返回 `-ENODEV`，不是 root port/未知版本返回 `-EOPNOTSUPP`，畸形 capability 返回 `-EINVAL`。硬件无效范围的拒绝分支已加入被动 owner 的显式自检。
 
@@ -620,7 +620,7 @@ PCI host 枚举后，x86 调用 `amd_iommu_pci_report()`，对去重候选做上
 
 ### 被动 PCI 绑定与 aperture 所有权
 
-`kernel/drivers/core/amd_iommu_owner.c` 在 x86_64 + ACPI hosted 配置中注册内建 `amdvi-owner`。它作为隔离基础设施随 driver core 部署，使用普通 PCI `driver_t` 生命周期，未新增旁路设备注册表、Linux 内部类型或用户 ABI。PCI ID 表先匹配 AMD vendor；probe 仅为 IVRS 中指向该 BDF 的候选继续初始化，并用既有只读探测校验 class/header/capability。正常绑定禁止用户态已占有的设备；没有把它标为可绕过所有权的 `read_only_probe`。
+`kernel/drivers/iommu/amd_iommu_owner.c` 在 x86_64 + ACPI hosted 配置中注册内建 `amdvi-owner`。它作为隔离基础设施随 driver core 部署，使用普通 PCI `driver_t` 生命周期，未新增旁路设备注册表、Linux 内部类型或用户 ABI。PCI ID 表先匹配 AMD vendor；probe 仅为 IVRS 中指向该 BDF 的候选继续初始化，并用既有只读探测校验 class/header/capability。正常绑定禁止用户态已占有的设备；没有把它标为可绕过所有权的 `read_only_probe`。
 
 每个 PCI function 拥有独立上下文，保留 ACPI mapper/context 的副本和 IVRS 映射；各 capability 的借用视图只在该表存续时使用。probe 成功前不发布 `drv_priv`。首先按固件已知的 16/512-KiB 大小申请 checked claim，再按需映射首个 16 KiB 并只读 control/EFR。旧 10h 描述若通过已开启 MMIO 才确定 512-KiB 大小，则在持有最小窗口占用期间申请完整窗口，成功后才释放旧 claim；decoder 关闭且完整大小未知返回 `-EOPNOTSUPP`，不猜测。完整窗口还要核对同一 function 的其他 capability，不能依赖允许同 owner 重叠的通用 claim。
 
@@ -628,7 +628,7 @@ probe 失败按相反顺序先 unmap、再释放各 claim，最后释放 IVRS �
 
 `AMDVI_OWNER: bound ... writes=0 translation=0` 只证明被动软件绑定成功。已有受管 RAM 与 ACPI 表页保护，但 PFA 以外的 RAM/其他固件预留仍未完整导入；raw MMIO/PIO 不受 claim 拦截，物理热拔插也不被 lifecycle mutex 冻结。该绑定不授予启用翻译、重置控制器或改变固件既有 DMA 路由的权限。
 
-PCI 另提供 `pci_device_find_get(segment, requester, &device)`：在 discovery 事务内查找已发布的 function，并返回需由调用者 `device_put()` 的引用。失败清空输出；非零 segment 返回 `-EOPNOTSUPP`，不存在返回 `-ENODEV`。设备未绑定时仍可查询；旧引用跨设备替换保留原元数据，不被新身份覆盖。引用不固定绑定或物理设备，若 lookup 和后续 config/绑定观察必须协调，调用者须用外层 `driver_discovery_begin/end` 覆盖完整操作。
+PCI 另提供 `pci_device_find_get(segment, requester, &device)`（与按 ID 跨段查找的 `pci_device_find_get_any_by_id()`）：在 discovery 事务内按 `(segment, requester)` 查找已发布的 function，并返回需由调用者 `device_put()` 的引用。失败清空输出；平台未注册对应 segment 或不存在记录时返回 `-ENODEV`（不再因非零 segment 一律返回 `-EOPNOTSUPP`）。设备未绑定时仍可查询；旧引用跨设备替换保留原元数据，不被新身份覆盖。引用不固定绑定或物理设备，若 lookup 和后续 config/绑定观察必须协调，调用者须用外层 `driver_discovery_begin/end` 覆盖完整操作。
 
 显式自检须同时指定 `driver.runtime_test=1 driver.amdvi_owner_test=1`。它在启动客户端前检查竞争 owner 被拒绝，注销整个被动驱动后确认占用可重新申请，再注册并仅恢复此前绑定的控制器、确认占用恢复；不会重试其他未绑定设备。测试无硬件写入，成功输出 `AMDVI_OWNER: PASS claim=1 rebind=1 writes=0` 后随运行时自检关机；普通启动不会执行注销/重绑。实例入口为 `tools/a20 test smoke-amdvi-owner-x86_64`。
 
@@ -731,7 +731,7 @@ cancel 成功后其他 producer 仍可重新提交，释放 context 前必须先
 
 ## 固件数据与显式来源
 
-头文件：`kernel/include/drivers/core/firmware.h`；实现：`kernel/drivers/core/firmware.c`、`firmware_vfs.c`。这些接口只在可睡眠的任务上下文调用，不能在 IRQ 或自旋锁中加载固件。
+头文件：`kernel/include/drivers/firmware/firmware.h`；实现：`kernel/drivers/firmware/firmware.c`、`firmware_vfs.c`。这些接口只在可睡眠的任务上下文调用，不能在 IRQ 或自旋锁中加载固件。
 
 - `driver_firmware_source_create(ops, context, &source)` 复制 provider ops；成功接管 context 的一份所有权，失败由调用者处理。每次成功 open 都恰好 close 一次，包括尺寸、内存分配和读取失败。provider 支持独立 stream 并发；代码和 context 的有效期持续到最后一次 source put。
 - `driver_firmware_load(source, name, max_size, &image)` 从一个显式来源加载完整固件，失败置空输出并回收部分数据。调用者必须持有 source 引用。没有隐式搜索路径、后备来源或用户态 helper。
@@ -750,8 +750,11 @@ image 数据是普通 CPU RAM，只有持有 image 引用时可访问；需要 D
 ## 验证入口与范围
 
 ```sh
-python3 -m unittest tools.tests.test_driver_memory tools.tests.test_driver_resources tools.tests.test_resource_pci_integration tools.tests.test_pci_resources tools.tests.test_amd_iommu_probe tools.tests.test_acpi_ivrs tools.tests.test_amd_iommu_owner tools.tests.test_pci_scope tools.tests.test_pci_requester tools.tests.test_amd_iommu_route -v
-python3 -m unittest tools.tests.test_driver_protocol tools.tests.test_driver_queue tools.tests.test_driver_quiesce tools.tests.test_driver_dma_mapping tools.tests.test_driver_fence tools.tests.test_driver_workqueue tools.tests.test_driver_irq_sync tools.tests.test_driver_firmware tools.tests.test_riscv_iommu_queue tools.tests.test_riscv_iommu_watch -v
+# 主仓内置主机单测：
+make test
+# 初始化 tests/ 子模块后的驱动/IOMMU 宿主单测：
+python3 -m unittest tests.tools.tests.test_driver_memory tests.tools.tests.test_driver_resources tests.tools.tests.test_resource_pci_integration tests.tools.tests.test_pci_resources tests.tools.tests.test_amd_iommu_probe tests.tools.tests.test_acpi_ivrs tests.tools.tests.test_amd_iommu_owner tests.tools.tests.test_pci_scope tests.tools.tests.test_pci_requester tests.tools.tests.test_amd_iommu_route -v
+python3 -m unittest tests.tools.tests.test_driver_protocol tests.tools.tests.test_driver_queue tests.tools.tests.test_driver_quiesce tests.tools.tests.test_driver_dma_mapping tests.tools.tests.test_driver_fence tests.tools.tests.test_driver_workqueue tests.tools.tests.test_driver_irq_sync tests.tools.tests.test_driver_firmware tests.tools.tests.test_riscv_iommu_queue tests.tools.tests.test_riscv_iommu_watch -v
 make ARCH=x86_64 BOARD=qemu-virt-x86_64 kernel-only -j4
 make smoke-driver-lifecycle-x86_64 -j4
 tools/a20 test smoke-driver-runtime-x86_64

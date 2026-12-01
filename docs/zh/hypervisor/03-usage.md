@@ -38,13 +38,13 @@ RV64 的完整 A20OS RAMFS guest 和管理器有独立运行路径。ARM/x86/RV3
 以下每条命令从当前源码构建新内核，再启动、检查结果并等待模拟宿主关机。默认 `KERNEL_WERROR=1`。`--cpus 2` 同时设置构建的 `NR_CPUS=2` 和模拟 CPU 数量，并开启双 guest vCPU 测试；省略时为单 CPU。
 
 ```sh
-python3 tools/qemu/check_hyp_multiarch.py --arch aarch64 --cpus 2 --build
-python3 tools/qemu/check_hyp_multiarch.py --arch arm32 --cpus 2 --build
-python3 tools/qemu/check_hyp_multiarch.py --arch riscv32 --cpus 2 --build
-python3 tools/qemu/check_hyp_multiarch.py --arch riscv64 --cpus 2 --build
-python3 tools/qemu/check_hyp_multiarch.py --arch x86_64 --cpus 2 --build --accel tcg
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch aarch64 --cpus 2 --build
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch arm32 --cpus 2 --build
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch riscv32 --cpus 2 --build
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch riscv64 --cpus 2 --build
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch x86_64 --cpus 2 --build --accel tcg
 # 下面一项只用于可暴露嵌套 SVM 的 AMD KVM 开发机：
-python3 tools/qemu/check_hyp_multiarch.py --arch x86_64 --cpus 2 --build --accel kvm
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch x86_64 --cpus 2 --build --accel kvm
 ```
 
 Intel VMX 的实际执行命令见第 3 节。当前 QEMU runner 的 x86 虚拟化启用测试默认按 SVM 检查后端名称；不能直接将其 KVM 选项当作 Intel VMX 的验收入口。
@@ -52,10 +52,10 @@ Intel VMX 的实际执行命令见第 3 节。当前 QEMU runner 的 x86 虚拟�
 禁用虚拟化扩展的异常/回退测试对上述每个架构加 `--without-virtualization`：
 
 ```sh
-python3 tools/qemu/check_hyp_multiarch.py --arch arm32 --cpus 2 --build --without-virtualization
-python3 tools/qemu/check_hyp_multiarch.py --arch riscv32 --cpus 2 --build --without-virtualization
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch arm32 --cpus 2 --build --without-virtualization
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch riscv32 --cpus 2 --build --without-virtualization
 # LoongArch 本地仅支持此项，runner 会在 UART 提示后发送显式 LVZ 实验参数：
-python3 tools/qemu/check_hyp_multiarch.py --arch loongarch64 --cpus 2 --build --without-virtualization
+python3 tests/tools/qemu/check_hyp_multiarch.py --arch loongarch64 --cpus 2 --build --without-virtualization
 ```
 
 禁用测试中 ARM 关闭 virtualization，RISC-V 设置 `h=false`，x86 关闭 SVM/VMX。LoongArch TCG 本身不包含 LVZ；该选项验证显式 opt-in 依然受到严格的硬件能力检查保护。成功的回退测试应打印 `HYP_ARCH_TEST: SKIP (backend unavailable)` 并正常关机。
@@ -72,9 +72,9 @@ python3 tools/qemu/check_hyp_multiarch.py --arch loongarch64 --cpus 2 --build --
 | `--accel tcg` / `--accel kvm` | 默认 TCG；KVM 仅开放给 x86 runner |
 | `--without-virtualization` | 要求 SKIP 和关机，出现正常 guest PASS 会判失败 |
 | `--timeout SEC` | 模拟器运行超时，默认 90 秒，不包括编译 |
-| `--log PATH` | 指定运行日志位置；默认在 `.kernel-build/smoke/` |
+| `--log PATH` | 指定运行日志位置；默认在 `build/smoke/` |
 
-构建日志为 `.kernel-build/smoke/hyp-ARCH-build.log`。运行日志例如`hyp-arm32-smp-tcg.log`、`hyp-x86_64-smp-kvm.log`，禁用测试日志增加 `-disabled`。构建输出中的 `Kernel-only build complete:` 给出实际镜像路径，不要假定所有构建配置共享同一个内核文件。
+构建日志为 `build/smoke/hyp-ARCH-build.log`。运行日志例如 `hyp-arm32-smp-tcg.log`、`hyp-x86_64-smp-kvm.log`，禁用测试日志增加 `-disabled`。构建输出中的 `Kernel-only build complete:` 给出实际镜像路径，不要假定所有构建配置共享同一个内核文件。
 
 ARM32/AArch64 必须给 runner 传 `kernel.bin`，使 QEMU 按 raw Linux handoff 提供 DTB 与 bootargs；RV32/RV64/x86 使用 `kernel.elf`。LoongArch 构建额外设置 `UART_CMDLINE=y`，runner 等待 UART command prompt 后发送参数。
 
@@ -127,12 +127,12 @@ make -j8
 
 ```sh
 make ARCH=x86_64 BRINGUP=1 NR_CPUS=2 kernel-only -j8
-python3 kernel/arch/x86_64/hyp/check_vmx_bochs.py \
+python3 tools/probes/check_vmx_bochs.py \
   --bochs-dir PATH/Bochs-REL_3_0_FINAL/bochs --kernel PATH/kernel.bin \
-  --cpus 2 --output .kernel-build/vmx-bochs
-python3 kernel/arch/x86_64/hyp/check_vmx_bochs.py \
+  --cpus 2 --output build/vmx-bochs
+python3 tools/probes/check_vmx_bochs.py \
   --bochs-dir PATH/Bochs-REL_3_0_FINAL/bochs --kernel PATH/kernel.bin \
-  --cpus 2 --without-virtualization --output .kernel-build/vmx-bochs-disabled
+  --cpus 2 --without-virtualization --output build/vmx-bochs-disabled
 ```
 
 这里必须使用 `kernel.bin`，由 BIOS、最小 Multiboot loader 和 debugger 装载；无需 GRUB/rootfs。runner 分 4 KiB 装载以避开上游 Bochs 3.0 loadmem 多块地址递增问题，没有修改模拟器 CPU 实现。`--timeout` 默认 120 秒。成功后端名为 `x86-vmx`，仍要求三轮生命周期、NX/RO、抢占/STOP 和 SMP。日志 `serial.log`、`bochs.log`、`console.log` 及配置保存在 `--output` 下。 Bochs 的 ACPI 关机可能返回 1，runner 根据完整标记和关机记录裁决。这是 VMX/EPT 指令的软件 CPU 执行证据，没有测得 Intel 实机性能或稳定性。
@@ -252,9 +252,9 @@ LoongArch 后端默认不可用，未来 LVZ 硬件实验需显式传`a20.lvz_ex
 无需模拟器的相关检查：
 
 ```sh
-python3 -m unittest tools.tests.test_hyp_s2 tools.tests.test_hyp_backend_contract \
-  tools.tests.test_arch_boundary tools.tests.test_a20_trim -v
+python3 -m unittest tests.tools.tests.test_hyp_s2 tests.tools.tests.test_hyp_backend_contract \
+  tests.tools.tests.test_arch_layout tests.tools.tests.test_a20_trim -v
 make check-trim-registry
 ```
 
-实际测试结果、最终镜像/日志 SHA-256 和尚未覆盖的物理板、虚拟中断控制器、完整 OS SMP、长稳范围见 [验证记录](09-smp-validation.md)。构建缓存与运行日志在 `.kernel-build/`，确认没有正在使用的进程并保存所需证据后，可删除自行创建的测试输出目录；无需删除其它实例、worktree 或开发任务的缓存。
+实际测试结果、最终镜像/日志 SHA-256 和尚未覆盖的物理板、虚拟中断控制器、完整 OS SMP、长稳范围见 [验证记录](09-smp-validation.md)。构建缓存与运行日志在 `build/`（内核在 `build/kernel/`、用户态在 `build/user/`、运行日志在 `build/smoke/`），确认没有正在使用的进程并保存所需证据后，可删除自行创建的测试输出目录；无需删除其它实例、worktree 或开发任务的缓存。

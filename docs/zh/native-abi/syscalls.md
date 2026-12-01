@@ -2,7 +2,7 @@
 
 A20OS Native ABI 是面向对象能力、统一句柄与异步事件驱动的新一代原生系统调用接口。与 Linux 兼容层（`abi/linux`）不同，Native ABI 基于面向对象权能模型（Capability-based Handle）、结构体版本协商（`a20_abi_header_t`）与显式异步事件分发机制构建。
 
-本文档是 Native ABI 的**总览参考手册与系统调用速查矩阵**，涵盖全架构调用约定、硬件陷入指令、参数传递规范、C 语言调用代码示例以及全量 178 个系统调用的详细说明。
+本文档是 Native ABI 的**总览参考手册与系统调用速查矩阵**，涵盖全架构调用约定、硬件陷入指令、参数传递规范、C 语言调用代码示例以及全量 188 个系统调用的详细说明。
 
 ---
 
@@ -22,7 +22,7 @@ A20OS Native ABI 是面向对象能力、统一句柄与异步事件驱动的新
   - [4.5 模式四：权能屏蔽与不可逃逸沙箱（Rights Attenuation）](#45-模式四权能屏蔽与不可逃逸沙箱rights-attenuation)
 - [5. 头文件与 SDK 组织](#5-头文件与-sdk-组织)
 - [6. 系统调用分区概览](#6-系统调用分区概览)
-- [7. 全量 178 个系统调用速查矩阵](#7-全量-178-个系统调用速查矩阵)
+- [7. 全量 188 个系统调用速查矩阵](#7-全量-188-个系统调用速查矩阵)
 
 ---
 
@@ -422,7 +422,7 @@ A20OS 在内核与用户态提供了分层的头文件支持：
 
 | 头文件路径 | 层次与说明 |
 |---|---|
-| [kernel/include/abi/native/syscall_nr.h](../../../kernel/include/abi/native/syscall_nr.h) | 内核系统调用号宏定义（`A20_SYS_*`，共 178 个） |
+| [kernel/include/abi/native/syscall_nr.h](../../../kernel/include/abi/native/syscall_nr.h) | 内核系统调用号宏定义（`A20_SYS_*`，共 188 个） |
 | [kernel/abi/native/syscall_table.def](../../../kernel/abi/native/syscall_table.def) | 内核系统调用 X-Macro 派发表 |
 | [user/liba20rt/a20_syscall.h](../../../user/liba20rt/a20_syscall.h) | 用户态全架构陷入指令与底层 `a20_syscall6` 辅助宏 |
 | [user/liba20rt/a20_types.h](../../../user/liba20rt/a20_types.h) | 用户态原生数据结构、参数结构体、错误码与状态宏定义 |
@@ -438,26 +438,26 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 |---|---|---|---|
 | `0x0000 - 0x00FF` | **Core** | 内核核心 ABI 查询、特性测试与实例绑定 | 6 |
 | `0x0100 - 0x01FF` | **Handle** | 句柄生命周期、权限控制、元数据与扩展属性 | 14 |
-| `0x0200 - 0x02FF` | **Task / Thread** | 进程/线程生命周期、调度策略、内存读写与信号检查 | 24 |
+| `0x0200 - 0x02FF` | **Task / Thread** | 进程/线程生命周期、调度策略、内存读写与信号检查 | 28 |
 | `0x0300 - 0x03FF` | **Memory** | VMO 虚拟内存对象、VMAR 映射区间与共享内存 | 12 |
-| `0x0400 - 0x04FF` | **Path / Filesystem** | VFS 路径操作、文件读写、目录遍历与文件系统挂载 | 24 |
-| `0x0500 - 0x051F` | **Event / IPC** | Channel 消息通道、Event Queue 异步事件监听 | 9 |
+| `0x0400 - 0x04FF` | **Path / Filesystem** | VFS 路径操作、文件读写、目录遍历与文件系统挂载 | 25 |
+| `0x0500 - 0x051F` | **Event / IPC** | Channel 消息通道、发送者凭证查询、Event Queue 异步事件监听 | 10 |
 | `0x0520 - 0x05FF` | **Cluster** | 集群节点自省、能力导出、互联路由与状态快照 | 7 |
-| `0x0600 - 0x06FF` | **Network** | 原生网络套接字创建、绑定、连接与数据报收发 | 10 |
-| `0x0700 - 0x07FF` | **Time** | 高精度单调时钟、挂钟与定时器管理 | 6 |
-| `0x0800 - 0x08FF` | **Security** | 命名空间沙箱创建、应用与安全上下文设置 | 4 |
+| `0x0600 - 0x06FF` | **Network** | 原生网络套接字创建、绑定、连接、peer creds 与数据报收发 | 11 |
+| `0x0700 - 0x07FF` | **Time** | 高精度单调时钟、挂钟、定时器管理与 MCU tickless idle | 7 |
+| `0x0800 - 0x08FF` | **Security** | 命名空间沙箱创建、应用、安全上下文设置与审计日志读取 | 5 |
 | `0x0900 - 0x09FF` | **Debug** | 调试附着、断点暂停、寄存器与内存观测 | 12 |
 | `0x0A00 - 0x0AFF` | **System** | 系统信息、硬件随机数、电源控制、注册表与 Kexec | 5 |
 | `0x0B00 - 0x0BFF` | **Sync** | 快速用户态互斥锁（Futex）与原子操作 | 3 |
-| `0x0C00 - 0x0CFF` | **Device** | 用户态驱动框架（MMIO 映射、IRQ 订阅、DMA 申请） | 12 |
+| `0x0C00 - 0x0CFF` | **Device** | 用户态驱动框架（MMIO 映射、IRQ 订阅、设备能力与 IOMMU DMA） | 18 |
 | `0x0D00 - 0x0DFF` | **Pager / Monitor** | 用户态分页异常代理与内核度量监控 | 5 |
-| `0x0E00 - 0x0EFF` | **Kernel Extension** | 内核 eBPF 风格原生扩展程序加载与拦截点挂载 | 5 |
-| `0x0F00 - 0x0FFF` | **Hypervisor / vCPU** | 原生轻量硬件虚拟机（RISC-V H / 虚拟化扩展）生命周期与 vCPU 控制 | 15 |
-| **总计** | | **共 17 个子系统分类** | **178** |
+| `0x0E00 - 0x0EFF` | **Kernel Extension** | 内核扩展程序加载与拦截点挂载 | 5 |
+| `0x0F00 - 0x0FFF` | **Hypervisor / vCPU** | 原生轻量硬件虚拟机生命周期与 vCPU 控制 | 15 |
+| **总计** | | **共 17 个子系统分类** | **188** |
 
 ---
 
-## 7. 全量 178 个系统调用速查矩阵
+## 7. 全量 188 个系统调用速查矩阵
 
 ### Core (0x0000)
 
@@ -524,7 +524,6 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x021A | `A20_SYS_task_self` | `int64_t task_self(void)` | 无参数 | 在当前 task 的句柄表中安装并返回自己的 THREAD handle；用于初始线程的 PI/优先级查询 |
 | 0x021B | `A20_SYS_task_suspend` | `int64_t task_suspend(a20_handle_t task)` | 纯标量 | 跨线程挂起；目标在 syscall/IRQ 返回安全点进入 STOPPED，`A20_HANDLE_NULL` 表示调用者 |
 | 0x021C | `A20_SYS_task_resume` | `int64_t task_resume(a20_handle_t task)` | 纯标量 | 恢复 CMSIS 挂起任务并重新入 RT 队列 |
-| 0x0706 | `A20_SYS_kernel_idle` | `int64_t kernel_idle(void)` | 无参数 | 单核 MCU tickless idle：调度器锁 + one-shot timer + WFI，返回实际经过 tick；SMP 返回 NOT_SUPPORTED |
 | 0x0216 | `A20_SYS_task_adopt` | `int64_t task_adopt(const a20_handle_t handles[6])` | 纯标量 | 接管当前 task 的 stdio/root/cwd/self 句柄，顺序固定 |
 | 0x0217 | `A20_SYS_task_checkpoint` | `int64_t task_checkpoint(int pid, const char *path, uint32_t path_len, uint32_t flags)` | 标量+指针 | 冻结单线程 task 并序列化寄存器/地址空间/fd 表为 A20CKPT1 镜像（见 docs/zh/kernel/kexec-hot-update.md） |
 | 0x0218 | `A20_SYS_task_restore` | `int64_t task_restore(const char *path, uint32_t path_len)` | 标量+指针 | restore-as-exec：以检查点镜像替换当前 task，成功不返回 |
@@ -595,6 +594,7 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0506 | `A20_SYS_channel_recv` | `int64_t channel_recv(a20_msg_recv_args_t *args)` | 结构体/指针 | 接收消息 |
 | 0x0507 | `A20_SYS_event_watch_fs` | `int64_t event_watch_fs(a20_handle_t dir, a20_handle_t queue, uint32_t mask, uint64_t user_data)` | 纯标量 | 当前为目录普通 watch 占位；路径过滤/VFS 事件源未实现 |
 | 0x0508 | `A20_SYS_channel_call` | `int64_t channel_call(a20_channel_call_args_t *args)` | 结构体/指针 | 融合 RPC：一次陷入完成发送请求 + 等待回复 |
+| 0x0509 | `A20_SYS_channel_peer_creds` | `int64_t channel_peer_creds(a20_peer_creds_args_t *out)` | 结构体/指针 | 读取端点最近一次 `channel_recv` 出队消息的发送者快照（pid/uid/euid/gid/egid/groups/caps）；无有效发送者快照时 `valid == 0` |
 
 ### Cluster (0x0520)
 
@@ -642,6 +642,7 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0703 | `A20_SYS_timer_cancel` | `int64_t timer_cancel(a20_handle_t timer)` | 纯标量 | 取消定时器 |
 | 0x0704 | `A20_SYS_clock_set` | `int64_t clock_set(uint32_t clock_id, a20_time_ns_t value)` | 纯标量 | 设置时钟（需 CAP_CLOCK_SET） |
 | 0x0705 | `A20_SYS_clock_resolution` | `int64_t clock_resolution(uint32_t clock_id, a20_time_ns_t *out)` | 标量+指针 | 查询时钟分辨率 |
+| 0x0706 | `A20_SYS_kernel_idle` | `int64_t kernel_idle(void)` | 无参数 | 单核 MCU tickless idle：调度器锁 + one-shot timer + WFI，返回实际经过 tick；SMP 返回 NOT_SUPPORTED |
 
 ### Security (0x0800)
 
@@ -653,6 +654,7 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0801 | `A20_SYS_ns_apply` | `int64_t ns_apply(a20_handle_t ns, a20_handle_t target)` | 纯标量 | 应用 namespace；proxy 一次原子切换 mnt/pid-for-children/user 并要求 `CAP_SYS_ADMIN`；network/独立 PID/device 返回 `A20_ERR_NOT_SUPPORTED`（见 [06-security.md](06-security.md) §7） |
 | 0x0802 | `A20_SYS_security_get_context` | `int64_t security_get_context(a20_security_context_t *out)` | 结构体/指针 | 查询安全上下文（身份/能力） |
 | 0x0803 | `A20_SYS_security_set_context` | `int64_t security_set_context(const a20_security_context_t *in)` | 结构体/指针 | 修改安全上下文 |
+| 0x0804 | `A20_SYS_security_audit_read` | `int64_t security_audit_read(a20_audit_read_args_t *args)` | 结构体/指针 | 读取内核安全审计环事件（要求初始命名空间 `CAP_AUDIT_READ` 或 `CAP_SYS_ADMIN`，同时报告 `lost` 丢弃计数） |
 
 ### Debug (0x0900)
 
@@ -713,11 +715,11 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 0x0C09 | `A20_SYS_device_alloc_dma` | `int64_t device_alloc_dma(uint32_t npages, a20_handle_t *out)` | 标量+指针 | 分配预物化连续 DMA heap（上限 64 页，帧清零） |
 | 0x0C0A | `A20_SYS_device_free_dma` | `int64_t device_free_dma(a20_handle_t h)` | 纯标量 | 释放 `device_alloc_dma` 分配的 DMA heap（需 `CONTROL`；先解 IOMMU 映射再释放 VMO） |
 | 0x0C0B | `A20_SYS_device_get_info` | `int64_t device_get_info(a20_device_info_args_t *args)` | 结构体/指针 | 按 bus/vendor/device/index 查设备：flags、devid、irq、MMIO 窗口与 IOMMU fault 计数；fault 记录由此拉取，不经中断投递 |
-| 0x0C0C | `A20_SYS_device_open` | `int64_t device_open(a20_device_open_args_t *args)` | 结构体/指针 | 从已发布设备创建能力句柄（`A20_OBJ_DEVICE_CAP`）；PCI 按 segment/vendor/device/index 选择，capability 全程保留 segment 用于 config、bus-master 与 IOMMU 路由；rights 限定 MMIO/IRQ/DMA/CFG 权限，句柄关闭或进程退出时撤销全部映射、IRQ 与 IOMMU 翻译 |
+| 0x0C0C | `A20_SYS_device_open` | `int64_t device_open(a20_device_open_args_t *args)` | 结构体/指针 | 从已发布设备创建能力句柄（`A20_OBJ_DEVICE_CAP`）；PCI 按 segment/vendor/device/index 选择，capability 全程保留 segment 用于 config、bus-master 与 IOMMU 路由，并持有 per-cap 互斥锁与 `owner_pid` 约束；句柄关闭或进程退出时撤销全部映射、IRQ 与 IOMMU 翻译 |
 | 0x0C0D | `A20_SYS_device_get_resource` | `int64_t device_get_resource(a20_device_resource_args_t *args)` | 结构体/指针 | 查询句柄上第 N 个指定类型资源（MMIO/IRQ），返回物理区间或 IRQ 与 flags |
-| 0x0C0E | `A20_SYS_device_map_resource` | `int64_t device_map_resource(a20_device_map_resource_args_t *args)` | 结构体/指针 | 将句柄授权的 MMIO 资源映射到调用者地址空间；不再依赖白名单裸物理地址 |
-| 0x0C0F | `A20_SYS_device_bind_irq` | `int64_t device_bind_irq(a20_device_bind_irq_args_t *args)` | 结构体/指针 | 把句柄授权的第 N 个 IRQ 绑定到 EventQ：内核安装 SIGNALED watch 并确认线路以解除屏蔽；注销或进程退出时取消 watch 并解绑 |
-| 0x0C10 | `A20_SYS_device_map_dma` | `int64_t device_map_dma(a20_device_map_dma_args_t *args)` | 结构体/指针 | 把 VMO 映射进设备的 IOMMU 域并返回设备可见 IOVA；无 provider 时失败，不回退裸 PA |
+| 0x0C0E | `A20_SYS_device_map_resource` | `int64_t device_map_resource(a20_device_map_resource_args_t *args)` | 结构体/指针 | 校验 `owner_pid == cap->owner_pid` 与权限后，将句柄授权的 MMIO 资源映射到调用者地址空间；不再依赖白名单裸物理地址 |
+| 0x0C0F | `A20_SYS_device_bind_irq` | `int64_t device_bind_irq(a20_device_bind_irq_args_t *args)` | 结构体/指针 | 在 `cap->lock` 保护与 `owner_pid` 校验下把句柄授权的第 N 个 IRQ 绑定到 EventQ：内核安装 SIGNALED watch 并持有 `eventq` 独立引用，直到注销/进程退出取消 watch 并 `unlisten` 后才释放队列；设备停止中拒绝新绑定 |
+| 0x0C10 | `A20_SYS_device_map_dma` | `int64_t device_map_dma(a20_device_map_dma_args_t *args)` | 结构体/指针 | 在 `cap->lock` 串行化保护下 attach 设备、启用 bus-master、检查重复 VMO 并把 VMO 映射进设备 IOMMU 域返回设备可见 IOVA；unmap 仅在硬件解映射成功后才摘除记录，无 provider 时失败，不回退裸 PA |
 | 0x0C11 | `A20_SYS_device_block_complete_instance` | `int64_t device_block_complete_instance(uint32_t instance, uint32_t n_done)` | 标量 | 按实例完成用户块后端请求，多个 udisk 实例互不消费对方的在飞配额 |
 
 ### Pager / monitor (0x0D00)

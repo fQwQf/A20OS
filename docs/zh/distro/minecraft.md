@@ -54,7 +54,7 @@ tools/a20 run minecraft-riscv64  -- GUI_MEDIA=build/minecraft/1.21.11-riscv64
 
 ## 验证方法
 
-`tools/tests/xfce-minecraft-smoke.sh` 是客体 QA 入口，只注入测试镜像副本的 labwc autostart，不进入生产自启动。默认使用独立的 `/root/.minecraft-qa`。需要实际操作客户端，脚本不能把进程存在或菜单截图当作游玩通过。
+`tests/tools/tests/xfce-minecraft-smoke.sh` 是客体 QA 入口，只注入测试镜像副本的 labwc autostart，不进入生产自启动。默认使用独立的 `/root/.minecraft-qa`。需要实际操作客户端，脚本不能把进程存在或菜单截图当作游玩通过。
 
 1. 启动可写测试镜像，进入 demo 世界；用 F3 核对 virgl、Java、CPU 和坐标。
 2. 移动玩家、打开背包，随后 Save and Quit to Title，再 Quit Game。

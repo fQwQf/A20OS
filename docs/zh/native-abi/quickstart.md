@@ -197,6 +197,6 @@ pub fn channel_create() -> Result<(ChannelEndpoint, ChannelEndpoint), Status> {
 ## 下一步
 
 走通了第一个 Channel 程序后，建议继续阅读以下进阶内容：
-* [Native ABI 系统调用参考手册](syscalls.md)：查阅 175 个原生系统调用的完整参数与返回值。
+* [Native ABI 系统调用参考手册](syscalls.md)：查阅 188 个原生系统调用的完整参数与返回值。
 * [IPC 与事件通知子系统](05-ipc.md)：深入学习 `event_queue` 统一事件轮询与类型化 Channel 约束。
 * [内存对象与映射模型](04-memory.md)：掌握 VMO 共享内存与零拷贝 IPC 的配合使用。

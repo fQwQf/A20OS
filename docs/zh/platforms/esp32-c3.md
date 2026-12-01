@@ -105,7 +105,7 @@ A20OS MCU READY
 a20>
 ```
 
-`help`、`info`、`heap`、`ticks`、`tasks`、`test`、`reboot` 是当前内核命令。启动自测和 `test` 会检查堆读写、同步与定时调度；启用抢占时，测试中的忙循环不主动让出 CPU，要求 worker 仍取得进展。命令不是完整 POSIX shell。日志保存于`.kernel-build/esp32-c3/console.log`。`TRAP cause=... pc=... addr=...` 或 panic 表示失败；只有镜像校验/写入成功而没有启动标记，不能记录为实机启动通过。
+`help`、`info`、`heap`、`ticks`、`tasks`、`test`、`reboot` 是当前内核命令。启动自测和 `test` 会检查堆读写、同步与定时调度；启用抢占时，测试中的忙循环不主动让出 CPU，要求 worker 仍取得进展。命令不是完整 POSIX shell。日志保存于 `build/kernel/esp32-c3/console.log`。`TRAP cause=... pc=... addr=...` 或 panic 表示失败；只有镜像校验/写入成功而没有启动标记，不能记录为实机启动通过。
 
 ## 模拟回归
 
@@ -123,13 +123,13 @@ tools/a20 test esp32-c3-qemu -- -j4
 make ARCH=riscv32 BOARD=esp32-c3 ABI=native check-esp32-c3-rom -j4
 ```
 
-其他宿主自行准备对应的 Espressif QEMU，并在上述命令尾部使用`ESP32C3_QEMU=/绝对路径/qemu-system-riscv32`（`tools/a20` 命令需放在 `--` 后）。普通发行版 QEMU 通常没有 `esp32c3` 模型。`esp32-c3-qemu` 经 `-kernel` 加载 ELF，`check-esp32-c3-rom` 则把已校验镜像置于模拟 Flash 的 `0x0`，从芯片 ROM 启动；后者必须观察 ROM 的 `load/entry`、内核自测和串口命令结果。日志分别为 `.kernel-build/smoke/esp32-c3-qemu.log` 与 `esp32-c3-rom.log`， ROM 检查另生成同名 JSON 报告，明确 `hardware_validated=false`。
+其他宿主自行准备对应的 Espressif QEMU，并在上述命令尾部使用`ESP32C3_QEMU=/绝对路径/qemu-system-riscv32`（`tools/a20` 命令需放在 `--` 后）。普通发行版 QEMU 通常没有 `esp32c3` 模型。`esp32-c3-qemu` 经 `-kernel` 加载 ELF，`check-esp32-c3-rom` 则把已校验镜像置于模拟 Flash 的 `0x0`，从芯片 ROM 启动；后者必须观察 ROM 的 `load/entry`、内核自测和串口命令结果。日志分别为 `build/smoke/esp32-c3-qemu.log` 与 `esp32-c3-rom.log`，ROM 检查另生成同名 JSON 报告，明确 `hardware_validated=false`。
 
 相关主机回归与工程门禁：
 
 ```sh
-python3 -m unittest tools.tests.test_esp32c3 tools.tests.test_a20_trim \
-    tools.tests.test_mcu_heap_backend
+python3 -m unittest tests.tools.tests.test_esp32c3 tests.tools.tests.test_a20_trim \
+    tests.tools.tests.test_mcu_heap_backend
 make check-manifests
 ```
 

@@ -13,7 +13,7 @@
 
 框架按发现、绑定、协议、资源、执行和部署组织。传统设备类与无 class 服务共用原生绑定模型；Linux ABI 与 Native ABI 位于消费适配边界。完整同步骨架只维护在核心模型中，异步骨架只维护在请求队列指南中，入门页按步骤引用它们。
 
-通用实现位于 `kernel/drivers/`，公共声明分布在 `kernel/include/drivers/` 与既有 `kernel/drivers/core/` 核心头；板级适配位于 `kernel/arch/<arch>/boards/`。generic 设备模块包装在 `kernel/drvmod/examples/`，构建账本见 `tools/mk/driver-sources.mk` 与 `driver-modules.mk`；新设备文件不会只因放入类目录就自动接入。
+通用实现位于 `kernel/drivers/`，核心模块按职责拆分至 `kernel/drivers/{core,dma,udriver,firmware,iommu,platform,tests}/`，公共声明统一收口于 `kernel/include/drivers/`（含 `core/`、`dma/`、`udriver/`、`firmware/`、`iommu/`、`platform/`、`tests/`、`rtc/` 等子目录）；板级适配位于 `kernel/arch/<arch>/boards/`。generic 设备模块包装位于 `kernel/drvmod/modules/`，探测/测试模块位于 `kernel/drvmod/probes/`（受 `DRIVER_PROBES` 门控）；构建账本见 `tools/mk/driver-sources.mk` 与 `driver-modules.mk`，新设备文件不会只因放入类目录就自动接入。
 
 ## 分类导航
 

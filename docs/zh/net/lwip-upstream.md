@@ -6,7 +6,7 @@
 git submodule update --init --depth 1 kernel/external/lwip-upstream
 make ARCH=x86_64 NR_CPUS=2 NET_STACK=lwip NET_LANES=1 \
   NET_ROLE=router OPT=-O3 CONFIG_UBSAN=0 kernel-only
-make NET_STACK=lwip check-net-backend-boundary
+make check-net-backend-host   # 需 tests/ 子模块：网络后端公共边界与接口宿主单测
 ```
 
 `NR_CPUS` 与协议执行并发度独立。原版强制 `NET_LANES=1`，多个应用 CPU 的 raw API 访问由核心锁串行化；IRQ 仍通过设备层推进。`NET_PROFILE=1` 也通过编译与组合预算检查。原版现为 hosted 默认；旧分叉仅作为 `native` 衍生协议实现维护。
@@ -17,7 +17,7 @@ make NET_STACK=lwip check-net-backend-boundary
 
 `net/backend.h` 定义创建、关闭、绑定、连接、收发、选项与接口控制分派（模块化`cycle/event/socket/opts/endpoint/iface/packet/obs`）。公共发送事务只观察 transport kind 的值快照，不借用 PCB 地址。公共队列以借用 reader 回调复制源数据，不知道 pbuf 布局，也不保留源引用；复制失败不会发布未完成的消息。接收地址/接口元数据跨边界按值复制。IPv6 raw 每报文选项使用同步发送的 PCB 值副本，不再由 Linux ABI 临时覆盖共享 PCB。
 
-地址配置为 A20OS 值类型；netlink 接口快照、地址/MTU 控制、packet socket、状态显示与等待推进经公共执行器分派。`socket/`、`control/` 与公共 socket 内部头不包含 lwIP 头或私有字段，由 `check-network-backend-boundary.py` 检查。virtio/e1000/rtl8139 IRQ 与 procfs 已通过公共执行器分派； TUN 已使用公共索引/同步借用接口，后续 BSD 还需实现自己的 packet/mbuf 与驱动桥；不能把这一阶段称为任意后端已可运行。
+地址配置为 A20OS 值类型；netlink 接口快照、地址/MTU 控制、packet socket、状态显示与等待推进经公共执行器分派。`socket/`、`control/` 与公共 socket 内部头不包含 lwIP 头或私有字段。virtio/e1000/rtl8139 IRQ 与 procfs 已通过公共执行器分派； TUN 已使用公共索引/同步借用接口，后续 BSD 还需实现自己的 packet/mbuf 与驱动桥；不能把这一阶段称为任意后端已可运行。
 
 ## 原版适配的能力差异
 

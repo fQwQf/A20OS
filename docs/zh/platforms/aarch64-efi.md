@@ -16,7 +16,7 @@ make ARCH=aarch64 BOARD=aarch64-efi ABI=linux \
      DRIVER_DEPLOYMENT=generic RAMFS_USER=1 NET_STACK=native kernel-only
 ```
 
-`tools/a20 boards` 可列出该目标。默认使用 UEFI loader 的通用分支；Surface 实例通过 `MACHINE_PROFILE=surface-laptop-7` 选择 GOP 采集、Wi-Fi MAC 注入和 Romulus 启动布局，运行期设备与资源仍由 `machine_profile` 发布。
+`tools/a20 boards` 可列出该目标。默认使用 UEFI loader 的通用分支（镜像打包目标统一为 `aarch64-uefi-image`）；`kernel/arch/aarch64/platform/early_drivers.c` 通过生成的 `early-list.h` 挂载 Early DriverStore。Surface 实例与 Legion (`x86_64`) 平行，通过 `MACHINE_PROFILE=surface-laptop-7` 及实例 `[rootfs]` 清单选择 GOP 采集、Wi-Fi MAC 注入与对应 `.a20drv` 模块，运行期设备与资源仍由 `machine_profile` 发布。
 
 ## 当前边界
 

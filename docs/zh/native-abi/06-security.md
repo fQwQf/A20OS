@@ -346,13 +346,13 @@ int64_t debug_map_memory(a20_handle_t dbg, uint64_t addr, uint64_t len, uint32_t
 
 ### 8.3 通道发送者凭证与服务 ACL
 
-`a20_channel_peer_creds` 返回内核在 send 时捕获的发送者快照：pid、uid/euid、gid/egid、主/补充组列表，以及 `cap_effective`/`cap_permitted`/`cap_ambient`。快照随消息保存，recv 把它复制到端点，因此共享端点上的不同发送者不会互相覆盖身份。svcmgr 从受保护清单 `/etc/a20/services.conf` 读取三种路由：`allow_uid`、`allow_gid`（匹配主组或任一补充组；组名在加载期按 `/etc/group` 的 `name:password:gid:members` 解析）、`allow_caps`（要求 effective 集包含指定掩码），任一匹配即通过。请求方无法伪造这些字段，`SO_PEERCRED`/`channel_peer_creds` 的值都来自内核任务凭证。
+`a20_channel_peer_creds` 返回内核在 send 时捕获的发送者快照：pid、uid/euid、gid/egid、主/补充组列表，以及 `cap_effective`/`cap_permitted`/`cap_ambient`。快照随消息保存，recv 把它复制到端点（`valid == 0` 表示尚无有效发送者快照，对应 uid/gid 字段为 `(uint32_t)-1`），因此共享端点上的不同发送者不会互相覆盖身份。存活任务若没有有效的不可变 `sec_cred` 快照（如快照链达到上限 256 或分配失败），`channel_send`/`channel_call` 直接 fail-closed 返回 `-A20_ERR_ACCESS`，禁止降级写入 `0`（root）。svcmgr 从受保护清单 `/etc/a20/services.conf` 读取三种路由：`allow_uid`、`allow_gid`（匹配主组或任一补充组；组名在加载期按 `/etc/group` 的 `name:password:gid:members` 解析）、`allow_caps`（要求 effective 集包含指定掩码），任一匹配即通过。请求方无法伪造这些字段，`SO_PEERCRED`/`channel_peer_creds` 的值都来自内核任务凭证。
 
 **Capability minting**：`A20_REG_OP_MINT_DIRECT` 在通过同样的服务准入后，由 svcmgr 复制服务端点、仅保留请求的 `A20_RIGHT_*` 交集，并附加 handle 级 temporal 预算（op 数 + TTL）。原句柄保留完整权利，只有接收方得到显式 transfer-rights 掩码；句柄的预算随 channel transfer 复制，不能刷新。客户端可用 `a20_registry_mint()` 预取后把 minted handle 放进 `task_spawn` 的 handle manifest 固定槽位，子进程无需运行期再查注册表。
 
 ### 8.4 安全审计读取
 
-`kernel/security/audit.c` 提供有界只读 ring，记录 `set*id`、`capset`、`setgroups`、`exec`、Landlock 拒绝，以及 mount/umount、module load/unload、kexec、敏感 ptrace、userns map 与 netfilter 变更。Native ABI 用 `security_audit_read (0x0804)`，Linux ABI 用扩展号 `SYS_a20_audit_read (926)` 读取；两者要求初始命名空间的 `CAP_AUDIT_READ` 或 `CAP_SYS_ADMIN`，因此主动清空能力的 euid 0 任务不能继续读取，而通过 ambient capability 获得 `CAP_AUDIT_READ` 的非 root 进程可以读取。事件身份取自不可变凭证快照；返回 `seq/timestamp/type/result/pid/uid/euid/loginuid/cap_effective/arg0/arg1`，并在 `lost` 中报告 ring 覆盖数量。`user/svc/auditd` 仅持 `CAP_AUDIT_READ`，把事件追加到 0600 的 `/var/log/a20-audit.log`（打不开时回退继承的串口句柄）；authd/login 的 `a20_auth_audit()` 也追加到同一文件，认证与内核敏感动作共享一个受保护时间线；ring 本身仍不做磁盘持久化、远端汇聚、签名或轮转，定位是本机内核安全事件的低开销追溯。
+`kernel/security/audit.c` 提供有界只读 ring，记录 `set*id`、`capset`、`setgroups`、`exec`、Landlock 拒绝，以及 mount/umount、module load/unload、kexec、敏感 ptrace、userns map 与 netfilter 变更。Native ABI 用 `security_audit_read (0x0804)`，Linux ABI 用扩展号 `SYS_a20_audit_read (926)` 读取；两者要求初始命名空间的 `CAP_AUDIT_READ` 或 `CAP_SYS_ADMIN`，因此主动清空能力的 euid 0 任务不能继续读取，而通过 ambient capability 获得 `CAP_AUDIT_READ` 的非 root 进程可以读取。事件身份取自不可变凭证快照；返回 `seq/timestamp/type/result/pid/uid/euid/loginuid/cap_effective/arg0/arg1`，并在 `lost` 中报告 ring 覆盖数量。`user/svc/auditd.c` 仅持 `CAP_AUDIT_READ`，把事件追加到 0600 的 `/var/log/a20-audit.log`（打不开时回退继承的串口句柄）；authd/login 的 `a20_auth_audit()` 也追加到同一文件，认证与内核敏感动作共享一个受保护时间线；ring 本身仍不做磁盘持久化、远端汇聚、签名或轮转，定位是本机内核安全事件的低开销追溯。
 
 ---
 

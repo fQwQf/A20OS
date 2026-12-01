@@ -123,9 +123,9 @@ typedef struct a20_idl_envelope_t {   // message ENVELOPE
 - 版本化常量与固定宽度 `message` 字段（生成结构体，wire layout 保持）；
 - 显式小端 wire 编解码：生成头给出每条消息的打包长度与字段偏移、目标字节序限制、仅对紧凑消息的 `_Static_assert`，并提供 `a20_idl_*_encode/decode`；`echod`/`svcman` 的收发字节改由这些 helpers 产生与解析，v1 字节不变；
 - 三条 host 侧回归：
-  - `tools/tests/test_a20idl.py`——生成器输出、wire 尺寸/偏移、拒绝路径，以及**用编译器验证**字节序限制（以 `-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__` 编译真实生成头，必须失败；无编译器时跳过），经 `make check-a20-tests` 运行；
-  - `tools/tests/test_a20_idl_wire.c`——v1 真实字节、codec 与旧结构体写法逐字节等价、echod 的长度/版本/size 忽略规则；
-  - `tools/tests/test_a20_idl_mixed.c` + `tools/tests/idl_mixed.idl`——**编译并运行**生成器对一条非紧凑 `{u8,u16,u32,u64}` 消息的输出，核对 encode/decode 的小端 golden 字节。后两条经 `make host-tests` 运行。字符串断言无法发现“生成出合法外观但编译不过的 C”（u8 字段曾经生成 `buf + OFF = src->f;`），只有编译过的测试能。
+  - `tests/tools/tests/test_a20idl.py`——生成器输出、wire 尺寸/偏移、拒绝路径，以及**用编译器验证**字节序限制（以 `-D__BYTE_ORDER__=__ORDER_BIG_ENDIAN__` 编译真实生成头，必须失败；无编译器时跳过），经 `make check-a20-tests` 运行；
+  - `tests/tools/tests/test_a20_idl_wire.c`——v1 真实字节、codec 与旧结构体写法逐字节等价、echod 的长度/版本/size 忽略规则；
+  - `tests/tools/tests/test_a20_idl_mixed.c` + `tests/tools/tests/idl_mixed.idl`——**编译并运行**生成器对一条非紧凑 `{u8,u16,u32,u64}` 消息的输出，核对 encode/decode 的小端 golden 字节。后两条经 `make host-tests` 运行。字符串断言无法发现“生成出合法外观但编译不过的 C”（u8 字段曾经生成 `buf + OFF = src->f;`），只有编译过的测试能。
 - 版本化请求/响应信封（见 1.4）；`smoke-native-rtcd` 双向验证；
 - svcmgr/echod 协议 IDL 化（`SVCMGR_REQ_ECHO/CRASH` 版本化消息替换裸 echo 与魔法字符串），echod 校验版本并忽略畸形消息而非误崩溃；`smoke-native-svc` 是对应运行入口，本次未运行；
 - `make check-a20-idl` 重生成并与当前工作树生成头比较。

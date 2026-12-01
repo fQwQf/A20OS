@@ -26,11 +26,10 @@
       "translation_sha256": "74c4227075f181f68af2ab34b07623a5d86f9406bbcfb2d0720e59c7b2196bf7"
     },
     "cluster/02-udp-demo": {
-      "model": "tencent/Hunyuan-MT-7B",
+      "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "request_template": "hunyuan-official-zh-en-v1",
-      "source_sha256": "7cf52d4d0fe391edd8d0bc1e9914c058c2560822191dd89417c8c76f4806dce5",
-      "translation_sha256": "c5422ef8fb24366540b4c1f12bb664e535bf021f36402ab6fec9d61995ce41e6"
+      "source_sha256": "72882f91a9dd32054420468e37567e9ae321b1217d7437f8400bb95ac8b99df6",
+      "translation_sha256": "7ed98a5e17d01b32e3faeb9d4476a1d5ebc5551736aa7cc35056ddee9663b07b"
     },
     "cluster/03-kernel-impl": {
       "model": "tencent/Hunyuan-MT-7B",
@@ -83,20 +82,20 @@
     "dev/build": {
       "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "source_sha256": "3060ef57f8a31961e7c182dbf54f4ca631ceded1f7917f38ab2e172d11a9c889",
-      "translation_sha256": "4ae1dc709d865adcd12e2d2090c2fb8d1d4cbdb38f81566ce395f0d228112d36"
+      "source_sha256": "f4e2641e033b2ef511f8a4c9aeddf749bcfcd8e4e1d5a9af1c133dab7ceaa711",
+      "translation_sha256": "d70ae4584f69b1afce89ccf3526461ac202ef5648d3ed214d24daa725301bf10"
     },
     "dev/test-submodule": {
       "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "source_sha256": "11f94bfcf12815d099637f15b096cc77bffed038be447010526e149a88d8c908",
-      "translation_sha256": "1ce35c9bbd3b984d6950563607941c46554624ce962e64c04736bafe4223e8f9"
+      "source_sha256": "d7379f21d74167d3193d3c2f41502f44dc751ee08a00d6720f92eb190ad6b470",
+      "translation_sha256": "fa7a37aaace9cf024817caf14d5b1ec4e827fdc5095aca73fdb85a53efa3d5fd"
     },
     "dev/userland-submodules": {
       "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "source_sha256": "3ef89ebc08d8516991301c755f63f951c7f0961ae8fe5244a30389390ecde582",
-      "translation_sha256": "670ffe2ec976c3f8386942fb36afb16b23de81231a24caf24b43c67decaf2276"
+      "source_sha256": "3a1bae0c2aec2a603f08685ed32904d2cdca33650395b78f6f340e960a36f7f6",
+      "translation_sha256": "60ca5c042eb3bbc1ace5378ef17ba0eb1403026a32dd63dcb97435a2ab1122f4"
     },
     "distro/minecraft": {
       "model": "tencent/Hunyuan-MT-7B",
@@ -113,11 +112,10 @@
       "translation_sha256": "2f4dce993387ea878cec945d4b6ea7c23e12e03f924f01d534b2628007a0a65a"
     },
     "drivers/README": {
-      "model": "tencent/Hunyuan-MT-7B",
+      "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "request_template": "hunyuan-official-zh-en-v1",
-      "source_sha256": "74f61db26e7f40b4a834425ec1d3350d5aa68a5e0a75d2c7728b66354bbfb10e",
-      "translation_sha256": "5ef0f92f485315aa9767d5a78a4f5ce11fc7bb7e8ca6c07c4c551847cfc313ac"
+      "source_sha256": "60ada7edfda69c40f18cc8512cd160e9f4f3e70d8f98f52e83ffb7900d2197a3",
+      "translation_sha256": "7ed1057254b21cef9cfdb252162694f4ccc538479f819bf45ef54edaf1157364"
     },
     "drivers/classes/display": {
       "model": "tencent/Hunyuan-MT-7B",
@@ -134,11 +132,10 @@
       "translation_sha256": "c8e19c77723def3387c6c21ea3e8ca55fce0b6d3b0ff4c5d89c033b1d4531e76"
     },
     "drivers/guide/deployment-profiles": {
-      "model": "tencent/Hunyuan-MT-7B",
+      "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "request_template": "hunyuan-official-zh-en-v1",
-      "source_sha256": "9767e28cec47df1261ed61a2b6dfd39e4323b80acab7c5c23655132943154fda",
-      "translation_sha256": "106347e286002184f92ba3826eedf8ec19cfc348659735dc3b0ad461f2d0a9ca"
+      "source_sha256": "09d98980d7e66707c13b2234192c5d1644331c741e64cd4f06eb5c20d8b9a6d9",
+      "translation_sha256": "7c0ce1f5a9cf91cf7f1f19af4fbdf7edf6c2fd368d973939c9d34f2ca7222491"
     },
     "fs/README": {
       "model": "tencent/Hunyuan-MT-7B",

@@ -37,7 +37,7 @@ BusyBox 1.37.0 由固定 SHA-256 的上游源码归档构建；普通 MMU 精简
 
 ```sh
 make check-upgrade-userland-smokes
-python3 -m unittest discover -s tools/tests -p test_riscv32_linux_abi.py -v
+python3 -m unittest discover -s tests/tools/tests -p test_riscv32_linux_abi.py -v
 make -C user ARCH=riscv32 stock-musl-abi
 ```
 

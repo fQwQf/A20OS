@@ -218,6 +218,7 @@ nav:
     - platforms/d1s-f133
     - platforms/ox64
     - platforms/esp32-c3
+    - platforms/hi3861
     - platforms/m0sense-bl702
   - section: arm-aarch64-platforms
     children:
@@ -229,10 +230,8 @@ nav:
     - platforms/rk3588
     - platforms/rk3328
     - platforms/sun50i-h616
-    - platforms/huawei-ct5100
     - platforms/lichee-pi-zero
     - platforms/stm32f103-port
-    - platforms/hi3861
   - section: loongarch-platforms
     children:
     - platforms/2k1000
@@ -241,6 +240,7 @@ nav:
     children:
     - platforms/x86_64-pc
     - platforms/j1900
+    - platforms/huawei-ct5100
     - platforms/virtualbox
     - platforms/virtualbox-x86_64
     - platforms/virtualbox-aarch64

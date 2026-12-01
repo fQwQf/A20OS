@@ -32,7 +32,7 @@ Rust 的安全契约在一把 irqsave 锁之下强制执行。序号映射是非
 
 ## 验证与剩余限制
 
-本模块的 host 测试用仅测试用的内核原语桩驱动真实的 Rust 入口点；独立测试是`kernel/security/keyring_host_test.sh`。脚本在仓库外部的构建租约存在时用它串行化编译，否则直接调用 `rustc --test`，因此在没有该租约的 checkout 中也能运行。
+本模块的 host 测试用仅测试用的内核原语桩驱动真实的 Rust 入口点；独立测试是 `tools/security/keyring_host_test.sh`。脚本在仓库外部的构建租约存在时用它串行化编译，否则直接调用 `rustc --test`，因此在没有该租约的 checkout 中也能运行。
 
 guest 验证在 QEMU SMP=2 下通过真实 Linux syscall 调用 Rust 实现，覆盖 add/read/describe/ search 成功路径、属主/能力拒绝、过期、link/unlink、非法与边界输入，以及资源释放。自包含的`/bin/keyring_rust_test` 验收场景只有在以下检查全部满足之后才打印 `KEYRING_RUST: PASS`：替换保留 key 序号；直接与嵌套 search 以及 read/describe 返回预期值；非特权子进程无法修改父进程的 key；过期返回`EKEYEXPIRED`；重复/缺失成员行为以及直接环与三环成环的拒绝都正确；旧 ring/key 在被继承的子进程持有期间保持可索引，并在最后一次 unlink 或子进程退出之后被回收；超长/空/缺失目标输入返回既有错误。当前`user_strncpy` 契约会把字符串静默截断到 `max - 1` 字节并补 NUL，因此 guest 检查超长的 key type 能在其截断后的拼写下被搜到，并用另一个非法指针触发 `-EFAULT`。它不把这个 helper 行为当作 Linux 理想的长名字语义。
 

@@ -159,7 +159,7 @@ IPI 是通知，不是调度决定。handler 只确认通知和建立 acquire �
 
 ### 4.1 内核态抢占点（CONFIG_KERNEL_PREEMPT）
 
-hosted 架构默认开启；MCU profile（armv7m 的 PendSV 协作模型）不编入。内核态任务在长 syscall 里不再独占 CPU 到 syscall 返回：`kernel_trap_handler()` 的 IRQ 分支处理完`arch_handle_irq()` 后，`kernel_preempt_at_irq_return()` 在全部条件满足时直接`proc_yield()` 切换——need_resched 未决、当前任务非 idle 且为 RUNNING、`preempt_allowed()`（per-CPU 抢占计数为 0 且不在 hardirq 中）、被中断上下文中断是开的（各架构钩子 `ARCH_IRQ_WAS_ENABLED_IN_TRAP(ctx)` 读保存的状态寄存器：x86_64 `rflags.IF`、riscv `sstatus.SPIE`、aarch64 `SPSR.I`、loongarch `PRMD.PIE`、arm32 `CPSR.I`、ppc64le `SRR1.MSR.EE`；缺钩子的 hosted 构建是编译错误而非静默禁用）。
+hosted 架构默认开启；MCU profile（armv7m 的 PendSV 协作模型）不编入。内核态任务在长 syscall 里不再独占 CPU 到 syscall 返回：`kernel_trap_handler()` 的 IRQ 分支处理完 `arch_handle_irq()` 后，`kernel_preempt_at_irq_return()` 在全部条件满足时直接 `proc_yield()` 切换——need_resched 未决、当前任务非 idle 且为 RUNNING、`preempt_allowed()`（per-CPU 抢占计数为 0 且不在 hardirq 中）、被中断上下文中断是开的（各架构钩子 `ARCH_IRQ_WAS_ENABLED_IN_TRAP(ctx)` 读保存的状态寄存器：x86_64 `rflags.IF`、riscv `sstatus.SPIE`、aarch64 `SPSR.I`、loongarch `PRMD.PIE`、arm32 `CPSR.I`；缺钩子的 hosted 构建是编译错误而非静默禁用）。
 
 恢复路径不需要任何新汇编：内核态 trap 落在被中断任务自己的内核栈上，被抢占任务的 kstack 自底向上叠着 `[被中断内核帧][IRQ 帧][trap_context][handler 帧][sched() 帧]`，`__switch` 切回后从 `sched()` 返回、沿中断尾声 iret/eret/sret 回到断点——与 syscall 中阻塞的既有路径同构。
 
@@ -268,14 +268,13 @@ PID lookup 必须使用 `proc_find_get()`，并以 `proc_put()` 配对。以下�
 静态与运行时入口：
 
 ```bash
-make check-doc-test-gates
-make check-proc-step8-local
-make check-proc-step8
+make check                      # 主仓轻量门禁（manifests + test + honesty-policy + security-host）
+make check-proc-wait-window     # 需 tests/ 子模块：wait/exit 窗口并发门禁
+make check-wait4-controller     # 需 tests/ 子模块：wait4 控制流与唤醒门禁
+make check-tg-leader-lifetime   # 需 tests/ 子模块：thread-group leader 生命周期门禁
 ```
 
-`check-proc-step8-local` 定义双架构 debug 单核/release 八核累计压力矩阵；`check-proc-step8` 是其聚合别名。目标定义不等于 HEAD 已通过；当前结果必须查看与同一提交匹配的日志。单项契约和故障定位见 [testing-gates.md](../testing-gates.md)，`archive/*-audit.md` 是历史阶段证明快照。
-
-`check-doc-test-gates` 是包含构建和多个 QEMU runtime smoke 的广泛聚合目标，可能耗时较长；它不是单纯的文档静态检查。
+主仓 `make check` 运行秒级宿主检查；`check-proc-wait-window` 等进程/调度扩展门禁与 QEMU `smoke-sched-stress` 位于 `tests/` 可选测试子模块（聚合入口 `make check-integration-host` / `make full-host-tests`）。目标定义不等于 HEAD 已通过；当前结果必须查看与同一提交匹配的日志。单项契约与构建/测试入口见 [testing-gates.md](../testing-gates.md)，`archive/*-audit.md` 是历史阶段证明快照。
 
 ## 12. 与 EEVDF 调度器设计文档的分工
 

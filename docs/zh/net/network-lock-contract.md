@@ -34,9 +34,9 @@ TX(netif tx-frame guard) -> CT guard (released) -> driver send callback
 
 - **global shared-domain 分片 0**：ARP/ND6 cache、conntrack 表、UDP autobind 和 TCP ISS 使用 `NULL` key 的 shared guard，因此都落在同一分片。它们要么是真正的全局对象（ARP cache、conntrack 表），要么是没有对象可散列的单次编号生成器（autobind、ISS）。拆成每 lane 一份会改变语义，而不是提高并行度。热包在这些 guard 内只做有界查表/更新，不做分配、I/O 或阻塞。
 - **loopback**：回环交付仍在 control barrier 下排空（本地 fast path，不经过设备）。它不是外部数据面的一部分；把它移到每 lane 队列属于独立设计，不在 1.0 承诺内。
-- **e1000 / rtl8139 中断入口**：仍取完整 control barrier，而 virtio 已改走 ingress lock。这是驱动拥有的路径（`kernel/drivers/net/`），不在本包可改范围；已作为跨领域项报告给 drivers。virtio 是 1.0 的主要数据面，其 ingress 顺序由`tools/net/check_lwip_concurrency_wiring.py` 静态门禁保护。
+- **e1000 / rtl8139 中断入口**：仍取完整 control barrier，而 virtio 已改走 ingress lock。这是驱动拥有的路径（`kernel/drivers/net/`），不在本包可改范围；已作为跨领域项报告给 drivers。virtio 是 1.0 的主要数据面，其 ingress 顺序由 `tests/tools/net/check_lwip_concurrency_wiring.py`（需 `tests/` 子模块）静态门禁保护。
 
-运行时死锁/误用边界由以下 panic 强制，均由`make check-honesty-policy` 的 `lwip-concurrency-wiring` 静态门禁配套：
+运行时死锁/误用边界由以下 panic 强制，可配合 `tests/tools/net/check_lwip_concurrency_wiring.py` 静态接线门禁校验：
 
 | 违规 | 位置 | 结果 |
 | --- | --- | --- |
@@ -199,7 +199,7 @@ claim 本身**不是 `spinlock_t`**，是一个普通原子标志，`core/lock.h
 1. **记录持有者 CPU，而不是布尔量。** `a20_lwip_lock()` 在取到锁时写入`g_lwip_lock_owner = cpu_current_id()`（`kernel/net/backends/lwip/lwip_stack.c:634-635`），`a20_lwip_unlock()` 写回 `A20_LWIP_LOCK_UNOWNED`（`:642-643`；常量定义在 `:84`，变量在 `:87`，整块都在 `#if CONFIG_NET_LOCK_ASSERT` 之内）。**不用布尔量的理由**：布尔量回答的是"这个标志置位了吗"，而别的 CPU 持有锁时它在每个 CPU 上都是真——恰好会放行断言要抓的那种情况。CPU id 才能回答"是不是**我**"。
 2. **宏映射到一个会 panic 的函数。** `kernel/net/backends/lwip/port/lwipopts.h:298-304` 把`LWIP_ASSERT_CORE_LOCKED()` 映射到 `a20_lwip_assert_core_locked(site)`（未开开关时仍然是空宏，`:303`），`site` 取宏展开点上的 `__builtin_return_address(0)`——也就是"未持锁运行的那个 lwIP 函数"。panic 之前先把 site 记进 `g_lwip_lock_sites[]`（`lwip_stack.c:760-773`，记站点逻辑在 `:726-739`），这样即使 panic 的输出被截断，也知道是哪些调用点在违约。
 3. **arm 时机。** 断言在 `a20_lwip_init()` 结束时才 arm（`lwip_stack.c:612-615`，`__atomic_store_n(&g_lwip_lock_armed, 1, __ATOMIC_RELEASE)`）。**arm 之前断言是 no-op**：lwIP 自己的 `lwip_init()` / `netif_add()` / `netif_init()` / `dhcp_start()` 链是在 `a20_lwip_init()` 内部跑的，那里没有 A20OS 的锁。实现上是一条提前返回（`lwip_stack.c:767-768`），**在 `a20_lwip_note_lock_violation()`之前**，所以引导期的命中连 `violations` 都不加——23 次已知 init 命中与真实违规不共用一个计数器，那行输出才不是噪声。探针在引导期实测到 **23 次命中、8 个不同返回地址**（`netif_init`、`netif_add`、`lwip_init`、`netif_add_ip6_address`、`a20_lwip_init`、`a20_lwip_loopif_init_cb` 等），对它们 panic 会让**每个配置启动即死**。arm 之后才是"一次违规即 panic"，而不是只计数——计数型信号会被当成噪声，而这条契约的全部价值在于"违反必须停下来"。
-4. **开关。** 以上全部在 `CONFIG_NET_LOCK_ASSERT` 之下（`net_profile.h:44-45`，`#ifndef` 兜底默认 0）。打开它会让 tcp.c 里那 42 处断言**从空操作变成 panic**（`kernel/external/lwip/src/core/tcp.c` 内 `LWIP_ASSERT_CORE_LOCKED()` 出现 42 次，`grep -c` 实测），所以只在排查 `net-lanes.md` 那条 flake 时开，不进任何常规构建。
+4. **开关。** 以上全部在 `CONFIG_NET_LOCK_ASSERT` 之下（`net_profile.h:44-45`，`#ifndef` 兜底默认 0）。打开它会让 tcp.c 里那 44 处断言**从空操作变成 panic**（`kernel/net/backends/native/protocol/src/core/tcp.c` 内 `LWIP_ASSERT_CORE_LOCKED()` 出现 44 次，`grep -c` 实测），所以只在排查 `net-lanes.md` 那条 flake 时开，不进任何常规构建。
 
 ### 可见性
 
@@ -229,17 +229,17 @@ lwIP 侧那套把契约变成可执行代码之后，net 锁侧还只有散文�
 上游的断言集中在 pbuf 列表/计时器与 TCP 内部函数上，**不覆盖**应用直接调用的裸入口。`7d217d3fd` 在 `tcp.c` 补了 7 个此前完全没有断言的入口，把探针盲区变成覆盖区（上游此处也没有断言，纯新增）。当前树里它们各自的函数起始行是：
 
 ```text
-tcp_slowtmr()            tcp.c:1528        tcp_fasttmr()            tcp.c:1641
-tcp_process_refused_data tcp.c:1676        tcp_alloc()             tcp.c:1990
-tcp_new()                tcp.c:2116        tcp_new_ip_type()       tcp.c:2135
-tcp_netif_ip_addr_changed tcp.c:2531
+tcp_slowtmr()            tcp.c:1637        tcp_fasttmr()            tcp.c:1725
+tcp_process_refused_data tcp.c:1762        tcp_alloc()             tcp.c:2096
+tcp_new()                tcp.c:2222        tcp_new_ip_type()       tcp.c:2241
+tcp_netif_ip_addr_changed tcp.c:2648
 ```
 
-外加 `tcp_trigger_input_pcb_close()`（`tcp_in.c:2111`）。
+外加 `tcp_trigger_input_pcb_close()`（`tcp_in.c:2186`）。
 
-`tcp_abort()` 本树已包含断言（`kernel/external/lwip/src/core/tcp.c:660`；转发给 `tcp_abandon(pcb, 1)`，后者在 `:590` 亦包含断言）。
+`tcp_abort()` 本树已包含断言（`kernel/net/backends/native/protocol/src/core/tcp.c:695`；转发给 `tcp_abandon(pcb, 1)`，后者在 `:620` 亦包含断言）。
 
-> 分歧登记在 `kernel/external/lwip/DIVERGENCE.md`：lwIP 侧未改上游语义，改的是 `lwipopts.h` 的宏映射，以及上面这 7 个入口前插入的断言语句。
+> 分歧登记在 `kernel/net/backends/native/protocol/DIVERGENCE.md`：lwIP 侧未改上游语义，改的是 `lwipopts.h` 的宏映射，以及上面这 7 个入口前插入的断言语句。
 
 ## conntrack 与 NAT 用哪把锁
 

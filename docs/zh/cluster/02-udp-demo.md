@@ -6,12 +6,12 @@
 
 ```bash
 make check-cluster-udp
-python3 tools/cluster/check-cluster-udp.py --faults --restart
+python3 tests/tools/cluster/check-cluster-udp.py --faults --restart
 ```
 
 脚本自动构建 `ARCH=riscv64 BRINGUP=1 RAMFS_USER=1 DRIVER_DEPLOYMENT=embedded`，从 Makefile 取得 QEMU 参数，安装 virtio-net 并配置 guest 地址 `10.0.3.2/24`和 `10.0.3.3/24`。嵌入驱动配置必不可少：只有泛用内核而没有 NIC 模块时不能把未绑定网卡造成的失败归咎于集群握手。
 
-宿主 L2 UDP 端口自动分配，guest CL 端口为 44020。默认日志目录为`.kernel-build/cluster/udp`，可用 `--log-dir` 改写。`--skip-build` 使用当前产物。脚本只清理自己创建的 QEMU 进程和 socket，不查杀其他实例。
+宿主 L2 UDP 端口自动分配，guest CL 端口为 44020。默认日志目录为 `build/cluster/udp`，可用 `--log-dir` 改写。`--skip-build` 使用当前产物。脚本只清理自己创建的 QEMU 进程和 socket，不查杀其他实例。
 
 ## 2. 验收内容
 

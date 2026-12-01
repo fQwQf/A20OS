@@ -30,32 +30,43 @@ make -j4 smoke-quickstart
 
 ## 3. 通过测试门禁
 
-纯文档修改建议直接运行 `make check-docs`（或逐项执行 `python3 tools/docs/format_markdown.py --check`、`python3 tools/docs/check_doc_citations.py` 与 `python3 tools/docs/check_doc_nav.py`）检查排版换行、代码行号引用、导航全量覆盖与死链/锚点；无需为措辞修改重跑完整 OS。代码修改按影响范围运行以下门禁及子系统用例，发布候选执行完整适用矩阵，详细说明见 [docs/testing-gates.md](testing-gates.md)：
+纯文档修改建议直接运行 `make check-docs`（或逐项执行 `python3 tools/docs/format_markdown.py --check`、`python3 tools/docs/check_doc_citations.py`、`python3 tools/docs/check_doc_nav.py` 与 `python3 tools/docs/doc_translator.py --check`）以及 `make test-doc-tools`（需 `mkdocs` 依赖）检查排版换行、代码行号引用、导航全量覆盖、死链/锚点与译文索引状态；无需为措辞修改重跑完整 OS。
+
+代码修改先运行主仓内置门禁（不依赖 `tests/` 子模块），发布候选再结合 `tests/` 运行完整适用的构建与 QEMU 矩阵，详细说明见 [docs/zh/testing-gates.md](testing-gates.md)：
 
 ```bash
-# 构建矩阵
+# 主仓快速聚合门禁（manifests + selftests + honesty-policy + security-host）
+make check
+
+# 多架构构建矩阵（内核 + 用户态）
 make check-build-matrix
 
+# 以下集成门禁需先初始化 tests/ 子模块（git submodule update --init tests）
 # 基础 bring-up smoke；必须正常关机，timeout 失败，不验证 syscall
 make smoke-riscv64
-
-# 广泛聚合门禁；包含构建和 QEMU runtime，可能耗时较长
-make check-doc-test-gates
+# 验证 Linux 系统调用
+make smoke-abi-linux
 ```
 
-需要验证 Linux 系统调用时运行 `make smoke-abi-linux`；`smoke-riscv64` 只是 `BRINGUP=1` 启动检查。`check-doc-test-gates` 也不是快速的纯文档检查，请为其传递依赖中的构建和 QEMU smoke 预留时间。
-
-如果修改了具体子系统，再运行对应门禁：
+`smoke-riscv64` 只是 `BRINGUP=1` 启动检查，需要验证 Linux 系统调用时运行 `make smoke-abi-linux`。如果修改了具体子系统，按影响范围运行主仓或 `tests/` 下的对应门禁：
 
 ```bash
-make check-mm-lock-model          # 内存管理
-make check-vfs-abstraction        # 文件系统
-make check-abi-boundary           # ABI 边界
-make check-native-abi-coverage    # 新增 A20_NATIVE_SYSCALL 时（登记表/编号表/文档要对齐）
-make check-abi-config-guard       # 改动 CONFIG_ABI_* 守卫写法时
-make check-driver-core-model      # 驱动
-make check-io-progress-model      # I/O 进展
-make check-concurrency-foundation # 并发
+# 主仓直接提供
+make check-honesty-policy          # 安全/诚实性否定不变量及其 --self-test 回归
+make check-security-host           # C auth/DAC 与 Rust 安全策略宿主单测
+make check-manifests               # 实例、驱动组件、剪裁与烧录注册表一致
+make check-x86-drvmod-isa          # x86 drvmod 模块 ISA 检查
+make check-driver-dma-paths        # 禁止驱动数据路径裸用 va_to_pa()
+
+# 需初始化 tests/ 子模块后可用
+make check-abi-boundary            # Linux syscall 覆盖表与登记表一致
+make check-drm-abi                 # DRM ioctl 号与线布局对照 Linux UAPI
+make check-pc-drivers              # 可复用 PC 驱动生命周期宿主单测
+make check-firmware-model          # 固件/总线/IOMMU 模型宿主单测
+make check-pt-mcs-preempt-window   # 页表 MCS 锁抢占窗口检查
+make check-proc-wait-window        # proc_wait4 注册/唤醒竞态窗口检查
+make check-slab-cpu-window         # per-CPU slab 窗口并发检查
+make check-integration-host        # tests/ 宿主侧集成门禁聚合入口
 ```
 
 ### 3.1 文档里的行号引用
@@ -69,7 +80,7 @@ python3 tools/docs/check_doc_citations.py --verbose   # 引用检查，并列出
 
 它**故意**只做能精确判定的那一半：范围是否有效。它不判断"第 123 行是否还在说那句话"——那需要读者而不是正则；假装能判定，只会得到一个天天喊狼来了、最后被人加 `--no-verify` 关掉的门禁。三类条目会被跳过并计数，不会让门禁失败：指向仓库外的上游源码（mesa、virgl、wlroots 等）、形如 `[foo.c:122] 某条日志` 的**引用的程序输出**（那是证据不是引用），以及 basename 在树内不唯一的引用（裸写的`trap.c` 无法区分 `kernel/core/trap.c` 和八个 arch 的 `trap.c`，猜错会让门禁误报）。
 
-`tools/docs/check_doc_citations.py` 顶部的 `KNOWN_MOVING` 列出暂时无法校验的文档，每条都写明原因（当前是 `feat/mm-complete` 正在重写 `kernel/mm/`，其中所有行号都会再动一次）。该分支合并后请从列表中删除对应条目——那一刻这些行号才稳定下来。
+`tools/docs/check_doc_citations.py` 顶部的 `KNOWN_MOVING` 可登记因大型分支正在大范围重写而暂时无法校验行号的文档，每条必须写明原因并在合入后清理；当前主线该列表为空。
 
 ## 4. 代码与注释规范
 
@@ -175,10 +186,10 @@ CI 通过后，维护者会进行代码审查。请根据评论修改，并确�
 
 ## 7. 提问
 
-有问题请先查看 [docs/testing-gates.md](testing-gates.md) 和 [docs/zh/dev/build.md](dev/build.md)。若仍未解决，请创建 GitHub Issue，标签选 `question`，并附上相关命令和日志。
+有问题请先查看 [docs/zh/testing-gates.md](testing-gates.md) 和 [docs/zh/dev/build.md](dev/build.md)。若仍未解决，请创建 GitHub Issue，标签选 `question`，并附上相关命令和日志。
 
 ## 注意
 
-- 不要直接修改 `docs/zh/testing-gates.md` 或 `docs/zh/dev/external-dependencies.md` 中的契约字符串，除非你的改动确实触及这些契约。
+- 改动门禁目标或外部依赖边界时，同步更新 `docs/zh/testing-gates.md` 与 `docs/zh/dev/external-dependencies.md`，不要将未经当前提交复跑证明的 PASS 结论写入长期文档。
 - 不要把 `ALLOW_UNVERIFIED_SMP=1` 作为默认门禁参数。只有 RISC-V64、AArch64、LoongArch64 和 x86_64 的同名 QEMU virt 板在 `Makefile` 的 SMP 白名单中；其他平台仅可在专门处理 SMP bring-up 的变更中使用该开关。
 - 提交前请执行 `make clean` 再运行一次关键门禁，避免旧产物造成误判。
