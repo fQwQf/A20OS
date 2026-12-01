@@ -13,7 +13,6 @@
 #include "surface_clocks.h"
 #include "drivers/i2c/geni-i2c.h"
 
-#ifdef CONFIG_SURFACE_GUI
 #define GCC_CLOCK_OFF (1U << 31)
 #define GCC_QUP1_VOTES (7U << 20)
 #define GCC_RCG 0x0c
@@ -193,4 +192,3 @@ static const driver_t geni_driver = {
     .remove = geni_remove,
 };
 DRIVER_REGISTER(geni_driver);
-#endif

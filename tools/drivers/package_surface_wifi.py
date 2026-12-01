@@ -31,7 +31,7 @@ def board_entries(path):
     image = path.read_bytes()
     with tempfile.TemporaryDirectory(prefix="a20-wcn-board-") as temporary:
         library = Path(temporary) / "board.so"
-        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-DCONFIG_SURFACE_DRIVERS",
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC",
                         "-I" + str(ROOT / "kernel/include"), "-I" + str(CHIP),
                         str(CHIP / "wcn7850_board.c"), "-o", str(library)], check=True)
         find = ctypes.CDLL(str(library)).wcn7850_board_find

@@ -167,7 +167,7 @@ void arch_kernel_wx_finalize(void)
         l2[i] = arch_pte_block(dram_base + (paddr_t)i * PMD_SIZE,
                                A64_KFLAGS_DATA);
 
-#if defined(A64_UEFI_SURFACE) && defined(CONFIG_SURFACE_DRIVERS)
+#ifdef A64_UEFI_SURFACE
     /* Qualcomm cmd-db uses a noncacheable view of reserved firmware RAM.
      * Install one read-only alias as the boot RAM block is split. */
     const paddr_t db = SURFACE_AOP_CMD_DB_BASE;

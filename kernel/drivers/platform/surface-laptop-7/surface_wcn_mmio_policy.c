@@ -8,8 +8,6 @@
 #include "surface_pcie_smmu.h"
 #include "surface_pcie_smmu_regs.h"
 
-#ifdef CONFIG_SURFACE_DRIVERS
-
 resource_t wcn_resources[WCN_REGION_COUNT] = {
     [WCN_RAIL]    = {RES_MMIO, 0x0f1d6000, 0x0f1d6007, 0, "WCN 3.3V enable GPIO214"},
     [WCN_ENABLES] = {RES_MMIO, 0x0f174000, 0x0f175007, 0, "BT/WLAN enable GPIO116/117"},
@@ -212,5 +210,3 @@ bool surface_wcn_read_address(uintptr_t address)
     }
     return false;
 }
-
-#endif

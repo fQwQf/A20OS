@@ -85,7 +85,7 @@ def main():
         path = includes / filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
-    common = [args.cc, "-std=gnu11", "-g", "-O1", "-DCONFIG_SURFACE_DRIVERS",
+    common = [args.cc, "-std=gnu11", "-g", "-O1",
               "-I" + str(includes), "-I" + str(BOARD), "-I" + str(CHIP), "-I" + str(ROOT / "kernel/include"),
               "-I" + str(ROOT / "kernel"),
               "-I" + str(ROOT / "kernel/arch/aarch64/include"),

@@ -294,9 +294,9 @@ def validate_driver_selection(inst: Instance, entries: tuple[DriverComponent, ..
     early_names = set(early) if early is not None else {d.name for d in entries if inst.arch in d.early_arches}
     runtime = inst.rootfs.drivers or ()
     e: list[str] = []
-    if early is not None and (not early or inst.arch != "x86_64" or
+    if early is not None and (not early or inst.arch not in ("x86_64", "aarch64") or
                               inst.kernel.driver_deployment == "embedded"):
-        e.append("rootfs.early_drivers requires a nonempty x86_64 generic store")
+        e.append("rootfs.early_drivers requires a nonempty x86_64 or aarch64 generic store")
     for field, names in (("early_drivers", early or ()), ("drivers", runtime)):
         if len(set(names)) != len(names):
             e.append(f"rootfs.{field}: duplicate driver")

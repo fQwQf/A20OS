@@ -8,14 +8,12 @@
 #define EXPORT_SURFACE(symbol) {#symbol, (void *)symbol}
 static const struct drv_export surface_drv_exports[] = {
     EXPORT_SURFACE(surface_workers_ready),
-#ifdef CONFIG_SURFACE_DRIVERS
     EXPORT_SURFACE(surface_wcn_try_read32),
     EXPORT_SURFACE(surface_wcn_try_read64),
     EXPORT_SURFACE(surface_wcn_try_write32),
     EXPORT_SURFACE(surface_wcn_try_write64),
     EXPORT_SURFACE(wcn_registers),
     EXPORT_SURFACE(wcn_resources),
-#endif
 };
 
 int surface_drvmod_register(void)

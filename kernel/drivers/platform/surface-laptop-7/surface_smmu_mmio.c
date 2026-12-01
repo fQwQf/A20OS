@@ -24,7 +24,6 @@ __asm__(
     "    mov w0, #0\n"
     "    ret\n"
     ".size surface_smmu_try_read32, . - surface_smmu_try_read32\n"
-#ifdef CONFIG_SURFACE_DRIVERS
     ".global surface_usb_try_read32\n"
     ".type surface_usb_try_read32, %function\n"
     "surface_usb_try_read32:\n"
@@ -79,7 +78,6 @@ __asm__(
     "    mov w0, #0\n"
     "    ret\n"
     ".size surface_wcn_try_write64, . - surface_wcn_try_write64\n"
-#endif
     ".global surface_smmu_try_read64\n"
     ".type surface_smmu_try_read64, %function\n"
     "surface_smmu_try_read64:\n"
@@ -115,7 +113,6 @@ __asm__(
 
 extern const char surface_smmu_write32_pc[], surface_smmu_write64_pc[];
 extern const char surface_smmu_mmio_error[];
-#ifdef CONFIG_SURFACE_DRIVERS
 extern const char surface_wcn_write32_pc[], surface_wcn_write64_pc[];
 extern const char surface_usb_write32_pc[];
 
@@ -146,7 +143,6 @@ static bool surface_usb_probe_register(uintptr_t va, bool write)
     }
     return false;
 }
-#endif
 
 int arch_fixup_kernel_mmio(trap_context_t *ctx)
 {
@@ -160,7 +156,6 @@ int arch_fixup_kernel_mmio(trap_context_t *ctx)
     uintptr_t reg = TRAP_CTX_ARG0(ctx);
     if (!(esr & (1U << 10)) && arch_read_tval() != reg)
         return 0;
-#ifdef CONFIG_SURFACE_DRIVERS
     if (pc == (write ? (uintptr_t)surface_usb_write32_pc : (uintptr_t)surface_usb_try_read32)) {
         if (!surface_usb_probe_register(reg, write))
             return 0;
@@ -180,7 +175,6 @@ int arch_fixup_kernel_mmio(trap_context_t *ctx)
         TRAP_CTX_EPC(ctx) = (uintptr_t)surface_smmu_mmio_error;
         return 1;
     }
-#endif
     unsigned width;
     if (pc == (write ? (uintptr_t)surface_smmu_write32_pc : (uintptr_t)surface_smmu_try_read32))
         width = 4;

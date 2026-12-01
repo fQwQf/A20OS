@@ -21,6 +21,14 @@ kind = "uefi-image"
 variant = "world"
 
 [rootfs]
+early_drivers = [
+  "rtc", "virtio-blk", "virtio-scsi", "surface-keyboard",
+  "usb-storage", "usb-hub", "usb-hid", "xhci-platform", "surface-usb",
+]
+drivers = [
+  "surface-geni-i2c", "surface-i2c-hid", "surface-lid",
+  "surface-touchpad", "surface-wcn7850",
+]
 world = "xfce"
 world_size_mb = 2560
 

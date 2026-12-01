@@ -8,7 +8,6 @@
 #define SURFACE_WCN_ATU_WINDOWS (SURFACE_WCN_PCIE_ATU_SIZE / SURFACE_WCN_ATU_STRIDE)
 #define SURFACE_WCN_ATU_INBOUND_CTRL2 0x104U
 
-#ifdef CONFIG_SURFACE_DRIVERS
 #define SURFACE_WCN_PCIE_DBI_BASE 0x7c000000UL
 #define SURFACE_WCN_PCIE_DBI_SIZE 0x1000UL
 #define SURFACE_WCN_PCIE_BUS_NUMBERS 0x18U
@@ -40,6 +39,5 @@ int surface_wcn_try_read32(const volatile void *reg, uint32_t *value);
 int surface_wcn_try_write32(volatile void *reg, uint32_t value);
 int surface_wcn_try_read64(const volatile void *reg, uint64_t *value);
 int surface_wcn_try_write64(volatile void *reg, uint64_t value);
-#endif
 
 #endif

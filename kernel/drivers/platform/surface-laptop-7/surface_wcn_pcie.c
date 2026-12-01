@@ -9,8 +9,6 @@
 #include "surface_wcn_power.h"
 #include "wcn7850_reset.h"
 
-#ifdef CONFIG_SURFACE_DRIVERS
-
 #define PCI_COMMAND_STATUS SURFACE_WCN_PCI_COMMAND
 #define PCI_CLASS_REVISION 0x08
 #define PCI_HEADER_TYPE    0x0c
@@ -1244,5 +1242,3 @@ int surface_wcn_pcie_boot(struct wcn7850_bus *pcie, struct surface_wcn_power *po
         return -EBUSY;
     return inspect_pcie(pcie, power, firmware, length);
 }
-
-#endif

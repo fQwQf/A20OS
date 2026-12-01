@@ -159,8 +159,8 @@ $(error WIFI_RTW89=1 requires ARCH=x86_64 RAMFS_USER=1)
 endif
 endif
 ifeq ($(WIFI_WCN7850),1)
-ifneq ($(ARCH):$(MACHINE_PROFILE):$(DRIVER_DEPLOYMENT):$(RAMFS_USER):$(SURFACE_DRIVERS):$(RAMFS_DISTRO),aarch64:surface-laptop-7:generic:1:1:1)
-$(error WIFI_WCN7850=1 requires Surface Laptop 7, generic drivers, RAMFS_USER=1, SURFACE_DRIVERS=1 and RAMFS_DISTRO=1)
+ifneq ($(ARCH):$(MACHINE_PROFILE):$(DRIVER_DEPLOYMENT):$(RAMFS_USER):$(RAMFS_DISTRO),aarch64:surface-laptop-7:generic:1:1)
+$(error WIFI_WCN7850=1 requires Surface Laptop 7, generic drivers, RAMFS_USER=1 and RAMFS_DISTRO=1)
 endif
 endif
 ifeq ($(filter $(RAMFS_FASTFETCH),0 1),)
@@ -1102,17 +1102,7 @@ endif
 # Preserve established generic and STM32 output paths used by smoke, release,
 # flash, and QEMU runners. Options that change compiled code, including
 # embedded deployment and cooperative boot, get distinct output directories.
-BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter 1,$(KERNEL_SELFTESTS)),-selftests,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_RUNTIME_TEST))),-rt-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(PCI_APERTURE_TEST))),-pciap-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_BOOT_SELFTESTS))),-drvboot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(HYP_TEST))),-hyp-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(BOOT_SELFTEST))),-boot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(CLUSTER_SELFTEST))),-clx-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
-
-ifeq ($(SURFACE_GUI),1)
-BUILD_VARIANT := $(BUILD_VARIANT)-gui
-endif
-ifeq ($(SURFACE_DRIVERS),1)
-BUILD_VARIANT := $(BUILD_VARIANT)-surface-drivers
-endif
-ifeq ($(SURFACE_TOUCHPAD),1)
-BUILD_VARIANT := $(BUILD_VARIANT)-touchpad
-endif
+BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest,)$(if $(filter 1,$(RAMFS_DRIVER_TEST)),-drvtest,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter 1,$(KERNEL_SELFTESTS)),-selftests,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_RUNTIME_TEST))),-rt-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(PCI_APERTURE_TEST))),-pciap-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_BOOT_SELFTESTS))),-drvboot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(HYP_TEST))),-hyp-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(BOOT_SELFTEST))),-boot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(CLUSTER_SELFTEST))),-clx-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
 
 ifeq ($(NETFILTER_REWRITE_IMPL),rust)
 BUILD_VARIANT := $(BUILD_VARIANT)-nfrust
@@ -3778,24 +3768,20 @@ RAMFS_USER_PROGRAMS += sched_stress
 CFLAGS += -DCONFIG_RAMFS_RT_TESTS
 endif
 RAMFS_USER_BLOB_DIR := $(BUILD_DIR)/rootfs-user
-ifeq ($(SURFACE_GUI),1)
-ifneq ($(MACHINE_PROFILE):$(RAMFS_USER),surface-laptop-7:1)
-$(error SURFACE_GUI=1 requires the Surface Laptop 7 RAMFS)
+RAMFS_GUI_TEST ?= 0
+RAMFS_DRIVER_TEST ?= 0
+ifeq ($(RAMFS_GUI_TEST),1)
+ifneq ($(RAMFS_USER),1)
+$(error RAMFS_GUI_TEST=1 requires RAMFS_USER=1)
 endif
-CFLAGS += -DCONFIG_SURFACE_GUI
+CFLAGS += -DCONFIG_RAMFS_GUI_TEST
 RAMFS_USER_PROGRAMS += gui-test
 endif
-ifeq ($(SURFACE_DRIVERS),1)
-ifneq ($(MACHINE_PROFILE),surface-laptop-7)
-$(error SURFACE_DRIVERS=1 requires the surface-laptop-7 machine profile)
+ifeq ($(RAMFS_DRIVER_TEST),1)
+ifneq ($(RAMFS_GUI_TEST),1)
+$(error RAMFS_DRIVER_TEST=1 requires RAMFS_GUI_TEST=1)
 endif
-CFLAGS += -DCONFIG_SURFACE_DRIVERS
-endif
-ifeq ($(SURFACE_TOUCHPAD),1)
-ifneq ($(MACHINE_PROFILE):$(SURFACE_DRIVERS),surface-laptop-7:1)
-$(error SURFACE_TOUCHPAD=1 requires the Surface Laptop 7 drivers)
-endif
-CFLAGS += -DCONFIG_SURFACE_TOUCHPAD
+CFLAGS += -DCONFIG_RAMFS_DRIVER_TEST
 endif
 RAMFS_USER_BLOBS := $(addprefix $(RAMFS_USER_BLOB_DIR)/,$(addsuffix .o,$(RAMFS_USER_PROGRAMS)))
 RAMFS_USER_OBJCOPY_loongarch64 := -O elf64-loongarch -B loongarch
@@ -3860,8 +3846,9 @@ KERNEL_BIN = $(BUILD_DIR)/kernel.bin
 VBOX_AARCH64_EFI = $(BUILD_DIR)/BOOTAA64.EFI
 VBOX_AARCH64_IMG = $(BUILD_DIR)/a20os-vbox-aarch64.img
 VBOX_AARCH64_TEXT_IMG = $(BUILD_DIR)/a20os-vbox-aarch64-text.img
-SURFACE_UEFI_VARIANT = $(if $(filter 1,$(RAMFS_DISTRO)),desktop,$(if $(filter 1,$(SURFACE_DRIVERS)),drivers,$(if $(filter 1,$(SURFACE_GUI)),gui,shell)))$(if $(filter 1,$(SURFACE_TOUCHPAD)),-touchpad,)
-SURFACE_UEFI_IMG ?= build/surface-laptop-7/a20os-surface-laptop-7-$(SURFACE_UEFI_VARIANT).img
+AARCH64_UEFI_VARIANT = $(if $(filter 1,$(RAMFS_DISTRO)),desktop,$(if $(filter 1,$(RAMFS_DRIVER_TEST)),drivers,$(if $(filter 1,$(RAMFS_GUI_TEST)),gui,shell)))
+SURFACE_UEFI_IMG ?= build/surface-laptop-7/a20os-surface-laptop-7-$(AARCH64_UEFI_VARIANT).img
+AARCH64_UEFI_OUTPUT ?= $(if $(filter surface-laptop-7,$(MACHINE_PROFILE)),$(SURFACE_UEFI_IMG),build/$(BOARD)/a20os-$(BOARD)-$(AARCH64_UEFI_VARIANT).img)
 # The aarch64 UEFI loader places the flat image at a fixed address, so that
 # address has to be the one the board's linker script actually linked it at.
 # Restating it here let the two drift apart silently: the loader demanded

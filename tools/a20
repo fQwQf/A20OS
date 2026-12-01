@@ -171,7 +171,7 @@ def _load(arg: str) -> Instance:
     except InstanceError as e:
         raise A20Error(f"{path}: {e}") from None
     errors = validate_instance(inst, REPO_ROOT)
-    if inst.rootfs.drivers is not None:
+    if inst.rootfs.drivers is not None or inst.rootfs.early_drivers is not None:
         errors = errors + validate_driver_selection(inst, _load_registry())
     if errors:
         listing = "; ".join(errors)

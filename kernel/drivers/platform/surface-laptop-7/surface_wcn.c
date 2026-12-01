@@ -22,8 +22,6 @@
 #include "surface_pcie_smmu.h"
 #include "surface_wcn_platform.h"
 
-#ifdef CONFIG_SURFACE_DRIVERS
-
 #define GPIO_IN 1U
 #define GPIO_OUT BIT(1)
 #define GPIO_OE BIT(9)
@@ -676,4 +674,3 @@ static driver_t wcn_driver = {
     .class_type = DEV_CLASS_NET, .class_ops = &wcn7850_net_ops,
 };
 DRIVER_REGISTER(wcn_driver);
-#endif

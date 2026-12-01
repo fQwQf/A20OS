@@ -12,30 +12,23 @@ ifeq ($(DRIVER_DEPLOYMENT),generic)
 # check-component-registry` fails if the generated file is stale.
 include components/drivers.mk
 
-# Surface recovery keeps its keyboard available without a root disk. The
-# desktop keeps touch and radio packages on the distro filesystem.
+# Surface-specific drivers stay excluded from generic AArch64 images unless
+# explicitly requested by MACHINE_PROFILE=surface-laptop-7 or instance selection.
 SURFACE_MODULE_NAMES := $(filter surface-%.a20drv,$(DRVMOD_MODULES))
 DRVMOD_MODULES := $(filter-out $(SURFACE_MODULE_NAMES),$(DRVMOD_MODULES))
 ifeq ($(MACHINE_PROFILE),surface-laptop-7)
-SURFACE_BOOT_MODULES := surface-keyboard.a20drv
-SURFACE_INPUT_MODULES :=
-ifeq ($(SURFACE_GUI),1)
-SURFACE_INPUT_MODULES += surface-geni-i2c.a20drv surface-i2c-hid.a20drv
-endif
-ifeq ($(SURFACE_DRIVERS),1)
-SURFACE_BOOT_MODULES += usb-storage.a20drv usb-hub.a20drv usb-hid.a20drv xhci-platform.a20drv surface-usb.a20drv
-SURFACE_INPUT_MODULES += surface-lid.a20drv
-endif
-ifeq ($(SURFACE_TOUCHPAD),1)
-SURFACE_INPUT_MODULES += surface-touchpad.a20drv
-endif
-EARLY_DRVMOD_MODULES := $(filter-out dw-sdio.a20drv sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(SURFACE_BOOT_MODULES)
+SURFACE_BOOT_MODULES := surface-keyboard.a20drv usb-storage.a20drv usb-hub.a20drv usb-hid.a20drv xhci-platform.a20drv surface-usb.a20drv
 ifeq ($(RAMFS_DISTRO),1)
-SURFACE_RUNTIME_MODULES := $(SURFACE_INPUT_MODULES) $(if $(filter 1,$(SURFACE_DRIVERS)),surface-wcn7850.a20drv)
+SURFACE_RUNTIME_MODULES := $(or $(strip $(DRIVER_SELECTION)),surface-geni-i2c.a20drv surface-i2c-hid.a20drv surface-lid.a20drv surface-touchpad.a20drv surface-wcn7850.a20drv)
 else
-EARLY_DRVMOD_MODULES += $(SURFACE_INPUT_MODULES)
+SURFACE_RUNTIME_MODULES :=
 endif
-DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES))
+EARLY_DRVMOD_MODULES := $(or $(strip $(EARLY_DRIVER_SELECTION)),$(filter-out dw-sdio.a20drv sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(SURFACE_BOOT_MODULES))
+DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES) $(DRIVER_SELECTION))
+else
+ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
+EARLY_DRVMOD_MODULES := $(EARLY_DRIVER_SELECTION)
+endif
 endif
 
 # Diagnostic / negative-fixture probes are gated by DRIVER_PROBES (defaults to
@@ -46,10 +39,6 @@ else
 DRVMOD_MODULES := $(filter-out abi-probe.a20drv,$(DRVMOD_MODULES))
 endif
 
-ifeq ($(ARCH),x86_64)
-ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
-EARLY_DRVMOD_MODULES := $(EARLY_DRIVER_SELECTION)
-endif
 ifeq ($(BOARD):$(RAMFS_DISTRO),x86_64-pc:1)
 PC_WORLD_STORE := $(strip $(DRIVER_SELECTION))
 PC_WORLD_MODULES := $(PC_WORLD_STORE)
@@ -57,14 +46,16 @@ ifneq ($(WIFI_RTW89),1)
 PC_WORLD_MODULES := $(filter-out rtw89-pci.a20drv,$(PC_WORLD_MODULES))
 endif
 endif
+
+ifneq ($(filter $(ARCH),x86_64 aarch64),)
 # Generate the overlay from the exact same ordered list as the binary blobs.
-X86_EARLY_HEADER := $(BUILD_DIR)/rootfs-drivers/early-list.h
-$(X86_EARLY_HEADER): FORCE_DRVMOD_FLAGS
+EARLY_DRIVER_HEADER := $(BUILD_DIR)/rootfs-drivers/early-list.h
+$(EARLY_DRIVER_HEADER): FORCE_DRVMOD_FLAGS
 	@mkdir -p $(dir $@)
 	@{ $(foreach m,$(EARLY_DRVMOD_MODULES),echo 'EARLY_MODULE("$(m)", $(subst -,_,$(basename $(m))))';) } > $@.tmp
 	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
-$(BUILD_DIR)/arch/x86_64/platform/early_drivers.o: $(X86_EARLY_HEADER)
-$(BUILD_DIR)/arch/x86_64/platform/early_drivers.o: private CFLAGS += -I$(dir $(X86_EARLY_HEADER))
+$(BUILD_DIR)/arch/$(ARCH)/platform/early_drivers.o: $(EARLY_DRIVER_HEADER)
+$(BUILD_DIR)/arch/$(ARCH)/platform/early_drivers.o: private CFLAGS += -I$(dir $(EARLY_DRIVER_HEADER))
 endif
 
 # BusyBox kernels keep driver objects independent of source-built userspace.
@@ -192,9 +183,6 @@ $(BUILD_DIR)/rootfs-drivers/%.o: $(DRVMOD_BUILD_DIR)/%.a20drv
 
 ifeq ($(MACHINE_PROFILE),surface-laptop-7)
 SURFACE_MODULE_FLAGS := -O2 -I$(BOARD_INCLUDE_DIR) -I$(SURFACE_PLATFORM_DIR) -I$(WCN7850_DIR) -mgeneral-regs-only -fno-builtin -fno-stack-protector \
-    $(if $(filter 1,$(SURFACE_GUI)),-DCONFIG_SURFACE_GUI) \
-    $(if $(filter 1,$(SURFACE_DRIVERS)),-DCONFIG_SURFACE_DRIVERS) \
-    $(if $(filter 1,$(SURFACE_TOUCHPAD)),-DCONFIG_SURFACE_TOUCHPAD) \
     $(if $(filter 1,$(WIFI_WCN7850)),-DCONFIG_WIFI_WCN7850)
 DRVMOD_CFLAGS += -UCONFIG_NR_CPUS -DCONFIG_NR_CPUS=$(NR_CPUS) $(SURFACE_MODULE_FLAGS)
 
