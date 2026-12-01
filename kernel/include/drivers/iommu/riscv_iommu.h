@@ -1,5 +1,5 @@
-#ifndef _DRIVERS_CORE_RISCV_IOMMU_H
-#define _DRIVERS_CORE_RISCV_IOMMU_H
+#ifndef _DRIVERS_IOMMU_RISCV_IOMMU_H
+#define _DRIVERS_IOMMU_RISCV_IOMMU_H
 
 #include "core/types.h"
 

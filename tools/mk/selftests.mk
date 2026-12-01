@@ -20,7 +20,7 @@ $(TMPDIR)/selftests/%: selftests/%.c
 
 # The IOVA allocator is a kernel translation unit; link it into its host test.
 $(TMPDIR)/selftests/iova_allocator_test: selftests/iova_allocator_test.c \
-		kernel/drivers/core/iova.c kernel/include/drivers/core/iova.h
+		kernel/drivers/iommu/iova.c kernel/include/drivers/iommu/iova.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -Ikernel/include -Ikernel $^ -o $@
 

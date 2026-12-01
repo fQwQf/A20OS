@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "drivers/core/amd_iommu.h"
+#include "drivers/iommu/amd_iommu.h"
 #include "core/errno.h"
 
 static int read_pci(const amd_iommu_probe_ops_t *ops,

@@ -51,7 +51,7 @@
 #include "net/socket/socket_internal.h"
 #include "net/net_config.h"
 #include "net/stack.h"
-#include "drivers/core/riscv_iommu.h"
+#include "drivers/iommu/riscv_iommu.h"
 #include "drivers/bus/pci_msix.h"
 
 

@@ -23,11 +23,11 @@
 #include "drivers/core/driver_register.h"
 #include "drivers/bus/pci_bus.h"
 #include "drivers/bus/pci_hal.h"
-#include "drivers/core/riscv_iommu.h"
-#include "drivers/core/riscv_iommu_internal.h"
+#include "drivers/iommu/riscv_iommu.h"
+#include "drivers/iommu/riscv_iommu_internal.h"
 #include "drivers/iommu.h"
 #include "drivers/core/dma_mapping.h"
-#include "drivers/core/iova.h"
+#include "drivers/iommu/iova.h"
 #include "drivers/core/fence.h"
 #include "core/errno.h"
 #include "mm/slab.h"
@@ -416,6 +416,8 @@ static int riscv_iommu_verify_translation(void)
     return 0;
 }
 
+const struct iommu_ops riscv_iommu_pci_ops;
+
 static int riscv_iommu_probe(device_t *dev)
 {
     if (!dev)
@@ -545,6 +547,11 @@ static int riscv_iommu_probe(device_t *dev)
         return -1;
     }
     g_iommu_ready = 1;
+    int reg_ret = iommu_register_provider(&riscv_iommu_pci_ops);
+    if (reg_ret && reg_ret != -EEXIST) {
+        g_iommu_ready = 0;
+        return reg_ret;
+    }
     return 0;
 }
 
@@ -1182,6 +1189,7 @@ static int user_fault_poll(uint32_t pci_id, int owner, struct iommu_fault *fault
 }
 
 const struct iommu_ops riscv_iommu_pci_ops = {
+    .name = "riscv-iommu",
     .routes = riscv_iommu_routes,
     .attach_device = user_attach_device,
     .detach_device = user_detach_device,
@@ -1538,6 +1546,7 @@ void driver_iommu_native_selftest(void)
 static int riscv_iommu_remove(device_t *dev)
 {
     (void)dev;
+    iommu_unregister_provider(&riscv_iommu_pci_ops);
     g_iommu_ready = 0;
     g_iommu_base = 0;
     return 0;

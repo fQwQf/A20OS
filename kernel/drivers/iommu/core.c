@@ -6,16 +6,7 @@
 #include "core/string.h"
 #include "mm/slab.h"
 
-extern const struct iommu_ops riscv_iommu_pci_ops;
-
 static spinlock_t g_iommu_provider_lock = SPINLOCK_INIT;
-
-static const struct iommu_ops *const pci_providers[] = {
-#ifdef CONFIG_RISCV64
-    &riscv_iommu_pci_ops,
-#endif
-    NULL,
-};
 
 static const struct iommu_ops *iommu_match_locked(uint32_t pci_id)
 {
@@ -87,20 +78,11 @@ void iommu_unregister_provider(const struct iommu_ops *ops)
 
 size_t iommu_provider_count(void)
 {
-    size_t builtin = 0;
-    while (pci_providers[builtin])
-        builtin++;
-    return builtin + __atomic_load_n(&g_runtime_count, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_runtime_count, __ATOMIC_ACQUIRE);
 }
 
 const struct iommu_ops *iommu_provider_at(size_t index)
 {
-    size_t builtin = 0;
-    while (pci_providers[builtin])
-        builtin++;
-    if (index < builtin)
-        return pci_providers[index];
-    index -= builtin;
     if (index >= __atomic_load_n(&g_runtime_count, __ATOMIC_ACQUIRE))
         return NULL;
     return g_runtime_providers[index];

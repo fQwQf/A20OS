@@ -2,7 +2,7 @@
 #ifndef CONFIG_MCU
 #include "firmware/ivrs.h"
 #include "core/klog.h"
-#include "drivers/core/amd_iommu.h"
+#include "drivers/iommu/amd_iommu.h"
 #include "core/errno.h"
 #ifdef CONFIG_X86_64
 #include "drivers/bus/pci_hal.h"

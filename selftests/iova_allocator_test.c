@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 #include "core/errno.h"
-#include "drivers/core/iova.h"
+#include "drivers/iommu/iova.h"
 
 #define TEST_PAGES 128
 #define TEST_PAGE_SIZE 4096
