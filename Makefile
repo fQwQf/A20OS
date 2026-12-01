@@ -219,6 +219,19 @@ NR_CPUS ?= 1
 CONFIG_KERNEL_PREEMPT ?= 1
 # Functional diagnostic; separate artifacts, never enabled in normal builds.
 SMP_SELFTEST ?= 0
+# Master toggle for opt-in in-kernel self-tests (default 0: no *_test.c / *_selftest.c).
+KERNEL_SELFTESTS ?= 0
+ifeq ($(filter $(KERNEL_SELFTESTS),0 1),)
+$(error KERNEL_SELFTESTS must be 0 or 1)
+endif
+DRIVER_RUNTIME_TEST ?= $(KERNEL_SELFTESTS)
+PCI_APERTURE_TEST ?= $(KERNEL_SELFTESTS)
+DRIVER_BOOT_SELFTESTS ?= $(KERNEL_SELFTESTS)
+HYP_TEST ?= $(KERNEL_SELFTESTS)
+BOOT_SELFTEST ?= $(KERNEL_SELFTESTS)
+CLUSTER_SELFTEST ?= $(KERNEL_SELFTESTS)
+$(foreach _k,DRIVER_RUNTIME_TEST PCI_APERTURE_TEST DRIVER_BOOT_SELFTESTS HYP_TEST BOOT_SELFTEST CLUSTER_SELFTEST,\
+  $(if $(filter $($(_k)),0 1),,$(error $(_k) must be 0 or 1)))
 # Explicit freestanding BSD bootstrap diagnostic artifact; never a fallback backend.
 BSD_BOOTSTRAP_OBJECT ?=
 BSD_CLANG ?= $(or $(wildcard $(CURDIR)/build/toolchains/bsd-clang19/root/usr/lib/llvm-19/bin/clang),$(shell command -v clang-19 2>/dev/null),$(shell command -v clang 2>/dev/null),clang-19)
@@ -1089,7 +1102,7 @@ endif
 # Preserve established generic and STM32 output paths used by smoke, release,
 # flash, and QEMU runners. Options that change compiled code, including
 # embedded deployment and cooperative boot, get distinct output directories.
-BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
+BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter 1,$(KERNEL_SELFTESTS)),-selftests,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_RUNTIME_TEST))),-rt-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(PCI_APERTURE_TEST))),-pciap-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_BOOT_SELFTESTS))),-drvboot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(HYP_TEST))),-hyp-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(BOOT_SELFTEST))),-boot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(CLUSTER_SELFTEST))),-clx-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
 
 ifeq ($(SURFACE_GUI),1)
 BUILD_VARIANT := $(BUILD_VARIANT)-gui
@@ -1369,10 +1382,36 @@ ARCH_INCLUDE_DIR = $(KERNEL_DIR)/arch/$(ARCH)/include
 BOARD_INCLUDE_DIR = $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)
 # Select exactly one board. Architecture recursion must not collect sibling
 # boards or standalone EFI applications now owned by this same arch tree.
-ARCH_KERNEL_C_SRC = $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.c' -print | sort)
+ARCH_TEST_C_SRC_PATTERNS := %/hyp_test_guest.c %/boot_selftest.c %/park_yield_selftest.c %/program_selftest.c %/shared_selftest.c
+ARCH_KERNEL_C_SRC_BASE = $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.c' -print | sort)
+ARCH_KERNEL_C_SRC = $(filter-out $(ARCH_TEST_C_SRC_PATTERNS),$(ARCH_KERNEL_C_SRC_BASE))
+ifneq ($(filter-out mcu,$(PROFILE)),)
+ifneq ($(NOMMU),1)
+ifeq ($(HYP_TEST),1)
+ARCH_KERNEL_C_SRC += $(filter %/hyp_test_guest.c,$(ARCH_KERNEL_C_SRC_BASE))
+endif
+endif
+ifeq ($(BOOT_SELFTEST),1)
+ARCH_KERNEL_C_SRC += $(filter %/boot_selftest.c %/park_yield_selftest.c,$(ARCH_KERNEL_C_SRC_BASE))
+endif
+endif
+ifeq ($(ARCH),armv7m)
+ifeq ($(MCU_SHARED_TEST),1)
+ARCH_KERNEL_C_SRC += $(filter %/shared_selftest.c,$(ARCH_KERNEL_C_SRC_BASE))
+ifeq ($(MCU_NATIVE_PROGRAM),1)
+ARCH_KERNEL_C_SRC += $(filter %/program_selftest.c,$(ARCH_KERNEL_C_SRC_BASE))
+endif
+endif
+endif
 ARCH_KERNEL_ASM_SRC = $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.S' -print | sort)
 ifneq ($(filter riscv32 riscv64,$(ARCH)),)
+ifneq ($(filter-out mcu,$(PROFILE)),)
+ifneq ($(NOMMU),1)
+ifeq ($(HYP_TEST),1)
 ARCH_KERNEL_ASM_SRC += $(KERNEL_DIR)/arch/common/riscv/hyp_sbi_payload.S
+endif
+endif
+endif
 endif
 BOARD_DRIVER_DIR = $(BOARD_INCLUDE_DIR)/drivers
 EXT4_STAGING_DIR = $(BUILD_DIR)/ext4-staging
@@ -1975,7 +2014,8 @@ CFLAGS = $(if $(filter lwip,$(NET_STACK)),-DCONFIG_LWIP_UPSTREAM=1,) -Wall -Wext
          -DCONFIG_NET_ROUTER=$(if $(filter router,$(NET_ROLE)),1,0) \
          -DCONFIG_NET_BACKEND_NAME='"$(NET_STACK)"' \
          -DCONFIG_CLUSTER_PROFILE=$(CLUSTER_PROFILE) \
-         -DCONFIG_SLAB_DEBUG=$(CONFIG_SLAB_DEBUG)
+         -DCONFIG_SLAB_DEBUG=$(CONFIG_SLAB_DEBUG) \
+         -DA20_KERNEL_BUILD
 ifneq ($(strip $(NET_CONNTRACK_ENTRIES)),)
 CFLAGS += -DCONFIG_NET_CONNTRACK_ENTRIES=$(NET_CONNTRACK_ENTRIES)
 endif
@@ -2467,6 +2507,36 @@ ifeq ($(CONFIG_CHANNEL_DONATE_TEST),y)
 CFLAGS += -DCONFIG_CHANNEL_DONATE_TEST
 endif
 
+ifeq ($(KERNEL_SELFTESTS),1)
+CFLAGS += -DCONFIG_KERNEL_SELFTESTS
+endif
+ifneq ($(filter-out mcu,$(PROFILE)),)
+ifeq ($(DRIVER_RUNTIME_TEST),1)
+CFLAGS += -DCONFIG_DRIVER_RUNTIME_TEST
+endif
+ifeq ($(PCI_APERTURE_TEST),1)
+CFLAGS += -DCONFIG_PCI_APERTURE_TEST
+endif
+ifeq ($(DRIVER_BOOT_SELFTESTS),1)
+CFLAGS += -DCONFIG_DRIVER_BOOT_SELFTESTS
+endif
+ifneq ($(NOMMU),1)
+ifeq ($(HYP_TEST),1)
+CFLAGS += -DCONFIG_HYP_TEST
+endif
+endif
+ifeq ($(BOOT_SELFTEST),1)
+CFLAGS += -DCONFIG_BOOT_SELFTEST
+endif
+ifneq ($(filter bsd,$(NET_STACK)),bsd)
+ifneq ($(NOMMU),1)
+ifeq ($(CLUSTER_SELFTEST),1)
+CFLAGS += -DCONFIG_CLUSTER_SELFTEST
+endif
+endif
+endif
+endif
+
 # CONFIG_HDA_SMOKE_TEST / CONFIG_NVME_SMOKE_TEST deliberately add nothing to
 # the kernel CFLAGS: the built-in HDA/NVMe drivers were migrated into the
 # loadable packages, so these macros are reached only through DRVMOD_SMOKE in
@@ -2537,8 +2607,14 @@ endif
 endif
 ARCH_SHARED_SRC_riscv64 := $(KERNEL_DIR)/arch/common/riscv/linux_syscalls.c \
                           $(KERNEL_DIR)/arch/common/riscv/hyp_sbi.c \
-                          $(KERNEL_DIR)/arch/common/riscv/hyp_sbi_test.c \
                           $(KERNEL_DIR)/arch/common/riscv/kexec.c
+ifneq ($(filter-out mcu,$(PROFILE)),)
+ifneq ($(NOMMU),1)
+ifeq ($(HYP_TEST),1)
+ARCH_SHARED_SRC_riscv64 += $(KERNEL_DIR)/arch/common/riscv/hyp_sbi_test.c
+endif
+endif
+endif
 ARCH_SHARED_SRC_riscv32 := $(if $(filter-out mcu,$(PROFILE)),$(ARCH_SHARED_SRC_riscv64))
 
 # ABI-specific source directories
@@ -2594,11 +2670,13 @@ else
 # cache that is not worth special-casing, but "cut the channel out" should
 # mean the file is not built at all.
 KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
-             $(wildcard $(KERNEL_DIR)/core/*.c) \
+             $(filter-out $(KERNEL_DIR)/core/smp_selftest.c,$(wildcard $(KERNEL_DIR)/core/*.c)) \
+             $(if $(filter 1,$(SMP_SELFTEST)),$(KERNEL_DIR)/core/smp_selftest.c,) \
              $(wildcard $(KERNEL_DIR)/boot/*.c) $(wildcard $(KERNEL_DIR)/firmware/*.c) \
              $(wildcard $(KERNEL_DIR)/firmware/devicetree/*.c) \
              $(filter-out $(KERNEL_DIR)/firmware/acpi/uacpi_os.c,$(wildcard $(KERNEL_DIR)/firmware/acpi/*.c)) \
-             $(wildcard $(KERNEL_DIR)/hyp/*.c) \
+             $(filter-out $(KERNEL_DIR)/hyp/hyp_test.c,$(wildcard $(KERNEL_DIR)/hyp/*.c)) \
+             $(if $(and $(filter 1,$(HYP_TEST)),$(filter-out 1,$(NOMMU))),$(KERNEL_DIR)/hyp/hyp_test.c,) \
              $(filter-out $(KERNEL_DIR)/mm/nommu.c $(KERNEL_DIR)/mm/vmo_page_selftest.c,$(wildcard $(KERNEL_DIR)/mm/*.c)) \
              $(if $(filter-out y,$(CONFIG_XLATOR)),$(filter-out $(KERNEL_DIR)/proc/xlator.c,$(wildcard $(KERNEL_DIR)/proc/*.c)),$(wildcard $(KERNEL_DIR)/proc/*.c)) \
              $(filter-out $(KERNEL_DIR)/fs/rootfs_overlay.c,$(wildcard $(KERNEL_DIR)/fs/*.c)) \
@@ -2606,7 +2684,8 @@ KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
              $(wildcard $(KERNEL_DIR)/ipc/*.c) \
              $(wildcard $(KERNEL_DIR)/security/*.c) \
              $(A20_NET_SRC) \
-             $(wildcard $(KERNEL_DIR)/cluster/*.c) \
+             $(filter-out $(KERNEL_DIR)/cluster/selftest.c $(KERNEL_DIR)/cluster/udp_selftest.c,$(wildcard $(KERNEL_DIR)/cluster/*.c)) \
+             $(if $(and $(filter 1,$(CLUSTER_SELFTEST)),$(filter-out bsd,$(NET_STACK)),$(filter-out 1,$(NOMMU))),$(KERNEL_DIR)/cluster/selftest.c $(KERNEL_DIR)/cluster/udp_selftest.c,) \
              $(wildcard $(KERNEL_DIR)/bpf/*.c) \
              $(wildcard $(KERNEL_DIR)/ext/*.c) \
              $(wildcard $(KERNEL_DIR)/drvmod/*.c) \
@@ -2668,11 +2747,8 @@ KERNEL_ROUTE_OBJECT = $(RUST_NET_ROUTE_OBJECT)
 endif
 
 include tools/mk/driver-modules.mk
-ifeq ($(NET_STACK),bsd)
-# Cluster SSI's opt-in selftests currently inspect lwIP memory statistics.
-# Keep the desktop/BSD build independent instead of inventing a second stats ABI.
-KERNEL_SRC := $(filter-out $(KERNEL_DIR)/cluster/selftest.c $(KERNEL_DIR)/cluster/udp_selftest.c,$(KERNEL_SRC))
-endif
+# Cluster SSI's opt-in selftests (selftest.c / udp_selftest.c) are excluded
+# above whenever CLUSTER_SELFTEST=0, NOMMU=1, or NET_STACK=bsd.
 
 # Object files
 LWIP_KERNEL_SRC := $(filter $(LWIP_SOURCE_ROOT)/src/%.c,$(KERNEL_SRC))

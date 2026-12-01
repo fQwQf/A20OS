@@ -16,7 +16,7 @@
 #include "core/timekeeping.h"
 #include "drivers/core/driver_class.h"
 #include "drivers/core/workqueue.h"
-#include "drivers/core/runtime_test.h"
+#include "drivers/tests/runtime_test.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/gpu/gpu_core.h"
 #include "fs/anonfd.h"
@@ -3730,7 +3730,7 @@ static int64_t drm_linux_mmap_active(drm_call_t *call, vfile_t *vf,
     return mapped;
 }
 
-#ifndef CONFIG_NOMMU
+#if !defined(CONFIG_NOMMU) && (defined(CONFIG_DRIVER_RUNTIME_TEST) || !defined(A20_KERNEL_BUILD))
 /* Internal boot-test entry, never a module export or user ABI. The explicit
  * runtime gate halts on error, retaining owners for inspection. Successful
  * execution exercises real VFS, VMO/VMA and workqueue teardown on an embedded

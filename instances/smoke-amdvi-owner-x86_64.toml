@@ -3,6 +3,9 @@ description = "Passive AMD-Vi binding, aperture ownership and unbind/rebind; no 
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 2

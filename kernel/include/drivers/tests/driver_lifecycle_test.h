@@ -4,8 +4,8 @@
  * Exercises register/match/probe/remove/re-probe/unregister paths. Guarded by
  * CONFIG_DRIVER_LIFECYCLE_TEST so normal bringup is unaffected.
  */
-#ifndef _DRIVER_LIFECYCLE_TEST_H
-#define _DRIVER_LIFECYCLE_TEST_H
+#ifndef _DRIVERS_TESTS_DRIVER_LIFECYCLE_TEST_H
+#define _DRIVERS_TESTS_DRIVER_LIFECYCLE_TEST_H
 
 #ifdef CONFIG_DRIVER_LIFECYCLE_TEST
 

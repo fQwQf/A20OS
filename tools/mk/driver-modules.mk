@@ -107,7 +107,13 @@ endif
 # offsets while the kernel reads the new ones, and the failure surfaces far away
 # as a driver registering with the wrong class.  Generate the real dependency
 # list instead of maintaining it by hand.
-DRVMOD_CFLAGS += -MMD -MP -DCONFIG_DRIVER_MODULE
+DRVMOD_CFLAGS += -MMD -MP -DCONFIG_DRIVER_MODULE -DA20_KERNEL_BUILD
+ifeq ($(KERNEL_SELFTESTS),1)
+DRVMOD_CFLAGS += -DCONFIG_KERNEL_SELFTESTS
+endif
+ifeq ($(DRIVER_BOOT_SELFTESTS),1)
+DRVMOD_CFLAGS += -DCONFIG_DRIVER_BOOT_SELFTESTS
+endif
 ifneq ($(filter $(ARCH),riscv64 x86_64 aarch64 loongarch64),)
 DRVMOD_CFLAGS += -DCONFIG_64BIT
 endif

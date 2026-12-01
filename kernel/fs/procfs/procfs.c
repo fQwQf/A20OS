@@ -191,7 +191,7 @@ _Static_assert(S_IFLNK == 0120000 && S_IFDIR == 0040000 && S_IFREG == 0100000,
                "mode-bit mirror drifted");
 
 #ifdef CONFIG_DRIVER_LIFECYCLE_TEST
-#include "drivers/core/driver_lifecycle_test.h"
+#include "drivers/tests/driver_lifecycle_test.h"
 #endif
 
 extern size_t  frame_free_count(void);

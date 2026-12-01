@@ -3,6 +3,7 @@ arch = "x86_64"
 [kernel]
 driver_deployment = "embedded"
 ramfs_user = true
+selftests = true
 [net]
 stack = "bsd"
 [log]

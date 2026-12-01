@@ -13,6 +13,8 @@
 #include "core/stdio.h"
 #include "core/string.h"
 
+#ifdef CONFIG_ACPI_CRS_TEST
+
 static void crs_test_log(device_t *dev, const char *phase) {
     resource_t *resource = device_get_resource(dev, RES_IOPORT, 0);
     if (!resource)
@@ -59,3 +61,5 @@ static driver_t acpi_crs_test_driver = {
 };
 
 DRIVER_REGISTER(acpi_crs_test_driver);
+
+#endif

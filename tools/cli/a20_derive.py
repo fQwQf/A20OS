@@ -61,6 +61,8 @@ def derive_make_vars(inst: Instance) -> list[str]:
         v.append(f"RAMFS_MEDIA={_b(k.ramfs_media)}")
     if k.ramfs_distro is not None:
         v.append(f"RAMFS_DISTRO={_b(k.ramfs_distro)}")
+    if k.selftests is not None:
+        v.append(f"KERNEL_SELFTESTS={_b(k.selftests)}")
     if inst.machine.platform == "surface-laptop-7" and inst.package.kind == "uefi-image":
         if inst.package.variant in ("gui", "drivers", "world"):
             v.append("SURFACE_GUI=1")

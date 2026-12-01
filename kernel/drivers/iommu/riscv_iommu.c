@@ -32,7 +32,7 @@
 #include "core/errno.h"
 #include "mm/slab.h"
 #include "core/panic.h"
-#include "drivers/core/runtime_test.h"
+#include "drivers/tests/runtime_test.h"
 #include "mm/frame.h"
 #include "mm/vmo.h"
 #include "core/defs.h"
@@ -1258,6 +1258,7 @@ int riscv_iommu_dma_fault_poll(device_t *device, struct riscv_iommu_dma_fault *o
     return riscv_iommu_fault_poll_owned(device, 0, out);
 }
 
+#if defined(CONFIG_DRIVER_RUNTIME_TEST) || !defined(A20_KERNEL_BUILD)
 static uint64_t native_test_translation(uint16_t devid, uint64_t address, bool read)
 {
     iommu_write64(IOMMU_REG_TR_REQ_IOVA, address);
@@ -1542,6 +1543,7 @@ void driver_iommu_native_selftest(void)
     kinfo("DRIVER_IOMMU_NATIVE: PASS map=1 translation=1 readonly=1 unmap=1 detach=1 dma=1 cross_page=1 fault=1 watch=1\n");
 #undef IOMMU_CHECK
 }
+#endif
 
 static int riscv_iommu_remove(device_t *dev)
 {

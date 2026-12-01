@@ -2,6 +2,7 @@ name = "qemu-riscv64-diagnostics"
 arch = "riscv64"
 [kernel]
 ramfs_user = true
+selftests = true
 [net]
 stack = "bsd"
 [log]

@@ -329,6 +329,7 @@ int hyp_ram_fill(hyp_vm_t *vm, uint64_t gpa)
 
 /* ---- kernel-side selftest (docs/zh/hypervisor/00-design.md, S4) ---- */
 
+#if defined(CONFIG_HYP_TEST) || !defined(A20_KERNEL_BUILD)
 #if (defined(ARCH_HAS_PGTABLE_OPS) || defined(ARCH_HAS_HYP_S2)) && !defined(CONFIG_NOMMU)
 
 static int st_fail(const char *step)
@@ -522,3 +523,4 @@ int hyp_selftest(void)
 }
 
 #endif /* ARCH_HAS_PGTABLE_OPS && !CONFIG_NOMMU */
+#endif /* CONFIG_HYP_TEST || !A20_KERNEL_BUILD */

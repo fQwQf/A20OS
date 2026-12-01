@@ -3,6 +3,9 @@ description = "Read-only AMD IVRS and PCI capability discovery; no AMD-Vi hardwa
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 1

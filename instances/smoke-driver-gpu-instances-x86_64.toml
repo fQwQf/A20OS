@@ -5,6 +5,7 @@ abi = "both"
 
 [kernel]
 driver_deployment = "embedded"
+selftests = true
 
 [machine]
 memory = "1G"

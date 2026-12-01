@@ -3,6 +3,9 @@ description = "RISC-V H host with bundled hypvm and A20OS RAMFS guest; experimen
 arch = "riscv64"
 abi = "both"
 
+[kernel]
+selftests = true
+
 [machine]
 vm_manager = true
 smp = 1

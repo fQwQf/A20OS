@@ -223,38 +223,47 @@ typedef struct r8169_device {
 
 static int r8169_stop(void *context);
 
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 static uint8_t r8169_sim_read8(r8169_device_t *nic, uint32_t reg);
 static void r8169_sim_write8(r8169_device_t *nic, uint32_t reg, uint8_t value);
+#endif
 
 static inline uint8_t r8169_read8(r8169_device_t *nic, uint32_t reg)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (nic->sim)
         return r8169_sim_read8(nic, reg);
+#endif
     return readb((const volatile void *)(nic->regs + reg));
 }
 
 static inline void r8169_write8(r8169_device_t *nic, uint32_t reg,
                                 uint8_t value)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (nic->sim) {
         r8169_sim_write8(nic, reg, value);
         return;
     }
+#endif
     writeb(value, (volatile void *)(nic->regs + reg));
 }
 
 static inline uint16_t r8169_read16(r8169_device_t *nic, uint32_t reg)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (nic->sim) {
         const uint8_t *p = &nic->sim->regs[reg & (R8169_SIM_REGS - 1U)];
         return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
     }
+#endif
     return readw((const volatile void *)(nic->regs + reg));
 }
 
 static inline void r8169_write16(r8169_device_t *nic, uint32_t reg,
                                  uint16_t value)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (nic->sim) {
         /* Route every byte through the model: its protected-register and
          * doorbell state machine is per-byte, exactly like the register
@@ -263,22 +272,26 @@ static inline void r8169_write16(r8169_device_t *nic, uint32_t reg,
         r8169_sim_write8(nic, reg + 1U, (uint8_t)(value >> 8));
         return;
     }
+#endif
     writew(value, (volatile void *)(nic->regs + reg));
 }
 
 static inline uint32_t r8169_read32(r8169_device_t *nic, uint32_t reg)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (nic->sim) {
         const uint8_t *p = &nic->sim->regs[reg & (R8169_SIM_REGS - 1U)];
         return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
                ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     }
+#endif
     return readl((const volatile void *)(nic->regs + reg));
 }
 
 static inline void r8169_write32(r8169_device_t *nic, uint32_t reg,
                                  uint32_t value)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (nic->sim) {
         r8169_sim_write8(nic, reg, (uint8_t)(value & 0xffU));
         r8169_sim_write8(nic, reg + 1U, (uint8_t)((value >> 8) & 0xffU));
@@ -286,6 +299,7 @@ static inline void r8169_write32(r8169_device_t *nic, uint32_t reg,
         r8169_sim_write8(nic, reg + 3U, (uint8_t)((value >> 24) & 0xffU));
         return;
     }
+#endif
     writel(value, (volatile void *)(nic->regs + reg));
 }
 
@@ -914,6 +928,7 @@ static int r8169_remove(device_t *dev)
  * contract model that lets the real driver code run without silicon.
  */
 
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 static void *r8169_phys_to_va(uint64_t pa)
 {
     pfn_t pfn = phys_to_pfn(pa);
@@ -1191,6 +1206,7 @@ fail:
         r8169_free_rings(&nic);
     return -1;
 }
+#endif
 
 static const net_dev_ops_t r8169_ops = {
     .send = r8169_send,

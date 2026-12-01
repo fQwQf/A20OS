@@ -3,6 +3,9 @@ description = "Native driver worker lifecycle and fences with two QEMU CPUs"
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 2

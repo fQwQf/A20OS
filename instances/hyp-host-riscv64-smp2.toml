@@ -2,6 +2,10 @@ name = "hyp-host-riscv64-smp2"
 description = "Experimental RISC-V H SMP2 host; runtime acceptance not passed"
 arch = "riscv64"
 abi = "both"
+
+[kernel]
+selftests = true
+
 [machine]
 vm_manager = true
 smp = 2

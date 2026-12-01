@@ -2,6 +2,10 @@ name = "hyp-host-riscv64-acceptance"
 description = "RISC-V H SMP2 lifecycle gate with opt-in 5 ms supervisor timer audit"
 arch = "riscv64"
 abi = "both"
+
+[kernel]
+selftests = true
+
 [machine]
 vm_manager = true
 smp = 2

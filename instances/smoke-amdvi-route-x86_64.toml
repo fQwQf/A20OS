@@ -3,6 +3,9 @@ description = "Retained IVRS/PCI/controller route observation for EDU behind a r
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 2

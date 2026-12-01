@@ -54,11 +54,8 @@ ifeq ($(WIFI_RTW89),1)
 GENERIC_KERNEL_SERVICE_SRCS += $(KERNEL_DIR)/drivers/net/rtw89_broker.c
 endif
 
-ifeq ($(CONFIG_ACPI_CRS_TEST),y)
-# Probe/remove observer for the QEMU ACPI _CRS-changing fixture.  It matches
-# only the fixture HID and is absent from shipping images.
-GENERIC_KERNEL_SERVICE_SRCS += $(KERNEL_DIR)/drivers/platform/acpi_crs_test.c
-endif
+# Generic profile keeps these out of the kernel; optional fixture/test files
+# below are opted into only by explicit test configuration.
 
 # Complete device-driver set, statically linked only for the embedded
 # profile.  The generic profile builds each of these as a .a20drv package
@@ -102,12 +99,31 @@ ifeq ($(ARCH),x86_64)
 EMBEDDED_DEVICE_DRIVER_SRCS += $(KERNEL_DIR)/drivers/input/ps2.c
 endif
 
+DRIVER_TEST_SRCS :=
+ifeq ($(filter 1,$(DRIVER_RUNTIME_TEST)),1)
+DRIVER_TEST_SRCS += $(KERNEL_DIR)/drivers/tests/runtime_test.c
+endif
+ifeq ($(filter 1,$(PCI_APERTURE_TEST)),1)
+DRIVER_TEST_SRCS += $(KERNEL_DIR)/drivers/tests/pci_aperture_test.c
+endif
+ifeq ($(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),y)
+DRIVER_TEST_SRCS += $(KERNEL_DIR)/drivers/tests/driver_lifecycle_test.c \
+                    $(KERNEL_DIR)/drivers/tests/driver_registry_test.c
+endif
+ifeq ($(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),y)
+DRIVER_TEST_SRCS += $(KERNEL_DIR)/drivers/tests/platform_irq_test.c
+endif
+ifeq ($(filter y,$(CONFIG_ACPI_CRS_TEST)),y)
+DRIVER_TEST_SRCS += $(KERNEL_DIR)/drivers/tests/acpi_crs_test.c
+endif
+
 ifeq ($(DRIVER_DEPLOYMENT),generic)
-DRIVER_KERNEL_SRCS := $(DRIVER_CORE_SRCS) $(GENERIC_KERNEL_SERVICE_SRCS)
+DRIVER_KERNEL_SRCS := $(DRIVER_CORE_SRCS) $(GENERIC_KERNEL_SERVICE_SRCS) $(DRIVER_TEST_SRCS)
 else
 # Embedded uses the identical unified driver core and source set, but links it
 # all into the kernel and does not build or scan driver packages.
 DRIVER_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/drivers/core/driver_manager.c,$(DRIVER_CORE_SRCS)) \
                       $(GENERIC_KERNEL_SERVICE_SRCS) \
-                      $(EMBEDDED_DEVICE_DRIVER_SRCS)
+                      $(EMBEDDED_DEVICE_DRIVER_SRCS) \
+                      $(DRIVER_TEST_SRCS)
 endif
