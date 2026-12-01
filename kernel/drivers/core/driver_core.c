@@ -7,7 +7,7 @@
 #include "drivers/dma/memory.h"
 #include "firmware/device.h"
 #include "drivers/core/driver_register.h"
-#include "drivers/core/driver_registry_test.h"
+#include "drivers/tests/driver_registry_test.h"
 #include "drivers/core/driver_class.h"
 #include "drivers/core/driver_protocol_internal.h"
 #include "core/stdio.h"

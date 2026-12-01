@@ -3,6 +3,9 @@ description = "Referenced PCI scope through a root port, with passive AMD-Vi own
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 2

@@ -29,7 +29,7 @@
  * generic profile ships dw_sdio as a .a20drv package and does not link the
  * driver into the kernel this test runs in.
  */
-#include "drivers/core/platform_irq_test.h"
+#include "drivers/tests/platform_irq_test.h"
 
 #ifdef CONFIG_PLATFORM_IRQ_TEST
 

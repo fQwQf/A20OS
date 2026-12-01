@@ -1504,6 +1504,7 @@ static int ihid_remove(device_t *dev)
     return 0;
 }
 
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 /*
  * Parser self-test.
  *
@@ -2027,6 +2028,7 @@ int a20_boot_selftest_i2c_hid(void)
     }
     return ok ? 0 : -1;
 }
+#endif
 
 static const firmware_device_id_t ihid_ids[] = {
     {.id = ROMULUS_TOUCH_COMPAT},

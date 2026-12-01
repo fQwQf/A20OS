@@ -3,6 +3,9 @@ description = "Independent IVMD-derived DMA policy from a retained AMD route; no
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 2

@@ -6,6 +6,7 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/bus/pci_bus.h"
+#include "drivers/tests/pci_aperture_test.h"
 #include "drivers/bus/pci_hal.h"
 #include "drivers/bus/pci_msix.h"
 #include "drivers/bus/virtio_transport.h"
@@ -1101,6 +1102,7 @@ static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
     }
 }
 
+#if defined(CONFIG_PCI_APERTURE_TEST) || !defined(A20_KERNEL_BUILD)
 int pci_mmio_allocate_for_test(uint16_t segment, uint64_t size, int is_64,
                                uint64_t *address)
 {
@@ -1112,6 +1114,7 @@ void pci_mmio_release_for_test(uint16_t segment, uint64_t address,
 {
     pci_mmio_release(segment, address, size);
 }
+#endif
 
 static int pci_assign_bars_locked(device_t *dev, int bus_master) {
     pci_dev_info_t *info = dev ? dev->plat_data : NULL;

@@ -2,6 +2,7 @@
 #define _HYP_H
 
 #include "core/types.h"
+#include "core/errno.h"
 #include "mm/pt.h"
 #include "core/lock.h"
 #include "hyp/hyp_arch.h"
@@ -191,7 +192,12 @@ int  hyp_vm_ram_contains(hyp_vm_t *vm, uint64_t gpa);
 /* Kernel-side selftest, run by reading /proc/a20/hyp_selftest.  Creates a
  * VM, maps and verifies pages, audits, unmaps, destroys, and writes one
  * HYP_SELFTEST line per step.  Returns 0 when every step passed. */
+#if defined(CONFIG_HYP_TEST) || !defined(A20_KERNEL_BUILD)
 int  hyp_selftest(void);
 void hyp_boot_selftest(void);
+#else
+static inline int  hyp_selftest(void) { return -ENOSYS; }
+static inline void hyp_boot_selftest(void) {}
+#endif
 
 #endif /* _HYP_H */

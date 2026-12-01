@@ -7,13 +7,15 @@
  * an unregistered nonzero segment still fails closed while a platform-
  * registered aperture allocates, releases and reuses a range.
  */
-#include "drivers/bus/pci_aperture_test.h"
+#include "drivers/tests/pci_aperture_test.h"
 #include "drivers/bus/pci_hal.h"
 #include "firmware/acpi.h"
 #include "core/bootargs.h"
 #include "core/errno.h"
 #include "core/klog.h"
 #include "core/string.h"
+
+#if defined(CONFIG_PCI_APERTURE_TEST) || !defined(A20_KERNEL_BUILD)
 
 #define SELFTEST_SEGMENT 7U
 #define SELFTEST_NO_APERTURE_SEGMENT 8U
@@ -112,3 +114,4 @@ void pci_aperture_selftest_boot(void)
           (unsigned long long)length, (unsigned long long)first,
           (unsigned long long)reused);
 }
+#endif

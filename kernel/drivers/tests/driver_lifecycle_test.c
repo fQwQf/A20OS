@@ -6,8 +6,8 @@
  * and unregister. The test is compile-time disabled by default under
  * CONFIG_DRIVER_LIFECYCLE_TEST.
  */
-#include "drivers/core/driver_lifecycle_test.h"
-#include "drivers/core/driver_registry_test.h"
+#include "drivers/tests/driver_lifecycle_test.h"
+#include "drivers/tests/driver_registry_test.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_class.h"
 #include "core/klog.h"

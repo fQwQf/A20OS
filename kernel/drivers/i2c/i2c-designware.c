@@ -129,23 +129,29 @@ typedef struct dw_i2c_controller {
     i2c_adapter_t adapter;
 } dw_i2c_controller_t;
 
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 static uint32_t dw_sim_read(dw_i2c_controller_t *i2c, uint32_t reg);
 static void dw_sim_write(dw_i2c_controller_t *i2c, uint32_t reg, uint32_t value);
+#endif
 
 static inline uint32_t dw_read(dw_i2c_controller_t *i2c, uint32_t reg)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (i2c->sim)
         return dw_sim_read(i2c, reg);
+#endif
     return readl((const volatile void *)(i2c->regs + reg));
 }
 
 static inline void dw_write(dw_i2c_controller_t *i2c, uint32_t reg,
                             uint32_t value)
 {
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
     if (i2c->sim) {
         dw_sim_write(i2c, reg, value);
         return;
     }
+#endif
     writel(value, (volatile void *)(i2c->regs + reg));
 }
 
@@ -649,6 +655,7 @@ static int dw_i2c_remove(device_t *dev)
  * (after STOP) is the device's input report.
  */
 
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 #define DW_SIM_FIFO 16U
 
 typedef struct dw_i2c_slave {
@@ -963,6 +970,7 @@ int a20_boot_selftest_i2c_dw(void)
 
     return 0;
 }
+#endif
 
 static const firmware_device_id_t dw_i2c_ids[] = {
     {.id = "AMDI0010"}, /* AMD I2C controller (DesignWare) */

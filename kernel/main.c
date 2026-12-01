@@ -50,8 +50,8 @@ extern void acpi_os_start_worker(void);
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/dma/memory.h"
-#include "drivers/core/runtime_test.h"
-#include "drivers/bus/pci_aperture_test.h"
+#include "drivers/tests/runtime_test.h"
+#include "drivers/tests/pci_aperture_test.h"
 #include "drvmod/drvmod.h"
 #include "drivers/usb/usb.h"
 #include "drivers/usb/usb_storage.h"
@@ -59,10 +59,10 @@ extern void acpi_os_start_worker(void);
 #include "mm/swap.h"
 #endif
 #ifdef CONFIG_DRIVER_LIFECYCLE_TEST
-#include "drivers/core/driver_lifecycle_test.h"
+#include "drivers/tests/driver_lifecycle_test.h"
 #endif
 #ifdef CONFIG_PLATFORM_IRQ_TEST
-#include "drivers/core/platform_irq_test.h"
+#include "drivers/tests/platform_irq_test.h"
 #endif
 #ifdef CONFIG_VMO_PAGE_TEST
 extern void vmo_page_selftest_run(void);
@@ -125,11 +125,11 @@ static int mount_boot_distro(int scheduled)
  * They must not touch hardware: the point is to pin down the parts of the
  * driver whose constants and bit arithmetic can be checked without a bus.
  */
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 __attribute__((weak)) int a20_boot_selftest_i2c_hid(void) { return -ENOSYS; }
 __attribute__((weak)) int a20_boot_selftest_r8169(void) { return -ENOSYS; }
 __attribute__((weak)) int a20_boot_selftest_i2c_dw(void) { return -ENOSYS; }
 __attribute__((weak)) int a20_boot_selftest_dma_window(void) { return -ENOSYS; }
-__attribute__((weak)) void a20_i2c_hid_start_worker(void) {}
 
 static void a20_run_one_selftest(const char *name, int (*fn)(void))
 {
@@ -150,6 +150,10 @@ __attribute__((weak)) void a20_driver_boot_selftests(void) {
     a20_run_one_selftest("dma-window", a20_boot_selftest_dma_window);
 #endif
 }
+#else
+static inline void a20_driver_boot_selftests(void) {}
+#endif
+__attribute__((weak)) void a20_i2c_hid_start_worker(void) {}
 
 /* User thread-pointer restore after a context switch defaults to nothing:
  * most architectures keep the user TLS in state that __switch already
@@ -460,7 +464,7 @@ void kernel_main(void) {
      * strstr on normal boots.  Also calls a20_clx_core_init() when the
      * bootarg is present, so the check does not depend on a userspace
      * cluster syscall happening first. */
-#ifndef CONFIG_NET_STACK_BSD
+#if !defined(CONFIG_NET_STACK_BSD) && (defined(CONFIG_CLUSTER_SELFTEST) || !defined(A20_KERNEL_BUILD))
     {
         extern void a20_clx_selftest_boot(void);
         a20_clx_selftest_boot();

@@ -3,6 +3,9 @@ description = "Native driver workqueue, fence and firmware with real kernel work
 arch = "x86_64"
 abi = "linux"
 
+[kernel]
+selftests = true
+
 [machine]
 memory = "1G"
 smp = 1

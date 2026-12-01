@@ -1,5 +1,5 @@
 /* Driver/device/bus registry growth and failure-injection exercise. */
-#include "drivers/core/driver_registry_test.h"
+#include "drivers/tests/driver_registry_test.h"
 #include "drivers/core/driver_core.h"
 #include "core/errno.h"
 #include "core/klog.h"

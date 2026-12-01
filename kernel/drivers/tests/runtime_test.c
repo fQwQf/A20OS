@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#ifndef CONFIG_MCU
-#include "drivers/core/runtime_test.h"
+#if !defined(CONFIG_MCU) && (defined(CONFIG_DRIVER_RUNTIME_TEST) || !defined(A20_KERNEL_BUILD))
+#include "drivers/tests/runtime_test.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/fence.h"

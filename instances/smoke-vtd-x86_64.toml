@@ -5,6 +5,7 @@ abi = "linux"
 
 [kernel]
 bringup = true
+selftests = true
 
 [machine]
 memory = "1G"

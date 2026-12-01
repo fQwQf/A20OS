@@ -56,7 +56,7 @@
 
 
 #ifdef CONFIG_DRIVER_LIFECYCLE_TEST
-#include "drivers/core/driver_lifecycle_test.h"
+#include "drivers/tests/driver_lifecycle_test.h"
 #endif
 
 extern size_t  frame_free_count(void);

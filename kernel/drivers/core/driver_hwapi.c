@@ -643,6 +643,7 @@ void dma_free_coherent_aligned(void *vaddr, size_t size, uint64_t dma_handle)
         pfa_free(pfn, order);
 }
 
+#if defined(CONFIG_DRIVER_BOOT_SELFTESTS) || !defined(A20_KERNEL_BUILD)
 /* Exercises the actual frame allocator and direct-map aliases, without
  * submitting DMA to hardware. Keep all buffers live to catch alias reuse. */
 int a20_boot_selftest_dma_window(void)
@@ -674,6 +675,7 @@ int a20_boot_selftest_dma_window(void)
     }
     return result;
 }
+#endif
 
 void dma_sync_for_device(void *vaddr, size_t size) {
     if (vaddr && size)

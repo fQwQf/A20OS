@@ -475,6 +475,7 @@ csrw    sstatus, t0
 user_trap_return:
     j __return_to_user
 
+#if defined(CONFIG_BOOT_SELFTEST) || !defined(A20_KERNEL_BUILD)
 /* Hold a t0 sentinel until a real supervisor timer IRQ is observed.  The
  * caller runs this only for the RISC-V64 trap regression bootarg. */
     .globl riscv64_trap_t0_test_asm
@@ -525,6 +526,7 @@ riscv64_trap_t0_test_asm:
     ld      ra, 8(sp)
     addi    sp, sp, 16
     ret
+#endif
 
     .globl arch_return_to_user
 arch_return_to_user:

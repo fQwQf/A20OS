@@ -11,11 +11,11 @@ import time
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--bochs-dir',type=Path,required=True,help='built Bochs source directory containing bochs and bios/')
-    ap.add_argument('--kernel',type=Path,required=True,help='fresh kernel.bin built with BRINGUP=1')
+    ap.add_argument('--kernel',type=Path,required=True,help='fresh kernel.bin built with BRINGUP=1 HYP_TEST=1')
     ap.add_argument('--cpus',type=int,default=1)
     ap.add_argument('--without-virtualization',action='store_true')
     ap.add_argument('--timeout',type=float,default=120)
-    ap.add_argument('--output',type=Path,default=Path('.kernel-build/vmx-bochs'))
+    ap.add_argument('--output',type=Path,default=Path('build/vmx-bochs'))
     args=ap.parse_args();b=args.bochs_dir.resolve();out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
     template=Path(__file__).with_name('bochs_loader.S.in')
     bootargs='a20.hyp_test=1'

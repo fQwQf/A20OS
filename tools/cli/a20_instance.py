@@ -91,6 +91,7 @@ class KernelCfg:
     wifi_wcn7850: bool | None = None
     ramfs_media: bool | None = None
     ramfs_distro: bool | None = None
+    selftests: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +389,7 @@ _SECTION_SPECS: Final = {
         "bringup", "nommu", "ubsan", "swap", "werror",
         "cooperative_boot", "storage_read_only", "external_root", "ramfs_user",
         "ramfs_fastfetch", "ramfs_media", "ramfs_distro", "wifi_rtw89", "wifi_wcn7850",
+        "selftests",
     } else "int" if f in {
         "virtio_console_rx_slots", "virtio_console_tx_slots",
         "virtio_console_buffer_size", "virtio_console_ring_size",
