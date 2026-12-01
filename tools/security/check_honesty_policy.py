@@ -526,6 +526,80 @@ def check_snapshot_fail_closed(tree: SourceTree) -> List[Violation]:
     return found
 
 
+@rule("channel-cred-snapshot-fail-closed")
+def check_channel_cred_snapshot_fail_closed(tree: SourceTree) -> List[Violation]:
+    """Channel sender attribution must fail closed when sec_cred is missing.
+
+    Once SEC_CRED_RETIRED_MAX clears task_t::sec_cred (or a snapshot fails to
+    publish), ch_msg_alloc() and Native channel sends must refuse attribution
+    rather than stamping uid/euid 0 and last_valid = 1.
+    """
+    found: List[Violation] = []
+    rel = "kernel/ipc/a20_channel.c"
+    code = _required(tree, rel, "channel-cred-snapshot-fail-closed")
+    if code is None:
+        return [_missing("channel-cred-snapshot-fail-closed", rel)]
+
+    alloc = function_body(code, "ch_msg_alloc")
+    if alloc is None:
+        found.append(
+            Violation(
+                "channel-cred-snapshot-fail-closed",
+                rel,
+                1,
+                "ch_msg_alloc() is missing",
+            )
+        )
+    else:
+        if "if (sender && !sc)" not in alloc:
+            found.append(
+                Violation(
+                    "channel-cred-snapshot-fail-closed",
+                    rel,
+                    1,
+                    "ch_msg_alloc() must refuse tasks without a live snapshot",
+                )
+            )
+        if "sender_euid = (uint32_t)-1" not in alloc or "sender_valid = 0" not in alloc:
+            found.append(
+                Violation(
+                    "channel-cred-snapshot-fail-closed",
+                    rel,
+                    1,
+                    "ch_msg_alloc() fallback must invalidate sender ids",
+                )
+            )
+
+    note = function_body(code, "a20_channel_recv_note_sender")
+    if note is None or "!msg->sender_valid" not in note:
+        found.append(
+            Violation(
+                "channel-cred-snapshot-fail-closed",
+                rel,
+                1,
+                "a20_channel_recv_note_sender() must honor msg->sender_valid",
+            )
+        )
+
+    ipc_rel = "kernel/abi/native/sys_native_ipc.c"
+    ipc_code = _required(tree, ipc_rel, "channel-cred-snapshot-fail-closed")
+    if ipc_code is None:
+        found.append(_missing("channel-cred-snapshot-fail-closed", ipc_rel))
+    else:
+        for fn in ("sys_a20_channel_send", "sys_a20_channel_call"):
+            body = function_body(ipc_code, fn)
+            if body is None or "!task_cred_snapshot(cur)" not in body:
+                found.append(
+                    Violation(
+                        "channel-cred-snapshot-fail-closed",
+                        ipc_rel,
+                        1,
+                        f"{fn}() must reject tasks with no live snapshot",
+                    )
+                )
+    return found
+
+
 # ---------------------------------------------------------------------------
 # SO_PEERCRED semantics
 # ---------------------------------------------------------------------------
@@ -1262,7 +1336,7 @@ def check_security_host_portability(tree: SourceTree) -> List[Violation]:
                 )
             )
 
-    rel = "kernel/security/keyring_host_test.sh"
+    rel = "tools/security/keyring_host_test.sh"
     code = tree.read(rel)
     if code is None:
         found.append(_missing("security-host-portability", rel))
@@ -1459,6 +1533,20 @@ def selftest(root: Path) -> int:
                 "if (0) {",
             ),
         ),
+        "channel-cred-snapshot-fail-closed": [
+            (
+                "kernel/ipc/a20_channel.c",
+                lambda text: text.replace("if (sender && !sc)", "if (0)"),
+            ),
+            (
+                "kernel/abi/native/sys_native_ipc.c",
+                lambda text: text.replace(
+                    "if (!task_cred_snapshot(cur)) return -A20_ERR_ACCESS;",
+                    "if (0) return -A20_ERR_ACCESS;",
+                    1,
+                ),
+            ),
+        ],
         "peercred-effective-ids": (
             "kernel/net/socket/socket_unix.c",
             lambda text: text.replace(

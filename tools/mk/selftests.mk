@@ -11,6 +11,8 @@ test host-tests: $(SELFTEST_BINS)
 	@set -e; for binary in $(SELFTEST_BINS); do "$$binary"; done
 	@$(PYTHON) -m unittest selftests.test_elf_load_span \
 		selftests.test_surface_profile_boundary
+	@$(PYTHON) selftests/drivers/test_surface_clocks.py --cc "$(HOST_CC)" --out $(TMPDIR)/selftests/drivers/surface_clocks
+	@$(PYTHON) selftests/drivers/test_wcn7850_service.py --cc "$(HOST_CC)" --out $(TMPDIR)/selftests/drivers/wcn7850_service
 	@echo 'selftests: PASS'
 
 # Header dependencies matter: a changed production codec must rebuild its test.
