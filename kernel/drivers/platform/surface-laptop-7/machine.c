@@ -67,6 +67,7 @@ static bool surface_firmware_has(const char *id)
     return true;
 }
 
+#ifdef CONFIG_SURFACE_GUI
 static bool surface_firmware_mmio_has(uint64_t physical)
 {
     device_t *dev = device_find_get_by_mmio_bus(physical, &platform_bus);
@@ -75,6 +76,7 @@ static bool surface_firmware_mmio_has(uint64_t physical)
     device_put(dev);
     return true;
 }
+#endif
 
 static resource_t surface_sam_resources[] = {
     {RES_MMIO, 0x00b88000, 0x00b8bfff, 0, "GENI UART2"},

@@ -142,12 +142,13 @@ static const char *const loopback_attrs[] = {
 static int sysfs_gpu_names_for_device(device_t *dev, char *root, size_t root_sz,
                            char *name, size_t name_sz)
 {
+    uint16_t segment = 0;
     unsigned bus, slot, function;
     if (!dev)
         return -ENODEV;
-    if (pci_device_location(dev, &bus, &slot, &function) == 0) {
-        snprintf(root, root_sz, "pci0000:%02x", bus);
-        snprintf(name, name_sz, "0000:%02x:%02x.%u", bus, slot, function);
+    if (pci_device_location_segment(dev, &segment, &bus, &slot, &function) == 0) {
+        snprintf(root, root_sz, "pci%04x:%02x", segment, bus);
+        snprintf(name, name_sz, "%04x:%02x:%02x.%u", segment, bus, slot, function);
         return 1;
     }
     snprintf(root, root_sz, "platform");

@@ -40,11 +40,13 @@ int drv_sdk_v2_dma_domain_create(a20_sdk_dev_t dev,
         return -EINVAL;
     *out = NULL;
     device_t *device = sdk_v2_device(dev);
+    uint16_t segment = 0;
     unsigned bus, slot, function;
-    if (pci_device_location(device, &bus, &slot, &function) < 0)
+    if (pci_device_location_segment(device, &segment, &bus, &slot,
+                                    &function) < 0)
         return -ENODEV;
     uint16_t requester = (uint16_t)((bus << 8) | (slot << 3) | function);
-    const struct iommu_ops *ops = iommu_pci_provider(0, requester);
+    const struct iommu_ops *ops = iommu_pci_provider(segment, requester);
     if (!ops || !ops->domain_alloc)
         return -EOPNOTSUPP;
     struct driver_dma_domain *domain = NULL;
@@ -87,8 +89,17 @@ int drv_sdk_v2_dma_map_pages(a20_sdk_dma_domain_t domain,
     pfn_t *pfns = kmalloc((size_t)count * sizeof(*pfns));
     if (!pfns)
         return -ENOMEM;
-    for (unsigned i = 0; i < count; i++)
-        pfns[i] = (pfn_t)(pages[i] / PAGE_SIZE);
+    for (unsigned i = 0; i < count; i++) {
+        if (pages[i] & (PAGE_SIZE - 1U)) {
+            kfree(pfns);
+            return -EINVAL;
+        }
+        pfns[i] = phys_to_pfn(pages[i]);
+        if (pfns[i] == PFN_NONE) {
+            kfree(pfns);
+            return -EINVAL;
+        }
+    }
     struct driver_dma_mapping *mapping = NULL;
     int ret = driver_dma_map_pages(sdk_v2_domain(domain), pfns, count,
                                    (enum driver_dma_direction)direction,

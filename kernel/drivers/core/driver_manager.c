@@ -253,10 +253,12 @@ static device_t *manager_match_device(const a20_driver_descriptor_t *desc,
         }
         if (match->bus == A20_DRIVER_BUS_PCI) {
             pci_user_device_info_t info;
+            uint16_t segment = 0;
             device_t *dev = NULL;
-            if (pci_user_device_find((uint16_t)match->vendor,
-                                     (uint16_t)match->device, &info) == 0 &&
-                pci_device_find_get(0, info.devid, &dev) == 0) {
+            if (pci_user_device_find_any((uint16_t)match->vendor,
+                                         (uint16_t)match->device, &info,
+                                         &segment) == 0 &&
+                pci_device_find_get(segment, info.devid, &dev) == 0) {
                 dev = manager_usable_device(dev);
                 if (dev)
                     return dev;
@@ -317,14 +319,15 @@ static int manager_match_present(const a20_driver_descriptor_t *desc,
         }
         if (match->bus == A20_DRIVER_BUS_PCI) {
             pci_user_device_info_t info;
-            if (pci_user_device_find((uint16_t)match->vendor,
-                                     (uint16_t)match->device, &info) == 0)
+            if (pci_user_device_find_any((uint16_t)match->vendor,
+                                         (uint16_t)match->device, &info,
+                                         NULL) == 0)
                 return 1;
             /* BAR0-absent functions (some virtio display devices) are still
              * present and load a kernel module; the user-capability lookup
              * above requires a mappable BAR0 and must not gate that path. */
-            device_t *dev = pci_device_find_get_by_id(
-                0, (uint16_t)match->vendor, (uint16_t)match->device, 0);
+            device_t *dev = pci_device_find_get_any_by_id(
+                (uint16_t)match->vendor, (uint16_t)match->device, 0);
             if (dev) {
                 device_put(dev);
                 return 1;
@@ -344,8 +347,9 @@ static int manager_match_present(const a20_driver_descriptor_t *desc,
 
 /* 0: activated, 1: no matching device present (retry on hotplug),
  * negative: error. */
-static int manager_activate_path(const char *path, const char *name,
-                                 int allow_user_services)
+static int manager_activate_path_for(const char *path, const char *name,
+                                     int allow_user_services,
+                                     device_t *hint_dev)
 {
     int fd = vfs_open(path, O_RDONLY, 0);
     if (fd < 0)
@@ -399,7 +403,18 @@ static int manager_activate_path(const char *path, const char *name,
             vfs_close(fd);
             return 1;
         }
-        device_t *dev = manager_match_device(&desc, id_table, match_table);
+        device_t *dev = NULL;
+        if (hint_dev) {
+            if (hint_dev->bus == &pci_bus) {
+                pci_user_device_info_t info;
+                if (pci_user_device_prepare(hint_dev, &info) == 0)
+                    dev = manager_usable_device(device_get(hint_dev));
+            } else {
+                dev = manager_usable_device(device_get(hint_dev));
+            }
+        } else {
+            dev = manager_match_device(&desc, id_table, match_table);
+        }
         /* A matched user-service package needs a published device: its
          * resources and authority come from the StartInfo capability.  An
          * unfiltered package may still register a service without hardware. */
@@ -434,6 +449,12 @@ static int manager_activate_path(const char *path, const char *name,
         vfs_close(fd);
         return -EINVAL;
     }
+}
+
+static int manager_activate_path(const char *path, const char *name,
+                                 int allow_user_services)
+{
+    return manager_activate_path_for(path, name, allow_user_services, NULL);
 }
 
 int driver_manager_activate(const char *store_path)
@@ -616,23 +637,23 @@ static void manager_activate_boot_pass(void)
             entry->activated = 1;
             mutex_unlock(&g_driver_index_lock);
             int ret = manager_activate_path(entry->path, entry->name, 0);
+            mutex_lock(&g_driver_index_lock);
             if (ret < 0)
                 entry->activated = 0;
-            mutex_lock(&g_driver_index_lock);
             continue;
         }
         entry->activated = 1;
         mutex_unlock(&g_driver_index_lock);
         int ret = manager_activate_path(entry->path, entry->name, 1);
+        mutex_lock(&g_driver_index_lock);
         if (ret != 0)
             entry->activated = 0;
-        mutex_lock(&g_driver_index_lock);
     }
     mutex_unlock(&g_driver_index_lock);
 }
 
 static void manager_activate_matching(int bus, uint32_t vendor,
-                                      uint32_t device)
+                                      uint32_t device, device_t *hint_dev)
 {
     mutex_lock(&g_driver_index_lock);
     for (struct driver_index_entry *entry = g_driver_index; entry;
@@ -647,10 +668,11 @@ static void manager_activate_matching(int bus, uint32_t vendor,
          * service spawn run without it so probe can register new drivers. */
         entry->activated = 1;
         mutex_unlock(&g_driver_index_lock);
-        int ret = manager_activate_path(entry->path, entry->name, user);
+        int ret = manager_activate_path_for(entry->path, entry->name, user,
+                                            hint_dev);
+        mutex_lock(&g_driver_index_lock);
         if (ret != 0)
             entry->activated = 0;
-        mutex_lock(&g_driver_index_lock);
     }
     mutex_unlock(&g_driver_index_lock);
 }
@@ -672,10 +694,11 @@ static void manager_activate_firmware_device(device_t *dev)
                    A20_DRIVER_PLACEMENT_USER_SERVICE;
         entry->activated = 1;
         mutex_unlock(&g_driver_index_lock);
-        int ret = manager_activate_path(entry->path, entry->name, user);
+        int ret = manager_activate_path_for(entry->path, entry->name, user,
+                                            dev);
+        mutex_lock(&g_driver_index_lock);
         if (ret != 0)
             entry->activated = 0;
-        mutex_lock(&g_driver_index_lock);
     }
     mutex_unlock(&g_driver_index_lock);
 }
@@ -689,7 +712,8 @@ void driver_manager_device_added(device_t *dev)
     manager_activate_firmware_device(dev);
     if (dev->bus == &pci_bus) {
         uint32_t id = pci_device_id(dev);
-        manager_activate_matching(A20_DRIVER_BUS_PCI, id >> 16, id & 0xffffU);
+        manager_activate_matching(A20_DRIVER_BUS_PCI, id >> 16, id & 0xffffU,
+                                  dev);
         return;
     }
     if (dev->res_count > 0) {
@@ -698,13 +722,13 @@ void driver_manager_device_added(device_t *dev)
                 uint32_t virtio_id = 0;
                 if (udriver_virtio_type_at(dev->res[i].start, &virtio_id) == 0)
                     manager_activate_matching(A20_DRIVER_BUS_VIRTIO,
-                                              virtio_id, 0);
+                                              virtio_id, 0, dev);
                 manager_activate_matching(A20_DRIVER_BUS_MMIO,
-                                          (uint32_t)dev->res[i].start, 0);
+                                          (uint32_t)dev->res[i].start, 0, dev);
                 break;
             }
     }
-    manager_activate_matching(A20_DRIVER_BUS_FIXED, 0, 0);
+    manager_activate_matching(A20_DRIVER_BUS_FIXED, 0, 0, dev);
 }
 
 static int manager_scan_store(const char *store, int optional,

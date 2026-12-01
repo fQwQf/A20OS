@@ -501,7 +501,7 @@ static int vtd_fault_poll(uint32_t pci_id, int owner,
 
 struct vtd_kernel_domain {
     device_t *device;
-    uint16_t requester;
+    uint32_t pci_id;
     int owner;
     bool attached;
 };
@@ -582,7 +582,7 @@ static int vtd_kernel_map(void *opaque, uint64_t physical,
     if (pfn == PFN_NONE)
         return -EINVAL;
     uint64_t iova = 0;
-    int ret = vtd_map_pages(context->requester, context->owner, &pfn, 1, &iova);
+    int ret = vtd_map_pages(context->pci_id, context->owner, &pfn, 1, &iova);
     if (ret)
         return ret;
     *address = iova;
@@ -596,7 +596,7 @@ static int vtd_kernel_unmap(void *opaque, uint64_t address,
 {
     (void)direction;
     struct vtd_kernel_domain *context = opaque;
-    return vtd_unmap_pages(context->requester, context->owner, address, 1);
+    return vtd_unmap_pages(context->pci_id, context->owner, address, 1);
 }
 
 static int vtd_kernel_deactivate(void *opaque)
@@ -606,7 +606,7 @@ static int vtd_kernel_deactivate(void *opaque)
         return -EBUSY;
     if (!context->attached)
         return 0;
-    int ret = vtd_detach_device(context->requester, context->owner);
+    int ret = vtd_detach_device(context->pci_id, context->owner);
     if (!ret)
         context->attached = false;
     return ret;
@@ -618,10 +618,10 @@ static void vtd_kernel_release(void *opaque)
     if (!context)
         return;
     if (context->attached)
-        (void)vtd_detach_device(context->requester, context->owner);
+        (void)vtd_detach_device(context->pci_id, context->owner);
     mutex_lock(&g_vtd.lock);
     vtd_destroy_domain(context->owner);
-    vtd_kernel_reserve(context->requester, false);
+    vtd_kernel_reserve(iommu_pci_id_requester(context->pci_id), false);
     mutex_unlock(&g_vtd.lock);
     kfree(context);
 }
@@ -637,15 +637,18 @@ static int vtd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
         return -ENODEV;
     if (dev->user_owned)
         return -EBUSY;
+    uint16_t segment = 0;
     unsigned bus, slot, function;
-    int ret = pci_device_location(dev, &bus, &slot, &function);
+    int ret = pci_device_location_segment(dev, &segment, &bus, &slot,
+                                          &function);
     if (ret)
         return ret;
+    if (segment != g_vtd.segment)
+        return -EOPNOTSUPP;
     if (bus > 255 || slot > 31 || function > 7)
         return -EINVAL;
     uint16_t requester = (uint16_t)((bus << 8) | (slot << 3) | function);
-    if (requester >> 16)
-        return -EOPNOTSUPP;
+    uint32_t pci_id = iommu_pci_id(segment, requester);
     if (pci_cfg_read16(dev, 0x04) & 4)
         return -EBUSY;
 
@@ -653,7 +656,7 @@ static int vtd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
     if (!context)
         return -ENOMEM;
     mutex_lock(&g_vtd.lock);
-    if (vtd_requester_in_use(requester) || vtd_kernel_reserved(requester)) {
+    if (vtd_requester_in_use(pci_id) || vtd_kernel_reserved(requester)) {
         mutex_unlock(&g_vtd.lock);
         kfree(context);
         return -EBUSY;
@@ -665,11 +668,11 @@ static int vtd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
     }
     vtd_kernel_reserve(requester, true);
     context->owner = --g_vtd_native_owner;
-    context->requester = requester;
+    context->pci_id = pci_id;
     context->device = dev;
     mutex_unlock(&g_vtd.lock);
 
-    ret = vtd_attach_device(requester, context->owner);
+    ret = vtd_attach_device(pci_id, context->owner);
     if (ret) {
         mutex_lock(&g_vtd.lock);
         vtd_destroy_domain(context->owner);
@@ -689,7 +692,7 @@ static int vtd_domain_alloc(struct device *dev, struct driver_dma_domain **out)
     struct driver_dma_domain *domain = NULL;
     ret = driver_dma_domain_create_managed(dev, &ops, context, &domain);
     if (ret) {
-        (void)vtd_detach_device(requester, context->owner);
+        (void)vtd_detach_device(pci_id, context->owner);
         mutex_lock(&g_vtd.lock);
         vtd_destroy_domain(context->owner);
         vtd_kernel_reserve(requester, false);

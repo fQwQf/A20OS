@@ -374,15 +374,17 @@ int pci_device_find_get(uint16_t segment, uint16_t requester, device_t **out) {
     return *out ? 0 : -ENODEV;
 }
 
-device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
-                                    uint16_t device, unsigned index) {
+static device_t *pci_find_by_id_helper(bool any_segment, uint16_t segment,
+                                       uint16_t vendor, uint16_t device,
+                                       unsigned index) {
     device_t *found = NULL;
     unsigned seen = 0;
     driver_discovery_begin();
     for (unsigned i = 0; i < g_pci_slot_count; i++) {
         pci_dev_info_t *info = &g_pci_slots[i]->info;
         device_t *dev = &g_pci_slots[i]->dev;
-        if (g_pci_slots[i]->segment != segment || !g_pci_slots[i]->in_use ||
+        if ((!any_segment && g_pci_slots[i]->segment != segment) ||
+            !g_pci_slots[i]->in_use ||
             info->vendor != vendor || info->device != device ||
             device_is_stopping(dev) || !device_is_registered(dev))
             continue;
@@ -393,6 +395,16 @@ device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
     }
     driver_discovery_end();
     return found;
+}
+
+device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
+                                    uint16_t device, unsigned index) {
+    return pci_find_by_id_helper(false, segment, vendor, device, index);
+}
+
+device_t *pci_device_find_get_any_by_id(uint16_t vendor, uint16_t device,
+                                        unsigned index) {
+    return pci_find_by_id_helper(true, 0, vendor, device, index);
 }
 
 int pci_device_scope_get(device_t *client, uint8_t scope_bus, uint8_t first,
@@ -525,7 +537,8 @@ int pci_intx_irq(const device_t *dev) {
     uint8_t pin = (uint8_t)(pci_ecam_read_seg(info->segment, info->bus, info->dev, info->func, 0x3C) >> 8) & 0x7U;
     if (!pin)
         return -1;
-    return arch_pci_intx_irq(info->bus, info->dev, info->func, (int)pin);
+    return arch_pci_intx_irq_segment(info->segment, info->bus, info->dev,
+                                     info->func, (int)pin);
 }
 
 /* VirtIO modern PCI capability layout (VirtIO 1.0, section 4.1.4.3). */
@@ -944,35 +957,41 @@ int pci_bridge_mmio_window(uint16_t segment, int bus, uint64_t host_base,
                 if ((int)secondary <= best_secondary)
                     continue;
 
-                uint32_t pf_lo = read(segment, b, dev, func, 0x24);
-                uint32_t pf_lim = read(segment, b, dev, func, 0x26);
-                uint64_t pf_base = ((uint64_t)(pf_lo & 0xfff0U)) << 16;
-                uint64_t pf_end =
-                    (((uint64_t)(pf_lim & 0xfff0U)) << 16) | 0xfffffU;
-                if ((pf_lo & 0x6U) == 0x4U) { /* 64-bit prefetchable window */
-                    pf_base |= (uint64_t)read(segment, b, dev, func, 0x28)
-                               << 32;
-                    pf_end |= (uint64_t)read(segment, b, dev, func, 0x2c)
-                              << 32;
-                }
-
+                uint32_t pf_reg = read(segment, b, dev, func, 0x24);
+                uint32_t mem_reg = read(segment, b, dev, func, 0x20);
+                uint64_t host_end = host_base + host_length - 1U;
                 uint64_t window_base = 0, window_end = 0;
-                if (pf_base && pf_end >= pf_base) {
-                    window_base = pf_base;
-                    window_end = pf_end;
-                } else {
-                    uint32_t mem_base = read(segment, b, dev, func, 0x20);
-                    uint32_t mem_lim = read(segment, b, dev, func, 0x22);
+
+                if (pf_reg != 0xffffffffU) {
+                    uint32_t pf_lo = pf_reg & 0xffffU;
+                    uint32_t pf_lim = pf_reg >> 16;
+                    uint64_t pf_base = ((uint64_t)(pf_lo & 0xfff0U)) << 16;
+                    uint64_t pf_end =
+                        (((uint64_t)(pf_lim & 0xfff0U)) << 16) | 0xfffffU;
+                    if ((pf_lo & 0xfU) == 0x1U) { /* 64-bit prefetchable window */
+                        pf_base |= (uint64_t)read(segment, b, dev, func, 0x28)
+                                   << 32;
+                        pf_end |= (uint64_t)read(segment, b, dev, func, 0x2c)
+                                  << 32;
+                    }
+                    if (pf_base && pf_end >= pf_base &&
+                        pf_base >= host_base && pf_end <= host_end) {
+                        window_base = pf_base;
+                        window_end = pf_end;
+                    }
+                }
+                if (!window_base && mem_reg != 0xffffffffU) {
+                    uint32_t mem_base = mem_reg & 0xffffU;
+                    uint32_t mem_lim = mem_reg >> 16;
                     uint64_t mb = ((uint64_t)(mem_base & 0xfff0U)) << 16;
                     uint64_t me =
                         (((uint64_t)(mem_lim & 0xfff0U)) << 16) | 0xfffffU;
-                    if (!mb || me < mb)
-                        continue;
-                    window_base = mb;
-                    window_end = me;
+                    if (mb && me >= mb && mb >= host_base && me <= host_end) {
+                        window_base = mb;
+                        window_end = me;
+                    }
                 }
-                if (window_base < host_base ||
-                    window_end > host_base + host_length - 1U)
+                if (!window_base)
                     continue;
                 best_base = window_base;
                 best_length = window_end - window_base + 1U;
@@ -1277,9 +1296,41 @@ void *pci_map_bar(device_t *dev, unsigned int bar) {
     return device_map_resource(dev, pci_get_bar_resource(dev, bar));
 }
 
-static int pci_user_device_find_index_locked(uint16_t segment, uint16_t vendor,
-                               uint16_t device, unsigned index,
-                               pci_user_device_info_t *out)
+static int pci_user_device_populate_locked(struct pci_slot *slot,
+                                           pci_user_device_info_t *out)
+{
+    if (!slot || !slot->in_use || !out)
+        return -1;
+    pci_dev_info_t *info = &slot->info;
+    device_t *native = &slot->dev;
+    if (device_is_stopping(native) || !device_is_registered(native))
+        return -1;
+    /* A lookup must not resize BARs, rewrite resources or clear BME on a
+     * live kernel/user binding. Unowned devices retain the legacy setup
+     * path until their service explicitly takes ownership. */
+    bool owned = native->drv || native->user_owned;
+    if ((!owned && pci_assign_bars(native, 0) != 0) ||
+        !info->bar[0] || !info->bar_size[0])
+        return -1;
+    out->vendor = info->vendor;
+    out->device = info->device;
+    out->devid = ((uint16_t)info->bus << 8) |
+                 ((uint16_t)info->dev << 3) | info->func;
+    int irq = -1;
+    if (owned) {
+        for (int r = 0; r < native->res_count; r++)
+            if (native->res[r].type == RES_IRQ) { irq = (int)native->res[r].start; break; }
+    } else irq = pci_intx_irq(native);
+    out->irq = irq < 0 ? 0xffffu : (uint16_t)irq;
+    out->bar0_phys = info->bar[0];
+    out->bar0_size = info->bar_size[0];
+    return 0;
+}
+
+static int pci_user_device_find_index_locked(bool any_segment, uint16_t segment,
+                               uint16_t vendor, uint16_t device,
+                               unsigned index, pci_user_device_info_t *out,
+                               uint16_t *out_segment)
 {
     if (!out)
         return -1;
@@ -1289,42 +1340,53 @@ static int pci_user_device_find_index_locked(uint16_t segment, uint16_t vendor,
         if (!g_pci_slots[i]->in_use || device_is_stopping(&g_pci_slots[i]->dev) ||
             !device_is_registered(&g_pci_slots[i]->dev) ||
             !pci_user_function_matches(info->segment, info->vendor,
-                                       info->device, segment, vendor,
-                                       device))
+                                       info->device,
+                                       any_segment ? info->segment : segment,
+                                       vendor, device))
             continue;
         if (seen++ != index)
             continue;
-        device_t *native = &g_pci_slots[i]->dev;
-        /* A lookup must not resize BARs, rewrite resources or clear BME on a
-         * live kernel/user binding. Unowned devices retain the legacy setup
-         * path until their service explicitly takes ownership. */
-        bool owned = native->drv || native->user_owned;
-        if ((!owned && pci_assign_bars(native, 0) != 0) ||
-            !info->bar[0] || !info->bar_size[0])
+        if (pci_user_device_populate_locked(g_pci_slots[i], out) != 0)
             return -1;
-        out->vendor = vendor;
-        out->device = device;
-        out->devid = ((uint16_t)info->bus << 8) |
-                     ((uint16_t)info->dev << 3) | info->func;
-        int irq = -1;
-        if (owned) {
-            for (int r = 0; r < native->res_count; r++)
-                if (native->res[r].type == RES_IRQ) { irq = (int)native->res[r].start; break; }
-        } else irq = pci_intx_irq(native);
-        out->irq = irq < 0 ? 0xffffu : (uint16_t)irq;
-        out->bar0_phys = info->bar[0];
-        out->bar0_size = info->bar_size[0];
+        if (out_segment)
+            *out_segment = info->segment;
         return 0;
     }
     return -1;
+}
+
+int pci_user_device_prepare(device_t *dev, pci_user_device_info_t *out)
+{
+    if (!dev || dev->bus != &pci_bus || !out)
+        return -1;
+    driver_discovery_begin();
+    int ret = -1;
+    for (unsigned i = 0; i < g_pci_slot_count; i++) {
+        if (&g_pci_slots[i]->dev == dev) {
+            ret = pci_user_device_populate_locked(g_pci_slots[i], out);
+            break;
+        }
+    }
+    driver_discovery_end();
+    return ret;
 }
 
 int pci_user_device_find_index_segment(uint16_t segment, uint16_t vendor,
                                        uint16_t device, unsigned index,
                                        pci_user_device_info_t *out) {
     driver_discovery_begin();
-    int ret = pci_user_device_find_index_locked(segment, vendor, device, index,
-                                                out);
+    int ret = pci_user_device_find_index_locked(false, segment, vendor, device,
+                                                index, out, NULL);
+    driver_discovery_end();
+    return ret;
+}
+
+int pci_user_device_find_any(uint16_t vendor, uint16_t device,
+                             pci_user_device_info_t *out,
+                             uint16_t *out_segment) {
+    driver_discovery_begin();
+    int ret = pci_user_device_find_index_locked(true, 0, vendor, device, 0,
+                                                out, out_segment);
     driver_discovery_end();
     return ret;
 }
@@ -1509,6 +1571,16 @@ int __attribute__((weak)) arch_pci_intx_irq(int bus, int dev, int func, int pin)
     return -1;
 }
 
+int __attribute__((weak)) arch_pci_intx_irq_segment(uint16_t segment, int bus,
+                                                    int dev, int func, int pin)
+{
+    /* Legacy platform INTx routers cover segment 0 only; fail closed instead
+     * of aliasing another domain's BDF onto segment 0. */
+    if (segment)
+        return -1;
+    return arch_pci_intx_irq(bus, dev, func, pin);
+}
+
 /* Message-signalled interrupts for one virtio function.  Queue i is bound to
  * vector msix_base + i, which is the whole point of MSI-X over a shared INTx
  * line: one queue no longer contends with another for the same line. */
@@ -1646,8 +1718,9 @@ int pci_virtio_transport_init(device_t *dev, int type,
                 case VIRTIO_PCI_CAP_COMMON_CFG: candidate.common = base + offset; found |= 1; break;
                 case VIRTIO_PCI_CAP_NOTIFY_CFG:
                     candidate.notify = base + offset;
-                    candidate.notify_multiplier = pci_ecam_read(info->bus, info->dev,
-                                                                 info->func, (uint32_t)ptr + 16U);
+                    candidate.notify_multiplier = pci_ecam_read_seg(
+                        info->segment, info->bus, info->dev, info->func,
+                        (uint32_t)ptr + 16U);
                     found |= 2;
                     break;
                 case VIRTIO_PCI_CAP_ISR_CFG: candidate.isr = base + offset; break;
@@ -1688,8 +1761,7 @@ int pci_virtio_transport_init(device_t *dev, int type,
     transport->msix_teardown = pci_virtio_msix_teardown;
     transport->msix_base = -1;
     transport->msix_vectors = 0;
-    transport->irq = arch_pci_intx_irq(info->bus, info->dev, info->func,
-                                       pci_read8(info, 0x3D) & 0x7U);
+    transport->irq = pci_intx_irq(dev);
     kinfo("[VIRTIO-PCI] %s: common=0x%lx notify=0x%lx isr=0x%lx config=0x%lx mult=%u\n",
           dev->name, (unsigned long)candidate.common,
           (unsigned long)candidate.notify, (unsigned long)candidate.isr,
@@ -1732,11 +1804,10 @@ static int pci_publish_bdf(uint16_t segment, int bus, int dev, int func,
         if (vendor == 0xFFFF || vendor == 0x0000)
             return 0;
 
-        /* Header type is 0x0E[23:16]; 1 is a PCI-to-PCI bridge.  Decide it
-         * before any early return: a bridge that is already registered must
-         * still be reported as one, or a rescan stops following it and the
-         * devices behind it get reaped as missing. */
-        uint32_t hdr = pci_ecam_read_seg(segment, bus, dev, func, 0x0E);
+        /* Header type is 0x0E (bits 23:16 of dword 0x0C); 1 is a PCI-to-PCI
+         * bridge.  Decide before any early return and read dword-aligned so
+         * strict ECAM hosts do not reject unaligned offsets. */
+        uint32_t hdr = pci_ecam_read_seg(segment, bus, dev, func, 0x0C);
         int is_bridge = ((hdr >> 16) & 0x7F) == 1;
 
         uint16_t device_id = (uint16_t)((id >> 16) & 0xFFFF);

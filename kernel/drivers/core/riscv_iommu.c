@@ -1197,10 +1197,14 @@ int riscv_iommu_native_identity(device_t *device, uint16_t *devid, int *owner)
         return -EINVAL;
     if (!g_iommu_ready)
         return -ENODEV;
+    uint16_t segment = 0;
     unsigned bus, slot, function;
-    int ret = pci_device_location(device, &bus, &slot, &function);
+    int ret = pci_device_location_segment(device, &segment, &bus, &slot,
+                                          &function);
     if (ret)
         return ret;
+    if (segment != g_iommu_segment)
+        return -EOPNOTSUPP;
     if (bus > 255 || slot > 31 || function > 7)
         return -EINVAL;
     *devid = (bus << 8) | (slot << 3) | function;

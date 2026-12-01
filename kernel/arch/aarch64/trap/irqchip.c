@@ -24,15 +24,32 @@ static uint32_t aarch64_gic_iar[CONFIG_NR_CPUS];
 #endif
 
 /* GICv3 bases are runtime platform data: ACPI/FDT describes them on a
- * generic EFI target while embedded boards keep their compiled defaults. */
-static uintptr_t aarch64_gicd_base = GICD_BASE;
+ * generic EFI target while embedded boards keep their compiled defaults.
+ * Evaluate board macros at call time because some boards compute GICR_BASE
+ * from runtime hardware detection. */
+static uintptr_t aarch64_gicd_base;
+
+static inline uintptr_t gicd_base(void) {
+    return aarch64_gicd_base ? aarch64_gicd_base : (uintptr_t)GICD_BASE;
+}
+
 #ifdef CONFIG_AARCH64_GICV3
-static uintptr_t aarch64_gicr_base = GICR_BASE;
-#ifdef GICR_SIZE
-static uintptr_t aarch64_gicr_size = GICR_SIZE;
-#else
+static uintptr_t aarch64_gicr_base;
 static uintptr_t aarch64_gicr_size;
+
+static inline uintptr_t gicr_base(void) {
+    return aarch64_gicr_base ? aarch64_gicr_base : (uintptr_t)GICR_BASE;
+}
+
+static inline uintptr_t gicr_region_size(void) {
+    if (aarch64_gicr_base)
+        return aarch64_gicr_size;
+#ifdef GICR_SIZE
+    return (uintptr_t)GICR_SIZE;
+#else
+    return 0;
 #endif
+}
 
 void aarch64_gicv3_set_bases(uintptr_t gicd, uintptr_t gicr, uintptr_t size)
 {
@@ -46,7 +63,7 @@ void aarch64_gicv3_set_bases(uintptr_t gicd, uintptr_t gicr, uintptr_t size)
 #endif
 
 static inline volatile uint32_t *gicd_reg32(uint32_t off) {
-    return (volatile uint32_t *)(uintptr_t)(aarch64_gicd_base + off);
+    return (volatile uint32_t *)(uintptr_t)(gicd_base() + off);
 }
 
 #ifndef CONFIG_AARCH64_GICV3
@@ -56,7 +73,7 @@ static inline volatile uint32_t *gicc_reg32(uint32_t off) {
 #endif
 
 static inline volatile uint8_t *gicd_reg8(uint32_t off) {
-    return (volatile uint8_t *)(uintptr_t)(aarch64_gicd_base + off);
+    return (volatile uint8_t *)(uintptr_t)(gicd_base() + off);
 }
 
 #ifdef CONFIG_AARCH64_GICV3
@@ -67,13 +84,14 @@ static inline volatile uint32_t *gicr_reg32(uint32_t off) {
 }
 
 static uintptr_t gicv3_cpu_redistributor(void) {
-#ifdef GICR_SIZE
+    uintptr_t region_base = gicr_base();
+    uintptr_t region_size = gicr_region_size();
+    if (!region_size)
+        return region_base;
     uint64_t mpidr = arch_smp_boot_hw_id();
     uint32_t affinity = (mpidr & 0xffffffU) | ((mpidr >> 8) & 0xff000000U);
-    if (!aarch64_gicr_size)
-        return aarch64_gicr_base;
-    for (uintptr_t offset = 0; offset + 0x20000 <= aarch64_gicr_size;) {
-        uintptr_t base = aarch64_gicr_base + offset;
+    for (uintptr_t offset = 0; offset + 0x20000 <= region_size;) {
+        uintptr_t base = region_base + offset;
         uint64_t typer = aarch64_mmio_read64((const void *)(base + 8));
         if ((uint32_t)(typer >> 32) == affinity)
             return base;
@@ -86,9 +104,6 @@ static uintptr_t gicv3_cpu_redistributor(void) {
 #endif
     }
     return 0;
-#else
-    return aarch64_gicr_base;
-#endif
 }
 
 void aarch64_gicv3_send_reschedule(uint64_t mpidr) {

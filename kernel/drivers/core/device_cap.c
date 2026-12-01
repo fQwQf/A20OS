@@ -47,6 +47,7 @@ struct device_cap_irq {
 struct a20_device_cap {
     uint32_t magic;
     refcount_t refs;
+    mutex_t lock;
     device_t *dev;
     uint16_t segment;
     uint16_t requester;
@@ -123,10 +124,11 @@ static void device_cap_teardown(struct a20_device_cap *cap)
     while (cap->irqs) {
         struct device_cap_irq *entry = cap->irqs;
         cap->irqs = entry->next;
-        /* Cancel while the listener's queue reference still pins it, then
-         * drop the IRQ registration (which releases that reference). */
+        /* Hold our own queue reference across cancel and unlisten so an earlier
+         * udriver_task_cleanup() cannot free @entry->queue before cancel runs. */
         (void)a20_eventq_cancel(entry->queue, (a20_handle_t)entry->irq);
         (void)udriver_irq_unlisten(entry->irq);
+        a20_eventq_release(entry->queue);
         kfree(entry);
     }
     if (cap->bus_master)
@@ -168,6 +170,7 @@ struct a20_device_cap *device_cap_create(device_t *dev, uint32_t rights,
         return NULL;
     cap->magic = DEVICE_CAP_MAGIC;
     refcount_set(&cap->refs, 1);
+    cap->lock = (mutex_t)MUTEX_INIT;
     cap->dev = device_get(dev);
     cap->rights = rights;
     cap->owner_pid = owner_pid;
@@ -304,12 +307,14 @@ int device_cap_get_resource(struct a20_device_cap *cap, uint32_t type,
 }
 
 int device_cap_map_resource(struct a20_device_cap *cap, struct mm_struct *mm,
-                            int index, uint32_t prot, uint64_t *out_va)
+                            int index, uint32_t prot, int owner_pid,
+                            uint64_t *out_va)
 {
     if (!cap || cap->magic != DEVICE_CAP_MAGIC || !mm || !out_va ||
         !prot || (prot & ~3U) || index < 0 ||
         index >= cap->dev->res_count ||
         !(cap->rights & A20_DEVICE_CAP_MMIO) ||
+        owner_pid != cap->owner_pid ||
         device_is_stopping(cap->dev))
         return -EINVAL;
     resource_t *res = &cap->dev->res[index];
@@ -336,7 +341,8 @@ int device_cap_bind_irq(struct a20_device_cap *cap, int index,
                         int owner_pid)
 {
     if (!cap || cap->magic != DEVICE_CAP_MAGIC || !queue ||
-        !(cap->rights & A20_DEVICE_CAP_IRQ) || index < 0)
+        !(cap->rights & A20_DEVICE_CAP_IRQ) || index < 0 ||
+        owner_pid != cap->owner_pid || device_is_stopping(cap->dev))
         return -EINVAL;
     resource_t res;
     if (device_cap_get_resource(cap, RES_IRQ, index, &res) < 0)
@@ -344,12 +350,15 @@ int device_cap_bind_irq(struct a20_device_cap *cap, int index,
     struct device_cap_irq *entry = kmalloc(sizeof(*entry));
     if (!entry)
         return -ENOMEM;
+    mutex_lock(&cap->lock);
     int ret = udriver_irq_listen((uint32_t)res.start, queue, user_data,
                                  owner_pid);
     if (ret < 0) {
+        mutex_unlock(&cap->lock);
         kfree(entry);
         return -EBUSY;
     }
+    refcount_inc(&queue->refcount);
     entry->irq = (uint32_t)res.start;
     entry->queue = queue;
     /* The IRQ path is masked until the event queue can observe SIGNALED, so
@@ -366,13 +375,14 @@ int device_cap_bind_irq(struct a20_device_cap *cap, int index,
     }
     if (watch < 0) {
         (void)udriver_irq_unlisten((uint32_t)res.start);
+        mutex_unlock(&cap->lock);
+        a20_eventq_release(queue);
         kfree(entry);
         return -EBUSY;
     }
-    mutex_lock(&g_device_caps_lock);
     entry->next = cap->irqs;
     cap->irqs = entry;
-    mutex_unlock(&g_device_caps_lock);
+    mutex_unlock(&cap->lock);
     return 0;
 }
 
@@ -394,14 +404,6 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
         return -EINVAL;
     if (!cap->ops)
         return -EOPNOTSUPP; /* no IOMMU route: never expose a raw PA */
-    mutex_lock(&g_device_caps_lock);
-    struct device_cap_dma *existing = device_cap_find_dma(cap, vmo);
-    if (existing) {
-        *out_iova = existing->iova;
-        mutex_unlock(&g_device_caps_lock);
-        return 0;
-    }
-    mutex_unlock(&g_device_caps_lock);
 
     if (vmo->type != VMO_RESIDENT && vmo->type != VMO_CONTIGUOUS)
         return -EACCES;
@@ -411,28 +413,42 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
     if (!count || count > VMO_PIN_MAX_PAGES)
         return -E2BIG;
 
+    mutex_lock(&cap->lock);
+    struct device_cap_dma *existing = device_cap_find_dma(cap, vmo);
+    if (existing) {
+        *out_iova = existing->iova;
+        mutex_unlock(&cap->lock);
+        return 0;
+    }
+
     if (!cap->iommu_attached) {
         int ret = cap->ops->attach_device(device_cap_pci_id(cap),
                                           cap->owner_pid);
-        if (ret && ret != -EINPROGRESS)
+        if (ret && ret != -EINPROGRESS) {
+            mutex_unlock(&cap->lock);
             return -EIO;
+        }
         if (ret == 0) {
             if (pci_user_device_bus_master_segment(cap->segment,
                                                    cap->requester, 1) < 0) {
                 (void)cap->ops->detach_device(device_cap_pci_id(cap),
                                               cap->owner_pid);
+                mutex_unlock(&cap->lock);
                 return -EIO;
             }
             cap->bus_master = 1;
             cap->iommu_attached = 1;
         }
     }
-    if (!cap->iommu_attached)
+    if (!cap->iommu_attached) {
+        mutex_unlock(&cap->lock);
         return -EAGAIN;
+    }
 
     struct device_cap_dma *entry = kcalloc(1, sizeof(*entry));
     pfn_t *pages = kmalloc((size_t)count * sizeof(*pages));
     if (!entry || !pages) {
+        mutex_unlock(&cap->lock);
         kfree(entry);
         kfree(pages);
         return -ENOMEM;
@@ -446,6 +462,7 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
     }
     kfree(pages);
     if (ret) {
+        mutex_unlock(&cap->lock);
         kfree(entry);
         return -EIO;
     }
@@ -453,10 +470,9 @@ int device_cap_map_dma(struct a20_device_cap *cap, struct vmo *vmo,
     entry->vmo = vmo;
     entry->iova = iova;
     entry->npages = count;
-    mutex_lock(&g_device_caps_lock);
     entry->next = cap->dma;
     cap->dma = entry;
-    mutex_unlock(&g_device_caps_lock);
+    mutex_unlock(&cap->lock);
     *out_iova = iova;
     return 0;
 }
@@ -478,24 +494,25 @@ int device_cap_unmap_dma(struct a20_device_cap *cap, struct vmo *vmo)
 {
     if (!cap || cap->magic != DEVICE_CAP_MAGIC || !vmo)
         return -EINVAL;
-    struct device_cap_dma *dead = NULL;
-    mutex_lock(&g_device_caps_lock);
-    for (struct device_cap_dma **at = &cap->dma; *at; at = &(*at)->next) {
-        if ((*at)->vmo != vmo)
-            continue;
-        dead = *at;
-        *at = dead->next;
-        break;
-    }
-    mutex_unlock(&g_device_caps_lock);
-    if (!dead)
+    mutex_lock(&cap->lock);
+    struct device_cap_dma **link = &cap->dma;
+    while (*link && (*link)->vmo != vmo)
+        link = &(*link)->next;
+    struct device_cap_dma *dead = *link;
+    if (!dead) {
+        mutex_unlock(&cap->lock);
         return -ENOENT;
+    }
     int ret = 0;
     if (cap->ops && cap->iommu_attached)
         ret = cap->ops->unmap_pages(device_cap_pci_id(cap), cap->owner_pid,
                                     dead->iova, dead->npages);
-    if (ret)
+    if (ret) {
+        mutex_unlock(&cap->lock);
         return -EIO; /* retain the record so a retry can finish invalidation */
+    }
+    *link = dead->next;
+    mutex_unlock(&cap->lock);
     vmo_release(dead->vmo);
     kfree(dead);
     return 0;

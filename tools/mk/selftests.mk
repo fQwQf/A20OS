@@ -1,7 +1,7 @@
 # Bounded, host-only tests. No QEMU, Rust, downloads or cross compiler.
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=gnu99 -O2 -Wall -Wextra
-SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test udriver_policy_test iommu_segment_test drvmod_unload_policy_test udisk_dma_policy_test
+SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test udriver_policy_test iommu_segment_test drvmod_unload_policy_test udisk_dma_policy_test sdk_v2_dma_test
 SELFTEST_BINS := $(addprefix $(TMPDIR)/selftests/,$(SELFTEST_NAMES))
 
 include tools/mk/manifests.mk
@@ -24,6 +24,19 @@ $(TMPDIR)/selftests/iova_allocator_test: selftests/iova_allocator_test.c \
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -Ikernel/include -Ikernel $^ -o $@
 
+# Host architecture flags for kernel-header extraction tests so selftests run
+# on both x86_64 and aarch64 hosts without pulling foreign inline assembly.
+HOST_UNAME_M := $(shell uname -m)
+ifeq ($(HOST_UNAME_M),aarch64)
+SELFTEST_ARCH_FLAGS := -DCONFIG_AARCH64 -DCONFIG_LOCK_HOST_TEST=1 -Ikernel/arch/aarch64/include
+else ifeq ($(HOST_UNAME_M),arm64)
+SELFTEST_ARCH_FLAGS := -DCONFIG_AARCH64 -DCONFIG_LOCK_HOST_TEST=1 -Ikernel/arch/aarch64/include
+else ifeq ($(HOST_UNAME_M),riscv64)
+SELFTEST_ARCH_FLAGS := -DCONFIG_RISCV64 -DCONFIG_LOCK_HOST_TEST=1 -Ikernel/arch/riscv64/include
+else
+SELFTEST_ARCH_FLAGS := -DCONFIG_X86_64 -DCONFIG_LOCK_HOST_TEST=1 -Ikernel/arch/x86_64/include
+endif
+
 # Native device_open segment validation and capability lookup propagation.
 # device_cap.c is linked with function sections so only the exercised
 # capability path and its stubs are retained.
@@ -35,9 +48,9 @@ $(TMPDIR)/selftests/pci_segment_test: selftests/pci_segment_test.c \
 		kernel/include/drivers/bus/pci_bus.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
-		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \
 		-ffunction-sections -fdata-sections \
-		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		-Ikernel/include -Ikernel \
 		selftests/pci_segment_test.c kernel/drivers/core/device_cap.c \
 		-Wl,--gc-sections -o $@
 
@@ -49,9 +62,9 @@ $(TMPDIR)/selftests/pci_mmio_segment_test: selftests/pci_mmio_segment_test.c \
 		kernel/include/drivers/bus/pci_hal.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
-		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \
 		-ffunction-sections -fdata-sections \
-		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		-Ikernel/include -Ikernel \
 		selftests/pci_mmio_segment_test.c \
 		-Wl,--gc-sections -o $@
 
@@ -62,17 +75,30 @@ $(TMPDIR)/selftests/udriver_policy_test: selftests/udriver_policy_test.c \
 		kernel/include/drivers/core/udriver_policy.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
-		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
-		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \
+		-Ikernel/include -Ikernel \
 		selftests/udriver_policy_test.c -o $@
 
 $(TMPDIR)/selftests/iommu_segment_test: selftests/iommu_segment_test.c \
 		kernel/include/drivers/iommu.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
-		-DBRINGUP -DCONFIG_NR_CPUS=2 -DCONFIG_X86_64 \
-		-Ikernel/arch/x86_64/include -Ikernel/include -Ikernel \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \
+		-Ikernel/include -Ikernel \
 		selftests/iommu_segment_test.c -o $@
+
+$(TMPDIR)/selftests/sdk_v2_dma_test: selftests/sdk_v2_dma_test.c \
+		kernel/drvmod/sdk_v2.c \
+		kernel/include/driver-sdk/a20_drv_sdk_v2.h \
+		kernel/include/drivers/iommu.h \
+		kernel/include/mm/frame.h
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
+		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \
+		-ffunction-sections -fdata-sections \
+		-Ikernel/include -Ikernel \
+		selftests/sdk_v2_dma_test.c kernel/drvmod/sdk_v2.c \
+		-Wl,--gc-sections -o $@
 
 -include $(SELFTEST_BINS:=.d)
 

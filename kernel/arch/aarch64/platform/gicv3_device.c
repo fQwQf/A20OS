@@ -4,7 +4,9 @@
 
 #ifdef CONFIG_AARCH64_GICV3
 
-/* GICR_TYPER contains the MPIDR affinities without the reserved byte. */
+/* GICR_TYPER contains the MPIDR affinities without the reserved byte.
+ * aarch64_gicv3_ops lives in kernel/arch/aarch64/trap/irqchip.c so runtime
+ * ACPI MADT bases and SPI/PPI setup are shared by every GICv3 board. */
 uint64_t aarch64_gicv3_find_redistributor(uint64_t base, uint64_t size) {
     uint64_t mpidr = arch_smp_boot_hw_id();
     uint32_t affinity = (uint32_t)(mpidr & 0xffffffU) |
@@ -20,30 +22,5 @@ uint64_t aarch64_gicv3_find_redistributor(uint64_t base, uint64_t size) {
     }
     return 0;
 }
-
-static void set_irq(uint32_t irq, unsigned offset) {
-    uintptr_t base = irq < 32U ? GICR_BASE + 0x10000 : GICD_BASE;
-    *(volatile uint32_t *)(base + offset + irq / 32U * 4) = 1U << (irq % 32U);
-    arch_mb();
-}
-
-static void enable(uint32_t irq) {
-    set_irq(irq, 0x100);
-}
-
-static void disable(uint32_t irq) {
-    set_irq(irq, 0x180);
-}
-
-static void eoi(uint32_t irq) {
-    __asm__ __volatile__("msr icc_eoir1_el1, %0" :: "r"((uint64_t)irq) : "memory");
-}
-
-/* Trap entry owns initialization and IAR acknowledgement. */
-const irqchip_ops_t aarch64_gicv3_ops = {
-    .enable_irq = enable,
-    .disable_irq = disable,
-    .eoi = eoi,
-};
 
 #endif

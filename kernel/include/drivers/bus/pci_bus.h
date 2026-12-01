@@ -118,6 +118,14 @@ int pci_user_device_find_index(uint16_t vendor, uint16_t device,
 int pci_user_device_find_index_segment(uint16_t segment, uint16_t vendor,
                                        uint16_t device, unsigned index,
                                        pci_user_device_info_t *out);
+/* Find the first published matching user-viewable PCI function in any
+ * segment, returning its segment in *@out_segment when non-NULL. */
+int pci_user_device_find_any(uint16_t vendor, uint16_t device,
+                             pci_user_device_info_t *out,
+                             uint16_t *out_segment);
+/* Populate user-viewable PCI BAR/IRQ metadata for a known @dev, assigning
+ * BARs if it is not yet owned. */
+int pci_user_device_prepare(device_t *dev, pci_user_device_info_t *out);
 /* Segment is part of the lookup key: the same vendor/device in another
  * domain is not the requested function.  Kept inline so the host ABI test can
  * cover the exact predicate used by the production scan. */
@@ -154,6 +162,9 @@ int pci_user_device_find_bar(uint64_t physical, pci_user_device_info_t *out);
  * module can own a function whose first BAR is absent or not yet assigned. */
 device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
                                     uint16_t device, unsigned index);
+/* Segment-agnostic lookup across all registered PCI segments. */
+device_t *pci_device_find_get_any_by_id(uint16_t vendor, uint16_t device,
+                                        unsigned index);
 int pci_user_device_bus_master(uint16_t devid, int enable);
 /* Enable/disable bus mastering on one segment-local requester.  The legacy
  * wrapper above is segment zero; capability owners pass their recorded
