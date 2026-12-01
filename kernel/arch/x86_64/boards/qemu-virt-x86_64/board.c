@@ -3,7 +3,7 @@
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/platform_bus.h"
 #include "drivers/audio/pc_speaker.h"
-#include "drivers/char/cmos_rtc.h"
+#include "drivers/rtc/cmos_rtc.h"
 #include "core/arch.h"
 #include "core/bootargs.h"
 #include "core/string.h"

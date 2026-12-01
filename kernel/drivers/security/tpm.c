@@ -1,19 +1,7 @@
 /*
- * TPM 2.0 driver (TIS / FIFO) — drvmod module (x86_64).
- *
- * Migrated from kernel/drivers/security/tpm.c (removed). The module binds
- * the kernel-registered "tpm" fixed device and discovers the TPM through
- * the MMIO resource supplied by the platform device.  With no TPM attached the
- * probe returns -ENODEV and the module stays idle.
+ * TPM 2.0 driver (TIS / FIFO, x86_64).
+ * Module packaging lives in kernel/drvmod/modules/tpm.c.
  */
-
-#include "drvmod/drvmod.h"
-
-A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
-                      A20_DRIVER_TYPE_SECURITY, "tpm2-tis", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO | A20_DRIVER_RES_IRQ,
-                      0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_FIXED,
-                                           0x54504D00UL, 0));
 
 #include "core/klog.h"
 #include "core/string.h"
@@ -23,6 +11,7 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 #include "core/types.h"
 #include "core/defs.h"
 #include "core/errno.h"
+#include "drivers/core/driver_register.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_hwapi.h"
@@ -465,9 +454,4 @@ static driver_t tpm_driver = {
     .class_type = DEV_CLASS_NONE,
 };
 
-uintptr_t DriverEntry(void)
-{
-    int r = drv_driver_register(&tpm_driver);
-    drv_log("[TPM] driver registered in core: %d\n", r);
-    return r == 0 ? 0 : 1;
-}
+DRIVER_REGISTER(tpm_driver);

@@ -193,7 +193,7 @@ static const char *rtl8139_param_value(const char *tok, const char *tok_end,
     if ((size_t)(tok_end - tok) < klen + 1)
         return NULL;
     /* memcmp(), not strncmp(): this file is also #included verbatim by
-     * kernel/drvmod/examples/rtl8139.c, and a loadable module may only call
+     * kernel/drvmod/modules/rtl8139.c, and a loadable module may only call
      * symbols in the kernel's drv_export_table[] -- strncpy/memcmp/strcmp/
      * strlen are exported (kernel/drvmod/framework.c:313-318) but strncmp is
      * not, and the loader rejects the package outright on an unresolved

@@ -34,7 +34,7 @@
 #include "core/stdio.h"
 #include "core/timer.h"
 #include "drivers/audio/pc_speaker.h"
-#include "drivers/char/cmos_rtc.h"
+#include "drivers/rtc/cmos_rtc.h"
 #include "drivers/bus/pci_hal.h"
 #include "drivers/bus/platform_bus.h"
 #include "drivers/core/driver_core.h"

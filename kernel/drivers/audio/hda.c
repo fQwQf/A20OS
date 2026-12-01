@@ -1,23 +1,7 @@
 /*
- * Intel High Definition Audio PCM playback driver — drvmod module
- * (arch-independent PCI class).  Migrated from kernel/drivers/audio/
- * hda.c + hda_codec.c (removed).  The module registers the standard PCI
- * class driver through the framework bridge; DRVMOD_SMOKE=1 carries the
- * in-probe stream smoke test (CONFIG_HDA_SMOKE_TEST, same code).
+ * Intel High Definition Audio PCM playback driver.
  */
-
-#ifdef CONFIG_DRIVER_DEPLOYMENT_EMBEDDED
 #include "drivers/core/driver_register.h"
-#include "core/klog.h"
-#else
-#include "drvmod/drvmod.h"
-
-A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
-                      A20_DRIVER_TYPE_AUDIO, "intel-hda", A20_DRIVER_ABI, A20_DRIVER_RES_MMIO | A20_DRIVER_RES_IRQ | A20_DRIVER_RES_DMA,
-                      0, 1,
-                      A20_DRIVER_MATCH(A20_DRIVER_BUS_PCI,
-                                           0xFFFFFFFFU, 0xFFFFFFFFU));
-#endif
 #include "drivers/audio/audio_core.h"
 #include "drivers/audio/hda_internal.h"
 #include "drivers/audio/backend.h"
@@ -27,8 +11,9 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/workqueue.h"
 #include "core/errno.h"
-#include "core/poll.h"
+#include "core/klog.h"
 #include "core/lock.h"
+#include "core/poll.h"
 #include "core/stdio.h"
 #include "core/string.h"
 #include "core/sync.h"
@@ -36,30 +21,6 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 #include "mm/slab.h"
 #include "proc/proc.h"
 #include <stdint.h>
-
-#ifndef CONFIG_DRIVER_DEPLOYMENT_EMBEDDED
-#undef kinfo
-#undef kerr
-#define kinfo(...) drv_log(__VA_ARGS__)
-#define kerr(...) drv_log(__VA_ARGS__)
-#endif
-
-/*
- * Intel High Definition Audio PCM playback driver
- */
-#include "drivers/audio/audio_core.h"
-#include "drivers/audio/hda_internal.h"
-#include "drivers/bus/pci_bus.h"
-#include "drivers/core/driver_class.h"
-#include "drivers/core/driver_hwapi.h"
-#include "core/errno.h"
-#include "core/lock.h"
-#include "core/stdio.h"
-#include "core/string.h"
-#include "core/sync.h"
-#include "core/timer.h"
-#include "mm/slab.h"
-#include "proc/proc.h"
 
 #define HDA_REG_GCAP       0x00U
 #define HDA_REG_GCTL       0x08U
@@ -1222,13 +1183,4 @@ void hda_codec_disable(hda_controller_t *hda)
     hda->codec_configured = 0;
 }
 
-#ifdef CONFIG_DRIVER_DEPLOYMENT_EMBEDDED
 DRIVER_REGISTER(hda_driver);
-#else
-uintptr_t DriverEntry(void)
-{
-    int r = drv_driver_register(&hda_driver);
-    drv_log("[HDA] driver registered in core: %d\n", r);
-    return r == 0 ? 0 : 1;
-}
-#endif

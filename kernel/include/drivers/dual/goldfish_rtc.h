@@ -3,8 +3,8 @@
  *
  * Single source for the register map and register-level protocol of the
  * QEMU virt goldfish RTC (hw/rtc/goldfish_rtc.c, Linux goldfish driver).
- * Both the kernel-mode driver (the drvmod module
- * kernel/drvmod/examples/goldfish_rtc.c) and the user-space driver
+ * Both the kernel-mode driver (kernel/drivers/rtc/goldfish_rtc.c via
+ * kernel/drvmod/modules/goldfish_rtc.c) and the user-space driver
  * (user/svc/rtcd.c) are built on this header;
  * placement comes from drv_env.h (DRV_ENV_KERNEL / DRV_ENV_USER).
  */

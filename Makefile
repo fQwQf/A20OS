@@ -230,7 +230,8 @@ DRIVER_BOOT_SELFTESTS ?= $(KERNEL_SELFTESTS)
 HYP_TEST ?= $(KERNEL_SELFTESTS)
 BOOT_SELFTEST ?= $(KERNEL_SELFTESTS)
 CLUSTER_SELFTEST ?= $(KERNEL_SELFTESTS)
-$(foreach _k,DRIVER_RUNTIME_TEST PCI_APERTURE_TEST DRIVER_BOOT_SELFTESTS HYP_TEST BOOT_SELFTEST CLUSTER_SELFTEST,\
+DRIVER_PROBES ?= $(KERNEL_SELFTESTS)
+$(foreach _k,DRIVER_RUNTIME_TEST PCI_APERTURE_TEST DRIVER_BOOT_SELFTESTS HYP_TEST BOOT_SELFTEST CLUSTER_SELFTEST DRIVER_PROBES,\
   $(if $(filter $($(_k)),0 1),,$(error $(_k) must be 0 or 1)))
 # Explicit freestanding BSD bootstrap diagnostic artifact; never a fallback backend.
 BSD_BOOTSTRAP_OBJECT ?=
@@ -342,9 +343,8 @@ CONFIG_SLAB_DEBUG ?= 0
 
 # Single knob for the CONFIG_HDA_SMOKE_TEST / CONFIG_NVME_SMOKE_TEST macros in
 # the loadable driver packages.  Those macros are consumed *only* by
-# kernel/drvmod/examples/{hda,nvme}.c, which tools/mk/driver-modules.mk compiles
-# with its own DRVMOD_CFLAGS; the built-in HDA/NVMe drivers they were migrated
-# from are gone, so the kernel CFLAGS never carried them.  The per-driver
+# kernel/drvmod/modules/{hda,nvme}.c, which tools/mk/driver-modules.mk compiles
+# with its own DRVMOD_CFLAGS; the built-in HDA/NVMe drivers share the same core
 # CONFIG_* names above now only pick the BUILD_VARIANT component that keeps the
 # smoke builds in their own artifact directory.
 DRVMOD_SMOKE ?= 0

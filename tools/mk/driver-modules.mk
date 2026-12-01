@@ -38,10 +38,13 @@ endif
 DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES))
 endif
 
-# Test card with two PCM devices.  DriverEntry stays inert unless the
-# instance sets audio.pcm_test=1, so it can be packaged without changing a
-# normal boot's device set.
+# Diagnostic / negative-fixture probes are gated by DRIVER_PROBES (defaults to
+# KERNEL_SELFTESTS so release/default builds stay free of test probes).
+ifeq ($(DRIVER_PROBES),1)
 DRVMOD_MODULES += audio-pcm-test.a20drv
+else
+DRVMOD_MODULES := $(filter-out abi-probe.a20drv,$(DRVMOD_MODULES))
+endif
 
 ifeq ($(ARCH),x86_64)
 ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
@@ -68,7 +71,8 @@ endif
 DRVMOD_BUILD_DIR := $(if $(filter 1,$(RAMFS_USER)),$(BUILD_DIR)/driver-modules,$(USER_BUILD_DIR))
 DRVMOD_USER_BUILD_PREREQ := $(if $(filter 1,$(RAMFS_USER)),,$(USER_BUILD_STAMP))
 
-DRVMOD_DIR := kernel/drvmod/examples
+DRVMOD_DIR := kernel/drvmod/modules
+DRVMOD_PROBES_DIR := kernel/drvmod/probes
 ifeq ($(ARCH),riscv64)
 DRVMOD_GCC := $(CCACHE_PREFIX)$(RISCV_ELF_PREFIX)gcc
 DRVMOD_CFLAGS := -ffreestanding -nostdlib -mcmodel=medany -fPIC -mno-relax \
@@ -232,35 +236,36 @@ $(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_MODULE_NAMES)): $(DRVMOD_BUILD_DIR)/s
 -include $(wildcard $(SURFACE_MODULE_BUILD_DIR)/*.d $(SURFACE_MODULE_BUILD_DIR)/drivers/*/*.d $(SURFACE_MODULE_BUILD_DIR)/drivers/*/*/*.d)
 endif
 
-$(DRVMOD_BUILD_DIR)/rtc.a20drv: $(DRVMOD_DIR)/goldfish_rtc.c kernel/include/drvmod/drvmod.h
+$(DRVMOD_BUILD_DIR)/rtc.a20drv: $(DRVMOD_DIR)/goldfish_rtc.c kernel/drivers/rtc/goldfish_rtc.c kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/abi-probe.a20drv: $(DRVMOD_DIR)/abi_probe.c kernel/include/drvmod/drvmod.h
+$(DRVMOD_BUILD_DIR)/abi-probe.a20drv: $(DRVMOD_PROBES_DIR)/abi_probe.c kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/audio-pcm-test.a20drv: $(DRVMOD_DIR)/audio_pcm_test.c \
+$(DRVMOD_BUILD_DIR)/audio-pcm-test.a20drv: $(DRVMOD_PROBES_DIR)/audio_pcm_test.c \
 		kernel/include/drvmod/drvmod.h kernel/include/drivers/audio/audio_core.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/pc-spkr.a20drv: $(DRVMOD_DIR)/pc_spkr.c kernel/include/drvmod/drvmod.h
+$(DRVMOD_BUILD_DIR)/pc-spkr.a20drv: $(DRVMOD_DIR)/pc_spkr.c kernel/drivers/audio/pc_speaker.c \
+		kernel/include/drivers/audio/pc_speaker.h kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/cmos-rtc.a20drv: $(DRVMOD_DIR)/cmos_rtc.c \
-		kernel/include/drvmod/drvmod.h kernel/include/drivers/char/cmos_rtc.h
+$(DRVMOD_BUILD_DIR)/cmos-rtc.a20drv: $(DRVMOD_DIR)/cmos_rtc.c kernel/drivers/rtc/cmos_rtc.c \
+		kernel/include/drvmod/drvmod.h kernel/include/drivers/rtc/cmos_rtc.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/vinput.a20drv: $(DRVMOD_DIR)/vinput.c \
+$(DRVMOD_BUILD_DIR)/vinput.a20drv: $(DRVMOD_DIR)/vinput.c kernel/drivers/input/virtio_input.c \
 		kernel/include/drvmod/drvmod.h kernel/include/drivers/input/virtio_input.h \
 		kernel/include/drivers/dual/virtio_mmio.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/hda.a20drv: $(DRVMOD_DIR)/hda.c kernel/include/drvmod/drvmod.h
+$(DRVMOD_BUILD_DIR)/hda.a20drv: $(DRVMOD_DIR)/hda.c kernel/drivers/audio/hda.c kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) $(if $(filter 1,$(DRVMOD_SMOKE)),-DCONFIG_HDA_SMOKE_TEST,) -c $< -o $@
 
@@ -268,7 +273,7 @@ $(DRVMOD_BUILD_DIR)/nvme.a20drv: $(DRVMOD_DIR)/nvme.c kernel/drivers/block/nvme.
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) $(if $(filter 1,$(DRVMOD_SMOKE)),-DCONFIG_NVME_SMOKE_TEST,) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/tpm.a20drv: $(DRVMOD_DIR)/tpm.c kernel/include/drvmod/drvmod.h
+$(DRVMOD_BUILD_DIR)/tpm.a20drv: $(DRVMOD_DIR)/tpm.c kernel/drivers/security/tpm.c kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
@@ -276,7 +281,7 @@ $(DRVMOD_BUILD_DIR)/ps2.a20drv: $(DRVMOD_DIR)/ps2.c kernel/drivers/input/ps2.c k
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-$(DRVMOD_BUILD_DIR)/vinput-probe.a20drv: $(DRVMOD_DIR)/vinput_probe.c \
+$(DRVMOD_BUILD_DIR)/vinput-probe.a20drv: $(DRVMOD_PROBES_DIR)/vinput_probe.c \
 		kernel/include/drvmod/drvmod.h kernel/include/drivers/dual/drv_env.h \
 		kernel/include/drivers/dual/virtio_input.h kernel/include/drivers/dual/virtio_mmio.h \
 		kernel/include/drivers/virtio_ids.h
@@ -423,7 +428,7 @@ $(DRVMOD_BUILD_DIR)/usb-storage.a20drv: $(DRVMOD_DIR)/usb_storage.c kernel/drive
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-.PHONY: virtio-blk-module drvmod-examples check-x86-drvmod-isa
+.PHONY: virtio-blk-module drvmod-modules drvmod-examples check-x86-drvmod-isa
 
 virtio-blk-module: $(DRVMOD_BUILD_DIR)/virtio-blk.a20drv
 
@@ -431,12 +436,13 @@ ifeq ($(ARCH),x86_64)
 X86_DRVMOD_ELFS := $(addprefix $(DRVMOD_BUILD_DIR)/,$(DRVMOD_MODULES))
 check-x86-drvmod-isa: $(X86_DRVMOD_ELFS) tools/check/check_x86_drvmod_isa.py
 	$(PYTHON) tools/check/check_x86_drvmod_isa.py $(X86_DRVMOD_ELFS)
-drvmod-examples: check-x86-drvmod-isa
+drvmod-modules: check-x86-drvmod-isa
 endif
 
-drvmod-examples: $(addprefix $(DRVMOD_BUILD_DIR)/,$(DRVMOD_MODULES))
+drvmod-modules: $(addprefix $(DRVMOD_BUILD_DIR)/,$(DRVMOD_MODULES))
+drvmod-examples: drvmod-modules
 
-$(FAT32_IMG): drvmod-examples $(addprefix $(DRVMOD_BUILD_DIR)/,$(RUNTIME_DRVMOD_MODULES))
+$(FAT32_IMG): drvmod-modules $(addprefix $(DRVMOD_BUILD_DIR)/,$(RUNTIME_DRVMOD_MODULES))
 
 DRIVER_STORE_USER_PACKAGES = $(notdir $(NATIVE_RTCDD_BIN)) \
                              $(notdir $(NATIVE_UBDD_BIN)) \
@@ -447,8 +453,9 @@ else
 
 DRIVER_STORE_USER_PACKAGES :=
 
-drvmod-examples:
-	@echo "drvmod-examples: skipped (DRIVER_DEPLOYMENT=embedded)"
+drvmod-modules:
+	@echo "drvmod-modules: skipped (DRIVER_DEPLOYMENT=embedded)"
+drvmod-examples: drvmod-modules
 
 endif
 

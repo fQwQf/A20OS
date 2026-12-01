@@ -83,20 +83,26 @@ EMBEDDED_DEVICE_DRIVER_SRCS := \
     $(KERNEL_DIR)/drivers/audio/sunxi_audio.c \
     $(KERNEL_DIR)/drivers/audio/rk817_audio.c \
     $(KERNEL_DIR)/drivers/audio/sg2002_audio.c \
-    $(KERNEL_DIR)/drvmod/examples/hda.c \
-    $(KERNEL_DIR)/drvmod/examples/vinput.c \
+    $(KERNEL_DIR)/drivers/audio/hda.c \
+    $(KERNEL_DIR)/drivers/input/virtio_input.c \
     $(KERNEL_DIR)/drivers/usb/host/xhci.c \
     $(KERNEL_DIR)/drivers/usb/class/usb_hid.c \
     $(KERNEL_DIR)/drivers/usb/class/usb_hub.c \
     $(KERNEL_DIR)/drivers/usb/class/usb_storage.c
 
-# NVMe and PS/2 share the implementations used by their drvmod wrappers.
-# Boards with an early NVMe disk or i8042 need them before DriverStore exists.
+# Architecture-scoped and shared device implementations also used by drvmod wrappers.
+ifeq ($(filter $(ARCH),riscv64 aarch64 loongarch64),$(ARCH))
+EMBEDDED_DEVICE_DRIVER_SRCS += $(KERNEL_DIR)/drivers/rtc/goldfish_rtc.c
+endif
 ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64),$(ARCH))
 EMBEDDED_DEVICE_DRIVER_SRCS += $(KERNEL_DIR)/drivers/block/nvme.c
 endif
 ifeq ($(ARCH),x86_64)
-EMBEDDED_DEVICE_DRIVER_SRCS += $(KERNEL_DIR)/drivers/input/ps2.c
+EMBEDDED_DEVICE_DRIVER_SRCS += \
+    $(KERNEL_DIR)/drivers/audio/pc_speaker.c \
+    $(KERNEL_DIR)/drivers/input/ps2.c \
+    $(KERNEL_DIR)/drivers/rtc/cmos_rtc.c \
+    $(KERNEL_DIR)/drivers/security/tpm.c
 endif
 
 DRIVER_TEST_SRCS :=

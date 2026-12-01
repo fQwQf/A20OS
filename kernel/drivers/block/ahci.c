@@ -170,7 +170,7 @@ static int ahci_poll_requested(void)
     const char *cmdline = bootargs_get();
     static const char key[] = "a20.ahci.poll=";
     /* memcmp(), not strncmp(): this file is also #included verbatim by
-     * kernel/drvmod/examples/ahci.c, and a loadable module may only call
+     * kernel/drvmod/modules/ahci.c, and a loadable module may only call
      * symbols in the kernel's drv_export_table[] -- strncpy/memcmp/strcmp/
      * strlen are exported (kernel/drvmod/framework.c:313-318) but strncmp is
      * not, and the loader rejects the package outright on an unresolved
