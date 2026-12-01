@@ -73,28 +73,28 @@ check-mcu-shared-kernel:
 _check-mcu-shared-kernel: kernel-only
 	$(PYTHON) tools/mcu/check-mcu-shared-kernel.py \
 		$(BUILD_DIR)/kernel.elf \
-		--report .kernel-build/cluster/shared-kernel/report.json
+		--report build/cluster/shared-kernel/report.json
 
 .PHONY: check-mcu-shared-fabric
 check-mcu-shared-fabric:
 	verilator --binary --timing --top-module a20_fabric_tb \
-		-Mdir .kernel-build/cluster/shared-fabric-verilator \
+		-Mdir build/cluster/shared-fabric-verilator \
 		hardware/shared-mcu/a20_fabric.sv hardware/shared-mcu/a20_fabric_tb.sv
-	.kernel-build/cluster/shared-fabric-verilator/Va20_fabric_tb
+	build/cluster/shared-fabric-verilator/Va20_fabric_tb
 
 .PHONY: check-mcu-shared-bus
 check-mcu-shared-bus:
 	verilator --binary --timing --top-module a20_shared_top_tb \
-		-Mdir .kernel-build/cluster/shared-bus-verilator \
+		-Mdir build/cluster/shared-bus-verilator \
 		hardware/shared-mcu/a20_fabric.sv hardware/shared-mcu/a20_fsmc_bridge.sv \
 		hardware/shared-mcu/a20_shared_ram.sv hardware/shared-mcu/a20_shared_top.sv \
 		hardware/shared-mcu/a20_shared_top_tb.sv
-	.kernel-build/cluster/shared-bus-verilator/Va20_shared_top_tb
+	build/cluster/shared-bus-verilator/Va20_shared_top_tb
 
 .PHONY: build-mcu-shared-rtl check-mcu-shared-rtl _check-mcu-shared-rtl
 build-mcu-shared-rtl:
 	verilator --cc --exe --build -j 4 --top-module a20_shared_top \
-		-GCPUS=2 -GRAM_ADDR_BITS=20 -Mdir .kernel-build/cluster/shared-rtl-verilator \
+		-GCPUS=2 -GRAM_ADDR_BITS=20 -Mdir build/cluster/shared-rtl-verilator \
 		hardware/shared-mcu/a20_fabric.sv hardware/shared-mcu/a20_fsmc_bridge.sv \
 		hardware/shared-mcu/a20_shared_ram.sv hardware/shared-mcu/a20_shared_top.sv \
 		$(CURDIR)/hardware/shared-mcu/a20_bus_cosim.cpp
@@ -107,8 +107,8 @@ check-mcu-shared-rtl: build-mcu-shared-rtl
 
 _check-mcu-shared-rtl: kernel-only
 	$(PYTHON) tools/mcu/check-mcu-shared-rtl.py $(BUILD_DIR)/kernel.elf \
-		--backend .kernel-build/cluster/shared-rtl-verilator/Va20_shared_top \
-		--report .kernel-build/cluster/shared-kernel/report-rtl.json
+		--backend build/cluster/shared-rtl-verilator/Va20_shared_top \
+		--report build/cluster/shared-kernel/report-rtl.json
 
 .PHONY: check-mcu-program check-mcu-program-rtl _check-mcu-program _check-mcu-program-rtl
 check-mcu-program:
@@ -125,12 +125,12 @@ check-mcu-program-rtl: build-mcu-shared-rtl
 
 _check-mcu-program: kernel-only
 	$(PYTHON) tools/mcu/check-mcu-program.py $(BUILD_DIR)/kernel.elf \
-		--report .kernel-build/cluster/shared-program/report.json
+		--report build/cluster/shared-program/report.json
 
 _check-mcu-program-rtl: kernel-only
 	$(PYTHON) tools/mcu/check-mcu-program.py $(BUILD_DIR)/kernel.elf \
-		--backend .kernel-build/cluster/shared-rtl-verilator/Va20_shared_top \
-		--report .kernel-build/cluster/shared-program/report-rtl.json
+		--backend build/cluster/shared-rtl-verilator/Va20_shared_top \
+		--report build/cluster/shared-program/report-rtl.json
 
 ifeq ($(MCU_NATIVE_PROGRAM)$(MCU_SHARED_TEST),11)
 $(BUILD_DIR)/arch/armv7m/boot/program_test.o: $(BUILD_DIR)/mcu-test-program.elf

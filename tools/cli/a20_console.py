@@ -323,7 +323,7 @@ def _run_reset(command: str) -> None:
 
 
 def console_log_path(inst: Instance, repo_root: Path = REPO_ROOT) -> Path:
-    return repo_root / (inst.target.log or f".kernel-build/console/{inst.name}.log")
+    return repo_root / (inst.target.log or f"build/console/{inst.name}.log")
 
 
 def open_transport(inst: Instance) -> Transport:

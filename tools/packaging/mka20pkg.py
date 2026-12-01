@@ -29,9 +29,9 @@ signed packages additionally verify with `--keys-dir`.
 Placeholders available in recipe fields:
     {arch}         target apk architecture (e.g. riscv64)
     {variant}      user build variant (arch, or arch-nommu for NOMMU)
-    {build_dir}    userland build output dir (user/build/<variant>)
-    {extra_dir}    extra package build output dir (user/build/extra/<arch>)
-    {kernel_build} kernel build dir (.kernel-build/<arch>)
+    {build_dir}    userland build output dir (build/user/<variant>)
+    {extra_dir}    extra package build output dir (build/user/extra/<arch>)
+    {kernel_build} kernel build dir (build/kernel/<arch>)
     {name}         package name from [package]
     {version}      package version from [package]
     {repo}         repository root
@@ -364,11 +364,11 @@ def main() -> None:
     ap.add_argument("-o", "--outdir", type=Path, default=None,
                     help="output directory (default: build/packages/<arch>)")
     ap.add_argument("--build-dir", type=Path, default=None,
-                    help="userland build dir (default: user/build/<variant>)")
+                    help="userland build dir (default: build/user/<variant>)")
     ap.add_argument("--extra-dir", type=Path, default=None,
-                    help="extra build dir (default: user/build/extra/<arch>)")
+                    help="extra build dir (default: build/user/extra/<arch>)")
     ap.add_argument("--kernel-build-dir", type=Path, default=None,
-                    help="kernel build dir (default: .kernel-build/<arch>)")
+                    help="kernel build dir (default: build/kernel/<arch>)")
     ap.add_argument("--variant", default=None,
                     help="user build variant (default: <arch> or A20_VARIANT)")
     ap.add_argument("--repo-root", type=Path, default=None,
@@ -402,9 +402,9 @@ def main() -> None:
         repo=str(repo_root),
         name=str(pkg["name"]),
         version=str(pkg["version"]),
-        build_dir=str(args.build_dir or repo_root / "user" / "build" / variant),
-        extra_dir=str(args.extra_dir or repo_root / "user" / "build" / "extra" / arch),
-        kernel_build=str(args.kernel_build_dir or repo_root / ".kernel-build" / arch),
+        build_dir=str(args.build_dir or repo_root / "build" / "user" / variant),
+        extra_dir=str(args.extra_dir or repo_root / "build" / "user" / "extra" / arch),
+        kernel_build=str(args.kernel_build_dir or repo_root / "build" / "kernel" / arch),
     )
     for key, value in recipe.vars.items():
         ph[key] = substitute(str(value), ph, f"{recipe_path.name}: [vars] {key}")

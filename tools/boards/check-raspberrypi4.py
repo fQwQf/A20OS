@@ -18,7 +18,7 @@ from raspberrypi4_fixture import board_dtb
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--kernel", type=Path, required=True)
 parser.add_argument("--report", type=Path,
-                    default=Path(".kernel-build/cluster/raspberrypi4/report.json"))
+                    default=Path("build/cluster/raspberrypi4/report.json"))
 parser.add_argument("--qemu", default="qemu-system-aarch64")
 parser.add_argument("--timeout", type=float, default=20)
 args = parser.parse_args()

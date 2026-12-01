@@ -1339,7 +1339,7 @@ BUILD_VARIANT_FULL := $(BUILD_VARIANT)
 ifneq ($(shell printf '%s' '$(BUILD_VARIANT_FULL)' | awk 'length($$0) > 120 { print "long" }'),)
 BUILD_VARIANT := $(firstword $(subst -, ,$(BUILD_VARIANT_FULL)))-$(shell printf '%s' '$(BUILD_VARIANT_FULL)' | sha256sum | cut -c1-16)
 endif
-BUILD_DIR = .kernel-build/$(ARCH)-$(BOARD)-$(BUILD_VARIANT)
+BUILD_DIR = build/kernel/$(ARCH)-$(BOARD)-$(BUILD_VARIANT)
 FAT32_IMG = $(BUILD_DIR)/fat32.img
 
 # Gates that launch QEMU themselves need the image paths the default variant
@@ -1363,7 +1363,7 @@ USER_LIBC_VARIANT = $(ARCH)$(if $(filter 1,$(NOMMU)),-nommu,)
 # Driver blobs contain inline CPU/MMIO helpers, so shared-domain modules must
 # never overwrite packages consumed by ordinary kernels.
 USER_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(USER_LIBC_VARIANT)$(if $(filter 1,$(QEMU_SHARED_SMP)),-shared-qemu,)
-USER_BUILD_DIR = user/build/$(USER_VARIANT)
+USER_BUILD_DIR = build/user/$(USER_VARIANT)
 USER_BUILD_STAMP = $(USER_BUILD_DIR)/.build-id
 ARCH_INCLUDE_DIR = $(KERNEL_DIR)/arch/$(ARCH)/include
 BOARD_INCLUDE_DIR = $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)
@@ -1800,7 +1800,9 @@ QEMU         := $(QEMU_$(ARCH))
 # Pointing at a directory that holds no library produces an LD_LIBRARY_PATH
 # that silently does nothing, and the symptom is the stale system library still
 # being loaded -- which looks exactly like "the build did not take effect".
-QEMU_VIRGL_LIB := $(firstword $(wildcard tools/virgl/install/lib/libvirglrenderer.so.1) \
+QEMU_VIRGL_LIB := $(firstword $(wildcard build/virgl/install/lib/libvirglrenderer.so.1) \
+                   $(wildcard build/virgl/install/lib/*-linux-gnu/libvirglrenderer.so.1) \
+                   $(wildcard tools/virgl/install/lib/libvirglrenderer.so.1) \
                    $(wildcard tools/virgl/install/lib/*-linux-gnu/libvirglrenderer.so.1))
 QEMU_LIBPATH ?= $(patsubst %/,%,$(abspath $(dir $(QEMU_VIRGL_LIB))))
 ifneq ($(strip $(QEMU_LIBPATH)),)

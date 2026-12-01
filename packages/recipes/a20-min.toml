@@ -1,6 +1,6 @@
 # a20-min — 面向真实设备的最小 A20OS 用户态
 #
-# 为什么需要这个包：a20-base 会把 user/build/<arch> 下**所有**产物平铺进根
+# 为什么需要这个包：a20-base 会把 build/user/<arch> 下**所有**产物平铺进根
 # 文件系统，实测 riscv64 下是 201 个二进制 / 29 MiB，其中 35 个是 *_test /
 # *_stress 回归程序。放进 128 MiB 的 FAT32 卡里尚可，在 512 MiB RAM + 128 MiB
 # eMMC 的真机上就很勉强；而在只有 64 MiB NOR flash 的板子上直接放不下。
@@ -17,7 +17,7 @@
 # 编译器、所有 *_test / *_stress 回归程序。完整工具链见 devel.world /
 # devtools.world。
 #
-# 构建前提：`make ARCH=<arch> dev-build`（或任何产出 user/build/<variant> 的目标）。
+# 构建前提：`make ARCH=<arch> dev-build`（或任何产出 build/user/<variant> 的目标）。
 
 [package]
 name = "a20-min"

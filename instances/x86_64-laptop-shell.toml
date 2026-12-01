@@ -52,7 +52,7 @@ console_check = ["System ready", "A20OS BusyBox RAMFS"]
 boot_media = ["build/x86_64-pc/a20os-laptop-shell.img"]
 # Replace with the whole disposable USB device, never a partition.
 media_device = "/dev/sdX"
-log = ".kernel-build/console/x86_64-laptop-shell.log"
+log = "build/console/x86_64-laptop-shell.log"
 
 [log]
 level = "info"

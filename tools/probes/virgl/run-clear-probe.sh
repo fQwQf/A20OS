@@ -13,9 +13,9 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
-SRC="$ROOT/tools/virgl/src/virglrenderer-virglrenderer-1.3.0/src"
-GEN="$ROOT/tools/virgl/build/src"
-PREFIX="${VIRGL_PREFIX:-$ROOT/tools/virgl/install}"
+SRC="$ROOT/build/virgl/src/virglrenderer-virglrenderer-1.3.0/src"
+GEN="$ROOT/build/virgl/build/src"
+PREFIX="${VIRGL_PREFIX:-$ROOT/build/virgl/install}"
 LIBDIR=""
 for d in "$PREFIX"/lib/*-linux-gnu "$PREFIX"/lib; do
     [[ -e "$d/libvirglrenderer.so.1" ]] && { LIBDIR="$d"; break; }

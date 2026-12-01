@@ -23,7 +23,7 @@ export PATH
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 FW_DIR="${FW_DIR:-$REPO_ROOT/build/vf2-firmware}"
-KERNEL_BIN="${1:-$REPO_ROOT/.kernel-build/riscv64-visionfive2-linux-dev-nommu/kernel.bin}"
+KERNEL_BIN="${1:-$REPO_ROOT/build/kernel/riscv64-visionfive2-linux-dev-nommu/kernel.bin}"
 ROOTFS_IMG="${2:-${VF2_ROOTFS_IMAGE:-}}"
 EXTRA_IMG="${3:-${VF2_EXTRA_IMAGE:-}}"
 SD_IMAGE_SIZE_MB="${SD_IMAGE_SIZE_MB:-32}"

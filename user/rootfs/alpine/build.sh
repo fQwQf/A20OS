@@ -22,7 +22,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_root=$(CDPATH= cd -- "$script_dir/../../.." && pwd)
 packages_file="$script_dir/packages.txt"
 overlay_dir="$script_dir/overlay"
-cache_dir="$project_root/build/cache/alpine/$(uname -m)"
+cache_dir="$project_root/build/cache/apk-tools/$(uname -m)"
 output_dir=$(dirname -- "$OUTPUT")
 
 case "$ARCH" in
@@ -34,7 +34,7 @@ case "$ARCH" in
     echo "Alpine rootfs is unsupported for architecture: $ARCH" >&2
     exit 2 ;;
 esac
-package_cache_dir="$project_root/build/cache/alpine/packages/$apk_arch"
+package_cache_dir="$project_root/build/cache/apk/$apk_arch"
 
 case "$ROOTFS_SIZE_MB" in
   ''|*[!0-9]*) echo "ROOTFS_SIZE_MB must be a positive integer" >&2; exit 2 ;;

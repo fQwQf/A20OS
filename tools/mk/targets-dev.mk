@@ -32,7 +32,7 @@ $(USER_BUILD_STAMP): user/Makefile force_user_build | $(USER_BUILD_CHECK_DIRS)
 		--trap-storm-test "$(TRAP_STORM_TEST)" \
 		--futex-cow-window-test "$(FUTEX_COW_WINDOW_TEST)" \
 		--roots "user/Makefile $(USER_BUILD_CHECK_DIRS)" \
-		--skip "*/.git user/build user/external/musl/build-*"
+		--skip "*/.git build/user user/build user/external/musl/build-*"
 $(NATIVE_BUILD_STAMP): $(USER_BUILD_STAMP) force_native_build
 	@$(PYTHON) tools/stamps.py native \
 		--stamp "$(NATIVE_BUILD_STAMP)" --build-id "$(USER_BUILD_ID)" \

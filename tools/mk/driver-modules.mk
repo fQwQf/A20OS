@@ -136,7 +136,7 @@ endif
 # rebuilds USER_BUILD_STAMP, its clean step can remove driver files that Make
 # had already found during dependency discovery.  A normal dependency makes
 # those packages stale and rebuilds them after the clean finishes.
-# Ordinary kernels share user/build/<arch> across CPU and driver profiles.
+# Ordinary kernels share build/user/<arch> across CPU and driver profiles.
 # A changed inline CPU helper or smoke/read-only flag must rebuild the packages
 # even when their C sources and the userspace build identity are unchanged.
 # Keep one current stamp so switching A -> B -> A also invalidates B's objects.

@@ -98,7 +98,7 @@ fi
 
 VIRGL_LIBDIR="${VIRGL_PREFIX:-}"
 if [[ -z "$VIRGL_LIBDIR" ]]; then
-    for d in tools/virgl/install/lib/*-linux-gnu tools/virgl/install/lib; do
+    for d in build/virgl/install/lib/*-linux-gnu build/virgl/install/lib tools/virgl/install/lib/*-linux-gnu tools/virgl/install/lib; do
         [[ -e "$d/libvirglrenderer.so.1" ]] && { VIRGL_LIBDIR="$d"; break; }
     done
 fi

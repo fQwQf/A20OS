@@ -21,7 +21,7 @@ $(error Unsupported ARCH '$(ARCH)'; expected one of: $(SUPPORTED_ARCHES))
 endif
 
 MUSL_VARIANT := $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ARCH)$(if $(filter 1,$(NOMMU)),-nommu,)
-BUILD_DIR ?= build/$(MUSL_VARIANT)
+BUILD_DIR ?= ../build/user/$(MUSL_VARIANT)
 OBJ_DIR := $(BUILD_DIR)/obj
 MUSL_BASE := $(CURDIR)/external/musl
 MUSL_BUILD_WAS_OVERRIDDEN := $(if $(filter undefined,$(origin MUSL_BUILD)),0,1)

@@ -51,7 +51,7 @@ $(XLATOR_PROBE): $(XLATOR_PROBE_SRC) tools/mk/targets-xlator.mk tools/xlator/xla
 ifeq ($(TOOLCHAIN),llvm)
 	$(MAKE) -C user ARCH=$(XLATOR_GUEST) TOOLCHAIN=llvm all
 	@mkdir -p $(dir $@)
-	cp user/build/llvm-rt-$(XLATOR_GUEST)/xlate_probe $@
+	cp build/user/llvm-rt-$(XLATOR_GUEST)/xlate_probe $@
 	$(PYTHON) tools/xlator/xlator_fetch.py --check-guest --path $@ --guest $(XLATOR_GUEST)
 else
 	@mkdir -p $(dir $@)

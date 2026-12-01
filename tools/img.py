@@ -559,7 +559,7 @@ def verify_vbox_rootfs(a) -> int:
     """
     img = REPO / a.fat32_img
     expect = Path(a.user_build_dir) / "init"
-    probe = REPO / ".kernel-build" / ".vbox-init-probe"
+    probe = REPO / "build" / "tmp" / ".vbox-init-probe"
     probe.parent.mkdir(parents=True, exist_ok=True)
 
     def staged_init_matches() -> bool:

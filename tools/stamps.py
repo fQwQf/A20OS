@@ -516,9 +516,10 @@ def cmd_clean(a) -> int:
         for f in root.rglob("*.o"):
             f.unlink()
             n += 1
+    preserved_symlinks: set[Path] = set()
     for d in a.rm_rf:
         path = REPO / d
-        if path.is_symlink() and d == ".kernel-build":
+        if path.is_symlink() and d in ("build/kernel", ".kernel-build"):
             # Developers may point the build root at a dedicated external
             # cache. Preserve that link, but only empty it when its immediate
             # children look like our generated build directories. This keeps
@@ -527,11 +528,11 @@ def cmd_clean(a) -> int:
             target = path.resolve(strict=True)
             if (not target.is_dir() or target == REPO or REPO in target.parents
                     or target in REPO.parents):
-                raise SystemExit(f"error: refusing unsafe .kernel-build target: {target}")
+                raise SystemExit(f"error: refusing unsafe {d} target: {target}")
             marker = target / ".a20-build-root"
             if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="utf-8").strip() != "a20-build-root-v1":
                 raise SystemExit(
-                    f"error: refusing unmarked .kernel-build target: {target} "
+                    f"error: refusing unmarked {d} target: {target} "
                     "(initialize a dedicated build cache with .a20-build-root containing a20-build-root-v1)"
                 )
             allowed = re.compile(
@@ -541,11 +542,12 @@ def cmd_clean(a) -> int:
             unexpected = [p.name for p in children if not allowed.fullmatch(p.name)]
             if unexpected or any(p.is_symlink() or not p.is_dir() for p in children):
                 raise SystemExit(
-                    "error: refusing to clear unexpected .kernel-build contents: "
+                    f"error: refusing to clear unexpected {d} contents: "
                     + ", ".join(unexpected or [p.name for p in children if p.is_symlink() or not p.is_dir()])
                 )
             for child in children:
                 shutil.rmtree(child)
+            preserved_symlinks.add(path)
         elif path.is_symlink():
             # rmtree does not remove directory symlinks; unlink explicitly so
             # other rm-rf callers do not leave stale links behind.
@@ -556,6 +558,8 @@ def cmd_clean(a) -> int:
         if not root.exists():
             continue
         for child in root.iterdir():
+            if child in preserved_symlinks:
+                continue
             if child.name not in keep:
                 remove(child)
         if not any(root.iterdir()):

@@ -25,7 +25,7 @@ def main() -> int:
     markers = [b"entry 0x40380000", b"A20OS MCU READY", b"preemption=irq-return",
                b"board=esp32-c3 arch=riscv32 mode=M", b"heap free=", b"hz=1000"]
     transcript = bytearray()
-    log = ROOT / ".kernel-build/smoke/esp32-c3-rom.log"
+    log = ROOT / "build/smoke/esp32-c3-rom.log"
     process = subprocess.Popen([args.qemu, "-M", "esp32c3", "-nographic", "-monitor", "none",
                                 "-drive", f"file={flash},if=mtd,format=raw,snapshot=on"],
                                cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

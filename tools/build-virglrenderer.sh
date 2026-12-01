@@ -18,7 +18,7 @@
 #
 # Usage
 #   tools/build-virglrenderer.sh check     report host state and missing deps
-#   tools/build-virglrenderer.sh build     fetch, build, install under tools/virgl
+#   tools/build-virglrenderer.sh build     fetch, build, install under build/virgl
 #   tools/build-virglrenderer.sh env       print the LD_LIBRARY_PATH to use
 #
 # After `build`, point the guest launcher at the result (the Makefile picks up
@@ -38,9 +38,9 @@ VIRGL_URL="${VIRGL_URL:-https://gitlab.freedesktop.org/virgl/virglrenderer/-/arc
 VIRGL_REPO="https://gitlab.freedesktop.org/mesa/virglrenderer"
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-PREFIX="${VIRGL_PREFIX:-${REPO_ROOT}/tools/virgl/install}"
-SRC_DIR="${REPO_ROOT}/tools/virgl/src"
-BUILD_DIR="${REPO_ROOT}/tools/virgl/build"
+PREFIX="${VIRGL_PREFIX:-${REPO_ROOT}/build/virgl/install}"
+SRC_DIR="${REPO_ROOT}/build/virgl/src"
+BUILD_DIR="${REPO_ROOT}/build/virgl/build"
 
 # Beyond 0.8.2 QEMU can pass GL through at all; 1.0.0 adds the Venus protocol a
 # modern Mesa prefers.  Anything below the first is useless to us.  1.3.0 is the

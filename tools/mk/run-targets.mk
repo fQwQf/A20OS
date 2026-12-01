@@ -80,7 +80,7 @@ pc-rescue-disk: dev-build
 
 # The BOOTX64.EFI disk at a path an instance can name in [target].boot_media.
 # $(VBOX_X86_64_IMG) alone cannot be written from a manifest, because it lands
-# under .kernel-build/$(ARCH)-$(BOARD)-$(BUILD_VARIANT) and that name varies
+# under build/kernel/$(ARCH)-$(BOARD)-$(BUILD_VARIANT) and that name varies
 # with the build.  Staging it here is what lets instances/vbox-x86_64.toml
 # deploy the disk its own comment describes, rather than a GRUB one.
 PC_UEFI_OUTPUT ?= build/x86_64-pc/a20os-uefi-disk.img

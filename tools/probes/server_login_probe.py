@@ -17,8 +17,8 @@ copied to a temporary file first because first-boot enrolment is persistent.
 
 Example:
     python3 tools/probes/server_login_probe.py \\
-        --kernel .kernel-build/riscv64-qemu-virt-riscv64-both-*/kernel.elf \\
-        --fat32  .kernel-build/riscv64-qemu-virt-riscv64-both-*/fat32.img \\
+        --kernel build/kernel/riscv64-qemu-virt-riscv64-both-*/kernel.elf \\
+        --fat32  build/kernel/riscv64-qemu-virt-riscv64-both-*/fat32.img \\
         --image  build/images/server-riscv64.img
 """
 from __future__ import annotations

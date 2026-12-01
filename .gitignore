@@ -52,7 +52,7 @@ docs/zh/research/verification/corpus_stats.json
 .worktrees/
 ccfa-review-reports/
 
-# locally built host virglrenderer (tools/build-virglrenderer.sh)
+# locally built host virglrenderer (tools/build-virglrenderer.sh; default build/virgl/)
 tools/virgl/
 
 # Local crash-repro logs from diagnosing the multi-lane fault
