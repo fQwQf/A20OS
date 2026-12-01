@@ -49,7 +49,7 @@ extern void acpi_os_start_worker(void);
 #include "net/stack.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
-#include "drivers/core/memory.h"
+#include "drivers/dma/memory.h"
 #include "drivers/core/runtime_test.h"
 #include "drivers/bus/pci_aperture_test.h"
 #include "drvmod/drvmod.h"

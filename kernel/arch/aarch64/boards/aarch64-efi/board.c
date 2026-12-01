@@ -9,7 +9,7 @@
 #include "core/arch.h"
 #include "platform.h"
 #include "drivers/bus/pci_bus.h"
-#include "drivers/core/machine_profile.h"
+#include "drivers/platform/machine_profile.h"
 #include "core/bootargs.h"
 #include "core/klog.h"
 #include "core/smp.h"

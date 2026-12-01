@@ -7,7 +7,7 @@
 #include "drivers/bus/pci_bus.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_register.h"
-#include "drivers/core/dma_mapping.h"
+#include "drivers/dma/dma_mapping.h"
 #include "core/klog.h"
 #include "mm/slab.h"
 

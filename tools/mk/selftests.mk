@@ -41,17 +41,17 @@ endif
 # device_cap.c is linked with function sections so only the exercised
 # capability path and its stubs are retained.
 $(TMPDIR)/selftests/pci_segment_test: selftests/pci_segment_test.c \
-		kernel/drivers/core/device_cap.c \
+		kernel/drivers/udriver/device_cap.c \
 		kernel/abi/native/device_open_validate.h \
 		kernel/include/abi/native/types.h \
-		kernel/drivers/core/device_cap.h \
+		kernel/include/drivers/udriver/device_cap.h \
 		kernel/include/drivers/bus/pci_bus.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
 		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \
 		-ffunction-sections -fdata-sections \
 		-Ikernel/include -Ikernel \
-		selftests/pci_segment_test.c kernel/drivers/core/device_cap.c \
+		selftests/pci_segment_test.c kernel/drivers/udriver/device_cap.c \
 		-Wl,--gc-sections -o $@
 
 # The production PCI MMIO allocator is included as a translation unit so its
@@ -71,8 +71,8 @@ $(TMPDIR)/selftests/pci_mmio_segment_test: selftests/pci_mmio_segment_test.c \
 # The policy table is included as a translation unit so its append-only list
 # and bootarg parsing are exercised without the rest of udriver.c.
 $(TMPDIR)/selftests/udriver_policy_test: selftests/udriver_policy_test.c \
-		kernel/drivers/core/udriver_policy.c \
-		kernel/include/drivers/core/udriver_policy.h
+		kernel/drivers/udriver/udriver_policy.c \
+		kernel/include/drivers/udriver/udriver_policy.h
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) -Wno-builtin-declaration-mismatch \
 		-DBRINGUP -DCONFIG_NR_CPUS=2 $(SELFTEST_ARCH_FLAGS) \

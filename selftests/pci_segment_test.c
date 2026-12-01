@@ -7,7 +7,7 @@
 #include "abi/native/device_open_validate.h"
 #include "abi/native/types.h"
 #include "drivers/bus/pci_bus.h"
-#include "drivers/core/device_cap.h"
+#include "drivers/udriver/device_cap.h"
 #include "drivers/iommu.h"
 #include "ipc/ipc.h"
 #include "mm/mm.h"

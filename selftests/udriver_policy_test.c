@@ -7,7 +7,7 @@
 #include <assert.h>
 #include <stdlib.h>
 
-#include "../kernel/drivers/core/udriver_policy.c"
+#include "../kernel/drivers/udriver/udriver_policy.c"
 
 static const char *test_bootargs =
     "quiet a20.driver.window=0x100000,0x1000,user,probe "

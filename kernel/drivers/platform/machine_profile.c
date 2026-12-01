@@ -4,7 +4,7 @@
  * the kernel; a profile describes what machine the kernel woke up on.  The two
  * no longer share a compile-time directory or selector.
  */
-#include "drivers/core/machine_profile.h"
+#include "drivers/platform/machine_profile.h"
 #include "core/errno.h"
 #include "core/klog.h"
 #include "core/string.h"

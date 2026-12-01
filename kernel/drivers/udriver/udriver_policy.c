@@ -5,7 +5,7 @@
  * linked list replaces the former fixed 32-entry array; each window costs a
  * small node, so a board may describe every user-owned slot it has.
  */
-#include "drivers/core/udriver_policy.h"
+#include "drivers/udriver/udriver_policy.h"
 #include "core/bootargs.h"
 #include "core/errno.h"
 #include "core/lock.h"

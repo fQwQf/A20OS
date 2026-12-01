@@ -671,7 +671,7 @@ static const uint8_t *rtl8139_mac(device_t *dev)
  *
  * NET_DEV_CAP_TX_CSUM_OFFLOAD and NET_DEV_CAP_RX_CSUM_OFFLOAD stay clear
  * because this tree deliberately does not enable checksum offload at all --
- * see the comment in kernel/drivers/core/driver_class.h:130-143: lwIP 2.2.2 as
+ * see the comment in kernel/include/drivers/core/driver_class.h:130-143: lwIP 2.2.2 as
  * vendored offers no way to tell a driver "this L4 checksum is a partial sum
  * you must finish", opt.h:2449-2450 defaults LWIP_CHECKSUM_ON_COPY to 0, and
  * netif.h:84-107 defines no flag a checksum handshake could ride on.  Setting

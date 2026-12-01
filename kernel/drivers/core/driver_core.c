@@ -4,7 +4,7 @@
  * A20OS Driver Core — registration, matching, enumeration
  */
 #include "drivers/core/driver_core.h"
-#include "drivers/core/memory.h"
+#include "drivers/dma/memory.h"
 #include "firmware/device.h"
 #include "drivers/core/driver_register.h"
 #include "drivers/core/driver_registry_test.h"

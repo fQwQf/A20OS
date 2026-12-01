@@ -5,7 +5,7 @@
 #include "core/klog.h"
 #include "core/errno.h"
 #include "core/timer.h"
-#include "drivers/core/firmware.h"
+#include "drivers/firmware/firmware.h"
 
 static int prepare_qmi_images(struct wcn7850_runtime *state)
 {

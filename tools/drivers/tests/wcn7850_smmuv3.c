@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include "surface_pcie_smmu.h"
 #include "surface_wcn.h"
-#include "drivers/core/dma_buffer.h"
+#include "drivers/dma/dma_buffer.h"
 #define SMMU 0x09050000UL
 #define ECAM 0x3f000000UL
 #define BAR  0x10000000UL

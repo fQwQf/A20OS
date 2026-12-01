@@ -4,7 +4,7 @@
 #include "drivers/core/driver_core.h"
 #include "driver-sdk/a20_drv_sdk_v2.h"
 #include "drivers/bus/pci_bus.h"
-#include "drivers/core/dma_mapping.h"
+#include "drivers/dma/dma_mapping.h"
 #include "drivers/iommu.h"
 #include "mm/frame.h"
 #include "core/errno.h"

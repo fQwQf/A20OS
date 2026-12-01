@@ -9,7 +9,7 @@
 #include "core/klog.h"
 #include "core/string.h"
 #include "core/timer.h"
-#include "drivers/core/firmware.h"
+#include "drivers/firmware/firmware.h"
 #include "drivers/core/protocol.h"
 #include "drivers/core/driver_hwapi.h"
 #include "drivers/core/driver_register.h"
