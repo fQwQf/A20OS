@@ -23,6 +23,7 @@ This directory contains standalone host probes, socket loopback validators, ABI 
 - `net-tun-abi-probe.c`: TUN character device FIFO, MTU, and connection probe.
 
 ### 4. Hypervisor & Porting Probes
+- `check_vmx_bochs.py` / `bochs_loader.S.in`: Runs the VMX/EPT backend under upstream Bochs 3.0.
 - `hyp_pair_probe.py`: Two-guest live isolation, console, and shutdown lifecycle probe for the Type-1 hypervisor.
 - `probe-bsd-core.py`: Out-of-tree BSD object compiler and partial-linker probe.
 - `vport_host_probe.py`: Host chardev socket probe for VirtIO serial/console validation.

@@ -2,12 +2,21 @@
 """Check shared GCC ownership and native provider vote/refcount behavior."""
 import argparse
 from pathlib import Path
+import platform
 import re
 import shlex
 import subprocess
 
 ROOT=Path(__file__).resolve().parents[2]
 BOARD=ROOT/"kernel/drivers/platform/surface-laptop-7"
+
+def host_arch_flags():
+    m=platform.machine().lower()
+    if m in ("aarch64","arm64"):
+        return ["-DCONFIG_AARCH64","-DCONFIG_LOCK_HOST_TEST=1","-I"+str(ROOT/"kernel/arch/aarch64/include")]
+    if m=="riscv64":
+        return ["-DCONFIG_RISCV64","-DCONFIG_LOCK_HOST_TEST=1","-I"+str(ROOT/"kernel/arch/riscv64/include")]
+    return ["-DCONFIG_X86_64","-DCONFIG_LOCK_HOST_TEST=1","-I"+str(ROOT/"kernel/arch/x86_64/include")]
 
 def main():
     parser=argparse.ArgumentParser(__doc__)
@@ -33,7 +42,7 @@ def main():
                         "-fsanitize=address,undefined","-fno-sanitize-recover=all",
                         "-ffunction-sections","-fdata-sections","-Wl,--gc-sections",
                         "-I"+str(out/"include"),"-I"+str(ROOT/"kernel/include"),"-I"+str(ROOT/"kernel"),
-                        "-I"+str(ROOT/"kernel/arch/x86_64/include"),"-I"+str(BOARD),
+                        *host_arch_flags(),"-I"+str(BOARD),
                         str(Path(__file__).parent/"tests/surface_clocks.c"),"-o",str(binary)],
                        check=True,stdout=log,stderr=log)
     with (out/"run.log").open("w") as log:

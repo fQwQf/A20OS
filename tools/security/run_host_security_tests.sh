@@ -58,12 +58,13 @@ $cc $cflags -I kernel/include user/tests/test_biba_host.c \
 "$out/biba-integrity-host"
 
 echo "SECURITY_HOST: C namespace proxy bundle"
-# nsproxy is compiled against the real task/vfs headers, which pull in the
-# architecture IRQ helpers.  Only x86_64 can run those headers as a host
-# process; the out-of-line arch_local_irq_save() below replaces cli/sti.
+# nsproxy/netns are compiled against the real task/vfs headers, which pull in
+# the architecture IRQ helpers.  Select the matching host arch header and swap
+# out the privileged IRQ save/disable helper with arch_local_irq_save().
 case "$(uname -m)" in
     x86_64|amd64) nsproxy_arch="-DARCH_HAS_LOCAL_IRQ_SAVE=1 -DCONFIG_NR_CPUS=1 -I kernel/arch/x86_64/include" ;;
-    *) echo "SECURITY_HOST: nsproxy host test requires x86_64" >&2; exit 1 ;;
+    aarch64|arm64) nsproxy_arch="-DARCH_HAS_LOCAL_IRQ_SAVE=1 -DCONFIG_NR_CPUS=1 -I kernel/arch/aarch64/include" ;;
+    *) echo "SECURITY_HOST: unsupported host arch $(uname -m) for nsproxy/netns tests" >&2; exit 1 ;;
 esac
 # shellcheck disable=SC2086
 $cc $cflags -fno-builtin $nsproxy_arch -I kernel/include \
@@ -117,6 +118,6 @@ echo "SECURITY_HOST: Rust envelope policy"
 "$out/envelope-policy-host"
 
 echo "SECURITY_HOST: Rust keyring policy"
-P3_BUILD_DIR="$out/keyring" sh kernel/security/keyring_host_test.sh
+P3_BUILD_DIR="$out/keyring" sh tools/security/keyring_host_test.sh
 
 echo "SECURITY_HOST_TESTS: PASS"

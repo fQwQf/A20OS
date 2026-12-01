@@ -3941,4 +3941,4 @@ check-acpi-hotplug:
 # Source-level guard: no driver data path may reintroduce a direct-map
 # va_to_pa() derivation.  The generic DMA framework is the only exception.
 check-driver-dma-paths:
-	$(PYTHON) tools/probes/check_driver_dma_paths.py
+	$(PYTHON) tools/check/check_driver_dma_paths.py

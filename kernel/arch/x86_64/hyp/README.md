@@ -82,14 +82,14 @@ cd Bochs-REL_3_0_FINAL/bochs
 ./configure --enable-vmx=2 --enable-smp --enable-x86-64 --with-nogui --disable-docbook --enable-debugger --enable-disasm
 make -j8
 # Return to A20OS, use the fresh CONFIG_NR_CPUS=2 kernel.bin:
-python3 kernel/arch/x86_64/hyp/check_vmx_bochs.py --bochs-dir /path/to/Bochs-REL_3_0_FINAL/bochs --kernel /path/to/kernel.bin --cpus 2
+python3 tools/probes/check_vmx_bochs.py --bochs-dir /path/to/Bochs-REL_3_0_FINAL/bochs --kernel /path/to/kernel.bin --cpus 2
 ```
 
 The runner boots the real Bochs BIOS, then a minimal protected-mode Multiboot
 loader. It uses debugger loadmem in 4 KiB chunks to avoid Bochs 3.0's missing
 address increment in multi-chunk loadmem. The CPU has 1g_pages added because
 the existing A20OS early direct map uses 1 GiB pages. Serial and emulator
-logs are retained under .kernel-build/vmx-bochs. Bochs reports its ACPI power
+logs are retained under build/vmx-bochs. Bochs reports its ACPI power
 off as process exit 1; the runner verifies guest/host markers independently.
 The smoke checks stage-2 ownership, three output/shutdown lifecycles,
 demand-fill, executable/write permission denial (NX/RO), timer preemption and
