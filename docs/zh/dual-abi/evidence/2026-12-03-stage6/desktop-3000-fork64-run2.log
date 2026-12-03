@@ -1,0 +1,270 @@
+
+OpenSBI v1.6
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name               : riscv-virtio,qemu
+Platform Features           : medeleg
+Platform HART Count         : 1
+Platform IPI Device         : aclint-mswi
+Platform Timer Device       : aclint-mtimer @ 10000000Hz
+Platform Console Device     : uart8250
+Platform HSM Device         : ---
+Platform PMU Device         : ---
+Platform Reboot Device      : syscon-reboot
+Platform Shutdown Device    : syscon-poweroff
+Platform Suspend Device     : ---
+Platform CPPC Device        : ---
+Firmware Base               : 0x80000000
+Firmware Size               : 325 KB
+Firmware RW Offset          : 0x40000
+Firmware RW Size            : 69 KB
+Firmware Heap Offset        : 0x48000
+Firmware Heap Size          : 37 KB (total), 2 KB (reserved), 13 KB (used), 21 KB (free)
+Firmware Scratch Size       : 4096 B (total), 440 B (used), 3656 B (free)
+Runtime SBI Version         : 2.0
+Standard SBI Extensions     : ipi,pmu,srst,hsm,rfnc,time,base,legacy,dbcn
+Experimental SBI Extensions : sse,fwft,dbtr
+
+Domain0 Name                : root
+Domain0 Boot HART           : 0
+Domain0 HARTs               : 0*
+Domain0 Region00            : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01            : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02            : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03            : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
+Domain0 Region04            : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05            : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06            : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07            : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address        : 0x0000000080200000
+Domain0 Next Arg1           : 0x00000000bfe00000
+Domain0 Next Mode           : S-mode
+Domain0 SysReset            : yes
+Domain0 SysSuspend          : yes
+
+Boot HART ID                : 0
+Boot HART Domain            : root
+Boot HART Priv Version      : v1.12
+Boot HART Base ISA          : rv64imafdch
+Boot HART ISA Extensions    : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count         : 16
+Boot HART PMP Granularity   : 2 bits
+Boot HART PMP Address Bits  : 54
+Boot HART MHPM Info         : 16 (0x0007fff8)
+Boot HART Debug Triggers    : 2 triggers
+Boot HART MIDELEG           : 0x0000000000001666
+Boot HART MEDELEG           : 0x0000000000f4b509
+
+======================================
+    A20OS Kernel 
+======================================
+Initializing system...
+UBSAN_SELFTEST: start
+UBSAN_SELFTEST: PASS
+[INIT] Trap initialized
+[INIT] Kernel extension points initialized
+[FDT] RAM range 0x80060000..0xbfe00000 (1021 MiB, firmware reservations excluded)
+[FDT] RAM range 0xbfe02000..0xc0000000 (1 MiB, firmware reservations excluded)
+[INIT] Board early init done
+[INIT] UART initialized
+[TIMER] backend=sstc freq=10000000 Hz
+[INIT] Timer initialized
+[INIT] Timekeeping initialized
+[MM] mm_init begin
+[PFA] meta=0xffffffc081471740 total_frames=262046 meta_sz=4192736
+[MM] pfa_init done
+[MM] slab_init done
+[MM] pt core init done
+[MM] Buddy+Slab: 262046 frames, 255864 free (999 MB)
+[INIT] Memory initialized
+[KXAN] riscv64: text=ROX rodata=RO data=RW+NX dmap=NX (image 0xffffffc080200000..0xffffffc081472000)
+vdso: 1 page(s) at 0x3f7f9000, vvar at 0x3f7fe000
+[INIT] Random initialized
+[INIT] Boot arguments parsed
+[WX] 用户态 W^X 策略: off
+[XLATOR] 外来架构翻译通道: 禁用
+[DRIVER] registered driver 'riscv-iommu' (class=0)
+[DRIVER] registered driver 'virtio-mmio-transport' (class=0)
+[DRIVER] registered driver 'ns16550a-uart' (class=1)
+[DRIVER] registered driver 'simplefb' (class=5)
+[DRIVER] registered driver 'lsdc-boot' (class=5)
+[DRIVER] core initialized: 5 drivers registered
+DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
+[INIT] Driver core initialized
+[DRIVER] registered bus 'usb'
+[INIT] USB core initialized
+[DRIVER] registered bus 'platform'
+[DRIVER] registered device '' (bus=platform)
+[DRIVER] registered device 'poweroff' (bus=platform)
+[DRIVER] registered device 'reboot' (bus=platform)
+[DRIVER] registered device 'platform-bus@4000000' (bus=platform)
+[DRIVER] registered device 'interrupt-controller' (bus=platform)
+[DRIVER] registered device 'pmu' (bus=platform)
+[DRIVER] registered device 'fw-cfg@10100000' (bus=platform)
+[DRIVER] registered device 'flash@20000000' (bus=platform)
+[DRIVER] registered device 'soc' (bus=platform)
+[DRIVER] registered device 'rtc@101000' (bus=platform)
+[DRIVER] registered device 'serial@10000000' (bus=platform)
+[DRIVER] registered device 'test@100000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10008000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10007000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10006000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10005000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10004000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10003000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10002000' (bus=platform)
+[DRIVER] registered device 'virtio_mmio@10001000' (bus=platform)
+[DRIVER] registered device 'plic@c000000' (bus=platform)
+[DRIVER] registered device 'clint@2000000' (bus=platform)
+[DRIVER] registered device 'pci@30000000' (bus=platform)
+[FIRMWARE] devicetree: 23 devices discovered
+[DRIVER] registered bus 'pci'
+[DRIVER] registered device 'pci-1b36:0008-0' (bus=pci)
+[BUS] pci 00:00.0 id=1b36:0008 sub=1af4:1100 class=06:00:00 irq=0
+[BUS] pci: segment 0 found 1 devices (ecam=0xffffffc030000000, bus 0-1, bridges walked)
+[DRIVER] registered bus 'virtio-mmio'
+[DRIVER] registered device 'virtio-1@10005000' (bus=virtio-mmio)
+[DRIVER] registered device 'virtio-2@10001000' (bus=virtio-mmio)
+[DRIVER] probe_all: 6 devices probed
+[INIT] Drivers probed
+[RAMFS] Initialized, root inode 0
+[INIT] VFS initialized
+[DRIVERMGR] early driver store init
+[DRVMOD] loaded 'rtc.a20drv' id=0 base=0xffffffc0bff92000 size=8192 entry=0xffffffc0bff922ec
+[DRVMOD] loaded 'virtio-blk.a20drv' id=1 base=0xffffffc0bffd0000 size=53248 entry=0xffffffc0bffd5b8c
+[DRVMOD] loaded 'virtio-scsi.a20drv' id=2 base=0xffffffc0bffc0000 size=24576 entry=0xffffffc0bffc31b0
+[DRVMOD] loaded 'dw-sdio.a20drv' id=3 base=0xffffffc0bffc8000 size=20480 entry=0xffffffc0bffcb118
+[DRIVER] registered driver 'goldfish-rtc' (class=7)
+[GOLDFISH-RTC] probe ok: epoch_ns=1796255189213134000
+[UEVENT] add rtc/rtc0 devt=254:0 delivered=0
+[DRIVER] device 'rtc@101000' bound to driver 'goldfish-rtc'
+[GOLDFISH-RTC] driver registered in core: 0
+[DRIVER] registered driver 'virtio-blk' (class=2)
+[VIRTIO0] Block device ready: capacity=262144 sectors (128 MB), flush=negotiated
+[VIRTIO-BLK] virtio-2@10001000 using IRQ 1 completions
+[VIRTIO-BLK] Probed device 'virtio-2@10001000' (legacy=0 irq=1 msix=0)
+[UEVENT] add block/disk0 devt=8:0 delivered=0
+[DRIVER] device 'virtio-2@10001000' bound to driver 'virtio-blk'
+[DRIVER] registered driver 'virtio-scsi' (class=2)
+[DRIVER] registered driver 'dw-sdio' (class=2)
+[DRIVERMGR] early driver store init done
+[INIT] USB devices scanned
+[INIT] Block device -> /bin (fat32)
+[INIT] no ext4 device for /extra (ok without sdcard)
+[LOG] no A20OS log partition; trying a writable filesystem
+[LOG] persistent log at /bin/A20OS-LOG (rootfs fallback)
+[NET] socket layer initialized
+[INIT] Network initialized
+[INIT] Process manager initialized
+[SMP] qemu boot hart=0 topology=identity
+[INIT] System ready
+
+[1;36m                    :%%%%%%%.                                 
+                    %%%%%%%*                                  
+                   -%%%%%%%                                   
+                   %%%%%%%-                                   
+                  -%%%%%%%                                    
+                  %%%%%%%=                                    
+                 *%%%%%%%                                     
+                .%%%%%%%:=+                                   
+                @%%%%%%% %%                                   
+                %%%%%%% +%%+                                  
+               #%%%%%%+ %%%%                                  
+              :%%%%%%% %%%%%-                                 
+              %%%%%%%# %%%%%%    ........  .........          
+             =%%%%%%% -%%%%%%-   ######### #########=         
+             %%%%%%%=  %%%%%%#   ++*+*+*## #*++++++#=         
+            *%%%%%%%   :%%%%%%:         ## #+      #=         
+            %%%%%%%.    %%%%%%%         ## #+      #=         
+           +%%%%%%%     =%%%%%%         *# #+      #=         
+           %%%%%%%:      %%%%%%*  ######## #+      #=         
+          %%%%%%%%       %%%%%%% :######## #+      #=         
+         :%%%%%%%.        %%%%%%::#=       #+      #=         
+         %%%%%%%* %%%%%%%%%%%%%%::#=       #+      #=         
+        :%%%%%%% -%%%%%%%%%%%%%%::#=       #+      #=         
+        %%%%%%%: %%%%%%%%%%%%%%%::######## #########=         
+       :======= .===============. -------- ---------:    
+[0mWelcome to A20OS!
+
+[INIT] entering scheduler...
+[IRQDBG] first S-ext claim irq_id=1
+[INIT] init_kthread started (pid=2)
+[DRIVERMGR] runtime driver manager init
+[KSWAPD] background reclaimer started
+[DRIVERMGR] runtime store indexed: /bin/lib/drivers
+[DRIVERMGR] /bin/lib/drivers/uedud-rv.a20drv: device absent, user service idle
+[DRIVERMGR] /bin/lib/drivers/uinputd-rv.a20drv: device absent, user service idle
+[DRIVERMGR] /bin/lib/drivers/ubd-rv.a20drv: device absent, user service idle
+[DRIVERMGR] /bin/lib/drivers/rtcd-rv.a20drv: lifecycle supervised externally, recorded only
+[DRVMOD] loaded 'sdk-char-probe.a20drv' id=4 base=0xffffffc081b88000 size=8192 entry=0xffffffc081b8808c
+[DRVMOD] loaded 'audio-pcm-test.a20drv' id=5 base=0xffffffc081bb4000 size=8192 entry=0xffffffc081bb42a8
+[DRVMOD] loaded 'sg2002-audio.a20drv' id=6 base=0xffffffc081bb8000 size=20480 entry=0xffffffc081bba9e4
+[DRIVER] registered driver 'sdk-char-probe' (class=1)
+[SDK-CHAR-PROBE] registered via Stable Driver SDK v1
+[AUDIO-PCM-TEST] inactive (no audio.pcm_test=1)
+[DRIVER] registered driver 'sg2002-audio' (class=6)
+[DRIVERMGR] runtime driver manager init done
+[BSD] link_elf_lookup_symbol: missing symbol hash table
+[BSD] link_elf_lookup_symbol: missing symbol hash table
+[BSD] Timecounters tick every 10.000 msec
+[BSD] WARNING: Adding ifaddrs to all fibs has been turned off by default. Consider tuning net.add_addr_allfibs if needed
+[BSD] Timecounter "ff_clock" frequency 100 Hz quality 1
+[NET] BSD found no usable class NIC
+[INIT] opening /bin/init...
+[NET] BSD executor ready (pid=5)
+[INIT] image: size=152448 fnv1a64=1fd2ad69b2f862ec class=2 machine=243 file-entry=0x112e0
+[INIT] loading ELF...
+[INIT] ELF loaded: entry=0x112e0 stack=0x3fd77000
+[INIT] entry map: demand-paged flags=0x5b
+[INIT] user_sp=0x3fd76e60
+[MM] RISC-V ASID mask=0xffff bits=16
+[PROC] user task pid=1 entry=0x112e0 sp=0x3fd76e60 trap_sp=0x3fd76e60
+[INIT] user init created: pid=1 entry=0x112e0 sp=0x3fd76e60
+[init] BusyBox user tools ready
+[LIBLINK] glibc lib dir not found
+[LIBLINK] musl lib dir not found
+[init] forking...
+[init] fork=0, calling execve sh
+[telnetd] listening on port 2323
+# [IRQDBG] uart top-half first run
+vfs_bench --desktop; sync; poweroff
+DESKTOP_BENCH: start files=3000
+DESKTOP_BENCH: create 500
+DESKTOP_BENCH: create 1000
+DESKTOP_BENCH: create 1500
+DESKTOP_BENCH: create 2000
+DESKTOP_BENCH: create 2500
+DESKTOP_BENCH: create 3000
+DESKTOP_BENCH: create done
+VFS_BENCH: phase=desktop_reload ops=9000 ns_total=8337161700 ns_per_op=926351 p50=873900 p99=2132400 max=3651000
+VFS_BENCH: phase=desktop_lookup ops=6000 ns_total=55431700 ns_per_op=9238 p50=7100 p99=9500 max=509300
+VFS_BENCH: phase=desktop_cloexec_sparse ops=3000 ns_total=2619081500 ns_per_op=873027 p50=854900 p99=2032700 max=2418500
+VFS_BENCH: phase=desktop_cloexec_all ops=3000 ns_total=2649380400 ns_per_op=883126 p50=865600 p99=2062400 max=4571100
+VFS_BENCH: phase=desktop_fork_exec ops=30 ns_total=131093900 ns_per_op=4369796 p50=4298000 p99=8198400 max=8198400
+DESKTOP_BENCH: fd_boundary first_fd=3 max_fd=3002 fd63_ns=66500 fd64_ns=168600 fd65_ns=62900
+DESKTOP_BENCH: mem slab_before_kb=2624 slab_peak_kb=7320 slab_delta_kb=4696 rss_before_kb=84 rss_peak_kb=116 rss_delta_kb=32
+DESKTOP_BENCH: PASS
+[SYNC] Saving file data...
+[SYNC] File data result=0 elapsed_ms=0
+[SYNC] Saving filesystem /bin...
+[SYNC] Filesystem /bin result=-5 elapsed_ms=0
+[SYNC] Saving file data...
+[SYNC] File data result=0 elapsed_ms=0
+[SYNC] Saving filesystem /bin...
+[SYNC] Filesystem /bin result=-5 elapsed_ms=0
+# [SYNC] Saving file data...
+[SYNC] File data result=0 elapsed_ms=0
+[SYNC] Saving filesystem /bin...
+[SYNC] Filesystem /bin result=-5 elapsed_ms=0
+System is going down for power-off NOW.
+[init] shutting down
+[SHUTDOWN] block-cache sync failed type=2 rc=-5
+[SD] poweroff refused: filesystem shutdown failed (-5)
+qemu-system-riscv64: terminating on signal 15 from pid 659954 (timeout)

@@ -212,9 +212,13 @@ int vfs_chmodat(int dirfd, const char *path, int mode, int flags) {
 
 int vfs_fchmod(int fd, int mode) {
     vfile_t *vf = vfs_get_file_ref(fd);
-    int r = (!vf || !vf->vnode) ? -EBADF : vfs_chmod_vnode(vf->vnode, mode);
+    int r = vfs_vfile_chmod(vf, mode);
     vfs_put_file_ref(fd, vf);
     return r;
+}
+
+int vfs_vfile_chmod(vfile_t *vf, int mode) {
+    return (!vf || !vf->vnode) ? -EBADF : vfs_chmod_vnode(vf->vnode, mode);
 }
 
 static int vfs_chown_vnode(vnode_t *vn, int uid, int gid) {
@@ -263,9 +267,13 @@ int vfs_chownat(int dirfd, const char *path, int uid, int gid, int flags) {
 
 int vfs_fchown(int fd, int uid, int gid) {
     vfile_t *vf = vfs_get_file_ref(fd);
-    int r = (!vf || !vf->vnode) ? -EBADF : vfs_chown_vnode(vf->vnode, uid, gid);
+    int r = vfs_vfile_chown(vf, uid, gid);
     vfs_put_file_ref(fd, vf);
     return r;
+}
+
+int vfs_vfile_chown(vfile_t *vf, int uid, int gid) {
+    return (!vf || !vf->vnode) ? -EBADF : vfs_chown_vnode(vf->vnode, uid, gid);
 }
 
 static int vfs_update_times(vnode_t *vn, const uint64_t times[4])
@@ -305,11 +313,16 @@ int vfs_utimensat(int dirfd, const char *path, const uint64_t times[4], int flag
 }
 
 int vfs_futimens(int fd, const uint64_t times[4]) {
+    vfile_t *vf = vfs_get_file_ref(fd);
+    int r = vfs_vfile_utimens(vf, times);
+    vfs_put_file_ref(fd, vf);
+    return r;
+}
+
+int vfs_vfile_utimens(vfile_t *vf, const uint64_t times[4]) {
     int r = mntns_mutation_enter();
     if (r < 0) return r;
-    vfile_t *vf = vfs_get_file_ref(fd);
     r = vf && vf->vnode ? vfs_update_times(vf->vnode, times) : -EBADF;
-    vfs_put_file_ref(fd, vf);
     mntns_mutation_leave();
     return r;
 }

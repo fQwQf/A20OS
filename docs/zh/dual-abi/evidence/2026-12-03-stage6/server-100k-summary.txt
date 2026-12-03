@@ -1,0 +1,50 @@
+A20OS 100k server capacity benchmark summary
+
+three QEMU 2-vCPU/1GiB boots; smoke-dual-abi-bench-100k
+P50/P99 are log2-histogram upper bounds.
+
+LINUX-REG.ns_mean: median=741376 values=741376,599803,800508
+LINUX-REG.p50_ub_ns: median=1048575 values=1048575,1048575,1048575
+LINUX-REG.p99_ub_ns: median=2097151 values=2097151,2097151,2097151
+LINUX-REG.ops_per_sec: median=1348 values=1348,1667,1249
+LINUX-REG.sample_min_ns: median=4700 values=4700,4700,4700
+LINUX-REG.sample_mean_ns: median=724532 values=724532,586977,784127
+LINUX-REG.sample_max_ns: median=2633400 values=2633400,1890200,2641800
+NATIVE-REG.ns_mean: median=8211 values=8211,7836,8552
+NATIVE-REG.p50_ub_ns: median=8191 values=8191,8191,8191
+NATIVE-REG.p99_ub_ns: median=32767 values=32767,32767,16383
+NATIVE-REG.ops_per_sec: median=121779 values=121779,127613,116918
+NATIVE-REG.sample_min_ns: median=2300 values=2300,2300,1200
+NATIVE-REG.sample_mean_ns: median=7548 values=8133,7548,6852
+NATIVE-REG.sample_max_ns: median=328900 values=328900,148400,388200
+LINUX-WAIT.ready: median=1000 values=1000,1000,1000
+LINUX-WAIT.scanned: median=100000 values=100000,100000,100000
+LINUX-WAIT.ns_mean: median=17667340 values=17234200,17667340,19277800
+LINUX-WAIT.p50_ub_ns: median=1048575 values=1048575,1048575,1048575
+LINUX-WAIT.p99_ub_ns: median=134217727 values=134217727,134217727,134217727
+LINUX-WAIT.events_per_sec: median=56601 values=58024,56601,51873
+NATIVE-WAIT.ready: median=1000 values=1000,1000,1000
+NATIVE-WAIT.scanned_per_wait: median=1000 values=1000,1000,1000
+NATIVE-WAIT.ns_mean: median=1841839 values=1841839,1361448,1946211
+NATIVE-WAIT.p50_ub_ns: median=2097151 values=2097151,2097151,2097151
+NATIVE-WAIT.p99_ub_ns: median=2097151 values=2097151,2097151,4194303
+NATIVE-WAIT.events_per_sec: median=5429 values=5429,7345,5138
+MEM.fd_setup_bytes: median=135823360 values=135823360,135823360,135954432
+MEM.linux_epoll_bytes: median=17059840 values=17059840,17059840,16928768
+MEM.linux_epoll_bytes_per_1k: median=170598 values=170598,170598,169287
+MEM.native_eventq_bytes: median=61865984 values=61865984,61865984,61865984
+MEM.native_eventq_bytes_per_1k: median=618659 values=618659,618659,618659
+MEM.slab_epoll_delta: median=6403968 values=6403968,6403968,6403968
+MEM.slab_native_delta: median=54434016 values=54434016,54434016,54430560
+RESIZE.resizes: median=13 values=13,13,13
+RESIZE.copy_bytes: median=9436032 values=9436032,9436032,9436032
+RESIZE.capacity: median=100000 values=100000,100000,100000
+RESIZE.quota: median=100000 values=100000,100000,100000
+RESIZE.trigger_ns: median=593700 values=739700,478500,593700
+DUAL.linux_ready_per_wait: median=1000 values=1000,1000,1000
+DUAL.native_ready_total: median=1000 values=1000,1000,1000
+
+raw logs:
+  server-100k-linux-native-dual-run1.log
+  server-100k-linux-native-dual-run2.log
+  server-100k-linux-native-dual-run3.log

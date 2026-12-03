@@ -21,6 +21,8 @@ chapters:
 - native-abi/06-security
 - native-abi/07-startup
 - native-abi/syscalls
+- dual-abi/07-dual-abi-objects-and-wait
+- dual-abi/08-dual-abi-implementation
 - rtos/overview
 - rtos/execution-model
 - rtos/synchronization

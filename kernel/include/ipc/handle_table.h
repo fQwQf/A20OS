@@ -78,6 +78,11 @@ struct a20_ht_internal *a20_ht_create(void);
 void a20_ht_destroy(struct a20_ht_internal *ht);
 struct a20_ht_internal *a20_ht_get_ref(struct a20_ht_internal *ht);
 void a20_ht_put_ref(struct a20_ht_internal *ht);
+/* Per-process handle quota.  Independent of RLIMIT_NOFILE: lowering it never
+ * closes live handles, it only rejects new installations.  Returns the quota
+ * currently in force; set returns 0 or -EINVAL above A20_HT_MAX_CAP. */
+uint32_t a20_ht_get_quota(struct a20_ht_internal *ht);
+int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota);
 
 /* ---- Handle operations ---- */
 /* Install a new reference to stable task identity. Caller pins task. A type

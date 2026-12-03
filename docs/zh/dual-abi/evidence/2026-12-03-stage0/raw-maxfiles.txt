@@ -1,0 +1,117 @@
+kernel/fs/readiness.c:528:    if (count > (size_t)MAX_FILES * 3)
+kernel/fs/vfs.c:153:        if (fd > (MAX_FILES - 1) / 10)
+kernel/fs/vfs.c:156:        if (fd >= MAX_FILES)
+kernel/fs/vfs.c:1049: * fdtable_install_vfile() eventually walks 0..MAX_FILES and returns EMFILE
+kernel/fs/vfs.c:1055: * touches.  xfce4-panel exhausted all MAX_FILES slots during its own startup
+kernel/fs/cgroupfs.c:103:    if (n->file_count < CG_MAX_FILES)
+kernel/fs/eventpoll.c:21:#define EPOLL_READY_WORDS ((EPOLL_MAX_FDS + EPOLL_WORD_BITS - 1) / EPOLL_WORD_BITS)
+kernel/fs/eventpoll.c:58:    epoll_item_t items[EPOLL_MAX_FDS];
+kernel/fs/eventpoll.c:59:    vfile_t *targets[EPOLL_MAX_FDS];
+kernel/fs/eventpoll.c:60:    epoll_watch_t *watches[EPOLL_MAX_FDS];
+kernel/fs/eventpoll.c:284:                ep->next_ready = (index + 1) % EPOLL_MAX_FDS;
+kernel/fs/eventpoll.c:333:    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:372:        for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:390:    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:438:    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:492:    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:513:    for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:529:    for (int i = 0; i < EPOLL_MAX_FDS; i++)
+kernel/fs/eventpoll.c:626:            for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:677:        for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+kernel/fs/eventpoll.c:934:    if (!out_events || maxevents <= 0 || maxevents > EPOLL_MAX_FDS) {
+kernel/fs/eventpoll.c:978:     * EPOLL_MAX_FDS: a hot epoll_wait() would otherwise zero ~96 KiB per call
+kernel/fs/eventpoll.c:1008:            need = EPOLL_MAX_FDS;
+kernel/fs/eventpoll.c:1058:        for (int i = 0; i < EPOLL_MAX_FDS && interest_count < registered; i++) {
+kernel/fs/dual_abi_wait_test.c:830:    int last = MAX_FILES - 1;
+kernel/fs/dual_abi_wait_test.c:835:    if (fdtable_dup_current(0, MAX_FILES, 0) != -EMFILE)
+kernel/fs/dual_abi_wait_test.c:903:    t->limits.nofile = MAX_FILES;
+kernel/fs/dual_abi_wait_test.c:904:    t->limits.nofile_max = MAX_FILES;
+kernel/fs/dual_abi_wait_test.c:1818:    rfds = kcalloc(EPOLL_MAX_FDS + 1, sizeof(*rfds));
+kernel/fs/dual_abi_wait_test.c:1834:    for (int i = 1; i <= EPOLL_MAX_FDS; i++) {
+kernel/fs/dual_abi_wait_test.c:1847:    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+kernel/fs/dual_abi_wait_test.c:1855:    if (eventpoll_ctl(epfd, EPOLL_CTL_ADD, rfds[EPOLL_MAX_FDS],
+kernel/abi/linux/sys_fs.c:112:    if (nfds < 0 || nfds > MAX_FILES)
+kernel/abi/linux/sys_fs.c:1082:    if (!task || nfds < 0 || nfds > MAX_FILES)
+kernel/abi/linux/sys_epoll.c:68:    int capacity = maxevents > EPOLL_MAX_FDS ? EPOLL_MAX_FDS : maxevents;
+kernel/fs/eventpoll_state.rs:9:const EPOLL_MAX_FDS: usize = 1024;
+kernel/fs/eventpoll_state.rs:99:    if items.is_null() || index >= EPOLL_MAX_FDS {
+kernel/fs/eventpoll_state.rs:117:    for index in 0..EPOLL_MAX_FDS {
+kernel/fs/eventpoll_state.rs:132:    for index in 0..EPOLL_MAX_FDS {
+kernel/fs/eventpoll_state.rs:292:    fn table() -> [EpollItem; EPOLL_MAX_FDS] {
+kernel/fs/eventpoll_state.rs:304:        }; EPOLL_MAX_FDS]
+kernel/fs/eventpoll_state.rs:337:            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 6, 70), -ENOENT);
+kernel/proc/task.c:323:    t->limits.nofile = parent ? parent->limits.nofile : MAX_FILES;
+kernel/proc/task.c:331:    t->limits.nofile_max = parent ? parent->limits.nofile_max : MAX_FILES;
+kernel/fs/procfs/procfs_render.c:449:static int gen_max_files(void) { return MAX_FILES; }
+kernel/fs/fdtable.c:149:    if (needed <= files->capacity)
+kernel/fs/fdtable.c:151:    if (needed > MAX_FILES)
+kernel/fs/fdtable.c:153:    size_t capacity = files->capacity;
+kernel/fs/fdtable.c:155:        capacity = capacity > MAX_FILES / 2 ? MAX_FILES : capacity * 2;
+kernel/fs/fdtable.c:163:    memcpy(slots, files->fd, files->capacity * sizeof(*slots));
+kernel/fs/fdtable.c:164:    memcpy(cloexec, files->cloexec, files->capacity);
+kernel/fs/fdtable.c:165:    memcpy(mask, files->open_mask, FDTABLE_WORDS(files->capacity) * sizeof(*mask));
+kernel/fs/fdtable.c:170:    files->capacity = capacity;
+kernel/fs/fdtable.c:191:    files->capacity = FDTABLE_INLINE_FILES;
+kernel/fs/fdtable.c:222:            for (int fd = 0; fd < 3 && fd < MAX_FILES; fd++) {
+kernel/fs/fdtable.c:356:                                     files->open_mask, files->capacity);
+kernel/fs/fdtable.c:383:        &files->next_fd, files->capacity, (size_t)fd, vf, fdtable_rust_get_slot);
+kernel/fs/fdtable.c:392:        &files->next_fd, files->capacity, cloexec_only, start_fd, out_fd,
+kernel/fs/fdtable.c:405:        &files->next_fd, files->capacity, cloexec_only, (void **)out, capacity,
+kernel/fs/fdtable.c:420:    size_t close_capacity = files->capacity;
+kernel/fs/fdtable.c:490:                                MAX_FILES);
+kernel/fs/fdtable.c:512:    for (int fd = 0; fd < 3 && fd < MAX_FILES; fd++) {
+kernel/fs/fdtable.c:826:    size_t close_capacity = files->capacity;
+kernel/fs/fdtable.c:891:    if (fd < 0 || fd >= MAX_FILES)
+kernel/fs/fdtable.c:906:    int r = (size_t)fd < files->capacity && files->fd[fd] ? fd : -EBADF;
+kernel/fs/fdtable.c:933:    vfile_t *vf = (size_t)fd < files->capacity ? files->fd[fd] : NULL;
+kernel/fs/fdtable.c:947:    if (fd < 0 || fd >= MAX_FILES)
+kernel/fs/fdtable.c:993:    if (start_fd >= MAX_FILES)
+kernel/fs/fdtable.c:1004:            for (size_t fd = (size_t)start_fd; fd < files->capacity; fd++) {
+kernel/fs/fdtable.c:1022:    for (size_t fd = (size_t)start_fd; fd < files->capacity; fd++) {
+kernel/fs/fdtable.c:1044:    if (first_fd < 0 || first_fd >= MAX_FILES ||
+kernel/fs/fdtable.c:1045:        second_fd < 0 || second_fd >= MAX_FILES)
+kernel/fs/fdtable.c:1058:    if (files && (size_t)first_fd < files->capacity &&
+kernel/fs/fdtable.c:1059:        (size_t)second_fd < files->capacity) {
+kernel/fs/fdtable.c:1080:    if (local_fd < 0 || local_fd >= MAX_FILES || !expected_vf || !callback)
+kernel/fs/fdtable.c:1108:    vfile_t *vf = (size_t)local_fd < files->capacity ? files->fd[local_fd] : NULL;
+kernel/fs/fdtable.c:1129:                                            files->capacity, 0);
+kernel/fs/fdtable.c:1130:        free = (fd >= 0 && fd < limit) || files->capacity < (size_t)limit;
+kernel/fs/fdtable.c:1147:    if (files->next_fd >= (int)files->capacity && files->next_fd < limit) {
+kernel/fs/fdtable.c:1157:                                      files->capacity, (size_t)limit, vf,
+kernel/fs/fdtable.c:1159:        if (fd != -EMFILE || files->capacity >= (size_t)limit)
+kernel/fs/fdtable.c:1161:        fd = fdtable_grow_locked(files, files->capacity + 1);
+kernel/fs/fdtable.c:1205:    if (!files || fd < 0 || fd >= MAX_FILES)
+kernel/fs/fdtable.c:1212:                                   files->capacity, fd, expected_vf, (void **)&vf) :
+kernel/fs/fdtable.c:1215:                                files->capacity, fd, (void **)&vf);
+kernel/fs/fdtable.c:1260:        fd >= MAX_FILES)
+kernel/fs/fdtable.c:1266:    if ((size_t)fd >= files->capacity || files->fd[fd] != expected_vf ||
+kernel/fs/fdtable.c:1309:    if (oldfd < 0 || oldfd >= MAX_FILES)
+kernel/fs/fdtable.c:1319:                                  files->capacity, (size_t)limit, oldfd, minfd,
+kernel/fs/fdtable.c:1322:        if (fd != -EMFILE || minfd >= limit || files->capacity >= (size_t)limit)
+kernel/fs/fdtable.c:1324:        size_t needed = (size_t)minfd >= files->capacity ? (size_t)minfd + 1 :
+kernel/fs/fdtable.c:1325:                                                                       files->capacity + 1;
+kernel/fs/fdtable.c:1350:    if (oldfd < 0 || oldfd >= MAX_FILES || newfd < 0 || newfd >= MAX_FILES)
+kernel/fs/fdtable.c:1358:    if ((size_t)oldfd >= files->capacity || !files->fd[oldfd]) {
+kernel/fs/fdtable.c:1370:        &files->next_fd, files->capacity, (size_t)fdtable_fd_limit(task),
+kernel/fs/fdtable.c:1390:    if (!task || !task->files || fd < 0 || fd >= MAX_FILES)
+kernel/fs/fdtable.c:1395:                                       files->capacity, fd, -1);
+kernel/fs/fdtable.c:1402:    if (!task || !task->files || fd < 0 || fd >= MAX_FILES)
+kernel/fs/fdtable.c:1407:                                       files->capacity, fd, cloexec != 0);
+kernel/fs/fdtable.c:1425:            for (size_t word = 0; word < FDTABLE_WORDS(files->capacity); word++)
+kernel/fs/procfs/procfs.c:236:        if (*p < '0' || *p > '9' || value > (MAX_FILES - 1) / 10)
+kernel/fs/procfs/procfs.c:239:        if (value >= MAX_FILES)
+kernel/proc/checkpoint.c:168:    for (int fd = 0; (size_t)fd < files->capacity && n < CKPT_MAX_FD; fd++) {
+kernel/proc/proc.c:500:    idle->limits.nofile = MAX_FILES;
+kernel/proc/proc.c:505:    idle->limits.nofile_max = MAX_FILES;
+kernel/abi/linux/sys_advise_copy.c:238:    if (first >= MAX_FILES) return 0;
+kernel/abi/linux/sys_advise_copy.c:239:    if (last >= MAX_FILES) last = MAX_FILES - 1;
+kernel/abi/linux/rlimit_policy.rs:26:pub const MAX_FILES: u64 = 4096;
+kernel/abi/linux/rlimit_policy.rs:79:            RLIMIT_NOFILE => MAX_FILES,
+kernel/abi/linux/rlimit_policy.rs:153:            update_limit(view.nofile, view.nofile_max, cur, max, MAX_FILES, cap)
+kernel/abi/linux/rlimit_policy.rs:240:        nofile_max: MAX_FILES,
+kernel/abi/linux/rlimit_policy.rs:257:                              nofile_max: MAX_FILES,
+kernel/abi/linux/rlimit_policy.rs:362:        assert_eq!(unsafe { TASK.nofile }, MAX_FILES);
+kernel/abi/linux/rlimit_policy.rs:363:        assert_eq!(get(RLIMIT_NOFILE, 0).1, [MAX_FILES, MAX_FILES]);
+kernel/abi/linux/rlimit_policy.rs:440:        assert_eq!(pair, [MAX_FILES, MAX_FILES]);
+kernel/proc/ckpt_restore.c:136:            recs[i].fd >= MAX_FILES)
+kernel/proc/ckpt_restore.c:152:    for (int fd = 0; fd < MAX_FILES; fd++) {

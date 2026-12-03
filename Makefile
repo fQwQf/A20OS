@@ -313,6 +313,15 @@ CONFIG_DRIVER_LIFECYCLE_TEST ?= 0
 CONFIG_PLATFORM_IRQ_TEST ?= 0
 CONFIG_PCI_PIRQ_TEST ?= 0
 CONFIG_CHANNEL_DONATE_TEST ?= n
+CONFIG_DUAL_ABI_WAIT_TEST ?= 0
+FDTABLE_CHUNKED ?= 0
+# Dedicated server capacity benchmark: 100k Linux epoll registrations, 100k
+# Native eventq watches and both observing the same 1000 pipe endpoints.
+DUAL_ABI_BENCH_100K ?= 0
+# MCU stack/pool high-water and worst allocation/wakeup instrumentation.
+MCU_BENCH ?= 0
+# Desktop fdtable byte/lock-hold isolation benchmark.
+DESKTOP_TABLE_BENCH ?= 0
 CONFIG_HDA_SMOKE_TEST ?= 0
 CONFIG_NVME_SMOKE_TEST ?= 0
 CONFIG_ACPI_CRS_TEST ?= 0
@@ -996,7 +1005,7 @@ ifeq ($(KEYRING_IMPL),rust)
 # applies only to profiles that actually carry the Linux syscall surface.
 ifneq ($(PROFILE),mcu)
 ifeq ($(filter $(ABI),linux both),)
-$(error KEYRING_IMPL=rust requires ABI=linux or ABI=both)
+$(error KEYRING_IMPL=rust requires ABI=linux or ABI=both for non-MCU profiles; Native-only images use PROFILE=mcu)
 endif
 endif
 endif
@@ -1089,7 +1098,7 @@ endif
 # Preserve established generic and STM32 output paths used by smoke, release,
 # flash, and QEMU runners. Options that change compiled code, including
 # embedded deployment and cooperative boot, get distinct output directories.
-BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
+BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)$(if $(filter 1,$(FDTABLE_CHUNKED)),-fdchunk,)$(if $(filter 1,$(DUAL_ABI_BENCH_100K)),-a100k,)$(if $(filter 1,$(MCU_BENCH)),-mcubench,)$(if $(filter 1,$(DESKTOP_TABLE_BENCH)),-dtbench,)
 
 ifeq ($(SURFACE_GUI),1)
 BUILD_VARIANT := $(BUILD_VARIANT)-gui
@@ -2478,6 +2487,30 @@ endif
 # Enabled only by smoke-native-ipc-wake-race.
 ifeq ($(CONFIG_CHANNEL_DONATE_TEST),y)
 CFLAGS += -DCONFIG_CHANNEL_DONATE_TEST
+endif
+
+# Boot-time acceptance for one object observed by both Linux eventpoll and
+# the Native EventQ; enabled only by smoke-native-ipc.
+ifeq ($(CONFIG_DUAL_ABI_WAIT_TEST),y)
+CFLAGS += -DCONFIG_DUAL_ABI_WAIT_TEST
+endif
+ifeq ($(FDTABLE_CHUNKED),1)
+CFLAGS += -DCONFIG_FDTABLE_CHUNKED
+endif
+ifeq ($(DUAL_ABI_BENCH_100K),1)
+ifneq ($(FDTABLE_CHUNKED),1)
+$(error DUAL_ABI_BENCH_100K=1 requires FDTABLE_CHUNKED=1)
+endif
+ifneq ($(CONFIG_DUAL_ABI_WAIT_TEST),y)
+$(error DUAL_ABI_BENCH_100K=1 requires CONFIG_DUAL_ABI_WAIT_TEST=y)
+endif
+CFLAGS += -DCONFIG_DUAL_ABI_BENCH_100K
+endif
+ifeq ($(MCU_BENCH),1)
+CFLAGS += -DCONFIG_MCU_BENCH
+endif
+ifeq ($(DESKTOP_TABLE_BENCH),1)
+CFLAGS += -DCONFIG_DESKTOP_TABLE_BENCH
 endif
 
 # CONFIG_HDA_SMOKE_TEST / CONFIG_NVME_SMOKE_TEST deliberately add nothing to

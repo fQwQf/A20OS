@@ -62,7 +62,15 @@
  * table, which is why this is not raised further.  Code that walks a whole
  * table must not put a MAX_FILES-sized array on the 64 KiB kernel stack --
  * see fdtable_files_put() and fdtable_close_on_exec(). */
+#ifdef CONFIG_FDTABLE_CHUNKED
+/* Server: low descriptors stay directly indexed; high descriptors use
+ * lazily allocated 256-slot chunks.  MAX_FILES is the logical ceiling while
+ * FDTABLE_FLAT_FILES bounds the existing flat/Rust fast path. */
+#define FDTABLE_FLAT_FILES 4096
+#define MAX_FILES          (1 << 20)
+#else
 #define MAX_FILES          4096
+#endif
 #define MAX_PATH_LEN       512
 #define MAX_NAME_LEN       256
 #define MAX_GROUPS         32

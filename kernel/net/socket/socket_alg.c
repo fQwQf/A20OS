@@ -29,6 +29,7 @@
  */
 
 #include "net/socket/socket_internal.h"
+#include "net/socket_file_state.h"
 #include "core/string.h"
 
 void net_alg_copy_string(char *dst, size_t dstsz,
@@ -144,10 +145,10 @@ int net_alg_socket_bind(net_socket_t *s, const void *addr, size_t addrlen)
     return 0;
 }
 
-int net_alg_socket_accept(net_socket_t *s, size_t *addrlen, int flags)
+static int net_alg_accept_child(net_socket_t *s, int flags,
+                                net_socket_t **out_child)
 {
-    if (!s || !s->bound)
-        return -EINVAL;
+    *out_child = NULL;
     net_socket_t *child = net_socket_alloc();
     if (!child)
         return -ENOMEM;
@@ -170,6 +171,18 @@ int net_alg_socket_accept(net_socket_t *s, size_t *addrlen, int flags)
         net_socket_free(child);
         return r;
     }
+    *out_child = child;
+    return 0;
+}
+
+int net_alg_socket_accept(net_socket_t *s, size_t *addrlen, int flags)
+{
+    if (!s || !s->bound)
+        return -EINVAL;
+    net_socket_t *child = NULL;
+    int r = net_alg_accept_child(s, flags, &child);
+    if (r < 0)
+        return r;
     int newfd = net_socket_install_file(child,
                                         O_RDWR | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0));
     if (newfd < 0)
@@ -177,6 +190,33 @@ int net_alg_socket_accept(net_socket_t *s, size_t *addrlen, int flags)
     if (addrlen)
         *addrlen = 0;
     return newfd;
+}
+
+int net_alg_socket_accept_vfile(net_socket_t *s, size_t *addrlen, int flags,
+                                struct vfile **out_vf)
+{
+    if (!out_vf)
+        return -EINVAL;
+    *out_vf = NULL;
+    if (!s || !s->bound)
+        return -EINVAL;
+    net_socket_t *child = NULL;
+    int r = net_alg_accept_child(s, flags, &child);
+    if (r < 0)
+        return r;
+    int vflags = O_RDWR | ((flags & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+    vfile_t *vf = a20_net_install_prepare(child, vflags);
+    if (!vf) {
+        net_socket_unregister(child);
+        net_inet_socket_destroy(child);
+        net_socket_free(child);
+        return -ENOMEM;
+    }
+    a20_net_install_set_owner(child, -1, vf);
+    if (addrlen)
+        *addrlen = 0;
+    *out_vf = vf;
+    return 0;
 }
 
 /*

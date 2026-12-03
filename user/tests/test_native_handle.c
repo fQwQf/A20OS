@@ -37,6 +37,278 @@ static a20_handle_t open_file(const char *path, uint32_t flags, a20_rights_t rig
     return args.out_handle;
 }
 
+/* A Native file open must not borrow a Linux descriptor.  Counting the
+ * process's visible /proc/self/fd entries around a create/write/close is the
+ * user-visible form of that invariant. */
+static uint32_t open_fd_count(void)
+{
+    a20_handle_t d = open_file("/proc/self/fd", A20_PATH_OPEN_RDONLY,
+                               A20_RIGHT_READ | A20_RIGHT_STAT);
+    if (d == A20_HANDLE_NULL)
+        return (uint32_t)-1;
+    a20_dirent_t entries[64];
+    int64_t n = a20_path_readdir(d, entries, 64);
+    a20_hdl_close(d);
+    if (n < 0)
+        return (uint32_t)-1;
+    return (uint32_t)(n / (int64_t)sizeof(a20_dirent_t));
+}
+
+static int native_open_does_not_allocate_linux_fds(void)
+{
+    uint32_t before = open_fd_count();
+    if (before == (uint32_t)-1)
+        return fail("fd-count");
+
+    const char *path = "/tmp/native_fd_isolation.txt";
+    a20_handle_t f = open_file(path,
+                               A20_PATH_OPEN_CREATE | A20_PATH_OPEN_RDWR |
+                                   A20_PATH_OPEN_TRUNC,
+                               A20_RIGHT_READ | A20_RIGHT_WRITE |
+                                   A20_RIGHT_STAT);
+    if (f == A20_HANDLE_NULL)
+        return fail("fd-open");
+    if (a20_status_is_err(a20_hdl_write_buf(f, "x", 1, NULL))) {
+        a20_hdl_close(f);
+        return fail("fd-write");
+    }
+    a20_hdl_close(f);
+    a20_path_unlink(A20_HANDLE_NULL, path, (uint32_t)a20_strlen(path));
+
+    uint32_t after = open_fd_count();
+    if (after != before)
+        return fail("fd-leak");
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "fdiso ok\n", 9, NULL);
+    return 0;
+}
+
+typedef struct native_un_addr {
+    uint16_t sun_family;
+    char sun_path[108];
+} native_un_addr_t;
+
+/* Native accept must publish the accepted socket as a handle, not as a
+ * temporary Linux fd.  A listener/client pair on the same process exercises
+ * the direct object-install path; the fd count must not move across accept. */
+static int native_accept_publishes_handle(void)
+{
+    const char *path = "/tmp/native_accept.sock";
+    native_un_addr_t addr;
+    a20_memset(&addr, 0, sizeof(addr));
+    addr.sun_family = 1; /* AF_UNIX */
+    a20_strcpy(addr.sun_path, path);
+    uint64_t alen = (uint64_t)(2 + a20_strlen(path) + 1);
+
+    a20_handle_t listener = A20_HANDLE_NULL;
+    a20_handle_t client = A20_HANDLE_NULL;
+    a20_handle_t accepted = A20_HANDLE_NULL;
+    int rc = 0;
+
+    uint32_t before = open_fd_count();
+    if (before == (uint32_t)-1)
+        return fail("acc-count");
+
+    if (a20_status_is_err(a20_net_socket(1, 1, 0, 0, &listener))) {
+        rc = fail("acc-lsock");
+        goto out;
+    }
+    if (a20_status_is_err(a20_net_bind(listener,
+                                       (const a20_net_addr_t *)(const void *)&addr,
+                                       alen))) {
+        rc = fail("acc-bind");
+        goto out;
+    }
+    if (a20_status_is_err(a20_net_listen(listener, 4))) {
+        rc = fail("acc-listen");
+        goto out;
+    }
+    if (a20_status_is_err(a20_net_socket(1, 1, 0, 0, &client))) {
+        rc = fail("acc-csock");
+        goto out;
+    }
+    if (a20_status_is_err(a20_net_connect(client,
+                                          (const a20_net_addr_t *)(const void *)&addr,
+                                          alen))) {
+        rc = fail("acc-connect");
+        goto out;
+    }
+    uint64_t out_len = 0;
+    if (a20_status_is_err(a20_net_accept(listener, 0, &accepted, NULL, &out_len))) {
+        rc = fail("acc-accept");
+        goto out;
+    }
+    if (accepted == A20_HANDLE_NULL) {
+        rc = fail("acc-handle");
+        goto out;
+    }
+    if (open_fd_count() != before) {
+        rc = fail("acc-fd");
+        goto out;
+    }
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "acc ok\n", 7, NULL);
+
+out:
+    if (accepted != A20_HANDLE_NULL)
+        a20_hdl_close(accepted);
+    if (client != A20_HANDLE_NULL)
+        a20_hdl_close(client);
+    if (listener != A20_HANDLE_NULL)
+        a20_hdl_close(listener);
+    a20_path_unlink(A20_HANDLE_NULL, path, (uint32_t)a20_strlen(path));
+    return rc;
+}
+
+static int buffer_contains(const char *buf, const char *needle)
+{
+    size_t n = a20_strlen(needle);
+    for (const char *p = buf; *p; p++)
+        if (a20_strncmp(p, needle, n) == 0)
+            return 1;
+    return 0;
+}
+
+static int read_limits_nofile_is_zero(void)
+{
+    a20_handle_t lim = open_file("/proc/self/limits", A20_PATH_OPEN_RDONLY,
+                                 A20_RIGHT_READ | A20_RIGHT_STAT);
+    if (lim == A20_HANDLE_NULL)
+        return 0;
+    char buf[512];
+    a20_iovec_t iov = { (uint64_t)buf, sizeof(buf) - 1 };
+    uint64_t got = 0;
+    a20_status_t r = a20_hdl_read(lim, &iov, 1, &got);
+    a20_hdl_close(lim);
+    if (a20_status_is_err(r) || got >= sizeof(buf))
+        return 0;
+    buf[got] = '\0';
+    const char *p = buf;
+    while (*p) {
+        if (a20_strncmp(p, "Max open files", 14) == 0) {
+            p += 14;
+            while (*p == ' ' || *p == '\t')
+                p++;
+            return *p == '0';
+        }
+        while (*p && *p != '\n')
+            p++;
+        if (*p)
+            p++;
+    }
+    return 0;
+}
+
+/* Child side of the fd-quota isolation case: spawn_apply_limits() has set
+ * RLIMIT_NOFILE to zero, so every Linux fd allocation fails.  The Native
+ * open must nevertheless succeed and its result must be reported through the
+ * inherited stdout binding (a vfile handle, not an fd). */
+static int native_fd_quota_child(void)
+{
+    if (!read_limits_nofile_is_zero())
+        return fail("q-limit");
+
+    const char *path = "/tmp/native_fdquota_child.txt";
+    a20_handle_t f = open_file(path,
+                               A20_PATH_OPEN_CREATE | A20_PATH_OPEN_RDWR |
+                                   A20_PATH_OPEN_TRUNC,
+                               A20_RIGHT_READ | A20_RIGHT_WRITE |
+                                   A20_RIGHT_STAT);
+    if (f == A20_HANDLE_NULL)
+        return fail("q-open");
+    if (a20_status_is_err(a20_hdl_write_buf(f, "x", 1, NULL))) {
+        a20_hdl_close(f);
+        return fail("q-write");
+    }
+    a20_hdl_close(f);
+    a20_path_unlink(A20_HANDLE_NULL, path, (uint32_t)a20_strlen(path));
+
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "FDQUOTA_OK\n", 11, NULL);
+    return 0;
+}
+
+/* Parent side: spawn the same binary with RLIMIT_NOFILE=0, give it a file
+ * handle as stdout, and require the child to open a regular file. */
+static int native_fd_quota_isolation(const a20_start_info_t *si,
+                                     const char *self_path)
+{
+    char image[512];
+    if (self_path && self_path[0] == '/') {
+        a20_strcpy(image, self_path);
+    } else {
+        a20_strcpy(image, "/bin/");
+        a20_strcpy(image + 5, self_path ? self_path : "native-handle-rv");
+    }
+
+    a20_handle_t img = open_file(image, A20_PATH_OPEN_RDONLY,
+                                 A20_RIGHT_READ | A20_RIGHT_EXEC |
+                                     A20_RIGHT_STAT | A20_RIGHT_DUP);
+    if (img == A20_HANDLE_NULL)
+        return fail("quota-img");
+
+    const char *out_path = "/tmp/native_fdquota.out";
+    a20_handle_t out = open_file(out_path,
+                                 A20_PATH_OPEN_CREATE | A20_PATH_OPEN_RDWR |
+                                     A20_PATH_OPEN_TRUNC,
+                                 A20_RIGHT_READ | A20_RIGHT_WRITE |
+                                     A20_RIGHT_STAT | A20_RIGHT_SEEK |
+                                     A20_RIGHT_DUP);
+    if (out == A20_HANDLE_NULL) {
+        a20_hdl_close(img);
+        return fail("quota-out");
+    }
+
+    char *cargv[2] = { image, (char *)"fdquota-child" };
+    a20_task_spawn_args_t sa;
+    a20_memset(&sa, 0, sizeof(sa));
+    sa.size = sizeof(sa);
+    sa.version = 4;
+    sa.image = img;
+    sa.root_dir = si ? si->root_dir : A20_HANDLE_NULL;
+    sa.cwd_dir = si ? si->cwd_dir : A20_HANDLE_NULL;
+    sa.argv = (uint64_t)cargv;
+    sa.argc = 2;
+    sa.stdout_handle = out;
+    sa.rlimit_mask = 1u << 0; /* A20_SPAWN_RLIMIT_NOFILE */
+    sa.rlimit_soft[0] = 0;
+    sa.rlimit_hard[0] = 0;
+
+    a20_status_t r = a20_syscall6(A20_SYS_task_spawn,
+                                  (uint64_t)(uintptr_t)&sa, 0, 0, 0, 0, 0);
+    a20_hdl_close(img);
+    if (a20_status_is_err(r)) {
+        a20_hdl_close(out);
+        return fail("quota-spawn");
+    }
+
+    a20_task_status_t st;
+    a20_memset(&st, 0, sizeof(st));
+    r = a20_task_wait(sa.out_task, 0, &st);
+    a20_hdl_close(sa.out_task);
+    if (a20_status_is_err(r)) {
+        a20_hdl_close(out);
+        return fail("quota-wait");
+    }
+
+    a20_hdl_seek(out, 0, A20_SEEK_START, NULL);
+    char buf[128];
+    a20_iovec_t iov = { (uint64_t)buf, sizeof(buf) - 1 };
+    uint64_t got = 0;
+    r = a20_hdl_read(out, &iov, 1, &got);
+    a20_hdl_close(out);
+    a20_path_unlink(A20_HANDLE_NULL, out_path, (uint32_t)a20_strlen(out_path));
+    if (a20_status_is_err(r) || got >= sizeof(buf))
+        return fail("quota-read");
+    buf[got] = '\0';
+    if (!buffer_contains(buf, "FDQUOTA_OK"))
+        return fail("quota-result");
+
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "quota ok\n", 9, NULL);
+    return 0;
+}
+
 static int handle_dup_rights_downgrade(void)
 {
     const char *path = "/tmp/native_dup_src.txt";
@@ -529,7 +801,7 @@ static int temporal_op_count(void)
     a20_handle_t f = open_file(path,
                                A20_PATH_OPEN_CREATE | A20_PATH_OPEN_RDWR | A20_PATH_OPEN_TRUNC,
                                A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_SEEK |
-                               A20_RIGHT_CONTROL);
+                               A20_RIGHT_CONTROL | A20_RIGHT_DUP);
     if (f == A20_HANDLE_NULL)
         return fail("opc-open");
 
@@ -566,7 +838,8 @@ static int temporal_auto_close(void)
     const char *path = "/tmp/native_autoclose.txt";
     a20_handle_t f = open_file(path,
                                A20_PATH_OPEN_CREATE | A20_PATH_OPEN_RDWR | A20_PATH_OPEN_TRUNC,
-                               A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_CONTROL);
+                               A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_CONTROL |
+                               A20_RIGHT_DUP);
     if (f == A20_HANDLE_NULL)
         return fail("ac-open");
 
@@ -728,6 +1001,16 @@ int main(int argc, char **argv, char **envp)
     if (g_stdout != A20_HANDLE_NULL)
         a20_hdl_write_buf(g_stdout, "start\n", 6, NULL);
 
+    if (argc > 1 && argv && argv[1] &&
+        a20_strcmp(argv[1], "fdquota-child") == 0)
+        return native_fd_quota_child();
+
+    if (native_open_does_not_allocate_linux_fds() != 0)
+        return 1;
+
+    if (native_accept_publishes_handle() != 0)
+        return 1;
+
     if (handle_dup_rights_downgrade() != 0)
         return 1;
     if (g_stdout != A20_HANDLE_NULL)
@@ -797,6 +1080,11 @@ int main(int argc, char **argv, char **envp)
         return 1;
     if (g_stdout != A20_HANDLE_NULL)
         a20_hdl_write_buf(g_stdout, "xattr ok\n", 10, NULL);
+
+    /* Run last: reaping the child may leave a pending child-exit signal that
+     * would interrupt later blocking waits in this process. */
+    if (native_fd_quota_isolation(si, (argc > 0 && argv) ? argv[0] : NULL) != 0)
+        return 1;
 
     return 0;
 }

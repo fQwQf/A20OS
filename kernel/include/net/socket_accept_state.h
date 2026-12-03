@@ -55,6 +55,11 @@ size_t a20_net_accept_txn_child_peer_len(void *child);
 void a20_net_accept_txn_child_peer_copy(void *child, void *addr, size_t n);
 void a20_net_accept_txn_child_set_nonblock(void *child, int nonblock);
 int  a20_net_accept_txn_install(void *child, int flags);
+int  a20_net_accept_txn_install_vfile(void *child, int flags, void **out_vf);
+int  a20_net_accept_txn_alg_vfile(void *s, size_t *addrlen, int flags,
+                                  void **out_vf);
+int  a20_net_accept_sock_vfile(void *s, void *addr, size_t *addrlen,
+                               int flags, void **out_vf);
 
 void a20_net_accept_txn_snapshot_peer(void *child, void **out_peer);
 void a20_net_accept_txn_lock2(void *a, void *b, net_accept_pair_t *out);

@@ -1,0 +1,33 @@
+A20OS MCU stack/pool high-water benchmark summary
+
+three QEMU RV32IMC MCU boots, MCU_BENCH=1
+
+stack.size: median=3072 max=3072 values=3072,3072,3072
+stack.console: median=1848 max=1848 values=1848,1848,1848
+stack.worker: median=1724 max=1724 values=1724,1724,1724
+stack.wake: median=1400 max=1400 values=1400,1400,1400
+heap.arena: median=132160 max=132160 values=132160,132160,132160
+heap.used: median=116512 max=116528 values=116512,116512,116528
+heap.peak: median=128880 max=128880 values=128880,128880,128880
+heap.free: median=15648 max=15648 values=15648,15648,15632
+heap.largest: median=6512 max=6544 values=6512,6512,6544
+heap.alloc: median=174 max=174 values=174,174,174
+heap.free_calls: median=140 max=140 values=140,140,140
+heap.fail: median=0 max=0 values=0,0,0
+heap.backend_calls: median=0 max=0 values=0,0,0
+heap.backend_ok: median=0 max=0 values=0,0,0
+heap.worst_alloc_ticks: median=1 max=12 values=12,1,1
+sram.static: median=187328 max=187328 values=187328,187328,187328
+sram.heap_peak: median=128880 max=128880 values=128880,128880,128880
+sram.reserved_stack: median=8192 max=8192 values=8192,8192,8192
+sram.peak: median=324400 max=324400 values=324400,324400,324400
+sram.budget: median=327680 max=327680 values=327680,327680,327680
+sram.headroom: median=3280 max=3280 values=3280,3280,3280
+wake.iterations: median=100 max=100 values=100,100,100
+wake.worst_ticks: median=8 max=9 values=8,8,9
+wake.timer_hz: median=1000 max=1000 values=1000,1000,1000
+
+raw logs:
+  mcu-highwater-run1.log
+  mcu-highwater-run2.log
+  mcu-highwater-run3.log

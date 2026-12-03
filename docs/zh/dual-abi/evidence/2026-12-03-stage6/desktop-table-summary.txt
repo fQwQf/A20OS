@@ -1,0 +1,67 @@
+A20OS desktop table-byte / cross-capacity / lock-hold summary
+
+three QEMU 1-vCPU/1GiB boots; DESKTOP_TABLE_BENCH=1 + vfs_bench --desktop
+
+desktop_cloexec_all.ops: median=3000 values=3000,3000,3000
+desktop_cloexec_all.mean_ns: median=921472 values=921472,917632,940355
+desktop_cloexec_all.p50_ns: median=901200 values=904800,879800,901200
+desktop_cloexec_all.p99_ns: median=2183400 values=2144300,2183400,2420900
+desktop_cloexec_all.max_ns: median=4643600 values=2989600,5431900,4643600
+desktop_cloexec_sparse.ops: median=3000 values=3000,3000,3000
+desktop_cloexec_sparse.mean_ns: median=912056 values=912056,904047,917179
+desktop_cloexec_sparse.p50_ns: median=890500 values=883400,904700,890500
+desktop_cloexec_sparse.p99_ns: median=2151400 values=2185800,2108600,2151400
+desktop_cloexec_sparse.max_ns: median=3361300 values=2835200,3361300,5997100
+desktop_cross_open.ops: median=100 values=100,100,100
+desktop_cross_open.ns_per_op_includes_fork: median=3528100 values=3395919,3528100,3594484
+desktop_cross_open.p50_ns: median=23700 values=23700,23700,23800
+desktop_cross_open.p99_ns: median=43900 values=30900,53400,43900
+desktop_cross_open.max_ns: median=43900 values=30900,53400,43900
+desktop_fork_exec.ops: median=30 values=30,30,30
+desktop_fork_exec.mean_ns: median=4280943 values=3926510,4280943,4768790
+desktop_fork_exec.p50_ns: median=4144900 values=3753100,4144900,4607900
+desktop_fork_exec.p99_ns: median=7660600 values=7789900,7186800,7660600
+desktop_fork_exec.max_ns: median=7660600 values=7789900,7186800,7660600
+desktop_lookup.ops: median=6000 values=6000,6000,6000
+desktop_lookup.mean_ns: median=13618 values=13618,13474,14214
+desktop_lookup.p50_ns: median=11800 values=11800,10700,11900
+desktop_lookup.p99_ns: median=15400 values=15400,15400,16600
+desktop_lookup.max_ns: median=499800 values=499800,451100,720700
+desktop_reload.ops: median=9000 values=9000,9000,9000
+desktop_reload.mean_ns: median=929360 values=918245,929360,932472
+desktop_reload.p50_ns: median=878600 values=876200,878600,878600
+desktop_reload.p99_ns: median=2059900 values=1981600,2059900,2074200
+desktop_reload.max_ns: median=3030000 values=2982500,3439600,3030000
+table_install.ops: median=3000 values=3000,3000,3000
+table_install.mean_ns: median=9706 values=9958,9378,9706
+table_install.p50_ticks: median=59 values=60,59,59
+table_install.p99_ticks: median=83 values=95,72,83
+table_install.p50_ns: median=5900 values=6000,5900,5900
+table_install.p99_ns: median=8300 values=9500,7200,8300
+table_lookup.ops: median=6000 values=6000,6000,6000
+table_lookup.mean_ns: median=7244 values=7489,7244,7221
+table_lookup.p50_ticks: median=59 values=59,59,59
+table_lookup.p99_ticks: median=72 values=83,72,72
+table_lookup.p50_ns: median=5900 values=5900,5900,5900
+table_lookup.p99_ns: median=7200 values=8300,7200,7200
+bytes.total: median=38256 values=38256,38256,38256
+bytes.static: median=880 values=880,880,880
+bytes.capacity: median=4096 values=4096,4096,4096
+bytes.entries: median=3003 values=3003,3003,3003
+bytes.fd64: median=1461 values=1424,1461,1757
+bytes.fd128: median=2411 values=2411,2363,2921
+bytes.fd256: median=5046 values=5046,4417,6056
+bytes.fd512: median=2055 values=2457,1686,2055
+bytes.fd1024: median=1235 values=1959,1223,1235
+bytes.fd2048: median=1520 values=2315,1520,1520
+lock.i_wait_worst_ns: median=87900 max=4356200 values=19000,87900,4356200
+lock.i_hold_worst_ns: median=498700 max=599600 values=498700,435700,599600
+lock.i_hold_mean_ns: median=2100 max=2200 values=2200,2000,2100
+lock.l_wait_worst_ns: median=29600 max=43900 values=43900,27300,29600
+lock.l_hold_worst_ns: median=52300 max=87900 values=87900,52200,52300
+lock.l_hold_mean_ns: median=1300 max=1400 values=1400,1300,1300
+
+raw logs:
+  desktop-table-run1.log
+  desktop-table-run2.log
+  desktop-table-run3.log

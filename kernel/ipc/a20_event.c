@@ -11,6 +11,7 @@
 #include "proc/proc.h"
 #include "ipc/objstats.h"
 #include "fs/readiness.h"
+#include "fs/vfs.h"
 #include "core/poll.h"
 
 extern int64_t a20_eventq_cancel_rust(a20_eventq_t *eq,
@@ -386,6 +387,21 @@ static uint32_t evq_first_event(uint64_t events)
     return 0;
 }
 
+/* Watch entries are weak: they do not keep a vfile alive.  A wait snapshots
+ * the currently live ones under a try-reference so object destruction can
+ * never free a vfile between the snapshot and readiness_wait_once().  A
+ * failed try-reference means the final release already started; the destroy
+ * hook will remove the watch, so skipping it for this round is correct. */
+static void evq_release_interests(readiness_interest_t *interests, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (interests[i].vfile) {
+            vfs_put_file((vfile_t *)interests[i].vfile);
+            interests[i].vfile = NULL;
+        }
+    }
+}
+
 /*
  * a20_eventq_wait — dequeue up to max_events events, blocking while the
  * ring is empty (docs/zh/native-abi/05-ipc.md §3.4).
@@ -477,9 +493,12 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
                     uint64_t mask = watch->event_mask & evq_readiness_mask();
                     if (!mask || !a20_object_is_vfile_backed(watch->target_type))
                         continue;
+                    vfile_t *target = (vfile_t *)watch->target_object;
+                    if (!vfs_try_get_file_ref(target))
+                        continue;
                     interests[count] = (readiness_interest_t){
                         .fd = -1,
-                        .vfile = (struct vfile *)watch->target_object,
+                        .vfile = target,
                         .events = evq_mask_to_poll(mask),
                         .flags = READINESS_F_GLOBAL_FD,
                     };
@@ -521,6 +540,7 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
                 out[n].user_data = watches[i].user_data;
                 n++;
             }
+            evq_release_interests(interests, count);
             kfree(interests);
             kfree(watches);
             if (n) {
@@ -529,6 +549,7 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
             }
             continue;
         }
+        evq_release_interests(interests, count);
         kfree(interests);
         kfree(watches);
         if (wait_result == READINESS_RETRY)

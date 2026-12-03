@@ -1051,6 +1051,8 @@ void     net_alg_copy_string(char *dst, size_t dstsz,
 int      net_alg_name_supported(const char *type, const char *name);
 int      net_alg_socket_bind(net_socket_t *s, const void *addr, size_t addrlen);
 int      net_alg_socket_accept(net_socket_t *s, size_t *addrlen, int flags);
+int      net_alg_socket_accept_vfile(net_socket_t *s, size_t *addrlen,
+                                     int flags, struct vfile **out_vf);
 int      net_alg_socket_send(net_socket_t *s, const void *buf, size_t len);
 int      net_alg_socket_recv(net_socket_t *s, void *buf, size_t len);
 

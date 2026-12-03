@@ -428,16 +428,40 @@ struct a20_ht_internal *a20_ht_create(void)
     return ht;
 }
 
+uint32_t a20_ht_get_quota(struct a20_ht_internal *ht)
+{
+    if (!ht) return 0;
+    uint64_t flags = spin_lock_irqsave(&ht->lock);
+#ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
+    uint32_t quota = a20_rust_handle_table_get_quota(ht->rust_state);
+#else
+    uint32_t quota = ht->max_handles;
+#endif
+    spin_unlock_irqrestore(&ht->lock, flags);
+    return quota;
+}
+
+int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota)
+{
+    if (!ht) return -1;
+    if (quota > A20_HT_MAX_CAP) return -1;
+    uint64_t flags = spin_lock_irqsave(&ht->lock);
+#ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
+    int r = a20_rust_handle_table_set_quota(ht->rust_state, quota);
+#else
+    /* Live handles above the new quota stay valid; only the next install is
+     * rejected.  This mirrors lowering RLIMIT_NOFILE below open descriptors. */
+    ht->max_handles = quota;
+    int r = 0;
+#endif
+    spin_unlock_irqrestore(&ht->lock, flags);
+    return r;
+}
+
 #ifdef A20_HANDLE_SLOT_HOST_TEST
 void a20_handle_host_set_quota(struct a20_ht_internal *ht, uint32_t quota)
 {
-    uint64_t flags = spin_lock_irqsave(&ht->lock);
-#ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
-    (void)a20_rust_handle_table_set_quota(ht->rust_state, quota);
-#else
-    ht->max_handles = quota;
-#endif
-    spin_unlock_irqrestore(&ht->lock, flags);
+    (void)a20_ht_set_quota(ht, quota);
 }
 #endif
 

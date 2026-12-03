@@ -1,5 +1,6 @@
 #include "net/socket.h"
 #include "net/socket/socket_internal.h"
+#include "net/socket_file_state.h"
 #include "mm/slab.h"
 #include "ipc/ipc.h"
 #include "fs/vfs.h"
@@ -504,7 +505,14 @@ int net_format_status(char *buf, size_t bufsz) {
     return n;
 }
 
-int net_socket_create(int domain, int type, int protocol) {
+/* Validation, allocation and registration only.  The caller chooses how the
+ * resulting open file is named: an fd for the Linux ABI, or a vfile that the
+ * Native ABI publishes as a handle without touching the fd table. */
+static int net_socket_create_socket(int domain, int type, int protocol,
+                                    net_socket_t **out_s) {
+    if (!out_s)
+        return -EINVAL;
+    *out_s = NULL;
     int base_type = type & 0xf;
     if (domain != AF_UNIX && domain != AF_INET && domain != AF_INET6 &&
         domain != AF_NETLINK && domain != AF_ALG && domain != AF_PACKET)
@@ -606,12 +614,70 @@ int net_socket_create(int domain, int type, int protocol) {
         return r;
     }
 
+    *out_s = s;
+    return 0;
+}
+
+int net_socket_create(int domain, int type, int protocol) {
+    net_socket_t *s = NULL;
+    int r = net_socket_create_socket(domain, type, protocol, &s);
+    if (r < 0)
+        return r;
     /* Sockets are readable+writable per F_GETFL; the socket type must not
      * leak into the file status flags (SOCK_RAW==3 would read back as an
      * invalid access mode and SOCK_STREAM as write-only). */
     return net_socket_install_file(s, O_RDWR |
                                    ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0) |
                                    ((type & SOCK_CLOEXEC) ? O_CLOEXEC : 0));
+}
+
+int net_socket_create_vfile(int domain, int type, int protocol,
+                            vfile_t **out_vf) {
+    if (!out_vf)
+        return -EINVAL;
+    *out_vf = NULL;
+
+    net_socket_t *s = NULL;
+    int r = net_socket_create_socket(domain, type, protocol, &s);
+    if (r < 0)
+        return r;
+
+    int flags = O_RDWR | ((type & SOCK_NONBLOCK) ? O_NONBLOCK : 0);
+    vfile_t *vf = a20_net_install_prepare(s, flags);
+    if (!vf) {
+        net_socket_unregister(s);
+        net_inet_socket_destroy(s);
+        net_socket_free(s);
+        return -ENOMEM;
+    }
+    /* No fd owns this file: the Native handle is the only name. */
+    a20_net_install_set_owner(s, -1, vf);
+    *out_vf = vf;
+    return 0;
+}
+
+static void net_socketpair_link(net_socket_t *sa, net_socket_t *sb)
+{
+    /* Two sockets, taken in ascending address order.  Which registry buckets
+     * they landed in is irrelevant now: the lock is the socket's own. */
+    net_sock_pair_t pair = net_sock_lock2(sa, sb);
+    sa->peer = sb;
+    sb->peer = sa;
+    sa->connected = 1;
+    sa->ever_connected = 1;
+    sb->connected = 1;
+    sb->ever_connected = 1;
+    /* SO_PEERCRED for socketpair: both ends belong to this task, and the
+     * exposed ids are the effective ones (Linux cred_to_ucred()). */
+    task_t *cur = proc_current();
+    if (cur) {
+        int32_t pid = cur->tgid;
+        int32_t uid = cur->cred.euid;
+        int32_t gid = cur->cred.egid;
+        sa->peer_pid = pid; sa->peer_uid = uid; sa->peer_gid = gid;
+        sb->peer_pid = pid; sb->peer_uid = uid; sb->peer_gid = gid;
+    }
+    net_sock_unlock2(pair);
 }
 
 int net_socketpair_create(int domain, int type, int protocol, int out_gfd[2]) {
@@ -625,32 +691,35 @@ int net_socketpair_create(int domain, int type, int protocol, int out_gfd[2]) {
         vfs_close(a);
         return b;
     }
-    net_socket_t *sa = net_socket_from_file(a);
-    net_socket_t *sb = net_socket_from_file(b);
-    /* Two sockets, taken in ascending address order.  Which registry buckets
-     * they landed in is irrelevant now: the lock is the socket's own. */
-    net_sock_pair_t pair = net_sock_lock2(sa, sb);
-    sa->peer = sb;
-    sb->peer = sa;
-    sa->connected = 1;
-    sa->ever_connected = 1;
-    sb->connected = 1;
-    sb->ever_connected = 1;
-    /* SO_PEERCRED for socketpair: both ends belong to this task, and the
-     * exposed ids are the effective ones (Linux cred_to_ucred()). */
-    {
-        task_t *cur = proc_current();
-        if (cur) {
-            int32_t pid = cur->tgid;
-            int32_t uid = cur->cred.euid;
-            int32_t gid = cur->cred.egid;
-            sa->peer_pid = pid; sa->peer_uid = uid; sa->peer_gid = gid;
-            sb->peer_pid = pid; sb->peer_uid = uid; sb->peer_gid = gid;
-        }
-    }
-    net_sock_unlock2(pair);
+    net_socketpair_link(net_socket_from_file(a), net_socket_from_file(b));
     out_gfd[0] = a;
     out_gfd[1] = b;
+    return 0;
+}
+
+int net_socketpair_create_vfile(int domain, int type, int protocol,
+                                vfile_t **out0, vfile_t **out1) {
+    if (domain != AF_UNIX)
+        return -EOPNOTSUPP;
+    if (!out0 || !out1)
+        return -EINVAL;
+    *out0 = NULL;
+    *out1 = NULL;
+
+    vfile_t *vf0 = NULL;
+    int r = net_socket_create_vfile(domain, type, protocol, &vf0);
+    if (r < 0)
+        return r;
+    vfile_t *vf1 = NULL;
+    r = net_socket_create_vfile(domain, type, protocol, &vf1);
+    if (r < 0) {
+        vfs_put_file(vf0);
+        return r;
+    }
+    net_socketpair_link(net_socket_from_vfile(vf0),
+                        net_socket_from_vfile(vf1));
+    *out0 = vf0;
+    *out1 = vf1;
     return 0;
 }
 

@@ -881,6 +881,56 @@ static void exec_native_publish(task_t *task, exec_native_handles_t *state)
     state->staged_count = 0;
 }
 
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+/* Test seam for the Linux->Native exec handoff transaction.  A real exec
+ * reaches this state after staging stdio, root and the service endpoint; the
+ * probe keeps the same table/stage/commit-or-rollback sequence without
+ * requiring an ELF image and a user stack.  The caller transfers one owned
+ * reference per object. */
+int a20_exec_native_handoff_test(task_t *task, int commit,
+                                 void *file_object, void *dir_object,
+                                 uint32_t *file_handle, uint32_t *dir_handle)
+{
+    if (!file_object || !dir_object || !file_handle || !dir_handle)
+        return -A20_ERR_INVALID_ARGUMENT;
+
+    exec_native_handles_t state = {0};
+    state.table = a20_ht_create();
+    if (!state.table)
+        return -A20_ERR_NO_MEMORY;
+    state.created = true;
+
+    if (a20_handle_reserve_many(state.table, state.reserved, 2) < 0) {
+        a20_ht_put_ref(state.table);
+        return -A20_ERR_NO_SPACE;
+    }
+    state.reserved_count = 2;
+
+    int64_t fh = exec_native_stage(&state, file_object, A20_OBJ_FILE,
+                                   A20_RIGHT_READ | A20_RIGHT_DUP);
+    int64_t dh = exec_native_stage(&state, dir_object, A20_OBJ_DIRECTORY,
+                                   A20_RIGHT_READ | A20_RIGHT_STAT |
+                                       A20_RIGHT_DUP);
+    if (fh < 0 || dh < 0) {
+        exec_native_rollback(&state);
+        return -A20_ERR_NO_SPACE;
+    }
+    *file_handle = (uint32_t)fh;
+    *dir_handle = (uint32_t)dh;
+
+    if (commit) {
+        if (!task) {
+            exec_native_rollback(&state);
+            return -A20_ERR_INVALID_ARGUMENT;
+        }
+        exec_native_publish(task, &state);
+    } else {
+        exec_native_rollback(&state);
+    }
+    return 0;
+}
+#endif
+
 /*
  * Set up handle table, console handles, and a20_start_info_t on the
  * stack for a native ABI process.  Returns the new stack pointer, or 0
@@ -1041,7 +1091,7 @@ static uint64_t exec_setup_native_abi(task_t *t,
         return elf_setup_stack_a20_dynamic(
             info->stack_top, argc, k_argv, k_envp, info,
             stdin_h, stdout_h, stderr_h, self_h, root_h, cwd_h,
-            0,
+            0, registry_h,
             start_info_out, bootstrap ? bootstrap->data : NULL,
             bootstrap ? bootstrap->size : 0);
     }

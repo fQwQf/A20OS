@@ -282,29 +282,20 @@ int64_t sys_a20_handle_set_meta(const a20_syscall_args_t *args)
         return a20_native_vfs_result(-EROFS);
     }
 
-    /* Every honoured field goes through the VFS by fd, so borrow a slot for
-     * the call.  A successful install takes over the lookup reference, so the
-     * matching close below replaces the release.  An exhausted fd table
-     * reports the same code as the other borrowing sites (sys_core.c). */
-    int gfd = fdtable_install_current_vfile(vf, 0);
-    if (gfd < 0) {
-        a20_object_release(entry.object, entry.type);
-        return -A20_ERR_BAD_HANDLE;
-    }
-
-    /* Order: truncate and the timestamps first, since they are the steps that
+    /* The handle already names a referenced open instance.  Operate on that
+     * reference directly: borrowing a Linux descriptor for metadata changes
+     * made a Native handle depend on the Linux fd quota, and the lookup
+     * reference is exactly what the VFS needs.
+     *
+     * Order: truncate and the timestamps first, since they are the steps that
      * can fail on seals, quota and the mode bits in force; mode and owner
      * last, because their ownership check has to see the pre-request owner.
      * Nothing here is atomic across steps — a rejected chmod leaves the
      * truncate and timestamps of the same call in place. */
-    if (flags & A20_SET_META_TRUNCATE) {
-        int vr = vfs_ftruncate(gfd, (size_t)val0);
-        if (vr < 0) {
-            fdtable_close_current(gfd);
-            return a20_native_vfs_result(vr);
-        }
-    }
-    if (flags & (A20_SET_META_ATIME | A20_SET_META_MTIME)) {
+    int vr = 0;
+    if (flags & A20_SET_META_TRUNCATE)
+        vr = vfs_vfile_truncate(vf, (size_t)val0);
+    if (vr == 0 && (flags & (A20_SET_META_ATIME | A20_SET_META_MTIME))) {
         /* val0 carries atime_ns and val1 mtime_ns, mirroring A20_SET_META_OWNER's
          * use of the two words; the field left unflagged keeps its old value. */
         uint64_t times[4] = { LINUX_UTIME_OMIT, LINUX_UTIME_OMIT,
@@ -317,32 +308,18 @@ int64_t sys_a20_handle_set_meta(const a20_syscall_args_t *args)
             times[2] = val1 / 1000000000ull;
             times[3] = val1 % 1000000000ull;
         }
-        int vr = vfs_futimens(gfd, times);
-        if (vr < 0) {
-            fdtable_close_current(gfd);
-            return a20_native_vfs_result(vr);
-        }
+        vr = vfs_vfile_utimens(vf, times);
     }
-    /* vfs_fchmod()/vfs_fchown(), not a bare vn->mode write: the vnode cache
-     * is not the backing store, and only the VFS checks that the caller owns
-     * the file before letting it change the mode. */
-    if (flags & A20_SET_META_MODE) {
-        int vr = vfs_fchmod(gfd, (int)(val0 & 07777u));
-        if (vr < 0) {
-            fdtable_close_current(gfd);
-            return a20_native_vfs_result(vr);
-        }
-    }
-    if (flags & A20_SET_META_OWNER) {
-        int vr = vfs_fchown(gfd, (int)(uint32_t)val0, (int)(uint32_t)val1);
-        if (vr < 0) {
-            fdtable_close_current(gfd);
-            return a20_native_vfs_result(vr);
-        }
-    }
+    /* vfs_vfile_chmod()/vfs_vfile_chown(), not a bare vn->mode write: the
+     * vnode cache is not the backing store, and only the VFS checks that the
+     * caller owns the file before letting it change the mode. */
+    if (vr == 0 && (flags & A20_SET_META_MODE))
+        vr = vfs_vfile_chmod(vf, (int)(val0 & 07777u));
+    if (vr == 0 && (flags & A20_SET_META_OWNER))
+        vr = vfs_vfile_chown(vf, (int)(uint32_t)val0, (int)(uint32_t)val1);
 
-    fdtable_close_current(gfd);
-    return A20_OK;
+    a20_object_release(entry.object, entry.type);
+    return vr < 0 ? a20_native_vfs_result(vr) : A20_OK;
 }
 
 #define A20_XATTR_LIST_MAX (1024 * XATTR_NAME_MAX_LOCAL)
