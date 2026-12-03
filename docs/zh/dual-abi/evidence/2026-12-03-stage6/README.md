@@ -6,7 +6,9 @@ full performance campaign.
 
 ## Environment
 
-- commit: `e825b32d985c55e72dfc18d10ac7c4318084550a` (`main`, worktree dirty)
+- historical baseline worktree: `e825b32d985c55e72dfc18d10ac7c4318084550a` (`main`, dirty during collection)
+- verified commit: `661861ed7a54fdc6f6050e535d43ca1769a18dee`, tag `dual-abi-verified-20261203`
+- tests submodule: `2113dd531932ae8ffab2e5fc07f279ef61a15961`
 - build time: 2026-12-03 (UTC timestamps: initial collection 2026-12-02T18:40:54Z;
   final flat-build reruns 2026-12-02T20:20Z–20:25Z; 100k capacity runs
   2026-12-02T22:39Z–23:00Z; desktop 3000-file runs
@@ -21,6 +23,20 @@ full performance campaign.
 - allocator: kernel slab allocator; userspace test binaries are static
 - optimizations: default `OPT=-O3`; no debug/ASan settings
 - guest driver set: virtio-mmio block, virtio-net, default console
+
+## Recoverable version
+
+The validated tree is commit
+`661861ed7a54fdc6f6050e535d43ca1769a18dee` on branch
+`wip/dual-abi-verified-20261203`, tagged `dual-abi-verified-20261203`, with
+the `tests` submodule at `2113dd531932ae8ffab2e5fc07f279ef61a15961`.
+The commit includes the 31 raw `*.log` evidence files via `git add -f`;
+untracked `.log` corpora are not relied upon for recovery.  After creating
+that commit, `smoke-native-ipc`, `smoke-native-ipc-chunked`,
+`smoke-poll-edge` and `smoke-desktop-3000-bench` were rerun from the same
+commit and all passed.  `post-commit-gates-661861e.txt` records the commit,
+submodule, marker lines and SHA256 of the four post-commit logs
+(`post-commit-661861e-*.log`).
 
 ## Configurations
 

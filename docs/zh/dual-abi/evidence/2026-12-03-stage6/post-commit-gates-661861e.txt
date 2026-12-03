@@ -1,0 +1,31 @@
+commit=661861ed7a54fdc6f6050e535d43ca1769a18dee
+tests_submodule=2113dd531932ae8ffab2e5fc07f279ef61a15961
+date_utc=2026-12-03T01:51:37Z
+branch=wip/dual-abi-verified-20261203
+tag=dual-abi-verified-20261203 -> 661861ed7a54fdc6f6050e535d43ca1769a18dee
+
+smoke-native-ipc: PASS
+smoke-native-ipc-chunked: PASS
+smoke-poll-edge: PASS
+smoke-desktop-3000-bench: PASS
+
+markers:
+.kernel-build/smoke/native-ipc-chunked-riscv64.log:[RES-EPOLL-CAP] PASS capacity=4 quota=4
+.kernel-build/smoke/native-ipc-chunked-riscv64.log:[RES-EPOLL-MEM] PASS capacity=32 quota=64 grow_fail=ENOMEM
+.kernel-build/smoke/native-ipc-chunked-riscv64.log:[SERVER-CHUNK-HIGH] PASS fd=100000
+.kernel-build/smoke/native-ipc-chunked-riscv64.log:[SERVER-CHUNK-DENSE] PASS fds=5004 high=908
+.kernel-build/smoke/native-ipc-chunked-riscv64.log:[SERVER-CHUNK-MEM] PASS grow_fail=ENOMEM
+.kernel-build/smoke/native-ipc-chunked-riscv64.log:NATIVE_IPC: PASS
+.kernel-build/smoke/native-ipc-riscv64.log:[RES-EPOLL-CAP] PASS capacity=4 quota=4
+.kernel-build/smoke/native-ipc-riscv64.log:[RES-EPOLL-MEM] PASS capacity=32 quota=64 grow_fail=ENOMEM
+.kernel-build/smoke/native-ipc-riscv64.log:NATIVE_IPC: PASS
+POLL_EDGE: PASS
+[DESKTOP-TABLE] PASS
+VFS_BENCH: phase=desktop_cross_open ops=100 ns_total=324716900 ns_per_op=3247169 p50=22500 p99=34500 max=34500
+DESKTOP_BENCH: PASS
+
+sha256:
+aceb900c58f7239711cb22c1b58d7351aa217d4cf522f0e91b786db5b70c3f23  docs/zh/dual-abi/evidence/2026-12-03-stage6/post-commit-661861e-desktop-3000.log
+ce7fb0c0baaf327a4d4d3558583459411c17b5e2fe3bde132ddb87aeac1bca66  docs/zh/dual-abi/evidence/2026-12-03-stage6/post-commit-661861e-native-ipc-chunked.log
+c73fb2db6baf385046c84871992faccbae9cdf0f1d7df977104541cc2f3ac9b2  docs/zh/dual-abi/evidence/2026-12-03-stage6/post-commit-661861e-native-ipc.log
+e4414b4c6509890c524d76c1a303a11dc974444207db3b7923b61dc3964ba58a  docs/zh/dual-abi/evidence/2026-12-03-stage6/post-commit-661861e-poll-edge.log
