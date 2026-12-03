@@ -31,7 +31,7 @@ The validated tree is commit
 `47829559872acf12a44e76ed8d8ad391819a97e6` on branch
 `wip/dual-abi-verified-20261203`, tagged `dual-abi-verified-20261203`, with
 the `tests` submodule at `047d44cf33599654afe25e12790103a10ed5db13`.
-The commit includes the 43 raw `*.log` evidence files via `git add -f`;
+The commit includes the 51 raw `*.log` evidence files via `git add -f`;
 untracked `.log` corpora are not relied upon for recovery.  After creating
 that commit, `smoke-native-ipc`, `smoke-native-ipc-chunked`,
 `smoke-poll-edge`, `smoke-desktop-3000-bench`, `smoke-server-table-bench`,
