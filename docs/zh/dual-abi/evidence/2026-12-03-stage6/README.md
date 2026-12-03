@@ -7,7 +7,7 @@ full performance campaign.
 ## Environment
 
 - historical baseline worktree: `e825b32d985c55e72dfc18d10ac7c4318084550a` (`main`, dirty during collection)
-- verified commit: `bc1e428765b1df8fe9b848fffec2d228e9bd939b`, tag `dual-abi-verified-20261203`
+- verified commit: `47829559872acf12a44e76ed8d8ad391819a97e6`, tag `dual-abi-verified-20261203`
 - tests submodule: `047d44cf33599654afe25e12790103a10ed5db13`
 - build time: 2026-12-03 (UTC timestamps: initial collection 2026-12-02T18:40:54Z;
   final flat-build reruns 2026-12-02T20:20Z–20:25Z; 100k capacity runs
@@ -28,7 +28,7 @@ full performance campaign.
 ## Recoverable version
 
 The validated tree is commit
-`bc1e428765b1df8fe9b848fffec2d228e9bd939b` on branch
+`47829559872acf12a44e76ed8d8ad391819a97e6` on branch
 `wip/dual-abi-verified-20261203`, tagged `dual-abi-verified-20261203`, with
 the `tests` submodule at `047d44cf33599654afe25e12790103a10ed5db13`.
 The commit includes the 43 raw `*.log` evidence files via `git add -f`;
@@ -37,8 +37,8 @@ that commit, `smoke-native-ipc`, `smoke-native-ipc-chunked`,
 `smoke-poll-edge`, `smoke-desktop-3000-bench`, `smoke-server-table-bench`,
 `smoke-native-handle`, `smoke-native-futex` and
 `smoke-dual-abi-bench-100k` were rerun from the same commit and all passed.
-`post-commit-gates-bc1e428.txt` records the commit, submodule, marker lines
-and SHA256 of the eight post-commit logs (`post-commit-bc1e428-*.log`).  The
+`post-commit-gates-4782955.txt` records the commit, submodule, marker lines
+and SHA256 of the eight post-commit logs (`post-commit-4782955-*.log`).  The
 earlier `0c5dfab` and `661861e` sets are retained as previous recoverable
 versions.
 
@@ -57,8 +57,8 @@ gate boot with the three `[A100K-NATIVE-SINGLEQ-*]` and four
 `[A100K-BENCH] PASS`.  It is a gate run, not one of
 the three median samples in `server-100k-linux-native-dual-run*.log`.  The
 post-commit rebinding of all eight gates is in
-`post-commit-bc1e428-dual-abi-bench-100k.log` and its sibling logs, summarized
-by `post-commit-gates-bc1e428.txt`.
+`post-commit-4782955-dual-abi-bench-100k.log` and its sibling logs, summarized
+by `post-commit-gates-4782955.txt`.
 
 ## Configurations
 
