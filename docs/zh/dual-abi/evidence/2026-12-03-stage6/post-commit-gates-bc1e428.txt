@@ -1,0 +1,49 @@
+commit=bc1e428765b1df8fe9b848fffec2d228e9bd939b
+tests_submodule=047d44cf33599654afe25e12790103a10ed5db13
+date_utc=2026-12-03T15:12:39Z
+branch=wip/dual-abi-verified-20261203
+tag=dual-abi-verified-20261203 -> bc1e428765b1df8fe9b848fffec2d228e9bd939b
+
+smoke-native-ipc: PASS
+smoke-native-ipc-chunked: PASS
+smoke-poll-edge: PASS
+smoke-desktop-3000-bench: PASS
+smoke-server-table-bench: PASS
+smoke-native-handle: PASS
+smoke-native-futex: PASS
+smoke-dual-abi-bench-100k: PASS
+
+markers:
+[EXEC-FD-HANDOFF] PASS fd=7 handle=71 cloexec_fd=9 dropped
+[EXEC-STDIO-RESTORE] PASS fd=0 handle=71
+[ONE-ABI-STATE] PASS
+NATIVE_IPC: PASS
+[SERVER-CHUNK-HIGH] PASS fd=100000
+[SERVER-CHUNK-DENSE] PASS fds=5004 high=908
+[SERVER-CHUNK-MEM] PASS grow_fail=ENOMEM
+NATIVE_IPC: PASS
+POLL_EDGE: PASS
+[DESKTOP-TABLE] PASS
+DESKTOP_BENCH: PASS
+SERVER_BENCH: PASS
+fdiso ok
+acc ok
+quota ok
+NATIVE_FILES: PASS bytes=2048 fnv=60f4edc5
+NATIVE_ATOMIC32: PASS
+NATIVE_FUTEX: PASS
+[A100K-NATIVE-HANDLE-REG] ops=100000 ns_total=128994400 ns_mean=1289 ops_per_sec=775227 capacity=1048576 quota=100001
+[A100K-NATIVE-HANDLE-HIGH] slot=999999 lookup=1
+[A100K-NATIVE-HANDLE-CLEAN] removed=100001 used=0 drain_ns=61647600
+[A100K-NATIVE-HANDLE-MEM] bytes=6393856 bytes_per_1k=63938
+[A100K-BENCH] PASS
+
+sha256:
+08267aa724575d1c2365c68205fbfd7e129ea4f3c450772fea163a559e837b9f  post-commit-bc1e428-desktop-3000.log
+bb97be14d078009ab3b22f4620d9fac1e381e47e28c83ee8369fcea05431b984  post-commit-bc1e428-dual-abi-bench-100k.log
+c52a1b265f48390baa948736eb588d64d64ce7a3032422ba954b8de697f8ad16  post-commit-bc1e428-native-futex.log
+801d71194f9cf4818f7717ec0278dff4fd4eaa8734eac97695fadfa560e40ca7  post-commit-bc1e428-native-handle.log
+17935f05f91b474ca8522b7f6e9590d92c1810aef492664b1fb76b4931d07306  post-commit-bc1e428-native-ipc-chunked.log
+bc47df7242ed60f3b83b892666ae2818e7ca155a2ee6f18a862b3d3bbd995072  post-commit-bc1e428-native-ipc.log
+243b7e08b1b3331677f438a8b0a3f8715243e02db677a6d438314c83c8e6dea4  post-commit-bc1e428-poll-edge.log
+6dec3b7f6a6b4879a4d7d2d03a5d907808a739261920d2b8d8331062b74cf24c  post-commit-bc1e428-server-table.log
