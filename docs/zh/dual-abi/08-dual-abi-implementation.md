@@ -41,7 +41,7 @@ python3 tests/tools/smoke.py smoke-native-futex
 python3 -I tests/tools/host-tests/stage0_diff.py
 ```
 
-`smoke-native-futex` 在本次日志中先输出 `NATIVE_FILES: PASS`，随后在后续 spawn 契约的版本校验处以 `NATIVE_SPAWN_ERROR: 02` 停止；该后续失败不属于本清单的文件/等待差分，证据目录保留原始日志，后续应单独修复并更新记录。
+`smoke-native-futex` 最初的失败点是 `NATIVE_SPAWN_ERROR: 02`：契约夹具把“未知参数版本”探针写死为 version 3，而内核的 `a20_spawn_copy_params()` 已接受 v1–v7，version 3 会真正派生任务而不是返回 `INVALID_ARGUMENT`。把探针改为 version 8（当前最高版本加一）后，`NATIVE_FILES`、`NATIVE_ATOMIC32` 与 `NATIVE_FUTEX` 全部 PASS；这是夹具假设过期，不是 spawn 或 futex 实现缺陷。
 
 ## 二、实施顺序
 
@@ -198,15 +198,16 @@ watch 从 64 增至 256 时桌面 close 均值从 11094 升至 18763 ns（+69.1%
 |---|---:|---:|
 | 有效登记数 | 100000 | 100000（100 队列×1000） |
 | 就绪登记数（1%） | 1000（10 端点×100 fd） | 1000（10 端点×100 队列） |
-| 单次登记耗时 mean | 741376 ns | 8211 ns |
+| 单次登记耗时 mean | 608551 ns | 8154 ns |
 | 单次登记 P50/P99 上界 | 1048575 / 2097151 ns | 8191 / 32767 ns |
-| 登记吞吐 | 1348 ops/s | 121779 ops/s |
+| 登记吞吐 | 1643 ops/s | 122633 ops/s |
 | 一次等待检查的登记数 | 100000 | 1000/队列（100 队列合计 100000） |
-| 等待返回/吞吐 | 1000 事件，56601 事件/s | 1000 事件，5429 事件/s |
-| 等待耗时 mean | 17667340 ns | 1841839 ns/队列 |
+| 等待返回/吞吐 | 1000 事件，57682 事件/s | 1000 事件，7237 事件/s |
+| 等待耗时 mean | 17336340 ns | 1381751 ns/队列 |
 | 每千有效登记内存 | 170598 B | 618659 B |
+| 单 EventQ 10 万 watch | — | 119442 ns/登记，8372 ops/s；1000 就绪 72400 ns（13812154 事件/s），内存 61997056 B（619970 B/1k） |
 
-双侧触发一次后，Linux 每次等待均返回 1000 个就绪登记，Native 100 个队列合计返回 1000 个就绪事件，两个数字都等于 1% 目标；两侧的登记与等待计数分别记录，不共享交付结果。Linux 的 5 次等待中第一次包含 100000 项 interest/snapshot 分配（p99 上界 134217727 ns），后续等待约 1 ms；Native 每队列等待约 1.8 ms。P50/P99 是 64 桶对数直方图的上界，不是精确分位数；4096 个每次登记样本的 min/mean/max 也在原始日志中。Linux 顺序登记 10 万条耗时约 60–80 s，样本最小值约 4.7 µs、均值约 0.72 ms，说明当前 ADD 的重复键查找和空闲槽查找仍随登记数线性增长；这是本轮测到的明确容量瓶颈，不是分块 fd 表的开销。Native 的 10 万 watch 分配给 100 个队列，而不是单队列 10 万：现有 watch 以 `(object,type)` 更新，别名不能在同一队列产生独立登记；单队列 10 万仍需新的观察键或队列分片策略。扩容共 13 次、复制 9436032 B，最终 capacity/quota 均为 100000；按配额预分配的 pending/unobserved 位图不参与搬移。
+双侧触发一次后，Linux 每次等待均返回 1000 个就绪登记，Native 100 个队列合计返回 1000 个就绪事件，两个数字都等于 1% 目标；两侧的登记与等待计数分别记录，不共享交付结果。Linux 的 5 次等待中第一次包含 100000 项 interest/snapshot 分配（p99 上界 134217727 ns），后续等待约 1 ms；Native 每队列等待约 1.8 ms。P50/P99 是 64 桶对数直方图的上界，不是精确分位数；4096 个每次登记样本的 min/mean/max 也在原始日志中。Linux 顺序登记 10 万条耗时约 60–80 s，样本最小值约 4.7 µs、均值约 0.72 ms，说明当前 ADD 的重复键查找和空闲槽查找仍随登记数线性增长；这是本轮测到的明确容量瓶颈，不是分块 fd 表的开销。Native 的分布基准为 100 队列×1000 watch；另补单 EventQ 10 万 watch 基准：用 100000 个独立 push-only 合成对象（不 dereference）填充一个队列，通知 1000 个目标后一次 wait 收到 1000 个唯一事件。单队列登记 mean 119442 ns、p50/p99 上界 131071/524287 ns、8372 ops/s；1000 事件 drain 72400 ns（13812154 事件/s），watch 内存 61997056 B（619970 B/1k）。这条路径绕过 handle-table 上限，专门测 EventQ registry/ring；实现上 watch 更新在 ≤4096 watch 时走队列链表，超过后走对象反向哈希桶，避免单队列 O(n²)。扩容共 13 次、复制 9436032 B，最终 capacity/quota 均为 100000；按配额预分配的 pending/unobserved 位图不参与搬移。
 
 `smoke-dual-abi-bench-100k` 以相同构建变量启动并检查上述标记；该用例耗时较长，独立运行，不加入默认短门禁。
 
@@ -258,7 +259,7 @@ watch 从 64 增至 256 时桌面 close 均值从 11094 升至 18763 ns（+69.1%
 | 到 `A20OS MCU READY` | 0.897 s | QEMU TCG 串口行时间戳 |
 | 到 `[DEMO]` | 1.382 s | 同一轮 |
 | MCU 测试 | `[MCU TEST] PASS` | 既有诊断覆盖 |
-| 既有 MCU demo | `[DEMO] experiments 4.1-4.9: FAIL (checks=61, heap-free=3920)` | 已知既有运行时差异，非本次引入 |
+| 既有 MCU demo | `[DEMO] experiments 4.1-4.9: FAIL (checks=61, heap-free=3920)` | 生产 build；benchmark build 为 54 checks/heap-free=1712 |
 
 MCU 没有 Linux fdtable/eventpoll 运行时基准可比；其最小交付是静态预算、裁剪符号和启动/诊断原始数据。`vfs_stress` 在桌面配置另经 `smoke-vfs-stress` 通过，但它只报告功能覆盖（absent/skipped），不提供时间序列，故未混入上表。
 
@@ -267,22 +268,24 @@ MCU 没有 Linux fdtable/eventpoll 运行时基准可比；其最小交付是静
 | 指标 | 原始值 | 说明 |
 |---|---:|---|
 | 内核栈大小 | 3072 B | 每任务 |
-| console 栈高水位 | 1848 B | 60.2%；含基准调用开销 |
+| console 栈高水位 | 2536 B | 82.6%；三轮最大值，含基准调用开销 |
 | worker 栈高水位 | 1724 B | 56.1% |
-| wake 任务栈高水位 | 1400 B | 45.6% |
-| 堆 arena | 132160 B | 固定 MCU 堆 |
-| 堆最终 used / 峰值 | 116512 / 128880 B | 峰值占 arena 97.5% |
-| 堆 free / largest free | 15648 / 6512 B | 测量时刻 |
+| wake 任务栈高水位 | 1400 B | 45.6%；三轮最大值 |
+| 堆 arena | 131392 B | 固定 MCU 堆 |
+| 堆最终 used / 峰值 | 116512 / 128880 B | 峰值占 arena 98.1% |
+| 堆 free / largest free | 14880 / 6512 B | 测量时刻 |
 | alloc / free / fail / backend | 174 / 140 / 0 / 0 | 全部使用固定堆，无外部后端 |
-| 最坏 allocation | 12 ticks（中位 1） | 1000 Hz 契约下约 12 ms；三轮 12/1/1 |
-| 最坏 wake 超调 | 9 ticks（中位 8） | 1000 Hz 契约下约 9 ms；100 次睡眠 |
-| static SRAM | 187328 B | `_heap_start - 0x80000000` |
+| 最坏 allocation | 1 tick | 1000 Hz 契约；三轮 1/0/1 |
+| 最坏 wake 超调 | 8 ticks（中位 7） | 1000 Hz 契约；100 次睡眠，三轮 8/7/4 |
+| static SRAM | 188096 B | `_heap_start - 0x80000000` |
 | heap peak + reserved stack | 128880 + 8192 B | 链接器保留 8 KiB |
-| 峰值 SRAM | 324400 B | 预算 327680 B，余量 3280 B |
+| 峰值 SRAM | 325168 B | 预算 327680 B，余量 2512 B |
 
-基准 build 的 text/data/bss 为 152956/392/33920 B（187268 B），比生产 build 多约 1.8 KiB。`[MCU TEST] PASS` 仍成立；`MCU_BENCH=1` 的既有 demo 为 54 checks FAIL，生产 build 仍为 61 checks FAIL，均为既有运行时差异。原始日志为 `mcu-highwater-run1.log` 至 `run3.log`，汇总见 `mcu-highwater-summary.txt`，footprint 见 `mcu-highwater-footprint.txt`。栈高水位是任务自创建以来的最大使用量，扫描不区分正常调用栈与中断帧；console 数值包含基准自身的扫描/打印栈帧，因此是保守上界。
+**MCU 可用池与类型排除。** 该 MCU 裁剪配置的 `a20_channel`、eventq 创建/观察/等待和 eventpoll 符号计数为 0；`a20_type_valid_rights()` 对 `FILE`、`CHANNEL_ENDPOINT`、`EVENT_QUEUE` 均返回 0（日志中 `file_rights=0x0 channel_rights=0x0 eventq_rights=0x0`），因此该固件没有可创建的文件/通道或订阅池负载。可测量的可用池是 Native handle table：独立表 quota=16，连续 3 轮填满到 16 个 TASK handle、第 17 个返回 `NO_SPACE`、全部关闭后重新安装成功；三轮 `fill_ok=1`，fill/drain 最坏 1/0 tick，`fail_code=0`，回收 handle 为 0。该数据只覆盖本 profile 实际启用的 TASK/THREAD 能力池，不把被裁剪的通道/订阅路径当作已测试。
 
-**本期已补与仍未覆盖。** 服务器 10 万有效登记、1% 就绪已按 Linux/Native/双侧采集原始基准；服务器同表单/多线程、顺序打开、高位稀疏 dup、256 突发连接以及回退采样/公平性也已补；桌面 fork/exec、3000 文件重载、64 槽边界、CLOEXEC 混合、隔离表字节、跨容量 open 与 fdtable 锁等待/持有也已补；MCU 栈/池高水位、峰值 SRAM、最坏分配/唤醒时间和固定堆拒绝路径已补，见上表。Native 采用 100 队列×1000 watch，不是单队列 10 万；仍未覆盖单 EventQ 10 万 watch。分块服务器已补同日表 2 万次顺序/多线程 open/close、最高到 fd 999999 的稀疏 dup 和 256 突发连接，但仍不是长期高连接压力。Linux 顺序登记 10 万条约需 60–80 s，重复键与空闲槽查找随登记数线性增长，已作为明确的后续优化项；上表是阶段 6 的可重放基线，不是最终容量决策。
+基准 build 的 text/data/bss 为 153780/392/33920 B（188092 B），比生产 build 多约 2.7 KiB。`[MCU TEST] PASS` 仍成立；`MCU_BENCH=1` 的既有 demo 为 54 checks FAIL，生产 build 仍为 61 checks FAIL，均为既有运行时差异。原始日志为 `mcu-highwater-run1.log` 至 `run3.log`，汇总见 `mcu-highwater-summary.txt`，footprint 见 `mcu-highwater-footprint.txt`。栈高水位是任务自创建以来的最大使用量，扫描不区分正常调用栈与中断帧；console 数值包含基准自身的扫描/打印栈帧，因此是保守上界。
+
+**本期已补与仍未覆盖。** 服务器 10 万有效登记、1% 就绪已按 Linux/Native/双侧采集原始基准；服务器同表单/多线程、顺序打开、高位稀疏 dup、256 突发连接以及回退采样/公平性也已补；桌面 fork/exec、3000 文件重载、64 槽边界、CLOEXEC 混合、隔离表字节、跨容量 open 与 fdtable 锁等待/持有也已补；MCU 栈/池高水位、峰值 SRAM、最坏分配/唤醒时间、固定堆拒绝路径和本 profile 可用的 handle 池满/空/耗尽/回收已补；MCU 裁剪配置不提供 FILE/CHANNEL/EVENTQ，已在第六节明确记录。Native 既有 100 队列×1000 watch，也有单 EventQ 10 万 push-only watch 基准。分块服务器已补同日表 2 万次顺序/多线程 open/close、最高到 fd 999999 的稀疏 dup 和 256 突发连接，但仍不是长期高连接压力。Linux 顺序登记 10 万条约需 60–80 s，重复键与空闲槽查找随登记数线性增长，已作为明确的后续优化项；上表是阶段 6 的可重放基线，不是最终容量决策。
 
 **可恢复的上一版本。** 当前已验证工作树已提交为 `661861ed7a54fdc6f6050e535d43ca1769a18dee`，分支 `wip/dual-abi-verified-20261203`，annotated tag `dual-abi-verified-20261203`；`tests` 子模块指针为 `2113dd531932ae8ffab2e5fc07f279ef61a15961`。该提交包含本轮全部内核、用户态、实例、文档和证据文件（包括 31 个被 `*.log` 规则忽略、以 `git add -f` 纳入的原始日志）。提交后在同一提交上复跑 `smoke-native-ipc`、`smoke-native-ipc-chunked`、`smoke-poll-edge`、`smoke-desktop-3000-bench`，四条均 PASS；完整串口日志、提交号和日志 SHA256 见 `docs/zh/dual-abi/evidence/2026-12-03-stage6/post-commit-gates-661861e.txt` 及同前缀日志。设计引用的 `5317c5a6` 历史基线仍不在当前 checkout，但 `661861e`/tag 可用作本轮可恢复版本。
 
@@ -319,7 +322,7 @@ MCU 没有 Linux fdtable/eventpoll 运行时基准可比；其最小交付是静
 | 最低 FD、63/64 边界、最后编号与 soft limit | `kernel/fs/dual_abi_wait_test.c`、`smoke-native-ipc` | 已实现：仅 0/1/2 时定点 dup 到 100/63/64/4095 后下一次分配为 3；超过最后编号返回 `EMFILE`；soft limit 降到 100 后 fd 200 仍可查找和关闭，新的 150 分配被拒绝 |
 | 检查点保存与恢复 | `user/cmds/core/ckpt_handle_test.c`、`kernel/proc/checkpoint.c`、`kernel/proc/ckpt_restore.c`、`smoke-native-ipc` | 已实现（A20CKPT1 原支持范围）：子任务以固定 fd 42 打开常规文件，写入 `ABCDEF` 并把偏移留在 3；父进程保存镜像并终止原任务，新进程执行恢复后继续原任务代码，核对 fd 编号 42、偏移 3 与文件内容，输出 `[CKPT-HANDLE] PASS`。恢复前的不可保存 fd 按 `A20_CKPT_F_SKIP_UNSUPPORTED_FDS` 记录为关闭 |
 | 阶段 6 最小性能采集 | `user/cmds/stress/vfs_bench.c`、`user/cmds/stress/poll_edge.c`、`docs/zh/dual-abi/evidence/2026-12-03-stage6/` | 已采集桌面 1 vCPU/平面服务器 2 vCPU/分块服务器各 3 轮 `vfs_bench` 与 `poll_edge --bench-close` 原始值，以及 MCU 静态 text/data/bss、裁剪符号、启动/诊断数据；表格和基线差异见第六节 |
-| 服务器 10 万登记/1% 就绪 | `kernel/fs/dual_abi_capacity_bench.c`、`Makefile`（`DUAL_ABI_BENCH_100K=1`）、`smoke-dual-abi-bench-100k`、`server-100k-linux-native-dual-run{1,2,3}.log` | 已实现内核容量基准：1000 个真实 pipe、Linux 100000 个 epoll 登记、Native 100000 个 EventQ watch（100×1000），双侧同时观察；触发 10 个端点后两侧各 1000 个就绪（1%）。三轮中位：Linux 登记 741376 ns/次、1348 ops/s，Native 8211 ns/次、121779 ops/s；每千登记 Linux 170598 B、Native 618659 B；13 次扩容共搬移 9436032 B |
+| 服务器 10 万登记/1% 就绪 | `kernel/fs/dual_abi_capacity_bench.c`、`Makefile`（`DUAL_ABI_BENCH_100K=1`）、`smoke-dual-abi-bench-100k`、`server-100k-linux-native-dual-run{1,2,3}.log` | 已实现内核容量基准：1000 个真实 pipe、Linux 100000 个 epoll 登记、Native 100000 个 EventQ watch（100×1000），双侧同时观察；触发 10 个端点后两侧各 1000 个就绪（1%）。三轮中位：Linux 登记 608551 ns/次、1643 ops/s，Native 8154 ns/次、122633 ops/s；每千登记 Linux 170598 B、Native 618659 B；13 次扩容共搬移 9436032 B。另补单 EventQ 100000 watch：登记 119442 ns/次、8372 ops/s，1000 就绪 drain 72400 ns，watch 内存 61997056 B（619970 B/1k） |
 | 桌面 3000 文件/64 槽/fork-exec | `user/cmds/stress/vfs_bench.c`（`--desktop`）、`smoke-desktop-3000-bench`、`desktop-3000-fork64-run{1,2,3}.log`、`desktop-table-run{1,2,3}.log` | 已实现：3000 文件×3 轮全量 open/close（9000 次，峰值 3000 fd），fd 从 3 到 3002；三轮中位 reload 929360 ns/次、fork+exec 4280943 ns/次（P99 7660600 ns）、fstat 13618 ns/次；跨容量 open P50/P99 23700/43900 ns；隔离 fdtable 38256 B（static 880 + dynamic 37376，capacity 4096）；install/lookup 锁持有均值 2100/1300 ns，最坏 498700/52300 ns |
 | 桌面 fdtable 字节与锁持有 | `kernel/fs/desktop_table_bench.c`、`kernel/fs/fdtable.c`、`DESKTOP_TABLE_BENCH=1`、`desktop-table-summary.txt` | 已实现：3003 个绑定、capacity 4096、精确表字节 38256 B；install P50/P99 5900/8300 ns，lookup 5900/7200 ns；install 锁等待/持有最坏 87900/4356200 与 498700/599600 ns，lookup 29600/43900 与 52300/87900 ns；边界安装 fd64/128/256/512/1024/2048 为 146100/241100/504600/205500/123500/152000 ns |
 | 服务器同表单/多线程、稀疏 dup、突发连接、回退公平性 | `user/cmds/stress/vfs_bench.c`（`--server`）、`smoke-server-table-bench`、`server-table-run{1,2,3}.log` | 已实现：单线程/四线程各 20000 次同表 open/close，多线程均值 14898 ns（单线程 27076 ns，约 1.82×），线程完成公平度 907‰；dup fd 100000/500000/999999 中位 423900/245800/41500 ns，关闭后低位回到 3；256 突发连接 accept P50/P99 20200/276600 ns；1024 登记中 512 为回退采样，16/16 次等待含回退，1024 事件全交付，首次轮次跨度 15、同类连续长度 1 |
@@ -328,7 +331,7 @@ MCU 没有 Linux fdtable/eventpoll 运行时基准可比；其最小交付是静
 | 阶段 0 基线清单与差分 | `docs/zh/dual-abi/evidence/2026-12-03-stage0/`、`tests/tools/host-tests/stage0_linux_probe.py`、`stage0_diff.py` | 已落盘三份清单（Native 临时 FD、四类对象账本、MAX_FILES 调用者）与 Linux/A20OS 归一化差分；20 项首轮全部匹配，差异决定和重放命令见 1.1 与证据目录 |
 | 共享、复制和交接 | `kernel/fs/dual_abi_wait_test.c`、`kernel/proc/exec.c`、`kernel/mm/elf.c`、`user/tests/test_native_ipc.c`、`smoke-native-ipc` | 已实现：普通 fork 复制独立表但共享打开实例与偏移；CLONE_FILES 共享表；共享表上的 exec 先 unshare 得到私有表，再只清理执行方的 CLOEXEC 绑定，原共享表的对端仍持有普通 fd 与 CLOEXEC fd；注入 unshare 分配失败时返回 `ENOMEM`，原共享表、打开实例、偏移与 CLOEXEC 位全部保留。Native 启动信息携带可用 stdio、根目录和服务注册表端点，根目录可完成相对查找；动态 Native 启动栈也写入服务端点。Linux→Native exec 暂存表成功提交后文件和目录引用成为可查询 handle，失败回滚逐项释放暂存引用 |
 | Native-only MCU 构建 | `tools/mk/targets-images.mk`、`kernel/security/security_mcu_stub.c` | 已修复：PIE 链接器回退到 elf32 支持的 ld；MCU 凭据快照改为共享静态对象；`tools/a20 build qemu-riscv32-mcu` 通过 |
-| MCU 栈/池高水位与最坏分配/唤醒 | `kernel/arch/riscv32/mcu/bench.c`、`kernel/mcu/heap.c`、`kernel/proc/proc.c`、`MCU_BENCH=1`、`mcu-highwater-run{1,2,3}.log` | 已实现：3072 B 内核栈 `0xA5` 高水位；console/worker/wake 为 1848/1724/1400 B；固定堆 arena 132160 B，peak 128880 B（97.5%），alloc/free/fail/backend=174/140/0/0；最坏分配 12 ticks、最坏唤醒 9 ticks（1 kHz 契约）；峰值 SRAM 324400/327680 B，余量 3280 B |
+| MCU 栈/池高水位与最坏分配/唤醒 | `kernel/arch/riscv32/mcu/bench.c`、`kernel/mcu/heap.c`、`kernel/proc/proc.c`、`MCU_BENCH=1`、`mcu-highwater-run{1,2,3}.log` | 已实现：3072 B 内核栈 `0xA5` 高水位；console/worker/wake 最大 2536/1724/1400 B；固定堆 arena 131392 B，peak 128880 B（98.1%），alloc/free/fail/backend=174/140/0/0；最坏分配 1 tick、最坏唤醒 8 ticks（1 kHz）；峰值 SRAM 325168/327680 B，余量 2512 B；handle 池 quota16×3 轮填满/耗尽/回收全部成功，FILE/CHANNEL/EVENTQ rights 为 0，已明确记录 MCU 裁剪排除 |
 
 已验证命令：
 
@@ -343,4 +346,4 @@ python3 tests/tools/smoke.py smoke-native-ipc
 python3 tests/tools/smoke.py smoke-poll-edge
 ~~~
 
-`smoke-native-handle` 的 `expect` 已把 `fdiso ok`、`acc ok`、`quota ok` 纳入门禁：`fdiso ok` 统计 Native 打开/写入/关闭前后的 `/proc/self/fd`；`acc ok` 验证 accept 不新增 fd；`quota ok` 用 `RLIMIT_NOFILE=0` 的子进程验证 Native 打开仍成功。`smoke-native-ipc` 以 `CONFIG_DUAL_ABI_WAIT_TEST=y` 启动，要求 `[CKPT-HANDLE] PASS`、`[DUAL-ABI-WAIT] PASS`、`[QUOTA-ISOLATION] PASS`、`[EMFILE-SIDEEFFECT] PASS`、`[OPEN-EXCL]`/`[OPEN-TRUNC]`/`[OPEN-RELDIR]`/`[OPEN-PATH]`/`[OPEN-FIFO-SIGNAL]`/`[OPEN-COPYOUT]`/`[OPEN-ROMOUNT]`/`[OPEN-LANDLOCK]`/`[OPEN-SIDEEFFECT] PASS`、`[WAIT-RACE-SAMPLE]`/`[WAIT-RACE-ATTACH]`/`[WAIT-RACE-PARK]`/`[WAIT-RACE] PASS`、`[WAIT-TIMEOUT]`/`[WAIT-DESTROY]`/`[WAIT-LIFETIME] PASS`、`[WAIT-CANCEL-RACE]`/`[WAIT-DESTROY-RACE]`/`[WAIT-MULTI]`/`[WAIT-NESTED] PASS`、`[FD-LOWEST]`/`[FD-SOFTLIMIT]`/`[FD-LIMIT] PASS`、`[SHARE-FORK]`/`[SHARE-CLONE-FILES]`/`[SHARE-CLOEXEC]`/`[SHARE-EXEC-FAIL]`/`[SHARE-EXEC-SPLIT]`/`[SHARE-COPY] PASS`、`[EXEC-HANDOFF-ROLLBACK]`/`[EXEC-HANDOFF-COMMIT]`/`[NATIVE-STARTUP] PASS` 及 `[RES-FD]`/`[RES-HANDLE]`/`[RES-QUEUE]`/`[RES-REG]`/`[RES-ACCOUNT]`/`[RES-DOMAIN]`/`[RES-BATCH]`/`[RES-SHARE]`/`[RES-INFLIGHT]`/`[RES-EXEC-CLEAN]`/`[RES-EPOLL-CAP]`/`[RES-EPOLL-MEM] PASS`。`smoke-native-ipc-chunked`（`FDTABLE_CHUNKED=1`、2 vCPU）另要求 `[SERVER-CHUNK-HIGH]`/`[SERVER-CHUNK-DENSE]`/`[SERVER-CHUNK-MEM] PASS`，并同时要求 `[WAIT-CANCEL-RACE]`/`[WAIT-DESTROY-RACE]`/`[WAIT-MULTI]`/`[WAIT-NESTED] PASS`。`smoke-dual-abi-bench-100k`（`DUAL_ABI_BENCH_100K=1`、2 vCPU）要求 `[A100K-SETUP]`/`[A100K-LINUX-REG]`/`[A100K-NATIVE-REG]`/`[A100K-LINUX-WAIT]`/`[A100K-NATIVE-WAIT]`/`[A100K-MEM]`/`[A100K-RESIZE]`/`[A100K-DUAL]` 及 `[A100K-BENCH] PASS`；`smoke-desktop-3000-bench`（1 vCPU、`DESKTOP_TABLE_BENCH=1`）要求 `desktop_reload`/`desktop_lookup`/`desktop_cloexec_sparse`/`desktop_cloexec_all`/`desktop_fork_exec`/`desktop_cross_open`、`DESKTOP_BENCH: fd_boundary`/`mem`/`PASS` 及 `[DESKTOP-TABLE] bytes`/`lock_ns`/`PASS`；`smoke-server-table-bench`（`FDTABLE_CHUNKED=1`、2 vCPU）要求 `server_seq_open`/`server_mt_open`/`server_burst_accept`、`SERVER_BENCH: mt_fairness`/`sparse_dup`/`fallback` 及 `SERVER_BENCH: PASS`。覆盖同一 pipe 的 Linux epoll 与 Native EventQ 并行观察、独立取消、Native 能力配额耗尽后 Linux FD 仍可分配、`nofile=0` 时 `O_CREAT` 不产生文件、O_EXCL/O_TRUNC/目录引用相对路径/O_PATH 的返回码与磁盘结果、阻塞 FIFO 打开被信号打断后端点计数回退与 fd 预留归还、stale 绑定凭据的 copyout 回滚、只读挂载拒绝创建、Landlock 允许/拒绝与释放、首次采样后/挂接后/park 提交前的三处变更屏障、等待超时与目标析构后的弱登记摘除、cancel/队列析构与通知回调并发、同一 EventQ 的三等待者同时唤醒、嵌套 epoll 的两级交付与环拒绝、63/64 槽边界、最后合法编号、soft limit 下调后的高位 fd 访问，以及 fork/CLONE_FILES/CLOEXEC 的表复制与共享、共享表 exec 成功拆分的私有表和选择性 CLOEXEC 清理、unshare 失败时原表与绑定保留、Native 启动 info 的 stdio/根目录/服务端点与根目录相对查找、Linux→Native exec 暂存引用的提交与回滚释放、域内存耗尽与最终退费、成组预留失败不消耗预扣、复制/共享表与共享 VMO 的单次计费、在途传递跨发送者表销毁及接收失败后保留/重试、发送表销毁后接收端点关闭释放队列消息的最后一个引用、A20CKPT1 保存任务后由新进程恢复并保留固定 fd 编号/偏移/内容。等待竞争、生命周期、fd 限额、共享复制与打开回滚测试在 `init_kthread` 的私有 fd 表和任务上下文中运行。Native-only 构建以 `python3 tools/a20 build qemu-riscv32-mcu` 验证；`KEYRING_IMPL=rust` 的门限只对带 Linux syscall 面的非 MCU 配置生效，MCU Native-only 镜像不受影响。仍未自动化的目标项：单 EventQ 10 万 watch；服务器分块表只做了 5k 连续 fd/100k 与最后合法编号，不是长期高连接压力；设计引用的 `5317c5a6` 历史基线不在当前 checkout，故仅有当前工作树基线差分、未生成旧版本可恢复对比；`smoke-native-futex` 在 `NATIVE_FILES: PASS` 后仍于后续 spawn 版本校验处以 `NATIVE_SPAWN_ERROR: 02` 停止，需后续单独修复。
+`smoke-native-handle` 的 `expect` 已把 `fdiso ok`、`acc ok`、`quota ok` 纳入门禁：`fdiso ok` 统计 Native 打开/写入/关闭前后的 `/proc/self/fd`；`acc ok` 验证 accept 不新增 fd；`quota ok` 用 `RLIMIT_NOFILE=0` 的子进程验证 Native 打开仍成功。`smoke-native-ipc` 以 `CONFIG_DUAL_ABI_WAIT_TEST=y` 启动，要求 `[CKPT-HANDLE] PASS`、`[DUAL-ABI-WAIT] PASS`、`[QUOTA-ISOLATION] PASS`、`[EMFILE-SIDEEFFECT] PASS`、`[OPEN-EXCL]`/`[OPEN-TRUNC]`/`[OPEN-RELDIR]`/`[OPEN-PATH]`/`[OPEN-FIFO-SIGNAL]`/`[OPEN-COPYOUT]`/`[OPEN-ROMOUNT]`/`[OPEN-LANDLOCK]`/`[OPEN-SIDEEFFECT] PASS`、`[WAIT-RACE-SAMPLE]`/`[WAIT-RACE-ATTACH]`/`[WAIT-RACE-PARK]`/`[WAIT-RACE] PASS`、`[WAIT-TIMEOUT]`/`[WAIT-DESTROY]`/`[WAIT-LIFETIME] PASS`、`[WAIT-CANCEL-RACE]`/`[WAIT-DESTROY-RACE]`/`[WAIT-MULTI]`/`[WAIT-NESTED] PASS`、`[FD-LOWEST]`/`[FD-SOFTLIMIT]`/`[FD-LIMIT] PASS`、`[SHARE-FORK]`/`[SHARE-CLONE-FILES]`/`[SHARE-CLOEXEC]`/`[SHARE-EXEC-FAIL]`/`[SHARE-EXEC-SPLIT]`/`[SHARE-COPY] PASS`、`[EXEC-HANDOFF-ROLLBACK]`/`[EXEC-HANDOFF-COMMIT]`/`[NATIVE-STARTUP] PASS` 及 `[RES-FD]`/`[RES-HANDLE]`/`[RES-QUEUE]`/`[RES-REG]`/`[RES-ACCOUNT]`/`[RES-DOMAIN]`/`[RES-BATCH]`/`[RES-SHARE]`/`[RES-INFLIGHT]`/`[RES-EXEC-CLEAN]`/`[RES-EPOLL-CAP]`/`[RES-EPOLL-MEM] PASS`。`smoke-native-ipc-chunked`（`FDTABLE_CHUNKED=1`、2 vCPU）另要求 `[SERVER-CHUNK-HIGH]`/`[SERVER-CHUNK-DENSE]`/`[SERVER-CHUNK-MEM] PASS`，并同时要求 `[WAIT-CANCEL-RACE]`/`[WAIT-DESTROY-RACE]`/`[WAIT-MULTI]`/`[WAIT-NESTED] PASS`。`smoke-dual-abi-bench-100k`（`DUAL_ABI_BENCH_100K=1`、2 vCPU）要求 `[A100K-SETUP]`/`[A100K-LINUX-REG]`/`[A100K-NATIVE-REG]`/`[A100K-LINUX-WAIT]`/`[A100K-NATIVE-WAIT]`/`[A100K-MEM]`/`[A100K-RESIZE]`/`[A100K-DUAL]`/`[A100K-NATIVE-SINGLEQ-REG]`/`[A100K-NATIVE-SINGLEQ-WAIT]`/`[A100K-NATIVE-SINGLEQ-MEM]` 及 `[A100K-BENCH] PASS`；`smoke-desktop-3000-bench`（1 vCPU、`DESKTOP_TABLE_BENCH=1`）要求 `desktop_reload`/`desktop_lookup`/`desktop_cloexec_sparse`/`desktop_cloexec_all`/`desktop_fork_exec`/`desktop_cross_open`、`DESKTOP_BENCH: fd_boundary`/`mem`/`PASS` 及 `[DESKTOP-TABLE] bytes`/`lock_ns`/`PASS`；`smoke-server-table-bench`（`FDTABLE_CHUNKED=1`、2 vCPU）要求 `server_seq_open`/`server_mt_open`/`server_burst_accept`、`SERVER_BENCH: mt_fairness`/`sparse_dup`/`fallback` 及 `SERVER_BENCH: PASS`。覆盖同一 pipe 的 Linux epoll 与 Native EventQ 并行观察、独立取消、Native 能力配额耗尽后 Linux FD 仍可分配、`nofile=0` 时 `O_CREAT` 不产生文件、O_EXCL/O_TRUNC/目录引用相对路径/O_PATH 的返回码与磁盘结果、阻塞 FIFO 打开被信号打断后端点计数回退与 fd 预留归还、stale 绑定凭据的 copyout 回滚、只读挂载拒绝创建、Landlock 允许/拒绝与释放、首次采样后/挂接后/park 提交前的三处变更屏障、等待超时与目标析构后的弱登记摘除、cancel/队列析构与通知回调并发、同一 EventQ 的三等待者同时唤醒、嵌套 epoll 的两级交付与环拒绝、63/64 槽边界、最后合法编号、soft limit 下调后的高位 fd 访问，以及 fork/CLONE_FILES/CLOEXEC 的表复制与共享、共享表 exec 成功拆分的私有表和选择性 CLOEXEC 清理、unshare 失败时原表与绑定保留、Native 启动 info 的 stdio/根目录/服务端点与根目录相对查找、Linux→Native exec 暂存引用的提交与回滚释放、域内存耗尽与最终退费、成组预留失败不消耗预扣、复制/共享表与共享 VMO 的单次计费、在途传递跨发送者表销毁及接收失败后保留/重试、发送表销毁后接收端点关闭释放队列消息的最后一个引用、A20CKPT1 保存任务后由新进程恢复并保留固定 fd 编号/偏移/内容。等待竞争、生命周期、fd 限额、共享复制与打开回滚测试在 `init_kthread` 的私有 fd 表和任务上下文中运行。Native-only 构建以 `python3 tools/a20 build qemu-riscv32-mcu` 验证；`KEYRING_IMPL=rust` 的门限只对带 Linux syscall 面的非 MCU 配置生效，MCU Native-only 镜像不受影响。仍未自动化的目标项：服务器分块表只做了 5k 连续 fd/100k 与最后合法编号，不是长期高连接压力；设计引用的 `5317c5a6` 历史基线不在当前 checkout，故仅有当前工作树基线差分、未生成旧版本可恢复对比。`smoke-native-futex` 的 `NATIVE_SPAWN_ERROR: 02` 已定位为测试夹具仍把 version 3 当未知版本（内核实际接受 v1–v7），探针改为 version 8 后 `NATIVE_FILES`/`NATIVE_ATOMIC32`/`NATIVE_FUTEX` 全部 PASS；该项不再属于未修复缺口。

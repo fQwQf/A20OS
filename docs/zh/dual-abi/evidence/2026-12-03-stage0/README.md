@@ -31,7 +31,9 @@ The physical Surface/embedded desktop was not available in this environment;
 2-vCPU configuration, and `qemu-riscv32-mcu` is the actual Native-only MCU
 instance.  Absolute cross-instance timings are therefore not compared here.
 
-`smoke-native-futex` currently reaches `NATIVE_FILES: PASS` (the file contract
-used by this record) and then stops later in its spawn contract with
-`NATIVE_SPAWN_ERROR: 02`; that later failure is outside this stage-0 file/wait
-fixture and is retained as a follow-up, not hidden.
+`smoke-native-futex` originally reached `NATIVE_FILES: PASS` (the file contract
+used by this record) and then stopped in its spawn contract with
+`NATIVE_SPAWN_ERROR: 02`.  That probe hard-coded version 3 as "unknown", but
+the kernel admits v1-v7, so version 3 spawned a child; probing version 8 fixes
+the fixture.  The current boot prints `NATIVE_FILES`, `NATIVE_ATOMIC32` and
+`NATIVE_FUTEX: PASS` in `../2026-12-03-stage6/native-futex-smoke.log`.

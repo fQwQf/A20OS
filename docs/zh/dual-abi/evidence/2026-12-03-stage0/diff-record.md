@@ -82,6 +82,6 @@ python3 -I tests/tools/host-tests/stage0_diff.py
 
 ## 固定夹具与限制
 
-- Native 文件错误/句柄/偏移/权限 fixture 位于 `user/tests/native-file-contract.h`，由 `user/tests/test_native_futex.c` 调用；本次日志中的 `NATIVE_FILES: PASS` 是 fixture 成功标记。该 smoke 随后在 `native_spawn_contract()` 的版本校验上以 `NATIVE_SPAWN_ERROR: 02` 停止，这不在本清单的文件/等待差分范围内；后续修复 spawn 契约时应单独更新本记录。
+- Native 文件错误/句柄/偏移/权限 fixture 位于 `user/tests/native-file-contract.h`，由 `user/tests/test_native_futex.c` 调用；本次日志中的 `NATIVE_FILES: PASS` 是 fixture 成功标记。该 smoke 最初随后在 `native_spawn_contract()` 的版本校验上以 `NATIVE_SPAWN_ERROR: 02` 停止，这不在本清单的文件/等待差分范围内。后续定位为夹具把 version 3 当作未知版本，而内核已接受 v1–v7；探针改为 version 8 后 `smoke-native-futex` 输出 `NATIVE_FILES`/`NATIVE_ATOMIC32`/`NATIVE_FUTEX: PASS`，原始日志见 `../2026-12-03-stage6/native-futex-smoke.log`。
 - Linux 侧探针只使用宿主内核，不启动 QEMU；A20OS 侧日志来自 QEMU TCG 客体。两侧不是同一硬件/时钟，差分只比较归一化结果，不比较绝对时间。
 - 本次 A20OS 客体日志来自既有 smoke 构建；测试子模块版本、实例参数和完整环境见 `../environment.txt` 与第六节。

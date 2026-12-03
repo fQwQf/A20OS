@@ -151,6 +151,11 @@ void a20_dual_abi_capacity_bench_run(void)
     uint64_t *linux_samples = NULL;
     uint64_t *native_samples = NULL;
     uint64_t *native_wait_samples = NULL;
+    a20_eventq_t *singleq = NULL;
+    a20_pending_event_t *sq_out = NULL;
+    uint8_t *sq_seen = NULL;
+    uint64_t *sq_samples = NULL;
+    char *sq_keys = NULL;
     int epfd = -1;
     int targets = 0;
     int linux_fd_count = 0;
@@ -184,8 +189,13 @@ void a20_dual_abi_capacity_bench_run(void)
     linux_samples = kcalloc(BENCH_SAMPLE_MAX, sizeof(*linux_samples));
     native_samples = kcalloc(BENCH_SAMPLE_MAX, sizeof(*native_samples));
     native_wait_samples = kcalloc(BENCH_QUEUES, sizeof(*native_wait_samples));
+    sq_out = kcalloc(1000, sizeof(*sq_out));
+    sq_seen = kcalloc(100000, sizeof(*sq_seen));
+    sq_samples = kcalloc(BENCH_SAMPLE_MAX, sizeof(*sq_samples));
+    sq_keys = kcalloc(100000, 64);
     if (!rd || !wr || !base_fds || !linux_fds || !queues || !wait_out ||
-        !linux_samples || !native_samples || !native_wait_samples) {
+        !linux_samples || !native_samples || !native_wait_samples ||
+        !sq_out || !sq_seen || !sq_samples || !sq_keys) {
         stage = "alloc";
         goto out;
     }
@@ -409,10 +419,72 @@ void a20_dual_abi_capacity_bench_run(void)
     printf("[A100K-DUAL] linux_ready_per_wait=%d native_ready_total=%d "
            "linux_wait_count=%d native_wait_count=%d\n",
            linux_ready, native_ready_total, BENCH_LINUX_WAITS, native_waits);
+
+    /* Single EventQ: 100k distinct push-only watches.  The synthetic object
+     * keys are ordinary allocated memory and are never dereferenced by the
+     * EventQ; this isolates the one-queue watch registry/ring from the handle
+     * table ceiling. */
+    stage = "singleq";
+    free_before = pfa_free_count();
+    singleq = a20_eventq_create(2048);
+    if (!singleq)
+        goto out;
+    size_t sq_stride = 100000 / BENCH_SAMPLE_MAX;
+    if (sq_stride == 0) sq_stride = 1;
+    size_t sq_sample_count = 0;
+    uint64_t sq_start = timer_get_ticks();
+    for (int i = 0; i < 100000; i++) {
+        uint64_t s = timer_get_ticks();
+        int64_t r = a20_eventq_watch(
+            singleq, (a20_handle_t)(0x500000u + (uint32_t)i),
+            &sq_keys[(size_t)i * 64], A20_OBJ_CHANNEL_ENDPOINT,
+            A20_EVENT_MASK(A20_EVENT_MESSAGE_READY), (uint64_t)i, 0);
+        uint64_t elapsed = timer_get_ticks() - s;
+        if (r < 0)
+            goto out;
+        if (((size_t)i % sq_stride) == 0 && sq_sample_count < BENCH_SAMPLE_MAX)
+            sq_samples[sq_sample_count++] = elapsed;
+    }
+    uint64_t sq_reg_ticks = timer_get_ticks() - sq_start;
+    size_t sq_free_after = pfa_free_count();
+    for (int i = 0; i < 1000; i++) {
+        a20_event_notify(&sq_keys[(size_t)i * 64], A20_OBJ_CHANNEL_ENDPOINT,
+                         A20_EVENT_MESSAGE_READY, (uint64_t)i, 0);
+    }
+    uint64_t sq_wait_start = timer_get_ticks();
+    int64_t sq_got = a20_eventq_wait(singleq, sq_out, 1000, 0);
+    uint64_t sq_wait_ticks = timer_get_ticks() - sq_wait_start;
+    if (sq_got != 1000)
+        goto out;
+    int sq_unique = 0;
+    for (int i = 0; i < sq_got; i++) {
+        uint64_t id = sq_out[i].user_data;
+        if (id >= 1000 || sq_seen[id])
+            continue;
+        sq_seen[id] = 1;
+        sq_unique++;
+    }
+    bench_print_result("NATIVE-SINGLEQ-REG", 100000, sq_reg_ticks, freq,
+                       sq_samples, sq_sample_count);
+    printf("[A100K-NATIVE-SINGLEQ-WAIT] ready=1000 got=%lld unique=%d "
+           "ns_total=%llu events_per_sec=%llu\n",
+           (long long)sq_got, sq_unique,
+           (unsigned long long)bench_ticks_to_ns(sq_wait_ticks, freq),
+           (unsigned long long)bench_rate((uint64_t)sq_got, sq_wait_ticks, freq));
+    printf("[A100K-NATIVE-SINGLEQ-MEM] bytes=%llu bytes_per_1k=%llu\n",
+           (unsigned long long)(bench_absdiff_pages(free_before, sq_free_after) *
+                                PAGE_SIZE),
+           (unsigned long long)(bench_absdiff_pages(free_before, sq_free_after) *
+                                PAGE_SIZE * 1000 / 100000));
+    if (sq_unique != 1000)
+        goto out;
+
     printf("[A100K-BENCH] PASS\n");
     ok = 1;
 
 out:
+    if (singleq)
+        a20_eventq_release(singleq);
     if (queues) {
         for (int q = 0; q < queue_count; q++)
             if (queues[q])
@@ -443,6 +515,10 @@ out:
     kfree(linux_samples);
     kfree(native_samples);
     kfree(native_wait_samples);
+    kfree(sq_out);
+    kfree(sq_seen);
+    kfree(sq_samples);
+    kfree(sq_keys);
     if (cur)
         cur->limits.nofile = saved_nofile;
     if (!ok)

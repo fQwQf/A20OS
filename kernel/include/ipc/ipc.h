@@ -315,6 +315,7 @@ typedef struct a20_eventq {
     wait_queue_t            waiters;
 
     a20_watch_entry_t      *watches;
+    uint32_t                watch_count;
     uint32_t                file_watch_count;
     uint32_t                level_watch_count;
 
