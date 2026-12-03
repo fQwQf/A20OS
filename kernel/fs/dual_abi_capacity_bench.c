@@ -28,6 +28,7 @@
 #include "fs/eventpoll.h"
 #include "fs/vfs.h"
 #include "ipc/ipc.h"
+#include "ipc/handle_table.h"
 #include "proc/proc.h"
 
 #define BENCH_TARGETS       1000
@@ -152,6 +153,7 @@ void a20_dual_abi_capacity_bench_run(void)
     uint64_t *native_samples = NULL;
     uint64_t *native_wait_samples = NULL;
     a20_eventq_t *singleq = NULL;
+    struct a20_ht_internal *htbench = NULL;
     a20_pending_event_t *sq_out = NULL;
     uint8_t *sq_seen = NULL;
     uint64_t *sq_samples = NULL;
@@ -479,10 +481,70 @@ void a20_dual_abi_capacity_bench_run(void)
     if (sq_unique != 1000)
         goto out;
 
+    /* Native chunked handle table: 100k live handles plus one sparse high
+     * slot.  This is the counterpart of the Linux 100k fd table run and the
+     * only benchmark that actually exercises the handle table at scale; the
+     * EventQ phases above intentionally bypass handles. */
+    stage = "native-handles";
+    htbench = a20_ht_create();
+    if (!htbench)
+        goto out;
+    if (a20_ht_set_quota(htbench, 100001) < 0)
+        goto out;
+    free_before = pfa_free_count();
+    uint64_t ht_start = timer_get_ticks();
+    for (int i = 0; i < 100000; i++) {
+        int64_t h = a20_handle_install_task(htbench, cur, A20_OBJ_TASK,
+                                            A20_RIGHT_STAT);
+        if (h < 0)
+            goto out;
+    }
+    uint64_t ht_reg_ticks = timer_get_ticks() - ht_start;
+    size_t ht_free_after = pfa_free_count();
+    int64_t high = a20_handle_install_at_temporal_class(
+        htbench, 999999, cur, A20_OBJ_TASK, A20_RIGHT_STAT, 0, 0, 0, 0, 0);
+    if (high < 0)
+        goto out;
+    a20_handle_entry_t high_entry;
+    int high_ok = a20_handle_lookup_ref_internal(
+        htbench, 999999, A20_OBJ_TASK, A20_RIGHT_STAT, &high_entry) == A20_OK;
+    if (high_ok)
+        a20_object_release(high_entry.object, high_entry.type);
+    if (!high_ok)
+        goto out;
+    uint64_t ht_remove_start = timer_get_ticks();
+    for (uint32_t h = 0; h < 100000; h++) {
+        if (a20_handle_remove(htbench, (a20_handle_t)h) < 0)
+            goto out;
+    }
+    if (a20_handle_remove(htbench, 999999) < 0)
+        goto out;
+    uint64_t ht_remove_ticks = timer_get_ticks() - ht_remove_start;
+    printf("[A100K-NATIVE-HANDLE-REG] ops=100000 ns_total=%llu ns_mean=%llu "
+           "ops_per_sec=%llu capacity=%u quota=%u\n",
+           (unsigned long long)bench_ticks_to_ns(ht_reg_ticks, freq),
+           (unsigned long long)(bench_ticks_to_ns(ht_reg_ticks, freq) / 100000),
+           (unsigned long long)bench_rate(100000, ht_reg_ticks, freq),
+           (unsigned)a20_ht_capacity(htbench),
+           (unsigned)a20_ht_get_quota(htbench));
+    printf("[A100K-NATIVE-HANDLE-HIGH] slot=999999 lookup=1\n");
+    printf("[A100K-NATIVE-HANDLE-CLEAN] removed=100001 used=%u "
+           "drain_ns=%llu\n", (unsigned)a20_ht_used(htbench),
+           (unsigned long long)bench_ticks_to_ns(ht_remove_ticks, freq));
+    printf("[A100K-NATIVE-HANDLE-MEM] bytes=%llu bytes_per_1k=%llu\n",
+           (unsigned long long)(bench_absdiff_pages(free_before, ht_free_after) *
+                                PAGE_SIZE),
+           (unsigned long long)(bench_absdiff_pages(free_before, ht_free_after) *
+                                PAGE_SIZE * 1000 / 100000));
+    a20_ht_put_ref(htbench);
+    htbench = NULL;
+
     printf("[A100K-BENCH] PASS\n");
     ok = 1;
 
 out:
+    if (htbench)
+        a20_ht_put_ref(htbench);
     if (singleq)
         a20_eventq_release(singleq);
     if (queues) {

@@ -5,6 +5,7 @@
 #include "core/refcount.h"
 #include "core/lock.h"
 #include "core/sync.h"
+#include "core/slot_arena.h"
 #include "proc/proc.h"
 
 typedef struct vfile vfile_t;
@@ -48,10 +49,9 @@ typedef struct files_struct {
     uint64_t inline_mask[(FDTABLE_INLINE_FILES + 63) / 64];
     int     next_fd;
 #ifdef CONFIG_FDTABLE_CHUNKED
-    struct fdtable_chunk **chunks;
-    uint32_t chunk_dir_cap;
-    uint32_t high_count;
-    int high_next_fd;
+    /* High descriptors share the Native handle table's chunked slot arena.
+     * Slots are offsets from FDTABLE_FLAT_FILES. */
+    struct slot_arena high;
 #endif
 #ifdef CONFIG_DESKTOP_TABLE_BENCH
     uint64_t bench_install_wait_worst;
@@ -118,6 +118,9 @@ void fdtable_release_files(task_t *task);
 /* Full per-task teardown: namespaces, fs pins and the descriptor table.  Only
  * for a task that is genuinely going away (process exit, proc_destroy_task). */
 void fdtable_close_all(task_t *task);
+/* Close every descriptor but keep the table, namespace refs and fs pins.
+ * Used when an ABI transition retires the Linux name space. */
+void fdtable_close_all_fds(task_t *task);
 void fdtable_close_on_exec(task_t *task);
 
 /* Resolve an open fd to a referenced vfile, or return NULL.  The reference
@@ -157,6 +160,11 @@ bool fdtable_current_has_free_slot(void);
  * returned; on failure (EMFILE) the caller still owns @vf. */
 int  fdtable_install_vfile(task_t *task, vfile_t *vf, int flags);
 int  fdtable_install_current_vfile(vfile_t *vf, int flags);
+/* Install @vf at an exact descriptor number.  Used by the Native->Linux exec
+ * transition to rebuild fd 0/1/2 from the process's stdio handles.  The slot
+ * takes over the caller's reference on success. */
+int  fdtable_install_at(task_t *task, int fd, vfile_t *vf, int flags);
+int  fdtable_install_at_current(int fd, vfile_t *vf, int flags);
 int  fdtable_close(task_t *task, int fd);
 int  fdtable_close_current(int fd);
 /* Release a slot in @files directly.  For descriptors that live in the boot

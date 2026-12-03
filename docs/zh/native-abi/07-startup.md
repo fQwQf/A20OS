@@ -18,7 +18,7 @@ typedef struct a20_start_info {
     uint32_t argc;               /* 命令行参数数量 */
     uint32_t envc;               /* 环境变量数量 */
     uint32_t auxc;               /* 辅助向量条目数 */
-    uint32_t reserved0;          /* Native spawn fd mapping limit, or zero */
+    uint32_t reserved0;          /* fd mapping limit (spawn or ABI exec), or zero */
 
     uint64_t argv;               /* 用户指针：char*[] */
     uint64_t envp;               /* 用户指针：char*[] */

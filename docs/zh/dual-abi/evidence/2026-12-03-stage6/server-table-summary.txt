@@ -2,43 +2,35 @@ A20OS server table benchmark summary
 
 three QEMU 2-vCPU/1GiB chunked-server boots; vfs_bench --server
 
-server_burst_accept.ops: median=256 values=256,256,256
-server_burst_accept.mean_ns: median=667424 values=656348,667424,729044
-server_burst_accept.p50_ns: median=20200 values=20200,20100,20200
-server_burst_accept.p99_ns: median=276600 values=408400,252900,276600
-server_burst_accept.max_ns: median=470200 values=643600,325300,470200
-server_mt_open.ops: median=20000 values=20000,20000,20000
-server_mt_open.mean_ns: median=14898 values=14610,15370,14898
-server_mt_open.p50_ns: median=26100 values=24900,26100,26100
-server_mt_open.p99_ns: median=61800 values=61800,63000,61700
-server_mt_open.max_ns: median=27546300 values=30808100,20714400,27546300
-server_seq_open.ops: median=20000 values=20000,20000,20000
-server_seq_open.mean_ns: median=27076 values=27144,27076,26146
-server_seq_open.p50_ns: median=23700 values=23800,22600,23700
-server_seq_open.p99_ns: median=54700 values=51000,65300,54700
-server_seq_open.max_ns: median=686300 values=677900,714800,686300
 nofile_cur: median=1048576 values=1048576,1048576,1048576
 nofile_max: median=1048576 values=1048576,1048576,1048576
+server_seq_open.ops: median=20000 values=20000,20000,20000
+server_seq_open.ns_total: median=607912600 values=607912600,641004900,562285700
+server_seq_open.ns_per_op: median=30395 values=30395,32050,28114
+server_seq_open.p50: median=24900 values=24900,27300,24900
+server_seq_open.p99: median=68800 values=68800,68900,59300
+server_seq_open.max: median=985400 values=1099400,598400,985400
+server_mt_open.ops: median=20000 values=20000,20000,20000
+server_mt_open.ns_total: median=320796100 values=315163900,367135900,320796100
+server_mt_open.ns_per_op: median=16039 values=15758,18356,16039
+server_mt_open.p50: median=27300 values=26100,30900,27300
+server_mt_open.p99: median=67700 values=67700,75900,66500
+server_mt_open.max: median=20852700 values=20852700,21181700,20622400
 threads: median=4 values=4,4,4
 ops_per_thread: median=5000 values=5000,5000,5000
-thread_min_ns: median=269701600 values=212012700,272842600,269701600
-thread_max_ns: median=297283500 values=289705500,299298900,297283500
-fairness_permille: median=907 values=731,911,907
-fd100000_ns: median=423900 values=461900,409600,423900
-fd500000_ns: median=245800 values=245800,231600,251800
-fd999999_ns: median=41500 values=43900,40400,41500
+thread_min_ns: median=273373600 values=291676500,190831900,273373600
+thread_max_ns: median=308825600 values=300119500,354375900,308825600
+fairness_permille: median=885 values=971,538,885
+fd100000_ns: median=663700 values=612700,700500,663700
+fd500000_ns: median=295600 values=309900,288600,295600
+fd999999_ns: median=51000 values=52200,46300,51000
 low_after_close: median=3 values=3,3,3
-regs: median=1024 values=1024,1024,1024
-fallback_regs: median=512 values=512,512,512
-fallback_bp: median=5000 values=5000,5000,5000
-waits: median=16 values=16,16,16
-fallback_waits: median=16 values=16,16,16
-fallback_wait_bp: median=10000 values=10000,10000,10000
-delivered: median=1024 values=1024,1024,1024
-timer: median=512 values=512,512,512
-pipe: median=512 values=512,512,512
-max_round_spread: median=15 values=15,15,15
-max_class_run: median=1 values=1,1,1
+server_burst_accept.ops: median=256 values=256,256,256
+server_burst_accept.ns_total: median=194174400 values=194174400,230441800,176059200
+server_burst_accept.ns_per_op: median=758493 values=758493,900163,687731
+server_burst_accept.p50: median=21400 values=21400,26100,20200
+server_burst_accept.p99: median=378700 values=378800,378700,324100
+server_burst_accept.max: median=463000 values=463000,624500,444100
 
 raw logs:
   server-table-run1.log

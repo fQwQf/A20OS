@@ -15,7 +15,8 @@ full performance campaign.
   2026-12-02T23:35Z–23:53Z; server-table runs
   2026-12-03T00:10Z–00:24Z; MCU high-water runs
   2026-12-03T00:35Z–00:42Z; desktop table/lock runs
-  2026-12-03T01:05Z–01:20Z)
+  2026-12-03T01:05Z–01:20Z; single-EventQ/handle-table and one-ABI
+  reruns 2026-12-03T13:11Z–13:33Z)
 - host: AMD Ryzen 7 7840H, 16 logical CPUs, Linux 6.12.117
 - C toolchain: `riscv64-unknown-elf-gcc` 14.2.0
 - Rust: `rustc` 1.96.0
@@ -124,10 +125,16 @@ eventpoll/eventq interfaces directly, bypassing syscall and Native
 handle-table decoding; fd publication still uses the real chunked fd table.
 The same benchmark also creates one EventQ with 100000 distinct push-only
 synthetic objects, notifies 1000 of them and drains the ring once; this
-isolates the single-queue watch registry from the 65536-handle cap (the
-synthetic keys are never dereferenced).  Raw logs are
+isolates the single-queue watch registry from the handle-table cap (the
+synthetic keys are never dereferenced).  A fourth phase creates a private
+Native handle table with quota 100001, installs 100000 TASK handles, verifies
+a sparse slot 999999, and drains all of them; this is the only phase that
+exercises the chunked handle table at scale.  Raw logs are
 `server-100k-linux-native-dual-run1.log` through `run3.log`; the
-`[A100K-NATIVE-SINGLEQ-*]` lines are in those same logs.
+`[A100K-NATIVE-SINGLEQ-*]` and `[A100K-NATIVE-HANDLE-*]` lines are in those
+same logs.  The handle phase runs at runtime quota 100001; the build default
+remains 4096+64, and the server instance raises it with
+`native_handle_quota = 1048640`.
 P50/P99 values are upper bounds from a 64-bucket log2 histogram (individual
 samples are not retained); min/mean/max and the aggregate of the 4096 sampled
 registration costs are printed in each log.  `server-100k-summary.txt`
@@ -195,11 +202,15 @@ exercises the only handle pool this trimmed build exposes: quota 16 filled to
 `NO_SPACE`, drained, and recreated over three cycles.  The MCU profile has no
 `FILE`, `CHANNEL_ENDPOINT` or `EVENT_QUEUE` object type (rights are 0 in the
 raw log), so file/channel/subscription-pool workloads are explicitly absent,
-not silently skipped.  Three boots are in `mcu-highwater-run1.log` through
-`run3.log`; medians and the pool counters are in `mcu-highwater-summary.txt`
-and the benchmark ELF size in `mcu-highwater-footprint.txt`.  The
-`MCU_BENCH=1` demo still fails its pre-existing 54 checks; the production
-build fails the same 61 checks as before.
+not silently skipped.  The shared chunked slot arena used by the handle table
+is part of the trimmed source set; it raised the benchmark image text to
+155352 B and moved the fixed heap arena to 129792 B.  The measured peak SRAM
+is 326864 B of the 327680 B budget (816 B headroom).  Three boots are in
+`mcu-highwater-run1.log` through `run3.log`; medians and the pool counters are
+in `mcu-highwater-summary.txt` and the benchmark ELF size in
+`mcu-highwater-footprint.txt`.  The `MCU_BENCH=1` demo still fails its
+pre-existing 54 checks; the production build fails the same 61 checks as
+before.
 
 ## Reproduction commands
 

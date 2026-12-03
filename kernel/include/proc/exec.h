@@ -25,6 +25,15 @@ struct task_t;
 int a20_exec_native_handoff_test(struct task_t *task, int commit,
                                  void *file_object, void *dir_object,
                                  uint32_t *file_handle, uint32_t *dir_handle);
+
+struct a20_ht_internal;
+/* Test-only: run the Linux->Native fd conversion into @ht without loading an
+ * image.  Returns the start_info fd limit in @out_limit. */
+int a20_exec_native_fd_handoff_test(struct task_t *task,
+                                    struct a20_ht_internal *ht,
+                                    uint32_t *out_limit);
+/* Test-only: rebuild fd 0/1/2 from the task's adopted Native stdio handles. */
+void a20_exec_native_stdio_restore_test(struct task_t *task);
 #endif
 
 #endif

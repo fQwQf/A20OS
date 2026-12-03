@@ -95,7 +95,7 @@ Native ABI 的错误码不要求等于 Linux errno。兼容层可以在 libc 或
 | 错误码 | 触发场景 |
 |--------|---------|
 | `A20_ERR_BAD_HANDLE` | handle 编号超出范围、已关闭、或 entry 为空 |
-| `A20_ERR_NO_SPACE` | handle table 达到当前 task 配额（默认 4096，可配置但绝对容量上限为 65536），或接收消息时无法一次预留全部 handle |
+| `A20_ERR_NO_SPACE` | handle table 达到当前 task 配额（默认 4096+64，实例可配置；绝对逻辑容量上限为 2<<20，条目按 chunk 惰性分配），或接收消息时无法一次预留全部 handle |
 
 ### 3.3 参数类
 

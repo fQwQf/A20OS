@@ -350,6 +350,20 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->cg_cpu_start = 0;
     t->files = NULL;
     t->signals = NULL;
+#if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
+    /* A Native task starts with no adopted stdio mapping.  The startup/exec
+     * paths either publish concrete handles into these fields or leave them
+     * explicitly NULL, so a later ABI transition never mistakes handle 0
+     * (the root directory) for an absent field. */
+    t->a20_stdin_h = 0xFFFFFFFFu;
+    t->a20_stdout_h = 0xFFFFFFFFu;
+    t->a20_stderr_h = 0xFFFFFFFFu;
+    t->a20_root_h = 0xFFFFFFFFu;
+    t->a20_cwd_h = 0xFFFFFFFFu;
+    t->a20_self_h = 0xFFFFFFFFu;
+    t->a20_stdio_adopted = 0;
+    t->a20_fd_limit = 0;
+#endif
 }
 
 void proc_task_init_seccomp(task_t *t, task_t *parent)

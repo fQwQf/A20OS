@@ -24,7 +24,7 @@
 | 文件表内嵌小数组，增长时持锁分配并复制。`fork` 按源表容量分配，`/proc/<pid>/fd` 枚举会逐号探测。 | 将查找、按范围找空槽、按序枚举占用槽纳入内核文件表接口，再替换存储布局。[文件表](../../../kernel/fs/fdtable.c) · [procfs](../../../kernel/fs/procfs/procfs.c) |
 | readiness 接口同时接受调用者 FD 和已持有引用的文件。epoll 已有直接监听等待源和回退采样的路径。 | 先复用按对象采样及现有 park 协议，把 FD 解析留给 Linux 调用路径。[就绪接口](../../../kernel/include/fs/readiness.h) · [eventpoll](../../../kernel/fs/eventpoll.c) |
 | Native 事件队列已支持对象反向索引、事件环、按对象更新订阅、对象销毁清理和电平查询。 | 保留这些可见行为，抽取共享的挂接、摘除、通知与等待。[Native 事件队列](../../../kernel/ipc/a20_event.c) · [取消、销毁与投递](../../../kernel/ipc/event_queue.rs) |
-| Native `task_set_limits` 目前可能用 `max_handles` 降低目标 `limits.nofile`。登录策略也可经 Native spawn 设置 Linux `RLIMIT_NOFILE`。 | 区分历史管理接口副作用、显式启动策略、实际资源收费。三者分别迁移。[旧限制接口](../../../kernel/abi/native/sys_phase2.c) · [spawn 限制](../../../kernel/abi/native/sys_core.c) |
+| Native `task_set_limits` 与 Linux `RLIMIT_NOFILE` 已解耦：前者只设置活动 handle 表的 quota，后者由 Linux rlimit/spawn 策略管理；spawn 仍可显式传递目标 ABI 的启动限制。 | 保持两个 ABI 的控制接口，但默认值来自同一实例策略；exec 转换时把当前活动的名字表计数带入目标 ABI，不再保留两套长期账本。[限制接口](../../../kernel/abi/native/sys_phase2.c) · [spawn 限制](../../../kernel/abi/native/sys_core.c) |
 
 ## 三、打开、发布与关闭
 
@@ -94,17 +94,21 @@ flowchart TD
 | 实例 | Linux 名字空间 | Native 与等待 | 成本目标 |
 |---|---|---|---|
 | 小内存 MCU | Native-only 固件可裁掉 Linux 文件表、eventpoll 和 Linux syscall 入口。运行 Linux ABI 的嵌入式板卡采用小内嵌表加板级扩容上限 | Native 句柄槽、等待节点和事件环按板级 SRAM 与任务数预算；硬实时实例预留到池内 | 以链接图核算静态 RAM，以高水位核算动态 RAM。已预留的槽及登记在预算内无需扩堆 |
-| 桌面 | 64 槽内嵌、连续扩容、占用与 CLOEXEC 各一位，摘要跳过满组。4096 作为初始内核容量基线 | 独立能力表按需分配。短时等待复用已有同步设施，长期订阅按需分配 | 优先低位查找和 fork/exec。复测约 3000 个文件的资源重载，同时测普通 shell 的常驻内存 |
-| 服务器 | 保留低位直接访问，高位按块分配。候选叶块 256 槽。密集编号采用块目录，高而稀疏的编号按需分配多级目录；各层维护有空位的摘要 | 句柄、登记、待交付记录独立收费。对象可直接定位观察者，稳定订阅工作负载按就绪项批量交付 | 扩容只搬索引或安装块。枚举与 fork 跳过空洞。以多线程 P99、每千登记内存和就绪项处理量检验收益 |
+| 桌面 | 64 槽内嵌、连续扩容、占用与 CLOEXEC 各一位，摘要跳过满组。4096 作为初始内核容量基线 | 与高 fd 区共用 chunked slot arena，256 槽一块按需分配。默认 4096+64 个能力槽 | 优先低位查找和 fork/exec。复测约 3000 个文件的资源重载，同时测普通 shell 的常驻内存 |
+| 服务器 | 保留低位直接访问，高位按块分配。候选叶块 256 槽。密集编号采用块目录，高而稀疏的编号按需分配多级目录；各层维护有空位的摘要 | 同一 chunked slot arena；实例 quota 1048640，逻辑上限覆盖 1 MiB fd 映射。句柄、登记、待交付记录独立收费 | 扩容只搬索引或安装块。枚举与 fork 跳过空洞。以多线程 P99、每千登记内存和就绪项处理量检验收益 |
+
+**一个进程只有一个活动名字空间。** Linux fd 表和 Native handle 表仍是两个独立的命名/授权后端，但正常执行时只有当前 `abi_mode` 对应的表是活动的。`exec` 是唯一的切换点：Linux→Native 把非 CLOEXEC fd 转成 `A20_NATIVE_FD_HANDLE_BASE + fd` 的 handle 后销毁 fd 表；Native→Linux 把 stdio handle 重建为 fd 0/1/2 后退役 handle 表。过渡期允许两表同时存在，但不得把“双表常驻”当成运行时模型，也不要求两张表在同一个进程里长期互不影响。
+
+**容量策略属于实例，不属于 ABI。** 桌面、服务器、MCU 各定义一套名字空间预算；Linux 的 `MAX_FILES`/`RLIMIT_NOFILE` 和 Native 的 `max_handles` 是该预算在两个 ABI 下的读写接口。服务端同时设置 `fdtable_chunked = true` 与 `native_handle_quota = 1048640`，不再出现 Linux 1 MiB、Native 4096 的默认割裂。两张表的低层存储仍可分别实现；共享的是 bitmap/hint/chunk 分配算法和高 fd/高 handle 的分块策略。
 
 参数为设计初值。64 位下，256 个文件指针和两张位图的叶块净数据为 2112 字节，另计头部、目录与分配器取整。64 个低位槽可嵌入基础表，叶目录需有明确的起始编号和覆盖范围，避免重复保存这 64 项。稠密表分析记录最高编号、已占用槽数和可分配容量，三者分别度量。在桌面与服务器构建中共享同一文件表操作与语义测试；MCU 的 flat-files 与仅启动诊断任务的固件按各自启用的功能验收。[当前板级裁剪](../../../components/trim.toml) · [当前 FD 上限及桌面负载](../../../kernel/include/core/consts.h) · [Native 句柄表参数](../../../kernel/include/ipc/handle_table.h)
 
 **限制与收费。** Linux `RLIMIT_NOFILE` 约束新 FD 的可分配编号，降低限制后已有高位 FD 仍可查找和关闭。Native 句柄额度约束其能力槽，事件额度约束订阅节点、事件环及待投递记录。共享内核内存按所属资源域在分配前预扣，失败退费，最后一个所有者释放时结清。共享表或打开对象按实际分配收费一次。欠缺独立内存额度设施的实例先采用有界池，并记录实际字节数。保留系统可调上限和整数表示边界，所有块大小、乘法及编号加一均做溢出检查。
 
-**兼容决策。** 旧版 `task_set_limits` 的可观察联动放在兼容入口，先用基线测试记录读取、降低和权限规则。新增内部能力额度写入作用于句柄表，Linux soft/hard 限制只由 Linux 管理接口或显式 spawn 策略更新。独立管理优先经现有实例与服务策略配置。如果需要对外区分两项，再以显式版本和字段掩码扩展管理结构，旧布局及其可观察效果继续走兼容路径。服务器普通登录基线的 512 属于会话策略，大型服务可获独立预算。[现有限制接口](../../../kernel/abi/native/sys_phase2.c) · [服务器会话配置](../../../packages/overlay/server/etc/a20/auth.conf)
+**兼容决策。** 旧版 `task_set_limits` 的可观察联动放在兼容入口，先用基线测试记录读取、降低和权限规则。新增内部能力额度写入作用于句柄表，Linux soft/hard 限制只由 Linux 管理接口或显式 spawn 策略更新。容量默认值来自现有实例与服务策略；两个 ABI 的控制接口保持分开，但正常执行时只存在一套活动名字账本。如果需要对外区分两项，再以显式版本和字段掩码扩展管理结构，旧布局及其可观察效果继续走兼容路径。服务器普通登录基线的 512 属于会话策略，大型服务可获独立预算。[现有限制接口](../../../kernel/abi/native/sys_phase2.c) · [服务器会话配置](../../../packages/overlay/server/etc/a20/auth.conf)
 
 **并发决策。** 第一版使用表锁与持有引用的查找。分块减少大分配和搬移；多线程查询仍需测锁等待。只有在代表性测量表明表锁主导尾延迟时，才引入 RCU 读路径，并同时设计表块延迟回收、获取对象引用后的身份复验及关机时等待回收完成。Linux 的读路径与回收规则可供对照。[Linux 文件表并发文档](https://docs.kernel.org/filesystems/files.html)
 
-**上限的唯一来源。** 每个实例定义 Linux FD 的可管理系统上限，桌面初值沿用 4096，服务器值由内存预算和服务目标确定。让文件表分配、Linux rlimit 硬限制钳制、procfs 的 `nr_open` 报告读取同一配置。对 `poll`/`select` 的用户缓冲区按调用的 ABI 位宽和传入长度检查，用户库的固定 `fd_set` 容量独立于内核文件表容量。提高服务器上限时同步检查 eventpoll 登记预算和其他按上限分配的结构，保留 MCU 自身的板级预算。[资源限制实现](../../../kernel/abi/linux/rlimit_policy.rs) · [procfs 报告](../../../kernel/fs/procfs/procfs_node_state.rs) · [Linux 多路复用入口](../../../kernel/abi/linux/sys_fs.c)
+**上限的唯一来源。** 每个实例定义活动名字空间的可管理系统上限：桌面 Linux fd 从 4096 起、Native handle 默认 4096+64，服务器同时设置分块 fd 表和 `native_handle_quota`，MCU 由固定堆和板级预算推导。让文件表分配、Linux rlimit 硬限制钳制、procfs 的 `nr_open`、Native `max_handles` 查询读取同一实例策略。对 `poll`/`select` 的用户缓冲区按调用的 ABI 位宽和传入长度检查，用户库的固定 `fd_set` 容量独立于内核文件表容量。提高服务器上限时同步检查 eventpoll 登记预算和其他按上限分配的结构，保留 MCU 自身的板级预算。[资源限制实现](../../../kernel/abi/linux/rlimit_policy.rs) · [procfs 报告](../../../kernel/fs/procfs/procfs_node_state.rs) · [Native quota](../../../kernel/include/ipc/handle_table.h)
 
 实施以两个端到端结果收口。Linux FD 配额耗尽后，有能力额度和内存的 Native 程序仍能打开文件。Linux epoll 与 Native 事件队列同时观察同一个端点时，分别获得各自约定的结果，并可独立取消。完整的故障注入、跨 ABI 交接和实例验收步骤见[实施指引](08-dual-abi-implementation.md)。

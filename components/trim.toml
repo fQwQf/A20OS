@@ -49,6 +49,7 @@ sources = [
     "kernel/core/string.c",
     "kernel/core/panic.c",
     "kernel/core/sync.c",
+    "kernel/core/slot_arena.c",
     "kernel/core/preempt.c",
     "kernel/core/smp.c",
     "kernel/core/shared_fabric.c",
