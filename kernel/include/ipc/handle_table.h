@@ -24,8 +24,22 @@
 #else
 #define A20_HT_INITIAL_CAP    256
 #endif
-#define A20_HT_MAX_CAP        65536
-#define A20_HT_DEFAULT_QUOTA  4096
+/* Slot storage is chunked; the initial capacity is also the chunk size. */
+#define A20_HT_CHUNK_SLOTS    A20_HT_INITIAL_CAP
+/* Logical index space.  It must cover the Native fd mapping range
+ * (A20_NATIVE_FD_HANDLE_BASE + MAX_FILES) so cross-ABI exec can preserve a
+ * server's million descriptors; chunks are still allocated on demand. */
+#define A20_HT_MAX_CAP        (2u << 20)
+/* A Native process needs room for stdio/root/self and the fd-to-handle
+ * mapping range (A20_NATIVE_FD_HANDLE_BASE) on top of the Linux-compatible
+ * open-file budget.  Keep 64 slots of headroom so a 4096-fd Linux process can
+ * still exec a Native image without dropping descriptors. */
+#define A20_HT_FD_RESERVE     64u
+#ifndef CONFIG_NATIVE_HANDLE_QUOTA
+#define A20_HT_DEFAULT_QUOTA  (4096u + A20_HT_FD_RESERVE)
+#else
+#define A20_HT_DEFAULT_QUOTA  CONFIG_NATIVE_HANDLE_QUOTA
+#endif
 #define A20_HT_GROWTH_FACTOR  2
 
 /* Temporal capability flags. */
@@ -83,6 +97,9 @@ void a20_ht_put_ref(struct a20_ht_internal *ht);
  * currently in force; set returns 0 or -EINVAL above A20_HT_MAX_CAP. */
 uint32_t a20_ht_get_quota(struct a20_ht_internal *ht);
 int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota);
+/* Current logical capacity and live/reserved slot count (diagnostics). */
+uint32_t a20_ht_capacity(struct a20_ht_internal *ht);
+uint32_t a20_ht_used(struct a20_ht_internal *ht);
 
 /* ---- Handle operations ---- */
 /* Install a new reference to stable task identity. Caller pins task. A type

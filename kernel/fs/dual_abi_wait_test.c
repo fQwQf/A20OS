@@ -35,6 +35,7 @@
 #include "security/landlock.h"
 #include "abi/native/errno.h"
 #include "abi/native/rights.h"
+#include "abi/native/types.h"
 
 #define WAIT_TEST_LINUX_COOKIE_A UINT64_C(0x1111)
 #define WAIT_TEST_LINUX_COOKIE_B UINT64_C(0x2222)
@@ -1093,6 +1094,122 @@ out:
         printf("[SHARE-COPY] PASS\n");
     else
         printf("[SHARE-COPY] FAIL %s\n", stage);
+}
+
+/*
+ * Descriptor conversion at an ABI boundary: Linux fd N becomes Native handle
+ * A20_NATIVE_FD_HANDLE_BASE + N, CLOEXEC descriptors are dropped, and the
+ * reverse stdio adoption rebuilds fd 0/1/2 without retaining the old Linux
+ * table.  This pins the one-active-namespace invariant without loading an ELF.
+ */
+void a20_exec_fd_handoff_test_run(void)
+{
+    const char *path = "/dual_abi_exec_fd_probe";
+    task_t *t = NULL;
+    struct a20_ht_internal *ht = NULL;
+    vfile_t *vf = NULL;
+    vfile_t *cloexec_vf = NULL;
+    vfile_t *file_obj = NULL;
+    vfile_t *restored = NULL;
+    a20_handle_entry_t entry;
+    uint32_t limit = 0;
+    int ok = 0;
+    const char *stage = "setup";
+
+    t = kcalloc(1, sizeof(*t));
+    if (!t)
+        goto out;
+    share_test_task_init(t, 3405);
+    fdtable_init(t);
+    stage = "file";
+    vfs_unlink(path);
+    if (vfs_open_ref(NULL, path, O_CREAT | O_RDWR | O_TRUNC, 0644, 0,
+                     &vf) < 0)
+        goto out;
+    if (fdtable_install_at(t, 7, vf, 0) < 0)
+        goto out;
+    vf = NULL; /* fd 7 owns the reference */
+    if (vfs_open_ref(NULL, "/", O_RDONLY, 0, 0, &cloexec_vf) < 0)
+        goto out;
+    if (fdtable_install_at(t, 9, cloexec_vf, O_CLOEXEC) < 0)
+        goto out;
+    cloexec_vf = NULL;
+    file_obj = fdtable_get_file_ref(t, 7, NULL);
+    if (!file_obj)
+        goto out;
+
+    stage = "handoff";
+    ht = a20_ht_create();
+    if (!ht)
+        goto out;
+    if (a20_exec_native_fd_handoff_test(t, ht, &limit) < 0)
+        goto out;
+    if (limit != 8) {
+        stage = "limit";
+        goto out;
+    }
+    stage = "handle";
+    if (a20_handle_lookup_ref_internal(
+            ht, A20_NATIVE_FD_HANDLE_BASE + 7, A20_OBJ_FILE,
+            A20_RIGHT_READ, &entry) < 0 ||
+        entry.object != file_obj) {
+        stage = "handle-object";
+        goto out;
+    }
+    a20_object_release(entry.object, entry.type);
+    stage = "cloexec";
+    if (a20_handle_lookup_ref_internal(
+            ht, A20_NATIVE_FD_HANDLE_BASE + 9, A20_OBJ_FILE,
+            A20_RIGHT_READ, &entry) >= 0) {
+        a20_object_release(entry.object, entry.type);
+        stage = "cloexec-live";
+        goto out;
+    }
+    printf("[EXEC-FD-HANDOFF] PASS fd=7 handle=%u cloexec_fd=9 dropped\n",
+           (unsigned)(A20_NATIVE_FD_HANDLE_BASE + 7));
+
+    stage = "stdio";
+    t->a20_ht = ht;
+    t->a20_stdin_h = (a20_handle_t)(A20_NATIVE_FD_HANDLE_BASE + 7);
+    (void)fdtable_close(t, 0);
+    a20_exec_native_stdio_restore_test(t);
+    restored = fdtable_get_file_ref(t, 0, NULL);
+    if (!restored || restored != file_obj) {
+        stage = "stdio-object";
+        goto out;
+    }
+    printf("[EXEC-STDIO-RESTORE] PASS fd=0 handle=%u\n",
+           (unsigned)t->a20_stdin_h);
+    fdtable_close_all_fds(t);
+    if (fdtable_get(t, 0) >= 0 || fdtable_get(t, 7) >= 0) {
+        stage = "one-abi";
+        goto out;
+    }
+    printf("[ONE-ABI-STATE] PASS\n");
+    ok = 1;
+
+out:
+    if (restored)
+        vfs_put_file(restored);
+    if (file_obj)
+        vfs_put_file(file_obj);
+    if (ht) {
+        (void)a20_handle_remove(ht, A20_NATIVE_FD_HANDLE_BASE + 7);
+        a20_ht_put_ref(ht);
+    }
+    if (t) {
+        t->a20_ht = NULL;
+        fdtable_close_all(t);
+        fdtable_release_files(t);
+        kfree(t);
+    }
+    if (vf)
+        vfs_put_file(vf);
+    if (cloexec_vf)
+        vfs_put_file(cloexec_vf);
+    vfs_unlink(path);
+    if (!ok)
+        printf("[EXEC-FD-HANDOFF] FAIL %s\n", stage);
 }
 
 /*
@@ -2576,7 +2693,7 @@ void a20_server_chunk_test_run(void)
         }
     }
     files_struct_t *files = (files_struct_t *)t->files;
-    if (!files || files->high_count != 908 ||
+    if (!files || slot_arena_used(&files->high) != 908 ||
         fdtable_get(t, 4096) != 4096 || fdtable_get(t, 5003) != 5003)
         goto out;
     printf("[SERVER-CHUNK-DENSE] PASS fds=5004 high=908\n");

@@ -51,6 +51,8 @@ def derive_make_vars(inst: Instance) -> list[str]:
         v.append(f"EXTERNAL_ROOT={_b(k.external_root)}")
     if k.fdtable_chunked is not None:
         v.append(f"FDTABLE_CHUNKED={_b(k.fdtable_chunked)}")
+    if k.native_handle_quota is not None:
+        v.append(f"NATIVE_HANDLE_QUOTA={k.native_handle_quota}")
     if k.ramfs_user is not None:
         v.append(f"RAMFS_USER={_b(k.ramfs_user)}")
     if k.ramfs_fastfetch is not None:

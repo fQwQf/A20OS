@@ -1,2 +1,2 @@
    text	   data	    bss	    dec	    hex	filename
- 153780	    392	  33920	 188092	  2debc	.kernel-build/riscv32-qemu-virt-riscv32-mcu-native-a60df9a519ea6302/kernel.elf
+ 155352	    392	  33920	 189664	  2e4e0	.kernel-build/riscv32-qemu-virt-riscv32-mcu-native-a60df9a519ea6302/kernel.elf

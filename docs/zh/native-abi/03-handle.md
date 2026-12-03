@@ -62,9 +62,10 @@ typedef enum a20_object_type {
 ### 2.1 核心结构
 
 ```c
-#define A20_HT_INITIAL_CAP    256
-#define A20_HT_MAX_CAP        65536
-#define A20_HT_GROWTH_FACTOR  2
+#define A20_HT_INITIAL_CAP    256  /* MCU RV32: 32 */
+#define A20_HT_CHUNK_SLOTS    A20_HT_INITIAL_CAP
+#define A20_HT_MAX_CAP        (2u << 20)
+#define A20_HT_DEFAULT_QUOTA  (4096 + 64)
 
 typedef struct a20_handle_entry {
     void             *object;    /* 指向内核对象 */
@@ -85,28 +86,24 @@ typedef struct a20_handle_entry {
 #define A20_TEMPORAL_AUTO_CLOSE       (1u << 2)  /* 过期后自动关闭（而非仅清零权限） */
 
 typedef struct a20_handle_table {
-    a20_handle_entry_t *entries;     /* 动态数组，索引 = handle 编号 */
-    uint32_t            capacity;    /* 当前数组容量 */
-    uint32_t            count;       /* 已使用条目数 */
-    uint32_t            free_hint;   /* 下一次搜索的起始位置 */
-    spinlock_t          lock;        /* 保护全部字段（L1 级） */
-    uint64_t           *free_bitmap; /* 每个 bit: 1=已占用, 0=空闲 */
-    uint32_t            bitmap_size; /* bitmap 的 uint64 元素数 */
-    uint32_t            max_handles; /* 当前 task hard quota */
-    uint8_t             security_label;
-    refcount_t          refcount;    /* 线程组共享 HT */
+    struct slot_arena  slots;        /* 分块目录 + 每块 bitmap + free_hint */
+    spinlock_t         lock;         /* 保护槽分配和全部条目状态 */
+    uint8_t            security_label;
+    refcount_t         refcount;     /* 线程组共享 HT */
 } a20_handle_table_t;
 ```
 
-### 2.2 Bitmap 约定
+### 2.2 Bitmap 与分块约定
 
-bit = 1 表示槽位已占用（used），bit = 0 表示槽位空闲（free）。分配时 `|= (1ULL << bit)` 标记为已占用；释放时 `&= ~(1ULL << bit)` 标记为空闲。
+每个 chunk 有自己的 bitmap：bit = 1 表示该 chunk 内槽位已占用，bit = 0 表示空闲。分配时在 chunk 内 `|= (1ULL << bit)`，释放时清除；跨 chunk 的查找由共享 `slot_arena` 的目录和 `free_hint` 完成。缺失的 chunk 整体视为空闲，因此不会为稀疏高编号预分配条目。
 
 ### 2.3 设计决策
 
-handle 编号是连续 `uint32_t`，所以存储选动态数组而不是红黑树：动态数组提供 O(1) 的 lookup 和 close，树的 lookup 是 O(log n)。当前 64 位布局中 `a20_handle_entry_t` 为 48 bytes（含 16-byte 时态字段与标签/状态），在 65536 个 handle 上限下条目数组约占 3 MB，另有 bitmap 与表结构开销；实际占用应纳入 05 的评估。
+handle 编号仍是连续 `uint32_t`，但条目存储改为 256 槽一块（MCU 为 32 槽），由与 Linux 高 fd 区共用的 `slot_arena` 管理。lookup 仍是 O(1)：`chunk = slot >> shift`，`entry = chunk_payload + (slot & mask) * sizeof(entry)`。只有实际用到的 chunk 分配 48 B/条目的条目数组和 4 个 bitmap word；桌面初始 chunk 为 256 项，服务器 1 MiB 逻辑上限只增加目录指针，不预分配 48 MiB 条目。
 
-free bitmap 解决的是另一头的问题。Free slot 查找在纯数组上是 O(n)，bitmap 将其优化为 O(n/64) 的 word 级扫描，配合 `free_hint` 记录上次释放的位置，实际接近 O(1)。
+`A20_HT_MAX_CAP` 为 `2 << 20`，覆盖 `A20_NATIVE_FD_HANDLE_BASE + MAX_FILES`，使服务端 1 MiB fd 能转成 Native handle。默认 quota 为 4096 + 64（64 个槽留给 stdio/root/self 和 fd 映射），实例可通过 `[kernel] native_handle_quota` 覆盖；`server-riscv64` 使用 1048640。`max_handles` 仍是总的 capability 槽配额，不是文件专用计数。
+
+共享 arena 的 bitmap/hint/chunk 算法同时服务 Linux 高 fd 区和 Native handle 表；fd 槽仍保留独立的 CLOEXEC/最低编号语义，handle 槽保留类型、rights、时态与安全标签。
 
 ### 2.4 关键操作
 
@@ -163,7 +160,7 @@ static inline a20_rights_t a20_effective_rights(const a20_handle_entry_t *e) {
 
 ### 2.5 增长策略
 
-当 `count == capacity` 且未达到 task quota 时，按 `A20_HT_GROWTH_FACTOR = 2` 倍扩容。默认 `max_handles` quota 是 4096，绝对数组上限 `A20_HT_MAX_CAP` 是 65536；通常先由 quota 拒绝安装。
+条目按 chunk 惰性分配：普通安装先找当前 chunk 的空位，当前逻辑容量不足时扩展目录/容量并分配下一个 chunk；`install_at` 可直接扩展到稀疏高编号，但不为中间空洞分配 chunk。默认 `max_handles` quota 是 4096+64，服务端实例可设 1048640，绝对逻辑上限 `A20_HT_MAX_CAP` 是 `2<<20`（覆盖 `A20_NATIVE_FD_HANDLE_BASE + MAX_FILES`）。
 
 ### 2.6 时态能力（Temporal Capabilities）
 

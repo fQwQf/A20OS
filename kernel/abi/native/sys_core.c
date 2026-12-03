@@ -938,6 +938,18 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
         if (rh >= 0) child_registry = (a20_handle_t)rh;
     }
 
+    /* The child starts with no Linux fd table.  Record the same handles in
+     * its task state so a later Native->Linux exec can rebuild fd 0/1/2
+     * without depending on residual descriptors. */
+    new_task->a20_stdin_h = child_stdio[0];
+    new_task->a20_stdout_h = child_stdio[1];
+    new_task->a20_stderr_h = child_stdio[2];
+    new_task->a20_root_h = child_root_h;
+    new_task->a20_cwd_h = child_cwd_h;
+    new_task->a20_self_h = child_self_task;
+    new_task->a20_stdio_adopted = 1;
+    new_task->a20_fd_limit = child_fd_limit;
+
     uint64_t sp = elf_setup_stack_a20(info.stack_top, argc, argv_ks, envp_ks,
                                       &info, child_stdio[0], child_stdio[1],
                                       child_stdio[2], child_self_task,

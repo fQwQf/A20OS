@@ -558,6 +558,7 @@ void init_kthread(void) {
         extern void a20_fd_limit_test_run(void);
         extern void a20_task_share_test_run(void);
         extern void a20_exec_handoff_test_run(void);
+        extern void a20_exec_fd_handoff_test_run(void);
         extern void a20_open_sideeffect_test_run(void);
         extern void a20_wait_race_test_run(void);
         extern void a20_wait_lifetime_test_run(void);
@@ -574,6 +575,7 @@ void init_kthread(void) {
         a20_fd_limit_test_run();
         a20_task_share_test_run();
         a20_exec_handoff_test_run();
+        a20_exec_fd_handoff_test_run();
         a20_open_sideeffect_test_run();
         a20_fifo_signal_test_run();
         a20_wait_race_test_run();

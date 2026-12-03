@@ -567,6 +567,9 @@ typedef struct task_t {
     uint32_t a20_cwd_h;
     uint32_t a20_self_h;
     int      a20_stdio_adopted;
+    /* Highest fd+1 carried through the Native fd-handle range (base 64).
+     * Preserved across native->native exec and cleared by native->linux. */
+    uint32_t a20_fd_limit;
 #endif
 
     trap_context_t sig_saved_ctx;

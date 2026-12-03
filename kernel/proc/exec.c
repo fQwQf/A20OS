@@ -23,6 +23,8 @@
 #include "proc/xlator.h"
 #include "fs/fdtable.h"
 #include "fs/vfs.h"
+#include "core/fcntl.h"
+#include "security/envelope.h"
 #include "fs/vfs/path.h"
 #include "fs/vfs/stat_perm.h"
 #include "security/landlock.h"
@@ -44,6 +46,7 @@
 #include "ipc/ipc.h"
 #include "ipc/start_info.h"
 #include "ipc/handle_table.h"
+#include "abi/native/types.h"
 
 extern a20_channel_ep_t *a20_registry_client_ep(void);
 
@@ -795,6 +798,9 @@ typedef struct {
     a20_handle_t reserved[7];
     uint32_t reserved_count;
     uint32_t staged_count;
+    /* Highest fd+1 converted to A20_NATIVE_FD_HANDLE_BASE+fd.  Rollback
+     * removes that whole sparse range; publish leaves it live. */
+    uint32_t fd_limit;
     struct {
         void *object;
         uint16_t type;
@@ -821,6 +827,11 @@ static void exec_native_rollback(exec_native_handles_t *state)
         if (state->staged[i].object)
             a20_object_release(state->staged[i].object, state->staged[i].type);
     }
+    if (state->table && state->fd_limit) {
+        for (uint32_t fd = A20_NATIVE_FD_HANDLE_BASE;
+             fd < A20_NATIVE_FD_HANDLE_BASE + state->fd_limit; fd++)
+            (void)a20_handle_remove(state->table, (a20_handle_t)fd);
+    }
     if (state->table && state->reserved_count)
         a20_handle_abort_reserved(state->table, state->reserved,
                                   state->reserved_count);
@@ -830,7 +841,115 @@ static void exec_native_rollback(exec_native_handles_t *state)
     state->created = false;
     state->reserved_count = 0;
     state->staged_count = 0;
+    state->fd_limit = 0;
 }
+
+static a20_rights_t exec_fd_rights(const vfile_t *vf, uint8_t type)
+{
+    a20_rights_t rights = A20_RIGHT_STAT | A20_RIGHT_DUP |
+                          A20_RIGHT_TRANSFER;
+    int access = vf->flags & O_ACCMODE;
+    if (access != O_WRONLY)
+        rights |= A20_RIGHT_READ;
+    if (access != O_RDONLY)
+        rights |= A20_RIGHT_WRITE;
+
+    switch (type) {
+    case A20_OBJ_FILE:
+        rights |= A20_RIGHT_SEEK | A20_RIGHT_CONTROL;
+        break;
+    case A20_OBJ_DIRECTORY:
+        rights |= A20_RIGHT_CONTROL;
+        break;
+    case A20_OBJ_SOCKET:
+        rights |= A20_RIGHT_CONNECT | A20_RIGHT_ACCEPT | A20_RIGHT_CONTROL;
+        break;
+    case A20_OBJ_PIPE_ENDPOINT:
+    case A20_OBJ_CHANNEL_ENDPOINT:
+        rights |= A20_RIGHT_CONTROL;
+        break;
+    case A20_OBJ_EVENT_QUEUE:
+        rights |= A20_RIGHT_READ | A20_RIGHT_CONTROL;
+        break;
+    case A20_OBJ_TIMER:
+        rights |= A20_RIGHT_CONTROL;
+        break;
+    default:
+        break;
+    }
+    return rights;
+}
+
+/*
+ * Convert the Linux fd table into the Native fd-handle range.  mlibc maps
+ * Native fd N to handle A20_NATIVE_FD_HANDLE_BASE + N and reconstructs its
+ * POSIX table from start_info.reserved0, so the same descriptor numbers
+ * survive a Linux -> Native exec.  CLOEXEC descriptors are dropped exactly as
+ * the Linux target would drop them; the caller closes the whole fd table
+ * after this succeeds, leaving one active name space.
+ */
+static int exec_native_stage_fds(task_t *task, exec_native_handles_t *state)
+{
+    uint32_t limit = 0;
+    int start = 3;
+    for (;;) {
+        int fd = -1;
+        vfile_t *vf = NULL;
+        int found = fdtable_next_open(task, start, &fd, &vf);
+        if (found <= 0)
+            break;
+        int next = fd + 1;
+        if ((uint32_t)fd >= (A20_HT_MAX_CAP - A20_NATIVE_FD_HANDLE_BASE)) {
+            vfs_put_file(vf);
+            return -A20_ERR_NO_SPACE;
+        }
+        if (fdtable_get_cloexec(task, fd)) {
+            vfs_put_file(vf);
+            start = next;
+            continue;
+        }
+        uint8_t type = env_kind_of_vfile(vf);
+        if (vf->vnode && vf->vnode->type == VFS_FT_DIR)
+            type = (uint8_t)A20_OBJ_DIRECTORY;
+        /* The handle owns a vfile pointer.  Anonymous fd kinds such as
+         * eventfd/timerfd/pidfd are tagged with non-vfile object types for
+         * envelope policy; expose the open instance as a FILE capability so
+         * release still goes through vfs_put_file(). */
+        if (!a20_object_is_vfile_backed(type))
+            type = (uint8_t)A20_OBJ_FILE;
+        a20_rights_t rights = exec_fd_rights(vf, type);
+        int64_t installed = a20_handle_install_at_temporal_class(
+            state->table,
+            (a20_handle_t)(A20_NATIVE_FD_HANDLE_BASE + (uint32_t)fd),
+            vf, type, rights, 0, 0, 0, 0, 0);
+        if (installed < 0) {
+            vfs_put_file(vf);
+            return -A20_ERR_NO_SPACE;
+        }
+        if ((uint32_t)next > limit) {
+            limit = (uint32_t)next;
+            state->fd_limit = limit;
+        }
+        start = next;
+    }
+    state->fd_limit = limit;
+    return 0;
+}
+
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+int a20_exec_native_fd_handoff_test(struct task_t *task,
+                                    struct a20_ht_internal *ht,
+                                    uint32_t *out_limit)
+{
+    if (!task || !ht || !out_limit)
+        return -A20_ERR_INVALID_ARGUMENT;
+    exec_native_handles_t state = {0};
+    state.table = ht;
+    int r = exec_native_stage_fds(task, &state);
+    *out_limit = state.fd_limit;
+    return r;
+}
+#endif
 
 static int64_t exec_native_prepare_task_ref(task_t *task, void **object_out)
 {
@@ -959,11 +1078,18 @@ static uint64_t exec_setup_native_abi(task_t *t,
                                mls_categories(t->policy.mls_ceiling));
     }
     state->table = ht;
-    if (ht && !(preserve && t->a20_stdio_adopted)) {
+    state->fd_limit = preserve ? t->a20_fd_limit : 0;
+    if (ht) {
+        /* A preserved adopted table already owns stdio/root/cwd/self, but the
+         * registry client endpoint is staged afresh on every exec. */
+        uint32_t reserve_count = (preserve && t->a20_stdio_adopted)
+                                     ? 1U
+                                     : (uint32_t)(sizeof(state->reserved) /
+                                                  sizeof(state->reserved[0]));
         if (a20_handle_reserve_many(ht, state->reserved,
-                                    sizeof(state->reserved) / sizeof(state->reserved[0])) < 0)
+                                    reserve_count) < 0)
             return 0;
-        state->reserved_count = sizeof(state->reserved) / sizeof(state->reserved[0]);
+        state->reserved_count = reserve_count;
     }
 
     uint32_t stdin_h = 0xFFFFFFFF, stdout_h = 0xFFFFFFFF, stderr_h = 0xFFFFFFFF;
@@ -1078,6 +1204,15 @@ static uint64_t exec_setup_native_abi(task_t *t,
         }
     }
 
+    /* A Linux->Native exec preserves the descriptor table by installing every
+     * surviving fd at the mlibc fd-handle base.  A native->native exec reuses
+     * the already-populated table and leaves the fd table empty. */
+    if (!preserve) {
+        if (exec_native_stage_fds(t, state) < 0)
+            return 0;
+        t->a20_fd_limit = state->fd_limit;
+    }
+
     if (bootstrap) {
         for (uint32_t i = 0; i < bootstrap->close_count; i++) {
             uint32_t h = bootstrap->close_handles[i];
@@ -1087,11 +1222,19 @@ static uint64_t exec_setup_native_abi(task_t *t,
         }
     }
 
+    t->a20_stdin_h = stdin_h;
+    t->a20_stdout_h = stdout_h;
+    t->a20_stderr_h = stderr_h;
+    t->a20_root_h = root_h;
+    t->a20_cwd_h = cwd_h;
+    t->a20_self_h = self_h;
+    t->a20_stdio_adopted = 1;
+
     if (info->interp_base) {
         return elf_setup_stack_a20_dynamic(
             info->stack_top, argc, k_argv, k_envp, info,
             stdin_h, stdout_h, stderr_h, self_h, root_h, cwd_h,
-            0, registry_h,
+            state->fd_limit, registry_h,
             start_info_out, bootstrap ? bootstrap->data : NULL,
             bootstrap ? bootstrap->size : 0);
     }
@@ -1099,7 +1242,7 @@ static uint64_t exec_setup_native_abi(task_t *t,
     return elf_setup_stack_a20(info->stack_top, argc,
                                k_argv, k_envp, info,
                                stdin_h, stdout_h, stderr_h, self_h,
-                               root_h, cwd_h, 0, registry_h,
+                               root_h, cwd_h, state->fd_limit, registry_h,
                                bootstrap ? bootstrap->data : NULL,
                                bootstrap ? bootstrap->size : 0, 0);
 }
@@ -1277,6 +1420,48 @@ static int32_t exec_cb_unshare(void *opaque)
     int rc = fdtable_unshare(t);
     return rc < 0 ? rc : signal_exec_unshare(t);
 }
+
+/*
+ * Rebuild the Linux stdio descriptors from the Native stdio handles before a
+ * Native -> Linux exec retires the handle table.  Only vfile-backed handles
+ * have a Linux descriptor representation; other Native capabilities are
+ * dropped with the table, which matches the existing cross-ABI contract.
+ */
+#if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
+static void exec_native_restore_stdio(task_t *task)
+{
+    struct a20_ht_internal *ht = task_get_a20_ht_ref(task);
+    if (!ht)
+        return;
+    const a20_handle_t handles[3] = {
+        task->a20_stdin_h, task->a20_stdout_h, task->a20_stderr_h,
+    };
+    for (int fd = 0; fd < 3; fd++) {
+        if (handles[fd] == A20_HANDLE_NULL)
+            continue;
+        a20_handle_entry_t entry;
+        if (a20_handle_lookup_ref_internal(ht, handles[fd], A20_OBJ_INVALID,
+                                           0, &entry) < 0)
+            continue;
+        if (!a20_object_is_vfile_backed(entry.type)) {
+            a20_object_release(entry.object, entry.type);
+            continue;
+        }
+        (void)fdtable_close(task, fd);
+        if (fdtable_install_at(task, fd, (vfile_t *)entry.object, 0) < 0)
+            a20_object_release(entry.object, entry.type);
+    }
+    a20_ht_put_ref(ht);
+}
+
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+void a20_exec_native_stdio_restore_test(struct task_t *task)
+{
+    exec_native_restore_stdio(task);
+}
+#endif
+#endif /* CONFIG_ABI_NATIVE || CONFIG_ABI_BOTH */
+
 static void exec_cb_siblings(void *opaque)
 {
     exec_rust_context_t *c = opaque;
@@ -1302,6 +1487,12 @@ static void exec_cb_cloexec(void *opaque)
             if (c->task->a20_stderr_h == h) c->task->a20_stderr_h = A20_HANDLE_NULL;
         }
     }
+    if (c->old_abi == 1 && !c->info->is_native_abi) {
+        exec_native_restore_stdio(c->task);
+        c->task->a20_fd_limit = 0;
+    }
+    if (c->info->is_native_abi)
+        fdtable_close_all_fds(c->task);
 #endif
 }
 
