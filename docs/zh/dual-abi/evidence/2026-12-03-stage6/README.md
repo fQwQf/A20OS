@@ -7,8 +7,8 @@ full performance campaign.
 ## Environment
 
 - historical baseline worktree: `e825b32d985c55e72dfc18d10ac7c4318084550a` (`main`, dirty during collection)
-- verified commit: `0c5dfabc4543d2019c90f53780ce8fbc6cd32427`, tag `dual-abi-verified-20261203`
-- tests submodule: `ddca4cdec5236726f4611e499c63cbef478598fe`
+- verified commit: `bc1e428765b1df8fe9b848fffec2d228e9bd939b`, tag `dual-abi-verified-20261203`
+- tests submodule: `047d44cf33599654afe25e12790103a10ed5db13`
 - build time: 2026-12-03 (UTC timestamps: initial collection 2026-12-02T18:40:54Z;
   final flat-build reruns 2026-12-02T20:20Z–20:25Z; 100k capacity runs
   2026-12-02T22:39Z–23:00Z; desktop 3000-file runs
@@ -28,18 +28,19 @@ full performance campaign.
 ## Recoverable version
 
 The validated tree is commit
-`0c5dfabc4543d2019c90f53780ce8fbc6cd32427` on branch
+`bc1e428765b1df8fe9b848fffec2d228e9bd939b` on branch
 `wip/dual-abi-verified-20261203`, tagged `dual-abi-verified-20261203`, with
-the `tests` submodule at `ddca4cdec5236726f4611e499c63cbef478598fe`.
-The commit includes the 37 raw `*.log` evidence files via `git add -f`;
+the `tests` submodule at `047d44cf33599654afe25e12790103a10ed5db13`.
+The commit includes the 43 raw `*.log` evidence files via `git add -f`;
 untracked `.log` corpora are not relied upon for recovery.  After creating
 that commit, `smoke-native-ipc`, `smoke-native-ipc-chunked`,
-`smoke-poll-edge`, `smoke-desktop-3000-bench`, `smoke-native-futex` and
+`smoke-poll-edge`, `smoke-desktop-3000-bench`, `smoke-server-table-bench`,
+`smoke-native-handle`, `smoke-native-futex` and
 `smoke-dual-abi-bench-100k` were rerun from the same commit and all passed.
-`post-commit-gates-0c5dfab.txt` records the commit, submodule, marker lines
-and SHA256 of the six post-commit logs (`post-commit-0c5dfab-*.log`).  The
-earlier `661861e`/`post-commit-gates-661861e.txt` set is retained as the
-previous recoverable version.
+`post-commit-gates-bc1e428.txt` records the commit, submodule, marker lines
+and SHA256 of the eight post-commit logs (`post-commit-bc1e428-*.log`).  The
+earlier `0c5dfab` and `661861e` sets are retained as previous recoverable
+versions.
 
 ## Current-tree gate reruns
 
@@ -51,12 +52,13 @@ returns `INVALID_ARGUMENT` as intended.  The log contains `NATIVE_FILES:
 PASS`, `NATIVE_ATOMIC32: PASS` and `NATIVE_FUTEX: PASS`.
 
 `dual-abi-bench-100k-smoke.log` is the pre-commit `smoke-dual-abi-bench-100k`
-gate boot with the three `[A100K-NATIVE-SINGLEQ-*]` markers added to the
-required set; it ends with `[A100K-BENCH] PASS`.  It is a gate run, not one of
+gate boot with the three `[A100K-NATIVE-SINGLEQ-*]` and four
+`[A100K-NATIVE-HANDLE-*]` markers added to the required set; it ends with
+`[A100K-BENCH] PASS`.  It is a gate run, not one of
 the three median samples in `server-100k-linux-native-dual-run*.log`.  The
-post-commit rebinding of all six gates is in
-`post-commit-0c5dfab-dual-abi-bench-100k.log` and its sibling logs, summarized
-by `post-commit-gates-0c5dfab.txt`.
+post-commit rebinding of all eight gates is in
+`post-commit-bc1e428-dual-abi-bench-100k.log` and its sibling logs, summarized
+by `post-commit-gates-bc1e428.txt`.
 
 ## Configurations
 
