@@ -262,12 +262,12 @@ static vfile_t *fdtable_high_detach(files_struct_t *files, int fd,
     return vf;
 }
 
-/* Detach one used high slot; the caller holds files->lock. */
-static vfile_t *fdtable_high_detach_any(files_struct_t *files)
+/* Detach one used high slot; the caller holds files->lock and passes a
+ * cursor that advances across the drain so draining N slots stays O(N). */
+static vfile_t *fdtable_high_detach_any(files_struct_t *files, uint32_t *cursor)
 {
-    uint32_t cursor = 0;
     uint32_t slot = 0;
-    if (!slot_arena_next_used(&files->high, &cursor, &slot))
+    if (!slot_arena_next_used(&files->high, cursor, &slot))
         return NULL;
     int fd = FDTABLE_FLAT_FILES + (int)slot;
     return fdtable_high_detach(files, fd, NULL);
@@ -1314,9 +1314,10 @@ void fdtable_close_all_fds(task_t *task)
     }
 
 #ifdef CONFIG_FDTABLE_CHUNKED
+    uint32_t high_cursor = 0;
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&files->lock);
-        vfile_t *vf = fdtable_high_detach_any(files);
+        vfile_t *vf = fdtable_high_detach_any(files, &high_cursor);
         spin_unlock_irqrestore(&files->lock, flags);
         if (!vf)
             break;

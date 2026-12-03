@@ -224,7 +224,7 @@ typedef struct a20_handle_entry {
 } a20_handle_entry_t;
 
 #define A20_HT_INITIAL_CAP    256
-#define A20_HT_MAX_CAP        65536
+#define A20_HT_MAX_CAP        (2u << 20)
 #define A20_HT_GROWTH_FACTOR  2
 
 typedef struct a20_handle_table {
