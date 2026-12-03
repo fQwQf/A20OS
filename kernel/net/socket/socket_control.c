@@ -1,4 +1,5 @@
 #include "net/socket/socket_internal.h"
+#include "net/socket_file_state.h"
 #include "net/backend.h"
 #include "net/tun.h"
 #include "ipc/ipc.h"
@@ -138,6 +139,12 @@ int a20_net_accept_txn_alg(void *sp, size_t *addrlen, int flags) {
     return net_alg_socket_accept((net_socket_t *)sp, addrlen, flags);
 }
 
+int a20_net_accept_txn_alg_vfile(void *sp, size_t *addrlen, int flags,
+                                 void **out_vf) {
+    return net_alg_socket_accept_vfile((net_socket_t *)sp, addrlen, flags,
+                                       (struct vfile **)out_vf);
+}
+
 uint64_t a20_net_accept_txn_lock(void *sp) { return net_sock_lock((net_socket_t *)sp); }
 
 void a20_net_accept_txn_unlock(void *sp, uint64_t flags) {
@@ -229,6 +236,23 @@ int a20_net_accept_txn_install(void *child, int flags) {
                                       ((flags & SOCK_CLOEXEC) ? O_CLOEXEC : 0));
 }
 
+/* Native accept installs the accepted socket as a held vfile and lets the
+ * ABI layer publish a handle.  No Linux descriptor is allocated, so accept()
+ * keeps working when the caller's fd quota is exhausted.  The caller's
+ * rollback path still owns the child until this returns 0. */
+int a20_net_accept_txn_install_vfile(void *child, int flags, void **out_vf) {
+    net_socket_t *c = (net_socket_t *)child;
+    if (!out_vf) return -EINVAL;
+    *out_vf = NULL;
+    int vflags = O_RDWR | (c->nonblock ? O_NONBLOCK : 0) |
+                 ((flags & SOCK_CLOEXEC) ? O_CLOEXEC : 0);
+    vfile_t *vf = a20_net_install_prepare(c, vflags);
+    if (!vf) return -ENOMEM;
+    a20_net_install_set_owner(c, -1, vf);
+    *out_vf = vf;
+    return 0;
+}
+
 /*
  * child->peer is a plain back-pointer with no reference of its own, so it is
  * sampled and referenced under the child's own lock before the pair is taken.
@@ -316,6 +340,13 @@ void a20_net_accept_txn_wakeq_flush(void *wake_q) {
 int net_accept_sock(net_socket_t *s, void *addr, size_t *addrlen, int flags)
 {
     return a20_net_accept_sock(s, addr, addrlen, flags);
+}
+
+int net_accept_sock_vfile(net_socket_t *s, void *addr, size_t *addrlen,
+                          int flags, vfile_t **out_vf)
+{
+    return a20_net_accept_sock_vfile(s, addr, addrlen, flags,
+                                     (void **)out_vf);
 }
 
 int net_getsockname(int gfd, void *addr, size_t *addrlen)

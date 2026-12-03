@@ -429,6 +429,16 @@ void kernel_main(void) {
     a20_registry_init();
     printf("[INIT] Service registry initialized\n");
 #endif
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+    {
+        extern void a20_dual_abi_wait_test_run(void);
+        extern void a20_quota_isolation_test_run(void);
+        extern void a20_emfile_sideeffect_test_run(void);
+        a20_dual_abi_wait_test_run();
+        a20_quota_isolation_test_run();
+        a20_emfile_sideeffect_test_run();
+    }
+#endif
     smp_init();
     smp_boot_secondaries();
     arch_unmap_boot_identity();
@@ -540,6 +550,58 @@ void kernel_main(void) {
 void init_kthread(void) {
     task_t *cur = proc_current();
     printf("[INIT] init_kthread started (pid=%d)\n", cur ? cur->pid : 0);
+
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+    {
+        /* The fd-limit and lost-wakeup tests need a private table and a real
+         * parkable task, so run them here rather than on the boot context. */
+        extern void a20_fd_limit_test_run(void);
+        extern void a20_task_share_test_run(void);
+        extern void a20_exec_handoff_test_run(void);
+        extern void a20_open_sideeffect_test_run(void);
+        extern void a20_wait_race_test_run(void);
+        extern void a20_wait_lifetime_test_run(void);
+        extern void a20_wait_concurrency_test_run(void);
+        extern void a20_wait_multi_test_run(void);
+        extern void a20_wait_nested_test_run(void);
+        extern void a20_resource_accounting_test_run(void);
+        extern void a20_resource_ext_test_run(void);
+        extern void a20_eventpoll_capacity_test_run(void);
+#ifdef CONFIG_FDTABLE_CHUNKED
+        extern void a20_server_chunk_test_run(void);
+#endif
+        extern void a20_fifo_signal_test_run(void);
+        a20_fd_limit_test_run();
+        a20_task_share_test_run();
+        a20_exec_handoff_test_run();
+        a20_open_sideeffect_test_run();
+        a20_fifo_signal_test_run();
+        a20_wait_race_test_run();
+        a20_wait_lifetime_test_run();
+        a20_wait_concurrency_test_run();
+        a20_wait_multi_test_run();
+        a20_wait_nested_test_run();
+        a20_resource_accounting_test_run();
+        a20_resource_ext_test_run();
+        a20_eventpoll_capacity_test_run();
+#ifdef CONFIG_FDTABLE_CHUNKED
+        a20_server_chunk_test_run();
+#endif
+#ifdef CONFIG_DUAL_ABI_BENCH_100K
+        {
+            extern void a20_dual_abi_capacity_bench_run(void);
+            a20_dual_abi_capacity_bench_run();
+        }
+#endif
+    }
+#endif
+
+#ifdef CONFIG_DESKTOP_TABLE_BENCH
+    {
+        extern void a20_desktop_table_bench_run(void);
+        a20_desktop_table_bench_run();
+    }
+#endif
 
 #ifdef CONFIG_RAMFS_DISTRO
     if (boot_distro_needs_retry) {

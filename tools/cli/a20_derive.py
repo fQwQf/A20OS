@@ -49,6 +49,8 @@ def derive_make_vars(inst: Instance) -> list[str]:
         v.append(f"STORAGE_READ_ONLY={_b(k.storage_read_only)}")
     if k.external_root is not None:
         v.append(f"EXTERNAL_ROOT={_b(k.external_root)}")
+    if k.fdtable_chunked is not None:
+        v.append(f"FDTABLE_CHUNKED={_b(k.fdtable_chunked)}")
     if k.ramfs_user is not None:
         v.append(f"RAMFS_USER={_b(k.ramfs_user)}")
     if k.ramfs_fastfetch is not None:

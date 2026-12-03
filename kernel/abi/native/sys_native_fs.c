@@ -80,11 +80,9 @@ extern int copy_path_from_user(char *dst, const char *uptr, uint32_t len);
 extern void resolve_path(const char *in, char *out);
 extern int64_t a20_path_open_impl(const a20_path_open_args_t *kargs,
                                    a20_handle_t *out_handle);
-extern int64_t a20_dir_handle_to_dirfd(a20_handle_t dir_h, a20_rights_t required_rights,
-                                        int *out_dirfd);
-extern int64_t a20_install_gfd_handle(int gfd, uint16_t obj_type_hint,
-                                       a20_rights_t requested_rights,
-                                       a20_handle_t *out_handle);
+extern int64_t a20_dir_handle_get_ref(a20_handle_t dir_h,
+                                      a20_rights_t required_rights,
+                                      vfile_t **out_dir);
 
 int64_t a20_native_vfs_result(int r)
 {
@@ -129,27 +127,15 @@ static int64_t a20_native_join_dir_path(a20_handle_t dir_h, const char *path,
 {
     if (!path || !out)
         return -A20_ERR_INVALID_ARGUMENT;
-    if (path[0] == '/') {
-        if (strlen(path) >= MAX_PATH_LEN)
-            return -A20_ERR_NAME_TOO_LONG;
-        strncpy(out, path, MAX_PATH_LEN - 1);
-        out[MAX_PATH_LEN - 1] = '\0';
-        return A20_OK;
-    }
-
-    int dirfd;
-    int64_t r = a20_dir_handle_to_dirfd(dir_h, A20_RIGHT_READ, &dirfd);
+    vfile_t *dir = NULL;
+    int64_t r = a20_dir_handle_get_ref(dir_h, A20_RIGHT_READ, &dir);
     if (r < 0)
         return r;
-    char base[MAX_PATH_LEN];
-    int vr = vfs_dirfd_path(dirfd, base, sizeof(base));
-    if (dirfd != AT_FDCWD)
-        fdtable_close_current(dirfd);
+    int vr = vfs_path_at_ref(dir, path, out, MAX_PATH_LEN, false);
+    if (dir)
+        vfs_put_file(dir);
     if (vr < 0)
         return a20_native_vfs_result(vr);
-    vr = vfs_path_join(base, path, out, MAX_PATH_LEN);
-    if (vr < 0 || vfs_path_normalize_absolute(out) < 0)
-        return -A20_ERR_NAME_TOO_LONG;
     return A20_OK;
 }
 
@@ -332,58 +318,57 @@ int64_t sys_a20_path_create(const a20_syscall_args_t *args)
     if (copy_path_from_user(kpath, (const char *)(uintptr_t)kargs.path, (uint32_t)kargs.path_len) < 0)
         return -A20_ERR_FAULT;
 
-    int dirfd;
-    int64_t r = a20_dir_handle_to_dirfd(kargs.dir,
-                                        A20_RIGHT_READ | A20_RIGHT_WRITE,
-                                        &dirfd);
+    vfile_t *dir = NULL;
+    int64_t r = a20_dir_handle_get_ref(kargs.dir,
+                                       A20_RIGHT_READ | A20_RIGHT_WRITE,
+                                       &dir);
     if (r < 0) return r;
 
-    int gfd = -1;
+    vfile_t *vf = NULL;
+    int open_r;
     if (kargs.type == 1) {
         char full[MAX_PATH_LEN];
-        /* Mutation paths name the global mount tree. Use the shared
-         * dirfd/chroot resolver, just as Linux mkdirat does. The later
-         * openat still consumes the original user-visible path. */
-        int path_r = syscall_path_at(dirfd, kpath, full, sizeof(full));
+        /* Mutation paths name the global mount tree. The reference-based
+         * resolver applies the same cwd/chroot and normalisation rules as
+         * Linux mkdirat, without borrowing a descriptor. */
+        int path_r = vfs_path_at_ref(dir, kpath, full, sizeof(full), true);
         if (path_r < 0) {
-            if (dirfd != AT_FDCWD) fdtable_close_current(dirfd);
+            if (dir) vfs_put_file(dir);
             return a20_native_vfs_result(path_r);
         }
         int mkdir_r = vfs_mkdir(full, (int)kargs.mode);
         if (mkdir_r < 0) {
-            if (dirfd != AT_FDCWD) fdtable_close_current(dirfd);
+            if (dir) vfs_put_file(dir);
             return -A20_ERR_NO_ENTRY;
         }
-        gfd = vfs_openat2(dirfd, kpath, O_RDONLY | O_DIRECTORY, 0, 0);
-        if (gfd < 0) {
-            if (dirfd != AT_FDCWD) fdtable_close_current(dirfd);
-            return -A20_ERR_NO_ENTRY;
-        }
+        open_r = vfs_open_ref(dir, kpath, O_RDONLY | O_DIRECTORY, 0, 0, &vf);
     } else {
-        gfd = vfs_openat2(dirfd, kpath, O_RDWR | O_CREAT, (int)kargs.mode, 0);
-        if (gfd < 0) {
-            if (dirfd != AT_FDCWD) fdtable_close_current(dirfd);
-            return -A20_ERR_NO_ENTRY;
-        }
+        open_r = vfs_open_ref(dir, kpath, O_RDWR | O_CREAT,
+                              (int)kargs.mode, 0, &vf);
     }
-
-    if (dirfd != AT_FDCWD) fdtable_close_current(dirfd);
+    if (dir) vfs_put_file(dir);
+    if (open_r < 0) return -A20_ERR_NO_ENTRY;
 
     a20_rights_t rights = A20_RIGHT_STAT | A20_RIGHT_SEEK | A20_RIGHT_DUP |
                           A20_RIGHT_TRANSFER | A20_RIGHT_READ;
     if (kargs.type != 1)
         rights |= A20_RIGHT_WRITE;
 
+    struct a20_ht_internal *ht = task_get_a20_ht(proc_current());
+    if (!ht) {
+        vfs_put_file(vf);
+        return -A20_ERR_BAD_HANDLE;
+    }
     a20_handle_t h;
-    int64_t rc = a20_install_gfd_handle(gfd,
-                                        (kargs.type == 1) ? A20_OBJ_DIRECTORY
-                                                          : A20_OBJ_FILE,
-                                        rights, &h);
-    /* The installed handle owns its own vfile reference, so the helper's
-     * task fd is no longer needed here (it was leaked in the old alias
-     * model until process exit). */
-    fdtable_close_current(gfd);
-    if (rc < 0) return rc;
+    int64_t rc = a20_handle_install(ht, vf,
+                                    (kargs.type == 1) ? A20_OBJ_DIRECTORY
+                                                      : A20_OBJ_FILE,
+                                    rights);
+    if (rc < 0) {
+        vfs_put_file(vf);
+        return rc;
+    }
+    h = (a20_handle_t)rc;
 
     kargs.out_handle = h;
     if (a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0) {
@@ -546,9 +531,10 @@ int64_t sys_a20_path_resolve(const a20_syscall_args_t *args)
     char full[MAX_PATH_LEN];
     resolve_path(kpath, full);
 
-    int gfd = vfs_open(full, O_RDONLY, 0);
-    if (gfd < 0) return -A20_ERR_NO_ENTRY;
-    vfs_close(gfd);
+    vfile_t *vf = NULL;
+    int r = vfs_open_ref(NULL, full, O_RDONLY, 0, 0, &vf);
+    if (r < 0) return -A20_ERR_NO_ENTRY;
+    vfs_put_file(vf);
     return A20_OK;
 }
 

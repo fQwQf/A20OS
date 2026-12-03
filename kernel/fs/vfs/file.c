@@ -27,6 +27,7 @@ _Static_assert(FS_TYPE_RAMFS == 1 && FS_TYPE_EXT4 == 3 && FS_TYPE_PROCFS == 4 &&
                FS_TYPE_UXFS == 10 && FS_TYPE_LITTLEFS == 11,
                "file_state mirror: fs type values");
 _Static_assert(VFS_MOUNT_RDONLY == 0x1, "file_state mirror: mount flags");
+_Static_assert(O_PATH == 0x200000, "file_state mirror: O_PATH");
 
 int vfs_is_pipe_vfile(vfile_t *vf)
 {

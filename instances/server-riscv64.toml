@@ -9,6 +9,11 @@ name = "server-riscv64"
 description = "Minimal server image via apk world 'server' (dropbear SSH, chrony, busybox syslogd/crond)"
 arch = "riscv64"
 
+[kernel]
+# High-connection server: keep descriptors below 4096 on the flat fast path
+# and allocate 256-slot chunks lazily above it.
+fdtable_chunked = true
+
 [machine]
 memory = "1G"
 smp = 2

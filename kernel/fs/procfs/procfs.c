@@ -1524,16 +1524,11 @@ static int procfs_dir_next_fd(void *ctx, uint64_t cursor, procfs_dir_entry_t *ou
 {
     task_t *task = (task_t *)ctx;
     int fd = (int)cursor - 2;
-    while (fd < MAX_FILES) {
-        vfile_t *target = fdtable_get_file_ref(task, fd, NULL);
-        if (target) {
-            vfs_put_file(target);
-            break;
-        }
-        fd++;
-    }
-    if (fd >= MAX_FILES)
+    vfile_t *target = NULL;
+    int found = fdtable_next_open(task, fd, &fd, &target);
+    if (found <= 0)
         return 0;
+    vfs_put_file(target);
     out->key = (uint64_t)fd;
     out->shown = (int64_t)fd;
     out->name = NULL;

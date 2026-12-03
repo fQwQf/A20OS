@@ -82,6 +82,11 @@ __attribute__((weak)) void *task_get_a20_ht(struct task_t *t)
 { (void)t; return NULL; }
 __attribute__((weak)) uint32_t a20_ht_get_clearance(void *ht)
 { (void)ht; return 0; }
+__attribute__((weak)) uint32_t a20_ht_get_ceiling(void *ht)
+{ (void)ht; return mls_pack(MLS_LEVEL_MAX, MLS_CATEGORY_MASK); }
+__attribute__((weak)) void a20_ht_set_ceiling(void *ht, uint8_t level,
+                                              uint16_t categories)
+{ (void)ht; (void)level; (void)categories; }
 
 /* The request channel endpoint is created by a20_pager_create; the peer is
  * handed to userspace as the pager's request handle. */

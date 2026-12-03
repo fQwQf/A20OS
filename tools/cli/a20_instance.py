@@ -85,6 +85,7 @@ class KernelCfg:
     cooperative_boot: bool | None = None
     storage_read_only: bool | None = None
     external_root: bool | None = None
+    fdtable_chunked: bool | None = None
     ramfs_user: bool | None = None
     ramfs_fastfetch: bool | None = None
     wifi_rtw89: bool | None = None
@@ -387,6 +388,7 @@ _SECTION_SPECS: Final = {
     "kernel": {f: ("bool" if f in {
         "bringup", "nommu", "ubsan", "swap", "werror",
         "cooperative_boot", "storage_read_only", "external_root", "ramfs_user",
+        "fdtable_chunked",
         "ramfs_fastfetch", "ramfs_media", "ramfs_distro", "wifi_rtw89", "wifi_wcn7850",
     } else "int" if f in {
         "virtio_console_rx_slots", "virtio_console_tx_slots",

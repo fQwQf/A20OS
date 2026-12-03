@@ -636,7 +636,11 @@ static int proc_alloc_kernel(void (*entry)(void), int detached, int defer_ready)
         proc_destroy_task(t);
         return -ENOMEM;
     }
+#ifdef CONFIG_MCU_BENCH
+    memset(stack, 0xA5, KERNEL_STACK_SIZE);
+#else
     memset(stack, 0, KERNEL_STACK_SIZE);
+#endif
 
     uintptr_t stack_top = (uintptr_t)stack + KERNEL_STACK_SIZE;
 
@@ -718,7 +722,11 @@ int proc_alloc_user_image(uintptr_t entry, vaddr_t sp, pt_root_t *pgdir,
         proc_destroy_task(t);
         return -ENOMEM;
     }
+#ifdef CONFIG_MCU_BENCH
+    memset(kstack, 0xA5, KERNEL_STACK_SIZE);
+#else
     memset(kstack, 0, KERNEL_STACK_SIZE);
+#endif
     t->kstack_base = kstack;
 
     uintptr_t ks_top = (uintptr_t)kstack + KERNEL_STACK_SIZE;

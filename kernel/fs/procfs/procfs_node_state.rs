@@ -1166,6 +1166,7 @@ pub struct A20MsixRaw {
 #[derive(Clone, Copy)]
 pub struct A20LimitsRaw {
     pub nofile: u64,
+    pub nofile_max: u64,
     pub memlock: u64,
 }
 
@@ -2759,7 +2760,7 @@ pub unsafe extern "C" fn a20_procfs_generate(
             true
         }
         PF_PID_LIMITS => {
-            let mut l = A20LimitsRaw { nofile: 0, memlock: 0 };
+            let mut l = A20LimitsRaw { nofile: 0, nofile_max: 0, memlock: 0 };
             if (g.pid_limits)(pid, &mut l) == 0 {
                 return -ESRCH;
             }
@@ -2768,7 +2769,7 @@ pub unsafe extern "C" fn a20_procfs_generate(
                 "Max open files             {:>5}                {} files\n\
                  Max stack size                unlimited            unlimited bytes\n\
                  Max locked memory       {:>5}              {} bytes\n",
-                l.nofile, l.nofile, l.memlock, l.memlock
+                l.nofile, l.nofile_max, l.memlock, l.memlock
             );
             true
         }
@@ -3720,6 +3721,7 @@ mod tests {
             }
             unsafe {
                 (*out).nofile = 1024;
+                (*out).nofile_max = 1024;
                 (*out).memlock = 65536;
             }
             1

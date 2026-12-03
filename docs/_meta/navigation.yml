@@ -29,6 +29,10 @@ nav:
   - native-abi/07-startup
   - native-abi/09-native-abi-deepening
   - native-abi/10-runtime-extensions
+- section: dual-abi
+  children:
+  - dual-abi/07-dual-abi-objects-and-wait
+  - dual-abi/08-dual-abi-implementation
 - section: real-time-operating-system
   children:
   - rtos/README

@@ -519,11 +519,39 @@ MCU_DEMO_SRC := \
     user/cmsis_rtos2/src/backend_native.c \
     user/cmsis_rtos2/src/native_platform_a20.c \
     user/liba20rt/a20_malloc.c
+MCU_DEMO_ARCH_FLAGS := -march=rv32imc_zicsr_zifencei -mabi=ilp32
 MCU_DEMO_CC := $(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_CC),$(RISCV_ELF_PREFIX)gcc)
+# The demo runtime has 64-bit division/shift helpers; -nostdlib suppresses
+# libgcc, so pass the rv32 bare-metal archive explicitly.  The GCC object is
+# ABI-compatible with both the bare-metal and Linux cross linkers below.
+MCU_DEMO_LIBGCC := $(if $(filter llvm,$(TOOLCHAIN)),, \
+    $(strip $(shell $(RISCV_ELF_PREFIX)gcc $(MCU_DEMO_ARCH_FLAGS) \
+        -print-libgcc-file-name 2>/dev/null)))
+ifneq ($(MCU_DEMO_LIBGCC),)
+ifeq ($(wildcard $(MCU_DEMO_LIBGCC)),)
+MCU_DEMO_LIBGCC :=
+endif
+endif
+# Some distributions build the bare-metal RISC-V BFD linker without PIE
+# support; the demo image is a static PIE by contract (the MCU loader only
+# relocates ET_DYN).  Probe the linker once and fall back to the Linux cross
+# GCC, whose ld supports elf32 RISC-V PIE, while still linking the rv32
+# bare-metal libgcc for the 64-bit helper routines.
+ifeq ($(filter llvm,$(TOOLCHAIN)),)
+ifneq ($(filter riscv32,$(ARCH)),)
+MCU_DEMO_PIE_OK := $(shell $(MCU_DEMO_CC) $(MCU_DEMO_ARCH_FLAGS) \
+    -nostdlib -pie -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(MCU_DEMO_PIE_OK),)
+ifneq ($(shell command -v $(RISCV_GNU_CC) 2>/dev/null),)
+MCU_DEMO_CC := $(RISCV_GNU_CC)
+endif
+endif
+endif
+endif
 # OS_NATIVE_TICK_HZ is the CMSIS tick used for osDelay/timeouts; it must be
 # the kernel's ARCH_TIMER_FREQ or the personality reports the wrong frequency.
 MCU_TICK_HZ ?= 1000
-MCU_DEMO_CFLAGS := -march=rv32imc_zicsr_zifencei -mabi=ilp32 \
+MCU_DEMO_CFLAGS := $(MCU_DEMO_ARCH_FLAGS) \
     -mcmodel=medany -msmall-data-limit=0 -mno-relax \
     -Os -ffreestanding -fno-builtin -fno-stack-protector -fPIE \
     -ffunction-sections -fdata-sections -DOS_CFG_TIMER_THREAD_STACK=4096 \
@@ -549,7 +577,7 @@ $(BUILD_DIR)/liteos-demo.elf: $(MCU_DEMO_SRC) $(MCU_DEMO_HDRS) \
 	@mkdir -p $(@D)
 	$(MCU_DEMO_CC) $(MCU_DEMO_CFLAGS) \
 	    -include $(CMSIS_TRIM_DIR)/cmsis_config.h $(MCU_DEMO_LDFLAGS) \
-	    $(MCU_DEMO_SRC) -o $@
+	    $(MCU_DEMO_SRC) $(MCU_DEMO_LIBGCC) -o $@
 
 $(BUILD_DIR)/arch/riscv32/mcu/demo_image.o: $(BUILD_DIR)/liteos-demo.elf
 

@@ -351,6 +351,7 @@ struct a20_msix_raw {
 
 struct a20_limits_raw {
     uint64_t nofile;
+    uint64_t nofile_max;
     uint64_t memlock;
 };
 

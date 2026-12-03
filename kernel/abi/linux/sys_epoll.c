@@ -65,7 +65,7 @@ static int64_t epoll_wait_common(int epfd, void *events, int maxevents,
         return -EFAULT;
 
     /* The user buffer may hold more events than this instance can produce. */
-    int capacity = maxevents > EPOLL_MAX_FDS ? EPOLL_MAX_FDS : maxevents;
+    int capacity = maxevents > EPOLL_ABS_MAX_FDS ? EPOLL_ABS_MAX_FDS : maxevents;
     struct eventpoll_event *out =
         proc_scratch_buffer((size_t)capacity * sizeof(*out));
     if (!out)

@@ -1,0 +1,48 @@
+git_rev=e825b32d985c55e72dfc18d10ac7c4318084550a
+
+worktree_dirty_files=
+51
+
+submodules:
+ a7203225a25cc8b650d58f898dc4221867a70400 tests (heads/main)
+
+toolchain:
+riscv64-unknown-elf-gcc (14.2.0+19) 14.2.0
+rustc 1.96.0 (ac68faa20 2026-05-25)
+QEMU emulator version 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1)
+
+host:
+AMD Ryzen 7 7840H with Radeon 780M Graphics
+nproc=16
+
+instances/builds:
+qemu-riscv32-mcu  [riscv32]  RV32IMC M-mode MCU kernel regression (QEMU virt, not ESP32-C3 emulation)
+  actions     build, run, debug, test
+  board       qemu-virt-riscv32-mcu
+  needs       mem 1028 MiB, 1 vCPU, disk 2048 MiB
+  trim        profile mcu; nommu=on swap=off xlator=off (a20 trim for the full plan)
+  boot report compiled=no mode=off window=10000ms settle=500ms records=48 context=on
+  host ports  none (nothing to connect to)
+  smoke waits [MCU TEST] PASS, A20OS MCU READY, [DEMO] experiments 4.1-4.9: PASS
+qemu-riscv64  [riscv64]  RISC-V 64 text-mode development boot in QEMU (virt)
+  actions     build, run, debug
+  board       qemu-virt-riscv64
+  needs       mem 2048 MiB, 1 vCPU, disk 2048 MiB
+  trim        profile full; nommu=off swap=on xlator=on (a20 trim for the full plan)
+  boot report compiled=no mode=off window=10000ms settle=500ms records=48 context=on
+  host ports  none (nothing to connect to)
+  manifest    /home/fqwqf/OS/A20OS/instances/qemu-riscv64.toml
+server-riscv64  [riscv64]  Minimal server image via apk world 'server' (dropbear SSH, chrony, busybox syslogd/crond)
+  actions     build, run, debug
+  board       qemu-virt-riscv64
+  needs       mem 2048 MiB, 2 vCPU, disk 2048 MiB, ports 127.0.0.1:2222
+  trim        profile full; nommu=off swap=on xlator=on (a20 trim for the full plan)
+  boot report compiled=no mode=off window=10000ms settle=500ms records=48 context=on
+  host ports  127.0.0.1:2222
+  manifest    /home/fqwqf/OS/A20OS/instances/server-riscv64.toml
+
+benchmark builds:
+desktop: ARCH=riscv64 ABI=linux BRINGUP=0 NR_CPUS=1 QEMU -smp 1 -m 1G
+server:  ARCH=riscv64 ABI=linux BRINGUP=0 NR_CPUS=2 QEMU -smp 2 -m 1G
+mcu:     ARCH=riscv32 BOARD=qemu-virt-riscv32-mcu ABI=native PROFILE=mcu BRINGUP=1 NOMMU=1 NR_CPUS=1 QEMU_MEMORY=4M NET_STACK=none
+

@@ -82,12 +82,17 @@ int64_t sys_a20_handle_seek(const a20_syscall_args_t *args) {
 
 /* ===== Path / Filesystem (0x0400) ===== */
 
-int64_t a20_dir_handle_to_dirfd(a20_handle_t dir_h,
-                                a20_rights_t required_rights, int *out_dirfd) {
-    if (dir_h == A20_HANDLE_NULL) {
-        *out_dirfd = AT_FDCWD;
+/* Resolve a Native directory capability to a held directory reference.
+ * Unlike the old fd conversion this never consumes a Linux descriptor slot,
+ * so a task whose Linux fd quota is exhausted can still resolve paths. */
+int64_t a20_dir_handle_get_ref(a20_handle_t dir_h,
+                               a20_rights_t required_rights,
+                               vfile_t **out_dir) {
+    if (!out_dir)
+        return -A20_ERR_INVALID_ARGUMENT;
+    *out_dir = NULL;
+    if (dir_h == A20_HANDLE_NULL)
         return 0;
-    }
 
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
@@ -99,57 +104,8 @@ int64_t a20_dir_handle_to_dirfd(a20_handle_t dir_h,
                                                required_rights, &entry);
     if (r < 0)
         return r;
-
-    vfile_t *vf = (vfile_t *)entry.object;
-    int lfd = fdtable_install_current_vfile(vf, 0);
-    /* On success the install consumes the lookup reference; on failure the
-     * lookup reference is released here. */
-    if (lfd < 0) {
-        a20_object_release(vf, A20_OBJ_DIRECTORY);
-        return -A20_ERR_BAD_HANDLE;
-    }
-    *out_dirfd = lfd;
+    *out_dir = (vfile_t *)entry.object;
     return 0;
-}
-
-int64_t a20_install_gfd_handle(int gfd, uint16_t obj_type_hint,
-                               a20_rights_t requested_rights,
-                               a20_handle_t *out_handle) {
-    if (gfd < 0)
-        return -A20_ERR_NOT_FOUND;
-
-    /* @gfd is the calling task's fd; the handle takes over the reference
-     * resolved here (the fd slot itself is not closed — the caller keeps
-     * its own fd).  The vfile outlives both. */
-    vfile_t *vf = fdtable_get_current_file_ref(gfd);
-    if (!vf)
-        return -A20_ERR_BAD_HANDLE;
-
-    uint16_t obj_type = obj_type_hint;
-    if (obj_type == A20_OBJ_INVALID) {
-        obj_type = A20_OBJ_FILE;
-        if (vf->vnode && vf->vnode->type == VFS_FT_DIR)
-            obj_type = A20_OBJ_DIRECTORY;
-    }
-
-    a20_rights_t rights = requested_rights;
-
-    task_t *cur = proc_current();
-    struct a20_ht_internal *ht = task_get_a20_ht(cur);
-    if (!ht) {
-        vfs_put_file(vf);
-        return -A20_ERR_BAD_HANDLE;
-    }
-
-    int64_t h = a20_handle_install(ht, vf, obj_type, rights);
-    if (h < 0) {
-        vfs_put_file(vf);
-        return h;
-    }
-
-    if (out_handle)
-        *out_handle = (a20_handle_t)h;
-    return A20_OK;
 }
 
 int64_t a20_path_open_impl(const a20_path_open_args_t *kargs,
@@ -175,33 +131,31 @@ int64_t a20_path_open_impl(const a20_path_open_args_t *kargs,
         kpath[MAX_PATH_LEN - 1] = '\0';
     }
 
+    vfile_t *opened;
+    uint16_t obj_type;
 #ifdef CONFIG_NATIVE_FLAT_FILES
     if (kargs->dir != A20_HANDLE_NULL || kargs->flags || kargs->mode)
         return -A20_ERR_NOT_SUPPORTED;
-    vfile_t *flat_file;
-    int open_status = a20_flat_file_open(kpath, (int)kargs->flags, &flat_file);
+    int open_status = a20_flat_file_open(kpath, (int)kargs->flags, &opened);
     if (open_status)
         return open_status == -ENOMEM ? -A20_ERR_NO_MEMORY : -A20_ERR_NOT_FOUND;
-    uint16_t obj_type = A20_OBJ_FILE;
+    obj_type = A20_OBJ_FILE;
 #else
-    int dirfd;
-    int64_t r = a20_dir_handle_to_dirfd(kargs->dir, A20_RIGHT_READ, &dirfd);
+    vfile_t *dir = NULL;
+    int64_t r = a20_dir_handle_get_ref(kargs->dir, A20_RIGHT_READ, &dir);
     if (r < 0)
         return r;
 
-    int gfd = vfs_openat2(dirfd, kpath, (int)kargs->flags, (int)kargs->mode, 0);
-    if (dirfd != AT_FDCWD)
-        fdtable_close_current(dirfd);
-    if (gfd < 0)
+    int open_status = vfs_open_ref(dir, kpath, (int)kargs->flags,
+                                   (int)kargs->mode, 0, &opened);
+    if (dir)
+        vfs_put_file(dir);
+    if (open_status < 0)
         return -A20_ERR_NOT_FOUND;
 
-    uint16_t obj_type = A20_OBJ_INVALID;
-    vfile_t *vf = fdtable_get_current_file_ref(gfd);
-    if (vf && vf->vnode && vf->vnode->type == VFS_FT_DIR)
+    obj_type = A20_OBJ_FILE;
+    if (opened->vnode && opened->vnode->type == VFS_FT_DIR)
         obj_type = A20_OBJ_DIRECTORY;
-    if (vf)
-        vfs_put_file(vf);
-
 #endif
     a20_rights_t rights = A20_RIGHT_STAT | A20_RIGHT_SEEK | A20_RIGHT_DUP |
                           A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL |
@@ -219,23 +173,20 @@ int64_t a20_path_open_impl(const a20_path_open_args_t *kargs,
     if (kargs->rights != 0)
         rights = kargs->rights & rights; /* user can only restrict */
 
-#ifdef CONFIG_NATIVE_FLAT_FILES
-    /* The handle consumes the open reference; no Linux fd is published. */
-    int64_t handle = a20_handle_install(task_get_a20_ht(proc_current()),
-                                        flat_file, obj_type, rights);
+    /* The handle consumes the open reference; no Linux fd is published on
+     * either profile. */
+    struct a20_ht_internal *ht = task_get_a20_ht(proc_current());
+    if (!ht) {
+        vfs_put_file(opened);
+        return -A20_ERR_BAD_HANDLE;
+    }
+    int64_t handle = a20_handle_install(ht, opened, obj_type, rights);
     if (handle < 0) {
-        vfs_put_file(flat_file);
+        vfs_put_file(opened);
         return handle;
     }
     *out_handle = (a20_handle_t)handle;
     return A20_OK;
-#else
-    int64_t result = a20_install_gfd_handle(gfd, obj_type, rights, out_handle);
-    /* The Native handle owns a separate vfile reference. This temporary fd
-     * must be closed on both success and failure, as in path_create. */
-    fdtable_close_current(gfd);
-    return result;
-#endif
 }
 
 int64_t sys_a20_path_open(const a20_syscall_args_t *args) {

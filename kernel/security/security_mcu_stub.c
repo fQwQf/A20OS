@@ -3,13 +3,14 @@
  *
  * The MCU trim carries no user namespaces, no /proc map writers and no
  * namespace membership changes.  Shared scheduler/task files still reference
- * the userns API, so this file keeps those links satisfied without pulling in
- * the full kernel/security/userns.c object (and its registry, locks and
- * sec_cred snapshots).
+ * the userns API and immutable credential snapshots, so this file keeps those
+ * links satisfied without pulling in userns.c/cred.c and the Rust credential
+ * transition policy.
  */
 #include "proc/userns.h"
 #include "fs/vfs/mntns.h"
 #include "proc/proc.h"
+#include "mm/slab.h"
 #include "core/errno.h"
 #include "core/string.h"
 
@@ -174,4 +175,50 @@ mnt_namespace_t *mntns_get(mnt_namespace_t *ns)
 void mntns_put(mnt_namespace_t *ns)
 {
     (void)ns;
+}
+
+/*
+ * MCU credential snapshots.
+ *
+ * The small profile has no setuid/setgid syscall surface and no credential
+ * transitions, so every task in the image shares the initial credential
+ * snapshot.  Keeping one immutable snapshot in .bss keeps authorization
+ * working without a per-task heap allocation or a larger task_t.
+ */
+static sec_cred_t g_mcu_sec_cred;
+static int g_mcu_sec_cred_ready;
+
+sec_cred_t *task_cred_snapshot(const task_t *t)
+{
+    if (!t || !g_mcu_sec_cred_ready)
+        return (sec_cred_t *)0;
+    return &g_mcu_sec_cred;
+}
+
+void cred_snapshot_init(task_t *t)
+{
+    if (!t)
+        return;
+    if (!g_mcu_sec_cred_ready) {
+        memset(&g_mcu_sec_cred, 0, sizeof(g_mcu_sec_cred));
+        refcount_set(&g_mcu_sec_cred.refs, 1);
+        g_mcu_sec_cred.v = t->cred;
+        g_mcu_sec_cred_ready = 1;
+    }
+    t->sec_cred = &g_mcu_sec_cred;
+}
+
+void cred_snapshot_publish(task_t *t)
+{
+    (void)t; /* no credential transitions on this profile */
+}
+
+void cred_snapshot_release(task_t *t)
+{
+    if (!t)
+        return;
+    t->sec_cred = (sec_cred_t *)0;
+    t->sec_cred_orphan = 0;
+    t->sec_cred_retired = 0;
+    t->sec_cred_retired_count = 0;
 }

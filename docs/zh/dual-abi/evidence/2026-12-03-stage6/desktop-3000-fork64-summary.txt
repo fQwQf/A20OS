@@ -1,0 +1,45 @@
+A20OS desktop 3000-file / fork-exec / 64-slot benchmark summary
+
+three QEMU 1-vCPU/1GiB boots; vfs_bench --desktop
+
+desktop_cloexec_all.ops: median=3000 values=3000,3000,3000
+desktop_cloexec_all.mean: median=883126 values=885837,883126,880089
+desktop_cloexec_all.p50: median=865600 values=891600,865600,854900
+desktop_cloexec_all.p99: median=2062400 values=2051700,2062400,2089600
+desktop_cloexec_all.max: median=3445600 values=2550300,4571100,3445600
+desktop_cloexec_sparse.ops: median=3000 values=3000,3000,3000
+desktop_cloexec_sparse.mean: median=873027 values=870358,873027,890592
+desktop_cloexec_sparse.p50: median=872700 values=872700,854900,892900
+desktop_cloexec_sparse.p99: median=2041000 values=2041000,2032700,2108700
+desktop_cloexec_sparse.max: median=2741500 values=2741500,2418500,3350500
+desktop_fork_exec.ops: median=30 values=30,30,30
+desktop_fork_exec.mean: median=4369796 values=4386656,4369796,4355433
+desktop_fork_exec.p50: median=4281400 values=4281400,4298000,4122300
+desktop_fork_exec.p99: median=7078700 values=7071600,8198400,7078700
+desktop_fork_exec.max: median=7078700 values=7071600,8198400,7078700
+desktop_lookup.ops: median=6000 values=6000,6000,6000
+desktop_lookup.mean: median=9294 values=9294,9238,9527
+desktop_lookup.p50: median=7100 values=7100,7100,7100
+desktop_lookup.p99: median=9500 values=9500,9500,9500
+desktop_lookup.max: median=509300 values=492700,509300,555700
+desktop_reload.ops: median=9000 values=9000,9000,9000
+desktop_reload.mean: median=907654 values=907654,926351,902294
+desktop_reload.p50: median=866700 values=866700,873900,843000
+desktop_reload.p99: median=2033800 values=2018500,2132400,2033800
+desktop_reload.max: median=3124900 values=3124900,3651000,3097700
+fd_boundary.fd63: median=67700 values=95000,66500,67700
+fd_boundary.fd64: median=180500 values=222000,168600,180500
+fd_boundary.fd65: median=68900 values=72400,62900,68900
+fd_boundary.max_fd: median=3002 values=3002,3002,3002
+fd_boundary.first_fd: median=3 values=3,3,3
+mem.slab_before_kb: median=2624 values=2624,2624,2624
+mem.slab_peak_kb: median=7320 values=7320,7320,7320
+mem.slab_delta_kb: median=4696 values=4696,4696,4696
+mem.rss_before_kb: median=84 values=84,84,84
+mem.rss_peak_kb: median=116 values=116,116,116
+mem.rss_delta_kb: median=32 values=32,32,32
+
+raw logs:
+  desktop-3000-fork64-run1.log
+  desktop-3000-fork64-run2.log
+  desktop-3000-fork64-run3.log

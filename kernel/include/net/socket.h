@@ -192,7 +192,13 @@ void net_init(void);
 int  net_format_status(char *buf, size_t bufsz);
 
 int net_socket_create(int domain, int type, int protocol);
+/* Object-side creation for the Native ABI: returns a held open reference
+ * that is published as a handle, without allocating a Linux descriptor. */
+int net_socket_create_vfile(int domain, int type, int protocol,
+                            struct vfile **out_vf);
 int net_socketpair_create(int domain, int type, int protocol, int out_gfd[2]);
+int net_socketpair_create_vfile(int domain, int type, int protocol,
+                                struct vfile **out0, struct vfile **out1);
 int net_bind(int gfd, const void *addr, size_t addrlen);
 int net_connect(int gfd, const void *addr, size_t addrlen);
 int net_listen(int gfd, int backlog);
@@ -227,6 +233,9 @@ int net_bind_sock(struct net_socket *s, const void *addr, size_t addrlen);
 int net_connect_sock(struct net_socket *s, const void *addr, size_t addrlen);
 int net_listen_sock(struct net_socket *s, int backlog);
 int net_accept_sock(struct net_socket *s, void *addr, size_t *addrlen, int flags);
+/* Native-accept object variant: returns a held open reference, not an fd. */
+int net_accept_sock_vfile(struct net_socket *s, void *addr, size_t *addrlen,
+                          int flags, struct vfile **out_vf);
 int net_getsockname_sock(struct net_socket *s, void *addr, size_t *addrlen);
 int net_getpeername_sock(struct net_socket *s, void *addr, size_t *addrlen);
 int net_setsockopt_sock(struct net_socket *s, int level, int optname,
