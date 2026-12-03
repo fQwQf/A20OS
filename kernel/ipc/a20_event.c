@@ -141,6 +141,7 @@ static uint32_t *eventq_query_count(a20_eventq_t *eq,
 
 static void eventq_watch_added(a20_eventq_t *eq, const a20_watch_entry_t *watch)
 {
+    eq->watch_count++;
     uint32_t *count = eventq_query_count(eq, watch);
     if (count)
         (*count)++;
@@ -151,6 +152,8 @@ a20_watch_entry_t **a20_eventq_cancel_watches(a20_eventq_t *eq)
 
 void a20_eventq_watch_removed(a20_eventq_t *eq, const a20_watch_entry_t *watch)
 {
+    if (eq->watch_count)
+        eq->watch_count--;
     uint32_t *count = eventq_query_count(eq, watch);
     if (count)
         (*count)--;
@@ -235,24 +238,42 @@ static int64_t eventq_watch(a20_eventq_t *eq, a20_handle_t target_h, void *targe
     uint32_t idx = evq_hash_ptr(target_obj);
     uint64_t hash_flags = spin_lock_irqsave(&g_evq_hash_locks[idx]);
     uint64_t eq_flags = spin_lock_irqsave(&eq->lock);
-    a20_watch_entry_t *old = eq->watches;
-    while (old) {
-        if (old->target_object == target_obj && old->target_type == target_type) {
-            a20_eventq_watch_removed(eq, old);
-            old->event_mask = event_mask;
-            old->user_data = user_data;
-            old->target_handle = target_h;
-            old->flags = watch_flags;
-            memcpy(old->fs_prefix, w->fs_prefix, sizeof(old->fs_prefix));
-            eventq_watch_added(eq, old);
-            spin_unlock_irqrestore(&eq->lock, eq_flags);
-            spin_unlock_irqrestore(&g_evq_hash_locks[idx], hash_flags);
-            kfree(node);
-            kfree(w);
-            wait_queue_wake_all(&eq->waiters, 0, PROC_WAKE_EVENT);
-            return A20_OK;
+    /* Only watches on the same queue+object+type update in place.  The
+     * reverse bucket already indexes the object, so use it instead of walking
+     * the queue's whole watch list: a single queue with many distinct
+     * subscriptions would otherwise make each registration O(active_watches). */
+    a20_watch_entry_t *old = NULL;
+    if (eq->watch_count <= 4096) {
+        for (old = eq->watches; old; old = old->next) {
+            if (old->target_object == target_obj &&
+                old->target_type == target_type)
+                break;
         }
-        old = old->next;
+    } else {
+        for (a20_obj_watch_node_t *it = g_evq_hash[idx]; it; it = it->next) {
+            a20_watch_entry_t *candidate = it->entry;
+            if (candidate->owner_queue == eq &&
+                candidate->target_object == target_obj &&
+                candidate->target_type == target_type) {
+                old = candidate;
+                break;
+            }
+        }
+    }
+    if (old) {
+        a20_eventq_watch_removed(eq, old);
+        old->event_mask = event_mask;
+        old->user_data = user_data;
+        old->target_handle = target_h;
+        old->flags = watch_flags;
+        memcpy(old->fs_prefix, w->fs_prefix, sizeof(old->fs_prefix));
+        eventq_watch_added(eq, old);
+        spin_unlock_irqrestore(&eq->lock, eq_flags);
+        spin_unlock_irqrestore(&g_evq_hash_locks[idx], hash_flags);
+        kfree(node);
+        kfree(w);
+        wait_queue_wake_all(&eq->waiters, 0, PROC_WAKE_EVENT);
+        return A20_OK;
     }
 
     evq_hash_insert_locked(target_obj, w, node);

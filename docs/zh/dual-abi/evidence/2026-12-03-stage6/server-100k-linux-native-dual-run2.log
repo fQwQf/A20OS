@@ -143,7 +143,7 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [DRVMOD] loaded 'virtio-scsi.a20drv' id=2 base=0xffffffc081948000 size=24576 entry=0xffffffc08194b1b0
 [DRVMOD] loaded 'dw-sdio.a20drv' id=3 base=0xffffffc081960000 size=20480 entry=0xffffffc081963118
 [DRIVER] registered driver 'goldfish-rtc' (class=7)
-[GOLDFISH-RTC] probe ok: epoch_ns=1796251270273287000
+[GOLDFISH-RTC] probe ok: epoch_ns=1796265060270678000
 [UEVENT] add rtc/rtc0 devt=254:0 delivered=0
 [DRIVER] device 'rtc@101000' bound to driver 'goldfish-rtc'
 [GOLDFISH-RTC] driver registered in core: 0
@@ -170,7 +170,7 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [QUOTA-ISOLATION] PASS
 [EMFILE-SIDEEFFECT] PASS
 [SMP] qemu boot hart=0 topology=identity
-[SMP] 2/2 configured CPUs online (start wait 6352 ticks)
+[SMP] 2/2 configured CPUs online (start wait 11873 ticks)
 [IRQDBG] first S-ext claim irq_id=1
 [KSWAPD] background reclaimer started
 [INIT] System ready
@@ -213,9 +213,9 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [SHARE-EXEC-FAIL] PASS
 [SHARE-EXEC-SPLIT] PASS
 [SHARE-COPY] PASS
-[HT-DESTROY] ht=0xffffffc081b2c140 entries=0xffffffc081b54010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2b140 entries=0xffffffc081b54010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
 [EXEC-HANDOFF-ROLLBACK] PASS
-[HT-DESTROY] ht=0xffffffc081b2c140 entries=0xffffffc081b54010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2b140 entries=0xffffffc081b54010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
 [EXEC-HANDOFF-COMMIT] PASS
 [OPEN-EXCL] PASS
 [OPEN-TRUNC] PASS
@@ -241,16 +241,16 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [RES-HANDLE] PASS denied=1
 [RES-QUEUE] PASS delivered=2 dropped=1
 [RES-REG] PASS registered=1024 denied=1
-[HT-DESTROY] ht=0xffffffc081b2c040 entries=0xffffffc0bf280010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2b040 entries=0xffffffc0bf280010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
 [RES-ACCOUNT] PASS
 [RES-DOMAIN] PASS
-[HT-DESTROY] ht=0xffffffc081b2c340 entries=0xffffffc0bf2e8010 bitmap=0xffffffc0bfe23800 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2b340 entries=0xffffffc0bf204010 bitmap=0xffffffc0bfe235c0 cap=256 refs=0 pid=2
 [RES-BATCH] PASS
 [RES-SHARE] PASS
-[HT-DESTROY] ht=0xffffffc081b2c340 entries=0xffffffc0bf2e8010 bitmap=0xffffffc0bfe23800 cap=256 refs=0 pid=2
-[HT-DESTROY] ht=0xffffffc081b2cb40 entries=0xffffffc0bf380010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2b340 entries=0xffffffc0bf204010 bitmap=0xffffffc0bfe235c0 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2bb40 entries=0xffffffc0bf280010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
 [RES-INFLIGHT] PASS
-[HT-DESTROY] ht=0xffffffc081b2cb40 entries=0xffffffc0bf2e8010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
+[HT-DESTROY] ht=0xffffffc081b2bb40 entries=0xffffffc0bf204010 bitmap=0xffffffc0bfe237e0 cap=256 refs=0 pid=2
 [RES-EXEC-CLEAN] PASS
 [RES-EPOLL-CAP] PASS capacity=4 quota=4
 [RES-EPOLL-MEM] PASS capacity=32 quota=64 grow_fail=ENOMEM
@@ -264,13 +264,16 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [A100K-STAGE] eventq-create
 [A100K-STAGE] eventq-watch done
 [A100K-SETUP] targets=1000 linux_regs=100000 native_watches=100000 queues=100 ready_regs=1000 ready_bp=100
-[A100K-LINUX-REG] ops=100000 ns_total=59980331100 ns_mean=599803 p50_ub_ns=1048575 p99_ub_ns=2097151 sample_mean_ns=586977 sample_min_ns=4700 sample_max_ns=1890200 samples=4096 ops_per_sec=1667
-[A100K-NATIVE-REG] ops=100000 ns_total=783617800 ns_mean=7836 p50_ub_ns=8191 p99_ub_ns=32767 sample_mean_ns=7548 sample_min_ns=2300 sample_max_ns=148400 samples=4096 ops_per_sec=127613
-[A100K-LINUX-WAIT] ready=1000 scanned=100000 samples=5 ns_mean=17667340 p50_ub_ns=1048575 p99_ub_ns=134217727 events_per_sec=56601
-[A100K-NATIVE-WAIT] ready=1000 waits=100 scanned_per_wait=1000 ns_total=136144800 ns_mean=1361448 p50_ub_ns=2097151 p99_ub_ns=2097151 events_per_sec=7345
-[A100K-MEM] fd_setup_bytes=135823360 linux_epoll_bytes=17059840 linux_epoll_bytes_per_1k=170598 native_eventq_bytes=61865984 native_eventq_bytes_per_1k=618659 slab_epoll_delta=6403968 slab_native_delta=54434016
-[A100K-RESIZE] resizes=13 copy_bytes=9436032 capacity=100000 quota=100000 trigger_ns=478500
+[A100K-LINUX-REG] ops=100000 ns_total=79744507000 ns_mean=797445 p50_ub_ns=1048575 p99_ub_ns=2097151 sample_mean_ns=780608 sample_min_ns=5900 sample_max_ns=2804400 samples=4096 ops_per_sec=1254
+[A100K-NATIVE-REG] ops=100000 ns_total=844992400 ns_mean=8449 p50_ub_ns=8191 p99_ub_ns=16383 sample_mean_ns=6754 sample_min_ns=2300 sample_max_ns=219600 samples=4096 ops_per_sec=118344
+[A100K-LINUX-WAIT] ready=1000 scanned=100000 samples=5 ns_mean=19469640 p50_ub_ns=1048575 p99_ub_ns=134217727 events_per_sec=51362
+[A100K-NATIVE-WAIT] ready=1000 waits=100 scanned_per_wait=1000 ns_total=190127500 ns_mean=1901275 p50_ub_ns=2097151 p99_ub_ns=4194303 events_per_sec=5259
+[A100K-MEM] fd_setup_bytes=135954432 linux_epoll_bytes=16928768 linux_epoll_bytes_per_1k=169287 native_eventq_bytes=61865984 native_eventq_bytes_per_1k=618659 slab_epoll_delta=6403968 slab_native_delta=54430560
+[A100K-RESIZE] resizes=13 copy_bytes=9436032 capacity=100000 quota=100000 trigger_ns=421500
 [A100K-DUAL] linux_ready_per_wait=1000 native_ready_total=1000 linux_wait_count=5 native_wait_count=100
+[A100K-NATIVE-SINGLEQ-REG] ops=100000 ns_total=15275612500 ns_mean=152756 p50_ub_ns=262143 p99_ub_ns=524287 sample_mean_ns=154951 sample_min_ns=3500 sample_max_ns=790800 samples=4096 ops_per_sec=6546
+[A100K-NATIVE-SINGLEQ-WAIT] ready=1000 got=1000 unique=1000 ns_total=72400 events_per_sec=13812154
+[A100K-NATIVE-SINGLEQ-MEM] bytes=61997056 bytes_per_1k=619970
 [A100K-BENCH] PASS
 [DRIVERMGR] runtime driver manager init
 [DRIVERMGR] runtime store indexed: /bin/lib/drivers
@@ -278,9 +281,9 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [DRIVERMGR] /bin/lib/drivers/uinputd-rv.a20drv: device absent, user service idle
 [DRIVERMGR] /bin/lib/drivers/ubd-rv.a20drv: device absent, user service idle
 [DRIVERMGR] /bin/lib/drivers/rtcd-rv.a20drv: lifecycle supervised externally, recorded only
-[DRVMOD] loaded 'sdk-char-probe.a20drv' id=4 base=0xffffffc0bf282000 size=8192 entry=0xffffffc0bf28208c
-[DRVMOD] loaded 'audio-pcm-test.a20drv' id=5 base=0xffffffc0b7ebc000 size=8192 entry=0xffffffc0b7ebc2a8
-[DRVMOD] loaded 'sg2002-audio.a20drv' id=6 base=0xffffffc0bd4d8000 size=20480 entry=0xffffffc0bd4da9e4
+[DRVMOD] loaded 'sdk-char-probe.a20drv' id=4 base=0xffffffc0bf38a000 size=8192 entry=0xffffffc0bf38a08c
+[DRVMOD] loaded 'audio-pcm-test.a20drv' id=5 base=0xffffffc0bc8f8000 size=8192 entry=0xffffffc0bc8f82a8
+[DRVMOD] loaded 'sg2002-audio.a20drv' id=6 base=0xffffffc0bc8f0000 size=20480 entry=0xffffffc0bc8f29e4
 [DRIVER] registered driver 'sdk-char-probe' (class=1)
 [SDK-CHAR-PROBE] registered via Stable Driver SDK v1
 [AUDIO-PCM-TEST] inactive (no audio.pcm_test=1)
@@ -296,19 +299,19 @@ DRIVER_MEMORY: protected ram_ranges=2 firmware_ranges=0
 [INIT] opening /bin/init...
 [INIT] image: size=152448 fnv1a64=1fd2ad69b2f862ec class=2 machine=243 file-entry=0x112e0
 [INIT] loading ELF...
-[INIT] ELF loaded: entry=0x112e0 stack=0x3fc21000
+[INIT] ELF loaded: entry=0x112e0 stack=0x3fe79000
 [INIT] entry map: demand-paged flags=0x5b
-[INIT] user_sp=0x3fc20e60
+[INIT] user_sp=0x3fe78e60
 [MM] RISC-V ASID mask=0xffff bits=16
-[PROC] user task pid=1 entry=0x112e0 sp=0x3fc20e60 trap_sp=0x3fc20e60
-[INIT] user init created: pid=1 entry=0x112e0 sp=0x3fc20e60
+[PROC] user task pid=1 entry=0x112e0 sp=0x3fe78e60 trap_sp=0x3fe78e60
+[INIT] user init created: pid=1 entry=0x112e0 sp=0x3fe78e60
 [init] BusyBox user tools ready
 [LIBLINK] glibc lib dir not found
 [LIBLINK] musl lib dir not found
 [init] forking...
 [init] fork=0, calling execve sh
 [telnetd] listening on port 2323
-# [IRQDBG] S-ext trap with claim=0
+# [IRQDBG] uart top-half first run
 poweroff
 [SYNC] Saving file data...
 [SYNC] File data result=0 elapsed_ms=0

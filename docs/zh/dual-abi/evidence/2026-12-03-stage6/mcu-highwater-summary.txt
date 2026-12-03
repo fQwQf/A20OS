@@ -3,29 +3,39 @@ A20OS MCU stack/pool high-water benchmark summary
 three QEMU RV32IMC MCU boots, MCU_BENCH=1
 
 stack.size: median=3072 max=3072 values=3072,3072,3072
-stack.console: median=1848 max=1848 values=1848,1848,1848
+stack.console: median=2536 max=2536 values=2536,1848,2536
 stack.worker: median=1724 max=1724 values=1724,1724,1724
-stack.wake: median=1400 max=1400 values=1400,1400,1400
-heap.arena: median=132160 max=132160 values=132160,132160,132160
-heap.used: median=116512 max=116528 values=116512,116512,116528
-heap.peak: median=128880 max=128880 values=128880,128880,128880
-heap.free: median=15648 max=15648 values=15648,15648,15632
-heap.largest: median=6512 max=6544 values=6512,6512,6544
+stack.wake: median=1240 max=1400 values=552,1400,1240
+heap.arena: median=131392 max=131392 values=131392,131392,131392
+heap.used: median=116512 max=116528 values=116528,116512,116512
+heap.peak: median=128880 max=128896 values=128880,128896,128880
+heap.free: median=14880 max=14880 values=14864,14880,14880
+heap.largest: median=6512 max=6544 values=6544,6512,6512
 heap.alloc: median=174 max=174 values=174,174,174
 heap.free_calls: median=140 max=140 values=140,140,140
 heap.fail: median=0 max=0 values=0,0,0
 heap.backend_calls: median=0 max=0 values=0,0,0
 heap.backend_ok: median=0 max=0 values=0,0,0
-heap.worst_alloc_ticks: median=1 max=12 values=12,1,1
-sram.static: median=187328 max=187328 values=187328,187328,187328
-sram.heap_peak: median=128880 max=128880 values=128880,128880,128880
+heap.worst_alloc_ticks: median=1 max=1 values=1,0,1
+sram.static: median=188096 max=188096 values=188096,188096,188096
+sram.heap_peak: median=128880 max=128896 values=128880,128896,128880
 sram.reserved_stack: median=8192 max=8192 values=8192,8192,8192
-sram.peak: median=324400 max=324400 values=324400,324400,324400
+sram.peak: median=325168 max=325184 values=325168,325184,325168
 sram.budget: median=327680 max=327680 values=327680,327680,327680
-sram.headroom: median=3280 max=3280 values=3280,3280,3280
+sram.headroom: median=2512 max=2512 values=2512,2496,2512
 wake.iterations: median=100 max=100 values=100,100,100
-wake.worst_ticks: median=8 max=9 values=8,8,9
+wake.worst_ticks: median=7 max=8 values=8,7,4
 wake.timer_hz: median=1000 max=1000 values=1000,1000,1000
+pool.quota: median=16 max=16 values=16,16,16
+pool.cycles: median=3 max=3 values=3,3,3
+pool.fill_ok: median=1 max=1 values=1,1,1
+pool.fill_worst_ticks: median=0 max=1 values=1,0,0
+pool.drain_worst_ticks: median=0 max=0 values=0,0,0
+pool.fail_code: median=0 max=0 values=0,0,0
+pool.recycled_handle: median=0 max=0 values=0,0,0
+pool.file_rights: values=0x0,0x0,0x0
+pool.channel_rights: values=0x0,0x0,0x0
+pool.eventq_rights: values=0x0,0x0,0x0
 
 raw logs:
   mcu-highwater-run1.log

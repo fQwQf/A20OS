@@ -1,6 +1,6 @@
 
 A20OS RV32 M-mode MCU board=qemu-virt-riscv32-mcu
-[BOOT] scheduler initialized heap=109568 bytes
+[BOOT] scheduler initialized heap=108800 bytes
 A20OS CMSIS-RTOS2 experiments 4.1-4.9
 [4.1] thread create/join, osDelay
 [4.1] threadA step 1
@@ -19,7 +19,7 @@ A20OS CMSIS-RTOS2 experiments 4.1-4.9
 [4.1] threadB finished
 [4.1] PASS steps=5/5
 [4.2] counting semaphore producer/consumer
-[4.2] semaphore=0x80043a30
+[4.2] semaphore=0x80044a30
 [4.2] producer release 1 -> 0
 [4.2] consumer acquire 1 -> 0
 [4.2] producer release 2 -> 0
@@ -33,10 +33,11 @@ A20OS CMSIS-RTOS2 experiments 4.1-4.9
 [4.2] PASS taken=5 produced=5
 [4.3] one-shot and periodic timers
 [4.3] one-shot callback fired
-[MCU-BENCH] stack size=3072 console=1848 worker=1724 wake=1400
-[MCU-BENCH] heap arena=132160 used=116512 peak=128880 free=15648 largest=6512 alloc=174 free_calls=140 fail=0 backend_calls=0 backend_ok=0 worst_alloc_ticks=12
-[MCU-BENCH] sram static=187328 heap_peak=128880 reserved_stack=8192 peak=324400 budget=327680 headroom=3280
+[MCU-BENCH] stack size=3072 console=2536 worker=1724 wake=552
+[MCU-BENCH] heap arena=131392 used=116528 peak=128880 free=14864 largest=6544 alloc=174 free_calls=140 fail=0 backend_calls=0 backend_ok=0 worst_alloc_ticks=1
+[MCU-BENCH] sram static=188096 heap_peak=128880 reserved_stack=8192 peak=325168 budget=327680 headroom=2512
 [MCU-BENCH] wake iterations=100 worst_ticks=8 timer_hz=1000
+[MCU-BENCH] pool quota=16 cycles=3 fill_ok=1 fill_worst_ticks=1 drain_worst_ticks=0 fail_code=0 recycled_handle=0 file_rights=0x0 channel_rights=0x0 eventq_rights=0x0
 [MCU-BENCH] PASS
 A20OS MCU READY
 help: help info heap ticks tasks test reboot
@@ -68,16 +69,16 @@ a20> [4.3] PASS once=1 periodic=12
 [4.6] cross-thread suspend/resume
   CHECK FAILED: suspend worker created
 [4.7] osKernelSuspend tickless idle
-[4.7] PASS slept=15 elapsed=16
+[4.7] PASS slept=1 elapsed=2
 [4.8] latency measurement (raw cycle counter)
 [4.8] tick_hz=1000 raw_hz=1000000000 tick_cycles=1000000
-[4.8] delay_jitter_cycles min=1915740 avg=2786779 max=6346806
-[4.8] syscall_cycles min=156978 avg=3992054818 max=3183895616
-[4.8] PASS delay=6346806 syscall=3183895616
+[4.8] delay_jitter_cycles min=2228328 avg=2675926 max=3589146
+[4.8] syscall_cycles min=168986 avg=236624 max=1566968
+[4.8] PASS delay=3589146 syscall=1566968
 [4.9] PMP allow-list isolation
   CHECK FAILED: alloc allowed page
   CHECK FAILED: alloc victim page
 [4.9] FAIL allocate
 RESULT FAIL checks=54
-[DEMO] experiments 4.1-4.9: FAIL (checks=54, heap-free=9072)
-qemu-system-riscv32: terminating on signal 15 from pid 720421 (timeout)
+[DEMO] experiments 4.1-4.9: FAIL (checks=54, heap-free=1712)
+qemu-system-riscv32: terminating on signal 15 from pid 857926 (timeout)

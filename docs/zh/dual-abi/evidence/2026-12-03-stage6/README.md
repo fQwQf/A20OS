@@ -38,6 +38,20 @@ commit and all passed.  `post-commit-gates-661861e.txt` records the commit,
 submodule, marker lines and SHA256 of the four post-commit logs
 (`post-commit-661861e-*.log`).
 
+## Current-tree gate reruns
+
+`native-futex-smoke.log` is the `smoke-native-futex` boot after the spawn
+contract fixture was corrected.  The fixture had hard-coded argument version 3
+as "unknown", but the kernel admits v1-v7, so version 3 actually spawned a
+child and the probe reported `NATIVE_SPAWN_ERROR: 02`; probing version 8 now
+returns `INVALID_ARGUMENT` as intended.  The log contains `NATIVE_FILES:
+PASS`, `NATIVE_ATOMIC32: PASS` and `NATIVE_FUTEX: PASS`.
+
+`dual-abi-bench-100k-smoke.log` is the current-tree `smoke-dual-abi-bench-100k`
+gate boot with the three `[A100K-NATIVE-SINGLEQ-*]` markers added to the
+required set; it ends with `[A100K-BENCH] PASS`.  It is a gate run, not one of
+the three median samples in `server-100k-linux-native-dual-run*.log`.
+
 ## Configurations
 
 | group | kernel build | guest |
@@ -103,7 +117,12 @@ watching all 1000 pipes (100k watches).  Writing 10 pipes makes 1000
 registrations ready on each side (1%).  The benchmark calls the kernel
 eventpoll/eventq interfaces directly, bypassing syscall and Native
 handle-table decoding; fd publication still uses the real chunked fd table.
-Raw logs are `server-100k-linux-native-dual-run1.log` through `run3.log`.
+The same benchmark also creates one EventQ with 100000 distinct push-only
+synthetic objects, notifies 1000 of them and drains the ring once; this
+isolates the single-queue watch registry from the 65536-handle cap (the
+synthetic keys are never dereferenced).  Raw logs are
+`server-100k-linux-native-dual-run1.log` through `run3.log`; the
+`[A100K-NATIVE-SINGLEQ-*]` lines are in those same logs.
 P50/P99 values are upper bounds from a 64-bucket log2 histogram (individual
 samples are not retained); min/mean/max and the aggregate of the 4096 sampled
 registration costs are printed in each log.  `server-100k-summary.txt`
@@ -166,12 +185,16 @@ The MCU high-water benchmark uses the same RV32IMC board with `MCU_BENCH=1`
 `.kernel-build/riscv32-qemu-virt-riscv32-mcu-native-a60df9a519ea6302`).
 It paints every 3072-byte kernel stack with `0xA5`, scans the untouched tail
 after boot, records fixed-heap current/peak/largest-free and allocator
-counters, and runs a task that sleeps 100 times to measure wake overshoot.
-Three boots are in `mcu-highwater-run1.log` through `run3.log`; medians are
-in `mcu-highwater-summary.txt` and the benchmark ELF size in
-`mcu-highwater-footprint.txt`.  The `MCU_BENCH=1` demo still fails its
-pre-existing 54 checks; the production build fails the same 61 checks as
-before.
+counters, runs a task that sleeps 100 times to measure wake overshoot, and
+exercises the only handle pool this trimmed build exposes: quota 16 filled to
+`NO_SPACE`, drained, and recreated over three cycles.  The MCU profile has no
+`FILE`, `CHANNEL_ENDPOINT` or `EVENT_QUEUE` object type (rights are 0 in the
+raw log), so file/channel/subscription-pool workloads are explicitly absent,
+not silently skipped.  Three boots are in `mcu-highwater-run1.log` through
+`run3.log`; medians and the pool counters are in `mcu-highwater-summary.txt`
+and the benchmark ELF size in `mcu-highwater-footprint.txt`.  The
+`MCU_BENCH=1` demo still fails its pre-existing 54 checks; the production
+build fails the same 61 checks as before.
 
 ## Reproduction commands
 
