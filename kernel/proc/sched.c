@@ -2829,7 +2829,8 @@ static void context_switch_locked(task_t *next) {
     task_t *prev = proc_current();
     unsigned cpu = cpu_current_id();
     (void)sched_rt_throttled_local();
-    if (prev && prev != next) {
+    if (prev && prev != next &&
+        __atomic_load_n(&prev->sched_policy, __ATOMIC_RELAXED) == SCHED_RR) {
         uint64_t rr_flags = spin_lock_irqsave(&prev->park_lock);
         uint64_t end = timer_get_ticks();
         if (prev->cpu_run_start && end >= prev->cpu_run_start)
@@ -2838,7 +2839,8 @@ static void context_switch_locked(task_t *next) {
         (void)rt_rr_account_task(prev, now);
         spin_unlock_irqrestore(&prev->park_lock, rr_flags);
     }
-    if (next && next != prev) {
+    if (next && next != prev &&
+        __atomic_load_n(&next->sched_policy, __ATOMIC_RELAXED) == SCHED_RR) {
         uint64_t rr_flags = spin_lock_irqsave(&next->park_lock);
         next->cpu_run_start = timer_get_ticks();
         rt_rr_dispatch_task(next, now);

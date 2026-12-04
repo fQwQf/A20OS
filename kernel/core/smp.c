@@ -247,10 +247,26 @@ int smp_remote_tlb_flush(uint32_t logical_mask, uint64_t addr, uint64_t size)
                                  addr, size);
 }
 
+int smp_remote_tlb_flush_asid(uint32_t logical_mask, uint64_t addr,
+                              uint64_t size, uint32_t asid)
+{
+    const smp_platform_ops_t *ops = platform_ops();
+    if (!logical_mask)
+        return 0;
+    uint32_t online = logical_mask & smp_online_cpu_mask();
+    if (!online)
+        return 0;
+    if (ops && ops->remote_tlb_flush_asid)
+        return ops->remote_tlb_flush_asid(online, addr, size, asid);
+    if (!ops || !ops->remote_tlb_flush)
+        return -1;
+    return ops->remote_tlb_flush(online, addr, size);
+}
+
 int smp_remote_tlb_flush_supported(void)
 {
     const smp_platform_ops_t *ops = platform_ops();
-    return ops && ops->remote_tlb_flush;
+    return ops && (ops->remote_tlb_flush_asid || ops->remote_tlb_flush);
 }
 
 /*

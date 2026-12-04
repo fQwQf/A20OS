@@ -16,6 +16,14 @@
 #include "trap_frame.h"
 #include "firmware.h"
 
+uint32_t x86_64_pcid_alloc(void);
+void x86_64_pcid_release(uint32_t pcid);
+
+#define ARCH_MM_CONTEXT_ALLOC() x86_64_pcid_alloc()
+#define ARCH_MM_CONTEXT_RELEASE(asid) x86_64_pcid_release(asid)
+#define ARCH_MM_ADDRESS_SPACE_TOKEN(pgdir, asid) \
+    arch_make_cr3_pcid((pgdir), (asid))
+
 /* x86_64 does not save user FP state on syscall entry.  Fork must therefore
  * snapshot the live state while still in the syscall before the child is
  * first scheduled; copying the parent's saved task context could be stale. */
