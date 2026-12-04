@@ -6,16 +6,14 @@
  * PT_LOAD itself.  The absolute vvar address comes from the same shared
  * layout header used by the kernel mapper.
  *
- * Time math: ns = base_nsec + ((cntvct_el0 - base_cyc) * mult) >> 32, where
- * mult = (1e9 << 32) / counter_freq.  The product is 128-bit (mul/umulh) and
- * the seqlock retries while the kernel updates the anchor.  EL0 reads the
- * virtual counter (cntvct_el0); the kernel uses the physical counter
- * (cntpct_el0), which QEMU keeps identical (CNTVOFF_EL2 == 0).
+ * Split elapsed cycles into seconds and residual cycles before converting to
+ * nanoseconds, with the same rounding as the syscall at any uptime. EL0 reads the
+ * virtual counter (cntvct_el0) used by arch_wallclock_ticks() for the anchor.
  */
 #include "mm/vdso_layout.h"
 
     .equ VVAR_SEQ,   0
-    .equ VVAR_MULT,  8
+    .equ VVAR_FREQ, 48
     .equ VVAR_BOOT,  16
     .equ VVAR_RTCYC, 24
     .equ VVAR_RTSEC, 32
@@ -26,9 +24,31 @@
 
     .text
 
+/* x11 = frequency, x12:x13 = base time, x14 = base cycles.
+ * Return seconds in x2 and nanoseconds in x3. CNTFRQ_EL0 is 32-bit. */
+    .macro sample_time
+    isb
+    mrs     x15, cntvct_el0
+    sub     x15, x15, x14
+    udiv    x2, x15, x11
+    msub    x16, x2, x11, x15
+    movz    x17, #0xca00
+    movk    x17, #0x3b9a, lsl #16
+    mul     x16, x16, x17
+    udiv    x3, x16, x11
+    add     x3, x3, x13
+    add     x2, x2, x12
+    subs    x16, x3, x17
+    csel    x3, x16, x3, hs
+    cinc    x2, x2, hs
+    .endm
+
 /* int __vdso_clock_gettime(clockid_t w0, struct timespec *x1) */
     .globl __vdso_clock_gettime
     .type  __vdso_clock_gettime,%function
+    .globl __kernel_clock_gettime
+    .type  __kernel_clock_gettime,%function
+__kernel_clock_gettime:
 __vdso_clock_gettime:
     cmp     w0, #1
     b.hi    .Lcg_syscall
@@ -40,7 +60,7 @@ __vdso_clock_gettime:
     ldr     w10, [x9, #VVAR_SEQ]
     tbnz    w10, #0, .Lcg_retry
     dmb     ishld
-    ldr     x11, [x9, #VVAR_MULT]
+    ldr     x11, [x9, #VVAR_FREQ]
     cbz     w0, .Lcg_real
     mov     x12, #0
     mov     x13, #0
@@ -51,25 +71,13 @@ __vdso_clock_gettime:
     ldr     x12, [x9, #VVAR_RTSEC]
     ldr     x13, [x9, #VVAR_RTNS]
 .Lcg_calc:
-    mrs     x15, cntvct_el0
-    sub     x15, x15, x14
-    mul     x16, x15, x11
-    umulh   x17, x15, x11
-    lsr     x16, x16, #32
-    lsl     x17, x17, #32
-    orr     x16, x16, x17
-    add     x16, x16, x13
-    movz    x17, #0xca00
-    movk    x17, #0x3b9a, lsl #16
-    udiv    x18, x16, x17
-    msub    x19, x18, x17, x16
-    add     x18, x18, x12
+    sample_time
     dmb     ishld
-    ldr     w20, [x9, #VVAR_SEQ]
-    cmp     w20, w10
+    ldr     w4, [x9, #VVAR_SEQ]
+    cmp     w4, w10
     b.ne    .Lcg_retry
-    str     x18, [x1, #0]
-    str     x19, [x1, #8]
+    str     x2, [x1, #0]
+    str     x3, [x1, #8]
     mov     w0, #0
     ret
 .Lcg_syscall:
@@ -80,6 +88,9 @@ __vdso_clock_gettime:
 /* int __vdso_gettimeofday(struct timeval *x0, struct timezone *x1) */
     .globl __vdso_gettimeofday
     .type  __vdso_gettimeofday,%function
+    .globl __kernel_gettimeofday
+    .type  __kernel_gettimeofday,%function
+__kernel_gettimeofday:
 __vdso_gettimeofday:
     cbz     x0, .Lgt_tz
     movz    x9, #((A20_VVAR_VA >> 0) & 0xffff)
@@ -90,31 +101,19 @@ __vdso_gettimeofday:
     ldr     w10, [x9, #VVAR_SEQ]
     tbnz    w10, #0, .Lgt_retry
     dmb     ishld
-    ldr     x11, [x9, #VVAR_MULT]
+    ldr     x11, [x9, #VVAR_FREQ]
     ldr     x14, [x9, #VVAR_RTCYC]
     ldr     x12, [x9, #VVAR_RTSEC]
     ldr     x13, [x9, #VVAR_RTNS]
-    mrs     x15, cntvct_el0
-    sub     x15, x15, x14
-    mul     x16, x15, x11
-    umulh   x17, x15, x11
-    lsr     x16, x16, #32
-    lsl     x17, x17, #32
-    orr     x16, x16, x17
-    add     x16, x16, x13
-    movz    x17, #0xca00
-    movk    x17, #0x3b9a, lsl #16
-    udiv    x18, x16, x17
-    msub    x19, x18, x17, x16
-    add     x18, x18, x12
-    mov     x20, #1000
-    udiv    x19, x19, x20
+    sample_time
+    mov     x4, #1000
+    udiv    x3, x3, x4
     dmb     ishld
-    ldr     w21, [x9, #VVAR_SEQ]
-    cmp     w21, w10
+    ldr     w5, [x9, #VVAR_SEQ]
+    cmp     w5, w10
     b.ne    .Lgt_retry
-    str     x18, [x0, #0]
-    str     x19, [x0, #8]
+    str     x2, [x0, #0]
+    str     x3, [x0, #8]
 .Lgt_tz:
     cbz     x1, .Lgt_done
     str     wzr, [x1, #0]

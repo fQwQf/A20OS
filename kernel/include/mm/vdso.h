@@ -58,6 +58,7 @@ typedef struct a20_vvar {
     uint64_t rt_base_cyc;    /* realtime anchor: cycles */
     uint64_t rt_base_sec;    /* realtime anchor: seconds */
     uint64_t rt_base_nsec;   /* realtime anchor: nanoseconds */
+    uint64_t frequency;      /* counter ticks per second */
 } a20_vvar_t;
 
 #ifdef ARCH_HAS_VDSO
@@ -97,7 +98,14 @@ static inline vaddr_t vdso_auxv_ehdr(void) { return 0; }
  * counter is that TSC scaled to ARCH_TIMER_FREQ.  Declared for every arch
  * because timekeeping.c seeds its bases from them unconditionally.
  */
-uint64_t arch_vdso_counter(void);
+#ifdef CONFIG_X86_64
+uint64_t arch_vdso_anchor(uint64_t wallclock_ticks);
+#else
+static inline uint64_t arch_vdso_anchor(uint64_t wallclock_ticks)
+{
+    return wallclock_ticks;
+}
+#endif
 uint64_t arch_vdso_counter_freq(void);
 
 #endif

@@ -21,9 +21,8 @@ static uint64_t g_realtime_set_gen;
 /* Writer-writer mutual exclusion only.  Readers take no lock: the realtime
  * anchor is guarded by a seqlock (g_rt_seq odd while a writer is inside),
  * so every clock_gettime/gettimeofday in the kernel skips the lock convoy
- * the previous spinlock created on multi-core.  On 32-bit targets the u64
- * fields can tear, so readers additionally re-read the trio and retry on
- * any mismatch — a torn read can never be accepted. */
+ * the previous spinlock created on multi-core.  Readers sample the timer before validating
+ * the sequence so the anchor and counter belong to one generation. */
 static volatile uint32_t g_rt_seq;
 static spinlock_t g_timekeeping_lock = SPINLOCK_INIT;
 
@@ -77,9 +76,15 @@ static void ticks_to_timespec(uint64_t ticks, uint64_t ts[2]) {
 }
 
 void timekeeping_init(void) {
-    timekeeping_init_tick_scale(TICKS_PER_SEC);
-    g_boot_ticks = timer_get_ticks();
-    g_boot_cycles = arch_vdso_counter();
+    uint64_t frequency = TICKS_PER_SEC;
+#ifdef CONFIG_AARCH64
+    uint64_t virtual_frequency = arch_vdso_counter_freq();
+    if (virtual_frequency)
+        frequency = virtual_frequency;
+#endif
+    timekeeping_init_tick_scale(frequency);
+    g_boot_ticks = arch_wallclock_ticks();
+    g_boot_cycles = arch_vdso_anchor(g_boot_ticks);
 
     timekeeping_set_realtime(A20_BUILD_UNIX_TIME, 0);
 }
@@ -88,33 +93,33 @@ void timekeeping_init(void) {
  * mm_init rather than here (kernel/main.c call order). */
 void timekeeping_vdso_init(void) {
     vdso_init(g_boot_cycles, arch_vdso_counter_freq());
+    uint64_t flags = spin_lock_irqsave(&g_timekeeping_lock);
     vdso_sync_realtime(g_realtime_base_sec, g_realtime_base_nsec,
                        g_realtime_base_cycles);
+    spin_unlock_irqrestore(&g_timekeeping_lock, flags);
 }
 
 void timekeeping_get_monotonic(uint64_t ts[2]) {
-    ticks_to_timespec(timer_get_ticks() - g_boot_ticks, ts);
+    ticks_to_timespec(arch_wallclock_ticks() - g_boot_ticks, ts);
 }
 
 void timekeeping_get_realtime(uint64_t ts[2]) {
     uint32_t seq;
-    uint64_t base_ticks, base_sec, base_nsec;
-    do {
+    uint64_t base_ticks, base_sec, base_nsec, now;
+    for (;;) {
         seq = __atomic_load_n(&g_rt_seq, __ATOMIC_ACQUIRE);
+        if (seq & 1u)
+            continue;
         base_ticks = __atomic_load_n(&g_realtime_base_ticks, __ATOMIC_RELAXED);
         base_sec   = __atomic_load_n(&g_realtime_base_sec, __ATOMIC_RELAXED);
         base_nsec  = __atomic_load_n(&g_realtime_base_nsec, __ATOMIC_RELAXED);
-    } while ((seq & 1u) ||
-             seq != __atomic_load_n(&g_rt_seq, __ATOMIC_ACQUIRE) ||
-             base_ticks != __atomic_load_n(&g_realtime_base_ticks,
-                                           __ATOMIC_RELAXED) ||
-             base_sec   != __atomic_load_n(&g_realtime_base_sec,
-                                           __ATOMIC_RELAXED) ||
-             base_nsec  != __atomic_load_n(&g_realtime_base_nsec,
-                                           __ATOMIC_RELAXED));
-
+        now = arch_wallclock_ticks();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (seq == __atomic_load_n(&g_rt_seq, __ATOMIC_RELAXED))
+            break;
+    }
     uint64_t delta[2];
-    ticks_to_timespec(timer_get_ticks() - base_ticks, delta);
+    ticks_to_timespec(now - base_ticks, delta);
     ts[0] = base_sec + delta[0];
     ts[1] = base_nsec + delta[1];
     if (ts[1] >= 1000000000ULL) {
@@ -130,16 +135,17 @@ int timekeeping_set_realtime(uint64_t sec, uint64_t nsec) {
     }
     uint64_t flags = spin_lock_irqsave(&g_timekeeping_lock);
     __atomic_add_fetch(&g_rt_seq, 1, __ATOMIC_ACQUIRE);
-    g_realtime_base_ticks = timer_get_ticks();
-    g_realtime_base_cycles = arch_vdso_counter();
-    g_realtime_base_sec = sec;
-    g_realtime_base_nsec = nsec;
-    g_realtime_set_gen++;
+    uint64_t ticks = arch_wallclock_ticks();
+    __atomic_store_n(&g_realtime_base_ticks, ticks, __ATOMIC_RELAXED);
+    g_realtime_base_cycles = arch_vdso_anchor(ticks);
+    __atomic_store_n(&g_realtime_base_sec, sec, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_realtime_base_nsec, nsec, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_realtime_set_gen, 1, __ATOMIC_RELAXED);
+    /* Serialize both anchor publications. Two CPUs setting the clock must
+     * publish the same last writer to syscall and userspace readers. */
+    vdso_sync_realtime(sec, nsec, g_realtime_base_cycles);
     __atomic_add_fetch(&g_rt_seq, 1, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_timekeeping_lock, flags);
-    /* Keep the vDSO realtime anchor in sync (seqlock on the reader side);
-     * pass the recorded cycle so both paths agree bit for bit. */
-    vdso_sync_realtime(sec, nsec, g_realtime_base_cycles);
     return 0;
 }
 

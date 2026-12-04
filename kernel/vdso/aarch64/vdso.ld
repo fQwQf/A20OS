@@ -23,6 +23,8 @@ VERSION
     LINUX_2.6.39
     {
         global:
+            __kernel_clock_gettime;
+            __kernel_gettimeofday;
             __vdso_clock_gettime;
             __vdso_gettimeofday;
             __vdso_getcpu;

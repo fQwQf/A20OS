@@ -677,8 +677,9 @@ void timer_disable(void) {
     lapic_write(LAPIC_LVT_TIMER, lapic_read(LAPIC_LVT_TIMER) | LAPIC_LVT_MASKED);
 }
 
-uint64_t arch_vdso_counter(void)
+uint64_t arch_vdso_anchor(uint64_t wallclock_ticks)
 {
+    (void)wallclock_ticks;
     return read_tsc();
 }
 

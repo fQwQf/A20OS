@@ -3,6 +3,7 @@
 #include "core/defs.h"
 #include "core/cpu.h"
 #include "core/timer.h"
+#include "mm/vdso.h"
 #include "arch_timer_regs.h"
 
 /*
@@ -109,6 +110,13 @@ uint64_t aarch64_timer_freq(void) {
 }
 
 void timer_init(void) {
+#ifndef AARCH64_TIMER_ERRATUM_SUN50I_A64
+    /* EL0 reads CNTVCT for the vDSO. CNTKCTL is private to each CPU. */
+    uint64_t access;
+    __asm__ volatile("mrs %0, cntkctl_el1" : "=r"(access));
+    access |= 1ULL << 1; /* EL0VCTEN */
+    __asm__ volatile("msr cntkctl_el1, %0\n\tisb" :: "r"(access) : "memory");
+#endif
     timer_set_interval(TICKS_PER_SEC / 100);
     timer_enable();
 }
@@ -160,5 +168,27 @@ void timer_disable(void) {
 }
 
 #endif /* CONFIG_COOPERATIVE_BOOT */
+
+/* Counter anchors must use the virtual counter even on boards where the
+ * scheduler uses the physical timer: EL2 may install a virtual offset. */
+uint64_t arch_wallclock_ticks(void)
+{
+#if defined(CONFIG_COOPERATIVE_BOOT) || defined(AARCH64_TIMER_ERRATUM_SUN50I_A64)
+    return timer_get_ticks();
+#else
+    uint64_t cycles;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cycles) :: "memory");
+    return cycles;
+#endif
+}
+
+uint64_t arch_vdso_counter_freq(void)
+{
+#if defined(CONFIG_COOPERATIVE_BOOT) || defined(AARCH64_TIMER_ERRATUM_SUN50I_A64)
+    return 0;
+#else
+    return aarch64_timer_freq();
+#endif
+}
 
 #endif /* CONFIG_AARCH64 */
