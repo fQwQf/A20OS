@@ -142,6 +142,7 @@ install_pc_store = $(PYTHON) tools/drivers/package_pc_drivers.py --world "$(1)" 
 
 image-world: pkg-repo $(if $(GUI_MEDIA),pkg-media-overlay) $(if $(or $(SURFACE_RUNTIME_MODULES),$(PC_WORLD_STORE)),$(WORLD_DRIVER_PACKAGES)) $(RTW89_STATION_PACKAGE)
 	$(PYTHON) tools/pkg.py image-world --media "$(GUI_MEDIA)" --media-dir "$(GUI_MEDIA_DIR)" --media-overlay "$(GUI_MEDIA_OVERLAY)" \
+	--extra-overlay "$(PKG_EXTRA_OVERLAY)" \
 	--recipes "$(PKG_RECIPES)" --arch "$(PKG_ARCH)" --variant "$(PKG_VARIANT)" \
 	--build-dir "$(BUILD_DIR)" --out-dir "$(PKG_OUT_DIR)" \
 	--repo-dir "$(PKG_REPO_DIR)" --image-dir "$(PKG_IMAGE_DIR)" \
