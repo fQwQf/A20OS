@@ -33,6 +33,8 @@ typedef struct smp_platform_ops {
     void (*send_ipi)(const smp_cpu_desc_t *cpu, smp_ipi_reason_t reason);
     int (*remote_tlb_flush)(uint32_t logical_mask, uint64_t addr,
                             uint64_t size);
+    int (*remote_tlb_flush_asid)(uint32_t logical_mask, uint64_t addr,
+                                 uint64_t size, uint32_t asid);
     /* Per-CPU controller or firmware setup, run on the secondary CPU. */
     void (*secondary_init)(const smp_cpu_desc_t *cpu);
 } smp_platform_ops_t;
@@ -40,6 +42,8 @@ typedef struct smp_platform_ops {
 /* Send a reschedule IPI to an online logical CPU. */
 void smp_send_reschedule(unsigned cpu);
 int smp_remote_tlb_flush(uint32_t logical_mask, uint64_t addr, uint64_t size);
+int smp_remote_tlb_flush_asid(uint32_t logical_mask, uint64_t addr,
+                              uint64_t size, uint32_t asid);
 int smp_remote_tlb_flush_supported(void);
 
 /* membarrier(2) support: full memory barrier on every online CPU. */

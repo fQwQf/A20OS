@@ -820,6 +820,7 @@ void trap_init(void) {
     /* Supervisor-mode access/execution prevention, per CPU.  No-op on CPU
      * models that do not advertise the features (e.g. QEMU qemu64). */
     x86_64_enable_smep_smap();
+    x86_64_pcid_init_cpu();
 
     /* STAR: bits 47:32 = syscall CS=0x08 (SS=0x10); bits 63:48 = sysret
      * user CS=0x1b (SS=0x23).  We still return through iretq, but the MSR

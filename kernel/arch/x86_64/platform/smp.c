@@ -256,6 +256,7 @@ void x86_64_secondary_entry(unsigned cpu_id)
 
 struct tlb_flush_slot {
     uint32_t gen;
+    uint32_t asid;
     uint64_t addr;
     uint64_t size;
 };
@@ -264,6 +265,42 @@ static struct tlb_flush_slot tlb_flush_slots[CONFIG_NR_CPUS][TLB_FLUSH_SLOTS];
 static uint32_t tlb_flush_request[CONFIG_NR_CPUS];
 static uint32_t tlb_flush_ack[CONFIG_NR_CPUS];
 static spinlock_t tlb_flush_publish[CONFIG_NR_CPUS];
+
+static void x86_64_ipi_flush_slot(uint64_t addr, uint64_t size, uint32_t asid,
+                                  int slot_valid)
+{
+    uint32_t pcid = asid & 0xFFFU;
+    if (__atomic_load_n(&x86_64_pcid_enabled, __ATOMIC_ACQUIRE)) {
+        if (slot_valid && pcid != 0) {
+            if (size > 0 && size <= 32UL * PAGE_SIZE) {
+                uint64_t va = addr & ~(uint64_t)(PAGE_SIZE - 1);
+                uint64_t raw_end = addr + size;
+                uint64_t end = (raw_end < addr) ? ~(uint64_t)0 : ROUND_UP(raw_end, PAGE_SIZE);
+                if (end > va) {
+                    for (; va < end; va += PAGE_SIZE)
+                        x86_64_invpcid(0, pcid, va);
+                    return;
+                }
+            }
+            x86_64_invpcid(1, pcid, 0);
+            return;
+        }
+        x86_64_invpcid(3, 0, 0);
+        return;
+    }
+
+    if (slot_valid && size > 0 && size <= 32UL * PAGE_SIZE) {
+        uint64_t va = addr & ~(uint64_t)(PAGE_SIZE - 1);
+        uint64_t raw_end = addr + size;
+        uint64_t end = (raw_end < addr) ? ~(uint64_t)0 : ROUND_UP(raw_end, PAGE_SIZE);
+        if (end > va) {
+            for (; va < end; va += PAGE_SIZE)
+                arch_tlb_flush_page(va);
+            return;
+        }
+    }
+    arch_tlb_flush();
+}
 
 void x86_64_ipi_tlb_flush_handler(void)
 {
@@ -278,20 +315,7 @@ void x86_64_ipi_tlb_flush_handler(void)
         if ((int32_t)(ack - request) >= 0)
             break;
         /* Drain every generation the requester is still waiting for, the
-         * newest one included.  request is INCLUSIVE here: it is the range
-         * whose frame the unmap is about to release, so the loop has to
-         * invalidate it and only then stop.  Treating request as an exclusive
-         * bound skipped exactly that generation -- and since the unconfirmed
-         * generation is almost always 1, that made every remote single-page
-         * flush a no-op that still acknowledged the request, leaving the
-         * requester free to release a frame a remote CPU still had mapped
-         * writable.
-         *
-         * oldest is the first generation whose slot may already have been
-         * recycled away.  It is compared only when it is NOT request itself:
-         * when exactly TLB_FLUSH_SLOTS generations are outstanding, oldest and
-         * request are the same generation, and stopping there on the bound
-         * would skip the newest flush with no fallback left to catch it. */
+         * newest one included. */
         uint32_t gen = ack + 1;
         uint32_t oldest = ack + 1 + TLB_FLUSH_SLOTS;
         for (; gen != oldest || gen == request; gen++) {
@@ -299,31 +323,24 @@ void x86_64_ipi_tlb_flush_handler(void)
                 &tlb_flush_slots[cpu][gen & TLB_FLUSH_SLOT_MASK];
             uint64_t addr = __atomic_load_n(&slot->addr, __ATOMIC_RELAXED);
             uint64_t size = __atomic_load_n(&slot->size, __ATOMIC_RELAXED);
-            /* A single page is the common case -- every COW unmap and every PTE
-             * clear arrives here -- and invlpg costs a few cycles where a CR3
-             * reload also discards the whole user TLB.  A wider range would
-             * need a per-page loop to stay targeted, so it keeps the reload,
-             * which is correct at any size.  An unreadable slot means the
-             * range it belonged to has been recycled: reload everything. */
-            if (__atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) == gen &&
-                size == PAGE_SIZE)
-                arch_tlb_flush_page(addr);
-            else
-                arch_tlb_flush();
+            uint32_t asid = __atomic_load_n(&slot->asid, __ATOMIC_RELAXED);
+            int slot_valid =
+                __atomic_load_n(&slot->gen, __ATOMIC_ACQUIRE) == gen;
+            x86_64_ipi_flush_slot(addr, size, asid, slot_valid);
             if (gen == request)
                 break;
         }
         /* Reached oldest without ever reaching request: the ranges in between
-         * have been recycled, so one whole-TLB reload is the only correct
-         * answer.  Reaching request above leaves gen == request and skips it. */
+         * have been recycled, so one whole-TLB invalidation is the only safe
+         * answer. */
         if (gen != request)
             arch_tlb_flush();
         __atomic_store_n(&tlb_flush_ack[cpu], request, __ATOMIC_RELEASE);
     }
 }
 
-int x86_64_smp_remote_tlb_flush(uint32_t pending, uint64_t addr,
-                                uint64_t size)
+int x86_64_smp_remote_tlb_flush_asid(uint32_t pending, uint64_t addr,
+                                     uint64_t size, uint32_t asid)
 {
     uint32_t expected[CONFIG_NR_CPUS] = {0};
     uint64_t hw_id[CONFIG_NR_CPUS] = {0};
@@ -344,12 +361,12 @@ int x86_64_smp_remote_tlb_flush(uint32_t pending, uint64_t addr,
             __atomic_load_n(&tlb_flush_request[cpu], __ATOMIC_RELAXED) + 1;
         struct tlb_flush_slot *slot =
             &tlb_flush_slots[cpu][gen & TLB_FLUSH_SLOT_MASK];
-        /* Range before generation, generation before request, so a target that
-         * observes a new generation is guaranteed to observe the range that
-         * came with it.  The lock only serializes the publishers: it is held
-         * for four stores and never across the wait below. */
+        /* Range/ASID before generation, generation before request, so a target
+         * that observes a new generation observes the exact tuple that came
+         * with it.  The lock only serializes publishers for 5 stores. */
         __atomic_store_n(&slot->addr, addr, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->size, size, __ATOMIC_RELAXED);
+        __atomic_store_n(&slot->asid, asid, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->gen, gen, __ATOMIC_RELAXED);
         __atomic_store_n(&tlb_flush_request[cpu], gen, __ATOMIC_RELEASE);
         spin_unlock(&tlb_flush_publish[cpu]);
@@ -402,9 +419,15 @@ int x86_64_smp_remote_tlb_flush(uint32_t pending, uint64_t addr,
             cpu_relax();
         }
     }
-if (irqs_were_off)
-            arch_local_irq_disable();
+    if (irqs_were_off)
+        arch_local_irq_disable();
     return 0;
+}
+
+int x86_64_smp_remote_tlb_flush(uint32_t pending, uint64_t addr,
+                                uint64_t size)
+{
+    return x86_64_smp_remote_tlb_flush_asid(pending, addr, size, 0);
 }
 
 /*

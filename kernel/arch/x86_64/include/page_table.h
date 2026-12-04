@@ -93,6 +93,11 @@ static inline uint64_t arch_make_addr_space_token(void *pgdir) {
     return arch_make_satp(pgdir);
 }
 
+static inline uint64_t arch_make_cr3_pcid(void *pgdir, uint64_t pcid) {
+    return (((uint64_t)(uintptr_t)pgdir - PAGE_OFFSET) & ~0xFFFUL) |
+           (pcid & 0xFFFUL);
+}
+
 static inline uint64_t arch_pte_flags(uint64_t pte) {
     uint64_t flags = pte & 0xFFFUL;
     if (!(pte & PTE_NX))

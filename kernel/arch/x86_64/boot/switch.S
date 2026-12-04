@@ -86,10 +86,19 @@ __switch:
     movq  %rax, %gs:8           /* area.kstack_top = incoming stack top */
     movq  %rcx, %gs:0           /* area.task = incoming task */
 
-    /* Check if cr3 changed */
+    /* Check if cr3 changed; suppress TLB flush when switching into a tagged
+     * user PCID with hardware PCID enabled. */
     movq  %cr3, %r9
+    btrq  $63, %r9
     cmpq  %r9, %rsi
     je    1f
+    movabs $x86_64_pcid_enabled, %rax
+    cmpb  $0, (%rax)
+    je    2f
+    testq $0xfff, %rsi
+    jz    2f
+    btsq  $63, %rsi             /* CR3_NOFLUSH */
+2:
     movq  %rsi, %cr3
 1:
 

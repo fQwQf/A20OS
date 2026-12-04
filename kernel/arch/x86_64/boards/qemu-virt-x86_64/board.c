@@ -113,6 +113,7 @@ static const smp_platform_ops_t x86_64_smp_ops = {
     .send_ipi = x86_64_smp_send,
 #if CONFIG_NR_CPUS > 1
     .remote_tlb_flush = x86_64_smp_remote_tlb_flush,
+    .remote_tlb_flush_asid = x86_64_smp_remote_tlb_flush_asid,
 #endif
     .secondary_init = x86_64_smp_secondary,
 };
