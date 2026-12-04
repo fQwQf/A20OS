@@ -82,9 +82,8 @@ static int swap_out_task_pages(task_t *victim, int target_pages,
                 int eligible = pte_present(snapshot) && arch_pte_is_leaf(snapshot) &&
                                (snapshot & PTE_U) && pfn_valid(candidate);
                 if (eligible) {
-                    uint64_t pf = spin_lock_irqsave(&pfa.lock);
-                    eligible = pfa.meta[candidate].refcount == 1;
-                    spin_unlock_irqrestore(&pfa.lock, pf);
+                    eligible = __atomic_load_n(&pfa.meta[candidate].refcount,
+                                               __ATOMIC_ACQUIRE) == 1;
                 }
                 if (eligible) {
                     /* MM-04 stage 3: fail the slot allocation the way an

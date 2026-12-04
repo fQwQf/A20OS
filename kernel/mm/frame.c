@@ -83,11 +83,12 @@ pfa_t pfa;
  * metadata/refcount until handed to a caller, so the existing free/refcount
  * paths remain the sole authority when they are eventually released.
  */
-#define PFA_CPU_BATCH_PAGES 32
+#define PFA_CPU_BATCH_CAP    128
+#define PFA_CPU_BATCH_REFILL 32
 typedef struct pfa_cpu_page_batch {
-    pfn_t pages[PFA_CPU_BATCH_PAGES - 1];
+    pfn_t pages[PFA_CPU_BATCH_CAP];
     uint16_t count;
-    uint8_t _pad[2];
+    uint16_t _pad;
 } __attribute__((aligned(64))) pfa_cpu_page_batch_t;
 
 static pfa_cpu_page_batch_t g_pfa_cpu_batches[CONFIG_NR_CPUS];
@@ -612,6 +613,106 @@ pfn_t pfa_alloc_max(int order, uint64_t max_address)
     return result;
 }
 
+static void pfa_release_to_buddy_locked(pfn_t pfn, int actual_order) {
+    pfa.free_frames += (1u << actual_order);
+    const pfa_range_t *range = pfa_range_for_pfn(pfn);
+    if (!range)
+        return;
+
+    while (actual_order < MAX_ORDER) {
+        pfn_t buddy = pfa_buddy_pfn(pfn, actual_order, range);
+        if (buddy == PFN_NONE) break;
+        if (pfa.meta[buddy].flags != FRAME_F_FREE) break;
+        if (pfa.meta[buddy].order != (uint8_t)actual_order) break;
+        /* Stale metadata of a former block head keeps flags=FREE/order after
+         * its frame was merged into a larger block or allocated (fl_remove
+         * and the sub-page clearing loop deliberately skip FREE frames).
+         * Only a frame actually sitting on this order's free list may be
+         * merged out of it — everything else must stop the merge. */
+        if (!PFA_FREEMAP_TEST(buddy)) break;
+        int buddy_dirty = 0;
+        for (pfn_t i = buddy + 1; i < buddy + (1u << actual_order); i++) {
+            if (i >= pfa.total_frames) break;
+            if (__atomic_load_n(&pfa.meta[i].refcount, __ATOMIC_RELAXED) > 0 ||
+                PFA_FREEMAP_TEST(i)) {
+                buddy_dirty = 1;
+                break;
+            }
+        }
+        if (buddy_dirty) break;
+
+        fl_remove(buddy, actual_order);
+        pfn = (pfn < buddy) ? pfn : buddy;
+        actual_order++;
+    }
+
+    pfa.meta[pfn].flags = FRAME_F_FREE;
+    __atomic_store_n(&pfa.meta[pfn].refcount, 0, __ATOMIC_RELAXED);
+    pfa.meta[pfn].order = (uint8_t)actual_order;
+    pfa.meta[pfn].prev = PFN_NONE;
+    pfa.meta[pfn].next = PFN_NONE;
+
+    /* When a multi-page block is released, clear the per-subpage metadata so a
+     * buddy merge can still combine correctly.  Two guards:
+     * - skip pages still in use (refcount > 0), so the clear loop that follows
+     *   a merge cannot overwrite the metadata of an independently allocated
+     *   page;
+     * - skip pages already on a free list (flags == FRAME_F_FREE), so clearing
+     *   the prev/next links cannot corrupt the free list. */
+    for (pfn_t i = pfn + 1; i < pfn + (1u << actual_order); i++) {
+        if (i >= pfa.total_frames) break;
+        if (__atomic_load_n(&pfa.meta[i].refcount, __ATOMIC_RELAXED) > 0) continue;
+        if (pfa.meta[i].flags == FRAME_F_FREE) continue;
+        pfa.meta[i].flags = FRAME_F_FREE;
+        __atomic_store_n(&pfa.meta[i].refcount, 0, __ATOMIC_RELAXED);
+        pfa.meta[i].order = 0;
+        pfa.meta[i].prev = PFN_NONE;
+        pfa.meta[i].next = PFN_NONE;
+    }
+
+    fl_push_clean(pfn, actual_order);
+}
+
+static void pfa_cpu_batch_drain_locked(pfa_cpu_page_batch_t *batch,
+                                       uint16_t drain_count) {
+    while (drain_count && batch->count) {
+        pfn_t p = batch->pages[--batch->count];
+        __atomic_store_n(&pfa.meta[p].refcount, 0, __ATOMIC_RELEASE);
+        pfa_release_to_buddy_locked(p, 0);
+        drain_count--;
+    }
+}
+
+static void pfa_lock_for_batch(void) {
+    uint64_t plock_flags;
+    if (!spin_trylock_irqsave(&pfa.lock, &plock_flags)) {
+        a20_perf_count(A20_PERF_MM_PFA_LOCK_CONTENDED);
+        spin_lock(&pfa.lock);
+    }
+    a20_perf_count(A20_PERF_MM_PFA_LOCK_ACQUIRES);
+}
+
+static void pfa_put_order0_local(pfn_t pfn) {
+    uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
+    arch_local_irq_disable();
+    unsigned cpu = arch_current_cpu_id();
+    if (cpu >= CONFIG_NR_CPUS)
+        cpu = 0;
+    pfa_cpu_page_batch_t *batch = &g_pfa_cpu_batches[cpu];
+    if (batch->count < PFA_CPU_BATCH_CAP) {
+        batch->pages[batch->count++] = pfn;
+        if (irq_flags)
+            arch_local_irq_enable();
+        return;
+    }
+    pfa_lock_for_batch();
+    pfa_cpu_batch_drain_locked(batch, PFA_CPU_BATCH_CAP / 2);
+    batch->pages[batch->count++] = pfn;
+    spin_unlock(&pfa.lock);
+    if (irq_flags)
+        arch_local_irq_enable();
+}
+
 pfn_t pfa_alloc_flags(int order, int can_reclaim) {
     if (order < 0 || order > MAX_ORDER) return PFN_NONE;
 
@@ -631,15 +732,13 @@ pfn_t pfa_alloc_flags(int order, int can_reclaim) {
                 return result;
             }
 
-            uint64_t plock_flags;
-            if (!spin_trylock_irqsave(&pfa.lock, &plock_flags)) {
-                a20_perf_count(A20_PERF_MM_PFA_LOCK_CONTENDED);
-                spin_lock(&pfa.lock);
-            }
-            a20_perf_count(A20_PERF_MM_PFA_LOCK_ACQUIRES);
+            pfa_lock_for_batch();
             pfn_t result = pfa_alloc_from_buddy(0);
             if (result != PFN_NONE) {
-                while (batch->count < PFA_CPU_BATCH_PAGES - 1) {
+                uint16_t want = PFA_CPU_BATCH_REFILL - 1;
+                if (want > PFA_CPU_BATCH_CAP)
+                    want = PFA_CPU_BATCH_CAP;
+                while (batch->count < want) {
                     pfn_t extra = pfa_alloc_from_buddy(0);
                     if (extra == PFN_NONE)
                         break;
@@ -663,13 +762,25 @@ pfn_t pfa_alloc_flags(int order, int can_reclaim) {
 
     int retries = 0;
     while (retries < 2) {
-        uint64_t flags = spin_lock_irqsave(&pfa.lock);
+        uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
+        arch_local_irq_disable();
+        unsigned cpu = arch_current_cpu_id();
+        if (cpu >= CONFIG_NR_CPUS)
+            cpu = 0;
+        pfa_lock_for_batch();
         pfn_t result = pfa_alloc_from_buddy(order);
-        if (result != PFN_NONE) {
-            spin_unlock_irqrestore(&pfa.lock, flags);
-            return result;
+        if (result == PFN_NONE) {
+            pfa_cpu_page_batch_t *batch = &g_pfa_cpu_batches[cpu];
+            if (batch->count) {
+                pfa_cpu_batch_drain_locked(batch, batch->count);
+                result = pfa_alloc_from_buddy(order);
+            }
         }
-        spin_unlock_irqrestore(&pfa.lock, flags);
+        spin_unlock(&pfa.lock);
+        if (irq_flags)
+            arch_local_irq_enable();
+        if (result != PFN_NONE)
+            return result;
 
         if (retries == 0) {
             if (can_reclaim && oom_try_reclaim()) {
@@ -688,17 +799,27 @@ pfn_t pfa_alloc(int order) { return pfa_alloc_flags(order, 1); }
 void pfa_free(pfn_t pfn, int order) {
     if (pfn >= pfa.total_frames) return;
 
+    if (order == 0 &&
+        pfa.meta[pfn].flags == FRAME_F_ALLOC &&
+        pfa.meta[pfn].order == 0 &&
+        __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) == 1) {
+        frame_trace(pfn);
+        pfa_put_order0_local(pfn);
+        return;
+    }
+
     uint64_t flags = spin_lock_irqsave(&pfa.lock);
 
     /* Premature-free detector: a frame whose refcount exceeds one still
      * has an outstanding reference besides the caller asking to free it.
      * Freeing it now would create a use-after-free for the remaining
      * holders -- report loudly instead of silently corrupting state. */
-    if (pfa.meta[pfn].flags == FRAME_F_ALLOC && pfa.meta[pfn].refcount > 1) {
+    uint16_t rc = __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE);
+    if (pfa.meta[pfn].flags == FRAME_F_ALLOC && rc > 1) {
         printf("[PFA PREMATURE-FREE] pfn=%lu order=%d refcount=%u "
                "flags=0x%x cpu=%u\n",
-               (unsigned long)pfn, order,
-               pfa.meta[pfn].refcount, pfa.meta[pfn].flags,
+               (unsigned long)pfn, order, rc,
+               pfa.meta[pfn].flags,
                cpu_current_id());
         panic("pfa: premature free of referenced frame");
     }
@@ -714,66 +835,9 @@ void pfa_free(pfn_t pfn, int order) {
      * before buddy selection so that, when the lower buddy becomes the
      * merged head, fl_push_clean() does not leave the released half marked
      * as independently live. */
-    pfa.meta[pfn].refcount = 0;
+    __atomic_store_n(&pfa.meta[pfn].refcount, 0, __ATOMIC_RELEASE);
     frame_trace(pfn);
-    pfa.free_frames += (1u << actual_order);
-    const pfa_range_t *range = pfa_range_for_pfn(pfn);
-    if (!range) {
-        spin_unlock_irqrestore(&pfa.lock, flags);
-        return;
-    }
-
-    while (actual_order < MAX_ORDER) {
-        pfn_t buddy = pfa_buddy_pfn(pfn, actual_order, range);
-        if (buddy == PFN_NONE) break;
-        if (pfa.meta[buddy].flags != FRAME_F_FREE) break;
-        if (pfa.meta[buddy].order != (uint8_t)actual_order) break;
-        /* Stale metadata of a former block head keeps flags=FREE/order after
-         * its frame was merged into a larger block or allocated (fl_remove
-         * and the sub-page clearing loop deliberately skip FREE frames).
-         * Only a frame actually sitting on this order's free list may be
-         * merged out of it — everything else must stop the merge. */
-        if (!PFA_FREEMAP_TEST(buddy)) break;
-        int buddy_dirty = 0;
-        for (pfn_t i = buddy + 1; i < buddy + (1u << actual_order); i++) {
-            if (i >= pfa.total_frames) break;
-            if (pfa.meta[i].refcount > 0 || PFA_FREEMAP_TEST(i)) {
-                buddy_dirty = 1;
-                break;
-            }
-        }
-        if (buddy_dirty) break;
-
-        fl_remove(buddy, actual_order);
-        pfn = (pfn < buddy) ? pfn : buddy;
-        actual_order++;
-    }
-
-    pfa.meta[pfn].flags = FRAME_F_FREE;
-    pfa.meta[pfn].refcount = 0;
-    pfa.meta[pfn].order = (uint8_t)actual_order;
-    pfa.meta[pfn].prev = PFN_NONE;
-    pfa.meta[pfn].next = PFN_NONE;
-
-    /* When a multi-page block is released, clear the per-subpage metadata so a
-     * buddy merge can still combine correctly.  Two guards:
-     * - skip pages still in use (refcount > 0), so the clear loop that follows
-     *   a merge cannot overwrite the metadata of an independently allocated
-     *   page;
-     * - skip pages already on a free list (flags == FRAME_F_FREE), so clearing
-     *   the prev/next links cannot corrupt the free list. */
-    for (pfn_t i = pfn + 1; i < pfn + (1u << actual_order); i++) {
-        if (i >= pfa.total_frames) break;
-        if (pfa.meta[i].refcount > 0) continue;
-        if (pfa.meta[i].flags == FRAME_F_FREE) continue;
-        pfa.meta[i].flags    = FRAME_F_FREE;
-        pfa.meta[i].refcount = 0;
-        pfa.meta[i].order    = 0;
-        pfa.meta[i].prev     = PFN_NONE;
-        pfa.meta[i].next     = PFN_NONE;
-    }
-
-    fl_push_clean(pfn, actual_order);
+    pfa_release_to_buddy_locked(pfn, actual_order);
     spin_unlock_irqrestore(&pfa.lock, flags);
 }
 
@@ -888,20 +952,39 @@ int pfa_audit_lists(void)
     return errors;
 }
 
-static void frame_get_locked(pfn_t pfn) {
+static void frame_get_atomic(pfn_t pfn) {
     /* A zero-refcount frame is free or unowned: taking a reference on it
      * means the caller found it through a dangling PTE/stale bookkeeping.
      * Resurrecting it here would later surface as a double free or as a
      * bogus buddy merge against stale metadata — fail loudly instead. */
-    if (pfa.meta[pfn].refcount == 0) {
-        printf("[PFA GET-FREE] pfn=%lu flags=0x%x order=%u pid=%d ra=%p cpu=%u\n",
-               (unsigned long)pfn, pfa.meta[pfn].flags, pfa.meta[pfn].order,
-               proc_current() ? proc_task_pid(proc_current()) : -1,
-               (void *)__builtin_return_address(0), cpu_current_id());
-        frame_trace_dump_pfn(pfn);
-        panic("pfa: frame_get on unreferenced frame");
+    uint16_t cur = __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur == 0) {
+            printf("[PFA GET-FREE] pfn=%lu flags=0x%x order=%u pid=%d ra=%p cpu=%u\n",
+                   (unsigned long)pfn, pfa.meta[pfn].flags, pfa.meta[pfn].order,
+                   proc_current() ? proc_task_pid(proc_current()) : -1,
+                   (void *)__builtin_return_address(0), cpu_current_id());
+            frame_trace_dump_pfn(pfn);
+            panic("pfa: frame_get on unreferenced frame");
+        }
+        if (__atomic_compare_exchange_n(&pfa.meta[pfn].refcount, &cur,
+                                        (uint16_t)(cur + 1), 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
     }
-    pfa.meta[pfn].refcount++;
+}
+
+int pfa_can_split_allocated(pfn_t head, int order)
+{
+    if (order <= 0 || order > MAX_ORDER)
+        return 0;
+    const pfa_range_t *range = pfa_range_for_pfn(head);
+    pfn_t count = 1u << order;
+    if (!range || count > range->end_pfn - head)
+        return 0;
+    return pfa.meta[head].flags == FRAME_F_ALLOC &&
+           pfa.meta[head].order == (uint8_t)order &&
+           __atomic_load_n(&pfa.meta[head].refcount, __ATOMIC_ACQUIRE) == 1;
 }
 
 int pfa_split_allocated(pfn_t head, int order)
@@ -913,20 +996,21 @@ int pfa_split_allocated(pfn_t head, int order)
     if (!range || count > range->end_pfn - head)
         return -1;
     uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    if (pfa.meta[head].order != order || pfa.meta[head].refcount != 1) {
+    if (pfa.meta[head].order != order ||
+        __atomic_load_n(&pfa.meta[head].refcount, __ATOMIC_ACQUIRE) != 1) {
         spin_unlock_irqrestore(&pfa.lock, flags);
         return -1;
     }
     for (pfn_t i = 0; i < count; i++) {
         if (pfa.meta[head + i].flags != FRAME_F_ALLOC ||
-            (i && pfa.meta[head + i].refcount)) {
+            (i && __atomic_load_n(&pfa.meta[head + i].refcount, __ATOMIC_ACQUIRE))) {
             spin_unlock_irqrestore(&pfa.lock, flags);
             return -1;
         }
     }
     for (pfn_t i = 0; i < count; i++) {
         pfa.meta[head + i].order = 0;
-        pfa.meta[head + i].refcount = 1;
+        __atomic_store_n(&pfa.meta[head + i].refcount, 1, __ATOMIC_RELEASE);
     }
     spin_unlock_irqrestore(&pfa.lock, flags);
     return 0;
@@ -934,115 +1018,105 @@ int pfa_split_allocated(pfn_t head, int order)
 
 void frame_get(pfn_t pfn) {
     if (!pfn_valid(pfn)) return;
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    frame_get_locked(pfn);
-    spin_unlock_irqrestore(&pfa.lock, flags);
+    frame_get_atomic(pfn);
 }
 
-/* Retain a bounded set of already-owned frames under one allocator lock.
+/* Retain a bounded set of already-owned frames without taking pfa.lock.
  * As with frame_get(), invalid PFNs are skipped. Callers requiring a complete
  * batch must own valid mappings/references and prevalidate every PFN first;
  * runtime PFA ranges are stable. A valid but unreferenced PFN still triggers
- * frame_get_locked()'s panic diagnostic, not a recoverable batch failure. */
+ * frame_get_atomic()'s panic diagnostic, not a recoverable batch failure. */
 void frame_get_many(const pfn_t *pfns, size_t count) {
     if (!pfns || !count) return;
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
     for (size_t i = 0; i < count; i++) {
         if (pfn_valid(pfns[i]))
-            frame_get_locked(pfns[i]);
+            frame_get_atomic(pfns[i]);
     }
-    spin_unlock_irqrestore(&pfa.lock, flags);
 }
 
-/*
- * frame_put_locked — the refcount decrement and buddy merge core.  The
- * caller already holds pfa.lock with IRQs disabled.  Split out so batched
- * frees (mm_tlb_invalidate_finish's deferred-frame drain and munmap) take
- * the global lock once per batch instead of once per page: under parallel
- * compile workloads, munmap/exit of large arenas frees thousands of pages
- * and the per-page lock acquisition serialized all vCPUs.
- */
-static void frame_put_locked(pfn_t pfn) {
-    if (pfa.meta[pfn].refcount > 0 && --pfa.meta[pfn].refcount == 0) {
-        frame_trace(pfn);
-        /* The refcount reached zero, so release it right here (the core of
-         * pfa_free is inlined) rather than dropping the lock and then calling
-         * pfa_free, which would open a race window. */
-        int actual_order = (int)pfa.meta[pfn].order;
-        if (actual_order < 0 || actual_order > MAX_ORDER) {
-            return;
-        }
-        pfa.free_frames += (1u << actual_order);
-        const pfa_range_t *range = pfa_range_for_pfn(pfn);
-        if (!range) {
-            return;
-        }
-        while (actual_order < MAX_ORDER) {
-            pfn_t buddy = pfa_buddy_pfn(pfn, actual_order, range);
-            if (buddy == PFN_NONE) break;
-            if (pfa.meta[buddy].flags != FRAME_F_FREE) break;
-            if (pfa.meta[buddy].order != (uint8_t)actual_order) break;
-            /* See pfa_free: only a frame actually on this order's free list
-             * (freemap bit set) may be merged out of it; stale FREE metadata
-             * of a former block head must stop the merge. */
-            if (!PFA_FREEMAP_TEST(buddy)) break;
-            int buddy_dirty = 0;
-            for (pfn_t i = buddy + 1; i < buddy + (1u << actual_order); i++) {
-                if (i >= pfa.total_frames) break;
-                if (pfa.meta[i].refcount > 0 || PFA_FREEMAP_TEST(i)) {
-                    buddy_dirty = 1;
-                    break;
-                }
-            }
-            if (buddy_dirty) break;
-            fl_remove(buddy, actual_order);
-            pfn = (pfn < buddy) ? pfn : buddy;
-            actual_order++;
-        }
-        pfa.meta[pfn].flags    = FRAME_F_FREE;
-        pfa.meta[pfn].refcount = 0;
-        pfa.meta[pfn].order    = (uint8_t)actual_order;
-        pfa.meta[pfn].prev     = PFN_NONE;
-        pfa.meta[pfn].next     = PFN_NONE;
-        for (pfn_t i = pfn + 1; i < pfn + (1u << actual_order); i++) {
-            if (i >= pfa.total_frames) break;
-            if (pfa.meta[i].refcount > 0) continue;
-            if (pfa.meta[i].flags == FRAME_F_FREE) continue;
-            pfa.meta[i].flags    = FRAME_F_FREE;
-            pfa.meta[i].refcount = 0;
-            pfa.meta[i].order    = 0;
-            pfa.meta[i].prev     = PFN_NONE;
-            pfa.meta[i].next     = PFN_NONE;
-        }
-        fl_push_clean(pfn, actual_order);
-        return;
+/* Atomically drop one frame reference; returns 1 if this caller dropped the
+ * final reference (now exclusively owning the zero-refcount frame), 0 else. */
+static inline int frame_dec_to_zero(pfn_t pfn) {
+    uint16_t cur = __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur == 0)
+            return 0;
+        if (__atomic_compare_exchange_n(&pfa.meta[pfn].refcount, &cur,
+                                        (uint16_t)(cur - 1), 1,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return cur == 1;
     }
 }
 
 void frame_put(pfn_t pfn) {
     if (!pfn_valid(pfn)) return;
+    if (!frame_dec_to_zero(pfn))
+        return;
+
+    frame_trace(pfn);
+    if (pfa.meta[pfn].flags == FRAME_F_ALLOC && pfa.meta[pfn].order == 0) {
+        __atomic_store_n(&pfa.meta[pfn].refcount, 1, __ATOMIC_RELAXED);
+        pfa_put_order0_local(pfn);
+        return;
+    }
+
     uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    frame_put_locked(pfn);
+    int actual_order = (int)pfa.meta[pfn].order;
+    if (actual_order >= 0 && actual_order <= MAX_ORDER)
+        pfa_release_to_buddy_locked(pfn, actual_order);
     spin_unlock_irqrestore(&pfa.lock, flags);
 }
 
 void frame_put_many(const pfn_t *pfns, size_t count) {
-    if (!pfns) return;
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
+    if (!pfns || !count) return;
+    pfn_t slow[64];
+    size_t slow_count = 0;
+
     for (size_t i = 0; i < count; i++) {
-        if (pfn_valid(pfns[i]))
-            frame_put_locked(pfns[i]);
+        pfn_t pfn = pfns[i];
+        if (!pfn_valid(pfn))
+            continue;
+        if (!frame_dec_to_zero(pfn))
+            continue;
+        frame_trace(pfn);
+        if (pfa.meta[pfn].flags == FRAME_F_ALLOC && pfa.meta[pfn].order == 0) {
+            __atomic_store_n(&pfa.meta[pfn].refcount, 1, __ATOMIC_RELAXED);
+            pfa_put_order0_local(pfn);
+        } else {
+            slow[slow_count++] = pfn;
+            if (slow_count == ARRAY_SIZE(slow)) {
+                uint64_t flags = spin_lock_irqsave(&pfa.lock);
+                for (size_t j = 0; j < slow_count; j++) {
+                    int o = (int)pfa.meta[slow[j]].order;
+                    if (o >= 0 && o <= MAX_ORDER)
+                        pfa_release_to_buddy_locked(slow[j], o);
+                }
+                spin_unlock_irqrestore(&pfa.lock, flags);
+                slow_count = 0;
+            }
+        }
     }
-    spin_unlock_irqrestore(&pfa.lock, flags);
+
+    if (slow_count) {
+        uint64_t flags = spin_lock_irqsave(&pfa.lock);
+        for (size_t j = 0; j < slow_count; j++) {
+            int o = (int)pfa.meta[slow[j]].order;
+            if (o >= 0 && o <= MAX_ORDER)
+                pfa_release_to_buddy_locked(slow[j], o);
+        }
+        spin_unlock_irqrestore(&pfa.lock, flags);
+    }
 }
 
 /* pfa_t documents lock as protecting every mutable field above free_frames, so
- * read it under pfa.lock.  oom.c samples this on the reclaim path, where a torn
- * read would mis-size the reclaim batch and drive an OOM kill loop. */
+ * read it under pfa.lock.  Include the per-CPU order-0 caches, which hold
+ * already-taken frames ready for immediate local allocation. */
 size_t pfa_free_count(void) {
     uint64_t flags = spin_lock_irqsave(&pfa.lock);
     size_t n = pfa.free_frames;
     spin_unlock_irqrestore(&pfa.lock, flags);
+    for (unsigned c = 0; c < CONFIG_NR_CPUS; c++)
+        n += __atomic_load_n(&g_pfa_cpu_batches[c].count, __ATOMIC_RELAXED);
     return n;
 }
 

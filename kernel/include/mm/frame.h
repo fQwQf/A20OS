@@ -129,6 +129,7 @@ void   pfa_free_page(pfn_t pfn);
  * order-0 owning references. No allocation or change to free-page counts.
  * Returns 0, or -1 without mutation on invalid/shared ownership. Caller must
  * then release each page with frame_put(), never free the original block. */
+int    pfa_can_split_allocated(pfn_t head, int order);
 int    pfa_split_allocated(pfn_t head, int order);
 void   frame_get(pfn_t pfn);
 /* Like frame_get(), invalid PFNs are skipped. Callers needing complete-batch
