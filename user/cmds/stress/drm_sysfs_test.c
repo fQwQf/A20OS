@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 
 #define CHECK(x) do { if (!(x)) { printf("DRM_SYSFS: FAIL line=%d errno=%d %s\n", __LINE__, errno, #x); return 1; } } while (0)
 
@@ -24,6 +25,10 @@ int main(void) {
     for (unsigned i = 0; i < 2; i++) {
         char path[512], physical[512], by_class[512], text[512];
         struct stat st;
+        snprintf(path, sizeof(path), "/dev/dri/%s", names[i]);
+        CHECK(stat(path, &st) == 0 && S_ISCHR(st.st_mode));
+        CHECK(major(st.st_rdev) == 226);
+        CHECK(minor(st.st_rdev) == (i ? 128u : 0u));
         snprintf(path, sizeof(path), "/sys/dev/char/226:%u", i ? 128 : 0);
         CHECK(lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
         CHECK(realpath(path, physical));
