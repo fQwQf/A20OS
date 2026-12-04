@@ -20,11 +20,6 @@
 #include "core/timer.h"
 #include "cluster/ssi.h"
 
-__attribute__((weak)) uint64_t arch_vdso_counter(void)
-{
-    return timer_get_ticks();
-}
-
 __attribute__((weak)) uint64_t arch_vdso_counter_freq(void)
 {
     return TICKS_PER_SEC;
@@ -107,6 +102,7 @@ void vdso_init(uint64_t boot_cycles, uint64_t timer_freq)
 
     g_vvar->mult = ((uint64_t)1000000000ULL << 32) / timer_freq;
     g_vvar->boot_cycles = boot_cycles;
+    g_vvar->frequency = timer_freq;
     /* seq starts at 0; realtime anchor is filled by vdso_sync_realtime()
      * from timekeeping_init right after this. */
 

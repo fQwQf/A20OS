@@ -23,6 +23,12 @@ uint64_t arch_timer_frequency(void);
 void timer_init(void);
 void timer_set_interval(uint64_t ticks);
 uint64_t timer_get_ticks(void);
+#ifdef CONFIG_AARCH64
+/* Wall clocks use the same counter that EL0 reads, including its EL2 offset. */
+uint64_t arch_wallclock_ticks(void);
+#else
+#define arch_wallclock_ticks timer_get_ticks
+#endif
 void timer_irq_tick(void);
 void timer_enable(void);
 void timer_disable(void);
