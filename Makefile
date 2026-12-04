@@ -3540,7 +3540,7 @@ endif
 RAMFS_NATIVE_PROGRAMS :=
 ifeq ($(RAMFS_BUSYBOX),1)
 RAMFS_USER_PROGRAMS := busybox busybox_inittab busybox_rcS busybox_profile \
-                       a20-console a20-login a20-su a20-passwd a20-authd \
+                       a20-btrfs a20-console a20-login a20-su a20-passwd a20-authd \
                        a20-useradd a20-userdel a20-groupadd a20-usermod
 # The non-setuid su client needs the Native session broker.  Embed it by
 # default so the RAMFS image has the same session-switch capability as the
