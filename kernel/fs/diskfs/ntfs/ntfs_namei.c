@@ -149,7 +149,7 @@ void ntfs_update_file_name_size(ntfs_sb_t *sb, uint64_t mft_index,
         nput64(v + 0x28, size);
         nput64(v + 0x30, size);
         if (is_dir)
-            nput32(v + 0x38, NTFS_REC_IS_DIR);
+            nput32(v + 0x38, NTFS_FILE_NAME_DIR);
         ntfs_write_record(sb, mft_index, rec);
     }
     kfree(rec);
@@ -210,40 +210,49 @@ int ntfs_create_entry(ntfs_vnode_priv_t *dirfp, const char *name,
 {
     (void)mode;
     ntfs_sb_t *sb = dirfp->sb;
-    int64_t free_idx = ntfs_find_free_record(sb, 12);
+    uint16_t usa_count = (uint16_t)(sb->mft_record_size / sb->bytes_per_sector + 1);
+    uint16_t first_attr = (uint16_t)((0x30 + usa_count * 2 + 7) & ~7u);
+    uint32_t std_info_len = NTFS_ATTR_HEADER_RES + 72;
+    uint32_t tail_len = NTFS_ATTR_HEADER_RES + (is_dir ? 8 + 48 : 0);
+    uint8_t fn[1024];
+    int fn_len = ntfs_build_file_name_attr(fn, sizeof(fn),
+                                          dirfp->mft_index | ((uint64_t)dirfp->seq << 48),
+                                          name, is_dir, 0);
+    if (fn_len < 0) return fn_len;
+    if (first_attr + std_info_len + (uint32_t)fn_len + tail_len + 8 > sb->mft_record_size)
+        return -ENOSPC;
+    int64_t free_idx = ntfs_find_free_record(sb, 24);
     if (free_idx < 0)
         return -ENOSPC;
 
     uint8_t *rec = kmalloc(sb->mft_record_size);
     if (!rec)
         return -ENOMEM;
+    int previous = ntfs_read_record(sb, free_idx, rec);
+    if (previous < 0 && previous != -2) { kfree(rec); return -EIO; }
+    uint16_t sequence = previous == 0 ? nget16(rec + 0x10) : 0;
+    if (!sequence) sequence = 1;
     memset(rec, 0, sb->mft_record_size);
 
     /* Build a fresh FILE record. */
     memcpy(rec, "FILE", 4);
-    uint16_t usa_count = (uint16_t)(sb->mft_record_size / sb->bytes_per_sector + 1);
     nput16(rec + 0x04, 0x30);
     nput16(rec + 0x06, usa_count);
-    nput16(rec + 0x10, 1);              /* sequence number */
+    nput16(rec + 0x10, sequence);
     nput16(rec + 0x12, 1);              /* hard link count */
-    {
-        /* First attribute must start AFTER the update-sequence array
-         * (0x30 + usa_count*2, aligned to 8) or fixup will clobber it. */
-        uint16_t first_attr = (uint16_t)((0x30 + usa_count * 2 + 7) & ~7u);
-        nput16(rec + 0x14, first_attr);
-    }
+    nput16(rec + 0x14, first_attr);
     nput16(rec + 0x16, NTFS_REC_IN_USE | (is_dir ? NTFS_REC_IS_DIR : 0));
     nput32(rec + 0x1C, sb->mft_record_size);
-    nput16(rec + 0x28, 3);              /* next attribute id */
+    nput16(rec + 0x28, 4);              /* next attribute id */
     nput32(rec + 0x2C, (uint32_t)free_idx);
     /* USA value placeholder (0xFFFF); fixup fills real values. */
     nput16(rec + 0x30, 0xFFFF);
 
-    uint32_t off = (uint32_t)nget16(rec + 0x14);
+    uint32_t off = first_attr;
 
     /* $STANDARD_INFORMATION (resident, 72-byte value). */
     {
-        uint32_t alen = NTFS_ATTR_HEADER_RES + 72;
+        uint32_t alen = std_info_len;
         memset(rec + off, 0, alen);
         nput32(rec + off + 0x00, NTFS_AT_STD_INFO);
         nput32(rec + off + 0x04, alen);
@@ -257,58 +266,48 @@ int ntfs_create_entry(ntfs_vnode_priv_t *dirfp, const char *name,
     }
 
     /* $FILE_NAME. */
-    {
-        uint8_t fn[1024];
-        int fn_len = ntfs_build_file_name_attr(fn, sizeof(fn),
-                                               dirfp->mft_index |
-                                               ((uint64_t)dirfp->seq << 48),
-                                               name, is_dir, 0);
-        if (fn_len < 0) {
-            kfree(rec);
-            return -EINVAL;
-        }
-        memcpy(rec + off, fn, fn_len);
-        off += fn_len;
-    }
+    memcpy(rec + off, fn, (size_t)fn_len);
+    off += (uint32_t)fn_len;
 
     if (is_dir) {
         /* $INDEX_ROOT for $I30. */
         uint32_t vlen = 16 + 16 + 16;   /* root + node + terminator */
-        uint32_t alen = NTFS_ATTR_HEADER_RES + vlen;
+        uint32_t alen = tail_len;
         memset(rec + off, 0, alen);
         nput32(rec + off + 0x00, NTFS_AT_INDEX_ROOT);
         nput32(rec + off + 0x04, alen);
         rec[off + 8] = 0;
-        rec[off + 9] = 0;
+        rec[off + 9] = 4;
+        memcpy(rec + off + NTFS_ATTR_HEADER_RES, "$\0I\0" "3\0" "0\0", 8);
         nput16(rec + off + 0x0A, NTFS_ATTR_HEADER_RES);
         nput16(rec + off + 0x0E, 3);
         nput32(rec + off + 0x10, vlen);
-        nput16(rec + off + 0x14, NTFS_ATTR_HEADER_RES);
-        uint8_t *v = rec + off + NTFS_ATTR_HEADER_RES;
+        nput16(rec + off + 0x14, NTFS_ATTR_HEADER_RES + 8);
+        uint8_t *v = rec + off + NTFS_ATTR_HEADER_RES + 8;
         nput32(v + 0x00, NTFS_AT_FILE_NAME);   /* index type */
         nput32(v + 0x04, 1);                   /* collation: file name */
         nput32(v + 0x08, (uint32_t)sb->index_record_size);
         v[0x0C] = (uint8_t)(sb->index_record_size / sb->bytes_per_cluster);
         uint8_t *node = v + 16;
         nput32(node + 0x00, 16);               /* entries offset */
-        nput32(node + 0x04, 16);               /* total size */
-        nput32(node + 0x08, 16);               /* allocated size */
+        nput32(node + 0x04, 32);               /* total size */
+        nput32(node + 0x08, 32);               /* allocated size */
         nput32(node + 0x0C, 0);                /* flags */
         /* 16-byte terminator entry. */
         nput64(node + 16, 0);
-        nput16(node + 16 + 2, 16);
-        nput16(node + 16 + 8, NTFS_IDX_ENTRY_LAST);
+        nput16(node + 16 + 8, 16);
+        nput16(node + 16 + 12, NTFS_IDX_ENTRY_LAST);
         off += alen;
     } else {
         /* Empty resident $DATA. */
-        uint32_t alen = NTFS_ATTR_HEADER_RES;
+        uint32_t alen = tail_len;
         memset(rec + off, 0, alen);
         nput32(rec + off + 0x00, NTFS_AT_DATA);
         nput32(rec + off + 0x04, alen);
         rec[off + 8] = 0;
         rec[off + 9] = 0;
         nput16(rec + off + 0x0A, NTFS_ATTR_HEADER_RES);
-        nput16(rec + off + 0x0E, 2);
+        nput16(rec + off + 0x0E, 3);
         nput32(rec + off + 0x10, 0);
         nput16(rec + off + 0x14, NTFS_ATTR_HEADER_RES);
         off += alen;
@@ -316,30 +315,24 @@ int ntfs_create_entry(ntfs_vnode_priv_t *dirfp, const char *name,
 
     /* End marker. */
     nput32(rec + off, NTFS_AT_END);
-    nput32(rec + 0x18, off + 4);
+    nput32(rec + 0x18, off + 8);
 
     if (ntfs_write_record(sb, (uint64_t)free_idx, rec) < 0) {
         kfree(rec);
         return -EIO;
     }
     kfree(rec);
-    /* Mirror the flag into the in-use bitmap ntfs_find_free_record() starts
-     * from, so the next create does not have to walk back over this record. */
-    ntfs_mft_bitmap_set(sb, (uint64_t)free_idx, 1);
-
-    /* Insert into the parent directory index. */
-    int r = ntfs_index_insert(dirfp, name, (uint64_t)free_idx |
-                              ((uint64_t)1 << 48), is_dir, 0);
+    vnode_t *vn = out ? ntfs_make_vnode(sb, free_idx, sequence, is_dir, NULL) : NULL;
+    int r = out && !vn ? -ENOMEM : ntfs_mft_bitmap_set(sb, free_idx, 1);
+    if (!r)
+        r = ntfs_index_insert(dirfp, name, (uint64_t)free_idx | ((uint64_t)sequence << 48),
+                              is_dir, 0);
     if (r < 0) {
-        ntfs_free_mft_record(sb, (uint64_t)free_idx);
+        if (vn) vnode_put(vn);
+        ntfs_free_mft_record(sb, free_idx);
         return r;
     }
-
-    vnode_t *vn = ntfs_make_vnode(sb, (uint64_t)free_idx, 1, is_dir, NULL);
-    if (vn)
-        vn->size = 0;
-    if (out)
-        *out = vn;
+    if (out) *out = vn;
     return 0;
 }
 

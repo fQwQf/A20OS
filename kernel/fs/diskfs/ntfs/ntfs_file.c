@@ -123,11 +123,11 @@ int ntfs_fread(vfile_t *vf, char *buf, size_t count)
         return -EIO;
     }
     size_t fsize = fp->data_size;
-    if (fc->file_off >= fsize) {
+    if (vf->offset >= fsize) {
         ntfs_unlock(fc->sb);
         return 0;
     }
-    size_t n = fsize - fc->file_off;
+    size_t n = fsize - vf->offset;
     if (n > count)
         n = count;
     int r;
@@ -137,15 +137,14 @@ int ntfs_fread(vfile_t *vf, char *buf, size_t count)
         if (ntfs_read_record(fp->sb, fp->mft_index, rec) < 0) {
             kfree(rec); ntfs_unlock(fc->sb); return -EIO;
         }
-        memcpy(buf, rec + fp->data_res_off + fc->file_off, n);
+        memcpy(buf, rec + fp->data_res_off + vf->offset, n);
         kfree(rec);
         r = (int)n;
     } else {
         r = ntfs_stream_read(fp->sb, fp->runs, fp->run_count, fp->data_size,
-                             fc->file_off, buf, n);
+                             vf->offset, buf, n);
     }
-    fc->file_off += (size_t)r;
-    vf->offset = fc->file_off;
+    if (r > 0) vf->offset += r;
     ntfs_unlock(fc->sb);
     return r;
 }
@@ -158,12 +157,11 @@ int ntfs_fwrite(vfile_t *vf, const char *buf, size_t count)
     if (!fc || !fp || fc->is_dir)
         return -EISDIR;
     ntfs_lock(fc->sb);
-    int r = ntfs_write_file(fp, fc->file_off, buf, count);
+    int r = ntfs_write_file(fp, vf->offset, buf, count);
     if (r > 0) {
-        fc->file_off += (size_t)r;
-        vf->offset = fc->file_off;
-        if (vf->vnode->size < fc->file_off)
-            vf->vnode->size = fc->file_off;
+        vf->offset += r;
+        if (vf->vnode->size < vf->offset)
+            vf->vnode->size = vf->offset;
     }
     ntfs_unlock(fc->sb);
     return r;
@@ -180,14 +178,16 @@ long ntfs_flseek(vfile_t *vf, long offset, int whence)
     if (whence == SEEK_SET)
         base = 0;
     else if (whence == SEEK_CUR)
-        base = fc->file_off;
+        base = vf->offset;
     else if (whence == SEEK_END)
         base = fp->data_size;
     else
         return -EINVAL;
-    fc->file_off = (size_t)(offset < 0 ? 0 : (long)(base) + (offset < 0 ? 0 : (unsigned long)offset));
-    vf->offset = fc->file_off;
-    return (long)fc->file_off;
+    long pos;
+    if ((long)base < 0 || __builtin_add_overflow((long)base, offset, &pos) || pos < 0)
+        return -EINVAL;
+    vf->offset = pos;
+    return pos;
 }
 
 
@@ -243,6 +243,7 @@ int ntfs_write_file(ntfs_vnode_priv_t *fp, uint64_t off,
     if (ntfs_resolve_data(fp) < 0)
         return -EIO;
 
+    if (len > UINT64_MAX - off) return -EFBIG;
     uint64_t end = off + len;
     uint64_t resident_limit = sb->mft_record_size - 0x60;
 
@@ -256,31 +257,21 @@ int ntfs_write_file(ntfs_vnode_priv_t *fp, uint64_t off,
             return -EIO;
         }
         uint8_t *attr = ntfs_find_attr(rec, sb->mft_record_size, NTFS_AT_DATA, 1);
-        int r = -1;
-        if (attr && attr[8] == 0) {
-            uint16_t voff = nget16(attr + 0x14);
-            uint8_t *val = attr + voff;
-            if (off < fp->data_size)
-                memcpy(val + off, buf, len);
-            else {
-                if (off > fp->data_size)
-                    memset(val + fp->data_size, 0, (size_t)(off - fp->data_size));
-                memcpy(val + off, buf, len);
-            }
-            nput32(attr + 0x10, (uint32_t)end);
-            uint32_t used = nget32(rec + 0x18);
-            uint32_t val_end_rec = (uint32_t)(attr - rec) + voff + (uint32_t)end;
-            if (used < val_end_rec)
-                nput32(rec + 0x18, val_end_rec);
-            fp->data_size = end;
-            fp->data_res_len = (uint32_t)end;
-            ntfs_update_file_name_size(sb, fp->mft_index, end, 0);
+        uint64_t size = end > fp->data_size ? end : fp->data_size;
+        int r = attr && !attr[8] ? ntfs_resize_resident(rec, sb->mft_record_size, attr, size) : -EIO;
+        if (!r) {
+            uint8_t *val = attr + nget16(attr + 0x14);
+            if (off > fp->data_size) memset(val + fp->data_size, 0, off - fp->data_size);
+            memcpy(val + off, buf, len);
             r = ntfs_write_record(sb, fp->mft_index, rec);
+            if (!r) {
+                fp->data_size = size;
+                fp->data_res_len = size;
+                ntfs_update_file_name_size(sb, fp->mft_index, size, 0);
+            }
         }
         kfree(rec);
-        if (r < 0)
-            return r;
-        return (int)len;
+        if (r != -ENOSPC) return r < 0 ? r : (int)len;
     }
 
     /* Convert to non-resident if needed. */

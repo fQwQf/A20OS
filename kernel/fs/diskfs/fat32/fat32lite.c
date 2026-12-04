@@ -1,7 +1,7 @@
 /*
  * FAT32lite - compact FAT32 file layer for resource-constrained (NOMMU/MCU)
  * builds; hardware-independent via fat32lite_io_t callbacks; single-threaded;
- * 8.3 names only. Peer of the VFS-integrated kernel/fs/fat32.c. It runs on the
+ * 8.3 names only. Peer of the VFS-integrated kernel/fs/diskfs/fat32/fat32.c. It runs on the
  * STM32 (SDIO) and on the host (a FAT32 image file). See fs/fat32lite.h. Names
  * are matched/created in 8.3 short form; LFN entries are skipped on read.
  */
@@ -69,9 +69,32 @@ static int fat_get(fat32lite_fs_t *fs, uint32_t cluster, uint32_t *next) {
     *next = rd32(fs->scratch + off) & FAT_MASK;
     return FAT32LITE_OK;
 }
+/* FSInfo is optional. Preserve an unknown count, and only adjust a known
+ * count when the first FAT copy changes between free and allocated. */
+static int fat_account(fat32lite_fs_t *fs, int delta) {
+    if (!delta || !fs->fsinfo_lba)
+        return FAT32LITE_OK;
+    uint8_t *s = fs->scratch;
+    int r = rd_sector(fs, fs->fsinfo_lba, s);
+    if (r) return r;
+    if (rd32(s) != 0x41615252u || rd32(s + 484) != 0x61417272u ||
+        rd32(s + 508) != 0xaa550000u)
+        return FAT32LITE_OK;
+    uint32_t count = rd32(s + 488);
+    if (count == 0xffffffffu) return FAT32LITE_OK;
+    if (count > fs->total_clusters || (!count && delta < 0) ||
+        (count == fs->total_clusters && delta > 0))
+        count = 0xffffffffu;
+    else
+        count += delta;
+    wr32(s + 488, count);
+    return wr_sector(fs, fs->fsinfo_lba, s);
+}
+
 static int fat_set(fat32lite_fs_t *fs, uint32_t cluster, uint32_t val) {
     uint32_t idx = cluster * 4u;
     uint32_t off = idx % fs->bytes_per_sector;
+    int delta = 0;
     for (uint32_t f = 0; f < fs->num_fats; f++) {
         uint32_t sec = fs->fat_begin_lba + f * fs->fat_size_sectors +
                        idx / fs->bytes_per_sector;
@@ -79,12 +102,13 @@ static int fat_set(fat32lite_fs_t *fs, uint32_t cluster, uint32_t val) {
         if (r)
             return r;
         uint32_t cur = rd32(fs->scratch + off);
+        if (!f) delta = ((val & FAT_MASK) == 0) - ((cur & FAT_MASK) == 0);
         wr32(fs->scratch + off, (cur & 0xF0000000u) | (val & FAT_MASK));
         r = wr_sector(fs, sec, fs->scratch);
         if (r)
             return r;
     }
-    return FAT32LITE_OK;
+    return fat_account(fs, delta);
 }
 
 /* Allocate one free cluster, mark EOC. If zero!=0, wipe its data area. */
@@ -283,6 +307,8 @@ int fat32lite_mount(fat32lite_fs_t *fs, const fat32lite_io_t *io, uint32_t parti
     uint32_t tot = rd32(bs + 32);
     if (tot == 0)
         tot = rd16(bs + 19);
+    uint32_t info = rd16(bs + 48);
+    fs->fsinfo_lba = info && info < reserved ? partition_lba + info : 0;
     fs->fat_begin_lba = partition_lba + reserved;
     fs->cluster_begin_lba =
         partition_lba + reserved + fs->num_fats * fs->fat_size_sectors;

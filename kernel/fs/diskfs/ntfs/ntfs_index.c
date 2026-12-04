@@ -13,46 +13,46 @@
 
 /* NTFS index: $I30 B-tree directory machinery. */
 
-int ntfs_build_file_name_attr(uint8_t *out, size_t cap,
-                                     uint64_t parent_ref, const char *name,
-                                     int is_dir, uint64_t data_size)
+/* A directory index key contains the FILE_NAME value directly; only the
+ * copy in the file's MFT record carries a resident attribute header. */
+static int ntfs_file_name_value(uint8_t *v, size_t cap, uint64_t parent,
+                                const char *name, int dir, uint64_t size)
 {
-    size_t nlen = strlen(name);
-    size_t nbytes = nlen * 2;
-    uint32_t value_len = 0x42 + (uint32_t)nbytes;
-    uint32_t total = NTFS_ATTR_HEADER_RES + value_len;
-    if (total > cap)
-        return -1;
-
-    memset(out, 0, total);
-    nput32(out + 0x00, NTFS_AT_FILE_NAME);
-    nput32(out + 0x04, total);
-    out[8] = 0;                 /* resident */
-    out[9] = 0;                 /* unnamed */
-    nput16(out + 0x0A, NTFS_ATTR_HEADER_RES);
-    nput16(out + 0x0E, 0x02);
-    nput32(out + 0x10, value_len);
-    nput16(out + 0x14, NTFS_ATTR_HEADER_RES);
-
-    uint8_t *v = out + NTFS_ATTR_HEADER_RES;
-    nput64(v + 0x00, parent_ref);
-    nput64(v + 0x08, 0);        /* creation time (0 = default) */
-    nput64(v + 0x10, 0);
-    nput64(v + 0x18, 0);
-    nput64(v + 0x20, 0);
-    nput64(v + 0x28, data_size);
-    nput64(v + 0x30, data_size);
-    nput32(v + 0x38, is_dir ? NTFS_REC_IS_DIR : 0);
-    /* Spec layout: name length @0x3C, namespace @0x3D, name @0x3E. */
-    v[0x3C] = (uint8_t)nlen;
-    v[0x3D] = NTFS_FILE_NAME_POSIX;
-    for (size_t i = 0; i < nlen; i++) {
-        v[0x3E + 2 * i] = (uint8_t)name[i];
-        v[0x3E + 2 * i + 1] = 0;
+    size_t n = strlen(name);
+    if (!n || n > 255 || 0x42 + n * 2 > cap) return -ENAMETOOLONG;
+    memset(v, 0, 0x42 + n * 2);
+    nput64(v, parent);
+    nput64(v + 0x28, (size + 7) & ~7ULL);
+    nput64(v + 0x30, size);
+    nput32(v + 0x38, dir ? NTFS_FILE_NAME_DIR : 0);
+    v[0x40] = n;
+    v[0x41] = NTFS_FILE_NAME_POSIX;
+    for (size_t i = 0; i < n; i++) {
+        if ((uint8_t)name[i] > 127) return -EOPNOTSUPP;
+        nput16(v + 0x42 + 2 * i, name[i]);
     }
-    return (int)total;
+    return 0x42 + n * 2;
 }
 
+int ntfs_build_file_name_attr(uint8_t *out, size_t cap, uint64_t parent,
+                              const char *name, int dir, uint64_t size)
+{
+    if (cap < NTFS_ATTR_HEADER_RES) return -ENOSPC;
+    int n = ntfs_file_name_value(out + NTFS_ATTR_HEADER_RES, cap - NTFS_ATTR_HEADER_RES,
+                                 parent, name, dir, size);
+    if (n < 0) return n;
+    size_t raw = NTFS_ATTR_HEADER_RES + n, total = (raw + 7) & ~(size_t)7;
+    if (total > cap) return -ENOSPC;
+    memset(out, 0, NTFS_ATTR_HEADER_RES);
+    memset(out + raw, 0, total - raw);
+    nput32(out, NTFS_AT_FILE_NAME);
+    nput32(out + 4, total);
+    nput16(out + 0x0e, 2);
+    nput32(out + 0x10, n);
+    nput16(out + 0x14, NTFS_ATTR_HEADER_RES);
+    out[0x16] = 1; /* indexed */
+    return total;
+}
 
 void ntfs_walk_node(const uint8_t *node, uint32_t node_size,
                            ntfs_entry_visit visit, void *ctx)
@@ -82,30 +82,34 @@ int ntfs_entry_info(const uint8_t *e, uint16_t elen, char *name,
                            size_t name_cap, int *is_dir, uint64_t *ref,
                            uint64_t *size)
 {
-    const uint8_t *stream = e + 16;
-    uint16_t stream_len = nget16(e + 10);
-    if (stream_len < NTFS_ATTR_HEADER_RES + 0x3E || stream[0] != NTFS_AT_FILE_NAME)
-        return 0;
-    /* $FILE_NAME attribute value starts after its resident header.
-     * Value layout: ... flags@0x38 name_len@0x3C name@0x3E (UTF-16LE). */
-    const uint8_t *v = stream + NTFS_ATTR_HEADER_RES;
-    uint8_t nlen = v[0x3C];
-    size_t nbytes = nlen * 2;
-    if (NTFS_ATTR_HEADER_RES + 0x3E + nbytes > stream_len)
-        return 0;
+    if (elen < 16 || !name_cap) return 0;
+    size_t key_len = nget16(e + 10);
+    const uint8_t *v = e + 16;
+    if (key_len > (size_t)elen - 16 || key_len < 0x42) return 0;
+    size_t name_off = 0x42;
+    uint32_t dir_flag = NTFS_FILE_NAME_DIR;
+    /* Read keys written by the earlier A20OS driver as well. */
+    if (key_len >= NTFS_ATTR_HEADER_RES + 0x42 && nget32(v) == NTFS_AT_FILE_NAME &&
+        nget32(v + 4) == key_len && nget16(v + 0x14) == NTFS_ATTR_HEADER_RES) {
+        v += NTFS_ATTR_HEADER_RES;
+        key_len -= NTFS_ATTR_HEADER_RES;
+        name_off = 0x3e;
+        dir_flag = NTFS_REC_IS_DIR;
+    }
+    uint8_t nlen = v[name_off - 2];
+    if (!nlen || (size_t)nlen * 2 > key_len - name_off) return 0;
     size_t out = 0;
     for (int i = 0; i < nlen; i++) {
-        uint16_t cu = (uint16_t)(v[0x3E + 2 * i] | (v[0x3E + 2 * i + 1] << 8));
+        uint16_t cu = (uint16_t)(v[name_off + 2 * i] | (v[name_off + 2 * i + 1] << 8));
         if (cu > 0x7F)
             cu = '?';
         if (out + 1 < name_cap)
             name[out++] = (char)cu;
     }
     name[out] = '\0';
-    *is_dir = (nget32(v + 0x38) & NTFS_REC_IS_DIR) != 0;
+    *is_dir = (nget32(v + 0x38) & dir_flag) != 0;
     *ref = nget64(e);
     *size = nget64(v + 0x30);
-    (void)elen;
     return 1;
 }
 
@@ -238,8 +242,7 @@ int ntfs_read_directory(ntfs_vnode_priv_t *fp, ntfs_dir_entry_t **out,
                     break;
                 if (memcmp(blk, "INDX", 4) != 0)
                     break;
-                ntfs_unfixup(blk, sb->bytes_per_sector, nget16(blk + 0x04),
-                             nget16(blk + 0x06));
+                if (ntfs_record_fixup(blk, sb->index_record_size, sb->bytes_per_sector, 0)) break;
                 ntfs_walk_node(blk + 24, sb->index_record_size - 24,
                                ntfs_dirbuf_visit, &buf);
             }
@@ -266,178 +269,137 @@ int ntfs_read_directory(ntfs_vnode_priv_t *fp, ntfs_dir_entry_t **out,
 }
 
 
-int ntfs_build_index_entry(uint8_t *buf, size_t cap, uint64_t ref,
-                                  const char *name, int is_dir,
-                                  uint64_t data_size, int is_last)
+/* Locate the insertion point or the leaf containing the key by following the
+ * child VCN stored at the end of an internal entry. Leaves can grow within
+ * their record. Splitting nodes also requires allocating new index blocks. */
+static int ntfs_name_order(const char *a, const char *b)
 {
-    uint8_t fn[1024];
-    int fn_len = ntfs_build_file_name_attr(fn, sizeof(fn), 0, name, is_dir,
-                                           data_size);
-    if (fn_len < 0)
-        return -1;
-    size_t total = 16 + (size_t)fn_len;
-    if (is_last)
-        total += 8;             /* padding to 8-byte boundary handled below */
-    total = (total + 7) & ~(size_t)7;
-    if (total > cap || total > 0xFFFF)
-        return -1;
-
-    memset(buf, 0, total);
-    /* $INDEX_ENTRY: file_ref@0x00(8), len@0x08, stream_len@0x0A,
-     * flags@0x0C, stream ($FILE_NAME attr) @0x10. */
-    nput64(buf + 0, ref);
-    nput16(buf + 8, (uint16_t)total);
-    nput16(buf + 10, (uint16_t)fn_len);
-    nput16(buf + 12, is_last ? NTFS_IDX_ENTRY_LAST : 0);
-    memcpy(buf + 16, fn, fn_len);
-    return (int)total;
+    while (*a && *b) {
+        unsigned x = (uint8_t)*a++, y = (uint8_t)*b++;
+        if (x >= 'a' && x <= 'z') x -= 'a' - 'A';
+        if (y >= 'a' && y <= 'z') y -= 'a' - 'A';
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return (uint8_t)*a - (uint8_t)*b;
 }
 
-
-int ntfs_index_insert(ntfs_vnode_priv_t *fp, const char *name,
-                             uint64_t ref, int is_dir, uint64_t data_size)
+static int ntfs_index_change(ntfs_vnode_priv_t *fp, const char *name,
+                             const uint8_t *entry, uint16_t new_len)
 {
     ntfs_sb_t *sb = fp->sb;
-    uint8_t *rec = kmalloc(sb->mft_record_size);
-    if (!rec)
-        return -1;
-    if (ntfs_read_record(sb, fp->mft_index, rec) < 0) {
-        kfree(rec);
-        return -1;
-    }
-
-    uint8_t *ix_root = ntfs_find_attr(rec, sb->mft_record_size, NTFS_AT_INDEX_ROOT, 0);
-    if (!ix_root || ix_root[8] != 0) {
-        kfree(rec);
-        return -1;
-    }
-
-    /* Build entry sized for a "last" entry (no following entries needed). */
-    uint8_t entry[1024];
-    /* Inserted ahead of the node's real terminator: this entry itself is
-     * not the last one. */
-    int elen = ntfs_build_index_entry(entry, sizeof(entry), ref, name, is_dir,
-                                      data_size, 0);
-    if (elen < 0) {
-        kfree(rec);
-        return -1;
-    }
-
-    uint16_t voff = nget16(ix_root + 0x14);
-    uint32_t vlen = nget32(ix_root + 0x10);
-    uint8_t *node = ix_root + voff + 16;   /* index root node */
-    uint32_t node_total = nget32(node + 4);
-    uint32_t node_alloc = nget32(node + 8);
-    uint32_t entries_off = nget32(node + 0);
-
-    /* Walk to the last entry; its length is where we insert. */
-    uint32_t last_off = entries_off;
-    uint32_t off = entries_off;
-    for (;;) {
-        const uint8_t *e = node + off;
-        uint16_t f = nget16(e + 12);
-        uint16_t l = nget16(e + 8);
-        if (f & NTFS_IDX_ENTRY_LAST || l == 0) {
-            last_off = off;
-            break;
+    uint8_t *rec = kmalloc(sb->mft_record_size), *blk = NULL;
+    ntfs_run_t *runs = NULL;
+    int rc = -EIO;
+    if (!rec) return -ENOMEM;
+    if (ntfs_read_record(sb, fp->mft_index, rec) < 0) goto out;
+    uint8_t *attr = ntfs_find_attr(rec, sb->mft_record_size, NTFS_AT_INDEX_ROOT, 0);
+    if (!attr || attr[8]) goto out;
+    uint32_t voff = nget16(attr + 0x14), vlen = nget32(attr + 0x10);
+    if (voff > nget32(attr + 4) || vlen > nget32(attr + 4) - voff || vlen < 32) goto out;
+    uint8_t *node = attr + voff + 16;
+    uint32_t cap = vlen - 16, run_count = 0;
+    uint64_t stream_size = 0, blk_off = 0;
+    for (unsigned depth = 0; depth < 32; depth++) {
+        uint32_t off = nget32(node), used = nget32(node + 4), alloc = nget32(node + 8);
+        if (off < 16 || used > alloc || alloc > cap) goto out;
+        while (off <= used && used - off >= 16) {
+            uint8_t *e = node + off;
+            uint16_t len = nget16(e + 8), flags = nget16(e + 12);
+            if (len < 16 || len > used - off || (len & 7)) goto out;
+            int cmp = -1;
+            if (!(flags & NTFS_IDX_ENTRY_LAST)) {
+                char key[256];
+                int dir;
+                uint64_t ref, size;
+                if (!ntfs_entry_info(e, len, key, sizeof(key), &dir, &ref, &size)) goto out;
+                if (strchr(key, '?')) { rc = -EOPNOTSUPP; goto out; }
+                cmp = ntfs_name_order(name, key);
+            }
+            if (cmp > 0) { off += len; continue; }
+            if (!cmp && entry) { rc = -EEXIST; goto out; }
+            if (flags & NTFS_IDX_ENTRY_NODE) {
+                if (!cmp) { rc = -EOPNOTSUPP; goto out; }
+                if (len < 24) goto out;
+                uint64_t vcn = nget64(e + len - 8);
+                if (!runs) {
+                    uint8_t *allocation = ntfs_find_attr(rec, sb->mft_record_size, NTFS_AT_INDEX_ALLOC, 0);
+                    if (!allocation || !allocation[8] || nget16(allocation + 12)) goto out;
+                    runs = kmalloc(1024 * sizeof(*runs));
+                    blk = kmalloc(sb->index_record_size);
+                    if (!runs || !blk) { rc = -ENOMEM; goto out; }
+                    if (ntfs_parse_runs(allocation, 1024, runs, &run_count, &stream_size)) goto out;
+                }
+                uint32_t unit = sb->bytes_per_cluster <= sb->index_record_size ?
+                                sb->bytes_per_cluster : sb->bytes_per_sector;
+                if (__builtin_mul_overflow(vcn, (uint64_t)unit, &blk_off) ||
+                    blk_off > stream_size || sb->index_record_size > stream_size - blk_off ||
+                    ntfs_stream_read(sb, runs, run_count, stream_size, blk_off,
+                                     blk, sb->index_record_size) != (int)sb->index_record_size ||
+                    memcmp(blk, "INDX", 4) || nget64(blk + 16) != vcn ||
+                    ntfs_record_fixup(blk, sb->index_record_size, sb->bytes_per_sector, 0))
+                    goto out;
+                node = blk + 24;
+                cap = sb->index_record_size - 24;
+                break;
+            }
+            if (!entry && cmp) { rc = -ENOENT; goto out; }
+            if (node[12] & 1) goto out;
+            if (entry) {
+                if (blk && new_len > alloc - used) { rc = -ENOSPC; goto out; }
+                if (!blk) {
+                    rc = ntfs_resize_resident(rec, sb->mft_record_size, attr, vlen + new_len);
+                    if (rc) goto out;
+                    nput32(node + 8, alloc + new_len);
+                }
+                memmove(e + new_len, e, used - off);
+                memcpy(e, entry, new_len);
+                nput32(node + 4, used + new_len);
+            } else {
+                memmove(e, e + len, used - off - len);
+                nput32(node + 4, used - len);
+                if (!blk) {
+                    nput32(node + 8, alloc - len);
+                    rc = ntfs_resize_resident(rec, sb->mft_record_size, attr, vlen - len);
+                    if (rc) goto out;
+                }
+            }
+            if (!blk) {
+                rc = ntfs_write_record(sb, fp->mft_index, rec);
+            } else {
+                rc = ntfs_record_fixup(blk, sb->index_record_size, sb->bytes_per_sector, 1);
+                if (!rc && ntfs_stream_write(sb, runs, run_count, blk_off, blk,
+                                             sb->index_record_size) != (int)sb->index_record_size)
+                    rc = -EIO;
+            }
+            goto out;
         }
-        off += l;
-        if (off + 16 > node_total)
-            break;
+        if (off >= used || used - off < 16) goto out;
     }
-    /* We replace the last entry's terminator: the last entry usually is just
-     * an 8-byte terminator (file_ref=0, entry_len=8, flags=LAST) plus 8 bytes
-     * of padding.  We insert our new entry before it. */
-    uint32_t need = (uint32_t)elen;
-
-    /*
-     * Growing a resident $INDEX_ROOT by `need` bytes requires shifting every
-     * attribute that follows it (and the end marker) right by `need`;
-     * resident attribute values are packed, so the record must have that
-     * much slack after its used size.
-     */
-    uint32_t used = nget32(rec + 0x18);
-    if (used + need > sb->mft_record_size) {
-        kfree(rec);
-        return -ENOSPC;
-    }
-    uint32_t attr_end = (uint32_t)(ix_root - rec) + voff + vlen;
-    memmove(rec + attr_end + need, rec + attr_end, used - attr_end);
-    memset(rec + attr_end, 0, need);
-    nput32(rec + 0x18, used + need);
-
-    uint32_t tail_off = last_off;
-    uint32_t tail_len = node_total - last_off;
-    memmove(node + tail_off + need, node + tail_off, tail_len);
-    memcpy(node + tail_off, entry, need);
-    nput32(node + 4, node_total + need);
-    nput32(node + 8, node_alloc);
-    /* Grow the attribute's value length. */
-    nput32(ix_root + 0x10, vlen + need);
-
-    return ntfs_write_record(sb, fp->mft_index, rec);
+out:
+    kfree(runs);
+    kfree(blk);
+    kfree(rec);
+    return rc;
 }
 
+int ntfs_index_insert(ntfs_vnode_priv_t *fp, const char *name, uint64_t ref,
+                      int is_dir, uint64_t size)
+{
+    uint8_t entry[16 + 0x42 + 510 + 8] = {0};
+    uint64_t parent = fp->mft_index | ((uint64_t)fp->seq << 48);
+    int keylen = ntfs_file_name_value(entry + 16, sizeof(entry) - 16,
+                                      parent, name, is_dir, size);
+    if (keylen < 0) return keylen;
+    uint16_t len = (16 + keylen + 7) & ~7u;
+    nput64(entry, ref);
+    nput16(entry + 8, len);
+    nput16(entry + 10, keylen);
+    return ntfs_index_change(fp, name, entry, len);
+}
 
 int ntfs_index_remove(ntfs_vnode_priv_t *fp, const char *name)
 {
-    ntfs_sb_t *sb = fp->sb;
-    uint8_t *rec = kmalloc(sb->mft_record_size);
-    if (!rec)
-        return -1;
-    if (ntfs_read_record(sb, fp->mft_index, rec) < 0) {
-        kfree(rec);
-        return -1;
-    }
-    uint8_t *ix_root = ntfs_find_attr(rec, sb->mft_record_size, NTFS_AT_INDEX_ROOT, 0);
-    if (!ix_root || ix_root[8] != 0) {
-        kfree(rec);
-        return -1;
-    }
-    uint16_t voff = nget16(ix_root + 0x14);
-    uint32_t vlen = nget32(ix_root + 0x10);
-    uint8_t *node = ix_root + voff + 16;
-    uint32_t node_total = nget32(node + 4);
-
-    uint32_t off = nget32(node + 0);
-    uint32_t prev = 0;
-    int removed = 0;
-    while (off + 16 <= node_total) {
-        uint8_t *e = node + off;
-        uint16_t flags = nget16(e + 12);
-        uint16_t elen = nget16(e + 8);
-        if (elen < 16 || off + elen > node_total)
-            break;
-        char n[256];
-        int is_dir;
-        uint64_t ref, size;
-        int is_target = ntfs_entry_info(e, elen, n, sizeof(n), &is_dir,
-                                        &ref, &size) &&
-                        strcmp(n, name) == 0;
-        if (is_target && !(flags & NTFS_IDX_ENTRY_LAST)) {
-            /* Remove: memmove the rest over this entry. */
-            uint32_t rest = node_total - (off + elen);
-            memmove(node + off, node + off + elen, rest);
-            nput32(node + 4, node_total - elen);
-            nput32(ix_root + 0x10, vlen - elen);
-            removed = 1;
-            break;
-        }
-        prev = off;
-        if (flags & NTFS_IDX_ENTRY_LAST)
-            break;
-        off += elen;
-    }
-    (void)prev;
-    if (!removed) {
-        kfree(rec);
-        return -ENOENT;
-    }
-    uint32_t used = nget32(rec + 0x18);
-    nput32(rec + 0x18, used > 16 ? used - 16 : 16);
-    int r = ntfs_write_record(sb, fp->mft_index, rec);
-    kfree(rec);
-    return r;
+    return ntfs_index_change(fp, name, NULL, 0);
 }
 
 

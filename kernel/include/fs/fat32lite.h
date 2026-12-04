@@ -43,6 +43,7 @@ typedef struct fat32lite_fs {
     uint32_t num_fats;
     uint32_t fat_size_sectors;
     uint32_t root_cluster;
+    uint32_t fsinfo_lba;
     uint32_t fat_begin_lba;     /* first FAT sector                    */
     uint32_t cluster_begin_lba; /* data region (cluster 2) start        */
     uint32_t total_clusters;
