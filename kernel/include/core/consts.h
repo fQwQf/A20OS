@@ -77,7 +77,11 @@
 #endif
 #define MAX_ARGS           256
 #define MAX_ARG_STRLEN     (128 * 1024)
+#ifdef CONFIG_MCU
 #define MAX_ARG_STRINGS    256
+#else
+#define MAX_ARG_STRINGS    16384
+#endif
 #define MAX_ARG_BYTES      (USER_STACK_MAX_SIZE / 4)
 #define MAX_CMD_LEN        4096
 #define MAX_HISTORY        256
