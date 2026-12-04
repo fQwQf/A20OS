@@ -304,21 +304,22 @@ pub unsafe extern "C" fn a20_madvise_dontneed(mm: *mut c_void, addr: usize, len:
     };
 
     let mut buf = [Vma::default(); COLLECT_CAP];
+    if unsafe { a20_madvise_is_nommu() } != 0 {
+        let flags = unsafe { a20_madvise_lock(mm) };
+        let (covered, _) = collect(mm, addr, end, &mut buf);
+        unsafe { a20_madvise_unlock(mm, flags) };
+        return if covered { 0 } else { ENOMEM };
+    }
+
+    unsafe { mm_tlb_invalidate_begin(mm) };
     let flags = unsafe { a20_madvise_lock(mm) };
     let (covered, mut walk) = collect(mm, addr, end, &mut buf);
     if !covered {
         unsafe { a20_madvise_unlock(mm, flags) };
+        unsafe { mm_tlb_invalidate_finish(mm) };
         return ENOMEM;
     }
-    if unsafe { a20_madvise_is_nommu() } != 0 {
-        // NOMMU has no page tables to discard from: every mapping in the
-        // address space is already shared and the flat allocator owns the
-        // frames, so there is nothing this advice may release.
-        unsafe { a20_madvise_unlock(mm, flags) };
-        return 0;
-    }
 
-    unsafe { mm_tlb_invalidate_begin(mm) };
     let r = discard_locked(mm, addr, end, &mut walk);
     unsafe { a20_madvise_unlock(mm, flags) };
     unsafe { mm_tlb_invalidate_finish(mm) };

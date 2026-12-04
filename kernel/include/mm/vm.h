@@ -314,6 +314,8 @@ typedef struct mm_pt_retire {
  *   choose unpinned cache/slab objects or kill a task and let normal exit/mm
  *   teardown release memory.
  */
+#define MM_TLB_INLINE_FRAMES 32U
+
 typedef struct mm_struct {
     spinlock_t lock;
     /*
@@ -371,6 +373,8 @@ typedef struct mm_struct {
     spinlock_t vma_ref_lock;
     mm_tlb_hold_t *tlb_spares; /* unused records reserved before fallible mutations */
     mm_tlb_hold_t *tlb_holds; /* released only after remote TLB shootdown */
+    pfn_t tlb_inline_frames[MM_TLB_INLINE_FRAMES];
+    uint8_t tlb_inline_count;
     /* PT pages detached from the tree, awaiting a grace period.  Deliberately
      * NOT the tlb_holds list: a PT page is unreachable through the page table,
      * which is unrelated to "which addresses did this TLB transaction dirty".

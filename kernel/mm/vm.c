@@ -270,9 +270,16 @@ int mm_tlb_hold_frame(mm_struct_t *mm, pfn_t pfn)
     if (!mm || !pfn_valid(pfn))
         return -EINVAL;
     /* A mutation with a reservation must remain allocation-free. Other
-     * transactions can pack consecutive frame holds into the same node. */
+     * transactions can pack consecutive frame holds into the inline buffer
+     * or an overflow heap node. */
     if (mm->tlb_spares)
         return mm_tlb_queue_hold(mm, pfn, NULL, MM_TLB_HOLD_FRAME);
+
+    if (mm->tlb_inline_count < MM_TLB_INLINE_FRAMES) {
+        frame_get(pfn);
+        mm->tlb_inline_frames[mm->tlb_inline_count++] = pfn;
+        return 0;
+    }
 
     mm_tlb_hold_t *hold = mm->tlb_holds;
     if (!hold || hold->kind != MM_TLB_HOLD_FRAMES ||
@@ -296,6 +303,19 @@ int mm_tlb_unmap_frame_run(mm_struct_t *mm, vaddr_t va, size_t pages)
 {
     if (mm->tlb_spares)
         return 0;
+    if (mm->tlb_inline_count < MM_TLB_INLINE_FRAMES) {
+        size_t avail = MM_TLB_INLINE_FRAMES - mm->tlb_inline_count;
+        size_t want = pages < avail ? pages : avail;
+        int count = pt_unmap_frame_run(mm, va, (int)want,
+                                       mm->tlb_inline_frames +
+                                           mm->tlb_inline_count);
+        if (!count)
+            return 0;
+        mm->tlb_inline_count = (uint8_t)(mm->tlb_inline_count + (uint8_t)count);
+        mm_tlb_note_change(mm, va, (size_t)count * PAGE_SIZE);
+        mm_rss_sub_clamped(mm, count);
+        return count;
+    }
     mm_tlb_frame_run_t *run = kmalloc_atomic(sizeof(*run));
     if (!run)
         return 0;
@@ -395,10 +415,19 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
         uint64_t start = mm->tlb_start;
         uint64_t size = mm->tlb_end - mm->tlb_start;
         if (current < 32 && (targets & (1U << current))) {
-            if (size == PAGE_SIZE)
-                arch_tlb_flush_page_local(start);
-            else
-                arch_tlb_flush_local();
+            if (size > 0 && size <= 32UL * PAGE_SIZE) {
+                vaddr_t va = start & ~(vaddr_t)(PAGE_SIZE - 1);
+                vaddr_t raw_end = start + size;
+                vaddr_t end = (raw_end < start) ? ~(vaddr_t)0 : ROUND_UP(raw_end, PAGE_SIZE);
+                if (end > va) {
+                    for (; va < end; va += PAGE_SIZE)
+                        arch_tlb_flush_page_local(va);
+                } else {
+                    arch_tlb_flush_asid_local(mm->arch_asid);
+                }
+            } else {
+                arch_tlb_flush_asid_local(mm->arch_asid);
+            }
             transaction_flushed = 1;
             flushed_cpus |= 1U << current;
             targets &= ~(1U << current);
@@ -408,7 +437,8 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
             transaction_flushed = 1;
             a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
                          (uint64_t)__builtin_popcount(targets));
-            if (smp_remote_tlb_flush(targets, start, size) < 0)
+            if (smp_remote_tlb_flush_asid(targets, start, size,
+                                          mm->arch_asid) < 0)
                 panic("mm: targeted remote TLB flush failed");
             flushed_cpus |= remote_targets;
         }
@@ -433,9 +463,18 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
     if (transaction_flushed)
         a20_perf_count(A20_PERF_MM_TLB_TRANSACTION_FLUSHES);
 
+    pfn_t inline_frames[MM_TLB_INLINE_FRAMES];
+    uint8_t inline_count = 0;
+
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     mm_tlb_hold_t *hold = mm->tlb_holds;
     mm_tlb_hold_t *spares = mm->tlb_spares;
+    inline_count = mm->tlb_inline_count;
+    if (inline_count > MM_TLB_INLINE_FRAMES)
+        inline_count = MM_TLB_INLINE_FRAMES;
+    for (uint8_t i = 0; i < inline_count; i++)
+        inline_frames[i] = mm->tlb_inline_frames[i];
+    mm->tlb_inline_count = 0;
     mm->tlb_holds = NULL;
     mm->tlb_spares = NULL;
     spin_unlock_irqrestore(&mm->lock, flags);
@@ -445,20 +484,21 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
      * shootdown above AND an empty read-side section.  The loop is bounded:
      * a cursor holds its lock only for the length of a few page-table
      * operations, so a stuck count means a lost cursor, not contention. */
-    if (hold) {
-        for (hold = hold; hold && __atomic_load_n(&mm->pt_readers,
-                                                  __ATOMIC_ACQUIRE);
-             hold = mm->tlb_holds) {
-            uint64_t spin_flags = spin_lock_irqsave(&mm->lock);
-            mm_tlb_hold_t *again = mm->tlb_holds;
-            mm->tlb_holds = NULL;
-            spin_unlock_irqrestore(&mm->lock, spin_flags);
-            /* Republish so a concurrent queue survives the wait. */
-            for (mm_tlb_hold_t *t = again; t; ) {
-                mm_tlb_hold_t *n = t->next;
-                t->next = hold;
-                hold = t;
-                t = n;
+    if (hold || inline_count ||
+        __atomic_load_n(&mm->pt_retire, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&mm->pt_readers, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&mm->tlb_holds, __ATOMIC_ACQUIRE)) {
+                uint64_t spin_flags = spin_lock_irqsave(&mm->lock);
+                mm_tlb_hold_t *again = mm->tlb_holds;
+                mm->tlb_holds = NULL;
+                spin_unlock_irqrestore(&mm->lock, spin_flags);
+                /* Republish so a concurrent queue survives the wait. */
+                for (mm_tlb_hold_t *t = again; t; ) {
+                    mm_tlb_hold_t *n = t->next;
+                    t->next = hold;
+                    hold = t;
+                    t = n;
+                }
             }
             arch_cpu_relax();
         }
@@ -467,7 +507,10 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
     /* The shootdown and pt_readers grace period above are unchanged; now
      * release ordinary references in batches and unique PT allocations via
      * pfa_free, never through both ownership paths. */
+    if (inline_count)
+        frame_put_many(inline_frames, inline_count);
     mm_tlb_release_holds(hold);
+    mm_pt_retire_drain(mm);
 
     while (spares) {
         mm_tlb_hold_t *next = spares->next;
@@ -523,7 +566,8 @@ void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr)
         if (smp_remote_tlb_flush_supported()) {
             a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
                          (uint64_t)__builtin_popcount(targets));
-            if (smp_remote_tlb_flush(targets, addr, PAGE_SIZE) < 0)
+            if (smp_remote_tlb_flush_asid(targets, addr, PAGE_SIZE,
+                                          mm->arch_asid) < 0)
                 panic("mm: targeted COW TLB shootdown failed");
             flushed |= targets;
         } else {
@@ -573,6 +617,33 @@ int mm_demote_huge_page(mm_struct_t *mm, vaddr_t addr) {
     pfn_t old_pfn = phys_to_pfn(old_pa);
     if (!pfn_valid(old_pfn))
         return -ENOMEM;
+    if (mm_fail_inject(MM_FAIL_STAGE_HUGE_DEMOTE))
+        return -ENOMEM;
+
+    /* Exclusive huge frames split in place: every 4 KiB leaf keeps the exact
+     * same physical address as the 2 MiB block, so sibling threads writing
+     * through a cached 2 MiB TLB entry cannot lose stores during demote. */
+    if (pfa_can_split_allocated(old_pfn, PMD_ORDER)) {
+        if (pt_unmap_leaf(mm, base, NULL, NULL, NULL, NULL) < 0)
+            return -EINVAL;
+        int r0 = pt_map(mm->pgdir, base, old_pa, flags);
+        if (r0 < 0) {
+            (void)pt_map_huge(mm, base, old_pa, flags, MM_ST_ANON_MAPPED);
+            return r0;
+        }
+        for (size_t i = 1; i < PMD_PAGE_COUNT; i++) {
+            int r = pt_map(mm->pgdir, base + i * PAGE_SIZE,
+                           old_pa + i * PAGE_SIZE, flags);
+            if (r < 0)
+                panic("mm_demote_huge_page: L0 map failed after L0 alloc");
+        }
+        if (pfa_split_allocated(old_pfn, PMD_ORDER) != 0)
+            panic("mm_demote_huge_page: exclusive huge frame split failed");
+        mm_tlb_note_change(mm, base, size);
+        arch_tlb_flush_page_local(base);
+        return 0;
+    }
+
     if (mm_tlb_hold_frame(mm, old_pfn) < 0)
         return -ENOMEM;
 
@@ -581,14 +652,7 @@ int mm_demote_huge_page(mm_struct_t *mm, vaddr_t addr) {
         pages[i] = PFN_NONE;
 
     for (size_t i = 0; i < PMD_PAGE_COUNT; i++) {
-        /* MM-04 stage 2: arm the injection half way through the copy.  Failing
-         * the first allocation would leave nothing to roll back, and a one-page
-         * leak is smaller than the per-CPU frame batch's own accounting skew;
-         * a 256-page partial free is unambiguous either way. */
-        pages[i] = (i == PMD_PAGE_COUNT / 2 &&
-                    mm_fail_inject(MM_FAIL_STAGE_HUGE_DEMOTE))
-                       ? PFN_NONE
-                       : pfa_alloc_page();
+        pages[i] = pfa_alloc_page();
         if (pages[i] == PFN_NONE) {
             for (size_t j = 0; j < i; j++)
                 frame_put(pages[j]);
@@ -702,6 +766,7 @@ mm_struct_t *mm_create(void) {
     mutex_init(&mm->tlb_lock);
     mm->tlb_holds = NULL;
     mm->tlb_spares = NULL;
+    mm->tlb_inline_count = 0;
     mm->active_cpus = 0;
     mm_arch_context_init(mm);
     refcount_set(&mm->refcount, 1);
@@ -1115,6 +1180,7 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->deferred_vma = NULL;
     child->tlb_holds = NULL;
     child->tlb_spares = NULL;
+    child->tlb_inline_count = 0;
     child->active_cpus = 0;
     child->tlb_pending = 0;
     child->tlb_start = 0;

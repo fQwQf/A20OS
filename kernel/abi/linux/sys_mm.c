@@ -122,7 +122,8 @@ int64_t sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, int64_t
         }
 #else
         task_t *t = proc_current();
-        if (t && t->mm) {
+        if (t && t->mm &&
+            (__atomic_load_n(&t->mm->def_flags, __ATOMIC_RELAXED) & VM_LOCKED)) {
             int populate_locked = 0;
             uint64_t mm_flags = linux_mm_lock(t);
             mm_seg_t *vma = mm_seg_find(t->mm, res);

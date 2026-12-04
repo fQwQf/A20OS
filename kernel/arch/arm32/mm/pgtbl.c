@@ -370,6 +370,15 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
     return 0;
 }
 
+int pt_can_map_huge(pt_root_t *pgdir, vaddr_t va) {
+    if (!pgdir || (va & (PMD_SIZE - 1)))
+        return 0;
+    int idx = L1_INDEX(va);
+    if (!l1_index_valid(idx))
+        return 0;
+    return !(pgdir[idx] & PTE_V);
+}
+
 static int pt_table_empty(pte_t *table, int entries) {
     for (int i = 0; i < entries; i++) {
         if (table[i] & PTE_V)
