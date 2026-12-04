@@ -35,6 +35,7 @@
 #define A20_SHIM_EINTR     4
 #define A20_SHIM_OK        0
 #define A20_SHIM_SOL_SOCKET 1
+#define A20_SHIM_SO_PEERCRED 17
 #define A20_SHIM_SO_RCVTIMEO 20
 #define A20_SHIM_SO_SNDTIMEO 21
 #define A20_SHIM_TIMEOUT_SEC 10
@@ -71,6 +72,7 @@ extern int connect(int fd, const struct a20_shim_sockaddr_un *addr,
 extern long send(int fd, const void *buf, unsigned long len, int flags);
 extern long recv(int fd, void *buf, unsigned long len, int flags);
 extern int close(int fd);
+extern int getsockopt(int fd, int level, int optname, void *optval, unsigned int *optlen);
 extern int setsockopt(int fd, int level, int optname, const void *optval,
                       unsigned int optlen);
 extern void *memset(void *dst, int c, unsigned long n);
@@ -165,6 +167,14 @@ static int authd_verify(const char *user, const char *password)
         return 0;
     }
 
+    struct { int32_t pid; uint32_t uid, gid; } peer;
+    unsigned int len = sizeof(peer);
+    if (getsockopt(fd, A20_SHIM_SOL_SOCKET, A20_SHIM_SO_PEERCRED, &peer, &len) < 0 ||
+        len != sizeof(peer) || peer.pid <= 0 || peer.uid != 0) {
+        close(fd);
+        return 0;
+    }
+
     a20_authd_request_t req;
     memset(&req, 0, sizeof(req));
     req.magic = A20_AUTHD_MAGIC;
@@ -192,8 +202,10 @@ static int authd_verify(const char *user, const char *password)
  */
 struct a20_shim_spwd *getspnam(const char *name)
 {
-    if (!name || str_len(name) >= sizeof(g_user))
+    if (!name || !*name || str_len(name) >= sizeof(g_user)) {
+        g_user[0] = '\0';
         return 0;
+    }
     copy_str(g_name, sizeof(g_name), name);
     copy_str(g_user, sizeof(g_user), name);
 
@@ -220,7 +232,7 @@ struct a20_shim_spwd *getspnam(const char *name)
 char *crypt(const char *key, const char *salt)
 {
     if (!key || !salt || !g_user[0] || strcmp(salt, g_ok) != 0)
-        return g_bad;
+        return salt && strcmp(salt, g_bad) == 0 ? "*1" : g_bad;
     /* Reject rather than truncate: a longer password must not authenticate
      * because its first 255 bytes happen to match the registered one. */
     if (str_len(key) >= A20_AUTHD_PASS_LEN)

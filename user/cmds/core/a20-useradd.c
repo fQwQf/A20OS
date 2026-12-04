@@ -36,6 +36,7 @@ int main(int argc, char **argv)
     memset(&opts, 0, sizeof(opts));
     int create_home = 0;
     int ask_password = 0;
+    const char *group = NULL;
     int c;
     while ((c = getopt(argc, argv, "rmMu:g:G:d:s:c:Ph")) != -1) {
         switch (c) {
@@ -49,13 +50,7 @@ int main(int argc, char **argv)
             }
             opts.have_uid = 1;
             break;
-        case 'g':
-            if (parse_group_arg(optarg, &opts.gid) != 0) {
-                fprintf(stderr, "a20-useradd: unknown group: %s\n", optarg);
-                return 2;
-            }
-            opts.have_gid = 1;
-            break;
+        case 'g': group = optarg; break;
         case 'G': opts.groups = optarg; break;
         case 'd': opts.home = optarg; break;
         case 's': opts.shell = optarg; break;
@@ -76,35 +71,34 @@ int main(int argc, char **argv)
     }
     opts.create_home = create_home;
     char err[256];
+    char pw[256] = "";
+    if (ask_password &&
+        a20_read_password_twice(STDIN_FILENO, "New password: ", pw,
+                                sizeof(pw), err, sizeof(err)) < 0) {
+        fprintf(stderr, "a20-useradd: %s\n", err);
+        return 1;
+    }
+    int db_fd = a20_auth_db_lock("");
+    if (db_fd < 0) {
+        fprintf(stderr, "a20-useradd: cannot lock account database\n");
+        return 1;
+    }
+    if (group) {
+        if (parse_group_arg(group, &opts.gid) != 0) {
+            fprintf(stderr, "a20-useradd: unknown group: %s\n", group);
+            return 2;
+        }
+        opts.have_gid = 1;
+    }
     int rc = a20_auth_useradd("", name, &opts, err, sizeof(err));
+    if (rc == A20_AUTH_OK && ask_password)
+        rc = a20_auth_change_password("", name, NULL, pw, 1, err, sizeof(err));
+    explicit_bzero(pw, sizeof(pw));
+    close(db_fd);
     if (rc != A20_AUTH_OK) {
         fprintf(stderr, "a20-useradd: %s\n", err);
         a20_auth_audit(name, "useradd-failed", err);
         return 1;
-    }
-
-    if (ask_password) {
-        char pw[256], why[160];
-        if (a20_read_password_twice(STDIN_FILENO, "New password: ", pw,
-                                    sizeof(pw), err, sizeof(err)) < 0) {
-            fprintf(stderr, "a20-useradd: %s\n", err);
-            a20_auth_audit(name, "useradd", "created without password");
-            return 1;
-        }
-        a20_auth_policy_t policy;
-        a20_auth_policy_load("", &policy);
-        if (a20_auth_check_quality(&policy, name, pw, why, sizeof(why)) !=
-            A20_AUTH_OK) {
-            memset(pw, 0, sizeof(pw));
-            fprintf(stderr, "a20-useradd: %s\n", why);
-            return 1;
-        }
-        rc = a20_auth_change_password("", name, NULL, pw, 1, err, sizeof(err));
-        memset(pw, 0, sizeof(pw));
-        if (rc != A20_AUTH_OK) {
-            fprintf(stderr, "a20-useradd: %s\n", err);
-            return 1;
-        }
     }
     a20_auth_audit(name, "useradd", "account created");
     printf("useradd: created %s\n", name);

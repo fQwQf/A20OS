@@ -17,9 +17,9 @@ extern const unsigned char _binary_a20_userdel_start[], _binary_a20_userdel_end[
 extern const unsigned char _binary_a20_groupadd_start[], _binary_a20_groupadd_end[];
 extern const unsigned char _binary_a20_usermod_start[], _binary_a20_usermod_end[];
 #ifdef CONFIG_RAMFS_SESSION_BROKER
-extern const unsigned char _binary_sessiond_rv_start[], _binary_sessiond_rv_end[];
-extern const unsigned char _binary_session_worker_rv_start[], _binary_session_worker_rv_end[];
-extern const unsigned char _binary_session_exec_rv_start[], _binary_session_exec_rv_end[];
+extern const unsigned char _binary_sessiond_start[], _binary_sessiond_end[];
+extern const unsigned char _binary_session_worker_start[], _binary_session_worker_end[];
+extern const unsigned char _binary_session_exec_start[], _binary_session_exec_end[];
 #endif
 #endif
 
@@ -150,9 +150,9 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     USER_ENTRY("/bin/a20-groupadd", a20_groupadd),
     USER_ENTRY("/bin/a20-usermod", a20_usermod),
 #ifdef CONFIG_RAMFS_SESSION_BROKER
-    USER_ENTRY("/bin/sessiond-rv", sessiond_rv),
-    USER_ENTRY("/bin/session-worker-rv", session_worker_rv),
-    USER_ENTRY("/bin/session-exec-rv", session_exec_rv),
+    USER_ENTRY("/bin/sessiond-" A20_RAMFS_NATIVE_TAG, sessiond),
+    USER_ENTRY("/bin/session-worker-" A20_RAMFS_NATIVE_TAG, session_worker),
+    USER_ENTRY("/bin/session-exec-" A20_RAMFS_NATIVE_TAG, session_exec),
 #endif
 #ifdef CONFIG_RAMFS_CONSOLE_DEV
     /* Like every entry after index 0, the size field starts as an end

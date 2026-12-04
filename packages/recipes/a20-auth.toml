@@ -14,7 +14,7 @@
 [package]
 name = "a20-auth"
 version = "0.1.0"
-release = 0
+release = 1
 description = "A20OS authentication daemon, account tools and server login"
 url = "https://github.com/fQwQf/A20OS"
 license = "Apache-2.0"
@@ -69,7 +69,7 @@ mode = "0755"
 # Native supervisor, if this variant built one.  Installed under a fixed name
 # so stage-2 init does not need the architecture tag.
 [[files]]
-src = "{build_dir}/svcmgr-rv"
+src = "{build_dir}/svcmgr-{native_tag}"
 dest = "/bin/a20-svcmgr"
 mode = "0755"
 optional = true
@@ -86,19 +86,19 @@ optional = true
 # connection runs a worker that authenticates via authd and spawns
 # session-exec with the target credentials through task_spawn v3.
 [[files]]
-src = "{build_dir}/sessiond-rv"
+src = "{build_dir}/sessiond-{native_tag}"
 dest = "/bin/a20-sessiond"
 mode = "0755"
 optional = true
 
 [[files]]
-src = "{build_dir}/session-worker-rv"
+src = "{build_dir}/session-worker-{native_tag}"
 dest = "/bin/a20-session-worker"
 mode = "0755"
 optional = true
 
 [[files]]
-src = "{build_dir}/session-exec-rv"
+src = "{build_dir}/session-exec-{native_tag}"
 dest = "/bin/a20-session-exec"
 mode = "0755"
 optional = true

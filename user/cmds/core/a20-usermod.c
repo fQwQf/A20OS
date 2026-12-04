@@ -49,6 +49,11 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *name = argv[optind];
+    int db_fd = a20_auth_db_lock("");
+    if (db_fd < 0) {
+        fprintf(stderr, "a20-usermod: cannot lock account database\n");
+        return 1;
+    }
     char err[256];
     int rc;
 
@@ -76,6 +81,7 @@ int main(int argc, char **argv)
             return 1;
         }
     }
+    close(db_fd);
     a20_auth_audit(name, "usermod", "account updated");
     printf("usermod: updated %s\n", name);
     return 0;

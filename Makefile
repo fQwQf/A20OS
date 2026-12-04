@@ -139,6 +139,7 @@ RAMFS_USERLAND ?= auto
 #    root console via /etc/a20/console-dev.  Secure by default; the insecure
 #    marker can no longer be produced by forgetting to pass a variable.
 RAMFS_CONSOLE_AUTH ?= 1
+RAMFS_SESSION_BROKER ?= 1
 RAMFS_DIAGNOSTICS ?= 0
 BUSYBOX_BINARY ?=
 BUSYBOX_MIRROR ?= https://dl-cdn.alpinelinux.org/alpine
@@ -1103,6 +1104,19 @@ endif
 # flash, and QEMU runners. Options that change compiled code, including
 # embedded deployment and cooperative boot, get distinct output directories.
 BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest,)$(if $(filter 1,$(RAMFS_DRIVER_TEST)),-drvtest,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter 1,$(KERNEL_SELFTESTS)),-selftests,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_RUNTIME_TEST))),-rt-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(PCI_APERTURE_TEST))),-pciap-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_BOOT_SELFTESTS))),-drvboot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(HYP_TEST))),-hyp-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(BOOT_SELFTEST))),-boot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(CLUSTER_SELFTEST))),-clx-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)
+
+ifeq ($(RAMFS_BUSYBOX),1)
+ifeq ($(RAMFS_CONSOLE_AUTH),0)
+BUILD_VARIANT := $(BUILD_VARIANT)-dev-console
+else ifneq ($(RAMFS_CONSOLE_AUTH),1)
+$(error RAMFS_CONSOLE_AUTH must be 0 or 1)
+endif
+ifeq ($(RAMFS_SESSION_BROKER),0)
+BUILD_VARIANT := $(BUILD_VARIANT)-no-session-broker
+else ifneq ($(RAMFS_SESSION_BROKER),1)
+$(error RAMFS_SESSION_BROKER must be 0 or 1)
+endif
+endif
 
 ifeq ($(NETFILTER_REWRITE_IMPL),rust)
 BUILD_VARIANT := $(BUILD_VARIANT)-nfrust
@@ -3524,16 +3538,15 @@ RAMFS_USER_PROGRAMS := busybox busybox_inittab busybox_rcS busybox_profile \
 # The non-setuid su client needs the Native session broker.  Embed it by
 # default so the RAMFS image has the same session-switch capability as the
 # server world; set RAMFS_SESSION_BROKER=0 to omit it.
-RAMFS_SESSION_BROKER ?= 1
 ifeq ($(RAMFS_SESSION_BROKER),1)
-RAMFS_NATIVE_PROGRAMS := sessiond-rv session-worker-rv session-exec-rv
+RAMFS_NATIVE_PROGRAMS := sessiond session-worker session-exec
 RAMFS_USER_PROGRAMS += $(RAMFS_NATIVE_PROGRAMS)
-CFLAGS += -DCONFIG_RAMFS_SESSION_BROKER
+CFLAGS += -DCONFIG_RAMFS_SESSION_BROKER -DA20_RAMFS_NATIVE_TAG='"$(NATIVE_TAG)"'
 endif
 ifeq ($(RAMFS_DIAGNOSTICS),1)
 RAMFS_USER_PROGRAMS += timer_preempt timer_idle nvme_stress
 endif
-ifneq ($(RAMFS_CONSOLE_AUTH),1)
+ifeq ($(RAMFS_CONSOLE_AUTH),0)
 CFLAGS += -DCONFIG_RAMFS_CONSOLE_DEV
 endif
 else

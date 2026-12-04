@@ -88,6 +88,12 @@ static int session_call(const a20_session_request_t *req,
         return -1;
     }
 
+    if (!a20_peer_is_root(fd)) {
+        snprintf(err, err_cap, "untrusted session socket");
+        close(fd);
+        return -1;
+    }
+
     struct iovec iov = {
         .iov_base = (void *)req,
         .iov_len = sizeof(*req),
@@ -147,6 +153,9 @@ static int fill_request(a20_session_request_t *req, const char *user,
             return -1;
         snprintf(req->password, sizeof(req->password), "%s", password);
     }
+    if ((command && strlen(command) >= sizeof(req->command)) ||
+        (shell && (shell[0] != '/' || strlen(shell) >= sizeof(req->shell))))
+        return -1;
     if (command)
         snprintf(req->command, sizeof(req->command), "%s", command);
     if (shell)
@@ -256,7 +265,7 @@ int main(int argc, char **argv)
                                      sizeof(password));
             }
             if (n < 0) {
-                memset(password, 0, sizeof(password));
+                explicit_bzero(password, sizeof(password));
                 fprintf(stderr, "Authentication failed\n");
                 return 1;
             }
@@ -265,17 +274,17 @@ int main(int argc, char **argv)
         a20_session_request_t req;
         if (fill_request(&req, target_name, password, command,
                          shell_override, login_mode) < 0) {
-            memset(&req, 0, sizeof(req));
-            memset(password, 0, sizeof(password));
+            explicit_bzero(&req, sizeof(req));
+            explicit_bzero(password, sizeof(password));
             fprintf(stderr, "a20-su: invalid request\n");
             return 1;
         }
-        memset(password, 0, sizeof(password));
+        explicit_bzero(password, sizeof(password));
 
         a20_session_response_t resp;
         char err[160] = "";
         int rc = session_call(&req, &resp, err, sizeof(err));
-        memset(&req, 0, sizeof(req));
+        explicit_bzero(&req, sizeof(req));
         if (rc == A20_SESSION_OK) {
             int code = resp.exit_code;
             memset(&resp, 0, sizeof(resp));

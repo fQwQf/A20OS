@@ -28,6 +28,7 @@ signed packages additionally verify with `--keys-dir`.
 
 Placeholders available in recipe fields:
     {arch}         target apk architecture (e.g. riscv64)
+    {native_tag}   suffix of Native executables for this architecture
     {variant}      user build variant (arch, or arch-nommu for NOMMU)
     {build_dir}    userland build output dir (build/user/<variant>)
     {extra_dir}    extra package build output dir (build/user/extra/<arch>)
@@ -398,6 +399,7 @@ def main() -> None:
 
     ph = Placeholders(
         arch=arch,
+        native_tag={"riscv64": "rv", "riscv32": "rv32", "loongarch64": "la"}.get(arch, arch),
         variant=variant,
         repo=str(repo_root),
         name=str(pkg["name"]),

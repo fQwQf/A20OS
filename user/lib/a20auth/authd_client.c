@@ -7,6 +7,7 @@
 #include "a20auth/authd_client.h"
 #include "a20auth/authd_protocol.h"
 #include "a20auth/auth.h"
+#include "a20auth/auth_cli.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,7 +37,7 @@ static int send_all(int fd, const void *buf, size_t len)
 {
     const unsigned char *p = buf;
     while (len) {
-        ssize_t n = send(fd, p, len, 0);
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -105,6 +106,12 @@ static int authd_call(a20_authd_request_t *req, a20_authd_response_t *out,
         return rc;
     }
 
+    if (!a20_peer_is_root(fd)) {
+        copy_err(err, err_cap, "untrusted authentication socket");
+        close(fd);
+        return rc;
+    }
+
     req->magic = A20_AUTHD_MAGIC;
     req->version = A20_AUTHD_VERSION;
     a20_authd_response_t resp;
@@ -121,6 +128,7 @@ static int authd_call(a20_authd_request_t *req, a20_authd_response_t *out,
         copy_err(err, err_cap, "authentication protocol mismatch");
         return rc;
     }
+    resp.message[sizeof(resp.message) - 1] = '\0';
     if (resp.status != A20_AUTH_OK)
         copy_err(err, err_cap, resp.message);
     rc = resp.status;
@@ -143,18 +151,14 @@ static int fill_identity(a20_authd_request_t *req, const char *user,
     return 0;
 }
 
-int a20_authd_verify(const char *user, const char *password,
-                     char *err, size_t err_cap)
+static int passwords_fit(const char *old, const char *newpw, char *err, size_t cap)
 {
-    a20_authd_request_t req;
-    if (fill_identity(&req, user, err, err_cap) < 0)
-        return A20_AUTH_E_ERROR;
-    req.op = A20_AUTHD_OP_VERIFY;
-    if (password)
-        snprintf(req.password, sizeof(req.password), "%s", password);
-    int rc = authd_call(&req, NULL, err, err_cap);
-    wipe(&req, sizeof(req));
-    return rc;
+    if ((old && strlen(old) >= A20_AUTHD_PASS_LEN) ||
+        (newpw && strlen(newpw) >= A20_AUTHD_PASS_LEN)) {
+        copy_err(err, cap, "password exceeds protocol limit");
+        return 0;
+    }
+    return 1;
 }
 
 int a20_authd_change(const char *user, const char *old_password,
@@ -163,7 +167,10 @@ int a20_authd_change(const char *user, const char *old_password,
     a20_authd_request_t req;
     if (fill_identity(&req, user, err, err_cap) < 0)
         return A20_AUTH_E_ERROR;
+    if (!passwords_fit(old_password, new_password, err, err_cap))
+        return A20_AUTH_E_ERROR;
     req.op = A20_AUTHD_OP_CHANGE;
+    req.flags = old_password ? A20_AUTHD_CHANGE_VERIFY_OLD : 0;
     if (old_password)
         snprintf(req.password, sizeof(req.password), "%s", old_password);
     if (new_password)
@@ -191,6 +198,8 @@ int a20_authd_enroll_root(const char *new_password, char *err, size_t err_cap)
     a20_authd_request_t req;
     if (fill_identity(&req, "root", err, err_cap) < 0)
         return A20_AUTH_E_ERROR;
+    if (!passwords_fit(NULL, new_password, err, err_cap))
+        return A20_AUTH_E_ERROR;
     req.op = A20_AUTHD_OP_ENROLL;
     if (new_password)
         snprintf(req.new_password, sizeof(req.new_password), "%s",
@@ -200,50 +209,82 @@ int a20_authd_enroll_root(const char *new_password, char *err, size_t err_cap)
     return rc;
 }
 
+static int account_query(unsigned op, const char *user, const char *password,
+                         a20_account_t *acct, a20_session_policy_t *policy,
+                         char *err, size_t err_cap)
+{
+    a20_authd_request_t req;
+    if (fill_identity(&req, user, err, err_cap) < 0 ||
+        !passwords_fit(password, NULL, err, err_cap))
+        return A20_AUTH_E_ERROR;
+    req.op = op;
+    if (password)
+        memcpy(req.password, password, strlen(password) + 1);
+
+    a20_authd_response_t resp;
+    int rc = authd_call(&req, &resp, err, err_cap);
+    wipe(&req, sizeof(req));
+    if (rc != A20_AUTH_OK && !(op == A20_AUTHD_OP_VERIFY && rc == A20_AUTH_E_NEED_CHANGE))
+        return rc;
+    if (strnlen(resp.name, sizeof(resp.name)) >= sizeof(acct->name) ||
+        strcmp(resp.name, user) != 0 ||
+        !memchr(resp.gecos, 0, sizeof(resp.gecos)) ||
+        !memchr(resp.shell, 0, sizeof(resp.shell)) ||
+        !memchr(resp.home, 0, sizeof(resp.home)) ||
+        resp.session_landlock_rule_count > A20_SESSION_LANDLOCK_MAX_RULES) {
+        copy_err(err, err_cap, "invalid authentication response");
+        return A20_AUTH_E_ERROR;
+    }
+    if (acct) {
+        memset(acct, 0, sizeof(*acct));
+        memcpy(acct->name, resp.name, strlen(resp.name) + 1);
+        acct->uid = (uid_t)resp.uid;
+        acct->gid = (gid_t)resp.gid;
+        snprintf(acct->gecos, sizeof(acct->gecos), "%s", resp.gecos);
+        snprintf(acct->home, sizeof(acct->home), "%s", resp.home);
+        snprintf(acct->shell, sizeof(acct->shell), "%s", resp.shell);
+        acct->has_shadow = resp.has_shadow;
+        acct->has_password = resp.has_password;
+        acct->locked = resp.locked;
+        acct->last_change = (long)resp.last_change;
+        acct->min_days = (long)resp.min_days;
+        acct->max_days = (long)resp.max_days;
+        acct->warn_days = (long)resp.warn_days;
+        acct->inactive_days = (long)resp.inactive_days;
+        acct->expire_days = (long)resp.expire_days;
+    }
+    if (policy) {
+        memset(policy, 0, sizeof(*policy));
+        policy->cap_bounding = resp.session_cap_bounding;
+        policy->cap_bounding_set = resp.session_cap_bounding_set;
+        policy->rlimit_mask = resp.session_rlimit_mask;
+        for (int i = 0; i < A20_SESSION_RLIMIT_COUNT; i++) {
+            policy->rlimit_soft[i] = resp.session_rlimit_soft[i];
+            policy->rlimit_hard[i] = resp.session_rlimit_hard[i];
+        }
+        policy->landlock_handled = resp.session_landlock_handled;
+        policy->landlock_rule_count = resp.session_landlock_rule_count;
+        for (uint32_t i = 0; i < policy->landlock_rule_count; i++)
+            policy->landlock_rules[i] = resp.session_landlock_rules[i];
+        policy->mls_ceiling = resp.session_mls_ceiling;
+        policy->mls_ceiling_set = resp.session_mls_ceiling_set;
+    }
+    return rc;
+}
+
 int a20_authd_lookup(const char *user, a20_account_t *out,
                      char *err, size_t err_cap)
 {
     if (!out)
         return A20_AUTH_E_ERROR;
     memset(out, 0, sizeof(*out));
+    return account_query(A20_AUTHD_OP_LOOKUP, user, NULL, out, NULL, err, err_cap);
+}
 
-    a20_authd_request_t req;
-    if (fill_identity(&req, user, err, err_cap) < 0)
-        return A20_AUTH_E_ERROR;
-    req.op = A20_AUTHD_OP_LOOKUP;
-
-    a20_authd_response_t resp;
-    memset(&resp, 0, sizeof(resp));
-    int rc = authd_call(&req, &resp, err, err_cap);
-    if (rc == A20_AUTH_OK) {
-        /* The daemon wrote bounded strings, but never trust a wire field to
-         * be terminated before handing it to snprintf. */
-        resp.name[sizeof(resp.name) - 1] = '\0';
-        resp.gecos[sizeof(resp.gecos) - 1] = '\0';
-        resp.home[sizeof(resp.home) - 1] = '\0';
-        resp.shell[sizeof(resp.shell) - 1] = '\0';
-
-        snprintf(out->name, sizeof(out->name), "%s", resp.name);
-        out->uid = (uid_t)resp.uid;
-        out->gid = (gid_t)resp.gid;
-        snprintf(out->gecos, sizeof(out->gecos), "%s", resp.gecos);
-        snprintf(out->home, sizeof(out->home), "%s", resp.home);
-        snprintf(out->shell, sizeof(out->shell), "%s", resp.shell);
-        out->has_shadow = resp.has_shadow;
-        out->has_password = resp.has_password;
-        out->locked = resp.locked;
-        out->last_change = (long)resp.last_change;
-        out->min_days = (long)resp.min_days;
-        out->max_days = (long)resp.max_days;
-        out->warn_days = (long)resp.warn_days;
-        out->inactive_days = (long)resp.inactive_days;
-        out->expire_days = (long)resp.expire_days;
-        /* No verifier crosses the daemon boundary. */
-        out->hash[0] = '\0';
-    }
-    wipe(&req, sizeof(req));
-    wipe(&resp, sizeof(resp));
-    return rc;
+int a20_authd_verify(const char *user, const char *password,
+                     char *err, size_t err_cap)
+{
+    return account_query(A20_AUTHD_OP_VERIFY, user, password, NULL, NULL, err, err_cap);
 }
 
 int a20_authd_session_policy(const char *user, a20_session_policy_t *out,
@@ -252,33 +293,13 @@ int a20_authd_session_policy(const char *user, a20_session_policy_t *out,
     if (!out)
         return A20_AUTH_E_ERROR;
     memset(out, 0, sizeof(*out));
+    return account_query(A20_AUTHD_OP_SESSION_POLICY, user, NULL, NULL, out, err, err_cap);
+}
 
-    a20_authd_request_t req;
-    if (fill_identity(&req, user, err, err_cap) < 0)
-        return A20_AUTH_E_ERROR;
-    req.op = A20_AUTHD_OP_SESSION_POLICY;
-
-    a20_authd_response_t resp;
-    memset(&resp, 0, sizeof(resp));
-    int rc = authd_call(&req, &resp, err, err_cap);
-    if (rc == A20_AUTH_OK) {
-        out->cap_bounding = resp.session_cap_bounding;
-        out->cap_bounding_set = resp.session_cap_bounding_set;
-        out->rlimit_mask = resp.session_rlimit_mask;
-        for (int i = 0; i < A20_SESSION_RLIMIT_COUNT; i++) {
-            out->rlimit_soft[i] = resp.session_rlimit_soft[i];
-            out->rlimit_hard[i] = resp.session_rlimit_hard[i];
-        }
-        out->landlock_handled = resp.session_landlock_handled;
-        out->landlock_rule_count = resp.session_landlock_rule_count;
-        if (out->landlock_rule_count > A20_SESSION_LANDLOCK_MAX_RULES)
-            out->landlock_rule_count = A20_SESSION_LANDLOCK_MAX_RULES;
-        for (uint32_t i = 0; i < out->landlock_rule_count; i++)
-            out->landlock_rules[i] = resp.session_landlock_rules[i];
-        out->mls_ceiling = resp.session_mls_ceiling;
-        out->mls_ceiling_set = resp.session_mls_ceiling_set;
-    }
-    wipe(&req, sizeof(req));
-    wipe(&resp, sizeof(resp));
-    return rc;
+int a20_authd_login_session(const char *user, const char *password,
+                            a20_account_t *acct, a20_session_policy_t *policy,
+                            char *err, size_t err_cap)
+{
+    return account_query(password ? A20_AUTHD_OP_VERIFY : A20_AUTHD_OP_SESSION_POLICY,
+                         user, password, acct, policy, err, err_cap);
 }

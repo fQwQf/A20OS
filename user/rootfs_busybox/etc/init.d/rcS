@@ -34,9 +34,12 @@ if [ -x /bin/a20-authd ]; then
 fi
 if [ -x /bin/a20-sessiond ]; then
     /bin/a20-sessiond &
-elif [ -x /bin/sessiond-rv ]; then
-    # RAMFS embeds Native outputs under their architecture-tagged names.
-    /bin/sessiond-rv &
+else
+    for broker in /bin/sessiond-*; do
+        [ -x "$broker" ] || continue
+        "$broker" &
+        break
+    done
 fi
 echo
 echo 'A20OS BusyBox RAMFS'

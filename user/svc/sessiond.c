@@ -86,6 +86,10 @@ static void put_str(const char *s)
 
 static int spawn_worker(a20_handle_t conn, int32_t euid)
 {
+    int slot = worker_slot_for(euid);
+    if (slot < 0)
+        return -1;
+
     a20_path_open_args_t oa;
     a20_memset(&oa, 0, sizeof(oa));
     oa.dir = A20_HANDLE_NULL;
@@ -133,12 +137,6 @@ static int spawn_worker(a20_handle_t conn, int32_t euid)
     if (r < 0)
         return -1;
 
-    int slot = worker_slot_for(euid);
-    if (slot < 0) {
-        (void)a20_task_kill(ta.out_task, 9);
-        (void)a20_hdl_close(ta.out_task);
-        return -1;
-    }
     g_workers[slot].task = ta.out_task;
     g_workers[slot].euid = euid;
     return 0;

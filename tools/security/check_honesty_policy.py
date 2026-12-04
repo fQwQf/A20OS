@@ -748,6 +748,7 @@ def check_auth_cli_single_path(tree: SourceTree) -> List[Violation]:
         # login talks to authd directly.
         "user/cmds/core/a20-login.c": (
             "a20_authd_available()", "a20_authd_lookup("),
+        "user/cmds/core/a20-passwd.c": ("a20_authd_lookup(", "a20_authd_change("),
         # su is a client of the session broker; the broker owns authd VERIFY.
         "user/cmds/core/a20-su.c": ("A20_SESSION_SOCKET",),
     }
@@ -1184,7 +1185,7 @@ def check_session_policy_compiled(tree: SourceTree) -> List[Violation]:
         found.append(_missing("session-policy-compiled", login_rel))
     else:
         code = strip_comments(login)
-        if "a20_authd_session_policy(" not in code or \
+        if "a20_authd_login_session(" not in code or \
                 "a20_start_session(" not in code or "&session_policy" not in code:
             found.append(
                 Violation("session-policy-compiled", login_rel, 1,
@@ -1266,8 +1267,8 @@ def check_su_session_broker(tree: SourceTree) -> List[Violation]:
     else:
         code = strip_comments(worker)
         for marker in ("A20_SPAWN_SET_CREDENTIALS", "A20_AUTHD_OP_VERIFY",
-                       "A20_SYS_task_spawn", "ta.uid = lookup.uid",
-                       "ta.gid = lookup.gid"):
+                       "A20_SYS_task_spawn", "ta.uid = account.uid",
+                       "ta.gid = account.gid"):
             if marker not in code:
                 found.append(
                     Violation("su-session-broker", worker_rel, 1,

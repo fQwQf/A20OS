@@ -16,6 +16,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <syslog.h>
 #include <termios.h>
@@ -31,7 +32,8 @@ static void tty_signal(int sig)
 {
     if (g_saved_valid && g_tty_fd >= 0)
         (void)tcsetattr(g_tty_fd, TCSANOW, &g_saved_termios);
-    (void)write(STDERR_FILENO, "\n", 1);
+    ssize_t unused = write(STDERR_FILENO, "\n", 1);
+    (void)unused;
     signal(sig, SIG_DFL);
     raise(sig);
     _exit(128 + sig);
@@ -100,19 +102,19 @@ int a20_read_line_fd(int fd, const char *prompt, int echo,
     }
 
     size_t len = 0;
-    int overflow = 0;
+    int input_error = 0;
     for (;;) {
         char c;
         ssize_t n = read(fd, &c, 1);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            len = (size_t)-errno;
+            input_error = -errno;
             break;
         }
         if (n == 0) {
             if (len == 0) {
-                len = (size_t)-ECONNRESET;
+                input_error = -ECONNRESET;
             }
             break;
         }
@@ -120,10 +122,12 @@ int a20_read_line_fd(int fd, const char *prompt, int echo,
             break;
         if (c == '\r' && tty)
             break;
-        if (len + 1 < cap) {
+        if (c == '\0') {
+            input_error = -EINVAL;
+        } else if (len + 1 < cap) {
             buf[len++] = c;
         } else {
-            overflow = 1;
+            input_error = -E2BIG;
         }
     }
 
@@ -132,13 +136,12 @@ int a20_read_line_fd(int fd, const char *prompt, int echo,
         g_saved_valid = 0;
         g_tty_fd = -1;
         tty_restore_handlers();
-        if (!overflow)
-            (void)write_str(fd, "\n");
+        (void)write_str(STDERR_FILENO, "\n");
     }
-    if (overflow)
-        return -E2BIG;
-    if ((ssize_t)len < 0)
-        return (int)len;
+    if (input_error) {
+        explicit_bzero(buf, cap);
+        return input_error;
+    }
     buf[len] = '\0';
     return (int)len;
 }
@@ -157,17 +160,27 @@ int a20_read_password_twice(int fd, const char *prompt, char *buf, size_t cap,
     int m = a20_read_line_fd(fd, "Retype new password: ", 0, second,
                              sizeof(second));
     if (m < 0) {
-        memset(second, 0, sizeof(second));
+        explicit_bzero(buf, cap);
+        explicit_bzero(second, sizeof(second));
         snprintf(err, err_cap, "cannot read password: %s", strerror(-m));
         return -1;
     }
     if (strcmp(buf, second) != 0) {
-        memset(second, 0, sizeof(second));
+        explicit_bzero(buf, cap);
+        explicit_bzero(second, sizeof(second));
         snprintf(err, err_cap, "passwords do not match");
         return -1;
     }
-    memset(second, 0, sizeof(second));
+    explicit_bzero(second, sizeof(second));
     return 0;
+}
+
+int a20_peer_is_root(int fd)
+{
+    struct ucred peer;
+    socklen_t len = sizeof(peer);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
+           len == sizeof(peer) && peer.pid > 0 && peer.uid == 0;
 }
 
 int a20_fd_is_console(int fd)
@@ -419,7 +432,10 @@ int a20_start_session(const char *root, const a20_account_t *acct,
     }
 
     a20_auth_policy_t auth_policy;
-    a20_auth_policy_load(root, &auth_policy);
+    if (a20_auth_policy_load(root, &auth_policy) < 0) {
+        snprintf(err, err_cap, "cannot load authentication policy");
+        return -1;
+    }
     umask(auth_policy.umask);
 
     if (chdir_home) {
@@ -533,8 +549,10 @@ void a20_auth_audit(const char *user, const char *event, const char *detail)
     safe_detail[di] = '\0';
     int n = snprintf(line, sizeof(line), "%s a20-auth %s user=%s %s\n",
                      stamp, event, safe_user, safe_detail);
-    if (n > 0 && (size_t)n < sizeof(line))
-        (void)write(fd, line, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(line)) {
+        ssize_t w = write(fd, line, (size_t)n);
+        (void)w;
+    }
     close(fd);
 }
 

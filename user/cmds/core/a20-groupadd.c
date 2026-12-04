@@ -42,6 +42,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "a20-groupadd: root only\n");
         return 1;
     }
+    int db_fd = a20_auth_db_lock("");
+    if (db_fd < 0) {
+        fprintf(stderr, "a20-groupadd: cannot lock account database\n");
+        return 1;
+    }
     char err[256];
     int rc = a20_auth_groupadd("", argv[optind], gid, have_gid, err,
                                sizeof(err));
@@ -50,6 +55,7 @@ int main(int argc, char **argv)
         a20_auth_audit(argv[optind], "groupadd-failed", err);
         return 1;
     }
+    close(db_fd);
     a20_auth_audit(argv[optind], "groupadd", "group created");
     printf("groupadd: created %s\n", argv[optind]);
     return 0;
