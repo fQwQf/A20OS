@@ -47,6 +47,21 @@ static int ckpt_read_full(int fd, void *buf, size_t len)
     return 0;
 }
 
+__attribute__((weak)) int arch_ckpt_validate_regs(const proc_debug_regs_t *regs)
+{
+    (void)regs;
+    return 0;
+}
+
+__attribute__((weak)) void arch_ckpt_restore_task_extra(task_t *t,
+                                                        trap_context_t *trap,
+                                                        const proc_debug_regs_t *regs)
+{
+    (void)t;
+    (void)trap;
+    (void)regs;
+}
+
 static int ckpt_read_at(int fd, uint64_t off, void *buf, size_t len)
 {
     if (vfs_lseek(fd, (long)off, SEEK_SET) < 0)
@@ -187,6 +202,9 @@ int proc_ckpt_restore(int in_fd)
                                   ARCH_ELF_MACHINE);
     if (rc < 0)
         return rc;
+    rc = arch_ckpt_validate_regs(&hdr.regs);
+    if (rc < 0)
+        return rc;
     /* Never let a checkpoint smuggle in another identity: the restored task
      * keeps the RESTORER's credentials; the recorded uid is only a guard.
      * A restorer that carries a different identity needs the administrator
@@ -305,6 +323,7 @@ int proc_ckpt_restore(int in_fd)
      * checkpointed task's stale one, resuming the restored task on the dead
      * task's page table. */
     arch_ptrace_import_regs(trap, &hdr.regs);
+    arch_ckpt_restore_task_extra(t, trap, &hdr.regs);
     TRAP_CTX_KScratch0(trap) = user_as;
     trap->kernel_tp = (uint64_t)(uintptr_t)t;
     arch_trap_ctx_set_kernel_stack(trap, ks_top);

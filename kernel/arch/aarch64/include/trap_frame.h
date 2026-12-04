@@ -293,24 +293,30 @@ static inline void arch_ptrace_export_regs(const trap_context_t *ctx,
                                            proc_debug_regs_t *out) {
     for (int i = 0; i < 31; i++)
         out->regs[i] = ctx->x[i];
+    out->regs[31] = ctx->tpidr;
     out->sp = ctx->sp;
     out->pc = ctx->elr;
     out->status = ctx->spsr;
     out->orig_syscall = ctx->x[8];
     for (int i = 0; i < 64; i++)
         out->fp[i] = ctx->v[i];
+    out->fcsr = ((uint64_t)(uint32_t)ctx->fpcr) |
+                (((uint64_t)(uint32_t)ctx->fpsr) << 32);
 }
 
 static inline void arch_ptrace_import_regs(trap_context_t *ctx,
                                            const proc_debug_regs_t *in) {
     for (int i = 0; i < 31; i++)
         ctx->x[i] = in->regs[i];
+    ctx->tpidr = in->regs[31];
     ctx->sp = in->sp;
     ctx->elr = in->pc;
     ctx->spsr = in->status;
     ctx->x[8] = in->orig_syscall;
     for (int i = 0; i < 64; i++)
         ctx->v[i] = in->fp[i];
+    ctx->fpcr = (uint32_t)in->fcsr;
+    ctx->fpsr = (uint32_t)(in->fcsr >> 32);
 }
 
 #endif
