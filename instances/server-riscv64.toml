@@ -9,6 +9,15 @@ name = "server-riscv64"
 description = "Minimal server image via apk world 'server' (dropbear SSH, chrony, busybox syslogd/crond)"
 arch = "riscv64"
 
+[kernel]
+# High-connection server: keep descriptors below 4096 on the flat fast path
+# and allocate 256-slot chunks lazily above it.  The Native handle table uses
+# the same 1 MiB name budget plus 64 slots for stdio/root/self and the
+# fd-to-handle mapping range, so a Linux process can exec a Native image
+# without dropping descriptors.
+fdtable_chunked = true
+native_handle_quota = 1048640
+
 [machine]
 memory = "1G"
 smp = 2

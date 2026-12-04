@@ -775,6 +775,12 @@ int vfs_truncate(const char *path, size_t size) {
 
 int vfs_ftruncate(int fd, size_t size) {
     vfile_t *vf = vfs_get_file_ref(fd);
+    int r = vfs_vfile_truncate(vf, size);
+    vfs_put_file_ref(fd, vf);
+    return r;
+}
+
+int vfs_vfile_truncate(vfile_t *vf, size_t size) {
     if (!vf) return -EBADF;
     int r = 0;
     size_t old_size = vf->vnode ? vf->vnode->size : 0;
@@ -795,6 +801,5 @@ int vfs_ftruncate(int fd, size_t size) {
         if (vf->vnode && size > old_size)
             quota_account_space(vf->vnode, size - old_size);
     }
-    vfs_put_file_ref(fd, vf);
     return r;
 }

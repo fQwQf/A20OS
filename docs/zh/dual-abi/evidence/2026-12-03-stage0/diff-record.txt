@@ -1,0 +1,27 @@
+case	kind	host_linux	guest_marker	result	detail
+open_excl_existing	linux	EEXIST	native-ipc-riscv64.log: [OPEN-EXCL] PASS	PASS	
+open_trunc	linux	size=0	native-ipc-riscv64.log: [OPEN-TRUNC] PASS	PASS	
+open_relative_dir	linux	success	native-ipc-riscv64.log: [OPEN-RELDIR] PASS	PASS	
+open_path	linux	fstat=ok;read=EBADF	native-ipc-riscv64.log: [OPEN-PATH] PASS	PASS	
+dup_shared_offset	linux	offset=3	native-ipc-riscv64.log: [SHARE-FORK] PASS	PASS	
+poll_timeout_zero	linux	empty=0;ready=1	poll-edge-riscv64.log: POLL_EDGE: poll_timeouts ok	PASS	
+epoll_lt	linux	first=1;second=1	poll-edge-riscv64.log: POLL_EDGE: epoll_et_lt ok	PASS	
+epoll_et	linux	first=1;drained=0;second=1	poll-edge-riscv64.log: POLL_EDGE: epoll_et_lt ok	PASS	
+epoll_oneshot	linux	first=1;second=0;rearmed=1	poll-edge-riscv64.log: POLL_EDGE: epoll_oneshot ok	PASS	
+epoll_dup_alias	linux	events=2	poll-edge-riscv64.log: POLL_EDGE: epoll_dup ok	PASS	
+emfile_no_create	linux	open=EMFILE;exists=0	native-ipc-riscv64.log: [EMFILE-SIDEEFFECT] PASS	PASS	
+native_bad_handle_after_close	native	n/a	native-futex-riscv64.log: NATIVE_FILES: PASS bytes=2048 fnv=60f4edc5	PASS	fixture checks BAD_HANDLE after close
+native_stat_only_read	native	n/a	native-futex-riscv64.log: NATIVE_FILES: PASS bytes=2048 fnv=60f4edc5	PASS	fixture checks ACCESS for STAT-only handle
+native_missing_path	native	n/a	native-futex-riscv64.log: NATIVE_FILES: PASS bytes=2048 fnv=60f4edc5	PASS	fixture checks NOT_FOUND for missing path
+native_queue_full	native	n/a	native-ipc-riscv64.log: [RES-QUEUE] PASS delivered=2 dropped=1	PASS	2 delivered, 1 dropped, waiter woken
+native_user_copy_fault	native	n/a	native-ipc-riscv64.log: NATIVE_IPC: recv-txn partial-copy PASS	PASS	post-dequeue usercopy rollback
+native_cancel_destroy	native	n/a	native-ipc-riscv64.log: [WAIT-DESTROY] PASS	PASS	weak watch removed on target destruction
+native_watch_update_alias	native	n/a	native-ipc-riscv64.log: [DUAL-ABI-WAIT] PASS	PASS	alias watch update delivers the last registration
+native_cancel	native	n/a	native-ipc-riscv64.log: [WAIT-CANCEL-RACE] PASS	PASS	cancel and notify callback race completes
+native_queued_events	native	n/a	native-ipc-riscv64.log: [RES-QUEUE] PASS delivered=2 dropped=1	PASS	already queued events delivered before overflow
+
+replay host: python3 -I tests/tools/host-tests/stage0_linux_probe.py
+replay guest: python3 tests/tools/smoke.py smoke-native-ipc
+replay guest: python3 tests/tools/smoke.py smoke-poll-edge
+replay guest: python3 tests/tools/smoke.py smoke-native-handle
+replay guest: python3 tests/tools/smoke.py smoke-native-futex

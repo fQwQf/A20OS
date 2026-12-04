@@ -1,0 +1,84 @@
+
+A20OS RV32 M-mode MCU board=qemu-virt-riscv32-mcu
+[BOOT] scheduler initialized heap=107200 bytes
+A20OS CMSIS-RTOS2 experiments 4.1-4.9
+[4.1] thread create/join, osDelay
+[4.1] threadA step 1
+[4.1] threadB step 1
+[4.1] threadA step 2
+[4.1] threadB step 2
+[MCU TEST] preemption=irq-return
+[MCU TEST] PASS heap atomics timer sleep context-switch completion worker=5
+[4.1] threadA step 3
+[4.1] threadA step 4
+[4.1] threadB step 3
+[4.1] threadA step 5
+[4.1] threadB step 4
+[4.1] threadA finished
+[4.1] threadB step 5
+[4.1] threadB finished
+[4.1] PASS steps=5/5
+[4.2] counting semaphore producer/consumer
+[4.2] semaphore=0x80044a30
+[4.2] producer release 1 -> 0
+[4.2] consumer acquire 1 -> 0
+[4.2] producer release 2 -> 0
+[4.2] consumer acquire 2 -> 0
+[4.2] producer release 3 -> 0
+[4.2] consumer acquire 3 -> 0
+[4.2] producer release 4 -> 0
+[4.2] consumer acquire 4 -> 0
+[4.2] producer release 5 -> 0
+[4.2] consumer acquire 5 -> 0
+[4.2] PASS taken=5 produced=5
+[4.3] one-shot and periodic timers
+[4.3] one-shot callback fired
+[MCU-BENCH] stack size=3072 console=1848 worker=1724 wake=904
+[MCU-BENCH] heap arena=129792 used=116608 peak=128976 free=13184 largest=6512 alloc=174 free_calls=140 fail=0 backend_calls=0 backend_ok=0 worst_alloc_ticks=0
+[MCU-BENCH] sram static=189696 heap_peak=128976 reserved_stack=8192 peak=326864 budget=327680 headroom=816
+[MCU-BENCH] wake iterations=100 worst_ticks=9 timer_hz=1000
+[MCU-BENCH] pool quota=16 cycles=3 fill_ok=1 fill_worst_ticks=0 drain_worst_ticks=0 fail_code=0 recycled_handle=0 file_rights=0x0 channel_rights=0x0 eventq_rights=0x0
+[MCU-BENCH] PASS
+A20OS MCU READY
+help: help info heap ticks tasks test reboot
+a20> [4.3] PASS once=1 periodic=12
+[4.4] vendor IRQ, GPIO and PWM
+[4.4] PASS irq=5
+[4.5] static priorities and priority inheritance
+[4.5] create-priority
+  CHECK FAILED: two priority threads created
+  CHECK FAILED: creation priorities reached the kernel
+[4.5] create-priority done ok=0
+[4.5] set-priority
+  CHECK FAILED: equal-priority threads created
+[4.5] set-priority done ok=0
+[4.5] kernel-lock
+  CHECK FAILED: high thread created while locked
+  CHECK FAILED: released lock let the higher-priority thread run
+[4.5] kernel-lock done ok=0
+[4.5] priority-inheritance
+  CHECK FAILED: owner thread created
+[4.5] chained-priority-inheritance
+  CHECK FAILED: chain owner
+[4.5] initial-thread-inheritance
+  CHECK FAILED: initial high waiter
+  CHECK FAILED: initial thread inherited the waiter priority
+  CHECK FAILED: initial waiter completed
+[4.5] initial done ok=0
+[4.5] FAIL create=0 setprio=0 lock=0 inherit=0 chain=0 init=0
+[4.6] cross-thread suspend/resume
+  CHECK FAILED: suspend worker created
+[4.7] osKernelSuspend tickless idle
+[4.7] PASS slept=15 elapsed=15
+[4.8] latency measurement (raw cycle counter)
+[4.8] tick_hz=1000 raw_hz=1000000000 tick_cycles=1000000
+[4.8] delay_jitter_cycles min=2270090 avg=2768932 max=3733660
+[4.8] syscall_cycles min=155230 avg=173117 max=247836
+[4.8] PASS delay=3733660 syscall=247836
+[4.9] PMP allow-list isolation
+  CHECK FAILED: alloc allowed page
+  CHECK FAILED: alloc victim page
+[4.9] FAIL allocate
+RESULT FAIL checks=54
+[DEMO] experiments 4.1-4.9: FAIL (checks=54, heap-free=6544)
+qemu-system-riscv32: terminating on signal 15 from pid 1510646 (timeout)

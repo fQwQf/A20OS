@@ -263,7 +263,11 @@ int a20_clone_init_arch(task_t *t, task_t *parent, uint64_t flags, vaddr_t stack
     void *kstack = kmalloc(KERNEL_STACK_SIZE);
     if (!kstack)
         return -ENOMEM;
+#ifdef CONFIG_MCU_BENCH
+    memset(kstack, 0xA5, KERNEL_STACK_SIZE);
+#else
     memset(kstack, 0, KERNEL_STACK_SIZE);
+#endif
     t->kstack_base = kstack;
     uint64_t ks_top = (uint64_t)(uintptr_t)kstack + KERNEL_STACK_SIZE;
     if (parent->trap_ctx) {

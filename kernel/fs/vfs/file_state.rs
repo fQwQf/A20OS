@@ -23,6 +23,9 @@ pub const O_RDONLY: c_int = 0;
 pub const O_WRONLY: c_int = 1;
 pub const O_RDWR: c_int = 2;
 pub const O_ACCMODE: c_int = 3;
+/// `core/fcntl.h`: an O_PATH descriptor carries no read/write authority even
+/// though its access-mode bits read as O_RDONLY.
+pub const O_PATH: c_int = 0x200000;
 
 // Filesystem types (fs/vfs.h).
 pub const FS_TYPE_RAMFS: c_int = 1;
@@ -39,6 +42,9 @@ pub const VFS_MOUNT_RDONLY: u32 = 0x1;
 /// `read(2)` is allowed for a read-only or read-write descriptor.
 #[no_mangle]
 pub extern "C" fn a20_vfs_should_read(flags: c_int) -> c_int {
+    if flags & O_PATH != 0 {
+        return 0;
+    }
     let acc = flags & O_ACCMODE;
     if acc == O_RDONLY || acc == O_RDWR {
         1
@@ -50,6 +56,9 @@ pub extern "C" fn a20_vfs_should_read(flags: c_int) -> c_int {
 /// `write(2)` is allowed for a write-only or read-write descriptor.
 #[no_mangle]
 pub extern "C" fn a20_vfs_should_write(flags: c_int) -> c_int {
+    if flags & O_PATH != 0 {
+        return 0;
+    }
     let acc = flags & O_ACCMODE;
     if acc == O_WRONLY || acc == O_RDWR {
         1

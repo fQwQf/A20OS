@@ -27,6 +27,7 @@
 #include "hyp/hyp_vcpu.h"
 #include "hyp/hyp_bridge.h"
 #include "drivers/core/driver_core.h"
+#include "abi/native/types.h"
 
 /* a20_channel_fd_install() returns a task-local fd.  Resolve its global fd
  * before exposing it to userspace so the bridge follows the same acquisition

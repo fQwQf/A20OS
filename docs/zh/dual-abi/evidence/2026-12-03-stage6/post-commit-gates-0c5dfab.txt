@@ -1,0 +1,40 @@
+commit=0c5dfabc4543d2019c90f53780ce8fbc6cd32427
+tests_submodule=ddca4cdec5236726f4611e499c63cbef478598fe
+date_utc=2026-12-03T03:09:25Z
+branch=wip/dual-abi-verified-20261203
+tag=dual-abi-verified-20261203 -> 0c5dfabc4543d2019c90f53780ce8fbc6cd32427
+
+smoke-native-ipc: PASS
+smoke-native-ipc-chunked: PASS
+smoke-poll-edge: PASS
+smoke-desktop-3000-bench: PASS
+smoke-native-futex: PASS
+smoke-dual-abi-bench-100k: PASS
+
+markers:
+post-commit-0c5dfab-native-ipc.log:[DUAL-ABI-WAIT] PASS
+post-commit-0c5dfab-native-ipc.log:[CKPT-HANDLE] PASS fd=42 off=3 data=ABCDEF
+post-commit-0c5dfab-native-ipc.log:NATIVE_IPC: PASS
+post-commit-0c5dfab-native-ipc-chunked.log:[SERVER-CHUNK-HIGH] PASS fd=100000
+post-commit-0c5dfab-native-ipc-chunked.log:[SERVER-CHUNK-DENSE] PASS fds=5004 high=908
+post-commit-0c5dfab-native-ipc-chunked.log:[SERVER-CHUNK-MEM] PASS grow_fail=ENOMEM
+post-commit-0c5dfab-native-ipc-chunked.log:NATIVE_IPC: PASS
+post-commit-0c5dfab-poll-edge.log:POLL_EDGE: PASS
+post-commit-0c5dfab-desktop-3000.log:[DESKTOP-TABLE] bytes total=38256 static=880 capacity=4096 entries=3003 fd64_ticks=1449 fd128_ticks=2267 fd256_ticks=4595 fd512_ticks=1757 fd1024_ticks=1329 fd2048_ticks=1746
+post-commit-0c5dfab-desktop-3000.log:[DESKTOP-TABLE] PASS
+post-commit-0c5dfab-desktop-3000.log:DESKTOP_BENCH: PASS
+post-commit-0c5dfab-native-futex.log:NATIVE_FILES: PASS bytes=2048 fnv=60f4edc5
+post-commit-0c5dfab-native-futex.log:NATIVE_ATOMIC32: PASS
+post-commit-0c5dfab-native-futex.log:NATIVE_FUTEX: PASS
+post-commit-0c5dfab-dual-abi-bench-100k.log:[A100K-NATIVE-SINGLEQ-REG] ops=100000 ns_total=11605668000 ns_mean=116056 p50_ub_ns=131071 p99_ub_ns=524287 sample_mean_ns=125707 sample_min_ns=3500 sample_max_ns=560500 samples=4096 ops_per_sec=8616
+post-commit-0c5dfab-dual-abi-bench-100k.log:[A100K-NATIVE-SINGLEQ-WAIT] ready=1000 got=1000 unique=1000 ns_total=67700 events_per_sec=14771048
+post-commit-0c5dfab-dual-abi-bench-100k.log:[A100K-NATIVE-SINGLEQ-MEM] bytes=61997056 bytes_per_1k=619970
+post-commit-0c5dfab-dual-abi-bench-100k.log:[A100K-BENCH] PASS
+
+sha256:
+7a836d6fcf8e54ee192843804d205285eb4ee4ac309bf7ee549cbc0e716d5bc2  post-commit-0c5dfab-desktop-3000.log
+2269d303e343744aad22eb72522c410cc5b495151a0c000f302f9ae87a614eca  post-commit-0c5dfab-dual-abi-bench-100k.log
+c4cf5bd3834bae2ad3e549da29cff9729b5d992a00a6172204d85ae678ac47ff  post-commit-0c5dfab-native-futex.log
+0605fd1d417df330ebd4a3b1de08f136fb01a35594e356becf75e1bc4db821e3  post-commit-0c5dfab-native-ipc-chunked.log
+bc678732caa74308dd8fc42d432a0cdf58cc66a8871f47eb48c2f16e987dc25a  post-commit-0c5dfab-native-ipc.log
+e48f89f30a024800bbd928f1b811611bb4de3aa29730567e4891d57dab88a0f7  post-commit-0c5dfab-poll-edge.log

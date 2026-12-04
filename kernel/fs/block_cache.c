@@ -11,6 +11,7 @@
 #include "core/panic.h"
 #include "core/timer.h"
 #include "core/lock_counters.h"
+#include "core/klog.h"
 #include "proc/proc.h"
 
 /*
@@ -601,6 +602,9 @@ static void bcache_sync_clear_block(void *ctx, size_t i, uint64_t lba, uint64_t 
 static int bcache_sync_write(void *ctx, uint64_t lba, const uint8_t *data, size_t sectors)
 {
     bcache_t *bc=ctx; int r=bc->dev->write_sector(bc->dev,lba,(const char *)data,sectors);
+    if (r == -EINVAL)
+        kerr("[BCACHE] write_sector EINVAL lba=%llu sectors=%zu\n",
+             (unsigned long long)lba, sectors);
     bcache_account_device_io(bc->dev,r,1);
     a20_perf_count(A20_PERF_PCACHE_WRITEBACK_IOS);
     a20_perf_add(A20_PERF_PCACHE_WRITEBACK_PAGES,
@@ -624,6 +628,11 @@ static int bcache_sync_write_many(void *ctx, const block_write_t *vectors,
     }
 
     int r = bc->dev->write_batch(bc->dev, vectors, nr);
+    if (r == -EINVAL && nr)
+        kerr("[BCACHE] write_batch EINVAL nr=%zu first_lba=%llu first_count=%zu "
+             "capacity=%llu\n",
+             nr, (unsigned long long)vectors[0].lba, (size_t)vectors[0].count,
+             (unsigned long long)bc->dev->capacity);
     /* Count submitted vectors as writeback attempts, including failed batches. */
     for (size_t i = 0; i < nr; i++) {
         a20_perf_count(A20_PERF_PCACHE_WRITEBACK_IOS);
@@ -675,7 +684,7 @@ static int bcache_sync_common(bcache_t *bc, const uint64_t *page_nos,
         if (r < 0) return r;
     }
     if (bcache_write_quarantined(bc)) return -EIO;
-    return a20_bcache_sync_transaction(
+    int ret = a20_bcache_sync_transaction(
         bc, (size_t)bc->page_pool_size, (size_t)bc->pool_size,
         page_nos, page_count, (int)mode, bc->page_pool, &bc->dirty_pages,
         bc->pool, &bc->dirty_blocks,
@@ -685,6 +694,11 @@ static int bcache_sync_common(bcache_t *bc, const uint64_t *page_nos,
         bcache_sync_flush, bcache_sync_lock, bcache_sync_unlock,
         bcache_sync_error, bcache_sync_borrow_buffer,
         bcache_sync_release_buffer);
+    if (ret == -EINVAL)
+        kerr("[BCACHE] sync rejected mode=%d pages=%zu dirty_pool=%zu\n",
+             (int)mode, (size_t)bc->page_pool_size,
+             bc->dirty_pages.pool_count);
+    return ret;
 }
 
 int bcache_sync_checked(bcache_t *bc) {

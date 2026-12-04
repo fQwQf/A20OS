@@ -161,6 +161,11 @@ void vfile_get(vfile_t *vf)
     (void)refcount_inc_not_zero(&vf->ref_count);
 }
 
+bool vfs_try_get_file_ref(vfile_t *vf)
+{
+    return vf && refcount_inc_not_zero(&vf->ref_count);
+}
+
 int vfile_ref_read(vfile_t *vf)
 {
     if (!vf)

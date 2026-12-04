@@ -1,0 +1,91 @@
+A20OS 100k server capacity benchmark summary
+
+three QEMU 2-vCPU/1GiB boots; smoke-dual-abi-bench-100k
+P50/P99 are log2-histogram upper bounds.
+
+LINUX-REG.ops: median=100000 values=100000,100000,100000
+LINUX-REG.ns_total: median=61830209200 values=79457049400,61830209200,60436668000
+LINUX-REG.ns_mean: median=618302 values=794570,618302,604366
+LINUX-REG.p50_ub_ns: median=1048575 values=1048575,1048575,1048575
+LINUX-REG.p99_ub_ns: median=2097151 values=2097151,2097151,2097151
+LINUX-REG.sample_mean_ns: median=606739 values=777818,606739,591579
+LINUX-REG.sample_min_ns: median=5900 values=5900,5900,5900
+LINUX-REG.sample_max_ns: median=2043400 values=2500600,1891400,2043400
+LINUX-REG.samples: median=4096 values=4096,4096,4096
+LINUX-REG.ops_per_sec: median=1617 values=1258,1617,1654
+NATIVE-REG.ops: median=100000 values=100000,100000,100000
+NATIVE-REG.ns_total: median=836854900 values=857365800,836854900,824766500
+NATIVE-REG.ns_mean: median=8368 values=8573,8368,8247
+NATIVE-REG.p50_ub_ns: median=8191 values=8191,8191,8191
+NATIVE-REG.p99_ub_ns: median=32767 values=16383,32767,32767
+NATIVE-REG.sample_mean_ns: median=7922 values=6082,7922,7970
+NATIVE-REG.sample_min_ns: median=2300 values=2300,2300,2300
+NATIVE-REG.sample_max_ns: median=141300 values=138900,141300,257600
+NATIVE-REG.samples: median=4096 values=4096,4096,4096
+NATIVE-REG.ops_per_sec: median=119495 values=116636,119495,121246
+LINUX-WAIT.ready: median=1000 values=1000,1000,1000
+LINUX-WAIT.scanned: median=100000 values=100000,100000,100000
+LINUX-WAIT.samples: median=5 values=5,5,5
+LINUX-WAIT.ns_mean: median=19684700 values=21165960,19684700,19660380
+LINUX-WAIT.p50_ub_ns: median=1048575 values=1048575,1048575,1048575
+LINUX-WAIT.p99_ub_ns: median=134217727 values=134217727,134217727,134217727
+LINUX-WAIT.events_per_sec: median=50800 values=47245,50800,50863
+NATIVE-WAIT.ready: median=1000 values=1000,1000,1000
+NATIVE-WAIT.waits: median=100 values=100,100,100
+NATIVE-WAIT.scanned_per_wait: median=1000 values=1000,1000,1000
+NATIVE-WAIT.ns_total: median=146474600 values=204874700,146474600,145521500
+NATIVE-WAIT.ns_mean: median=1464746 values=2048747,1464746,1455215
+NATIVE-WAIT.p50_ub_ns: median=2097151 values=2097151,2097151,2097151
+NATIVE-WAIT.p99_ub_ns: median=2097151 values=4194303,2097151,2097151
+NATIVE-WAIT.events_per_sec: median=6827 values=4881,6827,6871
+NATIVE-SINGLEQ-REG.ops: median=100000 values=100000,100000,100000
+NATIVE-SINGLEQ-REG.ns_total: median=12183363800 values=15514814100,12183363800,11851689400
+NATIVE-SINGLEQ-REG.ns_mean: median=121833 values=155148,121833,118516
+NATIVE-SINGLEQ-REG.p50_ub_ns: median=131071 values=262143,131071,131071
+NATIVE-SINGLEQ-REG.p99_ub_ns: median=524287 values=524287,524287,524287
+NATIVE-SINGLEQ-REG.sample_mean_ns: median=131058 values=157676,131058,127885
+NATIVE-SINGLEQ-REG.sample_min_ns: median=3500 values=3500,3500,2400
+NATIVE-SINGLEQ-REG.sample_max_ns: median=674400 values=640000,674400,767000
+NATIVE-SINGLEQ-REG.samples: median=4096 values=4096,4096,4096
+NATIVE-SINGLEQ-REG.ops_per_sec: median=8207 values=6445,8207,8437
+NATIVE-SINGLEQ-WAIT.ready: median=1000 values=1000,1000,1000
+NATIVE-SINGLEQ-WAIT.got: median=1000 values=1000,1000,1000
+NATIVE-SINGLEQ-WAIT.unique: median=1000 values=1000,1000,1000
+NATIVE-SINGLEQ-WAIT.ns_total: median=65300 values=109200,65300,65300
+NATIVE-SINGLEQ-WAIT.events_per_sec: median=15313935 values=9157509,15313935,15313935
+NATIVE-SINGLEQ-MEM.bytes: median=61997056 values=61997056,61997056,61997056
+NATIVE-SINGLEQ-MEM.bytes_per_1k: median=619970 values=619970,619970,619970
+NATIVE-HANDLE-REG.ops: median=100000 values=100000,100000,100000
+NATIVE-HANDLE-REG.ns_total: median=146713300 values=150491200,146713300,137599900
+NATIVE-HANDLE-REG.ns_mean: median=1467 values=1504,1467,1375
+NATIVE-HANDLE-REG.ops_per_sec: median=681601 values=664490,681601,726744
+NATIVE-HANDLE-REG.capacity: median=1048576 values=1048576,1048576,1048576
+NATIVE-HANDLE-REG.quota: median=100001 values=100001,100001,100001
+NATIVE-HANDLE-HIGH.slot: median=999999 values=999999,999999,999999
+NATIVE-HANDLE-HIGH.lookup: median=1 values=1,1,1
+NATIVE-HANDLE-CLEAN.removed: median=100001 values=100001,100001,100001
+NATIVE-HANDLE-CLEAN.used: median=0 values=0,0,0
+NATIVE-HANDLE-CLEAN.drain_ns: median=50935500 values=50935500,50416300,57776300
+NATIVE-HANDLE-MEM.bytes: median=6393856 values=6393856,6393856,6393856
+NATIVE-HANDLE-MEM.bytes_per_1k: median=63938 values=63938,63938,63938
+MEM.fd_setup_bytes: median=135954432 values=135954432,135954432,135954432
+MEM.linux_epoll_bytes: median=16928768 values=16928768,16928768,16928768
+MEM.linux_epoll_bytes_per_1k: median=169287 values=169287,169287,169287
+MEM.native_eventq_bytes: median=61865984 values=61865984,61865984,61865984
+MEM.native_eventq_bytes_per_1k: median=618659 values=618659,618659,618659
+MEM.slab_epoll_delta: median=6403968 values=6403968,6403968,6403968
+MEM.slab_native_delta: median=54434016 values=54430272,54434016,54434016
+RESIZE.resizes: median=13 values=13,13,13
+RESIZE.copy_bytes: median=9436032 values=9436032,9436032,9436032
+RESIZE.capacity: median=100000 values=100000,100000,100000
+RESIZE.quota: median=100000 values=100000,100000,100000
+RESIZE.trigger_ns: median=537900 values=812100,537900,536600
+DUAL.linux_ready_per_wait: median=1000 values=1000,1000,1000
+DUAL.native_ready_total: median=1000 values=1000,1000,1000
+DUAL.linux_wait_count: median=5 values=5,5,5
+DUAL.native_wait_count: median=100 values=100,100,100
+
+raw logs:
+  server-100k-linux-native-dual-run1.log
+  server-100k-linux-native-dual-run2.log
+  server-100k-linux-native-dual-run3.log

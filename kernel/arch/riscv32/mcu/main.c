@@ -19,6 +19,10 @@ extern int mcu_driver_shell(const char *line);
 
 static volatile unsigned worker_count;
 static completion_t worker_ready;
+int g_worker_pid;
+#ifdef CONFIG_MCU_BENCH
+extern void mcu_bench_run(int worker_pid);
+#endif
 static void worker(void) {
     complete(&worker_ready);
     for (;;) {
@@ -91,6 +95,9 @@ static void selftest(void) {
 static void console_task(void) {
     wait_for_completion(&worker_ready);
     selftest();
+#ifdef CONFIG_MCU_BENCH
+    mcu_bench_run(g_worker_pid);
+#endif
     printf("A20OS MCU READY\nhelp: help info heap ticks tasks test reboot\na20> ");
     char line[48];
     unsigned len = 0;
@@ -151,7 +158,8 @@ void kernel_main(void) {
         current_board->enumerate_devices();
 #endif
     completion_init(&worker_ready);
-    if (proc_alloc(worker) < 0 || proc_alloc(console_task) < 0)
+    g_worker_pid = proc_alloc(worker);
+    if (g_worker_pid < 0 || proc_alloc(console_task) < 0)
         panic("MCU boot: cannot allocate tasks");
 #if defined(CONFIG_MCU_USER_DEMO) && defined(CONFIG_MCU_NATIVE_PROGRAM)
     mcu_user_demo_start();

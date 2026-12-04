@@ -1612,6 +1612,7 @@ vaddr_t elf_setup_stack_a20_dynamic(vaddr_t stack_top, int argc,
                                      uint32_t stderr_h, uint32_t self_task_h,
                                      uint32_t root_h, uint32_t cwd_h,
                                      uint32_t inherited_fd_limit,
+                                     uint32_t registry_h,
                                      vaddr_t *start_info_out,
                                      const void *bootstrap_data, size_t bootstrap_size)
 {
@@ -1654,6 +1655,7 @@ vaddr_t elf_setup_stack_a20_dynamic(vaddr_t stack_top, int argc,
     si.root_dir = root_h;
     si.cwd_dir = cwd_h;
     si.page_size = PAGE_SIZE;
+    si.service_registry = registry_h;
     si.bootstrap_data = bootstrap_size ? stack_top : 0;
     si.bootstrap_size = bootstrap_size;
 

@@ -1,0 +1,33 @@
+VFS_BENCH: phase=create ops=200 ns_total=23441600 ns_per_op=117208 p50=95000 p99=719500 max=2035000
+VFS_BENCH: phase=read ops=200 ns_total=15235200 ns_per_op=76176 p50=60600 p99=815700 max=1057900
+VFS_BENCH: phase=stat ops=4000 ns_total=73956800 ns_per_op=18489 p50=15400 p99=23800 max=997300
+VFS_BENCH: phase=rename_pair ops=1000 ns_total=168586600 ns_per_op=168586 p50=153100 p99=630400 max=1666900
+VFS_BENCH: phase=mixed ops=2000 ns_total=62097100 ns_per_op=31048 p50=13000 p99=21400 max=10904000
+VFS_BENCH: phase=unlink ops=200 ns_total=5631300 ns_per_op=28156 p50=26100 p99=48700 max=91400
+VFS_BENCH: phase=mount_umount ops=128 ns_total=38162700 ns_per_op=298146 p50=223200 p99=1265600 max=3044100
+VFS_BENCH: phase=proc_maps ops=128 ns_total=13156300 ns_per_op=102783 p50=84300 p99=511700 max=1535200
+VFS_BENCH: phase=proc_smaps ops=128 ns_total=39379700 ns_per_op=307653 p50=263600 p99=1129100 max=1412900
+VFS_BENCH: phase=proc_net_tcp ops=128 ns_total=24820100 ns_per_op=193907 p50=160300 p99=793100 max=2728400
+VFS_BENCH: DONE base=/tmp/vfs_bench
+VFS_BENCH: phase=create ops=200 ns_total=25057500 ns_per_op=125287 p50=105600 p99=632800 max=1520900
+VFS_BENCH: phase=read ops=200 ns_total=15025000 ns_per_op=75125 p50=64100 p99=511700 max=617400
+VFS_BENCH: phase=stat ops=4000 ns_total=71257000 ns_per_op=17814 p50=15400 p99=23700 max=604300
+VFS_BENCH: phase=rename_pair ops=1000 ns_total=181744100 ns_per_op=181744 p50=165000 p99=705300 max=1094700
+VFS_BENCH: phase=mixed ops=2000 ns_total=66003300 ns_per_op=33001 p50=13100 p99=26100 max=11196000
+VFS_BENCH: phase=unlink ops=200 ns_total=8737200 ns_per_op=43686 p50=38000 p99=148400 max=846600
+VFS_BENCH: phase=mount_umount ops=128 ns_total=36286800 ns_per_op=283490 p50=247000 p99=630500 max=878600
+VFS_BENCH: phase=proc_maps ops=128 ns_total=12700300 ns_per_op=99221 p50=85500 p99=569900 max=713500
+VFS_BENCH: phase=proc_smaps ops=128 ns_total=38343200 ns_per_op=299556 p50=264800 p99=875000 max=1152800
+VFS_BENCH: phase=proc_net_tcp ops=128 ns_total=23537800 ns_per_op=183889 p50=160300 p99=958200 max=1168300
+VFS_BENCH: DONE base=/tmp/vfs_bench
+VFS_BENCH: phase=create ops=200 ns_total=32429400 ns_per_op=162147 p50=124600 p99=814400 max=2207100
+VFS_BENCH: phase=read ops=200 ns_total=12809500 ns_per_op=64047 p50=58100 p99=263600 max=461800
+VFS_BENCH: phase=stat ops=4000 ns_total=70330900 ns_per_op=17582 p50=15400 p99=22500 max=600800
+VFS_BENCH: phase=rename_pair ops=1000 ns_total=198217700 ns_per_op=198217 p50=179300 p99=696900 max=832300
+VFS_BENCH: phase=mixed ops=2000 ns_total=82624000 ns_per_op=41312 p50=19000 p99=33200 max=11042900
+VFS_BENCH: phase=unlink ops=200 ns_total=8800100 ns_per_op=44000 p50=40400 p99=70000 max=264800
+VFS_BENCH: phase=mount_umount ops=128 ns_total=37195100 ns_per_op=290586 p50=249300 p99=831100 max=1022300
+VFS_BENCH: phase=proc_maps ops=128 ns_total=13120600 ns_per_op=102504 p50=92600 p99=419100 max=686200
+VFS_BENCH: phase=proc_smaps ops=128 ns_total=37985900 ns_per_op=296764 p50=271900 p99=851300 max=899900
+VFS_BENCH: phase=proc_net_tcp ops=128 ns_total=22322000 ns_per_op=174390 p50=163800 p99=615100 max=636400
+VFS_BENCH: DONE base=/tmp/vfs_bench

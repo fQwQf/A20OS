@@ -21,7 +21,7 @@ A20OS 是一个双 ABI 混合内核：
 
 | 主题 | 设计 | 研究对应 |
 |------|------|---------|
-| 对象模型 | 13 种形式化对象 / 14 种实现对象；统一 handle 表（可增长到 65536） | 06 §1 |
+| 对象模型 | 13 种形式化对象 / 14 种实现对象；统一 handle 表（逻辑上限 2<<20，条目按 chunk 增长） | 06 §1 |
 | 权限 | 14 位 rights 位域；`dup`/`replace`/`transfer`/`spawn` 强制子集关系（单调递减） | 06 §3.3 |
 | 内存 | VMO（物理后备对象）+ VMAR（映射容器），保护 = 请求 prot ∩ handle rights ∩ VMAR 标志 | 06 §6 |
 | IPC | Channel（64KB 数据 + 8 handle，两阶段写入，reserve-then-dequeue 无部分投递）+ typed channel 类型约束 | 04 |

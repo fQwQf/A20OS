@@ -18,7 +18,7 @@
 
 #define EPOLL_MAX_NESTING 4
 #define EPOLL_WORD_BITS (sizeof(unsigned long) * 8)
-#define EPOLL_READY_WORDS ((EPOLL_MAX_FDS + EPOLL_WORD_BITS - 1) / EPOLL_WORD_BITS)
+#define EPOLL_WORDS(capacity) (((capacity) + EPOLL_WORD_BITS - 1) / EPOLL_WORD_BITS)
 #if KERNEL_STACK_SIZE >= 8192
 #define EPOLL_INLINE_INTERESTS 4
 #else
@@ -55,11 +55,13 @@ struct epoll {
     unsigned notified_sleepers;
     uint64_t change_seq;
     uint64_t delivery_seq;
-    epoll_item_t items[EPOLL_MAX_FDS];
-    vfile_t *targets[EPOLL_MAX_FDS];
-    epoll_watch_t *watches[EPOLL_MAX_FDS];
-    unsigned long pending[EPOLL_READY_WORDS];
-    unsigned long unobserved[EPOLL_READY_WORDS];
+    epoll_item_t *items;
+    vfile_t **targets;
+    epoll_watch_t **watches;
+    unsigned long *pending;
+    unsigned long *unobserved;
+    uint32_t capacity;
+    uint32_t quota;
     unsigned next_ready;
     int notified_count;
     bool probing;
@@ -78,17 +80,18 @@ typedef struct {
 } epoll_wait_item_t;
 
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
-int a20_eventpoll_find_free_rust(void *items);
-int a20_eventpoll_add_rust(void *items, int *count, int fd,
+int a20_eventpoll_find_free_rust(void *items, size_t max_items);
+int a20_eventpoll_add_rust(void *items, int *count, size_t max_items, int fd,
                            uint64_t identity, uint32_t events, uint64_t data);
-int a20_eventpoll_mod_rust(void *items, int fd, uint64_t identity,
-                           uint32_t events, uint64_t data);
-int a20_eventpoll_del_rust(void *items, int *count, int fd, uint64_t identity);
-int a20_eventpoll_del_index_rust(void *items, int *count, size_t index,
-                                 int fd, uint64_t identity);
-bool a20_eventpoll_commit_rust(void *items, int *count, size_t index, int fd,
-                               uint64_t identity, const void *state,
-                               bool invalid);
+int a20_eventpoll_mod_rust(void *items, size_t max_items, int fd,
+                           uint64_t identity, uint32_t events, uint64_t data);
+int a20_eventpoll_del_rust(void *items, int *count, size_t max_items, int fd,
+                           uint64_t identity);
+int a20_eventpoll_del_index_rust(void *items, int *count, size_t max_items,
+                                 size_t index, int fd, uint64_t identity);
+bool a20_eventpoll_commit_rust(void *items, int *count, size_t max_items,
+                               size_t index, int fd, uint64_t identity,
+                               const void *state, bool invalid);
 short a20_eventpoll_filter_ready_rust(short raw, uint64_t generation,
                                       void *state);
 
@@ -101,6 +104,81 @@ static short epoll_filter_ready_rust(short raw, uint64_t generation,
 
 static short epoll_events_to_poll(uint32_t events);
 static uint32_t poll_events_to_epoll(short pe, uint32_t orig_events);
+
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+static int epoll_test_grow_fail;
+void eventpoll_test_set_grow_fail(int enabled)
+{
+    __atomic_store_n(&epoll_test_grow_fail, enabled ? 1 : 0,
+                     __ATOMIC_RELEASE);
+}
+#endif
+
+#ifdef CONFIG_DUAL_ABI_BENCH_100K
+static uint64_t epoll_bench_resize_bytes;
+static uint32_t epoll_bench_resize_count;
+void eventpoll_bench_reset_resize(void)
+{
+    epoll_bench_resize_bytes = 0;
+    epoll_bench_resize_count = 0;
+}
+void eventpoll_bench_query_resize(uint64_t *copy_bytes, uint32_t *resizes)
+{
+    if (copy_bytes) *copy_bytes = epoll_bench_resize_bytes;
+    if (resizes) *resizes = epoll_bench_resize_count;
+}
+#endif
+
+/* Per-instance observation entries grow with actual registrations up to
+ * ep->quota.  The pending/unobserved bitsets are quota-sized and never move,
+ * so attached source watches can keep their pending-word pointer across item
+ * table growth.  The old entry arrays are replaced under ep->lock; callers
+ * never keep an element pointer across the swap. */
+static int epoll_resize_locked(epoll_t *ep, size_t needed)
+{
+    if (needed <= ep->capacity)
+        return 0;
+    if (needed > ep->quota)
+        return -ENOSPC;
+    size_t cap = ep->capacity ? ep->capacity : EPOLL_INITIAL_OBS_CAP;
+    if (cap > ep->quota)
+        cap = ep->quota;
+    while (cap < needed) {
+        size_t next = cap > ep->quota / 2 ? ep->quota : cap * 2;
+        if (next <= cap)
+            return -ENOSPC;
+        cap = next;
+    }
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+    if (__atomic_load_n(&epoll_test_grow_fail, __ATOMIC_ACQUIRE))
+        return -ENOMEM;
+#endif
+    epoll_item_t *items = kmalloc_atomic(cap * sizeof(*items));
+    vfile_t **targets = kmalloc_atomic(cap * sizeof(*targets));
+    epoll_watch_t **watches = kmalloc_atomic(cap * sizeof(*watches));
+    if (!items || !targets || !watches) {
+        kfree(items); kfree(targets); kfree(watches);
+        return -ENOMEM;
+    }
+    memset(items, 0, cap * sizeof(*items));
+    memset(targets, 0, cap * sizeof(*targets));
+    memset(watches, 0, cap * sizeof(*watches));
+    if (ep->capacity) {
+#ifdef CONFIG_DUAL_ABI_BENCH_100K
+        epoll_bench_resize_bytes +=
+            ep->capacity * (sizeof(epoll_item_t) + sizeof(vfile_t *) +
+                            sizeof(epoll_watch_t *));
+        epoll_bench_resize_count++;
+#endif
+        memcpy(items, ep->items, ep->capacity * sizeof(*items));
+        memcpy(targets, ep->targets, ep->capacity * sizeof(*targets));
+        memcpy(watches, ep->watches, ep->capacity * sizeof(*watches));
+    }
+    kfree(ep->items); kfree(ep->targets); kfree(ep->watches);
+    ep->items = items; ep->targets = targets; ep->watches = watches;
+    ep->capacity = (uint32_t)cap;
+    return 0;
+}
 
 static epoll_watch_t *epoll_watch_prepare(vfile_t *target, uint32_t events)
 {
@@ -185,7 +263,8 @@ static void epoll_commit_delivery(epoll_t *ep, unsigned index,
                         item->state.enabled == next->enabled))
         return;
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
-    (void)a20_eventpoll_commit_rust(ep->items, &ep->count, index, item->fd,
+    (void)a20_eventpoll_commit_rust(ep->items, &ep->count, ep->capacity,
+                                   index, item->fd,
                                    item->identity, next, false);
 #else
     item->state = *next;
@@ -209,18 +288,24 @@ static int epoll_probe_candidates(epoll_t *ep, struct eventpoll_event *out,
     ep->probing = true;
     uint64_t sequence = ep->change_seq;
     uint64_t delivery = ep->delivery_seq;
-    unsigned first = ep->next_ready / EPOLL_WORD_BITS;
+    unsigned words = EPOLL_WORDS(ep->capacity);
+    if (!words) {
+        ep->probing = false;
+        spin_unlock_irqrestore(&ep->lock, flags);
+        return 0;
+    }
+    unsigned first = (ep->next_ready / EPOLL_WORD_BITS) % words;
     unsigned long start_mask = ~0UL << (ep->next_ready % EPOLL_WORD_BITS);
     int ready = 0;
 
-    for (unsigned pass = 0; pass <= EPOLL_READY_WORDS && ready < max; pass++) {
-        unsigned word = (first + pass) % EPOLL_READY_WORDS;
+    for (unsigned pass = 0; pass <= words && ready < max; pass++) {
+        unsigned word = (first + pass) % words;
         unsigned long *pending = &ep->pending[word];
         unsigned long bits = __atomic_load_n(pending, __ATOMIC_ACQUIRE) |
                              ep->unobserved[word];
         if (pass == 0)
             bits &= start_mask;
-        else if (pass == EPOLL_READY_WORDS)
+        else if (pass == words)
             bits &= ~start_mask;
 
         while (bits && ready < max) {
@@ -281,7 +366,7 @@ static int epoll_probe_candidates(epoll_t *ep, struct eventpoll_event *out,
                 if (!state.mode && ep->watches[index])
                     __atomic_fetch_or(pending, mask, __ATOMIC_RELAXED);
                 out[ready++] = (struct eventpoll_event){.events = events, .data = interest.data};
-                ep->next_ready = (index + 1) % EPOLL_MAX_FDS;
+                ep->next_ready = ep->capacity ? (index + 1) % ep->capacity : 0;
             }
         }
     }
@@ -293,7 +378,7 @@ done:
 
 static bool epoll_has_pending(const epoll_t *ep)
 {
-    for (unsigned i = 0; i < EPOLL_READY_WORDS; i++)
+    for (unsigned i = 0; i < EPOLL_WORDS(ep->capacity); i++)
         if (__atomic_load_n(&ep->pending[i], __ATOMIC_ACQUIRE))
             return true;
     return false;
@@ -330,7 +415,7 @@ static int epoll_poll(vfile_t *vf, short events)
     if (!ep) return POLLNVAL;
     if (!(events & POLLIN)) return 0;
 
-    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+    for (uint32_t i = 0; i < ep->capacity; i++) {
         uint64_t flags = spin_lock_irqsave(&ep->lock);
         if (!ep->items[i].registered || !ep->items[i].state.enabled) {
             spin_unlock_irqrestore(&ep->lock, flags);
@@ -369,11 +454,13 @@ static int epoll_close(vfile_t *vf)
         __atomic_sub_fetch(&g_epoll_watch_count, (size_t)ep->count,
                            __ATOMIC_RELEASE);
         spin_unlock(&g_epoll_graph_lock);
-        for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+        for (uint32_t i = 0; i < ep->capacity; i++) {
             epoll_watch_remove(ep, i);
             if (ep->targets[i])
                 vfs_put_file(ep->targets[i]);
         }
+        kfree(ep->items); kfree(ep->targets); kfree(ep->watches);
+        kfree(ep->pending); kfree(ep->unobserved);
         kfree(ep);
     }
     return 0;
@@ -387,7 +474,7 @@ static size_t epoll_poll_sources(vfile_t *vf, short events,
         return 0;
 
     size_t count = 0;
-    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+    for (uint32_t i = 0; i < ep->capacity; i++) {
         uint64_t flags = spin_lock_irqsave(&ep->lock);
         if (!ep->items[i].registered || !ep->items[i].state.enabled) {
             spin_unlock_irqrestore(&ep->lock, flags);
@@ -435,7 +522,7 @@ int epoll_slot_contains_file(struct task_t *owner, struct vfile *epoll_vf,
         !epoll_vf->priv)
         return -EBADF;
     epoll_t *ep = epoll_vf->priv;
-    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+    for (uint32_t i = 0; i < ep->capacity; i++) {
         uint64_t flags = spin_lock_irqsave(&ep->lock);
         int registered = ep->items[i].registered;
         int match = registered && ep->items[i].identity == file_identity;
@@ -489,7 +576,7 @@ static int epoll_check_cycle(uint64_t root_identity, vfile_t *target_vf,
         return 0;
     epoll_t *target_ep = target_vf->priv;
 
-    for (int i = 0; i < EPOLL_MAX_FDS; i++) {
+    for (uint32_t i = 0; i < target_ep->capacity; i++) {
         uint64_t flags = spin_lock_irqsave(&target_ep->lock);
         int registered = target_ep->items[i].registered;
         vfile_t *watched = registered ? target_ep->targets[i] : NULL;
@@ -510,7 +597,7 @@ static int epoll_check_cycle(uint64_t root_identity, vfile_t *target_vf,
 static int epoll_find(epoll_t *ep, int fd, uint64_t identity)
 {
     int remaining = ep->count;
-    for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+    for (uint32_t i = 0; remaining > 0 && i < ep->capacity; i++) {
         const epoll_item_t *item = &ep->items[i];
         if (!item->registered)
             continue;
@@ -524,9 +611,9 @@ static int epoll_find(epoll_t *ep, int fd, uint64_t identity)
 static int epoll_find_free(epoll_t *ep)
 {
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
-    return a20_eventpoll_find_free_rust(ep->items);
+    return a20_eventpoll_find_free_rust(ep->items, ep->capacity);
 #else
-    for (int i = 0; i < EPOLL_MAX_FDS; i++)
+    for (uint32_t i = 0; i < ep->capacity; i++)
         if (!ep->items[i].registered)
             return i;
     return -1;
@@ -623,7 +710,7 @@ void eventpoll_file_final_slot_closed(vfile_t *vf)
              ep = ep->registry_next) {
             uint64_t flags = spin_lock_irqsave(&ep->lock);
             int remaining = ep->count;
-            for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+            for (uint32_t i = 0; remaining > 0 && i < ep->capacity; i++) {
                 epoll_item_t *item = &ep->items[i];
                 if (!item->registered)
                     continue;
@@ -632,8 +719,8 @@ void eventpoll_file_final_slot_closed(vfile_t *vf)
                     continue;
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
                 if (a20_eventpoll_del_index_rust(
-                        ep->items, &ep->count, (size_t)i, item->fd,
-                        item->identity) < 0)
+                        ep->items, &ep->count, ep->capacity, (size_t)i,
+                        item->fd, item->identity) < 0)
                     continue;
 #else
                 item->registered = 0;
@@ -674,7 +761,7 @@ int eventpoll_file_has_watch(vfile_t *vf)
          ep = ep->registry_next) {
         uint64_t flags = spin_lock_irqsave(&ep->lock);
         int remaining = ep->count;
-        for (int i = 0; remaining > 0 && i < EPOLL_MAX_FDS; i++) {
+        for (uint32_t i = 0; remaining > 0 && i < ep->capacity; i++) {
             if (!ep->items[i].registered)
                 continue;
             remaining--;
@@ -720,9 +807,10 @@ static bool epoll_change_pending(void *arg)
     return false;
 }
 
-int eventpoll_create(int flags)
+int eventpoll_create_quota(int flags, uint32_t quota)
 {
     if (flags & ~O_CLOEXEC) return -EINVAL;
+    if (quota > EPOLL_ABS_MAX_FDS) return -EINVAL;
     vfile_t *vf = vfile_alloc();
     if (!vf) return -ENOMEM;
 
@@ -732,6 +820,29 @@ int eventpoll_create(int flags)
     spin_init(&ep->lock);
     wait_queue_init(&ep->control_waiters);
     wait_queue_init(&ep->notified_waiters);
+    ep->quota = quota;
+    size_t words = EPOLL_WORDS(quota);
+    if (words) {
+        ep->pending = kmalloc_atomic(words * sizeof(*ep->pending));
+        ep->unobserved = kmalloc_atomic(words * sizeof(*ep->unobserved));
+        if (!ep->pending || !ep->unobserved) {
+            kfree(ep->pending);
+            kfree(ep->unobserved);
+            kfree(ep);
+            vfile_free(vf);
+            return -ENOMEM;
+        }
+        memset(ep->pending, 0, words * sizeof(*ep->pending));
+        memset(ep->unobserved, 0, words * sizeof(*ep->unobserved));
+    }
+    size_t initial = quota < EPOLL_INITIAL_OBS_CAP ? quota :
+                     EPOLL_INITIAL_OBS_CAP;
+    if (epoll_resize_locked(ep, initial) < 0) {
+        kfree(ep->pending); kfree(ep->unobserved);
+        kfree(ep);
+        vfile_free(vf);
+        return -ENOMEM;
+    }
 
     refcount_set(&vf->ref_count, 1);
     vf->priv = ep;
@@ -745,12 +856,33 @@ int eventpoll_create(int flags)
         spin_lock(&g_epoll_graph_lock);
         epoll_registry_remove_locked(ep);
         spin_unlock(&g_epoll_graph_lock);
+        kfree(ep->items); kfree(ep->targets); kfree(ep->watches);
+        kfree(ep->pending); kfree(ep->unobserved);
         kfree(ep);
         vfile_free(vf);
         return fd;
     }
     return fd;
 }
+
+int eventpoll_create(int flags)
+{
+    return eventpoll_create_quota(flags, EPOLL_DEFAULT_OBS_QUOTA);
+}
+
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+int eventpoll_test_query(int epfd, uint32_t *capacity, uint32_t *quota)
+{
+    vfile_t *vf;
+    epoll_t *ep;
+    if (epoll_get_ref(epfd, &ep, &vf) < 0)
+        return -EBADF;
+    if (capacity) *capacity = ep->capacity;
+    if (quota) *quota = ep->quota;
+    epoll_put_ref(vf);
+    return 0;
+}
+#endif
 
 int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
 {
@@ -816,6 +948,11 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
             spin_unlock_irqrestore(&ep->lock, flags);
             EPOLL_CTL_RETURN(-EEXIST);
         }
+        int grow_ret = epoll_resize_locked(ep, (size_t)ep->count + 1);
+        if (grow_ret < 0) {
+            spin_unlock_irqrestore(&ep->lock, flags);
+            EPOLL_CTL_RETURN(grow_ret);
+        }
         idx = epoll_find_free(ep);
         if (idx < 0) {
             spin_unlock_irqrestore(&ep->lock, flags);
@@ -824,7 +961,8 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
         vfile_t *old_target = NULL;
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
         int state_ret = a20_eventpoll_add_rust(
-            ep->items, &ep->count, fd, target_identity, events, data);
+            ep->items, &ep->count, ep->capacity, fd, target_identity,
+            events, data);
         if (state_ret < 0) {
             spin_unlock_irqrestore(&ep->lock, flags);
             EPOLL_CTL_RETURN(state_ret);
@@ -862,7 +1000,7 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
         }
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
         int state_ret = a20_eventpoll_mod_rust(
-            ep->items, fd, target_identity, events, data);
+            ep->items, ep->capacity, fd, target_identity, events, data);
         if (state_ret < 0) {
             spin_unlock_irqrestore(&ep->lock, flags);
             EPOLL_CTL_RETURN(state_ret);
@@ -893,7 +1031,8 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
         vfile_t *old_target = ep->targets[idx];
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
         int state_ret = a20_eventpoll_del_index_rust(
-            ep->items, &ep->count, (size_t)idx, fd, target_identity);
+            ep->items, &ep->count, ep->capacity, (size_t)idx, fd,
+            target_identity);
         if (state_ret < 0) {
             spin_unlock_irqrestore(&ep->lock, flags);
             EPOLL_CTL_RETURN(state_ret);
@@ -931,7 +1070,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
     epoll_t *ep;
     if (epoll_get_ref(epfd, &ep, &ep_vf) < 0)
         return -EBADF;
-    if (!out_events || maxevents <= 0 || maxevents > EPOLL_MAX_FDS) {
+    if (!out_events || maxevents <= 0 || maxevents > EPOLL_ABS_MAX_FDS) {
         epoll_put_ref(ep_vf);
         return -EINVAL;
     }
@@ -1005,7 +1144,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
         }
         size_t need;
         if (force_max) {
-            need = EPOLL_MAX_FDS;
+            need = ep->quota ? ep->quota : 1;
         } else {
             uint64_t cap_flags = spin_lock_irqsave(&ep->lock);
             need = (size_t)ep->count;
@@ -1055,7 +1194,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
         size_t registered = (size_t)ep->count;
         if (probe.check_notifications)
             registered -= ep->notified_count;
-        for (int i = 0; i < EPOLL_MAX_FDS && interest_count < registered; i++) {
+        for (uint32_t i = 0; i < ep->capacity && interest_count < registered; i++) {
             if (!ep->items[i].registered ||
                 (probe.check_notifications && ep->watches[i]))
                 continue;
@@ -1152,9 +1291,9 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                 epoll_commit_delivery(ep, snapshot->index, &snapshot->state);
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
             bool removed = a20_eventpoll_commit_rust(
-                ep->items, &ep->count, (size_t)snapshot->index,
-                snapshot->fd, snapshot->identity, NULL,
-                (interests[j].revents & POLLNVAL) != 0);
+                ep->items, &ep->count, ep->capacity,
+                (size_t)snapshot->index, snapshot->fd, snapshot->identity,
+                NULL, (interests[j].revents & POLLNVAL) != 0);
             pruned |= removed;
             if (removed) {
                 epoll_watch_remove(ep, snapshot->index);

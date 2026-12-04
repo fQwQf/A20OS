@@ -168,6 +168,8 @@ klog_event(KLOG_ERR, "NET", "link setup failed error=%d\n", error);
 
 现有 `printf`、`kinfo/kwarn/kerr` 调用兼容。旧消息中的 `[ERR]`、`FATAL`、`PANIC` 等错误标记在写入记录时归一化为错误级别，避免报告反复搜索消息文本。新代码应直接提供正确级别。`report_context=true` 让所有 facility 的保留记录参与筛选，最终展示仍受条数和文本预算限制，不需要每添加一个驱动就修改 Boot Report 白名单。
 
+周期性统计与正常恢复细节应使用 `kdebug`，真正的失败才用 `kwarn/kerr`。例如 JBD2 的每次 commit 统计不再默认打印到控制台，`a20.log.level=debug` 时仍可看到完整记录；失败路径保留错误级别，并携带足够定位的字段。
+
 ## 添加报告或章节
 
 公共接口在 `kernel/include/core/report.h`。章节提供 `render(writer, snapshot)`，使用 `report_printf` 输出。写入器统一处理容量，缓冲区不足返回 `-ENOSPC`，不会把截断文本默认为完整报告。章节失败时输出该章节不可用，其他章节继续生成。

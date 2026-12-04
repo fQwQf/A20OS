@@ -10,7 +10,7 @@ Alpine 的二进制全部是 musl 动态链接，所以第一条硬要求就是 
 
 内核的 devfs（`kernel/fs/devfs/devfs.c`）静态提供这些节点：
 
-- `/dev/dri/card0`：DRM 设备（virtio-gpu）；
+- `/dev/dri/cardN` / `/dev/dri/renderD(128+N)`：DRM 设备（virtio-gpu）。这两个节点的 `st_rdev` 必须是 `226:N` / `226:(128+N)`，不能复用 display class 的 framebuffer devt（13:0）。libdrm 2.4.131 的 `drmGetDeviceNameFromFd2()` 会先 `fstat()` 再对 `/sys/dev/char/<maj>:<min>/device/drm` 做 `stat()`；devt 错了 labwc 就报 `drmGetDeviceNameFromFd2() failed: No such file or directory`，无法创建 DRM backend；
 - `/dev/input/event0`：输入复用器，同时挂一个 `/dev/input/event0` 别名 （libseat/seatd 只认 `/dev/input/event*`）；
 - 以及 loop、ptmx/pts、tty 等基础节点。
 

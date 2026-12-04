@@ -19,8 +19,15 @@
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
 
-/* Maximum number of registrations in one eventpoll instance. */
+/* Default maximum number of registrations in one eventpoll instance.  The
+ * storage itself is allocated on demand; a server instance may raise its
+ * quota up to EPOLL_ABS_MAX_FDS through eventpoll_create_quota(). */
 #define EPOLL_MAX_FDS 1024
+#define EPOLL_ABS_MAX_FDS 131072
+/* Per-instance observation storage starts small and grows with the number of
+ * live registrations, up to the instance quota. */
+#define EPOLL_INITIAL_OBS_CAP 16
+#define EPOLL_DEFAULT_OBS_QUOTA EPOLL_MAX_FDS
 
 #define EPOLLIN     0x001
 #define EPOLLOUT    0x004
@@ -41,6 +48,18 @@ struct eventpoll_event {
 };
 
 int eventpoll_create(int flags);
+/* Internal variant used by the dual-ABI regression and instance policy:
+ * allocate observation storage on demand up to @quota
+ * (<= EPOLL_ABS_MAX_FDS). */
+int eventpoll_create_quota(int flags, uint32_t quota);
+#ifdef CONFIG_DUAL_ABI_BENCH_100K
+void eventpoll_bench_reset_resize(void);
+void eventpoll_bench_query_resize(uint64_t *copy_bytes, uint32_t *resizes);
+#endif
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+int eventpoll_test_query(int epfd, uint32_t *capacity, uint32_t *quota);
+void eventpoll_test_set_grow_fail(int enabled);
+#endif
 int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data);
 int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                    int maxevents, int timeout_ms,

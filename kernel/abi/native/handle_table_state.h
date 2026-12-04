@@ -71,6 +71,8 @@ int32_t a20_rust_handle_table_destroy_next(
     void **object, uint16_t *object_type);
 uint32_t a20_rust_handle_table_capacity(const a20_rust_handle_table_state_t *state);
 uint32_t a20_rust_handle_table_used(const a20_rust_handle_table_state_t *state);
+uint32_t a20_rust_handle_table_get_quota(
+    const a20_rust_handle_table_state_t *state);
 int32_t a20_rust_handle_table_set_quota(
     a20_rust_handle_table_state_t *state, uint32_t quota);
 

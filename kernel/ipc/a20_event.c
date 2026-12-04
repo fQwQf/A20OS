@@ -11,6 +11,7 @@
 #include "proc/proc.h"
 #include "ipc/objstats.h"
 #include "fs/readiness.h"
+#include "fs/vfs.h"
 #include "core/poll.h"
 
 extern int64_t a20_eventq_cancel_rust(a20_eventq_t *eq,
@@ -140,6 +141,7 @@ static uint32_t *eventq_query_count(a20_eventq_t *eq,
 
 static void eventq_watch_added(a20_eventq_t *eq, const a20_watch_entry_t *watch)
 {
+    eq->watch_count++;
     uint32_t *count = eventq_query_count(eq, watch);
     if (count)
         (*count)++;
@@ -150,6 +152,8 @@ a20_watch_entry_t **a20_eventq_cancel_watches(a20_eventq_t *eq)
 
 void a20_eventq_watch_removed(a20_eventq_t *eq, const a20_watch_entry_t *watch)
 {
+    if (eq->watch_count)
+        eq->watch_count--;
     uint32_t *count = eventq_query_count(eq, watch);
     if (count)
         (*count)--;
@@ -234,24 +238,42 @@ static int64_t eventq_watch(a20_eventq_t *eq, a20_handle_t target_h, void *targe
     uint32_t idx = evq_hash_ptr(target_obj);
     uint64_t hash_flags = spin_lock_irqsave(&g_evq_hash_locks[idx]);
     uint64_t eq_flags = spin_lock_irqsave(&eq->lock);
-    a20_watch_entry_t *old = eq->watches;
-    while (old) {
-        if (old->target_object == target_obj && old->target_type == target_type) {
-            a20_eventq_watch_removed(eq, old);
-            old->event_mask = event_mask;
-            old->user_data = user_data;
-            old->target_handle = target_h;
-            old->flags = watch_flags;
-            memcpy(old->fs_prefix, w->fs_prefix, sizeof(old->fs_prefix));
-            eventq_watch_added(eq, old);
-            spin_unlock_irqrestore(&eq->lock, eq_flags);
-            spin_unlock_irqrestore(&g_evq_hash_locks[idx], hash_flags);
-            kfree(node);
-            kfree(w);
-            wait_queue_wake_all(&eq->waiters, 0, PROC_WAKE_EVENT);
-            return A20_OK;
+    /* Only watches on the same queue+object+type update in place.  The
+     * reverse bucket already indexes the object, so use it instead of walking
+     * the queue's whole watch list: a single queue with many distinct
+     * subscriptions would otherwise make each registration O(active_watches). */
+    a20_watch_entry_t *old = NULL;
+    if (eq->watch_count <= 4096) {
+        for (old = eq->watches; old; old = old->next) {
+            if (old->target_object == target_obj &&
+                old->target_type == target_type)
+                break;
         }
-        old = old->next;
+    } else {
+        for (a20_obj_watch_node_t *it = g_evq_hash[idx]; it; it = it->next) {
+            a20_watch_entry_t *candidate = it->entry;
+            if (candidate->owner_queue == eq &&
+                candidate->target_object == target_obj &&
+                candidate->target_type == target_type) {
+                old = candidate;
+                break;
+            }
+        }
+    }
+    if (old) {
+        a20_eventq_watch_removed(eq, old);
+        old->event_mask = event_mask;
+        old->user_data = user_data;
+        old->target_handle = target_h;
+        old->flags = watch_flags;
+        memcpy(old->fs_prefix, w->fs_prefix, sizeof(old->fs_prefix));
+        eventq_watch_added(eq, old);
+        spin_unlock_irqrestore(&eq->lock, eq_flags);
+        spin_unlock_irqrestore(&g_evq_hash_locks[idx], hash_flags);
+        kfree(node);
+        kfree(w);
+        wait_queue_wake_all(&eq->waiters, 0, PROC_WAKE_EVENT);
+        return A20_OK;
     }
 
     evq_hash_insert_locked(target_obj, w, node);
@@ -386,6 +408,21 @@ static uint32_t evq_first_event(uint64_t events)
     return 0;
 }
 
+/* Watch entries are weak: they do not keep a vfile alive.  A wait snapshots
+ * the currently live ones under a try-reference so object destruction can
+ * never free a vfile between the snapshot and readiness_wait_once().  A
+ * failed try-reference means the final release already started; the destroy
+ * hook will remove the watch, so skipping it for this round is correct. */
+static void evq_release_interests(readiness_interest_t *interests, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (interests[i].vfile) {
+            vfs_put_file((vfile_t *)interests[i].vfile);
+            interests[i].vfile = NULL;
+        }
+    }
+}
+
 /*
  * a20_eventq_wait — dequeue up to max_events events, blocking while the
  * ring is empty (docs/zh/native-abi/05-ipc.md §3.4).
@@ -477,9 +514,12 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
                     uint64_t mask = watch->event_mask & evq_readiness_mask();
                     if (!mask || !a20_object_is_vfile_backed(watch->target_type))
                         continue;
+                    vfile_t *target = (vfile_t *)watch->target_object;
+                    if (!vfs_try_get_file_ref(target))
+                        continue;
                     interests[count] = (readiness_interest_t){
                         .fd = -1,
-                        .vfile = (struct vfile *)watch->target_object,
+                        .vfile = target,
                         .events = evq_mask_to_poll(mask),
                         .flags = READINESS_F_GLOBAL_FD,
                     };
@@ -521,6 +561,7 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
                 out[n].user_data = watches[i].user_data;
                 n++;
             }
+            evq_release_interests(interests, count);
             kfree(interests);
             kfree(watches);
             if (n) {
@@ -529,6 +570,7 @@ int64_t a20_eventq_wait(a20_eventq_t *eq, a20_pending_event_t *out,
             }
             continue;
         }
+        evq_release_interests(interests, count);
         kfree(interests);
         kfree(watches);
         if (wait_result == READINESS_RETRY)

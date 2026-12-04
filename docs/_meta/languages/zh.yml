@@ -2,6 +2,7 @@ sections:
   architecture: 总体设计
   hybrid-kernel: 混合内核架构
   native-abi: 原生 ABI
+  dual-abi: 双 ABI
   real-time-operating-system: 实时操作系统
   kernel-subsystems: 内核子系统
   scheduling: 调度
@@ -33,6 +34,10 @@ sections:
   releases: 版本发布
   contributing: 参与贡献
 pages:
+  dual-abi/07-dual-abi-objects-and-wait: 对象与等待机制
+  dual-abi/08-dual-abi-implementation: 实施指引
+  dual-abi/evidence/2026-12-03-stage0/README: 阶段 0 基线证据
+  dual-abi/evidence/2026-12-03-stage6/README: 阶段 6 基准测试证据
   kernel/logging/README: 使用与扩展
   kernel/logging/persistent-logging: 持久日志与故障取证
   kernel/logging/boot-report: Boot Report 与屏幕诊断

@@ -51,7 +51,11 @@ static int64_t install_vfile_handle(struct a20_ht_internal *ht,
     }
 
     int64_t h = a20_handle_install(ht, vf, obj_type, rights);
-    if (h < 0) vfs_put_file(vf);
+    if (h < 0)
+        vfs_put_file(vf);
+    /* The handle owns the durable reference.  Close the temporary Linux fd so
+     * a Native process starts with no inactive ABI table entries. */
+    fdtable_close_current(gfd);
     return h;
 }
 
@@ -103,6 +107,22 @@ int a20_prepare_start_info(task_t *task, const char *init_path,
     info.main_thread = info.self_task;
 
     info.default_event_queue = A20_HANDLE_NULL;
+
+    /* Publish the same bindings in the task record.  A later Native->Linux
+     * exec rebuilds fd 0/1/2 from these handles instead of relying on
+     * residual Linux descriptors, which startup no longer retains. */
+    task->a20_stdin_h = info.stdin_handle;
+    task->a20_stdout_h = info.stdout_handle;
+    task->a20_stderr_h = info.stderr_handle;
+    task->a20_root_h = info.root_dir;
+    task->a20_cwd_h = info.cwd_dir;
+    task->a20_self_h = info.self_task;
+    task->a20_stdio_adopted = 1;
+
+    /* Handles now own every user-visible reference.  Close the inherited
+     * console/stdin/out/err fds and any residual descriptor so a Native task
+     * starts with exactly one active ABI name space. */
+    fdtable_close_all_fds(task);
 
     uint64_t sp = stack_top;
     sp -= sizeof(a20_start_info_t);

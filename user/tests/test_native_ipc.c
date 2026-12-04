@@ -16,6 +16,79 @@
 
 static a20_handle_t g_out = A20_HANDLE_NULL;
 
+static int startup_handle_ok(a20_handle_t h, uint32_t type, a20_rights_t rights)
+{
+    if (h == A20_HANDLE_NULL)
+        return 0;
+    a20_handle_info_t info;
+    if (a20_hdl_query(h, &info) != A20_OK)
+        return 0;
+    return info.object_type == type && (info.rights & rights) == rights;
+}
+
+static int startup_stdio_ok(a20_handle_t h)
+{
+    if (h == A20_HANDLE_NULL)
+        return 0;
+    a20_handle_info_t info;
+    a20_status_t qr = a20_hdl_query(h, &info);
+    if (qr != A20_OK && qr != -A20_ERR_ACCESS)
+        return 0;
+    /* The startup contract grants DUP on stdio; duplicating proves the
+     * binding is live even when STAT is intentionally absent. */
+    a20_handle_dup_args_t dup = {0};
+    dup.source = h;
+    dup.out_handle = A20_HANDLE_NULL;
+    if (a20_hdl_dup(&dup) != A20_OK || dup.out_handle == A20_HANDLE_NULL)
+        return 0;
+    a20_hdl_close(dup.out_handle);
+    return 1;
+}
+
+static uint32_t startup_handle_fail_mask(a20_start_info_t *si)
+{
+    uint32_t mask = 0;
+    if (!si)
+        return 0x3f;
+    /* A successful query proves the handle and its rights.  A live handle
+     * without STAT returns ACCESS, which still proves the binding exists;
+     * startup stdio/registry handles intentionally omit STAT. */
+    if (!startup_stdio_ok(si->stdin_handle))
+        mask |= 1u << 0;
+    if (!startup_stdio_ok(si->stdout_handle))
+        mask |= 1u << 1;
+    if (!startup_stdio_ok(si->stderr_handle))
+        mask |= 1u << 2;
+    if (!startup_handle_ok(si->root_dir, A20_OBJ_DIRECTORY,
+                           A20_RIGHT_READ | A20_RIGHT_STAT))
+        mask |= 1u << 3;
+    a20_handle_info_t info;
+    a20_status_t qr = a20_hdl_query(si->service_registry, &info);
+    if (si->service_registry == A20_HANDLE_NULL ||
+        (qr != A20_OK && qr != -A20_ERR_ACCESS))
+        mask |= 1u << 4;
+    if (mask)
+        return mask;
+
+    /* A directory handle that only identifies correctly is not enough: the
+     * startup root must resolve a relative lookup through the handle. */
+    a20_path_open_args_t open;
+    static const char dot[] = ".";
+    for (uint32_t i = 0; i < sizeof(open); i++)
+        ((uint8_t *)&open)[i] = 0;
+    open.dir = si->root_dir;
+    open.flags = A20_PATH_OPEN_RDONLY;
+    open.rights = A20_RIGHT_READ | A20_RIGHT_STAT;
+    open.path = (uint64_t)(uintptr_t)dot;
+    open.path_len = 1;
+    if (a20_path_open(&open) != A20_OK || open.out_handle == A20_HANDLE_NULL)
+        return 1u << 5;
+    int valid = a20_hdl_query(open.out_handle, &info) == A20_OK &&
+                info.object_type == A20_OBJ_DIRECTORY;
+    a20_hdl_close(open.out_handle);
+    return valid ? 0 : 1u << 6;
+}
+
 static int is_wake_race_arg(const char *arg)
 {
     static const char expected[] = "--wake-race";
@@ -391,6 +464,14 @@ int main(int argc, char **argv, char **envp)
     g_out = si ? si->stdout_handle : A20_HANDLE_NULL;
     if (g_out == A20_HANDLE_NULL)
         return 90;
+    uint32_t startup_mask = startup_handle_fail_mask(si);
+    if (startup_mask) {
+        put_str("NATIVE_IPC: startup fail mask=");
+        put_u64(startup_mask);
+        put("\n", 1);
+        return fail(90, "startup stdio/root/registry invalid");
+    }
+    put_str("[NATIVE-STARTUP] PASS\n");
 
     if (test_recv_transaction_rollback() != 0)
         return 91;

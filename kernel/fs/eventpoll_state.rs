@@ -7,6 +7,7 @@
 //! lock is held by the caller across every call that reads or mutates an item.
 
 const EPOLL_MAX_FDS: usize = 1024;
+const EPOLL_ABS_MAX_FDS: usize = 131072;
 const READINESS_MODE_EDGE: u32 = 1;
 const READINESS_MODE_ONESHOT: u32 = 2;
 const EEXIST: i32 = 17;
@@ -95,11 +96,12 @@ pub unsafe extern "C" fn a20_eventpoll_filter_ready_rust(
     raw
 }
 
-unsafe fn item_at<'a>(items: *mut EpollItem, index: usize) -> Option<&'a mut EpollItem> {
-    if items.is_null() || index >= EPOLL_MAX_FDS {
+unsafe fn item_at<'a>(items: *mut EpollItem, index: usize,
+                       max_items: usize) -> Option<&'a mut EpollItem> {
+    if items.is_null() || index >= max_items {
         return None;
     }
-    // SAFETY: the caller supplies a live 1024-entry table under its lock.
+    // SAFETY: the caller supplies a live max_items-entry table under its lock.
     unsafe { items.add(index).as_mut() }
 }
 
@@ -108,14 +110,15 @@ unsafe fn item_at<'a>(items: *mut EpollItem, index: usize) -> Option<&'a mut Epo
 /// Caller holds the epoll table lock.
 pub unsafe extern "C" fn a20_eventpoll_find_rust(
     items: *const EpollItem,
+    max_items: usize,
     fd: i32,
     identity: u64,
 ) -> i32 {
-    if items.is_null() {
+    if items.is_null() || max_items == 0 || max_items > EPOLL_ABS_MAX_FDS {
         return -1;
     }
-    for index in 0..EPOLL_MAX_FDS {
-        // SAFETY: the caller supplies a live 1024-entry table under its lock.
+    for index in 0..max_items {
+        // SAFETY: the caller supplies a live max_items-entry table under its lock.
         let item = unsafe { &*items.add(index) };
         if item.registered != 0 && item.fd == fd && item.identity == identity {
             return index as i32;
@@ -125,12 +128,14 @@ pub unsafe extern "C" fn a20_eventpoll_find_rust(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn a20_eventpoll_find_free_rust(items: *const EpollItem) -> i32 {
-    if items.is_null() {
+pub unsafe extern "C" fn a20_eventpoll_find_free_rust(
+    items: *const EpollItem, max_items: usize,
+) -> i32 {
+    if items.is_null() || max_items == 0 || max_items > EPOLL_ABS_MAX_FDS {
         return -1;
     }
-    for index in 0..EPOLL_MAX_FDS {
-        // SAFETY: the caller supplies a live 1024-entry table under its lock.
+    for index in 0..max_items {
+        // SAFETY: the caller supplies a live max_items-entry table under its lock.
         if unsafe { (&*items.add(index)).registered == 0 } {
             return index as i32;
         }
@@ -145,23 +150,25 @@ pub unsafe extern "C" fn a20_eventpoll_find_free_rust(items: *const EpollItem) -
 pub unsafe extern "C" fn a20_eventpoll_add_rust(
     items: *mut EpollItem,
     count: *mut i32,
+    max_items: usize,
     fd: i32,
     identity: u64,
     events: u32,
     data: u64,
 ) -> i32 {
-    if items.is_null() || count.is_null() {
+    if items.is_null() || count.is_null() || max_items == 0 ||
+        max_items > EPOLL_ABS_MAX_FDS {
         return -ENOSPC;
     }
-    if unsafe { a20_eventpoll_find_rust(items, fd, identity) } >= 0 {
+    if unsafe { a20_eventpoll_find_rust(items, max_items, fd, identity) } >= 0 {
         return -EEXIST;
     }
-    let free = unsafe { a20_eventpoll_find_free_rust(items) };
+    let free = unsafe { a20_eventpoll_find_free_rust(items, max_items) };
     if free < 0 {
         return -ENOSPC;
     }
     let index = free as usize;
-    let Some(item) = (unsafe { item_at(items, index) }) else {
+    let Some(item) = (unsafe { item_at(items, index, max_items) }) else {
         return -ENOSPC;
     };
     item.fd = fd;
@@ -183,16 +190,17 @@ pub unsafe extern "C" fn a20_eventpoll_add_rust(
 /// still name the same open file description.
 pub unsafe extern "C" fn a20_eventpoll_mod_rust(
     items: *mut EpollItem,
+    max_items: usize,
     fd: i32,
     identity: u64,
     events: u32,
     data: u64,
 ) -> i32 {
-    let index = unsafe { a20_eventpoll_find_rust(items, fd, identity) };
+    let index = unsafe { a20_eventpoll_find_rust(items, max_items, fd, identity) };
     if index < 0 {
         return -ENOENT;
     }
-    let Some(item) = (unsafe { item_at(items, index as usize) }) else {
+    let Some(item) = (unsafe { item_at(items, index as usize, max_items) }) else {
         return -ENOENT;
     };
     item.ev = Event { events, data };
@@ -210,15 +218,17 @@ pub unsafe extern "C" fn a20_eventpoll_mod_rust(
 pub unsafe extern "C" fn a20_eventpoll_del_rust(
     items: *mut EpollItem,
     count: *mut i32,
+    max_items: usize,
     fd: i32,
     identity: u64,
 ) -> i32 {
-    let index = unsafe { a20_eventpoll_find_rust(items, fd, identity) };
+    let index = unsafe { a20_eventpoll_find_rust(items, max_items, fd, identity) };
     if index < 0 {
         return -ENOENT;
     }
     unsafe {
-        a20_eventpoll_del_index_rust(items, count, index as usize, fd, identity)
+        a20_eventpoll_del_index_rust(items, count, max_items, index as usize,
+                                     fd, identity)
     }
 }
 
@@ -231,11 +241,12 @@ pub unsafe extern "C" fn a20_eventpoll_del_rust(
 pub unsafe extern "C" fn a20_eventpoll_del_index_rust(
     items: *mut EpollItem,
     count: *mut i32,
+    max_items: usize,
     index: usize,
     fd: i32,
     identity: u64,
 ) -> i32 {
-    let Some(item) = (unsafe { item_at(items, index) }) else {
+    let Some(item) = (unsafe { item_at(items, index, max_items) }) else {
         return -ENOENT;
     };
     if item.registered == 0 || item.fd != fd || item.identity != identity {
@@ -256,13 +267,14 @@ pub unsafe extern "C" fn a20_eventpoll_del_index_rust(
 pub unsafe extern "C" fn a20_eventpoll_commit_rust(
     items: *mut EpollItem,
     count: *mut i32,
+    max_items: usize,
     index: usize,
     fd: i32,
     identity: u64,
     state: *const ReadinessState,
     invalid: bool,
 ) -> bool {
-    let Some(item) = (unsafe { item_at(items, index) }) else {
+    let Some(item) = (unsafe { item_at(items, index, max_items) }) else {
         return false;
     };
     if item.registered == 0 || item.fd != fd || item.identity != identity {
@@ -309,16 +321,16 @@ mod tests {
         let mut items = table();
         let mut count = 0;
         unsafe {
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 9, 44, 1, 7), 0);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 9, 44, 1, 7), 0);
             assert_eq!(count, 1);
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 9, 44, 1, 7), -EEXIST);
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 9, 45, 1, 8), 0);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 9, 44, 1, 7), -EEXIST);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 9, 45, 1, 8), 0);
             assert_eq!(count, 2);
-            assert_eq!(a20_eventpoll_find_rust(items.as_ptr(), 9, 44), 0);
-            assert_eq!(a20_eventpoll_find_rust(items.as_ptr(), 9, 45), 1);
-            assert_eq!(a20_eventpoll_del_rust(items.as_mut_ptr(), &mut count, 9, 44), 0);
+            assert_eq!(a20_eventpoll_find_rust(items.as_ptr(), EPOLL_MAX_FDS, 9, 44), 0);
+            assert_eq!(a20_eventpoll_find_rust(items.as_ptr(), EPOLL_MAX_FDS, 9, 45), 1);
+            assert_eq!(a20_eventpoll_del_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 9, 44), 0);
             assert_eq!(count, 1);
-            assert_eq!(a20_eventpoll_del_rust(items.as_mut_ptr(), &mut count, 9, 45), 0);
+            assert_eq!(a20_eventpoll_del_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 9, 45), 0);
             assert_eq!(count, 0);
         }
     }
@@ -328,15 +340,15 @@ mod tests {
         let mut items = table();
         let mut count = 0;
         unsafe {
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 6, 70, 1, 10), 0);
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 6, 71, 1, 11), 0);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 6, 70, 1, 10), 0);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 6, 71, 1, 11), 0);
             assert_eq!(count, 2);
-            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, 0, 6, 71), -ENOENT);
+            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 0, 6, 71), -ENOENT);
             assert_eq!(count, 2);
             assert_eq!(items[0].registered, 1);
-            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 6, 70), -ENOENT);
+            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, EPOLL_MAX_FDS, 6, 70), -ENOENT);
             assert_eq!(count, 2);
-            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, 0, 6, 70), 0);
+            assert_eq!(a20_eventpoll_del_index_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 0, 6, 70), 0);
             assert_eq!(count, 1);
             assert_eq!(items[0].registered, 0);
             assert_eq!(items[1].identity, 71);
@@ -348,13 +360,13 @@ mod tests {
         let mut items = table();
         let mut count = 0;
         unsafe {
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 3, 100, (1 << 31) | (1 << 30), 4), 0);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 3, 100, (1 << 31) | (1 << 30), 4), 0);
             let old_generation = 77;
             items[0].state.active = 1;
             items[0].state.generation = old_generation;
             items[0].state.enabled = false;
-            assert_eq!(a20_eventpoll_mod_rust(items.as_mut_ptr(), 3, 99, 1, 5), -ENOENT);
-            assert_eq!(a20_eventpoll_mod_rust(items.as_mut_ptr(), 3, 100, 1 << 31, 5), 0);
+            assert_eq!(a20_eventpoll_mod_rust(items.as_mut_ptr(), EPOLL_MAX_FDS, 3, 99, 1, 5), -ENOENT);
+            assert_eq!(a20_eventpoll_mod_rust(items.as_mut_ptr(), EPOLL_MAX_FDS, 3, 100, 1 << 31, 5), 0);
             assert_eq!(items[0].state.mode, READINESS_MODE_EDGE);
             assert_eq!(items[0].state.active, 0);
             assert!(items[0].state.enabled);
@@ -368,10 +380,10 @@ mod tests {
         let mut items = table();
         let mut count = 0;
         unsafe {
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 4, 20, 1, 0), 0);
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 4, 20, 1, 0), 0);
             let saved = items[0].state;
-            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, 4, 21, 1, 0), 0);
-            assert!(a20_eventpoll_commit_rust(items.as_mut_ptr(), &mut count, 0, 4, 20, &saved, true));
+            assert_eq!(a20_eventpoll_add_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 4, 21, 1, 0), 0);
+            assert!(a20_eventpoll_commit_rust(items.as_mut_ptr(), &mut count, EPOLL_MAX_FDS, 0, 4, 20, &saved, true));
             assert_eq!(count, 1);
             assert_eq!(items[0].registered, 0);
             assert_eq!(items[1].identity, 21);

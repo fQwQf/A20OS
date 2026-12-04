@@ -224,7 +224,7 @@ typedef struct a20_handle_entry {
 } a20_handle_entry_t;
 
 #define A20_HT_INITIAL_CAP    256
-#define A20_HT_MAX_CAP        65536
+#define A20_HT_MAX_CAP        (2u << 20)
 #define A20_HT_GROWTH_FACTOR  2
 
 typedef struct a20_handle_table {
@@ -1859,7 +1859,7 @@ typedef struct a20_resource_limits {
 } a20_resource_limits_t;
 
 /* Default limits */
-#define A20_LIMIT_HANDLES_DEFAULT         4096
+#define A20_LIMIT_HANDLES_DEFAULT         (4096 + 64)
 #define A20_LIMIT_CHANNELS_DEFAULT         256
 #define A20_LIMIT_EVENT_QUEUES_DEFAULT      64
 #define A20_LIMIT_CHANNEL_DEPTH_DEFAULT   1024
@@ -1870,7 +1870,7 @@ typedef struct a20_resource_limits {
 #define A20_LIMIT_PENDING_OPS_DEFAULT         64
 
 /* Absolute maximums (hard caps, not configurable) */
-#define A20_LIMIT_HANDLES_ABSOLUTE         65536
+#define A20_LIMIT_HANDLES_ABSOLUTE         (2u << 20)
 #define A20_LIMIT_CHANNELS_ABSOLUTE         4096
 #define A20_LIMIT_EVENT_QUEUES_ABSOLUTE     1024
 #define A20_LIMIT_CHANNEL_DEPTH_ABSOLUTE     8192

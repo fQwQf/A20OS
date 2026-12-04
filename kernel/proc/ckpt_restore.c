@@ -133,7 +133,7 @@ static int ckpt_rebuild_fds(task_t *t, const a20_ckpt_fd_t *recs, uint32_t nr,
         if (recs[i].kind == A20_CKPT_FD_CLOSED)
             continue;
         if (recs[i].kind != A20_CKPT_FD_FILE || recs[i].fd < 0 ||
-            recs[i].fd >= MAX_FILES)
+            (uint32_t)recs[i].fd >= MAX_FILES)
             return -ENOEXEC;
         int oflags = recs[i].flags &
                      (O_ACCMODE | O_APPEND | O_NONBLOCK | O_NOFOLLOW);
@@ -149,7 +149,7 @@ static int ckpt_rebuild_fds(task_t *t, const a20_ckpt_fd_t *recs, uint32_t nr,
     }
     /* Point of no return for the fd table: drop every slot except the
      * freshly opened temporaries, then rename those onto their targets. */
-    for (int fd = 0; fd < MAX_FILES; fd++) {
+    for (int fd = 0; (uint32_t)fd < MAX_FILES; fd++) {
         int keep = 0;
         for (uint32_t i = 0; i < n; i++)
             if (maps[i].tmp_fd == fd)

@@ -1,0 +1,11 @@
+{"case": "open_excl_existing", "expected": "EEXIST", "linux": "EEXIST", "ok": true}
+{"case": "open_trunc", "expected": "size=0", "linux": "size=0", "ok": true}
+{"case": "open_relative_dir", "expected": "success", "linux": "success", "ok": true}
+{"case": "open_path", "expected": "fstat=ok;read=EBADF", "linux": "fstat=ok;read=EBADF", "ok": true}
+{"case": "dup_shared_offset", "expected": "offset=3", "linux": "offset=3", "ok": true}
+{"case": "poll_timeout_zero", "expected": "empty=0;ready=1", "linux": "empty=0;ready=1", "ok": true}
+{"case": "epoll_lt", "expected": "first=1;second=1", "linux": "first=1;second=1", "ok": true}
+{"case": "epoll_et", "expected": "first=1;drained=0;second=1", "linux": "first=1;drained=0;second=1", "ok": true}
+{"case": "epoll_oneshot", "expected": "first=1;second=0;rearmed=1", "linux": "first=1;second=0;rearmed=1", "ok": true}
+{"case": "epoll_dup_alias", "expected": "events=2", "linux": "events=2", "ok": true}
+{"case": "emfile_no_create", "expected": "open=EMFILE;exists=0", "linux": "open=EMFILE;exists=0", "ok": true}

@@ -18,7 +18,7 @@
 
 ## 3. Handle Table 溢出
 
-定义 3.1（溢出语义） HT 容量 $H_{max}$；超过时 `create/dup/transfer` 返回 `NO_SPACE`。 定理 3.1（溢出下不变量保持） $H_{max}$ 边界下 I1-I5 仍成立；活性：溢出失败路径不产生悬挂状态。实际实现中 handle 表可增长（256 → 65536，quota 4096），增长路径的精化见 §8 的 ht_grow。
+定义 3.1（溢出语义） HT 容量 $H_{max}$；超过时 `create/dup/transfer` 返回 `NO_SPACE`。 定理 3.1（溢出下不变量保持） $H_{max}$ 边界下 I1-I5 仍成立；活性：溢出失败路径不产生悬挂状态。实际实现中 handle 表按 chunk 增长（逻辑上限 2<<20，默认 quota 4096+64），增长路径的精化见 §8 的 chunk arena。
 
 ## 4. 锁层级与死锁自由
 
@@ -64,7 +64,7 @@
 
 ### 8.4 关键路径精化
 
-定理 13.1（ht_grow 精化保持） 扩容（256→65536）在不变量保持的前提下重哈希，不中断并发查找。 定理 14.1（Channel Recv 两阶段精化） reserve → dequeue/abort → commit 与抽象层"原子取出完整元组"一致，失败时消息留队（无部分投递）。
+定理 13.1（slot arena 精化保持） 扩容（按需 chunk，逻辑上限 2<<20）在不变量保持的前提下发布新 chunk，不搬移既有条目，不中断并发查找。 定理 14.1（Channel Recv 两阶段精化） reserve → dequeue/abort → commit 与抽象层"原子取出完整元组"一致，失败时消息留队（无部分投递）。
 
 ### 8.5 Error 路径的系统化精化覆盖
 

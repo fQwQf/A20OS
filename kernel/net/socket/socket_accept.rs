@@ -70,6 +70,11 @@ unsafe extern "C" {
     fn a20_net_accept_txn_child_peer_copy(child: *mut c_void, addr: *mut c_void, n: usize);
     fn a20_net_accept_txn_child_set_nonblock(child: *mut c_void, nonblock: i32);
     fn a20_net_accept_txn_install(child: *mut c_void, flags: i32) -> i32;
+    fn a20_net_accept_txn_install_vfile(child: *mut c_void, flags: i32,
+                                        out_vf: *mut *mut c_void) -> i32;
+    fn a20_net_accept_txn_alg_vfile(s: *mut c_void, addrlen: *mut usize,
+                                    flags: i32,
+                                    out_vf: *mut *mut c_void) -> i32;
     fn a20_net_accept_txn_snapshot_peer(child: *mut c_void, out_peer: *mut *mut c_void);
     fn a20_net_accept_txn_lock2(a: *mut c_void, b: *mut c_void, out: *mut AcceptPair);
     fn a20_net_accept_txn_unlock2(pair: *const AcceptPair);
@@ -118,9 +123,9 @@ impl WakeQ {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_net_accept_sock(
+unsafe fn accept_common(
     s: *mut c_void, addr: *mut c_void, addrlen: *mut usize, flags: i32,
+    direct_vfile: bool, out_vf: *mut *mut c_void,
 ) -> i32 {
     if (flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0 {
         return -EINVAL;
@@ -130,7 +135,11 @@ pub unsafe extern "C" fn a20_net_accept_sock(
     }
     let v = view_of(s);
     if *v.domain == AF_ALG {
-        return a20_net_accept_txn_alg(s, addrlen, flags);
+        return if direct_vfile {
+            a20_net_accept_txn_alg_vfile(s, addrlen, flags, out_vf)
+        } else {
+            a20_net_accept_txn_alg(s, addrlen, flags)
+        };
     }
     let unix_seqpacket = *v.domain == AF_UNIX && *v.sock_type == SOCK_SEQPACKET;
     if (*v.sock_type != SOCK_STREAM && !unix_seqpacket)
@@ -211,8 +220,12 @@ pub unsafe extern "C" fn a20_net_accept_sock(
             0
         },
     );
-    let newfd = a20_net_accept_txn_install(child, flags);
-    if newfd < 0 {
+    let installed = if direct_vfile {
+        a20_net_accept_txn_install_vfile(child, flags, out_vf)
+    } else {
+        a20_net_accept_txn_install(child, flags)
+    };
+    if installed < 0 {
         let mut wake_q = WakeQ::new();
         a20_net_accept_txn_wakeq_init(wake_q.as_mut_ptr());
         let mut peer: *mut c_void = ptr::null_mut();
@@ -261,9 +274,30 @@ pub unsafe extern "C" fn a20_net_accept_sock(
         if !peer.is_null() {
             a20_net_accept_txn_free(peer);
         }
-        return newfd;
+        return installed;
     }
-    newfd
+    if direct_vfile { 0 } else { installed }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn a20_net_accept_sock(
+    s: *mut c_void, addr: *mut c_void, addrlen: *mut usize, flags: i32,
+) -> i32 {
+    unsafe { accept_common(s, addr, addrlen, flags, false, ptr::null_mut()) }
+}
+
+/// Native accept variant: the accepted socket becomes a held vfile that the
+/// ABI layer publishes as a handle.  No Linux descriptor is installed.
+#[no_mangle]
+pub unsafe extern "C" fn a20_net_accept_sock_vfile(
+    s: *mut c_void, addr: *mut c_void, addrlen: *mut usize, flags: i32,
+    out_vf: *mut *mut c_void,
+) -> i32 {
+    if out_vf.is_null() {
+        return -EINVAL;
+    }
+    unsafe { *out_vf = ptr::null_mut() };
+    unsafe { accept_common(s, addr, addrlen, flags, true, out_vf) }
 }
 
 #[cfg(test)]
@@ -503,6 +537,31 @@ mod tests {
         (*(c as *mut Sock)).install_rc
     }
     #[no_mangle]
+    unsafe extern "C" fn a20_net_accept_txn_install_vfile(
+        c: *mut c_void, flags: i32, out_vf: *mut *mut c_void,
+    ) -> i32 {
+        T_INSTALL += 1;
+        T_INSTALL_FLAGS = flags;
+        let rc = (*(c as *mut Sock)).install_rc;
+        if rc < 0 {
+            return rc;
+        }
+        if !out_vf.is_null() {
+            *out_vf = 0x1234 as *mut c_void;
+        }
+        0
+    }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_accept_txn_alg_vfile(
+        _s: *mut c_void, _addrlen: *mut usize, _flags: i32,
+        out_vf: *mut *mut c_void,
+    ) -> i32 {
+        if !out_vf.is_null() {
+            *out_vf = 0x1234 as *mut c_void;
+        }
+        0
+    }
+    #[no_mangle]
     unsafe extern "C" fn a20_net_accept_txn_snapshot_peer(c: *mut c_void,
                                                       out: *mut *mut c_void) {
         T_SNAPSHOT += 1;
@@ -679,6 +738,30 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn vfile_accept_publishes_a_reference_without_an_fd() {
+        unsafe {
+            let _serial = serial();
+            reset();
+            me().domain = AF_UNIX;
+            me().sock_type = SOCK_STREAM;
+            let mut vf: *mut c_void = ptr::null_mut();
+            assert_eq!(a20_net_accept_sock_vfile(
+                           sock(), ptr::null_mut(), ptr::null_mut(),
+                           SOCK_NONBLOCK, &mut vf), 0);
+            assert_eq!(vf, 0x1234 as *mut c_void);
+            assert_eq!(T_INSTALL, 1);
+            assert_eq!(T_INSTALL_FLAGS, SOCK_NONBLOCK);
+            assert_eq!((*(child() as *mut Sock)).nonblock, 1);
+
+            reset();
+            assert_eq!(a20_net_accept_sock_vfile(
+                           sock(), ptr::null_mut(), ptr::null_mut(), 0,
+                           ptr::null_mut()), -EINVAL);
+            assert_eq!(T_INSTALL, 0);
         }
     }
 
