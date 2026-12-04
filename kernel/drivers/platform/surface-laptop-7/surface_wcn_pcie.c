@@ -146,7 +146,8 @@ static int start_link(struct wcn7850_bus *pcie)
     if (rc != -EAGAIN)
         return rc;
     if (!pcie->parf || !pcie->pcs) {
-        kinfo("[SURFACE-WCN] PCIe4 link down, DMA isolation or PHY/clock prerequisite unavailable\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN",
+                   "PCIe4 link down, DMA isolation or PHY/clock prerequisite unavailable\n");
         return -ENODEV;
     }
 
@@ -159,8 +160,9 @@ static int start_link(struct wcn7850_bus *pcie)
         return rc;
     if (type != PARF_ROOT_COMPLEX || (reset & 1U) || (status & PCS_NOT_READY) ||
         !(power & 1U) || (start & PCS_START_BOTH) != PCS_START_BOTH) {
-        kinfo("[SURFACE-WCN] PCIe4 PHY not ready: type=0x%x reset=0x%x status=0x%x power=0x%x start=0x%x\n",
-              type, reset, status, power, start);
+        klog_event(KLOG_INFO, "SURFACE-WCN",
+                   "PCIe4 PHY not ready: type=0x%x reset=0x%x status=0x%x power=0x%x start=0x%x\n",
+                   type, reset, status, power, start);
         return -ENODEV;
     }
 
@@ -170,7 +172,7 @@ static int start_link(struct wcn7850_bus *pcie)
     if (rc || ltssm == MMIO_UNAVAILABLE)
         return rc ? rc : -EIO;
     if (ltssm & SURFACE_WCN_PCIE_FLUSH_MODE) {
-        kwarn("[SURFACE-WCN] PCIe4 link training blocked by flush, PARF_LTSSM=0x%x\n", ltssm);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 link training blocked by flush, PARF_LTSSM=0x%x\n", ltssm);
         return -EBUSY;
     }
     if (!(ltssm & SURFACE_WCN_PCIE_LTSSM_ENABLE)) {
@@ -197,7 +199,7 @@ static int start_link(struct wcn7850_bus *pcie)
         if (rc != -EAGAIN)
             return rc;
     }
-    kinfo("[SURFACE-WCN] PCIe4 link training timed out\n");
+    klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 link training timed out\n");
     return -ETIMEDOUT;
 }
 
@@ -304,8 +306,8 @@ static int disable_inbound_windows(struct wcn7850_bus *pcie)
         if (rc)
             return rc;
     }
-    kinfo("[SURFACE-WCN] PCIe4 inherited inbound iATU windows disabled: mask=0x%x\n",
-          pcie->inbound_owned);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 inherited inbound iATU windows disabled: mask=0x%x\n",
+               pcie->inbound_owned);
     return 0;
 }
 
@@ -427,7 +429,7 @@ static int restore_window(struct surface_wcn_atu_lease *lease)
     if (!rc)
         rc = write_window(reg, &lease->saved);
     if (rc)
-        kwarn("[SURFACE-WCN] PCIe4 iATU restore failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 iATU restore failed (%d)\n", rc);
     else
         lease->reg = NULL;
     return rc;
@@ -449,7 +451,8 @@ static int wait_endpoint_idle(struct wcn7850_bus *pcie)
             return 0;
         udelay(1000);
     }
-    kwarn("[SURFACE-WCN] PCIe4 endpoint transactions did not drain: DEVCTL/DEVSTA=0x%x\n", value);
+    klog_event(KLOG_WARN, "SURFACE-WCN",
+               "PCIe4 endpoint transactions did not drain: DEVCTL/DEVSTA=0x%x\n", value);
     return -ETIMEDOUT;
 }
 
@@ -476,7 +479,8 @@ static int acknowledge_msi(struct wcn7850_bus *pcie)
     pending &= WLAN_MSI_MASK;
     if (pcie->active_msi_cap && (pending & ~pcie->observed_msi)) {
         pcie->observed_msi |= pending;
-        kinfo("[SURFACE-WCN] PCIe4 MSI pending=0x%x observed=0x%x\n", pending, pcie->observed_msi);
+        klog_event(KLOG_INFO, "SURFACE-WCN",
+                   "PCIe4 MSI pending=0x%x observed=0x%x\n", pending, pcie->observed_msi);
     }
     return pending ? surface_wcn_try_write32(status, pending) : 0;
 }
@@ -580,7 +584,7 @@ static int restore_root(struct wcn7850_bus *pcie)
     if (!rc && pcie->assigned_bus) {
         rc = write_buses(pcie, pcie->saved_buses);
         if (rc)
-            kwarn("[SURFACE-WCN] PCIe4 bus-number restore failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 bus-number restore failed (%d)\n", rc);
         else
             pcie->assigned_bus = false;
     }
@@ -605,7 +609,7 @@ static int restore_root(struct wcn7850_bus *pcie)
             rc = -EIO;
     }
     if (rc)
-        kwarn("[SURFACE-WCN] PCIe4 could not restore link training state (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 could not restore link training state (%d)\n", rc);
     else
         pcie->started_link = false;
     return rc ? rc : restore_inbound_windows(pcie);
@@ -646,12 +650,14 @@ int surface_wcn_pcie_restore_after_perst(struct wcn7850_bus *pcie)
             pcie->endpoint_link_offset = 0;
             pcie->active_msi_cap = 0;
             pcie->cold_endpoint = false;
-            kinfo("[SURFACE-WCN] PCIe4 endpoint held in PERST#, link down and transactions drained\n");
+            klog_event(KLOG_INFO, "SURFACE-WCN",
+                       "PCIe4 endpoint held in PERST#, link down and transactions drained\n");
             return restore_root(pcie);
         }
         udelay(1000);
     }
-    kwarn("[SURFACE-WCN] PCIe4 reset drain unconfirmed: LTSSM=0x%x STATUS=0x%x\n", ltssm, status);
+    klog_event(KLOG_WARN, "SURFACE-WCN",
+               "PCIe4 reset drain unconfirmed: LTSSM=0x%x STATUS=0x%x\n", ltssm, status);
     return -ETIMEDOUT;
 }
 
@@ -694,8 +700,8 @@ static int claim_window(struct wcn7850_bus *pcie, struct surface_wcn_atu_lease *
         uint64_t target = window_address(&current, OB_TARGET_LO, OB_TARGET_HI);
         unsigned current_type = current.regs[OB_CTRL1] & ATU_TYPE_MASK;
         if (overlap || matching) {
-            kwarn("[SURFACE-WCN] PCIe4 iATU %u has multiple routes for CPU address 0x%x\n",
-                  i, cpu);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 iATU %u has multiple routes for CPU address 0x%x\n",
+                       i, cpu);
             return -EBUSY;
         }
         if (cpu >= start && last <= limit && current_type == type &&
@@ -703,9 +709,10 @@ static int claim_window(struct wcn7850_bus *pcie, struct surface_wcn_atu_lease *
             matching = true;
             continue;
         }
-        kwarn("[SURFACE-WCN] PCIe4 inherited iATU %u: CPU 0x%llx..0x%llx target 0x%llx CTRL1=0x%x CTRL2=0x%x\n",
-              i, (unsigned long long)start, (unsigned long long)limit,
-              (unsigned long long)target, current.regs[OB_CTRL1], ctrl);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "PCIe4 inherited iATU %u: CPU 0x%llx..0x%llx target 0x%llx CTRL1=0x%x CTRL2=0x%x\n",
+                   i, (unsigned long long)start, (unsigned long long)limit,
+                   (unsigned long long)target, current.regs[OB_CTRL1], ctrl);
         /* This dedicated root port is idle after PERST#. Replace a legacy
          * firmware route to the same aperture, preserving it for teardown. */
         if (!boot || (current_type != type &&
@@ -753,8 +760,8 @@ int surface_wcn_pcie_inspect_mhi(volatile uint8_t *bar, uint32_t *environment)
         return rc;
     if (!version || version == MMIO_UNAVAILABLE || status == MMIO_UNAVAILABLE ||
         bhi < 0x100 || bhi > WCN7850_MHI_MMIO_BYTES - 0x2c || (bhi & 3U)) {
-        kwarn("[SURFACE-WCN] invalid MHI registers: len=0x%x ver=0x%x status=0x%x BHI=0x%x\n",
-              length, version, status, bhi);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "invalid MHI registers: len=0x%x ver=0x%x status=0x%x BHI=0x%x\n",
+                   length, version, status, bhi);
         return -EIO;
     }
     rc = surface_wcn_try_read32(bar + bhi + 0x28, &ee);
@@ -763,8 +770,8 @@ int surface_wcn_pcie_inspect_mhi(volatile uint8_t *bar, uint32_t *environment)
     if (ee == MMIO_UNAVAILABLE)
         return -EIO;
 
-    kinfo("[SURFACE-WCN] MHI len=0x%x ver=0x%x status=0x%x BHI=0x%x EE=%u\n",
-          length, version, status, bhi, ee);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "MHI len=0x%x ver=0x%x status=0x%x BHI=0x%x EE=%u\n",
+               length, version, status, bhi, ee);
     if (environment)
         *environment = ee;
     return 0;
@@ -829,12 +836,12 @@ static int endpoint_power_d0(struct wcn7850_bus *pcie)
         if (rc)
             return rc;
         if (value != MMIO_UNAVAILABLE && !(value & PCI_PM_STATE_MASK)) {
-            kinfo("[SURFACE-WCN] PCIe4 endpoint transitioned from D%u to D0\n", previous);
+            klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 endpoint transitioned from D%u to D0\n", previous);
             return 1;
         }
         udelay(1000);
     }
-    kwarn("[SURFACE-WCN] PCIe4 endpoint did not enter D0\n");
+    klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 endpoint did not enter D0\n");
     return -ETIMEDOUT;
 }
 
@@ -847,7 +854,7 @@ static int inspect_endpoint(struct wcn7850_bus *pcie, unsigned bus,
     if (rc)
         return rc;
     if (id != WCN7850_ID) {
-        kinfo("[SURFACE-WCN] PCIe4 %u:00.0 vendor/device=0x%08x\n", bus, id);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 %u:00.0 vendor/device=0x%08x\n", bus, id);
         return -ENODEV;
     }
     if ((rc = surface_wcn_try_read32(pcie->config + PCI_CLASS_REVISION, &class)) ||
@@ -863,8 +870,8 @@ static int inspect_endpoint(struct wcn7850_bus *pcie, unsigned bus,
         return rc;
 
     *bar = low & ~0xfU;
-    kinfo("[SURFACE-WCN] PCIe4 %u:00.0 WCN7850 17cb:1107 rev=%u BAR0=%x:%08x MSI@0x%x\n",
-          bus, class & 0xffU, high, *bar, msi_cap);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 %u:00.0 WCN7850 17cb:1107 rev=%u BAR0=%x:%08x MSI@0x%x\n",
+               bus, class & 0xffU, high, *bar, msi_cap);
     pcie->endpoint_command = command & 0xffffU;
     pcie->endpoint_bar_lo = low;
     pcie->endpoint_bar_hi = high;
@@ -876,8 +883,8 @@ static int inspect_endpoint(struct wcn7850_bus *pcie, unsigned bus,
         pcie->subvendor = subsystem;
         pcie->subdevice = subsystem >> 16;
         if ((command & PCI_COMMAND_MASTER) || (msi & PCI_MSI_ENABLE))
-            kinfo("[SURFACE-WCN] PCIe4 quiescing inherited endpoint, command=0x%x MSI=0x%x\n",
-                  pcie->endpoint_command, msi >> 16);
+            klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 quiescing inherited endpoint, command=0x%x MSI=0x%x\n",
+                       pcie->endpoint_command, msi >> 16);
         /* Like PCI enable in Linux, reach D0 before using device status.
          * Block DMA before the transition and recheck BME/MSI if it reset
          * the endpoint's config space. Only then wait for old requests. */
@@ -944,7 +951,7 @@ static void report_aer(const volatile uint8_t *config, unsigned bytes, const cha
     unsigned offset;
     int rc = find_extended_capability(config, bytes, PCI_EXT_CAP_AER, &offset);
     if (rc || offset > bytes - (PCI_AER_HEADER_LOG + 16)) {
-        kwarn("[SURFACE-WCN] PCIe4 %s AER unavailable (%d)\n", port, rc ? rc : -ERANGE);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 %s AER unavailable (%d)\n", port, rc ? rc : -ERANGE);
         return;
     }
     uint32_t unc = ~0U, mask = ~0U, cor = ~0U;
@@ -955,8 +962,9 @@ static void report_aer(const volatile uint8_t *config, unsigned bytes, const cha
     for (unsigned i = 0; i < ARRAY_SIZE(tlp); i++)
         (void)surface_wcn_try_read32(config + offset + PCI_AER_HEADER_LOG + i * 4, &tlp[i]);
     /* AER status is sticky/W1C. Preserve it for the firmware handoff. */
-    kwarn("[SURFACE-WCN] PCIe4 %s AER: uncorrectable=%08x mask=%08x correctable=%08x TLP=%08x/%08x/%08x/%08x\n",
-          port, unc, mask, cor, tlp[0], tlp[1], tlp[2], tlp[3]);
+    klog_event(KLOG_WARN, "SURFACE-WCN",
+               "PCIe4 %s AER: uncorrectable=%08x mask=%08x correctable=%08x TLP=%08x/%08x/%08x/%08x\n",
+               port, unc, mask, cor, tlp[0], tlp[1], tlp[2], tlp[3]);
 }
 
 static int start_msi(struct wcn7850_bus *pcie)
@@ -1032,7 +1040,7 @@ static int start_msi(struct wcn7850_bus *pcie)
                           (SURFACE_WLAN_MSI_ORDER << 20) | PCI_MSI_ENABLE,
                           PCI_MSI_ORDER | PCI_MSI_ENABLE);
     if (!rc)
-        kinfo("[SURFACE-WCN] PCIe4 MSI enabled: 16 messages, %u-bit target\n", wide ? 64U : 32U);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 MSI enabled: 16 messages, %u-bit target\n", wide ? 64U : 32U);
     return rc;
 }
 
@@ -1087,16 +1095,16 @@ static int boot_mhi(struct wcn7850_bus *pcie, const void *image, size_t length)
         return rc;
     rc = wcn7850_chip_reset(pcie, &pcie->reset);
     if (rc) {
-        kwarn("[SURFACE-WCN] WCN7850 global reset failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "WCN7850 global reset failed (%d)\n", rc);
         return rc;
     }
     rc = surface_wcn_pcie_inspect_mhi(pcie->bar, &ee);
     if (rc) {
-        kwarn("[SURFACE-WCN] WCN7850 MHI BAR0 unreadable after global reset (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "WCN7850 MHI BAR0 unreadable after global reset (%d)\n", rc);
         return rc;
     }
     if (ee != 0) {
-        kwarn("[SURFACE-WCN] PCIe4 global reset did not return MHI to PBL (EE=%u)\n", ee);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 global reset did not return MHI to PBL (EE=%u)\n", ee);
         return -EPROTO;
     }
     rc = wcn7850_mhi_reset_for_boot(pcie->bar);
@@ -1117,10 +1125,12 @@ static int boot_mhi(struct wcn7850_bus *pcie, const void *image, size_t length)
         if (!rc)
             rc = restore_msi_receiver(pcie);
         if (rc) {
-            kwarn("[SURFACE-WCN] PCIe4 MSI setup failed (%d), rollback failed (%d)\n", setup_error, rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN",
+                       "PCIe4 MSI setup failed (%d), rollback failed (%d)\n", setup_error, rc);
             return rc;
         }
-        kwarn("[SURFACE-WCN] PCIe4 MSI unavailable (%d); polling MHI without MSI\n", setup_error);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "PCIe4 MSI unavailable (%d); polling MHI without MSI\n", setup_error);
     }
     rc = wcn7850_mhi_boot(pcie->bar, driver_dma_buffer_data(pcie->dma.arena),
                               pcie->dma.arena_dma, image, length, pcie->closing,
@@ -1131,12 +1141,13 @@ static int boot_mhi(struct wcn7850_bus *pcie, const void *image, size_t length)
         (void)surface_wcn_try_read32(pcie->config + cap + PCI_EXP_DEVICE, &device);
         (void)surface_wcn_try_read32(pcie->config + off, &link);
         (void)link_status(pcie, &root_link);
-        kwarn("[SURFACE-WCN] PCIe4 at MHI failure: CMD/STS=0x%x DEVCTL/STS=0x%x LNKCTL/STS endpoint=0x%x root=0x%x\n",
-              command, device, link, root_link);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "PCIe4 at MHI failure: CMD/STS=0x%x DEVCTL/STS=0x%x LNKCTL/STS endpoint=0x%x root=0x%x\n",
+                   command, device, link, root_link);
         report_aer(pcie->dbi, SURFACE_WCN_PCIE_DBI_SIZE, "root");
         report_aer(pcie->config, SURFACE_WCN_PCIE_CFG_SIZE, "endpoint");
         (void)surface_wcn_try_read32(pcie->dbi + SURFACE_WCN_PCIE_MSI_STATUS, &msi);
-        kwarn("[SURFACE-WCN] PCIe4 MSI receiver status at MHI failure: 0x%x\n", msi);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 MSI receiver status at MHI failure: 0x%x\n", msi);
     }
     return rc;
 }
@@ -1148,7 +1159,7 @@ static int inspect_pcie(struct wcn7850_bus *pcie, struct surface_wcn_power *powe
     uint32_t buses, bar, viewport;
     int rc = start_link(pcie);
     if (rc) {
-        kwarn("[SURFACE-WCN] PCIe4 link unavailable (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 link unavailable (%d)\n", rc);
         return rc;
     }
     if (boot) {
@@ -1157,7 +1168,7 @@ static int inspect_pcie(struct wcn7850_bus *pcie, struct surface_wcn_power *powe
         if (!rc)
             rc = surface_wcn_power_vote_link(power, PCI_LINK_SPEED(link), PCI_LINK_WIDTH(link));
         if (rc) {
-            kwarn("[SURFACE-WCN] PCIe4 link bandwidth setup failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 link bandwidth setup failed (%d)\n", rc);
             return rc;
         }
     }
@@ -1187,14 +1198,14 @@ static int inspect_pcie(struct wcn7850_bus *pcie, struct surface_wcn_power *powe
     rc = claim_window(pcie, &pcie->config_window, ATU_TYPE_CFG0, SURFACE_WCN_PCIE_CFG_BASE,
                       bus << 24, SURFACE_WCN_PCIE_CFG_SIZE, boot);
     if (rc) {
-        kwarn("[SURFACE-WCN] PCIe4 CFG0 iATU unavailable (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 CFG0 iATU unavailable (%d)\n", rc);
         return rc;
     }
     rc = check_link(pcie);
     if (!rc)
         rc = inspect_endpoint(pcie, bus, &bar, boot);
     if (rc) {
-        kwarn("[SURFACE-WCN] PCIe4 endpoint setup failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 endpoint setup failed (%d)\n", rc);
         return rc;
     }
     if (!boot)
@@ -1202,12 +1213,12 @@ static int inspect_pcie(struct wcn7850_bus *pcie, struct surface_wcn_power *powe
     if (!rc)
         rc = setup_bridge(pcie, bar, boot);
     if (rc) {
-        kwarn("[SURFACE-WCN] PCIe4 bridge memory setup failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 bridge memory setup failed (%d)\n", rc);
         return rc;
     }
     rc = claim_window(pcie, &pcie->mem_window, ATU_TYPE_MEM, bar, bar, WCN7850_BAR0_SIZE, boot);
     if (rc) {
-        kwarn("[SURFACE-WCN] PCIe4 BAR0 iATU unavailable (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 BAR0 iATU unavailable (%d)\n", rc);
         return rc;
     }
     rc = check_link(pcie);

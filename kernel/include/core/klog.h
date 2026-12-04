@@ -102,8 +102,8 @@ int klog_record_read(uint32_t *cursor, klog_record_t *out);
 uint32_t klog_record_oldest(void);
 uint32_t klog_record_next(void);
 
-/* Event producers supply an explicit subsystem; existing printf/kerr callers
- * remain supported. Snapshots expose owned copies, never logging internals. */
+/* A non-NULL facility adds the subsystem and severity prefixes. NULL keeps
+ * the formatted bytes as supplied, including any legacy or dynamic tag. */
 int klog_event_write(int level, const char *facility, const char *format, ...);
 #if CONFIG_KLOG_ENABLED
 #define klog_event(...) klog_event_write(__VA_ARGS__)

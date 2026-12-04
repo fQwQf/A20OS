@@ -710,9 +710,9 @@ static int exec_try_translator(int fd, exec_bprm_t *bprm, task_t *t)
     if (xlator_parse_template(desc.argv, &tmpl) < 0)
         return 0;   /* boot-validated; unreachable without a torn config */
 
-    kinfo("[XLATOR] pid=%d execve %s (e_machine=%u abi=%s) → %s  argv=\"%s\"\n",
-          t->pid, bprm->path, key.machine, xlator_abi_name(key.abi),
-          desc.path, desc.argv);
+    klog_event(KLOG_INFO, "XLATOR", "pid=%d execve %s (e_machine=%u abi=%s) → %s  argv=\"%s\"\n",
+               t->pid, bprm->path, key.machine, xlator_abi_name(key.abi),
+               desc.path, desc.argv);
 
     /*
      * Build the new argv before touching bprm, so a failure part-way

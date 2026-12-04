@@ -149,7 +149,7 @@ int wcn7850_qrtr_receive(void *context, const void *packet, size_t length)
             if (rc)
                 return rc;
             r->hello_replied = true;
-            kinfo("[SURFACE-WCN] QRTR peer node=%u ready\n", node);
+            klog_event(KLOG_INFO, "SURFACE-WCN", "QRTR peer node=%u ready\n", node);
         }
     } else if (type == QRTR_NEW_SERVER || type == QRTR_DEL_SERVER) {
         /* Linux ath12k uses WLFW v1, instance 1 on WCN7850. */
@@ -163,8 +163,8 @@ int wcn7850_qrtr_receive(void *context, const void *packet, size_t length)
                     wcn7850_qmi_reset(&r->qmi);
                     r->node = server_node;
                     r->wlfw_port = server_port;
-                    kinfo("[SURFACE-WCN] QMI WLFW v1 instance=1 at %u:%u\n",
-                          r->node, r->wlfw_port);
+                    klog_event(KLOG_INFO, "SURFACE-WCN", "QMI WLFW v1 instance=1 at %u:%u\n",
+                               r->node, r->wlfw_port);
                 }
             } else if (r->node == server_node && r->wlfw_port == server_port) {
                 return -ECONNRESET; /* Existing firmware queues must be retired. */
@@ -180,7 +180,8 @@ malformed:
      * WLFW requests retain their own timeout and generation checks. */
     if (!r->dropped_bad_packet) {
         r->dropped_bad_packet = true;
-        kwarn("[SURFACE-WCN] Dropped malformed QRTR/QMI packet (%lu bytes)\n", (unsigned long)length);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "Dropped malformed QRTR/QMI packet (%lu bytes)\n", (unsigned long)length);
     }
     return 0;
 }

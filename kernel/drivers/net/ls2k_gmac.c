@@ -371,11 +371,11 @@ static int ls2k_gmac_phy_init(ls2k_gmac_priv_t *priv) {
         phy_addr = i;
         priv->phy_addr = i;
         priv->phy_id = phy_id;
-        kinfo("[LS2K-GMAC] PHY 0x%02x id 0x%08x\n", i, phy_id);
+        klog_event(KLOG_INFO, "LS2K-GMAC", "PHY 0x%02x id 0x%08x\n", i, phy_id);
         break;
     }
     if (phy_addr < 0) {
-        kinfo("[LS2K-GMAC] no PHY on MDIO\n");
+        klog_event(KLOG_INFO, "LS2K-GMAC", "no PHY on MDIO\n");
         return -1;
     }
 
@@ -390,7 +390,7 @@ static int ls2k_gmac_phy_init(ls2k_gmac_priv_t *priv) {
             break;
         if (i == GMAC_WAIT_LOOPS - 1 ||
             timer_get_ticks() - start >= clock_ticks_per_sec() * 2) {
-            kinfo("[LS2K-GMAC] PHY reset timeout\n");
+            klog_event(KLOG_INFO, "LS2K-GMAC", "PHY reset timeout\n");
             return -1;
         }
     }
@@ -403,9 +403,9 @@ static int ls2k_gmac_phy_init(ls2k_gmac_priv_t *priv) {
     int link_up = ls2k_gmac_read_link(priv);
     __atomic_store_n(&priv->link_up, link_up, __ATOMIC_RELEASE);
     priv->last_link_check = timer_get_ticks();
-    kinfo("[LS2K-GMAC] PHY carrier %s at addr %d%s\n",
-          link_up ? "up" : "down", phy_addr,
-          link_up ? "" : "; continuing without cable");
+    klog_event(KLOG_INFO, "LS2K-GMAC", "PHY carrier %s at addr %d%s\n",
+               link_up ? "up" : "down", phy_addr,
+               link_up ? "" : "; continuing without cable");
     return 0;
 }
 
@@ -472,7 +472,7 @@ static int ls2k_gmac_hw_init(ls2k_gmac_priv_t *priv)
         return -EIO;
     __atomic_store_n(&priv->ready, 1, __ATOMIC_RELEASE);
 
-    kinfo("[LS2K-GMAC] Initialized at 0x%lx\n", (unsigned long)base);
+    klog_event(KLOG_INFO, "LS2K-GMAC", "Initialized at 0x%lx\n", (unsigned long)base);
     return 0;
 }
 
@@ -733,7 +733,7 @@ static int ls2k_gmac_driver_probe(device_t *dev) {
     mutex_unlock(&priv->control_lock);
     if (ret)
         return ret;
-    kinfo("[LS2K-GMAC] Probed '%s' at 0x%lx\n", dev->name, (unsigned long)base);
+    klog_event(KLOG_INFO, "LS2K-GMAC", "Probed '%s' at 0x%lx\n", dev->name, (unsigned long)base);
     return 0;
 }
 

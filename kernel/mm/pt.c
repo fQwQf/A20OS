@@ -538,7 +538,7 @@ void mm_pt_node_fini(pte_t *table)
          * bug, and kfree here at least names the leak instead of silently
          * dropping the borrower's materialized references. */
         if (m->share) {
-            kwarn("[PTSHARE] freed table %p still lent out; leaking\n", table);
+            klog_event(KLOG_WARN, "PTSHARE", "freed table %p still lent out; leaking\n", table);
             m->share = NULL;
         }
         /* Drop the backing-object references this page-table page held.
@@ -2452,8 +2452,8 @@ void mm_pt_anon_prov_init(void)
             if (ok)
                 g_anon_prov_max = v;
             else
-                kwarn("[PT] bad %s value, keeping %u (0 = off)\n",
-                      MM_ANON_PROV_KEY, g_anon_prov_max);
+                klog_event(KLOG_WARN, "PT", "bad %s value, keeping %u (0 = off)\n",
+                           MM_ANON_PROV_KEY, g_anon_prov_max);
         }
         p = tok_end;
     }

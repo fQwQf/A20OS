@@ -75,8 +75,8 @@ static int stop_other_harts(void)
                 return error;
             int64_t status = sbi_hart_get_status(desc->hw_id);
             if (status < 0) {
-                kinfo("[KEXEC] hart_get_status(%lu) -> %d\n",
-                      (unsigned long)desc->hw_id, (int)status);
+                klog_event(KLOG_INFO, "KEXEC", "hart_get_status(%lu) -> %d\n",
+                           (unsigned long)desc->hw_id, (int)status);
                 return (int)status;
             }
             if (status == 1)
@@ -155,8 +155,8 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
         machine_kexec_cancel();
         return rc;
     }
-    kinfo("[KEXEC] control page pa=0x%lx entry=0x%lx\n",
-          (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
+    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
+               (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
     memcpy(page, a20_rv64_kexec_trampoline, trampoline_size);
     arch_fence_i();
     kinfo("[KEXEC] stopping harts from cpu=%u online=0x%x\n",
@@ -166,7 +166,7 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
         machine_kexec_cancel();
         return rc;
     }
-    kinfo("[KEXEC] HSM reports remote harts stopped\n");
+    klog_event(KLOG_INFO, "KEXEC", "HSM reports remote harts stopped\n");
     return 0;
 #endif
 }

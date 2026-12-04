@@ -291,5 +291,5 @@ void a20_oom_sleep_until(uint64_t tick) { proc_sleep_until(tick); }
 void a20_oom_yield(void) { proc_yield(); }
 void a20_oom_kswapd_started(void)
 {
-    klog(KLOG_INFO, "[KSWAPD] background reclaimer started\n");
+    klog_event(KLOG_INFO, "KSWAPD", "background reclaimer started\n");
 }

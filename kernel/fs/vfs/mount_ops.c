@@ -295,7 +295,10 @@ int vfs_mount(const char *dev, const char *path, const char *fstype, int flags, 
 static int mount_bc_named(const char *dev, const char *path, const char *fstype,
                           bcache_t *bc, int flags, const char *data) {
     if (strcmp(fstype, "fat32") == 0 || strcmp(fstype, "vfat") == 0) {
-        if (!bc) { kdebug("[VFS] No bcache for FAT32 mount\n"); return -ENODEV; }
+        if (!bc) {
+            klog_event(KLOG_DEBUG, "VFS", "No bcache for FAT32 mount\n");
+            return -ENODEV;
+        }
 
         mount_t *mnt = vfs_mount_alloc();
         if (!mnt) return -ENOMEM;
@@ -319,7 +322,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
         root->mnt = mnt;
         vnode_get(root);  /* mount holds a persistent reference */
 
-        kdebug("[VFS] Mounted FAT32 at %s\n", path);
+        klog_event(KLOG_DEBUG, "VFS", "Mounted FAT32 at %s\n", path);
         vfs_mount_link_tree(mnt);
         vfs_dcache_invalidate_all();
         return 0;
@@ -351,7 +354,10 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
     }
 
     if (strcmp(fstype, "ntfs") == 0) {
-        if (!bc) { kdebug("[VFS] No bcache for NTFS mount\n"); return -ENODEV; }
+        if (!bc) {
+            klog_event(KLOG_DEBUG, "VFS", "No bcache for NTFS mount\n");
+            return -ENODEV;
+        }
 
         mount_t *mnt = vfs_mount_alloc();
         if (!mnt) return -ENOMEM;
@@ -375,14 +381,17 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
         root->mnt = mnt;
         vnode_get(root);  /* mount holds a persistent reference */
 
-        kdebug("[VFS] Mounted NTFS at %s\n", path);
+        klog_event(KLOG_DEBUG, "VFS", "Mounted NTFS at %s\n", path);
         vfs_mount_link_tree(mnt);
         vfs_dcache_invalidate_all();
         return 0;
     }
 
     if (strcmp(fstype, "ext4") == 0) {
-        if (!bc) { kdebug("[VFS] No bcache for ext4 mount\n"); return -ENODEV; }
+        if (!bc) {
+            klog_event(KLOG_DEBUG, "VFS", "No bcache for ext4 mount\n");
+            return -ENODEV;
+        }
         int opt_ret = ext4_validate_mount_options(data);
         if (opt_ret < 0)
             return opt_ret;
@@ -411,14 +420,17 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
         root->mnt = mnt;
         vnode_get(root);  /* mount holds a persistent reference */
 
-        kdebug("[VFS] Mounted ext4 at %s\n", path);
+        klog_event(KLOG_DEBUG, "VFS", "Mounted ext4 at %s\n", path);
         vfs_mount_link_tree(mnt);
         vfs_dcache_invalidate_all();
         return 0;
     }
 
     if (strcmp(fstype, "littlefs") == 0) {
-        if (!bc) { kdebug("[VFS] No bcache for littlefs mount\n"); return -ENODEV; }
+        if (!bc) {
+            klog_event(KLOG_DEBUG, "VFS", "No bcache for littlefs mount\n");
+            return -ENODEV;
+        }
 
         mount_t *mnt = vfs_mount_alloc();
         if (!mnt) return -ENOMEM;
@@ -442,14 +454,17 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
         root->mnt = mnt;
         vnode_get(root);  /* mount holds a persistent reference */
 
-        kdebug("[VFS] Mounted littlefs at %s\n", path);
+        klog_event(KLOG_DEBUG, "VFS", "Mounted littlefs at %s\n", path);
         vfs_mount_link_tree(mnt);
         vfs_dcache_invalidate_all();
         return 0;
     }
 
     if (strcmp(fstype, "isofs") == 0 || strcmp(fstype, "iso9660") == 0) {
-        if (!bc) { kdebug("[VFS] No bcache for isofs mount\n"); return -ENODEV; }
+        if (!bc) {
+            klog_event(KLOG_DEBUG, "VFS", "No bcache for isofs mount\n");
+            return -ENODEV;
+        }
 
         mount_t *mnt = vfs_mount_alloc();
         if (!mnt) return -ENOMEM;
@@ -472,13 +487,13 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
         root->mnt = mnt;
         vnode_get(root);  /* mount holds a persistent reference */
 
-        kdebug("[VFS] Mounted iso9660 at %s\n", path);
+        klog_event(KLOG_DEBUG, "VFS", "Mounted iso9660 at %s\n", path);
         vfs_mount_link_tree(mnt);
         vfs_dcache_invalidate_all();
         return 0;
     }
 
-    kdebug("[VFS] Unknown fstype: %s\n", fstype);
+    klog_event(KLOG_DEBUG, "VFS", "Unknown fstype: %s\n", fstype);
     return -EINVAL;
 }
 

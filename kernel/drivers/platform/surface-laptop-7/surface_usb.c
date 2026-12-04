@@ -112,19 +112,20 @@ static int surface_usb_probe(device_t *dev)
     if (!rc)
         rc = clock_put;
     if (rc) {
-        kwarn("[SURFACE-USB] %s firmware clock registers rejected (%d)\n", dev->name, rc);
+        klog_event(KLOG_WARN, "SURFACE-USB", "%s firmware clock registers rejected (%d)\n", dev->name, rc);
         return rc;
     }
     if (reset & 1U || power == 0xffffffffU || !(power & GDSC_UP) ||
         !retained_clock(core_clk, false) || !retained_clock(cfg_clk, true) ||
         !retained_clock(axi_clk, true)) {
-        kinfo("[SURFACE-USB] %s firmware clocks unavailable: reset=0x%x power=0x%x core=0x%x cfg=0x%x axi=0x%x\n",
-              dev->name, reset, power, core_clk, cfg_clk, axi_clk);
+        klog_event(KLOG_INFO, "SURFACE-USB",
+                   "%s firmware clocks unavailable: reset=0x%x power=0x%x core=0x%x cfg=0x%x axi=0x%x\n",
+                   dev->name, reset, power, core_clk, cfg_clk, axi_clk);
         return -EOPNOTSUPP;
     }
     volatile uint8_t *globals = device_map_mmio(dev, 1);
     if (!globals) {
-        kwarn("[SURFACE-USB] %s DWC3 registers unavailable\n", dev->name);
+        klog_event(KLOG_WARN, "SURFACE-USB", "%s DWC3 registers unavailable\n", dev->name);
         return -ENXIO;
     }
     struct surface_dwc3 *host = kcalloc(1, sizeof(*host) + port->usb2_phys * sizeof(*host->phys));
@@ -138,14 +139,14 @@ static int surface_usb_probe(device_t *dev)
     uint32_t id;
     rc = dwc3_retained_inspect(&host->core, &id);
     if (rc) {
-        kwarn("[SURFACE-USB] %s DWC3 host handoff unavailable (%d)\n", dev->name, rc);
+        klog_event(KLOG_WARN, "SURFACE-USB", "%s DWC3 host handoff unavailable (%d)\n", dev->name, rc);
         return rc;
     }
     rc = iommu_stream_attach(dev, SURFACE_SMMU_PROVIDER, port->stream_id, 0,
                              &host->iommu);
     if (rc) {
-        kwarn("[SURFACE-USB] SMMU attachment failed for stream 0x%x (%d)\n",
-              port->stream_id, rc);
+        klog_event(KLOG_WARN, "SURFACE-USB", "SMMU attachment failed for stream 0x%x (%d)\n",
+                   port->stream_id, rc);
         return rc;
     }
     void *dma_base = NULL;
@@ -158,7 +159,7 @@ static int surface_usb_probe(device_t *dev)
     (void)dma_pa;
     (void)dma_size;
     if (rc && rc != -ENODEV) {
-        kwarn("[SURFACE-USB] SMMU DMA route unavailable (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-USB", "SMMU DMA route unavailable (%d)\n", rc);
         return rc;
     }
     if (dma_handle) {
@@ -172,16 +173,16 @@ static int surface_usb_probe(device_t *dev)
     port->xhci.dev.parent = dev;
     rc = platform_device_register(&port->xhci);
     if (rc) {
-        kwarn("[SURFACE-USB] %s xHCI device registration failed (%d)\n", dev->name, rc);
+        klog_event(KLOG_WARN, "SURFACE-USB", "%s xHCI device registration failed (%d)\n", dev->name, rc);
         return rc;
     }
     host->child_registered = true;
     if (port->xhci.dev.drv)
-        kinfo("[SURFACE-USB] %s DWC3 0x%x host handoff, stream 0x%x\n",
-              dev->name, id, port->stream_id);
+        klog_event(KLOG_INFO, "SURFACE-USB", "%s DWC3 0x%x host handoff, stream 0x%x\n",
+                   dev->name, id, port->stream_id);
     else {
-        kwarn("[SURFACE-USB] %s xHCI child unbound (probe=%d)\n",
-              dev->name, port->xhci.dev.probe_error);
+        klog_event(KLOG_WARN, "SURFACE-USB", "%s xHCI child unbound (probe=%d)\n",
+                   dev->name, port->xhci.dev.probe_error);
         struct iommu_fault fault;
         (void)iommu_stream_fault_poll(host->iommu, &fault);
     }

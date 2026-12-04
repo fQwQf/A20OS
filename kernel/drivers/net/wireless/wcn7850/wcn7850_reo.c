@@ -132,8 +132,8 @@ int wcn7850_reo_step(struct wcn7850_reo *reo,struct wcn7850_htt *htt,
         if (command==18) {
             if (!reo->peer[i].announced) {
                 reo->peer[i].announced=true;
-                kinfo("[SURFACE-WCN] REO peer=%u generation=%u queues posted=%u DMA=0x%x\n",
-                      peer->id, peer->generation, WCN7850_REO_TIDS, reo->peer[i].base);
+                klog_event(KLOG_INFO, "SURFACE-WCN", "REO peer=%u generation=%u queues posted=%u DMA=0x%x\n",
+                           peer->id, peer->generation, WCN7850_REO_TIDS, reo->peer[i].base);
                 if (reo->ready) reo->ready(peer);
             }
             continue;

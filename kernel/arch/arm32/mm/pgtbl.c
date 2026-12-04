@@ -680,8 +680,9 @@ static void pt_destroy_user_recursive(pte_t *table, int level) {
             next_pa = arch_pte_addr(pte);
             next_pfn = phys_to_pfn(next_pa);
             if ((next_pa & 0x3FFU) || !pfn_valid(next_pfn)) {
-                kerr("pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
-                     level, i, (unsigned long)pte, (unsigned long)next_pa);
+                klog_event(KLOG_ERR, NULL,
+                           "[ERR] pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
+                           level, i, (unsigned long)pte, (unsigned long)next_pa);
                 table[i] = 0;
                 arm32_sync_descriptor(&table[i]);
                 continue;

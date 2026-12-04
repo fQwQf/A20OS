@@ -29,7 +29,7 @@ static void expect(int condition, const char *what, int got)
     if (condition)
         return;
     failures++;
-    kerr("[PCI-APERTURE] FAIL %s (got %d)\n", what, got);
+    klog_event(KLOG_ERR, "PCI-APERTURE", "FAIL %s (got %d)\n", what, got);
 }
 
 static bool boot_flag(const char *args, const char *key)
@@ -56,19 +56,19 @@ void pci_aperture_selftest_boot(void)
     if (!boot_flag(bootargs_get(), "pci.aperture_test=1"))
         return;
 
-    kinfo("[PCI-APERTURE] selftest: START\n");
+    klog_event(KLOG_INFO, "PCI-APERTURE", "selftest: START\n");
 
     /* Exercise the firmware-derived path too: on real multi-segment machines
      * this is where a nonzero segment's window comes from. */
     uint64_t acpi_base = 0, acpi_length = 0;
     int acpi_rc = acpi_pci_mmio_aperture(0, &acpi_base, &acpi_length);
     if (!acpi_rc)
-        kinfo("[PCI-APERTURE] ACPI segment 0 aperture=0x%llx length=0x%llx\n",
-              (unsigned long long)acpi_base,
-              (unsigned long long)acpi_length);
+        klog_event(KLOG_INFO, "PCI-APERTURE", "ACPI segment 0 aperture=0x%llx length=0x%llx\n",
+                   (unsigned long long)acpi_base,
+                   (unsigned long long)acpi_length);
     else
-        kinfo("[PCI-APERTURE] ACPI segment 0 aperture unavailable=%d\n",
-              acpi_rc);
+        klog_event(KLOG_INFO, "PCI-APERTURE", "ACPI segment 0 aperture unavailable=%d\n",
+                   acpi_rc);
 
     uint64_t base = 0, length = 0;
     int rc = pci_mmio_aperture_register(SELFTEST_SEGMENT,
@@ -105,13 +105,13 @@ void pci_aperture_selftest_boot(void)
     pci_mmio_release_for_test(SELFTEST_SEGMENT, reused, 0x10000);
 
     if (failures) {
-        kerr("[PCI-APERTURE] FAIL failures=%d\n", failures);
+        klog_event(KLOG_ERR, "PCI-APERTURE", "FAIL failures=%d\n", failures);
         return;
     }
-    kinfo("[PCI-APERTURE] PASS segment=%u base=0x%llx length=0x%llx "
-          "allocated=0x%llx reused=0x%llx\n",
-          SELFTEST_SEGMENT, (unsigned long long)base,
-          (unsigned long long)length, (unsigned long long)first,
-          (unsigned long long)reused);
+    klog_event(KLOG_INFO, "PCI-APERTURE", "PASS segment=%u base=0x%llx length=0x%llx "
+               "allocated=0x%llx reused=0x%llx\n",
+               SELFTEST_SEGMENT, (unsigned long long)base,
+               (unsigned long long)length, (unsigned long long)first,
+               (unsigned long long)reused);
 }
 #endif

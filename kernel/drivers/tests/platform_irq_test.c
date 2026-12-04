@@ -89,7 +89,7 @@ int platform_irq_test_run(void)
     static platform_device_t dev_range_irq;
     static resource_t res_range_irq[1];
 
-    kinfo("[PLATFORM-IRQ] starting platform IRQ resource self-check\n");
+    klog_event(KLOG_INFO, "PLATFORM-IRQ", "starting platform IRQ resource self-check\n");
 
     /* ---- 1. A device whose board published a line ------------------- */
     res_with_irq[0].type  = RES_MMIO;
@@ -127,12 +127,12 @@ int platform_irq_test_run(void)
     dev_range_irq.dev.state     = DEV_STATE_UNINIT;
 
     if (platform_device_register(&dev_with_irq) != 0) {
-        kerr("[PLATFORM-IRQ] device_register(with IRQ) failed\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "device_register(with IRQ) failed\n");
         pass = 0;
         goto out;
     }
     if (platform_device_register(&dev_without_irq) != 0) {
-        kerr("[PLATFORM-IRQ] device_register(no IRQ) failed\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "device_register(no IRQ) failed\n");
         pass = 0;
         goto out;
     }
@@ -140,16 +140,16 @@ int platform_irq_test_run(void)
     /* ---- 2. Absent resource is -ENODEV, not an error ---------------- */
     without_irq = platform_device_irq(&dev_without_irq.dev);
     if (without_irq != -ENODEV) {
-        kerr("[PLATFORM-IRQ] a device with no RES_IRQ reported %d, "
-             "expected -ENODEV\n", without_irq);
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "a device with no RES_IRQ reported %d, "
+                   "expected -ENODEV\n", without_irq);
         pass = 0;
         goto out;
     }
     /* ...and that is the whole fallback: the driver's rule turns it into
      * polling, with no claim attempted and nothing to undo. */
     if (dw_sdio_pick_irq_mode(without_irq, 0) != 0) {
-        kerr("[PLATFORM-IRQ] a device with no RES_IRQ did not fall back "
-             "to polling\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "a device with no RES_IRQ did not fall back "
+                   "to polling\n");
         pass = 0;
         goto out;
     }
@@ -158,7 +158,7 @@ int platform_irq_test_run(void)
     {
         uint32_t line = 0;
         if (irqtest_claim_free_line(&line) != 0) {
-            kerr("[PLATFORM-IRQ] no free IRQ line to claim\n");
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "no free IRQ line to claim\n");
             pass = 0;
             goto out;
         }
@@ -169,21 +169,21 @@ int platform_irq_test_run(void)
 
         with_irq = platform_device_irq(&dev_with_irq.dev);
         if (with_irq < 0 || (uint32_t)with_irq != line) {
-            kerr("[PLATFORM-IRQ] RES_IRQ %u was reported as %d\n",
-                 line, with_irq);
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "RES_IRQ %u was reported as %d\n",
+                       line, with_irq);
             pass = 0;
             goto out;
         }
         /* With a real line and no override, the driver takes the interrupt. */
         if (dw_sdio_pick_irq_mode(with_irq, 0) != 1) {
-            kerr("[PLATFORM-IRQ] a published line did not select the "
-                 "interrupt path\n");
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "a published line did not select the "
+                       "interrupt path\n");
             pass = 0;
             goto out;
         }
         /* a20.dw-sdio.poll=1 overrides the published line. */
         if (dw_sdio_pick_irq_mode(with_irq, 1) != 0) {
-            kerr("[PLATFORM-IRQ] a20.dw-sdio.poll=1 did not force polling\n");
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "a20.dw-sdio.poll=1 did not force polling\n");
             pass = 0;
             goto out;
         }
@@ -194,8 +194,8 @@ int platform_irq_test_run(void)
         driver_irq_dispatch(line);
         if (g_irqtest_handler_hits != 1 ||
             g_irqtest_handler_priv != &line) {
-            kerr("[PLATFORM-IRQ] dispatch did not reach the handler "
-                 "(hits=%d)\n", g_irqtest_handler_hits);
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "dispatch did not reach the handler "
+                       "(hits=%d)\n", g_irqtest_handler_hits);
             pass = 0;
             goto out;
         }
@@ -204,8 +204,8 @@ int platform_irq_test_run(void)
         {
             void *token = NULL;
             if (request_irq(line, irqtest_handler, 0, &token) != -EBUSY) {
-                kerr("[PLATFORM-IRQ] a second claim of a live line was "
-                     "accepted\n");
+                klog_event(KLOG_ERR, "PLATFORM-IRQ", "a second claim of a live line was "
+                           "accepted\n");
                 pass = 0;
                 goto out;
             }
@@ -215,13 +215,13 @@ int platform_irq_test_run(void)
         free_irq(line, &line);
         driver_irq_dispatch(line);
         if (g_irqtest_handler_hits != 1) {
-            kerr("[PLATFORM-IRQ] dispatch still reached a released handler\n");
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "dispatch still reached a released handler\n");
             pass = 0;
             goto out;
         }
         /* A released line is claimable again: the test leaves no residue. */
         if (request_irq(line, irqtest_handler, 0, &line) != 0) {
-            kerr("[PLATFORM-IRQ] a released line stayed claimed\n");
+            klog_event(KLOG_ERR, "PLATFORM-IRQ", "a released line stayed claimed\n");
             pass = 0;
             goto out;
         }
@@ -230,39 +230,39 @@ int platform_irq_test_run(void)
 
     /* ---- 7. A malformed RES_IRQ is rejected, not silently truncated -- */
     if (platform_device_register(&dev_range_irq) != 0) {
-        kerr("[PLATFORM-IRQ] device_register(range IRQ) failed\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "device_register(range IRQ) failed\n");
         pass = 0;
         goto out;
     }
     if (platform_device_irq(&dev_range_irq.dev) != -EINVAL) {
-        kerr("[PLATFORM-IRQ] an IRQ range was accepted as a line\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "an IRQ range was accepted as a line\n");
         pass = 0;
         goto out;
     }
 
     /* ---- 8. The cmdline parser the driver runs ------------------------ */
     if (!dw_sdio_poll_forced("a20.dw-sdio.poll=1")) {
-        kerr("[PLATFORM-IRQ] a20.dw-sdio.poll=1 was not recognised\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "a20.dw-sdio.poll=1 was not recognised\n");
         pass = 0;
         goto out;
     }
     if (!dw_sdio_poll_forced("quiet a20.dw-sdio.poll=1 ro root=LABEL=x")) {
-        kerr("[PLATFORM-IRQ] a20.dw-sdio.poll=1 was missed mid-cmdline\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "a20.dw-sdio.poll=1 was missed mid-cmdline\n");
         pass = 0;
         goto out;
     }
     if (dw_sdio_poll_forced("a20.dw-sdio.poll=0")) {
-        kerr("[PLATFORM-IRQ] a20.dw-sdio.poll=0 requested polling\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "a20.dw-sdio.poll=0 requested polling\n");
         pass = 0;
         goto out;
     }
     if (dw_sdio_poll_forced("a20.dw-sdio.polling=1")) {
-        kerr("[PLATFORM-IRQ] a20.dw-sdio.polling=1 was mistaken for the key\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "a20.dw-sdio.polling=1 was mistaken for the key\n");
         pass = 0;
         goto out;
     }
     if (dw_sdio_poll_forced(NULL) || dw_sdio_poll_forced("")) {
-        kerr("[PLATFORM-IRQ] an empty cmdline requested polling\n");
+        klog_event(KLOG_ERR, "PLATFORM-IRQ", "an empty cmdline requested polling\n");
         pass = 0;
         goto out;
     }
@@ -280,10 +280,10 @@ out:
     platform_device_unregister(&dev_with_irq);
 
     if (pass) {
-        kinfo("PLATFORM_IRQ_TEST: PASS\n");
+        klog_event(KLOG_INFO, NULL, "PLATFORM_IRQ_TEST: PASS\n");
         return 0;
     }
-    kerr("PLATFORM_IRQ_TEST: FAIL\n");
+    klog_event(KLOG_ERR, NULL, "[ERR] PLATFORM_IRQ_TEST: FAIL\n");
     return -1;
 }
 

@@ -113,9 +113,9 @@ static int ckpt_snapshot_vmas(task_t *t, a20_ckpt_vma_t **out, uint32_t *nr_out)
         if (vma->vm_flags & VM_PFNMAP)
             continue; /* vDSO/vvar/device frames: re-mapped fresh at restore */
         if (vma->vm_flags & VM_SHARED) {
-            kinfo("[CKPT] unsupported shared vma 0x%lx-0x%lx flags=0x%lx\n",
-                  (unsigned long)vma->start, (unsigned long)vma->end,
-                  (unsigned long)vma->vm_flags);
+            klog_event(KLOG_INFO, "CKPT", "unsupported shared vma 0x%lx-0x%lx flags=0x%lx\n",
+                       (unsigned long)vma->start, (unsigned long)vma->end,
+                       (unsigned long)vma->vm_flags);
             rc = -EOPNOTSUPP; /* shared mappings have cross-process state */
             break;
         }
@@ -195,8 +195,8 @@ static int ckpt_snapshot_fds(task_t *t, a20_ckpt_fd_t **out, uint32_t *nr_out,
         } else {
             /* Sockets, pipes, channels and anonymous devices cannot be
              * carried across a kernel switch; fail loudly. */
-            kinfo("[CKPT] unsupported fd=%d path='%s' vnode=%p\n",
-                  recs[i].fd, vf->path, (void *)vf->vnode);
+            klog_event(KLOG_INFO, "CKPT", "unsupported fd=%d path='%s' vnode=%p\n",
+                       recs[i].fd, vf->path, (void *)vf->vnode);
             rc = -EOPNOTSUPP;
             break;
         }

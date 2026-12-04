@@ -488,7 +488,7 @@ vnode_t *fat32_make_vnode(fat32_sb_t *sb, uint32_t cluster,
 vnode_t *fat32_mount(bcache_t *bc) {
     fat32_sb_t *sb = (fat32_sb_t *)kmalloc(sizeof(fat32_sb_t));
     if (!sb) {
-        kdebug("[FAT32] Failed to allocate superblock\n");
+        klog_event(KLOG_DEBUG, "FAT32", "Failed to allocate superblock\n");
         return NULL;
     }
     memset(sb, 0, sizeof(*sb));
@@ -497,7 +497,7 @@ vnode_t *fat32_mount(bcache_t *bc) {
     sb->bc = bc;
     fat32_bpb_t bpb;
     if (bcache_read_bytes(sb->bc, 0, &bpb, sizeof(bpb)) < 0) {
-        kdebug("[FAT32] Failed to read boot sector\n");
+        klog_event(KLOG_DEBUG, "FAT32", "Failed to read boot sector\n");
         kfree(sb);
         return NULL;
     }
@@ -505,16 +505,16 @@ vnode_t *fat32_mount(bcache_t *bc) {
     /* Verify FAT32 signature */
     if (bpb.bytes_per_sector != 512 && bpb.bytes_per_sector != 4096) {
         if (bpb.bytes_per_sector != 1024 && bpb.bytes_per_sector != 2048) {
-            kdebug("[FAT32] Invalid bytes_per_sector: %d\n", bpb.bytes_per_sector);
+            klog_event(KLOG_DEBUG, "FAT32", "Invalid bytes_per_sector: %d\n", bpb.bytes_per_sector);
             kfree(sb);
             return NULL;
         }
     }
     if (bpb.num_fats == 0 || bpb.sectors_per_cluster == 0 ||
         bpb.reserved_sectors == 0 || bpb.fat_size_32 == 0) {
-        kdebug("[FAT32] Invalid FAT32 superblock (nft=%d spc=%d rs=%d fsz=%u)\n",
-               bpb.num_fats, bpb.sectors_per_cluster,
-               bpb.reserved_sectors, bpb.fat_size_32);
+        klog_event(KLOG_DEBUG, "FAT32", "Invalid FAT32 superblock (nft=%d spc=%d rs=%d fsz=%u)\n",
+                   bpb.num_fats, bpb.sectors_per_cluster,
+                   bpb.reserved_sectors, bpb.fat_size_32);
         kfree(sb);
         return NULL;
     }
@@ -548,9 +548,10 @@ vnode_t *fat32_mount(bcache_t *bc) {
     bcache_set_sync_hook(sb->bc, fat32_sync_hook, sb);
 
 
-    kdebug("[FAT32] Mounted: cluster=%d sectors, FAT starts @%d, data @%d, root_cluster=%d\n",
-           bpb.sectors_per_cluster,
-           sb->first_fat_sector, sb->first_data_sector, sb->root_cluster);
+    klog_event(KLOG_DEBUG, "FAT32",
+               "Mounted: cluster=%d sectors, FAT starts @%d, data @%d, root_cluster=%d\n",
+               bpb.sectors_per_cluster,
+               sb->first_fat_sector, sb->first_data_sector, sb->root_cluster);
 
     vnode_t *root = fat32_make_vnode(sb, sb->root_cluster, 0, 1, NULL, (uint64_t)sb->root_cluster);
     if (!root) { kfree(sb); return NULL; }

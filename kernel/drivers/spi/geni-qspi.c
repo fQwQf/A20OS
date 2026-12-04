@@ -119,8 +119,8 @@ int geni_spi_setup(struct geni_spi *bus)
     unsigned depth = (readl(se + SE_FIFO_PARAM) >> 16) &
                      (major > 3 || (major == 3 && minor >= 10) ? 0xffU : 0x3fU);
     if (((revision >> 8) & 0xffU) != 9 || depth < 3) {
-        kwarn("[SURFACE-QSPI] firmware: QUP=%#x SE=%#x TX FIFO depth=%u\n",
-              version, revision, depth);
+        klog_event(KLOG_WARN, "SURFACE-QSPI", "firmware: QUP=%#x SE=%#x TX FIFO depth=%u\n",
+                   version, revision, depth);
         return -EOPNOTSUPP;
     }
     if ((readl(se + SE_STATUS) & 3U) || (readl(se + SE_DMA_STATUS) & 3U))

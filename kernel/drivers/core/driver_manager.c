@@ -357,15 +357,15 @@ static int manager_activate_path_for(const char *path, const char *name,
     a20_driver_descriptor_t desc;
     int r = driver_descriptor_read(fd, &desc);
     if (r < 0) {
-        kinfo("[DRIVERMGR] %s: invalid descriptor (%d)\n", path, r);
+        klog_event(KLOG_INFO, "DRIVERMGR", "%s: invalid descriptor (%d)\n", path, r);
         vfs_close(fd);
         return r;
     }
     a20_driver_id_table_t ids;
     int id_status = driver_id_table_read(fd, &ids);
     if (id_status < 0) {
-        kinfo("[DRIVERMGR] %s: invalid .a20drvid table (%d)\n", path,
-              id_status);
+        klog_event(KLOG_INFO, "DRIVERMGR", "%s: invalid .a20drvid table (%d)\n", path,
+                   id_status);
         vfs_close(fd);
         return id_status;
     }
@@ -374,8 +374,8 @@ static int manager_activate_path_for(const char *path, const char *name,
     a20_driver_match_table_t matches;
     int match_status = driver_match_table_read(fd, &matches);
     if (match_status < 0) {
-        kinfo("[DRIVERMGR] %s: invalid .a20drvm table (%d)\n", path,
-              match_status);
+        klog_event(KLOG_INFO, "DRIVERMGR", "%s: invalid .a20drvm table (%d)\n", path,
+                   match_status);
         vfs_close(fd);
         return match_status;
     }
@@ -386,20 +386,20 @@ static int manager_activate_path_for(const char *path, const char *name,
         int mid = drvmod_load(fd, name);
         vfs_close(fd);
         if (mid < 0) {
-            kinfo("[DRIVERMGR] %s: module load failed (%d)\n", path, mid);
+            klog_event(KLOG_INFO, "DRIVERMGR", "%s: module load failed (%d)\n", path, mid);
             return mid;
         }
         return 0;
     }
     case A20_DRIVER_PLACEMENT_USER_SERVICE: {
         if (!allow_user_services) {
-            kinfo("[DRIVERMGR] %s: deferred user-service package\n", path);
+            klog_event(KLOG_INFO, "DRIVERMGR", "%s: deferred user-service package\n", path);
             vfs_close(fd);
             return 1;
         }
         if (desc.flags & A20_DRIVER_FLAG_SUPERVISED) {
-            kinfo("[DRIVERMGR] %s: lifecycle supervised externally, "
-                  "recorded only\n", path);
+            klog_event(KLOG_INFO, "DRIVERMGR", "%s: lifecycle supervised externally, "
+                       "recorded only\n", path);
             vfs_close(fd);
             return 1;
         }
@@ -430,7 +430,7 @@ static int manager_activate_path_for(const char *path, const char *name,
         if (!present) {
             if (dev)
                 device_put(dev);
-            kinfo("[DRIVERMGR] %s: device absent, user service idle\n", path);
+            klog_event(KLOG_INFO, "DRIVERMGR", "%s: device absent, user service idle\n", path);
             return 1;
         }
         int pid = dev ? proc_spawn_native_service_with_device(path, dev, rights)
@@ -438,14 +438,14 @@ static int manager_activate_path_for(const char *path, const char *name,
         if (dev)
             device_put(dev);
         if (pid < 0) {
-            kinfo("[DRIVERMGR] %s: user service spawn failed (%d)\n",
-                  path, pid);
+            klog_event(KLOG_INFO, "DRIVERMGR", "%s: user service spawn failed (%d)\n",
+                       path, pid);
             return pid;
         }
         return 0;
     }
     default:
-        kinfo("[DRIVERMGR] %s: unknown placement %u\n", path, desc.placement);
+        klog_event(KLOG_INFO, "DRIVERMGR", "%s: unknown placement %u\n", path, desc.placement);
         vfs_close(fd);
         return -EINVAL;
     }
@@ -544,7 +544,7 @@ static int manager_index_store(const char *store, int optional)
     int dfd = vfs_open(store, O_RDONLY, 0);
     if (dfd < 0) {
         if (!optional)
-            kinfo("[DRIVERMGR] store %s not found (%d)\n", store, dfd);
+            klog_event(KLOG_INFO, "DRIVERMGR", "store %s not found (%d)\n", store, dfd);
         return 0;
     }
     char dents[512];
@@ -571,11 +571,11 @@ static int manager_index_store(const char *store, int optional)
                     int id_status = driver_id_table_read(fd, &ids);
                     int match_status = driver_match_table_read(fd, &matches);
                     if (id_status < 0)
-                        kinfo("[DRIVERMGR] %s: invalid .a20drvid (%d)\n",
-                              path, id_status);
+                        klog_event(KLOG_INFO, "DRIVERMGR", "%s: invalid .a20drvid (%d)\n",
+                                   path, id_status);
                     else if (match_status < 0)
-                        kinfo("[DRIVERMGR] %s: invalid .a20drvm (%d)\n",
-                              path, match_status);
+                        klog_event(KLOG_INFO, "DRIVERMGR", "%s: invalid .a20drvm (%d)\n",
+                                   path, match_status);
                     else if (driver_descriptor_read(fd, &desc) == 0)
                         manager_index_add(path, nm, &desc,
                                           id_status == 0 ? &ids : NULL,
@@ -737,7 +737,7 @@ static int manager_scan_store(const char *store, int optional,
     int dfd = vfs_open(store, O_RDONLY, 0);
     if (dfd < 0) {
         if (!optional)
-            kinfo("[DRIVERMGR] store %s not found (%d)\n", store, dfd);
+            klog_event(KLOG_INFO, "DRIVERMGR", "store %s not found (%d)\n", store, dfd);
         return 0;
     }
     char dents[512];
@@ -766,15 +766,15 @@ static int manager_scan_store(const char *store, int optional,
 
 void driver_manager_early_init(void)
 {
-    kinfo("[DRIVERMGR] early driver store init\n");
+    klog_event(KLOG_INFO, "DRIVERMGR", "early driver store init\n");
     manager_scan_store(DRIVER_STORE_EARLY, 1, 0);
     drvmod_init_all();
-    kinfo("[DRIVERMGR] early driver store init done\n");
+    klog_event(KLOG_INFO, "DRIVERMGR", "early driver store init done\n");
 }
 
 void driver_manager_init(void)
 {
-    kinfo("[DRIVERMGR] runtime driver manager init\n");
+    klog_event(KLOG_INFO, "DRIVERMGR", "runtime driver manager init\n");
     /* The classic layout mounts the FAT32 userland disk at /bin and its store
      * is the only one.  A distro boot has no such disk, so fall back to the
      * same path inside the distro root at /extra.  First store that exists
@@ -785,8 +785,8 @@ void driver_manager_init(void)
     else if (manager_index_store(DRIVER_STORE_DISTRO, 1))
         store = DRIVER_STORE_DISTRO;
     if (store)
-        kinfo("[DRIVERMGR] runtime store indexed: %s\n", store);
+        klog_event(KLOG_INFO, "DRIVERMGR", "runtime store indexed: %s\n", store);
     manager_activate_boot_pass();
     drvmod_init_all();
-    kinfo("[DRIVERMGR] runtime driver manager init done\n");
+    klog_event(KLOG_INFO, "DRIVERMGR", "runtime driver manager init done\n");
 }

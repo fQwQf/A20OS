@@ -75,8 +75,8 @@ int mntns_shutdown_begin(void)
     uint32_t creations = g_mntns_life.create_inflight;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     if (r < 0)
-        kinfo("[SHUTDOWN] namespace admission rc=%d fileops=%u mutations=%u creations=%u\n",
-              r, fileops, mutations, creations);
+        klog_event(KLOG_INFO, "SHUTDOWN", "namespace admission rc=%d fileops=%u mutations=%u creations=%u\n",
+                   r, fileops, mutations, creations);
     return r;
 }
 

@@ -513,16 +513,16 @@ static int virtio_gpu_get_capset(virtio_gpu_inst_t *inst, uint32_t ctx_id,
 
     int rc = virtio_gpu_send_cmd_big(inst, &req, sizeof(req), resp, rsz);
     if (rc < 0) {
-        kinfo("[GPU] get_capset: send_cmd_big failed rc=%d\n", rc);
+        klog_event(KLOG_INFO, "GPU", "get_capset: send_cmd_big failed rc=%d\n", rc);
         kfree(resp);
         return rc;
     }
     struct virtio_gpu_ctrl_hdr *hdr = (struct virtio_gpu_ctrl_hdr *)resp;
     if (hdr->type != VIRTIO_GPU_RESP_OK_CAPSET) {
-        kinfo("[GPU] get_capset: resp=0x%x want=0x%x | sent ctx=%u capset_id=%u"
-              " ver=%u | host id=%u max_ver=%u size=%u\n",
-              hdr->type, VIRTIO_GPU_RESP_OK_CAPSET, ctx_id, capset_id, version,
-              capset_id, info_ver, info_size);
+        klog_event(KLOG_INFO, "GPU", "get_capset: resp=0x%x want=0x%x | sent ctx=%u capset_id=%u"
+                   " ver=%u | host id=%u max_ver=%u size=%u\n",
+                   hdr->type, VIRTIO_GPU_RESP_OK_CAPSET, ctx_id, capset_id, version,
+                   capset_id, info_ver, info_size);
         kfree(resp);
         return -1;
     }
@@ -1241,8 +1241,8 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
         } else {
             /* Never park on an interrupt that will not arrive; the bounded
              * poll/yield path remains the completion model. */
-            kinfo("[GPU] IRQ %d registration failed; using polling\n",
-                  vt->irq);
+            klog_event(KLOG_INFO, "GPU", "IRQ %d registration failed; using polling\n",
+                       vt->irq);
             vt->irq = -1;
         }
     }
@@ -1343,16 +1343,16 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
     if (inst->virgl) {
         uint32_t cid = 0, cver = 0, csize = 0;
         if (virtio_gpu_get_capset_info(inst, 0, &cid, &cver, &csize) == 0) {
-            kinfo("[GPU] virtio-gpu 3D (virgl): capset[0] id=%u ver=%u size=%u ctx_init=%d\n",
-                  cid, cver, csize, inst->context_init);
+            klog_event(KLOG_INFO, "GPU", "virtio-gpu 3D (virgl): capset[0] id=%u ver=%u size=%u ctx_init=%d\n",
+                       cid, cver, csize, inst->context_init);
         } else {
-            kinfo("[GPU] virtio-gpu 3D negotiated but capset query failed\n");
+            klog_event(KLOG_INFO, "GPU", "virtio-gpu 3D negotiated but capset query failed\n");
         }
     } else {
-        kinfo("[GPU] virtio-gpu 2D only (no VIRGL feature)\n");
+        klog_event(KLOG_INFO, "GPU", "virtio-gpu 2D only (no VIRGL feature)\n");
     }
-    kinfo("[GPU] virtio-gpu ready: %dx%d (FB: %lu MB at 0x%lx)\n", 
-          inst->width, inst->height, inst->fb_size/1024/1024, inst->fb_phys);
+    klog_event(KLOG_INFO, "GPU", "virtio-gpu ready: %dx%d (FB: %lu MB at 0x%lx)\n",
+               inst->width, inst->height, inst->fb_size/1024/1024, inst->fb_phys);
     return 0;
 
 fail:

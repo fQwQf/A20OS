@@ -231,8 +231,8 @@ static void rtl8139_parse_cmdline(void)
             else if (strcmp(val, "0") == 0)
                 rtl8139_poll_mode = 0;
             else
-                kwarn("[RTL8139] unknown a20.rtl8139.poll='%s', keeping "
-                      "interrupt-driven\n", val);
+                klog_event(KLOG_WARN, "RTL8139", "unknown a20.rtl8139.poll='%s', keeping "
+                           "interrupt-driven\n", val);
         }
         p = tok_end;
     }
@@ -339,11 +339,11 @@ static int rtl8139_alloc_buffers(rtl8139_device_t *nic, device_t *dev)
     void *raw = dma_alloc_coherent_aligned(dev, RTL8139_BUF_TOTAL,
                                            RTL8139_TX_STRIDE, &nic->buf_dma);
     if (!raw) {
-        kinfo("[RTL8139] no memory for the %u byte ring + %u transmit "
-              "buffers (%u bytes total)\n",
-              (unsigned)RTL8139_RX_BUF_SIZE,
-              (unsigned)(RTL8139_TX_DESC_COUNT * RTL8139_TX_BUF_SIZE),
-              (unsigned)RTL8139_BUF_TOTAL);
+        klog_event(KLOG_INFO, "RTL8139", "no memory for the %u byte ring + %u transmit "
+                   "buffers (%u bytes total)\n",
+                   (unsigned)RTL8139_RX_BUF_SIZE,
+                   (unsigned)(RTL8139_TX_DESC_COUNT * RTL8139_TX_BUF_SIZE),
+                   (unsigned)RTL8139_BUF_TOTAL);
         return -ENOMEM;
     }
     memset(raw, 0, RTL8139_BUF_TOTAL);
@@ -357,9 +357,9 @@ static int rtl8139_alloc_buffers(rtl8139_device_t *nic, device_t *dev)
      * letting the device DMA over an unrelated page.  One range check over
      * the whole block covers every programmed address. */
     if (!dma_range_ok(dev, nic->buf_dma, RTL8139_BUF_TOTAL)) {
-        kinfo("[RTL8139] ring block 0x%lx..0x%lx is outside the 32-bit DMA "
-              "window\n", (unsigned long)nic->buf_dma,
-              (unsigned long)(nic->buf_dma + RTL8139_BUF_TOTAL - 1U));
+        klog_event(KLOG_INFO, "RTL8139", "ring block 0x%lx..0x%lx is outside the 32-bit DMA "
+                   "window\n", (unsigned long)nic->buf_dma,
+                   (unsigned long)(nic->buf_dma + RTL8139_BUF_TOTAL - 1U));
         rtl8139_free_buffers(nic);
         return -EOPNOTSUPP;
     }
@@ -840,8 +840,8 @@ static int rtl8139_probe(device_t *dev)
                 nic->irq = irq;
                 __atomic_store_n(&nic->irq_registered, 1, __ATOMIC_RELEASE);
             } else {
-                kinfo("[RTL8139] IRQ %d registration failed; using "
-                      "polling\n", irq);
+                klog_event(KLOG_INFO, "RTL8139", "IRQ %d registration failed; using "
+                           "polling\n", irq);
             }
         }
     }
@@ -851,12 +851,12 @@ static int rtl8139_probe(device_t *dev)
     if (nic->irq_registered)
         rtl8139_writew(nic, RTL8139_IMR, RTL8139_IMR_USED);
 
-    kinfo("[RTL8139] ready: mac=%02x:%02x:%02x:%02x:%02x:%02x mode=%s "
-          "irq=%d rxring=%u txdesc=%u\n",
-          nic->mac[0], nic->mac[1], nic->mac[2], nic->mac[3], nic->mac[4],
-          nic->mac[5], nic->irq_registered ? "irq" : "poll",
-          nic->irq_registered ? nic->irq : -1,
-          (unsigned)RTL8139_RX_BUF_SIZE, (unsigned)RTL8139_TX_DESC_COUNT);
+    klog_event(KLOG_INFO, "RTL8139", "ready: mac=%02x:%02x:%02x:%02x:%02x:%02x mode=%s "
+               "irq=%d rxring=%u txdesc=%u\n",
+               nic->mac[0], nic->mac[1], nic->mac[2], nic->mac[3], nic->mac[4],
+               nic->mac[5], nic->irq_registered ? "irq" : "poll",
+               nic->irq_registered ? nic->irq : -1,
+               (unsigned)RTL8139_RX_BUF_SIZE, (unsigned)RTL8139_TX_DESC_COUNT);
     return 0;
 }
 

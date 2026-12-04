@@ -30,6 +30,7 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 #include "drivers/core/driver_core.h"
 #include "drivers/bus/platform_bus.h"
 #include "core/errno.h"
+#include "core/klog.h"
 
 /* Only transport identity and the input config latch are queried. AArch64
  * virt slots are 0x200 bytes; a fixed 4KiB window spans neighboring devices. */
@@ -53,8 +54,8 @@ static int vinput_probe(device_t *dev)
         char name[64];
         uint32_t n = vinput_cfg_string(base, VIRTIO_INPUT_CFG_ID_NAME,
                                        name, sizeof(name));
-        drv_log("[UINPUT] kernel-placement probe: id=%u version=%u name=%s\n",
-                p.device_id, p.version, n ? name : "?");
+        klog_event(KLOG_INFO, "UINPUT", "kernel-placement probe: id=%u version=%u name=%s\n",
+                   p.device_id, p.version, n ? name : "?");
         found = 1;
     }
     drv_mmio_unmap(base, VINPUT_PROBE_SIZE);
@@ -86,6 +87,6 @@ static driver_t vinput_probe_driver = {
 uintptr_t DriverEntry(void)
 {
     int r = drv_driver_register(&vinput_probe_driver);
-    drv_log("[UINPUT] kernel-placement driver registered in core: %d\n", r);
+    klog_event(KLOG_INFO, "UINPUT", "kernel-placement driver registered in core: %d\n", r);
     return r == 0 ? 0 : 1;
 }

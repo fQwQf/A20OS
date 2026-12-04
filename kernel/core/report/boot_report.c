@@ -211,5 +211,5 @@ static void boot_report_thread(void) {
 void boot_report_start(void) {
     if (boot_report_mode() != KLOG_REPORT_OFF && klog_console_enabled() &&
         proc_alloc(boot_report_thread) < 0)
-        kerr("[LOG] failed to spawn boot report thread\n");
+        klog_event(KLOG_ERR, "LOG", "failed to spawn boot report thread\n");
 }

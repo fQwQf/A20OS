@@ -177,8 +177,8 @@ static void pt_destroy_level(pte_t *table, int level) {
             paddr_t next_pa = arch_pte_addr(pte);
             pfn_t next_pfn = phys_to_pfn(next_pa);
             if ((next_pa & (PAGE_SIZE - 1)) || !pfn_valid(next_pfn)) {
-                kerr("pt_destroy: skip invalid non-leaf pte[%d]=0x%lx pa=0x%lx\n",
-                     i, (unsigned long)pte, (unsigned long)next_pa);
+                klog_event(KLOG_ERR, NULL, "[ERR] pt_destroy: skip invalid non-leaf pte[%d]=0x%lx pa=0x%lx\n",
+                           i, (unsigned long)pte, (unsigned long)next_pa);
                 table[i] = 0;
                 continue;
             }
@@ -1103,8 +1103,9 @@ static void pt_destroy_user_recursive(mm_struct_t *mm, pte_t *table, int level,
             paddr_t next_pa = arch_pte_addr(pte);
             pfn_t next_pfn = phys_to_pfn(next_pa);
             if ((next_pa & (PAGE_SIZE - 1)) || !pfn_valid(next_pfn)) {
-                kerr("pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
-                     level, i, (unsigned long)pte, (unsigned long)next_pa);
+                klog_event(KLOG_ERR, NULL,
+                           "[ERR] pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
+                           level, i, (unsigned long)pte, (unsigned long)next_pa);
                 table[i] = 0;
                 continue;
             }

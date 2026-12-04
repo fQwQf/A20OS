@@ -201,13 +201,13 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
 
     uint32_t addr_lo, addr_hi;
     if (arch_msix_message_address(0, PCI_MSIX_CPU_BOOT, &addr_lo, &addr_hi) < 0) {
-        kinfo("[MSI-X] %s: platform has no message-signalled interrupt path\n",
-              dev->name);
+        klog_event(KLOG_INFO, "MSI-X", "%s: platform has no message-signalled interrupt path\n",
+                   dev->name);
         return -EOPNOTSUPP;
     }
     if (vectors == 0 || vectors > info.table_size) {
-        kerr("[MSI-X] %s: %u vectors requested, table has %u\n",
-             dev->name, vectors, info.table_size);
+        klog_event(KLOG_ERR, "MSI-X", "%s: %u vectors requested, table has %u\n",
+                   dev->name, vectors, info.table_size);
         return -EINVAL;
     }
 
@@ -215,16 +215,16 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
      * the honest answer -- guessing BIR 0 here would write entries over
      * whatever BAR0 happens to hold. */
     if (info.table_bir == 0 && info.table_offset == 0) {
-        kinfo("[MSI-X] %s: capability names no table (Vector Control and "
-              "Message Address Low both read zero); keeping the legacy "
-              "interrupt path\n", dev->name);
+        klog_event(KLOG_INFO, "MSI-X", "%s: capability names no table (Vector Control and "
+                   "Message Address Low both read zero); keeping the legacy "
+                   "interrupt path\n", dev->name);
         return -EOPNOTSUPP;
     }
 
     resource_t *res = pci_get_bar_resource(dev, info.table_bir);
     if (!res) {
-        kerr("[MSI-X] %s: table BIR %u is not an assigned memory BAR\n",
-             dev->name, info.table_bir);
+        klog_event(KLOG_ERR, "MSI-X", "%s: table BIR %u is not an assigned memory BAR\n",
+                   dev->name, info.table_bir);
         return -EINVAL;
     }
 
@@ -250,13 +250,13 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
     st->programed = 0;
     mutex_unlock(&g_msix_lock);
 
-    kinfo("[MSI-X] %s: capability at 0x%02x, table %u entries in BAR%u+0x%x "
-          "(%s, pba BAR%u), %u requested\n",
-          dev->name, info.cap_offset, info.table_size, info.table_bir,
-          info.table_offset,
-          info.from_vector_ctrl ? "Vector Control"
-                                : "Message Address Low",
-          info.pba_bir, vectors);
+    klog_event(KLOG_INFO, "MSI-X", "%s: capability at 0x%02x, table %u entries in BAR%u+0x%x "
+               "(%s, pba BAR%u), %u requested\n",
+               dev->name, info.cap_offset, info.table_size, info.table_bir,
+               info.table_offset,
+               info.from_vector_ctrl ? "Vector Control"
+                                     : "Message Address Low",
+               info.pba_bir, vectors);
     return 0;
 }
 
@@ -301,11 +301,11 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
      * fields are what decide delivery, so those are the ones checked here. */
     if (entry[0] != addr_lo || entry[1] != addr_hi || entry[2] != vector ||
         (entry[3] & ((uint32_t)PCI_MSIX_BIR_MASK << PCI_MSIX_BIR_SHIFT))) {
-        kerr("[MSI-X] %s: entry %u read back %08x %08x %08x %08x after "
-             "writing %08x %08x %08x %08x; this window is not an MSI-X "
-             "table\n",
-             dev->name, index, entry[0], entry[1], entry[2], entry[3],
-             addr_lo, addr_hi, vector, PCI_MSIX_ENTRY_MASK);
+        klog_event(KLOG_ERR, "MSI-X", "%s: entry %u read back %08x %08x %08x %08x after "
+                   "writing %08x %08x %08x %08x; this window is not an MSI-X "
+                   "table\n",
+                   dev->name, index, entry[0], entry[1], entry[2], entry[3],
+                   addr_lo, addr_hi, vector, PCI_MSIX_ENTRY_MASK);
         mutex_unlock(&g_msix_lock);
         return -EIO;
     }
@@ -373,15 +373,15 @@ int pci_msix_commit(device_t *dev)
         volatile uint32_t *ctrl = (volatile uint32_t *)
             (st->table + (uintptr_t)i * PCI_MSIX_ENTRY_SIZE + PCI_MSIX_ENTRY_CTRL);
         if (*ctrl & PCI_MSIX_ENTRY_MASK) {
-            kerr("[MSI-X] %s: entry %u is still masked after unmasking; "
-                 "not enabling the function\n", dev->name, i);
+            klog_event(KLOG_ERR, "MSI-X", "%s: entry %u is still masked after unmasking; "
+                       "not enabling the function\n", dev->name, i);
             mutex_unlock(&g_msix_lock);
             pci_msix_disable(dev);
             return -EIO;
         }
     }
-    kinfo("[MSI-X] %s: enabled, %u vector(s) armed\n", dev->name,
-          st->programed);
+    klog_event(KLOG_INFO, "MSI-X", "%s: enabled, %u vector(s) armed\n", dev->name,
+               st->programed);
     mutex_unlock(&g_msix_lock);
     return 0;
 }
@@ -445,9 +445,9 @@ int pci_msix_alloc_vectors(device_t *dev, unsigned count, int *base_out)
     };
     g_msix_vectors = slot;
     *base_out = base;
-    kinfo("[MSI-X] %s: vectors %d..%d allocated reused=%d\n",
-          dev->name ? dev->name : "?", base,
-          base + (int)count - 1, reused ? 1 : 0);
+    klog_event(KLOG_INFO, "MSI-X", "%s: vectors %d..%d allocated reused=%d\n",
+               dev->name ? dev->name : "?", base,
+               base + (int)count - 1, reused ? 1 : 0);
     mutex_unlock(&g_msix_vectors_lock);
     return 0;
 }
@@ -469,9 +469,9 @@ void pci_msix_free_vectors(device_t *dev)
         .dev = dev, .base = base, .count = count,
     };
     kfree(slot);
-    kinfo("[MSI-X] %s: vectors %d..%d freed\n",
-          dev && dev->name ? dev->name : "?", base,
-          base + (int)count - 1);
+    klog_event(KLOG_INFO, "MSI-X", "%s: vectors %d..%d freed\n",
+               dev && dev->name ? dev->name : "?", base,
+               base + (int)count - 1);
     mutex_unlock(&g_msix_vectors_lock);
 }
 
@@ -556,9 +556,9 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
     /* Message data is unchanged: it carries the vector, not the destination,
      * and the destination is the address just rewritten. */
     if (entry[0] != addr_lo || entry[1] != addr_hi) {
-        kerr("[MSI-X] %s: entry %u took the new address for cpu %d as %08x "
-             "%08x instead of %08x %08x; the table is not writable\n",
-             dev->name, index, cpu, entry[0], entry[1], addr_lo, addr_hi);
+        klog_event(KLOG_ERR, "MSI-X", "%s: entry %u took the new address for cpu %d as %08x "
+                   "%08x instead of %08x %08x; the table is not writable\n",
+                   dev->name, index, cpu, entry[0], entry[1], addr_lo, addr_hi);
         /* The address never moved, so the entry still points at @from_cpu and
          * the local entry that was masked above has to come back before the
          * device is unmasked -- otherwise the rollback itself drops every
@@ -569,10 +569,10 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
         if (was_unmasked) {
             int back = arch_msix_vector_setup(vector, from_cpu, 0);
             if (back) {
-                kerr("[MSI-X] %s: entry %u (vector %u) was masked for the "
-                     "rewrite and the old cpu %d entry could not be re-armed "
-                     "(%d); the vector stays masked\n",
-                     dev->name, index, vector, from_cpu, back);
+                klog_event(KLOG_ERR, "MSI-X", "%s: entry %u (vector %u) was masked for the "
+                           "rewrite and the old cpu %d entry could not be re-armed "
+                           "(%d); the vector stays masked\n",
+                           dev->name, index, vector, from_cpu, back);
             } else {
                 msix_set_vector_mask_state(st, index, 0);
             }
@@ -585,9 +585,9 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
         if (r) {
             /* The device is masked and aimed at a CPU with no armed entry;
              * leaving it that way is the only silent state available. */
-            kerr("[MSI-X] %s: entry %u (vector %u) moved to cpu %d but the "
-                 "controller entry could not be armed (%d); the vector stays "
-                 "masked\n", dev->name, index, vector, cpu, r);
+            klog_event(KLOG_ERR, "MSI-X", "%s: entry %u (vector %u) moved to cpu %d but the "
+                       "controller entry could not be armed (%d); the vector stays "
+                       "masked\n", dev->name, index, vector, cpu, r);
             return r;
         }
         msix_set_vector_mask_state(st, index, 0);
@@ -599,8 +599,8 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
     (void)arch_msix_vector_setup(vector, from_cpu, 1);
 
     st->target_cpu[index] = (int16_t)cpu;
-    kinfo("[MSI-X] %s: entry %u (vector %u) now targets cpu %d\n",
-          dev->name, index, vector, cpu);
+    klog_event(KLOG_INFO, "MSI-X", "%s: entry %u (vector %u) now targets cpu %d\n",
+               dev->name, index, vector, cpu);
     return 0;
 }
 
@@ -630,8 +630,8 @@ int pci_msix_set_all_affinity(int cpu)
             if (r) {
                 if (!first_error)
                     first_error = r;
-                kerr("[MSI-X] %s: entry %u refused cpu %d (%d)\n",
-                     st->dev->name, index, cpu, r);
+                klog_event(KLOG_ERR, "MSI-X", "%s: entry %u refused cpu %d (%d)\n",
+                           st->dev->name, index, cpu, r);
                 continue;
             }
             if (st->target_cpu[index] == cpu)
@@ -641,7 +641,7 @@ int pci_msix_set_all_affinity(int cpu)
     mutex_unlock(&g_msix_lock);
     if (first_error)
         return first_error;
-    kinfo("[MSI-X] affinity: %u vector(s) now target cpu %d\n", moved, cpu);
+    klog_event(KLOG_INFO, "MSI-X", "affinity: %u vector(s) now target cpu %d\n", moved, cpu);
     return 0;
 }
 

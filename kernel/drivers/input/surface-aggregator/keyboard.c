@@ -62,7 +62,7 @@ static void keyboard_report(struct sam_keyboard *sam, const uint8_t *report,
         hid_keyboard_console_key(events.pressed[i], report[1]);
     if (events.count && !sam->reported_key) {
         sam->reported_key = 1;
-        kinfo("[SURFACE-SAM] first keyboard input delivered\n");
+        klog_event(KLOG_INFO, "SURFACE-SAM", "first keyboard input delivered\n");
     }
 }
 
@@ -214,7 +214,7 @@ static void sam_seed_wallclock(struct sam_keyboard *sam)
             return;
         }
     }
-    kwarn("[SURFACE-SAM] RTC unavailable or uninitialized\n");
+    klog_event(KLOG_WARN, "SURFACE-SAM", "RTC unavailable or uninitialized\n");
 }
 
 static void sam_poll(void *context) {
@@ -258,16 +258,16 @@ int sam_keyboard_start(struct sam_keyboard *sam)
     /* The EC can queue input while the display is marked off. */
     int rc = sam_exchange(sam, 1, 0x16, NULL, 0);
     if (rc)
-        kwarn("[SURFACE-SAM] display-on handshake failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-SAM", "display-on handshake failed (%d)\n", rc);
     sam_seed_wallclock(sam);
     rc = sam_check_keyboard(sam);
     if (rc) {
-        kwarn("[SURFACE-SAM] keyboard descriptor request failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-SAM", "keyboard descriptor request failed (%d)\n", rc);
         return rc;
     }
     rc = sam_subscribe(sam, SAM_EVENT_ENABLE);
     if (rc) {
-        kwarn("[SURFACE-SAM] keyboard subscription failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-SAM", "keyboard subscription failed (%d)\n", rc);
         return rc;
     }
     sam->subscribed = 1;

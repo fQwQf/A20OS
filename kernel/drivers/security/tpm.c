@@ -361,8 +361,8 @@ static int tpm_tis_init(uintptr_t base, uint64_t phys) {
     if (__atomic_load_n(&g_tpm.closing, __ATOMIC_ACQUIRE)) return -ECANCELED;
     __atomic_store_n(&g_tpm.present, 1, __ATOMIC_RELEASE);
 
-    kinfo("[TPM] 2.0 ready: vendor=0x%04x device=0x%04x rev=0x%x base=0x%lx\n",
-          g_tpm.vendor, g_tpm.device, rid, (unsigned long)base);
+    klog_event(KLOG_INFO, "TPM", "2.0 ready: vendor=0x%04x device=0x%04x rev=0x%x base=0x%lx\n",
+               g_tpm.vendor, g_tpm.device, rid, (unsigned long)base);
     return 0;
 }
 

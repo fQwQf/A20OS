@@ -129,8 +129,9 @@ static int transfer(struct surface_wcn_power *p, uint32_t address, uint32_t *dat
         uint32_t status = 0, control = 0;
         (void)rd(tcs, l->status, &status);
         (void)rd(tcs, l->control, &control);
-        kwarn("[SURFACE-WCN] RPMh %s addr=0x%x TCS%u completion failed (%d): IRQ=0x%x CMD=0x%x CTL=0x%x\n",
-              write ? "write" : "read", address, slot, rc, irq, status, control);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "RPMh %s addr=0x%x TCS%u completion failed (%d): IRQ=0x%x CMD=0x%x CTL=0x%x\n",
+                   write ? "write" : "read", address, slot, rc, irq, status, control);
         p->poisoned=true;
         return rc;
     }
@@ -152,8 +153,8 @@ static int vote_vrm(struct surface_wcn_power *p, uint32_t address, uint32_t mask
         return rc;
     uint32_t current=response & mask;
     if (current>maximum) {
-        kwarn("[SURFACE-WCN] RPMh addr=0x%x current=%u exceeds max=%u (response=0x%x)\n",
-              address, current, maximum, response);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "RPMh addr=0x%x current=%u exceeds max=%u (response=0x%x)\n",
+                   address, current, maximum, response);
         return -ERANGE;
     }
     if (current > minimum) minimum = current;
@@ -216,8 +217,8 @@ int surface_wcn_power_vote_link(struct surface_wcn_power *p,
                 rc = -EPROTO;
         }
         if (rc) {
-            kwarn("[SURFACE-WCN] RPMh interconnect %s command DB invalid (%d)\n",
-                  path[i].name, rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "RPMh interconnect %s command DB invalid (%d)\n",
+                       path[i].name, rc);
             return rc;
         }
         requests[i].address = r.address;
@@ -260,13 +261,13 @@ int surface_wcn_power_vote_link(struct surface_wcn_power *p,
             return rc;
         if ((current & (BCM_VOTE_MASK << BCM_AVG_SHIFT)) != average ||
             (current & BCM_VOTE_MASK) != next) {
-            kwarn("[SURFACE-WCN] RPMh interconnect %s vote was not applied (0x%x)\n",
-                  path[i].name, current);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "RPMh interconnect %s vote was not applied (0x%x)\n",
+                       path[i].name, current);
             return -EIO;
         }
     }
-    kinfo("[SURFACE-WCN] PCIe4 RPMh interconnect ready: Gen%u x%u, PCIe-DDR peak %u kB/s\n",
-          speed, lanes, peak_kbps);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 RPMh interconnect ready: Gen%u x%u, PCIe-DDR peak %u kB/s\n",
+               speed, lanes, peak_kbps);
     return 0;
 }
 
@@ -314,6 +315,6 @@ int surface_wcn_power_start(struct surface_wcn_power *p)
     if (!rc) rc=regulator(p,"ldoe3",1200,1200,7);
     if (!rc) rc=regulator(p,"ldoi3",880,920,7);
     if (!rc) rc=regulator(p,"ldob15",1800,1800,7);
-    if (!rc) {p->ready=true;kinfo("[SURFACE-WCN] RPMh PHY supplies, CX nominal and XO ready\n");}
+    if (!rc) {p->ready=true;klog_event(KLOG_INFO, "SURFACE-WCN", "RPMh PHY supplies, CX nominal and XO ready\n");}
     return rc;
 }

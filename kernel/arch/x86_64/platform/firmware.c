@@ -405,7 +405,7 @@ void firmware_reboot(void) {
     if (context && (!acpi_namespace_root(&root) ||
                     !acpi_namespace_initialize(context, &root)))
         result = acpi_namespace_reboot();
-    kwarn("[ACPI-POWER] reset failed: %d; trying bounded i8042 fallback\n", result);
+    klog_event(KLOG_WARN, "ACPI-POWER", "reset failed: %d; trying bounded i8042 fallback\n", result);
     /* Many modern laptops have no usable i8042. Never spin forever on 0xff. */
     for (unsigned i = 0; i < 100000; i++) {
         uint8_t status = inb(0x64);
@@ -550,7 +550,7 @@ static void x86_ram_detect(void) {
     }
     g_ram_count=count;g_ram_done=1;
     if(source==X86_BOOT_MEMORY_FIXED)
-        kinfo("[RAM] boot memory map absent; using board RAM fallback\n");
+        klog_event(KLOG_INFO, "RAM", "boot memory map absent; using board RAM fallback\n");
     for(size_t i=0;i<count;i++)
         printf("[RAM] usable %p..%p (%lu MiB)\n",(void *)g_ram_base[i],(void *)g_ram_end[i],
             (unsigned long)((g_ram_end[i]-g_ram_base[i])>>20));

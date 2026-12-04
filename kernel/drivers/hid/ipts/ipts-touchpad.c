@@ -384,8 +384,8 @@ static void heatmap_report(struct ipts_touchpad *pad, const struct spi_hid_repor
     if (ipts_heatmap_decode(&pad->heatmap, r->data, r->size, &sample)) {
         if (!pad->reported_bad_heatmap) {
             pad->reported_bad_heatmap = true;
-            kwarn("[SURFACE-TOUCHPAD] invalid IPTS report 0x%x (%lu bytes)\n",
-                  r->id, (unsigned long)r->size);
+            klog_event(KLOG_WARN, NULL, "[WARN] [SURFACE-TOUCHPAD] invalid IPTS report 0x%x (%lu bytes)\n",
+                       r->id, (unsigned long)r->size);
         }
         return;
     }
@@ -393,7 +393,7 @@ static void heatmap_report(struct ipts_touchpad *pad, const struct spi_hid_repor
         if (!pad->saw_heatmap) {
             pad->saw_heatmap = true;
             publish_contacts(pad, NULL, 0, pad->button);
-            kinfo("[SURFACE-TOUCHPAD] first IPTS heatmap, report 0x%x\n", r->id);
+            klog_event(KLOG_INFO, NULL, "[SURFACE-TOUCHPAD] first IPTS heatmap, report 0x%x\n", r->id);
         }
         heatmap_contacts(pad, &sample);
     } else if (sample.has_button && sample.button != pad->button) {
@@ -459,15 +459,16 @@ static int handle_report(struct ipts_touchpad *pad, const struct spi_hid_report 
     } else if (pad->step == WAIT_METADATA && r->type == HID_SPI_FEATURE_DATA &&
                r->id == IPTS_METADATA_REPORT) {
         if (ipts_heatmap_metadata(&pad->heatmap, r->data, r->size))
-            kwarn("[SURFACE-TOUCHPAD] IPTS metadata invalid, waiting for heatmap dimensions\n");
+            klog_event(KLOG_WARN, NULL,
+                       "[WARN] [SURFACE-TOUCHPAD] IPTS metadata invalid, waiting for heatmap dimensions\n");
         return start_features(pad);
     } else if (pad->step == WAIT_FEATURE && r->type == HID_SPI_FEATURE_ACK) {
         if (++pad->feature == ARRAY_SIZE(touchpad_features) + (pad->heatmap_reports != 0)) {
             pad->step = RUNNING;
             pad->ready = true;
             pad->resets = 0;
-            kinfo("[SURFACE-TOUCHPAD] 045e:0c77 ready, %u contacts (%s)\n", PTP_CONTACTS,
-                  pad->heatmap_reports ? "IPTS heatmap" : "HID contacts");
+            klog_event(KLOG_INFO, NULL, "[SURFACE-TOUCHPAD] 045e:0c77 ready, %u contacts (%s)\n", PTP_CONTACTS,
+                       pad->heatmap_reports ? "IPTS heatmap" : "HID contacts");
             return 0;
         }
         rc = set_feature(pad);
@@ -479,7 +480,7 @@ static int handle_report(struct ipts_touchpad *pad, const struct spi_hid_report 
         rc = pointer_frame(pad, r->data, r->size);
         if (!rc && !pad->saw_frame) {
             pad->saw_frame = true;
-            kinfo("[SURFACE-TOUCHPAD] first precision touchpad report\n");
+            klog_event(KLOG_INFO, NULL, "[SURFACE-TOUCHPAD] first precision touchpad report\n");
         }
         return rc;
     } else {
@@ -522,14 +523,15 @@ static void touchpad_work(void *context)
     }
     if (rc >= 0 && pad->step != RUNNING && timer_get_ticks() >= pad->deadline) {
         if (pad->step == WAIT_METADATA) {
-            kwarn("[SURFACE-TOUCHPAD] IPTS metadata timed out, waiting for heatmap dimensions\n");
+            klog_event(KLOG_WARN, NULL,
+                       "[WARN] [SURFACE-TOUCHPAD] IPTS metadata timed out, waiting for heatmap dimensions\n");
             rc = start_features(pad);
         } else {
             rc = -ETIMEDOUT;
         }
     }
     if (rc < 0) {
-        kwarn("[SURFACE-TOUCHPAD] state %u failed (%d)\n", pad->step, rc);
+        klog_event(KLOG_WARN, NULL, "[WARN] [SURFACE-TOUCHPAD] state %u failed (%d)\n", pad->step, rc);
         clear_input(pad);
         if (rc == -ENODEV || rc == -EOPNOTSUPP || pad->resets++ == 2)
             return;

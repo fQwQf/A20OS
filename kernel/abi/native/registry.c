@@ -41,7 +41,7 @@ void a20_registry_init(void)
 {
     a20_channel_ep_t *ep0 = a20_channel_create(0, NULL);
     if (!ep0) {
-        klog(KLOG_ERR, "registry: channel create failed\n");
+        klog_event(KLOG_ERR, NULL, "registry: channel create failed\n");
         return;
     }
     g_registry_server = ep0;
@@ -87,7 +87,7 @@ int64_t sys_a20_registry_claim(const a20_syscall_args_t *args)
         int owner = g_registry_owner_pid;
         spin_unlock_irqrestore(&g_registry_lock, flags);
         if (owner > 0 && registry_task_alive(owner)) {
-            klog(KLOG_WARN, "registry: already owned by pid=%d\n", owner);
+            klog_event(KLOG_WARN, NULL, "registry: already owned by pid=%d\n", owner);
             return -A20_ERR_ACCESS;
         }
         flags = spin_lock_irqsave(&g_registry_lock);
@@ -111,7 +111,7 @@ int64_t sys_a20_registry_claim(const a20_syscall_args_t *args)
         spin_unlock_irqrestore(&g_registry_lock, f2);
         return h;
     }
-    klog(KLOG_INFO, "registry: claimed by pid=%d\n", cur->pid);
+    klog_event(KLOG_INFO, NULL, "registry: claimed by pid=%d\n", cur->pid);
     return h;
 }
 

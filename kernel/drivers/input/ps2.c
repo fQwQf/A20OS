@@ -407,9 +407,9 @@ static int ps2_init_hw(void)
         return ret;
 
     g_ps2.initialized = 1;
-    kinfo("[PS2] init: cfg=%s0x%02x selftest=%d kbd_reset=%d mouse=%d\n",
-            have_config ? "" : "default ", config, selftest, kbd_reset,
-            mouse_reset);
+    klog_event(KLOG_INFO, "PS2", "init: cfg=%s0x%02x selftest=%d kbd_reset=%d mouse=%d\n",
+                 have_config ? "" : "default ", config, selftest, kbd_reset,
+                 mouse_reset);
     return 0;
 }
 
@@ -446,7 +446,7 @@ static int ps2_stop(void *context)
             return -EIO;
         if ((ret = ps2_flush_output()))
             return ret;
-        kinfo("[PS2] controller stopped: config=0x%02x\n", verify);
+        klog_event(KLOG_INFO, "PS2", "controller stopped: config=0x%02x\n", verify);
     }
     g_ps2_stop_complete = 1;
     return 0;
@@ -496,7 +496,7 @@ static int ps2_probe(device_t *dev)
     g_ps2_hardware_owned = 1;
     ret = ps2_init_hw();
     if (ret) {
-        kinfo("[PS2] controller init failed; no PS/2 keyboard\n");
+        klog_event(KLOG_INFO, "PS2", "controller init failed; no PS/2 keyboard\n");
         return ret;
     }
 
@@ -510,8 +510,8 @@ static int ps2_probe(device_t *dev)
     g_ps2_kbd_irq = kbd_vector;
     if (mouse_vector >= 0 && !request_irq((uint32_t)mouse_vector, ps2_isr, 0, dev))
         g_ps2_mouse_irq = mouse_vector;
-    kinfo("[PS2] input ready (kbd irq=%d mouse irq=%d)\n",
-          g_ps2_kbd_irq, g_ps2_mouse_irq);
+    klog_event(KLOG_INFO, "PS2", "input ready (kbd irq=%d mouse irq=%d)\n",
+               g_ps2_kbd_irq, g_ps2_mouse_irq);
     return 0;
 }
 
@@ -534,7 +534,7 @@ static void ps2_driver_shutdown(device_t *dev)
 {
     int ret = ps2_stop(dev);
     if (ret)
-        kerr("[PS2] legacy shutdown failed: %d\n", ret);
+        klog_event(KLOG_ERR, "PS2", "legacy shutdown failed: %d\n", ret);
 }
 
 

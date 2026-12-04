@@ -417,8 +417,8 @@ static bcache_t *bcache_alloc(block_dev_t *dev) {
         page_lru_insert_front(bc, &bc->page_pool[i]);
     }
 
-    kdebug("[BCACHE] Created cache: blocks=%d page_slots=%d payload_allocated_bytes=0\n",
-           bc->pool_size, bc->page_pool_size);
+    klog_event(KLOG_DEBUG, "BCACHE", "Created cache: blocks=%d page_slots=%d payload_allocated_bytes=0\n",
+               bc->pool_size, bc->page_pool_size);
     return bc;
 }
 

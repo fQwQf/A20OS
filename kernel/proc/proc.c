@@ -134,8 +134,8 @@ int a20_tl_is_kernel_ptr(uintptr_t value) {
     return arch_is_kernel_address((const void *)value) ? 1 : 0;
 }
 void a20_tl_report_corrupt(const task_t *t, const task_t *next) {
-    kerr("proc_next_task_locked: corrupt all_next from pid=%d ptr=%p\n",
-         t ? t->pid : -1, (void *)next);
+    klog_event(KLOG_ERR, NULL, "[ERR] proc_next_task_locked: corrupt all_next from pid=%d ptr=%p\n",
+               t ? t->pid : -1, (void *)next);
 }
 
 int proc_publish_task_slot_locked(task_t *t)
@@ -359,10 +359,10 @@ void idle_loop(void) {
          * same hook here doubled per-device progress callbacks on every idle
          * pass without opening an additional completion opportunity. */
         if (spin_idle && first_schedule)
-            kinfo("[SCHED] spinning idle path, first schedule\n");
+            klog_event(KLOG_INFO, "SCHED", "spinning idle path, first schedule\n");
         sched();
         if (spin_idle && first_schedule) {
-            kinfo("[SCHED] spinning idle path, first schedule returned\n");
+            klog_event(KLOG_INFO, "SCHED", "spinning idle path, first schedule returned\n");
             first_schedule = 0;
         }
 #if ARCH_HAS_SAFE_IDLE_WAIT
@@ -572,7 +572,7 @@ void proc_init(void) {
     arch_set_task_pointer(idle);  // set the tp register
     proc_set_current(idle);
 
-    kdebug("[PROC] Initialized, idle task pid=0\n");
+    klog_event(KLOG_DEBUG, "PROC", "Initialized, idle task pid=0\n");
 }
 
 void proc_init_secondary(unsigned cpu_id)
@@ -659,7 +659,7 @@ static int proc_alloc_kernel(void (*entry)(void), int detached, int defer_ready)
     }
     proc_pid_register(t);
 
-    kdebug("[PROC] kthread pid=%d\n", t->pid);
+    klog_event(KLOG_DEBUG, "PROC", "kthread pid=%d\n", t->pid);
     if (!defer_ready)
         proc_make_ready(t);
     return t->pid;

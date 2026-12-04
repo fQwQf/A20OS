@@ -502,13 +502,13 @@ static void exercise_amdvi_route(bool reserve, bool policy_test) {
         driver_dma_policy_put(policy);
     }
     driver_discovery_end();
-    kinfo("AMDVI_ROUTE: PASS route=1 policy=1 scope=1\n");
+    klog_event(KLOG_INFO, NULL, "AMDVI_ROUTE: PASS route=1 policy=1 scope=1\n");
     if (reserve)
-        kinfo("AMDVI_REQUESTER: PASS reserve=1 conflict=1 release=1\n");
+        klog_event(KLOG_INFO, NULL, "AMDVI_REQUESTER: PASS reserve=1 conflict=1 release=1\n");
     if (reserve)
-        kinfo("AMDVI_PEERS: PASS query=1\n");
+        klog_event(KLOG_INFO, NULL, "AMDVI_PEERS: PASS query=1\n");
     if (policy_test)
-        kinfo("AMDVI_POLICY: PASS create=1 retained=1\n");
+        klog_event(KLOG_INFO, NULL, "AMDVI_POLICY: PASS create=1 retained=1\n");
 }
 
 /* Explicit embedded QEMU q35/xHCI/hub fixture, never a normal boot action. */
@@ -559,7 +559,7 @@ static void exercise_usb_interfaces(device_t *controller) {
     device_put(hub);
     class_device_put(new_class);
     device_put(input);
-    kinfo("DRIVER_USB_INTERFACE: PASS hid=1 hub=1 siblings=1 rebind=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_USB_INTERFACE: PASS hid=1 hub=1 siblings=1 rebind=1\n");
 }
 
 static int gpu_test_match(device_t *dev, const driver_t *driver) {
@@ -1031,7 +1031,7 @@ static void exercise_usb_bulk(void) {
     class_device_put(class);
     device_put(disk);
     device_put(controller);
-    kinfo("DRIVER_USB_BULK: PASS read=1 write=1 verify=1 restore=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_USB_BULK: PASS read=1 write=1 verify=1 restore=1\n");
 }
 
 static void exercise_xhci_remove(void) {
@@ -1061,7 +1061,7 @@ static void exercise_xhci_remove(void) {
     class_device_put(old_class);
     device_put(old);
     device_put(controller);
-    kinfo("DRIVER_XHCI_REMOVE: PASS prepare=1 stopped=1 children=1 rebind=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_XHCI_REMOVE: PASS prepare=1 stopped=1 children=1 rebind=1\n");
 }
 
 static void exercise_driver_protocols(void)
@@ -1093,7 +1093,7 @@ static void exercise_driver_protocols(void)
     class_net_poll(network);
     CHECK(!class_net_read_stats(network, &after) && after.tx_packets > before.tx_packets);
     class_device_put(network);
-    kinfo("DRIVER_PROTOCOLS: PASS primary=1 extension=1 send=1 stats=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_PROTOCOLS: PASS primary=1 extension=1 send=1 stats=1\n");
 }
 
 #if defined(CONFIG_X86_64) || defined(CONFIG_AARCH64)
@@ -1148,7 +1148,7 @@ static void driver_iommu_edu_roundtrip(const char *provider_name,
     CHECK(!ops->detach_device(info.devid, owner));
     pfa_free_page(page);
     pci_user_device_bus_master(info.devid, 0);
-    kinfo("%s: PASS attach=1 map=1 dma=1 unmap=1 detach=1\n", witness);
+    klog_event(KLOG_INFO, NULL, "%s: PASS attach=1 map=1 dma=1 unmap=1 detach=1\n", witness);
 }
 
 void driver_vtd_selftest(void)
@@ -1181,7 +1181,7 @@ void driver_runtime_selftest_boot(void)
     const char *args = bootargs_get();
     if (!boot_flag(args, "driver.runtime_test=1"))
         return;
-    kinfo("DRIVER_RUNTIME: START\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_RUNTIME: START\n");
     exercise_resources();
     exercise_gpu_access();
     bool gpu_caps_test = boot_flag(args, "driver.gpu_caps_test=1");
@@ -1236,31 +1236,31 @@ void driver_runtime_selftest_boot(void)
     /* Keep all witnesses in one end-of-test console record. A best-effort
      * SMP console must not show overall PASS while dropping only the resource
      * result printed during concurrent background-thread startup. */
-    kinfo("%s"
-          "%s"
+    klog_event(KLOG_INFO, NULL, "%s"
+               "%s"
 #ifndef CONFIG_NOMMU
-          "%s"
-          "%s"
-          "%s"
-          "DRIVER_GPU_SCANOUT: PASS vmo=1 unbind=1 split=1 fork=1 pins=1\n"
-          "DRIVER_PHYSICAL_MAP: PASS placement=1 protect=1 accounting=1\n"
+               "%s"
+               "%s"
+               "%s"
+               "DRIVER_GPU_SCANOUT: PASS vmo=1 unbind=1 split=1 fork=1 pins=1\n"
+               "DRIVER_PHYSICAL_MAP: PASS placement=1 protect=1 accounting=1\n"
 #endif
-          "DRIVER_GPU_ACCESS: PASS publication=1 offline=1 refs=1 caps=1\n"
-          "DRIVER_DMA_VMO: PASS snapshot=1 resize=1 lifetime=1\n"
-          "DRIVER_DMA_BUFFER_MAP: PASS pages=2 retained=1 unmap=1\n"
-          "DRIVER_DMA_BUFFER: PASS align=1 owner_refs=1 lifetime=1\n"
-          "DRIVER_RESOURCES: PASS claims=1 conflicts=1 owner_refs=1 devres=1 inventory=1 memory=1%s\n"
-          "DRIVER_QUEUE: PASS parallel=1 worker=1 completion=1 stop_retry=1 drain=1\n"
-          "DRIVER_FENCE_WATCH: PASS notify=1 cancel=1 error=1 work=1\n"
-          "DRIVER_RUNTIME: PASS delayed=1 retime=1 cancel=1 requeue=1 destroy_timeout=1 park_wake=1 firmware=1\n",
-          amdvi_owner ? "AMDVI_OWNER: PASS claim=1 rebind=1 writes=0\n" : "",
-          gpu_caps_test ? "DRIVER_GPU_CAPS: PASS native=1 firmware=1 headless=1 election=1\n" : "",
+               "DRIVER_GPU_ACCESS: PASS publication=1 offline=1 refs=1 caps=1\n"
+               "DRIVER_DMA_VMO: PASS snapshot=1 resize=1 lifetime=1\n"
+               "DRIVER_DMA_BUFFER_MAP: PASS pages=2 retained=1 unmap=1\n"
+               "DRIVER_DMA_BUFFER: PASS align=1 owner_refs=1 lifetime=1\n"
+               "DRIVER_RESOURCES: PASS claims=1 conflicts=1 owner_refs=1 devres=1 inventory=1 memory=1%s\n"
+               "DRIVER_QUEUE: PASS parallel=1 worker=1 completion=1 stop_retry=1 drain=1\n"
+               "DRIVER_FENCE_WATCH: PASS notify=1 cancel=1 error=1 work=1\n"
+               "DRIVER_RUNTIME: PASS delayed=1 retime=1 cancel=1 requeue=1 destroy_timeout=1 park_wake=1 firmware=1\n",
+               amdvi_owner ? "AMDVI_OWNER: PASS claim=1 rebind=1 writes=0\n" : "",
+               gpu_caps_test ? "DRIVER_GPU_CAPS: PASS native=1 firmware=1 headless=1 election=1\n" : "",
 #ifndef CONFIG_NOMMU
-          gpu_stop ? "DRIVER_GPU_STOP: PASS reset=1 unbind=1 retained=1 rebind=1\n" : "",
-          drm_binding ? "DRIVER_DRM_BINDING: PASS file=1 stop=1 reaper=1 vma=1 rebind=1\n" : "",
-          gpu_instances ? "DRIVER_GPU_INSTANCES: PASS devices=2 independent=1 stop=1 retained=1 rebind=1 caps=1\n" : "",
+               gpu_stop ? "DRIVER_GPU_STOP: PASS reset=1 unbind=1 retained=1 rebind=1\n" : "",
+               drm_binding ? "DRIVER_DRM_BINDING: PASS file=1 stop=1 reaper=1 vma=1 rebind=1\n" : "",
+               gpu_instances ? "DRIVER_GPU_INSTANCES: PASS devices=2 independent=1 stop=1 retained=1 rebind=1 caps=1\n" : "",
 #endif
-          pci_scope ? " pci=1" : "");
+               pci_scope ? " pci=1" : "");
     if (current_board && current_board->poweroff)
         current_board->poweroff();
     panic("DRIVER_RUNTIME: poweroff returned");

@@ -854,8 +854,8 @@ static int futex_cow_window_skip_prepare(task_t *t, int *uaddr)
     if (va != A20_FUTEX_COW_TEST_VA || injected_pid == t->pid)
         return 0;
     injected_pid = t->pid;
-    kerr("[FUTEX-COW-WINDOW] pid=%d inject va=0x%lx\n", t->pid,
-         (unsigned long)va);
+    klog_event(KLOG_ERR, NULL, "[ERR] [FUTEX-COW-WINDOW] pid=%d inject va=0x%lx\n", t->pid,
+               (unsigned long)va);
     return 1;
 }
 #else

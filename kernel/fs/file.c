@@ -267,7 +267,7 @@ int vfile_shutdown_snapshot_begin(void)
     g_vfile_shutdown_snapshot_active = 1;
     spin_unlock_irqrestore(&g_vfile_registry_lock, flags);
 #ifdef CONFIG_UFS_CLOSE_TOKEN_SHUTDOWN_TRACE
-    kinfo("[UFS-CT-TRACE] snapshot count=%d\n", count);
+    klog_event(KLOG_INFO, "UFS-CT-TRACE", "snapshot count=%d\n", count);
     for (int i = 0; i < count; i++) {
         vfile_t *vf = g_vfile_shutdown_snapshot[i];
         if (!vf) continue;
@@ -348,12 +348,13 @@ int vfile_backend_close(vfile_t *vf)
     if (ret == 0)
         vf->backend_close_done = 1;
 #ifdef CONFIG_UFS_CLOSE_TOKEN_SHUTDOWN_TRACE
-    kinfo("[UFS-CT-TRACE] backend_close end vf=%lu status=%d sent=%u acked=%u retry_safe=%u ret=%d done=%u state=%u\n",
-          (unsigned long)vf->identity, status,
-          (unsigned)vf->close_attempt_sent,
-          (unsigned)vf->close_attempt_acked,
-          (unsigned)vf->close_attempt_retry_safe, ret,
-          (unsigned)vf->backend_close_done, vf->backend_close_state);
+    klog_event(KLOG_INFO, "UFS-CT-TRACE",
+               "backend_close end vf=%lu status=%d sent=%u acked=%u retry_safe=%u ret=%d done=%u state=%u\n",
+               (unsigned long)vf->identity, status,
+               (unsigned)vf->close_attempt_sent,
+               (unsigned)vf->close_attempt_acked,
+               (unsigned)vf->close_attempt_retry_safe, ret,
+               (unsigned)vf->backend_close_done, vf->backend_close_state);
 #endif
     mutex_unlock(&vf->backend_close_lock);
     return ret;
@@ -371,21 +372,21 @@ int vfile_shutdown_close_mounted(void)
         if (!vf)
             return -EIO;
 #ifdef CONFIG_UFS_CLOSE_TOKEN_SHUTDOWN_TRACE
-        kinfo("[UFS-CT-TRACE] shutdown_close vf=%lu mounted=%u deferred=%u done=%u state=%u\n",
-              (unsigned long)vf->identity,
-              (unsigned)vf->mount_open_counted,
-              (unsigned)vf->shutdown_deferred_close,
-              (unsigned)vf->backend_close_done,
-              vf->backend_close_state);
+        klog_event(KLOG_INFO, "UFS-CT-TRACE", "shutdown_close vf=%lu mounted=%u deferred=%u done=%u state=%u\n",
+                   (unsigned long)vf->identity,
+                   (unsigned)vf->mount_open_counted,
+                   (unsigned)vf->shutdown_deferred_close,
+                   (unsigned)vf->backend_close_done,
+                   vf->backend_close_state);
 #endif
         if (!vf->mount_open_counted || vf->backend_close_done)
             continue;
         int ret = vfile_backend_close(vf);
         if (ret < 0) {
-            kinfo("[SHUTDOWN] CLOSE failed file=%llu inode=%llu mode=%x rc=%d\n",
-                  (unsigned long long)vf->identity,
-                  (unsigned long long)(vf->vnode ? vf->vnode->ino : 0),
-                  vf->vnode ? (unsigned)vf->vnode->mode : 0, ret);
+            klog_event(KLOG_INFO, "SHUTDOWN", "CLOSE failed file=%llu inode=%llu mode=%x rc=%d\n",
+                       (unsigned long long)vf->identity,
+                       (unsigned long long)(vf->vnode ? vf->vnode->ino : 0),
+                       vf->vnode ? (unsigned)vf->vnode->mode : 0, ret);
             vf->shutdown_deferred_close = 1;
             return ret;
         }

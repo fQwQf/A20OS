@@ -1143,21 +1143,21 @@ int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd) {
          (magic2 == LINUX_REBOOT_MAGIC2 || magic2 == LINUX_REBOOT_MAGIC2A ||
           magic2 == LINUX_REBOOT_MAGIC2B || magic2 == LINUX_REBOOT_MAGIC2C) &&
          cmd == LINUX_REBOOT_CMD_RESTART)) {
-        kinfo("[SD] RESTART CLEAN entry\n");
+        klog_event(KLOG_INFO, "SD", "RESTART CLEAN entry\n");
         /* Mark the log clean while its vfile is still mounted; the shutdown
          * path tears down the mount table. */
         klog_disk_mark_clean();
         int shutdown_ret = vfs_system_shutdown();
         if (shutdown_ret < 0) {
-            kinfo("[SD] reboot refused: filesystem shutdown failed (%d)\n",
-                  shutdown_ret);
+            klog_event(KLOG_INFO, "SD", "reboot refused: filesystem shutdown failed (%d)\n",
+                       shutdown_ret);
             if (!mntns_shutdown_active())
                 klog_disk_mark_ready();
             return shutdown_ret;
         }
         shutdown_ret = driver_core_shutdown_all();
         if (shutdown_ret < 0) {
-            kinfo("[SD] reboot refused: device stop failed (%d)\n", shutdown_ret);
+            klog_event(KLOG_INFO, "SD", "reboot refused: device stop failed (%d)\n", shutdown_ret);
             return shutdown_ret;
         }
         firmware_reboot();
@@ -1170,105 +1170,105 @@ int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd) {
         klog_disk_mark_clean();
         int shutdown_ret = vfs_system_shutdown();
         if (shutdown_ret < 0) {
-            kinfo("[SD] poweroff refused: filesystem shutdown failed (%d)\n",
-                  shutdown_ret);
+            klog_event(KLOG_INFO, "SD", "poweroff refused: filesystem shutdown failed (%d)\n",
+                       shutdown_ret);
             if (!mntns_shutdown_active())
                 klog_disk_mark_ready();
             return shutdown_ret;
         }
         shutdown_ret = driver_core_shutdown_all();
         if (shutdown_ret < 0) {
-            kinfo("[SD] poweroff refused: device stop failed (%d)\n", shutdown_ret);
+            klog_event(KLOG_INFO, "SD", "poweroff refused: device stop failed (%d)\n", shutdown_ret);
             return shutdown_ret;
         }
-        kinfo("[SD] POWER_OFF entry\n");
+        klog_event(KLOG_INFO, "SD", "POWER_OFF entry\n");
 #if defined(CONFIG_DEBUG_SHUTDOWN_AUDIT) && CONFIG_DEBUG_SHUTDOWN_AUDIT
         /* Full allocator/page-table audits belong to diagnostic builds. */
         /* TEMP-DIAG: audit buddy free-list integrity before poweroff, for the
          * shmring poweroff corruption investigation */
         int audit = pfa_audit_lists();
-        kinfo("[SD] audit errors=%d", audit);
+        klog_event(KLOG_INFO, "SD", "audit errors=%d", audit);
 #if !defined(CONFIG_NOMMU) && defined(ARCH_HAS_PGTABLE_OPS)
         /* MM_AS_MODEL: prove the per-PTE status and the hardware page tables
          * agreed in every live address space across the whole run. */
         {
             mm_pt_audit_report_t rep;
             mm_pt_audit_all(&rep);
-            kinfo("[MM-ASM] pt_pages=%lu entries=%lu missing_meta=%lu "
-                  "present=%lu absent=%lu prot=%lu cow=%lu vma=%lu "
-                  "vmai=%lu cls=%lu safe=%lu anon_virt=%lu huge=%lu "
-                  "huge_install=%lu cow_from_status=%lu "
-                  "seg_slots=%lu seg_bad=%lu seg_kind=%lu "
-                  "seg_ok=%lu seg_diff=%lu seg_miss=%lu "
-                  "seg_dispatch=%lu seg_fallback=%lu\n",
-                  (unsigned long)rep.pt_pages, (unsigned long)rep.entries,
-                  (unsigned long)rep.missing_meta,
-                  (unsigned long)rep.present_mismatch,
-                  (unsigned long)rep.absent_mismatch,
-                  (unsigned long)rep.prot_mismatch,
-                  (unsigned long)rep.cow_mismatch,
-                  (unsigned long)rep.vma_mismatch,
-                  (unsigned long)rep.vmai_mismatch,
-                  (unsigned long)rep.cls_mismatch,
-                  (unsigned long)rep.safe_mismatch,
-                  (unsigned long)rep.anon_virt,
-                  (unsigned long)rep.huge_leaves,
-                  (unsigned long)mm_huge_install_count,
-                  (unsigned long)mm_cow_from_status_count,
-                  (unsigned long)rep.seg_slots,
-                  (unsigned long)rep.seg_bad_slot,
-                  (unsigned long)rep.seg_kind_mismatch,
-                  (unsigned long)mm_seg_shadow_agree,
-                  (unsigned long)mm_seg_shadow_disagree,
-                  (unsigned long)mm_seg_shadow_miss,
-                  (unsigned long)mm_seg_dispatch_seg,
-                  (unsigned long)mm_seg_dispatch_fallback);
-            kinfo("[MM-ASM]   map list: entries=%lu overlap=%lu dead=%lu "
-                  "ok=%lu\n",
-                  (unsigned long)rep.seg_extent_vmas,
-                  (unsigned long)rep.seg_extent_mismatch,
-                  (unsigned long)rep.seg_extent_noseg,
-                  (unsigned long)rep.seg_pte_agree);
-            kinfo("[MM-ASM]   miss why: hole=%lu leaf=%lu unnamed=%lu "
-                  "extent=%lu ambig=%lu bottom=%lu\n",
-                  (unsigned long)mm_seg_miss_why[0],
-                  (unsigned long)mm_seg_miss_why[1],
-                  (unsigned long)mm_seg_miss_why[2],
-                  (unsigned long)mm_seg_miss_why[3],
-                  (unsigned long)mm_seg_miss_why[4],
-                  (unsigned long)mm_seg_miss_why[5]);
-            kinfo("[MM-ASM]   annot lost: table_full=%lu nibbles_full=%lu\n",
-                  (unsigned long)mm_seg_annot_lost[0],
-                  (unsigned long)mm_seg_annot_lost[1]);
+            klog_event(KLOG_INFO, "MM-ASM", "pt_pages=%lu entries=%lu missing_meta=%lu "
+                       "present=%lu absent=%lu prot=%lu cow=%lu vma=%lu "
+                       "vmai=%lu cls=%lu safe=%lu anon_virt=%lu huge=%lu "
+                       "huge_install=%lu cow_from_status=%lu "
+                       "seg_slots=%lu seg_bad=%lu seg_kind=%lu "
+                       "seg_ok=%lu seg_diff=%lu seg_miss=%lu "
+                       "seg_dispatch=%lu seg_fallback=%lu\n",
+                       (unsigned long)rep.pt_pages, (unsigned long)rep.entries,
+                       (unsigned long)rep.missing_meta,
+                       (unsigned long)rep.present_mismatch,
+                       (unsigned long)rep.absent_mismatch,
+                       (unsigned long)rep.prot_mismatch,
+                       (unsigned long)rep.cow_mismatch,
+                       (unsigned long)rep.vma_mismatch,
+                       (unsigned long)rep.vmai_mismatch,
+                       (unsigned long)rep.cls_mismatch,
+                       (unsigned long)rep.safe_mismatch,
+                       (unsigned long)rep.anon_virt,
+                       (unsigned long)rep.huge_leaves,
+                       (unsigned long)mm_huge_install_count,
+                       (unsigned long)mm_cow_from_status_count,
+                       (unsigned long)rep.seg_slots,
+                       (unsigned long)rep.seg_bad_slot,
+                       (unsigned long)rep.seg_kind_mismatch,
+                       (unsigned long)mm_seg_shadow_agree,
+                       (unsigned long)mm_seg_shadow_disagree,
+                       (unsigned long)mm_seg_shadow_miss,
+                       (unsigned long)mm_seg_dispatch_seg,
+                       (unsigned long)mm_seg_dispatch_fallback);
+            klog_event(KLOG_INFO, "MM-ASM", "  map list: entries=%lu overlap=%lu dead=%lu "
+                       "ok=%lu\n",
+                       (unsigned long)rep.seg_extent_vmas,
+                       (unsigned long)rep.seg_extent_mismatch,
+                       (unsigned long)rep.seg_extent_noseg,
+                       (unsigned long)rep.seg_pte_agree);
+            klog_event(KLOG_INFO, "MM-ASM", "  miss why: hole=%lu leaf=%lu unnamed=%lu "
+                       "extent=%lu ambig=%lu bottom=%lu\n",
+                       (unsigned long)mm_seg_miss_why[0],
+                       (unsigned long)mm_seg_miss_why[1],
+                       (unsigned long)mm_seg_miss_why[2],
+                       (unsigned long)mm_seg_miss_why[3],
+                       (unsigned long)mm_seg_miss_why[4],
+                       (unsigned long)mm_seg_miss_why[5]);
+            klog_event(KLOG_INFO, "MM-ASM", "  annot lost: table_full=%lu nibbles_full=%lu\n",
+                       (unsigned long)mm_seg_annot_lost[0],
+                       (unsigned long)mm_seg_annot_lost[1]);
             /* Rebuilds whose mapping count exceeded the embedded index
              * capacity; growth is attempted with nonblocking allocation. */
-            kinfo("[MM-ASM]   seg index overflow: %lu\n",
-                  (unsigned long)mm_seg_index_overflow);
+            klog_event(KLOG_INFO, "MM-ASM", "  seg index overflow: %lu\n",
+                       (unsigned long)mm_seg_index_overflow);
             /* One line per level rather than three inline slots: the array has
              * eight entries and the inline form silently hid levels 3..7,
              * which is precisely where a loss is fine-grained rather than a
              * statement about the root table's four gigabytes. */
             for (int _l = 0; _l < 8; _l++)
                 if (mm_seg_full_lvl[_l])
-                    kinfo("[MM-ASM]     full at level %d: %lu\n", _l,
-                          (unsigned long)mm_seg_full_lvl[_l]);
+                    klog_event(KLOG_INFO, "MM-ASM", "    full at level %d: %lu\n", _l,
+                               (unsigned long)mm_seg_full_lvl[_l]);
             if (rep.vma_mismatch)
-                kinfo("[MM-ASM]   first vma_mismatch  va=0x%lx\n",
-                      (unsigned long)rep.vma_bad_va);
+                klog_event(KLOG_INFO, "MM-ASM", "  first vma_mismatch  va=0x%lx\n",
+                           (unsigned long)rep.vma_bad_va);
             if (rep.vmai_mismatch)
-                kinfo("[MM-ASM]   first vmai_mismatch va=0x%lx\n",
-                      (unsigned long)rep.vmai_bad_va);
+                klog_event(KLOG_INFO, "MM-ASM", "  first vmai_mismatch va=0x%lx\n",
+                           (unsigned long)rep.vmai_bad_va);
             if (rep.cls_mismatch)
-                kinfo("[MM-ASM]   first cls_mismatch  va=0x%lx cls=%lu\n",
-                      (unsigned long)rep.cls_bad_va,
-                      (unsigned long)rep.cls_bad_class);
+                klog_event(KLOG_INFO, "MM-ASM", "  first cls_mismatch  va=0x%lx cls=%lu\n",
+                           (unsigned long)rep.cls_bad_va,
+                           (unsigned long)rep.cls_bad_class);
             if (rep.seg_bad_slot)
-                kinfo("[MM-ASM]   first seg_bad_slot  va=0x%lx\n",
-                      (unsigned long)rep.seg_bad_va);
+                klog_event(KLOG_INFO, "MM-ASM", "  first seg_bad_slot  va=0x%lx\n",
+                           (unsigned long)rep.seg_bad_va);
             if (rep.seg_kind_mismatch)
-                kinfo("[MM-ASM]   first seg_kind_mismatch va=0x%lx kind=%lu\n",
-                      (unsigned long)rep.seg_kind_bad_va,
-                      (unsigned long)rep.seg_kind_bad);
+                klog_event(KLOG_INFO, "MM-ASM", "  first seg_kind_mismatch va=0x%lx kind=%lu\n",
+                           (unsigned long)rep.seg_kind_bad_va,
+                           (unsigned long)rep.seg_kind_bad);
         }
 #endif
 #endif /* CONFIG_DEBUG_SHUTDOWN_AUDIT */

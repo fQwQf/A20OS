@@ -766,7 +766,7 @@ static bcache_t *vfs_mount_bcache(mount_t *mnt)
 int vfs_sync(void)
 {
     uint64_t started = timer_get_ticks();
-    kinfo("[SYNC] Saving file data...\n");
+    klog_event(KLOG_INFO, "SYNC", "Saving file data...\n");
     int pc_r = page_cache_writeback_all(NULL, NULL);
     kinfo("[SYNC] File data result=%d elapsed_ms=%llu\n", pc_r,
           (unsigned long long)((timer_get_ticks() - started) * 1000 / TICKS_PER_SEC));
@@ -779,7 +779,7 @@ int vfs_sync(void)
         bcache_t *bc = vfs_mount_bcache(mnt);
         if (bc) {
             uint64_t before = timer_get_ticks();
-            kinfo("[SYNC] Saving filesystem %s...\n", mnt->path);
+            klog_event(KLOG_INFO, "SYNC", "Saving filesystem %s...\n", mnt->path);
             int ret = bcache_sync_checked(bc);
             kinfo("[SYNC] Filesystem %s result=%d elapsed_ms=%llu\n", mnt->path,
                   ret, (unsigned long long)((timer_get_ticks() - before) * 1000 / TICKS_PER_SEC));
@@ -816,7 +816,7 @@ static int vfs_shutdown_begin_cb(void *context)
         return ret;
     ret = vfile_shutdown_snapshot_begin();
     if (ret < 0) {
-        kinfo("[SHUTDOWN] open-file snapshot refused: %d\n", ret);
+        klog_event(KLOG_INFO, "SHUTDOWN", "open-file snapshot refused: %d\n", ret);
         mntns_shutdown_abort();
         return ret;
     }
@@ -825,7 +825,7 @@ static int vfs_shutdown_begin_cb(void *context)
     g_shutdown_mm_generation = 0;
     ret = mm_shared_write_shutdown_begin(&g_shutdown_mm_generation);
     if (ret < 0) {
-        kinfo("[SHUTDOWN] shared-write admission refused: %d\n", ret);
+        klog_event(KLOG_INFO, "SHUTDOWN", "shared-write admission refused: %d\n", ret);
         vfile_shutdown_snapshot_end();
         g_shutdown_vfile_snapshot = 0;
         mntns_shutdown_abort();
@@ -892,13 +892,13 @@ static int vfs_shutdown_sync_cb(void *context)
         return ret;
     ret = mm_shared_write_shutdown_revoke(generation);
     if (ret < 0) {
-        kinfo("[SHUTDOWN] shared mapping revoke failed: %d\n", ret);
+        klog_event(KLOG_INFO, "SHUTDOWN", "shared mapping revoke failed: %d\n", ret);
         return ret;
     }
 
     ret = page_cache_writeback_all(NULL, NULL);
     if (ret < 0) {
-        kinfo("[SHUTDOWN] file-page writeback failed: %d\n", ret);
+        klog_event(KLOG_INFO, "SHUTDOWN", "file-page writeback failed: %d\n", ret);
         return ret;
     }
     int ns_count = mntns_shutdown_namespace_count();
@@ -915,7 +915,8 @@ static int vfs_shutdown_sync_cb(void *context)
             if (bc) {
                 ret = bcache_sync_checked(bc);
                 if (ret < 0) {
-                    kinfo("[SHUTDOWN] block-cache sync failed type=%d rc=%d\n", (int)mnt->type, ret);
+                    klog_event(KLOG_INFO, "SHUTDOWN",
+                               "block-cache sync failed type=%d rc=%d\n", (int)mnt->type, ret);
                     return ret;
                 }
             } else if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) && mnt->root &&
@@ -944,7 +945,7 @@ static int vfs_shutdown_commit_cb(void *context)
     }
     int result = vfile_shutdown_close_mounted();
     if (result < 0)
-        kinfo("[SHUTDOWN] backend close failed: %d\n", result);
+        klog_event(KLOG_INFO, "SHUTDOWN", "backend close failed: %d\n", result);
     return result;
 }
 
@@ -1019,7 +1020,7 @@ static int vfs_shutdown_teardown_cb(void *context)
             if (mnt->type == FS_TYPE_EXT4) {
                 ret = ext4_shutdown_clean(mnt->root);
                 if (ret < 0)
-                    kinfo("[SHUTDOWN] ext4 clean shutdown failed: %d\n", ret);
+                    klog_event(KLOG_INFO, "SHUTDOWN", "ext4 clean shutdown failed: %d\n", ret);
             } else if (mnt->type == FS_TYPE_UXFS) {
                 extern int uxfs_unmount(struct vnode *root);
                 ret = uxfs_unmount(mnt->root);

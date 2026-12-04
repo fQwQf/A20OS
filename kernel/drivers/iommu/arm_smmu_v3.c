@@ -1257,8 +1257,8 @@ int arm_smmu_v3_init(void)
     ret = iommu_register_provider(&arm_smmu_v3_ops);
     if (ret && ret != -EEXIST)
         return ret;
-    kinfo("SMMUv3: DMA remapping at 0x%lx routes=%u SID bits=%u\n",
-          (unsigned long)base, g_smmu.route_count, g_smmu.sid_bits);
+    klog_event(KLOG_INFO, NULL, "SMMUv3: DMA remapping at 0x%lx routes=%u SID bits=%u\n",
+               (unsigned long)base, g_smmu.route_count, g_smmu.sid_bits);
     return 0;
 }
 #endif /* CONFIG_AARCH64 */

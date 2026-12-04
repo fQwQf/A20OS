@@ -24,6 +24,36 @@
  */
 static volatile int g_in_panic;
 
+void panic_console_printf(const char *fmt, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+
+    /* The desktop may own the only display on a machine without a UART. */
+#ifndef CONFIG_MCU
+    fbcon_resume();
+#endif
+    uart_puts(line);
+}
+
+static void panic_print_header(const char *fmt, va_list args, unsigned long caller) {
+    char reason[1024];
+    unsigned int cpu = cpu_current_id();
+
+    panic_console_printf("\n\n========== KERNEL PANIC ==========\n"
+                         "[PANIC] arch=%s cpu=%u caller=0x%lx\n",
+                         ARCH_NAME, cpu, caller);
+    vsnprintf(reason, sizeof(reason), fmt, args);
+    uart_puts(reason);
+    uart_puts("\n");
+
+    /* Keep the reason in the log after the direct console already has it. */
+    klog_record_only(KLOG_ERR, "[PANIC] arch=%s cpu=%u\n", ARCH_NAME, cpu);
+    klog_record_only(KLOG_ERR, "[PANIC] %s\n", reason);
+}
+
 static void panic_halt_quiet(const char *why) {
     uart_puts("\n[PANIC] ");
     uart_puts(why);
@@ -40,8 +70,7 @@ NORETURN void panic(const char *fmt, ...) {
     if (__atomic_exchange_n(&g_in_panic, 1, __ATOMIC_ACQ_REL))
         panic_halt_quiet("recursive/secondary panic");
 
-    /* Capture the cheap, arch-independent context first: these builtins and
-     * the CSR reads below must happen before printf runs arbitrary code. */
+    /* Capture the caller and its stack before entering the dump path. */
     void *caller = __builtin_return_address(0);
     uint64_t fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
     /* No portable sp builtin exists; the address of a local approximates it
@@ -52,18 +81,10 @@ NORETURN void panic(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
 
-    /* If a compositor owns the scanout, take it back so the panic is visible
-     * on a machine with no COM1. */
-#ifndef CONFIG_MCU
-    fbcon_resume();
-#endif
-    uart_puts("\n\n========== KERNEL PANIC ==========\n");
-    vprintf(fmt, args);
+    panic_print_header(fmt, args, (unsigned long)(uintptr_t)caller);
     va_end(args);
-    printf("\n");
 
     /* Generic context — identical output on every arch/board. */
-    printf("[PANIC] arch=%s cpu=%u\n", ARCH_NAME, cpu_current_id());
     task_t *cur = proc_current();
     if (cur && arch_is_kernel_address(cur))
         printf("[PANIC] task: pid=%d name=%s state=%d\n",

@@ -216,7 +216,7 @@ static void uart_link_down(a20_clx_uart_link_t *l, uint64_t now_ticks) {
         a20_clx_put_le16(nh, l->peer_addr);
         if (l->event_handler)
             l->event_handler(l->event_userdata, nh, 2, 0);
-        kinfo("cluster-uart: link %d DOWN\n", l->id);
+        klog_event(KLOG_INFO, NULL, "cluster-uart: link %d DOWN\n", l->id);
     }
 }
 
@@ -226,8 +226,8 @@ static void uart_link_up(a20_clx_uart_link_t *l, uint16_t peer_addr,
         (l->state != A20_CLX_UART_L_UP && l->state != A20_CLX_UART_L_SUSPECT);
 
     if (l->peer_addr != peer_addr)
-        kinfo("cluster-uart: link %d peer short addr 0x%04x\n", l->id,
-              peer_addr);
+        klog_event(KLOG_INFO, NULL, "cluster-uart: link %d peer short addr 0x%04x\n", l->id,
+                   peer_addr);
     l->peer_addr = peer_addr;
     memcpy(l->peer_node_id, peer_node_id, A20_CLX_NODE_ID_LEN);
     l->state = A20_CLX_UART_L_UP;
@@ -240,7 +240,7 @@ static void uart_link_up(a20_clx_uart_link_t *l, uint16_t peer_addr,
     a20_clx_put_le16(nh, l->peer_addr);
     if (was_down && l->event_handler)
         l->event_handler(l->event_userdata, nh, 2, 1);
-    kinfo("cluster-uart: link %d UP addr=0x%04x\n", l->id, peer_addr);
+    klog_event(KLOG_INFO, NULL, "cluster-uart: link %d UP addr=0x%04x\n", l->id, peer_addr);
 }
 
 /* ------------------------------------------------------------------ */
@@ -448,7 +448,7 @@ static void uart_on_pong(a20_clx_uart_link_t *l, const uint8_t *frame) {
     l->pings_missed = 0;
     if (l->state == A20_CLX_UART_L_SUSPECT) {
         l->state = A20_CLX_UART_L_UP; /* 02 §6: "SUSPECT --收PONG--> UP" */
-        kinfo("cluster-uart: link %d SUSPECT->UP\n", l->id);
+        klog_event(KLOG_INFO, NULL, "cluster-uart: link %d SUSPECT->UP\n", l->id);
     }
     l->c.rx_frames++;
 }
@@ -584,7 +584,7 @@ static void uart_tick(a20_clx_uart_link_t *l, uint64_t now) {
                 if (l->state == A20_CLX_UART_L_UP &&
                     l->pings_missed >= A20_CLX_UART_HELLO_RETRIES) {
                     l->state = A20_CLX_UART_L_SUSPECT;
-                    kinfo("cluster-uart: link %d UP->SUSPECT\n", l->id);
+                    klog_event(KLOG_INFO, NULL, "cluster-uart: link %d UP->SUSPECT\n", l->id);
                 }
             }
             now_us = uart_now_us();

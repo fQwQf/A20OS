@@ -109,7 +109,7 @@ static int sdhci_probe(device_t *dev) {
     if (p->prepared)
         rc = sdhci_card_initialize(&p->host);
     if (rc) {
-        kwarn("[SDHCI] %s: SD initialization failed: %d\n", dev->name, rc);
+        klog_event(KLOG_WARN, "SDHCI", "%s: SD initialization failed: %d\n", dev->name, rc);
         return rc;
     }
     int read_only = fw_node_has_property(&dev->firmware_node, "read-only");
@@ -120,9 +120,9 @@ static int sdhci_probe(device_t *dev) {
 #ifdef CONFIG_STORAGE_READ_ONLY
     p->host.write_protected = 1;
 #endif
-    kinfo("[SDHCI] %s: %lu sectors, %u Hz, 1-bit PIO (no DMA)%s\n", dev->name,
-          (unsigned long)p->host.sectors, p->host.actual_hz,
-          p->host.write_protected ? ", read-only" : "");
+    klog_event(KLOG_INFO, "SDHCI", "%s: %lu sectors, %u Hz, 1-bit PIO (no DMA)%s\n", dev->name,
+               (unsigned long)p->host.sectors, p->host.actual_hz,
+               p->host.write_protected ? ", read-only" : "");
     return 0;
 }
 static int sdhci_remove(device_t *dev) {

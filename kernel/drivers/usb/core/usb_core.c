@@ -202,8 +202,8 @@ static int usb_disconnect_port(usb_hcd_t *hcd, unsigned port)
      * address can equal a number reserved by another HCD; observing that
      * number does not transfer ownership of its pool entry. */
     if (address_owned) usb_core_free_address(address);
-    kinfo("[USB] port %u disconnected: address=%u reclaimed, slot=%u released\n",
-          port, address, slot);
+    klog_event(KLOG_INFO, "USB", "port %u disconnected: address=%u reclaimed, slot=%u released\n",
+               port, address, slot);
     return 0;
 }
 
@@ -305,7 +305,7 @@ static int usb_enumerate_port_locked(usb_hcd_t *hcd, unsigned port)
     uint8_t speed;
     int r = ops->reset_port(hcd, port, &speed);
     if (r) {
-        kdebug("[USB] port %u reset failed: %d\n", port, r);
+        klog_event(KLOG_DEBUG, "USB", "port %u reset failed: %d\n", port, r);
         kfree(udev);
         return r < 0 ? r : -EIO;
     }
@@ -317,7 +317,7 @@ static int usb_enumerate_port_locked(usb_hcd_t *hcd, unsigned port)
     /* Provide a reservation for HCDs that assign addresses in software. */
     int address = usb_core_alloc_address();
     if (address < 0) {
-        kerr("[USB] port %u address pool exhausted\n", port);
+        klog_event(KLOG_ERR, "USB", "port %u address pool exhausted\n", port);
         kfree(udev);
         return address;
     }
@@ -348,13 +348,13 @@ static int usb_enumerate_port_locked(usb_hcd_t *hcd, unsigned port)
     /* Reported here rather than after descriptors are read: address reuse is a
      * property of the pool and the controller's slot, and a later failure must
      * still leave the assignment visible in the log. */
-    kinfo("[USB] port %u slot=%u address=%u\n", port, slot.hcd, slot.address);
+    klog_event(KLOG_INFO, "USB", "port %u slot=%u address=%u\n", port, slot.hcd, slot.address);
     mdelay(5);
 
     uint8_t buf[sizeof(usb_device_descriptor_t)];
     r = ops->get_descriptor(hcd, slot.hcd, USB_DT_DEVICE, 8, buf);
     if (r) {
-        kdebug("[USB] port %u device descriptor(8) failed: %d\n", port, r);
+        klog_event(KLOG_DEBUG, "USB", "port %u device descriptor(8) failed: %d\n", port, r);
         goto fail;
     }
     usb_device_descriptor_t *dd = (usb_device_descriptor_t *)buf;
@@ -363,7 +363,7 @@ static int usb_enumerate_port_locked(usb_hcd_t *hcd, unsigned port)
     if (max_packet && ops->update_ep0_mps) {
         r = ops->update_ep0_mps(hcd, slot.hcd, max_packet);
         if (r) {
-            kdebug("[USB] port %u EP0 MPS update failed: %d\n", port, r);
+            klog_event(KLOG_DEBUG, "USB", "port %u EP0 MPS update failed: %d\n", port, r);
             goto fail;
         }
     }
@@ -383,8 +383,9 @@ static int usb_enumerate_port_locked(usb_hcd_t *hcd, unsigned port)
     uint16_t total = (uint16_t)buf[2] | ((uint16_t)buf[3] << 8);
     if (buf[1] != USB_DT_CONFIG || buf[0] < sizeof(usb_config_descriptor_t) ||
         total < buf[0] || total > USB_CONTROL_MAX_LENGTH) {
-        kwarn("[USB] %04x:%04x port %u invalid config header: type=%u length=%u total=%u (limit=%u)\n",
-              vendor, product, port, buf[1], buf[0], total, USB_CONTROL_MAX_LENGTH);
+        klog_event(KLOG_WARN, "USB",
+                   "%04x:%04x port %u invalid config header: type=%u length=%u total=%u (limit=%u)\n",
+                   vendor, product, port, buf[1], buf[0], total, USB_CONTROL_MAX_LENGTH);
         r = total > USB_CONTROL_MAX_LENGTH ? -EMSGSIZE : -EINVAL;
         goto fail;
     }
@@ -418,8 +419,8 @@ static int usb_enumerate_port_locked(usb_hcd_t *hcd, unsigned port)
     if (r)
         goto fail;
 
-    kinfo("[USB] device %04x:%04x port=%u speed=%u ifaces=%u config_bytes=%u\n",
-          vendor, product, port, speed, udev->iface_count, total);
+    klog_event(KLOG_INFO, "USB", "device %04x:%04x port=%u speed=%u ifaces=%u config_bytes=%u\n",
+               vendor, product, port, speed, udev->iface_count, total);
 
     /* Publish interfaces; class drivers bind and finish setup in probe. */
     r = usb_publish_interfaces(udev);
@@ -432,8 +433,8 @@ fail: {
     int original = r < 0 ? r : -EIO;
     int cleanup = usb_disconnect_port(hcd, port);
     if (cleanup) {
-        kwarn("[USB] port %u setup failed: %d; cleanup failed: %d; context retained\n",
-              port, original, cleanup);
+        klog_event(KLOG_WARN, "USB", "port %u setup failed: %d; cleanup failed: %d; context retained\n",
+                   port, original, cleanup);
         return cleanup;
     }
     return original;
@@ -652,9 +653,9 @@ static void usb_scan_locked(void)
             if (r) {
                 ++failures;
                 *state = (*state & ~USB_PORT_ENUM_ATTEMPTS) | failures;
-                kwarn("[USB] port %u enumeration failed: %d (attempt %u/%u)%s\n",
-                      port, r, failures, USB_ENUM_MAX_ATTEMPTS,
-                      failures == USB_ENUM_MAX_ATTEMPTS ? "; waiting for disconnect" : "");
+                klog_event(KLOG_WARN, "USB", "port %u enumeration failed: %d (attempt %u/%u)%s\n",
+                           port, r, failures, USB_ENUM_MAX_ATTEMPTS,
+                           failures == USB_ENUM_MAX_ATTEMPTS ? "; waiting for disconnect" : "");
             }
         }
         usb_operations = operation.previous;

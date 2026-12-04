@@ -169,11 +169,11 @@ void virtio_mmio_enumerate(uintptr_t physical, int max_slots, int irq_base) {
         if (rc == -ENODEV)
             continue;
         if (rc < 0) {
-            kerr("[BUS] virtio-mmio slot %d discovery failed: %d\n", i, rc);
+            klog_event(KLOG_ERR, "BUS", "virtio-mmio slot %d discovery failed: %d\n", i, rc);
             break;
         }
         count += rc;
     }
-    kinfo("[BUS] virtio-mmio: found %d devices (physical=0x%lx irq_base=%d)\n",
-          count, (unsigned long)physical, irq_base);
+    klog_event(KLOG_INFO, "BUS", "virtio-mmio: found %d devices (physical=0x%lx irq_base=%d)\n",
+               count, (unsigned long)physical, irq_base);
 }

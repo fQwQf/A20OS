@@ -99,8 +99,8 @@ static int mount_boot_distro(int scheduled)
     uint64_t start = timer_get_ticks();
     int rc = mount_ramfs_distro();
     if (distro_storage_retryable(rc))
-        kinfo("[DISTRO] waiting for boot storage (%s probe %d)\n",
-              scheduled ? "scheduled" : "early", rc);
+        klog_event(KLOG_INFO, "DISTRO", "waiting for boot storage (%s probe %d)\n",
+                   scheduled ? "scheduled" : "early", rc);
     for (unsigned waited = 0; distro_storage_retryable(rc) &&
          waited < DISTRO_STORAGE_WAIT_MS &&
          timer_get_ticks() - start < MS_TO_TICKS(DISTRO_STORAGE_WAIT_MS);
@@ -137,9 +137,9 @@ static void a20_run_one_selftest(const char *name, int (*fn)(void))
     if (rc == -ENOSYS)
         return;
     if (rc == 0)
-        kinfo("[SELFTEST] %s: PASS\n", name);
+        klog_event(KLOG_INFO, "SELFTEST", "%s: PASS\n", name);
     else
-        kerr("[SELFTEST] %s: FAIL\n", name);
+        klog_event(KLOG_ERR, "SELFTEST", "%s: FAIL\n", name);
 }
 
 __attribute__((weak)) void a20_driver_boot_selftests(void) {
@@ -314,10 +314,10 @@ void kernel_main(void) {
             /* A firmware quirk must leave a boot log rather than a panic
              * before the persistent log is even mounted.  The board/static
              * fallback below still gets a chance to publish devices. */
-            kerr("[ACPI] namespace initialization failed; continuing\n");
+            klog_event(KLOG_ERR, "ACPI", "namespace initialization failed; continuing\n");
         } else if (!fw_node_valid(&boot_context_get()->hardware_root) &&
                    boot_context_set_hardware_root(&acpi_root) < 0) {
-            kerr("[ACPI] cannot publish hardware root; continuing\n");
+            klog_event(KLOG_ERR, "ACPI", "cannot publish hardware root; continuing\n");
         }
     }
 #endif
@@ -327,8 +327,8 @@ void kernel_main(void) {
     const fw_node_t *hardware = &boot_context_get()->hardware_root;
     if (fw_node_valid(hardware)) {
         if (firmware_device_enumerate(hardware) < 0)
-            kerr("[FIRMWARE] enumeration incomplete; continuing with "
-                 "already-discovered devices\n");
+            klog_event(KLOG_ERR, "FIRMWARE",
+                       "enumeration incomplete; continuing with already-discovered devices\n");
     } else if (current_board && current_board->enumerate_devices) {
         current_board->enumerate_devices();
         printf("[INIT] Static board fallback devices enumerated (%s)\n",
@@ -388,13 +388,13 @@ void kernel_main(void) {
      * the pre-mount evidence even if a USB read prevents /extra from mounting. */
     if (klog_mode() == KLOG_MODE_ESP) {
         mount_persistent_log();
-        kinfo("[INIT] probing desktop root\n");
+        klog_event(KLOG_INFO, "INIT", "probing desktop root\n");
         klog_disk_sync();
     }
     int distro_rc = mount_boot_distro(0);
     boot_distro_needs_retry = distro_storage_retryable(distro_rc);
     if (distro_rc && !boot_distro_needs_retry)
-        kwarn("[DISTRO] desktop root unavailable (%d); starting RAM shell\n", distro_rc);
+        klog_event(KLOG_WARN, "DISTRO", "desktop root unavailable (%d); starting RAM shell\n", distro_rc);
     if (!boot_distro_needs_retry && klog_mode() != KLOG_MODE_ESP)
         mount_persistent_log();
 #else
@@ -454,10 +454,10 @@ void kernel_main(void) {
     if (ret < 0)
         panic("Failed to create init_kthread");
     if (proc_alloc(oom_kswapd_thread) < 0)
-        kerr("[KSWAPD] failed to spawn background reclaimer\n");
+        klog_event(KLOG_ERR, "KSWAPD", "failed to spawn background reclaimer\n");
 #if CONFIG_KLOG_PERSISTENT
     if (klog_disk_ready() && proc_alloc(klog_disk_thread) < 0)
-        kerr("[LOG] failed to spawn persistent log writer\n");
+        klog_event(KLOG_ERR, "LOG", "failed to spawn persistent log writer\n");
 #endif
     /* Cluster subsystem self-check (docs/zh/cluster/03-kernel-impl.md §5.6):
      * inert unless the command line carries clxselftest=1; costs one
@@ -551,13 +551,13 @@ void init_kthread(void) {
          * before looking up runtime driver packages or launching PID 1. */
         int rc = mount_boot_distro(1);
         if (rc)
-            kwarn("[DISTRO] desktop root unavailable (%d); starting RAM shell\n", rc);
+            klog_event(KLOG_WARN, "DISTRO", "desktop root unavailable (%d); starting RAM shell\n", rc);
         if (klog_mode() != KLOG_MODE_ESP) {
             mount_persistent_log();
             klog_disk_mark_ready();
 #if CONFIG_KLOG_PERSISTENT && !defined(CONFIG_COOPERATIVE_BOOT)
             if (klog_disk_ready() && proc_alloc(klog_disk_thread) < 0)
-                kerr("[LOG] failed to spawn persistent log writer\n");
+                klog_event(KLOG_ERR, "LOG", "failed to spawn persistent log writer\n");
 #endif
         }
     }

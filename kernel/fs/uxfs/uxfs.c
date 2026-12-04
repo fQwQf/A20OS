@@ -437,9 +437,9 @@ static int uxfs_lifetime_close(uxfs_sb_t *sb, uint64_t ino, uint64_t token,
         resp.opcode == UFS_OP_CLOSE && acked)
         *acked = 1;
 #ifdef CONFIG_UFS_CLOSE_TOKEN_SHUTDOWN_TRACE
-    kinfo("[UFS-CT-TRACE] rpc CLOSE ino=%lu sent=%d acked=%d status=%d out2=%lu\n",
-          (unsigned long)ino, request_sent ? *request_sent : -1,
-          acked ? *acked : -1, rc, (unsigned long)resp.out2);
+    klog_event(KLOG_INFO, "UFS-CT-TRACE", "rpc CLOSE ino=%lu sent=%d acked=%d status=%d out2=%lu\n",
+               (unsigned long)ino, request_sent ? *request_sent : -1,
+               acked ? *acked : -1, rc, (unsigned long)resp.out2);
 #endif
     return rc;
 }
@@ -465,9 +465,9 @@ static int uxfs_lifetime_close_confirm(uxfs_sb_t *sb, uint64_t ino,
         resp.opcode == UFS_OP_CLOSE_CONFIRM && acked)
         *acked = 1;
 #ifdef CONFIG_UFS_CLOSE_TOKEN_SHUTDOWN_TRACE
-    kinfo("[UFS-CT-TRACE] rpc CONFIRM ino=%lu sent=%d acked=%d status=%d\n",
-          (unsigned long)ino, request_sent ? *request_sent : -1,
-          acked ? *acked : -1, rc);
+    klog_event(KLOG_INFO, "UFS-CT-TRACE", "rpc CONFIRM ino=%lu sent=%d acked=%d status=%d\n",
+               (unsigned long)ino, request_sent ? *request_sent : -1,
+               acked ? *acked : -1, rc);
 #endif
     return rc;
 }
@@ -1115,7 +1115,7 @@ static int ops_ns_shutdown_rpc(void *sb, uint64_t dl, int *retry_safe)
 }
 static void ops_ns_mount_log(const char *path, int block_index)
 {
-    kinfo("[UXFS] mounted user filesystem at %s (block=%d)\n", path, block_index);
+    klog_event(KLOG_INFO, "UXFS", "mounted user filesystem at %s (block=%d)\n", path, block_index);
 }
 
 static const struct a20_uxfs_ns g_uxfs_ns = {
@@ -1255,12 +1255,12 @@ static int ops_lc_lifetime_close_confirm(void *sb, uint64_t ino, uint64_t token,
 static void ops_lc_trace(void *vf, void *fc)
 {
 #ifdef CONFIG_UFS_CLOSE_TOKEN_SHUTDOWN_TRACE
-    kinfo("[UFS-CT-TRACE] uxfs_fclose vf=%lu ino=%lu accepted=%u confirm=%u token_cap=%u\n",
-          (unsigned long)((vfile_t *)vf)->identity,
-          (unsigned long)((uxfs_fctx_t *)fc)->ino,
-          (unsigned)((uxfs_fctx_t *)fc)->close_accepted,
-          (unsigned)((uxfs_fctx_t *)fc)->close_confirm_mode,
-          (unsigned)((vfile_t *)vf)->close_token_capable);
+    klog_event(KLOG_INFO, "UFS-CT-TRACE", "uxfs_fclose vf=%lu ino=%lu accepted=%u confirm=%u token_cap=%u\n",
+               (unsigned long)((vfile_t *)vf)->identity,
+               (unsigned long)((uxfs_fctx_t *)fc)->ino,
+               (unsigned)((uxfs_fctx_t *)fc)->close_accepted,
+               (unsigned)((uxfs_fctx_t *)fc)->close_confirm_mode,
+               (unsigned)((vfile_t *)vf)->close_token_capable);
 #else
     (void)vf;
     (void)fc;

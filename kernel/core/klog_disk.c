@@ -198,7 +198,7 @@ int klog_disk_attach(const char *dir) {
     g_boot_vf = vfs_get_file_ref(fd);
     vfs_close(fd);
     if (!g_boot_vf) {
-        kerr("[LOG] boot file reference failed\n");
+        klog_event(KLOG_ERR, "LOG", "boot file reference failed\n");
         return -ENOMEM;
     }
     g_storage = klog_file_storage(g_boot_vf);
@@ -210,7 +210,7 @@ int klog_disk_attach(const char *dir) {
         vfs_close(fd);
     }
     if (!g_current_vf)
-        kerr("[LOG] CURRENT file reference failed\n");
+        klog_event(KLOG_ERR, "LOG", "CURRENT file reference failed\n");
 
     /* Explain the files to a person who pulls the stick and mounts it on a
      * machine that has never heard of A20OS. */

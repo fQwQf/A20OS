@@ -175,7 +175,7 @@ void a20_pager_vmo_wake(struct vmo *vmo)
     unsigned woke = wait_queue_wake_all(&vmo->faulters, 0, PROC_WAKE_EVENT);
 #ifdef CONFIG_VMO_PAGER_TEST
     if (woke)
-        kinfo("PAGER_CLOSE_WAKE: waiters=%u\n", woke);
+        klog_event(KLOG_INFO, NULL, "PAGER_CLOSE_WAKE: waiters=%u\n", woke);
 #else
     (void)woke;
 #endif

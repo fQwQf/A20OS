@@ -34,8 +34,8 @@ static int wifi_service_event(void *context, unsigned service, const void *packe
         int rc = wcn7850_wmi_receive(&state->wmi, packet, length);
         const uint8_t *p = packet;
         if (rc && rc != -EAGAIN && length >= 4)
-            kwarn("[SURFACE-WCN] WMI RX event=0x%x bytes=%u rc=%d\n",
-                  p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16, (unsigned)length, rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "WMI RX event=0x%x bytes=%u rc=%d\n",
+                       p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16, (unsigned)length, rc);
         if (!rc && length >= 4 && p[0] == 6 && p[1] == 0x70 && !p[2])
             rc = wcn7850_tx_management_event(&state->tx, packet, length);
         if (!rc)
@@ -46,9 +46,10 @@ static int wifi_service_event(void *context, unsigned service, const void *packe
         return -EPROTO;
     int rc = wcn7850_htt_receive(&state->htt, packet, length);
     if (rc)
-        kwarn("[SURFACE-WCN] HTT RX rejected type=%d bytes=%u version_sent=%u version_ready=%u rc=%d\n",
-              length ? (int)*(const uint8_t *)packet : -1, (unsigned)length,
-              state->htt.version_sent, state->htt.version_ready, rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "HTT RX rejected type=%d bytes=%u version_sent=%u version_ready=%u rc=%d\n",
+                   length ? (int)*(const uint8_t *)packet : -1, (unsigned)length,
+                   state->htt.version_sent, state->htt.version_ready, rc);
     return rc;
 }
 
@@ -185,7 +186,8 @@ int wcn7850_runtime_poll(struct wcn7850_runtime *state, const char **stage)
                         rc = wcn7850_service_bind(state->dev, &state->wmi, &state->htt, &state->tx, &state->reo, state->platform_mac);
                         if (!rc) {
                             if (state->service_deadline)
-                                kinfo("[SURFACE-WCN] station transport bound after HTT configuration\n");
+                                klog_event(KLOG_INFO, "SURFACE-WCN",
+                                           "station transport bound after HTT configuration\n");
                             state->recovery_attempts = 0;
                             state->service_deadline = 0;
                         }

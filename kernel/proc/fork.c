@@ -168,8 +168,8 @@ uint32_t a20_clone_weight_for_nice(int nice)
 void a20_clone_notify_begin(int parent_pid, uint64_t flags)
 {
 #ifdef CONFIG_COOPERATIVE_BOOT
-    kinfo("[PROC] clone begin: parent=%d flags=0x%lx\n",
-          parent_pid, (unsigned long)flags);
+    klog_event(KLOG_INFO, "PROC", "clone begin: parent=%d flags=0x%lx\n",
+               parent_pid, (unsigned long)flags);
 #else
     (void)parent_pid;
     (void)flags;
@@ -179,8 +179,8 @@ void a20_clone_notify_begin(int parent_pid, uint64_t flags)
 void a20_clone_notify_ready(task_t *t, int child_pid, uint64_t flags)
 {
 #ifdef CONFIG_COOPERATIVE_BOOT
-    kinfo("[PROC] clone runnable: child=%d kstack=0x%lx\n",
-          child_pid, (unsigned long)t->kstack);
+    klog_event(KLOG_INFO, "PROC", "clone runnable: child=%d kstack=0x%lx\n",
+               child_pid, (unsigned long)t->kstack);
     if (!(flags & CLONE_VFORK))
         proc_yield();
 #else

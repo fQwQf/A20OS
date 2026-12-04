@@ -531,7 +531,7 @@ static int map_segment(mm_struct_t *mm, pt_root_t *pgdir,
         int nr = vfs_pread(src->fd.fd, (void *)(uintptr_t)va, filesz,
                            src->fd.offset);
         if (nr != (int)filesz)
-            kerr("[ELF] short read: %d/%lu\n", nr, (unsigned long)filesz);
+            klog_event(KLOG_ERR, "ELF", "short read: %d/%lu\n", nr, (unsigned long)filesz);
         if (nr < 0) return nr;
     }
     if (memsz > filesz) {
@@ -610,8 +610,8 @@ static int map_segment(mm_struct_t *mm, pt_root_t *pgdir,
                     if (nr < 0) { frame_free(frame); return nr; }
                     if ((uint64_t)nr != to_copy) {
                         frame_free(frame);
-                        kerr("[ELF] short segment read: %d/%lu\n", nr,
-                             (unsigned long)to_copy);
+                        klog_event(KLOG_ERR, "ELF", "short segment read: %d/%lu\n", nr,
+                                   (unsigned long)to_copy);
                         return -ENOEXEC;
                     }
                     memcpy((char *)frame + copy_off, tmp, (size_t)nr);
@@ -1315,8 +1315,8 @@ static int elf_native_abi_available(int is_native, const char *path)
 #else
     if (!is_native)
         return 0;
-    kinfo("[ELF] Native ABI image rejected by ABI=linux kernel: %s\n",
-          path ? path : "(unknown)");
+    klog_event(KLOG_INFO, "ELF", "Native ABI image rejected by ABI=linux kernel: %s\n",
+               path ? path : "(unknown)");
     return -ENOEXEC;
 #endif
 }

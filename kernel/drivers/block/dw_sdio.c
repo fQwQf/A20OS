@@ -444,9 +444,9 @@ static int sdio_card_init(sdio_priv_t *p, unsigned fifo_depth) {
     if (rc)
         return rc;
     p->ready = 1;
-    kinfo("[DW-SDIO] Card ready, RCA=0x%x, sectors=%lu, SD %s, 1-bit PIO\n",
-          p->rca, (unsigned long)p->sectors,
-          p->block_addressed ? "HC/XC" : "SC");
+    klog_event(KLOG_INFO, "DW-SDIO", "Card ready, RCA=0x%x, sectors=%lu, SD %s, 1-bit PIO\n",
+               p->rca, (unsigned long)p->sectors,
+               p->block_addressed ? "HC/XC" : "SC");
     return 0;
 }
 
@@ -685,8 +685,8 @@ static int sdio_probe(device_t *dev) {
         return p->irq;
     rc = sdio_card_init(p, depth);
     if (rc) {
-        kinfo("[DW-SDIO] '%s' card initialization failed (%d)\n", dev->name,
-              rc);
+        klog_event(KLOG_INFO, "DW-SDIO", "'%s' card initialization failed (%d)\n", dev->name,
+                   rc);
         return rc;
     }
     int read_only = fw_node_has_property(&dev->firmware_node, "read-only");
@@ -706,8 +706,8 @@ static int sdio_probe(device_t *dev) {
                        SDIO_INT_UNMASK | DATA_ERRORS | INT_RTO | INT_RCRC |
                            INT_RE);
     }
-    kinfo("[DW-SDIO] '%s' %s completion\n", dev->name,
-          p->irq_registered ? "IRQ" : "polling");
+    klog_event(KLOG_INFO, "DW-SDIO", "'%s' %s completion\n", dev->name,
+               p->irq_registered ? "IRQ" : "polling");
     return 0;
 }
 static int sdio_remove(device_t *dev) {

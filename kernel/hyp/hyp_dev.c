@@ -94,8 +94,8 @@ static void hyp_dev_note_unknown(uint64_t gpa, int len)
      * device that does not exist says so once in a while instead of never --
      * and never often enough to drown the console the smoke reads. */
     if ((n + 1) % HYP_RAZ_LOG_EVERY == 0)
-        kwarn("hyp: guest MMIO at %lx x%lu times (no model)\n",
-              (unsigned long)gpa, (unsigned long)((n + 1) / HYP_RAZ_LOG_EVERY));
+        klog_event(KLOG_WARN, NULL, "[WARN] hyp: guest MMIO at %lx x%lu times (no model)\n",
+                   (unsigned long)gpa, (unsigned long)((n + 1) / HYP_RAZ_LOG_EVERY));
 }
 
 /* The complement of note_unknown's cadence, for the one address range that is
@@ -110,10 +110,10 @@ static void hyp_dev_note_above_window(hyp_vm_t *vm, uint64_t gpa, int len)
 {
     if (__atomic_exchange_n(&vm->above_window_logged, 1, __ATOMIC_RELAXED))
         return;
-    kwarn("hyp: guest access above RAM window: gpa=%lx len=%d "
-          "window=%lx..%lx\n",
-          (unsigned long)gpa, len, (unsigned long)vm->ram_base,
-          (unsigned long)(vm->ram_base + vm->ram_size));
+    klog_event(KLOG_WARN, NULL, "[WARN] hyp: guest access above RAM window: gpa=%lx len=%d "
+               "window=%lx..%lx\n",
+               (unsigned long)gpa, len, (unsigned long)vm->ram_base,
+               (unsigned long)(vm->ram_base + vm->ram_size));
 }
 
 /* ---- guest console: byte count and marker match ---- */

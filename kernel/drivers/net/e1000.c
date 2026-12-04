@@ -191,8 +191,8 @@ static void e1000_poll_mode_init(void)
             memcmp(p, key, sizeof(key) - 1) == 0) {
             const char *v = p + sizeof(key) - 1;
             e1000_force_poll = (*v == '1' || *v == 'y' || *v == 'Y');
-            kinfo("[E1000] a20.e1000.poll=%s -> %s data plane\n", v,
-                  e1000_force_poll ? "forced polling" : "interrupt");
+            klog_event(KLOG_INFO, "E1000", "a20.e1000.poll=%s -> %s data plane\n", v,
+                       e1000_force_poll ? "forced polling" : "interrupt");
         }
         p = tok_end;
     }
@@ -420,8 +420,8 @@ static int e1000_alloc_rings(e1000_device_t *nic, device_t *dev)
     struct driver_dma_buffer *ring_dma;
     int rc = driver_dma_buffer_create(dev, size, 64, &ring_dma);
     if (rc) {
-        kinfo("[E1000] no DMA memory for %u-entry rings (%zu bytes): %d\n",
-              (unsigned)E1000_RING_SIZE, size, rc);
+        klog_event(KLOG_INFO, "E1000", "no DMA memory for %u-entry rings (%zu bytes): %d\n",
+                   (unsigned)E1000_RING_SIZE, size, rc);
         return rc;
     }
     void *raw = driver_dma_buffer_data(ring_dma);
@@ -566,9 +566,9 @@ static void e1000_poll(device_t *dev)
         nic->irq_vec_reported = 1;
     spin_unlock_irqrestore(&nic->lock, flags);
     if (report) {
-        kinfo("[E1000] MSI-X vectors carried traffic: v%d=%llu v%d=%llu\n",
-              base, (unsigned long long)rx_irqs,
-              base + 1, (unsigned long long)tx_irqs);
+        klog_event(KLOG_INFO, "E1000", "MSI-X vectors carried traffic: v%d=%llu v%d=%llu\n",
+                   base, (unsigned long long)rx_irqs,
+                   base + 1, (unsigned long long)tx_irqs);
     }
 }
 
@@ -747,8 +747,8 @@ static int e1000_recv(device_t *dev, void *buffer, size_t max_length)
         nic->rx_multi_desc++;
         if (!nic->rx_multi_reported) {
             nic->rx_multi_reported = 1;
-            kinfo("[E1000] first frame reassembled from %u descriptors (buf=%u)\n",
-                  walked, (unsigned)E1000_BUF_SIZE);
+            klog_event(KLOG_INFO, "E1000", "first frame reassembled from %u descriptors (buf=%u)\n",
+                       walked, (unsigned)E1000_BUF_SIZE);
         }
     }
 
@@ -787,7 +787,7 @@ static int e1000_msix_setup(device_t *dev, e1000_device_t *nic)
 
     int r = pci_msix_enable(dev, 2);
     if (r) {
-        kinfo("[E1000] MSI-X unavailable (%d); using legacy interrupts\n", r);
+        klog_event(KLOG_INFO, "E1000", "MSI-X unavailable (%d); using legacy interrupts\n", r);
         return r;
     }
 
@@ -823,8 +823,8 @@ static void e1000_msix_program_ivar(e1000_device_t *nic)
         ((E1000_IVAR_ENTRY_VALID | 1U) << E1000_IVAR_TXQ0_SHIFT) |
         ((E1000_IVAR_ENTRY_VALID | 0U) << E1000_IVAR_OTHER_SHIFT);
     e1000_write(nic, E1000_IVAR, ivar);
-    kinfo("[E1000] MSI-X IVAR: rxq0->v%d txq0->v%d other->v%d\n",
-          nic->msix_base, nic->msix_base + 1, nic->msix_base);
+    klog_event(KLOG_INFO, "E1000", "MSI-X IVAR: rxq0->v%d txq0->v%d other->v%d\n",
+               nic->msix_base, nic->msix_base + 1, nic->msix_base);
 }
 
 /* Unmask both table entries.  Called from request_irq()'s success path, which
@@ -834,8 +834,8 @@ static void e1000_msix_commit(device_t *dev, e1000_device_t *nic)
     for (int i = 0; i < nic->msix_vectors; i++)
         pci_msix_set_vector_mask(dev, (unsigned)i, 0);
     (void)pci_msix_commit(dev);
-    kinfo("[E1000] MSI-X enabled on vectors %d..%d\n",
-          nic->msix_base, nic->msix_base + nic->msix_vectors - 1);
+    klog_event(KLOG_INFO, "E1000", "MSI-X enabled on vectors %d..%d\n",
+               nic->msix_base, nic->msix_base + nic->msix_vectors - 1);
 }
 
 static void e1000_msix_teardown(device_t *dev, e1000_device_t *nic)
@@ -886,7 +886,7 @@ static void e1000_itr_init(device_t *dev, e1000_device_t *nic)
         units = 0x7FFFU;
     e1000_write(nic, E1000_ITR, (units << 1) | 1U);
     nic->itr_us = units * 1024U;
-    kinfo("[E1000] 82574L: interrupt throttle %u us\n", (unsigned)nic->itr_us);
+    klog_event(KLOG_INFO, "E1000", "82574L: interrupt throttle %u us\n", (unsigned)nic->itr_us);
 }
 
 /* Called after drv_priv is published and device causes are masked.  A forced
@@ -896,7 +896,7 @@ static void e1000_setup_interrupts(device_t *dev, e1000_device_t *nic)
 {
     /* Keep the line free throughout a forced-polling run. */
     if (e1000_force_poll)
-        kinfo("[E1000] a20.e1000.poll=1: skipping vector setup\n");
+        klog_event(KLOG_INFO, "E1000", "a20.e1000.poll=1: skipping vector setup\n");
     /* Prefer message-signalled interrupts: the table entries are programmed
      * and left masked, so nothing can arrive before the handlers below exist.
      * A device that cannot describe its table keeps the shared INTx line, and
@@ -910,8 +910,8 @@ static void e1000_setup_interrupts(device_t *dev, e1000_device_t *nic)
         for (int i = 0; i < nic->msix_vectors; i++) {
             uint32_t line = (uint32_t)(nic->msix_base + i);
             if (request_irq(line, e1000_irq_handler, 0, dev) != 0) {
-                kinfo("[E1000] vector %d not reservable; using legacy "
-                      "interrupts\n", line);
+                klog_event(KLOG_INFO, "E1000", "vector %d not reservable; using legacy "
+                           "interrupts\n", line);
                 /* Earlier table entries already have handlers. Remove them
                  * before tearing down the vector allocation and falling back. */
                 for (int installed = 0; installed < i; installed++)
@@ -958,8 +958,8 @@ static void e1000_setup_interrupts(device_t *dev, e1000_device_t *nic)
                 nic->irq = irq;
                 __atomic_store_n(&nic->irq_registered, 1, __ATOMIC_RELEASE);
             } else {
-                kinfo("[E1000] IRQ %d registration failed; using polling\n",
-                      irq);
+                klog_event(KLOG_INFO, "E1000", "IRQ %d registration failed; using polling\n",
+                           irq);
             }
         }
     }

@@ -16,7 +16,7 @@ int amd_iommu_firmware_report(const acpi_context_t *context) {
     acpi_table_t table;
     int ret = acpi_table_find(context, "IVRS", 0, &table);
     if (ret == ACPI_NOT_FOUND) {
-        kinfo("AMDVI: IVRS absent; driver_enabled=0\n");
+        klog_event(KLOG_INFO, NULL, "AMDVI: IVRS absent; driver_enabled=0\n");
         return ret;
     }
     if (ret)
@@ -24,7 +24,7 @@ int amd_iommu_firmware_report(const acpi_context_t *context) {
     acpi_ivrs_iterator_t it;
     ret = acpi_ivrs_begin(&table, &it);
     if (ret) {
-        kerr("AMDVI: IVRS rejected status=%d; driver_enabled=0\n", ret);
+        klog_event(KLOG_ERR, NULL, "[ERR] AMDVI: IVRS rejected status=%d; driver_enabled=0\n", ret);
         acpi_table_release(context, &table);
         return ret;
     }
@@ -34,18 +34,18 @@ int amd_iommu_firmware_report(const acpi_context_t *context) {
         acpi_ivrs_hardware_t h;
         if (!acpi_ivrs_hardware(&block, &h)) {
             hardware++;
-            kinfo("AMDVI: IVHD type=0x%x segment=%u requester=0x%x base=0x%lx "
-                  "cap=0x%x\n",
-                  h.type, h.segment, h.device_id, (unsigned long)h.base,
-                  h.capability);
+            klog_event(KLOG_INFO, NULL, "AMDVI: IVHD type=0x%x segment=%u requester=0x%x base=0x%lx "
+                       "cap=0x%x\n",
+                       h.type, h.segment, h.device_id, (unsigned long)h.base,
+                       h.capability);
         } else if (block.type >= 0x20 && block.type <= 0x22)
             memory++;
         else
             unknown++;
     }
-    kinfo("AMDVI: IVRS revision=%u hardware_records=%u memory_records=%u "
-          "unknown_blocks=%u driver_enabled=0\n",
-          table.data[8], hardware, memory, unknown);
+    klog_event(KLOG_INFO, NULL, "AMDVI: IVRS revision=%u hardware_records=%u memory_records=%u "
+               "unknown_blocks=%u driver_enabled=0\n",
+               table.data[8], hardware, memory, unknown);
     acpi_table_release(context, &table);
     return 0;
 }
@@ -103,7 +103,7 @@ int amd_iommu_pci_report(const acpi_context_t *context) {
     size_t count = 0;
     ret = acpi_ivrs_unit_count(&table, &count);
     if (ret) {
-        kerr("AMDVI: unit policy rejected status=%d; driver_enabled=0\n", ret);
+        klog_event(KLOG_ERR, NULL, "[ERR] AMDVI: unit policy rejected status=%d; driver_enabled=0\n", ret);
         acpi_table_release(context, &table);
         return ret;
     }
@@ -125,25 +125,25 @@ int amd_iommu_pci_report(const acpi_context_t *context) {
             arch_device_unmap_mmio(mapping.address, 0x4000);
         if (status) {
             failed++;
-            kerr("AMDVI: PCI probe segment=%u requester=0x%x type=0x%x "
-                 "status=%d; driver_enabled=0\n",
-                 hardware.segment, hardware.device_id, hardware.type, status);
+            klog_event(KLOG_ERR, NULL, "[ERR] AMDVI: PCI probe segment=%u requester=0x%x type=0x%x "
+                       "status=%d; driver_enabled=0\n",
+                       hardware.segment, hardware.device_id, hardware.type, status);
             continue;
         }
         verified++;
-        kinfo("AMDVI: PCI unit segment=%u requester=0x%x type=0x%x "
-              "mmio_enabled=%u registers_read=%u revision_quirk=%u pa_bits=%u "
-              "va_bits=%u "
-              "aperture=0x%lx control=0x%lx efr=0x%lx\n",
-              snapshot.segment, snapshot.requester, hardware.type,
-              snapshot.mmio_enabled, snapshot.registers_read,
-              snapshot.revision_quirk, snapshot.physical_bits,
-              snapshot.virtual_bits, (unsigned long)snapshot.register_size,
-              (unsigned long)snapshot.control, (unsigned long)snapshot.efr);
+        klog_event(KLOG_INFO, NULL, "AMDVI: PCI unit segment=%u requester=0x%x type=0x%x "
+                   "mmio_enabled=%u registers_read=%u revision_quirk=%u pa_bits=%u "
+                   "va_bits=%u "
+                   "aperture=0x%lx control=0x%lx efr=0x%lx\n",
+                   snapshot.segment, snapshot.requester, hardware.type,
+                   snapshot.mmio_enabled, snapshot.registers_read,
+                   snapshot.revision_quirk, snapshot.physical_bits,
+                   snapshot.virtual_bits, (unsigned long)snapshot.register_size,
+                   (unsigned long)snapshot.control, (unsigned long)snapshot.efr);
     }
-    kinfo("AMDVI: PCI discovery units=%lu verified=%lu failed=%lu "
-          "driver_enabled=0\n",
-          (unsigned long)count, (unsigned long)verified, (unsigned long)failed);
+    klog_event(KLOG_INFO, NULL, "AMDVI: PCI discovery units=%lu verified=%lu failed=%lu "
+               "driver_enabled=0\n",
+               (unsigned long)count, (unsigned long)verified, (unsigned long)failed);
     acpi_table_release(context, &table);
     driver_discovery_end();
     return ret ? ret : failed ? -EIO : 0;

@@ -200,7 +200,7 @@ static int spawn_native_service(const char *path, struct device *device,
 
     proc_publish_deferred_task(task);
     proc_put(task);
-    kinfo("[DRIVERMGR] spawned user-service driver '%s' pid=%d\n", path, pid);
+    klog_event(KLOG_INFO, "DRIVERMGR", "spawned user-service driver '%s' pid=%d\n", path, pid);
     return pid;
 }
 

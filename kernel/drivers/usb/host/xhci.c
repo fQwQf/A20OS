@@ -784,23 +784,23 @@ static int xhci_wait_event(xhci_controller_t *xhci, uint8_t wanted_type,
         uint32_t now_sts = xhci_read32(xhci->op, XHCI_USBSTS);
         if (!xhci->fatal_logged) {
             xhci->fatal_logged = 1;
-            kerr("[XHCI] FATAL identity: mmio=0x%llx pci_cmd=0x%x "
-                 "ports=%u slots=%u irq=%d start_sts=0x%x now_sts=0x%x "
-                 "wanted=%u\n",
-                 (unsigned long long)xhci->cap, xhci->pci_command,
-                 xhci->max_ports, xhci->max_slots, xhci->irq,
-                 xhci->start_sts, now_sts, wanted_type);
-            kerr("[XHCI] FATAL irq: msi=%u/%u msix=%u/%u intx=%u\n",
-                 xhci->msi_present, xhci->msi_enabled,
-                 xhci->msix_present, xhci->msix_enabled,
-                 xhci->irq_registered);
+            klog_event(KLOG_ERR, "XHCI", "FATAL identity: mmio=0x%llx pci_cmd=0x%x "
+                       "ports=%u slots=%u irq=%d start_sts=0x%x now_sts=0x%x "
+                       "wanted=%u\n",
+                       (unsigned long long)xhci->cap, xhci->pci_command,
+                       xhci->max_ports, xhci->max_slots, xhci->irq,
+                       xhci->start_sts, now_sts, wanted_type);
+            klog_event(KLOG_ERR, "XHCI", "FATAL irq: msi=%u/%u msix=%u/%u intx=%u\n",
+                       xhci->msi_present, xhci->msi_enabled,
+                       xhci->msix_present, xhci->msix_enabled,
+                       xhci->irq_registered);
         }
-        kerr("[XHCI] wait_event timeout: wanted=%u trb=%llx seen=%d deq=%u\n",
-             wanted_type, (unsigned long long)pointer, any, dequeue);
+        klog_event(KLOG_ERR, "XHCI", "wait_event timeout: wanted=%u trb=%llx seen=%d deq=%u\n",
+                   wanted_type, (unsigned long long)pointer, any, dequeue);
         if (unmatched.control)
-            kerr("[XHCI] last unmatched event: pointer=%llx status=%08x control=%08x\n",
-                 (unsigned long long)unmatched.parameter,
-                 unmatched.status, unmatched.control);
+            klog_event(KLOG_ERR, "XHCI", "last unmatched event: pointer=%llx status=%08x control=%08x\n",
+                       (unsigned long long)unmatched.parameter,
+                       unmatched.status, unmatched.control);
         kerr("[XHCI] state: cmd=0x%x sts=0x%x crcr=0x%llx "
              "crcr_start=0x%llx cmd_ring=0x%llx dcbaa=0x%llx cfg=0x%x "
              "hcs2=0x%x sp=%u\n",
@@ -829,14 +829,15 @@ static int xhci_wait_event(xhci_controller_t *xhci, uint8_t wanted_type,
                  xhci->runtime + XHCI_INTERRUPTER_OFFSET,
                  XHCI_ERDP_OFFSET),
              xhci->event_cycle);
-        kerr("[XHCI] ring: cmd0=%08x/%08x ev0=%08x/%08x\n",
-             xhci->command_ring[0].status,
-             xhci->command_ring[0].control,
-             xhci->event_ring[0].status,
-             xhci->event_ring[0].control);
+        klog_event(KLOG_ERR, "XHCI", "ring: cmd0=%08x/%08x ev0=%08x/%08x\n",
+                   xhci->command_ring[0].status,
+                   xhci->command_ring[0].control,
+                   xhci->event_ring[0].status,
+                   xhci->event_ring[0].control);
         int halted = xhci_quiesce_failed(xhci);
-        kerr("[XHCI] controller quiesced after completion timeout: halt=%d; bus mastering disabled\n",
-             halted);
+        klog_event(KLOG_ERR, "XHCI",
+                   "controller quiesced after completion timeout: halt=%d; bus mastering disabled\n",
+                   halted);
     }
     return rc;
 }
@@ -957,14 +958,14 @@ static int xhci_control(xhci_controller_t *xhci, uint8_t slot,
     r = xhci_wait_event(xhci, XHCI_TRB_TRANSFER_EVENT, status_pointer, &event,
                         &control);
     if (r)
-        kwarn("[XHCI] EP0 slot=%u request=%02x/%02x value=%04x length=%u "
-              "failed=%d cc=%u trb=%llx (setup=%llx data=%llx status=%llx)\n",
-              slot, setup->request_type, setup->request, setup->value,
-              setup->length, r, event.status >> 24,
-              (unsigned long long)event.parameter,
-              (unsigned long long)control.setup,
-              (unsigned long long)control.data,
-              (unsigned long long)status_pointer);
+        klog_event(KLOG_WARN, "XHCI", "EP0 slot=%u request=%02x/%02x value=%04x length=%u "
+                   "failed=%d cc=%u trb=%llx (setup=%llx data=%llx status=%llx)\n",
+                   slot, setup->request_type, setup->request, setup->value,
+                   setup->length, r, event.status >> 24,
+                   (unsigned long long)event.parameter,
+                   (unsigned long long)control.setup,
+                   (unsigned long long)control.data,
+                   (unsigned long long)status_pointer);
     if (r == 0 && setup->length && (setup->request_type & USB_DIR_IN)) {
         arch_dma_sync_for_cpu(stage, setup->length);
         memcpy(data, stage, setup->length);
@@ -1154,12 +1155,12 @@ static int xhci_op_reset_port(usb_hcd_t *hcd, unsigned port, uint8_t *speed) {
             if ((value & reset) || (value & ready) != ready || !XHCI_PORT_SPEED(value))
                 continue;
             *speed = (uint8_t)XHCI_PORT_SPEED(value);
-            kinfo("[XHCI] port %u reset: speed=%u portsc=0x%x\n",
-                  port, *speed, value);
+            klog_event(KLOG_INFO, "XHCI", "port %u reset: speed=%u portsc=0x%x\n",
+                       port, *speed, value);
             return 0;
         }
     }
-    kwarn("[XHCI] port %u did not recover after reset: PORTSC=0x%x\n", port, value);
+    klog_event(KLOG_WARN, "XHCI", "port %u did not recover after reset: PORTSC=0x%x\n", port, value);
     return (value & XHCI_PORT_CCS) ? -ETIMEDOUT : -ENODEV;
 }
 
@@ -1215,18 +1216,18 @@ static int xhci_op_alloc_slot(usb_hcd_t *hcd, unsigned port, uint8_t speed,
                                  ((uint32_t)slot << 24), &completion);
     if (result) {
         unsigned cc = completion.status >> 24;
-        kerr("[XHCI] slot %u ADDRESS_DEVICE(%u) failed: %d cc=%u%s "
-             "port=%u speed=%u mps=%u ctx=%u\n",
-             slot, address, result, cc,
-             cc == XHCI_CC_PARAMETER_ERROR ? " (Parameter Error)" : "",
-             port, speed, mps, xhci->context_size);
+        klog_event(KLOG_ERR, "XHCI", "slot %u ADDRESS_DEVICE(%u) failed: %d cc=%u%s "
+                   "port=%u speed=%u mps=%u ctx=%u\n",
+                   slot, address, result, cc,
+                   cc == XHCI_CC_PARAMETER_ERROR ? " (Parameter Error)" : "",
+                   port, speed, mps, xhci->context_size);
         if (cc == XHCI_CC_PARAMETER_ERROR) {
             const uint32_t *in_slot = xhci_input_context(xhci, 1);
             const uint32_t *ep0 = xhci_input_context(xhci, 2);
-            kerr("[XHCI] Address Device input: add=0x%x "
-                 "slot=%08x/%08x/%08x/%08x ep0=%08x/%08x/%08x/%08x/%08x\n",
-                 control[1], in_slot[0], in_slot[1], in_slot[2], in_slot[3],
-                 ep0[0], ep0[1], ep0[2], ep0[3], ep0[4]);
+            klog_event(KLOG_ERR, "XHCI", "Address Device input: add=0x%x "
+                       "slot=%08x/%08x/%08x/%08x ep0=%08x/%08x/%08x/%08x/%08x\n",
+                       control[1], in_slot[0], in_slot[1], in_slot[2], in_slot[3],
+                       ep0[0], ep0[1], ep0[2], ep0[3], ep0[4]);
         }
         goto out;
     }
@@ -1631,8 +1632,8 @@ static int xhci_op_submit_bulk(usb_hcd_t *hcd, usb_urb_t *urb) {
         memcpy(urb->buf, stage, urb->actual_length);
     }
     if (result)
-        kwarn("[XHCI] bulk slot=%u endpoint=%02x length=%u failed=%d trb=%llx\n",
-              slot, addr, (unsigned)urb->len, result, (unsigned long long)pointer);
+        klog_event(KLOG_WARN, "XHCI", "bulk slot=%u endpoint=%02x length=%u failed=%d trb=%llx\n",
+                   slot, addr, (unsigned)urb->len, result, (unsigned long long)pointer);
     goto out;
 unlock:
     spin_unlock_irqrestore(&xhci->lock, flags);
@@ -1675,8 +1676,8 @@ static int xhci_op_abort_slot(usb_hcd_t *hcd, uint8_t slot) {
             mdelay(10);
     }
     if (held < 0) {
-        kerr("[XHCI] slot %u: transfer owner did not clear; context left allocated\n",
-             slot);
+        klog_event(KLOG_ERR, "XHCI", "slot %u: transfer owner did not clear; context left allocated\n",
+                   slot);
         return held;
     }
 
@@ -1694,7 +1695,7 @@ static int xhci_op_abort_slot(usb_hcd_t *hcd, uint8_t slot) {
     if (r) {
         spin_unlock_irqrestore(&xhci->lock, flags);
         if (!software_only) xhci_xfer_release(xhci);
-        kerr("[XHCI] slot %u: Disable Slot failed: %d\n", slot, r);
+        klog_event(KLOG_ERR, "XHCI", "slot %u: Disable Slot failed: %d\n", slot, r);
         return r < 0 ? r : -EIO;
     }
 
@@ -1760,9 +1761,9 @@ static int xhci_op_poll(usb_hcd_t *hcd) {
         xhci->reported_poll_events = poll_events;
         spin_unlock_irqrestore(&xhci->lock, flags);
         /* Reported from process context, never from the handler itself. */
-        kinfo("[XHCI] completions: irq=%llu poll=%llu\n",
-              (unsigned long long)irq_events,
-              (unsigned long long)poll_events);
+        klog_event(KLOG_INFO, "XHCI", "completions: irq=%llu poll=%llu\n",
+                   (unsigned long long)irq_events,
+                   (unsigned long long)poll_events);
         return handled;
     }
     spin_unlock_irqrestore(&xhci->lock, flags);
@@ -1829,7 +1830,7 @@ static void xhci_power_ports(xhci_controller_t *xhci) {
     if (powered) {
         /* USB2 root ports need their power-good delay before CCS is valid. */
         mdelay(20);
-        kinfo("[XHCI] powered %u root port(s)\n", powered);
+        klog_event(KLOG_INFO, "XHCI", "powered %u root port(s)\n", powered);
     }
 }
 
@@ -1841,8 +1842,8 @@ static void xhci_power_ports(xhci_controller_t *xhci) {
  * diagnostic. */
 static int xhci_program_crcr(xhci_controller_t *xhci, uint64_t ring_pa) {
     if (ring_pa & 0x3fU) {
-        kerr("[XHCI] command ring is not 64-byte aligned: 0x%llx\n",
-             (unsigned long long)ring_pa);
+        klog_event(KLOG_ERR, "XHCI", "command ring is not 64-byte aligned: 0x%llx\n",
+                   (unsigned long long)ring_pa);
         return -EINVAL;
     }
     uint64_t current = xhci_read64(xhci, xhci->op, XHCI_CRCR);
@@ -1853,8 +1854,8 @@ static int xhci_program_crcr(xhci_controller_t *xhci, uint64_t ring_pa) {
     xhci->command_ring_pa = ring_pa;
     xhci->crcr_start = xhci_read64(xhci, xhci->op, XHCI_CRCR);
     if ((xhci->crcr_start & ~0x3fULL) == 0)
-        kinfo("[XHCI] CRCR readback=0 after writing 0x%llx "
-              "(readback quirk; the command ring still completed)\n", value);
+        klog_event(KLOG_INFO, "XHCI", "CRCR readback=0 after writing 0x%llx "
+                   "(readback quirk; the command ring still completed)\n", value);
     return 0;
 }
 
@@ -1889,11 +1890,11 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     if (sticky) {
         xhci_write32(xhci->op, XHCI_USBSTS, sticky);
         (void)xhci_read32(xhci->op, XHCI_USBSTS);
-        kinfo("[XHCI] cleared sticky USBSTS=0x%x\n", sticky);
+        klog_event(KLOG_INFO, "XHCI", "cleared sticky USBSTS=0x%x\n", sticky);
     }
     uint32_t page_size = xhci_read32(xhci->op, XHCI_PAGESIZE);
     if (!(page_size & 1U)) {
-        kerr("[XHCI] 4 KiB pages unsupported (PAGESIZE=0x%x)\n", page_size);
+        klog_event(KLOG_ERR, "XHCI", "4 KiB pages unsupported (PAGESIZE=0x%x)\n", page_size);
         return -ENOSYS;
     }
     if (xhci->platform_dma && xhci->platform_dma->activate) {
@@ -1909,12 +1910,12 @@ static int xhci_op_start(usb_hcd_t *hcd) {
     xhci->hcs2_value = hcs2;
     xhci->sp_count = scratchpads;
     if (scratchpads > ARRAY_SIZE(xhci->scratchpad_array)) {
-        kerr("[XHCI] needs %u scratchpad buffers (max %zu)\n",
-             scratchpads, ARRAY_SIZE(xhci->scratchpad_array));
+        klog_event(KLOG_ERR, "XHCI", "needs %u scratchpad buffers (max %zu)\n",
+                   scratchpads, ARRAY_SIZE(xhci->scratchpad_array));
         return -ENOSYS;
     }
     if (scratchpads) {
-        kinfo("[XHCI] scratchpad buffers=%u\n", scratchpads);
+        klog_event(KLOG_INFO, "XHCI", "scratchpad buffers=%u\n", scratchpads);
         for (unsigned i = 0; i < scratchpads; i++)
             xhci->scratchpad_array[i] = xhci_dma_addr(xhci, xhci->scratchpads[i]);
         xhci->dcbaa[0] = xhci_dma_addr(xhci, xhci->scratchpad_array);
@@ -2042,9 +2043,9 @@ static int xhci_dma_ok_addr(device_t *dev, uint64_t address, size_t size)
 {
     if (dma_range_ok(dev, address, size))
         return 0;
-    kerr("[XHCI] DMA range 0x%llx..0x%llx outside the declared window\n",
-         (unsigned long long)address,
-         (unsigned long long)(address + size - 1UL));
+    klog_event(KLOG_ERR, "XHCI", "DMA range 0x%llx..0x%llx outside the declared window\n",
+               (unsigned long long)address,
+               (unsigned long long)(address + size - 1UL));
     return -EOPNOTSUPP;
 }
 
@@ -2204,8 +2205,8 @@ static int xhci_cmdline_poll(void)
             memcmp(p, key, sizeof(key) - 1) == 0) {
             const char *v = p + sizeof(key) - 1;
             int force = (*v == '1' || *v == 'y' || *v == 'Y');
-            kinfo("[XHCI] a20.xhci.poll=%s -> %s completions\n", v,
-                  force ? "forced polling" : "interrupt");
+            klog_event(KLOG_INFO, "XHCI", "a20.xhci.poll=%s -> %s completions\n", v,
+                       force ? "forced polling" : "interrupt");
             return force;
         }
         p = tok_end;
@@ -2267,8 +2268,8 @@ static int xhci_probe_start(device_t *dev, uintptr_t cap, size_t bytes, bool pci
         cap_length + XHCI_PORTSC_BASE + ports * XHCI_PORTSC_STRIDE > bytes ||
         doorbell < cap_length || doorbell > bytes - (slots + 1) * 4U ||
         runtime < cap_length || runtime > bytes - 0x40U) {
-        kwarn("[XHCI] invalid capability window: cap=0x%x hcs1=0x%x db=0x%x rt=0x%x\n",
-              cap_header, hcs1, doorbell, runtime);
+        klog_event(KLOG_WARN, "XHCI", "invalid capability window: cap=0x%x hcs1=0x%x db=0x%x rt=0x%x\n",
+                   cap_header, hcs1, doorbell, runtime);
         return -ENODEV;
     }
 
@@ -2327,12 +2328,12 @@ static int xhci_probe_start(device_t *dev, uintptr_t cap, size_t bytes, bool pci
         if (pci_command & (1U << 10)) {
             pci_cfg_write32(dev, 0x04U, pci_command & ~(1U << 10));
             pci_command &= ~(1U << 10);
-            kinfo("[XHCI] enabled INTx (cleared PCI Interrupt Disable)\n");
+            klog_event(KLOG_INFO, "XHCI", "enabled INTx (cleared PCI Interrupt Disable)\n");
         }
         xhci->pci_command = pci_command;
-        kinfo("[XHCI] firmware irq state: msi=%u/%u msix=%u/%u pci_cmd=0x%x\n",
-              xhci->msi_present, xhci->msi_enabled,
-              xhci->msix_present, xhci->msix_enabled, pci_command);
+        klog_event(KLOG_INFO, "XHCI", "firmware irq state: msi=%u/%u msix=%u/%u pci_cmd=0x%x\n",
+                   xhci->msi_present, xhci->msi_enabled,
+                   xhci->msix_present, xhci->msix_enabled, pci_command);
     }
 
     /* Register before start() arms INTR0.IE, with a polling fallback for
@@ -2343,26 +2344,26 @@ static int xhci_probe_start(device_t *dev, uintptr_t cap, size_t bytes, bool pci
             xhci->irq = irq;
             xhci->irq_registered = 1;
         } else {
-            kinfo("[XHCI] IRQ %d registration failed; "
-                  "using event-ring polling\n", irq);
+            klog_event(KLOG_INFO, "XHCI", "IRQ %d registration failed; "
+                       "using event-ring polling\n", irq);
         }
     } else {
-        kinfo("[XHCI] a20.xhci.poll=1: skipping IRQ setup\n");
+        klog_event(KLOG_INFO, "XHCI", "a20.xhci.poll=1: skipping IRQ setup\n");
     }
 
     int result = usb_core_register_hcd(&xhci->hcd);
     if (result) {
-        kerr("[XHCI] controller start failed: %d\n", result);
+        klog_event(KLOG_ERR, "XHCI", "controller start failed: %d\n", result);
         return result; /* Core prepare/remove retains uncertain hardware state. */
     }
 
     if (pci && xhci_baytrail_route_ports(dev))
-        kerr("[XHCI] Bay Trail port routing incomplete; inspect firmware USB routing\n");
+        klog_event(KLOG_ERR, "XHCI", "Bay Trail port routing incomplete; inspect firmware USB routing\n");
 
-    kinfo("[XHCI] controller ready: MMIO=0x%lx slots=%u ports=%u irq=%d "
-          "completion=%s\n",
-          (unsigned long)xhci->cap, xhci->max_slots, xhci->max_ports,
-          xhci->irq, xhci->irq_registered ? "interrupt" : "polling");
+    klog_event(KLOG_INFO, "XHCI", "controller ready: MMIO=0x%lx slots=%u ports=%u irq=%d "
+               "completion=%s\n",
+               (unsigned long)xhci->cap, xhci->max_slots, xhci->max_ports,
+               xhci->irq, xhci->irq_registered ? "interrupt" : "polling");
     if (!pci)
         for (unsigned i = 0; i < xhci->max_ports; i++)
             kinfo("[XHCI] root port %u PORTSC=0x%x\n", i + 1,

@@ -122,9 +122,9 @@ const char *a20_xr_argv(int index)
 void a20_xlator_log(int level, const char *msg)
 {
     if (level)
-        kwarn("%s", msg);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s", msg);
     else
-        kinfo("%s", msg);
+        klog_event(KLOG_INFO, NULL, "%s", msg);
 }
 
 /* ================================================================== */
@@ -168,7 +168,7 @@ int xlator_enabled(void)
 void xlator_set_enabled(int on)
 {
     a20_xlator_set_enabled(on);
-    kinfo("[XLATOR] 通道%s（经 /proc/a20/xlator）\n", on ? "启用" : "禁用");
+    klog_event(KLOG_INFO, "XLATOR", "通道%s（经 /proc/a20/xlator）\n", on ? "启用" : "禁用");
 }
 
 int xlator_lookup(const elf_guest_key_t *key, xlator_desc_t *out)

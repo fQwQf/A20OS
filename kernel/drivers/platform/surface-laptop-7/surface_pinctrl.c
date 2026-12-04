@@ -193,8 +193,8 @@ static int tlmm_probe(device_t *dev)
         (void)pinctrl_controller_unregister(SURFACE_PINCTRL_PROVIDER);
         return rc;
     }
-    kinfo("[SURFACE] TLMM pinctrl/GPIO provider registered (%u ranges)\n",
-          s->count);
+    klog_event(KLOG_INFO, "SURFACE", "TLMM pinctrl/GPIO provider registered (%u ranges)\n",
+               s->count);
     return 0;
 }
 

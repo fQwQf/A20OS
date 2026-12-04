@@ -137,7 +137,7 @@ static int reset_probe(device_t *dev)
                                    &reset_operations, s);
     if (rc)
         return rc;
-    kinfo("[SURFACE] PCIe reset provider registered\n");
+    klog_event(KLOG_INFO, "SURFACE", "PCIe reset provider registered\n");
     return 0;
 }
 

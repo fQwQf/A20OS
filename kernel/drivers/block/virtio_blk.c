@@ -10,6 +10,7 @@
 #include "mm/mm.h"
 #include "mm/frame.h"
 #include "core/cpu.h"
+#include "core/klog.h"
 #include "core/string.h"
 #include "core/stdio.h"
 #include "core/panic.h"
@@ -782,8 +783,8 @@ static int virtio_blk_irq_handler(int irq, void *priv) {
                                             seen | bit, 0,
                                             __ATOMIC_RELAXED,
                                             __ATOMIC_RELAXED))
-                kinfo("[VIRTIO-BLK] MSI-X delivery on vector %d cpu=%u\n",
-                      irq, cpu);
+                klog_event(KLOG_INFO, "VIRTIO-BLK", "MSI-X delivery on vector %d cpu=%u\n",
+                           irq, cpu);
         }
     }
 
@@ -1511,13 +1512,13 @@ static int virtio_blk_driver_probe(device_t *dev) {
     if (execution) return execution;
     if (dev->bus == &pci_bus) {
         if (pci_virtio_transport_init(dev, 2, &inst->vt) != 0) {
-            kinfo("[VIRTIO-BLK] PCI transport setup failed for '%s'\n", dev->name);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "PCI transport setup failed for '%s'\n", dev->name);
             return -1;
         }
     } else {
         resource_t *mmio_res = device_get_resource(dev, RES_MMIO, 0);
         if (!mmio_res) {
-            kinfo("[VIRTIO-BLK] No MMIO resource for device '%s'\n", dev->name);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "No MMIO resource for device '%s'\n", dev->name);
             return -1;
         }
         inst->vt.read32  = virtio_blk_mmio_read32;
@@ -1534,8 +1535,8 @@ static int virtio_blk_driver_probe(device_t *dev) {
     uint32_t dev_id  = inst->vt.read32(&inst->vt, VIRTIO_MMIO_DEVICE_ID);
 
     if (magic != 0x74726976 || (version != 1 && version != 2) || dev_id != 2) {
-        kinfo("[VIRTIO-BLK] Invalid transport (magic=0x%x version=%d dev_id=%d)\n",
-              magic, version, dev_id);
+        klog_event(KLOG_INFO, "VIRTIO-BLK", "Invalid transport (magic=0x%x version=%d dev_id=%d)\n",
+                   magic, version, dev_id);
         return -1;
     }
 
@@ -1544,7 +1545,7 @@ static int virtio_blk_driver_probe(device_t *dev) {
 
     int ret = virtio_blk_init_instance(inst, dev);
     if (ret != 0) {
-        kinfo("[VIRTIO-BLK] Init failed for device '%s'\n", dev->name);
+        klog_event(KLOG_INFO, "VIRTIO-BLK", "Init failed for device '%s'\n", dev->name);
         return ret;
     }
 
@@ -1558,7 +1559,7 @@ static int virtio_blk_driver_probe(device_t *dev) {
         if (r == 0) {
             msix_vectors = inst->vt.msix_vectors;
         } else {
-            kinfo("[VIRTIO-BLK] %s: MSI-X unavailable (%d)\n", dev->name, r);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "%s: MSI-X unavailable (%d)\n", dev->name, r);
         }
     }
 
@@ -1575,31 +1576,31 @@ static int virtio_blk_driver_probe(device_t *dev) {
              * handler on it would give one device two delivery paths. */
             inst->vt.irq = -1;
             inst->vt.msix_arm(&inst->vt);
-            kinfo("[VIRTIO-BLK] %s using MSI-X vectors %d..%d completions\n",
-                  dev->name, inst->vt.msix_base,
-                  inst->vt.msix_base + msix_vectors - 1);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "%s using MSI-X vectors %d..%d completions\n",
+                       dev->name, inst->vt.msix_base,
+                       inst->vt.msix_base + msix_vectors - 1);
         } else {
             for (int i = 0; i < registered; i++)
                 free_irq((uint32_t)(inst->vt.msix_base + i), inst);
             inst->vt.msix_teardown(&inst->vt);
-            kinfo("[VIRTIO-BLK] %s MSI-X handler registration failed (%d/%d)\n",
-                  dev->name, registered, msix_vectors);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "%s MSI-X handler registration failed (%d/%d)\n",
+                       dev->name, registered, msix_vectors);
         }
     } else if (inst->vt.irq >= 0) {
         if (request_irq((uint32_t)inst->vt.irq, virtio_blk_irq_handler,
                         0, inst) == 0) {
             inst->irq_registered = 1;
-            kinfo("[VIRTIO-BLK] %s using IRQ %d completions\n",
-                  dev->name, inst->vt.irq);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "%s using IRQ %d completions\n",
+                       dev->name, inst->vt.irq);
         } else {
-            kinfo("[VIRTIO-BLK] %s IRQ %d registration failed; "
-                  "falling back to completion polling\n",
-                  dev->name, inst->vt.irq);
+            klog_event(KLOG_INFO, "VIRTIO-BLK", "%s IRQ %d registration failed; "
+                       "falling back to completion polling\n",
+                       dev->name, inst->vt.irq);
             inst->vt.irq = -1;
         }
     }
     if (inst->vt.irq < 0 && !inst->irq_registered)
-        kinfo("[VIRTIO-BLK] %s using completion polling\n", dev->name);
+        klog_event(KLOG_INFO, "VIRTIO-BLK", "%s using completion polling\n", dev->name);
 
     /* Immutable callbacks are installed before publication to consumers. */
     inst->blk_dev.read_sector = blk_read_sector;
@@ -1610,8 +1611,8 @@ static int virtio_blk_driver_probe(device_t *dev) {
     if (__atomic_load_n(&g_ninst, __ATOMIC_RELAXED) <= inst->slot)
         __atomic_store_n(&g_ninst, inst->slot + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&inst->ever_published, 1, __ATOMIC_RELEASE);
-    kinfo("[VIRTIO-BLK] Probed device '%s' (legacy=%d irq=%d msix=%d)\n",
-          dev->name, inst->vt.legacy, inst->vt.irq, msix_vectors);
+    klog_event(KLOG_INFO, "VIRTIO-BLK", "Probed device '%s' (legacy=%d irq=%d msix=%d)\n",
+               dev->name, inst->vt.legacy, inst->vt.irq, msix_vectors);
     return 0;
 }
 

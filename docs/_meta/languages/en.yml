@@ -37,6 +37,7 @@ pages:
   kernel/logging/persistent-logging: Persistent logs and forensics
   kernel/logging/boot-report: Boot Report and screen diagnostics
   kernel/logging/observability: Porting tests and performance analysis
+  kernel/logging/legacy-call-audit: Legacy logging audit
   kernel/logging/observability-validation-2026-11-15: Observability validation
   kernel/logging/boot-report-validation-2026-11-15: Boot Report validation
 site_name: A20OS Documentation

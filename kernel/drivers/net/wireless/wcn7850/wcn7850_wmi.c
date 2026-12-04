@@ -407,7 +407,8 @@ int wcn7850_wmi_receive(struct wcn7850_wmi *wmi, const void *packet, size_t byte
         uint32_t cookie = get32(p + 8);
         if (cookie >= 0xa2078501U && cookie <= 0xa2078509U) {
             wmi->echo_replies |= 1U << (cookie & 15U);
-            kinfo("[SURFACE-WCN] WMI echo reply cookie=0x%x stage=%u\n", cookie, wmi->echo_stage);
+            klog_event(KLOG_INFO, "SURFACE-WCN",
+                       "WMI echo reply cookie=0x%x stage=%u\n", cookie, wmi->echo_stage);
         }
     }
     if (event == 0x4010 && bytes >= 12)
@@ -440,17 +441,17 @@ int wcn7850_wmi_receive(struct wcn7850_wmi *wmi, const void *packet, size_t byte
         return -EPROTO;
     *wmi = next;
     if (event == EVENT_SERVICE_READY)
-        kinfo("[SURFACE-WCN] WMI service-ready build=0x%x RF=%u memory=%u\n",
-              wmi->build, wmi->rf_chains, wmi->memory_requests);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WMI service-ready build=0x%x RF=%u memory=%u\n",
+                   wmi->build, wmi->rf_chains, wmi->memory_requests);
     else if (event == EVENT_EXTENDED_READY)
-        kinfo("[SURFACE-WCN] WMI capabilities: modes=%u PHY=%u regulatory=%u\n",
-              wmi->mode_count, wmi->phy_count, wmi->reg_count);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WMI capabilities: modes=%u PHY=%u regulatory=%u\n",
+                   wmi->mode_count, wmi->phy_count, wmi->reg_count);
     else if (event == EVENT_EXTENDED2_READY)
-        kinfo("[SURFACE-WCN] WMI extended2-ready regdb=0x%x metadata=%u\n",
-              wmi->regdb_version, wmi->target_cap_flags & 3U);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WMI extended2-ready regdb=0x%x metadata=%u\n",
+                   wmi->regdb_version, wmi->target_cap_flags & 3U);
     else if (event == EVENT_READY)
-        kinfo("[SURFACE-WCN] WMI unified-ready, firmware MAC=%02x:%02x:%02x:%02x:%02x:%02x\n",
-              wmi->mac[0], wmi->mac[1], wmi->mac[2], wmi->mac[3], wmi->mac[4], wmi->mac[5]);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WMI unified-ready, firmware MAC=%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   wmi->mac[0], wmi->mac[1], wmi->mac[2], wmi->mac[3], wmi->mac[4], wmi->mac[5]);
     return 0;
 }
 
@@ -527,13 +528,13 @@ bool wcn7850_wmi_checkpoint(struct wcn7850_wmi *wmi, unsigned stage, uint64_t no
         if (rc != -EAGAIN) {
             wmi->echo_posted = !rc;
             wmi->echo_done = rc != 0;
-            kinfo("[SURFACE-WCN] WMI echo stage=%u submit=%d\n", stage, rc);
+            klog_event(KLOG_INFO, "SURFACE-WCN", "WMI echo stage=%u submit=%d\n", stage, rc);
         }
     }
     if (!wmi->echo_done && ((wmi->echo_replies & (1U << stage)) || now_ms - wmi->echo_started >= 200)) {
         wmi->echo_done = true;
-        kinfo("[SURFACE-WCN] WMI checkpoint stage=%u posted=%u replies=0x%x credits=%u\n",
-              stage, wmi->echo_posted, wmi->echo_replies, htc->endpoint[htc->wmi_endpoint].credits);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WMI checkpoint stage=%u posted=%u replies=0x%x credits=%u\n",
+                   stage, wmi->echo_posted, wmi->echo_replies, htc->endpoint[htc->wmi_endpoint].credits);
     }
     return wmi->echo_done;
 }
@@ -584,7 +585,8 @@ int wcn7850_wmi_step(struct wcn7850_wmi *wmi, uint64_t now_ms)
         wmi->sent_at = now_ms;
         wmi->peer_metadata = wcn7850_wmi_has_service(wmi, WCN7850_WMI_SERVICE_PEER_META) ?
                              2 : (wmi->target_cap_flags & 3U);
-        kinfo("[SURFACE-WCN] WMI INIT sent: single pdev, 4 vdevs, 16 peers, metadata=%u\n", wmi->peer_metadata);
+        klog_event(KLOG_INFO, "SURFACE-WCN",
+                   "WMI INIT sent: single pdev, 4 vdevs, 16 peers, metadata=%u\n", wmi->peer_metadata);
     }
     return 0;
 }

@@ -74,6 +74,7 @@ nav:
     - kernel/logging/persistent-logging
     - kernel/logging/boot-report
     - kernel/logging/observability
+    - kernel/logging/legacy-call-audit
     - kernel/logging/observability-validation-2026-11-15
     - kernel/logging/boot-report-validation-2026-11-15
   - section: architecture-features

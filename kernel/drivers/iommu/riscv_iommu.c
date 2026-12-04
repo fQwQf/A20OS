@@ -352,13 +352,13 @@ static int riscv_iommu_verify_translation(void)
             IOMMU_PTE_A | IOMMU_PTE_D;
     l1[0x80] = (l0_phys >> 12) << IOMMU_PTE_PPN_SHIFT | IOMMU_PTE_V;
     root[0] = (l1_phys >> 12) << IOMMU_PTE_PPN_SHIFT | IOMMU_PTE_V;
-    kinfo("[IOMMU] pt root@0x%lx l1@0x%lx l0@0x%lx data@0x%lx ptes: "
-          "r0=0x%08lx%08lx l1[0x80]=0x%08lx%08lx l0[0]=0x%08lx%08lx\n",
-          (unsigned long)root_phys, (unsigned long)l1_phys,
-          (unsigned long)l0_phys, (unsigned long)data_phys,
-          (unsigned long)(root[0] >> 32), (unsigned long)(uint32_t)root[0],
-          (unsigned long)(l1[0x80] >> 32), (unsigned long)(uint32_t)l1[0x80],
-          (unsigned long)(l0[0] >> 32), (unsigned long)(uint32_t)l0[0]);
+    klog_event(KLOG_INFO, "IOMMU", "pt root@0x%lx l1@0x%lx l0@0x%lx data@0x%lx ptes: "
+               "r0=0x%08lx%08lx l1[0x80]=0x%08lx%08lx l0[0]=0x%08lx%08lx\n",
+               (unsigned long)root_phys, (unsigned long)l1_phys,
+               (unsigned long)l0_phys, (unsigned long)data_phys,
+               (unsigned long)(root[0] >> 32), (unsigned long)(uint32_t)root[0],
+               (unsigned long)(l1[0x80] >> 32), (unsigned long)(uint32_t)l1[0x80],
+               (unsigned long)(l0[0] >> 32), (unsigned long)(uint32_t)l0[0]);
 
     /* Translating device context for devid 0 (SV39, no process context). */
     if (iommu_context_translate(0, root_phys, IOMMU_USER_DOMAINS + 1) < 0)
@@ -382,37 +382,37 @@ static int riscv_iommu_verify_translation(void)
 #else
     int legacy_ok = 0;
 #endif
-    kinfo("[IOMMU] TR_REQ mapped iova=0x%lx -> field=0x%08lx%08lx "
-          "(expected 0x%08lx%08lx) fault=%u raw=0x%08lx%08lx\n",
-          (unsigned long)IOMMU_PROBE_IOVA,
-          (unsigned long)(got_field >> 32), (unsigned long)(uint32_t)got_field,
-          (unsigned long)(expect_field >> 32), (unsigned long)(uint32_t)expect_field,
-          !!(resp & IOMMU_TR_RESP_FAULT),
-          (unsigned long)(resp >> 32), (unsigned long)(uint32_t)resp);
+    klog_event(KLOG_INFO, "IOMMU", "TR_REQ mapped iova=0x%lx -> field=0x%08lx%08lx "
+               "(expected 0x%08lx%08lx) fault=%u raw=0x%08lx%08lx\n",
+               (unsigned long)IOMMU_PROBE_IOVA,
+               (unsigned long)(got_field >> 32), (unsigned long)(uint32_t)got_field,
+               (unsigned long)(expect_field >> 32), (unsigned long)(uint32_t)expect_field,
+               !!(resp & IOMMU_TR_RESP_FAULT),
+               (unsigned long)(resp >> 32), (unsigned long)(uint32_t)resp);
     if ((resp & IOMMU_TR_RESP_FAULT) ||
         (got_field != expect_field && !legacy_ok)) {
-        kerr("[IOMMU] TR_REQ mapped translation mismatch\n");
+        klog_event(KLOG_ERR, "IOMMU", "TR_REQ mapped translation mismatch\n");
         return -1;
     }
     if (legacy_ok && got_field != expect_field)
-        kinfo("[IOMMU] TR_REQ uses legacy (QEMU <= 10.0) PPN encoding\n");
+        klog_event(KLOG_INFO, "IOMMU", "TR_REQ uses legacy (QEMU <= 10.0) PPN encoding\n");
 
     /* TR_REQ: unmapped IOVA must be rejected by the hardware. */
     iommu_write64(IOMMU_REG_TR_REQ_IOVA, IOMMU_PROBE_BAD_IOVA);
     iommu_write64(IOMMU_REG_TR_REQ_CTL,
                   IOMMU_TR_CTL_GO | IOMMU_TR_CTL_NW);
     uint64_t resp2 = iommu_read64(IOMMU_REG_TR_RESPONSE);
-    kinfo("[IOMMU] TR_REQ unmapped iova=0x%lx -> fault=%u cause=%lu\n",
-          (unsigned long)IOMMU_PROBE_BAD_IOVA,
-          !!(resp2 & IOMMU_TR_RESP_FAULT),
-          (unsigned long)((resp2 >> 10) & 0xfff));
+    klog_event(KLOG_INFO, "IOMMU", "TR_REQ unmapped iova=0x%lx -> fault=%u cause=%lu\n",
+               (unsigned long)IOMMU_PROBE_BAD_IOVA,
+               !!(resp2 & IOMMU_TR_RESP_FAULT),
+               (unsigned long)((resp2 >> 10) & 0xfff));
     if (!(resp2 & IOMMU_TR_RESP_FAULT)) {
-        kerr("[IOMMU] TR_REQ unmapped IOVA was not rejected\n");
+        klog_event(KLOG_ERR, "IOMMU", "TR_REQ unmapped IOVA was not rejected\n");
         return -1;
     }
 
-    kinfo("[IOMMU] translation domain verified (SV39, 1 page mapped, "
-          "unmapped rejected)\n");
+    klog_event(KLOG_INFO, "IOMMU", "translation domain verified (SV39, 1 page mapped, "
+               "unmapped rejected)\n");
     return 0;
 }
 
@@ -427,7 +427,7 @@ static int riscv_iommu_probe(device_t *dev)
                                     &function) < 0)
         return -ENODEV;
     if (pci_enable_and_assign_bars(dev) != 0) {
-        kerr("[IOMMU] %s: BAR setup failed\n", dev->name);
+        klog_event(KLOG_ERR, "IOMMU", "%s: BAR setup failed\n", dev->name);
         return -1;
     }
     resource_t *bar = pci_get_bar_resource(dev, 0);
@@ -435,16 +435,16 @@ static int riscv_iommu_probe(device_t *dev)
         return -1;
     g_iommu_base = (uintptr_t)pci_map_bar(dev, 0);
     if (!g_iommu_base) return -EIO;
-    kinfo("[IOMMU] riscv-iommu: BAR0=0x%lx..0x%lx\n",
-          (unsigned long)bar->start, (unsigned long)bar->end);
+    klog_event(KLOG_INFO, "IOMMU", "riscv-iommu: BAR0=0x%lx..0x%lx\n",
+               (unsigned long)bar->start, (unsigned long)bar->end);
 
     uint64_t cap = iommu_read64(IOMMU_REG_CAP);
     uint32_t fctl = iommu_read32(IOMMU_REG_FCTL);
-    kinfo("[IOMMU] capabilities=0x%08lx%08lx features=0x%08x (version=%u)\n",
-          (unsigned long)(cap >> 32), (unsigned long)(uint32_t)cap,
-          fctl, (unsigned)(cap & 0xff));
+    klog_event(KLOG_INFO, "IOMMU", "capabilities=0x%08lx%08lx features=0x%08x (version=%u)\n",
+               (unsigned long)(cap >> 32), (unsigned long)(uint32_t)cap,
+               fctl, (unsigned)(cap & 0xff));
     if (!(cap & IOMMU_CAP_SV39)) {
-        kerr("[IOMMU] SV39 translation is unavailable\n");
+        klog_event(KLOG_ERR, "IOMMU", "SV39 translation is unavailable\n");
         return -1;
     }
 
@@ -466,7 +466,7 @@ static int riscv_iommu_probe(device_t *dev)
         }
     }
     if (!quiesced) {
-        kerr("[IOMMU] queues did not quiesce; aborting probe\n");
+        klog_event(KLOG_ERR, "IOMMU", "queues did not quiesce; aborting probe\n");
         return -1;
     }
 
@@ -475,7 +475,7 @@ static int riscv_iommu_probe(device_t *dev)
     pfn_t cq_pfn = pfa_alloc_page();
     pfn_t fq_pfn = pfa_alloc_page();
     if (ddt_pfn == PFN_NONE || cq_pfn == PFN_NONE || fq_pfn == PFN_NONE) {
-        kerr("[IOMMU] page allocation failed\n");
+        klog_event(KLOG_ERR, "IOMMU", "page allocation failed\n");
         return -1;
     }
     void *ddt_va = pfn_to_virt(ddt_pfn);
@@ -523,27 +523,27 @@ static int riscv_iommu_probe(device_t *dev)
     uint32_t cqcsr = iommu_read32(IOMMU_REG_CQCSR);
     uint32_t fqcsr = iommu_read32(IOMMU_REG_FQCSR);
     uint64_t ddtp = iommu_read64(IOMMU_REG_DDTP);
-    kinfo("[IOMMU] enabled: cqcsr=0x%08x fqcsr=0x%08x ddtp=0x%08lx%08lx\n",
-          cqcsr, fqcsr,
-          (unsigned long)(ddtp >> 32), (unsigned long)(uint32_t)ddtp);
+    klog_event(KLOG_INFO, "IOMMU", "enabled: cqcsr=0x%08x fqcsr=0x%08x ddtp=0x%08lx%08lx\n",
+               cqcsr, fqcsr,
+               (unsigned long)(ddtp >> 32), (unsigned long)(uint32_t)ddtp);
 
     if (!(cqcsr & IOMMU_QUEUE_ACTIVE) || !(fqcsr & IOMMU_QUEUE_ACTIVE) ||
         (ddtp & IOMMU_DDTP_BUSY)) {
-        kerr("[IOMMU] enable failed (cqon=%u fqon=%u busy=%u)\n",
-             !!(cqcsr & IOMMU_QUEUE_ACTIVE),
-             !!(fqcsr & IOMMU_QUEUE_ACTIVE),
-             !!(ddtp & IOMMU_DDTP_BUSY));
+        klog_event(KLOG_ERR, "IOMMU", "enable failed (cqon=%u fqon=%u busy=%u)\n",
+                   !!(cqcsr & IOMMU_QUEUE_ACTIVE),
+                   !!(fqcsr & IOMMU_QUEUE_ACTIVE),
+                   !!(ddtp & IOMMU_DDTP_BUSY));
         return -1;
     }
 
-    kinfo("[IOMMU] hardware initialized: DDT@0x%lx CQ@0x%lx FQ@0x%lx\n",
-          (unsigned long)ddt_phys,
-          (unsigned long)cq_phys, (unsigned long)fq_phys);
+    klog_event(KLOG_INFO, "IOMMU", "hardware initialized: DDT@0x%lx CQ@0x%lx FQ@0x%lx\n",
+               (unsigned long)ddt_phys,
+               (unsigned long)cq_phys, (unsigned long)fq_phys);
 
     /* Hardware-observable baseline; the runtime API below uses the same
      * context and page-table format for the real PCI requester ID. */
     if (riscv_iommu_verify_translation() != 0) {
-        kerr("[IOMMU] translation verification failed\n");
+        klog_event(KLOG_ERR, "IOMMU", "translation verification failed\n");
         return -1;
     }
     g_iommu_ready = 1;
@@ -696,8 +696,8 @@ retry:
     d->active = 1;
     g_iommu_stats.domains_claimed++;
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
-    kinfo("[IOMMU] user domain attached did=%u owner=%d\n",
-          devid, owner_pid);
+    klog_event(KLOG_INFO, "IOMMU", "user domain attached did=%u owner=%d\n",
+               devid, owner_pid);
     return 0;
 }
 
@@ -950,9 +950,9 @@ int riscv_iommu_domain_fault(uint16_t devid, int owner_pid,
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
 
     for (unsigned i = 0; i < n_events; i++) {
-        kinfo("[IOMMU] DMA fault blocked did=%u cause=%u iova=0x%lx\n",
-              events[i].devid, events[i].cause,
-              (unsigned long)events[i].iova);
+        klog_event(KLOG_INFO, "IOMMU", "DMA fault blocked did=%u cause=%u iova=0x%lx\n",
+                   events[i].devid, events[i].cause,
+                   (unsigned long)events[i].iova);
     }
     return 0;
 }
@@ -998,8 +998,8 @@ static int domain_detach(uint16_t devid, int owner_pid,
     spin_unlock_irqrestore(&g_iommu_domain_lock, flags);
     if (retained) *retained = reservation;
     else pci_requester_release(reservation); /* Confirmed invalidation. */
-    kinfo("[IOMMU] user domain released did=%u owner=%d\n",
-          devid, owner_pid);
+    klog_event(KLOG_INFO, "IOMMU", "user domain released did=%u owner=%d\n",
+               devid, owner_pid);
     return 0;
 }
 
@@ -1350,7 +1350,7 @@ static void native_test_edu_roundtrip(device_t *device, struct driver_dma_domain
     pci_cfg_write16(device, 4, saved_command & ~4U);
     DMA_CHECK(!(pci_cfg_read16(device, 4) & 4U));
     DMA_CHECK(!driver_dma_try_unmap_pages(&buffer_mapping) && !buffer_mapping);
-    kinfo("DRIVER_IOMMU_BUFFER: PASS high_order=1 iova=1 dma=1 retained=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_IOMMU_BUFFER: PASS high_order=1 iova=1 dma=1 retained=1\n");
 
     for (unsigned kind = 0; kind < 3; kind++) {
         struct vmo *vmo;
@@ -1400,11 +1400,13 @@ static void native_test_edu_roundtrip(device_t *device, struct driver_dma_domain
         DMA_CHECK(!(pci_cfg_read16(device, 4) & 4U));
         DMA_CHECK(!driver_dma_try_unmap_pages(&vmo_mapping) && !vmo_mapping);
         if (kind == 2)
-            kinfo("DRIVER_IOMMU_RESIDENT_VMO: PASS canonical=1 fixed=1 dma=1 lifetime=1 owner=1\n");
+            klog_event(KLOG_INFO, NULL,
+                       "DRIVER_IOMMU_RESIDENT_VMO: PASS canonical=1 fixed=1 dma=1 lifetime=1 owner=1\n");
         else if (kind == 1)
-            kinfo("DRIVER_IOMMU_CONTIGUOUS_VMO: PASS canonical=1 offset=1 dma=1 lifetime=1\n");
+            klog_event(KLOG_INFO, NULL,
+                       "DRIVER_IOMMU_CONTIGUOUS_VMO: PASS canonical=1 offset=1 dma=1 lifetime=1\n");
         else
-            kinfo("DRIVER_IOMMU_VMO: PASS snapshot=1 offset=1 dma=1 lifetime=1\n");
+            klog_event(KLOG_INFO, NULL, "DRIVER_IOMMU_VMO: PASS snapshot=1 offset=1 dma=1 lifetime=1\n");
     }
 
 
@@ -1539,8 +1541,9 @@ void driver_iommu_native_selftest(void)
     pci_requester_release(reservation);
     pci_cfg_write16(device, 4, command);
     device_put(device);
-    kinfo("DRIVER_IOMMU_REQUESTER: PASS native=1 user=1 conflict=1 release=1\n");
-    kinfo("DRIVER_IOMMU_NATIVE: PASS map=1 translation=1 readonly=1 unmap=1 detach=1 dma=1 cross_page=1 fault=1 watch=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_IOMMU_REQUESTER: PASS native=1 user=1 conflict=1 release=1\n");
+    klog_event(KLOG_INFO, NULL,
+               "DRIVER_IOMMU_NATIVE: PASS map=1 translation=1 readonly=1 unmap=1 detach=1 dma=1 cross_page=1 fault=1 watch=1\n");
 #undef IOMMU_CHECK
 }
 #endif
@@ -1561,7 +1564,7 @@ void riscv_iommu_early_probe(void)
     if ((id & 0xffffu) != RISCV_IOMMU_VENDOR ||
         (id >> 16) != RISCV_IOMMU_DEVICE)
         return;
-    kinfo("[IOMMU] riscv-iommu PCI present at 00:01.0 (driver probe follows)\n");
+    klog_event(KLOG_INFO, "IOMMU", "riscv-iommu PCI present at 00:01.0 (driver probe follows)\n");
 }
 
 static driver_t riscv_iommu_driver = {

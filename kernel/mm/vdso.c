@@ -59,7 +59,7 @@ static a20_vvar_t    *g_vvar;
 void vdso_init(uint64_t boot_cycles, uint64_t timer_freq)
 {
     if (!timer_freq) {
-        klog(KLOG_INFO, "vdso: no user-readable counter; disabled\n");
+        klog_event(KLOG_INFO, NULL, "vdso: no user-readable counter; disabled\n");
         return;
     }
     /* The raw vdso.elf file is embedded: with p_offset == p_vaddr for the
@@ -68,7 +68,7 @@ void vdso_init(uint64_t boot_cycles, uint64_t timer_freq)
     uint32_t size = (uint32_t)(_binary_vdso_elf_end - _binary_vdso_elf_start);
     g_vdso_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
     if (g_vdso_pages == 0 || g_vdso_pages > A20_VDSO_MAX_PAGES) {
-        klog(KLOG_ERR, "vdso: bad image size %u\n", size);
+        klog_event(KLOG_ERR, NULL, "vdso: bad image size %u\n", size);
         g_vdso_pages = 0;
         return;
     }
@@ -79,7 +79,7 @@ void vdso_init(uint64_t boot_cycles, uint64_t timer_freq)
             while (i > 0)
                 pfa_free_page(g_vdso_pfn[--i]);
             g_vdso_pages = 0;
-            klog(KLOG_ERR, "vdso: out of frames\n");
+            klog_event(KLOG_ERR, NULL, "vdso: out of frames\n");
             return;
         }
         void *va = pfn_to_virt(g_vdso_pfn[i]);
@@ -94,7 +94,7 @@ void vdso_init(uint64_t boot_cycles, uint64_t timer_freq)
         for (uint32_t i = 0; i < g_vdso_pages; i++)
             pfa_free_page(g_vdso_pfn[i]);
         g_vdso_pages = 0;
-        klog(KLOG_ERR, "vdso: out of frames for vvar\n");
+        klog_event(KLOG_ERR, NULL, "vdso: out of frames for vvar\n");
         return;
     }
     g_vvar = (a20_vvar_t *)pfn_to_virt(g_vvar_pfn);
@@ -106,8 +106,8 @@ void vdso_init(uint64_t boot_cycles, uint64_t timer_freq)
     /* seq starts at 0; realtime anchor is filled by vdso_sync_realtime()
      * from timekeeping_init right after this. */
 
-    klog(KLOG_INFO, "vdso: %u page(s) at 0x%lx, vvar at 0x%lx\n",
-         g_vdso_pages, (unsigned long)A20_VDSO_VA, (unsigned long)A20_VVAR_VA);
+    klog_event(KLOG_INFO, NULL, "vdso: %u page(s) at 0x%lx, vvar at 0x%lx\n",
+               g_vdso_pages, (unsigned long)A20_VDSO_VA, (unsigned long)A20_VVAR_VA);
 }
 
 void vdso_sync_realtime(uint64_t sec, uint64_t nsec, uint64_t base_cyc)
@@ -240,7 +240,7 @@ int vdso_exec_map(mm_struct_t *mm)
 {
     int r = vdso_map_mm(mm);
     if (r < 0)
-        klog(KLOG_ERR, "vdso: exec map failed\n");
+        klog_event(KLOG_ERR, NULL, "vdso: exec map failed\n");
     return r;
 }
 

@@ -104,8 +104,8 @@ int geni_uart_claim(struct geni_uart *uart) {
     unsigned depth_mask = (version >> 16) >= 0x300a ? 0xffU : 0x3fU;
     uart->tx_depth = (tx >> 16) & depth_mask;
     uart->rx_depth = (rx >> 16) & depth_mask;
-    kinfo("[SURFACE-SAM] QUP %#x firmware %#x FIFO TX=%u RX=%u\n",
-          version, firmware, uart->tx_depth, uart->rx_depth);
+    klog_event(KLOG_INFO, "SURFACE-SAM", "QUP %#x firmware %#x FIFO TX=%u RX=%u\n",
+               version, firmware, uart->tx_depth, uart->rx_depth);
     if (version < 0x20050000U || ((firmware >> 8) & 0xff) != GENI_UART ||
         (readl(se + GENI_IF_DISABLE) & 1U) || ((tx >> 24) & 0x3f) != 32 ||
         uart->tx_depth < 8 || uart->rx_depth < 8)

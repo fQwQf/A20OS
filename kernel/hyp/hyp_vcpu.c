@@ -341,8 +341,8 @@ int hyp_vm_load(hyp_vm_t *vm, uint64_t gpa, const void *bytes, uint64_t len)
         }
         if (cur != PFN_NONE)
             frame_put(cur);
-        kerr("hyp: vm_load gpa=%lx len=%lu failed after %lu page(s): %d\n",
-             (unsigned long)gpa, (unsigned long)len, (unsigned long)pages, rc);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: vm_load gpa=%lx len=%lu failed after %lu page(s): %d\n",
+                   (unsigned long)gpa, (unsigned long)len, (unsigned long)pages, rc);
     }
 
     if (rc) {

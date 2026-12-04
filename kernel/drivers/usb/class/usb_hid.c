@@ -284,11 +284,11 @@ static void usb_hid_complete(usb_urb_t *urb)
         kinfo("[USB-HID] ITE first interrupt report: id=%u fbcon=%d\n",
               report_id, fbcon_active());
     if (transfer_failed)
-        kwarn("[USB-HID] ITE interrupt transfer failed: %d\n", status);
+        klog_event(KLOG_WARN, "USB-HID", "ITE interrupt transfer failed: %d\n", status);
     if (announce)
-        kinfo("[USB-HID] key event: code=%u value=%d\n", code, value);
+        klog_event(KLOG_INFO, "USB-HID", "key event: code=%u value=%d\n", code, value);
     if (first_console_input)
-        kinfo("[USB-HID] ITE first console input forwarded\n");
+        klog_event(KLOG_INFO, "USB-HID", "ITE first console input forwarded\n");
     if (!running)
         return;
     /* Re-arm the periodic transfer outside h->lock: usb_submit_urb() reaches
@@ -296,7 +296,7 @@ static void usb_hid_complete(usb_urb_t *urb)
      * the one order this driver is allowed to take. */
     int r = usb_submit_urb(urb);
     if (r)
-        kwarn("[USB-HID] interrupt rearm failed: %d\n", r);
+        klog_event(KLOG_WARN, "USB-HID", "interrupt rearm failed: %d\n", r);
 }
 
 static int usb_hid_read(device_t *dev, void *buffer, size_t count)
@@ -356,11 +356,11 @@ static int usb_hid_led_event(usb_hid_dev_t *h, const struct input_event *event)
         if (!result) {
             __atomic_store_n(&h->leds, leds, __ATOMIC_RELEASE);
             h->leds_valid = 1;
-            kinfo("[USB-HID] %04x:%04x keyboard LEDs=%x report=%u\n",
-                  h->iface->dev->vendor, h->iface->dev->product, (unsigned)leds,
-                  h->ite_keyboard ? 1 : 0);
+            klog_event(KLOG_INFO, "USB-HID", "%04x:%04x keyboard LEDs=%x report=%u\n",
+                       h->iface->dev->vendor, h->iface->dev->product, (unsigned)leds,
+                       h->ite_keyboard ? 1 : 0);
         } else {
-            kwarn("[USB-HID] keyboard LED SET_REPORT failed: %d\n", result);
+            klog_event(KLOG_WARN, "USB-HID", "keyboard LED SET_REPORT failed: %d\n", result);
         }
     }
     mutex_unlock(&h->led_lock);
@@ -433,16 +433,16 @@ static void usb_hid_select_protocol(usb_hid_dev_t *h)
                             USB_REQ_SET_PROTOCOL, protocol,
                             iface->interface_number, NULL, 0);
         if (r)
-            kwarn("[USB-HID] %04x:%04x SET_PROTOCOL(%u) failed: %d\n",
-                  udev->vendor, udev->product, protocol, r);
+            klog_event(KLOG_WARN, "USB-HID", "%04x:%04x SET_PROTOCOL(%u) failed: %d\n",
+                       udev->vendor, udev->product, protocol, r);
         if (h->ite_keyboard && !r) {
             uint8_t actual = 0xff;
             int check = usb_control_msg(udev,
                 USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
                 0x03 /* GET_PROTOCOL */, 0, iface->interface_number,
                 &actual, sizeof(actual));
-            kinfo("[USB-HID] %04x:%04x report protocol requested=%u actual=%u rc=%d\n",
-                  udev->vendor, udev->product, protocol, actual, check);
+            klog_event(KLOG_INFO, "USB-HID", "%04x:%04x report protocol requested=%u actual=%u rc=%d\n",
+                       udev->vendor, udev->product, protocol, actual, check);
         }
     }
     if (!h->ite_keyboard)
@@ -522,8 +522,8 @@ static int usb_hid_probe(device_t *dev)
                                                USB_XFER_INTERRUPT,
                                                ep->max_packet, ep->interval);
     if (r) {
-        kwarn("[USB-HID] %04x:%04x endpoint %02x configure failed: %d\n",
-              udev->vendor, udev->product, ep->addr, r);
+        klog_event(KLOG_WARN, "USB-HID", "%04x:%04x endpoint %02x configure failed: %d\n",
+                   udev->vendor, udev->product, ep->addr, r);
         return r;
     }
 
@@ -532,17 +532,17 @@ static int usb_hid_probe(device_t *dev)
     h->running = 1;
     r = usb_submit_urb(&h->urb);
     if (r) {
-        kwarn("[USB-HID] %04x:%04x first interrupt submit failed: %d\n",
-              udev->vendor, udev->product, r);
+        klog_event(KLOG_WARN, "USB-HID", "%04x:%04x first interrupt submit failed: %d\n",
+                   udev->vendor, udev->product, r);
         return r;
     }
 
-    kinfo("[USB-HID] %s ready: if=%u ep=%02x id=%04x:%04x mode=%s len=%u\n",
-          kind == USB_HID_KBD ? "keyboard" :
-          kind == USB_HID_MOUSE ? "mouse" : "tablet",
-          iface->interface_number, ep->addr, udev->vendor, udev->product,
-          h->ite_keyboard ? "report" : kind == USB_HID_TABLET ? "report" : "boot",
-          h->report_size);
+    klog_event(KLOG_INFO, "USB-HID", "%s ready: if=%u ep=%02x id=%04x:%04x mode=%s len=%u\n",
+               kind == USB_HID_KBD ? "keyboard" :
+               kind == USB_HID_MOUSE ? "mouse" : "tablet",
+               iface->interface_number, ep->addr, udev->vendor, udev->product,
+               h->ite_keyboard ? "report" : kind == USB_HID_TABLET ? "report" : "boot",
+               h->report_size);
     return 0;
 }
 

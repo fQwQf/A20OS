@@ -213,8 +213,8 @@ static int context_read(const struct arm_smmu_v2_route *route,
     if (reg == SMMU_CTX_TTBR0) {
         int rc = try_read64(route->controller, addr, value);
         if (rc)
-            kwarn("%s SMMU CB%u %s read failed (%d)\n", route->log_prefix,
-                  route->bank, context_registers[reg].name, rc);
+            klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU CB%u %s read failed (%d)\n", route->log_prefix,
+                       route->bank, context_registers[reg].name, rc);
         return rc;
     }
     uint32_t word;
@@ -235,16 +235,16 @@ static int context_write(const struct arm_smmu_v2_route *route,
     if (!rc)
         rc = context_read(route, reg, &observed);
     if (rc || ((observed ^ value) & mask)) {
-        kwarn("%s SMMU CB%u %s: wrote=0x%lx read=0x%lx mask=0x%lx (%d)\n",
-              route->log_prefix, route->bank, context_registers[reg].name,
-              (unsigned long)value, (unsigned long)observed,
-              (unsigned long)mask, rc ? rc : -EIO);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU CB%u %s: wrote=0x%lx read=0x%lx mask=0x%lx (%d)\n",
+                   route->log_prefix, route->bank, context_registers[reg].name,
+                   (unsigned long)value, (unsigned long)observed,
+                   (unsigned long)mask, rc ? rc : -EIO);
         return rc ? rc : -EIO;
     }
     if (reg == SMMU_CTX_TCR2 && ((observed ^ value) & SMMU_TCR2_TBI))
-        kinfo("%s SMMU CB%u TCR2: wrote=0x%lx read=0x%lx, TBI accepted for 32-bit DMA\n",
-              route->log_prefix, route->bank, (unsigned long)value,
-              (unsigned long)observed);
+        klog_event(KLOG_INFO, NULL, "%s SMMU CB%u TCR2: wrote=0x%lx read=0x%lx, TBI accepted for 32-bit DMA\n",
+                   route->log_prefix, route->bank, (unsigned long)value,
+                   (unsigned long)observed);
     return 0;
 }
 
@@ -318,9 +318,9 @@ static int write_stream_word(const struct arm_smmu_v2_route *route,
     if (!rc)
         rc = read32(route, reg, &observed);
     if (!rc && observed != value) {
-        kwarn("%s SMMU slot %u +0x%lx: wrote=0x%x read=0x%x\n",
-              route->log_prefix, route->slot,
-              (unsigned long)(reg - route->group0), value, observed);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU slot %u +0x%lx: wrote=0x%x read=0x%x\n",
+                   route->log_prefix, route->slot,
+                   (unsigned long)(reg - route->group0), value, observed);
         rc = -EIO;
     }
     return rc;
@@ -383,13 +383,13 @@ static int smmu_v2_activate(struct arm_smmu_v2_route *route)
         return -EINVAL;
     int rc = program_stream(route);
     if (rc) {
-        kwarn("%s SMMU stream 0x%x switch failed (%d): slot=%u bank=%u\n",
-              route->log_prefix, route->sid, rc, route->slot, route->bank);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU stream 0x%x switch failed (%d): slot=%u bank=%u\n",
+                   route->log_prefix, route->sid, rc, route->slot, route->bank);
     } else {
-        kinfo("%s SMMU stream 0x%x %s: slot=%u bank=%u arena=0x%lx\n",
-              route->log_prefix, route->sid,
-              route->firmware_identity ? "retained identity" : "mapped",
-              route->slot, route->bank, (unsigned long)route->dma_pa);
+        klog_event(KLOG_INFO, NULL, "%s SMMU stream 0x%x %s: slot=%u bank=%u arena=0x%lx\n",
+                   route->log_prefix, route->sid,
+                   route->firmware_identity ? "retained identity" : "mapped",
+                   route->slot, route->bank, (unsigned long)route->dma_pa);
     }
     return rc;
 }
@@ -405,9 +405,9 @@ static void smmu_v2_report_fault(const struct arm_smmu_v2_route *route)
         (fsr & SMMU_FSR_FAULTS) && fsr != 0xffffffffU &&
         !try_read64(route->controller, cb + SMMU_CB_FAR, &far) &&
         !read32(route, cb + SMMU_CB_FSYNR0, &fsynr))
-        kwarn("%s SMMU stream 0x%x CB%u fault: FSR=0x%x FAR=0x%lx FSYNR0=0x%x\n",
-              route->log_prefix, route->sid, route->bank, fsr,
-              (unsigned long)far, fsynr);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU stream 0x%x CB%u fault: FSR=0x%x FAR=0x%lx FSYNR0=0x%x\n",
+                   route->log_prefix, route->sid, route->bank, fsr,
+                   (unsigned long)far, fsynr);
 }
 
 static int activate_stream(struct xhci_platform_dma *dma)
@@ -453,8 +453,9 @@ static int smmu_v2_release(struct arm_smmu_v2_route *route)
             rc = disable_context(route);
     }
     if (rc) {
-        kwarn("%s SMMU stream 0x%x cleanup failed (%d); retaining slot, bank and DMA\n",
-              route->log_prefix, route->sid, rc);
+        klog_event(KLOG_WARN, NULL,
+                   "[WARN] %s SMMU stream 0x%x cleanup failed (%d); retaining slot, bank and DMA\n",
+                   route->log_prefix, route->sid, rc);
         return rc;
     }
     dma_free_coherent_aligned(route->tables, 2 * PAGE_SIZE, route->tables_pa);
@@ -484,9 +485,10 @@ static int select_context(struct arm_smmu_v2_route *route, size_t bytes,
     if (!banks || banks > ARM_SMMU_V2_MAX_BANKS || first >= banks)
         return -ENODEV;
     if (offset > bytes || banks > (bytes - offset) / pagesize) {
-        kwarn("%s SMMU MMIO 0x%lx too short: banks start=0x%lx count=%u stride=0x%lx\n",
-              route->log_prefix, (unsigned long)bytes, (unsigned long)offset,
-              banks, (unsigned long)pagesize);
+        klog_event(KLOG_WARN, NULL,
+                   "[WARN] %s SMMU MMIO 0x%lx too short: banks start=0x%lx count=%u stride=0x%lx\n",
+                   route->log_prefix, (unsigned long)bytes, (unsigned long)offset,
+                   banks, (unsigned long)pagesize);
         return -ERANGE;
     }
     volatile uint8_t *bank_base = route->group0 + offset;
@@ -556,12 +558,13 @@ static int select_context(struct arm_smmu_v2_route *route, size_t bytes,
     unsigned bank = first;
     while (bank < banks && unavailable[bank])
         bank++;
-    kinfo("%s SMMU banks: total=%u stage2=%u routed=%u enabled=%u unreadable=%u disabled-configured=%u\n",
-          route->log_prefix, banks, first, streams, enabled, unreadable,
-          disabled_configured);
+    klog_event(KLOG_INFO, NULL,
+               "%s SMMU banks: total=%u stage2=%u routed=%u enabled=%u unreadable=%u disabled-configured=%u\n",
+               route->log_prefix, banks, first, streams, enabled, unreadable,
+               disabled_configured);
     if (bank == banks || !route->asid) {
-        kwarn("%s SMMU no free bank or ASID (%#x)\n", route->log_prefix,
-              route->asid);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU no free bank or ASID (%#x)\n", route->log_prefix,
+                   route->asid);
         return -ENOSPC;
     }
     route->bank = bank;
@@ -656,8 +659,8 @@ static int smmu_v2_prepare_locked(struct arm_smmu_v2_route *route, device_t *dev
         (matches == 1 && type == SMMU_S2CR_BYPASS))
         return 0;
 
-    kinfo("%s SMMU stream 0x%x: matches=%u SMR=0x%x S2CR=0x%x\n",
-          route->log_prefix, sid, matches, matched_smr, matched_s2cr);
+    klog_event(KLOG_INFO, NULL, "%s SMMU stream 0x%x: matches=%u SMR=0x%x S2CR=0x%x\n",
+               route->log_prefix, sid, matches, matched_smr, matched_s2cr);
     if (matches > 1 || (matches && (((matched_smr >> 16) & sid_mask) ||
         (type != SMMU_S2CR_FAULT && type != SMMU_S2CR_TRANSLATE))) ||
         (!matches && empty == groups))
@@ -680,8 +683,8 @@ static int smmu_v2_prepare_locked(struct arm_smmu_v2_route *route, device_t *dev
                                  route->saved_s2cr))
         return -EAGAIN;
     unsigned ipa_size = id2 & 0xfU;
-    kinfo("%s SMMU geometry: ID1=0x%x ID2=0x%x MMIO=0x%lx\n",
-          route->log_prefix, id1, id2, (unsigned long)bytes);
+    klog_event(KLOG_INFO, NULL, "%s SMMU geometry: ID1=0x%x ID2=0x%x MMIO=0x%lx\n",
+               route->log_prefix, id1, id2, (unsigned long)bytes);
     if (!(id0 & SMMU_ID0_STAGE1) || !(id2 & SMMU_ID2_4K_TABLES) || ipa_size > 5U)
         return -EOPNOTSUPP;
     int rc = select_context(route, bytes, id0, id1, referenced);
@@ -689,17 +692,17 @@ static int smmu_v2_prepare_locked(struct arm_smmu_v2_route *route, device_t *dev
         return rc;
     rc = allocate_tables(route, dev);
     if (rc) {
-        kwarn("%s SMMU DMA arena allocation failed (%d)\n",
-              route->log_prefix, rc);
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU DMA arena allocation failed (%d)\n",
+                   route->log_prefix, rc);
         return rc;
     }
     rc = route->firmware_identity ? 0 : program_context(route, ipa_size);
     if (rc) {
         route->setup_failed = route->dirty_context != 0;
-        kwarn("%s SMMU context %u setup failed (%d)%s\n", route->log_prefix,
-              route->bank, rc,
-              route->setup_failed
-                  ? "; bank quarantined before stream activation" : "");
+        klog_event(KLOG_WARN, NULL, "[WARN] %s SMMU context %u setup failed (%d)%s\n", route->log_prefix,
+                   route->bank, rc,
+                   route->setup_failed
+                       ? "; bank quarantined before stream activation" : "");
         return rc;
     }
     route->dma.activate = activate_stream;

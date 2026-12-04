@@ -246,7 +246,7 @@ static int ensure_m0(volatile uint8_t *bar, const struct mhi_boot_contexts *c,
         if (boot)
             boot->elapsed++;
     }
-    kwarn("[SURFACE-WCN] MHI did not return to M0 after wake\n");
+    klog_event(KLOG_WARN, "SURFACE-WCN", "MHI did not return to M0 after wake\n");
     return -ETIMEDOUT;
 }
 
@@ -269,7 +269,7 @@ static int bhi_boot(volatile uint8_t *bhi, uint32_t image_dma, uint32_t sequence
         (rc = get(bhi + BHI_SIZE, &bytes)))
         return rc;
     if (low != image_dma || high || bytes != BOOT_SEGMENT) {
-        kwarn("[SURFACE-WCN] MHI BHI source register mismatch before download\n");
+        klog_event(KLOG_WARN, "SURFACE-WCN", "MHI BHI source register mismatch before download\n");
         return -EIO;
     }
     if (boot_cancelled(wait))
@@ -300,12 +300,14 @@ static void report_bhi_failure(volatile uint8_t *bar, volatile uint8_t *bhi,
     (void)wcn7850_read32(bhi + BHI_ADDR, &source_low);
     (void)wcn7850_read32(bhi + BHI_ADDR + 4, &source_high);
     (void)wcn7850_read32(bhi + BHI_SIZE, &bytes);
-    kwarn("[SURFACE-WCN] MHI BHI failed (%d): status=0x%x read=%d EE=%u error=0x%x dbg=%08x/%08x/%08x\n",
-          error, status, status_read, ee, code, debug1, debug2, debug3);
-    kwarn("[SURFACE-WCN] MHI BHI request: DMA=0x%x size=0x%x session=0x%x MHI CTRL=0x%x STATUS=0x%x\n",
-          image_dma, BOOT_SEGMENT, sequence, control, mhi_status);
-    kwarn("[SURFACE-WCN] MHI BHI source readback: DMA=0x%08x%08x size=0x%x\n",
-          source_high, source_low, bytes);
+    klog_event(KLOG_WARN, "SURFACE-WCN",
+               "MHI BHI failed (%d): status=0x%x read=%d EE=%u error=0x%x dbg=%08x/%08x/%08x\n",
+               error, status, status_read, ee, code, debug1, debug2, debug3);
+    klog_event(KLOG_WARN, "SURFACE-WCN",
+               "MHI BHI request: DMA=0x%x size=0x%x session=0x%x MHI CTRL=0x%x STATUS=0x%x\n",
+               image_dma, BOOT_SEGMENT, sequence, control, mhi_status);
+    klog_event(KLOG_WARN, "SURFACE-WCN", "MHI BHI source readback: DMA=0x%08x%08x size=0x%x\n",
+               source_high, source_low, bytes);
     /* Fingerprint the CPU-visible bytes presented to BHI. The package
      * records the same CRC over the first segment, independent of revision. */
     uint32_t crc = ~0U;
@@ -314,7 +316,7 @@ static void report_bhi_failure(volatile uint8_t *bar, volatile uint8_t *bhi,
         for (unsigned bit = 0; bit < 8; bit++)
             crc = (crc >> 1) ^ ((0U - (crc & 1U)) & 0xedb88320U);
     }
-    kwarn("[SURFACE-WCN] staged BHI firmware CRC32=%08x\n", ~crc);
+    klog_event(KLOG_WARN, "SURFACE-WCN", "staged BHI firmware CRC32=%08x\n", ~crc);
 }
 
 static int bhie_boot(volatile uint8_t *bhie, uint32_t vector, size_t bytes,
@@ -439,7 +441,8 @@ int wcn7850_mhi_reset(volatile uint8_t *bar)
         uint32_t status = ~0U;
         (void)get(bar + MHICTRL, &control);
         (void)get(bar + MHISTATUS, &status);
-        kwarn("[SURFACE-WCN] MHI reset failed (%d): CTRL=0x%x STATUS=0x%x\n", rc, control, status);
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "MHI reset failed (%d): CTRL=0x%x STATUS=0x%x\n", rc, control, status);
     }
     return rc;
 }
@@ -510,7 +513,7 @@ static int transfer_event(volatile uint8_t *bar, struct mhi_boot_contexts *c,
         c->tx_pending = false;
         c->tx_read = (c->tx_read + 1) % 64;
         if (overflow)
-            kwarn("[SURFACE-WCN] MHI discarded an overflowing IPCR transmission\n");
+            klog_event(KLOG_WARN, "SURFACE-WCN", "MHI discarded an overflowing IPCR transmission\n");
         return 0;
     }
     if (channel != 21 || (!overflow && length > IPCR_PACKET_BYTES) ||
@@ -566,12 +569,12 @@ static int handle_event(volatile uint8_t *bar, struct mhi_boot_contexts *c,
         return value >= MHI_STATE_READY && value <= MHI_STATE_M2 ? 0 : -EIO;
     if (type == 0x40) {
         if (value == MHI_EE_RDDM)
-            kwarn("[SURFACE-WCN] MHI reported firmware crash (RDDM)\n");
+            klog_event(KLOG_WARN, "SURFACE-WCN", "MHI reported firmware crash (RDDM)\n");
         return value == MHI_EE_SBL || value == MHI_EE_AMSS || value == MHI_EE_WFW ? 0 : -EIO;
     }
     if (type == 0x50) /* Bandwidth hint. ath12k keeps the negotiated PCIe link. */
         return 0;
-    kwarn("[SURFACE-WCN] Unexpected MHI event type=0x%x value=0x%x\n", type, value);
+    klog_event(KLOG_WARN, "SURFACE-WCN", "Unexpected MHI event type=0x%x value=0x%x\n", type, value);
     return -EIO;
 }
 
@@ -671,7 +674,7 @@ int wcn7850_mhi_ipcr_start(volatile uint8_t *bar, void *arena)
     rc = address(bar + c->channel_db + 21 * 8, c->channels[21].write);
     if (!rc) {
         c->ipcr_started = true;
-        kinfo("[SURFACE-WCN] MHI IPCR channels 20/21 started\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "MHI IPCR channels 20/21 started\n");
     }
     return rc;
 }
@@ -729,7 +732,7 @@ int wcn7850_mhi_boot(volatile uint8_t *bar, void *arena, uint32_t arena_dma,
     volatile uint8_t *bhie = bar + bhie_off;
     rc = prepare_pbl(bar);
     if (rc) {
-        kwarn("[SURFACE-WCN] MHI PBL preparation failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "MHI PBL preparation failed (%d)\n", rc);
         return rc;
     }
     if (boot_cancelled(&wait))
@@ -737,7 +740,7 @@ int wcn7850_mhi_boot(volatile uint8_t *bar, void *arena, uint32_t arena_dma,
     memcpy(arena, image, BOOT_SEGMENT);
     dma_sync_for_device(arena, BOOT_SEGMENT);
     if (memcmp(arena, image, BOOT_SEGMENT)) {
-        kwarn("[SURFACE-WCN] staged BHI firmware differs from file before doorbell\n");
+        klog_event(KLOG_WARN, "SURFACE-WCN", "staged BHI firmware differs from file before doorbell\n");
         return -EIO;
     }
 
@@ -767,7 +770,7 @@ int wcn7850_mhi_boot(volatile uint8_t *bar, void *arena, uint32_t arena_dma,
     if (!rc)
         rc = boot_wait_value(bhi + BHI_EE, 0xffffffffU, MHI_EE_SBL, &wait);
     if (rc) {
-        kwarn("[SURFACE-WCN] MHI READY/SBL failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "MHI READY/SBL failed (%d)\n", rc);
         return rc;
     }
 
@@ -780,8 +783,8 @@ int wcn7850_mhi_boot(volatile uint8_t *bar, void *arena, uint32_t arena_dma,
         uint32_t status = ~0U, ee = ~0U;
         (void)get(bhie + BHIE_STATUS, &status);
         (void)get(bhi + BHI_EE, &ee);
-        kwarn("[SURFACE-WCN] MHI BHIE/AMSS failed (%d): status=0x%x EE=%u\n", rc, status, ee);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "MHI BHIE/AMSS failed (%d): status=0x%x EE=%u\n", rc, status, ee);
     } else
-        kinfo("[SURFACE-WCN] MHI firmware entered AMSS/M0\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "MHI firmware entered AMSS/M0\n");
     return rc;
 }

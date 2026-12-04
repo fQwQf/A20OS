@@ -210,9 +210,9 @@ int wcn7850_service_bind(struct device *dev, struct wcn7850_wmi *wmi,
     if (!rc && attached) {
         net_stack_attach_interfaces();
         rc = net_stack_device_hwaddr(dev, station_mac);
-        kinfo("[SURFACE-WCN] station MAC=%02x:%02x:%02x:%02x:%02x:%02x source=%s\n",
-              station_mac[0], station_mac[1], station_mac[2], station_mac[3],
-              station_mac[4], station_mac[5], platform_mac.bytes ? platform_mac.source : "WMI ready");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "station MAC=%02x:%02x:%02x:%02x:%02x:%02x source=%s\n",
+                   station_mac[0], station_mac[1], station_mac[2], station_mac[3],
+                   station_mac[4], station_mac[5], platform_mac.bytes ? platform_mac.source : "WMI ready");
         /* Some backends discover this device only in their attach pass. */
         if (rc == -ENODEV || rc == -EOPNOTSUPP)
             rc = 0;

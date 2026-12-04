@@ -520,8 +520,8 @@ static int hda_close(device_t *dev)
     if (!hda)
         return -ENODEV;
     mutex_lock(&hda->lock);
-    kinfo("[HDA] playback starts=%u underruns=%u\n",
-          hda->stream_starts, hda->stream_underruns);
+    klog_event(KLOG_INFO, "HDA", "playback starts=%u underruns=%u\n",
+               hda->stream_starts, hda->stream_underruns);
     hda->stream_starts = 0;
     hda->stream_underruns = 0;
     mutex_unlock(&hda->lock);
@@ -778,17 +778,17 @@ static int hda_probe(device_t *dev)
     mutex_unlock(&hda->lock);
     if (ret < 0)
         goto fail_io;
-    kinfo("HDA_STREAM_SMOKE: PASS\n");
+    klog_event(KLOG_INFO, NULL, "HDA_STREAM_SMOKE: PASS\n");
 #endif
-    kinfo("[HDA] %s codec=%u afg=%u dac=%u pin=%u, 48000 Hz stereo S16_LE\n",
-          dev->name, hda->codec, hda->afg, hda->dac, hda->pin);
+    klog_event(KLOG_INFO, "HDA", "%s codec=%u afg=%u dac=%u pin=%u, 48000 Hz stereo S16_LE\n",
+               dev->name, hda->codec, hda->afg, hda->dac, hda->pin);
     return 0;
 
 fail_nomem:
     return -ENOMEM;
 fail_io:
-    kerr("[HDA] %s probe failed at %s: %d (codec=%u afg=%u dac=%u pin=%u)\n",
-         dev->name, stage, ret, hda->codec, hda->afg, hda->dac, hda->pin);
+    klog_event(KLOG_ERR, "HDA", "%s probe failed at %s: %d (codec=%u afg=%u dac=%u pin=%u)\n",
+               dev->name, stage, ret, hda->codec, hda->afg, hda->dac, hda->pin);
     return ret;
 fail_nodev:
     return -ENODEV;

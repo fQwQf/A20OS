@@ -15,6 +15,7 @@
 | 记录次数、耗时、事件顺序及锁争用 | `/proc/a20/perf`、`/proc/a20/trace`、`/proc/a20/lock_contention`；[测量与轨迹说明](observability.md) |
 | 从 QEMU 或实体板收集一次完整测试 | 宿主运行 `tools/a20 diagnose`；[证据包与比较](observability.md) |
 | 读取磁盘上的历史启动日志 | 宿主运行 `tools/a20log`；[存储位置与故障取证](persistent-logging.md) |
+| 核对仍在使用的旧日志接口及启动、panic 直出 | [旧日志调用保留清单](legacy-call-audit.md) |
 | 核对已执行的验证与适用范围 | [日志/报告验证](boot-report-validation-2026-11-15.md)、[移植/测量验证](observability-validation-2026-11-15.md) |
 
 ## 日常查看与保存

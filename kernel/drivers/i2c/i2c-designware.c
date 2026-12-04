@@ -453,7 +453,7 @@ out:
         int recovered = dw_i2c_abort_transfer(i2c);
         cleanup = recovered;
         if (ret == -ETIMEDOUT && (++i2c->recovery_count <= 5 || !(i2c->recovery_count % 16)))
-            kinfo("[I2C-DW] timeout recovery: abort/disable result=%d\n", recovered);
+            klog_event(KLOG_INFO, "I2C-DW", "timeout recovery: abort/disable result=%d\n", recovered);
     } else {
         cleanup = dw_i2c_disable(i2c);
         ret = cleanup;
@@ -502,9 +502,9 @@ static int dw_i2c_program_timing(dw_i2c_controller_t *i2c)
     dw_write(i2c, DW_IC_SS_SCL_LCNT, ss_l);
     dw_write(i2c, DW_IC_FS_SCL_HCNT, fs_h);
     dw_write(i2c, DW_IC_FS_SCL_LCNT, fs_l);
-    kinfo("[I2C-DW] timings: ic_clk=%u speed=%u ss=%u/%u fs=%u/%u\n",
-          (unsigned)i2c->ic_clk_hz, (unsigned)i2c->bus_speed_hz,
-          (unsigned)ss_h, (unsigned)ss_l, (unsigned)fs_h, (unsigned)fs_l);
+    klog_event(KLOG_INFO, "I2C-DW", "timings: ic_clk=%u speed=%u ss=%u/%u fs=%u/%u\n",
+               (unsigned)i2c->ic_clk_hz, (unsigned)i2c->bus_speed_hz,
+               (unsigned)ss_h, (unsigned)ss_l, (unsigned)fs_h, (unsigned)fs_l);
     return 0;
 }
 
@@ -582,8 +582,8 @@ static int dw_i2c_probe(device_t *dev)
      * cleanup. Only a verified controller becomes our hardware to stop. */
     uint32_t type = dw_read(i2c, DW_IC_COMP_TYPE);
     if (type != DW_COMP_TYPE_VALUE) {
-        kerr("[I2C-DW] component type 0x%08x != 0x%08x; not this "
-             "controller\n", type, DW_COMP_TYPE_VALUE);
+        klog_event(KLOG_ERR, "I2C-DW", "component type 0x%08x != 0x%08x; not this "
+                   "controller\n", type, DW_COMP_TYPE_VALUE);
         return -ENODEV;
     }
     i2c->hardware_owned = 1;
@@ -600,7 +600,7 @@ static int dw_i2c_probe(device_t *dev)
 
     rc = dw_i2c_init_hw(i2c);
     if (rc) {
-        kerr("[I2C-DW] controller did not initialise\n");
+        klog_event(KLOG_ERR, "I2C-DW", "controller did not initialise\n");
         return rc;
     }
     /* Publish only after checked transition to the idle-disabled state. */
@@ -619,10 +619,10 @@ static int dw_i2c_probe(device_t *dev)
         return rc;
     i2c->adapter_registered = 1;
 
-    kinfo("[I2C-DW] adapter %d ready: speed=%u Hz ic_clk=%u Hz "
-          "fifo tx=%u rx=%u\n",
-          nr, (unsigned)i2c->bus_speed_hz, (unsigned)i2c->ic_clk_hz,
-          (unsigned)i2c->tx_fifo_depth, (unsigned)i2c->rx_fifo_depth);
+    klog_event(KLOG_INFO, "I2C-DW", "adapter %d ready: speed=%u Hz ic_clk=%u Hz "
+               "fifo tx=%u rx=%u\n",
+               nr, (unsigned)i2c->bus_speed_hz, (unsigned)i2c->ic_clk_hz,
+               (unsigned)i2c->tx_fifo_depth, (unsigned)i2c->rx_fifo_depth);
     return 0;
 }
 

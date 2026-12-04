@@ -99,10 +99,10 @@ static int smmu_handoff(volatile uint8_t *regs, uint32_t id0)
     if (!rc && error != error_ack)
         rc = surface_wcn_try_write32(regs + GERRORN, error);
     if (!rc)
-        kinfo("[SURFACE-WCN] PCIe SMMUv3 firmware handoff complete (CR0 was 0x%x)\n", cr0);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe SMMUv3 firmware handoff complete (CR0 was 0x%x)\n", cr0);
     else
-        kwarn("[SURFACE-WCN] PCIe SMMUv3 handoff rejected after reading IDR0=0x%x (%d)\n",
-              id0, rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe SMMUv3 handoff rejected after reading IDR0=0x%x (%d)\n",
+                   id0, rc);
     return rc;
 }
 
@@ -118,8 +118,8 @@ static int command_completion(volatile uint8_t *regs, unsigned expected)
         if (rc)
             return rc;
         if ((cons & CMDQ_CONS_ERROR) || ((error ^ ack) & GERROR_MASK)) {
-            kwarn("[SURFACE-WCN] SMMUv3 command rejected CONS=0x%x GERROR=0x%x\n",
-                  cons, error ^ ack);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "SMMUv3 command rejected CONS=0x%x GERROR=0x%x\n",
+                       cons, error ^ ack);
             return -EIO;
         }
         if (cons == expected)
@@ -329,7 +329,7 @@ int wcn7850_dma_alloc(struct wcn7850_dma *smmu, struct device *dev,
     rc = invalidate_tables(smmu);
     if (rc) {
         smmu->failed = true;
-        kwarn("[SURFACE-WCN] SMMUv3 DMA expansion failed (%d), backing retained\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "SMMUv3 DMA expansion failed (%d), backing retained\n", rc);
         return rc;
     }
     *iova = address;
@@ -492,8 +492,8 @@ int surface_pcie_smmu_start(struct wcn7850_dma *smmu, struct device *dev,
     if (!rc) {
         smmu->command_prod = 3;
         smmu->arena_dma = SURFACE_PCIE_DMA_BASE;
-        kinfo("[SURFACE-WCN] SMMUv3 SID=0x%x mapped DMA arena, IOVA 0x%x bytes=0x%x\n",
-              sid, SURFACE_PCIE_DMA_BASE, SURFACE_PCIE_DMA_SIZE);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "SMMUv3 SID=0x%x mapped DMA arena, IOVA 0x%x bytes=0x%x\n",
+                   sid, SURFACE_PCIE_DMA_BASE, SURFACE_PCIE_DMA_SIZE);
         return 0;
     }
 
@@ -532,7 +532,7 @@ int surface_pcie_dma_start(struct wcn7850_dma *smmu, struct device *dev,
     }
     smmu->arena_dma = (uint32_t)pa;
     smmu->firmware_owned = true;
-    kinfo("[SURFACE-WCN] PCIe SMMUv3 owned by firmware; DMA arena 0x%x bytes=0x%x\n",
-          smmu->arena_dma, SURFACE_PCIE_DMA_SIZE);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe SMMUv3 owned by firmware; DMA arena 0x%x bytes=0x%x\n",
+               smmu->arena_dma, SURFACE_PCIE_DMA_SIZE);
     return 0;
 }

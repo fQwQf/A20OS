@@ -1115,11 +1115,11 @@ int acpi_pci_register_mmio_apertures(void)
         int rc = pci_mmio_aperture_register(segment, base, length);
         if (!rc) {
             registered++;
-            kinfo("[ACPI] PCI segment %u MMIO aperture from _CRS\n",
-                  segment);
+            klog_event(KLOG_INFO, "ACPI", "PCI segment %u MMIO aperture from _CRS\n",
+                       segment);
         } else if (rc != -EEXIST) {
-            kwarn("[ACPI] PCI segment %u: cannot register MMIO aperture: %d\n",
-                  segment, rc);
+            klog_event(KLOG_WARN, "ACPI", "PCI segment %u: cannot register MMIO aperture: %d\n",
+                       segment, rc);
         }
     }
     return registered;

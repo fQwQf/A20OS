@@ -650,8 +650,8 @@ static int vport_probe(device_t *dev)
                         p) == 0) {
             p->irq_registered = 1;
         } else {
-            kinfo("[VPORT] INTx %d unavailable, receive falls back to "
-                  "read/poll\n", p->vt.irq);
+            klog_event(KLOG_INFO, "VPORT", "INTx %d unavailable, receive falls back to "
+                       "read/poll\n", p->vt.irq);
             p->vt.irq = -1;
         }
     }
@@ -681,12 +681,12 @@ static int vport_probe(device_t *dev)
             __atomic_store_n(&p->valid, 0, __ATOMIC_RELEASE);
             return vport_fail(p, error);
         }
-        kinfo("[VPORT] bulk TTY ready (flow-controlled port 1, %u TX slots)\n",
-              VPORT_TX_SLOTS);
+        klog_event(KLOG_INFO, "VPORT", "bulk TTY ready (flow-controlled port 1, %u TX slots)\n",
+                   VPORT_TX_SLOTS);
     }
 
-    kinfo("[VPORT] virtio-console port 0 ready (irq=%d, /dev/vport0)\n",
-          p->vt.irq);
+    klog_event(KLOG_INFO, "VPORT", "virtio-console port 0 ready (irq=%d, /dev/vport0)\n",
+               p->vt.irq);
     return 0;
 }
 

@@ -33,8 +33,8 @@ int wcn7850_htt_receive(struct wcn7850_htt *htt, const void *buffer, size_t byte
         /* ath12k consumes the first LE32. The firmware may append words
          * inside the HTC payload, in addition to any outer HTC padding. */
         if (!htt->version_sent) {
-            kwarn("[SURFACE-WCN] HTT unsolicited VERSION_CONF word=0x%x bytes=%u\n",
-                  info, (unsigned)bytes);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "HTT unsolicited VERSION_CONF word=0x%x bytes=%u\n",
+                       info, (unsigned)bytes);
             return 0; /* Wait for the reply to our negotiated metadata version. */
         }
         if (major != 3)
@@ -44,13 +44,13 @@ int wcn7850_htt_receive(struct wcn7850_htt *htt, const void *buffer, size_t byte
                 return -EPROTO;
             if (htt->probe_sent && !htt->probe_answered) {
                 htt->probe_answered = true;
-                kinfo("[SURFACE-WCN] HTT VERSION_CONF received after WMI stall probe\n");
+                klog_event(KLOG_INFO, "SURFACE-WCN", "HTT VERSION_CONF received after WMI stall probe\n");
             }
             return 0;
         }
         htt->major = major; htt->minor = minor; htt->version_ready = true;
-        kinfo("[SURFACE-WCN] HTT VERSION_CONF protocol=%u.%u word=0x%x bytes=%u\n",
-              major, minor, info, (unsigned)bytes);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "HTT VERSION_CONF protocol=%u.%u word=0x%x bytes=%u\n",
+                   major, minor, info, (unsigned)bytes);
         return 0;
     }
     if (type == 3 || type == 0x1e || type == 0x2b) {
@@ -163,7 +163,7 @@ int wcn7850_htt_step(struct wcn7850_htt *htt, const struct wcn7850_wmi *wmi, uin
                 return 0;
             htt->probe_error = rc;
             htt->probe_sent = !rc;
-            kinfo("[SURFACE-WCN] HTT VERSION_REQ WMI stall probe CE4 rc=%d\n", rc);
+            klog_event(KLOG_INFO, "SURFACE-WCN", "HTT VERSION_REQ WMI stall probe CE4 rc=%d\n", rc);
         }
         return 0;
     }
@@ -172,7 +172,8 @@ int wcn7850_htt_step(struct wcn7850_htt *htt, const struct wcn7850_wmi *wmi, uin
         if (!rc) {
             htt->version_sent = true;
             htt->sent_at = now_ms;
-            kinfo("[SURFACE-WCN] HTT VERSION_REQ posted on endpoint %u\n", htt->htc->htt_endpoint);
+            klog_event(KLOG_INFO, "SURFACE-WCN",
+                       "HTT VERSION_REQ posted on endpoint %u\n", htt->htc->htt_endpoint);
         }
     } else if (!htt->version_ready) {
         return now_ms - htt->sent_at >= 3000 ? -ETIMEDOUT : 0;
@@ -186,7 +187,7 @@ int wcn7850_htt_step(struct wcn7850_htt *htt, const struct wcn7850_wmi *wmi, uin
             htt->filters_sent++;
     } else {
         htt->configured = true;
-        kinfo("[SURFACE-WCN] HTT posted 6 RX ring and 2 filter commands\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "HTT posted 6 RX ring and 2 filter commands\n");
         return 0;
     }
     return rc == -EAGAIN ? 0 : rc;

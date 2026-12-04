@@ -671,9 +671,9 @@ mm_seg_t *mm_seg_find(mm_struct_t *mm, vaddr_t addr)
     for (mm_seg_t *v = mm->mmap; v; v = v->next) {
         steps++;
         if (steps > 100000u) {
-            kerr("[VMAWALK] CYCLE pid? mm=%p addr=0x%lx steps=%u head=%p\n",
-                 (void *)mm, (unsigned long)addr, (unsigned)steps,
-                 (void *)mm->mmap);
+            klog_event(KLOG_ERR, "VMAWALK", "CYCLE pid? mm=%p addr=0x%lx steps=%u head=%p\n",
+                       (void *)mm, (unsigned long)addr, (unsigned)steps,
+                       (void *)mm->mmap);
             panic("mm_seg_find: mapping list cycle");
         }
         if (addr < v->end && addr >= v->start) {

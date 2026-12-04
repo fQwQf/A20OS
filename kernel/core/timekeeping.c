@@ -33,7 +33,7 @@ void timekeeping_wallclock_set_hw(uint64_t sec)
 {
     __atomic_store_n(&g_wallclock_from_hw, 1, __ATOMIC_RELEASE);
     timekeeping_set_realtime(sec, 0);
-    klog_write("[TIME] wallclock: hardware RTC adopted, unix=%llu\n",
+    klog_event(KLOG_INFO, "TIME", "wallclock: hardware RTC adopted, unix=%llu\n",
                (unsigned long long)sec);
 }
 

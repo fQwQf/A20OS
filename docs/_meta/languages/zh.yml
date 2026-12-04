@@ -37,6 +37,7 @@ pages:
   kernel/logging/persistent-logging: 持久日志与故障取证
   kernel/logging/boot-report: Boot Report 与屏幕诊断
   kernel/logging/observability: 移植测试与性能分析
+  kernel/logging/legacy-call-audit: 旧日志调用保留清单
   kernel/logging/observability-validation-2026-11-15: 可观测性验证记录
   kernel/logging/boot-report-validation-2026-11-15: Boot Report 验证记录
   README: 首页

@@ -173,8 +173,8 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
         machine_kexec_cancel();
         return rc;
     }
-    kinfo("[KEXEC] control page pa=0x%lx entry=0x%lx\n",
-          (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
+    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
+               (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
     memcpy(g_kexec_page, a20_arm32_kexec_trampoline, trampoline_size);
     arch_flush_icache_range(g_kexec_page, PAGE_SIZE);
     kinfo("[KEXEC] stopping CPUs from cpu=%u online=0x%x\n",
@@ -184,7 +184,7 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
         machine_kexec_cancel();
         return rc;
     }
-    kinfo("[KEXEC] PSCI reports remote CPUs off\n");
+    klog_event(KLOG_INFO, "KEXEC", "PSCI reports remote CPUs off\n");
     return 0;
 #endif
 }

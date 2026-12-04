@@ -27,7 +27,7 @@ static int read_reg(struct wcn7850_cc *cc, unsigned reg, uint32_t *value)
     if (!rc && *value == ~0U)
         rc = -EIO;
     if (rc)
-        kwarn("[SURFACE-WCN] cookie read reg=0x%x rc=%d\n", reg, rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "cookie read reg=0x%x rc=%d\n", reg, rc);
     return rc;
 }
 
@@ -40,8 +40,8 @@ static int write_checked(struct wcn7850_cc *cc, unsigned reg, uint32_t value, ui
     if (!rc && ((check ^ value) & mask))
         rc = -EIO;
     if (rc) {
-        kwarn("[SURFACE-WCN] cookie write reg=0x%x expected=0x%x mask=0x%x read=0x%x rc=%d\n",
-              reg, value, mask, check, rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "cookie write reg=0x%x expected=0x%x mask=0x%x read=0x%x rc=%d\n",
+                   reg, value, mask, check, rc);
         cc->failed = true;
     }
     return rc;
@@ -55,8 +55,8 @@ int wcn7850_cc_prepare(struct wcn7850_cc *cc, struct wcn7850_bus *port,
     if (cc->prepared && cc->port == port)
         return 0;
     if (cc->prepared || cc->spt_iova) {
-        kwarn("[SURFACE-WCN] cookie ownership conflict prepared=%u SPT=0x%x\n",
-              cc->prepared, cc->spt_iova);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "cookie ownership conflict prepared=%u SPT=0x%x\n",
+                   cc->prepared, cc->spt_iova);
         return -EBUSY;
     }
     if (!qmi->devmem_valid || !qmi->devmem[0].start || !qmi->devmem[0].size)
@@ -123,7 +123,7 @@ int wcn7850_cc_enable(struct wcn7850_cc *cc)
         rc = write_checked(cc, WBM_CONVERT, value | 0x13aU, 0x13aU);
     if (!rc) {
         cc->enabled = true;
-        kinfo("[SURFACE-WCN] REO/WBM cookie conversion enabled\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "REO/WBM cookie conversion enabled\n");
     } else {
         cc->failed = true;
     }

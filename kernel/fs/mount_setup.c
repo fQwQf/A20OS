@@ -945,7 +945,7 @@ int mount_ramfs_distro(void) {
             if (rc != -ENODEV && rc != -ENODATA) {
                 if (probe_error == -ENODEV || rc == -EIO)
                     probe_error = rc;
-                kdebug("[DISTRO] disk %u GPT probe failed (%d)\n", index, rc);
+                klog_event(KLOG_DEBUG, "DISTRO", "disk %u GPT probe failed (%d)\n", index, rc);
             }
             continue;
         }
@@ -961,7 +961,7 @@ int mount_ramfs_distro(void) {
         return probe_error;
     int rc = try_mount(&distro.block, "/extra", "ext4");
     if (rc) {
-        kwarn("[DISTRO] disk %d ext4 mount failed (%d)\n", selected_index, rc);
+        klog_event(KLOG_WARN, "DISTRO", "disk %d ext4 mount failed (%d)\n", selected_index, rc);
         return rc;
     }
     g_distro_disk_index = selected_index;
