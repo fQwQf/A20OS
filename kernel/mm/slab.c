@@ -520,7 +520,7 @@ void kfree(void *ptr) {
         pfn_t pfn = virt_to_pfn(bhdr);
         if (pfn_valid(pfn) &&
             pfa.meta[pfn].flags == FRAME_F_ALLOC &&
-            pfa.meta[pfn].refcount > 0 &&
+            __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) > 0 &&
             (uintptr_t)bhdr % PAGE_SIZE == 0) {
             if (!big_alloc_canary_ok(bhdr)) {
                 printf("[SLAB BUG] kfree(%p): big-alloc canary clobbered order=%u ra=0x%lx\n",
