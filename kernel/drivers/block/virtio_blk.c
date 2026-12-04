@@ -44,6 +44,8 @@ _Static_assert(__builtin_offsetof(virtq_desc_t, addr) ==
 #define VIRTIO_BLK_POLL_BACKOFF_MIN_SPINS 4U
 #define VIRTIO_BLK_POLL_BACKOFF_MAX_SPINS 128U
 #define VIRTIO_BLK_BOUNCE_BYTES           (64U * 1024U)
+#define VIRTIO_BLK_BOUNCE_SECTORS         \
+    (VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE)
 #define VIRTIO_BLK_MAX_TRANSFER_BYTES     (1024U * 1024U)
 #define VIRTIO_BLK_MAX_TRANSFER_SECTORS   \
     (VIRTIO_BLK_MAX_TRANSFER_BYTES / VIRTIO_BLK_SECTOR_SIZE)
@@ -1326,17 +1328,26 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
     size_t window_limit = inst->request_slots;
     if (window_limit > 16)
         window_limit = 16;
-    size_t offset = 0;
+    size_t index = 0;
+    size_t chunk_off = 0;
 
-    while (offset < nr) {
+    while (index < nr) {
         virtio_blk_req_t *pending[VIRTIO_BLK_MAX_REQ_SLOTS];
         uint64_t pending_lba[VIRTIO_BLK_MAX_REQ_SLOTS];
         size_t submitted = 0;
         int submit_error = 0;
         int queue_full = 0;
 
-        while (submitted < window_limit && submitted < nr - offset) {
-            size_t index = offset + submitted;
+        while (submitted < window_limit && index < nr) {
+            /* submit_req bounces through a 64 KiB driver buffer; a larger
+             * vector from the block cache must be split here rather than
+             * rejected, because read_sector/write_sector already split it. */
+            size_t remaining = writes[index].count - chunk_off;
+            size_t chunk = remaining > VIRTIO_BLK_BOUNCE_SECTORS
+                               ? VIRTIO_BLK_BOUNCE_SECTORS : remaining;
+            uint64_t lba = writes[index].lba + chunk_off;
+            const void *buf = (const uint8_t *)writes[index].buf +
+                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
             proc_wake_q_t wake_q;
             proc_wake_q_init(&wake_q);
             uint64_t flags = spin_lock_irqsave(&inst->lock);
@@ -1345,13 +1356,10 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
             if (!inst->blk.valid || inst->closing) {
                 submit_error = inst->closing ? -ESHUTDOWN : -ENODEV;
             } else {
-                req = virtio_blk_alloc_req_locked(
-                    inst, &wake_q, writes[index].count, 1, 0);
+                req = virtio_blk_alloc_req_locked(inst, &wake_q, chunk, 1, 0);
                 if (req) {
                     submit_ret = virtio_blk_submit_req(
-                        inst, req, writes[index].lba,
-                        (void *)writes[index].buf, writes[index].count,
-                        1, 0, 0);
+                        inst, req, lba, (void *)buf, chunk, 1, 0, 0);
                     if (submit_ret < 0)
                         req->in_use = 0;
                 } else {
@@ -1370,8 +1378,13 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
                 break;
             }
             pending[submitted] = req;
-            pending_lba[submitted] = writes[index].lba;
+            pending_lba[submitted] = lba;
             submitted++;
+            chunk_off += chunk;
+            if (chunk_off == writes[index].count) {
+                index++;
+                chunk_off = 0;
+            }
         }
 
         if (submitted > 0) {
@@ -1382,12 +1395,20 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
         }
 
         if (submitted == 0 && queue_full && !submit_error) {
-            size_t index = offset;
-            int ret = blk_write_sector(dev, writes[index].lba,
-                                       writes[index].buf, writes[index].count);
+            size_t remaining = writes[index].count - chunk_off;
+            size_t chunk = remaining > VIRTIO_BLK_BOUNCE_SECTORS
+                               ? VIRTIO_BLK_BOUNCE_SECTORS : remaining;
+            uint64_t lba = writes[index].lba + chunk_off;
+            const void *buf = (const uint8_t *)writes[index].buf +
+                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
+            int ret = blk_write_sector(dev, lba, buf, chunk);
             if (ret < 0)
                 return ret;
-            offset++;
+            chunk_off += chunk;
+            if (chunk_off == writes[index].count) {
+                index++;
+                chunk_off = 0;
+            }
             continue;
         }
 
@@ -1402,7 +1423,6 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
             return submit_error;
         if (wait_error)
             return wait_error;
-        offset += submitted;
     }
     return 0;
 }
