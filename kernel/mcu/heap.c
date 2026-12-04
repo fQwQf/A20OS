@@ -1,6 +1,9 @@
 #include "mm/slab.h"
 #include "core/arch.h"
 #include "core/string.h"
+#ifdef CONFIG_MCU_BENCH
+#include "core/timer.h"
+#endif
 #include "heap_backend.h"
 #include "heap.h"
 #ifdef CONFIG_MCU_SHARED_KERNEL
@@ -28,6 +31,27 @@ extern char _heap_end[];
 static mcu_heap_block_t *heap_head;
 static uintptr_t heap_start_addr;
 static uintptr_t heap_end_addr;
+
+#ifdef CONFIG_MCU_BENCH
+static size_t heap_used_now;
+static size_t heap_peak_used;
+static uint64_t heap_worst_alloc_ticks;
+static uint32_t heap_alloc_count;
+static uint32_t heap_free_count;
+static uint32_t heap_alloc_failures;
+static uint32_t heap_backend_calls;
+static uint32_t heap_backend_success;
+
+static void heap_bench_note_alloc(size_t size, uint64_t start_ticks) {
+    heap_used_now += size;
+    if (heap_used_now > heap_peak_used)
+        heap_peak_used = heap_used_now;
+    uint64_t elapsed = timer_get_ticks() - start_ticks;
+    if (elapsed > heap_worst_alloc_ticks)
+        heap_worst_alloc_ticks = elapsed;
+    heap_alloc_count++;
+}
+#endif
 
 static size_t align_heap(size_t value) {
     return (value + CONFIG_MCU_HEAP_ALIGNMENT - 1U) &
@@ -77,12 +101,32 @@ void mcu_heap_get_stats(mcu_heap_stats_t *stats) {
     }
     heap_unlock(flags);
     stats->used_bytes = stats->arena_bytes - stats->free_bytes;
+#ifdef CONFIG_MCU_BENCH
+    stats->peak_used_bytes = heap_peak_used;
+    stats->worst_alloc_ticks = heap_worst_alloc_ticks;
+    stats->alloc_count = heap_alloc_count;
+    stats->free_count = heap_free_count;
+    stats->alloc_failures = heap_alloc_failures;
+    stats->backend_calls = heap_backend_calls;
+    stats->backend_success = heap_backend_success;
+#else
+    stats->peak_used_bytes = 0;
+    stats->worst_alloc_ticks = 0;
+    stats->alloc_count = 0;
+    stats->free_count = 0;
+    stats->alloc_failures = 0;
+    stats->backend_calls = 0;
+    stats->backend_success = 0;
+#endif
 }
 
 void *kmalloc(size_t size) {
     if (size == 0 || size > SIZE_MAX - (CONFIG_MCU_HEAP_ALIGNMENT - 1U))
         return NULL;
     size = align_heap(size);
+#ifdef CONFIG_MCU_BENCH
+    uint64_t bench_start = timer_get_ticks();
+#endif
     uint32_t flags = heap_lock();
     for (mcu_heap_block_t *b = heap_head; b; b = b->next) {
         if (!b->free || b->size < size)
@@ -97,14 +141,32 @@ void *kmalloc(size_t size) {
             b->size = size;
         }
         b->free = 0;
+#ifdef CONFIG_MCU_BENCH
+        heap_bench_note_alloc(b->size, bench_start);
+#endif
         heap_unlock(flags);
         return b + 1;
     }
     heap_unlock(flags);
+#ifdef CONFIG_MCU_BENCH
+    heap_backend_calls++;
+#endif
 #ifdef CONFIG_MCU_SHARED_KERNEL
+#ifdef CONFIG_MCU_BENCH
+    heap_alloc_failures++;
+#endif
     return NULL;
 #else
-    return arch_mcu_heap_alloc(size);
+    void *backend = arch_mcu_heap_alloc(size);
+#ifdef CONFIG_MCU_BENCH
+    if (backend) {
+        heap_backend_success++;
+        heap_bench_note_alloc(size, bench_start);
+    } else {
+        heap_alloc_failures++;
+    }
+#endif
+    return backend;
 #endif
 }
 
@@ -113,6 +175,12 @@ void kfree(void *ptr) {
         return;
 #ifndef CONFIG_MCU_SHARED_KERNEL
     if (arch_mcu_heap_owns(ptr)) {
+#ifdef CONFIG_MCU_BENCH
+        size_t owned_size = arch_mcu_heap_allocation_size(ptr);
+        heap_used_now = heap_used_now >= owned_size ?
+                        heap_used_now - owned_size : 0;
+        heap_free_count++;
+#endif
         arch_mcu_heap_free(ptr);
         return;
     }
@@ -123,6 +191,11 @@ void kfree(void *ptr) {
         return;
     uint32_t flags = heap_lock();
     mcu_heap_block_t *block = (mcu_heap_block_t *)ptr - 1;
+#ifdef CONFIG_MCU_BENCH
+    heap_used_now = heap_used_now >= block->size ?
+                    heap_used_now - block->size : 0;
+    heap_free_count++;
+#endif
     block->free = 1;
     for (mcu_heap_block_t *b = heap_head; b && b->next; ) {
         if (b->free && b->next->free) {

@@ -14,6 +14,15 @@ struct vfile;
 #define READINESS_MODE_EDGE        (1u << 0)
 #define READINESS_MODE_ONESHOT     (1u << 1)
 
+/* Test-only barriers at the three lost-wakeup windows.  The hook runs without
+ * readiness locks held and must only make a bounded state change. */
+#define READINESS_TEST_AFTER_SAMPLE 0
+#define READINESS_TEST_AFTER_ATTACH 1
+#define READINESS_TEST_BEFORE_PARK  2
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+void readiness_test_set_hook(void (*fn)(int phase));
+#endif
+
 typedef struct readiness_source {
     wait_queue_t *queue;
     uintptr_t key;

@@ -25,6 +25,16 @@ pub const RLIMIT_RTPRIO: i32 = 14;
 pub const USER_STACK_MAX_SIZE: u64 = 8 * 1024 * 1024;
 pub const MAX_FILES: u64 = 4096;
 
+#[cfg(not(test))]
+extern "C" {
+    fn a20_fdtable_max_files() -> u64;
+}
+
+#[cfg(test)]
+fn a20_fdtable_max_files() -> u64 {
+    MAX_FILES
+}
+
 const CAP_SYS_RESOURCE: i32 = 24;
 
 const ESRCH: i32 = -3;
@@ -76,7 +86,7 @@ pub unsafe extern "C" fn a20_rlimit_get(t: *mut core::ffi::c_void, view: *const 
         let value = match resource {
             RLIMIT_STACK => USER_STACK_MAX_SIZE,
             RLIMIT_CORE => core,
-            RLIMIT_NOFILE => MAX_FILES,
+            RLIMIT_NOFILE => a20_fdtable_max_files(),
             RLIMIT_AS => u64::MAX,
             RLIMIT_NPROC => u64::MAX,
             RLIMIT_RTPRIO => return ESRCH,
@@ -150,7 +160,8 @@ pub unsafe extern "C" fn a20_rlimit_set(t: *mut core::ffi::c_void, view: *const 
             }
         },
         RLIMIT_NOFILE => unsafe {
-            update_limit(view.nofile, view.nofile_max, cur, max, MAX_FILES, cap)
+            update_limit(view.nofile, view.nofile_max, cur, max,
+                         a20_fdtable_max_files(), cap)
         },
         RLIMIT_AS => unsafe {
             update_limit(view.aspace, view.as_max, cur, max, u64::MAX, cap)

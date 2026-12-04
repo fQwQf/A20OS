@@ -1,0 +1,9 @@
+kernel/abi/native/sys_core.c:657:    int img_fd = fdtable_install_current_vfile(img_vf, 0);
+kernel/abi/native/sys_core.c:668:    fdtable_close_current(img_fd);
+kernel/abi/native/sys_core.c:669:    /* fdtable_close_current already released the consumed lookup reference.
+kernel/abi/native/sys_native_fs.c:124: * POSIX dirfd contract without exposing kernel fd numbers to userspace. */
+kernel/abi/native/startup.c:33:    int gfd = vfs_open(path, flags, 0);
+kernel/abi/native/startup.c:34:    if (gfd < 0) return -A20_ERR_NOT_FOUND;
+kernel/abi/native/startup.c:39:    vfile_t *vf = fdtable_get_current_file_ref(gfd);
+kernel/abi/native/startup.c:41:        vfs_close(gfd);
+kernel/abi/native/startup.c:49:        vfs_close(gfd);

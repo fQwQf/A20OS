@@ -85,6 +85,8 @@ class KernelCfg:
     cooperative_boot: bool | None = None
     storage_read_only: bool | None = None
     external_root: bool | None = None
+    fdtable_chunked: bool | None = None
+    native_handle_quota: int | None = None
     ramfs_user: bool | None = None
     ramfs_fastfetch: bool | None = None
     wifi_rtw89: bool | None = None
@@ -390,11 +392,13 @@ _SECTION_SPECS: Final = {
     "kernel": {f: ("bool" if f in {
         "bringup", "nommu", "ubsan", "swap", "werror",
         "cooperative_boot", "storage_read_only", "external_root", "ramfs_user",
+        "fdtable_chunked",
         "ramfs_fastfetch", "ramfs_media", "ramfs_distro", "ramfs_gui_test",
         "ramfs_driver_test", "wifi_rtw89", "wifi_wcn7850", "selftests",
     } else "int" if f in {
         "virtio_console_rx_slots", "virtio_console_tx_slots",
         "virtio_console_buffer_size", "virtio_console_ring_size",
+        "native_handle_quota",
     } else "str") for f in KernelCfg.__dataclass_fields__},
     "log": {f: ("bool" if f in ("enabled", "console", "persistent", "session",
                                 "loader", "report_context", "boot_report", "porting_report", "trace", "trace_boot", "metrics")

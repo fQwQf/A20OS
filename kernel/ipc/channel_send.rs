@@ -37,6 +37,10 @@ struct CloseView {
     message_head: *mut *mut MessageHeader,
 }
 
+/* Must stay field-for-field identical to the sender credential block in
+ * a20_ch_message (kernel/include/ipc/ipc.h).  The receive path addresses
+ * handle records at MessageHeader + data_len, so any drift here silently
+ * turns typed-channel validation into a type mismatch. */
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MessageAuth {
@@ -45,7 +49,12 @@ struct MessageAuth {
     euid: u32,
     gid: u32,
     egid: u32,
+    ngroups: u32,
     pad: u32,
+    cap_effective: u64,
+    cap_permitted: u64,
+    cap_ambient: u64,
+    groups: [u32; 32],
 }
 
 #[repr(C)]
@@ -204,8 +213,11 @@ const _: () = {
     assert!(offset_of!(HandleInfo, temporal_flags) == if usize::BITS == 64 { 36 } else { 28 });
     assert!(offset_of!(HandleInfo, security_label) == if usize::BITS == 64 { 40 } else { 32 });
     assert!(offset_of!(HandleInfo, pad2) == if usize::BITS == 64 { 44 } else { 36 });
-    assert!(size_of::<MessageHeader>() == 8 + size_of::<usize>() + 24);
     assert!(offset_of!(MessageHeader, next) == 8);
+    assert!(offset_of!(MessageHeader, auth) == 8 + size_of::<usize>());
+    assert!(size_of::<MessageHeader>() ==
+            8 + size_of::<usize>() + size_of::<MessageAuth>());
+    assert!(size_of::<MessageAuth>() >= 28 + 24 + 128);
     assert!(size_of::<QueueView>() == 6 * size_of::<usize>());
 };
 

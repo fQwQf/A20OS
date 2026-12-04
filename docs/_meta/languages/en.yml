@@ -2,6 +2,7 @@ sections:
   architecture: Architecture
   hybrid-kernel: Hybrid kernel
   native-abi: Native ABI
+  dual-abi: Dual ABI
   real-time-operating-system: Real-time operating system
   kernel-subsystems: Kernel subsystems
   scheduling: Scheduling
@@ -33,6 +34,10 @@ sections:
   releases: Releases
   contributing: Contributing
 pages:
+  dual-abi/07-dual-abi-objects-and-wait: Objects and wait mechanisms
+  dual-abi/08-dual-abi-implementation: Implementation guide
+  dual-abi/evidence/2026-12-03-stage0/README: Stage 0 baseline evidence
+  dual-abi/evidence/2026-12-03-stage6/README: Stage 6 benchmark evidence
   kernel/logging/README: Usage and extension
   kernel/logging/persistent-logging: Persistent logs and forensics
   kernel/logging/boot-report: Boot Report and screen diagnostics

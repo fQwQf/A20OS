@@ -649,34 +649,52 @@ int vfs_dirfd_path(int dirfd, char *out, size_t outsz) {
     return 0;
 }
 
-static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
-                           uint64_t resolve, bool *finish_fifo) {
+/* Starting directory spelling for an open.  A NULL reference means the
+ * caller's cwd, which is exactly the AT_FDCWD rule. */
+static int vfs_start_path(vfile_t *dir, char *out, size_t outsz) {
+    task_t *cur = proc_current();
+    const char *path;
+    if (!dir) {
+        path = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
+    } else {
+        if (!dir->vnode || dir->vnode->type != VFS_FT_DIR)
+            return -ENOTDIR;
+        if (!dir->path[0])
+            return -EINVAL;
+        path = dir->path;
+    }
+    size_t len = strlen(path);
+    if (len >= outsz)
+        return -ENAMETOOLONG;
+    memcpy(out, path, len + 1);
+    return 0;
+}
+
+/* Turn (start, path, resolve) into the canonical spelling used by path
+ * lookup.  This is shared by fd-based and reference-based opens so the two
+ * entry points cannot drift on absolute paths, chroot and openat2 rules. */
+static int vfs_open_logical_path(const char *start, const char *path,
+                                 uint64_t resolve, char *logical,
+                                 size_t logical_sz) {
     if (!path) return -EFAULT;
     task_t *cur = proc_current();
-    if (cur)
-        cur->vfs_open_errno = 0;
     const char *root = cur && cur->fs.root_path[0] ? cur->fs.root_path : "/";
 
-    char start[MAX_PATH_LEN];
-    int r = vfs_dirfd_path(dirfd, start, sizeof(start));
-    if (r < 0) return r;
-
-    char logical[MAX_PATH_LEN];
     if (path[0] == '/') {
         if (resolve & RESOLVE_IN_ROOT) {
             if (strcmp(start, "/") == 0)
-                snprintf(logical, sizeof(logical), "%s", path);
+                snprintf(logical, logical_sz, "%s", path);
             else
-                snprintf(logical, sizeof(logical), "%s%s", start, path);
+                snprintf(logical, logical_sz, "%s%s", start, path);
         } else {
-            snprintf(logical, sizeof(logical), "%s", path);
+            snprintf(logical, logical_sz, "%s", path);
         }
     } else {
         size_t slen = strlen(start);
         if (slen > 0 && start[slen - 1] == '/')
-            snprintf(logical, sizeof(logical), "%s%s", start, path);
+            snprintf(logical, logical_sz, "%s%s", start, path);
         else
-            snprintf(logical, sizeof(logical), "%s/%s", start, path);
+            snprintf(logical, logical_sz, "%s/%s", start, path);
     }
 
     if (resolve & RESOLVE_IN_ROOT) {
@@ -695,14 +713,65 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
             snprintf(rooted, sizeof(rooted), "%s%s", root, logical);
         if (vfs_path_normalize_absolute_with_root(rooted, root) < 0)
             return -ENAMETOOLONG;
-        strncpy(logical, rooted, sizeof(logical) - 1);
-        logical[sizeof(logical) - 1] = '\0';
+        strncpy(logical, rooted, logical_sz - 1);
+        logical[logical_sz - 1] = '\0';
     }
 
     if (resolve & RESOLVE_BENEATH) {
         if (path[0] != '/' && !relative_path_stays_beneath(path))
             return -EXDEV;
     }
+    return 0;
+}
+
+int vfs_path_at_ref(vfile_t *dir, const char *path, char *out, size_t outsz,
+                    bool root_bounded)
+{
+    if (!path) return -EFAULT;
+    if (!out || !outsz) return -EINVAL;
+    char start[MAX_PATH_LEN];
+    int r = 0;
+    /* An absolute spelling ignores the starting directory, including its
+     * capability validation, exactly like POSIX openat/mkdirat. */
+    if (path[0] != '/') {
+        r = vfs_start_path(dir, start, sizeof(start));
+        if (r < 0) return r;
+        if (root_bounded && dir) {
+            task_t *cur = proc_current();
+            const char *root =
+                cur && cur->fs.root_path[0] ? cur->fs.root_path : "/";
+            if (strcmp(root, "/") != 0 && !path_is_beneath(root, start))
+                return -EACCES;
+        }
+    } else {
+        start[0] = '/';
+        start[1] = '\0';
+    }
+    char logical[MAX_PATH_LEN];
+    r = vfs_open_logical_path(start, path, 0, logical, sizeof(logical));
+    if (r < 0) return r;
+    size_t len = strlen(logical);
+    if (len >= outsz) return -ENAMETOOLONG;
+    memcpy(out, logical, len + 1);
+    return 0;
+}
+
+/* Resolve and open, returning a held vfile reference.  Callers run this under
+ * the namespace mutation gate and perform any FIFO rendezvous after leaving
+ * it.  Unlike the fd wrapper this never publishes a descriptor, so no
+ * descriptor-table lock or quota is involved. */
+static int vfs_open_ref_core(const char *start, const char *path, int flags,
+                             int mode, uint64_t resolve, vfile_t **out) {
+    if (!path || !out) return -EFAULT;
+    *out = NULL;
+    task_t *cur = proc_current();
+    if (cur)
+        cur->vfs_open_errno = 0;
+    const char *root = cur && cur->fs.root_path[0] ? cur->fs.root_path : "/";
+
+    char logical[MAX_PATH_LEN];
+    int r = vfs_open_logical_path(start, path, resolve, logical, sizeof(logical));
+    if (r < 0) return r;
 
     char resolved[MAX_PATH_LEN];
     int lookup_err = 0;
@@ -823,25 +892,74 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
     }
     memcpy(vf->path, resolved, strlen(resolved) + 1);
 
-    int ofd = vfs_install_open_fd(vf, flags & O_CLOEXEC, finish_fifo);
+    vnode_put(vn);
+    *out = vf;
+    return 0;
+}
+
+int vfs_open_ref(vfile_t *dir, const char *path, int flags, int mode,
+                 uint64_t resolve, vfile_t **out)
+{
+    if (!path) return -EFAULT;
+    if (!out) return -EINVAL;
+    *out = NULL;
+
+    char start[MAX_PATH_LEN];
+    int ret = vfs_start_path(dir, start, sizeof(start));
+    if (ret < 0) return ret;
+
+    ret = mntns_mutation_enter();
+    if (ret < 0) return ret;
+    vfile_t *vf = NULL;
+    ret = vfs_open_ref_core(start, path, flags, mode, resolve, &vf);
+    mntns_mutation_leave();
+    if (ret < 0) return ret;
+
+    /* A blocking FIFO rendezvous sleeps; it must run with neither the
+     * namespace gate nor any descriptor-table lock held.  The held vfile is
+     * the open transaction until the caller publishes it. */
+    if (fifo_open_needs_finish(vf)) {
+        ret = fifo_finish_open(vf);
+        if (ret < 0) {
+            vfs_put_file(vf);
+            return ret;
+        }
+    }
+    *out = vf;
+    return 0;
+}
+
+static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
+                            uint64_t resolve) {
+    if (!path) return -EFAULT;
+    vfile_t *dir = NULL;
+    if (dirfd != AT_FDCWD) {
+        dir = fdtable_get_current_file_ref(dirfd);
+        if (!dir) return -EBADF;
+    }
+    vfile_t *vf = NULL;
+    int ret = vfs_open_ref(dir, path, flags, mode, resolve, &vf);
+    if (dir) vfs_put_file(dir);
+    if (ret < 0) return ret;
+
+    int ofd = fdtable_install_current_vfile(vf, flags & O_CLOEXEC);
     if (ofd < 0) {
-        vnode_put(vn);
-        if (vf->ops && vf->ops->close) vf->ops->close(vf);
-        vfile_free(vf);
+        vfs_put_file(vf);
         return -EMFILE;
     }
-    vnode_put(vn);
     return ofd;
 }
 
 int vfs_openat2(int dirfd, const char *path, int flags, int mode, uint64_t resolve)
 {
-    int ret = mntns_mutation_enter();
-    if (ret < 0) return ret;
-    bool finish_fifo = false;
-    ret = vfs_openat2_impl(dirfd, path, vfs_open_flags(flags), mode, resolve, &finish_fifo);
-    mntns_mutation_leave();
-    return vfs_finish_open(ret, finish_fifo);
+    if (!path) return -EFAULT;
+    /* Fail before path traversal, create or truncate when this task has no
+     * descriptor number left.  Linux open(2) reports EMFILE without touching
+     * the filesystem; doing the same keeps O_CREAT/O_TRUNC side effects out
+     * of a call that cannot publish its result. */
+    if (!fdtable_current_has_free_slot())
+        return -EMFILE;
+    return vfs_openat2_impl(dirfd, path, vfs_open_flags(flags), mode, resolve);
 }
 
 /* mknod creates directory metadata without opening an endpoint. In

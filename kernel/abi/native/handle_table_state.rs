@@ -771,8 +771,22 @@ pub unsafe extern "C" fn a20_rust_handle_table_used(
     if value.initialized == 1 { value.used } else { 0 }
 }
 
-/// Update the table's hard handle quota while holding its lock. Used by the
-/// host-only quota test hook; production tables receive their quota at init.
+/// Read the table's hard handle quota.  The caller holds the table lock.
+///
+/// # Safety
+/// `state` must be initialized and remain protected for the call.
+#[no_mangle]
+pub unsafe extern "C" fn a20_rust_handle_table_get_quota(
+    state: *const OpaqueHandleTableState,
+) -> u32 {
+    if state.is_null() || (state as usize) % align_of::<State>() != 0 { return 0; }
+    let value = unsafe { &*state.cast::<State>() };
+    if value.initialized == 1 { value.max_handles } else { 0 }
+}
+
+/// Update the table's hard handle quota while holding its lock.  Live slots
+/// above the new quota stay valid; only new installations are rejected, the
+/// same rule RLIMIT_NOFILE uses for already-open descriptors.
 ///
 /// # Safety
 /// `state` must be initialized and remain protected by the table lock.
@@ -782,7 +796,7 @@ pub unsafe extern "C" fn a20_rust_handle_table_set_quota(
     quota: u32,
 ) -> i32 {
     let Some(state) = (unsafe { state_mut(state) }) else { return ERR_INVALID };
-    if quota > state.max_capacity || quota < state.used { return ERR_INVALID; }
+    if quota > state.max_capacity { return ERR_INVALID; }
     state.max_handles = quota;
     0
 }

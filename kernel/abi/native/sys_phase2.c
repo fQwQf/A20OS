@@ -56,6 +56,8 @@ int64_t a20_handle_lookup_internal(struct a20_ht_internal *ht, a20_handle_t h,
                                    a20_handle_entry_t *out);
 int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
 struct a20_ht_internal *task_get_a20_ht(task_t *t);
+uint32_t a20_ht_get_quota(struct a20_ht_internal *ht);
+int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota);
 uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
 void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
 
@@ -125,6 +127,9 @@ int64_t sys_a20_task_get_limits(const a20_syscall_args_t *args)
     struct a20_resource_limits limits;
     a20_resource_limits_init_default(&limits);
     if (target) {
+        struct a20_ht_internal *target_ht = task_get_a20_ht(target);
+        if (target_ht)
+            limits.max_handles = a20_ht_get_quota(target_ht);
         limits.max_memory_bytes = (uint64_t)target->limits.stack;
     }
     proc_put(target);
@@ -162,8 +167,14 @@ int64_t sys_a20_task_set_limits(const a20_syscall_args_t *args)
     if (kargs.max_memory_bytes > A20_LIMIT_MEMORY_ABSOLUTE)
         goto out_access;
 
-    if (target->limits.nofile == 0 || kargs.max_handles < target->limits.nofile)
-        target->limits.nofile = (uint32_t)kargs.max_handles;
+    /* max_handles is the capability-table quota, not RLIMIT_NOFILE.  Linux
+     * descriptor limits are changed through rlimit(2) or the explicit spawn
+     * rlimit policy; a Native resource-manager call must not silently reduce
+     * the target's Linux descriptor space. */
+    struct a20_ht_internal *target_ht = task_get_a20_ht(target);
+    if (!target_ht || a20_ht_set_quota(target_ht,
+                                       (uint32_t)kargs.max_handles) < 0)
+        goto out_access;
 
     proc_put(target);
     return A20_OK;

@@ -8,6 +8,13 @@ typedef struct mcu_heap_stats {
     size_t used_bytes;
     size_t free_bytes;
     size_t largest_free_bytes;
+    size_t peak_used_bytes;
+    uint64_t worst_alloc_ticks;
+    uint32_t alloc_count;
+    uint32_t free_count;
+    uint32_t alloc_failures;
+    uint32_t backend_calls;
+    uint32_t backend_success;
 } mcu_heap_stats_t;
 
 void mcu_heap_init(void);

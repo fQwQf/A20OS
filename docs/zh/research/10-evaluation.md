@@ -37,7 +37,7 @@
 
 - E1a 每 handle 空间：`sizeof(handle_entry)` 变化（+16 bytes）；大 handle 表下 cache 影响。对照：无预算字段版本。
 - E1b 判定开销：`handle_lookup` 中 $\rho_{eff}$（预算合取）判定 vs 纯 $\rho$ 判定（位运算分支数）。
-- E1c sweeper 成本：deadline-driven sweep 的每周期 CPU 时间 vs handle 表大小（H=100/1000/10000/65536）；不同到期率。
+- E1c sweeper 成本：deadline-driven sweep 的每周期 CPU 时间 vs handle 表大小（H=100/1000/10000/65536/1048576）；不同到期率。
 - E1d op-count 递减：每操作 `remaining_ops--` 的分支预测代价（高命中率路径）。
 
 报告：一张表 + 一张扫掠图。预期结论（待验证）：判定 $O(1)$ 且 <10ns；sweeper 随 H 线性但常数小。

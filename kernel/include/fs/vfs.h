@@ -593,6 +593,22 @@ int      vfs_faccessat2(int dirfd, const char *path, int mode, int flags);
 int      vfs_chmodat(int dirfd, const char *path, int mode, int flags);
 int      vfs_fchmod(int fd, int mode);
 int      vfs_openat2(int dirfd, const char *path, int flags, int mode, uint64_t resolve);
+/* Open @path relative to a held directory reference and return a held vfile
+ * reference instead of publishing an fd.  A NULL @dir starts at the caller's
+ * cwd, exactly like AT_FDCWD.  Resolution, access checks, mount policy,
+ * Landlock, create/truncate and FIFO rendezvous are the same as vfs_openat2;
+ * the caller owns the returned reference and must drop it with
+ * vfs_put_file(). */
+int      vfs_open_ref(vfile_t *dir, const char *path, int flags, int mode,
+                      uint64_t resolve, vfile_t **out);
+/* Resolve @path relative to @dir (or the cwd) into the canonical absolute
+ * spelling used by mutation entry points.  An absolute @path ignores @dir.
+ * With @root_bounded, a relative path against a directory capability outside
+ * the caller's chroot is rejected instead of re-rooted; this matches
+ * syscall_path_at() for creation paths while the plain join keeps the
+ * historical dirfd spelling for unlink/rename/link. */
+int      vfs_path_at_ref(vfile_t *dir, const char *path, char *out,
+                         size_t outsz, bool root_bounded);
 int      vfs_chownat(int dirfd, const char *path, int uid, int gid, int flags);
 int      vfs_fchown(int fd, int uid, int gid);
 int      vfs_utimensat(int dirfd, const char *path, const uint64_t times[4], int flags);
@@ -657,5 +673,18 @@ void     vfs_release_process_file_locks(vfile_t *vf, int pid);
 int      vfs_truncate(const char *path, size_t size);
 int      vfs_truncate_vnode(vnode_t *vn, size_t size);
 int      vfs_ftruncate(int fd, size_t size);
+
+/* Already-held open-instance variants.  These are the same operations the fd
+ * entry points perform after resolving the descriptor, without borrowing a
+ * descriptor slot.  @vf must be referenced by the caller. */
+int      vfs_vfile_truncate(vfile_t *vf, size_t size);
+int      vfs_vfile_chmod(vfile_t *vf, int mode);
+int      vfs_vfile_chown(vfile_t *vf, int uid, int gid);
+int      vfs_vfile_utimens(vfile_t *vf, const uint64_t times[4]);
+
+/* Try to acquire a reference on an already-referenced-by-others vfile without
+ * requiring a descriptor.  Returns false once the final reference has begun
+ * releasing, so weak registrations can observe object destruction safely. */
+bool     vfs_try_get_file_ref(vfile_t *vf);
 
 #endif /* _VFS_H */

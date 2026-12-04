@@ -30,7 +30,8 @@ static int native_spawn_contract(void) {
                                   .stderr_handle = A20_HANDLE_NULL};
     a20_task_spawn_args_t bad = args;
     bad.size = sizeof(bad);
-    bad.version = 3;
+    /* The kernel admits v1-v7; probe one past the highest known version. */
+    bad.version = 8;
     S_CHECK(a20_syscall6(A20_SYS_task_spawn, (uintptr_t)&bad, 0, 0, 0, 0, 0) ==
                 -A20_ERR_INVALID_ARGUMENT,
             2);

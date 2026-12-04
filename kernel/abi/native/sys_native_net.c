@@ -131,22 +131,18 @@ int64_t sys_a20_net_socket(const a20_syscall_args_t *args)
     int type = (int)A20_ARG(1);
     int protocol = (int)A20_ARG(2);
 
-    int gfd = net_socket_create(domain, type, protocol);
-    if (gfd < 0) return a20_native_net_result(gfd);
+    vfile_t *vf = NULL;
+    int r = net_socket_create_vfile(domain, type, protocol, &vf);
+    if (r < 0) return a20_native_net_result(r);
 
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
-    if (!ht) { vfs_close(gfd); return -A20_ERR_BAD_HANDLE; }
-
-    /* The handle owns its own vfile reference, independent of the fd. */
-    vfile_t *vf = fdtable_get_current_file_ref(gfd);
-    if (!vf) { vfs_close(gfd); return -A20_ERR_BAD_HANDLE; }
+    if (!ht) { vfs_put_file(vf); return -A20_ERR_BAD_HANDLE; }
 
     a20_rights_t rights = A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
                           A20_RIGHT_DUP | A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL;
     int64_t h = a20_handle_install(ht, vf, A20_OBJ_SOCKET, rights);
     if (h < 0) vfs_put_file(vf);
-    fdtable_close_current(gfd);
     return h;
 }
 
@@ -248,33 +244,27 @@ int64_t sys_a20_net_accept(const a20_syscall_args_t *args)
     int64_t r = native_socket_lookup(ht, h, A20_RIGHT_READ, &entry);
     if (r < 0) return r;
 
-    int new_gfd = net_accept_sock(native_sock_of(&entry),
-                                  (addr && addrlen) ? kaddr : NULL,
-                                  (addr && addrlen) ? &klen : NULL, (int)A20_ARG(3));
+    vfile_t *new_vf = NULL;
+    int accept_r = net_accept_sock_vfile(native_sock_of(&entry),
+                                         (addr && addrlen) ? kaddr : NULL,
+                                         (addr && addrlen) ? &klen : NULL,
+                                         (int)A20_ARG(3), &new_vf);
     a20_object_release(entry.object, entry.type);
-    if (new_gfd < 0) return a20_native_net_result(new_gfd);
-
-    vfile_t *new_vf = fdtable_get_current_file_ref(new_gfd);
+    if (accept_r < 0) return a20_native_net_result(accept_r);
+    if (!new_vf) return -A20_ERR_BAD_HANDLE;
 
     if (addr && addrlen) {
         if (native_net_addr_out(addr, kaddr, klen) < 0 ||
             native_net_addrlen_out(addrlen, klen) < 0) {
             vfs_put_file(new_vf);
-            fdtable_close_current(new_gfd);
             return a20_native_net_result(-EFAULT);
         }
     }
 
-
     a20_rights_t rights = A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
                           A20_RIGHT_DUP | A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL;
-    if (!new_vf) {
-        fdtable_close_current(new_gfd);
-        return -A20_ERR_BAD_HANDLE;
-    }
     int64_t nh = a20_handle_install(ht, new_vf, A20_OBJ_SOCKET, rights);
     if (nh < 0) vfs_put_file(new_vf);
-    fdtable_close_current(new_gfd);
     return nh;
 }
 
@@ -620,25 +610,21 @@ int64_t sys_a20_net_socketpair(const a20_syscall_args_t *args)
     a20_handle_t *out = (a20_handle_t *)(uintptr_t)A20_ARG(3);
     if (!out) return -A20_ERR_FAULT;
 
-    int gfds[2];
-    int r = net_socketpair_create(domain, type, protocol, gfds);
+    vfile_t *vf0 = NULL;
+    vfile_t *vf1 = NULL;
+    int r = net_socketpair_create_vfile(domain, type, protocol, &vf0, &vf1);
     if (r < 0) return a20_native_net_result(r);
 
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
-    if (!ht) { vfs_close(gfds[0]); vfs_close(gfds[1]); return -A20_ERR_BAD_HANDLE; }
+    if (!ht) {
+        vfs_put_file(vf0);
+        vfs_put_file(vf1);
+        return -A20_ERR_BAD_HANDLE;
+    }
 
     a20_rights_t rights = A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
                           A20_RIGHT_DUP | A20_RIGHT_TRANSFER | A20_RIGHT_CONTROL;
-    vfile_t *vf0 = fdtable_get_current_file_ref(gfds[0]);
-    vfile_t *vf1 = fdtable_get_current_file_ref(gfds[1]);
-    if (!vf0 || !vf1) {
-        if (vf0) vfs_put_file(vf0);
-        if (vf1) vfs_put_file(vf1);
-        vfs_close(gfds[0]);
-        vfs_close(gfds[1]);
-        return -A20_ERR_BAD_HANDLE;
-    }
     int64_t h0 = a20_handle_install(ht, vf0, A20_OBJ_SOCKET, rights);
     int64_t h1 = a20_handle_install(ht, vf1, A20_OBJ_SOCKET, rights);
     if (h0 < 0 || h1 < 0) {
@@ -648,13 +634,9 @@ int64_t sys_a20_net_socketpair(const a20_syscall_args_t *args)
         else vfs_put_file(vf0);
         if (h1 >= 0) a20_handle_remove(ht, (a20_handle_t)h1);
         else vfs_put_file(vf1);
-        vfs_close(gfds[0]);
-        vfs_close(gfds[1]);
         return (h0 < 0) ? h0 : h1;
     }
 
-    fdtable_close_current(gfds[0]);
-    fdtable_close_current(gfds[1]);
     a20_handle_t result[2];
     result[0] = (a20_handle_t)h0;
     result[1] = (a20_handle_t)h1;

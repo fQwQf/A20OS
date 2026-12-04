@@ -1,0 +1,2 @@
+   text	   data	    bss	    dec	    hex	filename
+ 155352	    392	  33920	 189664	  2e4e0	.kernel-build/riscv32-qemu-virt-riscv32-mcu-native-a60df9a519ea6302/kernel.elf

@@ -1038,6 +1038,7 @@ static int gen_pid_limits(int pid, struct a20_limits_raw *o)
     if (!t)
         return 0;
     o->nofile = (uint64_t)t->limits.nofile;
+    o->nofile_max = (uint64_t)t->limits.nofile_max;
     o->memlock = (uint64_t)t->limits.memlock;
     proc_put(t);
     return 1;

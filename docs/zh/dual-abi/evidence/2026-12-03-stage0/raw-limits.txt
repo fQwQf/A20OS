@@ -1,0 +1,47 @@
+kernel/abi/linux/sys_proc.c:1444:    out->nofile = (uint64_t *)&t->limits.nofile;
+kernel/abi/linux/sys_proc.c:1450:    out->nofile_max = (uint64_t *)&t->limits.nofile_max;
+kernel/abi/linux/rlimit_policy.rs:21:pub const RLIMIT_NOFILE: i32 = 7;
+kernel/abi/linux/rlimit_policy.rs:79:            RLIMIT_NOFILE => MAX_FILES,
+kernel/abi/linux/rlimit_policy.rs:99:        RLIMIT_NOFILE => (unsafe { *view.nofile }, unsafe { *view.nofile_max }),
+kernel/abi/linux/rlimit_policy.rs:152:        RLIMIT_NOFILE => unsafe {
+kernel/abi/linux/rlimit_policy.rs:346:        for resource in [RLIMIT_STACK, RLIMIT_CORE, RLIMIT_NOFILE,
+kernel/abi/linux/rlimit_policy.rs:359:        assert_eq!(set(RLIMIT_NOFILE, 100000, 100000), EPERM);
+kernel/abi/linux/rlimit_policy.rs:361:        assert_eq!(set(RLIMIT_NOFILE, 100000, 100000), 0);
+kernel/abi/linux/rlimit_policy.rs:363:        assert_eq!(get(RLIMIT_NOFILE, 0).1, [MAX_FILES, MAX_FILES]);
+kernel/abi/linux/rlimit_policy.rs:439:        assert_eq!(unsafe { a20_rlimit_get(core::ptr::null_mut(), core::ptr::null(), RLIMIT_NOFILE, 0, pair.as_mut_ptr()) }, 0);
+kernel/abi/native/sys_core.c:512:        case A20_SPAWN_RLIMIT_NOFILE:
+kernel/abi/native/sys_core.c:515:            if (!can_raise && hard > caller->limits.nofile_max)
+kernel/abi/native/sys_core.c:517:            child->limits.nofile = soft;
+kernel/abi/native/sys_core.c:518:            child->limits.nofile_max = hard;
+kernel/proc/task.c:323:    t->limits.nofile = parent ? parent->limits.nofile : MAX_FILES;
+kernel/proc/task.c:331:    t->limits.nofile_max = parent ? parent->limits.nofile_max : MAX_FILES;
+kernel/abi/native/sys_phase2.c:132:            limits.max_handles = a20_ht_get_quota(target_ht);
+kernel/abi/native/sys_phase2.c:161:    if (kargs.max_handles > A20_LIMIT_HANDLES_ABSOLUTE)
+kernel/abi/native/sys_phase2.c:170:    /* max_handles is the capability-table quota, not RLIMIT_NOFILE.  Linux
+kernel/abi/native/sys_phase2.c:176:                                       (uint32_t)kargs.max_handles) < 0)
+kernel/proc/proc.c:500:    idle->limits.nofile = MAX_FILES;
+kernel/proc/proc.c:505:    idle->limits.nofile_max = MAX_FILES;
+kernel/abi/native/handle_table_state.rs:86:    max_handles: u32,
+kernel/abi/native/handle_table_state.rs:249:    max_handles: u32,
+kernel/abi/native/handle_table_state.rs:267:        || max_handles > max_capacity
+kernel/abi/native/handle_table_state.rs:301:            max_handles,
+kernel/abi/native/handle_table_state.rs:332:    if count > state.max_handles || state.used > state.max_handles - count {
+kernel/abi/native/handle_table_state.rs:439:    if state.used >= state.max_handles { return ERR_NO_SPACE as i64; }
+kernel/abi/native/handle_table_state.rs:708:    if state.used >= state.max_handles { return ERR_NO_SPACE; }
+kernel/abi/native/handle_table_state.rs:784:    if value.initialized == 1 { value.max_handles } else { 0 }
+kernel/abi/native/handle_table_state.rs:789:/// same rule RLIMIT_NOFILE uses for already-open descriptors.
+kernel/abi/native/handle_table_state.rs:800:    state.max_handles = quota;
+kernel/abi/native/sys_native_ipc.c:298:        if (ktype.max_handles == 0 || ktype.max_handles > A20_CH_MAX_HANDLES)
+kernel/abi/native/sys_native_ipc.c:299:            ktype.max_handles = A20_CH_MAX_HANDLES;
+kernel/abi/native/handle_table.c:62:    uint32_t            max_handles;
+kernel/abi/native/handle_table.c:410:    ht->max_handles = A20_HT_DEFAULT_QUOTA;
+kernel/abi/native/handle_table.c:438:    uint32_t quota = ht->max_handles;
+kernel/abi/native/handle_table.c:453:     * rejected.  This mirrors lowering RLIMIT_NOFILE below open descriptors. */
+kernel/abi/native/handle_table.c:454:    ht->max_handles = quota;
+kernel/abi/native/handle_table.c:579:    if (ht->count < ht->max_handles)
+kernel/abi/native/handle_table.c:581:    if (slot < 0 && ht->count < ht->max_handles) {
+kernel/abi/native/handle_table.c:636:    if (ht->count < ht->max_handles)
+kernel/abi/native/handle_table.c:638:    if (slot < 0 && ht->count < ht->max_handles) {
+kernel/abi/native/handle_table.c:712:    if (ht->count >= ht->max_handles) {
+kernel/abi/native/handle_table.c:923:    if (count > ht->max_handles || ht->count > ht->max_handles - count) {
+kernel/abi/native/handle_table_state.h:24:    uint32_t max_capacity, uint32_t max_handles,

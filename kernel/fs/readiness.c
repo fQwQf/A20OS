@@ -13,6 +13,26 @@
 #define READINESS_FALLBACK_TICKS \
     (MS_TO_TICKS(1) ? MS_TO_TICKS(1) : 1)
 
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+static void (*readiness_test_hook_fn)(int phase);
+
+void readiness_test_set_hook(void (*fn)(int phase))
+{
+    readiness_test_hook_fn = fn;
+}
+
+static inline void readiness_test_hook(int phase)
+{
+    if (readiness_test_hook_fn)
+        readiness_test_hook_fn(phase);
+}
+#else
+static inline void readiness_test_hook(int phase)
+{
+    (void)phase;
+}
+#endif
+
 typedef struct readiness_slot {
     vfile_t *file;
     uint64_t identity;
@@ -379,6 +399,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
             park_deadline, extra[i].source.deadline);
 
     ready = readiness_scan(items, slots, count, max_ready);
+    readiness_test_hook(READINESS_TEST_AFTER_SAMPLE);
     bool external_ready = readiness_extra_ready(extra, extra_count);
     bool sources_changed = !sources_stable ||
                            readiness_sources_changed(slots, count);
@@ -445,6 +466,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
             linked++;
     }
 
+    readiness_test_hook(READINESS_TEST_AFTER_ATTACH);
     ready = readiness_scan(items, slots, count, max_ready);
     external_ready = readiness_extra_ready(extra, extra_count);
     sources_changed = readiness_sources_changed(slots, count);
@@ -455,6 +477,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
         if (external_ready || (ready == 0 && sources_changed))
             ready = READINESS_RETRY;
     } else {
+        readiness_test_hook(READINESS_TEST_BEFORE_PARK);
         proc_wake_reason_t reason = proc_park_commit(token);
         if (proc_wake_reason_is_task_interrupt(reason))
             ready = -EINTR;
