@@ -2,10 +2,12 @@
 #include <stdint.h>
 #include "drivers/core/driver_register.h"
 #include "drivers/bus/pci_bus.h"
+#include "drivers/block/block_dev.h"
 #include "drivers/core/driver_class.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
 #include "core/consts.h"
+#include "core/defs.h"
 #include "core/errno.h"
 #include "core/stdio.h"
 #include "core/string.h"
@@ -25,6 +27,7 @@
 #define NVME_REG_DBS   0x1000U
 
 #define NVME_CC_EN             1U
+#define NVME_CC_CSS_CSI        (6U << 4)
 #define NVME_CC_MPS_SHIFT      7U
 #define NVME_CSTS_RDY          1U
 #define NVME_CSTS_CFS          2U
@@ -35,9 +38,18 @@
 #define NVME_NVM_FLUSH         0x00U
 #define NVME_NVM_WRITE         0x01U
 #define NVME_NVM_READ          0x02U
+#define NVME_ZONE_MANAGEMENT   0x79U
+#define NVME_ZONE_REPORT       0x7aU
+#define NVME_ZONE_RESET        0x04U
+#define NVME_CNS_NS_DESCRIPTOR 0x03U
+#define NVME_CNS_CSI_NAMESPACE 0x05U
+#define NVME_NIDT_CSI         0x04U
+#define NVME_CSI_NVM          0U
+#define NVME_CSI_ZNS          2U
 #define NVME_FID_NUM_QUEUES    0x07U
 
 #define NVME_CAP_CSS_NVM       (1ULL << 37)
+#define NVME_CAP_CSS_CSI       (1ULL << 43)
 #define NVME_CAP_TO_SHIFT      24U
 #define NVME_CAP_TO_MASK       0xffU
 #define NVME_CAP_MPSMIN_SHIFT  48U
@@ -115,6 +127,8 @@ typedef struct nvme_controller {
     uint32_t namespace_id;
     uint32_t sector_size;
     uint64_t capacity;
+    uint64_t zone_sectors;
+    bool multiple_command_sets;
     nvme_queue_t admin;
     nvme_queue_t io;
     void *identify;
@@ -142,7 +156,7 @@ static int nvme_capabilities_supported(uint64_t cap)
                        NVME_CAP_MPS_MASK;
     uint32_t maximum = (uint32_t)(cap >> NVME_CAP_MPSMAX_SHIFT) &
                        NVME_CAP_MPS_MASK;
-    return (cap & NVME_CAP_CSS_NVM) && minimum <= memory_page_size &&
+    return (cap & (NVME_CAP_CSS_NVM | NVME_CAP_CSS_CSI)) && minimum <= memory_page_size &&
            memory_page_size <= maximum;
 }
 
@@ -396,6 +410,132 @@ static int nvme_io_cmd(nvme_controller_t *ctrl, uint8_t opcode,
     return nvme_submit(ctrl, &ctrl->io, &cmd, NULL);
 }
 
+static int nvme_identify_command_set(nvme_controller_t *ctrl, uint32_t nsid, unsigned format)
+{
+    if (!ctrl->multiple_command_sets)
+        return 0;
+
+    memset(ctrl->identify, 0, PAGE_SIZE);
+    if (nvme_admin(ctrl, NVME_ADMIN_IDENTIFY, nsid, ctrl->identify_dma,
+                   NVME_CNS_NS_DESCRIPTOR, 0, NULL) < 0)
+        return -EIO;
+    dma_sync_for_cpu(ctrl->identify, PAGE_SIZE);
+    const uint8_t *desc = ctrl->identify;
+    uint8_t csi = NVME_CSI_NVM;
+    for (size_t off = 0; off + 4 <= 4096 && desc[off + 1]; ) {
+        unsigned size = desc[off + 1];
+        if (size > 4096 - off - 4)
+            return -EIO;
+        if (desc[off] == NVME_NIDT_CSI) {
+            if (size != 1)
+                return -EIO;
+            csi = desc[off + 4];
+            break;
+        }
+        off += 4 + size;
+    }
+    if (csi == NVME_CSI_NVM)
+        return 0;
+    if (csi != NVME_CSI_ZNS)
+        return -EOPNOTSUPP;
+
+    memset(ctrl->identify, 0, PAGE_SIZE);
+    if (nvme_admin(ctrl, NVME_ADMIN_IDENTIFY, nsid, ctrl->identify_dma,
+                   NVME_CNS_CSI_NAMESPACE, NVME_CSI_ZNS << 24, NULL) < 0)
+        return -EIO;
+    dma_sync_for_cpu(ctrl->identify, PAGE_SIZE);
+    /* Identify Namespace ZNS, LBA Format Extension (16 bytes per format). */
+    uint64_t sectors;
+    memcpy(&sectors, (const uint8_t *)ctrl->identify + 2816 + format * 16, sizeof(sectors));
+    if (!sectors || (sectors & (sectors - 1)))
+        return -EOPNOTSUPP;
+    ctrl->zone_sectors = sectors;
+    return 0;
+}
+
+static int nvme_report_zone(device_t *dev, uint64_t lba, block_zone_t *zone)
+{
+    nvme_controller_t *ctrl = dev->drv_priv;
+    if (!ctrl->zone_sectors || lba >= ctrl->capacity)
+        return -EINVAL;
+
+    const uint64_t start = lba & ~(ctrl->zone_sectors - 1);
+    const uint64_t length = MIN(ctrl->zone_sectors, ctrl->capacity - start);
+    enum { REPORT_BYTES = 128, ZONE_DESCRIPTOR = 64 };
+    nvme_sqe_t cmd = {
+        .cdw0 = NVME_ZONE_REPORT,
+        .nsid = ctrl->namespace_id,
+        .prp1 = ctrl->bounce_dma,
+        .cdw10 = (uint32_t)start,
+        .cdw11 = (uint32_t)(start >> 32),
+        .cdw12 = REPORT_BYTES / 4 - 1,
+        .cdw13 = 1U << 16, /* Partial report, all zone states. */
+    };
+    mutex_lock(&ctrl->io_lock);
+    if (__atomic_load_n(&ctrl->stopping, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&ctrl->failed, __ATOMIC_ACQUIRE)) {
+        mutex_unlock(&ctrl->io_lock);
+        return -EIO;
+    }
+    dma_sync_for_device(ctrl->bounce, REPORT_BYTES);
+    int rc = nvme_submit(ctrl, &ctrl->io, &cmd, NULL);
+    if (!rc) {
+        dma_sync_for_cpu(ctrl->bounce, REPORT_BYTES);
+        const uint8_t *data = ctrl->bounce;
+        uint64_t count, reported_start, capacity, pointer;
+        memcpy(&count, data, sizeof(count));
+        data += ZONE_DESCRIPTOR;
+        unsigned state = data[1] >> 4;
+        memcpy(&capacity, data + 8, sizeof(capacity));
+        memcpy(&reported_start, data + 16, sizeof(reported_start));
+        memcpy(&pointer, data + 24, sizeof(pointer));
+
+        if (count != 1 || (data[0] & 15U) != 2 || reported_start != start ||
+            !capacity || capacity > length) {
+            rc = -EIO;
+        } else if (state == 13 || state == 15) { /* read-only / offline */
+            *zone = (block_zone_t){start, length, capacity, start, BLOCK_ZONE_UNAVAILABLE};
+        } else {
+            if (state == 1) pointer = start; /* empty */
+            if (state == 14) pointer = start + capacity; /* full */
+            if ((state < 1 || (state > 4 && state != 14)) ||
+                pointer < start || pointer - start > capacity) {
+                rc = -EIO;
+            } else {
+                *zone = (block_zone_t){start, length, capacity, pointer, BLOCK_ZONE_SEQUENTIAL};
+            }
+        }
+    }
+    mutex_unlock(&ctrl->io_lock);
+    return rc;
+}
+
+static int nvme_reset_zone(device_t *dev, uint64_t start)
+{
+    nvme_controller_t *ctrl = dev->drv_priv;
+    if (!ctrl->zone_sectors || start >= ctrl->capacity || start % ctrl->zone_sectors)
+        return -EINVAL;
+    nvme_sqe_t cmd = {
+        .cdw0 = NVME_ZONE_MANAGEMENT,
+        .nsid = ctrl->namespace_id,
+        .cdw10 = (uint32_t)start,
+        .cdw11 = (uint32_t)(start >> 32),
+        .cdw13 = NVME_ZONE_RESET,
+    };
+    mutex_lock(&ctrl->io_lock);
+    int rc = -EIO;
+    if (!__atomic_load_n(&ctrl->stopping, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&ctrl->failed, __ATOMIC_ACQUIRE))
+        rc = nvme_submit(ctrl, &ctrl->io, &cmd, NULL);
+    mutex_unlock(&ctrl->io_lock);
+    return rc;
+}
+
+static const struct driver_block_zone_ops nvme_zone_ops = {
+    .report = nvme_report_zone,
+    .reset = nvme_reset_zone,
+};
+
 static int nvme_identify(nvme_controller_t *ctrl)
 {
     memset(ctrl->identify, 0, PAGE_SIZE);
@@ -424,6 +564,8 @@ static int nvme_identify(nvme_controller_t *ctrl)
         uint8_t ds = id[lbaf + 2U];
         if (!nsze || metadata_size != 0 || ds < 9U || ds > 13U)
             continue;
+        if (nvme_identify_command_set(ctrl, nsid, flbas) < 0)
+            continue;
         ctrl->namespace_id = nsid;
         ctrl->sector_size = 1U << ds;
         ctrl->capacity = nsze;
@@ -451,6 +593,10 @@ static int nvme_rw(device_t *dev, uint64_t lba, void *buffer,
     while (sectors) {
         uint16_t chunk = sectors > max_sectors ? (uint16_t)max_sectors :
                                                   (uint16_t)sectors;
+        if (ctrl->zone_sectors) {
+            uint64_t remaining = ctrl->zone_sectors - lba % ctrl->zone_sectors;
+            chunk = MIN(chunk, remaining);
+        }
         size_t bytes = (size_t)chunk * ctrl->sector_size;
         if (write) {
             memcpy(ctrl->bounce, cursor, bytes);
@@ -629,6 +775,7 @@ static int nvme_probe(device_t *dev)
               dev->name);
         return -EOPNOTSUPP;
     }
+    ctrl->multiple_command_sets = (cap & NVME_CAP_CSS_CSI) != 0;
     ctrl->stride = 4U << ((cap >> 32) & 0x0fU);
     uint64_t required_bar = NVME_REG_DBS + 3ULL * ctrl->stride + 4U;
     uint64_t bar_size = bar->end - bar->start + 1U;
@@ -654,7 +801,8 @@ static int nvme_probe(device_t *dev)
     writel(aqa, nvme_reg(ctrl, NVME_REG_AQA));
     writeq(ctrl->admin.sq_dma, nvme_reg(ctrl, NVME_REG_ASQ));
     writeq(ctrl->admin.cq_dma, nvme_reg(ctrl, NVME_REG_ACQ));
-    writel(NVME_CC_EN | ((PAGE_SIZE_BITS - 12U) << NVME_CC_MPS_SHIFT) |
+    writel(NVME_CC_EN | (ctrl->multiple_command_sets ? NVME_CC_CSS_CSI : 0) |
+               ((PAGE_SIZE_BITS - 12U) << NVME_CC_MPS_SHIFT) |
                (6U << 16) | (4U << 20),
            nvme_reg(ctrl, NVME_REG_CC));
     if (nvme_wait_ready(ctrl, 1) < 0)
@@ -683,6 +831,15 @@ static int nvme_probe(device_t *dev)
 
     if (!ctrl->identify || !ctrl->bounce || nvme_identify(ctrl) < 0)
         goto fail;
+    if (ctrl->zone_sectors) {
+        const struct driver_protocol_descriptor zones = {
+            .info = {DRIVER_PROTOCOL_BLOCK_ZONES, 1, sizeof(nvme_zone_ops), 0},
+            .ops = &nvme_zone_ops,
+        };
+        ret = device_add_protocol(dev, &zones);
+        if (ret)
+            return ret;
+    }
 #ifdef CONFIG_NVME_SMOKE_TEST
     if (nvme_io_smoke_test(dev, ctrl) < 0)
         goto fail;

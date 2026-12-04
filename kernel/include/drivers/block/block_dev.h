@@ -3,6 +3,30 @@
 
 #include "core/types.h"
 
+/* Version 1 of DRIVER_PROTOCOL_BLOCK_ZONES. All positions are in the
+ * block device's logical sectors. A sequential zone's write pointer is
+ * normalized to start for empty zones and start + capacity for full ones. */
+enum block_zone_kind {
+    BLOCK_ZONE_CONVENTIONAL,
+    BLOCK_ZONE_SEQUENTIAL,
+    BLOCK_ZONE_UNAVAILABLE,
+};
+
+typedef struct block_zone {
+    uint64_t start;
+    uint64_t length;
+    uint64_t capacity;
+    uint64_t write_pointer;
+    uint64_t kind;
+} block_zone_t;
+
+struct device;
+struct driver_block_zone_ops {
+    int (*report)(struct device *dev, uint64_t lba, block_zone_t *zone);
+    /* Reset one complete sequential zone. The caller owns its contents. */
+    int (*reset)(struct device *dev, uint64_t start);
+};
+
 typedef struct block_write {
     uint64_t lba;
     const void *buf;

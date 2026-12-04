@@ -24,6 +24,7 @@ typedef struct class_device driver_endpoint_t;
 #define DRIVER_PROTOCOL_DISPLAY_MAPPING 0x4132300000010002ULL
 #define DRIVER_PROTOCOL_NET_BATCH 0x4132300000010003ULL
 #define DRIVER_PROTOCOL_DEVFS_FILE 0x4132300000010004ULL
+#define DRIVER_PROTOCOL_BLOCK_ZONES 0x4132300000010005ULL
 
 /* Keep callbacks reachable through the final close, including DMA release
  * after going offline. The provider must return -EBUSY from its execution
