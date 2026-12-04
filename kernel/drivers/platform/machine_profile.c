@@ -54,7 +54,7 @@ const struct machine_profile *machine_profile_select(void)
     }
     g_active = best;
     if (best)
-        kinfo("[MACHINE] profile '%s' selected\n", best->name);
+        klog_event(KLOG_INFO, "MACHINE", "profile '%s' selected\n", best->name);
     return best;
 }
 

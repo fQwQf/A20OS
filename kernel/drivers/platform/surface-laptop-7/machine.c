@@ -247,22 +247,22 @@ static void surface_machine_enumerate_devices(void) {
     if (!surface_firmware_has("qcom,x1e80100-gcc"))
         clock_status = platform_device_register(&surface_clocks);
     if (clock_status) {
-        kwarn("[SURFACE] shared clock enumeration failed (%d)\n", clock_status);
+        klog_event(KLOG_WARN, "SURFACE", "shared clock enumeration failed (%d)\n", clock_status);
         return;
     }
     int tlmm_status = 0;
     if (!surface_firmware_has("qcom,x1e80100-tlmm"))
         tlmm_status = platform_device_register(&surface_tlmm);
     if (tlmm_status)
-        kwarn("[SURFACE] TLMM enumeration failed (%d)\n", tlmm_status);
+        klog_event(KLOG_WARN, "SURFACE", "TLMM enumeration failed (%d)\n", tlmm_status);
     int reset_status = platform_device_register(&surface_pcie_resets);
     if (reset_status)
-        kwarn("[SURFACE] PCIe reset enumeration failed (%d)\n", reset_status);
+        klog_event(KLOG_WARN, "SURFACE", "PCIe reset enumeration failed (%d)\n", reset_status);
     const char *args = bootargs_get();
     if (!args || !strstr(args, "a20.surface.keyboard=off")) {
         int rc = platform_device_register(&surface_keyboard);
         if (rc)
-            kwarn("[SURFACE] keyboard enumeration failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE", "keyboard enumeration failed (%d)\n", rc);
     }
     if ((!args || !strstr(args, "a20.surface.touchscreen=off")) &&
         !surface_firmware_mmio_has(0x00a80000)) {
@@ -271,17 +271,17 @@ static void surface_machine_enumerate_devices(void) {
         if (!rc)
             rc = firmware_device_enumerate(&root);
         if (rc < 0)
-            kwarn("[SURFACE] touchscreen enumeration failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE", "touchscreen enumeration failed (%d)\n", rc);
     }
     int lid = 0;
     if (!surface_firmware_has("gpio-keys"))
         lid = platform_device_register(&surface_lid_switch);
     if (lid)
-        kwarn("[SURFACE] lid enumeration failed (%d)\n", lid);
+        klog_event(KLOG_WARN, "SURFACE", "lid enumeration failed (%d)\n", lid);
     if (!args || !strstr(args, "a20.surface.radio=off")) {
         int rc = platform_device_register(&surface_wcn);
         if (rc)
-            kwarn("[SURFACE] WCN7850 enumeration failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE", "WCN7850 enumeration failed (%d)\n", rc);
     }
     bool usb = !args || !strstr(args, "a20.surface.usb=off");
     bool touchpad = !args || !strstr(args, "a20.surface.touchpad=off");
@@ -289,20 +289,20 @@ static void surface_machine_enumerate_devices(void) {
         !surface_firmware_has("qcom,x1e80100-smmu-500")) {
         int rc = platform_device_register(&surface_smmu);
         if (rc)
-            kwarn("[SURFACE] Apps SMMU enumeration failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE", "Apps SMMU enumeration failed (%d)\n", rc);
     }
     if (usb) {
         for (unsigned i = 0; i < ARRAY_SIZE(surface_dwc3_hosts); i++) {
             platform_device_t *host = surface_dwc3_hosts[i];
             int rc = platform_device_register(host);
             if (rc)
-                kwarn("[SURFACE] %s enumeration failed (%d)\n", host->dev.name, rc);
+                klog_event(KLOG_WARN, "SURFACE", "%s enumeration failed (%d)\n", host->dev.name, rc);
         }
     }
     if (touchpad) {
         int rc = platform_device_register(&surface_touchpad);
         if (rc)
-            kwarn("[SURFACE] touchpad enumeration failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE", "touchpad enumeration failed (%d)\n", rc);
     }
 }
 
@@ -320,7 +320,7 @@ static void surface_map_wcn_pcie(void)
     uint64_t *l1 = arch_pte_to_ptr(boot_pgdir[1]);
     uint64_t *slot = &l1[arch_pt_vpn(pa, 2)];
     if (*slot) {
-        kwarn("[SURFACE-WCN] PCIe4 aperture slot already mapped\n");
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 aperture slot already mapped\n");
         return;
     }
 

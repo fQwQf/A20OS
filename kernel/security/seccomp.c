@@ -61,8 +61,8 @@ int64_t seccomp_gate(trap_context_t *ctx, uint64_t nr, int64_t *ret_out)
     case SECCOMP_RET_ALLOW:
         return 0;
     case SECCOMP_RET_LOG:
-        kdebug("[SECCOMP] pid=%d nr=%lu logged\n", t->pid,
-               (unsigned long)nr);
+        klog_event(KLOG_DEBUG, "SECCOMP", "pid=%d nr=%lu logged\n", t->pid,
+                   (unsigned long)nr);
         return 0;
     case SECCOMP_RET_ERRNO:
         *ret_out = -(int64_t)data;

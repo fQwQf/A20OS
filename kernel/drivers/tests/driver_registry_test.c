@@ -48,21 +48,22 @@ static int test_driver_registry(void)
                 count != base_count + registered - (retry == 0) ||
                 capacity != base_capacity || old_duplicate != -EEXIST ||
                 retry != 0 || new_duplicate != -EEXIST) {
-                kerr("[DRIVER-REGISTRY-TEST] driver old/fail/retry state mismatch\n");
+                klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] driver old/fail/retry state mismatch\n");
                 pass = 0;
             } else {
                 driver_registry_test_snapshot(DRIVER_REGISTRY_TEST_DRIVER,
                                               &count, &capacity);
                 if (count != base_count + registered ||
                     capacity != base_capacity * 2) {
-                    kerr("[DRIVER-REGISTRY-TEST] driver retry capacity/count mismatch\n");
+                    klog_event(KLOG_ERR, NULL,
+                               "[ERR] [DRIVER-REGISTRY-TEST] driver retry capacity/count mismatch\n");
                     pass = 0;
                 }
             }
             break;
         }
         if (ret != 0) {
-            kerr("[DRIVER-REGISTRY-TEST] driver registration returned %d\n", ret);
+            klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] driver registration returned %d\n", ret);
             pass = 0;
             break;
         }
@@ -70,25 +71,28 @@ static int test_driver_registry(void)
     }
     driver_registry_test_fail_next(0);
     if (!failed) {
-        kerr("[DRIVER-REGISTRY-TEST] driver registry did not reach injected growth\n");
+        klog_event(KLOG_ERR, NULL,
+                   "[ERR] [DRIVER-REGISTRY-TEST] driver registry did not reach injected growth\n");
         pass = 0;
     }
     while (registered > 0) {
         int i = --registered;
         if (driver_unregister(&entries[i]) != 0) {
-            kerr("[DRIVER-REGISTRY-TEST] driver cleanup failed at %d\n", i);
+            klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] driver cleanup failed at %d\n", i);
             pass = 0;
         }
     }
     driver_registry_test_snapshot(DRIVER_REGISTRY_TEST_DRIVER,
                                   &count, &capacity);
     if (count != base_count || capacity != base_capacity * 2) {
-        kerr("[DRIVER-REGISTRY-TEST] driver cleanup did not restore count and expected backing capacity\n");
+        klog_event(KLOG_ERR, NULL,
+                   "[ERR] [DRIVER-REGISTRY-TEST] driver cleanup did not restore count and expected backing capacity\n");
         pass = 0;
     }
     if (pass)
-        kinfo("DRIVER_REGISTRY_CAPACITY kind=driver PASS old=retained fail=-ENOMEM retry=success count_restored=1 backing_capacity=%d\n",
-              capacity);
+        klog_event(KLOG_INFO, NULL,
+                   "DRIVER_REGISTRY_CAPACITY kind=driver PASS old=retained fail=-ENOMEM retry=success count_restored=1 backing_capacity=%d\n",
+                   capacity);
     return pass ? 0 : -1;
 }
 
@@ -136,21 +140,22 @@ static int test_device_registry(void)
                 (retry == 0 && (entries[i].state != DEV_STATE_UNINIT ||
                                 entries[i].matched_id != (drivers ? NULL : &sentinel_id) ||
                                 entries[i].class_dev))) {
-                kerr("[DRIVER-REGISTRY-TEST] device old/fail/retry state mismatch\n");
+                klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] device old/fail/retry state mismatch\n");
                 pass = 0;
             } else {
                 driver_registry_test_snapshot(DRIVER_REGISTRY_TEST_DEVICE,
                                               &count, &capacity);
                 if (count != base_count + registered ||
                     capacity != base_capacity * 2) {
-                    kerr("[DRIVER-REGISTRY-TEST] device retry capacity/count mismatch\n");
+                    klog_event(KLOG_ERR, NULL,
+                               "[ERR] [DRIVER-REGISTRY-TEST] device retry capacity/count mismatch\n");
                     pass = 0;
                 }
             }
             break;
         }
         if (ret != 0) {
-            kerr("[DRIVER-REGISTRY-TEST] device registration returned %d\n", ret);
+            klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] device registration returned %d\n", ret);
             pass = 0;
             break;
         }
@@ -158,7 +163,8 @@ static int test_device_registry(void)
     }
     driver_registry_test_fail_next(0);
     if (!failed) {
-        kerr("[DRIVER-REGISTRY-TEST] device registry did not reach injected growth\n");
+        klog_event(KLOG_ERR, NULL,
+                   "[ERR] [DRIVER-REGISTRY-TEST] device registry did not reach injected growth\n");
         pass = 0;
     }
     while (registered > 0)
@@ -166,12 +172,14 @@ static int test_device_registry(void)
     driver_registry_test_snapshot(DRIVER_REGISTRY_TEST_DEVICE,
                                   &count, &capacity);
     if (count != base_count || capacity != base_capacity * 2) {
-        kerr("[DRIVER-REGISTRY-TEST] device cleanup did not restore count and expected backing capacity\n");
+        klog_event(KLOG_ERR, NULL,
+                   "[ERR] [DRIVER-REGISTRY-TEST] device cleanup did not restore count and expected backing capacity\n");
         pass = 0;
     }
     if (pass)
-        kinfo("DRIVER_REGISTRY_CAPACITY kind=device PASS old=retained fail=-ENOMEM retry=success count_restored=1 backing_capacity=%d\n",
-              capacity);
+        klog_event(KLOG_INFO, NULL,
+                   "DRIVER_REGISTRY_CAPACITY kind=device PASS old=retained fail=-ENOMEM retry=success count_restored=1 backing_capacity=%d\n",
+                   capacity);
     return pass ? 0 : -1;
 }
 
@@ -203,21 +211,22 @@ static int test_bus_registry(void)
                 count != base_count + registered - (retry == 0) ||
                 capacity != base_capacity || old_duplicate != -EEXIST ||
                 retry != 0 || new_duplicate != -EEXIST) {
-                kerr("[DRIVER-REGISTRY-TEST] bus old/fail/retry state mismatch\n");
+                klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] bus old/fail/retry state mismatch\n");
                 pass = 0;
             } else {
                 driver_registry_test_snapshot(DRIVER_REGISTRY_TEST_BUS,
                                               &count, &capacity);
                 if (count != base_count + registered ||
                     capacity != base_capacity * 2) {
-                    kerr("[DRIVER-REGISTRY-TEST] bus retry capacity/count mismatch\n");
+                    klog_event(KLOG_ERR, NULL,
+                               "[ERR] [DRIVER-REGISTRY-TEST] bus retry capacity/count mismatch\n");
                     pass = 0;
                 }
             }
             break;
         }
         if (ret != 0) {
-            kerr("[DRIVER-REGISTRY-TEST] bus registration returned %d\n", ret);
+            klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] bus registration returned %d\n", ret);
             pass = 0;
             break;
         }
@@ -225,7 +234,7 @@ static int test_bus_registry(void)
     }
     driver_registry_test_fail_next(0);
     if (!failed) {
-        kerr("[DRIVER-REGISTRY-TEST] bus registry did not reach injected growth\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-REGISTRY-TEST] bus registry did not reach injected growth\n");
         pass = 0;
     }
     while (registered > 0)
@@ -233,12 +242,14 @@ static int test_bus_registry(void)
     driver_registry_test_snapshot(DRIVER_REGISTRY_TEST_BUS,
                                   &count, &capacity);
     if (count != base_count || capacity != base_capacity * 2) {
-        kerr("[DRIVER-REGISTRY-TEST] bus cleanup did not restore count and expected backing capacity\n");
+        klog_event(KLOG_ERR, NULL,
+                   "[ERR] [DRIVER-REGISTRY-TEST] bus cleanup did not restore count and expected backing capacity\n");
         pass = 0;
     }
     if (pass)
-        kinfo("DRIVER_REGISTRY_CAPACITY kind=bus PASS old=retained fail=-ENOMEM retry=success count_restored=1 backing_capacity=%d\n",
-              capacity);
+        klog_event(KLOG_INFO, NULL,
+                   "DRIVER_REGISTRY_CAPACITY kind=bus PASS old=retained fail=-ENOMEM retry=success count_restored=1 backing_capacity=%d\n",
+                   capacity);
     return pass ? 0 : -1;
 }
 
@@ -247,10 +258,10 @@ int driver_registry_capacity_test_run(void)
     if (test_driver_registry() != 0 ||
         test_device_registry() != 0 ||
         test_bus_registry() != 0) {
-        kerr("DRIVER_REGISTRY_CAPACITY: FAIL\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] DRIVER_REGISTRY_CAPACITY: FAIL\n");
         return -1;
     }
-    kinfo("DRIVER_REGISTRY_CAPACITY: PASS\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_REGISTRY_CAPACITY: PASS\n");
     return 0;
 }
 

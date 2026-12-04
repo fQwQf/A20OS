@@ -294,8 +294,8 @@ int cluster_ssi_intercept(trap_context_t *ctx) {
 }
 static void worker(void) {
     fdtable_init(proc_current());
-    kinfo("[SSI] worker listening port=%u pages=%u\n", config.port,
-          config.max_pages);
+    klog_event(KLOG_INFO, "SSI", "worker listening port=%u pages=%u\n", config.port,
+               config.max_pages);
     while (__atomic_load_n(&worker_running, __ATOMIC_ACQUIRE)) {
         net_socket_t *socket = NULL;
         int fd = net_accept_sock(listener_socket, NULL, NULL, SOCK_NONBLOCK);
@@ -303,7 +303,7 @@ static void worker(void) {
             proc_sleep_until(timer_get_ticks() + MS_TO_TICKS(10));
             continue;
         }
-        kinfo("[SSI] accept result=%d\n", fd);
+        klog_event(KLOG_INFO, "SSI", "accept result=%d\n", fd);
         vfile_t *file = take_fd(fd, &socket);
         if (!file)
             break;
@@ -427,7 +427,7 @@ static int64_t configure_inner(uint64_t address_ptr) {
         if (!c.shared_memory || !c.automatic_threads)
             return -EINVAL;
         if (g_a20_tcp_path != A20_TCP_PATH_LWIP) {
-            kinfo("[SSI] worker requires a20.tcpmode=lwip\n");
+            klog_event(KLOG_INFO, "SSI", "worker requires a20.tcpmode=lwip\n");
             return -EOPNOTSUPP;
         }
         listener_file =
@@ -477,7 +477,7 @@ void cluster_ssi_exit(task_t *t) {
     int enabled = arch_irqs_enabled();
     arch_local_irq_disable();
     if (cluster_ssi_managed(t) && t->pid != t->tgid)
-        kinfo("[SSI] home thread released tid=%d\n", t->pid);
+        klog_event(KLOG_INFO, "SSI", "home thread released tid=%d\n", t->pid);
     a20_ssi_state_forget(t->pid);
     if (enabled)
         arch_local_irq_enable();
@@ -533,7 +533,7 @@ void cluster_ssi_before_user(trap_context_t *ctx) {
     address(&addr);
     if (r == 0) {
         r = net_connect_sock(s->socket, &addr, sizeof(addr));
-        kinfo("[SSI] connect epoch=%lu result=%d\n", epoch, r);
+        klog_event(KLOG_INFO, "SSI", "connect epoch=%lu result=%d\n", epoch, r);
         if (r == -EINPROGRESS)
             r = 0;
     }
@@ -574,9 +574,9 @@ void cluster_ssi_before_user(trap_context_t *ctx) {
         }
     }
     close_session(s);
-    kinfo("[SSI] home slice epoch=%lu tid=%d pages=%u bytes=%lu reason=%u "
-          "result=%d\n",
-          epoch, t->pid, s->pages.len, s->pages.bytes, reason, r);
+    klog_event(KLOG_INFO, "SSI", "home slice epoch=%lu tid=%d pages=%u bytes=%lu reason=%u "
+               "result=%d\n",
+               epoch, t->pid, s->pages.len, s->pages.bytes, reason, r);
     arch_local_irq_disable();
     if (r == 0)
         arch_cluster_state_restore(&s->user, t, ctx, 1);

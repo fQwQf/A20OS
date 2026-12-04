@@ -129,7 +129,8 @@ int wcn7850_ce_prepare(struct wcn7850_ce *ce, struct wcn7850_bus *port,
     }
     qmi->shadow_count = WCN7850_CE_RINGS;
     qmi->ce_prepared = ce->prepared = true;
-    kinfo("[SURFACE-WCN] CE DMA prepared: %u bytes, %u shadow registers\n", bytes, qmi->shadow_count);
+    klog_event(KLOG_INFO, "SURFACE-WCN",
+               "CE DMA prepared: %u bytes, %u shadow registers\n", bytes, qmi->shadow_count);
     return 0;
 }
 
@@ -236,7 +237,7 @@ int wcn7850_ce_start(struct wcn7850_ce *ce)
     ce->failed = rc != 0;
     ce->started = !rc;
     if (!rc)
-        kinfo("[SURFACE-WCN] CE queues started (polling)\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "CE queues started (polling)\n");
     return rc;
 }
 
@@ -366,9 +367,10 @@ int wcn7850_ce_poll(struct wcn7850_ce *ce, wcn7850_ce_receive_fn receive,
                 break;
             if (r->ce_id == 1 && length >= 8 && !ce->first_ce1_logged) {
                 ce->first_ce1_logged = true;
-                kinfo("[SURFACE-WCN] first CE1 RX bytes=%u eid=%u flags=0x%x declared=%u trailer=%u\n",
-                      length, payload[0], payload[1], payload[2] | ((unsigned)payload[3] << 8),
-                      payload[4]);
+                klog_event(KLOG_INFO, "SURFACE-WCN",
+                           "first CE1 RX bytes=%u eid=%u flags=0x%x declared=%u trailer=%u\n",
+                           length, payload[0], payload[1], payload[2] | ((unsigned)payload[3] << 8),
+                           payload[4]);
                 if (length == 16)
                     kinfo("[SURFACE-WCN] first CE1 16-byte frame body LE32=0x%x,0x%x\n",
                           get32(payload + 8), get32(payload + 12));
@@ -377,10 +379,11 @@ int wcn7850_ce_poll(struct wcn7850_ce *ce, wcn7850_ce_receive_fn receive,
             if (delivered == -EAGAIN)
                 break; /* Retry this descriptor on the next poll. */
             if (delivered) {
-                kwarn("[SURFACE-WCN] CE%u RX rejected slot=%u bytes=%u eid=%u flags=0x%x declared=%u trailer=%u rc=%d\n",
-                      r->ce_id, s->tail, length, payload[0], length >= 2 ? payload[1] : 0,
-                      length >= 4 ? payload[2] | ((unsigned)payload[3] << 8) : 0,
-                      length >= 5 ? payload[4] : 0, delivered);
+                klog_event(KLOG_WARN, "SURFACE-WCN",
+                           "CE%u RX rejected slot=%u bytes=%u eid=%u flags=0x%x declared=%u trailer=%u rc=%d\n",
+                           r->ce_id, s->tail, length, payload[0], length >= 2 ? payload[1] : 0,
+                           length >= 4 ? payload[2] | ((unsigned)payload[3] << 8) : 0,
+                           length >= 5 ? payload[4] : 0, delivered);
                 rc = delivered;
                 break;
             }

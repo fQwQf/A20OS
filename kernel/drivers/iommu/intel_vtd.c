@@ -773,7 +773,7 @@ int intel_vtd_init(void)
     g_vtd.ecap = vtd_read32(VTD_ECAP_REG);
     uint32_t sagaw = (g_vtd.cap >> 8) & 0x1fU;
     if (!(sagaw & (1U << 2))) {
-        kwarn("VT-d: no 48-bit AGAW support (CAP=0x%x)\n", g_vtd.cap);
+        klog_event(KLOG_WARN, NULL, "[WARN] VT-d: no 48-bit AGAW support (CAP=0x%x)\n", g_vtd.cap);
         return -EOPNOTSUPP;
     }
     uint64_t root_pa = vtd_page_alloc();
@@ -810,7 +810,7 @@ int intel_vtd_init(void)
     vtd_flush_writes();
     uint32_t before = vtd_read32(VTD_GSTS_REG);
     if (before & VTD_GSTS_TES) {
-        kwarn("VT-d: translation already enabled by firmware; not taking over\n");
+        klog_event(KLOG_WARN, NULL, "[WARN] VT-d: translation already enabled by firmware; not taking over\n");
         return -EBUSY;
     }
     vtd_write64(VTD_RTADDR_REG, root_pa);
@@ -827,15 +827,15 @@ int intel_vtd_init(void)
         udelay(1);
     }
     if (!(vtd_read32(VTD_GSTS_REG) & VTD_GSTS_TES)) {
-        kwarn("VT-d: translation enable timeout\n");
+        klog_event(KLOG_WARN, NULL, "[WARN] VT-d: translation enable timeout\n");
         return -EIO;
     }
     g_vtd.ready = 1;
     int ret = iommu_register_provider(&intel_vtd_ops);
     if (ret && ret != -EEXIST)
         return ret;
-    kinfo("VT-d: DMA remapping at 0x%lx (CAP=0x%x ECAP=0x%x)\n",
-          (unsigned long)base, g_vtd.cap, g_vtd.ecap);
+    klog_event(KLOG_INFO, NULL, "VT-d: DMA remapping at 0x%lx (CAP=0x%x ECAP=0x%x)\n",
+               (unsigned long)base, g_vtd.cap, g_vtd.ecap);
     return 0;
 }
 #endif /* CONFIG_X86_64 */

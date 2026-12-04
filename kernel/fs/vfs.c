@@ -490,9 +490,10 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
     if (!vn) {
         if (vfs_lookup_errno() && !(flags & O_CREAT))
             return vfs_lookup_errno();
-        if (!(flags & O_CREAT)) { kdebug("[VFS] open '%s': not found, no O_CREAT\n", resolved); return -ENOENT; }
+        if (!(flags & O_CREAT)) { klog_event(KLOG_DEBUG, "VFS", "open '%s': not found, no O_CREAT\n", resolved); return -ENOENT; }
         if (mnt->flags & 1) return -EROFS;
-        if (!mnt->root || !mnt->root->ops || !mnt->root->ops->create) { kdebug("[VFS] open '%s': root has no create ops\n", resolved); return -ENOSYS; }
+        if (!mnt->root || !mnt->root->ops || !mnt->root->ops->create) { klog_event(KLOG_DEBUG, "VFS",
+                   "open '%s': root has no create ops\n", resolved); return -ENOSYS; }
 
         char parent_path[MAX_PATH_LEN];
         char fname[MAX_NAME_LEN];
@@ -525,7 +526,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
             return -EACCES;
         }
         if (!parent->ops || !parent->ops->create) {
-            kdebug("[VFS] open '%s': parent has no create\n", resolved);
+            klog_event(KLOG_DEBUG, "VFS", "open '%s': parent has no create\n", resolved);
             vnode_put(parent);
             return -ENOSYS;
         }
@@ -546,7 +547,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
             quota_account_inode_create(vn);
         }
         vnode_put(parent);
-        if (r < 0) { kdebug("[VFS] open '%s': create failed r=%d\n", resolved, r); return r; }
+        if (r < 0) { klog_event(KLOG_DEBUG, "VFS", "open '%s': create failed r=%d\n", resolved, r); return r; }
         vfs_touch_mtime(vn);
     } else {
         if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR) {
@@ -2106,7 +2107,7 @@ void vfs_init(void) {
     file_table_init();
     vfs_mount_table_init();
     if (page_cache_init() < 0)
-        kdebug("[VFS] page cache init failed; continuing without it\n");
+        klog_event(KLOG_DEBUG, "VFS", "page cache init failed; continuing without it\n");
     quota_init();
 
     {
@@ -2118,7 +2119,7 @@ void vfs_init(void) {
         strcpy(mnt->opts, "rw");
         mnt->root = ramfs_mount(mnt);
         vfs_mount_link_tree(mnt);
-        kdebug("[VFS] Initialized (root=ramfs)\n");
+        klog_event(KLOG_DEBUG, "VFS", "Initialized (root=ramfs)\n");
     }
 
     vfs_mkdir("/dev", 0755);
@@ -2144,7 +2145,7 @@ void vfs_init(void) {
         shm_mnt->root = ramfs_mount_empty(shm_mnt);
         if (shm_mnt->root) {
             shm_mnt->root->mnt = shm_mnt;
-            kdebug("[VFS] Mounted ramfs at /dev/shm\n");
+            klog_event(KLOG_DEBUG, "VFS", "Mounted ramfs at /dev/shm\n");
         }
         vfs_mount_link_tree(shm_mnt);
     }
@@ -2156,7 +2157,7 @@ void vfs_init(void) {
     vfs_mkdir("/tmp", 0755);
     int overlay_err = ramfs_populate_overlay();
     if (overlay_err < 0)
-        kerr("[VFS] rootfs overlay population failed: %d\n", overlay_err);
+        klog_event(KLOG_ERR, "VFS", "rootfs overlay population failed: %d\n", overlay_err);
 
     /* Mount procfs at /proc */
     {
@@ -2173,7 +2174,7 @@ void vfs_init(void) {
             mnt->root = procfs_root;
             procfs_root->mnt = mnt;
             vfs_mount_link_tree(mnt);
-            kdebug("[VFS] Mounted procfs at /proc\n");
+            klog_event(KLOG_DEBUG, "VFS", "Mounted procfs at /proc\n");
         }
     }
 
@@ -2192,7 +2193,7 @@ void vfs_init(void) {
             mnt->root = sysfs_root;
             sysfs_root->mnt = mnt;
             vfs_mount_link_tree(mnt);
-            kdebug("[VFS] Mounted sysfs at /sys\n");
+            klog_event(KLOG_DEBUG, "VFS", "Mounted sysfs at /sys\n");
         }
     }
 }

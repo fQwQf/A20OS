@@ -382,8 +382,8 @@ static void ioapic_init(void) {
         }
     }
     if (!count)
-        kinfo("[IOAPIC] no MADT entries; assuming one controller at 0x%lx\n",
-              (unsigned long)IOAPIC_FALLBACK_BASE);
+        klog_event(KLOG_INFO, "IOAPIC", "no MADT entries; assuming one controller at 0x%lx\n",
+                   (unsigned long)IOAPIC_FALLBACK_BASE);
 }
 
 static uint32_t firmware_vector_gsi[256];
@@ -427,7 +427,7 @@ void x86_64_route_pci_irq(uint32_t gsi, uint8_t vector) {
     unsigned idx;
     uint32_t entry;
     if (arch_ioapic_gsi_lookup(gsi, &idx, &entry) != 0) {
-        kinfo("[IOAPIC] gsi %u is in no published range; not routed\n", gsi);
+        klog_event(KLOG_INFO, "IOAPIC", "gsi %u is in no published range; not routed\n", gsi);
         return;
     }
     uintptr_t base = arch_ioapic_base(idx);
@@ -447,7 +447,7 @@ void x86_64_route_isa_irq(uint32_t gsi, uint8_t vector)
     unsigned idx;
     uint32_t entry;
     if (arch_ioapic_gsi_lookup(gsi, &idx, &entry) != 0) {
-        kinfo("[IOAPIC] isa irq %u is in no published range; not routed\n", gsi);
+        klog_event(KLOG_INFO, "IOAPIC", "isa irq %u is in no published range; not routed\n", gsi);
         return;
     }
     uintptr_t base = arch_ioapic_base(idx);
@@ -540,12 +540,12 @@ int arch_pci_pirq_program(int pirq, int irq)
     arch_pci_config_write32(0, 0x01, 0, 0x60, routes);
     uint32_t readback = arch_pci_config_read32(0, 0x01, 0, 0x60);
     if (readback != routes) {
-        kerr("[PIRQ] link %c readback 0x%x != 0x%x\n",
-             (char)('A' + pirq), readback, routes);
+        klog_event(KLOG_ERR, "PIRQ", "link %c readback 0x%x != 0x%x\n",
+                   (char)('A' + pirq), readback, routes);
         return -EIO;
     }
-    kinfo("[PIRQ] link %c -> irq %d (PIIX3 0x%02x)\n",
-          (char)('A' + pirq), irq, 0x60 + pirq);
+    klog_event(KLOG_INFO, "PIRQ", "link %c -> irq %d (PIIX3 0x%02x)\n",
+               (char)('A' + pirq), irq, 0x60 + pirq);
     return 0;
 }
 
@@ -556,7 +556,7 @@ int arch_pci_pirq_program(int pirq, int irq)
 void x86_64_pci_pirq_selftest(void)
 {
     if (!pirq_is_i440fx()) {
-        kinfo("PCI_PIRQ_TEST: SKIP (not i440fx)\n");
+        klog_event(KLOG_INFO, NULL, "PCI_PIRQ_TEST: SKIP (not i440fx)\n");
         return;
     }
     uint32_t saved = arch_pci_config_read32(0, 0x01, 0, 0x60);
@@ -571,10 +571,10 @@ void x86_64_pci_pirq_selftest(void)
             ok = 0;
     }
     if (ok) {
-        kinfo("PCI_PIRQ_TEST: PASS (PIRQA..D written and read back, "
-              "firmware routing restored)\n");
+        klog_event(KLOG_INFO, NULL, "PCI_PIRQ_TEST: PASS (PIRQA..D written and read back, "
+                   "firmware routing restored)\n");
     } else {
-        kerr("PCI_PIRQ_TEST: FAIL\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] PCI_PIRQ_TEST: FAIL\n");
     }
 }
 #endif
@@ -623,10 +623,10 @@ int arch_pci_intx_irq(int bus, int dev, int func, int pin) {
         x86_64_route_isa_irq(gsi, vector);
     else
         x86_64_route_pci_irq(gsi, vector);
-    kinfo("[PCI] INTx %02u:%02u.%u pin %c -> gsi %u vector 0x%02x (%s)\n",
-          (unsigned)bus, (unsigned)dev, (unsigned)func,
-          (char)('A' + pin - 1), gsi, vector,
-          from_prt ? "ACPI _PRT" : from_pirq ? "i440fx PIRQ" : "q35 swizzle");
+    klog_event(KLOG_INFO, "PCI", "INTx %02u:%02u.%u pin %c -> gsi %u vector 0x%02x (%s)\n",
+               (unsigned)bus, (unsigned)dev, (unsigned)func,
+               (char)('A' + pin - 1), gsi, vector,
+               from_prt ? "ACPI _PRT" : from_pirq ? "i440fx PIRQ" : "q35 swizzle");
     return (int)vector;
 }
 
@@ -955,8 +955,8 @@ int firmware_legacy_irq_map(uint32_t hardware, uint32_t preferred)
     if (routed == (int)preferred)
         return routed;
     int forced = x86_64_route_isa_irq_forced(hardware, preferred);
-    kinfo("[ISA] irq=%u route=%d force=%d vector=%u\n",
-          hardware, routed, forced, preferred);
+    klog_event(KLOG_INFO, "ISA", "irq=%u route=%d force=%d vector=%u\n",
+               hardware, routed, forced, preferred);
     return (int)preferred; /* Existing PIC path when no IOAPIC route exists. */
 }
 

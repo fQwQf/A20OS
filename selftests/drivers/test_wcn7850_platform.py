@@ -74,7 +74,7 @@ def main():
     out = args.out.resolve()
     includes = out / "include"
     files = {
-        "core/klog.h": '#pragma once\n#define KLOG_INFO 1\n#define KLOG_WARN 0\n#ifndef _STDIO_H\nvoid printf(const char*,...);\n#endif\nvoid klog(int,const char*,...);\n#define kinfo(...) klog(1,__VA_ARGS__)\n#define kwarn(...) klog(0,__VA_ARGS__)\n',
+        "core/klog.h": '#pragma once\n#define KLOG_INFO 1\n#define KLOG_WARN 0\n#ifndef _STDIO_H\nvoid printf(const char*,...);\n#endif\nvoid klog(int,const char*,...);\n#define klog_event(level, facility, ...) klog(level,__VA_ARGS__)\n#define kinfo(...) klog(1,__VA_ARGS__)\n#define kwarn(...) klog(0,__VA_ARGS__)\n',
         "core/string.h": '#include <string.h>\n',
         "core/timer.h": '#pragma once\n#include "core/types.h"\n#define MS_TO_TICKS(ms) ((uint64_t)(ms))\n#define TICKS_PER_SEC 1000\nuint64_t timer_get_ticks(void);\n',
         "proc/proc.h": '#pragma once\n#include "core/types.h"\nvoid proc_sleep_until(uint64_t wake_time);\n',

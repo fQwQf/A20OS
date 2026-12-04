@@ -319,8 +319,8 @@ int proc_ckpt_restore(int in_fd)
     else if (old_pgdir && old_pgdir != proc_kernel_pgdir_shared())
         pt_destroy_user(old_pgdir);
     arch_fence_i();
-    kinfo("[CKPT] restored '%s' pid=%d pc=0x%lx vmas=%u fds=%u\n", hdr.name,
-          t->pid, (unsigned long)hdr.regs.pc, hdr.nr_vma, hdr.nr_fd);
+    klog_event(KLOG_INFO, "CKPT", "restored '%s' pid=%d pc=0x%lx vmas=%u fds=%u\n", hdr.name,
+               t->pid, (unsigned long)hdr.regs.pc, hdr.nr_vma, hdr.nr_fd);
     rc = 0;
 
 out_free:

@@ -297,8 +297,8 @@ int kep_register_point(kep_point_t *pt)
             spin_init(&pt->lock);
             kep_points[i] = pt;
             spin_unlock_irqrestore(&kep_registry_lock, flags);
-            kdebug("[KEP] point %u '%s' registered (%u words)\n",
-                   pt->id, pt->name, pt->nwords);
+            klog_event(KLOG_DEBUG, "KEP", "point %u '%s' registered (%u words)\n",
+                       pt->id, pt->name, pt->nwords);
             return 0;
         }
     }
@@ -379,8 +379,8 @@ int kep_prog_load(const bpf_insn_t *insns, uint32_t len)
     p->refs = 1;
     spin_unlock_irqrestore(&kep_registry_lock, flags);
 
-    kdebug("[KEP] pid %d loaded prog %d (%u insns, ctx %u bytes)\n",
-           cur->pid, p->id, len, max_off);
+    klog_event(KLOG_DEBUG, "KEP", "pid %d loaded prog %d (%u insns, ctx %u bytes)\n",
+               cur->pid, p->id, len, max_off);
     return p->id;
 }
 

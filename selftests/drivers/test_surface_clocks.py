@@ -35,7 +35,7 @@ def main():
                 raise RuntimeError("consumer still declares shared GCC MMIO: "+str(path))
     print("PASS: keyboard/touchscreen/touchpad/Wi-Fi no longer declare overlapping shared GCC mappings")
     out=args.out.resolve();headers=out/"include/core";headers.mkdir(parents=True,exist_ok=True)
-    (headers/"klog.h").write_text('#pragma once\n#define kinfo(...) ((void)0)\n#define kwarn(...) ((void)0)\n')
+    (headers/"klog.h").write_text('#pragma once\n#define klog_event(...) ((void)0)\n#define kinfo(...) ((void)0)\n#define kwarn(...) ((void)0)\n')
     binary=out/"surface_clocks"
     with (out/"build.log").open("w") as log:
         subprocess.run([*shlex.split(args.cc),"-std=gnu11","-O1","-g","-pthread","-DCONFIG_NR_CPUS=1",

@@ -163,13 +163,13 @@ static int geni_probe(device_t *dev) {
         return -ENXIO;
     rc = setup(bus);
     if (rc) {
-        kwarn("[SURFACE-I2C] QUP1 SE0 setup failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-I2C", "QUP1 SE0 setup failed (%d)\n", rc);
         return rc;
     }
     rc = geni_i2c_register(&bus->engine, dev, "Surface GENI I2C");
     if (rc)
         return rc;
-    kinfo("[SURFACE-I2C] QUP1 SE0 ready, 400 kHz FIFO\n");
+    klog_event(KLOG_INFO, "SURFACE-I2C", "QUP1 SE0 ready, 400 kHz FIFO\n");
     return 0;
 }
 

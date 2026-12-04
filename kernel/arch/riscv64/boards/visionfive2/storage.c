@@ -42,8 +42,8 @@ void vf2_configure_storage(void) {
     uint64_t axi = axi_div ? bus / axi_div : 0;
     unsigned card_div = (unsigned)((axi + 49999999) / 50000000);
     if (!axi || card_div < 1 || card_div > 15) {
-        kwarn("[VF2] SDIO1 invalid inherited clock tree; host stays "
-              "unconfigured\n");
+        klog_event(KLOG_WARN, "VF2", "SDIO1 invalid inherited clock tree; host stays "
+                   "unconfigured\n");
         device_put(device);
         return;
     }

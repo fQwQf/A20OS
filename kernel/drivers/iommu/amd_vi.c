@@ -842,8 +842,8 @@ int amd_vi_init(void)
     int ret = iommu_register_provider(&amd_vi_ops);
     if (ret && ret != -EEXIST)
         return ret;
-    kinfo("AMD-Vi: DMA remapping at 0x%lx DTEs=%u\n",
-          (unsigned long)base, AMD_DTE_COUNT);
+    klog_event(KLOG_INFO, NULL, "AMD-Vi: DMA remapping at 0x%lx DTEs=%u\n",
+               (unsigned long)base, AMD_DTE_COUNT);
     return 0;
 }
 #endif /* CONFIG_X86_64 */

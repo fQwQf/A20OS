@@ -13,6 +13,7 @@
 #include "fs/vfs.h"
 #include "core/stdio.h"
 #include "core/panic.h"
+#include "core/cpu.h"
 #include "core/defs.h"
 #include "core/consts.h"
 #include "core/klog.h"
@@ -53,6 +54,12 @@ static int fetch_user_insn(task_t *task, vaddr_t va, uint32_t *insn_out) {
 }
 
 static int ktrap_diag_count = 0;
+
+static void print_fatal_trap(const char *reason, reg_t cause, vaddr_t pc, vaddr_t addr) {
+    panic_console_printf("\nKERNEL TRAP: %s cpu=%u scause=0x%lx sepc=0x%lx stval=0x%lx\n",
+                         reason, cpu_current_id(), (unsigned long)cause,
+                         (unsigned long)pc, (unsigned long)addr);
+}
 
 static void dump_trap_context(trap_context_t *ctx) {
     kerr("  regs: ra=0x%lx sp=0x%lx tp=0x%lx status=0x%lx\n",
@@ -271,6 +278,9 @@ static int user_sync_signal_is_handled(task_t *task, int sig) {
 void trap_sp_corrupted_report(unsigned long bad_sp, unsigned long sstatus,
                               unsigned long sepc, unsigned long stval)
 {
+    panic_console_printf("\nKERNEL TRAP: corrupted kernel sp detected cpu=%u "
+                         "bad_sp=0x%lx sstatus=0x%lx sepc=0x%lx stval=0x%lx\n",
+                         cpu_current_id(), bad_sp, sstatus, sepc, stval);
     task_t *cur = proc_current();
 
     kerr("[TRAP] corrupted kernel sp detected");
@@ -632,7 +642,8 @@ void kernel_trap_handler(trap_context_t *ctx) {
                    code == CAUSE_STORE_PAGE_FAULT ||
                    code == CAUSE_INSN_PAGE_FAULT ||
                    code == CAUSE_PAGE_MODIFICATION) {
-            if (cur && cur->mm && stval < USER_VA_LIMIT) {
+            bool user_address = cur && cur->mm && stval < USER_VA_LIMIT;
+            if (user_address) {
                 if (code == CAUSE_STORE_PAGE_FAULT || code == CAUSE_PAGE_MODIFICATION) {
                     if (handle_cow_fault(cur, stval) == 0) {
                         return;
@@ -653,19 +664,22 @@ void kernel_trap_handler(trap_context_t *ctx) {
                     return;
                 }
             }
-            
+            if (!user_address)
+                print_fatal_trap("Unhandled kernel page fault", scause, sepc, stval);
+
             kerr("\n========== KERNEL PAGE FAULT ==========\n");
             kerr("Kernel failed to access user address. code=%lu\n", code);
             kerr("pid=%d sepc(ERA)=0x%lx stval(BADV)=0x%lx\n", cur ? cur->pid : -1, sepc, stval);
             dump_trap_context(ctx);
             dump_kernel_backtrace(ctx, sepc, 16);
-            
-            if (cur && cur->mm && stval < USER_VA_LIMIT) {
+
+            if (user_address) {
                 proc_exit_group(-SIGSEGV);
             }
             panic("Unhandled kernel page fault");
 
         } else if (code == CAUSE_INSN_FAULT || code == CAUSE_LOAD_FAULT || code == CAUSE_STORE_FAULT) {
+            print_fatal_trap("Kernel Address Error", scause, sepc, stval);
             kerr("\n========== KERNEL OOPS ==========\n");
             kerr("Kernel Address Error: code=%lu\n", code);
             kerr("Faulting PC (ERA): 0x%lx\n", sepc);
@@ -682,6 +696,7 @@ void kernel_trap_handler(trap_context_t *ctx) {
             panic("Kernel Address Error");
 
         } else if (code == CAUSE_ILLEGAL_INSN) {
+            print_fatal_trap("Kernel Illegal Instruction", scause, sepc, stval);
             kerr("\n========== KERNEL OOPS ==========\n");
             kerr("Kernel Illegal Instruction at sepc=0x%lx\n", sepc);
 #ifdef CONFIG_TRAP_ESR_DIAG
@@ -692,6 +707,7 @@ void kernel_trap_handler(trap_context_t *ctx) {
             dump_trap_context(ctx);
             panic("Kernel Illegal Instruction");
         } else {
+            print_fatal_trap("Unhandled kernel trap", scause, sepc, stval);
             if (ktrap_diag_count < 5) {
                 ktrap_diag_count++;
                 kerr("KERNEL TRAP: scause=0x%lx sepc=0x%lx stval=0x%lx code=%lu\n",

@@ -203,7 +203,7 @@ void cg_mem_oom_kill(struct cg_node *cg)
     spin_unlock_irqrestore(&tasklist_lock, pflags);
 
     if (victim_pid > 0) {
-        kinfo("cg_mem_oom: killing pid %d (score %d)\n", victim_pid, worst_score);
+        klog_event(KLOG_INFO, NULL, "cg_mem_oom: killing pid %d (score %d)\n", victim_pid, worst_score);
         signal_send(victim_pid, 9);
     }
 }

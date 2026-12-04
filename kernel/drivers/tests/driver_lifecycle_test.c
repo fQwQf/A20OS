@@ -69,8 +69,8 @@ static int lifecycle_probe(device_t *dev)
     }
     if (plat->fail_probe) {
         plat->fail_probe = 0;
-        kinfo("[DRIVER-LIFECYCLE] probe failure forced for '%s'\n",
-              dev->name ? dev->name : "?");
+        klog_event(KLOG_INFO, NULL, "[DRIVER-LIFECYCLE] probe failure forced for '%s'\n",
+                   dev->name ? dev->name : "?");
         return -EIO;
     }
 
@@ -78,8 +78,8 @@ static int lifecycle_probe(device_t *dev)
     int ret = device_add_resource_action(dev, lifecycle_release_resource, plat);
     if (ret) { dev->drv_priv = NULL; return ret; }
     if (plat->managed_probe_error) return plat->managed_probe_error;
-    kinfo("[DRIVER-LIFECYCLE] probe succeeded for '%s'\n",
-          dev->name ? dev->name : "?");
+    klog_event(KLOG_INFO, NULL, "[DRIVER-LIFECYCLE] probe succeeded for '%s'\n",
+               dev->name ? dev->name : "?");
     return 0;
 }
 
@@ -119,8 +119,8 @@ static int lifecycle_remove(device_t *dev)
         plat->remove_count++;
     }
     dev->drv_priv = NULL;
-    kinfo("[DRIVER-LIFECYCLE] remove called for '%s'\n",
-          dev->name ? dev->name : "?");
+    klog_event(KLOG_INFO, NULL, "[DRIVER-LIFECYCLE] remove called for '%s'\n",
+               dev->name ? dev->name : "?");
     return 0;
 }
 
@@ -203,45 +203,45 @@ int driver_lifecycle_test_run(void)
         .plat_data = &plat_ok,
     };
 
-    kinfo("[DRIVER-LIFECYCLE] starting synthetic lifecycle exercise\n");
+    klog_event(KLOG_INFO, NULL, "[DRIVER-LIFECYCLE] starting synthetic lifecycle exercise\n");
 
     /* 1. Register the synthetic bus. */
     if (bus_register(&g_lifecycle_bus) != 0) {
-        kerr("[DRIVER-LIFECYCLE] bus_register failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] bus_register failed\n");
         pass = 0;
         goto out;
     }
     if (bus_register(&g_lifecycle_bus) != -EEXIST) {
-        kerr("[DRIVER-LIFECYCLE] duplicate bus registration was accepted\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] duplicate bus registration was accepted\n");
         pass = 0;
         goto out;
     }
 
     /* 2. Register the synthetic driver. */
     if (driver_register(&g_lifecycle_driver) != 0) {
-        kerr("[DRIVER-LIFECYCLE] driver_register failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver_register failed\n");
         pass = 0;
         goto out;
     }
     if (driver_register(&g_lifecycle_driver) != -EEXIST) {
-        kerr("[DRIVER-LIFECYCLE] duplicate driver registration was accepted\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] duplicate driver registration was accepted\n");
         pass = 0;
         goto out;
     }
 
     /* 3. Register a non-matching device; it must stay unbound. */
     if (device_register(&dev_nomatch) != 0) {
-        kerr("[DRIVER-LIFECYCLE] device_register(nomatch) failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_register(nomatch) failed\n");
         pass = 0;
         goto out;
     }
     if (device_register(&dev_nomatch) != -EEXIST) {
-        kerr("[DRIVER-LIFECYCLE] duplicate device registration was accepted\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] duplicate device registration was accepted\n");
         pass = 0;
         goto out;
     }
     if (dev_nomatch.drv != NULL || dev_nomatch.state != DEV_STATE_UNINIT) {
-        kerr("[DRIVER-LIFECYCLE] non-matching device became bound unexpectedly\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] non-matching device became bound unexpectedly\n");
         pass = 0;
         goto out;
     }
@@ -252,24 +252,24 @@ int driver_lifecycle_test_run(void)
         dev_driver_nomatch.state != DEV_STATE_UNINIT ||
         dev_driver_nomatch.matched_id != NULL ||
         plat_driver_nomatch.probe_count != 0) {
-        kerr("[DRIVER-LIFECYCLE] driver match rejection was ignored\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver match rejection was ignored\n");
         pass = 0;
         goto out;
     }
 
     /* 5. Register a matching device whose probe is forced to fail. */
     if (device_register(&dev_fail) != 0) {
-        kerr("[DRIVER-LIFECYCLE] device_register(fail) failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_register(fail) failed\n");
         pass = 0;
         goto out;
     }
     if (dev_fail.drv != NULL || dev_fail.state != DEV_STATE_UNINIT) {
-        kerr("[DRIVER-LIFECYCLE] failing probe left a half-bound device\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] failing probe left a half-bound device\n");
         pass = 0;
         goto out;
     }
     if (plat_fail.probe_count != 1) {
-        kerr("[DRIVER-LIFECYCLE] forced probe was not attempted\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] forced probe was not attempted\n");
         pass = 0;
         goto out;
     }
@@ -283,31 +283,31 @@ int driver_lifecycle_test_run(void)
         plat_partial.resources_released != 1 || plat_partial.prepare_count != 1 ||
         plat_partial.quiesce_error ||
         device_unregister(&dev_partial)) {
-        kerr("[DRIVER-LIFECYCLE] managed failed probe did not safely roll back\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] managed failed probe did not safely roll back\n");
         pass = 0;
         goto out;
     }
-    kinfo("DRIVER_PROBE_CLEANUP: PASS managed=1 rollback=1\n");
-    kinfo("DRIVER_REMOVE_PREPARE: PASS partial=1 before_remove=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_PROBE_CLEANUP: PASS managed=1 rollback=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_REMOVE_PREPARE: PASS partial=1 before_remove=1\n");
 
     /* 6. Register a matching device whose probe succeeds. */
     if (device_register(&dev_ok) != 0) {
-        kerr("[DRIVER-LIFECYCLE] device_register(ok) failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_register(ok) failed\n");
         pass = 0;
         goto out;
     }
     if (dev_ok.drv != &g_lifecycle_driver || dev_ok.state != DEV_STATE_PROBED) {
-        kerr("[DRIVER-LIFECYCLE] successful probe did not bind device\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] successful probe did not bind device\n");
         pass = 0;
         goto out;
     }
     if (plat_ok.probe_count != 1) {
-        kerr("[DRIVER-LIFECYCLE] successful probe was not attempted\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] successful probe was not attempted\n");
         pass = 0;
         goto out;
     }
     if (!dev_ok.class_dev || !dev_ok.class_dev->online) {
-        kerr("[DRIVER-LIFECYCLE] successful probe was not published\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] successful probe was not published\n");
         pass = 0;
         goto out;
     }
@@ -324,22 +324,22 @@ int driver_lifecycle_test_run(void)
 
     /* 7. Unregister the driver; remove must be called on bound devices. */
     if (driver_unregister(&g_lifecycle_driver) != 0) {
-        kerr("[DRIVER-LIFECYCLE] driver_unregister failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver_unregister failed\n");
         pass = 0;
         goto out;
     }
     if (dev_ok.drv != NULL || dev_ok.state != DEV_STATE_REMOVED) {
-        kerr("[DRIVER-LIFECYCLE] driver_unregister did not unbind device\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver_unregister did not unbind device\n");
         pass = 0;
         goto out;
     }
     if (plat_ok.remove_count != 1) {
-        kerr("[DRIVER-LIFECYCLE] remove callback not invoked during unregister\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] remove callback not invoked during unregister\n");
         pass = 0;
         goto out;
     }
     if (dev_ok.class_dev != NULL || class_device_call_begin(stale) != -ENODEV) {
-        kerr("[DRIVER-LIFECYCLE] unbind left class publication online\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] unbind left class publication online\n");
         class_device_put(stale);
         pass = 0;
         goto out;
@@ -348,22 +348,22 @@ int driver_lifecycle_test_run(void)
 
     /* 8. Re-registering synchronously probes all existing unbound devices. */
     if (driver_register(&g_lifecycle_driver) != 0) {
-        kerr("[DRIVER-LIFECYCLE] driver re-register failed\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver re-register failed\n");
         pass = 0;
         goto out;
     }
     if (dev_ok.drv != &g_lifecycle_driver || dev_ok.state != DEV_STATE_PROBED) {
-        kerr("[DRIVER-LIFECYCLE] driver re-register did not bind device\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver re-register did not bind device\n");
         pass = 0;
         goto out;
     }
     if (plat_ok.probe_count != 2) {
-        kerr("[DRIVER-LIFECYCLE] automatic re-probe was not attempted once\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] automatic re-probe was not attempted once\n");
         pass = 0;
         goto out;
     }
     if (bus_probe_device(&dev_ok) != -EBUSY) {
-        kerr("[DRIVER-LIFECYCLE] explicitly re-probed an already bound device\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] explicitly re-probed an already bound device\n");
         pass = 0;
         goto out;
     }
@@ -375,7 +375,7 @@ int driver_lifecycle_test_run(void)
         dev_ok.drv_priv != &plat_ok || dev_ok.state != DEV_STATE_REMOVING ||
         dev_ok.class_dev || plat_ok.resources_released != 1 ||
         plat_ok.quiesce_count != 2 || plat_ok.remove_count != 1) {
-        kerr("[DRIVER-LIFECYCLE] failed removal did not retain binding/resources\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] failed removal did not retain binding/resources\n");
         pass = 0;
         goto out;
     }
@@ -384,20 +384,21 @@ int driver_lifecycle_test_run(void)
         pass = 0;
         goto out;
     }
-    kinfo("DRIVER_REMOVE: PASS retained=1 retry=1 devres=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_REMOVE: PASS retained=1 retry=1 devres=1\n");
     if (dev_ok.drv != NULL || dev_ok.state != DEV_STATE_REMOVED) {
-        kerr("[DRIVER-LIFECYCLE] device_unregister did not unbind device\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_unregister did not unbind device\n");
         pass = 0;
         goto out;
     }
     if (plat_ok.remove_count != 2) {
-        kerr("[DRIVER-LIFECYCLE] remove callback not invoked during device_unregister\n");
+        klog_event(KLOG_ERR, NULL,
+                   "[ERR] [DRIVER-LIFECYCLE] remove callback not invoked during device_unregister\n");
         pass = 0;
         goto out;
     }
     if (plat_ok.quiesce_count != 2 || plat_ok.quiesce_error ||
         plat_fail.quiesce_error) {
-        kerr("[DRIVER-LIFECYCLE] quiesce did not precede active-call drain\n");
+        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] quiesce did not precede active-call drain\n");
         pass = 0;
         goto out;
     }
@@ -420,10 +421,10 @@ out:
         pass = 0;
 
     if (pass) {
-        kinfo("DRIVER_LIFECYCLE: PASS\n");
+        klog_event(KLOG_INFO, NULL, "DRIVER_LIFECYCLE: PASS\n");
         return 0;
     }
-    kerr("DRIVER_LIFECYCLE: FAIL\n");
+    klog_event(KLOG_ERR, NULL, "[ERR] DRIVER_LIFECYCLE: FAIL\n");
     return -1;
 }
 

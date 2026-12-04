@@ -955,18 +955,18 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
             vfile_t *vf = vma->file;
             vfile_get(vf);
             if (!vf->vnode) {
-                kerr("[MFAULT] no vnode pid=%d va=0x%lx file=%p\n",
-                     t->pid, (unsigned long)page_va, (void *)vf);
+                klog_event(KLOG_ERR, "MFAULT", "no vnode pid=%d va=0x%lx file=%p\n",
+                           t->pid, (unsigned long)page_va, (void *)vf);
                 vfs_put_file(vf);
                 return -1;
             }
 
             uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
             if (file_pos >= vf->vnode->size) {
-                kerr("[MFAULT] oob pid=%d va=0x%lx fd=%d pos=%lu size=%llu\n",
-                     t->pid, (unsigned long)page_va, (unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0),
-                     (unsigned long)file_pos,
-                     (unsigned long long)vf->vnode->size);
+                klog_event(KLOG_ERR, "MFAULT", "oob pid=%d va=0x%lx fd=%d pos=%lu size=%llu\n",
+                           t->pid, (unsigned long)page_va, (unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0),
+                           (unsigned long)file_pos,
+                           (unsigned long long)vf->vnode->size);
                 signal_send(t->pid, SIGBUS);
                 vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
                 return -1;
@@ -1348,8 +1348,8 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
         return -1;
     }
     if (!vf->vnode->ops || !vf->vnode->ops->readpage) {
-        kerr("[HFF] no readpage pid=%d file=%lu shared=%d\n",
-             t->pid, (unsigned long)vf->identity, shared);
+        klog_event(KLOG_ERR, "HFF", "no readpage pid=%d file=%lu shared=%d\n",
+                   t->pid, (unsigned long)vf->identity, shared);
         vfs_put_file(vf);
         return -1;
     }
@@ -1358,8 +1358,8 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
     size_t window_count = 1;
     window[0] = page_cache_get(vf->vnode, file_pos / PAGE_SIZE, 1);
     if (!window[0]) {
-        kerr("[HFF] cache_get NULL pid=%d fd=%d pos=%lu shared=%d\n",
-             t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
+        klog_event(KLOG_ERR, "HFF", "cache_get NULL pid=%d fd=%d pos=%lu shared=%d\n",
+                   t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
         vfs_put_file(vf);
         return -1;
     }
@@ -1414,8 +1414,8 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
             fill_r = 0;
     }
     if (fill_r < 0) {
-        kerr("[HFF] fill fail pid=%d fd=%d pos=%lu shared=%d\n",
-             t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
+        klog_event(KLOG_ERR, "HFF", "fill fail pid=%d fd=%d pos=%lu shared=%d\n",
+                   t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
         for (size_t i = 0; i < window_count; i++)
             page_cache_put(window[i]);
         if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
@@ -1479,9 +1479,9 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
     }
 
     if (candidate_count == 0) {
-        kerr("[HFF] no candidate pid=%d fd=%d pos=%lu shared=%d window=%lu\n",
-             t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared,
-             (unsigned long)window_count);
+        klog_event(KLOG_ERR, "HFF", "no candidate pid=%d fd=%d pos=%lu shared=%d window=%lu\n",
+                   t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared,
+                   (unsigned long)window_count);
         for (size_t i = 0; i < window_count; i++)
             page_cache_put(window[i]);
         vfs_put_file(vf);

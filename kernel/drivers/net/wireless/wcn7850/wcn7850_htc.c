@@ -59,9 +59,10 @@ int wcn7850_htc_send(struct wcn7850_htc *htc, unsigned service,
         if ((!htc->wmi_blocked && (blocked || cmd == 0x4003 || cmd == 0x3003 || cmd == 0x5001 || cmd == 0x5008)) ||
             (htc->wmi_blocked && !blocked)) {
             unsigned param = (cmd == 0x4003 || cmd == 0x5008) && length >= 20 ? get16(p + 12) : 0;
-            kinfo("[SURFACE-WCN] WMI submit cmd=0x%x param=%u rc=%d eid=%u seq_next=%u credits_left=%u/%u\n",
-                  cmd, param, rc, eid, htc->endpoint[eid].sequence,
-                  htc->endpoint[eid].credits, htc->total_credits);
+            klog_event(KLOG_INFO, "SURFACE-WCN",
+                       "WMI submit cmd=0x%x param=%u rc=%d eid=%u seq_next=%u credits_left=%u/%u\n",
+                       cmd, param, rc, eid, htc->endpoint[eid].sequence,
+                       htc->endpoint[eid].credits, htc->total_credits);
         }
         htc->wmi_blocked = blocked;
     }
@@ -75,8 +76,8 @@ int wcn7850_htc_step(struct wcn7850_htc *htc, uint64_t now_ms)
     if (htc->started)
         return 0;
     if (htc->timer_armed && now_ms - htc->sent_at >= 10000) {
-        kwarn("[SURFACE-WCN] HTC timeout ready=%u pending_service=0x%x HTT=%u WMI=%u\n",
-              htc->ready, htc->pending_service, htc->htt_endpoint, htc->wmi_endpoint);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "HTC timeout ready=%u pending_service=0x%x HTT=%u WMI=%u\n",
+                   htc->ready, htc->pending_service, htc->htt_endpoint, htc->wmi_endpoint);
         return -ETIMEDOUT;
     }
     if (!htc->ready || htc->pending_service) {
@@ -103,7 +104,7 @@ int wcn7850_htc_step(struct wcn7850_htc *htc, uint64_t now_ms)
         htc->timer_armed = service != 0;
         htc->started = !service;
         if (htc->started)
-            kinfo("[SURFACE-WCN] HTC HTT/WMI services connected\n");
+            klog_event(KLOG_INFO, "SURFACE-WCN", "HTC HTT/WMI services connected\n");
     }
     return rc;
 }
@@ -178,7 +179,8 @@ int wcn7850_htc_receive(void *context, unsigned pipe, const void *packet, size_t
             next.endpoint_limit = endpoints;
             next.ready = true;
             next.timer_armed = false;
-            kinfo("[SURFACE-WCN] HTC ready: credits=%u size=%u endpoints=%u\n", count, size, endpoints);
+            klog_event(KLOG_INFO, "SURFACE-WCN",
+                       "HTC ready: credits=%u size=%u endpoints=%u\n", count, size, endpoints);
         } else if (message == 3) {
             if (length < 12)
                 return -EPROTO;
@@ -198,8 +200,8 @@ int wcn7850_htc_receive(void *context, unsigned pipe, const void *packet, size_t
             } else {
                 return -EPROTO;
             }
-            kinfo("[SURFACE-WCN] HTC service=0x%x endpoint=%u maximum=%u\n",
-                  service, endpoint, maximum);
+            klog_event(KLOG_INFO, "SURFACE-WCN", "HTC service=0x%x endpoint=%u maximum=%u\n",
+                       service, endpoint, maximum);
             next.pending_service = 0;
             next.timer_armed = false;
         }
@@ -218,9 +220,10 @@ int wcn7850_htc_receive(void *context, unsigned pipe, const void *packet, size_t
     }
     if (next.returned_credits != htc->returned_credits &&
         (htc->returned_credits < 16 || htc->wmi_blocked))
-        kinfo("[SURFACE-WCN] HTC WMI credit return CE%u packet_eid=%u delta=%u total_returned=%u available=%u\n",
-              pipe, eid, next.returned_credits - htc->returned_credits, next.returned_credits,
-              next.endpoint[next.wmi_endpoint].credits);
+        klog_event(KLOG_INFO, "SURFACE-WCN",
+                   "HTC WMI credit return CE%u packet_eid=%u delta=%u total_returned=%u available=%u\n",
+                   pipe, eid, next.returned_credits - htc->returned_credits, next.returned_credits,
+                   next.endpoint[next.wmi_endpoint].credits);
     *htc = next;
     return 0;
 }

@@ -333,9 +333,10 @@ static int msc_command(usb_storage_dev_t *st, const uint8_t *cdb,
     if (result) {
         static unsigned reports;
         if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16)
-            kwarn("[USB-STORAGE] command failed opcode=%02x tag=%u signature=%08x csw_tag=%u status=%u residue=%u length=%u\n",
-                  cdb[0], tag, st->csw.signature, st->csw.tag,
-                  st->csw.status, st->csw.residue, datalen);
+            klog_event(KLOG_WARN, "USB-STORAGE",
+                       "command failed opcode=%02x tag=%u signature=%08x csw_tag=%u status=%u residue=%u length=%u\n",
+                       cdb[0], tag, st->csw.signature, st->csw.tag,
+                       st->csw.status, st->csw.residue, datalen);
     }
     if (invalid || st->csw.status == 2) goto recover;
     goto out;
@@ -542,13 +543,13 @@ static int usb_storage_probe(device_t *dev) {
     r = msc_probe_capacity(st, cap);
     if (r) {
         if (r == -EIO)
-            kwarn("[USB-STORAGE] could not read disk capacity\n");
+            klog_event(KLOG_WARN, "USB-STORAGE", "could not read disk capacity\n");
         return r;
     }
     uint64_t last_lba = msc_be32(cap);
     uint32_t blk_size = msc_be32(cap + 4);
     if (blk_size < 512 || blk_size > 65536 || (blk_size & (blk_size - 1))) {
-        kinfo("[USB-STORAGE] unsupported sector size %u\n", blk_size);
+        klog_event(KLOG_INFO, "USB-STORAGE", "unsupported sector size %u\n", blk_size);
         return -ENODEV;
     }
     st->capacity = last_lba + 1;
@@ -565,10 +566,10 @@ static int usb_storage_probe(device_t *dev) {
     st->ready = 1;
     spin_unlock_irqrestore(&g_storage_lock, flags);
 
-    kinfo("[USB-STORAGE] disk ready: %llu sectors (%llu MiB), sector=%u\n",
-          (unsigned long long)st->capacity,
-          (unsigned long long)(st->capacity * blk_size / (1024U * 1024U)),
-          st->sector_size);
+    klog_event(KLOG_INFO, "USB-STORAGE", "disk ready: %llu sectors (%llu MiB), sector=%u\n",
+               (unsigned long long)st->capacity,
+               (unsigned long long)(st->capacity * blk_size / (1024U * 1024U)),
+               st->sector_size);
     return 0;
 }
 

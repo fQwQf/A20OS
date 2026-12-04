@@ -208,7 +208,7 @@ static int clock_probe(device_t *dev)
     rc = clk_provider_register(dev, SURFACE_CLK_PROVIDER, &clock_operations, s);
     if (rc)
         return rc;
-    kinfo("[SURFACE] GCC clock provider registered\n");
+    klog_event(KLOG_INFO, "SURFACE", "GCC clock provider registered\n");
     return 0;
 }
 

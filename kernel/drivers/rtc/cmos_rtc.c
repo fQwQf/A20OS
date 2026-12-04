@@ -28,18 +28,17 @@
 #include "drivers/core/driver_class.h"
 #include "drivers/core/driver_hwapi.h"
 #include "core/errno.h"
+#include "core/klog.h"
 #include "core/string.h"
 #include "core/timekeeping.h"
 
 #if defined(A20_KERNEL_BUILD) && !defined(CONFIG_DRIVER_MODULE)
-#include "core/klog.h"
 #include "mm/slab.h"
 #define drv_alloc kmalloc
 #define drv_free kfree
 #define drv_in8 ioport_read8
 #define drv_out8 ioport_write8
 #define drv_udelay udelay
-#define drv_log(...) kinfo(__VA_ARGS__)
 #endif
 
 /* Retry at most 20ms of delays; never hold an IRQ-off lock across UIP waits. */
@@ -267,15 +266,15 @@ static int cmos_rtc_read(cmos_rtc_t *rtc, uint64_t *epoch_out,
 
 static void cmos_rtc_log_ok(const cmos_rtc_t *rtc, uint64_t epoch, int fallback)
 {
-    drv_log("[CMOS-RTC] wall clock: %04d-%02d-%02d %02d:%02d:%02d %s "
-            "epoch=%llu%s\n", rtc->year, rtc->month, rtc->mday, rtc->hour,
-            rtc->min, rtc->sec, rtc->binary ? "(binary)" : "(bcd)",
-            (unsigned long long)epoch,
-            rtc->frozen ? " (register B SET: clock not advancing)" : "");
+    klog_event(KLOG_INFO, "CMOS-RTC", "wall clock: %04d-%02d-%02d %02d:%02d:%02d %s "
+               "epoch=%llu%s\n", rtc->year, rtc->month, rtc->mday, rtc->hour,
+               rtc->min, rtc->sec, rtc->binary ? "(binary)" : "(bcd)",
+               (unsigned long long)epoch,
+               rtc->frozen ? " (register B SET: clock not advancing)" : "");
     if (fallback)
-        drv_log("[CMOS-RTC] century byte (CMOS 0x%02x) unusable, assumed %d; "
-                "if this is the wrong century the wall clock is wrong by 100 "
-                "years\n", rtc->century_raw, CMOS_DEFAULT_CENTURY);
+        klog_event(KLOG_INFO, "CMOS-RTC", "century byte (CMOS 0x%02x) unusable, assumed %d; "
+                   "if this is the wrong century the wall clock is wrong by 100 "
+                   "years\n", rtc->century_raw, CMOS_DEFAULT_CENTURY);
 }
 
 static int cmos_rtc_probe(device_t *dev)
@@ -313,8 +312,8 @@ static int cmos_rtc_probe(device_t *dev)
          * the early DriverStore, long after timekeeping_init(). */
         timekeeping_wallclock_set_hw(epoch);
     } else {
-        drv_log("[CMOS-RTC] no usable time (rc=%d); wall clock keeps the "
-                "build-time seed\n", ret);
+        klog_event(KLOG_INFO, "CMOS-RTC", "no usable time (rc=%d); wall clock keeps the "
+                   "build-time seed\n", ret);
     }
 
     /* Bind even without a usable time: the ports are there, and refusing to

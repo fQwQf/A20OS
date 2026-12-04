@@ -204,8 +204,8 @@ static void vinput_handle_inst(virtio_input_inst_t *inst)
         struct virtio_input_event *evt = &vinput_events(inst)[id].event;
         arch_dma_sync_for_cpu(evt, sizeof(*evt));
         if (__atomic_fetch_add(&g_input_trace_events, 1, __ATOMIC_RELAXED) < 8) {
-            kinfo("[INPUT] event type=%u code=%u value=%d\n",
-                  evt->type, evt->code, (int)evt->value);
+            klog_event(KLOG_INFO, "INPUT", "event type=%u code=%u value=%d\n",
+                       evt->type, evt->code, (int)evt->value);
         }
         uint32_t next_head = (inst->head + 1) % ARRAY_SIZE(inst->user_ring);
         if (next_head != inst->tail) {
@@ -365,7 +365,7 @@ static int vinput_init_transport(device_t *dev, virtio_input_inst_t *inst)
         return -EIO;
     __atomic_store_n(&inst->ready, 1, __ATOMIC_RELEASE);
     vt->write32(vt, VMMIO_QUEUE_NOTIFY, 0);
-    kinfo("[INPUT] virtio-input ready (irq=%d)\n", vt->irq);
+    klog_event(KLOG_INFO, "INPUT", "virtio-input ready (irq=%d)\n", vt->irq);
     return 0;
 }
 

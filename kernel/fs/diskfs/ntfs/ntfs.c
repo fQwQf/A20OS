@@ -1225,11 +1225,11 @@ vnode_t *ntfs_mount(struct bcache *bc)
     }
     root->parent = root;
 
-    kdebug("[NTFS] Mounted: bps=%u spc=%u cluster=%lluB rec=%lluB idx=%lluB\n",
-           sb->bytes_per_sector, sb->sectors_per_cluster,
-           (unsigned long long)sb->bytes_per_cluster,
-           (unsigned long long)sb->mft_record_size,
-           (unsigned long long)sb->index_record_size);
+    klog_event(KLOG_DEBUG, "NTFS", "Mounted: bps=%u spc=%u cluster=%lluB rec=%lluB idx=%lluB\n",
+               sb->bytes_per_sector, sb->sectors_per_cluster,
+               (unsigned long long)sb->bytes_per_cluster,
+               (unsigned long long)sb->mft_record_size,
+               (unsigned long long)sb->index_record_size);
     return root;
 }
 

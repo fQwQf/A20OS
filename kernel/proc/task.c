@@ -54,8 +54,8 @@ static void dump_user_pt_path(pt_root_t *root, vaddr_t va,
         int idx = arch_pt_vpn(va, level);
         pte_t pte = table[idx];
 
-        kinfo("[PT] %s L%d[%d] table=%p pte=0x%lx\n", name, level,
-              idx, table, (unsigned long)pte);
+        klog_event(KLOG_INFO, "PT", "%s L%d[%d] table=%p pte=0x%lx\n", name, level,
+                   idx, table, (unsigned long)pte);
         if (level == 0 || !(pte & PTE_V) || arch_pte_is_leaf(pte))
             break;
         table = arch_pte_to_ptr(pte);
@@ -484,8 +484,8 @@ void proc_task_first_entry(void)
     void (*entry)(void) = t ? (void (*)(void))t->first_kernel_entry : NULL;
 
 #ifdef CONFIG_DEBUG_BOOT_TRACE
-    kinfo("[SCHED] first task entry: pid=%d trap=%p entry=%p\n",
-          t ? t->pid : -1, t ? (void *)t->trap_ctx : NULL, (void *)entry);
+    klog_event(KLOG_INFO, "SCHED", "first task entry: pid=%d trap=%p entry=%p\n",
+               t ? t->pid : -1, t ? (void *)t->trap_ctx : NULL, (void *)entry);
 #endif
 
     if (t)

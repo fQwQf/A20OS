@@ -24,9 +24,9 @@ void board_configure_devices(void) {
     int on_platform = ps2 && ps2->bus == &platform_bus;
     if (ps2)
         device_put(ps2);
-    kinfo("[PS2] board: firmware=%d platform=%d; %s\n",
-          firmware, on_platform,
-          on_platform ? "keeping firmware device" : "creating static i8042");
+    klog_event(KLOG_INFO, "PS2", "board: firmware=%d platform=%d; %s\n",
+               firmware, on_platform,
+               on_platform ? "keeping firmware device" : "creating static i8042");
     if (!on_platform)
         board_firmware_static_enumerate(&tree);
     /* TPMs are described by their ACPI device resources. A TPM2 table address

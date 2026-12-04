@@ -137,11 +137,11 @@ static void udisk_mount_kthread(void)
         const char *mountpoint = udisk_mountpoint(u, path, sizeof(path));
         int r = try_mount(&u->bdev, mountpoint, "fat32");
         if (r == 0)
-            klog(KLOG_INFO, "udisk: instance %u mounted at %s\n",
-                 u->instance, mountpoint);
+            klog_event(KLOG_INFO, NULL, "udisk: instance %u mounted at %s\n",
+                       u->instance, mountpoint);
         else
-            klog(KLOG_WARN, "udisk: instance %u mount at %s failed: %d\n",
-                 u->instance, mountpoint, r);
+            klog_event(KLOG_WARN, NULL, "udisk: instance %u mount at %s failed: %d\n",
+                       u->instance, mountpoint, r);
     }
     proc_exit(0);
 }
@@ -305,8 +305,8 @@ static int udisk_rw(udisk_inst_t *u, uint64_t lba, void *buf, size_t count,
     bool isolated = dma_mode == UDISK_DMA_IOMMU;
     if (!isolated &&
         !__atomic_exchange_n(&g_udisk_identity_warned, 1, __ATOMIC_RELAXED))
-        klog(KLOG_WARN, "udisk: no IOMMU route; using private identity-DMA "
-                        "bounce buffer (a20.udisk.dma=require-iommu disables)\n");
+        klog_event(KLOG_WARN, NULL, "udisk: no IOMMU route; using private identity-DMA "
+                              "bounce buffer (a20.udisk.dma=require-iommu disables)\n");
     struct vmo *bounce = NULL;
     int create = isolated ? vmo_create_resident(bytes, NULL, &bounce)
                           : vmo_create_contiguous(bytes, &bounce);
@@ -423,8 +423,8 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
         if (old_cap)
             device_cap_put(old_cap);
         a20_objstat_add(&g_a20_objstats.channel_eps, 1);
-        klog(KLOG_INFO, "udisk: re-attached pid=%d capacity=%lu\n",
-             owner_pid, (unsigned long)capacity);
+        klog_event(KLOG_INFO, NULL, "udisk: re-attached pid=%d capacity=%lu\n",
+                   owner_pid, (unsigned long)capacity);
         mutex_unlock(&g_udisk_lock);
         if (out_instance)
             *out_instance = u->instance;
@@ -466,8 +466,8 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
     u->bdev.priv = u;
 
     a20_objstat_add(&g_a20_objstats.channel_eps, 1);
-    klog(KLOG_INFO, "udisk: attached pid=%d capacity=%lu\n", owner_pid,
-         (unsigned long)capacity);
+    klog_event(KLOG_INFO, NULL, "udisk: attached pid=%d capacity=%lu\n", owner_pid,
+               (unsigned long)capacity);
 
 #ifndef BRINGUP
     /* Auto-mount in a kernel thread so attach returns to the driver
@@ -524,8 +524,8 @@ void udisk_task_exit(int pid)
         if (cap)
             device_cap_put(cap);
         wait_queue_wake_all(&u->waiters, 0, PROC_WAKE_EVENT);
-        klog(KLOG_WARN, "udisk: driver pid=%d exited; requests failed\n",
-             pid);
+        klog_event(KLOG_WARN, NULL, "udisk: driver pid=%d exited; requests failed\n",
+                   pid);
     }
     mutex_unlock(&g_udisk_lock);
 }

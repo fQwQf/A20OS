@@ -920,8 +920,8 @@ int64_t env_audit(struct a20_env_audit *out)
     if (out && copy_to_user(out, &r, sizeof(r)) < 0)
         return -EFAULT;
     if (r.violations)
-        kerr("ENV_AUDIT: %u violations (%u type, %u rights, %u budget, "
-             "%u dangling)\n", r.violations, r.v_type_allowed,
-             r.v_rights_sub_cap, r.v_budget_nonneg, r.v_task_dangling);
+        klog_event(KLOG_ERR, NULL, "[ERR] ENV_AUDIT: %u violations (%u type, %u rights, %u budget, "
+                   "%u dangling)\n", r.violations, r.v_type_allowed,
+                   r.v_rights_sub_cap, r.v_budget_nonneg, r.v_task_dangling);
     return 0;
 }

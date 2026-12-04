@@ -71,6 +71,13 @@ int klog_write_ex(int level, const char *fmt, ...)
     (void)fmt;
     return 0;
 }
+int klog_event_write(int level, const char *facility, const char *fmt, ...)
+{
+    (void)level;
+    (void)facility;
+    (void)fmt;
+    return 0;
+}
 
 /* One type-1 bridge at 00:01.0 in segment 0 and 1 with different multi-MiB
  * memory windows; segment 3 exposes a 64-bit prefetchable window above 4 GiB

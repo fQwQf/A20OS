@@ -43,26 +43,26 @@ int a20_wx_current_pid(void)
 void a20_wx_log_selected(int policy)
 {
     static const char *const names[] = { "off", "strip", "deny" };
-    kinfo("[WX] 用户态 W^X 策略: %s\n",
-          (policy >= MM_WX_OFF && policy <= MM_WX_DENY) ? names[policy] : "?");
+    klog_event(KLOG_INFO, "WX", "用户态 W^X 策略: %s\n",
+               (policy >= MM_WX_OFF && policy <= MM_WX_DENY) ? names[policy] : "?");
 }
 
 void a20_wx_log_unknown(const char *value)
 {
-    kwarn("[WX] 未知 a20.wx='%s'，保持默认 off\n", value ? value : "?");
+    klog_event(KLOG_WARN, "WX", "未知 a20.wx='%s'，保持默认 off\n", value ? value : "?");
 }
 
 void a20_wx_log_exempt(const char *ctx, int pid)
 {
-    kinfo("[WX] %s: pid=%d 翻译器宿主，放行 W|X\n", ctx ? ctx : "?", pid);
+    klog_event(KLOG_INFO, "WX", "%s: pid=%d 翻译器宿主，放行 W|X\n", ctx ? ctx : "?", pid);
 }
 
 void a20_wx_log_refused(int policy, const char *ctx, int pid)
 {
     if (policy == MM_WX_STRIP)
-        kwarn("[WX] %s: pid=%d 请求 W|X 映射，已剥离可写位\n",
-              ctx ? ctx : "?", pid);
+        klog_event(KLOG_WARN, "WX", "%s: pid=%d 请求 W|X 映射，已剥离可写位\n",
+                   ctx ? ctx : "?", pid);
     else
-        kwarn("[WX] %s: pid=%d 请求 W|X 映射，拒绝 (-EACCES)\n",
-              ctx ? ctx : "?", pid);
+        klog_event(KLOG_WARN, "WX", "%s: pid=%d 请求 W|X 映射，拒绝 (-EACCES)\n",
+                   ctx ? ctx : "?", pid);
 }

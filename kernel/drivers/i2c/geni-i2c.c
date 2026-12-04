@@ -80,8 +80,8 @@ int geni_i2c_claim(struct geni_i2c *bus)
     bus->rx_depth = (readl(se + SE_RX_PARAM) >> 16) & width;
     if (((revision >> 8) & 0xffU) != SE_I2C_PROTOCOL ||
         (readl(se + SE_IF_DISABLE) & 1U) || bus->tx_depth < 2 || bus->rx_depth < 2) {
-        kwarn("[SURFACE-I2C] QUP %#x firmware %#x, FIFO TX=%u RX=%u unavailable\n",
-              version, revision, bus->tx_depth, bus->rx_depth);
+        klog_event(KLOG_WARN, "SURFACE-I2C", "QUP %#x firmware %#x, FIFO TX=%u RX=%u unavailable\n",
+                   version, revision, bus->tx_depth, bus->rx_depth);
         return -EOPNOTSUPP;
     }
     bus->engine_owned = true;
@@ -187,7 +187,7 @@ static int geni_transfer(i2c_adapter_t *adapter, i2c_msg_t *msgs, int count) {
         int stop = stop_master(bus);
         if (stop) {
             bus->closing = true;
-            kwarn("[SURFACE-I2C] master abort failed (%d)\n", stop);
+            klog_event(KLOG_WARN, "SURFACE-I2C", "master abort failed (%d)\n", stop);
         } else {
             /* Discard any partial input before another transaction. */
             unsigned words = readl(bus->se + SE_RX_STATUS) & 0x1ffffffU;

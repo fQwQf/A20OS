@@ -37,7 +37,7 @@ typedef struct { int locked; } spinlock_t;
 uint64_t spin_lock_irqsave(spinlock_t *);
 void spin_unlock_irqrestore(spinlock_t *, uint64_t);
 ''')
-    (headers / "klog.h").write_text('#pragma once\n#define kinfo(...) ((void)0)\n')
+    (headers / "klog.h").write_text('#pragma once\n#define klog_event(...) ((void)0)\n#define kinfo(...) ((void)0)\n')
     (headers / "sync.h").unlink(missing_ok=True)
     binary = out / "wcn7850_service"
     with (out / "build.log").open("w") as log:

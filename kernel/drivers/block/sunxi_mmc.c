@@ -77,7 +77,7 @@ static int sunxi_probe(device_t *dev) {
     };
     rc = sunxi_mmc_start(&binding->host, &io, platform);
     if (rc) {
-        kinfo("[SUNXI-MMC] %s: SD initialization failed (%d)\n", dev->name, rc);
+        klog_event(KLOG_INFO, "SUNXI-MMC", "%s: SD initialization failed (%d)\n", dev->name, rc);
         return rc;
     }
     int read_only = fw_node_has_property(&dev->firmware_node, "read-only");
@@ -88,11 +88,11 @@ static int sunxi_probe(device_t *dev) {
 #ifdef CONFIG_STORAGE_READ_ONLY
     binding->host.write_protected = 1;
 #endif
-    kinfo("[SUNXI-MMC] %s: %lu sectors, %s, 1-bit PIO %u Hz%s\n", dev->name,
-          (unsigned long)binding->host.sectors,
-          binding->host.high_capacity ? "SDHC/SDXC" : "SDSC",
-          platform->clock_hz,
-          binding->host.write_protected ? ", read-only" : "");
+    klog_event(KLOG_INFO, "SUNXI-MMC", "%s: %lu sectors, %s, 1-bit PIO %u Hz%s\n", dev->name,
+               (unsigned long)binding->host.sectors,
+               binding->host.high_capacity ? "SDHC/SDXC" : "SDSC",
+               platform->clock_hz,
+               binding->host.write_protected ? ", read-only" : "");
     return 0;
 }
 static int sunxi_remove(device_t *dev) {

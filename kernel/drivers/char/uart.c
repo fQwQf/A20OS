@@ -165,8 +165,8 @@ static void uart_rx_fidelity_report(void) {
         return;
     rx_fidelity_last_irq = irq;
     rx_fidelity_reported++;
-    kinfo("[UART] rx_fidelity dropped=%u poll_bytes=%u irq_bytes=%u\n",
-          dropped, polled, irq);
+    klog_event(KLOG_INFO, "UART", "rx_fidelity dropped=%u poll_bytes=%u irq_bytes=%u\n",
+               dropped, polled, irq);
 }
 
 void uart_receive_char(char c) {
@@ -420,7 +420,7 @@ static int uart_irq_wrapper(int irq, void *priv) {
     (void)priv;
     static int wrapper_once;
     if (!wrapper_once) { wrapper_once = 1;
-        kinfo("[IRQDBG] uart top-half first run\n"); }
+        klog_event(KLOG_INFO, "IRQDBG", "uart top-half first run\n"); }
     uart_handle_irq();
     return 0;
 }
@@ -453,7 +453,7 @@ static char_dev_ops_t uart_char_ops = {
 
 static int uart_driver_probe(device_t *dev) {
     (void)dev;
-    kinfo("[UART] UART driver probed (early-init already done)\n");
+    klog_event(KLOG_INFO, "UART", "UART driver probed (early-init already done)\n");
     return 0;
 }
 

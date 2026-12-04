@@ -800,9 +800,9 @@ int pci_mmio_aperture_register(uint16_t segment, uint64_t base,
     *slot = (pci_segment_aperture_t){
         .segment = segment, .base = base, .length = length, .in_use = 1,
     };
-    kinfo("[PCI] segment %u MMIO aperture 0x%llx..0x%llx\n", segment,
-          (unsigned long long)base,
-          (unsigned long long)(base + length - 1U));
+    klog_event(KLOG_INFO, "PCI", "segment %u MMIO aperture 0x%llx..0x%llx\n", segment,
+               (unsigned long long)base,
+               (unsigned long long)(base + length - 1U));
     mutex_unlock(&g_pci_aperture_lock);
     return 0;
 }
@@ -1161,9 +1161,9 @@ static int pci_assign_bars_locked(device_t *dev, int bus_master) {
         if (!size && bar_lo == 0)
             continue;
         if (!size || (size & (size - 1U)) != 0) {
-            kerr("[PCI] %02x:%02x.%x BAR%d invalid size 0x%lx (raw=0x%x)\n",
-                 info->bus, info->dev, info->func, bar, (unsigned long)size,
-                 bar_lo);
+            klog_event(KLOG_ERR, "PCI", "%02x:%02x.%x BAR%d invalid size 0x%lx (raw=0x%x)\n",
+                       info->bus, info->dev, info->func, bar, (unsigned long)size,
+                       bar_lo);
             pci_ecam_write_seg(info->segment, info->bus, info->dev, info->func, 0x04,
                            original_command);
             return -1;
@@ -1198,9 +1198,9 @@ static int pci_assign_bars_locked(device_t *dev, int bus_master) {
             int rc = pci_allocate_mmio(info->segment, info->bus, size, is_64,
                                        &aligned);
             if (rc) {
-                kerr("[PCI] %02x:%02x.%x BAR%d has no usable host MMIO "
-                     "allocation: %d\n",
-                     info->bus, info->dev, info->func, bar, rc);
+                klog_event(KLOG_ERR, "PCI", "%02x:%02x.%x BAR%d has no usable host MMIO "
+                           "allocation: %d\n",
+                           info->bus, info->dev, info->func, bar, rc);
                 pci_ecam_write_seg(info->segment, info->bus, info->dev, info->func, 0x04,
                                original_command);
                 return rc;
@@ -1612,8 +1612,8 @@ static int pci_virtio_msix_prepare(virtio_transport_t *t, unsigned vectors)
      * wrong window on any implementation that chose differently. */
     int r = pci_msix_enable(dev, vectors);
     if (r) {
-        kinfo("[VIRTIO-PCI] %s: MSI-X unavailable (%d); using legacy "
-              "interrupts\n", dev->name, r);
+        klog_event(KLOG_INFO, "VIRTIO-PCI", "%s: MSI-X unavailable (%d); using legacy "
+                   "interrupts\n", dev->name, r);
         return r;
     }
 
@@ -1646,8 +1646,8 @@ static int pci_virtio_msix_prepare(virtio_transport_t *t, unsigned vectors)
 
     t->msix_base = base;
     t->msix_vectors = (int)vectors;
-    kinfo("[VIRTIO-PCI] %s: MSI-X reserved, vectors %d..%d for %u queue(s)\n",
-          dev->name, base, base + (int)vectors - 1, vectors);
+    klog_event(KLOG_INFO, "VIRTIO-PCI", "%s: MSI-X reserved, vectors %d..%d for %u queue(s)\n",
+               dev->name, base, base + (int)vectors - 1, vectors);
     return 0;
 }
 
@@ -1680,12 +1680,12 @@ int pci_virtio_transport_init(device_t *dev, int type,
     if (!info || !transport)
         return -1;
     if (pci_enable_and_assign_bars(dev) != 0) {
-        kerr("[VIRTIO-PCI] %s: BAR setup failed (type=%d)\n", dev->name, type);
+        klog_event(KLOG_ERR, "VIRTIO-PCI", "%s: BAR setup failed (type=%d)\n", dev->name, type);
         return -1;
     }
     if (!(pci_read16(info, 0x06) & PCI_STATUS_CAP_LIST)) {
-        kerr("[VIRTIO-PCI] %s: no PCI capability list (type=%d)\n",
-             dev->name, type);
+        klog_event(KLOG_ERR, "VIRTIO-PCI", "%s: no PCI capability list (type=%d)\n",
+                   dev->name, type);
         return -1;
     }
 
@@ -1765,10 +1765,10 @@ int pci_virtio_transport_init(device_t *dev, int type,
     transport->msix_base = -1;
     transport->msix_vectors = 0;
     transport->irq = pci_intx_irq(dev);
-    kinfo("[VIRTIO-PCI] %s: common=0x%lx notify=0x%lx isr=0x%lx config=0x%lx mult=%u\n",
-          dev->name, (unsigned long)candidate.common,
-          (unsigned long)candidate.notify, (unsigned long)candidate.isr,
-          (unsigned long)candidate.config, candidate.notify_multiplier);
+    klog_event(KLOG_INFO, "VIRTIO-PCI", "%s: common=0x%lx notify=0x%lx isr=0x%lx config=0x%lx mult=%u\n",
+               dev->name, (unsigned long)candidate.common,
+               (unsigned long)candidate.notify, (unsigned long)candidate.isr,
+               (unsigned long)candidate.config, candidate.notify_multiplier);
     return 0;
 }
 
@@ -1816,8 +1816,8 @@ static int pci_publish_bdf(uint16_t segment, int bus, int dev, int func,
         uint16_t device_id = (uint16_t)((id >> 16) & 0xFFFF);
         int slot = pci_slot_for_bdf(segment, bus, dev, func);
         if (slot < 0) {
-            kerr("[BUS] pci: device slots exhausted for %02x:%02x.%x (error=%d)\n",
-                 bus, dev, func, -ENOSPC);
+            klog_event(KLOG_ERR, "BUS", "pci: device slots exhausted for %02x:%02x.%x (error=%d)\n",
+                       bus, dev, func, -ENOSPC);
             return is_bridge;
         }
         if (g_pci_slots[slot]->in_use &&
@@ -1827,8 +1827,8 @@ static int pci_publish_bdf(uint16_t segment, int bus, int dev, int func,
             int ret = device_is_registered(&g_pci_slots[slot]->dev)
                           ? device_hotplug(&g_pci_slots[slot]->dev, BUS_EVENT_REMOVE) : 0;
             if (ret) {
-                kwarn("[BUS] pci: replacement retained %02x:%02x.%x: %d\n",
-                      bus, dev, func, ret);
+                klog_event(KLOG_WARN, "BUS", "pci: replacement retained %02x:%02x.%x: %d\n",
+                           bus, dev, func, ret);
                 return 0; /* Do not traverse an unadmitted replacement bridge. */
             }
             pci_mmio_release_bars(&g_pci_slots[slot]->info);
@@ -1837,8 +1837,8 @@ static int pci_publish_bdf(uint16_t segment, int bus, int dev, int func,
              * Find a safe record again before writing a replacement identity. */
             slot = pci_slot_for_bdf(segment, bus, dev, func);
             if (slot < 0) {
-                kerr("[BUS] pci: replacement slots exhausted for %02x:%02x.%x (error=%d)\n",
-                     bus, dev, func, -ENOSPC);
+                klog_event(KLOG_ERR, "BUS", "pci: replacement slots exhausted for %02x:%02x.%x (error=%d)\n",
+                           bus, dev, func, -ENOSPC);
                 return is_bridge;
             }
         }
@@ -1923,16 +1923,17 @@ static int pci_publish_bdf(uint16_t segment, int bus, int dev, int func,
         if (device_hotplug(pdev, BUS_EVENT_ADD) < 0)
             return is_bridge;
         g_pci_slots[slot]->in_use = 1;
-        kinfo("[BUS] pci %02x:%02x.%x id=%04x:%04x sub=%04x:%04x class=%02x:%02x:%02x irq=%u\n",
-              bus, dev, func, vendor, device_id,
-              info->subvendor, info->subdevice,
-              (unsigned int)(class_rev >> 24),
-              (unsigned int)((class_rev >> 16) & 0xffU),
-              (unsigned int)((class_rev >> 8) & 0xffU), info->irq);
+        klog_event(KLOG_INFO, "BUS",
+                   "pci %02x:%02x.%x id=%04x:%04x sub=%04x:%04x class=%02x:%02x:%02x irq=%u\n",
+                   bus, dev, func, vendor, device_id,
+                   info->subvendor, info->subdevice,
+                   (unsigned int)(class_rev >> 24),
+                   (unsigned int)((class_rev >> 16) & 0xffU),
+                   (unsigned int)((class_rev >> 8) & 0xffU), info->irq);
         for (int b = 0; b < 6; b++) {
             if (info->bar[b])
-                kinfo("[BUS]   BAR%d: phys=0x%lx\n", b,
-                      (unsigned long)info->bar[b]);
+                klog_event(KLOG_INFO, "BUS", "  BAR%d: phys=0x%lx\n", b,
+                           (unsigned long)info->bar[b]);
         }
         (*found)++;
 
@@ -1992,10 +1993,10 @@ static int pci_scan_segment(const pci_segment_data_t *segment_data,
         }
     }
 
-    kinfo("[BUS] pci: segment %u found %d devices (ecam=0x%lx, bus %d-%d, bridges walked)\n",
-          segment_data->segment, found,
-          (unsigned long)segment_data->ecam_base,
-          segment_data->bus_start, segment_data->bus_end);
+    klog_event(KLOG_INFO, "BUS", "pci: segment %u found %d devices (ecam=0x%lx, bus %d-%d, bridges walked)\n",
+               segment_data->segment, found,
+               (unsigned long)segment_data->ecam_base,
+               segment_data->bus_start, segment_data->bus_end);
     return found;
 }
 
@@ -2018,7 +2019,7 @@ static void pci_scan_all(int remove_missing)
                     pci_mmio_release_bars(&g_pci_slots[i]->info);
                     g_pci_slots[i]->in_use = 0;
                 } else {
-                    kwarn("[BUS] pci: missing function retained: %d\n", ret);
+                    klog_event(KLOG_WARN, "BUS", "pci: missing function retained: %d\n", ret);
                 }
             }
         }
@@ -2032,7 +2033,7 @@ void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
     pci_segment_data_t *entry =
         pci_segment_register(segment, ecam_base, bus_start, bus_end);
     if (!entry) {
-        kerr("[PCI] segment %u dropped: segment table full\n", segment);
+        klog_event(KLOG_ERR, "PCI", "segment %u dropped: segment table full\n", segment);
         return;
     }
 

@@ -334,18 +334,18 @@ int hyp_ram_fill(hyp_vm_t *vm, uint64_t gpa)
 
 static int st_fail(const char *step)
 {
-    kinfo("HYP_SELFTEST: FAIL at %s\n", step);
+    klog_event(KLOG_INFO, NULL, "HYP_SELFTEST: FAIL at %s\n", step);
     return -1;
 }
 
 int hyp_selftest(void)
 {
     if (!hyp_supported()) {
-        kinfo("HYP_SELFTEST: SKIP (no virtualization extension)\n");
+        klog_event(KLOG_INFO, NULL, "HYP_SELFTEST: SKIP (no virtualization extension)\n");
         return 0;
     }
 
-    kinfo("HYP_SELFTEST: create\n");
+    klog_event(KLOG_INFO, NULL, "HYP_SELFTEST: create\n");
     hyp_vm_t *vm = hyp_vm_create(4 << 20);
     if (!vm)
         return st_fail("create");
@@ -503,8 +503,8 @@ int hyp_selftest(void)
             return st_fail("destroy-flag");
     }
 
-    kinfo("HYP_SELFTEST: PASS (vmid=%u entries=%lu)\n",
-          0, (unsigned long)rep.entries);
+    klog_event(KLOG_INFO, NULL, "HYP_SELFTEST: PASS (vmid=%u entries=%lu)\n",
+               0, (unsigned long)rep.entries);
     return 0;
 }
 
@@ -518,7 +518,7 @@ int hyp_selftest(void)
      * impossible.  Reporting the reason this build cannot run the test is the
      * useful half of the line; the caller still gets the contract's 0 for
      * "not a failure". */
-    kinfo("HYP_SELFTEST: SKIP (no host page tables in this configuration)\n");
+    klog_event(KLOG_INFO, NULL, "HYP_SELFTEST: SKIP (no host page tables in this configuration)\n");
     return 0;
 }
 

@@ -70,7 +70,7 @@ void syscall_init(void)
 {
     syscall_profile_reset();
     a20_perf_init();
-    kdebug("[SYSCALL] Initialized\n");
+    klog_event(KLOG_DEBUG, "SYSCALL", "Initialized\n");
 }
 
 int64_t syscall_dispatch(trap_context_t *ctx)
@@ -221,7 +221,7 @@ int64_t syscall_dispatch(trap_context_t *ctx)
 
     } else {
         if (args.nr < 300)
-            kdebug("[SYSCALL] Unimplemented: %lu\n", (unsigned long)args.nr);
+            klog_event(KLOG_DEBUG, "SYSCALL", "Unimplemented: %lu\n", (unsigned long)args.nr);
     }
 
     int restart_syscall = 0;

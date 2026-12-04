@@ -215,13 +215,13 @@ static int wifi_probe_locked(device_t *device)
             pci_cfg_write16(device, pm + 4, 0);
             mdelay(10);
             if (pci_cfg_read16(device, pm + 4) & 3) {
-                kerr("[WIFI] PCI power transition D%u -> D0 failed\n", state & 3);
+                klog_event(KLOG_ERR, "WIFI", "PCI power transition D%u -> D0 failed\n", state & 3);
                 return -EIO;
             }
             /* D3hot -> D0 can reset BARs. Preserve firmware bridge routing. */
             for (unsigned i = 0; i < 6; i++)
                 pci_cfg_write32(device, 0x10 + i * 4, bars[i]);
-            kinfo("[WIFI] PCI power transition D%u -> D0 complete\n", state & 3);
+            klog_event(KLOG_INFO, "WIFI", "PCI power transition D%u -> D0 complete\n", state & 3);
         }
     }
     if (pci_enable_and_assign_bars(device) < 0)
@@ -251,8 +251,9 @@ static int wifi_probe_locked(device_t *device)
      * Do not manufacture an address and overwrite the real station identity. */
     memset(wifi->mac, 0, sizeof(wifi->mac));
     wifi->mac_ready = 0;
-    kinfo("[WIFI] RTL8852BE transport ready: BAR2=%llx size=%llu DMA=32-bit; waiting for rtw89d\n",
-          (unsigned long long)wifi->bar, (unsigned long long)wifi->bar_size);
+    klog_event(KLOG_INFO, "WIFI",
+               "RTL8852BE transport ready: BAR2=%llx size=%llu DMA=32-bit; waiting for rtw89d\n",
+               (unsigned long long)wifi->bar, (unsigned long long)wifi->bar_size);
     return 0;
 }
 
@@ -485,7 +486,7 @@ static int wifi_ioctl(vfile_t *file, unsigned long request, void *arg)
         if (!result) {
             memcpy(wifi->mac, address.mac, 6);
             wifi->mac_ready = 1;
-            kinfo("[WIFI] permanent station address published to network interface\n");
+            klog_event(KLOG_INFO, "WIFI", "permanent station address published to network interface\n");
         }
     } else if (request == A20_WIFI_LINK) {
         struct a20_wifi_link link;
@@ -496,7 +497,7 @@ static int wifi_ioctl(vfile_t *file, unsigned long request, void *arg)
             result = -ENODATA;
         if (!result && wifi->carrier != (int)link.authorized) {
             wifi->carrier = link.authorized;
-            kinfo("[WIFI] authenticated carrier=%u\n", link.authorized);
+            klog_event(KLOG_INFO, "WIFI", "authenticated carrier=%u\n", link.authorized);
         }
     } else if (request == A20_WIFI_QUIESCE) {
         wifi->carrier = 0;
@@ -587,8 +588,8 @@ static int wifi_close(vfile_t *file)
      * invented from BME alone. Revoke CPU access before dropping the mm ref. */
     if (wifi->dma_bytes) {
         wifi->quarantined = 1;
-        kwarn("[WIFI] service closed with %lu DMA bytes outstanding; memory quarantined\n",
-              (unsigned long)wifi->dma_bytes);
+        klog_event(KLOG_WARN, "WIFI", "service closed with %lu DMA bytes outstanding; memory quarantined\n",
+                   (unsigned long)wifi->dma_bytes);
     }
     wifi->owner_closed = 1;
     mm_struct_t *owner = NULL;

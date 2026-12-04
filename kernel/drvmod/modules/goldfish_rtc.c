@@ -1,5 +1,6 @@
 /* Module metadata/entry only; implementation lives in drivers/rtc/goldfish_rtc.c. */
 #include "drvmod/drvmod.h"
+#include "core/klog.h"
 #include "drivers/core/driver_register.h"
 
 #define GOLDFISH_RTC_BASE 0x101000UL
@@ -15,7 +16,7 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 #define DRIVER_REGISTER(drv) \
     uintptr_t DriverEntry(void) { \
         int r = drv_driver_register(&(drv)); \
-        drv_log("[GOLDFISH-RTC] driver registered in core: %d\n", r); \
+        klog_event(KLOG_INFO, "GOLDFISH-RTC", "driver registered in core: %d\n", r); \
         return r == 0 ? 0 : 1; \
     }
 

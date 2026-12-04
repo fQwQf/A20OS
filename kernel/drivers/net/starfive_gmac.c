@@ -441,11 +441,11 @@ static int gmac_phy_init(starfive_gmac_priv_t *priv) {
         if ((phy_id & 0x1FFFFFFF) == 0x1FFFFFFF)
             continue;
         phy_addr = i;
-        kinfo("[StarFive-GMAC] PHY 0x%02x id 0x%08x\n", i, phy_id);
+        klog_event(KLOG_INFO, "StarFive-GMAC", "PHY 0x%02x id 0x%08x\n", i, phy_id);
         break;
     }
     if (phy_addr < 0) {
-        kinfo("[StarFive-GMAC] no PHY on MDIO\n");
+        klog_event(KLOG_INFO, "StarFive-GMAC", "no PHY on MDIO\n");
         return -ENODEV;
     }
 
@@ -461,7 +461,7 @@ static int gmac_phy_init(starfive_gmac_priv_t *priv) {
         if (!(val & 0x8000)) break;
         if (i == GMAC_WAIT_LOOPS - 1 ||
             timer_get_ticks() - start >= clock_ticks_per_sec() * 2) {
-            kinfo("[StarFive-GMAC] PHY reset timeout\n");
+            klog_event(KLOG_INFO, "StarFive-GMAC", "PHY reset timeout\n");
             return -1;
         }
     }
@@ -492,13 +492,13 @@ static int gmac_phy_init(starfive_gmac_priv_t *priv) {
         uint16_t val = gmac_mdio_read(priv, phy_addr, 1);
         if (val != 0xFFFFU && (val & 0x0004)) break;
         if (i == 499 || timer_get_ticks() - start >= clock_ticks_per_sec() * 5) {
-            kinfo("[StarFive-GMAC] PHY link up timeout\n");
+            klog_event(KLOG_INFO, "StarFive-GMAC", "PHY link up timeout\n");
             return -1;
         }
         mdelay(10);
     }
 
-    kinfo("[StarFive-GMAC] PHY link up at addr %d\n", phy_addr);
+    klog_event(KLOG_INFO, "StarFive-GMAC", "PHY link up at addr %d\n", phy_addr);
     return 0;
 }
 
@@ -618,7 +618,7 @@ static int starfive_gmac_hw_init(starfive_gmac_priv_t *priv)
         return -EIO;
     __atomic_store_n(&priv->ready, 1, __ATOMIC_RELEASE);
 
-    kinfo("[StarFive-GMAC] Initialized at 0x%lx\n", (unsigned long)base);
+    klog_event(KLOG_INFO, "StarFive-GMAC", "Initialized at 0x%lx\n", (unsigned long)base);
     return 0;
 }
 
@@ -896,7 +896,7 @@ static int starfive_gmac_driver_probe(device_t *dev) {
     mutex_unlock(&priv->control_lock);
     if (ret)
         return ret;
-    kinfo("[StarFive-GMAC] Probed '%s' at 0x%lx\n", dev->name, (unsigned long)base);
+    klog_event(KLOG_INFO, "StarFive-GMAC", "Probed '%s' at 0x%lx\n", dev->name, (unsigned long)base);
     return 0;
 }
 

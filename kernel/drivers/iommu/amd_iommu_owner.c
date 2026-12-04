@@ -221,8 +221,7 @@ static int amdvi_probe(device_t *device) {
     device->drv_priv = owner;
     owner->next = amdvi_owners;
     amdvi_owners = owner;
-    kinfo(
-        "AMDVI_OWNER: bound requester=0x%x units=%lu writes=0 translation=0\n",
+    klog_event(KLOG_INFO, NULL, "AMDVI_OWNER: bound requester=0x%x units=%lu writes=0 translation=0\n",
         requester, (unsigned long)owner->count);
     return 0;
 fail:

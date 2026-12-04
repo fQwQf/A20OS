@@ -277,7 +277,7 @@ int drv_register_isr(uint32_t irq, void (*isr)(void *ctx), void *ctx)
     if (!isr || irq == 0)
         return -EINVAL;
     if (irq > DRV_MAX_IRQ_VECTOR) {
-        kerr("[DRV] irq %u out of range\n", irq);
+        klog_event(KLOG_ERR, "DRV", "irq %u out of range\n", irq);
         return -ERANGE;
     }
     uint64_t flags = spin_lock_irqsave(&drv_framework_lock);
@@ -1397,6 +1397,7 @@ const struct drv_export drv_export_table[] = {
     { "clock_get_ticks",     (void *)clock_get_ticks },
     { "klog_write",          (void *)klog_write },
     { "klog_write_ex",       (void *)klog_write_ex },
+    { "klog_event_write",    (void *)klog_event_write },
     { "klog_level",          (void *)&klog_level },
     { "mdelay",              (void *)mdelay },
     { "udelay",              (void *)udelay },

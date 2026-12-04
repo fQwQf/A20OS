@@ -145,9 +145,9 @@ static int vmsvga_scanout_self_test(device_t *dev, vmsvga_device_t *svga) {
         fb[svga->width * 7U / 8U],
     };
     int update = vmsvga_flush(dev, 0, 0, svga->width, svga->height);
-    kinfo("[GPU] SVGA%s scanout test: pixels=%08x,%08x,%08x,%08x update=%s\n",
-          svga->legacy ? "-II" : "v3", samples[0], samples[1], samples[2], samples[3],
-          update == 0 ? "completed" : "failed");
+    klog_event(KLOG_INFO, "GPU", "SVGA%s scanout test: pixels=%08x,%08x,%08x,%08x update=%s\n",
+               svga->legacy ? "-II" : "v3", samples[0], samples[1], samples[2], samples[3],
+               update == 0 ? "completed" : "failed");
     return update;
 }
 
@@ -456,7 +456,7 @@ static int vmsvga_stop(void *context) {
     }
     svga->stopped = 1;
     if (svga->legacy && svga->configured)
-        kinfo("[GPU] SVGA-II stopped: FIFO drained, scanout disabled\n");
+        klog_event(KLOG_INFO, "GPU", "SVGA-II stopped: FIFO drained, scanout disabled\n");
 out:
     mutex_unlock(&svga->lock);
     return ret;
@@ -527,7 +527,7 @@ static int vmsvga_probe(device_t *dev) {
     if (svga->legacy) {
         vmsvga_write(svga, SVGA2_REG_ID, SVGA2_ID);
         if (vmsvga_read(svga, SVGA2_REG_ID) != SVGA2_ID) {
-            kerr("[GPU] SVGAv2 ID negotiation failed\n");
+            klog_event(KLOG_ERR, "GPU", "SVGAv2 ID negotiation failed\n");
             return -1;
         }
         svga->configured = 1;
@@ -575,8 +575,8 @@ static int vmsvga_probe(device_t *dev) {
         ret = gpu_device_register(dev);
         if (ret) return ret;
         svga->published = 1;
-        kinfo("[GPU] SVGA-II ready: %ux%ux%u pitch=%u FIFO=%u bytes\n",
-              svga->width, svga->height, svga->bpp, svga->pitch, svga->fifo_bytes);
+        klog_event(KLOG_INFO, "GPU", "SVGA-II ready: %ux%ux%u pitch=%u FIFO=%u bytes\n",
+                   svga->width, svga->height, svga->bpp, svga->pitch, svga->fifo_bytes);
         return 0;
     }
 
@@ -585,7 +585,7 @@ static int vmsvga_probe(device_t *dev) {
 
     vmsvga_write(svga, SVGA3_REG_ID, SVGA3_ID);
     if (vmsvga_read(svga, SVGA3_REG_ID) != SVGA3_ID) {
-        kerr("[GPU] SVGAv3 ID negotiation failed\n");
+        klog_event(KLOG_ERR, "GPU", "SVGAv3 ID negotiation failed\n");
         return -1;
     }
     svga->configured = 1;
@@ -646,10 +646,10 @@ static int vmsvga_probe(device_t *dev) {
         return -1;
     }
 
-    kinfo("[GPU] SVGAv3 ready: %ux%ux%u pitch=%u offset=0x%x (FB: %lu KiB at 0x%lx)\n",
-          svga->width, svga->height, svga->bpp,
-          svga->pitch, fb_offset, (unsigned long)(svga->fb_size / 1024U),
-          (unsigned long)svga->fb_phys);
+    klog_event(KLOG_INFO, "GPU", "SVGAv3 ready: %ux%ux%u pitch=%u offset=0x%x (FB: %lu KiB at 0x%lx)\n",
+               svga->width, svga->height, svga->bpp,
+               svga->pitch, fb_offset, (unsigned long)(svga->fb_size / 1024U),
+               (unsigned long)svga->fb_phys);
     return 0;
 }
 

@@ -473,15 +473,14 @@ void a20_net_netlink_klog_uevent(const char *action, const char *subsystem,
                                  const char *name, uint32_t major,
                                  uint32_t minor, int delivered)
 {
-    klog(KLOG_INFO, "[UEVENT] %s %s/%s devt=%u:%u delivered=%d\n",
-         action, subsystem, name, major, minor, delivered);
+    klog_event(KLOG_INFO, "UEVENT", "%s %s/%s devt=%u:%u delivered=%d\n",
+               action, subsystem, name, major, minor, delivered);
 }
 
 void a20_net_netlink_klog_drop(uint32_t group, int dropped, int delivered)
 {
-    klog(KLOG_WARN,
-         "[RTNETLINK] multicast group 0x%x dropped for %d listener(s), delivered=%d\n",
-         (unsigned)group, dropped, delivered);
+    klog_event(KLOG_WARN, NULL, "[RTNETLINK] multicast group 0x%x dropped for %d listener(s), delivered=%d\n",
+               (unsigned)group, dropped, delivered);
 }
 
 static void netlink_autobind_locked(net_socket_t *s)

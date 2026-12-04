@@ -176,7 +176,7 @@ static int test_audio_probe(device_t *dev)
     int rc = device_add_protocol(dev, &test_protocol);
     if (rc)
         return rc;
-    kinfo("[AUDIO-PCM-TEST] two PCM devices published\n");
+    klog_event(KLOG_INFO, "AUDIO-PCM-TEST", "two PCM devices published\n");
     return 0;
 }
 
@@ -211,12 +211,12 @@ uintptr_t DriverEntry(void)
 {
     const char *args = bootargs_get();
     if (!args || !strstr(args, "audio.pcm_test=1")) {
-        drv_log("[AUDIO-PCM-TEST] inactive (no audio.pcm_test=1)\n");
+        klog_event(KLOG_INFO, "AUDIO-PCM-TEST", "inactive (no audio.pcm_test=1)\n");
         return 0;
     }
     int rc = platform_device_register(&test_audio_device);
     if (!rc)
         rc = drv_driver_register(&test_audio_driver);
-    drv_log("[AUDIO-PCM-TEST] module load %d\n", rc);
+    klog_event(KLOG_INFO, "AUDIO-PCM-TEST", "module load %d\n", rc);
     return rc == 0 ? 0 : 1;
 }

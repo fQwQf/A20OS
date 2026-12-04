@@ -145,7 +145,7 @@ static void drm_console_release(drm_context_t *ctx)
     if (g_scanout_owner == ctx) {
         g_scanout_owner = NULL;
         fbcon_resume();
-        kinfo("[DISPLAY] Desktop released display; console restored.\n");
+        klog_event(KLOG_INFO, "DISPLAY", "Desktop released display; console restored.\n");
     }
     mutex_unlock(&g_scanout_owner_lock);
 }
@@ -404,9 +404,9 @@ static int drm_present_buffer_at_locked(drm_call_t *call, drm_gem_t *b,
     int ret = ops->flush(dev, x, y, cols, rows);
     drm_scanout_release(&mapped);
     if (present_count < 4) {
-        kinfo("[DRM] present handle=%u %ux%u at %u,%u pages=%lu flush=%d\n",
-              b->handle, cols, rows, x, y,
-              (unsigned long)((b->size + PAGE_SIZE - 1) / PAGE_SIZE), ret);
+        klog_event(KLOG_INFO, "DRM", "present handle=%u %ux%u at %u,%u pages=%lu flush=%d\n",
+                   b->handle, cols, rows, x, y,
+                   (unsigned long)((b->size + PAGE_SIZE - 1) / PAGE_SIZE), ret);
         present_count++;
     }
     return ret;
@@ -2767,8 +2767,8 @@ static uint32_t drm_virtgpu_capset_id(drm_call_t *call)
         if (id == want)
             return want;
     }
-    kinfo("[GPU] virtgpu: capset id %u not advertised by the host, using %u\n",
-          want, VIRTIO_GPU_CAPSET_VIRGL);
+    klog_event(KLOG_INFO, "GPU", "virtgpu: capset id %u not advertised by the host, using %u\n",
+               want, VIRTIO_GPU_CAPSET_VIRGL);
     return VIRTIO_GPU_CAPSET_VIRGL;
 }
 
@@ -3529,7 +3529,7 @@ static int drm_ioctl_locked(drm_call_t *call, vfile_t *vf, unsigned long req, vo
          * ever speaks.  Unknown requests stay EINVAL.  Name the request anyway:
          * a client like Mesa walks a long ioctl path, and a silent EINVAL there
          * is indistinguishable from a client that gave up on its own. */
-        kwarn("[DRM] unimplemented ioctl req=0x%lx\n", req);
+        klog_event(KLOG_WARN, "DRM", "unimplemented ioctl req=0x%lx\n", req);
         return -EINVAL;
     }
 }
@@ -3738,7 +3738,7 @@ static int64_t drm_linux_mmap_active(drm_call_t *call, vfile_t *vf,
 int drm_native_binding_selftest(class_device_t *publication)
 {
 #define DRM_TEST_CHECK(test) do { if (!(test)) { \
-    kerr("DRIVER_DRM_BINDING: FAIL line=%d: %s\n", __LINE__, #test); \
+    klog_event(KLOG_ERR, NULL, "[ERR] DRIVER_DRM_BINDING: FAIL line=%d: %s\n", __LINE__, #test); \
     return -EIO; } } while (0)
     vfile_t *old_file = NULL;
     DRM_TEST_CHECK(!drm_create_vfile_for(publication, &old_file));

@@ -213,12 +213,12 @@ static int surface_probe(device_t *dev) {
 
     rc = geni_setup(sam);
     if (rc) {
-        kwarn("[SURFACE-SAM] GENI UART setup failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-SAM", "GENI UART setup failed (%d)\n", rc);
         return rc;
     }
     rc = sam_keyboard_start(&sam->keyboard);
     if (!rc)
-        kinfo("[SURFACE-SAM] keyboard ready, GENI UART2 at 4000000 baud\n");
+        klog_event(KLOG_INFO, "SURFACE-SAM", "keyboard ready, GENI UART2 at 4000000 baud\n");
     return rc;
 }
 

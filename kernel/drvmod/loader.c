@@ -158,6 +158,7 @@ static bool drvmod_managed_import(const char *name)
     static const char *const imports[] = {
         "memset", "memcpy", "memmove", "memcmp", "strlen",
         "drv_alloc", "drv_free", "drv_log", "drv_udelay", "drv_mdelay", "drv_clock_ticks",
+        "klog_event_write",
         "drv_sdk_register_v1", "drv_sdk_unregister_v1", "drv_sdk_register_v2",
         "drv_sdk_dev_get_resource", "drv_sdk_dev_get_priv", "drv_sdk_dev_set_priv",
         "drv_sdk_dev_set_devfs_name", "drv_sdk_dev_name",
@@ -402,7 +403,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
     uint32_t machine = eh->e_machine;
     const arch_module_format_t *format = arch_module_format(machine);
     if (machine != ARCH_ELF_MACHINE || !format) {
-        kerr("[DRVMOD] %s: unsupported machine %u\n", name, machine);
+        klog_event(KLOG_ERR, "DRVMOD", "%s: unsupported machine %u\n", name, machine);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
@@ -428,7 +429,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
     }
     elf_shdr_t *shstr_sh = &shdrs[eh->e_shstrndx];
     if (!drvmod_range_ok64(shstr_sh->sh_offset, shstr_sh->sh_size, got)) {
-        kerr("[DRVMOD] %s: shstr escapes file\n", name);
+        klog_event(KLOG_ERR, "DRVMOD", "%s: shstr escapes file\n", name);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
@@ -443,8 +444,8 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
         elf_shdr_t *sh = &shdrs[i];
         if (sh->sh_name >= shstr_size ||
             !memchr(shstr + sh->sh_name, '\0', shstr_size - sh->sh_name)) {
-            kerr("[DRVMOD] %s: bad section name offset %u\n", name,
-                 sh->sh_name);
+            klog_event(KLOG_ERR, "DRVMOD", "%s: bad section name offset %u\n", name,
+                       sh->sh_name);
             drvmod_free_pages(buf_pfn, buf_order);
             return -ENOEXEC;
         }
@@ -453,7 +454,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
         case SHT_SYMTAB:
         case SHT_RELA:
             if (!drvmod_range_ok64(sh->sh_offset, sh->sh_size, got)) {
-                kerr("[DRVMOD] %s: section %u escapes file\n", name, i);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: section %u escapes file\n", name, i);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -465,9 +466,9 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
             if (descriptor || sh->sh_type != SHT_PROGBITS ||
                 sh->sh_offset % __alignof__(a20_driver_descriptor_t) ||
                 sh->sh_size != sizeof(*descriptor)) {
-                kerr("[DRVMOD] %s: bad .a20drv section type=%u size=%llu want=%lu\n",
-                     name, sh->sh_type, (unsigned long long)sh->sh_size,
-                     sizeof(*descriptor));
+                klog_event(KLOG_ERR, "DRVMOD", "%s: bad .a20drv section type=%u size=%llu want=%lu\n",
+                           name, sh->sh_type, (unsigned long long)sh->sh_size,
+                           sizeof(*descriptor));
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -483,10 +484,10 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
      * older net_dev_ops_t and calls them. */
     if (descriptor && !a20_driver_abi_supported(descriptor->abi) &&
         descriptor->magic == A20_DRIVER_DESCRIPTOR_MAGIC) {
-        kerr("[DRVMOD] %s: driver ABI 0x%x, kernel expects %u, SDK v1 0x%x "
-             "or SDK v2 0x%x -- rebuild the module against this kernel\n",
-             name, descriptor->abi, A20_DRIVER_ABI, A20_DRIVER_ABI_SDK_V1,
-             A20_DRIVER_ABI_SDK_V2);
+        klog_event(KLOG_ERR, "DRVMOD", "%s: driver ABI 0x%x, kernel expects %u, SDK v1 0x%x "
+                   "or SDK v2 0x%x -- rebuild the module against this kernel\n",
+                   name, descriptor->abi, A20_DRIVER_ABI, A20_DRIVER_ABI_SDK_V1,
+                   A20_DRIVER_ABI_SDK_V2);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
@@ -496,7 +497,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
         descriptor->placement != A20_DRIVER_PLACEMENT_KERNEL_MODULE ||
         descriptor->type < A20_DRIVER_TYPE_RTC ||
         descriptor->type > A20_DRIVER_TYPE_CHAR) {
-        kerr("[DRVMOD] %s: missing or invalid kernel driver descriptor\n", name);
+        klog_event(KLOG_ERR, "DRVMOD", "%s: missing or invalid kernel driver descriptor\n", name);
         drvmod_free_pages(buf_pfn, buf_order);
         return -ENOEXEC;
     }
@@ -549,12 +550,12 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
         if (strcmp(n, ".text") == 0) {
             if (text_size || sh->sh_type != SHT_PROGBITS || !sh->sh_size ||
                 sh->sh_size > DRV_MOD_MAX_IMAGE_SIZE) {
-                kerr("[DRVMOD] %s: .text type=%u\n", name, sh->sh_type);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: .text type=%u\n", name, sh->sh_type);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             if (nmap >= DRV_MOD_MAX_PLACED) {
-                kerr("[DRVMOD] %s: too many loadable sections\n", name);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: too many loadable sections\n", name);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -572,14 +573,14 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
                    strcmp(n, ".a20drvm") != 0 &&
                    strcmp(n, ".eh_frame") != 0) {
             if (nmap >= DRV_MOD_MAX_PLACED) {
-                kerr("[DRVMOD] %s: too many loadable sections\n", name);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: too many loadable sections\n", name);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             if (sh->sh_size > DRV_MOD_MAX_IMAGE_SIZE ||
                 sh->sh_addralign > DRV_MOD_MAX_IMAGE_SIZE ||
                 (sh->sh_addralign & (sh->sh_addralign - 1))) {
-                kerr("[DRVMOD] %s: invalid size or alignment for %s\n", name, n);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: invalid size or alignment for %s\n", name, n);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -591,8 +592,8 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
             if (syms || sh->sh_offset % __alignof__(elf_sym_t) ||
                 sh->sh_size % sizeof(elf_sym_t) != 0 ||
                 sh->sh_link >= nshdrs) {
-                kerr("[DRVMOD] %s: bad symtab size=%llu link=%u\n", name,
-                     (unsigned long long)sh->sh_size, sh->sh_link);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: bad symtab size=%llu link=%u\n", name,
+                           (unsigned long long)sh->sh_size, sh->sh_link);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -610,12 +611,12 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
             if (sh->sh_offset % __alignof__(elf_rela_t) ||
                 sh->sh_size % sizeof(elf_rela_t) != 0 ||
                 sh->sh_info >= nshdrs) {
-                kerr("[DRVMOD] %s: bad rela\n", name);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: bad rela\n", name);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
             if (nrela_sets >= DRV_MOD_MAX_RELA_SETS) {
-                kerr("[DRVMOD] %s: too many rela sections\n", name);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: too many rela sections\n", name);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -637,8 +638,8 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
                 continue;
             const char *symbol = drvmod_sym_name(&syms[i], strtab, strtab_size);
             if (!symbol || !drvmod_managed_import(symbol)) {
-                kerr("[DRVMOD] %s: import '%s' has no managed unload contract\n",
-                     name, symbol ? symbol : "?");
+                klog_event(KLOG_ERR, "DRVMOD", "%s: import '%s' has no managed unload contract\n",
+                           name, symbol ? symbol : "?");
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -EOPNOTSUPP;
             }
@@ -651,8 +652,8 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
         const char *tn = shstr + shdrs[tidx].sh_name;
         if (strcmp(tn, ".text") == 0) {
             if (rela_text) {
-                kerr("[DRVMOD] %s: multiple .text relocation sections\n",
-                     name);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: multiple .text relocation sections\n",
+                           name);
                 drvmod_free_pages(buf_pfn, buf_order);
                 return -ENOEXEC;
             }
@@ -802,7 +803,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
     }
     total_size = (total_size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     if (total_size == 0 || total_size > DRV_MOD_MAX_IMAGE_SIZE) {
-        kerr("[DRVMOD] %s: bad total_size %u\n", name, total_size);
+        klog_event(KLOG_ERR, "DRVMOD", "%s: bad total_size %u\n", name, total_size);
         if (veneer_off)
             kfree(veneer_off);
         if (got_off)
@@ -935,7 +936,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
                                   &soff, &sec_size) < 0 ||
                 soff != 0 ||
                 sym->st_value >= sec_size) {
-                kerr("[DRVMOD] %s: DriverEntry not in .text\n", name);
+                klog_event(KLOG_ERR, "DRVMOD", "%s: DriverEntry not in .text\n", name);
                 entry = 0;
                 break;
             }
@@ -992,7 +993,7 @@ static int drvmod_load_locked(int fd, const char *name, drv_module_t **out)
     if (alloc_pfn != PFN_NONE &&
         arch_kwx_module_protect(pfn_to_phys(alloc_pfn), text_region_size,
                                 total_size) < 0) {
-        kerr("[DRVMOD] %s: cannot mark module text executable\n", name);
+        klog_event(KLOG_ERR, "DRVMOD", "%s: cannot mark module text executable\n", name);
         if (arch_kwx_module_unprotect(pfn_to_phys(alloc_pfn), total_size) < 0) {
             m->state = DRVMOD_RETIRING;
             m->id = next_module_id++;
@@ -1037,13 +1038,13 @@ static int drvmod_start_locked(drv_module_t *m)
     starting_module = previous;
     if (!ret) {
         m->state = DRVMOD_ACTIVE;
-        kdebug("[DRVMOD] '%s' DriverEntry ok\n", m->name);
+        klog_event(KLOG_DEBUG, "DRVMOD", "'%s' DriverEntry ok\n", m->name);
         return 0;
     }
 
     m->state = DRVMOD_FAILED;
     m->entry_status = ret < 0 && ret >= -4095 ? (int)ret : -EIO;
-    kerr("[DRVMOD] '%s' DriverEntry failed (%d)\n", m->name, m->entry_status);
+    klog_event(KLOG_ERR, "DRVMOD", "'%s' DriverEntry failed (%d)\n", m->name, m->entry_status);
     return m->entry_status;
 }
 
@@ -1078,7 +1079,7 @@ static int drvmod_unload_locked(drv_module_t *m)
             return ret;
         }
     }
-    kinfo("[DRVMOD] '%s': registrations withdrawn\n", m->name);
+    klog_event(KLOG_INFO, "DRVMOD", "'%s': registrations withdrawn\n", m->name);
     m->withdrawing = false;
     m->state = DRVMOD_RETIRING;
 
@@ -1095,8 +1096,8 @@ static int drvmod_unload_locked(drv_module_t *m)
         link = &(*link)->next;
     *link = m->next;
     drvmod_free_image(m->base, m->alloc_pfn, m->alloc_order);
-    kinfo("[DRVMOD] '%s': pages reclaimed bytes=%u\n", m->name, m->total_size);
-    kinfo("[DRVMOD] unloaded '%s'\n", m->name);
+    klog_event(KLOG_INFO, "DRVMOD", "'%s': pages reclaimed bytes=%u\n", m->name, m->total_size);
+    klog_event(KLOG_INFO, "DRVMOD", "unloaded '%s'\n", m->name);
     kfree(m);
     return 0;
 }

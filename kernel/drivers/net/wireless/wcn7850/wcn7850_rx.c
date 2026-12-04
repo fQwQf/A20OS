@@ -81,7 +81,8 @@ int wcn7850_rx_prepare(struct wcn7850_rx *rx, struct wcn7850_dp *dp,
         rx->free[i] = WCN7850_RX_BUFFERS-1-i;
     rx->free_count = WCN7850_RX_BUFFERS;
     rx->prepared = true;
-    kinfo("[SURFACE-WCN] RX pool: %u buffers, %u bytes each\n", WCN7850_RX_BUFFERS, WCN7850_RX_BYTES);
+    klog_event(KLOG_INFO, "SURFACE-WCN",
+               "RX pool: %u buffers, %u bytes each\n", WCN7850_RX_BUFFERS, WCN7850_RX_BYTES);
     return 0;
 }
 

@@ -417,8 +417,8 @@ static int r8169_irq_handler(int irq, void *priv)
         net_stack_device_interrupt(dev);
     if (status & R8169_IRQ_LINKCHG) {
         uint8_t phy = r8169_read8(nic, R8169_PHYSTATUS);
-        kinfo("[R8169] link %s phy=0x%02x\n",
-              (phy & R8169_PHY_LINK_STATUS) ? "up" : "down", phy);
+        klog_event(KLOG_INFO, "R8169", "link %s phy=0x%02x\n",
+                   (phy & R8169_PHY_LINK_STATUS) ? "up" : "down", phy);
     }
     if (status & (R8169_IRQ_TER | R8169_IRQ_RXOVW | R8169_IRQ_RXFIFO)) {
         nic->error_irqs++;
@@ -427,11 +427,11 @@ static int r8169_irq_handler(int irq, void *priv)
          * console rate limiter handles errors from other drivers. */
         if (nic->error_logs < 3) {
             nic->error_logs++;
-            kerr("[R8169] status=0x%04x\n", status);
+            klog_event(KLOG_ERR, "R8169", "status=0x%04x\n", status);
         } else if (nic->error_logs == 3) {
             nic->error_logs++;
-            kerr("[R8169] further error interrupts suppressed; "
-                 "see the remove() counters\n");
+            klog_event(KLOG_ERR, "R8169", "further error interrupts suppressed; "
+                       "see the remove() counters\n");
         }
     }
     return 0;
@@ -682,7 +682,7 @@ static void r8169_parse_cmdline(void)
             else if (end - v >= 1 && v[0] == '0')
                 g_r8169_poll_mode = 0;
             else
-                kerr("[R8169] unknown a20.r8169.poll value, keeping default\n");
+                klog_event(KLOG_ERR, "R8169", "unknown a20.r8169.poll value, keeping default\n");
         }
         p = end;
     }
@@ -791,7 +791,7 @@ static int r8169_probe(device_t *dev)
     r8169_write16(nic, R8169_INTRSTAT, 0xFFFFU);
     int rc = r8169_reset(nic);
     if (rc < 0) {
-        kerr("[R8169] reset failed: %d\n", rc);
+        klog_event(KLOG_ERR, "R8169", "reset failed: %d\n", rc);
         return rc;
     }
     r8169_write16(nic, R8169_INTRMASK, 0);
@@ -807,10 +807,10 @@ static int r8169_probe(device_t *dev)
     if ((nic->mac[0] == 0x00 && nic->mac[1] == 0x00) ||
         (nic->mac[0] == 0xFF && nic->mac[1] == 0xFF)) {
         r8169_random_mac(nic);
-        kerr("[R8169] no usable MAC in the EEPROM; using random "
-             "%02x:%02x:%02x:%02x:%02x:%02x\n",
-             nic->mac[0], nic->mac[1], nic->mac[2], nic->mac[3],
-             nic->mac[4], nic->mac[5]);
+        klog_event(KLOG_ERR, "R8169", "no usable MAC in the EEPROM; using random "
+                   "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                   nic->mac[0], nic->mac[1], nic->mac[2], nic->mac[3],
+                   nic->mac[4], nic->mac[5]);
     }
     r8169_set_mac(nic);
 
@@ -842,7 +842,7 @@ static int r8169_probe(device_t *dev)
             nic->irq = irq;
             nic->irq_registered = 1;
         } else {
-            kinfo("[R8169] IRQ %d registration failed; using polling\n", irq);
+            klog_event(KLOG_INFO, "R8169", "IRQ %d registration failed; using polling\n", irq);
         }
     }
     __atomic_store_n(&nic->ready, 1, __ATOMIC_RELEASE);
@@ -851,17 +851,17 @@ static int r8169_probe(device_t *dev)
 
     /* Provider-side diagnostics; the stack also polls carrier via link_up. */
     uint8_t phy = r8169_read8(nic, R8169_PHYSTATUS);
-    kinfo("[R8169] ready: mac=%02x:%02x:%02x:%02x:%02x:%02x mode=%s irq=%d "
-          "rxdesc=%u txdesc=%u phy=0x%02x%s%s%s\n",
-          nic->mac[0], nic->mac[1], nic->mac[2], nic->mac[3], nic->mac[4],
-          nic->mac[5], nic->irq_registered ? "irq" : "poll",
-          nic->irq_registered ? nic->irq : -1,
-          (unsigned)R8169_RX_DESC_COUNT, (unsigned)R8169_TX_DESC_COUNT,
-          phy, (phy & R8169_PHY_LINK_STATUS) ? " link-up" : " link-down",
-          (phy & R8169_PHY_1000MBPS) ? " 1000m" :
-              (phy & R8169_PHY_100MBPS) ? " 100m" :
-              (phy & R8169_PHY_10MBPS) ? " 10m" : "",
-          (phy & R8169_PHY_FULL_DUP) ? " full" : " half");
+    klog_event(KLOG_INFO, "R8169", "ready: mac=%02x:%02x:%02x:%02x:%02x:%02x mode=%s irq=%d "
+               "rxdesc=%u txdesc=%u phy=0x%02x%s%s%s\n",
+               nic->mac[0], nic->mac[1], nic->mac[2], nic->mac[3], nic->mac[4],
+               nic->mac[5], nic->irq_registered ? "irq" : "poll",
+               nic->irq_registered ? nic->irq : -1,
+               (unsigned)R8169_RX_DESC_COUNT, (unsigned)R8169_TX_DESC_COUNT,
+               phy, (phy & R8169_PHY_LINK_STATUS) ? " link-up" : " link-down",
+               (phy & R8169_PHY_1000MBPS) ? " 1000m" :
+                   (phy & R8169_PHY_100MBPS) ? " 100m" :
+                   (phy & R8169_PHY_10MBPS) ? " 10m" : "",
+               (phy & R8169_PHY_FULL_DUP) ? " full" : " half");
     return 0;
 }
 
@@ -908,11 +908,11 @@ static int r8169_remove(device_t *dev)
     if (ret)
         return ret;
     r8169_free_rings(nic);
-    kinfo("[R8169] removed: irq=%lu err=%lu tx=%lu rx=%lu tx_drop=%lu "
-          "rx_drop=%lu\n",
-          (unsigned long)nic->irq_count, (unsigned long)nic->error_irqs,
-          (unsigned long)nic->tx_packets, (unsigned long)nic->rx_packets,
-          (unsigned long)nic->tx_dropped, (unsigned long)nic->rx_dropped);
+    klog_event(KLOG_INFO, "R8169", "removed: irq=%lu err=%lu tx=%lu rx=%lu tx_drop=%lu "
+               "rx_drop=%lu\n",
+               (unsigned long)nic->irq_count, (unsigned long)nic->error_irqs,
+               (unsigned long)nic->tx_packets, (unsigned long)nic->rx_packets,
+               (unsigned long)nic->tx_dropped, (unsigned long)nic->rx_dropped);
     dev->drv_priv = NULL;
     kfree(nic);
     return 0;

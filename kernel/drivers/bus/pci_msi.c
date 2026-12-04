@@ -71,8 +71,8 @@ int pci_msi_enable(device_t *dev, uint32_t vector)
     uint32_t readback = pci_cfg_read32(dev, (uint32_t)info.cap_offset +
                                        PCI_MSI_CAP_MESSAGE_ADDR_LO);
     if (readback != addr_lo) {
-        kerr("[MSI] %s: address readback 0x%x != 0x%x\n",
-             dev->name, readback, addr_lo);
+        klog_event(KLOG_ERR, "MSI", "%s: address readback 0x%x != 0x%x\n",
+                   dev->name, readback, addr_lo);
         (void)arch_msix_vector_setup(vector, PCI_MSIX_CPU_BOOT, 1);
         return -EIO;
     }
@@ -84,9 +84,9 @@ int pci_msi_enable(device_t *dev, uint32_t vector)
     pci_cfg_write16(dev, (uint32_t)info.cap_offset +
                     PCI_MSI_CAP_MESSAGE_CONTROL,
                     (uint16_t)(control | PCI_MSI_ENABLE));
-    kinfo("[MSI] %s: enabled vector %u (cap 0x%x%s)\n",
-          dev->name, vector, info.cap_offset,
-          info.address_64 ? ", 64-bit address" : "");
+    klog_event(KLOG_INFO, "MSI", "%s: enabled vector %u (cap 0x%x%s)\n",
+               dev->name, vector, info.cap_offset,
+               info.address_64 ? ", 64-bit address" : "");
     return 0;
 }
 

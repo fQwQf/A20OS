@@ -629,8 +629,8 @@ int firmware_device_refresh(const fw_node_t *root) {
     if (rc)
         return rc;
     if (changed)
-        kinfo("[FIRMWARE] %s: %d device change(s) from notification\n",
-              fw_node_source(root), changed);
+        klog_event(KLOG_INFO, "FIRMWARE", "%s: %d device change(s) from notification\n",
+                   fw_node_source(root), changed);
     return changed;
 }
 
@@ -668,11 +668,11 @@ void firmware_device_prune_absent(void)
             continue;
         int rc = device_unregister(dev);
         if (rc)
-            kwarn("[FIRMWARE] %s remove failed: %d; binding retained\n",
-                  dev->name ? dev->name : "?", rc);
+            klog_event(KLOG_WARN, "FIRMWARE", "%s remove failed: %d; binding retained\n",
+                       dev->name ? dev->name : "?", rc);
         else
-            kinfo("[FIRMWARE] %s removed (_STA absent)\n",
-                  dev->name ? dev->name : "?");
+            klog_event(KLOG_INFO, "FIRMWARE", "%s removed (_STA absent)\n",
+                       dev->name ? dev->name : "?");
     }
     for (size_t i = 0; i < used; i++)
         device_put(snapshot[i]);
@@ -777,8 +777,8 @@ void firmware_device_refresh_resources(void)
         dev->res_count = (int)(memory_count + irq_count);
         /* IRQ entries are zeroed and materialized by firmware_device_prepare()
          * on the next probe, exactly like a freshly registered device. */
-        kinfo("[FIRMWARE] %s: _CRS refreshed (%zu mem, %zu irq)\n",
-              dev->name ? dev->name : "?", memory_count, irq_count);
+        klog_event(KLOG_INFO, "FIRMWARE", "%s: _CRS refreshed (%zu mem, %zu irq)\n",
+                   dev->name ? dev->name : "?", memory_count, irq_count);
         mutex_unlock(&dev->lifecycle_lock);
     }
     for (size_t d = 0; d < used; d++)
@@ -812,12 +812,12 @@ int firmware_device_enumerate(const fw_node_t *root) {
     }
     driver_discovery_end();
     if (rc) {
-        kerr("[FIRMWARE] %s enumeration failed at %d registered devices: %d\n",
-             fw_node_source(root), driver_device_count() - before, rc);
+        klog_event(KLOG_ERR, "FIRMWARE", "%s enumeration failed at %d registered devices: %d\n",
+                   fw_node_source(root), driver_device_count() - before, rc);
         return rc;
     }
     int count = driver_device_count() - before;
-    kinfo("[FIRMWARE] %s: %d devices discovered\n", fw_node_source(root),
-          count);
+    klog_event(KLOG_INFO, "FIRMWARE", "%s: %d devices discovered\n", fw_node_source(root),
+               count);
     return count;
 }

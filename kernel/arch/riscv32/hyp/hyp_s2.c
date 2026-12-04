@@ -42,8 +42,8 @@ static void hyp_s2_destroy_level(pte_t *table, int level, unsigned order)
         paddr_t pa = arch_pte_addr(pte);
         pfn_t pfn = phys_to_pfn(pa);
         if (!pfn_valid(pfn)) {
-            kerr("hyp: stage-2 corrupt entry level=%d idx=%d pte=%lx\n",
-                 level, i, (unsigned long)pte);
+            klog_event(KLOG_ERR, NULL, "[ERR] hyp: stage-2 corrupt entry level=%d idx=%d pte=%lx\n",
+                       level, i, (unsigned long)pte);
             table[i] = 0;
             continue;
         }

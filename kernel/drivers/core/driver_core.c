@@ -1128,8 +1128,8 @@ static int device_unbind(device_t *dev) {
         driver_ops_lock();
         if (remove_ret) {
             int ret = remove_ret < 0 ? remove_ret : -EIO;
-            kerr("[DRIVER] remove '%s' from '%s' failed: %d; binding retained\n",
-                 drv->name, dev->name, ret);
+            klog_event(KLOG_ERR, "DRIVER", "remove '%s' from '%s' failed: %d; binding retained\n",
+                       drv->name, dev->name, ret);
             result = ret;
             goto done;
         }
@@ -1290,8 +1290,8 @@ void driver_core_init(void) {
         driver_register((driver_t *)slot);
     }
 
-    kinfo("[DRIVER] core initialized: %d drivers registered\n",
-          g_driver_count);
+    klog_event(KLOG_INFO, "DRIVER", "core initialized: %d drivers registered\n",
+               g_driver_count);
 }
 
 /* ============================================================
@@ -1327,8 +1327,8 @@ int driver_register(driver_t *drv) {
         return insert;
     }
     if (insert < 0) {
-        kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=driver capacity=%d error=%d\n",
-             g_driver_cap, insert);
+        klog_event(KLOG_ERR, "DRIVER", "REGISTRY_CAPACITY_EXHAUSTED kind=driver capacity=%d error=%d\n",
+                   g_driver_cap, insert);
         spin_unlock_irqrestore(&g_driver_core_lock, flags);
         if (module_tracked) drvmod_untrack_driver(drv);
         driver_ops_unlock();
@@ -1349,8 +1349,8 @@ int driver_register(driver_t *drv) {
             g_drivers, sizeof(*g_drivers) * (size_t)new_cap,
             DRIVER_REGISTRY_TEST_DRIVER);
         if (!new_arr) {
-            kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=driver capacity=%d error=%d\n",
-                 g_driver_cap, -ENOMEM);
+            klog_event(KLOG_ERR, "DRIVER", "REGISTRY_CAPACITY_EXHAUSTED kind=driver capacity=%d error=%d\n",
+                       g_driver_cap, -ENOMEM);
             spin_unlock_irqrestore(&g_driver_core_lock, flags);
             if (module_tracked) drvmod_untrack_driver(drv);
             driver_ops_unlock();
@@ -1364,8 +1364,8 @@ int driver_register(driver_t *drv) {
 #endif
     spin_unlock_irqrestore(&g_driver_core_lock, flags);
 
-    kinfo("[DRIVER] registered driver '%s' (class=%d)\n",
-          drv->name, drv->class_type);
+    klog_event(KLOG_INFO, "DRIVER", "registered driver '%s' (class=%d)\n",
+               drv->name, drv->class_type);
 
     for (int i = 0; !discovery_depth && i < g_device_count; i++) {
         device_t *dev = g_devices[i];
@@ -1374,11 +1374,11 @@ int driver_register(driver_t *drv) {
         if (driver_matches_device(drv, dev)) {
             int ret = driver_probe_bound_device(drv, dev);
             if (ret == 0) {
-                kinfo("[DRIVER] device '%s' bound to driver '%s'\n",
-                      dev->name, drv->name);
+                klog_event(KLOG_INFO, "DRIVER", "device '%s' bound to driver '%s'\n",
+                           dev->name, drv->name);
             } else {
-                kdebug("[DRIVER] probe '%s' -> '%s' failed: %d\n",
-                       dev->name, drv->name, ret);
+                klog_event(KLOG_DEBUG, "DRIVER", "probe '%s' -> '%s' failed: %d\n",
+                           dev->name, drv->name, ret);
             }
         }
     }
@@ -1405,8 +1405,8 @@ int driver_unregister(driver_t *drv) {
         if (!bound) break;
         ret = device_unbind(bound);
         if (ret) goto done;
-        kinfo("[DRIVER] unbound '%s' from withdrawing driver '%s'\n",
-              bound->name, drv->name);
+        klog_event(KLOG_INFO, "DRIVER", "unbound '%s' from withdrawing driver '%s'\n",
+                   bound->name, drv->name);
     }
     uint64_t flags = spin_lock_irqsave(&g_driver_core_lock);
 #ifdef CONFIG_DRIVER_REGISTRY_RUST
@@ -1428,7 +1428,7 @@ int driver_unregister(driver_t *drv) {
     }
 done:
     if (!ret)
-        kinfo("[DRIVER] driver '%s' withdrawn\n", drv->name);
+        klog_event(KLOG_INFO, "DRIVER", "driver '%s' withdrawn\n", drv->name);
     driver_withdrawal_pop(&withdrawal);
     driver_ops_unlock();
     return ret;
@@ -1485,8 +1485,8 @@ int device_register(device_t *dev) {
         return insert;
     }
     if (insert < 0) {
-        kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=device capacity=%d error=%d\n",
-             g_device_cap, insert);
+        klog_event(KLOG_ERR, "DRIVER", "REGISTRY_CAPACITY_EXHAUSTED kind=device capacity=%d error=%d\n",
+                   g_device_cap, insert);
         spin_unlock_irqrestore(&g_driver_core_lock, flags);
         driver_ops_unlock();
         device_put(held_parent);
@@ -1508,8 +1508,8 @@ int device_register(device_t *dev) {
             g_devices, sizeof(*g_devices) * (size_t)new_cap,
             DRIVER_REGISTRY_TEST_DEVICE);
         if (!new_arr) {
-            kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=device capacity=%d error=%d\n",
-                 g_device_cap, -ENOMEM);
+            klog_event(KLOG_ERR, "DRIVER", "REGISTRY_CAPACITY_EXHAUSTED kind=device capacity=%d error=%d\n",
+                       g_device_cap, -ENOMEM);
             spin_unlock_irqrestore(&g_driver_core_lock, flags);
             driver_ops_unlock();
             device_put(held_parent);
@@ -1527,17 +1527,17 @@ int device_register(device_t *dev) {
     if (!device_get(dev)) panic("registering retired device");
     spin_unlock_irqrestore(&g_driver_core_lock, flags);
 
-    kinfo("[DRIVER] registered device '%s' (bus=%s)\n",
-          dev->name ? dev->name : "?",
-          (dev->bus && dev->bus->name) ? dev->bus->name : "?");
+    klog_event(KLOG_INFO, "DRIVER", "registered device '%s' (bus=%s)\n",
+               dev->name ? dev->name : "?",
+               (dev->bus && dev->bus->name) ? dev->bus->name : "?");
 
     for (int i = 0; !discovery_depth && i < g_driver_count; i++) {
         driver_t *drv = g_drivers[i];
         if (driver_matches_device(drv, dev)) {
             int ret = driver_probe_bound_device(drv, dev);
             if (ret == 0) {
-                kinfo("[DRIVER] device '%s' bound to driver '%s'\n",
-                      dev->name, drv->name);
+                klog_event(KLOG_INFO, "DRIVER", "device '%s' bound to driver '%s'\n",
+                           dev->name, drv->name);
                 driver_ops_unlock();
                 return 0;
             }
@@ -1630,8 +1630,8 @@ int bus_register(bus_type_t *bus) {
         return insert;
     }
     if (insert < 0) {
-        kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=bus capacity=%d error=%d\n",
-             g_bus_cap, insert);
+        klog_event(KLOG_ERR, "DRIVER", "REGISTRY_CAPACITY_EXHAUSTED kind=bus capacity=%d error=%d\n",
+                   g_bus_cap, insert);
         spin_unlock_irqrestore(&g_driver_core_lock, flags);
         driver_ops_unlock();
         return insert;
@@ -1650,8 +1650,8 @@ int bus_register(bus_type_t *bus) {
             g_buses, sizeof(*g_buses) * (size_t)new_cap,
             DRIVER_REGISTRY_TEST_BUS);
         if (!new_arr) {
-            kerr("[DRIVER] REGISTRY_CAPACITY_EXHAUSTED kind=bus capacity=%d error=%d\n",
-                 g_bus_cap, -ENOMEM);
+            klog_event(KLOG_ERR, "DRIVER", "REGISTRY_CAPACITY_EXHAUSTED kind=bus capacity=%d error=%d\n",
+                       g_bus_cap, -ENOMEM);
             spin_unlock_irqrestore(&g_driver_core_lock, flags);
             driver_ops_unlock();
             return -ENOMEM;
@@ -1663,7 +1663,7 @@ int bus_register(bus_type_t *bus) {
 #endif
     spin_unlock_irqrestore(&g_driver_core_lock, flags);
     driver_ops_unlock();
-    kinfo("[DRIVER] registered bus '%s'\n", bus->name);
+    klog_event(KLOG_INFO, "DRIVER", "registered bus '%s'\n", bus->name);
     return 0;
 }
 
@@ -1913,7 +1913,7 @@ void driver_probe_all(void) {
     }
     driver_device_snapshot_free(snapshot, count);
     probed += driver_retry_deferred();
-    kinfo("[DRIVER] probe_all: %d devices probed\n", probed);
+    klog_event(KLOG_INFO, "DRIVER", "probe_all: %d devices probed\n", probed);
 }
 
 void driver_progress_class(uint32_t class_type)
@@ -1959,8 +1959,8 @@ static int driver_core_shutdown_supported(void)
     for (int i = 0; i < g_device_count; i++) {
         device_t *dev = g_devices[i];
         if (dev->drv && !dev->drv->remove) {
-            kinfo("[SHUTDOWN] driver '%s' has no fallible stop/remove protocol\n",
-                  dev->drv->name ? dev->drv->name : "?");
+            klog_event(KLOG_INFO, "SHUTDOWN", "driver '%s' has no fallible stop/remove protocol\n",
+                       dev->drv->name ? dev->drv->name : "?");
             return -EOPNOTSUPP;
         }
     }

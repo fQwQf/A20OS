@@ -144,8 +144,8 @@ static int snapshot_boot_memory(void)
     }
     memset(copy, 0, PAGE_SIZE);
     memcpy(copy, src, sizeof(*src));
-    kinfo("[KEXEC] mb snapshot: magic=0x%x info_pa=0x%x flags=0x%x map_len=%u -> pa=0x%lx\n",
-          g_mb_magic, g_mb_info, src->flags, map_len, (unsigned long)copy_pa);
+    klog_event(KLOG_INFO, "KEXEC", "mb snapshot: magic=0x%x info_pa=0x%x flags=0x%x map_len=%u -> pa=0x%lx\n",
+               g_mb_magic, g_mb_info, src->flags, map_len, (unsigned long)copy_pa);
     if (map_len) {
         memcpy((char *)copy + X86_KEXEC_MBINFO_MAP_OFFSET,
                (const void *)(uintptr_t)(PAGE_OFFSET + (uint64_t)src->mmap_addr),
@@ -260,8 +260,8 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
     }
     memcpy(page, x86_64_kexec_trampoline, size);
     arch_flush_icache_range(page, PAGE_SIZE);
-    kinfo("[KEXEC] control page pa=0x%lx entry=0x%lx\n",
-          (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
+    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
+               (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
     kinfo("[KEXEC] stopping CPUs from cpu=%u online=0x%x\n",
           arch_current_cpu_id(), smp_online_cpu_mask());
     rc = stop_other_cpus();

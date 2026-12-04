@@ -471,7 +471,7 @@ int kexec_execute(void)
     rc = driver_core_kexec_prepare();
     if (rc < 0)
         goto fail;
-    kinfo("[KEXEC] closing filesystems before stopping devices\n");
+    klog_event(KLOG_INFO, "KEXEC", "closing filesystems before stopping devices\n");
     klog_disk_mark_clean();
     rc = vfs_system_shutdown();
     if (rc < 0) {
@@ -481,7 +481,7 @@ int kexec_execute(void)
     }
     rc = driver_core_shutdown_all();
     if (rc < 0) {
-        kinfo("[KEXEC] device stop failed (%d); handoff refused\n", rc);
+        klog_event(KLOG_INFO, "KEXEC", "device stop failed (%d); handoff refused\n", rc);
         goto fail;
     }
     /* Device callbacks can depend on completions from another CPU. Park
@@ -491,8 +491,8 @@ int kexec_execute(void)
         machine_kexec_cancel();
         goto fail;
     }
-    kinfo("[KEXEC] handoff entry=0x%lx segments=%u\n",
-          (unsigned long)g_kexec_image.entry, g_kexec_image.nr);
+    klog_event(KLOG_INFO, "KEXEC", "handoff entry=0x%lx segments=%u\n",
+               (unsigned long)g_kexec_image.entry, g_kexec_image.nr);
     machine_kexec(&g_kexec_image);
 
 fail:

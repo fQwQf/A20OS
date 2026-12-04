@@ -175,9 +175,10 @@ int wcn7850_dp_prepare(struct wcn7850_dp *dp, struct wcn7850_bus *port,
             goto fail;
     }
     dp->prepared = true;
-    kinfo("[SURFACE-WCN] REO peer queue pool reserved: DMA=0x%x bytes=%u\n",
-          dp->reo_queues, WCN7850_REO_POOL_BYTES);
-    kinfo("[SURFACE-WCN] DP DMA: %u bytes, %u queues, 32768 link descriptors\n", bytes, WCN7850_DP_RINGS);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "REO peer queue pool reserved: DMA=0x%x bytes=%u\n",
+               dp->reo_queues, WCN7850_REO_POOL_BYTES);
+    klog_event(KLOG_INFO, "SURFACE-WCN",
+               "DP DMA: %u bytes, %u queues, 32768 link descriptors\n", bytes, WCN7850_DP_RINGS);
     return 0;
 fail:
     dp->failed = true;
@@ -268,8 +269,8 @@ int wcn7850_dp_start(struct wcn7850_dp *dp)
     for (unsigned i = 0; i < WCN7850_DP_RINGS && !rc; i++) {
         rc = start_ring(dp, i);
         if (rc)
-            kwarn("[SURFACE-WCN] DP ring id=%u base=0x%x startup rc=%d\n",
-                  geometry[i].ring_id, geometry[i].regs, rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "DP ring id=%u base=0x%x startup rc=%d\n",
+                       geometry[i].ring_id, geometry[i].regs, rc);
     }
     if (!rc) {
         dp->ring[0].head = LINK_COUNT-1;
@@ -290,7 +291,7 @@ int wcn7850_dp_start(struct wcn7850_dp *dp)
     dp->failed = rc != 0;
     dp->started = !rc;
     if (!rc)
-        kinfo("[SURFACE-WCN] DP common and REO queues started\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "DP common and REO queues started\n");
     return rc;
 }
 

@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "core/string.h"
 #include "core/errno.h"
+#include "core/klog.h"
 #include "drivers/core/driver_register.h"
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_class.h"
@@ -19,8 +20,6 @@
 
 #if defined(A20_KERNEL_BUILD) && !defined(CONFIG_DRIVER_MODULE)
 #include "drivers/core/driver_hwapi.h"
-#include "core/klog.h"
-#define drv_log(...) kinfo(__VA_ARGS__)
 static int goldfish_read_ns(device_t *dev, uint64_t phys, size_t size,
                             uint64_t *ns_out)
 {
@@ -64,7 +63,7 @@ static int rtc_probe(device_t *dev)
                               RTC_TIME_HIGH + sizeof(uint32_t), &t);
     if (rc)
         return rc;
-    drv_log("[GOLDFISH-RTC] probe ok: epoch_ns=%llu\n", (unsigned long long)t);
+    klog_event(KLOG_INFO, "GOLDFISH-RTC", "probe ok: epoch_ns=%llu\n", (unsigned long long)t);
     return 0;
 }
 

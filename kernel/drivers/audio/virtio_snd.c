@@ -961,8 +961,8 @@ static int virtio_snd_init_transport(device_t *dev,
         } else {
             /* Never park on an interrupt that will not arrive; the
              * yield/poll step remains the completion model. */
-            kinfo("[VIRTIO-SND] IRQ %d registration failed; using polling\n",
-                  snd->vt.irq);
+            klog_event(KLOG_INFO, "VIRTIO-SND", "IRQ %d registration failed; using polling\n",
+                       snd->vt.irq);
             snd->vt.irq = -1;
         }
     }
@@ -975,8 +975,8 @@ static int virtio_snd_init_transport(device_t *dev,
         goto fail;
 
     __atomic_store_n(&snd->valid, 1, __ATOMIC_RELEASE);
-    kinfo("[VIRTIO-SND] %s stream=%u, 48000 Hz stereo S16_LE\n",
-          dev->name, snd->stream_id);
+    klog_event(KLOG_INFO, "VIRTIO-SND", "%s stream=%u, 48000 Hz stereo S16_LE\n",
+               dev->name, snd->stream_id);
     return 0;
 
 fail:

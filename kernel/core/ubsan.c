@@ -259,11 +259,11 @@ void ubsan_selftest(void)
         .line = 1,
         .column = 1,
     };
-    kinfo("UBSAN_SELFTEST: start\n");
+    klog_event(KLOG_INFO, NULL, "UBSAN_SELFTEST: start\n");
     g_ubsan_selftest = 1;
     __ubsan_handle_shift_out_of_bounds(&loc, NULL, NULL);
     g_ubsan_selftest = 0;
-    kinfo("UBSAN_SELFTEST: PASS\n");
+    klog_event(KLOG_INFO, NULL, "UBSAN_SELFTEST: PASS\n");
 }
 
 #endif /* CONFIG_UBSAN */

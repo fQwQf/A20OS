@@ -151,12 +151,12 @@ uacpi_kernel_handle_firmware_request(uacpi_firmware_request *request) {
     if (!request)
         return UACPI_STATUS_INVALID_ARGUMENT;
     if (request->type == UACPI_FIRMWARE_REQUEST_TYPE_BREAKPOINT) {
-        kwarn("[ACPI] AML breakpoint\n");
+        klog_event(KLOG_WARN, "ACPI", "AML breakpoint\n");
         return UACPI_STATUS_OK;
     }
     if (request->type == UACPI_FIRMWARE_REQUEST_TYPE_FATAL)
-        kerr("[ACPI] AML Fatal type=%u code=%u arg=%llu\n", request->fatal.type,
-             request->fatal.code, (unsigned long long)request->fatal.arg);
+        klog_event(KLOG_ERR, "ACPI", "AML Fatal type=%u code=%u arg=%llu\n", request->fatal.type,
+                   request->fatal.code, (unsigned long long)request->fatal.arg);
     return UACPI_STATUS_INTERNAL_ERROR;
 }
 

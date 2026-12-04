@@ -613,8 +613,8 @@ vnode_t *littlefs_mount(struct bcache *bc)
 
     uint64_t cap_bytes = (uint64_t)bc->dev->capacity * bc->dev->sector_size;
     if (cap_bytes < 4 * LFS_VFS_BLOCK_SIZE) {
-        kerr("[LFS] device too small: %lu bytes\n",
-             (unsigned long)cap_bytes);
+        klog_event(KLOG_ERR, "LFS", "device too small: %lu bytes\n",
+                   (unsigned long)cap_bytes);
         return NULL;
     }
 
@@ -642,7 +642,7 @@ vnode_t *littlefs_mount(struct bcache *bc)
 
     int r = lfs_mount(&m->lfs, cfg);
     if (r < 0) {
-        kerr("[LFS] mount failed: %d (unformatted image?)\n", r);
+        klog_event(KLOG_ERR, "LFS", "mount failed: %d (unformatted image?)\n", r);
         kfree(m);
         return NULL;
     }

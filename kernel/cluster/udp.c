@@ -437,12 +437,12 @@ static void udp_poll(void *ctx) {
                 a20_clx_link_state_note(A20_CLX_TRANSPORT_UDP, peer.nh, 6,
                                         state);
             if (state == A20_CLX_LINK_DOWN && peer.state != A20_CLX_LINK_DOWN) {
-                kinfo("[CLX-UDP] peer=%u timeout now=%lu last_rx=%lu "
-                      "silent_ms=%lu\n",
-                      peer.node.bytes[15], (unsigned long)now,
-                      (unsigned long)peer.last_rx,
-                      (unsigned long)((now - peer.last_rx) * 1000 /
-                                      TICKS_PER_SEC));
+                klog_event(KLOG_INFO, "CLX-UDP", "peer=%u timeout now=%lu last_rx=%lu "
+                           "silent_ms=%lu\n",
+                           peer.node.bytes[15], (unsigned long)now,
+                           (unsigned long)peer.last_rx,
+                           (unsigned long)((now - peer.last_rx) * 1000 /
+                                           TICKS_PER_SEC));
                 a20_clx_link_event(A20_CLX_TRANSPORT_UDP, peer.nh, 6, 0);
             }
             udp_control(&peer,

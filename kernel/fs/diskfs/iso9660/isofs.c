@@ -493,7 +493,7 @@ vnode_t *isofs_mount(bcache_t *bc) {
     if (!found) {
         kfree(pvd);
         kfree(sb);
-        kdebug("[ISOFS] no primary volume descriptor\n");
+        klog_event(KLOG_DEBUG, "ISOFS", "no primary volume descriptor\n");
         return NULL;
     }
 

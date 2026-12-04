@@ -237,28 +237,39 @@ void klog_emit_text(int level, const char *msg, size_t len) {
     spin_unlock_irqrestore(&klog_console_lock, flags);
 }
 
-static int klog_vwrite(int level, const char *fmt, va_list args) {
+static int klog_vwrite(int level, const char *facility, const char *fmt,
+                       va_list args) {
     char msg[1024];
-    int len = vsnprintf(msg, sizeof(msg), fmt, args);
+    size_t prefix_len = 0;
+    if (facility) {
+        char name[KLOG_REC_FAC_MAX];
+        snprintf(name, sizeof(name), "%s", facility);
+        const char *severity = level >= KLOG_ERR ? "[ERR] " :
+                               level == KLOG_WARN ? "[WARN] " : "";
+        prefix_len = (size_t)snprintf(msg, sizeof(msg), "%s[%s] ", severity, name);
+    }
+    size_t space = sizeof(msg) - prefix_len;
+    int len = vsnprintf(msg + prefix_len, space, fmt, args);
     if (len < 0)
         len = 0;
-    if ((size_t)len >= sizeof(msg))
-        len = (int)sizeof(msg) - 1;
-    klog_emit_text(level, msg, (size_t)len);
-    return len;
+    if ((size_t)len >= space)
+        len = (int)space - 1;
+    size_t length = prefix_len + (size_t)len;
+    klog_emit_text(level, msg, length);
+    return (int)length;
 }
 
 void klog_write(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    klog_vwrite(KLOG_INFO, fmt, args);
+    klog_vwrite(KLOG_INFO, NULL, fmt, args);
     va_end(args);
 }
 
 int klog_write_ex(int level, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    int len = klog_vwrite(level, fmt, args);
+    int len = klog_vwrite(level, NULL, fmt, args);
     va_end(args);
     return len;
 }
@@ -444,15 +455,13 @@ __attribute__((weak)) void klog_disk_mark_clean(void) {}
 __attribute__((weak)) void klog_disk_thread(void) {}
 
 int klog_event_write(int level, const char *facility, const char *format, ...) {
-    if (level < klog_level) return 0;
-    char message[896];
+    if (level < klog_level)
+        return 0;
     va_list args;
     va_start(args, format);
-    vsnprintf(message, sizeof(message), format, args);
+    int len = klog_vwrite(level, facility, format, args);
     va_end(args);
-    char name[KLOG_REC_FAC_MAX];
-    snprintf(name, sizeof(name), "%s", facility ? facility : "kernel");
-    return klog_write_ex(level, "[%s] %s", name, message);
+    return len;
 }
 int klog_has_errors(void) {
     uint64_t flags = spin_lock_irqsave(&klog_lock);

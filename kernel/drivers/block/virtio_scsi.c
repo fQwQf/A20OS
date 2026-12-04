@@ -299,7 +299,7 @@ static int virtio_scsi_irq_handler(int irq, void *priv) {
      * the device posting a message the platform took. */
     if (dev->irq_mode == A20_BLK_IRQ_MSIX &&
         __atomic_exchange_n(&dev->msix_first_irq, 1, __ATOMIC_RELAXED) == 0)
-        kinfo("[VIRTIO-SCSI] MSI-X delivery on vector %d\n", irq);
+        klog_event(KLOG_INFO, "VIRTIO-SCSI", "MSI-X delivery on vector %d\n", irq);
     uint32_t isr = dev->vt.read32(&dev->vt, VIRTIO_MMIO_INTERRUPT_STATUS);
     if (isr && !dev->vt.legacy)
         dev->vt.write32(&dev->vt, VIRTIO_MMIO_INTERRUPT_ACK, isr);
@@ -435,7 +435,7 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
             /* Do not overwrite or recycle a chain whose ownership is
              * uncertain. Explicit stop/reset and rebind are required. */
             mutex_unlock(&dev->lock);
-            kinfo("[VIRTIO-SCSI] request timeout\n");
+            klog_event(KLOG_INFO, "VIRTIO-SCSI", "request timeout\n");
             return -ETIMEDOUT;
         }
         if (!dev->irq_registered || timer_get_ticks() < pre_poll_until) {
@@ -498,10 +498,10 @@ static int virtio_scsi_command_once(virtio_scsi_dev_t *dev, const uint8_t *cdb,
     /* A unit attention is the caller's to retry, so it is not reported here
      * as a failed command; every other refusal is. */
     if (!ok && !*unit_attention)
-        kerr("[VIRTIO-SCSI] SCSI command %02x failed: response=%u status=%u "
-             "sense_len=%u resid=%u\n",
-             cdb[0], dev->resp->response, dev->resp->status, dev->resp->sense_len,
-             dev->resp->resid);
+        klog_event(KLOG_ERR, "VIRTIO-SCSI", "SCSI command %02x failed: response=%u status=%u "
+                   "sense_len=%u resid=%u\n",
+                   cdb[0], dev->resp->response, dev->resp->status, dev->resp->sense_len,
+                   dev->resp->resid);
     mutex_unlock(&dev->lock);
     return ok ? 0 : -1;
 }
@@ -523,12 +523,12 @@ static int virtio_scsi_command(virtio_scsi_dev_t *dev, const uint8_t *cdb,
         if (!unit_attention)
             return ret;
         if (attempt == VIRTIO_SCSI_UA_RETRIES) {
-            kerr("[VIRTIO-SCSI] SCSI command %02x: unit attention did not "
-                 "clear after %u retries\n", cdb[0], VIRTIO_SCSI_UA_RETRIES);
+            klog_event(KLOG_ERR, "VIRTIO-SCSI", "SCSI command %02x: unit attention did not "
+                       "clear after %u retries\n", cdb[0], VIRTIO_SCSI_UA_RETRIES);
             return -1;
         }
-        kinfo("[VIRTIO-SCSI] SCSI command %02x: unit attention, retrying\n",
-              cdb[0]);
+        klog_event(KLOG_INFO, "VIRTIO-SCSI", "SCSI command %02x: unit attention, retrying\n",
+                   cdb[0]);
     }
     return -1;
 }
@@ -623,7 +623,7 @@ static int virtio_scsi_probe(device_t *pdev) {
     if (ret)
         return ret;
     if (pci_virtio_transport_init(pdev, VIRTIO_ID_SCSI, &dev->vt) != 0) {
-        kerr("[VIRTIO-SCSI] PCI transport initialization failed\n");
+        klog_event(KLOG_ERR, "VIRTIO-SCSI", "PCI transport initialization failed\n");
         return -1;
     }
 
@@ -664,7 +664,7 @@ static int virtio_scsi_probe(device_t *pdev) {
     dev->vt.write32(&dev->vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
     uint32_t features_hi = dev->vt.read32(&dev->vt, VIRTIO_MMIO_DEVICE_FEATURES);
     if (!(features_hi & VIRTIO_F_VERSION_1_BIT)) {
-        kerr("[VIRTIO-SCSI] device lacks VIRTIO_F_VERSION_1\n");
+        klog_event(KLOG_ERR, "VIRTIO-SCSI", "device lacks VIRTIO_F_VERSION_1\n");
         return -1;
     }
     dev->vt.write32(&dev->vt, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
@@ -672,7 +672,7 @@ static int virtio_scsi_probe(device_t *pdev) {
     status |= VIRTIO_STATUS_FEATURES_OK;
     dev->vt.write32(&dev->vt, VIRTIO_MMIO_STATUS, status);
     if (!(dev->vt.read32(&dev->vt, VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK)) {
-        kerr("[VIRTIO-SCSI] device rejected feature negotiation\n");
+        klog_event(KLOG_ERR, "VIRTIO-SCSI", "device rejected feature negotiation\n");
         return -1;
     }
     if (virtio_scsi_setup_queues(dev) != 0)
@@ -687,8 +687,8 @@ static int virtio_scsi_probe(device_t *pdev) {
      * from.  The order and the shape of each step follow virtio_blk.c. */
     dev->irq_mode = A20_BLK_IRQ_POLL;
     if (virtio_scsi_force_poll()) {
-        kinfo("[VIRTIO-SCSI] %s: a20.virtio-scsi.poll=1; using polling\n",
-              pdev->name);
+        klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s: a20.virtio-scsi.poll=1; using polling\n",
+                   pdev->name);
         dev->vt.irq = -1;
     } else if (dev->vt.msix_prepare) {
         int r = dev->vt.msix_prepare(&dev->vt, VIRTIO_SCSI_MSIX_VECTORS);
@@ -701,15 +701,15 @@ static int virtio_scsi_probe(device_t *pdev) {
                  * handler on it would give one device two delivery paths. */
                 dev->vt.irq = -1;
                 dev->vt.msix_arm(&dev->vt);
-                kinfo("[VIRTIO-SCSI] %s using MSI-X vector %d completions\n",
-                      pdev->name, base);
+                klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s using MSI-X vector %d completions\n",
+                           pdev->name, base);
             } else {
                 dev->vt.msix_teardown(&dev->vt);
-                kinfo("[VIRTIO-SCSI] %s MSI-X handler registration failed; "
-                      "falling back to the shared INTx line\n", pdev->name);
+                klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s MSI-X handler registration failed; "
+                           "falling back to the shared INTx line\n", pdev->name);
             }
         } else {
-            kinfo("[VIRTIO-SCSI] %s: MSI-X unavailable (%d)\n", pdev->name, r);
+            klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s: MSI-X unavailable (%d)\n", pdev->name, r);
         }
     }
     if (!dev->irq_registered && dev->vt.irq >= 0) {
@@ -718,17 +718,17 @@ static int virtio_scsi_probe(device_t *pdev) {
                         irq_flags, dev) == 0) {
             dev->irq_registered = 1;
             dev->irq_mode = A20_BLK_IRQ_INTX;
-            kinfo("[VIRTIO-SCSI] %s using IRQ %d completions\n",
-                  pdev->name, dev->vt.irq);
+            klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s using IRQ %d completions\n",
+                       pdev->name, dev->vt.irq);
         } else {
             /* Never park on an interrupt that will not arrive. */
-            kinfo("[VIRTIO-SCSI] %s IRQ %d registration failed; using polling\n",
-                  pdev->name, dev->vt.irq);
+            klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s IRQ %d registration failed; using polling\n",
+                       pdev->name, dev->vt.irq);
             dev->vt.irq = -1;
         }
     }
     if (!dev->irq_registered)
-        kinfo("[VIRTIO-SCSI] %s using completion polling\n", pdev->name);
+        klog_event(KLOG_INFO, "VIRTIO-SCSI", "%s using completion polling\n", pdev->name);
 
     uint8_t cdb[VIRTIO_SCSI_CDB_SIZE] = { 0 };
     uint8_t capacity[8] ALIGNED(64) = { 0 };
@@ -752,11 +752,11 @@ static int virtio_scsi_probe(device_t *pdev) {
     flags = spin_lock_irqsave(&g_scsi_instance_lock);
     dev->ready = 1;
     spin_unlock_irqrestore(&g_scsi_instance_lock, flags);
-    kinfo("[VIRTIO-SCSI] disk ready: %lu sectors (%lu MiB), completion=%s irq=%d\n",
-          (unsigned long)dev->capacity, (unsigned long)(dev->capacity / 2048U),
-          dev->irq_mode == A20_BLK_IRQ_MSIX ? "msix" :
-          dev->irq_mode == A20_BLK_IRQ_INTX ? "intx" : "poll",
-          dev->vt.irq);
+    klog_event(KLOG_INFO, "VIRTIO-SCSI", "disk ready: %lu sectors (%lu MiB), completion=%s irq=%d\n",
+               (unsigned long)dev->capacity, (unsigned long)(dev->capacity / 2048U),
+               dev->irq_mode == A20_BLK_IRQ_MSIX ? "msix" :
+               dev->irq_mode == A20_BLK_IRQ_INTX ? "intx" : "poll",
+               dev->vt.irq);
     return 0;
 }
 

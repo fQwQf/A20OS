@@ -217,8 +217,8 @@ int coredump_on_fatal_signal(int sig, trap_context_t *ctx)
     spin_unlock_irqrestore(&g_core_pattern_lock, pflags);
 
     if (pattern[0] == '|') {
-        kwarn("coredump: pid=%d skipped, core_pattern pipe mode unsupported\n",
-              t->pid);
+        klog_event(KLOG_WARN, NULL, "[WARN] coredump: pid=%d skipped, core_pattern pipe mode unsupported\n",
+                   t->pid);
         return 0;
     }
 
@@ -271,7 +271,7 @@ int coredump_on_fatal_signal(int sig, trap_context_t *ctx)
 
     int fd = vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
-        kwarn("coredump: pid=%d open '%s' failed (%d)\n", t->pid, path, fd);
+        klog_event(KLOG_WARN, NULL, "[WARN] coredump: pid=%d open '%s' failed (%d)\n", t->pid, path, fd);
         goto out;
     }
 
@@ -312,10 +312,10 @@ int coredump_on_fatal_signal(int sig, trap_context_t *ctx)
         (void)vfs_fsync(fd);
     vfs_close(fd);
     if (rc == 0)
-        kinfo("coredump: pid=%d sig=%d -> %s\n", t->pid, sig, path);
+        klog_event(KLOG_INFO, NULL, "coredump: pid=%d sig=%d -> %s\n", t->pid, sig, path);
     else
-        kwarn("coredump: pid=%d write failed (%d), partial '%s' kept\n",
-              t->pid, rc, path);
+        klog_event(KLOG_WARN, NULL, "[WARN] coredump: pid=%d write failed (%d), partial '%s' kept\n",
+                   t->pid, rc, path);
 
 out:
     kfree(segs);

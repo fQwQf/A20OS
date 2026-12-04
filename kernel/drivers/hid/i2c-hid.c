@@ -319,9 +319,10 @@ static int ihid_fetch_descriptor(i2c_hid_device_t *h, uint16_t reg)
         d->max_input_length > I2C_HID_MAX_INPUT ||
         d->report_desc_length == 0 || d->command_register == 0 ||
         d->input_register == 0) {
-        kwarn("[I2C-HID] invalid descriptor: length=%u version=%04x report=%u input=%u command=%04x\n",
-              d->length, d->bcd_version, d->report_desc_length,
-              d->max_input_length, d->command_register);
+        klog_event(KLOG_WARN, "I2C-HID",
+                   "invalid descriptor: length=%u version=%04x report=%u input=%u command=%04x\n",
+                   d->length, d->bcd_version, d->report_desc_length,
+                   d->max_input_length, d->command_register);
         return -ENODEV;
     }
     /* wMaxInputLength is wrong on some devices (Linux's
@@ -841,7 +842,7 @@ static void ihid_direct_report(i2c_hid_device_t *h, const uint8_t *data, size_t 
     h->last_tip = count != 0;
     if (count && h->dev && !h->first_event_logged) {
         h->first_event_logged = 1;
-        kinfo("[I2C-HID] first touchscreen contact queued\n");
+        klog_event(KLOG_INFO, "I2C-HID", "first touchscreen contact queued\n");
     }
 }
 
@@ -971,8 +972,8 @@ build_frame:
         }
         if (h->dev && !h->first_event_logged) {
             h->first_event_logged = 1;
-            kinfo("[I2C-HID] first pointer event queued (report=%u touch=%u button=%u)\n",
-                  rid, h->last_tip, h->last_button);
+            klog_event(KLOG_INFO, "I2C-HID", "first pointer event queued (report=%u touch=%u button=%u)\n",
+                       rid, h->last_tip, h->last_button);
         }
     }
 }
@@ -1017,8 +1018,8 @@ static int ihid_recover(i2c_hid_device_t *h)
     if (!rc)
         h->recovery_pending = 0;
     if (h->dev && (h->recoveries <= 5 || !(h->recoveries % 16)))
-        kinfo("[I2C-HID] recovery attempt=%llu result=%d reporting=%s\n",
-              (unsigned long long)h->recoveries, rc, rc ? "retrying" : "restored");
+        klog_event(KLOG_INFO, "I2C-HID", "recovery attempt=%llu result=%d reporting=%s\n",
+                   (unsigned long long)h->recoveries, rc, rc ? "retrying" : "restored");
     return rc;
 }
 
@@ -1044,7 +1045,7 @@ static int ihid_poll_device(i2c_hid_device_t *h)
     }
     if (h->dev && h->attention.reg && !h->attention_seen) {
         h->attention_seen = 1;
-        kinfo("[I2C-HID] first GPIO attention asserted\n");
+        klog_event(KLOG_INFO, "I2C-HID", "first GPIO attention asserted\n");
     }
     h->reads++;
     int rc = ihid_read_input_raw(h, h->input_buf, h->input_buf_len);
@@ -1058,8 +1059,8 @@ static int ihid_poll_device(i2c_hid_device_t *h)
             h->valid_reports++;
             if (h->dev && !h->first_report_logged) {
                 h->first_report_logged = 1;
-                kinfo("[I2C-HID] first input report: id=%u bytes=%u\n",
-                      h->uses_report_ids ? h->input_buf[2] : 0, n);
+                klog_event(KLOG_INFO, "I2C-HID", "first input report: id=%u bytes=%u\n",
+                           h->uses_report_ids ? h->input_buf[2] : 0, n);
             }
             ihid_handle_report(h, h->input_buf + 2, (size_t)n - 2U);
         } else if (!n) {
@@ -1068,8 +1069,8 @@ static int ihid_poll_device(i2c_hid_device_t *h)
             h->recover_at = 0;
         } else if (n && !h->invalid_input_logged) {
             h->invalid_input_logged = 1;
-            kwarn("[I2C-HID] first invalid input length: %u (read %u)\n",
-                  n, h->input_buf_len);
+            klog_event(KLOG_WARN, "I2C-HID", "first invalid input length: %u (read %u)\n",
+                       n, h->input_buf_len);
         }
     } else {
         h->read_errors++;
@@ -1078,7 +1079,7 @@ static int ihid_poll_device(i2c_hid_device_t *h)
         h->recover_at = 0;
         if (h->dev && !h->poll_error_logged) {
             h->poll_error_logged = 1;
-            kwarn("[I2C-HID] first input read error: %d\n", rc);
+            klog_event(KLOG_WARN, "I2C-HID", "first input read error: %d\n", rc);
         }
     }
     mutex_unlock(&h->io_lock);
@@ -1294,27 +1295,27 @@ static int ihid_probe_descriptor(i2c_hid_device_t *h, const fw_node_t *node)
     if (!addr) {
         int rc = fw_node_read_u32(node, address_property, &addr);
         if (rc || !addr || addr > 0x7fU) {
-            kerr("[I2C-HID] adapter %d: no valid firmware I2C address (%d)\n",
-                 h->adapter->nr, rc);
+            klog_event(KLOG_ERR, "I2C-HID", "adapter %d: no valid firmware I2C address (%d)\n",
+                       h->adapter->nr, rc);
             return rc ? rc : -EINVAL;
         }
     }
     uint32_t reg = I2C_HID_DESC_REG;
     int rc = fw_node_read_u32(node, descriptor_property, &reg);
     if ((rc && (h->direct || rc != -ENOENT)) || reg > 0xffffU) {
-        kerr("[I2C-HID] adapter %d addr=%02x: HID descriptor register failed (%d)\n",
-             h->adapter->nr, addr, rc);
+        klog_event(KLOG_ERR, "I2C-HID", "adapter %d addr=%02x: HID descriptor register failed (%d)\n",
+                   h->adapter->nr, addr, rc);
         return rc ? rc : -EINVAL;
     }
     uint32_t speed = 0;
     (void)fw_node_read_u32(node, "acpi,i2c-speed", &speed);
     h->addr = (uint16_t)addr;
-    kinfo("[I2C-HID] adapter %d addr=%02x speed=%u descriptor=%04x (%s)\n",
-          h->adapter->nr, addr, speed, reg, rc ? "default" : "firmware");
+    klog_event(KLOG_INFO, "I2C-HID", "adapter %d addr=%02x speed=%u descriptor=%04x (%s)\n",
+               h->adapter->nr, addr, speed, reg, rc ? "default" : "firmware");
     rc = ihid_fetch_descriptor(h, (uint16_t)reg);
     if (rc)
-        kerr("[I2C-HID] adapter %d addr=%02x descriptor=%04x read failed (%d)\n",
-             h->adapter->nr, addr, reg, rc);
+        klog_event(KLOG_ERR, "I2C-HID", "adapter %d addr=%02x descriptor=%04x read failed (%d)\n",
+                   h->adapter->nr, addr, reg, rc);
     return rc;
 }
 
@@ -1395,7 +1396,7 @@ static int ihid_probe(device_t *dev)
     /* Linux reads the report descriptor only after powering the device on
      * (i2c_hid_parse()): a sleeping device NAKs the descriptor read. */
     if (ihid_set_power(h, I2C_HID_POWER_ON) < 0)
-        kinfo("[I2C-HID] power-on command failed; continuing\n");
+        klog_event(KLOG_INFO, "I2C-HID", "power-on command failed; continuing\n");
     mdelay(60); /* Goodix/Windows settle time from i2c_hid_set_power() */
 
     uint16_t rd_len = h->hd.report_desc_length;
@@ -1404,7 +1405,7 @@ static int ihid_probe(device_t *dev)
     h->hd.report_desc_length = rd_len;
     if (ihid_read_reg(h, h->hd.report_desc_register, h->report_desc,
                       rd_len) < 0) {
-        kerr("[I2C-HID] report descriptor read failed\n");
+        klog_event(KLOG_ERR, "I2C-HID", "report descriptor read failed\n");
         error = -EIO;
         goto fail;
     }
@@ -1412,14 +1413,15 @@ static int ihid_probe(device_t *dev)
 
     hid_parse_report_descriptor(h);
     if (ihid_choose_report(h) < 0) {
-        kerr("[I2C-HID] report descriptor has no pointer report\n");
+        klog_event(KLOG_ERR, "I2C-HID", "report descriptor has no pointer report\n");
         error = -ENODEV;
         goto fail;
     }
     if (h->direct) {
         error = ihid_check_direct_layout(h);
         if (error) {
-            kerr("[I2C-HID] unsupported Surface touchscreen report layout (%d)\n", error);
+            klog_event(KLOG_ERR, "I2C-HID", "unsupported Surface touchscreen report layout (%d)\n",
+                       error);
             goto fail;
         }
         h->attention.reg = device_map_mmio(dev, 0);
@@ -1451,22 +1453,22 @@ static int ihid_probe(device_t *dev)
         h->input_buf_len = h->hd.max_input_length;
     int reset_rc = ihid_reset(h);
     if (h->attention.reg || reset_rc)
-        kinfo("[I2C-HID] reset result=%d input read=%u\n", reset_rc, h->input_buf_len);
+        klog_event(KLOG_INFO, "I2C-HID", "reset result=%d input read=%u\n", reset_rc, h->input_buf_len);
     int wake_rc = ihid_set_power(h, I2C_HID_POWER_ON);
     if (wake_rc)
-        kwarn("[I2C-HID] wake after reset failed (%d)\n", wake_rc);
+        klog_event(KLOG_WARN, "I2C-HID", "wake after reset failed (%d)\n", wake_rc);
     mdelay(60);
     int mode_rc = ihid_configure_synaptics(h);
     if (mode_rc)
-        kwarn("[I2C-HID] Synaptics touch mode failed (%d)\n", mode_rc);
+        klog_event(KLOG_WARN, "I2C-HID", "Synaptics touch mode failed (%d)\n", mode_rc);
     else if (h->hd.vendor_id == SYNA_VENDOR_ID &&
              h->hd.product_id == SYNA_CE78_PRODUCT_ID &&
              h->active_report_id == SYNA_CE78_TOUCH_REPORT)
     {
-        kinfo("[I2C-HID] Synaptics touch mode and reporting switches set\n");
+        klog_event(KLOG_INFO, "I2C-HID", "Synaptics touch mode and reporting switches set\n");
         int verify_rc = ihid_synaptics_check_features(h);
         if (verify_rc)
-            kwarn("[I2C-HID] feature readback failed (%d)\n", verify_rc);
+            klog_event(KLOG_WARN, "I2C-HID", "feature readback failed (%d)\n", verify_rc);
     }
 
     h->present = 1;
@@ -1477,15 +1479,15 @@ static int ihid_probe(device_t *dev)
     if (!h->work) { error = -ENOMEM; goto fail; }
     h->report_at = timer_get_ticks() + MS_TO_TICKS(10000);
 
-    kinfo("[I2C-HID] ready: addr=0x%02x vid=0x%04x pid=0x%04x "
-          "report=%u fields=%u poll=%ums%s\n",
-          h->addr, h->hd.vendor_id, h->hd.product_id, h->active_report_id,
-          h->field_count, (unsigned)h->poll_ms,
-          h->f_tip >= 0 ? " touch" : " mouse");
+    klog_event(KLOG_INFO, "I2C-HID", "ready: addr=0x%02x vid=0x%04x pid=0x%04x "
+               "report=%u fields=%u poll=%ums%s\n",
+               h->addr, h->hd.vendor_id, h->hd.product_id, h->active_report_id,
+               h->field_count, (unsigned)h->poll_ms,
+               h->f_tip >= 0 ? " touch" : " mouse");
     error = driver_work_schedule(h->work, 0);
     if (error < 0)
         goto fail;
-    kinfo("[I2C-HID] polling worker started\n");
+    klog_event(KLOG_INFO, "I2C-HID", "polling worker started\n");
     return 0;
 fail:
     /* Managed stop/remove retains the dependency, adapter and callback code
@@ -1994,7 +1996,7 @@ static int ihid_mt_selftest(void)
         return -1;
     if (ihid_poll_device(&t) || !t.last_tip || !t.last_button || t.last_contacts != 3)
         return -1;
-    kinfo("[I2C-HID] overflow and timeout recovery self-test: PASS\n");
+    klog_event(KLOG_INFO, "I2C-HID", "overflow and timeout recovery self-test: PASS\n");
     kfree(t.report_desc);
     kfree(t.input_buf);
     t.report_desc = NULL;
@@ -2009,21 +2011,21 @@ int a20_boot_selftest_i2c_hid(void)
 {
     int ok = 1;
     if (ihid_parser_selftest() == 0)
-        kinfo("[I2C-HID] parser self-test: PASS\n");
+        klog_event(KLOG_INFO, "I2C-HID", "parser self-test: PASS\n");
     else {
-        kerr("[I2C-HID] parser self-test: FAIL\n");
+        klog_event(KLOG_ERR, "I2C-HID", "parser self-test: FAIL\n");
         ok = 0;
     }
     if (ihid_protocol_selftest() == 0)
-        kinfo("[I2C-HID] protocol self-test: PASS\n");
+        klog_event(KLOG_INFO, "I2C-HID", "protocol self-test: PASS\n");
     else {
-        kerr("[I2C-HID] protocol self-test: FAIL\n");
+        klog_event(KLOG_ERR, "I2C-HID", "protocol self-test: FAIL\n");
         ok = 0;
     }
     if (ihid_mt_selftest() == 0)
-        kinfo("[I2C-HID] multitouch self-test: PASS\n");
+        klog_event(KLOG_INFO, "I2C-HID", "multitouch self-test: PASS\n");
     else {
-        kerr("[I2C-HID] multitouch self-test: FAIL\n");
+        klog_event(KLOG_ERR, "I2C-HID", "multitouch self-test: FAIL\n");
         ok = 0;
     }
     return ok ? 0 : -1;

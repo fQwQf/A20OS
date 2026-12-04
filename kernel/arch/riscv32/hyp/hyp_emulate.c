@@ -343,8 +343,8 @@ static int hyp_guest_mem_fault(hyp_vcpu_t *vcpu, uint64_t scause,
         int rc = hyp_ram_fill(vcpu->vm, gpage);
         if (rc == 0)
             return 1;
-        kerr("hyp: guest instruction fetch fault gpa=%lx pc=%lx rc=%d\n",
-             (unsigned long)gpage, (unsigned long)vcpu->pc, rc);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: guest instruction fetch fault gpa=%lx pc=%lx rc=%d\n",
+                   (unsigned long)gpage, (unsigned long)vcpu->pc, rc);
         hyp_vcpu_record_fault(vcpu, scause, gpage, htval);
         return 0;
     }
@@ -354,9 +354,9 @@ static int hyp_guest_mem_fault(hyp_vcpu_t *vcpu, uint64_t scause,
 
         uint32_t raw = 0;
         hyp_guest_read_insn(vcpu, &raw);
-        kerr("hyp: undecodable guest access at pc=%lx (insn=%x%s)\n",
-             (unsigned long)vcpu->pc, raw,
-             (raw & 3) == 3 ? "" : " rvc");
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: undecodable guest access at pc=%lx (insn=%x%s)\n",
+                   (unsigned long)vcpu->pc, raw,
+                   (raw & 3) == 3 ? "" : " rvc");
         hyp_vcpu_record_fault(vcpu, scause, gpage, htval);
         return 0;
     }
@@ -366,16 +366,16 @@ static int hyp_guest_mem_fault(hyp_vcpu_t *vcpu, uint64_t scause,
     if (rc == 0)
         return 1;
     if (rc != -EFAULT) {
-        kerr("hyp: guest RAM fill gpa=%lx pc=%lx rc=%d\n",
-             (unsigned long)gpage, (unsigned long)vcpu->pc, rc);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: guest RAM fill gpa=%lx pc=%lx rc=%d\n",
+                   (unsigned long)gpage, (unsigned long)vcpu->pc, rc);
         hyp_vcpu_record_fault(vcpu, scause, gpa, htval);
         return 0;
     }
 
     if (a.fp) {
-        kerr("hyp: guest FP %s to MMIO gpa=%lx pc=%lx\n",
-             a.store ? "store" : "load", (unsigned long)gpa,
-             (unsigned long)vcpu->pc);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: guest FP %s to MMIO gpa=%lx pc=%lx\n",
+                   a.store ? "store" : "load", (unsigned long)gpa,
+                   (unsigned long)vcpu->pc);
         hyp_vcpu_record_fault(vcpu, scause, gpa, htval);
         return 0;
     }
@@ -384,8 +384,8 @@ static int hyp_guest_mem_fault(hyp_vcpu_t *vcpu, uint64_t scause,
     int io = hyp_dev_mmio(vcpu->vm, gpa, a.store, &value, a.len);
     if (io == -EAGAIN) { vcpu->exit = HYP_EXIT_YIELD; return 0; }
     if (io <= 0) {
-        kerr("hyp: no device for guest %s of %d byte(s) at gpa=%lx\n",
-             a.store ? "store" : "load", a.len, (unsigned long)gpa);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: no device for guest %s of %d byte(s) at gpa=%lx\n",
+                   a.store ? "store" : "load", a.len, (unsigned long)gpa);
         hyp_vcpu_record_fault(vcpu, scause, gpa, htval);
         return 0;
     }
@@ -451,8 +451,8 @@ static int hyp_emulate_virt_inst(hyp_vcpu_t *vcpu, uint64_t stval)
         }
         if (imm == 0 || imm == 1)
             return -1;
-        kerr("hyp: guest virtual instruction %08lx is not a SYSTEM CSR op "
-             "this slice emulates\n", (unsigned long)insn);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: guest virtual instruction %08lx is not a SYSTEM CSR op "
+                   "this slice emulates\n", (unsigned long)insn);
         return -1;
     }
 
@@ -488,8 +488,8 @@ static int hyp_emulate_virt_inst(hyp_vcpu_t *vcpu, uint64_t stval)
         hyp_arch_vstimecmp_set(next);
     } else {
 
-        kerr("hyp: guest virtual instruction wrote CSR 0x%03x, which this "
-             "slice does not emulate\n", csr);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: guest virtual instruction wrote CSR 0x%03x, which this "
+                   "slice does not emulate\n", csr);
         return -1;
     }
 
@@ -521,10 +521,10 @@ int hyp_vcpu_handle_trap(hyp_vcpu_t *vcpu, void *trap_frame,
                   cause != HYP_SCAUSE_ECALL_VS);
 
     if (traced && vcpu->trap_seen < HYP_TRAP_TRACE_HEAD) {
-        kerr("hyp: trap #%lu scause=%lx pc=%lx stval=%lx htval=%lx\n",
-             (unsigned long)vcpu->trap_seen, (unsigned long)scause,
-             (unsigned long)vcpu->pc, (unsigned long)stval,
-             (unsigned long)htval);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: trap #%lu scause=%lx pc=%lx stval=%lx htval=%lx\n",
+                   (unsigned long)vcpu->trap_seen, (unsigned long)scause,
+                   (unsigned long)vcpu->pc, (unsigned long)stval,
+                   (unsigned long)htval);
     }
     if (traced)
         vcpu->trap_seen++;
@@ -532,9 +532,9 @@ int hyp_vcpu_handle_trap(hyp_vcpu_t *vcpu, void *trap_frame,
     if (traced && vcpu->pc == vcpu->trap_loop_pc &&
         scause == vcpu->trap_loop_scause) {
         if (++vcpu->trap_loop_run == HYP_TRAP_TRACE_REPEAT) {
-            kerr("hyp: trap loop at pc=%lx scause=%lx (%lu traps so far)\n",
-                 (unsigned long)vcpu->pc, (unsigned long)scause,
-                 (unsigned long)vcpu->trap_seen);
+            klog_event(KLOG_ERR, NULL, "[ERR] hyp: trap loop at pc=%lx scause=%lx (%lu traps so far)\n",
+                       (unsigned long)vcpu->pc, (unsigned long)scause,
+                       (unsigned long)vcpu->trap_seen);
         }
     } else {
         vcpu->trap_loop_pc    = vcpu->pc;
@@ -555,9 +555,9 @@ int hyp_vcpu_handle_trap(hyp_vcpu_t *vcpu, void *trap_frame,
         if (hyp_emulate_virt_inst(vcpu, stval) == 0)
             return 1;
 
-        kerr("hyp: guest virtual instruction fault not emulated "
-             "(pc=%lx stval=%lx)\n", (unsigned long)vcpu->pc,
-             (unsigned long)stval);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: guest virtual instruction fault not emulated "
+                   "(pc=%lx stval=%lx)\n", (unsigned long)vcpu->pc,
+                   (unsigned long)stval);
         hyp_vcpu_record_fault(vcpu, scause, stval, htval);
         return 0;
 
@@ -565,14 +565,14 @@ int hyp_vcpu_handle_trap(hyp_vcpu_t *vcpu, void *trap_frame,
     case HYP_SCAUSE_LOAD_PF:
     case HYP_SCAUSE_STORE_PF:
 
-        kerr("hyp: undelegated guest page fault scause=%lu stval=%lx\n",
-             (unsigned long)scause, (unsigned long)stval);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: undelegated guest page fault scause=%lu stval=%lx\n",
+                   (unsigned long)scause, (unsigned long)stval);
         hyp_vcpu_record_fault(vcpu, scause, stval, htval);
         return 0;
 
     default:
-        kerr("hyp: unhandled guest trap scause=%lu stval=%lx\n",
-             (unsigned long)scause, (unsigned long)stval);
+        klog_event(KLOG_ERR, NULL, "[ERR] hyp: unhandled guest trap scause=%lu stval=%lx\n",
+                   (unsigned long)scause, (unsigned long)stval);
         hyp_vcpu_record_fault(vcpu, scause, stval, htval);
         return 0;
     }

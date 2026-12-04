@@ -171,7 +171,7 @@ static int nvme_capability_smoke_test(void)
         nvme_capabilities_supported(0) ||
         nvme_capabilities_supported(page_too_small))
         return -EIO;
-    kinfo("NVME_CAP_SMOKE: PASS\n");
+    klog_event(KLOG_INFO, NULL, "NVME_CAP_SMOKE: PASS\n");
     return 0;
 }
 #endif
@@ -687,8 +687,8 @@ static int nvme_io_smoke_test(device_t *dev, nvme_controller_t *ctrl)
     kfree(read_back);
     kfree(written);
     if (ret == 0)
-        kinfo("NVME_IO_SMOKE: PASS sectors=%lu bytes=%lu\n",
-              (unsigned long)sectors, (unsigned long)bytes);
+        klog_event(KLOG_INFO, NULL, "NVME_IO_SMOKE: PASS sectors=%lu bytes=%lu\n",
+                   (unsigned long)sectors, (unsigned long)bytes);
     return ret;
 }
 #endif
@@ -771,8 +771,8 @@ static int nvme_probe(device_t *dev)
         goto fail;
 #endif
     if (!nvme_capabilities_supported(cap)) {
-        kinfo("[NVME] %s: unsupported command set or memory page size\n",
-              dev->name);
+        klog_event(KLOG_INFO, "NVME", "%s: unsupported command set or memory page size\n",
+                   dev->name);
         return -EOPNOTSUPP;
     }
     ctrl->multiple_command_sets = (cap & NVME_CAP_CSS_CSI) != 0;
@@ -855,14 +855,14 @@ static int nvme_probe(device_t *dev)
             /* Unmask IV0 only after the handler is in place. */
             writel(1U, nvme_reg(ctrl, NVME_REG_INTMC));
         } else {
-            kinfo("[NVME] %s: IRQ %d registration failed; using polling\n",
-                  dev->name, irq);
+            klog_event(KLOG_INFO, "NVME", "%s: IRQ %d registration failed; using polling\n",
+                       dev->name, irq);
         }
     }
     dev->drv_priv = ctrl;
-    kinfo("[NVME] %s ns%u: %lu sectors, sector=%u irq=%d\n", dev->name,
-          ctrl->namespace_id, (unsigned long)ctrl->capacity,
-          ctrl->sector_size, ctrl->irq_registered ? ctrl->irq : -1);
+    klog_event(KLOG_INFO, "NVME", "%s ns%u: %lu sectors, sector=%u irq=%d\n",
+               dev->name, ctrl->namespace_id, (unsigned long)ctrl->capacity,
+               ctrl->sector_size, ctrl->irq_registered ? ctrl->irq : -1);
     return 0;
 
 fail:

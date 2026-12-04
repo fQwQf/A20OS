@@ -12,6 +12,7 @@
 #include "net/stack.h"
 #include "net/profile.h"
 #include "mm/mm.h"
+#include "core/klog.h"
 #include "core/stdio.h"
 #include "core/string.h"
 #include "core/defs.h"
@@ -352,8 +353,8 @@ static int virtio_net_alloc_ring(virtio_net_inst_t *net)
     struct driver_dma_buffer *dma;
     int rc = driver_dma_buffer_create(net->device, size, 4096, &dma);
     if (rc) {
-        kinfo("[VIRTIO-NET%d] no DMA memory for %u-slot rings (%zu bytes): %d\n",
-              net->slot, VIRTIO_NET_QUEUE_SIZE, size, rc);
+        klog_event(KLOG_INFO, NULL, "[VIRTIO-NET%d] no DMA memory for %u-slot rings (%zu bytes): %d\n",
+                   net->slot, VIRTIO_NET_QUEUE_SIZE, size, rc);
         return -1;
     }
     void *raw = driver_dma_buffer_data(dma);
@@ -972,8 +973,8 @@ static int virtio_net_recv_instance(virtio_net_inst_t *net, void *packet,
             net->rx_mrg_frames++;
             if (!net->rx_mrg_reported) {
                 net->rx_mrg_reported = 1;
-                kinfo("[VIRTIO-NET%d] first frame reassembled from %u buffers "
-                      "(rxbuf=%u)\n", net->slot, nbuf, net->rx_buf_size);
+                klog_event(KLOG_INFO, NULL, "[VIRTIO-NET%d] first frame reassembled from %u buffers "
+                           "(rxbuf=%u)\n", net->slot, nbuf, net->rx_buf_size);
             }
         }
     }
@@ -1146,7 +1147,7 @@ static int virtio_net_driver_probe(device_t *dev) {
     } else {
         resource_t *mmio_res = device_get_resource(dev, RES_MMIO, 0);
         if (!mmio_res) {
-            kinfo("[VIRTIO-NET] No MMIO resource for device '%s'\n", dev->name);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "No MMIO resource for device '%s'\n", dev->name);
             return -1;
         }
         net->vt.read32  = virtio_net_mmio_read32;
@@ -1163,14 +1164,14 @@ static int virtio_net_driver_probe(device_t *dev) {
     uint32_t magic = net->vt.read32(&net->vt, VIRTIO_MMIO_MAGIC);
     uint32_t dev_id = net->vt.read32(&net->vt, VIRTIO_MMIO_DEVICE_ID);
     if (magic != 0x74726976 || dev_id != 1) {
-        kinfo("[VIRTIO-NET] Invalid transport for device '%s'\n", dev->name);
+        klog_event(KLOG_INFO, "VIRTIO-NET", "Invalid transport for device '%s'\n", dev->name);
         return -1;
     }
 
     net->transport_live = 1;
     int initialized = virtio_net_init_instance(net);
     if (initialized != 0) {
-        kinfo("[VIRTIO-NET] Init failed for device '%s'\n", dev->name);
+        klog_event(KLOG_INFO, "VIRTIO-NET", "Init failed for device '%s'\n", dev->name);
         return initialized;
     }
 
@@ -1184,7 +1185,7 @@ static int virtio_net_driver_probe(device_t *dev) {
         if (r == 0) {
             msix_vectors = net->vt.msix_vectors;
         } else {
-            kinfo("[VIRTIO-NET] %s: MSI-X unavailable (%d)\n", dev->name, r);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "%s: MSI-X unavailable (%d)\n", dev->name, r);
         }
     }
 
@@ -1202,15 +1203,15 @@ static int virtio_net_driver_probe(device_t *dev) {
              * delivery paths for the same completions. */
             net->vt.irq = -1;
             net->vt.msix_arm(&net->vt);
-            kinfo("[VIRTIO-NET] %s using MSI-X vectors %d..%d\n",
-                  dev->name, net->vt.msix_base,
-                  net->vt.msix_base + msix_vectors - 1);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "%s using MSI-X vectors %d..%d\n",
+                       dev->name, net->vt.msix_base,
+                       net->vt.msix_base + msix_vectors - 1);
         } else {
             for (int i = 0; i < registered; i++)
                 free_irq((uint32_t)(net->vt.msix_base + i), net);
             net->vt.msix_teardown(&net->vt);
-            kinfo("[VIRTIO-NET] %s MSI-X handler registration failed (%d/%d)\n",
-                  dev->name, registered, msix_vectors);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "%s MSI-X handler registration failed (%d/%d)\n",
+                       dev->name, registered, msix_vectors);
         }
     } else if (net->vt.irq >= 0) {
         unsigned long irq_flags = net->vt.shared_irq ? IRQF_SHARED : 0;
@@ -1219,8 +1220,8 @@ static int virtio_net_driver_probe(device_t *dev) {
             net->irq = net->vt.irq;
             net->irq_registered = 1;
         } else {
-            kinfo("[VIRTIO-NET] Failed to register transport IRQ for '%s'; using polling\n",
-                  dev->name);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "Failed to register transport IRQ for '%s'; using polling\n",
+                       dev->name);
             net->vt.irq = -1;
         }
     } else if (dev->bus == &pci_bus) {
@@ -1229,23 +1230,23 @@ static int virtio_net_driver_probe(device_t *dev) {
          * routing, and MSI-X was refused above, so RX/TX stay on the gated
          * polling path.  The legacy IRQ Line register resource is NOT a
          * usable vector on PCI. */
-        kinfo("[VIRTIO-NET] PCI transport using completion polling\n");
+        klog_event(KLOG_INFO, "VIRTIO-NET", "PCI transport using completion polling\n");
     } else if (irq_res) {
         if (request_irq((uint32_t)irq_res->start, virtio_net_irq_handler, 0, net) == 0) {
             net->irq = (int)irq_res->start;
             net->irq_registered = 1;
         } else
-            kinfo("[VIRTIO-NET] Failed to register IRQ %lu for '%s'\n",
-                  (unsigned long)irq_res->start, dev->name);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "Failed to register IRQ %lu for '%s'\n",
+                       (unsigned long)irq_res->start, dev->name);
     } else {
-        kinfo("[VIRTIO-NET] No IRQ resource for device '%s'\n", dev->name);
+        klog_event(KLOG_INFO, "VIRTIO-NET", "No IRQ resource for device '%s'\n", dev->name);
     }
 
     uint64_t publication = spin_lock_irqsave(&g_net_instance_lock);
     __atomic_store_n(&net->published, 1, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_net_instance_lock, publication);
-    kinfo("[VIRTIO-NET] Probed device '%s' (irq=%d msix=%d)\n",
-          dev->name, net->irq_registered ? net->irq : -1, msix_vectors);
+    klog_event(KLOG_INFO, "VIRTIO-NET", "Probed device '%s' (irq=%d msix=%d)\n",
+               dev->name, net->irq_registered ? net->irq : -1, msix_vectors);
     return 0;
 }
 

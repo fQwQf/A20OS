@@ -68,8 +68,8 @@ static volatile uint8_t *map_region(struct wcn_probe_state *probe, enum wcn_regi
         const resource_t *res = &wcn_resources[region];
         int rc = device_map_resource_exclusive(probe->dev, res, &address);
         if (rc)
-            kwarn("[SURFACE-WCN] Cannot map %s at 0x%lx (%d)\n",
-                  res->name, (unsigned long)res->start, rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "Cannot map %s at 0x%lx (%d)\n",
+                       res->name, (unsigned long)res->start, rc);
         else
             probe->base[region] = address;
     }
@@ -96,14 +96,15 @@ static bool pcie_dma_blocked(struct wcn_probe_state *probe, unsigned bus)
         read_register(probe, PCIE_SMMU_CR0ACK, &cr0) ||
         read_register(probe, PCIE_SMMU_GBPA, &gbpa) ||
         read_register(probe, PCIE_SMMU_STRTAB_CFG, &strtab)) {
-        kinfo("[SURFACE-WCN] PCIe SMMUv3 registers unavailable\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe SMMUv3 registers unavailable\n");
         return false;
     }
     /* The live Romulus device tree gives PCIe4 an iommu-map base of
      * 0x40000. The WLAN requester is function 0, device 0 on this bus. */
     unsigned sid = 0x40000U + (bus << 8);
-    kinfo("[SURFACE-WCN] PCIe SMMUv3 SID=0x%x IDR0=0x%x IDR1=0x%x CR0ACK=0x%x GBPA=0x%x STRTAB_CFG=0x%x\n",
-          sid, id0, id1, cr0, gbpa, strtab);
+    klog_event(KLOG_INFO, "SURFACE-WCN",
+               "PCIe SMMUv3 SID=0x%x IDR0=0x%x IDR1=0x%x CR0ACK=0x%x GBPA=0x%x STRTAB_CFG=0x%x\n",
+               sid, id0, id1, cr0, gbpa, strtab);
     /* Before reviving a dropped link, ensure a previously armed endpoint
      * cannot resume DMA from stale firmware configuration. */
     return !(cr0 & SMMUV3_ENABLED) &&
@@ -116,12 +117,12 @@ static bool pcie_controller_ready(struct wcn_probe_state *probe)
     if (read_register(probe, PCIE_RESET, &reset) ||
         read_register(probe, PCIE_POWER, &power) ||
         read_register(probe, PCIE_CFG_AHB, &ahb)) {
-        kinfo("[SURFACE-WCN] PCIe4 power/clock status unavailable\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 power/clock status unavailable\n");
         return false;
     }
     if ((reset & 1U) || !(power & GCC_GDSC_POWER_UP) || (ahb & GCC_CLK_OFF)) {
-        kinfo("[SURFACE-WCN] PCIe4 inactive: BCR=0x%x CFG_GDSCR=0x%x AHB=0x%x\n",
-              reset, power, ahb);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 inactive: BCR=0x%x CFG_GDSCR=0x%x AHB=0x%x\n",
+                   reset, power, ahb);
         return false;
     }
     return true;
@@ -156,27 +157,27 @@ static void probe_wifi(struct wcn_probe_state *probe, struct wcn7850_bus *pcie, 
     uint32_t root, status, buses;
     int rc = read_register(probe, PCIE_ROOT_ID, &root);
     if (rc) {
-        kinfo("[SURFACE-WCN] PCIe4 DBI ID read failed (%d)\n", rc);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 DBI ID read failed (%d)\n", rc);
         return;
     }
     if (root != PCIE4_ROOT_ID) {
-        kinfo("[SURFACE-WCN] PCIe4 unexpected DBI ID 0x%08x\n", root);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 unexpected DBI ID 0x%08x\n", root);
         return;
     }
     rc = read_register(probe, PCIE_LINK, &status);
     if (rc) {
-        kinfo("[SURFACE-WCN] PCIe4 DEBUG1 read failed (%d)\n", rc);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 DEBUG1 read failed (%d)\n", rc);
     } else {
-        kinfo("[SURFACE-WCN] PCIe4 root=%x:%x link=%s (DEBUG1=0x%x)\n",
-              root & 0xffffU, root >> 16,
-              (status & (PCIE_LINK_UP | PCIE_LINK_TRAINING)) == PCIE_LINK_UP ? "up" : "down",
-              status);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 root=%x:%x link=%s (DEBUG1=0x%x)\n",
+                   root & 0xffffU, root >> 16,
+                   (status & (PCIE_LINK_UP | PCIE_LINK_TRAINING)) == PCIE_LINK_UP ? "up" : "down",
+                   status);
     }
     unsigned bus = 1;
     if (!read_register(probe, PCIE_BUS_NUMBERS, &buses)) {
         unsigned secondary = (buses >> 8) & 0xffU;
-        kinfo("[SURFACE-WCN] PCIe4 bridge buses primary=%u secondary=%u subordinate=%u\n",
-              buses & 0xffU, secondary, (buses >> 16) & 0xffU);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 bridge buses primary=%u secondary=%u subordinate=%u\n",
+                   buses & 0xffU, secondary, (buses >> 16) & 0xffU);
         if (secondary)
             bus = secondary;
     }
@@ -185,38 +186,38 @@ static void probe_wifi(struct wcn_probe_state *probe, struct wcn7850_bus *pcie, 
     bool dma_blocked = pcie_dma_blocked(probe, bus);
 
     if (map_port(probe, pcie)) {
-        kwarn("[SURFACE-WCN] PCIe4 resource mapping failed\n");
+        klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 resource mapping failed\n");
         return;
     }
     if (dma_blocked)
         map_phy(probe, pcie);
     rc = surface_wcn_pcie_probe(pcie);
     if (rc)
-        kinfo("[SURFACE-WCN] WLAN transport probe ended (%d)\n", rc);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WLAN transport probe ended (%d)\n", rc);
 }
 
 static void report_bluetooth(struct wcn_probe_state *probe)
 {
     uint32_t clock;
     if (read_register(probe, UART_CLOCK, &clock)) {
-        kinfo("[SURFACE-WCN] Bluetooth UART14 clock status unavailable\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "Bluetooth UART14 clock status unavailable\n");
         return;
     }
     if (clock & GCC_CLK_OFF) {
-        kinfo("[SURFACE-WCN] Bluetooth UART14 clock inactive (CBCR=0x%x)\n", clock);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "Bluetooth UART14 clock inactive (CBCR=0x%x)\n", clock);
         return;
     }
 
     uint32_t revision, interface;
     if (read_register(probe, UART_PROTOCOL, &revision) ||
         read_register(probe, UART_INTERFACE, &interface)) {
-        kinfo("[SURFACE-WCN] Bluetooth UART14 GENI status unavailable\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "Bluetooth UART14 GENI status unavailable\n");
         return;
     }
     unsigned protocol = (revision >> 8) & 0xff;
-    kinfo("[SURFACE-WCN] Bluetooth UART14 protocol=%u FIFO=%s (FW=0x%x)\n",
-          protocol, protocol == GENI_UART_PROTOCOL && !(interface & 1) ? "available" : "unavailable",
-          revision);
+    klog_event(KLOG_INFO, "SURFACE-WCN", "Bluetooth UART14 protocol=%u FIFO=%s (FW=0x%x)\n",
+               protocol, protocol == GENI_UART_PROTOCOL && !(interface & 1) ? "available" : "unavailable",
+               revision);
 }
 
 static int gpio_write_checked(volatile uint8_t *reg, uint32_t value, uint32_t mask)
@@ -302,7 +303,7 @@ static int wifi_power_on(struct surface_wcn_state *state)
     if (!rc) {
         udelay(1000); /* qcom-pcie waits after both PERST# edges. */
         state->port.cold_endpoint = true;
-        kinfo("[SURFACE-WCN] WLAN rails and PERST# sequenced\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "WLAN rails and PERST# sequenced\n");
     }
     return rc;
 }
@@ -325,7 +326,8 @@ static int wifi_stop(struct surface_wcn_state *state)
         if (!reset)
             reset = surface_wcn_pcie_restore_after_perst(&state->port);
         if (reset)
-            kwarn("[SURFACE-WCN] PCIe4 stop failed (%d), PERST# recovery failed (%d)\n", rc, reset);
+            klog_event(KLOG_WARN, "SURFACE-WCN",
+                       "PCIe4 stop failed (%d), PERST# recovery failed (%d)\n", rc, reset);
         rc = reset;
     } else if (!rc && state->perst.changed) {
         rc = gpio_drive(&state->perst, false);
@@ -382,20 +384,20 @@ static int load_wifi_images(struct surface_wcn_state *state)
             rc = driver_firmware_source_open_directory(
                 "/extra/lib/firmware/ath12k/WCN7850/hw2.0", &source);
             if (rc) {
-                kwarn("[SURFACE-WCN] cannot open WCN7850 firmware directory (%d)\n", rc);
+                klog_event(KLOG_WARN, "SURFACE-WCN", "cannot open WCN7850 firmware directory (%d)\n", rc);
                 break;
             }
         }
         rc = driver_firmware_load(source, files[i].name, files[i].limit, files[i].image);
         if (rc) {
-            kwarn("[SURFACE-WCN] cannot load %s (%d)\n", files[i].name, rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "cannot load %s (%d)\n", files[i].name, rc);
             break;
         }
     }
     if (source) {
         driver_firmware_source_put(source);
         if (!rc)
-            kinfo("[SURFACE-WCN] loaded AMSS, M3, board data and PCIe PHY table\n");
+            klog_event(KLOG_INFO, "SURFACE-WCN", "loaded AMSS, M3, board data and PCIe PHY table\n");
     }
     return rc;
 }
@@ -413,17 +415,18 @@ static void wifi_start_work(void *context)
          * reset erases the evidence of the last station submission. */
         int snapshot = surface_wcn_pcie_inspect_mhi(state->port.bar, NULL);
         if (snapshot)
-            kwarn("[SURFACE-WCN] station shutdown MHI snapshot failed (%d)\n", snapshot);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "station shutdown MHI snapshot failed (%d)\n", snapshot);
         if (state->radio.htc.wmi_blocked)
-            kwarn("[SURFACE-WCN] WMI blocked at shutdown: credits_returned=%u HTT_probe_sent=%u reply=%u probe_error=%d MSI_seen=0x%x\n",
-                  state->radio.htc.returned_credits, state->radio.htt.probe_sent, state->radio.htt.probe_answered,
-                  state->radio.htt.probe_error, state->port.observed_msi);
+            klog_event(KLOG_WARN, "SURFACE-WCN",
+                       "WMI blocked at shutdown: credits_returned=%u HTT_probe_sent=%u reply=%u probe_error=%d MSI_seen=0x%x\n",
+                       state->radio.htc.returned_credits, state->radio.htt.probe_sent, state->radio.htt.probe_answered,
+                       state->radio.htt.probe_error, state->port.observed_msi);
         wcn7850_ce_report_pointers(&state->radio.ce);
         wcn7850_rx_report(&state->radio.rx);
         stage = "station shutdown";
         rc = wifi_stop(state);
         if (rc) {
-            kwarn("[SURFACE-WCN] restart refused: DMA shutdown failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "restart refused: DMA shutdown failed (%d)\n", rc);
             return;
         }
         state->restarting = true;
@@ -439,7 +442,7 @@ static void wifi_start_work(void *context)
         }
         if (rc) goto done;
         wifi_new_generation(state);
-        kinfo("[SURFACE-WCN] starting a fresh station generation\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "starting a fresh station generation\n");
     }
     if (state->booted) {
         rc = wcn7850_runtime_poll(&state->radio, &stage);
@@ -488,12 +491,13 @@ static void wifi_start_work(void *context)
     }
 done:
     if (rc) {
-        kwarn("[SURFACE-WCN] %s failed (%d)\n", stage, rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "%s failed (%d)\n", stage, rc);
         wcn7850_ce_report_pointers(&state->radio.ce);
         wcn7850_rx_report(&state->radio.rx);
         int cleanup = wifi_stop(state);
         if (cleanup)
-            kwarn("[SURFACE-WCN] retained hardware resources after shutdown error (%d)\n", cleanup);
+            klog_event(KLOG_WARN, "SURFACE-WCN",
+                       "retained hardware resources after shutdown error (%d)\n", cleanup);
         if (cleanup || state->platform.power.poisoned ||
             ++state->radio.recovery_attempts > 3)
             return;
@@ -503,7 +507,7 @@ done:
     if (!__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE)) {
         int scheduled = driver_work_schedule(state->work, timer_get_ticks() + MS_TO_TICKS(delay_ms));
         if (scheduled < 0)
-            kwarn("[SURFACE-WCN] IPCR poll scheduling failed (%d)\n", scheduled);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "IPCR poll scheduling failed (%d)\n", scheduled);
     }
 }
 
@@ -623,10 +627,10 @@ static int wcn_probe(device_t *dev)
     bool powered = false;
     if (read_register(&probe, RAIL_LEVEL, &rail) || read_register(&probe, BT_LEVEL, &bt) ||
         read_register(&probe, WLAN_LEVEL, &wlan) || read_register(&probe, PERST_LEVEL, &perst)) {
-        kinfo("[SURFACE-WCN] radio GPIO levels unavailable\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "radio GPIO levels unavailable\n");
     } else {
-        kinfo("[SURFACE-WCN] GPIO levels: 3V3_EN=%u BT_EN=%u WLAN_EN=%u PERST_N=%u\n",
-              rail & GPIO_IN, bt & GPIO_IN, wlan & GPIO_IN, perst & GPIO_IN);
+        klog_event(KLOG_INFO, "SURFACE-WCN", "GPIO levels: 3V3_EN=%u BT_EN=%u WLAN_EN=%u PERST_N=%u\n",
+                   rail & GPIO_IN, bt & GPIO_IN, wlan & GPIO_IN, perst & GPIO_IN);
         powered = (rail & wlan & perst & GPIO_IN) != 0;
     }
     report_bluetooth(&probe);
@@ -642,7 +646,7 @@ static int wcn_probe(device_t *dev)
             return rc;
         rc = wifi_prepare_boot(&probe, state);
         if (rc)
-            kwarn("[SURFACE-WCN] Wi-Fi boot prerequisites failed (%d)\n", rc);
+            klog_event(KLOG_WARN, "SURFACE-WCN", "Wi-Fi boot prerequisites failed (%d)\n", rc);
         return rc;
     }
     probe_wifi(&probe, &state->port, powered);

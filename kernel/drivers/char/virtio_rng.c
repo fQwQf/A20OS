@@ -517,8 +517,8 @@ static int vrng_init_transport(device_t *dev, const virtio_transport_t *vt_in,
                         p) == 0) {
             p->irq_registered = 1;
         } else {
-            kinfo("[VRNG] INTx %d unavailable, entropy falls back to "
-                  "read/poll\n", p->vt.irq);
+            klog_event(KLOG_INFO, "VRNG", "INTx %d unavailable, entropy falls back to "
+                       "read/poll\n", p->vt.irq);
             p->vt.irq = -1;
         }
     }
@@ -535,7 +535,7 @@ static int vrng_init_transport(device_t *dev, const virtio_transport_t *vt_in,
     mb();
     __atomic_store_n(&p->valid, 1, __ATOMIC_RELEASE);
 
-    kinfo("[VRNG] virtio-rng ready (irq=%d, /dev/hwrng)\n", p->vt.irq);
+    klog_event(KLOG_INFO, "VRNG", "virtio-rng ready (irq=%d, /dev/hwrng)\n", p->vt.irq);
     return 0;
 }
 

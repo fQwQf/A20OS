@@ -1489,12 +1489,12 @@ static int procfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
             break;
         }
         if (cmd != 'c') {
-            kerr("sysrq: unsupported command '%c' (only 'c' = crash)\n",
-                 cmd ? cmd : '?');
+            klog_event(KLOG_ERR, NULL, "[ERR] sysrq: unsupported command '%c' (only 'c' = crash)\n",
+                       cmd ? cmd : '?');
             return -EINVAL;
         }
-        kerr("sysrq: crash triggered via /proc/sysrq-trigger by pid=%d\n",
-             cur ? cur->pid : -1);
+        klog_event(KLOG_ERR, NULL, "[ERR] sysrq: crash triggered via /proc/sysrq-trigger by pid=%d\n",
+                   cur ? cur->pid : -1);
         panic("sysrq: deliberate crash requested by pid=%d",
               cur ? cur->pid : -1);
     }

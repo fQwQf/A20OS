@@ -21,8 +21,8 @@ static int poll(volatile uint8_t *r,uint32_t mask,uint32_t want,unsigned us)
         if(rc || (v&mask)==want) return rc;
         udelay(10);
     }
-    kwarn("[SURFACE-WCN] PCIe4 wait: reg=0x%lx mask=0x%x want=0x%x read=0x%x\n",
-          (unsigned long)(uintptr_t)r, mask, want, v);
+    klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 wait: reg=0x%lx mask=0x%x want=0x%x read=0x%x\n",
+               (unsigned long)(uintptr_t)r, mask, want, v);
     return -ETIMEDOUT;
 }
 
@@ -44,7 +44,7 @@ static int recover_flush(struct surface_wcn_platform *p)
     if (!rc)
         rc = poll(parf + SURFACE_WCN_PCIE_LTSSM, SURFACE_WCN_PCIE_FLUSH_MODE, 0, 100);
     if (!rc)
-        kinfo("[SURFACE-WCN] PCIe4 drained inherited flush, resetting root and PHY\n");
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 drained inherited flush, resetting root and PHY\n");
     return rc;
 }
 
@@ -63,8 +63,8 @@ static int wait_branch(volatile uint8_t *reg, bool has_hwcg)
             return 0;
         udelay(1);
     }
-    kwarn("[SURFACE-WCN] PCIe4 clock branch 0x%lx did not enable: CBCR=0x%x\n",
-          (unsigned long)(uintptr_t)reg, value);
+    klog_event(KLOG_WARN, "SURFACE-WCN", "PCIe4 clock branch 0x%lx did not enable: CBCR=0x%x\n",
+               (unsigned long)(uintptr_t)reg, value);
     return -ETIMEDOUT;
 }
 static int update(volatile uint8_t *r,uint32_t mask,uint32_t value)
@@ -270,7 +270,7 @@ int surface_wcn_platform_start(struct surface_wcn_platform *p)
     if(!rc)rc=update(phy+0x244,3,3);
     if(!rc)udelay(1000);
     if(!rc)rc=poll(phy+0x214,1U<<6,0,10000);
-    if(!rc){p->ready=true;kinfo("[SURFACE-WCN] PCIe4 clocks and gen3x2 PHY ready after reset\n");}
+    if(!rc){p->ready=true;klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 clocks and gen3x2 PHY ready after reset\n");}
     return rc;
 }
 int surface_wcn_platform_stop(struct surface_wcn_platform *p)

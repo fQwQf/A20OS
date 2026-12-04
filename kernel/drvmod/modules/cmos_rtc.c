@@ -1,5 +1,6 @@
 /* Module metadata/entry only; implementation lives in drivers/rtc/cmos_rtc.c. */
 #include "drvmod/drvmod.h"
+#include "core/klog.h"
 #include "drivers/core/driver_register.h"
 #include "drivers/rtc/cmos_rtc.h"
 
@@ -15,7 +16,7 @@ A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE,
 #define DRIVER_REGISTER(drv) \
     uintptr_t DriverEntry(void) { \
         int r = drv_driver_register(&(drv)); \
-        drv_log("[CMOS-RTC] driver registered in core: %d\n", r); \
+        klog_event(KLOG_INFO, "CMOS-RTC", "driver registered in core: %d\n", r); \
         return r == 0 ? 0 : 1; \
     }
 

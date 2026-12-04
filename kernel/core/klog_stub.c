@@ -49,6 +49,12 @@ void klog_emit_text(int level, const char *msg, size_t length) {
 void klog_write(const char *format, ...) { (void)format; }
 int klog_write_ex(int level, const char *format, ...) { (void)level; (void)format; return 0; }
 int klog_record_only(int level, const char *format, ...) { (void)level; (void)format; return 0; }
+int klog_event_write(int level, const char *facility, const char *format, ...) {
+    (void)level;
+    (void)facility;
+    (void)format;
+    return 0;
+}
 void klog_write_raw(const char *buf, size_t length) { klog_emit_text(KLOG_INFO, buf, length); }
 int klog_read(char *buf, size_t size, size_t *pos) { (void)buf; (void)size; (void)pos; return 0; }
 void klog_clear(void) {}

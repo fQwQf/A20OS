@@ -47,9 +47,9 @@ static void drvmod_arena_init(void)
     uintptr_t span = DRVMOD_ARENA_UNIT_BYTES;
 
     if (end < start + (uintptr_t)DRVMOD_ARENA_UNITS * span) {
-        kerr("[DRVMOD] arena too small: %lx..%lx need %lu\n",
-             (unsigned long)start, (unsigned long)end,
-             (unsigned long)((uintptr_t)DRVMOD_ARENA_UNITS * span));
+        klog_event(KLOG_ERR, "DRVMOD", "arena too small: %lx..%lx need %lu\n",
+                   (unsigned long)start, (unsigned long)end,
+                   (unsigned long)((uintptr_t)DRVMOD_ARENA_UNITS * span));
         return;
     }
     memset(drvmod_arena_used, 0, sizeof(drvmod_arena_used));

@@ -50,9 +50,9 @@ static uint64_t *x86_kwx_split_pmd(vaddr_t va)
 {
     uint64_t *pd = x86_kwx_pd(va);
     if (!pd) {
-        kerr("[KWX] split_pmd: no PD for va=0x%lx vpn2=%u pdpt=0x%lx\n",
-             (unsigned long)va, arch_pt_vpn(va, 2),
-             (unsigned long)boot_pdpt_hh[arch_pt_vpn(va, 2)]);
+        klog_event(KLOG_ERR, "KWX", "split_pmd: no PD for va=0x%lx vpn2=%u pdpt=0x%lx\n",
+                   (unsigned long)va, arch_pt_vpn(va, 2),
+                   (unsigned long)boot_pdpt_hh[arch_pt_vpn(va, 2)]);
         return NULL;
     }
     uint64_t *slot = &pd[arch_pt_vpn(va, 1)];
@@ -60,14 +60,14 @@ static uint64_t *x86_kwx_split_pmd(vaddr_t va)
     if ((e & PTE_V) && !(e & PTE_PS))
         return arch_pte_to_ptr(e);
     if (!(e & PTE_V)) {
-        kerr("[KWX] split_pmd: hole at va=0x%lx vpn1=%u pmd=0x%lx\n",
-             (unsigned long)va, arch_pt_vpn(va, 1), (unsigned long)e);
+        klog_event(KLOG_ERR, "KWX", "split_pmd: hole at va=0x%lx vpn1=%u pmd=0x%lx\n",
+                   (unsigned long)va, arch_pt_vpn(va, 1), (unsigned long)e);
         return NULL;
     }
     uint64_t *pt = frame_alloc();
     if (!pt) {
-        kerr("[KWX] split_pmd: frame_alloc failed for va=0x%lx pmd=0x%lx\n",
-             (unsigned long)va, (unsigned long)e);
+        klog_event(KLOG_ERR, "KWX", "split_pmd: frame_alloc failed for va=0x%lx pmd=0x%lx\n",
+                   (unsigned long)va, (unsigned long)e);
         return NULL;
     }
     paddr_t base = arch_pte_addr(e);

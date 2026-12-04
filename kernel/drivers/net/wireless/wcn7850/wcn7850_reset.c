@@ -32,7 +32,7 @@ static int read_register(struct wcn7850_bus *p,unsigned offset,uint32_t *v)
     if (!rc && *v == ~0U)
         rc = -EIO;
     if (rc)
-        kwarn("[SURFACE-WCN] chip reset read reg=0x%x rc=%d\n", offset, rc);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "chip reset read reg=0x%x rc=%d\n", offset, rc);
     return rc;
 }
 static int write_checked(struct wcn7850_bus *p,unsigned offset,uint32_t v,uint32_t mask)
@@ -41,8 +41,8 @@ static int write_checked(struct wcn7850_bus *p,unsigned offset,uint32_t v,uint32
     uint32_t actual;
     if(!rc)rc=read_register(p,offset,&actual);
     if (!rc && ((actual ^ v) & mask)) {
-        kwarn("[SURFACE-WCN] chip reset reg=0x%x expected=0x%x mask=0x%x read=0x%x\n",
-              offset, v, mask, actual);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "chip reset reg=0x%x expected=0x%x mask=0x%x read=0x%x\n",
+                   offset, v, mask, actual);
         rc = -EIO;
     }
     return rc;
@@ -97,7 +97,7 @@ int wcn7850_chip_reset(struct wcn7850_bus *p, struct wcn7850_reset *reset)
     rc=read_register(p,CHIP_WARM_ENTRY,&v);
     if(rc)return rc;
     if(v)
-        kwarn("[SURFACE-WCN] warm entry after 10 ms=0x%x; requesting global reset\n", v);
+        klog_event(KLOG_WARN, "SURFACE-WCN", "warm entry after 10 ms=0x%x; requesting global reset\n", v);
     rc=read_register(p,CHIP_RESET_CAUSE,&v);
     if(!rc)rc=read_register(p,CHIP_RESET,&v);
     if(rc)return rc;

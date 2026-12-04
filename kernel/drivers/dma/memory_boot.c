@@ -85,8 +85,8 @@ int driver_memory_protect_boot(void) {
     ret =
         driver_memory_reserve(inventory.ranges, inventory.count, &boot_memory);
     if (!ret)
-        kinfo("DRIVER_MEMORY: protected ram_ranges=%lu firmware_ranges=%lu\n",
-              (unsigned long)ram, (unsigned long)(inventory.count - ram));
+        klog_event(KLOG_INFO, NULL, "DRIVER_MEMORY: protected ram_ranges=%lu firmware_ranges=%lu\n",
+                   (unsigned long)ram, (unsigned long)(inventory.count - ram));
 done:
     kfree(inventory.ranges);
     return ret;

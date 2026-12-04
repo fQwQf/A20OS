@@ -175,7 +175,7 @@ void surface_qspi_power_on(struct surface_qspi *bus)
                                (bus->pin_ctl[0] & ~GPIO_CTL_MASK) | GPIO_OE |
                                    (bus->pin_ctl[0] & (7U << 6)));
     if (rc)
-        kwarn("[SURFACE-QSPI] power GPIO update failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-QSPI", "power GPIO update failed (%d)\n", rc);
 }
 
 bool surface_qspi_attention(const struct surface_qspi *bus)
@@ -188,7 +188,7 @@ void surface_qspi_reset(struct surface_qspi *bus, bool asserted)
 {
     int rc = set_gpio(bus, 8, !asserted);
     if (rc)
-        kwarn("[SURFACE-QSPI] reset GPIO update failed (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-QSPI", "reset GPIO update failed (%d)\n", rc);
 }
 
 static int dma_open(struct qspi_dma *dma, device_t *dev, uint16_t sid,
@@ -257,15 +257,15 @@ int surface_qspi_open(device_t *dev, struct surface_qspi **out)
         void *address;
         int rc = device_map_resource_exclusive(dev, resource, &address);
         if (rc) {
-            kwarn("[SURFACE-QSPI] MMIO %s unavailable (%d)\n",
-                  resource && resource->name ? resource->name : "resource", rc);
+            klog_event(KLOG_WARN, "SURFACE-QSPI", "MMIO %s unavailable (%d)\n",
+                       resource && resource->name ? resource->name : "resource", rc);
             return rc;
         }
         *maps[i] = address;
     }
     int rc = acquire_pins(bus, dev);
     if (rc) {
-        kwarn("[SURFACE-QSPI] pin provider unavailable (%d)\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-QSPI", "pin provider unavailable (%d)\n", rc);
         return rc;
     }
     const char *stage = "clock voting";
@@ -298,10 +298,10 @@ int surface_qspi_open(device_t *dev, struct surface_qspi **out)
         rc = configure_pins(bus);
     }
     if (rc)
-        kwarn("[SURFACE-QSPI] %s failed (%d)\n", stage, rc);
+        klog_event(KLOG_WARN, "SURFACE-QSPI", "%s failed (%d)\n", stage, rc);
     else
-        kinfo("[SURFACE-QSPI] QUP2 SE3, GPII %u, clock source %u\n",
-              bus->engine.gpi_index, bus->engine.clk_source);
+        klog_event(KLOG_INFO, "SURFACE-QSPI", "QUP2 SE3, GPII %u, clock source %u\n",
+                   bus->engine.gpi_index, bus->engine.clk_source);
     return rc;
 }
 
@@ -316,7 +316,7 @@ int surface_qspi_close(struct surface_qspi **handle)
     if (!rc)
         rc = dma_close(&bus->rings);
     if (rc) {
-        kwarn("[SURFACE-QSPI] quiesce failed (%d); retaining DMA storage\n", rc);
+        klog_event(KLOG_WARN, "SURFACE-QSPI", "quiesce failed (%d); retaining DMA storage\n", rc);
         return rc;
     }
     if (bus->gpio_owned) {

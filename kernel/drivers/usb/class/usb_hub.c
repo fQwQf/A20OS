@@ -316,8 +316,8 @@ static int usb_hub_probe(device_t *dev)
     };
     r = device_add_remove_prepare(dev, usb_hub_prepare, hub);
     if (r) return r;
-    kinfo("[USB-HUB] hub %04x:%04x: downstream ports=%u status_bytes=%u ss=%u\n",
-          hub_dev->vendor, hub_dev->product, hd->ports, hub->status_bytes, superspeed);
+    klog_event(KLOG_INFO, "USB-HUB", "hub %04x:%04x: downstream ports=%u status_bytes=%u ss=%u\n",
+               hub_dev->vendor, hub_dev->product, hd->ports, hub->status_bytes, superspeed);
 
     for (unsigned port = 1; port <= hd->ports; port++) {
         r = hub_port_feature(hub, port, USB_REQ_SET_FEATURE, USB_FEAT_PORT_POWER);
@@ -354,8 +354,8 @@ static int usb_hub_probe(device_t *dev)
     if (r)
         goto fail;
     dev->drv_priv = hub;
-    kinfo("[USB-HUB] downstream bus live: %u ports behind %04x:%04x\n",
-          hd->ports, hub_dev->vendor, hub_dev->product);
+    klog_event(KLOG_INFO, "USB-HUB", "downstream bus live: %u ports behind %04x:%04x\n",
+               hd->ports, hub_dev->vendor, hub_dev->product);
     return 0;
 
 fail:
