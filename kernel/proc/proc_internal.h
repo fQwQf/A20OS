@@ -2,6 +2,7 @@
 #define _PROC_INTERNAL_H
 
 #include "proc/proc.h"
+#include "proc/debug_regs.h"
 #include "proc/task_lifecycle.h"
 #include "core/lock.h"
 
@@ -240,5 +241,10 @@ typedef struct proc_sched_diag {
 } proc_sched_diag_t;
 
 void proc_sched_diag_snapshot(proc_sched_diag_t *diag);
+
+void arch_ckpt_capture_task_extra(const task_t *t, proc_debug_regs_t *regs);
+int  arch_ckpt_validate_regs(const proc_debug_regs_t *regs);
+void arch_ckpt_restore_task_extra(task_t *t, trap_context_t *trap,
+                                  const proc_debug_regs_t *regs);
 
 #endif
