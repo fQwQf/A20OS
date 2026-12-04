@@ -267,7 +267,7 @@ impl Drop for PagePinGuard {
 pub type CacheGrowFn = extern "C" fn(*mut c_void, c_int) -> c_int;
 pub type CacheEvictFn = extern "C" fn(*mut c_void, *mut *mut c_void) -> *mut PageCachePage;
 pub type CachePressureWritebackFn = extern "C" fn(*mut c_void, usize) -> c_int;
-pub type CachePageZeroFn = extern "C" fn(*mut c_void, *mut PageCachePage);
+pub type CachePageZeroFn = extern "C" fn(*mut c_void, *mut PageCachePage) -> c_int;
 pub type CacheVnodeRefFn = extern "C" fn(*mut c_void, *mut c_void);
 // A null destination checks whether the requested range is already readable.
 pub type FilePageReadCachedFn = extern "C" fn(*mut c_void, usize, *mut u8, usize) -> usize;
@@ -1852,17 +1852,38 @@ pub unsafe extern "C" fn a20_pagecache_get_free_run(
             return selected;
         }
 
+        let mut failed_slot = selected;
         let mut pending = reserved;
         while pending != 0 {
             let slot = pending.trailing_zeros() as usize;
-            zero(context, *pages.add(slot));
+            if zero(context, *pages.add(slot)) < 0 {
+                failed_slot = slot;
+                break;
+            }
             pending &= pending - 1;
         }
 
         let _global = CacheGlobalLockGuard::acquire(context, global_lock, global_unlock);
-        while reserved != 0 {
-            let slot = reserved.trailing_zeros() as usize;
-            reserved &= reserved - 1;
+        for slot in failed_slot..selected {
+            let page = *pages.add(slot);
+            if (reserved & (1u32 << slot)) != 0 {
+                a20_pagecache_free_insert(free_head, page);
+            } else {
+                let _ = a20_pagecache_put(page, bucket_pinned);
+            }
+            *pages.add(slot) = core::ptr::null_mut();
+        }
+        let publish_mask = if failed_slot == 0 {
+            0
+        } else if failed_slot >= u32::BITS as usize {
+            reserved
+        } else {
+            reserved & ((1u32 << failed_slot) - 1)
+        };
+        let mut remaining = publish_mask;
+        while remaining != 0 {
+            let slot = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
             let index = first + slot as u64;
             let hash_idx = hash_index(vn, index) as u32;
             let bucket = bucket_of(hash_idx as usize);
@@ -1876,7 +1897,7 @@ pub unsafe extern "C" fn a20_pagecache_get_free_run(
                 a20_pagecache_free_insert(free_head, page);
             }
         }
-        selected
+        failed_slot
     }
 }
 
@@ -1984,7 +2005,11 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
                 return core::ptr::null_mut();
             }
 
-            zero(context, page);
+            if zero(context, page) < 0 {
+                let _global_guard = CacheGlobalLockGuard::acquire(context, lockg, unlockg);
+                a20_pagecache_free_insert(free_head, page);
+                return core::ptr::null_mut();
+            }
             let mut global_guard = CacheGlobalLockGuard::acquire(context, lockg, unlockg);
             {
                 let mut bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
@@ -3096,7 +3121,7 @@ mod tests {
     extern "C" fn get_bucket_lock(_: *mut c_void, _: u32) -> u64 { 0 }
     extern "C" fn get_bucket_unlock(_: *mut c_void, _: u32, _: u64) {}
     extern "C" fn get_grow(_: *mut c_void, _: c_int) -> c_int { -12 }
-    extern "C" fn get_zero(_: *mut c_void, _: *mut PageCachePage) {}
+    extern "C" fn get_zero(_: *mut c_void, _: *mut PageCachePage) -> c_int { 0 }
     extern "C" fn get_vget(ctx: *mut c_void, _: *mut c_void) {
         unsafe { (*(ctx as *mut GetHarness)).gets += 1; }
     }
@@ -3140,7 +3165,7 @@ mod tests {
         assert!(h.locked);
         h.locked = false;
     }
-    extern "C" fn free_run_zero(ctx: *mut c_void, page: *mut PageCachePage) {
+    extern "C" fn free_run_zero(ctx: *mut c_void, page: *mut PageCachePage) -> c_int {
         unsafe {
             let h = &mut *ctx.cast::<FreeRunHarness>();
             assert!(!h.locked);
@@ -3152,6 +3177,7 @@ mod tests {
                 a20_pagecache_lru_insert_front(h.head, h.racer);
                 *h.valid += 1;
             }
+            0
         }
     }
     extern "C" fn free_run_vget(ctx: *mut c_void, _: *mut c_void) {
@@ -3421,6 +3447,81 @@ mod tests {
             a20_pagecache_write_plan(16384, 4000, 0, 200, &mut idx, &mut off, &mut chunk, &mut fill);
             assert_eq!((idx, off, chunk), (0, 4000, 96));
             assert_eq!(fill, 1);
+        }
+    }
+
+    #[test]
+    fn frame_refill_oom_rolls_back_get_and_free_run() {
+        extern "C" fn fail_zero(_: *mut c_void, _: *mut PageCachePage) -> c_int { -12 }
+        extern "C" fn fail_on_second(ctx: *mut c_void, _: *mut PageCachePage) -> c_int {
+            let calls = unsafe { &mut *ctx.cast::<usize>() };
+            *calls += 1;
+            if *calls >= 2 { -12 } else { 0 }
+        }
+        unsafe {
+            let mut vn = mk_vn();
+            let mut head = mk();
+            let mut tail = mk();
+            head.next = &mut tail;
+            tail.prev = &mut head;
+            let mut hash = vec![core::ptr::null_mut(); PAGE_CACHE_HASH_BUCKETS];
+            let mut dirty = core::ptr::null_mut();
+            let mut dirty_count = 0usize;
+            let mut valid = 0usize;
+            let mut free = core::ptr::null_mut();
+            let mut pins = vec![0usize; PAGE_CACHE_BUCKET_LOCKS * PIN_COUNTER_STRIDE / core::mem::size_of::<usize>()];
+
+            let mut pool = [mk(), mk(), mk()];
+            for p in &mut pool {
+                a20_pagecache_lru_insert_front(&mut head, p);
+                a20_pagecache_free_insert(&mut free, p);
+            }
+            let mut h = GetHarness {
+                head: &mut head, tail: &mut tail, hash: hash.as_mut_ptr(),
+                dirty: &mut dirty, dirty_count: &mut dirty_count, valid: &mut valid,
+                sweeps: 0, limit: 4, writebacks: 0, gets: 0, puts: 0,
+            };
+
+            let got = a20_pagecache_get_transaction(
+                &mut h as *mut _ as *mut c_void, &mut vn, 0, 1,
+                hash.as_mut_ptr(), &mut head, &mut tail, &mut free, &mut dirty,
+                &mut dirty_count, &mut valid, pins.as_mut_ptr(), 16,
+                Some(get_lock), Some(get_unlock), Some(get_bucket_lock), Some(get_bucket_unlock),
+                Some(get_grow), Some(get_evict), Some(get_limit), Some(get_writeback),
+                Some(fail_zero), Some(get_vget), Some(get_vput), Some(reclaimable_yes), Some(scan_stub),
+            );
+            assert!(got.is_null());
+            assert_eq!(valid, 0);
+            assert_eq!(a20_pagecache_pinned_total(pins.as_ptr()), 0);
+
+            // Free run with existing resident page at slot 3 (index 13), free pages at slots 0..2:
+            // first zero succeeds (slot 0), second fails (slot 1) -> returns 1, unpins slot 3,
+            // returns unused reserved pages (slots 1, 2) to free list.
+            let mut res = mk();
+            res.vnode = (&mut vn as *mut VnodeHead).cast();
+            res.index = 13;
+            res.valid = 1;
+            res.uptodate = 1;
+            a20_pagecache_hash_insert(hash.as_mut_ptr(), &mut res);
+            a20_pagecache_mapping_insert(&mut res);
+            a20_pagecache_lru_insert_front(&mut head, &mut res);
+            valid = 1;
+
+            let mut zero_calls = 0usize;
+            let mut pages = [core::ptr::null_mut(); 4];
+            let count = a20_pagecache_get_free_run(
+                (&mut zero_calls as *mut usize).cast(), &mut vn, 10,
+                pages.as_mut_ptr(), pages.len(),
+                hash.as_mut_ptr(), &mut head, &mut free, &mut valid, pins.as_mut_ptr(),
+                get_lock, get_unlock, get_bucket_lock, get_bucket_unlock,
+                fail_on_second, get_vget, None,
+            );
+            assert_eq!(count, 1);
+            assert!(!pages[0].is_null());
+            assert!(pages[1].is_null() && pages[2].is_null() && pages[3].is_null());
+            assert_eq!(a20_pagecache_pinned_total(pins.as_ptr()), 1);
+            assert_eq!(a20_pagecache_put(pages[0], pins.as_mut_ptr()), 1);
+            assert_eq!(a20_pagecache_pinned_total(pins.as_ptr()), 0);
         }
     }
 

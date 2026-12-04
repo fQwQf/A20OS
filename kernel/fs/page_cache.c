@@ -58,7 +58,7 @@ extern page_cache_page_t *a20_pagecache_get_transaction(
     uint64_t (*)(void *, uint32_t), void (*)(void *, uint32_t, uint64_t),
     int (*)(void *, int), page_cache_page_t *(*)(void *, vnode_t **),
     size_t (*)(void *),
-    int (*)(void *, size_t), void (*)(void *, page_cache_page_t *),
+    int (*)(void *, size_t), int (*)(void *, page_cache_page_t *),
     void (*)(void *, void *), void (*)(void *, void *),
     int (*)(uint32_t), void (*)(size_t));
 extern long a20_pagecache_read_transaction(
@@ -157,7 +157,7 @@ extern size_t a20_pagecache_get_free_run(
     page_cache_page_t **, page_cache_page_t *, page_cache_page_t **, size_t *, size_t *,
     uint64_t (*)(void *), void (*)(void *, uint64_t),
     uint64_t (*)(void *, uint32_t), void (*)(void *, uint32_t, uint64_t),
-    void (*)(void *, page_cache_page_t *), void (*)(void *, void *), void (*)(size_t));
+    int (*)(void *, page_cache_page_t *), void (*)(void *, void *), void (*)(size_t));
 extern int a20_pagecache_readahead_transaction(
     void *, page_cache_page_t *, size_t, size_t,
     size_t (*)(void *, uint64_t, page_cache_page_t **, size_t),
@@ -545,8 +545,19 @@ static size_t page_cache_get_sweep_limit(void *ctx)
 }
 static int page_cache_get_pressure_writeback(void *ctx, size_t count)
 { (void)ctx; return page_cache_writeback_some(count); }
-static void page_cache_get_zero(void *ctx, page_cache_page_t *page)
-{ (void)ctx; memset(page->data, 0, PAGE_SIZE); }
+static int page_cache_get_zero(void *ctx, page_cache_page_t *page)
+{
+    (void)ctx;
+    if (page->pfn == PFN_NONE || !page->data) {
+        pfn_t pfn = pfa_alloc_page();
+        if (pfn == PFN_NONE)
+            return -ENOMEM;
+        page->pfn = pfn;
+        page->data = pfn_to_virt(pfn);
+    }
+    memset(page->data, 0, PAGE_SIZE);
+    return 0;
+}
 static void page_cache_get_vnode_get(void *ctx, void *vn)
 { (void)ctx; vnode_get(vn); }
 static void page_cache_get_vnode_put(void *ctx, void *vn)
@@ -607,7 +618,7 @@ void page_cache_mark_dirty(page_cache_page_t *page)
 
 void page_cache_mark_clean(page_cache_page_t *page)
 {
-    if (!page)
+    if (!page || !__atomic_load_n(&page->dirty, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     dirty_remove_locked(page);
@@ -1317,7 +1328,8 @@ void page_cache_update_after_write(vnode_t *vn, uint64_t start,
 
 void page_cache_invalidate(vnode_t *vn)
 {
-    if (!g_initialized || !vn)
+    if (!g_initialized || !vn ||
+        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     size_t detached = a20_pagecache_detach_unpinned_range(
@@ -1331,7 +1343,8 @@ void page_cache_invalidate(vnode_t *vn)
 
 void page_cache_discard_unlinked(vnode_t *vn)
 {
-    if (!g_initialized || !vn)
+    if (!g_initialized || !vn ||
+        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     size_t detached;
@@ -1353,7 +1366,8 @@ void page_cache_discard_unlinked(vnode_t *vn)
 static void page_cache_invalidate_bytes(vnode_t *vn, uint64_t start_byte,
                                         uint64_t end_byte, int mode)
 {
-    if (!g_initialized || !vn || end_byte <= start_byte)
+    if (!g_initialized || !vn || end_byte <= start_byte ||
+        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
         return;
     uint64_t first_idx = start_byte / PAGE_SIZE;
     uint64_t last_idx  = (end_byte - 1) / PAGE_SIZE;
@@ -1380,7 +1394,8 @@ void page_cache_remap_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte)
 void page_cache_invalidate_uptodate_range(vnode_t *vn, uint64_t start_byte,
                                            uint64_t end_byte)
 {
-    if (!g_initialized || !vn || end_byte <= start_byte)
+    if (!g_initialized || !vn || end_byte <= start_byte ||
+        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
         return;
     uint64_t first_idx = start_byte / PAGE_SIZE;
     uint64_t last_idx  = (end_byte - 1) / PAGE_SIZE;
@@ -1396,7 +1411,8 @@ void page_cache_invalidate_uptodate_range(vnode_t *vn, uint64_t start_byte,
 
 void page_cache_truncate(vnode_t *vn, uint64_t new_size)
 {
-    if (!g_initialized || !vn)
+    if (!g_initialized || !vn ||
+        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     size_t detached = a20_pagecache_truncate(
@@ -1417,29 +1433,38 @@ size_t page_cache_drop_clean(void)
     size_t visited = 0;
     int cursor = 0;
     while ((size_t)cursor < g_allocated_pages) {
+        pfn_t freed_pfns[64];
         vnode_t *held[64];
         int held_count = 0;
         uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
         while ((size_t)cursor < g_allocated_pages && held_count < 64) {
             page_cache_page_t *page = page_cache_page_at((size_t)cursor++);
             visited++;
+            pfn_t pfn = page->pfn;
             vnode_t *vn = a20_pagecache_reclaim_clean(
                 page, page_cache_state_bucket_lock, page_cache_state_bucket_unlock,
                 page_cache_state_pfn_reclaimable, g_hash, &g_dirty_pages,
                 &g_dirty_page_count, &g_valid_pages, &g_free_pages,
                 page_cache_state_scan_bridge);
             if (vn) {
-                held[held_count++] = vn;
+                page->pfn = PFN_NONE;
+                page->data = NULL;
+                freed_pfns[held_count] = pfn;
+                held[held_count] = vn;
+                held_count++;
                 dropped++;
             }
         }
         spin_unlock_irqrestore(&g_page_cache_lock, flags);
 
         /* A final vnode_put() may enter the filesystem and acquire sleeping
-         * locks.  Transfer the cache references out of the spinlocked region
-         * before releasing them. */
-        for (int i = 0; i < held_count; i++)
+         * locks, and frame_put() releases the backing page frame.  Transfer both
+         * out of the spinlocked region before releasing them. */
+        for (int i = 0; i < held_count; i++) {
             vnode_put(held[i]);
+            if (freed_pfns[i] != PFN_NONE)
+                frame_put(freed_pfns[i]);
+        }
     }
     page_cache_account_scan(visited);
     return dropped;
