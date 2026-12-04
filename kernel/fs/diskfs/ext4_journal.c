@@ -819,16 +819,16 @@ int ext4_journal_recover(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb)
         j.head = get_be32(j.meta + 88);
         if (j.head < j.first || j.head >= j.maxlen)
             j.head = j.first;
-        printf("[EXT4/JBD2] journal already empty; clearing stale recover flag\n");
+        kdebug("[EXT4/JBD2] journal already empty; clearing stale recover flag\n");
     } else {
-        printf("[EXT4/JBD2] recovery start=%u sequence=%u blocks=%u features=0x%x\n",
+        kdebug("[EXT4/JBD2] recovery start=%u sequence=%u blocks=%u features=0x%x\n",
                j.start, j.sequence, j.maxlen, j.incompat);
         int truncated = 0;
         ret = jbd2_run_pass(&j, JBD2_PASS_SCAN, &truncated);
         if (ret < 0)
             goto out;
         if (truncated)
-            printf("[EXT4/JBD2] log ends in an incomplete transaction; "
+            kdebug("[EXT4/JBD2] log ends in an incomplete transaction; "
                    "discarding it\n");
         if (j.scan_revoke_records) {
             j.revoke_capacity = j.scan_revoke_records;
@@ -851,12 +851,12 @@ int ext4_journal_recover(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb)
              * uncommitted transactions (mark_empty has not run), so the next
              * mount replays them again.  Replay is full-block blind writes,
              * therefore idempotent over any partially flushed prefix. */
-            printf("[EXT4/JBD2] replay flush failed (%d); keeping replayed "
-                   "blocks in cache and deferring journal cleanup\n", ret);
+            kwarn("[EXT4/JBD2] replay flush failed (%d); keeping replayed "
+                  "blocks in cache and deferring journal cleanup\n", ret);
             ret = EXT4_JOURNAL_DEFERRED;
             goto out;
         }
-        printf("[EXT4/JBD2] replay complete transactions=%u blocks=%u "
+        kdebug("[EXT4/JBD2] replay complete transactions=%u blocks=%u "
                "revokes=%u hits=%u head=%u\n",
                j.end_sequence - j.sequence, j.replayed_blocks,
                j.revoke_count, j.revoke_hits, j.head);
@@ -871,7 +871,7 @@ int ext4_journal_recover(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb)
          * succeeded), so the emptied journal superblock may reach the disk
          * at any later time without risking inconsistency.  If it never
          * does, the next mount simply replays the same transactions. */
-        printf("[EXT4/JBD2] mark-empty flush failed (%d); deferring\n", ret);
+        kwarn("[EXT4/JBD2] mark-empty flush failed (%d); deferring\n", ret);
         ret = EXT4_JOURNAL_DEFERRED;
         goto out;
     }
@@ -883,16 +883,16 @@ int ext4_journal_recover(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb)
         /* Worst case on disk: empty journal with the recover flag still
          * set, which the next mount handles through the already-empty
          * path. */
-        printf("[EXT4/JBD2] recover-flag flush failed (%d); deferring\n",
-               ret);
+        kwarn("[EXT4/JBD2] recover-flag flush failed (%d); deferring\n",
+              ret);
         ret = EXT4_JOURNAL_DEFERRED;
         goto out;
     }
-    printf("[EXT4/JBD2] journal marked empty and recover flag cleared\n");
+    kdebug("[EXT4/JBD2] journal marked empty and recover flag cleared\n");
 
 out:
     if (ret < 0)
-        printf("[EXT4/JBD2] recovery failed: %d\n", ret);
+        kerr("[EXT4/JBD2] recovery failed: %d\n", ret);
     if (j.revokes)
         kfree(j.revokes);
     if (j.record_scratch)
@@ -1084,8 +1084,11 @@ static void jbd2_crash_point(ext4_journal_t *ej, const char *point)
 
 static int jbd2_physical_block(jbd2_t *j, uint32_t logical, uint64_t *out)
 {
-    if (logical >= j->maxlen)
+    if (logical >= j->maxlen) {
+        kerr("[EXT4/JBD2] journal logical block out of range logical=%u "
+             "maxlen=%u first=%u\n", logical, j->maxlen, j->first);
         return -EINVAL;
+    }
     uint64_t physical = ext4_block_map(j->fs, &j->journal_inode, logical);
     if (!physical || physical >= j->fs->blocks_count)
         return -EIO;
@@ -1216,7 +1219,7 @@ static int jbd2_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
             /* A transaction that cannot grow is refused rather than silently
              * shrunk: a commit missing a block would replay a filesystem whose
              * inode and bitmap disagree. */
-            printf("[EXT4/JBD2] transaction record failed offset=%llu rc=%d; "
+            kerr("[EXT4/JBD2] transaction record failed offset=%llu rc=%d; "
                    "refusing further writes; retained held pages\n",
                    (unsigned long long)byte_off, ret);
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
@@ -1226,7 +1229,7 @@ static int jbd2_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
 #endif
         }
     } else {
-        printf("[EXT4/JBD2] metadata write failed offset=%llu length=%llu rc=%d; transaction poisoned\n",
+        kerr("[EXT4/JBD2] metadata write failed offset=%llu length=%llu rc=%d; transaction poisoned\n",
                (unsigned long long)byte_off, (unsigned long long)len, ret);
         /* A failed metadata mutation may have left earlier blocks from the
          * same filesystem operation dirty. Do not let a later commit claim a
@@ -1280,7 +1283,7 @@ int ext4_journal_poison(ext4_sb_info_t *fs)
         return -EOPNOTSUPP;
     mutex_lock(&ej->lock);
     if (jbd2_txn_phase(ej) != JBD2_TXN_FAULTED)
-        printf("[EXT4/JBD2] poison caller=%p phase=%u blocks=%u\n",
+        kerr("[EXT4/JBD2] poison caller=%p phase=%u blocks=%u\n",
                __builtin_return_address(0), jbd2_txn_phase(ej), jbd2_txn_count(ej));
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
     int ret = a20_jbd2_txn_poison(ej->txn);
@@ -1308,8 +1311,13 @@ static int jbd2_format_descriptor(ext4_journal_t *ej, uint8_t *descriptor,
         uint64_t target;
         if (jbd2_txn_block(ej, first + i, &target) < 0)
             return -EIO;
-        if (target >= j->fs->blocks_count)
+        if (target >= j->fs->blocks_count) {
+            kerr("[EXT4/JBD2] descriptor target out of range block=%llu "
+                 "blocks=%llu index=%u\n",
+                 (unsigned long long)target,
+                 (unsigned long long)j->fs->blocks_count, i);
             return -EINVAL;
+        }
         uint32_t flags = i ? JBD2_FLAG_SAME_UUID : 0;
         if (i == count - 1)
             flags |= JBD2_FLAG_LAST_TAG;
@@ -1409,8 +1417,11 @@ static int jbd2_write_log_group(ext4_journal_t *ej, uint32_t logical,
     block_dev_t *dev = j->fs->bc ? j->fs->bc->dev : NULL;
     if (!dev || !dev->write_sector)
         return -EIO;
-    if (!count || count > ej->tags_per_descriptor)
+    if (!count || count > ej->tags_per_descriptor) {
+        kerr("[EXT4/JBD2] invalid descriptor count count=%u tags=%u\n",
+             count, ej->tags_per_descriptor);
         return -EINVAL;
+    }
     uint64_t physical;
     int ret = jbd2_physical_block(j, logical, &physical);
     if (ret < 0)
@@ -1559,7 +1570,7 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
      * any other geometry rather than copy a 4 KiB page into every 1 KiB log
      * block and hope the reader notices. */
     if (fs->block_size != 4096) {
-        printf("[EXT4/JBD2] %u-byte filesystem blocks are not supported by "
+        kerr("[EXT4/JBD2] %u-byte filesystem blocks are not supported by "
                "the journal writer\n", fs->block_size);
         ret = -EOPNOTSUPP;
         goto fail;
@@ -1573,7 +1584,7 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
     }
     ret = jbd2_load_superblock(&ej->j);
     if (ret < 0) {
-        printf("[EXT4/JBD2] journal superblock rejected (%d); refusing to "
+        kerr("[EXT4/JBD2] journal superblock rejected (%d); refusing to "
                "mount a filesystem whose log we cannot read\n", ret);
         goto fail;
     }
@@ -1583,7 +1594,7 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
      * cleared after the checkpoint, so a non-empty log here means the image
      * arrived damaged -- mount it read-only rather than writing on top. */
     if (ej->j.start) {
-        printf("[EXT4/JBD2] journal not empty at mount (start=%u) with no "
+        kerr("[EXT4/JBD2] journal not empty at mount (start=%u) with no "
                "recover flag; refusing to mount\n", ej->j.start);
         ret = -EIO;
         goto fail;
@@ -1645,7 +1656,7 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
     ej->enabled = 1;
     fs->journal = ej;
     jbd2_arm_crash_point(ej);
-    printf("[EXT4/JBD2] writer ready: %u log blocks, block %u, head %u, "
+    kdebug("[EXT4/JBD2] writer ready: %u log blocks, block %u, head %u, "
            "sequence %u\n", ej->j.maxlen, ej->j.block_size, ej->head,
            ej->j.sequence);
     return 0;
@@ -1705,10 +1716,10 @@ void ext4_journal_report(ext4_sb_info_t *fs)
 {
     ext4_journal_t *ej = fs ? fs->journal : NULL;
     if (!ej || !ej->enabled) {
-        printf("[EXT4/JBD2] no writable journal on this filesystem\n");
+        kdebug("[EXT4/JBD2] no writable journal on this filesystem\n");
         return;
     }
-    printf("[EXT4/JBD2] commits=%llu blocks=%llu pending=%u head=%u "
+    kdebug("[EXT4/JBD2] commits=%llu blocks=%llu pending=%u head=%u "
            "sequence=%u recover_flag=%d\n",
            (unsigned long long)ej->commits,
            (unsigned long long)ej->committed_blocks, jbd2_txn_count(ej),
@@ -1817,7 +1828,7 @@ static int jbd2_upgrade_clean_unchecked(jbd2_t *j)
     if (!ret)
         ret = bcache_sync_checked(j->fs->bc);
     if (!ret)
-        printf("[EXT4/JBD2] clean empty unchecked journal upgraded to checksum v3\n");
+        kdebug("[EXT4/JBD2] clean empty unchecked journal upgraded to checksum v3\n");
     return ret;
 }
 
@@ -1854,7 +1865,7 @@ int ext4_journal_log_pending(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb,
         if (!ret)
             ret = jbd2_load_superblock(&j);
         if (ret < 0) {
-            printf("[EXT4/JBD2] checksum upgrade failed (%d); refusing mount\n", ret);
+            kerr("[EXT4/JBD2] checksum upgrade failed (%d); refusing mount\n", ret);
             kfree(j.meta);
             return ret;
         }
@@ -1875,7 +1886,7 @@ int ext4_journal_log_pending(ext4_sb_info_t *fs, ext4_superblock_t *disk_sb,
         if (checksum_ok && jbd2_legacy_readonly_allowed(
                 1, compat, incompat, ro_compat, j.meta[80], block_size,
                 maxlen, first, start, fs->block_size, inode_blocks)) {
-            printf("[EXT4/JBD2] clean legacy checksum journal; explicit read-only downgrade\n");
+            kdebug("[EXT4/JBD2] clean legacy checksum journal; explicit read-only downgrade\n");
             kfree(j.meta);
             return EXT4_JOURNAL_READONLY_LEGACY;
         }
@@ -1942,13 +1953,17 @@ static int jbd2_commit_log_locked(ext4_journal_t *ej, uint32_t count,
         int ret = bc->dev->write_sector(bc->dev, 1024 / BCACHE_BLOCK_SIZE,
                                        &ej->recovery_superblock,
                                        sizeof(ej->recovery_superblock) / BCACHE_BLOCK_SIZE);
-        if (ret < 0)
+        if (ret < 0) {
+            kerr("[EXT4/JBD2] commit recovery-superblock failed: %d\n", ret);
             return ret;
+        }
     }
     if (jbd2_crash_armed(ej, "post-recover-flag")) {
         int ret = bcache_sync_journal_data(bc);
-        if (ret < 0)
+        if (ret < 0) {
+            kerr("[EXT4/JBD2] commit crash-sync failed: %d\n", ret);
             return ret;
+        }
         jbd2_crash_point(ej, "post-recover-flag");
     }
 
@@ -1965,8 +1980,11 @@ static int jbd2_commit_log_locked(ext4_journal_t *ej, uint32_t count,
         if (n > ej->tags_per_descriptor)
             n = ej->tags_per_descriptor;
         int wrote = jbd2_write_log_group(ej, log, first, n);
-        if (wrote < 0)
+        if (wrote < 0) {
+            kerr("[EXT4/JBD2] commit log-group failed log=%u first=%u n=%u: %d\n",
+                 log, first, n, wrote);
             return wrote;
+        }
         log = jbd2_advance_n(j, log, n + 1);
         first += n;
     }
@@ -1974,29 +1992,39 @@ static int jbd2_commit_log_locked(ext4_journal_t *ej, uint32_t count,
      * on the current transaction is needed only after a checkpoint. */
     if (!ej->live_blocks) {
         int ret = jbd2_write_journal_superblock(ej, ej->head, j->sequence, ej->head);
-        if (ret < 0)
+        if (ret < 0) {
+            kerr("[EXT4/JBD2] commit journal-superblock failed: %d\n", ret);
             return ret;
+        }
     }
 
     uint64_t ordered_start = ordered_ticks ? timer_get_ticks() : 0;
     int ret = bcache_sync_journal_data(bc);
-    if (ret < 0)
+    if (ret < 0) {
+        kerr("[EXT4/JBD2] commit data-sync failed: %d\n", ret);
         return ret;
+    }
     ej->recovery = JBD2_RECOVERY_ACTIVE;
     if (ordered_ticks)
         *ordered_ticks = timer_get_ticks() - ordered_start;
     jbd2_crash_point(ej, "post-journal");
     ret = jbd2_write_commit(ej, log);
-    if (ret < 0)
+    if (ret < 0) {
+        kerr("[EXT4/JBD2] commit record failed log=%u: %d\n", log, ret);
         return ret;
+    }
     ret = jbd2_direct_flush(j);
-    if (ret < 0)
+    if (ret < 0) {
+        kerr("[EXT4/JBD2] commit flush failed: %d\n", ret);
         return ret;
+    }
 
 #ifdef CONFIG_UFSD_RUST_JBD2_TXN
     ret = a20_jbd2_txn_mark_committed(ej->txn);
-    if (ret < 0)
+    if (ret < 0) {
+        kerr("[EXT4/JBD2] commit mark-committed failed: %d\n", ret);
         return ret;
+    }
 #endif
     ej->live_blocks += log_blocks;
     ej->head = jbd2_advance(j, log);
@@ -2073,7 +2101,7 @@ static int ext4_journal_commit_policy(ext4_sb_info_t *fs, bool closing)
     uint64_t finished = trace_commit ? timer_get_ticks() : 0;
     mutex_unlock(&ej->lock);
     if (trace_commit)
-        printf("[EXT4/JBD2] commit %u: %u metadata blocks, sequence %u->%u, "
+        kdebug("[EXT4/JBD2] commit %u: %u metadata blocks, sequence %u->%u, "
                "head %u; ms ordered=%llu log=%llu checkpoint=%llu finish=%llu\n",
                commits, count, sequence, next_sequence, head,
                (unsigned long long)(ordered_ticks * 1000 / TICKS_PER_SEC),
@@ -2084,7 +2112,7 @@ static int ext4_journal_commit_policy(ext4_sb_info_t *fs, bool closing)
 
 out:
     mutex_unlock(&ej->lock);
-    printf("[EXT4/JBD2] commit failed: %d (transaction stays pending)\n", ret);
+    kerr("[EXT4/JBD2] commit failed: %d (transaction stays pending)\n", ret);
     return ret;
 }
 
