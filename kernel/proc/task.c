@@ -246,7 +246,8 @@ void proc_task_init_base(task_t *t, task_t *parent)
     completion_init(&t->vfork_done);
     t->alarm_expire = 0;
     t->itimer_real_interval = 0;
-    memset(t->itimer_values, 0, sizeof(t->itimer_values));
+    memset(t->cpu_itimers, 0, sizeof(t->cpu_itimers));
+    t->cpu_itimers_armed = 0;
     t->total_time = 0;
     t->utime_ticks = 0;
     t->stime_ticks = 0;
@@ -255,8 +256,11 @@ void proc_task_init_base(task_t *t, task_t *parent)
         timekeeping_get_monotonic(mono);
         t->start_jiffies = mono[0] * 100 + mono[1] / 10000000ULL;
     }
-    t->child_utime = 0;
-    t->child_stime = 0;
+    t->saved_peak_rss = 0;
+    t->cpu_runtime = 0;
+    t->cpu_run_start = 0;
+    t->retired_usage = (proc_usage_t){0};
+    t->children_usage = (proc_usage_t){0};
     t->pgid      = parent ? (parent_pgid > 0 ? parent_pgid : parent->pid) : t->pid;
     t->sid       = parent ? (parent_sid > 0 ? parent_sid : parent->pid) : t->pid;
     t->loginuid  = parent ? parent->loginuid : A20_LOGINUID_UNSET;

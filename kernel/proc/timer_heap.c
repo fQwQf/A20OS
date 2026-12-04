@@ -195,7 +195,7 @@ void proc_wait_timer_snapshot(proc_wait_timer_stats_t *stats)
     stats->violations = rust_stats.violations;
 }
 
-#define SCHED_TICK_INTERVAL       (TICKS_PER_SEC / 100)
+#define SCHED_TICK_INTERVAL       (TICKS_PER_SEC / PROC_ACCOUNT_HZ)
 #define SCHED_MIN_TIMER_INTERVAL  (TICKS_PER_SEC / 10000 ? TICKS_PER_SEC / 10000 : 1)
 
 #ifdef CONFIG_MCU

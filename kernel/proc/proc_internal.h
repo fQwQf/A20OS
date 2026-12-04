@@ -117,6 +117,8 @@ void proc_children_unlink_locked(task_t *t);
 void proc_reparent_task_locked(task_t *new_parent, task_t *t);
 int proc_tg_link_locked(task_t *t);
 void proc_tg_unlink_locked(task_t *t);
+void proc_group_usage_locked(task_t *task, proc_usage_t *self, proc_usage_t *children);
+void proc_usage_add(proc_usage_t *sum, const proc_usage_t *part);
 void proc_tg_leader_ref_release(task_t *t);
 task_t *proc_set_current(task_t *next);
 pt_root_t *proc_kernel_pgdir_shared(void);

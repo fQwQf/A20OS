@@ -104,13 +104,15 @@ static uint64_t timeval_to_ticks(uint64_t sec, uint64_t usec)
  */
 static uint64_t timeval_to_sched_ticks(uint64_t sec, uint64_t usec)
 {
-    return sec * 100ULL + (usec + 9999ULL) / 10000ULL;
+    uint64_t fraction = (usec * PROC_ACCOUNT_HZ + 999999) / 1000000;
+    return sec > (UINT64_MAX - fraction) / PROC_ACCOUNT_HZ ?
+           UINT64_MAX : sec * PROC_ACCOUNT_HZ + fraction;
 }
 
 static void sched_ticks_to_timeval(uint64_t ticks, uint64_t out[2])
 {
-    out[0] = ticks / 100ULL;
-    out[1] = (ticks % 100ULL) * 10000ULL;
+    out[0] = ticks / PROC_ACCOUNT_HZ;
+    out[1] = ticks % PROC_ACCOUNT_HZ * (1000000 / PROC_ACCOUNT_HZ);
 }
 
 static void ticks_to_timeval(uint64_t ticks, uint64_t out[2])
@@ -126,11 +128,11 @@ static int fill_getitimer(task_t *t, int which, uint64_t out[4])
     if (which != 0) {
         /* ITIMER_VIRTUAL/ITIMER_PROF: cpu-time timers driven by the
          * scheduler tick accounting (kernel/proc/timer_posix.c). */
-        uint64_t cpu[2];
-        int r = posix_itimer_get(t, which - 1, cpu);
+        proc_cpu_itimer_t cpu;
+        int r = posix_itimer_exchange(t, which - 1, NULL, &cpu);
         if (r < 0) return r;
-        sched_ticks_to_timeval(cpu[0], out);
-        sched_ticks_to_timeval(cpu[1], out + 2);
+        sched_ticks_to_timeval(cpu.interval, out);
+        sched_ticks_to_timeval(cpu.remaining, out + 2);
         return 0;
     }
 
@@ -173,26 +175,32 @@ int64_t sys_setitimer(int which, const void *new_value, void *old_value)
     if (which < 0 || which >= 3) return -EINVAL;
     task_t *cur = proc_current();
     if (!cur) return -EINVAL;
-    if (old_value) {
-        uint64_t old[4];
-        int r = fill_getitimer(cur, which, old);
-        if (r < 0) return r;
-        int wire_ret = itimerval_to_user(old_value, old);
-        if (wire_ret < 0) return wire_ret;
-    }
-    if (!new_value) return -EFAULT;
-    long wire[4];
+    long wire[4] = {0};
     uint64_t next[4];
-    if (copy_from_user(wire, new_value, sizeof(wire)) < 0) return -EFAULT;
+    if (new_value && copy_from_user(wire, new_value, sizeof(wire)) < 0) return -EFAULT;
     for (int i = 0; i < 4; ++i) next[i] = (uint64_t)(int64_t)wire[i];
     if ((int64_t)next[0] < 0 || (int64_t)next[1] < 0 || next[1] >= 1000000ULL ||
         (int64_t)next[2] < 0 || (int64_t)next[3] < 0 || next[3] >= 1000000ULL) return -EINVAL;
     if (which != 0) {
-        return posix_itimer_set(cur, which - 1,
-                                timeval_to_sched_ticks(next[2], next[3]),
-                                timeval_to_sched_ticks(next[0], next[1]));
+        proc_cpu_itimer_t cpu = {
+            .remaining = timeval_to_sched_ticks(next[2], next[3]),
+            .interval = next[2] || next[3] ? timeval_to_sched_ticks(next[0], next[1]) : 0,
+        };
+        proc_cpu_itimer_t previous;
+        int rc = posix_itimer_exchange(cur, which - 1, &cpu, old_value ? &previous : NULL);
+        if (rc || !old_value) return rc;
+        uint64_t old[4];
+        sched_ticks_to_timeval(previous.interval, old);
+        sched_ticks_to_timeval(previous.remaining, old + 2);
+        return itimerval_to_user(old_value, old);
     }
-    memcpy(cur->itimer_values[which], next, sizeof(next));
+    if (old_value) {
+        uint64_t old[4];
+        int rc = fill_getitimer(cur, which, old);
+        if (rc < 0) return rc;
+        rc = itimerval_to_user(old_value, old);
+        if (rc < 0) return rc;
+    }
     {
         __atomic_store_n(&cur->itimer_real_interval,
                          timeval_to_ticks(next[0], next[1]),
@@ -215,8 +223,6 @@ int64_t sys_alarm(unsigned seconds)
         old = (unsigned)((rem + TICKS_PER_SEC - 1) / TICKS_PER_SEC);
     }
     __atomic_store_n(&cur->itimer_real_interval, 0, __ATOMIC_RELAXED);
-    memset(cur->itimer_values[0], 0, sizeof(cur->itimer_values[0]));
-    cur->itimer_values[0][2] = seconds;
     proc_set_alarm_expire(cur, seconds ? now + (uint64_t)seconds * TICKS_PER_SEC : 0);
     return old;
 }

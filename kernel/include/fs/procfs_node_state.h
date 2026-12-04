@@ -150,7 +150,9 @@
 #define A20_PF_A20_PORTING_REPORT 126
 #define A20_PF_A20_TRACE 127
 #define A20_PF_A20_OBSERVABILITY 128
-#define A20_PF_TYPE_COUNT 129
+#define A20_PF_TID_STAT 129
+#define A20_PF_TID_STATUS 130
+#define A20_PF_TYPE_COUNT 131
 
 /* Probe kinds for a20_procfs_child_node(). */
 #define A20_PROCFS_PROBE_FD_EXISTS 0u
@@ -323,6 +325,10 @@ struct a20_pid_raw {
     uint64_t vmdata_kb;
     uint32_t mls_clearance;
     uint32_t mls_ceiling;
+    int32_t tgid;
+    uint32_t threads;
+    uint64_t minor_faults, child_minor_faults, major_faults, child_major_faults;
+    uint64_t peak_rss_kb, voluntary, involuntary;
 };
 
 struct a20_map_ent {
@@ -436,7 +442,7 @@ struct a20_procfs_gen {
     const char *(*domainname)(void);
     int (*psi_render)(int kind, char *buf, size_t size);
     int (*pidmap)(char *buf, size_t size);
-    int (*pid_raw)(int pid, struct a20_pid_raw *out);
+    int (*pid_raw)(int pid, int thread_only, struct a20_pid_raw *out);
     int (*pid_str)(int pid, int which, char *out, size_t size);
     int (*pid_io)(int pid, struct a20_pid_io_raw *out);
     int (*pid_sessionid)(int pid);

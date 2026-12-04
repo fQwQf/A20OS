@@ -395,6 +395,7 @@ typedef struct mm_struct {
      * two locks stop excluding each other.  The field name says "atomic" so
      * that a plain `->rss` access cannot compile -- see mm_rss_* below. */
     size_t     rss_atomic;
+    size_t     peak_rss_pages;
     size_t     locked_vm;
     uint32_t   def_flags;
     uint8_t    membarrier_registered; /* MEMBARRIER_CMD_REGISTER_* state */
@@ -565,6 +566,12 @@ static inline void mm_rss_sub_clamped(mm_struct_t *mm, size_t pages)
         return;
     size_t cur = __atomic_load_n(&mm->rss_atomic, __ATOMIC_RELAXED);
     for (;;) {
+        /* Save the high-water mark before an RSS decrease. The page-fault
+         * increment path needs only its existing atomic add. */
+        size_t peak = __atomic_load_n(&mm->peak_rss_pages, __ATOMIC_RELAXED);
+        while (cur > peak &&
+               !__atomic_compare_exchange_n(&mm->peak_rss_pages, &peak, cur, 1,
+                                            __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
         size_t next = cur > pages ? cur - pages : 0;
         if (__atomic_compare_exchange_n(&mm->rss_atomic, &cur, next, 1,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
@@ -574,8 +581,11 @@ static inline void mm_rss_sub_clamped(mm_struct_t *mm, size_t pages)
 
 static inline void mm_rss_set(mm_struct_t *mm, size_t v)
 {
-    if (mm)
+    /* Used when initializing a fresh address space, including fork. */
+    if (mm) {
+        __atomic_store_n(&mm->peak_rss_pages, v, __ATOMIC_RELAXED);
         __atomic_store_n(&mm->rss_atomic, v, __ATOMIC_RELEASE);
+    }
 }
 
 /* Acquire: the OOM victim selector reads this under the victim task's
@@ -584,6 +594,15 @@ static inline void mm_rss_set(mm_struct_t *mm, size_t v)
 static inline size_t mm_rss_get(mm_struct_t *mm)
 {
     return mm ? __atomic_load_n(&mm->rss_atomic, __ATOMIC_ACQUIRE) : 0;
+}
+
+static inline size_t mm_peak_rss(mm_struct_t *mm)
+{
+    if (!mm)
+        return 0;
+    size_t current = mm_rss_get(mm);
+    size_t peak = __atomic_load_n(&mm->peak_rss_pages, __ATOMIC_RELAXED);
+    return current > peak ? current : peak;
 }
 
 /* Locked variants: caller must hold mm->lock.  Used by the public wrappers

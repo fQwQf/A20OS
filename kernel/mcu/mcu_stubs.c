@@ -68,7 +68,8 @@ void a20_timer_tick(void) {
  * abi/linux/, so no POSIX timer or ITIMER can ever be armed there. */
 void posix_timer_tick(void) {
 }
-void posix_itimer_cpu_tick(task_t *cur) {
+void posix_itimer_cpu_tick(task_t *cur, int from_user) {
+    (void)from_user;
     (void)cur;
 }
 

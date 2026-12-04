@@ -322,6 +322,9 @@ static void proc_release_exiting_mm(task_t *t)
         spin_unlock_irqrestore(&t->park_lock, mm_swap_flags);
         return;
     }
+    size_t peak = mm_peak_rss(t->mm);
+    if (peak > t->saved_peak_rss)
+        t->saved_peak_rss = peak;
     t->mm = NULL;
     t->pgdir = kernel_pgdir;
     spin_unlock_irqrestore(&t->park_lock, mm_swap_flags);

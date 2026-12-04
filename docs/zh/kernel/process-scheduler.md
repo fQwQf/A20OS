@@ -258,6 +258,14 @@ PID lookup 必须使用 `proc_find_get()`，并以 `proc_put()` 配对。以下�
 
 ## 11. 可观察性与验证
 
+`CLOCK_THREAD_CPUTIME_ID` 以硬件计时器记录线程实际占用 CPU 的时间。读取正在运行的线程时也计入当前时间片。进程 CPU 时钟汇总所有线程，并保留已退出线程的用量。多个线程并行运行时，进程累计的 CPU 时间可以超过同一段墙钟时间。
+
+`getrusage()`、`times()` 和 `/proc/<pid>/stat` 将 CPU 时间按名义 100 Hz 的调度采样拆分为用户态和内核态。短于一个采样周期的操作可能读到零。查看单个线程可读取 `/proc/<pid>/task/<tid>/stat`。Linux `ru_maxrss` 以 KiB 表示这段生命周期内记录到的最大常驻内存。`RUSAGE_CHILDREN` 汇总已回收子进程及其已回收后代，常驻内存取其中的最大值。`waitid(WNOWAIT)` 可以观察同一事件多次，累计值在实际回收时更新一次。
+
+进程内任一线程都可以设置或读取 `ITIMER_VIRTUAL` 和 `ITIMER_PROF`。所有线程的用户态采样都推进前者，用户态及内核态采样都推进后者。设置定时器的线程退出后，仍在运行的同组线程可以触发到期信号。
+
+运行 `make -C user ARCH=aarch64 cpu-accounting-test` 生成 `build/user/aarch64/cpu-accounting-test`。在挂载了 procfs 的 A20OS 客体内运行该程序并传入 `--guest`，会检查多线程记账、等待语义、内存峰值、CPU 定时器、软件 perf 计数，以及 AArch64 QEMU virt 的 vDSO 时钟。
+
 `/proc/a20/task_lifetime` 输出：
 
 - task/ref、PID、runqueue、dispatch/current、wait/wake、timeout 和 zombie 数量；

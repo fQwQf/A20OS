@@ -95,14 +95,19 @@ int64_t sys_perf_event_open(const void *attr, int pid, int cpu,
     if (pid < -1)
         return -EINVAL;
 
-    /* Linux: pid==0 means the calling task, pid==-1 means system-wide. */
-    if (pid == 0) {
-        task_t *cur = proc_current();
-        pid = cur ? cur->pid : -1;
+    task_t *target = NULL;
+    if (pid >= 0) {
+        target = pid ? proc_find_get_user(pid) : proc_get(proc_current());
+        if (!target)
+            return -ESRCH;
+        if (!proc_task_may_access(proc_current(), target)) {
+            proc_put(target);
+            return -EACCES;
+        }
     }
-
-    return perf_event_create_fd(a.config, a.read_format, pid, cpu,
-                                a.sample_period,
-                                (a.flags & PERF_ATTR_DISABLED) ? 1 : 0,
-                                (flags & PERF_FLAG_FD_CLOEXEC) ? 1 : 0);
+    int rc = perf_event_create_fd(a.config, a.read_format, target, cpu,
+                                  a.sample_period, a.flags & PERF_ATTR_DISABLED,
+                                  flags & PERF_FLAG_FD_CLOEXEC);
+    proc_put(target);
+    return rc;
 }

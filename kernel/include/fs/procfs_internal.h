@@ -153,6 +153,8 @@ typedef enum {
     PF_A20_PORTING_REPORT,
     PF_A20_TRACE,
     PF_A20_OBSERVABILITY,
+    PF_TID_STAT,
+    PF_TID_STATUS,
 } pf_type_t;
 
 int generate_pid_maps_alloc(int pid, int smaps, char **buf_out,

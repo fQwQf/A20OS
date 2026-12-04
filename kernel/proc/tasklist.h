@@ -44,6 +44,7 @@ struct task_t *a20_tl_children(const struct task_t *t);
 void        a20_tl_set_children(struct task_t *t, struct task_t *v);
 struct task_t *a20_tl_tg_leader(const struct task_t *t);
 void        a20_tl_set_tg_leader(struct task_t *t, struct task_t *v);
+void        a20_tl_retire_usage(struct task_t *t);
 int         a20_tl_tg_leader_ref_held(const struct task_t *t);
 void        a20_tl_set_tg_leader_ref_held(struct task_t *t, int v);
 

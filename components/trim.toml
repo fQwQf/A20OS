@@ -71,6 +71,7 @@ sources = [
     "kernel/core/runtime.c",
     "kernel/abi/native/sys_runtime.c",
     "kernel/proc/wait.c",
+    "kernel/proc/usage.c",
     "kernel/abi/native/sys_mem_basic.c",
     "kernel/mm/flat_user.c",
     "kernel/abi/native/sys_execution.c",

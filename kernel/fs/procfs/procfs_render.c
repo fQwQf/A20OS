@@ -692,27 +692,39 @@ static int gen_pidmap(char *buf, size_t size)
     return (int)strlen(buf);
 }
 
-static int gen_pid_raw(int pid, struct a20_pid_raw *o)
+static int gen_pid_raw(int pid, int thread_only, struct a20_pid_raw *o)
 {
     task_t *t = proc_find_get(pid);
     if (!t)
         return 0;
     memset(o, 0, sizeof(*o));
-    o->pid = t->pid;
-    o->ppid = t->ppid;
+    pid_namespace_t *ns = pidns_current();
+    uint64_t list_flags = spin_lock_irqsave(&tasklist_lock);
+    o->pid = task_pid_nr_ns(t, ns);
+    o->ppid = task_ppid_nr_ns(t, ns);
+    o->tgid = task_pid_nr_ns(t->tg_leader ? t->tg_leader : t, ns);
+    spin_unlock_irqrestore(&tasklist_lock, list_flags);
     o->pgid = t->pgid;
     o->sid = t->sid;
     snprintf(o->name, sizeof(o->name), "%s", t->name);
     o->state_char = procfs_task_state_char(t);
     snprintf(o->state_text, sizeof(o->state_text), "%s", procfs_task_state_text(t));
-    o->utime_ticks = (uint64_t)t->utime_ticks;
-    o->stime_ticks = (uint64_t)t->stime_ticks;
-    o->child_utime = (int64_t)t->child_utime;
-    o->child_stime = (int64_t)t->child_stime;
+    proc_usage_t self, children;
+    o->threads = proc_task_usage(t, thread_only || proc_task_tgid(t) != t->pid,
+                                 &self, &children);
+    o->minor_faults = self.minor_faults;
+    o->major_faults = self.major_faults;
+    o->child_minor_faults = children.minor_faults;
+    o->child_major_faults = children.major_faults;
+    /* /proc/<pid>/status reports the named task's context switches. */
+    o->voluntary = __atomic_load_n(&t->perf_switches_vol, __ATOMIC_RELAXED);
+    o->involuntary = __atomic_load_n(&t->perf_switches_invol, __ATOMIC_RELAXED);
+    o->utime_ticks = self.user;
+    o->stime_ticks = self.system;
+    o->child_utime = (int64_t)children.user;
+    o->child_stime = (int64_t)children.system;
     o->priority = t->priority;
     o->start_jiffies = (uint64_t)t->start_jiffies;
-    o->vsize = t->mm ? (uint64_t)t->mm->total_vm * PAGE_SIZE : 0;
-    o->rss_pages = (int64_t)mm_rss_get(t->mm);
     proc_task_sched_state_t sched;
     proc_task_sched_state_snapshot(t, &sched);
     o->processor = sched.task_cpu_id;
@@ -739,17 +751,24 @@ static int gen_pid_raw(int pid, struct a20_pid_raw *o)
     for (int i = 0; i < t->cred.ngroups && i < MAX_GROUPS && ng < 64; i++)
         o->groups[ng++] = (int32_t)t->cred.groups[i];
     o->ngroups = ng;
-    if (t->mm) {
-        o->rss_kb = mm_rss_get(t->mm) * PAGE_SIZE / 1024;
-        o->vmlck_kb = t->mm->locked_vm / 1024;
+    mm_struct_t *mm = proc_task_get_mm(t);
+    if (mm) {
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        o->vsize = (uint64_t)mm->total_vm * PAGE_SIZE;
+        o->rss_pages = (int64_t)mm_rss_get(mm);
+        o->peak_rss_kb = mm_peak_rss(mm) * (PAGE_SIZE / 1024);
+        o->rss_kb = (uint64_t)o->rss_pages * (PAGE_SIZE / 1024);
+        o->vmlck_kb = mm->locked_vm / 1024;
         uint64_t vd = 0;
-        mm_seg_t *vma = t->mm->mmap;
+        mm_seg_t *vma = mm->mmap;
         while (vma) {
             if ((vma->vm_flags & VM_WRITE) && !(vma->vm_flags & VM_STACK))
                 vd += (vma->end - vma->start) / 1024;
             vma = vma->next;
         }
         o->vmdata_kb = vd;
+        spin_unlock_irqrestore(&mm->lock, flags);
+        mm_destroy(mm);
     }
     proc_put(t);
     return 1;

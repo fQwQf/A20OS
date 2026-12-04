@@ -49,6 +49,7 @@ extern "C" {
     fn a20_tl_set_children(t: *mut core::ffi::c_void, v: *mut core::ffi::c_void);
     fn a20_tl_tg_leader(t: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn a20_tl_set_tg_leader(t: *mut core::ffi::c_void, v: *mut core::ffi::c_void);
+    fn a20_tl_retire_usage(t: *mut core::ffi::c_void);
     fn a20_tl_tg_leader_ref_held(t: *mut core::ffi::c_void) -> i32;
     fn a20_tl_set_tg_leader_ref_held(t: *mut core::ffi::c_void, v: i32);
 
@@ -234,6 +235,8 @@ pub unsafe extern "C" fn a20_tasklist_tg_unlink_locked(t: *mut core::ffi::c_void
     }
     let next = unsafe { a20_tl_tg_next(t) };
     unsafe {
+        // Membership and transfer of the final counters share one critical section.
+        a20_tl_retire_usage(t);
         *slot = next;
         if !next.is_null() {
             a20_tl_set_tg_prev_ptr(next, slot);
@@ -354,6 +357,7 @@ mod tests {
         tg_next: *mut FakeTask,
         tg_prev_ptr: *mut *mut FakeTask,
         tg_leader_ref_held: i32,
+        retire_count: usize,
     }
 
     impl FakeTask {
@@ -371,6 +375,7 @@ mod tests {
                 tg_next: core::ptr::null_mut(),
                 tg_prev_ptr: core::ptr::null_mut(),
                 tg_leader_ref_held: 0,
+                retire_count: 0,
             }
         }
     }
@@ -532,6 +537,10 @@ mod tests {
     #[unsafe(no_mangle)]
     unsafe extern "C" fn a20_tl_set_tg_leader(p: *mut core::ffi::c_void, x: *mut core::ffi::c_void) {
         unsafe { (*(p as *mut FakeTask)).tg_leader = x as *mut FakeTask };
+    }
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn a20_tl_retire_usage(t: *mut core::ffi::c_void) {
+        unsafe { (*(t as *mut FakeTask)).retire_count += 1 };
     }
     #[unsafe(no_mangle)]
     unsafe extern "C" fn a20_tl_tg_leader_ref_held(p: *const core::ffi::c_void) -> i32 {
@@ -748,6 +757,8 @@ mod tests {
             assert_eq!((*t(1)).tg_next, core::ptr::null_mut());
             assert_eq!((*t(1)).tg_prev_ptr, core::ptr::null_mut());
             assert_eq!((*t(1)).tg_leader_ref_held, 1, "the pin outlives list detachment");
+            a20_tasklist_tg_unlink_locked(v(t(1)));
+            assert_eq!((*t(1)).retire_count, 1);
             a20_tasklist_tg_leader_ref_release(v(t(1)));
             assert_eq!((*t(1)).tg_leader_ref_held, 0);
             assert_eq!((*t(1)).tg_leader, core::ptr::null_mut());

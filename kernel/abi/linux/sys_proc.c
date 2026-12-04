@@ -996,17 +996,35 @@ int64_t sys_execve(const char *path, char **argv, char **envp) {
     return proc_exec(kpath, argv, envp);
 }
 
+static int linux_copy_rusage(void *user, const proc_usage_t *usage)
+{
+    /* Linux old_timeval and every counter use the target ABI's long width. */
+    long fields[18] = {
+        [0] = (long)(usage->user / PROC_ACCOUNT_HZ),
+        [1] = (long)(usage->user % PROC_ACCOUNT_HZ) * (1000000 / PROC_ACCOUNT_HZ),
+        [2] = (long)(usage->system / PROC_ACCOUNT_HZ),
+        [3] = (long)(usage->system % PROC_ACCOUNT_HZ) * (1000000 / PROC_ACCOUNT_HZ),
+        [4] = (long)(usage->max_rss_pages * (PAGE_SIZE / 1024)),
+        [8] = (long)usage->minor_faults,
+        [9] = (long)usage->major_faults,
+        [11] = (long)(usage->read_bytes / 512),
+        [12] = (long)(usage->write_bytes / 512),
+        [16] = (long)usage->voluntary,
+        [17] = (long)usage->involuntary,
+    };
+    return copy_to_user(user, fields, sizeof(fields)) < 0 ? -EFAULT : 0;
+}
+
 int64_t sys_wait4(int pid, int *status, int options, void *rusage) {
     int kstatus = 0;
-    int ret = proc_wait4(pid, status ? &kstatus : NULL, options);
-    if (ret >= 0 && status) {
+    proc_usage_t usage;
+    int ret = proc_wait4_usage(pid, NULL, status ? &kstatus : NULL, options,
+                               rusage ? &usage : NULL);
+    if (ret > 0 && status) {
         if (copy_to_user(status, &kstatus, sizeof(int)) < 0) return -EFAULT;
     }
-    if (ret >= 0 && rusage) {
-        char zero_rusage[144];
-        memset(zero_rusage, 0, sizeof(zero_rusage));
-        if (copy_to_user(rusage, zero_rusage, sizeof(zero_rusage)) < 0) return -EFAULT;
-    }
+    if (ret > 0 && rusage && linux_copy_rusage(rusage, &usage) < 0)
+        return -EFAULT;
     return ret;
 }
 
@@ -1017,7 +1035,6 @@ int64_t sys_wait4(int pid, int *status, int options, void *rusage) {
 #define WNOWAIT   0x1000000
 
 int64_t sys_waitid(int type, int id, void *info, int options, void *rusage) {
-    (void)rusage;
     if (!(options & (WEXITED|WSTOPPED|WCONTINUED)))
         options |= WEXITED;
 
@@ -1047,12 +1064,14 @@ int64_t sys_waitid(int type, int id, void *info, int options, void *rusage) {
     if (options & WSTOPPED) wait_opts |= 2;
     if (options & WCONTINUED) wait_opts |= WCONTINUED;
     if (options & WNOWAIT) wait_opts |= WNOWAIT;
-    int ret = pidfd_target
-        ? proc_wait4_task(pidfd_target, &status, wait_opts)
-        : proc_wait4(pid, &status, wait_opts);
+    proc_usage_t usage;
+    int ret = proc_wait4_usage(pid, pidfd_target, &status, wait_opts,
+                               rusage ? &usage : NULL);
     if (pidfd_target)
         proc_put(pidfd_target);
     if (ret < 0) return ret;
+    if (ret > 0 && rusage && linux_copy_rusage(rusage, &usage) < 0)
+        return -EFAULT;
 
     if (info) {
         linux_siginfo_t si;
@@ -1597,35 +1616,14 @@ int64_t sys_getrusage(int who, void *usage) {
         who != RUSAGE_THREAD)
         return -EINVAL;
     if (!usage) return -EFAULT;
-    /* 64-bit struct rusage: two timevals then sixteen longs, matching the
-     * u[] slots used below.  Unfilled slots stay zero, which for
-     * ixrss/idrss/isrss/nswap/msgsnd/msgrcv is the truthful answer (no
-     * such accounting exists) rather than a missing measurement. */
-    uint64_t u[18];
-    memset(u, 0, sizeof(u));
     task_t *t = proc_current();
-    if (t) {
-        uint64_t uticks,sticks;
-        if (who == RUSAGE_CHILDREN) {
-            uticks = t->child_utime;
-            sticks = t->child_stime;
-        } else {
-            uticks = t->utime_ticks;
-            sticks = t->stime_ticks;
-        }
-        /* Accounting runs once per 100 Hz scheduler pass, so ticks/100 is
-         * seconds and the remainder is centiseconds -> microseconds. */
-        u[0] = uticks / 100;
-        u[1] = (uticks % 100) * 10000;
-        u[2] = sticks / 100;
-        u[3] = (sticks % 100) * 10000;
-        u[8] = __atomic_load_n(&t->perf_page_faults, __ATOMIC_RELAXED);
-        u[9] = __atomic_load_n(&t->perf_page_faults_maj, __ATOMIC_RELAXED);
-        u[11] = __atomic_load_n(&t->io_read_bytes, __ATOMIC_RELAXED);
-        u[12] = __atomic_load_n(&t->io_write_bytes, __ATOMIC_RELAXED);
-        u[16] = __atomic_load_n(&t->perf_switches_vol, __ATOMIC_RELAXED);
-        u[17] = __atomic_load_n(&t->perf_switches_invol, __ATOMIC_RELAXED);
-    }
-    if (copy_to_user(usage, u, 144) < 0) return -EFAULT;
-    return 0;
+    if (!t) return -ESRCH;
+    proc_usage_t snapshot;
+    if (who == RUSAGE_THREAD)
+        proc_thread_usage(t, &snapshot);
+    else if (who == RUSAGE_CHILDREN)
+        proc_group_usage(t, NULL, &snapshot);
+    else
+        proc_group_usage(t, &snapshot, NULL);
+    return linux_copy_rusage(usage, &snapshot);
 }

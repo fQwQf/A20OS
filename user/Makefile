@@ -780,7 +780,10 @@ $(BUILD_DIR)/rtw89-notices: wifi/LICENSE external/rtw89/LICENSE external/rtw89/C
 	cat $^ > $@
 
 # Optional libc/kernel ABI regression executable; not installed by `all`.
-.PHONY: stock-musl-abi
+.PHONY: stock-musl-abi cpu-accounting-test
+cpu-accounting-test: tests/test_cpu_accounting.c Makefile | build_dir musl_prepare
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/cpu-accounting-test $(CRT_START) $< $(CRT_END) $(LIBC)
+
 stock-musl-abi: tests/test_stock_musl_abi.c cmds/linux_sched.h Makefile | build_dir musl_prepare
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/stock_musl_abi $(CRT_START) tests/test_stock_musl_abi.c $(CRT_END) $(LIBC)
 

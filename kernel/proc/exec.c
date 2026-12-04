@@ -1267,6 +1267,9 @@ static void exec_cb_trap(void *opaque)
     uint64_t user_as = mm_address_space_token(c->new_mm);
     uint64_t flags = spin_lock_irqsave(&t->park_lock);
     c->old_mm = t->mm; c->old_pgdir = t->pgdir;
+    size_t peak = mm_peak_rss(t->mm);
+    if (peak > t->saved_peak_rss)
+        t->saved_peak_rss = peak;
     t->mm = c->new_mm; t->pgdir = info->pgdir;
     spin_unlock_irqrestore(&t->park_lock, flags);
     t->entry = info->entry; t->ustack = c->sp;

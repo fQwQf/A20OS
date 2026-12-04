@@ -9,6 +9,7 @@
 #include "proc/nsproxy.h"
 #include "core/sync.h"
 #include "proc/park.h"
+#include "proc/usage.h"
 #include "proc/pidns.h"
 #include "proc/userns.h"
 #include <signal_abi.h>
@@ -419,7 +420,8 @@ typedef struct task_t {
     uint64_t wake_time;
     uint64_t alarm_expire;
     uint64_t itimer_real_interval;
-    uint64_t itimer_values[3][4];
+    proc_cpu_itimer_t cpu_itimers[2]; /* group leader's park_lock */
+    unsigned cpu_itimers_armed;
     int      priority;
     int      sched_level;
     unsigned cpu_id;
@@ -441,8 +443,13 @@ typedef struct task_t {
     uint64_t utime_ticks;          /* scheduler ticks charged in user mode */
     uint64_t stime_ticks;          /* scheduler ticks charged in kernel mode */
     uint64_t start_jiffies;        /* creation time, 10 ms jiffies since boot */
-    uint64_t child_utime;
-    uint64_t child_stime;
+    /* The scheduler updates these under park_lock at real context switches. */
+    size_t saved_peak_rss;       /* address spaces released at exec or exit */
+    uint64_t cpu_runtime;
+    uint64_t cpu_run_start;
+    /* Group leader totals, serialized with membership by tasklist_lock. */
+    proc_usage_t retired_usage;
+    proc_usage_t children_usage;
     uint64_t exec_start;
     uint64_t ready_since;
     uint64_t perf_page_faults;     /* perf_event_open PERF_COUNT_SW_PAGE_FAULTS */
@@ -945,6 +952,8 @@ void     proc_exit_group(int exit_code) NORETURN;
 void     proc_exec_terminate_siblings(task_t *self);
 void     proc_force_exit(task_t *t, int exit_code);
 void     proc_check_exit_pending(void);
+int      proc_wait4_usage(int pid, task_t *target_task, int *status, int options,
+                          proc_usage_t *usage);
 int      proc_wait4(int pid, int *status, int options);
 int      proc_wait4_task(task_t *target_task, int *status, int options);
 void     proc_yield(void);
