@@ -239,7 +239,7 @@ unsafe fn release_leaves(
             continue;
         }
 
-        if private_anon && leaf.present != 0 && leaf.level == 0 && clip_end - va > PAGE_SIZE {
+        if private_anon && leaf.present != 0 && leaf.level == 0 {
             let run = unsafe { a20_munmap_anon_run(mm, va, clip_end) };
             if run > 0 {
                 va += run as usize * PAGE_SIZE;

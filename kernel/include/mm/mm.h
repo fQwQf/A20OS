@@ -87,6 +87,7 @@ int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
  * the retire queue), not treated as a conflict. */
 int pt_map_huge(struct mm_struct *mm, vaddr_t va, paddr_t pa, pte_t flags,
                 uint8_t cls);
+int pt_can_map_huge(pt_root_t *pgdir, vaddr_t va);
 /* Huge-leaf installs (see mm/mm.c).  Plain global, printed in [MM-ASM]. */
 extern uint64_t mm_huge_install_count;
 int pt_unmap(struct mm_struct *mm, vaddr_t va);

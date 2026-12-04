@@ -39,6 +39,10 @@
  * definition, which -Werror calls an unused function. */
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
 static int pt_table_empty(pte_t *table, int level, int cleared_idx);
+static int pt_try_detach_empty_child(mm_struct_t *mm, pte_t *parent,
+                                     int parent_level, int parent_idx,
+                                     pte_t *child, int child_level,
+                                     int cleared_idx);
 #endif
 
 /* Huge-leaf installs through pt_map_huge (THP fault, fork clone, mremap
@@ -606,6 +610,7 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
     }
 
     pte_t *pte = &table[arch_pt_vpn(va, 1)];
+    int retired_l0 = 0;
     if (*pte & PTE_V) {
         /* A level-0 table left behind by earlier 4K faulting in this 2 MiB
          * block used to refuse the huge leaf with -EEXIST unconditionally --
@@ -623,22 +628,16 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
         pte_t *l0 = arch_pte_to_ptr(*pte);
         if (!mm_pt_meta(l0))
             return -EEXIST;
-        int idx1 = arch_pt_vpn(va, 1);
-        mm_pt_node_lock(table);
-        mm_pt_node_lock(l0);
-        if (!pt_table_empty(l0, 0, -1)) {
-            mm_pt_node_unlock(l0);
-            mm_pt_node_unlock(table);
+        unsigned cur_cpu = cpu_current_id();
+        uint32_t other_cpus =
+            __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
+            ~(cur_cpu < 32 ? (1U << cur_cpu) : 0U);
+        if (other_cpus)
             return -EEXIST;
-        }
-        *pte = 0;
-        mm_pt_node_clear_seg(table, 1, idx1);
-        mm_pt_note_absent(table, 1, idx1);
-        mm_pt_node_unlock(l0);
-        mm_pt_node_unlock(table);
-        /* Deferred reclamation: a lockless fault may already hold this
-         * table's pointer; stale + grace period, never a direct free. */
-        mm_pt_retire_table(mm, l0, 0);
+        int idx1 = arch_pt_vpn(va, 1);
+        if (!pt_try_detach_empty_child(mm, table, 1, idx1, l0, 0, -1))
+            return -EEXIST;
+        retired_l0 = 1;
     }
 #ifdef ARCH_HAS_PTE_BLOCK
     if (flags & PTE_X) {
@@ -662,7 +661,40 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
                                  (flags & PTE_COW ? MM_ST_COW_BIT : 0) |
                                  mm_pt_prot_bits(flags)));
     mm_huge_install_count++;
+    if (retired_l0) {
+        arch_tlb_flush_asid_local(mm->arch_asid);
+        mm_pt_retire_drain(mm);
+    }
     return 0;
+#endif
+}
+
+int pt_can_map_huge(pt_root_t *pgdir, vaddr_t va) {
+#ifdef ARCH_NO_PMD_LEAF
+    (void)pgdir;
+    (void)va;
+    return 0;
+#else
+    if (!pgdir || (va & (PMD_SIZE - 1)))
+        return 0;
+    pte_t *table = pgdir;
+    for (int level = ARCH_PT_ROOT_LEVEL; level > 1; level--) {
+        pte_t pte = table[arch_pt_vpn(va, level)];
+        if (!(pte & PTE_V))
+            return 1;
+        if (arch_pte_is_leaf(pte))
+            return 0;
+        table = arch_pte_to_ptr(pte);
+    }
+    pte_t entry = table[arch_pt_vpn(va, 1)];
+    if (!(entry & PTE_V))
+        return 1;
+    if (arch_pte_is_leaf(entry))
+        return 0;
+    pte_t *l0 = arch_pte_to_ptr(entry);
+    if (!mm_pt_meta(l0))
+        return 0;
+    return pt_table_empty(l0, 0, -1);
 #endif
 }
 
@@ -690,6 +722,30 @@ static int pt_table_empty(pte_t *table, int level, int cleared_idx) {
         if (pt_entry_mapped(table[i]))
             return 0;
     }
+    return 1;
+}
+
+static int pt_try_detach_empty_child(mm_struct_t *mm, pte_t *parent,
+                                     int parent_level, int parent_idx,
+                                     pte_t *child, int child_level,
+                                     int cleared_idx) {
+    /* Lock parent then child (preserving descending lock order), mark child
+     * stale before unlinking so lockless status cursors cannot install a new
+     * leaf into a detached table. */
+    mm_pt_node_lock(parent);
+    mm_pt_node_lock(child);
+    if (!pt_table_empty(child, child_level, cleared_idx)) {
+        mm_pt_node_unlock(child);
+        mm_pt_node_unlock(parent);
+        return 0;
+    }
+    mm_pt_meta_set_stale(mm_pt_meta(child), 1);
+    parent[parent_idx] = 0;
+    mm_pt_node_clear_seg(parent, parent_level, parent_idx);
+    mm_pt_note_absent(parent, parent_level, parent_idx);
+    mm_pt_node_unlock(child);
+    mm_pt_node_unlock(parent);
+    mm_pt_retire_table(mm, child, child_level);
     return 1;
 }
 
@@ -727,19 +783,10 @@ int pt_unmap(mm_struct_t *mm, vaddr_t va) {
     for (; level < ARCH_PT_ROOT_LEVEL; level++) {
         pte_t *child = path[level];
         pte_t *parent = path[level + 1];
-        /* Parent lock spans emptiness and unlink, excluding a descended
-         * cursor from inserting into the child between these two actions. */
-        mm_pt_node_lock(parent);
-        if (!pt_table_empty(child, level, idx)) {
-            mm_pt_node_unlock(parent);
+        if (!pt_try_detach_empty_child(mm, parent, level + 1,
+                                       idx_path[level + 1], child, level, idx))
             break;
-        }
         idx = idx_path[level + 1];
-        parent[idx] = 0;
-        mm_pt_node_clear_seg(parent, level + 1, idx);
-        mm_pt_note_absent(parent, level + 1, idx);
-        mm_pt_node_unlock(parent);
-        mm_pt_retire_table(mm, child, level);
     }
     /* Device/VMO callers own their frame references. Never release a data
      * frame here; retirement only consumes empty intermediate table pages. */
@@ -798,17 +845,10 @@ int pt_unmap_leaf(mm_struct_t *mm, vaddr_t va, paddr_t *pa_out,
             for (int l = level; l < ARCH_PT_ROOT_LEVEL; l++) {
                 pte_t *child = path[l];
                 pte_t *parent = path[l + 1];
-                /* Test and clear in one critical section -- see pt_unmap(). */
-                mm_pt_node_lock(parent);
-                if (!pt_table_empty(child, l, idx_path[l])) {
-                    mm_pt_node_unlock(parent);
+                if (!pt_try_detach_empty_child(mm, parent, l + 1,
+                                               idx_path[l + 1], child, l,
+                                               idx_path[l]))
                     break;
-                }
-                parent[idx_path[l + 1]] = 0;
-                mm_pt_node_clear_seg(parent, l + 1, idx_path[l + 1]);
-                mm_pt_note_absent(parent, l + 1, idx_path[l + 1]);
-                mm_pt_node_unlock(parent);
-                mm_pt_retire_table(mm, child, l);
             }
 
             if (pa_out) *pa_out = pa;
@@ -909,16 +949,11 @@ static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
     for (int l = 0; l < ARCH_PT_ROOT_LEVEL; l++) {
         pte_t *child = path[l];
         pte_t *parent = path[l + 1];
-        mm_pt_node_lock(parent);
-        if (!pt_table_empty(child, l, first + count - 1)) {
-            mm_pt_node_unlock(parent);
+        if (!pt_try_detach_empty_child(mm, parent, l + 1, idx_path[l + 1],
+                                       child, l,
+                                       (l == 0) ? (first + count - 1)
+                                                : idx_path[l]))
             break;
-        }
-        parent[idx_path[l + 1]] = 0;
-        mm_pt_node_clear_seg(parent, l + 1, idx_path[l + 1]);
-        mm_pt_note_absent(parent, l + 1, idx_path[l + 1]);
-        mm_pt_node_unlock(parent);
-        mm_pt_retire_table(mm, child, l);
     }
     return count;
 }

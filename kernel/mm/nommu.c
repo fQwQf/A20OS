@@ -35,6 +35,7 @@ int pt_map(pt_root_t *pgdir, vaddr_t va, paddr_t pa, pte_t flags) { (void)pgdir;
  * here is a conflicting-types error, not a silent no-op. */
 int pt_map_huge(struct mm_struct *mm, vaddr_t va, paddr_t pa, pte_t flags,
                 uint8_t cls) { (void)mm; (void)va; (void)pa; (void)flags; (void)cls; return 0; }
+int pt_can_map_huge(pt_root_t *pgdir, vaddr_t va) { (void)pgdir; (void)va; return 0; }
 int pt_unmap(struct mm_struct *mm, vaddr_t va) { (void)mm; (void)va; return 0; }
 int pt_unmap_leaf(struct mm_struct *mm, vaddr_t va, paddr_t *pa_out, vaddr_t *base_out, size_t *size_out, int *level_out) {
     (void)mm;

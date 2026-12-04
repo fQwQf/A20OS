@@ -1062,21 +1062,80 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
         }
 
 #ifndef ARCH_NO_PMD_LEAF
+        int explicit_huge = (vma->vm_flags & VM_HUGEPAGE) != 0;
+        int auto_huge = !explicit_huge &&
+                        access == MM_FAULT_ACCESS_WRITE &&
+                        (vma->vm_flags & (VM_ANON | VM_WRITE)) ==
+                            (VM_ANON | VM_WRITE) &&
+                        !(vma->vm_flags & (VM_SHARED | VM_STACK | VM_FILE |
+                                           VM_VMO | VM_PFNMAP));
         if (!t->policy.thp_disabled && !vma->file_vnode &&
-            (vma->vm_flags & VM_HUGEPAGE) &&
-            !(vma->vm_flags & VM_NOHUGEPAGE)) {
+            !(vma->vm_flags & VM_NOHUGEPAGE) &&
+            (explicit_huge || auto_huge)) {
             uint64_t hbase = page_va & ~(uint64_t)(PMD_SIZE - 1);
             if (hbase >= vma->start && hbase + PMD_SIZE <= vma->end &&
-                !pt_lookup_leaf(t->mm->pgdir, hbase, NULL, NULL, NULL)) {
-                pfn_t hpfn = pfa_alloc(PMD_ORDER);
+                pt_can_map_huge(t->mm->pgdir, hbase)) {
+                if (lock_held) {
+                    vma_get(vma);
+                    spin_unlock(&t->mm->lock);
+                }
+
+                int cg_oom = 0;
+                pfn_t hpfn = pfa_alloc_flags(PMD_ORDER, explicit_huge ? 1 : 0);
                 if (hpfn != PFN_NONE) {
-                    if (cg_mem_charge(t->cgroup, PMD_PAGE_COUNT) != 0) {
+                    if (cg_mem_charge(t->cgroup, PMD_PAGE_COUNT) == 0) {
+                        memset(pfn_to_virt(hpfn), 0, PMD_SIZE);
+                    } else {
                         frame_put(hpfn);
-                        return -ENOMEM;
+                        hpfn = PFN_NONE;
+                        cg_oom = explicit_huge;
                     }
-                    memset(pfn_to_virt(hpfn), 0, PMD_SIZE);
+                }
+
+                pte_t huge_flags = vma->pte_flags;
+                if (lock_held) {
+                    spin_lock(&t->mm->lock);
+                    pte_t *cp = pt_lookup_leaf(t->mm->pgdir, page_va,
+                                               NULL, NULL, NULL);
+                    if (cp && (*cp & PTE_V)) {
+                        if (hpfn != PFN_NONE) {
+                            cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
+                            frame_put(hpfn);
+                        }
+                        vma_put(t->mm, vma);
+                        return 0;
+                    }
+                    if (mm_seg_find(t->mm, page_va) != vma ||
+                        hbase < vma->start || hbase + PMD_SIZE > vma->end ||
+                        (vma->vm_flags & VM_NOHUGEPAGE)) {
+                        if (hpfn != PFN_NONE) {
+                            cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
+                            frame_put(hpfn);
+                        }
+                        vma_put(t->mm, vma);
+                        return MM_FAULT_RETRY;
+                    }
+                    huge_flags = vma->pte_flags;
+                    vma_put(t->mm, vma);
+                    if (hpfn != PFN_NONE &&
+                        !pt_can_map_huge(t->mm->pgdir, hbase)) {
+                        cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
+                        frame_put(hpfn);
+                        hpfn = PFN_NONE;
+                    }
+                }
+
+                if (cg_oom) {
+                    if (hpfn != PFN_NONE) {
+                        cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
+                        frame_put(hpfn);
+                    }
+                    return -ENOMEM;
+                }
+
+                if (hpfn != PFN_NONE) {
                     int hr = pt_map_huge(t->mm, hbase, pfn_to_phys(hpfn),
-                                         vma->pte_flags, MM_ST_ANON_MAPPED);
+                                         huge_flags, MM_ST_ANON_MAPPED);
                     if (hr == 0) {
                         a20_perf_count(A20_PERF_MM_HUGE_FAULTS);
                         mm_rss_add(t->mm, PMD_PAGE_COUNT);
@@ -1090,24 +1149,32 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
         }
 #endif
 
-        /* Reserve a small forward window for private writable
-         * anonymous store faults.  Compiler allocators usually touch new
-         * arenas sequentially; installing four pages under one mm lock and
-         * one fault return avoids three traps and repeated page-table walks.
-         * Stack, shared, file, VMO and read-only mappings keep the single-page
-         * path so speculative allocation cannot change their semantics. */
+        /* Reserve a forward window for private writable anonymous store
+         * faults, clamped to the current 2 MiB PMD block so fault_map_window()
+         * populates a single L0 page table under one cursor lock. */
         if (access == MM_FAULT_ACCESS_WRITE &&
             (vma->vm_flags & (VM_ANON | VM_WRITE)) ==
                 (VM_ANON | VM_WRITE) &&
             !(vma->vm_flags & (VM_SHARED | VM_STACK | VM_FILE | VM_VMO))) {
-            enum { ANON_FAULT_AROUND_PAGES = 4 };
-            pfn_t pfns[ANON_FAULT_AROUND_PAGES];
+            enum { ANON_FAULT_AROUND_SMALL = 4, ANON_FAULT_AROUND_LARGE = 16 };
+            pfn_t pfns[ANON_FAULT_AROUND_LARGE];
             size_t prepared = 0;
             size_t mapped = 0;
-            uint64_t end = page_va +
-                           ANON_FAULT_AROUND_PAGES * PAGE_SIZE;
+            size_t window_pages = ANON_FAULT_AROUND_SMALL;
+            if (page_va > vma->start) {
+                pte_t *prev_pte = pt_lookup_leaf(t->mm->pgdir,
+                                                 page_va - PAGE_SIZE,
+                                                 NULL, NULL, NULL);
+                if (prev_pte && (*prev_pte & PTE_V))
+                    window_pages = ANON_FAULT_AROUND_LARGE;
+            }
+            uint64_t end = page_va + (uint64_t)window_pages * PAGE_SIZE;
             if (end < page_va || end > vma->end)
                 end = vma->end;
+            uint64_t pmd_end = (page_va + PMD_SIZE) &
+                               ~(uint64_t)(PMD_SIZE - 1);
+            if (pmd_end > page_va && end > pmd_end)
+                end = pmd_end;
 
             if (lock_held) {
                 vma_get(vma);
