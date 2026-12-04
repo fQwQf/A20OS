@@ -1302,21 +1302,9 @@ static int blk_write_sector(block_dev_t *dev, uint64_t lba, const void *buf, siz
     return virtio_blk_write(inst->slot, lba, buf, count);
 }
 
-static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
-                           size_t nr) {
-    if (nr == 0)
-        return 0;
-    if (!dev || !writes)
-        return -EINVAL;
-
-    for (size_t i = 0; i < nr; i++) {
-        if (!writes[i].buf || writes[i].count == 0 ||
-            writes[i].count > VIRTIO_BLK_MAX_TRANSFER_SECTORS ||
-            writes[i].lba >= dev->capacity ||
-            writes[i].count > dev->capacity - writes[i].lba)
-            return -EINVAL;
-    }
-
+static int blk_write_batch_window(block_dev_t *dev, const block_write_t *writes,
+                                  size_t nr)
+{
     virtio_blk_inst_t *inst = (virtio_blk_inst_t *)dev->priv;
     if (!inst || inst->slot < 0 || inst->slot >= VIRTIO_MAX_DEVS ||
         &g_insts[inst->slot] != inst ||
@@ -1405,6 +1393,40 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
         offset += submitted;
     }
     return 0;
+}
+
+static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
+                                size_t nr)
+{
+    for (size_t i = 0; i < nr; i++) {
+        if (!writes[i].buf || writes[i].count == 0 ||
+            writes[i].count > VIRTIO_BLK_MAX_TRANSFER_SECTORS ||
+            writes[i].lba >= dev->capacity ||
+            writes[i].count > dev->capacity - writes[i].lba)
+            return -EINVAL;
+    }
+
+    /* Cache writeback coalesces adjacent pages into vectors of up to 1 MiB.
+     * Each queue slot owns a smaller DMA bounce buffer, just as for scalar I/O. */
+    const size_t limit = VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE;
+    block_write_t batch[16];
+    size_t n = 0;
+    for (size_t i = 0; i < nr; i++) {
+        for (size_t off = 0; off < writes[i].count;) {
+            size_t count = writes[i].count - off;
+            if (count > limit) count = limit;
+            batch[n++] = (block_write_t){ .lba = writes[i].lba + off,
+                .buf = (const uint8_t *)writes[i].buf + off * VIRTIO_BLK_SECTOR_SIZE,
+                .count = count };
+            off += count;
+            if (n == sizeof(batch) / sizeof(batch[0])) {
+                int rc = blk_write_batch_window(dev, batch, n);
+                if (rc < 0) return rc;
+                n = 0;
+            }
+        }
+    }
+    return n ? blk_write_batch_window(dev, batch, n) : 0;
 }
 
 static int blk_write_batch(block_dev_t *dev, const block_write_t *writes,

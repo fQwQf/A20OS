@@ -1,5 +1,8 @@
 
 #include "drivers/core/driver_core.h"
+#include "drivers/bus/pci_bus.h"
+#include "drivers/bus/pci_hal.h"
+#include "firmware/devicetree.h"
 #include "core/arch.h"
 #include "core/bootargs.h"
 #include "core/string.h"
@@ -116,6 +119,52 @@ static void aa64_enumerate_devices(void) {
     virtio_mmio_enumerate((VIRTIO_BASE - PAGE_OFFSET), 8, 32 + 16);
 }
 
+static void aa64_enumerate_pci(void)
+{
+    const boot_context_t *boot = boot_context_get();
+    fw_dt_t tree;
+    fw_node_t root, child, previous;
+    if (!boot || fw_dt_init(&tree, boot->fdt, boot->fdt_available) ||
+        fw_dt_root(&tree, &root))
+        return;
+
+    const fw_node_t *cursor = NULL;
+    while (!fw_node_next_child(&root, cursor, &child)) {
+        previous = child;
+        cursor = &previous;
+        if (fw_node_match_id(&child, "pci-host-ecam-generic") != 1 ||
+            fw_node_available(&child) != 1)
+            continue;
+
+        fw_resource_t ecam;
+        fw_property_t ranges;
+        uint32_t buses[2];
+        const uint64_t bus_size = 1 << 20;
+        if (fw_node_resource(&child, 0, &ecam) || ecam.type != FW_RESOURCE_MEMORY ||
+            fw_node_read_u32_array(&child, "bus-range", buses, 2) ||
+            buses[0] != 0 || buses[1] > 255 || ecam.size < (buses[1] + 1) * bus_size ||
+            ecam.address >= (1ULL << 32) || ecam.size > (1ULL << 32) - ecam.address ||
+            fw_node_property(&child, "ranges", &ranges) || ranges.size % 28)
+            return;
+
+        /* The virt PCI root describes three child, two parent and two size
+         * cells. A non-prefetchable 32-bit identity range can host any BAR. */
+        const uint8_t *cells = ranges.data;
+        for (size_t off = 0; off < ranges.size; off += 28) {
+            const uint8_t *range = cells + off;
+            uint64_t address = fdt_u64(range + 12);
+            uint64_t size = fdt_u64(range + 20);
+            if ((fdt_u32(range) & 0x43000000) != 0x02000000 ||
+                fdt_u64(range + 4) != address || address >= (1ULL << 32) ||
+                size > (1ULL << 32) - address)
+                continue;
+            if (!pci_mmio_aperture_register(0, address, size))
+                pci_enumerate(PAGE_OFFSET + ecam.address, 0, buses[1] + 1);
+            return;
+        }
+    }
+}
+
 void board_configure_devices(void);
 int board_user_mmio_allowed(uint64_t physical, uint64_t size);
 int board_user_mmio_owned(uint64_t physical);
@@ -137,6 +186,7 @@ static const board_config_t qemu_virt_aa64 = {
     .early_init = aa64_early_init,
     .poweroff = aa64_poweroff,
     .reboot = aa64_reboot,
+    .enumerate_buses = aa64_enumerate_pci,
     .enumerate_devices = aa64_enumerate_devices,
 };
 
