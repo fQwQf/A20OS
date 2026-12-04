@@ -73,7 +73,11 @@ static int snapshot_views(struct netns_state *st, a20_netns_iface_view_t *out,
         memcpy(out[i].ip, links[i].ip, 4);
         memcpy(out[i].mask, links[i].mask, 4);
         memcpy(out[i].gw, links[i].gw, 4);
-        strncpy(out[i].name, links[i].name, sizeof(out[i].name) - 1);
+        size_t namelen = strlen(links[i].name);
+        if (namelen >= sizeof(out[i].name))
+            namelen = sizeof(out[i].name) - 1;
+        memcpy(out[i].name, links[i].name, namelen);
+        out[i].name[namelen] = '\0';
         out[i].kind = links[i].loopback ? A20_NETNS_IF_LOOPBACK : 0;
     }
     return n;
