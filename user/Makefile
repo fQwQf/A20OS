@@ -780,9 +780,20 @@ $(BUILD_DIR)/rtw89-notices: wifi/LICENSE external/rtw89/LICENSE external/rtw89/C
 	cat $^ > $@
 
 # Optional libc/kernel ABI regression executable; not installed by `all`.
-.PHONY: stock-musl-abi cpu-accounting-test
+.PHONY: stock-musl-abi cpu-accounting-test btrfs-reflink-probe
 cpu-accounting-test: tests/test_cpu_accounting.c Makefile | build_dir musl_prepare
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/cpu-accounting-test $(CRT_START) $< $(CRT_END) $(LIBC)
+
+.PHONY: btrfs-special-probe
+btrfs-special-probe: tests/test_btrfs_special.c Makefile | build_dir musl_prepare
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/btrfs-special-probe $(CRT_START) $< $(CRT_END) $(LIBC)
+
+.PHONY: btrfs-verity-probe
+btrfs-verity-probe: tests/test_btrfs_verity.c ../kernel/include/uapi/linux/fsverity.h Makefile | build_dir musl_prepare
+	$(CC) $(CFLAGS) -idirafter ../kernel/include $(LDFLAGS) -o $(BUILD_DIR)/btrfs-verity-probe $(CRT_START) $< $(CRT_END) $(LIBC)
+
+btrfs-reflink-probe: tests/test_btrfs_reflink.c Makefile | build_dir musl_prepare
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/btrfs-reflink-probe $(CRT_START) $< $(CRT_END) $(LIBC)
 
 stock-musl-abi: tests/test_stock_musl_abi.c cmds/linux_sched.h Makefile | build_dir musl_prepare
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $(BUILD_DIR)/stock_musl_abi $(CRT_START) tests/test_stock_musl_abi.c $(CRT_END) $(LIBC)
@@ -892,6 +903,11 @@ $(OBJ_DIR)/cmds/stress/gui-test.o: CFLAGS += -I../kernel/include -I../kernel/dri
 $(OBJ_DIR)/cmds/core/videoplay.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/core/videoplay.o: ../kernel/include/uapi/a20/framebuffer.h
 
+BTRFS_TOOL_OBJS := $(addprefix $(OBJ_DIR)/cmds/core/btrfs/,receive.o send.o quota.o balance.o)
+$(BUILD_DIR)/a20-btrfs: $(BTRFS_TOOL_OBJS)
+$(BTRFS_TOOL_OBJS) $(OBJ_DIR)/cmds/core/a20-btrfs.o: CFLAGS += -idirafter ../kernel/include
+$(BTRFS_TOOL_OBJS) $(OBJ_DIR)/cmds/core/a20-btrfs.o: cmds/core/btrfs/stream.h cmds/core/btrfs/quota.h cmds/core/btrfs/balance.h ../kernel/include/uapi/linux/btrfs_ioctl.h
+
 $(OBJ_DIR)/cmds/core/audioplay.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/core/audioplay.o: ../kernel/include/uapi/a20/audio.h
 
@@ -988,3 +1004,5 @@ ifeq ($(TOOLCHAIN),llvm)
 include ../tools/mk/llvm-runtime.mk
 musl_prepare: $(LLVM_USER_BUILTINS)
 endif
+
+$(OBJ_DIR)/cmds/core/btrfs/receive.o $(OBJ_DIR)/cmds/core/a20-btrfs.o: ../kernel/include/uapi/linux/fsverity.h

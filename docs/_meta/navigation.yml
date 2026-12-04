@@ -94,6 +94,7 @@ nav:
     - fs/fs-consistency-model
     - fs/ufs-close-token
     - fs/ntfs
+    - fs/btrfs
   - section: networking
     children:
     - net/README

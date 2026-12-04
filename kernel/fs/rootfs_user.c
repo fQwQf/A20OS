@@ -7,6 +7,7 @@ extern const unsigned char _binary_busybox_start[], _binary_busybox_end[];
 extern const unsigned char _binary_busybox_inittab_start[], _binary_busybox_inittab_end[];
 extern const unsigned char _binary_busybox_rcS_start[], _binary_busybox_rcS_end[];
 extern const unsigned char _binary_busybox_profile_start[], _binary_busybox_profile_end[];
+extern const unsigned char _binary_a20_btrfs_start[], _binary_a20_btrfs_end[];
 extern const unsigned char _binary_a20_console_start[], _binary_a20_console_end[];
 extern const unsigned char _binary_a20_login_start[], _binary_a20_login_end[];
 extern const unsigned char _binary_a20_su_start[], _binary_a20_su_end[];
@@ -138,6 +139,7 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
     USER_ENTRY("/etc/init.d/rcS", busybox_rcS),
     { "/etc/profile", _binary_busybox_profile_start,
       (size_t)(uintptr_t)_binary_busybox_profile_end, 0644 },
+    USER_ENTRY("/bin/a20-btrfs", a20_btrfs),
     USER_ENTRY("/bin/a20-console", a20_console),
     USER_ENTRY_MODE("/bin/a20-login", a20_login, 0700),
     /* a20-su is a non-setuid client of the Native session broker. */
