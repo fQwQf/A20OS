@@ -169,7 +169,10 @@ def normalize_overlay_modes(overlay: Path, staging: Path,
             mode = 0o755
         else:
             mode = 0o644
-        run(["chmod", f"{mode:04o}", str(dst)], sudo)
+        if sudo:
+            run(["chmod", f"{mode:04o}", str(dst)], sudo)
+        else:
+            os.chmod(dst, mode)
 
 
 def elf_machine(path: Path) -> int | None:

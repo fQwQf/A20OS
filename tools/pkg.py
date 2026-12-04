@@ -204,6 +204,14 @@ def cmd_image_world(a) -> int:
     ov = REPO / "packages" / "overlay" / a.world
     if ov.is_dir():
         cmd += ["--overlay", str(ov)]
+    gen_ov = REPO / "build" / f"overlay-{a.world}-{a.arch}"
+    if gen_ov.is_dir():
+        cmd += ["--overlay", str(gen_ov)]
+    for extra in (a.extra_overlay.split() if a.extra_overlay else []):
+        p = Path(extra)
+        if not p.is_absolute():
+            p = REPO / p
+        cmd += ["--overlay", str(p)]
     if a.media:
         cmd += ["--overlay", str((REPO / a.media_overlay).resolve())]
     cmd += ["--keys-dir", a.keys_dir] if a.sign_key else ["--allow-untrusted"]
@@ -242,6 +250,7 @@ def main() -> int:
                  ("size-mb", "image size in MiB"), ("alpine", "1 or 0"),
                  ("media", "GUI_MEDIA paths"), ("media-dir", "media dir in image"),
                  ("media-overlay", "media overlay dir"),
+                 ("extra-overlay", "space-separated extra overlay dirs"),
                  ("drivers", "space-separated .a20drv paths for /lib/drivers"),
                  ("ssh-pubkey", "space-separated public key files")):
         ap.add_argument(f"--{f}", default="")
