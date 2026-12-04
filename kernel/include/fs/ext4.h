@@ -286,7 +286,7 @@ typedef struct ext4_sb_info {
     uint32_t first_ino;
     uint32_t s_feature_incompat;
     uint32_t s_feature_ro_compat;
-    /* Seed for every metadata_csum checksum; see fs/diskfs/ext4_csum.c. */
+    /* Seed for every metadata_csum checksum; see fs/diskfs/ext4/ext4_csum.c. */
     uint8_t  s_uuid[16];
     uint64_t block_group_desc_table_byte;
     ext4_group_desc_t *group_descs;

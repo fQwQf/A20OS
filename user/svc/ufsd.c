@@ -6,7 +6,7 @@
  * carries multiple filesystem backends:
  *
  *   fat      — fat32lite path model (same source reused from
- *              kernel/fs/diskfs/fat32lite.c)
+ *              kernel/fs/diskfs/fat32/fat32lite.c)
  *   ext4     — kernel diskfs sources compiled as-is under the fscompat
  *              environment
  *   ntfs     — same (read-only semantics declared by the backend)

@@ -3940,9 +3940,9 @@ $(RUST_TASK_EXIT_OBJECT): $(RUST_TASK_EXIT_SRC) tools/mk/rust-kernel.mk $(RUST_T
 		$< -o $@
 # EXT4_EXTENT_TXN owns bounded extent-root trim planning and rollback; C keeps
 # alloc_lock and the raw bitmap, descriptor, inode-write, and journal calls.
-RUST_EXT4_EXTENT_TXN_SRC := kernel/fs/diskfs/ext4_extent_txn.rs
-RUST_EXT4_MOUNT_STATE_SRC := kernel/fs/diskfs/ext4_mount_state.rs
-RUST_EXT4_SYNC_PLAN_SRC := kernel/fs/diskfs/ext4_sync_plan.rs
+RUST_EXT4_EXTENT_TXN_SRC := kernel/fs/diskfs/ext4/ext4_extent_txn.rs
+RUST_EXT4_MOUNT_STATE_SRC := kernel/fs/diskfs/ext4/ext4_mount_state.rs
+RUST_EXT4_SYNC_PLAN_SRC := kernel/fs/diskfs/ext4/ext4_sync_plan.rs
 RUST_EXT4_EXTENT_TXN_TARGET_x86_64 := x86_64-unknown-none
 RUST_EXT4_EXTENT_TXN_TARGET_aarch64 := $(RUST_AARCH64_TARGET)
 RUST_EXT4_EXTENT_TXN_TARGET_loongarch64 := loongarch64-unknown-none

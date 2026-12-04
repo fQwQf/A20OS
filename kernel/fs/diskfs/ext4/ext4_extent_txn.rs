@@ -7,7 +7,7 @@
 //! journal transaction. The same source is linked into kernel ext4 and UFSD.
 //!
 //! `host_std` is set only by the P2 host harness
-//! (kernel/fs/diskfs/tests/run-partial-trunc-host.sh) so this file can be
+//! (kernel/fs/diskfs/ext4/tests/run-partial-trunc-host.sh) so this file can be
 //! linked into a hosted C test binary; production builds never set it.
 #![cfg_attr(not(any(test, host_std)), no_std)]
 

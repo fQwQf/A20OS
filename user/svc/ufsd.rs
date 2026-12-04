@@ -18,7 +18,7 @@ mod jbd2_txn;
 mod jbd2_record;
 #[path = "ext4_orphan.rs"]
 mod ext4_orphan;
-#[path = "../../kernel/fs/diskfs/ext4_extent_txn.rs"]
+#[path = "../../kernel/fs/diskfs/ext4/ext4_extent_txn.rs"]
 mod ext4_extent_txn;
 #[path = "ufs_lifetime.rs"]
 mod lifetime;

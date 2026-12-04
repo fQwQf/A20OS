@@ -16,7 +16,7 @@
 # independent e2fsck checks. A separate Rust image injects one EIO and retries.
 set -eu
 
-repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
 work=${P2_HOST_WORK:-/tmp/opencode/p2-host}
 rm -rf "$work"
 mkdir -p "$work"
@@ -29,10 +29,10 @@ rustc --version
 mke2fs -V 2>&1 | head -1
 e2fsck -V 2>&1 | head -1
 
-DISKFS_SRCS="kernel/fs/diskfs/ext4.c kernel/fs/diskfs/ext4_namei.c \
-kernel/fs/diskfs/ext4_file.c kernel/fs/diskfs/ext4_journal.c \
-kernel/fs/diskfs/ext4_csum.c kernel/fs/diskfs/ext4_sync.c \
-kernel/fs/diskfs/ext4_xattr.c"
+DISKFS_SRCS="kernel/fs/diskfs/ext4/ext4.c kernel/fs/diskfs/ext4/ext4_namei.c \
+kernel/fs/diskfs/ext4/ext4_file.c kernel/fs/diskfs/ext4/ext4_journal.c \
+kernel/fs/diskfs/ext4/ext4_csum.c kernel/fs/diskfs/ext4/ext4_sync.c \
+kernel/fs/diskfs/ext4/ext4_xattr.c"
 FSCOMPAT_SRCS="user/svc/fscompat/compat.c user/svc/fscompat/bcache_user.c"
 HOST_INC="-Iuser/svc/fscompat -Ikernel/include -Ikernel/arch/riscv64/include"
 
@@ -54,18 +54,18 @@ dumpe2fs -h "$work/base.img" 2>/dev/null | grep -E "^Free blocks" \
 
 echo "== build harness (C reference selector) =="
 cc -std=gnu11 -O1 -ffunction-sections -fdata-sections -Wno-builtin-declaration-mismatch \
-    $HOST_INC $DISKFS_SRCS $FSCOMPAT_SRCS kernel/fs/diskfs/tests/ext4_partial_trunc_host.c \
+    $HOST_INC $DISKFS_SRCS $FSCOMPAT_SRCS kernel/fs/diskfs/ext4/tests/ext4_partial_trunc_host.c \
     -Wl,--gc-sections -o "$work/harness-c"
 
 echo "== build Rust transaction static library =="
 rustc --edition 2021 --crate-type staticlib --cfg host_std \
-    -C opt-level=1 kernel/fs/diskfs/ext4_extent_txn.rs \
+    -C opt-level=1 kernel/fs/diskfs/ext4/ext4_extent_txn.rs \
     -o "$work/libext4_extent_txn.a"
 
 echo "== build harness (Rust selector) =="
 cc -std=gnu11 -O1 -DCONFIG_EXT4_RUST_EXTENT_TXN \
     -ffunction-sections -fdata-sections -Wno-builtin-declaration-mismatch \
-    $HOST_INC $DISKFS_SRCS $FSCOMPAT_SRCS kernel/fs/diskfs/tests/ext4_partial_trunc_host.c \
+    $HOST_INC $DISKFS_SRCS $FSCOMPAT_SRCS kernel/fs/diskfs/ext4/tests/ext4_partial_trunc_host.c \
     "$work/libext4_extent_txn.a" \
     -Wl,--gc-sections -o "$work/harness-rust"
 
@@ -73,12 +73,12 @@ echo "== build isolated Rust failure-injection harness =="
 cc -std=gnu11 -O1 -DCONFIG_EXT4_RUST_EXTENT_TXN \
     -DCONFIG_EXT4_TEST_TRUNC_FREE_FAIL_ONCE \
     -ffunction-sections -fdata-sections -Wno-builtin-declaration-mismatch \
-    $HOST_INC $DISKFS_SRCS $FSCOMPAT_SRCS kernel/fs/diskfs/tests/ext4_partial_trunc_host.c \
+    $HOST_INC $DISKFS_SRCS $FSCOMPAT_SRCS kernel/fs/diskfs/ext4/tests/ext4_partial_trunc_host.c \
     "$work/libext4_extent_txn.a" \
     -Wl,--gc-sections -o "$work/harness-rust-fault"
 
 echo "== Rust unit tests (transaction, incl. failure paths) =="
-rustc --test --edition=2021 kernel/fs/diskfs/ext4_extent_txn.rs \
+rustc --test --edition=2021 kernel/fs/diskfs/ext4/ext4_extent_txn.rs \
     -o "$work/ext4-extent-txn-tests"
 "$work/ext4-extent-txn-tests" > "$work/rust-unit-tests.log" 2>&1
 cat "$work/rust-unit-tests.log"

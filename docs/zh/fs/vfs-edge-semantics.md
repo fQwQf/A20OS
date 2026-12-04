@@ -78,9 +78,9 @@
 
 - `kernel/abi/linux/sys_path.c`：校验 flag；允许 `RENAME_NOREPLACE | RENAME_EXCHANGE`；拒绝 `RENAME_WHITEOUT` 和不兼容组合。
 - `kernel/fs/vfs.c`：由 `vfs_rename_flags` 校验并传递 flags；在委托给 `old_dir->ops->rename` 前检查 cross-mount（`-EXDEV`）和 permission/sticky-bit 规则。`vfs_rename` 保留为 flags 为 0 的 wrapper；没有 same-target `-EINVAL` 检查，普通 same-path no-op 由后端返回成功。
-- `kernel/fs/diskfs/ramfs.c`：在 `ramfs_vnode_rename` 中实现 `RENAME_NOREPLACE`（现有 lookup）和 `RENAME_EXCHANGE`。
-- `kernel/fs/diskfs/ext4.c`：扩展 `ext4_vn_rename`，处理 `RENAME_NOREPLACE` 和 `RENAME_EXCHANGE`。
-- `kernel/fs/diskfs/fat32.c` / `fat32_vn.c`：已接入 rename，支持普通替换、跨目录移动与 `RENAME_NOREPLACE`；不支持 `RENAME_EXCHANGE`。
+- `kernel/fs/ramfs.c`：在 `ramfs_vnode_rename` 中实现 `RENAME_NOREPLACE`（现有 lookup）和 `RENAME_EXCHANGE`。
+- `kernel/fs/diskfs/ext4/ext4.c`：扩展 `ext4_vn_rename`，处理 `RENAME_NOREPLACE` 和 `RENAME_EXCHANGE`。
+- `kernel/fs/diskfs/fat32/fat32.c` / `fat32_vn.c`：已接入 rename，支持普通替换、跨目录移动与 `RENAME_NOREPLACE`；不支持 `RENAME_EXCHANGE`。
 - 后端 vnode ops 签名变更：`int (*rename)(vnode_t *old_dir, const char *old_name, vnode_t *new_dir, const char *new_name, unsigned int flags)`。
 - `kernel/include/fs/vfs.h`：更新 `rename` 函数指针类型并增加 `RENAME_*` 常量。
 - `user/cmds/stress/vfs_edge.c`：当前在 ramfs 上覆盖 `NOREPLACE` 与 `EXCHANGE`。
@@ -152,7 +152,7 @@ P1 保留全局 RAM xattr 表，并收紧 ABI 表面：
 - `kernel/fs/xattr.c`：`xattr_check_namespace` helper 与 capability 检查。
 - `kernel/abi/linux/sys_xattr.c`：通过 vnode xattr helper 执行 namespace 检查。
 - `kernel/include/fs/xattr.h`：namespace 常量。
-- `kernel/fs/diskfs/fat32.c` / `kernel/fs/diskfs/ext4.c`：暂不增加后端 xattr hook。
+- `kernel/fs/diskfs/fat32/fat32.c` / `kernel/fs/diskfs/ext4/ext4.c`：暂不增加后端 xattr hook。
 - `user/cmds/stress/vfs_edge.c`：覆盖 user/invalid/trusted namespace 的选定行为。
 
 ## 7. Symlink loop limit
@@ -284,9 +284,9 @@ mount 现在同时以两种方式表达，二者一起维护、不会对同一�
 | `kernel/fs/vfs/dcache.c` | 普通 lookup 优化缓存；`RESOLVE_CACHED` 通过 dcache 命中检查实现（未命中 `-EAGAIN`） |
 | `kernel/fs/vfs/stat_perm.c` | `vfs_vnode_stat`、permission 与 RAM time-meta |
 | `kernel/fs/xattr.c` | namespace validation helper |
-| `kernel/fs/diskfs/ramfs.c` | `RENAME_NOREPLACE` / `RENAME_EXCHANGE` |
-| `kernel/fs/diskfs/ext4.c` | `RENAME_NOREPLACE` / `RENAME_EXCHANGE` |
-| `kernel/fs/diskfs/fat32.c`、`fat32_vn.c` | 普通 rename 与 `RENAME_NOREPLACE`；不支持 exchange |
+| `kernel/fs/ramfs.c` | `RENAME_NOREPLACE` / `RENAME_EXCHANGE` |
+| `kernel/fs/diskfs/ext4/ext4.c` | `RENAME_NOREPLACE` / `RENAME_EXCHANGE` |
+| `kernel/fs/diskfs/fat32/fat32.c`、`fat32_vn.c` | 普通 rename 与 `RENAME_NOREPLACE`；不支持 exchange |
 | `kernel/include/fs/vfs.h` | 新常量和 vnode ops 签名 |
 | `kernel/include/abi/linux/fcntl.h` | `RESOLVE_*` 和 `RENAME_*` ABI 值 |
 | `kernel/include/abi/linux/stat.h` | 已定义 `STATX_*` |
