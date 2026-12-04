@@ -352,6 +352,7 @@ int64_t sys_a20_channel_send(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
+    if (!task_cred_snapshot(cur)) return -A20_ERR_ACCESS;
 
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.channel,
@@ -535,6 +536,7 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
+    if (!task_cred_snapshot(cur)) return -A20_ERR_ACCESS;
 
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.channel,

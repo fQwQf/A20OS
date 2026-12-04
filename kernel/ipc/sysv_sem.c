@@ -147,14 +147,14 @@ unsigned int a20_sysv_sem_txn_uid(void *context)
 {
     (void)context;
     sec_cred_t *sc = task_cred_snapshot(proc_current());
-    return sc ? (unsigned int)sc->v.euid : 0;
+    return sc ? (unsigned int)sc->v.euid : (unsigned int)-1;
 }
 
 unsigned int a20_sysv_sem_txn_gid(void *context)
 {
     (void)context;
     sec_cred_t *sc = task_cred_snapshot(proc_current());
-    return sc ? (unsigned int)sc->v.egid : 0;
+    return sc ? (unsigned int)sc->v.egid : (unsigned int)-1;
 }
 
 int a20_sysv_sem_txn_cap(int cap)
@@ -239,6 +239,9 @@ void a20_sysv_sem_txn_wake(void *context, void *set_opaque)
 
 int sysv_sem_get(int key, int nsems, int semflg)
 {
+    task_t *cur = proc_current();
+    if (cur && !task_cred_snapshot(cur))
+        return -EACCES;
     return a20_sysv_sem_get_txn(g_sem, SYSV_SEM_MAX, NULL, key, nsems, semflg);
 }
 

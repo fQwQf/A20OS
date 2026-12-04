@@ -246,7 +246,7 @@ typedef struct a20_ch_message {
     uint32_t                sender_gid;
     uint32_t                sender_egid;
     uint32_t                sender_ngroups;
-    uint32_t                sender_pad;
+    uint32_t                sender_valid;
     uint64_t                sender_cap_effective;
     uint64_t                sender_cap_permitted;
     uint64_t                sender_cap_ambient;
