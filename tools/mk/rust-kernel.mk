@@ -3,6 +3,7 @@
 # reviewed alongside each architecture's C flags.
 RUSTC ?= rustc
 CARGO ?= cargo
+RUSTC_VERSION_VERBOSE := $(shell $(RUSTC) --version --verbose 2>/dev/null)
 
 RUST_OPT_FLAG := $(firstword $(filter -O0 -O1 -O2 -O3 -Os,$(if $(filter mcu,$(PROFILE)),$(TRIM_PROFILE_MCU_OPT),$(OPT))))
 RUST_OPT_LEVEL := $(if $(filter -Os,$(RUST_OPT_FLAG)),s,$(patsubst -O%,%,$(RUST_OPT_FLAG)))
@@ -46,7 +47,7 @@ ifneq ($(strip $(RUST_AARCH64_SELECTED)),)
 RUST_AARCH64_RUSTSRC_DIR := $(shell $(RUSTC) --print sysroot 2>/dev/null)/lib/rustlib/src/rust/library
 RUST_AARCH64_RUSTSRC_HASH := $(shell if test -d "$(RUST_AARCH64_RUSTSRC_DIR)"; then find "$(RUST_AARCH64_RUSTSRC_DIR)" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1; else echo rust-src-missing; fi)
 RUST_AARCH64_CORE_INPUT_HASH := $(shell sha256sum tools/rust/core/Cargo.toml tools/rust/core/Cargo.lock tools/rust/core/src/lib.rs | sha256sum | cut -d' ' -f1)
-RUST_AARCH64_CORE_ID := $(shell printf '%s\n' '$(RUSTC)|$(shell $(RUSTC) --version --verbose 2>/dev/null)|$(CARGO)|$(shell $(CARGO) --version 2>/dev/null)|$(RUST_AARCH64_TARGET)|panic=abort,opt=$(RUST_OPT_LEVEL),debuginfo=$(RUST_DEBUG_INFO),codegen-units=1,features=softfloat,build-std=core|rust-src=$(RUST_AARCH64_RUSTSRC_HASH)|inputs=$(RUST_AARCH64_CORE_INPUT_HASH)' | sha256sum | cut -c1-32)
+RUST_AARCH64_CORE_ID := $(shell printf '%s\n' '$(RUSTC)|$(RUSTC_VERSION_VERBOSE)|$(CARGO)|$(shell $(CARGO) --version 2>/dev/null)|$(RUST_AARCH64_TARGET)|panic=abort,opt=$(RUST_OPT_LEVEL),debuginfo=$(RUST_DEBUG_INFO),codegen-units=1,features=softfloat,build-std=core|rust-src=$(RUST_AARCH64_RUSTSRC_HASH)|inputs=$(RUST_AARCH64_CORE_INPUT_HASH)' | sha256sum | cut -c1-32)
 endif
 endif
 RUST_AARCH64_CORE_CACHE := $(RUST_AARCH64_CORE_CACHE_ROOT)/aarch64-softfloat-$(RUST_AARCH64_CORE_ID)
@@ -76,7 +77,7 @@ FORCE_RUST_AARCH64_CORE_FLAGS:
 
 $(RUST_AARCH64_CORE_FLAGS): FORCE_RUST_AARCH64_CORE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' 'identity=$(RUST_AARCH64_CORE_ID)' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null)' '$(CARGO) $(shell $(CARGO) --version 2>/dev/null)' 'target=$(RUST_AARCH64_TARGET) panic=abort opt=$(RUST_OPT_LEVEL) debuginfo=$(RUST_DEBUG_INFO) codegen-units=1 features=softfloat build-std=core' 'rust-src=$(RUST_AARCH64_RUSTSRC_HASH)' 'inputs=$(RUST_AARCH64_CORE_INPUT_HASH)' > $@.tmp
+	@printf '%s\n' 'identity=$(RUST_AARCH64_CORE_ID)' '$(RUSTC) $(RUSTC_VERSION_VERBOSE)' '$(CARGO) $(shell $(CARGO) --version 2>/dev/null)' 'target=$(RUST_AARCH64_TARGET) panic=abort opt=$(RUST_OPT_LEVEL) debuginfo=$(RUST_DEBUG_INFO) codegen-units=1 features=softfloat build-std=core' 'rust-src=$(RUST_AARCH64_RUSTSRC_HASH)' 'inputs=$(RUST_AARCH64_CORE_INPUT_HASH)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_AARCH64_CORE_READY): tools/rust/core/Cargo.toml tools/rust/core/Cargo.lock tools/rust/core/src/lib.rs $(RUST_AARCH64_CORE_FLAGS)
@@ -95,7 +96,7 @@ FORCE_RUST_RV32_CORE_FLAGS:
 
 $(RUST_RV32_CORE_FLAGS): FORCE_RUST_RV32_CORE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) | $(CARGO) $(shell $(CARGO) --version 2>/dev/null) | $(RUST_RV32_TARGET) | $(shell sha256sum $(RUST_RV32_TARGET) 2>/dev/null)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) | $(CARGO) $(shell $(CARGO) --version 2>/dev/null) | $(RUST_RV32_TARGET) | $(shell sha256sum $(RUST_RV32_TARGET) 2>/dev/null)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; rm -f $(RUST_RV32_CORE_READY); else rm -f $@.tmp; fi
 
 $(RUST_RV32_CORE_READY): $(RUST_RV32_TARGET) tools/rust/core/Cargo.toml tools/rust/core/Cargo.lock tools/rust/core/src/lib.rs $(RUST_RV32_CORE_FLAGS)
@@ -443,7 +444,7 @@ define RUST_FD_ABI_STATE_RULE
 FORCE_$(1)_FLAGS:
 $($(1)_OBJECT).flags: FORCE_$(1)_FLAGS
 	@mkdir -p $$(dir $$@)
-	@printf '%s\n' '$$(RUSTC) $$(shell $$(RUSTC) --version --verbose 2>/dev/null) --target $$($(1)_TARGET) -C panic=abort -C opt-level=$$(RUST_OPT_LEVEL) -C debuginfo=$$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$$($(1)_CODE_MODEL) $$($(1)_EXTRA) -C target-feature=$$($(1)_FEATURES) $$(RUST_TARGET_BUILD_ID)' > $$@.tmp
+	@printf '%s\n' '$$(RUSTC) $$(RUSTC_VERSION_VERBOSE) --target $$($(1)_TARGET) -C panic=abort -C opt-level=$$(RUST_OPT_LEVEL) -C debuginfo=$$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$$($(1)_CODE_MODEL) $$($(1)_EXTRA) -C target-feature=$$($(1)_FEATURES) $$(RUST_TARGET_BUILD_ID)' > $$@.tmp
 	@if ! cmp -s $$@.tmp $$@; then mv $$@.tmp $$@; else rm -f $$@.tmp; fi
 $($(1)_OBJECT): $$($(1)_SRC) tools/mk/rust-kernel.mk $($(1)_OBJECT).flags $$(RUST_TARGET_CORE_READY)
 	@mkdir -p $$(dir $$@)
@@ -999,7 +1000,7 @@ RUST_VIRTIO_BLK_CORE_FLAGS_STAMP := $(BUILD_DIR)/rust/.virtio-blk-core-flags
 FORCE_RUST_VIRTIO_BLK_CORE_FLAGS:
 $(RUST_VIRTIO_BLK_CORE_FLAGS_STAMP): FORCE_RUST_VIRTIO_BLK_CORE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VIRTIO_BLK_CORE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C code-model=$(RUST_VIRTIO_BLK_CORE_CODE_MODEL) $(RUST_TARGET_OBJECT_FLAGS) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VIRTIO_BLK_CORE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C code-model=$(RUST_VIRTIO_BLK_CORE_CODE_MODEL) $(RUST_TARGET_OBJECT_FLAGS) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 $(RUST_VIRTIO_BLK_CORE_OBJECT): $(RUST_VIRTIO_BLK_CORE_SRC) tools/mk/rust-kernel.mk $(RUST_VIRTIO_BLK_CORE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
@@ -1048,7 +1049,7 @@ RUST_ENVELOPE_POLICY_FLAGS_STAMP := $(BUILD_DIR)/rust/.envelope-policy-flags
 FORCE_RUST_ENVELOPE_POLICY_FLAGS:
 $(RUST_ENVELOPE_POLICY_FLAGS_STAMP): FORCE_RUST_ENVELOPE_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_ENVELOPE_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ENVELOPE_POLICY_CODE_MODEL) $(RUST_ENVELOPE_POLICY_EXTRA) -C target-feature=$(RUST_ENVELOPE_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_ENVELOPE_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ENVELOPE_POLICY_CODE_MODEL) $(RUST_ENVELOPE_POLICY_EXTRA) -C target-feature=$(RUST_ENVELOPE_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 $(RUST_ENVELOPE_POLICY_OBJECT): $(RUST_ENVELOPE_POLICY_SRC) kernel/include/security/envelope_policy.h tools/mk/rust-kernel.mk $(RUST_ENVELOPE_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
@@ -1085,7 +1086,7 @@ FORCE_RUST_DRIVER_REGISTRY_FLAGS:
 
 $(RUST_DRIVER_REGISTRY_FLAGS_STAMP): FORCE_RUST_DRIVER_REGISTRY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_DRIVER_REGISTRY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_DRIVER_REGISTRY_CODE_MODEL) $(RUST_DRIVER_REGISTRY_EXTRA) -C target-feature=$(RUST_DRIVER_REGISTRY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_DRIVER_REGISTRY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_DRIVER_REGISTRY_CODE_MODEL) $(RUST_DRIVER_REGISTRY_EXTRA) -C target-feature=$(RUST_DRIVER_REGISTRY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_DRIVER_REGISTRY_OBJECT): $(RUST_DRIVER_REGISTRY_SRC) tools/mk/rust-kernel.mk $(RUST_DRIVER_REGISTRY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1135,7 +1136,7 @@ FORCE_RUST_KERNEL_RUNTIME_FLAGS:
 
 $(RUST_KERNEL_RUNTIME_FLAGS_STAMP): FORCE_RUST_KERNEL_RUNTIME_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_KERNEL_RUNTIME_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_KERNEL_RUNTIME_CODE_MODEL) $(RUST_KERNEL_RUNTIME_EXTRA) -C target-feature=$(RUST_KERNEL_RUNTIME_FEATURES) $(if $(filter 1,$(RUST_RUNTIME_TEST)),--cfg a20_rust_runtime_panic_test,) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_KERNEL_RUNTIME_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_KERNEL_RUNTIME_CODE_MODEL) $(RUST_KERNEL_RUNTIME_EXTRA) -C target-feature=$(RUST_KERNEL_RUNTIME_FEATURES) $(if $(filter 1,$(RUST_RUNTIME_TEST)),--cfg a20_rust_runtime_panic_test,) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 ifeq ($(strip $(RUST_KERNEL_RUNTIME_TARGET)),)
@@ -1188,7 +1189,7 @@ FORCE_RUST_MUTEX_STATE_FLAGS:
 
 $(RUST_MUTEX_STATE_FLAGS_STAMP): FORCE_RUST_MUTEX_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MUTEX_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MUTEX_STATE_CODE_MODEL) $(RUST_MUTEX_STATE_EXTRA) -C target-feature=$(RUST_MUTEX_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MUTEX_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MUTEX_STATE_CODE_MODEL) $(RUST_MUTEX_STATE_EXTRA) -C target-feature=$(RUST_MUTEX_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MUTEX_STATE_OBJECT): $(RUST_MUTEX_STATE_SRC) tools/mk/rust-kernel.mk $(RUST_MUTEX_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1238,7 +1239,7 @@ FORCE_RUST_VMO_PAGE_FLAGS:
 
 $(RUST_VMO_PAGE_FLAGS_STAMP): FORCE_RUST_VMO_PAGE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VMO_PAGE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMO_PAGE_CODE_MODEL) $(RUST_VMO_PAGE_EXTRA) -C target-feature=$(RUST_VMO_PAGE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VMO_PAGE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMO_PAGE_CODE_MODEL) $(RUST_VMO_PAGE_EXTRA) -C target-feature=$(RUST_VMO_PAGE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VMO_PAGE_OBJECT): $(RUST_VMO_PAGE_SRC) kernel/mm/vmo_sparse.rs tools/mk/rust-kernel.mk $(RUST_VMO_PAGE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1288,7 +1289,7 @@ FORCE_RUST_VMO_LIFECYCLE_FLAGS:
 
 $(RUST_VMO_LIFECYCLE_FLAGS_STAMP): FORCE_RUST_VMO_LIFECYCLE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VMO_LIFECYCLE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMO_LIFECYCLE_CODE_MODEL) $(RUST_VMO_LIFECYCLE_EXTRA) -C target-feature=$(RUST_VMO_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VMO_LIFECYCLE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMO_LIFECYCLE_CODE_MODEL) $(RUST_VMO_LIFECYCLE_EXTRA) -C target-feature=$(RUST_VMO_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VMO_LIFECYCLE_OBJECT): $(RUST_VMO_LIFECYCLE_SRC) tools/mk/rust-kernel.mk $(RUST_VMO_LIFECYCLE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1340,7 +1341,7 @@ FORCE_RUST_VMO_PAGER_FLAGS:
 
 $(RUST_VMO_PAGER_FLAGS_STAMP): FORCE_RUST_VMO_PAGER_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VMO_PAGER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMO_PAGER_CODE_MODEL) $(RUST_VMO_PAGER_EXTRA) -C target-feature=$(RUST_VMO_PAGER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VMO_PAGER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMO_PAGER_CODE_MODEL) $(RUST_VMO_PAGER_EXTRA) -C target-feature=$(RUST_VMO_PAGER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VMO_PAGER_OBJECT): $(RUST_VMO_PAGER_SRC) tools/mk/rust-kernel.mk $(RUST_VMO_PAGER_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1391,7 +1392,7 @@ FORCE_RUST_COMPLETION_STATE_FLAGS:
 
 $(RUST_COMPLETION_STATE_FLAGS_STAMP): FORCE_RUST_COMPLETION_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_COMPLETION_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COMPLETION_STATE_CODE_MODEL) $(RUST_COMPLETION_STATE_EXTRA) -C target-feature=$(RUST_COMPLETION_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_COMPLETION_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COMPLETION_STATE_CODE_MODEL) $(RUST_COMPLETION_STATE_EXTRA) -C target-feature=$(RUST_COMPLETION_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_COMPLETION_STATE_OBJECT): $(RUST_COMPLETION_STATE_SRC) tools/mk/rust-kernel.mk $(RUST_COMPLETION_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1442,7 +1443,7 @@ FORCE_RUST_VMA_REGION_FLAGS:
 
 $(RUST_VMA_REGION_FLAGS_STAMP): FORCE_RUST_VMA_REGION_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VMA_REGION_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMA_REGION_CODE_MODEL) $(RUST_VMA_REGION_EXTRA) -C target-feature=$(RUST_VMA_REGION_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VMA_REGION_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMA_REGION_CODE_MODEL) $(RUST_VMA_REGION_EXTRA) -C target-feature=$(RUST_VMA_REGION_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VMA_REGION_OBJECT): $(RUST_VMA_REGION_SRC) tools/mk/rust-kernel.mk $(RUST_VMA_REGION_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1492,7 +1493,7 @@ FORCE_RUST_MMAP_POLICY_FLAGS:
 
 $(RUST_MMAP_POLICY_FLAGS_STAMP): FORCE_RUST_MMAP_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MMAP_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MMAP_POLICY_CODE_MODEL) $(RUST_MMAP_POLICY_EXTRA) -C target-feature=$(RUST_MMAP_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MMAP_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MMAP_POLICY_CODE_MODEL) $(RUST_MMAP_POLICY_EXTRA) -C target-feature=$(RUST_MMAP_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MMAP_POLICY_OBJECT): $(RUST_MMAP_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_MMAP_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1541,7 +1542,7 @@ FORCE_RUST_SWAP_SLOTS_FLAGS:
 
 $(RUST_SWAP_SLOTS_FLAGS_STAMP): FORCE_RUST_SWAP_SLOTS_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_SWAP_SLOTS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_SWAP_SLOTS_CODE_MODEL) $(RUST_SWAP_SLOTS_EXTRA) -C target-feature=$(RUST_SWAP_SLOTS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_SWAP_SLOTS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_SWAP_SLOTS_CODE_MODEL) $(RUST_SWAP_SLOTS_EXTRA) -C target-feature=$(RUST_SWAP_SLOTS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_SWAP_SLOTS_OBJECT): $(RUST_SWAP_SLOTS_SRC) tools/mk/rust-kernel.mk $(RUST_SWAP_SLOTS_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1590,7 +1591,7 @@ FORCE_RUST_OOM_POLICY_FLAGS:
 
 $(RUST_OOM_POLICY_FLAGS_STAMP): FORCE_RUST_OOM_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_OOM_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_OOM_POLICY_CODE_MODEL) $(RUST_OOM_POLICY_EXTRA) -C target-feature=$(RUST_OOM_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_OOM_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_OOM_POLICY_CODE_MODEL) $(RUST_OOM_POLICY_EXTRA) -C target-feature=$(RUST_OOM_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_OOM_POLICY_OBJECT): $(RUST_OOM_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_OOM_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1641,7 +1642,7 @@ FORCE_RUST_FLAT_POLICY_FLAGS:
 
 $(RUST_FLAT_POLICY_FLAGS_STAMP): FORCE_RUST_FLAT_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_FLAT_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_FLAT_POLICY_CODE_MODEL) $(RUST_FLAT_POLICY_EXTRA) -C target-feature=$(RUST_FLAT_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_FLAT_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_FLAT_POLICY_CODE_MODEL) $(RUST_FLAT_POLICY_EXTRA) -C target-feature=$(RUST_FLAT_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_FLAT_POLICY_OBJECT): $(RUST_FLAT_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_FLAT_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1689,7 +1690,7 @@ FORCE_RUST_FAULT_STATUS_FLAGS:
 
 $(RUST_FAULT_STATUS_FLAGS_STAMP): FORCE_RUST_FAULT_STATUS_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_FAULT_STATUS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_FAULT_STATUS_CODE_MODEL) $(RUST_FAULT_STATUS_EXTRA) -C target-feature=$(RUST_FAULT_STATUS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_FAULT_STATUS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_FAULT_STATUS_CODE_MODEL) $(RUST_FAULT_STATUS_EXTRA) -C target-feature=$(RUST_FAULT_STATUS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_FAULT_STATUS_OBJECT): $(RUST_FAULT_STATUS_SRC) tools/mk/rust-kernel.mk $(RUST_FAULT_STATUS_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1737,7 +1738,7 @@ FORCE_RUST_COW_FAULT_FLAGS:
 
 $(RUST_COW_FAULT_FLAGS_STAMP): FORCE_RUST_COW_FAULT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_COW_FAULT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COW_FAULT_CODE_MODEL) $(RUST_COW_FAULT_EXTRA) -C target-feature=$(RUST_COW_FAULT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_COW_FAULT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COW_FAULT_CODE_MODEL) $(RUST_COW_FAULT_EXTRA) -C target-feature=$(RUST_COW_FAULT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_COW_FAULT_OBJECT): $(RUST_COW_FAULT_SRC) tools/mk/rust-kernel.mk $(RUST_COW_FAULT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1785,7 +1786,7 @@ FORCE_RUST_COW_STATUS_FLAGS:
 
 $(RUST_COW_STATUS_FLAGS_STAMP): FORCE_RUST_COW_STATUS_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_COW_STATUS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COW_STATUS_CODE_MODEL) $(RUST_COW_STATUS_EXTRA) -C target-feature=$(RUST_COW_STATUS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_COW_STATUS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COW_STATUS_CODE_MODEL) $(RUST_COW_STATUS_EXTRA) -C target-feature=$(RUST_COW_STATUS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_COW_STATUS_OBJECT): $(RUST_COW_STATUS_SRC) tools/mk/rust-kernel.mk $(RUST_COW_STATUS_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1834,7 +1835,7 @@ FORCE_RUST_COW_CLONE_FLAGS:
 
 $(RUST_COW_CLONE_FLAGS_STAMP): FORCE_RUST_COW_CLONE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_COW_CLONE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COW_CLONE_CODE_MODEL) $(RUST_COW_CLONE_EXTRA) -C target-feature=$(RUST_COW_CLONE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_COW_CLONE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COW_CLONE_CODE_MODEL) $(RUST_COW_CLONE_EXTRA) -C target-feature=$(RUST_COW_CLONE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_COW_CLONE_OBJECT): $(RUST_COW_CLONE_SRC) tools/mk/rust-kernel.mk $(RUST_COW_CLONE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1882,7 +1883,7 @@ FORCE_RUST_VMAR_POLICY_FLAGS:
 
 $(RUST_VMAR_POLICY_FLAGS_STAMP): FORCE_RUST_VMAR_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VMAR_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMAR_POLICY_CODE_MODEL) $(RUST_VMAR_POLICY_EXTRA) -C target-feature=$(RUST_VMAR_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VMAR_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_VMAR_POLICY_CODE_MODEL) $(RUST_VMAR_POLICY_EXTRA) -C target-feature=$(RUST_VMAR_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VMAR_POLICY_OBJECT): $(RUST_VMAR_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_VMAR_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1930,7 +1931,7 @@ FORCE_RUST_MPROTECT_TXN_FLAGS:
 
 $(RUST_MPROTECT_TXN_FLAGS_STAMP): FORCE_RUST_MPROTECT_TXN_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MPROTECT_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MPROTECT_TXN_CODE_MODEL) $(RUST_MPROTECT_TXN_EXTRA) -C target-feature=$(RUST_MPROTECT_TXN_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MPROTECT_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MPROTECT_TXN_CODE_MODEL) $(RUST_MPROTECT_TXN_EXTRA) -C target-feature=$(RUST_MPROTECT_TXN_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MPROTECT_TXN_OBJECT): $(RUST_MPROTECT_TXN_SRC) tools/mk/rust-kernel.mk $(RUST_MPROTECT_TXN_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -1978,7 +1979,7 @@ FORCE_RUST_MADVISE_POLICY_FLAGS:
 
 $(RUST_MADVISE_POLICY_FLAGS_STAMP): FORCE_RUST_MADVISE_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MADVISE_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MADVISE_POLICY_CODE_MODEL) $(RUST_MADVISE_POLICY_EXTRA) -C target-feature=$(RUST_MADVISE_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MADVISE_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MADVISE_POLICY_CODE_MODEL) $(RUST_MADVISE_POLICY_EXTRA) -C target-feature=$(RUST_MADVISE_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MADVISE_POLICY_OBJECT): $(RUST_MADVISE_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_MADVISE_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2027,7 +2028,7 @@ FORCE_RUST_MSEAL_POLICY_FLAGS:
 
 $(RUST_MSEAL_POLICY_FLAGS_STAMP): FORCE_RUST_MSEAL_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MSEAL_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MSEAL_POLICY_CODE_MODEL) $(RUST_MSEAL_POLICY_EXTRA) -C target-feature=$(RUST_MSEAL_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MSEAL_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MSEAL_POLICY_CODE_MODEL) $(RUST_MSEAL_POLICY_EXTRA) -C target-feature=$(RUST_MSEAL_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MSEAL_POLICY_OBJECT): $(RUST_MSEAL_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_MSEAL_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2075,7 +2076,7 @@ FORCE_RUST_MEMPOLICY_STATE_FLAGS:
 
 $(RUST_MEMPOLICY_STATE_FLAGS_STAMP): FORCE_RUST_MEMPOLICY_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MEMPOLICY_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MEMPOLICY_STATE_CODE_MODEL) $(RUST_MEMPOLICY_STATE_EXTRA) -C target-feature=$(RUST_MEMPOLICY_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MEMPOLICY_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MEMPOLICY_STATE_CODE_MODEL) $(RUST_MEMPOLICY_STATE_EXTRA) -C target-feature=$(RUST_MEMPOLICY_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MEMPOLICY_STATE_OBJECT): $(RUST_MEMPOLICY_STATE_SRC) tools/mk/rust-kernel.mk $(RUST_MEMPOLICY_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2123,7 +2124,7 @@ FORCE_RUST_MUNMAP_TXN_FLAGS:
 
 $(RUST_MUNMAP_TXN_FLAGS_STAMP): FORCE_RUST_MUNMAP_TXN_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MUNMAP_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MUNMAP_TXN_CODE_MODEL) $(RUST_MUNMAP_TXN_EXTRA) -C target-feature=$(RUST_MUNMAP_TXN_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MUNMAP_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_MUNMAP_TXN_CODE_MODEL) $(RUST_MUNMAP_TXN_EXTRA) -C target-feature=$(RUST_MUNMAP_TXN_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MUNMAP_TXN_OBJECT): $(RUST_MUNMAP_TXN_SRC) tools/mk/rust-kernel.mk $(RUST_MUNMAP_TXN_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2171,7 +2172,7 @@ FORCE_RUST_ASLR_POLICY_FLAGS:
 
 $(RUST_ASLR_POLICY_FLAGS_STAMP): FORCE_RUST_ASLR_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_ASLR_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ASLR_POLICY_CODE_MODEL) $(RUST_ASLR_POLICY_EXTRA) -C target-feature=$(RUST_ASLR_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_ASLR_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ASLR_POLICY_CODE_MODEL) $(RUST_ASLR_POLICY_EXTRA) -C target-feature=$(RUST_ASLR_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_ASLR_POLICY_OBJECT): $(RUST_ASLR_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_ASLR_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2219,7 +2220,7 @@ FORCE_RUST_WX_POLICY_FLAGS:
 
 $(RUST_WX_POLICY_FLAGS_STAMP): FORCE_RUST_WX_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_WX_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WX_POLICY_CODE_MODEL) $(RUST_WX_POLICY_EXTRA) -C target-feature=$(RUST_WX_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_WX_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WX_POLICY_CODE_MODEL) $(RUST_WX_POLICY_EXTRA) -C target-feature=$(RUST_WX_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_WX_POLICY_OBJECT): $(RUST_WX_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_WX_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2257,7 +2258,7 @@ FORCE_RUST_HANDLE_SLOT_FLAGS:
 
 $(RUST_HANDLE_SLOT_FLAGS_STAMP): FORCE_RUST_HANDLE_SLOT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_HANDLE_SLOT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_HANDLE_SLOT_CODE_MODEL) $(RUST_HANDLE_SLOT_EXTRA) -C target-feature=$(RUST_HANDLE_SLOT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_HANDLE_SLOT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_HANDLE_SLOT_CODE_MODEL) $(RUST_HANDLE_SLOT_EXTRA) -C target-feature=$(RUST_HANDLE_SLOT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_HANDLE_SLOT_OBJECT): $(RUST_HANDLE_SLOT_SRC) $(RUST_HANDLE_ENTRY_SRC) tools/mk/rust-kernel.mk $(RUST_HANDLE_SLOT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2315,7 +2316,7 @@ FORCE_RUST_DONTUNMAP_FLAGS:
 
 $(RUST_DONTUNMAP_FLAGS_STAMP): FORCE_RUST_DONTUNMAP_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_DONTUNMAP_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_DONTUNMAP_CODE_MODEL) $(RUST_DONTUNMAP_EXTRA) -C target-feature=$(RUST_DONTUNMAP_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_DONTUNMAP_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_DONTUNMAP_CODE_MODEL) $(RUST_DONTUNMAP_EXTRA) -C target-feature=$(RUST_DONTUNMAP_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_DONTUNMAP_TXN_OBJECT): $(RUST_DONTUNMAP_TXN_SRC) tools/mk/rust-kernel.mk $(RUST_DONTUNMAP_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2400,7 +2401,7 @@ FORCE_RUST_CHANNEL_RECV_FLAGS:
 
 $(RUST_CHANNEL_RECV_FLAGS_STAMP): FORCE_RUST_CHANNEL_RECV_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_CHANNEL_RECV_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CHANNEL_RECV_CODE_MODEL) $(RUST_CHANNEL_RECV_EXTRA) -C target-feature=$(RUST_CHANNEL_RECV_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_CHANNEL_RECV_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CHANNEL_RECV_CODE_MODEL) $(RUST_CHANNEL_RECV_EXTRA) -C target-feature=$(RUST_CHANNEL_RECV_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_CHANNEL_RECV_TXN_OBJECT): $(RUST_CHANNEL_RECV_TXN_SRC) tools/mk/rust-kernel.mk $(RUST_CHANNEL_RECV_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2462,7 +2463,7 @@ RUST_CHANNEL_SEND_FLAGS_STAMP := $(BUILD_DIR)/rust/.channel-send-flags
 FORCE_RUST_CHANNEL_SEND_FLAGS:
 $(RUST_CHANNEL_SEND_FLAGS_STAMP): FORCE_RUST_CHANNEL_SEND_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_CHANNEL_SEND_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_CHANNEL_SEND_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 $(RUST_CHANNEL_SEND_OBJECT): kernel/ipc/channel_send.rs tools/mk/rust-kernel.mk $(RUST_CHANNEL_SEND_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
@@ -2513,7 +2514,7 @@ FORCE_RUST_USERCOPY_FLAGS:
 
 $(RUST_USERCOPY_FLAGS_STAMP): FORCE_RUST_USERCOPY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_USERCOPY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_USERCOPY_CODE_MODEL) $(RUST_USERCOPY_EXTRA) -C target-feature=$(RUST_USERCOPY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_USERCOPY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_USERCOPY_CODE_MODEL) $(RUST_USERCOPY_EXTRA) -C target-feature=$(RUST_USERCOPY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_USERCOPY_OBJECT): $(RUST_USERCOPY_SRC) $(RUST_USERCOPY_SUBMODULES) tools/mk/rust-kernel.mk $(RUST_USERCOPY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2549,7 +2550,7 @@ FORCE_RUST_PROCESS_VM_FLAGS:
 
 $(RUST_PROCESS_VM_FLAGS_STAMP): FORCE_RUST_PROCESS_VM_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PROCESS_VM_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PROCESS_VM_CODE_MODEL) $(RUST_PROCESS_VM_EXTRA) -C target-feature=$(RUST_PROCESS_VM_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PROCESS_VM_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PROCESS_VM_CODE_MODEL) $(RUST_PROCESS_VM_EXTRA) -C target-feature=$(RUST_PROCESS_VM_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 RUST_PROCESS_VM_CODE_MODEL_x86_64 := large
 RUST_PROCESS_VM_CODE_MODEL_aarch64 := large
@@ -2611,7 +2612,7 @@ FORCE_RUST_PARK_WAIT_FLAGS:
 
 $(RUST_PARK_WAIT_FLAGS_STAMP): FORCE_RUST_PARK_WAIT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PARK_WAIT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PARK_WAIT_CODE_MODEL) $(RUST_PARK_WAIT_EXTRA) -C target-feature=$(RUST_PARK_WAIT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PARK_WAIT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PARK_WAIT_CODE_MODEL) $(RUST_PARK_WAIT_EXTRA) -C target-feature=$(RUST_PARK_WAIT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PARK_WAIT_OBJECT): $(RUST_PARK_WAIT_SRC) $(RUST_PARK_WAIT_HDR) tools/mk/rust-kernel.mk $(RUST_PARK_WAIT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2664,7 +2665,7 @@ FORCE_RUST_WAIT4_FLAGS:
 
 $(RUST_WAIT4_FLAGS_STAMP): FORCE_RUST_WAIT4_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_WAIT4_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WAIT4_CODE_MODEL) $(RUST_WAIT4_EXTRA) -C target-feature=$(RUST_WAIT4_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_WAIT4_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WAIT4_CODE_MODEL) $(RUST_WAIT4_EXTRA) -C target-feature=$(RUST_WAIT4_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_WAIT4_OBJECT): $(RUST_WAIT4_SRC) $(RUST_WAIT4_HDR) tools/mk/rust-kernel.mk $(RUST_WAIT4_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2717,7 +2718,7 @@ FORCE_RUST_WAIT_TIMER_FLAGS:
 
 $(RUST_WAIT_TIMER_FLAGS_STAMP): FORCE_RUST_WAIT_TIMER_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' 'capacity=$(RUST_WAIT_TIMER_CAPACITY) $(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_WAIT_TIMER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WAIT_TIMER_CODE_MODEL) $(RUST_WAIT_TIMER_EXTRA) -C target-feature=$(RUST_WAIT_TIMER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' 'capacity=$(RUST_WAIT_TIMER_CAPACITY) $(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_WAIT_TIMER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WAIT_TIMER_CODE_MODEL) $(RUST_WAIT_TIMER_EXTRA) -C target-feature=$(RUST_WAIT_TIMER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_WAIT_TIMER_OBJECT): $(RUST_WAIT_TIMER_SRC) tools/mk/rust-kernel.mk $(RUST_WAIT_TIMER_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2765,7 +2766,7 @@ FORCE_RUST_WAIT_QUEUE_STATE_FLAGS:
 
 $(RUST_WAIT_QUEUE_STATE_FLAGS_STAMP): FORCE_RUST_WAIT_QUEUE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_WAIT_QUEUE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WAIT_QUEUE_STATE_CODE_MODEL) $(RUST_WAIT_QUEUE_STATE_EXTRA) -C target-feature=$(RUST_WAIT_QUEUE_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_WAIT_QUEUE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_WAIT_QUEUE_STATE_CODE_MODEL) $(RUST_WAIT_QUEUE_STATE_EXTRA) -C target-feature=$(RUST_WAIT_QUEUE_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_WAIT_QUEUE_STATE_OBJECT): $(RUST_WAIT_QUEUE_STATE_SRC) tools/mk/rust-kernel.mk $(RUST_WAIT_QUEUE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2815,7 +2816,7 @@ FORCE_RUST_RW_MUTEX_STATE_FLAGS:
 
 $(RUST_RW_MUTEX_STATE_FLAGS_STAMP): FORCE_RUST_RW_MUTEX_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_RW_MUTEX_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_RW_MUTEX_STATE_CODE_MODEL) $(RUST_RW_MUTEX_STATE_EXTRA) -C target-feature=$(RUST_RW_MUTEX_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_RW_MUTEX_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_RW_MUTEX_STATE_CODE_MODEL) $(RUST_RW_MUTEX_STATE_EXTRA) -C target-feature=$(RUST_RW_MUTEX_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_RW_MUTEX_STATE_OBJECT): $(RUST_RW_MUTEX_STATE_SRC) tools/mk/rust-kernel.mk $(RUST_RW_MUTEX_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2867,7 +2868,7 @@ FORCE_RUST_TASK_LIFECYCLE_FLAGS:
 
 $(RUST_TASK_LIFECYCLE_FLAGS_STAMP): FORCE_RUST_TASK_LIFECYCLE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_TASK_LIFECYCLE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_TASK_LIFECYCLE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_TASK_LIFECYCLE_OBJECT): $(RUST_TASK_LIFECYCLE_SRC) tools/mk/rust-kernel.mk $(RUST_TASK_LIFECYCLE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2897,7 +2898,7 @@ FORCE_RUST_TASK_PLACEMENT_FLAGS:
 
 $(RUST_TASK_PLACEMENT_FLAGS_STAMP): FORCE_RUST_TASK_PLACEMENT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_TASK_PLACEMENT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_TASK_PLACEMENT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_TASK_PLACEMENT_OBJECT): $(RUST_TASK_PLACEMENT_SRC) kernel/proc/task_placement.h tools/mk/rust-kernel.mk $(RUST_TASK_PLACEMENT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2928,7 +2929,7 @@ FORCE_RUST_EEVDF_MATH_FLAGS:
 
 $(RUST_EEVDF_MATH_FLAGS_STAMP): FORCE_RUST_EEVDF_MATH_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_EEVDF_MATH_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_EEVDF_MATH_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_EEVDF_MATH_OBJECT): $(RUST_EEVDF_MATH_SRC) tools/mk/rust-kernel.mk $(RUST_EEVDF_MATH_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -2958,7 +2959,7 @@ FORCE_RUST_TASK_CONSTRUCTION_FLAGS:
 
 $(RUST_TASK_CONSTRUCTION_FLAGS_STAMP): FORCE_RUST_TASK_CONSTRUCTION_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_TASK_CONSTRUCTION_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_TASK_CONSTRUCTION_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_TASK_CONSTRUCTION_OBJECT): $(RUST_TASK_CONSTRUCTION_SRC) kernel/proc/task_construction_ops.rs tools/mk/rust-kernel.mk $(RUST_TASK_CONSTRUCTION_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3011,7 +3012,7 @@ FORCE_RUST_CLONE_TXN_FLAGS:
 
 $(RUST_CLONE_TXN_FLAGS_STAMP): FORCE_RUST_CLONE_TXN_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_CLONE_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CLONE_TXN_CODE_MODEL) $(RUST_CLONE_TXN_EXTRA) -C target-feature=$(RUST_CLONE_TXN_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_CLONE_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CLONE_TXN_CODE_MODEL) $(RUST_CLONE_TXN_EXTRA) -C target-feature=$(RUST_CLONE_TXN_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_CLONE_TXN_OBJECT): $(RUST_CLONE_TXN_SRC) $(RUST_CLONE_TXN_SHARED_SRC) kernel/proc/clone_txn.h tools/mk/rust-kernel.mk $(RUST_CLONE_TXN_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3057,7 +3058,7 @@ FORCE_RUST_COREDUMP_LAYOUT_FLAGS:
 
 $(RUST_COREDUMP_LAYOUT_FLAGS_STAMP): FORCE_RUST_COREDUMP_LAYOUT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_COREDUMP_LAYOUT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COREDUMP_LAYOUT_CODE_MODEL) $(RUST_COREDUMP_LAYOUT_EXTRA) -C target-feature=$(RUST_COREDUMP_LAYOUT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_COREDUMP_LAYOUT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_COREDUMP_LAYOUT_CODE_MODEL) $(RUST_COREDUMP_LAYOUT_EXTRA) -C target-feature=$(RUST_COREDUMP_LAYOUT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_COREDUMP_LAYOUT_OBJECT): $(RUST_COREDUMP_LAYOUT_SRC) kernel/proc/coredump_layout.h tools/mk/rust-kernel.mk $(RUST_COREDUMP_LAYOUT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3102,7 +3103,7 @@ FORCE_RUST_TASKLIST_FLAGS:
 
 $(RUST_TASKLIST_FLAGS_STAMP): FORCE_RUST_TASKLIST_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_TASKLIST_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASKLIST_CODE_MODEL) $(RUST_TASKLIST_EXTRA) -C target-feature=$(RUST_TASKLIST_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_TASKLIST_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASKLIST_CODE_MODEL) $(RUST_TASKLIST_EXTRA) -C target-feature=$(RUST_TASKLIST_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_TASKLIST_OBJECT): $(RUST_TASKLIST_SRC) kernel/proc/tasklist.h tools/mk/rust-kernel.mk $(RUST_TASKLIST_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3147,7 +3148,7 @@ FORCE_RUST_XLATOR_TMPL_FLAGS:
 
 $(RUST_XLATOR_TMPL_FLAGS_STAMP): FORCE_RUST_XLATOR_TMPL_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_XLATOR_TMPL_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_XLATOR_TMPL_CODE_MODEL) $(RUST_XLATOR_TMPL_EXTRA) -C target-feature=$(RUST_XLATOR_TMPL_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_XLATOR_TMPL_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_XLATOR_TMPL_CODE_MODEL) $(RUST_XLATOR_TMPL_EXTRA) -C target-feature=$(RUST_XLATOR_TMPL_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_XLATOR_TMPL_OBJECT): $(RUST_XLATOR_TMPL_SRC) kernel/proc/xlator_tmpl_types.rs kernel/proc/xlator_tmpl.h tools/mk/rust-kernel.mk $(RUST_XLATOR_TMPL_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3195,7 +3196,7 @@ FORCE_RUST_XLATOR_CONFIG_FLAGS:
 
 $(RUST_XLATOR_CONFIG_FLAGS_STAMP): FORCE_RUST_XLATOR_CONFIG_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_XLATOR_CONFIG_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_XLATOR_CONFIG_CODE_MODEL) $(RUST_XLATOR_CONFIG_EXTRA) -C target-feature=$(RUST_XLATOR_CONFIG_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_XLATOR_CONFIG_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_XLATOR_CONFIG_CODE_MODEL) $(RUST_XLATOR_CONFIG_EXTRA) -C target-feature=$(RUST_XLATOR_CONFIG_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_XLATOR_CONFIG_OBJECT): $(RUST_XLATOR_CONFIG_SRC) $(RUST_XLATOR_CONFIG_SHARED_SRC) kernel/proc/xlator_config.h kernel/proc/xlator_tmpl.h tools/mk/rust-kernel.mk $(RUST_XLATOR_CONFIG_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3241,7 +3242,7 @@ FORCE_RUST_RLIMIT_POLICY_FLAGS:
 
 $(RUST_RLIMIT_POLICY_FLAGS_STAMP): FORCE_RUST_RLIMIT_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_RLIMIT_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_RLIMIT_POLICY_CODE_MODEL) $(RUST_RLIMIT_POLICY_EXTRA) -C target-feature=$(RUST_RLIMIT_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_RLIMIT_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_RLIMIT_POLICY_CODE_MODEL) $(RUST_RLIMIT_POLICY_EXTRA) -C target-feature=$(RUST_RLIMIT_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_RLIMIT_POLICY_OBJECT): $(RUST_RLIMIT_POLICY_SRC) kernel/abi/linux/rlimit_policy.h tools/mk/rust-kernel.mk $(RUST_RLIMIT_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3286,7 +3287,7 @@ FORCE_RUST_PROC_ACCOUNTING_FLAGS:
 
 $(RUST_PROC_ACCOUNTING_FLAGS_STAMP): FORCE_RUST_PROC_ACCOUNTING_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PROC_ACCOUNTING_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PROC_ACCOUNTING_CODE_MODEL) $(RUST_PROC_ACCOUNTING_EXTRA) -C target-feature=$(RUST_PROC_ACCOUNTING_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PROC_ACCOUNTING_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PROC_ACCOUNTING_CODE_MODEL) $(RUST_PROC_ACCOUNTING_EXTRA) -C target-feature=$(RUST_PROC_ACCOUNTING_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PROC_ACCOUNTING_OBJECT): $(RUST_PROC_ACCOUNTING_SRC) kernel/proc/proc_accounting.h tools/mk/rust-kernel.mk $(RUST_PROC_ACCOUNTING_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3333,7 +3334,7 @@ FORCE_RUST_SYS_POLICY_FLAGS:
 
 $(RUST_SYS_POLICY_FLAGS_STAMP): FORCE_RUST_SYS_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_SYS_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_SYS_POLICY_CODE_MODEL) $(RUST_SYS_POLICY_EXTRA) -C target-feature=$(RUST_SYS_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_SYS_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_SYS_POLICY_CODE_MODEL) $(RUST_SYS_POLICY_EXTRA) -C target-feature=$(RUST_SYS_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_SYS_POLICY_OBJECT): $(RUST_SYS_POLICY_SRC) kernel/abi/linux/sys_policy.h tools/mk/rust-kernel.mk $(RUST_SYS_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3379,7 +3380,7 @@ FORCE_RUST_EXIT_REPARENT_FLAGS:
 
 $(RUST_EXIT_REPARENT_FLAGS_STAMP): FORCE_RUST_EXIT_REPARENT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_EXIT_REPARENT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_EXIT_REPARENT_CODE_MODEL) $(RUST_EXIT_REPARENT_EXTRA) -C target-feature=$(RUST_EXIT_REPARENT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_EXIT_REPARENT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_EXIT_REPARENT_CODE_MODEL) $(RUST_EXIT_REPARENT_EXTRA) -C target-feature=$(RUST_EXIT_REPARENT_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_EXIT_REPARENT_OBJECT): $(RUST_EXIT_REPARENT_SRC) kernel/proc/exit_reparent.h tools/mk/rust-kernel.mk $(RUST_EXIT_REPARENT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3426,7 +3427,7 @@ FORCE_RUST_PTRACE_STATE_FLAGS:
 
 $(RUST_PTRACE_STATE_FLAGS_STAMP): FORCE_RUST_PTRACE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PTRACE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PTRACE_STATE_CODE_MODEL) $(RUST_PTRACE_STATE_EXTRA) -C target-feature=$(RUST_PTRACE_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PTRACE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PTRACE_STATE_CODE_MODEL) $(RUST_PTRACE_STATE_EXTRA) -C target-feature=$(RUST_PTRACE_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PTRACE_STATE_OBJECT): $(RUST_PTRACE_STATE_SRC) kernel/proc/ptrace_state.h tools/mk/rust-kernel.mk $(RUST_PTRACE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3476,7 +3477,7 @@ FORCE_RUST_CRED_STATE_FLAGS:
 
 $(RUST_CRED_STATE_FLAGS_STAMP): FORCE_RUST_CRED_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_CRED_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CRED_STATE_CODE_MODEL) $(RUST_CRED_STATE_EXTRA) -C target-feature=$(RUST_CRED_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_CRED_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_CRED_STATE_CODE_MODEL) $(RUST_CRED_STATE_EXTRA) -C target-feature=$(RUST_CRED_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_CRED_STATE_OBJECT): $(RUST_CRED_STATE_SRC) kernel/security/cred_state.h tools/mk/rust-kernel.mk $(RUST_CRED_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3525,7 +3526,7 @@ FORCE_RUST_USERNS_POLICY_FLAGS:
 
 $(RUST_USERNS_POLICY_FLAGS_STAMP): FORCE_RUST_USERNS_POLICY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_USERNS_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_USERNS_POLICY_CODE_MODEL) $(RUST_USERNS_POLICY_EXTRA) -C target-feature=$(RUST_USERNS_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_USERNS_POLICY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_USERNS_POLICY_CODE_MODEL) $(RUST_USERNS_POLICY_EXTRA) -C target-feature=$(RUST_USERNS_POLICY_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_USERNS_POLICY_OBJECT): $(RUST_USERNS_POLICY_SRC) tools/mk/rust-kernel.mk $(RUST_USERNS_POLICY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3574,7 +3575,7 @@ FORCE_RUST_PID_ALLOC_FLAGS:
 
 $(RUST_PID_ALLOC_FLAGS_STAMP): FORCE_RUST_PID_ALLOC_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PID_ALLOC_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PID_ALLOC_CODE_MODEL) $(RUST_PID_ALLOC_EXTRA) -C target-feature=$(RUST_PID_ALLOC_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PID_ALLOC_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PID_ALLOC_CODE_MODEL) $(RUST_PID_ALLOC_EXTRA) -C target-feature=$(RUST_PID_ALLOC_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PID_ALLOC_OBJECT): $(RUST_PID_ALLOC_SRC) tools/mk/rust-kernel.mk $(RUST_PID_ALLOC_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3610,7 +3611,7 @@ FORCE_RUST_ELF_CORE_FLAGS:
 
 $(RUST_ELF_CORE_FLAGS_STAMP): FORCE_RUST_ELF_CORE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_ELF_CORE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_ELF_CORE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_ELF_CORE_OBJECT): $(RUST_ELF_CORE_SRC) kernel/include/mm/elf_rust.h tools/mk/rust-kernel.mk $(RUST_ELF_CORE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3644,7 +3645,7 @@ FORCE_RUST_CKPT_IMAGE_FLAGS:
 
 $(RUST_CKPT_IMAGE_FLAGS_STAMP): FORCE_RUST_CKPT_IMAGE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_CKPT_IMAGE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_CKPT_IMAGE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_CKPT_IMAGE_OBJECT): $(RUST_CKPT_IMAGE_SRC) kernel/proc/ckpt_image.h tools/mk/rust-kernel.mk $(RUST_CKPT_IMAGE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3692,7 +3693,7 @@ FORCE_RUST_POSIX_TIMER_FLAGS:
 
 $(RUST_POSIX_TIMER_FLAGS_STAMP): FORCE_RUST_POSIX_TIMER_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_POSIX_TIMER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_POSIX_TIMER_CODE_MODEL) $(RUST_POSIX_TIMER_EXTRA) -C target-feature=$(RUST_POSIX_TIMER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_POSIX_TIMER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_POSIX_TIMER_CODE_MODEL) $(RUST_POSIX_TIMER_EXTRA) -C target-feature=$(RUST_POSIX_TIMER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_POSIX_TIMER_OBJECT): $(RUST_POSIX_TIMER_SRC) tools/mk/rust-kernel.mk $(RUST_POSIX_TIMER_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3737,7 +3738,7 @@ FORCE_RUST_RESOURCE_NS_FLAGS:
 
 $(RUST_RESOURCE_NS_FLAGS_STAMP): FORCE_RUST_RESOURCE_NS_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_RESOURCE_NS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_RESOURCE_NS_CODE_MODEL) $(RUST_RESOURCE_NS_EXTRA) -C target-feature=$(RUST_RESOURCE_NS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_RESOURCE_NS_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_RESOURCE_NS_CODE_MODEL) $(RUST_RESOURCE_NS_EXTRA) -C target-feature=$(RUST_RESOURCE_NS_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_RESOURCE_NS_OBJECT): $(RUST_RESOURCE_NS_SRC) tools/mk/rust-kernel.mk $(RUST_RESOURCE_NS_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3782,7 +3783,7 @@ FORCE_RUST_PIDNS_STATE_FLAGS:
 
 $(RUST_PIDNS_STATE_FLAGS_STAMP): FORCE_RUST_PIDNS_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PIDNS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PIDNS_STATE_CODE_MODEL) $(RUST_PIDNS_STATE_EXTRA) -C target-feature=$(RUST_PIDNS_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PIDNS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_PIDNS_STATE_CODE_MODEL) $(RUST_PIDNS_STATE_EXTRA) -C target-feature=$(RUST_PIDNS_STATE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PIDNS_STATE_OBJECT): $(RUST_PIDNS_STATE_SRC) kernel/include/proc/pidns.h tools/mk/rust-kernel.mk $(RUST_PIDNS_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3827,7 +3828,7 @@ FORCE_RUST_ALARM_TIMER_FLAGS:
 
 $(RUST_ALARM_TIMER_FLAGS_STAMP): FORCE_RUST_ALARM_TIMER_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_ALARM_TIMER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ALARM_TIMER_CODE_MODEL) $(RUST_ALARM_TIMER_EXTRA) -C target-feature=$(RUST_ALARM_TIMER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_ALARM_TIMER_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_ALARM_TIMER_CODE_MODEL) $(RUST_ALARM_TIMER_EXTRA) -C target-feature=$(RUST_ALARM_TIMER_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_ALARM_TIMER_OBJECT): $(RUST_ALARM_TIMER_SRC) tools/mk/rust-kernel.mk $(RUST_ALARM_TIMER_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3859,7 +3860,7 @@ FORCE_RUST_MM_SHUTDOWN_WRITE_FLAGS:
 
 $(RUST_MM_SHUTDOWN_WRITE_FLAGS_STAMP): FORCE_RUST_MM_SHUTDOWN_WRITE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_MM_SHUTDOWN_WRITE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_MM_SHUTDOWN_WRITE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_MM_SHUTDOWN_WRITE_OBJECT): $(RUST_MM_SHUTDOWN_WRITE_SRC) kernel/include/mm/shutdown_write.h tools/mk/rust-kernel.mk $(RUST_MM_SHUTDOWN_WRITE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3891,7 +3892,7 @@ FORCE_RUST_RT_SCHED_FLAGS:
 
 $(RUST_RT_SCHED_FLAGS_STAMP): FORCE_RUST_RT_SCHED_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_RT_SCHED_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_RT_SCHED_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_RT_SCHED_OBJECT): $(RUST_RT_SCHED_SRC) kernel/include/proc/proc.h tools/mk/rust-kernel.mk $(RUST_RT_SCHED_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3923,7 +3924,7 @@ FORCE_RUST_TASK_EXIT_FLAGS:
 
 $(RUST_TASK_EXIT_FLAGS_STAMP): FORCE_RUST_TASK_EXIT_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_TASK_EXIT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_TASK_EXIT_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_TASK_LIFECYCLE_CODE_MODEL) $(RUST_TASK_LIFECYCLE_EXTRA) -C target-feature=$(RUST_TASK_LIFECYCLE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_TASK_EXIT_OBJECT): $(RUST_TASK_EXIT_SRC) tools/mk/rust-kernel.mk $(RUST_TASK_EXIT_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -3961,7 +3962,7 @@ FORCE_RUST_EXT4_EXTENT_TXN_FLAGS:
 
 $(RUST_EXT4_EXTENT_TXN_FLAGS_STAMP): FORCE_RUST_EXT4_EXTENT_TXN_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_EXT4_EXTENT_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_EXT4_EXTENT_TXN_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_EXT4_EXTENT_TXN_OBJECT): $(RUST_EXT4_EXTENT_TXN_SRC) $(RUST_EXT4_MOUNT_STATE_SRC) $(RUST_EXT4_SYNC_PLAN_SRC) tools/mk/rust-kernel.mk $(RUST_EXT4_EXTENT_TXN_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4000,7 +4001,7 @@ FORCE_RUST_KEYRING_FLAGS:
 
 $(RUST_KEYRING_FLAGS_STAMP): FORCE_RUST_KEYRING_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_KEYRING_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_KEYRING_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_KEYRING_OBJECT): $(RUST_KEYRING_SRC) kernel/include/security/keyring.h tools/mk/rust-kernel.mk $(RUST_KEYRING_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4028,7 +4029,7 @@ RUST_VFS_LIFECYCLE_FLAGS_STAMP := $(BUILD_DIR)/rust/.vfs-lifecycle-flags
 FORCE_RUST_VFS_LIFECYCLE_FLAGS:
 $(RUST_VFS_LIFECYCLE_FLAGS_STAMP): FORCE_RUST_VFS_LIFECYCLE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_LIFECYCLE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_LIFECYCLE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 $(RUST_VFS_LIFECYCLE_OBJECT): $(RUST_VFS_LIFECYCLE_SRC) $(RUST_VFS_LIFECYCLE_SHUTDOWN_SRC) $(RUST_VFS_LIFECYCLE_VFILE_SRC) kernel/include/fs/vfs/shutdown.h tools/mk/rust-kernel.mk $(RUST_VFS_LIFECYCLE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
 	@mkdir -p $(dir $@)
@@ -4061,7 +4062,7 @@ FORCE_RUST_UXFS_VNODE_IDENTITY_FLAGS:
 
 $(RUST_UXFS_VNODE_IDENTITY_FLAGS_STAMP): FORCE_RUST_UXFS_VNODE_IDENTITY_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_UXFS_VNODE_IDENTITY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_UXFS_VNODE_IDENTITY_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_UXFS_VNODE_IDENTITY_OBJECT): $(RUST_UXFS_VNODE_IDENTITY_SRC) $(RUST_UXFS_VNODE_IDENTITY_HDR) tools/mk/rust-kernel.mk $(RUST_UXFS_VNODE_IDENTITY_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4098,7 +4099,7 @@ FORCE_RUST_UXFS_RPC_STATE_FLAGS:
 
 $(RUST_UXFS_RPC_STATE_FLAGS_STAMP): FORCE_RUST_UXFS_RPC_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_UXFS_RPC_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_UXFS_RPC_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_UXFS_RPC_STATE_OBJECT): $(RUST_UXFS_RPC_STATE_SRC) kernel/include/fs/ufs_proto.h tools/mk/rust-kernel.mk $(RUST_UXFS_RPC_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4137,7 +4138,7 @@ FORCE_RUST_UXFS_OPS_STATE_FLAGS:
 
 $(RUST_UXFS_OPS_STATE_FLAGS_STAMP): FORCE_RUST_UXFS_OPS_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_UXFS_OPS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_UXFS_OPS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_UXFS_OPS_STATE_OBJECT): $(RUST_UXFS_OPS_STATE_SRC) $(RUST_UXFS_OPS_STATE_HDR) tools/mk/rust-kernel.mk $(RUST_UXFS_OPS_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4174,7 +4175,7 @@ FORCE_RUST_UXFS_LIFETIME_STATE_FLAGS:
 
 $(RUST_UXFS_LIFETIME_STATE_FLAGS_STAMP): FORCE_RUST_UXFS_LIFETIME_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_UXFS_LIFETIME_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_UXFS_LIFETIME_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_UXFS_LIFETIME_STATE_OBJECT): $(RUST_UXFS_LIFETIME_STATE_SRC) $(RUST_UXFS_LIFETIME_STATE_HDR) tools/mk/rust-kernel.mk $(RUST_UXFS_LIFETIME_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4209,7 +4210,7 @@ FORCE_RUST_BLOCK_CACHE_STATE_FLAGS:
 
 $(RUST_BLOCK_CACHE_STATE_FLAGS_STAMP): FORCE_RUST_BLOCK_CACHE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_BLOCK_CACHE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_BLOCK_CACHE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_BLOCK_CACHE_STATE_OBJECT): $(RUST_BLOCK_CACHE_STATE_SRC) kernel/include/fs/block_cache.h tools/mk/rust-kernel.mk $(RUST_BLOCK_CACHE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4247,7 +4248,7 @@ FORCE_RUST_PAGE_CACHE_STATE_FLAGS:
 
 $(RUST_PAGE_CACHE_STATE_FLAGS_STAMP): FORCE_RUST_PAGE_CACHE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PAGE_CACHE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PAGE_CACHE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PAGE_CACHE_STATE_OBJECT): $(RUST_PAGE_CACHE_STATE_SRC) kernel/include/fs/page_cache.h tools/mk/rust-kernel.mk $(RUST_PAGE_CACHE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4286,7 +4287,7 @@ FORCE_RUST_VFS_DCACHE_STATE_FLAGS:
 
 $(RUST_VFS_DCACHE_STATE_FLAGS_STAMP): FORCE_RUST_VFS_DCACHE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_DCACHE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_DCACHE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VFS_DCACHE_STATE_OBJECT): $(RUST_VFS_DCACHE_STATE_SRC) tools/mk/rust-kernel.mk $(RUST_VFS_DCACHE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4325,7 +4326,7 @@ FORCE_RUST_PROCFS_STATE_FLAGS:
 
 $(RUST_PROCFS_STATE_FLAGS_STAMP): FORCE_RUST_PROCFS_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PROCFS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PROCFS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PROCFS_STATE_OBJECT): $(RUST_PROCFS_STATE_SRC) kernel/include/fs/procfs_state.h tools/mk/rust-kernel.mk $(RUST_PROCFS_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4365,7 +4366,7 @@ FORCE_RUST_PROCFS_NODE_STATE_FLAGS:
 
 $(RUST_PROCFS_NODE_STATE_FLAGS_STAMP): FORCE_RUST_PROCFS_NODE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_PROCFS_NODE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(if $(filter 1,$(LOG_BOOT_REPORT)),--cfg a20_boot_report,) $(if $(filter 1,$(DIAG_BOOT)),--cfg a20_porting_report,) $(if $(filter 1,$(DIAG_TRACE)),--cfg a20_trace,) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_PROCFS_NODE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(if $(filter 1,$(LOG_BOOT_REPORT)),--cfg a20_boot_report,) $(if $(filter 1,$(DIAG_BOOT)),--cfg a20_porting_report,) $(if $(filter 1,$(DIAG_TRACE)),--cfg a20_trace,) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_PROCFS_NODE_STATE_OBJECT): $(RUST_PROCFS_NODE_STATE_SRC) kernel/include/fs/procfs_node_state.h tools/mk/rust-kernel.mk $(RUST_PROCFS_NODE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4404,7 +4405,7 @@ FORCE_RUST_VFS_PATH_STATE_FLAGS:
 
 $(RUST_VFS_PATH_STATE_FLAGS_STAMP): FORCE_RUST_VFS_PATH_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_PATH_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_PATH_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VFS_PATH_STATE_OBJECT): $(RUST_VFS_PATH_STATE_SRC) kernel/include/fs/vfs/path_state.h tools/mk/rust-kernel.mk $(RUST_VFS_PATH_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4445,7 +4446,7 @@ FORCE_RUST_VFS_PATH_WALK_STATE_FLAGS:
 
 $(RUST_VFS_PATH_WALK_STATE_FLAGS_STAMP): FORCE_RUST_VFS_PATH_WALK_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_PATH_WALK_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_PATH_WALK_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VFS_PATH_WALK_STATE_OBJECT): $(RUST_VFS_PATH_WALK_STATE_SRC) kernel/include/fs/vfs/path_walk_state.h tools/mk/rust-kernel.mk $(RUST_VFS_PATH_WALK_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4486,7 +4487,7 @@ FORCE_RUST_VFS_MUTATE_STATE_FLAGS:
 
 $(RUST_VFS_MUTATE_STATE_FLAGS_STAMP): FORCE_RUST_VFS_MUTATE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_MUTATE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_MUTATE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VFS_MUTATE_STATE_OBJECT): $(RUST_VFS_MUTATE_STATE_SRC) kernel/include/fs/vfs/mutate_state.h tools/mk/rust-kernel.mk $(RUST_VFS_MUTATE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4525,7 +4526,7 @@ FORCE_RUST_VFS_MNTNS_STATE_FLAGS:
 
 $(RUST_VFS_MNTNS_STATE_FLAGS_STAMP): FORCE_RUST_VFS_MNTNS_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_MNTNS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_MNTNS_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_VFS_MNTNS_STATE_OBJECT): $(RUST_VFS_MNTNS_STATE_SRC) kernel/include/fs/vfs/mntns_lifecycle.h tools/mk/rust-kernel.mk $(RUST_VFS_MNTNS_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4564,7 +4565,7 @@ FORCE_RUST_VFS_MOUNT_STATE_FLAGS:
 
 $(RUST_VFS_MOUNT_STATE_FLAGS_STAMP): FORCE_RUST_VFS_MOUNT_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_VFS_MOUNT_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_VFS_MOUNT_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 BTRFS_ENGINE_SRC := kernel/fs/diskfs/btrfs/btrfs_engine.rs
@@ -4613,7 +4614,7 @@ FORCE_RUST_FILE_STATE_FLAGS:
 
 $(RUST_FILE_STATE_FLAGS_STAMP): FORCE_RUST_FILE_STATE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_FILE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_FILE_STATE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_FILE_STATE_OBJECT): $(RUST_FILE_STATE_SRC) $(RUST_FILE_STATE_HDR) tools/mk/rust-kernel.mk $(RUST_FILE_STATE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
@@ -4669,7 +4670,7 @@ FORCE_RUST_SIGNAL_CORE_FLAGS:
 
 $(RUST_SIGNAL_CORE_FLAGS_STAMP): FORCE_RUST_SIGNAL_CORE_FLAGS
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose 2>/dev/null) --target $(RUST_SIGNAL_CORE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_SIGNAL_CORE_CODE_MODEL) $(RUST_SIGNAL_CORE_EXTRA) -C target-feature=$(RUST_SIGNAL_CORE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
+	@printf '%s\n' '$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_SIGNAL_CORE_TARGET) -C panic=abort -C opt-level=$(RUST_OPT_LEVEL) -C debuginfo=$(RUST_DEBUG_INFO) -C codegen-units=1 -C relocation-model=static -C code-model=$(RUST_SIGNAL_CORE_CODE_MODEL) $(RUST_SIGNAL_CORE_EXTRA) -C target-feature=$(RUST_SIGNAL_CORE_FEATURES) $(RUST_TARGET_BUILD_ID)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 $(RUST_SIGNAL_CORE_OBJECT): $(RUST_SIGNAL_CORE_SRC) $(RUST_SIGNAL_CORE_HDR) tools/mk/rust-kernel.mk $(RUST_SIGNAL_CORE_FLAGS_STAMP) $(RUST_TARGET_CORE_READY)
