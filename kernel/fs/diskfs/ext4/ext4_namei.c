@@ -266,10 +266,10 @@ int ext4_dir_add(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino,
                 uint16_t left = old - need;
                 de->inode = ino; de->name_len = (uint8_t)nl; de->file_type = ft;
                 memcpy(de->name, name, nl);
-                /* Whatever follows the new entry is a directory entry of its
-                 * own and needs a complete eight-byte header, so a filler
-                 * with less room than that is absorbed whole. */
-                if (left >= 8) {
+                /* Whatever follows the new entry is a valid ext4 directory
+                 * entry (minimum record length 12 bytes, matching
+                 * EXT4_DIR_REC_LEN(1)); absorb any smaller slack whole. */
+                if (left >= 12) {
                     de->rec_len = need;
                     ext4_dir_entry_t *nx = (ext4_dir_entry_t *)(blk + off + need);
                     nx->inode = 0; nx->rec_len = left; nx->name_len = 0; nx->file_type = 0;
@@ -305,12 +305,12 @@ int ext4_dir_add(ext4_sb_info_t *sb, ext4_inode_t *di, uint32_t dir_ino,
     ext4_dir_entry_t *de = (ext4_dir_entry_t *)blk;
     de->inode = ino; de->name_len = (uint8_t)nl; de->file_type = ft;
     memcpy(de->name, name, nl);
-    if (bs - need - reserve >= 8) {
+    if (bs - need - reserve >= 12) {
         de->rec_len = need;
         ext4_dir_entry_t *tail = (ext4_dir_entry_t *)(blk + need);
         tail->inode = 0; tail->rec_len = (uint16_t)(bs - need - reserve);
         tail->name_len = 0;
-    } else de->rec_len = (uint16_t)bs;
+    } else de->rec_len = (uint16_t)(bs - reserve);
     int wr = ext4_dir_write_block(sb, dir_ino, di->i_generation, nb_blk, blk);
     kfree(blk);
     if (wr < 0) {
@@ -1769,27 +1769,55 @@ int ext4_vn_rename_unlocked(vnode_t *old_dir, const char *old_name,
 }
 
 int ext4_readlink(vnode_t *vn, char *buf, size_t sz) {
+    if (!vn || !buf || sz == 0) return -EINVAL;
     ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)vn->fs_data;
     if (vn->type != VFS_FT_SYMLINK) return -EINVAL;
     ext4_inode_t inode;
     if (ext4_read_inode(p->sb, p->inode_num, &inode) < 0) return -EIO;
-    size_t len = p->file_size;
-    if (len > 60) len = 60; /* fast symlink limit */
-    if (len >= sz) len = sz - 1;
-    if (len > 0) {
-        const char *target = (const char *)inode.i_block.i_data.i_block;
-        memcpy(buf, target, len);
+    size_t len = ext4_inode_size(&inode);
+    size_t copy_len = len;
+    if (copy_len >= sz) copy_len = sz - 1;
+    if (copy_len > 0) {
+        if (!(inode.i_flags & EXT4_EXTENTS_FL) &&
+            inode.i_blocks_lo == 0 &&
+            len <= sizeof(inode.i_block.i_data.i_block)) {
+            const char *target = (const char *)inode.i_block.i_data.i_block;
+            memcpy(buf, target, copy_len);
+        } else {
+            uint32_t bs = p->sb->block_size;
+            size_t done = 0;
+            while (done < copy_len) {
+                uint32_t lblk = (uint32_t)(done / bs);
+                uint32_t off = (uint32_t)(done % bs);
+                size_t chunk = bs - off;
+                if (chunk > copy_len - done)
+                    chunk = copy_len - done;
+                uint64_t phys = ext4_block_map(p->sb, &inode, lblk);
+                if (!phys)
+                    return -EIO;
+                int r = bcache_read_bytes(p->sb->bc, phys * bs + off,
+                                          buf + done, chunk);
+                if (r < 0)
+                    return r;
+                done += chunk;
+            }
+        }
     }
-    buf[len] = '\0';
-    return (int)len;
+    buf[copy_len] = '\0';
+    return (int)copy_len;
 }
 
 
 int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
-                                    const char *target) {    ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)dir->fs_data;
+                                    const char *target) {
+    ext4_vnode_priv_t *p = (ext4_vnode_priv_t *)dir->fs_data;
     if (ext4_is_inconsistent(p->sb)) return -117;
     if (p->type != VFS_FT_DIR) return -ENOTDIR;
     if (__atomic_load_n(&p->unlinked, __ATOMIC_ACQUIRE)) return -ENOENT;
+
+    size_t tlen = strlen(target);
+    if (tlen == 0) return -ENOENT;
+    if (tlen >= p->sb->block_size) return -ENAMETOOLONG;
 
     ext4_inode_t di;
     if (ext4_read_inode(p->sb, p->inode_num, &di) < 0) return -EIO;
@@ -1802,9 +1830,6 @@ int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
     if (lookup != -ENOENT)
         return lookup;
 
-    size_t tlen = strlen(target);
-    if (tlen > 60) return -ENAMETOOLONG; /* fast symlink only */
-
     uint32_t new_ino = ext4_alloc_inode(p->sb);
     if (!new_ino) return ext4_is_inconsistent(p->sb) ? -117 : -ENOSPC;
 
@@ -1816,14 +1841,52 @@ int ext4_vn_symlink_unlocked(vnode_t *dir, const char *name,
     ni.i_gid = (di.i_mode & S_ISGID) ? di.i_gid : (cur ? (uint16_t)cur->cred.fsgid : 0);
     ni.i_links_count = 1;
     ext4_inode_set_size(&ni, tlen);
-    memcpy(ni.i_block.i_data.i_block, target, tlen);
+
+    uint64_t blk = 0;
+    if (tlen <= sizeof(ni.i_block.i_data.i_block)) {
+        memcpy(ni.i_block.i_data.i_block, target, tlen);
+    } else {
+        blk = ext4_alloc_block(p->sb);
+        if (!blk)
+            return ext4_discard_unpublished(p->sb, new_ino, 0, 0,
+                ext4_is_inconsistent(p->sb) ? -117 : -ENOSPC);
+
+        char *blk_buf = (char *)kmalloc(p->sb->block_size);
+        if (!blk_buf)
+            return ext4_discard_unpublished(p->sb, new_ino, blk, 0, -ENOMEM);
+        memset(blk_buf, 0, p->sb->block_size);
+        memcpy(blk_buf, target, tlen);
+        int wr = ext4_meta_write(p->sb, blk * p->sb->block_size,
+                                 blk_buf, p->sb->block_size);
+        kfree(blk_buf);
+        if (wr < 0)
+            return ext4_discard_unpublished(p->sb, new_ino, blk, 0, wr);
+
+        ni.i_flags |= EXT4_EXTENTS_FL;
+        uint8_t *raw = (uint8_t *)&ni + offsetof(ext4_inode_t, i_block);
+        ext4_extent_header_t hdr;
+        hdr.eh_magic = EXT4_EXT_MAGIC;
+        hdr.eh_entries = 1;
+        hdr.eh_max = EXT4_EXT_ROOT_MAX;
+        hdr.eh_depth = 0;
+        hdr.eh_generation = 0;
+        memcpy(raw, &hdr, sizeof(hdr));
+        ext4_extent_t ext;
+        ext.ee_block = 0;
+        ext.ee_len = 1;
+        ext.ee_start_hi = (uint16_t)(blk >> 32);
+        ext.ee_start_lo = (uint32_t)(blk & 0xFFFFFFFF);
+        memcpy(raw + sizeof(hdr), &ext, sizeof(ext));
+        ext4_inode_sync_i_blocks(p->sb, &ni);
+    }
+
     if (ext4_write_new_inode(p->sb, new_ino, &ni) < 0)
-        return ext4_discard_unpublished(p->sb, new_ino, 0, 0, -EIO);
+        return ext4_discard_unpublished(p->sb, new_ino, blk, 0, -EIO);
 
     uint64_t dsz = ext4_inode_size(&di);
     int r = ext4_dir_add(p->sb, &di, p->inode_num, &dsz, name, new_ino, EXT4_FT_SYMLINK);
     if (r < 0)
-        return ext4_discard_unpublished(p->sb, new_ino, 0, 0, r);
+        return ext4_discard_unpublished(p->sb, new_ino, blk, 0, r);
     p->file_size = dsz;
     return 0;
 }

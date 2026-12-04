@@ -124,6 +124,7 @@ void proc_debug_syscall_exit(trap_context_t *ctx);
 /* Called from the exit/reparent path when `tracer` is dying: detach all its
  * tracees, optionally killing them (EXITKILL). */
 void proc_debug_tracer_exiting(task_t *tracer);
+void proc_debug_tracee_release(task_t *t);
 
 /* Stop the current task at a signal boundary (called from the signal
  * delivery path).  On resume the signal was either suppressed (sig == 0

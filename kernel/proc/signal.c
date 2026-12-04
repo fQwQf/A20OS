@@ -517,7 +517,7 @@ void signal_notify_child_exit(void *parent, void *child)
     info._sifields[0] = task_pid_nr_ns(c, pidns_task_own(p));
     info._sifields[1] = userns_from_kuid(userns_task_own(p), c->cred.uid);
     info._sifields[2] = code < 0 ? (-code & 0x7f) : (code & 0xff);
-    (void)signal_send_info(p->pid, c->exit_signal, &info, sizeof(info));
+    (void)signal_send_task_info(p, c->exit_signal, &info, sizeof(info));
 }
 
 int signal_send_user(int pid, int signum) {

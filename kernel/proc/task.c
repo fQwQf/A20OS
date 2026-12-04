@@ -2,6 +2,7 @@
 #include "proc/proc.h"
 #include "fs/tty_control.h"
 #include "proc/proc_internal.h"
+#include "proc/debug.h"
 #include "proc/nsproxy.h"
 #include "proc/lifetime.h"
 #include "proc/task_object.h"
@@ -952,6 +953,8 @@ void proc_destroy_task(task_t *t)
     spin_unlock_irqrestore(&t->park_lock, flags);
     proc_unlink_task_locked(t);
     spin_unlock_irqrestore(&tasklist_lock, list_flags);
+
+    proc_debug_tracee_release(t);
 
 #ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
     /* Drop test-only per-task pins if the armed receive mediation was never
