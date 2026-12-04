@@ -1,0 +1,26 @@
+#!/bin/sh
+# A20OS stage-2 init for the selfhost world.  The kernel already mounted
+# devtmpfs/proc/sysfs under /extra before the chroot, so /dev /proc /sys are
+# live. Keep /tmp on ext4 so large compiler temporaries have full disk backing.
+
+export HOME=/root
+export SHELL=/bin/sh
+export TERM=vt100
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LANG=C
+export LC_ALL=C
+
+mkdir -p /run /tmp
+mkdir -p /dev/pts 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+
+echo A20_SELFHOST_READY
+
+if [ -f /etc/a20-selfhost-autorun.sh ]; then
+    /bin/sh /etc/a20-selfhost-autorun.sh
+    sync
+    poweroff -f
+fi
+
+exec /bin/sh -l

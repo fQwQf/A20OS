@@ -1,0 +1,109 @@
+#!/bin/sh
+set -eu
+
+JOBS="$(nproc 2>/dev/null || echo 4)"
+DO_CLEAN=0
+WERROR=0
+SRC_DIR=/src/a20os
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -j)
+            shift
+            [ "$#" -gt 0 ] || { echo "a20-selfhost-bench: -j requires an argument" >&2; exit 2; }
+            JOBS="$1"
+            ;;
+        -j*)
+            JOBS="${1#-j}"
+            ;;
+        --clean)
+            DO_CLEAN=1
+            ;;
+        --werror=*)
+            WERROR="${1#--werror=}"
+            ;;
+        --src)
+            shift
+            [ "$#" -gt 0 ] || { echo "a20-selfhost-bench: --src requires an argument" >&2; exit 2; }
+            SRC_DIR="$1"
+            ;;
+        -h|--help)
+            echo "usage: a20-selfhost-bench [-j N] [--clean] [--werror=0|1] [--src DIR]"
+            exit 0
+            ;;
+        *)
+            echo "a20-selfhost-bench: unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+dump_proc() {
+    label="$1"
+    path="$2"
+    echo "=== ${label}: ${path} ==="
+    if [ -r "$path" ]; then
+        cat "$path"
+    else
+        echo "(unreadable)"
+    fi
+}
+
+cd "$SRC_DIR"
+
+if [ "$DO_CLEAN" -eq 1 ]; then
+    echo "=== cleaning build/kernel ==="
+    rm -rf build/kernel
+fi
+
+dump_proc "BEFORE" /proc/a20/perf
+dump_proc "BEFORE" /proc/a20/lock_contention
+
+if [ -w /proc/a20/perf ]; then
+    printf 'stop\n' > /proc/a20/perf 2>/dev/null || true
+    printf 'start\n' > /proc/a20/perf 2>/dev/null || true
+fi
+
+T0="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+echo "=== starting selfhost kernel-only build: JOBS=$JOBS KERNEL_WERROR=$WERROR ==="
+
+set +e
+CCACHE_DISABLE=1 make \
+    ARCH=x86_64 \
+    BOARD=qemu-virt-x86_64 \
+    DRIVER_DEPLOYMENT=embedded \
+    NET_STACK=native \
+    NR_CPUS=4 \
+    CCACHE= \
+    KERNEL_WERROR="$WERROR" \
+    -j"$JOBS" \
+    kernel-only
+RC=$?
+set -e
+
+if [ -w /proc/a20/perf ]; then
+    printf 'stop\n' > /proc/a20/perf 2>/dev/null || true
+fi
+
+T1="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+ELAPSED="$(python3 -c "print(f'{float(${T1}) - float(${T0}):.3f}')")"
+
+echo "=== SELFHOST_BUILD_RESULT rc=${RC} jobs=${JOBS} werror=${WERROR} elapsed_s=${ELAPSED} ==="
+
+dump_proc "AFTER" /proc/a20/perf
+dump_proc "AFTER" /proc/a20/lock_contention
+
+if [ "$RC" -ne 0 ]; then
+    exit "$RC"
+fi
+
+KELF="$(find build/kernel -maxdepth 2 -name kernel.elf -type f | head -n 1 || true)"
+if [ -z "$KELF" ] || [ ! -s "$KELF" ]; then
+    echo "a20-selfhost-bench: missing built kernel.elf" >&2
+    exit 1
+fi
+
+echo "=== BUILT_KERNEL_ELF path=${KELF} ==="
+readelf -h "$KELF"
+sha256sum "$KELF"
