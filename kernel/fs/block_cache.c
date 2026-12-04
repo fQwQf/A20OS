@@ -947,15 +947,16 @@ int bcache_read_bytes_batch(bcache_t *bc, uint64_t byte_off, void *buf,
 static bool pcache_copy_hit(bcache_t *bc, uint64_t page_no, size_t offset,
                             void *dst, size_t len)
 {
-    /* Cache membership and payload writes both serialize on this lock.
-     * A bounded copy can use the entry without taking a separate pin. */
-    uint64_t flags = spin_lock_irqsave(&bc->lock);
+    /* Hash membership, valid/page_no updates and eviction/fill payload setup
+     * are serialized by this bucket lock; writers also take it around payload
+     * stores inside bc->lock so warm reads stay lock-partitioned. */
+    uint64_t bf = pcache_bucket_lock_irqsave(bc, page_no);
     pcache_entry_t *e = pcache_find_locked(bc, page_no);
     if (e) {
         __atomic_store_n(&e->accessed, 1, __ATOMIC_RELAXED);
         memcpy(dst, e->data + offset, len);
     }
-    spin_unlock_irqrestore(&bc->lock, flags);
+    pcache_bucket_unlock_irqrestore(bc, page_no, bf);
     return e != NULL;
 }
 
@@ -977,9 +978,9 @@ int bcache_read_bytes(bcache_t *bc, uint64_t byte_off, void *buf, size_t len) {
         if (!pcache_copy_hit(bc, page_no, off, dst, chunk)) {
             pcache_entry_t *e = pcache_get(bc, page_no, NULL);
             if (!e) return -1;
-            uint64_t flags = spin_lock_irqsave(&bc->lock);
+            uint64_t bf = pcache_bucket_lock_irqsave(bc, page_no);
             memcpy(dst, e->data + off, chunk);
-            spin_unlock_irqrestore(&bc->lock, flags);
+            pcache_bucket_unlock_irqrestore(bc, page_no, bf);
             pcache_release(e);
         }
         dst += chunk; byte_off += chunk; len -= chunk;
@@ -1009,9 +1010,11 @@ static int bcache_write_bytes_common(bcache_t *bc, uint64_t byte_off,
         pcache_entry_t *e = pcache_get(bc, page_no, full_overwrite);
         if (!e) return -1;
         uint64_t flags = spin_lock_irqsave(&bc->lock);
+        uint64_t bf = pcache_bucket_lock_irqsave(bc, page_no);
+        memcpy(e->data + off, src, chunk);
+        pcache_bucket_unlock_irqrestore(bc, page_no, bf);
         if (held)
             e->held = 1;
-        memcpy(e->data + off, src, chunk);
         bcache_set_page_dirty_locked(bc, e, 1);
         spin_unlock_irqrestore(&bc->lock, flags);
         pcache_release(e);
