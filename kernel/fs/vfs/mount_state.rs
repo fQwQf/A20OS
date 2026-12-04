@@ -648,19 +648,28 @@ pub unsafe extern "C" fn a20_vfs_mount_dispatch(
     if cstr_eq(fstype,b"tmpfs") || cstr_eq(fstype,b"ramfs") {
         return o.mount_ram.map_or(-22, |f| f(dev,path,fstype,flags,data));
     }
-    if dev.is_null() { return 0; }
+    let btrfs = cstr_eq(fstype, b"btrfs");
+    let unknown_device = if btrfs { -19 } else { 0 };
+    if dev.is_null() { return unknown_device; }
     let prefix=b"/dev/vd";
     for (i,b) in prefix.iter().enumerate() {
         let got = unsafe { *dev.add(i) };
-        if got == 0 || got != *b { return 0; }
+        if got == 0 || got != *b { return unknown_device; }
     }
     let disk=unsafe { *dev.add(7) };
-    if !(b'a'..=b'z').contains(&disk) { return 0; }
+    if !(b'a'..=b'z').contains(&disk) { return unknown_device; }
     let mut part=0;
     let mut end=8;
     let digit=unsafe { *dev.add(end) };
     if (b'1'..=b'9').contains(&digit) { part=(digit-b'0') as c_int; end+=1; }
-    if unsafe { *dev.add(end) } != 0 { return 0; }
+    if btrfs && part != 0 {
+        while let d @ b'0'..=b'9' = unsafe { *dev.add(end) } {
+            part = part * 10 + i32::from(d - b'0');
+            if part > 4096 { return -19; } // maximum GPT entries accepted by mount_setup
+            end += 1;
+        }
+    }
+    if unsafe { *dev.add(end) } != 0 { return unknown_device; }
     let try_one = match o.mount_block { Some(f) => f, None => return -22 };
     let primary=(disk-b'a') as c_int;
     let auto=unsafe { *fstype == 0 };
@@ -672,7 +681,7 @@ pub unsafe extern "C" fn a20_vfs_mount_dispatch(
         } else { try_one(index,part,path,fstype,flags,data) }
     };
     let mut rc=attempt(primary);
-    if rc < 0 && part > 1 {
+    if rc < 0 && part > 1 && !btrfs {
         let compat=primary+part-1;
         if compat != primary { rc=attempt(compat); }
     }
@@ -1491,6 +1500,13 @@ fn tget32<F: Fn(&Tree)->u32>(f: F) -> u32 { TREE.with(|t| f(&t.borrow())) }
         MOUNT_ROUTE.with(|s| *s.borrow_mut()=(false,Vec::new()));
         assert_eq!(unsafe { a20_vfs_mount_dispatch(&ops,b"/dev/vdb10\0".as_ptr(),b"/m\0".as_ptr(),b"ext4\0".as_ptr(),0,core::ptr::null()) },0);
         MOUNT_ROUTE.with(|s| assert_eq!(s.borrow().1,vec![(0,0,0)])); // multi-digit partition is invalid
+
+        MOUNT_ROUTE.with(|s| *s.borrow_mut()=(false,Vec::new()));
+        assert_eq!(unsafe { a20_vfs_mount_dispatch(&ops,b"/dev/vdb10\0".as_ptr(),b"/m\0".as_ptr(),b"btrfs\0".as_ptr(),0,core::ptr::null()) },14);
+        MOUNT_ROUTE.with(|s| assert_eq!(s.borrow().1,vec![(0,0,0),(4,1,10)]));
+        MOUNT_ROUTE.with(|s| *s.borrow_mut()=(false,Vec::new()));
+        assert_eq!(unsafe { a20_vfs_mount_dispatch(&ops,b"/dev/vdb1x\0".as_ptr(),b"/m\0".as_ptr(),b"btrfs\0".as_ptr(),0,core::ptr::null()) },-19);
+        MOUNT_ROUTE.with(|s| assert_eq!(s.borrow().1,vec![(0,0,0)]));
     }
 
     #[test]

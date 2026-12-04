@@ -208,6 +208,68 @@ static bool vfs_exclusive_create(int flags)
     return (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
 }
 
+static bool vfs_endpoint_path(const vnode_t *vn, int flags)
+{
+    if (!(flags & O_PATH) || !vn) return false;
+    unsigned type = vn->mode & S_IFMT;
+    return type == S_IFCHR || type == S_IFBLK || type == S_IFIFO || type == S_IFSOCK;
+}
+
+/* Mount-level device policy, checked before a vnode's own mode.
+ *
+ * MS_NODEV is a property of the mount, not of the inode: opening a device
+ * node through a filesystem mounted with it must fail even when the node's
+ * mode allows the caller.  Without this check a user could mount a filesystem
+ * image (or reach an attached one) and open nodes by inode number that the
+ * mount explicitly marked unusable. */
+static int vfs_open_mount_policy(vnode_t *vn, int flags)
+{
+    if (!vn || !vn->mnt || vfs_endpoint_path(vn, flags))
+        return 0;
+    if (!(vn->mnt->flags & VFS_MOUNT_NODEV))
+        return 0;
+    uint32_t mode = vn->mode;
+    if (!mode) {
+        kstat_t st;
+        if (vfs_vnode_stat(vn, &st) == 0)
+            mode = st.st_mode;
+    }
+    uint32_t fmt = mode & S_IFMT;
+    if (fmt == S_IFCHR || fmt == S_IFBLK)
+        return -EACCES;
+    return 0;
+}
+
+vfile_t *vfs_open_path(vnode_t *vn, int flags)
+{
+    static vfile_ops_t path_ops;
+    vfile_t *vf = vfile_alloc();
+    if (vf) {
+        vf->ops = &path_ops;
+        vf->flags = flags;
+        vf->vnode = vn;
+        vnode_get(vn);
+        vfile_ref_init(vf, 1);
+    }
+    return vf;
+}
+
+/* A path-only open on devfs must not initialize a driver. Filesystems
+ * which manage remote-open lifetimes handle their own path-only opens. */
+static vfile_t *vfs_dispatch_open(vnode_t *vn, int flags)
+{
+    unsigned type = vn->mode & S_IFMT;
+    if ((flags & O_PATH) && vn->mnt && vn->mnt->type != FS_TYPE_UXFS &&
+        (vn->mnt->type == FS_TYPE_DEVFS || type == S_IFCHR || type == S_IFBLK))
+        return vfs_open_path(vn, flags);
+    return vn->ops->open(vn, flags);
+}
+
+static int vfs_open_flags(int flags)
+{
+    return (flags & O_PATH) ? flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : flags;
+}
+
 static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
 {
     task_t *task = NULL;
@@ -240,6 +302,8 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
     proc_put(task);
     if (!vn)
         return -ENXIO;
+    int policy = vfs_open_mount_policy(vn, flags);
+    if (policy < 0) { vnode_put(vn); return policy; }
     int lr = vfs_landlock_open(target_path, vn, flags, vn->type);
     if (lr < 0) { vnode_put(vn); return lr; }
 
@@ -252,7 +316,7 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
         mask |= R_OK;
     if (vfs_should_write(flags) || (flags & O_TRUNC))
         mask |= W_OK;
-    if (mask) {
+    if (mask && !vfs_endpoint_path(vn, flags)) {
         int perm = vfs_vnode_permission(vn, mask);
         if (perm < 0) {
             vnode_put(vn);
@@ -276,7 +340,7 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
         return -ENXIO;
     }
 
-    vfile_t *opened = vn->ops->open(vn, flags);
+    vfile_t *opened = vfs_dispatch_open(vn, flags);
     if (!opened) {
         task_t *cur = proc_current();
         int open_err = cur ? cur->vfs_open_errno : 0;
@@ -302,43 +366,18 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
     return opened_fd;
 }
 
-/* Mount-level device policy, checked before a vnode's own mode.
- *
- * MS_NODEV is a property of the mount, not of the inode: opening a device
- * node through a filesystem mounted with it must fail even when the node's
- * mode allows the caller.  Without this check a user could mount a filesystem
- * image (or reach an attached one) and open nodes by inode number that the
- * mount explicitly marked unusable. */
-static int vfs_open_mount_policy(vnode_t *vn)
-{
-    if (!vn || !vn->mnt)
-        return 0;
-    if (!(vn->mnt->flags & VFS_MOUNT_NODEV))
-        return 0;
-    uint32_t mode = vn->mode;
-    if (!mode) {
-        kstat_t st;
-        if (vfs_vnode_stat(vn, &st) == 0)
-            mode = st.st_mode;
-    }
-    uint32_t fmt = mode & S_IFMT;
-    if (fmt == S_IFCHR || fmt == S_IFBLK)
-        return -EACCES;
-    return 0;
-}
-
 static int vfs_open_vnode_impl(struct vnode *vn, int flags, bool *finish_fifo)
 {
     if (!vn || !vn->ops || !vn->ops->open) {
         if (vn) vnode_put(vn);
         return -ENXIO;
     }
-    int policy = vfs_open_mount_policy(vn);
+    int policy = vfs_open_mount_policy(vn, flags);
     if (policy < 0) {
         vnode_put(vn);
         return policy;
     }
-    vfile_t *opened = vn->ops->open(vn, flags);
+    vfile_t *opened = vfs_dispatch_open(vn, flags);
     if (!opened) {
         task_t *cur = proc_current();
         int error = cur ? cur->vfs_open_errno : 0;
@@ -385,7 +424,7 @@ int vfs_open_vnode(struct vnode *vn, int flags)
         return ret;
     }
     bool finish_fifo = false;
-    ret = vfs_open_vnode_impl(vn, flags, &finish_fifo);
+    ret = vfs_open_vnode_impl(vn, vfs_open_flags(flags), &finish_fifo);
     mntns_mutation_leave();
     return vfs_finish_open(ret, finish_fifo);
 }
@@ -514,7 +553,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
             vnode_put(vn);
             return -ENOTDIR;
         }
-        int policy = vfs_open_mount_policy(vn);
+        int policy = vfs_open_mount_policy(vn, flags);
         if (policy < 0) {
             vnode_put(vn);
             return policy;
@@ -522,7 +561,7 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
         int mask = 0;
         if (vfs_should_read(flags)) mask |= R_OK;
         if (vfs_should_write(flags) || (flags & O_TRUNC)) mask |= W_OK;
-        if (mask) {
+        if (mask && !vfs_endpoint_path(vn, flags)) {
             int perm = vfs_vnode_permission(vn, mask);
             if (perm < 0) {
                 vnode_put(vn);
@@ -536,14 +575,15 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
     }
 
     if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG && vn->ops && vn->ops->truncate) {
-        (void)vfs_truncate_vnode(vn, 0);
+        int r = vfs_truncate_vnode(vn, 0);
+        if (r < 0) { vnode_put(vn); return r; }
     }
 
     if (!vn->ops || !vn->ops->open) {
         vnode_put(vn);
         return -ENOSYS;
     }
-    vfile_t *vf = vn->ops->open(vn, flags);
+    vfile_t *vf = vfs_dispatch_open(vn, flags);
     if (!vf) {
         int open_err = cur ? cur->vfs_open_errno : 0;
         if (cur)
@@ -574,7 +614,7 @@ int vfs_open(const char *path, int flags, int mode)
     if (ret < 0)
         return ret;
     bool finish_fifo = false;
-    ret = vfs_open_impl(path, flags, mode, &finish_fifo);
+    ret = vfs_open_impl(path, vfs_open_flags(flags), mode, &finish_fifo);
     mntns_mutation_leave();
     return vfs_finish_open(ret, finish_fifo);
 }
@@ -743,7 +783,7 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
         vnode_put(vn);
         return -ENOTDIR;
     }
-    int policy = vfs_open_mount_policy(vn);
+    int policy = vfs_open_mount_policy(vn, flags);
     if (policy < 0) {
         vnode_put(vn);
         return policy;
@@ -751,7 +791,7 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
     int mask = 0;
     if (vfs_should_read(flags)) mask |= R_OK;
     if (vfs_should_write(flags) || (flags & O_TRUNC)) mask |= W_OK;
-    if (mask) {
+    if (mask && !vfs_endpoint_path(vn, flags)) {
         int perm = vfs_vnode_permission(vn, mask);
         if (perm < 0) {
             vnode_put(vn);
@@ -764,14 +804,15 @@ static int vfs_openat2_impl(int dirfd, const char *path, int flags, int mode,
     }
 
     if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG && vn->ops && vn->ops->truncate) {
-        (void)vfs_truncate_vnode(vn, 0);
+        int r = vfs_truncate_vnode(vn, 0);
+        if (r < 0) { vnode_put(vn); return r; }
     }
 
     if (!vn->ops || !vn->ops->open) {
         vnode_put(vn);
         return -ENOSYS;
     }
-    vfile_t *vf = vn->ops->open(vn, flags);
+    vfile_t *vf = vfs_dispatch_open(vn, flags);
     if (!vf) {
         int open_err = cur ? cur->vfs_open_errno : 0;
         if (cur)
@@ -797,14 +838,14 @@ int vfs_openat2(int dirfd, const char *path, int flags, int mode, uint64_t resol
     int ret = mntns_mutation_enter();
     if (ret < 0) return ret;
     bool finish_fifo = false;
-    ret = vfs_openat2_impl(dirfd, path, flags, mode, resolve, &finish_fifo);
+    ret = vfs_openat2_impl(dirfd, path, vfs_open_flags(flags), mode, resolve, &finish_fifo);
     mntns_mutation_leave();
     return vfs_finish_open(ret, finish_fifo);
 }
 
 /* mknod creates directory metadata without opening an endpoint. In
  * particular mkfifo must neither rendezvous nor acquire read/write access. */
-int vfs_mknod(const char *path, int mode)
+int vfs_mknod(const char *path, int mode, uint32_t rdev)
 {
     int ret = mntns_mutation_enter();
     if (ret < 0) return ret;
@@ -827,10 +868,6 @@ int vfs_mknod(const char *path, int mode)
     ret = vfs_path_join(canonical, name, resolved, sizeof(resolved));
     if (ret < 0) goto out;
     if (parent->mnt && (parent->mnt->flags & VFS_MOUNT_RDONLY)) { ret = -EROFS; goto out; }
-    if ((mode & S_IFMT) == S_IFIFO && (!parent->mnt ||
-        (parent->mnt->type != FS_TYPE_RAMFS && parent->mnt->type != FS_TYPE_EXT4))) {
-        ret = -EOPNOTSUPP; goto out;
-    }
     ret = vfs_vnode_permission(parent, W_OK | X_OK);
     if (ret < 0) goto out;
     uint64_t right = LANDLOCK_ACCESS_FS_MAKE_REG;
@@ -849,12 +886,21 @@ int vfs_mknod(const char *path, int mode)
     }
     ret = landlock_check_parent(resolved, parent, right);
     if (ret < 0) goto out;
-    if (!parent->ops || !parent->ops->create) { ret = -EOPNOTSUPP; goto out; }
+    if (!parent->ops || !parent->ops->mknod) {
+        unsigned type = mode & S_IFMT;
+        bool named_pipe = parent->mnt && (parent->mnt->type == FS_TYPE_RAMFS ||
+                                          parent->mnt->type == FS_TYPE_EXT4);
+        bool socket = named_pipe || (parent->mnt && parent->mnt->type == FS_TYPE_DEVFS);
+        if (!parent->ops || !parent->ops->create ||
+            (type != S_IFREG && !(type == S_IFIFO && named_pipe) &&
+             !(type == S_IFSOCK && socket))) { ret = -EOPNOTSUPP; goto out; }
+    }
     if (task && quota_check_inode_mnt(parent->mnt, task->cred.euid, task->cred.egid) < 0) {
         ret = -EDQUOT; goto out;
     }
     mode = (mode & S_IFMT) | ((mode & 07777) & ~(task ? task->fs.umask : 022));
-    ret = parent->ops->create(parent, name, mode, &vn);
+    ret = parent->ops->mknod ? parent->ops->mknod(parent, name, mode, rdev, &vn)
+                             : parent->ops->create(parent, name, mode, &vn);
     if (!ret) {
         vfs_dcache_invalidate(parent, name);
         vfs_dcache_insert(parent, name, vn);
@@ -911,6 +957,10 @@ int vfs_finalize_closed_vfile(vfile_t *vf)
     /* A backend may retire local state after a proven peer death while
      * returning EIO. Preserve the error and release ownership exactly once. */
     vf->backend_close_done = 1;
+    if (vf->backing_open && vfile_put_ref_only(vf->backing_open)) {
+        int rc = vfs_finalize_closed_vfile(vf->backing_open);
+        if (!close_error) close_error = rc;
+    }
     if (vf->mount_open_counted && vn && vn->mnt) {
         vf->mount_open_counted = 0;
         vfs_mount_vfile_put(vn->mnt);

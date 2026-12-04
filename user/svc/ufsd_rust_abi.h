@@ -40,6 +40,9 @@ int64_t a20_ufsd_backend_readdir(uint32_t backend, uint64_t ino, uint64_t skip,
 int64_t a20_ufsd_backend_create(uint32_t backend, uint64_t ino,
                                 const char *name, uint32_t mode,
                                 ufs_resp_hdr_t *response);
+int64_t a20_ufsd_backend_chmod(uint32_t backend, uint64_t ino, uint32_t mode);
+int64_t a20_ufsd_backend_mknod(uint32_t backend, uint64_t ino, const char *name, uint32_t mode,
+                               uint32_t rdev, ufs_resp_hdr_t *response);
 int64_t a20_ufsd_backend_mkdir(uint32_t backend, uint64_t ino,
                                const char *name, ufs_resp_hdr_t *response);
 int64_t a20_ufsd_backend_unlink(uint32_t backend, uint64_t ino,

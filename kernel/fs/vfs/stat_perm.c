@@ -293,9 +293,10 @@ int vfs_vnode_permission(vnode_t *vn, int mask)
 {
     if (!vn)
         return -EINVAL;
-    /* A read-only mount rejects write/truncate access regardless of mode
-     * or capability (Linux: -EROFS). */
-    if ((mask & W_OK) && vn->mnt && (vn->mnt->flags & 1))
+    /* I/O on an endpoint does not modify its backing inode. */
+    unsigned type = vn->mode & S_IFMT;
+    if ((mask & W_OK) && type != S_IFIFO && type != S_IFSOCK && type != S_IFCHR &&
+        type != S_IFBLK && (vn->fs_readonly || (vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY))))
         return -EROFS;
 
     /* Vnode factories load these permission attributes from the backing
@@ -411,22 +412,21 @@ void vfs_drop_time_meta_mount(mount_t *mnt)
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
 }
 
-void vfs_touch_mtime(vnode_t *vn)
+int vfs_touch_mtime(vnode_t *vn)
 {
     if (!vn)
-        return;
+        return 0;
     uint64_t now[2];
     timekeeping_get_realtime(now);
     if (vn->ops && vn->ops->set_times) {
-        (void)vn->ops->set_times(vn, NULL, now, now);
-        return;
+        return vn->ops->set_times(vn, NULL, now, now);
     }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     int slot = vfs_time_meta_get_locked(vn);
     if (slot < 0) {
         spin_unlock_irqrestore(&g_time_meta_lock, flags);
-        return;
+        return 0;
     }
     vfs_time_meta_t *tm = &g_time_meta[slot];
     if (tm->atime == 0 && tm->atime_nsec == 0) {
@@ -438,6 +438,7 @@ void vfs_touch_mtime(vnode_t *vn)
     tm->ctime = now[0];
     tm->ctime_nsec = now[1];
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
+    return 0;
 }
 
 int vfs_set_times(vnode_t *vn, const uint64_t times[4])

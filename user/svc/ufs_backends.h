@@ -81,9 +81,12 @@ typedef struct ufs_backend {
      * UFS_CLOSE_TOKEN_CAPABILITY; it may then store a nonzero open token
      * (token 0 keeps that open on the legacy path).  close receives the
      * token from the CLOSE request arg0 (0 = legacy close). */
-    int64_t (*open)(uint64_t ino, uint64_t *token_out);
+    int64_t (*open)(uint64_t ino, uint64_t flags, uint64_t *token_out);
     int64_t (*close)(uint64_t ino, uint64_t token);
     int64_t (*close_confirm)(uint64_t ino, uint64_t token);
+    int64_t (*chmod)(uint64_t ino, uint32_t mode);
+    int64_t (*mknod)(uint64_t dir, const char *name, uint32_t mode, uint32_t rdev, ufs_resp_hdr_t *r);
+    int64_t (*link)(uint64_t dir, const char *name, uint64_t target);
     void (*statfs)(ufs_resp_hdr_t *r);
 } ufs_backend_t;
 

@@ -19,6 +19,7 @@
 #define VFS_FT_DIR       2
 #define VFS_FT_SYMLINK   3
 #define VFS_FT_FIFO      4
+#define VFS_FT_SPECIAL   5 /* device or Unix socket, distinguished by mode */
 
 /* Symlink loop limit (Linux MAX_SYMLINKS) */
 #define MAX_SYMLINKS 40
@@ -56,6 +57,7 @@ struct open_how {
 #define FS_TYPE_ISOFS    9
 #define FS_TYPE_UXFS    10
 #define FS_TYPE_LITTLEFS 11
+#define FS_TYPE_BTRFS    12
 
 /* ---- Forward declarations ---- */
 struct vnode;
@@ -186,6 +188,7 @@ typedef struct vnode_ops {
     /* Regular-file size is kept current on the canonical vnode, including
      * buffered growth. Mapped faults can check EOF without calling stat. */
     bool    regular_size_authoritative;
+    int (*mknod)(struct vnode *dir, const char *name, int mode, uint32_t rdev, struct vnode **out);
 } vnode_ops_t;
 
 /*
@@ -280,6 +283,8 @@ typedef struct vnode {
     /* Sticky until vnode reclamation: a write-permitted shared leaf can
      * retain a hardware dirty bit after mprotect removes VM_WRITE. */
     bool            shared_file_write_seen;
+    bool            fs_verity; /* file content is sealed by fs-verity */
+    bool            fs_readonly; /* inode belongs to a read-only filesystem subtree */
 } vnode_t;
 
 #define VNODE_MAGICLINK 0x1u    /* /proc/<pid>/fd/N style jump link */
@@ -353,6 +358,8 @@ typedef struct vfile {
     uint32_t        tty_id;
     uint32_t        tty_master;
     uint64_t        tty_io_epoch;
+    /* Remote filesystem OPEN retaining an unlinked endpoint inode. */
+    struct vfile   *backing_open;
 } vfile_t;
 
 /*
@@ -574,6 +581,9 @@ int      vfs_rename_flags(const char *old, const char *newpath, unsigned int fla
 int      vfs_stat(const char *path, kstat_t *st);
 int      vfs_statx(const char *path, kstat_t *st, unsigned int mask, int sync_hint);
 int      vfs_fstatx(int dirfd, const char *path, kstat_t *st, int flags, unsigned int mask);
+typedef struct { uint64_t value, mask; } vfs_stat_attrs_t;
+int      vfs_path_stat_attrs(const char *path, kstat_t *st, int flags, vfs_stat_attrs_t *attrs);
+int      vfs_fd_stat_attrs(int fd, kstat_t *st, vfs_stat_attrs_t *attrs);
 int      vfs_fstat(int fd, kstat_t *st);
 int      vfs_vfile_stat(vfile_t *vf, kstat_t *st);
 int      vfs_statfs(vnode_t *vn, kstatfs_t *st);
@@ -632,7 +642,8 @@ int      vfs_umount(const char *path);
 
 /* Pipe */
 int      vfs_pipe(int pipefd[2]);
-int      vfs_mknod(const char *path, int mode);
+vfile_t *vfs_open_path(vnode_t *vn, int flags);
+int      vfs_mknod(const char *path, int mode, uint32_t rdev);
 
 /* fd resolution goes through the calling task's files_struct (fs/fdtable.c);
  * the fd get/put helpers are declared in fs/file.h. */

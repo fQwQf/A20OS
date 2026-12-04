@@ -19,6 +19,7 @@
 #include "fs/ext4.h"
 #include "fs/lfs_vfs.h"
 #include "fs/ntfs.h"
+#include "fs/btrfs.h"
 #include "fs/isofs.h"
 #include "fs/uxfs.h"
 #include "security/landlock.h"
@@ -40,15 +41,33 @@ extern vnode_t *sysfs_mount(void);
  * VFS Mount
  * ============================================================ */
 
-static int mount_block_dev_idx(int dev_idx, const char *path,
+static int mount_bc_named(const char *dev, const char *path, const char *fstype,
+                          bcache_t *bc, int flags, const char *data);
+static int mount_target_is_dir(const char *path);
+
+static int mount_block_dev_idx(int dev_idx, int part_num, const char *path,
                                const char *fstype, int flags,
                                const char *data) {
     block_dev_t *bdev = mount_setup_block_device(dev_idx);
     if (!bdev) return -ENODEV;
-    bcache_t *bc = bcache_create(bdev);
-    if (!bc) return -ENOMEM;
+    char devname[24];
+    if (strcmp(fstype, "btrfs") == 0) {
+        int rc = mount_target_is_dir(path);
+        if (rc < 0) return rc;
+        if (part_num) {
+            bdev = mount_setup_partition(bdev, part_num);
+            if (!bdev) return -ENODEV;
+        }
+    }
+    if (part_num)
+        snprintf(devname, sizeof(devname), "/dev/vd%c%d", 'a' + dev_idx, part_num);
+    else
+        snprintf(devname, sizeof(devname), "/dev/vd%c", 'a' + dev_idx);
+    bcache_t *bc;
+    int r = bcache_open(bdev, false, &bc);
+    if (r < 0) return r;
 
-    int r = vfs_mount_bc_flags(path, fstype, bc, flags, data);
+    r = mount_bc_named(devname, path, fstype, bc, flags, data);
     if (r < 0) bcache_destroy(bc);
     return r;
 }
@@ -234,8 +253,7 @@ static int mount_block_backend(int dev_idx, int part_num, const char *path,
                                const char *fstype, int flags,
                                const char *data)
 {
-    (void)part_num;
-    return mount_block_dev_idx(dev_idx, path, fstype, flags, data);
+    return mount_block_dev_idx(dev_idx, part_num, path, fstype, flags, data);
 }
 
 static int mount_update_existing(const char *path, int flags)
@@ -265,11 +283,17 @@ _Static_assert(sizeof(g_vfs_mount_dispatch_ops) / sizeof(void *) == 5,
 
 int vfs_mount(const char *dev, const char *path, const char *fstype, int flags, const char *data)
 {
+    /* Writable Btrfs mounts load allocation trees and recover orphan inodes.
+     * Changing access mode requires opening the volume again. */
+    mount_t *existing = path ? vfs_find_mount(path) : NULL;
+    if (existing && existing->type == FS_TYPE_BTRFS && !strcmp(existing->path, path) &&
+        (((existing->flags ^ flags) & VFS_MOUNT_RDONLY) || (data && *data)))
+        return -EOPNOTSUPP;
     return a20_vfs_mount_dispatch(&g_vfs_mount_dispatch_ops, dev, path, fstype, flags, data);
 }
 
-int vfs_mount_bc_flags(const char *path, const char *fstype, bcache_t *bc,
-                       int flags, const char *data) {
+static int mount_bc_named(const char *dev, const char *path, const char *fstype,
+                          bcache_t *bc, int flags, const char *data) {
     if (strcmp(fstype, "fat32") == 0 || strcmp(fstype, "vfat") == 0) {
         if (!bc) { kdebug("[VFS] No bcache for FAT32 mount\n"); return -ENODEV; }
 
@@ -296,6 +320,31 @@ int vfs_mount_bc_flags(const char *path, const char *fstype, bcache_t *bc,
         vnode_get(root);  /* mount holds a persistent reference */
 
         kdebug("[VFS] Mounted FAT32 at %s\n", path);
+        vfs_mount_link_tree(mnt);
+        vfs_dcache_invalidate_all();
+        return 0;
+    }
+
+    if (strcmp(fstype, "btrfs") == 0) {
+        if (!bc || !bc->dev) return -ENODEV;
+        mount_t *mnt = vfs_mount_alloc();
+        if (!mnt) return -ENOMEM;
+        vnode_t *root = NULL;
+        int rc = btrfs_mount(bc, flags, data, dev, &root);
+        if (rc < 0) {
+            vfs_mount_remove(mnt);
+            return rc;
+        }
+        strncpy(mnt->path, path, sizeof(mnt->path) - 1);
+        mnt->type = FS_TYPE_BTRFS;
+        strcpy(mnt->fstype, "btrfs");
+        snprintf(mnt->opts, sizeof(mnt->opts), "%s,subvolid=%llu",
+                 (flags & VFS_MOUNT_RDONLY) ? "ro" : "rw",
+                 (unsigned long long)btrfs_subvol_id(root));
+        strncpy(mnt->dev, btrfs_mount_source(root, dev), sizeof(mnt->dev) - 1);
+        mnt->flags = flags;
+        mnt->root = root;  /* the filesystem owns the current set of member caches */
+        root->mnt = mnt;
         vfs_mount_link_tree(mnt);
         vfs_dcache_invalidate_all();
         return 0;
@@ -433,6 +482,12 @@ int vfs_mount_bc_flags(const char *path, const char *fstype, bcache_t *bc,
     return -EINVAL;
 }
 
+int vfs_mount_bc_flags(const char *path, const char *fstype, bcache_t *bc,
+                       int flags, const char *data)
+{
+    return mount_bc_named("/dev/vda", path, fstype, bc, flags, data);
+}
+
 int vfs_mount_bc(const char *path, const char *fstype, bcache_t *bc) {
     return vfs_mount_bc_flags(path, fstype, bc, 0, NULL);
 }
@@ -455,6 +510,8 @@ static int mt_unmount_backend(int kind, void *root)
         fat32_unmount((vnode_t *)root);
     } else if (kind == FS_TYPE_EXT4) {
         ret = ext4_unmount((vnode_t *)root);
+    } else if (kind == FS_TYPE_BTRFS) {
+        ret = btrfs_unmount((vnode_t *)root);
     } else if (kind == FS_TYPE_NTFS) {
         ntfs_unmount((vnode_t *)root);
     } else if (kind == FS_TYPE_ISOFS) {

@@ -9,6 +9,8 @@
 #include "core/random.h"
 #include "core/string.h"
 #include "drivers/block/block_dev.h"
+#include "fs/btrfs.h"
+#include "fs/mount_setup.h"
 #include "mm/slab.h"
 #include "cg/cgroup.h"
 
@@ -246,10 +248,28 @@ static int swap_register_device_impl(block_dev_t *bdev, const char *name) {
     return -ENOSPC;
 }
 
+/* Serialize with both swap formatting and activation after Btrfs has
+ * reserved the whole disk or partition in its member list. */
+static bool swap_device_owned_locked(block_dev_t *bdev)
+{
+    for (int i = 0; i < MAX_SWAPFILES; i++)
+        if (swap_info[i].active && mount_setup_devices_overlap(swap_info[i].bdev, bdev))
+            return true;
+    return false;
+}
+
+int swap_device_owned(block_dev_t *bdev)
+{
+    mutex_lock(&swap_registry_lock);
+    bool owned = swap_device_owned_locked(bdev);
+    mutex_unlock(&swap_registry_lock);
+    return owned;
+}
+
 int swap_register_device(block_dev_t *bdev, const char *name)
 {
     mutex_lock(&swap_registry_lock);
-    int r = swap_register_device_impl(bdev, name);
+    int r = btrfs_device_claimed(bdev) ? -EBUSY : swap_register_device_impl(bdev, name);
     mutex_unlock(&swap_registry_lock);
     return r;
 }
@@ -298,14 +318,8 @@ int swap_format_device(block_dev_t *bdev, const char *name, int priority,
                         const char *label)
 {
     mutex_lock(&swap_registry_lock);
-    int r = 0;
-    for (int i = 0; i < MAX_SWAPFILES; i++) {
-        uint64_t flags = spin_lock_irqsave(&swap_locks[i]);
-        int busy = swap_info[i].active && swap_info[i].bdev == bdev;
-        spin_unlock_irqrestore(&swap_locks[i], flags);
-        if (busy) { r = -EBUSY; break; }
-    }
-    if (!r) r = swap_format_device_impl(bdev, name, priority, label);
+    int r = (btrfs_device_claimed(bdev) || swap_device_owned_locked(bdev)) ? -EBUSY :
+            swap_format_device_impl(bdev, name, priority, label);
     mutex_unlock(&swap_registry_lock);
     return r;
 }

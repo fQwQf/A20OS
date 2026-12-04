@@ -63,6 +63,7 @@ int swap_duplicate(swap_entry_t entry);
 void swap_free(swap_entry_t entry);
 void swap_init(void);
 
+int swap_device_owned(block_dev_t *bdev);
 int swap_register_device(block_dev_t *bdev, const char *name);
 int swap_format_device(block_dev_t *bdev, const char *name, int priority,
                        const char *label);
@@ -116,6 +117,12 @@ static inline swap_entry_t get_swap_page_owned(struct cg_node *owner)
 static inline void swap_free(swap_entry_t entry)
 {
     (void)entry;
+}
+
+static inline int swap_device_owned(block_dev_t *bdev)
+{
+    (void)bdev;
+    return 0;
 }
 
 static inline void swap_init(void)

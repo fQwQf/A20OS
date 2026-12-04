@@ -27,7 +27,8 @@ struct block_dev;
  *                <0 means there is no block backing
  * @serve_flags   bit0: the server declares a read-only backing (e.g. iso9660);
  *                when set the mount is marked VFS_MOUNT_RDONLY and page-cache
- *                buffered writes are disabled accordingly
+ *                buffered writes are disabled accordingly. Bit 2 requests
+ *                VFS_MOUNT_NODEV for device nodes published by the service.
  *
  * Returns 0 or a negative errno.  A UFS_OP_INIT handshake is performed before
  * the mount; if the service is unavailable the error is

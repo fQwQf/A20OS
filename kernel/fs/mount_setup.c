@@ -159,6 +159,7 @@ static int next_block_index(unsigned *cursor, unsigned *index)
     class_device_put(device);
     return 1;
 }
+#endif
 
 typedef struct {
     block_dev_t block;
@@ -186,6 +187,69 @@ static int partition_write_sector(block_dev_t *block, uint64_t lba, const void *
     if (part->read_only)
         return -EROFS;
     return part->parent->write_sector(part->parent, part->first_lba + lba, buf, count);
+}
+
+/* The NULL report buffer selects a reset, after partition containment has
+ * been checked by the public reset path. */
+static int class_block_zone_op(block_dev_t *block, uint64_t lba, block_zone_t *zone)
+{
+    if (block->read_sector != class_block_read_sector)
+        return -EOPNOTSUPP;
+
+    class_device_t *binding = class_block_ref(block);
+    if (!binding) return -ENODEV;
+    const struct driver_protocol_requirement required = {
+        DRIVER_PROTOCOL_BLOCK_ZONES, 1,
+        zone ? offsetof(struct driver_block_zone_ops, reset) : sizeof(struct driver_block_zone_ops),
+        0,
+    };
+    struct driver_protocol_access access;
+    int rc = driver_protocol_begin(binding, &required, &access);
+    if (!rc) {
+        const struct driver_block_zone_ops *ops = access.ops;
+        if (zone)
+            rc = ops->report(access.device, lba, zone);
+        else
+            rc = ops->reset ? ops->reset(access.device, lba) : -EOPNOTSUPP;
+        driver_protocol_end(&access);
+    }
+    class_device_put(binding);
+    return rc;
+}
+
+int mount_setup_report_zone(block_dev_t *block, uint64_t lba, block_zone_t *zone)
+{
+    if (!block || !zone || lba >= block->capacity)
+        return -EINVAL;
+    if (block->read_sector == partition_read_sector) {
+        const partition_block_dev_t *part = block->priv;
+        int rc = mount_setup_report_zone(part->parent, part->first_lba + lba, zone);
+        if (rc) return rc;
+        if (zone->start < part->first_lba || zone->length > part->sectors ||
+            zone->start - part->first_lba > part->sectors - zone->length)
+            return -EINVAL;
+        zone->start -= part->first_lba;
+        if (zone->kind == BLOCK_ZONE_SEQUENTIAL)
+            zone->write_pointer -= part->first_lba;
+        return 0;
+    }
+    return class_block_zone_op(block, lba, zone);
+}
+
+int mount_setup_reset_zone(block_dev_t *block, uint64_t start)
+{
+    block_zone_t zone;
+    int rc = mount_setup_report_zone(block, start, &zone);
+    if (rc) return rc;
+    if (zone.start != start || zone.kind != BLOCK_ZONE_SEQUENTIAL)
+        return -EINVAL;
+    while (block->read_sector == partition_read_sector) {
+        const partition_block_dev_t *part = block->priv;
+        if (part->read_only) return -EROFS;
+        start += part->first_lba;
+        block = part->parent;
+    }
+    return class_block_zone_op(block, start, NULL);
 }
 
 /* A flush is device-wide, not range-scoped, so a partition forwards it to the
@@ -324,6 +388,51 @@ static block_dev_t *partition_view_get(block_dev_t *parent, uint64_t first,
     return candidate ? &candidate->partition.block : NULL;
 }
 
+block_dev_t *mount_setup_parent_disk(block_dev_t *dev)
+{
+    if (dev && dev->read_sector == partition_read_sector)
+        return ((partition_block_dev_t *)dev->priv)->parent;
+    return dev;
+}
+
+bool mount_setup_devices_overlap(block_dev_t *a, block_dev_t *b)
+{
+    block_dev_t *disk = mount_setup_parent_disk(a);
+    if (!disk || disk != mount_setup_parent_disk(b)) return false;
+    if (a == disk || b == disk) return true;
+    partition_block_dev_t *left = a->priv, *right = b->priv;
+    return left->first_lba < right->first_lba + right->sectors &&
+           right->first_lba < left->first_lba + left->sectors;
+}
+
+/* Resolve the partition requested by a mount, using the immutable view cache
+ * so two requests for the same range have the same block-device identity. */
+block_dev_t *mount_setup_partition(block_dev_t *disk, unsigned number)
+{
+    if (!disk || !number || disk->sector_size != 512) return NULL;
+    uint8_t buf[512];
+    gpt_table_t table;
+    int rc = gpt_read_table(disk, &table);
+    uint64_t first, count;
+    if (rc == 0) {
+        if (gpt_read_entry(disk, &table, number - 1, buf) ||
+            !gpt_entry_used(buf) || !gpt_entry_bounds(&table, buf)) return NULL;
+        first = read_le64(buf + 32);
+        count = read_le64(buf + 40) - first + 1;
+    } else {
+        if (rc != -ENODATA || number > 4 || disk->read_sector(disk, 0, buf, 1) ||
+            buf[510] != 0x55 || buf[511] != 0xaa) return NULL;
+        const uint8_t *e = buf + 446 + (number - 1) * 16;
+        if (!e[4] || e[4] == 0xee || e[4] == 5 || e[4] == 0x0f || e[4] == 0x85) return NULL;
+        first = read_le32(e + 8);
+        count = read_le32(e + 12);
+        if (!first || !count || first >= disk->capacity || count > disk->capacity - first)
+            return NULL;
+    }
+    return partition_view_get(disk, first, count, 0);
+}
+
+#if !defined(BRINGUP) || defined(CONFIG_STORAGE_READ_ONLY) || defined(CONFIG_RAMFS_MEDIA) || defined(CONFIG_RAMFS_DISTRO)
 static block_dev_t *gpt_partition(block_dev_t *parent, unsigned ordinal,
                                   int read_only) {
     uint8_t entry[128];

@@ -266,12 +266,13 @@ int mm_shared_file_fault(mm_struct_t *mm, mm_seg_t *vma, uint64_t page_va,
     }
 
     if (!page_cache_is_uptodate(pcp)) {
-        if (page_cache_fill_vfile_page(vf, pcp) < 0) {
+        int rc = page_cache_fill_vfile_page(vf, pcp);
+        if (rc < 0) {
             kerr("[SHFAULT] fill failed pid=%d va=0x%lx fd=%d idx=%lu\n",
                  proc_current()->pid, (unsigned long)page_va, (unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0),
                  (unsigned long)index);
             page_cache_put(pcp);
-            return -1;
+            return rc;
         }
     }
 
@@ -983,10 +984,11 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
                     return -1;
                 }
                 if (!page_cache_is_uptodate(pcp)) {
-                    if (page_cache_fill_vfile_page(vf, pcp) < 0) {
+                    int rc = page_cache_fill_vfile_page(vf, pcp);
+                    if (rc < 0) {
                         page_cache_put(pcp);
                         vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
-                        return -1;
+                        return rc;
                     }
                 }
                 vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
@@ -1419,7 +1421,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
         if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
             return file_fault_retry_resize(vf);
         vfs_put_file(vf);
-        return -1;
+        return fill_r;
     }
     file_size = fault_file_size(vn);
     if (file_pos >= file_size) {

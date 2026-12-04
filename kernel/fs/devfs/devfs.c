@@ -365,8 +365,13 @@ static int devfs_rtc_class_write(vfile_t *vf, const char *buf, size_t count)
 
 static int devfs_rtc_class_ops_ioctl(vfile_t *vf, unsigned long req, void *arg)
 {
-    devfs_node_t *node = vf && vf->vnode ? (devfs_node_t *)vf->vnode->fs_data : NULL;
-    return devfs_rtc_class_ioctl(node ? node->class_dev : NULL, req, arg);
+    return devfs_rtc_class_ioctl(vf->priv, req, arg);
+}
+
+static int devfs_rtc_class_close(vfile_t *vf)
+{
+    class_device_put(vf->priv);
+    return 0;
 }
 
 static vfile_ops_t g_devfs_rtc_class_ops = {
@@ -374,6 +379,7 @@ static vfile_ops_t g_devfs_rtc_class_ops = {
     .write = devfs_rtc_class_write,
     .lseek = devfs_noop_lseek,
     .ioctl = devfs_rtc_class_ops_ioctl,
+    .close = devfs_rtc_class_close,
 };
 
 static vnode_ops_t g_devfs_ops = {
@@ -1752,8 +1758,7 @@ static vfile_t *devfs_open_failed(vfile_t *vf, int error) {
     return NULL;
 }
 
-static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
-    devfs_node_t *node = vn ? (devfs_node_t *)vn->fs_data : NULL;
+static vfile_t *devfs_open_node(vnode_t *vn, devfs_node_t *node, int flags) {
     if (!node)
         return NULL;
 
@@ -1799,6 +1804,10 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         tty_control_bind(vf, TTY_CONSOLE_ID, 0, flags);
         break;
     case DEVFS_RTC:
+        if (node->class_dev) {
+            class_device_get(node->class_dev);
+            vf->priv = node->class_dev;
+        }
         vf->ops = node->class_dev ? &g_devfs_rtc_class_ops : &g_devfs_rtc_ops;
         break;
     case DEVFS_FB: {
@@ -1949,10 +1958,46 @@ static vfile_t *devfs_open_vnode(vnode_t *vn, int flags) {
         break;
     }
     default:
-        vfile_free(vf);
-        return NULL;
+        return devfs_open_failed(vf, -ENXIO);
     }
     return vf;
+}
+
+static vfile_t *devfs_open_vnode(vnode_t *vn, int flags)
+{
+    return devfs_open_node(vn, vn ? vn->fs_data : NULL, flags);
+}
+
+vfile_t *devfs_open_special(vnode_t *vn, uint32_t rdev, int flags)
+{
+    unsigned type = vn->mode & S_IFMT;
+    int error = -ENXIO;
+    if (type != S_IFCHR && type != S_IFBLK) goto fail;
+    if (vn->mnt && (vn->mnt->flags & VFS_MOUNT_NODEV)) { error = -EACCES; goto fail; }
+    if (!rdev) goto fail;
+    bool block = type == S_IFBLK;
+    if (!block && devnum_major(rdev) == 128 && devnum_minor(rdev) < 64) {
+        devfs_node_t node = { .kind = DEVFS_PTS, .rdev = rdev };
+        return devfs_open_node(vn, &node, flags);
+    }
+    for (size_t i = 0; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
+        if (g_nodes[i].rdev == rdev && (g_nodes[i].kind == DEVFS_LOOP) == block)
+            return devfs_open_node(vn, &g_nodes[i], flags);
+    }
+    class_device_t *dev = class_device_get_by_devt(rdev);
+    if (dev) {
+        int kind = devfs_numbered_class_kind(block ? DEVFS_BLOCK_DIR : DEVFS_CHAR_DIR, dev);
+        if (kind >= 0) {
+            devfs_node_t node = { .kind = kind, .class_dev = dev, .name = dev->name, .rdev = rdev };
+            vfile_t *vf = devfs_open_node(vn, &node, flags);
+            class_device_put(dev);
+            return vf;
+        }
+        class_device_put(dev);
+    }
+fail:
+    if (proc_current()) proc_current()->vfs_open_errno = error;
+    return NULL;
 }
 
 int devfs_is_char_vfile(vfile_t *vf) {

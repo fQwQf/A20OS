@@ -167,7 +167,7 @@ int a20_net_unix_path_stat(const char *path)
 
 int a20_net_unix_path_create(const char *path)
 {
-    return vfs_mknod(path, S_IFSOCK | 0777);
+    return vfs_mknod(path, S_IFSOCK | 0777, 0);
 }
 
 /*

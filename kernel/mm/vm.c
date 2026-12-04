@@ -786,19 +786,31 @@ static mm_struct_t *mm_file_maps_next(mm_struct_t *previous)
     return mm;
 }
 
-void mm_file_truncate(vnode_t *vn, uint64_t size)
+static void mm_file_zap_mappings(vnode_t *vn, uint64_t first_byte, uint64_t end_byte, bool remap)
 {
-    if (!__atomic_load_n(&vn->has_file_mappings, __ATOMIC_ACQUIRE) ||
-        size > UINT64_MAX - (PAGE_SIZE - 1))
+    if (!__atomic_load_n(&vn->has_file_mappings, __ATOMIC_ACQUIRE))
         return;
-    uint64_t first_byte = ROUND_UP(size, PAGE_SIZE);
     mm_struct_t *mm = mm_file_maps_next(NULL);
     while (mm) {
-        mm_file_zap_tail(mm, vn, first_byte);
+        mm_file_zap_range(mm, vn, first_byte, end_byte, remap);
         mm_struct_t *next = mm_file_maps_next(mm);
         mm_destroy(mm);
         mm = next;
     }
+}
+
+void mm_file_truncate(vnode_t *vn, uint64_t size)
+{
+    if (size <= UINT64_MAX - (PAGE_SIZE - 1))
+        mm_file_zap_mappings(vn, ROUND_UP(size, PAGE_SIZE), UINT64_MAX, false);
+}
+
+/* The caller holds write_lock and has made file_resize_seq odd, so mappings
+ * removed here cannot refault until the replacement contents are published. */
+void mm_file_remap_range(vnode_t *vn, uint64_t start, uint64_t end)
+{
+    if (end > start)
+        mm_file_zap_mappings(vn, ROUND_DOWN(start, PAGE_SIZE), ROUND_UP(end, PAGE_SIZE), true);
 }
 #endif
 

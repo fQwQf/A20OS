@@ -1,4 +1,7 @@
 #include "fs/block_cache.h"
+#ifdef A20_KERNEL_BUILD
+#include "fs/mount_setup.h"
+#endif
 #include "mm/mm.h"
 #include "mm/frame.h"
 #include "core/string.h"
@@ -106,8 +109,30 @@ extern int a20_bcache_read_batch_transaction(
 
 static void pcache_free_page(uint8_t *data);
 
-static bcache_t *g_bcache_list[8];
-static int g_bcache_count;
+static bcache_t *g_bcache_list;
+static spinlock_t cache_list_lock = SPINLOCK_INIT;
+
+static bool cache_conflicts_locked(bcache_t *bc, bool exclusive)
+{
+    for (bcache_t *other = g_bcache_list; other; other = other->registry_next) {
+        if (other == bc || (!exclusive && !other->exclusive)) continue;
+#ifdef A20_KERNEL_BUILD
+        if (mount_setup_devices_overlap(other->dev, bc->dev)) return true;
+#else
+        if (other->dev == bc->dev) return true;
+#endif
+    }
+    return false;
+}
+
+int bcache_claim_exclusive(bcache_t *bc)
+{
+    uint64_t irq = spin_lock_irqsave(&cache_list_lock);
+    bool busy = cache_conflicts_locked(bc, true);
+    if (!busy) bc->exclusive = true;
+    spin_unlock_irqrestore(&cache_list_lock, irq);
+    return busy ? -EBUSY : 0;
+}
 
 #define BCACHE_SYNC_BATCH_PAGES 256
 
@@ -317,7 +342,7 @@ void bcache_set_sync_hook(bcache_t *bc, int (*hook)(bcache_t *), void *owner)
  * i.e. 512 KiB.  Both constants live in kernel/include/fs/block_cache.h; a
  * previous version of this comment claimed 8192 entries, which contradicted
  * the header. */
-bcache_t *bcache_create(block_dev_t *dev) {
+static bcache_t *bcache_alloc(block_dev_t *dev) {
     bcache_t *bc = (bcache_t *)kmalloc(sizeof(bcache_t));
     if (!bc) return NULL;
     memset(bc, 0, sizeof(*bc));
@@ -394,22 +419,10 @@ bcache_t *bcache_create(block_dev_t *dev) {
 
     kdebug("[BCACHE] Created cache: blocks=%d page_slots=%d payload_allocated_bytes=0\n",
            bc->pool_size, bc->page_pool_size);
-    if (g_bcache_count < (int)(sizeof(g_bcache_list) / sizeof(g_bcache_list[0])))
-        g_bcache_list[g_bcache_count++] = bc;
     return bc;
 }
 
-void bcache_destroy(bcache_t *bc) {
-    if (!bc) return;
-    bcache_sync(bc);
-    for (int i = 0; i < g_bcache_count; i++) {
-        if (g_bcache_list[i] == bc) {
-            g_bcache_list[i] = g_bcache_list[g_bcache_count - 1];
-            g_bcache_list[g_bcache_count - 1] = NULL;
-            g_bcache_count--;
-            break;
-        }
-    }
+static void bcache_free(bcache_t *bc) {
     if (bc->page_pool) {
         /* Destruction is exclusive: sync has completed and no caller, DMA, or
          * borrowed page pointer may outlive this cache. Only now detach/free
@@ -425,16 +438,54 @@ void bcache_destroy(bcache_t *bc) {
     kfree(bc);
 }
 
+int bcache_open(block_dev_t *dev, bool exclusive, bcache_t **out)
+{
+    *out = NULL;
+    bcache_t *bc = bcache_alloc(dev);
+    if (!bc) return -ENOMEM;
+    uint64_t irq = spin_lock_irqsave(&cache_list_lock);
+    bool busy = cache_conflicts_locked(bc, exclusive);
+    if (!busy) {
+        bc->exclusive = exclusive;
+        bc->registry_next = g_bcache_list;
+        g_bcache_list = bc;
+    }
+    spin_unlock_irqrestore(&cache_list_lock, irq);
+    if (busy) {
+        bcache_free(bc);
+        return -EBUSY;
+    }
+    *out = bc;
+    return 0;
+}
+
+bcache_t *bcache_create(block_dev_t *dev)
+{
+    bcache_t *bc;
+    bcache_open(dev, false, &bc);
+    return bc;
+}
+
+void bcache_destroy(bcache_t *bc)
+{
+    if (!bc) return;
+    bcache_sync(bc);
+    uint64_t irq = spin_lock_irqsave(&cache_list_lock);
+    bcache_t **link = &g_bcache_list;
+    while (*link && *link != bc) link = &(*link)->registry_next;
+    if (*link) *link = bc->registry_next;
+    spin_unlock_irqrestore(&cache_list_lock, irq);
+    bcache_free(bc);
+}
+
 void bcache_get_stats(bcache_stats_t *stats)
 {
     if (!stats)
         return;
     memset(stats, 0, sizeof(*stats));
-    stats->caches = (size_t)g_bcache_count;
-    for (int i = 0; i < g_bcache_count; i++) {
-        bcache_t *bc = g_bcache_list[i];
-        if (!bc)
-            continue;
+    uint64_t irq = spin_lock_irqsave(&cache_list_lock);
+    for (bcache_t *bc = g_bcache_list; bc; bc = bc->registry_next) {
+        stats->caches++;
         stats->block_pool_bytes += (size_t)bc->pool_size * BCACHE_BLOCK_SIZE;
         uint64_t flags = spin_lock_irqsave(&bc->lock);
         for (int j = 0; j < bc->pool_size; j++) {
@@ -455,6 +506,7 @@ void bcache_get_stats(bcache_stats_t *stats)
         }
         spin_unlock_irqrestore(&bc->lock, flags);
     }
+    spin_unlock_irqrestore(&cache_list_lock, irq);
 }
 
 // Evict one block (second-chance LRU: find the least recently used block from the tail; the accessed bit earns a reprieve once)

@@ -43,6 +43,7 @@
 #define ENAMETOOLONG 36
 #define ERANGE       34
 #define EDEADLK      35
+#define ETXTBSY      26
 #define ENOTTY       25
 #define EOPNOTSUPP   95
 #define EAFNOSUPPORT 97

@@ -120,6 +120,7 @@ void page_cache_invalidate(vnode_t *vn);
  * use this only after the final directory link has been removed, when the
  * bytes can no longer become persistent filesystem contents. */
 void page_cache_discard_unlinked(vnode_t *vn);
+void page_cache_remap_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte);
 void page_cache_invalidate_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte);
 void page_cache_invalidate_uptodate_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte);
 void page_cache_truncate(vnode_t *vn, uint64_t new_size);

@@ -554,7 +554,8 @@ void a20_munmap_page_put(void *pcp)
 /* Truncation removes resident leaves without changing mapping intervals. If a
  * hold cannot be allocated, carry that leaf's existing reference across the
  * shootdown on the stack and restart with the current VMA list. */
-void mm_file_zap_tail(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte)
+void mm_file_zap_range(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte,
+                       uint64_t end_byte, bool remap)
 {
     bool retry;
     do {
@@ -568,9 +569,10 @@ void mm_file_zap_tail(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte)
                 continue;
             uint64_t skip = first_byte > v->backing_offset ?
                             first_byte - v->backing_offset : 0;
-            if (skip >= v->end - v->start)
+            if (end_byte <= v->backing_offset || skip >= v->end - v->start)
                 continue;
-            for (vaddr_t va = v->start + skip; va < v->end; ) {
+            vaddr_t end = v->start + MIN(end_byte - v->backing_offset, (uint64_t)(v->end - v->start));
+            for (vaddr_t va = v->start + skip; va < end; ) {
                 struct a20_munmap_leaf leaf;
                 a20_munmap_leaf_probe(mm, va, &leaf);
                 if (!leaf.present && !leaf.swap) {
@@ -583,6 +585,22 @@ void mm_file_zap_tail(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte)
                     if (mm_demote_huge_page(mm, va) == 0)
                         continue;
                     break;
+                }
+                if (remap) {
+                    /* Private COW copies and swap entries have ceased to depend
+                     * on the file. Retain them when replacing file contents. */
+                    page_cache_page_t *cached = leaf.present ?
+                        mm_file_cache_mapping_get(v, va, leaf.pfn) : NULL;
+                    if (!cached) {
+                        va += PAGE_SIZE;
+                        continue;
+                    }
+                    /* A CPU can still write through a writable translation
+                     * until the shootdown completes. Write back after it. */
+                    if ((v->vm_flags & VM_SHARED) &&
+                        ((v->vm_flags & VM_WRITE) || (leaf.aux & PTE_D)))
+                        page_cache_mark_dirty(cached);
+                    page_cache_put(cached);
                 }
                 void *owner = NULL;
                 bool stack_hold = leaf.present &&

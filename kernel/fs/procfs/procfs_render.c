@@ -517,7 +517,8 @@ static int gen_mount_snapshot(int pid, struct a20_mount_ent **out,
             continue;
         struct a20_mount_ent *e = &rows[n++];
         memset(e, 0, sizeof(*e));
-        snprintf(e->dev, sizeof(e->dev), "%s", m->dev[0] ? m->dev : "none");
+        const mount_t *source = m->type == FS_TYPE_BTRFS && m->shared_source ? m->shared_source : m;
+        snprintf(e->dev, sizeof(e->dev), "%s", source->dev[0] ? source->dev : "none");
         snprintf(e->path, sizeof(e->path), "%s", m->path);
         snprintf(e->fstype, sizeof(e->fstype), "%s",
                  m->fstype[0] ? m->fstype : "unknown");

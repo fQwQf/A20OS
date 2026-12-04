@@ -32,7 +32,8 @@ struct page_cache_page *mm_file_cache_mapping_get(mm_seg_t *vma,
 
 void free_vma_pages(mm_struct_t *mm, mm_seg_t *vma);
 #ifndef CONFIG_NOMMU
-void mm_file_zap_tail(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte);
+void mm_file_zap_range(mm_struct_t *mm, struct vnode *vn, uint64_t first_byte,
+                       uint64_t end_byte, bool remap);
 #endif
 
 #ifdef CONFIG_SWAP
