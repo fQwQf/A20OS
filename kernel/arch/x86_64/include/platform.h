@@ -119,6 +119,8 @@ int x86_64_smp_send_ipi(unsigned apic_id, uint32_t vector);
  * on remote CPUs after COW/mmap/munmap PTE changes. */
 int x86_64_smp_remote_tlb_flush(uint32_t logical_mask, uint64_t addr,
                                 uint64_t size);
+int x86_64_smp_remote_tlb_flush_asid(uint32_t logical_mask, uint64_t addr,
+                                     uint64_t size, uint32_t asid);
 /* IPI handler run on the target CPU: reloads CR3 (full local TLB flush) and
  * acknowledges the request generation. */
 void x86_64_ipi_tlb_flush_handler(void);

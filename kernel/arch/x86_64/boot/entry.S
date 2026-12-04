@@ -42,8 +42,10 @@ _start:
     /* The register stores above already did everything _start_uefi's prologue
      * would do; re-entering there would let it re-adopt %rdi/%rsi as loader
      * registers and clobber g_mb_info with the trampoline's control pointer.
-     * Land after the UEFI register adoption instead. */
-    movl  $(.Lefi_cmd_done - PAGE_OFFSET), %eax
+     * Pass %ebx into %rdi for .Lefi_cmd_check so the snapshotted Multiboot
+     * cmdline is copied into g_bootargs before BSS clearing. */
+    movl  %ebx, %edi
+    movl  $(.Lefi_cmd_check - PAGE_OFFSET), %eax
     jmp   *%rax
 
 .Lnormal_entry:
@@ -67,7 +69,7 @@ _start:
     testl %esi, %esi
     jz    .Lmb_cmd_done
     movl  $(g_bootargs - PAGE_OFFSET), %edi
-    movl  $255, %ecx
+    movl  $1023, %ecx
 .Lmb_cmd_copy:
     lodsb
     stosb
@@ -234,6 +236,7 @@ _start_uefi:
 
     /* The UEFI loader supplies the same v1 command-line field. Preserve it
      * before BSS clearing, using only the current identity mapping. */
+.Lefi_cmd_check:
     testq  %rdi, %rdi
     jz     .Lefi_cmd_done
     testl  $4, (%rdi)
@@ -242,7 +245,7 @@ _start_uefi:
     testq  %rsi, %rsi
     jz     .Lefi_cmd_done
     movabsq $(g_bootargs - PAGE_OFFSET), %rdi
-    movl   $255, %ecx
+    movl   $1023, %ecx
 .Lefi_cmd_copy:
     lodsb
     stosb

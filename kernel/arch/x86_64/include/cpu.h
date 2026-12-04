@@ -130,10 +130,54 @@ static inline void x86_64_enable_smep_smap(void) {
     __asm__ __volatile__("mov %0, %%cr4" :: "r"(cr4) : "memory");
 }
 
-static inline void arch_tlb_flush(void) {
+#if !defined(CONFIG_DRIVER_MODULE)
+extern uint8_t x86_64_pcid_enabled;
+#endif
+void x86_64_pcid_init_cpu(void);
+
+struct x86_64_invpcid_desc {
+    uint64_t pcid;
+    uint64_t addr;
+};
+
+static inline void x86_64_invpcid(uint64_t type, uint64_t pcid, uint64_t addr) {
+    struct x86_64_invpcid_desc desc = { pcid & 0xFFFUL, addr };
+    __asm__ __volatile__("invpcid %1, %0"
+                         :
+                         : "r"(type), "m"(desc)
+                         : "memory");
+}
+
+#define ARCH_HAS_LOCAL_TLB_FLUSH 1
+static inline void arch_tlb_flush_local(void) {
     uint64_t cr3;
     __asm__ __volatile__("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
 }
+
+static inline void arch_tlb_flush(void) {
+#if !defined(CONFIG_DRIVER_MODULE)
+    if (__atomic_load_n(&x86_64_pcid_enabled, __ATOMIC_ACQUIRE)) {
+        x86_64_invpcid(3, 0, 0);
+        return;
+    }
+#endif
+    arch_tlb_flush_local();
+}
+
+#define ARCH_HAS_LOCAL_ASID_TLB_FLUSH 1
+static inline void arch_tlb_flush_asid_local(uint64_t asid) {
+#if !defined(CONFIG_DRIVER_MODULE)
+    if (__atomic_load_n(&x86_64_pcid_enabled, __ATOMIC_ACQUIRE) &&
+        (asid & 0xFFFUL) != 0) {
+        x86_64_invpcid(1, asid, 0);
+        return;
+    }
+#else
+    (void)asid;
+#endif
+    arch_tlb_flush_local();
+}
+
 static inline void arch_tlb_flush_page(uint64_t addr) {
     __asm__ __volatile__("invlpg (%0)" :: "r"(addr) : "memory");
 }
@@ -282,6 +326,18 @@ static inline void arch_write_satp(uint64_t v) {
 static inline uint64_t arch_read_addr_space_token(void) { return arch_read_satp(); }
 static inline void arch_write_addr_space_token(uint64_t v) { arch_write_satp(v); }
 
+#define ARCH_HAS_ADDR_SPACE_SWITCH 1
+static inline void arch_switch_addr_space_token(uint64_t token) {
+    if ((arch_read_satp() & ~(1UL << 63)) == token)
+        return;
+#if !defined(CONFIG_DRIVER_MODULE)
+    if (__atomic_load_n(&x86_64_pcid_enabled, __ATOMIC_ACQUIRE) &&
+        (token & 0xFFFUL) != 0)
+        token |= (1UL << 63); /* CR3_NOFLUSH */
+#endif
+    arch_write_satp(token);
+}
+
 static inline uint64_t arch_read_sstatus(void) {
     uint64_t rflags;
     __asm__ __volatile__("pushfq; popq %0" : "=r"(rflags));
@@ -415,8 +471,4 @@ static inline void ioapic_write(uint32_t reg, uint32_t val) {
 }
 
 
-/* Local-only full flush. */
-static inline void arch_tlb_flush_local(void) {
-    arch_tlb_flush();
-}
 #endif
