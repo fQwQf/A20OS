@@ -20,6 +20,25 @@
 #[cfg(test)]
 extern crate std;
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// Number of tasks currently carrying a non-null `ptracer`. Lets process exit
+/// skip the global tasklist walk in `a20_pt_tracer_exiting` when nothing is
+/// being debugged.
+static PTRACE_ACTIVE_TRACEES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn ptrace_active_inc() {
+    PTRACE_ACTIVE_TRACEES.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+fn ptrace_active_dec() {
+    let _ = PTRACE_ACTIVE_TRACEES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        n.checked_sub(1)
+    });
+}
+
 pub const PT_DEBUG_FLAG_TRACED: u32 = 1 << 0;
 pub const PT_DEBUG_FLAG_TRACEME: u32 = 1 << 1;
 pub const PT_DEBUG_FLAG_ATTACHED: u32 = 1 << 2;
@@ -208,6 +227,9 @@ pub unsafe extern "C" fn a20_pt_traceme(t: *mut core::ffi::c_void) -> i64 {
     let parent_pid = unsafe { *pview.pid };
     let flags = unsafe { a20_pt_park_lock(t) };
     unsafe {
+        if (*view.ptracer).is_null() {
+            ptrace_active_inc();
+        }
         *view.ptracer = parent;
         *view.flags |= PT_DEBUG_FLAG_TRACED | PT_DEBUG_FLAG_TRACEME;
         *view.orig_parent_pid = parent_pid;
@@ -263,6 +285,9 @@ pub unsafe extern "C" fn a20_pt_attach(t: *mut core::ffi::c_void,
         return if zombie { ESRCH } else { EPERM };
     }
     unsafe {
+        if (*view.ptracer).is_null() {
+            ptrace_active_inc();
+        }
         *view.ptracer = caller;
         *view.flags |= PT_DEBUG_FLAG_TRACED | PT_DEBUG_FLAG_ATTACHED;
         if seize != 0 {
@@ -332,8 +357,12 @@ pub unsafe extern "C" fn a20_pt_detach(t: *mut core::ffi::c_void, sig: i32) -> i
         unsafe { *view.deliver_sig = sig };
     }
     let caller = unsafe { a20_pt_current() };
+    let was_traced = !unsafe { *view.ptracer }.is_null();
     unsafe { *view.ptracer = core::ptr::null_mut() };
     unsafe { *view.flags = 0 };
+    if was_traced {
+        ptrace_active_dec();
+    }
     let mut orig_pid = 0;
     let parent = unsafe { *view.parent };
     let recorded = unsafe { *view.orig_parent_pid };
@@ -485,7 +514,7 @@ pub unsafe extern "C" fn a20_pt_tracer_exiting(tracer: *mut core::ffi::c_void,
     lists.kill_count = 0;
     lists.resume_count = 0;
     lists.tracee_count = 0;
-    if tracer.is_null() {
+    if tracer.is_null() || PTRACE_ACTIVE_TRACEES.load(Ordering::Acquire) == 0 {
         return;
     }
     let lock = unsafe { a20_tl_tasklist_lock() };
@@ -527,6 +556,7 @@ pub unsafe extern "C" fn a20_pt_tracer_exiting(tracer: *mut core::ffi::c_void,
                         *view.continue_report_pending = 0;
                         *view.event = 0;
                     }
+                    ptrace_active_dec();
                     unsafe { a20_pt_park_unlock(t, pf) };
                 }
             }
@@ -534,6 +564,29 @@ pub unsafe extern "C" fn a20_pt_tracer_exiting(tracer: *mut core::ffi::c_void,
         t = unsafe { a20_tasklist_next_locked(t) };
     }
     unsafe { a20_tl_tasklist_unlock(lock) };
+}
+
+/// Clear any lingering tracer link when a tracee is destroyed without an
+/// explicit `PTRACE_DETACH`, keeping `PTRACE_ACTIVE_TRACEES` accurate.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn a20_pt_tracee_release(t: *mut core::ffi::c_void) {
+    if t.is_null() || PTRACE_ACTIVE_TRACEES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut view: PtView = unsafe { core::mem::zeroed() };
+    if unsafe { a20_pt_view_fill(t, &mut view) } == 0 {
+        return;
+    }
+    let pf = unsafe { a20_pt_park_lock(t) };
+    let was_traced = !unsafe { *view.ptracer }.is_null();
+    if was_traced {
+        unsafe {
+            *view.ptracer = core::ptr::null_mut();
+            *view.flags = 0;
+        }
+        ptrace_active_dec();
+    }
+    unsafe { a20_pt_park_unlock(t, pf) };
 }
 
 
@@ -584,6 +637,7 @@ mod tests {
     };
 
     static mut LOG: std::vec::Vec<std::string::String> = std::vec::Vec::new();
+    static TASKLIST_LOCKS: AtomicUsize = AtomicUsize::new(0);
 
     fn fix() -> &'static mut Fake { unsafe { &mut *core::ptr::addr_of_mut!(F) } }
 
@@ -599,6 +653,8 @@ mod tests {
             traced: 0, may_access: 1, parent_alive: 1, stop_rc: 0, resume_rc: 1,
             signal_rc: 0, is_idle: false,
         };
+        PTRACE_ACTIVE_TRACEES.store(0, Ordering::Release);
+        TASKLIST_LOCKS.store(0, Ordering::Release);
         unsafe { LOG.clear() };
     }
 
@@ -611,7 +667,10 @@ mod tests {
     fn t() -> *mut core::ffi::c_void { 1 as *mut core::ffi::c_void }
     fn caller() -> *mut core::ffi::c_void { 2 as *mut core::ffi::c_void }
 
-    #[no_mangle] unsafe extern "C" fn a20_tl_tasklist_lock() -> u64 { 0 }
+    #[no_mangle] unsafe extern "C" fn a20_tl_tasklist_lock() -> u64 {
+        TASKLIST_LOCKS.fetch_add(1, Ordering::AcqRel);
+        0
+    }
     #[no_mangle] unsafe extern "C" fn a20_tl_tasklist_unlock(_f: u64) {}
     #[no_mangle] unsafe extern "C" fn a20_tasklist_first_locked() -> *mut core::ffi::c_void {
         core::ptr::null_mut()
@@ -942,6 +1001,19 @@ mod tests {
         unsafe { a20_pt_tracer_exiting(caller(), &mut lists) };
         assert_eq!(lists.tracee_count, 0);
         assert_eq!(lists.kill_count, 0);
+        assert_eq!(TASKLIST_LOCKS.load(Ordering::Acquire), 0);
+
+        // When a tracee is active, a20_pt_tracer_exiting acquires tasklist_lock.
+        PTRACE_ACTIVE_TRACEES.store(1, Ordering::Release);
+        unsafe { a20_pt_tracer_exiting(caller(), &mut lists) };
+        assert_eq!(TASKLIST_LOCKS.load(Ordering::Acquire), 1);
+
+        // a20_pt_tracee_release clears an active ptracer and drops the counter.
+        fix().ptracer = caller();
+        unsafe { a20_pt_tracee_release(t()) };
+        assert!(fix().ptracer.is_null());
+        assert_eq!(PTRACE_ACTIVE_TRACEES.load(Ordering::Acquire), 0);
+
         // A null tracer is a no-op.
         unsafe { a20_pt_tracer_exiting(core::ptr::null_mut(), &mut lists) };
         assert_eq!(lists.tracee_count, 0);

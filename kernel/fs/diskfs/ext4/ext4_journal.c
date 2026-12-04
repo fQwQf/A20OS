@@ -1039,7 +1039,8 @@ int ext4_journal_before_update(ext4_sb_info_t *fs)
     if (!ej || !ej->enabled)
         return 0;
     mutex_lock(&ej->lock);
-    int due = jbd2_txn_count(ej) >= jbd2_commit_target(fs, ej->max_payload);
+    int due = jbd2_txn_count(ej) >= jbd2_commit_target(fs, ej->max_payload) ||
+              ej->checkpoint != JBD2_CHECKPOINT_IDLE;
     mutex_unlock(&ej->lock);
     if (!due)
         return 0;

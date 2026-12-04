@@ -636,3 +636,9 @@ void proc_debug_tracer_exiting(task_t *tracer)
         }
     }
 }
+
+void proc_debug_tracee_release(task_t *t)
+{
+    if (t && __atomic_load_n(&t->ptracer, __ATOMIC_RELAXED))
+        a20_pt_tracee_release(t);
+}

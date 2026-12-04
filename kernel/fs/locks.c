@@ -26,12 +26,20 @@ typedef struct fs_bsd_flock {
     int type;
 } fs_bsd_flock_t;
 
-#define FS_FILE_LOCK_MAX 256
+#define FS_FILE_LOCK_MAX 2048
 #define FS_LOCK_INLINE_RANGES 8
 /* Subtracting the requested range can split every range this owner holds on
  * the file in two, and the requested range itself is appended, so the algebra
  * needs room for twice the table plus one. */
 #define FS_LOCK_SCRATCH_MAX (FS_FILE_LOCK_MAX * 2 + 1)
+
+typedef struct fs_lock_waiter {
+    int owner_kind;
+    uintptr_t owner;
+    int blocker_kind;
+    uintptr_t blocker;
+    struct fs_lock_waiter *next;
+} fs_lock_waiter_t;
 
 typedef struct {
     int64_t start;
@@ -43,6 +51,7 @@ static fs_file_lock_t g_file_locks[FS_FILE_LOCK_MAX];
 static fs_bsd_flock_t g_bsd_flocks[FS_FILE_LOCK_MAX];
 static spinlock_t g_file_lock_table_lock = SPINLOCK_INIT;
 static wait_queue_t g_file_lock_waiters = WAIT_QUEUE_INIT;
+static fs_lock_waiter_t *g_active_waiters;
 static uint64_t g_file_lock_generation;
 /* Registered waits, including woken tasks that have yet to unlink.
  * Guarded by g_file_lock_table_lock. */
@@ -382,21 +391,7 @@ int fs_locks_set(vfile_t *vf, const fs_flock_t *lk, int owner_kind,
 
     fs_lock_range_t *heap_ranges = NULL;
 
-    /* Deadlock detection: track the conflicting holder across retries.
-     * If we repeatedly conflict with the same holder who also blocks
-     * on a lock we own, that's a deadlock cycle. */
-    uintptr_t prev_blocker = 0;
-    int deadlock_retries = 0;
-#define FS_LOCK_MAX_RETRIES 1024
-
 retry:
-    if (deadlock_retries >= FS_LOCK_MAX_RETRIES) {
-        if (heap_ranges)
-            kfree(heap_ranges);
-        return -EDEADLK;
-    }
-    deadlock_retries++;
-
     uint64_t flags;
 scan:
     flags = spin_lock_irqsave(&g_file_lock_table_lock);
@@ -445,30 +440,45 @@ scan:
                     kfree(heap_ranges);
                 return -EAGAIN;
             }
-            /* Simple deadlock heuristic: if we keep conflicting
-             * with the same holder, check whether that holder is
-             * itself blocked on a lock we own. */
+            /* Exact wait-for-graph cycle detection across currently blocked
+             * F_SETLKW waiters (depth-bounded at 64). */
+            int bkind = held->owner_kind;
             uintptr_t blocker = held->owner;
-            if (blocker == prev_blocker && blocker) {
-                /* Check if the blocker is waiting on one of our locks */
-                for (int j = 0; j < g_file_lock_limit; j++) {
-                    if (g_file_locks[j].used &&
-                        g_file_locks[j].owner_kind == owner_kind &&
-                        g_file_locks[j].owner == owner &&
-                        g_file_locks[j].key != key) {
-                        /* We hold a lock on a different file —
-                         * could be part of a deadlock cycle */
-                        if (deadlock_retries > 4) {
-                            spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
-                            if (heap_ranges)
-                                kfree(heap_ranges);
-                            return -EDEADLK;
-                        }
-                    }
+            int cur_kind = bkind;
+            uintptr_t cur_owner = blocker;
+            for (int depth = 0; depth < 64 && cur_owner; depth++) {
+                if (cur_kind == owner_kind && cur_owner == owner) {
+                    spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+                    if (heap_ranges)
+                        kfree(heap_ranges);
+                    return -EDEADLK;
                 }
+                fs_lock_waiter_t *w = g_active_waiters;
+                while (w && !(w->owner_kind == cur_kind && w->owner == cur_owner))
+                    w = w->next;
+                if (!w)
+                    break;
+                cur_kind = w->blocker_kind;
+                cur_owner = w->blocker;
             }
-            prev_blocker = blocker;
+            fs_lock_waiter_t node = {
+                .owner_kind = owner_kind,
+                .owner = owner,
+                .blocker_kind = bkind,
+                .blocker = blocker,
+                .next = g_active_waiters,
+            };
+            g_active_waiters = &node;
             r = fs_lock_wait(flags);
+            {
+                uint64_t uflags = spin_lock_irqsave(&g_file_lock_table_lock);
+                fs_lock_waiter_t **pp = &g_active_waiters;
+                while (*pp && *pp != &node)
+                    pp = &(*pp)->next;
+                if (*pp == &node)
+                    *pp = node.next;
+                spin_unlock_irqrestore(&g_file_lock_table_lock, uflags);
+            }
             if (r < 0) {
                 if (heap_ranges)
                     kfree(heap_ranges);
@@ -683,14 +693,7 @@ int fs_flocks_apply(vfile_t *vf, int operation)
 
     int type = (op == LOCK_EX) ? F_WRLCK : F_RDLCK;
 
-    int flock_retries = 0;
-#define FS_FLOCK_MAX_RETRIES 1024
-
 retry:
-    if (flock_retries >= FS_FLOCK_MAX_RETRIES)
-        return -EDEADLK;
-    flock_retries++;
-
     uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
     for (int i = 0; i < g_bsd_flock_limit; i++) {
         if (!g_bsd_flocks[i].used || g_bsd_flocks[i].key != key ||

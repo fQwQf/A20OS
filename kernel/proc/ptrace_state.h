@@ -85,5 +85,6 @@ typedef struct pt_tracer_exit_lists {
 } pt_tracer_exit_lists_t;
 
 void a20_pt_tracer_exiting(struct task_t *tracer, pt_tracer_exit_lists_t *lists);
+void a20_pt_tracee_release(struct task_t *t);
 
 #endif /* A20_PROC_PTRACE_STATE_H */

@@ -508,6 +508,8 @@ static void exit_resolve_parent(void *opaque)
     task_t *t = ctx->task;
     uint64_t lf = spin_lock_irqsave(&tasklist_lock);
     ctx->parent = proc_get(t->parent);
+    if (t->tg_leader && t->tg_leader != t)
+        ctx->thread_leader = proc_get(t->tg_leader);
     spin_unlock_irqrestore(&tasklist_lock, lf);
     if (!proc_task_is_live_locked(ctx->parent)) {
         proc_put(ctx->parent);
@@ -521,11 +523,6 @@ static void exit_resolve_parent(void *opaque)
     proc_unlock_two_tasks(t, ctx->parent, cf, pf);
     if (ctx->vfork_completed)
         complete(&t->vfork_done);
-
-    lf = spin_lock_irqsave(&tasklist_lock);
-    if (t->tg_leader && t->tg_leader != t)
-        ctx->thread_leader = proc_get(t->tg_leader);
-    spin_unlock_irqrestore(&tasklist_lock, lf);
 }
 
 static void exit_publish_zombie(void *opaque)
@@ -547,22 +544,16 @@ static void exit_parent_bookkeeping(void *opaque)
     task_t *t = ctx->task;
     uint64_t lf;
     task_t *group_leader = ctx->thread_leader ? ctx->thread_leader : t;
-    lf = spin_lock_irqsave(&tasklist_lock);
-    bool group_dead = proc_task_state_get(group_leader) == PROC_ZOMBIE &&
-                      proc_tg_group_dead_locked(group_leader);
-    spin_unlock_irqrestore(&tasklist_lock, lf);
-    if (group_dead)
-        vfs_release_process_locks(proc_task_tgid(group_leader));
 #ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
     int completed_signal = 0;
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
     ctx->hyp_drop.count = 0;
 #endif
     lf = spin_lock_irqsave(&tasklist_lock);
+    bool group_dead = proc_task_state_get(group_leader) == PROC_ZOMBIE &&
+                      proc_tg_group_dead_locked(group_leader);
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
-    if (proc_task_state_get(group_leader) == PROC_ZOMBIE &&
-        proc_tg_group_dead_locked(group_leader) &&
-        !group_leader->hyp_cleanup_done) {
+    if (group_dead && !group_leader->hyp_cleanup_done) {
         group_leader->hyp_cleanup_done = 1;
         hyp_bridge_detach_group(proc_task_tgid(group_leader), &ctx->hyp_drop);
     }
@@ -573,16 +564,19 @@ static void exit_parent_bookkeeping(void *opaque)
     if (ctx->completed_parent && completed_signal > 0)
         ctx->notify_leader = proc_get(group_leader);
     spin_unlock_irqrestore(&tasklist_lock, lf);
+    if (group_dead)
+        vfs_release_process_locks(proc_task_tgid(group_leader));
 #else
-    if (ctx->thread_leader) {
-        lf = spin_lock_irqsave(&tasklist_lock);
-        if (proc_task_state_get(ctx->thread_leader) == PROC_ZOMBIE &&
-            proc_tg_group_dead_locked(ctx->thread_leader) &&
-            ctx->thread_leader->parent &&
-            ctx->thread_leader->parent != proc_idle_task())
-            ctx->completed_parent = proc_get(ctx->thread_leader->parent);
-        spin_unlock_irqrestore(&tasklist_lock, lf);
-    }
+    lf = spin_lock_irqsave(&tasklist_lock);
+    bool group_dead = proc_task_state_get(group_leader) == PROC_ZOMBIE &&
+                      proc_tg_group_dead_locked(group_leader);
+    if (ctx->thread_leader && group_dead &&
+        ctx->thread_leader->parent &&
+        ctx->thread_leader->parent != proc_idle_task())
+        ctx->completed_parent = proc_get(ctx->thread_leader->parent);
+    spin_unlock_irqrestore(&tasklist_lock, lf);
+    if (group_dead)
+        vfs_release_process_locks(proc_task_tgid(group_leader));
 #endif
 
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
@@ -639,6 +633,10 @@ static void exit_task_services(void *opaque)
 static void exit_reparent_children(void *opaque)
 {
     task_exit_context_t *ctx = exit_ctx(opaque);
+    /* EXIT_PUBLISH_ZOMBIE has already marked the task ZOMBIE, so no new child
+     * can be attached concurrently. */
+    if (!__atomic_load_n(&ctx->task->children, __ATOMIC_ACQUIRE))
+        return;
     task_t *init_reaper = ctx->auto_reap ? NULL : proc_find_get(1);
     proc_reparent_children(ctx->task, init_reaper);
     proc_put(init_reaper);

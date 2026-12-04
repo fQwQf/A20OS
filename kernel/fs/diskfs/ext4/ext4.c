@@ -326,6 +326,7 @@ static ext4_vcache_ent_t g_ext4_vcache[EXT4_VCACHE_MAX];
 static int g_ext4_vcache_hash[EXT4_VCACHE_HASH_SIZE];
 static int g_ext4_vcache_free_list;
 static int g_ext4_vcache_initialized;
+static int g_ext4_vcache_evict_cursor;
 static spinlock_t g_ext4_vcache_lock = SPINLOCK_INIT;
 
 static uint32_t ext4_vcache_hash_key(ext4_sb_info_t *sb, uint32_t ino)
@@ -413,33 +414,68 @@ vnode_t *ext4_vnode_cache_lookup(ext4_sb_info_t *sb, uint32_t ino) {
 }
 
 vnode_t *ext4_vnode_cache_insert(ext4_sb_info_t *sb, uint32_t ino, vnode_t *vn) {
-    uint64_t flags = spin_lock_irqsave(&g_ext4_vcache_lock);
-    ext4_vcache_init_locked();
-    uint32_t hash = ext4_vcache_hash_key(sb, ino);
-    for (int i = g_ext4_vcache_hash[hash]; i >= 0;
-         i = g_ext4_vcache[i].hash_next) {
-        if (g_ext4_vcache[i].sb == sb && g_ext4_vcache[i].ino == ino) {
-            vnode_t *existing = g_ext4_vcache[i].vn;
-            vnode_get(existing);
-            spin_unlock_irqrestore(&g_ext4_vcache_lock, flags);
-            return existing;
+    for (int pass = 0; pass < 4; pass++) {
+        vnode_t *held[64];
+        int held_count = 0;
+
+        uint64_t flags = spin_lock_irqsave(&g_ext4_vcache_lock);
+        ext4_vcache_init_locked();
+        uint32_t hash = ext4_vcache_hash_key(sb, ino);
+        for (int i = g_ext4_vcache_hash[hash]; i >= 0;
+             i = g_ext4_vcache[i].hash_next) {
+            if (g_ext4_vcache[i].sb == sb && g_ext4_vcache[i].ino == ino) {
+                vnode_t *existing = g_ext4_vcache[i].vn;
+                vnode_get(existing);
+                spin_unlock_irqrestore(&g_ext4_vcache_lock, flags);
+                return existing;
+            }
         }
-    }
-    int slot = g_ext4_vcache_free_list;
-    if (slot >= 0) {
-        g_ext4_vcache_free_list = g_ext4_vcache[slot].free_next;
-        vnode_get(vn);
-        g_ext4_vcache[slot].sb = sb;
-        g_ext4_vcache[slot].ino = ino;
-        g_ext4_vcache[slot].vn = vn;
-        g_ext4_vcache[slot].free_next = -1;
-        ext4_vcache_link_hash_locked(slot, hash);
-        a20_perf_count(A20_PERF_EXT4_VCACHE_INSERTS);
+        int slot = g_ext4_vcache_free_list;
+        if (slot >= 0) {
+            g_ext4_vcache_free_list = g_ext4_vcache[slot].free_next;
+            vnode_get(vn);
+            g_ext4_vcache[slot].sb = sb;
+            g_ext4_vcache[slot].ino = ino;
+            g_ext4_vcache[slot].vn = vn;
+            g_ext4_vcache[slot].free_next = -1;
+            ext4_vcache_link_hash_locked(slot, hash);
+            a20_perf_count(A20_PERF_EXT4_VCACHE_INSERTS);
+            spin_unlock_irqrestore(&g_ext4_vcache_lock, flags);
+            return vn;
+        }
+
+        if (pass < 3) {
+            int start = g_ext4_vcache_evict_cursor;
+            if (start < 0 || start >= EXT4_VCACHE_MAX)
+                start = 0;
+            for (int scanned = 0;
+                 scanned < EXT4_VCACHE_MAX && held_count < 64;
+                 scanned++) {
+                int idx = (start + scanned) % EXT4_VCACHE_MAX;
+                vnode_t *ev = g_ext4_vcache[idx].vn;
+                if (!ev || vnode_ref_read(ev) != 1)
+                    continue;
+                ext4_vnode_priv_t *fp = (ext4_vnode_priv_t *)ev->fs_data;
+                if (!fp ||
+                    __atomic_load_n(&fp->unlinked, __ATOMIC_ACQUIRE) != 0 ||
+                    __atomic_load_n(&fp->open_count, __ATOMIC_ACQUIRE) != 0)
+                    continue;
+                held[held_count++] = ev;
+                ext4_vcache_free_slot_locked(idx);
+                g_ext4_vcache_evict_cursor = (idx + 1) % EXT4_VCACHE_MAX;
+            }
+            if (held_count == 0)
+                g_ext4_vcache_evict_cursor =
+                    (start + 64) % EXT4_VCACHE_MAX;
+        }
         spin_unlock_irqrestore(&g_ext4_vcache_lock, flags);
-        return vn;
+
+        if (held_count == 0)
+            break;
+        for (int i = 0; i < held_count; i++)
+            vnode_put(held[i]);
     }
     a20_perf_count(A20_PERF_EXT4_VCACHE_FULL);
-    spin_unlock_irqrestore(&g_ext4_vcache_lock, flags);
     return NULL;
 }
 
