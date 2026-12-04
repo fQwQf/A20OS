@@ -62,7 +62,9 @@ static fbcon_state_t fb;
  * grow it without limit. */
 #define FBCON_EARLY_BYTES 32768U
 static char fbcon_early[FBCON_EARLY_BYTES];
+static size_t fbcon_early_head;
 static size_t fbcon_early_len;
+static int fbcon_early_closed;
 
 /* Architecture hook: return a CPU-addressable pointer for the boot scanout,
  * or NULL when this architecture has no such mapping. */
@@ -335,15 +337,26 @@ void fbcon_write(const char *data, size_t length) {
 }
 
 void fbcon_capture(const char *data, size_t length) {
-    if (fb.ready || fb.suspended || !data || !length)
+    if (fb.ready || fb.suspended || fbcon_early_closed || !data || !length)
         return;
-    for (size_t i = 0; i < length; i++) {
-        if (fbcon_early_len == FBCON_EARLY_BYTES) {
-            memmove(fbcon_early, fbcon_early + 1, FBCON_EARLY_BYTES - 1);
-            fbcon_early_len--;
-        }
-        fbcon_early[fbcon_early_len++] = data[i];
+    if (length >= FBCON_EARLY_BYTES) {
+        memcpy(fbcon_early, data + (length - FBCON_EARLY_BYTES),
+               FBCON_EARLY_BYTES);
+        fbcon_early_head = 0;
+        fbcon_early_len = FBCON_EARLY_BYTES;
+        return;
     }
+    size_t first = FBCON_EARLY_BYTES - fbcon_early_head;
+    if (first > length)
+        first = length;
+    memcpy(fbcon_early + fbcon_early_head, data, first);
+    if (length > first)
+        memcpy(fbcon_early, data + first, length - first);
+    fbcon_early_head = (fbcon_early_head + length) % FBCON_EARLY_BYTES;
+    if (fbcon_early_len + length >= FBCON_EARLY_BYTES)
+        fbcon_early_len = FBCON_EARLY_BYTES;
+    else
+        fbcon_early_len += length;
 }
 
 int fbcon_active(void) {
@@ -409,6 +422,9 @@ void fbcon_attach_late(void) {
     if (fb.suspended)
         return;
     if (fb.ready) {
+        fbcon_early_closed = 1;
+        fbcon_early_len = 0;
+        fbcon_early_head = 0;
         /* Early boot may have used the direct (possibly UC) alias.  Try the
          * write-combining mapping now that the page allocator can build it;
          * both aliases point at the same physical scanout. */
@@ -423,13 +439,27 @@ void fbcon_attach_late(void) {
         return;
     }
     fbcon_init();
-    if (!fb.ready)
+    fbcon_early_closed = 1;
+    if (!fb.ready) {
+        fbcon_early_len = 0;
+        fbcon_early_head = 0;
         return;
+    }
     /* The scanout only became mappable once the page allocator existed.
      * Replay what the kernel already wrote to the console. */
     fb.deferred = 0;
-    fbcon_write(fbcon_early, fbcon_early_len);
+    if (fbcon_early_len > 0) {
+        size_t start = (fbcon_early_head + FBCON_EARLY_BYTES - fbcon_early_len) %
+                       FBCON_EARLY_BYTES;
+        size_t first = FBCON_EARLY_BYTES - start;
+        if (first > fbcon_early_len)
+            first = fbcon_early_len;
+        fbcon_write(fbcon_early + start, first);
+        if (fbcon_early_len > first)
+            fbcon_write(fbcon_early, fbcon_early_len - first);
+    }
     fbcon_early_len = 0;
+    fbcon_early_head = 0;
 }
 
 /* A userspace compositor now owns the scanout (first DRM present).  Stop
