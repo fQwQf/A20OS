@@ -50,16 +50,29 @@ static uint64_t *a64_kwx_l1(void)
     return arch_pte_to_ptr(e);
 }
 
-/* the shared L2 table covering va (the DRAM block was downgraded earlier) */
+/* the shared L2 table covering va (split a 1 GiB L1 block lazily if needed) */
 static uint64_t *a64_kwx_l2(vaddr_t va)
 {
     uint64_t *l1 = a64_kwx_l1();
     if (!l1)
         return NULL;
-    uint64_t e = l1[arch_pt_vpn(va, 2)];
-    if ((e & 0x3) != 0x3)
-        return NULL;
-    return arch_pte_to_ptr(e);
+    int idx = arch_pt_vpn(va, 2);
+    uint64_t e = l1[idx];
+    if ((e & 0x3) == 0x3)
+        return arch_pte_to_ptr(e);
+    if ((e & PTE_V) && (e & 0x3) == 0x1) {
+        uint64_t *l2 = frame_alloc();
+        if (!l2)
+            return NULL;
+        paddr_t base = arch_pte_addr(e);
+        for (int i = 0; i < 512; i++)
+            l2[i] = arch_pte_block(base + (paddr_t)i * PMD_SIZE,
+                                   A64_KFLAGS_DATA);
+        l1[idx] = arch_pte_from_pa(va_to_pa(l2)) | PTE_DIR;
+        arch_tlb_flush();
+        return l2;
+    }
+    return NULL;
 }
 
 /* ensure the 2 MiB block holding va is split into an L3; L3 or NULL */

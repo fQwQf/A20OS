@@ -25,7 +25,11 @@
 #include "sun50i_h616_platform.h"
 #else
 #define PHYS_MEMORY_BASE 0x40000000UL
+#ifdef CONFIG_NOMMU
 #define PHYS_MEMORY_END 0x80000000UL
+#else
+#define PHYS_MEMORY_END 0x240000000UL /* Up to 8 GiB DRAM (PA 1..9 GiB), clamped by DTB */
+#endif
 #define KERNEL_ENTRY 0x40080000UL
 #define UART0_BASE (0x09000000UL + PAGE_OFFSET)
 #define GICD_BASE (0x08000000UL + PAGE_OFFSET)

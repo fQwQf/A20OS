@@ -221,6 +221,19 @@ _start:
 #else
     ldr     x2, =0x0040000040000705  /* L1 block: PA 0x40000000, normal, UXN */
     str     x2, [x1, #(1 * 8)]
+#ifdef CONFIG_BOARD_QEMU_VIRT_AARCH64
+    /* Map PA 0x80000000..0x23FFFFFFF (slots 2..8, up to 8 GiB total RAM) as
+     * Normal WBWA with PXN|UXN; fw_dt_memory_window() clamps to DTB RAM. */
+    ldr     x2, =0x0060000080000705  /* PA 0x80000000, normal, PXN|UXN */
+    movz    x4, #0x4000, lsl #16     /* 1 GiB stride */
+    mov     x3, #2
+.Lqemu_extra_ram:
+    str     x2, [x1, x3, lsl #3]
+    add     x2, x2, x4
+    add     x3, x3, #1
+    cmp     x3, #9
+    b.lo    .Lqemu_extra_ram
+#endif
 #endif
 
     /* MAIR: Attr0 = device nGnRnE, Attr1 = Normal WBWA, Attr2 = Normal NC. */
