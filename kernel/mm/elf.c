@@ -285,7 +285,8 @@ static int stack_copy(pt_root_t *pgdir, vaddr_t dst_va, const void *src,
     /* User-stack virtual pages need not be physically adjacent. */
     const char *from = src;
     while (len > 0) {
-        void *dst = stack_ensure_mapped(pgdir, dst_va, stack_bottom, 64);
+        void *dst = stack_ensure_mapped(pgdir, dst_va, stack_bottom,
+                                        (int)(USER_STACK_MAX_SIZE / PAGE_SIZE));
         if (!dst)
             return -ENOMEM;
         size_t chunk = PAGE_SIZE - (size_t)(dst_va & (PAGE_SIZE - 1));
@@ -1463,17 +1464,43 @@ vaddr_t elf_setup_stack(vaddr_t stack_top, int argc, char *const argv[],
     vaddr_t stack_bottom = stack_top -
         (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
 
-    const uint8_t *argv_ptrs[MAX_ARG_STRINGS];
-    size_t argv_lens[MAX_ARG_STRINGS];
-    const uint8_t *envp_ptrs[MAX_ARG_STRINGS];
-    size_t envp_lens[MAX_ARG_STRINGS];
     int envc = 0;
     if (envp) {
-        while (envc < MAX_ARG_STRINGS && envp[envc]) {
-            envp_ptrs[envc] = (const uint8_t *)envp[envc];
-            envp_lens[envc] = strlen(envp[envc]);
+        while (envc < MAX_ARG_STRINGS && envp[envc])
             envc++;
-        }
+        if (envc == MAX_ARG_STRINGS && envp[envc])
+            return 0;
+    }
+
+#define ELF_STACK_SMALL 64
+    const uint8_t *small_argv_ptrs[ELF_STACK_SMALL];
+    size_t small_argv_lens[ELF_STACK_SMALL];
+    const uint8_t *small_envp_ptrs[ELF_STACK_SMALL];
+    size_t small_envp_lens[ELF_STACK_SMALL];
+
+    const uint8_t **argv_ptrs = small_argv_ptrs;
+    size_t *argv_lens = small_argv_lens;
+    const uint8_t **envp_ptrs = small_envp_ptrs;
+    size_t *envp_lens = small_envp_lens;
+    void *heap_buf = NULL;
+
+    if (argc > ELF_STACK_SMALL || envc > ELF_STACK_SMALL) {
+        size_t a_n = argc > 0 ? (size_t)argc : 1;
+        size_t e_n = envc > 0 ? (size_t)envc : 1;
+        size_t ptr_bytes = (a_n + e_n) * sizeof(const uint8_t *);
+        size_t len_bytes = (a_n + e_n) * sizeof(size_t);
+        heap_buf = kmalloc(ptr_bytes + len_bytes);
+        if (!heap_buf)
+            return 0;
+        argv_ptrs = (const uint8_t **)heap_buf;
+        envp_ptrs = argv_ptrs + a_n;
+        argv_lens = (size_t *)(envp_ptrs + e_n);
+        envp_lens = argv_lens + a_n;
+    }
+
+    for (int i = 0; i < envc; i++) {
+        envp_ptrs[i] = (const uint8_t *)envp[i];
+        envp_lens[i] = strlen(envp[i]);
     }
     for (int i = 0; i < argc; i++) {
         argv_ptrs[i] = (const uint8_t *)argv[i];
@@ -1511,6 +1538,8 @@ vaddr_t elf_setup_stack(vaddr_t stack_top, int argc, char *const argv[],
         (const uint8_t *)info->path, info->path ? strlen(info->path) : 0,
         &aux, &writer, elf_stack_copy_ffi, elf_stack_random_ffi,
         out_auxv ? (uintptr_t *)out_auxv : NULL, out_auxv_n, &sp);
+    if (heap_buf)
+        kfree(heap_buf);
     return r < 0 ? 0 : (vaddr_t)sp;
 }
 
@@ -1552,17 +1581,42 @@ vaddr_t elf_setup_stack_a20(vaddr_t stack_top, int argc, char *const argv[],
     vaddr_t stack_bottom = stack_top -
         (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
 
-    const uint8_t *argv_ptrs[MAX_ARG_STRINGS];
-    size_t argv_lens[MAX_ARG_STRINGS];
-    const uint8_t *envp_ptrs[MAX_ARG_STRINGS];
-    size_t envp_lens[MAX_ARG_STRINGS];
     int envc = 0;
     if (envp) {
-        while (envc < MAX_ARG_STRINGS && envp[envc]) {
-            envp_ptrs[envc] = (const uint8_t *)envp[envc];
-            envp_lens[envc] = strlen(envp[envc]);
+        while (envc < MAX_ARG_STRINGS && envp[envc])
             envc++;
-        }
+        if (envc == MAX_ARG_STRINGS && envp[envc])
+            return 0;
+    }
+
+    const uint8_t *small_argv_ptrs[ELF_STACK_SMALL];
+    size_t small_argv_lens[ELF_STACK_SMALL];
+    const uint8_t *small_envp_ptrs[ELF_STACK_SMALL];
+    size_t small_envp_lens[ELF_STACK_SMALL];
+
+    const uint8_t **argv_ptrs = small_argv_ptrs;
+    size_t *argv_lens = small_argv_lens;
+    const uint8_t **envp_ptrs = small_envp_ptrs;
+    size_t *envp_lens = small_envp_lens;
+    void *heap_buf = NULL;
+
+    if (argc > ELF_STACK_SMALL || envc > ELF_STACK_SMALL) {
+        size_t a_n = argc > 0 ? (size_t)argc : 1;
+        size_t e_n = envc > 0 ? (size_t)envc : 1;
+        size_t ptr_bytes = (a_n + e_n) * sizeof(const uint8_t *);
+        size_t len_bytes = (a_n + e_n) * sizeof(size_t);
+        heap_buf = kmalloc(ptr_bytes + len_bytes);
+        if (!heap_buf)
+            return 0;
+        argv_ptrs = (const uint8_t **)heap_buf;
+        envp_ptrs = argv_ptrs + a_n;
+        argv_lens = (size_t *)(envp_ptrs + e_n);
+        envp_lens = argv_lens + a_n;
+    }
+
+    for (int i = 0; i < envc; i++) {
+        envp_ptrs[i] = (const uint8_t *)envp[i];
+        envp_lens[i] = strlen(envp[i]);
     }
     for (int i = 0; i < argc; i++) {
         argv_ptrs[i] = (const uint8_t *)argv[i];
@@ -1595,6 +1649,8 @@ vaddr_t elf_setup_stack_a20(vaddr_t stack_top, int argc, char *const argv[],
         stack_top, sizeof(uintptr_t), argv_ptrs, argv_lens, (size_t)argc,
         envp_ptrs, envp_lens, (size_t)envc,
         (const uint8_t *)&si, sizeof(si), &writer, elf_stack_copy_ffi, &sp);
+    if (heap_buf)
+        kfree(heap_buf);
     return r < 0 ? 0 : (vaddr_t)sp;
 }
 

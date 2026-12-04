@@ -678,31 +678,40 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     /* Copy argv/envp strings into kernel buffers while the parent address
      * space is still authoritative.  elf_setup_stack_a20() reads them with
      * raw strlen()/memcpy(), so raw user pointers would fault. */
-    char *argv_ks[MAX_ARG_STRINGS + 1];
-    char *envp_ks[MAX_ARG_STRINGS + 1];
-    memset(argv_ks, 0, sizeof(argv_ks));
-    memset(envp_ks, 0, sizeof(envp_ks));
-
-    int argc = 0, envc = 0;
     if (kargs.argc > MAX_ARG_STRINGS || kargs.envc > MAX_ARG_STRINGS) {
         elf_load_info_discard(&info);
         return -A20_ERR_INVALID_ARGUMENT;
     }
+
+    char **argv_ks = kcalloc((size_t)kargs.argc + 1, sizeof(char *));
+    char **envp_ks = kcalloc((size_t)kargs.envc + 1, sizeof(char *));
+    if (!argv_ks || !envp_ks) {
+        if (argv_ks) kfree(argv_ks);
+        if (envp_ks) kfree(envp_ks);
+        elf_load_info_discard(&info);
+        return -A20_ERR_NO_MEMORY;
+    }
+
+    int argc = 0, envc = 0;
     if (kargs.argc > 0 && kargs.argv) {
         argc = copy_arg_vector((char *const *)(uintptr_t)kargs.argv, argv_ks,
-                               MAX_ARG_STRINGS);
+                               (int)kargs.argc);
         if (argc < 0 || argc != (int)kargs.argc) {
             free_arg_vector(argv_ks, argc > 0 ? argc : 0);
+            kfree(argv_ks);
+            kfree(envp_ks);
             elf_load_info_discard(&info);
             return argc < 0 ? -A20_ERR_FAULT : -A20_ERR_INVALID_ARGUMENT;
         }
     }
     if (kargs.envc > 0 && kargs.envp) {
         envc = copy_arg_vector((char *const *)(uintptr_t)kargs.envp, envp_ks,
-                               MAX_ARG_STRINGS);
+                               (int)kargs.envc);
         if (envc < 0 || envc != (int)kargs.envc) {
             free_arg_vector(argv_ks, argc);
             free_arg_vector(envp_ks, envc > 0 ? envc : 0);
+            kfree(argv_ks);
+            kfree(envp_ks);
             elf_load_info_discard(&info);
             return envc < 0 ? -A20_ERR_FAULT : -A20_ERR_INVALID_ARGUMENT;
         }
@@ -724,6 +733,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     if (new_pid < 0) {
         free_arg_vector(argv_ks, argc);
         free_arg_vector(envp_ks, envc);
+        kfree(argv_ks);
+        kfree(envp_ks);
         elf_load_info_discard(&info);
         return -A20_ERR_NO_MEMORY;
     }
@@ -732,6 +743,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     if (!new_task) {
         free_arg_vector(argv_ks, argc);
         free_arg_vector(envp_ks, envc);
+        kfree(argv_ks);
+        kfree(envp_ks);
         return -A20_ERR_NO_MEMORY;
     }
 
@@ -746,6 +759,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     if (!new_ht) {
         free_arg_vector(argv_ks, argc);
         free_arg_vector(envp_ks, envc);
+        kfree(argv_ks);
+        kfree(envp_ks);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
         proc_put(new_task);
@@ -763,6 +778,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
                              mls_categories(parent_clearance)) < 0) {
         free_arg_vector(argv_ks, argc);
         free_arg_vector(envp_ks, envc);
+        kfree(argv_ks);
+        kfree(envp_ks);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
         proc_put(new_task);
@@ -856,6 +873,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
         if (copy_from_user(sh_buf, (void *)(uintptr_t)kargs.handles, nh * sizeof(a20_spawn_handle_t)) < 0) {
             free_arg_vector(argv_ks, argc);
             free_arg_vector(envp_ks, envc);
+            kfree(argv_ks);
+            kfree(envp_ks);
             proc_force_exit(new_task, 1);
             proc_make_ready(new_task);
             proc_put(new_task);
@@ -927,6 +946,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     if (task_h < 0) {
         free_arg_vector(argv_ks, argc);
         free_arg_vector(envp_ks, envc);
+        kfree(argv_ks);
+        kfree(envp_ks);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
         proc_put(new_task);
@@ -937,6 +958,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     if (a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0) {
         free_arg_vector(argv_ks, argc);
         free_arg_vector(envp_ks, envc);
+        kfree(argv_ks);
+        kfree(envp_ks);
         a20_handle_remove(ht, (a20_handle_t)task_h);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
@@ -974,6 +997,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
                                       0);
     free_arg_vector(argv_ks, argc);
     free_arg_vector(envp_ks, envc);
+    kfree(argv_ks);
+    kfree(envp_ks);
     if (sp == 0) {
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);

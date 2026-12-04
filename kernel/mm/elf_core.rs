@@ -82,7 +82,9 @@ pub const PHDR64_SIZE: usize = 56;
 /// carry is bounded so the fixed plan arrays cannot overflow.
 pub const MAX_PHDRS: usize = 64;
 /// Mirrors `MAX_ARG_STRINGS` in `kernel/include/core/consts.h`.
-pub const MAX_ARG_STRINGS: usize = 256;
+pub const MAX_ARG_STRINGS: usize = 16384;
+/// Fixed-array capacity for legacy `StackPlan` / `StartInfoPlan` FFI structs.
+pub const PLAN_MAX_ARG_STRINGS: usize = 256;
 /// Mirrors `A20_AUXV_MAX_PAIRS` in `kernel/include/mm/vm.h`.
 pub const AUXV_MAX_PAIRS: usize = 32;
 
@@ -1428,8 +1430,8 @@ pub struct StackPlan {
     pub arg_count: u32,
     pub auxv_count: u32,
     pub _pad0: u32,
-    pub env_addrs: [u64; MAX_ARG_STRINGS],
-    pub arg_addrs: [u64; MAX_ARG_STRINGS],
+    pub env_addrs: [u64; PLAN_MAX_ARG_STRINGS],
+    pub arg_addrs: [u64; PLAN_MAX_ARG_STRINGS],
     pub auxv: [AuxvPair; AUXV_MAX_PAIRS],
 }
 
@@ -1444,8 +1446,8 @@ impl Default for StackPlan {
             arg_count: 0,
             auxv_count: 0,
             _pad0: 0,
-            env_addrs: [0; MAX_ARG_STRINGS],
-            arg_addrs: [0; MAX_ARG_STRINGS],
+            env_addrs: [0; PLAN_MAX_ARG_STRINGS],
+            arg_addrs: [0; PLAN_MAX_ARG_STRINGS],
             auxv: [AuxvPair::default(); AUXV_MAX_PAIRS],
         }
     }
@@ -1550,7 +1552,7 @@ pub fn plan_stack(
     aux: &AuxvInput,
 ) -> Result<StackPlan, i32> {
     let ptr = ptr_size as u64;
-    if argv.len() > MAX_ARG_STRINGS || envp.len() > MAX_ARG_STRINGS {
+    if argv.len() > PLAN_MAX_ARG_STRINGS || envp.len() > PLAN_MAX_ARG_STRINGS {
         return Err(-E2BIG);
     }
     let mut plan = StackPlan::default();
@@ -1624,8 +1626,8 @@ pub struct StartInfoPlan {
     pub envc: u32,
     pub _pad0: u32,
     pub size: u32,
-    pub env_addrs: [u64; MAX_ARG_STRINGS],
-    pub arg_addrs: [u64; MAX_ARG_STRINGS],
+    pub env_addrs: [u64; PLAN_MAX_ARG_STRINGS],
+    pub arg_addrs: [u64; PLAN_MAX_ARG_STRINGS],
 }
 
 impl Default for StartInfoPlan {
@@ -1639,8 +1641,8 @@ impl Default for StartInfoPlan {
             envc: 0,
             _pad0: 0,
             size: 0,
-            env_addrs: [0; MAX_ARG_STRINGS],
-            arg_addrs: [0; MAX_ARG_STRINGS],
+            env_addrs: [0; PLAN_MAX_ARG_STRINGS],
+            arg_addrs: [0; PLAN_MAX_ARG_STRINGS],
         }
     }
 }
@@ -1658,7 +1660,7 @@ pub fn plan_stack_a20(
     envp: &[&[u8]],
     start_info_size: u64,
 ) -> Result<StartInfoPlan, i32> {
-    if argv.len() > MAX_ARG_STRINGS || envp.len() > MAX_ARG_STRINGS {
+    if argv.len() > PLAN_MAX_ARG_STRINGS || envp.len() > PLAN_MAX_ARG_STRINGS {
         return Err(-E2BIG);
     }
     let ptr = ptr_size as u64;
@@ -3051,9 +3053,9 @@ pub unsafe extern "C" fn a20_elf_plan_stack(
     if out.is_null() || aux.is_null() {
         return -EFAULT;
     }
-    let mut argv_buf: [&[u8]; MAX_ARG_STRINGS] = [&[]; MAX_ARG_STRINGS];
-    let mut envp_buf: [&[u8]; MAX_ARG_STRINGS] = [&[]; MAX_ARG_STRINGS];
-    for i in 0..argc.min(MAX_ARG_STRINGS) {
+    let mut argv_buf: [&[u8]; PLAN_MAX_ARG_STRINGS] = [&[]; PLAN_MAX_ARG_STRINGS];
+    let mut envp_buf: [&[u8]; PLAN_MAX_ARG_STRINGS] = [&[]; PLAN_MAX_ARG_STRINGS];
+    for i in 0..argc.min(PLAN_MAX_ARG_STRINGS) {
         let p = *argv_ptrs.add(i);
         let l = *argv_lens.add(i);
         argv_buf[i] = if p.is_null() {
@@ -3062,7 +3064,7 @@ pub unsafe extern "C" fn a20_elf_plan_stack(
             core::slice::from_raw_parts(p, l)
         };
     }
-    for i in 0..envc.min(MAX_ARG_STRINGS) {
+    for i in 0..envc.min(PLAN_MAX_ARG_STRINGS) {
         let p = *envp_ptrs.add(i);
         let l = *envp_lens.add(i);
         envp_buf[i] = if p.is_null() {
@@ -3081,8 +3083,8 @@ pub unsafe extern "C" fn a20_elf_plan_stack(
     } else {
         core::slice::from_raw_parts(execfn, execfn_len)
     };
-    let argv_n = argc.min(MAX_ARG_STRINGS);
-    let envp_n = envc.min(MAX_ARG_STRINGS);
+    let argv_n = argc.min(PLAN_MAX_ARG_STRINGS);
+    let envp_n = envc.min(PLAN_MAX_ARG_STRINGS);
     let argv_slice = argv_buf.get(..argv_n).map_or(&[][..], |s| s);
     let envp_slice = envp_buf.get(..envp_n).map_or(&[][..], |s| s);
     match plan_stack(
@@ -3105,13 +3107,13 @@ pub unsafe extern "C" fn a20_elf_plan_stack(
             (*out).arg_count = p.arg_count;
             (*out).auxv_count = p.auxv_count;
             for i in 0..p.env_count as usize {
-                match (p.env_addrs.get(i), (0..MAX_ARG_STRINGS).contains(&i)) {
+                match (p.env_addrs.get(i), (0..PLAN_MAX_ARG_STRINGS).contains(&i)) {
                     (Some(v), true) => (*out).env_addrs[i] = *v,
                     _ => break,
                 }
             }
             for i in 0..p.arg_count as usize {
-                match (p.arg_addrs.get(i), (0..MAX_ARG_STRINGS).contains(&i)) {
+                match (p.arg_addrs.get(i), (0..PLAN_MAX_ARG_STRINGS).contains(&i)) {
                     (Some(v), true) => (*out).arg_addrs[i] = *v,
                     _ => break,
                 }
@@ -3131,28 +3133,174 @@ pub unsafe extern "C" fn a20_elf_plan_stack(
 type StackCopy = unsafe extern "C" fn(*mut core::ffi::c_void, u64, *const u8, usize) -> i32;
 type StackRandom = unsafe extern "C" fn(*mut core::ffi::c_void, *mut u8, usize) -> i32;
 
-unsafe fn stack_input_slices<'a>(
+const STACK_PTR_CHUNK: usize = 64;
+
+unsafe fn validate_stack_vec(
     ptrs: *const *const u8,
     lens: *const usize,
     count: usize,
-) -> Result<[&'a [u8]; MAX_ARG_STRINGS], i32> {
-    if count > MAX_ARG_STRINGS || (count > 0 && (ptrs.is_null() || lens.is_null())) {
+) -> Result<(), i32> {
+    if count > MAX_ARG_STRINGS {
         return Err(-E2BIG);
     }
-    let mut out = [&[][..]; MAX_ARG_STRINGS];
-    for (i, slot) in out.iter_mut().enumerate().take(count) {
-        let ptr = *ptrs.add(i);
-        if ptr.is_null() {
+    if count > 0 && (ptrs.is_null() || lens.is_null()) {
+        return Err(-EFAULT);
+    }
+    for i in 0..count {
+        if (*ptrs.add(i)).is_null() {
             return Err(-EFAULT);
         }
-        *slot = core::slice::from_raw_parts(ptr, *lens.add(i));
     }
-    Ok(out)
+    Ok(())
+}
+
+unsafe fn compute_strings_floor(
+    stack_top: u64,
+    argv_lens: *const usize,
+    argc: usize,
+    envp_lens: *const usize,
+    envc: usize,
+) -> Result<(u64, u64), i32> {
+    let mut sp = stack_top;
+    for i in 0..envc {
+        let len = (*envp_lens.add(i) as u64).checked_add(1).ok_or(-ENOMEM)?;
+        sp = sp.checked_sub(len).ok_or(-ENOMEM)?;
+    }
+    let env_bottom = sp;
+    for i in (0..argc).rev() {
+        let len = (*argv_lens.add(i) as u64).checked_add(1).ok_or(-ENOMEM)?;
+        sp = sp.checked_sub(len).ok_or(-ENOMEM)?;
+    }
+    sp &= !15u64;
+    Ok((env_bottom, sp))
+}
+
+unsafe fn stream_forward_strings_and_ptrs(
+    mut sp: u64,
+    vec_va: u64,
+    ptrs: *const *const u8,
+    lens: *const usize,
+    count: usize,
+    context: *mut core::ffi::c_void,
+    copy: StackCopy,
+) -> i32 {
+    let ptr = size_of::<usize>();
+    let mut chunk = [0usize; STACK_PTR_CHUNK];
+    let mut chunk_len = 0usize;
+    let mut chunk_start = 0usize;
+    for i in 0..count {
+        let s = *ptrs.add(i);
+        let l = *lens.add(i);
+        sp -= l as u64 + 1;
+        if copy(context, sp, s, l + 1) < 0 {
+            return -EFAULT;
+        }
+        chunk[chunk_len] = sp as usize;
+        chunk_len += 1;
+        if chunk_len == STACK_PTR_CHUNK {
+            if copy(
+                context,
+                vec_va + (chunk_start as u64) * (ptr as u64),
+                chunk.as_ptr().cast(),
+                chunk_len * ptr,
+            ) < 0
+            {
+                return -EFAULT;
+            }
+            chunk_start += chunk_len;
+            chunk_len = 0;
+        }
+    }
+    if chunk_len < STACK_PTR_CHUNK {
+        chunk[chunk_len] = 0usize;
+        chunk_len += 1;
+        if copy(
+            context,
+            vec_va + (chunk_start as u64) * (ptr as u64),
+            chunk.as_ptr().cast(),
+            chunk_len * ptr,
+        ) < 0
+        {
+            return -EFAULT;
+        }
+    } else {
+        let term = 0usize;
+        if copy(
+            context,
+            vec_va + (count as u64) * (ptr as u64),
+            (&term as *const usize).cast(),
+            ptr,
+        ) < 0
+        {
+            return -EFAULT;
+        }
+    }
+    0
+}
+
+unsafe fn stream_reverse_strings_and_ptrs(
+    mut sp: u64,
+    vec_va: u64,
+    ptrs: *const *const u8,
+    lens: *const usize,
+    count: usize,
+    context: *mut core::ffi::c_void,
+    copy: StackCopy,
+) -> i32 {
+    let ptr = size_of::<usize>();
+    let mut chunk = [0usize; STACK_PTR_CHUNK];
+    let mut chunk_pos = STACK_PTR_CHUNK;
+    for i in (0..count).rev() {
+        let s = *ptrs.add(i);
+        let l = *lens.add(i);
+        sp -= l as u64 + 1;
+        if copy(context, sp, s, l + 1) < 0 {
+            return -EFAULT;
+        }
+        chunk_pos -= 1;
+        chunk[chunk_pos] = sp as usize;
+        if chunk_pos == 0 {
+            if copy(
+                context,
+                vec_va + (i as u64) * (ptr as u64),
+                chunk.as_ptr().cast(),
+                STACK_PTR_CHUNK * ptr,
+            ) < 0
+            {
+                return -EFAULT;
+            }
+            chunk_pos = STACK_PTR_CHUNK;
+        }
+    }
+    if chunk_pos < STACK_PTR_CHUNK {
+        let rem = STACK_PTR_CHUNK - chunk_pos;
+        if copy(
+            context,
+            vec_va,
+            chunk[chunk_pos..].as_ptr().cast(),
+            rem * ptr,
+        ) < 0
+        {
+            return -EFAULT;
+        }
+    }
+    let term = 0usize;
+    if copy(
+        context,
+        vec_va + (count as u64) * (ptr as u64),
+        (&term as *const usize).cast(),
+        ptr,
+    ) < 0
+    {
+        return -EFAULT;
+    }
+    0
 }
 
 /// Rust owns the conventional Linux stack write sequence. C supplies only
 /// the mapped-image copy and random-byte mechanisms; the plan, vector order,
 /// pointer-width narrowing, and auxv publication stay in this module.
+/// Streaming two-pass design keeps stack usage O(1) for up to `MAX_ARG_STRINGS`.
 #[no_mangle]
 pub unsafe extern "C" fn a20_elf_write_linux_stack(
     stack_top: u64,
@@ -3180,72 +3328,97 @@ pub unsafe extern "C" fn a20_elf_write_linux_stack(
         (execfn_len != 0 && execfn.is_null()) {
         return -EFAULT;
     }
-    let argv_buf = match stack_input_slices(argv_ptrs, argv_lens, argc) {
+    if let Err(e) = validate_stack_vec(argv_ptrs, argv_lens, argc) {
+        return e;
+    }
+    if let Err(e) = validate_stack_vec(envp_ptrs, envp_lens, envc) {
+        return e;
+    }
+    let (env_bottom, mut sp) = match compute_strings_floor(
+        stack_top, argv_lens, argc, envp_lens, envc,
+    ) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let envp_buf = match stack_input_slices(envp_ptrs, envp_lens, envc) {
-        Ok(v) => v,
-        Err(e) => return e,
+
+    let plat_len = platform_len as u64 + 1;
+    sp = match sp.checked_sub(plat_len) {
+        Some(v) => v,
+        None => return -ENOMEM,
     };
-    let argv = &argv_buf[..argc];
-    let envp = &envp_buf[..envc];
-    let platform_bytes = core::slice::from_raw_parts(platform, platform_len);
-    let execfn_bytes = if execfn_len == 0 {
-        &[][..]
-    } else {
-        core::slice::from_raw_parts(execfn, execfn_len)
+    let platform_va = sp;
+    let mut execfn_va = 0u64;
+    if execfn_len != 0 {
+        let elen = execfn_len as u64 + 1;
+        sp = match sp.checked_sub(elen) {
+            Some(v) => v,
+            None => return -ENOMEM,
+        };
+        execfn_va = sp;
+    }
+    sp = match sp.checked_sub(16) {
+        Some(v) => v,
+        None => return -ENOMEM,
     };
-    let plan = match plan_stack(stack_top, ptr_size, argv, envp, platform_bytes,
-                                execfn_bytes, &*aux) {
-        Ok(p) => p,
-        Err(e) => return e,
+    let random_va = sp;
+
+    let mut auxv = [AuxvPair::default(); AUXV_MAX_PAIRS];
+    let naux = build_auxv(&*aux, platform_va, random_va, execfn_va, &mut auxv);
+    if naux > AUXV_MAX_PAIRS {
+        return -E2BIG;
+    }
+
+    let ptr = ptr_size as u64;
+    let vector_bytes = (naux as u64) * 2 * ptr
+        + (envc as u64 + 1) * ptr
+        + (argc as u64 + 1) * ptr
+        + ptr;
+    let align_pad = sp.wrapping_sub(vector_bytes) & 15;
+    sp = match sp.checked_sub(align_pad) {
+        Some(v) => v,
+        None => return -ENOMEM,
     };
+    sp = match sp.checked_sub(vector_bytes) {
+        Some(v) => v,
+        None => return -ENOMEM,
+    };
+    let final_sp = sp;
+    let argc_va = final_sp;
+    let argv_va = argc_va + ptr;
+    let envp_va = argv_va + (argc as u64 + 1) * ptr;
+    let auxv_va = envp_va + (envc as u64 + 1) * ptr;
+
     let copy = copy.unwrap();
-    for (bytes, addr) in envp.iter().zip(plan.env_addrs.iter()) {
-        if copy(context, *addr, bytes.as_ptr(), bytes.len() + 1) < 0 {
-            return -EFAULT;
-        }
-    }
-    for (bytes, addr) in argv.iter().zip(plan.arg_addrs.iter()) {
-        if copy(context, *addr, bytes.as_ptr(), bytes.len() + 1) < 0 {
-            return -EFAULT;
-        }
-    }
-    if copy(context, plan.platform_va, platform, platform_len + 1) < 0 {
+    if stream_forward_strings_and_ptrs(
+        stack_top, envp_va, envp_ptrs, envp_lens, envc, context, copy,
+    ) < 0 {
         return -EFAULT;
     }
-    if plan.execfn_va != 0 && execfn_len != 0 &&
-        copy(context, plan.execfn_va, execfn, execfn_len + 1) < 0 {
+    if stream_reverse_strings_and_ptrs(
+        env_bottom, argv_va, argv_ptrs, argv_lens, argc, context, copy,
+    ) < 0 {
+        return -EFAULT;
+    }
+    if copy(context, platform_va, platform, platform_len + 1) < 0 {
+        return -EFAULT;
+    }
+    if execfn_va != 0 && execfn_len != 0 &&
+        copy(context, execfn_va, execfn, execfn_len + 1) < 0 {
         return -EFAULT;
     }
     let mut random_bytes = [0u8; 16];
     if random.unwrap()(context, random_bytes.as_mut_ptr(), random_bytes.len()) < 0 ||
-        copy(context, plan.random_va, random_bytes.as_ptr(), random_bytes.len()) < 0 {
+        copy(context, random_va, random_bytes.as_ptr(), random_bytes.len()) < 0 {
         return -EFAULT;
     }
 
-    let ptr = size_of::<usize>();
     let mut argc_word = argc;
-    let mut argv_words = [0usize; MAX_ARG_STRINGS + 1];
-    let mut envp_words = [0usize; MAX_ARG_STRINGS + 1];
-    for (slot, addr) in argv_words.iter_mut().zip(plan.arg_addrs.iter()).take(argc) {
-        *slot = *addr as usize;
-    }
-    for (slot, addr) in envp_words.iter_mut().zip(plan.env_addrs.iter()).take(envc) {
-        *slot = *addr as usize;
-    }
-    let argc_va = plan.sp;
-    let argv_va = argc_va + ptr as u64;
-    let envp_va = argv_va + (argc as u64 + 1) * ptr as u64;
-    let auxv_va = envp_va + (envc as u64 + 1) * ptr as u64;
-    if copy(context, argc_va, &mut argc_word as *mut usize as *const u8, ptr) < 0 ||
-        copy(context, argv_va, argv_words.as_ptr().cast(), (argc + 1) * ptr) < 0 ||
-        copy(context, envp_va, envp_words.as_ptr().cast(), (envc + 1) * ptr) < 0 {
+    if copy(context, argc_va, &mut argc_word as *mut usize as *const u8, size_of::<usize>()) < 0 {
         return -EFAULT;
     }
+
     let mut auxv_words = [0usize; AUXV_MAX_PAIRS * 2];
-    for (i, pair) in plan.auxv.iter().enumerate().take(plan.auxv_count as usize) {
+    for (i, pair) in auxv.iter().enumerate().take(naux) {
         let key = pair.key as usize;
         let val = pair.val as usize;
         let pair_start = 2 * i;
@@ -3265,19 +3438,19 @@ pub unsafe extern "C" fn a20_elf_write_linux_stack(
         }
     }
     if !auxv_count_out.is_null() {
-        *auxv_count_out = plan.auxv_count;
+        *auxv_count_out = naux as u32;
     }
     if copy(context, auxv_va, auxv_words.as_ptr().cast(),
-            plan.auxv_count as usize * 2 * ptr) < 0 {
+            naux * 2 * size_of::<usize>()) < 0 {
         return -EFAULT;
     }
-    *sp_out = plan.sp;
+    *sp_out = final_sp;
     0
 }
 
 /// Rust-owned native-ABI initial-stack writer. The descriptor arrives with
 /// ABI handles filled by the exec adapter; Rust derives its string pointers,
-/// counts, descriptor placement, and pointer-array order from the plan.
+/// counts, descriptor placement, and pointer-array order via O(1)-stack streaming.
 #[no_mangle]
 pub unsafe extern "C" fn a20_elf_write_native_stack(
     stack_top: u64,
@@ -3298,45 +3471,50 @@ pub unsafe extern "C" fn a20_elf_write_native_stack(
         ptr_size != size_of::<usize>() || start_info_size == 0 {
         return -EFAULT;
     }
-    let argv_buf = match stack_input_slices(argv_ptrs, argv_lens, argc) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let envp_buf = match stack_input_slices(envp_ptrs, envp_lens, envc) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let plan = match plan_stack_a20(
-        stack_top, ptr_size, &argv_buf[..argc], &envp_buf[..envc],
-        start_info_size as u64,
+    if let Err(e) = validate_stack_vec(argv_ptrs, argv_lens, argc) {
+        return e;
+    }
+    if let Err(e) = validate_stack_vec(envp_ptrs, envp_lens, envc) {
+        return e;
+    }
+    let (env_bottom, mut sp) = match compute_strings_floor(
+        stack_top, argv_lens, argc, envp_lens, envc,
     ) {
-        Ok(p) => p,
+        Ok(v) => v,
         Err(e) => return e,
     };
+
+    let ptr = ptr_size as u64;
+    sp = match sp.checked_sub((envc as u64 + 1) * ptr) {
+        Some(v) => v,
+        None => return -ENOMEM,
+    };
+    let envp_va = sp;
+    sp = match sp.checked_sub((argc as u64 + 1) * ptr) {
+        Some(v) => v,
+        None => return -ENOMEM,
+    };
+    let argv_va = sp;
+    sp = match sp.checked_sub(start_info_size as u64) {
+        Some(v) => v,
+        None => return -ENOMEM,
+    };
+    sp &= !15u64;
+    let start_info_va = sp;
+    let final_sp = sp;
+
     let copy = copy.unwrap();
-    for (bytes, addr) in envp_buf.iter().take(envc).zip(plan.env_addrs.iter()) {
-        if copy(context, *addr, bytes.as_ptr(), bytes.len() + 1) < 0 {
-            return -EFAULT;
-        }
-    }
-    for (bytes, addr) in argv_buf.iter().take(argc).zip(plan.arg_addrs.iter()) {
-        if copy(context, *addr, bytes.as_ptr(), bytes.len() + 1) < 0 {
-            return -EFAULT;
-        }
-    }
-    let mut env_words = [0usize; MAX_ARG_STRINGS + 1];
-    let mut arg_words = [0usize; MAX_ARG_STRINGS + 1];
-    for (slot, addr) in env_words.iter_mut().zip(plan.env_addrs.iter()).take(envc) {
-        *slot = *addr as usize;
-    }
-    for (slot, addr) in arg_words.iter_mut().zip(plan.arg_addrs.iter()).take(argc) {
-        *slot = *addr as usize;
-    }
-    let ptr_bytes = ptr_size;
-    if copy(context, plan.envp_va, env_words.as_ptr().cast(), (envc + 1) * ptr_bytes) < 0 ||
-        copy(context, plan.argv_va, arg_words.as_ptr().cast(), (argc + 1) * ptr_bytes) < 0 {
+    if stream_forward_strings_and_ptrs(
+        stack_top, envp_va, envp_ptrs, envp_lens, envc, context, copy,
+    ) < 0 {
         return -EFAULT;
     }
+    if stream_reverse_strings_and_ptrs(
+        env_bottom, argv_va, argv_ptrs, argv_lens, argc, context, copy,
+    ) < 0 {
+        return -EFAULT;
+    }
+
     let mut descriptor = [0u64; 32];
     if start_info_size > 32 * size_of::<u64>() || start_info_size < 48 {
         return -E2BIG;
@@ -3349,14 +3527,14 @@ pub unsafe extern "C" fn a20_elf_write_native_stack(
         *words.add(2) = argc as u32;
         *words.add(3) = envc as u32;
         let addresses = descriptor_bytes.add(24).cast::<u64>();
-        *addresses.add(0) = plan.argv_va;
-        *addresses.add(1) = plan.envp_va;
+        *addresses.add(0) = argv_va;
+        *addresses.add(1) = envp_va;
         *addresses.add(2) = 0;
     }
-    if copy(context, plan.start_info_va, descriptor_bytes, start_info_size) < 0 {
+    if copy(context, start_info_va, descriptor_bytes, start_info_size) < 0 {
         return -EFAULT;
     }
-    *sp_out = plan.sp;
+    *sp_out = final_sp;
     0
 }
 
@@ -3675,9 +3853,9 @@ pub unsafe extern "C" fn a20_elf_plan_stack_a20(
     if out.is_null() {
         return -EFAULT;
     }
-    let mut argv_buf: [&[u8]; MAX_ARG_STRINGS] = [&[]; MAX_ARG_STRINGS];
-    let mut envp_buf: [&[u8]; MAX_ARG_STRINGS] = [&[]; MAX_ARG_STRINGS];
-    for i in 0..argc.min(MAX_ARG_STRINGS) {
+    let mut argv_buf: [&[u8]; PLAN_MAX_ARG_STRINGS] = [&[]; PLAN_MAX_ARG_STRINGS];
+    let mut envp_buf: [&[u8]; PLAN_MAX_ARG_STRINGS] = [&[]; PLAN_MAX_ARG_STRINGS];
+    for i in 0..argc.min(PLAN_MAX_ARG_STRINGS) {
         let p = *argv_ptrs.add(i);
         let l = *argv_lens.add(i);
         argv_buf[i] = if p.is_null() {
@@ -3686,7 +3864,7 @@ pub unsafe extern "C" fn a20_elf_plan_stack_a20(
             core::slice::from_raw_parts(p, l)
         };
     }
-    for i in 0..envc.min(MAX_ARG_STRINGS) {
+    for i in 0..envc.min(PLAN_MAX_ARG_STRINGS) {
         let p = *envp_ptrs.add(i);
         let l = *envp_lens.add(i);
         envp_buf[i] = if p.is_null() {
@@ -3695,8 +3873,8 @@ pub unsafe extern "C" fn a20_elf_plan_stack_a20(
             core::slice::from_raw_parts(p, l)
         };
     }
-    let argv_n = argc.min(MAX_ARG_STRINGS);
-    let envp_n = envc.min(MAX_ARG_STRINGS);
+    let argv_n = argc.min(PLAN_MAX_ARG_STRINGS);
+    let envp_n = envc.min(PLAN_MAX_ARG_STRINGS);
     let argv_slice = argv_buf.get(..argv_n).map_or(&[][..], |s| s);
     let envp_slice = envp_buf.get(..envp_n).map_or(&[][..], |s| s);
     match plan_stack_a20(
@@ -4326,7 +4504,7 @@ const _: () = {
     #[cfg(target_pointer_width = "32")]
     assert!(size_of::<InterpreterOps>() == 40);
     assert!(size_of::<AuxvInput>() == 120);
-    assert!(size_of::<StartInfoPlan>() == 48 + 2 * MAX_ARG_STRINGS * 8);
+    assert!(size_of::<StartInfoPlan>() == 48 + 2 * PLAN_MAX_ARG_STRINGS * 8);
     assert!(size_of::<KexecSegmentWire>() == 32);
     assert!(size_of::<BprmLimits>() == 24);
     assert!(size_of::<TxnResource>() == 16);
@@ -5074,9 +5252,137 @@ mod tests {
 
     #[test]
     fn stack_plan_rejects_overlong_arrays() {
-        let big: Vec<&[u8]> = vec![b"x"; MAX_ARG_STRINGS + 1];
+        let big: Vec<&[u8]> = vec![b"x"; PLAN_MAX_ARG_STRINGS + 1];
         let aux = AuxvInput::default();
         assert_eq!(plan_stack(0x3FFFF000, 8, &big, &[], b"p", b"", &aux), Err(-E2BIG));
+    }
+
+    #[test]
+    fn write_linux_stack_handles_600_args_and_300_envs() {
+        struct MockStack {
+            base: u64,
+            mem: Vec<u8>,
+        }
+        unsafe extern "C" fn mock_copy(
+            ctx: *mut core::ffi::c_void,
+            dst_va: u64,
+            src: *const u8,
+            len: usize,
+        ) -> i32 {
+            let st = &mut *(ctx as *mut MockStack);
+            let off = match dst_va.checked_sub(st.base) {
+                Some(v) => v as usize,
+                None => return -EFAULT,
+            };
+            if off.checked_add(len).map_or(true, |end| end > st.mem.len()) {
+                return -EFAULT;
+            }
+            core::ptr::copy_nonoverlapping(src, st.mem.as_mut_ptr().add(off), len);
+            0
+        }
+        unsafe extern "C" fn mock_rand(
+            _ctx: *mut core::ffi::c_void,
+            dst: *mut u8,
+            len: usize,
+        ) -> i32 {
+            core::ptr::write_bytes(dst, 0xAB, len);
+            0
+        }
+
+        let stack_top = 0x4000_0000u64;
+        let stack_size = 256 * 1024usize;
+        let mut mock = MockStack {
+            base: stack_top - stack_size as u64,
+            mem: vec![0u8; stack_size],
+        };
+        let argv_strs: Vec<Vec<u8>> = (0..600).map(|i| format!("arg-{i}\0").into_bytes()).collect();
+        let envp_strs: Vec<Vec<u8>> = (0..300).map(|i| format!("ENV{i}=val{i}\0").into_bytes()).collect();
+        let argv_ptrs: Vec<*const u8> = argv_strs.iter().map(|s| s.as_ptr()).collect();
+        let argv_lens: Vec<usize> = argv_strs.iter().map(|s| s.len() - 1).collect();
+        let envp_ptrs: Vec<*const u8> = envp_strs.iter().map(|s| s.as_ptr()).collect();
+        let envp_lens: Vec<usize> = envp_strs.iter().map(|s| s.len() - 1).collect();
+        let aux = AuxvInput { page_size: 4096, clktck: 100, ..Default::default() };
+        let mut sp_out = 0u64;
+
+        let rc = unsafe {
+            a20_elf_write_linux_stack(
+                stack_top,
+                size_of::<usize>(),
+                argv_ptrs.as_ptr(),
+                argv_lens.as_ptr(),
+                argv_strs.len(),
+                envp_ptrs.as_ptr(),
+                envp_lens.as_ptr(),
+                envp_strs.len(),
+                b"x86_64\0".as_ptr(),
+                6,
+                b"/usr/bin/ld\0".as_ptr(),
+                11,
+                &aux,
+                (&mut mock as *mut MockStack).cast(),
+                Some(mock_copy),
+                Some(mock_rand),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut sp_out,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(sp_out & 15, 0);
+        let ptr = size_of::<usize>();
+        let read_word = |va: u64| -> usize {
+            let off = (va - mock.base) as usize;
+            usize::from_le_bytes(mock.mem[off..off + ptr].try_into().unwrap())
+        };
+        let read_cstr = |va: u64| -> Vec<u8> {
+            let mut off = (va - mock.base) as usize;
+            let mut out = Vec::new();
+            while mock.mem[off] != 0 {
+                out.push(mock.mem[off]);
+                off += 1;
+            }
+            out.push(0);
+            out
+        };
+        assert_eq!(read_word(sp_out), 600);
+        for i in 0..600 {
+            let p = read_word(sp_out + ((1 + i) * ptr) as u64) as u64;
+            assert_eq!(read_cstr(p), argv_strs[i]);
+        }
+        assert_eq!(read_word(sp_out + ((1 + 600) * ptr) as u64), 0);
+        let env_base = sp_out + ((1 + 600 + 1) * ptr) as u64;
+        for i in 0..300 {
+            let p = read_word(env_base + (i * ptr) as u64) as u64;
+            assert_eq!(read_cstr(p), envp_strs[i]);
+        }
+        assert_eq!(read_word(env_base + (300 * ptr) as u64), 0);
+
+        // Exceeding MAX_ARG_STRINGS (16384) must fail with -E2BIG.
+        let mut dummy_sp = 0u64;
+        let rc_over = unsafe {
+            a20_elf_write_linux_stack(
+                stack_top,
+                size_of::<usize>(),
+                argv_ptrs.as_ptr(),
+                argv_lens.as_ptr(),
+                MAX_ARG_STRINGS + 1,
+                envp_ptrs.as_ptr(),
+                envp_lens.as_ptr(),
+                0,
+                b"x86_64\0".as_ptr(),
+                6,
+                b"\0".as_ptr(),
+                0,
+                &aux,
+                (&mut mock as *mut MockStack).cast(),
+                Some(mock_copy),
+                Some(mock_rand),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &mut dummy_sp,
+            )
+        };
+        assert_eq!(rc_over, -E2BIG);
     }
 
     #[test]
@@ -5534,7 +5840,7 @@ mod tests {
         let empty: [&[u8]; 0] = [];
         let p2 = plan_stack_a20(0x10000, 8, &empty, &empty, si_size).unwrap();
         assert_eq!(p2.sp & 15, 0);
-        let big: Vec<&[u8]> = vec![b"x"; MAX_ARG_STRINGS + 1];
+        let big: Vec<&[u8]> = vec![b"x"; PLAN_MAX_ARG_STRINGS + 1];
         assert_eq!(plan_stack_a20(0x10000, 8, &big, &empty, si_size), Err(-E2BIG));
     }
 

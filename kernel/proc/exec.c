@@ -71,8 +71,10 @@ int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
 
 typedef struct {
     char   *path;                       /* current executable path (kalloc'd) */
-    char   *args[MAX_ARG_STRINGS + 1];  /* kernel copies of argv strings */
-    char   *envs[MAX_ARG_STRINGS + 1];  /* kernel copies of envp strings */
+    char  **args;                       /* kernel copies of argv strings */
+    int     args_cap;
+    char  **envs;                       /* kernel copies of envp strings */
+    int     envs_cap;
     int     argc;
     int     envc;
     int     depth;                      /* shebang nesting depth */
@@ -165,16 +167,49 @@ static void proc_apply_exec_creds(task_t *t, const a20_elf_cred_plan_t *p)
 /*  bprm lifecycle                                                    */
 /* ================================================================== */
 
+static int bprm_ensure_cap(char ***arr, int *cap, int need)
+{
+    if (*arr && *cap >= need)
+        return 0;
+    int new_cap = *cap > 0 ? *cap : 32;
+    while (new_cap < need) {
+        if (new_cap > (MAX_ARG_STRINGS + 1) / 2)
+            new_cap = MAX_ARG_STRINGS + 1;
+        else
+            new_cap *= 2;
+    }
+    char **next = *arr
+        ? (char **)krealloc(*arr, (size_t)new_cap * sizeof(char *))
+        : (char **)kcalloc((size_t)new_cap, sizeof(char *));
+    if (!next)
+        return -ENOMEM;
+    if (*arr && new_cap > *cap)
+        memset(next + *cap, 0, (size_t)(new_cap - *cap) * sizeof(char *));
+    *arr = next;
+    *cap = new_cap;
+    return 0;
+}
+
 static void bprm_free_strings(exec_bprm_t *bprm)
 {
-    for (int i = 0; i < bprm->argc; i++) {
-        kfree(bprm->args[i]);
-        bprm->args[i] = NULL;
+    if (bprm->args) {
+        for (int i = 0; i < bprm->argc; i++) {
+            kfree(bprm->args[i]);
+            bprm->args[i] = NULL;
+        }
+        kfree(bprm->args);
+        bprm->args = NULL;
     }
-    for (int i = 0; i < bprm->envc; i++) {
-        kfree(bprm->envs[i]);
-        bprm->envs[i] = NULL;
+    bprm->args_cap = 0;
+    if (bprm->envs) {
+        for (int i = 0; i < bprm->envc; i++) {
+            kfree(bprm->envs[i]);
+            bprm->envs[i] = NULL;
+        }
+        kfree(bprm->envs);
+        bprm->envs = NULL;
     }
+    bprm->envs_cap = 0;
     bprm->argc = 0;
     bprm->envc = 0;
 }
@@ -198,7 +233,8 @@ static void bprm_free(exec_bprm_t *bprm)
  * retain user-pointer provenance even on identity-mapped architectures.
  *
  * @src        pointer to the user pointer array, or NULL
- * @out        pre-allocated array of char* (at least MAX_ARG_STRINGS+1)
+ * @out_arr    pointer to dynamically grown char* array
+ * @out_cap    pointer to allocated slot capacity of @out_arr
  * @out_count  output: number of strings copied
  * @arg_bytes  in/out: running total of bytes (for limit check)
  * @max_bytes  maximum allowed total (stack / 4)
@@ -206,14 +242,16 @@ static void bprm_free(exec_bprm_t *bprm)
  * Returns 0 on success, negative errno on failure.
  * On failure, any partially copied strings are freed.
  */
-static int exec_copy_args(char *const *src, char **out, int *out_count,
-                          size_t *arg_bytes, size_t max_bytes)
+static int exec_copy_args(char *const *src, char ***out_arr, int *out_cap,
+                          int *out_count, size_t *arg_bytes, size_t max_bytes)
 {
     task_t *t = proc_current();
     int count = 0;
 
     if (!src) {
-        out[0] = NULL;
+        if (bprm_ensure_cap(out_arr, out_cap, 1) < 0)
+            return -ENOMEM;
+        (*out_arr)[0] = NULL;
         *out_count = 0;
         return 0;
     }
@@ -221,11 +259,17 @@ static int exec_copy_args(char *const *src, char **out, int *out_count,
     while (count < MAX_ARG_STRINGS) {
         char *ptr;
         if (copy_from_user(&ptr, &src[count], sizeof(char *)) < 0) {
-            for (int i = 0; i < count; i++) { kfree(out[i]); out[i] = NULL; }
+            for (int i = 0; i < count; i++) { kfree((*out_arr)[i]); (*out_arr)[i] = NULL; }
             return -EFAULT;
         }
         if (!ptr)
             break;
+
+        if (bprm_ensure_cap(out_arr, out_cap, count + 2) < 0) {
+            for (int i = 0; i < count; i++) { kfree((*out_arr)[i]); (*out_arr)[i] = NULL; }
+            return -ENOMEM;
+        }
+        char **out = *out_arr;
 
         /* Match the old user_strncpy(..., MAX_ARG_STRLEN) boundary: inspect
          * at most MAX_ARG_STRLEN - 1 source bytes, then report E2BIG without
@@ -270,20 +314,25 @@ static int exec_copy_args(char *const *src, char **out, int *out_count,
         count++;
     }
 
+    if (bprm_ensure_cap(out_arr, out_cap, count + 1) < 0) {
+        for (int i = 0; i < count; i++) { kfree((*out_arr)[i]); (*out_arr)[i] = NULL; }
+        return -ENOMEM;
+    }
+
     /* Check for overflow: if the array has more than MAX_ARG_STRINGS entries */
     if (count == MAX_ARG_STRINGS) {
         char *extra;
         if (copy_from_user(&extra, &src[count], sizeof(char *)) < 0) {
-            for (int i = 0; i < count; i++) { kfree(out[i]); out[i] = NULL; }
+            for (int i = 0; i < count; i++) { kfree((*out_arr)[i]); (*out_arr)[i] = NULL; }
             return -EFAULT;
         }
         if (extra) {
-            for (int i = 0; i < count; i++) { kfree(out[i]); out[i] = NULL; }
+            for (int i = 0; i < count; i++) { kfree((*out_arr)[i]); (*out_arr)[i] = NULL; }
             return -E2BIG;
         }
     }
 
-    out[count] = NULL;
+    (*out_arr)[count] = NULL;
     *out_count = count;
     return 0;
 }
@@ -460,8 +509,17 @@ static int exec_try_script(int fd, exec_bprm_t *bprm)
      *   1. The original bprm->path is the script's path (becomes argv[1] or argv[2]).
      *   2. Free the old strings that won't be used, shift the rest.
      */
+    /* original args from index 1 onward (skip argv[0] which was the script) */
+    /* The rewrite shape is Rust-owned: [interp, (arg), script, argv[1..]]
+     * capped at MAX_ARG_STRINGS total. */
+    a20_elf_shebang_argv_plan_t ap;
+    a20_elf_plan_shebang_argv(interp_arg[0] != '\0', (size_t)bprm->argc,
+                              MAX_ARG_STRINGS, &ap);
+    int new_cap = (int)ap.new_argc;
     int new_argc = 0;
-    char *new_args[MAX_ARG_STRINGS + 1];
+    char **new_args = kcalloc((size_t)new_cap + 1, sizeof(char *));
+    if (!new_args)
+        return -ENOMEM;
 
     /* interp_path (argv[0]) */
     new_args[new_argc] = kmalloc(strlen(interp_path) + 1);
@@ -483,13 +541,6 @@ static int exec_try_script(int fd, exec_bprm_t *bprm)
     strcpy(new_args[new_argc], bprm->path);
     new_argc++;
 
-    /* original args from index 1 onward (skip argv[0] which was the script) */
-    /* The rewrite shape is Rust-owned: [interp, (arg), script, argv[1..]]
-     * capped at MAX_ARG_STRINGS total. */
-    a20_elf_shebang_argv_plan_t ap;
-    a20_elf_plan_shebang_argv(interp_arg[0] != '\0', (size_t)bprm->argc,
-                              MAX_ARG_STRINGS, &ap);
-    int new_cap = (int)ap.new_argc;
     for (int i = 1; i < bprm->argc && new_argc < new_cap; i++) {
         new_args[new_argc++] = bprm->args[i];
         bprm->args[i] = NULL;   /* ownership transferred, don't free */
@@ -497,16 +548,18 @@ static int exec_try_script(int fd, exec_bprm_t *bprm)
     new_args[new_argc] = NULL;
 
     /* Free old argv[0] (the original script path in args) and old bprm->path */
-    if (bprm->args[0]) { kfree(bprm->args[0]); bprm->args[0] = NULL; }
+    if (bprm->args && bprm->args[0]) { kfree(bprm->args[0]); bprm->args[0] = NULL; }
     if (bprm->path) { kfree(bprm->path); bprm->path = NULL; }
+    kfree(bprm->args);
 
     /* Install new state */
-    memcpy(bprm->args, new_args, (new_argc + 1) * sizeof(char *));
+    bprm->args = new_args;
+    bprm->args_cap = new_cap + 1;
     bprm->argc = new_argc;
 
     /* Set new path to interpreter */
     bprm->path = kmalloc(strlen(interp_path) + 1);
-    if (!bprm->path) goto nomem;
+    if (!bprm->path) return -ENOMEM;
     strcpy(bprm->path, interp_path);
 
     return EXEC_RETRY;
@@ -514,6 +567,7 @@ static int exec_try_script(int fd, exec_bprm_t *bprm)
 nomem:
     for (int i = 0; i < new_argc; i++)
         kfree(new_args[i]);
+    kfree(new_args);
     return -ENOMEM;
 }
 
@@ -658,6 +712,8 @@ static int xlator_inject_env(exec_bprm_t *bprm, const char *spec,
 
     if (bprm->envc + n > MAX_ARG_STRINGS)
         return -E2BIG;
+    if (bprm_ensure_cap(&bprm->envs, &bprm->envs_cap, bprm->envc + n + 1) < 0)
+        return -ENOMEM;
 
     /* Charge the injected strings against the same budget the caller's own
      * argv and envp were charged against, so a configured translator cannot
@@ -726,7 +782,12 @@ static int exec_try_translator(int fd, exec_bprm_t *bprm, task_t *t)
      * the kernel is re-execing that program, and a template that tried to
      * place the guest image there would just be a confusing way to say so.
      */
-    char *new_args[MAX_ARG_STRINGS + 1];
+    int new_cap = bprm->argc + tmpl.n + 2;
+    if (new_cap > MAX_ARG_STRINGS + 1)
+        new_cap = MAX_ARG_STRINGS + 1;
+    char **new_args = kcalloc((size_t)new_cap, sizeof(char *));
+    if (!new_args)
+        return -ENOMEM;
     int new_argc = 0;
     int r;
 
@@ -743,10 +804,12 @@ static int exec_try_translator(int fd, exec_bprm_t *bprm, task_t *t)
     new_args[new_argc] = NULL;
 
     /* bprm->path is now duplicated into new_args; release the original. */
-    if (bprm->args[0]) { kfree(bprm->args[0]); bprm->args[0] = NULL; }
+    if (bprm->args && bprm->args[0]) { kfree(bprm->args[0]); bprm->args[0] = NULL; }
     if (bprm->path) { kfree(bprm->path); bprm->path = NULL; }
+    kfree(bprm->args);
 
-    memcpy(bprm->args, new_args, (new_argc + 1) * sizeof(char *));
+    bprm->args = new_args;
+    bprm->args_cap = new_cap;
     bprm->argc = new_argc;
 
     bprm->path = kmalloc(strlen(desc.path) + 1);
@@ -782,6 +845,7 @@ fail:
      * exactly once and the bprm stays internally consistent. */
     for (int i = 0; i < new_argc; i++)
         kfree(new_args[i]);
+    kfree(new_args);
     return r;
 }
 
@@ -1370,7 +1434,11 @@ static int32_t exec_cb_alloc_mm(void *opaque, uint64_t *out)
     m->brk = m->start_brk = c->info->brk;
     m->mmap_base = mm_aslr_mmap_base();
     m->stack_top = c->info->stack_top;
-    m->stack_bottom = c->info->stack_top - USER_STACK_INITIAL_PAGES * PAGE_SIZE;
+    {
+        vaddr_t init_bottom = c->info->stack_top - USER_STACK_INITIAL_PAGES * PAGE_SIZE;
+        vaddr_t sp_page = (vaddr_t)(c->sp & ~(vaddr_t)(PAGE_SIZE - 1));
+        m->stack_bottom = (sp_page < init_bottom) ? sp_page : init_bottom;
+    }
     if (!c->info->is_native_abi && c->bprm->envc) {
         uintptr_t vector = c->sp + (c->bprm->argc + 2) * sizeof(uintptr_t);
         for (int i = 0; i < c->bprm->envc; ++i) {
@@ -1716,10 +1784,10 @@ int proc_exec_with_bootstrap(const char *path, char *const argv[], char *const e
     strcpy(bprm.path, path);
 
     size_t arg_bytes = 0;
-    int r = exec_copy_args(argv, bprm.args, &bprm.argc,
+    int r = exec_copy_args(argv, &bprm.args, &bprm.args_cap, &bprm.argc,
                            &arg_bytes, MAX_ARG_BYTES);
     if (r < 0) {
-        kfree(bprm.path);
+        bprm_free(&bprm);
         return r;
     }
     bprm.bytes = arg_bytes;
@@ -1739,6 +1807,10 @@ int proc_exec_with_bootstrap(const char *path, char *const argv[], char *const e
             bprm_free(&bprm);
             return (int)next0;
         }
+        if (bprm_ensure_cap(&bprm.args, &bprm.args_cap, 2) < 0) {
+            bprm_free(&bprm);
+            return -ENOMEM;
+        }
         bprm.args[0] = kmalloc(len);
         if (!bprm.args[0]) {
             bprm_free(&bprm);
@@ -1751,7 +1823,7 @@ int proc_exec_with_bootstrap(const char *path, char *const argv[], char *const e
         bprm.bytes = arg_bytes;
     }
 
-    r = exec_copy_args(envp, bprm.envs, &bprm.envc,
+    r = exec_copy_args(envp, &bprm.envs, &bprm.envs_cap, &bprm.envc,
                        &arg_bytes, MAX_ARG_BYTES);
     bprm.bytes = arg_bytes;
     if (r < 0) {
