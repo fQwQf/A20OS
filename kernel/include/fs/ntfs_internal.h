@@ -55,7 +55,8 @@ struct vfile;
 #define NTFS_MFT_REC_BITMAP 6
 #define NTFS_MFT_REC_ROOT   5
 
-#define NTFS_FILE_NAME_POSIX 1
+#define NTFS_FILE_NAME_POSIX 0
+#define NTFS_FILE_NAME_DIR 0x10000000u
 #define NTFS_ATTR_HEADER_RES 24
 
 
@@ -71,6 +72,7 @@ typedef struct ntfs_sb {
     uint64_t bytes_per_cluster;
     uint64_t total_clusters;
     uint64_t mft_lcn;
+    uint64_t mft_mirror_lcn;
     uint64_t mft_record_size;
     uint64_t index_record_size;
 
@@ -104,7 +106,6 @@ typedef struct ntfs_fctx {
     ntfs_sb_t *sb;
     uint64_t   mft_index;
     int        is_dir;
-    size_t     file_off;
     /* Directory entry cache for readdir. */
     ntfs_dir_entry_t *dirents;
     uint32_t   dirent_count;
@@ -132,10 +133,8 @@ int ntfs_stream_read(ntfs_sb_t *sb, const ntfs_run_t *runs,
 int ntfs_stream_write(ntfs_sb_t *sb, const ntfs_run_t *runs,
                              uint32_t count, uint64_t off, const void *buf,
                              size_t len);
-void ntfs_unfixup(uint8_t *buf, uint16_t bps, uint16_t usa_off,
-                         uint16_t usa_count);
-void ntfs_fixup(uint8_t *buf, uint16_t bps, uint16_t usa_off,
-                       uint16_t usa_count);
+int ntfs_record_fixup(uint8_t *buf, uint32_t bytes, uint32_t sector, int writing);
+int ntfs_resize_resident(uint8_t *rec, uint32_t capacity, uint8_t *attr, uint32_t size);
 int ntfs_build_mft_runs(ntfs_sb_t *sb, uint8_t *rec0);
 int ntfs_read_record(ntfs_sb_t *sb, uint64_t index, uint8_t *rec);
 int ntfs_write_record(ntfs_sb_t *sb, uint64_t index, uint8_t *rec);
@@ -149,7 +148,7 @@ int ntfs_save_bmap(ntfs_sb_t *sb, uint8_t *data, uint64_t size);
 uint64_t ntfs_alloc_clusters(ntfs_sb_t *sb, uint64_t count);
 void ntfs_free_clusters(ntfs_sb_t *sb, uint64_t lcn, uint64_t count);
 int64_t ntfs_find_free_record(ntfs_sb_t *sb, uint64_t start);
-void ntfs_mft_bitmap_set(ntfs_sb_t *sb, uint64_t index, int in_use);
+int ntfs_mft_bitmap_set(ntfs_sb_t *sb, uint64_t index, int in_use);
 void ntfs_free_mft_record(ntfs_sb_t *sb, uint64_t index);
 int ntfs_build_file_name_attr(uint8_t *out, size_t cap,
                                      uint64_t parent_ref, const char *name,
@@ -163,9 +162,6 @@ int ntfs_collect_entry(const uint8_t *e, uint16_t elen, uint16_t flags,
                               void *ctx);
 int ntfs_read_directory(ntfs_vnode_priv_t *fp, ntfs_dir_entry_t **out,
                                uint32_t *out_count);
-int ntfs_build_index_entry(uint8_t *buf, size_t cap, uint64_t ref,
-                                  const char *name, int is_dir,
-                                  uint64_t data_size, int is_last);
 int ntfs_index_insert(ntfs_vnode_priv_t *fp, const char *name,
                              uint64_t ref, int is_dir, uint64_t data_size);
 int ntfs_index_remove(ntfs_vnode_priv_t *fp, const char *name);

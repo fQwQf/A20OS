@@ -248,8 +248,7 @@ static int lfs_vfs_mkdir(vnode_t *dir, const char *name, int mode)
     return 0;
 }
 
-/* unlink/rmdir share littlefs' remove(3) semantics; empty-directory
- * enforcement for rmdir is done here explicitly. */
+/* littlefs checks directory emptiness as part of lfs_remove. */
 static int lfs_remove_rel(lfs_node_t *dn, const char *name, int is_rmdir)
 {
     char rel[MAX_PATH_LEN];
@@ -258,16 +257,14 @@ static int lfs_remove_rel(lfs_node_t *dn, const char *name, int is_rmdir)
     struct lfs_info info;
     if (lfs_stat(&dn->m->lfs, rel, &info) < 0)
         return -ENOENT;
-    if (is_rmdir && info.type == LFS_TYPE_DIR) {
-        lfs_dir_t d;
-        if (lfs_dir_open(&dn->m->lfs, &d, rel) < 0)
-            return -EIO;
-        int r = lfs_dir_read(&dn->m->lfs, &d, &info);
-        lfs_dir_close(&dn->m->lfs, &d);
-        if (r > 0)
-            return -ENOTEMPTY;
-    }
-    return lfs_remove(&dn->m->lfs, rel) < 0 ? -EIO : 0;
+    if (is_rmdir && info.type != LFS_TYPE_DIR)
+        return -ENOTDIR;
+    if (!is_rmdir && info.type == LFS_TYPE_DIR)
+        return -EISDIR;
+    int rc = lfs_remove(&dn->m->lfs, rel);
+    if (rc == LFS_ERR_NOTEMPTY)
+        return -ENOTEMPTY;
+    return rc < 0 ? -EIO : 0;
 }
 
 static int lfs_vfs_unlink(vnode_t *dir, const char *name)

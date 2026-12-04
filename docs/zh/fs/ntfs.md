@@ -1,6 +1,6 @@
 # NTFS 文件系统
 
-A20OS 内置 NTFS 读/写文件系统（`kernel/fs/diskfs/ntfs*.c`）。实现依据 NTFS 磁盘格式规范独立编写。各特性的实现与验证边界如下表所示。
+A20OS 内置 NTFS 读/写文件系统（`kernel/fs/diskfs/ntfs/ntfs*.c`）。实现依据 NTFS 磁盘格式规范独立编写。各特性的实现与验证边界如下表所示。
 
 ## 支持范围
 
@@ -14,7 +14,7 @@ A20OS 内置 NTFS 读/写文件系统（`kernel/fs/diskfs/ntfs*.c`）。实现�
 | 重命名 | 支持 | 移除旧索引项，改写子记录 `$FILE_NAME`（新 parent ref + 新 name），插入新索引项；失败时恢复旧索引项 |
 | renameat2 flag | 部分支持 | 支持普通替换与 `RENAME_NOREPLACE`；`RENAME_EXCHANGE`/`RENAME_WHITEOUT` 返回不支持 |
 | 压缩 / 加密属性 | 不支持 | 读路径显式拒绝（返回 EIO） |
-| 目录索引扩容 | 部分支持 | 追加到索引根或已有索引分配块，两者都满时返回 `-ENOSPC`（不做 B-tree 块分裂） |
+| 目录索引扩容 | 部分支持 | 按名称顺序写入索引根或已有索引叶；目标叶空间不足时返回 `-ENOSPC`。新建名称支持 ASCII，尚未实现节点分裂 |
 
 ## 设计要点
 

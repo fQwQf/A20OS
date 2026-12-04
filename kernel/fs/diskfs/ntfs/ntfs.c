@@ -115,34 +115,30 @@ int ntfs_stream_write(ntfs_sb_t *sb, const ntfs_run_t *runs,
 /* USA fixup                                                           */
 /* ------------------------------------------------------------------ */
 
-void ntfs_unfixup(uint8_t *buf, uint16_t bps, uint16_t usa_off,
-                         uint16_t usa_count)
+/* Update-sequence entries 1..n describe the ends of sectors 0..n-1. */
+int ntfs_record_fixup(uint8_t *buf, uint32_t bytes, uint32_t sector, int writing)
 {
-    if (usa_count < 2 || usa_off == 0)
-        return;
-    uint16_t usa_val = nget16(buf + usa_off);
-    for (uint16_t i = 1; i < usa_count; i++) {
-        uint16_t orig = nget16(buf + usa_off + 2 * i);
-        uint64_t so = (uint64_t)i * bps;
-        if (nget16(buf + so + bps - 2) == usa_val) {
-            buf[so + bps - 2] = (uint8_t)orig;
-            buf[so + bps - 1] = (uint8_t)(orig >> 8);
+    uint16_t off = nget16(buf + 4), count = nget16(buf + 6);
+    if (sector < 2 || bytes % sector || count != bytes / sector + 1 ||
+        off < 8 || off > sector - 2 || count * 2u > sector - 2 - off)
+        return -EIO;
+    uint16_t seq = nget16(buf + off);
+    if (writing) {
+        if (++seq == 0 || seq == 0xffff) seq = 1;
+        nput16(buf + off, seq);
+    }
+    for (uint32_t i = 1; i < count; i++) {
+        uint8_t *end = buf + i * sector - 2;
+        uint8_t *saved = buf + off + 2 * i;
+        if (writing) {
+            nput16(saved, nget16(end));
+            nput16(end, seq);
+        } else {
+            if (nget16(end) != seq) return -EIO;
+            nput16(end, nget16(saved));
         }
     }
-}
-
-void ntfs_fixup(uint8_t *buf, uint16_t bps, uint16_t usa_off,
-                       uint16_t usa_count)
-{
-    if (usa_count < 2 || usa_off == 0)
-        return;
-    uint16_t usa_val = nget16(buf + usa_off);
-    for (uint16_t i = 1; i < usa_count; i++) {
-        uint64_t so = (uint64_t)i * bps;
-        nput16(buf + usa_off + 2 * i, nget16(buf + so + bps - 2));
-        buf[so + bps - 2] = (uint8_t)usa_val;
-        buf[so + bps - 1] = (uint8_t)(usa_val >> 8);
-    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -228,9 +224,7 @@ int ntfs_read_record(ntfs_sb_t *sb, uint64_t index, uint8_t *rec)
     }
     if (memcmp(rec, "FILE", 4) != 0)
         return -2; /* readable but uninitialized slot: caller may allocate */
-    ntfs_unfixup(rec, sb->bytes_per_sector, nget16(rec + 0x04),
-                 nget16(rec + 0x06));
-    return 0;
+    return ntfs_record_fixup(rec, sb->mft_record_size, sb->bytes_per_sector, 0);
 }
 
 int ntfs_write_record(ntfs_sb_t *sb, uint64_t index, uint8_t *rec)
@@ -239,7 +233,10 @@ int ntfs_write_record(ntfs_sb_t *sb, uint64_t index, uint8_t *rec)
     if (!fix)
         return -1;
     memcpy(fix, rec, sb->mft_record_size);
-    ntfs_fixup(fix, sb->bytes_per_sector, nget16(fix + 0x04), nget16(fix + 0x06));
+    if (ntfs_record_fixup(fix, sb->mft_record_size, sb->bytes_per_sector, 1) < 0) {
+        kfree(fix);
+        return -EIO;
+    }
 
     uint64_t byte_off = index * sb->mft_record_size;
     uint64_t done = 0;
@@ -263,6 +260,13 @@ int ntfs_write_record(ntfs_sb_t *sb, uint64_t index, uint8_t *rec)
             break;
         }
         done += chunk;
+    }
+    /* $MFTMirr duplicates the first four records (or one cluster). */
+    uint64_t mirrored = sb->bytes_per_cluster / sb->mft_record_size;
+    if (!result && index < (mirrored > 4 ? mirrored : 4)) {
+        uint64_t addr = sb->mft_mirror_lcn * sb->bytes_per_cluster + byte_off;
+        result = bcache_write_bytes(sb->bc, addr, fix, sb->mft_record_size);
+        if (result >= 0) result = 0;
     }
     kfree(fix);
     return result;
@@ -289,6 +293,24 @@ uint8_t *ntfs_find_attr(uint8_t *rec, uint64_t rec_size, uint32_t type,
         off += alen;
     }
     return NULL;
+}
+
+/* Resize one resident value, retaining subsequent attributes and the end marker. */
+int ntfs_resize_resident(uint8_t *rec, uint32_t capacity, uint8_t *attr, uint32_t size)
+{
+    uint32_t used = nget32(rec + 0x18), pos = (uint32_t)(attr - rec);
+    uint32_t old = nget32(attr + 4), voff = nget16(attr + 0x14);
+    if (used > capacity || pos > used || old > used - pos || voff > old ||
+        nget32(attr + 0x10) > old - voff || voff < NTFS_ATTR_HEADER_RES)
+        return -EIO;
+    if ((uint64_t)voff + size + 7 > UINT32_MAX) return -ENOSPC;
+    uint32_t length = (voff + size + 7) & ~7u;
+    if (length > capacity - (used - old)) return -ENOSPC;
+    memmove(attr + length, attr + old, used - pos - old);
+    nput32(rec + 0x18, used - old + length);
+    nput32(attr + 4, length);
+    nput32(attr + 0x10, size);
+    return 0;
 }
 
 int ntfs_parse_runs(uint8_t *attr, uint32_t cap, ntfs_run_t *out,
@@ -700,7 +722,7 @@ void ntfs_free_clusters(ntfs_sb_t *sb, uint64_t lcn, uint64_t count)
 /* MFT record allocation / freeing                                     */
 /* ------------------------------------------------------------------ */
 
-/* The MFT in-use bitmap is the named $MFT $BITMAP in record 6: one bit per
+/* The MFT in-use bitmap is the unnamed $BITMAP of MFT record 0: one bit per
  * record, set while the record is in use.  mkntfs writes it, so it is normally
  * non-resident.  A read that does not produce the whole map is a failure rather
  * than a partial answer: a short map would name records as free that the
@@ -711,9 +733,9 @@ static int ntfs_mft_bitmap_read(ntfs_sb_t *sb, uint8_t **out, uint64_t *out_size
     if (!rec)
         return -1;
     int result = -1;
-    if (ntfs_read_record(sb, NTFS_MFT_REC_BITMAP, rec) == 0) {
+    if (ntfs_read_record(sb, 0, rec) == 0) {
         uint8_t *attr = ntfs_find_attr(rec, sb->mft_record_size,
-                                       NTFS_AT_BITMAP, 0);
+                                       NTFS_AT_BITMAP, 1);
         if (attr && attr[8] == 0) {
             uint32_t vlen = nget32(attr + 0x10);
             uint16_t voff = nget16(attr + 0x14);
@@ -755,44 +777,38 @@ static int ntfs_mft_bitmap_read(ntfs_sb_t *sb, uint8_t **out, uint64_t *out_size
  * record is in use or free according to its own flag, and the bitmap only has
  * to be right often enough to save the scan, so a volume whose map cannot be
  * updated loses speed and nothing else. */
-void ntfs_mft_bitmap_set(ntfs_sb_t *sb, uint64_t index, int in_use)
+int ntfs_mft_bitmap_set(ntfs_sb_t *sb, uint64_t index, int in_use)
 {
-    uint8_t *bm = NULL;
-    uint64_t bm_size = 0;
-    if (ntfs_mft_bitmap_read(sb, &bm, &bm_size) == 0) {
-        if (index < bm_size * 8) {
-            ntfs_bit_set(bm, index, in_use);
-            uint8_t *rec = kmalloc(sb->mft_record_size);
-            if (rec) {
-                if (ntfs_read_record(sb, NTFS_MFT_REC_BITMAP, rec) == 0) {
-                    uint8_t *attr = ntfs_find_attr(rec, sb->mft_record_size,
-                                                  NTFS_AT_BITMAP, 0);
-                    if (attr && attr[8] == 0) {
-                        uint16_t voff = nget16(attr + 0x14);
-                        if (voff + bm_size <= sb->mft_record_size) {
-                            memcpy(attr + voff, bm, bm_size);
-                            uint32_t used = nget32(rec + 0x18);
-                            uint32_t end = (uint32_t)(attr - rec) + voff +
-                                           (uint32_t)bm_size;
-                            if (used < end)
-                                nput32(rec + 0x18, end);
-                            ntfs_write_record(sb, NTFS_MFT_REC_BITMAP, rec);
-                        }
-                    } else if (attr) {
-                        ntfs_run_t runs[1024];
-                        uint32_t count;
-                        uint64_t size;
-                        if (ntfs_parse_runs(attr, 1024, runs, &count, &size) == 0)
-                            ntfs_stream_write(sb, runs, count, 0, bm, bm_size);
-                    }
-                }
-                kfree(rec);
-            }
+    uint8_t *rec = kmalloc(sb->mft_record_size);
+    if (!rec) return -ENOMEM;
+    int rc = -EIO;
+    uint64_t off = index / 8;
+    if (ntfs_read_record(sb, 0, rec)) goto out;
+    uint8_t *attr = ntfs_find_attr(rec, sb->mft_record_size, NTFS_AT_BITMAP, 1);
+    if (!attr) goto out;
+    if (!attr[8]) {
+        uint32_t pos = nget16(attr + 0x14), size = nget32(attr + 0x10);
+        if (off >= size || pos > nget32(attr + 4) || size > nget32(attr + 4) - pos)
+            goto out;
+        ntfs_bit_set(attr + pos, index, in_use);
+        rc = ntfs_write_record(sb, 0, rec);
+    } else {
+        ntfs_run_t *runs = kmalloc(1024 * sizeof(*runs));
+        if (!runs) { rc = -ENOMEM; goto out; }
+        uint64_t size;
+        uint32_t count;
+        uint8_t byte;
+        if (!ntfs_parse_runs(attr, 1024, runs, &count, &size) && off < size &&
+            ntfs_stream_read(sb, runs, count, size, off, &byte, 1) == 1) {
+            ntfs_bit_set(&byte, index & 7, in_use);
+            if (ntfs_stream_write(sb, runs, count, off, &byte, 1) == 1) rc = 0;
         }
-        kfree(bm);
+        kfree(runs);
     }
+out:
+    kfree(rec);
+    return rc;
 }
-
 
 /* First-fit from @start, reading one MFT record per candidate slot.  This is
  * the authority on whether a record is free; the bitmap below only chooses
@@ -823,6 +839,88 @@ static int64_t ntfs_find_free_record_scan(ntfs_sb_t *sb, uint64_t start)
     return -1;
 }
 
+
+/* mkntfs initializes only the system records on an empty volume. Add a
+ * batch of FILE records within the range described by the existing bitmap. */
+static int64_t ntfs_extend_mft(ntfs_sb_t *sb, uint64_t bitmap_slots)
+{
+    uint32_t rs = sb->mft_record_size, cs = sb->bytes_per_cluster;
+    uint64_t first = sb->mft_data_size / rs;
+    if (first >= bitmap_slots || first > UINT32_MAX - 16 || sb->mft_data_size % rs)
+        return -ENOSPC;
+    uint64_t last = first + 16 < bitmap_slots ? first + 16 : bitmap_slots;
+    uint64_t end = last * rs;
+    uint32_t nr = sb->mft_run_count;
+    if (nr >= 512) return -ENOSPC;
+    uint8_t *rec = kmalloc(rs), *empty = kcalloc(1, rs), *encoded = kmalloc(rs);
+    ntfs_run_t *runs = kmalloc((nr + 1) * sizeof(*runs));
+    int64_t rc = -ENOMEM;
+    uint64_t allocated = 0, extra = 0;
+    if (!rec || !empty || !encoded || !runs) goto out;
+    rc = -EIO;
+    if (ntfs_read_record(sb, 0, rec)) goto out;
+    uint8_t *attr = ntfs_find_attr(rec, rs, NTFS_AT_DATA, 1);
+    if (!attr || attr[8] != 1 || nget16(attr + 12) || nget64(attr + 16)) goto out;
+    uint64_t capacity = nget64(attr + 40);
+    if (capacity < sb->mft_data_size || capacity % cs) goto out;
+    memcpy(runs, sb->mft_runs, nr * sizeof(*runs));
+    if (end > capacity) {
+        extra = (end - capacity + cs - 1) / cs;
+        allocated = ntfs_alloc_clusters(sb, extra);
+        if (!allocated) { rc = -ENOSPC; goto out; }
+        runs[nr++] = (ntfs_run_t){.lcn = allocated, .length = extra};
+        uint32_t roff = nget16(attr + 32), used = nget32(rec + 24);
+        uint32_t old = nget32(attr + 4), pos = (uint32_t)(attr - rec);
+        int elen = ntfs_encode_runs(encoded, rs, runs, nr);
+        if (elen <= 0 || roff < 64 || roff > old || pos + old > used || used > rs) goto out;
+        uint32_t size = (roff + elen + 7) & ~7u;
+        if (size > rs - (used - old)) { rc = -ENOSPC; goto out; }
+        memmove(attr + size, attr + old, used - pos - old);
+        memcpy(attr + roff, encoded, elen);
+        nput32(rec + 24, used - old + size);
+        nput32(attr + 4, size);
+        capacity += extra * cs;
+        nput64(attr + 24, capacity / cs - 1);
+        nput64(attr + 40, capacity);
+    }
+    nput64(attr + 48, end);
+    nput64(attr + 56, end);
+
+    uint16_t count = rs / sb->bytes_per_sector + 1;
+    uint16_t attrs = (0x30 + 2 * count + 7) & ~7u;
+    if (attrs + 8u > rs) goto out;
+    for (uint64_t n = first; n < last; n++) {
+        memset(empty, 0, rs);
+        memcpy(empty, "FILE", 4);
+        nput16(empty + 4, 0x30);
+        nput16(empty + 6, count);
+        nput16(empty + 0x10, 1);
+        nput16(empty + 0x14, attrs);
+        nput32(empty + 0x18, attrs + 8);
+        nput32(empty + 0x1c, rs);
+        nput32(empty + 0x2c, n);
+        nput32(empty + attrs, NTFS_AT_END);
+        if (ntfs_record_fixup(empty, rs, sb->bytes_per_sector, 1) ||
+            ntfs_stream_write(sb, runs, nr, n * rs, empty, rs) != (int)rs) goto out;
+    }
+    if (bcache_sync_checked(sb->bc)) goto out;
+    /* Once the mapping may be visible, its clusters must stay reserved. */
+    allocated = 0;
+    if (ntfs_write_record(sb, 0, rec) || bcache_sync_checked(sb->bc)) goto out;
+    kfree(sb->mft_runs);
+    sb->mft_runs = runs;
+    runs = NULL;
+    sb->mft_run_count = nr;
+    sb->mft_data_size = end;
+    rc = first;
+out:
+    if (allocated) ntfs_free_clusters(sb, allocated, extra);
+    kfree(runs);
+    kfree(encoded);
+    kfree(empty);
+    kfree(rec);
+    return rc;
+}
 
 /* Find a free MFT record index (first-fit from @start).
  *
@@ -866,7 +964,8 @@ int64_t ntfs_find_free_record(ntfs_sb_t *sb, uint64_t start)
     }
     kfree(bm);
 
-    return ntfs_find_free_record_scan(sb, start);
+    int64_t slot = ntfs_find_free_record_scan(sb, start);
+    return slot >= 0 ? slot : ntfs_extend_mft(sb, bm_size * 8);
 }
 
 
@@ -877,11 +976,12 @@ void ntfs_free_mft_record(ntfs_sb_t *sb, uint64_t index)
         return;
     if (ntfs_read_record(sb, index, rec) == 0) {
         nput16(rec + 0x16, nget16(rec + 0x16) & ~(uint16_t)NTFS_REC_IN_USE);
-        nput32(rec + 0x18, 0);   /* used size */
-        ntfs_write_record(sb, index, rec);
+        uint16_t seq = nget16(rec + 0x10) + 1;
+        nput16(rec + 0x10, seq ? seq : 1);
+        if (!ntfs_write_record(sb, index, rec))
+            ntfs_mft_bitmap_set(sb, index, 0);
     }
     kfree(rec);
-    ntfs_mft_bitmap_set(sb, index, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1035,10 +1135,15 @@ vnode_t *ntfs_mount(struct bcache *bc)
     }
     sb->bytes_per_sector = nget16(boot + 0x0B);
     sb->sectors_per_cluster = boot[0x0D];
-    sb->total_clusters = nget64(boot + 0x28) / sb->sectors_per_cluster;
+    sb->mft_mirror_lcn = nget64(boot + 0x38);
     sb->mft_lcn = nget64(boot + 0x30);
     if (sb->bytes_per_sector == 0 || sb->sectors_per_cluster == 0 ||
         sb->mft_lcn == 0) {
+        kfree(sb);
+        return NULL;
+    }
+    sb->total_clusters = nget64(boot + 0x28) / sb->sectors_per_cluster;
+    if (!sb->mft_mirror_lcn || sb->mft_mirror_lcn >= sb->total_clusters) {
         kfree(sb);
         return NULL;
     }
@@ -1086,10 +1191,8 @@ vnode_t *ntfs_mount(struct bcache *bc)
         kfree(sb);
         return NULL;
     }
-    ntfs_unfixup(rec0, sb->bytes_per_sector, nget16(rec0 + 0x04),
-                 nget16(rec0 + 0x06));
-
-    if (ntfs_build_mft_runs(sb, rec0) < 0) {
+    if (ntfs_record_fixup(rec0, sb->mft_record_size, sb->bytes_per_sector, 0) < 0 ||
+        ntfs_build_mft_runs(sb, rec0) < 0) {
         kfree(rec0);
         kfree(sb);
         return NULL;
