@@ -155,6 +155,9 @@ void a20_ht_put_ref(struct a20_ht_internal *ht) {
 void proc_debug_tracer_exiting(task_t *tracer) {
     (void)tracer;
 }
+void proc_debug_tracee_release(task_t *t) {
+    (void)t;
+}
 void keyring_release_task(task_t *task) {
     (void)task;
 }
