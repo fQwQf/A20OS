@@ -18,7 +18,10 @@ static void firmware_memory_init(void) {
     const boot_context_t *b = boot_context_get();
     uint64_t base = current_board ? current_board->ram_base : PHYS_MEMORY_BASE;
     uint64_t end = current_board ? current_board->ram_end : PHYS_MEMORY_END;
-    firmware_ranges[0] = (fw_dt_range_t){base, end - base};
+    uint64_t fallback_size = end - base;
+    if (fallback_size > 0x40000000UL)
+        fallback_size = 0x40000000UL;
+    firmware_ranges[0] = (fw_dt_range_t){base, fallback_size};
     firmware_range_count = 1;
 #ifdef AARCH64_BOOT_UEFI
     if (!b || b->protocol != BOOT_PROTOCOL_UEFI)

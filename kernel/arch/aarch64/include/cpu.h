@@ -118,10 +118,22 @@ static inline void aarch64_enable_pan(void) {
     __asm__ __volatile__("isb" ::: "memory");
 }
 
+#define ARCH_HAS_LOCAL_TLB_FLUSH 1
+
+static inline void arch_tlb_flush_local(void) {
+#ifndef CONFIG_NOMMU
+    __asm__ __volatile__("dsb nshst\n\t"
+                         "tlbi vmalle1\n\t"
+                         "dsb nsh\n\t"
+                         "isb" ::
+                             : "memory");
+#endif
+}
+
 static inline void arch_tlb_flush(void) {
 #ifndef CONFIG_NOMMU
     __asm__ __volatile__("dsb ishst\n\t"
-                         "tlbi vmalle1\n\t"
+                         "tlbi vmalle1is\n\t"
                          "dsb ish\n\t"
                          "isb" ::
                              : "memory");
@@ -323,8 +335,4 @@ static inline int arch_unwind_frames(uint64_t fp,
     return n;
 }
 
-/* Local-only full flush. */
-static inline void arch_tlb_flush_local(void) {
-    arch_tlb_flush();
-}
 #endif
