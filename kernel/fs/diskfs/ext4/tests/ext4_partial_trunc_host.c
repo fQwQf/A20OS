@@ -1,6 +1,6 @@
 /*
  * ext4_partial_trunc_host.c — host end-to-end harness for the shared ext4
- * partial-truncate path (kernel/fs/diskfs/ext4*.c compiled unmodified through
+ * partial-truncate path (kernel/fs/diskfs/ext4/ext4*.c compiled unmodified through
  * the fscompat environment, exactly as the native UFSD backend links them).
  *
  * The harness owns only host glue: an fsio_* implementation over a plain

@@ -8,9 +8,9 @@ A20OS 采用统一的 VFS 架构驱动多类存储后端，涵盖磁盘文件系
 
 覆盖的后端：
 
-- `kernel/fs/diskfs/fat32.c`：FAT32 块设备文件系统
-- `kernel/fs/diskfs/ext4.c`：ext4 块设备文件系统
-- `kernel/fs/diskfs/ramfs.c`：内存文件系统（rootfs、`/dev/shm`、`tmpfs`）
+- `kernel/fs/diskfs/fat32/fat32.c`：FAT32 块设备文件系统
+- `kernel/fs/diskfs/ext4/ext4.c`：ext4 块设备文件系统
+- `kernel/fs/ramfs.c`：内存文件系统（rootfs、`/dev/shm`、`tmpfs`）
 - `kernel/fs/devfs/devfs.c`：设备特殊文件树（`/dev`）
 - `kernel/fs/procfs/procfs.c`：进程 / 合成文件树（`/proc`）
 - `kernel/fs/sysfs.c`：系统对象树（`/sys`）
@@ -44,7 +44,7 @@ A20OS 采用统一的 VFS 架构驱动多类存储后端，涵盖磁盘文件系
 
 ## 3. 各后端矩阵
 
-### 3.1 FAT32（`kernel/fs/diskfs/fat32.c`）
+### 3.1 FAT32（`kernel/fs/diskfs/fat32/fat32.c`）
 
 FAT32 从 virtio-blk block cache 挂载。superblock 由 `fat32_sb_t.lock` 保护。per-inode metadata（mode、uid、gid）保存在按 cluster number 索引的全局 RAM 表 `g_fat32_meta` 中（`fat32.c`）。
 
@@ -84,7 +84,7 @@ FAT32 相对 Linux ABI 的缺口：
 - `st_nlink` 总是 1。
 - 没有 xattr 持久化。
 
-### 3.2 ext4（`kernel/fs/diskfs/ext4.c`）
+### 3.2 ext4（`kernel/fs/diskfs/ext4/ext4.c`）
 
 ext4 从 block cache 挂载，并使用强引用 vnode cache：同一 `(superblock, inode)` 在 cache 中只有一个 live vnode，cache 自身持有引用，lookup 命中时为调用者再取引用。unlink/rmdir/rename-remove 会先把 victim 移出 cache 并标记 unlinked，最后一个外部引用释放后才回收 inode 数据；cache prune 与 unmount 负责释放仍由 cache 独占的引用。
 
@@ -116,7 +116,7 @@ ext4 从 block cache 挂载，并使用强引用 vnode cache：同一 `(superblo
 - 挂载时是否重放不看 `EXT4_FEATURE_INCOMPAT_RECOVER` 一个信号：该位与 superblock 的 free 计数共享同一个 cache page，而该页被打开的事务持有，因此崩溃可能丢掉这个位却留下非空日志。`ext4_journal_log_pending()` 直接读 journal superblock 的 `s_start`，这才是权威判据。
 - 数据块的 checksum 记在 descriptor 的 tag 里，不写进块本身最后 4 字节——那 4 个字节属于文件系统（block bitmap 的校验覆盖它们），把 journal checksum 写进去会在重放时污染 bitmap 并使其与 group descriptor 里的 `bg_block_bitmap_csum` 不一致。
 - 普通 `ext4_vn_rename` 通过一组目录项更新完成，`RENAME_EXCHANGE` 交换两侧 inode；这些更新全部落在同一个 journal 事务里，因此断电原子性等同 Linux ext4 的 ordered 模式。
-- `vfs_fsync` 会先同步共享脏映射和 vnode page cache；ext4 的 `sync_vnode` 随后用 `bcache_sync_scoped` 刷出文件数据、inode table、bitmap、group descriptor 和 superblock 页，深层 extent 或定点数组不足时回退为整个 mount sync（`kernel/fs/vfs/file.c`、`kernel/fs/diskfs/ext4_sync.c`）。
+- `vfs_fsync` 会先同步共享脏映射和 vnode page cache；ext4 的 `sync_vnode` 随后用 `bcache_sync_scoped` 刷出文件数据、inode table、bitmap、group descriptor 和 superblock 页，深层 extent 或定点数组不足时回退为整个 mount sync（`kernel/fs/vfs/file.c`、`kernel/fs/diskfs/ext4/ext4_sync.c`）。
 
 日志模式契约（`ext4_journal.c`）：
 
@@ -133,13 +133,13 @@ ext4 相对 Linux ABI 的缺口：
 - 只支持 fast symlink；更长 target 返回 `-ENAMETOOLONG`（`ext4.c`）。
 - hard link 已实现；`st_nlink` 来自 `i_links_count`（unlink 递减，link 递增）。
 - 挂载时对带 journal 的镜像执行 JBD2 recovery（`EXT4_FEATURE_INCOMPAT_RECOVER` 已在 `unsupported_incompat` 中显式排除，`ext4_journal_recover` 在挂载时运行），recovery 失败则 fail closed 拒绝挂载。日志非空而 recover 标志丢失时同样进入 recovery。
-- 支持的 JBD2 校验和格式是 v3 + `INCOMPAT_64BIT`（与 mke2fs 默认一致）。更旧的 v1/v2 日志**不支持重放或写入**：干净的 v1/v2 镜像可以被**只读**挂载，走的是一条显式降级路径（日志打印 `clean legacy checksum journal; explicit read-only downgrade`），日志非空的旧格式镜像连只读挂载都拒绝。判定逻辑在 `user/svc/jbd2_legacy_policy.rs`；内核构建不链接该 crate，因此 `kernel/fs/diskfs/ext4_journal.c` 里有一份等价实现，两边的条件必须同步。门禁是 `make smoke-ext4-legacy-journal`。
+- 支持的 JBD2 校验和格式是 v3 + `INCOMPAT_64BIT`（与 mke2fs 默认一致）。更旧的 v1/v2 日志**不支持重放或写入**：干净的 v1/v2 镜像可以被**只读**挂载，走的是一条显式降级路径（日志打印 `clean legacy checksum journal; explicit read-only downgrade`），日志非空的旧格式镜像连只读挂载都拒绝。判定逻辑在 `user/svc/jbd2_legacy_policy.rs`；内核构建不链接该 crate，因此 `kernel/fs/diskfs/ext4/ext4_journal.c` 里有一份等价实现，两边的条件必须同步。门禁是 `make smoke-ext4-legacy-journal`。
 - 无日志镜像（`^has_journal`）没有重放路径，但崩溃后仍然可以挂载：`s_state` 缺 `VALID_FS` 且没有 `ERROR_FS` 时，挂载先跑孤儿 recovery 把被打断的 unlink 做完再发布。带 `ERROR_FS` 的镜像仍然拒绝——那表示驱动在上一会话里发现过不可信元数据，挂载期恢复修不了。门禁是 `make smoke-ext4-recovery`（open+unlink → kill → 重启同一张镜像 → inode 被回收、`e2fsck -fn` 干净）。
 - 崩溃一致性由 `make smoke-ext4-journal` 把守：四个注入点各做一次崩溃—重启往返，断言承诺过的写入没丢、没承诺的写入没回来，并在宿主机上用 `e2fsck -fn` 检查崩溃后的镜像和恢复后的镜像都干净。
 - xattr 持久化只做 in-inode：`user.*`、`system.posix_acl_access`、`system.posix_acl_default` 存放在 256 字节 inode 的尾部（`i_extra_isize` 取 mke2fs 的 32，magic 在 `128+extra` 处），布局与 e2fsprogs 一致，`debugfs ea_list` 和 `e2fsck -fn` 都接受。一个 inode 的属性区约 90 字节；放不下时 `setxattr`返回 `ENOSPC`，且不改动已有属性（每次修改都在内存里重建整块属性区再一次性写回，失败不留半写）。**没有外部 EA 块**（`i_file_acl`），所以属性总量超过 inode 尾部空间的文件会失败，而不是换块存储。`trusted.*` / `security.*` 仍走 VFS 的易失表。ACL 只做存储与读回，不做权限判定。
 - mount 时做 fail-closed feature 检查：不支持的 incompat 特性（meta_bg、bigalloc、inline_data、casefold、encryption、MMP）会拒绝挂载，而不是静默误读镜像。
 
-### 3.3 NTFS（`kernel/fs/diskfs/ntfs.c`）
+### 3.3 NTFS（`kernel/fs/diskfs/ntfs/ntfs.c`）
 
 NTFS 从 block cache 挂载，直接解析 MFT（master file table）记录，支持 `$I30` 目录索引（index root + index allocation block）。`ntfs_sb_t` 由 `ntfs_lock` 保护。
 
@@ -174,7 +174,7 @@ NTFS 相对 Linux ABI 的缺口：
 - `$MFT` bitmap 不维护；通过扫描 MFT record 的 in-use flag 找空闲记录。
 - 非 ASCII 文件名变成 `?`。
 
-### 3.4 ISO9660（`kernel/fs/diskfs/isofs.c`）
+### 3.4 ISO9660（`kernel/fs/diskfs/iso9660/isofs.c`）
 
 ISO9660 是只读 CD-ROM 文件系统，从 block cache 挂载。在逻辑块 16 处扫描主卷描述符（PVD），按逻辑块大小（512–4096）读取目录记录；文件数据直接按 extent × block_size + 偏移从 block cache 读取。
 
@@ -200,7 +200,7 @@ ISO9660 相对 Linux ABI 的缺口：
 - 没有 Joliet（补充卷描述符未解析）。
 - 只读；所有 mutation 返回 `-EROFS`。
 
-### 3.5 ramfs（`kernel/fs/diskfs/ramfs.c`）
+### 3.5 ramfs（`kernel/fs/ramfs.c`）
 
 ramfs 是 root filesystem，也是 `/dev/shm` 和显式 `tmpfs`/`ramfs` mount 的后端。它使用单个全局 inode table，每个目录有固定的 `RAMFS_MAX_INODES`（4096）和 `RAMFS_MAX_DIR_ENTRIES`（256）上限。
 

@@ -2671,6 +2671,7 @@ KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
              $(if $(filter-out y,$(CONFIG_XLATOR)),$(filter-out $(KERNEL_DIR)/proc/xlator.c,$(wildcard $(KERNEL_DIR)/proc/*.c)),$(wildcard $(KERNEL_DIR)/proc/*.c)) \
              $(filter-out $(KERNEL_DIR)/fs/rootfs_overlay.c,$(wildcard $(KERNEL_DIR)/fs/*.c)) \
              $(wildcard $(KERNEL_DIR)/fs/*/*.c) \
+             $(wildcard $(KERNEL_DIR)/fs/diskfs/*/*.c) \
              $(wildcard $(KERNEL_DIR)/ipc/*.c) \
              $(wildcard $(KERNEL_DIR)/security/*.c) \
              $(A20_NET_SRC) \
@@ -3412,8 +3413,8 @@ KERNEL_OBJ += $(RUST_NET_SOCKET_OPTIONS_OBJECT)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
 ifeq ($(EXT4_EXTENT_TXN_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/fs/diskfs/ext4.c,$(KERNEL_SRC)),)
-$(error EXT4_EXTENT_TXN_IMPL=rust requires kernel/fs/diskfs/ext4.c in this profile)
+ifeq ($(filter $(KERNEL_DIR)/fs/diskfs/ext4/ext4.c,$(KERNEL_SRC)),)
+$(error EXT4_EXTENT_TXN_IMPL=rust requires kernel/fs/diskfs/ext4/ext4.c in this profile)
 endif
 KERNEL_OBJ += $(RUST_EXT4_EXTENT_TXN_OBJECT)
 endif

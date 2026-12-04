@@ -2,7 +2,7 @@
 #define _FS_LFS_VFS_H
 
 /*
- * littlefs VFS adapter (kernel/fs/diskfs/lfs_vfs.c).  Power-loss resilient
+ * littlefs VFS adapter (kernel/fs/diskfs/littlefs/lfs_vfs.c).  Power-loss resilient
  * embedded filesystem on any block_dev_t-backed bcache; see the adapter
  * header comment for the block-geometry and ino decisions.
  */

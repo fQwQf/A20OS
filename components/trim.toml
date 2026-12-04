@@ -95,7 +95,7 @@ sources = [
     "kernel/proc/signal.c",
     "kernel/proc/cg_cpu.c",
     "kernel/mm/nommu.c",
-    "kernel/fs/diskfs/fat32lite.c",
+    "kernel/fs/diskfs/fat32/fat32lite.c",
 ]
 
 # ---------------------------------------------------------------------------

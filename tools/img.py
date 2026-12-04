@@ -218,7 +218,7 @@ def _crc32c(seed: int, data: bytes) -> int:
     """The reflected Castagnoli polynomial e2fsprogs calls crc32c.
 
     Seeded with 0xffffffff and *not* final-xored, which is what every ext4 and
-    JBD2 checksum on disk is: the code in kernel/fs/diskfs/ext4_journal.c
+    JBD2 checksum on disk is: the code in kernel/fs/diskfs/ext4/ext4_journal.c
     computes the same value, and a mismatch between the two would show up
     immediately as an unreadable superblock.
     """

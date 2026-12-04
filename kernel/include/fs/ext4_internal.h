@@ -7,7 +7,7 @@ struct vfile;
 struct vnode;
 
 /*
- * Internal helpers shared across fs/diskfs/ext4*.c translation units.
+ * Internal helpers shared across fs/diskfs/ext4/ext4*.c translation units.
  * The public on-disk structures and ext4_mount/ext4_unmount live in ext4.h.
  */
 
