@@ -863,6 +863,48 @@ static void virtio_blk_kick_locked(virtio_blk_inst_t *inst) {
     kernel_progress_note_pending(KERNEL_PROGRESS_PENDING_DEVICE);
 }
 
+static int virtio_blk_try_direct_dma(virtio_blk_inst_t *inst, const void *buf,
+                                     size_t bytes, uint64_t *out_dma_addr) {
+#if !defined(CONFIG_DRIVER_MODULE) && !defined(CONFIG_NOMMU)
+    if (!buf || !bytes || !inst || !inst->device || !out_dma_addr)
+        return 0;
+    uintptr_t start = (uintptr_t)buf;
+    uintptr_t end = start + bytes;
+    if (end < start)
+        return 0;
+
+    uintptr_t first_pg = start & ~(uintptr_t)(PAGE_SIZE - 1);
+    size_t off = start - first_pg;
+    pfn_t pfn0 = virt_to_pfn((const void *)first_pg);
+    if (!pfn_valid(pfn0) || (uintptr_t)pfn_to_virt(pfn0) != first_pg)
+        return 0;
+
+    for (size_t i = 1; ; i++) {
+        uintptr_t pg = first_pg + i * PAGE_SIZE;
+        if (pg >= end)
+            break;
+        pfn_t pfn = virt_to_pfn((const void *)pg);
+        if (pfn != pfn0 + (pfn_t)i || !pfn_valid(pfn) ||
+            (uintptr_t)pfn_to_virt(pfn) != pg)
+            return 0;
+    }
+
+    uint64_t mask = dma_get_mask(inst->device);
+    uint64_t pa = (uint64_t)pfn_to_phys(pfn0) + (uint64_t)off;
+    if (pa > mask || bytes - 1 > mask - pa)
+        return 0;
+
+    *out_dma_addr = pa;
+    return 1;
+#else
+    (void)inst;
+    (void)buf;
+    (void)bytes;
+    (void)out_dma_addr;
+    return 0;
+#endif
+}
+
 static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
                                  uint64_t lba, void *buf, size_t sectors,
                                  int write, int flush, int notify) {
@@ -898,22 +940,26 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     req->in_flight_counted = 1;
 
     /*
-     * Every data descriptor points at this slot's driver-owned DMA bounce
-     * allocation.  A caller buffer is arbitrary kernel storage: it may span
-     * discontiguous frames, and a direct-map virtual-to-physical translation
-     * is not a device address on an IOMMU domain.  Bouncing is bounded by
-     * VIRTIO_BLK_BOUNCE_BYTES and is the one path that is valid on both
-     * identity and translated DMA providers.  The caller retains its buffer
-     * only until the synchronous wait returns.
+     * Use direct DMA when the caller buffer lies in physically contiguous
+     * direct-map kernel RAM within the device DMA mask; otherwise fall back to
+     * this slot's contiguous bounce buffer.  Callers wait synchronously until
+     * completion, so both read and write buffers stay pinned for the request.
      */
-    req->direct_dma = 0;
-    req->io_dma_addr = req->dma_addr;
+    uint64_t direct_pa = 0;
     void *io_buf = req->dma_buf;
-    a20_perf_count(A20_PERF_VIRTIO_BLK_BOUNCE_DMAS);
-    a20_perf_add(A20_PERF_VIRTIO_BLK_BOUNCE_BYTES, bytes);
-
-    if (write && !flush)
-        memcpy(req->dma_buf, buf, bytes);
+    if (!flush && virtio_blk_try_direct_dma(inst, buf, bytes, &direct_pa)) {
+        req->direct_dma = 1;
+        req->io_dma_addr = direct_pa;
+        io_buf = buf;
+        a20_perf_count(A20_PERF_VIRTIO_BLK_DIRECT_DMAS);
+    } else {
+        req->direct_dma = 0;
+        req->io_dma_addr = req->dma_addr;
+        a20_perf_count(A20_PERF_VIRTIO_BLK_BOUNCE_DMAS);
+        a20_perf_add(A20_PERF_VIRTIO_BLK_BOUNCE_BYTES, bytes);
+        if (write && !flush)
+            memcpy(req->dma_buf, buf, bytes);
+    }
 
     inst->req_hdr[slot].type     = flush ? VIRTIO_BLK_T_FLUSH
                                          : (write ? VIRTIO_BLK_T_OUT
