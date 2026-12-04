@@ -1434,24 +1434,33 @@ static int devfs_parse_index_prefix(const char **text, unsigned *out)
 
 /* /dev/dri/cardN and /dev/dri/renderD(128+N) both name display class
  * instance N.  This is the Linux-facing spelling of a registry that already
- * carries any number of GPUs; no singleton node has to exist in the table. */
+ * carries any number of GPUs; no singleton node has to exist in the table.
+ *
+ * The display class publication carries the framebuffer's devt (major 13),
+ * but a DRM node must expose the DRM major/minor: libdrm derives
+ * /sys/dev/char/<maj>:<min> from fstat() and rejects anything else. */
+#define DEVFS_DRM_MAJOR 226U
 static int devfs_lookup_dri(vnode_t *dir, const char *name, vnode_t **out)
 {
     unsigned index;
+    unsigned minor;
     if (strncmp(name, "card", 4) == 0) {
         if (devfs_parse_index(name + 4, &index) < 0)
             return -ENOENT;
+        minor = index;
     } else if (strncmp(name, "renderD", 7) == 0) {
         if (devfs_parse_index(name + 7, &index) < 0 || index < 128U)
             return -ENOENT;
         index -= 128U;
+        minor = 128U + index;
     } else {
         return -ENOENT;
     }
     class_device_t *cdev = class_device_get_by_index(DEV_CLASS_DISPLAY, index);
     if (!cdev)
         return -ENOENT;
-    return devfs_class_vnode_named(dir, cdev, DEVFS_DRM, 0660, name, 0, out);
+    return devfs_class_vnode_named(dir, cdev, DEVFS_DRM, 0660, name,
+                                   devnum_make(DEVFS_DRM_MAJOR, minor), out);
 }
 
 /* ALSA card N is audio class instance N.  controlCN and pcmCNDMp/c are

@@ -196,6 +196,22 @@ static int sysfs_gpu_path_at(unsigned index, char *buf, size_t size,
     return n >= 0 && (size_t)n < size ? n : -ENAMETOOLONG;
 }
 
+/* The /sys/devices/<root>/<gpu> path is the default GPU reached without
+ * going through a DRM node.  Its "drm" child must still report the DRM
+ * minor of that display class instance; otherwise the unset loop_idx (-1)
+ * surfaces as card127 / renderD255 in readdir and readlink below it. */
+static int sysfs_gpu_index_by_name(const char *root, const char *name)
+{
+    for (unsigned index = 0;; index++) {
+        char candidate_root[32], candidate_name[64];
+        if (sysfs_gpu_names_at(index, candidate_root, sizeof(candidate_root),
+                               candidate_name, sizeof(candidate_name)) < 0)
+            return -1;
+        if (!strcmp(candidate_root, root) && !strcmp(candidate_name, name))
+            return (int)index;
+    }
+}
+
 /* DRM card numbering is the display class index: cardN is class instance N,
  * renderD(128+N) is its render node.  No table of singleton names exists, so
  * a second GPU appears without editing sysfs. */
@@ -711,6 +727,9 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
     } else if (dm->type == SF_GPU_ROOT && gpu_pci >= 0 &&
                strcmp(name, gpu_name) == 0) {
         child_type = SF_DEV_CHAR_DEVICE;
+        int index = sysfs_gpu_index_by_name(gpu_root, gpu_name);
+        if (index >= 0)
+            child_idx = (DRM_MAJOR << 8) | index;
     } else if (dm->type == SF_DEVICES_VIRTUAL) {
         uint32_t ct = sysfs_class_type_by_subsystem(name);
         if (ct == DEV_CLASS_NONE)
