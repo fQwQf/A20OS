@@ -2826,10 +2826,9 @@ void mm_pt_retire_table(mm_struct_t *mm, pte_t *table, int level)
     r->next = mm->pt_retire;
     mm->pt_retire = r;
     spin_unlock_irqrestore(&mm->pt_retire_lock, flags);
-
-    /* Reclaim straight away when nobody is traversing; otherwise the next
-     * retire, or the teardown drain, will pick it up. */
-    mm_pt_retire_drain(mm);
+    /* Caller drains mm->pt_retire after TLB shootdown + pt_readers == 0 so a
+     * sibling CPU's hardware PDE/paging-structure cache cannot still reference
+     * a retired page-table frame after reuse. */
 }
 
 void mm_pt_mark_stale_recursive(pte_t *table, int level)

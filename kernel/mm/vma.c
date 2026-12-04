@@ -710,8 +710,81 @@ page_cache_page_t *mm_file_cache_mapping_get(mm_seg_t *vma, vaddr_t va,
     return NULL;
 }
 
+static vaddr_t vma_round_up_checked(vaddr_t v, size_t align)
+{
+    if (align <= PAGE_SIZE)
+        return v;
+    vaddr_t rem = v & (vaddr_t)(align - 1);
+    if (!rem)
+        return v;
+    vaddr_t add = (vaddr_t)align - rem;
+    if (v > ~(vaddr_t)0 - add)
+        return 0;
+    return v + add;
+}
+
+static vaddr_t mm_find_gap_scan(mm_struct_t *mm, vaddr_t hint, size_t len,
+                                size_t align)
+{
+    vaddr_t cursor = vma_round_up_checked(hint, align);
+    if (!cursor || cursor > USER_VA_LIMIT || len > USER_VA_LIMIT - cursor)
+        return 0;
+
+    if (mm->seg_index_state == MM_SEG_INDEX_VALID) {
+        mm_seg_t **slots = mm_seg_index_slots(mm);
+        size_t low = 0;
+        size_t high = mm->seg_index_count;
+        while (low < high) {
+            size_t mid = low + (high - low) / 2;
+            if (slots[mid]->end <= cursor)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        for (size_t i = low; i < mm->seg_index_count; i++) {
+            mm_seg_t *v = slots[i];
+            if (v->start >= cursor && v->start - cursor >= len)
+                return cursor;
+            if (v->end > cursor) {
+                cursor = vma_round_up_checked(v->end, align);
+                if (!cursor || cursor > USER_VA_LIMIT ||
+                    len > USER_VA_LIMIT - cursor)
+                    return 0;
+            }
+        }
+        return cursor;
+    }
+
+    mm_seg_t *v = mm->mmap;
+    while (v && v->end <= cursor)
+        v = v->next;
+    for (; v; v = v->next) {
+        if (v->start >= cursor && v->start - cursor >= len)
+            return cursor;
+        if (v->end > cursor) {
+            cursor = vma_round_up_checked(v->end, align);
+            if (!cursor || cursor > USER_VA_LIMIT ||
+                len > USER_VA_LIMIT - cursor)
+                return 0;
+        }
+    }
+    return cursor;
+}
+
 vaddr_t mm_find_gap(mm_struct_t *mm, vaddr_t hint, size_t len) {
-    return (vaddr_t)a20_vma_find_gap_rust(mm ? mm->mmap : NULL, hint, len);
+    if (!mm)
+        return hint;
+    if (!len)
+        return (vaddr_t)a20_vma_find_gap_rust(mm->mmap, hint, len);
+#if !defined(CONFIG_NOMMU) && !defined(ARCH_NO_PMD_LEAF)
+    if (len >= PMD_SIZE) {
+        vaddr_t aligned = mm_find_gap_scan(mm, hint, len, PMD_SIZE);
+        if (aligned)
+            return aligned;
+    }
+#endif
+    vaddr_t found = mm_find_gap_scan(mm, hint, len, PAGE_SIZE);
+    return found ? found : hint;
 }
 
 mm_seg_t *mm_first_vma_ending_after(mm_struct_t *mm, vaddr_t addr)
@@ -787,7 +860,7 @@ void vma_put(mm_struct_t *mm, mm_seg_t *vma)
 
     uint64_t flags = spin_lock_irqsave(&mm->vma_ref_lock);
     vma->deferred_next = mm->deferred_vma;
-    mm->deferred_vma = vma;
+    __atomic_store_n(&mm->deferred_vma, vma, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&mm->vma_ref_lock, flags);
 }
 
@@ -825,15 +898,17 @@ void mm_seg_release_defer(mm_seg_t *s)
 
     uint64_t flags = spin_lock_irqsave(&g_seg_release_lock);
     s->deferred_next = g_seg_release_pending;
-    g_seg_release_pending = s;
+    __atomic_store_n(&g_seg_release_pending, s, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_seg_release_lock, flags);
 }
 
 static void mm_seg_release_drain(void)
 {
+    if (!__atomic_load_n(&g_seg_release_pending, __ATOMIC_ACQUIRE))
+        return;
     uint64_t flags = spin_lock_irqsave(&g_seg_release_lock);
     mm_seg_t *v = g_seg_release_pending;
-    g_seg_release_pending = NULL;
+    __atomic_store_n(&g_seg_release_pending, NULL, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_seg_release_lock, flags);
 
     while (v) {
@@ -856,10 +931,13 @@ void mm_vma_flush_deferred(mm_struct_t *mm)
      * private to this flusher; potentially sleeping vma_release() work stays
      * outside the spinlock.
      */
-    uint64_t flags = spin_lock_irqsave(&mm->vma_ref_lock);
-    mm_seg_t *v = mm->deferred_vma;
-    mm->deferred_vma = NULL;
-    spin_unlock_irqrestore(&mm->vma_ref_lock, flags);
+    mm_seg_t *v = NULL;
+    if (__atomic_load_n(&mm->deferred_vma, __ATOMIC_ACQUIRE)) {
+        uint64_t flags = spin_lock_irqsave(&mm->vma_ref_lock);
+        v = mm->deferred_vma;
+        __atomic_store_n(&mm->deferred_vma, NULL, __ATOMIC_RELEASE);
+        spin_unlock_irqrestore(&mm->vma_ref_lock, flags);
+    }
 
     while (v) {
         mm_seg_t *next = v->deferred_next;
