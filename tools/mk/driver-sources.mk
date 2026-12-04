@@ -69,6 +69,7 @@ EMBEDDED_DEVICE_DRIVER_SRCS := \
     $(KERNEL_DIR)/drivers/block/sdhci_core.c \
     $(KERNEL_DIR)/drivers/block/virtio_blk.c \
     $(KERNEL_DIR)/drivers/block/virtio_scsi.c \
+    $(KERNEL_DIR)/drivers/char/virtio_console.c \
     $(KERNEL_DIR)/drivers/i2c/i2c-designware.c \
     $(KERNEL_DIR)/drivers/hid/i2c-hid.c \
     $(KERNEL_DIR)/drivers/net/e1000.c \
