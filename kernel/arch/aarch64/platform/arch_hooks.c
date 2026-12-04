@@ -6,6 +6,10 @@
 
 #include "abi/linux/ptrace_layout.h"
 #include "proc/debug_regs.h"
+#include "core/errno.h"
+#include "proc/proc.h"
+#include "proc/proc_internal.h"
+#include "trap_frame.h"
 
 int arch_drv_mmio_window_ok(uintptr_t phys, size_t size)
 {
@@ -42,14 +46,37 @@ void linux_arch_fpregs_export(const proc_debug_regs_t *in, unsigned long *out)
 {
     for (int i = 0; i < 64; i++)
         out[i] = in->fp[i];
-    out[64] = 0; /* fpsr */
-    out[65] = 0; /* fpcr */
+    out[64] = (uint32_t)(in->fcsr >> 32); /* fpsr */
+    out[65] = (uint32_t)in->fcsr;         /* fpcr */
 }
 
 void linux_arch_fpregs_import(proc_debug_regs_t *in, const unsigned long *r)
 {
     for (int i = 0; i < 64; i++)
         in->fp[i] = r[i];
+    in->fcsr = ((uint64_t)(uint32_t)r[65]) |
+               (((uint64_t)(uint32_t)r[64]) << 32);
+}
+
+int arch_ckpt_validate_regs(const proc_debug_regs_t *regs)
+{
+    if (!regs)
+        return -EINVAL;
+    /* AArch64 TPIDR_EL0 (regs[31]) is an unprivileged 64-bit EL0 register never
+     * dereferenced by hardware/kernel and may legitimately hold tagged pointers
+     * or arbitrary 64-bit runtime cookies >= USER_VA_LIMIT. */
+    if (regs->pc >= USER_VA_LIMIT || regs->sp >= USER_VA_LIMIT)
+        return -ENOEXEC;
+    return 0;
+}
+
+void arch_ckpt_restore_task_extra(task_t *t, trap_context_t *trap,
+                                  const proc_debug_regs_t *regs)
+{
+    (void)t;
+    (void)regs;
+    if (trap)
+        trap->spsr &= 0xf0000000UL;
 }
 
 int linux_arch_has_peekuser(void) { return 0; }

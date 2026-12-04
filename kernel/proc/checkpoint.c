@@ -13,14 +13,20 @@
 #include "core/string.h"
 #include "core/timer.h"
 #include "fs/fdtable.h"
+#include "fs/page_cache.h"
 #include "fs/vfs.h"
+#include "mm/mm.h"
 #include "mm/process_vm.h"
 #include "mm/slab.h"
+#if defined(CONFIG_SWAP) && !defined(CONFIG_NOMMU)
+#include "mm/swap.h"
+#endif
 #include "mm/vm.h"
 #include "proc/debug.h"
 #include "proc/pidns.h"
 #include "proc/proc.h"
 #include "proc/proc_internal.h"
+#include "proc/signal.h"
 
 #define CKPT_FREEZE_TIMEOUT_TICKS (5ULL * TICKS_PER_SEC)
 #define CKPT_MAX_VMA  256
@@ -40,6 +46,13 @@ static int ckpt_write_full(int fd, const void *buf, size_t len)
     return 0;
 }
 
+__attribute__((weak)) void arch_ckpt_capture_task_extra(const task_t *t,
+                                                        proc_debug_regs_t *regs)
+{
+    (void)t;
+    (void)regs;
+}
+
 static task_t *ckpt_freeze(int pid, int *err)
 {
     task_t *cur = proc_current();
@@ -48,7 +61,7 @@ static task_t *ckpt_freeze(int pid, int *err)
         *err = -EINVAL;
         return NULL;
     }
-    int rc = proc_debug_attach(pid);
+    int rc = proc_debug_seize(pid);
     if (rc < 0) {
         *err = rc;
         return NULL;
@@ -68,13 +81,17 @@ static task_t *ckpt_freeze(int pid, int *err)
     uint64_t start = timer_get_ticks();
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&t->park_lock);
-        int stopped = t->ptrace_stop_active && t->state == PROC_STOPPED;
+        int stopped = t->ptrace_stop_active &&
+                      t->state == PROC_STOPPED &&
+                      !__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) &&
+                      !__atomic_load_n(&t->dispatching, __ATOMIC_ACQUIRE);
         spin_unlock_irqrestore(&t->park_lock, flags);
         if (stopped)
             return t;
         if (timer_get_ticks() - start > CKPT_FREEZE_TIMEOUT_TICKS) {
-            proc_put(t);
             proc_debug_detach(pid, 0);
+            (void)signal_send_task(t, SIGCONT);
+            proc_put(t);
             *err = -ETIMEDOUT;
             return NULL;
         }
@@ -89,9 +106,17 @@ static void ckpt_thaw(int pid, task_t *t)
     proc_put(t);
 }
 
-static int ckpt_snapshot_vmas(task_t *t, a20_ckpt_vma_t **out, uint32_t *nr_out)
+typedef struct {
+    vfile_t *file;           /* extra vfile_get() ref for VM_FILE, else NULL */
+    uint64_t backing_offset; /* VMA's backing_offset into file */
+} ckpt_vma_backing_t;
+
+static int ckpt_snapshot_vmas(task_t *t, a20_ckpt_vma_t **out,
+                              ckpt_vma_backing_t **backing_out,
+                              uint32_t *nr_out)
 {
     *out = NULL;
+    *backing_out = NULL;
     *nr_out = 0;
     /* The target is frozen at a ptrace stop and we hold a task reference, so
      * its mm is stable for the duration. */
@@ -100,8 +125,13 @@ static int ckpt_snapshot_vmas(task_t *t, a20_ckpt_vma_t **out, uint32_t *nr_out)
         return -ESRCH;
     a20_ckpt_vma_t *snap =
         (a20_ckpt_vma_t *)kmalloc(sizeof(*snap) * CKPT_MAX_VMA);
-    if (!snap)
+    ckpt_vma_backing_t *backing =
+        (ckpt_vma_backing_t *)kcalloc(CKPT_MAX_VMA, sizeof(*backing));
+    if (!snap || !backing) {
+        kfree(backing);
+        kfree(snap);
         return -ENOMEM;
+    }
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     uint32_t n = 0;
     int rc = 0;
@@ -127,18 +157,25 @@ static int ckpt_snapshot_vmas(task_t *t, a20_ckpt_vma_t **out, uint32_t *nr_out)
         snap[n].end = vma->end;
         snap[n].vm_flags = vma->vm_flags;
         snap[n].data_offset = 0; /* filled by the writer */
+        if ((vma->vm_flags & VM_FILE) && vma->file) {
+            vfile_get(vma->file);
+            backing[n].file = vma->file;
+            backing[n].backing_offset = vma->backing_offset;
+        }
         n++;
     }
     spin_unlock_irqrestore(&mm->lock, flags);
-    if (rc < 0) {
+    if (rc < 0 || !n) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (backing[i].file)
+                vfs_put_file(backing[i].file);
+        }
+        kfree(backing);
         kfree(snap);
-        return rc;
-    }
-    if (!n) {
-        kfree(snap);
-        return -ENOEXEC;
+        return rc < 0 ? rc : -ENOEXEC;
     }
     *out = snap;
+    *backing_out = backing;
     *nr_out = n;
     return 0;
 }
@@ -213,8 +250,61 @@ static int ckpt_snapshot_fds(task_t *t, a20_ckpt_fd_t **out, uint32_t *nr_out,
     return 0;
 }
 
+static int ckpt_read_unfaulted_page(task_t *t, const a20_ckpt_vma_t *vma,
+                                    const ckpt_vma_backing_t *backing,
+                                    uint64_t va, uint8_t *page)
+{
+    (void)t;
+    memset(page, 0, PAGE_SIZE);
+#if defined(CONFIG_SWAP) && !defined(CONFIG_NOMMU)
+    mm_struct_t *mm = t->mm;
+    swap_entry_t swp = 0;
+    int has_swp = 0;
+    if (mm && mm->pgdir) {
+        uint64_t iflags = spin_lock_irqsave(&mm->lock);
+        pte_t *pte = pt_lookup_leaf(mm->pgdir, (vaddr_t)va, NULL, NULL, NULL);
+        if (pte && pte_is_swap(*pte)) {
+            swp = pte_to_swp_entry(*pte);
+            if (swap_duplicate(swp) == 0)
+                has_swp = 1;
+        }
+        spin_unlock_irqrestore(&mm->lock, iflags);
+    }
+    if (has_swp) {
+        int sr = swap_read_page(swp, page);
+        swap_free(swp);
+        return sr < 0 ? sr : 0;
+    }
+#endif
+    if ((vma->vm_flags & VM_FILE) && backing && backing->file &&
+        backing->file->vnode &&
+        backing->file->vnode->type == VFS_FT_REGULAR) {
+        vfile_t *vf = backing->file;
+        uint64_t file_pos = backing->backing_offset + (va - vma->start);
+        uint64_t fsize = (uint64_t)vf->vnode->size;
+        if (file_pos < fsize) {
+            size_t pos = (size_t)file_pos;
+            size_t want = PAGE_SIZE;
+            if (fsize - file_pos < want)
+                want = (size_t)(fsize - file_pos);
+            int r = page_cache_read_vfile(vf, (char *)page, want, &pos);
+            if (r == -ENOSYS && vf->vnode->ops && vf->vnode->ops->readpage &&
+                (file_pos & (PAGE_SIZE - 1)) == 0) {
+                r = vf->vnode->ops->readpage(vf->vnode,
+                                             file_pos / PAGE_SIZE,
+                                             page, PAGE_SIZE);
+            }
+            if (r < 0)
+                return r;
+        }
+    }
+    return 0;
+}
+
 static int ckpt_write_vma_data(int out_fd, task_t *t,
-                               const a20_ckpt_vma_t *vma, uint64_t *offset)
+                               const a20_ckpt_vma_t *vma,
+                               const ckpt_vma_backing_t *backing,
+                               uint64_t *offset)
 {
     uint8_t *page = (uint8_t *)kmalloc(PAGE_SIZE);
     if (!page)
@@ -223,8 +313,11 @@ static int ckpt_write_vma_data(int out_fd, task_t *t,
     for (uint64_t va = vma->start; va < vma->end; va += PAGE_SIZE) {
         long n = process_vm_read_kernel(t, (const void *)(uintptr_t)va, page,
                                         PAGE_SIZE);
-        if (n != (long)PAGE_SIZE)
-            memset(page, 0, PAGE_SIZE); /* sparse, never-touched page */
+        if (n != (long)PAGE_SIZE) {
+            rc = ckpt_read_unfaulted_page(t, vma, backing, va, page);
+            if (rc < 0)
+                break;
+        }
         rc = ckpt_write_full(out_fd, page, PAGE_SIZE);
         if (rc < 0)
             break;
@@ -252,18 +345,20 @@ int proc_ckpt_checkpoint(int pid, int out_fd, uint32_t flags)
     }
     proc_debug_regs_t regs;
     a20_ckpt_vma_t *vmas = NULL;
+    ckpt_vma_backing_t *vma_backings = NULL;
     a20_ckpt_fd_t *fds = NULL;
     uint32_t nr_vma = 0, nr_fd = 0;
 
     rc = proc_debug_getregs(pid, &regs);
     if (rc < 0)
         goto out;
+    arch_ckpt_capture_task_extra(t, &regs);
     /* v1 scope: single-threaded tasks only. */
     if (t->tg_leader != t || t->tg_next) {
         rc = -EOPNOTSUPP;
         goto out;
     }
-    rc = ckpt_snapshot_vmas(t, &vmas, &nr_vma);
+    rc = ckpt_snapshot_vmas(t, &vmas, &vma_backings, &nr_vma);
     if (rc < 0)
         goto out;
     rc = ckpt_snapshot_fds(t, &fds, &nr_fd, flags);
@@ -309,7 +404,7 @@ int proc_ckpt_checkpoint(int pid, int out_fd, uint32_t flags)
 
     for (uint32_t i = 0; i < nr_vma && rc == 0; i++) {
         uint64_t cur = vmas[i].data_offset;
-        rc = ckpt_write_vma_data(out_fd, t, &vmas[i], &cur);
+        rc = ckpt_write_vma_data(out_fd, t, &vmas[i], &vma_backings[i], &cur);
     }
 
 out:
@@ -322,6 +417,13 @@ out:
         /* No RESUME: leave the target frozen and attached; the caller is
          * expected to proceed to kexec (or thaw it explicitly). */
         proc_put(t);
+    }
+    if (vma_backings) {
+        for (uint32_t i = 0; i < nr_vma; i++) {
+            if (vma_backings[i].file)
+                vfs_put_file(vma_backings[i].file);
+        }
+        kfree(vma_backings);
     }
     kfree(vmas);
     kfree(fds);

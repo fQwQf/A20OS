@@ -8,8 +8,12 @@
 
 #include "abi/linux/ptrace_layout.h"
 #include "proc/debug_regs.h"
+#include "core/errno.h"
 #include "core/stdio.h"
 #include "core/string.h"
+#include "proc/proc.h"
+#include "proc/proc_internal.h"
+#include "trap_frame.h"
 
 int arch_cpuinfo_fields(char *buf, size_t size)
 {
@@ -173,6 +177,67 @@ unsigned long linux_arch_user_offset(int field)
     case LINUX_USER_OFFSET_GS_BASE:  return 22 * sizeof(unsigned long);
     default:                         return 0;
     }
+}
+
+void arch_ckpt_capture_task_extra(const task_t *t, proc_debug_regs_t *regs)
+{
+    if (!t || !regs)
+        return;
+    regs->regs[16] = t->ptrace_saved_ctx.cs;
+    regs->regs[17] = t->ptrace_saved_ctx.ss;
+    regs->regs[18] = t->arch_tls_fs_base;
+    regs->regs[19] = t->arch_tls_gs_base;
+    if (t->kstack_base) {
+        const task_context_t *base =
+            arch_task_context_base(t->kstack_base, 0, NULL);
+        memcpy(regs->fp, base->fpu, 512);
+        regs->fcsr = 1;
+    }
+}
+
+int arch_ckpt_validate_regs(const proc_debug_regs_t *regs)
+{
+    if (!regs)
+        return -EINVAL;
+    if (regs->pc >= USER_VA_LIMIT || regs->sp >= USER_VA_LIMIT ||
+        regs->regs[18] >= USER_VA_LIMIT || regs->regs[19] >= USER_VA_LIMIT)
+        return -ENOEXEC;
+    if (regs->fcsr != 0) {
+        uint32_t mxcsr = 0;
+        memcpy(&mxcsr, (const uint8_t *)regs->fp + 24, sizeof(mxcsr));
+        if (mxcsr & ~0xffbfU)
+            return -ENOEXEC;
+    }
+    return 0;
+}
+
+void arch_ckpt_restore_task_extra(task_t *t, trap_context_t *trap,
+                                  const proc_debug_regs_t *regs)
+{
+    if (!t || !trap || !regs)
+        return;
+    trap->rflags = (trap->rflags & 0x00240dd5UL) | 0x202UL;
+    uint8_t fpu_buf[512] __attribute__((aligned(16)));
+    if (regs->fcsr != 0) {
+        memcpy(fpu_buf, regs->fp, 512);
+    } else {
+        memset(fpu_buf, 0, sizeof(fpu_buf));
+        uint16_t fcw = 0x037F;
+        uint32_t mxcsr = 0x1F80;
+        memcpy(fpu_buf + 0, &fcw, sizeof(fcw));
+        memcpy(fpu_buf + 24, &mxcsr, sizeof(mxcsr));
+    }
+    int irqs = arch_irqs_enabled();
+    arch_local_irq_disable();
+    uint64_t fs = regs->regs[18];
+    uint64_t gs = regs->regs[19];
+    trap->user_fs_base = t->arch_tls_fs_base = fs;
+    trap->user_gs_base = t->arch_tls_gs_base = gs;
+    arch_write_user_fs_base(fs);
+    arch_write_user_gs_base(gs);
+    __asm__ __volatile__("fxrstor64 (%0)" :: "r"(fpu_buf) : "memory");
+    if (irqs)
+        arch_local_irq_enable();
 }
 
 void arch_run_platform_selftests(void) {
