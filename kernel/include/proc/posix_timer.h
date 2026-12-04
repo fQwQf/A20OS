@@ -2,6 +2,7 @@
 #define _PROC_POSIX_TIMER_H
 
 #include <stdint.h>
+#include "proc/usage.h"
 
 /*
  * Kernel-internal POSIX interval-timer table (kernel/proc/timer_posix.c).
@@ -44,9 +45,8 @@ void posix_timer_tick(void);
  * posix_itimer_cpu_tick() is invoked from the scheduler tick accounting
  * site for the current task.  value/interval are in scheduler accounting
  * ticks (nominal 100 Hz), the unit of task->utime_ticks/stime_ticks. */
-int  posix_itimer_set(task_t *t, int which, uint64_t value_ticks,
-                      uint64_t interval_ticks);
-int  posix_itimer_get(task_t *t, int which, uint64_t out[2]);
-void posix_itimer_cpu_tick(task_t *cur);
+int posix_itimer_exchange(task_t *t, int which, const proc_cpu_itimer_t *next,
+                          proc_cpu_itimer_t *old);
+void posix_itimer_cpu_tick(task_t *cur, int from_user);
 
 #endif /* _PROC_POSIX_TIMER_H */

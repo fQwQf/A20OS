@@ -12,14 +12,6 @@
 #define __WNOTHREAD 0x20000000
 
 /* WAIT4_COMMON_BEGIN */
-static void wait_accumulate_child_time(task_t *parent, task_t *child)
-{
-    if (!parent || !child)
-        return;
-    parent->child_utime += child->total_time;
-    parent->child_stime += child->stime_ticks;
-}
-
 static int wait_task_tgid(task_t *t)
 {
     return t ? (t->tgid > 0 ? t->tgid : t->pid) : -1;
@@ -63,6 +55,7 @@ typedef struct wait4_adapter {
     task_t *self;    /* waiting task; proc_current() for the whole call */
     int *status;     /* the waiter's status slot, may be NULL */
     int options;
+    proc_usage_t *usage;
     task_t *single_target; /* pinned for the whole controller call */
     proc_wait_token_t token;
 } wait4_adapter_t;
@@ -162,13 +155,34 @@ static int wait4_adapter_is_current_any_cpu(void *context, void *child)
     return active;
 }
 
+/* The controller holds tasklist_lock across selection, snapshot and detach.
+ * A native wait on a member of the same group reports just that thread. */
+static void wait_collect_usage(wait4_adapter_t *a, task_t *child, int reaping)
+{
+    if (child->tg_leader && child->tg_leader != child) {
+        if (a->usage)
+            proc_thread_usage(child, a->usage);
+        return;
+    }
+    if (!a->usage && !reaping)
+        return;
+    proc_usage_t self, children;
+    proc_group_usage_locked(child, &self, &children);
+    proc_usage_add(&self, &children);
+    if (a->usage)
+        *a->usage = self;
+    if (reaping) {
+        task_t *parent = a->self->tg_leader ? a->self->tg_leader : a->self;
+        proc_usage_add(&parent->children_usage, &self);
+    }
+}
+
 /* Runs under the child's park_lock: samples the exit code and takes the pin
  * (proc_get, like the C reference) only when the controller asked for one.
  * The WNOWAIT report path never pins, so it cannot fail on a reference. */
 static void *wait4_adapter_reap_pin(void *context, void *child_ptr,
                                     int32_t want_pin, int32_t *exit_code_out)
 {
-    (void)context;
     task_t *child = child_ptr;
     uint64_t cf = spin_lock_irqsave(&child->park_lock);
     int code = __atomic_load_n(&child->exit_code, __ATOMIC_ACQUIRE);
@@ -176,6 +190,8 @@ static void *wait4_adapter_reap_pin(void *context, void *child_ptr,
         *exit_code_out = code;
     task_t *pin = want_pin ? proc_get(child) : child;
     spin_unlock_irqrestore(&child->park_lock, cf);
+    if (pin)
+        wait_collect_usage(context, child, want_pin);
     return pin;
 }
 
@@ -187,8 +203,7 @@ static void wait4_adapter_reap_detach(void *context, void *child)
 
 static void wait4_adapter_reap_release(void *context, void *child)
 {
-    wait4_adapter_t *a = context;
-    wait_accumulate_child_time(a->self, child);
+    (void)context;
     proc_destroy_task(child);
     proc_put(child);
 }
@@ -217,6 +232,8 @@ static int wait4_adapter_report_take(void *context, void *child_ptr,
     if (action & WAIT4_REPORT_CLEAR_CONT)
         child->continue_report_pending = 0;
     spin_unlock_irqrestore(&child->park_lock, cf);
+    if (action & (WAIT4_REPORT_STOP | WAIT4_REPORT_CONT))
+        wait_collect_usage(a, child, 0);
     return action;
 }
 
@@ -261,8 +278,8 @@ static void wait4_adapter_park_clear(void *context)
     spin_unlock_irqrestore(&t->park_lock, pf2);
 }
 
-static int proc_wait4_internal(int pid, task_t *target_task, int *status,
-                               int options)
+int proc_wait4_usage(int pid, task_t *target_task, int *status, int options,
+                     proc_usage_t *usage)
 {
     /* PID lookup pins identity across sleep and concurrent reap. pidfd callers
      * already supply a pin. The controller still checks the parent/thread
@@ -273,6 +290,7 @@ static int proc_wait4_internal(int pid, task_t *target_task, int *status,
     wait4_adapter_t adapter = {
         .self = proc_current(),
         .status = status,
+        .usage = usage,
         .options = options,
         .single_target = target_task ? target_task : lookup,
         .token = { .task = NULL, .seq = 0, .prepare_error = 0 },
@@ -307,7 +325,7 @@ static int proc_wait4_internal(int pid, task_t *target_task, int *status,
 
 int proc_wait4(int pid, int *status, int options)
 {
-    return proc_wait4_internal(pid, NULL, status, options);
+    return proc_wait4_usage(pid, NULL, status, options, NULL);
 }
 
 /* @target_task is pinned by the caller for the full wait. Matching by pointer
@@ -317,7 +335,7 @@ int proc_wait4_task(task_t *target_task, int *status, int options)
 {
     if (!target_task)
         return -ESRCH;
-    return proc_wait4_internal(-1, target_task, status, options);
+    return proc_wait4_usage(-1, target_task, status, options, NULL);
 }
 
 int proc_wait(int *status)

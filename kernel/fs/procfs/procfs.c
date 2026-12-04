@@ -186,7 +186,9 @@ _Static_assert(PF_SELF == A20_PF_SELF, "pf_type mirror drifted: PF_SELF");
 _Static_assert(PF_FSTYPE == A20_PF_FSTYPE, "pf_type mirror drifted: PF_FSTYPE");
 _Static_assert(PF_SWAPS == A20_PF_SWAPS, "pf_type mirror drifted: PF_SWAPS");
 _Static_assert(PF_SYSRQ_TRIGGER == A20_PF_SYSRQ_TRIGGER, "pf_type mirror drifted: PF_SYSRQ_TRIGGER");
-_Static_assert(A20_PF_TYPE_COUNT == PF_A20_OBSERVABILITY + 1, "pf_type count drifted");
+_Static_assert(PF_TID_STAT == A20_PF_TID_STAT && PF_TID_STATUS == A20_PF_TID_STATUS,
+               "thread stat type drifted");
+_Static_assert(A20_PF_TYPE_COUNT == PF_TID_STATUS + 1, "pf_type count drifted");
 _Static_assert(S_IFLNK == 0120000 && S_IFDIR == 0040000 && S_IFREG == 0100000,
                "mode-bit mirror drifted");
 
@@ -294,7 +296,8 @@ static procfs_meta_t *procfs_meta_create(pf_type_t type, int pid, int fd) {
     int real_pid = pid;
     if (pid == -1) {
         task_t *cur = proc_current();
-        real_pid = cur ? cur->pid : 0;
+        real_pid = (type == PF_PID_STAT || type == PF_PID_STATUS) ?
+                   proc_task_tgid(cur) : (cur ? cur->pid : 0);
     }
     /* The length/capacity policy is owned by procfs_node_state.rs. */
     {
@@ -357,7 +360,8 @@ static procfs_priv_t *procfs_priv_create(pf_type_t type, int pid, int fd, int fl
     int real_pid = pid;
     if (pid == -1) {
         task_t *cur = proc_current();
-        real_pid = cur ? cur->pid : 0;
+        real_pid = (type == PF_PID_STAT || type == PF_PID_STATUS) ?
+                   proc_task_tgid(cur) : (cur ? cur->pid : 0);
     }
     p->pid = real_pid;
     int write_only_diag = (flags & O_ACCMODE) == O_WRONLY &&
@@ -1763,7 +1767,8 @@ static int procfs_freaddir(vfile_t *vf, void *dirp, size_t count) {
 
     const char **entries = root_entries;
     int is_root = (p && p->type == PF_ROOT && p->pid == 0);
-    if (p && p->type == PF_ROOT && (p->pid > 0 || p->pid == -1))
+    if (p && (p->type == PF_ROOT || p->type == PF_THREAD_SELF) &&
+        (p->pid > 0 || p->pid == -1))
         entries = pid_entries;
     else if (p && p->type == PF_SYS)
         entries = sys_entries;

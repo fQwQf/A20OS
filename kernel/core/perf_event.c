@@ -40,174 +40,88 @@ typedef struct a20_perf_event {
     uint64_t config;
     uint64_t read_format;
     uint64_t id;
-    int pid;              /* target pid, -1 = system-wide */
+    task_t *target;       /* pinned for the lifetime of the event */
     int cpu;
     int disabled;
     uint64_t sample_period;
     uint64_t base_count;
     uint64_t base_enabled;
-    uint64_t base_running;
     uint64_t enabled_start;
     uint64_t count_start;
 } a20_perf_event_t;
 
 static uint64_t g_perf_next_id = 1;
 
-static uint64_t perf_source_value(a20_perf_event_t *ev, int *alive)
+static int perf_clock_event(const a20_perf_event_t *ev)
 {
-    *alive = 1;
+    return ev->config == PERF_COUNT_SW_TASK_CLOCK || ev->config == PERF_COUNT_SW_CPU_CLOCK;
+}
+
+static uint64_t perf_source_value(a20_perf_event_t *ev)
+{
+    task_t *t = ev->target;
     switch (ev->config) {
     case PERF_COUNT_SW_CPU_CLOCK:
     case PERF_COUNT_SW_TASK_CLOCK:
-        if (ev->config == PERF_COUNT_SW_TASK_CLOCK && ev->pid >= 0) {
-            task_t *t = proc_find_get(ev->pid);
-            if (!t) {
-                *alive = 0;
-                return 0;
-            }
-            uint64_t v = t->total_time;
-            proc_put(t);
-            return v;
-        }
+        if (t)
+            return proc_thread_runtime(t);
         return timer_get_ticks();
     case PERF_COUNT_SW_PAGE_FAULTS:
-        if (ev->pid >= 0) {
-            task_t *t = proc_find_get(ev->pid);
-            if (!t) {
-                *alive = 0;
-                return 0;
-            }
-            uint64_t v = __atomic_load_n(&t->perf_page_faults,
-                                         __ATOMIC_RELAXED);
-            proc_put(t);
-            return v;
-        }
-        return __atomic_load_n(&g_perf_sw_page_faults, __ATOMIC_RELAXED);
+        return __atomic_load_n(t ? &t->perf_page_faults : &g_perf_sw_page_faults,
+                               __ATOMIC_RELAXED);
     case PERF_COUNT_SW_PAGE_FAULTS_MAJ:
-        if (ev->pid >= 0) {
-            task_t *t = proc_find_get(ev->pid);
-            if (!t) {
-                *alive = 0;
-                return 0;
-            }
-            uint64_t v = __atomic_load_n(&t->perf_page_faults_maj,
+        return __atomic_load_n(t ? &t->perf_page_faults_maj : &g_perf_sw_page_faults_maj,
+                               __ATOMIC_RELAXED);
+    case PERF_COUNT_SW_PAGE_FAULTS_MIN: {
+        uint64_t major = __atomic_load_n(t ? &t->perf_page_faults_maj : &g_perf_sw_page_faults_maj,
                                          __ATOMIC_RELAXED);
-            proc_put(t);
-            return v;
-        }
-        return __atomic_load_n(&g_perf_sw_page_faults_maj, __ATOMIC_RELAXED);
-    case PERF_COUNT_SW_PAGE_FAULTS_MIN:
-        if (ev->pid >= 0) {
-            task_t *t = proc_find_get(ev->pid);
-            if (!t) {
-                *alive = 0;
-                return 0;
-            }
-            uint64_t tot = __atomic_load_n(&t->perf_page_faults,
-                                           __ATOMIC_RELAXED);
-            uint64_t maj = __atomic_load_n(&t->perf_page_faults_maj,
-                                           __ATOMIC_RELAXED);
-            proc_put(t);
-            return tot - maj;
-        }
-        return __atomic_load_n(&g_perf_sw_page_faults, __ATOMIC_RELAXED) -
-               __atomic_load_n(&g_perf_sw_page_faults_maj, __ATOMIC_RELAXED);
+        uint64_t total = __atomic_load_n(t ? &t->perf_page_faults : &g_perf_sw_page_faults,
+                                         __ATOMIC_RELAXED);
+        return total >= major ? total - major : 0;
+    }
     case PERF_COUNT_SW_CONTEXT_SWITCHES:
-        if (ev->pid >= 0) {
-            task_t *t = proc_find_get(ev->pid);
-            if (!t) {
-                *alive = 0;
-                return 0;
-            }
-            uint64_t v = __atomic_load_n(&t->perf_switches, __ATOMIC_RELAXED);
-            proc_put(t);
-            return v;
-        }
-        return __atomic_load_n(&g_perf_sw_context_switches, __ATOMIC_RELAXED);
+        return __atomic_load_n(t ? &t->perf_switches : &g_perf_sw_context_switches,
+                               __ATOMIC_RELAXED);
     default:
-        /* CPU_MIGRATIONS, ALIGNMENT/EMULATION_FAULTS, DUMMY, BPF_OUTPUT,
-         * CGROUP_SWITCHES: no backing hardware/software source, report 0. */
         return 0;
     }
 }
 
 static uint64_t perf_ticks_to_ns(uint64_t ticks)
 {
-    return ticks * 1000000000ULL / TICKS_PER_SEC;
+    uint64_t hz = TICKS_PER_SEC;
+    return ticks / hz * 1000000000ULL + ticks % hz * 1000000000ULL / hz;
 }
 
-static void perf_event_snapshot(a20_perf_event_t *ev, uint64_t *count_out,
-                                uint64_t *enabled_ns, uint64_t *running_ns)
+static uint64_t perf_context_time(a20_perf_event_t *ev, uint64_t source)
 {
-    uint64_t now = timer_get_ticks();
-    uint64_t count = ev->base_count;
-    uint64_t enabled = ev->base_enabled;
-    uint64_t running = ev->base_running;
+    if (perf_clock_event(ev))
+        return source;
+    return ev->target ? proc_thread_runtime(ev->target) : timer_get_ticks();
+}
 
-    if (!ev->disabled) {
-        uint64_t dt = now - ev->enabled_start;
-        enabled += dt;
-        switch (ev->config) {
-        case PERF_COUNT_SW_CPU_CLOCK:
-            count += dt;
-            running += dt;
-            break;
-        case PERF_COUNT_SW_TASK_CLOCK: {
-            int alive;
-            uint64_t src = perf_source_value(ev, &alive);
-            uint64_t delta =
-                (alive && src >= ev->count_start) ? src - ev->count_start : 0;
-            count += delta;
-            running += delta;
-            break;
-        }
-        default: {
-            int alive;
-            uint64_t src = perf_source_value(ev, &alive);
-            uint64_t delta =
-                (alive && src >= ev->count_start) ? src - ev->count_start : 0;
-            count += delta;
-            running += dt;
-            break;
-        }
-        }
-    }
-    *count_out = count;
-    *enabled_ns = perf_ticks_to_ns(enabled);
-    *running_ns = perf_ticks_to_ns(running);
+/* Accumulators stay in source units across enable/disable. Conversion is
+ * done only when exporting a read, including the two timing fields. */
+static void perf_event_update(a20_perf_event_t *ev)
+{
+    if (ev->disabled)
+        return;
+    uint64_t src = perf_source_value(ev);
+    uint64_t now = perf_context_time(ev, src);
+    uint64_t dt = now >= ev->enabled_start ? now - ev->enabled_start : 0;
+    uint64_t delta = src >= ev->count_start ? src - ev->count_start : 0;
+    ev->base_count += delta;
+    ev->base_enabled += dt;
+    ev->enabled_start = now;
+    ev->count_start = src;
 }
 
 static void perf_event_enable(a20_perf_event_t *ev)
 {
-    if (!ev->disabled)
-        return;
-    ev->disabled = 0;
-    ev->enabled_start = timer_get_ticks();
-    int alive;
-    ev->count_start = perf_source_value(ev, &alive);
-}
-
-static void perf_event_disable(a20_perf_event_t *ev)
-{
-    if (ev->disabled)
-        return;
-    uint64_t count, enabled, running;
-    perf_event_snapshot(ev, &count, &enabled, &running);
-    ev->base_count = count;
-    ev->base_enabled = enabled;
-    ev->base_running = running;
-    ev->disabled = 1;
-}
-
-static void perf_event_reset(a20_perf_event_t *ev)
-{
-    ev->base_count = 0;
-    ev->base_enabled = 0;
-    ev->base_running = 0;
-    if (!ev->disabled) {
-        ev->enabled_start = timer_get_ticks();
-        int alive;
-        ev->count_start = perf_source_value(ev, &alive);
+    if (ev->disabled) {
+        ev->count_start = perf_source_value(ev);
+        ev->enabled_start = perf_context_time(ev, ev->count_start);
+        ev->disabled = 0;
     }
 }
 
@@ -219,13 +133,17 @@ static int perf_event_read(vfile_t *vf, char *buf, size_t count)
 
     uint64_t vals[5];
     unsigned n = 0;
-    uint64_t c, en, ru;
-    perf_event_snapshot(ev, &c, &en, &ru);
-    vals[n++] = c;
+    uint64_t c, en;
+    uint64_t flags = spin_lock_irqsave(&ev->lock);
+    perf_event_update(ev);
+    c = ev->base_count;
+    en = ev->base_enabled;
+    spin_unlock_irqrestore(&ev->lock, flags);
+    vals[n++] = perf_clock_event(ev) ? perf_ticks_to_ns(c) : c;
     if (ev->read_format & PERF_FORMAT_TOTAL_TIME_ENABLED)
-        vals[n++] = en;
+        vals[n++] = perf_ticks_to_ns(en);
     if (ev->read_format & PERF_FORMAT_TOTAL_TIME_RUNNING)
-        vals[n++] = ru;
+        vals[n++] = perf_ticks_to_ns(en); /* Software events are never multiplexed. */
     if (ev->read_format & PERF_FORMAT_ID)
         vals[n++] = ev->id;
     if (ev->read_format & PERF_FORMAT_LOST)
@@ -255,8 +173,10 @@ static int perf_event_close(vfile_t *vf)
     a20_perf_event_t *ev = vf ? vf->priv : NULL;
     if (ev) {
         vf->priv = NULL;
-        if (refcount_dec_and_test(&ev->refcount))
+        if (refcount_dec_and_test(&ev->refcount)) {
+            proc_put(ev->target);
             kfree(ev);
+        }
     }
     return 0;
 }
@@ -267,29 +187,42 @@ static int perf_event_ioctl(vfile_t *vf, unsigned long req, void *arg)
     if (!ev)
         return -EBADF;
 
+    uint64_t flags;
     switch (req & 0xffffffffUL) {
     case PERF_EVENT_IOC_ENABLE:
+        flags = spin_lock_irqsave(&ev->lock);
         perf_event_enable(ev);
+        spin_unlock_irqrestore(&ev->lock, flags);
         return 0;
     case PERF_EVENT_IOC_DISABLE:
-        perf_event_disable(ev);
+        flags = spin_lock_irqsave(&ev->lock);
+        perf_event_update(ev);
+        ev->disabled = 1;
+        spin_unlock_irqrestore(&ev->lock, flags);
         return 0;
     case PERF_EVENT_IOC_REFRESH: {
         int val = 0;
         if (arg && copy_from_user(&val, arg, sizeof(val)) < 0)
             return -EFAULT;
+        flags = spin_lock_irqsave(&ev->lock);
         perf_event_enable(ev);
+        spin_unlock_irqrestore(&ev->lock, flags);
         (void)val;
         return 0;
     }
     case PERF_EVENT_IOC_RESET:
-        perf_event_reset(ev);
+        flags = spin_lock_irqsave(&ev->lock);
+        perf_event_update(ev);
+        ev->base_count = 0;
+        spin_unlock_irqrestore(&ev->lock, flags);
         return 0;
     case PERF_EVENT_IOC_PERIOD: {
         uint64_t period = 0;
         if (copy_from_user(&period, arg, sizeof(period)) < 0)
             return -EFAULT;
+        flags = spin_lock_irqsave(&ev->lock);
         ev->sample_period = period;
+        spin_unlock_irqrestore(&ev->lock, flags);
         return 0;
     }
     case PERF_EVENT_IOC_SET_OUTPUT:
@@ -336,7 +269,7 @@ int perf_event_config_supported(uint64_t config)
     }
 }
 
-int perf_event_create_fd(uint64_t config, uint64_t read_format, int pid,
+int perf_event_create_fd(uint64_t config, uint64_t read_format, task_t *target,
                          int cpu, uint64_t sample_period, int disabled,
                          int cloexec)
 {
@@ -348,22 +281,20 @@ int perf_event_create_fd(uint64_t config, uint64_t read_format, int pid,
     refcount_set(&ev->refcount, 1);
     ev->config = config;
     ev->read_format = read_format;
-    ev->pid = pid;
+    ev->target = proc_get(target);
     ev->cpu = cpu;
     ev->sample_period = sample_period;
     ev->id = __atomic_fetch_add(&g_perf_next_id, 1, __ATOMIC_RELAXED);
     if (ev->id == 0)
         ev->id = __atomic_fetch_add(&g_perf_next_id, 1, __ATOMIC_RELAXED);
 
-    ev->disabled = disabled ? 1 : 0;
-    if (!ev->disabled) {
-        ev->enabled_start = timer_get_ticks();
-        int alive;
-        ev->count_start = perf_source_value(ev, &alive);
-    }
+    ev->disabled = 1;
+    if (!disabled)
+        perf_event_enable(ev);
 
     vfile_t *vf = vfile_alloc();
     if (!vf) {
+        proc_put(ev->target);
         kfree(ev);
         return -ENOMEM;
     }

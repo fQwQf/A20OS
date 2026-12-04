@@ -89,15 +89,18 @@ int64_t sys_a20_task_info(const a20_syscall_args_t *args) {
     info.version = 1;
     info.pid = target->pid;
     info.ppid = target->ppid;
-    info.thread_count = (target->tgid == target->pid) ? 1 : 0;
+    proc_usage_t counters;
+    info.thread_count = proc_task_usage(target, proc_task_tgid(target) != target->pid,
+                                        &counters, NULL);
     /* Fill VM stats from target's mm_struct */
-    if (target->mm) {
-        info.vm_size = target->mm->total_vm * 4096ULL;
-        info.vm_rss = mm_rss_get(target->mm) * 4096ULL;
+    mm_struct_t *mm = proc_task_get_mm(target);
+    if (mm) {
+        info.vm_size = mm->total_vm * PAGE_SIZE;
+        info.vm_rss = mm_rss_get(mm) * PAGE_SIZE;
+        mm_destroy(mm);
     }
-    /* CPU time: convert ticks to nanoseconds at 100ns/tick */
-    info.user_time_ns = target->total_time * 10000000ULL;
-    info.sys_time_ns = 0; /* kernel time not separately tracked */
+    info.user_time_ns = counters.user * (1000000000ULL / PROC_ACCOUNT_HZ);
+    info.sys_time_ns = counters.system * (1000000000ULL / PROC_ACCOUNT_HZ);
 
     proc_put(target);
     if (copy_to_user(out, &info, sizeof(info)) < 0)
@@ -124,10 +127,17 @@ int64_t sys_a20_task_get_usage(const a20_syscall_args_t *args) {
     a20_rusage_t usage;
     memset(&usage, 0, sizeof(usage));
     if (target) {
-        usage.user_time_ns = target->total_time * 10000000ULL;
-        usage.max_rss = mm_rss_get(target->mm) * 4096ULL;
-        usage.sys_time_ns =
-            (target->child_utime + target->child_stime) * 10000000ULL;
+        proc_usage_t counters;
+        if (proc_task_tgid(target) == target->pid)
+            proc_group_usage(target, &counters, NULL);
+        else
+            proc_thread_usage(target, &counters);
+        usage.user_time_ns = counters.user * (1000000000ULL / PROC_ACCOUNT_HZ);
+        usage.sys_time_ns = counters.system * (1000000000ULL / PROC_ACCOUNT_HZ);
+        usage.page_faults = counters.minor_faults + counters.major_faults;
+        usage.io_read = counters.read_bytes;
+        usage.io_write = counters.write_bytes;
+        usage.max_rss = counters.max_rss_pages * PAGE_SIZE;
     }
     proc_put(target);
     if (copy_to_user(out, &usage, sizeof(usage)) < 0)

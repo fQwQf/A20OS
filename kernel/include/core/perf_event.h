@@ -43,9 +43,11 @@
 /* Returns nonzero when a software counter source exists for config. */
 int perf_event_config_supported(uint64_t config);
 
-/* Create an event fd for a resolved target pid (-1 = system-wide).
+struct task_t;
+
+/* Create an event fd for a pinned target (NULL = system-wide).
  * Returns the installed anonymous fd or a negative errno. */
-int perf_event_create_fd(uint64_t config, uint64_t read_format, int pid,
+int perf_event_create_fd(uint64_t config, uint64_t read_format, struct task_t *target,
                          int cpu, uint64_t sample_period, int disabled,
                          int cloexec);
 

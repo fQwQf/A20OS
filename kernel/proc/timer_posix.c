@@ -9,11 +9,8 @@
 /*
  * POSIX interval-timer table — the C side.
  *
- * The two tables and every transition on them live in
- * kernel/proc/posix_timer_state.rs.  This file supplies what Rust cannot do
- * itself: the tick source, the wall/monotonic clock reads, the scheduler
- * deadline publication, task references, the task metric reads and signal
- * delivery.
+ * C owns locking, clocks, scheduler publication, and signal delivery.
+ * Rust maintains the POSIX timer table and the CPU timer expiry policy.
  */
 
 extern int a20_posix_timer_clock_supported(int clockid);
@@ -25,10 +22,7 @@ extern int a20_posix_timer_set_time(int owner_pid, int id, const uint64_t ts[4],
                                     int flags);
 extern int a20_posix_timer_getoverrun(int owner_pid, int id);
 extern void a20_posix_timer_tick(void);
-extern int a20_posix_itimer_set(void *task, int which, uint64_t value_ticks,
-                                uint64_t interval_ticks);
-extern int a20_posix_itimer_get(void *task, int which, uint64_t out[2]);
-extern void a20_posix_itimer_cpu_tick(void *cur);
+extern uint32_t a20_cpu_itimers_charge(proc_cpu_itimer_t timers[2], int from_user);
 
 uint64_t a20_posix_timer_ticks_per_sec(void) {
     return TICKS_PER_SEC;
@@ -54,24 +48,8 @@ void *a20_posix_timer_task_ref(int pid) {
     return proc_find_get(pid);
 }
 
-void *a20_posix_timer_task_clone_ref(void *task) {
-    return proc_get((task_t *)task);
-}
-
 void a20_posix_timer_task_put(void *task) {
     proc_put((task_t *)task);
-}
-
-int a20_posix_timer_task_gone(void *task) {
-    task_t *t = task;
-    int state = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
-    return state == PROC_UNUSED || state == PROC_ZOMBIE;
-}
-
-uint64_t a20_posix_timer_task_metric(void *task, int which) {
-    task_t *t = task;
-    /* ITIMER_VIRTUAL counts user ticks, ITIMER_PROF user + system. */
-    return which == 0 ? t->utime_ticks : t->utime_ticks + t->stime_ticks;
 }
 
 int a20_posix_timer_signal_pending(void *task, int signo, int thread_scoped) {
@@ -90,40 +68,82 @@ int posix_timer_clock_supported(int clockid) {
     return a20_posix_timer_clock_supported(clockid);
 }
 
+static spinlock_t posix_lock = SPINLOCK_INIT;
+
 int posix_timer_create(int owner_pid, int signo, int target_tid, int clockid) {
-    return a20_posix_timer_create(owner_pid, signo, target_tid, clockid);
+    uint64_t flags_irq = spin_lock_irqsave(&posix_lock);
+    int result = a20_posix_timer_create(owner_pid, signo, target_tid, clockid);
+    spin_unlock_irqrestore(&posix_lock, flags_irq);
+    return result;
 }
 
 int posix_timer_delete(int owner_pid, int id) {
-    return a20_posix_timer_delete(owner_pid, id);
+    uint64_t flags_irq = spin_lock_irqsave(&posix_lock);
+    int result = a20_posix_timer_delete(owner_pid, id);
+    spin_unlock_irqrestore(&posix_lock, flags_irq);
+    return result;
 }
 
 int posix_timer_get_time(int owner_pid, int id, uint64_t out[4]) {
-    return a20_posix_timer_get_time(owner_pid, id, out);
+    uint64_t flags_irq = spin_lock_irqsave(&posix_lock);
+    int result = a20_posix_timer_get_time(owner_pid, id, out);
+    spin_unlock_irqrestore(&posix_lock, flags_irq);
+    return result;
 }
 
 int posix_timer_set_time(int owner_pid, int id, const uint64_t ts[4],
                          int flags) {
-    return a20_posix_timer_set_time(owner_pid, id, ts, flags);
+    uint64_t flags_irq = spin_lock_irqsave(&posix_lock);
+    int result = a20_posix_timer_set_time(owner_pid, id, ts, flags);
+    spin_unlock_irqrestore(&posix_lock, flags_irq);
+    return result;
 }
 
 int posix_timer_getoverrun(int owner_pid, int id) {
-    return a20_posix_timer_getoverrun(owner_pid, id);
+    uint64_t flags_irq = spin_lock_irqsave(&posix_lock);
+    int result = a20_posix_timer_getoverrun(owner_pid, id);
+    spin_unlock_irqrestore(&posix_lock, flags_irq);
+    return result;
 }
 
 void posix_timer_tick(void) {
+    uint64_t flags = spin_lock_irqsave(&posix_lock);
     a20_posix_timer_tick();
+    spin_unlock_irqrestore(&posix_lock, flags);
 }
 
-int posix_itimer_set(task_t *t, int which, uint64_t value_ticks,
-                     uint64_t interval_ticks) {
-    return a20_posix_itimer_set(t, which, value_ticks, interval_ticks);
+static void publish_cpu_itimers(task_t *leader) {
+    unsigned armed = leader->cpu_itimers[0].remaining || leader->cpu_itimers[1].remaining;
+    __atomic_store_n(&leader->cpu_itimers_armed, armed, __ATOMIC_RELEASE);
 }
 
-int posix_itimer_get(task_t *t, int which, uint64_t out[2]) {
-    return a20_posix_itimer_get(t, which, out);
+int posix_itimer_exchange(task_t *t, int which, const proc_cpu_itimer_t *next,
+                          proc_cpu_itimer_t *old) {
+    if (!t || (unsigned)which >= 2)
+        return -EINVAL;
+    task_t *leader = t->tg_leader ? t->tg_leader : t;
+    uint64_t flags = spin_lock_irqsave(&leader->park_lock);
+    if (old)
+        *old = leader->cpu_itimers[which];
+    if (next) {
+        leader->cpu_itimers[which] = *next;
+        publish_cpu_itimers(leader);
+    }
+    spin_unlock_irqrestore(&leader->park_lock, flags);
+    return 0;
 }
 
-void posix_itimer_cpu_tick(task_t *cur) {
-    a20_posix_itimer_cpu_tick(cur);
+void posix_itimer_cpu_tick(task_t *cur, int from_user) {
+    task_t *leader = cur->tg_leader ? cur->tg_leader : cur;
+    if (!__atomic_load_n(&leader->cpu_itimers_armed, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t flags = spin_lock_irqsave(&leader->park_lock);
+    uint32_t expired = a20_cpu_itimers_charge(leader->cpu_itimers, from_user);
+    if (expired)
+        publish_cpu_itimers(leader);
+    spin_unlock_irqrestore(&leader->park_lock, flags);
+    if (expired & 1)
+        signal_send_task(cur, SIGVTALRM);
+    if (expired & 2)
+        signal_send_task(cur, SIGPROF);
 }

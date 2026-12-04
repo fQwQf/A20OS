@@ -2,15 +2,9 @@
 
 //! POSIX interval-timer table ownership.
 //!
-//! Rust owns both timer tables and every transition on them: allocation and
-//! deletion, arm/disarm, the remaining-time view, the drift-free periodic
-//! re-arm, the overrun accounting and the CPU-time itimers.  C supplies the
-//! clock reads, the scheduler deadline publication, task references and signal
-//! delivery; nothing about the timer state is decided there.
-//!
-//! The tables are fixed-size and accessed exactly as the C tables were: the
-//! ABI syscalls run in process context and the expiry scan runs from the timer
-//! heap, which is the same unsynchronized contract the C implementation had.
+//! Rust handles POSIX timer allocation, deadlines and overruns, and the
+//! countdown and reload of process CPU interval timers. The CPU timers are
+//! embedded in their thread-group leader and charged under its park lock.
 
 #[cfg(test)]
 extern crate std;
@@ -31,8 +25,6 @@ const PCLK_MONOTONIC_COARSE: i32 = 6;
 const PCLK_BOOTTIME: i32 = 7;
 const PCLK_TAI: i32 = 11;
 
-const SIGVTALRM: i32 = 26;
-const SIGPROF: i32 = 27;
 
 /// `TIMER_ABSTIME`, the only flag `timer_settime(2)` accepts.
 const TIMER_ABSTIME: i32 = 1;
@@ -67,40 +59,28 @@ const EMPTY_TIMER: PosixTimer = PosixTimer {
 };
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct CpuItimer {
-    used: i32,
-    task: *mut c_void,
-    expire: [u64; 2],
-    interval: [u64; 2],
+#[derive(Clone, Copy, Default)]
+pub struct CpuItimer {
+    interval: u64,
+    remaining: u64,
 }
-
-const EMPTY_ITIMER: CpuItimer = CpuItimer {
-    used: 0,
-    task: ptr::null_mut(),
-    expire: [0, 0],
-    interval: [0, 0],
-};
 
 struct Table {
     posix: [PosixTimer; COMPAT_TIMER_MAX],
-    cpu: [CpuItimer; COMPAT_TIMER_MAX],
 }
 
 impl Table {
     const fn new() -> Self {
         Self {
             posix: [EMPTY_TIMER; COMPAT_TIMER_MAX],
-            cpu: [EMPTY_ITIMER; COMPAT_TIMER_MAX],
         }
     }
 }
 
 struct SharedTable(UnsafeCell<Table>);
 
-// SAFETY: the C contract is unchanged from the two C tables — the ABI calls
-// run in process context and the expiry scan runs from the timer heap, and
-// neither re-enters this module.
+// SAFETY: the C wrappers serialize table access with posix_lock and disable
+// local interrupts. Host tests take their own guard.
 unsafe impl Sync for SharedTable {}
 
 static TABLE: SharedTable = SharedTable(UnsafeCell::new(Table::new()));
@@ -117,10 +97,7 @@ unsafe extern "C" {
     fn a20_posix_timer_now_monotonic(ts: *mut u64);
     fn a20_posix_timer_set_deadline(next: u64);
     fn a20_posix_timer_task_ref(pid: i32) -> *mut c_void;
-    fn a20_posix_timer_task_clone_ref(task: *mut c_void) -> *mut c_void;
     fn a20_posix_timer_task_put(task: *mut c_void);
-    fn a20_posix_timer_task_gone(task: *mut c_void) -> i32;
-    fn a20_posix_timer_task_metric(task: *mut c_void, which: i32) -> u64;
     fn a20_posix_timer_signal_pending(task: *mut c_void, signo: i32, thread_scoped: i32) -> i32;
     fn a20_posix_timer_send(owner_pid: i32, signo: i32);
     fn a20_posix_timer_send_task(task: *mut c_void, signo: i32);
@@ -144,8 +121,7 @@ fn now_ticks() -> u64 {
 }
 
 /// Publish the earliest armed notification deadline, or 0 for none.
-fn update_deadline() {
-    let t = table();
+fn update_deadline(t: &Table) {
     let mut next = 0u64;
     for tmr in t.posix.iter() {
         if tmr.used == 0 || tmr.signo == 0 {
@@ -240,7 +216,7 @@ pub extern "C" fn a20_posix_timer_delete(owner_pid: i32, id: i32) -> i32 {
         Some(slot) => *slot = EMPTY_TIMER,
         None => return -EINVAL,
     }
-    update_deadline();
+    update_deadline(t);
     0
 }
 
@@ -327,7 +303,7 @@ pub unsafe extern "C" fn a20_posix_timer_set_time(
         tmr.expire_tick = 0;
         tmr.overrun_cur = 0;
         tmr.overrun_last = 0;
-        update_deadline();
+        update_deadline(t);
         return 0;
     }
 
@@ -354,7 +330,7 @@ pub unsafe extern "C" fn a20_posix_timer_set_time(
     } else {
         tmr.expire_tick = now_ticks() + ticks;
     }
-    update_deadline();
+    update_deadline(t);
     0
 }
 
@@ -423,163 +399,25 @@ pub extern "C" fn a20_posix_timer_tick() {
         t.posix[index] = tmr;
     }
 
-    // Reap cpu-itimer entries whose owner is gone.
-    for index in 0..COMPAT_TIMER_MAX {
-        let entry = t.cpu[index];
-        if entry.used == 0 || entry.task.is_null() {
+    update_deadline(t);
+}
+
+/// Charge one scheduler sample. Bit zero signals ITIMER_VIRTUAL, bit one
+/// signals ITIMER_PROF. C delivers after dropping the thread-group lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn a20_cpu_itimers_charge(timers: &mut [CpuItimer; 2], from_user: i32) -> u32 {
+    let mut expired = 0;
+    for (which, timer) in timers.iter_mut().enumerate() {
+        if timer.remaining == 0 || (which == 0 && from_user == 0) {
             continue;
         }
-        if unsafe { a20_posix_timer_task_gone(entry.task) } != 0 {
-            unsafe { a20_posix_timer_task_put(entry.task) };
-            t.cpu[index] = EMPTY_ITIMER;
+        timer.remaining -= 1;
+        if timer.remaining == 0 {
+            expired |= 1 << which;
+            timer.remaining = timer.interval;
         }
     }
-
-    update_deadline();
-}
-
-fn itimer_find(t: &Table, task: *mut c_void) -> i32 {
-    for (index, entry) in t.cpu.iter().enumerate() {
-        if entry.used != 0 && entry.task == task {
-            return index as i32;
-        }
-    }
-    -1
-}
-
-/// Release an entry whose two deadlines are both disarmed.
-fn itimer_maybe_release(entry: &mut CpuItimer) {
-    if entry.expire[0] != 0 || entry.expire[1] != 0 {
-        return;
-    }
-    unsafe { a20_posix_timer_task_put(entry.task) };
-    entry.used = 0;
-    entry.task = ptr::null_mut();
-}
-
-fn itimer_metric(task: *mut c_void, which: i32) -> u64 {
-    unsafe { a20_posix_timer_task_metric(task, which) }
-}
-
-/// Arm `ITIMER_VIRTUAL` (0) or `ITIMER_PROF` (1) for `task`.
-///
-/// # Safety
-/// `task` must be null or a live task pointer the caller may reference.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn a20_posix_itimer_set(
-    task: *mut c_void,
-    which: i32,
-    value_ticks: u64,
-    interval_ticks: u64,
-) -> i32 {
-    if task.is_null() || !(0..=1).contains(&which) {
-        return -EINVAL;
-    }
-    let t = table();
-    let mut index = itimer_find(t, task);
-    if index < 0 {
-        if value_ticks == 0 && interval_ticks == 0 {
-            return 0; // disarming a timer that was never set
-        }
-        for candidate in 0..COMPAT_TIMER_MAX {
-            if t.cpu[candidate].used != 0 {
-                continue;
-            }
-            let owned = unsafe { a20_posix_timer_task_clone_ref(task) };
-            if owned.is_null() {
-                return -EAGAIN;
-            }
-            t.cpu[candidate] = EMPTY_ITIMER;
-            t.cpu[candidate].used = 1;
-            t.cpu[candidate].task = owned;
-            index = candidate as i32;
-            break;
-        }
-        if index < 0 {
-            return -EAGAIN;
-        }
-    }
-    let entry = &mut t.cpu[index as usize];
-    entry.interval[which as usize] = interval_ticks;
-    entry.expire[which as usize] = if value_ticks != 0 {
-        itimer_metric(task, which) + value_ticks
-    } else {
-        0
-    };
-    itimer_maybe_release(entry);
-    0
-}
-
-/// Read `[interval, remaining]` in scheduler ticks for one itimer.
-///
-/// # Safety
-/// `out` must point to two writable `u64`s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn a20_posix_itimer_get(
-    task: *mut c_void,
-    which: i32,
-    out: *mut u64,
-) -> i32 {
-    if out.is_null() {
-        return -EINVAL;
-    }
-    unsafe { ptr::write(out, 0) };
-    unsafe { ptr::write(out.add(1), 0) };
-    if task.is_null() || !(0..=1).contains(&which) {
-        return -EINVAL;
-    }
-    let t = table();
-    let index = itimer_find(t, task);
-    if index < 0 {
-        return 0;
-    }
-    let entry = &t.cpu[index as usize];
-    unsafe { ptr::write(out, entry.interval[which as usize]) };
-    if entry.expire[which as usize] != 0 {
-        let metric = itimer_metric(task, which);
-        let remaining = if entry.expire[which as usize] > metric {
-            entry.expire[which as usize] - metric
-        } else {
-            0
-        };
-        unsafe { ptr::write(out.add(1), remaining) };
-    }
-    0
-}
-
-/// CPU-time expiry check for the current task, from the scheduler accounting
-/// site.
-///
-/// # Safety
-/// `cur` must be null or the current task pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn a20_posix_itimer_cpu_tick(cur: *mut c_void) {
-    if cur.is_null() {
-        return;
-    }
-    let t = table();
-    let index = itimer_find(t, cur);
-    if index < 0 {
-        return;
-    }
-    let entry = &mut t.cpu[index as usize];
-    for which in 0..2usize {
-        if entry.expire[which] == 0 {
-            continue;
-        }
-        let metric = itimer_metric(cur, which as i32);
-        if metric < entry.expire[which] {
-            continue;
-        }
-        let signo = if which == 0 { SIGVTALRM } else { SIGPROF };
-        unsafe { a20_posix_timer_send_task(cur, signo) };
-        entry.expire[which] = if entry.interval[which] != 0 {
-            metric + entry.interval[which]
-        } else {
-            0
-        };
-    }
-    itimer_maybe_release(entry);
+    expired
 }
 
 #[cfg(test)]
@@ -597,14 +435,7 @@ mod tests {
     static SENT_PID: AtomicI32 = AtomicI32::new(0);
     static SENT_SIGNO: AtomicI32 = AtomicI32::new(0);
     static TASK_REFS: AtomicI32 = AtomicI32::new(0);
-    static TASK_GONE: AtomicBool = AtomicBool::new(false);
     static TASK_EXISTS: AtomicBool = AtomicBool::new(false);
-
-    #[repr(C)]
-    struct FakeTask {
-        utime: u64,
-        stime: u64,
-    }
 
     /// The tests drive the one static table, so they must not run concurrently.
     /// The guard also resets the table and the bridge doubles.
@@ -614,7 +445,6 @@ mod tests {
         let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let t = table();
         t.posix = [EMPTY_TIMER; COMPAT_TIMER_MAX];
-        t.cpu = [EMPTY_ITIMER; COMPAT_TIMER_MAX];
         NOW.store(0, Ordering::SeqCst);
         TPS.store(100, Ordering::SeqCst);
         DEADLINE.store(u64::MAX, Ordering::SeqCst);
@@ -624,7 +454,6 @@ mod tests {
         SENT_PID.store(0, Ordering::SeqCst);
         SENT_SIGNO.store(0, Ordering::SeqCst);
         TASK_REFS.store(0, Ordering::SeqCst);
-        TASK_GONE.store(false, Ordering::SeqCst);
         TASK_EXISTS.store(false, Ordering::SeqCst);
         guard
     }
@@ -663,26 +492,8 @@ mod tests {
         }
     }
     #[unsafe(no_mangle)]
-    extern "C" fn a20_posix_timer_task_clone_ref(task: *mut c_void) -> *mut c_void {
-        TASK_REFS.fetch_add(1, Ordering::SeqCst);
-        task
-    }
-    #[unsafe(no_mangle)]
     extern "C" fn a20_posix_timer_task_put(_task: *mut c_void) {
         TASK_REFS.fetch_sub(1, Ordering::SeqCst);
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn a20_posix_timer_task_gone(_task: *mut c_void) -> i32 {
-        TASK_GONE.load(Ordering::SeqCst) as i32
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn a20_posix_timer_task_metric(task: *mut c_void, which: i32) -> u64 {
-        let fake = unsafe { &*(task as *const FakeTask) };
-        if which == 0 {
-            fake.utime
-        } else {
-            fake.utime + fake.stime
-        }
     }
     #[unsafe(no_mangle)]
     extern "C" fn a20_posix_timer_signal_pending(
@@ -889,75 +700,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_itimers_arm_report_and_fire_from_the_metric() {
-        let _guard = reset_state();
-        let mut fake = FakeTask { utime: 100, stime: 50 };
-        let task = &mut fake as *mut FakeTask as *mut c_void;
-        let mut out = [0u64; 2];
-
-        // Disarming one that was never set succeeds without allocating.
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 0, 0, 0) }, 0);
-        assert_eq!(TASK_REFS.load(Ordering::SeqCst), 0);
-
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 0, 20, 10) }, 0);
-        assert_eq!(TASK_REFS.load(Ordering::SeqCst), 1);
-        assert_eq!(unsafe { a20_posix_itimer_get(task, 0, out.as_mut_ptr()) }, 0);
-        assert_eq!(out, [10, 20]);
-
-        // Not yet due.
-        unsafe { a20_posix_itimer_cpu_tick(task) };
-        assert_eq!(SENT_COUNT.load(Ordering::SeqCst), 0);
-        // Cross the deadline: SIGVTALRM, then re-arm from the metric.
-        fake.utime = 120;
-        let _ = fake.utime;
-        unsafe { a20_posix_itimer_cpu_tick(task) };
-        assert_eq!(SENT_COUNT.load(Ordering::SeqCst), 1);
-        assert_eq!(SENT_SIGNO.load(Ordering::SeqCst), SIGVTALRM);
-        assert_eq!(unsafe { a20_posix_itimer_get(task, 0, out.as_mut_ptr()) }, 0);
-        assert_eq!(out, [10, 10], "next deadline is metric + interval");
-
-        // ITIMER_PROF uses utime + stime.
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 1, 1, 0) }, 0);
-        fake.stime = 1000;
-        let _ = fake.stime;
-        unsafe { a20_posix_itimer_cpu_tick(task) };
-        assert_eq!(SENT_SIGNO.load(Ordering::SeqCst), SIGPROF);
-    }
-
-    #[test]
-    fn a_fully_disarmed_itimer_releases_its_task_reference() {
-        let _guard = reset_state();
-        let mut fake = FakeTask { utime: 0, stime: 0 };
-        let task = &mut fake as *mut FakeTask as *mut c_void;
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 0, 5, 0) }, 0);
-        assert_eq!(TASK_REFS.load(Ordering::SeqCst), 1);
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 0, 0, 0) }, 0);
-        assert_eq!(TASK_REFS.load(Ordering::SeqCst), 0, "last deadline disarmed");
-        assert_eq!(unsafe { a20_posix_itimer_get(task, 0, [0u64; 2].as_mut_ptr()) }, 0);
-    }
-
-    #[test]
-    fn the_tick_reaps_an_itimer_whose_task_is_gone() {
-        let _guard = reset_state();
-        let mut fake = FakeTask { utime: 0, stime: 0 };
-        let task = &mut fake as *mut FakeTask as *mut c_void;
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 0, 100, 0) }, 0);
-        assert_eq!(TASK_REFS.load(Ordering::SeqCst), 1);
-        TASK_GONE.store(true, Ordering::SeqCst);
-        a20_posix_timer_tick();
-        assert_eq!(TASK_REFS.load(Ordering::SeqCst), 0, "reference dropped");
-        assert_eq!(table().cpu[0].used, 0);
-    }
-
-    #[test]
-    fn itimer_arguments_are_validated() {
-        let _guard = reset_state();
-        let mut fake = FakeTask { utime: 0, stime: 0 };
-        let task = &mut fake as *mut FakeTask as *mut c_void;
-        assert_eq!(unsafe { a20_posix_itimer_set(core::ptr::null_mut(), 0, 1, 0) }, -EINVAL);
-        assert_eq!(unsafe { a20_posix_itimer_set(task, 2, 1, 0) }, -EINVAL);
-        assert_eq!(unsafe { a20_posix_itimer_get(task, -1, [0u64; 2].as_mut_ptr()) }, -EINVAL);
-        assert_eq!(unsafe { a20_posix_itimer_get(core::ptr::null_mut(), 0, [0u64; 2].as_mut_ptr()) }, -EINVAL);
+    fn cpu_timers_distinguish_user_samples_and_reload() {
+        let mut timers = [CpuItimer { interval: 2, remaining: 1 },
+                          CpuItimer { interval: 0, remaining: 2 }];
+        assert_eq!(a20_cpu_itimers_charge(&mut timers, 0), 0);
+        assert_eq!(timers[0].remaining, 1);
+        assert_eq!(a20_cpu_itimers_charge(&mut timers, 1), 3);
+        assert_eq!(timers[0].remaining, 2);
+        assert_eq!(timers[1].remaining, 0);
+        assert_eq!(a20_cpu_itimers_charge(&mut timers, 1), 0);
+        assert_eq!(a20_cpu_itimers_charge(&mut timers, 1), 1);
     }
 
     #[test]

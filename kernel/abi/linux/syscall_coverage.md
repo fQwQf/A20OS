@@ -236,7 +236,7 @@ strength of a boilerplate note.
 | `set_thread_area` | arch | `partial` | `smoke-abi-linux` | implemented subset; architecture-specific semantics remain bounded |
 | `exit` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `exit_group` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
-| `waitid` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `waitid` | process | `partial` | `smoke-proc-stress`, `cpu-accounting-test` | Optional raw syscall rusage output supports WNOWAIT observation before collection. |
 | `getpid` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `getppid` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `gettid` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
@@ -265,7 +265,7 @@ strength of a boilerplate note.
 | `clone` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `execve` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `execveat` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
-| `wait4` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `wait4` | process | `partial` | `smoke-proc-stress`, `cpu-accounting-test` | Reports child group usage on a wait event. WNOHANG without an event leaves the output untouched. |
 | `ptrace` | process/debug | `partial` | `smoke-ptrace` | kernel-internal debug interface (proc_debug_*); TRACEME/ATTACH/SEIZE/INTERRUPT/DETACH/CONT/SYSCALL/SINGLESTEP(x86_64), GETREGS/SETREGS, PEEK/POKE, GETSIGINFO, SETOPTIONS, GETREGSET; TRACEFORK/CLONE events and riscv64 single-step not implemented |
 | `sched_yield` | scheduler | `partial` | `smoke-proc-stress` | policy/priority/affinity compatibility is bounded by current scheduler state |
 | `sched_get_priority_max` | scheduler | `partial` | `smoke-proc-stress` | policy/priority/affinity compatibility is bounded by current scheduler state |
@@ -285,7 +285,7 @@ strength of a boilerplate note.
 | `prlimit64` | system | `partial` | `smoke-abi-linux`; `python3 -m unittest tools.tests.test_prlimit_abi` | shell/prlimit consumers: input/output pairs may alias; input is captured before output; inverted pairs return EINVAL without changing limits or output; explicit self-pid references are released; read and write of another task use the existing uid/CAP_SYS_RESOURCE policy; a nonexistent pid returns ESRCH even with both pointers NULL. Targeted production C/Rust host check with modeled lookup/usercopy; full Linux credential matching and concurrent pair atomicity are not established. |
 | `getrlimit` | system | `partial` | `smoke-abi-linux`; `python3 tests/tools/tests/test_rlimit_policy_host.py` | RLIMIT_NPROC and RLIMIT_AS report UINT64_MAX by default and preserve an explicit zero. Fork enforces zero RLIMIT_NPROC for unprivileged callers. mmap, mremap and brk enforce RLIMIT_AS on address-space growth. Independent soft/hard pairs remain a gap. |
 | `setrlimit` | system | `partial` | `smoke-abi-linux`; `python3 tests/tools/tests/test_rlimit_policy_host.py` | Supported resources reject soft > hard with EINVAL. RLIMIT_FSIZE stores separate soft/hard limits for the thread group and enforces the soft limit on regular-file writes and growth. Attempts to start a write at or beyond the limit send SIGXFSZ and return EFBIG. Stack and nofile retain their existing ceilings. |
-| `getrusage` | system | `partial` | `smoke-abi-linux` | implemented subset; Linux edge semantics remain documented gaps |
+| `getrusage` | system | `partial` | `smoke-abi-linux`, `cpu-accounting-test` | Thread, process and waited-child CPU samples, peak RSS in KiB, faults, 512-byte block counts and context switches. |
 | `kill` | signals | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `tkill` | signals | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `tgkill` | signals | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
@@ -333,16 +333,16 @@ strength of a boilerplate note.
 | `bpf` | bpf | `partial` | `smoke-abi-linux` | KEP-backed BPF_PROG_LOAD/ATTACH/DETACH only; no BPF maps; target_fd is an A20OS extension-point id |
 | `clock_settime` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `clock_settime64` | time | `partial` | `smoke-abi-linux` | 32-bit time64 alias of clock_settime |
-| `clock_gettime` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `clock_gettime` | time | `partial` | `smoke-proc-stress`, `cpu-accounting-test` | Process and thread CPU clocks measure scheduled runtime, including exited group members. Encoded PROF/VIRT clocks use scheduler samples. |
 | `clock_gettime64` | time | `partial` | `smoke-abi-linux` | 32-bit time64 alias of clock_gettime |
-| `clock_gettime32` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
-| `clock_getres` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `clock_gettime32` | time | `partial` | `smoke-proc-stress`, `cpu-accounting-test` | Legacy ARM timespec output with signed seconds and CPU clock support. |
+| `clock_getres` | time | `partial` | `smoke-proc-stress`, `cpu-accounting-test` | CPU clocks report hardware counter or scheduler sample resolution according to the clock kind. |
 | `clock_getres_time64` | time | `partial` | `smoke-abi-linux` | 32-bit time64 alias of clock_getres |
 | `nanosleep` | time | `full` | `smoke-proc-stress`, `test_sleep_abi` | explicit legacy time32/time64 wire layouts; interrupted relative sleeps return EINTR with remaining time in the matching layout; negative/range checks, usercopy faults and deadline overflow covered by production host tests |
 | `clock_nanosleep` | time | `full` | `smoke-timer-edge`, `test_sleep_abi` | explicit legacy time32/time64 wire layouts; relative and TIMER_ABSTIME sleeps, past-abstime immediate return, relative EINTR remainder in matching layout, absolute remainder untouched, usercopy/range checks and overflow-safe deadline |
 | `clock_nanosleep_time64` | time | `full` | `smoke-timer-edge` | time64 entry always decodes two signed 64-bit fields, independently of legacy ARM time32 dispatch |
-| `getitimer` | time | `full` | `smoke-timer-edge` | ITIMER_REAL remaining from the alarm heap; ITIMER_VIRTUAL/PROF remaining in scheduler accounting ticks; smoke-timer-edge (PASS 2026-09-26) |
-| `setitimer` | time | `full` | `smoke-timer-edge` | ITIMER_REAL delivers SIGALRM off the wall-clock alarm heap; ITIMER_VIRTUAL/PROF deliver SIGVTALRM/SIGPROF off the scheduler tick accounting (utime / utime+stime) with interval reload and disarm-on-zero; EINVAL validation; smoke-timer-edge (PASS 2026-09-26) |
+| `getitimer` | time | `full` | `smoke-timer-edge`, `cpu-accounting-test` | ITIMER_REAL remaining from the alarm heap; ITIMER_VIRTUAL/PROF remaining in scheduler accounting ticks; smoke-timer-edge (PASS 2026-09-26) |
+| `setitimer` | time | `full` | `smoke-timer-edge`, `cpu-accounting-test` | ITIMER_REAL delivers SIGALRM off the wall-clock alarm heap; ITIMER_VIRTUAL/PROF deliver SIGVTALRM/SIGPROF on thread-group CPU samples (user / user + system) with interval reload and disarm-on-zero; EINVAL validation; smoke-timer-edge (PASS 2026-09-26) |
 | `timer_create` | time | `full` | `smoke-timer-edge` | SIGEV_SIGNAL/NONE/THREAD_ID with signo/tid validation; SIGEV_THREAD and unknown notify values refused EINVAL; clockids REALTIME/MONOTONIC/BOOTTIME plus RAW/COARSE/TAI aliases; CLOCK_PROCESS/THREAD_CPUTIME_ID refused EOPNOTSUPP (out of scope); smoke-timer-edge (PASS 2026-09-26) |
 | `timer_delete` | time | `full` | `smoke-timer-edge` | deleted timers never deliver again; smoke-timer-edge (PASS 2026-09-26) |
 | `timer_gettime` | time | `full` | `smoke-timer-edge` | reports the remaining time until expiry (zero when disarmed) plus the interval; smoke-timer-edge (PASS 2026-09-26) |
@@ -354,7 +354,7 @@ strength of a boilerplate note.
 | `clock_adjtime` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `gettimeofday` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `settimeofday` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
-| `times` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `times` | time | `partial` | `smoke-proc-stress`, `cpu-accounting-test` | Process and waited-child user/system CPU samples in USER_HZ, including reaped threads and descendants. |
 | `alarm` | time | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `uname` | system | `partial` | `smoke-abi-linux` | implemented subset; Linux edge semantics remain documented gaps |
 | `sysinfo` | system | `partial` | `smoke-abi-linux` | implemented subset; Linux edge semantics remain documented gaps |
@@ -408,7 +408,7 @@ strength of a boilerplate note.
 | `delete_module` | modules | `partial` | `smoke-syscall-ext` | unloads a drvmod module by name; pinned (driver-registered) modules return -EBUSY |
 | `finit_module` | modules | `partial` | `smoke-syscall-ext` | loads a drvmod module from an already-open fd; requires CAP_SYS_MODULE |
 | `userfaultfd` | memory | `partial` | `smoke-syscall-ext` | MISSING-mode anonymous ranges; UFFDIO_API/REGISTER/UNREGISTER/COPY/ZEROPAGE/WAKE; no fork/shmem/WP modes |
-| `perf_event_open` | perf | `partial` | `smoke-syscall-ext` | PERF_TYPE_SOFTWARE events (CPU/TASK clock, page faults, context switches); read(2)+ENABLE/DISABLE/RESET/PERIOD/ID; no PMU or hardware events, no mmap ring; PERF_FLAG_FD_OUTPUT and the SET_OUTPUT ioctl report -EOPNOTSUPP rather than accepting an output fd and discarding it |
+| `perf_event_open` | perf | `partial` | `smoke-syscall-ext`, `cpu-accounting-test` | PERF_TYPE_SOFTWARE events (per-task clocks in nanoseconds, page faults, context switches); read(2)+ENABLE/DISABLE/RESET/PERIOD/ID; no PMU or hardware events, no mmap ring; PERF_FLAG_FD_OUTPUT and the SET_OUTPUT ioctl report -EOPNOTSUPP rather than accepting an output fd and discarding it |
 | `arch_prctl` | arch | `partial` | `smoke-proc-stress` | x86_64 ARCH_SET/GET_FS/GS and GET_CPUID; non-x86 fallback -EOPNOTSUPP (arch-correct) |
 | `restart_syscall` | system | `partial` | `smoke-syscall-ext` | replays the dispatcher-saved interrupted syscall (nr+args restart block); -ENOSYS with nothing pending; nanosleep-style argument rewriting not modeled |
 | `kcmp` | process | `partial` | `smoke-syscall-ext` | Linux-exact type enum incl. KCMP_EPOLL_TFD over open-file identity; both targets gated by CAP_SYS_PTRACE or ptrace access |
@@ -525,7 +525,7 @@ Every former explicit `-ENOSYS` placeholder in `syscall_table.def` is now implem
 | `delete_module` | **implemented** | drvmod unload by name (privileged). | Yes |
 | `finit_module` | **implemented** | drvmod load from an fd (privileged). | Yes |
 | `userfaultfd` | **implemented** | MISSING-mode anonymous ranges with PAGEFAULT events and COPY/ZEROPAGE resolution (`kernel/ipc/userfaultfd.c`); no fork/shmem/WP modes. | Yes |
-| `perf_event_open` | **implemented** | PERF_TYPE_SOFTWARE events with read(2) and the core ioctls (`kernel/abi/linux/sys_perf.c`); no PMU/hardware events or mmap ring. | Yes |
+| `perf_event_open` | perf | `partial` | `smoke-syscall-ext`, `cpu-accounting-test` | PERF_TYPE_SOFTWARE events (per-task clocks in nanoseconds, page faults, context switches); read(2)+ENABLE/DISABLE/RESET/PERIOD/ID; no PMU or hardware events, no mmap ring; PERF_FLAG_FD_OUTPUT and the SET_OUTPUT ioctl report -EOPNOTSUPP rather than accepting an output fd and discarding it |
 
 `arch_prctl` is not one of these 16 direct placeholders. The x86_64 implementation supports `ARCH_SET_FS`/`ARCH_GET_FS` and `ARCH_SET_GS`/`ARCH_GET_GS` plus `ARCH_GET_CPUID`; unsupported operations return `-EINVAL`, and the generic non-x86_64 fallback returns `-EOPNOTSUPP` (the arch-correct answer on platforms without x86 segment registers). The generated table classifies it `partial` for the x86_64 surface with the arch fallback documented.
 

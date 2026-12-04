@@ -166,7 +166,9 @@ pub const PF_A20_BOOT_REPORT: i32 = 125;
 pub const PF_A20_PORTING_REPORT: i32 = 126;
 pub const PF_A20_TRACE: i32 = 127;
 pub const PF_A20_OBSERVABILITY: i32 = 128;
-pub const PF_TYPE_COUNT: i32 = 129;
+pub const PF_TID_STAT: i32 = 129;
+pub const PF_TID_STATUS: i32 = 130;
+pub const PF_TYPE_COUNT: i32 = 131;
 pub const MAX_SWAPFILES: c_int = 16;
 pub const PAGE_SIZE: u64 = 4096;
 
@@ -543,9 +545,8 @@ pub struct ProcfsChildNode {
     pub pid: i32,
     pub is_symlink: u32,
     /// The type the vnode classification uses.  It differs from `ty` only for
-    /// `/proc/self` and `/proc/thread-self`: those store a `PF_ROOT` entry so
-    /// that the directory resolves against the caller, but they are classified
-    /// as the `PF_SELF`/`PF_THREAD_SELF` directory they name.
+    /// `/proc/self`, which stores a `PF_ROOT` entry for process lookup and
+    /// uses the `PF_SELF` directory class.
     pub class_type: i32,
 }
 
@@ -574,7 +575,7 @@ pub unsafe extern "C" fn a20_procfs_child_node(
     }
     let is_root = parent_type == PF_ROOT;
     let root_global = is_root && parent_pid == 0;
-    let root_task = is_root && (parent_pid > 0 || parent_pid == -1);
+    let root_task = (is_root || parent_type == PF_THREAD_SELF) && (parent_pid > 0 || parent_pid == -1);
 
     macro_rules! n {
         ($lit:expr) => {
@@ -814,7 +815,7 @@ pub unsafe extern "C" fn a20_procfs_child_node(
         if global == 0 {
             return ENOENT;
         }
-        put!(PF_ROOT, global as i32, 0);
+        put!(PF_THREAD_SELF, global as i32, 0);
     }
     if parent_type == PF_PID_NS {
         let ns = [
@@ -835,7 +836,10 @@ pub unsafe extern "C" fn a20_procfs_child_node(
         }
         return ENOENT;
     }
-    if root_global && (global_type == PF_SELF || global_type == PF_THREAD_SELF) {
+    if root_global && global_type == PF_THREAD_SELF {
+        put!(PF_THREAD_SELF, -1, 0);
+    }
+    if root_global && global_type == PF_SELF {
         put_class!(PF_ROOT, -1, 0, global_type);
     }
     if root_global && unsafe { is_pid_str(name) } {
@@ -856,6 +860,12 @@ pub unsafe extern "C" fn a20_procfs_child_node(
     }
     if root_task && n!(b"cgroup") {
         put!(PF_PID_CGROUP, parent_pid, 0);
+    }
+    if parent_type == PF_THREAD_SELF && global_type == PF_PID_STAT {
+        put!(PF_TID_STAT, parent_pid, 0);
+    }
+    if parent_type == PF_THREAD_SELF && global_type == PF_PID_STATUS {
+        put!(PF_TID_STATUS, parent_pid, 0);
     }
     if root_task {
         let pid_files = [
@@ -1128,6 +1138,15 @@ pub struct A20PidRaw {
     pub vmdata_kb: u64,
     pub mls_clearance: u32,
     pub mls_ceiling: u32,
+    pub tgid: i32,
+    pub threads: u32,
+    pub minor_faults: u64,
+    pub child_minor_faults: u64,
+    pub major_faults: u64,
+    pub child_major_faults: u64,
+    pub peak_rss_kb: u64,
+    pub voluntary: u64,
+    pub involuntary: u64,
 }
 
 #[repr(C)]
@@ -1192,7 +1211,7 @@ pub type SysvipcFn = extern "C" fn(*mut A20SysvipcRaw);
 pub type ConfigGzFn = extern "C" fn(*mut *const u8, *mut usize);
 pub type OverflowIdFn = extern "C" fn(c_int) -> c_int;
 pub type PsiRenderFn = extern "C" fn(c_int, *mut c_char, usize) -> c_int;
-pub type PidRawFn = extern "C" fn(c_int, *mut A20PidRaw) -> c_int;
+pub type PidRawFn = extern "C" fn(c_int, c_int, *mut A20PidRaw) -> c_int;
 pub type PidStrFn = extern "C" fn(c_int, c_int, *mut c_char, usize) -> c_int;
 pub type PidIoFn = extern "C" fn(c_int, *mut A20PidIoRaw) -> c_int;
 pub type SessionIdFn = extern "C" fn(c_int) -> c_int;
@@ -1905,6 +1924,15 @@ fn zero_pid() -> A20PidRaw {
         vmdata_kb: 0,
         mls_clearance: 0,
         mls_ceiling: 0,
+        tgid: 0,
+        threads: 0,
+        minor_faults: 0,
+        child_minor_faults: 0,
+        major_faults: 0,
+        child_major_faults: 0,
+        peak_rss_kb: 0,
+        voluntary: 0,
+        involuntary: 0,
     }
 }
 
@@ -2214,7 +2242,7 @@ pub unsafe extern "C" fn a20_procfs_generate(
         }
         PF_FSTYPE => {
             let _ = w.bytes(
-                b"nodev\tproc\nnodev\tcgroup\nnodev\tcgroup2\n\text4\n\tvfat\n\tramfs\n\ttmpfs\n",
+                b"nodev\tproc\nnodev\tcgroup\nnodev\tcgroup2\n\text4\n\tbtrfs\n\tvfat\n\tramfs\n\ttmpfs\n",
             );
             true
         }
@@ -2499,25 +2527,30 @@ pub unsafe extern "C" fn a20_procfs_generate(
             let _ = w.bytes(zero_terminated(&tmp));
             true
         }
-        PF_PID_STAT => {
+        PF_PID_STAT | PF_TID_STAT => {
             let mut p = zero_pid();
-            if (g.pid_raw)(pid, &mut p) == 0 {
+            if (g.pid_raw)(pid, (ty == PF_TID_STAT) as c_int, &mut p) == 0 {
                 let _ = write!(w, "{} (unknown) S 0 0\n", pid);
             } else {
                 let _ = write!(
                     w,
-                    "{} ({}) {} {} {} {} 0 0 0 0 0 0 0 {} {} {} {} {} 0 1 0 {} {} {} -1 0 0 0 0 0 0 0 0 0 0 0 0 0 {}\n",
+                    "{} ({}) {} {} {} {} 0 0 0 {} {} {} {} {} {} {} {} {} 0 {} 0 {} {} {} -1 0 0 0 0 0 0 0 0 0 0 0 0 0 {}\n",
                     p.pid,
                     core::str::from_utf8(zero_terminated(&p.name)).unwrap_or(""),
                     p.state_char as char,
                     p.ppid,
                     p.pgid,
                     p.sid,
+                    p.minor_faults,
+                    p.child_minor_faults,
+                    p.major_faults,
+                    p.child_major_faults,
                     p.utime_ticks,
                     p.stime_ticks,
                     p.child_utime,
                     p.child_stime,
                     p.priority,
+                    p.threads,
                     p.start_jiffies,
                     p.vsize,
                     p.rss_pages,
@@ -2526,9 +2559,9 @@ pub unsafe extern "C" fn a20_procfs_generate(
             }
             true
         }
-        PF_PID_STATUS => {
+        PF_PID_STATUS | PF_TID_STATUS => {
             let mut p = zero_pid();
-            if (g.pid_raw)(pid, &mut p) == 0 {
+            if (g.pid_raw)(pid, (ty == PF_TID_STATUS) as c_int, &mut p) == 0 {
                 let _ = write!(w, "Name:\tunknown\nPid:\t{}\n", pid);
             } else {
                 let mut groups = [0u8; 160];
@@ -2548,13 +2581,13 @@ pub unsafe extern "C" fn a20_procfs_generate(
                 }
                 let _ = write!(
                     w,
-                    "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nSid:\t{}\nTgid:\t{}\nNgid:\t0\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nMlsClr:\t{:08x}\nMlsCeil:\t{:08x}\nLoginuid:\t{}\nThreads:\t1\nVmRSS:\t{} kB\nVmLck:\t{} kB\nVmData:\t{} kB\n",
+                    "Name:\t{}\nPid:\t{}\nPPid:\t{}\nPGid:\t{}\nSid:\t{}\nTgid:\t{}\nNgid:\t0\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nGroups:\t{}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nMlsClr:\t{:08x}\nMlsCeil:\t{:08x}\nLoginuid:\t{}\nThreads:\t{}\nVmHWM:\t{} kB\nVmRSS:\t{} kB\nVmLck:\t{} kB\nVmData:\t{} kB\nvoluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
                     core::str::from_utf8(zero_terminated(&p.name)).unwrap_or(""),
                     p.pid,
                     p.ppid,
                     p.pgid,
                     p.sid,
-                    p.pid,
+                    p.tgid,
                     core::str::from_utf8(zero_terminated(&p.state_text)).unwrap_or(""),
                     p.uid,
                     p.euid,
@@ -2572,16 +2605,20 @@ pub unsafe extern "C" fn a20_procfs_generate(
                     p.mls_clearance,
                     p.mls_ceiling,
                     (g.pid_loginuid)(pid),
+                    p.threads,
+                    p.peak_rss_kb,
                     p.rss_kb,
                     p.vmlck_kb,
-                    p.vmdata_kb
+                    p.vmdata_kb,
+                    p.voluntary,
+                    p.involuntary
                 );
             }
             true
         }
         PF_PID_STATM => {
             let mut p = zero_pid();
-            if (g.pid_raw)(pid, &mut p) == 0 {
+            if (g.pid_raw)(pid, 0, &mut p) == 0 {
                 let _ = w.bytes(b"0 0 0 0 0 0 0\n");
             } else {
                 let total = p.vsize / PAGE_SIZE;
@@ -3063,7 +3100,7 @@ mod tests {
         assert_eq!((selfn.ty, selfn.pid), (PF_ROOT, -1));
         assert_eq!(selfn.class_type, PF_SELF);
         let (_r2, tself) = child(PF_ROOT, 0, "thread-self", true);
-        assert_eq!((tself.ty, tself.pid), (PF_ROOT, -1));
+        assert_eq!((tself.ty, tself.pid), (PF_THREAD_SELF, -1));
         assert_eq!(tself.class_type, PF_THREAD_SELF);
         let (r, n) = child(PF_ROOT, 0, "42", true);
         assert_eq!((r, n.ty, n.pid), (0, PF_ROOT, 4242));
@@ -3084,7 +3121,7 @@ mod tests {
         assert_eq!(child(PF_PID_FD, 9, "abc", true).0, ENOENT);
         assert_eq!(child(PF_PID_FDINFO, 9, "7", true).1.ty, PF_PID_FDINFO_ENTRY);
         let (r, n) = child(PF_PID_TASK, 9, "42", true);
-        assert_eq!((r, n.ty, n.pid), (0, PF_ROOT, 4343));
+        assert_eq!((r, n.ty, n.pid), (0, PF_THREAD_SELF, 4343));
         assert_eq!(child(PF_PID_TASK, 9, "43", true).0, ENOENT);
         // The namespace directory is a static table.
         assert_eq!(child(PF_PID_NS, 9, "mnt", true).1.ty, PF_PID_NS_MNT);
@@ -3526,7 +3563,7 @@ mod tests {
         n as c_int
     }
 
-    extern "C" fn g_pid_raw(pid: c_int, out: *mut A20PidRaw) -> c_int {
+    extern "C" fn g_pid_raw(pid: c_int, _thread_only: c_int, out: *mut A20PidRaw) -> c_int {
         CW.with(|w| {
             let b = w.borrow();
             if !b.pid_present {
@@ -3539,6 +3576,8 @@ mod tests {
                 p.ppid = 1;
                 p.pgid = pid;
                 p.sid = pid;
+                p.tgid = pid;
+                p.threads = 2;
                 p.name[..4].copy_from_slice(b"init");
                 p.state_char = b'R';
                 p.state_text[..11].copy_from_slice(b"R (running)");
@@ -4272,7 +4311,7 @@ mod tests {
         assert_eq!(field(14), "100"); // utime
         assert_eq!(field(15), "50");  // stime
         assert_eq!(field(18), "20");  // priority
-        assert_eq!(field(20), "1");   // num_threads
+        assert_eq!(field(20), "2");   // num_threads
         assert_eq!(field(21), "0");   // itrealvalue
         assert_eq!(field(22), "7");   // starttime
         assert_eq!(field(23), "8192"); // vsize bytes
@@ -4298,7 +4337,8 @@ mod tests {
         assert!(s.contains("Groups:\t0 4\n"), "{}", s);
         assert!(s.contains("CapEff:\t0000003fffffffff\n"), "{}", s);
         assert!(s.contains("VmRSS:\t12 kB\n"), "{}", s);
-        assert!(s.ends_with("VmLck:\t0 kB\nVmData:\t8 kB\n"), "{}", s);
+        assert!(s.contains("VmLck:\t0 kB\nVmData:\t8 kB\n"), "{}", s);
+        assert!(s.contains("Threads:\t2\n"), "{}", s);
 
         CW.with(|w| w.borrow_mut().pid_present = false);
         let (_, u) = gen_text(PF_PID_STATUS, 7, 128);

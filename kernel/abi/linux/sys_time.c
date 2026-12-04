@@ -2,11 +2,14 @@
 #include "proc/proc_internal.h"
 #include "proc/userns.h"
 
+#include "sleep_abi.h"
+
 #define LINUX_USER_HZ 100ULL
 
 static uint64_t linux_ticks_to_clock_t(uint64_t ticks)
 {
-    return ticks * LINUX_USER_HZ / TICKS_PER_SEC;
+    uint64_t hz = TICKS_PER_SEC;
+    return (ticks / hz) * LINUX_USER_HZ + (ticks % hz) * LINUX_USER_HZ / hz;
 }
 
 enum {
@@ -38,8 +41,6 @@ static int clock_is_realtime(int clk) {
 static int clock_is_monotonic(int clk) {
     switch (clk) {
     case CLOCK_MONOTONIC_ID:
-    case CLOCK_PROCESS_CPUTIME_ID:
-    case CLOCK_THREAD_CPUTIME_ID:
     case CLOCK_MONOTONIC_RAW_ID:
     case CLOCK_MONOTONIC_COARSE_ID:
     case CLOCK_BOOTTIME_ID:
@@ -61,44 +62,86 @@ int64_t sys_clock_settime(int clk, void *tp) {
     return timekeeping_set_realtime((uint64_t)ts[0], (uint64_t)ts[1]);
 }
 
-int64_t sys_clock_gettime(int clk, void *tp) {
-    uint64_t ts[2];
-    if (!tp) return -EFAULT;
-    /* glibc prefers CLOCK_REALTIME_COARSE for date/time formatting. */
-    if (clock_is_realtime(clk)) timekeeping_get_realtime(ts);
-    else if (clock_is_monotonic(clk)) timekeeping_get_monotonic(ts);
-    else return -EINVAL;
-    if (copy_to_user(tp, ts, sizeof(ts)) < 0) return -EFAULT;
+/* Linux encodes process/thread clocks as (~pid << 3) | scope | kind.
+ * The two POSIX constants refer to the calling task's scheduler clock. */
+static int cpu_clock_read(int clk, int resolution, uint64_t ts[2])
+{
+    enum { CPU_PROF, CPU_VIRT, CPU_SCHED };
+    int kind = clk < 0 ? ((unsigned)clk & 3) : CPU_SCHED;
+    int thread = clk < 0 ? ((unsigned)clk & 4) : clk == CLOCK_THREAD_CPUTIME_ID;
+    int pid = clk < 0 ? (~(unsigned)clk >> 3) : 0;
+    task_t *current = proc_current();
+    if (kind > CPU_SCHED || !current)
+        return -EINVAL;
+    task_t *target = pid ? proc_find_get_user(pid) : current;
+    if (!target)
+        return -EINVAL;
+    int rc = 0;
+    uint64_t hz = kind == CPU_SCHED ? TICKS_PER_SEC : PROC_ACCOUNT_HZ;
+    if ((thread && proc_task_tgid(target) != proc_task_tgid(current)) ||
+        (!thread && pid && target->pid != proc_task_tgid(target) &&
+         (target != current || resolution))) {
+        rc = -EINVAL;
+    } else if (resolution) {
+        ts[0] = 1 / hz;
+        ts[1] = hz == 1 ? 0 : (1000000000ULL + hz - 1) / hz;
+    } else {
+        uint64_t ticks;
+        if (thread && kind == CPU_SCHED)
+            ticks = proc_thread_runtime(target);
+        else {
+            proc_usage_t usage;
+            if (thread)
+                proc_thread_usage(target, &usage);
+            else
+                proc_group_usage(target, &usage, NULL);
+            ticks = kind == CPU_SCHED ? usage.runtime : usage.user;
+            if (kind == CPU_PROF)
+                ticks += usage.system;
+        }
+        ts[0] = ticks / hz;
+        ts[1] = ticks % hz * 1000000000ULL / hz;
+    }
+    if (pid)
+        proc_put(target);
+    return rc;
+}
+
+static int read_clock(int clk, int resolution, uint64_t ts[2])
+{
+    if (clk == CLOCK_PROCESS_CPUTIME_ID || clk == CLOCK_THREAD_CPUTIME_ID || clk < 0)
+        return cpu_clock_read(clk, resolution, ts);
+    if (!clock_is_realtime(clk) && !clock_is_monotonic(clk))
+        return -EINVAL;
+    if (resolution) {
+        ts[0] = 0;
+        ts[1] = (1000000000ULL + TICKS_PER_SEC - 1) / TICKS_PER_SEC;
+    } else if (clock_is_realtime(clk))
+        timekeeping_get_realtime(ts);
+    else
+        timekeeping_get_monotonic(ts);
     return 0;
+}
+
+static int64_t clock_read_user(int clk, void *tp, int time32, int resolution)
+{
+    if (!tp && !resolution) return -EFAULT;
+    uint64_t ts[2];
+    int rc = read_clock(clk, resolution, ts);
+    if (rc || !tp) return rc;
+    return linux_sleep_write_timespec(tp, time32, ts);
+}
+
+int64_t sys_clock_gettime(int clk, void *tp) {
+    return clock_read_user(clk, tp, 0, 0);
 }
 
 int64_t sys_clock_gettime32(int clk, void *tp) {
-    uint64_t ts[2];
-    if (!tp) return -EFAULT;
-    if (clk != CLOCK_REALTIME_ID && !clock_is_monotonic(clk))
-        return -EINVAL;
-    if (clock_is_realtime(clk)) timekeeping_get_realtime(ts);
-    else timekeeping_get_monotonic(ts);
-    struct {
-        uint32_t tv_sec;
-        uint32_t tv_nsec;
-    } out32;
-    out32.tv_sec = (uint32_t)ts[0];
-    out32.tv_nsec = (uint32_t)ts[1];
-    if (copy_to_user(tp, &out32, sizeof(out32)) < 0) return -EFAULT;
-    return 0;
+    return clock_read_user(clk, tp, 1, 0);
 }
 
-int64_t sys_clock_getres(int clk, void *tp) {
-    if (!clock_is_realtime(clk) && !clock_is_monotonic(clk))
-        return -EINVAL;
-    if (tp) {
-        uint64_t ts[2];
-        ts[0] = 0;
-        ts[1] = 1000000000UL / TICKS_PER_SEC;
-        if (copy_to_user(tp, ts, sizeof(ts)) < 0) return -EFAULT;
-    }
-    return 0;
+int64_t sys_clock_getres_abi(int clk, void *tp, int time32) {
+    return clock_read_user(clk, tp, time32, 1);
 }
 
 int64_t sys_gettimeofday(void *tv, void *tz) {
@@ -132,11 +175,11 @@ int64_t sys_settimeofday(void *tv, void *tz) {
 int64_t sys_times(void *buf) {
     task_t *t = proc_current();
     if (t && buf) {
-        long tm[4];
-        memset(tm, 0, sizeof(tm));
-        tm[0] = linux_ticks_to_clock_t(t->total_time);
-        tm[2] = linux_ticks_to_clock_t(t->child_utime);
-        tm[3] = linux_ticks_to_clock_t(t->child_stime);
+        proc_usage_t self, children;
+        proc_group_usage(t, &self, &children);
+        _Static_assert(PROC_ACCOUNT_HZ == LINUX_USER_HZ, "tms is in USER_HZ units");
+        long tm[4] = {(long)self.user, (long)self.system,
+                      (long)children.user, (long)children.system};
         if (copy_to_user(buf, tm, sizeof(tm)) < 0) return -EFAULT;
     }
     return (int64_t)linux_ticks_to_clock_t(timer_get_ticks());

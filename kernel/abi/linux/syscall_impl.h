@@ -259,7 +259,7 @@ int64_t sys_bpf(int cmd, void *attr, unsigned size);
 int64_t sys_clock_settime(int clk, void *tp);
 int64_t sys_clock_gettime(int clk, void *tp);
 int64_t sys_clock_gettime32(int clk, void *tp);
-int64_t sys_clock_getres(int clk, void *tp);
+int64_t sys_clock_getres_abi(int clk, void *tp, int time32);
 int64_t sys_nanosleep(void *req, void *rem);
 int64_t sys_nanosleep_abi(const void *req, void *rem, int time32);
 int64_t sys_clock_nanosleep_abi(int clk, int flags, const void *req, void *rem, int time32);

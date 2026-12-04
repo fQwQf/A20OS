@@ -1563,13 +1563,13 @@ void proc_sched_tick(int from_user)
     }
     if (from_user) {
         cur->total_time++;
-        cur->utime_ticks++;
+        __atomic_fetch_add(&cur->utime_ticks, 1, __ATOMIC_RELAXED);
     } else if (cur->pid != 0) {
-        cur->stime_ticks++;
+        __atomic_fetch_add(&cur->stime_ticks, 1, __ATOMIC_RELAXED);
     }
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
     /* ITIMER_VIRTUAL/ITIMER_PROF expiry is driven off these counters. */
-    posix_itimer_cpu_tick(cur);
+    posix_itimer_cpu_tick(cur, from_user);
 #endif
     if (cur->pid == 0 || cur->state != PROC_RUNNING)
         return;
@@ -2831,11 +2831,16 @@ static void context_switch_locked(task_t *next) {
     (void)sched_rt_throttled_local();
     if (prev && prev != next) {
         uint64_t rr_flags = spin_lock_irqsave(&prev->park_lock);
+        uint64_t end = timer_get_ticks();
+        if (prev->cpu_run_start && end >= prev->cpu_run_start)
+            prev->cpu_runtime += end - prev->cpu_run_start;
+        prev->cpu_run_start = 0;
         (void)rt_rr_account_task(prev, now);
         spin_unlock_irqrestore(&prev->park_lock, rr_flags);
     }
     if (next && next != prev) {
         uint64_t rr_flags = spin_lock_irqsave(&next->park_lock);
+        next->cpu_run_start = timer_get_ticks();
         rt_rr_dispatch_task(next, now);
         spin_unlock_irqrestore(&next->park_lock, rr_flags);
     }
