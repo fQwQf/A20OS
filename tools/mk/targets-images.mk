@@ -233,18 +233,18 @@ $(addprefix $(RAMFS_USER_BLOB_DIR)/,busybox_inittab.o busybox_rcS.o busybox_prof
 	cd $(RAMFS_USER_BLOB_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
 		--rename-section .data=.rodata,alloc,load,readonly,data,contents $* $(abspath $@)
 
-ifneq ($(filter 1,$(RAMFS_NATIVE_TESTS) $(RAMFS_SESSION_BROKER)),)
+ifneq ($(RAMFS_NATIVE_PROGRAMS),)
+$(addprefix $(RAMFS_USER_BLOB_DIR)/,$(RAMFS_NATIVE_PROGRAMS)): $(RAMFS_USER_BLOB_DIR)/%: $(NATIVE_BUILD_DIR)/%-$(NATIVE_TAG)
+	@mkdir -p $(dir $@)
+	cp $< $@
+$(addprefix $(RAMFS_USER_BLOB_DIR)/,$(addsuffix .o,$(RAMFS_NATIVE_PROGRAMS))): $(RAMFS_USER_BLOB_DIR)/%.o: $(RAMFS_USER_BLOB_DIR)/%
+	cd $(RAMFS_USER_BLOB_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents $* $(abspath $@)
+endif
+
+ifeq ($(RAMFS_NATIVE_TESTS),1)
 RAMFS_USER_BUILD_DIR = $(USER_BUILD_DIR)
 RAMFS_USER_BUILD_STAMP = $(USER_BUILD_STAMP)
-RAMFS_SESSION_BINS := $(NATIVE_SESSIOND_BIN) $(NATIVE_SESSION_WORKER_BIN) \
-                      $(NATIVE_SESSION_EXEC_BIN)
-# Build the Native broker AFTER the user stamp.  stamps.py may run a clean
-# rebuild of build/user, which would delete prerequisites linked before it.
-RAMFS_SESSION_STAMP := $(RAMFS_USER_BLOB_DIR)/.session-built
-$(RAMFS_SESSION_STAMP): $(RAMFS_USER_BUILD_STAMP) $(RAMFS_SESSION_BINS)
-	@mkdir -p $(dir $@)
-	@touch $@
-$(RAMFS_USER_BLOBS): $(RAMFS_SESSION_STAMP)
 else
 $(RAMFS_USER_BUILD_STAMP): user/Makefile force_user_build | $(USER_BUILD_CHECK_DIRS)
 	@$(PYTHON) tools/stamps.py user \

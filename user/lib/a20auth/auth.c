@@ -4,8 +4,7 @@
  * Security invariants:
  *  - Account files are opened O_NOFOLLOW and must be regular, root-owned (or
  *    owned by the caller in a test root) and not group/world writable.
- *  - /etc/shadow is additionally refused when any world permission is set;
- *    the password database is not allowed to be world-readable.
+ *  - /etc/shadow must be private to its owner.
  *  - Password comparisons use crypt(3) and a constant-time string compare.
  *  - Unknown accounts and locked accounts still pay for one crypt operation,
  *    so the login prompt cannot be used as a cheap account oracle.
@@ -27,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -126,7 +126,7 @@ static int read_db(const char *root, const char *rel, int shadow,
     if (path_join(root, rel, path, sizeof(path)) < 0)
         return -ENAMETOOLONG;
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return -errno;
 
@@ -144,7 +144,7 @@ static int read_db(const char *root, const char *rel, int shadow,
         close(fd);
         return -EFBIG;
     }
-    if (st.st_uid != 0 && st.st_uid != geteuid()) {
+    if (st.st_uid != 0 && !(root && root[0] && st.st_uid == geteuid())) {
         close(fd);
         return -EPERM;
     }
@@ -152,7 +152,7 @@ static int read_db(const char *root, const char *rel, int shadow,
         close(fd);
         return -EPERM;
     }
-    if (shadow && (st.st_mode & 0007)) {
+    if (shadow && (st.st_mode & 0077)) {
         close(fd);
         return -EPERM;
     }
@@ -165,17 +165,17 @@ static int read_db(const char *root, const char *rel, int shadow,
     }
     size_t len = 0;
     for (;;) {
-        if (len + 1 >= cap) {
+        if (len == cap) {
             /* The file grew while we were reading it: retry with a larger
              * bounded buffer rather than returning a torn database. */
-            if (cap >= A20_AUTH_MAX_FILE) {
+            if (len > A20_AUTH_MAX_FILE) {
                 free(buf);
                 close(fd);
                 return -EFBIG;
             }
             size_t ncap = cap * 2;
-            if (ncap > A20_AUTH_MAX_FILE)
-                ncap = A20_AUTH_MAX_FILE;
+            if (ncap > A20_AUTH_MAX_FILE + 1)
+                ncap = A20_AUTH_MAX_FILE + 1;
             char *nb = realloc(buf, ncap);
             if (!nb) {
                 free(buf);
@@ -185,7 +185,7 @@ static int read_db(const char *root, const char *rel, int shadow,
             buf = nb;
             cap = ncap;
         }
-        ssize_t n = read(fd, buf + len, cap - len - 1);
+        ssize_t n = read(fd, buf + len, cap - len);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
@@ -199,6 +199,10 @@ static int read_db(const char *root, const char *rel, int shadow,
         len += (size_t)n;
     }
     close(fd);
+    if (memchr(buf, '\0', len)) {
+        free(buf);
+        return -EINVAL;
+    }
     buf[len] = '\0';
     *out = buf;
     *out_len = len;
@@ -306,11 +310,20 @@ static int parse_passwd_line(const struct db_line *line, a20_account_t *acct)
 {
     struct field f[8];
     int n = split_fields(line, f, 8);
-    if (n < 7)
+    if (n != 7)
         return -EINVAL;
     memset(acct, 0, sizeof(*acct));
     if (copy_field(acct->name, sizeof(acct->name), &f[0]) < 0)
         return -EINVAL;
+    /* Keep the shadow placeholder locked until a matching record is read.
+     * Legacy inline verifiers come from the same row as the uid and gid. */
+    if (field_is(&f[1], "x")) {
+        acct->locked = 1;
+    } else {
+        if (copy_field(acct->hash, sizeof(acct->hash), &f[1]) < 0)
+            return -EINVAL;
+        acct->locked = acct->hash[0] == '!' || acct->hash[0] == '*';
+    }
     if (field_to_uid(&f[2], &acct->uid) < 0)
         return -EINVAL;
     if (field_to_gid(&f[3], &acct->gid) < 0)
@@ -328,33 +341,61 @@ static int parse_passwd_line(const struct db_line *line, a20_account_t *acct)
     return 0;
 }
 
+/* Older A20OS writers used -1 for an unset aging field. */
+static int shadow_days(const struct field *f, long fallback, long *out)
+{
+    if (!f->n || field_is(f, "-1")) {
+        *out = fallback;
+        return 0;
+    }
+    unsigned long long v;
+    if (parse_ulong_field(f, &v, 0, 0) < 0 || v > LONG_MAX)
+        return -EINVAL;
+    *out = (long)v;
+    return 0;
+}
+
 static int parse_shadow_line(const struct db_line *line, a20_account_t *acct)
 {
-    struct field f[10];
+    struct field f[10] = {0};
     int n = split_fields(line, f, 10);
-    if (n < 2)
+    if (n < 2 || n > 9)
         return -EINVAL;
     if (copy_field(acct->name, sizeof(acct->name), &f[0]) < 0 ||
         copy_field(acct->hash, sizeof(acct->hash), &f[1]) < 0)
         return -EINVAL;
 
-    unsigned long long v;
-    acct->last_change = (n > 2 && parse_ulong_field(&f[2], &v, 1, ~0ULL) == 0)
-                            ? (long)v : -1;
-    acct->min_days = (n > 3 && parse_ulong_field(&f[3], &v, 1, 0) == 0)
-                         ? (long)v : 0;
-    acct->max_days = (n > 4 && parse_ulong_field(&f[4], &v, 1, ~0ULL) == 0)
-                         ? (long)v : -1;
-    acct->warn_days = (n > 5 && parse_ulong_field(&f[5], &v, 1, ~0ULL) == 0)
-                          ? (long)v : -1;
-    acct->inactive_days = (n > 6 && parse_ulong_field(&f[6], &v, 1, ~0ULL) == 0)
-                              ? (long)v : -1;
-    acct->expire_days = (n > 7 && parse_ulong_field(&f[7], &v, 1, ~0ULL) == 0)
-                            ? (long)v : -1;
-    if (acct->hash[0] == '!' || acct->hash[0] == '*')
-        acct->locked = 1;
+    if (shadow_days(&f[2], -1, &acct->last_change) < 0 ||
+        shadow_days(&f[3], 0, &acct->min_days) < 0 ||
+        shadow_days(&f[4], -1, &acct->max_days) < 0 ||
+        shadow_days(&f[5], -1, &acct->warn_days) < 0 ||
+        shadow_days(&f[6], -1, &acct->inactive_days) < 0 ||
+        shadow_days(&f[7], -1, &acct->expire_days) < 0)
+        return -EINVAL;
+    acct->locked = acct->hash[0] == '!' || acct->hash[0] == '*';
     acct->has_shadow = 1;
     return 0;
+}
+
+int a20_auth_root_tty_allowed(const char *root, const char *tty)
+{
+    char *buf;
+    size_t len;
+    int rc = read_db(root, "/etc/securetty", 0, &buf, &len);
+    if (rc < 0)
+        return rc == -ENOENT;
+    struct db_iter it;
+    struct db_line line;
+    iter_init(&it, buf, len);
+    int allowed = 0;
+    while (tty && *tty && iter_next(&it, &line)) {
+        if (line.n == strlen(tty) && memcmp(line.p, tty, line.n) == 0) {
+            allowed = 1;
+            break;
+        }
+    }
+    free(buf);
+    return allowed;
 }
 
 static int find_passwd_entry(const char *root, const char *name,
@@ -387,21 +428,18 @@ static int find_passwd_entry(const char *root, const char *name,
 }
 
 static int find_shadow_entry(const char *root, const char *name,
-                             a20_account_t *acct, int *found)
+                             a20_account_t *acct)
 {
     char *buf = NULL;
     size_t len = 0;
     int rc = read_db(root, "/etc/shadow", 1, &buf, &len);
-    if (rc == -ENOENT) {
-        *found = 0;
+    if (rc == -ENOENT)
         return 0;
-    }
     if (rc < 0)
         return rc;
     struct db_iter it;
     struct db_line line;
     iter_init(&it, buf, len);
-    *found = 0;
     while (iter_next(&it, &line)) {
         struct field first;
         if (line.n == 0 || line.p[0] == '#')
@@ -412,7 +450,6 @@ static int find_shadow_entry(const char *root, const char *name,
             free(buf);
             return -EINVAL;
         }
-        *found = 1;
         break;
     }
     free(buf);
@@ -431,54 +468,8 @@ int a20_auth_lookup(const char *root, const char *name, a20_account_t *out)
     if (!found)
         return A20_AUTH_E_NO_ACCOUNT;
 
-    /* A passwd field other than "x" is a legacy inline hash.  It is still
-     * parsed so an existing rootfs does not become unusable, but the change
-     * path migrates it into /etc/shadow. */
-    struct field fields[8];
-    int nf = 0;
-    int inline_legacy = 0;
-    char *buf = NULL;
-    size_t len = 0;
-    if (read_db(root, "/etc/passwd", 0, &buf, &len) == 0) {
-        struct db_iter it;
-        struct db_line line;
-        iter_init(&it, buf, len);
-        while (iter_next(&it, &line)) {
-            struct field first;
-            if (split_fields(&line, &first, 1) >= 1 && field_is(&first, name)) {
-                nf = split_fields(&line, fields, 8);
-                /* Copy out of the mapped file before it is freed: the
-                 * field descriptors point into buf. */
-                if (nf >= 2 && !field_is(&fields[1], "x")) {
-                    if (copy_field(acct.hash, sizeof(acct.hash), &fields[1]) < 0) {
-                        free(buf);
-                        return A20_AUTH_E_ERROR;
-                    }
-                    inline_legacy = 1;
-                }
-                break;
-            }
-        }
-        free(buf);
-    }
-    if (inline_legacy) {
-        acct.has_shadow = 0;
-        acct.locked = acct.hash[0] == '!' || acct.hash[0] == '*';
-    }
-
-    int sfound = 0;
-    rc = find_shadow_entry(root, name, &acct, &sfound);
-    if (rc < 0)
+    if (find_shadow_entry(root, name, &acct) < 0)
         return A20_AUTH_E_ERROR;
-    if (sfound) {
-        acct.has_shadow = 1;
-    } else if (nf >= 2 && field_is(&fields[1], "x")) {
-        /* "x" means "look in shadow".  A missing shadow entry must not fall
-         * back to an empty password. */
-        acct.hash[0] = '\0';
-        acct.has_shadow = 0;
-        acct.locked = 1;
-    }
     acct.has_password = acct.hash[0] != '\0' && !acct.locked;
     *out = acct;
     return A20_AUTH_OK;
@@ -607,7 +598,7 @@ int a20_auth_groups_for(const char *root, const a20_account_t *acct,
     iter_init(&it, buf, len);
     while (iter_next(&it, &line)) {
         struct field f[4];
-        if (split_fields(&line, f, 4) < 3 || !group_members_contains(&f[3], acct->name))
+        if (split_fields(&line, f, 4) != 4 || !group_members_contains(&f[3], acct->name))
             continue;
         gid_t g;
         if (field_to_gid(&f[2], &g) < 0)
@@ -656,7 +647,7 @@ static int parse_mode_field(const char *s, mode_t *out)
     char *end = NULL;
     errno = 0;
     unsigned long v = strtoul(s, &end, 8);
-    if (errno || !end || *end || v > 07777)
+    if (errno || end == s || *end || v > 0777)
         return -EINVAL;
     *out = (mode_t)v;
     return 0;
@@ -671,6 +662,8 @@ static int parse_u64_or_unlimited(const char *s, uint64_t *out)
         *out = A20_SESSION_RLIMIT_UNLIMITED;
         return 0;
     }
+    if (*s < '0' || *s > '9')
+        return -EINVAL;
     errno = 0;
     char *end = NULL;
     unsigned long long v = strtoull(s, &end, 0);
@@ -719,31 +712,37 @@ static int policy_apply_kv(a20_auth_policy_t *p, const char *key,
     errno = 0;
     unsigned long v = strtoul(value, &end, 10);
     int numeric = end && end != value && *end == '\0' && !errno;
-    if (strcmp(key, "min_password_len") == 0 && numeric) {
-        if (v < 6 || v > 256)
+    if (strcmp(key, "min_password_len") == 0) {
+        if (!numeric || v < 6 || v > 256)
             return -EINVAL;
         p->min_password_len = (unsigned)v;
-    } else if (strcmp(key, "max_failures") == 0 && numeric) {
-        if (v > 1000)
+    } else if (strcmp(key, "max_failures") == 0) {
+        if (!numeric || v > 1000)
             return -EINVAL;
         p->max_failures = (unsigned)v;
-    } else if (strcmp(key, "failure_window_secs") == 0 && numeric) {
-        if (v < 1 || v > 86400)
+    } else if (strcmp(key, "failure_window_secs") == 0) {
+        if (!numeric || v < 1 || v > 86400)
             return -EINVAL;
         p->failure_window_secs = (unsigned)v;
-    } else if (strcmp(key, "lockout_secs") == 0 && numeric) {
-        if (v > 86400)
+    } else if (strcmp(key, "lockout_secs") == 0) {
+        if (!numeric || v > 86400)
             return -EINVAL;
         p->lockout_secs = (unsigned)v;
-    } else if (strcmp(key, "hash_rounds") == 0 && numeric) {
-        if (v < 1000 || v > 1000000)
+    } else if (strcmp(key, "hash_rounds") == 0) {
+        if (!numeric || v < 1000 || v > 1000000)
             return -EINVAL;
         p->hash_rounds = (unsigned)v;
-    } else if (strcmp(key, "root_lockout") == 0) {
-        p->root_lockout = value[0] == '1' || value[0] == 'y' || value[0] == 'Y';
-    } else if (strcmp(key, "allow_empty_password") == 0) {
-        p->allow_empty_password = value[0] == '1' || value[0] == 'y' ||
-                                  value[0] == 'Y';
+    } else if (strcmp(key, "root_lockout") == 0 ||
+               strcmp(key, "allow_empty_password") == 0) {
+        int enabled = strcmp(value, "1") == 0 || strcasecmp(value, "y") == 0 ||
+                      strcasecmp(value, "yes") == 0 || strcasecmp(value, "true") == 0;
+        if (!enabled && strcmp(value, "0") && strcasecmp(value, "n") &&
+            strcasecmp(value, "no") && strcasecmp(value, "false"))
+            return -EINVAL;
+        if (strcmp(key, "root_lockout") == 0)
+            p->root_lockout = enabled;
+        else
+            p->allow_empty_password = enabled;
     } else if (strcmp(key, "session_cap_bounding") == 0) {
         uint64_t mask = 0;
         if (strcmp(value, "all") == 0) {
@@ -870,13 +869,19 @@ int a20_auth_policy_load(const char *root, a20_auth_policy_t *p)
 
     char *buf = NULL;
     size_t len = 0;
-    if (read_db(root, "/etc/login.defs", 0, &buf, &len) == 0) {
+    int rc = read_db(root, "/etc/login.defs", 0, &buf, &len);
+    if (rc < 0 && rc != -ENOENT)
+        return rc;
+    if (rc == 0) {
         parse_login_defs(p, buf, len);
         free(buf);
     }
     buf = NULL;
     len = 0;
-    if (read_db(root, "/etc/a20/auth.conf", 0, &buf, &len) == 0) {
+    rc = read_db(root, "/etc/a20/auth.conf", 0, &buf, &len);
+    if (rc < 0 && rc != -ENOENT)
+        return rc;
+    if (rc == 0) {
         struct db_iter it;
         struct db_line line;
         iter_init(&it, buf, len);
@@ -887,8 +892,10 @@ int a20_auth_policy_load(const char *root, a20_auth_policy_t *p)
             if (!n || *s == '#')
                 continue;
             const char *eq = memchr(s, '=', n);
-            if (!eq)
-                continue;
+            if (!eq) {
+                free(buf);
+                return -EINVAL;
+            }
             const char *ke = eq;
             while (ke > s && (ke[-1] == ' ' || ke[-1] == '\t'))
                 ke--;
@@ -900,13 +907,19 @@ int a20_auth_policy_load(const char *root, a20_auth_policy_t *p)
                 ve--;
             char key[64], value[192];
             if ((size_t)(ke - s) >= sizeof(key) ||
-                (size_t)(ve - vs) >= sizeof(value))
-                continue;
+                (size_t)(ve - vs) >= sizeof(value)) {
+                free(buf);
+                return -EINVAL;
+            }
             memcpy(key, s, (size_t)(ke - s));
             key[ke - s] = '\0';
             memcpy(value, vs, (size_t)(ve - vs));
             value[ve - vs] = '\0';
-            (void)policy_apply_kv(p, key, value);
+            rc = policy_apply_kv(p, key, value);
+            if (rc < 0 && strcmp(key, "session_landlock_rule") != 0) {
+                free(buf);
+                return rc;
+            }
         }
         free(buf);
     }
@@ -980,7 +993,7 @@ void a20_auth_session_policy_compile(const a20_auth_policy_t *policy,
              i++) {
             const a20_session_landlock_rule_t *src =
                 &policy->session.landlock_rules[i];
-            if (!src->path[0] || src->path[0] != '/' ||
+            if (!src->access || src->path[0] != '/' ||
                 (src->access & ~out->landlock_handled) != 0)
                 continue;
             out->landlock_rules[out->landlock_rule_count++] = *src;
@@ -1020,8 +1033,8 @@ int a20_auth_verify_hash(const char *password, const char *hash)
     struct crypt_data data;
     memset(&data, 0, sizeof(data));
     char *got = crypt_r(password, hash, &data);
-    int ok = got && got[0] && ct_streq(got, hash);
-    memset(&data, 0, sizeof(data));
+    int ok = got && got[0] && got[0] != '*' && ct_streq(got, hash);
+    explicit_bzero(&data, sizeof(data));
     return ok ? A20_AUTH_OK : A20_AUTH_E_DENIED;
 }
 
@@ -1090,7 +1103,7 @@ int a20_auth_make_hash(const char *password, unsigned rounds,
     struct crypt_data data;
     memset(&data, 0, sizeof(data));
     char *got = crypt_r(password, setting, &data);
-    if (!got || !got[0] || strlen(got) >= cap) {
+    if (!got || strncmp(got, setting, (size_t)sn) != 0 || strlen(got) >= cap) {
         memset(&data, 0, sizeof(data));
         return -EINVAL;
     }
@@ -1185,52 +1198,51 @@ static int state_dir(const char *root, char *out, size_t cap)
     struct stat st;
     if (lstat(out, &st) < 0)
         return -errno;
-    if (!S_ISDIR(st.st_mode) || (st.st_uid != 0 && st.st_uid != geteuid()) ||
-        (st.st_mode & 0022))
+    if (!S_ISDIR(st.st_mode) ||
+        (st.st_uid != 0 && !(root && root[0] && st.st_uid == geteuid())) ||
+        (st.st_mode & 0077))
         return -EPERM;
     return 0;
 }
 
-static int state_open(const char *root, const char *name, const char *suffix,
-                      int create, char *path, size_t path_cap, int *lock_fd)
+static int lock_file(const char *dir, const char *filename)
 {
-    if (!a20_auth_valid_name(name))
-        return -EINVAL;
-    char dir[PATH_MAX];
-    if (state_dir(root, dir, sizeof(dir)) < 0)
-        return -EINVAL;
-    int n = snprintf(path, path_cap, "%s/%s.%s", dir, name, suffix);
-    if (n < 0 || (size_t)n >= path_cap)
-        return -ENAMETOOLONG;
-
-    *lock_fd = -1;
     char lock_path[PATH_MAX];
-    if (snprintf(lock_path, sizeof(lock_path), "%s/.lock", dir) < (int)sizeof(lock_path)) {
-        int lf = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (lf >= 0) {
-            if (flock(lf, LOCK_EX) < 0) {
-                close(lf);
-            } else {
-                *lock_fd = lf;
-            }
-        }
-    }
-    if (create)
-        return 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        if (lock_fd && *lock_fd >= 0) { close(*lock_fd); *lock_fd = -1; }
+    int n = snprintf(lock_path, sizeof(lock_path), "%s/%s", dir, filename);
+    if (n < 0 || (size_t)n >= sizeof(lock_path))
+        return -ENAMETOOLONG;
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
         return -errno;
+    while (flock(fd, LOCK_EX) < 0) {
+        if (errno == EINTR)
+            continue;
+        int e = -errno;
+        close(fd);
+        return e;
     }
     return fd;
 }
 
-static void state_unlock(int fd)
+/* Keep database transactions separate from the per-attempt rate-state lock
+ * so a daemon request can update its failure count inside a transaction. */
+int a20_auth_db_lock(const char *root)
 {
-    if (fd >= 0) {
-        flock(fd, LOCK_UN);
-        close(fd);
-    }
+    char dir[PATH_MAX];
+    int rc = state_dir(root, dir, sizeof(dir));
+    return rc < 0 ? rc : lock_file(dir, "accounts.lock");
+}
+
+static int rate_lock(const char *root, const char *name, char *path, size_t cap)
+{
+    char dir[PATH_MAX];
+    int rc = state_dir(root, dir, sizeof(dir));
+    if (rc < 0)
+        return rc;
+    int n = snprintf(path, cap, "%s/%s.fail", dir, name);
+    if (n < 0 || (size_t)n >= cap)
+        return -ENAMETOOLONG;
+    return lock_file(dir, ".lock");
 }
 
 struct rate_record {
@@ -1244,16 +1256,23 @@ static int rate_read(const char *path, struct rate_record *r)
     memset(r, 0, sizeof(*r));
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
-        return -errno;
+        return errno == ENOENT ? 0 : -errno;
     char buf[128];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    ssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1);
+    } while (n < 0 && errno == EINTR);
+    int err = errno;
     close(fd);
-    if (n <= 0)
-        return 0;
+    if (n < 0)
+        return -err;
+    if (n == 0 || (size_t)n == sizeof(buf) - 1 || buf[n - 1] != '\n')
+        return -EINVAL;
     buf[n] = '\0';
-    unsigned long long f = 0, l = 0, u = 0;
-    if (sscanf(buf, "%llu %llu %llu", &f, &l, &u) != 3)
-        return 0;
+    unsigned long long f, l, u;
+    char extra;
+    if (sscanf(buf, "%llu %llu %llu %c", &f, &l, &u, &extra) != 3)
+        return -EINVAL;
     r->failures = f;
     r->last_failure = l;
     r->locked_until = u;
@@ -1267,7 +1286,7 @@ static int rate_write(const char *path, const struct rate_record *r)
                      r->failures, r->last_failure, r->locked_until);
     if (n < 0 || (size_t)n >= sizeof(buf))
         return -EINVAL;
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
                   0600);
     if (fd < 0)
         return -errno;
@@ -1285,31 +1304,22 @@ int a20_auth_rate_limit(const char *root, const char *name,
     if (!policy || policy->max_failures == 0 || !a20_auth_valid_name(name))
         return A20_AUTH_OK;
     char path[PATH_MAX];
-    int lock_fd = -1;
-    int fd = state_open(root, name, "fail", 0, path, sizeof(path), &lock_fd);
-    if (fd < 0)
-        return A20_AUTH_OK; /* no state means no lockout */
-    close(fd);
+    int lock_fd = rate_lock(root, name, path, sizeof(path));
+    if (lock_fd < 0)
+        return A20_AUTH_E_ERROR;
     struct rate_record r;
     if (rate_read(path, &r) < 0) {
-        state_unlock(lock_fd);
-        return A20_AUTH_OK;
+        close(lock_fd);
+        return A20_AUTH_E_ERROR;
     }
     time_t now = time(NULL);
     if (r.locked_until > (unsigned long long)now) {
         if (retry_after)
             *retry_after = (unsigned)(r.locked_until - (unsigned long long)now);
-        state_unlock(lock_fd);
+        close(lock_fd);
         return A20_AUTH_E_LOCKED;
     }
-    if (r.last_failure && (unsigned long long)now >
-                              r.last_failure + policy->failure_window_secs) {
-        r.failures = 0;
-        r.last_failure = 0;
-        r.locked_until = 0;
-        (void)rate_write(path, &r);
-    }
-    state_unlock(lock_fd);
+    close(lock_fd);
     return A20_AUTH_OK;
 }
 
@@ -1331,13 +1341,14 @@ int a20_auth_record_failure(const char *root, const char *name,
     }
 
     char path[PATH_MAX];
-    int lock_fd = -1;
-    int fd = state_open(root, name, "fail", 1, path, sizeof(path), &lock_fd);
-    if (fd < 0)
-        return A20_AUTH_OK;
+    int lock_fd = rate_lock(root, name, path, sizeof(path));
+    if (lock_fd < 0)
+        return A20_AUTH_E_ERROR;
     struct rate_record r;
-    if (rate_read(path, &r) < 0)
-        memset(&r, 0, sizeof(r));
+    if (rate_read(path, &r) < 0) {
+        close(lock_fd);
+        return A20_AUTH_E_ERROR;
+    }
     unsigned long long now = (unsigned long long)time(NULL);
     if (r.last_failure && now > r.last_failure + policy->failure_window_secs) {
         r.failures = 0;
@@ -1346,7 +1357,7 @@ int a20_auth_record_failure(const char *root, const char *name,
     r.failures++;
     r.last_failure = now;
     if (r.failures >= policy->max_failures) {
-        unsigned shift = (unsigned)(r.failures / policy->max_failures);
+        unsigned shift = (unsigned)(r.failures / policy->max_failures - 1);
         if (shift > 5)
             shift = 5;
         unsigned long long lock = policy->lockout_secs;
@@ -1354,21 +1365,21 @@ int a20_auth_record_failure(const char *root, const char *name,
         if (locked_for)
             *locked_for = (unsigned)(lock * (1ULL << shift));
     }
-    (void)rate_write(path, &r);
-    state_unlock(lock_fd);
-    return A20_AUTH_OK;
+    int rc = rate_write(path, &r);
+    close(lock_fd);
+    return rc == 0 ? A20_AUTH_OK : A20_AUTH_E_ERROR;
 }
 
 void a20_auth_record_success(const char *root, const char *name)
 {
     if (!a20_auth_valid_name(name))
         return;
-    char path[PATH_MAX] = "";
-    int lock_fd = -1;
-    (void)state_open(root, name, "fail", 0, path, sizeof(path), &lock_fd);
-    if (path[0])
-        unlink(path);
-    state_unlock(lock_fd);
+    char path[PATH_MAX];
+    int lock_fd = rate_lock(root, name, path, sizeof(path));
+    if (lock_fd >= 0) {
+        (void)unlink(path);
+        close(lock_fd);
+    }
 }
 
 /* ---- verification ---------------------------------------------------- */
@@ -1381,57 +1392,61 @@ static void dummy_crypt(const char *password)
     memset(&data, 0, sizeof(data));
 }
 
+int a20_auth_account_status(const a20_account_t *acct)
+{
+    if (acct->locked)
+        return A20_AUTH_E_LOCKED;
+    time_t now = time(NULL);
+    if (now < 0)
+        return A20_AUTH_E_ERROR;
+    long today = (long)(now / 86400);
+    if (acct->expire_days >= 0 && today >= acct->expire_days)
+        return A20_AUTH_E_EXPIRED;
+    if (acct->last_change == 0)
+        return A20_AUTH_E_NEED_CHANGE;
+    if (acct->last_change > 0 && acct->max_days >= 0) {
+        long age = today - acct->last_change;
+        if (age > acct->max_days) {
+            if (acct->inactive_days >= 0 && age - acct->max_days > acct->inactive_days)
+                return A20_AUTH_E_EXPIRED;
+            return A20_AUTH_E_NEED_CHANGE;
+        }
+    }
+    return A20_AUTH_OK;
+}
+
+int a20_auth_check_password(const a20_account_t *acct, const char *password,
+                            const a20_auth_policy_t *policy)
+{
+    if (!acct || acct->locked || !acct->hash[0]) {
+        dummy_crypt(password);
+        if (!acct)
+            return A20_AUTH_E_NO_ACCOUNT;
+        if (acct->locked)
+            return A20_AUTH_E_LOCKED;
+        if (!policy->allow_empty_password || !password || *password)
+            return A20_AUTH_E_DENIED;
+    } else if (a20_auth_verify_hash(password, acct->hash) != A20_AUTH_OK) {
+        return A20_AUTH_E_DENIED;
+    }
+    return a20_auth_account_status(acct);
+}
+
 int a20_auth_verify_password(const char *root, const char *name,
                              const char *password, a20_account_t *out)
 {
     a20_account_t acct;
     int rc = a20_auth_lookup(root, name, &acct);
     if (rc != A20_AUTH_OK) {
-        /* Pay one crypt operation so an unknown name is not distinguishable
-         * from a wrong password by wall-clock time. */
         dummy_crypt(password);
         return rc;
     }
-
     a20_auth_policy_t policy;
-    a20_auth_policy_load(root, &policy);
-
-    if (acct.locked) {
-        dummy_crypt(password);
-        if (out) *out = acct;
-        return A20_AUTH_E_LOCKED;
-    }
-    if (!acct.hash[0]) {
-        dummy_crypt(password);
-        if (out) *out = acct;
-        if (!policy.allow_empty_password || (password && password[0]))
-            return A20_AUTH_E_DENIED;
-    } else {
-        if (a20_auth_verify_hash(password, acct.hash) != A20_AUTH_OK) {
-            if (out) *out = acct;
-            return A20_AUTH_E_DENIED;
-        }
-    }
-
-    time_t now = time(NULL);
-    long today = (long)(now / 86400);
-    if (acct.expire_days >= 0 && today >= acct.expire_days) {
-        if (out) *out = acct;
-        return A20_AUTH_E_EXPIRED;
-    }
-    if (acct.max_days > 0 && acct.last_change >= 0 &&
-        today > acct.last_change + acct.max_days) {
-        if (acct.inactive_days >= 0 &&
-            today > acct.last_change + acct.max_days + acct.inactive_days) {
-            if (out) *out = acct;
-            return A20_AUTH_E_EXPIRED;
-        }
-        if (out) *out = acct;
-        return A20_AUTH_E_NEED_CHANGE;
-    }
+    if (a20_auth_policy_load(root, &policy) < 0)
+        return A20_AUTH_E_ERROR;
     if (out)
         *out = acct;
-    return A20_AUTH_OK;
+    return a20_auth_check_password(&acct, password, &policy);
 }
 
 /* ---- session credentials --------------------------------------------- */
@@ -1786,15 +1801,23 @@ int a20_auth_change_password(const char *root, const char *name,
         copy_str(err, err_cap, a20_auth_strerror(rc));
         return rc;
     }
+    a20_auth_policy_t policy;
+    if (a20_auth_policy_load(root, &policy) < 0)
+        return fail(err, err_cap, "cannot load authentication policy");
+    time_t now = time(NULL);
+    if (now < 0)
+        return fail(err, err_cap, "cannot read system time");
+    long today = (long)(now / 86400);
     if (!privileged) {
-        int vr = a20_auth_verify_password(root, name, old_password, NULL);
+        int vr = a20_auth_check_password(&acct, old_password, &policy);
         if (vr != A20_AUTH_OK && vr != A20_AUTH_E_NEED_CHANGE) {
             copy_str(err, err_cap, a20_auth_strerror(vr));
             return vr;
         }
+        if (vr == A20_AUTH_OK && acct.min_days > 0 && acct.last_change > 0 &&
+            today - acct.last_change < acct.min_days)
+            return fail(err, err_cap, "minimum password age has not elapsed");
     }
-    a20_auth_policy_t policy;
-    a20_auth_policy_load(root, &policy);
     char why[160];
     rc = a20_auth_check_quality(&policy, name, new_password, why, sizeof(why));
     if (rc != A20_AUTH_OK) {
@@ -1805,8 +1828,6 @@ int a20_auth_change_password(const char *root, const char *name,
     if (a20_auth_make_hash(new_password, policy.hash_rounds, hash,
                            sizeof(hash)) < 0)
         return fail(err, err_cap, "cannot generate password hash");
-    time_t now = time(NULL);
-    long today = (long)(now / 86400);
     rc = shadow_set(root, &acct, hash, today, err, err_cap);
     if (rc == 0)
         a20_auth_record_success(root, name);
@@ -2410,7 +2431,8 @@ int a20_auth_useradd(const char *root, const char *name,
     }
 
     a20_auth_policy_t policy;
-    a20_auth_policy_load(root, &policy);
+    if (a20_auth_policy_load(root, &policy) < 0)
+        return fail(err, err_cap, "cannot load authentication policy");
 
     const char *gecos = opts->gecos ? opts->gecos : name;
     const char *home = opts->home;
@@ -2422,7 +2444,9 @@ int a20_auth_useradd(const char *root, const char *name,
         home = default_home;
     }
     const char *shell = opts->shell ? opts->shell : "/bin/sh";
-    if (!clean_field(gecos) || !clean_field(home) || !clean_field(shell) ||
+    if (strlen(gecos) >= A20_AUTH_FIELD_LEN || strlen(home) >= A20_AUTH_FIELD_LEN ||
+        strlen(shell) >= A20_AUTH_FIELD_LEN ||
+        !clean_field(gecos) || !clean_field(home) || !clean_field(shell) ||
         home[0] != '/' || shell[0] != '/')
         return fail(err, err_cap, "invalid account field");
 
@@ -2624,12 +2648,12 @@ int a20_auth_usermod_fields(const char *root, const char *name,
     const char *shell = acct.shell;
     const char *home = acct.home;
     if (new_shell) {
-        if (new_shell[0] != '/' || !clean_field(new_shell))
+        if (new_shell[0] != '/' || strlen(new_shell) >= sizeof(acct.shell) || !clean_field(new_shell))
             return fail(err, err_cap, "invalid shell path");
         shell = new_shell;
     }
     if (new_home) {
-        if (new_home[0] != '/' || !clean_field(new_home))
+        if (new_home[0] != '/' || strlen(new_home) >= sizeof(acct.home) || !clean_field(new_home))
             return fail(err, err_cap, "invalid home path");
         home = new_home;
     }
@@ -2653,7 +2677,8 @@ int a20_auth_groupadd(const char *root, const char *name, gid_t gid,
         return fail(err, err_cap, "group already exists: %s", name);
 
     a20_auth_policy_t policy;
-    a20_auth_policy_load(root, &policy);
+    if (a20_auth_policy_load(root, &policy) < 0)
+        return fail(err, err_cap, "cannot load authentication policy");
     if (have_gid) {
         /* An administrator may create a low-numbered system group explicitly;
          * only the reserved 0 and overflow id are refused. */

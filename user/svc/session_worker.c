@@ -5,8 +5,8 @@
  * connection handle at A20_SESSION_CONN_SLOT.  The worker:
  *   - receives the request plus the caller's stdio handles (SCM_RIGHTS),
  *   - reads the kernel-attested peer euid,
- *   - asks a20-authd for the target account (LOOKUP) and, unless the caller
- *     is root or the target itself, VERIFYs the password,
+ *   - queries the session policy and, for a switch to a different uid by a
+ *     non-root peer, uses the identity and policy returned with VERIFY,
  *   - spawns /bin/a20-session-exec with sys_a20_task_spawn v6, already
  *     dropped to the target uid/gid and with an empty capability set,
  *   - waits for the session and returns its exit status.
@@ -138,7 +138,7 @@ static void append_i64(char *dst, uint32_t cap, int64_t value)
     dst[used] = '\0';
 }
 
-static int authd_call(uint32_t op, const char *user, const char *password,
+static int authd_call(uint32_t op, uint32_t flags, const char *user, const char *password,
                       a20_authd_response_t *out)
 {
     a20_handle_t sock = A20_HANDLE_NULL;
@@ -157,11 +157,18 @@ static int authd_call(uint32_t op, const char *user, const char *password,
         return -1;
     }
 
+    a20_net_peer_creds_args_t peer = {0};
+    if (a20_net_peer_creds(sock, &peer) != A20_OK || !peer.valid || peer.uid != 0) {
+        a20_hdl_close(sock);
+        return -1;
+    }
+
     a20_authd_request_t req;
     a20_memset(&req, 0, sizeof(req));
     req.magic = A20_AUTHD_MAGIC;
     req.version = A20_AUTHD_VERSION;
     req.op = op;
+    req.flags = flags;
     copy_str(req.user, sizeof(req.user), user);
     if (password)
         copy_str(req.password, sizeof(req.password), password);
@@ -169,6 +176,7 @@ static int authd_call(uint32_t op, const char *user, const char *password,
     a20_memset(out, 0, sizeof(*out));
     int ok = send_all(sock, &req, sizeof(req)) == 0 &&
              recv_all(sock, out, sizeof(*out), 0, 0, 0, 0, 0) == 0;
+    a20_memset(&req, 0, sizeof(req));
     a20_hdl_close(sock);
     if (!ok || out->magic != A20_AUTHD_MAGIC ||
         out->version != A20_AUTHD_VERSION)
@@ -200,7 +208,8 @@ int main(int argc, char **argv, char **envp)
     a20_memset(&timeout_cfg, 0, sizeof(timeout_cfg));
     timeout_cfg.fields = A20_SOCKET_RX_TIMEOUT;
     timeout_cfg.receive_timeout_ns = 5ull * 1000ull * 1000ull * 1000ull;
-    (void)a20_hdl_socket_config(conn, 1, &timeout_cfg);
+    if (a20_hdl_socket_config(conn, 1, &timeout_cfg) != A20_OK)
+        finish(conn, A20_SESSION_E_INTERNAL, 0, "cannot set request timeout");
 
     a20_session_request_t req;
     a20_net_scm_rights_t scm;
@@ -231,59 +240,55 @@ int main(int argc, char **argv, char **envp)
 
     a20_net_peer_creds_args_t pc;
     a20_memset(&pc, 0, sizeof(pc));
-    int have_peer = a20_net_peer_creds(conn, &pc) == A20_OK && pc.valid;
-    int caller_root = have_peer && pc.uid == 0;
+    if (a20_net_peer_creds(conn, &pc) != A20_OK || !pc.valid)
+        finish(conn, A20_SESSION_E_PERM, 0, "peer credentials unavailable");
+    int caller_root = pc.uid == 0;
 
-    a20_authd_response_t lookup;
-    int lr = authd_call(A20_AUTHD_OP_LOOKUP, req.user, 0, &lookup);
-    if (lr != 0 /* A20_AUTH_OK */)
-        finish(conn, A20_SESSION_E_ACCOUNT, 0, "unknown account");
+    a20_authd_response_t account;
+    uint32_t flags = caller_root ? 0 : A20_AUTHD_SESSION_REQUIRE_ACTIVE;
+    if (authd_call(A20_AUTHD_OP_SESSION_POLICY, flags, req.user, 0, &account) != 0)
+        finish(conn, A20_SESSION_E_ACCOUNT, 0, "account unavailable");
 
-    int caller_self = have_peer && (uint32_t)pc.uid == (uint32_t)lookup.uid;
-    if (lookup.locked && !caller_root)
-        finish(conn, A20_SESSION_E_AUTH, 0, "account is locked");
-
-    if (!caller_root && !caller_self) {
-        a20_authd_response_t verify;
-        int vr = authd_call(A20_AUTHD_OP_VERIFY, req.user, req.password,
-                            &verify);
-        if (vr != 0 /* A20_AUTH_OK */)
-            finish(conn, A20_SESSION_E_AUTH, 0,
-                   verify.message[0] ? verify.message : "authentication failed");
+    if (!caller_root && pc.uid != account.uid) {
+        /* Use the identity and policy returned with this password check. */
+        if (authd_call(A20_AUTHD_OP_VERIFY, 0, req.user, req.password, &account) != 0)
+            finish(conn, A20_SESSION_E_AUTH, 0, "authentication failed");
     }
-
-    /* The daemon owns the auth.conf parser.  A missing policy answer fails
-     * the session instead of spawning with a wider default. */
-    a20_authd_response_t policy_resp;
-    if (authd_call(A20_AUTHD_OP_SESSION_POLICY, req.user, 0, &policy_resp) != 0)
-        finish(conn, A20_SESSION_E_INTERNAL, 0, "session policy unavailable");
+    a20_memset(req.password, 0, sizeof(req.password));
     a20_session_policy_t policy;
     a20_memset(&policy, 0, sizeof(policy));
-    policy.cap_bounding = policy_resp.session_cap_bounding;
-    policy.cap_bounding_set = policy_resp.session_cap_bounding_set;
-    policy.rlimit_mask = policy_resp.session_rlimit_mask;
+    policy.cap_bounding = account.session_cap_bounding;
+    policy.cap_bounding_set = account.session_cap_bounding_set;
+    policy.rlimit_mask = account.session_rlimit_mask;
     for (int i = 0; i < A20_SESSION_RLIMIT_COUNT; i++) {
-        policy.rlimit_soft[i] = policy_resp.session_rlimit_soft[i];
-        policy.rlimit_hard[i] = policy_resp.session_rlimit_hard[i];
+        policy.rlimit_soft[i] = account.session_rlimit_soft[i];
+        policy.rlimit_hard[i] = account.session_rlimit_hard[i];
     }
-    policy.landlock_handled = policy_resp.session_landlock_handled;
-    policy.landlock_rule_count = policy_resp.session_landlock_rule_count;
+    policy.landlock_handled = account.session_landlock_handled;
+    policy.landlock_rule_count = account.session_landlock_rule_count;
     if (policy.landlock_rule_count > A20_SESSION_LANDLOCK_MAX_RULES)
-        policy.landlock_rule_count = A20_SESSION_LANDLOCK_MAX_RULES;
+        finish(conn, A20_SESSION_E_PROTO, 0, "invalid Landlock rule count");
     for (uint32_t i = 0; i < policy.landlock_rule_count; i++)
-        policy.landlock_rules[i] = policy_resp.session_landlock_rules[i];
-    policy.mls_ceiling = policy_resp.session_mls_ceiling;
-    policy.mls_ceiling_set = policy_resp.session_mls_ceiling_set;
+        policy.landlock_rules[i] = account.session_landlock_rules[i];
+    policy.mls_ceiling = account.session_mls_ceiling;
+    policy.mls_ceiling_set = account.session_mls_ceiling_set;
 
-    const char *shell = req.shell[0] == '/' ? req.shell : lookup.shell;
-    if (shell[0] != '/') {
-        copy_str(lookup.shell, sizeof(lookup.shell), "/bin/sh");
-        shell = lookup.shell;
-    }
-    if (bounded_len(lookup.home, sizeof(lookup.home)) >= sizeof(lookup.home) ||
-        bounded_len(lookup.name, sizeof(lookup.name)) >= sizeof(lookup.name) ||
-        bounded_len(shell, sizeof(lookup.shell)) >= sizeof(lookup.shell))
+    if (bounded_len(account.home, sizeof(account.home)) >= sizeof(account.home) ||
+        bounded_len(account.name, sizeof(account.name)) >= sizeof(account.name) ||
+        bounded_len(account.shell, sizeof(account.shell)) >= sizeof(account.shell))
         finish(conn, A20_SESSION_E_INTERNAL, 0, "unterminated account metadata");
+    if (account.shell[0] != '/')
+        finish(conn, A20_SESSION_E_ACCOUNT, 0, "invalid account shell");
+    const char *acct_shell = account.shell;
+    const char *acct_base = acct_shell;
+    for (const char *p = acct_shell; *p; p++)
+        if (*p == '/')
+            acct_base = p + 1;
+    if (!caller_root && (contains_str(acct_base, "nologin") ||
+                         a20_strcmp(acct_base, "false") == 0))
+        finish(conn, A20_SESSION_E_ACCOUNT, 0, "account shell is disabled");
+
+    const char *shell = req.shell[0] == '/' ? req.shell : acct_shell;
     if (bounded_len(shell, A20_SESSION_MAX_PATH) >= A20_SESSION_MAX_PATH)
         finish(conn, A20_SESSION_E_INTERNAL, 0, "target shell path too long");
     const char *shell_base = shell;
@@ -336,8 +341,8 @@ int main(int argc, char **argv, char **envp)
         (char *)(oa.path ? (const char *)(uintptr_t)oa.path
                          : A20_SESSION_EXEC_PATH),
         (char *)shell,
-        lookup.home,
-        lookup.name,
+        account.home,
+        account.name,
         login_arg,
         (char *)req.command,
         0,
@@ -360,8 +365,8 @@ int main(int argc, char **argv, char **envp)
     ta.stdin_handle = (a20_handle_t)scm.handles[0];
     ta.stdout_handle = (a20_handle_t)scm.handles[1];
     ta.stderr_handle = (a20_handle_t)scm.handles[2];
-    ta.uid = lookup.uid;
-    ta.gid = lookup.gid;
+    ta.uid = account.uid;
+    ta.gid = account.gid;
     ta.credential_flags = A20_SPAWN_SET_CREDENTIALS;
     ta.cap_effective = 0;
     ta.cap_permitted = 0;
@@ -378,14 +383,16 @@ int main(int argc, char **argv, char **envp)
     a20_spawn_landlock_rule_t ll_rules[A20_SESSION_LANDLOCK_MAX_RULES];
     a20_memset(ll_rules, 0, sizeof(ll_rules));
     uint32_t ll_count = policy.landlock_rule_count;
-    if (ll_count > A20_SESSION_LANDLOCK_MAX_RULES)
-        ll_count = A20_SESSION_LANDLOCK_MAX_RULES;
-    if (policy.landlock_handled && ll_count) {
+    if (policy.landlock_handled) {
+        if (!ll_count)
+            finish(conn, A20_SESSION_E_ACCOUNT, 0, "Landlock baseline has no allowed directories");
         for (uint32_t i = 0; i < ll_count; i++) {
             ll_rules[i].path = (uint64_t)(uintptr_t)
                 policy.landlock_rules[i].path;
             ll_rules[i].path_len =
-                (uint32_t)a20_strlen(policy.landlock_rules[i].path);
+                bounded_len(policy.landlock_rules[i].path, A20_SESSION_LANDLOCK_PATH_MAX);
+            if (ll_rules[i].path_len == A20_SESSION_LANDLOCK_PATH_MAX)
+                finish(conn, A20_SESSION_E_PROTO, 0, "unterminated Landlock path");
             ll_rules[i].allowed_access = policy.landlock_rules[i].access;
         }
         ta.landlock_rules = (uint64_t)(uintptr_t)ll_rules;

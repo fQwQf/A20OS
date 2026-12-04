@@ -28,6 +28,8 @@ int a20_open_console(void);
  * discipline.  Treat it as an interactive console even though isatty() is
  * false; pipes and regular files are still rejected. */
 int a20_fd_is_console(int fd);
+/* Authenticate a connected local authentication or session service. */
+int a20_peer_is_root(int fd);
 
 /* Establishes a login/su session: environment, cwd, umask, supplementary
  * groups and uid/gid.  Returns only on error; on success it execve()s the

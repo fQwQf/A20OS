@@ -88,6 +88,11 @@ typedef struct a20_account {
 
 /* ---- account database ------------------------------------------------ */
 
+/* Hold this fd across a daemon request or an administrative read/modify/write
+ * operation. close() releases it. Returns a negative errno on failure. */
+int a20_auth_db_lock(const char *root);
+int a20_auth_root_tty_allowed(const char *root, const char *tty);
+
 /* Account/group names are restricted to [A-Za-z0-9_][A-Za-z0-9_.-]*, at most
  * A20_AUTH_NAME_LEN bytes.  This is the one validator used before a name is
  * placed in a /etc line or in a /run state-file name. */
@@ -116,6 +121,10 @@ int a20_auth_groups_for(const char *root, const a20_account_t *acct,
  * change flow before starting the session.  `out` may be NULL. */
 int a20_auth_verify_password(const char *root, const char *name,
                              const char *password, a20_account_t *out);
+/* Check the same account snapshot used for authorization and session setup. */
+int a20_auth_account_status(const a20_account_t *acct);
+int a20_auth_check_password(const a20_account_t *acct, const char *password,
+                            const a20_auth_policy_t *policy);
 int a20_auth_verify_hash(const char *password, const char *hash);
 int a20_auth_make_hash(const char *password, unsigned rounds,
                        char *out, size_t cap);

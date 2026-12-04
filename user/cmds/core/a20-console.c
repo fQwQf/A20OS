@@ -10,13 +10,16 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-    if (access("/etc/a20/console-dev", F_OK) == 0) {
+    struct stat marker;
+    if (lstat("/etc/a20/console-dev", &marker) == 0 &&
+        S_ISREG(marker.st_mode) && marker.st_uid == 0 && !(marker.st_mode & 0022)) {
         execl("/bin/sh", "-sh", NULL);
         fprintf(stderr, "a20-console: cannot exec /bin/sh: %s\n",
                 strerror(errno));

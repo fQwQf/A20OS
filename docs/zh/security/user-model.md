@@ -16,14 +16,14 @@
 |---|---|---|
 | `/etc/passwd` | `name:x:uid:gid:gecos:home:shell` | 0644，root 所有，不得 group/world 可写 |
 | `/etc/group` | `name:x:gid:members` | 0644，root 所有，不得 group/world 可写 |
-| `/etc/shadow` | `name:hash:lastchg:min:max:warn:inactive:expire:` | **0600**，root 所有；任何 world 位或 group/world 写位都会使读取失败 |
+| `/etc/shadow` | `name:hash:lastchg:min:max:warn:inactive:expire:` | **0600**，root 所有；group 或 other 的任一权限位都会使读取失败 |
 | `/etc/login.defs` | UID/GID 范围、UMASK、HOME_MODE、SHA_CRYPT_MIN_ROUNDS | 0644 |
 | `/etc/a20/auth.conf` | 密码长度、失败次数、锁定时长、哈希轮数；普通会话 `session_cap_bounding` / `session_rlimit_*` / `session_landlock_*` / `session_mls_ceiling` 基线 | 0644 |
 | `/etc/securetty` | 允许 root 登录的终端名（可选） | 0644；不存在时不限制终端 |
-| `/etc/a20/firstboot` | 首次启动 root 密码登记标记 | rootfs 内 root 所有；首次成功后删除 |
+| `/etc/a20/firstboot` | 首次启动 root 密码登记标记 | rootfs 内 root 所有；首次成功后由 authd 删除 |
 | `/etc/a20/console-dev` | **仅供开发镜像**的无认证控制台标记 | 缺失时 `a20-console` 启动认证登录 |
 
-`read_db()` 统一执行：`O_NOFOLLOW`、regular file、owner root（或测试根下的调用者）、大小上限 1 MiB、拒绝 group/world 可写；`/etc/shadow` 额外拒绝任何 world 位。数据库写入使用同目录临时文件 + `fsync` + `rename` + 目录 `fsync`，`/etc/shadow` 强制 0600、root 所有。
+`read_db()` 统一执行：`O_NOFOLLOW`、regular file、owner root（测试根允许调用者持有文件）、大小上限 1 MiB、拒绝 group/world 可写；`/etc/shadow` 额外拒绝任何 group/other 权限位。数据库写入使用同目录临时文件 + `fsync` + `rename` + 目录 `fsync`，`/etc/shadow` 强制 0600、root 所有。authd 与账户管理命令在读取和改写账户记录期间持有同一把 `/run/a20-auth/accounts.lock` 文件锁，避免并发改密和增删账户覆盖彼此的更新。
 
 ## 3. 密码与认证
 
@@ -31,7 +31,7 @@
 - 校验使用 `crypt_r(3)`，结果做常量时间比较；未知账号、锁定账号仍调用一次 crypt。
 - `/etc/passwd` 中的非 `x` 密码字段按遗留内联散列读取；修改密码时迁移到 `/etc/shadow`并把 passwd 字段改为 `x`。
 - 密码质量：默认至少 10 字符，拒绝包含账号名、常见弱口令、单一重复字符、控制字符；少于 16 字符时要求至少三类字符。策略可由 `/etc/a20/auth.conf` 调整。
-- 账号状态：`!`/`*` 前缀为锁定；`lastchg/max/inactive/expire` 按天执行。过期但在 inactive 窗口内返回“要求修改”，login/su 会先完成改密再进入会话；超过 inactive 或 expire 直接拒绝。
+- 账号状态：`!`/`*` 前缀为锁定；`lastchg/max/inactive/expire` 按天执行。`lastchg=0` 或密码超过最大使用天数时，控制台登录要求改密，`su` 拒绝普通用户建立会话。超过 inactive 窗口或账号有效期后拒绝认证。普通用户主动改密还须满足 `min` 天数。
 - 失败限制：默认 5 次/15 分钟窗口，锁 300 秒并指数增长；root 默认不永久锁定（避免把控制台锁死），仍受重试延迟约束。成功认证清除失败记录。
 
 ### 3.1 会话基线编译器
@@ -52,7 +52,7 @@
 
 普通账号未配置 cap_bounding 时默认 0，未配置 rlimit 时取保守默认（NOFILE 1024、NPROC 256、AS 1 GiB、CORE 0、STACK 8 MiB）。root 会话刻意豁免：cap_bounding 为全部有效位，rlimit/Landlock/MLS ceiling 不设普通用户基线，避免救援/管理 shell 被限制。登录路径在 root 身份下、drop 前用 `landlock_restrict_self` 和 `A20_SESSION_PR_MLS_CEILING` 装配；broker 把同一编译结果放入 `task_spawn` v6，内核在 child runnable 前应用 Landlock 层和 ceiling。Landlock 规则在 `task_spawn` 中按**子进程 root** 解析为全局路径，避免 chroot 下 `/tmp` 与 `/extra/tmp` 规则错配。
 
-authd 的 `SESSION_POLICY` 操作返回编译结果；a20-login 用它调用 `setrlimit` + `PR_CAPBSET_DROP`、Landlock 系统调用和 `A20_SESSION_PR_MLS_CEILING`，session broker 用它填充 `task_spawn` v6 的 `cap_bounding`/`rlimit_*` 与 Landlock/MLS ceiling（v7 另含 Biba 完整性字段），由内核在子进程 runnable 前一次性装配。权限判定仍按 peer euid：非 root 只能查询自身策略。
+authd 协议 v5 在密码验证成功时一起返回已验证的账户身份和编译后的策略。免密会话从 `SESSION_POLICY` 取得同样的字段；a20-login 用它调用 `setrlimit` + `PR_CAPBSET_DROP`、Landlock 系统调用和 `A20_SESSION_PR_MLS_CEILING`，session broker 用它填充 `task_spawn` v6 的 `cap_bounding`/`rlimit_*` 与 Landlock/MLS ceiling（v7 另含 Biba 完整性字段），由内核在子进程 runnable 前一次性装配。权限判定仍按 peer euid：非 root 只能查询自身策略。
 
 ## 4. 谁可以认证谁
 
@@ -69,16 +69,16 @@ authd 的 `SESSION_POLICY` 操作返回编译结果；a20-login 用它调用 `se
 
 ### 4.1 a20-authd 权限分离
 
-`a20-authd` 是常驻的本地认证服务（入口 `user/svc/authd/authd.c`，实现 `user/lib/a20auth/authd_server.c`），独占 `/etc/shadow` 和 `/run/a20-auth` 限流状态。它监听 `/run/a20-authd.sock`，用内核的 `SO_PEERCRED` 取得调用者 euid；`SO_PEERCRED` 暴露的是连接/`socketpair` 时的 effective uid/gid（与 Linux `cred_to_ucred()` 一致），不是 real id，因此 setuid-root 工具仍以 euid 0 被识别，而 real uid 0、euid 非 0 的进程不能冒充 root。请求本身不能声明身份。协议支持 `VERIFY`、`CHANGE`、`LOCK`、`ENROLL`、`LOOKUP`、`SESSION_POLICY`：非 root 的 `VERIFY`/`LOOKUP`/`SESSION_POLICY` 只允许自身账号，普通用户只能修改自身账号，root 可以管理任意账号，首次启动登记只允许 euid 0 且 `/etc/a20/firstboot` 存在；`LOOKUP` 不返回密码哈希，`SESSION_POLICY` 返回编译后的 cap_bounding/rlimit 基线。daemon 内部统一执行 rate-limit、成功/失败记录、密码质量和审计，因此调用者即使伪造请求也绕不过限流。accept 循环用 `poll` 多路复用，单连接只允许 5 秒内提交一个定长请求，每个非 root euid 同时最多 2 个连接（root 8 个、全局 32 个），挂在半包上的本地客户端无法阻塞其他人的登录。daemon 在 `listen()` 之后创建 `/run/a20-authd.ready`，rcS/init 等待该标记后才启动控制台。`a20-login` 安装为 0700 并由 init 启动；`a20-su` 是 0755 的非特权 broker 客户端，不直接调用 authd。login 的认证输入和账户元数据只经 authd，`a20_authd_available()` 为假时直接失败，不存在“daemon 不在就自己打开 `/etc/shadow`”的旧旁路。`a20-passwd` 同样拒绝回退。单一 Rust svcmgr 的 Linux-daemon 服务类通过 `task_clone` + `execve` 启动 `/bin/a20-authd`，监视 EXITED 并按既有 flap budget 重启；server world 使用 `--authd-only` 只托管 authd，不启动 rtcd/echod/ufsd。
+`a20-authd` 是常驻的本地认证服务（入口 `user/svc/authd/authd.c`，实现 `user/lib/a20auth/authd_server.c`），独占 `/etc/shadow` 和 `/run/a20-auth` 限流状态。它监听 `/run/a20-authd.sock`，用内核的 `SO_PEERCRED` 取得调用者 euid；`SO_PEERCRED` 暴露的是连接/`socketpair` 时的 effective uid/gid（与 Linux `cred_to_ucred()` 一致），不是 real id，因此 setuid-root 工具仍以 euid 0 被识别，而 real uid 0、euid 非 0 的进程不能冒充 root。请求本身不能声明身份。协议支持 `VERIFY`、`CHANGE`、`LOCK`、`ENROLL`、`LOOKUP`、`SESSION_POLICY`：非 root 的 `VERIFY`/`LOOKUP`/`SESSION_POLICY` 只允许自身账号，普通用户只能修改自身账号，root 可以管理任意账号，首次登记要求 euid 0、受保护的常规标记文件和空散列或仅含 `!` 的 root shadow 记录；`LOOKUP` 不返回密码哈希，`SESSION_POLICY` 返回编译后的 cap_bounding/rlimit 基线。daemon 内部统一执行 rate-limit、成功/失败记录、密码质量和审计，因此调用者即使伪造请求也绕不过限流。accept 循环用 `poll` 多路复用，单连接只允许 5 秒内提交一个定长请求，每个非 root euid 同时最多 2 个连接（root 8 个、全局 32 个），挂在半包上的本地客户端无法阻塞其他人的登录。daemon 在 `listen()` 之后创建 `/run/a20-authd.ready`，rcS/init 等待该标记后才启动控制台。`a20-login` 安装为 0700 并由 init 启动；`a20-su` 是 0755 的非特权 broker 客户端，不直接调用 authd。login 的认证输入和账户元数据只经 authd，`a20_authd_available()` 为假时直接失败，不存在“daemon 不在就自己打开 `/etc/shadow`”的旧旁路。`a20-passwd` 同样拒绝回退。单一 Rust svcmgr 的 Linux-daemon 服务类通过 `task_clone` + `execve` 启动 `/bin/a20-authd`，监视 EXITED 并按既有 flap budget 重启；server world 使用 `--authd-only` 只托管 authd，不启动 rtcd/echod/ufsd。
 
 ### 4.2 Session broker（`a20-su`）
 
-`a20-su` 不再做任何凭证写入。它以固定请求结构 + SCM_RIGHTS 的三个 stdio fd 连接 `/run/a20-session.sock`。`sessiond` 对每个连接 spawn 一个 Native `a20-session-worker`（连接句柄经 task_spawn 注入槽位 100），因此一个长会话不会阻塞其他 su。全局 32 个 worker，普通 euid 同时最多 2 个，另预留 8 个 root 槽位，单个用户不能占满 broker：
+`a20-su` 不再做任何凭证写入。它以固定请求结构 + SCM_RIGHTS 的三个 stdio fd 连接 `/run/a20-session.sock`。`sessiond` 先检查全局 32 个 worker 与每 euid 配额（普通 euid 同时最多 2 个，预留 8 个 root 槽位），通过后再 spawn 一个 Native `a20-session-worker`（连接句柄经 task_spawn 注入槽位 100），因此一个长会话不会阻塞其他 su，单个用户也无法占满 broker 或触发无谓的 root worker 派生：
 
 1. worker 先把连接接收超时设为 5 秒，再用 Native `net_peer_creds` 读取内核在 accept 时捕获的 peer pid/euid/egid；半包客户端最多占用一个 worker 5 秒；
-2. 向 authd 发 `LOOKUP` 取得 uid/gid/home/shell/locked；如果 peer euid 不是 0 也不是目标 uid，则再发 `VERIFY`；
-3. 校验目标 shell 是 regular executable、无 setuid/setgid、无 group/world 写；
-4. 取 authd `SESSION_POLICY`，用 `sys_a20_task_spawn` v6 创建 `/bin/a20-session-exec`：`uid/gid` 为目标值、`cap_effective/permitted` 为空、`cap_bounding`、`rlimit_*`、Landlock 与 MLS ceiling 由内核在 runnable 前应用、supplementary groups 清空；
+2. 用 `SESSION_POLICY` 取得目标账户和策略。普通调用者须通过账户锁定和有效期检查。若需目标密码，worker 使用 `VERIFY` 回应中的身份和策略创建会话。
+3. 若账户登记的 shell 为禁用登录壳（`nologin`/`false`），非 root 调用者即使传入 `-s` 覆盖也会被拒绝；同时校验最终目标 shell 是 regular executable、无 setuid/setgid、无 group/world 写；
+4. Landlock 已启用且允许目录列表为空时拒绝启动。使用 authd 给出的策略，通过 `sys_a20_task_spawn` v6 创建 `/bin/a20-session-exec`：`uid/gid` 为目标值、`cap_effective/permitted` 为空、`cap_bounding`、`rlimit_*`、Landlock 与 MLS ceiling 由内核在 runnable 前应用、supplementary groups 清空；
 5. `a20-session-exec` adopt 收到的 stdio 句柄、chdir 到 home、构造最小环境并 `execve` 目标 shell；
 6. worker 等待会话退出，把 exit status 经连接返回给 `a20-su`。
 
@@ -131,7 +131,7 @@ Native `recvmsg` 的 SCM_RIGHTS 接收会把每个收到的 vfile 安装成 A20_
 ## 7. 控制台策略与首次启动
 
 - `user/rootfs_busybox/etc/inittab` 的 respawn 入口固定为 `/bin/a20-console`。
-- 默认（`RAMFS_CONSOLE_AUTH=1`）不生成 `/etc/a20/console-dev`，`a20-console` 执行`/bin/a20-login`。首次启动时 root shadow 为 `!` 且 `/etc/a20/firstboot` 存在，login 会要求设置 root 密码并删除标记；之后必须通过密码认证。rcS 在启动 console 前先拉起 `/bin/a20-authd`，login/su/passwd 的校验与改密都经该守护进程完成。
+- 默认（`RAMFS_CONSOLE_AUTH=1`）不生成 `/etc/a20/console-dev`，`a20-console` 执行`/bin/a20-login`。首次启动时 root shadow 为 `!` 且 `/etc/a20/firstboot` 存在，login 在允许的终端请求登记，authd 写入密码并删除标记；之后必须通过密码认证。rcS 在启动 console 前先拉起 `/bin/a20-authd`，login/su/passwd 的校验与改密都经该守护进程完成。
 - 只有显式传入 `RAMFS_CONSOLE_AUTH=0` 的开发镜像才产生 `/etc/a20/console-dev`，`a20-console` 执行 `sh -l` 供自动化 QEMU 门禁使用；该标记文本明确说明这是无认证开发控制台。默认构建不再可能因“忘记传变量”而落到 root shell。
 - `/etc/securetty` 默认列出 `console`、`ttyS0/1`、`ttyAMA0`、`hvc0`、`tty1..6`；root 在其他终端上认证成功也会被拒绝。
 - Alpine/server world 的 stage-2 init 与 RAMFS 共用同一条认证路径：先启动 `/bin/a20-svcmgr --authd-only`（未打包 supervisor 时直接启动 `/bin/a20-authd`），等待 `/run/a20-authd.ready`，删除 Alpine 的 `/bin/login`、`/usr/bin/passwd` applet，然后循环执行 `/bin/a20-login`。首次登记由 a20-login 调 authd `ENROLL` 完成并删除 `/etc/a20/firstboot`；daemon 不可达或 a20-login 缺失时 init 失败退出，不回退 root shell。
@@ -184,7 +184,7 @@ python3 tools/probes/server_login_probe.py \
 ```
 
 - **宿主门禁**：`make check-security-host` 覆盖 C auth/DAC/manifest/fcaps/MLS/Biba/nsproxy/netns 单测与 Rust `elf_core`/`svcmgr`/策略单测；`make check-honesty-policy` 校验安全否定不变量并通过 `--self-test` 确认回归可被捕获。
-- **QEMU 认证与会话探针**：`tools/probes/ramfs_console_probe.py` 覆盖 RAMFS 默认认证控制台首次登记、改密、authd 限流、`a20-su` 0755/broker；`tools/probes/server_login_probe.py` 覆盖 Alpine/server `svcmgr --authd-only` 监督重启、OpenSSH `LD_PRELOAD` shim 经 authd 校验与 `/var/log/a20-audit.log` 统一日志。运行时探针与内核运行级安全演进记录见 [hardening.md](hardening.md#加固演进索引)，任何作为当前提交依据的 PASS 结论须按 [docs/zh/README.md](../README.md#文档时效性约定) 在 HEAD 上重跑。
+- **QEMU 认证与会话探针**：`tools/probes/ramfs_console_probe.py` 覆盖 RAMFS 首次登记、普通用户自助改密、旧密码拒绝、并发建组、`su` 身份切换与空 Landlock 规则拒绝；`tools/probes/server_login_probe.py` 覆盖 Alpine/server `svcmgr --authd-only` 监督重启、Dropbear `LD_PRELOAD` shim 经 authd 校验与 `/var/log/a20-audit.log` 统一日志。运行时探针与内核运行级安全演进记录见 [hardening.md](hardening.md#加固演进索引)，任何作为当前提交依据的 PASS 结论须按 [docs/zh/README.md](../README.md#文档时效性约定) 在 HEAD 上重跑。
 
 ## 9. 明确未覆盖
 

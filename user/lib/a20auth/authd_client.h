@@ -15,6 +15,10 @@ int a20_authd_available(void);
  */
 int a20_authd_verify(const char *user, const char *password,
                      char *err, size_t err_cap);
+/* NULL password selects the metadata-only path for a real-root forced login. */
+int a20_authd_login_session(const char *user, const char *password,
+                            a20_account_t *acct, a20_session_policy_t *policy,
+                            char *err, size_t err_cap);
 int a20_authd_change(const char *user, const char *old_password,
                      const char *new_password, char *err, size_t err_cap);
 int a20_authd_lock(const char *user, int locked, char *err, size_t err_cap);

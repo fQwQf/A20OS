@@ -35,6 +35,11 @@ int main(int argc, char **argv)
         fprintf(stderr, "a20-userdel: root only\n");
         return 1;
     }
+    int db_fd = a20_auth_db_lock("");
+    if (db_fd < 0) {
+        fprintf(stderr, "a20-userdel: cannot lock account database\n");
+        return 1;
+    }
     char err[256];
     int rc = a20_auth_userdel("", argv[optind], remove_home, err, sizeof(err));
     if (rc != A20_AUTH_OK) {
@@ -42,6 +47,7 @@ int main(int argc, char **argv)
         a20_auth_audit(argv[optind], "userdel-failed", err);
         return 1;
     }
+    close(db_fd);
     a20_auth_audit(argv[optind], "userdel",
                    remove_home ? "account and home removed" : "account removed");
     printf("userdel: removed %s\n", argv[optind]);

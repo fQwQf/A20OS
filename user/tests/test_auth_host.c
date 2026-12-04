@@ -199,6 +199,71 @@ static void test_lookup_and_verify(void)
     check(has_wheel && has_extra && has_primary, "alice group values");
 }
 
+static void test_database_boundaries(void)
+{
+    a20_account_t acct;
+    write_file("etc/passwd", "alice:x:1000:1000::/home/alice:/bin/sh\n", 0644);
+    write_file("etc/shadow", "", 0600);
+    write_file("etc/a20/auth.conf", "allow_empty_password=1\n", 0644);
+    check(a20_auth_verify_password(g_root, "alice", "", &acct) == A20_AUTH_E_LOCKED,
+          "missing shadow stays locked under empty-password policy");
+
+    write_file("etc/shadow", "alice:::-1:-1:-1:-1:-1:\n", 0600);
+    check(a20_auth_verify_password(g_root, "alice", "", &acct) == A20_AUTH_OK,
+          "explicit empty verifier with legacy unset aging fields");
+    write_file("etc/shadow", "alice::0:0:99999:7:::\n", 0600);
+    check(a20_auth_verify_password(g_root, "alice", "", NULL) == A20_AUTH_E_NEED_CHANGE,
+          "zero last change requires a new password");
+    write_file("etc/shadow", "alice:::::::invalid:\n", 0600);
+    check(a20_auth_lookup(g_root, "alice", &acct) == A20_AUTH_E_ERROR,
+          "malformed expiry fails closed");
+    write_file("etc/shadow", "alice::::::::\n", 0640);
+    check(a20_auth_lookup(g_root, "alice", &acct) == A20_AUTH_E_ERROR,
+          "group-readable shadow rejected");
+
+    check(a20_auth_root_tty_allowed(g_root, NULL), "optional securetty absent");
+    write_file("etc/securetty", "console\npts/2\r\n", 0644);
+    check(a20_auth_root_tty_allowed(g_root, "pts/2") &&
+          !a20_auth_root_tty_allowed(g_root, "2") &&
+          !a20_auth_root_tty_allowed(g_root, NULL), "securetty exact terminal identity");
+    write_file("etc/securetty", "console\n", 0666);
+    check(!a20_auth_root_tty_allowed(g_root, "console"), "unsafe securetty denied");
+
+    seed_db();
+    check(a20_auth_lookup(g_root, "alice", &acct) == A20_AUTH_OK, "aging fixture");
+    char record[512], err[160];
+    snprintf(record, sizeof(record), "alice:%s:%ld:7:%ld:::%ld:\n",
+             acct.hash, acct.last_change, LONG_MAX, LONG_MAX);
+    write_file("etc/shadow", record, 0600);
+    check(a20_auth_verify_password(g_root, "alice", "AlicePass123!", NULL) == A20_AUTH_OK,
+          "large aging limits do not overflow");
+    check(a20_auth_change_password(g_root, "alice", "AlicePass123!", "N3w-Sample-Pass",
+                                   0, err, sizeof(err)) != A20_AUTH_OK,
+          "owner cannot change password before minimum age");
+    check(a20_auth_change_password(g_root, "alice", NULL, "N3w-Sample-Pass",
+                                   1, err, sizeof(err)) == A20_AUTH_OK,
+          "administrator can reset password during minimum age");
+
+    snprintf(record, sizeof(record), "alice:%s:1000:1000::/home/alice:/bin/sh\n", acct.hash);
+    write_file("etc/passwd", record, 0644);
+    write_file("etc/shadow", "", 0600);
+    check(a20_auth_verify_password(g_root, "alice", "AlicePass123!", &acct) == A20_AUTH_OK &&
+          !acct.has_shadow, "legacy inline verifier preserved");
+    check(a20_auth_change_password(g_root, "alice", "AlicePass123!", "N3w-Sample-Pass",
+                                   0, err, sizeof(err)) == A20_AUTH_OK &&
+          a20_auth_lookup(g_root, "alice", &acct) == A20_AUTH_OK && acct.has_shadow,
+          "legacy verifier migrates to shadow");
+
+    write_file("etc/group", "missing:x:0\nextra:x:10:alice\n", 0644);
+    gid_t groups[4];
+    check(a20_auth_groups_for(g_root, &acct, groups, 4) == 2 && groups[1] == 10,
+          "incomplete group has no members");
+    write_file("etc/a20/auth.conf", "session_landlock_handled = invalid\n", 0644);
+    a20_auth_policy_t policy;
+    check(a20_auth_policy_load(g_root, &policy) < 0, "invalid handled mask rejected");
+    seed_db();
+}
+
 static void test_hashing_and_quality(void)
 {
     char hash[A20_AUTH_HASH_LEN];
@@ -312,7 +377,17 @@ static void test_rate_limit(void)
     }
     check(a20_auth_rate_limit(g_root, "ratelimit", &p, &retry) ==
               A20_AUTH_E_LOCKED, "rate limit locks");
-    check(retry > 0, "retry seconds");
+    check(retry > 0 && retry <= p.lockout_secs, "initial lock duration");
+    int before = dup(STDERR_FILENO);
+    check(before >= 0, "fd count before cleanup");
+    close(before);
+    a20_auth_record_success(g_root, "ratelimit");
+    int after = dup(STDERR_FILENO);
+    check(after == before, "successful login releases rate state descriptors");
+    close(after);
+    write_file("run/a20-auth/ratelimit.fail", "incomplete", 0600);
+    check(a20_auth_rate_limit(g_root, "ratelimit", &p, NULL) == A20_AUTH_E_ERROR,
+          "unreadable failure record denies authentication");
     a20_auth_record_success(g_root, "ratelimit");
     check(a20_auth_rate_limit(g_root, "ratelimit", &p, &retry) == A20_AUTH_OK,
           "success clears rate limit");
@@ -396,6 +471,7 @@ int main(void)
 
     seed_db();
     test_lookup_and_verify();
+    test_database_boundaries();
     test_hashing_and_quality();
     test_password_change_and_lock();
     test_rate_limit();

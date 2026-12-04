@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,36 +55,20 @@ static void delay_failure(void)
 
 static int root_console_allowed(int fd)
 {
-    /* /etc/securetty is optional.  When present, root may log in only from a
-     * tty listed there (or from a path that is not a tty at all, which only
-     * happens for the explicit --stdin test/automation path). */
-    FILE *f = fopen("/etc/securetty", "r");
-    if (!f)
-        return 1;
-    char tty[128];
     const char *name = ttyname(fd);
-    if (!name) {
-        /* The early console has no tty name.  A real root login or a real
-         * character-device console is still allowed; a pipe reached only
-         * through --stdin is already restricted to real root. */
-        fclose(f);
-        return getuid() == 0 && a20_fd_is_console(fd);
-    }
-    const char *base = strrchr(name, '/');
-    base = base ? base + 1 : name;
-    int allowed = 0;
-    while (fgets(tty, sizeof(tty), f)) {
-        char *nl = strchr(tty, '\n');
-        if (nl) *nl = '\0';
-        char *cr = strchr(tty, '\r');
-        if (cr) *cr = '\0';
-        if (tty[0] && strcmp(tty, base) == 0) {
-            allowed = 1;
-            break;
-        }
-    }
-    fclose(f);
-    return allowed;
+    if (name && strncmp(name, "/dev/", 5) == 0)
+        return a20_auth_root_tty_allowed("", name + 5);
+
+    /* The early console can lack a pathname. Match its device number to
+     * /dev/console before applying that entry in the allowlist. */
+    struct stat input, console;
+    if (fstat(fd, &input) == 0 && S_ISCHR(input.st_mode) && input.st_rdev &&
+        stat("/dev/console", &console) == 0 && S_ISCHR(console.st_mode) &&
+        input.st_rdev == console.st_rdev)
+        name = "console";
+    else
+        name = NULL;
+    return a20_auth_root_tty_allowed("", name);
 }
 
 static int firstboot_enroll(const char *root, const char *user, int fd,
@@ -92,15 +77,19 @@ static int firstboot_enroll(const char *root, const char *user, int fd,
     char marker[256];
     snprintf(marker, sizeof(marker), "%s/etc/a20/firstboot",
              (root && root[0]) ? root : "");
-    if (access(marker, F_OK) < 0)
+    if (strcmp(user, "root") != 0 || access(marker, F_OK) < 0)
         return 0;
     a20_account_t acct;
     char lerr[160];
     int lr = a20_authd_lookup(user, &acct, lerr, sizeof(lerr));
     if (lr != A20_AUTH_OK || acct.uid != 0)
         return 0;
-    if (!acct.locked && acct.has_password)
+    if (acct.has_password)
         return 0;
+    if (!root_console_allowed(fd)) {
+        fprintf(stderr, "Root enrollment is not permitted on this terminal\n");
+        return -1;
+    }
 
     if (interactive)
         fprintf(stderr,
@@ -109,19 +98,16 @@ static int firstboot_enroll(const char *root, const char *user, int fd,
     if (a20_read_password_twice(fd, "New root password: ", pw, sizeof(pw),
                                 err, sizeof(err)) < 0) {
         fprintf(stderr, "a20-login: %s\n", err);
-        memset(pw, 0, sizeof(pw));
+        explicit_bzero(pw, sizeof(pw));
         return -1;
     }
     int rc = a20_authd_enroll_root(pw, err, sizeof(err));
-    memset(pw, 0, sizeof(pw));
+    explicit_bzero(pw, sizeof(pw));
     if (rc != A20_AUTH_OK) {
         fprintf(stderr, "a20-login: %s\n", err);
         a20_auth_audit(user, "firstboot-failed", err);
         return -1;
     }
-    if (access(marker, F_OK) == 0 && unlink(marker) < 0)
-        fprintf(stderr, "a20-login: warning: cannot remove %s: %s\n",
-                marker, strerror(errno));
     a20_auth_audit(user, "firstboot", "root password enrolled");
     fprintf(stderr, "Root password set.\n");
     return 1;
@@ -202,6 +188,13 @@ int main(int argc, char **argv)
      * would race that setup (and on the early console a failed foreground
      * transition turns the next read into SIGTTIN), so leave it alone. */
 
+    if (forced_user) {
+        if (real_uid != 0 || (arg_user && strcmp(forced_user, arg_user) != 0)) {
+            fprintf(stderr, "a20-login: invalid forced login\n");
+            return 1;
+        }
+        arg_user = forced_user;
+    }
     char user[A20_AUTH_NAME_LEN + 1];
     if (arg_user) {
         if (strlen(arg_user) > A20_AUTH_NAME_LEN) {
@@ -236,9 +229,6 @@ int main(int argc, char **argv)
                 "a20-login: authentication daemon is not available\n");
         return 1;
     }
-    a20_auth_policy_t policy;
-    a20_auth_policy_load("", &policy);
-
     int fbr = firstboot_enroll("", user, ttyfd, interactive);
     if (fbr < 0) {
         /* Keep the first-boot marker: init respawns login and the operator
@@ -246,11 +236,14 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    a20_account_t acct;
+    a20_session_policy_t session_policy;
     int authenticated = 0;
     if (forced_user) {
-        if (real_uid != 0 || strcmp(forced_user, user) != 0) {
-            fprintf(stderr, "a20-login: -f is restricted to root and must "
-                            "match the requested account\n");
+        char err[160];
+        if (a20_authd_login_session(user, NULL, &acct, &session_policy, err,
+                                    sizeof(err)) != A20_AUTH_OK) {
+            fprintf(stderr, "a20-login: %s\n", err);
             return 1;
         }
         authenticated = 1;
@@ -258,43 +251,26 @@ int main(int argc, char **argv)
     }
 
     for (int attempt = 0; !authenticated && attempt < MAX_ATTEMPTS; attempt++) {
-        /* Preflight against the same state file a20-authd writes.  Doing it
-         * even when the daemon is in use stops a locked account before
-         * another prompt and another recorded attempt; the daemon still
-         * performs the authoritative check inside verify_request(). */
-        unsigned retry = 0;
-        int lr = a20_auth_rate_limit("", user, &policy, &retry);
-        if (lr == A20_AUTH_E_LOCKED) {
-            fprintf(stderr,
-                    "Account temporarily locked; retry in %u seconds\n",
-                    retry);
-            a20_auth_audit(user, "login-locked", "rate limit");
-            break;
-        }
-
         char password[256];
         int n = a20_read_line_fd(ttyfd, "Password: ", 0,
                                  password, sizeof(password));
         if (n < 0) {
-            memset(password, 0, sizeof(password));
+            explicit_bzero(password, sizeof(password));
             fprintf(stderr, "Login incorrect\n");
             break;
         }
-        a20_account_t acct;
         char authd_err[160];
-        int vr = a20_authd_verify(user, password, authd_err,
-                                  sizeof(authd_err));
+        int vr = a20_authd_login_session(user, password, &acct, &session_policy,
+                                         authd_err, sizeof(authd_err));
         if ((vr == A20_AUTH_OK || vr == A20_AUTH_E_NEED_CHANGE) &&
-            a20_authd_lookup(user, &acct, authd_err,
-                             sizeof(authd_err)) != A20_AUTH_OK)
-            vr = A20_AUTH_E_NO_ACCOUNT;
+            acct.uid == 0 && !root_console_allowed(ttyfd)) {
+            explicit_bzero(password, sizeof(password));
+            a20_auth_audit(user, "login-denied", "root tty not in securetty");
+            fprintf(stderr, "Root login is not permitted on this terminal\n");
+            break;
+        }
         if (vr == A20_AUTH_OK) {
-            memset(password, 0, sizeof(password));
-            if (acct.uid == 0 && !root_console_allowed(ttyfd)) {
-                a20_auth_audit(user, "login-denied", "root tty not in securetty");
-                fprintf(stderr, "Root login is not permitted on this terminal\n");
-                break;
-            }
+            explicit_bzero(password, sizeof(password));
             a20_auth_audit(user, "login-ok", "password");
             authenticated = 1;
             break;
@@ -306,19 +282,12 @@ int main(int argc, char **argv)
                                         sizeof(newpw), err, sizeof(err)) == 0) {
                 int cr = a20_authd_change(user, password, newpw, err,
                                           sizeof(err));
-                memset(newpw, 0, sizeof(newpw));
-                memset(password, 0, sizeof(password));
+                if (cr == A20_AUTH_OK)
+                    cr = a20_authd_login_session(user, newpw, &acct, &session_policy,
+                                                 err, sizeof(err));
+                explicit_bzero(newpw, sizeof(newpw));
+                explicit_bzero(password, sizeof(password));
                 if (cr == A20_AUTH_OK) {
-                    /* The expired-password branch must apply the same
-                     * terminal policy as a normal login; without this an
-                     * expired root account bypassed /etc/securetty. */
-                    if (acct.uid == 0 && !root_console_allowed(ttyfd)) {
-                        a20_auth_audit(user, "login-denied",
-                                       "root tty not in securetty");
-                        fprintf(stderr,
-                                "Root login is not permitted on this terminal\n");
-                        break;
-                    }
                     a20_auth_audit(user, "password-changed", "expired at login");
                     a20_auth_audit(user, "login-ok", "password changed");
                     authenticated = 1;
@@ -326,18 +295,16 @@ int main(int argc, char **argv)
                 }
                 fprintf(stderr, "a20-login: %s\n", err);
             } else {
-                memset(password, 0, sizeof(password));
+                explicit_bzero(password, sizeof(password));
                 fprintf(stderr, "a20-login: %s\n", err);
             }
             a20_auth_audit(user, "login-failed", "password change failed");
             delay_failure();
             continue;
         }
-        memset(password, 0, sizeof(password));
+        explicit_bzero(password, sizeof(password));
         if (vr == A20_AUTH_E_LOCKED) {
-            /* The daemon or the preflight state just locked this account.
-             * Stop before spending another prompt or writing a local
-             * failure record the daemon already owns. */
+            /* authd owns the failure record. */
             fprintf(stderr, "Account temporarily locked\n");
             a20_auth_audit(user, "login-locked", "rate limit");
             break;
@@ -356,19 +323,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    a20_account_t acct;
-    char lerr[160];
-    int lr = a20_authd_lookup(user, &acct, lerr, sizeof(lerr));
-    if (lr != A20_AUTH_OK) {
-        fprintf(stderr, "a20-login: %s\n", a20_auth_strerror(lr));
-        return 1;
-    }
-    /* The daemon owns the policy parser; login and the session broker must
-     * apply exactly the same compiled baseline. */
-    a20_session_policy_t session_policy;
-    if (a20_authd_session_policy(user, &session_policy, lerr,
-                                 sizeof(lerr)) != A20_AUTH_OK) {
-        fprintf(stderr, "a20-login: session policy: %s\n", lerr);
+    if (acct.uid == 0 && !root_console_allowed(ttyfd)) {
+        a20_auth_audit(user, "login-denied", "root tty not in securetty");
+        fprintf(stderr, "Root login is not permitted on this terminal\n");
         return 1;
     }
 
@@ -379,8 +336,10 @@ int main(int argc, char **argv)
     if (lfd >= 0) {
         char uidbuf[32];
         int n = snprintf(uidbuf, sizeof(uidbuf), "%u\n", (unsigned)acct.uid);
-        if (n > 0)
-            (void)write(lfd, uidbuf, (size_t)n);
+        if (n > 0) {
+            ssize_t w = write(lfd, uidbuf, (size_t)n);
+            (void)w;
+        }
         close(lfd);
     }
 
