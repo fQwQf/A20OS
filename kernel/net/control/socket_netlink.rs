@@ -2815,6 +2815,8 @@ mod tests {
     static mut T_SET_MTU: i32 = 0;
     static mut T_SET_FLAGS: i32 = 0;
     static mut T_SET_ADDR: i32 = 0;
+    static mut T_LAST_NS: usize = 0;
+    static mut T_SET_NS_RC: i32 = 0;
     static mut T_ADDR6_LIFETIME: (u32, u32, i32) = (0, 0, 0);
     static mut T_SET_ADDR6: i32 = 0;
     static mut T_DEL_ADDR6: i32 = 0;
@@ -2882,6 +2884,8 @@ mod tests {
         T_SET_MTU = 0;
         T_SET_FLAGS = 0;
         T_SET_ADDR = 0;
+        T_LAST_NS = 0;
+        T_SET_NS_RC = 0;
         T_SET_ADDR6 = 0;
         T_DEL_ADDR6 = 0;
         T_GET_ADDR_IP = [0; 4];
@@ -3047,14 +3051,22 @@ mod tests {
         T_EVENT_INDEX[i as usize]
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_netlink_if_set_mtu_ns(_n: *mut c_void, _i: u32,
+    unsafe extern "C" fn a20_net_netlink_if_set_mtu_ns(n: *mut c_void, _i: u32,
                                                        _m: u16) -> i32 {
+        T_LAST_NS = n as usize;
+        if T_SET_NS_RC < 0 {
+            return T_SET_NS_RC;
+        }
         T_SET_MTU += 1;
         0
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_netlink_if_set_flags_ns(_n: *mut c_void, _i: u32,
+    unsafe extern "C" fn a20_net_netlink_if_set_flags_ns(n: *mut c_void, _i: u32,
                                                          _v: u32, _m: u32) -> i32 {
+        T_LAST_NS = n as usize;
+        if T_SET_NS_RC < 0 {
+            return T_SET_NS_RC;
+        }
         T_SET_FLAGS += 1;
         0
     }
@@ -3066,10 +3078,16 @@ mod tests {
         T_GET_ADDR_RC
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_netlink_if_set_addr_ns(_n: *mut c_void, _i: u32,
+    unsafe extern "C" fn a20_net_netlink_if_set_addr_ns(n: *mut c_void, _i: u32,
                                                         _ip: *const u8,
                                                         _m: *const u8,
                                                         _g: *const u8) -> i32 {
+        T_LAST_NS = n as usize;
+        if T_SET_NS_RC < 0 {
+            return T_SET_NS_RC;
+        }
+        T_SET_ADDR += 1;
+        trace(b'A');
         0
     }
     #[no_mangle]
@@ -3218,12 +3236,12 @@ mod tests {
             off=put_attr(&mut attrs,off,RTA_GATEWAY,&[192,168,1,1]);
             off=put_attr(&mut attrs,off,RTA_OIF,&2u32.to_ne_bytes());
             off=put_attr(&mut attrs,off,RTA_PRIORITY,&42u32.to_ne_bytes());
-            assert_eq!(apply_route(RTM_NEWROUTE,0,&h as *const _ as *const u8,&attrs[..off]),0);
+            assert_eq!(apply_route(core::ptr::null_mut(),RTM_NEWROUTE,0,&h as *const _ as *const u8,&attrs[..off]),0);
             let r=T_ROUTE.unwrap();assert_eq!(r.gateway.to_ne_bytes(),[192,168,1,1]);
             assert_eq!((r.table,r.metric,r.ifindex),(100,42,2));
             h.type_=0;
-            assert_eq!(apply_route(RTM_DELROUTE,0,&h as *const _ as *const u8,&attrs[..off]),0);
-            assert_eq!(apply_route(RTM_NEWROUTE,0,&h as *const _ as *const u8,&attrs[..off]),-EOPNOTSUPP);
+            assert_eq!(apply_route(core::ptr::null_mut(),RTM_DELROUTE,0,&h as *const _ as *const u8,&attrs[..off]),0);
+            assert_eq!(apply_route(core::ptr::null_mut(),RTM_NEWROUTE,0,&h as *const _ as *const u8,&attrs[..off]),-EOPNOTSUPP);
             h.type_=1;
             h.dst_len=0;h.src_len=24;
             off=0;off=put_attr(&mut attrs,off,2,&[192,168,10,0]);
@@ -3727,12 +3745,13 @@ mod tests {
     }
 
     #[test]
-    fn newlink_on_a_foreign_namespace_touches_the_loopback_fields() {
+    fn newlink_on_a_foreign_namespace_uses_socket_namespace() {
         unsafe {
             let _serial = serial();
             reset();
             let s = sa();
             (*s).protocol = NETLINK_ROUTE;
+            (*s).ns = 0x2000usize as *mut c_void;
             T_NS_INITIAL = 0;
             let mut body = [0u8; 32];
             body[..16].copy_from_slice(&ifi(1, 1, 1));
@@ -3741,15 +3760,17 @@ mod tests {
             assert_eq!(a20_net_netlink_route_request(s as *mut c_void, req.as_ptr() as *const c_void,
                                                      req.len() as usize, ptr::null(),
                                                      0), 0);
-            assert_eq!((T_LOOP_MTU, T_LOOP_UP), (2048, 1));
-            assert_eq!((T_SET_MTU, T_SET_FLAGS), (0, 0));
+            assert_eq!((T_SET_MTU, T_SET_FLAGS), (1, 1));
+            assert_eq!(T_LAST_NS, 0x2000usize);
 
-            /* Only ifindex 1 exists there. */
-            let body = ifi(2, 0, 0);
+            /* Backend -ENODEV for a missing link in that netns propagates. */
+            T_SET_NS_RC = -ENODEV;
+            let body = ifi(2, 1, 1);
             let req = route_req(RTM_NEWLINK, 0, &body);
             assert_eq!(a20_net_netlink_route_request(s as *mut c_void, req.as_ptr() as *const c_void,
                                                      req.len() as usize, ptr::null(),
                                                      0), -ENODEV);
+            assert_eq!(T_LAST_NS, 0x2000usize);
         }
     }
 
@@ -3869,20 +3890,37 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_namespace_refuses_address_writes() {
+    fn a_foreign_namespace_scopes_ipv4_and_refuses_ipv6_address_writes() {
         unsafe {
             let _serial = serial();
             reset();
             let s = sa();
             (*s).protocol = NETLINK_ROUTE;
+            (*s).ns = 0x3000usize as *mut c_void;
             T_NS_INITIAL = 0;
+
+            /* Per-netns IPv4 address writes are dispatched to the socket's ns. */
             let mut body = [0u8; 24];
             body[..8].copy_from_slice(&ifa(AF_INET as u8, 24, 2));
-            body[8..16].copy_from_slice(&attr(IFA_LOCAL, &[127, 0, 0, 1])[..8]);
+            body[8..16].copy_from_slice(&attr(IFA_LOCAL, &[10, 42, 0, 2])[..8]);
             let req = route_req(RTM_NEWADDR, 0, &body[..16]);
             assert_eq!(a20_net_netlink_route_request(s as *mut c_void, req.as_ptr() as *const c_void,
                                                      req.len() as usize, ptr::null(),
+                                                     0), 0);
+            assert_eq!(T_SET_ADDR, 1);
+            assert_eq!(T_LAST_NS, 0x3000usize);
+
+            /* IPv6 still has no per-namespace table and must be refused. */
+            let mut body6 = [0u8; 32];
+            body6[..8].copy_from_slice(&ifa(AF_INET6 as u8, 64, 2));
+            let mut a16 = [0u8; 16];
+            a16[15] = 1;
+            body6[8..28].copy_from_slice(&attr(IFA_LOCAL, &a16)[..20]);
+            let req6 = route_req(RTM_NEWADDR, 0, &body6[..28]);
+            assert_eq!(a20_net_netlink_route_request(s as *mut c_void, req6.as_ptr() as *const c_void,
+                                                     req6.len() as usize, ptr::null(),
                                                      0), -EOPNOTSUPP);
+            assert_eq!(T_SET_ADDR6, 0);
         }
     }
 
