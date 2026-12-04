@@ -46,11 +46,17 @@ pub const UFS_OP_LINK: u32 = 17;
 /* node types in a GETATTR/LOOKUP reply (low 4 bits of VFS_FT_*) */
 pub const UFS_FT_DIR: u64 = 2;
 pub const UFS_FT_SYMLINK: u64 = 5;
+const UFS_FT_CHARDEV: u64 = 3;
+const UFS_FT_BLOCKDEV: u64 = 4;
+const UFS_FT_FIFO: u64 = 6;
+const UFS_FT_SOCKET: u64 = 7;
 
 /* VFS node types the adapter's iget consumes */
 pub const VFS_FT_REGULAR: c_int = 1;
 pub const VFS_FT_DIR: c_int = 2;
 pub const VFS_FT_SYMLINK: c_int = 3;
+const VFS_FT_FIFO: c_int = 4;
+const VFS_FT_SPECIAL: c_int = 5;
 
 /* mode bits used by CREATE's iget */
 pub const S_IFREG: u32 = 0o100000;
@@ -429,12 +435,14 @@ pub unsafe extern "C" fn a20_uxfs_file_readdir(
             break;
         }
         let base = unsafe { out.add(total) };
-        let d_type = if ty == UFS_FT_DIR as u8 {
-            DT_DIR
-        } else if ty == UFS_FT_SYMLINK as u8 {
-            DT_LNK
-        } else {
-            DT_REG
+        let d_type = match u64::from(ty) {
+            UFS_FT_DIR => DT_DIR,
+            UFS_FT_SYMLINK => DT_LNK,
+            UFS_FT_FIFO => 1,
+            UFS_FT_CHARDEV => 2,
+            UFS_FT_BLOCKDEV => 6,
+            UFS_FT_SOCKET => 12,
+            _ => DT_REG,
         };
         // SAFETY: `reclen` bytes are available at base (bounds checked above);
         // the vfs_dirent64_t layout is packed ino/off/reclen/type/name.
@@ -650,6 +658,8 @@ fn ufs_ft_to_vfs(t: u64) -> c_int {
     match t {
         UFS_FT_DIR => VFS_FT_DIR,
         UFS_FT_SYMLINK => VFS_FT_SYMLINK,
+        UFS_FT_FIFO => VFS_FT_FIFO,
+        UFS_FT_CHARDEV | UFS_FT_BLOCKDEV | UFS_FT_SOCKET => VFS_FT_SPECIAL,
         _ => VFS_FT_REGULAR,
     }
 }
@@ -852,7 +862,9 @@ pub unsafe extern "C" fn a20_uxfs_op_stat(
         st_nlink: nlink,
         st_uid: 0,
         st_gid: 0,
-        st_rdev: 0,
+        st_rdev: if matches!(mode & 0o170000, 0o020000 | 0o060000) {
+            u64::from(resp.out1 as u32)
+        } else { 0 },
         st_size: size,
         st_blksize: STATFS_BLOCK,
         st_blocks: (size + 511) / 512,
@@ -1378,6 +1390,7 @@ pub const EOPNOTSUPP: c_int = 95;
 pub const EIO: c_int = 5;
 pub const FS_TYPE_UXFS: u32 = 10;
 pub const VFS_MOUNT_RDONLY: u32 = 0x1;
+const VFS_MOUNT_NODEV: u32 = 0x4;
 pub const S_IFDIR: u32 = 0o040000;
 pub const ROOT_DIR_MODE: u32 = S_IFDIR | 0o755;
 
@@ -1648,12 +1661,12 @@ pub unsafe extern "C" fn a20_uxfs_ns_serve_mount(
     if service_dev.is_null() {
         return -ENODEV;
     }
-    if (n.device_has_native_mount)(service_dev) != 0 {
-        return -EBUSY;
-    }
-
     let count = (n.sb_count)();
     let flags = (n.lock_mounts)();
+    if (n.device_has_native_mount)(service_dev) != 0 {
+        (n.unlock_mounts)(flags);
+        return -EBUSY;
+    }
     for i in 0..count {
         let s = unsafe { n.slot(i) };
         if unsafe { !(*s).ep.is_null() } && (n.block_device)(unsafe { (*s).block_index }) == service_dev
@@ -1744,7 +1757,7 @@ pub unsafe extern "C" fn a20_uxfs_ns_serve_mount(
         return -ENOMEM;
     }
 
-    let mount_flags = if serve_flags & 1 != 0 { VFS_MOUNT_RDONLY } else { 0 };
+    let mount_flags = serve_flags & (VFS_MOUNT_RDONLY | VFS_MOUNT_NODEV);
     (n.mount_init)(mnt, path, mount_flags, root, sb as *mut c_void);
     /* iget returns a caller reference. Transfer it to the mount; an extra
      * pin would survive unmount and keep the static sb slot alive forever. */
@@ -3233,11 +3246,11 @@ mod tests {
     }
 
     #[test]
-    fn serve_readonly_flag_sets_mount_flag() {
+    fn serve_preserves_readonly_and_nodev_flags() {
         ns_reset();
         let n = ntable();
-        assert_eq!(unsafe { a20_uxfs_ns_serve_mount(&n, name_ptr(b"/mnt"), EP, SRV, 3, 1) }, 0);
-        assert!(ns_log_has("mount_init=1"));
+        assert_eq!(unsafe { a20_uxfs_ns_serve_mount(&n, name_ptr(b"/mnt"), EP, SRV, 3, 5) }, 0);
+        assert!(ns_log_has("mount_init=5"));
     }
 
     #[test]

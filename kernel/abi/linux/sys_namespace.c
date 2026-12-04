@@ -71,14 +71,15 @@ int64_t sys_mknod(const char *path, int mode, unsigned dev)
 
 int64_t sys_mknodat(int dirfd, const char *path, int mode, unsigned dev)
 {
-    (void)dev;
     unsigned type = mode & S_IFMT;
     if (!type) mode |= S_IFREG;
-    else if (type != S_IFREG && type != S_IFIFO) return -EINVAL;
+    else if (type == S_IFDIR) return -EPERM;
+    else if (type != S_IFREG && type != S_IFIFO && type != S_IFSOCK &&
+             type != S_IFCHR && type != S_IFBLK) return -EINVAL;
     char kpath[MAX_PATH_LEN], full[MAX_PATH_LEN];
     long copied = user_path_strncpy(kpath, path, sizeof(kpath));
     if (copied < 0) return copied;
     if (!kpath[0]) return -ENOENT;
     int ret = syscall_path_at(dirfd, kpath, full, sizeof(full));
-    return ret < 0 ? ret : vfs_mknod(full, mode);
+    return ret < 0 ? ret : vfs_mknod(full, mode, dev);
 }

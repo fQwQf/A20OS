@@ -1544,7 +1544,8 @@ pub unsafe extern "C" fn a20_pagecache_writeback_confirm(
 /// Returns the number of detached pages; the caller drops one vnode reference
 /// per detached page.  Mirrors `page_cache_invalidate*_range` /
 /// `page_cache_discard_unlinked` (the discard variant only differs in the
-/// caller's discarded-dirty accounting).
+/// caller's discarded-dirty accounting). Mode 2 also marks pinned clean pages
+/// stale after a file-range remap has revoked userspace mappings.
 #[no_mangle]
 pub unsafe extern "C" fn a20_pagecache_detach_unpinned_range(
     vn: *mut VnodeHead,
@@ -1583,7 +1584,7 @@ pub unsafe extern "C" fn a20_pagecache_detach_unpinned_range(
                 p = next;
                 continue;
             }
-            if ref_read(p) == 0 && (require_clean == 0 || (*p).dirty == 0) {
+            if (ref_read(p) == 0 || require_clean == 2) && (require_clean == 0 || (*p).dirty == 0) {
                 if !out_discarded_dirty.is_null() && (*p).dirty != 0 {
                     *out_discarded_dirty += 1;
                 }
@@ -1594,14 +1595,19 @@ pub unsafe extern "C" fn a20_pagecache_detach_unpinned_range(
                     && (*p).vnode == vn as *mut c_void
                     && (*p).index >= first
                     && (*p).index <= last
-                    && ref_read(p) == 0
                     && (require_clean == 0 || (*p).dirty == 0)
                 {
-                    a20_pagecache_detach(
-                        p, global_dirty_head, global_dirty_count, hash,
-                        valid_pages, account,
-                    );
-                    detached += 1;
+                    if ref_read(p) == 0 {
+                        a20_pagecache_detach(
+                            p, global_dirty_head, global_dirty_count, hash,
+                            valid_pages, account,
+                        );
+                        detached += 1;
+                    } else if require_clean == 2 {
+                        (*p).invalidate_gen = (*p).invalidate_gen.wrapping_add(1);
+                        (*(core::ptr::addr_of_mut!((*p).uptodate) as *mut AtomicI32))
+                            .store(0, Ordering::Release);
+                    }
                 }
                 unlockb(blk, bflags);
             }

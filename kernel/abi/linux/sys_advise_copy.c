@@ -1,6 +1,7 @@
 #define LINUX_SYSCALL_DECLARE_PROTOTYPES
 #include "syscall_impl.h"
 
+#include "fs/btrfs.h"
 #include "fs/pipe.h"
 #include "fs/splice.h"
 
@@ -203,6 +204,11 @@ int64_t sys_fallocate(int fd, int mode, long off, long len)
     if (acc != O_WRONLY && acc != O_RDWR) {
         vfs_put_file_ref((int)gfd, vf);
         return -EBADF;
+    }
+    if (vf->vnode && vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS) {
+        int rc = btrfs_fallocate(vf, mode, off, len);
+        vfs_put_file_ref((int)gfd, vf);
+        return rc;
     }
     vfs_put_file_ref((int)gfd, vf);
 

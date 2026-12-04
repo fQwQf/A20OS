@@ -281,6 +281,10 @@ int64_t a20_ufsd_backend_readdir(uint32_t k, uint64_t ino, uint64_t skip, ufs_re
 { const ufs_backend_t *b=backend(k); return b ? b->readdir(ino,skip,r) : -U_ENOSYS; }
 int64_t a20_ufsd_backend_create(uint32_t k, uint64_t ino, const char *n, uint32_t mode, ufs_resp_hdr_t *r)
 { const ufs_backend_t *b=backend(k); return b ? b->create(ino,n,mode,r) : -U_ENOSYS; }
+int64_t a20_ufsd_backend_chmod(uint32_t k, uint64_t ino, uint32_t mode)
+{ const ufs_backend_t *b=backend(k); return b && b->chmod ? b->chmod(ino,mode) : -U_ENOSYS; }
+int64_t a20_ufsd_backend_mknod(uint32_t k, uint64_t ino, const char *n, uint32_t mode, uint32_t dev, ufs_resp_hdr_t *r)
+{ const ufs_backend_t *b=backend(k); return b && b->mknod ? b->mknod(ino,n,mode,dev,r) : -U_ENOSYS; }
 int64_t a20_ufsd_backend_mkdir(uint32_t k, uint64_t ino, const char *n, ufs_resp_hdr_t *r)
 { const ufs_backend_t *b=backend(k); return b ? b->mkdir(ino,n,r) : -U_ENOSYS; }
 int64_t a20_ufsd_backend_unlink(uint32_t k, uint64_t ino, const char *n)
@@ -309,7 +313,7 @@ void a20_ufsd_backend_statfs(uint32_t k, ufs_resp_hdr_t *r)
  * The Rust dispatcher owns close-token state, so the C hooks are invoked in
  * legacy mode (no token_out, token 0). */
 extern int64_t vnfs_has_inode(uint64_t ino);
-extern int64_t vnfs_inode_open(uint64_t ino, uint64_t *token_out);
+extern int64_t vnfs_inode_open(uint64_t ino, uint64_t flags, uint64_t *token_out);
 extern int64_t vnfs_inode_close(uint64_t ino, uint64_t token);
 extern int64_t vnfs_inode_link_count(uint64_t ino, uint64_t *links_out);
 extern int64_t vnfs_inode_reap_unlinked(uint64_t ino);
@@ -317,8 +321,8 @@ extern int64_t vnfs_inode_drop(uint64_t ino);
 
 int64_t a20_ufsd_backend_has_inode(uint32_t k, uint64_t ino)
 { return k == A20_UFSD_BACKEND_VNFS ? vnfs_has_inode(ino) : -95; }
-int64_t a20_ufsd_backend_open(uint32_t k, uint64_t ino)
-{ return k == A20_UFSD_BACKEND_VNFS ? vnfs_inode_open(ino, 0) : -95; }
+int64_t a20_ufsd_backend_open(uint32_t k, uint64_t ino, uint64_t flags)
+{ return k == A20_UFSD_BACKEND_VNFS ? vnfs_inode_open(ino, flags, 0) : -95; }
 int64_t a20_ufsd_backend_close(uint32_t k, uint64_t ino)
 { return k == A20_UFSD_BACKEND_VNFS ? vnfs_inode_close(ino, 0) : -95; }
 int64_t a20_ufsd_backend_link_count(uint32_t k, uint64_t ino,

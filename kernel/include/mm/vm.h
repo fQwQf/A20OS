@@ -450,6 +450,7 @@ void         mm_destroy(mm_struct_t *mm);
 void         mm_file_maps_track(mm_struct_t *mm);
 void         mm_file_maps_adopt(mm_struct_t *mm);
 void         mm_file_truncate(struct vnode *vn, uint64_t size);
+void         mm_file_remap_range(struct vnode *vn, uint64_t start, uint64_t end);
 mm_struct_t *mm_fork(mm_struct_t *parent_mm);
 void         mm_arch_context_init(mm_struct_t *mm);
 uint64_t     mm_address_space_token(const mm_struct_t *mm);

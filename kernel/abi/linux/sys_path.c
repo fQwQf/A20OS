@@ -278,6 +278,7 @@ int64_t sys_statx(int dirfd, const char *path, int flags, unsigned mask, void *b
     long prp8 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
     if (prp8 < 0) return prp8;
     kstat_t kst;
+    vfs_stat_attrs_t attrs;
     int r;
 
     /* LoongArch libc converts fstat(fd) → statx(fd,"",AT_EMPTY_PATH,…).
@@ -285,12 +286,12 @@ int64_t sys_statx(int dirfd, const char *path, int flags, unsigned mask, void *b
     if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
         int64_t gfd = fdtable_get_current(dirfd);
         if (gfd < 0) return gfd;
-        r = vfs_fstat((int)gfd, &kst);
+        r = vfs_fd_stat_attrs((int)gfd, &kst, &attrs);
     } else {
         char full[MAX_PATH_LEN];
         int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
         if (pr < 0) return pr;
-        r = vfs_fstatx(AT_FDCWD, full, &kst, flags, mask);
+        r = vfs_path_stat_attrs(full, &kst, flags, &attrs);
     }
     if (r < 0) return r;
 
@@ -326,6 +327,8 @@ int64_t sys_statx(int dirfd, const char *path, int flags, unsigned mask, void *b
     uint32_t provided = (mask & STATX_ALL) | STATX_BASIC_STATS;
     u32[0]  = provided;
     u32[1]  = (uint32_t)kst.st_blksize;
+    u64[1]  = attrs.value;
+    u64[7]  = attrs.mask;
     u32[4]  = kst.st_nlink;
     u32[5]  = kst.st_uid;
     u32[6]  = kst.st_gid;

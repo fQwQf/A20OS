@@ -33,6 +33,8 @@ pub const OP_CLOSE: u32 = 16;
 pub const OP_LINK: u32 = 17;
 pub const OP_SHUTDOWN: u32 = 18;
 pub const OP_CLOSE_CONFIRM: u32 = 19;
+pub const OP_MKNOD: u32 = 20;
+pub const OP_CHMOD: u32 = 21;
 pub const MAX_MESSAGE: usize = 65536;
 pub const MAX_NAME: usize = 511;
 
@@ -110,7 +112,7 @@ pub fn parse_block_index(bytes: &[u8]) -> Option<i32> {
 pub fn backend_for(name: &[u8]) -> Option<u32> {
     match name {
         b"" | b"fat" => Some(1),
-        b"ext4" | b"ntfs" | b"iso9660" => Some(2),
+        b"ext4" | b"ntfs" | b"btrfs" | b"iso9660" => Some(2),
         _ => None,
     }
 }
@@ -160,7 +162,7 @@ mod tests {
     fn filesystem_personality_is_selected_by_rust_policy() {
         assert_eq!(backend_for(b""), Some(1));
         assert_eq!(backend_for(b"fat"), Some(1));
-        for fs in [b"ext4" as &[u8], b"ntfs", b"iso9660"] {
+        for fs in [b"ext4" as &[u8], b"ntfs", b"btrfs", b"iso9660"] {
             assert_eq!(backend_for(fs), Some(2));
         }
         assert_eq!(backend_for(b"unknown"), None);

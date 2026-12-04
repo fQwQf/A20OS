@@ -5,6 +5,7 @@
 
 vnode_t *devfs_mount(void);
 vfile_t *devfs_create_stdio(int fd);
+vfile_t *devfs_open_special(vnode_t *vn, uint32_t rdev, int flags);
 int devfs_is_char_vfile(vfile_t *vf);
 int devfs_is_tty_vfile(vfile_t *vf);
 int devfs_is_zero_vfile(vfile_t *vf);

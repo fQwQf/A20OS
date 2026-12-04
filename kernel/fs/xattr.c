@@ -118,6 +118,15 @@ int xattr_check_namespace(const char *name, int *needs_cap)
     return -EINVAL;
 }
 
+static int xattr_vnode_namespace(vnode_t *vn, const char *name, int *needs_cap)
+{
+    if (name && vn->mnt && vn->mnt->type == FS_TYPE_BTRFS && !strcmp(name, "btrfs.compression")) {
+        if (needs_cap) *needs_cap = 0;
+        return 0;
+    }
+    return xattr_check_namespace(name, needs_cap);
+}
+
 /* A filesystem that persists attributes answers for the names it can store
  * durably and returns -EOPNOTSUPP for the rest; anything it refuses stays in
  * the volatile table below, so the two layers never hold the same name. */
@@ -139,8 +148,12 @@ static int xattr_perm_check(vnode_t *vn, const char *name, int write)
 {
     if (!vn)
         return -ENOENT;
-    if (write && vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY))
+    if (write && (vn->fs_readonly || (vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY))))
         return -EROFS;
+    if (!strcmp(name, "btrfs.compression")) {
+        if (write && !vfs_current_owns(vn)) return -EPERM;
+        return vfs_vnode_permission(vn, write ? W_OK : R_OK);
+    }
     if (strncmp(name, XATTR_USER_PREFIX, strlen(XATTR_USER_PREFIX)) == 0) {
         /* user.* is only meaningful on regular files and directories. */
         if (vn->type != VFS_FT_REGULAR && vn->type != VFS_FT_DIR)
@@ -158,7 +171,7 @@ int64_t xattr_set_vnode(vnode_t *vn, const char *name,
     if (!vn) return -ENOENT;
     if (flags & ~(XATTR_CREATE | XATTR_REPLACE)) return -EINVAL;
     int needs_cap = 0;
-    int nr = xattr_check_namespace(name, &needs_cap);
+    int nr = xattr_vnode_namespace(vn, name, &needs_cap);
     if (nr < 0) return nr;
     if (needs_cap && (!proc_current() || !proc_has_cap(proc_current(), CAP_SYS_ADMIN)))
         return -EPERM;
@@ -201,7 +214,7 @@ int64_t xattr_get_vnode(vnode_t *vn, const char *name,
                         void *value, size_t size)
 {
     if (!vn) return -ENOENT;
-    int nr = xattr_check_namespace(name, NULL);
+    int nr = xattr_vnode_namespace(vn, name, NULL);
     if (nr < 0) return nr;
     if (strncmp(name, XATTR_TRUSTED_PREFIX, strlen(XATTR_TRUSTED_PREFIX)) == 0 &&
         (!proc_current() || !proc_has_cap(proc_current(), CAP_SYS_ADMIN)))
@@ -286,7 +299,7 @@ int64_t xattr_remove_vnode(vnode_t *vn, const char *name)
 {
     if (!vn) return -ENOENT;
     int needs_cap = 0;
-    int nr = xattr_check_namespace(name, &needs_cap);
+    int nr = xattr_vnode_namespace(vn, name, &needs_cap);
     if (nr < 0) return nr;
     if (needs_cap && (!proc_current() || !proc_has_cap(proc_current(), CAP_SYS_ADMIN)))
         return -EPERM;

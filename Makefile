@@ -3490,8 +3490,15 @@ ifneq ($(filter $(KERNEL_DIR)/fs/vfs/mntns.c,$(KERNEL_SRC)),)
 KERNEL_OBJ += $(RUST_VFS_MNTNS_STATE_OBJECT)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
+BTRFS_CODEC_DIR := kernel/fs/diskfs/btrfs/codecs
+BTRFS_CONTRIB := kernel/external/f-stack/freebsd/contrib
+BTRFS_CODEC_DEPS := $(wildcard $(BTRFS_CODEC_DIR)/Makefile $(BTRFS_CODEC_DIR)/*.[ch] $(BTRFS_CODEC_DIR)/include/*.h $(BTRFS_CODEC_DIR)/include/sys/*.h $(BTRFS_CONTRIB)/zlib/*.[ch] $(BTRFS_CONTRIB)/zstd/lib/*.h)
+BTRFS_CODEC_DEPS += $(foreach part,common compress decompress,$(wildcard $(BTRFS_CONTRIB)/zstd/lib/$(part)/*.[ch]))
 ifneq ($(filter $(KERNEL_DIR)/fs/vfs/mount_ops.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VFS_MOUNT_STATE_OBJECT)
+BTRFS_KERNEL_CODEC := $(BUILD_DIR)/btrfs-codecs/libbtrfs-codecs.a
+$(BTRFS_KERNEL_CODEC): $(BTRFS_CODEC_DEPS) $(BUILD_FLAGS_STAMP)
+	$(MAKE) -f $(BTRFS_CODEC_DIR)/Makefile OUT=$(dir $@) CC="$(CC)" CFLAGS="$(CFLAGS)" all
+KERNEL_OBJ += $(RUST_VFS_MOUNT_STATE_OBJECT) $(BUILD_DIR)/rust/btrfs_engine.o $(BTRFS_KERNEL_CODEC)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
 ifneq ($(filter $(KERNEL_DIR)/fs/vfs/file.c,$(KERNEL_SRC)),)
@@ -3851,7 +3858,7 @@ $(VDSO_BLOB): $(VDSO_ELF)
 ASM_SRC = $(ARCH_KERNEL_ASM_SRC) \
           $(wildcard $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)/*.S)
 ASM_OBJ = $(patsubst $(KERNEL_DIR)/%.S,$(BUILD_DIR)/%.o,$(ASM_SRC))
-DEP_FILES = $(filter-out $(RAMFS_USER_BLOBS:.o=.d),$(KERNEL_OBJ:.o=.d)) \
+DEP_FILES = $(filter-out $(RAMFS_USER_BLOBS:.o=.d),$(patsubst %.o,%.d,$(filter %.o,$(KERNEL_OBJ)))) \
             $(ASM_OBJ:.o=.d)
 
 # Kernel image

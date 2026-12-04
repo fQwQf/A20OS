@@ -44,7 +44,10 @@
  */
 /* a20_vnode_identity_* is provided by kernel/fs/vfs/vnode_identity.rs */
 
-extern block_dev_t *mount_setup_block_device(int index);
+#include "fs/mount_setup.h"
+#include "fs/btrfs.h"
+#include "fs/devfs.h"
+#include "fs/pipe.h"
 
 #define UXFS_DBG 0
 
@@ -818,6 +821,37 @@ static int uxfs_create(vnode_t *dir, const char *name, int mode,
                               (void **)out);
 }
 
+static int uxfs_chmod(vnode_t *vn, int mode)
+{
+    uxfs_sb_t *sb = ((uxfs_vpriv_t *)vn->fs_data)->sb;
+    ufs_req_hdr_t req;
+    ufs_resp_hdr_t resp = {0};
+    uxfs_req_init(sb, &req, UFS_OP_CHMOD, vn->ino, mode & 07777, 0, NULL, 0);
+    int rc = uxfs_rpc(sb, &req, NULL, NULL, &resp, NULL, 0, NULL);
+    if (rc) return rc;
+    /* Older C services acknowledged unrecognized operations with an empty reply. */
+    if (!vn->ino || resp.out0 != vn->ino) return -EOPNOTSUPP;
+    vn->mode = (vn->mode & S_IFMT) | (mode & 07777);
+    return 0;
+}
+
+static int uxfs_mknod(vnode_t *dir, const char *name, int mode, uint32_t rdev, vnode_t **out)
+{
+    if ((mode & S_IFMT) == S_IFREG) return uxfs_create(dir, name, mode, out);
+    uxfs_sb_t *sb = ((uxfs_vpriv_t *)dir->fs_data)->sb;
+    ufs_req_hdr_t req;
+    ufs_resp_hdr_t resp = {0};
+    uxfs_req_init(sb, &req, UFS_OP_MKNOD, dir->ino, mode, rdev, name, 0);
+    int rc = uxfs_rpc(sb, &req, name, NULL, &resp, NULL, 0, NULL);
+    if (rc) return rc;
+    unsigned inode_mode = resp.out2 >> 32;
+    if (!resp.out0 || (inode_mode & S_IFMT) != (mode & S_IFMT)) return -EIO;
+    uxfs_identity_forget(sb, resp.out0);
+    int type = (mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO : VFS_FT_SPECIAL;
+    *out = uxfs_iget(sb, resp.out0, type, inode_mode, 0, dir);
+    return *out ? 0 : -ENOMEM;
+}
+
 static int uxfs_mkdir(vnode_t *dir, const char *name, int mode)
 {
     return a20_uxfs_op_mkdir(&g_uxfs_ops, dir, name, (uint32_t)mode);
@@ -935,12 +969,36 @@ static vfile_ops_t g_uxfs_fops = {
 
 static struct vfile *uxfs_open_vnode(vnode_t *vn, int flags)
 {
-    return (struct vfile *)a20_uxfs_file_open(&g_uxfs_lifecycle, vn, flags);
+    if (vn->type != VFS_FT_FIFO && vn->type != VFS_FT_SPECIAL)
+        return a20_uxfs_file_open(&g_uxfs_lifecycle, vn, flags);
+    /* Pin the remote inode across unlink while local pipe/device ops own
+     * the descriptor. The backend OPEN is metadata-only on a readonly tree. */
+    vfile_t *pin = a20_uxfs_file_open(&g_uxfs_lifecycle, vn, O_PATH);
+    if (!pin) return NULL;
+    if (vn->mnt) {
+        vfs_mount_vfile_get(vn->mnt);
+        pin->mount_open_counted = 1;
+    }
+    vfile_t *vf = NULL;
+    if (flags & O_PATH) {
+        vf = vfs_open_path(vn, flags);
+    } else if (vn->type == VFS_FT_FIFO) {
+        vf = fifo_open_vnode(vn, flags);
+    } else {
+        kstat_t st;
+        int rc = uxfs_stat(vn, &st);
+        if (!rc && (st.st_mode & S_IFMT) == (vn->mode & S_IFMT))
+            vf = devfs_open_special(vn, st.st_rdev, flags);
+        else if (proc_current()) proc_current()->vfs_open_errno = rc ? rc : -EIO;
+    }
+    if (vf) vf->backing_open = pin;
+    else vfs_put_file(pin);
+    return vf;
 }
 
 static vnode_ops_t g_uxfs_vnops = {
     .lookup    = uxfs_lookup,
-    .create    = uxfs_create,
+    .create    = uxfs_create, .mknod = uxfs_mknod, .chmod = uxfs_chmod,
     .mkdir     = uxfs_mkdir,
     .unlink    = uxfs_unlink,
     .link      = uxfs_link,
@@ -1248,12 +1306,16 @@ _Static_assert(sizeof(g_uxfs_lifecycle) / sizeof(void *) == 29,
  * bcache in fs_data for each disk filesystem. */
 int uxfs_block_device_owned(block_dev_t *dev)
 {
-    return a20_uxfs_ns_device_owned(&g_uxfs_ns, dev);
+    uint64_t irq = spin_lock_irqsave(&g_uxfs_mount_table_lock);
+    int owned = a20_uxfs_ns_device_owned(&g_uxfs_ns, dev);
+    spin_unlock_irqrestore(&g_uxfs_mount_table_lock, irq);
+    return owned;
 }
 
 static int uxfs_device_has_native_mount(block_dev_t *dev)
 {
     if (!dev) return 0;
+    if (btrfs_device_claimed(dev)) return 1;
     for (int i = 0; i < vfs_mount_count(); i++) {
         mount_t *mnt = vfs_mount_at(i);
         if (!mnt) continue;

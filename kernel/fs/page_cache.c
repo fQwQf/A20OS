@@ -1350,8 +1350,8 @@ void page_cache_discard_unlinked(vnode_t *vn)
         vnode_put(vn);
 }
 
-void page_cache_invalidate_range(vnode_t *vn, uint64_t start_byte,
-                                 uint64_t end_byte)
+static void page_cache_invalidate_bytes(vnode_t *vn, uint64_t start_byte,
+                                        uint64_t end_byte, int mode)
 {
     if (!g_initialized || !vn || end_byte <= start_byte)
         return;
@@ -1359,12 +1359,22 @@ void page_cache_invalidate_range(vnode_t *vn, uint64_t start_byte,
     uint64_t last_idx  = (end_byte - 1) / PAGE_SIZE;
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     size_t detached = a20_pagecache_detach_unpinned_range(
-        vn, first_idx, last_idx, 0, page_cache_state_bucket_lock,
+        vn, first_idx, last_idx, mode, page_cache_state_bucket_lock,
         page_cache_state_bucket_unlock, g_hash, &g_dirty_pages,
         &g_dirty_page_count, &g_valid_pages, page_cache_state_scan_bridge, NULL);
     spin_unlock_irqrestore(&g_page_cache_lock, flags);
     for (size_t i = 0; i < detached; i++)
         vnode_put(vn);
+}
+
+void page_cache_invalidate_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte)
+{
+    page_cache_invalidate_bytes(vn, start_byte, end_byte, 0);
+}
+
+void page_cache_remap_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte)
+{
+    page_cache_invalidate_bytes(vn, start_byte, end_byte, 2);
 }
 
 void page_cache_invalidate_uptodate_range(vnode_t *vn, uint64_t start_byte,

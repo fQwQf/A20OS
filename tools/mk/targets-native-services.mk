@@ -87,9 +87,23 @@ UFSD_CORE_SRCS := user/svc/ufsd.c user/svc/fscompat/compat.c \
 UFSD_VNFS_SRCS := kernel/fs/diskfs/ext4/ext4.c kernel/fs/diskfs/ext4/ext4_file.c \
 	kernel/fs/diskfs/ext4/ext4_journal.c kernel/fs/diskfs/ext4/ext4_csum.c \
 	kernel/fs/diskfs/ext4/ext4_namei.c kernel/fs/diskfs/ext4/ext4_xattr.c \
-	kernel/fs/diskfs/ext4/ext4_sync.c kernel/fs/diskfs/iso9660/isofs.c \
+	kernel/fs/diskfs/ext4/ext4_sync.c kernel/fs/diskfs/iso9660/isofs.c kernel/fs/diskfs/btrfs/btrfs.c \
 	kernel/fs/diskfs/ntfs/ntfs.c kernel/fs/diskfs/ntfs/ntfs_file.c \
 	kernel/fs/diskfs/ntfs/ntfs_index.c kernel/fs/diskfs/ntfs/ntfs_namei.c
+
+# The C service links a self-contained Rust archive for the target user ABI.
+# The Rust service includes the same source in its existing crate.
+UFSD_CODEC_LIB := $(USER_BUILD_DIR)/btrfs-codecs/libbtrfs-codecs.a
+$(UFSD_CODEC_LIB): $(BTRFS_CODEC_DEPS)
+	$(MAKE) -f kernel/fs/diskfs/btrfs/codecs/Makefile OUT=$(dir $@) CC="$(NATIVE_CC)" CFLAGS="$(NATIVE_CFLAGS)" all
+UFSD_BTRFS_LIB := $(USER_BUILD_DIR)/rust/libbtrfs-user.a
+UFSD_BTRFS_TARGET = $(if $(filter riscv64,$(ARCH)),riscv64gc-unknown-none-elf,$(RUST_KERNEL_RUNTIME_TARGET))
+$(UFSD_BTRFS_LIB): kernel/fs/diskfs/btrfs/btrfs_engine.rs $(wildcard kernel/fs/diskfs/btrfs/*.rs) kernel/rust/runtime.rs $(RUST_TARGET_CORE_READY)
+	@mkdir -p $(dir $@)
+	$(RUST_TARGET_BOOTSTRAP) $(RUSTC) --edition=2021 --crate-type staticlib --cfg btrfs_c_service \
+		--target $(UFSD_BTRFS_TARGET) $(RUST_TARGET_OBJECT_FLAGS) -C panic=abort \
+		-C opt-level=2 -C codegen-units=1 -C relocation-model=static \
+		-C code-model=$(if $(filter riscv32 riscv64 loongarch64,$(ARCH)),medium,small) $< -o $@
 
 define NATIVE_UFSD_RECIPE
 @mkdir -p $(dir $(5))
@@ -101,12 +115,12 @@ $(1) -ffreestanding -nostdlib -static \
     $(NATIVE_SDK_SRC) \
     $(NATIVE_COMPILER_RT_SRC) \
     $(NATIVE_ARCH_SRC) \
-    $(UFSD_CORE_SRCS) $(UFSD_VNFS_SRCS) \
+    $(UFSD_CORE_SRCS) $(UFSD_VNFS_SRCS) $(UFSD_BTRFS_LIB) $(UFSD_CODEC_LIB) \
     $(NATIVE_LIBS) \
     -o $(5)
 endef
 
-$(NATIVE_UFSD_BIN): $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) $(UFSD_CORE_SRCS) $(UFSD_VNFS_SRCS) \
+$(NATIVE_UFSD_BIN): $(UFSD_CODEC_LIB) $(UFSD_BTRFS_LIB) kernel/fs/diskfs/btrfs/engine.h kernel/include/fs/btrfs.h $(NATIVE_CRT0) $(NATIVE_SDK_SRC) $(NATIVE_COMPILER_RT_SRC) $(NATIVE_ARCH_SRC) $(UFSD_CORE_SRCS) $(UFSD_VNFS_SRCS) \
 		kernel/include/fs/fat32lite.h kernel/include/fs/ufs_proto.h kernel/fs/diskfs/ext4/ext4_inode_free_txn.h \
 		user/svc/ufs_backends.h user/svc/ufs_close_token.h user/svc/ufs_fat_backend.c user/svc/ufs_vnfs_backend.c \
 		user/liba20rt/a20-generic.ld user/liba20rt/crt0_a20.h user/liba20rt/a20_syscall.h

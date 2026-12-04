@@ -15,6 +15,7 @@
 # every truncate result/size, requires C/R final block-count parity, and runs
 # independent e2fsck checks. A separate Rust image injects one EIO and retries.
 set -eu
+export LC_ALL=C
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../../../../.." && pwd)
 work=${P2_HOST_WORK:-/tmp/opencode/p2-host}
@@ -34,7 +35,7 @@ kernel/fs/diskfs/ext4/ext4_file.c kernel/fs/diskfs/ext4/ext4_journal.c \
 kernel/fs/diskfs/ext4/ext4_csum.c kernel/fs/diskfs/ext4/ext4_sync.c \
 kernel/fs/diskfs/ext4/ext4_xattr.c"
 FSCOMPAT_SRCS="user/svc/fscompat/compat.c user/svc/fscompat/bcache_user.c"
-HOST_INC="-Iuser/svc/fscompat -Ikernel/include -Ikernel/arch/riscv64/include"
+HOST_INC="-Iuser/liba20rt -Iuser/svc/fscompat -Ikernel/include -Ikernel/arch/riscv64/include"
 
 echo "== pristine fixture =="
 truncate -s 32M "$work/base.img"

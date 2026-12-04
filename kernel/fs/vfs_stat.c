@@ -6,6 +6,7 @@
 #include "fs/vfs/mntns.h"
 #include "fs/file.h"
 #include "fs/fdtable.h"
+#include "fs/devfs.h"
 #include "fs/page_cache.h"
 #include "fs/ext4.h"
 #include "proc/proc.h"
@@ -27,6 +28,10 @@ int vfs_vfile_stat(vfile_t *vf, kstat_t *st)
         return vfs_vnode_stat(vf->vnode, st);
     if (vfs_is_char_device_vfile(vf)) {
         fill_char_kstat(st);
+        /* Boot stdio uses a vnode-less console vfile. Preserve the same
+         * device identity that stat("/dev/console") reports. */
+        if (devfs_is_tty_vfile(vf))
+            st->st_rdev = 0x501;
         return 0;
     }
     if (vfs_is_pipe_vfile(vf)) {
@@ -38,7 +43,15 @@ int vfs_vfile_stat(vfile_t *vf, kstat_t *st)
     return -EBADF;
 }
 
-static int vfs_proc_fd_stat(const char *path, kstat_t *st, int *matched)
+static void stat_attributes(vnode_t *vn, vfs_stat_attrs_t *attrs)
+{
+    if (!attrs) return;
+    const uint64_t verity = 0x00100000; /* STATX_ATTR_VERITY */
+    attrs->value = vn && __atomic_load_n(&vn->fs_verity, __ATOMIC_ACQUIRE) ? verity : 0;
+    attrs->mask = vn && vn->mnt && vn->mnt->type == FS_TYPE_BTRFS ? verity : 0;
+}
+
+static int vfs_proc_fd_stat(const char *path, kstat_t *st, int *matched, vfs_stat_attrs_t *attrs)
 {
     task_t *task = NULL;
     int fd = -1;
@@ -54,17 +67,18 @@ static int vfs_proc_fd_stat(const char *path, kstat_t *st, int *matched)
     proc_put(task);
     if (!vf)
         return -ENOENT;
+    stat_attributes(vf->vnode, attrs);
     int r = vfs_vfile_stat(vf, st);
     vfs_put_file(vf);
     return r;
 }
 
-static int vfs_stat_path(const char *path, kstat_t *st, int flags)
+int vfs_path_stat_attrs(const char *path, kstat_t *st, int flags, vfs_stat_attrs_t *attrs)
 {
     bool nofollow = flags & AT_SYMLINK_NOFOLLOW;
     if (!nofollow) {
         int proc_fd_match = 0;
-        int proc_fd_result = vfs_proc_fd_stat(path, st, &proc_fd_match);
+        int proc_fd_result = vfs_proc_fd_stat(path, st, &proc_fd_match, attrs);
         if (proc_fd_match)
             return proc_fd_result;
     }
@@ -72,6 +86,7 @@ static int vfs_stat_path(const char *path, kstat_t *st, int flags)
     if (!vn) return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
     if ((flags & AT_STATX_SYNC_TYPE) == AT_STATX_FORCE_SYNC)
         page_cache_writeback_vnode(vn, NULL, NULL);
+    stat_attributes(vn, attrs);
     int r = vfs_vnode_stat(vn, st);
     vnode_put(vn);
     return r;
@@ -79,21 +94,26 @@ static int vfs_stat_path(const char *path, kstat_t *st, int flags)
 
 int vfs_statx(const char *path, kstat_t *st, unsigned int mask, int sync_hint) {
     (void)mask;
-    return vfs_stat_path(path, st, sync_hint & AT_STATX_SYNC_TYPE);
+    return vfs_path_stat_attrs(path, st, sync_hint & AT_STATX_SYNC_TYPE, NULL);
 }
 
 int vfs_fstatx(int dirfd, const char *path, kstat_t *st, int flags, unsigned int mask) {
     (void)dirfd;
     (void)mask;
-    return vfs_stat_path(path, st, flags);
+    return vfs_path_stat_attrs(path, st, flags, NULL);
 }
 
 int vfs_stat(const char *path, kstat_t *st) {
-    return vfs_stat_path(path, st, 0);
+    return vfs_path_stat_attrs(path, st, 0, NULL);
 }
 
 int vfs_fstat(int fd, kstat_t *st) {
+    return vfs_fd_stat_attrs(fd, st, NULL);
+}
+
+int vfs_fd_stat_attrs(int fd, kstat_t *st, vfs_stat_attrs_t *attrs) {
     vfile_t *vf = vfs_get_file_ref(fd);
+    stat_attributes(vf ? vf->vnode : NULL, attrs);
     int r = vf ? vfs_vfile_stat(vf, st) : -EBADF;
     vfs_put_file_ref(fd, vf);
     return r;
@@ -135,7 +155,7 @@ int vfs_statfs(vnode_t *vn, kstatfs_t *st) {
 
 int vfs_fstatat(int dirfd, const char *path, kstat_t *st, int flags) {
     (void)dirfd;
-    return vfs_stat_path(path, st, flags & AT_SYMLINK_NOFOLLOW);
+    return vfs_path_stat_attrs(path, st, flags & AT_SYMLINK_NOFOLLOW, NULL);
 }
 
 int vfs_faccessat(int dirfd, const char *path, int mode) {

@@ -16,7 +16,7 @@
  * fs_block_io syscall; the kernel only lets the service task that registered
  * this mount access its declared block device.
  *
- * Usage: ufsd <mount_path> <block_index> [fat|ext4|ntfs|iso9660]
+ * Usage: ufsd <mount_path> <block_index> [fat|ext4|ntfs|btrfs|iso9660]
  * Defaults to fstype=fat for compatibility with existing callers.
  */
 #include <stdint.h>
@@ -215,7 +215,7 @@ static const ufs_backend_t *pick_backend(const char *fstype)
     if (!fstype[0] || strcmp(fstype, "fat") == 0)
         return &UFS_BACKEND_FAT;
     if (strcmp(fstype, "ext4") == 0 || strcmp(fstype, "ntfs") == 0 ||
-        strcmp(fstype, "iso9660") == 0)
+        strcmp(fstype, "btrfs") == 0 || strcmp(fstype, "iso9660") == 0)
         return &UFS_BACKEND_VNFS;
     return 0;
 }
@@ -498,6 +498,18 @@ int main(int argc, char **argv, char **envp)
         case UFS_OP_CREATE:
             rc = be->create(q->ino, name, (uint32_t)q->arg0, &r);
             break;
+        case UFS_OP_CHMOD:
+            rc = be->chmod && q->version == UFS_PROTO_VERSION ?
+                be->chmod(q->ino, (uint32_t)q->arg0) : -U_ENOSYS;
+            if (rc == 0) r.out0 = q->ino;
+            break;
+        case UFS_OP_MKNOD:
+            rc = be->mknod && q->version == UFS_PROTO_VERSION ?
+                be->mknod(q->ino, name, (uint32_t)q->arg0, (uint32_t)q->arg1, &r) : -U_ENOSYS;
+            break;
+        case UFS_OP_LINK:
+            rc = be->link && q->version == UFS_PROTO_VERSION ? be->link(q->ino, name, q->arg0) : -U_ENOSYS;
+            break;
         case UFS_OP_MKDIR: rc = be->mkdir(q->ino, name, &r); break;
         case UFS_OP_UNLINK: rc = be->unlink(q->ino, name); break;
         case UFS_OP_RMDIR: rc = be->rmdir(q->ino, name); break;
@@ -516,7 +528,7 @@ int main(int argc, char **argv, char **envp)
         case UFS_OP_OPEN:
             if (q->version == UFS_PROTO_VERSION && be->open) {
                 uint64_t token = 0;
-                rc = be->open(q->ino,
+                rc = be->open(q->ino, q->arg0,
                               g_close_tokens_enabled ? &token : 0);
                 if (rc == 0)
                     r.out2 = token; /* 0 = legacy open, no token */
@@ -537,7 +549,7 @@ int main(int argc, char **argv, char **envp)
             break;
         case UFS_OP_STATFS: be->statfs(&r); break;
         default:
-            r.status = -38 /* ENOSYS */;
+            rc = -U_ENOSYS;
             break;
         }
         r.status = (int32_t)rc;

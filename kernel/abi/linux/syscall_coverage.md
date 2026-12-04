@@ -232,7 +232,7 @@ strength of a boilerplate note.
 | `utimes` | path/fs | `partial` | `smoke-vfs-stress` | x86_64-only legacy entry (spare slot 1006); struct timeval[2] wrapper over vfs_utimensat |
 | `get_thread_area` | arch | `partial` | `smoke-abi-linux` | x86_64-only legacy entry (spare slot 1007); reports the FS-base TLS pointer from the trap frame |
 | `chroot` | path/fs | `full` | `smoke-vfs-edge`, `smoke-pivot-root` | root taken as a (mount, vnode) pair; `..` escape refused |
-| `mknodat` | path/fs | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `mknodat` | path/fs | `partial` | `smoke-vfs-stress`, `btrfs_stream_test.py` | Btrfs persists regular files, FIFOs, sockets and character/block devices. Other backends vary by inode type. |
 | `set_thread_area` | arch | `partial` | `smoke-abi-linux` | implemented subset; architecture-specific semantics remain bounded |
 | `exit` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `exit_group` | process | `partial` | `smoke-proc-stress` | implemented subset; Linux edge semantics remain documented gaps |

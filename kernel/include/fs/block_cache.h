@@ -119,6 +119,8 @@ typedef struct bcache {
     bcache_entry_t  *hash[BCACHE_HASH_BUCKETS];
     pcache_entry_t  *page_hash[PCACHE_HASH_BUCKETS];
     spinlock_t       bucket_locks[BCACHE_BUCKET_LOCKS];
+    struct bcache *registry_next;
+    bool exclusive;
 } bcache_t;
 
 typedef struct bcache_stats {
@@ -133,6 +135,8 @@ typedef struct bcache_stats {
 } bcache_stats_t;
 
 bcache_t *bcache_create(block_dev_t *dev);
+int       bcache_open(block_dev_t *dev, bool exclusive, bcache_t **out);
+int       bcache_claim_exclusive(bcache_t *bc);
 void      bcache_destroy(bcache_t *bc);
 
 bcache_entry_t *bcache_get(bcache_t *bc, uint64_t lba);

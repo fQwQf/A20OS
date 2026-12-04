@@ -74,7 +74,7 @@ static bool vfs_pread_supported(const vfile_t *vf, int flags)
     vnode_t *vn = vf->vnode;
     /* readpage() gets a vnode and index. Backends that fill by seek/read
      * still need to serialize changes to the open file description. */
-    return !(flags & O_DIRECT) && vn && vn->type == VFS_FT_REGULAR &&
+    return !(flags & (O_DIRECT | O_PATH)) && vn && vn->type == VFS_FT_REGULAR &&
            vn->ops && vn->ops->readpage && vf->ops && vf->ops->read && vf->ops->lseek;
 }
 
@@ -92,8 +92,8 @@ static int vfs_read_target(vfile_t *vf, char *buf, size_t count,
     if (vf->backend_close_done)
         return -ESHUTDOWN;
     int flags = __atomic_load_n(&vf->flags, __ATOMIC_RELAXED);
-    if ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
-        !vfs_should_read(flags))
+    if ((flags & O_PATH) || ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
+        !vfs_should_read(flags)))
         return -EBADF;
     bool cached;
     if (position) {
@@ -111,7 +111,7 @@ static int vfs_read_target(vfile_t *vf, char *buf, size_t count,
         cached = false;
     } else {
         vnode_t *vn = vf->vnode;
-        bool has_readpage = vn && vn->ops && vn->ops->readpage;
+        bool has_readpage = vn && vn->type == VFS_FT_REGULAR && vn->ops && vn->ops->readpage;
         cached = vf->ops && vf->ops->read && vf->ops->lseek &&
                  (has_readpage || vfs_file_uses_page_cache(vn));
     }
@@ -214,7 +214,7 @@ enum vfs_write_context {
     VFS_WRITE_KERNEL,
 };
 
-static void vfs_notify_write(vnode_t *vn)
+void vfs_notify_write(vnode_t *vn)
 {
     inotify_vnode_event(vn, NULL, IN_MODIFY);
     a20_fs_notify(vn, A20_EVENT_FS_MODIFY, NULL, 0, 0);
@@ -227,14 +227,28 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
         return -EBADF;
     if (vf->backend_close_done)
         return -ESHUTDOWN;
-    if ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
-        !vfs_should_write(vf->flags))
+    if ((vf->flags & O_PATH) || ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
+        !vfs_should_write(vf->flags)))
         return -EBADF;
     /* Named FIFOs have an inode for lookup/stat, but pipe bytes never grow
      * that inode, consume disk quota, or invalidate filesystem page cache. */
-    if (vfs_is_pipe_vfile(vf)) {
+    if (vfs_is_pipe_vfile(vf) || (vf->vnode && vf->vnode->type == VFS_FT_SPECIAL)) {
+        if (!vf->ops || !vf->ops->write) return -EBADF;
         int result = vf->ops->write(vf, buf, count);
-        if (result > 0) proc_io_account(0, (uint64_t)result, 0, 0);
+        if (result <= 0) return result;
+        proc_io_account(0, (uint64_t)result, 0, 0);
+        vnode_t *vn = vf->vnode;
+        if (vn) vfs_notify_write(vn);
+        /* Like Linux fifo_pipe_write, enqueue first. A readonly subvolume
+         * can reject the following timestamp update after bytes arrived.
+         * On a readonly mount the VFS skips that update altogether. */
+        if (vn && vn->type == VFS_FT_FIFO && vn->mnt && !(vn->mnt->flags & VFS_MOUNT_RDONLY)) {
+            int rc = mntns_fileop_enter();
+            if (rc < 0) return rc;
+            rc = vfs_touch_mtime(vn);
+            mntns_fileop_leave();
+            if (rc < 0) return rc;
+        }
         return result;
     }
     if (vf->seals & F_SEAL_WRITE)
@@ -267,7 +281,8 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
     }
     if (vf->ops && vf->ops->write) {
         mutex_t *write_lock =
-            use_page_cache && !(vf->flags & O_DIRECT) && vf->vnode
+            use_page_cache && vf->vnode && (!(vf->flags & O_DIRECT) ||
+                (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS))
                 ? &vf->vnode->write_lock : NULL;
         if (write_lock)
             mutex_lock(write_lock);
@@ -619,7 +634,7 @@ int vfs_pread(int fd, char *buf, size_t count, uint64_t offset)
 
 static long vfs_lseek_vfile_impl(vfile_t *vf, long offset, int whence)
 {
-    if (!vf)
+    if (!vf || (vf->flags & O_PATH))
         return -EBADF;
     if (vf->backend_close_done)
         return -ESHUTDOWN;
@@ -770,11 +785,9 @@ int vfs_sync(void)
                   ret, (unsigned long long)((timer_get_ticks() - before) * 1000 / TICKS_PER_SEC));
             if (ret < 0)
                 return ret;
-        } else if (mnt->type == FS_TYPE_UXFS && mnt->root &&
+        } else if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) && mnt->root &&
                    mnt->root->ops && mnt->root->ops->sync_vnode) {
-            /* UXFS owns its device cache in the service.  Its mount-root
-             * SYNC request is backend-wide and must be part of system sync,
-             * even when no individual file is currently open. */
+            /* UXFS owns its service cache. Btrfs owns a mutable set of member caches. */
             int ret = mnt->root->ops->sync_vnode(mnt->root);
             if (ret < 0)
                 return ret;
@@ -905,7 +918,7 @@ static int vfs_shutdown_sync_cb(void *context)
                     kinfo("[SHUTDOWN] block-cache sync failed type=%d rc=%d\n", (int)mnt->type, ret);
                     return ret;
                 }
-            } else if (mnt->type == FS_TYPE_UXFS && mnt->root &&
+            } else if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) && mnt->root &&
                        mnt->root->ops && mnt->root->ops->sync_vnode) {
                 ret = mnt->root->ops->sync_vnode(mnt->root);
                 if (ret < 0)
@@ -958,7 +971,7 @@ static int vfs_shutdown_teardown_cb(void *context)
             bcache_t *bc = shutdown_mount_cache(mnt);
             if (bc && (ret = bcache_sync_checked(bc)) < 0)
                 return ret;
-            if (mnt->type == FS_TYPE_UXFS && mnt->root && mnt->root->ops &&
+            if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) && mnt->root && mnt->root->ops &&
                 mnt->root->ops->sync_vnode &&
                 (ret = mnt->root->ops->sync_vnode(mnt->root)) < 0)
                 return ret;

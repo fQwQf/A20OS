@@ -61,12 +61,18 @@
 #define UFS_OP_SHUTDOWN 18 /* v2 capability: flush/unmount and ACK before revoke */
 #define UFS_OP_CLOSE_CONFIRM 19 /* arg0=open token; retire accepted CLOSE tombstone */
 
-/* Node type in a GETATTR/LOOKUP reply (aligned with the low 4 bits of VFS_FT_*) */
+#define UFS_OP_MKNOD 20 /* ino=parent, arg0=mode, arg1=encoded dev_t; reply as LOOKUP */
+
+#define UFS_OP_CHMOD 21 /* ino=target, arg0=mode bits; reply out0=ino */
+
+/* Node types in LOOKUP and READDIR replies. GETATTR out1 packs mode:rdev. */
 #define UFS_FT_FILE 1
 #define UFS_FT_DIR 2
 #define UFS_FT_CHARDEV 3
 #define UFS_FT_BLOCKDEV 4
 #define UFS_FT_SYMLINK 5
+#define UFS_FT_FIFO 6
+#define UFS_FT_SOCKET 7
 
 /* Status value: 0 on success, negative errno on failure (matching the VFS
  * internal convention) */

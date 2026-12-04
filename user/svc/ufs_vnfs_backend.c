@@ -2,7 +2,7 @@
  * ufs_vnfs_backend.c — a generic user-space adapter for vnode-type
  * filesystems.
  *
- * Carries the kernel diskfs implementations (ext4 / ntfs / iso9660) compiled
+ * Carries the kernel diskfs implementations (ext4 / ntfs / iso9660 / btrfs) compiled
  * as-is under the fscompat environment. The kernel side addresses by ino, so
  * this adapter maintains an ino-to-vnode map; all file operations run through
  * each FS's own vnode_ops/vfile_ops tables, and block IO enters the kernel
@@ -22,6 +22,7 @@
 #include "fs/file.h"
 #include "fs/block_cache.h"
 #include "fs/ext4.h"
+#include "fs/btrfs.h"
 #include "fs/isofs.h"
 #include "fs/ntfs.h"
 #include "fs/ntfs_internal.h"
@@ -59,6 +60,7 @@ static vn_open_t   g_open_nodes[VNFS_MAX_NODES];
 static ufs_close_token_table_t g_close_tokens;
 static int         g_readonly;
 static int         g_ext4_backend;
+static int         g_btrfs_backend;
 #ifdef CONFIG_UFSD_TEST_CLOSE_ORPHAN_WRITE_FAIL_ONCE
 static volatile uint32_t g_close_orphan_reap_active;
 static volatile uint32_t g_close_orphan_write_failed;
@@ -137,8 +139,8 @@ int64_t vnfs_shutdown(void)
     for (int i = 0; i < VNFS_MAX_NODES; i++)
         if (g_open_nodes[i].vn)
             return -16;
-    if (g_ext4_backend) {
-        for (int i = 0; i < VNFS_MAX_NODES; i++) {
+    if (g_ext4_backend || g_btrfs_backend) {
+        for (int i = 0; g_ext4_backend && i < VNFS_MAX_NODES; i++) {
             vnode_t *vn = g_nodes[i].vn;
             if (!vn || !vn->fs_data) continue;
             ext4_vnode_priv_t *priv = (ext4_vnode_priv_t *)vn->fs_data;
@@ -152,15 +154,15 @@ int64_t vnfs_shutdown(void)
             g_nodes[i].ino = 0;
             vnode_put(vn);
         }
-        int ret = ext4_unmount(g_root);
+        int ret = g_btrfs_backend ? btrfs_unmount(g_root) : ext4_unmount(g_root);
         if (ret < 0) return ret;
-        /* ext4_unmount consumes/releases its root vnode on success. */
+        /* The filesystem destructor consumes the root vnode. */
         for (int i = 0; i < VNFS_MAX_NODES; i++) {
             g_nodes[i].vn = 0;
             g_nodes[i].ino = 0;
         }
         g_root = 0;
-        bcache_destroy(g_bc);
+        if (!g_btrfs_backend) bcache_destroy(g_bc);
         g_bc = 0;
         return 0;
     }
@@ -172,10 +174,15 @@ int64_t vnfs_has_inode(uint64_t ino)
     return vn_map_get(ino) ? 0 : -U_ESTALE;
 }
 
-int64_t vnfs_inode_open(uint64_t ino, uint64_t *token_out)
+int64_t vnfs_inode_open(uint64_t ino, uint64_t flags, uint64_t *token_out)
 {
     vnode_t *vn = vn_map_get(ino);
     if (!vn) return -U_ESTALE;
+    unsigned access = flags & O_ACCMODE;
+    if (access == O_WRONLY || access == O_RDWR || (flags & O_TRUNC)) {
+        if (g_readonly || vn->fs_readonly) return -U_EROFS;
+        if (vn->fs_verity) return -EPERM;
+    }
     if (token_out) {
         *token_out = 0;
         if (!g_close_tokens.epoch)
@@ -322,9 +329,13 @@ int64_t vnfs_inode_drop(uint64_t ino)
 
 static uint8_t ft_of(const vnode_t *vn)
 {
-    switch (vn->type) {
-    case VFS_FT_DIR: return UFS_FT_DIR;
-    case VFS_FT_SYMLINK: return UFS_FT_SYMLINK;
+    switch (vn->mode & S_IFMT) {
+    case S_IFIFO: return UFS_FT_FIFO;
+    case S_IFSOCK: return UFS_FT_SOCKET;
+    case S_IFCHR: return UFS_FT_CHARDEV;
+    case S_IFBLK: return UFS_FT_BLOCKDEV;
+    case S_IFDIR: return UFS_FT_DIR;
+    case S_IFLNK: return UFS_FT_SYMLINK;
     default: return UFS_FT_FILE;
     }
 }
@@ -336,6 +347,8 @@ static int dev_read_sector(struct block_dev *dev, uint64_t lba, void *buf,
                            size_t count)
 {
     (void)dev;
+    if (lba > UINT32_MAX || count > UINT32_MAX || count > UINT32_MAX - lba + 1ULL)
+        return -U_EIO;
     return fsio_read(lba, buf, (uint32_t)count) ? -U_EIO : 0;
 }
 
@@ -378,6 +391,8 @@ static int dev_write_sector(struct block_dev *dev, uint64_t lba,
         }
     }
 #endif
+    if (lba > UINT32_MAX || count > UINT32_MAX || count > UINT32_MAX - lba + 1ULL)
+        return -U_EIO;
     return fsio_write(lba, buf, (uint32_t)count) ? -U_EIO : 0;
 }
 
@@ -409,10 +424,20 @@ int vnfs_mount_generic(const char *fstype)
         return -U_EIO;
     }
 
+    g_btrfs_backend = strcmp(fstype, "btrfs") == 0;
     if (strcmp(fstype, "ext4") == 0) {
         g_ext4_backend = 1;
         g_root = ext4_mount(g_bc);
         g_readonly = 0;
+    } else if (g_btrfs_backend) {
+        g_ext4_backend = 0;
+        g_readonly = 0;
+        int rc = btrfs_mount(g_bc, 0, NULL, NULL, &g_root);
+        if (rc < 0) {
+            bcache_destroy(g_bc);
+            g_bc = NULL;
+            return rc;
+        }
     } else if (strcmp(fstype, "iso9660") == 0) {
         g_ext4_backend = 0;
         g_root = isofs_mount(g_bc);
@@ -548,7 +573,7 @@ static int64_t vn_getattr(uint64_t ino, ufs_resp_hdr_t *r)
         return rc;
     }
     r->out0 = st.st_size;
-    r->out1 = (uint64_t)(st.st_mode ? st.st_mode : vn->mode) << 32;
+    r->out1 = ((uint64_t)(st.st_mode ? st.st_mode : vn->mode) << 32) | (uint32_t)st.st_rdev;
     if (vn->ops->stat)
         r->out2 = UFS_GETATTR_NLINK_TAG | (uint32_t)st.st_nlink;
     return 0;
@@ -577,19 +602,31 @@ static int64_t vn_readdir(uint64_t dir_ino, uint64_t skip,
         int n = vf->ops && vf->ops->readdir
                     ? vf->ops->readdir(vf, stream, sizeof(stream))
                     : 0;
+        if (n < 0 && !used) {
+            vn_close_temporary(vf);
+            put_fail(r, n);
+            return n;
+        }
         if (n <= 0)
             break;
 
         uint32_t i = 0;
-        while (i + sizeof(vfs_dirent64_t) <= (uint32_t)n &&
-               used + 10 + 32 <= cap) {
+        while (i + sizeof(vfs_dirent64_t) <= (uint32_t)n) {
             vfs_dirent64_t *de = (vfs_dirent64_t *)(stream + i);
             if (skip) { skip--; goto next_entry; }
 
             uint8_t nlen = (uint8_t)strlen(de->d_name);
-            uint8_t ft = de->d_type == 4 ? UFS_FT_DIR
-                       : de->d_type == 10 ? UFS_FT_SYMLINK
-                                          : UFS_FT_FILE;
+            if (10u + nlen > cap - used) goto full;
+            uint8_t ft;
+            switch (de->d_type) {
+            case 1: ft = UFS_FT_FIFO; break;
+            case 2: ft = UFS_FT_CHARDEV; break;
+            case 4: ft = UFS_FT_DIR; break;
+            case 6: ft = UFS_FT_BLOCKDEV; break;
+            case 10: ft = UFS_FT_SYMLINK; break;
+            case 12: ft = UFS_FT_SOCKET; break;
+            default: ft = UFS_FT_FILE; break;
+            }
             uint64_t ino = de->d_ino;
             memcpy(out + used, &ino, 8); used += 8;
             out[used++] = ft;
@@ -600,18 +637,15 @@ static int64_t vn_readdir(uint64_t dir_ino, uint64_t skip,
             i += de->d_reclen ? de->d_reclen
                               : (uint16_t)(sizeof(vfs_dirent64_t));
         }
-        if (n < (int)sizeof(stream))
-            break; /* this batch is exhausted */
-        if (used + 10 + 32 > cap)
-            break;
     }
+full:
     vn_close_temporary(vf);
     r->payload_len = used;
     return 0;
 }
 
-static int64_t vn_create(uint64_t dir_ino, const char *name, uint32_t mode,
-                         ufs_resp_hdr_t *r)
+static int64_t vn_create_node(uint64_t dir_ino, const char *name, uint32_t mode,
+                              uint32_t rdev, int special, ufs_resp_hdr_t *r)
 {
     vnode_t *dir = vn_map_get(dir_ino);
     if (!dir) {
@@ -622,7 +656,7 @@ static int64_t vn_create(uint64_t dir_ino, const char *name, uint32_t mode,
         put_fail(r, -U_EROFS);
         return r->status;
     }
-    if (!dir->ops || !dir->ops->create) {
+    if (!dir->ops || (special ? !dir->ops->mknod : !dir->ops->create)) {
         put_fail(r, -U_ENOSYS);
         return r->status;
     }
@@ -631,12 +665,15 @@ static int64_t vn_create(uint64_t dir_ino, const char *name, uint32_t mode,
         return r->status;
     }
     vnode_t *out = NULL;
-    int rc = dir->ops->create(dir, name, mode & 07777, &out);
+    int rc = special ? dir->ops->mknod(dir, name, mode, rdev, &out)
+                     : dir->ops->create(dir, name, mode & 07777, &out);
     if (rc != 0) {
         put_fail(r, rc);
         return rc;
     }
     uint64_t ino = out->ino;
+    r->out1 = ft_of(out);
+    r->out2 = (uint64_t)out->mode << 32;
     int mapped = vn_map_insert(ino, out, NULL);
     if (mapped < 0) {
         put_fail(r, mapped);
@@ -644,6 +681,27 @@ static int64_t vn_create(uint64_t dir_ino, const char *name, uint32_t mode,
     }
     r->out0 = ino;
     return 0;
+}
+
+static int64_t vn_create(uint64_t dir, const char *name, uint32_t mode, ufs_resp_hdr_t *r)
+{
+    return vn_create_node(dir, name, mode, 0, 0, r);
+}
+
+static int64_t vn_chmod(uint64_t ino, uint32_t mode)
+{
+    vnode_t *vn = vn_map_get(ino);
+    if (!vn) return -U_ESTALE;
+    if (g_readonly || vn->fs_readonly) return -U_EROFS;
+    if (!vn->ops || !vn->ops->chmod) return -U_ENOSYS;
+    return vn->ops->chmod(vn, mode & 07777);
+}
+
+static int64_t vn_mknod(uint64_t dir, const char *name, uint32_t mode, uint32_t rdev, ufs_resp_hdr_t *r)
+{
+    unsigned type = mode & S_IFMT;
+    if (type != S_IFSOCK && type != S_IFIFO && type != S_IFCHR && type != S_IFBLK) return -U_EINVAL;
+    return vn_create_node(dir, name, mode, rdev, 1, r);
 }
 
 static int64_t vn_mkdir(uint64_t dir_ino, const char *name,
@@ -882,7 +940,7 @@ const ufs_backend_t UFS_BACKEND_VNFS = {
     .lookup   = vn_lookup,
     .getattr  = vn_getattr,
     .readdir  = vn_readdir,
-    .create   = vn_create,
+    .create   = vn_create, .mknod = vn_mknod, .link = vnfs_link, .chmod = vn_chmod,
     .mkdir    = vn_mkdir,
     .unlink   = vn_unlink,
     .rmdir    = vn_rmdir,

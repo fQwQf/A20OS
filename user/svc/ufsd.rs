@@ -1,7 +1,10 @@
 //! Rust-owned user filesystem service lifecycle and UFS request dispatch.
-//! Filesystem algorithms and sector primitives remain in the C backend layer.
+//! Disk backends are shared with the kernel via the vnode adapter.
 #![no_std]
 #![no_main]
+
+#[path = "../../kernel/fs/diskfs/btrfs/btrfs_engine.rs"]
+mod btrfs_engine;
 
 use core::ffi::{c_char, c_int};
 use core::panic::PanicInfo;
@@ -76,6 +79,9 @@ unsafe extern "C" {
                                 response: *mut protocol::Response) -> i64;
     fn a20_ufsd_backend_create(backend: u32, ino: u64, name: *const c_char,
                                mode: u32, response: *mut protocol::Response) -> i64;
+    fn a20_ufsd_backend_chmod(backend: u32, ino: u64, mode: u32) -> i64;
+    fn a20_ufsd_backend_mknod(backend: u32, ino: u64, name: *const c_char,
+                              mode: u32, dev: u32, response: *mut protocol::Response) -> i64;
     fn a20_ufsd_backend_mkdir(backend: u32, ino: u64, name: *const c_char,
                               response: *mut protocol::Response) -> i64;
     fn a20_ufsd_backend_unlink(backend: u32, ino: u64, name: *const c_char) -> i64;
@@ -94,7 +100,7 @@ unsafe extern "C" {
     fn a20_ufsd_backend_sync(backend: u32) -> i64;
     fn a20_ufsd_backend_statfs(backend: u32, response: *mut protocol::Response);
     fn a20_ufsd_backend_has_inode(backend: u32, ino: u64) -> i64;
-    fn a20_ufsd_backend_open(backend: u32, ino: u64) -> i64;
+    fn a20_ufsd_backend_open(backend: u32, ino: u64, flags: u64) -> i64;
     fn a20_ufsd_backend_close(backend: u32, ino: u64) -> i64;
     fn a20_ufsd_backend_link_count(backend: u32, ino: u64, links: *mut u64) -> i64;
     fn a20_ufsd_backend_reap_unlinked(backend: u32, ino: u64) -> i64;
@@ -311,6 +317,21 @@ fn dispatch_request(
                                                               request.arg0, response),
             protocol::OP_CREATE => a20_ufsd_backend_create(backend, request.ino, name,
                                                             request.arg0 as u32, response),
+            protocol::OP_CHMOD => {
+                if request.version != protocol::PROTO_VERSION || backend != BACKEND_VNFS {
+                    return ERR_NOTSUPP;
+                }
+                let rc = a20_ufsd_backend_chmod(backend, request.ino, request.arg0 as u32);
+                if rc == 0 { response.out0 = request.ino; }
+                rc
+            }
+            protocol::OP_MKNOD => {
+                if request.version != protocol::PROTO_VERSION || backend != BACKEND_VNFS {
+                    return ERR_NOTSUPP;
+                }
+                a20_ufsd_backend_mknod(backend, request.ino, name, request.arg0 as u32,
+                                       request.arg1 as u32, response)
+            }
             protocol::OP_MKDIR => a20_ufsd_backend_mkdir(backend, request.ino, name, response),
             protocol::OP_UNLINK => {
                 if backend == BACKEND_FAT {
@@ -363,7 +384,7 @@ fn dispatch_request(
                 if exists != 0 { exists }
                 else {
                     match lifetimes.open_with_backend(request.ino,
-                        || a20_ufsd_backend_open(backend, request.ino)) {
+                        || a20_ufsd_backend_open(backend, request.ino, request.arg0)) {
                         Err(error) => error,
                         Ok(token) => {
                             #[cfg(ufsd_test_close_orphan)]

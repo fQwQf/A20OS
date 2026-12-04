@@ -242,7 +242,7 @@ static int deliver_user_sync_signal(trap_context_t *ctx, int sig, int fatal_code
 
     /* A CPU exception belongs to the faulting thread. Publishing it to the
      * process queue lets a sibling consume it with an unrelated context. */
-    int code = 1;
+    int code = sig == SIGBUS ? 2 : 1; /* BUS_ADRERR for failed file-backed I/O. */
     if (sig == SIGSEGV && cur->mm) {
         uint64_t flags = spin_lock_irqsave(&cur->mm->lock);
         if (mm_seg_find(cur->mm, addr))
@@ -406,7 +406,8 @@ static void user_trap_handler(trap_context_t *ctx) {
             /* The MM dispatcher distinguishes missing mappings from
              * present leaves. Resolve COW or dirty-bit faults only after
              * finding a present leaf that needs write repair. */
-            if (handle_demand_fault_access(cur, stval, access) == 0) {
+            int fault = handle_demand_fault_access(cur, stval, access);
+            if (fault == 0) {
                 signal_deliver_user(ctx);
                 return;
             }
@@ -431,6 +432,8 @@ static void user_trap_handler(trap_context_t *ctx) {
                 signal_deliver_user(ctx);
                 return;
             }
+            if (fault == -EIO && deliver_user_sync_signal(ctx, SIGBUS, -SIGBUS, stval))
+                return;
             if (user_sync_signal_is_handled(cur, SIGSEGV)) {
                 if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
                     return;

@@ -24,6 +24,11 @@ int try_mount(block_dev_t *dev, const char *mnt, const char *fstype);
 /* Class-based block-device lookup used by vfs_mount(/dev/vd*) and the swap
  * path.  Compiled in every profile; returns NULL when no matching device is probed. */
 block_dev_t *mount_setup_block_device(int index);
+block_dev_t *mount_setup_parent_disk(block_dev_t *dev);
+bool mount_setup_devices_overlap(block_dev_t *a, block_dev_t *b);
+int mount_setup_report_zone(block_dev_t *dev, uint64_t lba, block_zone_t *zone);
+int mount_setup_reset_zone(block_dev_t *dev, uint64_t start);
+block_dev_t *mount_setup_partition(block_dev_t *disk, unsigned number);
 
 /* Probe DOS/MBR storage and mount its first Linux partition read-only at
  * /extra.  Intended for explicitly selected RAM-only board experiments. */

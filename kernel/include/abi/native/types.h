@@ -866,7 +866,7 @@ typedef struct a20_fs_serve_args {
     int32_t        block_index;     /* DEV_CLASS_BLOCK index */
     uint64_t       target;
     uint32_t       target_len;
-    uint32_t       flags;
+    uint32_t       flags;          /* bit 0 readonly, bit 2 nodev */
 } a20_fs_serve_args_t;
 
 /* fs_block_io: controlled block IO for a uxfs service task, at sector
