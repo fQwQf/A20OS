@@ -722,12 +722,18 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
                                            , 1);
 
     if (new_pid < 0) {
+        free_arg_vector(argv_ks, argc);
+        free_arg_vector(envp_ks, envc);
         elf_load_info_discard(&info);
         return -A20_ERR_NO_MEMORY;
     }
 
     task_t *new_task = proc_find_get(new_pid);
-    if (!new_task) return -A20_ERR_NO_MEMORY;
+    if (!new_task) {
+        free_arg_vector(argv_ks, argc);
+        free_arg_vector(envp_ks, envc);
+        return -A20_ERR_NO_MEMORY;
+    }
 
     new_task->abi_mode = 1;
     if (kargs.flags & A20_SPAWN_PARENT_BOUND) {
@@ -738,6 +744,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
 
     struct a20_ht_internal *new_ht = a20_ht_create();
     if (!new_ht) {
+        free_arg_vector(argv_ks, argc);
+        free_arg_vector(envp_ks, envc);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
         proc_put(new_task);
@@ -753,6 +761,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     new_task->policy.mls_ceiling_set = 1;
     if (a20_ht_set_clearance(new_ht, mls_level(parent_clearance),
                              mls_categories(parent_clearance)) < 0) {
+        free_arg_vector(argv_ks, argc);
+        free_arg_vector(envp_ks, envc);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
         proc_put(new_task);
@@ -844,6 +854,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
         if (nh > 64) nh = 64;
         a20_spawn_handle_t sh_buf[64];
         if (copy_from_user(sh_buf, (void *)(uintptr_t)kargs.handles, nh * sizeof(a20_spawn_handle_t)) < 0) {
+            free_arg_vector(argv_ks, argc);
+            free_arg_vector(envp_ks, envc);
             proc_force_exit(new_task, 1);
             proc_make_ready(new_task);
             proc_put(new_task);
@@ -913,6 +925,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
             A20_RIGHT_DUP | A20_RIGHT_TRANSFER | A20_RIGHT_ADMIN |
             A20_RIGHT_READ | A20_RIGHT_WRITE);
     if (task_h < 0) {
+        free_arg_vector(argv_ks, argc);
+        free_arg_vector(envp_ks, envc);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);
         proc_put(new_task);
@@ -921,6 +935,8 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
 
     kargs.out_task = (a20_handle_t)task_h;
     if (a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0) {
+        free_arg_vector(argv_ks, argc);
+        free_arg_vector(envp_ks, envc);
         a20_handle_remove(ht, (a20_handle_t)task_h);
         proc_force_exit(new_task, 1);
         proc_make_ready(new_task);

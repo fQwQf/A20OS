@@ -123,6 +123,17 @@ static a20_ch_message_t *ch_msg_alloc(const void *data, uint32_t data_len,
                                       a20_ch_handle_info_t *handles,
                                       uint32_t handle_count)
 {
+    /* Capture the sender while the syscall context still identifies it.  A
+     * channel endpoint can be shared by many tasks through handle transfer,
+     * so this per-message snapshot is the only correct attribution. */
+    task_t *sender = proc_current();
+    sec_cred_t *sc = task_cred_snapshot(sender);
+    /* A task whose immutable credential snapshot is absent (e.g., retired chain
+     * exceeded SEC_CRED_RETIRED_MAX or snapshot allocation failed) must fail
+     * closed instead of defaulting to root (uid/euid 0). */
+    if (sender && !sc)
+        return NULL;
+
     uint32_t total = sizeof(a20_ch_message_t) + data_len +
                      handle_count * sizeof(a20_ch_handle_info_t);
     a20_ch_message_t *msg = kmalloc(total);
@@ -130,11 +141,6 @@ static a20_ch_message_t *ch_msg_alloc(const void *data, uint32_t data_len,
     msg->data_len = data_len;
     msg->handle_count = handle_count;
     msg->next = NULL;
-    /* Capture the sender while the syscall context still identifies it.  A
-     * channel endpoint can be shared by many tasks through handle transfer,
-     * so this per-message snapshot is the only correct attribution. */
-    task_t *sender = proc_current();
-    sec_cred_t *sc = task_cred_snapshot(sender);
     if (sender && sc) {
         msg->sender_pid = (uint32_t)sender->pid;
         msg->sender_uid = (uint32_t)sc->v.uid;
@@ -152,16 +158,18 @@ static a20_ch_message_t *ch_msg_alloc(const void *data, uint32_t data_len,
         msg->sender_cap_effective = sc->v.cap_effective;
         msg->sender_cap_permitted = sc->v.cap_permitted;
         msg->sender_cap_ambient = sc->v.cap_ambient;
+        msg->sender_valid = 1;
     } else {
-        msg->sender_pid = msg->sender_uid = msg->sender_euid = 0;
-        msg->sender_gid = msg->sender_egid = 0;
+        msg->sender_pid = 0;
+        msg->sender_uid = msg->sender_euid = (uint32_t)-1;
+        msg->sender_gid = msg->sender_egid = (uint32_t)-1;
         msg->sender_ngroups = 0;
         memset(msg->sender_groups, 0, sizeof(msg->sender_groups));
         msg->sender_cap_effective = 0;
         msg->sender_cap_permitted = 0;
         msg->sender_cap_ambient = 0;
+        msg->sender_valid = 0;
     }
-    msg->sender_pad = 0;
     if (data_len > 0 && data)
         memcpy(msg->data, data, data_len);
     if (handle_count > 0 && handles) {
@@ -503,6 +511,19 @@ void a20_channel_recv_note_sender(a20_channel_ep_t *ep, a20_ch_message_t *msg)
 {
     if (!ep || !msg)
         return;
+    if (!msg->sender_valid) {
+        ep->last_pid = 0;
+        ep->last_uid = ep->last_euid = (uint32_t)-1;
+        ep->last_gid = ep->last_egid = (uint32_t)-1;
+        ep->last_ngroups = 0;
+        for (uint32_t i = 0; i < 32; i++)
+            ep->last_groups[i] = 0;
+        ep->last_cap_effective = 0;
+        ep->last_cap_permitted = 0;
+        ep->last_cap_ambient = 0;
+        ep->last_valid = 0;
+        return;
+    }
     ep->last_pid = msg->sender_pid;
     ep->last_uid = msg->sender_uid;
     ep->last_euid = msg->sender_euid;

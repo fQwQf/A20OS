@@ -184,8 +184,8 @@ int a20_posix_mq_pid(void *context)
 void a20_posix_mq_creds(uint32_t *uid, uint32_t *gid)
 {
     sec_cred_t *sc = task_cred_snapshot(proc_current());
-    if (uid) *uid = sc ? (uint32_t)sc->v.euid : 0;
-    if (gid) *gid = sc ? (uint32_t)sc->v.egid : 0;
+    if (uid) *uid = sc ? (uint32_t)sc->v.euid : (uint32_t)-1;
+    if (gid) *gid = sc ? (uint32_t)sc->v.egid : (uint32_t)-1;
 }
 
 int a20_posix_mq_cap(int cap)
@@ -214,6 +214,9 @@ int posix_mq_open(const char *name, int oflag, int mode,
                   const mq_attr_kern_t *attr)
 {
     (void)mode;
+    task_t *cur = proc_current();
+    if (cur && !task_cred_snapshot(cur))
+        return -EACCES;
     return a20_posix_mq_open_txn(g_mq, MQ_MAX_QUEUES, NULL, name, oflag, mode, attr);
 }
 

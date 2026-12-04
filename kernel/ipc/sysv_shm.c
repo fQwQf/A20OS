@@ -122,8 +122,8 @@ int a20_sysv_shm_pid(void *ctx) { (void)ctx; task_t *t = proc_current(); return 
 void a20_sysv_shm_creds(uint32_t *uid, uint32_t *gid) {
     task_t *t = proc_current();
     sec_cred_t *sc = task_cred_snapshot(t);
-    if (uid) *uid = sc ? (uint32_t)sc->v.euid : 0;
-    if (gid) *gid = sc ? (uint32_t)sc->v.egid : 0;
+    if (uid) *uid = sc ? (uint32_t)sc->v.euid : (uint32_t)-1;
+    if (gid) *gid = sc ? (uint32_t)sc->v.egid : (uint32_t)-1;
 }
 int a20_sysv_shm_cap(int cap) { return proc_has_cap(proc_current(), cap) ? 1 : 0; }
 
@@ -194,6 +194,9 @@ int sysv_shm_ref_attach(int shmid)
 
 int sysv_shm_get(int key, size_t size, int shmflg)
 {
+    task_t *cur = proc_current();
+    if (cur && !task_cred_snapshot(cur))
+        return -EACCES;
     return a20_sysv_shm_get_txn(g_shm, NULL, key, size, shmflg);
 }
 
