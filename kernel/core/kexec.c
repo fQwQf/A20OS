@@ -19,6 +19,7 @@ extern char _start[];
 extern char _bss_end[];
 
 static a20_elf_kexec_ledger_t g_kexec_image;
+static char g_kexec_cmdline[KEXEC_MAX_CMDLINE];
 static spinlock_t g_kexec_lock = SPINLOCK_INIT;
 static int g_kexec_loading;
 static int g_kexec_executing;
@@ -70,6 +71,35 @@ static void kexec_free_chain(struct kexec_page_chain *page)
     }
 }
 
+static int kexec_pa_overlaps(uint64_t pa, uint64_t dst_mem, uint64_t dst_memsz)
+{
+    uint64_t pa_end;
+    uint64_t dst_end;
+    if (!dst_memsz)
+        return 0;
+    if (__builtin_add_overflow(pa, PAGE_SIZE, &pa_end) ||
+        __builtin_add_overflow(dst_mem, dst_memsz, &dst_end))
+        return 1;
+    return pa < dst_end && dst_mem < pa_end;
+}
+
+static struct kexec_page_chain *kexec_alloc_node_avoiding(
+    uint64_t dst_mem, uint64_t dst_memsz,
+    struct kexec_page_chain **discard_head)
+{
+    for (unsigned attempt = 0; attempt < 512; attempt++) {
+        struct kexec_page_chain *node = frame_alloc();
+        if (!node)
+            return NULL;
+        uint64_t pa = (uint64_t)va_to_pa(node);
+        if (!kexec_pa_overlaps(pa, dst_mem, dst_memsz))
+            return node;
+        node->next = *discard_head;
+        *discard_head = node;
+    }
+    return NULL;
+}
+
 static int kexec_stage_bytes(const a20_elf_kexec_segment_t *wire,
                              const uint8_t *bytes, uint64_t *pages_out,
                              uint64_t *bytes_out)
@@ -80,9 +110,12 @@ static int kexec_stage_bytes(const a20_elf_kexec_segment_t *wire,
     uint64_t copied = 0;
     struct kexec_page_chain *head = NULL;
     struct kexec_page_chain **tail = &head;
+    struct kexec_page_chain *discard = NULL;
     while (copied < wire->memsz) {
-        struct kexec_page_chain *node = frame_alloc();
+        struct kexec_page_chain *node =
+            kexec_alloc_node_avoiding(wire->mem, wire->memsz, &discard);
         if (!node) {
+            kexec_free_chain(discard);
             kexec_free_chain(head);
             return -ENOMEM;
         }
@@ -101,6 +134,7 @@ static int kexec_stage_bytes(const a20_elf_kexec_segment_t *wire,
         tail = &node->next;
         copied += count;
     }
+    kexec_free_chain(discard);
     *pages_out = (uint64_t)(uintptr_t)head;
     *bytes_out = copied;
     return 0;
@@ -219,6 +253,11 @@ int kexec_load_segments(uint64_t entry, uint64_t nr_segments,
     rc = a20_elf_kexec_load_transaction(&g_kexec_image, entry, nr_segments,
                                         (uint64_t)va_to_pa(_start),
                                         (uint64_t)va_to_pa(_bss_end), &ops);
+    if (rc == 0) {
+        uint64_t flags = spin_lock_irqsave(&g_kexec_lock);
+        g_kexec_cmdline[0] = '\0';
+        spin_unlock_irqrestore(&g_kexec_lock, flags);
+    }
     kexec_end_load();
     return rc;
 }
@@ -238,6 +277,11 @@ int kexec_load_segment_array(uint64_t entry, uint64_t nr_segments,
     rc = a20_elf_kexec_load_transaction(&g_kexec_image, entry, nr_segments,
                                         (uint64_t)va_to_pa(_start),
                                         (uint64_t)va_to_pa(_bss_end), &ops);
+    if (rc == 0) {
+        uint64_t flags = spin_lock_irqsave(&g_kexec_lock);
+        g_kexec_cmdline[0] = '\0';
+        spin_unlock_irqrestore(&g_kexec_lock, flags);
+    }
     kexec_end_load();
     return rc;
 }
@@ -257,6 +301,11 @@ int kexec_load_image(const void *image, uint64_t size)
     ops.stage_segment = kexec_stage_image_segment;
     rc = a20_elf_kexec_image_transaction(&g_kexec_image, image, size,
                                          ARCH_ELF_CLASS, ARCH_ELF_MACHINE, &ops);
+    if (rc == 0) {
+        uint64_t flags = spin_lock_irqsave(&g_kexec_lock);
+        g_kexec_cmdline[0] = '\0';
+        spin_unlock_irqrestore(&g_kexec_lock, flags);
+    }
     kexec_end_load();
     return rc;
 }
@@ -303,9 +352,12 @@ static int32_t kexec_stage_file_segment(void *opaque,
     uint64_t copied = 0;
     struct kexec_page_chain *head = NULL;
     struct kexec_page_chain **tail = &head;
+    struct kexec_page_chain *discard = NULL;
     while (copied < wire->memsz) {
-        struct kexec_page_chain *node = frame_alloc();
+        struct kexec_page_chain *node =
+            kexec_alloc_node_avoiding(wire->mem, wire->memsz, &discard);
         if (!node) {
+            kexec_free_chain(discard);
             kexec_free_chain(head);
             return -ENOMEM;
         }
@@ -321,6 +373,7 @@ static int32_t kexec_stage_file_segment(void *opaque,
             int32_t rc = kexec_file_read_at(context, wire->buf + copied,
                                             node->data, take);
             if (rc < 0) {
+                kexec_free_chain(discard);
                 kexec_free_chain(head);
                 return rc;
             }
@@ -329,6 +382,7 @@ static int32_t kexec_stage_file_segment(void *opaque,
         tail = &node->next;
         copied += count;
     }
+    kexec_free_chain(discard);
     *pages_out = (uint64_t)(uintptr_t)head;
     *bytes_out = copied;
     return 0;
@@ -338,14 +392,28 @@ int kexec_load_file(int kernel_fd, int initrd_fd,
                     uint64_t cmdline_len, const void *ucmdline,
                     unsigned long flags)
 {
-    (void)ucmdline;
     if (kernel_fd < 0) {
         if (initrd_fd != -1 || cmdline_len || flags != 1)
             return -EINVAL;
         return kexec_discard();
     }
-    if (initrd_fd != -1 || cmdline_len || (flags & ~(1UL << 2)))
+    if (initrd_fd != -1 || (flags & ~(1UL << 2)))
         return -EOPNOTSUPP;
+    char cmdline_buf[KEXEC_MAX_CMDLINE];
+    cmdline_buf[0] = '\0';
+    if (cmdline_len > 0) {
+        if (cmdline_len > KEXEC_MAX_CMDLINE)
+            return -EINVAL;
+        if (!ucmdline)
+            return -EFAULT;
+        if (copy_from_user(cmdline_buf, ucmdline, (size_t)cmdline_len) < 0)
+            return -EFAULT;
+        if (cmdline_len == KEXEC_MAX_CMDLINE &&
+            cmdline_buf[KEXEC_MAX_CMDLINE - 1] != '\0')
+            return -EINVAL;
+        cmdline_buf[cmdline_len < KEXEC_MAX_CMDLINE ?
+                    cmdline_len : KEXEC_MAX_CMDLINE - 1] = '\0';
+    }
     int rc = kexec_may_manage();
     if (rc < 0)
         return rc;
@@ -378,6 +446,11 @@ int kexec_load_file(int kernel_fd, int initrd_fd,
     if (saved >= 0)
         file->ops->lseek(file, saved, SEEK_SET);
     mutex_unlock(&file->offset_lock);
+    if (rc == 0) {
+        uint64_t lflags = spin_lock_irqsave(&g_kexec_lock);
+        memcpy(g_kexec_cmdline, cmdline_buf, sizeof(g_kexec_cmdline));
+        spin_unlock_irqrestore(&g_kexec_lock, lflags);
+    }
     kexec_end_load();
     vfs_put_file(file);
     return rc;
@@ -393,7 +466,13 @@ int kexec_discard(void)
     spin_unlock_irqrestore(&g_kexec_lock, flags);
     if (rc < 0)
         return rc;
-    return a20_elf_kexec_discard_transaction(&g_kexec_image, &kexec_ledger_ops);
+    rc = a20_elf_kexec_discard_transaction(&g_kexec_image, &kexec_ledger_ops);
+    if (rc == 0) {
+        flags = spin_lock_irqsave(&g_kexec_lock);
+        g_kexec_cmdline[0] = '\0';
+        spin_unlock_irqrestore(&g_kexec_lock, flags);
+    }
+    return rc;
 }
 
 int kexec_is_loaded(void)
@@ -424,8 +503,19 @@ const a20_elf_kexec_ledger_t *kexec_image_for_machine(void)
     return &g_kexec_image;
 }
 
+const char *kexec_cmdline_get(void)
+{
+    return g_kexec_cmdline[0] ? g_kexec_cmdline : NULL;
+}
+
 __attribute__((weak)) uint32_t machine_kexec_backend_id(void)
 {
+    return 0;
+}
+
+__attribute__((weak)) int machine_kexec_stage(const a20_elf_kexec_ledger_t *image)
+{
+    (void)image;
     return 0;
 }
 
@@ -462,6 +552,8 @@ int kexec_execute(void)
     if (rc < 0)
         return rc;
 
+    int staged = 0;
+
     /* Reject platforms with no handoff backend before closing persistent
      * state or touching devices. The actual CPU park must still run last. */
     if (!machine_kexec_backend_id()) {
@@ -471,6 +563,12 @@ int kexec_execute(void)
     rc = driver_core_kexec_prepare();
     if (rc < 0)
         goto fail;
+    rc = machine_kexec_stage(&g_kexec_image);
+    if (rc < 0) {
+        machine_kexec_cancel();
+        goto fail;
+    }
+    staged = 1;
     klog_event(KLOG_INFO, "KEXEC", "closing filesystems before stopping devices\n");
     klog_disk_mark_clean();
     rc = vfs_system_shutdown();
@@ -487,15 +585,15 @@ int kexec_execute(void)
     /* Device callbacks can depend on completions from another CPU. Park
      * secondary CPUs only after every fallible device drain has succeeded. */
     rc = machine_kexec_prepare(&g_kexec_image);
-    if (rc < 0) {
-        machine_kexec_cancel();
+    if (rc < 0)
         goto fail;
-    }
     klog_event(KLOG_INFO, "KEXEC", "handoff entry=0x%lx segments=%u\n",
                (unsigned long)g_kexec_image.entry, g_kexec_image.nr);
     machine_kexec(&g_kexec_image);
 
 fail:
+    if (staged)
+        machine_kexec_cancel();
     flags = spin_lock_irqsave(&g_kexec_lock);
     g_kexec_executing = 0;
     spin_unlock_irqrestore(&g_kexec_lock, flags);
