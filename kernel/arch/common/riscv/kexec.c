@@ -108,6 +108,7 @@ void machine_kexec_cancel(void)
         g_kexec_page_pa = 0;
         g_kexec_control_pa = 0;
     }
+    kexec_fdt_release();
     kexec_restore_affinity(g_kexec_saved_affinity, g_kexec_affinity_changed);
     g_kexec_affinity_changed = 0;
 }
@@ -121,7 +122,7 @@ uint32_t machine_kexec_backend_id(void)
 #endif
 }
 
-int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+int machine_kexec_stage(const a20_elf_kexec_ledger_t *image)
 {
 #if (!defined(CONFIG_BOARD_QEMU_VIRT_RISCV64) && !defined(CONFIG_BOARD_QEMU_VIRT_RISCV32)) || defined(CONFIG_NOMMU)
     (void)image;
@@ -148,20 +149,56 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
     g_kexec_page = page;
     g_kexec_page_pa = (uintptr_t)va_to_pa(page);
     g_kexec_control_pa = g_kexec_page_pa + RISCV_KEXEC_CONTROL_OFFSET;
-    kexec_handoff_t *control = (void *)((char *)page + RISCV_KEXEC_CONTROL_OFFSET);
-    rc = kexec_handoff_build(image, control, g_kexec_page_pa,
-                             __boot_hart_id, __boot_dtb_ptr);
+#ifdef CONFIG_RISCV32
+    uint64_t fdt_max_pa = PHYS_MEMORY_END;
+#else
+    uint64_t fdt_max_pa = 0;
+#endif
+    uint64_t dtb_pa = (uint64_t)__boot_dtb_ptr;
+    void *dtb_va = NULL;
+    size_t dtb_sz = 0;
+    rc = kexec_fdt_stage(image, dtb_pa, fdt_max_pa, &dtb_pa, &dtb_va, &dtb_sz);
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;
     }
-    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
+    (void)dtb_va;
+    (void)dtb_sz;
+    kexec_handoff_t *control = (void *)((char *)page + RISCV_KEXEC_CONTROL_OFFSET);
+    rc = kexec_handoff_build(image, control, g_kexec_page_pa,
+                             __boot_hart_id, dtb_pa);
+    if (rc < 0) {
+        machine_kexec_cancel();
+        return rc;
+    }
+    klog_event(KLOG_INFO, "KEXEC", "staged control page pa=0x%lx entry=0x%lx\n",
                (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
     memcpy(page, a20_rv64_kexec_trampoline, trampoline_size);
     arch_fence_i();
+    return 0;
+#endif
+}
+
+int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+{
+#if (!defined(CONFIG_BOARD_QEMU_VIRT_RISCV64) && !defined(CONFIG_BOARD_QEMU_VIRT_RISCV32)) || defined(CONFIG_NOMMU)
+    (void)image;
+    return -EOPNOTSUPP;
+#else
+    (void)image;
+    if (!g_kexec_page)
+        return -EINVAL;
+    if (arch_current_cpu_id() != 0) {
+        int rc = kexec_bind_boot_cpu(&g_kexec_saved_affinity,
+                                     &g_kexec_affinity_changed);
+        if (rc < 0) {
+            machine_kexec_cancel();
+            return rc;
+        }
+    }
     kinfo("[KEXEC] stopping harts from cpu=%u online=0x%x\n",
           arch_current_cpu_id(), smp_online_cpu_mask());
-    rc = stop_other_harts();
+    int rc = stop_other_harts();
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;
