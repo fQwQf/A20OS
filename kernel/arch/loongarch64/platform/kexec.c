@@ -44,6 +44,8 @@ static volatile uint32_t g_stop_pending;
 static volatile uint32_t g_stopped_mask;
 static uint32_t g_saved_affinity;
 static int g_affinity_changed;
+static void *g_kexec_fdt_va;
+static size_t g_kexec_fdt_sz;
 
 void loongarch64_kexec_ipi(void)
 {
@@ -115,6 +117,9 @@ void machine_kexec_cancel(void)
         g_kexec_page_pa = 0;
         g_kexec_control_pa = 0;
     }
+    g_kexec_fdt_va = NULL;
+    g_kexec_fdt_sz = 0;
+    kexec_fdt_release();
     kexec_restore_affinity(g_saved_affinity, g_affinity_changed);
     g_affinity_changed = 0;
 }
@@ -128,7 +133,7 @@ uint32_t machine_kexec_backend_id(void)
 #endif
 }
 
-int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+int machine_kexec_stage(const a20_elf_kexec_ledger_t *image)
 {
 #if !defined(CONFIG_BOARD_QEMU_VIRT_LOONGARCH64) || defined(CONFIG_NOMMU)
     (void)image;
@@ -151,6 +156,19 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
     g_kexec_page = page;
     g_kexec_page_pa = (uintptr_t)va_to_pa(page);
     g_kexec_control_pa = g_kexec_page_pa + LA64_KEXEC_CONTROL_OFFSET;
+    uint64_t dtb_pa = 0x100000UL;
+    g_kexec_fdt_va = NULL;
+    g_kexec_fdt_sz = 0;
+    rc = kexec_fdt_stage(image, dtb_pa, 0, &dtb_pa, &g_kexec_fdt_va,
+                         &g_kexec_fdt_sz);
+    if (rc < 0) {
+        machine_kexec_cancel();
+        return rc;
+    }
+    if (g_kexec_fdt_va && g_kexec_fdt_sz > 0x100000UL) {
+        machine_kexec_cancel();
+        return -E2BIG;
+    }
     kexec_handoff_t *control =
         (void *)((char *)page + LA64_KEXEC_CONTROL_OFFSET);
     rc = kexec_handoff_build(image, control, g_kexec_page_pa, 0, 0);
@@ -158,13 +176,33 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
         machine_kexec_cancel();
         return rc;
     }
-    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
+    klog_event(KLOG_INFO, "KEXEC", "staged control page pa=0x%lx entry=0x%lx\n",
                (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
     memcpy(page, a20_la64_kexec_trampoline, size);
     arch_flush_icache_range(page, PAGE_SIZE);
+    return 0;
+#endif
+}
+
+int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+{
+#if !defined(CONFIG_BOARD_QEMU_VIRT_LOONGARCH64) || defined(CONFIG_NOMMU)
+    (void)image;
+    return -EOPNOTSUPP;
+#else
+    (void)image;
+    if (!g_kexec_page)
+        return -EINVAL;
+    if (arch_current_cpu_id() != 0) {
+        int rc = kexec_bind_boot_cpu(&g_saved_affinity, &g_affinity_changed);
+        if (rc < 0) {
+            machine_kexec_cancel();
+            return rc;
+        }
+    }
     kinfo("[KEXEC] stopping CPUs from cpu=%u online=0x%x\n",
           arch_current_cpu_id(), smp_online_cpu_mask());
-    rc = stop_other_cpus();
+    int rc = stop_other_cpus();
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;
@@ -178,6 +216,13 @@ void machine_kexec(const a20_elf_kexec_ledger_t *image)
 {
     (void)image;
     arch_local_irq_disable();
+    if (g_kexec_fdt_va && g_kexec_fdt_sz) {
+        /* entry.S reads QEMU's DTB at fixed PA 0x100000; overwrite it only
+         * after filesystems, devices, and secondary CPUs have stopped. */
+        memcpy((void *)(uintptr_t)(0x100000UL + PAGE_OFFSET),
+               g_kexec_fdt_va, g_kexec_fdt_sz);
+        __asm__ __volatile__("dbar 0" ::: "memory");
+    }
     a20_la64_kexec_enter(g_kexec_page_pa, g_kexec_control_pa);
     __builtin_unreachable();
 }

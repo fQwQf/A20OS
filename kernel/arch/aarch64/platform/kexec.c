@@ -25,8 +25,8 @@ extern void a20_aarch64_kexec_enter(uintptr_t target, uintptr_t control,
  * 1-GiB blocks mirror the boot map.  The boot tables cannot be reused for
  * the identity alias: arch_kernel_wx_finalize() splits boot_l1[1] into
  * PXN-marked 2-MiB blocks, so the trampoline could not fetch through it. */
-#define AARCH64_KEXEC_L1_DEVICE 0x0060000000000401UL /* PA 0x0, device */
-#define AARCH64_KEXEC_L1_RAM    0x0040000040000705UL /* PA 0x40000000, normal */
+#define AARCH64_KEXEC_L1_DEVICE    0x0060000000000401UL /* PA 0x0, device */
+#define AARCH64_KEXEC_L1_RAM_ATTRS 0x0040000000000705UL /* Normal WBWA, UXN=1, PXN=0 */
 
 static void *g_kexec_page;
 static uintptr_t g_kexec_page_pa;
@@ -107,6 +107,7 @@ static void free_kexec_pages(void)
         g_kexec_page_pa = 0;
         g_kexec_control_pa = 0;
     }
+    kexec_fdt_release();
 }
 
 void machine_kexec_cancel(void)
@@ -137,6 +138,55 @@ uint32_t machine_kexec_backend_id(void)
 }
 
 #if defined(CONFIG_BOARD_QEMU_VIRT_AARCH64) && !defined(CONFIG_NOMMU)
+static int aarch64_kexec_overlaps_image(const a20_elf_kexec_ledger_t *image,
+                                        uint64_t pa, uint64_t size)
+{
+    uint64_t pa_end;
+    if (!size)
+        return 0;
+    if (__builtin_add_overflow(pa, size, &pa_end))
+        return 1;
+    for (uint32_t i = 0; i < image->nr; i++) {
+        uint64_t mem = image->seg[i].mem;
+        uint64_t memsz = image->seg[i].memsz;
+        uint64_t mem_end;
+        if (!memsz)
+            continue;
+        if (__builtin_add_overflow(mem, memsz, &mem_end))
+            return 1;
+        if (pa < mem_end && mem < pa_end)
+            return 1;
+    }
+    return 0;
+}
+
+static void *aarch64_kexec_alloc_page_avoid(const a20_elf_kexec_ledger_t *image)
+{
+    void *stash[128];
+    unsigned nstash = 0;
+    void *picked = NULL;
+
+    for (unsigned attempt = 0; attempt < 256; attempt++) {
+        void *page = frame_alloc();
+        if (!page)
+            break;
+        uint64_t pa = (uint64_t)va_to_pa(page);
+        if (!aarch64_kexec_overlaps_image(image, pa, PAGE_SIZE)) {
+            picked = page;
+            break;
+        }
+        if (nstash < ARRAY_SIZE(stash)) {
+            stash[nstash++] = page;
+        } else {
+            frame_free(page);
+            break;
+        }
+    }
+    for (unsigned i = 0; i < nstash; i++)
+        frame_free(stash[i]);
+    return picked;
+}
+
 static void clean_pages_to_poc(void *first, unsigned count)
 {
     size_t line = arch_dcache_line_size();
@@ -149,7 +199,7 @@ static void clean_pages_to_poc(void *first, unsigned count)
 }
 #endif
 
-int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+int machine_kexec_stage(const a20_elf_kexec_ledger_t *image)
 {
 #if !defined(CONFIG_BOARD_QEMU_VIRT_AARCH64) || defined(CONFIG_NOMMU)
     (void)image;
@@ -168,9 +218,9 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
         machine_kexec_cancel();
         return -E2BIG;
     }
-    g_kexec_page = frame_alloc();
-    g_kexec_l0 = frame_alloc();
-    g_kexec_l1 = frame_alloc();
+    g_kexec_page = aarch64_kexec_alloc_page_avoid(image);
+    g_kexec_l0 = aarch64_kexec_alloc_page_avoid(image);
+    g_kexec_l1 = aarch64_kexec_alloc_page_avoid(image);
     if (!g_kexec_page || !g_kexec_l0 || !g_kexec_l1) {
         machine_kexec_cancel();
         return -ENOMEM;
@@ -183,24 +233,63 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
     ((uint64_t *)g_kexec_l0)[0] = l1_pa | 0x3;
     ((uint64_t *)g_kexec_l0)[1] = l1_pa | 0x3;
     ((uint64_t *)g_kexec_l1)[0] = AARCH64_KEXEC_L1_DEVICE;
-    ((uint64_t *)g_kexec_l1)[1] = AARCH64_KEXEC_L1_RAM;
-    kexec_handoff_t *control =
-        (void *)((char *)g_kexec_page + AARCH64_KEXEC_CONTROL_OFFSET);
-    rc = kexec_handoff_build(image, control, g_kexec_page_pa,
-                             aarch64_boot_dtb, 0);
+    uint64_t ram_slots = PHYS_MEMORY_END >> 30;
+    if (ram_slots > 512UL)
+        ram_slots = 512UL;
+    for (uint64_t slot = 1; slot < ram_slots; slot++)
+        ((uint64_t *)g_kexec_l1)[slot] =
+            (slot << 30) | AARCH64_KEXEC_L1_RAM_ATTRS;
+    uint64_t dtb_pa = aarch64_boot_dtb;
+    void *dtb_va = NULL;
+    size_t dtb_sz = 0;
+    rc = kexec_fdt_stage(image, aarch64_boot_dtb, PHYS_MEMORY_END,
+                         &dtb_pa, &dtb_va, &dtb_sz);
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;
     }
-    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
-               (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
+    if (dtb_va && dtb_sz)
+        clean_pages_to_poc(dtb_va,
+                           (unsigned)((dtb_sz + PAGE_SIZE - 1U) / PAGE_SIZE));
+    kexec_handoff_t *control =
+        (void *)((char *)g_kexec_page + AARCH64_KEXEC_CONTROL_OFFSET);
+    rc = kexec_handoff_build(image, control, g_kexec_page_pa,
+                             dtb_pa, 0);
+    if (rc < 0) {
+        machine_kexec_cancel();
+        return rc;
+    }
+    klog_event(KLOG_INFO, "KEXEC", "staged control page pa=0x%lx entry=0x%lx slots=%lu\n",
+               (unsigned long)g_kexec_page_pa, (unsigned long)control->entry,
+               (unsigned long)ram_slots);
     memcpy(g_kexec_page, a20_aarch64_kexec_trampoline, trampoline_size);
     arch_flush_icache_range(g_kexec_page, PAGE_SIZE);
     clean_pages_to_poc(g_kexec_l0, 1);
     clean_pages_to_poc(g_kexec_l1, 1);
+    return 0;
+#endif
+}
+
+int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+{
+#if !defined(CONFIG_BOARD_QEMU_VIRT_AARCH64) || defined(CONFIG_NOMMU)
+    (void)image;
+    return -EOPNOTSUPP;
+#else
+    (void)image;
+    if (!g_kexec_page)
+        return -EINVAL;
+    if (arch_current_cpu_id() != 0) {
+        int rc = kexec_bind_boot_cpu(&g_kexec_saved_affinity,
+                                     &g_kexec_affinity_changed);
+        if (rc < 0) {
+            machine_kexec_cancel();
+            return rc;
+        }
+    }
     kinfo("[KEXEC] stopping CPUs from cpu=%u online=0x%x\n",
           arch_current_cpu_id(), smp_online_cpu_mask());
-    rc = stop_other_cpus();
+    int rc = stop_other_cpus();
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;

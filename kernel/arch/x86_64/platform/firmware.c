@@ -320,7 +320,7 @@ static int fw_cfg_read_file(const char *name, char *out, size_t outsz) {
 
 /* Copied by both boot entry paths before clearing BSS. QEMU may place the
  * Multiboot string directly after the loaded image, inside our BSS range. */
-__attribute__((section(".data"))) char g_bootargs[256];
+__attribute__((section(".data"))) char g_bootargs[1024];
 
 #define MULTIBOOT_TAG_ACPI_OLD 14u
 

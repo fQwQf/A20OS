@@ -9,6 +9,9 @@ x86_64_kexec_enter:
     movq %rsi, %rdi
     movq %rdx, %rax
     movq %rax, %cr3
+    movq %cr4, %rcx
+    andq $~(1 << 17), %rcx
+    movq %rcx, %cr4
     jmp *%r8
 
 x86_64_kexec_trampoline:

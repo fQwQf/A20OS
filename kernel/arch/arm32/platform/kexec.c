@@ -108,6 +108,7 @@ void machine_kexec_cancel(void)
         g_kexec_page_pa = 0;
         g_kexec_control_pa = 0;
     }
+    kexec_fdt_release();
     kexec_restore_affinity(g_kexec_saved_affinity, g_kexec_affinity_changed);
     g_kexec_affinity_changed = 0;
 }
@@ -121,7 +122,7 @@ uint32_t machine_kexec_backend_id(void)
 #endif
 }
 
-int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+int machine_kexec_stage(const a20_elf_kexec_ledger_t *image)
 {
 #if !defined(CONFIG_BOARD_QEMU_VIRT_ARM32) || defined(CONFIG_NOMMU)
     (void)image;
@@ -168,18 +169,51 @@ int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
     kexec_handoff_t *control =
         (void *)((char *)g_kexec_page + ARM32_KEXEC_CONTROL_OFFSET);
     uint32_t dtb = *(const uint32_t *)((uintptr_t)&arm32_boot_dtb + PAGE_OFFSET);
-    rc = kexec_handoff_build(image, control, g_kexec_page_pa, 0, dtb);
+    uint64_t dtb_pa = (uint64_t)dtb;
+    void *dtb_va = NULL;
+    size_t dtb_sz = 0;
+    rc = kexec_fdt_stage(image, dtb_pa, PHYS_MEMORY_END,
+                         &dtb_pa, &dtb_va, &dtb_sz);
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;
     }
-    klog_event(KLOG_INFO, "KEXEC", "control page pa=0x%lx entry=0x%lx\n",
+    if (dtb_va && dtb_sz)
+        arch_flush_icache_range(dtb_va, dtb_sz);
+    rc = kexec_handoff_build(image, control, g_kexec_page_pa, 0,
+                             (uint32_t)dtb_pa);
+    if (rc < 0) {
+        machine_kexec_cancel();
+        return rc;
+    }
+    klog_event(KLOG_INFO, "KEXEC", "staged control page pa=0x%lx entry=0x%lx\n",
                (unsigned long)g_kexec_page_pa, (unsigned long)control->entry);
     memcpy(g_kexec_page, a20_arm32_kexec_trampoline, trampoline_size);
     arch_flush_icache_range(g_kexec_page, PAGE_SIZE);
+    return 0;
+#endif
+}
+
+int machine_kexec_prepare(const a20_elf_kexec_ledger_t *image)
+{
+#if !defined(CONFIG_BOARD_QEMU_VIRT_ARM32) || defined(CONFIG_NOMMU)
+    (void)image;
+    return -EOPNOTSUPP;
+#else
+    (void)image;
+    if (!g_kexec_page)
+        return -EINVAL;
+    if (arch_current_cpu_id() != 0) {
+        int rc = kexec_bind_boot_cpu(&g_kexec_saved_affinity,
+                                     &g_kexec_affinity_changed);
+        if (rc < 0) {
+            machine_kexec_cancel();
+            return rc;
+        }
+    }
     kinfo("[KEXEC] stopping CPUs from cpu=%u online=0x%x\n",
           arch_current_cpu_id(), smp_online_cpu_mask());
-    rc = stop_other_cpus();
+    int rc = stop_other_cpus();
     if (rc < 0) {
         machine_kexec_cancel();
         return rc;

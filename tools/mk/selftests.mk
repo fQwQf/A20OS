@@ -1,7 +1,7 @@
 # Bounded, host-only tests. No QEMU, Rust, downloads or cross compiler.
 HOST_CC ?= cc
 HOST_CFLAGS ?= -std=gnu99 -O2 -Wall -Wextra
-SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test pci_segment_test pci_mmio_segment_test udriver_policy_test iommu_segment_test drvmod_unload_policy_test udisk_dma_policy_test sdk_v2_dma_test
+SELFTEST_NAMES := drm_geom_test ntfs_format_test x86_syscall_args_test test_clx_frame test_clx_uart driver_descriptor_test iova_allocator_test kexec_fdt_test pci_segment_test pci_mmio_segment_test udriver_policy_test iommu_segment_test drvmod_unload_policy_test udisk_dma_policy_test sdk_v2_dma_test
 SELFTEST_BINS := $(addprefix $(TMPDIR)/selftests/,$(SELFTEST_NAMES))
 
 include tools/mk/manifests.mk
@@ -38,6 +38,12 @@ SELFTEST_ARCH_FLAGS := -DCONFIG_RISCV64 -DCONFIG_LOCK_HOST_TEST=1 -Ikernel/arch/
 else
 SELFTEST_ARCH_FLAGS := -DCONFIG_X86_64 -DCONFIG_LOCK_HOST_TEST=1 -Ikernel/arch/x86_64/include
 endif
+
+$(TMPDIR)/selftests/kexec_fdt_test: selftests/kexec_fdt_test.c \
+		kernel/core/kexec_fdt.c kernel/core/fdt_view.c \
+		kernel/firmware/devicetree/node.c
+	@mkdir -p $(dir $@)
+	$(HOST_CC) $(HOST_CFLAGS) -MMD -MP -Ikernel/include -Ikernel $^ -o $@
 
 # Native device_open segment validation and capability lookup propagation.
 # device_cap.c is linked with function sections so only the exercised

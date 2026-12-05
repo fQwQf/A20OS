@@ -30,4 +30,12 @@ int kexec_handoff_build(const a20_elf_kexec_ledger_t *image,
 int kexec_bind_boot_cpu(uint32_t *saved_affinity, int *changed);
 void kexec_restore_affinity(uint32_t saved_affinity, int changed);
 
+int kexec_fdt_patch_bootargs(const void *src, size_t src_avail,
+                             const char *cmdline, void *dst, size_t dst_cap,
+                             size_t *out_size);
+int kexec_fdt_stage(const a20_elf_kexec_ledger_t *image,
+                    uint64_t orig_dtb_pa, uint64_t max_pa,
+                    uint64_t *out_dtb_pa, void **out_va, size_t *out_size);
+void kexec_fdt_release(void);
+
 #endif
