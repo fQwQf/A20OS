@@ -9,6 +9,9 @@ void arch_pci_host_init(uintptr_t ecam_base) {
 }
 
 uint32_t arch_pci_config_read32(int bus, int dev, int func, uint32_t reg) {
+    if (bus < PCIE_BUS_START || bus > PCIE_BUS_END ||
+        dev < 0 || dev > 31 || func < 0 || func > 7 || reg > 4095U)
+        return 0xffffffffU;
     uintptr_t addr = pci_ecam_base
         | ((uint32_t)bus << 20)
         | ((uint32_t)dev << 15)
@@ -18,6 +21,9 @@ uint32_t arch_pci_config_read32(int bus, int dev, int func, uint32_t reg) {
 }
 
 void arch_pci_config_write32(int bus, int dev, int func, uint32_t reg, uint32_t val) {
+    if (bus < PCIE_BUS_START || bus > PCIE_BUS_END ||
+        dev < 0 || dev > 31 || func < 0 || func > 7 || reg > 4095U)
+        return;
     uintptr_t addr = pci_ecam_base
         | ((uint32_t)bus << 20)
         | ((uint32_t)dev << 15)

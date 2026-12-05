@@ -174,6 +174,18 @@ int klog_write_ex(int level, const char *fmt, ...)
     return len;
 }
 
+int klog_event_write(int level, const char *facility, const char *fmt, ...)
+{
+    if (level < klog_level)
+        return 0;
+    (void)facility;
+    va_list ap;
+    va_start(ap, fmt);
+    int len = emit(fmt, ap);
+    va_end(ap);
+    return len;
+}
+
 /* FIFO waitqueues belong to the kernel pipe service, not this disk backend.
  * Refuse the open rather than interpreting a FIFO inode as an ordinary file. */
 vfile_t *fifo_open_vnode(vnode_t *vn, int flags)
