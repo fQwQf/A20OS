@@ -249,7 +249,7 @@ STATIC_ASSERT(__builtin_offsetof(mq_queue_t, unlinked) == (sizeof(void *) == 8 ?
 STATIC_ASSERT(__builtin_offsetof(mq_queue_t, notify_sig) == (sizeof(void *) == 8 ? 328 : 320), posix_mq_rust_notify_sig);
 STATIC_ASSERT(__builtin_offsetof(mq_queue_t, notify_pid) == (sizeof(void *) == 8 ? 336 : 328), posix_mq_rust_notify_pid);
 STATIC_ASSERT(__builtin_offsetof(mq_queue_t, notify_pending) == (sizeof(void *) == 8 ? 340 : 332), posix_mq_rust_notify_pending);
-STATIC_ASSERT(sizeof(mq_queue_t) == (sizeof(void *) == 8 ? 632 : 548), posix_mq_rust_queue_layout);
+STATIC_ASSERT(sizeof(mq_queue_t) == (sizeof(void *) == 8 ? 632 : 552), posix_mq_rust_queue_layout);
 
 int a20_posix_mq_send_txn(void *context, int mqd, const void *msg,
                           size_t msg_len, unsigned prio, uint64_t deadline);

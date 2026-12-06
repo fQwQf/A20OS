@@ -55,9 +55,9 @@ jobs:
         arch: [riscv64, x86_64, aarch64, loongarch64]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-setup
       - name: Initialize build dependencies
         run: git submodule update --init --recursive kernel/external/f-stack kernel/external/lwip-upstream user/external/musl user/external/mlibc user/external/apps/fastfetch user/external/rtw89
-      - uses: ./.github/actions/build-setup
 
       - name: Register foreign-arch binfmt for devel composition
         if: github.ref_type == 'tag' || inputs.devel
