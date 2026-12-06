@@ -11,6 +11,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import tarfile
+import urllib.error
 import urllib.request
 
 from prepare_busybox import validate_elf, write_changed
@@ -18,16 +19,31 @@ from prepare_busybox import validate_elf, write_changed
 VERSION = "1.37.0"
 SHA256 = "3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4"
 ROOT = Path(__file__).resolve().parents[2]
+SOURCE_URLS = (
+    f"https://busybox.net/downloads/busybox-{VERSION}.tar.bz2",
+    f"https://deb.debian.org/debian/pool/main/b/busybox/busybox_{VERSION}.orig.tar.bz2",
+    f"https://sources.buildroot.net/busybox/busybox-{VERSION}.tar.bz2",
+)
 
 
 def source_tree(cache: Path) -> Path:
     archive = cache / f"busybox-{VERSION}.tar.bz2"
     cache.mkdir(parents=True, exist_ok=True)
     if not archive.exists():
-        with urllib.request.urlopen(f"https://busybox.net/downloads/{archive.name}", timeout=60) as response:
-            data = response.read(8 * 1024 * 1024)
-        if hashlib.sha256(data).hexdigest() != SHA256:
-            raise ValueError("BusyBox source checksum mismatch")
+        last_error: Exception | None = None
+        data: bytes | None = None
+        for url in SOURCE_URLS:
+            try:
+                with urllib.request.urlopen(url, timeout=20) as response:
+                    candidate = response.read(8 * 1024 * 1024)
+                if hashlib.sha256(candidate).hexdigest() != SHA256:
+                    raise ValueError(f"BusyBox source checksum mismatch from {url}")
+                data = candidate
+                break
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                last_error = exc
+        if data is None:
+            raise RuntimeError(f"failed to fetch {archive.name}: {last_error}")
         write_changed(archive, data, 0o644)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
         raise ValueError(f"BusyBox source cache checksum mismatch: {archive}")
