@@ -62,9 +62,9 @@ jobs:
         arch: ${{ fromJSON(needs.prepare.outputs.arches) }}
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-setup
       - name: Initialize build dependencies
         run: git submodule update --init --recursive kernel/external/f-stack kernel/external/lwip-upstream user/external/musl
-      - uses: ./.github/actions/build-setup
       - uses: actions/cache@v4
         with:
           path: build/cache/ccache
