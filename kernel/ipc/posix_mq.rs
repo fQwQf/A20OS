@@ -80,7 +80,7 @@ const _: () = {
     assert!(core::mem::offset_of!(MqQueue, notify_sig) == if usize::BITS == 64 { 328 } else { 320 });
     assert!(core::mem::offset_of!(MqQueue, notify_pid) == if usize::BITS == 64 { 336 } else { 328 });
     assert!(core::mem::offset_of!(MqQueue, notify_pending) == if usize::BITS == 64 { 340 } else { 332 });
-    assert!(core::mem::size_of::<MqQueue>() == if usize::BITS == 64 { 632 } else { 548 });
+    assert!(core::mem::size_of::<MqQueue>() == if usize::BITS == 64 { 632 } else { 552 });
 };
 
 #[repr(C)]

@@ -828,13 +828,27 @@ pub unsafe extern "C" fn a20_elf_load_transaction(
 
 /// Reproduce `elf_load64/32`'s post-loop arithmetic: first mapped page as
 /// `base`, highest rounded segment end as `max_va`, highest writable end as
-/// `brk_va`, and the header/`AT_PHDR` base derived from the first `PT_LOAD`.
+/// `brk_va`, and the header/`AT_PHDR` base when a mapped `PT_LOAD` page covers
+/// the program headers.
 pub fn finish_layout(plan: &ImagePlan, load_bias: u64) -> Layout {
     let mut l = Layout::default();
+    let phdr_end = plan
+        .ehdr
+        .e_phoff
+        .checked_add((plan.ehdr.e_phnum as u64).saturating_mul(plan.ehdr.e_phentsize as u64));
+    let mut has_phdr = false;
     for seg in plan.segments.iter().take(plan.nseg as usize) {
         let seg_va = seg.va.wrapping_add(load_bias);
-        if l.hdr_map_va == 0 {
-            l.hdr_map_va = seg.va.wrapping_add(load_bias).wrapping_sub(seg.offset);
+        let page_off = seg_va & 0xfff;
+        let mapped_file_end = seg.offset.saturating_add(seg.filesz);
+        if !has_phdr && seg.filesz > 0 && seg.offset >= page_off {
+            let mapped_file_start = seg.offset - page_off;
+            if mapped_file_start <= plan.ehdr.e_phoff
+                && phdr_end.map_or(false, |end| end <= mapped_file_end)
+            {
+                l.hdr_map_va = seg_va.wrapping_sub(seg.offset);
+                has_phdr = true;
+            }
         }
         let seg_start = seg_va & !0xfff;
         if l.base == 0 {
@@ -853,12 +867,10 @@ pub fn finish_layout(plan: &ImagePlan, load_bias: u64) -> Layout {
     }
     l.entry = plan.ehdr.e_entry.wrapping_add(load_bias);
     l.exec_entry = l.entry;
-    l.phdr_va = if l.hdr_map_va != 0 {
+    l.phdr_va = if has_phdr {
         l.hdr_map_va.wrapping_add(plan.ehdr.e_phoff)
-    } else if l.head_va != 0 {
-        l.head_va.wrapping_add(plan.ehdr.e_phoff)
     } else {
-        l.base.wrapping_add(plan.ehdr.e_phoff)
+        0
     };
     l.load_size = l.max_va.saturating_sub(l.base);
     l
@@ -1499,7 +1511,7 @@ pub fn build_auxv(
     };
     push(AT_PHDR, aux.phdr_va);
     push(AT_PHENT, aux.phentsize);
-    push(AT_PHNUM, aux.phnum);
+    push(AT_PHNUM, if aux.phdr_va != 0 { aux.phnum } else { 0 });
     push(AT_PAGESZ, aux.page_size);
     push(AT_BASE, aux.interp_base);
     push(AT_FLAGS, 0);
@@ -4911,6 +4923,42 @@ mod tests {
         assert_eq!(l.hdr_map_va, 0x10000);
         assert_eq!(l.phdr_va, 0x10000 + 64);
         assert_eq!(l.entry, 0x11100);
+    }
+
+    #[test]
+    fn finish_layout_clears_phdr_when_headers_unmapped() {
+        let eh = ehdr32(ET_EXEC, EM_ARM, 0x10000, 0x34, 2, 32);
+        let a = phdr32(PT_LOAD, PF_R | PF_X, 0x1000, 0x10000, 0x2000, 0x2000, 0x1000);
+        let b = phdr32(PT_LOAD, PF_R | PF_W, 0x3000, 0x12000, 0x200, 0x400, 0x1000);
+        let plan = plan_image(&eh, &concat(&[a, b]), ELFCLASS32, EM_ARM, MM_WX_OFF, false).unwrap();
+        let l = finish_layout(&plan, 0);
+        assert_eq!(l.hdr_map_va, 0);
+        assert_eq!(l.phdr_va, 0);
+
+        let mut pairs = [AuxvPair::default(); AUXV_MAX_PAIRS];
+        let aux = AuxvInput {
+            phdr_va: l.phdr_va,
+            phentsize: 32,
+            phnum: 2,
+            page_size: 4096,
+            exec_entry: l.exec_entry,
+            ..AuxvInput::default()
+        };
+        let n = build_auxv(&aux, 0x20000, 0x20010, 0x20020, &mut pairs);
+        assert!(n >= 4);
+        assert_eq!(pairs[0], AuxvPair { key: 3, val: 0 }); // AT_PHDR
+        assert_eq!(pairs[2], AuxvPair { key: 5, val: 0 }); // AT_PHNUM
+    }
+
+    #[test]
+    fn finish_layout_keeps_phdr_in_head_partial_page() {
+        let eh = ehdr64(ET_EXEC, MACH, 0x400200, 64, 2, 56);
+        let a = phdr64(PT_LOAD, PF_R | PF_X, 0x200, 0x400200, 0x800, 0x800, 0x1000);
+        let b = phdr64(PT_LOAD, PF_R | PF_W, 0x1000, 0x401000, 0x200, 0x400, 0x1000);
+        let plan = plan_image(&eh, &concat(&[a, b]), CLASS, MACH, MM_WX_OFF, false).unwrap();
+        let l = finish_layout(&plan, 0);
+        assert_eq!(l.hdr_map_va, 0x400000);
+        assert_eq!(l.phdr_va, 0x400040);
     }
 
     #[test]

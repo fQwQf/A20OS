@@ -37,33 +37,51 @@ struct CloseView {
     message_head: *mut *mut MessageHeader,
 }
 
-/* Must stay field-for-field identical to the sender credential block in
- * a20_ch_message (kernel/include/ipc/ipc.h).  The receive path addresses
- * handle records at MessageHeader + data_len, so any drift here silently
- * turns typed-channel validation into a type mismatch. */
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct MessageAuth {
-    pid: u32,
-    uid: u32,
-    euid: u32,
-    gid: u32,
-    egid: u32,
-    ngroups: u32,
-    pad: u32,
-    cap_effective: u64,
-    cap_permitted: u64,
-    cap_ambient: u64,
-    groups: [u32; 32],
-}
-
+/* Must stay field-for-field identical to `a20_ch_message_t`
+ * (kernel/include/ipc/ipc.h).  Keep the sender fields directly inside
+ * `MessageHeader` rather than in a sub-struct with `u64` alignment so 32-bit
+ * targets do not insert 4 bytes of padding after `next`.  The receive path
+ * addresses handle records at MessageHeader + data_len, so any drift here
+ * silently turns typed-channel validation into a type mismatch. */
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MessageHeader {
     data_len: u32,
     handle_count: u32,
     next: *mut MessageHeader,
-    auth: MessageAuth,
+    sender_pid: u32,
+    sender_uid: u32,
+    sender_euid: u32,
+    sender_gid: u32,
+    sender_egid: u32,
+    sender_ngroups: u32,
+    sender_valid: u32,
+    sender_cap_effective: u64,
+    sender_cap_permitted: u64,
+    sender_cap_ambient: u64,
+    sender_groups: [u32; 32],
+}
+
+#[cfg(test)]
+impl MessageHeader {
+    fn new(data_len: u32, handle_count: u32, next: *mut MessageHeader) -> Self {
+        Self {
+            data_len,
+            handle_count,
+            next,
+            sender_pid: 0,
+            sender_uid: 0,
+            sender_euid: 0,
+            sender_gid: 0,
+            sender_egid: 0,
+            sender_ngroups: 0,
+            sender_valid: 0,
+            sender_cap_effective: 0,
+            sender_cap_permitted: 0,
+            sender_cap_ambient: 0,
+            sender_groups: [0; 32],
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -214,10 +232,11 @@ const _: () = {
     assert!(offset_of!(HandleInfo, security_label) == if usize::BITS == 64 { 40 } else { 32 });
     assert!(offset_of!(HandleInfo, pad2) == if usize::BITS == 64 { 44 } else { 36 });
     assert!(offset_of!(MessageHeader, next) == 8);
-    assert!(offset_of!(MessageHeader, auth) == 8 + size_of::<usize>());
+    assert!(offset_of!(MessageHeader, sender_pid) == 8 + size_of::<usize>());
+    assert!(offset_of!(MessageHeader, sender_cap_effective) ==
+            if usize::BITS == 64 { 48 } else { 40 });
     assert!(size_of::<MessageHeader>() ==
-            8 + size_of::<usize>() + size_of::<MessageAuth>());
-    assert!(size_of::<MessageAuth>() >= 28 + 24 + 128);
+            if usize::BITS == 64 { 200 } else { 192 });
     assert!(size_of::<QueueView>() == 6 * size_of::<usize>());
 };
 
@@ -863,9 +882,7 @@ mod tests {
         unsafe fn alloc(&mut self, _data: *const c_void, len: u32,
                         _handles: *const HandleInfo, count: u32) -> *mut c_void {
             if self.alloc_ok {
-                self.msg_header = MessageHeader { data_len: len, handle_count: count,
-                                                 next: ptr::null_mut(),
-                                                 auth: MessageAuth::default() };
+                self.msg_header = MessageHeader::new(len, count, ptr::null_mut());
                 ptr::addr_of_mut!(self.msg_header).cast()
             } else { ptr::null_mut() }
         }
@@ -892,10 +909,8 @@ mod tests {
         Mock { alloc_ok: true, max_data: 0, max_handles: 0, send_types: 0,
                typed: 0, queue_count: 0, queue_cap: 1, head: ptr::null_mut(),
                tail: ptr::null_mut(), total: 0, closed: 0, notifications: 0,
-               msg_header: MessageHeader { data_len: 0, handle_count: 0, next: ptr::null_mut(),
-                                           auth: MessageAuth::default() },
-               old_tail_header: MessageHeader { data_len: 0, handle_count: 0, next: ptr::null_mut(),
-                                                auth: MessageAuth::default() },
+               msg_header: MessageHeader::new(0, 0, ptr::null_mut()),
+               old_tail_header: MessageHeader::new(0, 0, ptr::null_mut()),
                refs: 0, puts: 0, frees: 0,
                waits: 0, endpoint_refs: 0, wait_result: 0 }
     }
@@ -909,8 +924,7 @@ mod tests {
         let ep = Box::new(CloseMockEndpoint {
             id: 1, peer: ptr::null_mut(), peer_closed: 0, hook: None,
             ctx_ref: None, ctx_put: None, hook_ctx: ptr::null_mut(),
-            message_head: Box::into_raw(Box::new(MessageHeader { data_len: 9, handle_count: 0,
-                next: ptr::null_mut(), auth: MessageAuth::default() })), refs: 0,
+            message_head: Box::into_raw(Box::new(MessageHeader::new(9, 0, ptr::null_mut()))), refs: 0,
         });
         let mut peer = Box::new(CloseMockEndpoint {
             id: 2, peer: ptr::null_mut(), peer_closed: 0, hook: Some(close_test_hook),
@@ -942,7 +956,7 @@ mod tests {
     }
 
     #[repr(align(8))]
-    struct MessageStorage([u8; 128]);
+    struct MessageStorage([u8; 512]);
 
     struct RecvMock {
         storage: MessageStorage,
@@ -970,7 +984,7 @@ mod tests {
     impl RecvMock {
         fn new() -> Self {
             Self {
-                storage: MessageStorage([0; 128]), head: ptr::null_mut(),
+                storage: MessageStorage([0; 512]), head: ptr::null_mut(),
                 tail: ptr::null_mut(), count: 1, capacity: 1, total: 0,
                 closed: 0, types: 1 << 7, typed: 1, unlocks: 0, puts: 0,
                 frees: 0, wakes: 0, copies: 0, locked: true, refs: 1,
@@ -982,10 +996,7 @@ mod tests {
             self.tail = self.head;
             self.total = len;
             unsafe {
-                self.head.cast::<MessageHeader>().write(MessageHeader {
-                    data_len: len, handle_count: handles, next: ptr::null_mut(),
-                    auth: MessageAuth::default(),
-                });
+                self.head.cast::<MessageHeader>().write(MessageHeader::new(len, handles, ptr::null_mut()));
                 for i in 0..handles as usize {
                     self.head.cast::<u8>().add(size_of::<MessageHeader>() + len as usize +
                         i * size_of::<HandleInfo>() + size_of::<usize>())

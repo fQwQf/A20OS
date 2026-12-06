@@ -75,18 +75,18 @@ static int64_t epoll_wait_common(int epfd, void *events, int maxevents,
                            sigmask, sigsetsize);
     if (n <= 0)
         return n;
+    if (n > capacity)
+        n = capacity;
 
     /* Pack forward in the scratch array. The wire stride cannot overwrite
      * any later kernel event. Clear padding before copying into user space. */
-    for (int i = 0; i < n; i++) {
-        uint32_t occurred = out[i].events;
-        uint64_t data = out[i].data;
-        char *wire = (char *)out + (size_t)i * sizeof(wire_epoll_event_t);
-        __builtin_memset(wire, 0, sizeof(wire_epoll_event_t));
-        __builtin_memcpy(wire + offsetof(wire_epoll_event_t, events),
-                         &occurred, sizeof(occurred));
-        __builtin_memcpy(wire + offsetof(wire_epoll_event_t, data),
-                         &data, sizeof(data));
+    char *wire = (char *)out;
+    for (int i = 0; i < n; i++, wire += sizeof(wire_epoll_event_t)) {
+        wire_epoll_event_t ev;
+        __builtin_memset(&ev, 0, sizeof(ev));
+        ev.events = out[i].events;
+        ev.data = out[i].data;
+        __builtin_memcpy(wire, &ev, sizeof(ev));
     }
     if (copy_to_user(events, out, (size_t)n * sizeof(wire_epoll_event_t)) < 0)
         return -EFAULT;
