@@ -68,6 +68,7 @@ jobs:
         run: |
           pip install -r site/requirements.txt
           python3 -m unittest selftests.test_doc_translator selftests.test_check_doc_citations selftests.test_mkdocs_repo_links selftests.test_docs_layout
+          git submodule update --init tests
           make check-docs
           bash site/build.sh
       - name: Open translation pull request
