@@ -49,7 +49,7 @@ vbox-image-aarch64:     ; tools/a20 package vbox-aarch64
 vbox-text-image-aarch64: ; tools/a20 package vbox-aarch64-text
 
 _vbox_iso_x86_64_impl: dev-build
-	tools/mk_grub_iso.sh $(KERNEL_ELF) $(BUILD_DIR)/a20os-x86_64.iso
+	tools/boot/mk_grub_iso.sh $(KERNEL_ELF) $(BUILD_DIR)/a20os-x86_64.iso
 
 # The same ISO at a path an instance can name in [target].boot_media.  The
 # VirtualBox one lives under the per-build directory, whose name carries the arch,
@@ -59,7 +59,7 @@ _vbox_iso_x86_64_impl: dev-build
 PC_RESCUE_ISO ?= build/x86_64-pc/a20os-rescue.iso
 pc-rescue-iso: $(if $(filter 1,$(BRINGUP) $(RAMFS_USER)),kernel-only,dev-build)
 	@mkdir -p "$(dir $(PC_RESCUE_ISO))"
-	tools/mk_grub_iso.sh "$(KERNEL_ELF)" "$(PC_RESCUE_ISO)"
+	tools/boot/mk_grub_iso.sh "$(KERNEL_ELF)" "$(PC_RESCUE_ISO)"
 	@echo "rescue ISO ready: $(PC_RESCUE_ISO)"
 
 # The same content as the ISO, on a real GPT disk, so a VM or a machine boots it
@@ -112,7 +112,7 @@ ifeq ($(PREBUILT_WORLD),1)
 		echo "PREBUILT_WORLD=1 but $(WORLD_IMAGE) is missing or empty" >&2; \
 		exit 1; }
 else
-	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) image-world
+	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) world-for-boot
 endif
 	tools/boot/mk_uefi_fat_image.sh "$(VBOX_X86_64_EFI)" "$(PC_UEFI_OUTPUT)" - BOOTX64.EFI "$(WORLD_IMAGE)" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"
 

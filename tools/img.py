@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -79,88 +81,97 @@ def mdir(img: str, path: str) -> None:
     run(["mmd", "-i", img, path])
 
 
+def fat_sources(a):
+    """The files copied into the image, in mcopy order (including aliases)."""
+    user = Path(a.user_build_dir)
+    files = [(path, f"::/{path.name}") for path in sorted(user.iterdir())
+             if path.is_file() and not path.name.startswith(".")]
+    spawn = user / ("native-spawn-" + a.tag)
+    if spawn.is_file():
+        files.append((spawn, "::/SPAWN.ELF"))
+    files.append((user/"sh", "::/sh"))
+
+    drivers = Path(getattr(a, "driver_build_dir", "") or a.user_build_dir)
+    files.extend((drivers/m, f"::/lib/drivers/{m}") for m in a.runtime_drvmod.split())
+    files.extend((user/m, f"::/lib/drivers/{m}") for m in a.driver_store.split())
+    # The optional hypervisor payloads are themselves kernels. Changing either
+    # one changes this FAT filesystem even when /init and the drivers are stable.
+    for src, dest in [(a.libc, "::/musl/lib/libc.so"), (a.libgcc, "::/lib/libgcc_s.so.1"),
+                      (a.guest_kernel, "::/boot/guest-kernel.elf"),
+                      (a.guest_kernel_ramfs, "::/boot/guest-kernel-ramfs.elf")]:
+        if src and (REPO/src).is_file():
+            files.append((REPO/src, dest))
+    return files
+
+
+def fat_key(a, sources):
+    digest = hashlib.sha256()
+    for path, destination in sources:
+        digest.update(destination.encode() + b'\0')
+        with path.open('rb') as stream:
+            digest.update(hashlib.file_digest(stream, 'sha256').digest())
+    digest.update(json.dumps([a.fat32_mb, a.protocols, a.os_release, a.test_txt]).encode())
+    for tool in [__file__, a.mkfs_fat, 'mcopy', 'mmd']:
+        path = Path(tool) if tool == __file__ else Path(shutil.which(tool) or tool)
+        with path.open('rb') as stream:
+            digest.update(hashlib.file_digest(stream, 'sha256').digest())
+    return digest.hexdigest()
+
+
+def fat_identity(img):
+    st = img.stat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
 def build_fat32(a) -> int:
     img = REPO / a.fat32_img
     img.parent.mkdir(parents=True, exist_ok=True)
-    must(["dd", f"if=/dev/zero", f"of={img}", "bs=1048576", f"count={a.fat32_mb}"])
-    must([a.mkfs_fat, "-F", "32", str(img)])
+    reuse = getattr(a, 'reuse_fat', False)
+    stamp = img.with_suffix('.fat-inputs.json')
+    with img.with_suffix('.fat.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sources = fat_sources(a)
+        if reuse:
+            key = fat_key(a, sources)
+            try:
+                state = json.loads(stamp.read_bytes())
+                if state == [key, fat_identity(img)]:
+                    print(f"img: reused FAT32 image: {img}")
+                    return 0
+            except (FileNotFoundError, ValueError):
+                pass
+        # Guests can still hold the previous inode. Publish a complete new image.
+        with tempfile.TemporaryDirectory(dir=img.parent, prefix='.fat32-') as staging:
+            pending = Path(staging) / img.name
+            pending.touch()
+            populate_fat32(a, pending, sources)
+            if reuse and key != fat_key(a, fat_sources(a)):
+                raise ValueError('FAT inputs changed during assembly; retry')
+            pending.replace(img)
+            if reuse:
+                record = Path(staging)/'state.json'
+                record.write_text(json.dumps([key, fat_identity(img)]))
+                record.replace(stamp)
+    print(f"img: FAT32 image written: {img}")
+    return 0
 
-    # Common Native file-contract payload, read by actual user programs.
+
+def populate_fat32(a, img, sources):
+    must(["dd", "if=/dev/zero", f"of={img}", "bs=1048576", f"count={a.fat32_mb}"])
+    must([a.mkfs_fat, "-F", "32", str(img)])
     fixture = img.with_suffix(".native-input")
     fixture.write_bytes(bytes((i * 37 + 11) & 255 for i in range(2048)))
     mcopy(str(img), str(fixture), "::/INPUT.DAT")
-    user_build = Path(a.user_build_dir)
-    # The original iterated the shell glob `$(USER_BUILD_DIR)/*`, which does not
-    # match dotfiles.  iterdir() would copy .build-id and friends into the
-    # image, so filter them back out to keep the image byte-comparable.
-    for f in sorted(user_build.iterdir()):
-        if not f.is_file() or f.name.startswith("."):
-            continue
-        mcopy(str(img), str(f), f"::/{f.name}")
-
-    # Common 8.3 executable path also supported by the flat FAT profile.
-    spawn = user_build / ("native-spawn-" + a.tag)
-    if spawn.is_file():
-        mcopy(str(img), str(spawn), "::/SPAWN.ELF")
-    # sh is the upstream BusyBox shell ELF (FAT cannot store symlinks).
-    for alias in ("sh",):
-        mcopy(str(img), str(user_build / "sh"), f"::/{alias}")
-
     for d in ("::/etc", "::/lib", "::/lib/drivers", "::/musl", "::/musl/lib"):
         mdir(str(img), d)
-
-    driver_build = Path(getattr(a, "driver_build_dir", "") or a.user_build_dir)
-    for m in a.runtime_drvmod.split():
-        mcopy(str(img), str(driver_build / m), f"::/lib/drivers/{m}")
-    for u in a.driver_store.split():
-        mcopy(str(img), str(user_build / u), f"::/lib/drivers/{u}")
-
-    # libc and libgcc are optional: absent on hosts that do not build them.
-    if a.libc and (REPO / a.libc).is_file():
-        mcopy(str(img), a.libc, "::/musl/lib/libc.so")
-    if a.libgcc:
-        p = Path(a.libgcc)
-        if p.is_file():
-            mcopy(str(img), a.libgcc, "::/lib/libgcc_s.so.1")
-
-    # Content written from stdin in the original.
-    blobs = (
-        ("\n".join(shlex.split(a.protocols)) + "\n", "::/etc/protocols"),
-        (unescape(a.os_release), "::/etc/os-release"),
-        (unescape(a.test_txt), "::/test.txt"),
-    )
-    for text, dest in blobs:
-        r = subprocess.run(["mcopy", "-o", "-i", str(img), "-", dest],
-                           cwd=REPO, input=text, text=True, check=False)
-        if r.returncode != 0:
-            raise SystemExit(r.returncode)
-
-    # The kernel the hypervisor boots as a guest (smoke-hyp-a20os).  It is a
-    # file on the image rather than a build product of the image because the
-    # user program that loads it is itself on the image: /hyp_boot has no other
-    # way to reach the ELF.  riscv64 only; empty elsewhere.
-    #
-    # Two of them, and the difference between them is the entire reason the
-    # second exists.  guest-kernel.elf is the ordinary build, whose userland
-    # lives on a FAT32 block device; a guest behind the stage-2 has no
-    # virtio-blk to mount that on, so it panics in init_kthread before it can
-    # exec anything.  guest-kernel-ramfs.elf is the same kernel built with
-    # RAMFS_USER=1, which links /bin/init and the rest of the userland into
-    # the image, so that guest has an init with no block device at all.
-    # Shipping only the first is what made "the guest boots" and "the guest is
-    # usable" look like the same milestone; they are not.
-    has_guest_kernel = a.guest_kernel and (REPO / a.guest_kernel).is_file()
-    has_guest_kernel_ramfs = (
-        a.guest_kernel_ramfs and (REPO / a.guest_kernel_ramfs).is_file())
-    if has_guest_kernel or has_guest_kernel_ramfs:
+    if any(dest.startswith("::/boot/") for _, dest in sources):
         mdir(str(img), "::/boot")
-    if has_guest_kernel:
-        mcopy(str(img), a.guest_kernel, "::/boot/guest-kernel.elf")
-    if has_guest_kernel_ramfs:
-        mcopy(str(img), a.guest_kernel_ramfs, "::/boot/guest-kernel-ramfs.elf")
-
-    print(f"img: FAT32 image written: {img}")
-    return 0
+    for path, dest in sources:
+        mcopy(str(img), str(path), dest)
+    for text, dest in [("\n".join(shlex.split(a.protocols)) + "\n", "::/etc/protocols"),
+                       (unescape(a.os_release), "::/etc/os-release"),
+                       (unescape(a.test_txt), "::/test.txt")]:
+        mcopy_text(str(img), text, dest)
 
 
 # ---- JBD2 journal superblock surgery -------------------------------------
@@ -747,6 +758,7 @@ def main() -> int:
                              "sbase-rootfs", "mlibc-rootfs",
                              "mlibc-dynamic-rootfs", "copy", "verify-vbox",
                              "vf2-minimal"])
+    ap.add_argument("--reuse-fat", action="store_true")
     for f in (
               "fat32-img", "fat32-mb", "ext4-img", "ext4-mb", "ext4-staging-dir", "mkfs-ext4", "user-build-dir", "mkfs-fat", "runtime-drvmod", "driver-build-dir", "driver-store", "libc", "libgcc", "protocols", "os-release", "test-txt", "guest-kernel", "guest-kernel-ramfs", "src", "dst", "arch", "board", "abi", "bringup", "nommu", "opt", "stamp", "disk-out", "scratch-out", "scratch-mb", "scratch-kind", "payload", "native-build-dir", "tools", "tag", "mlibc-sysroot" ):
         ap.add_argument(f"--{f}", default="")

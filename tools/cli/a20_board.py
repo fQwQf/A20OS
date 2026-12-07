@@ -112,13 +112,14 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
             extra = list(make_args)
             if inst.target.boot_media:
                 extra.append(f"PC_UEFI_OUTPUT={inst.target.boot_media[0]}")
-            target = "pc-uefi-world-disk" if inst.package.variant == "world" else "x86_64-uefi-disk"
-            exec_make(inst, target, extra, dry_run)
+            extra.extend([f"DEV_MEDIA_DIR=build/dev-media/{inst.name}",
+                          "PACKAGE_UEFI_OUTPUT=$(PC_UEFI_OUTPUT)"])
+            exec_make(inst, "package-uefi", extra, dry_run)
         case "uefi-image":
             variant = inst.package.variant or "default"
             extra = list(make_args)
             if inst.board == "aarch64-efi":
-                target = "aarch64-uefi-image"
+                output_var = "AARCH64_UEFI_OUTPUT"
                 if inst.target.boot_media:
                     extra.append(f"AARCH64_UEFI_OUTPUT={inst.target.boot_media[0]}")
                 elif inst.machine.platform == "surface-laptop-7":
@@ -127,9 +128,10 @@ def run_package(inst: Instance, make_args: list[str], dry_run: bool) -> None:
                 else:
                     extra.append(f"AARCH64_UEFI_OUTPUT=build/aarch64-efi/a20os-aarch64-efi-{variant}.img")
             else:
-                target = {"default": "_vbox_image_aarch64_impl",
-                          "text": "_vbox_text_image_aarch64_impl"}[variant]
-            exec_make(inst, target, extra, dry_run)
+                output_var = {"default": "VBOX_AARCH64_IMG", "text": "VBOX_AARCH64_TEXT_IMG"}[variant]
+            extra.extend([f"DEV_MEDIA_DIR=build/dev-media/{inst.name}",
+                          f"PACKAGE_UEFI_OUTPUT=$({output_var})"])
+            exec_make(inst, "package-uefi", extra, dry_run)
         case "kernel-bundle":
             # A board with no block driver: the artifact is the kernel plus the
             # boot-chain commands to load it.  mk_kernel_bundle.sh takes the
