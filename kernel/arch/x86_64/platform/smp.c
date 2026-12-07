@@ -63,11 +63,26 @@ static int lapic_wait_icr(void)
 
 static int lapic_send(unsigned apic_id, uint32_t command)
 {
-    if (lapic_wait_icr() != 0)
-        return -1;
-    lapic_write(LAPIC_ICR_HIGH, apic_id << 24);
-    lapic_write(LAPIC_ICR_LOW, command);
-    return lapic_wait_icr();
+    if (lapic_uses_x2apic()) {
+        /* Publish wakeup/flush state before the weakly ordered ICR MSR.
+         * Destination and vector are delivered in one write. */
+        __asm__ volatile("mfence; lfence" ::: "memory");
+        wrmsr(X2APIC_MSR(LAPIC_ICR_LOW), ((uint64_t)apic_id << 32) | command);
+        return 0;
+    }
+    /* xAPIC latches the destination on the LOW write. A timer interrupt
+     * sending a reschedule IPI on this CPU must not replace HIGH between
+     * the two writes of a TLB shootdown. The ICR is CPU-local. */
+    uint64_t flags = arch_local_irq_save();
+    int ret = lapic_wait_icr();
+    if (!ret) {
+        lapic_write(LAPIC_ICR_HIGH, apic_id << 24);
+        lapic_write(LAPIC_ICR_LOW, command);
+        ret = lapic_wait_icr();
+    }
+    if (flags)
+        arch_local_irq_enable();
+    return ret;
 }
 #endif
 
@@ -125,15 +140,6 @@ int x86_64_smp_start_ap(unsigned apic_id, uintptr_t entry,
         (uint64_t)entry;
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-#ifndef CONFIG_QEMU_SHARED_SMP
-    /* The two writes of a message are adjacent with interrupts off on every
-     * path that brings an AP up, so no per-message serialization is needed
-     * here.  Note that ICR_LOW has no delivery status to wait on: bit 8 is the
-     * delivery mode of the write that was just issued and QEMU echoes the raw
-     * write back on read, so polling it would report every INIT/SIPI as still
-     * in flight.  Counting TSC cycles instead ties the sequence to an assumed
-     * clock frequency that says nothing about how far the target has got. */
-#endif
 #ifdef CONFIG_QEMU_SHARED_SMP
     (void)apic_id;
     /* Remote reset ROM only waits for this release; it never initializes the
@@ -184,8 +190,6 @@ void x86_64_shared_qemu_poll(void)
         proc_sched_handle_reschedule_ipi();
     if (bits & 2U)
         x86_64_ipi_tlb_flush_handler();
-    if (bits & 4U)
-        x86_64_ipi_msix_vector_handler();
 }
 #endif
 
@@ -195,8 +199,7 @@ int x86_64_smp_send_ipi(unsigned apic_id, uint32_t vector)
     if (apic_id >= CONFIG_NR_CPUS)
         return -1;
     uint32_t bit = vector == IRQ_VECTOR_RESCHEDULE ? 1U :
-                   vector == IRQ_VECTOR_TLB_FLUSH ? 2U :
-                   vector == IRQ_VECTOR_MSIX_VECTOR ? 4U : 0;
+                   vector == IRQ_VECTOR_TLB_FLUSH ? 2U : 0;
     if (!bit)
         return -1;
     __atomic_fetch_or(&shared_qemu_ipis[apic_id], bit, __ATOMIC_RELEASE);
@@ -430,89 +433,6 @@ int x86_64_smp_remote_tlb_flush(uint32_t pending, uint64_t addr,
     return x86_64_smp_remote_tlb_flush_asid(pending, addr, size, 0);
 }
 
-/*
- * Remote message-signalled vector setup.  A message-signalled vector needs a
- * local APIC entry, and a local APIC entry is per processor: the LVT that
- * covers vector V in the boot processor's page says nothing about the one in
- * an AP's page.  So moving a vector to another CPU means writing that CPU's
- * own LVT, which means running there.  Same shape as the TLB shootdown: a
- * per-CPU mailbox published before the request generation, a dedicated IPI,
- * and a bounded wait that lets interrupts be taken so two CPUs moving vectors
- * at each other cannot deadlock.
- */
-static uint32_t msix_vector_request[CONFIG_NR_CPUS];
-static uint32_t msix_vector_ack[CONFIG_NR_CPUS];
-/* vector in bits 7:0, mask request in bit 31 -- the LVT write takes both. */
-static uint32_t msix_vector_arg[CONFIG_NR_CPUS];
-
-void x86_64_ipi_msix_vector_handler(void)
-{
-    unsigned cpu = arch_current_cpu_id();
-    if (cpu >= CONFIG_NR_CPUS)
-        return;
-    for (;;) {
-        uint32_t request = __atomic_load_n(&msix_vector_request[cpu],
-                                           __ATOMIC_ACQUIRE);
-        uint32_t ack = __atomic_load_n(&msix_vector_ack[cpu],
-                                       __ATOMIC_RELAXED);
-        if (ack == request)
-            break;
-        uint32_t arg = __atomic_load_n(&msix_vector_arg[cpu], __ATOMIC_RELAXED);
-        x86_64_msix_lvt_program(arg & 0xFFU, (arg >> 31) & 1U);
-        __atomic_store_n(&msix_vector_ack[cpu], request, __ATOMIC_RELEASE);
-    }
-}
-
-int x86_64_smp_msix_vector_setup(unsigned cpu, uint32_t vector, int masked)
-{
-#if CONFIG_NR_CPUS > 1
-    if (cpu == 0 || cpu >= CONFIG_NR_CPUS || vector > 0xFFU)
-        return -EINVAL;
-    if (!smp_cpu_is_online(cpu))
-        return -ENODEV;
-
-    uint64_t hw_id;
-    if (smp_logical_to_hw(cpu, &hw_id) < 0)
-        return -EINVAL;
-
-    __atomic_store_n(&msix_vector_arg[cpu],
-                     (vector & 0xFFU) | (masked ? (1U << 31) : 0U),
-                     __ATOMIC_RELAXED);
-    uint32_t expected = __atomic_add_fetch(&msix_vector_request[cpu], 1,
-                                           __ATOMIC_ACQ_REL);
-    x86_64_smp_send_ipi((unsigned)hw_id, IRQ_VECTOR_MSIX_VECTOR);
-
-    int irqs_were_off = !arch_irqs_enabled();
-    if (irqs_were_off)
-        arch_local_irq_enable();
-    uint64_t wait_start = timer_get_ticks();
-    while ((int32_t)(__atomic_load_n(&msix_vector_ack[cpu],
-                                     __ATOMIC_ACQUIRE) - expected) < 0) {
-        if (timer_get_ticks() - wait_start > TICKS_PER_SEC / 4) {
-            /* A timeout leaves the request published: the target may still
-             * apply it, which is the safe direction -- the caller keeps the
-             * vector masked either way. */
-            if (irqs_were_off)
-                arch_local_irq_disable();
-            printf("[X86_64 MSI-X] vector %u arm on cpu %u timed out "
-                   "(request=%u ack=%u online=0x%x)\n", vector, cpu,
-                   expected,
-                   __atomic_load_n(&msix_vector_ack[cpu], __ATOMIC_ACQUIRE),
-                   smp_online_cpu_mask());
-            return -ETIMEDOUT;
-        }
-        cpu_relax();
-    }
-    if (irqs_were_off)
-        arch_local_irq_disable();
-    return 0;
-#else
-    (void)cpu;
-    (void)vector;
-    (void)masked;
-    return -EINVAL;
-#endif
-}
 #endif
 
 #endif

@@ -8,6 +8,7 @@
 #include "fs/anonfd.h"
 #include "fs/fdtable.h"
 #include "fs/file.h"
+#include "fs/readiness.h"
 #include "fs/memfd.h"
 #include "fs/vfs.h"
 #include "mm/slab.h"
@@ -35,15 +36,10 @@ int a20_pidfd_poll_events_rust(bool exited, int events);
  * vfs_poll_file() to POLLNVAL, which made an event loop that watches its
  * children spin at 100% CPU instead of blocking.
  */
-static int pidfd_poll(vfile_t *vf, short events)
-{
-    pidfd_file_t *pf = vf ? (pidfd_file_t *)vf->priv : NULL;
-    task_t *target = pf ? pf->task : NULL;
-    if (pf)
-        target = a20_pidfd_state_task_rust((void *const *)&pf->task);
-    if (!target)
-        return POLLNVAL;
+enum { PIDFD_UNWATCHED, PIDFD_WATCHED, PIDFD_EXIT_NOTIFIED };
 
+static bool pidfd_exit_ready(task_t *target)
+{
     uint64_t flags = spin_lock_irqsave(&tasklist_lock);
     uint64_t pf_flags = spin_lock_irqsave(&target->park_lock);
     int state = target->state;
@@ -53,7 +49,50 @@ static int pidfd_poll(vfile_t *vf, short events)
         true, state == PROC_UNUSED, state == PROC_ZOMBIE,
         state == PROC_ZOMBIE && off_cpu && proc_tg_group_dead_locked(target));
     spin_unlock_irqrestore(&tasklist_lock, flags);
-    return a20_pidfd_poll_events_rust(exited != 0, events);
+    return exited != 0;
+}
+
+static int pidfd_poll(vfile_t *vf, short events)
+{
+    pidfd_file_t *pf = vf->priv;
+    if (!pf || !pf->task)
+        return POLLNVAL;
+    /* poll/epoll frequently scan live pidfds. Exit is monotonic and the
+     * publisher checks group completion before waking these subscribers. */
+    bool exited = __atomic_load_n(&pf->task->pidfd_watch_state,
+                                  __ATOMIC_ACQUIRE) == PIDFD_EXIT_NOTIFIED;
+    return a20_pidfd_poll_events_rust(exited, events);
+}
+
+static size_t pidfd_poll_sources(vfile_t *vf, short events,
+                                 readiness_source_t *sources, size_t max)
+{
+    (void)events;  /* Exit also reports HUP independently of the interest mask. */
+    pidfd_file_t *pf = vf->priv;
+    if (!pf || !pf->task || !max)
+        return 0;
+    sources[0] = (readiness_source_t){ &pf->task->pidfd_waiters, 0, 0 };
+    return 1;
+}
+
+static void pidfd_notify_if_ready(task_t *target)
+{
+    int expected = PIDFD_WATCHED;
+    if (__atomic_load_n(&target->pidfd_watch_state, __ATOMIC_ACQUIRE) == expected &&
+        pidfd_exit_ready(target) &&
+        __atomic_compare_exchange_n(&target->pidfd_watch_state, &expected,
+                                    PIDFD_EXIT_NOTIFIED, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        wait_queue_wake_all(&target->pidfd_waiters, 0, PROC_WAKE_EVENT);
+}
+
+void linux_pidfd_notify_exit(task_t *task)
+{
+    pidfd_notify_if_ready(task);
+    /* A leader can exit first. Its last member retains the leader pin through
+     * switch completion, including when a concurrent waiter already reaped it. */
+    if (task->tg_leader && task->tg_leader != task)
+        pidfd_notify_if_ready(task->tg_leader);
 }
 
 static void pidfd_release_task_ref(void *value);
@@ -87,6 +126,9 @@ static void pidfd_release_task_ref(void *value)
 
 static vfile_ops_t g_pidfd_ops = {
     .poll = pidfd_poll,
+    .poll_sources = pidfd_poll_sources,
+    .poll_sources_fixed = true,
+    .poll_notify_sources = pidfd_poll_sources,
     .close = pidfd_close,
 };
 
@@ -177,6 +219,13 @@ static int linux_pidfd_create_task(task_t *target, int flags)
         kfree(pf);
         return tag_rc;
     }
+    int expected = PIDFD_UNWATCHED;
+    (void)__atomic_compare_exchange_n(&target->pidfd_watch_state, &expected,
+                                      PIDFD_WATCHED, false,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    /* Pair registering interest with a recheck: the target may already have
+     * left its CPU before the first pidfd was opened. */
+    pidfd_notify_if_ready(target);
     return anonfd_install_vfile(vf, flags);
 }
 

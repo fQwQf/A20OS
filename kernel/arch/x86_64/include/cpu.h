@@ -61,7 +61,7 @@ static inline unsigned arch_current_cpu_id(void) {
     if (id < CONFIG_NR_CPUS)
         return id;
     /* Use CPUID leaf 1 initial APIC ID.  Reading x2APIC MSR 0x802 only works
-     * when the CPU is in x2APIC mode, which the kernel does not enable. */
+     * when the CPU is in x2APIC mode, which is not yet known during early boot. */
     uint32_t eax, ebx, ecx, edx;
     __asm__ __volatile__("cpuid"
                          : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
@@ -209,7 +209,8 @@ struct x86_64_cpu_area {
     uint64_t trap_epc;      /* 40: published faulting PC                      */
     uint64_t trap_tval;     /* 48: published fault address / 0                */
     uint64_t cpu_id;        /* 56: dense logical id, early/debug readers      */
-};
+    uint64_t x2apic;        /* local APIC register interface on this CPU */
+} __attribute__((aligned(64)));
 #define X86_64_CPU_AREA_TASK_OFFSET    0
 #define X86_64_CPU_AREA_KSTACK_OFFSET  8
 #define X86_64_CPU_AREA_SP_OFFSET      16
@@ -440,11 +441,21 @@ static inline void wrmsr(uint32_t msr, uint64_t val) {
 }
 
 /* LAPIC helpers */
+#define X2APIC_MSR(reg) (0x800U + ((reg) >> 4))
+
+static inline int lapic_uses_x2apic(void) {
+    return x86_64_area_load(__builtin_offsetof(struct x86_64_cpu_area, x2apic)) != 0;
+}
 static inline uint32_t lapic_read(uint32_t reg) {
+    if (lapic_uses_x2apic())
+        return (uint32_t)rdmsr(X2APIC_MSR(reg));
     return *(volatile uint32_t *)(LAPIC_BASE + reg);
 }
 static inline void lapic_write(uint32_t reg, uint32_t val) {
-    *(volatile uint32_t *)(LAPIC_BASE + reg) = val;
+    if (lapic_uses_x2apic())
+        wrmsr(X2APIC_MSR(reg), val);
+    else
+        *(volatile uint32_t *)(LAPIC_BASE + reg) = val;
 }
 
 /* I/O APIC register window.  Two registers only: writing the index selects what

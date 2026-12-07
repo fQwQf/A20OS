@@ -300,7 +300,21 @@ int proc_task_state_get(task_t *t)
 int a20_pa_task_state(task_t *t) { return proc_task_state_get(t); }
 int a20_pa_pid_max(void) { return proc_pid_max(); }
 int a20_pa_pid_next(void) { return proc_pid_next_value(); }
-void *a20_pa_task_mm(task_t *t) { return t->mm; }
+void *a20_pa_next_huge_mm(mm_struct_t *previous)
+{
+#ifndef CONFIG_NOMMU
+    mm_struct_t *next = mm_mappings_next(previous, true);
+    if (previous)
+        mm_destroy(previous);
+    return next;
+#else
+    (void)previous;
+    return NULL;
+#endif
+}
+
+uint64_t a20_pa_mm_lock(mm_struct_t *mm) { return spin_lock_irqsave(&mm->lock); }
+void a20_pa_mm_unlock(mm_struct_t *mm, uint64_t flags) { spin_unlock_irqrestore(&mm->lock, flags); }
 void *a20_pa_mm_pgdir(mm_struct_t *mm) { return mm->pgdir; }
 void *a20_pa_first_vma(mm_struct_t *mm) { return mm->mmap; }
 void *a20_pa_next_vma(mm_seg_t *vma) { return vma->next; }
@@ -311,12 +325,19 @@ uint64_t a20_pa_vma_flags(mm_seg_t *vma) { return vma->vm_flags; }
 int a20_pa_query_leaf(void *pgdir, uint64_t va, a20_leaf_info_t *out)
 {
     mm_leaf_info_t info;
-    if (!mm_query_leaf(pgdir, (vaddr_t)va, &info))
-        return 0;
+    int present = mm_query_leaf(pgdir, (vaddr_t)va, &info);
+    /* One L0 table excludes a huge leaf anywhere in that PMD. A missing
+     * upper-level entry can exclude a still larger portion of a reservation. */
+    if (!present || info.level == 0) {
+        if (info.size < PMD_SIZE) {
+            info.base = (vaddr_t)va & ~(vaddr_t)(PMD_SIZE - 1);
+            info.size = PMD_SIZE;
+        }
+    }
     out->level = info.level;
     out->base = info.base;
     out->size = info.size;
-    return 1;
+    return present;
 }
 
 void proc_get_vm_stats(proc_vm_stats_t *stats)

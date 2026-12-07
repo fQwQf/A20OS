@@ -7,4 +7,34 @@ fi
 
 # The native Wayland panel must not inherit toolkit-module overrides.
 unset GTK_IM_MODULE QT_IM_MODULE
-exec ibus start --type wayland
+if ! ibus start --type wayland; then
+    # A session supervisor may run this again with an existing daemon.
+    ibus list-engine >/dev/null 2>&1 || exit 1
+fi
+if [ "$(gsettings get org.freedesktop.ibus.general use-global-engine)" = false ]; then
+    exit 0
+fi
+
+# The launcher only spawns the Wayland panel. It returns before the daemon
+# has attached an engine. Give the panel the first choice, including any
+# previously selected engine, before letting other desktop clients take focus.
+attempt=0
+while [ "$attempt" -lt 30 ]; do
+    if engine=$(ibus engine 2>/dev/null) && [ -n "$engine" ]; then
+        echo "a20: IBus engine ready ($engine)"
+        exit 0
+    fi
+    if [ "$attempt" -gt 0 ]; then
+        for setting in engines-order preload-engines; do
+            preferred=$(gsettings get org.freedesktop.ibus.general "$setting" |
+                sed -n "s/^\['\([^']*\)'.*/\1/p")
+            if [ -n "$preferred" ] && ibus engine "$preferred" >/dev/null 2>&1; then
+                break
+            fi
+        done
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+done
+echo "a20: IBus did not attach a configured engine" >&2
+exit 1

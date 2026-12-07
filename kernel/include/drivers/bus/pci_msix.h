@@ -2,6 +2,7 @@
 #define _DRIVERS_BUS_PCI_MSIX_H
 
 #include "drivers/core/driver_core.h"
+#include "drivers/bus/pci_msix_snapshot.h"
 
 /*
  * PCI capability identifiers (PCI 3.7) plus the MSI-X specific layout from
@@ -13,11 +14,8 @@
 #define PCI_CAP_ID_MSIX            0x11U
 
 #define PCI_MSIX_CAP_MESSAGE_CONTROL 0x02U
-#define PCI_MSIX_CAP_MESSAGE_ADDR_LO 0x04U
-#define PCI_MSIX_CAP_MESSAGE_ADDR_HI 0x08U
-#define PCI_MSIX_CAP_MESSAGE_DATA    0x0CU
-#define PCI_MSIX_CAP_VECTOR_CONTROL  0x10U
-#define PCI_MSIX_CAP_PBA_CONTROL     0x14U
+#define PCI_MSIX_CAP_TABLE           0x04U
+#define PCI_MSIX_CAP_PBA             0x08U
 
 /* Message Control (PCI 3.7.5.1). */
 #define PCI_MSIX_TABLE_SIZE_MASK  0x07FFU
@@ -31,23 +29,9 @@
 #define PCI_MSIX_ENTRY_DATA       0x08U
 #define PCI_MSIX_ENTRY_CTRL       0x0CU
 #define PCI_MSIX_ENTRY_MASK       (1U << 0)
-/* Two encodings of the same pair of numbers are in play, and which one a field
- * uses is decided by the field, not by the device.
- *
- * Vector Control (PCI 3.7.5.3, the PCI Express form): bits 3:1 name the BAR,
- * bits 31:12 hold the table's offset inside it divided by sixteen.
- */
+/* Table and PBA location dwords encode a BAR index and byte offset. */
 #define PCI_MSIX_BIR_MASK         0x7U
-#define PCI_MSIX_BIR_SHIFT        1U
-#define PCI_MSIX_OFFSET_SHIFT     4U
-#define PCI_MSIX_VC_OFFSET_MASK   0xFFFFFFF0U
-
-/* Message Address Low (the pre-PCIe form the field inherits, still what a
- * device publishes here when no firmware programmed Vector Control): bits 2:0
- * name the BAR and bits 31:3 hold the byte offset directly, with no scaling. */
-#define PCI_MSIX_LEGACY_BIR_MASK  0x7U
-#define PCI_MSIX_LEGACY_BIR_SHIFT 0U
-#define PCI_MSIX_LEGACY_OFFSET_MASK 0xFFFFFFF8U
+#define PCI_MSIX_OFFSET_MASK      0xFFFFFFF8U
 
 /* PBA bitmap, ceil(table_size / 64) 64-bit words (PCI 3.7.5.4). */
 #define PCI_MSIX_PBA_WORDS(size)  (((size) + 63U) / 64U)
@@ -65,12 +49,11 @@
 
 typedef struct pci_msix_info {
     uint8_t  cap_offset;      /* config-space offset, dword aligned */
-    uint8_t  table_size;      /* number of table entries the device implements */
+    uint16_t table_size;      /* number of table entries the device implements */
     uint8_t  table_bir;       /* BAR holding the table */
     uint8_t  pba_bir;         /* BAR holding the pending-bit array */
     uint32_t table_offset;    /* table offset inside table_bir */
-    int      from_vector_ctrl; /* 1: location came from Vector Control,
-                                * 0: from the Message Address Lower field */
+    uint32_t pba_offset;      /* PBA offset inside pba_bir */
     int      enabled;         /* MSI-X Enable bit as last programmed */
 } pci_msix_info_t;
 
@@ -90,6 +73,9 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector);
 /* Unmask/mask a single entry.  Only meaningful after pci_msix_commit(). */
 void pci_msix_set_vector_mask(device_t *dev, unsigned index, int masked);
 
+/* IRQ-chip gate for a programmed MSI-X vector. Callable from interrupt context. */
+void pci_msix_mask_irq(uint32_t vector, int masked);
+
 /* Clear the function mask and set Enable, so unmasked entries can fire. */
 int pci_msix_commit(device_t *dev);
 
@@ -108,28 +94,10 @@ void pci_msix_release(device_t *dev);
 
 /* Affinity: which logical CPU a programmed entry's message is aimed at.
  *
- * The entry has to be masked, its message address rewritten and the local
- * controller entry armed on the new CPU before it is unmasked again, so a
- * message never lands on a CPU that has no handler behind that vector.
- * pci_msix_set_affinity() does that sequence and leaves the entry unmasked
- * only if it was unmasked before.  Asking for the CPU the entry already
- * points at is a successful no-op.
- *
- * Returns -EINVAL for an entry that was never programmed or a negative CPU,
- * -ERANGE for an index past PCI_MSIX_AFFINITY_VECTORS, and whatever errno the
- * arch hooks return otherwise: on a platform whose message path is boot-CPU-
- * only they refuse first, so nothing is half-programmed on the way out.
- *
- * The two failure modes after the mask-before-write step are not equivalent.  A
- * readback mismatch (-EIO) means the write did not take, so the entry still
- * carries the old CPU's address -- and because both the device entry and the
- * old CPU's local entry were masked for the rewrite, the rollback re-arms the
- * old CPU and clears the device mask again, restoring the pre-call state
- * exactly.  A controller entry that could not be armed on the new CPU leaves
- * the entry MASKED on the new CPU's address: the device is stopped rather than
- * allowed to post into a vector with no armed handler, which would drop the
- * message silently.  Either way the entry is left in a state the caller can
- * name, not half-live. */
+ * The device entry stays masked while the destination changes. On a
+ * readback failure, restore and verify both original address words before
+ * restoring the mask. A failed restore leaves the entry masked.
+ */
 int pci_msix_set_affinity(device_t *dev, unsigned index, int cpu);
 
 /* Current destination of a programmed entry; -ENOENT if it is not one. */
@@ -140,16 +108,6 @@ int pci_msix_get_affinity(device_t *dev, unsigned index, int *cpu);
  * refused is returned, so a caller cannot mistake a partial move for
  * success.  This is the kernel-wide form behind /proc/a20/irq_affinity. */
 int pci_msix_set_all_affinity(int cpu);
-
-/* One line of /proc/a20/irq_affinity: what the kernel programmed and where it
- * points now.  @name borrows the enumeration record's device name and stays
- * valid for as long as the function stays enumerated. */
-typedef struct pci_msix_affinity_entry {
-    const char *name;
-    unsigned index;
-    uint32_t vector;
-    int cpu;
-} pci_msix_affinity_entry_t;
 
 /* Copy up to @max programmed entries into @out and return how many exist in
  * total (which can exceed @max, so a caller can size a buffer). */
@@ -178,10 +136,8 @@ unsigned pci_msix_affinity_snapshot(pci_msix_affinity_entry_t *out,
 int arch_msix_message_address(uint32_t vector, int cpu,
                               uint32_t *addr_lo,
                               uint32_t *addr_hi);
-/* Program (or mask) the local interrupt controller entry for @vector on
- * logical CPU @cpu.  Called on the current CPU before the entry is unmasked
- * and again whenever the mask changes or the entry moves; the platform is
- * responsible for reaching a remote CPU. */
+/* Validate the vector and logical destination and perform any preparation
+ * the platform requires. xAPIC delivers PCI messages directly to the IDT. */
 int arch_msix_vector_setup(uint32_t vector, int cpu,
                            int masked);
 /* Number of logical CPUs a message-signalled vector may be aimed at.  One on

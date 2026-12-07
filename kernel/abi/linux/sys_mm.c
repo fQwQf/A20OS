@@ -225,13 +225,17 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
 
     mm_tlb_invalidate_begin(t->mm);
     uint64_t mm_flags = linux_mm_lock(t);
-    for (uint64_t va = start; va < end; va += PAGE_SIZE) {
-        mm_seg_t *seg = mm_seg_find(t->mm, va);
-        if (!seg || va >= seg->end) {
-            linux_mm_unlock(t, mm_flags);
-            mm_tlb_invalidate_finish(t->mm);
-            return -ENOMEM;
-        }
+    /* Validate whole mapped intervals before changing any page. A hole
+     * between adjacent intervals must still fail the entire request. */
+    uint64_t covered = start;
+    for (mm_seg_t *seg = mm_seg_find(t->mm, start);
+         covered < end && seg && seg->start <= covered && covered < seg->end;
+         seg = seg->next)
+        covered = seg->end;
+    if (covered < end) {
+        linux_mm_unlock(t, mm_flags);
+        mm_tlb_invalidate_finish(t->mm);
+        return -ENOMEM;
     }
 
     int64_t ret = 0;

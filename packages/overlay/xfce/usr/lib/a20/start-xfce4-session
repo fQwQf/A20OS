@@ -10,6 +10,10 @@ export XDG_CONFIG_DIRS=/etc/xdg
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export NO_AT_BRIDGE=1
 export XMODIFIERS=@im=ibus
+# GTK clients use their IBus context for preedit and committed text. Let the
+# GTK and Wayland frontends dispatch keys while the engine answers over D-Bus.
+export GTK_IM_MODULE="${GTK_IM_MODULE:-ibus}"
+export IBUS_ENABLE_SYNC_MODE="${IBUS_ENABLE_SYNC_MODE:-0}"
 export XCURSOR_THEME=Adwaita
 export XCURSOR_SIZE=24
 export XCURSOR_PATH=/usr/share/icons:/usr/share/pixmaps

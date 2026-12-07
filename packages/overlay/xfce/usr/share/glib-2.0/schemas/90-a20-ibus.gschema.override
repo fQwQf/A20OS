@@ -1,3 +1,5 @@
 [org.freedesktop.ibus.general]
 preload-engines=['xkb:us::eng', 'rime']
 use-system-keyboard-layout=true
+# Switch the focused context directly when the shortcut is released.
+switcher-delay-time=-1

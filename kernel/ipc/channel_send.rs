@@ -955,8 +955,10 @@ mod tests {
         drop(peer);
     }
 
+    const MESSAGE_BYTES: usize = size_of::<MessageHeader>() + 4 + size_of::<HandleInfo>();
+
     #[repr(align(8))]
-    struct MessageStorage([u8; 512]);
+    struct MessageStorage([u8; MESSAGE_BYTES]);
 
     struct RecvMock {
         storage: MessageStorage,
@@ -984,7 +986,7 @@ mod tests {
     impl RecvMock {
         fn new() -> Self {
             Self {
-                storage: MessageStorage([0; 512]), head: ptr::null_mut(),
+                storage: MessageStorage([0; MESSAGE_BYTES]), head: ptr::null_mut(),
                 tail: ptr::null_mut(), count: 1, capacity: 1, total: 0,
                 closed: 0, types: 1 << 7, typed: 1, unlocks: 0, puts: 0,
                 frees: 0, wakes: 0, copies: 0, locked: true, refs: 1,
@@ -992,6 +994,8 @@ mod tests {
             }
         }
         fn init_msg(&mut self, len: u32, handles: u32) {
+            assert!(size_of::<MessageHeader>() + len as usize +
+                    handles as usize * size_of::<HandleInfo>() <= MESSAGE_BYTES);
             self.head = self.storage.0.as_mut_ptr().cast();
             self.tail = self.head;
             self.total = len;

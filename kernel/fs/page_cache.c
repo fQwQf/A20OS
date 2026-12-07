@@ -1,4 +1,7 @@
 #include "fs/page_cache.h"
+#include "fs/file.h"
+#include "fs/vfs/mntns.h"
+#include "drivers/core/workqueue.h"
 #include "mm/frame.h"
 #include "mm/mm.h"
 #include "core/consts.h"
@@ -252,6 +255,21 @@ static page_cache_page_t *g_page_chunks[PAGE_CACHE_CHUNKS];
 #define PAGE_CACHE_READAHEAD_BUFFERS 4
 static void *g_readahead_buffers[PAGE_CACHE_READAHEAD_BUFFERS];
 static void *g_sequential_buffer;
+#ifndef CONFIG_MCU
+/* Explicit hints hold one file reference each. Demand faults never wait for
+ * queue space. A large hint yields the worker to other files every MiB. */
+#define READAHEAD_MAX_JOBS 16
+#define READAHEAD_SLICE_PAGES (1024 * 1024 / PAGE_SIZE)
+struct readahead_job {
+    vfile_t *file;
+    uint64_t first, next, last;
+    struct driver_work *work;
+};
+static mutex_t g_readahead_jobs_lock;
+static struct driver_workqueue *g_readahead_queue;
+static struct readahead_job g_readahead_jobs[READAHEAD_MAX_JOBS];
+static unsigned g_active_readahead_jobs;
+#endif
 static spinlock_t g_readahead_buffer_lock = SPINLOCK_INIT;
 /* End of the previous read(2), per open file, for the readahead gate below. */
 #define PAGE_CACHE_READ_STATE_STRIPES 64
@@ -490,6 +508,9 @@ int page_cache_init(void)
 
     spin_init(&g_page_cache_lock);
     spin_init(&g_readahead_buffer_lock);
+#ifndef CONFIG_MCU
+    mutex_init(&g_readahead_jobs_lock);
+#endif
     for (size_t i = 0; i < PAGE_CACHE_BUCKET_LOCKS; i++)
         spin_init(&g_page_cache_bucket_locks[i]);
     mutex_init(&g_page_cache_grow_lock);
@@ -1490,39 +1511,157 @@ void page_cache_get_stats(page_cache_stats_t *stats)
     spin_unlock_irqrestore(&g_page_cache_lock, flags);
 }
 
+static uint64_t page_cache_prefetch(vfile_t *vf, uint64_t index, uint64_t last)
+{
+    while (index <= last) {
+        page_cache_page_t *pages[PAGE_CACHE_SEQUENTIAL_PAGES];
+        size_t want = MIN(last - index + 1, PAGE_CACHE_SEQUENTIAL_PAGES);
+        size_t nr = page_cache_file_get_window(vf, index, pages, want);
+        if (!nr)
+            break;
+        int r = 0;
+        if (vf->vnode->ops && vf->vnode->ops->readpages)
+            r = page_cache_fill_vfile_pages(vf, pages, nr);
+        /* A backend without readpages, or a batch that could only stage
+         * its first page under memory pressure, can still fill the rest. */
+        for (size_t i = 0; i < nr && r >= 0; ++i) {
+            if (!page_cache_is_uptodate(pages[i]))
+                r = page_cache_fill_vfile_page(vf, pages[i]);
+        }
+        for (size_t i = 0; i < nr; ++i)
+            page_cache_put(pages[i]);
+        if (r < 0 || nr < want)
+            break;
+        index += nr;
+    }
+    return index;
+}
+
+#ifndef CONFIG_MCU
+/* Only copy the bounds under the queue mutex. Faults use their own live
+ * file reference, so finishing a job cannot invalidate an assisting fault. */
+static bool page_cache_hint_window(vnode_t *vn, uint64_t index,
+                                   uint64_t *first, uint64_t *last)
+{
+    if (!__atomic_load_n(&g_active_readahead_jobs, __ATOMIC_RELAXED))
+        return false;
+    bool found = false;
+    mutex_lock(&g_readahead_jobs_lock);
+    for (unsigned i = 0; i < READAHEAD_MAX_JOBS; i++) {
+        struct readahead_job *job = &g_readahead_jobs[i];
+        if (!job->file || job->file->vnode != vn ||
+            index < job->first || index > job->last)
+            continue;
+        /* Use the same grid as the worker, including an unaligned hint. */
+        *first = index - (index - job->first) % PAGE_CACHE_SEQUENTIAL_PAGES;
+        *last = MIN(job->last, *first + PAGE_CACHE_SEQUENTIAL_PAGES - 1);
+        found = true;
+        break;
+    }
+    mutex_unlock(&g_readahead_jobs_lock);
+    return found;
+}
+#endif
+
+void page_cache_join_readahead(vfile_t *vf, page_cache_page_t *page)
+{
+#ifndef CONFIG_MCU
+    uint64_t first, last;
+    if (page_cache_is_uptodate(page) ||
+        !page_cache_hint_window(vf->vnode, page->index, &first, &last))
+        return;
+    uint64_t size = __atomic_load_n(&vf->vnode->size, __ATOMIC_ACQUIRE);
+    if (size && page->index <= (size - 1) / PAGE_SIZE)
+        page_cache_prefetch(vf, first, MIN(last, (size - 1) / PAGE_SIZE));
+#else
+    (void)vf;
+    (void)page;
+#endif
+}
+
+#ifndef CONFIG_MCU
+static void page_cache_finish_prefetch(struct readahead_job *job)
+{
+    vfile_t *file = job->file;
+    struct driver_work *work = job->work;
+    mutex_lock(&g_readahead_jobs_lock);
+    job->file = NULL;
+    __atomic_sub_fetch(&g_active_readahead_jobs, 1, __ATOMIC_RELAXED);
+    mutex_unlock(&g_readahead_jobs_lock);
+    if (work)
+        driver_work_put(work);
+    vfs_put_file(file);
+}
+
+static void page_cache_prefetch_work(void *ctx)
+{
+    struct readahead_job *job = ctx;
+    if (mntns_fileop_enter() == 0) {
+        size_t size = __atomic_load_n(&job->file->vnode->size, __ATOMIC_ACQUIRE);
+        if (size && job->next <= (size - 1) / PAGE_SIZE) {
+            uint64_t end = MIN(job->last, (size - 1) / PAGE_SIZE);
+            uint64_t last = MIN(end, job->next + READAHEAD_SLICE_PAGES - 1);
+            job->next = page_cache_prefetch(job->file, job->next, last);
+            mntns_fileop_leave();
+            if (job->next > last && last < end &&
+                driver_work_schedule(job->work, 0) >= 0)
+                return;
+        } else {
+            mntns_fileop_leave();
+        }
+    }
+    page_cache_finish_prefetch(job);
+}
+
+static void page_cache_queue_prefetch(vfile_t *vf, uint64_t index, uint64_t last)
+{
+    mutex_lock(&g_readahead_jobs_lock);
+    if (!g_readahead_queue)
+        g_readahead_queue = driver_workqueue_create();
+    struct readahead_job *job = NULL;
+    if (g_readahead_queue) {
+        for (unsigned i = 0; i < READAHEAD_MAX_JOBS; i++) {
+            if (!g_readahead_jobs[i].file) {
+                job = &g_readahead_jobs[i];
+                vfile_get(vf);
+                job->file = vf;
+                job->first = job->next = index;
+                job->last = last;
+                __atomic_add_fetch(&g_active_readahead_jobs, 1, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+    }
+    mutex_unlock(&g_readahead_jobs_lock);
+    if (!job)
+        return;
+    job->work = driver_work_create(g_readahead_queue,
+                                   page_cache_prefetch_work, job);
+    if (!job->work || driver_work_schedule(job->work, 0) < 0)
+        page_cache_finish_prefetch(job);
+}
+#endif
+
 int page_cache_readahead(vfile_t *vf, uint64_t start_byte, size_t count)
 {
     if (!vf || !vf->vnode)
         return -EINVAL;
-    /* The admission rules and the EOF clamp are Rust-owned. */
-    {
-        size_t plan_count = 0;
-        if (!a20_pagecache_readahead_plan(vf->vnode->type == VFS_FT_REGULAR,
-                                          vf->vnode->size, start_byte, count,
-                                          &plan_count))
-            return 0;
-        count = plan_count;
+    size_t bytes = 0;
+    if (!a20_pagecache_readahead_plan(vf->vnode->type == VFS_FT_REGULAR,
+                                     __atomic_load_n(&vf->vnode->size, __ATOMIC_ACQUIRE),
+                                     start_byte, count, &bytes))
+        return 0;
+    uint64_t index = start_byte / PAGE_SIZE;
+    uint64_t last = (start_byte + bytes - 1) / PAGE_SIZE;
+#ifndef CONFIG_MCU
+    /* Only positional backends can run after the caller resumes using or
+     * closes its fd. A seek/read fallback borrows the open file offset. */
+    if (vf->vnode->ops && vf->vnode->ops->readpages && vf->vnode->ops->readpage) {
+        page_cache_queue_prefetch(vf, index, last);
+        return 0;
     }
-
-    size_t done = 0;
-    while (done < count) {
-        uint64_t pos = start_byte + done;
-        uint64_t index = pos / PAGE_SIZE;
-        size_t page_off = (size_t)(pos % PAGE_SIZE);
-
-        page_cache_page_t *page = page_cache_get(vf->vnode, index, 1);
-        if (!page)
-            break;
-        if (!page_cache_is_uptodate(page)) {
-            int r = page_cache_fill_vfile_page(vf, page);
-            if (r < 0) {
-                page_cache_put(page);
-                break;
-            }
-        }
-        page_cache_put(page);
-        done += PAGE_SIZE - page_off;
-    }
+#endif
+    page_cache_prefetch(vf, index, last);
     return 0;
 }
 

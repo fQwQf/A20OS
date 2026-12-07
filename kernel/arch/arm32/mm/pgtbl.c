@@ -367,6 +367,7 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
 
     *pte = arm32_section_pte(pa, flags);
     arm32_sync_descriptor(pte);
+    mm_track_huge_mapping(mm);
     return 0;
 }
 

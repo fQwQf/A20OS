@@ -93,6 +93,15 @@ void *memset(void *s, int c, size_t n) {
 
 void *memcpy(void *d, const void *s, size_t n) {
     unsigned char *dp = d; const unsigned char *sp = s;
+#ifdef CONFIG_X86_64
+    /* Page copies and file I/O frequently have different source and
+     * destination alignments. REP handles both without a bytewise C loop. */
+    if (n >= 256) {
+        __asm__ volatile("cld; rep movsb" : "+D"(dp), "+S"(sp), "+c"(n)
+                         : : "memory", "cc");
+        return d;
+    }
+#endif
     typedef uint64_t copy_word_t __attribute__((__may_alias__));
 #ifdef CONFIG_RISCV64
     if (n >= 32) {

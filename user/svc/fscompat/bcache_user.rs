@@ -346,6 +346,12 @@ pub unsafe extern "C" fn a20_ubc_hold(index: u32, page_no: u64) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn a20_ubc_page_is_held(index: u32, page_no: u64) -> i32 {
+    let Some(cache) = (unsafe { cache(index as usize) }) else { return 0; };
+    i32::from(unsafe { held_contains(cache, page_no) })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn a20_ubc_release_holds(index: u32) {
     let Some(cache) = (unsafe { cache(index as usize) }) else { return; };
     cache.checkpoint_failed = cache.hold_failed;

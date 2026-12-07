@@ -716,6 +716,13 @@ def main() -> None:
             sys.path.insert(0, str(script_dir))
             from xfsettingsd_fix import install_if_present
             install_if_present(staging, args.arch, sudo)
+        if (staging / "usr/lib/ibus/ibus-ui-gtk3").exists() and (staging / "usr/bin/labwc").exists():
+            from ibus_panel_fix import install as install_ibus_panel
+            install_ibus_panel(staging, args.arch, sudo)
+
+        if (staging / 'usr/bin/xfdesktop').exists() and (staging / 'usr/bin/labwc').exists():
+            from xfw_workspace_fix import install as install_xfw_workspace_fix
+            install_xfw_workspace_fix(staging, args.arch, sudo)
 
         for overlay in args.overlay:
             apply_overlay(overlay, staging, sudo, keep_account_files=True)

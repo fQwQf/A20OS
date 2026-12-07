@@ -774,6 +774,10 @@ typedef struct task_t {
      * slot through tty_control; generations invalidate detached sessions. */
     uint32_t           ctty_id;
     uint64_t           ctty_generation;
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+    wait_queue_t pidfd_waiters;
+    int pidfd_watch_state;
+#endif
 } task_t;
 
 static inline int proc_task_tgid(const task_t *task)

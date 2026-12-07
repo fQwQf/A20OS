@@ -665,6 +665,7 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
         arch_tlb_flush_asid_local(mm->arch_asid);
         mm_pt_retire_drain(mm);
     }
+    mm_track_huge_mapping(mm);
     return 0;
 #endif
 }

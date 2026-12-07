@@ -138,8 +138,8 @@ install_pc_store = $(PYTHON) tools/drivers/package_pc_drivers.py --world "$(1)" 
 	$(if $(RTW89_STATION_PACKAGE),--station "$(RTW89_STATION_PACKAGE)" --notices "$(RAMFS_USER_BUILD_DIR)/rtw89-notices") \
 	$(foreach m,$(WORLD_DRIVER_PACKAGES),--module "$(m)")
 
-# A20OS package system (apk) —— 包构建、仓库与镜像组装
-# =========================================================	--extra-overlay "$(PKG_EXTRA_OVERLAY)" \
+WORLD_IMAGE_ARGS = --media "$(GUI_MEDIA)" --media-dir "$(GUI_MEDIA_DIR)" --media-overlay "$(GUI_MEDIA_OVERLAY)" \
+	--extra-overlay "$(PKG_EXTRA_OVERLAY)" \
 	--recipes "$(PKG_RECIPES)" --arch "$(PKG_ARCH)" --variant "$(PKG_VARIANT)" \
 	--build-dir "$(BUILD_DIR)" --out-dir "$(PKG_OUT_DIR)" \
 	--repo-dir "$(PKG_REPO_DIR)" --image-dir "$(PKG_IMAGE_DIR)" \
