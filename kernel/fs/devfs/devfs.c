@@ -865,6 +865,8 @@ extern int  pty_master_read(int idx, char *buf, size_t count, int nonblock);
 extern int  pty_master_write(int idx, const char *buf, size_t count);
 extern int  pty_master_ioctl(int idx, unsigned long req, void *arg);
 extern int  pty_master_poll(int idx, short events);
+extern size_t pty_master_poll_sources(vfile_t *vf, short events,
+                                      readiness_source_t *sources, size_t max);
 extern void pty_master_close(int idx);
 extern int pty_slave_read_vfile(vfile_t *vf, int idx, char *buf, size_t count, int nonblock);
 extern int pty_slave_write_vfile(vfile_t *vf, int idx, const char *buf, size_t count);
@@ -928,7 +930,11 @@ static int devfs_ptm_close(vfile_t *vf) {
     pty_master_close(idx);
     return 0;
 }
-static vfile_ops_t g_devfs_ptm_ops = { .read = devfs_ptm_read, .write = devfs_ptm_write, .ioctl = devfs_ptm_ioctl, .poll = devfs_ptm_poll, .close = devfs_ptm_close };
+static vfile_ops_t g_devfs_ptm_ops = {
+    .read = devfs_ptm_read, .write = devfs_ptm_write, .ioctl = devfs_ptm_ioctl,
+    .poll = devfs_ptm_poll, .poll_sources = pty_master_poll_sources,
+    .poll_sources_fixed = true, .close = devfs_ptm_close,
+};
 
 static int devfs_pts_read(vfile_t *vf, char *buf, size_t count) {
     int idx = (int)(intptr_t)vf->priv;

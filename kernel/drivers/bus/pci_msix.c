@@ -15,6 +15,7 @@
  */
 #include "drivers/core/driver_core.h"
 #include "drivers/core/driver_hwapi.h"
+#include "drivers/core/irq_limits.h"
 #include "drivers/bus/pci_bus.h"
 #include "drivers/bus/pci_msix.h"
 #include "core/errno.h"
@@ -32,9 +33,7 @@
 typedef struct pci_msix_state {
     struct pci_msix_state *next;
     device_t *dev;
-    uint8_t  table_size;
-    uint8_t  table_bir;
-    uint32_t table_offset;
+    uint16_t table_size;
     uintptr_t table;          /* kernel address of entry 0 */
     unsigned programed;       /* entries written by pci_msix_program_vector() */
     /* Per-entry destination.  Index and vector are recorded here rather than
@@ -47,6 +46,39 @@ typedef struct pci_msix_state {
 
 static pci_msix_state_t *g_msix;
 static mutex_t g_msix_lock = MUTEX_INIT;
+
+/* irq_disable() may run in interrupt context. Keep its mask independent
+ * of the driver's mask so it cannot re-enable an entry during migration. */
+typedef struct {
+    volatile uint32_t *ctrl;
+    int table_mask, irq_mask;
+} msix_irq_mask_t;
+
+static msix_irq_mask_t irq_masks[PLATFORM_IRQ_MAX_LINES];
+static spinlock_t irq_mask_lock = SPINLOCK_INIT;
+
+static void msix_apply_mask(msix_irq_mask_t *route)
+{
+    uint32_t control = readl(route->ctrl);
+    if (route->table_mask || route->irq_mask)
+        control |= PCI_MSIX_ENTRY_MASK;
+    else
+        control &= ~PCI_MSIX_ENTRY_MASK;
+    writel(control, route->ctrl);
+}
+
+void pci_msix_mask_irq(uint32_t vector, int masked)
+{
+    if (vector >= PLATFORM_IRQ_MAX_LINES)
+        return;
+    uint64_t flags = spin_lock_irqsave(&irq_mask_lock);
+    msix_irq_mask_t *route = &irq_masks[vector];
+    if (route->ctrl) {
+        route->irq_mask = masked;
+        msix_apply_mask(route);
+    }
+    spin_unlock_irqrestore(&irq_mask_lock, flags);
+}
 
 /* IRQ-vector ownership is separate from the table state: a driver may call
  * pci_msix_disable() before remove returns, and the bus cleanup must still
@@ -99,53 +131,19 @@ int pci_msix_capability(const device_t *dev, pci_msix_info_t *out)
     if (!offset)
         return -ENODEV;
 
-    uint16_t control = pci_cfg_read16(dev, (uint32_t)offset +
-                                      PCI_MSIX_CAP_MESSAGE_CONTROL);
-    uint32_t message_addr_lo = pci_cfg_read32(dev, (uint32_t)offset +
-                                              PCI_MSIX_CAP_MESSAGE_ADDR_LO);
-    uint32_t vector_control = pci_cfg_read32(dev, (uint32_t)offset +
-                                             PCI_MSIX_CAP_VECTOR_CONTROL);
-    uint32_t pba_control = pci_cfg_read32(dev, (uint32_t)offset +
-                                          PCI_MSIX_CAP_PBA_CONTROL);
-
+    if (offset > 0xf4)
+        return -EOVERFLOW;
+    uint16_t control = pci_cfg_read16(dev, offset + PCI_MSIX_CAP_MESSAGE_CONTROL);
+    uint32_t table = pci_cfg_read32(dev, offset + PCI_MSIX_CAP_TABLE);
+    uint32_t pba = pci_cfg_read32(dev, offset + PCI_MSIX_CAP_PBA);
     out->cap_offset = offset;
-    out->table_size = (uint8_t)((control & PCI_MSIX_TABLE_SIZE_MASK) + 1U);
-    out->enabled    = (control & PCI_MSIX_ENABLE) ? 1 : 0;
-
-    /*
-     * The table's home is named in Vector Control: bits 3:1 the BAR, bits 31:12
-     * the offset within it.  That register is firmware-writable, and on a
-     * firmwareless boot it reads zero for every device -- which does not mean
-     * "the table is at BAR0+0", it means nobody wrote it down.
-     *
-     * The Message Address Lower field is the other place a device states the
-     * same thing, in the same BIR/offset encoding, and it is a device ROM field
-     * that no firmware touches.  A device whose firmware did program Vector
-     * Control is believed first, since that is the architecturally defined
-     * source; when it is silent we fall back to the field the device itself
-     * published.  Rejecting the all-zero case is what keeps a device that
-     * published neither from having its table programmed over BAR0, which for
-     * an I/O window would mean writing over live device registers.
-     */
-    if (vector_control != 0U) {
-        out->table_bir = (uint8_t)((vector_control >> PCI_MSIX_BIR_SHIFT) &
-                                   PCI_MSIX_BIR_MASK);
-        out->table_offset = (vector_control & PCI_MSIX_VC_OFFSET_MASK) <<
-                            PCI_MSIX_OFFSET_SHIFT;
-        out->from_vector_ctrl = 1;
-    } else {
-        out->table_bir = (uint8_t)((message_addr_lo >>
-                                    PCI_MSIX_LEGACY_BIR_SHIFT) &
-                                   PCI_MSIX_LEGACY_BIR_MASK);
-        out->table_offset = message_addr_lo & PCI_MSIX_LEGACY_OFFSET_MASK;
-        out->from_vector_ctrl = 0;
-    }
-    out->pba_bir    = (uint8_t)((pba_control >> PCI_MSIX_BIR_SHIFT) &
-                                PCI_MSIX_BIR_MASK);
-
-    /* A table of zero entries cannot exist -- the field is N-1 -- and a table
-     * larger than 2048 would run past the PBA the size field implies. */
-    if (out->table_size == 0)
+    out->enabled = !!(control & PCI_MSIX_ENABLE);
+    out->table_size = (control & PCI_MSIX_TABLE_SIZE_MASK) + 1U;
+    out->table_bir = table & PCI_MSIX_BIR_MASK;
+    out->table_offset = table & PCI_MSIX_OFFSET_MASK;
+    out->pba_bir = pba & PCI_MSIX_BIR_MASK;
+    out->pba_offset = pba & PCI_MSIX_OFFSET_MASK;
+    if (out->table_bir >= 6 || out->pba_bir >= 6)
         return -EINVAL;
     return 0;
 }
@@ -192,6 +190,14 @@ static void msix_control_write(const device_t *dev, uint8_t offset,
                     control);
 }
 
+static int msix_bar_contains(device_t *dev, unsigned bar, uint32_t offset,
+                             unsigned bytes)
+{
+    resource_t *res = pci_get_bar_resource(dev, bar);
+    return res && res->type == RES_MMIO && res->end >= res->start &&
+           (uint64_t)offset + bytes - 1 <= res->end - res->start;
+}
+
 int pci_msix_enable(device_t *dev, unsigned vectors)
 {
     pci_msix_info_t info;
@@ -211,20 +217,12 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
         return -EINVAL;
     }
 
-    /* Neither field names a table: there is nothing to program.  Saying so is
-     * the honest answer -- guessing BIR 0 here would write entries over
-     * whatever BAR0 happens to hold. */
-    if (info.table_bir == 0 && info.table_offset == 0) {
-        klog_event(KLOG_INFO, "MSI-X", "%s: capability names no table (Vector Control and "
-                   "Message Address Low both read zero); keeping the legacy "
-                   "interrupt path\n", dev->name);
-        return -EOPNOTSUPP;
-    }
-
-    resource_t *res = pci_get_bar_resource(dev, info.table_bir);
-    if (!res) {
-        klog_event(KLOG_ERR, "MSI-X", "%s: table BIR %u is not an assigned memory BAR\n",
-                   dev->name, info.table_bir);
+    if (!msix_bar_contains(dev, info.table_bir, info.table_offset,
+                           info.table_size * PCI_MSIX_ENTRY_SIZE) ||
+        !msix_bar_contains(dev, info.pba_bir, info.pba_offset,
+                           PCI_MSIX_PBA_WORDS(info.table_size) * 8U)) {
+        klog_event(KLOG_ERR, "MSI-X", "%s: table or PBA outside assigned MMIO BAR\n",
+                   dev->name);
         return -EINVAL;
     }
 
@@ -239,6 +237,11 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
         return -ENOMEM;
     }
 
+    if (st->table) {
+        mutex_unlock(&g_msix_lock);
+        return -EBUSY;
+    }
+
     /* Quiesce before touching anything: clearing Enable while a change is
      * half-written is exactly how a device ends up posting a message with a
      * stale data value. */
@@ -251,12 +254,9 @@ int pci_msix_enable(device_t *dev, unsigned vectors)
     mutex_unlock(&g_msix_lock);
 
     klog_event(KLOG_INFO, "MSI-X", "%s: capability at 0x%02x, table %u entries in BAR%u+0x%x "
-               "(%s, pba BAR%u), %u requested\n",
+               "(PBA BAR%u+0x%x), %u requested\n",
                dev->name, info.cap_offset, info.table_size, info.table_bir,
-               info.table_offset,
-               info.from_vector_ctrl ? "Vector Control"
-                                     : "Message Address Low",
-               info.pba_bir, vectors);
+               info.table_offset, info.pba_bir, info.pba_offset, vectors);
     return 0;
 }
 
@@ -264,7 +264,7 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
 {
     mutex_lock(&g_msix_lock);
     pci_msix_state_t *st = msix_state_locked(dev, 0);
-    if (!st || !st->table || index >= st->table_size) {
+    if (!st || !st->table || index >= st->table_size || vector >= PLATFORM_IRQ_MAX_LINES) {
         mutex_unlock(&g_msix_lock);
         return -EINVAL;
     }
@@ -280,9 +280,20 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
     volatile uint32_t *entry = (volatile uint32_t *)
         (st->table + (uintptr_t)index * 16U);
 
-    /* The local controller entry has to be armed before the device can post a
-     * message for this vector, and it starts masked for the same reason the
-     * table entry does: request_irq() is what unmasks either. */
+    /* Table bindings stay stable until disable, including for hard-IRQ
+     * mask operations which cannot take the device lifecycle mutex. */
+    if (irq_masks[vector].ctrl) {
+        mutex_unlock(&g_msix_lock);
+        return -EBUSY;
+    }
+    if (index < st->programed) {
+        uint32_t previous = readl(&entry[2]);
+        if (previous < PLATFORM_IRQ_MAX_LINES && irq_masks[previous].ctrl == &entry[3]) {
+            mutex_unlock(&g_msix_lock);
+            return -EBUSY;
+        }
+    }
+
     r = arch_msix_vector_setup(vector, PCI_MSIX_CPU_BOOT, 1);
     if (r) {
         mutex_unlock(&g_msix_lock);
@@ -292,7 +303,7 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
     writel(addr_lo, (volatile void *)&entry[0]);
     writel(addr_hi, (volatile void *)&entry[1]);
     writel(vector, (volatile void *)&entry[2]);
-    writel(PCI_MSIX_ENTRY_MASK, (volatile void *)&entry[3]);
+    writel(entry[3] | PCI_MSIX_ENTRY_MASK, (volatile void *)&entry[3]);
 
     /* Read the entry back before believing it.  Writing to the wrong window is
      * the failure this whole layer exists to prevent, and it is silent: a
@@ -300,7 +311,7 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
      * whose BAR is a different register file is now corrupt.  The message
      * fields are what decide delivery, so those are the ones checked here. */
     if (entry[0] != addr_lo || entry[1] != addr_hi || entry[2] != vector ||
-        (entry[3] & ((uint32_t)PCI_MSIX_BIR_MASK << PCI_MSIX_BIR_SHIFT))) {
+        !(entry[3] & PCI_MSIX_ENTRY_MASK)) {
         klog_event(KLOG_ERR, "MSI-X", "%s: entry %u read back %08x %08x %08x %08x after "
                    "writing %08x %08x %08x %08x; this window is not an MSI-X "
                    "table\n",
@@ -310,6 +321,9 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
         return -EIO;
     }
 
+    uint64_t flags = spin_lock_irqsave(&irq_mask_lock);
+    irq_masks[vector] = (msix_irq_mask_t){ .ctrl = &entry[3], .table_mask = 1 };
+    spin_unlock_irqrestore(&irq_mask_lock, flags);
     if (index >= st->programed)
         st->programed = index + 1U;
     if (index < PCI_MSIX_AFFINITY_VECTORS) {
@@ -320,25 +334,24 @@ int pci_msix_program_vector(device_t *dev, unsigned index, uint32_t vector)
     return 0;
 }
 
-static void msix_set_vector_mask_state(pci_msix_state_t *st, unsigned index,
-                                       int masked)
+/* Return the previous table mask, independent of IRQ-line gating. */
+static int msix_set_vector_mask_state(pci_msix_state_t *st, unsigned index,
+                                      int masked)
 {
-    if (!st || !st->table || index >= st->table_size)
-        return;
-
-    volatile uint32_t *ctrl = (volatile uint32_t *)
-        (st->table + (uintptr_t)index * 16U + PCI_MSIX_ENTRY_CTRL);
-    uint32_t value = *ctrl;
-    /* BIR lives in Vector Control when the capability is read through the
-     * offset form; a programmed entry uses BIR 0 because the table pointer in
-     * the capability already selected the BAR.  Clear it explicitly so a
-     * read-modify-write cannot inherit one from a previous owner. */
-    value &= ~((uint32_t)PCI_MSIX_BIR_MASK << PCI_MSIX_BIR_SHIFT);
-    if (masked)
-        value |= PCI_MSIX_ENTRY_MASK;
-    else
-        value &= ~(uint32_t)PCI_MSIX_ENTRY_MASK;
-    *ctrl = value;
+    if (!st || !st->table || index >= st->programed)
+        return 1;
+    volatile uint32_t *entry = (volatile uint32_t *)
+        (st->table + (uintptr_t)index * PCI_MSIX_ENTRY_SIZE);
+    uint32_t vector = readl(&entry[2]);
+    int previous = 1;
+    uint64_t flags = spin_lock_irqsave(&irq_mask_lock);
+    if (vector < PLATFORM_IRQ_MAX_LINES && irq_masks[vector].ctrl == &entry[3]) {
+        previous = irq_masks[vector].table_mask;
+        irq_masks[vector].table_mask = masked;
+        msix_apply_mask(&irq_masks[vector]);
+    }
+    spin_unlock_irqrestore(&irq_mask_lock, flags);
+    return previous;
 }
 
 void pci_msix_set_vector_mask(device_t *dev, unsigned index, int masked)
@@ -362,13 +375,7 @@ int pci_msix_commit(device_t *dev)
         return -EINVAL;
     }
 
-    msix_control_write(dev, info.cap_offset,
-                       PCI_MSIX_ENABLE, PCI_MSIX_FUNCTION_MASK);
-    /* Enable is the last thing set, so every entry is already unmasked by the
-     * time this runs.  Reading the control words back proves the table is live
-     * rather than a window the device ignores -- and a device that reports a
-     * mask bit still set is one that would swallow messages the handlers are
-     * ready for, which is a failure worth catching before it costs a hang. */
+    /* Verify each queue is ready before allowing delivery. */
     for (unsigned i = 0; i < st->programed; i++) {
         volatile uint32_t *ctrl = (volatile uint32_t *)
             (st->table + (uintptr_t)i * PCI_MSIX_ENTRY_SIZE + PCI_MSIX_ENTRY_CTRL);
@@ -380,6 +387,8 @@ int pci_msix_commit(device_t *dev)
             return -EIO;
         }
     }
+    msix_control_write(dev, info.cap_offset,
+                       PCI_MSIX_ENABLE, PCI_MSIX_FUNCTION_MASK);
     klog_event(KLOG_INFO, "MSI-X", "%s: enabled, %u vector(s) armed\n", dev->name,
                st->programed);
     mutex_unlock(&g_msix_lock);
@@ -393,15 +402,22 @@ void pci_msix_disable(device_t *dev)
      * cleared when st is NULL.  Mask the whole function first, then clear
      * Enable; a message posted between the two would otherwise land on a
      * vector with no owner. */
+    mutex_lock(&g_msix_lock);
     pci_msix_info_t info;
     if (pci_msix_capability(dev, &info) == 0)
         msix_control_write(dev, info.cap_offset,
                            PCI_MSIX_FUNCTION_MASK, PCI_MSIX_ENABLE);
-    mutex_lock(&g_msix_lock);
     pci_msix_state_t *st = msix_state_locked(dev, 0);
     if (st) {
         for (unsigned i = 0; i < st->programed && i < st->table_size; i++)
             msix_set_vector_mask_state(st, i, 1);
+        uint64_t flags = spin_lock_irqsave(&irq_mask_lock);
+        for (unsigned i = 0; i < PLATFORM_IRQ_MAX_LINES; ++i) {
+            uintptr_t ctrl = (uintptr_t)irq_masks[i].ctrl;
+            if (ctrl >= st->table && ctrl - st->table < st->table_size * PCI_MSIX_ENTRY_SIZE)
+                irq_masks[i] = (msix_irq_mask_t){0};
+        }
+        spin_unlock_irqrestore(&irq_mask_lock, flags);
         msix_state_remove_locked(dev);
     }
     mutex_unlock(&g_msix_lock);
@@ -518,11 +534,6 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
     if (from_cpu == cpu)
         return 0;
 
-    /* Before the platform hook, which is itself side-effecting: it masks the
-     * vector's entry on the target CPU.  Validating the index only afterwards
-     * would leave that entry masked on a CPU this call then refuses to touch,
-     * and the caller has no way to learn the side effect happened.  Same
-     * ordering as pci_msix_set_all_affinity(). */
     if (cpu < 0 || cpu >= arch_irq_msix_cpu_count()) {
         kerr("[MSI-X] cpu %d is outside the 0..%d message-signalled window\n",
              cpu, arch_irq_msix_cpu_count() - 1);
@@ -543,13 +554,8 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
 
     volatile uint32_t *entry = (volatile uint32_t *)
         (st->table + (uintptr_t)index * PCI_MSIX_ENTRY_SIZE);
-    int was_unmasked = !(entry[3] & PCI_MSIX_ENTRY_MASK);
-
-    /* Mask before the address moves, not after: a message posted between the
-     * two writes would be aimed at a CPU whose controller entry is still
-     * masked, and a message into a masked vector is lost, not queued. */
-    if (was_unmasked)
-        msix_set_vector_mask_state(st, index, 1);
+    uint32_t old_lo = readl(&entry[0]), old_hi = readl(&entry[1]);
+    int was_unmasked = !msix_set_vector_mask_state(st, index, 1);
 
     writel(addr_lo, (volatile void *)&entry[0]);
     writel(addr_hi, (volatile void *)&entry[1]);
@@ -559,24 +565,11 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
         klog_event(KLOG_ERR, "MSI-X", "%s: entry %u took the new address for cpu %d as %08x "
                    "%08x instead of %08x %08x; the table is not writable\n",
                    dev->name, index, cpu, entry[0], entry[1], addr_lo, addr_hi);
-        /* The address never moved, so the entry still points at @from_cpu and
-         * the local entry that was masked above has to come back before the
-         * device is unmasked -- otherwise the rollback itself drops every
-         * message for this vector from now on.  This is the mirror of the
-         * success path below: arm the destination, then clear the device mask.
-         * Nothing else is touched, so st->target_cpu[index] stays @from_cpu
-         * and the caller sees exactly the state it started from. */
-        if (was_unmasked) {
-            int back = arch_msix_vector_setup(vector, from_cpu, 0);
-            if (back) {
-                klog_event(KLOG_ERR, "MSI-X", "%s: entry %u (vector %u) was masked for the "
-                           "rewrite and the old cpu %d entry could not be re-armed "
-                           "(%d); the vector stays masked\n",
-                           dev->name, index, vector, from_cpu, back);
-            } else {
-                msix_set_vector_mask_state(st, index, 0);
-            }
-        }
+        writel(old_lo, &entry[0]);
+        writel(old_hi, &entry[1]);
+        if (entry[0] == old_lo && entry[1] == old_hi && was_unmasked &&
+            !arch_msix_vector_setup(vector, from_cpu, 0))
+            msix_set_vector_mask_state(st, index, 0);
         return -EIO;
     }
 
@@ -593,9 +586,6 @@ static int msix_set_affinity_locked(pci_msix_state_t *st, unsigned index,
         msix_set_vector_mask_state(st, index, 0);
     }
 
-    /* The vector may only be left behind on the CPU it used to point at:
-     * request_irq() unmasked that CPU's local entry when the handler was
-     * registered, and nothing else will ever mask it again. */
     (void)arch_msix_vector_setup(vector, from_cpu, 1);
 
     st->target_cpu[index] = (int16_t)cpu;
@@ -654,7 +644,9 @@ unsigned pci_msix_affinity_snapshot(pci_msix_affinity_entry_t *out,
         for (unsigned index = 0; index < st->programed &&
                                 index < PCI_MSIX_AFFINITY_VECTORS; index++) {
             if (total < max && out) {
-                out[total].name   = st->dev->name;
+                const char *name = st->dev->name ? st->dev->name : "";
+                strncpy(out[total].name, name, sizeof(out[total].name) - 1);
+                out[total].name[sizeof(out[total].name) - 1] = '\0';
                 out[total].index  = index;
                 out[total].vector = st->vector[index];
                 out[total].cpu    = st->target_cpu[index];

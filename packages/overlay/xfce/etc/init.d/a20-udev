@@ -10,10 +10,30 @@ output_log="/var/log/a20/udev-startup.log"
 error_log="/var/log/a20/udev-startup.log"
 retry="TERM/5/KILL/2"
 depend() { need a20-platform; }
+# libinput reads the udev database for the boot-time input devices. Other
+# coldplug events can finish while seatd and the desktop start.
+input_devices_initialized() {
+    local event devnum
+    for event in /sys/class/input/event*; do
+        [ -r "$event/dev" ] || continue
+        read -r devnum < "$event/dev" || return 1
+        [ -e "/run/udev/data/c$devnum" ] || return 1
+    done
+    return 0
+}
+
 start_post() {
     local i=0
     while [ ! -e /run/udev/control ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
     [ -e /run/udev/control ] || return 1
-    udevadm trigger --action=add
-    timeout 5 udevadm settle || true
+    udevadm trigger --action=add || return 1
+    i=0
+    while ! input_devices_initialized; do
+        if [ "$i" -ge 50 ]; then
+            ewarn "Input coldplug is still in progress"
+            break
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
 }

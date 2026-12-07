@@ -26,6 +26,7 @@
 #define AHCI_TRANSFER_SECTORS   128U
 #define AHCI_TRANSFER_BYTES     (AHCI_TRANSFER_SECTORS * AHCI_SECTOR_SIZE)
 #define AHCI_TIMEOUT_MS         5000U
+#define AHCI_EMPTY_DEBOUNCE_MS  300U
 
 #define AHCI_CAP                0x00U
 #define AHCI_GHC                0x04U
@@ -609,12 +610,19 @@ static int ahci_claim_irq(device_t *dev, ahci_port_t *port, int intx_irq)
     return -1;
 }
 
-static int ahci_wait_link(ahci_port_t *port) {
-    uint32_t ssts = 0;
+static int ahci_wait_link(ahci_port_t *port, int saw_device) {
+    /* Allow PHY recovery after COMRESET. Only shorten the probe if DET
+     * consistently reports no device. Once a device has signalled presence,
+     * allow the full negotiation timeout, even if DET briefly drops to 0.
+     * The caller also preserves the budget for firmware-managed PHYs. */
     for (unsigned ms = 0; ms < AHCI_TIMEOUT_MS; ms++) {
-        ssts = ahci_read(port, AHCI_PXSSTS);
-        if ((ssts & 0x0FU) == 3U)
+        uint32_t det = ahci_read(port, AHCI_PXSSTS) & 0x0FU;
+        if (det == 3U)
             return 1;
+        if (det != 0)
+            saw_device = 1;
+        if (!saw_device && ms >= AHCI_EMPTY_DEBOUNCE_MS)
+            return 0;
         mdelay(1);
     }
     /* Task-file status is not reliable until the command engine and receive
@@ -785,9 +793,11 @@ static int ahci_probe_common(device_t *dev, int irq, uint32_t flags,
             continue;
         port->port_no = n;
         port->regs = port->host_regs + AHCI_PORT_BASE + n * AHCI_PORT_STRIDE;
+        /* COMRESET may temporarily hide a device seen by firmware. */
+        uint32_t initial_ssts = ahci_read(port, AHCI_PXSSTS);
         if (preserve_firmware_link) {
             printf("[AHCI] port %u firmware state ssts=%x sctl=%x tfd=%x\n",
-                   n, ahci_read(port, AHCI_PXSSTS),
+                   n, initial_ssts,
                    ahci_read(port, AHCI_PXSCTL),
                    ahci_read(port, AHCI_PXTFD));
         } else {
@@ -795,7 +805,7 @@ static int ahci_probe_common(device_t *dev, int irq, uint32_t flags,
             mdelay(1);
             ahci_write(port, AHCI_PXSCTL, 0x300U);
         }
-        if (ahci_wait_link(port))
+        if (ahci_wait_link(port, preserve_firmware_link || (initial_ssts & 0x0fU)))
             break;
         printf("[AHCI] port %u unavailable ssts=%x tfd=%x\n", n,
                ahci_read(port, AHCI_PXSSTS), ahci_read(port, AHCI_PXTFD));

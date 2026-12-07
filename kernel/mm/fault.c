@@ -266,6 +266,7 @@ int mm_shared_file_fault(mm_struct_t *mm, mm_seg_t *vma, uint64_t page_va,
     }
 
     if (!page_cache_is_uptodate(pcp)) {
+        page_cache_join_readahead(vf, pcp);
         int rc = page_cache_fill_vfile_page(vf, pcp);
         if (rc < 0) {
             kerr("[SHFAULT] fill failed pid=%d va=0x%lx fd=%d idx=%lu\n",
@@ -984,6 +985,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
                     return -1;
                 }
                 if (!page_cache_is_uptodate(pcp)) {
+                    page_cache_join_readahead(vf, pcp);
                     int rc = page_cache_fill_vfile_page(vf, pcp);
                     if (rc < 0) {
                         page_cache_put(pcp);
@@ -1431,6 +1433,8 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
         return -1;
     }
 
+    page_cache_join_readahead(vf, window[0]);
+
     /* Read-only private mappings may populate a forward window. Canonical
      * cache frames remain COW; eager-copy architectures retain private copies. */
     if (fault_around && vf->vnode->ops->readpages && vma_end > page_va) {
@@ -1439,15 +1443,18 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
         uint64_t limit = vma_pages < file_pages ? vma_pages : file_pages;
         if (limit > (uint64_t)fault_around)
             limit = (uint64_t)fault_around;
+        /* A cache hit can install neighbouring resident PTEs immediately.
+         * Leave cold neighbours to the reader or its readahead worker. */
+        bool resident_only = page_cache_is_uptodate(window[0]);
         for (uint64_t i = 1; i < limit; i++) {
             page_cache_page_t *ahead = page_cache_get(
                 vf->vnode, file_pos / PAGE_SIZE + i,
-                i < PAGE_CACHE_FAULT_AROUND_PAGES);
+                !resident_only && i < PAGE_CACHE_FAULT_AROUND_PAGES);
             if (!ahead)
                 break;
             /* Extend only across resident pages; do not increase the I/O
              * or allocation window for isolated accesses to a cold file. */
-            if (i >= PAGE_CACHE_FAULT_AROUND_PAGES &&
+            if ((resident_only || i >= PAGE_CACHE_FAULT_AROUND_PAGES) &&
                 !page_cache_is_uptodate(ahead)) {
                 page_cache_put(ahead);
                 break;

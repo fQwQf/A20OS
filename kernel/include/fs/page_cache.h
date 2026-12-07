@@ -127,6 +127,9 @@ void page_cache_truncate(vnode_t *vn, uint64_t new_size);
 size_t page_cache_drop_clean(void);
 void page_cache_get_stats(page_cache_stats_t *stats);
 
+/* Satisfy a cold fault from a covering explicit hint, if one is queued. */
+void page_cache_join_readahead(vfile_t *vf, page_cache_page_t *page);
+
 /* Prefetch the page range [start_byte, start_byte + count) for @vf into the
  * page cache.  Existing/uptodate pages are left alone; missing pages are
  * filled.  Returns 0 on success or a negative errno.  Used by readahead(2). */

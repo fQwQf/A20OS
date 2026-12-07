@@ -46,6 +46,9 @@ const _: () = {
     assert!(core::mem::offset_of!(MqMessage, size) == if usize::BITS == 64 { 16 } else { 8 });
 };
 
+/* C wait queues contain 64-bit fields even on ILP32. */
+const MECHANISM_WORDS: usize = if usize::BITS == 64 { 34 } else { 25 };
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct MqQueue {
@@ -69,7 +72,7 @@ pub struct MqQueue {
     uid: u32,
     gid: u32,
     mode: u32,
-    _mechanisms: [usize; if usize::BITS == 64 { 34 } else { 50 }],
+    _mechanisms: [u64; MECHANISM_WORDS],
 }
 
 const _: () = {
@@ -80,6 +83,7 @@ const _: () = {
     assert!(core::mem::offset_of!(MqQueue, notify_sig) == if usize::BITS == 64 { 328 } else { 320 });
     assert!(core::mem::offset_of!(MqQueue, notify_pid) == if usize::BITS == 64 { 336 } else { 328 });
     assert!(core::mem::offset_of!(MqQueue, notify_pending) == if usize::BITS == 64 { 340 } else { 332 });
+    assert!(core::mem::offset_of!(MqQueue, _mechanisms) == if usize::BITS == 64 { 360 } else { 352 });
     assert!(core::mem::size_of::<MqQueue>() == if usize::BITS == 64 { 632 } else { 552 });
 };
 
@@ -682,7 +686,7 @@ mod tests {
             uid: 0,
             gid: 0,
             mode: 0o666,
-            _mechanisms: [0; if usize::BITS == 64 { 34 } else { 45 }],
+            _mechanisms: [0; MECHANISM_WORDS],
         }
     }
 

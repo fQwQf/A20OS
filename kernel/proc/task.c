@@ -93,6 +93,9 @@ task_t *proc_task_alloc_storage(void)
 #endif
     spin_init(&t->eevdf_deadline_lock);
     spin_init(&t->jobctl_lock);
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+    wait_queue_init(&t->pidfd_waiters);
+#endif
     return t;
 }
 
@@ -114,6 +117,9 @@ void proc_task_init_idle_state(task_t *t, unsigned cpu)
 #endif
     spin_init(&t->eevdf_deadline_lock);
     spin_init(&t->jobctl_lock);
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+    wait_queue_init(&t->pidfd_waiters);
+#endif
     refcount_set(&t->refs, 1);
     proc_lifetime_note_task_init(0);
     t->destroy_started = 0;

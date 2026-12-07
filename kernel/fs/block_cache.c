@@ -315,6 +315,17 @@ void bcache_hold_page(bcache_t *bc, uint64_t page_no)
     spin_unlock_irqrestore(&bc->lock, flags);
 }
 
+bool bcache_page_is_held(bcache_t *bc, uint64_t page_no)
+{
+    uint64_t flags = spin_lock_irqsave(&bc->lock);
+    uint64_t bucket_flags = pcache_bucket_lock_irqsave(bc, page_no);
+    pcache_entry_t *page = pcache_find_locked(bc, page_no);
+    bool held = page && page->held;
+    pcache_bucket_unlock_irqrestore(bc, page_no, bucket_flags);
+    spin_unlock_irqrestore(&bc->lock, flags);
+    return held;
+}
+
 void bcache_release_holds(bcache_t *bc)
 {
     if (!bc)

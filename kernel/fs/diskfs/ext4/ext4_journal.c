@@ -3,8 +3,8 @@
 #include "fs/block_cache.h"
 #include "mm/slab.h"
 #include "core/bootargs.h"
+#include "core/defs.h"
 #include "core/errno.h"
-#include "core/panic.h"
 #include "core/klog.h"
 #include "core/string.h"
 #include "core/stdio.h"
@@ -19,11 +19,9 @@
  * EXT4_FEATURE_INCOMPAT_RECOVER.  Unknown JBD2 formats are rejected instead of
  * being mounted unsafely.
  *
- * Writing: ordered mode.  File data is never copied into the log; it is forced
- * home first, and the metadata naming it is only allowed to follow a durable
- * commit block.  The ordering itself is enforced one level down, by holding the
- * affected cache pages (bcache_hold_page) so that no generic sync can write
- * metadata home while its transaction is still in flight.
+ * Writing: ordered data and log payloads reach stable storage before the
+ * commit record. A recycled journal target keeps its cache hold and its
+ * current data is logged until checkpoint retires the replayable prefix.
  */
 
 #define JBD2_MAGIC_NUMBER             0xc03b3998U
@@ -144,8 +142,6 @@ enum jbd2_target_kind {
     JBD2_METADATA_TIMESTAMP,
 };
 
-#define JBD2_CHECKPOINT_LOG_BUDGET 128U
-
 struct ext4_journal {
     jbd2_t     j;
     mutex_t    lock;
@@ -167,7 +163,7 @@ struct ext4_journal {
     uint32_t   live_blocks;
     uint32_t   checkpoint_limit;
     bool       has_data_metadata;
-    bool       has_movable_metadata;
+    bool       has_movable_metadata; /* spans commits until checkpoint */
     int        enabled;
     /* Log block the next transaction starts at.  Kept apart from j.start,
      * which is the *on-disk* pointer that recovery reads: while a transaction
@@ -1078,9 +1074,12 @@ static void jbd2_crash_point(ext4_journal_t *ej, const char *point)
         blocks = ej->last_commit_blocks;
     printf("[EXT4/JBD2] CRASH-INJECT %s blocks=%u sequence=%u\n", point,
            blocks, ej->j.sequence);
-    /* panic() halts without touching the block cache or syncing a filesystem,
-     * so the image is left exactly as the last successful flush made it. */
-    panic("a20.journal_crash=%s", point);
+    /* The panic logger can write to disk. Stop at this durability boundary
+     * without adding a crash record or invoking filesystem shutdown. */
+    arch_local_irq_disable();
+    firmware_shutdown();
+    for (;;)
+        arch_halt();
 }
 
 static int jbd2_physical_block(jbd2_t *j, uint32_t logical, uint64_t *out)
@@ -1133,7 +1132,7 @@ static void jbd2_metadata_checksum_put(jbd2_t *j, uint8_t *block)
              ext4_crc32c(j->checksum_seed, block, j->block_size));
 }
 
-/* Pull one metadata block's current image out of the block cache.  It is
+/* Pull one held block's current image out of the block cache.  It is
  * resident and dirty -- ext4_meta_write() put it there and the hold keeps it
  * from being evicted -- so this is the post-transaction content, which is
  * exactly what a replay has to reproduce. */
@@ -1245,6 +1244,43 @@ static int jbd2_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
     return ret;
 }
 
+/* Ordered data normally goes straight to its home block. A block that
+ * was directory or extent metadata may have been freed and reused while
+ * its older image is still replayable. The checkpoint holds that block
+ * in cache. Log its new contents in the transaction that supersedes it.
+ * The journal lock covers both the hold lookup and the data write so a
+ * commit cannot snapshot an earlier image and acknowledge the new data. */
+int ext4_journal_write_data(ext4_sb_info_t *fs, uint64_t offset,
+                            const void *buf, size_t len)
+{
+    ext4_journal_t *ej = fs->journal;
+    if (!ej || !ej->enabled || !len)
+        return bcache_write_bytes(fs->bc, offset, buf, len);
+    uint64_t end;
+    if (__builtin_add_overflow(offset, (uint64_t)len - 1, &end))
+        return -EINVAL;
+    mutex_lock(&ej->lock);
+    int ret = -EIO;
+    if (jbd2_txn_phase(ej) != JBD2_TXN_COLLECTING ||
+        ej->checkpoint != JBD2_CHECKPOINT_IDLE)
+        goto out;
+    if (ej->has_movable_metadata) {
+        for (uint64_t block = offset / PCACHE_PAGE_SIZE;
+             block <= end / PCACHE_PAGE_SIZE; block++) {
+            if (!bcache_page_is_held(fs->bc, block))
+                continue;
+            ret = jbd2_record_block(ej, block);
+            if (ret < 0)
+                goto out;
+            ej->has_data_metadata = true;
+        }
+    }
+    ret = bcache_write_bytes(fs->bc, offset, buf, len);
+out:
+    mutex_unlock(&ej->lock);
+    return ret;
+}
+
 int ext4_journal_meta_write(ext4_sb_info_t *fs, uint64_t byte_off,
                             const void *buf, size_t len)
 {
@@ -1326,6 +1362,10 @@ static int jbd2_format_descriptor(ext4_journal_t *ej, uint8_t *descriptor,
         int ret = jbd2_metadata_image(ej, target, image);
         if (ret < 0)
             return ret;
+        if (get_be32(image) == JBD2_MAGIC_NUMBER) {
+            put_be32(image, 0);
+            flags |= JBD2_FLAG_ESCAPE;
+        }
         put_be32(block + offset, (uint32_t)target);
         put_be32(block + offset + 4, flags);
         put_be32(block + offset + 8, (uint32_t)(target >> 32));
@@ -1378,10 +1418,12 @@ static int jbd2_write_transaction_data(ext4_journal_t *ej, uint32_t first_log,
                 ret = -EIO;
                 goto out;
             }
-            ret = jbd2_metadata_image(ej, target,
-                                      buffer + count * j->block_size);
+            uint8_t *image = buffer + count * j->block_size;
+            ret = jbd2_metadata_image(ej, target, image);
             if (ret < 0)
                 goto out;
+            if (get_be32(image) == JBD2_MAGIC_NUMBER)
+                put_be32(image, 0);
             count++;
             i++;
             uint32_t previous = logical;
@@ -1589,11 +1631,8 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
                "mount a filesystem whose log we cannot read\n", ret);
         goto fail;
     }
-    /* The writer keeps at most one transaction in flight and checkpoints it
-     * before returning, so an empty log is the only state it can resume from.
-     * EXT4_FEATURE_INCOMPAT_RECOVER is set before the log is touched and
-     * cleared after the checkpoint, so a non-empty log here means the image
-     * arrived damaged -- mount it read-only rather than writing on top. */
+    /* Recovery runs before the writer opens. A nonempty log here must
+     * not be overwritten by a newly initialized transaction. */
     if (ej->j.start) {
         kerr("[EXT4/JBD2] journal not empty at mount (start=%u) with no "
                "recover flag; refusing to mount\n", ej->j.start);
@@ -1616,7 +1655,15 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
         ret = -EINVAL;
         goto fail;
     }
-    uint32_t budget = ring - 2;
+    /* Bound both recovery work and cache pins. The largest admitted
+     * transaction must still fit after the longest retained prefix,
+     * including its descriptors, commit record and one unused slot. */
+    uint32_t reserve = 2 * (ej->tags_per_descriptor + 2);
+    if (fs->bc->page_pool_size > (int)reserve && ring > reserve) {
+        uint32_t cache_budget = (uint32_t)fs->bc->page_pool_size / 8;
+        ej->checkpoint_limit = MIN(ring / 8, cache_budget);
+    }
+    uint32_t budget = ring - 2 - ej->checkpoint_limit;
     ej->max_payload = (uint64_t)budget * ej->tags_per_descriptor /
                       (ej->tags_per_descriptor + 1);
     if (!ej->max_payload) {
@@ -1641,16 +1688,6 @@ int ext4_journal_open(ext4_sb_info_t *fs, const void *disk_sb_ptr)
     ej->tx = tx;
     ej->tx_capacity = ej->max_payload;
 #endif
-    /* Leave room for the next maximum-size transaction and one unused slot. */
-    uint32_t reserve = ej->tags_per_descriptor + 2;
-    if (ring > reserve)
-        ej->checkpoint_limit = ring - reserve;
-    if (ej->checkpoint_limit > JBD2_CHECKPOINT_LOG_BUDGET)
-        ej->checkpoint_limit = JBD2_CHECKPOINT_LOG_BUDGET;
-    if (fs->bc->page_pool_size <=
-        (int)(ej->tags_per_descriptor + ej->checkpoint_limit))
-        ej->checkpoint_limit = 0;
-
     ej->head = get_be32(ej->j.meta + JBD2_SB_HEAD_OFF);
     if (ej->head < ej->j.first || ej->head >= ej->j.maxlen)
         ej->head = ej->j.first;
@@ -1928,6 +1965,7 @@ static int jbd2_checkpoint_locked(ext4_journal_t *ej)
     if (ret < 0)
         return ret;
     ej->live_blocks = 0;
+    ej->has_movable_metadata = false;
     ej->checkpoint = JBD2_CHECKPOINT_IDLE;
     return 0;
 }
@@ -2065,13 +2103,10 @@ static int ext4_journal_commit_policy(ext4_sb_info_t *fs, bool closing)
         ret = jbd2_commit_log_locked(ej, count, trace_commit ? &ordered_ticks : NULL);
         if (ret < 0)
             goto out;
-        /* Movable metadata may later be freed and recycled as data. Retire
-         * those targets before admitting another transaction. Fixed
-         * metadata can be replayed as a prefix without overwriting data. */
-        checkpoint |= ej->has_movable_metadata ||
-                      ej->live_blocks >= ej->checkpoint_limit ||
+        /* Held home blocks may be written once for the whole committed
+         * prefix. Ordered writes to a recycled target re-log its image. */
+        checkpoint |= ej->live_blocks >= ej->checkpoint_limit ||
                       jbd2_crash_armed(ej, "post-checkpoint");
-        ej->has_movable_metadata = false;
         ej->has_data_metadata = false;
     }
     uint64_t log_done = trace_commit ? timer_get_ticks() : 0;

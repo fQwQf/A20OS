@@ -8,7 +8,7 @@
 #include "core/lock.h"
 #include "core/sync.h"
 #include "core/ioctl.h"
-#include "fs/vfs.h"
+#include "fs/readiness.h"
 #include "fs/devfs.h"
 #include "fs/fdtable.h"
 #include "fs/file.h"
@@ -525,6 +525,20 @@ void pty_hangup_wake(int idx, uint64_t expected_epoch) {
     spin_unlock_irqrestore(&pty->lock, flags);
     wait_queue_wake_all(&pty->slave_readers, 0, PROC_WAKE_EVENT);
     wait_queue_wake_all(&pty->master_readers, 0, PROC_WAKE_EVENT);
+}
+
+size_t pty_master_poll_sources(vfile_t *vf, short events,
+                               readiness_source_t *sources, size_t max)
+{
+    if (!vf || !sources || !max || (events & POLLOUT))
+        return 0;
+    int idx = (int)(intptr_t)vf->priv;
+    if (idx < 0 || idx >= MAX_PTYS)
+        return 0;
+    /* The referenced master pins the pair. Slave output, echo and slave
+     * close all signal master_readers. Write space has no such queue. */
+    sources[0] = (readiness_source_t){ .queue = &g_ptys[idx].master_readers };
+    return 1;
 }
 
 int pty_master_poll(int idx, short events) {

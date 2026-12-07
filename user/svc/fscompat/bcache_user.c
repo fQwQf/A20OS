@@ -222,6 +222,13 @@ void bcache_hold_page(bcache_t *bc, uint64_t page_no)
     (void)page_no;
 }
 
+bool bcache_page_is_held(bcache_t *bc, uint64_t page_no)
+{
+    (void)bc;
+    (void)page_no;
+    return false; /* Write-through adapter has no journal holds. */
+}
+
 void bcache_release_holds(bcache_t *bc)
 {
     (void)bc;

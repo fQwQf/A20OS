@@ -347,7 +347,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
     readiness_link_t *links = small_links;
     size_t link_cap = extra_count;
 
-    bool has_local = false;
+    uintptr_t local_interests = 0;
     bool fallback = false;
     bool sources_stable = true;
     bool plain_poll = count <= READINESS_INLINE_SLOTS && !extra_count;
@@ -364,7 +364,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
             /* The adapter holds this file through the entire wait. */
             slot->file = item->vfile;
         } else {
-            has_local = true;
+            local_interests |= fdtable_readiness_bit(item->fd);
             slot->file = fdtable_get_current_file_ref(item->fd);
         }
         if (!slot->file)
@@ -417,7 +417,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
         park_deadline = readiness_min_deadline(
             park_deadline, now + READINESS_FALLBACK_TICKS);
 
-    link_cap += has_local;
+    link_cap += local_interests != 0;
     if (link_cap > READINESS_INLINE_LINKS) {
         links = kcalloc(link_cap, sizeof(*links));
         if (!links) {
@@ -438,11 +438,11 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
 
     size_t linked = 0;
     wait_queue_t *fdtable_waiters =
-        has_local ? fdtable_current_readiness_queue() : NULL;
+        local_interests ? fdtable_current_readiness_queue() : NULL;
     if (fdtable_waiters) {
         links[linked].queue = fdtable_waiters;
         if (wait_queue_link(fdtable_waiters, &links[linked].entry,
-                            token, 0))
+                            token, local_interests))
             linked++;
     }
     for (size_t i = 0; i < count; i++) {
@@ -483,7 +483,7 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
             ready = -EINTR;
         else {
             ready = READINESS_RETRY;
-            requery = reason == PROC_WAKE_EVENT && !has_local;
+            requery = reason == PROC_WAKE_EVENT && !local_interests;
         }
     }
 

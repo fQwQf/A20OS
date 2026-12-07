@@ -2,6 +2,7 @@
 #define _FS_PROCFS_NODE_STATE_H
 
 #include "core/types.h"
+#include "drivers/bus/pci_msix_snapshot.h"
 
 /*
  * procfs node-table and content-plan state.
@@ -342,17 +343,10 @@ struct a20_map_raw {
     struct a20_map_ent ent[16];
 };
 
-struct a20_msix_ent {
-    char name[32];
-    uint32_t index;
-    uint32_t vector;
-    int32_t cpu;
-};
-
 struct a20_msix_raw {
     uint32_t total;
     uint32_t n;
-    struct a20_msix_ent ent[64];
+    pci_msix_affinity_entry_t ent[64];
 };
 
 struct a20_limits_raw {

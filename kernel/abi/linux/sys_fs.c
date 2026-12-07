@@ -1,5 +1,6 @@
 #include <limits.h>
 #include "syscall_impl.h"
+#include "sleep_abi.h"
 #include "abi/linux/ioctl.h"
 #include "security/envelope.h"
 #include "core/sync.h"
@@ -13,17 +14,9 @@
 #include "mm/slab.h"
 #include "proc/proc_internal.h"
 
-#define LINUX_POLL_WAIT_TICKS (MS_TO_TICKS(1) ? MS_TO_TICKS(1) : 1)
-#define LINUX_POLL_ACTIVE_YIELDS 2
 #define LINUX_MAX_RW_COUNT ((size_t)INT_MAX & ~((size_t)PAGE_SIZE - 1))
 
 static int linux_vfile_uses_shared_offset(vfile_t *vf);
-
-static uint64_t linux_poll_wait_quantum(void)
-{
-    uint64_t ticks = LINUX_POLL_WAIT_TICKS;
-    return ticks ? ticks : 1;
-}
 
 typedef struct {
     unsigned short ws_row;
@@ -31,32 +24,6 @@ typedef struct {
     unsigned short ws_xpixel;
     unsigned short ws_ypixel;
 } linux_winsize_t;
-
-static proc_wake_reason_t
-linux_poll_sleep_until(uint64_t deadline, int has_deadline, int yield_only)
-{
-    task_t *t = proc_current();
-    if (!t) {
-        proc_yield();
-        return PROC_WAKE_CANCEL;
-    }
-
-    if (yield_only) {
-        proc_yield();
-        return PROC_WAKE_EVENT;
-    }
-
-    uint64_t now = timer_get_ticks();
-    uint64_t wake = now + linux_poll_wait_quantum();
-    if (has_deadline && deadline < wake)
-        wake = deadline;
-    if (wake <= now) {
-        proc_yield();
-        return PROC_WAKE_TIMEOUT;
-    }
-
-    return proc_park_wait(PROC_WAIT_INTERRUPTIBLE, wake);
-}
 
 static int linux_poll_apply_sigmask(task_t *t, void *sigmask,
                                     signal_state_t **saved_ss,
@@ -959,7 +926,7 @@ int64_t sys_sendfile(int out_fd, int in_fd, long *off, size_t count) {
     return result;
 }
 
-int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsize) {
+int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsize, int time32) {
     if (nfds < 0) return -EINVAL;
     if (sigmask && sigsetsize != sizeof(uint64_t)) return -EINVAL;
     task_t *t = proc_current();
@@ -970,87 +937,26 @@ int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsi
         return mask_ret;
 #define PPOLL_RETURN(v) do { linux_poll_restore_sigmask(t, saved_ss, saved_blocked); return (v); } while (0)
 #define PPOLL_SIGNAL_RETURN(v) do { linux_poll_defer_sigmask_restore(t, saved_ss, saved_blocked); return (v); } while (0)
-    if (nfds == 0) {
-        if (tmo) {
-            uint64_t ts[2];
-            if (copy_from_user(ts, tmo, sizeof(ts)) < 0) PPOLL_RETURN(-EFAULT);
-            if ((int64_t)ts[0] < 0 || (int64_t)ts[1] < 0 ||
-                ts[1] >= 1000000000ULL) PPOLL_RETURN(-EINVAL);
-            uint64_t ticks = ts[0] * TICKS_PER_SEC + ts[1] * TICKS_PER_SEC / 1000000000ULL;
-            if ((ts[0] || ts[1]) && ticks == 0)
-                ticks = 1;
-            uint64_t until = timer_get_ticks() + (ticks ? ticks : 1);
-            while (timer_get_ticks() < until) {
-                if (signal_task_has_unblocked(t)) PPOLL_SIGNAL_RETURN(-ERESTARTSYS);
-                if (linux_poll_sleep_until(until, 1, 0) ==
-                    PROC_WAKE_TIMEOUT_CAPACITY)
-                    PPOLL_RETURN(-EAGAIN);
-            }
-            if (signal_task_has_unblocked(t)) PPOLL_SIGNAL_RETURN(-ERESTARTSYS);
-            PPOLL_RETURN(0);
-        }
-        for (;;) {
-            if (signal_task_has_unblocked(t)) PPOLL_SIGNAL_RETURN(-ERESTARTSYS);
-            (void)linux_poll_sleep_until(0, 0, 0);
-        }
-    }
-    if (!fds) PPOLL_RETURN(-EFAULT);
-
-    uint64_t timeout_ticks = 0;
-    int has_timeout = tmo != NULL;
+    uint64_t deadline = 0;
     if (tmo) {
         uint64_t ts[2];
-        if (copy_from_user(ts, tmo, sizeof(ts)) < 0) PPOLL_RETURN(-EFAULT);
-        if ((int64_t)ts[0] < 0 || (int64_t)ts[1] < 0 ||
-            ts[1] >= 1000000000ULL) PPOLL_RETURN(-EINVAL);
-        timeout_ticks = ts[0] * TICKS_PER_SEC + ts[1] * TICKS_PER_SEC / 1000000000ULL;
-        if ((ts[0] || ts[1]) && timeout_ticks == 0)
-            timeout_ticks = 1;
+        int ret = linux_sleep_read_timespec(tmo, time32, ts);
+        if (ret < 0) PPOLL_RETURN(ret);
+        deadline = linux_sleep_deadline(ts[0], ts[1], timer_get_ticks());
     }
-    uint64_t deadline = timer_get_ticks() + timeout_ticks;
-    int result = linux_poll_wait_fds(fds, nfds, deadline, has_timeout);
+    int result = linux_poll_wait_fds(fds, nfds, deadline, tmo != NULL);
     if (result == -EINTR)
-        PPOLL_SIGNAL_RETURN(-EINTR);
+        PPOLL_SIGNAL_RETURN(nfds ? -EINTR : -ERESTARTSYS);
     PPOLL_RETURN(result);
 #undef PPOLL_RETURN
 #undef PPOLL_SIGNAL_RETURN
 }
 
 int64_t sys_poll(void *fds, int nfds, int timeout) {
-    task_t *t = proc_current();
-    if (nfds < 0) return -EINVAL;
-    if (nfds == 0) {
-        if (timeout == 0)
-            return 0;
-        if (timeout > 0) {
-            uint64_t ticks = MS_TO_TICKS((uint64_t)timeout);
-            if (ticks == 0)
-                ticks = 1;
-            uint64_t until = timer_get_ticks() + ticks;
-            while (timer_get_ticks() < until) {
-                if (signal_task_has_unblocked(t)) return -ERESTARTSYS;
-                if (linux_poll_sleep_until(until, 1, 0) ==
-                    PROC_WAKE_TIMEOUT_CAPACITY)
-                    return -EAGAIN;
-            }
-            return signal_task_has_unblocked(t) ? -ERESTARTSYS : 0;
-        }
-        for (;;) {
-            if (signal_task_has_unblocked(t)) return -ERESTARTSYS;
-            (void)linux_poll_sleep_until(0, 0, 0);
-        }
-    }
-    if (!fds) return -EFAULT;
-
-    int has_timeout = timeout >= 0;
-    uint64_t timeout_ticks = 0;
-    if (timeout > 0) {
-        timeout_ticks = MS_TO_TICKS((uint64_t)timeout);
-        if (timeout_ticks == 0)
-            timeout_ticks = 1;
-    }
-    uint64_t deadline = timer_get_ticks() + timeout_ticks;
-    int result = linux_poll_wait_fds(fds, nfds, deadline, has_timeout);
+    uint64_t deadline = timeout < 0 ? 0 :
+        linux_sleep_deadline((unsigned)timeout / 1000,
+                             ((unsigned)timeout % 1000) * 1000000ULL, timer_get_ticks());
+    int result = linux_poll_wait_fds(fds, nfds, deadline, timeout >= 0);
     return result == -EINTR ? -ERESTARTSYS : result;
 }
 
@@ -1059,7 +965,7 @@ int64_t sys_poll(void *fds, int nfds, int timeout) {
  * ============================================================ */
 static int fd_isset_user(int f, void *s) {
     long mask = 0;
-    if (copy_from_user(&mask, &((long *)s)[f / 8 / sizeof(long)], sizeof(long)) < 0) return 0;
+    if (copy_from_user(&mask, &((long *)s)[f / 8 / sizeof(long)], sizeof(long)) < 0) return -EFAULT;
     return (mask & (1UL << (f % (8 * sizeof(long))))) != 0;
 }
 
@@ -1089,9 +995,13 @@ static int linux_select_wait(task_t *task, int nfds, void *readfds,
 
     size_t count = 0;
     for (int fd = 0; fd < nfds; fd++) {
-        bool want_read = readfds && fd_isset_user(fd, readfds);
-        bool want_write = writefds && fd_isset_user(fd, writefds);
-        bool want_except = exceptfds && fd_isset_user(fd, exceptfds);
+        int want_read = readfds ? fd_isset_user(fd, readfds) : 0;
+        int want_write = writefds ? fd_isset_user(fd, writefds) : 0;
+        int want_except = exceptfds ? fd_isset_user(fd, exceptfds) : 0;
+        if (want_read < 0 || want_write < 0 || want_except < 0) {
+            kfree(items);
+            return -EFAULT;
+        }
         if (!(want_read || want_write || want_except))
             continue;
         if (fdtable_get(task, fd) < 0) {
@@ -1158,39 +1068,39 @@ int64_t sys_select(int nfds, void *readfds, void *writefds,
     if (!t) return -ESRCH;
 
     if (nfds < 0) return -EINVAL;
-    uint64_t timeout_ticks = 0;
-    int has_timeout = timeout != NULL;
+    uint64_t deadline = 0;
     if (timeout) {
-        uint64_t tv[2];
+        long tv[2];  /* Linux old_timeval has two native-width signed longs. */
         if (copy_from_user(tv, timeout, sizeof(tv)) < 0) return -EFAULT;
-        if ((int64_t)tv[0] < 0 || (int64_t)tv[1] < 0 ||
-            tv[1] >= 1000000ULL) return -EINVAL;
-        timeout_ticks = tv[0] * TICKS_PER_SEC + tv[1] * TICKS_PER_SEC / 1000000ULL;
-        if ((tv[0] || tv[1]) && timeout_ticks == 0)
-            timeout_ticks = 1;
+        if (tv[0] < 0 || tv[1] < 0) return -EINVAL;
+        uint64_t sec = (uint64_t)tv[0] + (unsigned long)tv[1] / 1000000;
+        uint64_t nsec = (unsigned long)(tv[1] % 1000000) * 1000;
+        deadline = linux_sleep_deadline(sec, nsec, timer_get_ticks());
     }
-    uint64_t deadline = timer_get_ticks() + timeout_ticks;
     int result = linux_select_wait(t, nfds, readfds, writefds, exceptfds,
-                                   deadline, has_timeout);
-    return result == -EINTR ? -ERESTARTSYS : result;
+                                   deadline, timeout != NULL);
+    if (timeout && (result >= 0 || result == -EINTR)) {
+        uint64_t now = timer_get_ticks(), hz = TICKS_PER_SEC;
+        uint64_t left = now < deadline ? deadline - now : 0;
+        long tv[2] = { (long)(left / hz), (long)((left % hz) * 1000000 / hz) };
+        /* Linux accepts read-only timeouts and preserves the readiness result. */
+        (void)copy_to_user(timeout, tv, sizeof(tv));
+    }
+    return result;
 }
 
 int64_t sys_pselect6(int nfds, void *readfds, void *writefds,
-                     void *exceptfds, void *timeout, void *sigmask) {
+                     void *exceptfds, void *timeout, void *sigmask, int time32) {
     task_t *t = proc_current();
     if (!t) return -ESRCH;
     if (nfds < 0) return -EINVAL;
 
-    uint64_t timeout_ticks = 0;
-    int has_timeout = timeout != NULL;
+    uint64_t deadline = 0;
     if (timeout) {
         uint64_t ts[2];
-        if (copy_from_user(ts, timeout, sizeof(ts)) < 0) return -EFAULT;
-        if ((int64_t)ts[0] < 0 || (int64_t)ts[1] < 0 ||
-            ts[1] >= 1000000000ULL) return -EINVAL;
-        timeout_ticks = ts[0] * TICKS_PER_SEC + ts[1] * TICKS_PER_SEC / 1000000000ULL;
-        if ((ts[0] || ts[1]) && timeout_ticks == 0)
-            timeout_ticks = 1;
+        int ret = linux_sleep_read_timespec(timeout, time32, ts);
+        if (ret < 0) return ret;
+        deadline = linux_sleep_deadline(ts[0], ts[1], timer_get_ticks());
     }
     signal_state_t *saved_ss = NULL;
     uint64_t saved_blocked = 0;
@@ -1221,9 +1131,8 @@ int64_t sys_pselect6(int nfds, void *readfds, void *writefds,
     if (saved_ss) signal_task_defer_mask_restore(t, saved_blocked); \
     return (v); \
 } while (0)
-    uint64_t deadline = timer_get_ticks() + timeout_ticks;
     int result = linux_select_wait(t, nfds, readfds, writefds, exceptfds,
-                                   deadline, has_timeout);
+                                   deadline, timeout != NULL);
     if (result == -EINTR)
         PSELECT_SIGNAL_RETURN(-EINTR);
     PSELECT_RETURN(result);

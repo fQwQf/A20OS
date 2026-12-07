@@ -47,17 +47,10 @@ int arch_ram_range(size_t idx, paddr_t *base, paddr_t *end);
 #define IRQ_VECTOR_KEYBOARD 0x21
 #define IRQ_VECTOR_RESCHEDULE 0xF0
 #define IRQ_VECTOR_TLB_FLUSH 0xF1
-/* Arms a message-signalled vector on a secondary CPU.  Its LVT entry lives in
- * that CPU's own LAPIC page, so programming it for a remote target means
- * writing it from that CPU; this IPI is how the request gets there. */
-#define IRQ_VECTOR_MSIX_VECTOR 0xF2
-
 #ifdef CONFIG_QEMU_SHARED_SMP
 void x86_64_shared_qemu_poll(void);
 #endif
 
-void x86_64_route_pci_irq(uint32_t gsi, uint8_t vector);
-void x86_64_route_isa_irq(uint32_t gsi, uint8_t vector);
 /* The I/O APIC windows, as learned from the MADT.  Count is 0 when firmware
  * published none, in which case every accessor falls back to a single
  * controller at IOAPIC_FALLBACK_BASE -- the arrangement QEMU's legacy path uses.
@@ -94,8 +87,7 @@ uint32_t arch_pci_prt_gsi_fn(int bus, int dev, int function, int pin);
 int  arch_pci_pirq_read(int pirq);
 int  arch_pci_pirq_program(int pirq, int irq);
 /* Mask/unmask the interrupt source behind a driver IRQ line id: the IOAPIC
- * entry for a routed PCI vector (0x40+gsi) or the local APIC LVT for a
- * message-signalled one.  Anything else is ignored. */
+ * entry for a routed PCI vector (0x40+gsi), or the device table mask for MSI-X. */
 void x86_64_pci_irq_set_masked(int vector, int masked);
 /* Force a legacy ISA line onto the IOAPIC with edge/active-high semantics.
  * The PS/2 path uses this when ACPI already mapped GSI1/GSI12 with different
@@ -124,17 +116,6 @@ int x86_64_smp_remote_tlb_flush_asid(uint32_t logical_mask, uint64_t addr,
 /* IPI handler run on the target CPU: reloads CR3 (full local TLB flush) and
  * acknowledges the request generation. */
 void x86_64_ipi_tlb_flush_handler(void);
-/* Program (or mask) the LVT entry covering a message-signalled vector on the
- * CPU that owns it.  Only valid on that CPU; x86_64_smp_msix_vector_setup()
- * is what reaches a secondary one. */
-void x86_64_msix_lvt_program(uint32_t vector, int masked);
-/* Arm (or mask) a message-signalled vector on a secondary CPU over
- * IRQ_VECTOR_MSIX_VECTOR and wait for its acknowledgement.  -EINVAL for a CPU
- * this kernel does not manage, -ENODEV for one that is not online. */
-int x86_64_smp_msix_vector_setup(unsigned cpu, uint32_t vector, int masked);
-/* IPI handler run on the target CPU: programs the requested LVT entry and
- * acknowledges the request generation. */
-void x86_64_ipi_msix_vector_handler(void);
 void x86_64_smp_secondary_init(void);
 void x86_64_timer_quiesce(void);
 

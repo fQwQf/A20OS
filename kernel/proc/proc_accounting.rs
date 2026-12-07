@@ -2,11 +2,8 @@
 
 //! Process accounting reports.
 //!
-//! Rust owns the two reports the kernel derives from the task list: the
-//! per-process huge-page classification that feeds `/proc/meminfo`, and the
-//! `/proc/sys/kernel/pidmap` rendering.  C keeps the tasklist lock primitive,
-//! the task-list walk accessors, the page-table leaf query and the pid-id
-//! counters.
+//! The huge-page report for `/proc/meminfo` walks pinned address spaces
+//! registered by the MM. Only `/proc/sys/kernel/pidmap` walks the task list.
 //!
 //! The pidmap text is a faithful port, including its two bounds: the header is
 //! truncated to the buffer end, and the per-task loop stops when fewer than
@@ -46,7 +43,9 @@ extern "C" {
     fn a20_pa_task_state(t: *mut core::ffi::c_void) -> i32;
     fn a20_pa_pid_max() -> i32;
     fn a20_pa_pid_next() -> i32;
-    fn a20_pa_task_mm(t: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn a20_pa_next_huge_mm(previous: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn a20_pa_mm_lock(mm: *mut core::ffi::c_void) -> u64;
+    fn a20_pa_mm_unlock(mm: *mut core::ffi::c_void, flags: u64);
     fn a20_pa_mm_pgdir(mm: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn a20_pa_first_vma(mm: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn a20_pa_next_vma(vma: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -68,23 +67,19 @@ fn account_vma(pgdir: *mut core::ffi::c_void, vma: *mut core::ffi::c_void,
     let mut va = start;
     while va < end {
         let mut leaf = LeafInfo { level: 0, base: 0, size: 0 };
-        if unsafe { a20_pa_query_leaf(pgdir, va, &mut leaf) } != 0 {
-            if leaf.level > 0 {
-                let pages = (leaf.size / PAGE_SIZE) as usize;
-                if flags & VM_ANON != 0 && flags & VM_SHARED != 0 {
-                    stats.shmem_huge_pages += pages;
-                } else if flags & VM_ANON != 0 {
-                    stats.anon_huge_pages += pages;
-                } else {
-                    stats.file_huge_pages += pages;
-                }
-                va = leaf.base + leaf.size;
+        let present = unsafe { a20_pa_query_leaf(pgdir, va, &mut leaf) } != 0;
+        let next = end.min(leaf.base.saturating_add(leaf.size));
+        if present && leaf.level > 0 {
+            let pages = ((next - va) / PAGE_SIZE) as usize;
+            if flags & VM_ANON == 0 {
+                stats.file_huge_pages += pages;
+            } else if flags & VM_SHARED != 0 {
+                stats.shmem_huge_pages += pages;
             } else {
-                va += PAGE_SIZE;
+                stats.anon_huge_pages += pages;
             }
-        } else {
-            va += PAGE_SIZE;
         }
+        va = if next > va { next } else { va.saturating_add(PAGE_SIZE) };
     }
 }
 
@@ -96,38 +91,20 @@ pub unsafe extern "C" fn a20_proc_vm_stats(out: *mut VmStats) {
     stats.shmem_huge_pages = 0;
     stats.file_huge_pages = 0;
 
-    let mut seen: [*mut core::ffi::c_void; 256] = [core::ptr::null_mut(); 256];
-    let mut seen_count = 0usize;
-
-    let flags = unsafe { a20_tl_tasklist_lock() };
-    let mut t = unsafe { a20_tasklist_first_locked() };
-    while !t.is_null() {
-        let state = unsafe { a20_pa_task_state(t) };
-        let mm = if state == PROC_UNUSED { core::ptr::null_mut() } else { unsafe { a20_pa_task_mm(t) } };
-        if !mm.is_null() {
-            let mut duplicate = false;
-            for i in 0..seen_count {
-                if seen[i] == mm {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if !duplicate {
-                if seen_count < seen.len() {
-                    seen[seen_count] = mm;
-                    seen_count += 1;
-                }
-                let pgdir = unsafe { a20_pa_mm_pgdir(mm) };
-                let mut vma = unsafe { a20_pa_first_vma(mm) };
-                while !vma.is_null() {
-                    account_vma(pgdir, vma, stats);
-                    vma = unsafe { a20_pa_next_vma(vma) };
-                }
-            }
+    // The registry pins one distinct address space at a time. Neither the
+    // task list nor the registry is locked while reading VMAs or page tables.
+    let mut mm = unsafe { a20_pa_next_huge_mm(core::ptr::null_mut()) };
+    while !mm.is_null() {
+        let flags = unsafe { a20_pa_mm_lock(mm) };
+        let pgdir = unsafe { a20_pa_mm_pgdir(mm) };
+        let mut vma = unsafe { a20_pa_first_vma(mm) };
+        while !vma.is_null() {
+            account_vma(pgdir, vma, stats);
+            vma = unsafe { a20_pa_next_vma(vma) };
         }
-        t = unsafe { a20_tasklist_next_locked(t) };
+        unsafe { a20_pa_mm_unlock(mm, flags) };
+        mm = unsafe { a20_pa_next_huge_mm(mm) };
     }
-    unsafe { a20_tl_tasklist_unlock(flags) };
 }
 
 fn put(out: &mut [u8], pos: &mut usize, bytes: &[u8]) {
@@ -232,7 +209,6 @@ mod tests {
     use super::*;
     use std::string::String;
     use std::sync::Mutex;
-    use std::vec::Vec;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -249,6 +225,7 @@ mod tests {
     static mut VMAS: [FakeVma; 4] = [FakeVma { start: 0, end: 0, flags: 0, next: core::ptr::null_mut() }; 4];
     static mut LEAVES: [FakeLeaf; 8] = [FakeLeaf { va: 0, level: 0, base: 0, size: 0 }; 8];
     static mut LEAF_COUNT: usize = 0;
+    static mut LEAF_QUERIES: usize = 0;
     static mut PID_MAX: i32 = 32768;
     static mut PID_NEXT: i32 = 9;
 
@@ -260,6 +237,7 @@ mod tests {
             VMAS = [FakeVma { start: 0, end: 0, flags: 0, next: core::ptr::null_mut() }; 4];
             LEAVES = [FakeLeaf { va: 0, level: 0, base: 0, size: 0 }; 8];
             LEAF_COUNT = 0;
+            LEAF_QUERIES = 0;
             PID_MAX = 32768;
             PID_NEXT = 9;
         }
@@ -292,9 +270,22 @@ mod tests {
     #[no_mangle] unsafe extern "C" fn a20_pa_task_state(t: *mut core::ffi::c_void) -> i32 { unsafe { (*(t as *mut FakeTask)).state } }
     #[no_mangle] unsafe extern "C" fn a20_pa_pid_max() -> i32 { unsafe { PID_MAX } }
     #[no_mangle] unsafe extern "C" fn a20_pa_pid_next() -> i32 { unsafe { PID_NEXT } }
-    #[no_mangle] unsafe extern "C" fn a20_pa_task_mm(t: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
-        unsafe { (*(t as *mut FakeTask)).mm as *mut core::ffi::c_void }
+    #[no_mangle] unsafe extern "C" fn a20_pa_next_huge_mm(prev: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
+        for i in 0..2 {
+            let candidate = mm(i).cast();
+            let mut t = unsafe { a20_tasklist_first_locked() };
+            while !t.is_null() {
+                let task = unsafe { &*t.cast::<FakeTask>() };
+                if candidate > prev && task.state != PROC_UNUSED && task.mm.cast() == candidate {
+                    return candidate;
+                }
+                t = task.next.cast();
+            }
+        }
+        core::ptr::null_mut()
     }
+    #[no_mangle] unsafe extern "C" fn a20_pa_mm_lock(_: *mut core::ffi::c_void) -> u64 { 0 }
+    #[no_mangle] unsafe extern "C" fn a20_pa_mm_unlock(_: *mut core::ffi::c_void, _: u64) {}
     #[no_mangle] unsafe extern "C" fn a20_pa_mm_pgdir(m: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         unsafe { (*(m as *mut FakeMm)).pgdir as *mut core::ffi::c_void }
     }
@@ -310,12 +301,13 @@ mod tests {
     #[no_mangle] unsafe extern "C" fn a20_pa_query_leaf(_pgdir: *mut core::ffi::c_void, va: u64,
                                                         out: *mut LeafInfo) -> i32 {
         unsafe {
+            LEAF_QUERIES += 1;
             for i in 0..LEAF_COUNT {
                 if LEAVES[i].va == va {
                     (*out).level = LEAVES[i].level;
                     (*out).base = LEAVES[i].base;
                     (*out).size = LEAVES[i].size;
-                    return 1;
+                    return i32::from(LEAVES[i].level >= 0);
                 }
             }
         }
@@ -392,6 +384,23 @@ mod tests {
     fn vm_stats_starts_from_zero() {
         let _g = reset();
         assert_eq!(stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn sparse_reservation_skips_the_absent_subtree() {
+        let _g = reset();
+        let span = 1 << 34;
+        unsafe {
+            MMS[0] = FakeMm { pgdir: 0x1000, vma: vma(0) };
+            VMAS[0] = FakeVma { start: 0, end: span + PAGE_SIZE, flags: VM_ANON, next: core::ptr::null_mut() };
+            LEAVES[0] = FakeLeaf { va: 0, level: -1, base: 0, size: span };
+            LEAVES[1] = FakeLeaf { va: span, level: 1, base: span, size: 1 << 21 };
+            LEAF_COUNT = 2;
+            TASKS[0] = FakeTask { state: 2, pid: 1, mm: mm(0), next: core::ptr::null_mut() };
+        }
+        assert_eq!(stats(), (1, 0, 0), "only the part covered by the VMA counts");
+        let queries = unsafe { LEAF_QUERIES };
+        assert_eq!(queries, 2);
     }
 
     #[test]

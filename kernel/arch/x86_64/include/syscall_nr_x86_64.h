@@ -527,7 +527,7 @@ static inline uint32_t x86_syscall_to_kernel_nr(uint32_t x86_nr)
         /* 210 */ SYS_io_cancel,
         /* 211 */ SYS_get_thread_area,  /* get_thread_area */
         /* 212 */ SYS_lookup_dcookie,  /* lookup_dcookie */
-        /* 213 */ SYS_epoll_create1, /* epoll_create -> epoll_create1 */
+        /* 213 */ SYS_epoll_create,
         /* 214 */ (uint16_t)-1,
         /* 215 */ (uint16_t)-1,
         /* 216 */ SYS_remap_file_pages,
@@ -867,6 +867,10 @@ static inline int x86_syscall_rewrite_args(uint32_t x86_nr,
             args->arg[2] = args->arg[1];
             args->arg[1] = -100; /* AT_FDCWD */
             return 1;
+        case X86_SYS_signalfd:
+            args->arg[3] = 0;
+            return 1;
+        case X86_SYS_eventfd:
         case X86_SYS_pipe:
             args->arg[1] = 0;
             return 1;

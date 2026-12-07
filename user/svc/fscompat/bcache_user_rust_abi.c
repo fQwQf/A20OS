@@ -38,6 +38,7 @@ extern int32_t a20_ubc_sync(uint32_t index, uint32_t mode,
                             const uint64_t *pages, size_t count);
 extern void a20_ubc_hold(uint32_t index, uint64_t page_no);
 extern void a20_ubc_release_holds(uint32_t index);
+extern int32_t a20_ubc_page_is_held(uint32_t index, uint64_t page_no);
 extern size_t a20_ubc_held(uint32_t index);
 extern void a20_ubc_invalidate(uint32_t index, uint64_t page_no);
 
@@ -182,6 +183,11 @@ void bcache_hold_page(bcache_t *bc, uint64_t page_no)
 {
     int i = index_of(bc);
     if (i >= 0) a20_ubc_hold((uint32_t)i, page_no);
+}
+bool bcache_page_is_held(bcache_t *bc, uint64_t page_no)
+{
+    int i = index_of(bc);
+    return i >= 0 && a20_ubc_page_is_held((uint32_t)i, page_no);
 }
 void bcache_release_holds(bcache_t *bc)
 {

@@ -8,8 +8,8 @@
  * kernel/proc/proc_accounting.rs: the huge-page classification behind
  * /proc/meminfo and the /proc/sys/kernel/pidmap rendering.
  *
- * C keeps the tasklist lock primitive, the task-list walk accessors, the
- * page-table leaf query and the pid-id counters.
+ * C pins registered address spaces for the huge-page report and supplies
+ * the page-table, task-list and pid accessors.
  */
 typedef struct a20_vm_stats {
     size_t anon_huge_pages;
@@ -37,7 +37,9 @@ struct pt_root;
 int      a20_pa_task_state(struct task_t *t);
 int      a20_pa_pid_max(void);
 int      a20_pa_pid_next(void);
-void    *a20_pa_task_mm(struct task_t *t);
+void    *a20_pa_next_huge_mm(struct mm_struct *previous);
+uint64_t a20_pa_mm_lock(struct mm_struct *mm);
+void     a20_pa_mm_unlock(struct mm_struct *mm, uint64_t flags);
 void    *a20_pa_mm_pgdir(struct mm_struct *mm);
 void    *a20_pa_first_vma(struct mm_struct *mm);
 void    *a20_pa_next_vma(struct mm_seg *vma);
