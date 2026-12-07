@@ -943,21 +943,10 @@ static int gen_msix_cpu_count(void)
 
 static uint32_t gen_msix_snapshot(struct a20_msix_raw *out)
 {
-    pci_msix_affinity_entry_t entries[PCI_MSIX_AFFINITY_VECTORS];
-    unsigned shown = sizeof(entries) / sizeof(entries[0]);
-    unsigned total = pci_msix_affinity_snapshot(entries, shown);
-    if (shown > 64)
-        shown = 64;
-    out->total = (uint32_t)total;
-    out->n = (uint32_t)shown;
-    for (unsigned i = 0; i < shown; i++) {
-        snprintf(out->ent[i].name, sizeof(out->ent[i].name), "%s",
-                 entries[i].name ? entries[i].name : "");
-        out->ent[i].index = (uint32_t)entries[i].index;
-        out->ent[i].vector = entries[i].vector;
-        out->ent[i].cpu = (int32_t)entries[i].cpu;
-    }
-    return (uint32_t)total;
+    unsigned capacity = sizeof(out->ent) / sizeof(out->ent[0]);
+    out->total = pci_msix_affinity_snapshot(out->ent, capacity);
+    out->n = MIN(out->total, capacity);
+    return out->total;
 }
 
 static int gen_pid_oom(int pid, int *adj)

@@ -1584,6 +1584,15 @@ int __attribute__((weak)) arch_pci_intx_irq_segment(uint16_t segment, int bus,
     return arch_pci_intx_irq(bus, dev, func, pin);
 }
 
+static void pci_virtio_msix_clear_queues(pci_virtio_transport_t *vt)
+{
+    while (vt->queues_selected) {
+        writew((uint16_t)--vt->queues_selected,
+               (volatile void *)(vt->common + PCOMMON_QUEUE_SEL));
+        writew(UINT16_MAX, (volatile void *)(vt->common + PCOMMON_QUEUE_MSIX_VECTOR));
+    }
+}
+
 /* Message-signalled interrupts for one virtio function.  Queue i is bound to
  * vector msix_base + i, which is the whole point of MSI-X over a shared INTx
  * line: one queue no longer contends with another for the same line. */
@@ -1594,22 +1603,7 @@ static int pci_virtio_msix_prepare(virtio_transport_t *t, unsigned vectors)
     if (!dev)
         return -EINVAL;
 
-    pci_msix_info_t info;
-    if (pci_msix_capability(dev, &info) < 0)
-        return -ENODEV;
-    /* Never take more vectors than there are queues: the driver asks for one
-     * per queue, and a function with a shorter table would otherwise have the
-     * extra table entries armed with no queue behind them. */
-    if (vectors > info.table_size)
-        vectors = info.table_size;
-
-    /* The function's own capability states where its table lives, in either
-     * of the two fields a device may publish it in; pci_msix_enable() takes
-     * that as authoritative and refuses the case where neither does.  Nothing
-     * here needs to know the layout, which is the point: the virtio-pci BAR
-     * that holds the table is an implementation choice, not part of the
-     * virtio specification, and a driver that hard-coded it would program the
-     * wrong window on any implementation that chose differently. */
+    /* The driver requires one independently deliverable vector per queue. */
     int r = pci_msix_enable(dev, vectors);
     if (r) {
         klog_event(KLOG_INFO, "VIRTIO-PCI", "%s: MSI-X unavailable (%d); using legacy "
@@ -1626,10 +1620,8 @@ static int pci_virtio_msix_prepare(virtio_transport_t *t, unsigned vectors)
 
     for (unsigned i = 0; i < vectors; i++) {
         r = pci_msix_program_vector(dev, i, (uint32_t)(base + (int)i));
-        if (r) {
-            pci_msix_release(dev);
-            return r;
-        }
+        if (r)
+            goto fail;
         /* queue_msix_vector lives in common config at 0x1A and names which
          * table entry the queue posts through -- it is an index into the
          * table, not the interrupt line's number, so it can only be written
@@ -1639,16 +1631,25 @@ static int pci_virtio_msix_prepare(virtio_transport_t *t, unsigned vectors)
         writew((uint16_t)i, (volatile void *)(vt->common + PCOMMON_QUEUE_SEL));
         writew((uint16_t)i,
                (volatile void *)(vt->common + PCOMMON_QUEUE_MSIX_VECTOR));
+        vt->queues_selected++;
+        if (readw((const volatile void *)(vt->common + PCOMMON_QUEUE_MSIX_VECTOR)) != i) {
+            r = -EIO;
+            goto fail;
+        }
     }
     /* Leave the device interrupt-free until the driver has handlers on every
      * reserved line. */
-    vt->queues_selected = vectors;
 
     t->msix_base = base;
     t->msix_vectors = (int)vectors;
     klog_event(KLOG_INFO, "VIRTIO-PCI", "%s: MSI-X reserved, vectors %d..%d for %u queue(s)\n",
                dev->name, base, base + (int)vectors - 1, vectors);
     return 0;
+
+fail:
+    pci_virtio_msix_clear_queues(vt);
+    pci_msix_release(dev);
+    return r;
 }
 
 static void pci_virtio_msix_arm(virtio_transport_t *t)
@@ -1669,6 +1670,7 @@ static void pci_virtio_msix_teardown(virtio_transport_t *t)
     device_t *dev = vt->device;
     if (!dev || t->msix_vectors <= 0)
         return;
+    pci_virtio_msix_clear_queues(vt);
     pci_msix_release(dev);
     t->msix_base = -1;
     t->msix_vectors = 0;

@@ -1,0 +1,86 @@
+--- a/ui/gtk3/candidatepanel.vala
++++ b/ui/gtk3/candidatepanel.vala
+@@ -77,7 +77,22 @@
+ 
+         m_is_wayland = is_wayland;
+         m_no_wayland_panel = no_wayland_panel;
+-        m_toplevel = new Gtk.Window(Gtk.WindowType.POPUP);
++        // A toolkit IBus context has no input-method-v2 popup parent.
++        // Mapping a standalone xdg_toplevel would move keyboard focus
++        // away from the application in the middle of its composition.
++        bool layer_candidate = is_wayland && no_wayland_panel
++                && GtkLayerShell.is_supported();
++        m_toplevel = new Gtk.Window(layer_candidate ? Gtk.WindowType.TOPLEVEL
++                                                    : Gtk.WindowType.POPUP);
++        if (layer_candidate) {
++            GtkLayerShell.init_for_window(m_toplevel);
++            GtkLayerShell.set_namespace(m_toplevel, "ibus-candidates");
++            GtkLayerShell.set_layer(m_toplevel, GtkLayerShell.Layer.OVERLAY);
++            GtkLayerShell.set_keyboard_mode(m_toplevel,
++                                            GtkLayerShell.KeyboardMode.NONE);
++            GtkLayerShell.set_anchor(m_toplevel, GtkLayerShell.Edge.BOTTOM, true);
++            GtkLayerShell.set_anchor(m_toplevel, GtkLayerShell.Edge.LEFT, true);
++        }
+         m_toplevel.add_events(Gdk.EventMask.BUTTON_PRESS_MASK);
+         m_toplevel.button_press_event.connect((w, e) => {
+             if (e.button != 1 || (e.state & Gdk.ModifierType.CONTROL_MASK) == 0)
+@@ -203,7 +218,7 @@
+     }
+ 
+     public void set_preedit_text(IBus.Text? text, uint cursor) {
+-        if (!m_is_wayland) {
++        if (!m_is_wayland || m_no_wayland_panel) {
+             set_preedit_text_real(text, cursor);
+             return;
+         }
+@@ -243,7 +258,7 @@
+     }
+ 
+     public void set_auxiliary_text(IBus.Text? text) {
+-        if (!m_is_wayland) {
++        if (!m_is_wayland || m_no_wayland_panel) {
+             set_auxiliary_text_real(text);
+             return;
+         }
+@@ -278,7 +293,7 @@
+     }
+ 
+     public void set_lookup_table(IBus.LookupTable? table) {
+-        if (!m_is_wayland) {
++        if (!m_is_wayland || m_no_wayland_panel) {
+             set_lookup_table_real(table);
+             return;
+         }
+@@ -377,6 +392,19 @@
+     }
+ 
+     private void update() {
++        // GTK clients own their inline preedit. The separate candidate
++        // surface only needs the final state of this burst of bus signals.
++        // Waiting for a typing pause here postpones it on every keystroke.
++        if (m_is_wayland && m_no_wayland_panel) {
++            if (m_update_id == 0) {
++                m_update_id = Idle.add(() => {
++                    m_update_id = 0;
++                    update_real();
++                    return Source.REMOVE;
++                });
++            }
++            return;
++        }
+         if (!m_is_wayland) {
+             update_real();
+             return;
+--- a/ui/gtk3/panel.vala
++++ b/ui/gtk3/panel.vala
+@@ -1367,7 +1367,9 @@
+         names += engines[index].get_name();
+         m_preload_engines_id =
+                 Timeout.add(
+-                        PRELOAD_ENGINES_DELAY_TIME,
++                        // Prepare the next engine before the first Wayland
++                        // shortcut. Rime deploys its user data on first use.
++                        m_is_wayland ? 0 : PRELOAD_ENGINES_DELAY_TIME,
+                         () => {
+                             if (!m_bus.is_connected())
+                                 return false;

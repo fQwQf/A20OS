@@ -55,13 +55,14 @@ def main():
     destination.add_argument("--bundle",type=Path,help="create an EFI + rootfs update bundle without a desktop disk")
     parser.add_argument("--firmware-root",type=Path,required=True)
     parser.add_argument("--board-data", type=Path, help="board-2.bin with the Surface Laptop 7 calibration entry")
-    parser.add_argument("--efi",type=Path,required=True)
+    parser.add_argument("--efi",type=Path,help="loader paired with this build (required for bundles)")
     parser.add_argument("--manifest",type=Path,required=True)
     parser.add_argument("--module", type=Path, action="append", required=True)
     parser.add_argument("--station", type=Path, required=True)
     parser.add_argument("--phy", type=Path, required=True)
     parser.add_argument("--station-notices", type=Path, required=True)
     args=parser.parse_args()
+    if args.bundle and not args.efi:parser.error("--bundle requires --efi")
     world=args.world.resolve() if args.world else None
     if world and not stat.S_ISREG(world.stat().st_mode):parser.error("world must be a detached regular image file")
     prefix="ath12k/WCN7850/hw2.0"
@@ -92,12 +93,13 @@ def main():
         first_stage = image.read(512 * 1024)
     if len(first_stage) != 512 * 1024 or not first_stage.startswith(b"\x7fELF"):
         parser.error("AMSS lacks a complete WCN7850 BHI first stage")
-    manifest={"efi_sha256":sha(args.efi),"wifi":"WCN7850 station service",
+    manifest={"wifi":"WCN7850 station service",
               "bhi_first_stage_crc32":f"{zlib.crc32(first_stage):08x}",
               "firmware_git":subprocess.check_output(["git","-C",str(args.firmware_root),"rev-parse","HEAD"],text=True).strip(),
               "board_data":{"source":str(board_data.resolve()), **entries},
               "files":{dest:{"sha256":sha(source),"size":source.stat().st_size} for source,dest,mode in files},
               "hardware_internet_verified":False}
+    if args.efi: manifest["efi_sha256"] = sha(args.efi)
     args.manifest.parent.mkdir(parents=True,exist_ok=True)
     args.manifest.write_text(json.dumps(manifest,indent=2)+"\n")
     files.append((args.manifest.resolve(),"/etc/a20-wcn7850-build.json",0o100644))

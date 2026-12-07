@@ -4,6 +4,9 @@
 #include "proc/proc.h"
 #include "fs/vfs.h"
 
+/* Called on the replacement stack, after the zombie relinquishes its CPU. */
+void linux_pidfd_notify_exit(task_t *task);
+
 /* Return a referenced task pinned by this pidfd; pair success with proc_put(). */
 task_t *linux_pidfd_get_task_ref(int pidfd);
 

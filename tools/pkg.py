@@ -14,10 +14,13 @@ prints them; the makefile passes them in.
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # pkg.py lives in tools/ while mkrootfs.py lives in tools/packaging/; relying on
@@ -197,7 +200,7 @@ def cmd_media_overlay(a) -> int:
     return 0
 
 
-def cmd_image_world(a) -> int:
+def cmd_image_world(a, output=None, pass_fds=(), installed_packages=None) -> int:
     cmd = [sys.executable, "tools/packaging/mkrootfs.py", "--arch", a.arch,
            "--world", f"packages/world/{a.world}.world",
            "--repo", str((REPO / a.repo_dir).resolve())]
@@ -220,18 +223,89 @@ def cmd_image_world(a) -> int:
     # A world image is a deliverable root filesystem, not a crash-test
     # fixture: give it a journal so an unclean power-off replays instead of
     # leaving the distro to orphan recovery (which can refuse to mount).
+    if installed_packages is not None:
+        cmd += ["--installed-packages", str(installed_packages)]
     cmd += ["--journal"]
-    cmd += ["--output", f"{a.image_dir}/{a.world}-{a.arch}.img",
+    cmd += ["--output", str(output or f"{a.image_dir}/{a.world}-{a.arch}.img"),
             "--size-mb", a.size_mb]
-    run(cmd)
+    run(cmd, pass_fds=pass_fds)
     return 0
+
+
+def cached_base(a, on_build_selection=None):
+    from world_cache import acquire_base, image_key
+
+    def key():
+        if a.sign_key:
+            cmd_pkg_key(a)
+        return image_key(REPO, a)
+
+    def prepare():
+        if a.sign_key:
+            cmd_pkg_key(a)
+        cmd_pkgs(a)
+        cmd_pkg_repo(a)
+        if a.media:
+            cmd_media_overlay(a)
+
+    def build(output, lock_fd):
+        if not a.publish_repo:
+            prepare()
+        with tempfile.TemporaryDirectory(dir=output.parent) as work:
+            selection = Path(work)/'installed.json'
+            cmd_image_world(a, output, (lock_fd,), selection)
+            installed = json.loads(selection.read_bytes())
+            if on_build_selection is not None:
+                on_build_selection(installed)
+            return installed
+
+    try:
+        return acquire_base(REPO/'build/cache/world-images', key, build,
+                            int(a.size_mb) << 20, a.cache_max_mib << 20, a.cache_max_images,
+                            REPO/'build/tmp/world-run', prepare if a.publish_repo else None,
+                            retain_allowed=not getattr(a, 'no_base_cache', False))
+    except (ValueError, OSError) as error:
+        raise SystemExit(f'[world-cache] {error}') from error
+
+
+def cmd_cached_image(a, finish):
+    output = Path(a.image_dir) / f'{a.world}-{a.arch}.img'
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with cached_base(a) as base, tempfile.TemporaryDirectory(dir=output.parent) as work:
+        image = Path(work)/output.name
+        image.touch()  # writable with the caller's umask, independent of the base
+        fd = base.fileno()
+        run(['cp', '--reflink=auto', '--sparse=always', f'/proc/self/fd/{fd}', str(image)],
+            pass_fds=(fd,))
+        if finish:
+            run([str(image) if arg == '@WORLD_IMAGE@' else arg for arg in finish])
+        image.replace(output)
+    print(f'[world-cache] exported {output}')
+    return 0
+
+
+def cmd_cached_run(a, qemu):
+    with cached_base(a) as base:
+        fd = base.fileno()
+        os.set_inheritable(fd, True)
+        if base.writable():
+            # An explicit file node opens the anonymous disk read-write immediately.
+            # The legacy -drive interface also probes with O_RDONLY on the fdset.
+            drive = ['-blockdev', 'driver=file,filename=/dev/fdset/900,node-name=worldfile,read-only=off',
+                     '-blockdev', 'driver=raw,file=worldfile,node-name=xworld,read-only=off']
+        else:
+            filename = str(base.name).replace(',', ',,')
+            drive = ['-drive', f'file={filename},if=none,format=raw,snapshot=on,id=xworld']
+        index = qemu.index('@WORLD_DRIVE@')
+        qemu[index:index + 1] = drive
+        os.execvp(qemu[0], [*qemu, '-add-fd', f'fd={fd},set=900,opaque=world-cache-lease'])
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command",
                     choices=["pkg-key", "pkgs-check", "pkgs", "pkg-repo",
-                             "media-overlay", "image-world"])
+                             "media-overlay", "image-world", "cached-run", "cached-image", "dev-uefi"])
     # Values the Makefile owns; passed in rather than re-derived.
     for f, d in (("recipes", "space-separated recipe names"),
                  ("arch", "target arch"), ("variant", "user build variant"),
@@ -247,9 +321,46 @@ def main() -> int:
         ap.add_argument(f"--{f}", default="")
     ap.add_argument("--embedded-drivers", action="store_true",
                     help="omit the separate runtime DriverStore package")
-    a = ap.parse_args()
+    ap.add_argument("--publish-repo", action="store_true")
+    ap.add_argument("--cache-max-mib", type=int)
+    ap.add_argument("--cache-max-images", type=int)
+    ap.add_argument("--split", action="store_true")
+    ap.add_argument("--dev-dir", type=Path)
+    ap.add_argument("--output", type=Path, help="publish a complete incremental UEFI disk")
+    ap.add_argument("--board-manifest-output", type=Path)
+    ap.add_argument("--efi", type=Path)
+    ap.add_argument("--fat-root", type=Path)
+    ap.add_argument("--with-world", action="store_true")
+    ap.add_argument("--no-base-cache", action="store_true")
+    ap.add_argument("--prebuilt", type=Path)
+    ap.add_argument("--log-mb", type=int, default=0)
+    ap.add_argument("--log-session", type=int, default=1)
+    ap.add_argument("--data-input", type=Path, action="append", default=[])
+    args = sys.argv[1:]
+    qemu = []
+    if "--" in args:
+        cut = args.index("--")
+        args, qemu = args[:cut], args[cut + 1:]
+    a = ap.parse_args(args)
+    if a.command == "dev-uefi":
+        sys.path.insert(0, str(REPO/"tools/boot"))
+        from dev_uefi import build_media
+        from world_cache import image_key
+        try:
+            return build_media(a, qemu, cached_base, image_key)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            raise SystemExit(f"[dev-media] {exc}") from exc
+    if a.command in ("cached-image", "cached-run"):
+        if a.cache_max_mib is None or a.cache_max_images is None:
+            ap.error("cached image operations need both cache limits")
+        if a.command == "cached-image":
+            return cmd_cached_image(a, qemu)
+        if not qemu:
+            ap.error("cached-run needs a QEMU command after --")
+        return cmd_cached_run(a, qemu)
+    if qemu:
+        ap.error("unexpected command after --")
     # Root detection: a leading 0 means "we are root", so usermode is off.
-    import os
     if a.alpine == "":
         a.alpine = "0" if os.getuid() == 0 else "1"
     return {

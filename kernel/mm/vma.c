@@ -714,7 +714,7 @@ vaddr_t mm_find_gap(mm_struct_t *mm, vaddr_t hint, size_t len) {
     return (vaddr_t)a20_vma_find_gap_rust(mm ? mm->mmap : NULL, hint, len);
 }
 
-mm_seg_t *mm_first_vma_ending_after(mm_struct_t *mm, vaddr_t addr)
+mm_seg_t *mm_first_vma_ending_after(const mm_struct_t *mm, vaddr_t addr)
 {
     if (mm->seg_index_state != MM_SEG_INDEX_VALID) {
         mm_seg_t *vma = mm->mmap;
@@ -724,7 +724,7 @@ mm_seg_t *mm_first_vma_ending_after(mm_struct_t *mm, vaddr_t addr)
     }
 
     /* Disjoint VMAs are ordered by their end as well as their start. */
-    mm_seg_t **slots = mm_seg_index_slots(mm);
+    mm_seg_t *const *slots = mm->seg_index_large ? mm->seg_index_large : mm->seg_index;
     size_t low = 0;
     size_t high = mm->seg_index_count;
     while (low < high) {
@@ -881,7 +881,7 @@ void mm_vma_flush_deferred(mm_struct_t *mm)
 void mm_insert_vma(mm_struct_t *mm, mm_seg_t *newv) {
 #ifndef CONFIG_NOMMU
     if ((newv->vm_flags & VM_FILE) && newv->file_vnode) {
-        mm_file_maps_track(mm);
+        mm_mappings_track(mm);
         __atomic_store_n(&newv->file_vnode->has_file_mappings, true,
                          __ATOMIC_RELEASE);
     }

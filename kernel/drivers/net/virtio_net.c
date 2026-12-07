@@ -1104,11 +1104,12 @@ static int virtio_net_irq_handler(int irq, void *priv) {
     if (!net)
         return 0;
 
-    uint32_t isr = net->vt.read32(&net->vt, VIRTIO_MMIO_INTERRUPT_STATUS);
-    /* Both legacy and modern virtio-mmio transports require the driver to
-     * write the ISR value back to INTERRUPT_ACK; legacy devices keep the
-     * interrupt line asserted otherwise.  Matches virtio_blk_irq_handler. */
-    net->vt.write32(&net->vt, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+    if (net->vt.msix_vectors <= 0) {
+        uint32_t isr = net->vt.read32(&net->vt, VIRTIO_MMIO_INTERRUPT_STATUS);
+        if (!isr)
+            return 0;
+        net->vt.write32(&net->vt, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+    }
 
     /* A failed reset retains this handler and its MMIO owner. Acknowledge
      * late causes without entering the offline network stack. */
@@ -1179,6 +1180,7 @@ static int virtio_net_driver_probe(device_t *dev) {
 
     /* Delivery, best first: one message-signalled vector per queue, then the
      * shared INTx line, then the gated polling path. */
+    uint64_t publication;
     int msix_vectors = 0;
     if (net->vt.msix_prepare) {
         int r = net->vt.msix_prepare(&net->vt, VIRTIO_NET_QUEUES);
@@ -1193,8 +1195,9 @@ static int virtio_net_driver_probe(device_t *dev) {
         int registered = 0;
         for (int i = 0; i < msix_vectors; i++) {
             if (request_irq((uint32_t)(net->vt.msix_base + i),
-                            virtio_net_irq_handler, 0, net) == 0)
-                registered++;
+                            virtio_net_irq_handler, 0, net) != 0)
+                break;
+            registered++;
         }
         if (registered == msix_vectors) {
             net->irq = net->vt.msix_base;
@@ -1206,14 +1209,17 @@ static int virtio_net_driver_probe(device_t *dev) {
             klog_event(KLOG_INFO, "VIRTIO-NET", "%s using MSI-X vectors %d..%d\n",
                        dev->name, net->vt.msix_base,
                        net->vt.msix_base + msix_vectors - 1);
+            goto publish;
         } else {
             for (int i = 0; i < registered; i++)
                 free_irq((uint32_t)(net->vt.msix_base + i), net);
             net->vt.msix_teardown(&net->vt);
             klog_event(KLOG_INFO, "VIRTIO-NET", "%s MSI-X handler registration failed (%d/%d)\n",
                        dev->name, registered, msix_vectors);
+            msix_vectors = 0;
         }
-    } else if (net->vt.irq >= 0) {
+    }
+    if (net->vt.irq >= 0) {
         unsigned long irq_flags = net->vt.shared_irq ? IRQF_SHARED : 0;
         if (request_irq((uint32_t)net->vt.irq, virtio_net_irq_handler,
                         irq_flags, net) == 0) {
@@ -1242,7 +1248,8 @@ static int virtio_net_driver_probe(device_t *dev) {
         klog_event(KLOG_INFO, "VIRTIO-NET", "No IRQ resource for device '%s'\n", dev->name);
     }
 
-    uint64_t publication = spin_lock_irqsave(&g_net_instance_lock);
+publish:
+    publication = spin_lock_irqsave(&g_net_instance_lock);
     __atomic_store_n(&net->published, 1, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_net_instance_lock, publication);
     klog_event(KLOG_INFO, "VIRTIO-NET", "Probed device '%s' (irq=%d msix=%d)\n",

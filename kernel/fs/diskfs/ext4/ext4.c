@@ -26,9 +26,8 @@ enum {
 /* Every metadata write goes through here.  With a journal mounted the cache
  * write and the transaction record happen under one lock, so new metadata can
  * never reach its home location before the log can reproduce it; without one
- * it is exactly the buffered write it was before.  Data blocks keep using
- * bcache_write_bytes -- ordered mode forces them durable before the metadata
- * that names them, so they never need a log copy. */
+ * it is exactly the buffered write it was before. The ordered file-data path
+ * also accounts for blocks recycled from replayable metadata. */
 int ext4_meta_write(ext4_sb_info_t *sb, uint64_t byte_off, const void *buf,
                     size_t len)
 {

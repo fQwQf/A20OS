@@ -106,7 +106,6 @@ const _: [(); 16] = [(); core::mem::size_of::<Bits>()];
 
 unsafe extern "C" {
     // Existing MM symbols called directly.
-    fn mm_seg_index_invalidate(mm: *mut c_void);
     fn mm_pte_flags_apply_prot(pte: usize, apply: usize) -> usize;
     fn mm_demote_huge_page(mm: *mut c_void, va: usize) -> i32;
     fn mm_file_cache_mapping_get(vma: *mut c_void, va: usize, pfn: u32) -> *mut c_void;
@@ -304,7 +303,8 @@ pub unsafe extern "C" fn a20_mprotect_locked_rust(
     if end > unsafe { a20_mprotect_user_va_limit() } {
         return ENOMEM;
     }
-    unsafe { mm_seg_index_invalidate(mm) };
+    // Protection bits do not change index ordering. Splits and merges
+    // maintain the index when they change the set of records.
 
     // Coverage first: a hole means nothing is changed.
     let mut covered = addr;

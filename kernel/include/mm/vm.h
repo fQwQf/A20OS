@@ -433,8 +433,10 @@ typedef struct mm_struct {
     refcount_t refcount;
 #ifndef CONFIG_NOMMU
     /* Tracked address spaces are linked in publication order. */
-    struct mm_struct *file_maps_prev, *file_maps_next;
-    bool file_maps_tracked;
+    struct mm_struct *mappings_prev, *mappings_next;
+    bool mappings_tracked;
+    bool had_huge_mapping;
+    bool defer_mapping_publication;
 #endif
 #ifdef CONFIG_NOMMU
     void      *nommu_allocs[NOMMU_ALLOC_MAX];
@@ -447,7 +449,9 @@ typedef struct mm_struct {
 mm_struct_t *mm_create(void);
 mm_struct_t *mm_get(mm_struct_t *mm);
 void         mm_destroy(mm_struct_t *mm);
-void         mm_file_maps_track(mm_struct_t *mm);
+mm_struct_t *mm_mappings_next(mm_struct_t *previous, bool huge_only);
+void         mm_track_huge_mapping(mm_struct_t *mm);
+void         mm_mappings_track(mm_struct_t *mm);
 void         mm_file_maps_adopt(mm_struct_t *mm);
 void         mm_file_truncate(struct vnode *vn, uint64_t size);
 void         mm_file_remap_range(struct vnode *vn, uint64_t start, uint64_t end);

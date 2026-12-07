@@ -58,8 +58,10 @@ void x86_64_set_trap_epc(uint64_t value) {
 static void handle_timer_irq(int from_user) {
     timer_irq_tick();
     kernel_progress_timer_tick();
-    timer_set_interval(proc_next_timer_interval(timer_get_ticks()));
     proc_sched_tick(from_user);
+    /* The tick removes expired waits. Program the next live deadline after
+     * expiry so the one-shot timer does not immediately fire for an old one. */
+    timer_set_interval(proc_next_timer_interval(timer_get_ticks()));
 }
 
 static uint64_t gdt[CONFIG_NR_CPUS][8];
@@ -115,7 +117,6 @@ extern void x86_64_syscall_entry(void);
 #define MSR_FS_BASE     0xC0000100
 #define MSR_IA32_APIC_BASE 0x1B
 #define MSR_IA32_APIC_BASE_ENABLE (1ULL << 11)
-#define MSR_IA32_APIC_BASE_BSP    (1ULL << 8)
 #define MSR_IA32_APIC_BASE_X2APIC (1ULL << 10)
 #define EFER_SCE        (1ULL << 0)
 #define EFER_NXE        (1ULL << 11)
@@ -237,22 +238,21 @@ static void pic_eoi(uint64_t vector) {
 }
 
 static void lapic_enable(void) {
-    /* IA32_APIC_BASE decides how a device's interrupt message reaches the core.
-     * Firmware normally leaves the APIC in xAPIC mode with the BSP enabled, but
-     * a message-signalled device can only post to the memory-mapped register at
-     * LAPIC_BASE, so clear x2APIC (bit 10) and make sure the APIC is on.  The
-     * BSP bit belongs to the boot processor alone -- setting it on an AP would
-     * make two CPUs claim the same logical processor. */
-    uint64_t apic_base;
-    __asm__ __volatile__("rdmsr" : "=a"(apic_base)
-                         : "c"((uint32_t)MSR_IA32_APIC_BASE) : "rdx");
-    apic_base &= ~MSR_IA32_APIC_BASE_X2APIC;
-    apic_base |= MSR_IA32_APIC_BASE_ENABLE;
-    if (cpu_current_id() == 0)
-        apic_base |= MSR_IA32_APIC_BASE_BSP;
-    __asm__ __volatile__("wrmsr" :: "c"((uint32_t)MSR_IA32_APIC_BASE),
-                         "a"((uint32_t)apic_base),
-                         "d"((uint32_t)(apic_base >> 32)));
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                     : "a"(1U), "c"(0U));
+    uint64_t base = rdmsr(MSR_IA32_APIC_BASE);
+    if (!(base & MSR_IA32_APIC_BASE_ENABLE)) {
+        /* Transition through xAPIC before enabling x2APIC. */
+        base |= MSR_IA32_APIC_BASE_ENABLE;
+        wrmsr(MSR_IA32_APIC_BASE, base);
+    }
+    if ((ecx & (1U << 21)) && !(base & MSR_IA32_APIC_BASE_X2APIC)) {
+        base |= MSR_IA32_APIC_BASE_X2APIC;
+        wrmsr(MSR_IA32_APIC_BASE, base);
+    }
+    x86_64_area_store(__builtin_offsetof(struct x86_64_cpu_area, x2apic),
+                      !!(base & MSR_IA32_APIC_BASE_X2APIC));
 
     lapic_write(LAPIC_SVR, 0x1FF);
     lapic_write(LAPIC_LVT_LINT0, cpu_current_id() == 0 ? 0x700 : LAPIC_LVT_MASKED);
@@ -392,69 +392,53 @@ static uint8_t firmware_vector_valid[256];
  * programmed the redirection entry, because that is the only place that knows
  * (see IRQ_TRIGGER_MODEL in drivers/core/driver_hwapi.h). */
 static uint8_t firmware_vector_level[256];
-int arch_firmware_irq_map(uint32_t gsi, uint32_t flags) {
-    unsigned idx; uint32_t entry;
-    /* 0x58..0xef belongs to MSI-X; never alias that allocator's vectors. */
-    if (gsi >= 24 || arch_ioapic_gsi_lookup(gsi, &idx, &entry)) return -EOPNOTSUPP;
-    if (flags != 1 && flags != 2 && flags != 4 && flags != 8) return -EINVAL;
-    uint32_t vector = (gsi == 1 || gsi == 4 || gsi == 12) ? 0x20 + gsi : 0x40 + gsi;
-    uint32_t low = vector | (1U << 16);
-    if (flags == 2 || flags == 8) low |= 1U << 13;
-    if (flags == 4 || flags == 8) low |= 1U << 15;
-    uintptr_t base = arch_ioapic_base(idx);
-    uint32_t reg = 0x10 + entry * 2;
-    if (firmware_vector_valid[vector]) {
-        uint32_t previous = ioapic_read_at(base, reg);
-        if ((previous & ((1U << 13) | (1U << 15))) !=
-            (low & ((1U << 13) | (1U << 15)))) return -EINVAL;
-        return (int)vector;
-    }
-    ioapic_write_at(base, reg + 1, arch_ioapic_dest_id(idx));
-    ioapic_write_at(base, reg, low);
-    firmware_vector_gsi[vector] = gsi; firmware_vector_valid[vector] = 1;
-    firmware_vector_level[vector] = (flags == 4 || flags == 8);
-    return (int)vector;
-}
+/* IOAPIC_INTX_MASK_LOCK:
+ *
+ * A level-triggered INTx line is masked by driver_irq_dispatch() on the CPU
+ * that took the interrupt and unmasked by the driver's thread once it has
+ * cleared the source, possibly on another CPU.  Mask and unmask are a
+ * read-modify-write of one redirection entry, so they must not interleave or
+ * one of them is lost (a line left masked stops delivering, a line left
+ * unmasked storms). PCI MSI-X has a separate mask in its device table. */
+static spinlock_t g_pci_intx_mask_lock = SPINLOCK_INIT;
 
-void x86_64_route_pci_irq(uint32_t gsi, uint8_t vector) {
-    /* PCI INTx is level-triggered and active-low.  Route the GSI to the
-     * vector with physical destination mode aimed at the controller's own
-     * target APIC.
-     * The entry starts MASKED: only request_irq()'s auto-enable (the board
-     * irqchip enable hook) unmasks it, so a device whose handler failed to
-     * register can never hold a shared level line asserted with nobody
-     * clearing its interrupt source. */
-    unsigned idx;
-    uint32_t entry;
-    if (arch_ioapic_gsi_lookup(gsi, &idx, &entry) != 0) {
-        klog_event(KLOG_INFO, "IOAPIC", "gsi %u is in no published range; not routed\n", gsi);
-        return;
-    }
-    uintptr_t base = arch_ioapic_base(idx);
-    uint32_t low_reg = 0x10U + entry * 2U;
-    ioapic_write_at(base, low_reg + 1U, arch_ioapic_dest_id(idx));
-    ioapic_write_at(base, low_reg, (uint32_t)vector | (1U << 13) | (1U << 15) |
-                                   (1U << 16));
-    firmware_vector_level[vector] = 1;
-}
-
-/* Route an ISA IRQ that a PIIX3 PIRQ link feeds into the IOAPIC.  Unlike a
- * direct PCI INTx (level, active-low at the IOAPIC), the PIIX3 converts the
- * PCI line to an ISA-style edge/active-high input before the IOAPIC sees it;
- * programming the entry as level/low leaves the interrupt undelivered. */
-void x86_64_route_isa_irq(uint32_t gsi, uint8_t vector)
+/* A second device may discover an INTx line that is already live. Reuse
+ * its route without changing the mask owned by the interrupt handlers. */
+static int ioapic_route(uint32_t gsi, uint8_t vector, uint32_t mode, int level)
 {
     unsigned idx;
     uint32_t entry;
-    if (arch_ioapic_gsi_lookup(gsi, &idx, &entry) != 0) {
-        klog_event(KLOG_INFO, "IOAPIC", "isa irq %u is in no published range; not routed\n", gsi);
-        return;
-    }
+    if (arch_ioapic_gsi_lookup(gsi, &idx, &entry))
+        return -EOPNOTSUPP;
     uintptr_t base = arch_ioapic_base(idx);
-    uint32_t low_reg = 0x10U + entry * 2U;
-    ioapic_write_at(base, low_reg + 1U, arch_ioapic_dest_id(idx));
-    ioapic_write_at(base, low_reg, (uint32_t)vector | (1U << 15) | (1U << 16));
-    firmware_vector_level[vector] = 0;
+    uint32_t reg = 0x10U + entry * 2U;
+    uint64_t flags = spin_lock_irqsave(&g_pci_intx_mask_lock);
+    int result = vector;
+    if (firmware_vector_valid[vector]) {
+        uint32_t previous = ioapic_read_at(base, reg);
+        if (firmware_vector_gsi[vector] != gsi ||
+            (previous & ((1U << 15) | (1U << 13) | 0xffU)) != (mode | vector))
+            result = -EINVAL;
+    } else {
+        ioapic_write_at(base, reg + 1, arch_ioapic_dest_id(idx));
+        ioapic_write_at(base, reg, mode | vector | (1U << 16));
+        firmware_vector_gsi[vector] = gsi;
+        firmware_vector_level[vector] = level;
+        firmware_vector_valid[vector] = 1;
+    }
+    spin_unlock_irqrestore(&g_pci_intx_mask_lock, flags);
+    return result;
+}
+
+int arch_firmware_irq_map(uint32_t gsi, uint32_t flags) {
+    /* 0x58..0xef belongs to MSI-X; never alias that allocator's vectors. */
+    if (gsi >= 24) return -EOPNOTSUPP;
+    if (flags != 1 && flags != 2 && flags != 4 && flags != 8) return -EINVAL;
+    uint8_t vector = (gsi == 1 || gsi == 4 || gsi == 12) ? 0x20 + gsi : 0x40 + gsi;
+    int level = flags == 4 || flags == 8;
+    uint32_t mode = level ? 1U << 15 : 0;
+    if (flags == 2 || flags == 8) mode |= 1U << 13;
+    return ioapic_route(gsi, vector, mode, level);
 }
 
 /* Legacy i8042 fallback: ACPI sometimes publishes GSI1/GSI12 with level/low
@@ -472,11 +456,13 @@ int x86_64_route_isa_irq_forced(uint32_t gsi, uint32_t vector)
         return -EOPNOTSUPP;
     uintptr_t base = arch_ioapic_base(idx);
     uint32_t low_reg = 0x10U + entry * 2U;
+    uint64_t flags = spin_lock_irqsave(&g_pci_intx_mask_lock);
     ioapic_write_at(base, low_reg + 1U, arch_ioapic_dest_id(idx));
     ioapic_write_at(base, low_reg, vector | (1U << 16)); /* masked, edge/high */
     firmware_vector_gsi[vector] = gsi;
     firmware_vector_valid[vector] = 1;
     firmware_vector_level[vector] = 0;
+    spin_unlock_irqrestore(&g_pci_intx_mask_lock, flags);
     return 0;
 }
 
@@ -496,6 +482,8 @@ int x86_64_route_isa_irq_forced(uint32_t gsi, uint32_t vector)
  * - Only bus 0 takes part in the q35 swizzle, because a device behind a bridge
  *   arrives at the root bus on a pin the bridge chooses (its Interrupt Line
  *   register, offset 0x3D of the bridge header). */
+#define X86_64_MSIX_VECTOR_BASE 0x58
+#define X86_64_MSIX_VECTOR_END  IRQ_VECTOR_RESCHEDULE
 #define X86_64_PCI_VECTOR_BASE 0x40
 #define X86_64_PCI_GSI_BASE    20U
 
@@ -618,11 +606,13 @@ int arch_pci_intx_irq(int bus, int dev, int func, int pin) {
               (((uint32_t)dev + (uint32_t)pin - 1U) & 3U);
     }
 
+    if (gsi >= X86_64_MSIX_VECTOR_BASE - X86_64_PCI_VECTOR_BASE)
+        return -EOPNOTSUPP;
     uint8_t vector = (uint8_t)(X86_64_PCI_VECTOR_BASE + gsi);
-    if (from_pirq)
-        x86_64_route_isa_irq(gsi, vector);
-    else
-        x86_64_route_pci_irq(gsi, vector);
+    uint32_t mode = (1U << 15) | (from_pirq ? 0 : 1U << 13);
+    int rc = ioapic_route(gsi, vector, mode, !from_pirq);
+    if (rc < 0)
+        return rc;
     klog_event(KLOG_INFO, "PCI", "INTx %02u:%02u.%u pin %c -> gsi %u vector 0x%02x (%s)\n",
                (unsigned)bus, (unsigned)dev, (unsigned)func,
                (char)('A' + pin - 1), gsi, vector,
@@ -630,38 +620,8 @@ int arch_pci_intx_irq(int bus, int dev, int func, int pin) {
     return (int)vector;
 }
 
-/* X86_64_MSIX_MODEL:
- * - A message-signalled vector needs no IOAPIC entry: the device posts to the
- *   local APIC's own address register, so the kernel-side programming is one
- *   LVT, not a redirection entry.
- * - The LVT covering vector V sits at LAPIC_LVT_TIMER + (V - 0x10) * 16.  A
- *   processor implements only the first six of those (timer, thermal, perf,
- *   LINT0, LINT1, error), which is why MSI vectors are taken from the top of
- *   the interrupt range: there the delivery mode for the message data the
- *   device sends is fixed rather than derived from an implemented entry.  The
- *   window is 152 vectors, starting just above the IOAPIC-routed PCI window at
- *   0x40-0x57 and ending just below the IPIs at 0xF0-0xF2.  32 was not enough
- *   once more than two devices took the message-signalled path -- virtio alone
- *   wants one vector per queue -- and the allocator hands out a global free
- *   list, so a window another device had already eaten turned into refusals for
- *   requests that ought to have succeeded.
- * - Delivery mode lives in LVT bits 10:8 and 000b already means fixed, so an
- *   entry is just the vector plus the mask bit request_irq() controls.  (The
- *   value 0x10000 a local APIC resets to already decodes as "fixed".) */
-#define X86_64_MSIX_VECTOR_BASE 0x58
-#define X86_64_MSIX_VECTOR_END  0xF0
-
 static int x86_64_msix_vector_p(uint32_t vector) {
     return vector >= X86_64_MSIX_VECTOR_BASE && vector < X86_64_MSIX_VECTOR_END;
-}
-
-void x86_64_msix_lvt_program(uint32_t vector, int masked) {
-    uint32_t offset = LAPIC_LVT_TIMER + (((vector - 0x10U) & 0xFFU) * 16U);
-    lapic_write(offset, vector | (masked ? (uint32_t)LAPIC_LVT_MASKED : 0U));
-}
-
-static void x86_64_msix_lvt(uint32_t vector, int masked) {
-    x86_64_msix_lvt_program(vector, masked);
 }
 
 int arch_irq_msix_vector_range(int *base, int *end) {
@@ -681,27 +641,16 @@ int arch_irq_msix_cpu_count(void)
 #endif
 }
 
-/* Message address that aims an interrupt at logical CPU @cpu.
- *
- * The kernel clears the x2APIC bit in IA32_APIC_BASE (lapic_enable()), so
- * the device is in physical destination mode: bits 31:12 of the address are
- * the APIC ID and the page it selects is that processor's own LAPIC window.
- * The boot CPU keeps APIC ID zero, which is the bare page base and is exactly
- * what was programmed here before affinity existed -- and the same APIC ID
- * zero x86_64_route_pci_irq() already aims every routed INTx line at, so an
- * MSI-X vector and the INTx line it replaces still agree.  A secondary CPU's
- * APIC ID comes from the SMP topology rather than from its logical number,
- * because the two are only equal on the board where CPU 1 happens to be APIC 1.
- * An APIC ID that does not fit the field cannot be addressed at all, so it is
- * refused rather than truncated into some other CPU's page. */
 static uint32_t x86_64_msix_addr_for_cpu(int cpu)
 {
     uint64_t apic_id = 0;
     if (cpu < 0 || (unsigned)cpu >= CONFIG_NR_CPUS)
         return 0;
-    if (cpu != PCI_MSIX_CPU_BOOT &&
-        smp_logical_to_hw((unsigned)cpu, &apic_id) < 0)
-        return 0;
+    if (smp_logical_to_hw((unsigned)cpu, &apic_id) < 0) {
+        if (cpu != PCI_MSIX_CPU_BOOT || arch_current_cpu_id() != PCI_MSIX_CPU_BOOT)
+            return 0;
+        apic_id = arch_smp_boot_hw_id();
+    }
     if (apic_id > 0xFFULL)
         return 0;
     return (uint32_t)(LAPIC_PHYS_BASE + (uint32_t)(apic_id << 12));
@@ -710,17 +659,7 @@ static uint32_t x86_64_msix_addr_for_cpu(int cpu)
 int arch_msix_message_address(uint32_t vector, int cpu, uint32_t *addr_lo,
                              uint32_t *addr_hi)
 {
-    /* The vector travels in the message data, not in the address: the local
-     * APIC takes the low byte of the data word as the interrupt to raise, and
-     * the address says which APIC.  That address has to be the base of
-     * the APIC's own page.  A device is free to aim its message anywhere
-     * inside that page -- real hardware ignores the offset -- but software
-     * that goes off and ORs the vector into the address is relying on the
-     * offset being ignored, and emulators are not obliged to ignore it: the
-     * LAPIC window doubles as a register file, and a write that lands inside
-     * the first kilobyte is read as one, silently delivering nothing.  Posting
-     * to the page base is the one address that means "an interrupt" in every
-     * implementation. */
+    /* xAPIC physical destination in address bits 19:12, vector in data. */
     (void)vector;
     if (!addr_lo || !addr_hi)
         return -EINVAL;
@@ -734,38 +673,25 @@ int arch_msix_message_address(uint32_t vector, int cpu, uint32_t *addr_lo,
 
 int arch_msix_vector_setup(uint32_t vector, int cpu, int masked)
 {
-    if (!x86_64_msix_vector_p(vector))
+    /* PCI MSI-X is delivered directly to the destination APIC. The mask
+     * lives in the device table, and no per-vector LAPIC register exists. */
+    (void)masked;
+    if (!x86_64_msix_vector_p(vector) || !x86_64_msix_addr_for_cpu(cpu))
         return -EINVAL;
-    if (cpu < 0 || (unsigned)cpu >= CONFIG_NR_CPUS)
-        return -EINVAL;
-    if ((unsigned)cpu == arch_current_cpu_id()) {
-        x86_64_msix_lvt(vector, masked);
-        return 0;
-    }
-#if CONFIG_NR_CPUS > 1
-    return x86_64_smp_msix_vector_setup((unsigned)cpu, vector, masked);
-#else
-    return -EINVAL;
-#endif
+    if (cpu != PCI_MSIX_CPU_BOOT && !smp_cpu_is_online((unsigned)cpu))
+        return -ENODEV;
+    return 0;
 }
-
-/* IOAPIC_INTX_MASK_LOCK:
- *
- * A level-triggered INTx line is masked by driver_irq_dispatch() on the CPU
- * that took the interrupt and unmasked by the driver's thread once it has
- * cleared the source, possibly on another CPU.  Mask and unmask are a
- * read-modify-write of one redirection entry, so they must not interleave or
- * one of them is lost (a line left masked stops delivering, a line left
- * unmasked storms).  MSI-X needs no lock: its LVT is per-CPU state. */
-static spinlock_t g_pci_intx_mask_lock = SPINLOCK_INIT;
 
 void x86_64_pci_irq_set_masked(int vector, int masked) {
     if (x86_64_msix_vector_p((uint32_t)vector)) {
-        x86_64_msix_lvt((uint32_t)vector, masked);
+        pci_msix_mask_irq((uint32_t)vector, masked);
         return;
     }
     if (vector < 0 || vector >= 256) return;
-    if (!firmware_vector_valid[vector] && vector < X86_64_PCI_VECTOR_BASE) return;
+    uint64_t lock_flags = spin_lock_irqsave(&g_pci_intx_mask_lock);
+    if (!firmware_vector_valid[vector] && vector < X86_64_PCI_VECTOR_BASE)
+        goto out;
     uint32_t gsi = firmware_vector_valid[vector] ? firmware_vector_gsi[vector] :
         (uint32_t)(vector - X86_64_PCI_VECTOR_BASE);
     unsigned idx;
@@ -774,16 +700,16 @@ void x86_64_pci_irq_set_masked(int vector, int masked) {
      * 0: on a machine with more than one I/O APIC that assumption writes an
      * unrelated controller's entry and leaves this one unmasked. */
     if (arch_ioapic_gsi_lookup(gsi, &idx, &entry) != 0)
-        return;
+        goto out;
     uintptr_t base = arch_ioapic_base(idx);
     uint32_t low_reg = 0x10U + entry * 2U;
-    uint64_t lock_flags = spin_lock_irqsave(&g_pci_intx_mask_lock);
     uint32_t low = ioapic_read_at(base, low_reg);
     if (masked)
         low |= (1U << 16);
     else
         low &= ~(1U << 16);
     ioapic_write_at(base, low_reg, low);
+out:
     spin_unlock_irqrestore(&g_pci_intx_mask_lock, lock_flags);
 }
 
@@ -895,11 +821,6 @@ void arch_handle_irq(uint64_t irq, int from_user) {
         lapic_write(LAPIC_EOI, 0);
         return;
     }
-    if (irq == IRQ_VECTOR_MSIX_VECTOR) {
-        lapic_write(LAPIC_EOI, 0);
-        x86_64_ipi_msix_vector_handler();
-        return;
-    }
 #endif
     if (irq == IRQ_VECTOR_TIMER) {
 #ifdef CONFIG_QEMU_SHARED_SMP
@@ -914,9 +835,8 @@ void arch_handle_irq(uint64_t irq, int from_user) {
          * programmed and never counted here is a routing that went nowhere,
          * which no per-driver counter can show because the driver's handler
          * simply never ran. */
-        if (irq >= X86_64_PCI_VECTOR_BASE &&
-            irq < X86_64_PCI_VECTOR_BASE + 256U)
-            g_pci_gsi_firq[irq - X86_64_PCI_VECTOR_BASE]++;
+        if (irq < 256 && firmware_vector_valid[irq] && firmware_vector_gsi[irq] < 256)
+            g_pci_gsi_firq[firmware_vector_gsi[irq]]++;
         driver_irq_dispatch((uint32_t)irq);
     }
     if (irq == IRQ_VECTOR_KEYBOARD || irq == IRQ_VECTOR_UART ||
