@@ -356,6 +356,25 @@ def build_signature_tar(control_gz: bytes, key: Path,
     return strip_tar_trailer(buf.getvalue())
 
 
+def recipe_placeholders(recipe, repo_root, arch, variant, kernel_build_dir,
+                        build_dir=None, extra_dir=None):
+    pkg = recipe.package
+    ph = Placeholders(
+        arch=arch,
+        native_tag={"riscv64": "rv", "riscv32": "rv32", "loongarch64": "la"}.get(arch, arch),
+        variant=variant,
+        repo=str(repo_root),
+        name=str(pkg["name"]),
+        version=str(pkg["version"]),
+        build_dir=str(build_dir or repo_root / "build" / "user" / variant),
+        extra_dir=str(extra_dir or repo_root / "build" / "user" / "extra" / arch),
+        kernel_build=str(kernel_build_dir or repo_root / "build" / "kernel" / arch),
+    )
+    for key, value in recipe.vars.items():
+        ph[key] = substitute(str(value), ph, f"{recipe.path.name}: [vars] {key}")
+    return ph
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Package A20OS build artifacts as an apk (v2) package.")
@@ -397,19 +416,8 @@ def main() -> None:
         die(f"{recipe_path.name}: package '{pkg['name']}' does not support "
             f"arch '{arch}' (supports: {', '.join(archs)})")
 
-    ph = Placeholders(
-        arch=arch,
-        native_tag={"riscv64": "rv", "riscv32": "rv32", "loongarch64": "la"}.get(arch, arch),
-        variant=variant,
-        repo=str(repo_root),
-        name=str(pkg["name"]),
-        version=str(pkg["version"]),
-        build_dir=str(args.build_dir or repo_root / "build" / "user" / variant),
-        extra_dir=str(args.extra_dir or repo_root / "build" / "user" / "extra" / arch),
-        kernel_build=str(args.kernel_build_dir or repo_root / "build" / "kernel" / arch),
-    )
-    for key, value in recipe.vars.items():
-        ph[key] = substitute(str(value), ph, f"{recipe_path.name}: [vars] {key}")
+    ph = recipe_placeholders(recipe, repo_root, arch, variant, args.kernel_build_dir,
+                             args.build_dir, args.extra_dir)
     for item in args.sets:
         if "=" not in item:
             die(f"--set expects NAME=VALUE, got {item!r}")

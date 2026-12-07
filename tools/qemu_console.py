@@ -123,7 +123,14 @@ def main():
             termios.tcsetattr(0,termios.TCSANOW,settings)
         for fd in (0,1):fcntl.fcntl(fd,fcntl.F_SETFL,flags[fd]|os.O_NONBLOCK)
         with tempfile.TemporaryDirectory(prefix='a20-console-') as directory:
-            process=subprocess.Popen(console_argv(sys.argv[2:],directory),stdin=subprocess.DEVNULL)
+            argv = console_argv(sys.argv[2:], directory)
+            # Keep leased/anonymous disks across the terminal relay's extra exec.
+            pass_fds = []
+            for i, option in enumerate(argv[:-1]):
+                if option == '-add-fd':
+                    pass_fds.extend(int(field[3:]) for field in argv[i+1].split(',')
+                                    if field.startswith('fd='))
+            process=subprocess.Popen(argv,stdin=subprocess.DEVNULL,pass_fds=pass_fds)
             uart=connect(Path(directory)/'uart',process)
             terminal=connect(Path(directory)/'terminal',process)
             requested_exit=False

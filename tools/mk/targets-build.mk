@@ -73,7 +73,7 @@ vf2-extra-sources:
 	tools/boards/vf2/fetch-extra-sources.sh
 
 vf2-world-image:
-	$(MAKE) ARCH=riscv64 PKG_WORLD=$(VF2_WORLD) PKG_ALPINE=1 image-world
+	$(MAKE) ARCH=riscv64 PKG_WORLD=$(VF2_WORLD) PKG_ALPINE=1 world-for-boot
 
 vf2-image: vf2-extra-sources vf2-world-image
 	$(MAKE) ARCH=riscv64 BOARD=visionfive2 ABI=linux BRINGUP=0 NOMMU=1 \

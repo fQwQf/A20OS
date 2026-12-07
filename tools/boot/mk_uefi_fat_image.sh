@@ -15,6 +15,17 @@ world_image=${5:-}
 # the kernel has a writable surface that is independent of the distro rootfs.
 log_mb=${6:-0}
 log_session=${7:-1}
+layout=${8:-boot}
+world_start_mb=256
+world_number=2
+case "$layout" in
+    boot) ;;
+    data)
+        [ -n "$world_image" ] || { echo "data-only disk requires a world" >&2; exit 1; }
+        world_start_mb=1
+        world_number=1 ;;
+    *) echo "unknown disk layout: $layout" >&2; exit 1 ;;
+esac
 
 if [ -z "$efi_image" ] || [ -z "$output" ] || [ -z "$rootfs_image" ]; then
     echo "Usage: $0 <loader.efi> <output.img> <rootfs-fat32.img|-> [esp-entry-name] [world-ext4.img]" >&2
@@ -74,7 +85,7 @@ mkdir -p "$(dirname "$output")"
 rm -f "$output"
 if [ "$log_mb" -gt 0 ]; then
     if [ -n "$world_image" ]; then
-        log_start_mb=$((world_mb + 256))
+        log_start_mb=$((world_mb + world_start_mb))
     else
         log_start_mb=256
     fi
@@ -82,7 +93,7 @@ if [ "$log_mb" -gt 0 ]; then
     # One MiB at the end for the backup GPT.
     truncate -s "$((log_end_mb + 1))M" "$output"
 elif [ -n "$world_image" ]; then
-    truncate -s "$((world_mb + 257))M" "$output"
+    truncate -s "$((world_mb + world_start_mb + 1))M" "$output"
 else
     truncate -s 256M "$output"
 fi
@@ -92,17 +103,19 @@ fi
 # when the disk is exposed through VirtIO-SCSI.  Keep one MiB at each end for
 # GPT metadata/alignment and put a FAT32 ESP in between.
 parted -s "$output" mklabel gpt
-parted -s "$output" mkpart ESP fat32 1MiB 255MiB
-parted -s "$output" set 1 esp on
+if [ "$layout" = boot ]; then
+    parted -s "$output" mkpart ESP fat32 1MiB 255MiB
+    parted -s "$output" set 1 esp on
+fi
 if [ -n "$world_image" ]; then
-    parted -s "$output" mkpart distro ext4 256MiB "$((world_mb + 256))MiB"
-    parted -s "$output" name 2 '"A20OS distro"'
-    dd if="$world_image" of="$output" bs=1M seek=256 conv=sparse,notrunc status=none
+    parted -s "$output" mkpart distro ext4 "${world_start_mb}MiB" "$((world_mb + world_start_mb))MiB"
+    parted -s "$output" name "$world_number" '"A20OS distro"'
+    dd if="$world_image" of="$output" bs=1M seek="$world_start_mb" conv=sparse,notrunc status=none
 fi
 
 if [ "$log_mb" -gt 0 ]; then
     log_partition_number=2
-    [ -n "$world_image" ] && log_partition_number=3
+    [ -n "$world_image" ] && log_partition_number=$((world_number + 1))
     parted -s "$output" mkpart log fat32 "${log_start_mb}MiB" "${log_end_mb}MiB"
     parted -s "$output" name "$log_partition_number" '"A20OS log"'
     log_offset=$((log_start_mb * 1024 * 1024))
@@ -135,6 +148,10 @@ LOGREADME
     rm -f "$log_config"
 fi
 
+if [ "$layout" = data ]; then
+    echo "GPT data disk created: $output"
+    exit 0
+fi
 esp_offset=$((1024 * 1024))
 esp_sectors=$(((255 - 1) * 1024 * 1024 / 512))
 # Constrain the BPB to the GPT extent, excluding the backup GPT tail.
@@ -189,6 +206,9 @@ trap 'rm -f "$tmp_mtoolsrc" "$manifest"' EXIT HUP INT TERM
     fi
 } > "$manifest"
 MTOOLSRC="$tmp_mtoolsrc" mcopy -o "$manifest" b:/A20OS.MANIFEST
-sha256sum "$output" > "$output.sha256"
 echo "GPT/UEFI disk ($arch_slug) created: $output"
-echo "Image checksum: $output.sha256"
+# A staged image receives its final ESP manifest before the publisher hashes it.
+if [ "${A20_STAGING_IMAGE:-0}" != 1 ]; then
+    sha256sum "$output" > "$output.sha256"
+    echo "Image checksum: $output.sha256"
+fi
