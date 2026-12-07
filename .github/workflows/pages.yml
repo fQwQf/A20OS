@@ -27,6 +27,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Initialize tests submodule
+        run: git submodule update --init tests
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
