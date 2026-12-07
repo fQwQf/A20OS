@@ -19,7 +19,7 @@ void mm_seg_index_invalidate(mm_struct_t *mm);
 /* Drop the index's reference before unlinking a mapping. Caller holds mm->lock. */
 void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma);
 /* Caller holds mm->lock. */
-mm_seg_t *mm_first_vma_ending_after(mm_struct_t *mm, vaddr_t addr);
+mm_seg_t *mm_first_vma_ending_after(const mm_struct_t *mm, vaddr_t addr);
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
 /* Detach a run of ordinary frame-backed leaves and return their mapping refs. */
 int pt_unmap_frame_run(mm_struct_t *mm, vaddr_t va, int max_pages, pfn_t *frames);

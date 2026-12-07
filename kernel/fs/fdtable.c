@@ -390,6 +390,31 @@ void fdtable_test_set_unshare_fail(int enabled)
 }
 #endif
 
+/* A poll on an empty slot immediately observes POLLNVAL. Only removing or
+ * replacing an occupied slot can invalidate a sleeping poll's pinned file.
+ * Registration is followed by an identity check in readiness_wait_files_once. */
+static bool fdtable_waits_for_slot(const wait_queue_entry_t *entry, void *arg)
+{
+    return (entry->key & *(const uintptr_t *)arg) != 0;
+}
+
+static void fdtable_notify_replaced_slot(files_struct_t *files, int fd)
+{
+    uintptr_t bit = fdtable_readiness_bit(fd);
+    bool complete;
+    do {
+        proc_wake_q_t wake_q;
+        proc_wake_q_init(&wake_q);
+        wait_queue_collect_matching(&files->readiness_waiters,
+                                    fdtable_waits_for_slot, &bit,
+                                    PROC_WAKE_Q_CAPACITY, PROC_WAKE_EVENT,
+                                    &wake_q, &complete);
+        if (!wake_q.count)
+            break;
+        proc_wake_q_flush(&wake_q);
+    } while (!complete);
+}
+
 static void fdtable_wake_global_close(void)
 {
     wait_queue_wake_all(&fdtable_global_close_waiters, 0, PROC_WAKE_EVENT);
@@ -1692,7 +1717,6 @@ int fdtable_install_vfile(task_t *task, vfile_t *vf, int flags)
         files->bench_install_count++;
 #endif
         spin_unlock_irqrestore(&files->lock, lock_flags);
-        wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
         return fd;
     }
 #ifdef CONFIG_DESKTOP_TABLE_BENCH
@@ -1737,7 +1761,6 @@ int fdtable_install_at(task_t *task, int fd, vfile_t *vf, int flags)
         }
         fdtable_slot_attach(vf);
         spin_unlock_irqrestore(&files->lock, lock_flags);
-        wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
         return 0;
     }
 #endif
@@ -1756,7 +1779,6 @@ int fdtable_install_at(task_t *task, int fd, vfile_t *vf, int flags)
                                       files->capacity, fd);
     fdtable_slot_attach(vf);
     spin_unlock_irqrestore(&files->lock, lock_flags);
-    wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
     return 0;
 }
 
@@ -1821,7 +1843,7 @@ int fdtable_close_files_if_file(files_struct_t *files, int fd, int pid,
      * byte left behind would classify the next occupant of this slot as the
      * descriptor that just left. */
     env_kind_unregister(fd);
-    wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
+    fdtable_notify_replaced_slot(files, fd);
     fdtable_wake_if_last_slot(vf);
     ktrace_fd("[FD] close: pid=%d lfd=%d\n", pid, fd);
     vfs_release_process_file_locks(vf, pid);
@@ -1874,7 +1896,7 @@ int fdtable_test_replace_current_if_file(int fd, vfile_t *expected_vf,
     spin_unlock_irqrestore(&files->lock, flags);
 
     env_kind_unregister(fd);
-    wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
+    fdtable_notify_replaced_slot(files, fd);
     fdtable_wake_if_last_slot(expected_vf);
     vfs_release_process_file_locks(expected_vf, proc_task_tgid(task));
     return fdtable_slot_put(expected_vf);
@@ -1928,8 +1950,6 @@ int fdtable_dup(task_t *task, int oldfd, int minfd, int flags)
             fd = fd < 0 ? fd : -ENOMEM;
         }
         spin_unlock_irqrestore(&files->lock, lock_flags);
-        if (fd >= 0)
-            wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
         return fd;
     }
 #endif
@@ -1967,8 +1987,6 @@ int fdtable_dup(task_t *task, int oldfd, int minfd, int flags)
     }
 #endif
     spin_unlock_irqrestore(&files->lock, lock_flags);
-    if (fd >= 0)
-        wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
     return fd;
 }
 
@@ -2016,8 +2034,8 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
             fdtable_slot_put(old);
             return published;
         }
-        wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
         if (displaced) {
+            fdtable_notify_replaced_slot(files, newfd);
             env_kind_unregister(newfd);
             fdtable_wake_if_last_slot(displaced);
             vfs_release_process_file_locks(displaced, proc_task_tgid(task));
@@ -2048,8 +2066,8 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
     spin_unlock_irqrestore(&files->lock, lock_flags);
     if (rust_result < 0)
         return rust_result;
-    wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
     if (old_new_vf) {
+        fdtable_notify_replaced_slot(files, newfd);
         env_kind_unregister(newfd);
         fdtable_wake_if_last_slot(old_new_vf);
         vfs_release_process_file_locks(old_new_vf, proc_task_tgid(task));

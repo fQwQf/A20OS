@@ -77,9 +77,9 @@ int64_t sys_sendfile(int out_fd, int in_fd, long *off, size_t count);
 int64_t sys_select(int nfds, void *readfds, void *writefds,
                    void *exceptfds, void *timeout);
 int64_t sys_pselect6(int nfds, void *readfds, void *writefds,
-                     void *exceptfds, void *timeout, void *sigmask);
+                     void *exceptfds, void *timeout, void *sigmask, int time32);
 int64_t sys_poll(void *fds, int nfds, int timeout);
-int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsize);
+int64_t sys_ppoll(void *fds, int nfds, void *tmo, void *sigmask, size_t sigsetsize, int time32);
 int64_t sys_epoll_create(int size);
 int64_t sys_epoll_create1(int flags);
 int64_t sys_epoll_ctl(int epfd, int op, int fd, void *event);
@@ -88,8 +88,8 @@ int64_t sys_epoll_pwait(int epfd, void *events, int maxevents, int timeout, cons
 int64_t sys_eventfd2(unsigned initval, int flags);
 int64_t sys_timerfd_create(int clockid, int flags);
 int64_t sys_signalfd4(int fd, const void *mask, size_t sigsetsize, int flags);
-int64_t sys_timerfd_settime(int fd, int flags, const void *new_value, void *old_value);
-int64_t sys_timerfd_gettime(int fd, void *curr_value);
+int64_t sys_timerfd_settime(int fd, int flags, const void *new_value, void *old_value, int time32);
+int64_t sys_timerfd_gettime(int fd, void *curr_value, int time32);
 int64_t sys_inotify_init1(int flags);
 int64_t sys_socket(int domain, int type, int protocol);
 int64_t sys_socketpair(int domain, int type, int protocol, int *sv);

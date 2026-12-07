@@ -79,22 +79,20 @@ endif
 #     recipe stops existing for that one target.  A stamp nobody else has a rule
 #     for cannot collide with anything.
 #
-# The stamp's mtime is set FROM the elf's, not to "now", so this rule does not
-# manufacture a spurious mtime bump.  It does NOT make $(FAT32_IMG) incremental:
-# that target also depends on the phony drvmod-modules (tools/mk/driver-modules.mk
-# :193,:199), so the image is rebuilt on every invocation whatever this stamp
-# says.  Keeping the stamp honest still matters -- it is what makes "did the
-# ramfs guest kernel change?" answerable at all, which is the question this rule
-# exists to answer.
+# The stamp tracks the ELF mtime. For consumers sharing a clean FAT disk,
+# img.py checks the complete payload even when a phony module target ran.
 $(GUEST_KERNEL_RAMFS_STAMP): FORCE
 	$(MAKE) ARCH=$(ARCH) BOARD=$(BOARD) ABI=$(ABI) BRINGUP=0 \
 		RAMFS_USER=1 BUILD_DIR=$(GUEST_KERNEL_RAMFS_DIR) kernel-only
 	@mkdir -p $(dir $@)
 	@touch -r $(GUEST_KERNEL_RAMFS_ELF) $@
 
-$(FAT32_IMG): $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(GUEST_KERNEL_DEP) $(GUEST_KERNEL_RAMFS_DEP)
+ifneq ($(filter package-uefi dev-uefi run-world-auto run-world-dev,$(MAKECMDGOALS)),)
+$(FAT32_IMG): FORCE
+endif
+$(FAT32_IMG): tools/img.py $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(GUEST_KERNEL_DEP) $(GUEST_KERNEL_RAMFS_DEP)
 	@echo "Building FAT32 image..."
-	@$(PYTHON) tools/img.py fat32 \
+	@$(PYTHON) tools/img.py fat32 $(if $(filter 1,$(FAT32_REUSE)),--reuse-fat) \
 		--fat32-img "$(FAT32_IMG)" --fat32-mb "$(FAT32_IMAGE_MB)" \
 		--user-build-dir "$(USER_BUILD_DIR)" --tag "$(NATIVE_TAG)" --mkfs-fat "$(MKFS_FAT)" \
 		--runtime-drvmod "$(RUNTIME_DRVMOD_MODULES)" \
@@ -103,8 +101,8 @@ $(FAT32_IMG): $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(GUEST_KERNEL_DEP) $(GU
 		--libc "$(if $(filter gcc,$(TOOLCHAIN)),$(if $(wildcard user/external/musl/build-$(USER_LIBC_VARIANT)/lib/libc.so),user/external/musl/build-$(USER_LIBC_VARIANT)/lib/libc.so,))" \
 		--libgcc "$(LIBGCC_S_ARCH)" \
 		--protocols "$(PROTOCOLS_LINES)" \
-		--guest-kernel "$(GUEST_KERNEL_ELF)" \
-		--guest-kernel-ramfs "$(GUEST_KERNEL_RAMFS_ELF)" \
+		--guest-kernel "$(GUEST_KERNEL_DEP)" \
+		--guest-kernel-ramfs "$(if $(GUEST_KERNEL_RAMFS_DEP),$(GUEST_KERNEL_RAMFS_ELF))" \
 		--os-release 'ID=A20OS\nNAME="A20OS"\nPRETTY_NAME="A20OS"\nVERSION="0.2"\nVERSION_ID="0.2"\n' \
 		--test-txt 'Hello from A20OS FAT32!\n'
 
@@ -403,6 +401,14 @@ endif
 endif
 endif
 
+install_surface_store = $(PYTHON) tools/drivers/package_surface_wifi.py \
+		--world "$(1)" --firmware-root "$(SURFACE_WCN_FIRMWARE_ROOT)" \
+		$(if $(SURFACE_WCN_BOARD_DATA),--board-data "$(SURFACE_WCN_BOARD_DATA)") \
+		$(if $(3),--efi "$(3)") --manifest "$(2)" \
+		--station "$(SURFACE_STATION_PACKAGE)" --phy "$(RAMFS_USER_BUILD_DIR)/wcn7850-phy.bin" \
+		--station-notices "$(RAMFS_USER_BUILD_DIR)/wcn7850-notices" \
+		$(foreach m,$(WORLD_DRIVER_PACKAGES),--module "$(m)")
+
 .PHONY: aarch64-uefi-image _surface_laptop_7_image
 _surface_laptop_7_image: aarch64-uefi-image
 aarch64-uefi-image: $(VBOX_AARCH64_EFI) $(addprefix $(DRVMOD_BUILD_DIR)/,$(SURFACE_RUNTIME_MODULES)) $(SURFACE_STATION_PACKAGE)
@@ -413,17 +419,11 @@ ifeq ($(WIFI_WCN7850),1)
 	cp --reflink=auto --sparse=always "$(WORLD_IMAGE)" "$(AARCH64_PACKAGED_WORLD)"
 endif
 else
-	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) image-world
+	$(MAKE) PKG_WORLD=$(PKG_WORLD) PKG_SIZE_MB=$(PKG_SIZE_MB_WORLD) world-for-boot
 endif
 ifeq ($(WIFI_WCN7850),1)
 	@test -n "$(SURFACE_WCN_FIRMWARE_ROOT)" || { echo "Set SURFACE_WCN_FIRMWARE_ROOT to a linux-firmware checkout" >&2; exit 1; }
-	$(PYTHON) tools/drivers/package_surface_wifi.py \
-		--world "$(AARCH64_PACKAGED_WORLD)" --firmware-root "$(SURFACE_WCN_FIRMWARE_ROOT)" \
-		$(if $(SURFACE_WCN_BOARD_DATA),--board-data "$(SURFACE_WCN_BOARD_DATA)") \
-		--efi "$<" --manifest "$(BUILD_DIR)/surface-wcn7850-manifest.json" \
-		--station "$(SURFACE_STATION_PACKAGE)" --phy "$(RAMFS_USER_BUILD_DIR)/wcn7850-phy.bin" \
-		--station-notices "$(RAMFS_USER_BUILD_DIR)/wcn7850-notices" \
-		$(foreach m,$(WORLD_DRIVER_PACKAGES),--module "$(m)")
+	$(call install_surface_store,$(AARCH64_PACKAGED_WORLD),$(BUILD_DIR)/surface-wcn7850-manifest.json,$<)
 endif
 	@mkdir -p "$(dir $(AARCH64_UEFI_OUTPUT))"
 	tools/boot/mk_uefi_fat_image.sh $< "$(AARCH64_UEFI_OUTPUT)" - BOOTAA64.EFI "$(AARCH64_PACKAGED_WORLD)" "$(UEFI_LOG_MB)" "$(KLOG_SESSION_NUM)"

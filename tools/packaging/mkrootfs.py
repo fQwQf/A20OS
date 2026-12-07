@@ -24,6 +24,7 @@ the caller; ext4 output is forced to root ownership via -E root_owner).
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -278,7 +279,7 @@ def collect_nonroot_ownership(staging: Path,
     return fixups
 
 
-def check_fits_size_mb(staging: Path, size_mb: int) -> None:
+def check_fits_size_mb(staging: Path, size_mb: int) -> int:
     """Refuse to build an image that cannot hold what was just staged.
 
     ext4 reports an over-full image as `Could not allocate block in ext2
@@ -309,7 +310,7 @@ def check_fits_size_mb(staging: Path, size_mb: int) -> None:
             totals[top] = totals.get(top, 0) + nbytes
 
     if total <= budget:
-        return
+        return total
     biggest = sorted(totals.items(), key=lambda kv: -kv[1])[:5]
     detail = ", ".join(f"{name}/ {nbytes / (1024 * 1024):.0f} MiB"
                        for name, nbytes in biggest)
@@ -352,8 +353,64 @@ def check_staging_space(root: Path, need_mb: int) -> None:
         die(f"cannot measure free space at {root}: {exc}")
     if free_mb < need_mb:
         die(f"{root} has only {free_mb} MiB free but this build needs about "
-            f"{need_mb} MiB; free space on that filesystem (staging is fixed "
-            f"under build/ on purpose, so `make clean` can reach it)")
+            f"{need_mb} MiB; free space on that filesystem")
+
+
+MIB = 1 << 20
+
+
+def package_space(apk_cmd, install_cmd, sudo, packages, cache_dir):
+    """Ask apk for the target dependency closure and price missing archives."""
+    query = [*sudo, *apk_cmd, "query", "--recursive", "--format", "json",
+             "--fields", "name,version,installed-size,file-size", *packages]
+    result = subprocess.run(query, stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        # Older apk.static builds lack JSON queries. Budget a full download
+        # of the resolved world when per-archive sizes are unavailable.
+        estimate = subprocess.run([*sudo, "env", "LC_ALL=C", *install_cmd,
+                                   "--simulate", *packages], stdout=subprocess.PIPE, text=True)
+        match = re.search(r"^OK:\s+([0-9.]+)\s+(B|KiB|MiB|GiB|MB) in ",
+                          estimate.stdout, re.MULTILINE)
+        if estimate.returncode or not match:
+            die("apk could not estimate the size of the requested world")
+        unit = {"B": 1, "KiB": 1024, "MiB": MIB, "MB": MIB, "GiB": 1024*MIB}[match[2]]
+        unpacked = int(float(match[1]) * unit)
+        return unpacked, unpacked
+    cached = {p.name.rsplit(".", 2)[0] for p in cache_dir.glob("*.apk")}
+    unpacked = downloads = 0
+    for pkg in json.loads(result.stdout):
+        unpacked += pkg.get("installed-size", 0)
+        if f"{pkg['name']}-{pkg['version']}" not in cached:
+            downloads += pkg.get("file-size", 0)
+    return unpacked, downloads
+
+
+def sparse_image_space(payload, logical):
+    # Allow for file block rounding, inode tables, bitmaps and the ext4 journal.
+    return min(logical, payload + payload // 10 + logical // 32 + 128 * MIB)
+
+
+def check_build_space(staging, output_dir, cache_dir, payload, downloads, logical, ext4):
+    # Combine simultaneous allocations only when they share a filesystem.
+    budgets = {}
+
+    def add(path, size):
+        device = path.stat().st_dev
+        previous = budgets.get(device, (path, 0))[1]
+        budgets[device] = (path, previous + size)
+
+    staging_size = payload + payload // 10
+    add(staging, staging_size)
+    if downloads:
+        add(cache_dir, downloads)
+    if ext4:
+        add(output_dir, sparse_image_space(payload, logical))
+    elif output_dir.stat().st_dev != staging.stat().st_dev:
+        add(output_dir, staging_size)
+    for path, size in budgets.values():
+        need_mb = (size + MIB - 1) // MIB + 128
+        print(f"mkrootfs: estimated peak additional space on {path}: {need_mb} MiB")
+        check_staging_space(path, need_mb)
 
 
 def read_world(paths: list[Path], arch: str | None = None) -> list[str]:
@@ -510,6 +567,8 @@ def main() -> None:
     ap.add_argument("--ssh-pubkey", type=Path, action="append", default=[],
                     help="public key file to install as root's "
                          "/root/.ssh/authorized_keys; repeatable")
+    ap.add_argument("--installed-packages", type=Path,
+                    help="write the package selection used for image cache validation")
     ap.add_argument("--keep-staging", action="store_true")
     args = ap.parse_args()
 
@@ -591,23 +650,8 @@ def main() -> None:
         output = repo_root / "build" / "images" / f"{stem}-{args.arch}{suffix}"
 
     root = staging_root(repo_root)
-    # The unpacked world stays within size_mb (check_fits_size_mb enforces
-    # that on content, but only after apk has already filled the disk), and
-    # the ext4 image spends about the same again when it lands on the same
-    # filesystem -- which is the default layout, build/tmp and build/images.
-    need_mb = args.size_mb
-    if args.format != "dir":
-        probe = output.parent
-        while not probe.exists() and probe != probe.parent:
-            probe = probe.parent
-        try:
-            same_fs = os.stat(probe).st_dev == os.stat(root).st_dev
-        except OSError:
-            same_fs = True
-        if same_fs:
-            need_mb += args.size_mb + 128
-    check_staging_space(root, need_mb)
-
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tmp_img = None
     staging = Path(tempfile.mkdtemp(prefix="a20os-rootfs-", dir=root))
     print(f"mkrootfs: staging at {staging}")
     try:
@@ -617,18 +661,28 @@ def main() -> None:
         cmd = [
             apk, "--arch", args.arch,
             "--root", str(staging),
-            "--initdb",
-            "--cache-dir", str(cache_dir), "--cache-packages",
+            "--cache-dir", str(cache_dir.resolve()),
         ]
-        if args.usermode:
-            cmd.append("--usermode")
         if args.allow_untrusted:
-            cmd += ["-U", "--allow-untrusted"]
+            cmd.append("--allow-untrusted")
         if keys_dir:
             cmd += ["--keys-dir", str(keys_dir)]
         for repo in repos:
             cmd += ["-X", repo]
-        cmd += ["add"] + pkgs
+        install = [*cmd, "add", "--initdb", "--cache-packages"]
+        if args.usermode:
+            install.append("--usermode")
+        # Refresh unsigned repo indexes once, before solving against them.
+        run(install + (["-U"] if args.allow_untrusted else []), sudo)
+        logical = args.size_mb * MIB
+        payload, downloads = package_space(cmd, install, sudo, pkgs, cache_dir)
+        for overlay in args.overlay:
+            payload += sum((Path(base) / name).lstat().st_size
+                           for base, _, files in os.walk(overlay) for name in files)
+        payload += sum(p.stat().st_size for p in [*args.driver, *args.ssh_pubkey])
+        check_build_space(staging, output.parent, cache_dir, payload, downloads,
+                          logical, args.format == "ext4")
+        cmd = install + pkgs
         # apk --usermode applies the caller's umask to extracted files;
         # pin it so dev images get sane 0755/0644 permissions.
         preexec = (lambda: os.umask(0o022)) if args.usermode else None
@@ -641,6 +695,16 @@ def main() -> None:
         for overlay in args.overlay:
             apply_overlay(overlay, staging, sudo)
         run(cmd, sudo, preexec_fn=preexec)
+        if args.installed_packages:
+            db = staging / "lib/apk/db/installed"
+            try:
+                names = [line[2:] for line in db.read_bytes().splitlines()
+                         if line.startswith(b"P:")]
+                installed = [name.decode() for name in names] or None
+            except (OSError, UnicodeError):
+                installed = None
+            args.installed_packages.write_text(json.dumps(installed))
+
 
         # The stock 4.20.1 GTK helper drops main's reference on D-Bus loss.
         # Build the reviewed source patch before explicit overlays (which
@@ -649,6 +713,13 @@ def main() -> None:
             sys.path.insert(0, str(script_dir))
             from xfsettingsd_fix import install_if_present
             install_if_present(staging, args.arch, sudo)
+        if (staging / "usr/lib/ibus/ibus-ui-gtk3").exists() and (staging / "usr/bin/labwc").exists():
+            from ibus_panel_fix import install as install_ibus_panel
+            install_ibus_panel(staging, args.arch, sudo)
+
+        if (staging / 'usr/bin/xfdesktop').exists() and (staging / 'usr/bin/labwc').exists():
+            from xfw_workspace_fix import install as install_xfw_workspace_fix
+            install_xfw_workspace_fix(staging, args.arch, sudo)
 
         for overlay in args.overlay:
             apply_overlay(overlay, staging, sudo, keep_account_files=True)
@@ -687,7 +758,9 @@ def main() -> None:
         output.parent.mkdir(parents=True, exist_ok=True)
         tmp_img = output.with_suffix(output.suffix + ".tmp")
         tmp_img.unlink(missing_ok=True)
-        check_fits_size_mb(staging, args.size_mb)
+        staged = check_fits_size_mb(staging, args.size_mb)
+        remaining = sparse_image_space(staged, logical)
+        check_staging_space(output.parent, (remaining + MIB - 1) // MIB + 128)
         run(["truncate", "-s", f"{args.size_mb}M", str(tmp_img)], [])
         feature_args = (EXT4_MKFS_ARGS_JOURNAL if args.journal
                         else EXT4_MKFS_ARGS)
@@ -738,6 +811,8 @@ def main() -> None:
         print(f"mkrootfs: wrote {output} ({args.size_mb} MiB, "
               f"{len(pkgs)} packages)")
     finally:
+        if tmp_img is not None:
+            tmp_img.unlink(missing_ok=True)
         if staging.exists():
             if args.keep_staging:
                 print(f"mkrootfs: staging kept at {staging}")

@@ -189,6 +189,13 @@ int  fdtable_dup_current(int oldfd, int minfd, int flags);
 int  fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags);
 int  fdtable_get_cloexec(task_t *task, int fd);
 int  fdtable_set_cloexec(task_t *task, int fd, int cloexec);
+/* A poll registers one interest mask for all its local descriptors. Slots
+ * sharing a bit can cause a harmless rescan. No allocation is needed. */
+static inline uintptr_t fdtable_readiness_bit(int fd)
+{
+    return (uintptr_t)1 << ((unsigned)fd % (8 * sizeof(uintptr_t)));
+}
+
 wait_queue_t *fdtable_current_readiness_queue(void);
 /* Global wake source for readiness watches that retain a VFile directly and
  * must observe its final descriptor-slot close in any task's table. */

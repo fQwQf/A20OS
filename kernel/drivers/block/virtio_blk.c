@@ -40,13 +40,13 @@ _Static_assert(__builtin_offsetof(virtq_desc_t, addr) ==
 #define VIRTIO_BLK_MAX_REQ_SLOTS (VIRTIO_QUEUE_MAX_SIZE / 3)
 #define VIRTIO_BLK_WAIT_TIMEOUT_TICKS (clock_ticks_per_sec() * 30)
 #define VIRTIO_BLK_MAX_RETRIES        3
+#define VIRTIO_BLK_F_SIZE_MAX_BIT     (1U << 1)
 #define VIRTIO_BLK_F_FLUSH_BIT        (1U << 9)
 #define VIRTIO_BLK_RESET_SPINS        1000000U
 #define VIRTIO_BLK_POLL_BACKOFF_MIN_SPINS 4U
 #define VIRTIO_BLK_POLL_BACKOFF_MAX_SPINS 128U
 #define VIRTIO_BLK_BOUNCE_BYTES           (64U * 1024U)
-#define VIRTIO_BLK_BOUNCE_SECTORS         \
-    (VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE)
+#define VIRTIO_BLK_LARGE_BOUNCE_BYTES     (128U * 1024U)
 #define VIRTIO_BLK_MAX_TRANSFER_BYTES     (1024U * 1024U)
 #define VIRTIO_BLK_MAX_TRANSFER_SECTORS   \
     (VIRTIO_BLK_MAX_TRANSFER_BYTES / VIRTIO_BLK_SECTOR_SIZE)
@@ -104,6 +104,8 @@ typedef struct {
      * runtime indexing and match the Rust queue state's active bounds. */
     uint16_t           queue_size;
     uint16_t           request_slots;
+    uint32_t           bounce_bytes;
+    uint32_t           transfer_sectors;
     virtio_blk_req_t   req[VIRTIO_BLK_MAX_REQ_SLOTS];
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
     a20_virtio_blk_queue_state_t queue_state;
@@ -214,7 +216,7 @@ static void virtio_blk_free_dma(virtio_blk_inst_t *inst)
         if (!inst->req[i].dma_buf)
             continue;
         dma_free_coherent_aligned(inst->req[i].dma_buf,
-                                  VIRTIO_BLK_BOUNCE_BYTES,
+                                  inst->bounce_bytes,
                                   inst->req[i].dma_addr);
         inst->req[i].dma_buf = NULL;
         inst->req[i].dma_addr = 0;
@@ -241,8 +243,7 @@ static void virtio_blk_free_dma(virtio_blk_inst_t *inst)
  * Never expose an arbitrary kernel buffer as one VirtIO DMA segment.  Block
  * cache pages and batched writeback buffers are not required to be physically
  * contiguous even when their virtual addresses are contiguous.  Avoid this
- * fragile assumption by using bounded, contiguous bounce storage.  Give every in-flight slot its
- * own 64 KiB DMA buffer so concurrent filesystem requests cannot overwrite
+ * fragile assumption by giving every in-flight slot its own DMA buffer so concurrent filesystem requests cannot overwrite
  * each other while the device still owns a descriptor chain.
  */
 static int virtio_blk_alloc_dma(virtio_blk_inst_t *inst, device_t *dev)
@@ -265,7 +266,7 @@ static int virtio_blk_alloc_dma(virtio_blk_inst_t *inst, device_t *dev)
 
     for (int i = 0; i < VIRTIO_BLK_MAX_REQ_SLOTS; i++) {
         inst->req[i].dma_buf =
-            dma_alloc_coherent_aligned(dev, VIRTIO_BLK_BOUNCE_BYTES, PAGE_SIZE,
+            dma_alloc_coherent_aligned(dev, inst->bounce_bytes, PAGE_SIZE,
                                        &inst->req[i].dma_addr);
         if (!inst->req[i].dma_buf)
             goto fail;
@@ -331,7 +332,7 @@ static int virtio_blk_device_init_locked(virtio_blk_inst_t *inst) {
     uint32_t features_lo = vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
     /* Negotiate the barrier this driver implements. Without this bit, a
      * device offering FLUSH can make each ordinary write synchronous. */
-    uint32_t driver_lo = features_lo & VIRTIO_BLK_F_FLUSH_BIT;
+    uint32_t driver_lo = features_lo & (VIRTIO_BLK_F_FLUSH_BIT | VIRTIO_BLK_F_SIZE_MAX_BIT);
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, driver_lo);
 
@@ -356,6 +357,20 @@ static int virtio_blk_device_init_locked(virtio_blk_inst_t *inst) {
             return -1;
         }
     }
+
+    uint32_t max_bytes = inst->bounce_bytes;
+    if (driver_lo & VIRTIO_BLK_F_SIZE_MAX_BIT) {
+        uint32_t device_max = vt->read32(vt, VIRTIO_MMIO_CONFIG + 8);
+        if (device_max < max_bytes)
+            max_bytes = device_max;
+    }
+    uint32_t sectors = max_bytes / VIRTIO_BLK_SECTOR_SIZE;
+    /* Splitting callers can survive a reset. Keep their initial ceiling
+     * valid for the entire lifetime of this instance. */
+    if (!sectors || sectors < inst->transfer_sectors)
+        return -EINVAL;
+    if (!inst->transfer_sectors)
+        inst->transfer_sectors = sectors;
 
     vt->write32(vt, VIRTIO_MMIO_QUEUE_SEL, 0);
     uint32_t qmax = vt->read32(vt, VIRTIO_MMIO_QUEUE_NUM_MAX);
@@ -442,7 +457,7 @@ static int virtio_blk_device_init_locked(virtio_blk_inst_t *inst) {
 
     inst->blk.desc_idx  = 0;
     inst->blk.last_used = 0;
-    inst->flush_supported = driver_lo != 0;
+    inst->flush_supported = (driver_lo & VIRTIO_BLK_F_FLUSH_BIT) != 0;
     inst->blk.valid     = 1;
     return 0;
 }
@@ -452,7 +467,17 @@ static int virtio_blk_init_instance(virtio_blk_inst_t *inst, device_t *dev) {
 
     inst->blk.legacy = inst->vt.legacy;
     spin_init(&inst->lock);
-    if (virtio_blk_alloc_dma(inst, dev) != 0) {
+    inst->bounce_bytes = VIRTIO_BLK_BOUNCE_BYTES;
+#ifdef CONFIG_64BIT
+    inst->bounce_bytes = VIRTIO_BLK_LARGE_BOUNCE_BYTES;
+#endif
+    int alloc = virtio_blk_alloc_dma(inst, dev);
+    if (alloc && inst->bounce_bytes > VIRTIO_BLK_BOUNCE_BYTES) {
+        /* The failed allocation released every slot before publication. */
+        inst->bounce_bytes = VIRTIO_BLK_BOUNCE_BYTES;
+        alloc = virtio_blk_alloc_dma(inst, dev);
+    }
+    if (alloc) {
         printf("[VIRTIO%d] Failed to allocate contiguous DMA memory\n", idx);
         return -1;
     }
@@ -552,7 +577,7 @@ static void virtio_blk_complete_used_locked(virtio_blk_inst_t *inst,
             virtio_blk_fail_queue_locked(inst, wake_q);
             return;
         }
-        req->result = result == 0 ? 0 : -1;
+        req->result = result;
         if (req->result < 0)
             printf("[VIRTIO%d] bad completion head=%u status=%u used_len=%u expected>=%u\n",
                    inst->slot, head, inst->status[head], used_len, expected_len);
@@ -587,7 +612,7 @@ static void virtio_blk_complete_used_locked(virtio_blk_inst_t *inst,
             uint32_t expected_len = req->write ? 1U : (uint32_t)req->bytes + 1U;
             req->result =
                 (inst->status[head] == VIRTIO_BLK_S_OK &&
-                 used_len >= expected_len) ? 0 : -1;
+                 used_len >= expected_len) ? 0 : -EIO;
             if (req->result < 0) {
                 printf("[VIRTIO%d] bad completion head=%u status=%u "
                        "used_len=%u expected>=%u\n",
@@ -725,7 +750,7 @@ static void virtio_blk_fail_queue_locked(virtio_blk_inst_t *inst,
     }
     for (int n = 0; n < failed; n++) {
         virtio_blk_req_t *req = &inst->req[slots[n]];
-        req->result = -1;
+        req->result = -EIO;
         req->done = 1;
         if (wake_q)
             (void)wait_queue_collect_all(&req->waiters, 0,
@@ -736,7 +761,7 @@ static void virtio_blk_fail_queue_locked(virtio_blk_inst_t *inst,
         virtio_blk_req_t *req = &inst->req[i];
         if (!req->in_use)
             continue;
-        req->result = -1;
+        req->result = -EIO;
         req->done = 1;
         if (wake_q)
             (void)wait_queue_collect_all(&req->waiters, 0,
@@ -870,7 +895,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     uint16_t slot = req->head;
 
     int error = 0;
-    if (!flush && bytes > VIRTIO_BLK_BOUNCE_BYTES) {
+    if (!flush && sectors > inst->transfer_sectors) {
         error = -EINVAL;
     } else if ((write || flush) && inst->writeback_lost) {
         error = -EIO;
@@ -885,7 +910,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     }
 
     req->done = 0;
-    req->result = -1;
+    req->result = -EIO;
     req->write = write;
     req->flush = flush;
     req->buf = buf;
@@ -902,7 +927,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
      * allocation.  A caller buffer is arbitrary kernel storage: it may span
      * discontiguous frames, and a direct-map virtual-to-physical translation
      * is not a device address on an IOMMU domain.  Bouncing is bounded by
-     * VIRTIO_BLK_BOUNCE_BYTES and is the one path that is valid on both
+     * the negotiated segment size and is the one path valid on both
      * identity and translated DMA providers.  The caller retains its buffer
      * only until the synchronous wait returns.
      */
@@ -1256,6 +1281,116 @@ static int virtio_blk_rw(int idx, uint64_t lba, void *buf, size_t sectors,
     return -1;
 }
 
+static int virtio_blk_batch_window(virtio_blk_inst_t *inst, const block_write_t *ranges,
+                                   size_t nr, int write)
+{
+    if (!inst || inst->slot < 0 || inst->slot >= VIRTIO_MAX_DEVS ||
+        &g_insts[inst->slot] != inst ||
+        !__atomic_load_n(&inst->ever_published, __ATOMIC_ACQUIRE) || !inst->blk.valid)
+        return -ENODEV;
+
+    size_t window_limit = inst->request_slots;
+    if (window_limit > 16)
+        window_limit = 16;
+    size_t index = 0;
+    size_t chunk_off = 0;
+
+    while (index < nr) {
+        virtio_blk_req_t *pending[VIRTIO_BLK_MAX_REQ_SLOTS];
+        uint64_t pending_lba[VIRTIO_BLK_MAX_REQ_SLOTS];
+        size_t submitted = 0;
+        int submit_error = 0;
+        int queue_full = 0;
+
+        while (submitted < window_limit && index < nr) {
+            /* Each slot has one bounded DMA segment; a larger
+             * vector from the block cache must be split here rather than
+             * rejected, because read_sector/write_sector already split it. */
+            size_t remaining = ranges[index].count - chunk_off;
+            size_t chunk = remaining > inst->transfer_sectors
+                               ? inst->transfer_sectors : remaining;
+            uint64_t lba = ranges[index].lba + chunk_off;
+            const void *buf = (const uint8_t *)ranges[index].buf +
+                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
+            proc_wake_q_t wake_q;
+            proc_wake_q_init(&wake_q);
+            uint64_t flags = spin_lock_irqsave(&inst->lock);
+            virtio_blk_req_t *req = NULL;
+            int submit_ret = 0;
+            if (!inst->blk.valid || inst->closing) {
+                submit_error = inst->closing ? -ESHUTDOWN : -ENODEV;
+            } else {
+                req = virtio_blk_alloc_req_locked(inst, &wake_q, chunk, write, 0);
+                if (req) {
+                    submit_ret = virtio_blk_submit_req(
+                        inst, req, lba, (void *)buf, chunk, write, 0, 0);
+                    if (submit_ret < 0)
+                        req->in_use = 0;
+                } else {
+                    queue_full = 1;
+                }
+            }
+            spin_unlock_irqrestore(&inst->lock, flags);
+            (void)proc_wake_q_flush(&wake_q);
+
+            if (submit_error)
+                break;
+            if (!req)
+                break;
+            if (submit_ret < 0) {
+                submit_error = submit_ret;
+                break;
+            }
+            pending[submitted] = req;
+            pending_lba[submitted] = lba;
+            submitted++;
+            chunk_off += chunk;
+            if (chunk_off == ranges[index].count) {
+                index++;
+                chunk_off = 0;
+            }
+        }
+
+        if (submitted > 0) {
+            uint64_t flags = spin_lock_irqsave(&inst->lock);
+            if (inst->blk.valid)
+                virtio_blk_kick_locked(inst);
+            spin_unlock_irqrestore(&inst->lock, flags);
+        }
+
+        if (submitted == 0 && queue_full && !submit_error) {
+            size_t remaining = ranges[index].count - chunk_off;
+            size_t chunk = remaining > inst->transfer_sectors
+                               ? inst->transfer_sectors : remaining;
+            uint64_t lba = ranges[index].lba + chunk_off;
+            const void *buf = (const uint8_t *)ranges[index].buf +
+                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
+            int ret = virtio_blk_rw(inst->slot, lba, (void *)buf, chunk, write, 0);
+            if (ret < 0)
+                return ret;
+            chunk_off += chunk;
+            if (chunk_off == ranges[index].count) {
+                index++;
+                chunk_off = 0;
+            }
+            continue;
+        }
+
+        int wait_error = 0;
+        for (size_t i = 0; i < submitted; i++) {
+            int ret = virtio_blk_wait_req_timed(inst, pending[i],
+                                                pending_lba[i]);
+            if (ret < 0 && !wait_error)
+                wait_error = ret;
+        }
+        if (submit_error)
+            return submit_error;
+        if (wait_error)
+            return wait_error;
+    }
+    return 0;
+}
+
 static int virtio_blk_transfer(int idx, uint64_t lba, void *buf,
                                 size_t sectors, int write)
 {
@@ -1265,7 +1400,16 @@ static int virtio_blk_transfer(int idx, uint64_t lba, void *buf,
     int ret = virtio_blk_call_begin(inst);
     if (ret) { virtio_blk_put_instance(inst); return ret; }
     uint8_t *cursor = buf;
-    const size_t bounce_sectors = VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE;
+    const size_t bounce_sectors = inst->transfer_sectors;
+    /* Submit consecutive read segments together and wait once per window.
+     * If any segment fails, all outstanding DMA has been drained. Replay
+     * through the serial path so reads retain their normal retry policy. */
+    if (!write && sectors > bounce_sectors && buf &&
+        lba < inst->blk.capacity && sectors <= inst->blk.capacity - lba) {
+        block_write_t range = { .lba = lba, .buf = buf, .count = sectors };
+        if (virtio_blk_batch_window(inst, &range, 1, 0) == 0)
+            sectors = 0;
+    }
     while (sectors) {
         size_t chunk = sectors > bounce_sectors ? bounce_sectors : sectors;
         ret = virtio_blk_rw(idx, lba, cursor, chunk, write, 0);
@@ -1305,117 +1449,6 @@ static int blk_write_sector(block_dev_t *dev, uint64_t lba, const void *buf, siz
     return virtio_blk_write(inst->slot, lba, buf, count);
 }
 
-static int blk_write_batch_window(block_dev_t *dev, const block_write_t *writes,
-                                  size_t nr)
-{
-    virtio_blk_inst_t *inst = (virtio_blk_inst_t *)dev->priv;
-    if (!inst || inst->slot < 0 || inst->slot >= VIRTIO_MAX_DEVS ||
-        &g_insts[inst->slot] != inst ||
-        !__atomic_load_n(&inst->ever_published, __ATOMIC_ACQUIRE) || !inst->blk.valid)
-        return -ENODEV;
-
-    size_t window_limit = inst->request_slots;
-    if (window_limit > 16)
-        window_limit = 16;
-    size_t index = 0;
-    size_t chunk_off = 0;
-
-    while (index < nr) {
-        virtio_blk_req_t *pending[VIRTIO_BLK_MAX_REQ_SLOTS];
-        uint64_t pending_lba[VIRTIO_BLK_MAX_REQ_SLOTS];
-        size_t submitted = 0;
-        int submit_error = 0;
-        int queue_full = 0;
-
-        while (submitted < window_limit && index < nr) {
-            /* submit_req bounces through a 64 KiB driver buffer; a larger
-             * vector from the block cache must be split here rather than
-             * rejected, because read_sector/write_sector already split it. */
-            size_t remaining = writes[index].count - chunk_off;
-            size_t chunk = remaining > VIRTIO_BLK_BOUNCE_SECTORS
-                               ? VIRTIO_BLK_BOUNCE_SECTORS : remaining;
-            uint64_t lba = writes[index].lba + chunk_off;
-            const void *buf = (const uint8_t *)writes[index].buf +
-                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
-            proc_wake_q_t wake_q;
-            proc_wake_q_init(&wake_q);
-            uint64_t flags = spin_lock_irqsave(&inst->lock);
-            virtio_blk_req_t *req = NULL;
-            int submit_ret = 0;
-            if (!inst->blk.valid || inst->closing) {
-                submit_error = inst->closing ? -ESHUTDOWN : -ENODEV;
-            } else {
-                req = virtio_blk_alloc_req_locked(inst, &wake_q, chunk, 1, 0);
-                if (req) {
-                    submit_ret = virtio_blk_submit_req(
-                        inst, req, lba, (void *)buf, chunk, 1, 0, 0);
-                    if (submit_ret < 0)
-                        req->in_use = 0;
-                } else {
-                    queue_full = 1;
-                }
-            }
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
-
-            if (submit_error)
-                break;
-            if (!req)
-                break;
-            if (submit_ret < 0) {
-                submit_error = submit_ret;
-                break;
-            }
-            pending[submitted] = req;
-            pending_lba[submitted] = lba;
-            submitted++;
-            chunk_off += chunk;
-            if (chunk_off == writes[index].count) {
-                index++;
-                chunk_off = 0;
-            }
-        }
-
-        if (submitted > 0) {
-            uint64_t flags = spin_lock_irqsave(&inst->lock);
-            if (inst->blk.valid)
-                virtio_blk_kick_locked(inst);
-            spin_unlock_irqrestore(&inst->lock, flags);
-        }
-
-        if (submitted == 0 && queue_full && !submit_error) {
-            size_t remaining = writes[index].count - chunk_off;
-            size_t chunk = remaining > VIRTIO_BLK_BOUNCE_SECTORS
-                               ? VIRTIO_BLK_BOUNCE_SECTORS : remaining;
-            uint64_t lba = writes[index].lba + chunk_off;
-            const void *buf = (const uint8_t *)writes[index].buf +
-                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
-            int ret = blk_write_sector(dev, lba, buf, chunk);
-            if (ret < 0)
-                return ret;
-            chunk_off += chunk;
-            if (chunk_off == writes[index].count) {
-                index++;
-                chunk_off = 0;
-            }
-            continue;
-        }
-
-        int wait_error = 0;
-        for (size_t i = 0; i < submitted; i++) {
-            int ret = virtio_blk_wait_req_timed(inst, pending[i],
-                                                pending_lba[i]);
-            if (ret < 0 && !wait_error)
-                wait_error = ret;
-        }
-        if (submit_error)
-            return submit_error;
-        if (wait_error)
-            return wait_error;
-    }
-    return 0;
-}
-
 static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
                                 size_t nr)
 {
@@ -1427,27 +1460,9 @@ static int blk_write_batch_impl(block_dev_t *dev, const block_write_t *writes,
             return -EINVAL;
     }
 
-    /* Cache writeback coalesces adjacent pages into vectors of up to 1 MiB.
-     * Each queue slot owns a smaller DMA bounce buffer, just as for scalar I/O. */
-    const size_t limit = VIRTIO_BLK_BOUNCE_BYTES / VIRTIO_BLK_SECTOR_SIZE;
-    block_write_t batch[16];
-    size_t n = 0;
-    for (size_t i = 0; i < nr; i++) {
-        for (size_t off = 0; off < writes[i].count;) {
-            size_t count = writes[i].count - off;
-            if (count > limit) count = limit;
-            batch[n++] = (block_write_t){ .lba = writes[i].lba + off,
-                .buf = (const uint8_t *)writes[i].buf + off * VIRTIO_BLK_SECTOR_SIZE,
-                .count = count };
-            off += count;
-            if (n == sizeof(batch) / sizeof(batch[0])) {
-                int rc = blk_write_batch_window(dev, batch, n);
-                if (rc < 0) return rc;
-                n = 0;
-            }
-        }
-    }
-    return n ? blk_write_batch_window(dev, batch, n) : 0;
+    /* The window splits each vector to the negotiated limit while filling
+     * available queue slots, and drains submitted requests on error. */
+    return virtio_blk_batch_window(dev->priv, writes, nr, 1);
 }
 
 static int blk_write_batch(block_dev_t *dev, const block_write_t *writes,
@@ -1472,14 +1487,24 @@ int virtio_blk_flush(int idx) {
     if (!ret) {
         uint64_t flags = spin_lock_irqsave(&inst->lock);
         uint64_t epoch = inst->write_epoch;
-        bool idle = inst->in_flight == 0;
-        bool clean = idle && !inst->writeback_pending && !inst->writeback_lost &&
+        /* Reads can overlap a barrier without dirtying the device. A write
+         * still owned by a waiter is conservatively treated as outstanding. */
+        bool writes_idle = true;
+        if (inst->in_flight && inst->writeback_pending) {
+            for (uint16_t i = 0; i < inst->request_slots; i++) {
+                if (inst->req[i].in_flight_counted && inst->req[i].write) {
+                    writes_idle = false;
+                    break;
+                }
+            }
+        }
+        bool clean = !inst->writeback_pending && !inst->writeback_lost &&
                      inst->blk.valid && !inst->closing;
         spin_unlock_irqrestore(&inst->lock, flags);
 
         if (!clean)
             ret = virtio_blk_rw(idx, 0, NULL, 0, 0, 1);
-        if (!clean && !ret && idle) {
+        if (!clean && !ret && writes_idle) {
             /* Remember the barrier only when all preceding writes had
              * completed and no new write or reset raced with it. */
             flags = spin_lock_irqsave(&inst->lock);

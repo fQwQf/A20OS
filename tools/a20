@@ -31,6 +31,9 @@ from __future__ import annotations
 
 import argparse
 import shlex
+import fcntl
+from contextlib import ExitStack
+import subprocess
 import difflib
 import re
 import sys
@@ -218,8 +221,8 @@ def _gate_qemu(inst: Instance, action: str, *, check_image: bool = True,
                dry_run: bool = False) -> None:
     """Block until the host can host this instance; see tools/cli/a20_resource.gate_qemu.
 
-    `check_image=False` is for the callers whose make target runs `image-world`
-    before QEMU: the bytes on disk now are not the bytes that get booted, so
+    `check_image=False` is for targets that compose or select a world disk
+    before QEMU: the bytes in build/images need not be what gets booted, so
     fscking them only reports the damage the *previous* run left behind.  A dry
     run boots nothing at all and must not be refused either -- the same rule
     `_gate_resources` already follows for waiting.
@@ -307,17 +310,15 @@ def cmd_run(args: argparse.Namespace) -> None:
     _check_runnable(inst, "run")
     _gate_resources(inst, args)
     _echo(_port_note(inst))
-    # run-world and run-world-gui both run `image-world` before QEMU, so for a
-    # world instance the file on disk is a leftover from the previous run, not
-    # what gets booted.  fscking it here is what used to force a separate
-    # `a20 build` between two `a20 run`s: the journal-less ext4 is dirty after
-    # every run, because the guest is killed rather than shut down.
+    # World runs assemble a fresh disk or select a leased clean base. The
+    # deliverable in build/images is not the disk to preflight here.
     _gate_qemu(inst, "run", check_image=inst.rootfs.world is None,
                dry_run=getattr(args, "dry_run", False))
     if inst.rootfs.world is not None:
         # apk world images boot as the second disk; init chroots into them.
-        target = "run-world-gui" if inst.gui.enabled else "run-world"
-        exec_make(inst, target, list(args.make_args), args.dry_run)
+        target = "run-world-dev" if getattr(args, "dev", False) else "run-world-auto"
+        exec_make(inst, target, [*args.make_args, f"DEV_WORLD_GUI={int(bool(inst.gui.enabled))}"],
+                  args.dry_run)
         return
     exec_make(inst, "_run_impl", list(args.make_args), args.dry_run)
 
@@ -685,7 +686,33 @@ def _flash_backends():
 def cmd_package(args: argparse.Namespace) -> None:
     inst = _load(args.instance)
     _gate_resources(inst, args, guest=False)
-    run_package(inst, list(args.make_args), args.dry_run)
+    if inst.package.kind not in ("uefi-disk", "uefi-image"):
+        if args.esp or args.split or (args.dev and inst.package.kind != "kernel-bundle"):
+            raise A20Error(f"{inst.name}: development EFI media require a UEFI package",
+                           hint="use the instance's normal package target for its firmware format")
+        return run_package(inst, list(args.make_args), args.dry_run)
+    if Path(inst.name).name != inst.name or inst.name in (".", ".."):
+        raise A20Error("invalid media instance name")
+    if args.split and not inst.kernel.ramfs_distro:
+        raise A20Error("--split requires a separate distro partition")
+    directory = REPO_ROOT / "build/dev-media" / (inst.name + ("-split" if args.split else ""))
+    # Both layouts and regular packages may compile in the same kernel tree.
+    with ExitStack() as stack:
+        if not args.dry_run:
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context((directory.parent / f".{inst.name}.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if not (args.dev or args.esp or args.split):
+            return run_package(inst, list(args.make_args), args.dry_run)
+        exec_make(inst, "dev-uefi", [*args.make_args, f"DEV_MEDIA_DIR={directory}",
+                                    f"DEV_SPLIT={int(args.split)}"], args.dry_run)
+        if args.esp:
+            update = [sys.executable, str(REPO_ROOT/"tools/boot/dev_uefi.py"),
+                      str(directory), str(args.esp.resolve())]
+            if args.dry_run:
+                print(shlex.join(update))
+            elif subprocess.run(update).returncode:
+                raise A20Error("development ESP update failed")
 
 
 def cmd_show(args: argparse.Namespace) -> int:
@@ -1134,6 +1161,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_instance_cmd("build", "build the instance image", with_make_args=True)
     add_instance_cmd("prepare", "prepare the board's pinned boot firmware", with_make_args=True)
     prun = add_instance_cmd("run", "build and boot the instance in QEMU", with_make_args=True)
+    prun.add_argument("--dev", action="store_true", help="explicitly request an ephemeral world run (the default with the base cache)")
     prun.add_argument("--name", help="create a named runtime with private writable disks")
     prun.add_argument("--detach", action="store_true", help="leave the named runtime running")
     prun.add_argument("--no-build", action="store_true", help="use existing artifacts for a named run")
@@ -1156,8 +1184,10 @@ def build_parser() -> argparse.ArgumentParser:
                      with_make_args=True)
     add_instance_cmd("flash", "build firmware and flash it to the board ([flash] section)",
                      with_make_args=True)
-    add_instance_cmd("package", "build and assemble the artifact in [package]",
-                     with_make_args=True)
+    package = add_instance_cmd("package", "build and assemble the artifact in [package]", True)
+    package.add_argument("--dev", action="store_true", help="prepare separate development artifacts (ordinary UEFI packages are already incremental)")
+    package.add_argument("--split", action="store_true", help="create a boot disk and a data-only GPT disk")
+    package.add_argument("--esp", type=Path, help="update the EFI file on a matching mounted A20OS ESP")
 
     # Tab completion: `completion` prints the shell shim, `complete` answers
     # one completion query (hidden -- it is plumbing the shim calls).  Both

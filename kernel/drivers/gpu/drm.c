@@ -49,6 +49,7 @@
 #define DRM_MAX_GEM_NAMES 64
 #define DRM_EVENT_FLIP_COMPLETE 0x02
 #define DRM_CTX_EVENT_MAX 16
+#define DRM_REFRESH_HZ 60
 
 /*
  * The single buffer abstraction.  A GEM object is a VMO plus the metadata
@@ -173,6 +174,8 @@ struct drm_device {
     struct {
         mutex_t lock;
         wait_queue_t waiters;
+        struct driver_work *work;
+        uint64_t next_tick;
         int flip_pending;
         drm_context_t *flip_ctx;
         uint64_t flip_user_data;
@@ -192,6 +195,7 @@ static drm_device_t *g_drm_devices;
 static struct driver_workqueue *g_drm_reaper_queue;
 static struct driver_work *g_drm_reaper_work;
 static void drm_reap(void *unused);
+static void drm_vblank_complete(void *context);
 
 static int drm_reaper_init(void)
 {
@@ -252,8 +256,11 @@ static int drm_device_get(class_device_t *publication, drm_device_t **out)
     mutex_init(&device->store_lock);mutex_init(&device->gpu_lock);
     mutex_init(&device->vblank.lock);
     wait_queue_init(&device->gpu_waiters);wait_queue_init(&device->vblank.waiters);
-    int result = class_device_set_offline(publication, drm_device_offline, device);
+    device->vblank.work = driver_work_create(g_drm_reaper_queue, drm_vblank_complete, device);
+    int result = device->vblank.work ?
+        class_device_set_offline(publication, drm_device_offline, device) : -ENOMEM;
     if (result) {
+        if (device->vblank.work) driver_work_put(device->vblank.work);
         class_device_put(publication);kfree(device);
         mutex_unlock(&g_drm_devices_lock);
         return result;
@@ -641,33 +648,39 @@ struct drm_event_vblank {
     uint32_t crtc_id;
 };
 
-/* Move a pending flip into its owner's event FIFO once the present has
- * completed (which, on this hardware, is before the ioctl returns).
- * Caller holds call->device->vblank.lock. */
-static void drm_vblank_deliver_due_locked(drm_call_t *call)
+/* The single virtual CRTC advertises a fixed refresh rate. A transfer to
+ * host memory can finish far sooner than a refresh. Publish at most one
+ * completion per refresh so an event-driven compositor can pace its frames. */
+static void drm_vblank_complete(void *context)
 {
-    if (!call->device->vblank.flip_pending)
+    drm_device_t *device = context;
+    mutex_lock(&device->vblank.lock);
+    if (!device->vblank.flip_pending) {
+        mutex_unlock(&device->vblank.lock);
         return;
-
-    drm_context_t *ctx = call->device->vblank.flip_ctx;
-    unsigned next = (ctx->ev_tail + 1) % DRM_CTX_EVENT_MAX;
-    if (next != ctx->ev_head) {
+    }
+    drm_context_t *ctx = device->vblank.flip_ctx;
+    unsigned next = ctx ? (ctx->ev_tail + 1) % DRM_CTX_EVENT_MAX : 0;
+    if (ctx && next != ctx->ev_head) {
         struct drm_event_vblank event;
         memset(&event, 0, sizeof(event));
         uint64_t ts[2] = { 0, 0 };
         timekeeping_get_monotonic(ts);
         event.type = DRM_EVENT_FLIP_COMPLETE;
         event.length = sizeof(event);
-        event.user_data = call->device->vblank.flip_user_data;
+        event.user_data = device->vblank.flip_user_data;
         event.tv_sec = (uint32_t)ts[0];
         event.tv_usec = (uint32_t)(ts[1] / 1000);
-        event.sequence = ++call->device->vblank.sequence;
-        event.crtc_id = call->device->vblank.flip_crtc_id;
+        event.sequence = ++device->vblank.sequence;
+        event.crtc_id = device->vblank.flip_crtc_id;
         memcpy(ctx->events[ctx->ev_tail], &event, sizeof(event));
         ctx->ev_tail = next;
     }
-    call->device->vblank.flip_pending = 0;
-    call->device->vblank.flip_ctx = NULL;
+    device->vblank.flip_pending = 0;
+    device->vblank.flip_ctx = NULL;
+    device->vblank.next_tick = clock_get_ticks() + clock_ticks_per_sec() / DRM_REFRESH_HZ;
+    mutex_unlock(&device->vblank.lock);
+    wait_queue_wake_all(&device->vblank.waiters, 0, PROC_WAKE_EVENT);
 }
 
 struct drm_mode_get_plane_res {
@@ -954,6 +967,14 @@ static void drm_reap(void *unused)
                        device->retained || device->retained_contexts;
         mutex_unlock(&device->gpu_lock);
         if (reclaim) {
+            /* Both callbacks run on the same queue. The work can only be
+             * pending or idle here, and there are no remaining producers. */
+            if (driver_work_cancel_sync(device->vblank.work, 0)) {
+                again = true;
+                link = &device->next;
+                continue;
+            }
+            driver_work_put(device->vblank.work);
             *link = device->next;
             class_device_put(device->publication);
             kfree(device);
@@ -1468,7 +1489,7 @@ static int drm_get_cap(drm_context_t *ctx, void *arg)
                *
                * It is honest for the path that exists. The vblank event carries a
                * real CLOCK_MONOTONIC stamp (timekeeping_get_monotonic in
-               * drm_vblank_deliver_due_locked), and the cap's other half --
+               * drm_vblank_complete), and the cap's other half --
                * DRM_IOCTL_MODE_GETTIME -- is not implemented here. Reporting the
                * capability anyway is the lesser error, because a client that
                * GETTIMEs gets an error from the default arm, while a client that
@@ -1629,7 +1650,7 @@ static int drm_mode_getcrtc(drm_call_t *call, void *arg)
      * reporting 0 would tell wlroots the output has no mode at all and make it
      * abandon the output during backend init. */
     c.mode_valid = 1;
-    drm_mode_fill(&c.mode, w, h, 60);
+    drm_mode_fill(&c.mode, w, h, DRM_REFRESH_HZ);
     /* Linux has GETCRTC write the CRTC's current connector list back through
      * set_connectors_ptr; libdrm reads count_connectors to size the buffer
      * and the list itself to learn the routing. */
@@ -1724,7 +1745,7 @@ static int drm_mode_getconnector(drm_call_t *call, void *arg)
     }
 
     struct drm_mode_modeinfo mode;
-    drm_mode_fill(&mode, w, h, 60);
+    drm_mode_fill(&mode, w, h, DRM_REFRESH_HZ);
 
     con.connector_id = DRM_CONN_ID;
     con.connector_type = 15; /* DRM_MODE_CONNECTOR_VIRTUAL */
@@ -1925,45 +1946,17 @@ static int drm_mode_pageflip(drm_call_t *call, void *arg)
     if (!f)
         return -ENOENT;
 
-    int wants_event = (pf.flags & 0x1) != 0; /* DRM_MODE_PAGE_FLIP_EVENT */
-    if (wants_event) {
-        /* Reserve the single pending-flip slot up front; real hardware
-         * rejects a second flip with EBUSY until the first completes. */
-        mutex_lock(&call->device->vblank.lock);
-        if (call->device->vblank.flip_pending) {
-            mutex_unlock(&call->device->vblank.lock);
-            return -EBUSY;
-        }
-        call->device->vblank.flip_pending = 1;
-        call->device->vblank.flip_ctx = ctx;
-        call->device->vblank.flip_user_data = pf.user_data;
-        call->device->vblank.flip_crtc_id = pf.crtc_id;
-        mutex_unlock(&call->device->vblank.lock);
-    }
-
+    /* gpu_lock serializes presenting ioctls. read/poll only observe the
+     * completed FIFO, including when another thread is inside the blit. */
+    mutex_lock(&call->device->vblank.lock);
+    bool pending = call->device->vblank.flip_pending;
+    mutex_unlock(&call->device->vblank.lock);
+    if (pending) return -EBUSY;
     drm_gem_t *b = drm_fb_gem_pin(call, gem_handle);
-    if (!b) {
-        if (wants_event) {
-            mutex_lock(&call->device->vblank.lock);
-            call->device->vblank.flip_pending = 0;
-            call->device->vblank.flip_ctx = NULL;
-            mutex_unlock(&call->device->vblank.lock);
-        }
-        return -ENOENT;
-    }
-    /* A flip carries no position of its own; it presents at wherever the CRTC
-     * was placed, which is the CRTC's recorded x/y. */
+    if (!b) return -ENOENT;
     int rc = drm_present_buffer_at(call, b, px, py);
     drm_gem_unpin(call, b);
-    if (rc < 0) {
-        if (wants_event) {
-            mutex_lock(&call->device->vblank.lock);
-            call->device->vblank.flip_pending = 0;
-            call->device->vblank.flip_ctx = NULL;
-            mutex_unlock(&call->device->vblank.lock);
-        }
-        return -EIO;
-    }
+    if (rc < 0) return -EIO;
 
     /* A flip changes which buffer is on screen, so the binding moves with it.
      * Without this the primary plane would keep reporting whatever SETCRTC last
@@ -1972,22 +1965,16 @@ static int drm_mode_pageflip(drm_call_t *call, void *arg)
     call->device->crtc.fb_id = pf.fb_id;
     drm_unlock(call);
 
-    if (wants_event) {
-        /* Deliver the completion synchronously, exactly as the hardware
-         * completes: the virtio-gpu command has already returned, so the
-         * flip IS complete the moment the ioctl is about to return.  A
-         * deferred delivery would leave the event invisible to wlroots'
-         * poll until some other activity wakes its event loop, stalling
-         * the frame pipeline on an idle desktop. */
-        proc_wake_q_t wake_q;
-        proc_wake_q_init(&wake_q);
-        mutex_lock(&call->device->vblank.lock);
-        drm_vblank_deliver_due_locked(call);
-        (void)wait_queue_collect_all(&call->device->vblank.waiters, 0, PROC_WAKE_EVENT,
-                                     &wake_q, NULL);
-        mutex_unlock(&call->device->vblank.lock);
-        (void)proc_wake_q_flush(&wake_q);
-    }
+    mutex_lock(&call->device->vblank.lock);
+    call->device->vblank.flip_pending = 1;
+    call->device->vblank.flip_ctx = (pf.flags & 1) ? ctx : NULL;
+    call->device->vblank.flip_user_data = pf.user_data;
+    call->device->vblank.flip_crtc_id = pf.crtc_id;
+    uint64_t deadline = call->device->vblank.next_tick;
+    mutex_unlock(&call->device->vblank.lock);
+    if (deadline <= clock_get_ticks() ||
+        driver_work_schedule(call->device->vblank.work, deadline) < 0)
+        drm_vblank_complete(call->device);
     return 0;
 }
 
@@ -3238,7 +3225,6 @@ static int drm_read_active(drm_call_t *call, vfile_t *vf, char *buf, size_t coun
 
     for (;;) {
         mutex_lock(&call->device->vblank.lock);
-        drm_vblank_deliver_due_locked(call);
         if (ctx->ev_head != ctx->ev_tail) {
             /* libdrm reads with a large buffer and handles several events
              * per read; drain as many complete records as fit. */
@@ -3311,7 +3297,6 @@ static int drm_poll_active(drm_call_t *call, vfile_t *vf, short events)
      * the fd readable only while a completed event is actually queued, or
      * libdrm spins in drmHandleEvent() on an empty fd. */
     mutex_lock(&call->device->vblank.lock);
-    drm_vblank_deliver_due_locked(call);
     if ((events & POLLIN) && ctx->ev_head != ctx->ev_tail)
         revents |= POLLIN;
     mutex_unlock(&call->device->vblank.lock);
@@ -3342,10 +3327,8 @@ static int drm_close_active(drm_call_t *call, vfile_t *vf)
         while (ctx->handles)
             (void)drm_free_gem(call, ctx->handles->id);
         mutex_lock(&call->device->vblank.lock);
-        if (call->device->vblank.flip_ctx == ctx) {
-            call->device->vblank.flip_pending = 0;
+        if (call->device->vblank.flip_ctx == ctx)
             call->device->vblank.flip_ctx = NULL;
-        }
         mutex_unlock(&call->device->vblank.lock);
 
         drm_console_release(ctx);

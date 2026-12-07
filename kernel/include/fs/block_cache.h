@@ -166,6 +166,7 @@ void      bcache_invalidate_page(bcache_t *bc, uint64_t page_no);
 void      bcache_hold_page(bcache_t *bc, uint64_t page_no);
 int       bcache_write_held_bytes(bcache_t *bc, uint64_t byte_off,
                                   const void *buf, size_t len);
+bool      bcache_page_is_held(bcache_t *bc, uint64_t page_no);
 void      bcache_release_holds(bcache_t *bc);
 size_t    bcache_held_pages(const bcache_t *bc);
 /* Install the pre-sync hook together with the filesystem it belongs to.

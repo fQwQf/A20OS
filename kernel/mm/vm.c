@@ -726,63 +726,72 @@ mm_struct_t *mm_get(mm_struct_t *mm) {
 }
 
 #ifndef CONFIG_NOMMU
-/* Only address spaces with file mappings enter this list. Publish a forked
+/* Address spaces with file or huge mappings enter this list. Publish a forked
  * child at the tail before dropping its parent's address-space lock. A
  * truncation that has already visited the parent then sees either the child
  * in the list or a clone of the parent's already cleared page tables. */
-static spinlock_t file_maps_lock = SPINLOCK_INIT;
-static mm_struct_t *file_maps_head, *file_maps_tail;
+static spinlock_t mappings_lock = SPINLOCK_INIT;
+static mm_struct_t *mappings_head, *mappings_tail;
 
-void mm_file_maps_track(mm_struct_t *mm)
+void mm_mappings_track(mm_struct_t *mm)
 {
     /* ELF loading uses a temporary mm with no reference count. Its VMAs
      * are transferred to a live address space at image publication. */
-    if (mm->file_maps_tracked || !refcount_read(&mm->refcount))
+    if (mm->mappings_tracked || mm->defer_mapping_publication || !refcount_read(&mm->refcount))
         return;
-    uint64_t flags = spin_lock_irqsave(&file_maps_lock);
-    mm->file_maps_prev = file_maps_tail;
-    if (file_maps_tail)
-        file_maps_tail->file_maps_next = mm;
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    mm->mappings_prev = mappings_tail;
+    if (mappings_tail)
+        mappings_tail->mappings_next = mm;
     else
-        file_maps_head = mm;
-    file_maps_tail = mm;
-    mm->file_maps_tracked = true;
-    spin_unlock_irqrestore(&file_maps_lock, flags);
+        mappings_head = mm;
+    mappings_tail = mm;
+    mm->mappings_tracked = true;
+    spin_unlock_irqrestore(&mappings_lock, flags);
+}
+
+void mm_track_huge_mapping(mm_struct_t *mm)
+{
+    /* Once set, splits and unmaps need no bookkeeping. The report reads
+     * current PMD leaves and can therefore distinguish split mappings. */
+    __atomic_store_n(&mm->had_huge_mapping, true, __ATOMIC_RELEASE);
+    mm_mappings_track(mm);
 }
 
 void mm_file_maps_adopt(mm_struct_t *mm)
 {
     for (mm_seg_t *vma = mm->mmap; vma; vma = vma->next) {
         if ((vma->vm_flags & VM_FILE) && vma->file_vnode) {
-            mm_file_maps_track(mm);
+            mm_mappings_track(mm);
             return;
         }
     }
 }
 
-static void mm_file_maps_untrack(mm_struct_t *mm)
+static void mm_mappings_untrack(mm_struct_t *mm)
 {
-    if (!mm->file_maps_tracked)
+    if (!mm->mappings_tracked)
         return;
-    uint64_t flags = spin_lock_irqsave(&file_maps_lock);
-    if (mm->file_maps_prev)
-        mm->file_maps_prev->file_maps_next = mm->file_maps_next;
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    if (mm->mappings_prev)
+        mm->mappings_prev->mappings_next = mm->mappings_next;
     else
-        file_maps_head = mm->file_maps_next;
-    if (mm->file_maps_next)
-        mm->file_maps_next->file_maps_prev = mm->file_maps_prev;
+        mappings_head = mm->mappings_next;
+    if (mm->mappings_next)
+        mm->mappings_next->mappings_prev = mm->mappings_prev;
     else
-        file_maps_tail = mm->file_maps_prev;
-    spin_unlock_irqrestore(&file_maps_lock, flags);
+        mappings_tail = mm->mappings_prev;
+    spin_unlock_irqrestore(&mappings_lock, flags);
 }
 
-static mm_struct_t *mm_file_maps_next(mm_struct_t *previous)
+mm_struct_t *mm_mappings_next(mm_struct_t *previous, bool huge_only)
 {
-    uint64_t flags = spin_lock_irqsave(&file_maps_lock);
-    mm_struct_t *mm = previous ? previous->file_maps_next : file_maps_head;
-    while (mm && !mm_get(mm))
-        mm = mm->file_maps_next;
-    spin_unlock_irqrestore(&file_maps_lock, flags);
+    uint64_t flags = spin_lock_irqsave(&mappings_lock);
+    mm_struct_t *mm = previous ? previous->mappings_next : mappings_head;
+    while (mm && ((huge_only && !__atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE)) ||
+                  !mm_get(mm)))
+        mm = mm->mappings_next;
+    spin_unlock_irqrestore(&mappings_lock, flags);
     return mm;
 }
 
@@ -790,10 +799,10 @@ static void mm_file_zap_mappings(vnode_t *vn, uint64_t first_byte, uint64_t end_
 {
     if (!__atomic_load_n(&vn->has_file_mappings, __ATOMIC_ACQUIRE))
         return;
-    mm_struct_t *mm = mm_file_maps_next(NULL);
+    mm_struct_t *mm = mm_mappings_next(NULL, false);
     while (mm) {
         mm_file_zap_range(mm, vn, first_byte, end_byte, remap);
-        mm_struct_t *next = mm_file_maps_next(mm);
+        mm_struct_t *next = mm_mappings_next(mm, false);
         mm_destroy(mm);
         mm = next;
     }
@@ -857,7 +866,7 @@ static void mm_destroy_impl(mm_struct_t *mm) {
     if (!mm) return;
     if (!refcount_dec_and_test(&mm->refcount)) return;
 #ifndef CONFIG_NOMMU
-    mm_file_maps_untrack(mm);
+    mm_mappings_untrack(mm);
 #endif
 
     /* No task owns the final mm reference, but remote CPUs can still retain
@@ -1127,8 +1136,10 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->def_flags = 0;
     child->mmap = NULL;
 #ifndef CONFIG_NOMMU
-    child->file_maps_tracked = false;
-    child->file_maps_prev = child->file_maps_next = NULL;
+    child->mappings_tracked = false;
+    child->had_huge_mapping = false;
+    child->defer_mapping_publication = true;
+    child->mappings_prev = child->mappings_next = NULL;
 #endif
 
     child->pgdir = child_pgdir;
@@ -1222,8 +1233,9 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     if (perf_timed)
         clone_ticks = timer_get_ticks() - clone_start;
 #ifndef CONFIG_NOMMU
-    if (parent->file_maps_tracked)
-        mm_file_maps_track(child);
+    child->defer_mapping_publication = false;
+    if (parent->mappings_tracked || child->had_huge_mapping)
+        mm_mappings_track(child);
 #endif
     spin_unlock_irqrestore(&parent->lock, parent_flags);
     uint64_t finish_start = perf_timed ? timer_get_ticks() : 0;

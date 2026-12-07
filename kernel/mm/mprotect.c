@@ -139,18 +139,16 @@ int a20_mprotect_record_from(const void *mm_ptr, uintptr_t va,
     const mm_struct_t *mm = mm_ptr;
     if (!mm || !out)
         return 0;
-    for (mm_seg_t *v = mm->mmap; v; v = v->next) {
-        if (v->end <= va)
-            continue;
-        out->vma = v;
-        out->start = v->start;
-        out->end = v->end;
-        out->vm_flags = v->vm_flags;
-        out->pte_flags = v->pte_flags;
-        out->max_prot = v->max_prot;
-        return 1;
-    }
-    return 0;
+    mm_seg_t *v = mm_first_vma_ending_after(mm, va);
+    if (!v)
+        return 0;
+    out->vma = v;
+    out->start = v->start;
+    out->end = v->end;
+    out->vm_flags = v->vm_flags;
+    out->pte_flags = v->pte_flags;
+    out->max_prot = v->max_prot;
+    return 1;
 }
 
 int a20_mprotect_split_at(void *mm_ptr, uintptr_t addr)

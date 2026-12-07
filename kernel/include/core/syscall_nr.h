@@ -50,7 +50,6 @@
 #define SYS_preadv         69
 #define SYS_pwritev        70
 #define SYS_sendfile       71
-#define SYS_select         72
 #define SYS_pselect6       72
 #define SYS_ppoll          73
 #define SYS_vmsplice       75
@@ -307,6 +306,8 @@
 #define SYS_utime           1005
 #define SYS_utimes          1006
 #define SYS_get_thread_area 1007
+#define SYS_select          1008  /* legacy timeval ABI */
+#define SYS_epoll_create    1009  /* legacy size argument */
 #define SYS_clock_gettime32 1023
 
 /* RISC-V 64-bit Linux syscall numbers for the syscalls completed in the

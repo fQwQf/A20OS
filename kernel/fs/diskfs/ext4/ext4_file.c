@@ -136,7 +136,7 @@ static int ext4_prepare_data_block(ext4_sb_info_t *sb, const char *data,
      * fills a bounded JBD2 descriptor with ordinary file pages at writeback.
      * Write the complete initialized image before publishing its mapping.
      * The commit's ordered flush makes it durable before inode/extent metadata. */
-    int ret = bcache_write_bytes(sb->bc, block * sb->block_size, image,
+    int ret = ext4_journal_write_data(sb, block * sb->block_size, image,
                                  sb->block_size);
     kfree(image);
     if (ret < 0) {
@@ -215,7 +215,7 @@ static int ext4_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
                 fc->ext_valid = 0;
                 inode_dirty = 1;
                 size_t bytes = grown * bs;
-                if (bcache_write_bytes(fc->sb->bc, first_phys * bs,
+                if (ext4_journal_write_data(fc->sb, first_phys * bs,
                                        buf + done, bytes) < 0)
                     break;
                 done += bytes;
@@ -240,7 +240,7 @@ static int ext4_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
             continue; /* The prepared image already contains this payload. */
         }
 
-        int r = bcache_write_bytes(fc->sb->bc, phys * bs + loff, buf + done, chunk);
+        int r = ext4_journal_write_data(fc->sb, phys * bs + loff, buf + done, chunk);
         if (r < 0) break;
         done += chunk;
     }

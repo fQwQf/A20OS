@@ -21,12 +21,12 @@
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 
-#if defined(SYS_pselect6_time64) && !defined(SYS_pselect6)
+#if defined(SYS_pselect6_time64)
 #define A20_SYS_pselect6 SYS_pselect6_time64
 #else
 #define A20_SYS_pselect6 SYS_pselect6
 #endif
-#if defined(SYS_ppoll_time64) && !defined(SYS_ppoll)
+#if defined(SYS_ppoll_time64)
 #define A20_SYS_ppoll SYS_ppoll_time64
 #else
 #define A20_SYS_ppoll SYS_ppoll
@@ -251,6 +251,118 @@ static int test_select_semantics(void)
 
     close(p[0]); close(p[1]); close(q[0]); close(q[1]);
     return 0;
+}
+
+/* Exercise the wire ABI directly. libc may implement select with pselect6. */
+static int test_raw_wait_abi(void)
+{
+#if defined(SYS__newselect) || defined(SYS_select)
+#ifdef SYS__newselect
+    const long select_nr = SYS__newselect;
+#else
+    const long select_nr = SYS_select;
+#endif
+    long tv[2] = {0, 50000};
+    uint64_t start = now_ms();
+    long r = syscall(select_nr, 0, NULL, NULL, NULL, tv, (void *)1);
+    if (r != 0 || now_ms() - start < 45 || tv[0] != 0 || tv[1] != 0)
+        return fail("raw select timeval or ignored sixth register", r);
+    if (syscall(select_nr, 1, (void *)1, NULL, NULL, tv) != -1 || errno != EFAULT)
+        return fail("raw select invalid fd_set", errno);
+#endif
+#if defined(SYS_ppoll) && defined(SYS_ppoll_time64) && __SIZEOF_LONG__ == 4
+    long ts32[2] = {0, 50000000};
+    uint64_t before = now_ms();
+    if (syscall(SYS_ppoll, NULL, 0, ts32, NULL, 0) || now_ms() - before < 45)
+        return fail("raw ppoll time32", errno);
+    before = now_ms();
+    ts32[1] = 50000000;
+    if (syscall(SYS_pselect6, 0, NULL, NULL, NULL, ts32, NULL) || now_ms() - before < 45)
+        return fail("raw pselect6 time32", errno);
+#endif
+#ifdef SYS_epoll_create
+    int ep = syscall(SYS_epoll_create, 1);
+    if (ep < 0 || syscall(SYS_epoll_create, 0) != -1 || errno != EINVAL)
+        return fail("legacy epoll_create size", errno);
+    close(ep);
+#endif
+#ifdef SYS_eventfd
+    int ev = syscall(SYS_eventfd, 0, -1);
+    if (ev < 0)
+        return fail("legacy eventfd unused flags", errno);
+    close(ev);
+#endif
+#ifdef SYS_signalfd
+    uint64_t sigmask = 0;
+    int sigfd = syscall(SYS_signalfd, -1, &sigmask, sizeof(sigmask), -1);
+    if (sigfd < 0)
+        return fail("legacy signalfd unused flags", errno);
+    close(sigfd);
+#endif
+#if defined(SYS_timerfd_settime32) && defined(SYS_timerfd_gettime64)
+    int timer = timerfd_create(CLOCK_MONOTONIC, 0);
+    int32_t old32[4], arm32[4] = {1, 2345, 5, 6789};
+    int64_t current64[4];
+    if (timer < 0 || syscall(SYS_timerfd_settime32, timer, 0, arm32, old32) ||
+        syscall(SYS_timerfd_gettime64, timer, current64) ||
+        old32[2] != 0 || current64[0] != 1 || current64[2] < 4 || current64[2] > 5)
+        return fail("timerfd time32 to time64", errno);
+    close(timer);
+#endif
+    return 0;
+}
+
+static int test_pidfd_exit_wakeup(void)
+{
+    int gate[2];
+    if (pipe(gate) < 0)
+        return fail("pidfd pipe", errno);
+    pid_t child = fork();
+    if (child == 0) {
+        char ch;
+        close(gate[1]);
+        if (read(gate[0], &ch, 1) == 1)
+            usleep(50000);
+        _exit(0);
+    }
+    close(gate[0]);
+    if (child < 0)
+        return fail("pidfd fork", errno);
+    int fd = syscall(SYS_pidfd_open, child, 0);
+    int ep = epoll_create1(0);
+    struct epoll_event interest = {.events = EPOLLIN}, result = {0};
+    int ok = fd >= 0 && ep >= 0 &&
+             epoll_ctl(ep, EPOLL_CTL_ADD, fd, &interest) == 0 &&
+             epoll_wait(ep, &result, 1, 0) == 0;
+    if (write(gate[1], "x", 1) != 1)
+        ok = 0;
+    close(gate[1]);
+    if (ok)
+        ok = epoll_wait(ep, &result, 1, 2000) == 1 && (result.events & EPOLLIN);
+    waitpid(child, NULL, 0);
+    struct pollfd pfd = {.fd = fd, .events = 0};
+    if (ok)
+        ok = poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP);
+    close(fd);
+    close(ep);
+    return ok ? 0 : fail("pidfd exit notification", result.events);
+}
+
+static int test_pidfd_open_zombie(void)
+{
+    pid_t child = fork();
+    if (child < 0)
+        return fail("zombie fork", errno);
+    if (child == 0)
+        _exit(0);
+    siginfo_t si;
+    int ok = waitid(P_PID, child, &si, WEXITED | WNOWAIT) == 0;
+    int fd = syscall(SYS_pidfd_open, child, 0);
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    ok = ok && fd >= 0 && poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN);
+    close(fd);
+    waitpid(child, NULL, 0);
+    return ok ? 0 : fail("first pidfd on zombie", pfd.revents);
 }
 
 /* ppoll timespec timeout boundaries. */
@@ -1016,6 +1128,9 @@ int main(int argc, char **argv)
         const char *name;
         int (*fn)(void);
     } tests[] = {
+        { "raw_wait_abi", test_raw_wait_abi },
+        { "pidfd_exit_wakeup", test_pidfd_exit_wakeup },
+        { "pidfd_open_zombie", test_pidfd_open_zombie },
         { "poll_timeouts", test_poll_timeouts },
         { "poll_revents", test_poll_revents },
         { "poll_cross_page_results", test_poll_cross_page_results },

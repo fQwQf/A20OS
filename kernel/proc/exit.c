@@ -21,6 +21,7 @@ extern void a20_registry_task_exit(int pid);
  * pids are recycled, so the keys have to go before the pid does. */
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
 #include "hyp/hyp_bridge.h"
+#include "abi/linux/pidfd.h"
 #endif
 extern void udisk_task_exit(int pid);
 #include "mm/frame.h"
@@ -236,6 +237,9 @@ void proc_notify_reap_ready(task_t *task)
  * early direct wait wake independently overlaps exit and parent dispatch. */
 void proc_finish_exit_signal(task_t *task)
 {
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+    linux_pidfd_notify_exit(task);
+#endif
 #ifdef A20_TASK_OBJECTS_ENABLED
     if (task->exit_events_pending) {
         task->exit_events_pending = 0;

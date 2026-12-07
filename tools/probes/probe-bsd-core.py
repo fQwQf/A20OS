@@ -7,6 +7,7 @@ compilation never suppresses undefined symbols or supplies fake runtime stubs.
 import argparse
 import os
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import re
@@ -304,6 +305,34 @@ def prepare_port_sources(upstream, out, sources, explicit_tls):
     return stage
 
 
+def build_key(root, port, args, compiler_version, binary):
+    # The dirty-tree check below covers the pinned upstream inputs. Hash the
+    # small local include trees too, so adding or shadowing a header counts.
+    files = [Path(__file__).resolve()]
+    for directory in (port, root/'kernel/include', root/f'kernel/arch/{args.arch}/include'):
+        files.extend(sorted(path for path in directory.rglob('*') if path.is_file()))
+    tools = {}
+    for name in (args.cc, 'awk', *(binary(t) for t in ('ld', 'objcopy', 'nm', 'readelf', 'objdump'))):
+        path = Path(shutil.which(name) or name).resolve(strict=True)
+        stat = path.stat()
+        tools[name] = [str(path), stat.st_size, stat.st_ctime_ns]
+    config = dict(args=vars(args), compiler=compiler_version, tools=tools)
+    digest = hashlib.sha256(json.dumps(config, default=str, sort_keys=True).encode())
+    for path in files:
+        digest.update(str(path).encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def cache_hit(out, key):
+    try:
+        manifest = json.loads((out/'manifest.json').read_bytes())
+        return (manifest['build_key'] == key and
+                manifest['partial_link']['isolated_sha256'] ==
+                hashlib.sha256((out/'bsd-core-isolated.o').read_bytes()).hexdigest())
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', required=True, type=Path)
@@ -315,7 +344,21 @@ def main():
     parser.add_argument('--router', action='store_true', help='allocate native policy FIBs')
     parser.add_argument('--net-profile', type=int, choices=[1, 2, 3], default=2)
     parser.add_argument('--nr-cpus', type=int, default=1)
+    parser.add_argument('--reuse', action='store_true',
+                        help='reuse the validated aggregate object when build inputs match')
     args = parser.parse_args()
+    if args.reuse:
+        # Serialize the parent and recursive make invocations, including
+        # independent builds sharing this output directory.
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.with_suffix('.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            build(args, parser)
+    else:
+        build(args, parser)
+
+
+def build(args, parser):
     target = TARGETS[args.arch]
     if args.cc is None:
         args.cc = (os.environ.get('CLANG', os.environ.get('LLVM_PREFIX', '') + 'clang' + os.environ.get('LLVM_SUFFIX', '')) if os.environ.get('TOOLCHAIN') == 'llvm' else target['triple'] + '-gcc')
@@ -354,7 +397,21 @@ def main():
         if not (root/source).is_file() or not (root/source).resolve().is_relative_to(port.resolve()):
             parser.error(f'invalid A20OS port source: {source}')
     out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    key = None
+    if args.reuse:
+        # These variables can inject headers from outside the pinned trees.
+        if not any(os.environ.get(name) for name in
+                   ('CPATH', 'C_INCLUDE_PATH', 'COMPILER_PATH', 'GCC_EXEC_PREFIX',
+                    'CCC_OVERRIDE_OPTIONS', 'SDKROOT')):
+            key = build_key(root, port, args, compiler_version, binary)
+            if cache_hit(out, key):
+                print(f'[BSD] cache hit: {out}/bsd-core-isolated.o')
+                return
+        (out/'manifest.json').unlink(missing_ok=True)
+        for directory in ('port-inputs', 'generated', 'machine_include'):
+            if (out/directory).exists():
+                shutil.rmtree(out/directory)
+    out.mkdir(parents=True, exist_ok=args.reuse)
     (out/'port-sources.toml').write_bytes((port/'port-sources.toml').read_bytes())
     (out/'upstream.toml').write_bytes((port/'upstream.toml').read_bytes())
     (out/'probe.py').write_bytes(Path(__file__).read_bytes())
@@ -463,7 +520,7 @@ def main():
             }
             mapping = out/'host-imports.map'
             mapping.write_text(''.join(f'a20_bsd_{name} {target}\n' for name, target in bridge.items()))
-            prefixed = out/'bsd-core-isolated.o'
+            prefixed = out/'bsd-core-isolated.o.tmp'
             subprocess.run([binary('objcopy'), '--prefix-symbols=a20_bsd_',
                             str(out/'bsd-core.o'), str(prefixed)], check=True)
             subprocess.run([binary('objcopy'), '--redefine-syms=' + str(mapping),
@@ -515,12 +572,21 @@ def main():
     manifest['generated_inputs'] = {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest()
                                     for directory in (generated, staged_lib.parent)
                                     for path in sorted(directory.rglob('*')) if path.is_file()}
-    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+    manifest['build_key'] = key
     for row in rows:
         print(f"{'COMPILED' if row['rc'] == 0 else 'FAILED'} {row['source']}")
     if git('status', '--porcelain', '--untracked-files=all'):
         raise SystemExit('probe modified upstream')
-    raise SystemExit(1 if any(row['rc'] for row in rows) or (linked and linked['rc']) else 0)
+    failed = any(row['rc'] for row in rows) or not linked or linked['rc']
+    if failed:
+        manifest['build_key'] = None
+    else:
+        prefixed.replace(out/'bsd-core-isolated.o')
+    manifest_tmp = out/'manifest.json.tmp'
+    manifest_tmp.write_text(json.dumps(manifest, indent=2))
+    manifest_tmp.replace(out/'manifest.json')
+    if failed:
+        raise SystemExit(1)
 
 
 if __name__ == '__main__':

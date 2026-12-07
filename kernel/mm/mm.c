@@ -662,6 +662,7 @@ int pt_map_huge(mm_struct_t *mm, vaddr_t va, paddr_t pa, pte_t flags,
                                  (flags & PTE_COW ? MM_ST_COW_BIT : 0) |
                                  mm_pt_prot_bits(flags)));
     mm_huge_install_count++;
+    mm_track_huge_mapping(mm);
     return 0;
 #endif
 }

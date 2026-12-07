@@ -145,21 +145,30 @@ void (*fscompat_log_sink)(const char *line);
 
 int klog_level = KLOG_DEBUG;
 
-static int emit(const char *fmt, va_list ap)
+static int emit(int level, const char *facility, const char *fmt, va_list ap)
 {
     if (!fscompat_log_sink)
         return 0;
     char buf[256];
-    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+    size_t prefix_len = 0;
+    if (facility) {
+        char name[KLOG_REC_FAC_MAX];
+        snprintf(name, sizeof(name), "%s", facility);
+        const char *severity = level >= KLOG_ERR ? "[ERR] " :
+                               level == KLOG_WARN ? "[WARN] " : "";
+        prefix_len = snprintf(buf, sizeof(buf), "%s[%s] ", severity, name);
+    }
+    /* The fscompat formatter returns the number of bytes stored. */
+    int len = vsnprintf(buf + prefix_len, sizeof(buf) - prefix_len, fmt, ap);
     fscompat_log_sink(buf);
-    return len < 0 ? 0 : (len < (int)sizeof(buf) ? len : (int)sizeof(buf) - 1);
+    return (int)prefix_len + len;
 }
 
 void klog_write(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    emit(fmt, ap);
+    emit(KLOG_INFO, NULL, fmt, ap);
     va_end(ap);
 }
 
@@ -169,7 +178,18 @@ int klog_write_ex(int level, const char *fmt, ...)
         return 0;
     va_list ap;
     va_start(ap, fmt);
-    int len = emit(fmt, ap);
+    int len = emit(level, NULL, fmt, ap);
+    va_end(ap);
+    return len;
+}
+
+int klog_event_write(int level, const char *facility, const char *fmt, ...)
+{
+    if (level < klog_level)
+        return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int len = emit(level, facility, fmt, ap);
     va_end(ap);
     return len;
 }
@@ -187,7 +207,7 @@ void panic(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    emit(fmt, ap);
+    emit(KLOG_ERR, NULL, fmt, ap);
     va_end(ap);
     for (;;)
         ;
@@ -342,14 +362,14 @@ int snprintf(char *buf, size_t size, const char *fmt, ...)
 
 void vprintf(const char *fmt, va_list ap)
 {
-    emit(fmt, ap);
+    emit(KLOG_INFO, NULL, fmt, ap);
 }
 
 void printf(const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
-    emit(fmt, ap);
+    emit(KLOG_INFO, NULL, fmt, ap);
     va_end(ap);
 }
 
