@@ -532,13 +532,16 @@ static int wifi_prepare_boot(struct wcn_probe_state *probe, struct surface_wcn_s
     if (rc)
         return rc;
     static const unsigned platform_regions[WCN_PLAT_COUNT] = {
-        PCIE_GCC, PCIE_PHY_GCC, 0, PCIE_RESETS, PCIE_NOC, 0,
-        PCIE_PCS, PCIE_REF, PCIE_PARF,
+        [WCN_PLAT_GCC] = PCIE_GCC,
+        [WCN_PLAT_PHY_GCC] = PCIE_PHY_GCC,
+        [WCN_PLAT_NOC] = PCIE_NOC,
+        [WCN_PLAT_PHY] = PCIE_PCS,
+        [WCN_PLAT_REF] = PCIE_REF,
+        [WCN_PLAT_PARF] = PCIE_PARF,
     };
     for (unsigned i = 0; i < WCN_PLAT_COUNT; i++) {
-        if (i == WCN_PLAT_VOTES || i == WCN_PLAT_PLL ||
-            i == WCN_PLAT_RESETS)
-            continue; /* provided by the generic clk/reset frameworks */
+        if (!surface_wcn_platform_has_mmio(i))
+            continue;
         state->platform.base[i] = map_region(probe, platform_regions[i]);
         if (!state->platform.base[i]) return -ENXIO;
     }

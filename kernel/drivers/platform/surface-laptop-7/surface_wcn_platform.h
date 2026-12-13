@@ -9,6 +9,14 @@ enum surface_wcn_platform_region {
     WCN_PLAT_NOC, WCN_PLAT_PLL, WCN_PLAT_PHY, WCN_PLAT_REF, WCN_PLAT_PARF,
     WCN_PLAT_COUNT,
 };
+
+static inline bool surface_wcn_platform_has_mmio(unsigned region)
+{
+    /* Shared clock votes, PLL status, and reset lines use providers. */
+    return region != WCN_PLAT_VOTES && region != WCN_PLAT_PLL &&
+           region != WCN_PLAT_RESETS;
+}
+
 struct surface_wcn_platform {
     volatile uint8_t *base[WCN_PLAT_COUNT];
     struct surface_wcn_power power;

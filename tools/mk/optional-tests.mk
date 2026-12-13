@@ -18,8 +18,8 @@ ifneq ($(wildcard $(A20_TESTS_DIR)/suite.mk),)
 include $(A20_TESTS_DIR)/suite.mk
 else
 # Fail explicitly for missing suite targets, without intercepting build checks.
-.PHONY: tests-help tests-nightly tests-release check-driver-host full-host-tests check-a20-tests check-smoke-cases check-integration-host
-tests-help tests-nightly tests-release check-driver-host full-host-tests check-a20-tests check-smoke-cases check-integration-host:
+.PHONY: tests-help tests-nightly tests-release check-driver-host check-surface-host full-host-tests check-a20-tests check-smoke-cases check-integration-host
+tests-help tests-nightly tests-release check-driver-host check-surface-host full-host-tests check-a20-tests check-smoke-cases check-integration-host:
 	@echo "Optional integration suite missing. Run: git submodule update --init tests" >&2
 	@exit 2
 smoke-% bench-% step%:

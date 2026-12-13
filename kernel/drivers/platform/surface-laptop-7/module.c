@@ -9,8 +9,7 @@
 
 #define SURFACE_PACKAGE(type, name, resources) \
     A20_DRIVER_DESCRIPTOR(A20_DRIVER_PLACEMENT_KERNEL_MODULE, type, name, \
-                          A20_DRIVER_ABI, resources, 0, 1, \
-                          A20_DRIVER_MATCH(A20_DRIVER_BUS_MMIO, 0, 0))
+                          A20_DRIVER_ABI, resources, 0, 0)
 
 #if defined(SURFACE_PACKAGE_KEYBOARD)
 SURFACE_PACKAGE(A20_DRIVER_TYPE_INPUT, "surface-keyboard", A20_DRIVER_RES_MMIO);

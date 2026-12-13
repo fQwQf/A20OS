@@ -307,6 +307,7 @@ else
 endif
 
 AARCH64_UEFI_LOADER_DIR := kernel/arch/aarch64/boot/uefi
+$(VBOX_AARCH64_EFI): $(wildcard $(BOARD_INCLUDE_DIR)/board.mk)
 $(VBOX_AARCH64_EFI): $(KERNEL_BIN) $(KERNEL_ELF) tools/elf_load_span.py kernel/arch/aarch64/boot/uefi/aarch64_loader.c kernel/arch/aarch64/boot/uefi/handoff.h kernel/arch/aarch64/boot/uefi/loader_arch.h kernel/arch/aarch64/boot/uefi/aarch64_kernel_blob.S $(AARCH64_UEFI_LOADER_DIR)/surface_handoff.h $(AARCH64_UEFI_BOARD_HEADER) kernel/boot/framebuffer.c kernel/include/boot/framebuffer.h tools/boot/build-uefi-llvm.py
 ifeq ($(TOOLCHAIN),llvm)
 	$(PYTHON) tools/boot/build-uefi-llvm.py --arch aarch64 $(if $(AARCH64_UEFI_BOARD_HEADER),--board-header $(AARCH64_UEFI_BOARD_HEADER)) --kernel-bin $(KERNEL_BIN) --kernel-elf $(KERNEL_ELF) --load-address $(AARCH64_UEFI_LOAD_ADDRESS) --log $(LOG_LOADER) --out $@

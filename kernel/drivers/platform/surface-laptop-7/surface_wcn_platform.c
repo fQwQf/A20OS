@@ -181,8 +181,9 @@ static int validate_phy_data(struct surface_wcn_platform *p)
 int surface_wcn_platform_start(struct surface_wcn_platform *p)
 {
     if(p->ready)return 0;
-    for(unsigned i=0;i<WCN_PLAT_COUNT;i++)
-        if(i!=WCN_PLAT_VOTES && i!=WCN_PLAT_PLL && !p->base[i])return -ENXIO;
+    for (unsigned i = 0; i < WCN_PLAT_COUNT; i++)
+        if (surface_wcn_platform_has_mmio(i) && !p->base[i])
+            return -ENXIO;
     int phy_count=validate_phy_data(p);
     if(phy_count<0)return phy_count;
     int rc=surface_wcn_power_start(&p->power);
