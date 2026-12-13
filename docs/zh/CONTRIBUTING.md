@@ -32,10 +32,11 @@ make -j4 smoke-quickstart
 
 纯文档修改建议直接运行 `make check-docs`（或逐项执行 `python3 tools/docs/format_markdown.py --check`、`python3 tools/docs/check_doc_citations.py`、`python3 tools/docs/check_doc_nav.py` 与 `python3 tools/docs/doc_translator.py --check`）以及 `make test-doc-tools`（需 `mkdocs` 依赖）检查排版换行、代码行号引用、导航全量覆盖、死链/锚点与译文索引状态；无需为措辞修改重跑完整 OS。
 
-代码修改先运行主仓内置门禁（不依赖 `tests/` 子模块），发布候选再结合 `tests/` 运行完整适用的构建与 QEMU 矩阵，详细说明见 [docs/zh/testing-gates.md](testing-gates.md)：
+代码修改先初始化测试子模块并运行快速门禁，发布候选再结合 `tests/` 运行完整适用的构建与 QEMU 矩阵，详细说明见 [docs/zh/testing-gates.md](testing-gates.md)：
 
 ```bash
-# 主仓快速聚合门禁（manifests + selftests + honesty-policy + security-host）
+# 快速聚合门禁（manifests + unit + honesty-policy + security-host）
+git submodule update --init tests
 make check
 
 # 多架构构建矩阵（内核 + 用户态）

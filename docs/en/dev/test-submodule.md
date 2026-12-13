@@ -1,32 +1,35 @@
 # Optional test submodule
 
-The OS repository owns implementation, build rules, images and operational tools. Integration tests live in [a20-tests](https://github.com/fQwQf/a20-tests), pinned as the `tests/` submodule.
+[a20-tests](https://github.com/fQwQf/a20-tests) is pinned under `tests/` and provides host unit tests in `tests/unit/`, driver checks and integration tests. Normal kernel and release builds, manifest checks and documentation checks run without the submodule.
 
 ## Build and fast tests
 
 ```sh
-make ARCH=riscv64          # 等同 kernel-only，不运行测试
-make test                 # 12 个宿主 C 单测（含 PCI/IOMMU/SDK）和 6 项 Python 自检
-make host-tests           # make test 的兼容入口
-make check                # 清单检查和轻量测试
-make check-docs           # 文档一致性
-make release-rv           # 显式的 RISC-V 发布构建
-make release-la           # 显式的 LoongArch 发布构建
+make ARCH=riscv64
+make check-docs
+make release-rv
+make release-la
 ```
 
-These commands do not need the test submodule. Fast tests use a host C compiler and Python's standard library, without QEMU, Rust or cross compilers. OS and image builds still need the relevant build dependencies.
-
-## Import integration tests
+The five C tests use the host compiler. `make host-tests` aliases `make test`. The aggregate `make check` also runs manifest and security checks, including Rust tests.
 
 ```sh
 git submodule update --init tests
+make test
+make check
+```
+
+## Integration tests
+
+```sh
 make tests-help
+make check-driver-host
 make check-smoke-cases
 make smoke-quickstart
 make -C tests smoke-quickstart
 ```
 
-No script copies or compatibility symlinks are needed. Test makefiles load only for explicit integration goals; initializing the suite does not change the dependencies of `make test` or `make check`. Install the QEMU, cross compiler, Rust targets and image tools required by the selected case.
+No script copies or compatibility symlinks are needed. Full integration rules load only for explicit integration goals; initializing the suite does not change the dependencies of `make test` or `make check`. Install the QEMU, cross compiler, Rust targets and image tools required by the selected case.
 
 The original broad host aggregate is `make full-host-tests`, and the broad host gate aggregate is `make check-integration-host`. After initialization, `make check-a20-tests` and `make smoke-*` remain available.
 

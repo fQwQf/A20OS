@@ -261,7 +261,7 @@ VirtIO-MMIO 的固件 bridge 在 probe 中建立子设备，并用 devres 在 br
 
 ## 查询已持有的 function
 
-`pci_user_device_find_index()` / `pci_user_device_find_index_segment()` 对已绑定（包括只读 probe）或 `user_owned` 的 function 只读取现有 BAR/IRQ 清单，保持配置空间、BME、资源声明和 IRQ 路由。跨 segment 查找或内核热插拔/运行时匹配另提供 `pci_user_device_find_any()`、`pci_user_device_prepare()` 与 `pci_device_find_get_any_by_id()`。尚未被持有的 function 仍可走受 discovery 协调的 BAR 准备。查询不能重编程运行中设备；显式 BAR/BME 改动仍需要拥有者先停止硬件。相关测试见 `selftests/pci_segment_test.c`、`selftests/pci_mmio_segment_test.c` 及子模块中的 `test_pci_resources`，行为边界见 [原生运行时](native-runtime.md#已持有-pci-function-的查询)。
+`pci_user_device_find_index()` / `pci_user_device_find_index_segment()` 对已绑定（包括只读 probe）或 `user_owned` 的 function 只读取现有 BAR/IRQ 清单，保持配置空间、BME、资源声明和 IRQ 路由。跨 segment 查找或内核热插拔/运行时匹配另提供 `pci_user_device_find_any()`、`pci_user_device_prepare()` 与 `pci_device_find_get_any_by_id()`。尚未被持有的 function 仍可走受 discovery 协调的 BAR 准备。查询不能重编程运行中设备；显式 BAR/BME 改动仍需要拥有者先停止硬件。相关测试见 `tests/unit/pci_segment_test.c`、`tests/tools/driver-host/pci_mmio_segment_test.c` 及子模块中的 `test_pci_resources`，行为边界见 [原生运行时](native-runtime.md#已持有-pci-function-的查询)。
 
 ## 失败定位
 

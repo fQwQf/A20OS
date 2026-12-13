@@ -52,7 +52,7 @@
 ### 2. `surface-laptop-7` 机型硬编码
 
 - `Makefile` 将 `BOARD=surface-laptop-7` 映射为 `aarch64-efi` + 显式 `MACHINE_PROFILE=surface-laptop-7`；generic 默认值为 `generic`，只在 profile 匹配时把 `SURFACE_PLATFORM_SRCS` 加入 `KERNEL_SRC`。
-- `kernel/drivers/platform/surface-laptop-7/machine.c` 的 `machine_profile_builtin()` 只在该对象被链接时生效；generic aarch64-efi 构建没有内建 profile。`test_surface_profile_boundary` 对两种 `make -pn` 源文件清单做断言。
+- `kernel/drivers/platform/surface-laptop-7/machine.c` 的 `machine_profile_builtin()` 只在该对象被链接时生效；generic aarch64-efi 构建没有内建 profile。可用 `make -pn` 对比两种配置的源文件清单。
 - 设备发现优先使用固件 DTB/ACPI 节点：`surface_firmware_has()` / `surface_firmware_mmio_has()` 命中时不再注册同名静态设备；静态资源表只是 ACPI-only 或固件缺失时的 fallback。
 - 早期启动所需的 PCIe DBI/ATU/CFG/MEM、Apps SMMU、GPIO、时钟等常量无法在固件命名空间建立前稳定发现，因此保留在 `surface-laptop-7` 单机型 profile 内；generic 驱动层和 board 不认识这些常量。这是明确的单机型设计边界。
 
@@ -139,6 +139,8 @@
 
 ## 本轮验证
 
+以下为当时的验证记录。现已移除 Surface 专项测试，IOMMU 断言并入 `pci_segment_test`，模块卸载与磁盘 DMA 策略断言并入 `udriver_policy_test`。
+
 | 项目 | 结果 |
 |---|---|
 | `make ARCH=x86_64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
@@ -146,14 +148,14 @@
 | `make ARCH=aarch64 NET_STACK=lwip -j8 kernel-only` | 通过，0 error / 0 warning |
 | `make -s test` | 通过，包含 `pci_segment_test` 与 Surface profile 边界测试 |
 | `python3 -m unittest selftests.test_surface_profile_boundary` | 4 tests PASS：generic `KERNEL_SRC` 无 Surface 源文件，显式 profile 链接 machine/SMMU，静态表只在 firmware fallback 路径使用 |
-| `build/tmp/selftests/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
-| `build/tmp/selftests/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
-| `build/tmp/selftests/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
-| `build/tmp/selftests/iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
-| `build/tmp/selftests/drvmod_unload_policy_test` | `DRVMOD_UNLOAD_POLICY_TEST: PASS`：SDK managed 模块可卸载，内部 ABI 模块明确返回 `-EBUSY` |
-| `build/tmp/selftests/udisk_dma_policy_test` | `UDISK_DMA_POLICY_TEST: PASS`：IOMMU 优先，无 IOMMU 时 identity 由策略允许，require-iommu 时失败关闭 |
+| `build/tmp/unit/pci_segment_test` | `PCI_SEGMENT_TEST: PASS`：ABI 字段/范围校验、segment-aware lookup/BME 谓词、`device_cap_open_pci()` 向 lookup/requester 传递同一 segment |
+| `build/tmp/driver-host/pci_mmio_segment_test` | `PCI_MMIO_SEGMENT_TEST: PASS`：同一 MMIO 地址可被不同 segment 独立分配、同 segment 顺延、释放后按 segment 回收；桥窗口扫描按 segment 返回不同窗口并正确解码 base/limit |
+| `build/tmp/unit/udriver_policy_test` | `UDRIVER_POLICY_TEST: PASS`：bootarg + 100 个板级窗口无固定上限，查找/包含匹配/标志与 snapshot 内容正确 |
+| `历史记录：iommu_segment_test` | `IOMMU_SEGMENT_TEST: PASS`：完整 segment/requester ID 的组合、匹配与拒绝规则正确 |
+| `历史记录：drvmod_unload_policy_test` | `DRVMOD_UNLOAD_POLICY_TEST: PASS`：SDK managed 模块可卸载，内部 ABI 模块明确返回 `-EBUSY` |
+| `历史记录：udisk_dma_policy_test` | `UDISK_DMA_POLICY_TEST: PASS`：IOMMU 优先，无 IOMMU 时 identity 由策略允许，require-iommu 时失败关闭 |
 | `NET_STACK=lwip python3 tests/tools/smoke.py smoke-native-ubd` | PASS；无 IOMMU 的 RISC-V 运行走 identity 路径，日志出现 `udisk: no IOMMU route; using private identity-DMA bounce buffer` |
-| `selftests/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、base+extension 合并迭代、以及 `a20_driver_descriptor_sane()` 拒绝 `A20_DRIVER_ABI+1` 的 fail-closed 断言 |
+| `build/tmp/driver-host/driver_descriptor_test` | 通过；含 `.a20drvm` 112 字节布局、base+extension 合并迭代、以及 `a20_driver_descriptor_sane()` 拒绝 `A20_DRIVER_ABI+1` 的 fail-closed 断言 |
 | `readelf -SW build/user/x86_64/xhci.a20drv` | `.a20drv` 112 字节（4 项基础匹配）与 `.a20drvm` 112 字节（QEMU ID）并存 |
 | QEMU xHCI 启动日志 | `[DRVMOD] loaded 'xhci.a20drv'` 且绑定 `pci-1b36:000d`，说明 manager 通过扩展表激活了 QEMU ID |
 | QEMU `-device intel-iommu` / `-device amd-iommu` | 内核日志出现 `VT-d: DMA remapping` / `AMD-Vi: DMA remapping`，segment 0 初始化无回归 |
@@ -177,4 +179,4 @@
 ## 后续合入修复补充（2026-12-01）
 
 - **AArch64 平台统一与构建修复**：去除 `kernel/arch/aarch64/platform/gicv3_device.c` 与 `trap/irqchip.c` 之间冲突的 `aarch64_gicv3_ops` 重复定义，将 `trap/irqchip.c` 改为运行时解析板级 `GICD_BASE`/`GICR_BASE`/`GICR_SIZE`（修复 `rock5b` 与 `quartz64-zero` 编译报错）；当时为 `surface-laptop-7/machine.c` 的 `surface_firmware_mmio_has()` 补充了 `#ifdef CONFIG_SURFACE_GUI` 守卫（后续 `surface-laptop-7` 统一为 `aarch64-efi` 实例时已移除 `SURFACE_GUI`/`SURFACE_DRIVERS`/`SURFACE_TOUCHPAD` 构建衍生宏，由 `[rootfs]` 清单显式选择模块）；在 `kernel/arch/aarch64/platform/pci_host.c` 补齐多段 ECAM 支持。
-- **跨段 PCI / MSI-X / IOMMU / SDK v2 / `device_cap` 完善**：`pci_bridge_mmio_window()` 改用 4 字节对齐读取、Type-1 `0x1U` 64 位判定并在 prefetchable 越界时继续评估 `0x20` 窗口；`pci_msix.c` 改为动态链表取消 32 设备限制；`arm_smmu_v3.c` 补全 `smmu_domain_alloc()`，`amd_vi.c` 与 `intel_vtd.c` 传递 32 位 `segment:requester`；`sdk_v2.c` 改用 `pci_device_location_segment()` 与 `phys_to_pfn()`（新增主仓宿主测试 `selftests/sdk_v2_dma_test.c`）；`device_cap` 补齐 `cap->lock` 互斥、`owner_pid` 检查、`unmap_dma` 失败保留与 `eventq` 独立引用计数；`driver_manager.c` 与 `sysfs.c` 消除无锁写并支持跨段查找。
+- **跨段 PCI / MSI-X / IOMMU / SDK v2 / `device_cap` 完善**：`pci_bridge_mmio_window()` 改用 4 字节对齐读取、Type-1 `0x1U` 64 位判定并在 prefetchable 越界时继续评估 `0x20` 窗口；`pci_msix.c` 改为动态链表取消 32 设备限制；`arm_smmu_v3.c` 补全 `smmu_domain_alloc()`，`amd_vi.c` 与 `intel_vtd.c` 传递 32 位 `segment:requester`；`sdk_v2.c` 改用 `pci_device_location_segment()` 与 `phys_to_pfn()`（宿主测试 `tests/tools/driver-host/sdk_v2_dma_test.c`）；`device_cap` 补齐 `cap->lock` 互斥、`owner_pid` 检查、`unmap_dma` 失败保留与 `eventq` 独立引用计数；`driver_manager.c` 与 `sysfs.c` 消除无锁写并支持跨段查找。

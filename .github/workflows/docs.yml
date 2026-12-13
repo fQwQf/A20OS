@@ -10,7 +10,6 @@ on:
       - 'mkdocs.yml'
       - 'Makefile'
       - 'tools/docs/**'
-      - 'selftests/test_*doc*.py'
       - '.github/workflows/docs*.yml'
   push:
     branches: [main]
@@ -21,7 +20,6 @@ on:
       - 'mkdocs.yml'
       - 'Makefile'
       - 'tools/docs/**'
-      - 'selftests/test_*doc*.py'
       - '.github/workflows/docs*.yml'
 
 permissions:
@@ -38,6 +36,6 @@ jobs:
         with:
           python-version: '3.13'
       - run: pip install -r site/requirements.txt
-      - run: python3 -m unittest selftests.test_doc_translator selftests.test_check_doc_citations selftests.test_mkdocs_repo_links selftests.test_docs_layout
+      - run: python3 -m unittest discover -s tools/docs/tests
       - run: make check-docs
       - run: bash site/build.sh

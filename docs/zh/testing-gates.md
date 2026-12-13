@@ -1,14 +1,16 @@
 # 测试与质量门禁总览
 
-A20OS 采用与成熟开源操作系统（Linux / BSD）一致的测试分层理念：**内核主仓库仅保留秒级运行的轻量宿主自检（`selftests`）、安全不变量检查与元数据清单检查**；系统级 QEMU 启动冒烟、故障注入、性能基准与复杂集成测试已完全解耦至独立的测试项目 [a20-tests](https://github.com/fQwQf/a20-tests)（作为 `tests/` 子模块按需加载，详见 [可选测试子仓库规范](dev/test-submodule.md)）。
-
-日常开发与快速验证只需运行主仓入口：`make test`（轻量单测）、`make check`（`check-manifests`、`test`、`check-honesty-policy`、`check-security-host` 聚合）与 `make check-docs`（文档格式/引用/导航/译文一致性）。完整构建检查、集成测试与发布验收规则说明如下。
-
-## 主仓内置检查（宿主侧，无需 `tests/` 与 QEMU）
+日常构建无需测试子模块。运行宿主单测和集成测试前，先初始化 [可选测试子仓库](dev/test-submodule.md)。快速测试不启动 QEMU。
 
 ```bash
-make test                 # 主仓轻量 C/Python 宿主自检（别名 host-tests；含 selftests/drivers/）
-make check                # 主仓聚合门禁（manifests + test + honesty-policy + security-host）
+git submodule update --init tests
+make test                 # 五项 C 宿主单测（别名 host-tests）
+make check                # 清单、单测、安全不变量和宿主安全策略
+```
+
+## 主仓内置检查（无需测试子模块）
+
+```bash
 make check-manifests      # instances/、components/、Makefile 配置一致
 make check-honesty-policy # 安全/诚实性否定不变量（21 条）及其 --self-test 回归
 make check-security-host  # C auth/DAC 与 Rust cred_state/userns/landlock/seccomp/envelope/keyring 单测（tools/security/keyring_host_test.sh）

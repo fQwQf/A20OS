@@ -679,8 +679,8 @@ help:
 	  'A20OS: make [ARCH=<arch>] builds the kernel for one architecture.' \
 	  '  make kernel-only / dev-build / image-world  build artifacts' \
 	  '  make run / debug-riscv64                   boot or debug a guest' \
-	  '  make test                                 quick host selftests' \
-	  '  make check                                manifests, selftests, security gates' \
+	  '  make test                                 quick host tests (requires tests submodule)' \
+	  '  make check                                manifests, unit tests and security (requires tests submodule)' \
 	  '  make check-honesty-policy                 negative security invariants' \
 	  '  make check-security-host                  C/Rust policy host unit tests' \
 	  '  make check-docs                           documentation consistency' \
@@ -3992,7 +3992,7 @@ $(NATIVE_BINS): $(LLVM_USER_BUILTINS)
 endif
 
 # Fast checks never load the optional integration suite.
-include tools/mk/selftests.mk
+include tools/mk/checks.mk
 include tools/mk/optional-tests.mk
 
 # ACPI runtime hotplug / _CRS refresh.  Runs its own dev-build with the lwip

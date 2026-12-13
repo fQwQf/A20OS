@@ -32,7 +32,7 @@
 | `kernel/drvmod/modules/`、`kernel/drvmod/probes/` | generic `.a20drv` 模块包装与探测/测试模块（`DRIVER_PROBES`） |
 | `tools/mk/driver-sources.mk`、`driver-modules.mk` | embedded 源码账本、generic 模块规则与架构清单 |
 | `kernel/arch/<arch>/boards/<board>/` | 板级资源、固件来源与平台适配 |
-| `selftests/drivers/`、`tests/tools/tests/`、`instances/` | 主仓驱动宿主自检、可选集成测试工作流（需 `tests/` 子模块）与实际启动/I/O 验证 |
+| `tests/tools/driver-host/`、`tests/tools/tests/`、`instances/` | 驱动宿主自检、可选集成测试工作流（需 `tests/` 子模块）与实际启动/I/O 验证 |
 
 先选一个机制相近的参考实现，阅读其 probe、停止、remove 和模块包装，不必从头阅读整个驱动目录。VirtIO GPU 可参考 `virtio_gpu.c` 的 native queue 接入；网络扩展可参考 `virtio_net.c`、`rtl8139.c` 的 NET_STATS 与 lwIP 消费者。旧驱动有各自的历史限制，新的所有权和退出契约以[核心模型](core-model.md)与[运行时契约](runtime-contracts.md)为准。
 

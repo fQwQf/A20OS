@@ -103,10 +103,11 @@ Budget 8 GiB of host memory and 20 GiB of free disk space. These are preparation
 
 Bare `make`/`make all` builds only the selected `ARCH` kernel (`ARCH=riscv64` by default), without running tests. Use explicit `make release-rv` and `make release-la` for release artifacts.
 
-`make test` runs fast host selftests. Import integration tests when needed:
+Initialize the test submodule before running host tests, `make check` or integration tests.
 
 ```sh
 git submodule update --init tests
+make test
 make tests-help
 make smoke-quickstart
 ```
@@ -168,14 +169,14 @@ Full documentation: [docs/zh/packaging/](docs/zh/packaging/overview.md), coverin
 
 ## Testing and quality assurance
 
-A20OS maintains validation checks for low-level development. Contributors can run local `Makefile` targets before submitting code:
+A20OS maintains validation checks for low-level development. Contributors can run local `Makefile` targets before submitting code. Host tests and integration targets such as `smoke-*` and `test-nat-rewrite` require the `tests/` submodule.
 
 * **Basic bring-up**: `make smoke-riscv64` only boots a `BRINGUP=1` kernel-only image. The serial log must contain `part ok` and `System is going down for power-off NOW`, demonstrating that the kernel completed bring-up and shut down itself. Timeout exit code 124 is a failure. This does not test system calls.
 * **System calls**: `make smoke-abi-linux` runs Linux ABI syscall smoke tests in QEMU; `smoke-syscall-ext` covers extended syscalls such as keyring/AIO/acct/fanotify/pidfd/io_uring/landlock/userfaultfd/perf/fileattr.
 * **Load and stress**: concurrency checks including `smoke-sched-stress` and `smoke-vfs-stress` catch subtle deadlocks and crashes.
 * **User-space services**: `make smoke-native-fs-all` validates the four ufsd backends managed by svcmgr (FAT/ext4 read-write and ISO9660/NTFS read-only) and recovery from SIGKILL crashes. `smoke-native-svc`/`smoke-native-registry` cover supervisor recovery and rebinding by name.
-* **Architectural compliance**: checks such as `make check-concurrency-foundation` inspect compliance with SMP locking contracts at build time.
-* **Networking**: `make smoke-network-suite` covers sockets and protocol stacks; `smoke-net-accept` covers inbound accept on a real lwIP LISTEN pcb; `smoke-netfilter-nat` exercises DNAT through QEMU `hostfwd` (host 18081 → guest 18082) and verifies an echo from a host probe; `smoke-ct-capacity` fills conntrack to `ct_capacity`, checks that LRU evicts the least recently used entry and then checks expiry with a short timeout; `test-nat-rewrite` asserts SNAT/MASQUERADE address, port and reply-tuple rewriting on the host; `smoke-net-tcp-lanes` checks TCP structure with multiple lanes.
+* **Host checks and security**: After initializing `tests/`, run `make check` for `check-manifests`, fast host tests (`test`), `check-honesty-policy` (21 security invariants) and `check-security-host`. Documentation checks (`make check-docs`) run independently. The `tests/` submodule also provides `make check-integration-host` and `make full-host-tests`.
+* **Networking**: `make smoke-network-suite` covers sockets and protocol stacks; `make smoke-net-accept` covers inbound accept on a real lwIP LISTEN pcb; `make smoke-netfilter-nat` exercises DNAT through QEMU `hostfwd` (host 18081 → guest 18082) and verifies an echo from a host probe; `make smoke-ct-capacity` fills conntrack to `ct_capacity`, checks that LRU evicts the least recently used entry and then checks expiry with a short timeout; `make test-nat-rewrite` asserts SNAT/MASQUERADE address, port and reply-tuple rewriting on the host; `make smoke-net-tcp-lanes` checks TCP structure with multiple lanes.
 
 ## Contributing
 
@@ -198,22 +199,27 @@ For the operating system design, engineering bottlenecks, approaches and concurr
 │   ├── arch/         # 指令集机制 (trap, page table, context switch)
 │   ├── boot/         # 启动路径与链接脚本
 │   ├── core/         # 核心基础设施 (锁, timekeeping, panic)
-│   ├── drivers/      # 混合设备驱动抽象与实现
-│   ├── drvmod/       # 驱动包 (a20drv) 装载框架与示例
+│   ├── drivers/      # 混合设备驱动核心 (core/dma/udriver/firmware/iommu/platform)、总线与设备实现
+│   ├── drvmod/       # 驱动包 (a20drv) 装载框架、modules 包装与 probes 探针
 │   ├── ext/          # 内核可编程扩展点 (KEP)
 │   ├── fs/           # 模块化 VFS 框架与各文件系统实现
 │   ├── include/      # 跨架构共享的公共头文件
-│   ├── ipc/          # 高级通道通信 (Channels, Events, SysV)
+│   ├── ipc/          # 高级通道通信 (Channels, Events, SysV/POSIX)
 │   ├── mcu/          # 无 MMU 的 MCU (STM32) bring-up
 │   ├── mm/           # 内存管理, Native VMO/VMAR, OOM, Page Cache
-│   ├── net/          # Socket 层与异步网络进度驱动
-│   ├── proc/         # 任务调度与状态机
+│   ├── net/          # Socket 层与异步网络进度驱动 (含 protocol/ lwIP 改动说明 DIVERGENCE.md)
+│   ├── proc/         # 任务调度、进程状态机与 nsproxy
+│   ├── security/     # 凭证快照、DAC、capabilities/userns、Landlock、seccomp、keyring、MLS/Biba、审计环
 │   ├── syscall/      # syscall 分发与追踪
 │   ├── vdso/         # 各架构 vDSO 时间快路径
-│   └── external/     # vendored 第三方源码；lwIP 已带 A20OS 自有改动，见其 DIVERGENCE.md
+│   └── external/     # 第三方源码与可选子模块 (f-stack、lwip-upstream 等)
 ├── kernel/arch/*/boards/  # 板级内存、设备、IRQ、timer 与 SMP 启动
+├── user/             # 用户态服务 (svcmgr/sessiond/authd/auditd)、CLI、a20auth 与 Native SDK
+├── tests/            # 可选子模块（unit/ 宿主单测、驱动回归与集成测试）
+├── tools/            # 构建规则 (mk/)、a20 runner、check/ 静态门禁、probes/ 与文档工具
+├── build/            # 统一构建与缓存根目录 (kernel/, user/, packages/, cache/, tmp/)
 ├── docs/             # 设计方案与技术专题说明文档
-└── Makefile          # 高度定制化跨平台构建脚本
+└── Makefile          # 跨平台构建与主仓检查入口
 ```
 
 ## License and acknowledgments

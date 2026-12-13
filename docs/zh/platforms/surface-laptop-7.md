@@ -116,17 +116,7 @@ python3 -m unittest tests.tools.tests.test_usb_hid_console tests.tools.tests.tes
 aarch64-linux-gnu-gcc -static -O2 -std=gnu99 -Ikernel -Ikernel/include \
     tests/tools/tests/laptop_input_paths.c -o /tmp/laptop_input_paths
 qemu-aarch64 /tmp/laptop_input_paths
-
-# WCN7850 平台、服务与共享时钟回归（其中 test_wcn7850_service 与 test_surface_clocks 已接入 make test）
-python3 selftests/drivers/test_wcn7850_platform.py \
-  --linux-source ~/sl7-linux/linux-upstream \
-  --out build/evidence/surface-laptop-7/wifi-runtime/platform-regressions
-python3 selftests/drivers/test_wcn7850_service.py
-python3 selftests/drivers/test_surface_clocks.py \
-  --out build/evidence/surface-laptop-7/wifi-runtime/shared-clock-regressions
 ```
-
-用户态连接服务集成测试（`selftests/drivers/test_wcn7850_station.py`）可配合 `--radio wcn7850` 构建目录运行。
 
 ## 排障定位
 

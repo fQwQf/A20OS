@@ -249,4 +249,4 @@ WAV 输入必须是 48 kHz、双声道、S16_LE PCM；原始 PCM 使用 `audiopl
 
 ## 可选集成测试
 
-冒烟、压力和完整宿主门禁需要先运行 `git submodule update --init tests`。主仓 `make test` 始终仅运行轻量单测。详见 [可选测试子仓库](test-submodule.md)。
+`make test`、`make check`、冒烟、压力和完整宿主门禁需要先运行 `git submodule update --init tests`。主仓 `make test` 始终仅运行轻量单测。详见 [可选测试子仓库](test-submodule.md)。

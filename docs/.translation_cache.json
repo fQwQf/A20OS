@@ -3,8 +3,8 @@
     "@repository-readme": {
       "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "source_sha256": "b93256c30e6476156fb55ca249d7147f31fa5ad2f9d608d383ca429f18bb5c74",
-      "translation_sha256": "fe1f8a269b244358821e44912d4c1ca28992244cf802a662805ac2e0757af960"
+      "source_sha256": "376851eabd608e7ec9a6881984996985e7b780b823bfa0f35c1ff2f482d4f63d",
+      "translation_sha256": "4141bdc3669619d0d3d528ae5fe0e985de303dee565860ddbef3a8c2949e9b0f"
     },
     "CONTRIBUTING": {
       "model": "reviewed",
@@ -82,14 +82,14 @@
     "dev/build": {
       "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "source_sha256": "f4e2641e033b2ef511f8a4c9aeddf749bcfcd8e4e1d5a9af1c133dab7ceaa711",
-      "translation_sha256": "d70ae4584f69b1afce89ccf3526461ac202ef5648d3ed214d24daa725301bf10"
+      "source_sha256": "7a36a9986081a63e2342f856c13ac867ac9eda42915d35a95f23f38702897370",
+      "translation_sha256": "b963c501f01d3a24f82679bb7eaa86bb2de0329a8eca4b2640bae64672f4b51f"
     },
     "dev/test-submodule": {
       "model": "reviewed",
       "policy_sha256": "4e1d153ae77675e834499a0044cb312228c1483f4960a226602d0ec75ff82298",
-      "source_sha256": "d7379f21d74167d3193d3c2f41502f44dc751ee08a00d6720f92eb190ad6b470",
-      "translation_sha256": "fa7a37aaace9cf024817caf14d5b1ec4e827fdc5095aca73fdb85a53efa3d5fd"
+      "source_sha256": "c53de9336065a086ee8e71c99bb283ee4d0cc2464af927c3631dac9503d5b958",
+      "translation_sha256": "d38e0ad13959a5d04abbbbbb5a57894a5932ced4c3049adc8baf4e671fed4035"
     },
     "dev/userland-submodules": {
       "model": "reviewed",

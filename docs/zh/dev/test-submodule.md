@@ -1,26 +1,29 @@
 # 可选测试子仓库
 
-主仓负责操作系统实现、构建、镜像与运行工具；集成测试放在独立的 [a20-tests](https://github.com/fQwQf/a20-tests) 仓库，并以 `tests/` submodule 固定版本。
+主仓保留系统实现、构建工具、清单与安全检查。[a20-tests](https://github.com/fQwQf/a20-tests) 通过 `tests/` 子模块固定版本，包含 `tests/unit/` 的五项宿主单测、驱动回归和集成测试。日常内核构建、发布构建、清单与文档检查无需初始化子模块。
 
-## 日常构建和轻量测试
+## 构建与快速测试
 
 ```sh
-make ARCH=riscv64          # 等同 kernel-only，不运行测试
-make test                 # 12 个宿主 C 单测（含 PCI/IOMMU/SDK）和 6 项 Python 自检
-make host-tests           # make test 的兼容入口
-make check                # 清单检查和轻量测试
-make check-docs           # 文档一致性
-make release-rv           # 显式的 RISC-V 发布构建
-make release-la           # 显式的 LoongArch 发布构建
+make ARCH=riscv64
+make check-docs
+make release-rv
+make release-la
 ```
 
-这些命令不需要初始化测试子仓库。轻量测试使用宿主 C 编译器与 Python 标准库，不启动 QEMU，也不调用 Rust 或交叉工具链。镜像与内核构建仍需要对应的构建依赖。
-
-## 导入集成测试
+五项 C 单测使用宿主编译器，`make host-tests` 是 `make test` 的别名。`make check` 还会运行清单和安全检查，包含 Rust 测试。
 
 ```sh
 git submodule update --init tests
+make test
+make check
+```
+
+## 集成测试
+
+```sh
 make tests-help
+make check-driver-host
 make check-smoke-cases
 make smoke-quickstart
 make -C tests smoke-quickstart
@@ -32,7 +35,7 @@ make -C tests smoke-quickstart
 
 ## CI 分层
 
-PR 验证内核构建矩阵与主仓轻量检查。定时或手工集成工作流导入固定版本的子仓并运行 `make tests-nightly`。发布验收使用 `make tests-release`；通过 `RELEASE_TEST_TARGETS` 指定实际需要的验收目标。默认验收覆盖代表性的启动与 ABI，不代表所有压力、集群、GPU 或物理硬件已通过。
+PR 的快速检查任务初始化测试子模块。CI 验证内核构建矩阵与主仓轻量检查。定时或手工集成工作流导入固定版本的子仓并运行 `make tests-nightly`。发布验收使用 `make tests-release`；通过 `RELEASE_TEST_TARGETS` 指定实际需要的验收目标。默认验收覆盖代表性的启动与 ABI，不代表所有压力、集群、GPU 或物理硬件已通过。
 
 这次迁移保留既有用例语义。旧用例仍可能读取源码、构建专用镜像、依赖串口标记和内核测试开关；源码无关的工件测试接口及测试钩子的进一步收敛属于后续工作，不能仅凭移动文件宣称已经实现。
 

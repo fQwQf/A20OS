@@ -247,4 +247,4 @@ GCC remains the default. Use `TOOLCHAIN=llvm` to select Clang; see [Clang / LLVM
 
 ## Optional Integration Tests
 
-Smoke, stress, and full host gates require initializing the optional submodule first with `git submodule update --init tests`. The main repository's `make test` always runs only lightweight unit tests. See [Optional Test Submodule](test-submodule.md).
+`make test`, `make check`, smoke, stress, and full host gates require initializing the optional submodule first with `git submodule update --init tests`. The main repository's `make test` always runs only lightweight unit tests. See [Optional Test Submodule](test-submodule.md).

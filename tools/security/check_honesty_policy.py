@@ -1387,7 +1387,7 @@ def check_gate_wiring(tree: SourceTree) -> List[Violation]:
             found.append(
                 Violation(
                     "gate-wiring",
-                    "tools/mk/selftests.mk",
+                    "tools/mk/checks.mk",
                     1,
                     f"missing target {target}",
                 )
@@ -1398,7 +1398,7 @@ def check_gate_wiring(tree: SourceTree) -> List[Violation]:
             found.append(
                 Violation(
                     "gate-wiring",
-                    "tools/mk/selftests.mk",
+                    "tools/mk/checks.mk",
                     1,
                     f"check: does not depend on {dep}",
                 )
@@ -1410,7 +1410,7 @@ def check_gate_wiring(tree: SourceTree) -> List[Violation]:
         found.append(
             Violation(
                 "gate-wiring",
-                "tools/mk/selftests.mk",
+                "tools/mk/checks.mk",
                 1,
                 "check-honesty-policy does not run the self-test",
             )
@@ -1607,7 +1607,7 @@ def selftest(root: Path) -> int:
             lambda text: text.replace("[0 as c_char;", "[0i8;"),
         ),
         "gate-wiring": (
-            "tools/mk/selftests.mk",
+            "tools/mk/checks.mk",
             lambda text: text.replace("check-honesty-policy:", "removed-target:"),
         ),
     }

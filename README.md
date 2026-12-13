@@ -102,10 +102,11 @@ tools/a20 run qemu-riscv64 -- -j4             # 编译完整用户态并启动�
 
 根目录的 `make`/`make all` 仅为所选 `ARCH` 构建内核，默认 `ARCH=riscv64`，不运行测试。发布产物使用显式的 `make release-rv`、`make release-la`。
 
-`make test` 运行轻量宿主单测；集成测试按需导入：
+运行宿主单测、`make check` 或集成测试前，先初始化测试子模块。
 
 ```sh
 git submodule update --init tests
+make test
 make tests-help
 make smoke-quickstart
 ```
@@ -157,12 +158,12 @@ make ARCH=riscv64 image-world PKG_WORLD=base   # 打包 → 建库 → 组镜像
 完整文档：[docs/zh/packaging/](docs/zh/packaging/overview.md)（总览、recipe 参考、world 组装、仓库与签名、CI/CD、迁移路线）。
 
 ## 测试与质量保证
-作为一个严肃的底层项目，A20OS 建立了一套完备的测试门禁。开发者在提交代码前可通过 `Makefile` 目标进行本地校验（主仓直接运行宿主自检；`smoke-*`、`test-nat-rewrite` 等系统级与集成门禁需先初始化 `tests/` 子模块）：
+作为一个严肃的底层项目，A20OS 建立了一套完备的测试门禁。开发者在提交代码前可通过 `Makefile` 目标进行本地校验（宿主单测与 `smoke-*`、`test-nat-rewrite` 等系统级与集成门禁需先初始化 `tests/` 子模块）：
 * **基础 bring-up**：`make smoke-riscv64` 只启动 `BRINGUP=1` 的 kernel-only 镜像，要求串口日志出现 `part ok` 与 `System is going down for power-off NOW`，即内核跑完 bring-up 并主动关机；超时退出码 124 视为失败。它不验证系统调用。
 * **系统调用测试**：运行 `make smoke-abi-linux`，在 QEMU 中验证 Linux ABI syscall smoke；`smoke-syscall-ext` 覆盖 keyring/AIO/acct/fanotify/pidfd/io_uring/landlock/userfaultfd/perf/fileattr 等扩展 syscall。
 * **高负载压力测试**：包含 `smoke-sched-stress`、`smoke-vfs-stress` 等并发压力校验，用于捕获隐蔽的死锁或崩溃。
 * **用户态服务测试**：运行 `make smoke-native-fs-all`，验证 svcmgr 托管的用户态文件系统宿主 ufsd 四种后端（FAT/ext4 读写、ISO9660/NTFS 只读）及 SIGKILL 崩溃恢复；`smoke-native-svc`/`smoke-native-registry` 覆盖监管自愈与按名重绑。
-* **宿主自检与安全门禁**：主仓直接提供 `make check`（聚合 `check-manifests` 清单校验、`test` 轻量宿主单测、`check-honesty-policy` 21 条安全不变量、`check-security-host` 宿主安全策略单测）与 `make check-docs`；初始化 `tests/` 子模块后还可运行 `make check-integration-host` 与 `make full-host-tests`。
+* **宿主自检与安全门禁**：初始化 `tests/` 后可运行 `make check`（聚合 `check-manifests` 清单校验、`test` 轻量宿主单测、`check-honesty-policy` 21 条安全不变量、`check-security-host` 宿主安全策略单测）与 `make check-docs`；初始化 `tests/` 子模块后还可运行 `make check-integration-host` 与 `make full-host-tests`。
 * **网络门禁**：`make smoke-network-suite` 覆盖 socket 与协议栈；`make smoke-net-accept` 覆盖真实 lwIP LISTEN pcb 的入站 accept；`make smoke-netfilter-nat` 用 QEMU `hostfwd` 打通 DNAT（宿主 18081 → guest 18082）并由宿主侧探针收到回显；`make smoke-ct-capacity` 把 conntrack 表填到 `ct_capacity` 断言 LRU 淘汰的是最久未用的那一条、再用短超时断言回收；`make test-nat-rewrite` 在主机侧对 SNAT/MASQUERADE 的地址与端口改写、回程元组做单元断言；`make smoke-net-tcp-lanes` 是多 lane 下的 TCP 结构性门禁。
 
 ## 参与贡献
@@ -198,7 +199,7 @@ make ARCH=riscv64 image-world PKG_WORLD=base   # 打包 → 建库 → 组镜像
 │   └── external/     # 第三方源码与可选子模块 (f-stack、lwip-upstream 等)
 ├── kernel/arch/*/boards/  # 板级内存、设备、IRQ、timer 与 SMP 启动
 ├── user/             # 用户态服务 (svcmgr/sessiond/authd/auditd)、CLI、a20auth 与 Native SDK
-├── selftests/        # 主仓轻量宿主自检（含 drivers/ 驱动宿主回归与文档工具测试）
+├── tests/            # 可选子模块（unit/ 宿主单测、驱动回归与集成测试）
 ├── tools/            # 构建规则 (mk/)、a20 runner、check/ 静态门禁、probes/ 与文档工具
 ├── build/            # 统一构建与缓存根目录 (kernel/, user/, packages/, cache/, tmp/)
 ├── docs/             # 设计方案与技术专题说明文档

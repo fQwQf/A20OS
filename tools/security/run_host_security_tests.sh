@@ -90,7 +90,8 @@ echo "SECURITY_HOST: Rust service manifest supervisor"
 A20_IDL_RUST_BINDINGS="$out/a20_services_idl.rs" \
     "$rustc" --test --edition=2021 user/svc/svcmgr.rs \
     -o "$out/svcmgr-host"
-"$out/svcmgr-host"
+# The service manager tests share process-wide mock handles and counters.
+"$out/svcmgr-host" --test-threads=1
 
 echo "SECURITY_HOST: Rust credential snapshot policy"
 "$rustc" --edition=2021 --test kernel/security/cred_state.rs \
