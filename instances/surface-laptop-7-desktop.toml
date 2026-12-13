@@ -30,7 +30,7 @@ drivers = [
   "surface-touchpad", "surface-wcn7850",
 ]
 world = "xfce"
-world_size_mb = 2560
+world_size_mb = 5120
 
 [net]
 stack = "native"

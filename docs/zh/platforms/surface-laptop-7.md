@@ -45,7 +45,7 @@ Surface 实例采用 `driver_deployment = "generic"`：
 
 ### 1. 完整桌面镜像（含 WCN7850 无线）
 
-需提前准备包含 `ath12k/WCN7850/hw2.0/` 的 `linux-firmware` 目录，以及包含该机型校准条目（`17cb:1107`、QMI chip 2、board 255）的未压缩 `board-2.bin`。桌面镜像会生成约 2560 MiB 的 XFCE 分区。
+需提前准备包含 `ath12k/WCN7850/hw2.0/` 的 `linux-firmware` 目录，以及包含该机型校准条目（`17cb:1107`、QMI chip 2、board 255）的未压缩 `board-2.bin`。桌面镜像默认生成 5120 MiB 的 XFCE 根分区，为浏览器缓存和运行时写入预留空间。
 
 ```sh
 fw=/path/to/linux-firmware
