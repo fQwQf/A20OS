@@ -525,6 +525,14 @@ static void manager_index_add(const char *path, const char *name,
     snprintf(entry->path, sizeof(entry->path), "%s", path);
     snprintf(entry->name, sizeof(entry->name), "%s", name);
     entry->desc = *desc;
+    /* Older internal board packages used a single empty MMIO entry.
+     * Let their registered drivers match the enumerated platform devices. */
+    if (!ids && !matches &&
+        desc->placement == A20_DRIVER_PLACEMENT_KERNEL_MODULE &&
+        desc->abi == A20_DRIVER_ABI && desc->match_count == 1 &&
+        desc->match[0].bus == A20_DRIVER_BUS_MMIO &&
+        !desc->match[0].vendor && !desc->match[0].device)
+        entry->desc.match_count = 0;
     if (ids) {
         entry->ids = *ids;
         entry->has_ids = 1;

@@ -194,6 +194,20 @@ typedef struct a20_driver_descriptor {
     uint32_t match_count;
 } a20_driver_descriptor_t;
 
+/* Shared on-disk ABI for the module loader and drvctl. */
+_Static_assert(sizeof(a20_driver_descriptor_t) == 112,
+               "v2 descriptor layout is a binary ABI");
+_Static_assert(__builtin_offsetof(a20_driver_descriptor_t, match) == 60,
+               "match table offset is part of the ABI");
+_Static_assert(A20_DRIVER_BUS_VIRTIO == 4,
+               "virtio bus ID is appended to the v2 enum");
+_Static_assert(A20_DRIVER_BUS_ACPI == 5 && A20_DRIVER_BUS_DT == 6,
+               "modalias bus IDs are appended without renumbering");
+_Static_assert(sizeof(a20_driver_id_table_t) == 304,
+               "optional .a20drvid table is a fixed binary layout");
+_Static_assert(sizeof(a20_driver_match_table_t) == 112,
+               "optional .a20drvm table is a fixed binary layout");
+
 static inline int a20_driver_abi_supported(uint32_t abi)
 {
     return abi == A20_DRIVER_ABI || abi == A20_DRIVER_ABI_SDK_V1 ||

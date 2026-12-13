@@ -221,19 +221,6 @@ static bool drvmod_managed_import(const char *name)
 #define SHF_ALLOC     0x2
 #define SHF_EXECINSTR 0x4
 
-static void *drvmod_resolve_symbol(const char *name)
-{
-    for (unsigned i = 0; i < drv_export_count; i++) {
-        if (strcmp(drv_export_table[i].name, name) == 0)
-            return drv_export_table[i].addr;
-    }
-    for (unsigned i = 0; i < arch_drv_export_count; i++) {
-        if (strcmp(arch_drv_export_table[i].name, name) == 0)
-            return arch_drv_export_table[i].addr;
-    }
-    return NULL;
-}
-
 /* ---- bounds helpers (all offsets are module-file or load-layout offsets) ---- */
 
 static int drvmod_range_ok64(uint64_t off, uint64_t len, uint64_t cap)
@@ -323,9 +310,9 @@ int drvmod_sym_addr(const elf_sym_t *sym, const char *strtab,
                            uintptr_t *out)
 {
     if (sym->st_shndx == 0) {
-        /* External symbol: framework whitelist only. */
+        /* External symbols must be on a framework, runtime, or arch export table. */
         const char *nm = drvmod_sym_name(sym, strtab, strtab_size);
-        void *addr = nm ? drvmod_resolve_symbol(nm) : NULL;
+        const void *addr = drv_export_resolve(nm);
         if (!addr) {
             printf("[DRVMOD] unresolved symbol '%s'\n", nm ? nm : "?");
             return -1;

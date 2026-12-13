@@ -5,7 +5,7 @@
 #include "core/string.h"
 #include "mm/elf.h"
 
-static int drvmod_range_ok32(uint32_t off, uint32_t len, uint32_t cap) {
+static bool drvmod_reloc_fits(uint64_t off, uint32_t len, uint32_t cap) {
     return off <= cap && len <= cap - off;
 }
 
@@ -45,8 +45,13 @@ static int drvmod_range_ok32(uint32_t off, uint32_t len, uint32_t cap) {
 #define R_AARCH64_CALL26 283
 #define R_AARCH64_ADR_PREL_LO21 274
 #define R_AARCH64_ADR_PREL_PG_HI21 275
+#define R_AARCH64_ADR_PREL_PG_HI21_NC 276
 #define R_AARCH64_ADD_ABS_LO12_NC 277
-#define R_AARCH64_LDST_ABS_LO12_NC 278
+#define R_AARCH64_LDST8_ABS_LO12_NC 278
+#define R_AARCH64_LDST16_ABS_LO12_NC 284
+#define R_AARCH64_LDST32_ABS_LO12_NC 285
+#define R_AARCH64_LDST64_ABS_LO12_NC 286
+#define R_AARCH64_LDST128_ABS_LO12_NC 299
 #define R_AARCH64_RELATIVE 1027
 
 /* LoongArch64 (numbers per the LoongArch ELF psABI) */
@@ -167,7 +172,7 @@ void arch_module_prescan_pcrel(elf_rela_t *rela, uint32_t nrela,
         uint32_t type = ELF_R_TYPE(r->r_info);
         if (type != R_RISCV_PCREL_HI20 && type != R_RISCV_GOT_HI20)
             continue;
-        if (!drvmod_range_ok32((uint32_t)r->r_offset, 4, sec_size))
+        if (!drvmod_reloc_fits(r->r_offset, 4, sec_size))
             continue;
         uint32_t symidx = ELF_R_SYM(r->r_info);
         if (symidx >= nsyms)
@@ -189,18 +194,20 @@ void arch_module_prescan_pcrel(elf_rela_t *rela, uint32_t nrela,
     }
 }
 
-/* AArch64 ADRP: encode imm21 (page delta) into immlo/immhi fields. */
-static void drvmod_a64_adrp(uint32_t *insn, int64_t delta) {
-    uint32_t imm = (uint32_t)((delta >> 12) & 0x1FFFFF);
-    *insn =
-        (*insn & 0x9F00001F) | ((imm & 0x3) << 29) | ((imm & 0x1FFFFC) << 5);
+/* ADR and ADRP share the same split immediate encoding. */
+static void drvmod_a64_pc_imm(uint32_t *insn, uint32_t imm) {
+    *insn = (*insn & 0x9F00001F) | ((imm & 0x3) << 29) |
+            (((imm >> 2) & 0x7FFFF) << 5);
 }
 
-/* AArch64 ADR: encode imm21 (byte delta). */
-static void drvmod_a64_adr(uint32_t *insn, int64_t delta) {
-    uint32_t imm = (uint32_t)(delta & 0x1FFFFF);
-    *insn =
-        (*insn & 0x9F00001F) | ((imm & 0x3) << 29) | ((imm & 0x1FFFFC) << 5);
+static unsigned drvmod_a64_lo12_shift(uint32_t type) {
+    switch (type) {
+        case R_AARCH64_LDST16_ABS_LO12_NC: return 1;
+        case R_AARCH64_LDST32_ABS_LO12_NC: return 2;
+        case R_AARCH64_LDST64_ABS_LO12_NC: return 3;
+        case R_AARCH64_LDST128_ABS_LO12_NC: return 4;
+        default: return 0; /* ADD and byte load/store use the byte offset. */
+    }
 }
 
 uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
@@ -220,7 +227,7 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
         uint32_t width = drvmod_reloc_width(machine, type);
         if (width == 0)
             continue; /* marker relocation (e.g. R_LARCH_RELAX) */
-        if (!drvmod_range_ok32((uint32_t)r->r_offset, width, sec_size)) {
+        if (!drvmod_reloc_fits(r->r_offset, width, sec_size)) {
             printf("[DRVMOD] reloc offset 0x%lx escapes section\n",
                    (unsigned long)r->r_offset);
             return 0xFFFFFFFFU;
@@ -527,18 +534,21 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
                             S + r->r_addend;
                         break;
                     }
-                    case R_AARCH64_ADR_PREL_PG_HI21: {
-                        int64_t delta = (int64_t)(S + r->r_addend) -
-                                        (int64_t)(P & ~0xFFFLL);
-                        if (delta > 0x7FFFFFFFLL || delta < -0x80000000LL) {
+                    case R_AARCH64_ADR_PREL_PG_HI21:
+                    case R_AARCH64_ADR_PREL_PG_HI21_NC: {
+                        uintptr_t target_page = (S + r->r_addend) & ~(uintptr_t)0xFFF;
+                        uintptr_t place_page = P & ~(uintptr_t)0xFFF;
+                        int64_t delta = (int64_t)(target_page - place_page);
+                        if (type == R_AARCH64_ADR_PREL_PG_HI21 &&
+                            (delta < -0x100000000LL || delta >= 0x100000000LL)) {
                             printf(
                                 "[DRVMOD] aarch64 ADRP out of range (0x%lx)\n",
                                 (unsigned long)delta);
                             return 0xFFFFFFFFU;
                         }
-                        drvmod_a64_adrp(
+                        drvmod_a64_pc_imm(
                             (uint32_t *)(shadow + sec_load_off + r->r_offset),
-                            delta);
+                            (uint32_t)(delta >> 12));
                         break;
                     }
                     case R_AARCH64_ADR_PREL_LO21: {
@@ -549,18 +559,27 @@ uint32_t arch_module_apply_reloc(uint32_t machine, uint8_t *shadow,
                                 (unsigned long)delta);
                             return 0xFFFFFFFFU;
                         }
-                        drvmod_a64_adr(
+                        drvmod_a64_pc_imm(
                             (uint32_t *)(shadow + sec_load_off + r->r_offset),
-                            delta);
+                            (uint32_t)delta);
                         break;
                     }
                     case R_AARCH64_ADD_ABS_LO12_NC:
-                    case R_AARCH64_LDST_ABS_LO12_NC: {
+                    case R_AARCH64_LDST8_ABS_LO12_NC:
+                    case R_AARCH64_LDST16_ABS_LO12_NC:
+                    case R_AARCH64_LDST32_ABS_LO12_NC:
+                    case R_AARCH64_LDST64_ABS_LO12_NC:
+                    case R_AARCH64_LDST128_ABS_LO12_NC: {
+                        unsigned shift = drvmod_a64_lo12_shift(type);
+                        uint32_t imm = (uint32_t)(S + r->r_addend) & 0xFFF;
+                        if (imm & ((1U << shift) - 1)) {
+                            printf("[DRVMOD] aarch64 reloc %u unaligned target\n", type);
+                            return 0xFFFFFFFFU;
+                        }
                         uint32_t insn =
                             *(uint32_t *)(shadow + sec_load_off + r->r_offset);
-                        uint32_t imm = (uint32_t)(S + r->r_addend) & 0xFFF;
                         *(uint32_t *)(shadow + sec_load_off + r->r_offset) =
-                            (insn & 0xFFC003FF) | (imm << 10);
+                            (insn & 0xFFC003FF) | ((imm >> shift) << 10);
                         break;
                     }
                     default:
