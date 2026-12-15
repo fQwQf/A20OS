@@ -1700,13 +1700,17 @@ QEMU_arm32       := qemu-system-arm
 QEMU_armv7m      := qemu-system-arm
 QEMU_riscv32     := qemu-system-riscv32
 QEMU_ppc64le     := qemu-system-ppc64
-QEMU_GUI_DISPLAY ?= $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),cocoa,gtk)
-QEMU_GUI_AUDIO_DRIVER ?= $(if $(filter Darwin,$(shell uname -s 2>/dev/null)),coreaudio,pa)
+QEMU_USER_OVERRIDE := $(if $(filter undefined,$(origin QEMU)),,$(QEMU))
+QEMU_ACCEL_USER_OVERRIDE := $(if $(filter undefined,$(origin QEMU_ACCEL)),,$(QEMU_ACCEL))
+QEMU_PROBE_CMD = $(PYTHON) tools/probe_qemu_host.py --arch $(ARCH) --qemu-bin '$(QEMU_BIN_RAW)' $(if $(strip $(QEMU_LIBPATH)),--libpath '$(QEMU_LIBPATH)') $(if $(strip $(QEMU_ACCEL_USER_OVERRIDE)),--accel '$(QEMU_ACCEL_USER_OVERRIDE)')
+QEMU_GUI_DISPLAY ?= $(shell $(QEMU_PROBE_CMD) --mode display $(if $(filter 1,$(GPU_3D)),--gpu-3d) $(if $(filter 1,$(GPU_VENUS)),--venus))
+QEMU_GUI_AUDIO_DRIVER ?= $(shell $(QEMU_PROBE_CMD) --mode audio)
 QEMU_GUI_AUDIO_DEVICE ?= hda
 
+QEMU_CPU_aarch64 ?= $(shell $(QEMU_PROBE_CMD) --mode cpu $(if $(filter 1,$(GPU_VENUS)),--venus))
 QEMU_FLAGS_BASE_riscv64     := -machine virt -bios default -global virtio-mmio.force-legacy=false
 QEMU_FLAGS_BASE_loongarch64 := -machine virt
-QEMU_FLAGS_BASE_aarch64     := -machine virt -cpu cortex-a57 -global virtio-mmio.force-legacy=false
+QEMU_FLAGS_BASE_aarch64     = -machine virt -cpu $(QEMU_CPU_aarch64) -global virtio-mmio.force-legacy=false
 QEMU_FLAGS_BASE_x86_64      := -machine q35 -no-reboot
 QEMU_FLAGS_BASE_arm32       := -machine virt -cpu cortex-a15 -global virtio-mmio.force-legacy=false
 QEMU_FLAGS_BASE_armv7m      := -machine stm32vldiscovery
@@ -1733,11 +1737,18 @@ QEMU_BLK_ppc64le     := virtio-blk-pci
 # It does, however, require host virgl support (libvirglrenderer + a GL/EGL
 # capable host display); under a headless host use QEMU_GUI_DISPLAY=egl-headless.
 GPU_3D ?= 0
+GPU_VENUS ?= 0
+GPU_VENUS_HOSTMEM ?= 256M
+ifeq ($(GPU_VENUS),1)
+QEMU_GPU_VENUS_ACTIVE = $(shell $(QEMU_PROBE_CMD) --mode venus-active --venus)
+QEMU_GPU = $(shell $(QEMU_PROBE_CMD) --mode gpu --gpu-3d --venus --hostmem $(GPU_VENUS_HOSTMEM))
+else
+QEMU_GPU_VENUS_ACTIVE := 0
 ifeq ($(GPU_3D),1)
 QEMU_GPU_riscv64     := virtio-gpu-gl-device,bus=virtio-mmio-bus.7
 QEMU_GPU_loongarch64 := virtio-gpu-gl-pci
-QEMU_GPU_aarch64     := virtio-gpu-gl-device,bus=virtio-mmio-bus.7
-QEMU_GPU_x86_64      := virtio-gpu-gl-pci
+QEMU_GPU_aarch64     = $(shell $(QEMU_PROBE_CMD) --mode gpu --gpu-3d)
+QEMU_GPU_x86_64      = $(shell $(QEMU_PROBE_CMD) --mode gpu --gpu-3d)
 QEMU_GPU_arm32       := virtio-gpu-gl-device,bus=virtio-mmio-bus.7
 QEMU_GPU_riscv32     := virtio-gpu-gl-device,bus=virtio-mmio-bus.7
 QEMU_GPU_ppc64le     := virtio-gpu-gl-pci
@@ -1752,7 +1763,8 @@ QEMU_GPU_riscv32     := virtio-gpu-device,bus=virtio-mmio-bus.7
 QEMU_GPU_ppc64le     := virtio-gpu-pci
 QEMU_GPU_DEFAULT     := virtio-gpu-device
 endif
-QEMU_GPU := $(if $(QEMU_GPU_$(ARCH)),$(QEMU_GPU_$(ARCH)),$(QEMU_GPU_DEFAULT))
+QEMU_GPU = $(if $(QEMU_GPU_$(ARCH)),$(QEMU_GPU_$(ARCH)),$(QEMU_GPU_DEFAULT))
+endif
 
 # A virtio-mmio bus accepts only one device.  Keep an optional second disk off
 # the primary disk's bus; PCI transports can continue to use automatic slots.
@@ -1777,15 +1789,16 @@ QEMU_NET_arm32       := virtio-net-device,bus=virtio-mmio-bus.4
 QEMU_NET_riscv32     := virtio-net-device,bus=virtio-mmio-bus.4
 QEMU_NET_ppc64le     := virtio-net-pci
 
-QEMU_GUI_DEVICES_aarch64 := -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
-                            -device virtio-mouse-device,bus=virtio-mmio-bus.6 \
-                            -device $(QEMU_GPU)
-QEMU_GUI_DEVICES_riscv64 := -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
-                            -device virtio-mouse-device,bus=virtio-mmio-bus.6 \
-                            -device $(QEMU_GPU)
-QEMU_GUI_DEVICES_arm32 := -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
-                          -device virtio-mouse-device,bus=virtio-mmio-bus.6 \
-                          -device $(QEMU_GPU)
+QEMU_GUI_DEVICES_aarch64 = -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
+                           -device virtio-mouse-device,bus=virtio-mmio-bus.6 \
+                           -device virtio-tablet-device,bus=virtio-mmio-bus.2 \
+                           -device $(QEMU_GPU)
+QEMU_GUI_DEVICES_riscv64 = -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
+                           -device virtio-mouse-device,bus=virtio-mmio-bus.6 \
+                           -device $(QEMU_GPU)
+QEMU_GUI_DEVICES_arm32 = -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
+                         -device virtio-mouse-device,bus=virtio-mmio-bus.6 \
+                         -device $(QEMU_GPU)
 # x86_64 input comes from the PS/2 controller (QEMU's default keyboard/mouse
 # injection target); the ps2 drvmod publishes its ring to /dev/event0.
 # The keyboard and mouse are not optional decoration here.  wlroots' multi
@@ -1794,14 +1807,15 @@ QEMU_GUI_DEVICES_arm32 := -device virtio-keyboard-device,bus=virtio-mmio-bus.5 \
 # them never reaches a display at all.  start-xfce4-session does not set
 # WLR_LIBINPUT_NO_DEVICES because the desktop is meant to be usable, which means
 # the devices have to actually be attached.
-QEMU_GUI_DEVICES_x86_64 := -vga none \
-                           -device $(QEMU_GPU) \
-                           -device virtio-keyboard-pci \
-                           -device virtio-mouse-pci
-QEMU_GUI_DEVICES_loongarch64 := -vga none \
-                                  -device $(QEMU_GPU) \
-                                  -device virtio-keyboard-pci \
-                                  -device virtio-mouse-pci
+QEMU_GUI_DEVICES_x86_64 = -vga none \
+                          -device $(QEMU_GPU) \
+                          -device virtio-keyboard-pci \
+                          -device virtio-mouse-pci \
+                          -device virtio-tablet-pci
+QEMU_GUI_DEVICES_loongarch64 = -vga none \
+                               -device $(QEMU_GPU) \
+                               -device virtio-keyboard-pci \
+                               -device virtio-mouse-pci
 QEMU_GUI_AUDIO_HW_hda_x86_64 := -device intel-hda \
                                  -device hda-duplex,audiodev=a20audio
 QEMU_GUI_AUDIO_HW_hda_riscv64 := -device intel-hda \
@@ -1811,12 +1825,14 @@ QEMU_GUI_AUDIO_HW_hda_loongarch64 := -device intel-hda \
 QEMU_GUI_AUDIO_HW_virtio_x86_64 := -device virtio-sound-pci,audiodev=a20audio
 QEMU_GUI_AUDIO_HW_virtio_riscv64 := -device virtio-sound-device,bus=virtio-mmio-bus.3,audiodev=a20audio
 QEMU_GUI_AUDIO_HW_virtio_loongarch64 := -device virtio-sound-pci,audiodev=a20audio
-QEMU_GUI_AUDIO_x86_64 = -audiodev driver=$(QEMU_GUI_AUDIO_DRIVER),id=a20audio $(QEMU_GUI_AUDIO_HW_$(QEMU_GUI_AUDIO_DEVICE)_x86_64)
+QEMU_GUI_AUDIO_HW_virtio_aarch64 = $(shell $(QEMU_PROBE_CMD) --mode audio-device)
+QEMU_GUI_AUDIO_aarch64 = $(if $(and $(filter-out none,$(QEMU_GUI_AUDIO_DRIVER)),$(strip $(QEMU_GUI_AUDIO_HW_virtio_aarch64))),-audiodev driver=$(QEMU_GUI_AUDIO_DRIVER)$(comma)id=a20audio $(QEMU_GUI_AUDIO_HW_virtio_aarch64),)
+QEMU_GUI_AUDIO_x86_64 = $(if $(filter-out none,$(QEMU_GUI_AUDIO_DRIVER)),-audiodev driver=$(QEMU_GUI_AUDIO_DRIVER)$(comma)id=a20audio $(QEMU_GUI_AUDIO_HW_$(QEMU_GUI_AUDIO_DEVICE)_x86_64),)
 QEMU_GUI_AUDIO_riscv64 = -audiodev driver=$(QEMU_GUI_AUDIO_DRIVER),id=a20audio $(QEMU_GUI_AUDIO_HW_$(QEMU_GUI_AUDIO_DEVICE)_riscv64)
 QEMU_GUI_AUDIO_loongarch64 = -audiodev driver=$(QEMU_GUI_AUDIO_DRIVER),id=a20audio $(QEMU_GUI_AUDIO_HW_$(QEMU_GUI_AUDIO_DEVICE)_loongarch64)
-QEMU_GUI_DEVICES_DEFAULT := -device $(QEMU_GPU) \
-                            -device virtio-keyboard-device \
-                            -device virtio-mouse-device
+QEMU_GUI_DEVICES_DEFAULT = -device $(QEMU_GPU) \
+                           -device virtio-keyboard-device \
+                           -device virtio-mouse-device
 
 # ================================================================
 # Selected build tools and compiler flags
@@ -1828,7 +1844,6 @@ CROSS_PREFIX := $(CROSS_PREFIX_$(ARCH))
 ARCH_CFLAGS  := $(ARCH_CFLAGS_$(ARCH)) $(ARCH_CONFIG_CFLAGS)
 ARCH_LDFLAGS := $(ARCH_LDFLAGS_$(ARCH)) $(ARCH_CONFIG_LDFLAGS)
 ARCH_LIBS    := $(if $(filter gcc,$(TOOLCHAIN)),$(ARCH_LIBS_$(ARCH)))
-QEMU         := $(QEMU_$(ARCH))
 # The virgl 3D renderer runs on the HOST: QEMU dlopen()s libvirglrenderer and
 # feeds it the guest's command stream, so which libvirglrenderer the loader
 # finds decides whether Mesa's virtio_gpu_dri.so can attach at all.  Some
@@ -1846,49 +1861,64 @@ QEMU_VIRGL_LIB := $(firstword $(wildcard build/virgl/install/lib/libvirglrendere
                    $(wildcard tools/virgl/install/lib/libvirglrenderer.so.1) \
                    $(wildcard tools/virgl/install/lib/*-linux-gnu/libvirglrenderer.so.1))
 QEMU_LIBPATH ?= $(patsubst %/,%,$(abspath $(dir $(QEMU_VIRGL_LIB))))
-ifneq ($(strip $(QEMU_LIBPATH)),)
-QEMU         := env LD_LIBRARY_PATH=$(QEMU_LIBPATH):$$LD_LIBRARY_PATH $(QEMU)
-endif
-# Boards may select a QEMU model/handoff without changing architecture code.
+QEMU := $(QEMU_$(ARCH))
+# Boards may select a QEMU executable/model/handoff without changing arch code
+# (e.g. esp32-c3/board.mk selects ESP32C3_QEMU). Include board.mk before
+# resolving QEMU_BIN_RAW so precedence is:
+#   explicit user QEMU= override > board.mk QEMU > arch default QEMU_$(ARCH).
 -include $(BOARD_INCLUDE_DIR)/board.mk
+QEMU_BIN_RAW := $(if $(strip $(QEMU_USER_OVERRIDE)),$(QEMU_USER_OVERRIDE),$(QEMU))
+QEMU_LD_LIBRARY_PATH = $(QEMU_LIBPATH)$(if $(strip $(LD_LIBRARY_PATH)),:$(LD_LIBRARY_PATH))
+# Derive both probing (QEMU_PROBE_CMD) and launching (QEMU) from the same
+# effective executable QEMU_BIN_RAW and QEMU_LIBPATH, including when a caller
+# supplies QEMU=/path/to/custom-qemu on the Make command line.
+override QEMU = $(if $(strip $(QEMU_LIBPATH)),env LD_LIBRARY_PATH=$(QEMU_LD_LIBRARY_PATH) ,)$(QEMU_BIN_RAW)
 QEMU_MACHINE_CPUS ?= $(NR_CPUS)
 QEMU_KERNEL ?= $(KERNEL_ELF)
-QEMU_FLAGS := $(or $(QEMU_FLAGS_BASE_$(BOARD)),$(QEMU_FLAGS_BASE_$(ARCH))) \
-              -m $(QEMU_MEMORY) -nographic -smp $(QEMU_MACHINE_CPUS) $(QEMU_BOOT_FLAGS)
-# Virtualization back-end.  Non-x86_64 targets run under QEMU TCG
-# (multi-threaded once SMP).  x86_64 guests on an x86_64 host prefer KVM
-# when /dev/kvm is present, falling back to TCG otherwise.
+# Virtualization back-end.  x86_64 and aarch64 guests derive accel + CPU
+# from one deferred probe_qemu_host.py query (respecting explicit QEMU_ACCEL
+# overrides and QEMU_LIBPATH) so capability checks and launches never diverge
+# and build-only Make parses invoke zero host probes.
 QEMU_TCG_ACCEL ?= tcg,thread=multi
-QEMU_ACCEL_x86_64 := $(if $(wildcard /dev/kvm),kvm,$(QEMU_TCG_ACCEL))
-QEMU_ACCEL := $(if $(QEMU_ACCEL_$(ARCH)),$(QEMU_ACCEL_$(ARCH)),$(if $(filter-out 1,$(NR_CPUS)),$(QEMU_TCG_ACCEL)))
-ifneq ($(QEMU_ACCEL),)
-QEMU_FLAGS += -accel $(QEMU_ACCEL)
-endif
+QEMU_ACCEL_x86_64 = $(shell $(QEMU_PROBE_CMD) --mode accel $(if $(filter 1,$(GPU_VENUS)),--venus))
+QEMU_ACCEL_aarch64 = $(shell $(QEMU_PROBE_CMD) --mode accel $(if $(filter 1,$(GPU_VENUS)),--venus))
+QEMU_ACCEL = $(if $(strip $(QEMU_ACCEL_USER_OVERRIDE)),$(QEMU_ACCEL_USER_OVERRIDE),$(if $(QEMU_ACCEL_$(ARCH)),$(QEMU_ACCEL_$(ARCH)),$(if $(filter-out 1,$(NR_CPUS)),$(QEMU_TCG_ACCEL))))
+QEMU_ACCEL_ARGS = $(if $(strip $(QEMU_ACCEL)),-accel $(QEMU_ACCEL),)
+QEMU_VENUS_MEM_ARGS = $(if $(filter 1,$(QEMU_GPU_VENUS_ACTIVE)),-machine memory-backend=a20mem -object memory-backend-memfd$(comma)id=a20mem$(comma)size=$(QEMU_MEMORY)$(comma)share=on,)
 
 QEMU_BLK     := $(QEMU_BLK_$(ARCH))
 QEMU_BLK_SECOND := $(QEMU_BLK_SECOND_$(ARCH))
 QEMU_NET     := $(QEMU_NET_$(ARCH))
-QEMU_GUI_DEVICES := $(if $(QEMU_GUI_DEVICES_$(ARCH)),$(QEMU_GUI_DEVICES_$(ARCH)),$(QEMU_GUI_DEVICES_DEFAULT))
-QEMU_GUI_AUDIO := $(QEMU_GUI_AUDIO_$(ARCH))
+QEMU_GUI_DEVICES = $(if $(QEMU_GUI_DEVICES_$(ARCH)),$(QEMU_GUI_DEVICES_$(ARCH)),$(QEMU_GUI_DEVICES_DEFAULT))
+QEMU_GUI_AUDIO = $(QEMU_GUI_AUDIO_$(ARCH))
 
 # Arbitrary extra QEMU arguments, appended verbatim to every launch.  This is
 # the single hook for instance manifests (machine.extra_qemu) to add devices
 # without a Makefile change; the GUI path appends it after the built-in
 # device set so it can add rather than replace.  Set by tools/a20.
 EXTRA_QEMU ?=
-ifneq ($(strip $(EXTRA_QEMU)),)
-QEMU_FLAGS += $(EXTRA_QEMU)
-endif
+QEMU_EXTRA_ARGS := $(if $(strip $(EXTRA_QEMU)),$(EXTRA_QEMU),)
 
-# DISPLAY_MODE=gui replaces -nographic with a real display plus the per-arch
-# GUI device set (keyboard/mouse/GPU).  Needed by any test that has to see a
-# display device: -nographic suppresses the display, and text mode attaches no
-# virtio-gpu at all, so a GPU test there would be vacuous.  -serial stdio is
-# kept because the smoke harness injects commands and matches the log there.
+# DISPLAY_MODE=gui replaces -nographic with the same deferred GUI composition
+# used by world-GUI / distro-run (display, input, GPU, audio, Venus memfd).
+# -serial stdio is kept because the smoke harness injects commands and matches
+# the log there.
 DISPLAY_MODE ?= text
+QEMU_GUI_COMPOSED = -display $(QEMU_GUI_DISPLAY) $(QEMU_GUI_DEVICES) $(QEMU_GUI_AUDIO) $(QEMU_VENUS_MEM_ARGS) -serial stdio
+QEMU_DISK_ARGS :=
+QEMU_NET_ARGS :=
+QEMU_SDCARD_ARGS :=
+QEMU_TEXT_DISPLAY_ARGS := -nographic
+QEMU_FLAGS_CORE = $(or $(QEMU_FLAGS_BASE_$(BOARD)),$(QEMU_FLAGS_BASE_$(ARCH))) \
+                  -m $(QEMU_MEMORY) -smp $(QEMU_MACHINE_CPUS) $(QEMU_BOOT_FLAGS) \
+                  $(QEMU_ACCEL_ARGS) $(QEMU_EXTRA_ARGS) $(QEMU_DISK_ARGS) $(QEMU_NET_ARGS)
+QEMU_GUI_FLAGS_NO_SDCARD = $(QEMU_FLAGS_CORE) $(QEMU_GUI_COMPOSED) $(call qemu_guest_append,$(NET_GUEST_APPEND) $(QEMU_GUI_DRIVER_APPEND))
 ifeq ($(DISPLAY_MODE),gui)
-QEMU_FLAGS := $(filter-out -nographic,$(QEMU_FLAGS)) -display $(QEMU_GUI_DISPLAY) $(QEMU_GUI_DEVICES) -serial stdio
+QEMU_FLAGS_NO_SDCARD = $(QEMU_GUI_FLAGS_NO_SDCARD)
+else
+QEMU_FLAGS_NO_SDCARD = $(QEMU_FLAGS_CORE) $(QEMU_TEXT_DISPLAY_ARGS) $(call qemu_guest_append,$(NET_GUEST_APPEND))
 endif
+QEMU_FLAGS = $(QEMU_FLAGS_NO_SDCARD) $(QEMU_SDCARD_ARGS)
 
 ifeq ($(TOOLCHAIN):$(ARCH),gcc:armv7m)
 ifeq ($(CROSS_PREFIX),)
@@ -1942,11 +1972,12 @@ LIBGCC_S_ARCH :=
 endif
 
 # In bringup mode, boot kernel only (no fs image dependency).
+qemu_guest_append = $(if $(strip $(1)),-append '$(strip $(1))')
 ifneq ($(BRINGUP),1)
 ifneq ($(RAMFS_BUSYBOX),1)
-QEMU_FLAGS += -drive file=$(FAT32_IMG),if=none,format=raw,id=x0 -device $(QEMU_BLK),drive=x0
+QEMU_DISK_ARGS := -drive file=$(FAT32_IMG),if=none,format=raw,id=x0 -device $(QEMU_BLK),drive=x0
 endif
-QEMU_FLAGS += $(NETDEV_USER) -device $(QEMU_NET),netdev=net$(if $(strip $(NET_MAC)),$(comma)mac=$(NET_MAC))
+QEMU_NET_ARGS := $(NETDEV_USER) -device $(QEMU_NET),netdev=net$(if $(strip $(NET_MAC)),$(comma)mac=$(NET_MAC))
 # Guest static IPv4, when the instance declares one.  a20.dhcp=0 keeps lwIP
 # from racing a DHCP client against the static address on a link that has no
 # DHCP server (the cluster's UDP tunnel is one).  The a20.* key names are the
@@ -1972,7 +2003,7 @@ endif
 ifneq ($(DISPLAY_MODE),text)
 $(error QEMU_CONSOLE=virtio requires DISPLAY_MODE=text)
 endif
-QEMU_FLAGS := $(filter-out -nographic,$(QEMU_FLAGS)) -display none -monitor none
+QEMU_TEXT_DISPLAY_ARGS := -display none -monitor none
 QEMU_CONSOLE_RUNNER := $(PYTHON) tools/qemu_console.py --
 NET_GUEST_APPEND += a20.console=vport0
 endif
@@ -1981,21 +2012,14 @@ endif
 ifeq ($(BOARD):$(filter -append,$(EXTRA_QEMU)),qemu-virt-riscv64:)
 QEMU_GUI_DRIVER_APPEND := a20.driver.mmio.10006000=kernel
 endif
-qemu_guest_append = $(if $(strip $(1)),-append '$(strip $(1))')
-QEMU_GUI_FLAGS_NO_SDCARD := $(patsubst -nographic,-display $(QEMU_GUI_DISPLAY) $(QEMU_GUI_DEVICES) $(QEMU_GUI_AUDIO) -serial stdio,$(QEMU_FLAGS))
-QEMU_GUI_FLAGS_NO_SDCARD += $(call qemu_guest_append,$(NET_GUEST_APPEND) $(QEMU_GUI_DRIVER_APPEND))
-QEMU_FLAGS += $(call qemu_guest_append,$(NET_GUEST_APPEND) $(if $(filter gui,$(DISPLAY_MODE)),$(QEMU_GUI_DRIVER_APPEND)))
-# Snapshot the flags before an optional second disk is appended, so the
-# world-image targets can add theirs without inheriting an strays' disk.
-QEMU_FLAGS_NO_SDCARD := $(QEMU_FLAGS)
 ifeq ($(ARCH),riscv64)
 ifneq ($(wildcard sdcard-rv.img),)
-QEMU_FLAGS += -drive file=sdcard-rv.img,if=none,format=raw,id=x1 -device $(QEMU_BLK_SECOND),drive=x1
+QEMU_SDCARD_ARGS := -drive file=sdcard-rv.img,if=none,format=raw,id=x1 -device $(QEMU_BLK_SECOND),drive=x1
 endif
 endif
 ifeq ($(ARCH),loongarch64)
 ifneq ($(wildcard sdcard-la.img),)
-QEMU_FLAGS += -drive file=sdcard-la.img,if=none,format=raw,id=x1 -device $(QEMU_BLK_SECOND),drive=x1
+QEMU_SDCARD_ARGS := -drive file=sdcard-la.img,if=none,format=raw,id=x1 -device $(QEMU_BLK_SECOND),drive=x1
 endif
 endif
 endif

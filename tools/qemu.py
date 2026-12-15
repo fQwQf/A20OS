@@ -15,7 +15,6 @@ silently when someone adds a device.
 from __future__ import annotations
 
 import argparse
-import re
 import shlex
 import subprocess
 import sys
@@ -34,16 +33,23 @@ def make_argv(target: str, defines: list[str]) -> list[str]:
     prerequisites, so nothing is built, and `make -n` would print the printf
     invocation instead of its output.
     """
-    r = subprocess.run(["make", *defines, target], cwd=REPO,
-                       check=False, capture_output=True, text=True)
+    r = subprocess.run(["make", "-s", "--no-print-directory", *defines, target],
+                       cwd=REPO, check=False, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"error: 'make {target}' failed:\n{r.stderr.strip()}")
-    tok = re.compile(r"(?:^|\s)((?:\S*/)?qemu-system-[A-Za-z0-9_.-]+)\s")
-    for line in r.stdout.splitlines():
-        m = tok.search(line)
-        if m:
-            return shlex.split(line[m.start(1):])
-    raise SystemExit(f"error: no qemu-system command in 'make {target}' output")
+    # Preserve the full serialized command (including any leading
+    # `env LD_LIBRARY_PATH=...` wrapper and arbitrary custom QEMU basenames).
+    for line in reversed(r.stdout.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            argv = shlex.split(stripped)
+        except ValueError:
+            continue
+        if "-kernel" in argv:
+            return argv
+    raise SystemExit(f"error: no QEMU command in 'make {target}' output")
 
 
 def kernel_of(argv: list[str]) -> Path:
