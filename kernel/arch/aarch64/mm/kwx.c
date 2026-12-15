@@ -237,7 +237,7 @@ void arch_kernel_wx_finalize(void)
     /* SCTLR.WXN applies to both EL1 and EL0. Match the secondary boot path. */
     uint64_t sctlr;
     __asm__ __volatile__("mrs %0, sctlr_el1" : "=r"(sctlr));
-#ifdef AARCH64_BOOT_USER_WX_POLICY
+#if AARCH64_BOOT_USER_WX_POLICY
     sctlr &= ~(1UL << 19);
 #else
     sctlr |= 1UL << 19; /* WXN */
