@@ -42,6 +42,7 @@ enum {
     DEVFS_SND_DIR,
     DEVFS_ALSA_CTL,
     DEVFS_ALSA_PCM,
+    DEVFS_ALSA_TIMER,
     DEVFS_BLOCK_DIR,
     DEVFS_CHAR_DIR,
     /* /dev/net/tun: a fixed service node, not a dynamic class node.  TUN is a
