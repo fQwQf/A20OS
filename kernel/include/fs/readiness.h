@@ -7,7 +7,12 @@ struct vfile;
 #include "fs/vfs.h"
 
 #define READINESS_MAX_FILE_SOURCES 4
+#define READINESS_MAX_GLOBAL_ITEMS 131072
 #define READINESS_RETRY            (-4096)
+
+#define READINESS_INTEREST_CHUNK_SHIFT 9
+#define READINESS_INTEREST_CHUNK_SIZE  (1u << READINESS_INTEREST_CHUNK_SHIFT)
+#define READINESS_INTEREST_CHUNK_MASK  (READINESS_INTEREST_CHUNK_SIZE - 1u)
 
 #define READINESS_F_GLOBAL_FD      (1u << 0)
 
@@ -73,11 +78,29 @@ short readiness_state_filter(short raw, uint64_t generation,
 int readiness_sample_pinned(struct vfile *file, short events, bool edge,
                             short *ready, uint64_t *generation);
 
+typedef struct readiness_interest_vec {
+    readiness_interest_t **chunks;
+    size_t chunk_count;
+    size_t chunk_size;
+} readiness_interest_vec_t;
+
+static inline readiness_interest_t *
+readiness_interest_at(const readiness_interest_vec_t *vec, size_t idx)
+{
+    if (vec->chunk_count <= 1)
+        return &vec->chunks[0][idx];
+    return &vec->chunks[idx >> READINESS_INTEREST_CHUNK_SHIFT]
+                       [idx & READINESS_INTEREST_CHUNK_MASK];
+}
+
 /* Query without collecting wait sources. -EOPNOTSUPP means the set needs
  * the full engine to resolve local descriptors or sample edge generations. */
 int readiness_try_pinned(readiness_interest_t *items, size_t count,
                          const readiness_extra_t *extra, size_t extra_count,
                          size_t max_ready);
+int readiness_try_pinned_vec(const readiness_interest_vec_t *items,
+                             size_t count, const readiness_extra_t *extra,
+                             size_t extra_count, size_t max_ready);
 
 /*
  * Query, subscribe, re-query and park once.  READINESS_RETRY asks the adapter
@@ -88,5 +111,9 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
                         const readiness_extra_t *extra, size_t extra_count,
                         size_t max_ready, uint64_t deadline,
                         bool has_deadline);
+int readiness_wait_chunked(const readiness_interest_vec_t *items, size_t count,
+                           const readiness_extra_t *extra, size_t extra_count,
+                           size_t max_ready, uint64_t deadline,
+                           bool has_deadline);
 
 #endif /* _FS_READINESS_H */

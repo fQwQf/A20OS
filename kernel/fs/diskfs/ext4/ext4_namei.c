@@ -966,6 +966,7 @@ static int ext4_lookup_unlocked(vnode_t *dir, const char *name, vnode_t **out,
     if (ft == EXT4_FT_DIR) type = VFS_FT_DIR;
     else if (ft == EXT4_FT_SYMLINK) type = VFS_FT_SYMLINK;
     else if (ft == EXT4_FT_FIFO) type = VFS_FT_FIFO;
+    else if (ft == EXT4_FT_SOCK) type = VFS_FT_SPECIAL;
     return ext4_make_vnode(p->sb, child_ino, NULL, type, dir, out);
 }
 
@@ -1021,6 +1022,8 @@ int ext4_stat(vnode_t *vn, kstat_t *st) {
         vtype_mode = S_IFLNK;
     else if (vn->type == VFS_FT_FIFO)
         vtype_mode = S_IFIFO;
+    else if (vn->type == VFS_FT_SPECIAL)
+        vtype_mode = (st->st_mode & S_IFMT) ? (st->st_mode & S_IFMT) : S_IFSOCK;
     if ((st->st_mode & S_IFMT) != vtype_mode)
         st->st_mode = (st->st_mode & ~S_IFMT) | vtype_mode;
     st->st_uid = dinode.i_uid;
@@ -1237,7 +1240,8 @@ int ext4_vn_create_unlocked(vnode_t *dir, const char *name, int mode, vnode_t **
 
     vnode_t *created = NULL;
     if (out) {
-        int type = (ni.i_mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO : VFS_FT_REGULAR;
+        int type = (ni.i_mode & S_IFMT) == S_IFIFO ? VFS_FT_FIFO :
+                   ((ni.i_mode & S_IFMT) == S_IFSOCK ? VFS_FT_SPECIAL : VFS_FT_REGULAR);
         int result = ext4_make_vnode(p->sb, new_ino, &ni, type, dir, &created);
         if (result < 0)
             return ext4_discard_unpublished(p->sb, new_ino, 0, 0, result);
@@ -1438,7 +1442,10 @@ int ext4_vn_link_unlocked(vnode_t *dir, const char *name, vnode_t *target) {
     }
 
     uint64_t dsz = ext4_inode_size(&di);
-    r = ext4_dir_add(p->sb, &di, p->inode_num, &dsz, name, tp->inode_num, (target->mode & S_IFMT) == S_IFIFO ? EXT4_FT_FIFO : EXT4_FT_REG_FILE);
+    uint8_t link_ft = (target->mode & S_IFMT) == S_IFIFO ? EXT4_FT_FIFO :
+                      ((target->mode & S_IFMT) == S_IFSOCK ? EXT4_FT_SOCK :
+                      ((target->mode & S_IFMT) == S_IFLNK ? EXT4_FT_SYMLINK : EXT4_FT_REG_FILE));
+    r = ext4_dir_add(p->sb, &di, p->inode_num, &dsz, name, tp->inode_num, link_ft);
     if (r < 0) {
         if (p->sb->journal) (void)ext4_journal_poison(p->sb);
         else if (r != -117 &&

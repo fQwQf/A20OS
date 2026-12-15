@@ -308,6 +308,10 @@
 #define SYS_get_thread_area 1007
 #define SYS_select          1008  /* legacy timeval ABI */
 #define SYS_epoll_create    1009  /* legacy size argument */
+#define SYS_dup2            1010  /* legacy dup2(oldfd, newfd) semantics */
+#define SYS_modify_ldt      1011  /* x86_64/ia32 LDT management */
+#define SYS_ia32_set_thread_area 1012 /* ia32 int $0x80 GDT TLS slot setup */
+#define SYS_ia32_get_thread_area 1013 /* ia32 int $0x80 GDT TLS slot query */
 #define SYS_clock_gettime32 1023
 
 /* RISC-V 64-bit Linux syscall numbers for the syscalls completed in the

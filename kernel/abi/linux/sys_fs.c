@@ -681,6 +681,10 @@ int64_t sys_dup(int fd) {
     return fdtable_dup(proc_current(), fd, 0, 0);
 }
 
+int64_t sys_dup2(int oldfd, int newfd) {
+    return fdtable_dup2(proc_current(), oldfd, newfd);
+}
+
 int64_t sys_dup3(int oldfd, int newfd, int flags) {
     return fdtable_dup_to(proc_current(), oldfd, newfd, flags);
 }

@@ -583,6 +583,14 @@ int ext4_fclose(vfile_t *vf) {
 
 vfile_t *ext4_open_vnode(vnode_t *vn, int flags) {
     if ((vn->mode & S_IFMT) == S_IFIFO) return fifo_open_vnode(vn, flags);
+    if ((vn->mode & S_IFMT) == S_IFSOCK) {
+#ifdef A20_KERNEL_BUILD
+        if (flags & O_PATH) return vfs_open_path(vn, flags);
+        task_t *cur = proc_current();
+        if (cur) cur->vfs_open_errno = -ENXIO;
+#endif
+        return NULL;
+    }
     ext4_vnode_priv_t *fp = (ext4_vnode_priv_t *)vn->fs_data;
     ext4_fctx_t *fc = (ext4_fctx_t *)kmalloc(sizeof(ext4_fctx_t));
     if (!fc) return NULL;

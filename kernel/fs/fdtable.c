@@ -1995,7 +1995,8 @@ int fdtable_dup_current(int oldfd, int minfd, int flags)
     return fdtable_dup(proc_current(), oldfd, minfd, flags);
 }
 
-int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
+static int fdtable_dup_to_common(task_t *task, int oldfd, int newfd, int flags,
+                                 bool is_dup2)
 {
     if (!task)
         return -ESRCH;
@@ -2006,6 +2007,18 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
         return -EINVAL;
     if (oldfd < 0 || oldfd >= MAX_FILES || newfd < 0 || newfd >= MAX_FILES)
         return -EBADF;
+    if (is_dup2 && oldfd == newfd) {
+        uint64_t lock_flags = spin_lock_irqsave(&files->lock);
+        vfile_t *old = NULL;
+#ifdef CONFIG_FDTABLE_CHUNKED
+        if (fdtable_fd_is_high(oldfd))
+            old = fdtable_high_get(files, oldfd, NULL);
+        else
+#endif
+            old = ((size_t)oldfd < files->capacity) ? files->fd[oldfd] : NULL;
+        spin_unlock_irqrestore(&files->lock, lock_flags);
+        return old ? oldfd : -EBADF;
+    }
     if (newfd >= fdtable_fd_limit(task))
         return -EBADF;
     if (oldfd == newfd)
@@ -2032,6 +2045,13 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
         if (published < 0) {
             fdtable_slot_detach(old);
             fdtable_slot_put(old);
+            if (displaced) {
+                fdtable_notify_replaced_slot(files, newfd);
+                env_kind_unregister(newfd);
+                fdtable_wake_if_last_slot(displaced);
+                vfs_release_process_file_locks(displaced, proc_task_tgid(task));
+                fdtable_slot_put(displaced);
+            }
             return published;
         }
         if (displaced) {
@@ -2041,7 +2061,49 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
             vfs_release_process_file_locks(displaced, proc_task_tgid(task));
             fdtable_slot_put(displaced);
         }
-        return 0;
+        return newfd;
+    }
+
+    if (fdtable_fd_is_high(oldfd)) {
+        uint64_t lock_flags = spin_lock_irqsave(&files->lock);
+        vfile_t *old = fdtable_high_get(files, oldfd, NULL);
+        if (!old) {
+            spin_unlock_irqrestore(&files->lock, lock_flags);
+            return -EBADF;
+        }
+        int grown = fdtable_grow_locked(files, (size_t)newfd + 1);
+        if (grown < 0) {
+            spin_unlock_irqrestore(&files->lock, lock_flags);
+            return grown;
+        }
+        vfile_t *old_new_vf = NULL;
+        if (files->fd[newfd]) {
+            int dr = a20_fdtable_detach_rust(
+                (void **)files->fd, files->cloexec, files->open_mask,
+                &files->next_fd, files->capacity, newfd,
+                (void **)&old_new_vf);
+            if (dr < 0) {
+                spin_unlock_irqrestore(&files->lock, lock_flags);
+                return dr;
+            }
+            if (old_new_vf)
+                fdtable_slot_detach(old_new_vf);
+        }
+        vfile_get(old);
+        fdtable_slot_attach(old);
+        files->fd[newfd] = old;
+        files->cloexec[newfd] = (flags & O_CLOEXEC) != 0 ? 1 : 0;
+        a20_fdtable_mark_alloc_rust(files->open_mask, &files->next_fd,
+                                    files->capacity, newfd);
+        spin_unlock_irqrestore(&files->lock, lock_flags);
+        if (old_new_vf) {
+            fdtable_notify_replaced_slot(files, newfd);
+            env_kind_unregister(newfd);
+            fdtable_wake_if_last_slot(old_new_vf);
+            vfs_release_process_file_locks(old_new_vf, proc_task_tgid(task));
+            fdtable_slot_put(old_new_vf);
+        }
+        return newfd;
     }
 #endif
 
@@ -2074,6 +2136,16 @@ int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
         fdtable_slot_put(old_new_vf);
     }
     return rust_result;
+}
+
+int fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags)
+{
+    return fdtable_dup_to_common(task, oldfd, newfd, flags, false);
+}
+
+int fdtable_dup2(task_t *task, int oldfd, int newfd)
+{
+    return fdtable_dup_to_common(task, oldfd, newfd, 0, true);
 }
 
 int fdtable_get_cloexec(task_t *task, int fd)

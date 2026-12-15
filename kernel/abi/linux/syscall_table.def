@@ -47,6 +47,7 @@ LINUX_SYSCALL(openat, 0, sys_openat((int)A(0), (const char *)(uintptr_t)A(1), (i
 LINUX_SYSCALL(close, 0, sys_close((int)A(0)))
 LINUX_SYSCALL(lseek, 0, linux_sys_lseek_call(args))
 LINUX_SYSCALL(dup, 0, sys_dup((int)A(0)))
+LINUX_SYSCALL(dup2, 0, sys_dup2((int)A(0), (int)A(1)))
 LINUX_SYSCALL(dup3, 0, sys_dup3((int)A(0), (int)A(1), (int)A(2)))
 LINUX_SYSCALL(fcntl, 0, sys_fcntl((int)A(0), (int)A(1), (long)A(2)))
 LINUX_SYSCALL(flock, 0, sys_flock((int)A(0), (int)A(1)))
@@ -347,6 +348,9 @@ LINUX_SYSCALL(finit_module, 0, sys_finit_module((int)A(0), (const char *)(uintpt
 LINUX_SYSCALL(userfaultfd, 0, sys_userfaultfd((unsigned)A(0)))
 LINUX_SYSCALL(perf_event_open, 0, sys_perf_event_open((const void *)(uintptr_t)A(0), (int)A(1), (int)A(2), (int)A(3), (unsigned long)A(4)))
 LINUX_SYSCALL(arch_prctl, 0, sys_arch_prctl((int)A(0), A(1)))
+LINUX_SYSCALL(modify_ldt, 0, sys_modify_ldt((int)A(0), (void *)(uintptr_t)A(1), (unsigned long)A(2)))
+LINUX_SYSCALL(ia32_set_thread_area, 0, sys_ia32_set_thread_area((void *)(uintptr_t)A(0)))
+LINUX_SYSCALL(ia32_get_thread_area, 0, sys_ia32_get_thread_area((void *)(uintptr_t)A(0)))
 
 /* Completed in the "finish the Linux ABI" work: small compatibility group */
 LINUX_SYSCALL(restart_syscall, 0, sys_restart_syscall())
