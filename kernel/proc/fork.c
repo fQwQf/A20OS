@@ -260,6 +260,10 @@ stage_complete:
 int a20_clone_init_arch(task_t *t, task_t *parent, uint64_t flags, vaddr_t stack,
                         vaddr_t tls)
 {
+#ifdef CONFIG_X86_64
+    if ((flags & CLONE_SETTLS) && tls >= USER_VA_LIMIT)
+        return -EPERM;
+#endif
     void *kstack = kmalloc(KERNEL_STACK_SIZE);
     if (!kstack)
         return -ENOMEM;
@@ -273,6 +277,11 @@ int a20_clone_init_arch(task_t *t, task_t *parent, uint64_t flags, vaddr_t stack
     if (parent->trap_ctx) {
         trap_context_t *trap = (trap_context_t *)(uintptr_t)(ks_top - sizeof(trap_context_t));
         *trap = *parent->trap_ctx;
+#ifdef CONFIG_X86_64
+        trap->trapno = 0;
+        trap->error_code = 0;
+        trap->cr2 = 0;
+#endif
         TRAP_CTX_SET_RET(trap, 0);
         uint64_t child_as = t->mm ? mm_address_space_token(t->mm) :
             (t->pgdir ? arch_make_addr_space_token(t->pgdir) : 0);
@@ -291,9 +300,20 @@ int a20_clone_init_arch(task_t *t, task_t *parent, uint64_t flags, vaddr_t stack
         arch_fork_sync_tls(parent);
         t->arch_tls_fs_base = parent->arch_tls_fs_base;
         t->arch_tls_gs_base = parent->arch_tls_gs_base;
+#ifdef CONFIG_X86_64
+        t->arch_ds_sel = parent->arch_ds_sel;
+        t->arch_es_sel = parent->arch_es_sel;
+        t->arch_fs_sel = parent->arch_fs_sel;
+        t->arch_gs_sel = parent->arch_gs_sel;
+        for (unsigned i = 0; i < 3U; i++)
+            t->arch_gdt_tls[i] = parent->arch_gdt_tls[i];
+#endif
         if (flags & CLONE_SETTLS) {
             TRAP_CTX_TP(trap) = tls;
             t->arch_tls_fs_base = tls;
+#ifdef CONFIG_X86_64
+            t->arch_fs_sel = 0;
+#endif
         }
         if (!(flags & CLONE_VM)) {
             t->sigaltstack = parent->sigaltstack;

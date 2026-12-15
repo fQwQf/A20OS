@@ -55,7 +55,7 @@
 #define X86_SYS_shmat           30
 #define X86_SYS_shmctl          31
 #define X86_SYS_dup             32
-#define X86_SYS_dup2            33  /* -> dup3 */
+#define X86_SYS_dup2            33
 #define X86_SYS_pause           34
 #define X86_SYS_nanosleep       35
 #define X86_SYS_getitimer       36
@@ -174,6 +174,7 @@
 #define X86_SYS_mlockall        151
 #define X86_SYS_munlockall      152
 #define X86_SYS_vhangup         153
+#define X86_SYS_modify_ldt      154
 #define X86_SYS_pivot_root      155
 #define X86_SYS_prctl           157
 #define X86_SYS_arch_prctl      158
@@ -347,7 +348,7 @@ static inline uint32_t x86_syscall_to_kernel_nr(uint32_t x86_nr)
         /* 30 */ SYS_shmat,
         /* 31 */ SYS_shmctl,
         /* 32 */ SYS_dup,
-        /* 33 */ SYS_dup3,          /* dup2 -> dup3 */
+        /* 33 */ SYS_dup2,
         /* 34 */ SYS_pause,      /* pause */
         /* 35 */ SYS_nanosleep,
         /* 36 */ SYS_getitimer,
@@ -468,7 +469,7 @@ static inline uint32_t x86_syscall_to_kernel_nr(uint32_t x86_nr)
         /* 151 */ SYS_mlockall,
         /* 152 */ SYS_munlockall,
         /* 153 */ SYS_vhangup,
-        /* 154 */ (uint16_t)-1,     /* modify_ldt */
+        /* 154 */ SYS_modify_ldt,   /* modify_ldt */
         /* 155 */ SYS_pivot_root,
         /* 156 */ (uint16_t)-1,     /* _sysctl */
         /* 157 */ SYS_prctl,
@@ -873,9 +874,6 @@ static inline int x86_syscall_rewrite_args(uint32_t x86_nr,
         case X86_SYS_eventfd:
         case X86_SYS_pipe:
             args->arg[1] = 0;
-            return 1;
-        case X86_SYS_dup2:
-            args->arg[2] = 0;
             return 1;
         case X86_SYS_epoll_wait:
             args->arg[4] = 0;

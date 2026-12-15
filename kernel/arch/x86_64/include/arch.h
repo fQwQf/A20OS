@@ -27,9 +27,20 @@ void x86_64_pcid_release(uint32_t pcid);
 /* x86_64 does not save user FP state on syscall entry.  Fork must therefore
  * snapshot the live state while still in the syscall before the child is
  * first scheduled; copying the parent's saved task context could be stale. */
-#define ARCH_TASK_CONTEXT_COPY_USER_FP(ctx) \
-    __asm__ __volatile__("fxsave64 (%0)" \
-                         : : "r"((ctx)->fpu) : "memory")
+static inline void x86_64_copy_user_fp(task_context_t *ctx) {
+    uint8_t *dst = x86_64_task_fpu_ptr(ctx);
+#if !defined(CONFIG_DRIVER_MODULE)
+    if (__atomic_load_n(&x86_64_xsave_enabled, __ATOMIC_ACQUIRE)) {
+        for (unsigned i = 64; i < 72; i++)
+            ((uint64_t *)(void *)dst)[i] = 0; /* clear XCOMP_BV & reserved header */
+        x86_64_xsave_area(dst, x86_64_xcr0);
+        return;
+    }
+#endif
+    __asm__ __volatile__("fxsave64 (%0)" :: "r"(dst) : "memory");
+}
+
+#define ARCH_TASK_CONTEXT_COPY_USER_FP(ctx) x86_64_copy_user_fp((ctx))
 
 
 
@@ -38,5 +49,9 @@ void x86_64_pcid_release(uint32_t pcid);
 
 /* Linux and musl use the packed 12-byte epoll_event wire layout. */
 #define ARCH_LINUX_EPOLL_EVENT_PACKED 1
+
+#define ARCH_HAS_SWITCH_TLS_SAVE 1
+void arch_switch_tls_save(void *prev_task);
+void arch_fork_sync_tls(void *parent_task);
 
 #endif

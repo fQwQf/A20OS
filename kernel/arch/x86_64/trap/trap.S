@@ -18,10 +18,10 @@ isr_stub_\vec:
     .endm
 
 isr_common:
-    /* Allocate trap_context_t plus one ABI-alignment slot.  The CPU frame
-     * and vec/error pair leave RSP 8 mod 16; C callees require it aligned
-     * before call. */
-    subq  $216, %rsp
+    /* Allocate trap_context_t (240B) plus one ABI-alignment slot (8B).
+     * The CPU frame and vec/error pair leave RSP 8 mod 16; C callees require
+     * it 16-byte aligned before call (248 + 56 = 304 = 19 * 16). */
+    subq  $248, %rsp
 
     /* Save general-purpose registers into trap_context_t */
     movq  %rax, 0(%rsp)
@@ -49,33 +49,40 @@ isr_common:
      */
 
     /* Copy CPU-pushed values into trap_context_t */
-    movq  232(%rsp), %rax
+    movq  264(%rsp), %rax
     movq  %rax, 128(%rsp)       /* ctx->rip */
 
-    movq  248(%rsp), %rax
+    movq  280(%rsp), %rax
     movq  %rax, 136(%rsp)       /* ctx->rflags */
 
-    movq  240(%rsp), %rax
+    movq  272(%rsp), %rax
     movq  %rax, 144(%rsp)       /* ctx->cs */
 
-    movq  264(%rsp), %rax
+    movq  296(%rsp), %rax
     movq  %rax, 152(%rsp)       /* ctx->ss: always pushed in long mode */
-    movq  256(%rsp), %rax
+    movq  288(%rsp), %rax
     movq  %rax, 56(%rsp)        /* ctx->rsp */
+
+    /* Preserve raw vector, hardware error code, and zero pad. */
+    movq  248(%rsp), %rax
+    movq  %rax, 208(%rsp)       /* ctx->trapno */
+    movq  256(%rsp), %rax
+    movq  %rax, 216(%rsp)       /* ctx->error_code */
+    movq  $0, 232(%rsp)         /* ctx->_pad_trap */
 
     /* Detect actual GS state rather than interrupted CPL: an NMI can land
      * in the entry/exit SWAPGS window while CS still says kernel. Kernel
      * per-CPU area addresses are upper canonical; arch_prctl only accepts
      * lower user bases. The alignment slot records whether this entry
      * swapped GS. */
-    movq  $0, 208(%rsp)
+    movq  $0, 240(%rsp)
     movl  $0xC0000101, %ecx
     rdmsr
     testl %edx, %edx
     js    .Lisr_kernel_gs
     swapgs
     lfence
-    movq  $1, 208(%rsp)
+    movq  $1, 240(%rsp)
 .Lisr_kernel_gs:
     /* The kernel GS base now addresses the per-CPU area in both branches
      * (offset 0 = task pointer, see struct x86_64_cpu_area). */
@@ -87,16 +94,22 @@ isr_common:
      * GS base parked at user-mode time.  SWAPGS bookkeeping above plus the
      * final SWAPGS before IRET preserve both without any MSR access here. */
 
-    /* Read CR2 for kscratch0 (tval) */
+    /* Read CR2 strictly on #PF (vec 14); clear kscratch0 and cr2 to 0 on
+     * #GP, #SS, and all other traps so stale CR2 never leaks. */
+    xorl  %eax, %eax
+    cmpq  $14, 248(%rsp)
+    jne   .Lisr_cr2_done
     movq  %cr2, %rax
+.Lisr_cr2_done:
     movq  %rax, 168(%rsp)       /* ctx->kscratch0 */
+    movq  %rax, 224(%rsp)       /* ctx->cr2 */
 
     /* Save the per-task kernel stack top for future CPL3 -> CPL0 traps. */
     movq  $0, 176(%rsp)
     movq  144(%rsp), %rax       /* ctx->cs */
     testq $3, %rax
     jz    3f
-    leaq  272(%rsp), %rax
+    leaq  304(%rsp), %rax
     movq  %rax, 176(%rsp)       /* ctx->kernel_stack_top */
 3:
 
@@ -112,14 +125,11 @@ isr_common:
 5:
 
     /* Save CPU-local trap variables. */
-    movq  216(%rsp), %rax       /* vec */
+    movq  248(%rsp), %rax       /* vec */
     cmpq  $0x80, %rax
     je    .Ltrap_cause_ready    /* int $0x80 syscall */
-    cmpq  $1, %rax
-    jne   .Ltrap_not_debug
-    movq  $3, %rax              /* #DB (single-step TF) -> CAUSE_BREAKPOINT */
-    jmp   .Ltrap_cause_ready
-.Ltrap_not_debug:
+    cmpq  $3, %rax
+    je    .Ltrap_cause_ready    /* #BP (int3) -> CAUSE_BREAKPOINT (3) */
     cmpq  $6, %rax
     jne   .Ltrap_not_invalid_opcode
     movq  $2, %rax              /* #UD -> CAUSE_ILLEGAL_INSN */
@@ -137,7 +147,7 @@ isr_common:
 .Ltrap_not_general_protection:
     cmpq  $14, %rax
     jne   .Ltrap_not_page_fault
-    movq  224(%rsp), %rcx       /* CPU-pushed #PF error code */
+    movq  256(%rsp), %rcx       /* CPU-pushed #PF error code */
     movq  $13, %rax             /* read -> CAUSE_LOAD_PAGE_FAULT */
     testq $0x10, %rcx           /* instruction fetch */
     jz    .Ltrap_page_fault_not_exec
@@ -150,7 +160,10 @@ isr_common:
     jmp   .Ltrap_cause_ready
 .Ltrap_not_page_fault:
     cmpq  $32, %rax
-    jb    .Ltrap_cause_ready
+    jae   .Ltrap_irq_cause
+    addq  $0x100, %rax          /* 0x100 + vec (#DE, #DB, #MF, #AC, #XM, etc.) */
+    jmp   .Ltrap_cause_ready
+.Ltrap_irq_cause:
     btsq  $63, %rax             /* Set CAUSE_INTR_MASK for IRQs */
 .Ltrap_cause_ready:
     movq  %rax, %rdi
@@ -189,23 +202,23 @@ kernel_trap:
 
     /* Restore the common CPU-pushed frame in case C modified it. */
     movq  128(%rsp), %rax
-    movq  %rax, 232(%rsp)       /* RIP */
+    movq  %rax, 264(%rsp)       /* RIP */
 
     movq  136(%rsp), %rax
-    movq  %rax, 248(%rsp)       /* RFLAGS */
+    movq  %rax, 280(%rsp)       /* RFLAGS */
 
     movq  144(%rsp), %rax
-    movq  %rax, 240(%rsp)       /* CS */
+    movq  %rax, 272(%rsp)       /* CS */
 
     /* Long mode pushes RSP and SS for every IDT entry.  Restore both saved
      * slots for user and kernel traps after the C handler returns. */
     movq  152(%rsp), %rax
-    movq  %rax, 264(%rsp)       /* SS */
+    movq  %rax, 296(%rsp)       /* SS */
     movq  56(%rsp), %rax
-    movq  %rax, 256(%rsp)       /* old RSP */
+    movq  %rax, 288(%rsp)       /* old RSP */
 
     /* Undo a window NMI's SWAPGS; no C code runs after this point. */
-    cmpq  $0, 208(%rsp)
+    cmpq  $0, 240(%rsp)
     je    .Lkernel_gs_restored
     swapgs
 .Lkernel_gs_restored:
@@ -227,7 +240,7 @@ kernel_trap:
     movq  120(%rsp), %r15
 
     /* Free trap_context_t and its ABI-alignment slot. */
-    addq  $216, %rsp
+    addq  $248, %rsp
 
     /* Skip vec and error_code (or 0 and vec) from ISR stub */
     addq  $16, %rsp
@@ -264,7 +277,7 @@ x86_64_syscall_entry:
     movq  %rsp, %gs:16          /* user rsp */
     movq  %r11, %gs:24          /* user rflags */
     movq  %gs:8, %rsp           /* kernel stack top (published by __switch) */
-    subq  $208, %rsp
+    subq  $240, %rsp
     /* Build trap_context_t in place.  Offsets are the struct ABI shared with
      * isr_common and __return_to_user. */
     movq  %rax, 0(%rsp)         /* syscall number */
@@ -286,18 +299,22 @@ x86_64_syscall_entry:
     movq  %r15, 120(%rsp)
     movq  %rcx, 128(%rsp)       /* return RIP */
     movq  %r11, 136(%rsp)       /* return RFLAGS */
-    movq  $0x1B, 144(%rsp)      /* user CS */
-    movq  $0x23, 152(%rsp)      /* user SS */
+    movq  $0x33, 144(%rsp)      /* user CS64 (__USER_CS) */
+    movq  $0x2B, 152(%rsp)      /* user DS/SS (__USER_DS) */
     movq  %gs:0, %r9            /* task pointer */
     movq  %r9, 160(%rsp)        /* kernel_tp */
     movq  0(%r9), %r14          /* saved task_context_t (task->kstack);
                                  * user r14 was already saved at 112 above */
     movq  $0, 168(%rsp)         /* kscratch0 */
-    leaq  208(%rsp), %rax
+    leaq  240(%rsp), %rax
     movq  %rax, 176(%rsp)       /* kernel stack top */
     movq  $0, 184(%rsp)         /* user_fs_base: kernel never read it */
     movq  %r14, 192(%rsp)       /* original task->kstack */
     movq  $0, 200(%rsp)         /* user_gs_base: published via SWAPGS */
+    movq  $0, 208(%rsp)         /* trapno */
+    movq  $0, 216(%rsp)         /* error_code */
+    movq  $0, 224(%rsp)         /* cr2 */
+    movq  $0, 232(%rsp)         /* _pad_trap */
     /* Publish the syscall trap state inline: the C trap machinery reads it
      * back through the same per-CPU fields. */
     movq  $0x80, %gs:32         /* cause */

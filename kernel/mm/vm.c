@@ -1052,6 +1052,9 @@ static void mm_destroy_impl(mm_struct_t *mm) {
      * callbacks must not observe its stale address. Also drain any deferred
      * releases queued during the retire drain when there was no root left. */
     mm_vma_flush_deferred(mm);
+#ifdef CONFIG_X86_64
+    x86_64_ldt_destroy_mm(mm);
+#endif
     arch_mm_context_release(mm->arch_asid);
     kfree(mm);
 }
@@ -1202,6 +1205,9 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->tlb_spares = NULL;
     child->tlb_inline_count = 0;
     child->active_cpus = 0;
+#ifdef CONFIG_X86_64
+    child->arch_ldt = NULL;
+#endif
     child->tlb_pending = 0;
     child->tlb_start = 0;
     child->tlb_end = 0;
@@ -1328,6 +1334,12 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     }
 
     mm_tlb_invalidate_finish(parent);
+#ifdef CONFIG_X86_64
+    if (x86_64_ldt_clone_mm(child, parent) < 0) {
+        mm_destroy(child);
+        return NULL;
+    }
+#endif
     if (perf_timed) {
         a20_perf_add_epoch(A20_PERF_MM_FORK_SETUP_TICKS, setup_ticks, timing.generation);
         a20_perf_add_epoch(A20_PERF_MM_FORK_CLONE_TICKS, clone_ticks, timing.generation);

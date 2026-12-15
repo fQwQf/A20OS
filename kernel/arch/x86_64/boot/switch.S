@@ -55,8 +55,21 @@ __switch:
     /* Update current task->kstack to point to the saved context at the bottom. */
     movq  %r10, 0(%r9)
 
-    /* Preserve the outgoing task's FPU/SSE state (task_context_t.fpu). */
-    fxsave64 128(%r10)
+    /* Preserve the outgoing task's FPU/SSE/AVX state (64B-aligned inside
+     * task_context_t.fpu_storage starting at offset 128). */
+    leaq  191(%r10), %r9
+    andq  $-64, %r9
+    movabs $x86_64_xsave_enabled, %rax
+    cmpb  $0, (%rax)
+    je    10f
+    movabs $x86_64_xcr0, %rdx
+    movl  (%rdx), %eax
+    movl  4(%rdx), %edx
+    xsave64 (%r9)
+    jmp   11f
+10:
+    fxsave64 (%r9)
+11:
 
     /* Restore next task's context. */
     movq  0(%rdi), %r11         /* ra */
@@ -71,9 +84,21 @@ __switch:
     movq  72(%rdi), %r10        /* rflags */
     movq  80(%rdi), %rsi        /* cr3 */
 
-    /* Load the incoming task's FPU/SSE state while %rdi is still the context
-     * pointer. */
-    fxrstor64 128(%rdi)
+    /* Load the incoming task's FPU/SSE/AVX state while %rdi is still the
+     * context pointer. */
+    leaq  191(%rdi), %r9
+    andq  $-64, %r9
+    movabs $x86_64_xsave_enabled, %rax
+    cmpb  $0, (%rax)
+    je    12f
+    movabs $x86_64_xcr0, %rdx
+    movl  (%rdx), %eax
+    movl  4(%rdx), %edx
+    xrstor64 (%r9)
+    jmp   13f
+12:
+    fxrstor64 (%r9)
+13:
 
     /* Publish the incoming task pointer and kernel stack top through the
      * per-CPU area.  Kernel GS base stays on the area for the whole kernel

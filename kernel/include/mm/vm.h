@@ -448,6 +448,11 @@ typedef struct mm_struct {
     uint8_t    nommu_alloc_types[NOMMU_ALLOC_MAX];
     int        num_nommu_allocs;
 #endif
+#ifdef CONFIG_X86_64
+    /* Per-mm Local Descriptor Table (sys_modify_ldt / WoW64).  Lazily
+     * allocated on first write, cloned in mm_fork, freed in mm_destroy. */
+    void      *arch_ldt;
+#endif
 } mm_struct_t;
 
 mm_struct_t *mm_create(void);

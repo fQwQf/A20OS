@@ -137,6 +137,58 @@ void x86_64_timer_quiesce(void);
 #define CAUSE_STORE_PAGE_FAULT  14     /* #PF on write */
 #define CAUSE_PAGE_MODIFICATION 0xFF   /* software placeholder */
 
+/* x86_64-private exception pseudo-causes (0x100 + vector) avoiding
+ * numerical collision with CAUSE_* (0..14) and 0x80/0xFF. */
+#define CAUSE_X86_EXC_BASE      0x100UL
+#define CAUSE_X86_DIVIDE_ERROR  (CAUSE_X86_EXC_BASE + 0)   /* #DE (0)  */
+#define CAUSE_X86_DEBUG         (CAUSE_X86_EXC_BASE + 1)   /* #DB (1)  */
+#define CAUSE_X86_SEG_NOT_PRESENT (CAUSE_X86_EXC_BASE + 11) /* #NP (11) */
+#define CAUSE_X86_X87_FPU       (CAUSE_X86_EXC_BASE + 16)  /* #MF (16) */
+#define CAUSE_X86_ALIGN_CHECK   (CAUSE_X86_EXC_BASE + 17)  /* #AC (17) */
+#define CAUSE_X86_SIMD_FPU      (CAUSE_X86_EXC_BASE + 19)  /* #XM (19) */
+
+/* Linux-aligned x86_64 GDT layout (16 8-byte slots per CPU):
+ *   0  (0x00): NULL
+ *   1  (0x08): Kernel CS64
+ *   2  (0x10): Kernel DS
+ *   3  (0x18): unused
+ *   4  (0x20, RPL3 0x23): User CS32 (__USER32_CS, WoW64 compat mode)
+ *   5  (0x28, RPL3 0x2B): User DS/SS (__USER_DS)
+ *   6  (0x30, RPL3 0x33): User CS64 (__USER_CS)
+ *   7  (0x38): X86_CPU_ID_SELECTOR (per-CPU logical ID in limit)
+ *   8..9   (0x40): 16-byte TSS64 descriptor
+ *   10..11 (0x50): 16-byte LDT64 descriptor
+ *   12..14 (0x60..0x70, RPL3 0x63/0x6B/0x73): per-thread GDT TLS slots
+ *   15     (0x78): unused */
+#define X86_64_GDT_ENTRIES       16U
+#define X86_64_GDT_KERNEL_CS     1U
+#define X86_64_GDT_KERNEL_DS     2U
+#define X86_64_GDT_USER32_CS     4U
+#define X86_64_GDT_USER_DS       5U
+#define X86_64_GDT_USER64_CS     6U
+#define X86_64_GDT_TSS           8U
+#define X86_64_GDT_LDT           10U
+#define X86_64_GDT_TLS_MIN       12U
+#define X86_64_GDT_TLS_COUNT     3U
+
+#define X86_64_USER32_CS_SEL     0x23U
+#define X86_64_USER_DS_SEL       0x2BU
+#define X86_64_USER64_CS_SEL     0x33U
+#define X86_64_TSS_SEL           0x40U
+#define X86_64_LDT_SEL           0x50U
+
+struct mm_struct;
+struct task_t;
+void x86_64_gdt_set_tls_slot(unsigned cpu, unsigned slot, uint64_t desc);
+void x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit);
+void x86_64_ldt_load_mm(struct mm_struct *mm);
+void x86_64_ldt_sync_current_cpu(void);
+int  x86_64_ldt_clone_mm(struct mm_struct *dst, struct mm_struct *src);
+void x86_64_ldt_destroy_mm(struct mm_struct *mm);
+int  x86_64_selector_valid_data(const struct task_t *t, uint16_t sel);
+int  x86_64_selector_valid_ss(const struct task_t *t, uint16_t sel);
+int  x86_64_selector_valid_code(const struct task_t *t, uint16_t sel);
+
 #define CAUSE_INTR_MASK         (1UL << 63)
 #define CAUSE_CODE_MASK         ((1UL << 63) - 1)
 

@@ -778,6 +778,16 @@ typedef struct task_t {
     wait_queue_t pidfd_waiters;
     int pidfd_watch_state;
 #endif
+#ifdef CONFIG_X86_64
+    /* WoW64 / 32-bit compatibility user segment selectors and per-thread GDT
+     * TLS descriptors (slots 12..14, selectors 0x63/0x6B/0x73).  Appended at
+     * the tail of task_t to preserve all assembly and Rust ABI offsets. */
+    uint16_t           arch_ds_sel;
+    uint16_t           arch_es_sel;
+    uint16_t           arch_fs_sel;
+    uint16_t           arch_gs_sel;
+    uint64_t           arch_gdt_tls[3];
+#endif
 } task_t;
 
 static inline int proc_task_tgid(const task_t *task)
