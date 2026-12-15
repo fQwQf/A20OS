@@ -145,7 +145,15 @@ def cmd_pkgs(a) -> int:
 def cmd_pkg_repo(a) -> int:
     dest = Path(a.repo_dir) / a.arch
     dest.mkdir(parents=True, exist_ok=True)
+    has_wine = "a20-wine" in a.recipes.split()
+    wine_prefixes = ("a20-wine-", "a20-mesa-venus-", "a20-dxvk-", "a20-fex-wine-")
+    if not has_wine:
+        for stale in list(dest.glob("*.apk")):
+            if stale.name.startswith(wine_prefixes):
+                stale.unlink()
     for apk in sorted(Path(a.out_dir).glob("*.apk")):
+        if not has_wine and apk.name.startswith(wine_prefixes):
+            continue
         shutil.copy2(apk, dest)
     cmd = ["tools/packaging/mka20repo.sh"]
     if a.sign_key:
@@ -202,8 +210,10 @@ def cmd_media_overlay(a) -> int:
 
 def cmd_image_world(a, output=None, pass_fds=(), installed_packages=None) -> int:
     cmd = [sys.executable, "tools/packaging/mkrootfs.py", "--arch", a.arch,
-           "--world", f"packages/world/{a.world}.world",
-           "--repo", str((REPO / a.repo_dir).resolve())]
+           "--world", f"packages/world/{a.world}.world"]
+    for addon in (a.world_addon.split() if getattr(a, "world_addon", "") else []):
+        cmd += ["--world", addon]
+    cmd += ["--repo", str((REPO / a.repo_dir).resolve())]
     from world_cache import world_overlays
     for overlay in world_overlays(REPO, a):
         cmd += ["--overlay", str(overlay)]
@@ -313,6 +323,7 @@ def main() -> int:
                  ("repo-dir", "local repo dir"), ("image-dir", "image out dir"),
                  ("keys-dir", "key dir"), ("sign-key", "signing key path"),
                  ("key-name", "public key name"), ("world", "world name"),
+                 ("world-addon", "space-separated extra world addon files"),
                  ("size-mb", "image size in MiB"), ("alpine", "1 or 0"),
                  ("media", "GUI_MEDIA paths"), ("media-dir", "media dir in image"),
                  ("media-overlay", "media overlay dir"),

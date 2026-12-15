@@ -11,8 +11,21 @@ import shutil
 import stat
 import time
 
-from mkrootfs import resolve_mkfs_ext4
+from mkrootfs import host_can_exec_arch, resolve_mkfs_ext4
 from mka20pkg import load_recipe, recipe_placeholders, resolve_files
+
+WINE_ONLY_TOOLS = frozenset({
+    'build_wine.py',
+    'build_mesa_venus.py',
+    'fetch_dxvk.py',
+    'fetch_fex.py',
+})
+WINE_ONLY_APK_PREFIXES = (
+    'a20-wine-',
+    'a20-mesa-venus-',
+    'a20-dxvk-',
+    'a20-fex-wine-',
+)
 
 
 @dataclass
@@ -57,14 +70,29 @@ def image_key(root, a):
 
     record(a.arch, a.variant, a.world, a.size_mb, a.alpine, a.embedded_drivers,
            a.media_dir, a.key_name, bool(a.sign_key), os.geteuid(),
-           os.getenv('SOURCE_DATE_EPOCH'), os.getenv('A20_XFSETTINGSD_IMAGE'))
+           os.getenv('SOURCE_DATE_EPOCH'), os.getenv('A20_XFSETTINGSD_IMAGE'),
+           'native' if host_can_exec_arch(a.arch) else 'noscripts')
     include(root/'packages/world'/f'{a.world}.world')
+    addons = getattr(a, 'world_addon', '').split()
+    if addons:
+        record('world-addons', addons)
+        for addon in addons:
+            include(root/addon)
     for overlay in world_overlays(root, a):
         include(overlay)
-    include(root/'packages/patches')
+    recipe_names = a.recipes.split()
+    has_wine = 'a20-wine' in recipe_names
+    patches_root = root/'packages/patches'
+    if patches_root.is_dir():
+        for child in sorted(patches_root.iterdir()):
+            if child.name == 'wine' and not has_wine:
+                continue
+            include(child)
     tools = root/'tools'
     for path in [tools/'pkg.py', tools/'img.py', *sorted((tools/'packaging').glob('*.py')),
                  *sorted((tools/'packaging').glob('*.sh'))]:
+        if not has_wine and path.name in WINE_ONLY_TOOLS:
+            continue
         include(path)
     if a.media:
         include(tools/'packaging/a20-fortify.c')
@@ -74,22 +102,32 @@ def image_key(root, a):
 
     generated = set()
     payloads = {}
-    for name in a.recipes.split():
+    for name in recipe_names:
         path = root/'packages/recipes'/f'{name}.toml'
         include(path)
         recipe = load_recipe(path)
         ph = recipe_placeholders(recipe, root, a.arch, a.variant, a.build_dir)
         payload = hashlib.sha256()
         for entry in resolve_files(recipe, ph):
-            if entry.src is not None:
+            payload.update(
+                json.dumps([entry.dest, entry.kind, entry.mode, entry.link_target],
+                           separators=(',', ':')).encode() + b'\n'
+            )
+            if entry.kind == 'inline' and entry.content is not None:
+                payload.update(hashlib.sha256(entry.content).digest())
+            elif entry.src is not None:
                 include(entry.src, follow=True, target=payload)
         pkg = recipe.package
         payloads[pkg['name']] = payload.hexdigest()
         generated.add(f"{pkg['name']}-{pkg['version']}-r{int(pkg.get('release', 0))}.apk")
     # pkg-repo adds pre-existing APKs alongside the ones built from recipes.
+    # Ignore optional Wine addon APKs when Wine is disabled so off -> on -> off
+    # builds keep identical default XFCE cache keys.
     extra = {}
     for directory in (Path(a.repo_dir)/a.arch, Path(a.out_dir)):
         for path in directory.glob('*.apk'):
+            if not has_wine and path.name.startswith(WINE_ONLY_APK_PREFIXES):
+                continue
             if path.name not in generated:
                 extra[path.name] = path
     for name in sorted(extra):
