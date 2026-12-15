@@ -408,6 +408,22 @@ device_t *pci_device_find_get_any_by_id(uint16_t vendor, uint16_t device,
     return pci_find_by_id_helper(true, 0, vendor, device, index);
 }
 
+int pci_has_registered_devices(void) {
+    int present = 0;
+    driver_discovery_begin();
+    for (unsigned i = 0; i < g_pci_slot_count; i++) {
+        device_t *dev = &g_pci_slots[i]->dev;
+        if (g_pci_slots[i]->in_use &&
+            !device_is_stopping(dev) &&
+            device_is_registered(dev)) {
+            present = 1;
+            break;
+        }
+    }
+    driver_discovery_end();
+    return present;
+}
+
 int pci_device_scope_get(device_t *client, uint8_t scope_bus, uint8_t first,
                          uint8_t last, device_t **out) {
     if (!out)
@@ -1514,6 +1530,24 @@ static uint32_t pci_virtio_read32(virtio_transport_t *transport, uint32_t off) {
     }
 }
 
+static uint8_t pci_virtio_read8(virtio_transport_t *transport, uint32_t off) {
+    pci_virtio_transport_t *vt = (pci_virtio_transport_t *)transport->priv;
+    if (!vt)
+        return 0;
+    if (off >= VIRTIO_MMIO_CONFIG && vt->config)
+        return readb((const volatile void *)(vt->config + off - VIRTIO_MMIO_CONFIG));
+    return (uint8_t)(pci_virtio_read32(transport, off & ~3U) >> ((off & 3U) * 8U));
+}
+
+static void pci_virtio_write8(virtio_transport_t *transport, uint32_t off,
+                              uint8_t value) {
+    pci_virtio_transport_t *vt = (pci_virtio_transport_t *)transport->priv;
+    if (!vt)
+        return;
+    if (off >= VIRTIO_MMIO_CONFIG && vt->config)
+        writeb(value, (volatile void *)(vt->config + off - VIRTIO_MMIO_CONFIG));
+}
+
 static void pci_virtio_write32(virtio_transport_t *transport, uint32_t off,
                                uint32_t value) {
     pci_virtio_transport_t *vt = (pci_virtio_transport_t *)transport->priv;
@@ -1758,6 +1792,8 @@ int pci_virtio_transport_init(device_t *dev, int type,
     }
     transport->read32 = pci_virtio_read32;
     transport->write32 = pci_virtio_write32;
+    transport->read8 = pci_virtio_read8;
+    transport->write8 = pci_virtio_write8;
     transport->priv = owned;
     transport->legacy = 0;
     transport->shared_irq = 1;
@@ -2005,10 +2041,9 @@ static int pci_scan_segment(const pci_segment_data_t *segment_data,
 static void pci_scan_all(int remove_missing)
 {
     uint32_t epoch = pci_scan_epoch_next();
-    int found = 0;
     for (unsigned i = 0; i < g_pci_segment_count; i++)
         if (g_pci_segments[i].in_use)
-            found += pci_scan_segment(&g_pci_segments[i], epoch);
+            (void)pci_scan_segment(&g_pci_segments[i], epoch);
 
     /* Removal is a whole-platform decision: a slot seen by any segment scan
      * is present, so this must run after every registered segment was walked. */

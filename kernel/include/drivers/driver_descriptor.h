@@ -44,8 +44,9 @@
 /* 11: gpu_dev_ops_t appends owning RAM scanout capture. */
 /* 12: gpu_dev_ops_t appends explicit native capability discovery. Old GPU
  * tables are shorter; all module/service descriptors must be rebuilt. */
-/* 13: usb_urb_t appends synchronous bulk actual_length. Old URBs are shorter. */
-#define A20_DRIVER_ABI 13U
+/* 13: usb_urb_t appends synchronous bulk actual_length. Old URBs are shorter.
+ * 14: virtio_transport_t gains byte-granular read8/write8 config hooks. */
+#define A20_DRIVER_ABI 14U
 /* Design boundary: A20_DRIVER_ABI is a build-time contract with this kernel,
  * not a stable binary interface.  Any shape change bumps it and requires every
  * internal-ABI package to be rebuilt.  The loader rejects a mismatch before

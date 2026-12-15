@@ -22,6 +22,12 @@ typedef struct virtio_transport {
     uint32_t (*read32)(struct virtio_transport *t, uint32_t off);
     void     (*write32)(struct virtio_transport *t, uint32_t off, uint32_t val);
 
+    /* Optional byte-granular register access for VirtIO device-specific
+     * configuration fields whose config_len may not be 4-byte aligned
+     * (e.g. virtio-input EV_KEY bitmaps). NULL falls back to read32/write32. */
+    uint8_t  (*read8)(struct virtio_transport *t, uint32_t off);
+    void     (*write8)(struct virtio_transport *t, uint32_t off, uint8_t val);
+
     /* Transport-private data (e.g. MMIO base or PCI BAR info). */
     void    *priv;
 

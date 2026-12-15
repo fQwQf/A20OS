@@ -1825,6 +1825,22 @@ device_t *device_find_get_by_mmio_bus(uint64_t physical,
 device_t *device_find_get_by_mmio(uint64_t physical) {
     return device_find_get_by_mmio_bus(physical, NULL);
 }
+device_t *device_find_get_by_virtio_type(uint32_t device_type) {
+    if (!device_type)
+        return NULL;
+    device_t *found = NULL;
+    driver_ops_lock();
+    for (int i = 0; i < g_device_count; i++) {
+        if (g_devices[i]->bus && g_devices[i]->bus->name &&
+            strcmp(g_devices[i]->bus->name, "virtio-mmio") == 0 &&
+            (uint32_t)(uintptr_t)g_devices[i]->plat_data == device_type) {
+            found = device_get(g_devices[i]);
+            break;
+        }
+    }
+    driver_ops_unlock();
+    return found;
+}
 int driver_device_count(void) { return g_device_count; }
 void driver_lifecycle_begin(void) { driver_ops_lock(); }
 void driver_lifecycle_end(void) { driver_ops_unlock(); }

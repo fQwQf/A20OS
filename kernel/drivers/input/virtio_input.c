@@ -133,6 +133,12 @@ static uint32_t vinput_mmio_read32(virtio_transport_t *t, uint32_t off) {
 static void vinput_mmio_write32(virtio_transport_t *t, uint32_t off, uint32_t val) {
     writel(val, (volatile void *)((uintptr_t)t->priv + off));
 }
+static uint8_t vinput_mmio_read8(virtio_transport_t *t, uint32_t off) {
+    return readb((const volatile void *)((uintptr_t)t->priv + off));
+}
+static void vinput_mmio_write8(virtio_transport_t *t, uint32_t off, uint8_t val) {
+    writeb(val, (volatile void *)((uintptr_t)t->priv + off));
+}
 
 static void vinput_prepare_queue(virtio_input_inst_t *inst) {
     vinput_desc_t *desc = vinput_desc(inst);
@@ -410,6 +416,8 @@ static int vinput_probe(device_t *dev)
             return -ENODEV;
         inst->vt.read32 = vinput_mmio_read32;
         inst->vt.write32 = vinput_mmio_write32;
+        inst->vt.read8 = vinput_mmio_read8;
+        inst->vt.write8 = vinput_mmio_write8;
         inst->vt.irq = irq ? (int)irq->start : -1;
     }
     if (!inst->vt.priv)
@@ -460,13 +468,33 @@ static int vinput_class_read(device_t *dev, void *buf, size_t count) {
     return copied ? (int)copied : -EAGAIN;
 }
 
-/* virtio_input_config selectors are transport-independent device config. */
+/* virtio_input_config selectors are byte-granular per VirtIO 1.2 §5.8.4.
+ * Reading 32-bit words past a non-4-byte-aligned config_len (e.g. EV_KEY
+ * bitmaps of size 43 on virtio-mouse/tablet) returns 0xFFFFFFFF under QEMU
+ * PCI, injecting bogus high key bits such as BTN_TOOL_PEN/BTN_STYLUS. */
 static unsigned vinput_config(virtio_input_inst_t *inst, unsigned select,
                               unsigned subselect, void *out, unsigned capacity)
 {
     if (__atomic_load_n(&inst->closing, __ATOMIC_ACQUIRE))
         return 0;
     virtio_transport_t *vt = &inst->vt;
+    unsigned size;
+    if (vt->write8 && vt->read8) {
+        vt->write8(vt, VMMIO_CONFIG + 0, (uint8_t)select);
+        vt->write8(vt, VMMIO_CONFIG + 1, (uint8_t)subselect);
+        uint8_t raw_size = vt->read8(vt, VMMIO_CONFIG + 2);
+        if (raw_size == 0xFFU) {
+            __atomic_store_n(&inst->closing, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&inst->ready, 0, __ATOMIC_RELEASE);
+            return 0;
+        }
+        size = raw_size;
+        if (size > capacity)
+            size = capacity;
+        for (unsigned i = 0; i < size; i++)
+            ((uint8_t *)out)[i] = vt->read8(vt, VMMIO_CONFIG + 8 + i);
+        return size;
+    }
     vt->write32(vt, VMMIO_CONFIG, select | (subselect << 8));
     uint32_t config = vt->read32(vt, VMMIO_CONFIG);
     if (config == 0xFFFFFFFFU) {
@@ -474,7 +502,7 @@ static unsigned vinput_config(virtio_input_inst_t *inst, unsigned select,
         __atomic_store_n(&inst->ready, 0, __ATOMIC_RELEASE);
         return 0;
     }
-    unsigned size = (config >> 16) & 0xff;
+    size = (config >> 16) & 0xff;
     if (size > capacity)
         size = capacity;
     for (unsigned i = 0; i < size; i += 4) {
