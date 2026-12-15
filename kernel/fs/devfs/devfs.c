@@ -5,6 +5,7 @@
 #include "devfs_internal.h"
 #include "fs/file.h"
 #include "fs/tty.h"
+#include "fs/ntsync.h"
 #include "mm/mm.h"
 #include "core/stat.h"
 #include "core/string.h"
@@ -433,6 +434,7 @@ static devfs_node_t g_nodes[] = {
     STATIC_NODE(DEVFS_PTS_DIR, "pts", 0),
     STATIC_NODE(DEVFS_NET_DIR, "net", 0),
     STATIC_NODE(DEVFS_TUN, "tun", 0x0ac8),
+    STATIC_NODE(DEVFS_NTSYNC, "ntsync", 0x0a7f),
 #if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
     STATIC_NODE(DEVFS_WIFI, "rtw89", 0xf001),
 #endif
@@ -571,6 +573,7 @@ static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
         { "loop6", DT_BLK }, { "loop7", DT_BLK },
     { "loop-control", DT_CHR },
     { "ptmx", DT_CHR },
+        { "ntsync", DT_CHR },
         { "net", DT_DIR },
     { "pts", DT_DIR },
         { "block", DT_DIR },
@@ -1720,6 +1723,7 @@ static uint32_t devfs_static_device_mode(int kind)
     case DEVFS_FULL:
     case DEVFS_CTTY:      /* /dev/tty: the caller's own controlling tty */
     case DEVFS_PTMX:      /* slave opened through the pty layer, not by path */
+    case DEVFS_NTSYNC:    /* /dev/ntsync: Windows NT sync primitives */
         return 0666;
     case DEVFS_ALSA_TIMER:
         return 0660;
@@ -1878,6 +1882,11 @@ static vfile_t *devfs_open_node(vnode_t *vn, devfs_node_t *node, int flags) {
             return NULL;
         }
         break;
+    case DEVFS_NTSYNC: {
+        int rc = ntsync_dev_open(vf);
+        if (rc < 0) return devfs_open_failed(vf, rc);
+        break;
+    }
 #if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
     case DEVFS_WIFI: {
         extern int rtw89_file_open(vfile_t *file);
@@ -2082,6 +2091,7 @@ int devfs_is_char_vfile(vfile_t *vf) {
                   vf->ops == &g_devfs_stdout_ops ||
                   vf->ops == &g_devfs_stderr_ops ||
                   vf->ops == &g_devfs_rtc_ops ||
+                  vf->ops == &g_ntsync_dev_ops ||
                   vf->ops == &g_devfs_class_ops ||
                   vf->ops == &g_devfs_protocol_ops ||
                   (vf->ops && vf->ops->close == devfs_session_close));

@@ -50,6 +50,7 @@ enum {
      * ptmx rather than published through the driver class registry. */
     DEVFS_NET_DIR,
     DEVFS_TUN,
+    DEVFS_NTSYNC,
     /* udev-created writable entries (devtmpfs semantics): directories and
      * symlinks created at runtime under /dev. */
     DEVFS_DYN_DIR,
