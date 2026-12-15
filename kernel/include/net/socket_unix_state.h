@@ -40,6 +40,11 @@ typedef struct net_unix_view {
     int *sock_type;
     int *protocol;
     int *nonblock;
+    int *closed;
+    int *shut_rd;
+    int *shut_wr;
+    int *peer_closed;
+    uint64_t *send_timeout_ticks;
     int *bound;
     int *connected;
     int *ever_connected;
@@ -115,6 +120,11 @@ int  a20_net_unix_enqueue(void *dst, const uint8_t *buf, size_t len,
 int  a20_net_unix_enqueue_fds(void *dst, const uint8_t *buf, size_t len,
                               const uint8_t *addr, size_t addrlen,
                               void **files, int nfiles);
+int  a20_net_unix_enqueue_blocking(void *s, void *dst, const uint8_t *buf,
+                                   size_t len, const uint8_t *addr,
+                                   size_t addrlen, void **files, int nfiles,
+                                   int dontwait, uint64_t timeout_ticks,
+                                   int have_dgram_addr);
 void a20_net_unix_wakeq_init(void *wake_q);
 void a20_net_unix_wakeq_flush(void *wake_q);
 
@@ -133,10 +143,11 @@ int a20_net_unix_socket_bind(void *s, const void *addr, size_t addrlen,
                              size_t max_path);
 int a20_net_unix_socket_connect(void *s, const void *addr, size_t addrlen,
                                 size_t max_path, int max_queue);
-int a20_net_unix_socket_sendto(void *s, const void *buf, size_t len,
+int a20_net_unix_socket_sendto(void *s, const void *buf, size_t len, int flags,
                                const void *addr, size_t addrlen,
                                void **files, int nfiles, size_t max_path);
-int a20_net_unix_ch_send(void *s, void *dst, const void *buf, size_t len);
+int a20_net_unix_ch_send(void *s, void *dst, const void *buf, size_t len,
+                         int flags);
 int a20_net_unix_ch_recv(void *s, void *buf, size_t len);
 int a20_net_unix_ch_peek(void *s, void *buf, size_t len);
 

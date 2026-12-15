@@ -91,7 +91,8 @@ unsafe extern "C" {
                            flags: i32, addr: *const c_void, addrlen: usize) -> i32;
     fn a20_net_sendto_notconn(s: *mut c_void) -> i32;
     fn a20_net_sendto_unix(s: *mut c_void, buf: *const c_void, len: usize,
-                           addr: *const c_void, addrlen: usize) -> i32;
+                           flags: i32, addr: *const c_void,
+                           addrlen: usize) -> i32;
     fn a20_net_sendto_lock(s: *mut c_void) -> u64;
     fn a20_net_sendto_unlock(s: *mut c_void, flags: u64);
     fn a20_net_sendto_is_live(s: *mut c_void) -> i32;
@@ -214,7 +215,7 @@ pub unsafe extern "C" fn a20_net_sendto_sock(
         };
     }
     if *v.domain == AF_UNIX {
-        return a20_net_sendto_unix(s, buf, len, addr, addrlen);
+        return a20_net_sendto_unix(s, buf, len, flags, addr, addrlen);
     }
 
     /* Two sockets, taken in ascending address order.  The destination is
@@ -431,6 +432,7 @@ mod tests {
     static mut T_INET: i32 = 0;
     static mut T_NOTCONN: i32 = -107;
     static mut T_UNIX: i32 = 0;
+    static mut T_UNIX_FLAGS: i32 = 0;
     static mut T_SELF_LIVE: i32 = 1;
     static mut T_LIVE: [i32; 4] = [1, 1, 1, 1];
     static mut T_LIVE_N: usize = 0;
@@ -477,6 +479,7 @@ mod tests {
         T_INET = 0;
         T_NOTCONN = -107;
         T_UNIX = 0;
+        T_UNIX_FLAGS = 0;
         T_SELF_LIVE = 1;
         T_LIVE = [1, 1, 1, 1];
         T_LIVE_N = 0;
@@ -592,9 +595,11 @@ mod tests {
     }
     #[no_mangle]
     unsafe extern "C" fn a20_net_sendto_unix(_s: *mut c_void, _b: *const c_void,
-                                             _l: usize, _a: *const c_void,
+                                             _l: usize, flags: i32,
+                                             _a: *const c_void,
                                              _al: usize) -> i32 {
         T_UNIX += 1;
+        T_UNIX_FLAGS = flags;
         16
     }
     #[no_mangle]
@@ -814,9 +819,10 @@ mod tests {
             let _serial = serial();
             reset();
             me().domain = AF_UNIX;
-            assert_eq!(a20_net_sendto_sock(sock(), ptr::null_mut(), 4, 0,
+            assert_eq!(a20_net_sendto_sock(sock(), ptr::null_mut(), 4, MSG_DONTWAIT,
                                            ptr::null_mut(), 0), 16);
             assert_eq!(T_UNIX, 1);
+            assert_eq!(T_UNIX_FLAGS, MSG_DONTWAIT);
         }
     }
 

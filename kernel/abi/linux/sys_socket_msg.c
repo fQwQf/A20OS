@@ -8,6 +8,8 @@
 #include "security/envelope_acquire_race_test.h"
 #endif
 #include "abi/linux/scm_rights.h"
+_Static_assert(LINUX_SCM_RIGHTS_MAX_FDS == NET_SCM_MAX_FDS,
+               "LINUX_SCM_RIGHTS_MAX_FDS must match NET_SCM_MAX_FDS");
 #ifdef CONFIG_LINUX_MMSG_TXN_RUST
 #include "abi/linux/mmsg_transaction.h"
 #endif
@@ -116,6 +118,7 @@ typedef struct {
     net_socket_t *sock;
     const void *buf;
     size_t len;
+    int flags;
     const void *addr;
     size_t addrlen;
 } linux_scm_send_context_t;
@@ -156,7 +159,7 @@ static int64_t linux_scm_enqueue_send(void *opaque, void **files,
     if (!ctx || !ctx->sock || ctx->sock->domain != AF_UNIX)
         return -EOPNOTSUPP;
     return net_unix_socket_sendto_fds(
-        ctx->sock, ctx->buf, ctx->len, ctx->addr, ctx->addrlen,
+        ctx->sock, ctx->buf, ctx->len, ctx->flags, ctx->addr, ctx->addrlen,
         (vfile_t **)files, count);
 }
 
@@ -831,6 +834,9 @@ static int64_t linux_sendmsg_with_socket(int fd, const socket_msghdr_t *mh,
     int64_t gfd = fdtable_get_current(fd);
     if (gfd < 0)
         return linux_socket_unpin_result(sock, sock_vf, gfd);
+    int fchk = net_msg_flags_check(flags);
+    if (fchk < 0)
+        return linux_socket_unpin_result(sock, sock_vf, fchk);
     int packet_hop_limit = -1;
     int packet_tclass = -1;
     int have_ipv4_control = 0;
@@ -877,7 +883,7 @@ static int64_t linux_sendmsg_with_socket(int fd, const socket_msghdr_t *mh,
 #ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
     {
         linux_scm_send_context_t ctx = {
-            .sock = sock, .buf = buf, .len = total, .addr = ka,
+            .sock = sock, .buf = buf, .len = total, .flags = flags, .addr = ka,
             .addrlen = mh->msg_namelen,
         };
         int64_t r = a20_linux_scm_rights_send(
@@ -897,7 +903,7 @@ static int64_t linux_sendmsg_with_socket(int fd, const socket_msghdr_t *mh,
             kfree(cbuf);
             return linux_socket_unpin_result(sock, sock_vf, -EOPNOTSUPP);
         }
-        int64_t r = net_unix_socket_sendto_fds(sock, buf, total, ka,
+        int64_t r = net_unix_socket_sendto_fds(sock, buf, total, flags, ka,
                                                mh->msg_namelen,
                                                scm.files, scm.nfiles);
         if (r < 0)
@@ -1389,7 +1395,8 @@ static int64_t linux_recvmsg_with_socket_header(
             ctrunc = 1;
 #endif
         }
-        mh.msg_flags = ctrunc ? MSG_CTRUNC : 0;
+        mh.msg_flags = (ctrunc ? MSG_CTRUNC : 0) |
+                       ((sock->type != SOCK_STREAM && meta.msg_trunc) ? MSG_TRUNC : 0);
         if (copy_to_user(&((socket_msghdr_t *)msg)->msg_flags,
                          &mh.msg_flags, sizeof(mh.msg_flags)) < 0) {
 #ifdef CONFIG_LINUX_SCM_RIGHTS_RUST

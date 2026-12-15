@@ -21,7 +21,7 @@
 #define NET_MAX_STREAM_PAYLOAD 2048
 #define NET_MAX_PAYLOAD 65535
 #define NET_MAX_QUEUE   NET_PROFILE_MAX_QUEUE
-#define NET_SCM_MAX_FDS 16
+#define NET_SCM_MAX_FDS 64
 #define NET_CONNECT_TIMEOUT_TICKS MS_TO_TICKS(10000)
 #define NET_BH_RING_SIZE NET_PROFILE_BH_RING_SIZE
 
@@ -148,7 +148,8 @@ typedef struct net_recv_meta {
     uint16_t __pad_meta;
     /* SCM_CREDENTIALS captured from the dequeued message. */
     uint8_t has_cred;
-    uint8_t __pad_cred[3];
+    uint8_t msg_trunc;
+    uint8_t __pad_cred[2];
     int32_t cred_pid;
     int32_t cred_uid;
     int32_t cred_gid;
@@ -181,6 +182,7 @@ typedef struct net_socket {
     int shut_rd;
     int shut_wr;
     int peer_closed;
+    int peer_shut_wr;
     int bound;
     int connected;
     int ever_connected;
@@ -1015,6 +1017,12 @@ int      net_enqueue_msg_locked_reader(net_socket_t *dst, const void *p,
 int      net_enqueue_msg_blocking(net_socket_t *s, net_socket_t *dst, const void *buf, size_t len,
                                   const void *addr, size_t addrlen,
                                   int dontwait, uint64_t timeout_ticks);
+int      net_unix_enqueue_blocking(net_socket_t *s, net_socket_t *dst,
+                                       const void *buf, size_t len,
+                                       const void *addr, size_t addrlen,
+                                       vfile_t **files, int nfiles,
+                                       int dontwait, uint64_t timeout_ticks,
+                                       int have_dgram_addr);
 int      net_dequeue_msg_locked(net_socket_t *s, void *buf, size_t len,
                                 void *addr, size_t *addrlen);
 int      net_dequeue_msg_locked_meta(net_socket_t *s, void *buf, size_t len,
@@ -1064,11 +1072,12 @@ int      net_unix_path_parent_ok(const char *path);
 int      net_unix_socket_bind(net_socket_t *s, const void *addr, size_t addrlen);
 int      net_unix_socket_connect(net_socket_t *s, const void *addr, size_t addrlen);
 int      net_unix_socket_sendto(net_socket_t *s, const void *buf, size_t len,
-                                const void *addr, size_t addrlen);
+                                int flags, const void *addr, size_t addrlen);
 int      net_unix_socket_sendto_fds(net_socket_t *s, const void *buf,
-                                    size_t len, const void *addr,
+                                    size_t len, int flags, const void *addr,
                                     size_t addrlen,
                                     vfile_t **files, int nfiles);
+int      net_msg_flags_check(int flags);
 int      net_netlink_bind(net_socket_t *s, const void *addr, size_t addrlen);
 int      net_netlink_connect(net_socket_t *s, const void *addr, size_t addrlen);
 int      net_netlink_membership(net_socket_t *s, int option, const void *value, size_t length);
@@ -1227,6 +1236,7 @@ void net_inet_rx_consumed(net_socket_t *s, size_t stream_bytes,
  * Implemented in socket_unix.c, used by net/socket/socket.c recv path. */
 int unix_ch_recv(net_socket_t *s, void *buf, size_t len);
 int unix_ch_peek(net_socket_t *s, void *buf, size_t len);
-int unix_ch_send(net_socket_t *s, net_socket_t *dst, const void *buf, size_t len);
+int unix_ch_send(net_socket_t *s, net_socket_t *dst, const void *buf, size_t len,
+                 int flags);
 
 #endif /* _NET_SOCKET_INTERNAL_H */

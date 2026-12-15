@@ -38,6 +38,7 @@ pub struct RecvView {
     pub nonblock: *mut i32,
     pub closed: *mut i32,
     pub peer_closed: *mut i32,
+    pub peer_shut_wr: *mut i32,
     pub shut_rd: *mut i32,
     pub passcred: *mut i32,
     pub recv_timeout_ticks: *mut u64,
@@ -73,6 +74,7 @@ unsafe extern "C" {
                             peek: i32) -> i32;
     fn a20_net_recv_creds(s: *mut c_void, meta: *mut c_void);
     fn a20_net_recv_collect_write(s: *mut c_void, wake_q: *mut c_void) -> i32;
+    fn a20_net_recv_wake_write(s: *mut c_void);
     fn a20_net_recv_collect_read(s: *mut c_void, wake_q: *mut c_void) -> i32;
     fn a20_net_recv_wakeq_init(wake_q: *mut c_void);
     fn a20_net_recv_wakeq_flush(wake_q: *mut c_void);
@@ -89,6 +91,7 @@ fn zero_view() -> RecvView {
         nonblock: ptr::null_mut(),
         closed: ptr::null_mut(),
         peer_closed: ptr::null_mut(),
+        peer_shut_wr: ptr::null_mut(),
         shut_rd: ptr::null_mut(),
         passcred: ptr::null_mut(),
         recv_timeout_ticks: ptr::null_mut(),
@@ -150,8 +153,7 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
                 if peek {
                     let mut avail = 0usize;
                     let mut n = 0usize;
-                    a20_net_recv_peek_msg(head, buf, len, ptr::null_mut(),
-                                          ptr::null_mut(), ptr::null_mut(),
+                    a20_net_recv_peek_msg(head, buf, len, addr, addrlen, meta,
                                           &mut avail, &mut n);
                     let _ = avail;
                     r = n as i32;
@@ -206,9 +208,10 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
                 return -EAGAIN;
             }
             if *v.nonblock != 0 || dontwait || *v.closed != 0
-                || *v.peer_closed != 0 || *v.shut_rd != 0
+                || *v.peer_closed != 0 || *v.peer_shut_wr != 0 || *v.shut_rd != 0
             {
-                let eof = *v.closed != 0 || *v.peer_closed != 0 || *v.shut_rd != 0;
+                let eof = *v.closed != 0 || *v.peer_closed != 0
+                    || *v.peer_shut_wr != 0 || *v.shut_rd != 0;
                 a20_net_recv_unlock(s, irq);
                 return if eof { 0 } else { -EAGAIN };
             }
@@ -273,10 +276,10 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
             r = total as i32;
         }
         if r != -EAGAIN || *v.nonblock != 0 || dontwait || *v.closed != 0
-            || *v.peer_closed != 0 || *v.shut_rd != 0
+            || *v.peer_closed != 0 || *v.peer_shut_wr != 0 || *v.shut_rd != 0
         {
             if r == -EAGAIN && (*v.closed != 0 || *v.peer_closed != 0
-                                || *v.shut_rd != 0)
+                                || *v.peer_shut_wr != 0 || *v.shut_rd != 0)
             {
                 r = 0;
             }
@@ -289,14 +292,18 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
             let recved = if r > 0 && *v.sock_type == SOCK_STREAM { r } else { 0 };
             let freed_slot = *v.rx_count < rx_count_before;
             let queue_reopened = freed_slot && rx_count_before >= v.rx_queue_limit;
-            if r > 0 && freed_slot {
-                a20_net_recv_collect_write(s, wake_q.as_mut_ptr());
+            let mut overflow_write = 0i32;
+            if r >= 0 && freed_slot {
+                overflow_write = a20_net_recv_collect_write(s, wake_q.as_mut_ptr());
             }
             if r > 0 && !(*v.rx_head).is_null() {
                 a20_net_recv_collect_read(s, wake_q.as_mut_ptr());
             }
             a20_net_recv_unlock(s, irq);
             a20_net_recv_wakeq_flush(wake_q.as_mut_ptr());
+            if overflow_write != 0 {
+                a20_net_recv_wake_write(s);
+            }
             if recved != 0 || queue_reopened {
                 a20_net_recv_consumed(s, recved as usize, queue_reopened as i32);
             }
@@ -400,6 +407,7 @@ mod tests {
         nonblock: i32,
         closed: i32,
         peer_closed: i32,
+        peer_shut_wr: i32,
         shut_rd: i32,
         passcred: i32,
         recv_timeout_ticks: u64,
@@ -416,6 +424,7 @@ mod tests {
                 nonblock: 0,
                 closed: 0,
                 peer_closed: 0,
+                peer_shut_wr: 0,
                 shut_rd: 0,
                 passcred: 0,
                 recv_timeout_ticks: 0,
@@ -525,6 +534,7 @@ mod tests {
             nonblock: &mut k.nonblock,
             closed: &mut k.closed,
             peer_closed: &mut k.peer_closed,
+            peer_shut_wr: &mut k.peer_shut_wr,
             shut_rd: &mut k.shut_rd,
             passcred: &mut k.passcred,
             recv_timeout_ticks: &mut k.recv_timeout_ticks,
@@ -629,8 +639,10 @@ mod tests {
     unsafe extern "C" fn a20_net_recv_collect_write(_s: *mut c_void,
                                                     _w: *mut c_void) -> i32 {
         T_COLLECT_WRITE += 1;
-        1
+        0
     }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_recv_wake_write(_s: *mut c_void) {}
     #[no_mangle]
     unsafe extern "C" fn a20_net_recv_collect_read(_s: *mut c_void,
                                                    _w: *mut c_void) -> i32 {
@@ -950,6 +962,38 @@ mod tests {
                         2, 0, ptr::null_mut(), ptr::null_mut(),
                         ptr::null_mut(), 0), -EINTR);
             assert_eq!(T_PARK_CHANNEL[0], 1);
+        }
+    }
+
+    #[test]
+    fn zero_byte_datagram_drain_wakes_writers_and_peer_shut_wr_returns_eof() {
+        unsafe {
+            let _serial = serial();
+            reset();
+            let s = sock().cast::<Sock>();
+            (*s).sock_type = 2;
+            (*s).rx_count = 1;
+            T_DEQ_RC = 0;
+            T_DEQ_RELEASE_SLOT = true;
+            assert_eq!(
+                a20_net_recvfrom_socket_meta_until(
+                    sock(), ptr::null_mut(), 4, 0, ptr::null_mut(),
+                    ptr::null_mut(), ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(T_COLLECT_WRITE, 1);
+
+            reset();
+            let s = sock().cast::<Sock>();
+            (*s).peer_shut_wr = 1;
+            T_DEQ_RC = -EAGAIN;
+            assert_eq!(
+                a20_net_recvfrom_socket_meta_until(
+                    sock(), ptr::null_mut(), 4, 0, ptr::null_mut(),
+                    ptr::null_mut(), ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(T_PARK_CALLS, 0);
         }
     }
 }
