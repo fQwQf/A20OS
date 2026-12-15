@@ -57,6 +57,8 @@ extern int a20_madvise_fork_flags(mm_struct_t *mm, vaddr_t start, size_t len,
                                   uint64_t flags, int on);
 extern int a20_madvise_dispatch(mm_struct_t *mm, vaddr_t addr, size_t len,
                                 int advice);
+extern int a20_madvise_pageout_task(task_t *t, mm_struct_t *mm, vaddr_t addr,
+                                    size_t len);
 extern int a20_madvise_covered_only(mm_struct_t *mm, vaddr_t addr, size_t len);
 extern int a20_madvise_set_lock(mm_struct_t *mm, vaddr_t start, vaddr_t end,
                                 int on);
@@ -190,6 +192,11 @@ int a20_madvise_pageout_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
 {
     (void)mm_ptr;
     return oom_swap_reclaim_range(proc_current(), addr, end - addr);
+}
+
+int a20_madvise_pageout_task_range(void *t_ptr, uintptr_t addr, uintptr_t end)
+{
+    return oom_swap_reclaim_range(t_ptr, addr, end - addr);
 }
 
 #ifndef CONFIG_NOMMU
@@ -398,6 +405,11 @@ int mm_madvise_dontneed(mm_struct_t *mm, vaddr_t addr, size_t len)
 int mm_madvise(mm_struct_t *mm, vaddr_t addr, size_t len, int advice)
 {
     return a20_madvise_dispatch(mm, addr, len, advice);
+}
+
+int mm_madvise_pageout_task(task_t *t, mm_struct_t *mm, vaddr_t addr, size_t len)
+{
+    return a20_madvise_pageout_task(t, mm, addr, len);
 }
 
 int mm_vma_set_lock(mm_struct_t *mm, vaddr_t start, vaddr_t end, int on)

@@ -90,6 +90,10 @@ _Static_assert(sizeof(frame_meta_t) == 16,
  * the frame is removed.  Never set on frames that also carry FRAME_F_PT: a
  * page-table page belongs to one address space, host or guest, never both. */
 #define FRAME_F_GUEST   0x08
+/* Held in a per-CPU order-0 reserve (g_pfa_cpu_batches[]). Cached frames carry
+ * refcount == 0, order == 0, and PFA_FREEMAP_TEST == 0, keeping them distinct
+ * from live allocations (FRAME_F_ALLOC) and buddy free-list nodes (FRAME_F_FREE). */
+#define FRAME_F_PCP     0x10
 
 /* Free-list head per order */
 typedef struct {

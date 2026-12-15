@@ -270,6 +270,12 @@ typedef struct vnode {
      * release semantics from VMA create/fork/split (vnode_get sites) and
      * VMA teardown (vma_release_file/vnode_put); readers use acquire loads. */
     int             shared_file_maps;
+    /* Number of live MAP_SHARED file VMAs with write capability (max_prot & PROT_WRITE). */
+    int             shared_write_maps;
+    /* Serializes memfd/ramfs seal updates against writable MAP_SHARED admission
+     * and VMA refcount transitions. Pure leaf lock (ordered after mm->lock). */
+    spinlock_t      seal_lock;
+    int             seals;
     /* Link-class markers for symlink vnodes, set by the filesystem that
      * creates them.  Magic links jump to kernel-internal objects instead of
      * resolving through normal path text; openat2 RESOLVE_NO_MAGICLINKS must
@@ -299,6 +305,24 @@ static inline void vnode_shared_map_dec(vnode_t *vn)
 {
     if (vn)
         __atomic_fetch_sub(&vn->shared_file_maps, 1, __ATOMIC_RELEASE);
+}
+
+static inline void vnode_shared_write_map_inc(vnode_t *vn)
+{
+    if (!vn)
+        return;
+    uint64_t f = spin_lock_irqsave(&vn->seal_lock);
+    vn->shared_write_maps++;
+    spin_unlock_irqrestore(&vn->seal_lock, f);
+}
+
+static inline void vnode_shared_write_map_dec(vnode_t *vn)
+{
+    if (!vn)
+        return;
+    uint64_t f = spin_lock_irqsave(&vn->seal_lock);
+    vn->shared_write_maps--;
+    spin_unlock_irqrestore(&vn->seal_lock, f);
 }
 
 /*
@@ -361,6 +385,17 @@ typedef struct vfile {
     /* Remote filesystem OPEN retaining an unlinked endpoint inode. */
     struct vfile   *backing_open;
 } vfile_t;
+
+/* Read the combined seal mask for an open file and its backing vnode. */
+static inline int vfile_get_seals(const vfile_t *vf)
+{
+    if (!vf)
+        return 0;
+    int s = __atomic_load_n(&vf->seals, __ATOMIC_ACQUIRE);
+    if (vf->vnode)
+        s |= __atomic_load_n(&vf->vnode->seals, __ATOMIC_ACQUIRE);
+    return s;
+}
 
 /*
  * VFS_DCACHE_MOUNT_VNODE_INVARIANT:

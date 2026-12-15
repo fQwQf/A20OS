@@ -1217,11 +1217,15 @@ static pte_t *cursor_leaf_slot(mm_cursor_t *cur, vaddr_t addr, int create)
         if (arch_pte_is_leaf(e)) {
             if (pm)
                 mcs_unlock(pm);
+            if (next)
+                frame_free(next);
             return NULL;      /* huge leaf covers more than one page */
         }
         cur->path[l - 1] = arch_pte_to_ptr(e);
         if (pm)
             mcs_unlock(pm);
+        if (next)
+            frame_free(next);
     }
 
     /* When guard_level == 0 the covering node IS the leaf table and the cursor
@@ -1880,6 +1884,8 @@ int mm_addrspace_lock(mm_struct_t *mm, vaddr_t start, vaddr_t end,
             mcs_lock(pm);
             if (pm->stale) {
                 mcs_unlock(pm);
+                if (next)
+                    frame_free(next);
                 a20_perf_count(A20_PERF_MM_CURSOR_STALE_RETRY);
                 retry = 1;
                 break;
@@ -2685,18 +2691,26 @@ int mm_cursor_cow_snapshot_pin(mm_cursor_t *cur, vaddr_t addr,
         return 0;
     }
 
-    /* Pin under node->pfa lock order, before releasing the PTE lock.  A peer
-     * COW replacement can then retire the mapping without freeing/recycling
-     * the snapshot frame while the caller copies it. */
-    uint64_t irq = spin_lock_irqsave(&pfa.lock);
-    uint16_t refs = pfa.meta[pfn].refcount;
-    if (refs <= 1 || refs == (uint16_t)0xffffu) {
-        spin_unlock_irqrestore(&pfa.lock, irq);
+    /* Validate frame identity and pin atomically before releasing the PTE leaf
+     * lock.  frame_get_atomic() and frame_dec_to_zero() mutate refcount
+     * locklessly without pfa.lock, and the held leaf lock pins this mm's own
+     * PTE reference so refcount cannot legitimately reach 0 here. */
+    uint8_t fl = __atomic_load_n(&pfa.meta[pfn].flags, __ATOMIC_ACQUIRE);
+    if ((fl & (uint8_t)~FRAME_F_GUEST) != FRAME_F_ALLOC) {
         cursor_leaf_unlock(cur);
         return 0;
     }
-    pfa.meta[pfn].refcount++;
-    spin_unlock_irqrestore(&pfa.lock, irq);
+    uint16_t refs = __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (refs <= 1 || refs == (uint16_t)0xffffu) {
+            cursor_leaf_unlock(cur);
+            return 0;
+        }
+        if (__atomic_compare_exchange_n(&pfa.meta[pfn].refcount, &refs,
+                                        (uint16_t)(refs + 1), 1,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            break;
+    }
     if (cls_out)
         *cls_out = cls;
     if (pa_out)

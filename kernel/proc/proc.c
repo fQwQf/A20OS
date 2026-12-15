@@ -782,6 +782,10 @@ int proc_alloc_user_image(uintptr_t entry, vaddr_t sp, pt_root_t *pgdir,
         mm_rss_set(mm, 0);
         spin_init(&mm->lock);
         spin_set_debug(&mm->lock, "mm", mm);
+        spin_init(&mm->vma_ref_lock);
+        spin_set_debug(&mm->vma_ref_lock, "mm_vma_ref", mm);
+        spin_init(&mm->pt_retire_lock);
+        spin_set_debug(&mm->pt_retire_lock, "mm_pt_retire", mm);
         mutex_init(&mm->tlb_lock);
         mm->tlb_holds = NULL;
         mm_arch_context_init(mm);

@@ -242,6 +242,7 @@ int64_t sys_munmap(uint64_t addr, size_t len);
 int64_t sys_mprotect(uint64_t addr, size_t len, int prot);
 int64_t sys_msync(uint64_t addr, size_t len, int flags);
 int64_t sys_madvise(uint64_t addr, size_t len, int advice);
+int64_t linux_madvise_mm(task_t *t, mm_struct_t *mm, uint64_t addr, size_t len, int advice);
 int64_t sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
                     int flags, uint64_t new_addr);
 int64_t sys_shm_open(const char *name, int oflag, int mode);

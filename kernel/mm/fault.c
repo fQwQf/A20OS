@@ -500,7 +500,7 @@ uint64_t a20_cowf_pfa_lock(void)
 
 uint32_t a20_cowf_pfa_refs(uint32_t pfn)
 {
-    return pfa.meta[pfn].refcount;
+    return __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE);
 }
 
 void a20_cowf_pfa_unlock(uint64_t flags)

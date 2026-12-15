@@ -208,8 +208,11 @@ static void elf_discard_vmas(mm_struct_t *mm)
         free_vma_pages(mm, vma);
         if ((vma->vm_flags & VM_FILE) && vma->file) {
             if (vma->file_vnode) {
-                if (vma->vm_flags & VM_SHARED)
+                if (vma->vm_flags & VM_SHARED) {
                     vnode_shared_map_dec(vma->file_vnode);
+                    if (vma->max_prot & PROT_WRITE)
+                        vnode_shared_write_map_dec(vma->file_vnode);
+                }
                 vnode_put(vma->file_vnode);
             }
             vfs_put_file(vma->file);

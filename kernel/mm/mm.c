@@ -523,7 +523,8 @@ int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
                            (shared && cls == MM_ST_VMO);
         if (!pfn_valid((pfn_t)pages[i].pfn) ||
             (cls != MM_ST_ANON_MAPPED && cls != MM_ST_FILE_PRIVATE &&
-             !shared_class) || !(pages[i].flags & PTE_U) ||
+             !shared_class) ||
+            (!(pages[i].flags & PTE_U) && (pages[i].flags & (PTE_W | PTE_X))) ||
             (!shared && (pages[i].flags & PTE_W)))
             return -EINVAL;
     }

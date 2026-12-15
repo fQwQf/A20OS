@@ -300,8 +300,11 @@ void vma_release_file(mm_seg_t *vma)
 {
     if (vma && (vma->vm_flags & VM_FILE) && vma->file) {
         if (vma->file_vnode) {
-            if (vma->vm_flags & VM_SHARED)
+            if (vma->vm_flags & VM_SHARED) {
                 vnode_shared_map_dec(vma->file_vnode);
+                if (vma->max_prot & PROT_WRITE)
+                    vnode_shared_write_map_dec(vma->file_vnode);
+            }
             vnode_put(vma->file_vnode);
             vma->file_vnode = NULL;
         }
@@ -359,8 +362,11 @@ int vma_ref_file(mm_seg_t *vma)
         return 0;
     if (vma->file_vnode) {
         vnode_get(vma->file_vnode);
-        if (vma->vm_flags & VM_SHARED)
+        if (vma->vm_flags & VM_SHARED) {
             vnode_shared_map_inc(vma->file_vnode);
+            if (vma->max_prot & PROT_WRITE)
+                vnode_shared_write_map_inc(vma->file_vnode);
+        }
     }
     /* The forked/copied VMA owns its own vfile reference. */
     vfile_get(vma->file);
@@ -724,10 +730,12 @@ static vaddr_t vma_round_up_checked(vaddr_t v, size_t align)
 }
 
 static vaddr_t mm_find_gap_scan(mm_struct_t *mm, vaddr_t hint, size_t len,
-                                size_t align)
+                                size_t align, vaddr_t limit)
 {
+    if (limit > USER_VA_LIMIT)
+        limit = USER_VA_LIMIT;
     vaddr_t cursor = vma_round_up_checked(hint, align);
-    if (!cursor || cursor > USER_VA_LIMIT || len > USER_VA_LIMIT - cursor)
+    if (!cursor || cursor > limit || len > limit - cursor)
         return 0;
 
     if (mm->seg_index_state == MM_SEG_INDEX_VALID) {
@@ -747,8 +755,8 @@ static vaddr_t mm_find_gap_scan(mm_struct_t *mm, vaddr_t hint, size_t len,
                 return cursor;
             if (v->end > cursor) {
                 cursor = vma_round_up_checked(v->end, align);
-                if (!cursor || cursor > USER_VA_LIMIT ||
-                    len > USER_VA_LIMIT - cursor)
+                if (!cursor || cursor > limit ||
+                    len > limit - cursor)
                     return 0;
             }
         }
@@ -763,12 +771,29 @@ static vaddr_t mm_find_gap_scan(mm_struct_t *mm, vaddr_t hint, size_t len,
             return cursor;
         if (v->end > cursor) {
             cursor = vma_round_up_checked(v->end, align);
-            if (!cursor || cursor > USER_VA_LIMIT ||
-                len > USER_VA_LIMIT - cursor)
+            if (!cursor || cursor > limit ||
+                len > limit - cursor)
                 return 0;
         }
     }
     return cursor;
+}
+
+vaddr_t mm_find_gap_bounded(mm_struct_t *mm, vaddr_t hint, size_t len,
+                            vaddr_t limit)
+{
+    if (!mm || !len)
+        return 0;
+    if (limit > USER_VA_LIMIT)
+        limit = USER_VA_LIMIT;
+#if !defined(CONFIG_NOMMU) && !defined(ARCH_NO_PMD_LEAF)
+    if (len >= PMD_SIZE) {
+        vaddr_t aligned = mm_find_gap_scan(mm, hint, len, PMD_SIZE, limit);
+        if (aligned)
+            return aligned;
+    }
+#endif
+    return mm_find_gap_scan(mm, hint, len, PAGE_SIZE, limit);
 }
 
 vaddr_t mm_find_gap(mm_struct_t *mm, vaddr_t hint, size_t len) {
@@ -778,12 +803,13 @@ vaddr_t mm_find_gap(mm_struct_t *mm, vaddr_t hint, size_t len) {
         return (vaddr_t)a20_vma_find_gap_rust(mm->mmap, hint, len);
 #if !defined(CONFIG_NOMMU) && !defined(ARCH_NO_PMD_LEAF)
     if (len >= PMD_SIZE) {
-        vaddr_t aligned = mm_find_gap_scan(mm, hint, len, PMD_SIZE);
+        vaddr_t aligned = mm_find_gap_scan(mm, hint, len, PMD_SIZE,
+                                           USER_VA_LIMIT);
         if (aligned)
             return aligned;
     }
 #endif
-    vaddr_t found = mm_find_gap_scan(mm, hint, len, PAGE_SIZE);
+    vaddr_t found = mm_find_gap_scan(mm, hint, len, PAGE_SIZE, USER_VA_LIMIT);
     return found ? found : hint;
 }
 

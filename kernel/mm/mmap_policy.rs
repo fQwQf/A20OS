@@ -49,8 +49,13 @@ const PROT_FULL: u32 = (PROT_READ | PROT_WRITE | PROT_EXEC) as u32;
 
 const MAP_SHARED: i32 = 0x01;
 const MAP_FIXED: i32 = 0x10;
+const MAP_32BIT: i32 = 0x40;
 const MAP_HUGETLB: i32 = 0x40000;
 const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+#[cfg(target_pointer_width = "64")]
+const MAP_32BIT_LIMIT: usize = 0x8000_0000;
+#[cfg(target_pointer_width = "32")]
+const MAP_32BIT_LIMIT: usize = usize::MAX;
 
 const VM_READ: u64 = 1 << 0;
 const VM_WRITE: u64 = 1 << 1;
@@ -129,6 +134,8 @@ unsafe extern "C" {
     fn a20_mmap_provision_anon(mm: *mut c_void, start: usize, end: usize, ptef: usize);
     fn a20_mmap_user_va_limit() -> usize;
     fn a20_mmap_base_addr() -> usize;
+    fn a20_mmap_32bit_supported() -> i32;
+    fn a20_mmap_find_gap_32bit(mm: *mut c_void, len: usize) -> usize;
     fn a20_mmap_is_nommu() -> i32;
     fn a20_mmap_shared_anon_create(len: usize) -> *mut c_void;
     fn vmo_release(vmo: *mut c_void);
@@ -196,7 +203,7 @@ unsafe fn mmap_physical(
     let irq = unsafe { a20_mmap_physical_enter(mm) };
     let result = unsafe { (|| -> Result<usize, i32> {
         let addr = apply_fixed_and_hint(mm, addr & !(PAGE_SIZE - 1), len, flags)?;
-        let placed = finish_address(mm, addr, len)?;
+        let placed = finish_address(mm, addr, len, flags)?;
         let va = placed.addr;
         // An orphan/huge PTE is still an occupied address, even at physical
         // address zero. Never overwrite it merely because the VMA list is empty.
@@ -294,6 +301,23 @@ fn prot_vm_flags(prot: i32) -> u64 {
 ///
 /// The returned address is the requested one, or zero when the caller must
 /// pick a fresh one.
+#[inline]
+unsafe fn map_32bit_active(flags: i32) -> bool {
+    (flags & MAP_32BIT) != 0
+        && (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == 0
+        && unsafe { a20_mmap_32bit_supported() } != 0
+}
+
+#[inline]
+unsafe fn effective_va_limit(flags: i32) -> usize {
+    let user_limit = unsafe { a20_mmap_user_va_limit() };
+    if unsafe { map_32bit_active(flags) } {
+        user_limit.min(MAP_32BIT_LIMIT)
+    } else {
+        user_limit
+    }
+}
+
 unsafe fn apply_fixed_and_hint(
     mm: *mut c_void,
     addr: usize,
@@ -322,12 +346,16 @@ unsafe fn apply_fixed_and_hint(
             return Err(mr);
         }
     } else if addr != 0 {
-        let usable = match addr.checked_add(len) {
-            Some(end) => end <= limit,
-            None => false,
-        };
-        if !usable || unsafe { mm_range_overlaps(mm, addr, len, core::ptr::null()) } != 0 {
-            addr = 0;
+        addr &= !(PAGE_SIZE - 1);
+        if addr != 0 {
+            let hint_limit = unsafe { effective_va_limit(flags) };
+            let usable = match addr.checked_add(len) {
+                Some(end) => end <= hint_limit,
+                None => false,
+            };
+            if !usable || unsafe { mm_range_overlaps(mm, addr, len, core::ptr::null()) } != 0 {
+                addr = 0;
+            }
         }
     }
     Ok(addr)
@@ -335,7 +363,12 @@ unsafe fn apply_fixed_and_hint(
 
 /// Turn the (possibly zero) requested address into the address the mapping is
 /// published at, and own whatever flat allocation that required.
-unsafe fn finish_address(mm: *mut c_void, addr: usize, len: usize) -> Result<Placed, i32> {
+unsafe fn finish_address(
+    mm: *mut c_void,
+    addr: usize,
+    len: usize,
+    flags: i32,
+) -> Result<Placed, i32> {
     // NOMMU has no address space to place anything in: a named address is only
     // ever compared against this process's own VMAs, so honouring it would
     // alias another owner's memory.  Every mapping gets freshly allocated,
@@ -352,20 +385,24 @@ unsafe fn finish_address(mm: *mut c_void, addr: usize, len: usize) -> Result<Pla
         });
     }
 
+    let limit = unsafe { effective_va_limit(flags) };
     let mut addr = addr;
     if addr == 0 {
-        let base = unsafe { a20_mmap_mmap_base(mm) };
-        let hint = if base != 0 {
-            base
+        if unsafe { map_32bit_active(flags) } {
+            addr = unsafe { a20_mmap_find_gap_32bit(mm, len) };
         } else {
-            unsafe { a20_mmap_base_addr() }
-        };
-        addr = unsafe { mm_find_gap(mm, hint, len) };
+            let base = unsafe { a20_mmap_mmap_base(mm) };
+            let hint = if base != 0 {
+                base
+            } else {
+                unsafe { a20_mmap_base_addr() }
+            };
+            addr = unsafe { mm_find_gap(mm, hint, len) };
+        }
     }
     if addr == 0 {
         return Err(ENOMEM);
     }
-    let limit = unsafe { a20_mmap_user_va_limit() };
     if addr.checked_add(len).map_or(true, |end| end > limit) {
         return Err(ENOMEM);
     }
@@ -463,7 +500,7 @@ pub unsafe extern "C" fn a20_mmap_anon_rust(
         Ok(addr) => addr,
         Err(e) => return errno(e),
     };
-    let placed = match unsafe { finish_address(mm, addr, len) } {
+    let placed = match unsafe { finish_address(mm, addr, len, flags) } {
         Ok(placed) => placed,
         Err(e) => return errno(e),
     };
@@ -565,7 +602,7 @@ pub unsafe extern "C" fn a20_mmap_file_rust(
         Ok(addr) => addr,
         Err(e) => return errno(e),
     };
-    let placed = match unsafe { finish_address(mm, addr, len) } {
+    let placed = match unsafe { finish_address(mm, addr, len, flags) } {
         Ok(placed) => placed,
         Err(e) => return errno(e),
     };
@@ -683,7 +720,7 @@ pub unsafe extern "C" fn a20_mmap_vmo_rust(
     if unsafe { a20_mmap_is_nommu() } != 0 {
         return errno(EOPNOTSUPP);
     }
-    let placed = match unsafe { finish_address(mm, addr, len) } {
+    let placed = match unsafe { finish_address(mm, addr, len, flags) } {
         Ok(placed) => placed,
         Err(e) => return errno(e),
     };

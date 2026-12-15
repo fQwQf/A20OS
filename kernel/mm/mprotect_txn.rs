@@ -119,6 +119,7 @@ unsafe extern "C" {
     fn a20_mprotect_split_at(mm: *mut c_void, addr: usize) -> i32;
     fn a20_mprotect_set_vma(vma: *mut c_void, pte_flags: usize, vm_flags: u64);
     fn a20_mprotect_note_shared_write(vma: *mut c_void);
+    fn a20_mprotect_file_writable(vma: *const c_void) -> i32;
     fn a20_mprotect_merge(mm: *mut c_void, vma: *mut c_void, next_va: *mut usize) -> *mut c_void;
     fn a20_mprotect_bits(out: *mut Bits);
     fn a20_mprotect_probe(mm: *const c_void, va: usize, out: *mut Leaf);
@@ -335,6 +336,13 @@ pub unsafe extern "C" fn a20_mprotect_locked_rust(
         // letting mprotect add VM_WRITE there would bypass the attach/open
         // permission check entirely.
         if (prot as u32 & !r.max_prot) != 0 {
+            return EACCES;
+        }
+        if (prot & PROT_WRITE) != 0
+            && (r.vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED)
+            && (r.vm_flags & VM_WRITE) == 0
+            && unsafe { a20_mprotect_file_writable(r.vma) } == 0
+        {
             return EACCES;
         }
         if r.vm_flags & VM_SEALED != 0 {

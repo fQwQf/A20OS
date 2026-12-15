@@ -193,6 +193,7 @@ unsafe extern "C" {
     // can name the task that owns the mm.
     fn a20_madvise_current_mm() -> *mut c_void;
     fn a20_madvise_pageout_range(mm: *mut c_void, addr: usize, end: usize) -> i32;
+    fn a20_madvise_pageout_task_range(t: *mut c_void, addr: usize, end: usize) -> i32;
 }
 
 /// Round `[addr, addr + len)` up to a page boundary and reject a range that
@@ -574,14 +575,7 @@ pub unsafe extern "C" fn a20_madvise_dispatch(
 /// The caller must own the mm: the reclaim walks the caller's page tables and
 /// charges the caller's cgroup, so a task advising another address space would
 /// be reclaiming pages it does not own.
-unsafe fn a20_madvise_pageout(mm: *mut c_void, addr: usize, len: usize) -> i32 {
-    if unsafe { a20_madvise_current_mm() } != mm {
-        return EINVAL;
-    }
-    let end = match range_end(addr, len) {
-        Ok(end) => end,
-        Err(e) => return e,
-    };
+unsafe fn pageout_validate(mm: *mut c_void, addr: usize, end: usize) -> i32 {
     let mut buf = [Vma::default(); COLLECT_CAP];
     let flags = unsafe { a20_madvise_lock(mm) };
     let (covered, mut walk) = collect(mm, addr, end, &mut buf);
@@ -603,7 +597,48 @@ unsafe fn a20_madvise_pageout(mm: *mut c_void, addr: usize, len: usize) -> i32 {
     if !covered {
         return ENOMEM;
     }
+    0
+}
+
+unsafe fn a20_madvise_pageout(mm: *mut c_void, addr: usize, len: usize) -> i32 {
+    if unsafe { a20_madvise_current_mm() } != mm {
+        return EINVAL;
+    }
+    let end = match range_end(addr, len) {
+        Ok(end) => end,
+        Err(e) => return e,
+    };
+    let v = unsafe { pageout_validate(mm, addr, end) };
+    if v != 0 {
+        return v;
+    }
     let r = unsafe { a20_madvise_pageout_range(mm, addr, end) };
+    if r < 0 {
+        r
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn a20_madvise_pageout_task(
+    t: *mut c_void,
+    mm: *mut c_void,
+    addr: usize,
+    len: usize,
+) -> i32 {
+    if t.is_null() || mm.is_null() || len == 0 || addr & (PAGE_SIZE - 1) != 0 {
+        return EINVAL;
+    }
+    let end = match range_end(addr, len) {
+        Ok(end) => end,
+        Err(e) => return e,
+    };
+    let v = unsafe { pageout_validate(mm, addr, end) };
+    if v != 0 {
+        return v;
+    }
+    let r = unsafe { a20_madvise_pageout_task_range(t, addr, end) };
     if r < 0 {
         r
     } else {
