@@ -895,6 +895,7 @@ void proc_loadavg_snapshot(uint64_t *avg1, uint64_t *avg5, uint64_t *avg15,
 /* ---- Process management API ---- */
 void     proc_init(void);
 void     proc_init_secondary(unsigned cpu_id);
+void     proc_sched_reaper_init(void);
 void     idle_loop(void) NORETURN;
 task_t  *proc_current(void);
 void     proc_sleep_until(uint64_t wake_time);

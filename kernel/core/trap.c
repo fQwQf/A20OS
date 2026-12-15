@@ -41,6 +41,18 @@ __attribute__((weak)) void arch_user_breakpoint(trap_context_t *ctx)
     (void)ctx;
 }
 
+__attribute__((weak)) int arch_handle_user_exception(trap_context_t *ctx,
+                                                     reg_t code,
+                                                     vaddr_t sepc,
+                                                     vaddr_t stval)
+{
+    (void)ctx;
+    (void)code;
+    (void)sepc;
+    (void)stval;
+    return 0;
+}
+
 __attribute__((weak)) void arch_dump_trap_ring(void) {}
 __attribute__((weak)) void arch_dump_trap_extra_context(const trap_context_t *ctx)
 {
@@ -222,7 +234,9 @@ static void dump_fault_pte(task_t *task, vaddr_t va) {
     }
 }
 
-static int deliver_user_sync_signal(trap_context_t *ctx, int sig, int fatal_code, uintptr_t addr) {
+static int deliver_user_sync_signal_code(trap_context_t *ctx, int sig,
+                                         int fatal_code, uintptr_t addr,
+                                         int explicit_code, int use_explicit) {
     task_t *cur = proc_current();
     if (!cur || !cur->signals || !cur->pgdir) {
         printf("FATAL: pid=%d signal=%d (no signal state) pc=0x%lx\n",
@@ -249,17 +263,29 @@ static int deliver_user_sync_signal(trap_context_t *ctx, int sig, int fatal_code
 
     /* A CPU exception belongs to the faulting thread. Publishing it to the
      * process queue lets a sibling consume it with an unrelated context. */
-    int code = sig == SIGBUS ? 2 : 1; /* BUS_ADRERR for failed file-backed I/O. */
-    if (sig == SIGSEGV && cur->mm) {
-        uint64_t flags = spin_lock_irqsave(&cur->mm->lock);
-        if (mm_seg_find(cur->mm, addr))
-            code = 2; /* SEGV_ACCERR: a mapping exists but denies this access. */
-        spin_unlock_irqrestore(&cur->mm->lock, flags);
+    int code = explicit_code;
+    if (!use_explicit) {
+        code = sig == SIGBUS ? 2 : 1; /* BUS_ADRERR for failed file-backed I/O. */
+        if (sig == SIGSEGV && cur->mm) {
+            uint64_t flags = spin_lock_irqsave(&cur->mm->lock);
+            if (mm_seg_find(cur->mm, addr))
+                code = 2; /* SEGV_ACCERR: a mapping exists but denies this access. */
+            spin_unlock_irqrestore(&cur->mm->lock, flags);
+        }
     }
     if (signal_send_thread_fault(cur->pid, sig, addr, code) < 0)
         proc_exit_group(fatal_code);
     signal_deliver_user(ctx);
     return 1;
+}
+
+static int deliver_user_sync_signal(trap_context_t *ctx, int sig, int fatal_code, uintptr_t addr) {
+    return deliver_user_sync_signal_code(ctx, sig, fatal_code, addr, 0, 0);
+}
+
+int trap_deliver_user_sync_signal(trap_context_t *ctx, int sig,
+                                  uintptr_t addr, int si_code) {
+    return deliver_user_sync_signal_code(ctx, sig, -sig, addr, si_code, 1);
 }
 
 static int user_sync_signal_is_handled(task_t *task, int sig) {
@@ -516,6 +542,8 @@ static void user_trap_handler(trap_context_t *ctx) {
                 return;
             proc_exit_group(-SIGSEGV);
         } else if (code == CAUSE_INSN_FAULT || code == CAUSE_LOAD_FAULT || code == CAUSE_STORE_FAULT) {
+            if (arch_handle_user_exception(ctx, code, sepc, stval))
+                return;
             printf("ADE/ALE: pid=%d sepc=0x%lx stval=0x%lx code=%lu\n",
                   cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval, (unsigned long)code);
             uint32_t user_insn;
@@ -527,6 +555,8 @@ static void user_trap_handler(trap_context_t *ctx) {
                 return;
             proc_exit_group(-SIGSEGV);
         } else if (code == CAUSE_ILLEGAL_INSN) {
+            if (arch_handle_user_exception(ctx, code, sepc, stval))
+                return;
             uint32_t user_insn;
             int have_user_insn = fetch_user_insn(cur, sepc, &user_insn);
             printf("SIGILL: pid=%d sepc=0x%lx stval=0x%lx",
@@ -567,6 +597,8 @@ static void user_trap_handler(trap_context_t *ctx) {
                 return;
             proc_exit_group(-SIGTRAP);
         } else {
+            if (arch_handle_user_exception(ctx, code, sepc, stval))
+                return;
             kerr("TRAP EXCEPTION: scause=0x%lx code=%lu sepc=0x%lx stval=0x%lx\n",
                    scause, code, sepc, stval);
             proc_exit_group(-1);

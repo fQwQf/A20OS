@@ -36,4 +36,25 @@
 #define SIGWINCH     28
 #define SIGIO        29
 
+/* si_code values (Linux ABI) */
+#define ILL_ILLOPC    1
+
+#define TRAP_BRKPT    1
+#define TRAP_TRACE    2
+
+#define FPE_INTDIV    1
+#define FPE_INTOVF    2
+#define FPE_FLTDIV    3
+#define FPE_FLTOVF    4
+#define FPE_FLTUND    5
+#define FPE_FLTRES    6
+#define FPE_FLTINV    7
+#define FPE_FLTSUB    8
+
+#define SEGV_MAPERR   1
+#define SEGV_ACCERR   2
+
+#define BUS_ADRALN    1
+#define BUS_ADRERR    2
+
 #endif

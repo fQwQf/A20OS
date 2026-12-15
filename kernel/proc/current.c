@@ -63,6 +63,9 @@ static task_t *proc_switch_complete_locked(unsigned cpu)
     if (!old)
         return 0;
 
+    if (old != proc_idle_task() && old->state == PROC_RUNNING)
+        panic("switch complete: outgoing pid=%d still PROC_RUNNING on cpu=%u",
+              old->pid, cpu);
 #if CONFIG_DEBUG_SCHED_STATE
     if (!old->on_cpu || old->owner_cpu != cpu)
         panic("switch complete: pid=%d on_cpu=%d owner=%u cpu=%u",

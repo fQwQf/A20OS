@@ -40,4 +40,11 @@ void arch_handle_irq(reg_t irq, int from_user);
 /* Architecture-specific cleanup before delivering a user breakpoint. */
 void arch_user_breakpoint(trap_context_t *ctx);
 
+/* Architecture-specific synchronous user exception handling.  Returns nonzero
+ * when the trap was consumed (signal delivered or process terminated). */
+int arch_handle_user_exception(trap_context_t *ctx, reg_t code,
+                               vaddr_t sepc, vaddr_t stval);
+int trap_deliver_user_sync_signal(trap_context_t *ctx, int sig,
+                                  uintptr_t addr, int si_code);
+
 #endif /* _TRAP_H */

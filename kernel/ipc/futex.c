@@ -94,12 +94,11 @@ static wait_queue_t g_futex_buckets[FUTEX_BUCKETS] = {
  * Collect up to @limit matching waiters for a futex keyed in @home, sweeping
  * every other bucket when @may_be_elsewhere.
  *
- * @may_be_elsewhere is set only for a SHARED wake whose own translation of the
- * futex word failed: without a physical key there is no way to know which
- * bucket a peer chose, so the other buckets are the only place it can be.  A
- * wake that did derive the physical key looks in one bucket and stops, and a
- * PRIVATE wake looks in one bucket because both peers share an mm and an
- * address by definition.
+ * @may_be_elsewhere is set for any SHARED (!private) wake or requeue: even when
+ * the waker translates a valid physical key, a concurrent fork()/COW can move
+ * the page between wait and wake so waiters remain hashed in another bucket
+ * (or the waker's own translation may fail).  A PRIVATE wake looks only in
+ * @home because both peers share an mm and an address by definition.
  *
  * Each bucket is locked and released one at a time, so this cannot deadlock
  * against wait_queue_requeue_matching(), which takes two bucket locks in
@@ -114,7 +113,7 @@ static unsigned futex_collect_below(unsigned home, bool may_be_elsewhere,
     unsigned got = wait_queue_collect_matching(&g_futex_buckets[home], match,
                                                arg, limit, reason, wake_q,
                                                &drained);
-    if (got != 0 || !may_be_elsewhere) {
+    if (got >= limit || !may_be_elsewhere) {
         if (complete)
             *complete = drained;
         return got;
@@ -537,7 +536,7 @@ int futex_wake(int *uaddr, int nr, uint32_t bitset, int private)
     uintptr_t pkey = phys;
     mm_struct_t *mm = cur ? cur->mm : NULL;
     unsigned home = a20_futex_bucket_index(vkey, phys);
-    bool may_be_elsewhere = !private && phys == 0;
+    bool may_be_elsewhere = !private;
     futex_wake_arg_t arg = { mm, vkey, pkey, bitset };
 
     int woke = 0;
@@ -597,7 +596,7 @@ int futex_requeue(int *uaddr, int wake_nr, int requeue_nr, int *uaddr2,
         if (want > FUTEX_WAKE_BATCH) want = FUTEX_WAKE_BATCH;
         proc_wake_q_t wake_q;
         proc_wake_q_init(&wake_q);
-        unsigned got = futex_collect_below(b1, !private && phys1 == 0,
+        unsigned got = futex_collect_below(b1, !private,
                                            a20_futex_wake_match, &arg1,
                                            want, PROC_WAKE_EVENT, &wake_q, NULL);
         if (got == 0)
@@ -613,7 +612,7 @@ int futex_requeue(int *uaddr, int wake_nr, int requeue_nr, int *uaddr2,
     futex_requeue_arg_t rarg = { vkey2, pkey2, mm };
     int moved = (int)a20_futex_requeue_transaction(
         b1, b2, &argr, &rarg, (unsigned)requeue_nr,
-        !private && phys1 == 0);
+        !private);
     return done + moved;
 }
 
@@ -949,8 +948,13 @@ int futex_pi_acquire(int *uaddr, int try_only)
         /* Claimed by another task: publish FUTEX_WAITERS and park. */
         if (!(oldv & FUTEX_WAITERS)) {
             int want = oldv | FUTEX_WAITERS;
-            __atomic_compare_exchange_n(word, &oldv, want, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (!__atomic_compare_exchange_n(word, &oldv, want, 0,
+                                             __ATOMIC_ACQ_REL,
+                                             __ATOMIC_ACQUIRE)) {
+                spin_unlock_irqrestore(&q->lock, q_flags);
+                spin_unlock_irqrestore(&t->mm->lock, mm_flags);
+                continue;
+            }
         }
         int wait_val = oldv | FUTEX_WAITERS;
         spin_unlock_irqrestore(&q->lock, q_flags);
@@ -1009,8 +1013,13 @@ int futex_pi_release(int *uaddr)
     /* Clear PI weight donation on unlock. */
     proc_sched_pi_unboost(t);
 
+    /* Because *word was cleared to 0 (dropping FUTEX_WAITERS), waking only
+     * one waiter would let the winner acquire *word = tid (without
+     * FUTEX_WAITERS) and later unlock in userspace fast-path, stranding any
+     * other queued waiters forever. Wake every waiter so contenders re-publish
+     * FUTEX_WAITERS against the next owner. */
     if (had_waiters)
-        futex_wake(uaddr, 1, FUTEX_BITSET_MATCH_ANY, 0);
+        futex_wake(uaddr, INT32_MAX, FUTEX_BITSET_MATCH_ANY, 0);
     return 0;
 }
 

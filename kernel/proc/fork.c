@@ -288,11 +288,16 @@ int a20_clone_init_arch(task_t *t, task_t *parent, uint64_t flags, vaddr_t stack
          * FS base for threads.  The task-struct copies are authoritative:
          * the switch-in TLS restore reads them, and frame slots are rebuilt
          * per trap. */
+        arch_fork_sync_tls(parent);
         t->arch_tls_fs_base = parent->arch_tls_fs_base;
         t->arch_tls_gs_base = parent->arch_tls_gs_base;
         if (flags & CLONE_SETTLS) {
             TRAP_CTX_TP(trap) = tls;
             t->arch_tls_fs_base = tls;
+        }
+        if (!(flags & CLONE_VM)) {
+            t->sigaltstack = parent->sigaltstack;
+            t->sigaltstack.ss_flags &= ~SS_ONSTACK;
         }
         task_context_t *ctx = arch_task_context_base(kstack, ks_top, trap);
         t->first_kernel_entry = (uintptr_t)user_trap_return;

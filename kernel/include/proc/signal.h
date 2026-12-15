@@ -187,6 +187,18 @@ int  sys_sigprocmask_impl(int how, const void *set, void *oldset, size_t sigsets
 
 int64_t sys_rt_sigreturn_impl(trap_context_t *ctx);
 
+static inline int signal_altstack_active(const arch_sigaltstack_t *sas) {
+    return sas &&
+           !(sas->ss_flags & SS_DISABLE) &&
+           (uintptr_t)sas->ss_sp != 0 &&
+           sas->ss_size >= MINSIGSTKSZ;
+}
+
+int signal_on_altstack(const void *task_ptr, uint64_t sp);
+
+int arch_signal_restore_rt_frame(trap_context_t *ctx,
+                                 arch_sig_rt_frame_t *frame);
+
 /*
  * Architecture-specific hook called just before a signal frame is copied to
  * user memory.  The generic code has already filled @frame and computed the

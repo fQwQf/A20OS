@@ -501,6 +501,8 @@ void proc_task_init_detached(task_t *t)
 
 void proc_task_first_entry(void)
 {
+    uint64_t irq_flags = arch_local_irq_save();
+    (void)irq_flags;
     task_t *t = proc_current();
     void (*entry)(void) = t ? (void (*)(void))t->first_kernel_entry : NULL;
 
@@ -509,22 +511,23 @@ void proc_task_first_entry(void)
                t ? t->pid : -1, t ? (void *)t->trap_ctx : NULL, (void *)entry);
 #endif
 
-    if (t)
-        t->first_kernel_entry = 0;
     /* A brand-new task reaches user through this path, not through the
-     * post-__switch continuation, so publish its thread-pointer bases here
-     * as well (no-op on architectures that carry them in registers). */
+     * post-__switch continuation.  Publish its thread-pointer bases and
+     * complete the outgoing switch with interrupts disabled BEFORE clearing
+     * first_kernel_entry: while first_kernel_entry is non-zero, any IRQ that
+     * lands before arch_local_irq_save() cannot preempt via
+     * kernel_preempt_at_irq_return(), and once IRQs are masked no preemption
+     * can call arch_switch_tls_save() over an unrestored MSR_FS_BASE. */
     arch_switch_tls_restore();
     proc_switch_complete();
+    if (t)
+        t->first_kernel_entry = 0;
 #ifndef CONFIG_MCU
     if (t && t->trap_ctx) {
 #ifdef CONFIG_DEBUG_BOOT_TRACE
         arch_debug_dump_user_state();
         dump_user_pt_path(t->pgdir, TRAP_CTX_EPC(t->trap_ctx), "entry");
         dump_user_pt_path(t->pgdir, TRAP_CTX_SP(t->trap_ctx) - 1, "stack");
-#endif
-#ifdef CONFIG_CLUSTER_SSI
-        arch_local_irq_disable();
 #endif
         cluster_ssi_before_user(t->trap_ctx);
         arch_return_to_user(t->trap_ctx);
@@ -539,6 +542,9 @@ void proc_task_first_entry(void)
      * no-interrupt contract, just as syscall dispatch does. */
 #ifndef ARCH_SYSCALL_DISPATCH_NONPREEMPTIBLE
     arch_local_irq_enable();
+#else
+    if (irq_flags)
+        arch_local_irq_enable();
 #endif
     entry();
     proc_exit(0);

@@ -86,16 +86,27 @@ void preempt_enable(void)
     __atomic_fetch_sub(&preempt_slot()->preempt, 1, __ATOMIC_RELEASE);
 }
 
+/* Pin the task to its current CPU while resolving preempt_slot() and reading
+ * its counter; otherwise an IRQ arriving after cpu_current_id() can migrate
+ * the still-preemptible task to another CPU and make this read sample the old
+ * CPU's now-active lock/hardirq state. */
 unsigned preempt_count(void)
 {
-    return __atomic_load_n(&preempt_slot()->preempt, __ATOMIC_ACQUIRE);
+    uint64_t irq_flags = arch_local_irq_save();
+    unsigned count = __atomic_load_n(&preempt_slot()->preempt, __ATOMIC_ACQUIRE);
+    if (irq_flags)
+        arch_local_irq_enable();
+    return count;
 }
 
 int preempt_allowed(void)
 {
+    uint64_t irq_flags = arch_local_irq_save();
     cpu_preempt_state_t *s = preempt_slot();
     unsigned preempt = __atomic_load_n(&s->preempt, __ATOMIC_ACQUIRE);
     unsigned hardirq = __atomic_load_n(&s->hardirq, __ATOMIC_ACQUIRE);
+    if (irq_flags)
+        arch_local_irq_enable();
     return preempt == 0 && hardirq == 0;
 }
 
@@ -111,7 +122,12 @@ void hardirq_exit(void)
 
 int in_hardirq(void)
 {
-    return __atomic_load_n(&preempt_slot()->hardirq, __ATOMIC_ACQUIRE) != 0;
+    uint64_t irq_flags = arch_local_irq_save();
+    int in_irq =
+        __atomic_load_n(&preempt_slot()->hardirq, __ATOMIC_ACQUIRE) != 0;
+    if (irq_flags)
+        arch_local_irq_enable();
+    return in_irq;
 }
 
 #endif /* CONFIG_KERNEL_PREEMPT */

@@ -1,4 +1,5 @@
 #include "core/trace.h"
+#include "core/sync.h"
 #include "proc/proc_internal.h"
 #include "proc/debug.h"
 #include "proc/rseq.h"
@@ -1799,7 +1800,23 @@ int proc_sched_resume_task(task_t *t)
  * publishes a different stack, so whichever task runs next is free to
  * preempt at its own interrupt returns.
  */
-static uint8_t g_irq_return_preempt[CONFIG_NR_CPUS];
+static task_t *g_irq_return_preempt[CONFIG_NR_CPUS];
+
+#ifdef CONFIG_KERNEL_PREEMPT
+static inline void sched_clear_irq_return_preempt(task_t *cur)
+{
+    uint64_t irq_f = arch_local_irq_save();
+    unsigned cur_cpu = cpu_current_id();
+    if (cur_cpu < CONFIG_NR_CPUS) {
+        task_t *expected = cur;
+        (void)__atomic_compare_exchange_n(&g_irq_return_preempt[cur_cpu],
+                                          &expected, NULL, 0,
+                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    if (irq_f)
+        arch_local_irq_enable();
+}
+#endif
 
 void kernel_preempt_at_irq_return(void)
 {
@@ -1829,12 +1846,14 @@ void kernel_preempt_at_irq_return(void)
     if (cur->first_kernel_entry)
         return;
     if (cur->suspend_pending) {
-        if (__atomic_exchange_n(&g_irq_return_preempt[cpu], 1,
-                                __ATOMIC_ACQ_REL))
+        task_t *expected = NULL;
+        if (!__atomic_compare_exchange_n(&g_irq_return_preempt[cpu], &expected,
+                                         cur, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
             return;
         arch_local_irq_enable();
         sched_suspend_current();
-        __atomic_store_n(&g_irq_return_preempt[cpu], 0, __ATOMIC_RELEASE);
+        sched_clear_irq_return_preempt(cur);
         return;
     }
     /*
@@ -1843,15 +1862,20 @@ void kernel_preempt_at_irq_return(void)
      */
     if (proc_runq_load_sum() == 0)
         return;
-    if (__atomic_exchange_n(&g_irq_return_preempt[cpu], 1, __ATOMIC_ACQ_REL))
-        return;
+    {
+        task_t *expected = NULL;
+        if (!__atomic_compare_exchange_n(&g_irq_return_preempt[cpu], &expected,
+                                         cur, 0, __ATOMIC_ACQ_REL,
+                                         __ATOMIC_RELAXED))
+            return;
+    }
     a20_perf_count(A20_PERF_KERNEL_PREEMPTS);
     /* sched()'s slow helpers (bottom halves, zombie reaping, the timer scan)
      * reach code that expects interrupts on, so hand them a CPU with
      * interrupts on rather than resuming into them masked. */
     arch_local_irq_enable();
     proc_yield();
-    __atomic_store_n(&g_irq_return_preempt[cpu], 0, __ATOMIC_RELEASE);
+    sched_clear_irq_return_preempt(cur);
 #endif
 }
 
@@ -2470,8 +2494,10 @@ static task_t *sched_runq_steal_locked(proc_runq_t *lrq, unsigned local)
             continue;
         }
         task_t *t = rrq->eevdf_last;
-        if (!t || t->state != PROC_READY || !t->on_rq || !t->kstack ||
-            t->cg_throttled ||
+        if (!t || t->state != PROC_READY || !t->on_rq ||
+            __atomic_load_n(&t->on_cpu, __ATOMIC_RELAXED) ||
+            __atomic_load_n(&t->dispatching, __ATOMIC_RELAXED) ||
+            !t->kstack || t->cg_throttled ||
             !(sched_task_cpu_mask(t) & (1U << local))) {
             spin_unlock_irqrestore(&rrq->lock, rrf);
             continue;
@@ -2745,9 +2771,62 @@ void sched_reap_zombies(void)
     } while (count == (int)(sizeof(to_reap) / sizeof(to_reap[0])));
 }
 
+#ifndef CONFIG_MCU
+static wait_queue_t g_zombie_reaper_wq = WAIT_QUEUE_INIT;
+static int g_zombie_reaper_started;
+
+static void sched_zombie_reaper_thread(void)
+{
+    proc_set_name(proc_current(), "reaper");
+    for (;;) {
+        if (__atomic_exchange_n(&sched_zombies_pending, 0, __ATOMIC_ACQ_REL)) {
+            sched_reap_zombies();
+            continue;
+        }
+        proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
+        if (!token.task) {
+            proc_yield();
+            continue;
+        }
+        wait_queue_entry_t entry = {0};
+        uint64_t wqf = spin_lock_irqsave(&g_zombie_reaper_wq.lock);
+        bool linked =
+            !__atomic_load_n(&sched_zombies_pending, __ATOMIC_ACQUIRE) &&
+            wait_queue_link_locked(&g_zombie_reaper_wq, &entry, token, 0);
+        spin_unlock_irqrestore(&g_zombie_reaper_wq.lock, wqf);
+        if (linked)
+            (void)proc_park_commit(token);
+        else
+            (void)proc_park_cancel(token);
+        wait_queue_unlink(&g_zombie_reaper_wq, &entry);
+        proc_park_finish(token);
+    }
+}
+
+void proc_sched_reaper_init(void)
+{
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_zombie_reaper_started, &expected, 1, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    if (proc_alloc_detached(sched_zombie_reaper_thread) < 0)
+        panic("proc: failed to spawn zombie reaper");
+    if (__atomic_load_n(&sched_zombies_pending, __ATOMIC_ACQUIRE))
+        wait_queue_wake_all(&g_zombie_reaper_wq, 0, PROC_WAKE_EVENT);
+}
+#else
+void proc_sched_reaper_init(void)
+{
+}
+#endif
+
 void proc_sched_note_zombie(void)
 {
     __atomic_store_n(&sched_zombies_pending, 1, __ATOMIC_RELEASE);
+#ifndef CONFIG_MCU
+    if (__atomic_load_n(&g_zombie_reaper_started, __ATOMIC_ACQUIRE))
+        wait_queue_wake_all(&g_zombie_reaper_wq, 0, PROC_WAKE_EVENT);
+#endif
 }
 
 /*
@@ -2787,6 +2866,12 @@ static void context_switch_locked(task_t *next) {
 
     if (!next || !next->kstack)
         return;
+
+    /* Direct context_switch() callers (such as park.c donation) can enter with
+     * local IRQs enabled.  Keep interrupts masked across the entire switch,
+     * TLS save/restore, and switch completion so an incoming task can never be
+     * preempted between __switch() and arch_switch_tls_restore(). */
+    uint64_t switch_irq_flags = arch_local_irq_save();
 
     /*
      * The resumed task executes its first instruction with sp = the saved
@@ -2886,6 +2971,8 @@ static void context_switch_locked(task_t *next) {
         spin_unlock_irqrestore(&next->park_lock, nf);
         if (had_dispatch_ref)
             proc_put(next);
+        if (switch_irq_flags)
+            arch_local_irq_enable();
         return;
     }
 #if CONFIG_DEBUG_SCHED_STATE
@@ -2953,18 +3040,24 @@ static void context_switch_locked(task_t *next) {
         arch_set_task_pointer(old);
     if (prev && prev->trap_ctx)
         ARCH_TRAP_FAST_RETURN_DISARM(prev->trap_ctx);
+    arch_switch_tls_save(prev);
     ARCH_SCHED_SWITCH(next);
     /* The outgoing task's IRQ-return window ends with its stack; see
      * IRQ_RETURN_PREEMPT_WINDOW.  Clearing here (before the switch) means the
      * incoming task resumes with a clean flag on this CPU. */
     if (cpu < CONFIG_NR_CPUS)
-        __atomic_store_n(&g_irq_return_preempt[cpu], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_irq_return_preempt[cpu], NULL, __ATOMIC_RELEASE);
     __switch(next->kstack);
     /* Running as the incoming task now.  x86_64 keeps the user's FS/GS bases
      * out of the syscall path entirely, so the switch-in is the one place that
-     * republishes them (no-op on architectures that carry current in tp). */
+     * republishes them (no-op on architectures that carry current in tp).
+     * Keep interrupts masked across TLS restore and switch completion, then
+     * restore the IRQ state this stack entered context_switch_locked() with. */
+    arch_local_irq_disable();
     arch_switch_tls_restore();
     proc_switch_complete();
+    if (switch_irq_flags)
+        arch_local_irq_enable();
 }
 
 void context_switch(task_t *next) {
@@ -3027,11 +3120,14 @@ void sched(void) {
      * This replaces the old generic block/network polling hot path. */
     kernel_progress_run_bottom_halves();
 
-    /* Thread-heavy workloads can keep waking a parent before idle runs.  Reap
-     * older auto-reap zombies here, but never the current task: an exiting
-     * current task is still running on its own kernel stack until switch-out. */
+#ifdef CONFIG_MCU
+    /* MCU profiles stub out blocking VFS/MM/driver teardown and run
+     * constrained-SRAM builds without a dedicated reaper kthread. Non-MCU
+     * kernels offload zombie reaping to sched_zombie_reaper_thread() so
+     * sched() never executes blocking mutex_lock/vfs_close/mm_destroy. */
     if (__atomic_exchange_n(&sched_zombies_pending, 0, __ATOMIC_ACQ_REL))
         sched_reap_zombies();
+#endif
 
     /* Timer scanning: only scan when a deadline has actually been reached,
      * avoiding O(n) traversal on every sched() call. */
@@ -3083,7 +3179,10 @@ void sched(void) {
      * current first so an empty pick still acquires its park_lock; the helper
      * itself orders two non-NULL tasks by address. */
     proc_lock_two_tasks(current, picked, &cf, &nf);
-    if (current_throttled && current && current->state == PROC_RUNNING)
+    if ((current_throttled ||
+         (current && current != proc_idle_task() &&
+          current->affinity_migrate_pending)) &&
+        current && current->state == PROC_RUNNING)
         current->state = PROC_READY;
     if (next) {
         /* The picked task must still be publishable: a wake, exit or stop
@@ -3115,6 +3214,10 @@ void sched(void) {
     if (next)
         proc_sched_assert_task_locked(next);
     if (next) {
+        if (current && current != proc_idle_task() &&
+            current->state == PROC_RUNNING)
+            panic("sched: outgoing pid=%d still PROC_RUNNING before switch",
+                  current->pid);
         next->exec_start = now;
         next->eevdf_last_account = now;
         proc_unlock_two_tasks(current, picked, cf, nf);
@@ -3225,7 +3328,9 @@ void proc_yield_user(void)
                 !cur->affinity_migrate_pending && !cur->suspend_pending &&
                 !cur->cg_throttled &&
                 !__atomic_load_n(&sched_cpu[cpu].need_resched, __ATOMIC_ACQUIRE) &&
+#ifdef CONFIG_MCU
                 !__atomic_load_n(&sched_zombies_pending, __ATOMIC_ACQUIRE) &&
+#endif
                 proc_runq_load_sum() == 0 && !kernel_progress_work_pending();
     spin_unlock_irqrestore(&cur->park_lock, flags);
     if (!keep)
