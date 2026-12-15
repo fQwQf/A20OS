@@ -1,0 +1,26 @@
+# a20-fex-wine — Official FEX-Emu ARM64EC & WoW64 PE DLLs for AArch64 Wine
+#
+# Staged from official FEX-Emu PPA (fex-emu-wine) via tools/packaging/fetch_fex.py.
+# Provides libarm64ecfex.dll (x86_64 -> ARM64EC JIT) and libwow64fex.dll
+# (x86-32 -> ARM64 WoW64 JIT) as pure Windows PE DLLs with zero glibc dependency.
+
+[package]
+name = "a20-fex-wine"
+version = "2612.1"
+release = 0
+description = "FEX-Emu ARM64EC and WoW64 x86 emulation PE DLLs for aarch64 Wine"
+url = "https://github.com/FEX-Emu/FEX"
+license = "MIT"
+maintainer = "A20OS developers"
+archs = ["aarch64"]
+depends = [
+  "a20-wine",
+]
+
+[vars]
+fex_staging = "{repo}/build/fex-wine-staging-{arch}"
+
+[[files]]
+src = "{fex_staging}/**"
+dest = "/"
+exclude = [".fex-stage.stamp", ".fex.lock", "manifest.json"]

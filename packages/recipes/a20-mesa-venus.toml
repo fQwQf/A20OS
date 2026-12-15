@@ -1,0 +1,36 @@
+# a20-mesa-venus — Mesa 25.2.7 VirtIO-GPU Venus Vulkan ICD (x86_64 & aarch64)
+#
+# Built from Mesa 25.2.7 against Alpine 3.23 via tools/packaging/build_mesa_venus.py
+# because Alpine 3.23's stock mesa package omits -Dvulkan-drivers=virtio.
+
+[package]
+name = "a20-mesa-venus"
+version = "25.2.7"
+release = 0
+description = "Mesa VirtIO-GPU Venus Vulkan ICD (libvulkan_virtio.so)"
+url = "https://www.mesa3d.org"
+license = "MIT"
+maintainer = "A20OS developers"
+archs = ["x86_64", "aarch64"]
+depends = [
+  "musl",
+  "libdrm",
+  "expat",
+  "zlib",
+  "zstd-libs",
+  "wayland-libs-client",
+  "libxcb",
+  "libx11",
+  "libxshmfence",
+  "eudev-libs",
+  "libgcc",
+  "vulkan-loader",
+]
+
+[vars]
+venus_staging = "{repo}/build/mesa-venus-staging-{arch}"
+
+[[files]]
+src = "{venus_staging}/**"
+dest = "/"
+exclude = [".mesa-venus-build.stamp", "manifest.json", "build.log", "build-packages.txt"]

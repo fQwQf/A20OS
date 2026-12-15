@@ -1,0 +1,22 @@
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -35,7 +35,7 @@
+ 
+ [PreInstall.ntarm64]
+ WineFakeDlls=FakeDllsPreInstall
+-AddReg=Wow64
++AddReg=Wow64,Wow64Fex
+ 
+ [PreInstall.Services]
+ AddService=MountMgr,0x800,MountMgrService
+@@ -1126,6 +1126,10 @@
+ HKLM,%Control%\Windows,"CSDVersion",0x10003,0
+ HKLM,%Control%\Session Manager\Environment,"OS",2,"Windows_NT"
+ 
++[Wow64Fex]
++HKLM,Software\Microsoft\Wow64\amd64,,2,"libarm64ecfex.dll"
++HKLM,Software\Microsoft\Wow64\x86,,2,"libwow64fex.dll"
++
+ [Wow64]
+ ; Wow6432Node symlinks
+ HKLM,Software\Classes\Wow6432Node\AppId,"SymbolicLinkValue",0x60000,"\Registry\Machine\Software\Classes\AppId"

@@ -1,0 +1,38 @@
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -26,6 +26,8 @@
+ #include <assert.h>
+ #include <pthread.h>
+ #include <dlfcn.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -961,6 +963,8 @@
+     EGLDeviceEXT *devices = NULL;
+     struct egl_platform *egl;
+     const char *extensions;
++    const char *force_sw = getenv( "LIBGL_ALWAYS_SOFTWARE" );
++    BOOL sw_only = force_sw && force_sw[0] && strcmp( force_sw, "0" ) && strcmp( force_sw, "false" );
+     EGLint i, count;
+ 
+     if (!(extensions = funcs->p_eglQueryString( EGL_NO_DISPLAY, EGL_EXTENSIONS ))) return;
+@@ -987,6 +991,17 @@
+ 
+     for (i = 0, egl = devices_egl; i < count; i++)
+     {
++        if (sw_only && devices[i] != display_egl.device)
++        {
++            const char *dev_exts = funcs->p_eglQueryDeviceStringEXT( devices[i], EGL_EXTENSIONS );
++            if (!dev_exts || (!has_extension( dev_exts, "EGL_MESA_device_software" ) &&
++                              !has_extension( dev_exts, "EGL_EXT_device_software" )))
++            {
++                TRACE( "Skipping non-software EGL device %p under LIBGL_ALWAYS_SOFTWARE\n", devices[i] );
++                continue;
++            }
++        }
++        memset( egl, 0, sizeof(*egl) );
+         TRACE( "Initializing EGL device %p\n", devices[i] );
+         egl->type = EGL_PLATFORM_DEVICE_EXT;
+         egl->native_display = devices[i];

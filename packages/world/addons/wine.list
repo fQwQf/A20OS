@@ -1,0 +1,40 @@
+# Optional Wine gaming & Windows compatibility addon for the XFCE desktop.
+# Enabled explicitly via `WITH_WINE=1` or `tools/a20 run xfce-<arch> --with-wine`.
+# Never included in default XFCE images.
+
+[x86_64,aarch64] a20-wine
+[x86_64,aarch64] a20-mesa-venus
+[x86_64,aarch64] a20-dxvk
+[aarch64] a20-fex-wine
+
+# Shell & launcher helpers
+bash
+file
+procps
+font-liberation
+
+# X11 / winex11.drv, Vulkan, Audio & SDL2 runtime closure
+libx11
+libxext
+libxi
+libxrandr
+libxcursor
+libxrender
+libxxf86vm
+libxfixes
+libxinerama
+libxcomposite
+libxkbcommon
+alsa-lib
+alsa-utils
+alsa-plugins-pulse
+pulseaudio-alsa
+pulseaudio-utils
+faudio
+vulkan-loader
+vulkan-tools
+sdl2
+libusb
+xwininfo
+xprop
+xdotool

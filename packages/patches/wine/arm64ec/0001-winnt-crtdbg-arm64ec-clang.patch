@@ -1,0 +1,114 @@
+From: A20OS Developers <dev@a20os.local>
+Subject: [PATCH] arm64ec: guard remaining x86 inline assembly against __arm64ec__ under Clang
+
+Newer llvm-mingw Clang toolchains define __x86_64__ alongside __arm64ec__
+(while reporting __GNUC__ == 4, __GNUC_MINOR__ == 2), causing winnt.h,
+crtdbg.h, tomcrypt, and win32u to select x86 inline assembly (`lock; xchgl`,
+`int $0x29`, `int $0x3`, `rol/ror`, `rep stosl`) and x86 TSO-only fences
+instead of AArch64 builtins / `brk #0xf003` / acquire-release barriers.
+
+Guard those locations with `!defined(__arm64ec__)` (and disable x86 ASM/BSWAP
+in tomcrypt under `__arm64ec__`).
+
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -7307,7 +7307,7 @@
+ static FORCEINLINE LONG WINAPI InterlockedExchange( LONG volatile *dest, LONG val )
+ {
+     LONG ret;
+-#if (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 7))
++#if (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 7)) || defined(__clang__)
+     ret = __atomic_exchange_n( dest, val, __ATOMIC_SEQ_CST );
+ #elif defined(__i386__) || defined(__x86_64__)
+     __asm__ __volatile__( "lock; xchgl %0,(%1)"
+@@ -7366,7 +7366,7 @@
+ static FORCEINLINE void * WINAPI InterlockedExchangePointer( void * volatile *dest, void *val )
+ {
+     void *ret;
+-#if (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 7))
++#if (__GNUC__ > 4) || ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 7)) || defined(__clang__)
+     ret = __atomic_exchange_n( dest, val, __ATOMIC_SEQ_CST );
+ #elif defined(__x86_64__)
+     __asm__ __volatile__( "lock; xchgq %0,(%1)" : "=r" (ret) :"r" (dest), "0" (val) : "memory" );
+@@ -7403,7 +7403,7 @@
+     return InterlockedExchangeAdd64( dest, -1 ) - 1;
+ }
+ 
+-#if defined(__x86_64__) || defined(__i386__)
++#if (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__)
+ /* On x86, Support old GCC with either no or buggy (GCC BZ#81316) __atomic_* support */
+ #define __WINE_ATOMIC_LOAD_ACQUIRE(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); __asm__ __volatile__( "" ::: "memory" ); } while (0)
+ #define __WINE_ATOMIC_LOAD_RELAXED(ptr, ret) do { C_ASSERT(sizeof(*(ptr)) <= sizeof(void *)); *(ret) = *(ptr); } while (0)
+@@ -7482,9 +7482,9 @@
+ 
+ static FORCEINLINE DECLSPEC_NORETURN void __fastfail(unsigned int code)
+ {
+-#if defined(__x86_64__) || defined(__i386__)
++#if (defined(__x86_64__) && !defined(__arm64ec__)) || defined(__i386__)
+     for (;;) __asm__ __volatile__( "int $0x29" :: "c" ((ULONG_PTR)code) : "memory" );
+-#elif defined(__aarch64__)
++#elif defined(__aarch64__) || defined(__arm64ec__)
+     register ULONG_PTR val __asm__("x0") = code;
+     for (;;) __asm__ __volatile__( "brk #0xf003" :: "r" (val) : "memory" );
+ #elif defined(__arm__)
+--- a/include/msvcrt/crtdbg.h
++++ b/include/msvcrt/crtdbg.h
+@@ -72,7 +72,7 @@
+ #define _ASSERTE(expr)                  assert(expr)
+ #if defined(_MSC_VER)
+ #define _CrtDbgBreak()                  __debugbreak()
+-#elif defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
++#elif defined(__GNUC__) && (defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__)))
+ #define _CrtDbgBreak()                  __asm__ ("\tint $0x3\n")
+ #else
+ #define _CrtDbgBreak()                  ((void)0)
+--- a/libs/tomcrypt/src/headers/tomcrypt_custom.h
++++ b/libs/tomcrypt/src/headers/tomcrypt_custom.h
+@@ -148,12 +148,15 @@
+ #define LTC_NO_FILE
+ 
+ /* disable all forms of ASM */
+-/* #define LTC_NO_ASM */
++#ifdef __arm64ec__
++#define LTC_NO_ASM
++#define LTC_NO_BSWAP
++#endif
+ 
+ /* disable FAST mode */
+ /* #define LTC_NO_FAST */
+ 
+ /* disable BSWAP on x86 */
+ /* #define LTC_NO_BSWAP */
+ 
+ /* ---> math provider? <--- */
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -246,7 +246,7 @@
+ 
+ static inline void memset_32( DWORD *start, DWORD val, DWORD size )
+ {
+-#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
++#if defined(__GNUC__) && (defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__)))
+     DWORD dummy;
+     __asm__ __volatile__( "cld; rep; stosl"
+                           : "=c" (dummy), "=D" (dummy)
+@@ -258,7 +258,7 @@
+ 
+ static inline void memset_16( WORD *start, WORD val, DWORD size )
+ {
+-#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
++#if defined(__GNUC__) && (defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__)))
+     DWORD dummy;
+     __asm__ __volatile__( "cld; rep; stosw"
+                           : "=c" (dummy), "=D" (dummy)
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -226,7 +226,7 @@
+ };
+ #define OBJECT_LOCK_INIT {0}
+ 
+-#if defined(__i386__) || defined(__x86_64__)
++#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+ /* this prevents compilers from incorrectly reordering non-volatile reads (e.g., memcpy) from shared memory */
+ #define __SHARED_READ_FENCE do { __asm__ __volatile__( "" ::: "memory" ); } while (0)
+ #else

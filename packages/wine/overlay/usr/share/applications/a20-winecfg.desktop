@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wine Configuration
+Comment=Configure A20OS Wine prefix, graphics, and audio
+TryExec=/usr/bin/wine
+Exec=/usr/local/bin/a20-wine winecfg
+Icon=preferences-system
+Categories=Settings;System;
+Terminal=false
+StartupNotify=true

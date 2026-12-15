@@ -1,0 +1,10 @@
+# On-demand PulseAudio configuration launched by /usr/local/bin/a20-wine.
+# Uses ALSA hw:0,0 when an audio device is attached and falls back cleanly
+# to a null sink on headless hosts without audio hardware.
+.nofail
+load-module module-alsa-sink device=hw:0,0 mmap=0 tsched=0 rate=48000 channels=2 format=s16le
+.fail
+load-module module-null-sink sink_name=a20_null sink_properties=device.description=Null_Output
+load-module module-native-protocol-unix auth-anonymous=1
+.nofail
+set-default-sink alsa_output.hw_0_0

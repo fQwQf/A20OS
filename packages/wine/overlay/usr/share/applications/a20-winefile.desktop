@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wine File Manager
+Comment=Browse and launch Windows applications and games in A20OS Wine
+TryExec=/usr/bin/wine
+Exec=/usr/local/bin/a20-wine winefile
+Icon=system-file-manager
+Categories=Game;Utility;
+Terminal=false
+StartupNotify=true

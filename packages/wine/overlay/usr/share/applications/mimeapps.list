@@ -1,0 +1,11 @@
+[Default Applications]
+application/x-ms-dos-executable=a20-wine.desktop
+application/x-dosexec=a20-wine.desktop
+application/x-msdownload=a20-wine.desktop
+application/vnd.microsoft.portable-executable=a20-wine.desktop
+
+[Added Associations]
+application/x-ms-dos-executable=a20-wine.desktop;
+application/x-dosexec=a20-wine.desktop;
+application/x-msdownload=a20-wine.desktop;
+application/vnd.microsoft.portable-executable=a20-wine.desktop;

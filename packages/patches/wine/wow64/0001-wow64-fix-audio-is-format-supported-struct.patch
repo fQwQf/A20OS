@@ -1,0 +1,30 @@
+From: A20OS Developers <dev@a20os.local>
+Subject: [PATCH] winepulse/winealsa: drop stale fmt_out field in wow64 is_format_supported thunk
+
+struct is_format_supported_params in dlls/mmdevapi/unixlib.h no longer has a
+fmt_out member (only device, flow, share, fmt_in, result — 20 bytes on i386).
+Leaving PTR32 fmt_out in pulse_wow64_is_format_supported and
+alsa_wow64_is_format_supported shifts params32->result to offset 20, leaving
+the caller's result uninitialized and clobbering the saved %ebx register on
+the 32-bit stack inside client_IsFormatSupported() / WINMM_GetSupportedFormats().
+
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -2713,7 +2713,6 @@ static NTSTATUS pulse_wow64_is_format_supported(void *args)
+         EDataFlow flow;
+         AUDCLNT_SHAREMODE share;
+         PTR32 fmt_in;
+-        PTR32 fmt_out;
+         HRESULT result;
+     } *params32 = args;
+     struct is_format_supported_params params =
+--- a/dlls/winealsa.drv/alsa.c
++++ b/dlls/winealsa.drv/alsa.c
+@@ -2610,7 +2610,6 @@ static NTSTATUS alsa_wow64_is_format_supported(void *args)
+         EDataFlow flow;
+         AUDCLNT_SHAREMODE share;
+         PTR32 fmt_in;
+-        PTR32 fmt_out;
+         HRESULT result;
+     } *params32 = args;
+     struct is_format_supported_params params =

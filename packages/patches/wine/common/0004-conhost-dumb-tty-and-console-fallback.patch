@@ -1,0 +1,214 @@
+--- a/dlls/kernelbase/console.c
++++ b/dlls/kernelbase/console.c
+@@ -2347,22 +2347,24 @@
+     if (params->ConsoleHandle == CONSOLE_HANDLE_SHELL)
+     {
+         HANDLE tty_in = NULL, tty_out = NULL, process = NULL;
++        HANDLE orig_in = params->hStdInput;
++        HANDLE orig_out = params->hStdOutput;
++        HANDLE orig_err = params->hStdError;
+         COORD size;
+ 
+-        if (is_tty_handle( params->hStdInput ))
++        if (is_tty_handle( orig_in ))
+         {
+-            tty_in = params->hStdInput;
++            tty_in = orig_in;
+             params->hStdInput = NULL;
+         }
+-        if (is_tty_handle( params->hStdOutput ))
++        if (is_tty_handle( orig_out ))
+         {
+-            tty_out = params->hStdOutput;
++            tty_out = orig_out;
+             params->hStdOutput = NULL;
+         }
+-        if (is_tty_handle( params->hStdError ))
++        if (is_tty_handle( orig_err ))
+         {
+-            if (tty_out) CloseHandle( params->hStdError );
+-            else tty_out = params->hStdError;
++            if (!tty_out) tty_out = orig_err;
+             params->hStdError = NULL;
+         }
+ 
+@@ -2370,15 +2372,24 @@
+         size.Y = params->dwYCountChars;
+         TRACE( "creating unix console (size %u %u)\n", size.X, size.Y );
+         params->ConsoleHandle = create_pseudo_console( size, tty_in, tty_out, NULL, 0, &process );
+-        CloseHandle( process );
+-        CloseHandle( tty_in );
+-        CloseHandle( tty_out );
++        if (process) CloseHandle( process );
+ 
+         if (params->ConsoleHandle && create_console_connection( params->ConsoleHandle ))
+         {
++            if (is_tty_handle( orig_err ) && orig_err != tty_out) CloseHandle( orig_err );
++            if (tty_in) CloseHandle( tty_in );
++            if (tty_out) CloseHandle( tty_out );
+             init_console_std_handles( FALSE );
+             console_flags = 0;
+         }
++        else
++        {
++            if (params->ConsoleHandle) CloseHandle( params->ConsoleHandle );
++            params->ConsoleHandle = CONSOLE_HANDLE_SHELL_NO_WINDOW;
++            params->hStdInput = is_tty_handle( orig_in ) ? (HANDLE)((UINT_PTR)orig_in & ~(UINT_PTR)3) : orig_in;
++            params->hStdOutput = is_tty_handle( orig_out ) ? (HANDLE)((UINT_PTR)orig_out & ~(UINT_PTR)3) : orig_out;
++            params->hStdError = is_tty_handle( orig_err ) ? (HANDLE)((UINT_PTR)orig_err & ~(UINT_PTR)3) : orig_err;
++        }
+     }
+     else if (params->ConsoleHandle == CONSOLE_HANDLE_ALLOC ||
+              params->ConsoleHandle == CONSOLE_HANDLE_ALLOC_NO_WINDOW)
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -196,6 +196,11 @@
+ 
+ static void hide_tty_cursor( struct console *console )
+ {
++    if (console->is_dumb)
++    {
++        console->tty_cursor_visible = FALSE;
++        return;
++    }
+     if (console->tty_cursor_visible)
+     {
+         tty_write(  console, "\x1b[?25l", 6 );
+@@ -230,8 +235,53 @@
+             if (console->tty_cursor_x == x) return;
+         }
+         if (x + 1 == console->tty_cursor_x) strcpy( buf, "\b" );
+-        else if (x > console->tty_cursor_x) sprintf( buf, "\x1b[%uC", x - console->tty_cursor_x );
+-        else sprintf( buf, "\x1b[%uD", console->tty_cursor_x - x );
++        else if (x > console->tty_cursor_x)
++        {
++            if (console->is_dumb)
++            {
++                while (console->tty_cursor_x < x)
++                {
++                    tty_write( console, " ", 1 );
++                    console->tty_cursor_x++;
++                }
++                return;
++            }
++            sprintf( buf, "\x1b[%uC", x - console->tty_cursor_x );
++        }
++        else
++        {
++            if (console->is_dumb)
++            {
++                while (console->tty_cursor_x > x)
++                {
++                    tty_write( console, "\b", 1 );
++                    console->tty_cursor_x--;
++                }
++                return;
++            }
++            sprintf( buf, "\x1b[%uD", console->tty_cursor_x - x );
++        }
++    }
++    else if (console->is_dumb)
++    {
++        while (console->tty_cursor_y < y)
++        {
++            tty_write( console, "\r\n", 2 );
++            console->tty_cursor_x = 0;
++            console->tty_cursor_y++;
++        }
++        if (console->tty_cursor_y > y)
++        {
++            if (console->tty_cursor_x) tty_write( console, "\r", 1 );
++            console->tty_cursor_x = 0;
++            console->tty_cursor_y = y;
++        }
++        while (console->tty_cursor_x < x)
++        {
++            tty_write( console, " ", 1 );
++            console->tty_cursor_x++;
++        }
++        return;
+     }
+     else if (x || y)
+     {
+@@ -248,9 +298,12 @@
+ {
+     if (y < console->tty_cursor_y)
+     {
+-        char buf[64];
+-        sprintf( buf, "\x1b[%uA", console->tty_cursor_y - y );
+-        tty_write( console, buf, strlen(buf) );
++        if (!console->is_dumb)
++        {
++            char buf[64];
++            sprintf( buf, "\x1b[%uA", console->tty_cursor_y - y );
++            tty_write( console, buf, strlen(buf) );
++        }
+         console->tty_cursor_y = y;
+     }
+     else
+@@ -269,6 +322,12 @@
+ {
+     char buf[8];
+ 
++    if (console->is_dumb)
++    {
++        console->tty_attr = attr;
++        return;
++    }
++
+     if ((attr & 0x0f) != (console->tty_attr & 0x0f))
+     {
+         if ((attr & 0x0f) != 7)
+@@ -307,7 +366,8 @@
+         set_tty_cursor( console, get_bounded_cursor_x( console->active ), console->active->cursor_y );
+         if (!console->tty_cursor_visible)
+         {
+-            tty_write( console, "\x1b[?25h", 6 ); /* show cursor */
++            if (!console->is_dumb)
++                tty_write( console, "\x1b[?25h", 6 ); /* show cursor */
+             console->tty_cursor_visible = TRUE;
+         }
+     }
+@@ -383,7 +443,7 @@
+             ch = &screen_buffer->data[(y + 1) * screen_buffer->width - trailing_spaces - 1];
+             if (ch->ch != ' ' || ch->attr != 7) break;
+         }
+-        if (trailing_spaces < 4) trailing_spaces = 0;
++        if (trailing_spaces < 4 || screen_buffer->console->is_dumb) trailing_spaces = 0;
+ 
+         for (x = rect->left; x <= rect->right; x++)
+         {
+@@ -2540,7 +2600,7 @@
+         return STATUS_NO_MEMORY;
+     }
+ 
+-    if (console->tty_output)
++    if (console->tty_output && !console->is_dumb)
+     {
+         size_t len;
+         char *vt;
+@@ -3062,6 +3122,14 @@
+     if (!width)  width = 80;
+     if (!height) height = 150;
+ 
++    if (console.is_unix)
++    {
++        WCHAR term[32];
++        DWORD len = GetEnvironmentVariableW( L"TERM", term, ARRAY_SIZE(term) );
++        if (!len || (len < ARRAY_SIZE(term) && !wcscmp( term, L"dumb" )))
++            console.is_dumb = 1;
++    }
++
+     if (!(console.active = create_screen_buffer( &console, 1, width, height ))) return 1;
+     if (headless)
+     {
+--- a/programs/conhost/conhost.h
++++ b/programs/conhost/conhost.h
+@@ -78,6 +78,7 @@
+     unsigned int           mode;                /* input mode */
+     struct screen_buffer  *active;              /* active screen buffer */
+     int                    is_unix;             /* UNIX terminal mode */
++    int                    is_dumb;             /* dumb UNIX terminal (no ANSI escapes) */
+     int                    use_relative_cursor; /* use relative cursor positioning */
+     int                    no_window;           /* don't create console window */
+     INPUT_RECORD          *records;             /* input records */
