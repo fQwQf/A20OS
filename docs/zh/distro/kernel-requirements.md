@@ -24,6 +24,7 @@ sysfs 是精简实现（`kernel/fs/sysfs.c`），但发行版需要的东西都�
 - `/sys/class/input/event0` / `event1`，含 `dev`、`uevent`、`subsystem` 符号链接；
 - `/sys/dev/char/<maj>:<min>`：libdrm 用它识别 DRM 设备，**它同时响应 `readlink()` 返回 class 路径**（保持目录结构供 libdrm 走 `device/drm` 子路径）。libudev 的 `udev_device_new_from_devnum()` 解析这个链接后得到与 `/sys/class` 枚举一致的 syspath。libinput 打开设备时会逐字节比较两个 syspath，不一致就拒收设备。
 - `/sys/devices/virtual/<subsys>/<name>`：udev 收到 uevent 后按 DEVPATH 来这里找设备。
+- `/sys/devices/system/cpu/`：`online`/`present`/`possible`、合成单封装拓扑 `cpuN/topology/*` 与 AArch64 逐核采集的 `cpuN/regs/identification/midr_el1`，供 Wine/FEX 等多核逻辑处理器与 CPU 型号识别路径查询。
 
 设备热插拔走 netlink KOBJECT_UEVENT（`kernel/net/control/socket_netlink.c` + `kernel/drivers/core/driver_class.c`）：设备发布时广播 add uevent；udevd 的 netlink socket bind 时把当前设备集重放一遍；sysfs 的 uevent 文件做成可写，让 `udevadm trigger` 的冷插拔路径能走通。**每条 uevent 带全局递增的 `SEQNUM=`**。eudev 的事件队列用 seqnum 判断事件间依赖，缺了它所有事件 seqnum 都为 0，第一个事件会被误判为 busy、worker 永不 spawn。调试时在串口里能看到的 `[UEVENT] add input/event0 -> delivered=1` 就是这条广播的痕迹。
 
@@ -43,4 +44,6 @@ wlroots 探测显卡的流程极其严格，下面每一条都是实测中卡过
 ## 其它零零碎碎
 
 - `PR_SET_PDEATHSIG` / `PR_GET_PDEATHSIG`（elogind 需要，`kernel/abi/linux/sys_proc.c`、`kernel/proc/exit.c`）。
+- `/dev/ntsync`（`kernel/fs/ntsync.c`）：跨架构 Linux 6.14+ NT 同步原语设备，供可选 Wine 路径使用。
+- AArch64 `HWCAP_CPUID` 与对齐信号（`kernel/arch/aarch64/trap/irqchip.c`）：仿真 EL0 `MRS` 读取只读 `ID_AA64*`/`CTR_EL0` 寄存器，并对 ARMv8 对齐异常投递 `SIGBUS`（`BUS_ADRALN`）。
 - cgroup：elogind 想挂 `/sys/fs/cgroup`，内核目前没有，挂载失败但非致命。

@@ -60,3 +60,9 @@ Firefox 151.0.3 的 HTTP/HTTPS DOM、Bing 首页/搜索（10 条结果）、刷�
 Marionette 默认推荐的 `focusmanager.testmode=true` 会跳过正常的原生窗口焦点，不能用于直接判断真实 Wayland 键盘/IME 输入。公共浏览器探针在临时 profile 的 user.js 显式设置 false；不要把自动化推荐偏好带入生产用户 profile。默认 profile 的显式观察模式仍由调用者负责准备。
 
 本轮使用原版 Firefox 151.0.3 与 GTK Wayland 输入路径，真实鼠标点击、英文 `a20`、 Rime 拼音输入 `你好`、HTTP/HTTPS、标签页/刷新和浏览器正常退出均通过。`build/evidence/v1-closeout-20261116/desktop-current/firefox-focus-verified/report.json`为 PASS，77.723 秒；自然 OpenRC 关机及 ext4/FAT 只读检查均为 0，截图与页面值一致。候选 IBus GTK 启动器未解决中文输入，已撤掉；生产 overlay 没有更改输入法选择。本轮 Minecraft 的实际保存/冷启动重载和 ALSA 播放已另有新证据，旧节中的快照、 No Output 限制只描述当时运行；当前范围见[客户端组件](minecraft-components.md)。
+
+## VirtIO-Input 字节配置读取与 `virtio-tablet` 绝对坐标鼠标
+
+`kernel/drivers/input/virtio_input.c` 原先按 32 位字读取 `virtio_input_config`。对于非 4 字节对齐的 `EV_KEY` 位图（`virtio-mouse` / `virtio-tablet` 长度为 43 字节，加上 8 字节头后总长为 51 字节），越界 32 位读取会在 QEMU PCI 配置空间返回 `0xFFFFFFFF`，误报 `BTN_TOOL_PEN` / `BTN_STYLUS` 位，导致 `eudev` 将 `virtio-tablet` 误判为手写笔而非普通鼠标。
+
+现已在 `virtio_transport_t` 增加字节级 `read8`/`write8` 接口，按 VirtIO 1.2 §5.8.4 逐字节读取 `virtio_input_config`，并在 `x86_64` 与 `aarch64` 的 QEMU GUI 配置中同时挂载 `virtio-tablet` 与 `virtio-mouse`；实测 `/dev/input/event1` 与 `/dev/input/event2` 均正确标记 `ID_INPUT_MOUSE=1`，GTK/SDL 窗口下光标无需点击抓取即可无缝跟随。

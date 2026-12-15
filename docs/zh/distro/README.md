@@ -50,5 +50,6 @@ make run-gui-riscv64 GUI_MEDIA=~/Videos/demo.mp4       # 其他架构同理
 | [xfce-input.md](xfce-input.md) | XFCE 桌面环境下的键盘、鼠标输入映射与热键交互规范 |
 | [minecraft.md](minecraft.md) | Minecraft 运行环境搭建与 LWJGL/Wayland 启动验证 |
 | [minecraft-components.md](minecraft-components.md) | Minecraft 依赖组件状态矩阵（JVM、OpenAL、Mesa 渲染支持） |
+| [wine.md](wine.md) | XFCE 桌面可选 Wine（`--with-wine`）、DXVK、Venus 与 AArch64 FEX 支持 |
 | [source-software-porting.md](source-software-porting.md) | 源码软件移植与第三方应用编译接入指南 |
 | [../graphics/3d-graphics.md](../graphics/3d-graphics.md) | 桌面与 3D 图形呈现、Mesa 集成与硬件加速排查进展 |

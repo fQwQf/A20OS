@@ -294,6 +294,7 @@ nav:
     - distro/xfce-input
     - distro/minecraft
     - distro/minecraft-components
+    - distro/wine
 - section: releases
   children:
   - releases/README
