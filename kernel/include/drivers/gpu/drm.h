@@ -66,6 +66,28 @@
  * as a hole. */
 #define DRM_IOCTL_MODE_GETFB2           0xc06864ceUL
 
+/* DRM SYNCOBJ ioctls (include/uapi/drm/drm.h). */
+#define DRM_IOCTL_SYNCOBJ_CREATE          0xc00864bfUL
+#define DRM_IOCTL_SYNCOBJ_DESTROY         0xc00864c0UL
+#define DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD    0xc01864c1UL
+#define DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE    0xc01864c2UL
+#define DRM_IOCTL_SYNCOBJ_WAIT            0xc02864c3UL
+#define DRM_IOCTL_SYNCOBJ_RESET           0xc01064c4UL
+#define DRM_IOCTL_SYNCOBJ_SIGNAL          0xc01064c5UL
+#define DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT   0xc03064caUL
+#define DRM_IOCTL_SYNCOBJ_QUERY           0xc01864cbUL
+#define DRM_IOCTL_SYNCOBJ_TRANSFER        0xc02064ccUL
+#define DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL 0xc01864cdUL
+
+#define DRM_SYNCOBJ_CREATE_SIGNALED                     (1U << 0)
+#define DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE (1U << 0)
+#define DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE (1U << 0)
+#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL                 (1U << 0)
+#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT          (1U << 1)
+#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE           (1U << 2)
+#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE            (1U << 3)
+#define DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED          (1U << 0)
+
 /* ---- A20-private buffer ioctls -------------------------------------------
  *
  * The Linux UAPI has no GEM_CREATE, GEM_MMAP or GEM_GET_HANDLE: userspace
@@ -134,17 +156,16 @@
 #define VIRTGPU_EXECBUF_FLAGS \
     (VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT | \
      VIRTGPU_EXECBUF_RING_IDX | 0)
+#define VIRTGPU_EXECBUF_SYNCOBJ_RESET   0x01U
 
 #define VIRTGPU_WAIT_NOWAIT 1
 
-/* Keys in the ctx_set_params array that DRM_IOCTL_VIRTGPU_CONTEXT_INIT
- * carries.  Mesa uses CAPSET_ID/CAPSET_VERSION to choose between the capset 1
- * and capset 2 command protocols, so discarding these is what makes a client
- * fall back to the one protocol it guessed. */
-#define VIRGLPARAM_CTX_ID         0
-#define VIRGLPARAM_CTX_RESET      1
-#define VIRGLPARAM_CAPSET_ID      2
-#define VIRGLPARAM_CAPSET_VERSION 3
+/* Keys in the ctx_set_params array carried by DRM_IOCTL_VIRTGPU_CONTEXT_INIT
+ * (include/uapi/drm/virtgpu_drm.h). */
+#define VIRTGPU_CONTEXT_PARAM_CAPSET_ID       1ULL
+#define VIRTGPU_CONTEXT_PARAM_NUM_RINGS       2ULL
+#define VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK 3ULL
+#define VIRTGPU_CONTEXT_PARAM_DEBUG_NAME      4ULL
 
 /* Capability ids for DRM_IOCTL_GET_CAP.  These are libdrm's legacy
  * DRM_CAP_* numbering, which is *not* the same order as the newer
@@ -163,6 +184,7 @@
 #define DRM_CAP_PAGE_FLIP_TARGET      0x11
 #define DRM_CAP_CRTC_IN_VBLANK_EVENT  0x12
 #define DRM_CAP_SYNCOBJ               0x13
+#define DRM_CAP_SYNCOBJ_TIMELINE      0x14
 
 #define DRM_PRIME_CAP_IMPORT 0x2
 #define DRM_PRIME_CAP_EXPORT 0x1

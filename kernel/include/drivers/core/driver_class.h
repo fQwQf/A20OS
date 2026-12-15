@@ -360,6 +360,22 @@ typedef struct gpu_dev_ops {
      * before publication), or within a live class access. Flags stay stable
      * for the binding; quiesce may return ENODEV. 0=success, negative errno on failure. */
     int (*get_capabilities)(struct device *dev, struct gpu_capabilities *out);
+    /* Optional VirtIO-GPU blob / hostmem / ring-indexed 3D extensions. */
+    int (*get_blob_features)(struct device *dev, uint32_t *out_blob,
+                             uint64_t *out_host_visible_paddr,
+                             uint64_t *out_host_visible_size);
+    int (*resource_create_blob)(struct device *dev, uint32_t ctx_id,
+                                uint32_t resource_id, uint32_t blob_mem,
+                                uint32_t blob_flags, uint64_t blob_id,
+                                uint64_t size,
+                                const struct virtio_gpu_mem_entry *entries,
+                                uint32_t nr_entries);
+    int (*resource_map_blob)(struct device *dev, uint32_t resource_id,
+                             uint64_t offset, uint32_t *out_map_info);
+    int (*resource_unmap_blob)(struct device *dev, uint32_t resource_id);
+    int (*submit_3d_ring)(struct device *dev, uint32_t ctx_id,
+                          uint32_t ring_idx, int use_ring_idx,
+                          const void *cmdbuf, size_t len);
 } gpu_dev_ops_t;
 
 typedef struct audio_dev_ops audio_dev_ops_t;

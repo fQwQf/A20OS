@@ -566,6 +566,7 @@ int pci_intx_irq(const device_t *dev) {
 #define VIRTIO_PCI_CAP_NOTIFY_CFG    2U
 #define VIRTIO_PCI_CAP_ISR_CFG       3U
 #define VIRTIO_PCI_CAP_DEVICE_CFG    4U
+#define VIRTIO_PCI_CAP_SHARED_MEMORY_CFG 8U
 
 #define PCOMMON_DEV_FEAT_SEL         0x00U
 #define PCOMMON_DEV_FEAT             0x04U
@@ -1023,8 +1024,48 @@ int pci_bridge_mmio_window(uint16_t segment, int bus, uint64_t host_base,
     return 0;
 }
 
-static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
-                             int is_64, uint64_t *address)
+static int pci_bar_is_virtio_shm_cap(const pci_dev_info_t *info, int bar)
+{
+    if (!info || info->vendor != 0x1AF4U || bar < 0 || bar >= 6)
+        return 0;
+    uint32_t status =
+        pci_ecam_read_seg(info->segment, info->bus, info->dev, info->func, 0x04U) >> 16;
+    if (!(status & 0x0010U))
+        return 0;
+    uint8_t ptr = pci_read8(info, PCI_CAPABILITIES_PTR) & 0xFCU;
+    for (int limit = 0; ptr && limit < 48; limit++) {
+        uint32_t cap = pci_ecam_read_seg(info->segment, info->bus, info->dev,
+                                         info->func, ptr);
+        uint8_t cap_id = (uint8_t)cap;
+        uint8_t next = (uint8_t)(cap >> 8) & 0xFCU;
+        if (cap_id == PCI_CAP_ID_VNDR) {
+            uint8_t cap_length = (uint8_t)(cap >> 16);
+            uint8_t cfg_type = (uint8_t)(cap >> 24);
+            uint8_t cap_bar = pci_read8(info, (uint32_t)ptr + 4U);
+            if (cfg_type == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG &&
+                cap_length >= 24U && cap_bar == (uint8_t)bar)
+                return 1;
+        }
+        ptr = next;
+    }
+    return 0;
+}
+
+static int pci_bar_is_on_demand_virtio_shm(int is_virtio_shm, uint64_t base,
+                                           uint64_t size, int is_64, int is_pref)
+{
+    /* Confirmed VirtIO SHARED_MEMORY_CFG 64-bit prefetchable BARs (e.g.
+     * VirtIO-GPU Venus hostmem) are mapped on-demand into userspace via
+     * mm_mmap_physical_owned() rather than eagerly mapped into the kernel's
+     * fixed MMIO virtual window.  All other PCI BARs keep the normal
+     * arch_pci_bar_reachable() check. */
+    return is_virtio_shm && is_64 && is_pref &&
+           base < (1ULL << 46) && size <= (1ULL << 46) - base;
+}
+
+static int pci_allocate_mmio_flags(uint16_t segment, int bus, uint64_t size,
+                                   int is_64, int is_pref, int is_virtio_shm,
+                                   uint64_t *address)
 {
     uint64_t base, length;
     int rc = arch_pci_mmio_window_for_bus(segment, bus, &base, &length);
@@ -1105,7 +1146,9 @@ static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
         }
         if (rc)
             return rc;
-        if (!arch_pci_bar_reachable(aligned, size))
+        if (!pci_bar_is_on_demand_virtio_shm(is_virtio_shm, aligned, size,
+                                             is_64, is_pref) &&
+            !arch_pci_bar_reachable(aligned, size))
             return -ERANGE;
 
         mutex_lock(&g_pci_mmio_lock);
@@ -1119,6 +1162,12 @@ static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
 }
 
 #if defined(CONFIG_PCI_APERTURE_TEST) || !defined(A20_KERNEL_BUILD)
+static int pci_allocate_mmio(uint16_t segment, int bus, uint64_t size,
+                             int is_64, uint64_t *address)
+{
+    return pci_allocate_mmio_flags(segment, bus, size, is_64, 0, 0, address);
+}
+
 int pci_mmio_allocate_for_test(uint16_t segment, uint64_t size, int is_64,
                                uint64_t *address)
 {
@@ -1187,6 +1236,7 @@ static int pci_assign_bars_locked(device_t *dev, int bus_master) {
 
         int is_io = (bar_flags & 1U) != 0;
         int is_64 = !is_io && ((bar_flags & 0x6U) == 0x4U);
+        int is_pref = !is_io && ((bar_flags & 0x8U) != 0);
         uint64_t addr = is_io ? (bar_lo & ~0x3U)
                               : pci_bar_address(info, bar, bar_lo, is_64);
 
@@ -1209,10 +1259,17 @@ static int pci_assign_bars_locked(device_t *dev, int bus_master) {
             }
         }
 
-        if (!is_io && (!addr || !arch_pci_bar_reachable(addr, size))) {
+        int is_virtio_shm = !is_io && is_64 && is_pref &&
+                            pci_bar_is_virtio_shm_cap(info, bar);
+
+        if (!is_io && (!addr ||
+                       (!pci_bar_is_on_demand_virtio_shm(is_virtio_shm, addr,
+                                                         size, is_64, is_pref) &&
+                        !arch_pci_bar_reachable(addr, size)))) {
             uint64_t aligned;
-            int rc = pci_allocate_mmio(info->segment, info->bus, size, is_64,
-                                       &aligned);
+            int rc = pci_allocate_mmio_flags(info->segment, info->bus, size,
+                                             is_64, is_pref, is_virtio_shm,
+                                             &aligned);
             if (rc) {
                 klog_event(KLOG_ERR, "PCI", "%02x:%02x.%x BAR%d has no usable host MMIO "
                            "allocation: %d\n",
@@ -1726,6 +1783,9 @@ int pci_virtio_transport_init(device_t *dev, int type,
     }
 
     pci_virtio_transport_t candidate = { .type = (uint16_t)type, .device = dev };
+    virtio_shm_region_t shm_regions[VIRTIO_TRANSPORT_MAX_SHM];
+    memset(shm_regions, 0, sizeof(shm_regions));
+    unsigned shm_count = 0;
     int found = 0;
     uint8_t ptr = pci_read8(info, PCI_CAPABILITIES_PTR) & 0xFCU;
     for (int limit = 0; ptr && limit < 48; limit++) {
@@ -1739,8 +1799,38 @@ int pci_virtio_transport_init(device_t *dev, int type,
             /* Only these types describe MMIO regions used by this transport.
              * PCI_CFG (type 5) is an optional configuration-space access
              * mechanism: its writable BAR/offset/length may initially be zero.
+             * SHARED_MEMORY_CFG (type 8) carries a 64-bit BAR physical range
+             * mapped on demand rather than through kernel MMIO.
              * Unknown capability types must likewise be skipped. */
-            if (cfg_type >= VIRTIO_PCI_CAP_COMMON_CFG &&
+            if (cfg_type == VIRTIO_PCI_CAP_SHARED_MEMORY_CFG) {
+                uint8_t cap_length = (uint8_t)(cap >> 16);
+                uint8_t shm_id = pci_read8(info, (uint32_t)ptr + 5U);
+                if (cap_length >= 24U && bar < 6U && !info->bar_io[bar] &&
+                    info->bar[bar] && info->bar_size[bar] &&
+                    shm_count < VIRTIO_TRANSPORT_MAX_SHM) {
+                    uint32_t length_lo = pci_ecam_read_seg(info->segment, info->bus, info->dev,
+                                                           info->func, (uint32_t)ptr + 12U);
+                    uint32_t offset_hi = pci_ecam_read_seg(info->segment, info->bus, info->dev,
+                                                           info->func, (uint32_t)ptr + 16U);
+                    uint32_t length_hi = pci_ecam_read_seg(info->segment, info->bus, info->dev,
+                                                           info->func, (uint32_t)ptr + 20U);
+                    uint64_t shm_off = (uint64_t)offset | ((uint64_t)offset_hi << 32);
+                    uint64_t shm_len = (uint64_t)length_lo | ((uint64_t)length_hi << 32);
+                    if (shm_len > 0 && shm_off < info->bar_size[bar] &&
+                        shm_len <= info->bar_size[bar] - shm_off) {
+                        shm_regions[shm_count].paddr = info->bar[bar] + shm_off;
+                        shm_regions[shm_count].length = shm_len;
+                        shm_regions[shm_count].id = shm_id;
+                        shm_regions[shm_count].valid = 1;
+                        shm_count++;
+                        klog_event(KLOG_INFO, "VIRTIO-PCI",
+                                   "%s: shm id=%u bar=%u paddr=0x%lx len=0x%lx\n",
+                                   dev->name, shm_id, bar,
+                                   (unsigned long)(info->bar[bar] + shm_off),
+                                   (unsigned long)shm_len);
+                    }
+                }
+            } else if (cfg_type >= VIRTIO_PCI_CAP_COMMON_CFG &&
                 cfg_type <= VIRTIO_PCI_CAP_DEVICE_CFG &&
                 bar < 6 && info->bar[bar] && info->bar_size[bar] &&
                 (uint64_t)offset < info->bar_size[bar]) {
@@ -1802,6 +1892,7 @@ int pci_virtio_transport_init(device_t *dev, int type,
     transport->msix_teardown = pci_virtio_msix_teardown;
     transport->msix_base = -1;
     transport->msix_vectors = 0;
+    memcpy(transport->shm, shm_regions, sizeof(transport->shm));
     transport->irq = pci_intx_irq(dev);
     klog_event(KLOG_INFO, "VIRTIO-PCI", "%s: common=0x%lx notify=0x%lx isr=0x%lx config=0x%lx mult=%u\n",
                dev->name, (unsigned long)candidate.common,

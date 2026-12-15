@@ -14,7 +14,7 @@ import tempfile
 
 A20_DRIVER_MAGIC = 0x41323044
 A20_DRIVER_VERSION = 2
-SUPPORTED_ABIS = {14, 0x00010001, 0x00020001}
+SUPPORTED_ABIS = {15, 0x00010001, 0x00020001}
 
 
 def read_a20drv_descriptor(mod_path: Path, objcopy: str) -> tuple[str, int, int]:

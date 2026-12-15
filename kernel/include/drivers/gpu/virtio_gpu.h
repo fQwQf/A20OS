@@ -7,8 +7,23 @@
 /* VirtIO GPU Feature bits */
 #define VIRTIO_GPU_F_VIRGL               0
 #define VIRTIO_GPU_F_EDID                1
-#define VIRTIO_GPU_F_CONTEXT_INIT        4
 #define VIRTIO_GPU_F_RESOURCE_UUID       2
+#define VIRTIO_GPU_F_RESOURCE_BLOB       3
+#define VIRTIO_GPU_F_CONTEXT_INIT        4
+
+/* VirtIO GPU ctrl header flags */
+#define VIRTIO_GPU_FLAG_FENCE            (1U << 0)
+#define VIRTIO_GPU_FLAG_INFO_RING_IDX    (1U << 1)
+
+/* VirtIO GPU shared memory region IDs (VirtIO 1.2 spec §5.7.5) */
+#define VIRTIO_GPU_SHM_ID_HOST_VISIBLE   1U
+
+/* VirtIO GPU map_info cache types */
+#define VIRTIO_GPU_MAP_CACHE_MASK        0x0fU
+#define VIRTIO_GPU_MAP_CACHE_NONE        0x00U
+#define VIRTIO_GPU_MAP_CACHE_CACHED      0x01U
+#define VIRTIO_GPU_MAP_CACHE_UNCACHED    0x02U
+#define VIRTIO_GPU_MAP_CACHE_WC          0x03U
 
 /* VirtIO GPU Control commands (2D) */
 #define VIRTIO_GPU_CMD_GET_DISPLAY_INFO      0x0100
@@ -93,7 +108,8 @@ struct virtio_gpu_ctrl_hdr {
     uint32_t flags;
     uint64_t fence_id;
     uint32_t ctx_id;
-    uint32_t padding;
+    uint8_t  ring_idx;
+    uint8_t  padding[3];
 } __attribute__((packed));
 
 struct virtio_gpu_rect {
@@ -300,9 +316,8 @@ struct virtio_gpu_resource_create_blob {
     uint32_t blob_mem;
     uint32_t blob_flags;
     uint32_t nr_entries;
+    uint64_t blob_id;
     uint64_t size;
-    uint64_t uuid_lo;
-    uint64_t uuid_hi;
 } __attribute__((packed));
 
 struct virtio_gpu_resource_map_blob {
@@ -310,6 +325,12 @@ struct virtio_gpu_resource_map_blob {
     uint32_t resource_id;
     uint32_t padding;
     uint64_t offset;
+} __attribute__((packed));
+
+struct virtio_gpu_resource_unmap_blob {
+    struct virtio_gpu_ctrl_hdr hdr;
+    uint32_t resource_id;
+    uint32_t padding;
 } __attribute__((packed));
 
 struct virtio_gpu_resp_map_info {
