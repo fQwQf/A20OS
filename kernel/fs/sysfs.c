@@ -33,6 +33,15 @@
 #include "drivers/gpu/gpu_core.h"
 #include "drivers/input/evdev.h"
 #include "drivers/core/driver_core.h"
+#include "core/smp.h"
+
+/* Optional arch hook exposing ARM64 MIDR_EL1 via /sys/devices/system/cpu/cpuN/regs/identification/midr_el1. */
+__attribute__((weak)) int arch_sysfs_cpu_midr(unsigned cpu, uint64_t *out)
+{
+    (void)cpu;
+    (void)out;
+    return -ENOENT;
+}
 #include "drivers/core/driver_class.h"
 
 /* ---- sysfs node types ---- */
@@ -101,6 +110,19 @@ typedef enum {
     SF_FB_VSIZE,           /* /sys/class/fb/fbN/virtual_size */
     SF_FB_STATE,           /* /sys/class/fb/fbN/state */
     SF_FB_MODE,            /* /sys/class/fb/fbN/mode */
+    SF_DEVICES_SYSTEM,     /* /sys/devices/system */
+    SF_DEVICES_CPU,        /* /sys/devices/system/cpu */
+    SF_CPU_RANGE,          /* /sys/devices/system/cpu/{online,present,possible} */
+    SF_CPU_DIR,            /* /sys/devices/system/cpu/cpuN */
+    SF_CPU_ONLINE,         /* /sys/devices/system/cpu/cpuN/online */
+    SF_CPU_TOPOLOGY,       /* /sys/devices/system/cpu/cpuN/topology */
+    SF_CPU_TOPO_PKG,       /* .../topology/physical_package_id */
+    SF_CPU_TOPO_CORE,      /* .../topology/core_id */
+    SF_CPU_TOPO_SIBLIST,   /* .../topology/thread_siblings_list */
+    SF_CPU_TOPO_SIBMAP,    /* .../topology/thread_siblings */
+    SF_CPU_REGS,           /* /sys/devices/system/cpu/cpuN/regs */
+    SF_CPU_REGS_IDENT,     /* /sys/devices/system/cpu/cpuN/regs/identification */
+    SF_CPU_MIDR,           /* .../regs/identification/midr_el1 */
 } sf_type_t;
 
 /* Metadata stored in vnode->fs_data */
@@ -492,6 +514,36 @@ static sysfs_priv_t *sysfs_priv_create(resource_namespace_t *net_ns, sf_type_t t
         p->content[0] = '0';
         p->content[1] = '\n';
         p->content_len = 2;
+    } else if (type == SF_CPU_RANGE) {
+        unsigned ncpus = smp_online_cpu_count();
+        if (ncpus == 0) ncpus = 1;
+        int n = (ncpus <= 1)
+            ? snprintf(p->content, sizeof(p->content), "0\n")
+            : snprintf(p->content, sizeof(p->content), "0-%u\n", ncpus - 1);
+        p->content_len = (size_t)(n > 0 ? n : 0);
+    } else if (type == SF_CPU_ONLINE) {
+        memcpy(p->content, "1\n", 2);
+        p->content_len = 2;
+    } else if (type == SF_CPU_TOPO_PKG) {
+        /* Synthetic flat topology: A20OS does not yet parse ACPI PPTT/DT
+         * cpu-map clusters, so online CPUs report a single package with
+         * one hardware thread per core (no SMT siblings). */
+        memcpy(p->content, "0\n", 2);
+        p->content_len = 2;
+    } else if (type == SF_CPU_TOPO_CORE || type == SF_CPU_TOPO_SIBLIST) {
+        int n = snprintf(p->content, sizeof(p->content), "%d\n", loop_idx >= 0 ? loop_idx : 0);
+        p->content_len = (size_t)(n > 0 ? n : 0);
+    } else if (type == SF_CPU_TOPO_SIBMAP) {
+        unsigned cpu = loop_idx >= 0 ? (unsigned)loop_idx : 0U;
+        uint64_t mask = (cpu < 64U) ? (1ULL << cpu) : 1ULL;
+        int n = snprintf(p->content, sizeof(p->content), "%08lx\n", (unsigned long)mask);
+        p->content_len = (size_t)(n > 0 ? n : 0);
+    } else if (type == SF_CPU_MIDR) {
+        uint64_t midr = 0;
+        if (arch_sysfs_cpu_midr(loop_idx >= 0 ? (unsigned)loop_idx : 0U, &midr) == 0) {
+            int n = snprintf(p->content, sizeof(p->content), "0x%016lx\n", (unsigned long)midr);
+            p->content_len = (size_t)(n > 0 ? n : 0);
+        }
     } else if (type == SF_DRM_ENABLED) {
         memcpy(p->content, "enabled\n", 8);
         p->content_len = 8;
@@ -722,6 +774,53 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
         child_type = SF_FS_CGROUP;
     } else if (dm->type == SF_DEVICES && strcmp(name, "virtual") == 0) {
         child_type = SF_DEVICES_VIRTUAL;
+    } else if (dm->type == SF_DEVICES && strcmp(name, "system") == 0) {
+        child_type = SF_DEVICES_SYSTEM;
+    } else if (dm->type == SF_DEVICES_SYSTEM && strcmp(name, "cpu") == 0) {
+        child_type = SF_DEVICES_CPU;
+    } else if (dm->type == SF_DEVICES_CPU) {
+        if (strcmp(name, "online") == 0 || strcmp(name, "present") == 0 ||
+            strcmp(name, "possible") == 0) {
+            child_type = SF_CPU_RANGE;
+        } else if (name[0] == 'c' && name[1] == 'p' && name[2] == 'u' && name[3] != '\0') {
+            const char *num = name + 3;
+            unsigned idx = 0;
+            while (*num) {
+                if (*num < '0' || *num > '9') return -ENOENT;
+                idx = idx * 10U + (unsigned)(*num - '0');
+                num++;
+            }
+            unsigned ncpus = smp_online_cpu_count();
+            if (ncpus == 0) ncpus = 1;
+            if (idx >= ncpus) return -ENOENT;
+            child_type = SF_CPU_DIR;
+            child_idx = (int)idx;
+        } else {
+            return -ENOENT;
+        }
+    } else if (dm->type == SF_CPU_DIR) {
+        child_idx = dm->loop_idx;
+        if (strcmp(name, "online") == 0) child_type = SF_CPU_ONLINE;
+        else if (strcmp(name, "topology") == 0) child_type = SF_CPU_TOPOLOGY;
+        else if (strcmp(name, "regs") == 0) {
+            uint64_t midr = 0;
+            if (arch_sysfs_cpu_midr((unsigned)dm->loop_idx, &midr) != 0)
+                return -ENOENT;
+            child_type = SF_CPU_REGS;
+        } else return -ENOENT;
+    } else if (dm->type == SF_CPU_TOPOLOGY) {
+        child_idx = dm->loop_idx;
+        if (strcmp(name, "physical_package_id") == 0) child_type = SF_CPU_TOPO_PKG;
+        else if (strcmp(name, "core_id") == 0) child_type = SF_CPU_TOPO_CORE;
+        else if (strcmp(name, "thread_siblings_list") == 0) child_type = SF_CPU_TOPO_SIBLIST;
+        else if (strcmp(name, "thread_siblings") == 0) child_type = SF_CPU_TOPO_SIBMAP;
+        else return -ENOENT;
+    } else if (dm->type == SF_CPU_REGS && strcmp(name, "identification") == 0) {
+        child_type = SF_CPU_REGS_IDENT;
+        child_idx = dm->loop_idx;
+    } else if (dm->type == SF_CPU_REGS_IDENT && strcmp(name, "midr_el1") == 0) {
+        child_type = SF_CPU_MIDR;
+        child_idx = dm->loop_idx;
     } else if (dm->type == SF_DEVICES && gpu_pci >= 0 &&
                strcmp(name, gpu_root) == 0) {
         child_type = SF_GPU_ROOT;
@@ -982,7 +1081,10 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
                   child_type == SF_BUS || child_type == SF_BUS_PCI ||
                   child_type == SF_BUS_PLATFORM ||
                   child_type == SF_BUS_PCI_DEVICES || child_type == SF_BUS_PCI_DEV ||
-                  child_type == SF_FB || child_type == SF_FB_DEVICE);
+                  child_type == SF_FB || child_type == SF_FB_DEVICE ||
+                  child_type == SF_DEVICES_SYSTEM || child_type == SF_DEVICES_CPU ||
+                  child_type == SF_CPU_DIR || child_type == SF_CPU_TOPOLOGY ||
+                  child_type == SF_CPU_REGS || child_type == SF_CPU_REGS_IDENT);
 
     vn->ino = (uint64_t)((child_type << 8) | (((uint32_t)child_idx + 1) & 0xffU));
     if (dynamic_cdev) {
@@ -1083,6 +1185,11 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
             vn->size = 2;
         } else if (child_type == SF_FB_MODE) {
             vn->size = 13;
+        } else if (child_type == SF_CPU_RANGE || child_type == SF_CPU_ONLINE ||
+                   child_type == SF_CPU_TOPO_PKG || child_type == SF_CPU_TOPO_CORE ||
+                   child_type == SF_CPU_TOPO_SIBLIST || child_type == SF_CPU_TOPO_SIBMAP ||
+                   child_type == SF_CPU_MIDR) {
+            vn->size = 24;
         }
     } else {
         class_device_put(dynamic_cdev);
@@ -1437,9 +1544,42 @@ static int sysfs_freaddir(vfile_t *vf, void *dirp, size_t count)
         entries[nent].name = "cgroup"; entries[nent].dtype = 4; nent++;
     } else if (dm->type == SF_DEVICES) {
         entries[nent].name = "virtual"; entries[nent].dtype = 4; nent++;
+        entries[nent].name = "system"; entries[nent].dtype = 4; nent++;
         if (gpu_pci >= 0) {
             entries[nent].name = gpu_root; entries[nent].dtype = 4; nent++;
         }
+    } else if (dm->type == SF_DEVICES_SYSTEM) {
+        entries[nent].name = "cpu"; entries[nent].dtype = 4; nent++;
+    } else if (dm->type == SF_DEVICES_CPU) {
+        entries[nent].name = "online"; entries[nent].dtype = 8; nent++;
+        entries[nent].name = "present"; entries[nent].dtype = 8; nent++;
+        entries[nent].name = "possible"; entries[nent].dtype = 8; nent++;
+        /* Dense 0..ncpus-1 synthetic CPU enumeration bounded by the local
+         * dirent staging array (48 entries; CONFIG_NR_CPUS <= 32 on current
+         * targets). */
+        unsigned ncpus = smp_online_cpu_count();
+        if (ncpus == 0) ncpus = 1;
+        if (ncpus > 48) ncpus = 48;
+        for (unsigned i = 0; i < ncpus && nent < 63 && ndrm_names < 48; i++) {
+            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]), "cpu%u", i);
+            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
+        }
+    } else if (dm->type == SF_CPU_DIR) {
+        entries[nent].name = "online"; entries[nent].dtype = 8; nent++;
+        entries[nent].name = "topology"; entries[nent].dtype = 4; nent++;
+        uint64_t midr = 0;
+        if (arch_sysfs_cpu_midr((unsigned)dm->loop_idx, &midr) == 0) {
+            entries[nent].name = "regs"; entries[nent].dtype = 4; nent++;
+        }
+    } else if (dm->type == SF_CPU_TOPOLOGY) {
+        entries[nent].name = "physical_package_id"; entries[nent].dtype = 8; nent++;
+        entries[nent].name = "core_id"; entries[nent].dtype = 8; nent++;
+        entries[nent].name = "thread_siblings_list"; entries[nent].dtype = 8; nent++;
+        entries[nent].name = "thread_siblings"; entries[nent].dtype = 8; nent++;
+    } else if (dm->type == SF_CPU_REGS) {
+        entries[nent].name = "identification"; entries[nent].dtype = 4; nent++;
+    } else if (dm->type == SF_CPU_REGS_IDENT) {
+        entries[nent].name = "midr_el1"; entries[nent].dtype = 8; nent++;
     } else if (dm->type == SF_GPU_ROOT) {
         if (gpu_pci >= 0) {
             entries[nent].name = gpu_name; entries[nent].dtype = 4; nent++;
