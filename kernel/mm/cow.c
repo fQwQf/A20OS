@@ -452,7 +452,8 @@ static int a20_cow_share_snapshot_from_slot(
             pcp = NULL;
     }
 #endif
-    if (!pcp && is_file && cls != MM_ST_ANON_MAPPED)
+    if (!pcp && is_file && cls != MM_ST_ANON_MAPPED &&
+        frame_is_page_cache(pfn))
         pcp = mm_file_cache_mapping_get(vma, va, pfn);
     if (!pcp && !is_vmo)
         frame_get(pfn);
@@ -752,7 +753,8 @@ int a20_cow_share_anon_batch_snapshot(
         else
             pcp = NULL;
         if (!pcp && vma && (vma->vm_flags & VM_FILE) &&
-            out[i].class != MM_ST_ANON_MAPPED)
+            out[i].class != MM_ST_ANON_MAPPED &&
+            frame_is_page_cache(pfns[i]))
             pcp = mm_file_cache_mapping_get(vma, va, pfns[i]);
         if (pcp) {
             out[i].pcp = pcp;

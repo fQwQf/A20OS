@@ -485,6 +485,7 @@ static int page_cache_grow_internal(int force)
     size_t chunk_index = g_allocated_pages / PAGE_CACHE_CHUNK_PAGES;
     g_page_chunks[chunk_index] = chunk;
     for (size_t i = 0; i < PAGE_CACHE_CHUNK_PAGES; i++) {
+        frame_mark_page_cache(chunk[i].pfn);
         chunk[i].accessed = 0;
         lru_insert_tail(&chunk[i]);
         /* The free stack is LIFO. Make a fresh run come out in PFN order. */
@@ -574,6 +575,7 @@ static int page_cache_get_zero(void *ctx, page_cache_page_t *page)
         pfn_t pfn = pfa_alloc_page();
         if (pfn == PFN_NONE)
             return -ENOMEM;
+        frame_mark_page_cache(pfn);
         page->pfn = pfn;
         page->data = pfn_to_virt(pfn);
     }
@@ -1484,8 +1486,10 @@ size_t page_cache_drop_clean(void)
          * out of the spinlocked region before releasing them. */
         for (int i = 0; i < held_count; i++) {
             vnode_put(held[i]);
-            if (freed_pfns[i] != PFN_NONE)
+            if (freed_pfns[i] != PFN_NONE) {
+                frame_clear_page_cache(freed_pfns[i]);
                 frame_put(freed_pfns[i]);
+            }
         }
     }
     page_cache_account_scan(visited);
