@@ -446,6 +446,35 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### Gen-12 (`gen-12`) — Per-CPU Sharded `vfile` Cache/Registry, Targeted Mount Dcache Invalidation, Seqlock `time_meta`, Fast Path-At/Rename/Close & VFS/FS Modularization
+- **Commits**:
+  1. **Per-CPU sharded `vfile` cache/registry, final-put unlink & fast local close** (`63d3381f`): Replaced global `g_vfile_cache` / `g_vfile_registry` / `g_vfile_registry_lock` in `kernel/fs/file.c` with 8 cacheline-aligned per-CPU `vfile_shard_t` shards (`VFILE_SHARD_CACHE_LIMIT=32`, 0 under `CONFIG_NATIVE_FLAT_FILES`), storing `shutdown_shard` in existing 1-byte pad in `vfile_t` (0 size growth); single-lock `vfile_alloc()` cache hit skipping 511 trailing bytes of `path[512]`, final-put unlink in `vfile_put_ref_only()` eliminating registry lock in `vfile_free()`, lock-free `vfile_finalize_done()`, single-instruction `fetch_add` in `vfile_allocate_identity()`, and fast local `vfile_backend_close()` bypassing mutex + Rust FFI when non-UXFS/non-deferred/non-shutdown.
+  2. **Targeted per-mount dcache invalidation & seqlock `time_meta` reads** (`270f8dad`): Extended `a20_dcache_drop_chain()` (`dcache_state.rs`) with `target_mnt` filtering, added `vfs_dcache_invalidate_mount()` (O(1) lock-free exit when `mnt->dcache_entries == 0`) and single-lookup `vfs_dcache_set()` for `O_CREAT`, wired `vfs_umount_execute_ops::invalidate_dcache(mnt)` (`mount_state.rs`, `mount_ops.c`), and added `g_time_meta_seq` seqlock + bounded lock-free `vfs_time_meta_read_lockless()` in `stat_perm.c`.
+  3. **Fast path-at/open/rename, fence-free fdtable notify & uninit Rust scratch** (`5fb5c084`): Added single-copy `syscall_user_path_at()` (`syscall_common.c`, wired across `sys_fs.c`/`sys_path.c`), eliminated `__ATOMIC_SEQ_CST` (`mfence`) on every `close()`/`dup2()` in `fdtable.c` by sampling `readiness_waiters` under `files->lock`, replaced `vfs_mount_vfile_get/put` CAS loops with single `fetch_add`/`fetch_sub`, replaced `[0u8; SCRATCH]` stack zeroing in `path_state.rs` & `mutate_state.rs` with `MaybeUninit` and skipped `join`/`normalize` FFI hops when already normalized, and added simple-abs open & same-dir non-sticky rename fast paths in `vfs.c`.
+  4. **VFS/FS/ABI modularization & deduplication** (`940e62d3`): Extracted `kernel/fs/dual_abi_resource_test.c` (`dual_abi_wait_test.c` `<2,000 SLOC`), `kernel/fs/procfs/procfs_maps.c` (`procfs_render.c` `<1,000 SLOC`), and `kernel/abi/native/sys_native_uxfs.c` (`sys_native_fs.c` `<1,000 SLOC`); decomposed `vfs_open_impl`, `vfs_open_ref_core`, `vfs_readlinkat`, `vfs_sendfile`, `readiness_wait_files_once`, `sys_writev`, `a20_open_sideeffect_test_run`, and `a20_resource_accounting_test_run`; deduplicated `fdtable_close_on_exec`/`fdtable_close_all_fds`, `sys_pread64`/`sys_pwrite64`, `sys_readv`/`sys_writev`, `mount_ops.c` mount builders, `vfs_init()` boot mounts, and `syscall_impl.h`.
+- **Static & Structural Deltas (`gen-11` → `gen-12`, `tools/evo/baselines/gen-12-static.json`, strict gate: 0 regressions)**:
+  - `kernel.sloc`: **`448,971 → 448,968 (-3)`**
+  - `kernel.files_over_1000_sloc`: **`76 → 74 (-2)`** (`procfs_render.c`, `sys_native_fs.c` `<1,000`)
+  - `kernel.files_over_2000_sloc`: **`9 → 8 (-1)`** (`dual_abi_wait_test.c` `<2,000`)
+  - `kernel.fn_over_100_sloc`: **`195 → 186 (-9)`**
+  - `kernel.fn_cc_over_25`: **`454 → 449 (-5)`**
+  - `kernel.max_fn_sloc`: `283 → 283` (SAME); `kernel.max_fn_cc`: `73 → 73` (SAME)
+  - `kernel.ffi_extern_c_fns`: `2,320 → 2,320` (SAME); `build.impl_selector_count`: `45` (100% preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`): `.text`: `6,826,378 → 6,832,090 B`, `.data`: `141,160 → 140,968 B (-192 B)`, `.bss`: `13,707,112 → 13,707,112 B (+0 B)`.
+- **Paired Interleaved KVM A/B Runtime (`gen-11` vs `gen-12`, `SMP=4`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-12-runtime-compare-x86_64.json`)**:
+  - `vfs_bench`: wall **1.35× faster** (`0.084s → 0.062s`), `renameat2` (`sys_276`) **1.36×** (`11.52M → 8.50M` ticks, `vfs_rename_pair` **1.19×** `8.30 → 6.97 µs`), `vfs_mixed` **1.14×** (`3.44 → 3.02 µs`), `vfs_create` **1.09×** (`10.56 → 9.66 µs`), `close` (`sys_57`) **1.19×** (`720K → 603K` ticks, every cand run beat every base run), `fstatat` (`sys_79`) **1.05×** (`8.75M → 8.30M`), `mount_umount` **1.04×**, `proc_net_tcp` **1.04×**, `proc_maps` **1.03×**.
+  - `procfs_stress`: wall **1.17× faster** (`0.073s → 0.062s`), `sys_1010` **1.37×** (`11.03M → 8.03M`), `close` (`sys_57`) **1.09×**.
+  - `net_stress`: wall **2.23× faster** (`0.094s → 0.042s`), `window_elapsed_ticks` **1.45×** (`86.8M → 59.9M`), `read` (`sys_63`) **1.82×**, `write` (`sys_64`) **1.38×**.
+  - `exec_bench`: wall **1.09× faster** (`0.248s → 0.227s`), `execve` (`sys_221`) **1.03×**, `openat` (`sys_56`) **1.06×**, `exec_best_median_ns` `514.2 → 507.3 µs`.
+  - `mm_stress`: wall **1.02×**, `munmap` (`sys_215`) **1.12×**, `mmap` (`sys_222`) **1.08×**, lock wait **1.24× lower** (`16,691 → 13,452`).
+  - `futex_stress`: `tasklist` lock wait **2.78× lower** (`10,009 → 3,606`).
+- **Gate Results**:
+  - Gate 0: `--gate-strict` vs `gen-11` (0 regressions), 0 Rust kernel warnings, 39/39 Rust unit tests (`dcache_state` 7/7, `mount_state` 20/20, `path_state` 7/7, `mutate_state` 5/5), `make check check-docs check-driver-dma-paths check-x86-drvmod-isa` — **ALL PASS**.
+  - Gate 1: Dual C/Rust alternate build (`FDTABLE_STATE_IMPL=c MUTEX_STATE_IMPL=rust WAIT_QUEUE_IMPL=rust RW_MUTEX_IMPL=rust COMPLETION_IMPL=rust`), `CONFIG_DUAL_ABI_WAIT_TEST=1` build, `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, all 6 CI kernel arches (`x86_64`, `aarch64`, `riscv64`, `arm32`, `riscv32`, `loongarch64`) — **ALL PASS**.
+  - Gate 2 & 3: `smoke-x86_64`, UBSAN SMP=4 KVM 8/8 PASS, paired interleaved KVM A/B 64/64 PASS — **ALL PASS**.
+
+---
+
 ## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
 
 ### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
