@@ -26,6 +26,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_int, c_void};
+use core::mem::MaybeUninit;
 
 pub const VFS_FT_DIR: c_int = 2;
 
@@ -140,17 +141,76 @@ unsafe fn slen(p: *const u8) -> usize {
     n
 }
 
-/// Copy a NUL-terminated C string into a Rust buffer, bounded like `strncpy`.
-unsafe fn load(dst: &mut [u8], src: *const u8) {
+/// Write a NUL-terminated C string into potentially uninitialized storage.
+#[inline]
+unsafe fn store_cstr(dst: *mut u8, cap: usize, src: *const u8) -> usize {
     if src.is_null() {
-        dst[0] = 0;
-        return;
+        unsafe { *dst = 0 };
+        return 0;
     }
-    // SAFETY: src is NUL-terminated by contract.
-    let n = core::cmp::min(unsafe { slen(src) }, dst.len() - 1);
-    // SAFETY: n bytes are readable at src and fit in dst.
-    unsafe { core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n) };
-    dst[n] = 0;
+    let n = core::cmp::min(unsafe { slen(src) }, cap - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, n);
+        *dst.add(n) = 0;
+    }
+    n
+}
+
+/// Fast check matching `path_state.rs:normalized_len`: true when `path` is
+/// already a canonical absolute path under `/` with <= 64 components and no
+/// empty, `.` or `..` segments.
+#[inline]
+unsafe fn is_already_normal_root(path: *const u8, max_path_len: usize) -> bool {
+    let cap = core::cmp::min(max_path_len, SCRATCH);
+    if path.is_null() || cap == 0 || unsafe { *path } != b'/' {
+        return false;
+    }
+    let mut start = 1usize;
+    let mut components = 0usize;
+    for end in 1..cap {
+        let b = unsafe { *path.add(end) };
+        if b != b'/' && b != 0 {
+            continue;
+        }
+        if end == 1 && b == 0 {
+            return true;
+        }
+        let len = end - start;
+        if len == 0
+            || components == 64
+            || (len <= 2
+                && unsafe { *path.add(start) == b'.' && (len == 1 || *path.add(start + 1) == b'.') })
+        {
+            return false;
+        }
+        if b == 0 {
+            return true;
+        }
+        components += 1;
+        start = end + 1;
+    }
+    false
+}
+
+/// Join and normalize `path` under `/` into `dst`, avoiding C FFI hops when
+/// `path` is already a canonical absolute path.
+#[inline]
+unsafe fn join_and_norm_root(
+    ops: &VfsMutateOps,
+    cwd: *const u8,
+    path: *const u8,
+    dst: *mut u8,
+) -> Result<(), c_int> {
+    if unsafe { is_already_normal_root(path, ops.max_path_len) } {
+        unsafe { store_cstr(dst, core::cmp::min(ops.max_path_len, SCRATCH), path) };
+        return Ok(());
+    }
+    let pr = unsafe { (ops.join)(cwd, path, dst, ops.max_path_len) };
+    if pr < 0 {
+        return Err(pr);
+    }
+    let _ = unsafe { (ops.normalize_with_root)(dst, b"/\0".as_ptr(), ops.max_path_len) };
+    Ok(())
 }
 
 /// The parent-directory checks that unlink and rmdir share, in their original
@@ -182,7 +242,7 @@ unsafe fn check_parent(
 /// The shared parent directory and leaf name of a mutation.
 struct Parent {
     dir: *mut c_void,
-    name: [u8; SCRATCH],
+    name: [MaybeUninit<u8>; SCRATCH],
 }
 
 /// `vfs_unlink`'s prelude: resolve, strip the mount prefix, then split, so the
@@ -194,40 +254,36 @@ unsafe fn resolve_parent_unlink(
 ) -> Result<Parent, c_int> {
     // SAFETY: all pointers come from the adapter's contract.
     unsafe {
-        let mut resolved = [0u8; SCRATCH];
-        let pr = (ops.join)(cwd, path, resolved.as_mut_ptr(), ops.max_path_len);
-        if pr < 0 {
-            return Err(pr);
-        }
-        let _ = (ops.normalize_with_root)(resolved.as_mut_ptr(), b"/\0".as_ptr(),
-                                          ops.max_path_len);
-        let mnt = (ops.find_mount)(resolved.as_ptr());
+        let mut resolved = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let res_p = resolved.as_mut_ptr().cast::<u8>();
+        join_and_norm_root(ops, cwd, path, res_p)?;
+        let mnt = (ops.find_mount)(res_p);
         if mnt.is_null() || (ops.mnt_root)(mnt).is_null() {
             return Err(ENOENT);
         }
-        let rel = (ops.strip_mount_prefix)(resolved.as_ptr(), mnt);
-        let mut parent_path = [0u8; SCRATCH];
-        let mut name = [0u8; SCRATCH];
+        let rel = (ops.strip_mount_prefix)(res_p, mnt);
+        let mut parent_path = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let mut name = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let pp = parent_path.as_mut_ptr().cast::<u8>();
+        let np = name.as_mut_ptr().cast::<u8>();
         let sr = (ops.split_parent_name)(
             rel,
-            parent_path.as_mut_ptr(),
+            pp,
             ops.max_path_len,
-            name.as_mut_ptr(),
+            np,
             ops.max_name_len,
             ops.max_path_len,
         );
         if sr < 0 {
             return Err(sr);
         }
-        let parent = (ops.lookup_path)(mnt, parent_path.as_ptr());
+        let parent = (ops.lookup_path)(mnt, pp);
         if parent.is_null() {
             let e = (ops.lookup_errno)();
             return Err(if e != 0 { e } else { ENOENT });
         }
         check_parent(ops, parent, ENOTDIR, ops.has_unlink)?;
-        if (ops.landlock_parent)(resolved.as_ptr(), parent,
-                                 LANDLOCK_ACCESS_FS_REMOVE_FILE) < 0
-        {
+        if (ops.landlock_parent)(res_p, parent, LANDLOCK_ACCESS_FS_REMOVE_FILE) < 0 {
             (ops.vnode_put)(parent);
             return Err(EACCES);
         }
@@ -245,39 +301,35 @@ unsafe fn resolve_parent_rmdir(
 ) -> Result<Parent, c_int> {
     // SAFETY: all pointers come from the adapter's contract.
     unsafe {
-        let mut resolved = [0u8; SCRATCH];
-        let pr = (ops.join)(cwd, path, resolved.as_mut_ptr(), ops.max_path_len);
-        if pr < 0 {
-            return Err(pr);
-        }
-        let _ = (ops.normalize_with_root)(resolved.as_mut_ptr(), b"/\0".as_ptr(),
-                                          ops.max_path_len);
-        let mut parent_path = [0u8; SCRATCH];
-        let mut name = [0u8; SCRATCH];
+        let mut resolved = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let res_p = resolved.as_mut_ptr().cast::<u8>();
+        join_and_norm_root(ops, cwd, path, res_p)?;
+        let mut parent_path = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let mut name = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let pp = parent_path.as_mut_ptr().cast::<u8>();
+        let np = name.as_mut_ptr().cast::<u8>();
         let sr = (ops.split_parent_name)(
-            resolved.as_ptr(),
-            parent_path.as_mut_ptr(),
+            res_p,
+            pp,
             ops.max_path_len,
-            name.as_mut_ptr(),
+            np,
             ops.max_name_len,
             ops.max_path_len,
         );
         if sr < 0 {
             return Err(sr);
         }
-        let mnt = (ops.find_mount)(parent_path.as_ptr());
+        let mnt = (ops.find_mount)(pp);
         if mnt.is_null() || (ops.mnt_root)(mnt).is_null() {
             return Err(ENOENT);
         }
-        let parent = (ops.lookup_path)(mnt, (ops.strip_mount_prefix)(parent_path.as_ptr(), mnt));
+        let parent = (ops.lookup_path)(mnt, (ops.strip_mount_prefix)(pp, mnt));
         if parent.is_null() {
             let e = (ops.lookup_errno)();
             return Err(if e != 0 { e } else { ENOENT });
         }
         check_parent(ops, parent, ENOSYS, ops.has_rmdir)?;
-        if (ops.landlock_parent)(resolved.as_ptr(), parent,
-                                 LANDLOCK_ACCESS_FS_REMOVE_DIR) < 0
-        {
+        if (ops.landlock_parent)(res_p, parent, LANDLOCK_ACCESS_FS_REMOVE_DIR) < 0 {
             (ops.vnode_put)(parent);
             return Err(EACCES);
         }
@@ -331,21 +383,22 @@ pub unsafe extern "C" fn a20_vfs_unlink(
     };
     // SAFETY: parent.dir is referenced and held for this scope.
     unsafe {
-        let victim = match probe_victim(ops, parent.dir, parent.name.as_ptr()) {
+        let name_p = parent.name.as_ptr().cast::<u8>();
+        let victim = match probe_victim(ops, parent.dir, name_p) {
             Ok(v) => v,
             Err(e) => {
                 (ops.vnode_put)(parent.dir);
                 return e;
             }
         };
-        let r = (ops.do_unlink)(parent.dir, parent.name.as_ptr());
+        let r = (ops.do_unlink)(parent.dir, name_p);
         if r == 0 {
-            (ops.notify_delete)(parent.dir, parent.name.as_ptr(), 0);
+            (ops.notify_delete)(parent.dir, name_p, 0);
             if !victim.is_null() {
                 (ops.quota_remove)(victim, (ops.vn_size)(victim));
                 (ops.notify_self_delete)(victim);
             }
-            (ops.dcache_invalidate)(parent.dir, parent.name.as_ptr());
+            (ops.dcache_invalidate)(parent.dir, name_p);
         }
         (ops.vnode_put)(victim);
         (ops.vnode_put)(parent.dir);
@@ -375,20 +428,21 @@ pub unsafe extern "C" fn a20_vfs_rmdir(
     };
     // SAFETY: parent.dir is referenced and held for this scope.
     unsafe {
-        let victim = match probe_victim(ops, parent.dir, parent.name.as_ptr()) {
+        let name_p = parent.name.as_ptr().cast::<u8>();
+        let victim = match probe_victim(ops, parent.dir, name_p) {
             Ok(v) => v,
             Err(e) => {
                 (ops.vnode_put)(parent.dir);
                 return e;
             }
         };
-        let r = (ops.do_rmdir)(parent.dir, parent.name.as_ptr());
+        let r = (ops.do_rmdir)(parent.dir, name_p);
         if r == 0 {
-            (ops.notify_delete)(parent.dir, parent.name.as_ptr(), 1);
+            (ops.notify_delete)(parent.dir, name_p, 1);
             if !victim.is_null() {
                 (ops.notify_self_delete)(victim);
             }
-            (ops.dcache_invalidate)(parent.dir, parent.name.as_ptr());
+            (ops.dcache_invalidate)(parent.dir, name_p);
         }
         (ops.vnode_put)(victim);
         (ops.vnode_put)(parent.dir);
@@ -414,31 +468,38 @@ unsafe fn cstr_eq(a: *const u8, b: *const u8) -> bool {
 
 /// The process-root pinning `vfs_rename_flags` applies to each operand before
 /// splitting it.
-unsafe fn pin_to_root(ops: &VfsMutateOps, path: &mut [u8], root: &[u8]) -> Result<(), c_int> {
-    // SAFETY: path is a NUL-terminated buffer; root is NUL-terminated.
+unsafe fn pin_to_root(
+    ops: &VfsMutateOps,
+    path: *mut u8,
+    root: *const u8,
+    root_len: usize,
+) -> Result<(), c_int> {
+    // SAFETY: path is a NUL-terminated buffer of SCRATCH bytes; root is NUL-terminated.
     unsafe {
-        let root_len = slen(root.as_ptr());
-        let under = root_len == 1 && root[0] == b'/'
-            || (ops.is_beneath)(root.as_ptr(), path.as_ptr()) != 0;
+        let is_default_root = root_len == 1 && *root == b'/';
+        if is_default_root && is_already_normal_root(path, ops.max_path_len) {
+            return Ok(());
+        }
+        let under = is_default_root || (ops.is_beneath)(root, path) != 0;
         if !under {
-            let mut rooted = [0u8; SCRATCH];
-            let cur = slen(path.as_ptr());
-            if cur == 1 && path[0] == b'/' {
-                load(&mut rooted, root.as_ptr());
+            let mut rooted = [MaybeUninit::<u8>::uninit(); SCRATCH];
+            let rp = rooted.as_mut_ptr().cast::<u8>();
+            let cur = slen(path);
+            if cur == 1 && *path == b'/' {
+                store_cstr(rp, SCRATCH, root);
             } else {
                 let rl = core::cmp::min(root_len, SCRATCH - 1);
-                rooted[..rl].copy_from_slice(&root[..rl]);
+                core::ptr::copy_nonoverlapping(root, rp, rl);
                 let take = core::cmp::min(cur, SCRATCH - 1 - rl);
-                rooted[rl..rl + take].copy_from_slice(&path[..take]);
-                rooted[rl + take] = 0;
+                core::ptr::copy_nonoverlapping(path, rp.add(rl), take);
+                *rp.add(rl + take) = 0;
             }
-            if (ops.normalize_with_root)(rooted.as_mut_ptr(), root.as_ptr(), ops.max_path_len) < 0 {
+            if (ops.normalize_with_root)(rp, root, ops.max_path_len) < 0 {
                 return Err(ENAMETOOLONG);
             }
-            load(path, rooted.as_ptr());
+            store_cstr(path, SCRATCH, rp);
             Ok(())
-        } else if (ops.normalize_with_root)(path.as_mut_ptr(), root.as_ptr(), ops.max_path_len) < 0
-        {
+        } else if (ops.normalize_with_root)(path, root, ops.max_path_len) < 0 {
             Err(ENAMETOOLONG)
         } else {
             Ok(())
@@ -472,37 +533,57 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
     // SAFETY: forwarded from the caller's contract.
     let ops = unsafe { &*ops };
 
-    let mut old_resolved = [0u8; SCRATCH];
-    let mut new_resolved = [0u8; SCRATCH];
-    let mut root_buf = [0u8; SCRATCH];
+    let mut old_resolved = [MaybeUninit::<u8>::uninit(); SCRATCH];
+    let mut new_resolved = [MaybeUninit::<u8>::uninit(); SCRATCH];
+    let mut root_buf = [MaybeUninit::<u8>::uninit(); SCRATCH];
     // SAFETY: all pointers are valid per the contract above.
     unsafe {
-        load(&mut root_buf, root);
-        let mut pr = (ops.join)(cwd, old, old_resolved.as_mut_ptr(), ops.max_path_len);
-        if pr < 0 {
-            return pr;
+        let old_res_p = old_resolved.as_mut_ptr().cast::<u8>();
+        let new_res_p = new_resolved.as_mut_ptr().cast::<u8>();
+        let (root_p, root_len) = if !root.is_null() && *root == b'/' && *root.add(1) == 0 {
+            (b"/\0".as_ptr(), 1usize)
+        } else {
+            let rp = root_buf.as_mut_ptr().cast::<u8>();
+            let rl = store_cstr(rp, SCRATCH, root);
+            (rp as *const u8, rl)
+        };
+        let default_root = root_len == 1 && *root_p == b'/';
+        if default_root && is_already_normal_root(old, ops.max_path_len) {
+            store_cstr(old_res_p, core::cmp::min(ops.max_path_len, SCRATCH), old);
+        } else {
+            let pr = (ops.join)(cwd, old, old_res_p, ops.max_path_len);
+            if pr < 0 {
+                return pr;
+            }
+            if let Err(e) = pin_to_root(ops, old_res_p, root_p, root_len) {
+                return e;
+            }
         }
-        pr = (ops.join)(cwd, newpath, new_resolved.as_mut_ptr(), ops.max_path_len);
-        if pr < 0 {
-            return pr;
-        }
-        let root_slice = &root_buf[..slen(root_buf.as_ptr())];
-        if let Err(e) = pin_to_root(ops, &mut old_resolved, root_slice) {
-            return e;
-        }
-        if let Err(e) = pin_to_root(ops, &mut new_resolved, root_slice) {
-            return e;
+        if default_root && is_already_normal_root(newpath, ops.max_path_len) {
+            store_cstr(new_res_p, core::cmp::min(ops.max_path_len, SCRATCH), newpath);
+        } else {
+            let pr = (ops.join)(cwd, newpath, new_res_p, ops.max_path_len);
+            if pr < 0 {
+                return pr;
+            }
+            if let Err(e) = pin_to_root(ops, new_res_p, root_p, root_len) {
+                return e;
+            }
         }
 
-        let mut old_parent = [0u8; SCRATCH];
-        let mut old_name = [0u8; SCRATCH];
-        let mut new_parent = [0u8; SCRATCH];
-        let mut new_name = [0u8; SCRATCH];
+        let mut old_parent = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let mut old_name = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let mut new_parent = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let mut new_name = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let op_p = old_parent.as_mut_ptr().cast::<u8>();
+        let on_p = old_name.as_mut_ptr().cast::<u8>();
+        let np_p = new_parent.as_mut_ptr().cast::<u8>();
+        let nn_p = new_name.as_mut_ptr().cast::<u8>();
         let mut sr = (ops.split_parent_name)(
-            old_resolved.as_ptr(),
-            old_parent.as_mut_ptr(),
+            old_res_p,
+            op_p,
             ops.max_path_len,
-            old_name.as_mut_ptr(),
+            on_p,
             ops.max_name_len,
             ops.max_path_len,
         );
@@ -510,10 +591,10 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             return sr;
         }
         sr = (ops.split_parent_name)(
-            new_resolved.as_ptr(),
-            new_parent.as_mut_ptr(),
+            new_res_p,
+            np_p,
             ops.max_path_len,
-            new_name.as_mut_ptr(),
+            nn_p,
             ops.max_name_len,
             ops.max_path_len,
         );
@@ -521,12 +602,12 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             return sr;
         }
 
-        let same_parent = cstr_eq(old_parent.as_ptr(), new_parent.as_ptr());
-        let old_mnt = (ops.find_mount)(old_parent.as_ptr());
+        let same_parent = cstr_eq(op_p, np_p);
+        let old_mnt = (ops.find_mount)(op_p);
         let new_mnt = if same_parent {
             old_mnt
         } else {
-            (ops.find_mount)(new_parent.as_ptr())
+            (ops.find_mount)(np_p)
         };
         if old_mnt.is_null() || new_mnt.is_null() {
             return ENOENT;
@@ -535,11 +616,11 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             return EXDEV;
         }
 
-        let old_dir = (ops.lookup_path)(old_mnt, (ops.strip_mount_prefix)(old_parent.as_ptr(), old_mnt));
+        let old_dir = (ops.lookup_path)(old_mnt, (ops.strip_mount_prefix)(op_p, old_mnt));
         let new_dir = if same_parent {
             old_dir
         } else {
-            (ops.lookup_path)(new_mnt, (ops.strip_mount_prefix)(new_parent.as_ptr(), new_mnt))
+            (ops.lookup_path)(new_mnt, (ops.strip_mount_prefix)(np_p, new_mnt))
         };
         let put_dirs = |od: *mut c_void, nd: *mut c_void| {
             (ops.vnode_put)(od);
@@ -558,10 +639,8 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             put_dirs(old_dir, new_dir);
             return ENOTDIR;
         }
-        if (ops.landlock_parent)(old_resolved.as_ptr(), old_dir,
-                                 LANDLOCK_ACCESS_FS_REFER) < 0
-            || (ops.landlock_parent)(new_resolved.as_ptr(), new_dir,
-                                     LANDLOCK_ACCESS_FS_REFER) < 0
+        if (ops.landlock_parent)(old_res_p, old_dir, LANDLOCK_ACCESS_FS_REFER) < 0
+            || (ops.landlock_parent)(new_res_p, new_dir, LANDLOCK_ACCESS_FS_REFER) < 0
         {
             put_dirs(old_dir, new_dir);
             return EACCES;
@@ -580,9 +659,7 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
         let mut old_is_dir = false;
         if (ops.has_lookup)(old_dir) != 0 {
             let mut old_victim: *mut c_void = core::ptr::null_mut();
-            if (ops.lookup)(old_dir, old_name.as_ptr(), &mut old_victim) == 0
-                && !old_victim.is_null()
-            {
+            if (ops.lookup)(old_dir, on_p, &mut old_victim) == 0 && !old_victim.is_null() {
                 old_is_dir = (ops.vn_type)(old_victim) == VFS_FT_DIR;
                 let sr = (ops.sticky_may_remove)(old_dir, old_victim);
                 (ops.vnode_put)(old_victim);
@@ -596,7 +673,7 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
         let mut new_victim: *mut c_void = core::ptr::null_mut();
         if (ops.has_lookup)(new_dir) != 0 {
             let mut v: *mut c_void = core::ptr::null_mut();
-            if (ops.lookup)(new_dir, new_name.as_ptr(), &mut v) == 0 && !v.is_null() {
+            if (ops.lookup)(new_dir, nn_p, &mut v) == 0 && !v.is_null() {
                 new_victim = v;
                 if (flags & RENAME_NOREPLACE) != 0 {
                     (ops.vnode_put)(new_victim);
@@ -612,15 +689,9 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             }
         }
 
-        let r = (ops.do_rename)(
-            old_dir,
-            old_name.as_ptr(),
-            new_dir,
-            new_name.as_ptr(),
-            flags,
-        );
+        let r = (ops.do_rename)(old_dir, on_p, new_dir, nn_p, flags);
         if r == 0 {
-            (ops.notify_rename)(old_dir, old_name.as_ptr(), new_dir, new_name.as_ptr());
+            (ops.notify_rename)(old_dir, on_p, new_dir, nn_p);
             let old_m = (ops.vn_mnt)(old_dir);
             let reparent = !same_parent
                 && !old_m.is_null()
@@ -633,8 +704,8 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             if reparent {
                 (ops.dcache_invalidate_all)();
             } else {
-                (ops.dcache_invalidate)(old_dir, old_name.as_ptr());
-                (ops.dcache_invalidate)(new_dir, new_name.as_ptr());
+                (ops.dcache_invalidate)(old_dir, on_p);
+                (ops.dcache_invalidate)(new_dir, nn_p);
             }
         }
         (ops.vnode_put)(new_victim);

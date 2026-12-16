@@ -14,31 +14,18 @@ static uint32_t user_visible_mode(uint32_t mode) {
 }
 
 int64_t sys_mkdirat(int dirfd, const char *path, int mode) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp1 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp1 < 0) return prp1;
-    if (kpath[0] == '\0') return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), false);
     if (pr < 0) return pr;
     return vfs_mkdir(full, mode);
 }
 
 int64_t sys_unlinkat(int dirfd, const char *path, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp2 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp2 < 0) return prp2;
-    if (kpath[0] == '\0') return -ENOENT;
     if (flags & ~(AT_REMOVEDIR)) return -EINVAL;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), false);
     if (pr < 0) return pr;
-    int64_t ret;
-    if (flags & AT_REMOVEDIR) ret = vfs_rmdir(full);
-    else ret = vfs_unlink(full);
-    return ret;
+    return (flags & AT_REMOVEDIR) ? vfs_rmdir(full) : vfs_unlink(full);
 }
 
 int64_t sys_renameat(int olddir, const char *oldpath,
@@ -54,17 +41,10 @@ int64_t sys_renameat2(int olddir, const char *oldpath,
         return -EINVAL;
     if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE))
         return -EINVAL;
-    if (!oldpath || !newpath) return -EFAULT;
-    char kold[MAX_PATH_LEN], knew[MAX_PATH_LEN];
-    long prp3 = user_path_strncpy(kold, oldpath, MAX_PATH_LEN);
-    if (prp3 < 0) return prp3;
-    long prp4 = user_path_strncpy(knew, newpath, MAX_PATH_LEN);
-    if (prp4 < 0) return prp4;
-    if (kold[0] == '\0' || knew[0] == '\0') return -ENOENT;
     char fold[MAX_PATH_LEN], fnew[MAX_PATH_LEN];
-    int pr = syscall_path_at(olddir, kold, fold, sizeof(fold));
+    int pr = syscall_user_path_at(olddir, oldpath, fold, sizeof(fold), false);
     if (pr < 0) return pr;
-    pr = syscall_path_at(newdir, knew, fnew, sizeof(fnew));
+    pr = syscall_user_path_at(newdir, newpath, fnew, sizeof(fnew), false);
     if (pr < 0) return pr;
     return vfs_rename_flags(fold, fnew, (unsigned int)flags);
 }
@@ -127,19 +107,13 @@ int64_t sys_fstat(int fd, void *st) {
 
 int64_t sys_fstatat(int dirfd, const char *path, void *st, int flags) {
     if (!path || !st) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp5 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp5 < 0) return prp5;
+    char full[MAX_PATH_LEN];
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), true);
+    if (pr < 0) return pr;
     kstat_t kst;
-    int r;
-    if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
-        r = vfs_fstat(dirfd, &kst);
-    } else {
-        char full[MAX_PATH_LEN];
-        int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
-        if (pr < 0) return pr;
-        r = vfs_fstatat(AT_FDCWD, full, &kst, flags);
-    }
+    int r = ((flags & AT_EMPTY_PATH) && full[0] == '\0')
+                ? vfs_fstat(dirfd, &kst)
+                : vfs_fstatat(AT_FDCWD, full, &kst, flags);
     if (r < 0) return r;
     arch_copy_kstat_to_user(st, &kst);
     return 0;
@@ -179,27 +153,16 @@ __attribute__((noinline)) int64_t sys_readlinkat(int dirfd, const char *path, ch
 }
 
 int64_t sys_faccessat(int dirfd, const char *path, int mode) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long copied = user_strncpy(kpath, path, MAX_PATH_LEN);
-    if (copied < 0) return -EFAULT;
-    if (copied >= MAX_PATH_LEN - 1) return -ENAMETOOLONG;
-    if (kpath[0] == '\0') return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), false);
     if (pr < 0) return pr;
     return vfs_faccessat(AT_FDCWD, full, mode);
 }
 
 int64_t sys_faccessat2(int dirfd, const char *path, int mode, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long copied = user_strncpy(kpath, path, MAX_PATH_LEN);
-    if (copied < 0) return -EFAULT;
-    if (copied >= MAX_PATH_LEN - 1) return -ENAMETOOLONG;
-    if (kpath[0] == '\0' && !(flags & AT_EMPTY_PATH)) return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full),
+                                  (flags & AT_EMPTY_PATH) != 0);
     if (pr < 0) return pr;
     return vfs_faccessat2(AT_FDCWD, full, mode, flags);
 }
@@ -214,19 +177,15 @@ int64_t sys_fchmod(int fd, int mode) {
 }
 
 int64_t sys_fchmodat(int dirfd, const char *path, int mode, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp7 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp7 < 0) return prp7;
-    if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
+    char full[MAX_PATH_LEN];
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full),
+                                  (flags & AT_EMPTY_PATH) != 0);
+    if (pr < 0) return pr;
+    if ((flags & AT_EMPTY_PATH) && full[0] == '\0') {
         int64_t gfd = fdtable_get_current(dirfd);
         if (gfd < 0) return gfd;
         return vfs_fchmod((int)gfd, mode);
     }
-    if (kpath[0] == '\0') return -ENOENT;
-    char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
-    if (pr < 0) return pr;
     return vfs_chmodat(AT_FDCWD, full, mode, flags);
 }
 

@@ -1,6 +1,7 @@
 #include "syscall_internal.h"
 #include "fs/vfs/mount.h"
 #include "fs/vfs/path.h"
+#include "sys/usercopy.h"
 
 int syscall_sig_diag_count = 0;
 int syscall_sleep_diag_count = 0;
@@ -84,4 +85,29 @@ int syscall_path_at(int dirfd, const char *path, char *out, size_t outsz) {
     if (rooted)
         vfs_path_normalize_absolute_with_root(out, root);
     return 0;
+}
+
+int syscall_user_path_at(int dirfd, const char *upath, char *out, size_t outsz,
+                         bool allow_empty)
+{
+    if (!upath || !out || outsz == 0)
+        return -EFAULT;
+    long n = user_path_strncpy(out, upath, outsz);
+    if (n < 0)
+        return (int)n;
+    if (out[0] == '\0')
+        return allow_empty ? 0 : -ENOENT;
+    task_t *t = proc_current();
+    if (!t)
+        return -ESRCH;
+    if (out[0] == '/' &&
+        (!t->fs.root_path[0] ||
+         (t->fs.root_path[0] == '/' && t->fs.root_path[1] == '\0')))
+        return 0;
+    char kpath[MAX_PATH_LEN];
+    size_t len = (size_t)n;
+    if (len >= sizeof(kpath))
+        return -ENAMETOOLONG;
+    memcpy(kpath, out, len + 1);
+    return syscall_path_at(dirfd, kpath, out, outsz);
 }

@@ -13,6 +13,8 @@ extern int syscall_sig_diag_count;
 extern int syscall_sleep_diag_count;
 
 int syscall_path_at(int dirfd, const char *path, char *out, size_t outsz);
+int syscall_user_path_at(int dirfd, const char *upath, char *out, size_t outsz,
+                         bool allow_empty);
 
 #include "abi/linux/syscall_entry.h"
 
