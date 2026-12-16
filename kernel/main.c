@@ -558,68 +558,203 @@ void kernel_main(void) {
 #endif
 }
 
+#ifdef CONFIG_DUAL_ABI_WAIT_TEST
+static void init_run_boot_wait_tests(void) {
+    extern void a20_fd_limit_test_run(void);
+    extern void a20_task_share_test_run(void);
+    extern void a20_exec_handoff_test_run(void);
+    extern void a20_exec_fd_handoff_test_run(void);
+    extern void a20_open_sideeffect_test_run(void);
+    extern void a20_wait_race_test_run(void);
+    extern void a20_wait_lifetime_test_run(void);
+    extern void a20_wait_concurrency_test_run(void);
+    extern void a20_wait_multi_test_run(void);
+    extern void a20_wait_nested_test_run(void);
+    extern void a20_resource_accounting_test_run(void);
+    extern void a20_resource_ext_test_run(void);
+    extern void a20_eventpoll_capacity_test_run(void);
+    extern void a20_fifo_signal_test_run(void);
+    a20_fd_limit_test_run();
+    a20_task_share_test_run();
+    a20_exec_handoff_test_run();
+    a20_exec_fd_handoff_test_run();
+    a20_open_sideeffect_test_run();
+    a20_fifo_signal_test_run();
+    a20_wait_race_test_run();
+    a20_wait_lifetime_test_run();
+    a20_wait_concurrency_test_run();
+    a20_wait_multi_test_run();
+    a20_wait_nested_test_run();
+    a20_resource_accounting_test_run();
+    a20_resource_ext_test_run();
+    a20_eventpoll_capacity_test_run();
+#ifdef CONFIG_FDTABLE_CHUNKED
+    extern void a20_server_chunk_test_run(void);
+    a20_server_chunk_test_run();
+#endif
+#ifdef CONFIG_DUAL_ABI_BENCH_100K
+    extern void a20_dual_abi_capacity_bench_run(void);
+    a20_dual_abi_capacity_bench_run();
+#endif
+}
+#endif
+
+static int init_open_program(task_t *cur, char distro_interp[MAX_PATH_LEN],
+                             char distro_script[MAX_PATH_LEN],
+                             int *is_shebang, const char **out_path) {
+    const char *init_path = NULL;
+    int fd = -1;
+    int distro_via_embedded_init = 0;
+#if defined(CONFIG_WIFI_RTW89) || defined(CONFIG_WIFI_WCN7850) || defined(CONFIG_RAMFS_DESKTOP_TOOLS)
+    distro_via_embedded_init = 1;
+#endif
+    if (!distro_via_embedded_init) {
+        int marker_fd = vfs_open("/extra/etc/a20-distro", O_RDONLY, 0);
+        if (marker_fd >= 0) {
+            vfs_close(marker_fd);
+            printf("[INIT] Distro rootfs detected (/extra/etc/a20-distro)\n");
+            vnode_t *distro_root = vfs_resolve("/extra");
+            if (distro_root) {
+                vfs_task_root_set(cur, distro_root->mnt, distro_root, "/extra");
+                vnode_put(distro_root);
+            } else {
+                strncpy(cur->fs.root_path, "/extra", MAX_PATH_LEN - 1);
+                cur->fs.root_path[MAX_PATH_LEN - 1] = '\0';
+            }
+            printf("[INIT] Chrooted to /extra\n");
+
+            int init_fd = vfs_open("/sbin/init", O_RDONLY, 0);
+            if (init_fd >= 0) {
+                char magic[2];
+                if (vfs_read(init_fd, magic, 2) == 2 && magic[0] == '#' && magic[1] == '!') {
+                    char buf[256];
+                    vfs_lseek(init_fd, 0, SEEK_SET);
+                    int n = vfs_read(init_fd, buf, sizeof(buf) - 1);
+                    if (n > 0) {
+                        buf[n] = '\0';
+                        char *cp = buf + 2;
+                        while (*cp == ' ' || *cp == '\t') cp++;
+                        char *end = cp;
+                        while (*end && *end != ' ' && *end != '\t' && *end != '\n' && *end != '\r')
+                            end++;
+                        *end = '\0';
+                        strncpy(distro_interp, cp, MAX_PATH_LEN - 1);
+                        distro_interp[MAX_PATH_LEN - 1] = '\0';
+                        strncpy(distro_script, "/sbin/init", MAX_PATH_LEN - 1);
+                        *is_shebang = 1;
+                        printf("[INIT] Distro shebang: %s %s\n", distro_interp, distro_script);
+                    }
+                }
+                vfs_close(init_fd);
+            }
+            init_path = *is_shebang ? distro_interp : "/sbin/init";
+            printf("[INIT] opening %s (distro mode)...\n", init_path);
+            fd = vfs_open(init_path, O_RDONLY, 0);
+            if (fd < 0)
+                panic("init: distro %s not found: %d\n", init_path, fd);
+        }
+    }
+    if (!init_path) {
+#ifdef CONFIG_EXTERNAL_ROOT
+        init_path = "/a20/init";
+#else
+        init_path = "/bin/init";
+#endif
+        printf("[INIT] opening %s...\n", init_path);
+        fd = vfs_open(init_path, O_RDONLY, 0);
+        if (fd < 0) {
+            printf("[INIT] Cannot open %s: %d\n", init_path, fd);
+            init_path = "/init";
+            fd = vfs_open(init_path, O_RDONLY, 0);
+            if (fd < 0) panic("init: no init program found");
+        }
+    }
+    *out_path = init_path;
+    return fd;
+}
+
+static void init_log_elf_fingerprint(int fd) {
+    kstat_t init_stat;
+    union { Elf32_Ehdr e32; Elf64_Ehdr e64; } ehdr = {0};
+    uint64_t hash = 14695981039346656037ULL, size = 0;
+    if (vfs_fstat(fd, &init_stat) == 0) size = init_stat.st_size;
+    int ehdr_len = vfs_pread(fd, (char *)&ehdr, sizeof(ehdr), 0);
+    char hash_buf[1024];
+    for (uint64_t off = 0; off < size; off += sizeof(hash_buf)) {
+        size_t want = (size_t)(size - off);
+        if (want > sizeof(hash_buf)) want = sizeof(hash_buf);
+        int got = vfs_pread(fd, hash_buf, want, off);
+        if (got <= 0) break;
+        for (int i = 0; i < got; i++) {
+            hash ^= (uint8_t)hash_buf[i];
+            hash *= 1099511628211ULL;
+        }
+        if ((size_t)got != want) break;
+    }
+    const uint8_t *ident = ehdr.e64.e_ident;
+    int valid = ehdr_len >= 16 && ident[0] == 0x7f && ident[1] == 'E' &&
+                ident[2] == 'L' && ident[3] == 'F';
+    uint16_t machine = 0;
+    uint64_t entry = 0;
+    if (valid && ident[4] == ELFCLASS64 && ehdr_len >= (int)sizeof(ehdr.e64)) {
+        machine = ehdr.e64.e_machine;
+        entry = ehdr.e64.e_entry;
+    } else if (valid && ident[4] == ELFCLASS32 && ehdr_len >= (int)sizeof(ehdr.e32)) {
+        machine = ehdr.e32.e_machine;
+        entry = ehdr.e32.e_entry;
+    } else {
+        valid = 0;
+    }
+    if (valid)
+        printf("[INIT] image: size=%lu fnv1a64=%016lx class=%u machine=%u file-entry=0x%lx\n",
+               (unsigned long)size, (unsigned long)hash, (unsigned)ident[4],
+               (unsigned)machine, (unsigned long)entry);
+    else
+        printf("[INIT] image: size=%lu fnv1a64=%016lx (invalid ELF header)\n",
+               (unsigned long)size, (unsigned long)hash);
+}
+
+#ifndef CONFIG_NOMMU
+static void init_verify_entry_mapping(const elf_load_info_t *info) {
+    mm_leaf_info_t entry_leaf;
+    uint32_t entry_insn = 0;
+    if (mm_query_leaf(info->pgdir, info->entry, &entry_leaf)) {
+        if (!(entry_leaf.flags & PTE_U) ||
+#if PTE_X != 0
+            !(entry_leaf.flags & PTE_X) ||
+#endif
+            !mm_fetch_user_insn32(info->pgdir, info->entry, &entry_insn))
+            panic("init: entry is not a readable user executable mapping");
+        printf("[INIT] entry map: pa=0x%lx flags=0x%lx insn=0x%08x\n",
+               (unsigned long)entry_leaf.pa, (unsigned long)entry_leaf.flags, entry_insn);
+        return;
+    }
+    mm_seg_t *vma = info->mmap;
+    while (vma && !(info->entry >= vma->start && info->entry < vma->end))
+        vma = vma->next;
+    if (!vma ||
+#if PTE_X != 0
+        !(vma->pte_flags & PTE_X) ||
+#endif
+        !(vma->pte_flags & PTE_U))
+        panic("init: entry is not an executable demand mapping");
+    printf("[INIT] entry map: demand-paged flags=0x%lx\n", (unsigned long)vma->pte_flags);
+}
+#endif
+
 void init_kthread(void) {
     task_t *cur = proc_current();
     printf("[INIT] init_kthread started (pid=%d)\n", cur ? cur->pid : 0);
 
 #ifdef CONFIG_DUAL_ABI_WAIT_TEST
-    {
-        /* The fd-limit and lost-wakeup tests need a private table and a real
-         * parkable task, so run them here rather than on the boot context. */
-        extern void a20_fd_limit_test_run(void);
-        extern void a20_task_share_test_run(void);
-        extern void a20_exec_handoff_test_run(void);
-        extern void a20_exec_fd_handoff_test_run(void);
-        extern void a20_open_sideeffect_test_run(void);
-        extern void a20_wait_race_test_run(void);
-        extern void a20_wait_lifetime_test_run(void);
-        extern void a20_wait_concurrency_test_run(void);
-        extern void a20_wait_multi_test_run(void);
-        extern void a20_wait_nested_test_run(void);
-        extern void a20_resource_accounting_test_run(void);
-        extern void a20_resource_ext_test_run(void);
-        extern void a20_eventpoll_capacity_test_run(void);
-#ifdef CONFIG_FDTABLE_CHUNKED
-        extern void a20_server_chunk_test_run(void);
+    init_run_boot_wait_tests();
 #endif
-        extern void a20_fifo_signal_test_run(void);
-        a20_fd_limit_test_run();
-        a20_task_share_test_run();
-        a20_exec_handoff_test_run();
-        a20_exec_fd_handoff_test_run();
-        a20_open_sideeffect_test_run();
-        a20_fifo_signal_test_run();
-        a20_wait_race_test_run();
-        a20_wait_lifetime_test_run();
-        a20_wait_concurrency_test_run();
-        a20_wait_multi_test_run();
-        a20_wait_nested_test_run();
-        a20_resource_accounting_test_run();
-        a20_resource_ext_test_run();
-        a20_eventpoll_capacity_test_run();
-#ifdef CONFIG_FDTABLE_CHUNKED
-        a20_server_chunk_test_run();
-#endif
-#ifdef CONFIG_DUAL_ABI_BENCH_100K
-        {
-            extern void a20_dual_abi_capacity_bench_run(void);
-            a20_dual_abi_capacity_bench_run();
-        }
-#endif
-    }
-#endif
-
 #ifdef CONFIG_DESKTOP_TABLE_BENCH
-    {
-        extern void a20_desktop_table_bench_run(void);
-        a20_desktop_table_bench_run();
-    }
+    extern void a20_desktop_table_bench_run(void);
+    a20_desktop_table_bench_run();
 #endif
-
 #ifdef CONFIG_RAMFS_DISTRO
     if (boot_distro_needs_retry) {
-        /* Storage progress can now run alongside init. Select the root
-         * before looking up runtime driver packages or launching PID 1. */
         int rc = mount_boot_distro(1);
         if (rc)
             klog_event(KLOG_WARN, "DISTRO", "desktop root unavailable (%d); starting RAM shell\n", rc);
@@ -640,235 +775,46 @@ void init_kthread(void) {
     arch_run_bootarg_selftests();
     a20_driver_boot_selftests();
     hyp_boot_selftest();
-
-    /* Generic systems discover optional packages after the root filesystem is
-     * available. Embedded deployments link all drivers into the kernel. */
 #ifdef CONFIG_DRIVER_DEPLOYMENT_GENERIC
     driver_manager_init();
 #endif
-
-    /* BSD starts a process-context executor here even when the NIC driver is
-     * statically linked. Driver packaging must not decide whether it starts. */
     if (!current_board || !current_board->defer_network_init)
         net_stack_attach_interfaces();
-
     driver_runtime_selftest_runtime();
-
 #ifdef CONFIG_BSD_BOOTSTRAP_TEST
     extern void a20_bsd_bootstrap_test(void);
     a20_bsd_bootstrap_test();
 #endif
 
     const char *init_path = NULL;
-    int fd = -1;
-    char distro_interp[MAX_PATH_LEN];
-    char distro_script[MAX_PATH_LEN];
+    char distro_interp[MAX_PATH_LEN], distro_script[MAX_PATH_LEN];
     int is_distro_shebang = 0;
-
-    int distro_via_embedded_init = 0;
-#if defined(CONFIG_WIFI_RTW89) || defined(CONFIG_WIFI_WCN7850) || defined(CONFIG_RAMFS_DESKTOP_TOOLS)
-    /* Stage embedded radio/desktop tools in RAM before executing the
-     * distribution's unmodified init; desktop staging is radio-independent. */
-    distro_via_embedded_init = 1;
-#endif
-    if (!distro_via_embedded_init) {
-        int marker_fd = vfs_open("/extra/etc/a20-distro", O_RDONLY, 0);
-        if (marker_fd >= 0) {
-            vfs_close(marker_fd);
-            printf("[INIT] Distro rootfs detected (/extra/etc/a20-distro)\n");
-            {
-                /* Take the root as the (mount, vnode) pair it is, the same
-                 * way chroot(2) does, so every later decision -- umount
-                 * busy checks, pivot_root, confinement -- sees an object
-                 * rather than a string it has to re-parse. */
-                vnode_t *distro_root = vfs_resolve("/extra");
-                if (distro_root) {
-                    vfs_task_root_set(cur, distro_root->mnt, distro_root,
-                                      "/extra");
-                    vnode_put(distro_root);
-                } else {
-                    strncpy(cur->fs.root_path, "/extra", MAX_PATH_LEN - 1);
-                    cur->fs.root_path[MAX_PATH_LEN - 1] = '\0';
-                }
-            }
-            printf("[INIT] Chrooted to /extra\n");
-
-            int init_fd = vfs_open("/sbin/init", O_RDONLY, 0);
-            if (init_fd >= 0) {
-                char magic[2];
-                int n = vfs_read(init_fd, magic, 2);
-                if (n == 2 && magic[0] == '#' && magic[1] == '!') {
-                    char buf[256];
-                    vfs_lseek(init_fd, 0, SEEK_SET);
-                    n = vfs_read(init_fd, buf, sizeof(buf) - 1);
-                    if (n > 0) {
-                        buf[n] = '\0';
-                        char *cp = buf + 2;
-                        while (*cp == ' ' || *cp == '\t')
-                            cp++;
-                        char *end = cp;
-                        while (*end && *end != ' ' && *end != '\t' &&
-                               *end != '\n' && *end != '\r')
-                            end++;
-                        *end = '\0';
-                        strncpy(distro_interp, cp, MAX_PATH_LEN - 1);
-                        distro_interp[MAX_PATH_LEN - 1] = '\0';
-                        strncpy(distro_script, "/sbin/init", MAX_PATH_LEN - 1);
-                        is_distro_shebang = 1;
-                        printf("[INIT] Distro shebang: %s %s\n", distro_interp,
-                               distro_script);
-                    }
-                }
-                vfs_close(init_fd);
-            }
-
-            init_path = is_distro_shebang ? distro_interp : "/sbin/init";
-            printf("[INIT] opening %s (distro mode)...\n", init_path);
-            fd = vfs_open(init_path, O_RDONLY, 0);
-            if (fd < 0)
-                panic("init: distro %s not found: %d\n", init_path, fd);
-        }
-    }
-
-    if (!init_path) {
-#ifdef CONFIG_EXTERNAL_ROOT
-        init_path = "/a20/init";
-#else
-        init_path = "/bin/init";
-#endif
-        printf("[INIT] opening %s...\n", init_path);
-        fd = vfs_open(init_path, O_RDONLY, 0);
-        if (fd < 0) {
-            printf("[INIT] Cannot open %s: %d\n", init_path, fd);
-            init_path = "/init";
-            fd = vfs_open(init_path, O_RDONLY, 0);
-            if (fd < 0) {
-                panic("init: no init program found");
-            }
-        }
-    }
-
-    /* Print enough information to distinguish a stale converted VDI from the
-     * image that was just built.  The hash is diagnostic (FNV-1a), not a
-     * security primitive; it deliberately avoids pulling crypto into PID 1
-     * bootstrap. */
-    kstat_t init_stat;
-    union {
-        Elf32_Ehdr e32;
-        Elf64_Ehdr e64;
-    } init_ehdr = {0};
-    uint64_t init_hash = 14695981039346656037ULL;
-    uint64_t init_size = 0;
-    if (vfs_fstat(fd, &init_stat) == 0)
-        init_size = init_stat.st_size;
-    int ehdr_len = vfs_pread(fd, (char *)&init_ehdr, sizeof(init_ehdr), 0);
-    char hash_buf[1024];
-    for (uint64_t off = 0; off < init_size; off += sizeof(hash_buf)) {
-        size_t want = (size_t)(init_size - off);
-        if (want > sizeof(hash_buf))
-            want = sizeof(hash_buf);
-        int got = vfs_pread(fd, hash_buf, want, off);
-        if (got <= 0)
-            break;
-        for (int i = 0; i < got; i++) {
-            init_hash ^= (uint8_t)hash_buf[i];
-            init_hash *= 1099511628211ULL;
-        }
-        if ((size_t)got != want)
-            break;
-    }
-    const uint8_t *ident = init_ehdr.e64.e_ident;
-    int valid_ident = ehdr_len >= 16 && ident[0] == 0x7f && ident[1] == 'E' &&
-                      ident[2] == 'L' && ident[3] == 'F';
-    uint16_t image_machine = 0;
-    uint64_t image_entry = 0;
-    if (valid_ident && ident[4] == ELFCLASS64 &&
-        ehdr_len >= (int)sizeof(init_ehdr.e64)) {
-        image_machine = init_ehdr.e64.e_machine;
-        image_entry = init_ehdr.e64.e_entry;
-    } else if (valid_ident && ident[4] == ELFCLASS32 &&
-               ehdr_len >= (int)sizeof(init_ehdr.e32)) {
-        image_machine = init_ehdr.e32.e_machine;
-        image_entry = init_ehdr.e32.e_entry;
-    } else {
-        valid_ident = 0;
-    }
-    if (valid_ident) {
-        printf("[INIT] image: size=%lu fnv1a64=%016lx class=%u machine=%u "
-               "file-entry=0x%lx\n",
-               (unsigned long)init_size, (unsigned long)init_hash,
-               (unsigned)ident[4], (unsigned)image_machine,
-               (unsigned long)image_entry);
-    } else {
-        printf("[INIT] image: size=%lu fnv1a64=%016lx (invalid ELF header)\n",
-               (unsigned long)init_size, (unsigned long)init_hash);
-    }
+    int fd = init_open_program(cur, distro_interp, distro_script,
+                               &is_distro_shebang, &init_path);
+    init_log_elf_fingerprint(fd);
 
     printf("[INIT] loading ELF...\n");
     elf_load_info_t info;
     int ret = elf_load(fd, init_path, &info);
     vfs_close(fd);
-
-    if (ret < 0) {
-        panic("init: ELF load failed: %d\n", ret);
-    }
-
+    if (ret < 0) panic("init: ELF load failed: %d\n", ret);
     printf("[INIT] ELF loaded: entry=0x%lx stack=0x%lx\n",
            (unsigned long)info.entry, (unsigned long)info.stack_top);
 
 #ifndef CONFIG_NOMMU
-    mm_leaf_info_t entry_leaf;
-    uint32_t entry_insn = 0;
-    int entry_present = mm_query_leaf(info.pgdir, info.entry, &entry_leaf);
-    if (entry_present) {
-        if (!(entry_leaf.flags & PTE_U) ||
-#if PTE_X != 0
-            !(entry_leaf.flags & PTE_X) ||
-#endif
-            !mm_fetch_user_insn32(info.pgdir, info.entry, &entry_insn))
-            panic("init: entry is not a readable user executable mapping");
-        printf("[INIT] entry map: pa=0x%lx flags=0x%lx insn=0x%08x\n",
-               (unsigned long)entry_leaf.pa, (unsigned long)entry_leaf.flags,
-               entry_insn);
-    } else {
-        mm_seg_t *entry_vma = info.mmap;
-        while (entry_vma &&
-               !(info.entry >= entry_vma->start && info.entry < entry_vma->end))
-            entry_vma = entry_vma->next;
-        if (!entry_vma ||
-#if PTE_X != 0
-            !(entry_vma->pte_flags & PTE_X) ||
-#endif
-            !(entry_vma->pte_flags & PTE_U))
-            panic("init: entry is not an executable demand mapping");
-        printf("[INIT] entry map: demand-paged flags=0x%lx\n",
-               (unsigned long)entry_vma->pte_flags);
-    }
+    init_verify_entry_mapping(&info);
 #endif
 
-    /* Set up the initial user stack with argc/argv/envp/auxv so the
-     * C runtime (crt1.o / musl) finds a valid stack layout.  Without
-     * this, __libc_start_main dereferences garbage and the init
-     * process crashes silently before ever reaching main().
-     */
     char *init_argv[4] = {NULL};
-    int init_argc = 1;
-    if (is_distro_shebang) {
-        init_argv[0] = distro_interp;
-        init_argv[1] = distro_script;
-        init_argc = 2;
-    } else {
-        init_argv[0] = (char *)init_path;
-    }
-    /* The initial user image keeps the syscall time path (no vDSO); what it execs
-     * gets the vDSO through the regular exec path (proc/exec.c). */
+    int init_argc = is_distro_shebang ? 2 : 1;
+    init_argv[0] = is_distro_shebang ? distro_interp : (char *)init_path;
+    if (is_distro_shebang) init_argv[1] = distro_script;
+
     uintptr_t init_auxv[A20_AUXV_MAX_PAIRS][2];
     uint32_t init_auxv_n = 0;
     uint64_t user_sp = elf_setup_stack(info.stack_top, init_argc, init_argv,
                                        NULL, &info, 0, init_auxv, &init_auxv_n);
-    if (user_sp == 0) {
-        panic("init: elf_setup_stack failed");
-    }
+    if (user_sp == 0) panic("init: elf_setup_stack failed");
     printf("[INIT] user_sp=0x%lx\n", (unsigned long)user_sp);
 
     size_t init_total_vm = 0;
@@ -876,26 +822,16 @@ void init_kthread(void) {
         init_total_vm += (v->end - v->start) / PAGE_SIZE;
 
     ret = proc_alloc_user_image(info.entry, user_sp, info.pgdir, info.mmap,
-                                info.brk, info.stack_top, init_total_vm,
-                                info.tls_tp
+                                info.brk, info.stack_top, init_total_vm, info.tls_tp
 #ifdef CONFIG_NOMMU
-                                ,
-                                info.nommu_allocs, info.nommu_alloc_sizes,
+                                , info.nommu_allocs, info.nommu_alloc_sizes,
                                 info.nommu_alloc_types, info.num_nommu_allocs
 #endif
-                                ,
-                                PROC_USER_IMAGE_BOOT_INIT | PROC_USER_IMAGE_DEFER_READY);
-    if (ret != 1) {
-        panic("init: PID 1 creation failed: %d\n", ret);
-    }
+                                , PROC_USER_IMAGE_BOOT_INIT | PROC_USER_IMAGE_DEFER_READY);
+    if (ret != 1) panic("init: PID 1 creation failed: %d\n", ret);
 
-    /* Complete loader-owned state before PID1 becomes runnable. */
     task_t *init_task = proc_find_get(ret);
-    if (!init_task || !init_task->mm)
-        panic("init: missing initial address space");
-    /* The boot image bypasses exec_commit(), so install its executable path
-     * here too. Otherwise /proc/1/exe falls back to /bin/sh even when PID 1
-     * is an ELF init such as OpenRC. Use the selected interpreter for scripts. */
+    if (!init_task || !init_task->mm) panic("init: missing initial address space");
     strncpy(init_task->exec_path, init_path, sizeof(init_task->exec_path) - 1);
     init_task->exec_path[sizeof(init_task->exec_path) - 1] = '\0';
     init_task->mm->auxv_n = init_auxv_n;
@@ -903,18 +839,13 @@ void init_kthread(void) {
         init_task->mm->auxv[i][0] = init_auxv[i][0];
         init_task->mm->auxv[i][1] = init_auxv[i][1];
     }
-
 #ifdef CONFIG_NOMMU
     arch_flush_icache_range((const void *)info.load_addr, info.load_size);
 #else
-    /* map_segment() cleaned executable pages through their direct-map alias;
-     * discard any stale instruction lines before this image first runs. */
     arch_fence_i();
 #endif
-
     printf("[INIT] user init created: pid=%d entry=0x%lx sp=0x%lx\n", ret,
            (unsigned long)info.entry, (unsigned long)user_sp);
-
     boot_report_init_prepared(init_path, ret);
     proc_publish_deferred_task(init_task);
     proc_put(init_task);
