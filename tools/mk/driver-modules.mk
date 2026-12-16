@@ -90,7 +90,10 @@ ifeq ($(TOOLCHAIN),llvm)
 DRVMOD_GCC := $(LLVM_CC) $(LLVM_LINK)
 DRVMOD_CFLAGS += -Wno-typedef-redefinition
 endif
-DRVMOD_CFLAGS += -std=gnu99
+# The loader protects one executable .text section per package. Keep GCC's
+# cold basic blocks in that section when optimizing driver modules.
+DRVMOD_TEXT_FLAGS := $(if $(filter llvm,$(TOOLCHAIN)),,-fno-reorder-blocks-and-partition)
+DRVMOD_CFLAGS += -O2 $(DRVMOD_TEXT_FLAGS) -fno-builtin -std=gnu99
 ifeq ($(ARCH),x86_64)
 DRVMOD_CFLAGS += -DCONFIG_NR_CPUS=$(NR_CPUS)
 endif
@@ -391,12 +394,9 @@ $(DRVMOD_BUILD_DIR)/e1000.a20drv: $(DRVMOD_DIR)/e1000.c kernel/drivers/net/e1000
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-# The loader protects one executable .text section per package. Keep GCC's
-# cold basic blocks in that section when optimizing these larger drivers.
-X86_MODULE_TEXT_FLAGS := $(if $(filter llvm,$(TOOLCHAIN)),,-fno-reorder-blocks-and-partition)
 $(addprefix $(DRVMOD_BUILD_DIR)/,i2c-designware.a20drv i2c-hid.a20drv rtw89-pci.a20drv): $(DRVMOD_BUILD_DIR)/%.a20drv: $(DRVMOD_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -O2 $(X86_MODULE_TEXT_FLAGS) -fno-stack-protector -fno-builtin -c $< -o $@
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -fno-stack-protector -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/r8169.a20drv: $(DRVMOD_DIR)/r8169.c kernel/drivers/net/r8169.c
 	@mkdir -p $(dir $@)
