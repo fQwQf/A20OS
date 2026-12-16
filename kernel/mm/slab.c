@@ -25,6 +25,21 @@
 static const size_t slab_sizes[SLAB_NR_CACHES] = {
     32, 64, 128, 256, 512, 1024, 2048
 };
+static const uint16_t slab_objs_per_slab[SLAB_NR_CACHES] = {
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 32,
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 64,
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 128,
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 256,
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 512,
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 1024,
+    (PAGE_SIZE - SLAB_HDR_SIZE) / 2048,
+};
+
+static inline int slab_size_to_idx(size_t size) {
+    if (size <= 32)
+        return 0;
+    return (int)(31 - __builtin_clz((unsigned int)(size - 1)) - 4);
+}
 
 typedef struct slab_page {
     struct slab_page *next;
@@ -74,7 +89,7 @@ typedef struct {
     slab_page_t   *spare;
     size_t         spare_count;
     spinlock_t     lock;
-} slab_cache_t;
+} __attribute__((aligned(64))) slab_cache_t;
 
 static slab_cache_t caches[SLAB_NR_CACHES];
 
@@ -135,7 +150,7 @@ static int slab_page_valid(slab_page_t *sp) {
         sp->state != SLAB_STATE_FULL &&
         sp->state != SLAB_STATE_SPARE)
         return 0;
-    if (sp->total != caches[sp->cache_idx].objs_per_slab) return 0;
+    if (sp->total != slab_objs_per_slab[sp->cache_idx]) return 0;
     if (sp->total > SLAB_BITMAP_BITS) return 0;
     if (CONFIG_SLAB_DEBUG && slab_popcount(sp) != sp->in_use) return 0;
     return 1;
@@ -170,14 +185,9 @@ static slab_page_t *slab_grow(int idx) {
     if (pfn == PFN_NONE) return NULL;
 
     slab_page_t *sp = (slab_page_t *)pfn_to_virt(pfn);
-    memset(sp, 0, PAGE_SIZE);
+    memset(sp, 0, sizeof(*sp));
     sp->cache_idx = (uint8_t)idx;
-    sp->in_use    = 0;
     sp->total     = (uint16_t)c->objs_per_slab;
-    sp->prev      = NULL;
-    sp->next      = NULL;
-    memset(sp->alloc_bits, 0, sizeof(sp->alloc_bits));
-    sp->state     = SLAB_STATE_NONE;
     sp->magic     = SLAB_MAGIC;
 
     // If the object is so large that not even one fits in a page, give up
@@ -302,7 +312,6 @@ static void *slab_alloc_obj_locked(int idx) {
         slab_list_push(&c->partial, sp);
     }
 
-    size_t obj_size = c->obj_size;
     if (!slab_page_valid(sp)) {
         printf("[SLAB BUG] kmalloc: invalid slab page sp=%p idx=%d magic=0x%x cache_idx=%u total=%u\n",
                (void *)sp, idx, sp ? sp->magic : 0U, sp ? sp->cache_idx : 0U,
@@ -310,7 +319,7 @@ static void *slab_alloc_obj_locked(int idx) {
         panic("kmalloc: invalid slab page");
     }
 #if CONFIG_SLAB_DEBUG
-    slab_validate_sp(sp, "kmalloc-pre", obj_size);
+    slab_validate_sp(sp, "kmalloc-pre", c->obj_size);
 #endif
 
     void *obj = sp->free_list;
@@ -321,7 +330,9 @@ static void *slab_alloc_obj_locked(int idx) {
     }
     /* Validate that obj lies inside this slab page */
     uintptr_t offset = (uintptr_t)obj - (uintptr_t)sp;
-    if ((offset - SLAB_HDR_SIZE) % obj_size != 0 || offset >= PAGE_SIZE) {
+    unsigned shift = (unsigned)(idx + 5);
+    if (offset < SLAB_HDR_SIZE || offset >= PAGE_SIZE ||
+        ((offset - SLAB_HDR_SIZE) & ((1UL << shift) - 1)) != 0) {
         printf("[SLAB BUG] kmalloc: bad free_list obj=%p sp=%p offset=%lu idx=%d\n",
                obj, (void *)sp, (unsigned long)offset, idx);
         printf("[SLAB DBG] hex dump of sp page:\n");
@@ -329,7 +340,7 @@ static void *slab_alloc_obj_locked(int idx) {
         for (int i = 0; i < 16; i++) printf("  [%d] %016lx\n", i, (unsigned long)p[i]);
         panic("kmalloc: corrupted free_list");
     }
-    uint16_t obj_idx = (uint16_t)((offset - SLAB_HDR_SIZE) / obj_size);
+    uint16_t obj_idx = (uint16_t)((offset - SLAB_HDR_SIZE) >> shift);
     if (slab_bit_test(sp, obj_idx)) {
         printf("[SLAB BUG] kmalloc: object already allocated sp=%p obj=%p obj_idx=%u in_use=%u total=%u\n",
                (void *)sp, obj, (unsigned)obj_idx, sp->in_use, sp->total);
@@ -372,15 +383,16 @@ static void slab_free_obj_locked(void *ptr, uintptr_t caller_ra) {
     }
 
     /* sanity check: ptr must be aligned to obj_size and within the page */
-    size_t obj_size = slab_sizes[idx];
-    if ((offset - SLAB_HDR_SIZE) % obj_size != 0 || offset >= PAGE_SIZE) {
+    unsigned shift = (unsigned)(idx + 5);
+    size_t obj_size = (size_t)1UL << shift;
+    if (((offset - SLAB_HDR_SIZE) & (obj_size - 1)) != 0 || offset >= PAGE_SIZE) {
         uint8_t cache_idx = sp->cache_idx;
         printf("[SLAB BUG] kfree(%p) bad offset=%lu sp=%p cache_idx=%u obj_size=%lu ra=0x%lx\n",
                ptr, (unsigned long)offset, (void *)sp, cache_idx,
                (unsigned long)obj_size, (unsigned long)caller_ra);
         panic("kfree: corrupted slab pointer");
     }
-    uint16_t obj_idx = (uint16_t)((offset - SLAB_HDR_SIZE) / obj_size);
+    uint16_t obj_idx = (uint16_t)((offset - SLAB_HDR_SIZE) >> shift);
     if (!slab_bit_test(sp, obj_idx)) {
         uint8_t cache_idx = sp->cache_idx;
         uint8_t state = sp->state;
@@ -452,8 +464,7 @@ void *kmalloc_flags(size_t size, int can_reclaim) {
         return (void *)(hdr + 1);
     }
 
-    int idx = 0;
-    while (idx < SLAB_NR_CACHES - 1 && slab_sizes[idx] < size) idx++;
+    int idx = slab_size_to_idx(size);
 
     /* CPU-array fast path: identical discipline to the frame allocator's
      * order-0 batch — local IRQ exclusion protects the array against a
@@ -502,41 +513,43 @@ void *kmalloc_flags(size_t size, int can_reclaim) {
  * page to kfree().  It never frees and never takes a lock. */
 int kmalloc_owns(const void *ptr) {
     if (!ptr) return 0;
-    big_alloc_hdr_t *bhdr = (big_alloc_hdr_t *)ptr - 1;
-    if (bhdr->magic == BIG_MAGIC && bhdr->order <= MAX_ORDER)
-        return 1;
+    if (((uintptr_t)ptr & (PAGE_SIZE - 1)) == sizeof(big_alloc_hdr_t)) {
+        big_alloc_hdr_t *bhdr = (big_alloc_hdr_t *)ptr - 1;
+        if (bhdr->magic == BIG_MAGIC && bhdr->order <= MAX_ORDER)
+            return 1;
+    }
     return slab_page_valid((slab_page_t *)((uintptr_t)ptr & ~(PAGE_SIZE - 1)));
 }
 
 void kfree(void *ptr) {
     if (!ptr) return;
-    uint64_t caller_ra = arch_read_ra();
 
     slab_page_t *sp = (slab_page_t *)((uintptr_t)ptr & ~(PAGE_SIZE - 1));
-
-    big_alloc_hdr_t *bhdr = (big_alloc_hdr_t *)ptr - 1;
-    if (bhdr->magic == BIG_MAGIC && bhdr->order <= MAX_ORDER) {
-        int order = (int)bhdr->order;
-        pfn_t pfn = virt_to_pfn(bhdr);
-        if (pfn_valid(pfn) &&
-            pfa.meta[pfn].flags == FRAME_F_ALLOC &&
-            __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) > 0 &&
-            (uintptr_t)bhdr % PAGE_SIZE == 0) {
-            if (!big_alloc_canary_ok(bhdr)) {
-                printf("[SLAB BUG] kfree(%p): big-alloc canary clobbered order=%u ra=0x%lx\n",
-                       ptr, (unsigned)order, (unsigned long)caller_ra);
-                extern void a20_channel_trace_dump(void);
-                a20_channel_trace_dump();
-                panic("kfree: big-alloc canary overwritten");
+    if (((uintptr_t)ptr & (PAGE_SIZE - 1)) == sizeof(big_alloc_hdr_t)) {
+        big_alloc_hdr_t *bhdr = (big_alloc_hdr_t *)ptr - 1;
+        if (bhdr->magic == BIG_MAGIC && bhdr->order <= MAX_ORDER) {
+            int order = (int)bhdr->order;
+            pfn_t pfn = virt_to_pfn(bhdr);
+            if (pfn_valid(pfn) &&
+                pfa.meta[pfn].flags == FRAME_F_ALLOC &&
+                __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) > 0) {
+                if (!big_alloc_canary_ok(bhdr)) {
+                    uint64_t caller_ra = arch_read_ra();
+                    printf("[SLAB BUG] kfree(%p): big-alloc canary clobbered order=%u ra=0x%lx\n",
+                           ptr, (unsigned)order, (unsigned long)caller_ra);
+                    extern void a20_channel_trace_dump(void);
+                    a20_channel_trace_dump();
+                    panic("kfree: big-alloc canary overwritten");
+                }
+                pfa_free(pfn, order);
+                return;
             }
-            pfa_free(pfn, order);
-            return;
         }
     }
 
-    int is_slab = slab_page_valid(sp);
-
-    if (!is_slab) {
+    if (!slab_page_valid(sp)) {
+        uint64_t caller_ra = arch_read_ra();
+        big_alloc_hdr_t *bhdr = (big_alloc_hdr_t *)ptr - 1;
         pfn_t dbg_pfn = virt_to_pfn(bhdr);
         printf("[SLAB BUG] kfree(%p): invalid non-slab pointer hdr=%p magic=0x%x order=%u ra=0x%lx\n",
                ptr, (void *)bhdr, bhdr->magic, bhdr->order, (unsigned long)caller_ra);
@@ -576,6 +589,7 @@ void kfree(void *ptr) {
      * this object in the array. Keep IRQs masked from the full check through
      * the drain: reentry can otherwise empty the array and underflow count,
      * and migration can leave arr pointing at another CPU's live array. */
+    uint64_t caller_ra = arch_read_ra();
     slab_cache_t *c = &caches[idx];
     spin_lock(&c->lock);
     for (uint16_t i = 0; i < SLAB_CPU_ARRAY_CAP / 2; i++)
