@@ -122,6 +122,7 @@ pub unsafe extern "C" fn a20_virtio_blk_queue_reserve(
     if q.queue_size < 4 || descriptor_count < 2 || descriptor_count > q.queue_size
         || expected_len == 0
     { return EINVAL; }
+    if q.active_count >= q.slot_count { return ENOSPC; }
     let mut free_slot = None;
     for i in 0..q.slot_count as usize {
         if unsafe { q.requests.get_unchecked(i).state } == SLOT_FREE {
@@ -131,17 +132,21 @@ pub unsafe extern "C" fn a20_virtio_blk_queue_reserve(
     }
     let slot = match free_slot { Some(i) => i, None => return ENOSPC };
     let mask = q.queue_size - 1;
+    let queue_mask = if q.queue_size == 64 { u64::MAX } else { (1u64 << q.queue_size) - 1 };
+    let run_mask = if descriptor_count == 64 { u64::MAX } else { (1u64 << descriptor_count) - 1 };
     let mut found = None;
     for offset in 0..q.queue_size {
         let head = q.descriptor_cursor.wrapping_add(offset) & mask;
-        let mut bits = 0u64;
-        let mut free = true;
-        for i in 0..descriptor_count {
-            let bit = 1u64 << (head.wrapping_add(i) & mask);
-            if q.descriptor_bitmap & bit != 0 { free = false; break; }
-            bits |= bit;
+        let bits = if head + descriptor_count <= q.queue_size {
+            run_mask << head
+        } else {
+            let low = q.queue_size - head;
+            ((run_mask << head) & queue_mask) | (run_mask >> low)
+        };
+        if q.descriptor_bitmap & bits == 0 {
+            found = Some((head, bits));
+            break;
         }
-        if free { found = Some((head, bits)); break; }
     }
     let (head, bits) = match found { Some(v) => v, None => return ENOSPC };
     q.descriptor_bitmap |= bits;

@@ -450,6 +450,48 @@ int dma_range_ok(const struct device *dev, uint64_t addr, size_t size)
     return dma_range_ok_mask(dma_get_mask(dev), addr, size);
 }
 
+int dma_try_direct_buf(const struct device *dev, const void *buf, size_t bytes,
+                       uint64_t *out_dma_addr)
+{
+#ifdef CONFIG_NOMMU
+    (void)dev;
+    (void)buf;
+    (void)bytes;
+    (void)out_dma_addr;
+    return 0;
+#else
+    if (!dev || !buf || !bytes || !out_dma_addr || !dma_arch_ready())
+        return 0;
+    uintptr_t start = (uintptr_t)buf;
+    uintptr_t end = start + bytes;
+    if (end < start)
+        return 0;
+
+    uintptr_t first_pg = start & ~(uintptr_t)(PAGE_SIZE - 1);
+    size_t off = start - first_pg;
+    pfn_t pfn0 = virt_to_pfn((const void *)first_pg);
+    if (!pfn_valid(pfn0) || (uintptr_t)pfn_to_virt(pfn0) != first_pg)
+        return 0;
+
+    for (size_t i = 1; ; i++) {
+        uintptr_t pg = first_pg + i * PAGE_SIZE;
+        if (pg >= end)
+            break;
+        pfn_t pfn = virt_to_pfn((const void *)pg);
+        if (pfn != pfn0 + (pfn_t)i || !pfn_valid(pfn) ||
+            (uintptr_t)pfn_to_virt(pfn) != pg)
+            return 0;
+    }
+
+    uint64_t pa = (uint64_t)pfn_to_phys(pfn0) + (uint64_t)off;
+    if (!dma_range_ok_mask(dma_get_mask(dev), pa, bytes))
+        return 0;
+
+    *out_dma_addr = pa;
+    return 1;
+#endif
+}
+
 static int dma_page_order(size_t size, size_t alignment);
 
 static void *dma_alloc_pages(uint64_t mask, size_t size, size_t alignment,

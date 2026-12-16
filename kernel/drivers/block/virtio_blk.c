@@ -534,6 +534,8 @@ static void virtio_blk_complete_used_locked(virtio_blk_inst_t *inst,
     a20_perf_count(A20_PERF_VIRTIO_BLK_USED_CHECKS);
     arch_dma_sync_for_cpu(&used->idx, sizeof(uint16_t));
     uint16_t used_idx = ((volatile virtq_used_t *)used)->idx;
+    if (used_idx == blk->last_used)
+        return;
     rmb();
     uint64_t completions = 0;
 #ifdef CONFIG_VIRTIO_BLK_CORE_RUST
@@ -666,7 +668,8 @@ static virtio_blk_req_t *virtio_blk_alloc_req_locked(virtio_blk_inst_t *inst,
     (void)write;
     (void)flush;
 #endif
-    virtio_blk_complete_used_locked(inst, wake_q);
+    if (inst->in_flight > 0)
+        virtio_blk_complete_used_locked(inst, wake_q);
     for (int i = 0; i < inst->request_slots; i++) {
         if (!inst->req[i].in_use) {
             virtio_blk_req_t *req = &inst->req[i];
@@ -892,44 +895,63 @@ static void virtio_blk_kick_locked(virtio_blk_inst_t *inst) {
 
 static int virtio_blk_try_direct_dma(virtio_blk_inst_t *inst, const void *buf,
                                      size_t bytes, uint64_t *out_dma_addr) {
-#if !defined(CONFIG_DRIVER_MODULE) && !defined(CONFIG_NOMMU)
-    if (!buf || !bytes || !inst || !inst->device || !out_dma_addr)
+    if (!inst || !inst->device)
         return 0;
-    uintptr_t start = (uintptr_t)buf;
-    uintptr_t end = start + bytes;
-    if (end < start)
-        return 0;
+    return dma_try_direct_buf(inst->device, buf, bytes, out_dma_addr);
+}
 
-    uintptr_t first_pg = start & ~(uintptr_t)(PAGE_SIZE - 1);
-    size_t off = start - first_pg;
-    pfn_t pfn0 = virt_to_pfn((const void *)first_pg);
-    if (!pfn_valid(pfn0) || (uintptr_t)pfn_to_virt(pfn0) != first_pg)
-        return 0;
-
-    for (size_t i = 1; ; i++) {
-        uintptr_t pg = first_pg + i * PAGE_SIZE;
-        if (pg >= end)
-            break;
-        pfn_t pfn = virt_to_pfn((const void *)pg);
-        if (pfn != pfn0 + (pfn_t)i || !pfn_valid(pfn) ||
-            (uintptr_t)pfn_to_virt(pfn) != pg)
-            return 0;
+static int virtio_blk_publish_req_locked(virtio_blk_inst_t *inst,
+                                         virtio_blk_req_t *req, void *io_buf,
+                                         size_t bytes, int desc_count,
+                                         int flush, int notify) {
+    uint16_t slot = req->head;
+    virtq_avail_t *avail = inst->blk.avail;
+#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
+    uint16_t avail_slot = 0;
+    int prepare_ret = a20_virtio_blk_queue_prepare_publish(
+        &inst->queue_state, req->queue_slot, &avail_slot);
+    if (prepare_ret != 0) {
+        virtio_blk_drop_in_flight_locked(inst, req);
+        (void)a20_virtio_blk_queue_cancel(&inst->queue_state, req->queue_slot);
+        return prepare_ret;
     }
-
-    uint64_t mask = dma_get_mask(inst->device);
-    uint64_t pa = (uint64_t)pfn_to_phys(pfn0) + (uint64_t)off;
-    if (pa > mask || bytes - 1 > mask - pa)
-        return 0;
-
-    *out_dma_addr = pa;
-    return 1;
 #else
-    (void)inst;
-    (void)buf;
-    (void)bytes;
-    (void)out_dma_addr;
-    return 0;
+    uint16_t avail_slot = avail->idx % inst->queue_size;
 #endif
+
+    /* Clean each buffer before it is published, then clean the ring slot,
+     * then bump idx behind a wmb().  virtio_net.c publishes first and cleans
+     * after; both are correct.  See the DMA publication contract in
+     * kernel/include/drivers/dual/virtq.h before reordering either sequence. */
+    avail->ring[avail_slot] = slot;
+    if (!flush)
+        arch_dma_sync_for_device(io_buf, bytes);
+    arch_dma_sync_for_device(&inst->req_hdr[slot], sizeof(inst->req_hdr[slot]));
+    arch_dma_sync_for_device(&inst->status[slot], 1);
+    virtio_blk_sync_desc_chain(inst, slot, (uint16_t)desc_count);
+    arch_dma_sync_for_device(&avail->flags, sizeof(avail->flags));
+    arch_dma_sync_for_device(&avail->ring[avail_slot], sizeof(uint16_t));
+    wmb();
+#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
+    uint16_t new_avail_idx = 0;
+    int commit_ret = a20_virtio_blk_queue_commit_publish(
+        &inst->queue_state, req->queue_slot, &new_avail_idx);
+    if (commit_ret != 0) {
+        (void)a20_virtio_blk_queue_cancel(&inst->queue_state, req->queue_slot);
+        virtio_blk_drop_in_flight_locked(inst, req);
+        return commit_ret;
+    }
+    avail->idx = new_avail_idx;
+#else
+    avail->idx++;
+#endif
+    inst->blk.desc_idx++;
+    arch_dma_sync_for_device(&avail->idx, sizeof(avail->idx));
+    wmb();
+
+    if (notify)
+        virtio_blk_kick_locked(inst);
+    return 0;
 }
 
 static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
@@ -966,12 +988,6 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     inst->in_flight++;
     req->in_flight_counted = 1;
 
-    /*
-     * Use direct DMA when the caller buffer lies in physically contiguous
-     * direct-map kernel RAM within the device DMA mask; otherwise fall back to
-     * this slot's contiguous bounce buffer.  Callers wait synchronously until
-     * completion, so both read and write buffers stay pinned for the request.
-     */
     uint64_t direct_pa = 0;
     void *io_buf = req->dma_buf;
     if (!flush && virtio_blk_try_direct_dma(inst, buf, bytes, &direct_pa)) {
@@ -993,11 +1009,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
                                                   : VIRTIO_BLK_T_IN);
     inst->req_hdr[slot].reserved = 0;
     inst->req_hdr[slot].sector   = flush ? 0 : lba;
-
     inst->status[slot] = 0xFF;
-
-    virtq_desc_t *desc  = inst->blk.desc;
-    virtq_avail_t *avail = inst->blk.avail;
 
     uint64_t header_addr = inst->request_dma_addr +
                            (uint64_t)slot * sizeof(virtio_blk_req_hdr_t);
@@ -1006,7 +1018,7 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
     a20_virtio_blk_segment_t segment = { .addr = req->io_dma_addr,
                                          .len = (uint32_t)bytes };
     int desc_count = virtio_blk_build_chain(
-        desc, inst->queue_size, slot,
+        inst->blk.desc, inst->queue_size, slot,
         header_addr, sizeof(virtio_blk_req_hdr_t), flush ? NULL : &segment,
         flush ? 0 : 1, status_addr, write ? 0 : 1);
     if (desc_count < 0) {
@@ -1017,96 +1029,47 @@ static int virtio_blk_submit_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
         return desc_count;
     }
 
-#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
-    uint16_t publish_slot = 0;
-    int prepare_ret = a20_virtio_blk_queue_prepare_publish(
-        &inst->queue_state, req->queue_slot, &publish_slot);
-    if (prepare_ret != 0) {
-        virtio_blk_drop_in_flight_locked(inst, req);
-        (void)a20_virtio_blk_queue_cancel(&inst->queue_state, req->queue_slot);
-        return prepare_ret;
-    }
-#endif
+    return virtio_blk_publish_req_locked(inst, req, io_buf, bytes, desc_count,
+                                         flush, notify);
+}
 
-    if (flush) {
-        /* Flush requests carry the header and status byte, but no data. */
-        arch_dma_sync_for_device(&inst->status[slot], 1);
-        virtio_blk_sync_desc_chain(inst, slot, (uint16_t)desc_count);
+static int virtio_blk_finish_req_locked(virtio_blk_inst_t *inst,
+                                        virtio_blk_req_t *req, uint64_t flags,
+                                        proc_wake_q_t *wake_q) {
+    int ret = req->result;
+    if (ret == 0 && req->bytes && !req->write && !req->direct_dma)
+        memcpy(req->buf, req->dma_buf, req->bytes);
+    virtio_blk_release_req_locked(inst, req);
+    spin_unlock_irqrestore(&inst->lock, flags);
+    (void)proc_wake_q_flush(wake_q);
+    return ret;
+}
 
-        uint16_t fslot =
-#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
-            publish_slot;
-#else
-            avail->idx % inst->queue_size;
-#endif
-        avail->ring[fslot] = slot;
-        arch_dma_sync_for_device(&inst->req_hdr[slot],
-                                 sizeof(inst->req_hdr[slot]));
-        arch_dma_sync_for_device(&avail->flags, sizeof(avail->flags));
-        arch_dma_sync_for_device(&avail->ring[fslot], sizeof(uint16_t));
-        wmb();
-#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
-        uint16_t new_avail_idx = 0;
-        int commit_ret = a20_virtio_blk_queue_commit_publish(
-            &inst->queue_state, req->queue_slot, &new_avail_idx);
-        if (commit_ret != 0) {
-            (void)a20_virtio_blk_queue_cancel(&inst->queue_state,
-                                              req->queue_slot);
-            virtio_blk_drop_in_flight_locked(inst, req);
-            return commit_ret;
-        }
-        avail->idx = new_avail_idx;
-#else
-        avail->idx++;
-#endif
-        inst->blk.desc_idx++;
-        arch_dma_sync_for_device(&avail->idx, sizeof(avail->idx));
-        wmb();
-        if (notify)
-            virtio_blk_kick_locked(inst);
-        return 0;
-    }
+static void virtio_blk_log_timeout_locked(virtio_blk_inst_t *inst,
+                                          virtio_blk_req_t *req, uint64_t lba,
+                                          task_t *cur, uint64_t flags,
+                                          proc_wake_q_t *wake_q) {
+    uint32_t dev_status = inst->vt.read32(&inst->vt, VIRTIO_MMIO_STATUS);
+    uint16_t device_used = ((volatile virtq_used_t *)inst->blk.used)->idx;
+    uint16_t driver_avail = ((volatile virtq_avail_t *)inst->blk.avail)->idx;
+    uint16_t last_used = inst->blk.last_used;
+    int write = req->write;
+    size_t bytes = req->bytes;
+    uint64_t dma_addr = req->io_dma_addr;
+    uint16_t head = req->head;
+    virtio_blk_fail_queue_locked(inst, wake_q);
+    spin_unlock_irqrestore(&inst->lock, flags);
+    (void)proc_wake_q_flush(wake_q);
 
-
-    /* Clean each buffer before it is published, then clean the ring slot,
-     * then bump idx behind a wmb().  virtio_net.c publishes first and cleans
-     * after; both are correct.  See the DMA publication contract in
-     * kernel/include/drivers/dual/virtq.h before reordering either sequence. */
-    uint16_t avail_slot =
-#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
-        publish_slot;
-#else
-        avail->idx % inst->queue_size;
-#endif
-    avail->ring[avail_slot] = slot;
-    arch_dma_sync_for_device(io_buf, bytes);
-    arch_dma_sync_for_device(&inst->req_hdr[slot], sizeof(inst->req_hdr[slot]));
-    arch_dma_sync_for_device(&inst->status[slot], 1);
-    virtio_blk_sync_desc_chain(inst, slot, (uint16_t)desc_count);
-    arch_dma_sync_for_device(&avail->flags, sizeof(avail->flags));
-    arch_dma_sync_for_device(&avail->ring[avail_slot], sizeof(uint16_t));
-    wmb();
-#ifdef CONFIG_VIRTIO_BLK_CORE_RUST
-    uint16_t new_avail_idx = 0;
-    int commit_ret = a20_virtio_blk_queue_commit_publish(
-        &inst->queue_state, req->queue_slot, &new_avail_idx);
-    if (commit_ret != 0) {
-        (void)a20_virtio_blk_queue_cancel(&inst->queue_state,
-                                          req->queue_slot);
-        virtio_blk_drop_in_flight_locked(inst, req);
-        return commit_ret;
-    }
-    avail->idx = new_avail_idx;
-#else
-    avail->idx++;
-#endif
-    inst->blk.desc_idx++;
-    arch_dma_sync_for_device(&avail->idx, sizeof(uint16_t));
-    wmb();
-
-    if (notify)
-        virtio_blk_kick_locked(inst);
-    return 0;
+    printf("[VIRTIO%d] I/O timeout op=%s lba=%lu bytes=%lu "
+           "head=%u dma=0x%lx status_before_reset=0x%x "
+           "avail=%u used=%u last_used=%u\n",
+           inst->slot, write ? "write" : "read",
+           (unsigned long)lba, (unsigned long)bytes, head,
+           (unsigned long)dma_addr, dev_status, driver_avail,
+           device_used, last_used);
+    printf("[VIRTIO%d] wait_req timeout lba=%lu pid=%d\n",
+           inst->slot, (unsigned long)lba, cur ? cur->pid : -1);
 }
 
 static int virtio_blk_wait_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
@@ -1119,74 +1082,21 @@ static int virtio_blk_wait_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
         proc_wake_q_t wake_q;
         proc_wake_q_init(&wake_q);
         uint64_t flags = spin_lock_irqsave(&inst->lock);
-        if (inst->blk.valid)
+        if (!req->done && inst->blk.valid)
             virtio_blk_complete_used_locked(inst, &wake_q);
-        if (req->done) {
-            int ret = req->result;
-            if (ret == 0 && req->bytes && !req->write && !req->direct_dma)
-                memcpy(req->buf, req->dma_buf, req->bytes);
-            virtio_blk_release_req_locked(inst, req);
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
-            return ret;
-        }
+        if (req->done)
+            return virtio_blk_finish_req_locked(inst, req, flags, &wake_q);
         if (timer_get_ticks() >= deadline) {
             virtio_blk_complete_used_locked(inst, &wake_q);
-            if (req->done) {
-                int ret = req->result;
-                if (ret == 0 && req->bytes && !req->write && !req->direct_dma)
-                    memcpy(req->buf, req->dma_buf, req->bytes);
-                virtio_blk_release_req_locked(inst, req);
-                spin_unlock_irqrestore(&inst->lock, flags);
-                (void)proc_wake_q_flush(&wake_q);
-                return ret;
-            }
-            uint32_t dev_status =
-                inst->vt.read32(&inst->vt, VIRTIO_MMIO_STATUS);
-            uint16_t device_used =
-                ((volatile virtq_used_t *)inst->blk.used)->idx;
-            uint16_t driver_avail =
-                ((volatile virtq_avail_t *)inst->blk.avail)->idx;
-            uint16_t last_used = inst->blk.last_used;
-            int write = req->write;
-            size_t bytes = req->bytes;
-            uint64_t dma_addr = req->io_dma_addr;
-            uint16_t head = req->head;
-            virtio_blk_fail_queue_locked(inst, &wake_q);
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
-
-            printf("[VIRTIO%d] I/O timeout op=%s lba=%lu bytes=%lu "
-                   "head=%u dma=0x%lx status_before_reset=0x%x "
-                   "avail=%u used=%u last_used=%u\n",
-                   inst->slot, write ? "write" : "read",
-                   (unsigned long)lba, (unsigned long)bytes, head,
-                   (unsigned long)dma_addr, dev_status, driver_avail,
-                   device_used, last_used);
-            printf("[VIRTIO%d] wait_req timeout lba=%lu pid=%d\n",
-                   inst->slot, (unsigned long)lba, cur ? cur->pid : -1);
+            if (req->done)
+                return virtio_blk_finish_req_locked(inst, req, flags, &wake_q);
+            virtio_blk_log_timeout_locked(inst, req, lba, cur, flags, &wake_q);
             continue;
         }
 
-        /*
-         * Poll-only transports cannot wake a blocked task through an IRQ.
-         * Keep draining the used ring here instead of depending on a later
-         * scheduler pass to notice the completion.
-         *
-         * The test is whether a handler exists at all, not whether a wired
-         * line was assigned: a device on message-signalled interrupts has
-         * irq == -1 by construction, and parking on its vector is exactly what
-         * the reservation was for.
-         */
         if (!inst->irq_registered) {
             spin_unlock_irqrestore(&inst->lock, flags);
             (void)proc_wake_q_flush(&wake_q);
-            /* The used ring was already drained at the top of this iteration.
-             * Calling poll_inst() here repeated the same DMA sync and lock;
-             * immediately starting the next iteration instead made the guest
-             * hammer used->idx hundreds of times per completion.  A short,
-             * architecture-neutral backoff keeps latency bounded while giving
-             * the QEMU device thread time to publish the used entry. */
             for (unsigned spin = 0; spin < poll_backoff; spin++)
                 cpu_relax();
             if (poll_backoff < VIRTIO_BLK_POLL_BACKOFF_MAX_SPINS)
@@ -1194,46 +1104,37 @@ static int virtio_blk_wait_req(virtio_blk_inst_t *inst, virtio_blk_req_t *req,
             continue;
         }
 
-        if (cur) {
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
-            proc_wait_token_t token =
-                proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, deadline);
-            if (!token.task) {
-                cpu_relax();
-                continue;
-            }
-
-            wait_queue_entry_t entry = {0};
-            flags = spin_lock_irqsave(&inst->lock);
-            if (inst->blk.valid)
-                virtio_blk_complete_used_locked(inst, &wake_q);
-            if (req->done) {
-                spin_unlock_irqrestore(&inst->lock, flags);
-                (void)proc_wake_q_flush(&wake_q);
-                (void)proc_park_cancel(token);
-                proc_park_finish(token);
-                continue;
-            }
-            bool linked =
-                wait_queue_link(&req->waiters, &entry, token, 0);
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
-            if (linked) {
-                a20_perf_token_t timing = a20_perf_begin();
-                (void)proc_park_commit(token);
-                a20_perf_finish(A20_PERF_VIRTIO_BLK_WAIT_PARKS,
-                                 A20_PERF_VIRTIO_BLK_WAIT_PARK_TICKS, timing);
-            } else {
-                (void)proc_park_cancel(token);
-            }
-            wait_queue_unlink(&req->waiters, &entry);
-            proc_park_finish(token);
-        } else {
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
+        spin_unlock_irqrestore(&inst->lock, flags);
+        (void)proc_wake_q_flush(&wake_q);
+        if (!cur) {
             cpu_relax();
+            continue;
         }
+        proc_wait_token_t token =
+            proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, deadline);
+        if (!token.task) {
+            cpu_relax();
+            continue;
+        }
+
+        wait_queue_entry_t entry = {0};
+        flags = spin_lock_irqsave(&inst->lock);
+        if (!req->done && inst->blk.valid)
+            virtio_blk_complete_used_locked(inst, &wake_q);
+        bool linked = !req->done &&
+            wait_queue_link(&req->waiters, &entry, token, 0);
+        spin_unlock_irqrestore(&inst->lock, flags);
+        (void)proc_wake_q_flush(&wake_q);
+        if (linked) {
+            a20_perf_token_t timing = a20_perf_begin();
+            (void)proc_park_commit(token);
+            a20_perf_finish(A20_PERF_VIRTIO_BLK_WAIT_PARKS,
+                            A20_PERF_VIRTIO_BLK_WAIT_PARK_TICKS, timing);
+        } else {
+            (void)proc_park_cancel(token);
+        }
+        wait_queue_unlink(&req->waiters, &entry);
+        proc_park_finish(token);
     }
 }
 
@@ -1329,6 +1230,56 @@ static int virtio_blk_rw(int idx, uint64_t lba, void *buf, size_t sectors,
     return -1;
 }
 
+static size_t virtio_blk_batch_submit_locked(
+    virtio_blk_inst_t *inst, const block_write_t *ranges, size_t nr, int write,
+    size_t window_limit, size_t *index_io, size_t *chunk_off_io,
+    virtio_blk_req_t **pending, uint64_t *pending_lba, int *submit_error_out,
+    int *queue_full_out, proc_wake_q_t *wake_q)
+{
+    size_t submitted = 0;
+    size_t index = *index_io;
+    size_t chunk_off = *chunk_off_io;
+
+    while (submitted < window_limit && index < nr) {
+        if (!inst->blk.valid || inst->closing) {
+            *submit_error_out = inst->closing ? -ESHUTDOWN : -ENODEV;
+            break;
+        }
+        size_t remaining = ranges[index].count - chunk_off;
+        size_t chunk = remaining > inst->transfer_sectors
+                           ? inst->transfer_sectors : remaining;
+        uint64_t lba = ranges[index].lba + chunk_off;
+        const void *buf = (const uint8_t *)ranges[index].buf +
+                          chunk_off * VIRTIO_BLK_SECTOR_SIZE;
+        virtio_blk_req_t *req = virtio_blk_alloc_req_locked(
+            inst, wake_q, chunk, write, 0);
+        if (!req) {
+            *queue_full_out = 1;
+            break;
+        }
+        int submit_ret = virtio_blk_submit_req(
+            inst, req, lba, (void *)buf, chunk, write, 0, 0);
+        if (submit_ret < 0) {
+            req->in_use = 0;
+            *submit_error_out = submit_ret;
+            break;
+        }
+        pending[submitted] = req;
+        pending_lba[submitted] = lba;
+        submitted++;
+        chunk_off += chunk;
+        if (chunk_off == ranges[index].count) {
+            index++;
+            chunk_off = 0;
+        }
+    }
+    if (submitted > 0 && inst->blk.valid)
+        virtio_blk_kick_locked(inst);
+    *index_io = index;
+    *chunk_off_io = chunk_off;
+    return submitted;
+}
+
 static int virtio_blk_batch_window(virtio_blk_inst_t *inst, const block_write_t *ranges,
                                    size_t nr, int write)
 {
@@ -1346,65 +1297,17 @@ static int virtio_blk_batch_window(virtio_blk_inst_t *inst, const block_write_t 
     while (index < nr) {
         virtio_blk_req_t *pending[VIRTIO_BLK_MAX_REQ_SLOTS];
         uint64_t pending_lba[VIRTIO_BLK_MAX_REQ_SLOTS];
-        size_t submitted = 0;
         int submit_error = 0;
         int queue_full = 0;
+        proc_wake_q_t wake_q;
+        proc_wake_q_init(&wake_q);
 
-        while (submitted < window_limit && index < nr) {
-            /* Each slot has one bounded DMA segment; a larger
-             * vector from the block cache must be split here rather than
-             * rejected, because read_sector/write_sector already split it. */
-            size_t remaining = ranges[index].count - chunk_off;
-            size_t chunk = remaining > inst->transfer_sectors
-                               ? inst->transfer_sectors : remaining;
-            uint64_t lba = ranges[index].lba + chunk_off;
-            const void *buf = (const uint8_t *)ranges[index].buf +
-                              chunk_off * VIRTIO_BLK_SECTOR_SIZE;
-            proc_wake_q_t wake_q;
-            proc_wake_q_init(&wake_q);
-            uint64_t flags = spin_lock_irqsave(&inst->lock);
-            virtio_blk_req_t *req = NULL;
-            int submit_ret = 0;
-            if (!inst->blk.valid || inst->closing) {
-                submit_error = inst->closing ? -ESHUTDOWN : -ENODEV;
-            } else {
-                req = virtio_blk_alloc_req_locked(inst, &wake_q, chunk, write, 0);
-                if (req) {
-                    submit_ret = virtio_blk_submit_req(
-                        inst, req, lba, (void *)buf, chunk, write, 0, 0);
-                    if (submit_ret < 0)
-                        req->in_use = 0;
-                } else {
-                    queue_full = 1;
-                }
-            }
-            spin_unlock_irqrestore(&inst->lock, flags);
-            (void)proc_wake_q_flush(&wake_q);
-
-            if (submit_error)
-                break;
-            if (!req)
-                break;
-            if (submit_ret < 0) {
-                submit_error = submit_ret;
-                break;
-            }
-            pending[submitted] = req;
-            pending_lba[submitted] = lba;
-            submitted++;
-            chunk_off += chunk;
-            if (chunk_off == ranges[index].count) {
-                index++;
-                chunk_off = 0;
-            }
-        }
-
-        if (submitted > 0) {
-            uint64_t flags = spin_lock_irqsave(&inst->lock);
-            if (inst->blk.valid)
-                virtio_blk_kick_locked(inst);
-            spin_unlock_irqrestore(&inst->lock, flags);
-        }
+        uint64_t flags = spin_lock_irqsave(&inst->lock);
+        size_t submitted = virtio_blk_batch_submit_locked(
+            inst, ranges, nr, write, window_limit, &index, &chunk_off,
+            pending, pending_lba, &submit_error, &queue_full, &wake_q);
+        spin_unlock_irqrestore(&inst->lock, flags);
+        (void)proc_wake_q_flush(&wake_q);
 
         if (submitted == 0 && queue_full && !submit_error) {
             size_t remaining = ranges[index].count - chunk_off;
