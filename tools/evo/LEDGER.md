@@ -137,6 +137,41 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### `gen-3` (Branch `evo/main` — Scheduler `park_lock`, `FRAME_F_PAGECACHE`, MM `fork`/`destroy`/Demand-Fault, & Monolith Refactors)
+
+- **Scope** (4 atomic commits on `evo/gen-3-sched-mm-procfs`, merged fast-forward into `evo/main`):
+  1. **Scheduler `park_lock` & `proc_task_may_access` hot-paths + `proc_sched_set` refactor** (`e9f6ca3e`): Eliminated the two redundant consecutive `sched_try_keep_current()` `park_lock` re-acquires in `sched()` (cutting empty-pick `park_lock` round-trips 3 → 1), bypassed `idle->park_lock` on empty/idle picks, added unlocked `g_cpu_switching_out[cpu]` fast-check in `proc_switch_out_finish_pending()` and `proc_switch_complete()`, added lock-free same-thread-group fast path in `proc_task_may_access()`, and decomposed `proc_sched_set()` (247 SLOC / CC 113 → 62 SLOC / CC ≤ 20).
+  2. **`FRAME_F_PAGECACHE` O(1) frame filter + MM `fork`/`destroy`/`0->V` demand faults + `vm.c` refactor** (`1fcbce68`): Added `FRAME_F_PAGECACHE` (`0x20`) in `frame_meta_t.flags` (zero memory overhead, PCP fast-free preserved), short-circuiting `mm_file_cache_mapping_get()`, `pt_destroy_user_recursive()` O(N_VMA) scans, and `cow.c` fork snapshots for non-page-cache frames; avoided 24+ KiB of redundant `mm_struct_t` / `seg_index[1024]` zeroing/copying in `mm_create()`, `mm_fork_impl()`, and `mm_seg_index_clear()`; populated `child->seg_index[]` inline during `mm_fork` + incremental `vdso_map_mm()` insertion; removed redundant `vma_get`/`vma_put` bounce in `mm_destroy_impl()`; skipped redundant `x86_64` `invlpg` on proven `0->V` demand faults in `handle_demand_fault_locked()`; decomposed `mm_fork_impl()`, `mm_tlb_invalidate_finish()`, and `mm_destroy_impl()` (0 functions >100 SLOC, 0 CC>25 in `vm.c`).
+  3. **Top #1 global monolith refactor (`kernel/cluster/udp_selftest.c`)** (`0acc4a7c`): Decomposed `udp_test_main` (**500 → 44 SLOC**, CC **243 → 22**) and extracted `udp_test_call()` / `udp_test_register_export()` (file 0 >100 SLOC, 0 CC>25).
+  4. **Procfs monolith refactor (`kernel/fs/procfs/procfs.c`)** (`7cebc5bd`): Decomposed `procfs_fwrite` (**466 → 22 SLOC**, CC **200 → 12**), `procfs_readlink`, `procfs_freaddir`, `procfs_lookup`, `procfs_priv_create`, and `procfs_loginuid_write` (file >100 SLOC **3 → 0**, CC>25 **6 → 0**).
+
+| Category | Metric | Gen-2 (`5fd234bd`) | Gen-3 (`7cebc5bd`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Complexity** | `kernel.sloc` | 450,261 | **450,255** | **-6 (BETTER)** |
+| (Strict Static | `kernel.fn_over_100_sloc` | 268 | **261** | **-7 (BETTER)** |
+| Gate vs `gen-2`) | `kernel.fn_cc_over_25` | 536 | **523** | **-13 (BETTER)** |
+| | `kernel.max_fn_sloc` | 500 (`udp_test_main`) | **467** | **-33 (-6.6%)** |
+| | `kernel.max_fn_cc` | 243 (`udp_test_main`) | **208** | **-35 (-14.4%)** |
+| | `build.impl_selector_count` | 45 | **45** | **100% preserved** |
+| **Footprint** | `x86_64` `kernel.elf` `file_bytes` / `.data` | 8,625,048 / 118,152 B | **8,623,808 / 116,680 B** | **-1,240 B / -1,472 B** |
+| **KVM Runtime** | `mm_bench` wall | 0.063 s | **0.054 s** | **1.18× faster** |
+| (Paired `A,B,B,A×2`, | `exec_bench` wall / `exec_best_median` | 0.342 s / 608.4 µs | **0.301 s / 582.3 µs** | **1.14× / 1.04× faster** |
+| `SMP=4`, | `exec_bench` `mm_fork_ticks` (`setup` / `clone`) | 15.75M (2.66M / 11.88M) | **12.28M (1.85M / 9.26M)** | **1.28× (1.44× / 1.28×)** |
+| `CONFIG_UBSAN=0`, | `exec_bench` `mm_destroy_ticks` | 38.27M | **26.28M** | **1.46× faster** |
+| 64/64 PASS) | `net_stress` wall / `mm_fork_ticks` | 0.096 s / 704.2k | **0.087 s / 482.9k** | **1.11× / 1.46× faster** |
+| | `vfs_bench` `park_lock` wait_ticks | 6,288 | **3,012** | **2.09× less wait** |
+| | `mm_stress` `park_lock` cont / wait_ticks | 2,212 / 11,068 | **1,791 / 6,918** | **-19% / 1.60× less wait** |
+| | `vfs_concurrency` `park_lock` cont / wait_ticks | 1,038 / 7,113 | **916 / 4,720** | **-12% / 1.51× less wait** |
+| | `futex_stress` wall / `park_lock` wait_ticks | 0.705 s / 299 | **0.685 s / 20** | **1.03× / 14.6× less wait** |
+
+**Gate Evidence**:
+- Gate 0: `metrics.py --gate-strict` vs `gen-2` (0 regressions), `make check`, `check-docs`, `check-driver-dma-paths`, `check-x86-drvmod-isa` (28 `ET_REL` modules) — **ALL PASS**.
+- Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` `VMA_IMPL=rust` + `VMA_IMPL=c` (`CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`), `check-{aarch64,riscv64,arm32,riscv32,loongarch64}-bringup` — **ALL PASS**.
+- Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` KVM suite (7/7 non-known-gap workloads PASS, 0 UBSAN/panic) — **ALL PASS**.
+- Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`, saved at `tools/evo/baselines/gen-3-runtime-compare-x86_64.json`) — **64/64 PASS**.
+
+---
+
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
