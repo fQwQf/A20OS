@@ -864,60 +864,66 @@ void udriver_task_cleanup(int pid)
      * process may own more than one device; each claim is released through its
      * own domain.  A failed detach retains the claim for a retry, so the
      * cleanup path force-drops software state to avoid an unkillable owner. */
-    driver_discovery_begin();
-    for (;;) {
-        struct udriver_pci_claim *claim = NULL;
-        for (struct udriver_pci_claim *at = g_pci_claims; at; at = at->next)
-            if (at->owner == pid) {
-                claim = at;
+    if (__atomic_load_n(&g_pci_claims, __ATOMIC_ACQUIRE)) {
+        driver_discovery_begin();
+        for (;;) {
+            struct udriver_pci_claim *claim = NULL;
+            for (struct udriver_pci_claim *at = g_pci_claims; at; at = at->next)
+                if (at->owner == pid) {
+                    claim = at;
+                    break;
+                }
+            if (!claim)
+                break;
+            if (udriver_release_device(claim, pid) < 0) {
+                udriver_dma_drop_device(claim);
+                udriver_pci_claim_unlink(claim);
+                kfree(claim);
+            }
+        }
+        driver_discovery_end();
+    }
+
+    if (__atomic_load_n(&g_window_claims, __ATOMIC_ACQUIRE)) {
+        for (;;) {
+            struct udriver_window_claim *dead = NULL;
+            uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+            for (struct udriver_window_claim **at = &g_window_claims; *at;
+                 at = &(*at)->next) {
+                if ((*at)->pid != pid)
+                    continue;
+                dead = *at;
+                *at = dead->next;
                 break;
             }
-        if (!claim)
-            break;
-        if (udriver_release_device(claim, pid) < 0) {
-            udriver_dma_drop_device(claim);
-            udriver_pci_claim_unlink(claim);
-            kfree(claim);
+            spin_unlock_irqrestore(&g_udr_lock, flags);
+            if (!dead)
+                break;
+            kfree(dead);
         }
     }
-    driver_discovery_end();
 
-    for (;;) {
-        struct udriver_window_claim *dead = NULL;
-        uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-        for (struct udriver_window_claim **at = &g_window_claims; *at;
-             at = &(*at)->next) {
-            if ((*at)->pid != pid)
-                continue;
-            dead = *at;
-            *at = dead->next;
-            break;
+    if (__atomic_load_n(&g_udr_irqs, __ATOMIC_ACQUIRE)) {
+        for (;;) {
+            udriver_irq_entry_t *dead = NULL;
+            uint64_t flags = spin_lock_irqsave(&g_udr_lock);
+            for (udriver_irq_entry_t **at = &g_udr_irqs; *at; at = &(*at)->next) {
+                if ((*at)->owner_pid != pid)
+                    continue;
+                dead = *at;
+                *at = dead->next;
+                a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
+                break;
+            }
+            spin_unlock_irqrestore(&g_udr_lock, flags);
+            if (!dead)
+                break;
+            uint32_t irq = dead->irq;
+            a20_eventq_t *queue = dead->queue;
+            free_irq(irq, dead);
+            kfree(dead);
+            if (queue)
+                a20_eventq_release(queue);
         }
-        spin_unlock_irqrestore(&g_udr_lock, flags);
-        if (!dead)
-            break;
-        kfree(dead);
-    }
-
-    for (;;) {
-        udriver_irq_entry_t *dead = NULL;
-        uint64_t flags = spin_lock_irqsave(&g_udr_lock);
-        for (udriver_irq_entry_t **at = &g_udr_irqs; *at; at = &(*at)->next) {
-            if ((*at)->owner_pid != pid)
-                continue;
-            dead = *at;
-            *at = dead->next;
-            a20_objstat_add(&g_a20_objstats.irq_bindings, -1);
-            break;
-        }
-        spin_unlock_irqrestore(&g_udr_lock, flags);
-        if (!dead)
-            break;
-        uint32_t irq = dead->irq;
-        a20_eventq_t *queue = dead->queue;
-        free_irq(irq, dead);
-        kfree(dead);
-        if (queue)
-            a20_eventq_release(queue);
     }
 }

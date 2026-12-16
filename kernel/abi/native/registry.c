@@ -92,7 +92,7 @@ int64_t sys_a20_registry_claim(const a20_syscall_args_t *args)
         }
         flags = spin_lock_irqsave(&g_registry_lock);
         if (g_registry_owner_pid == owner) {
-            g_registry_owner_pid = cur->pid;
+            __atomic_store_n(&g_registry_owner_pid, cur->pid, __ATOMIC_RELEASE);
             spin_unlock_irqrestore(&g_registry_lock, flags);
             break;
         }
@@ -107,7 +107,7 @@ int64_t sys_a20_registry_claim(const a20_syscall_args_t *args)
         a20_object_release(g_registry_server, A20_OBJ_CHANNEL_ENDPOINT);
         uint64_t f2 = spin_lock_irqsave(&g_registry_lock);
         if (g_registry_owner_pid == cur->pid)
-            g_registry_owner_pid = 0;
+            __atomic_store_n(&g_registry_owner_pid, 0, __ATOMIC_RELEASE);
         spin_unlock_irqrestore(&g_registry_lock, f2);
         return h;
     }
@@ -119,8 +119,10 @@ int64_t sys_a20_registry_claim(const a20_syscall_args_t *args)
  * successor can take over (the endpoint itself stays alive via refs). */
 void a20_registry_task_exit(int pid)
 {
+    if (__atomic_load_n(&g_registry_owner_pid, __ATOMIC_ACQUIRE) != pid)
+        return;
     uint64_t flags = spin_lock_irqsave(&g_registry_lock);
     if (g_registry_owner_pid == pid)
-        g_registry_owner_pid = 0;
+        __atomic_store_n(&g_registry_owner_pid, 0, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_registry_lock, flags);
 }

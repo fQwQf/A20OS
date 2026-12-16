@@ -442,7 +442,7 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
     }
     u->instance = ++g_udisk_instance_seq;
     u->next = g_insts;
-    g_insts = u;
+    __atomic_store_n(&g_insts, u, __ATOMIC_RELEASE);
 
     spin_init(&u->lock);
     wait_queue_init(&u->waiters);
@@ -501,6 +501,8 @@ int udisk_attach(struct vmo *vmo, uint64_t capacity,
  */
 void udisk_task_exit(int pid)
 {
+    if (!__atomic_load_n(&g_insts, __ATOMIC_ACQUIRE))
+        return;
     mutex_lock(&g_udisk_lock);
     for (udisk_inst_t *u = g_insts; u; u = u->next) {
         if (!u->active || u->owner_pid != pid)

@@ -46,6 +46,7 @@ static kep_prog_t kep_progs[KEP_MAX_PROGS];
 static kep_point_t *kep_points[KEP_MAX_POINTS];
 static int kep_next_id = 1;
 static spinlock_t kep_registry_lock = SPINLOCK_INIT;
+static uint32_t g_kep_progs_used;
 
 /* ---- verifier ---- */
 
@@ -371,6 +372,7 @@ int kep_prog_load(const bpf_insn_t *insns, uint32_t len)
     p->ninsns = len;
     p->max_ctx_off = max_off;
     p->used = 1;
+    __atomic_fetch_add(&g_kep_progs_used, 1u, __ATOMIC_RELEASE);
     p->id = kep_next_id++;
     if (kep_next_id <= 0)
         kep_next_id = 1;
@@ -382,6 +384,34 @@ int kep_prog_load(const bpf_insn_t *insns, uint32_t len)
     klog_event(KLOG_DEBUG, "KEP", "pid %d loaded prog %d (%u insns, ctx %u bytes)\n",
                cur->pid, p->id, len, max_off);
     return p->id;
+}
+
+static void kep_prog_mark_unused_locked(kep_prog_t *p)
+{
+    if (p->used) {
+        p->used = 0;
+        __atomic_fetch_sub(&g_kep_progs_used, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static void kep_detach_all_locked(kep_prog_t *p)
+{
+    for (int j = 0; j < KEP_MAX_POINTS; j++) {
+        kep_point_t *pt = kep_points[j];
+        if (!pt)
+            continue;
+        kep_attached_t **pp = &pt->attached;
+        while (*pp) {
+            kep_attached_t *a = *pp;
+            if (a->prog == p) {
+                *pp = a->next;
+                kfree(a);
+                p->refs--;
+            } else {
+                pp = &a->next;
+            }
+        }
+    }
 }
 
 static kep_prog_t *kep_prog_by_id(int prog_id)
@@ -483,7 +513,7 @@ int kep_prog_set_fd(int prog_id, int fd)
 int kep_prog_find_by_fd(int fd)
 {
     task_t *cur = proc_current();
-    if (!cur || fd < 0)
+    if (!cur || fd < 0 || !__atomic_load_n(&g_kep_progs_used, __ATOMIC_ACQUIRE))
         return -ENOENT;
     uint64_t flags = spin_lock_irqsave(&kep_registry_lock);
     for (int i = 0; i < KEP_MAX_PROGS; i++) {
@@ -501,7 +531,7 @@ int kep_prog_find_by_fd(int fd)
 void kep_sweep_fds(void)
 {
     task_t *cur = proc_current();
-    if (!cur)
+    if (!cur || !__atomic_load_n(&g_kep_progs_used, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&kep_registry_lock);
     for (int i = 0; i < KEP_MAX_PROGS; i++) {
@@ -509,26 +539,10 @@ void kep_sweep_fds(void)
         if (!p->used || p->owner_pid != cur->pid || p->owner_fd < 0)
             continue;
         if (!fdtable_get_current(p->owner_fd)) {
-            /* The fd is gone; detach everywhere and drop the owner ref. */
-            for (int j = 0; j < KEP_MAX_POINTS; j++) {
-                kep_point_t *pt = kep_points[j];
-                if (!pt)
-                    continue;
-                kep_attached_t **pp = &pt->attached;
-                while (*pp) {
-                    kep_attached_t *a = *pp;
-                    if (a->prog == p) {
-                        *pp = a->next;
-                        kfree(a);
-                        p->refs--;
-                    } else {
-                        pp = &a->next;
-                    }
-                }
-            }
+            kep_detach_all_locked(p);
             p->owner_fd = -1;
             if (p->refs <= 0)
-                p->used = 0;
+                kep_prog_mark_unused_locked(p);
         }
     }
     spin_unlock_irqrestore(&kep_registry_lock, flags);
@@ -549,39 +563,23 @@ int kep_prog_release(int prog_id)
     if (p->refs > 0)
         p->refs--;
     if (p->refs == 0)
-        p->used = 0;
+        kep_prog_mark_unused_locked(p);
     spin_unlock_irqrestore(&kep_registry_lock, flags);
     return 0;
 }
 
 void kep_release_process(int pid)
 {
-    if (pid <= 0)
+    if (pid <= 0 || !__atomic_load_n(&g_kep_progs_used, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&kep_registry_lock);
     for (int i = 0; i < KEP_MAX_PROGS; i++) {
         kep_prog_t *p = &kep_progs[i];
         if (!p->used || p->owner_pid != pid)
             continue;
-        /* Unlink from every extension point, then drop the owner ref. */
-        for (int j = 0; j < KEP_MAX_POINTS; j++) {
-            kep_point_t *pt = kep_points[j];
-            if (!pt)
-                continue;
-            kep_attached_t **pp = &pt->attached;
-            while (*pp) {
-                kep_attached_t *a = *pp;
-                if (a->prog == p) {
-                    *pp = a->next;
-                    kfree(a);
-                    p->refs--;
-                } else {
-                    pp = &a->next;
-                }
-            }
-        }
+        kep_detach_all_locked(p);
         if (p->refs <= 0)
-            p->used = 0;
+            kep_prog_mark_unused_locked(p);
     }
     spin_unlock_irqrestore(&kep_registry_lock, flags);
 }

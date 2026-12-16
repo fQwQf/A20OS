@@ -224,6 +224,38 @@ static task_t *signal_group_recipient_locked(task_t *target, signal_state_t *ss,
     return blocked ? blocked : target;
 }
 
+static bool signal_queue_lock_target(task_t **tp, signal_state_t *ss,
+                                     int signum, int thread_directed,
+                                     int is_user, uint64_t *flags_out,
+                                     uint64_t *list_flags_out,
+                                     task_t **recipient_ref_out)
+{
+    task_t *t = *tp;
+    uint64_t flags = spin_lock_irqsave(&ss->lock);
+    bool hold_tasklist = false;
+    if (!thread_directed && is_user) {
+        uint64_t bit = signal_mask_bit(signum);
+        uint64_t handler = ss->actions[signum].sa_handler;
+        bool t_live = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != PROC_ZOMBIE;
+        bool t_direct = t_live &&
+            (a20_signal_action_deliverable(t->sig_blocked, handler, signum) ||
+             (t->sigwait_active && (t->sigwait_mask & bit)) ||
+             ((!t->tg_leader || t->tg_leader == t) &&
+              !__atomic_load_n(&t->tg_next, __ATOMIC_ACQUIRE)));
+        if (!t_direct) {
+            spin_unlock_irqrestore(&ss->lock, flags);
+            *list_flags_out = spin_lock_irqsave(&tasklist_lock);
+            hold_tasklist = true;
+            flags = spin_lock_irqsave(&ss->lock);
+            task_t *recipient = signal_group_recipient_locked(t, ss, signum);
+            if (recipient != t && (*recipient_ref_out = proc_get(recipient)))
+                *tp = *recipient_ref_out;
+        }
+    }
+    *flags_out = flags;
+    return hold_tasklist;
+}
+
 static int signal_queue_one(task_t *t, int signum, const void *info,
                              size_t info_size, int thread_directed)
 {
@@ -259,10 +291,6 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
 
     signal_state_t *ss = (signal_state_t *)t->signals;
     int is_user = t->pgdir != NULL;
-    int fatal = 0;
-    int deliverable = 0;
-    int sigwait_match = 0;
-
     signal_pending_info_t *candidate = NULL;
     if (thread_directed && info && info_size &&
         !__atomic_load_n(&t->thread_signal_info, __ATOMIC_RELAXED)) {
@@ -271,15 +299,9 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
         memset(candidate, 0, sizeof(*candidate));
     }
     task_t *recipient_ref = NULL;
-    uint64_t list_flags = 0;
-    if (!thread_directed && is_user)
-        list_flags = spin_lock_irqsave(&tasklist_lock);
-    uint64_t flags = spin_lock_irqsave(&ss->lock);
-    if (!thread_directed && is_user) {
-        task_t *recipient = signal_group_recipient_locked(t, ss, signum);
-        if (recipient != t && (recipient_ref = proc_get(recipient)))
-            t = recipient_ref;
-    }
+    uint64_t flags = 0, list_flags = 0;
+    bool hold_tasklist = signal_queue_lock_target(
+        &t, ss, signum, thread_directed, is_user, &flags, &list_flags, &recipient_ref);
     /* Rust owns the whole queue transaction: generation-cancel in both
      * scopes, discard decision, coalescing + siginfo write, pending bit.
      * The C side contributes only the lock and the lazy object install. */
@@ -296,36 +318,31 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
                             ss->actions[signum].sa_handler, t->sig_blocked,
                             thread_directed, t->sigwait_active, t->sigwait_mask,
                             &result);
-    fatal = result.fatal;
-    deliverable = result.deliverable;
-    sigwait_match = result.sigwait_match;
-    int discarded = result.discard;
     spin_unlock_irqrestore(&ss->lock, flags);
-    if (!thread_directed && is_user)
+    if (hold_tasklist)
         spin_unlock_irqrestore(&tasklist_lock, list_flags);
 
     kfree(candidate);
-    if (discarded) {
+    if (result.discard) {
         if (recipient_ref) proc_put(recipient_ref);
         return 0;
     }
 
     wait_queue_wake_all(&ss->readiness_waiters, 0, PROC_WAKE_EVENT);
 
-    int immediate_kernel_exit = !is_user && fatal;
-    if (immediate_kernel_exit) {
+    if (!is_user && result.fatal) {
         proc_force_exit(t, -signal_wait_status_dumped(signum, 0));
         return 0;
     }
 
     if (signum == SIGCONT)
         (void)proc_sched_resume_stopped(t, 1);
-    else if (fatal)
+    else if (result.fatal)
         (void)proc_sched_resume_stopped(t, 0);
 
-    if (deliverable || sigwait_match) {
+    if (result.deliverable || result.sigwait_match) {
         proc_wake_reason_t reason =
-            fatal ? PROC_WAKE_FATAL_SIGNAL : PROC_WAKE_SIGNAL;
+            result.fatal ? PROC_WAKE_FATAL_SIGNAL : PROC_WAKE_SIGNAL;
         (void)proc_interrupt_wait(t, reason);
     }
 
