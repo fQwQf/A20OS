@@ -27,7 +27,8 @@ extern void a20_dcache_free_push(void *entries, int *free_list, int *free_count,
 extern int a20_dcache_match(void *entries, int *hash, uint32_t h, uintptr_t mnt, uint64_t ino,
                             const char *name);
 extern int a20_dcache_evict_decide(int used, int accessed);
-extern unsigned a20_dcache_drop_chain(void *entries, int *hash, uint32_t h, uintptr_t *retire,
+extern unsigned a20_dcache_drop_chain(void *entries, int *hash, uint32_t h,
+                                      uintptr_t target_mnt, uintptr_t *retire,
                                       unsigned *retire_count, size_t retire_cap);
 
 #if defined(CONFIG_VFS_DCACHE_STATE_RUST) && MAX_NAME_LEN != 256
@@ -163,8 +164,10 @@ static int dcache_alloc_slot(vnode_t **old_vn)
             continue;
         }
         *old_vn = e->vn;
+        if (e->mnt)
+            __atomic_sub_fetch(&e->mnt->dcache_entries, 1, __ATOMIC_RELEASE);
         dcache_unlink_hash(victim, h);
-        g_dcache_live_count--;
+        __atomic_sub_fetch(&g_dcache_live_count, 1, __ATOMIC_RELEASE);
         dcache_lru_remove(victim);
         dcache_bucket_unlock_irqrestore(h, bf);
         return victim;
@@ -173,7 +176,8 @@ static int dcache_alloc_slot(vnode_t **old_vn)
 
 static int vfs_dcache_enabled_for(vnode_t *dir)
 {
-    if (!dir || !dir->mnt)
+    if (!dir || !dir->mnt ||
+        __atomic_load_n(&dir->mnt->teardown_running, __ATOMIC_ACQUIRE))
         return 0;
     return dir->mnt->type == FS_TYPE_RAMFS ||
            dir->mnt->type == FS_TYPE_FAT32 ||
@@ -208,7 +212,8 @@ vnode_t *vfs_dcache_lookup(vnode_t *dir, const char *name)
     return NULL;
 }
 
-void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
+static void dcache_insert_common(vnode_t *dir, const char *name, vnode_t *vn,
+                                 bool replace)
 {
     if (!vfs_dcache_enabled_for(dir) || !name || !*name || !vn)
         return;
@@ -221,8 +226,16 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
         int existing = a20_dcache_match(g_dcache, g_dcache_hash, h,
                                         (uintptr_t)dir->mnt, dir->ino, name);
         if (existing >= 0) {
+            vnode_t *replaced = NULL;
+            if (replace && g_dcache[existing].vn != vn) {
+                replaced = g_dcache[existing].vn;
+                vnode_get(vn);
+                g_dcache[existing].vn = vn;
+            }
             g_dcache[existing].accessed = 1;
             dcache_bucket_unlock_irqrestore(h, bf);
+            if (replaced)
+                vnode_put(replaced);
             return;
         }
         dcache_bucket_unlock_irqrestore(h, bf);
@@ -234,13 +247,25 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
 
     uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
     dcache_init_locked();
+    if (__atomic_load_n(&dir->mnt->teardown_running, __ATOMIC_ACQUIRE)) {
+        spin_unlock_irqrestore(&g_dcache_lock, flags);
+        return;
+    }
     uint64_t bf = dcache_bucket_lock_irqsave(h);
     int existing = a20_dcache_match(g_dcache, g_dcache_hash, h,
                                     (uintptr_t)dir->mnt, dir->ino, name);
     if (existing >= 0) {
+        vnode_t *replaced = NULL;
+        if (replace && g_dcache[existing].vn != vn) {
+            replaced = g_dcache[existing].vn;
+            vnode_get(vn);
+            g_dcache[existing].vn = vn;
+        }
         g_dcache[existing].accessed = 1;
         dcache_bucket_unlock_irqrestore(h, bf);
         spin_unlock_irqrestore(&g_dcache_lock, flags);
+        if (replaced)
+            vnode_put(replaced);
         return;
     }
     dcache_bucket_unlock_irqrestore(h, bf);
@@ -271,7 +296,8 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
     e->lru_prev = -1;
     bf = dcache_bucket_lock_irqsave(h);
     dcache_link_hash(slot, h);
-    g_dcache_live_count++;
+    __atomic_add_fetch(&g_dcache_live_count, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&dir->mnt->dcache_entries, 1, __ATOMIC_RELEASE);
     dcache_lru_insert_front(slot);
     vnode_get(vn);
     dcache_bucket_unlock_irqrestore(h, bf);
@@ -279,6 +305,16 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
 
     if (old_vn)
         vnode_put(old_vn);
+}
+
+void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
+{
+    dcache_insert_common(dir, name, vn, false);
+}
+
+void vfs_dcache_set(vnode_t *dir, const char *name, vnode_t *vn)
+{
+    dcache_insert_common(dir, name, vn, true);
 }
 
 void vfs_dcache_invalidate(vnode_t *dir, const char *name)
@@ -309,8 +345,10 @@ void vfs_dcache_invalidate(vnode_t *dir, const char *name)
     if (i >= 0) {
         vfs_dcache_entry_t *e = &g_dcache[i];
         vnode_t *vn = e->vn;
+        if (e->mnt)
+            __atomic_sub_fetch(&e->mnt->dcache_entries, 1, __ATOMIC_RELEASE);
         dcache_unlink_hash(i, h);
-        g_dcache_live_count--;
+        __atomic_sub_fetch(&g_dcache_live_count, 1, __ATOMIC_RELEASE);
         dcache_lru_remove(i);
         e->used = 0;
         e->mnt = NULL;
@@ -363,27 +401,41 @@ static void dcache_retire_drain(void)
  * The slot is left on the LRU as an unused entry, which is what
  * dcache_alloc_slot() already knows how to reclaim, so dropping the whole
  * table needs no LRU or free-list pass under the global lock. */
-static void dcache_drop_chain(unsigned h)
+static unsigned dcache_drop_chain(unsigned h, mount_t *target_mnt)
 {
-    a20_dcache_drop_chain(g_dcache, g_dcache_hash, h, (uintptr_t *)g_dcache_retire,
-                          &g_dcache_retire_count, VFS_DCACHE_MAX);
+    if (!target_mnt) {
+        for (int i = g_dcache_hash[h]; i >= 0; i = g_dcache[i].hash_next) {
+            if (g_dcache[i].used && g_dcache[i].mnt)
+                __atomic_sub_fetch(&g_dcache[i].mnt->dcache_entries, 1,
+                                   __ATOMIC_RELEASE);
+        }
+    }
+    return a20_dcache_drop_chain(g_dcache, g_dcache_hash, h,
+                                 (uintptr_t)target_mnt,
+                                 (uintptr_t *)g_dcache_retire,
+                                 &g_dcache_retire_count, VFS_DCACHE_MAX);
 }
 
-void vfs_dcache_invalidate_all(void)
+static void dcache_invalidate_scope(mount_t *target_mnt)
 {
     /*
-     * Retire one non-empty bucket group at a time under g_dcache_lock so
+     * Retire matching entries one bucket group at a time under g_dcache_lock so
      * dcache_drop_chain() stays strictly serialized against concurrent
-     * inserts/evictions while bounding each IRQ-masked region to a single
-     * bucket lock. Empty groups are skipped under g_dcache_lock without
-     * acquiring bucket locks, and the loop exits early once live_count == 0.
+     * inserts/evictions while bounding each IRQ-masked region. Empty groups are
+     * skipped without taking bucket locks, and the scan stops immediately once
+     * the target mount (or the whole cache) has no remaining entries.
      */
     mutex_lock(&g_dcache_invalidate_lock);
     unsigned b = 0;
     while (b < VFS_DCACHE_BUCKET_LOCKS) {
         uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
         dcache_init_locked();
-        while (b < VFS_DCACHE_BUCKET_LOCKS && g_dcache_live_count > 0) {
+        unsigned scanned_groups = 0;
+        while (b < VFS_DCACHE_BUCKET_LOCKS &&
+               (target_mnt
+                    ? __atomic_load_n(&target_mnt->dcache_entries,
+                                      __ATOMIC_RELAXED) > 0
+                    : g_dcache_live_count > 0)) {
             int any = 0;
             for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
                  h += VFS_DCACHE_BUCKET_LOCKS) {
@@ -397,22 +449,46 @@ void vfs_dcache_invalidate_all(void)
                 continue;
             }
             uint64_t bf = spin_lock_irqsave(&g_dcache_bucket_locks[b].lock);
-            unsigned before = g_dcache_retire_count;
+            unsigned dropped = 0;
             for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
                  h += VFS_DCACHE_BUCKET_LOCKS) {
                 if (g_dcache_hash[h] >= 0)
-                    dcache_drop_chain(h);
+                    dropped += dcache_drop_chain(h, target_mnt);
             }
-            g_dcache_live_count -= (int)(g_dcache_retire_count - before);
+            if (dropped) {
+                __atomic_sub_fetch(&g_dcache_live_count, (int)dropped,
+                                   __ATOMIC_RELEASE);
+                if (target_mnt)
+                    __atomic_sub_fetch(&target_mnt->dcache_entries, dropped,
+                                       __ATOMIC_RELEASE);
+            }
             spin_unlock_irqrestore(&g_dcache_bucket_locks[b].lock, bf);
             b++;
-            break;
+            if (dropped || ++scanned_groups >= 8)
+                break;
         }
-        if (g_dcache_live_count == 0)
+        if (target_mnt
+                ? __atomic_load_n(&target_mnt->dcache_entries,
+                                  __ATOMIC_RELAXED) == 0
+                : g_dcache_live_count == 0)
             b = VFS_DCACHE_BUCKET_LOCKS;
         spin_unlock_irqrestore(&g_dcache_lock, flags);
         if (g_dcache_retire_count)
             dcache_retire_drain();
     }
     mutex_unlock(&g_dcache_invalidate_lock);
+}
+
+void vfs_dcache_invalidate_mount(mount_t *mnt)
+{
+    if (!mnt || __atomic_load_n(&mnt->dcache_entries, __ATOMIC_ACQUIRE) == 0)
+        return;
+    dcache_invalidate_scope(mnt);
+}
+
+void vfs_dcache_invalidate_all(void)
+{
+    if (__atomic_load_n(&g_dcache_live_count, __ATOMIC_ACQUIRE) == 0)
+        return;
+    dcache_invalidate_scope(NULL);
 }

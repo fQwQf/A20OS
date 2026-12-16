@@ -558,7 +558,7 @@ pub struct VfsMoveMountOps {
 #[repr(C)]
 pub struct VfsUmountExecuteOps {
     pub teardown: Option<extern "C" fn(*mut c_void) -> c_int>,
-    pub invalidate_all: Option<extern "C" fn()>,
+    pub invalidate_dcache: Option<extern "C" fn(*mut c_void)>,
     pub drop_time_meta: Option<extern "C" fn(*mut c_void)>,
     pub remove: Option<extern "C" fn(*mut c_void)>,
     pub retry_pending: Option<extern "C" fn()>,
@@ -872,7 +872,7 @@ pub unsafe extern "C" fn a20_vfs_umount_execute(
     let p = unsafe { &*plan };
     let o = unsafe { &*ops };
     let (teardown, invalidate, drop_meta, remove, retry) = match (
-        o.teardown, o.invalidate_all, o.drop_time_meta, o.remove, o.retry_pending,
+        o.teardown, o.invalidate_dcache, o.drop_time_meta, o.remove, o.retry_pending,
     ) {
         (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a,b,c,d,e),
         _ => return -22,
@@ -887,7 +887,9 @@ pub unsafe extern "C" fn a20_vfs_umount_execute(
             child = next;
         }
     }
-    if p.invalidate_all != 0 { invalidate(); }
+    if p.invalidate_all != 0 {
+        invalidate(if p.detach_children != 0 { core::ptr::null_mut() } else { mnt });
+    }
     drop_meta(mnt);
     remove(mnt);
     retry();
@@ -1367,7 +1369,7 @@ fn tget32<F: Fn(&Tree)->u32>(f: F) -> u32 { TREE.with(|t| f(&t.borrow())) }
         ulog(1);
         UMOUNT_STATE.with(|s| if s.borrow().1 { -16 } else { 0 })
     }
-    extern "C" fn u_invalidate() { ulog(2); }
+    extern "C" fn u_invalidate(_: *mut c_void) { ulog(2); }
     extern "C" fn u_meta(_: *mut c_void) { ulog(3); }
     extern "C" fn u_remove(_: *mut c_void) { ulog(4); }
     extern "C" fn u_retry() { ulog(5); }
@@ -1379,7 +1381,7 @@ fn tget32<F: Fn(&Tree)->u32>(f: F) -> u32 { TREE.with(|t| f(&t.borrow())) }
         UMOUNT_STATE.with(|s| *s.borrow_mut() = (Vec::new(), true));
         let tree = ttable();
         let ops = VfsUmountExecuteOps {
-            teardown: Some(u_teardown), invalidate_all: Some(u_invalidate),
+            teardown: Some(u_teardown), invalidate_dcache: Some(u_invalidate),
             drop_time_meta: Some(u_meta), remove: Some(u_remove), retry_pending: Some(u_retry),
         };
         let plan = VfsUmountPlan { index: 0, detach_children: 1, invalidate_all: 1 };
