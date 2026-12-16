@@ -1036,59 +1036,29 @@ int mm_fork_clone_present_range(mm_struct_t *child, mm_struct_t *parent,
 
 #else /* CONFIG_NOMMU */
 
-/* Rust keeps one cross-architecture clone entry point. NOMMU has no leaves to
- * batch, so its C snapshot hook is an unconditional no-op fallback. */
-int a20_cow_share_anon_batch_snapshot(void *parent, void *child,
-                                      uintptr_t start, pte_t *node,
-                                      struct a20_cow_anon_batch_page *out,
+int a20_cow_share_anon_batch_snapshot(void *parent, void *child, uintptr_t start,
+                                      pte_t *node, struct a20_cow_anon_batch_page *out,
                                       size_t nr, int shared)
-{
-    (void)parent; (void)child; (void)start; (void)node; (void)out; (void)nr;
-    (void)shared;
-    return 0;
-}
+{ (void)parent; (void)child; (void)start; (void)node; (void)out; (void)nr; (void)shared; return 0; }
 
-/* There is no page table to clone and nothing to copy: a NOMMU address space is
- * flat, so every mapping in it is already shared between parent and child and
- * there is no write protection to drop.  Returning 0 is the honest answer, and
- * it is the one mm_fork() in mm/vm.c understands -- it fails a clone only on a
- * negative return, and those call sites are not guarded, so removing these
- * functions outright would not build.
- *
- * They could not simply have stayed unguarded either.  mm_pt_leaf_table(),
- * mm_pt_peek() and mm_pt_sync_status() are declared in mm/pt.h inside the
- * guard that also tests !CONFIG_NOMMU, so under NOMMU these bodies referenced
- * declarations that do not exist -- an implicit declaration that -Werror turns
- * into a build failure on every NOMMU instance. */
-int mm_fork_clone_page(mm_struct_t *child, mm_struct_t *parent, vaddr_t va,
-                       int shared)
+int mm_fork_clone_page(mm_struct_t *child, mm_struct_t *parent, vaddr_t va, int shared)
 { (void)child; (void)parent; (void)va; (void)shared; return 0; }
 
-int mm_fork_clone_range(mm_struct_t *child, mm_struct_t *parent,
-                        vaddr_t start, vaddr_t end, int shared)
+int mm_fork_clone_range(mm_struct_t *child, mm_struct_t *parent, vaddr_t start, vaddr_t end, int shared)
 { (void)child; (void)parent; (void)start; (void)end; (void)shared; return 0; }
 
-int mm_fork_clone_leaf(mm_struct_t *child, mm_struct_t *parent,
-                       pte_t *src_pte, vaddr_t va, int level, int shared)
+int mm_fork_clone_leaf(mm_struct_t *child, mm_struct_t *parent, pte_t *src_pte,
+                       vaddr_t va, int level, int shared)
 { (void)child; (void)parent; (void)src_pte; (void)va; (void)level; (void)shared; return 0; }
 
-int a20_cow_map_child_anon_batch(
-    void *child, uintptr_t va,
-    const struct a20_cow_anon_batch_page *pages, size_t nr, int shared)
-{
-    (void)child;
-    (void)va;
-    (void)pages;
-    (void)nr;
-    (void)shared;
-    return -EOPNOTSUPP;
-}
+int a20_cow_map_child_anon_batch(void *child, uintptr_t va,
+                                 const struct a20_cow_anon_batch_page *pages,
+                                 size_t nr, int shared)
+{ (void)child; (void)va; (void)pages; (void)nr; (void)shared; return -EOPNOTSUPP; }
 
-int mm_fork_clone_present_level(mm_struct_t *child, mm_struct_t *parent,
-                                pte_t *table, int level, vaddr_t base,
-                                vaddr_t start, vaddr_t end, int shared)
-{ (void)child; (void)parent; (void)table; (void)level; (void)base;
-  (void)start; (void)end; (void)shared; return 0; }
+int mm_fork_clone_present_level(mm_struct_t *child, mm_struct_t *parent, pte_t *table,
+                                int level, vaddr_t base, vaddr_t start, vaddr_t end, int shared)
+{ (void)child; (void)parent; (void)table; (void)level; (void)base; (void)start; (void)end; (void)shared; return 0; }
 
 int mm_fork_clone_present_range(mm_struct_t *child, mm_struct_t *parent,
                                 vaddr_t start, vaddr_t end, int shared)

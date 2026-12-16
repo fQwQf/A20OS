@@ -22,10 +22,8 @@ static int audit_pte_present(pt_root_t *pgdir, vaddr_t addr)
     pte_t *table = pgdir;
     for (int l = ARCH_PT_ROOT_LEVEL; l > 0; l--) {
         pte_t e = table[arch_pt_vpn(addr, l)];
-        if (!(e & PTE_V))
-            return 0;
-        if (arch_pte_is_leaf(e))
-            return 1;
+        if (!(e & PTE_V)) return 0;
+        if (arch_pte_is_leaf(e)) return 1;
         table = arch_pte_to_ptr(e);
     }
     pte_t e = table[arch_pt_vpn(addr, 0)];
@@ -34,16 +32,13 @@ static int audit_pte_present(pt_root_t *pgdir, vaddr_t addr)
 
 static int audit_class_compatible(uint8_t cls, const mm_seg_t *v)
 {
-    if (cls == MM_ST_SWAPPED)
-        return 1;
-    if ((v->vm_flags & VM_FILE) && (v->vm_flags & VM_SHARED))
+    if (cls == MM_ST_SWAPPED) return 1;
+    if ((v->vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED))
         return cls == MM_ST_FILE_SHARED;
     if (v->vm_flags & VM_FILE)
-        return cls == MM_ST_FILE_PRIVATE || cls == MM_ST_ANON_MAPPED ||
-               cls == MM_ST_ANON_SHARED;
+        return cls == MM_ST_FILE_PRIVATE || cls == MM_ST_ANON_MAPPED || cls == MM_ST_ANON_SHARED;
     if (v->vm_flags & VM_VMO)
-        return cls == MM_ST_VMO || cls == MM_ST_ANON_MAPPED ||
-               cls == MM_ST_ANON_SHARED;
+        return cls == MM_ST_VMO || cls == MM_ST_ANON_MAPPED || cls == MM_ST_ANON_SHARED;
     return cls == MM_ST_ANON_MAPPED || cls == MM_ST_ANON_SHARED;
 }
 
@@ -51,27 +46,22 @@ static void audit_node_segtab(const pt_meta_t *m, int i, vaddr_t va,
                               mm_pt_audit_report_t *rep, mm_struct_t *mm,
                               int check_vma)
 {
-    if (!m->segtab)
-        return;
+    if (!m->segtab) return;
     for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
         uint8_t slot = 0;
         mm_seg_t *s = mm_pt_segtab_audit_entry(m, i, k, &slot);
-        if (!slot)
-            continue;
+        if (!slot) continue;
         rep->seg_slots++;
         if (!s || s->magic != MM_SEG_MAGIC) {
-            if (!rep->seg_bad_slot)
-                rep->seg_bad_va = va;
+            if (!rep->seg_bad_slot) rep->seg_bad_va = va;
             rep->seg_bad_slot++;
             continue;
         }
         rep->seg_pages++;
-        if (!check_vma)
-            continue;
+        if (!check_vma) continue;
         mm_seg_t *v = mm_seg_find(mm, va);
-        uint8_t want = (v && (v->vm_flags & VM_VMO))
-                           ? MM_SEG_VMO
-                           : ((v && (v->vm_flags & VM_FILE)) ? MM_SEG_FILE : MM_SEG_ANON);
+        uint8_t want = (v && (v->vm_flags & VM_VMO)) ? MM_SEG_VMO
+                       : ((v && (v->vm_flags & VM_FILE)) ? MM_SEG_FILE : MM_SEG_ANON);
         if (v && va >= s->start && va < s->end && mm_seg_kind(s) != want) {
             if (!rep->seg_kind_mismatch) {
                 rep->seg_kind_bad_va = va;
@@ -89,31 +79,23 @@ static void audit_leaf_entry(int level, vaddr_t va, pte_t pte, uint8_t byte,
     uint8_t cls = MM_ST_GET_CLASS(byte);
     int cow = (byte & MM_ST_COW_BIT) ? 1 : 0;
     if (present) {
-        if (cls == MM_ST_INVALID || cls == MM_ST_PT_NODE)
-            rep->present_mismatch++;
-        if (level > 0)
-            rep->huge_leaves++;
-        if ((byte & MM_ST_PROT_MASK) != mm_pt_prot_bits(pte))
-            rep->prot_mismatch++;
-        if (cow != ((pte & PTE_COW) ? 1 : 0))
-            rep->cow_mismatch++;
+        if (cls == MM_ST_INVALID || cls == MM_ST_PT_NODE) rep->present_mismatch++;
+        if (level > 0) rep->huge_leaves++;
+        if ((byte & MM_ST_PROT_MASK) != mm_pt_prot_bits(pte)) rep->prot_mismatch++;
+        if (cow != ((pte & PTE_COW) ? 1 : 0)) rep->cow_mismatch++;
     } else {
         if (cls != MM_ST_INVALID && cls != MM_ST_ANON_VIRT && cls != MM_ST_SWAPPED)
             rep->absent_mismatch++;
         else if (cls == MM_ST_ANON_VIRT)
             rep->anon_virt++;
-        if (cow)
-            rep->cow_mismatch++;
+        if (cow) rep->cow_mismatch++;
     }
-    if (level != 0)
-        return;
+    if (level != 0) return;
     rep->entries++;
-    if (cls == MM_ST_INVALID || !check_vma)
-        return;
+    if (cls == MM_ST_INVALID || !check_vma) return;
     mm_seg_t *v = mm_seg_find(mm, va);
     if (!v || va < v->start || va >= v->end) {
-        if (!rep->vmai_mismatch)
-            rep->vmai_bad_va = va;
+        if (!rep->vmai_mismatch) rep->vmai_bad_va = va;
         rep->vmai_mismatch++;
     } else if (present && !audit_class_compatible(cls, v)) {
         if (!rep->cls_mismatch) {
