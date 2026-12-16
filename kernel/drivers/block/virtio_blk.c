@@ -815,10 +815,12 @@ static int virtio_blk_irq_handler(int irq, void *priv) {
         }
     }
 
-    uint32_t isr = inst->vt.read32(&inst->vt, VIRTIO_MMIO_INTERRUPT_STATUS);
-    if (!isr)
-        return 0;
-    inst->vt.write32(&inst->vt, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+    if (inst->vt.msix_vectors <= 0) {
+        uint32_t isr = inst->vt.read32(&inst->vt, VIRTIO_MMIO_INTERRUPT_STATUS);
+        if (!isr)
+            return 0;
+        inst->vt.write32(&inst->vt, VIRTIO_MMIO_INTERRUPT_ACK, isr);
+    }
 
     proc_wake_q_t wake_q;
     proc_wake_q_init(&wake_q);
