@@ -100,12 +100,7 @@ def resolve_qemu_argv(build_dir: str, smp: int, abi: str = "linux") -> List[str]
     for line in out.splitlines():
         s = line.strip()
         if "qemu-system-x86_64" in s:
-            argv = shlex.split(s)
-            if "-accel" in argv:
-                idx = argv.index("-accel")
-                if idx + 1 < len(argv) and "kvm" in argv[idx + 1] and "-cpu" not in argv:
-                    argv[idx + 2:idx + 2] = ["-cpu", "host"]
-            return argv
+            return shlex.split(s)
     raise RuntimeError(f"failed to resolve qemu-system-x86_64 argv from make _qemu_argv:\n{out}")
 
 
@@ -137,42 +132,37 @@ def parse_perf(block: str) -> Dict[str, int]:
 
 def parse_lock_contention(block: str) -> Dict[str, Any]:
     locks: List[Dict[str, Any]] = []
-    call_sites: List[str] = []
-    in_sites = False
+    call_sites: List[Dict[str, Any]] = []
     for raw in block.splitlines():
         line = raw.strip()
-        if not line:
+        if not line or line.startswith("#") or line.startswith("lock_counters:"):
             continue
-        if line.startswith("#") or "call site" in line.lower() or "caller" in line.lower():
-            if "site" in line.lower() or "caller" in line.lower():
-                in_sites = True
+        # Call-site line: "[park_lock] sched+0x14c: 799 5535 max=61"
+        m_site = re.match(r"^\[([^\]]+)\]\s+([^:]+):\s+(\d+)\s+(\d+)\s+max=(\d+)", line)
+        if m_site:
+            cnt, total, mx = int(m_site.group(3)), int(m_site.group(4)), int(m_site.group(5))
+            if cnt > 0:
+                call_sites.append({
+                    "lock": m_site.group(1),
+                    "site": m_site.group(2).strip(),
+                    "contended": cnt,
+                    "wait_ticks": total,
+                    "max_ticks": mx,
+                })
             continue
-        if in_sites:
-            call_sites.append(line)
-            continue
-        # Parse key=val or tabular lock lines
-        kv = dict(re.findall(r"([A-Za-z0-9_]+)=([0-9]+)", line))
-        if kv:
-            name = line.split()[0].rstrip(":")
-            contended = int(kv.get("contended", kv.get("contentions", "0")))
-            acquires = int(kv.get("acquires", kv.get("acq", "0")))
-            if contended > 0 or acquires > 0:
-                entry: Dict[str, Any] = {"lock": name}
-                for k, v in kv.items():
-                    entry[k] = int(v)
-                locks.append(entry)
-        else:
-            parts = line.split()
-            if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
-                acq, cont = int(parts[1]), int(parts[2])
-                if cont > 0 or acq > 0:
-                    entry = {"lock": parts[0], "acquires": acq, "contended": cont}
-                    if len(parts) >= 4 and parts[3].isdigit():
-                        entry["col3"] = int(parts[3])
-                    if len(parts) >= 5 and parts[4].isdigit():
-                        entry["col4"] = int(parts[4])
-                    locks.append(entry)
-    locks.sort(key=lambda d: (d.get("contended", 0), d.get("acquires", 0)), reverse=True)
+        # Summary line: "park_lock: 1172 8152 max=388"
+        m_lock = re.match(r"^([A-Za-z0-9_.-]+):\s+(\d+)\s+(\d+)\s+max=(\d+)", line)
+        if m_lock:
+            cnt, total, mx = int(m_lock.group(2)), int(m_lock.group(3)), int(m_lock.group(4))
+            if cnt > 0:
+                locks.append({
+                    "lock": m_lock.group(1),
+                    "contended": cnt,
+                    "wait_ticks": total,
+                    "max_ticks": mx,
+                })
+    locks.sort(key=lambda d: (d["wait_ticks"], d["contended"]), reverse=True)
+    call_sites.sort(key=lambda d: (d["wait_ticks"], d["contended"]), reverse=True)
     return {
         "top_locks": locks[:15],
         "top_call_sites": call_sites[:20],
@@ -368,7 +358,7 @@ def summarize_profile(results: List[Dict[str, Any]]) -> None:
         top_locks = r["lock_contention"].get("top_locks", [])
         if top_locks:
             lk = top_locks[0]
-            notes.append(f"top_lock={lk['lock']}(cont={lk.get('contended',0)}/{lk.get('acquires',0)})")
+            notes.append(f"top_lock={lk['lock']}(cont={lk.get('contended',0)},wait={lk.get('wait_ticks',0)})")
         print(f"{r['workload']:<18} {ok:<5} {ws:>8} {' | '.join(notes)}")
 
 
