@@ -383,7 +383,83 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
-## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
+### Gen-10 (`evo/gen-10-grand-unification`, tag `gen-10`) — Unified Switch `park_lock`, RT `runq` Fast-Skip, Deferred Wake/Switch IPIs, Detached Destroy & Global Top-11 CC / `<1,000 SLOC` Grand Cleanup
+
+- **Scope & Commits**:
+  1. **Scheduler & process-lifecycle contention unification** (`166ebc54`): Merged `sched()` next-task validation and `context_switch()` publication into a single `next->park_lock` critical section (`sched_publish_and_switch_locked`) and skipped `current->park_lock` on blocking/exiting non-RT/DL tasks (cutting `park_lock` acquisitions on blocking switches `3 → 1`); skipped redundant `sched_rt_throttled_local()` (`RUNQ_LOCK_IRQ` + `timer_get_ticks` + FFI) on non-RT switches and skipped `a20_rt_controller_pick()` / `timer_get_ticks()` inside `sched_runq_pick_local()` when no RT tasks exist (cutting `runq` lock ops `2 → 1`); moved `proc_sched_should_preempt_hint()` (remote `g_cpu_current_lock`) and `proc_sched_request_cpu()` (KVM VM-exit IPI) outside `park_lock`, `g_cpu_switch_out`, and `tasklist_lock` across `park.c`, `sched.c`, `current.c`, `exit.c`; moved `g_irq_return_preempt` and per-CPU `ctx_switches` (replacing global `lock xadd` on `g_perf_sw_context_switches`, summed via `proc_sched_total_context_switches()`) into 64B-aligned `sched_cpu[]`, plus 64B-aligned per-CPU `g_cpu_current_lock` in `current.c`; added lock-free acquire-load fast skips in `sched_reap_zombies()`, `proc_tg_group_dead_locked()`, `proc_wake_child_waiters_collect_locked()`, moved `proc_sched_note_zombie()` outside `tasklist_lock` in `exit_parent_bookkeeping()`, added `proc_destroy_detached_task()` skipping `tasklist_lock` for already-unlinked zombies, and dropped `tasklist_lock` around `park_lock`/timer/alarm/dl/runq cancel in `proc_destroy_task()`.
+  2. **Top-8 global CC monolith decomposition** (`687e0ad5`): Decomposed `ipts-touchpad.c::touchpad_descriptor` (`CC=90`), `udp.c::udp_input` (`CC=89`, 278 SLOC), `leaf.c::leaf_on_call` (`CC=86`), `cluster_config.h::a20_cluster_config_parse` (`CC=86`), `sys_ptrace.c::ptrace_impl` (`CC=84`, -127 lines), `ext4.c::ext4_mount_flags` (`CC=82`), `btrfs_engine.rs::mount_devices_at` (`CC=82`), and `btrfs/tree_log.rs::replay` (`CC=80`) & `recover` (164 SLOC).
+  3. **Top-3 residual CC decomposition, `MaybeUninit` UDP send & 4 `<1,000 SLOC` pulls** (`25d9675e`): Decomposed `trap.c::user_trap_handler` (`CC=78`, 214 SLOC, outlining cold fault dumps off the hot trap path), `armv7m/platform/program.c::load_image` (`CC=77`, 137 SLOC), and `i2c-hid.c::ihid_mt_selftest` (`CC=75`, 144 SLOC); replaced 2 KiB `WakeQ` and 256 B address stack zeroing in `socket_inet_send.rs` with `MaybeUninit`, unified UDP/raw stack send paths (`send_udp` `145 SLOC / CC=41 → 77 SLOC / CC=25`, `socket_inet_send.rs` `1,024 → 902 SLOC`), deduplicated wait/enqueue/lookup/unlink in `posix_mq.rs` (`1,042 → 974 SLOC`, `CC>25: 2 → 0`), decomposed `signal_queue_one` (`CC=42`) & `signal_queue_task` and deduplicated `signal_send_*` / delivery setup in `signal.c` (`1,056 → 985 SLOC`, `CC>25: 2 → 0`), and compacted `wait4_state.rs` test fixtures (`1,012 → 954 SLOC`).
+- **Structural Gate (`gen-9` → `gen-10`, 0 regressions)**:
+  - `kernel.sloc`: `449,357 → 449,068 (-289)`
+  - `kernel.files_over_1000_sloc`: **`82 → 78 (-4)`** (first time in the 70s)
+  - `kernel.files_over_2000_sloc`: `9 → 9` (SAME)
+  - `kernel.fn_over_100_sloc`: **`208 → 196 (-12)`** (first time below 200)
+  - `kernel.fn_cc_over_25`: **`462 → 456 (-6)`**
+  - `kernel.max_fn_sloc`: `283 → 283` (SAME)
+  - `kernel.max_fn_cc`: **`90 → 73 (-17, -18.9%)`**
+  - `kernel.ffi_extern_c_fns`: `2,320 → 2,320` (SAME)
+  - `build.impl_selector_count`: `45` (100% preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`): `8,621,144 → 8,624,584 B` (`.text`: `6,815,378 → 6,821,802 B`, `.data`: `141,160 B`, `.bss`: `13,707,112 B`).
+- **Paired Interleaved KVM A/B Runtime (`gen-9` vs `gen-10`, `SMP=4`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-10-runtime-compare-x86_64.json`)**:
+  - `mm_bench`: wall **1.50×** (`0.063s → 0.042s`), clock-invariant ticks **1.15×** (`615.8K → 537.5K`), `phase_a_ns` **1.17×** (`507.6 → 432.5 µs`).
+  - `vfs_bench`: wall **1.28×** (`0.093s → 0.073s`), ticks **1.06×**, `vfs_read` **1.12×**, `vfs_create` **1.11×** (`p50` **1.13×**), `vfs_mixed` **1.10×** (`max` **99.0 → 23.1 µs, 4.28× lower tail**), `vfs_stat` **1.09×**, `vfs_rename_pair` **1.08×**; `runq` cont **225.5 → 76.0 (-66.3%)**, `runq` wait **317.5 → 15.5 (-95.1%)**, `tasklist` wait **500.0 → 46.5 (-90.7%)**.
+  - `procfs_stress`: wall **1.12×** (`0.105s → 0.094s`), ticks **1.09×** (`93.8M → 86.3M`), `park_lock` wait **1,041.5 → 366.0 (-64.9%)**.
+  - `exec_bench`: wall **1.04×** (`0.269s → 0.259s`), ticks **1.11×** (`275.9M → 247.7M`), `runq` wait **45.0 → 0.0**, `tasklist` wait **127.0 → 0.0**.
+  - `net_stress`: ticks **1.05×** (`91.0M → 86.4M`), `runq` wait **520.5 → 72.0 (-86.2%)**, `park_lock` wait **148.0 → 45.0 (-69.6%)**.
+  - `vfs_concurrency`: ticks **1.03×**, `park_lock` cont **-19.1%**, `runq` cont **-40.9%**, `runq` wait **-68.4%**.
+  - `mm_stress`: `park_lock` cont **2,007.0 → 1,627.0 (-18.9%)**, wait **-19.4%**, `tasklist` wait **202.0 → 2.5 (-98.8%)**.
+  - `futex_stress`: `tasklist` cont **58.5 → 37.0 (-36.8%)**, wait **22,026.5 → 5,634.5 (-74.4%)**, `park_lock` wait **280.0 → 43.0 (-84.6%)**, `slab_cache` wait **-62.4%**.
+- **Gate Results**:
+  - Gate 0 (Static + Checks + Unit Tests): `--gate-strict` vs `gen-9` AND cumulative `--gate-strict` vs `gen-0` (0 regressions on both), **88/88** Rust unit tests (`wait4_state`, `socket_inet_send`, `posix_mq`, `btrfs_engine`, `rt_sched`, `tasklist`, `task_exit`, `task_placement`, `eevdf_math`), `test_current_migration.py` & `test_current_fast_pointer.py` (2/2 PASS), **ZERO Rust kernel warnings**, `make check check-docs check-driver-dma-paths check-x86-drvmod-isa` — **ALL PASS**.
+  - Gate 1 (Multi-Arch + Conditional + Dual C/Rust): `NET_STACK=native CLUSTER_SELFTEST=1` (`udp.c`, `socket_inet_send.rs`, `cluster_config.h`), `ARCH=aarch64 BOARD=surface-laptop-7` + `surface-i2c-hid.a20drv` (`i2c-hid.c`) + `surface-touchpad.a20drv` (`ipts-touchpad.c`), `ARCH=armv7m ABI=native PROFILE=mcu MCU_SHARED_KERNEL=1 NR_CPUS=2` (`program.c`, `leaf.c`), `x86_64` dual alternate (`PARK_WAIT_IMPL=c WAIT_QUEUE_IMPL=c TASK_PLACEMENT_IMPL=c RT_SCHED_IMPL=c EEVDF_MATH_IMPL=c WAIT4_IMPL=c VIRTIO_BLK_CORE_IMPL=c NET_SOCKET_QUEUE_IMPL=c`), `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, 5 cross-arch bringups (`aarch64`, `riscv64`, `arm32`, `riscv32`, `loongarch64`) — **ALL PASS**.
+  - Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 PASS, 0 UBSAN/panic) — **ALL PASS**.
+  - Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs vs `gen-9` (64/64 PASS) AND cumulative vs SMP-boot-fixed Gen-0 anchor `41edbed0` (64/64 PASS, `tools/evo/baselines/gen-10-vs-anchor-runtime-compare-x86_64.json`).
+
+---
+
+## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
+
+### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
+
+| Category | Metric | `gen-0` (`ebce583d`) | `gen-10` (`25d9675e`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Build System** | `make -n ARCH=x86_64 kernel-only` (med of 3) | 4.815 s | **0.158 s** | **30.5× faster** |
+| | `tools/mk/rust-kernel.mk` lines / SLOC / `rustc` refs | 4,734 / 4,136 / 185 | **354 / 281 / 14** | **-92.5% / -93.2% / -92.4%** |
+| | `Makefile` lines / SLOC / `all_mk_sloc` | 4,031 / 3,151 / 10,731 | **3,517 / 2,746 / 6,487** | **-12.8% / -12.9% / -39.5%** |
+| | `build.dup_top_assigns` / `impl_selector_count` | 2 / 45 | **0 / 45** | **-100% / 100% preserved** |
+| **Kernel Code** | `kernel.sloc` | 450,272 | **449,068** | **-1,204** |
+| | `kernel.files_over_1000_sloc` / `files_over_2000_sloc` | 90 / 13 | **78 / 9** | **-12 (-13.3%) / -4 (-30.8%)** |
+| | `kernel.fn_over_100_sloc` / `fn_cc_over_25` | 272 / 542 | **196 / 456** | **-76 (-27.9%) / -86 (-15.9%)** |
+| | `kernel.max_fn_sloc` | 586 | **283** | **-303 (-51.7%)** |
+| | `kernel.max_fn_cc` | 280 | **73** | **-207 (-73.9%)** |
+| | `kernel.ffi_extern_c_fns` | 2,337 | **2,320** | **-17** |
+| **Hygiene & Size** | `x86_64` kernel Rust compiler warnings | 19 | **0** | **-100% (ZERO warnings)** |
+| | `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`) | 8,652,224 B | **8,624,584 B** | **-27,640 B** |
+| | `x86_64` `kernel.elf` `.text` / `.data` | 6,847,570 / 142,504 B | **6,821,802 / 141,160 B** | **-25,768 B / -1,344 B** |
+
+### Cumulative Paired KVM A/B Runtime (`41edbed0` SMP-Boot-Fixed Gen-0 Anchor → `gen-10`, `SMP=4`, `CONFIG_UBSAN=0`, `pairs=2`, 64/64 PASS)
+
+| Workload | Metric | Anchor (`41edbed0`) | `gen-10` | Speedup / Reduction |
+| :--- | :--- | ---: | ---: | ---: |
+| **SMP Boot** | `gen-0` (`ebce583d`) → `41edbed0` → `gen-10` (32-boot med) | 62–152s+ (`gen-0`) / 3.046 s (`41edbed0`) | **3.027 s** | **>20× vs `gen-0`** / 1.01× vs `41edbed0` |
+| **Block DMA** | `.a20drv` block bounce copies (`virtio_blk`, Gen-4 verified) | 19.3 MB | **0 B** | **-100% (zero bounce)** |
+| **`mm_bench`** | `window_elapsed_ticks` / `phase_a_lookups0` / `phase_a_steps0` | 1,308,682 / 9 / 27 | **680,757 / 1 / 10** | **1.92× / 9.00× / 2.70×** |
+| **`exec_bench`** | Wall / `elapsed_ticks` / `exec_best_median_ns` | 0.311 s / 310.2M / 616.8 µs | **0.258 s / 249.5M / 519.4 µs** | **1.20× / 1.24× / 1.19×** |
+| | `mm_destroy_ticks` / `vma_lookups` / `vma_lookup_steps` | 35.19M / 87,119 / 166,526 | **15.31M / 54,961 / 110,002** | **2.30× / 1.59× / 1.51×** |
+| **`vfs_bench`** | Wall / `elapsed_ticks` | 0.124 s / 123.0M | **0.093 s / 97.3M** | **1.33× / 1.26×** |
+| | `vfs_create` avg / `p99` / `max` | 30.37 / 375.1 / 844.2 µs | **18.07 / 37.1 / 41.0 µs** | **1.68× / 10.11× / 20.60×** |
+| | `vfs_mixed` avg / `p99` | 8.94 / 36.3 µs | **4.36 / 14.7 µs** | **2.05× / 2.47×** |
+| | `vfs_rename_pair` avg / `p50` / `vfs_mount_umount` avg / `p50` | 23.73 / 22.62 / 45.40 / 31.37 µs | **12.56 / 11.29 / 27.86 / 13.45 µs** | **1.89× / 2.00× / 1.63× / 2.33×** |
+| | `park_lock` wait / `runq` wait | 8,776.5 / 1,921.5 | **888.0 / 8.5** | **-89.9% / -99.6%** |
+| **`mm_stress`** | Wall / `elapsed_ticks` / `mm_destroy_ticks` / `park_lock` wait | 0.675 s / 673.8M / 478.0K / 12,184 | **0.530 s / 539.2M / 285.1K / 6,141.5** | **1.27× / 1.25× / 1.68× / -49.6%** |
+| **`vfs_concurrency`** | Wall / `elapsed_ticks` / `park_lock` wait / `runq` wait | 0.054 s / 49.2M / 6,801.5 / 5,644.5 | **0.043 s / 41.8M / 2,974.0 / 1,104.5** | **1.25× / 1.18× / -56.3% / -80.4%** |
+| **`procfs_stress`** | Wall / `elapsed_ticks` / `mm_destroy_ticks` | 0.115 s / 117.4M / 285.1K | **0.105 s / 105.8M / 134.8K** | **1.10× / 1.11× / 2.11×** |
+| **`futex_stress`** | `mm_destroy_ticks` / `park_lock` wait / `tasklist` cont & wait | 6.57M / 1,021 / 104.5 & 33,678 | **4.26M / 99 / 34.0 & 10,554.5** | **1.54× / -90.3% / -67.5% & -68.7%** |
+| **`net_stress`** | `mm_destroy_ticks` / `park_lock` wait / `tasklist` wait | 682.9K / 171.0 / 963.5 | **548.1K / 0.0 / 251.0** | **1.25× / -100% / -73.9%** |
+
+---
+
+## 4. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
 
