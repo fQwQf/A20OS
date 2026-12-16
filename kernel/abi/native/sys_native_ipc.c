@@ -39,8 +39,7 @@
 #include "security/biba.h"
 #include "abi/native/resource.h"
 #include "channel_recv_txn.h"
-
-#define A20_ARG(n) (args->arg[(n)])
+#include "sys_native_internal.h"
 
 typedef struct a20_recv_publish_context {
     void *user_args;
@@ -68,47 +67,9 @@ static int a20_channel_recv_publish(void *opaque, uint32_t data_len,
                                    sizeof(*kargs)) < 0 ? -1 : 0;
 }
 
-extern struct a20_ht_internal *task_get_a20_ht(task_t *t);
-extern int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
-                                  uint16_t type, a20_rights_t rights);
-extern int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
-                                           uint16_t type, a20_rights_t rights,
-                                           uint64_t expiry_tick, uint32_t remaining_ops,
-                                           uint32_t temporal_flags, uint8_t security_label);
-extern int64_t a20_handle_lookup_internal(struct a20_ht_internal *ht, a20_handle_t h,
-                                          uint16_t expected_type, a20_rights_t required_rights,
-                                          a20_handle_entry_t *out);
-extern int64_t a20_handle_lookup_ref_internal(struct a20_ht_internal *ht,
-                                               a20_handle_t h,
-                                               uint16_t expected_type,
-                                               a20_rights_t required_rights,
-                                               a20_handle_entry_t *out);
-extern int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
-extern uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
-extern uint16_t a20_ht_get_categories(struct a20_ht_internal *ht);
-extern uint32_t a20_ht_get_integrity(struct a20_ht_internal *ht);
-extern void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
 /* Cluster proxy errno mapping (kernel/abi/native/sys_native_cluster.c,
  * docs/zh/cluster/03-kernel-impl.md §1). */
 extern int64_t a20_clx_map_send_err(int64_t r, const a20_channel_ep_t *ep);
-
-extern int copy_path_from_user(char *dst, const char *uptr, uint32_t len);
-extern void resolve_path(const char *in, char *out);
-extern int64_t sys_a20_path_open(const a20_syscall_args_t *args);
-extern int64_t a20_native_vfs_result(int r);
-extern int64_t a20_handle_reserve_many(struct a20_ht_internal *ht,
-                                       a20_handle_t *handles, uint32_t count);
-extern void a20_handle_abort_reserved(struct a20_ht_internal *ht,
-                                      a20_handle_t *handles, uint32_t count);
-extern int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
-                                                   a20_handle_t h, void *object,
-                                                   uint16_t type, a20_rights_t rights,
-                                                   uint64_t expiry_tick,
-                                                   uint32_t remaining_ops,
-                                                   uint32_t temporal_flags,
-                                                   uint8_t security_label,
-                                                   uint16_t security_categories);
-extern void a20_object_release(void *object, uint16_t type);
 
 /* ===== IPC (0x0500) ===== */
 

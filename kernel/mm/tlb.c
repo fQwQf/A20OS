@@ -375,6 +375,27 @@ static void mm_tlb_flush_local_span(mm_struct_t *mm, uint64_t start,
     arch_tlb_flush_asid_local(mm->arch_asid);
 }
 
+static void mm_tlb_publish_generation(mm_struct_t *mm, uint32_t flushed,
+                                      uint64_t generation)
+{
+    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++)
+        if (flushed & (1U << cpu))
+            __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
+                             __ATOMIC_RELEASE);
+}
+
+static uint32_t mm_tlb_shootdown_remote(mm_struct_t *mm, uint32_t targets,
+                                        uint64_t start, uint64_t size,
+                                        const char *panic_msg)
+{
+    if (!targets)
+        return 0;
+    a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS, (uint64_t)__builtin_popcount(targets));
+    if (smp_remote_tlb_flush_asid(targets, start, size, mm->arch_asid) < 0)
+        panic("%s", panic_msg);
+    return targets;
+}
+
 static int mm_tlb_execute_shootdown(mm_struct_t *mm)
 {
     if (!mm->tlb_pending)
@@ -386,9 +407,8 @@ static int mm_tlb_execute_shootdown(mm_struct_t *mm)
     uint64_t generation = __atomic_add_fetch(&mm->tlb_generation, 1, __ATOMIC_RELEASE);
     if (smp_remote_tlb_flush_supported()) {
         arch_mb();
-        uint32_t targets =
-            __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
-            smp_online_cpu_mask();
+        uint32_t targets = __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
+                           smp_online_cpu_mask();
         unsigned current = cpu_current_id();
         uint64_t start = mm->tlb_start;
         uint64_t size = mm->tlb_end - mm->tlb_start;
@@ -400,12 +420,8 @@ static int mm_tlb_execute_shootdown(mm_struct_t *mm)
         }
         if (targets) {
             transaction_flushed = 1;
-            a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
-                         (uint64_t)__builtin_popcount(targets));
-            if (smp_remote_tlb_flush_asid(targets, start, size,
-                                          mm->arch_asid) < 0)
-                panic("mm: targeted remote TLB flush failed");
-            flushed_cpus |= targets;
+            flushed_cpus |= mm_tlb_shootdown_remote(
+                mm, targets, start, size, "mm: targeted remote TLB flush failed");
         }
     } else {
         arch_tlb_flush();
@@ -413,12 +429,7 @@ static int mm_tlb_execute_shootdown(mm_struct_t *mm)
         flushed_cpus = smp_online_cpu_mask();
     }
 
-    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++) {
-        if (flushed_cpus & (1U << cpu))
-            __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
-                             __ATOMIC_RELEASE);
-    }
-
+    mm_tlb_publish_generation(mm, flushed_cpus, generation);
     preempt_enable();
     return transaction_flushed;
 }
@@ -515,22 +526,15 @@ void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr)
     }
 
     if (targets) {
-        if (smp_remote_tlb_flush_supported()) {
-            a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
-                         (uint64_t)__builtin_popcount(targets));
-            if (smp_remote_tlb_flush_asid(targets, addr, PAGE_SIZE,
-                                          mm->arch_asid) < 0)
-                panic("mm: targeted COW TLB shootdown failed");
-            flushed |= targets;
-        } else {
+        if (smp_remote_tlb_flush_supported())
+            flushed |= mm_tlb_shootdown_remote(
+                mm, targets, addr, PAGE_SIZE, "mm: targeted COW TLB shootdown failed");
+        else {
             arch_tlb_flush();
             flushed = smp_online_cpu_mask();
         }
     }
 
-    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++)
-        if (flushed & (1U << cpu))
-            __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
-                             __ATOMIC_RELEASE);
+    mm_tlb_publish_generation(mm, flushed, generation);
     preempt_enable();
 }

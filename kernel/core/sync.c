@@ -125,30 +125,10 @@ extern void a20_completion_state_add_rust(unsigned *done);
 extern void a20_completion_state_all_rust(unsigned *done);
 extern void a20_completion_wait_rust(void *completion);
 
-uint64_t a20_completion_lock(void *completion)
-{
-    completion_t *c = completion;
-    return c ? spin_lock_irqsave(&c->lock) : 0;
-}
-
-void a20_completion_unlock(void *completion, uint64_t flags)
-{
-    completion_t *c = completion;
-    if (c)
-        spin_unlock_irqrestore(&c->lock, flags);
-}
-
-unsigned *a20_completion_done_ptr(void *completion)
-{
-    completion_t *c = completion;
-    return c ? &c->done : NULL;
-}
-
-wait_queue_t *a20_completion_waiters(void *completion)
-{
-    completion_t *c = completion;
-    return c ? &c->waiters : NULL;
-}
+uint64_t a20_completion_lock(void *c) { return c ? spin_lock_irqsave(&((completion_t *)c)->lock) : 0; }
+void a20_completion_unlock(void *c, uint64_t f) { if (c) spin_unlock_irqrestore(&((completion_t *)c)->lock, f); }
+unsigned *a20_completion_done_ptr(void *c) { return c ? &((completion_t *)c)->done : NULL; }
+wait_queue_t *a20_completion_waiters(void *c) { return c ? &((completion_t *)c)->waiters : NULL; }
 #endif
 
 #ifdef CONFIG_WAIT_QUEUE_RUST
@@ -320,70 +300,17 @@ static void wait_queue_entry_clear(wait_queue_entry_t *entry)
 }
 #endif
 
-bool wait_queue_link(wait_queue_t *q, wait_queue_entry_t *entry,
-                     proc_wait_token_t token, uintptr_t key) {
-    if (!q || !entry || !token.task || !token.seq)
+static bool wait_queue_insert_locked(wait_queue_t *q, wait_queue_entry_t *entry,
+                                     task_t *task, uint64_t seq, uintptr_t key)
+{
+    if (entry->linked)
         return false;
-    task_t *task = proc_get(token.task);
-    if (!task)
-        return false;
-
-    uint64_t flags = spin_lock_irqsave(&q->lock);
-    if (entry->linked) {
-        spin_unlock_irqrestore(&q->lock, flags);
-        proc_put(task);
-        return false;
-    }
-    bool linked;
 #ifdef CONFIG_WAIT_QUEUE_RUST
-    linked = a20_wait_queue_insert_rust(&q->head, q, entry, task,
-                                        token.seq, key);
-#else
-    linked = !entry->linked;
-    if (linked) {
-        entry->task = task;
-        entry->wait_seq = token.seq;
-        entry->flags = 0;
-        entry->key = key;
-        entry->next = q->head;
-        entry->prev = NULL;
-        if (q->head)
-            q->head->prev = entry;
-        q->head = entry;
-        entry->linked = true;
-        __atomic_store_n(&entry->queue, q, __ATOMIC_RELEASE);
-    }
-#endif
-    if (!linked) {
-        spin_unlock_irqrestore(&q->lock, flags);
-        proc_put(task);
+    if (!a20_wait_queue_insert_rust(&q->head, q, entry, task, seq, key))
         return false;
-    }
-    proc_lifetime_note_wait_add();
-    spin_unlock_irqrestore(&q->lock, flags);
-    return true;
-}
-
-bool wait_queue_link_locked(wait_queue_t *q, wait_queue_entry_t *entry,
-                            proc_wait_token_t token, uintptr_t key) {
-    if (!q || !entry || !token.task || !token.seq)
-        return false;
-    task_t *task = proc_get(token.task);
-    if (!task)
-        return false;
-    if (entry->linked) {
-        proc_put(task);
-        return false;
-    }
-#ifdef CONFIG_WAIT_QUEUE_RUST
-    if (!a20_wait_queue_insert_rust(&q->head, q, entry, task,
-                                    token.seq, key)) {
-        proc_put(task);
-        return false;
-    }
 #else
     entry->task = task;
-    entry->wait_seq = token.seq;
+    entry->wait_seq = seq;
     entry->flags = 0;
     entry->key = key;
     entry->next = q->head;
@@ -398,16 +325,60 @@ bool wait_queue_link_locked(wait_queue_t *q, wait_queue_entry_t *entry,
     return true;
 }
 
+bool wait_queue_link(wait_queue_t *q, wait_queue_entry_t *entry,
+                     proc_wait_token_t token, uintptr_t key) {
+    if (!q || !entry || !token.task || !token.seq)
+        return false;
+    task_t *task = proc_get(token.task);
+    if (!task)
+        return false;
+
+    uint64_t flags = spin_lock_irqsave(&q->lock);
+    bool linked = wait_queue_insert_locked(q, entry, task, token.seq, key);
+    spin_unlock_irqrestore(&q->lock, flags);
+    if (!linked)
+        proc_put(task);
+    return linked;
+}
+
+bool wait_queue_link_locked(wait_queue_t *q, wait_queue_entry_t *entry,
+                            proc_wait_token_t token, uintptr_t key) {
+    if (!q || !entry || !token.task || !token.seq)
+        return false;
+    task_t *task = proc_get(token.task);
+    if (!task)
+        return false;
+    bool linked = wait_queue_insert_locked(q, entry, task, token.seq, key);
+    if (!linked)
+        proc_put(task);
+    return linked;
+}
+
+static task_t *wait_queue_detach_entry_locked(wait_queue_t *q,
+                                              wait_queue_entry_t *entry)
+{
+#ifdef CONFIG_WAIT_QUEUE_RUST
+    return a20_wait_queue_detach_rust(&q->head, q, entry);
+#else
+    task_t *task = NULL;
+    if (entry->linked) {
+        task = entry->task;
+        if (entry->prev)
+            entry->prev->next = entry->next;
+        else if (q->head == entry)
+            q->head = entry->next;
+        if (entry->next)
+            entry->next->prev = entry->prev;
+    }
+    wait_queue_entry_clear(entry);
+    return task;
+#endif
+}
+
 void wait_queue_unlink(wait_queue_t *q, wait_queue_entry_t *entry) {
     if (!entry)
         return;
 
-    /*
-     * REQUEUE can move an entry after its waiter drops the original object
-     * lock.  Follow the entry's current owner instead of trusting the queue
-     * that was used at link time.  Revalidate after taking the owner lock so
-     * a concurrent move either completes first or retries here.
-     */
     (void)q;
     for (;;) {
         wait_queue_t *owner =
@@ -421,25 +392,9 @@ void wait_queue_unlink(wait_queue_t *q, wait_queue_entry_t *entry) {
             continue;
         }
 
-        task_t *task = NULL;
-#ifdef CONFIG_WAIT_QUEUE_RUST
-        task = a20_wait_queue_detach_rust(&owner->head, owner, entry);
-#else
-        if (entry->linked) {
-            task = entry->task;
-            if (entry->prev)
-                entry->prev->next = entry->next;
-            else if (owner->head == entry)
-                owner->head = entry->next;
-            if (entry->next)
-                entry->next->prev = entry->prev;
-        }
-#endif
+        task_t *task = wait_queue_detach_entry_locked(owner, entry);
         if (task)
             proc_lifetime_note_wait_remove();
-#ifndef CONFIG_WAIT_QUEUE_RUST
-        wait_queue_entry_clear(entry);
-#endif
         spin_unlock_irqrestore(&owner->lock, flags);
         proc_put(task);
         return;
@@ -493,21 +448,7 @@ unsigned wait_queue_wake_all(wait_queue_t *q, uintptr_t key,
 static void wait_queue_detach_locked(wait_queue_t *q,
                                      wait_queue_entry_t *entry)
 {
-#ifdef CONFIG_WAIT_QUEUE_RUST
-    (void)a20_wait_queue_detach_rust(&q->head, q, entry);
-#else
-    if (entry->prev)
-        entry->prev->next = entry->next;
-    else
-        q->head = entry->next;
-    if (entry->next)
-        entry->next->prev = entry->prev;
-    /*
-     * The entry's task reference is transferred to proc_wake_q_add() before
-     * this helper clears the stack entry.
-     */
-    wait_queue_entry_clear(entry);
-#endif
+    (void)wait_queue_detach_entry_locked(q, entry);
 }
 
 unsigned wait_queue_collect_one(wait_queue_t *q, uintptr_t key,
@@ -739,39 +680,18 @@ unsigned wait_queue_purge_task(wait_queue_t *q, struct task_t *task)
     unsigned n = 0;
 
     uint64_t flags = spin_lock_irqsave(&q->lock);
-#ifdef CONFIG_WAIT_QUEUE_RUST
     for (wait_queue_entry_t *entry = q->head;
          entry && n < PROC_WAKE_Q_CAPACITY;) {
         wait_queue_entry_t *next = entry->next;
         if (entry->task == task) {
-            task_t *removed_task = a20_wait_queue_detach_rust(&q->head, q,
-                                                               entry);
-            if (removed_task) {
-                removed[n++] = removed_task;
+            task_t *t = wait_queue_detach_entry_locked(q, entry);
+            if (t) {
+                removed[n++] = t;
                 proc_lifetime_note_wait_remove();
             }
         }
         entry = next;
     }
-#else
-    wait_queue_entry_t **pp = &q->head;
-    while (*pp) {
-        wait_queue_entry_t *entry = *pp;
-        if (entry->task != task) {
-            pp = &entry->next;
-            continue;
-        }
-        removed[n] = entry->task;
-        *pp = entry->next;
-        if (entry->next)
-            entry->next->prev = entry->prev;
-        wait_queue_entry_clear(entry);
-        proc_lifetime_note_wait_remove();
-        n++;
-        if (n >= PROC_WAKE_Q_CAPACITY)
-            break;
-    }
-#endif
     spin_unlock_irqrestore(&q->lock, flags);
 
     for (unsigned i = 0; i < n; i++)
@@ -785,11 +705,10 @@ unsigned wait_queue_purge_task_locked(wait_queue_t *q, struct task_t *task)
         return 0;
 
     unsigned n = 0;
-#ifdef CONFIG_WAIT_QUEUE_RUST
     for (wait_queue_entry_t *entry = q->head; entry;) {
         wait_queue_entry_t *next = entry->next;
         if (entry->task == task) {
-            task_t *t = a20_wait_queue_detach_rust(&q->head, q, entry);
+            task_t *t = wait_queue_detach_entry_locked(q, entry);
             if (t) {
                 proc_lifetime_note_wait_remove();
                 proc_put(t);
@@ -798,60 +717,60 @@ unsigned wait_queue_purge_task_locked(wait_queue_t *q, struct task_t *task)
         }
         entry = next;
     }
-#else
-    wait_queue_entry_t **pp = &q->head;
-    while (*pp) {
-        wait_queue_entry_t *entry = *pp;
-        if (entry->task != task) {
-            pp = &entry->next;
-            continue;
-        }
-        *pp = entry->next;
-        if (entry->next)
-            entry->next->prev = entry->prev;
-        task_t *t = entry->task;
-        wait_queue_entry_clear(entry);
-        proc_lifetime_note_wait_remove();
-        proc_put(t);
-        n++;
-    }
-#endif
     return n;
 }
 
-void mutex_init(mutex_t *m) {
-    if (!m)
+static inline int mutex_try_acquire_locked(mutex_t *m, task_t *cur)
+{
+#ifdef CONFIG_MUTEX_STATE_RUST
+    return a20_mutex_try_acquire_rust(&m->locked, cur);
+#else
+    if (m->locked)
+        return 0;
+    m->locked = 1;
+    m->depth = 1;
+    m->owner = cur;
+    return 1;
+#endif
+}
+
+static void sync_park_or_cancel(spinlock_t *lock, wait_queue_t *wq,
+                                uint64_t flags, proc_wait_token_t token,
+                                int acquired)
+{
+    if (acquired) {
+        spin_unlock_irqrestore(lock, flags);
+        (void)proc_park_cancel(token);
+        proc_park_finish(token);
         return;
+    }
+    wait_queue_entry_t entry = {0};
+    bool linked = wait_queue_link(wq, &entry, token, 0);
+    spin_unlock_irqrestore(lock, flags);
+    if (linked)
+        (void)proc_park_commit(token);
+    else
+        (void)proc_park_cancel(token);
+    wait_queue_unlink(wq, &entry);
+    proc_park_finish(token);
+}
+
+void mutex_init(mutex_t *m) {
+    if (!m) return;
     spin_init(&m->lock);
 #ifdef CONFIG_MUTEX_STATE_RUST
     a20_mutex_state_init_rust(&m->locked);
 #else
-    m->locked = 0;
-    m->depth = 0;
-    m->owner = NULL;
+    m->locked = 0; m->depth = 0; m->owner = NULL;
 #endif
     wait_queue_init(&m->waiters);
 }
 
 int mutex_trylock(mutex_t *m) {
-    if (!m)
-        return 0;
-
+    if (!m) return 0;
     task_t *cur = proc_current();
     uint64_t flags = spin_lock_irqsave(&m->lock);
-    int acquired;
-#ifdef CONFIG_MUTEX_STATE_RUST
-    acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
-#else
-    if (!m->locked) {
-        m->locked = 1;
-        m->depth = 1;
-        m->owner = cur;
-        acquired = 1;
-    } else {
-        acquired = 0;
-    }
-#endif
+    int acquired = mutex_try_acquire_locked(m, cur);
     spin_unlock_irqrestore(&m->lock, flags);
     return acquired;
 }
@@ -869,21 +788,14 @@ static int mutex_try_lock_fast(mutex_t *m, task_t *cur, task_t **owner_out)
         spin_unlock_irqrestore(&m->lock, flags);
         return 1;
     }
-    int acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
 #else
     if (m->locked && m->owner == cur) {
         m->depth++;
         spin_unlock_irqrestore(&m->lock, flags);
         return 1;
     }
-    int acquired = 0;
-    if (!m->locked) {
-        m->locked = 1;
-        m->depth = 1;
-        m->owner = cur;
-        acquired = 1;
-    }
 #endif
+    int acquired = mutex_try_acquire_locked(m, cur);
     if (!acquired && owner_out)
         *owner_out = m->owner;
     spin_unlock_irqrestore(&m->lock, flags);
@@ -894,7 +806,7 @@ static int mutex_optimistic_spin(mutex_t *m, task_t *cur, task_t *owner)
 {
     if (!owner || owner == cur || smp_online_cpu_count() <= 1)
         return 0;
-    for (unsigned spins = 0; spins < 4096; spins++) {
+    for (unsigned spins = 0; spins < 512; spins++) {
         if (!__atomic_load_n(&m->locked, __ATOMIC_ACQUIRE))
             return 1;
         if ((spins & 15U) == 0) {
@@ -908,79 +820,39 @@ static int mutex_optimistic_spin(mutex_t *m, task_t *cur, task_t *owner)
 }
 
 void mutex_lock(mutex_t *m) {
-    if (!m)
-        return;
-
+    if (!m) return;
     task_t *cur = proc_current();
     if (!cur) {
-        while (!mutex_trylock(m))
-            proc_yield();
+        while (!mutex_trylock(m)) proc_yield();
         return;
     }
 
-    unsigned spin_retries = 0;
+    int spun = 0;
     for (;;) {
         task_t *owner = NULL;
         if (mutex_try_lock_fast(m, cur, &owner))
             return;
-        if (spin_retries < 2 && mutex_optimistic_spin(m, cur, owner)) {
-            spin_retries++;
+        if (!spun && mutex_optimistic_spin(m, cur, owner)) {
+            spun = 1;
             continue;
         }
-
-        proc_wait_token_t token =
-            proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
-        if (!token.task) {
-            proc_yield();
-            continue;
-        }
-        wait_queue_entry_t entry = {0};
+        proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
+        if (!token.task) { proc_yield(); continue; }
         uint64_t flags = spin_lock_irqsave(&m->lock);
-#ifdef CONFIG_MUTEX_STATE_RUST
-        int acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
-#else
-        int acquired = 0;
-        if (!m->locked) {
-            m->locked = 1;
-            m->depth = 1;
-            m->owner = cur;
-            acquired = 1;
-        }
-#endif
-        if (acquired) {
-            spin_unlock_irqrestore(&m->lock, flags);
-            (void)proc_park_cancel(token);
-            proc_park_finish(token);
-            return;
-        }
-        bool linked = wait_queue_link(&m->waiters, &entry, token, 0);
-        spin_unlock_irqrestore(&m->lock, flags);
-
-        if (linked)
-            (void)proc_park_commit(token);
-        else
-            (void)proc_park_cancel(token);
-        wait_queue_unlink(&m->waiters, &entry);
-        proc_park_finish(token);
+        int acquired = mutex_try_acquire_locked(m, cur);
+        sync_park_or_cancel(&m->lock, &m->waiters, flags, token, acquired);
+        if (acquired) return;
     }
 }
 
 void mutex_unlock(mutex_t *m) {
-    if (!m)
-        return;
-
+    if (!m) return;
     uint64_t flags = spin_lock_irqsave(&m->lock);
 #ifdef CONFIG_MUTEX_STATE_RUST
     int became_free = a20_mutex_release_rust(&m->locked);
 #else
-    if (m->depth > 1) {
-        m->depth--;
-        spin_unlock_irqrestore(&m->lock, flags);
-        return;
-    }
-    m->locked = 0;
-    m->depth = 0;
-    m->owner = NULL;
+    if (m->depth > 1) { m->depth--; spin_unlock_irqrestore(&m->lock, flags); return; }
+    m->locked = 0; m->depth = 0; m->owner = NULL;
     int became_free = 1;
 #endif
     int has_waiters = became_free &&
@@ -990,18 +862,39 @@ void mutex_unlock(mutex_t *m) {
         wait_queue_wake_one(&m->waiters, 0, PROC_WAKE_EVENT);
 }
 
+static inline int rw_mutex_read_admit_locked(rw_mutex_t *rw)
+{
+#ifdef CONFIG_RW_MUTEX_RUST
+    return a20_rw_mutex_read_admit_rust(&rw->state);
+#else
+    if (rw->state.writer || rw->state.waiting_writers != 0) return 0;
+    rw->state.readers++;
+    return 1;
+#endif
+}
+
+static inline int rw_mutex_write_admit_locked(rw_mutex_t *rw, task_t *cur)
+{
+#ifdef CONFIG_RW_MUTEX_RUST
+    return a20_rw_mutex_write_admit_rust(&rw->state, cur);
+#else
+    if (rw->state.writer || rw->state.readers != 0) return 0;
+    rw->state.waiting_writers--;
+    rw->state.writer = 1;
+    rw->state.owner = cur;
+    return 1;
+#endif
+}
+
 void rw_mutex_init(rw_mutex_t *rw)
 {
-    if (!rw)
-        return;
+    if (!rw) return;
     spin_init(&rw->lock);
 #ifdef CONFIG_RW_MUTEX_RUST
     a20_rw_mutex_state_init_rust(&rw->state);
 #else
-    rw->state.readers = 0;
-    rw->state.waiting_writers = 0;
-    rw->state.writer = 0;
-    rw->state.owner = NULL;
+    rw->state.readers = 0; rw->state.waiting_writers = 0;
+    rw->state.writer = 0; rw->state.owner = NULL;
 #endif
     wait_queue_init(&rw->reader_waiters);
     wait_queue_init(&rw->writer_waiters);
@@ -1009,73 +902,32 @@ void rw_mutex_init(rw_mutex_t *rw)
 
 void rw_mutex_read_lock(rw_mutex_t *rw)
 {
-    if (!rw)
-        return;
-
+    if (!rw) return;
     task_t *cur = proc_current();
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&rw->lock);
-#ifdef CONFIG_RW_MUTEX_RUST
-        int admitted = a20_rw_mutex_read_admit_rust(&rw->state);
-#else
-        int admitted = !rw->state.writer && rw->state.waiting_writers == 0;
-        if (admitted)
-            rw->state.readers++;
-#endif
-        if (admitted) {
-            spin_unlock_irqrestore(&rw->lock, flags);
-            return;
-        }
+        int admitted = rw_mutex_read_admit_locked(rw);
         spin_unlock_irqrestore(&rw->lock, flags);
-
-        if (!cur) {
-            proc_yield();
-            continue;
-        }
-        proc_wait_token_t token =
-            proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
-        if (!token.task) {
-            proc_yield();
-            continue;
-        }
-        wait_queue_entry_t entry = {0};
+        if (admitted) return;
+        if (!cur) { proc_yield(); continue; }
+        proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
+        if (!token.task) { proc_yield(); continue; }
         flags = spin_lock_irqsave(&rw->lock);
-#ifdef CONFIG_RW_MUTEX_RUST
-        admitted = a20_rw_mutex_read_admit_rust(&rw->state);
-#else
-        admitted = !rw->state.writer && rw->state.waiting_writers == 0;
-        if (admitted)
-            rw->state.readers++;
-#endif
-        if (admitted) {
-            spin_unlock_irqrestore(&rw->lock, flags);
-            (void)proc_park_cancel(token);
-            proc_park_finish(token);
-            return;
-        }
-        bool linked = wait_queue_link(&rw->reader_waiters, &entry, token, 0);
-        spin_unlock_irqrestore(&rw->lock, flags);
-        if (linked)
-            (void)proc_park_commit(token);
-        else
-            (void)proc_park_cancel(token);
-        wait_queue_unlink(&rw->reader_waiters, &entry);
-        proc_park_finish(token);
+        admitted = rw_mutex_read_admit_locked(rw);
+        sync_park_or_cancel(&rw->lock, &rw->reader_waiters, flags, token, admitted);
+        if (admitted) return;
     }
 }
 
 void rw_mutex_read_unlock(rw_mutex_t *rw)
 {
-    if (!rw)
-        return;
-    int wake_writer;
+    if (!rw) return;
     uint64_t flags = spin_lock_irqsave(&rw->lock);
 #ifdef CONFIG_RW_MUTEX_RUST
-    wake_writer = a20_rw_mutex_read_release_rust(&rw->state);
+    int wake_writer = a20_rw_mutex_read_release_rust(&rw->state);
 #else
-    if (rw->state.readers > 0)
-        rw->state.readers--;
-    wake_writer = rw->state.readers == 0 && rw->state.waiting_writers > 0;
+    if (rw->state.readers > 0) rw->state.readers--;
+    int wake_writer = rw->state.readers == 0 && rw->state.waiting_writers > 0;
 #endif
     spin_unlock_irqrestore(&rw->lock, flags);
     if (wake_writer)
@@ -1084,9 +936,7 @@ void rw_mutex_read_unlock(rw_mutex_t *rw)
 
 void rw_mutex_write_lock(rw_mutex_t *rw)
 {
-    if (!rw)
-        return;
-
+    if (!rw) return;
     task_t *cur = proc_current();
     uint64_t flags = spin_lock_irqsave(&rw->lock);
 #ifdef CONFIG_RW_MUTEX_RUST
@@ -1098,73 +948,28 @@ void rw_mutex_write_lock(rw_mutex_t *rw)
 
     for (;;) {
         flags = spin_lock_irqsave(&rw->lock);
-#ifdef CONFIG_RW_MUTEX_RUST
-        int admitted = a20_rw_mutex_write_admit_rust(&rw->state, cur);
-#else
-        int admitted = !rw->state.writer && rw->state.readers == 0;
-        if (admitted) {
-            rw->state.waiting_writers--;
-            rw->state.writer = 1;
-            rw->state.owner = cur;
-        }
-#endif
-        if (admitted) {
-            spin_unlock_irqrestore(&rw->lock, flags);
-            return;
-        }
+        int admitted = rw_mutex_write_admit_locked(rw, cur);
         spin_unlock_irqrestore(&rw->lock, flags);
-
-        if (!cur) {
-            proc_yield();
-            continue;
-        }
-        proc_wait_token_t token =
-            proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
-        if (!token.task) {
-            proc_yield();
-            continue;
-        }
-        wait_queue_entry_t entry = {0};
+        if (admitted) return;
+        if (!cur) { proc_yield(); continue; }
+        proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
+        if (!token.task) { proc_yield(); continue; }
         flags = spin_lock_irqsave(&rw->lock);
-#ifdef CONFIG_RW_MUTEX_RUST
-        admitted = a20_rw_mutex_write_admit_rust(&rw->state, cur);
-#else
-        admitted = !rw->state.writer && rw->state.readers == 0;
-        if (admitted) {
-            rw->state.waiting_writers--;
-            rw->state.writer = 1;
-            rw->state.owner = cur;
-        }
-#endif
-        if (admitted) {
-            spin_unlock_irqrestore(&rw->lock, flags);
-            (void)proc_park_cancel(token);
-            proc_park_finish(token);
-            return;
-        }
-        bool linked = wait_queue_link(&rw->writer_waiters, &entry, token, 0);
-        spin_unlock_irqrestore(&rw->lock, flags);
-        if (linked)
-            (void)proc_park_commit(token);
-        else
-            (void)proc_park_cancel(token);
-        wait_queue_unlink(&rw->writer_waiters, &entry);
-        proc_park_finish(token);
+        admitted = rw_mutex_write_admit_locked(rw, cur);
+        sync_park_or_cancel(&rw->lock, &rw->writer_waiters, flags, token, admitted);
+        if (admitted) return;
     }
 }
 
 void rw_mutex_write_unlock(rw_mutex_t *rw)
 {
-    if (!rw)
-        return;
-    int wake_writer;
+    if (!rw) return;
     uint64_t flags = spin_lock_irqsave(&rw->lock);
 #ifdef CONFIG_RW_MUTEX_RUST
-    wake_writer = a20_rw_mutex_write_release_rust(&rw->state);
+    int wake_writer = a20_rw_mutex_write_release_rust(&rw->state);
 #else
-    rw->state.writer = 0;
-    rw->state.owner = NULL;
-    wake_writer = rw->state.waiting_writers > 0;
+    rw->state.writer = 0; rw->state.owner = NULL;
+    int wake_writer = rw->state.waiting_writers > 0;
 #endif
     spin_unlock_irqrestore(&rw->lock, flags);
     if (wake_writer)
@@ -1174,8 +979,7 @@ void rw_mutex_write_unlock(rw_mutex_t *rw)
 }
 
 void completion_init(completion_t *c) {
-    if (!c)
-        return;
+    if (!c) return;
     spin_init(&c->lock);
 #ifdef CONFIG_COMPLETION_RUST
     a20_completion_state_init_rust(&c->done);
@@ -1186,8 +990,7 @@ void completion_init(completion_t *c) {
 }
 
 void complete(completion_t *c) {
-    if (!c)
-        return;
+    if (!c) return;
     proc_wake_q_t wake_q;
     proc_wake_q_init(&wake_q);
     uint64_t flags = spin_lock_irqsave(&c->lock);
@@ -1196,15 +999,13 @@ void complete(completion_t *c) {
 #else
     c->done++;
 #endif
-    /* The waiter may release a stack completion as soon as it consumes done. */
     (void)wait_queue_collect_one(&c->waiters, 0, PROC_WAKE_EVENT, &wake_q);
     spin_unlock_irqrestore(&c->lock, flags);
     proc_wake_q_flush(&wake_q);
 }
 
 void complete_all(completion_t *c) {
-    if (!c)
-        return;
+    if (!c) return;
     uint64_t flags = spin_lock_irqsave(&c->lock);
 #ifdef CONFIG_COMPLETION_RUST
     a20_completion_state_all_rust(&c->done);
@@ -1216,48 +1017,23 @@ void complete_all(completion_t *c) {
 }
 
 void wait_for_completion(completion_t *c) {
-    if (!c)
-        return;
-
+    if (!c) return;
 #ifdef CONFIG_COMPLETION_RUST
     a20_completion_wait_rust(c);
 #else
-
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&c->lock);
-        if (c->done) {
-            if (c->done != COMPLETION_DONE_ALL)
-                c->done--;
-            spin_unlock_irqrestore(&c->lock, flags);
-            return;
-        }
+        int done = c->done != 0;
+        if (done && c->done != COMPLETION_DONE_ALL) c->done--;
         spin_unlock_irqrestore(&c->lock, flags);
-
-        proc_wait_token_t token =
-            proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
-        if (!token.task) {
-            proc_yield();
-            continue;
-        }
-        wait_queue_entry_t entry = {0};
+        if (done) return;
+        proc_wait_token_t token = proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
+        if (!token.task) { proc_yield(); continue; }
         flags = spin_lock_irqsave(&c->lock);
-        if (c->done) {
-            if (c->done != COMPLETION_DONE_ALL)
-                c->done--;
-            spin_unlock_irqrestore(&c->lock, flags);
-            (void)proc_park_cancel(token);
-            proc_park_finish(token);
-            return;
-        }
-        bool linked = wait_queue_link(&c->waiters, &entry, token, 0);
-        spin_unlock_irqrestore(&c->lock, flags);
-
-        if (linked)
-            (void)proc_park_commit(token);
-        else
-            (void)proc_park_cancel(token);
-        wait_queue_unlink(&c->waiters, &entry);
-        proc_park_finish(token);
+        done = c->done != 0;
+        if (done && c->done != COMPLETION_DONE_ALL) c->done--;
+        sync_park_or_cancel(&c->lock, &c->waiters, flags, token, done);
+        if (done) return;
     }
 #endif
 }
