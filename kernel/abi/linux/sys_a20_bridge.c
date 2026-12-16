@@ -313,6 +313,7 @@ struct hyp_bridge_slot {
 
 static struct hyp_bridge_slot g_hyp_slots[HYP_BRIDGE_SLOTS];
 static spinlock_t g_hyp_slots_lock = SPINLOCK_INIT;
+static uint32_t g_hyp_slots_used;
 
 static int64_t hyp_slot_install(int owner, int kind, void *obj)
 {
@@ -325,6 +326,7 @@ static int64_t hyp_slot_install(int owner, int kind, void *obj)
         g_hyp_slots[i].owner = owner;
         g_hyp_slots[i].kind  = kind;
         g_hyp_slots[i].obj   = obj;
+        __atomic_fetch_add(&g_hyp_slots_used, 1u, __ATOMIC_RELEASE);
         slot = i;
         break;
     }
@@ -364,6 +366,7 @@ static void *hyp_slot_take(int owner, int kind, int64_t id)
         obj = g_hyp_slots[id].obj;
         g_hyp_slots[id].used = 0;
         g_hyp_slots[id].obj = NULL;
+        __atomic_fetch_sub(&g_hyp_slots_used, 1u, __ATOMIC_RELEASE);
     }
     spin_unlock_irqrestore(&g_hyp_slots_lock, flags);
     return obj;
@@ -710,6 +713,8 @@ int64_t sys_hyp_vm_status(const linux_syscall_args_t *args)
 void hyp_bridge_detach_group(int pid, struct hyp_bridge_drop *drop)
 {
     drop->count = 0;
+    if (!__atomic_load_n(&g_hyp_slots_used, __ATOMIC_ACQUIRE))
+        return;
     uint64_t flags = spin_lock_irqsave(&g_hyp_slots_lock);
     for (unsigned i = 0; i < HYP_BRIDGE_SLOTS; i++) {
         if (!g_hyp_slots[i].used || g_hyp_slots[i].owner != pid) continue;
@@ -718,6 +723,7 @@ void hyp_bridge_detach_group(int pid, struct hyp_bridge_drop *drop)
         drop->kinds[n] = (unsigned char)g_hyp_slots[i].kind;
         g_hyp_slots[i].used = 0;
         g_hyp_slots[i].obj = NULL;
+        __atomic_fetch_sub(&g_hyp_slots_used, 1u, __ATOMIC_RELEASE);
     }
     spin_unlock_irqrestore(&g_hyp_slots_lock, flags);
 }

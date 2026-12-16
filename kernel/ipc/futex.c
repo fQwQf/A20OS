@@ -81,20 +81,34 @@ typedef struct futex_requeue_arg {
     mm_struct_t *mm;
 } futex_requeue_arg_t;
 
-static wait_queue_t g_futex_buckets[FUTEX_BUCKETS] = {
-    [0 ... (FUTEX_BUCKETS - 1)] = WAIT_QUEUE_INIT
+/* Cache-line-aligned futex bucket: pairs the wait queue with its in-flight
+ * wait-admission counter so distinct buckets never false-share across CPUs. */
+typedef struct __attribute__((aligned(64))) futex_bucket {
+    wait_queue_t q;
+    uint32_t active;
+} futex_bucket_t;
+
+static futex_bucket_t g_futex_buckets[FUTEX_BUCKETS] = {
+    [0 ... (FUTEX_BUCKETS - 1)] = { .q = WAIT_QUEUE_INIT, .active = 0 }
 };
-/* Count of wait-admission critical sections currently inside each bucket
- * (incremented with SeqCst before the wait-side word load, decremented with
- * Release after unlocking). Together with bucket->head, lets wake/requeue
- * sweeps skip empty buckets without acquiring 64 spinlocks. */
-static uint32_t g_futex_bucket_active[FUTEX_BUCKETS];
+
+static inline unsigned futex_bucket_idx(const wait_queue_t *queue)
+{
+    uintptr_t base = (uintptr_t)g_futex_buckets;
+    uintptr_t addr = (uintptr_t)queue;
+    if (addr < base || addr >= base + sizeof(g_futex_buckets))
+        return FUTEX_BUCKETS;
+    uintptr_t off = addr - base;
+    if (off % sizeof(g_futex_buckets[0]) != 0)
+        return FUTEX_BUCKETS;
+    return (unsigned)(off / sizeof(g_futex_buckets[0]));
+}
 
 static inline bool futex_bucket_may_have_waiters(unsigned idx)
 {
-    if (__atomic_load_n(&g_futex_bucket_active[idx], __ATOMIC_ACQUIRE) != 0)
+    if (__atomic_load_n(&g_futex_buckets[idx].active, __ATOMIC_ACQUIRE) != 0)
         return true;
-    return __atomic_load_n(&g_futex_buckets[idx].head, __ATOMIC_ACQUIRE) != NULL;
+    return __atomic_load_n(&g_futex_buckets[idx].q.head, __ATOMIC_ACQUIRE) != NULL;
 }
 
 /* Private futexes use a stable virtual key, matched with their mm.  A fork
@@ -126,7 +140,7 @@ static unsigned futex_collect_below(unsigned home, bool may_be_elsewhere,
     bool drained = true;
     unsigned got = 0;
     if (futex_bucket_may_have_waiters(home)) {
-        got = wait_queue_collect_matching(&g_futex_buckets[home], match, arg,
+        got = wait_queue_collect_matching(&g_futex_buckets[home].q, match, arg,
                                           limit, reason, wake_q, &drained);
     }
     if (got >= limit || !may_be_elsewhere) {
@@ -139,7 +153,7 @@ static unsigned futex_collect_below(unsigned home, bool may_be_elsewhere,
         if (i == home || !futex_bucket_may_have_waiters(i))
             continue;
         bool bucket_drained = true;
-        got += wait_queue_collect_matching(&g_futex_buckets[i], match, arg,
+        got += wait_queue_collect_matching(&g_futex_buckets[i].q, match, arg,
                                            limit - got, reason, wake_q,
                                            &bucket_drained);
         if (!bucket_drained)
@@ -350,24 +364,24 @@ void a20_futex_mapping_unlock(void *opaque_task, uint64_t flags)
 
 wait_queue_t *a20_futex_bucket(unsigned index)
 {
-    return &g_futex_buckets[index & (FUTEX_BUCKETS - 1)];
+    return &g_futex_buckets[index & (FUTEX_BUCKETS - 1)].q;
 }
 
 uint64_t a20_futex_bucket_lock(wait_queue_t *queue)
 {
     uint64_t flags = spin_lock_irqsave(&queue->lock);
-    unsigned idx = (unsigned)(queue - g_futex_buckets);
+    unsigned idx = futex_bucket_idx(queue);
     if (idx < FUTEX_BUCKETS)
-        __atomic_fetch_add(&g_futex_bucket_active[idx], 1u, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&g_futex_buckets[idx].active, 1u, __ATOMIC_SEQ_CST);
     return flags;
 }
 
 void a20_futex_bucket_unlock(wait_queue_t *queue, uint64_t flags)
 {
-    unsigned idx = (unsigned)(queue - g_futex_buckets);
+    unsigned idx = futex_bucket_idx(queue);
     spin_unlock_irqrestore(&queue->lock, flags);
     if (idx < FUTEX_BUCKETS)
-        __atomic_fetch_sub(&g_futex_bucket_active[idx], 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_sub(&g_futex_buckets[idx].active, 1u, __ATOMIC_RELEASE);
 }
 
 bool a20_futex_wait_link_locked(wait_queue_t *queue,
@@ -387,7 +401,7 @@ unsigned a20_futex_requeue_matching(
     wait_queue_t *source, wait_queue_t *target, wait_queue_match_fn matcher,
     void *match_arg, unsigned limit, wait_queue_rekey_fn rekey, void *rekey_arg)
 {
-    unsigned idx = (unsigned)(source - g_futex_buckets);
+    unsigned idx = futex_bucket_idx(source);
     if (idx < FUTEX_BUCKETS) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (!futex_bucket_may_have_waiters(idx))
@@ -746,7 +760,7 @@ int futex_wake_op(int *uaddr, int wake_nr, int wake2_nr,
         if (private) phys2 = 0;
         unsigned b1 = a20_futex_bucket_index(vkey1, phys1);
         unsigned b2 = a20_futex_bucket_index(vkey2, phys2);
-        wait_queue_t *q1 = &g_futex_buckets[b1], *q2 = &g_futex_buckets[b2];
+        wait_queue_t *q1 = &g_futex_buckets[b1].q, *q2 = &g_futex_buckets[b2].q;
         wait_queue_t *lo = b1 < b2 ? q1 : q2;
         wait_queue_t *hi = b1 < b2 ? q2 : q1;
         uint64_t lf = spin_lock_irqsave(&lo->lock), hf = 0;
@@ -945,7 +959,7 @@ int futex_pi_acquire(int *uaddr, int try_only)
         /* COW may change the physical key.  Derive the bucket only after the
          * writable translation has been validated under mm->lock. */
         wait_queue_t *q = &g_futex_buckets[
-            a20_futex_bucket_index(vkey, pkey)];
+            a20_futex_bucket_index(vkey, pkey)].q;
         uint64_t q_flags = spin_lock_irqsave(&q->lock);
         int oldv = __atomic_load_n(word, __ATOMIC_ACQUIRE);
         if ((oldv & FUTEX_TID_MASK) == 0 &&
@@ -1025,7 +1039,7 @@ int futex_pi_release(int *uaddr)
     if (mr < 0)
         return mr;
     wait_queue_t *q = &g_futex_buckets[
-        a20_futex_bucket_index(vkey, pkey)];
+        a20_futex_bucket_index(vkey, pkey)].q;
     uint64_t q_flags = spin_lock_irqsave(&q->lock);
     int oldv = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     if ((oldv & FUTEX_TID_MASK) != tid) {

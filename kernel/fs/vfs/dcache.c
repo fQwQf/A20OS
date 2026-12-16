@@ -59,8 +59,12 @@ typedef struct {
     unsigned char accessed;
 } vfs_dcache_entry_t;
 
+typedef struct __attribute__((aligned(64))) {
+    spinlock_t lock;
+} dcache_bucket_lock_t;
+
 static spinlock_t g_dcache_lock = SPINLOCK_INIT;
-static spinlock_t g_dcache_bucket_locks[VFS_DCACHE_BUCKET_LOCKS];
+static dcache_bucket_lock_t g_dcache_bucket_locks[VFS_DCACHE_BUCKET_LOCKS];
 static vfs_dcache_entry_t g_dcache[VFS_DCACHE_MAX];
 static int g_dcache_hash[VFS_DCACHE_HASH_SIZE] = {
     [0 ... VFS_DCACHE_HASH_SIZE - 1] = -1,
@@ -81,12 +85,12 @@ static uint32_t dcache_hash_key(mount_t *mnt, uint64_t ino, const char *name)
  * never acquire g_dcache_lock while holding a bucket lock. */
 static inline uint64_t dcache_bucket_lock_irqsave(uint32_t h)
 {
-    return spin_lock_irqsave(&g_dcache_bucket_locks[h & (VFS_DCACHE_BUCKET_LOCKS - 1)]);
+    return spin_lock_irqsave(&g_dcache_bucket_locks[h & (VFS_DCACHE_BUCKET_LOCKS - 1)].lock);
 }
 
 static inline void dcache_bucket_unlock_irqrestore(uint32_t h, uint64_t flags)
 {
-    spin_unlock_irqrestore(&g_dcache_bucket_locks[h & (VFS_DCACHE_BUCKET_LOCKS - 1)],
+    spin_unlock_irqrestore(&g_dcache_bucket_locks[h & (VFS_DCACHE_BUCKET_LOCKS - 1)].lock,
                            flags);
 }
 
@@ -195,7 +199,8 @@ vnode_t *vfs_dcache_lookup(vnode_t *dir, const char *name)
         vnode_t *vn = e->vn;
         /* A linked entry owns a reference until unlink under this lock. */
         vnode_get(vn);
-        e->accessed = 1;
+        if (!e->accessed)
+            e->accessed = 1;
         dcache_bucket_unlock_irqrestore(h, bf);
         return vn;
     }
@@ -391,7 +396,7 @@ void vfs_dcache_invalidate_all(void)
                 b++;
                 continue;
             }
-            uint64_t bf = spin_lock_irqsave(&g_dcache_bucket_locks[b]);
+            uint64_t bf = spin_lock_irqsave(&g_dcache_bucket_locks[b].lock);
             unsigned before = g_dcache_retire_count;
             for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
                  h += VFS_DCACHE_BUCKET_LOCKS) {
@@ -399,7 +404,7 @@ void vfs_dcache_invalidate_all(void)
                     dcache_drop_chain(h);
             }
             g_dcache_live_count -= (int)(g_dcache_retire_count - before);
-            spin_unlock_irqrestore(&g_dcache_bucket_locks[b], bf);
+            spin_unlock_irqrestore(&g_dcache_bucket_locks[b].lock, bf);
             b++;
             break;
         }

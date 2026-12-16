@@ -96,26 +96,16 @@ void proc_reap_detach_list_locked(task_t *t)
 }
 
 /* Is *needle* still reachable from the global task list in a non-UNUSED state?
- * E2: tasklist_lock walks the membership list, and the needle's ->state is read
- * under its own park_lock.  Takes tasklist_lock itself, so the caller must not
- * hold it, and must not hold any task park_lock either, or the sample below
- * would nest two task locks. */
-static int proc_task_is_live_locked(task_t *needle)
+ * Caller holds tasklist_lock: O(1) link check instead of an O(N) global walk,
+ * since unlink clears both all_prev and all_next under tasklist_lock. */
+static int proc_task_is_live_under_tasklist(task_t *needle)
 {
     if (!needle)
         return 0;
-    if (proc_task_state_get(needle) == PROC_UNUSED)
+    if (!needle->all_prev && !needle->all_next &&
+        needle != proc_first_task_locked())
         return 0;
-    uint64_t lf = spin_lock_irqsave(&tasklist_lock);
-    int found = 0;
-    for (task_t *t = proc_first_task_locked(); t; t = proc_next_task_locked(t)) {
-        if (t == needle) {
-            found = 1;
-            break;
-        }
-    }
-    spin_unlock_irqrestore(&tasklist_lock, lf);
-    return found;
+    return proc_task_state_get(needle) != PROC_UNUSED;
 }
 
 /* Requires both the child's and the parent's park_lock held (parent may be
@@ -185,16 +175,13 @@ static int proc_child_auto_reaps(task_t *child, task_t *parent)
     return proc_ignores_sigchld(parent);
 }
 
-/* Parent references keep their thread-group leader alive even after list
- * detachment. tasklist_lock protects this group's chain and closes the
- * wait4 scan-to-registration window; each waiter flag/token is sampled under
- * its own park_lock. Never use an unlocked "no waiters" hint here. */
-void proc_wake_child_waiters(task_t *parent)
+/* Caller holds tasklist_lock. Walks parent's thread group and wakes any
+ * member parked in wait4; each waiter flag/token is sampled under its own
+ * park_lock. Never use an unlocked "no waiters" hint here. */
+static void proc_wake_child_waiters_locked(task_t *parent)
 {
     if (!parent)
         return;
-
-    uint64_t lf = spin_lock_irqsave(&tasklist_lock);
     task_t *leader = parent->tg_leader ? parent->tg_leader : parent;
     int parent_tgid = proc_task_tgid(parent);
     for (task_t *t = leader; t; t = t->tg_next) {
@@ -203,6 +190,14 @@ void proc_wake_child_waiters(task_t *parent)
             (void)proc_try_wake_locked(t, t->wait_seq, PROC_WAKE_EVENT);
         spin_unlock_irqrestore(&t->park_lock, plf);
     }
+}
+
+void proc_wake_child_waiters(task_t *parent)
+{
+    if (!parent)
+        return;
+    uint64_t lf = spin_lock_irqsave(&tasklist_lock);
+    proc_wake_child_waiters_locked(parent);
     spin_unlock_irqrestore(&tasklist_lock, lf);
 }
 
@@ -224,10 +219,10 @@ void proc_notify_reap_ready(task_t *task)
         proc_task_state_get(leader) == PROC_ZOMBIE &&
         proc_tg_group_dead_locked(leader) && leader->parent != proc_idle_task())
         group_parent = proc_get(leader->parent);
-    spin_unlock_irqrestore(&tasklist_lock, lf);
-    proc_wake_child_waiters(parent);
+    proc_wake_child_waiters_locked(parent);
     if (group_parent != parent)
-        proc_wake_child_waiters(group_parent);
+        proc_wake_child_waiters_locked(group_parent);
+    spin_unlock_irqrestore(&tasklist_lock, lf);
     proc_put(group_parent);
     proc_put(parent);
 }
@@ -511,22 +506,22 @@ static void exit_resolve_parent(void *opaque)
     task_exit_context_t *ctx = exit_ctx(opaque);
     task_t *t = ctx->task;
     uint64_t lf = spin_lock_irqsave(&tasklist_lock);
-    ctx->parent = proc_get(t->parent);
+    task_t *p = t->parent;
+    if (p && proc_task_is_live_under_tasklist(p))
+        ctx->parent = proc_get(p);
     if (t->tg_leader && t->tg_leader != t)
         ctx->thread_leader = proc_get(t->tg_leader);
     spin_unlock_irqrestore(&tasklist_lock, lf);
-    if (!proc_task_is_live_locked(ctx->parent)) {
-        proc_put(ctx->parent);
-        ctx->parent = NULL;
-    }
     ctx->auto_reap = proc_child_auto_reaps(t, ctx->parent);
 
-    uint64_t cf = 0, pf = 0;
-    proc_lock_two_tasks(t, ctx->parent, &cf, &pf);
-    ctx->vfork_completed = proc_complete_vfork_locked(t, ctx->parent);
-    proc_unlock_two_tasks(t, ctx->parent, cf, pf);
-    if (ctx->vfork_completed)
-        complete(&t->vfork_done);
+    if (t->clone_flags & CLONE_VFORK) {
+        uint64_t cf = 0, pf = 0;
+        proc_lock_two_tasks(t, ctx->parent, &cf, &pf);
+        ctx->vfork_completed = proc_complete_vfork_locked(t, ctx->parent);
+        proc_unlock_two_tasks(t, ctx->parent, cf, pf);
+        if (ctx->vfork_completed)
+            complete(&t->vfork_done);
+    }
 }
 
 static void exit_publish_zombie(void *opaque)
@@ -567,9 +562,6 @@ static void exit_parent_bookkeeping(void *opaque)
     ctx->completed_signal = completed_signal;
     if (ctx->completed_parent && completed_signal > 0)
         ctx->notify_leader = proc_get(group_leader);
-    spin_unlock_irqrestore(&tasklist_lock, lf);
-    if (group_dead)
-        vfs_release_process_locks(proc_task_tgid(group_leader));
 #else
     lf = spin_lock_irqsave(&tasklist_lock);
     bool group_dead = proc_task_state_get(group_leader) == PROC_ZOMBIE &&
@@ -578,32 +570,39 @@ static void exit_parent_bookkeeping(void *opaque)
         ctx->thread_leader->parent &&
         ctx->thread_leader->parent != proc_idle_task())
         ctx->completed_parent = proc_get(ctx->thread_leader->parent);
-    spin_unlock_irqrestore(&tasklist_lock, lf);
-    if (group_dead)
-        vfs_release_process_locks(proc_task_tgid(group_leader));
 #endif
-
-#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
-#ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
-    hyp_bridge_release_group(&ctx->hyp_drop);
-#endif
-#endif
-    ktrace_exit("[EXIT] pid=%d: zombie, auto_reap=%d ctid=%p\n",
-                t->pid, ctx->auto_reap, (void *)ctx->clear_tid);
     if (ctx->auto_reap) {
-        lf = spin_lock_irqsave(&tasklist_lock);
         proc_sched_note_zombie();
         t->parent = proc_idle_task();
         t->ppid = 0;
         proc_children_unlink_locked(t);
-        spin_unlock_irqrestore(&tasklist_lock, lf);
     }
-    /* Start the parent's dispatch while this CPU finishes exit. A waiter
-     * that still sees CPU ownership requests one completion notification
-     * under the child's park_lock before parking, closing the release race. */
-    proc_wake_child_waiters(ctx->parent);
-    if (ctx->completed_parent != ctx->parent)
-        proc_wake_child_waiters(ctx->completed_parent);
+    /* When !group_dead (non-final sibling exit), POSIX process locks stay held
+     * so we can wake any waiting parent inside this same tasklist_lock hold. */
+    if (!group_dead) {
+        proc_wake_child_waiters_locked(ctx->parent);
+        if (ctx->completed_parent != ctx->parent)
+            proc_wake_child_waiters_locked(ctx->completed_parent);
+    }
+    spin_unlock_irqrestore(&tasklist_lock, lf);
+
+    if (group_dead) {
+        vfs_release_process_locks(proc_task_tgid(group_leader));
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+#ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
+        hyp_bridge_release_group(&ctx->hyp_drop);
+#endif
+#endif
+        if (ctx->parent || ctx->completed_parent) {
+            lf = spin_lock_irqsave(&tasklist_lock);
+            proc_wake_child_waiters_locked(ctx->parent);
+            if (ctx->completed_parent != ctx->parent)
+                proc_wake_child_waiters_locked(ctx->completed_parent);
+            spin_unlock_irqrestore(&tasklist_lock, lf);
+        }
+    }
+    ktrace_exit("[EXIT] pid=%d: zombie, auto_reap=%d ctid=%p\n",
+                t->pid, ctx->auto_reap, (void *)ctx->clear_tid);
 #ifndef PROC_GROUP_EXIT_NOTIFY_ENABLED
     proc_put(ctx->completed_parent);
     ctx->completed_parent = NULL;
@@ -777,6 +776,10 @@ void proc_exec_terminate_siblings(task_t *self)
 {
     if (!self)
         return;
+    /* Fast path: a sole thread-group leader has no sibling threads to kill. */
+    if ((!self->tg_leader || self->tg_leader == self) &&
+        !__atomic_load_n(&self->tg_next, __ATOMIC_ACQUIRE))
+        return;
 
     int self_tgid = proc_task_tgid(self);
     int pids[128];
@@ -791,8 +794,10 @@ void proc_exec_terminate_siblings(task_t *self)
         uint64_t flags = spin_lock_irqsave(&tasklist_lock);
         task_t *leader = self->tg_leader ? self->tg_leader : self;
         for (task_t *t = leader; t; t = t->tg_next) {
-            if (t == self || proc_task_state_get(t) == PROC_UNUSED ||
-                proc_task_state_get(t) == PROC_ZOMBIE)
+            if (t == self)
+                continue;
+            int st = proc_task_state_get(t);
+            if (st == PROC_UNUSED || st == PROC_ZOMBIE)
                 continue;
             if (proc_task_tgid(t) != self_tgid)
                 continue;
@@ -828,6 +833,11 @@ void proc_exit_group(int exit_code)
     ktrace_exit("[EXIT] exit_group: pid=%d tgid=%d exit_code=%d\n",
                 self->pid, self->tgid, exit_code);
 
+    /* Fast path: a single-threaded process has no siblings to signal. */
+    if ((!self->tg_leader || self->tg_leader == self) &&
+        !__atomic_load_n(&self->tg_next, __ATOMIC_ACQUIRE))
+        proc_exit(exit_code);
+
     int pids[128];
     int pid_count;
     int self_tgid = proc_task_tgid(self);
@@ -837,8 +847,10 @@ void proc_exit_group(int exit_code)
         uint64_t flags = spin_lock_irqsave(&tasklist_lock);
         task_t *leader = self->tg_leader ? self->tg_leader : self;
         for (task_t *t = leader; t; t = t->tg_next) {
-            if (t == self || proc_task_state_get(t) == PROC_UNUSED ||
-                proc_task_state_get(t) == PROC_ZOMBIE)
+            if (t == self)
+                continue;
+            int st = proc_task_state_get(t);
+            if (st == PROC_UNUSED || st == PROC_ZOMBIE)
                 continue;
             if (__atomic_load_n(&t->exit_pending, __ATOMIC_ACQUIRE))
                 continue;
