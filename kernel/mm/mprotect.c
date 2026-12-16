@@ -434,6 +434,29 @@ int a20_mprotect_demote_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
  * mm_pt_node_lock per level-0 PT page, with O(1) skipping of absent upper
  * subtrees. Returns bytes processed, or 0 when the caller must run its scalar
  * path (huge leaf, private-file COW check, or arch dirty harvest). */
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+static int mprotect_update_leaf_entry(pte_t *table, int idx, pte_t entry,
+                                      pte_t ptef, int check_anon_cow)
+{
+    paddr_t pa = arch_pte_addr(entry);
+    pfn_t pfn = phys_to_pfn(pa);
+    pte_t flags = mm_pte_flags_apply_prot(entry, ptef);
+    if (check_anon_cow && pfn_valid(pfn) &&
+        __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) > 1) {
+        flags &= ~(pte_t)(PTE_W | PTE_D);
+        flags |= PTE_COW;
+    }
+    if ((flags & PTE_X) && !(entry & PTE_X) && pfn_valid(pfn))
+        arch_flush_icache_range(pfn_to_virt(pfn), PAGE_SIZE);
+    pte_t replacement = arch_pte_leaf(pa, flags);
+    int changed = (replacement != entry);
+    if (changed)
+        table[idx] = replacement;
+    (void)mm_pt_refresh_leaf_prot(table, idx, flags);
+    return changed;
+}
+#endif
+
 uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
                                 uint64_t vm_flags, uintptr_t ptef,
                                 int removing_write)
@@ -461,14 +484,13 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
     vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
     vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
 
-    int need_file_cow = (ptef & PTE_W) && (vm_flags & VM_FILE) && !(vm_flags & VM_SHARED);
+    int need_scalar = (ptef & PTE_W) && (vm_flags & VM_FILE) && !(vm_flags & VM_SHARED);
 #if PTE_D == 0 || PTE_D == PTE_W
-    int need_shared_harvest = removing_write &&
-        ((vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
-         (VM_FILE | VM_SHARED | VM_WRITE));
+    if (removing_write &&
+        (vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) == (VM_FILE | VM_SHARED | VM_WRITE))
+        need_scalar = 1;
 #else
     (void)removing_write;
-    int need_shared_harvest = 0;
 #endif
     int check_anon_cow = (ptef & PTE_W) && !(vm_flags & (VM_SHARED | VM_VMO));
 
@@ -482,25 +504,12 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
             (void)mm_pt_refresh_leaf_prot(table, idx, (pte_t)ptef);
             continue;
         }
-        if (need_file_cow || need_shared_harvest)
+        if (need_scalar)
             break;
-        paddr_t pa = arch_pte_addr(entry);
-        pfn_t pfn = phys_to_pfn(pa);
-        pte_t flags = mm_pte_flags_apply_prot(entry, (pte_t)ptef);
-        if (check_anon_cow && pfn_valid(pfn) &&
-            __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) > 1) {
-            flags &= ~(pte_t)(PTE_W | PTE_D);
-            flags |= PTE_COW;
-        }
-        if ((flags & PTE_X) && !(entry & PTE_X) && pfn_valid(pfn))
-            arch_flush_icache_range(pfn_to_virt(pfn), PAGE_SIZE);
-        pte_t replacement = arch_pte_leaf(pa, flags);
-        if (replacement != entry) {
-            table[idx] = replacement;
+        if (mprotect_update_leaf_entry(table, idx, entry, (pte_t)ptef, check_anon_cow)) {
             if (!dirty_hi) dirty_lo = cur;
             dirty_hi = cur + PAGE_SIZE;
         }
-        (void)mm_pt_refresh_leaf_prot(table, idx, flags);
     }
     mm_pt_node_unlock(table);
     if (dirty_hi > dirty_lo)

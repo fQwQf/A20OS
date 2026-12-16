@@ -1271,6 +1271,39 @@ static inline size_t usercopy_page_chunk(uint64_t user_va)
     return page_chunk < user_chunk ? page_chunk : user_chunk;
 }
 
+#ifndef CONFIG_NOMMU
+static int usercopy_lock_task_mm(task_t *t, mm_struct_t *mm, bool self_task,
+                                 uint64_t original_irq, unsigned original_preempt,
+                                 unsigned shared_write_guard, uint64_t *flags_out)
+{
+    (void)original_irq;
+    (void)original_preempt;
+    if (self_task) {
+        if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
+            if (shared_write_guard) mm_shared_write_leave();
+            return -EFAULT;
+        }
+        *flags_out = spin_lock_irqsave(&mm->lock);
+        return 0;
+    }
+    uint64_t task_flags = spin_lock_irqsave(&t->park_lock);
+    if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
+        spin_unlock_irqrestore(&t->park_lock, task_flags);
+        if (shared_write_guard) mm_shared_write_leave();
+#ifdef CONFIG_USER_COPY_TEST
+        if (arch_irqs_enabled() != (int)original_irq ||
+            preempt_count() != original_preempt)
+            panic("usercopy task-binding lock state");
+#endif
+        return -EFAULT;
+    }
+    spin_lock(&mm->lock);
+    spin_unlock(&t->park_lock);
+    *flags_out = task_flags;
+    return 0;
+}
+#endif
+
 int a20_usercopy_page_access(task_t *t, mm_struct_t *mm, uintptr_t address,
                              int write, void **kernel_address, size_t *chunk,
                              uint64_t *irq_flags, unsigned *preempt_before,
@@ -1295,28 +1328,10 @@ int a20_usercopy_page_access(task_t *t, mm_struct_t *mm, uintptr_t address,
     bool self_task = (t == proc_current());
     unsigned shared_write_guard = 0;
     for (;;) {
-        uint64_t task_flags;
-        if (self_task) {
-            if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
-                if (shared_write_guard) mm_shared_write_leave();
-                return -EFAULT;
-            }
-            task_flags = spin_lock_irqsave(&mm->lock);
-        } else {
-            task_flags = spin_lock_irqsave(&t->park_lock);
-            if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
-                spin_unlock_irqrestore(&t->park_lock, task_flags);
-                if (shared_write_guard) mm_shared_write_leave();
-#ifdef CONFIG_USER_COPY_TEST
-                if (arch_irqs_enabled() != (int)original_irq ||
-                    preempt_count() != original_preempt)
-                    panic("usercopy task-binding lock state");
-#endif
-                return -EFAULT;
-            }
-            spin_lock(&mm->lock);
-            spin_unlock(&t->park_lock);
-        }
+        uint64_t task_flags = 0;
+        if (usercopy_lock_task_mm(t, mm, self_task, original_irq, original_preempt,
+                                  shared_write_guard, &task_flags) < 0)
+            return -EFAULT;
 
         pte_t *pte;
         bool needs_gate;
