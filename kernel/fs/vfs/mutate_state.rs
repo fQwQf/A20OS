@@ -396,9 +396,25 @@ pub unsafe extern "C" fn a20_vfs_rmdir(
     }
 }
 
+/// Compare two NUL-terminated byte buffers for equality.
+#[inline]
+unsafe fn cstr_eq(a: *const u8, b: *const u8) -> bool {
+    let mut i = 0usize;
+    loop {
+        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        if x != y {
+            return false;
+        }
+        if x == 0 {
+            return true;
+        }
+        i += 1;
+    }
+}
+
 /// The process-root pinning `vfs_rename_flags` applies to each operand before
 /// splitting it.
-unsafe fn pin_to_root(ops: &VfsMutateOps, path: &mut [u8], root: &[u8]) {
+unsafe fn pin_to_root(ops: &VfsMutateOps, path: &mut [u8], root: &[u8]) -> Result<(), c_int> {
     // SAFETY: path is a NUL-terminated buffer; root is NUL-terminated.
     unsafe {
         let root_len = slen(root.as_ptr());
@@ -416,10 +432,16 @@ unsafe fn pin_to_root(ops: &VfsMutateOps, path: &mut [u8], root: &[u8]) {
                 rooted[rl..rl + take].copy_from_slice(&path[..take]);
                 rooted[rl + take] = 0;
             }
-            let _ = (ops.normalize_with_root)(rooted.as_mut_ptr(), root.as_ptr(), ops.max_path_len);
+            if (ops.normalize_with_root)(rooted.as_mut_ptr(), root.as_ptr(), ops.max_path_len) < 0 {
+                return Err(ENAMETOOLONG);
+            }
             load(path, rooted.as_ptr());
+            Ok(())
+        } else if (ops.normalize_with_root)(path.as_mut_ptr(), root.as_ptr(), ops.max_path_len) < 0
+        {
+            Err(ENAMETOOLONG)
         } else {
-            let _ = (ops.normalize_with_root)(path.as_mut_ptr(), root.as_ptr(), ops.max_path_len);
+            Ok(())
         }
     }
 }
@@ -465,18 +487,11 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             return pr;
         }
         let root_slice = &root_buf[..slen(root_buf.as_ptr())];
-        pin_to_root(ops, &mut old_resolved, root_slice);
-        pin_to_root(ops, &mut new_resolved, root_slice);
-        // A normalisation that overflowed leaves an unusable path.
-        if (ops.normalize_with_root)(old_resolved.as_mut_ptr(), root_buf.as_ptr(), ops.max_path_len)
-            < 0
-            || (ops.normalize_with_root)(
-                new_resolved.as_mut_ptr(),
-                root_buf.as_ptr(),
-                ops.max_path_len,
-            ) < 0
-        {
-            return ENAMETOOLONG;
+        if let Err(e) = pin_to_root(ops, &mut old_resolved, root_slice) {
+            return e;
+        }
+        if let Err(e) = pin_to_root(ops, &mut new_resolved, root_slice) {
+            return e;
         }
 
         let mut old_parent = [0u8; SCRATCH];
@@ -506,8 +521,13 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             return sr;
         }
 
+        let same_parent = cstr_eq(old_parent.as_ptr(), new_parent.as_ptr());
         let old_mnt = (ops.find_mount)(old_parent.as_ptr());
-        let new_mnt = (ops.find_mount)(new_parent.as_ptr());
+        let new_mnt = if same_parent {
+            old_mnt
+        } else {
+            (ops.find_mount)(new_parent.as_ptr())
+        };
         if old_mnt.is_null() || new_mnt.is_null() {
             return ENOENT;
         }
@@ -516,16 +536,26 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
         }
 
         let old_dir = (ops.lookup_path)(old_mnt, (ops.strip_mount_prefix)(old_parent.as_ptr(), old_mnt));
-        let new_dir = (ops.lookup_path)(new_mnt, (ops.strip_mount_prefix)(new_parent.as_ptr(), new_mnt));
+        let new_dir = if same_parent {
+            old_dir
+        } else {
+            (ops.lookup_path)(new_mnt, (ops.strip_mount_prefix)(new_parent.as_ptr(), new_mnt))
+        };
+        let put_dirs = |od: *mut c_void, nd: *mut c_void| {
+            (ops.vnode_put)(od);
+            if !same_parent {
+                (ops.vnode_put)(nd);
+            }
+        };
         if old_dir.is_null() || new_dir.is_null() {
-            (ops.vnode_put)(old_dir);
-            (ops.vnode_put)(new_dir);
+            put_dirs(old_dir, new_dir);
             let e = (ops.lookup_errno)();
             return if e != 0 { e } else { ENOENT };
         }
-        if (ops.vn_type)(old_dir) != VFS_FT_DIR || (ops.vn_type)(new_dir) != VFS_FT_DIR {
-            (ops.vnode_put)(old_dir);
-            (ops.vnode_put)(new_dir);
+        if (ops.vn_type)(old_dir) != VFS_FT_DIR
+            || (!same_parent && (ops.vn_type)(new_dir) != VFS_FT_DIR)
+        {
+            put_dirs(old_dir, new_dir);
             return ENOTDIR;
         }
         if (ops.landlock_parent)(old_resolved.as_ptr(), old_dir,
@@ -533,20 +563,17 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             || (ops.landlock_parent)(new_resolved.as_ptr(), new_dir,
                                      LANDLOCK_ACCESS_FS_REFER) < 0
         {
-            (ops.vnode_put)(old_dir);
-            (ops.vnode_put)(new_dir);
+            put_dirs(old_dir, new_dir);
             return EACCES;
         }
         if (ops.permission)(old_dir, W_OK | X_OK) < 0
-            || (ops.permission)(new_dir, W_OK | X_OK) < 0
+            || (!same_parent && (ops.permission)(new_dir, W_OK | X_OK) < 0)
         {
-            (ops.vnode_put)(old_dir);
-            (ops.vnode_put)(new_dir);
+            put_dirs(old_dir, new_dir);
             return EACCES;
         }
         if (ops.has_rename)(old_dir) == 0 {
-            (ops.vnode_put)(old_dir);
-            (ops.vnode_put)(new_dir);
+            put_dirs(old_dir, new_dir);
             return ENOSYS;
         }
 
@@ -560,8 +587,7 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
                 let sr = (ops.sticky_may_remove)(old_dir, old_victim);
                 (ops.vnode_put)(old_victim);
                 if sr < 0 {
-                    (ops.vnode_put)(old_dir);
-                    (ops.vnode_put)(new_dir);
+                    put_dirs(old_dir, new_dir);
                     return sr;
                 }
             }
@@ -574,15 +600,13 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
                 new_victim = v;
                 if (flags & RENAME_NOREPLACE) != 0 {
                     (ops.vnode_put)(new_victim);
-                    (ops.vnode_put)(old_dir);
-                    (ops.vnode_put)(new_dir);
+                    put_dirs(old_dir, new_dir);
                     return EEXIST;
                 }
                 let sr = (ops.sticky_may_remove)(new_dir, new_victim);
                 if sr < 0 {
                     (ops.vnode_put)(new_victim);
-                    (ops.vnode_put)(old_dir);
-                    (ops.vnode_put)(new_dir);
+                    put_dirs(old_dir, new_dir);
                     return sr;
                 }
             }
@@ -598,7 +622,8 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
         if r == 0 {
             (ops.notify_rename)(old_dir, old_name.as_ptr(), new_dir, new_name.as_ptr());
             let old_m = (ops.vn_mnt)(old_dir);
-            let reparent = !old_m.is_null()
+            let reparent = !same_parent
+                && !old_m.is_null()
                 && (ops.mnt_type)(old_m) == FS_TYPE_RAMFS
                 && (ops.vn_ino)(old_dir) != (ops.vn_ino)(new_dir)
                 && (old_is_dir
@@ -613,8 +638,7 @@ pub unsafe extern "C" fn a20_vfs_rename_flags(
             }
         }
         (ops.vnode_put)(new_victim);
-        (ops.vnode_put)(old_dir);
-        (ops.vnode_put)(new_dir);
+        put_dirs(old_dir, new_dir);
         r
     }
 }

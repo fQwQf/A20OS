@@ -274,7 +274,7 @@ struct VfsMountMatch {
 #[inline]
 unsafe fn matching_prefix_len(query: *const u8, prefix: *const u8) -> Option<usize> {
     let mut len = 0;
-    loop {
+    while len < SCRATCH {
         let byte = unsafe { *prefix.add(len) };
         if byte == 0 {
             return Some(len);
@@ -284,6 +284,7 @@ unsafe fn matching_prefix_len(query: *const u8, prefix: *const u8) -> Option<usi
         }
         len += 1;
     }
+    None
 }
 
 #[repr(C)]
@@ -315,6 +316,14 @@ pub unsafe extern "C" fn a20_vfs_find_mount_in_table(
         let layout = &*layout;
         find_mount(query, include_detached, external_root, n, |i| {
             let mount = *table.add(i);
+            if mount.is_null() {
+                return VfsMountMatch {
+                    path: core::ptr::null(),
+                    ready: 0,
+                    teardown: 0,
+                    detached: 0,
+                };
+            }
             VfsMountMatch {
                 path: mount.add(layout.path),
                 ready: *mount.add(layout.ready).cast::<u32>(),

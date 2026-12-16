@@ -237,19 +237,31 @@ static int vfs_task_mode_has_perm(const task_t *cur, uint32_t st_mode,
 {
     if (mask == F_OK)
         return 0;
+    uint32_t need = vfs_dac_need(mask);
+    if (!need)
+        return 0;
+    /* When all three POSIX classes (owner/group/other) grant every requested
+     * bit, DAC allows the access regardless of uid/gid/groups/capabilities,
+     * and regular-file execute already has all x bits set. */
+    uint32_t all_classes = need | (need << 3) | (need << 6);
+    if ((st_mode & all_classes) == all_classes)
+        return 0;
 
     int bypass = proc_has_cap(cur, CAP_DAC_OVERRIDE) ||
                  (!(mask & W_OK) && proc_has_cap(cur, CAP_DAC_READ_SEARCH));
     /* CAP_DAC_OVERRIDE may bypass the permission bits, but never the rule
      * that a regular file needs at least one execute bit to be executed. */
-    if (bypass && (mask & X_OK) && ((st_mode & S_IFMT) == S_IFREG) &&
-        !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
-        return -EACCES;
+    if (bypass) {
+        if ((mask & X_OK) && ((st_mode & S_IFMT) == S_IFREG) &&
+            !(st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
+            return -EACCES;
+        return 0;
+    }
 
     sec_dac_cred_t cred;
-    vfs_dac_cred(cur, uid, gid, bypass, &cred);
+    vfs_dac_cred(cur, uid, gid, 0, &cred);
     return sec_dac_may(&cred, file_uid, file_uid, file_gid, file_gid,
-                       st_mode, vfs_dac_need(mask), 0) ? 0 : -EACCES;
+                       st_mode, need, 0) ? 0 : -EACCES;
 }
 
 int vfs_mode_has_perm_ids(uint32_t st_mode, uint32_t file_uid,

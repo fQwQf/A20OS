@@ -123,9 +123,40 @@ unsafe fn store_path(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> us
     n
 }
 
+/// Fast check matching `path_state.rs:normalized_len`: true when `path` is
+/// already a canonical absolute path under `/` with <= 64 components and no
+/// empty, `.` or `..` segments, so the walk can skip the C->Rust normalize hop.
 #[inline]
-fn eq(a: &[u8], b: &[u8]) -> bool {
-    a == b
+unsafe fn is_already_normal_root(path: *const u8, max_path_len: usize) -> bool {
+    let cap = core::cmp::min(max_path_len, SCRATCH);
+    if cap == 0 || unsafe { *path } != b'/' {
+        return false;
+    }
+    let mut start = 1usize;
+    let mut components = 0usize;
+    for end in 1..cap {
+        let b = unsafe { *path.add(end) };
+        if b != b'/' && b != 0 {
+            continue;
+        }
+        if end == 1 && b == 0 {
+            return true;
+        }
+        let len = end - start;
+        if len == 0
+            || components == 64
+            || (len <= 2
+                && unsafe { *path.add(start) == b'.' && (len == 1 || *path.add(start + 1) == b'.') })
+        {
+            return false;
+        }
+        if b == 0 {
+            return true;
+        }
+        components += 1;
+        start = end + 1;
+    }
+    false
 }
 
 /// Copy a C string into a fixed buffer, bounded like the original `strncpy`.
@@ -234,6 +265,11 @@ impl<'a> Walk<'a> {
 
     #[inline]
     unsafe fn normalize(&self, path: *mut u8, floor: &[u8]) -> bool {
+        if floor.len() >= 2 && floor[0] == b'/' && floor[1] == 0
+            && unsafe { is_already_normal_root(path, self.ops.max_path_len) }
+        {
+            return true;
+        }
         // SAFETY: `path` is a NUL-terminated buffer of max_path_len bytes.
         unsafe {
             (self.ops.normalize_with_root)(path, floor.as_ptr(), self.ops.max_path_len)
@@ -717,7 +753,7 @@ mod tests {
         let want = unsafe { core::slice::from_raw_parts(name, slen(name)) };
         let dn = unsafe { (*(dir as *const N)).ino };
         for (n, nm) in all() {
-            if n.parent >= 0 && all()[n.parent as usize].0.ino == dn && !nm.is_empty() && eq(nm.as_bytes(), want) {
+            if n.parent >= 0 && all()[n.parent as usize].0.ino == dn && !nm.is_empty() && nm.as_bytes() == want {
                 unsafe { *out = as_vn(n) };
                 return 0;
             }

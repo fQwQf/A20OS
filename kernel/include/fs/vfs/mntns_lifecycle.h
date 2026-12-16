@@ -41,6 +41,7 @@ int  a20_mntns_create_enter(mntns_lifecycle_t *st);
 uint32_t a20_mntns_create_leave(mntns_lifecycle_t *st);
 int  a20_mntns_mutation_enter(mntns_lifecycle_t *st);
 uint32_t a20_mntns_mutation_leave(mntns_lifecycle_t *st);
+uint32_t a20_mntns_mutation_count(const mntns_lifecycle_t *st);
 int  a20_mntns_fileop_enter(mntns_lifecycle_t *st);
 uint32_t a20_mntns_fileop_leave(mntns_lifecycle_t *st);
 uint32_t a20_mntns_fileop_count(const mntns_lifecycle_t *st);
