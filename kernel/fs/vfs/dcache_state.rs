@@ -60,14 +60,17 @@ unsafe fn ent<'a>(entries: *mut DcacheEntry, i: i32) -> &'a mut DcacheEntry {
     unsafe { &mut *entries.add(i as usize) }
 }
 
-/// FNV-ish rolling hash over the mount pointer, parent inode and name.
+/// Mixed rolling hash over the mount pointer, parent inode and name.
 #[no_mangle]
 pub unsafe extern "C" fn a20_dcache_hash_key(
     mnt: usize,
     ino: u64,
     name: *const u8,
 ) -> u32 {
-    let mut h = (mnt as u32) ^ (ino as u32);
+    let mut h = (mnt as u32)
+        ^ ((mnt as u64).wrapping_shr(32) as u32).wrapping_mul(0x9e37_79b1)
+        ^ (ino as u32).wrapping_mul(0x85eb_ca6b)
+        ^ ((ino >> 32) as u32).wrapping_mul(0xc2b2_ae35);
     if !name.is_null() {
         let mut p = name;
         // SAFETY: name is a NUL-terminated C string.
@@ -78,6 +81,9 @@ pub unsafe extern "C" fn a20_dcache_hash_key(
             }
         }
     }
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
     h & HASH_MASK
 }
 

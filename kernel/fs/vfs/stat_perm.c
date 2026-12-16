@@ -6,11 +6,17 @@
 #include "core/timekeeping.h"
 
 #define VFS_TIME_META_MAX 8192
-#define VFS_TIME_META_HASH_SIZE 2048
+#define VFS_TIME_META_HASH_BITS 11
+#define VFS_TIME_META_HASH_SIZE (1U << VFS_TIME_META_HASH_BITS)
+#define VFS_TIME_META_MNT_BITS 6
+#define VFS_TIME_META_MNT_SIZE (1U << VFS_TIME_META_MNT_BITS)
 
 typedef struct {
     int used;
     int hash_next;
+    int hash_prev;
+    int mnt_next;
+    int mnt_prev;
     int free_next;
     void *mnt;
     uint64_t ino;
@@ -24,30 +30,44 @@ typedef struct {
 
 static vfs_time_meta_t g_time_meta[VFS_TIME_META_MAX];
 static int g_time_meta_hash[VFS_TIME_META_HASH_SIZE];
+static int g_time_meta_mnt_hash[VFS_TIME_META_MNT_SIZE];
 static int g_time_meta_free;
 static int g_time_meta_initialized;
 static spinlock_t g_time_meta_lock = SPINLOCK_INIT;
 
 static unsigned vfs_time_meta_hash(void *mnt, uint64_t ino)
 {
-    uintptr_t key = (uintptr_t)mnt >> 4;
-    key ^= (uintptr_t)ino ^ (uintptr_t)(ino >> 32);
-    return (unsigned)key & (VFS_TIME_META_HASH_SIZE - 1);
+    uint64_t key = ((uint64_t)(uintptr_t)mnt * 0x9e3779b97f4a7c15ULL) ^
+                   (ino * 0xbf58476d1ce4e5b9ULL);
+    key ^= key >> 30;
+    return (unsigned)((key * 0x94d049bb133111ebULL) >> (64 - VFS_TIME_META_HASH_BITS));
+}
+
+static unsigned vfs_time_meta_mnt_bucket(void *mnt)
+{
+    uint64_t key = (uint64_t)(uintptr_t)mnt * 0x9e3779b97f4a7c15ULL;
+    key ^= key >> 30;
+    return (unsigned)((key * 0x94d049bb133111ebULL) >> (64 - VFS_TIME_META_MNT_BITS));
 }
 
 static void vfs_time_meta_init_locked(void)
 {
-    if (g_time_meta_initialized)
+    if (__atomic_load_n(&g_time_meta_initialized, __ATOMIC_RELAXED))
         return;
-    for (int i = 0; i < VFS_TIME_META_HASH_SIZE; i++)
+    for (unsigned i = 0; i < VFS_TIME_META_HASH_SIZE; i++)
         g_time_meta_hash[i] = -1;
+    for (unsigned i = 0; i < VFS_TIME_META_MNT_SIZE; i++)
+        g_time_meta_mnt_hash[i] = -1;
     for (int i = 0; i < VFS_TIME_META_MAX; i++) {
         g_time_meta[i].free_next = i + 1;
         g_time_meta[i].hash_next = -1;
+        g_time_meta[i].hash_prev = -1;
+        g_time_meta[i].mnt_next = -1;
+        g_time_meta[i].mnt_prev = -1;
     }
     g_time_meta[VFS_TIME_META_MAX - 1].free_next = -1;
     g_time_meta_free = 0;
-    g_time_meta_initialized = 1;
+    __atomic_store_n(&g_time_meta_initialized, 1, __ATOMIC_RELEASE);
 }
 
 static int vfs_time_meta_counted(const mount_t *mnt)
@@ -86,23 +106,62 @@ static int vfs_time_meta_get_locked(vnode_t *vn)
 
     slot = g_time_meta_free;
     g_time_meta_free = g_time_meta[slot].free_next;
-    memset(&g_time_meta[slot], 0, sizeof(g_time_meta[slot]));
-    g_time_meta[slot].used = 1;
-    g_time_meta[slot].mnt = vn->mnt;
-    g_time_meta[slot].ino = vn->ino;
+    vfs_time_meta_t *e = &g_time_meta[slot];
+    memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->mnt = vn->mnt;
+    e->ino = vn->ino;
+    e->free_next = -1;
+
     unsigned bucket = vfs_time_meta_hash(vn->mnt, vn->ino);
-    g_time_meta[slot].hash_next = g_time_meta_hash[bucket];
-    g_time_meta[slot].free_next = -1;
-    g_time_meta_hash[bucket] = slot;
+    int head = g_time_meta_hash[bucket];
+    e->hash_prev = -1;
+    e->hash_next = head;
+    if (head >= 0)
+        g_time_meta[head].hash_prev = slot;
+    __atomic_store_n(&g_time_meta_hash[bucket], slot, __ATOMIC_RELEASE);
+
+    unsigned mb = vfs_time_meta_mnt_bucket(vn->mnt);
+    int mhead = g_time_meta_mnt_hash[mb];
+    e->mnt_prev = -1;
+    e->mnt_next = mhead;
+    if (mhead >= 0)
+        g_time_meta[mhead].mnt_prev = slot;
+    __atomic_store_n(&g_time_meta_mnt_hash[mb], slot, __ATOMIC_RELEASE);
     return slot;
 }
 
-static void vfs_time_meta_free_locked(int slot, int *link)
+static void vfs_time_meta_free_locked(int slot)
 {
-    *link = g_time_meta[slot].hash_next;
-    memset(&g_time_meta[slot], 0, sizeof(g_time_meta[slot]));
-    g_time_meta[slot].hash_next = -1;
-    g_time_meta[slot].free_next = g_time_meta_free;
+    vfs_time_meta_t *e = &g_time_meta[slot];
+    unsigned bucket = vfs_time_meta_hash(e->mnt, e->ino);
+    int hprev = e->hash_prev;
+    int hnext = e->hash_next;
+    if (hprev >= 0)
+        g_time_meta[hprev].hash_next = hnext;
+    else
+        __atomic_store_n(&g_time_meta_hash[bucket], hnext, __ATOMIC_RELEASE);
+    if (hnext >= 0)
+        g_time_meta[hnext].hash_prev = hprev;
+
+    unsigned mb = vfs_time_meta_mnt_bucket(e->mnt);
+    int mprev = e->mnt_prev;
+    int mnext = e->mnt_next;
+    if (mprev >= 0)
+        g_time_meta[mprev].mnt_next = mnext;
+    else
+        __atomic_store_n(&g_time_meta_mnt_hash[mb], mnext, __ATOMIC_RELEASE);
+    if (mnext >= 0)
+        g_time_meta[mnext].mnt_prev = mprev;
+
+    e->used = 0;
+    e->mnt = NULL;
+    e->ino = 0;
+    e->hash_next = -1;
+    e->hash_prev = -1;
+    e->mnt_next = -1;
+    e->mnt_prev = -1;
+    e->free_next = g_time_meta_free;
     g_time_meta_free = slot;
 }
 
@@ -262,20 +321,27 @@ int vfs_vnode_stat(vnode_t *vn, kstat_t *st)
     }
     if (vn->ops && vn->ops->set_times)
         return 0;
-    uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
-    vfs_time_meta_init_locked();
-    int slot = vfs_time_meta_find_locked(vn->mnt, vn->ino,
-                                         vfs_time_meta_counted(vn->mnt));
-    if (slot >= 0) {
-        vfs_time_meta_t tm = g_time_meta[slot];
-        st->st_atime = tm.atime;
-        st->st_atime_nsec = tm.atime_nsec;
-        st->st_mtime = tm.mtime;
-        st->st_mtime_nsec = tm.mtime_nsec;
-        st->st_ctime = tm.ctime;
-        st->st_ctime_nsec = tm.ctime_nsec;
+    int counted = vfs_time_meta_counted(vn->mnt);
+    unsigned bucket = vfs_time_meta_hash(vn->mnt, vn->ino);
+    if (__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE) < 0) {
+        if (counted)
+            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+    } else {
+        uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
+        vfs_time_meta_init_locked();
+        int slot = vfs_time_meta_find_locked(vn->mnt, vn->ino, counted);
+        if (slot >= 0) {
+            vfs_time_meta_t tm = g_time_meta[slot];
+            st->st_atime = tm.atime;
+            st->st_atime_nsec = tm.atime_nsec;
+            st->st_mtime = tm.mtime;
+            st->st_mtime_nsec = tm.mtime_nsec;
+            st->st_ctime = tm.ctime;
+            st->st_ctime_nsec = tm.ctime_nsec;
+        }
+        spin_unlock_irqrestore(&g_time_meta_lock, flags);
     }
-    spin_unlock_irqrestore(&g_time_meta_lock, flags);
     if (st->st_atime == 0 && st->st_mtime == 0 && st->st_ctime == 0) {
         uint64_t now[2];
         timekeeping_get_realtime(now);
@@ -357,23 +423,27 @@ int vfs_sticky_may_remove(vnode_t *dir, vnode_t *victim)
 
 void vfs_drop_time_meta_identity(mount_t *mnt, uint64_t ino)
 {
+    int counted = vfs_time_meta_counted(mnt);
+    unsigned bucket = vfs_time_meta_hash(mnt, ino);
+    if (__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE) < 0) {
+        if (counted)
+            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
-    unsigned bucket = vfs_time_meta_hash(mnt, ino);
-    int *link = &g_time_meta_hash[bucket];
     uint64_t probes = 0;
-    int counted = vfs_time_meta_counted(mnt);
     if (counted)
         a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
-    while (*link >= 0) {
+    for (int slot = g_time_meta_hash[bucket]; slot >= 0;
+         slot = g_time_meta[slot].hash_next) {
         probes++;
-        int slot = *link;
         if (g_time_meta[slot].mnt == mnt &&
             g_time_meta[slot].ino == ino) {
-            vfs_time_meta_free_locked(slot, link);
+            vfs_time_meta_free_locked(slot);
             break;
         }
-        link = &g_time_meta[slot].hash_next;
     }
     if (counted)
         a20_perf_add(A20_PERF_VFS_TIME_META_PROBES, probes);
@@ -390,22 +460,26 @@ void vfs_drop_time_meta_mount(mount_t *mnt)
 {
     if (!mnt)
         return;
+    int counted = vfs_time_meta_counted(mnt);
+    unsigned mb = vfs_time_meta_mnt_bucket(mnt);
+    if (!__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_time_meta_mnt_hash[mb], __ATOMIC_ACQUIRE) < 0) {
+        if (counted)
+            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     uint64_t probes = 0;
-    int counted = vfs_time_meta_counted(mnt);
     if (counted)
         a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
-    for (int bucket = 0; bucket < VFS_TIME_META_HASH_SIZE; bucket++) {
-        int *link = &g_time_meta_hash[bucket];
-        while (*link >= 0) {
-            probes++;
-            int slot = *link;
-            if (g_time_meta[slot].mnt == mnt)
-                vfs_time_meta_free_locked(slot, link);
-            else
-                link = &g_time_meta[slot].hash_next;
-        }
+    int slot = g_time_meta_mnt_hash[mb];
+    while (slot >= 0) {
+        int next = g_time_meta[slot].mnt_next;
+        probes++;
+        if (g_time_meta[slot].mnt == mnt)
+            vfs_time_meta_free_locked(slot);
+        slot = next;
     }
     if (counted)
         a20_perf_add(A20_PERF_VFS_TIME_META_PROBES, probes);

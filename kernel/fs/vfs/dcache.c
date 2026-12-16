@@ -103,14 +103,23 @@ static void dcache_link_hash(int slot, uint32_t h)
 
 static void dcache_init_locked(void)
 {
-    if (g_dcache_initialized)
+    if (__atomic_load_n(&g_dcache_initialized, __ATOMIC_RELAXED))
         return;
     a20_dcache_init(g_dcache, VFS_DCACHE_MAX, g_dcache_hash,
                     VFS_DCACHE_HASH_SIZE, &g_dcache_free_list,
                     &g_dcache_free_count, &g_dcache_lru_head,
                     &g_dcache_lru_tail);
-    g_dcache_initialized = 1;
     lock_counters_register(&g_dcache_lock, "dcache");
+    __atomic_store_n(&g_dcache_initialized, 1, __ATOMIC_RELEASE);
+}
+
+static inline void dcache_ensure_initialized(void)
+{
+    if (__atomic_load_n(&g_dcache_initialized, __ATOMIC_ACQUIRE))
+        return;
+    uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
+    dcache_init_locked();
+    spin_unlock_irqrestore(&g_dcache_lock, flags);
 }
 
 static void dcache_lru_remove(int slot)
@@ -206,20 +215,34 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
         return;
 
     uint32_t h = dcache_hash_key(dir->mnt, dir->ino, name);
+    /* Fast path: an already-present entry needs only its bucket lock, avoiding
+     * global g_dcache_lock contention under concurrent lookups/creates. */
+    if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) >= 0) {
+        uint64_t bf = dcache_bucket_lock_irqsave(h);
+        int existing = a20_dcache_match(g_dcache, g_dcache_hash, h,
+                                        (uintptr_t)dir->mnt, dir->ino, name);
+        if (existing >= 0) {
+            g_dcache[existing].accessed = 1;
+            dcache_bucket_unlock_irqrestore(h, bf);
+            return;
+        }
+        dcache_bucket_unlock_irqrestore(h, bf);
+    }
+
+    size_t namelen = strlen(name);
+    if (namelen >= MAX_NAME_LEN)
+        namelen = MAX_NAME_LEN - 1;
 
     uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
     dcache_init_locked();
     uint64_t bf = dcache_bucket_lock_irqsave(h);
-    for (int i = __atomic_load_n(&g_dcache_hash[h], __ATOMIC_RELAXED);
-         i >= 0; i = g_dcache[i].hash_next) {
-        vfs_dcache_entry_t *e = &g_dcache[i];
-        if (e->used && e->mnt == dir->mnt && e->parent_ino == dir->ino &&
-            strcmp(e->name, name) == 0) {
-            e->accessed = 1;
-            dcache_bucket_unlock_irqrestore(h, bf);
-            spin_unlock_irqrestore(&g_dcache_lock, flags);
-            return;
-        }
+    int existing = a20_dcache_match(g_dcache, g_dcache_hash, h,
+                                    (uintptr_t)dir->mnt, dir->ino, name);
+    if (existing >= 0) {
+        g_dcache[existing].accessed = 1;
+        dcache_bucket_unlock_irqrestore(h, bf);
+        spin_unlock_irqrestore(&g_dcache_lock, flags);
+        return;
     }
     dcache_bucket_unlock_irqrestore(h, bf);
 
@@ -235,11 +258,11 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
     }
 
     vfs_dcache_entry_t *e = &g_dcache[slot];
-    memset(e, 0, sizeof(*e));
     e->used = 1;
     e->mnt = dir->mnt;
     e->parent_ino = dir->ino;
-    strncpy(e->name, name, MAX_NAME_LEN - 1);
+    memcpy(e->name, name, namelen);
+    e->name[namelen] = '\0';
     e->vn = vn;
     e->accessed = 1;
     e->hash_next = -1;
@@ -262,30 +285,35 @@ void vfs_dcache_invalidate(vnode_t *dir, const char *name)
 {
     if (!dir || !name) return;
     uint32_t h = dcache_hash_key(dir->mnt, dir->ino, name);
+    if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) < 0)
+        return;
 
     uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
     dcache_init_locked();
     uint64_t bf = dcache_bucket_lock_irqsave(h);
-    for (int i = __atomic_load_n(&g_dcache_hash[h], __ATOMIC_RELAXED);
-         i >= 0; i = g_dcache[i].hash_next) {
+    int i = a20_dcache_match(g_dcache, g_dcache_hash, h,
+                             (uintptr_t)dir->mnt, dir->ino, name);
+    if (i >= 0) {
         vfs_dcache_entry_t *e = &g_dcache[i];
-        if (e->used && e->mnt == dir->mnt && e->parent_ino == dir->ino &&
-            strcmp(e->name, name) == 0) {
-            vnode_t *vn = e->vn;
-            dcache_unlink_hash(i, h);
-            dcache_lru_remove(i);
-            memset(e, 0, sizeof(*e));
-            e->hash_next = -1;
-            e->hash_prev = -1;
-            e->lru_next = -1;
-            e->lru_prev = -1;
-            a20_dcache_free_push(g_dcache, &g_dcache_free_list,
-                                 &g_dcache_free_count, i);
-            dcache_bucket_unlock_irqrestore(h, bf);
-            spin_unlock_irqrestore(&g_dcache_lock, flags);
-            if (vn) vnode_put(vn);
-            return;
-        }
+        vnode_t *vn = e->vn;
+        dcache_unlink_hash(i, h);
+        dcache_lru_remove(i);
+        e->used = 0;
+        e->mnt = NULL;
+        e->parent_ino = 0;
+        e->name[0] = '\0';
+        e->vn = NULL;
+        e->accessed = 0;
+        e->hash_next = -1;
+        e->hash_prev = -1;
+        e->lru_next = -1;
+        e->lru_prev = -1;
+        a20_dcache_free_push(g_dcache, &g_dcache_free_list,
+                             &g_dcache_free_count, i);
+        dcache_bucket_unlock_irqrestore(h, bf);
+        spin_unlock_irqrestore(&g_dcache_lock, flags);
+        if (vn) vnode_put(vn);
+        return;
     }
     dcache_bucket_unlock_irqrestore(h, bf);
     spin_unlock_irqrestore(&g_dcache_lock, flags);
@@ -343,15 +371,25 @@ void vfs_dcache_invalidate_all(void)
      * invalidation, which is exactly as valid as one that survived it.
      */
     mutex_lock(&g_dcache_invalidate_lock);
+    dcache_ensure_initialized();
     for (unsigned b = 0; b < VFS_DCACHE_BUCKET_LOCKS; b++) {
-        uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
-        dcache_init_locked();
-        spin_unlock_irqrestore(&g_dcache_lock, flags);
+        int any = 0;
+        for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
+             h += VFS_DCACHE_BUCKET_LOCKS) {
+            if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) >= 0) {
+                any = 1;
+                break;
+            }
+        }
+        if (!any)
+            continue;
 
         uint64_t bf = spin_lock_irqsave(&g_dcache_bucket_locks[b]);
         for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
-             h += VFS_DCACHE_BUCKET_LOCKS)
-            dcache_drop_chain(h);
+             h += VFS_DCACHE_BUCKET_LOCKS) {
+            if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_RELAXED) >= 0)
+                dcache_drop_chain(h);
+        }
         spin_unlock_irqrestore(&g_dcache_bucket_locks[b], bf);
 
         /* vnode_put() must not run under the cache locks, and both are
