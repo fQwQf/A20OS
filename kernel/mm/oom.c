@@ -35,16 +35,133 @@ static int vma_is_swappable(const mm_seg_t *vma)
                               VM_VMO | VM_FILE));
 }
 
+static int swap_out_try_claim_page(mm_struct_t *mm, mm_seg_t *vma, vaddr_t va,
+                                   struct cg_node *owner, swap_entry_t *entry_out,
+                                   pfn_t *pfn_out, mm_seg_t **source_out,
+                                   int *exhausted_out)
+{
+    int level = 0;
+    vaddr_t base = 0;
+    size_t size = 0;
+    pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, &base, &size);
+    if (!pte || level || base != va || size != PAGE_SIZE)
+        return 0;
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    pte_t *table = mm_pt_leaf_table(mm->pgdir, va);
+    if (table) mm_pt_node_lock(table);
+#endif
+    pte_t snapshot = *pte;
+    pfn_t candidate = phys_to_pfn(arch_pte_addr(snapshot));
+    int claimed = 0;
+    if (pte_present(snapshot) && arch_pte_is_leaf(snapshot) &&
+        (snapshot & PTE_U) && pfn_valid(candidate) &&
+        __atomic_load_n(&pfa.meta[candidate].refcount, __ATOMIC_ACQUIRE) == 1) {
+        swap_entry_t entry = mm_fail_inject(MM_FAIL_STAGE_SWAP_SLOT)
+                                 ? 0 : get_swap_page_owned(owner);
+        if (entry) {
+            frame_get(candidate);
+            *entry_out = entry;
+            *pfn_out = candidate;
+            *source_out = mm_seg_get(vma);
+            pte_t prot = arch_pte_flags(snapshot);
+            if (prot & (PTE_W | PTE_COW))
+                prot = (prot & ~(pte_t)(PTE_W | PTE_D)) | PTE_COW;
+            *pte = arch_pte_leaf(arch_pte_addr(snapshot), prot);
+#if defined(ARCH_HAS_PGTABLE_OPS)
+            if (table)
+                (void)mm_pt_sync_status(table, 0, arch_pt_vpn(va, 0), MM_ST_ANON_MAPPED);
+#endif
+            if (*pte != snapshot)
+                mm_tlb_note_change(mm, va, PAGE_SIZE);
+            claimed = 1;
+        } else {
+            *exhausted_out = 1;
+        }
+    }
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    if (table) mm_pt_node_unlock(table);
+#endif
+    return claimed;
+}
+
+static int swap_out_pick_victim(mm_struct_t *mm, vaddr_t *scan_io, vaddr_t last,
+                                struct cg_node *owner, swap_entry_t *entry_out,
+                                pfn_t *pfn_out, mm_seg_t **source_out,
+                                vaddr_t *va_out)
+{
+    int exhausted = 0;
+    unsigned budget = 256;
+    mm_tlb_invalidate_begin(mm);
+    uint64_t flags = spin_lock_irqsave(&mm->lock);
+    mm_seg_t *vma = mm_seg_find(mm, *scan_io);
+    for (; vma && vma->start < last && budget && !*entry_out; vma = *entry_out ? vma : vma->next) {
+        if (!vma_is_swappable(vma)) { *scan_io = vma->end; continue; }
+        vaddr_t va = *scan_io > vma->start ? *scan_io : vma->start;
+        for (; va < vma->end && va < last && budget && !*entry_out; va += PAGE_SIZE) {
+            *scan_io = va + PAGE_SIZE;
+            budget--;
+            if (swap_out_try_claim_page(mm, vma, va, owner, entry_out,
+                                        pfn_out, source_out, &exhausted)) {
+                *va_out = va;
+                break;
+            }
+            if (exhausted)
+                break;
+        }
+        if (*entry_out || exhausted || !budget)
+            break;
+    }
+    if (!vma || vma->start >= last || *scan_io >= last)
+        exhausted = 1;
+    spin_unlock_irqrestore(&mm->lock, flags);
+    mm_tlb_invalidate_finish(mm);
+    return exhausted;
+}
+
+static int swap_out_commit_page(mm_struct_t *mm, mm_seg_t *source, vaddr_t va,
+                                pfn_t pfn, swap_entry_t entry)
+{
+    int committed = 0;
+    mm_tlb_invalidate_begin(mm);
+    uint64_t flags = spin_lock_irqsave(&mm->lock);
+    mm_seg_t *current = mm_seg_find(mm, va);
+    int level = 0;
+    pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, NULL, NULL);
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    pte_t *table = level == 0 ? mm_pt_leaf_table(mm->pgdir, va) : NULL;
+    if (table) mm_pt_node_lock(table);
+#endif
+    if (current == source && va >= source->start && va < source->end &&
+        vma_is_swappable(source) && pte && !level &&
+        pte_present(*pte) && arch_pte_is_leaf(*pte) && !(*pte & PTE_W) &&
+        phys_to_pfn(arch_pte_addr(*pte)) == pfn && mm_tlb_hold_frame(mm, pfn) == 0) {
+        *pte = swp_entry_to_pte(entry);
+#if defined(ARCH_HAS_PGTABLE_OPS)
+        if (table)
+            mm_pt_note_present(table, 0, arch_pt_vpn(va, 0),
+                               MM_ST_CLS_BYTE(MM_ST_SWAPPED) | mm_pt_prot_bits(source->pte_flags));
+#endif
+        mm_tlb_note_change(mm, va, PAGE_SIZE);
+        frame_put(pfn);
+        mm_rss_sub_clamped(mm, 1);
+        committed = 1;
+    }
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    if (table) mm_pt_node_unlock(table);
+#endif
+    spin_unlock_irqrestore(&mm->lock, flags);
+    mm_tlb_invalidate_finish(mm);
+    return committed;
+}
+
 static int swap_out_task_pages(task_t *victim, int target_pages,
-                                vaddr_t first, vaddr_t last, int forced)
+                               vaddr_t first, vaddr_t last, int forced)
 {
     mm_struct_t *mm = proc_task_get_mm(victim);
     if (!mm || !mm->pgdir) {
-        if (mm)
-            mm_destroy(mm);
+        if (mm) mm_destroy(mm);
         return 0;
     }
-
     struct cg_node *owner = cg_task_group_pin(victim);
     int reclaimed = 0;
     vaddr_t scan = first;
@@ -54,112 +171,20 @@ static int swap_out_task_pages(task_t *victim, int target_pages,
         pfn_t pfn = PFN_NONE;
         mm_seg_t *source = NULL;
         vaddr_t va = 0;
-        int exhausted = 0;
-        unsigned budget = 256;
-        /* SWAP_OUT_IO_LOCKING: protect the private frame and finish its TLB
-         * shootdown BEFORE reading it for I/O. A racing writer must COW to a
-         * different frame; merely checking the PFN after I/O misses writes. */
-        mm_tlb_invalidate_begin(mm);
-        uint64_t flags = spin_lock_irqsave(&mm->lock);
-        mm_seg_t *vma = mm_seg_find(mm, scan);
-        for (; vma && vma->start < last && budget && !entry; vma = entry ? vma : vma->next) {
-            if (!vma_is_swappable(vma)) { scan = vma->end; continue; }
-            va = scan > vma->start ? scan : vma->start;
-            for (; va < vma->end && va < last && budget && !entry; va += PAGE_SIZE) {
-                scan = va + PAGE_SIZE;
-                budget--;
-                int level = 0;
-                vaddr_t base = 0;
-                size_t size = 0;
-                pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, &base, &size);
-                if (!pte || level || base != va || size != PAGE_SIZE) continue;
-#if defined(ARCH_HAS_PGTABLE_OPS)
-                pte_t *table = mm_pt_leaf_table(mm->pgdir, va);
-                if (table) mm_pt_node_lock(table);
-#endif
-                pte_t snapshot = *pte;
-                pfn_t candidate = phys_to_pfn(arch_pte_addr(snapshot));
-                int eligible = pte_present(snapshot) && arch_pte_is_leaf(snapshot) &&
-                               (snapshot & PTE_U) && pfn_valid(candidate);
-                if (eligible) {
-                    eligible = __atomic_load_n(&pfa.meta[candidate].refcount,
-                                               __ATOMIC_ACQUIRE) == 1;
-                }
-                if (eligible) {
-                    /* MM-04 stage 3: fail the slot allocation the way an
-                     * exhausted swap area would, so the caller takes its real
-                     * "no slot" branch instead of mapping the page. */
-                    entry = mm_fail_inject(MM_FAIL_STAGE_SWAP_SLOT)
-                                ? 0
-                                : get_swap_page_owned(owner);
-                    if (entry) {
-                        pfn = candidate;
-                        frame_get(pfn); /* immutable I/O snapshot pin */
-                        source = mm_seg_get(vma);
-                        pte_t prot = arch_pte_flags(snapshot);
-                        if (prot & (PTE_W | PTE_COW)) {
-                            prot &= ~(pte_t)(PTE_W | PTE_D);
-                            prot |= PTE_COW;
-                        }
-                        *pte = arch_pte_leaf(arch_pte_addr(snapshot), prot);
-#if defined(ARCH_HAS_PGTABLE_OPS)
-                        if (table) (void)mm_pt_sync_status(table, 0,
-                                            arch_pt_vpn(va, 0), MM_ST_ANON_MAPPED);
-#endif
-                        if (*pte != snapshot) mm_tlb_note_change(mm, va, PAGE_SIZE);
-                    } else exhausted = 1;
-                }
-#if defined(ARCH_HAS_PGTABLE_OPS)
-                if (table) mm_pt_node_unlock(table);
-#endif
-                if (exhausted) break;
-            }
-            if (entry) { va -= PAGE_SIZE; break; }
-            if (exhausted || !budget) break;
-        }
-        if (!vma || vma->start >= last || scan >= last) exhausted = 1;
-        spin_unlock_irqrestore(&mm->lock, flags);
-        mm_tlb_invalidate_finish(mm);
+        int exhausted = swap_out_pick_victim(mm, &scan, last, owner,
+                                             &entry, &pfn, &source, &va);
         if (!entry) {
             if (exhausted) break;
             continue;
         }
-
-        int written = swap_write_page(entry, pfn_to_virt(pfn));
-        int committed = 0;
-        if (written >= 0) {
-            mm_tlb_invalidate_begin(mm);
-            flags = spin_lock_irqsave(&mm->lock);
-            mm_seg_t *current = mm_seg_find(mm, va);
-            int level = 0;
-            pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, NULL, NULL);
-#if defined(ARCH_HAS_PGTABLE_OPS)
-            pte_t *table = level == 0 ? mm_pt_leaf_table(mm->pgdir, va) : NULL;
-            if (table) mm_pt_node_lock(table);
-#endif
-            if (current == source && va >= source->start && va < source->end &&
-                vma_is_swappable(source) && pte && !level &&
-                pte_present(*pte) && arch_pte_is_leaf(*pte) && !(*pte & PTE_W) &&
-                phys_to_pfn(arch_pte_addr(*pte)) == pfn && mm_tlb_hold_frame(mm, pfn) == 0) {
-                *pte = swp_entry_to_pte(entry);
-#if defined(ARCH_HAS_PGTABLE_OPS)
-                if (table) mm_pt_note_present(table, 0, arch_pt_vpn(va, 0),
-                    MM_ST_CLS_BYTE(MM_ST_SWAPPED) | mm_pt_prot_bits(source->pte_flags));
-#endif
-                mm_tlb_note_change(mm, va, PAGE_SIZE);
-                frame_put(pfn); /* old mapping; the TLB hold outlives shootdown */
-                mm_rss_sub_clamped(mm, 1);
-                reclaimed++;
-                committed = 1;
-            }
-#if defined(ARCH_HAS_PGTABLE_OPS)
-            if (table) mm_pt_node_unlock(table);
-#endif
-            spin_unlock_irqrestore(&mm->lock, flags);
-            mm_tlb_invalidate_finish(mm);
+        int committed = swap_write_page(entry, pfn_to_virt(pfn)) >= 0
+                            ? swap_out_commit_page(mm, source, va, pfn, entry) : 0;
+        if (committed) {
+            reclaimed++;
+            cg_mem_uncharge(owner, 1);
+        } else {
+            swap_free(entry);
         }
-        if (committed) cg_mem_uncharge(owner, 1);
-        else swap_free(entry);
         frame_put(pfn);
         mm_seg_put(source);
         if (!forced && pfa_free_count() >= OOM_MIN_FREE_PAGES) break;
