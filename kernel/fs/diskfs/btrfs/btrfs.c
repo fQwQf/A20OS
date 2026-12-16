@@ -680,7 +680,7 @@ static int tree_search(btrfs_sb_t *sb, uint64_t ino, void *arg, bool v2)
     return rc;
 }
 
-static int clone_files(vfile_t *source, vfile_t *dest, const btrfs_clone_range_t *args)
+static int clone_files_validate(vfile_t *source, vfile_t *dest)
 {
     vnode_t *src = source->vnode, *dst = dest->vnode;
     if ((source->flags & O_PATH) || !vfs_should_read(source->flags) ||
@@ -689,13 +689,40 @@ static int clone_files(vfile_t *source, vfile_t *dest, const btrfs_clone_range_t
     if (src->type == VFS_FT_DIR || dst->type == VFS_FT_DIR) return -EISDIR;
     if (src->type != VFS_FT_REGULAR || dst->type != VFS_FT_REGULAR) return -EINVAL;
     if (dst->fs_readonly || (dst->mnt && (dst->mnt->flags & VFS_MOUNT_RDONLY))) return -EROFS;
-    if (dest->seals & F_SEAL_WRITE) return -EPERM;
+    return (dest->seals & F_SEAL_WRITE) ? -EPERM : 0;
+}
 
+static int clone_files_commit(vnode_t *src, vnode_t *dst, uint64_t src_off,
+                              uint64_t start, uint64_t len, uint64_t old_size,
+                              uint64_t end)
+{
+    int rc = page_cache_writeback_vnode(src, NULL, NULL);
+    if (!rc && src != dst) rc = page_cache_writeback_vnode(dst, NULL, NULL);
+    if (rc) return rc;
+    btrfs_sb_t *sb = volume_of(dst);
+    bool drop_privs = !proc_has_cap(proc_current(), CAP_FSETID);
+    mutex_lock(&sb->lock);
+    rc = a20_btrfs_clone(sb->volume, src->ino, src_off, dst->ino, start,
+                         len, now_seconds(), drop_privs);
+    if (!rc && len) {
+        if (end > old_size) dst->size = end;
+        if (drop_privs) dst->mode &= ~(04000u | ((dst->mode & 0010u) ? 02000u : 0u));
+    }
+    mutex_unlock(&sb->lock);
+    if (!rc && len) page_cache_remap_range(dst, MIN(old_size, start), end);
+    return rc;
+}
+
+static int clone_files(vfile_t *source, vfile_t *dest, const btrfs_clone_range_t *args)
+{
+    int rc = clone_files_validate(source, dest);
+    if (rc < 0) return rc;
+    vnode_t *src = source->vnode, *dst = dest->vnode;
     vnode_t *first = (uintptr_t)src < (uintptr_t)dst ? src : dst;
     vnode_t *second = first == src ? dst : src;
     mutex_lock(&first->write_lock);
     if (second != first) mutex_lock(&second->write_lock);
-    int rc = -EINVAL;
+    rc = -EINVAL;
     uint64_t old_size = dst->size;
     if (args->src_offset > src->size) goto out;
     uint64_t available = src->size - args->src_offset;
@@ -720,21 +747,7 @@ static int clone_files(vfile_t *source, vfile_t *dest, const btrfs_clone_range_t
         mm_file_remap_range(dst, MIN(old_size, start), end);
     }
 #endif
-    rc = page_cache_writeback_vnode(src, NULL, NULL);
-    if (!rc && src != dst) rc = page_cache_writeback_vnode(dst, NULL, NULL);
-    if (!rc) {
-        btrfs_sb_t *sb = volume_of(dst);
-        bool drop_privs = !proc_has_cap(proc_current(), CAP_FSETID);
-        mutex_lock(&sb->lock);
-        rc = a20_btrfs_clone(sb->volume, src->ino, args->src_offset, dst->ino, start,
-                             len, now_seconds(), drop_privs);
-        if (!rc && len) {
-            if (end > old_size) dst->size = end;
-            if (drop_privs) dst->mode &= ~(04000u | ((dst->mode & 0010u) ? 02000u : 0u));
-        }
-        mutex_unlock(&sb->lock);
-        if (!rc && len) page_cache_remap_range(dst, MIN(old_size, start), end);
-    }
+    rc = clone_files_commit(src, dst, args->src_offset, start, len, old_size, end);
 #ifndef CONFIG_NOMMU
     __atomic_fetch_add(&first->file_resize_seq, 1, __ATOMIC_RELEASE);
     if (second != first) __atomic_fetch_add(&second->file_resize_seq, 1, __ATOMIC_RELEASE);
@@ -1155,23 +1168,65 @@ static int scrub_read_media(bcache_t *bc, uint64_t off, void *data, size_t bytes
     return dev->read_sector(dev, off / sector, data, bytes / sector);
 }
 
+static int scrub_cancel_locked(btrfs_sb_t *sb)
+{
+    if (!sb->active_scrubs || sb->cancel_scrubs) return -ENOTCONN;
+    sb->cancel_scrubs = true;
+    while (sb->active_scrubs) {
+        mutex_unlock(&sb->lock);
+        proc_yield();
+        mutex_lock(&sb->lock);
+    }
+    sb->cancel_scrubs = false;
+    return 0;
+}
+
+static int scrub_prepare_locked(btrfs_sb_t *sb, vnode_t *vn,
+                                const btrfs_scrub_args_t *args, bool resume,
+                                bcache_t *bc, btrfs_scrub_job_t **job_io,
+                                bool *ro_out)
+{
+    btrfs_scrub_job_t *job = *job_io;
+    if ((job && job->state == BT_SCRUB_RUNNING) || sb->cancel_scrubs) return -EINPROGRESS;
+    if (resume && (!job || job->state != BT_SCRUB_CANCELED)) return -ENOTCONN;
+    bool ro = (resume ? job->flags : args->flags) & BT_SCRUB_READONLY;
+    if (!resume) {
+        if (args->start > args->end) return -EINVAL;
+        if (args->flags & ~((uint64_t)BT_SCRUB_READONLY)) return -EOPNOTSUPP;
+    }
+    if (!ro && vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
+    if (sb->active_scrubs && !ro && sb->scrub_previous_operation != DEVICE_IDLE) return -EBUSY;
+    if (!sb->active_scrubs) {
+        uint32_t previous = __atomic_load_n(&sb->device_operation, __ATOMIC_ACQUIRE);
+        if (previous != DEVICE_IDLE && (!ro || previous != DEVICE_BALANCE_PAUSED)) return -EBUSY;
+        if (!__atomic_compare_exchange_n(&sb->device_operation, &previous, DEVICE_SCRUBBING, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -EBUSY;
+        sb->scrub_previous_operation = previous;
+    }
+    if (!job) {
+        job = kcalloc(1, sizeof(*job));
+        if (!job) {
+            if (!sb->active_scrubs)
+                __atomic_store_n(&sb->device_operation, sb->scrub_previous_operation, __ATOMIC_RELEASE);
+            return -ENOMEM;
+        }
+        job->id = args->devid;
+        job->bc = bc;
+        job->next = sb->scrubs;
+        sb->scrubs = job;
+        *job_io = job;
+    }
+    *ro_out = ro;
+    return 0;
+}
+
 static int scrub_ioctl(btrfs_sb_t *sb, vnode_t *vn, unsigned long req, void *user)
 {
     if (req == BT_SCRUB_CANCEL) {
         mutex_lock(&sb->lock);
-        if (!sb->active_scrubs || sb->cancel_scrubs) {
-            mutex_unlock(&sb->lock);
-            return -ENOTCONN;
-        }
-        sb->cancel_scrubs = true;
-        while (sb->active_scrubs) {
-            mutex_unlock(&sb->lock);
-            proc_yield();
-            mutex_lock(&sb->lock);
-        }
-        sb->cancel_scrubs = false;
+        int rc = scrub_cancel_locked(sb);
         mutex_unlock(&sb->lock);
-        return 0;
+        return rc;
     }
     btrfs_scrub_args_t *args = kcalloc(1, sizeof(*args));
     if (!args) return -ENOMEM;
@@ -1180,7 +1235,7 @@ static int scrub_ioctl(btrfs_sb_t *sb, vnode_t *vn, unsigned long req, void *use
         return -EFAULT;
     }
     int rc = 0;
-    bool report = false;
+    bool report = false, resume = req == A20_SCRUB_RESUME, ro = false;
     mutex_lock(&sb->lock);
     bcache_t *bc = a20_btrfs_scrub_cache(sb->volume, args->devid);
     btrfs_scrub_job_t *job = sb->scrubs;
@@ -1191,37 +1246,8 @@ static int scrub_ioctl(btrfs_sb_t *sb, vnode_t *vn, unsigned long req, void *use
         else report = true;
         goto out;
     }
-    if ((job && job->state == BT_SCRUB_RUNNING) || sb->cancel_scrubs) { rc = -EINPROGRESS; goto out; }
-    bool resume = req == A20_SCRUB_RESUME;
-    if (resume && (!job || job->state != BT_SCRUB_CANCELED)) { rc = -ENOTCONN; goto out; }
-    bool ro = (resume ? job->flags : args->flags) & BT_SCRUB_READONLY;
-    if (!resume && args->start > args->end) { rc = -EINVAL; goto out; }
-    if (!resume && (args->flags & ~((uint64_t)BT_SCRUB_READONLY))) { rc = -EOPNOTSUPP; goto out; }
-    if (!ro && vn->mnt && (vn->mnt->flags & VFS_MOUNT_RDONLY)) { rc = -EROFS; goto out; }
-    if (sb->active_scrubs && !ro && sb->scrub_previous_operation != DEVICE_IDLE) { rc = -EBUSY; goto out; }
-    if (!sb->active_scrubs) {
-        uint32_t previous = __atomic_load_n(&sb->device_operation, __ATOMIC_ACQUIRE);
-        // An interrupted relocation can leave both identity and relocated
-        // extents. Read-only scrub can inspect the committed layout while
-        // balance stays paused. The claim prevents it from resuming mid-scan.
-        if (previous != DEVICE_IDLE && (!ro || previous != DEVICE_BALANCE_PAUSED)) { rc = -EBUSY; goto out; }
-        if (!__atomic_compare_exchange_n(&sb->device_operation, &previous, DEVICE_SCRUBBING, false,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { rc = -EBUSY; goto out; }
-        sb->scrub_previous_operation = previous;
-    }
-    if (!job) {
-        job = kcalloc(1, sizeof(*job));
-        if (!job) {
-            if (!sb->active_scrubs)
-                __atomic_store_n(&sb->device_operation, sb->scrub_previous_operation, __ATOMIC_RELEASE);
-            rc = -ENOMEM;
-            goto out;
-        }
-        job->id = args->devid;
-        job->bc = bc;
-        job->next = sb->scrubs;
-        sb->scrubs = job;
-    }
+    rc = scrub_prepare_locked(sb, vn, args, resume, bc, &job, &ro);
+    if (rc < 0) goto out;
     if (!resume) {
         memset(&job->progress, 0, sizeof(job->progress));
         job->start = args->start;
@@ -1431,252 +1457,289 @@ static int verity_ioctl(vfile_t *vf, unsigned long req, void *arg)
     return done ? (int)done : rc;
 }
 
-/* The Linux v1 and v2 create/destroy structures are both 4 KiB. Only copy
- * the fixed header and a single valid directory component onto the stack. */
-static int root_ioctl(vfile_t *vf, unsigned long req, void *arg)
+static int ioctl_space_info(btrfs_sb_t *sb, void *arg)
 {
-    vnode_t *dir = vf->vnode;
-    btrfs_sb_t *sb = volume_of(dir);
-    if (req == A20_FS_IOC_ENABLE_VERITY || req == A20_FS_IOC_MEASURE_VERITY ||
-        req == A20_FS_IOC_READ_VERITY_METADATA) return verity_ioctl(vf, req, arg);
-    if (req == BT_CLONE || req == BT_CLONE_RANGE) return clone_ioctl(vf, req, arg);
-    if (req == BT_SPACE_INFO) {
-        btrfs_space_args_t header;
-        if (copy_from_user(&header, arg, sizeof(header)) < 0) return -EFAULT;
-        // Linux bounds the space-info result buffer to one page.
-        const size_t limit = PAGE_SIZE / sizeof(btrfs_space_info_t);
-        size_t slots = header.slots < limit ? (size_t)header.slots : limit;
-        btrfs_space_info_t *rows = slots ? kcalloc(slots, sizeof(*rows)) : NULL;
-        if (slots && !rows) return -ENOMEM;
+    btrfs_space_args_t header;
+    if (copy_from_user(&header, arg, sizeof(header)) < 0) return -EFAULT;
+    const size_t limit = PAGE_SIZE / sizeof(btrfs_space_info_t);
+    size_t slots = header.slots < limit ? (size_t)header.slots : limit;
+    btrfs_space_info_t *rows = slots ? kcalloc(slots, sizeof(*rows)) : NULL;
+    if (slots && !rows) return -ENOMEM;
+    mutex_lock(&sb->lock);
+    int rc = a20_btrfs_space_info(sb->volume, rows, slots, &header.count);
+    mutex_unlock(&sb->lock);
+    if (!rc && slots && copy_to_user((char *)arg + sizeof(header), rows, header.count * sizeof(*rows)) < 0)
+        rc = -EFAULT;
+    if (!rc && copy_to_user(arg, &header, sizeof(header)) < 0) rc = -EFAULT;
+    kfree(rows);
+    return rc;
+}
+
+static int ioctl_dev_info(btrfs_sb_t *sb, void *arg)
+{
+    btrfs_dev_info_t *info = kcalloc(1, sizeof(*info));
+    if (!info) return -ENOMEM;
+    int rc = -EFAULT;
+    if (copy_from_user(info, arg, offsetof(btrfs_dev_info_t, used)) >= 0) {
+        size_t index;
         mutex_lock(&sb->lock);
-        int rc = a20_btrfs_space_info(sb->volume, rows, slots, &header.count);
+        rc = a20_btrfs_dev_info(sb->volume, info, &index);
+        if (!rc && index < sb->num_devices)
+            strncpy(info->path, sb->devices[index].path, sizeof(info->path) - 1);
         mutex_unlock(&sb->lock);
-        if (!rc && slots && copy_to_user((char *)arg + sizeof(header), rows, header.count * sizeof(*rows)) < 0)
-            rc = -EFAULT;
-        if (!rc && copy_to_user(arg, &header, sizeof(header)) < 0) rc = -EFAULT;
-        kfree(rows);
-        return rc;
+        if (!rc && copy_to_user(arg, info, sizeof(*info)) < 0) rc = -EFAULT;
     }
-    if (req == BT_DEV_INFO) {
-        btrfs_dev_info_t *info = kcalloc(1, sizeof(*info));
-        if (!info) return -ENOMEM;
-        int rc = -EFAULT;
-        if (copy_from_user(info, arg, offsetof(btrfs_dev_info_t, used)) >= 0) {
-            size_t index;
-            mutex_lock(&sb->lock);
-            rc = a20_btrfs_dev_info(sb->volume, info, &index);
-            if (!rc && index < sb->num_devices) {
-                strncpy(info->path, sb->devices[index].path, sizeof(info->path) - 1);
-            }
-            mutex_unlock(&sb->lock);
-            if (!rc && copy_to_user(arg, info, sizeof(*info)) < 0) rc = -EFAULT;
-        }
-        kfree(info);
-        return rc;
+    kfree(info);
+    return rc;
+}
+
+static int ioctl_fs_or_features(btrfs_sb_t *sb, unsigned long req, void *arg)
+{
+    uint64_t flags = 0, out[128] = {0};
+    if (req == BT_FS_INFO && copy_from_user(&flags, (uint8_t *)arg + 48, sizeof(flags)) < 0)
+        return -EFAULT;
+    mutex_lock(&sb->lock);
+    int rc = req == BT_FS_INFO ? a20_btrfs_fs_info(sb->volume, flags, out) :
+                                 a20_btrfs_features(sb->volume, out);
+    mutex_unlock(&sb->lock);
+    if (rc < 0) return rc;
+    return copy_to_user(arg, out, req == BT_FS_INFO ? sizeof(out) : 24) < 0 ? -EFAULT : 0;
+}
+
+static int ioctl_root_info(btrfs_sb_t *sb, vnode_t *dir, unsigned long req, void *arg)
+{
+    btrfs_root_info_t info = {0};
+    mutex_lock(&sb->lock);
+    int rc = a20_btrfs_root_info(sb->volume, dir->ino, &info, req == BT_GETFLAGS);
+    mutex_unlock(&sb->lock);
+    if (rc < 0) return rc;
+    if (req == BT_GETFLAGS) {
+        uint64_t flags = (info.flags & 1) << 1;
+        return copy_to_user(arg, &flags, sizeof(flags)) < 0 ? -EFAULT : 0;
     }
-    if (req == BT_GET_FEATURES || req == BT_FS_INFO) {
-        uint64_t flags = 0, out[128] = {0};
-        if (req == BT_FS_INFO && copy_from_user(&flags, (uint8_t *)arg + 48, sizeof(flags)) < 0)
+    return copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
+}
+
+static int ioctl_receive_fileattr(btrfs_sb_t *sb, vnode_t *dir, task_t *task, void *arg)
+{
+    if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
+    if (dir->fs_readonly || (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY))) return -EROFS;
+    uint64_t flags;
+    if (copy_from_user(&flags, arg, sizeof(flags)) < 0) return -EFAULT;
+    mutex_lock(&dir->write_lock);
+    int rc = dir->type == VFS_FT_REGULAR ? page_cache_writeback_vnode(dir, NULL, NULL) : 0;
+    mutex_lock(&sb->lock);
+    if (!rc && sb->freezing_tree == ((btrfs_node_t *)dir)->tree) rc = -EROFS;
+    if (!rc) rc = a20_btrfs_receive_fileattr(sb->volume, dir->ino, flags,
+                                             proc_has_cap(task, CAP_LINUX_IMMUTABLE), now_seconds());
+    mutex_unlock(&sb->lock);
+    mutex_unlock(&dir->write_lock);
+    return rc;
+}
+
+static int ioctl_device_op(btrfs_sb_t *sb, vnode_t *dir, task_t *task, unsigned long req, void *arg)
+{
+    if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
+    if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
+    uint64_t id = 0, flags = 0;
+    size_t offset = offsetof(btrfs_vol_args_t, name);
+    if (req == BT_RM_DEV_V2) {
+        offset = offsetof(btrfs_vol_args_v2_t, name);
+        if (copy_from_user(&flags, (char *)arg + offsetof(btrfs_vol_args_v2_t, flags), sizeof(flags)) < 0)
             return -EFAULT;
-        mutex_lock(&sb->lock);
-        int rc = req == BT_FS_INFO ? a20_btrfs_fs_info(sb->volume, flags, out) :
-                                    a20_btrfs_features(sb->volume, out);
+        if (flags & ~((uint64_t)BT_DEVICE_SPEC_BY_ID)) return -EOPNOTSUPP;
+    }
+    char path[sizeof(sb->devices[0].path)] = {0};
+    const char *name = (const char *)arg + offset;
+    if (flags & BT_DEVICE_SPEC_BY_ID) {
+        if (copy_from_user(&id, name, sizeof(id)) < 0) return -EFAULT;
+        if (!id) return -ENOENT;
+    } else {
+        long len = user_strnlen(name, sizeof(path));
+        if (len < 0) return len;
+        if ((size_t)len >= sizeof(path)) return -ENAMETOOLONG;
+        if (copy_from_user(path, name, len + 1) < 0) return -EFAULT;
+        if (path[len] || strlen(path) != (size_t)len) return -EINVAL;
+    }
+    if (req != BT_ADD_DEV && !id && !strcmp(path, "cancel")) {
+        uint32_t active = DEVICE_EVACUATING;
+        return __atomic_compare_exchange_n(&sb->device_operation, &active, DEVICE_CANCEL_REQUESTED, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : -ENOTCONN;
+    }
+    uint32_t idle = DEVICE_IDLE, op = req == BT_ADD_DEV ? DEVICE_ADDING : DEVICE_EVACUATING;
+    if (!__atomic_compare_exchange_n(&sb->device_operation, &idle, op, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 8; /* BTRFS_ERROR_DEV_EXCL_RUN_IN_PROGRESS */
+    mutex_lock(&sb->lock);
+    int rc = req == BT_ADD_DEV ? attach_device(sb, dir, path, NULL) : remove_device(sb, dir, id, path);
+    __atomic_store_n(&sb->device_operation, DEVICE_IDLE, __ATOMIC_RELEASE);
+    mutex_unlock(&sb->lock);
+    return rc;
+}
+
+static int ioctl_file_flags(btrfs_sb_t *sb, vnode_t *dir, task_t *task, bool set, void *arg)
+{
+    if (set && dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
+    uint32_t flags = 0;
+    if (set && !vfs_current_owns(dir) && !proc_has_cap(task, CAP_FOWNER)) return -EPERM;
+    if (set && copy_from_user(&flags, arg, sizeof(flags)) < 0) return -EFAULT;
+    mutex_lock(&sb->lock);
+    int rc = a20_btrfs_file_flags(sb->volume, dir->ino, &flags, set,
+                                  proc_has_cap(task, CAP_LINUX_IMMUTABLE), now_seconds());
+    mutex_unlock(&sb->lock);
+    if (!rc && !set && copy_to_user(arg, &flags, sizeof(flags)) < 0) return -EFAULT;
+    return rc;
+}
+
+static int ioctl_set_received(btrfs_sb_t *sb, vnode_t *dir, task_t *task, void *arg)
+{
+    if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
+    if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
+    btrfs_received_t a;
+    if (copy_from_user(&a, arg, sizeof(a)) < 0) return -EFAULT;
+    uint64_t now[2];
+    timekeeping_get_realtime(now);
+    mutex_lock(&sb->lock);
+    int rc = a20_btrfs_receive_info(sb->volume, dir->ino, &a, now[0], now[1]);
+    mutex_unlock(&sb->lock);
+    if (!rc && copy_to_user(arg, &a, sizeof(a)) < 0) rc = -EFAULT;
+    return rc;
+}
+
+static int ioctl_set_root_flags(btrfs_sb_t *sb, vnode_t *dir, task_t *task, void *arg)
+{
+    if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
+    if (!vfs_current_owns(dir) && !proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
+    uint64_t flags;
+    if (copy_from_user(&flags, arg, sizeof(flags)) < 0) return -EFAULT;
+    if (flags & ~2ull) return -EOPNOTSUPP;
+    uint64_t tree = ((btrfs_node_t *)dir)->tree;
+    mutex_lock(&sb->lock);
+    if (sb->freezing_tree) { mutex_unlock(&sb->lock); return -EBUSY; }
+    int rc = 0;
+    if (flags) {
+        for (btrfs_node_t *p = sb->nodes; p; p = p->next)
+            if (p->tree == tree && (p->enabling_verity || p->writers ||
+                (__atomic_load_n(&p->vn.shared_file_maps, __ATOMIC_ACQUIRE) &&
+                 __atomic_load_n(&p->vn.shared_file_write_seen, __ATOMIC_ACQUIRE)))) {
+                mutex_unlock(&sb->lock);
+                return -EBUSY;
+            }
+        sb->freezing_tree = tree;
         mutex_unlock(&sb->lock);
-        if (rc < 0) return rc;
-        return copy_to_user(arg, out, req == BT_FS_INFO ? sizeof(out) : 24) < 0 ? -EFAULT : 0;
-    }
-    if (req == BT_GETINFO || req == BT_GETFLAGS) {
-        btrfs_root_info_t info;
-        memset(&info, 0, sizeof(info));
+        rc = flush_nodes(sb, tree, false);
         mutex_lock(&sb->lock);
-        int rc = a20_btrfs_root_info(sb->volume, dir->ino, &info, req == BT_GETFLAGS);
-        mutex_unlock(&sb->lock);
-        if (rc < 0) return rc;
-        if (req == BT_GETFLAGS) {
-            uint64_t flags = (info.flags & 1) << 1;
-            return copy_to_user(arg, &flags, sizeof(flags)) < 0 ? -EFAULT : 0;
-        }
-        return copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
+        sb->freezing_tree = 0;
     }
-    task_t *task = proc_current();
-    if (!task) return -EPERM;
-    if (req == A20_BTRFS_RECEIVE_FILEATTR) {
-        if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
-        if (dir->fs_readonly || (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY))) return -EROFS;
-        uint64_t flags;
-        if (copy_from_user(&flags, arg, sizeof(flags)) < 0) return -EFAULT;
-        mutex_lock(&dir->write_lock);
-        int rc = dir->type == VFS_FT_REGULAR ? page_cache_writeback_vnode(dir, NULL, NULL) : 0;
+    if (!rc) rc = a20_btrfs_set_root_flags(sb->volume, dir->ino, flags, now_seconds());
+    if (!rc)
+        for (btrfs_node_t *p = sb->nodes; p; p = p->next)
+            if (p->tree == tree) p->vn.fs_readonly = !!flags;
+    mutex_unlock(&sb->lock);
+    return rc;
+}
+
+static int ioctl_quota(btrfs_sb_t *sb, vnode_t *dir, task_t *task, unsigned long req, void *arg)
+{
+    if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
+    uint64_t args[8] = {0};
+    size_t bytes = (req >> 16) & 0x3fff;
+    if (req == BT_RESCAN_STATUS || req == BT_RESCAN_WAIT) {
         mutex_lock(&sb->lock);
-        if (!rc && sb->freezing_tree == ((btrfs_node_t *)dir)->tree) rc = -EROFS;
-        if (!rc) rc = a20_btrfs_receive_fileattr(sb->volume, dir->ino, flags,
-                                                 proc_has_cap(task, CAP_LINUX_IMMUTABLE), now_seconds());
         mutex_unlock(&sb->lock);
-        mutex_unlock(&dir->write_lock);
-        return rc;
+        return (req == BT_RESCAN_STATUS && copy_to_user(arg, args, bytes) < 0) ? -EFAULT : 0;
     }
-    if (req == BT_BALANCE || req == BT_BALANCE_V2 || req == BT_BALANCE_CTL || req == BT_BALANCE_STATUS) {
-        if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
-        return balance_ioctl(sb, dir, req, arg);
+    if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
+    if (copy_from_user(args, arg, bytes) < 0) return -EFAULT;
+    mutex_lock(&sb->lock);
+    int rc = a20_btrfs_quota(sb->volume, dir->ino, req & 255, args, bytes / sizeof(uint64_t));
+    mutex_unlock(&sb->lock);
+    if (!rc && req == BT_QUOTA_CTL) {
+        args[1] = 0;
+        if (copy_to_user(arg, args, bytes) < 0) rc = -EFAULT;
     }
-    if (req == BT_SCRUB || req == BT_SCRUB_CANCEL || req == BT_SCRUB_PROGRESS ||
-        req == A20_SCRUB_STATUS || req == A20_SCRUB_RESUME) {
-        if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
-        return scrub_ioctl(sb, dir, req, arg);
+    return rc;
+}
+
+static int subvol_copy_name(const char *user_name, char name[256], long *len_out)
+{
+    long len = user_strnlen(user_name, 256);
+    if (len < 0) return (int)len;
+    if ((size_t)len >= 256) return -ENAMETOOLONG;
+    if (copy_from_user(name, user_name, len + 1) < 0) return -EFAULT;
+    if (!len || name[len] || strlen(name) != (size_t)len || strchr(name, '/') ||
+        !strcmp(name, ".") || !strcmp(name, "..")) return -EINVAL;
+    *len_out = len;
+    return 0;
+}
+
+static int subvol_open_source(btrfs_sb_t *sb, task_t *task, int64_t fd,
+                              vfile_t **src_out, uint64_t *handle_out)
+{
+    if (fd < 0 || fd > __INT_MAX__) return -EBADF;
+    vfile_t *source = fdtable_get_current_file_ref((int)fd);
+    if (!source) return -EBADF;
+    *src_out = source;
+    vnode_t *vn = source->vnode;
+    if (!vn || vn->ops != &vnode_ops || volume_of(vn) != sb) return -EXDEV;
+    if (vn->type != VFS_FT_DIR) return -ENOTDIR;
+    if (!vfs_current_owns(vn) && !proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
+    *handle_out = vn->ino;
+    return flush_nodes(sb, ((btrfs_node_t *)vn)->tree, false);
+}
+
+static int subvol_copy_inherit(const uint64_t unused[4], uint64_t **inherit_out, size_t *words_out)
+{
+    uint64_t size = unused[0];
+    if (size < sizeof(btrfs_qgroup_inherit_t) || size > PAGE_SIZE || size % sizeof(uint64_t))
+        return -EINVAL;
+    if (unused[1] > (uintptr_t)-1) return -EFAULT;
+    uint64_t *buf = kmalloc(size);
+    if (!buf) return -ENOMEM;
+    if (copy_from_user(buf, (void *)(uintptr_t)unused[1], size) < 0) {
+        kfree(buf);
+        return -EFAULT;
     }
-    if (req == BT_DEV_REPLACE) {
-        if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
-        return replace_ioctl(sb, dir, arg);
+    *inherit_out = buf;
+    *words_out = size / sizeof(uint64_t);
+    return 0;
+}
+
+static int subvol_commit_locked(btrfs_sb_t *sb, vnode_t *dir, task_t *task,
+                                const char *name, long len, bool snap,
+                                bool destroy, uint64_t flags,
+                                uint64_t source_handle, const uint64_t *inherit,
+                                size_t inherit_words)
+{
+    uint8_t uuid[16];
+    if (!destroy) {
+        random_fill(uuid, sizeof(uuid));
+        uuid[6] = (uuid[6] & 15) | 0x40;
+        uuid[8] = (uuid[8] & 63) | 0x80;
     }
-    if (req == BT_ADD_DEV || req == BT_RM_DEV || req == BT_RM_DEV_V2) {
-        if (!userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN)) return -EPERM;
-        if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
-        uint64_t id = 0, flags = 0;
-        size_t offset = offsetof(btrfs_vol_args_t, name);
-        if (req == BT_RM_DEV_V2) {
-            offset = offsetof(btrfs_vol_args_v2_t, name);
-            if (copy_from_user(&flags, (char *)arg + offsetof(btrfs_vol_args_v2_t, flags), sizeof(flags)) < 0)
-                return -EFAULT;
-            if (flags & ~((uint64_t)BT_DEVICE_SPEC_BY_ID)) return -EOPNOTSUPP;
-        }
-        char path[sizeof(sb->devices[0].path)] = {0};
-        const char *name = (const char *)arg + offset;
-        if (flags & BT_DEVICE_SPEC_BY_ID) {
-            if (copy_from_user(&id, name, sizeof(id)) < 0) return -EFAULT;
-            if (!id) return -ENOENT;
-        } else {
-            long len = user_strnlen(name, sizeof(path));
-            if (len < 0) return len;
-            if ((size_t)len >= sizeof(path)) return -ENAMETOOLONG;
-            if (copy_from_user(path, name, len + 1) < 0) return -EFAULT;
-            if (path[len] || strlen(path) != (size_t)len) return -EINVAL;
-        }
-        if (req != BT_ADD_DEV && !id && !strcmp(path, "cancel")) {
-            uint32_t active = DEVICE_EVACUATING;
-            return __atomic_compare_exchange_n(&sb->device_operation, &active, DEVICE_CANCEL_REQUESTED, false,
-                                               __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 0 : -ENOTCONN;
-        }
-        uint32_t idle = DEVICE_IDLE;
-        uint32_t operation = req == BT_ADD_DEV ? DEVICE_ADDING : DEVICE_EVACUATING;
-        if (!__atomic_compare_exchange_n(&sb->device_operation, &idle, operation,
-                                         false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return 8; /* BTRFS_ERROR_DEV_EXCL_RUN_IN_PROGRESS */
-        mutex_lock(&sb->lock);
-        int rc = req == BT_ADD_DEV ? attach_device(sb, dir, path, NULL) : remove_device(sb, dir, id, path);
-        __atomic_store_n(&sb->device_operation, DEVICE_IDLE, __ATOMIC_RELEASE);
-        mutex_unlock(&sb->lock);
-        return rc;
+    int rc;
+    mutex_lock(&sb->lock);
+    if (destroy) {
+        uint64_t target;
+        rc = a20_btrfs_lookup(sb->volume, dir->ino, name, len, &target);
+        if (!rc && find_node(sb, target)) rc = -EBUSY;
+        if (!rc) rc = a20_btrfs_destroy_root(sb->volume, dir->ino, name, len, now_seconds());
+        if (!rc) dir->size -= 2 * len;
+    } else {
+        rc = a20_btrfs_make_root(sb->volume, dir->ino, name, len, source_handle, snap,
+            !!(flags & 2), uuid, task->cred.fsuid, task->cred.fsgid,
+            0777 & ~task->fs.umask, now_seconds(), inherit, inherit_words);
+        if (!rc) dir->size += 2 * len;
     }
-    if ((req == BT_FS_SETFLAGS || req == BT_SETFLAGS || req == BT_SET_RECEIVED) &&
-        dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
-    if (req == BT_FS_GETFLAGS || req == BT_FS_SETFLAGS) {
-        uint32_t flags = 0;
-        bool set = req == BT_FS_SETFLAGS;
-        if (set && !vfs_current_owns(dir) && !proc_has_cap(task, CAP_FOWNER)) return -EPERM;
-        if (set && copy_from_user(&flags, arg, sizeof(flags)) < 0) return -EFAULT;
-        mutex_lock(&sb->lock);
-        int rc = a20_btrfs_file_flags(sb->volume, dir->ino, &flags, set,
-                                     proc_has_cap(task, CAP_LINUX_IMMUTABLE), now_seconds());
-        mutex_unlock(&sb->lock);
-        if (!rc && !set && copy_to_user(arg, &flags, sizeof(flags)) < 0) return -EFAULT;
-        return rc;
-    }
-    if (req == BT_ENCODED_WRITE) {
-        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        return write_encoded(vf, arg);
-    }
-    if (req == BT_SEND) {
-        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        return send_stream(sb, dir, arg);
-    }
-    if (req == BT_SET_RECEIVED) {
-        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        btrfs_received_t a;
-        if (copy_from_user(&a, arg, sizeof(a)) < 0) return -EFAULT;
-        uint64_t now[2];
-        timekeeping_get_realtime(now);
-        mutex_lock(&sb->lock);
-        int rc = a20_btrfs_receive_info(sb->volume, dir->ino, &a, now[0], now[1]);
-        mutex_unlock(&sb->lock);
-        if (!rc && copy_to_user(arg, &a, sizeof(a)) < 0) rc = -EFAULT;
-        return rc;
-    }
-    if (req == BT_SETFLAGS) {
-        if (!vfs_current_owns(dir) && !proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        uint64_t flags;
-        if (copy_from_user(&flags, arg, sizeof(flags)) < 0) return -EFAULT;
-        if (flags & ~2ull) return -EOPNOTSUPP;
-        uint64_t tree = ((btrfs_node_t *)dir)->tree;
-        mutex_lock(&sb->lock);
-        if (sb->freezing_tree) {
-            mutex_unlock(&sb->lock);
-            return -EBUSY;
-        }
-        int rc = 0;
-        if (flags) {
-            for (btrfs_node_t *p = sb->nodes; p; p = p->next)
-                if (p->tree == tree && (p->enabling_verity || p->writers ||
-                    (__atomic_load_n(&p->vn.shared_file_maps, __ATOMIC_ACQUIRE) &&
-                     __atomic_load_n(&p->vn.shared_file_write_seen, __ATOMIC_ACQUIRE)))) {
-                    mutex_unlock(&sb->lock);
-                    return -EBUSY;
-                }
-            /* A new writer must not dirty a vnode after we have flushed it. */
-            sb->freezing_tree = tree;
-            mutex_unlock(&sb->lock);
-            rc = flush_nodes(sb, tree, false);
-            mutex_lock(&sb->lock);
-            sb->freezing_tree = 0;
-        }
-        if (!rc) rc = a20_btrfs_set_root_flags(sb->volume, dir->ino, flags, now_seconds());
-        if (!rc) {
-            for (btrfs_node_t *p = sb->nodes; p; p = p->next)
-                if (p->tree == tree) p->vn.fs_readonly = !!flags;
-        }
-        mutex_unlock(&sb->lock);
-        return rc;
-    }
-    if (req == BT_TREE_SEARCH || req == BT_TREE_SEARCH2) {
-        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        return tree_search(sb, dir->ino, arg, req == BT_TREE_SEARCH2);
-    }
-    switch (req) {
-    case BT_QUOTA_CTL: case BT_QGROUP_ASSIGN: case BT_QGROUP_CREATE:
-    case BT_QGROUP_LIMIT: case BT_QUOTA_RESCAN: case BT_RESCAN_STATUS: case BT_RESCAN_WAIT: {
-        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        uint64_t args[8] = {0};
-        size_t bytes = (req >> 16) & 0x3fff;
-        /* Recounts finish before their transaction releases the mount mutex. */
-        if (req == BT_RESCAN_STATUS || req == BT_RESCAN_WAIT) {
-            mutex_lock(&sb->lock);
-            mutex_unlock(&sb->lock);
-            if (req == BT_RESCAN_STATUS && copy_to_user(arg, args, bytes) < 0) return -EFAULT;
-            return 0;
-        }
-        if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
-        if (copy_from_user(args, arg, bytes) < 0) return -EFAULT;
-        mutex_lock(&sb->lock);
-        int rc = a20_btrfs_quota(sb->volume, dir->ino, req & 255, args, bytes / sizeof(uint64_t));
-        mutex_unlock(&sb->lock);
-        if (!rc && req == BT_QUOTA_CTL) {
-            args[1] = 0;
-            if (copy_to_user(arg, args, bytes) < 0) rc = -EFAULT;
-        }
-        return rc;
-    }
-    }
-    if (req == BT_DEFAULT) {
-        uint64_t id;
-        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
-        if (copy_from_user(&id, arg, sizeof(id)) < 0) return -EFAULT;
-        mutex_lock(&sb->lock);
-        int rc = a20_btrfs_set_default(sb->volume, dir->ino, id);
-        mutex_unlock(&sb->lock);
-        return rc;
-    }
+    mutex_unlock(&sb->lock);
+    if (!rc) vfs_dcache_invalidate(dir, name);
+    return rc;
+}
+
+static int ioctl_subvol_op(btrfs_sb_t *sb, vnode_t *dir, task_t *task, unsigned long req, void *arg)
+{
     bool snap = req == BT_SNAP_CREATE || req == BT_SNAP_CREATE2;
     bool destroy = req == BT_SNAP_DESTROY || req == BT_SNAP_DESTROY2;
-    if (!snap && !destroy && req != BT_VOL_CREATE && req != BT_VOL_CREATE2) return -ENOTTY;
     if (dir->type != VFS_FT_DIR) return -ENOTDIR;
     int rc = vfs_vnode_permission(dir, W_OK | X_OK);
     if (rc < 0) return rc;
@@ -1689,71 +1752,102 @@ static int root_ioctl(vfile_t *vf, unsigned long req, void *arg)
     if (header.flags & ~(destroy ? 0ull : (2ull | BT_QGROUP_INHERIT))) return -EOPNOTSUPP;
     if (dir->mnt && (dir->mnt->flags & VFS_MOUNT_RDONLY)) return -EROFS;
     char name[256];
-    const char *user_name = (const char *)arg + offset;
-    long len = user_strnlen(user_name, sizeof(name));
-    if (len < 0) return len;
-    if ((size_t)len >= sizeof(name)) return -ENAMETOOLONG;
-    if (copy_from_user(name, user_name, len + 1) < 0) return -EFAULT;
-    if (!len || name[len] || strlen(name) != (size_t)len || strchr(name, '/') ||
-        !strcmp(name, ".") || !strcmp(name, "..")) return -EINVAL;
+    long len = 0;
+    rc = subvol_copy_name((const char *)arg + offset, name, &len);
+    if (rc < 0) return rc;
 
     vfile_t *source = NULL;
     uint64_t source_handle = 0;
-    if (snap) {
-        if (header.fd < 0 || header.fd > __INT_MAX__) return -EBADF;
-        source = fdtable_get_current_file_ref((int)header.fd);
-        if (!source) return -EBADF;
-        vnode_t *vn = source->vnode;
-        if (!vn || vn->ops != &vnode_ops || volume_of(vn) != sb) rc = -EXDEV;
-        else if (vn->type != VFS_FT_DIR) rc = -ENOTDIR;
-        else if (!vfs_current_owns(vn) && !proc_has_cap(task, CAP_SYS_ADMIN)) rc = -EPERM;
-        else {
-            source_handle = vn->ino;
-            rc = flush_nodes(sb, ((btrfs_node_t *)vn)->tree, false);
-        }
-    }
-    if (destroy && !rc) {
-        /* Drop cache-owned references before testing for live descriptors. */
-        vfs_dcache_invalidate_all();
-        rc = flush_nodes(sb, 0, true);
-    }
     uint64_t *inherit = NULL;
     size_t inherit_words = 0;
-    if (!rc && (header.flags & BT_QGROUP_INHERIT)) {
-        uint64_t size = header.unused[0];
-        if (size < sizeof(btrfs_qgroup_inherit_t) || size > PAGE_SIZE || size % sizeof(uint64_t))
-            rc = -EINVAL;
-        else if (header.unused[1] > (uintptr_t)-1) rc = -EFAULT;
-        else if (!(inherit = kmalloc(size))) rc = -ENOMEM;
-        else if (copy_from_user(inherit, (void *)(uintptr_t)header.unused[1], size) < 0) rc = -EFAULT;
-        else inherit_words = size / sizeof(uint64_t);
-    }
-    if (rc == 0) {
-        uint8_t uuid[16];
-        if (!destroy) {
-            random_fill(uuid, sizeof(uuid));
-            uuid[6] = (uuid[6] & 15) | 0x40;
-            uuid[8] = (uuid[8] & 63) | 0x80;
-        }
-        mutex_lock(&sb->lock);
-        if (destroy) {
-            uint64_t target;
-            rc = a20_btrfs_lookup(sb->volume, dir->ino, name, len, &target);
-            if (!rc && find_node(sb, target)) rc = -EBUSY;
-            if (!rc) rc = a20_btrfs_destroy_root(sb->volume, dir->ino, name, len, now_seconds());
-            if (!rc) dir->size -= 2 * len;
-        } else {
-            rc = a20_btrfs_make_root(sb->volume, dir->ino, name, len, source_handle, snap,
-                !!(header.flags & 2), uuid, task->cred.fsuid, task->cred.fsgid,
-                0777 & ~task->fs.umask, now_seconds(), inherit, inherit_words);
-            if (!rc) dir->size += 2 * len;
-        }
-        mutex_unlock(&sb->lock);
-        if (!rc) vfs_dcache_invalidate(dir, name);
-    }
+    if (snap) rc = subvol_open_source(sb, task, header.fd, &source, &source_handle);
+    if (destroy && !rc) { vfs_dcache_invalidate_all(); rc = flush_nodes(sb, 0, true); }
+    if (!rc && (header.flags & BT_QGROUP_INHERIT))
+        rc = subvol_copy_inherit(header.unused, &inherit, &inherit_words);
+    if (rc == 0)
+        rc = subvol_commit_locked(sb, dir, task, name, len, snap, destroy,
+                                  header.flags, source_handle, inherit, inherit_words);
     kfree(inherit);
     if (source) vfs_put_file(source);
     return rc;
+}
+
+static int root_ioctl_volume(btrfs_sb_t *sb, vnode_t *dir, task_t *task, unsigned long req, void *arg)
+{
+    switch (req) {
+    case BT_BALANCE: case BT_BALANCE_V2: case BT_BALANCE_CTL: case BT_BALANCE_STATUS:
+        return userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN) ? balance_ioctl(sb, dir, req, arg) : -EPERM;
+    case BT_SCRUB: case BT_SCRUB_CANCEL: case BT_SCRUB_PROGRESS:
+    case A20_SCRUB_STATUS: case A20_SCRUB_RESUME:
+        return userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN) ? scrub_ioctl(sb, dir, req, arg) : -EPERM;
+    case BT_DEV_REPLACE:
+        return userns_capable(task, userns_init_ns(), CAP_SYS_ADMIN) ? replace_ioctl(sb, dir, arg) : -EPERM;
+    case BT_ADD_DEV: case BT_RM_DEV: case BT_RM_DEV_V2:
+        return ioctl_device_op(sb, dir, task, req, arg);
+    case BT_QUOTA_CTL: case BT_QGROUP_ASSIGN: case BT_QGROUP_CREATE:
+    case BT_QGROUP_LIMIT: case BT_QUOTA_RESCAN: case BT_RESCAN_STATUS: case BT_RESCAN_WAIT:
+        return ioctl_quota(sb, dir, task, req, arg);
+    default:
+        return -ENOTTY;
+    }
+}
+
+static int root_ioctl_admin(btrfs_sb_t *sb, vfile_t *vf, task_t *task, unsigned long req, void *arg)
+{
+    vnode_t *dir = vf->vnode;
+    switch (req) {
+    case A20_BTRFS_RECEIVE_FILEATTR: return ioctl_receive_fileattr(sb, dir, task, arg);
+    case BT_FS_GETFLAGS: case BT_FS_SETFLAGS:
+        return ioctl_file_flags(sb, dir, task, req == BT_FS_SETFLAGS, arg);
+    case BT_ENCODED_WRITE:
+        return proc_has_cap(task, CAP_SYS_ADMIN) ? write_encoded(vf, arg) : -EPERM;
+    case BT_SEND:
+        return proc_has_cap(task, CAP_SYS_ADMIN) ? send_stream(sb, dir, arg) : -EPERM;
+    case BT_SET_RECEIVED: return ioctl_set_received(sb, dir, task, arg);
+    case BT_SETFLAGS: return ioctl_set_root_flags(sb, dir, task, arg);
+    case BT_TREE_SEARCH: case BT_TREE_SEARCH2:
+        return proc_has_cap(task, CAP_SYS_ADMIN) ? tree_search(sb, dir->ino, arg, req == BT_TREE_SEARCH2) : -EPERM;
+    case BT_DEFAULT: {
+        uint64_t id;
+        if (!proc_has_cap(task, CAP_SYS_ADMIN)) return -EPERM;
+        if (copy_from_user(&id, arg, sizeof(id)) < 0) return -EFAULT;
+        mutex_lock(&sb->lock);
+        int rc = a20_btrfs_set_default(sb->volume, dir->ino, id);
+        mutex_unlock(&sb->lock);
+        return rc;
+    }
+    case BT_SNAP_CREATE: case BT_SNAP_CREATE2:
+    case BT_SNAP_DESTROY: case BT_SNAP_DESTROY2:
+    case BT_VOL_CREATE: case BT_VOL_CREATE2:
+        return ioctl_subvol_op(sb, dir, task, req, arg);
+    default:
+        return root_ioctl_volume(sb, dir, task, req, arg);
+    }
+}
+
+/* The Linux v1 and v2 create/destroy structures are both 4 KiB. Only copy
+ * the fixed header and a single valid directory component onto the stack. */
+static int root_ioctl(vfile_t *vf, unsigned long req, void *arg)
+{
+    vnode_t *dir = vf->vnode;
+    btrfs_sb_t *sb = volume_of(dir);
+    switch (req) {
+    case A20_FS_IOC_ENABLE_VERITY: case A20_FS_IOC_MEASURE_VERITY:
+    case A20_FS_IOC_READ_VERITY_METADATA:
+        return verity_ioctl(vf, req, arg);
+    case BT_CLONE: case BT_CLONE_RANGE:
+        return clone_ioctl(vf, req, arg);
+    case BT_SPACE_INFO: return ioctl_space_info(sb, arg);
+    case BT_DEV_INFO: return ioctl_dev_info(sb, arg);
+    case BT_GET_FEATURES: case BT_FS_INFO:
+        return ioctl_fs_or_features(sb, req, arg);
+    case BT_GETINFO: case BT_GETFLAGS:
+        return ioctl_root_info(sb, dir, req, arg);
+    default:
+        break;
+    }
+    task_t *task = proc_current();
+    return task ? root_ioctl_admin(sb, vf, task, req, arg) : -EPERM;
 }
 #endif
 
