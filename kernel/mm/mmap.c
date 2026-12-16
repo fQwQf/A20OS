@@ -594,11 +594,13 @@ vaddr_t mm_mmap_vmo_cap_locked(mm_struct_t *mm, vaddr_t addr, size_t len,
 vaddr_t mm_mmap(mm_struct_t *mm, vaddr_t addr, size_t len, int prot, int flags)
 {
     if (!mm) return (vaddr_t)-EINVAL;
-    mm_tlb_invalidate_begin(mm);
+    int need_tlb = (flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(mm);
     uint64_t flags_l = spin_lock_irqsave(&mm->lock);
     vaddr_t r = mm_mmap_locked(mm, addr, len, prot, flags);
     spin_unlock_irqrestore(&mm->lock, flags_l);
-    mm_tlb_invalidate_finish(mm);
+    if (need_tlb) mm_tlb_invalidate_finish(mm);
+    else mm_vma_flush_deferred(mm);
     return r;
 }
 
@@ -626,12 +628,14 @@ vaddr_t mm_mmap_vfile(mm_struct_t *mm, vaddr_t addr, size_t len,
         vfs_put_file(file);
         return (vaddr_t)-EINVAL;
     }
-    mm_tlb_invalidate_begin(mm);
+    int need_tlb = (flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(mm);
     uint64_t flags_l = spin_lock_irqsave(&mm->lock);
     vaddr_t r = mm_mmap_file_locked(mm, addr, len, prot, flags, file,
                                     file_offset);
     spin_unlock_irqrestore(&mm->lock, flags_l);
-    mm_tlb_invalidate_finish(mm);
+    if (need_tlb) mm_tlb_invalidate_finish(mm);
+    else mm_vma_flush_deferred(mm);
     if (mm_addr_is_error(r))
         vfs_put_file(file);
     return r;
@@ -641,12 +645,14 @@ vaddr_t mm_mmap_vmo(mm_struct_t *mm, vaddr_t addr, size_t len,
                     int prot, int flags, struct vmo *vmo, uint64_t vmo_offset)
 {
     if (!mm) return (vaddr_t)-EINVAL;
-    mm_tlb_invalidate_begin(mm);
+    int need_tlb = (flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(mm);
     uint64_t flags_l = spin_lock_irqsave(&mm->lock);
     vaddr_t r = mm_mmap_vmo_locked(mm, addr, len, prot, flags, vmo,
                                    vmo_offset);
     spin_unlock_irqrestore(&mm->lock, flags_l);
-    mm_tlb_invalidate_finish(mm);
+    if (need_tlb) mm_tlb_invalidate_finish(mm);
+    else mm_vma_flush_deferred(mm);
     return r;
 }
 
@@ -657,12 +663,13 @@ vaddr_t mm_mmap_vmo_cap(mm_struct_t *mm, vaddr_t addr, size_t len,
     if (!mm || !vmo || (cap & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) ||
         (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))) return (vaddr_t)-EINVAL;
     if ((uint32_t)prot & ~cap) return (vaddr_t)-EACCES;
-    mm_tlb_invalidate_begin(mm);
+    int need_tlb = (flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(mm);
     uint64_t irq = spin_lock_irqsave(&mm->lock);
     vaddr_t result = mm_mmap_vmo_cap_locked(mm, addr, len, prot, flags, vmo,
                                            offset, cap, NULL);
     spin_unlock_irqrestore(&mm->lock, irq);
-    mm_tlb_invalidate_finish(mm);
-    mm_vma_flush_deferred(mm);
+    if (need_tlb) mm_tlb_invalidate_finish(mm);
+    else mm_vma_flush_deferred(mm);
     return result;
 }

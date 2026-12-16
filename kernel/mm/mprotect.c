@@ -371,14 +371,153 @@ void a20_mprotect_harvest(void *mm_ptr, void *vma_ptr, uintptr_t va,
 #endif
 }
 
+int a20_mprotect_demote_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
+{
+    mm_struct_t *mm = mm_ptr;
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    if (!__atomic_load_n(&mm_huge_install_count, __ATOMIC_RELAXED))
+        return 0;
+    vaddr_t va = (vaddr_t)addr, vend = (vaddr_t)end;
+    while (va < vend) {
+        pte_t *table = mm->pgdir;
+        vaddr_t next = vend;
+        int demoted = 0;
+        for (int level = ARCH_PT_ROOT_LEVEL; level >= 1; level--) {
+            pte_t e = table[arch_pt_vpn(va, level)];
+            size_t sz = (size_t)PAGE_SIZE << (ARCH_PT_BITS * level);
+            vaddr_t step_end = (va & ~(vaddr_t)(sz - 1)) + (vaddr_t)sz;
+            if (!(e & PTE_V)) {
+                next = (step_end > va && step_end < vend) ? step_end : vend;
+                break;
+            }
+            if (arch_pte_is_leaf(e)) {
+                if (mm_demote_huge_page(mm, va) < 0)
+                    return -ENOMEM;
+                demoted = 1;
+                break;
+            }
+            if (level == 1) {
+                next = (step_end > va && step_end < vend) ? step_end : vend;
+                break;
+            }
+            table = arch_pte_to_ptr(e);
+        }
+        if (!demoted)
+            va = next;
+    }
+    return 0;
+#elif !defined(CONFIG_NOMMU)
+    if (!__atomic_load_n(&mm_huge_install_count, __ATOMIC_RELAXED))
+        return 0;
+    vaddr_t va = (vaddr_t)addr, vend = (vaddr_t)end;
+    while (va < vend) {
+        int level = 0;
+        vaddr_t base = 0;
+        size_t size = 0;
+        pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, &base, &size);
+        if (pte && (*pte & PTE_V) && level > 0) {
+            if (mm_demote_huge_page(mm, va) < 0)
+                return -ENOMEM;
+            continue;
+        }
+        vaddr_t next = size ? base + (vaddr_t)size : va + PAGE_SIZE;
+        va = next > va ? next : va + PAGE_SIZE;
+    }
+    return 0;
+#else
+    (void)mm; (void)addr; (void)end;
+    return 0;
+#endif
+}
+
+/* Leaf-table batched permission update: one root-to-leaf walk and one
+ * mm_pt_node_lock per level-0 PT page, with O(1) skipping of absent upper
+ * subtrees. Returns bytes processed, or 0 when the caller must run its scalar
+ * path (huge leaf, private-file COW check, or arch dirty harvest). */
+uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
+                                uint64_t vm_flags, uintptr_t ptef,
+                                int removing_write)
+{
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    mm_struct_t *mm = mm_ptr;
+    vaddr_t va = (vaddr_t)va_in, vend = (vaddr_t)end_in;
+    if (va >= vend)
+        return 0;
+    pte_t *table = mm->pgdir;
+    for (int level = ARCH_PT_ROOT_LEVEL; level >= 1; level--) {
+        pte_t e = table[arch_pt_vpn(va, level)];
+        if (!(e & PTE_V)) {
+            size_t sz = (size_t)PAGE_SIZE << (ARCH_PT_BITS * level);
+            vaddr_t next = (va & ~(vaddr_t)(sz - 1)) + (vaddr_t)sz;
+            if (next <= va || next > vend) next = vend;
+            return (uintptr_t)(next - va);
+        }
+        if (arch_pte_is_leaf(e))
+            return 0;
+        table = arch_pte_to_ptr(e);
+    }
+
+    size_t pt_span = (size_t)PAGE_SIZE << ARCH_PT_BITS;
+    vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
+    vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
+
+    int need_file_cow = (ptef & PTE_W) && (vm_flags & VM_FILE) && !(vm_flags & VM_SHARED);
+#if PTE_D == 0 || PTE_D == PTE_W
+    int need_shared_harvest = removing_write &&
+        ((vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
+         (VM_FILE | VM_SHARED | VM_WRITE));
+#else
+    (void)removing_write;
+    int need_shared_harvest = 0;
+#endif
+    int check_anon_cow = (ptef & PTE_W) && !(vm_flags & (VM_SHARED | VM_VMO));
+
+    vaddr_t dirty_lo = 0, dirty_hi = 0;
+    vaddr_t cur = va;
+    mm_pt_node_lock(table);
+    for (; cur < limit; cur += PAGE_SIZE) {
+        int idx = arch_pt_vpn(cur, 0);
+        pte_t entry = table[idx];
+        if (!(entry & PTE_V)) {
+            (void)mm_pt_refresh_leaf_prot(table, idx, (pte_t)ptef);
+            continue;
+        }
+        if (need_file_cow || need_shared_harvest)
+            break;
+        paddr_t pa = arch_pte_addr(entry);
+        pfn_t pfn = phys_to_pfn(pa);
+        pte_t flags = mm_pte_flags_apply_prot(entry, (pte_t)ptef);
+        if (check_anon_cow && pfn_valid(pfn) &&
+            __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) > 1) {
+            flags &= ~(pte_t)(PTE_W | PTE_D);
+            flags |= PTE_COW;
+        }
+        if ((flags & PTE_X) && !(entry & PTE_X) && pfn_valid(pfn))
+            arch_flush_icache_range(pfn_to_virt(pfn), PAGE_SIZE);
+        pte_t replacement = arch_pte_leaf(pa, flags);
+        if (replacement != entry) {
+            table[idx] = replacement;
+            if (!dirty_hi) dirty_lo = cur;
+            dirty_hi = cur + PAGE_SIZE;
+        }
+        (void)mm_pt_refresh_leaf_prot(table, idx, flags);
+    }
+    mm_pt_node_unlock(table);
+    if (dirty_hi > dirty_lo)
+        mm_tlb_note_change(mm, dirty_lo, (size_t)(dirty_hi - dirty_lo));
+    return (uintptr_t)(cur - va);
+#else
+    (void)mm_ptr; (void)va_in; (void)end_in;
+    (void)vm_flags; (void)ptef; (void)removing_write;
+    return 0;
+#endif
+}
+
 uint32_t a20_mprotect_frame_refs(uint32_t pfn)
 {
     if (!pfn_valid(pfn))
         return 0;
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    uint32_t refs = __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE);
-    spin_unlock_irqrestore(&pfa.lock, flags);
-    return refs;
+    return __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE);
 }
 
 void a20_mprotect_flush_icache(uint32_t pfn)
