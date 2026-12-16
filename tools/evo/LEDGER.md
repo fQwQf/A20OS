@@ -209,6 +209,45 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### `gen-5` — VFS Mount-Table Seqlock, Ramfs O(1) Inodes/Vnode Cache, Lock-Free IPC/FD Fast Paths & Monolith Decomposition
+- **Tag**: `gen-5` (`evo/main`, `evo/gen-5-vfs-path-fd-epoll-futex`)
+- **Theme**: Eliminate global `g_mntns_lock`, `ramfs` O(N) inode scans, and empty-table spinlock acquires on every `open`/`close`/`stat`/`rename`/`futex` hot path, while decomposing top VFS/FS/native-ABI monoliths (including global #1 CC `sys_a20_handle_control`).
+- **Key Changes** (4 commits):
+  1. **VFS lock-free mntns seqlock, atomic mutation/vfile counters, fast dcache/DAC/walk/rename** (`09f54327`): Packed `mutation_count` + `fileop_count` + `FILEOPS_CLOSED` in `mntns_lifecycle.rs` `AtomicU32` (lock-free `mntns_mutation_enter`/`leave`), added per-namespace `table_seq` seqlock in `mount.c`/`mount_state.rs` and lock-free CAS `vfs_mount_vfile_get`/`put`, lock-free empty-bucket check in `dcache.c`, POSIX all-3-class DAC fast path in `stat_perm.c`, canonical-root fast path in `path_walk_state.rs`, and single-parent fast path in `mutate_state.rs` `a20_vfs_rename_flags`.
+  2. **Ramfs O(1) data structures & lock-free stat** (`9c6dcda9`): Replaced O(N) 4,096-entry scans in `kernel/fs/ramfs.c` with 1,024-bucket intrusive inode hash table `g_inum_hash[]`, O(1) intrusive free list `g_inode_free_head`, inline `inode->cached_vn`, hashed directory slots `name_hash`, and lock-free atomic `ramfs_vnode_stat()`.
+  3. **O(1) doubly-linked vfile registry & lock-free empty fast paths** (`cc0be81a`): Doubly-linked `g_vfile_registry` for O(1) unlink in `vfile_free()`, lock-free empty early exit in `fs_locks_release_file()`, `a20_event_*`, `fdtable_notify_replaced_slot()`, self-lookup fast path in `fdtable_lookup_file()`, and lock-free empty-bucket skip in `futex_collect_below()`/`a20_futex_requeue_matching()`.
+  4. **Monolith decomposition & table-driven compaction** (`8b605bf4`): Decomposed global #1 CC `sys_a20_handle_control` (CC **166 → 22**) and table-drove `terminal_{to,from}_native`/`a20_native_vfs_result` (`sys_native_fs.c` → 0 >100 SLOC / 0 CC>25), table-drove `cgroupfs.c` (→ 0 >100 SLOC / 0 CC>25, <1,000 SLOC), refactored `devfs.c` (`devfs_dir_readdir`, `devfs_open_node`, `devfs_lookup`, `devfs_stat`, pulling `devfs.c` below 2,000 SLOC), `vfs/file.c` (below 1,000 SLOC), `vfs.c` (`vfs_fcntl_vfile`), `eventpoll.c` (`eventpoll_ctl`, `eventpoll_wait`), and `fdtable.c` (`fdtable_dup_to_common` → 0 >100 SLOC / 0 CC>25).
+
+| Category | Metric | Gen-4 (`eba684f7`) | Gen-5 (`8b605bf4`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Complexity** | `kernel.sloc` | 450,201 | **450,195** | **-6 (BETTER)** |
+| (Strict Static | `kernel.files_over_1000_sloc` | 89 | **87** | **-2 (BETTER)** |
+| Gate vs `gen-4`) | `kernel.files_over_2000_sloc` | 13 | **12** | **-1 (BETTER)** |
+| | `kernel.fn_over_100_sloc` | 252 | **240** | **-12 (BETTER)** |
+| | `kernel.fn_cc_over_25` | 511 | **498** | **-13 (BETTER)** |
+| | `kernel.max_fn_cc` | 166 (`sys_a20_handle_control`) | **138** | **-28 (-16.9%)** |
+| | `kernel.ffi_extern_c_fns` | 2,337 | **2,336** | **-1 (BETTER)** |
+| | `build.impl_selector_count` | 45 | **45** | **100% preserved** |
+| **Footprint** | `x86_64` `kernel.elf` `file_bytes` / `.text` | 8,632,184 / 5,751,746 B | **8,624,624 / 5,745,666 B** | **-7,560 B / -6,080 B** |
+| (`CONFIG_UBSAN=0`) | `x86_64` `kernel.elf` `.rodata` / `.data` / `.bss` | 1,076,944 / 116,680 / 13,592,424 B | **1,076,608 / 116,808 / 13,694,824 B** | -336 B / +128 B / +102,400 B |
+| **KVM Runtime** | `vfs_bench` wall / `elapsed_ticks` | 0.124 s / 128.53M | **0.105 s / 108.09M** | **1.19× faster** |
+| (Paired `A,B,B,A×2`, | `vfs_bench` `vfs_rename_pair` / `syscall_276` | 24.83 µs / 37.54M | **13.50 µs / 16.82M** | **1.84× / 2.23× faster** |
+| `SMP=4`, | `vfs_bench` `vfs_mixed` / `vfs_unlink` / `mount_umount` | 8.81 / 5.04 / 31.45 µs | **4.75 / 4.54 / 28.64 µs** | **1.86× / 1.11× / 1.10× faster** |
+| `CONFIG_UBSAN=0`, | `vfs_bench` `mntns` cont / `park_lock` wait / `runq` wait | 6 / 2,294 / 860.5 | **0 / 580 / 172.5** | **0 cont / 3.96× / 4.99× lower** |
+| 64/64 PASS) | `procfs_stress` `elapsed_ticks` / `mntns` cont | 111.30M / 165 | **100.82M / 0** | **1.10× faster / 100% lock-free** |
+| | `procfs_stress` `openat` / `close` / `stat` ticks | 51.04M / 12.10M / 18.01M | **44.08M / 10.25M / 15.64M** | **1.16× / 1.18× / 1.15× faster** |
+| | `net_stress` wall / `elapsed_ticks` / `read` / `write` | 0.096 s / 88.78M / 305.9M / 76.6M | **0.085 s / 80.73M / 213.4M / 44.1M** | **1.13× / 1.10× / 1.43× / 1.74×** |
+| | `vfs_concurrency` `mntns` cont / wait / `park_lock` wait | 368 / 3,678.5 / 5,752.5 | **46 / 534.0 / 3,052.5** | **8.0× / 6.89× / 1.88× lower** |
+| | `exec_bench` `exec_best_median_ns` / `futex_stress` ticks | 555.5 µs / 689.53M | **551.6 µs / 685.10M** | **1.01× / 1.01×** |
+
+**Gate Evidence**:
+- Gate 0: `metrics.py --gate-strict` vs `gen-4` (0 regressions; every structural metric strictly better), `make check`, `check-docs`, `check-driver-dma-paths`, `check-x86-drvmod-isa`, `rustc --edition 2021 --test` on `mntns_lifecycle.rs` (6/6), `mount_state.rs` (20/20), `dcache_state.rs` (6/6), `path_walk_state.rs` (6/6), `mutate_state.rs` (5/5), `fdtable_state.rs` (11/11), `eventpoll_state.rs` — **ALL PASS**.
+- Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` dual alternate (`EVENTPOLL_STATE_IMPL=rust`), default `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, `check-{aarch64,riscv64,arm32,riscv32,loongarch64}-bringup` — **ALL PASS**.
+- Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 workloads PASS, 0 UBSAN/panic) — **ALL PASS**.
+- Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`, saved at `tools/evo/baselines/gen-5-runtime-compare-x86_64.json`) — **64/64 PASS** (note: unlocking `mntns` exposed `dcache` lock contention `869 -> 2,237` on `vfs_concurrency` and `tasklist` `27,685` remains #1 on `futex_stress` — both queued as top Gen-6 targets).
+
+---
+
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
