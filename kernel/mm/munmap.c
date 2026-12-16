@@ -36,23 +36,53 @@
  * from the root without allocating, so the teardown path cannot conjure the
  * intermediate levels it is in the middle of destroying. */
 #ifndef CONFIG_NOMMU
-static void mm_munmap_retire_reservation(mm_struct_t *mm, vaddr_t va)
+/* Batch-retire never-faulted anonymous reservations across one leaf table,
+ * skipping absent upper subtrees in O(1). Stops at the first present or swap
+ * entry and returns bytes processed (0 if a huge leaf or non-leaf table). */
+static uintptr_t mm_munmap_retire_run(mm_struct_t *mm, vaddr_t va, vaddr_t vend)
 {
 #if defined(ARCH_HAS_PGTABLE_OPS)
-    pte_t *table = mm_pt_leaf_table(mm->pgdir, va);
-    if (!table || mm_pt_meta_level(mm_pt_meta(table)) != 0)
-        return;
-    int idx = arch_pt_vpn(va, 0);
+    if (va >= vend)
+        return 0;
+    pte_t *table = mm->pgdir;
+    for (int level = ARCH_PT_ROOT_LEVEL; level >= 1; level--) {
+        pte_t e = table[arch_pt_vpn(va, level)];
+        if (!(e & PTE_V)) {
+            size_t sz = (size_t)PAGE_SIZE << (ARCH_PT_BITS * level);
+            vaddr_t next = (va & ~(vaddr_t)(sz - 1)) + (vaddr_t)sz;
+            if (next <= va || next > vend) next = vend;
+            return (uintptr_t)(next - va);
+        }
+        if (arch_pte_is_leaf(e))
+            return 0;
+        table = arch_pte_to_ptr(e);
+    }
+    pt_meta_t *meta = mm_pt_meta(table);
+    if (!meta || meta->level != 0)
+        return 0;
+    size_t pt_span = (size_t)PAGE_SIZE << ARCH_PT_BITS;
+    vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
+    vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
+    vaddr_t cur = va;
     mm_pt_node_lock(table);
-    if (MM_ST_GET_CLASS(mm_pt_peek(table, 0, idx)) == MM_ST_ANON_VIRT)
-        mm_pt_note_absent(table, 0, idx);
+    for (; cur < limit; cur += PAGE_SIZE) {
+        int idx = arch_pt_vpn(cur, 0);
+        pte_t entry = table[idx];
+        if (entry & PTE_V)
+            break;
+#ifdef CONFIG_SWAP
+        if (pte_is_swap(entry))
+            break;
+#endif
+        if (MM_ST_GET_CLASS(mm_pt_peek(table, 0, idx)) == MM_ST_ANON_VIRT)
+            mm_pt_note_absent(table, 0, idx);
+    }
     mm_pt_node_unlock(table);
+    return (uintptr_t)(cur - va);
 #else
-    /* arm32's short-descriptor backend keeps no status marks, so a
-     * never-faulted reservation cannot exist to be retired. */
-    (void)mm;
-    (void)va;
-#endif /* ARCH_HAS_PGTABLE_OPS */
+    (void)mm; (void)va; (void)vend;
+    return 0;
+#endif
 }
 #endif /* CONFIG_NOMMU */
 /*
@@ -354,14 +384,13 @@ void a20_munmap_leaf_probe(void *mm_ptr, uintptr_t va,
         out->pfn = phys_to_pfn(arch_pte_addr(*pte));
 }
 
-void a20_munmap_retire_reservation(void *mm_ptr, uintptr_t va)
+uintptr_t a20_munmap_retire_run(void *mm_ptr, uintptr_t va, uintptr_t end)
 {
 #ifdef CONFIG_NOMMU
-    /* NOMMU keeps no per-PTE status sidecar, so there is no mark to retire. */
-    (void)mm_ptr;
-    (void)va;
+    (void)mm_ptr; (void)va; (void)end;
+    return 0;
 #else
-    mm_munmap_retire_reservation(mm_ptr, va);
+    return mm_munmap_retire_run(mm_ptr, (vaddr_t)va, (vaddr_t)end);
 #endif
 }
 
@@ -653,8 +682,8 @@ static int mm_brk_shrink_pages_locked(mm_struct_t *mm, vaddr_t new_brk_page,
         int mapped = pte && (*pte & PTE_V);
 #endif
         if (!mapped) {
-            mm_munmap_retire_reservation(mm, va);
-            va += PAGE_SIZE;
+            uintptr_t retired = mm_munmap_retire_run(mm, (vaddr_t)va, old_brk_page);
+            va += retired ? retired : PAGE_SIZE;
             continue;
         }
         if (level > 0 && (base < new_brk_page || base + size > old_brk_page)) {

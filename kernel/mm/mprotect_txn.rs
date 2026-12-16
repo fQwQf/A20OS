@@ -121,6 +121,15 @@ unsafe extern "C" {
     fn a20_mprotect_file_writable(vma: *const c_void) -> i32;
     fn a20_mprotect_merge(mm: *mut c_void, vma: *mut c_void, next_va: *mut usize) -> *mut c_void;
     fn a20_mprotect_bits(out: *mut Bits);
+    fn a20_mprotect_demote_range(mm: *mut c_void, addr: usize, end: usize) -> i32;
+    fn a20_mprotect_leaf_run(
+        mm: *mut c_void,
+        va: usize,
+        end: usize,
+        vm_flags: u64,
+        ptef: usize,
+        removing_write: i32,
+    ) -> usize;
     fn a20_mprotect_probe(mm: *const c_void, va: usize, out: *mut Leaf);
     fn a20_mprotect_install(
         mm: *mut c_void,
@@ -227,11 +236,30 @@ unsafe fn protect_record(
     let rend = if rec.end > end { end } else { rec.end };
 
     while va < rend {
+        let run = unsafe {
+            a20_mprotect_leaf_run(
+                mm,
+                va,
+                rend,
+                rec.vm_flags,
+                ptef,
+                i32::from(removing_write),
+            )
+        };
+        if run > 0 {
+            va += run;
+            continue;
+        }
         let mut leaf = Leaf::default();
         unsafe { a20_mprotect_probe(mm, va, &mut leaf) };
         if leaf.present == 0 {
-            unsafe { a20_mprotect_refresh_absent(mm, va, ptef) };
-            va += PAGE_SIZE;
+            if leaf.level == 0 {
+                unsafe { a20_mprotect_refresh_absent(mm, va, ptef) };
+                va += PAGE_SIZE;
+            } else {
+                let next_va = if leaf.size != 0 { leaf.base + leaf.size } else { va + PAGE_SIZE };
+                va = if next_va > va { next_va } else { va + PAGE_SIZE };
+            }
             continue;
         }
         if leaf.level > 0 {
@@ -385,19 +413,8 @@ pub unsafe extern "C" fn a20_mprotect_locked_rust(
     }
 
     // Finish every fallible demotion before changing any access bit.
-    let mut va = addr;
-    while va < end {
-        let mut leaf = Leaf::default();
-        unsafe { a20_mprotect_probe(mm, va, &mut leaf) };
-        if leaf.present != 0 && leaf.level > 0 {
-            if unsafe { mm_demote_huge_page(mm, va) } < 0 {
-                return ENOMEM;
-            }
-            continue;
-        }
-        let step = if leaf.size != 0 { leaf.size } else { PAGE_SIZE };
-        let step = if step < PAGE_SIZE { PAGE_SIZE } else { step };
-        va += step;
+    if unsafe { a20_mprotect_demote_range(mm, addr, end) } < 0 {
+        return ENOMEM;
     }
 
     let mut bits = Bits::default();

@@ -323,6 +323,10 @@ int mm_tlb_unmap_frame_run(mm_struct_t *mm, vaddr_t va, size_t pages)
         mm_rss_sub_clamped(mm, count);
         return count;
     }
+    pte_t *table = mm_pt_leaf_table(mm->pgdir, va);
+    if (!table || mm_pt_meta_level(mm_pt_meta(table)) != 0 ||
+        !(table[arch_pt_vpn(va, 0)] & PTE_V))
+        return 0;
     mm_tlb_frame_run_t *run = kmalloc_atomic(sizeof(*run));
     if (!run)
         return 0;
@@ -412,47 +416,46 @@ static void mm_tlb_flush_local_span(mm_struct_t *mm, uint64_t start,
 
 static int mm_tlb_execute_shootdown(mm_struct_t *mm)
 {
+    if (!mm->tlb_pending)
+        return 0;
+
     /* CPU identity, local flush and per-CPU generation publication form one
      * pinned operation, just as in the single-page shootdown path. */
     preempt_disable();
     int transaction_flushed = 0;
-    uint64_t generation = __atomic_load_n(&mm->tlb_generation, __ATOMIC_RELAXED);
     uint32_t flushed_cpus = 0;
-
-    if (mm->tlb_pending) {
-        generation = __atomic_add_fetch(&mm->tlb_generation, 1, __ATOMIC_RELEASE);
-        if (smp_remote_tlb_flush_supported()) {
-            /* Publish PTE changes before sampling active CPUs. A CPU entering
-             * afterwards flushes locally while switching page tables. */
-            arch_mb();
-            uint32_t targets =
-                __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
-                smp_online_cpu_mask();
-            unsigned current = cpu_current_id();
-            uint64_t start = mm->tlb_start;
-            uint64_t size = mm->tlb_end - mm->tlb_start;
-            if (current < 32 && (targets & (1U << current))) {
-                mm_tlb_flush_local_span(mm, start, size);
-                transaction_flushed = 1;
-                flushed_cpus |= 1U << current;
-                targets &= ~(1U << current);
-            }
-            if (targets) {
-                transaction_flushed = 1;
-                a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
-                             (uint64_t)__builtin_popcount(targets));
-                if (smp_remote_tlb_flush_asid(targets, start, size,
-                                              mm->arch_asid) < 0)
-                    panic("mm: targeted remote TLB flush failed");
-                flushed_cpus |= targets;
-            }
-        } else {
-            /* Keep the pre-Batch-B behavior on architectures or boards without
-             * synchronous targeted shootdown support. */
-            arch_tlb_flush();
+    uint64_t generation = __atomic_add_fetch(&mm->tlb_generation, 1, __ATOMIC_RELEASE);
+    if (smp_remote_tlb_flush_supported()) {
+        /* Publish PTE changes before sampling active CPUs. A CPU entering
+         * afterwards flushes locally while switching page tables. */
+        arch_mb();
+        uint32_t targets =
+            __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
+            smp_online_cpu_mask();
+        unsigned current = cpu_current_id();
+        uint64_t start = mm->tlb_start;
+        uint64_t size = mm->tlb_end - mm->tlb_start;
+        if (current < 32 && (targets & (1U << current))) {
+            mm_tlb_flush_local_span(mm, start, size);
             transaction_flushed = 1;
-            flushed_cpus = smp_online_cpu_mask();
+            flushed_cpus |= 1U << current;
+            targets &= ~(1U << current);
         }
+        if (targets) {
+            transaction_flushed = 1;
+            a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
+                         (uint64_t)__builtin_popcount(targets));
+            if (smp_remote_tlb_flush_asid(targets, start, size,
+                                          mm->arch_asid) < 0)
+                panic("mm: targeted remote TLB flush failed");
+            flushed_cpus |= targets;
+        }
+    } else {
+        /* Keep the pre-Batch-B behavior on architectures or boards without
+         * synchronous targeted shootdown support. */
+        arch_tlb_flush();
+        transaction_flushed = 1;
+        flushed_cpus = smp_online_cpu_mask();
     }
 
     for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++) {
@@ -499,19 +502,26 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
 
     pfn_t inline_frames[MM_TLB_INLINE_FRAMES];
     uint8_t inline_count = 0;
+    mm_tlb_hold_t *hold = NULL;
+    mm_tlb_hold_t *spares = NULL;
 
-    uint64_t flags = spin_lock_irqsave(&mm->lock);
-    mm_tlb_hold_t *hold = mm->tlb_holds;
-    mm_tlb_hold_t *spares = mm->tlb_spares;
-    inline_count = mm->tlb_inline_count;
-    if (inline_count > MM_TLB_INLINE_FRAMES)
-        inline_count = MM_TLB_INLINE_FRAMES;
-    for (uint8_t i = 0; i < inline_count; i++)
-        inline_frames[i] = mm->tlb_inline_frames[i];
-    mm->tlb_inline_count = 0;
-    mm->tlb_holds = NULL;
-    mm->tlb_spares = NULL;
-    spin_unlock_irqrestore(&mm->lock, flags);
+    /* Only the transaction owner (holding mm->tlb_lock) populates tlb_holds,
+     * tlb_spares, and tlb_inline_count; skip mm->lock when all three are empty. */
+    if (__atomic_load_n(&mm->tlb_holds, __ATOMIC_ACQUIRE) ||
+        mm->tlb_spares || mm->tlb_inline_count) {
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        hold = mm->tlb_holds;
+        spares = mm->tlb_spares;
+        inline_count = mm->tlb_inline_count;
+        if (inline_count > MM_TLB_INLINE_FRAMES)
+            inline_count = MM_TLB_INLINE_FRAMES;
+        for (uint8_t i = 0; i < inline_count; i++)
+            inline_frames[i] = mm->tlb_inline_frames[i];
+        mm->tlb_inline_count = 0;
+        mm->tlb_holds = NULL;
+        mm->tlb_spares = NULL;
+        spin_unlock_irqrestore(&mm->lock, flags);
+    }
 
     if (hold || inline_count ||
         __atomic_load_n(&mm->pt_retire, __ATOMIC_ACQUIRE))
