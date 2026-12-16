@@ -118,7 +118,7 @@ void mm_arch_context_set(mm_struct_t *mm, uint32_t asid)
     if (!mm)
         return;
     mm->arch_asid = asid;
-    mm->tlb_generation = 1;
+    mm->tlb_generation = 0;
     memset(mm->tlb_cpu_generation, 0, sizeof(mm->tlb_cpu_generation));
 }
 
@@ -141,6 +141,7 @@ void mm_tlb_invalidate_begin(mm_struct_t *mm)
     if (mm) {
         a20_perf_count(A20_PERF_MM_TLB_TRANSACTIONS);
         mutex_lock(&mm->tlb_lock);
+        __atomic_store_n(&mm->tlb_inflight, 1, __ATOMIC_RELEASE);
         mm->tlb_pending = 0;
         mm->tlb_start = 0;
         mm->tlb_end = 0;
@@ -154,6 +155,13 @@ void mm_tlb_note_change(mm_struct_t *mm, vaddr_t addr, size_t size)
     vaddr_t end = addr + size;
     if (end < addr)
         end = ~(vaddr_t)0;
+    if (mm->tlb_bypass_active) {
+        if (!mm->tlb_bypass_end || addr < mm->tlb_bypass_start)
+            mm->tlb_bypass_start = addr;
+        if (end > mm->tlb_bypass_end)
+            mm->tlb_bypass_end = end;
+        return;
+    }
     if (!mm->tlb_pending) {
         mm->tlb_start = addr;
         mm->tlb_end = end;
@@ -164,6 +172,20 @@ void mm_tlb_note_change(mm_struct_t *mm, vaddr_t addr, size_t size)
         if (end > mm->tlb_end)
             mm->tlb_end = end;
     }
+}
+
+void mm_tlb_invalidate_range(mm_struct_t *mm, vaddr_t addr, size_t size)
+{
+    if (!mm || !size)
+        return;
+    vaddr_t end = addr + size;
+    if (end < addr)
+        end = ~(vaddr_t)0;
+    mm_tlb_invalidate_begin(mm);
+    mm->tlb_start = addr;
+    mm->tlb_end = end;
+    mm->tlb_pending = 1;
+    mm_tlb_invalidate_finish(mm);
 }
 
 void mm_context_enter(mm_struct_t *mm, unsigned cpu)
@@ -378,10 +400,18 @@ static void mm_tlb_flush_local_span(mm_struct_t *mm, uint64_t start,
 static void mm_tlb_publish_generation(mm_struct_t *mm, uint32_t flushed,
                                       uint64_t generation)
 {
-    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++)
-        if (flushed & (1U << cpu))
-            __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
-                             __ATOMIC_RELEASE);
+    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++) {
+        if (!(flushed & (1U << cpu)))
+            continue;
+        uint64_t seen = __atomic_load_n(&mm->tlb_cpu_generation[cpu],
+                                        __ATOMIC_ACQUIRE);
+        while (seen < generation &&
+               !__atomic_compare_exchange_n(&mm->tlb_cpu_generation[cpu],
+                                            &seen, generation, 0,
+                                            __ATOMIC_RELEASE,
+                                            __ATOMIC_ACQUIRE))
+            ;
+    }
 }
 
 static uint32_t mm_tlb_shootdown_remote(mm_struct_t *mm, uint32_t targets,
@@ -501,6 +531,7 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
 
     mm_vma_flush_deferred(mm);
     mm->tlb_pending = 0;
+    __atomic_store_n(&mm->tlb_inflight, 0, __ATOMIC_RELEASE);
     mutex_unlock(&mm->tlb_lock);
 }
 

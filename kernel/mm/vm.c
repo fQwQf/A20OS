@@ -610,8 +610,12 @@ static void mm_fork_init_child_locked(mm_struct_t *child,
 #endif
     child->tlb_pending = 0;
     child->usercopy_flags = 0;
+    child->tlb_inflight = 0;
+    child->tlb_bypass_active = 0;
     child->tlb_start = 0;
     child->tlb_end = 0;
+    child->tlb_bypass_start = 0;
+    child->tlb_bypass_end = 0;
     child->pt_retire = NULL;
     spin_init(&child->pt_retire_lock);
     spin_set_debug(&child->pt_retire_lock, "mm_pt_retire", child);
