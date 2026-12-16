@@ -475,6 +475,35 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### Gen-13 (`gen-13`) — Absent-Range `tlb_lock` Bypass (`mprotect`/`munmap`/`brk`/`MAP_FIXED`), Fresh-MM TLB Flush Elimination, Batched Resident Fault-Around, Single-Lock Exit Parent Wake & `sched_ctl.c` Split
+- **Commits**:
+  1. **Absent-range `tlb_lock` bypass, per-`mm` huge check, fresh-`mm` TLB gen=0 & monotonic CAS** (`c268cc36`, refined in `f88bd522`): Added `tlb_inflight` and `mm->lock`-owned `tlb_bypass_*` fields to `mm_struct_t` (packing flags into existing 2-byte pad); bypassed `mm->tlb_lock` on absent `mm_mprotect()` (with race-safe `mm_tlb_invalidate_range()` fallback if `mm_fault_from_status()` installs a leaf concurrently), absent `mm_munmap()` / `proc_munmap()`, non-shrinking `mm_brk()`, and absent `MAP_FIXED` `proc_mmap()` (resolving file refs outside `mm->lock`); initialized fresh `mm->tlb_generation = 0` in `mm_arch_context_set()` (quarantined ASID/PCID + fresh `pgdir` eliminate redundant first-entry `INVPCID`/`CR3` flushes); switched `mm_tlb_publish_generation()` to monotonic CAS; switched `a20_mprotect_demote_range()` from global `mm_huge_install_count` to per-`mm` `had_huge_mapping` / `tlb_bypass_active`, hoisted `pt_meta_t` lookup in `a20_mprotect_leaf_run()` and `mm_munmap_retire_run()`, and replaced stack zeroing in `munmap_txn.rs` with `MaybeUninit`.
+  2. **Unpublished ELF/destroy TLB bypass & batched resident file fault-around** (`72902ee7`): Skipped `mm_tlb_invalidate_begin/finish` in `elf.c::map_fd_segment_lazy()` for unpublished non-overlapping `mm` and in `vm.c::mm_destroy_impl()` when `refcount == 0 && active_cpus == 0 && pt_readers == 0` via shared `mm_tlb_drain_unpublished()`; added `page_cache_get_resident_run()` (single IRQ-save bracket + lock-free empty-bucket break) and capped `file_fault_around_pages()` at the first already-present PTE in the covering level-0 table.
+  3. **Single-`tasklist_lock` parent wake on process exit** (`e152d212`): Exposed `fs_locks_has_active()` / `vfs_has_process_locks()` (including MCU stubs) and folded `exit_wake_parents_locked()` into the first `tasklist_lock` hold in `exit_parent_bookkeeping()` whenever no active POSIX file locks or hyp-bridge descriptors require unlocked release.
+  4. **Scheduler & dual-ABI test modularization** (`9f2bdd78`): Extracted `kernel/proc/sched_ctl.c` (`sched.c`: `2,615 → 1,847 SLOC`, dropping `files_over_2000_sloc` `8 → 7`, wired into `components/trim.toml` + `components/trim.mk` with 0 makefile SLOC growth); extracted `kernel/fs/dual_abi_handoff_test.c` and deduplicated `kernel/fs/dual_abi_wait_test.c` (`<1,000 SLOC`, dropping `files_over_1000_sloc` `74 → 73`); decomposed `elf_map_fd_vma`, `exit_finish_group_cleanup`, and `mprotect_refresh_absent_meta`.
+- **Static & Structural Deltas (`gen-12` → `gen-13`, `tools/evo/baselines/gen-13-static.json`, strict gate: 0 regressions)**:
+  - `kernel.sloc`: **`448,968 → 448,935 (-33)`**
+  - `kernel.files_over_1000_sloc`: **`74 → 73 (-1)`** (`dual_abi_wait_test.c` `<1,000`)
+  - `kernel.files_over_2000_sloc`: **`8 → 7 (-1)`** (`sched.c` `2,615 → 1,847 SLOC`)
+  - `kernel.fn_over_100_sloc`: **`186 → 181 (-5)`**
+  - `kernel.fn_cc_over_25`: **`449 → 447 (-2)`**
+  - `kernel.max_fn_sloc`: `283 → 283` (SAME); `kernel.max_fn_cc`: `73 → 73` (SAME)
+  - `kernel.ffi_extern_c_fns`: `2,320 → 2,320` (SAME); `build.impl_selector_count`: `45` (100% preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`): `.text`: `6,832,026 → 6,838,322 B`, `.data`: `140,968 → 140,968 B (+0 B)`, `.bss`: `13,707,112 → 13,707,112 B (+0 B)`.
+- **Paired Interleaved KVM A/B Runtime (`gen-12` vs `gen-13`, `SMP=4`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-13-runtime-compare-x86_64.json`)**:
+  - `exec_bench`: **`mm_tlb_converge_flushes` `1,178 → 0` (eliminated)**, **`mm_tlb_transactions` 3.00× lower** (`4,713 → 1,572`), **`page_cache_scan_calls` 1.47× lower** (`169,006 → 115,287`), `exec_that_mean_ns` **1.17× faster** (`566.9 → 484.6 µs`), `exec_best_median_ns` **1.06×** (`506.3 → 477.0 µs`), `exec_that_min_ns` **1.07×** (`458.0 → 427.2 µs`), `munmap` (`sys_215`) **1.30×**.
+  - `procfs_stress`: **`mm_tlb_transactions` 6.95× lower** (`834 → 120`), `mm_tlb_converge_flushes` **7.00× lower** (`7 → 1`), wall **1.24× faster** (`0.105s → 0.085s`), `munmap` (`sys_215`) **1.27×**, `mmap` (`sys_222`) **1.15×**.
+  - `mm_stress`: **`mm_tlb_transactions` 1.40× lower** (`8,945 → 6,380`), `mm_tlb_converge_flushes` **`12 → 0`**, **`park_lock` wait 1.61× lower** (`7,590 → 4,704`, cont `801 → 598`), **`runq` wait 1.65× lower** (`7,717 → 4,676`, cont `570 → 478`).
+  - `futex_stress`: **`tasklist` wait 1.88× lower** (`12,758 → 6,779`, cont `46 → 28`), `mm_tlb_transactions` **1.86× lower** (`197 → 106`), `mm_tlb_converge_flushes` **5.44× lower** (`117 → 22`), `mm_fork_ticks` **1.19× faster**.
+  - `vfs_bench`: wall **1.32× faster** (`0.083s → 0.063s`), `vfs_mixed` **1.12×**, `vfs_create` **1.09×**, `mm_tlb_transactions` **2.67× lower** (`8 → 3`), `mm_tlb_converge_flushes` **`3 → 0`**.
+  - `vfs_concurrency` / `net_stress`: `mm_tlb_transactions` **2.33×** (`14 → 6`) / **1.77×** (`46 → 26`) lower; `net_stress` `runq` wait **1.97× lower** (`315 → 160`).
+- **Gate Results**:
+  - Gate 0: `--gate-strict` vs `gen-12` (0 regressions), `test_eevdf_empty_queue` + `test_task_exit_host` (5/5) + `make check check-docs check-driver-dma-paths check-x86-drvmod-isa check-trim-registry` — **ALL PASS**.
+  - Gate 1: Dual C/Rust alternate build (`FDTABLE_STATE_IMPL=c MUTEX_STATE_IMPL=rust WAIT_QUEUE_IMPL=rust RW_MUTEX_IMPL=rust COMPLETION_IMPL=rust`), `CONFIG_DUAL_ABI_WAIT_TEST=1` build, MCU `armv7m` (`PROFILE=mcu MCU_SHARED_KERNEL=1`), `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, all 6 CI kernel arches (`riscv64`, `loongarch64`, `aarch64`, `x86_64`, `arm32`, `riscv32`) — **ALL PASS**.
+  - Gate 2 & 3: `smoke-x86_64`, UBSAN SMP=4 KVM 8/8 PASS (+ refined 5/5 PASS), paired interleaved KVM A/B 64/64 PASS — **ALL PASS**.
+
+---
+
 ## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
 
 ### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
