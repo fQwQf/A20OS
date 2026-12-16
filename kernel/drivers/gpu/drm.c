@@ -3592,75 +3592,84 @@ static bool drm_is_syncobj_ioctl(unsigned long req)
     return (nr >= 0xbf && nr <= 0xc5) || (nr >= 0xca && nr <= 0xcd);
 }
 
-static int drm_syncobj_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
+static void drm_syncobj_put_array(drm_syncobj_t **objs, uint32_t count)
 {
-    unsigned long nr = DRM_IOC_NR(req);
+    if (!objs)
+        return;
+    for (uint32_t i = 0; i < count; i++)
+        drm_syncobj_put(objs[i]);
+    kfree(objs);
+}
 
-    switch (nr) {
-    case 0xbf: { /* DRM_IOCTL_SYNCOBJ_CREATE */
-        struct drm_syncobj_create sc;
-        int rc = drm_ioctl_copy_in(&sc, sizeof(sc), arg, req);
-        if (rc < 0)
-            return rc;
-        if (sc.flags & ~DRM_SYNCOBJ_CREATE_SIGNALED)
-            return -EINVAL;
-        drm_syncobj_t *so = drm_syncobj_create_obj((sc.flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0);
-        if (!so)
-            return -ENOMEM;
-        uint32_t h = 0;
-        rc = drm_syncobj_insert(ctx, so, &h);
-        drm_syncobj_put(so);
-        if (rc < 0)
-            return rc;
-        sc.handle = h;
-        rc = drm_ioctl_copy_out(arg, &sc, sizeof(sc), req);
-        if (rc < 0) {
-            (void)drm_syncobj_remove(ctx, h);
-            return rc;
-        }
-        return 0;
+static int drm_syncobj_resolve_array(drm_context_t *ctx, uint64_t handles_ptr,
+                                     uint32_t count, drm_syncobj_t ***out_objs)
+{
+    uint32_t *handles = kmalloc((size_t)count * sizeof(uint32_t));
+    drm_syncobj_t **objs = kmalloc((size_t)count * sizeof(*objs));
+    if (!handles || !objs) {
+        kfree(handles);
+        kfree(objs);
+        return -ENOMEM;
     }
-
-    case 0xc0: { /* DRM_IOCTL_SYNCOBJ_DESTROY */
-        struct drm_syncobj_destroy sd;
-        int rc = drm_ioctl_copy_in(&sd, sizeof(sd), arg, req);
-        if (rc < 0)
-            return rc;
-        if (sd.pad != 0)
-            return -EINVAL;
-        return drm_syncobj_remove(ctx, sd.handle);
+    if (copy_from_user(handles, (const void *)(uintptr_t)handles_ptr,
+                       (size_t)count * sizeof(uint32_t)) < 0) {
+        kfree(handles);
+        kfree(objs);
+        return -EFAULT;
     }
-
-    case 0xc1: { /* DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD */
-        struct drm_syncobj_handle sh;
-        int rc = drm_ioctl_copy_in(&sh, sizeof(sh), arg, req);
-        if (rc < 0)
-            return rc;
-        if (sh.pad != 0 || (sh.flags & ~DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
-            return -EINVAL;
-        drm_syncobj_t *so = drm_syncobj_lookup_get(ctx, sh.handle);
-        if (!so)
+    for (uint32_t i = 0; i < count; i++) {
+        objs[i] = drm_syncobj_lookup_get(ctx, handles[i]);
+        if (!objs[i]) {
+            drm_syncobj_put_array(objs, i);
+            kfree(handles);
             return -ENOENT;
-        if (sh.flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE) {
-            uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
-            bool ready = (sh.point == 0)
-                             ? (so->has_fence != 0 && so->signaled != 0)
-                             : (so->has_fence != 0 && so->timeline_point >= sh.point);
-            spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
-            drm_syncobj_put(so);
-            if (!ready)
-                return -EINVAL;
-            int sfd = sync_file_create_completed("drm-syncobj");
-            if (sfd < 0)
-                return sfd;
-            sh.fd = sfd;
-            rc = drm_ioctl_copy_out(arg, &sh, sizeof(sh), req);
-            if (rc < 0) {
-                (void)fdtable_close_current(sfd);
-                return rc;
-            }
-            return 0;
         }
+    }
+    kfree(handles);
+    *out_objs = objs;
+    return 0;
+}
+
+static int drm_syncobj_create_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
+{
+    struct drm_syncobj_create sc;
+    int rc = drm_ioctl_copy_in(&sc, sizeof(sc), arg, req);
+    if (rc < 0) return rc;
+    if (sc.flags & ~DRM_SYNCOBJ_CREATE_SIGNALED)
+        return -EINVAL;
+    drm_syncobj_t *so = drm_syncobj_create_obj((sc.flags & DRM_SYNCOBJ_CREATE_SIGNALED) != 0);
+    if (!so) return -ENOMEM;
+    uint32_t h = 0;
+    rc = drm_syncobj_insert(ctx, so, &h);
+    drm_syncobj_put(so);
+    if (rc < 0) return rc;
+    sc.handle = h;
+    rc = drm_ioctl_copy_out(arg, &sc, sizeof(sc), req);
+    if (rc < 0)
+        (void)drm_syncobj_remove(ctx, h);
+    return rc;
+}
+
+static int drm_syncobj_handle_to_fd_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
+{
+    struct drm_syncobj_handle sh;
+    int rc = drm_ioctl_copy_in(&sh, sizeof(sh), arg, req);
+    if (rc < 0) return rc;
+    if (sh.pad != 0 || (sh.flags & ~DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
+        return -EINVAL;
+    drm_syncobj_t *so = drm_syncobj_lookup_get(ctx, sh.handle);
+    if (!so) return -ENOENT;
+
+    int fd;
+    if (sh.flags & DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE) {
+        uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
+        bool ready = so->has_fence != 0 &&
+                     (sh.point == 0 ? so->signaled != 0 : so->timeline_point >= sh.point);
+        spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+        drm_syncobj_put(so);
+        if (!ready) return -EINVAL;
+        fd = sync_file_create_completed("drm-syncobj");
+    } else {
         if (sh.point != 0) {
             drm_syncobj_put(so);
             return -EINVAL;
@@ -3675,304 +3684,247 @@ static int drm_syncobj_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
         vf->priv = so; /* transfers our ref to vf */
         strcpy(vf->path, "anon_inode:[drm_syncobj]");
         vfile_ref_init(vf, 1);
-        int fd = anonfd_install_vfile(vf, O_CLOEXEC);
-        if (fd < 0)
-            return fd;
-        sh.fd = fd;
-        rc = drm_ioctl_copy_out(arg, &sh, sizeof(sh), req);
-        if (rc < 0) {
-            (void)fdtable_close_current(fd);
-            return rc;
-        }
-        return 0;
+        fd = anonfd_install_vfile(vf, O_CLOEXEC);
     }
+    if (fd < 0) return fd;
+    sh.fd = fd;
+    rc = drm_ioctl_copy_out(arg, &sh, sizeof(sh), req);
+    if (rc < 0)
+        (void)fdtable_close_current(fd);
+    return rc;
+}
 
-    case 0xc2: { /* DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE */
-        struct drm_syncobj_handle sh;
-        int rc = drm_ioctl_copy_in(&sh, sizeof(sh), arg, req);
-        if (rc < 0)
-            return rc;
-        if (sh.pad != 0 || (sh.flags & ~DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE))
-            return -EINVAL;
-        if (sh.flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) {
-            drm_syncobj_t *so = drm_syncobj_lookup_get(ctx, sh.handle);
-            if (!so)
-                return -ENOENT;
-            rc = sync_file_wait_completed(sh.fd);
-            if (rc < 0) {
-                drm_syncobj_put(so);
-                return rc;
-            }
-            uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
-            so->has_fence = 1;
-            so->signaled = 1;
-            if (sh.point > so->timeline_point)
-                so->timeline_point = sh.point;
-            drm_syncobj_latch_waiters_locked(so);
-            spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
-            wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
+static int drm_syncobj_fd_to_handle_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
+{
+    struct drm_syncobj_handle sh;
+    int rc = drm_ioctl_copy_in(&sh, sizeof(sh), arg, req);
+    if (rc < 0) return rc;
+    if (sh.pad != 0 || (sh.flags & ~DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE))
+        return -EINVAL;
+
+    if (sh.flags & DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) {
+        drm_syncobj_t *so = drm_syncobj_lookup_get(ctx, sh.handle);
+        if (!so) return -ENOENT;
+        rc = sync_file_wait_completed(sh.fd);
+        if (rc < 0) {
             drm_syncobj_put(so);
-            return 0;
+            return rc;
         }
-        if (sh.point != 0)
-            return -EINVAL;
-        vfile_t *vf = fdtable_get_current_file_ref(sh.fd);
-        if (!vf)
-            return -EBADF;
-        if (vf->ops != &g_drm_syncobj_file_ops || !vf->priv) {
-            vfs_put_file(vf);
-            return -EINVAL;
-        }
-        drm_syncobj_t *so = (drm_syncobj_t *)vf->priv;
-        uint32_t h = 0;
-        rc = drm_syncobj_insert(ctx, so, &h);
+        uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
+        so->has_fence = 1;
+        so->signaled = 1;
+        if (sh.point > so->timeline_point)
+            so->timeline_point = sh.point;
+        drm_syncobj_latch_waiters_locked(so);
+        spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+        wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
+        drm_syncobj_put(so);
+        return 0;
+    }
+
+    if (sh.point != 0) return -EINVAL;
+    vfile_t *vf = fdtable_get_current_file_ref(sh.fd);
+    if (!vf) return -EBADF;
+    if (vf->ops != &g_drm_syncobj_file_ops || !vf->priv) {
         vfs_put_file(vf);
-        if (rc < 0)
-            return rc;
-        sh.handle = h;
-        rc = drm_ioctl_copy_out(arg, &sh, sizeof(sh), req);
-        if (rc < 0) {
-            (void)drm_syncobj_remove(ctx, h);
-            return rc;
-        }
-        return 0;
+        return -EINVAL;
     }
+    uint32_t h = 0;
+    rc = drm_syncobj_insert(ctx, (drm_syncobj_t *)vf->priv, &h);
+    vfs_put_file(vf);
+    if (rc < 0) return rc;
+    sh.handle = h;
+    rc = drm_ioctl_copy_out(arg, &sh, sizeof(sh), req);
+    if (rc < 0)
+        (void)drm_syncobj_remove(ctx, h);
+    return rc;
+}
 
-    case 0xc3: { /* DRM_IOCTL_SYNCOBJ_WAIT */
-        struct drm_syncobj_wait sw;
-        int rc = drm_ioctl_copy_in(&sw, sizeof(sw), arg, req);
-        if (rc < 0)
-            return rc;
-        if (sw.pad != 0)
-            return -EINVAL;
-        uint32_t first = 0;
-        rc = drm_syncobj_wait_common(ctx, sw.handles, 0, sw.count_handles,
-                                     sw.flags, sw.timeout_nsec, &first);
-        if (rc < 0)
-            return rc;
-        sw.first_signaled = first;
-        return drm_ioctl_copy_out(arg, &sw, sizeof(sw), req);
-    }
+static int drm_syncobj_array_ioctl(drm_context_t *ctx, unsigned long nr,
+                                   unsigned long req, void *arg)
+{
+    struct drm_syncobj_array sa;
+    int rc = drm_ioctl_copy_in(&sa, sizeof(sa), arg, req);
+    if (rc < 0) return rc;
+    if (sa.pad != 0 || sa.count_handles > DRM_SYNCOBJ_MAX_HANDLES)
+        return -EINVAL;
+    if (sa.count_handles == 0) return 0;
+    if (!sa.handles) return -EFAULT;
 
-    case 0xc4: /* DRM_IOCTL_SYNCOBJ_RESET */
-    case 0xc5: { /* DRM_IOCTL_SYNCOBJ_SIGNAL */
-        struct drm_syncobj_array sa;
-        int rc = drm_ioctl_copy_in(&sa, sizeof(sa), arg, req);
-        if (rc < 0)
-            return rc;
-        if (sa.pad != 0)
-            return -EINVAL;
-        if (sa.count_handles == 0)
-            return 0;
-        if (sa.count_handles > DRM_SYNCOBJ_MAX_HANDLES)
-            return -EINVAL;
-        if (!sa.handles)
-            return -EFAULT;
-        uint32_t *handles = kmalloc((size_t)sa.count_handles * sizeof(uint32_t));
-        drm_syncobj_t **objs = kmalloc((size_t)sa.count_handles * sizeof(*objs));
-        if (!handles || !objs) {
-            kfree(handles);
-            kfree(objs);
-            return -ENOMEM;
-        }
-        if (copy_from_user(handles, (const void *)(uintptr_t)sa.handles,
-                           (size_t)sa.count_handles * sizeof(uint32_t)) < 0) {
-            kfree(handles);
-            kfree(objs);
-            return -EFAULT;
-        }
-        uint32_t resolved = 0;
-        for (uint32_t i = 0; i < sa.count_handles; i++) {
-            objs[i] = drm_syncobj_lookup_get(ctx, handles[i]);
-            if (!objs[i]) {
-                for (uint32_t j = 0; j < resolved; j++)
-                    drm_syncobj_put(objs[j]);
-                kfree(handles);
-                kfree(objs);
-                return -ENOENT;
-            }
-            resolved++;
-        }
-        uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
-        for (uint32_t i = 0; i < resolved; i++) {
-            if (nr == 0xc4) {
-                objs[i]->has_fence = 0;
-                objs[i]->signaled = 0;
-                objs[i]->timeline_point = 0;
-            } else {
-                objs[i]->has_fence = 1;
-                objs[i]->signaled = 1;
-                drm_syncobj_latch_waiters_locked(objs[i]);
-            }
-        }
-        spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
-        if (nr == 0xc5)
-            wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
-        for (uint32_t i = 0; i < resolved; i++)
-            drm_syncobj_put(objs[i]);
-        kfree(handles);
-        kfree(objs);
-        return 0;
-    }
+    drm_syncobj_t **objs = NULL;
+    rc = drm_syncobj_resolve_array(ctx, sa.handles, sa.count_handles, &objs);
+    if (rc < 0) return rc;
 
-    case 0xca: { /* DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT */
-        struct drm_syncobj_timeline_wait tw;
-        int rc = drm_ioctl_copy_in(&tw, sizeof(tw), arg, req);
-        if (rc < 0)
-            return rc;
-        if (tw.pad != 0)
-            return -EINVAL;
-        if (tw.count_handles > 0 && !tw.points)
-            return -EFAULT;
-        uint32_t first = 0;
-        rc = drm_syncobj_wait_common(ctx, tw.handles, tw.points, tw.count_handles,
-                                     tw.flags, tw.timeout_nsec, &first);
-        if (rc < 0)
-            return rc;
-        tw.first_signaled = first;
-        return drm_ioctl_copy_out(arg, &tw, sizeof(tw), req);
-    }
-
-    case 0xcb: /* DRM_IOCTL_SYNCOBJ_QUERY */
-    case 0xcd: { /* DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL */
-        struct drm_syncobj_timeline_array ta;
-        int rc = drm_ioctl_copy_in(&ta, sizeof(ta), arg, req);
-        if (rc < 0)
-            return rc;
-        if (nr == 0xcb && (ta.flags & ~DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED))
-            return -EINVAL;
-        if (nr == 0xcd && ta.flags != 0)
-            return -EINVAL;
-        if (ta.count_handles == 0)
-            return 0;
-        if (ta.count_handles > DRM_SYNCOBJ_MAX_HANDLES)
-            return -EINVAL;
-        if (!ta.handles || !ta.points)
-            return -EFAULT;
-        uint32_t *handles = kmalloc((size_t)ta.count_handles * sizeof(uint32_t));
-        uint64_t *points = kmalloc((size_t)ta.count_handles * sizeof(uint64_t));
-        drm_syncobj_t **objs = kmalloc((size_t)ta.count_handles * sizeof(*objs));
-        if (!handles || !points || !objs) {
-            kfree(handles);
-            kfree(points);
-            kfree(objs);
-            return -ENOMEM;
-        }
-        if (copy_from_user(handles, (const void *)(uintptr_t)ta.handles,
-                           (size_t)ta.count_handles * sizeof(uint32_t)) < 0 ||
-            (nr == 0xcd && copy_from_user(points, (const void *)(uintptr_t)ta.points,
-                                          (size_t)ta.count_handles * sizeof(uint64_t)) < 0)) {
-            kfree(handles);
-            kfree(points);
-            kfree(objs);
-            return -EFAULT;
-        }
-        uint32_t resolved = 0;
-        for (uint32_t i = 0; i < ta.count_handles; i++) {
-            objs[i] = drm_syncobj_lookup_get(ctx, handles[i]);
-            if (!objs[i]) {
-                for (uint32_t j = 0; j < resolved; j++)
-                    drm_syncobj_put(objs[j]);
-                kfree(handles);
-                kfree(points);
-                kfree(objs);
-                return -ENOENT;
-            }
-            resolved++;
-        }
-        uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
-        if (nr == 0xcb) {
-            for (uint32_t i = 0; i < resolved; i++)
-                points[i] = objs[i]->has_fence ? objs[i]->timeline_point : 0;
+    uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
+    for (uint32_t i = 0; i < sa.count_handles; i++) {
+        if (nr == 0xc4) {
+            objs[i]->has_fence = 0;
+            objs[i]->signaled = 0;
+            objs[i]->timeline_point = 0;
         } else {
-            for (uint32_t i = 0; i < resolved; i++) {
-                objs[i]->has_fence = 1;
-                objs[i]->signaled = 1;
-                if (points[i] > objs[i]->timeline_point)
-                    objs[i]->timeline_point = points[i];
-                drm_syncobj_latch_waiters_locked(objs[i]);
-            }
+            objs[i]->has_fence = 1;
+            objs[i]->signaled = 1;
+            drm_syncobj_latch_waiters_locked(objs[i]);
         }
-        spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
-        if (nr == 0xcd)
-            wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
-        rc = 0;
-        if (nr == 0xcb) {
-            if (copy_to_user((void *)(uintptr_t)ta.points, points,
-                             (size_t)resolved * sizeof(uint64_t)) < 0)
-                rc = -EFAULT;
-        }
-        for (uint32_t i = 0; i < resolved; i++)
-            drm_syncobj_put(objs[i]);
-        kfree(handles);
+    }
+    spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+    if (nr == 0xc5)
+        wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
+    drm_syncobj_put_array(objs, sa.count_handles);
+    return 0;
+}
+
+static int drm_syncobj_timeline_array_ioctl(drm_context_t *ctx, unsigned long nr,
+                                            unsigned long req, void *arg)
+{
+    struct drm_syncobj_timeline_array ta;
+    int rc = drm_ioctl_copy_in(&ta, sizeof(ta), arg, req);
+    if (rc < 0) return rc;
+    if ((nr == 0xcb && (ta.flags & ~DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED)) ||
+        (nr == 0xcd && ta.flags != 0) ||
+        ta.count_handles > DRM_SYNCOBJ_MAX_HANDLES)
+        return -EINVAL;
+    if (ta.count_handles == 0) return 0;
+    if (!ta.handles || !ta.points) return -EFAULT;
+
+    uint64_t *points = kmalloc((size_t)ta.count_handles * sizeof(uint64_t));
+    if (!points) return -ENOMEM;
+    if (nr == 0xcd &&
+        copy_from_user(points, (const void *)(uintptr_t)ta.points,
+                       (size_t)ta.count_handles * sizeof(uint64_t)) < 0) {
         kfree(points);
-        kfree(objs);
+        return -EFAULT;
+    }
+
+    drm_syncobj_t **objs = NULL;
+    rc = drm_syncobj_resolve_array(ctx, ta.handles, ta.count_handles, &objs);
+    if (rc < 0) {
+        kfree(points);
         return rc;
     }
 
-    case 0xcc: { /* DRM_IOCTL_SYNCOBJ_TRANSFER */
-        struct drm_syncobj_transfer tr;
-        int rc = drm_ioctl_copy_in(&tr, sizeof(tr), arg, req);
-        if (rc < 0)
-            return rc;
-        if (tr.pad != 0 || (tr.flags & ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))
-            return -EINVAL;
-        drm_syncobj_t *src = drm_syncobj_lookup_get(ctx, tr.src_handle);
-        if (!src)
-            return -ENOENT;
-        drm_syncobj_t *dst = drm_syncobj_lookup_get(ctx, tr.dst_handle);
-        if (!dst) {
-            drm_syncobj_put(src);
-            return -ENOENT;
+    uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
+    if (nr == 0xcb) {
+        for (uint32_t i = 0; i < ta.count_handles; i++)
+            points[i] = objs[i]->has_fence ? objs[i]->timeline_point : 0;
+    } else {
+        for (uint32_t i = 0; i < ta.count_handles; i++) {
+            objs[i]->has_fence = 1;
+            objs[i]->signaled = 1;
+            if (points[i] > objs[i]->timeline_point)
+                objs[i]->timeline_point = points[i];
+            drm_syncobj_latch_waiters_locked(objs[i]);
         }
-        /* Reject unavailable source points with -EINVAL unless WAIT_FOR_SUBMIT
-         * requests blocking until the source fence/point is materialized.
-         * When WAIT_FOR_SUBMIT resolves the source dependency via the latched
-         * waiter, transfer that resolved state directly even if a concurrent
-         * consumer resets src immediately after signal. */
-        bool waited_resolved = false;
-        if (tr.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) {
-            uint64_t pt = tr.src_point;
-            /* Bind infinite WAIT_FOR_SUBMIT transfer waits to the issuing
-             * device so removing ctx->device cancels with -ENODEV instead of
-             * stranding the caller, while peer-device waits stay unaffected. */
-            rc = drm_syncobj_wait_objs(&src, &pt, 1,
-                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
-                                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-                                       0, true, ctx->device, NULL);
-            if (rc < 0) {
-                drm_syncobj_put(dst);
-                drm_syncobj_put(src);
-                return rc;
-            }
-            waited_resolved = true;
-        }
-        uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
-        if (!waited_resolved) {
-            bool src_ready = (tr.src_point == 0)
-                                 ? (src->has_fence != 0 && src->signaled != 0)
-                                 : (src->has_fence != 0 && src->timeline_point >= tr.src_point);
-            if (!src_ready) {
-                spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
-                drm_syncobj_put(dst);
-                drm_syncobj_put(src);
-                return -EINVAL;
-            }
-        }
-        dst->has_fence = 1;
-        dst->signaled = 1;
-        if (tr.dst_point > 0 && tr.dst_point > dst->timeline_point)
-            dst->timeline_point = tr.dst_point;
-        drm_syncobj_latch_waiters_locked(dst);
-        spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+    }
+    spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+    if (nr == 0xcd)
         wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
-        drm_syncobj_put(dst);
+    if (nr == 0xcb &&
+        copy_to_user((void *)(uintptr_t)ta.points, points,
+                     (size_t)ta.count_handles * sizeof(uint64_t)) < 0)
+        rc = -EFAULT;
+    drm_syncobj_put_array(objs, ta.count_handles);
+    kfree(points);
+    return rc;
+}
+
+static int drm_syncobj_transfer_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
+{
+    struct drm_syncobj_transfer tr;
+    int rc = drm_ioctl_copy_in(&tr, sizeof(tr), arg, req);
+    if (rc < 0) return rc;
+    if (tr.pad != 0 || (tr.flags & ~DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))
+        return -EINVAL;
+    drm_syncobj_t *src = drm_syncobj_lookup_get(ctx, tr.src_handle);
+    if (!src) return -ENOENT;
+    drm_syncobj_t *dst = drm_syncobj_lookup_get(ctx, tr.dst_handle);
+    if (!dst) {
         drm_syncobj_put(src);
-        return 0;
+        return -ENOENT;
     }
 
-    default:
-        return -EINVAL;
+    bool waited_resolved = false;
+    if (tr.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) {
+        uint64_t pt = tr.src_point;
+        rc = drm_syncobj_wait_objs(&src, &pt, 1,
+                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                                   0, true, ctx->device, NULL);
+        if (rc < 0) {
+            drm_syncobj_put(dst);
+            drm_syncobj_put(src);
+            return rc;
+        }
+        waited_resolved = true;
+    }
+    uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
+    if (!waited_resolved) {
+        bool src_ready = src->has_fence != 0 &&
+                         (tr.src_point == 0 ? src->signaled != 0
+                                            : src->timeline_point >= tr.src_point);
+        if (!src_ready) {
+            spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+            drm_syncobj_put(dst);
+            drm_syncobj_put(src);
+            return -EINVAL;
+        }
+    }
+    dst->has_fence = 1;
+    dst->signaled = 1;
+    if (tr.dst_point > 0 && tr.dst_point > dst->timeline_point)
+        dst->timeline_point = tr.dst_point;
+    drm_syncobj_latch_waiters_locked(dst);
+    spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+    wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
+    drm_syncobj_put(dst);
+    drm_syncobj_put(src);
+    return 0;
+}
+
+static int drm_syncobj_ioctl(drm_context_t *ctx, unsigned long req, void *arg)
+{
+    unsigned long nr = DRM_IOC_NR(req);
+    switch (nr) {
+    case 0xbf: return drm_syncobj_create_ioctl(ctx, req, arg);
+    case 0xc0: {
+        struct drm_syncobj_destroy sd;
+        int rc = drm_ioctl_copy_in(&sd, sizeof(sd), arg, req);
+        if (rc < 0) return rc;
+        return sd.pad != 0 ? -EINVAL : drm_syncobj_remove(ctx, sd.handle);
+    }
+    case 0xc1: return drm_syncobj_handle_to_fd_ioctl(ctx, req, arg);
+    case 0xc2: return drm_syncobj_fd_to_handle_ioctl(ctx, req, arg);
+    case 0xc3: {
+        struct drm_syncobj_wait sw;
+        int rc = drm_ioctl_copy_in(&sw, sizeof(sw), arg, req);
+        if (rc < 0) return rc;
+        if (sw.pad != 0) return -EINVAL;
+        uint32_t first = 0;
+        rc = drm_syncobj_wait_common(ctx, sw.handles, 0, sw.count_handles,
+                                     sw.flags, sw.timeout_nsec, &first);
+        if (rc < 0) return rc;
+        sw.first_signaled = first;
+        return drm_ioctl_copy_out(arg, &sw, sizeof(sw), req);
+    }
+    case 0xc4:
+    case 0xc5: return drm_syncobj_array_ioctl(ctx, nr, req, arg);
+    case 0xca: {
+        struct drm_syncobj_timeline_wait tw;
+        int rc = drm_ioctl_copy_in(&tw, sizeof(tw), arg, req);
+        if (rc < 0) return rc;
+        if (tw.pad != 0) return -EINVAL;
+        if (tw.count_handles > 0 && !tw.points) return -EFAULT;
+        uint32_t first = 0;
+        rc = drm_syncobj_wait_common(ctx, tw.handles, tw.points, tw.count_handles,
+                                     tw.flags, tw.timeout_nsec, &first);
+        if (rc < 0) return rc;
+        tw.first_signaled = first;
+        return drm_ioctl_copy_out(arg, &tw, sizeof(tw), req);
+    }
+    case 0xcb:
+    case 0xcd: return drm_syncobj_timeline_array_ioctl(ctx, nr, req, arg);
+    case 0xcc: return drm_syncobj_transfer_ioctl(ctx, req, arg);
+    default:   return -EINVAL;
     }
 }
 
@@ -4345,41 +4297,127 @@ static int drm_virtgpu_resource_info(drm_call_t *call, void *arg)
     return copy_to_user(arg, &i, sizeof(i)) < 0 ? -EFAULT : 0;
 }
 
+static int drm_virtgpu_blob_validate(const struct drm_virtgpu_resource_create_blob *b,
+                                     uint64_t *out_aligned)
+{
+    const uint32_t valid_flags = VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE |
+                                 VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE |
+                                 VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE;
+    if (b->pad != 0 || b->pad2 != 0 ||
+        (b->blob_mem != VIRTIO_GPU_BLOB_MEM_GUEST &&
+         b->blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D &&
+         b->blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST) ||
+        (b->blob_flags & ~valid_flags) ||
+        b->size == 0 || b->size > DRM_MAX_BUFFER_BYTES ||
+        b->cmd_size > VIRTIO_GPU_3D_MAX_CMD_BYTES ||
+        (b->blob_mem == VIRTIO_GPU_BLOB_MEM_GUEST && (b->cmd_size != 0 || b->blob_id != 0)))
+        return -EINVAL;
+    if (b->cmd_size > 0 && b->cmd == 0)
+        return -EFAULT;
+    uint64_t aligned = (b->size + PAGE_SIZE - 1ULL) & ~(uint64_t)(PAGE_SIZE - 1ULL);
+    if (aligned == 0 || aligned > DRM_MAX_BUFFER_BYTES)
+        return -EINVAL;
+    *out_aligned = aligned;
+    return 0;
+}
+
+static int drm_virtgpu_blob_build_entries(drm_gem_t *g, uint64_t aligned_size,
+                                          struct virtio_gpu_mem_entry **out_entries,
+                                          uint32_t *out_nr)
+{
+    if (!g->vmo)
+        return 0;
+    uint32_t nr = (uint32_t)(aligned_size / PAGE_SIZE);
+    if (nr == 0 || nr > 65536U)
+        return -EINVAL;
+    struct virtio_gpu_mem_entry *entries = kmalloc((size_t)nr * sizeof(*entries));
+    if (!entries)
+        return -ENOMEM;
+    for (uint32_t i = 0; i < nr; i++) {
+        pfn_t pfn = vmo_peek_page(g->vmo, i);
+        if (pfn == PFN_NONE) {
+            kfree(entries);
+            return -EIO;
+        }
+        entries[i].addr = (uint64_t)pfn_to_phys(pfn);
+        entries[i].length = PAGE_SIZE;
+        entries[i].padding = 0;
+    }
+    *out_entries = entries;
+    *out_nr = nr;
+    return 0;
+}
+
+static int drm_virtgpu_blob_host_map(drm_call_t *call, const gpu_dev_ops_t *ops,
+                                     drm_gem_t *g, uint32_t res_id,
+                                     uint64_t shm_size, uint64_t aligned_size)
+{
+    drm_shm_free_node_t *init_node = kmalloc(sizeof(*init_node));
+    drm_shm_free_node_t *spare_node = kmalloc(sizeof(*spare_node));
+    if (!init_node || !spare_node) {
+        kfree(init_node);
+        kfree(spare_node);
+        return -ENOMEM;
+    }
+    uint64_t shm_off = 0;
+    drm_lock(call);
+    int rc = drm_shm_alloc_locked(call->device, shm_size, aligned_size,
+                                  &shm_off, &init_node);
+    drm_unlock(call);
+    kfree(init_node);
+    if (rc < 0) {
+        kfree(spare_node);
+        return rc;
+    }
+    uint32_t map_info = 0;
+    rc = ops->resource_map_blob(drm_gpu_device(call), res_id, shm_off, &map_info);
+    if (rc < 0) {
+        drm_lock(call);
+        drm_shm_free_locked(call->device, shm_off, aligned_size, &spare_node);
+        drm_unlock(call);
+        return rc;
+    }
+    drm_lock(call);
+    g->host_mapped = 1;
+    g->host_map_offset = shm_off;
+    g->host_map_size = aligned_size;
+    g->host_map_info = map_info;
+    g->shm_free_node = spare_node;
+    drm_unlock(call);
+    return 0;
+}
+
+static int drm_virtgpu_blob_submit_cmd(drm_call_t *call, const gpu_dev_ops_t *ops,
+                                       uint32_t cid, uint64_t user_cmd, uint32_t cmd_size)
+{
+    if (!cmd_size)
+        return 0;
+    if (!ops->submit_3d)
+        return -ENODEV;
+    uint8_t *cmd = kmalloc(cmd_size);
+    if (!cmd)
+        return -ENOMEM;
+    int rc = copy_from_user(cmd, (const void *)(uintptr_t)user_cmd, cmd_size) < 0
+                 ? -EFAULT
+                 : ops->submit_3d(drm_gpu_device(call), cid, cmd, cmd_size);
+    kfree(cmd);
+    return rc;
+}
+
 static int drm_virtgpu_resource_create_blob(drm_call_t *call, unsigned long req,
                                             void *arg)
 {
     struct drm_virtgpu_resource_create_blob b;
+    uint64_t aligned_size = 0;
     int rc = drm_ioctl_copy_in(&b, sizeof(b), arg, req);
-    if (rc < 0)
-        return rc;
-
-    const uint32_t valid_flags = VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE |
-                                 VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE |
-                                 VIRTIO_GPU_BLOB_FLAG_USE_CROSS_DEVICE;
-    if (b.pad != 0 || b.pad2 != 0)
-        return -EINVAL;
-    if (b.blob_mem != VIRTIO_GPU_BLOB_MEM_GUEST &&
-        b.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D &&
-        b.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST)
-        return -EINVAL;
-    if (b.blob_flags & ~valid_flags)
-        return -EINVAL;
-    if (b.size == 0 || b.size > DRM_MAX_BUFFER_BYTES)
-        return -EINVAL;
-    if (b.cmd_size > VIRTIO_GPU_3D_MAX_CMD_BYTES)
-        return -EINVAL;
-    if (b.cmd_size > 0 && b.cmd == 0)
-        return -EFAULT;
-    if (b.blob_mem == VIRTIO_GPU_BLOB_MEM_GUEST && (b.cmd_size != 0 || b.blob_id != 0))
-        return -EINVAL;
+    if (!rc) rc = drm_virtgpu_blob_validate(&b, &aligned_size);
+    if (rc < 0) return rc;
 
     const gpu_dev_ops_t *ops = drm_gpu_ops(call);
-    if (!ops || !ops->get_blob_features || !ops->resource_create_blob)
-        return -EOPNOTSUPP;
     uint32_t fblob = 0;
     uint64_t shm_paddr = 0, shm_size = 0;
-    rc = ops->get_blob_features(drm_gpu_device(call), &fblob, &shm_paddr, &shm_size);
-    if (rc < 0 || !fblob)
+    if (!ops || !ops->get_blob_features || !ops->resource_create_blob ||
+        ops->get_blob_features(drm_gpu_device(call), &fblob, &shm_paddr, &shm_size) < 0 || !fblob)
         return -EOPNOTSUPP;
 
     bool needs_host_map = (b.blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D) &&
@@ -4387,55 +4425,29 @@ static int drm_virtgpu_resource_create_blob(drm_call_t *call, unsigned long req,
     if (needs_host_map && (shm_size == 0 || !ops->resource_map_blob))
         return -EINVAL;
 
-    uint64_t aligned_size = (b.size + PAGE_SIZE - 1ULL) & ~(uint64_t)(PAGE_SIZE - 1ULL);
-    if (aligned_size == 0 || aligned_size > DRM_MAX_BUFFER_BYTES)
-        return -EINVAL;
-
     uint32_t cid = 0;
     if (b.blob_mem != VIRTIO_GPU_BLOB_MEM_GUEST || b.cmd_size > 0) {
         int ensured = drm_virtgpu_ensure_ctx(call);
-        if (ensured < 0)
-            return ensured;
+        if (ensured < 0) return ensured;
         cid = (uint32_t)ensured;
     } else if (call->context->virtgpu_ctx_created > 0) {
         cid = call->context->virtgpu_ctx_id;
     }
 
-    /* Optional inline 3D command (used by Venus to allocate host VkDeviceMemory
-     * associated with blob_id immediately prior to RESOURCE_CREATE_BLOB). */
-    if (b.cmd_size > 0) {
-        if (!ops->submit_3d)
-            return -ENODEV;
-        uint8_t *cmd = kmalloc(b.cmd_size);
-        if (!cmd)
-            return -ENOMEM;
-        if (copy_from_user(cmd, (const void *)(uintptr_t)b.cmd, b.cmd_size) < 0) {
-            kfree(cmd);
-            return -EFAULT;
-        }
-        rc = ops->submit_3d(drm_gpu_device(call), cid, cmd, b.cmd_size);
-        kfree(cmd);
-        if (rc < 0)
-            return rc;
-    }
+    rc = drm_virtgpu_blob_submit_cmd(call, ops, cid, b.cmd, b.cmd_size);
+    if (rc < 0) return rc;
 
     drm_gem_t *g = NULL;
-    if (b.blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D) {
-        rc = drm_gem_alloc_host_blob(call, aligned_size, b.blob_mem, b.blob_flags, &g);
-    } else {
-        rc = drm_gem_alloc(call, 0, 0, 0, 0, 0, 0, aligned_size, &g);
-    }
-    if (rc < 0)
-        return rc;
+    rc = (b.blob_mem == VIRTIO_GPU_BLOB_MEM_HOST3D)
+             ? drm_gem_alloc_host_blob(call, aligned_size, b.blob_mem, b.blob_flags, &g)
+             : drm_gem_alloc(call, 0, 0, 0, 0, 0, 0, aligned_size, &g);
+    if (rc < 0) return rc;
 
     drm_lock(call);
     g->pins++;
     uint32_t handle = g->handle;
     uint32_t res_id = call->device->virtgpu_next_res++;
-    if (res_id <= 1) {
-        res_id = 2;
-        call->device->virtgpu_next_res = 3;
-    }
+    if (res_id <= 1) { res_id = 2; call->device->virtgpu_next_res = 3; }
     g->blob_mem = b.blob_mem;
     g->blob_flags = b.blob_flags;
     g->virgl_res_id = res_id;
@@ -4444,97 +4456,34 @@ static int drm_virtgpu_resource_create_blob(drm_call_t *call, unsigned long req,
 
     struct virtio_gpu_mem_entry *entries = NULL;
     uint32_t nr_entries = 0;
-    if (g->vmo) {
-        nr_entries = (uint32_t)(aligned_size / PAGE_SIZE);
-        if (nr_entries == 0 || nr_entries > 65536U) {
-            rc = -EINVAL;
-            goto fail;
-        }
-        entries = kmalloc((size_t)nr_entries * sizeof(*entries));
-        if (!entries) {
-            rc = -ENOMEM;
-            goto fail;
-        }
-        for (uint32_t i = 0; i < nr_entries; i++) {
-            pfn_t pfn = vmo_peek_page(g->vmo, i);
-            if (pfn == PFN_NONE) {
-                rc = -EIO;
-                goto fail;
-            }
-            entries[i].addr = (uint64_t)pfn_to_phys(pfn);
-            entries[i].length = PAGE_SIZE;
-            entries[i].padding = 0;
-        }
+    rc = drm_virtgpu_blob_build_entries(g, aligned_size, &entries, &nr_entries);
+    if (!rc) {
+        rc = ops->resource_create_blob(drm_gpu_device(call), cid, res_id,
+                                       b.blob_mem, b.blob_flags, b.blob_id,
+                                       aligned_size, entries, nr_entries);
+        kfree(entries);
     }
-
-    rc = ops->resource_create_blob(drm_gpu_device(call), cid, res_id,
-                                   b.blob_mem, b.blob_flags, b.blob_id,
-                                   aligned_size, entries, nr_entries);
-    kfree(entries);
-    entries = NULL;
-    if (rc < 0)
-        goto fail;
-
-    if (cid && ops->ctx_attach_resource) {
+    if (!rc && cid && ops->ctx_attach_resource)
         rc = ops->ctx_attach_resource(drm_gpu_device(call), cid, res_id);
-        if (rc < 0)
-            goto fail;
-    }
+    if (rc < 0) goto fail;
 
     drm_lock(call);
     g->backing_attached = 1;
-    if (cid)
-        g->ctx_attached_for = cid;
+    if (cid) g->ctx_attached_for = cid;
     drm_unlock(call);
 
-    if (needs_host_map) {
-        drm_shm_free_node_t *init_node = kmalloc(sizeof(*init_node));
-        drm_shm_free_node_t *spare_node = kmalloc(sizeof(*spare_node));
-        if (!init_node || !spare_node) {
-            kfree(init_node);
-            kfree(spare_node);
-            rc = -ENOMEM;
-            goto fail;
-        }
-        uint64_t shm_off = 0;
-        drm_lock(call);
-        rc = drm_shm_alloc_locked(call->device, shm_size, aligned_size,
-                                  &shm_off, &init_node);
-        drm_unlock(call);
-        if (init_node)
-            kfree(init_node);
-        if (rc < 0) {
-            kfree(spare_node);
-            goto fail;
-        }
-        uint32_t map_info = 0;
-        rc = ops->resource_map_blob(drm_gpu_device(call), res_id, shm_off, &map_info);
-        if (rc < 0) {
-            drm_lock(call);
-            drm_shm_free_locked(call->device, shm_off, aligned_size, &spare_node);
-            drm_unlock(call);
-            goto fail;
-        }
-        drm_lock(call);
-        g->host_mapped = 1;
-        g->host_map_offset = shm_off;
-        g->host_map_size = aligned_size;
-        g->host_map_info = map_info;
-        g->shm_free_node = spare_node;
-        drm_unlock(call);
+    if (needs_host_map)
+        rc = drm_virtgpu_blob_host_map(call, ops, g, res_id, shm_size, aligned_size);
+    if (!rc) {
+        b.bo_handle = handle;
+        b.res_handle = res_id;
+        rc = drm_ioctl_copy_out(arg, &b, sizeof(b), req);
     }
-
-    b.bo_handle = handle;
-    b.res_handle = res_id;
-    rc = drm_ioctl_copy_out(arg, &b, sizeof(b), req);
-    if (rc < 0)
-        goto fail;
-
+    if (rc < 0) goto fail;
     drm_gem_unpin(call, g);
     return 0;
 
 fail:
-    kfree(entries);
     drm_free_gem(call, handle);
     drm_gem_unpin(call, g);
     return rc;
@@ -4569,6 +4518,37 @@ static void drm_execbuf_syncobjs_cleanup(drm_execbuf_syncobjs_t *sb)
     memset(sb, 0, sizeof(*sb));
 }
 
+static int drm_execbuf_load_syncobjs(drm_context_t *ctx, uint64_t user_ptr,
+                                     uint32_t count, uint32_t stride, bool check_flags,
+                                     struct drm_virtgpu_execbuffer_syncobj **out_meta,
+                                     drm_syncobj_t ***out_objs, uint32_t *out_resolved,
+                                     uint64_t **out_points)
+{
+    if (!count)
+        return 0;
+    *out_meta = kmalloc((size_t)count * sizeof(**out_meta));
+    *out_objs = kmalloc((size_t)count * sizeof(**out_objs));
+    if (out_points)
+        *out_points = kmalloc((size_t)count * sizeof(**out_points));
+    if (!*out_meta || !*out_objs || (out_points && !*out_points))
+        return -ENOMEM;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *src = (const uint8_t *)(uintptr_t)user_ptr + (size_t)i * stride;
+        if (copy_from_user(&(*out_meta)[i], src, sizeof(**out_meta)) < 0)
+            return -EFAULT;
+        if (check_flags && ((*out_meta)[i].flags & ~VIRTGPU_EXECBUF_SYNCOBJ_RESET))
+            return -EINVAL;
+        (*out_objs)[i] = drm_syncobj_lookup_get(ctx, (*out_meta)[i].handle);
+        if (!(*out_objs)[i])
+            return -ENOENT;
+        if (out_points)
+            (*out_points)[i] = (*out_meta)[i].point;
+        (*out_resolved)++;
+    }
+    return 0;
+}
+
 /* Resolve input/output syncobjs and wait on all input dependencies OUTSIDE
  * device->gpu_lock so concurrent producers can signal inputs without deadlock. */
 static int drm_virtgpu_execbuffer_prepare(drm_context_t *ctx, void *arg,
@@ -4578,20 +4558,16 @@ static int drm_virtgpu_execbuffer_prepare(drm_context_t *ctx, void *arg,
     if (copy_from_user(&sb->e, arg, sizeof(sb->e)) < 0)
         return -EFAULT;
     struct drm_virtgpu_execbuffer *e = &sb->e;
-    if (e->flags & ~VIRTGPU_EXECBUF_FLAGS)
-        return -EINVAL;
-    if (e->size > 0 && e->command == 0)
-        return -EINVAL;
-    if (e->size > VIRTIO_GPU_3D_MAX_CMD_BYTES)
+    if ((e->flags & ~VIRTGPU_EXECBUF_FLAGS) ||
+        (e->size > 0 && e->command == 0) ||
+        e->size > VIRTIO_GPU_3D_MAX_CMD_BYTES ||
+        e->num_in_syncobjs > DRM_EXECBUF_MAX_SYNCOBJS ||
+        e->num_out_syncobjs > DRM_EXECBUF_MAX_SYNCOBJS)
         return -EINVAL;
     if (e->flags & VIRTGPU_EXECBUF_FENCE_FD_IN) {
         int rc = sync_file_wait_completed(e->fence_fd);
-        if (rc < 0)
-            return rc;
+        if (rc < 0) return rc;
     }
-    if (e->num_in_syncobjs > DRM_EXECBUF_MAX_SYNCOBJS ||
-        e->num_out_syncobjs > DRM_EXECBUF_MAX_SYNCOBJS)
-        return -EINVAL;
     if ((e->num_in_syncobjs > 0 || e->num_out_syncobjs > 0) &&
         (e->syncobj_stride < sizeof(struct drm_virtgpu_execbuffer_syncobj) ||
          e->syncobj_stride > 256U))
@@ -4601,157 +4577,108 @@ static int drm_virtgpu_execbuffer_prepare(drm_context_t *ctx, void *arg,
         return -EFAULT;
 
     uint64_t *in_points = NULL;
-    int rc = 0;
-
-    if (e->num_in_syncobjs > 0) {
-        sb->in_meta = kmalloc((size_t)e->num_in_syncobjs * sizeof(*sb->in_meta));
-        sb->in_objs = kmalloc((size_t)e->num_in_syncobjs * sizeof(*sb->in_objs));
-        in_points = kmalloc((size_t)e->num_in_syncobjs * sizeof(*in_points));
-        if (!sb->in_meta || !sb->in_objs || !in_points) {
-            rc = -ENOMEM;
-            goto fail;
-        }
-        for (uint32_t i = 0; i < e->num_in_syncobjs; i++) {
-            const uint8_t *src = (const uint8_t *)(uintptr_t)e->in_syncobjs +
-                                 (size_t)i * e->syncobj_stride;
-            if (copy_from_user(&sb->in_meta[i], src, sizeof(sb->in_meta[i])) < 0) {
-                rc = -EFAULT;
-                goto fail;
-            }
-            if (sb->in_meta[i].flags & ~VIRTGPU_EXECBUF_SYNCOBJ_RESET) {
-                rc = -EINVAL;
-                goto fail;
-            }
-            sb->in_objs[i] = drm_syncobj_lookup_get(ctx, sb->in_meta[i].handle);
-            if (!sb->in_objs[i]) {
-                rc = -ENOENT;
-                goto fail;
-            }
-            in_points[i] = sb->in_meta[i].point;
-            sb->in_resolved++;
-        }
-    }
-
-    if (e->num_out_syncobjs > 0) {
-        sb->out_meta = kmalloc((size_t)e->num_out_syncobjs * sizeof(*sb->out_meta));
-        sb->out_objs = kmalloc((size_t)e->num_out_syncobjs * sizeof(*sb->out_objs));
-        if (!sb->out_meta || !sb->out_objs) {
-            rc = -ENOMEM;
-            goto fail;
-        }
-        for (uint32_t i = 0; i < e->num_out_syncobjs; i++) {
-            const uint8_t *src = (const uint8_t *)(uintptr_t)e->out_syncobjs +
-                                 (size_t)i * e->syncobj_stride;
-            if (copy_from_user(&sb->out_meta[i], src, sizeof(sb->out_meta[i])) < 0) {
-                rc = -EFAULT;
-                goto fail;
-            }
-            sb->out_objs[i] = drm_syncobj_lookup_get(ctx, sb->out_meta[i].handle);
-            if (!sb->out_objs[i]) {
-                rc = -ENOENT;
-                goto fail;
-            }
-            sb->out_resolved++;
-        }
-    }
-
-    if (sb->in_resolved > 0) {
+    int rc = drm_execbuf_load_syncobjs(ctx, e->in_syncobjs, e->num_in_syncobjs,
+                                       e->syncobj_stride, true, &sb->in_meta,
+                                       &sb->in_objs, &sb->in_resolved, &in_points);
+    if (!rc)
+        rc = drm_execbuf_load_syncobjs(ctx, e->out_syncobjs, e->num_out_syncobjs,
+                                       e->syncobj_stride, false, &sb->out_meta,
+                                       &sb->out_objs, &sb->out_resolved, NULL);
+    if (!rc && sb->in_resolved > 0)
         rc = drm_syncobj_wait_objs(sb->in_objs, in_points, sb->in_resolved,
                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
                                    0, true, ctx->device, NULL);
-        if (rc < 0)
-            goto fail;
-    }
-
     kfree(in_points);
-    return 0;
-
-fail:
-    kfree(in_points);
-    drm_execbuf_syncobjs_cleanup(sb);
+    if (rc < 0)
+        drm_execbuf_syncobjs_cleanup(sb);
     return rc;
+}
+
+static int drm_execbuf_attach_bos(drm_call_t *call, const gpu_dev_ops_t *ops,
+                                  uint32_t cid, uint64_t user_handles, uint32_t count)
+{
+    if (!count) return 0;
+    if (!user_handles || count > 4096) return -EINVAL;
+    uint32_t *handles = kmalloc((size_t)count * sizeof(uint32_t));
+    if (!handles) return -ENOMEM;
+    int rc = copy_from_user(handles, (const void *)(uintptr_t)user_handles,
+                            (size_t)count * sizeof(uint32_t)) < 0 ? -EFAULT : 0;
+    for (uint32_t i = 0; !rc && i < count; i++) {
+        drm_gem_t *g = drm_gem_pin(call, handles[i]);
+        if (!g) { rc = -ENOENT; break; }
+        drm_lock(call);
+        int usable = g->is_virgl, attached = g->backing_attached;
+        uint32_t res_id = g->virgl_res_id, attached_for = g->ctx_attached_for;
+        drm_unlock(call);
+        if (!usable) {
+            rc = -ENOENT;
+        } else {
+            rc = attached ? 0 : drm_gem_attach_backing(call, g);
+            if (!rc && attached_for != cid && ops->ctx_attach_resource) {
+                rc = ops->ctx_attach_resource(drm_gpu_device(call), cid, res_id);
+                if (!rc) {
+                    drm_lock(call);
+                    if (g->virgl_res_id == res_id)
+                        g->ctx_attached_for = cid;
+                    drm_unlock(call);
+                }
+            }
+        }
+        drm_gem_unpin(call, g);
+    }
+    kfree(handles);
+    return rc;
+}
+
+static void drm_execbuf_finish_syncobjs(drm_execbuf_syncobjs_t *sb)
+{
+    if (!sb->in_resolved && !sb->out_resolved)
+        return;
+    uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
+    for (uint32_t i = 0; i < sb->in_resolved; i++) {
+        if (sb->in_meta[i].flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET) {
+            sb->in_objs[i]->has_fence = 0;
+            sb->in_objs[i]->signaled = 0;
+            sb->in_objs[i]->timeline_point = 0;
+        }
+    }
+    for (uint32_t i = 0; i < sb->out_resolved; i++) {
+        sb->out_objs[i]->has_fence = 1;
+        sb->out_objs[i]->signaled = 1;
+        if (sb->out_meta[i].point > sb->out_objs[i]->timeline_point)
+            sb->out_objs[i]->timeline_point = sb->out_meta[i].point;
+        drm_syncobj_latch_waiters_locked(sb->out_objs[i]);
+    }
+    spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
+    if (sb->out_resolved > 0)
+        wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
 }
 
 static int drm_virtgpu_execbuffer_submit(drm_call_t *call, void *arg,
                                          drm_execbuf_syncobjs_t *sb)
 {
     struct drm_virtgpu_execbuffer *ep = &sb->e;
-    int rc = 0;
-
     if (ep->flags & VIRTGPU_EXECBUF_RING_IDX) {
         uint32_t max_rings = call->context->virtgpu_num_rings;
-        if (max_rings > 0) {
-            if (ep->ring_idx >= max_rings)
-                return -EINVAL;
-        } else if (ep->ring_idx != 0) {
+        if (max_rings ? (ep->ring_idx >= max_rings) : (ep->ring_idx != 0))
             return -EINVAL;
-        }
     }
 
     int cid = drm_virtgpu_ensure_ctx(call);
-    if (cid < 0)
-        return cid;
-
+    if (cid < 0) return cid;
     const gpu_dev_ops_t *ops = drm_gpu_ops(call);
-    if (!ops || !ops->submit_3d)
-        return -ENODEV;
+    if (!ops || !ops->submit_3d) return -ENODEV;
 
-    if (ep->num_bo_handles) {
-        if (!ep->bo_handles || ep->num_bo_handles > 4096)
-            return -EINVAL;
-        uint32_t *handles = kmalloc((size_t)ep->num_bo_handles * sizeof(uint32_t));
-        if (!handles)
-            return -ENOMEM;
-        rc = copy_from_user(handles, (const void *)(uintptr_t)ep->bo_handles,
-                            (size_t)ep->num_bo_handles * sizeof(uint32_t));
-        if (rc < 0) {
-            kfree(handles);
-            return -EFAULT;
-        }
-        for (uint32_t i = 0; i < ep->num_bo_handles; i++) {
-            drm_gem_t *g = drm_gem_pin(call, handles[i]);
-            if (!g) {
-                kfree(handles);
-                return -ENOENT;
-            }
-            drm_lock(call);
-            int usable = g->is_virgl;
-            int attached = g->backing_attached;
-            uint32_t res_id = g->virgl_res_id;
-            uint32_t attached_for = g->ctx_attached_for;
-            drm_unlock(call);
-            if (!usable) {
-                drm_gem_unpin(call, g);
-                kfree(handles);
-                return -ENOENT;
-            }
-            rc = attached ? 0 : drm_gem_attach_backing(call, g);
-            if (rc == 0 && attached_for != (uint32_t)cid && ops->ctx_attach_resource) {
-                rc = ops->ctx_attach_resource(drm_gpu_device(call), (uint32_t)cid,
-                                               res_id);
-                if (rc == 0) {
-                    drm_lock(call);
-                    if (g->virgl_res_id == res_id)
-                        g->ctx_attached_for = (uint32_t)cid;
-                    drm_unlock(call);
-                }
-            }
-            drm_gem_unpin(call, g);
-            if (rc < 0) {
-                kfree(handles);
-                return rc;
-            }
-        }
-        kfree(handles);
-    }
+    int rc = drm_execbuf_attach_bos(call, ops, (uint32_t)cid,
+                                    ep->bo_handles, ep->num_bo_handles);
+    if (rc < 0) return rc;
 
     if (ep->size > 0 || (ep->flags & VIRTGPU_EXECBUF_RING_IDX)) {
         uint8_t *cmd = NULL;
         if (ep->size > 0) {
             cmd = kmalloc(ep->size);
-            if (!cmd)
-                return -ENOMEM;
+            if (!cmd) return -ENOMEM;
             if (copy_from_user(cmd, (const void *)(uintptr_t)ep->command, ep->size) < 0) {
                 kfree(cmd);
                 return -EFAULT;
@@ -4763,40 +4690,15 @@ static int drm_virtgpu_execbuffer_submit(drm_call_t *call, void *arg,
                                      ep->ring_idx, use_ring, cmd, ep->size);
         else if (ep->size > 0)
             rc = ops->submit_3d(drm_gpu_device(call), (uint32_t)cid, cmd, ep->size);
-        else
-            rc = 0;
         kfree(cmd);
-        if (rc < 0)
-            return rc;
+        if (rc < 0) return rc;
     }
 
-    /* Reset marked in_syncobjs and signal all out_syncobjs only after submission succeeds. */
-    if (sb->in_resolved > 0 || sb->out_resolved > 0) {
-        uint64_t irq = spin_lock_irqsave(&g_drm_syncobj_lock);
-        for (uint32_t i = 0; i < sb->in_resolved; i++) {
-            if (sb->in_meta[i].flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET) {
-                sb->in_objs[i]->has_fence = 0;
-                sb->in_objs[i]->signaled = 0;
-                sb->in_objs[i]->timeline_point = 0;
-            }
-        }
-        for (uint32_t i = 0; i < sb->out_resolved; i++) {
-            sb->out_objs[i]->has_fence = 1;
-            sb->out_objs[i]->signaled = 1;
-            if (sb->out_meta[i].point > sb->out_objs[i]->timeline_point)
-                sb->out_objs[i]->timeline_point = sb->out_meta[i].point;
-            drm_syncobj_latch_waiters_locked(sb->out_objs[i]);
-        }
-        spin_unlock_irqrestore(&g_drm_syncobj_lock, irq);
-        if (sb->out_resolved > 0)
-            wait_queue_wake_all(&g_drm_syncobj_waiters, 0, PROC_WAKE_EVENT);
-    }
-
+    drm_execbuf_finish_syncobjs(sb);
     ep->fence_fd = -1;
     if (ep->flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
         ep->fence_fd = sync_file_create_completed("virtgpu");
-        if (ep->fence_fd < 0)
-            return ep->fence_fd;
+        if (ep->fence_fd < 0) return ep->fence_fd;
     }
     if (copy_to_user(arg, ep, sizeof(*ep)) < 0) {
         if (ep->fence_fd >= 0)
@@ -4837,80 +4739,75 @@ static int drm_virtgpu_map(drm_call_t *call, void *arg)
     return copy_to_user(arg, &m, sizeof(m)) < 0 ? -EFAULT : 0;
 }
 
+static int drm_virtgpu_parse_ctx_params(const struct drm_virtgpu_context_init *ci,
+                                        uint32_t *capset_id, uint32_t *num_rings,
+                                        uint64_t *poll_rings_mask,
+                                        char debug_name[64], size_t *debug_nlen)
+{
+    if (!ci->num_params)
+        return 0;
+    struct drm_virtgpu_context_set_param *params =
+        kmalloc((size_t)ci->num_params * sizeof(*params));
+    if (!params) return -ENOMEM;
+    int rc = copy_from_user(params, (const void *)(uintptr_t)ci->ctx_set_params,
+                            (size_t)ci->num_params * sizeof(*params)) < 0 ? -EFAULT : 0;
+    for (uint32_t i = 0; !rc && i < ci->num_params; i++) {
+        switch (params[i].param) {
+        case VIRTGPU_CONTEXT_PARAM_CAPSET_ID:
+            if (params[i].value == 0 || params[i].value >= 64) rc = -EINVAL;
+            else *capset_id = (uint32_t)params[i].value;
+            break;
+        case VIRTGPU_CONTEXT_PARAM_NUM_RINGS:
+            if (params[i].value == 0 || params[i].value > 64) rc = -EINVAL;
+            else *num_rings = (uint32_t)params[i].value;
+            break;
+        case VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK:
+            *poll_rings_mask = params[i].value;
+            break;
+        case VIRTGPU_CONTEXT_PARAM_DEBUG_NAME:
+            if (params[i].value >= 0x1000ULL) {
+                char tmp[64];
+                memset(tmp, 0, sizeof(tmp));
+                if (copy_from_user(tmp, (const void *)(uintptr_t)params[i].value,
+                                   sizeof(tmp) - 1) == 0 && tmp[0] != '\0') {
+                    memcpy(debug_name, tmp, sizeof(tmp));
+                    *debug_nlen = strlen(debug_name);
+                }
+            }
+            break;
+        default:
+            rc = -EINVAL;
+            break;
+        }
+    }
+    kfree(params);
+    return rc;
+}
+
 static int drm_virtgpu_context_init(drm_call_t *call, void *arg)
 {
     drm_context_t *ctx = call->context;
     struct drm_virtgpu_context_init ci;
     if (copy_from_user(&ci, arg, sizeof(ci)) < 0)
         return -EFAULT;
-    if (ci.pad != 0 || ci.num_params > 64)
+    if (ci.pad != 0 || ci.num_params > 64 || ctx->virtgpu_ctx_created != 0)
         return -EINVAL;
     if (ci.num_params > 0 && ci.ctx_set_params == 0)
         return -EFAULT;
-
-    /* CONTEXT_INIT can only initialize a fresh fd once (matches Linux). */
-    if (ctx->virtgpu_ctx_created != 0)
-        return -EINVAL;
 
     const gpu_dev_ops_t *ops = drm_gpu_ops(call);
     if (!ops || !ops->ctx_create || !ops->ctx_destroy)
         return -ENODEV;
 
-    uint32_t capset_id = 0;
-    uint32_t num_rings = 0;
+    uint32_t capset_id = 0, num_rings = 0;
     uint64_t poll_rings_mask = 0;
     char debug_name[64];
     size_t debug_nlen = 7;
     memcpy(debug_name, "a20-drm", 8);
 
-    if (ci.num_params > 0) {
-        struct drm_virtgpu_context_set_param *params =
-            kmalloc((size_t)ci.num_params * sizeof(*params));
-        if (!params)
-            return -ENOMEM;
-        if (copy_from_user(params, (const void *)(uintptr_t)ci.ctx_set_params,
-                           (size_t)ci.num_params * sizeof(*params)) < 0) {
-            kfree(params);
-            return -EFAULT;
-        }
-        for (uint32_t i = 0; i < ci.num_params; i++) {
-            switch (params[i].param) {
-            case VIRTGPU_CONTEXT_PARAM_CAPSET_ID:
-                if (params[i].value == 0 || params[i].value >= 64) {
-                    kfree(params);
-                    return -EINVAL;
-                }
-                capset_id = (uint32_t)params[i].value;
-                break;
-            case VIRTGPU_CONTEXT_PARAM_NUM_RINGS:
-                if (params[i].value == 0 || params[i].value > 64) {
-                    kfree(params);
-                    return -EINVAL;
-                }
-                num_rings = (uint32_t)params[i].value;
-                break;
-            case VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK:
-                poll_rings_mask = params[i].value;
-                break;
-            case VIRTGPU_CONTEXT_PARAM_DEBUG_NAME:
-                if (params[i].value >= 0x1000ULL) {
-                    char tmp[64];
-                    memset(tmp, 0, sizeof(tmp));
-                    if (copy_from_user(tmp, (const void *)(uintptr_t)params[i].value,
-                                       sizeof(tmp) - 1) == 0 &&
-                        tmp[0] != '\0') {
-                        memcpy(debug_name, tmp, sizeof(debug_name));
-                        debug_nlen = strlen(debug_name);
-                    }
-                }
-                break;
-            default:
-                kfree(params);
-                return -EINVAL;
-            }
-        }
-        kfree(params);
-    }
+    int rc = drm_virtgpu_parse_ctx_params(&ci, &capset_id, &num_rings,
+                                          &poll_rings_mask, debug_name, &debug_nlen);
+    if (rc < 0) return rc;
 
     if (capset_id != 0) {
         bool supported = false;
@@ -4919,13 +4816,9 @@ static int drm_virtgpu_context_init(drm_call_t *call, void *arg)
             if (!ops->capset_info ||
                 ops->capset_info(drm_gpu_device(call), idx, &id, &ver, &sz) < 0)
                 break;
-            if (id == capset_id) {
-                supported = true;
-                break;
-            }
+            if (id == capset_id) { supported = true; break; }
         }
-        if (!supported)
-            return -EINVAL;
+        if (!supported) return -EINVAL;
     }
 
     drm_lock(call);
@@ -4934,15 +4827,11 @@ static int drm_virtgpu_context_init(drm_call_t *call, void *arg)
         id = call->device->virtgpu_next_ctx++;
     drm_unlock(call);
 
-    /* Record the context ID before invoking the provider (matching
-     * drm_virtgpu_ensure_ctx) so uncertain creation failures still retain
-     * cleanup responsibility on close/reap, while definitive host rejections
-     * clear the context ID immediately. */
     ctx->virtgpu_ctx_id = id;
     ctx->virtgpu_ctx_created = -1;
     uint32_t wire_init = capset_id ? (capset_id & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK)
                                    : VIRTIO_GPU_CAPSET_VIRGL;
-    int rc = ops->ctx_create(drm_gpu_device(call), id, wire_init, debug_name, debug_nlen);
+    rc = ops->ctx_create(drm_gpu_device(call), id, wire_init, debug_name, debug_nlen);
     if (rc) {
         int err = rc < 0 ? rc : -EIO;
         if (!drm_create_error_is_uncertain(err)) {
@@ -4951,7 +4840,6 @@ static int drm_virtgpu_context_init(drm_call_t *call, void *arg)
         }
         return err;
     }
-
     ctx->virtgpu_ctx_created = 1;
     ctx->virtgpu_capset_id = capset_id;
     ctx->virtgpu_num_rings = num_rings;
@@ -5156,166 +5044,96 @@ static int drm_close_active(drm_call_t *call, vfile_t *vf)
     return 0;
 }
 
-/* KMS is a property of the primary node. /dev/dri/renderD128 exists so a
- * rendering-only client can reach the GEM and VIRTGPU ioctls without owning the
- * display, and Linux rejects every MODE_* and master request there. This driver
- * only refused SET_MASTER, so a GBM or EGL process on the render node could
- * call MODE_SETCRTC and take the screen out from under the compositor. The
- * master flag itself was never consulted by any KMS handler, so it was never
- * protection either. */
-static int drm_ioctl_needs_primary_node(unsigned long req)
+static int drm_virtgpu_transfer_to_host(drm_call_t *call, void *arg)
 {
-    switch (req) {
-    case DRM_IOCTL_AUTH_MAGIC:
-    case DRM_IOCTL_SET_MASTER:
-    case DRM_IOCTL_DROP_MASTER:
-    case DRM_IOCTL_MODE_GETRESOURCES:
-    case DRM_IOCTL_MODE_GETCRTC:
-    case DRM_IOCTL_MODE_SETCRTC:
-    case DRM_IOCTL_MODE_GETCONNECTOR:
-    case DRM_IOCTL_MODE_GETENCODER:
-    case DRM_IOCTL_MODE_GETPLANE:
-    case DRM_IOCTL_MODE_GETPLANERESOURCES:
-    case DRM_IOCTL_MODE_GETFB:
-    case DRM_IOCTL_MODE_GETFB2:
-    case DRM_IOCTL_MODE_ADDFB:
-    case DRM_IOCTL_MODE_ADDFB2:
-    case DRM_IOCTL_MODE_RMFB:
-    case DRM_IOCTL_MODE_PAGE_FLIP:
-    case DRM_IOCTL_MODE_DPMS:
-    case DRM_IOCTL_MODE_CURSOR:
-    case DRM_IOCTL_MODE_CURSOR2:
-    case DRM_IOCTL_MODE_GETGAMMA:
-    case DRM_IOCTL_MODE_GETPROPERTY:
-    case DRM_IOCTL_MODE_GETPROPBLOB:
-    case DRM_IOCTL_MODE_SETPROPERTY:
-    case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:
-    case DRM_IOCTL_MODE_ATOMIC:
-    case DRM_IOCTL_MODE_CREATE_DUMB:
-    case DRM_IOCTL_MODE_MAP_DUMB:
-    case DRM_IOCTL_MODE_DESTROY_DUMB:
-        return 1;
-    default:
-        return 0;
-    }
+    return drm_virtgpu_transfer(call, arg, 1);
 }
+
+static int drm_virtgpu_transfer_from_host(drm_call_t *call, void *arg)
+{
+    return drm_virtgpu_transfer(call, arg, 0);
+}
+
+typedef struct drm_ioctl_desc {
+    unsigned long req;
+    uint8_t primary;
+    int (*call_fn)(drm_call_t *, void *);
+    int (*ctx_fn)(drm_context_t *, void *);
+} drm_ioctl_desc_t;
+
+/* KMS and master ioctls require a primary node; render nodes reject them with
+ * -EACCES while still permitting GEM, VIRTGPU, and query ioctls. */
+static const drm_ioctl_desc_t g_drm_ioctl_table[] = {
+    { DRM_IOCTL_VERSION,                   0, drm_version,                  NULL },
+    { DRM_IOCTL_GET_MAGIC,                 0, NULL,                         drm_get_magic },
+    { DRM_IOCTL_AUTH_MAGIC,                1, NULL,                         drm_auth_magic },
+    { DRM_IOCTL_SET_MASTER,                1, NULL,                         drm_set_master },
+    { DRM_IOCTL_DROP_MASTER,               1, NULL,                         drm_drop_master },
+    { DRM_IOCTL_GET_CAP,                   0, NULL,                         drm_get_cap },
+    { DRM_IOCTL_SET_CLIENT_CAP,            0, NULL,                         drm_set_client_cap },
+    { DRM_IOCTL_GEM_CLOSE,                 0, drm_gem_close,                NULL },
+    { A20_GPU_IOCTL_GEM_CREATE,            0, drm_gem_create,               NULL },
+    { A20_GPU_IOCTL_GEM_MMAP,              0, drm_gem_mmap_ioctl,           NULL },
+    { DRM_IOCTL_GEM_FLINK,                 0, drm_gem_flink,                NULL },
+    { DRM_IOCTL_GEM_OPEN,                  0, drm_gem_open,                 NULL },
+    { DRM_IOCTL_VIRTGPU_GETPARAM,          0, drm_virtgpu_getparam,         NULL },
+    { DRM_IOCTL_VIRTGPU_GET_CAPS,          0, drm_virtgpu_get_caps,         NULL },
+    { DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,   0, drm_virtgpu_resource_create,  NULL },
+    { DRM_IOCTL_VIRTGPU_RESOURCE_INFO,     0, drm_virtgpu_resource_info,    NULL },
+    { DRM_IOCTL_VIRTGPU_WAIT,              0, drm_virtgpu_wait,             NULL },
+    { DRM_IOCTL_VIRTGPU_MAP,               0, drm_virtgpu_map,              NULL },
+    { DRM_IOCTL_VIRTGPU_CONTEXT_INIT,      0, drm_virtgpu_context_init,     NULL },
+    { DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST,  0, drm_virtgpu_transfer_to_host, NULL },
+    { DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,0, drm_virtgpu_transfer_from_host,NULL },
+    { DRM_IOCTL_MODE_GETRESOURCES,         1, drm_mode_getresources,        NULL },
+    { DRM_IOCTL_MODE_GETCRTC,              1, drm_mode_getcrtc,             NULL },
+    { DRM_IOCTL_MODE_SETCRTC,              1, drm_mode_setcrtc,             NULL },
+    { DRM_IOCTL_MODE_GETCONNECTOR,         1, drm_mode_getconnector,        NULL },
+    { DRM_IOCTL_MODE_GETENCODER,           1, NULL,                         drm_mode_getencoder },
+    { DRM_IOCTL_MODE_GETPLANE,             1, drm_mode_getplane,            NULL },
+    { DRM_IOCTL_MODE_GETPLANERESOURCES,    1, NULL,                         drm_mode_getplaneres },
+    { DRM_IOCTL_MODE_GETFB,                1, drm_mode_getfb,               NULL },
+    { DRM_IOCTL_MODE_GETFB2,               1, drm_mode_getfb2,              NULL },
+    { DRM_IOCTL_MODE_ADDFB,                1, drm_mode_addfb,               NULL },
+    { DRM_IOCTL_MODE_ADDFB2,               1, drm_mode_addfb2,              NULL },
+    { DRM_IOCTL_MODE_RMFB,                 1, drm_mode_rmfb,                NULL },
+    { DRM_IOCTL_MODE_PAGE_FLIP,            1, drm_mode_pageflip,            NULL },
+    { DRM_IOCTL_MODE_DPMS,                 1, NULL,                         drm_mode_dpms },
+    { DRM_IOCTL_MODE_CURSOR,               1, NULL,                         drm_mode_cursor },
+    { DRM_IOCTL_MODE_CURSOR2,              1, NULL,                         drm_mode_cursor2 },
+    { DRM_IOCTL_MODE_GETGAMMA,             1, NULL,                         drm_mode_getgamma },
+    { DRM_IOCTL_MODE_GETPROPERTY,          1, NULL,                         drm_mode_getproperty },
+    { DRM_IOCTL_MODE_GETPROPBLOB,          1, drm_mode_getpropblob,         NULL },
+    { DRM_IOCTL_MODE_SETPROPERTY,          1, NULL,                         drm_mode_setproperty },
+    { DRM_IOCTL_MODE_OBJ_GETPROPERTIES,    1, drm_mode_obj_getproperties,   NULL },
+    { DRM_IOCTL_MODE_ATOMIC,               1, NULL,                         drm_mode_atomic },
+    { DRM_IOCTL_MODE_CREATE_DUMB,          1, drm_mode_create_dumb,         NULL },
+    { DRM_IOCTL_MODE_MAP_DUMB,             1, drm_mode_map_dumb,            NULL },
+    { DRM_IOCTL_MODE_DESTROY_DUMB,         1, drm_mode_destroy_dumb,        NULL },
+};
 
 static int drm_ioctl_locked(drm_call_t *call, vfile_t *vf, unsigned long req, void *arg)
 {
     drm_context_t *ctx = vf ? vf->priv : NULL;
     if (!ctx)
         return -EBADF;
-    if (ctx->render_only && drm_ioctl_needs_primary_node(req))
-        return -EACCES;
 
     /* Variable-size VIRTGPU ioctls (Linux 5.x 48B vs Linux 6.13+ 56B). */
     if (DRM_IOC_TYPE(req) == 'd' && DRM_IOC_NR(req) == DRM_VIRTGPU_RESOURCE_CREATE_BLOB)
         return drm_virtgpu_resource_create_blob(call, req, arg);
 
-    switch (req) {
-    case DRM_IOCTL_VERSION:
-        return drm_version(call, arg);
-    case DRM_IOCTL_GET_MAGIC:
-        return drm_get_magic(ctx, arg);
-    case DRM_IOCTL_AUTH_MAGIC:
-        return drm_auth_magic(ctx, arg);
-    case DRM_IOCTL_SET_MASTER:
-        return drm_set_master(ctx, arg);
-    case DRM_IOCTL_DROP_MASTER:
-        return drm_drop_master(ctx, arg);
-    case DRM_IOCTL_GET_CAP:
-        return drm_get_cap(ctx, arg);
-    case DRM_IOCTL_SET_CLIENT_CAP:
-        return drm_set_client_cap(ctx, arg);
-    case DRM_IOCTL_GEM_CLOSE:
-        return drm_gem_close(call, arg);
-    case A20_GPU_IOCTL_GEM_CREATE:
-        return drm_gem_create(call, arg);
-    case A20_GPU_IOCTL_GEM_MMAP:
-        return drm_gem_mmap_ioctl(call, arg);
-    case DRM_IOCTL_GEM_FLINK:
-        return drm_gem_flink(call, arg);
-    case DRM_IOCTL_GEM_OPEN:
-        return drm_gem_open(call, arg);
-    case DRM_IOCTL_VIRTGPU_GETPARAM:
-        return drm_virtgpu_getparam(call, arg);
-    case DRM_IOCTL_VIRTGPU_GET_CAPS:
-        return drm_virtgpu_get_caps(call, arg);
-    case DRM_IOCTL_VIRTGPU_RESOURCE_CREATE:
-        return drm_virtgpu_resource_create(call, arg);
-    case DRM_IOCTL_VIRTGPU_RESOURCE_INFO:
-        return drm_virtgpu_resource_info(call, arg);
-    case DRM_IOCTL_VIRTGPU_WAIT:
-        return drm_virtgpu_wait(call, arg);
-    case DRM_IOCTL_VIRTGPU_MAP:
-        return drm_virtgpu_map(call, arg);
-    case DRM_IOCTL_VIRTGPU_CONTEXT_INIT:
-        return drm_virtgpu_context_init(call, arg);
-    case DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST:
-        return drm_virtgpu_transfer(call, arg, 1);
-    case DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST:
-        return drm_virtgpu_transfer(call, arg, 0);
-    case DRM_IOCTL_MODE_GETRESOURCES:
-        return drm_mode_getresources(call, arg);
-    case DRM_IOCTL_MODE_GETCRTC:
-        return drm_mode_getcrtc(call, arg);
-    case DRM_IOCTL_MODE_SETCRTC:
-        return drm_mode_setcrtc(call, arg);
-    case DRM_IOCTL_MODE_GETCONNECTOR:
-        return drm_mode_getconnector(call, arg);
-    case DRM_IOCTL_MODE_GETENCODER:
-        return drm_mode_getencoder(ctx, arg);
-    case DRM_IOCTL_MODE_GETPLANE:
-        return drm_mode_getplane(call, arg);
-    case DRM_IOCTL_MODE_GETPLANERESOURCES:
-        return drm_mode_getplaneres(ctx, arg);
-    case DRM_IOCTL_MODE_GETFB:
-        return drm_mode_getfb(call, arg);
-    case DRM_IOCTL_MODE_GETFB2:
-        return drm_mode_getfb2(call, arg);
-    case DRM_IOCTL_MODE_ADDFB:
-        return drm_mode_addfb(call, arg);
-    case DRM_IOCTL_MODE_ADDFB2:
-        return drm_mode_addfb2(call, arg);
-    case DRM_IOCTL_MODE_RMFB:
-        return drm_mode_rmfb(call, arg);
-    case DRM_IOCTL_MODE_PAGE_FLIP:
-        return drm_mode_pageflip(call, arg);
-    case DRM_IOCTL_MODE_DPMS:
-        return drm_mode_dpms(ctx, arg);
-    case DRM_IOCTL_MODE_CURSOR:
-        return drm_mode_cursor(ctx, arg);
-    case DRM_IOCTL_MODE_CURSOR2:
-        return drm_mode_cursor2(ctx, arg);
-    case DRM_IOCTL_MODE_GETGAMMA:
-        return drm_mode_getgamma(ctx, arg);
-    case DRM_IOCTL_MODE_GETPROPERTY:
-        return drm_mode_getproperty(ctx, arg);
-    case DRM_IOCTL_MODE_GETPROPBLOB:
-        return drm_mode_getpropblob(call, arg);
-    case DRM_IOCTL_MODE_SETPROPERTY:
-        return drm_mode_setproperty(ctx, arg);
-    case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:
-        return drm_mode_obj_getproperties(call, arg);
-    case DRM_IOCTL_MODE_ATOMIC:
-        return drm_mode_atomic(ctx, arg);
-    case DRM_IOCTL_MODE_CREATE_DUMB:
-        return drm_mode_create_dumb(call, arg);
-    case DRM_IOCTL_MODE_MAP_DUMB:
-        return drm_mode_map_dumb(call, arg);
-    case DRM_IOCTL_MODE_DESTROY_DUMB:
-        return drm_mode_destroy_dumb(call, arg);
-    default:
-        /* The A20-private 3D transport ioctls used to be forwarded to the GPU
-         * driver from here.  They are gone: every one of them is covered by
-         * the upstream VIRTGPU UAPI above, and keeping a second 3D ABI meant
-         * two paths that can drift while only the upstream one is the one Mesa
-         * ever speaks.  Unknown requests stay EINVAL.  Name the request anyway:
-         * a client like Mesa walks a long ioctl path, and a silent EINVAL there
-         * is indistinguishable from a client that gave up on its own. */
-        klog_event(KLOG_WARN, "DRM", "unimplemented ioctl req=0x%lx\n", req);
-        return -EINVAL;
+    for (size_t i = 0; i < sizeof(g_drm_ioctl_table) / sizeof(g_drm_ioctl_table[0]); i++) {
+        if (g_drm_ioctl_table[i].req != req)
+            continue;
+        if (ctx->render_only && g_drm_ioctl_table[i].primary)
+            return -EACCES;
+        return g_drm_ioctl_table[i].call_fn
+                   ? g_drm_ioctl_table[i].call_fn(call, arg)
+                   : g_drm_ioctl_table[i].ctx_fn(ctx, arg);
     }
+
+    klog_event(KLOG_WARN, "DRM", "unimplemented ioctl req=0x%lx\n", req);
+    return -EINVAL;
 }
 
 
