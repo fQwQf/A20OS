@@ -1057,6 +1057,31 @@ vaddr_t proc_mmap_vfile(vaddr_t addr, size_t len, int prot, int flags,
     return ret;
 }
 
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+static int proc_mmap_try_fixed_absent(mm_struct_t *mm, vaddr_t addr,
+                                      size_t len, size_t map_len, int prot,
+                                      int flags, int is_anon, vfile_t *mfile,
+                                      long off, vaddr_t *ret_out)
+{
+    if (!mm->pgdir || (addr & (PAGE_SIZE - 1)) || addr >= USER_VA_LIMIT ||
+        (vaddr_t)map_len > USER_VA_LIMIT - addr ||
+        __atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE))
+        return 0;
+    uint64_t lock_flags = spin_lock_irqsave(&mm->lock);
+    if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) ||
+        !mm_range_fully_absent_locked(mm, addr, addr + map_len, 0)) {
+        spin_unlock_irqrestore(&mm->lock, lock_flags);
+        return 0;
+    }
+    *ret_out = is_anon
+        ? mm_mmap_locked(mm, addr, len, prot, flags)
+        : mm_mmap_file_locked(mm, addr, len, prot, flags, mfile, (uint64_t)off);
+    spin_unlock_irqrestore(&mm->lock, lock_flags);
+    mm_vma_flush_deferred(mm);
+    return 1;
+}
+#endif
+
 vaddr_t proc_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, long off) {
     task_t *t = proc_current();
     if (!t || !t->mm) return (vaddr_t)-1;
@@ -1085,22 +1110,25 @@ vaddr_t proc_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, long of
     if (write_guard && mm_shared_write_enter_wait() < 0)
         return (vaddr_t)-EIO;
 
+    vfile_t *mfile = is_anon ? NULL : fdtable_get_current_file_ref(fd);
     int need_tlb = (flags & MAP_FIXED) != 0;
-    if (need_tlb) mm_tlb_invalidate_begin(t->mm);
-    uint64_t lock_flags = spin_lock_irqsave(&t->mm->lock);
-    vaddr_t ret;
-    vfile_t *mfile = NULL;
-    if (is_anon) {
-        ret = mm_mmap_locked(t->mm, addr, len, prot, flags);
-    } else {
-        mfile = fdtable_get_current_file_ref(fd);
-        ret = mfile ? mm_mmap_file_locked(t->mm, addr, len, prot, flags, mfile,
-                                          (uint64_t)off)
-                    : (vaddr_t)-EBADF;
+    vaddr_t ret = (vaddr_t)-EBADF;
+    int done = !is_anon && !mfile;
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    if (!done && need_tlb)
+        done = proc_mmap_try_fixed_absent(t->mm, addr, len, map_len, prot,
+                                          flags, is_anon, mfile, off, &ret);
+#endif
+    if (!done) {
+        if (need_tlb) mm_tlb_invalidate_begin(t->mm);
+        uint64_t lock_flags = spin_lock_irqsave(&t->mm->lock);
+        ret = is_anon
+            ? mm_mmap_locked(t->mm, addr, len, prot, flags)
+            : mm_mmap_file_locked(t->mm, addr, len, prot, flags, mfile, (uint64_t)off);
+        spin_unlock_irqrestore(&t->mm->lock, lock_flags);
+        if (need_tlb) mm_tlb_invalidate_finish(t->mm);
+        else mm_vma_flush_deferred(t->mm);
     }
-    spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-    if (need_tlb) mm_tlb_invalidate_finish(t->mm);
-    else mm_vma_flush_deferred(t->mm);
     if (write_guard) mm_shared_write_leave();
     if (mfile && (long)ret < 0 && (long)ret >= -4095)
         vfs_put_file(mfile);
