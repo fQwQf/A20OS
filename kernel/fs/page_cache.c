@@ -21,36 +21,14 @@
  * and filesystem I/O callbacks. The historical C state engine is retained in
  * host differential tests; production uses the Rust transaction path.
  */
-extern unsigned a20_pagecache_hash_key(vnode_t *vn, uint64_t index);
-extern void a20_pagecache_lru_remove(page_cache_page_t *page);
-extern void a20_pagecache_lru_insert_front(page_cache_page_t *head, page_cache_page_t *page);
 extern void a20_pagecache_lru_insert_tail(page_cache_page_t *tail, page_cache_page_t *page);
 extern void a20_pagecache_free_insert(page_cache_page_t **free_head, page_cache_page_t *page);
-extern page_cache_page_t *a20_pagecache_free_take(page_cache_page_t **free_head,
-                                                  page_cache_page_t *lru_head);
-extern void a20_pagecache_hash_insert(page_cache_page_t **hash, page_cache_page_t *page);
-extern void a20_pagecache_hash_remove(page_cache_page_t **hash, page_cache_page_t *page,
-                                      void (*account)(size_t));
-extern page_cache_page_t *a20_pagecache_find_hashed(page_cache_page_t **hash,
-                                                    uint32_t hash_index,
-                                                    vnode_t *vn, uint64_t index,
-                                                    void (*account)(size_t));
-extern void a20_pagecache_mapping_insert(page_cache_page_t *page);
-extern void a20_pagecache_mapping_remove(page_cache_page_t *page);
 extern void a20_pagecache_dirty_insert(page_cache_page_t *page,
                                        page_cache_page_t **global_dirty_head,
                                        size_t *global_dirty_count);
 extern void a20_pagecache_dirty_remove(page_cache_page_t *page,
                                        page_cache_page_t **global_dirty_head,
                                        size_t *global_dirty_count);
-extern vnode_t *a20_pagecache_detach(page_cache_page_t *page,
-                                     page_cache_page_t **global_dirty_head,
-                                     size_t *global_dirty_count,
-                                     page_cache_page_t **hash, size_t *valid_pages,
-                                     void (*account)(size_t));
-extern void a20_pagecache_pin(page_cache_page_t *page, size_t *bucket_pinned);
-extern void a20_pagecache_account_pin(page_cache_page_t *page, size_t *bucket_pinned);
-extern int a20_pagecache_put(page_cache_page_t *page, size_t *bucket_pinned);
 extern size_t a20_pagecache_pinned_total(const size_t *bucket_pinned);
 extern page_cache_page_t *a20_pagecache_get_transaction(
     void *, vnode_t *, uint64_t, int, page_cache_page_t **,
@@ -1407,59 +1385,42 @@ void page_cache_update_after_write(vnode_t *vn, uint64_t start,
         page_cache_file_write_perf);
 }
 
-void page_cache_invalidate(vnode_t *vn)
+static void page_cache_detach_pages(vnode_t *vn, uint64_t first, uint64_t last,
+                                    int mode, size_t *discarded_dirty)
 {
     if (!g_initialized || !vn ||
         !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
         return;
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     size_t detached = a20_pagecache_detach_unpinned_range(
-        vn, 0, ~(uint64_t)0, 1, page_cache_state_bucket_lock,
+        vn, first, last, mode, page_cache_state_bucket_lock,
         page_cache_state_bucket_unlock, g_hash, &g_dirty_pages,
-        &g_dirty_page_count, &g_valid_pages, page_cache_state_scan_bridge, NULL);
+        &g_dirty_page_count, &g_valid_pages, page_cache_state_scan_bridge,
+        discarded_dirty);
     spin_unlock_irqrestore(&g_page_cache_lock, flags);
     for (size_t i = 0; i < detached; i++)
         vnode_put(vn);
 }
 
+void page_cache_invalidate(vnode_t *vn)
+{
+    page_cache_detach_pages(vn, 0, ~(uint64_t)0, 1, NULL);
+}
+
 void page_cache_discard_unlinked(vnode_t *vn)
 {
-    if (!g_initialized || !vn ||
-        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
-        return;
-    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
-    size_t detached;
     size_t discarded_dirty = 0;
-    detached = a20_pagecache_detach_unpinned_range(
-        vn, 0, ~(uint64_t)0, 0, page_cache_state_bucket_lock,
-        page_cache_state_bucket_unlock, g_hash, &g_dirty_pages,
-        &g_dirty_page_count, &g_valid_pages, page_cache_state_scan_bridge,
-        &discarded_dirty);
-    spin_unlock_irqrestore(&g_page_cache_lock, flags);
+    page_cache_detach_pages(vn, 0, ~(uint64_t)0, 0, &discarded_dirty);
     a20_perf_add(A20_PERF_PAGE_CACHE_DISCARDED_DIRTY, discarded_dirty);
-    /* The unlink path retains the transferred ext4 vnode-cache reference
-     * until after its metadata lock is released, so dropping mapping-owned
-     * references here cannot run ext4_release_vn() under that lock. */
-    for (size_t i = 0; i < detached; i++)
-        vnode_put(vn);
 }
 
 static void page_cache_invalidate_bytes(vnode_t *vn, uint64_t start_byte,
                                         uint64_t end_byte, int mode)
 {
-    if (!g_initialized || !vn || end_byte <= start_byte ||
-        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
+    if (end_byte <= start_byte)
         return;
-    uint64_t first_idx = start_byte / PAGE_SIZE;
-    uint64_t last_idx  = (end_byte - 1) / PAGE_SIZE;
-    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
-    size_t detached = a20_pagecache_detach_unpinned_range(
-        vn, first_idx, last_idx, mode, page_cache_state_bucket_lock,
-        page_cache_state_bucket_unlock, g_hash, &g_dirty_pages,
-        &g_dirty_page_count, &g_valid_pages, page_cache_state_scan_bridge, NULL);
-    spin_unlock_irqrestore(&g_page_cache_lock, flags);
-    for (size_t i = 0; i < detached; i++)
-        vnode_put(vn);
+    page_cache_detach_pages(vn, start_byte / PAGE_SIZE,
+                            (end_byte - 1) / PAGE_SIZE, mode, NULL);
 }
 
 void page_cache_invalidate_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte)
@@ -1475,19 +1436,7 @@ void page_cache_remap_range(vnode_t *vn, uint64_t start_byte, uint64_t end_byte)
 void page_cache_invalidate_uptodate_range(vnode_t *vn, uint64_t start_byte,
                                            uint64_t end_byte)
 {
-    if (!g_initialized || !vn || end_byte <= start_byte ||
-        !__atomic_load_n(&vn->cache_pages, __ATOMIC_ACQUIRE))
-        return;
-    uint64_t first_idx = start_byte / PAGE_SIZE;
-    uint64_t last_idx  = (end_byte - 1) / PAGE_SIZE;
-    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
-    size_t detached = a20_pagecache_detach_unpinned_range(
-        vn, first_idx, last_idx, 0, page_cache_state_bucket_lock,
-        page_cache_state_bucket_unlock, g_hash, &g_dirty_pages,
-        &g_dirty_page_count, &g_valid_pages, page_cache_state_scan_bridge, NULL);
-    spin_unlock_irqrestore(&g_page_cache_lock, flags);
-    for (size_t i = 0; i < detached; i++)
-        vnode_put(vn);
+    page_cache_invalidate_bytes(vn, start_byte, end_byte, 0);
 }
 
 void page_cache_truncate(vnode_t *vn, uint64_t new_size)
@@ -1727,54 +1676,42 @@ int page_cache_readahead(vfile_t *vf, uint64_t start_byte, size_t count)
     return 0;
 }
 
-void page_cache_file_stats(vfile_t *vf, size_t *resident, size_t *dirty)
+static void page_cache_count_mapping_pages(vfile_t *vf, uint64_t first,
+                                           uint64_t last, size_t *resident,
+                                           size_t *dirty)
 {
-    if (resident)
-        *resident = 0;
-    if (dirty)
-        *dirty = 0;
+    if (resident) *resident = 0;
+    if (dirty) *dirty = 0;
     if (!vf || !vf->vnode || !g_initialized)
         return;
-
     uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
     for (page_cache_page_t *page = vf->vnode->cache_pages; page;
          page = page->mapping_next) {
-        if (resident)
-            *resident += PAGE_SIZE;
-        if (page->dirty && dirty)
-            *dirty += PAGE_SIZE;
+        if (page->index < first || page->index > last)
+            continue;
+        if (resident) *resident += PAGE_SIZE;
+        if (page->dirty && dirty) *dirty += PAGE_SIZE;
     }
     spin_unlock_irqrestore(&g_page_cache_lock, flags);
+}
+
+void page_cache_file_stats(vfile_t *vf, size_t *resident, size_t *dirty)
+{
+    page_cache_count_mapping_pages(vf, 0, ~(uint64_t)0, resident, dirty);
 }
 
 void page_cache_file_range_stats(vfile_t *vf, uint64_t off_bytes,
                                  size_t len_bytes, size_t *resident,
                                  size_t *dirty)
 {
-    if (resident)
-        *resident = 0;
-    if (dirty)
-        *dirty = 0;
-    if (!vf || !vf->vnode || !g_initialized || len_bytes == 0)
+    if (len_bytes == 0) {
+        if (resident) *resident = 0;
+        if (dirty) *dirty = 0;
         return;
-
+    }
     uint64_t first = off_bytes >> PAGE_SIZE_BITS;
     uint64_t last = (off_bytes + (len_bytes - 1)) >> PAGE_SIZE_BITS;
     if (last < first)
         last = ~(uint64_t)0 >> PAGE_SIZE_BITS;
-
-    /* Counting the vnode's own mapping list keeps the cost proportional to the
-     * queried file instead of the whole cache; the list is only ever spliced
-     * under g_page_cache_lock. */
-    uint64_t flags = spin_lock_irqsave(&g_page_cache_lock);
-    for (page_cache_page_t *page = vf->vnode->cache_pages; page;
-         page = page->mapping_next) {
-        if (page->index < first || page->index > last)
-            continue;
-        if (resident)
-            *resident += PAGE_SIZE;
-        if (page->dirty && dirty)
-            *dirty += PAGE_SIZE;
-    }
-    spin_unlock_irqrestore(&g_page_cache_lock, flags);
+    page_cache_count_mapping_pages(vf, first, last, resident, dirty);
 }
