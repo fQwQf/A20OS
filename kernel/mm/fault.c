@@ -1314,12 +1314,26 @@ static int file_fault_around_pages(mm_struct_t *mm, uint64_t start,
 {
     if ((vm_flags & (VM_SHARED | VM_SEALED)) || (flags & PTE_W))
         return 0;
-    if (page_va <= start || (flags & PTE_X) || arch_fork_requires_private_copy())
-        return PAGE_CACHE_FAULT_AROUND_PAGES;
-    pte_t *previous = pt_lookup_leaf(mm->pgdir, page_va - PAGE_SIZE,
-                                    NULL, NULL, NULL);
-    return previous && (*previous & PTE_V)
-        ? FILE_RESIDENT_WINDOW : PAGE_CACHE_FAULT_AROUND_PAGES;
+    int limit = PAGE_CACHE_FAULT_AROUND_PAGES;
+    if (page_va > start && !(flags & PTE_X) && !arch_fork_requires_private_copy()) {
+        pte_t *previous = pt_lookup_leaf(mm->pgdir, page_va - PAGE_SIZE,
+                                         NULL, NULL, NULL);
+        if (previous && (*previous & PTE_V))
+            limit = FILE_RESIDENT_WINDOW;
+    }
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    pte_t *table = mm_pt_leaf_table(mm->pgdir, page_va);
+    pt_meta_t *meta = mm_pt_meta(table);
+    if (meta && meta->level == 0) {
+        int vpn = arch_pt_vpn(page_va, 0);
+        int entries = arch_pt_level_entries(0);
+        for (int i = 1; i < limit && vpn + i < entries; i++) {
+            if (table[vpn + i] & PTE_V)
+                return i;
+        }
+    }
+#endif
+    return limit;
 }
 
 static int file_fault_retry_resize(vfile_t *vf)
@@ -1356,13 +1370,15 @@ static size_t file_fault_collect_window(vfile_t *vf, uint64_t page_va,
     uint64_t limit = vma_pages < file_pages ? vma_pages : file_pages;
     if (limit > (uint64_t)fault_around) limit = (uint64_t)fault_around;
     bool resident_only = !has_readpages || page_cache_is_uptodate(window[0]);
+    if (resident_only)
+        return window_count + page_cache_get_resident_run(
+            vf->vnode, file_pos / PAGE_SIZE + 1, window + 1, (size_t)(limit - 1));
     for (uint64_t i = 1; i < limit; i++) {
         page_cache_page_t *ahead = page_cache_get(
             vf->vnode, file_pos / PAGE_SIZE + i,
-            !resident_only && i < PAGE_CACHE_FAULT_AROUND_PAGES);
+            i < PAGE_CACHE_FAULT_AROUND_PAGES);
         if (!ahead) break;
-        if ((resident_only || i >= PAGE_CACHE_FAULT_AROUND_PAGES) &&
-            !page_cache_is_uptodate(ahead)) {
+        if (i >= PAGE_CACHE_FAULT_AROUND_PAGES && !page_cache_is_uptodate(ahead)) {
             page_cache_put(ahead);
             break;
         }

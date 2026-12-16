@@ -766,6 +766,7 @@ int     mm_demote_huge_page(mm_struct_t *mm, vaddr_t addr);
  */
 void mm_tlb_invalidate_begin(mm_struct_t *mm);
 void mm_tlb_invalidate_finish(mm_struct_t *mm);
+void mm_tlb_drain_unpublished(mm_struct_t *mm);
 void mm_tlb_invalidate_range(mm_struct_t *mm, vaddr_t addr, size_t size);
 void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr);
 void mm_tlb_note_change(mm_struct_t *mm, vaddr_t addr, size_t size);
