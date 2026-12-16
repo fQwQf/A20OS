@@ -375,7 +375,8 @@ int a20_mprotect_demote_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
 {
     mm_struct_t *mm = mm_ptr;
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-    if (!__atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE))
+    if (mm->tlb_bypass_active ||
+        !__atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE))
         return 0;
     vaddr_t va = (vaddr_t)addr, vend = (vaddr_t)end;
     while (va < vend) {
@@ -601,20 +602,14 @@ static int mm_mprotect_try_absent(mm_struct_t *mm, vaddr_t addr, size_t len,
     if (len > limit - (PAGE_SIZE - 1))
         return 0;
     size_t aligned = ROUND_UP(len, PAGE_SIZE);
-    if ((vaddr_t)aligned > limit - addr || addr + aligned > USER_VA_LIMIT)
-        return 0;
-    if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE))
-        return 0;
-    if ((prot & PROT_WRITE) &&
-        (__atomic_load_n(&mm->usercopy_flags, __ATOMIC_ACQUIRE) &
-         MM_UC_HAS_SHARED_FILE))
+    if ((vaddr_t)aligned > limit - addr || addr + aligned > USER_VA_LIMIT ||
+        __atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE))
         return 0;
 
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE) ||
-        ((prot & PROT_WRITE) && (mm->usercopy_flags & MM_UC_HAS_SHARED_FILE)) ||
+        ((prot & PROT_WRITE) && (mm->usercopy_flags & MM_UC_HAS_SHARED_FILE) &&
+         mm_mprotect_needs_shared_write_locked(mm, addr, len, prot)) ||
         !mm_mprotect_range_absent_locked(mm, addr, addr + aligned)) {
         spin_unlock_irqrestore(&mm->lock, flags);
         return 0;
