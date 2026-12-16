@@ -181,6 +181,7 @@ unsafe extern "C" {
         child: *mut c_void,
         start: usize,
         node: *mut c_void,
+        vma: *mut c_void,
         out: *mut AnonBatchPage,
         count: usize,
         shared: i32,
@@ -241,6 +242,7 @@ pub unsafe extern "C" fn a20_cow_clone_anon_batch_rust(
     parent: *mut c_void,
     va: usize,
     node: *mut c_void,
+    vma: *mut c_void,
     count: usize,
     shared: i32,
 ) -> i32 {
@@ -261,6 +263,7 @@ pub unsafe extern "C" fn a20_cow_clone_anon_batch_rust(
             child,
             va,
             node,
+            vma,
             pages_ptr,
             count,
             shared,

@@ -334,48 +334,36 @@ pub unsafe extern "C" fn a20_mprotect_locked_rust(
     // Protection bits do not change index ordering. Splits and merges
     // maintain the index when they change the set of records.
 
-    // Coverage first: a hole means nothing is changed.
+    // Single-pass validation: coverage holes always fail with ENOMEM ahead of
+    // any max_prot/write-seal/mseal refusal, while preserving first-record
+    // policy precedence without rescanning the VMA index.
     let mut covered = addr;
+    let mut policy_err = 0i32;
     while covered < end {
         let mut r = Rec::default();
-        if unsafe { a20_mprotect_record_from(mm, covered, &mut r) } == 0 || r.start > covered {
+        if unsafe { a20_mprotect_record_from(mm, covered, &mut r) } == 0
+            || r.start > covered
+            || r.end <= covered
+        {
             return ENOMEM;
         }
-        if r.end <= covered {
-            return ENOMEM;
+        if policy_err == 0 {
+            if (prot as u32 & !r.max_prot) != 0 {
+                policy_err = EACCES;
+            } else if (prot & PROT_WRITE) != 0
+                && (r.vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED)
+                && (r.vm_flags & VM_WRITE) == 0
+                && unsafe { a20_mprotect_file_writable(r.vma) } == 0
+            {
+                policy_err = EACCES;
+            } else if r.vm_flags & VM_SEALED != 0 {
+                policy_err = EPERM;
+            }
         }
         covered = if r.end < end { r.end } else { end };
     }
-
-    // The Native handle ceiling and mseal are both refused before any change.
-    let mut va = addr;
-    while va < end {
-        let mut r = Rec::default();
-        if unsafe { a20_mprotect_record_from(mm, va, &mut r) } == 0 {
-            break;
-        }
-        if r.start >= end {
-            break;
-        }
-        // The ceiling is a property of the backing grant, not of the ABI that
-        // created the mapping.  A Linux shmat(SHM_RDONLY) or a MAP_SHARED
-        // mapping of an O_RDONLY file sets max_prot without VM_NATIVE_CAP;
-        // letting mprotect add VM_WRITE there would bypass the attach/open
-        // permission check entirely.
-        if (prot as u32 & !r.max_prot) != 0 {
-            return EACCES;
-        }
-        if (prot & PROT_WRITE) != 0
-            && (r.vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED)
-            && (r.vm_flags & VM_WRITE) == 0
-            && unsafe { a20_mprotect_file_writable(r.vma) } == 0
-        {
-            return EACCES;
-        }
-        if r.vm_flags & VM_SEALED != 0 {
-            return EPERM;
-        }
-        va = r.end;
+    if policy_err != 0 {
+        return policy_err;
     }
 
     if unsafe { a20_mprotect_is_nommu() } != 0 {

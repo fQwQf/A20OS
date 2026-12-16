@@ -150,7 +150,8 @@ extern int a20_cow_clone_leaf_at_rust(mm_struct_t *child, mm_struct_t *parent,
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
 extern int a20_cow_clone_anon_batch_rust(mm_struct_t *child,
                                          mm_struct_t *parent, vaddr_t va,
-                                         pte_t *node, size_t nr, int shared);
+                                         pte_t *node, mm_seg_t *vma,
+                                         size_t nr, int shared);
 #endif
 
 struct a20_cow_src {
@@ -540,7 +541,8 @@ int a20_cow_share_snapshot_at(void *parent_ptr, uintptr_t va, int level,
 
 static void cow_share_downgrade(void *parent_ptr, uintptr_t va, int level,
                                 const struct a20_cow_shared_snapshot *snapshot,
-                                uintptr_t flags, pt_meta_t *meta)
+                                uintptr_t flags, pt_meta_t *meta,
+                                int note_tlb, int *changed_out)
 {
     mm_struct_t *parent = parent_ptr;
     pte_t *src_pte = snapshot ? snapshot->slot : NULL;
@@ -560,7 +562,10 @@ static void cow_share_downgrade(void *parent_ptr, uintptr_t va, int level,
      * Identical PTEs require neither a rewrite nor a TLB invalidation. */
     if (*src_pte != desired) {
         *src_pte = desired;
-        mm_tlb_note_change(parent, va, vm_pt_level_size(level));
+        if (note_tlb)
+            mm_tlb_note_change(parent, va, vm_pt_level_size(level));
+        if (changed_out)
+            *changed_out = 1;
     }
 #if defined(ARCH_HAS_PGTABLE_OPS)
     if (snapshot->node) {
@@ -584,7 +589,7 @@ void a20_cow_share_downgrade(void *parent_ptr, uintptr_t va, int level,
                              const struct a20_cow_shared_snapshot *snapshot,
                              uintptr_t flags)
 {
-    cow_share_downgrade(parent_ptr, va, level, snapshot, flags, NULL);
+    cow_share_downgrade(parent_ptr, va, level, snapshot, flags, NULL, 1, NULL);
 }
 
 void a20_cow_share_unlock(const struct a20_cow_shared_snapshot *snapshot)
@@ -645,9 +650,10 @@ static int cow_child_batch_empty(mm_struct_t *child, uintptr_t start,
 }
 static int cow_batch_check_policy(mm_struct_t *parent, uintptr_t start,
                                   uintptr_t end, int shared,
+                                  mm_seg_t *known_vma,
                                   mm_seg_t **vma_out, int *borrowed_vmo_out)
 {
-    mm_seg_t *vma = mm_seg_find(parent, start);
+    mm_seg_t *vma = known_vma ? known_vma : mm_seg_find(parent, start);
     int borrowed_vmo = vma && (vma->vm_flags & VM_VMO) && shared;
     const uint64_t excluded = VM_PFNMAP | VM_DONTFORK | VM_WIPEONFORK;
     if (vma) {
@@ -745,11 +751,14 @@ static void cow_batch_pin_and_downgrade_locked(
         frame_get_many(frame_pfns, frame_count);
     if (shared)
         return;
+    vaddr_t dirty_lo = 0, dirty_hi = 0;
     for (size_t i = 0; i < nr; i++) {
         if (!out[i].class)
             continue;
         pte_t source = *slots[i];
         if (source & (PTE_W | PTE_COW)) {
+            uintptr_t va = start + (uintptr_t)i * PAGE_SIZE;
+            int changed = 0;
             struct a20_cow_shared_snapshot snap = {
                 .slot = slots[i], .node = node,
                 .pa = arch_pte_addr(source), .pfn = pfns[i],
@@ -757,10 +766,17 @@ static void cow_batch_pin_and_downgrade_locked(
                 .cow_flags = mm_cow_flags(source),
                 .w_or_cow = 1, .class = out[i].class,
             };
-            cow_share_downgrade(parent, start + (uintptr_t)i * PAGE_SIZE, 0,
-                                &snap, snap.cow_flags, node_meta);
+            cow_share_downgrade(parent, va, 0, &snap, snap.cow_flags,
+                                node_meta, 0, &changed);
+            if (changed) {
+                if (!dirty_hi)
+                    dirty_lo = va;
+                dirty_hi = va + PAGE_SIZE;
+            }
         }
     }
+    if (dirty_hi > dirty_lo)
+        mm_tlb_note_change(parent, dirty_lo, (size_t)(dirty_hi - dirty_lo));
 }
 #endif /* ARCH_HAS_PGTABLE_OPS */
 
@@ -771,7 +787,7 @@ static void cow_batch_pin_and_downgrade_locked(
  * Zero is side-effect-free fallback. */
 int a20_cow_share_anon_batch_snapshot(
     void *parent_ptr, void *child_ptr, uintptr_t start, pte_t *node,
-    struct a20_cow_anon_batch_page *out, size_t nr, int shared)
+    void *known_vma, struct a20_cow_anon_batch_page *out, size_t nr, int shared)
 {
 #if defined(ARCH_HAS_PGTABLE_OPS)
     mm_struct_t *parent = parent_ptr;
@@ -791,7 +807,7 @@ int a20_cow_share_anon_batch_snapshot(
     mm_seg_t *vma = NULL;
     int borrowed_vmo = 0;
     if (!cow_batch_check_policy(parent, start, start + nr * PAGE_SIZE, shared,
-                                &vma, &borrowed_vmo))
+                                known_vma, &vma, &borrowed_vmo))
         return 0;
     if (!cow_child_batch_empty(child, start, nr, first))
         return 0;
@@ -811,7 +827,7 @@ int a20_cow_share_anon_batch_snapshot(
     return 1;
 #else
     (void)parent_ptr; (void)child_ptr; (void)start; (void)node;
-    (void)out; (void)nr; (void)shared;
+    (void)known_vma; (void)out; (void)nr; (void)shared;
     return 0;
 #endif /* ARCH_HAS_PGTABLE_OPS */
 }
@@ -897,7 +913,7 @@ static int mm_fork_try_batch(mm_struct_t *child, mm_struct_t *parent,
     a20_perf_token_t timing = a20_perf_begin();
     int timed = timing.generation != 0;
     int batch = a20_cow_clone_anon_batch_rust(child, parent, entry_base, table,
-                                              actual_nr, shared);
+                                              vma, actual_nr, shared);
     if (timed)
         a20_perf_finish(A20_PERF_MM_FORK_BATCH_CALLS,
                         A20_PERF_MM_FORK_BATCH_TICKS, timing);
@@ -1037,9 +1053,10 @@ int mm_fork_clone_present_range(mm_struct_t *child, mm_struct_t *parent,
 #else /* CONFIG_NOMMU */
 
 int a20_cow_share_anon_batch_snapshot(void *parent, void *child, uintptr_t start,
-                                      pte_t *node, struct a20_cow_anon_batch_page *out,
+                                      pte_t *node, void *vma,
+                                      struct a20_cow_anon_batch_page *out,
                                       size_t nr, int shared)
-{ (void)parent; (void)child; (void)start; (void)node; (void)out; (void)nr; (void)shared; return 0; }
+{ (void)parent; (void)child; (void)start; (void)node; (void)vma; (void)out; (void)nr; (void)shared; return 0; }
 
 int mm_fork_clone_page(mm_struct_t *child, mm_struct_t *parent, vaddr_t va, int shared)
 { (void)child; (void)parent; (void)va; (void)shared; return 0; }
