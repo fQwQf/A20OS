@@ -657,11 +657,12 @@ static int vfs_umount_plan_build(const char *path, int flags, int check_busy,
 {
     vfs_mount_cand_t cands[MNTNS_MAX_MOUNTS];
     mount_t *sel[MNTNS_MAX_MOUNTS];
-    int count = vfs_mount_count();
+    mnt_namespace_t *ns = mntns_current();
+    uint64_t tflags = mntns_mount_table_lock();
     int n = 0;
-    for (int i = 0; i < count && n < MNTNS_MAX_MOUNTS; i++) {
-        mount_t *mnt = vfs_mount_at(i);
-        if (!mnt)
+    for (int i = 0; i < ns->nmounts && n < MNTNS_MAX_MOUNTS; i++) {
+        mount_t *mnt = ns->mounts[i];
+        if (!mnt || !mnt->publish_ready || mnt->teardown_running)
             continue;
         sel[n] = mnt;
         cands[n].path = mnt->path;
@@ -673,10 +674,10 @@ static int vfs_umount_plan_build(const char *path, int flags, int check_busy,
         n++;
     }
     int r = a20_vfs_umount_plan(path, flags, check_busy, cands, (size_t)n, out_plan);
-    if (r < 0)
-        return r;
-    *out_mnt = sel[out_plan->index];
-    return 0;
+    if (r == 0)
+        *out_mnt = sel[out_plan->index];
+    mntns_mount_table_unlock(tflags);
+    return r;
 }
 
 static int umount_teardown(void *mnt) { return vfs_mount_fs_teardown((mount_t *)mnt); }
