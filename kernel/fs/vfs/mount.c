@@ -123,8 +123,6 @@ static const char *mt_path(void *m) { return ((mount_t *)m)->path; }
 static void *mt_find_mount(const char *path) { return vfs_find_mount(path); }
 static void *mt_resolve(const char *path) { return vfs_resolve(path); }
 static void *mt_vnode_mount(void *v) { return ((vnode_t *)v)->mnt; }
-static uint64_t mt_table_lock(void) { return mntns_mount_table_lock(); }
-static void mt_table_unlock(uint64_t flags) { mntns_mount_table_unlock(flags); }
 static uint64_t mt_table_write_lock(void)
 {
     uint64_t flags = mntns_mount_table_lock();

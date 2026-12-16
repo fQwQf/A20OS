@@ -2062,197 +2062,198 @@ static int vfs_fcntl_owner_allowed(int type, int pid)
     return same ? 0 : -EPERM;
 }
 
-int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
-    if (!vf) return -EBADF;
-    task_t *t = proc_current();
-    int owner = t ? proc_task_tgid(t) : 0;
-#define VFS_FCNTL_RETURN(expr) do { int _vfs_fcntl_r = (expr); return _vfs_fcntl_r; } while (0)
+static int vfs_fcntl_set_owner(vfile_t *vf, int type, int pid)
+{
+    int allowed = vfs_fcntl_owner_allowed(type, pid);
+    if (allowed < 0)
+        return allowed;
+    int handled = net_socket_set_async_owner(vf, type, pid);
+    if (handled != 0)
+        return handled < 0 ? handled : 0;
+    vf->owner_type = type;
+    vf->owner_pid = pid;
+    return 0;
+}
 
-    if (cmd == F_GETFL)
-        VFS_FCNTL_RETURN(__atomic_load_n(&vf->flags, __ATOMIC_RELAXED));
-    if (cmd == F_SETFL) {
-        int fixed = __atomic_load_n(&vf->flags, __ATOMIC_RELAXED) & (O_ACCMODE | O_SYNC);
-        __atomic_store_n(&vf->flags,
-            fixed | ((int)arg & ~(O_ACCMODE | O_SYNC | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC)),
-            __ATOMIC_RELAXED);
-        VFS_FCNTL_RETURN(0);
-    }
-    if (cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC)
-        VFS_FCNTL_RETURN(-EINVAL);
-    if (cmd == F_GETFD || cmd == F_SETFD)
-        VFS_FCNTL_RETURN(0);
-
-    if (cmd == F_GETLK)
-        VFS_FCNTL_RETURN(vfs_fcntl_getlk(vf, arg, FS_LOCK_OWNER_PID, owner));
-    if (cmd == F_SETLK)
-        VFS_FCNTL_RETURN(vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_PID, owner, 0));
-    if (cmd == F_SETLKW)
-        VFS_FCNTL_RETURN(vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_PID, owner, 1));
-    if (cmd == F_OFD_GETLK)
-        VFS_FCNTL_RETURN(vfs_fcntl_getlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf));
-    if (cmd == F_OFD_SETLK)
-        VFS_FCNTL_RETURN(vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf, 0));
-    if (cmd == F_OFD_SETLKW)
-        VFS_FCNTL_RETURN(vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf, 1));
-
+static int vfs_fcntl_owner_set(vfile_t *vf, int cmd, long arg)
+{
     if (cmd == F_SETOWN) {
         if (arg > INT_MAX || arg < -INT_MAX)
-            VFS_FCNTL_RETURN(-EINVAL);
-        int type = arg < 0 ? F_OWNER_PGRP : F_OWNER_PID;
-        int pid = arg < 0 ? -(int)arg : (int)arg;
-        int allowed = vfs_fcntl_owner_allowed(type, pid);
-        if (allowed < 0)
-            VFS_FCNTL_RETURN(allowed);
-        int handled = net_socket_set_async_owner(vf, type, pid);
-        if (handled != 0)
-            VFS_FCNTL_RETURN(handled < 0 ? handled : 0);
-        vf->owner_type = type;
-        vf->owner_pid = pid;
-        VFS_FCNTL_RETURN(0);
+            return -EINVAL;
+        return vfs_fcntl_set_owner(vf, arg < 0 ? F_OWNER_PGRP : F_OWNER_PID,
+                                   arg < 0 ? -(int)arg : (int)arg);
     }
-    if (cmd == F_GETOWN)
-        VFS_FCNTL_RETURN(vf->owner_type == F_OWNER_PGRP ? -vf->owner_pid : vf->owner_pid);
     if (cmd == F_SETOWN_EX) {
-        if (!arg) VFS_FCNTL_RETURN(-EFAULT);
         vfs_fowner_t own;
-        if (copy_from_user(&own, (void *)arg, sizeof(own)) < 0) VFS_FCNTL_RETURN(-EFAULT);
+        if (!arg || copy_from_user(&own, (void *)arg, sizeof(own)) < 0)
+            return -EFAULT;
         if (own.type < F_OWNER_TID || own.type > F_OWNER_PGRP || own.pid < 0)
-            VFS_FCNTL_RETURN(-EINVAL);
-        int allowed = vfs_fcntl_owner_allowed(own.type, own.pid);
-        if (allowed < 0)
-            VFS_FCNTL_RETURN(allowed);
-        int handled = net_socket_set_async_owner(vf, own.type, own.pid);
-        if (handled != 0)
-            VFS_FCNTL_RETURN(handled < 0 ? handled : 0);
-        vf->owner_type = own.type;
-        vf->owner_pid = own.pid;
-        VFS_FCNTL_RETURN(0);
+            return -EINVAL;
+        return vfs_fcntl_set_owner(vf, own.type, own.pid);
     }
-    if (cmd == F_GETOWN_EX) {
-        if (!arg) VFS_FCNTL_RETURN(-EFAULT);
+    if (arg < 0 || arg >= NSIG)
+        return -EINVAL;
+    __atomic_store_n(&vf->owner_signal, (int)arg, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int vfs_fcntl_owner_cmd(vfile_t *vf, task_t *t, int cmd, long arg)
+{
+    switch (cmd) {
+    case F_SETOWN:
+    case F_SETOWN_EX:
+    case F_SETSIG:
+        return vfs_fcntl_owner_set(vf, cmd, arg);
+    case F_GETOWN:
+        return vf->owner_type == F_OWNER_PGRP ? -vf->owner_pid : vf->owner_pid;
+    case F_GETOWN_EX: {
         vfs_fowner_t own = {
             .type = vf->owner_pid ? vf->owner_type : F_OWNER_PID,
             .pid = vf->owner_pid,
         };
-        VFS_FCNTL_RETURN(copy_to_user((void *)arg, &own, sizeof(own)) < 0 ? -EFAULT : 0);
+        return (!arg || copy_to_user((void *)arg, &own, sizeof(own)) < 0) ? -EFAULT : 0;
     }
-    if (cmd == F_SETSIG) {
-        if (arg < 0 || arg >= NSIG)
-            VFS_FCNTL_RETURN(-EINVAL);
-        __atomic_store_n(&vf->owner_signal, (int)arg, __ATOMIC_RELAXED);
-        VFS_FCNTL_RETURN(0);
-    }
-    if (cmd == F_GETSIG)
-        VFS_FCNTL_RETURN(__atomic_load_n(&vf->owner_signal, __ATOMIC_RELAXED));
-    if (cmd == F_GETOWNER_UIDS) {
-        if (!arg) VFS_FCNTL_RETURN(-EFAULT);
+    case F_GETSIG:
+        return __atomic_load_n(&vf->owner_signal, __ATOMIC_RELAXED);
+    case F_GETOWNER_UIDS: {
         int ids[2] = { t ? t->cred.uid : 0, t ? t->cred.euid : 0 };
-        VFS_FCNTL_RETURN(copy_to_user((void *)arg, ids, sizeof(ids)) < 0 ? -EFAULT : 0);
+        return (!arg || copy_to_user((void *)arg, ids, sizeof(ids)) < 0) ? -EFAULT : 0;
     }
+    default:
+        return -EINVAL;
+    }
+}
 
-    if (cmd == F_GETPIPE_SZ) {
-        if (!vfs_is_pipe_vfile(vf)) VFS_FCNTL_RETURN(-EINVAL);
-        VFS_FCNTL_RETURN(pipe_get_size(vf));
+static int vfs_fcntl_add_seals(vfile_t *vf, long arg)
+{
+    if (!vfs_should_write(vf->flags))
+        return -EPERM;
+    int sealable = vfile_is_memfd(vf) ||
+        (vf->vnode && vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS);
+    if (!sealable)
+        return -EINVAL;
+    int seal_mask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW |
+                    F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+    if (arg & ~seal_mask)
+        return -EINVAL;
+    vnode_t *vn = vf->vnode;
+    if (!vn) {
+        if (__atomic_load_n(&vf->seals, __ATOMIC_ACQUIRE) & F_SEAL_SEAL)
+            return -EPERM;
+        __atomic_fetch_or(&vf->seals, (int)arg & seal_mask, __ATOMIC_RELEASE);
+        return 0;
     }
+    mutex_lock(&vn->write_lock);
+    uint64_t sf = spin_lock_irqsave(&vn->seal_lock);
+    int cur = vn->seals | vf->seals;
+    int rc = 0;
+    if (cur & F_SEAL_SEAL) {
+        rc = -EPERM;
+    } else if ((arg & F_SEAL_WRITE) && !(cur & F_SEAL_WRITE) &&
+               vn->shared_write_maps > 0) {
+        rc = -EBUSY;
+    } else {
+        int next = cur | ((int)arg & seal_mask);
+        __atomic_store_n(&vn->seals, next, __ATOMIC_RELEASE);
+        __atomic_store_n(&vf->seals, next, __ATOMIC_RELEASE);
+        if (vn->mnt && vn->mnt->type == FS_TYPE_RAMFS)
+            ramfs_inode_set_seals(vn, next);
+    }
+    spin_unlock_irqrestore(&vn->seal_lock, sf);
+    mutex_unlock(&vn->write_lock);
+    return rc;
+}
+
+static int vfs_fcntl_pipe_seal_cmd(vfile_t *vf, int cmd, long arg)
+{
+    if (cmd == F_GETPIPE_SZ)
+        return vfs_is_pipe_vfile(vf) ? pipe_get_size(vf) : -EINVAL;
     if (cmd == F_SETPIPE_SZ) {
-        if (!vfs_is_pipe_vfile(vf)) VFS_FCNTL_RETURN(-EINVAL);
-        if (arg <= 0) VFS_FCNTL_RETURN(-EINVAL);
-        /* Linux limits unprivileged pipe capacity to 1MB (pipe-max-size).
-         * With CAP_SYS_RESOURCE the limit is effectively unlimited. */
-        size_t pipe_max = 1048576;
-        if (!proc_has_cap(proc_current(), CAP_SYS_RESOURCE) && (size_t)arg > pipe_max)
-            VFS_FCNTL_RETURN(-EPERM);
-        VFS_FCNTL_RETURN(pipe_set_size(vf, (size_t)arg));
+        if (!vfs_is_pipe_vfile(vf) || arg <= 0)
+            return -EINVAL;
+        if (!proc_has_cap(proc_current(), CAP_SYS_RESOURCE) && (size_t)arg > 1048576)
+            return -EPERM;
+        return pipe_set_size(vf, (size_t)arg);
     }
-
     if (cmd == F_GET_SEALS) {
         int sealable = vfile_is_memfd(vf) ||
             (vf->vnode && vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS);
-        if (!sealable)
-            VFS_FCNTL_RETURN(-EINVAL);
-        VFS_FCNTL_RETURN(vfile_get_seals(vf));
+        return sealable ? vfile_get_seals(vf) : -EINVAL;
     }
-    if (cmd == F_ADD_SEALS) {
-        /* Seals are a promise made by the file's owner about future writes:
-         * require the descriptor to be open for writing and the inode to be
-         * sealable (ramfs/memfd), and reject unknown seal bits instead of
-         * silently masking them away. */
-        if (!vfs_should_write(vf->flags))
-            VFS_FCNTL_RETURN(-EPERM);
-        int sealable = vfile_is_memfd(vf) ||
-            (vf->vnode && vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS);
-        if (!sealable)
-            VFS_FCNTL_RETURN(-EINVAL);
-        int seal_mask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW |
-                        F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
-        if (arg & ~seal_mask)
-            VFS_FCNTL_RETURN(-EINVAL);
-        vnode_t *vn = vf->vnode;
-        if (vn) {
-            /* Serialize seal installation with in-flight writes and truncates
-             * via write_lock before taking the leaf seal_lock used by mmap
-             * admission (strict lock order: write_lock -> seal_lock). */
-            mutex_lock(&vn->write_lock);
-            uint64_t sf = spin_lock_irqsave(&vn->seal_lock);
-            int cur = vn->seals | vf->seals;
-            if (cur & F_SEAL_SEAL) {
-                spin_unlock_irqrestore(&vn->seal_lock, sf);
-                mutex_unlock(&vn->write_lock);
-                VFS_FCNTL_RETURN(-EPERM);
-            }
-            if ((arg & F_SEAL_WRITE) && !(cur & F_SEAL_WRITE) &&
-                vn->shared_write_maps > 0) {
-                spin_unlock_irqrestore(&vn->seal_lock, sf);
-                mutex_unlock(&vn->write_lock);
-                VFS_FCNTL_RETURN(-EBUSY);
-            }
-            int next = cur | ((int)arg & seal_mask);
-            __atomic_store_n(&vn->seals, next, __ATOMIC_RELEASE);
-            __atomic_store_n(&vf->seals, next, __ATOMIC_RELEASE);
-            if (vn->mnt && vn->mnt->type == FS_TYPE_RAMFS)
-                ramfs_inode_set_seals(vn, next);
-            spin_unlock_irqrestore(&vn->seal_lock, sf);
-            mutex_unlock(&vn->write_lock);
-        } else {
-            int cur = __atomic_load_n(&vf->seals, __ATOMIC_ACQUIRE);
-            if (cur & F_SEAL_SEAL)
-                VFS_FCNTL_RETURN(-EPERM);
-            __atomic_fetch_or(&vf->seals, (int)arg & seal_mask, __ATOMIC_RELEASE);
-        }
-        VFS_FCNTL_RETURN(0);
-    }
+    return vfs_fcntl_add_seals(vf, arg);
+}
 
-    if (cmd == F_GET_RW_HINT || cmd == F_GET_FILE_RW_HINT) {
-        if (!arg) VFS_FCNTL_RETURN(-EFAULT);
-        VFS_FCNTL_RETURN(copy_to_user((void *)arg, &vf->rw_hint, sizeof(vf->rw_hint)) < 0 ? -EFAULT : 0);
-    }
-    if (cmd == F_SET_RW_HINT || cmd == F_SET_FILE_RW_HINT) {
-        if (!arg) VFS_FCNTL_RETURN(-EFAULT);
+static int vfs_fcntl_misc_cmd(vfile_t *vf, int cmd, long arg)
+{
+    switch (cmd) {
+    case F_GETPIPE_SZ:
+    case F_SETPIPE_SZ:
+    case F_GET_SEALS:
+    case F_ADD_SEALS:
+        return vfs_fcntl_pipe_seal_cmd(vf, cmd, arg);
+    case F_GET_RW_HINT:
+    case F_GET_FILE_RW_HINT:
+        return (!arg || copy_to_user((void *)arg, &vf->rw_hint, sizeof(vf->rw_hint)) < 0)
+                   ? -EFAULT : 0;
+    case F_SET_RW_HINT:
+    case F_SET_FILE_RW_HINT: {
         uint64_t hint;
-        if (copy_from_user(&hint, (void *)arg, sizeof(hint)) < 0) VFS_FCNTL_RETURN(-EFAULT);
+        if (!arg || copy_from_user(&hint, (void *)arg, sizeof(hint)) < 0)
+            return -EFAULT;
         vf->rw_hint = hint;
-        VFS_FCNTL_RETURN(0);
+        return 0;
     }
-
-    if (cmd == F_SETLEASE) {
-        int ltype = (int)arg;
+    case F_SETLEASE: {
+        int ltype = (int)arg, acc = vf->flags & 3;
         if (ltype != F_RDLCK && ltype != F_WRLCK)
-            VFS_FCNTL_RETURN(-EINVAL);
-        int acc = vf->flags & 3;
-        if (ltype == F_RDLCK && acc == O_WRONLY)
-            VFS_FCNTL_RETURN(-EAGAIN);
-        if (ltype == F_WRLCK && acc == O_RDONLY)
-            VFS_FCNTL_RETURN(-EAGAIN);
+            return -EINVAL;
+        if ((ltype == F_RDLCK && acc == O_WRONLY) ||
+            (ltype == F_WRLCK && acc == O_RDONLY))
+            return -EAGAIN;
         vf->lease = ltype;
-        VFS_FCNTL_RETURN(0);
+        return 0;
     }
-    if (cmd == F_GETLEASE)
-        VFS_FCNTL_RETURN(vf->lease);
-    if (cmd == F_NOTIFY || cmd == F_CANCELLK)
-        VFS_FCNTL_RETURN(0);
+    case F_GETLEASE: return vf->lease;
+    case F_NOTIFY:
+    case F_CANCELLK: return 0;
+    default:         return -EINVAL;
+    }
+}
 
-    VFS_FCNTL_RETURN(-EINVAL);
-#undef VFS_FCNTL_RETURN
+int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
+    if (!vf) return -EBADF;
+    task_t *t = proc_current();
+    int owner = t ? proc_task_tgid(t) : 0;
+
+    switch (cmd) {
+    case F_GETFL:
+        return __atomic_load_n(&vf->flags, __ATOMIC_RELAXED);
+    case F_SETFL: {
+        int fixed = __atomic_load_n(&vf->flags, __ATOMIC_RELAXED) & (O_ACCMODE | O_SYNC);
+        __atomic_store_n(&vf->flags,
+            fixed | ((int)arg & ~(O_ACCMODE | O_SYNC | O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC)),
+            __ATOMIC_RELAXED);
+        return 0;
+    }
+    case F_DUPFD:
+    case F_DUPFD_CLOEXEC: return -EINVAL;
+    case F_GETFD:
+    case F_SETFD:         return 0;
+    case F_GETLK:         return vfs_fcntl_getlk(vf, arg, FS_LOCK_OWNER_PID, owner);
+    case F_SETLK:         return vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_PID, owner, 0);
+    case F_SETLKW:        return vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_PID, owner, 1);
+    case F_OFD_GETLK:     return vfs_fcntl_getlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf);
+    case F_OFD_SETLK:     return vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf, 0);
+    case F_OFD_SETLKW:    return vfs_fcntl_setlk(vf, arg, FS_LOCK_OWNER_OFD, (uintptr_t)vf, 1);
+    case F_SETOWN:
+    case F_GETOWN:
+    case F_SETOWN_EX:
+    case F_GETOWN_EX:
+    case F_SETSIG:
+    case F_GETSIG:
+    case F_GETOWNER_UIDS: return vfs_fcntl_owner_cmd(vf, t, cmd, arg);
+    default:              return vfs_fcntl_misc_cmd(vf, cmd, arg);
+    }
 }
 
 /* Mount operations moved to fs/vfs/mount_ops.c */

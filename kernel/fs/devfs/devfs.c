@@ -556,296 +556,187 @@ static int devfs_emit_visible(char *out, size_t count, size_t *total,
     return 0;
 }
 
+typedef struct {
+    const char *name;
+    uint8_t type;
+} devfs_static_ent_t;
+
+static void devfs_readdir_root_or_num(int kind, char *out, size_t count,
+                                      size_t *total, size_t *idx,
+                                      unsigned *visible)
+{
+    unsigned ordinal = 0;
+    for (;;) {
+        class_device_t *cdev = class_device_get_nth(ordinal++);
+        if (!cdev)
+            break;
+        int ok = (kind == DEVFS_ROOT) ? devfs_root_class_kind(cdev)
+                                      : devfs_numbered_class_kind(kind, cdev);
+        if (ok < 0) {
+            class_device_put(cdev);
+            continue;
+        }
+        char num_name[16];
+        const char *name = cdev->name;
+        uint8_t dtype = class_device_dirent_type(cdev);
+        if (kind != DEVFS_ROOT) {
+            snprintf(num_name, sizeof(num_name), "%u:%u",
+                     devnum_major(cdev->devt), devnum_minor(cdev->devt));
+            name = num_name;
+            dtype = (kind == DEVFS_BLOCK_DIR) ? DT_BLK : DT_CHR;
+        }
+        int err = devfs_emit_visible(out, count, total, idx, visible,
+                                     devfs_class_ino(cdev), name, dtype);
+        class_device_put(cdev);
+        if (err)
+            break;
+    }
+}
+
+static void devfs_readdir_input(char *out, size_t count, size_t *total,
+                                size_t *idx, unsigned ordinal)
+{
+    unsigned zero = 0;
+    for (;;) {
+        class_device_t *cdev = class_device_get_by_type(DEV_CLASS_INPUT, ordinal++);
+        if (!cdev)
+            break;
+        int err = devfs_emit_visible(out, count, total, idx, &zero,
+                                     devfs_class_ino(cdev), cdev->name, DT_CHR);
+        class_device_put(cdev);
+        if (err)
+            break;
+    }
+}
+
+static void devfs_readdir_dri(char *out, size_t count, size_t *total,
+                              size_t *idx, unsigned *visible)
+{
+    unsigned first = 0;
+    for (;;) {
+        class_device_t *cdev = class_device_get_from_index(DEV_CLASS_DISPLAY, first);
+        if (!cdev)
+            break;
+        first = cdev->index + 1;
+        char names[2][CLASS_DEVICE_NAME_MAX];
+        snprintf(names[0], sizeof(names[0]), "card%u", cdev->index);
+        snprintf(names[1], sizeof(names[1]), "renderD%u", 128U + cdev->index);
+        int stop = 0;
+        for (unsigned n = 0; n < 2 && !stop; n++)
+            stop = devfs_emit_visible(out, count, total, idx, visible,
+                                      devfs_class_ino(cdev), names[n], DT_CHR);
+        class_device_put(cdev);
+        if (stop)
+            break;
+    }
+}
+
+static void devfs_readdir_snd(char *out, size_t count, size_t *total,
+                              size_t *idx, unsigned *visible)
+{
+    unsigned first = 0, logical_card = 0;
+    for (;;) {
+        class_device_t *cdev = class_device_get_from_index(DEV_CLASS_AUDIO, first);
+        if (!cdev)
+            break;
+        first = cdev->index + 1;
+        int pcm_count = alsa_pcm_device_count(cdev);
+        if (pcm_count <= 0) {
+            class_device_put(cdev);
+            continue;
+        }
+        unsigned card = logical_card++;
+        char name[CLASS_DEVICE_NAME_MAX];
+        snprintf(name, sizeof(name), "controlC%u", card);
+        int stop = devfs_emit_visible(out, count, total, idx, visible,
+                                      devfs_class_ino(cdev), name, DT_CHR);
+        for (unsigned dev = 0; !stop && dev < (unsigned)pcm_count && dev < 1024; dev++) {
+            uint32_t flags = 0;
+            if (alsa_pcm_device_info(cdev, dev, &flags, NULL) < 0)
+                continue;
+            if (flags & A20_AUDIO_PCM_PLAYBACK) {
+                snprintf(name, sizeof(name), "pcmC%uD%up", card, dev);
+                stop = devfs_emit_visible(out, count, total, idx, visible,
+                                          devfs_class_ino(cdev), name, DT_CHR);
+            }
+            if (!stop && (flags & A20_AUDIO_PCM_CAPTURE)) {
+                snprintf(name, sizeof(name), "pcmC%uD%uc", card, dev);
+                stop = devfs_emit_visible(out, count, total, idx, visible,
+                                          devfs_class_ino(cdev), name, DT_CHR);
+            }
+        }
+        class_device_put(cdev);
+        if (stop)
+            break;
+    }
+}
+
 static int devfs_dir_readdir(vfile_t *vf, void *dirp, size_t count) {
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } root_entries[] = {
+    static const devfs_static_ent_t root_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR }, { "misc", DT_DIR },
         { "null", DT_CHR }, { "zero", DT_CHR }, { "tty", DT_CHR },
-        { "random", DT_CHR }, { "urandom", DT_CHR },
-        { "cpu_dma_latency", DT_CHR },
-        { "rtc", DT_CHR },
-        { "console", DT_CHR },
-        { "loop0", DT_BLK }, { "loop1", DT_BLK },
-        { "loop2", DT_BLK }, { "loop3", DT_BLK },
-        { "loop4", DT_BLK }, { "loop5", DT_BLK },
-        { "loop6", DT_BLK }, { "loop7", DT_BLK },
-    { "loop-control", DT_CHR },
-    { "ptmx", DT_CHR },
-        { "ntsync", DT_CHR },
-        { "net", DT_DIR },
-    { "pts", DT_DIR },
-        { "block", DT_DIR },
-        { "char", DT_DIR },
-        { "dri", DT_DIR },
-        { "snd", DT_DIR },
-        { "shm", DT_DIR },
-        { "input", DT_DIR },
+        { "random", DT_CHR }, { "urandom", DT_CHR }, { "cpu_dma_latency", DT_CHR },
+        { "rtc", DT_CHR }, { "console", DT_CHR },
+        { "loop0", DT_BLK }, { "loop1", DT_BLK }, { "loop2", DT_BLK }, { "loop3", DT_BLK },
+        { "loop4", DT_BLK }, { "loop5", DT_BLK }, { "loop6", DT_BLK }, { "loop7", DT_BLK },
+        { "loop-control", DT_CHR }, { "ptmx", DT_CHR }, { "ntsync", DT_CHR },
+        { "net", DT_DIR }, { "pts", DT_DIR }, { "block", DT_DIR }, { "char", DT_DIR },
+        { "dri", DT_DIR }, { "snd", DT_DIR }, { "shm", DT_DIR }, { "input", DT_DIR },
     };
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } misc_entries[] = {
+    static const devfs_static_ent_t misc_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR }, { "rtc", DT_CHR },
     };
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } pts_entries[] = {
+    static const devfs_static_ent_t pts_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR },
         { "0", DT_CHR }, { "1", DT_CHR }, { "2", DT_CHR }, { "3", DT_CHR },
         { "4", DT_CHR }, { "5", DT_CHR }, { "6", DT_CHR }, { "7", DT_CHR },
     };
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } net_entries[] = {
+    static const devfs_static_ent_t net_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR }, { "tun", DT_CHR },
     };
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } dri_entries[] = {
+    static const devfs_static_ent_t dot_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR },
     };
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } input_entries[] = {
-        { ".", DT_DIR }, { "..", DT_DIR },
-    };
-    static const struct {
-        const char *name;
-        uint8_t type;
-    } snd_entries[] = {
+    static const devfs_static_ent_t snd_entries[] = {
         { ".", DT_DIR }, { "..", DT_DIR }, { "timer", DT_CHR },
     };
 
     int kind = (int)(intptr_t)vf->priv;
     if (kind == DEVFS_DYN_DIR)
         return devfs_dyn_readdir(vf, dirp, count);
-    const void *entries_void = NULL;
+    const devfs_static_ent_t *entries = NULL;
     size_t nentries = 0;
-    if (kind == DEVFS_ROOT) {
-        entries_void = root_entries;
-        nentries = sizeof(root_entries) / sizeof(root_entries[0]);
-    } else if (kind == DEVFS_MISC) {
-        entries_void = misc_entries;
-        nentries = sizeof(misc_entries) / sizeof(misc_entries[0]);
-    } else if (kind == DEVFS_NET_DIR) {
-        entries_void = net_entries;
-        nentries = sizeof(net_entries) / sizeof(net_entries[0]);
-    } else if (kind == DEVFS_PTS_DIR) {
-        entries_void = pts_entries;
-        nentries = sizeof(pts_entries) / sizeof(pts_entries[0]);
-    } else if (kind == DEVFS_DRI_DIR) {
-        entries_void = dri_entries;
-        nentries = sizeof(dri_entries) / sizeof(dri_entries[0]);
-    } else if (kind == DEVFS_INPUT_DIR) {
-        entries_void = input_entries;
-        nentries = sizeof(input_entries) / sizeof(input_entries[0]);
-    } else if (kind == DEVFS_SND_DIR) {
-        entries_void = snd_entries;
-        nentries = sizeof(snd_entries) / sizeof(snd_entries[0]);
-    } else if (kind == DEVFS_BLOCK_DIR || kind == DEVFS_CHAR_DIR) {
-        entries_void = NULL;
-        nentries = 0;
-    } else {
-        return -ENOTDIR;
+    switch (kind) {
+    case DEVFS_ROOT:      entries = root_entries; nentries = sizeof(root_entries) / sizeof(*entries); break;
+    case DEVFS_MISC:      entries = misc_entries; nentries = sizeof(misc_entries) / sizeof(*entries); break;
+    case DEVFS_NET_DIR:   entries = net_entries;  nentries = sizeof(net_entries) / sizeof(*entries); break;
+    case DEVFS_PTS_DIR:   entries = pts_entries;  nentries = sizeof(pts_entries) / sizeof(*entries); break;
+    case DEVFS_DRI_DIR:
+    case DEVFS_INPUT_DIR: entries = dot_entries;  nentries = sizeof(dot_entries) / sizeof(*entries); break;
+    case DEVFS_SND_DIR:   entries = snd_entries;  nentries = sizeof(snd_entries) / sizeof(*entries); break;
+    case DEVFS_BLOCK_DIR:
+    case DEVFS_CHAR_DIR:  break;
+    default:              return -ENOTDIR;
     }
 
-    const typeof(root_entries[0]) *entries = entries_void;
-    size_t idx = vf->offset;
-    size_t total = 0;
+    size_t idx = vf->offset, total = 0;
     char *out = (char *)dirp;
+    unsigned zero = 0;
     while (idx < nentries) {
-        size_t namelen = strlen(entries[idx].name);
-        size_t reclen = (offsetof(vfs_dirent64_t, d_name) + namelen + 1 + 7) & ~7UL;
-        if (total + reclen > count)
+        if (devfs_emit_visible(out, count, &total, &idx, &zero,
+                               idx + 1, entries[idx].name, entries[idx].type))
             break;
-
-        vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-        d->d_ino = idx + 1;
-        d->d_off = (int64_t)(idx + 1);
-        d->d_reclen = (uint16_t)reclen;
-        d->d_type = entries[idx].type;
-        memcpy(d->d_name, entries[idx].name, namelen + 1);
-        total += reclen;
-        idx++;
     }
-
-    if (kind == DEVFS_ROOT && idx >= nentries) {
+    if (idx >= nentries) {
         unsigned visible = (unsigned)(idx - nentries);
-        unsigned ordinal = 0;
-        for (;;) {
-            class_device_t *cdev = class_device_get_nth(ordinal++);
-            if (!cdev)
-                break;
-            if (devfs_root_class_kind(cdev) < 0) {
-                class_device_put(cdev);
-                continue;
-            }
-            if (visible > 0) {
-                visible--;
-                class_device_put(cdev);
-                continue;
-            }
-            size_t namelen = strlen(cdev->name);
-            size_t reclen = (offsetof(vfs_dirent64_t, d_name) + namelen + 1 + 7) & ~7UL;
-            if (total + reclen > count) {
-                class_device_put(cdev);
-                break;
-            }
-            vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-            d->d_ino = devfs_class_ino(cdev);
-            d->d_off = (int64_t)(idx + 1);
-            d->d_reclen = (uint16_t)reclen;
-            d->d_type = class_device_dirent_type(cdev);
-            memcpy(d->d_name, cdev->name, namelen + 1);
-            total += reclen;
-            idx++;
-            class_device_put(cdev);
-        }
-    } else if (kind == DEVFS_INPUT_DIR && idx >= nentries) {
-        /* Every eventN is the corresponding published physical device.
-         * The aggregate compatibility node is only /dev/event0. */
-        unsigned ordinal = (unsigned)(idx - nentries);
-        for (;;) {
-            class_device_t *cdev = class_device_get_by_type(DEV_CLASS_INPUT,
-                                                             ordinal++);
-            if (!cdev)
-                break;
-            const char *name = cdev->name;
-            size_t namelen = strlen(name);
-            size_t reclen = (offsetof(vfs_dirent64_t, d_name) + namelen + 1 + 7) & ~7UL;
-            if (total + reclen > count) {
-                class_device_put(cdev);
-                break;
-            }
-            vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-            d->d_ino = devfs_class_ino(cdev);
-            d->d_off = (int64_t)(idx + 1);
-            d->d_reclen = (uint16_t)reclen;
-            d->d_type = DT_CHR;
-            memcpy(d->d_name, name, namelen + 1);
-            total += reclen;
-            idx++;
-            class_device_put(cdev);
-        }
-    } else if ((kind == DEVFS_BLOCK_DIR || kind == DEVFS_CHAR_DIR) && idx >= nentries) {
-        /* List all class devices as major:minor, matching Linux /dev/block
-         * and /dev/char conventions so eudev can resolve them. */
-        unsigned visible = (unsigned)(idx - nentries);
-        unsigned ordinal = 0;
-        for (;;) {
-            class_device_t *cdev = class_device_get_nth(ordinal++);
-            if (!cdev) break;
-            if (devfs_numbered_class_kind(kind, cdev) < 0) {
-                class_device_put(cdev);
-                continue;
-            }
-            if (visible > 0) {
-                visible--;
-                class_device_put(cdev);
-                continue;
-            }
-            unsigned major = devnum_major(cdev->devt);
-            unsigned minor = devnum_minor(cdev->devt);
-            char name[16];
-            snprintf(name, sizeof(name), "%u:%u", major, minor);
-            size_t namelen = strlen(name);
-            size_t reclen = (offsetof(vfs_dirent64_t, d_name) + namelen + 1 + 7) & ~7UL;
-            if (total + reclen > count) {
-                class_device_put(cdev);
-                break;
-            }
-            vfs_dirent64_t *d = (vfs_dirent64_t *)(out + total);
-            d->d_ino = devfs_class_ino(cdev);
-            d->d_off = (int64_t)(idx + 1);
-            d->d_reclen = (uint16_t)reclen;
-            d->d_type = (kind == DEVFS_BLOCK_DIR) ? DT_BLK : DT_CHR;
-            memcpy(d->d_name, name, namelen + 1);
-            total += reclen;
-            idx++;
-            class_device_put(cdev);
-        }
-    } else if (kind == DEVFS_DRI_DIR && idx >= nentries) {
-        /* Display names are a projection of the class registry. */
-        unsigned visible = (unsigned)(idx - nentries);
-        unsigned first = 0;
-        for (;;) {
-            class_device_t *cdev =
-                class_device_get_from_index(DEV_CLASS_DISPLAY, first);
-            if (!cdev)
-                break;
-            first = cdev->index + 1;
-            char names[2][CLASS_DEVICE_NAME_MAX];
-            snprintf(names[0], sizeof(names[0]), "card%u", cdev->index);
-            snprintf(names[1], sizeof(names[1]), "renderD%u",
-                     128U + cdev->index);
-            for (unsigned n = 0; n < 2; n++) {
-                if (devfs_emit_visible(out, count, &total, &idx, &visible,
-                                       devfs_class_ino(cdev), names[n],
-                                       DT_CHR)) {
-                    class_device_put(cdev);
-                    goto class_done;
-                }
-            }
-            class_device_put(cdev);
-        }
-class_done: ;
-    } else if (kind == DEVFS_SND_DIR && idx >= nentries) {
-        /* controlCN names the card; pcmCNDM{p,c} names each published PCM
-         * device M on that card.  Skip tone-only devices (such as pc-speaker)
-         * that publish no PCM streams so real PCM sound cards start at card 0. */
-        unsigned visible = (unsigned)(idx - nentries);
-        unsigned first = 0;
-        unsigned logical_card = 0;
-        for (;;) {
-            class_device_t *cdev =
-                class_device_get_from_index(DEV_CLASS_AUDIO, first);
-            if (!cdev)
-                break;
-            first = cdev->index + 1;
-            int pcm_count = alsa_pcm_device_count(cdev);
-            if (pcm_count <= 0) {
-                class_device_put(cdev);
-                continue;
-            }
-            unsigned card = logical_card++;
-            char name[CLASS_DEVICE_NAME_MAX];
-            snprintf(name, sizeof(name), "controlC%u", card);
-            if (devfs_emit_visible(out, count, &total, &idx, &visible,
-                                   devfs_class_ino(cdev), name, DT_CHR)) {
-                class_device_put(cdev);
-                goto snd_done;
-            }
-            for (unsigned device = 0;
-                 device < (unsigned)pcm_count && device < 1024; device++) {
-                uint32_t flags = 0;
-                if (alsa_pcm_device_info(cdev, device, &flags, NULL) < 0)
-                    continue;
-                if (flags & A20_AUDIO_PCM_PLAYBACK) {
-                    snprintf(name, sizeof(name), "pcmC%uD%up", card, device);
-                    if (devfs_emit_visible(out, count, &total, &idx, &visible,
-                                           devfs_class_ino(cdev), name, DT_CHR)) {
-                        class_device_put(cdev);
-                        goto snd_done;
-                    }
-                }
-                if (flags & A20_AUDIO_PCM_CAPTURE) {
-                    snprintf(name, sizeof(name), "pcmC%uD%uc", card, device);
-                    if (devfs_emit_visible(out, count, &total, &idx, &visible,
-                                           devfs_class_ino(cdev), name, DT_CHR)) {
-                        class_device_put(cdev);
-                        goto snd_done;
-                    }
-                }
-            }
-            class_device_put(cdev);
-        }
-snd_done: ;
+        if (kind == DEVFS_ROOT || kind == DEVFS_BLOCK_DIR || kind == DEVFS_CHAR_DIR)
+            devfs_readdir_root_or_num(kind, out, count, &total, &idx, &visible);
+        else if (kind == DEVFS_INPUT_DIR)
+            devfs_readdir_input(out, count, &total, &idx, visible);
+        else if (kind == DEVFS_DRI_DIR)
+            devfs_readdir_dri(out, count, &total, &idx, &visible);
+        else if (kind == DEVFS_SND_DIR)
+            devfs_readdir_snd(out, count, &total, &idx, &visible);
     }
     vf->offset = idx;
     return (int)total;
@@ -1564,6 +1455,59 @@ static int devfs_lookup_snd(vnode_t *dir, const char *name, vnode_t **out)
     return ret;
 }
 
+static vnode_t *devfs_find_static_node(int kind, const char *name) {
+    for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
+        if (g_nodes[i].kind == kind && (!name || strcmp(name, g_nodes[i].name) == 0))
+            return node_to_vnode(i);
+    }
+    return NULL;
+}
+
+static int devfs_lookup_pts(vnode_t *dir, const char *name, vnode_t **out) {
+    vnode_t *vn = devfs_find_static_node(DEVFS_PTS, name);
+    if (vn) {
+        *out = vn;
+        return 0;
+    }
+    if (name[0] < '0' || name[0] > '9')
+        return -ENOENT;
+    unsigned idx = 0;
+    const char *p = name;
+    while (*p >= '0' && *p <= '9') {
+        idx = idx * 10 + (unsigned)(*p - '0');
+        if (idx >= 64)
+            return -ENOENT;
+        p++;
+    }
+    if (*p != '\0')
+        return -ENOENT;
+    static char pts_dyn_names[64][4];
+    char *stored = pts_dyn_names[idx];
+    if (!stored[0])
+        snprintf(stored, 4, "%u", idx);
+    devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
+    vn = kcalloc(1, sizeof(*vn));
+    if (!dynamic || !vn) {
+        kfree(dynamic);
+        kfree(vn);
+        return -ENOMEM;
+    }
+    dynamic->kind = DEVFS_PTS;
+    dynamic->name = stored;
+    dynamic->rdev = 0x8000U + idx;
+    dynamic->dynamic = 1;
+    vn->ino = 0x30000U + idx;
+    vn->type = VFS_FT_REGULAR;
+    vn->mode = S_IFCHR | 0660;
+    vnode_ref_init(vn, 1);
+    vn->parent = dir;
+    vnode_get(dir);
+    vn->fs_data = dynamic;
+    vn->ops = &g_devfs_ops;
+    *out = vn;
+    return 0;
+}
+
 static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
     devfs_node_t *node = (devfs_node_t *)dir->fs_data;
     if (!node || !out) return -ENOENT;
@@ -1588,7 +1532,8 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
         }
     }
 
-    if (node->kind == DEVFS_ROOT) {
+    switch (node->kind) {
+    case DEVFS_ROOT: {
         int static_idx = devfs_static_index_find(name);
         if (static_idx > 0) {
             *out = node_to_vnode((size_t)static_idx);
@@ -1601,86 +1546,31 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
                 return devfs_class_vnode(dir, cdev, kind, devfs_class_mode(kind, cdev), out);
         }
         class_device_put(cdev);
-    } else if (node->kind == DEVFS_NET_DIR && strcmp(name, "tun") == 0) {
-        for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
-            if (g_nodes[i].kind == DEVFS_TUN) {
-                *out = node_to_vnode(i);
-                return 0;
-            }
-        }
-    } else if (node->kind == DEVFS_MISC && strcmp(name, "rtc") == 0) {
-        for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
-            if (g_nodes[i].kind == DEVFS_RTC && strcmp(g_nodes[i].name, "rtc") == 0) {
-                *out = node_to_vnode(i);
-                return 0;
-            }
-        }
-    } else if (node->kind == DEVFS_PTS_DIR) {
-        for (size_t i = 1; i < sizeof(g_nodes) / sizeof(g_nodes[0]); i++) {
-            if (g_nodes[i].kind == DEVFS_PTS && strcmp(name, g_nodes[i].name) == 0) {
-                *out = node_to_vnode(i);
-                return 0;
-            }
-        }
-        /* Beyond the static 0-7 entries: accept any numeric slave name in
-         * [0, MAX_PTYS) so ptsname() results stay openable.  Name storage
-         * is a static per-index buffer because devfs_release never frees
-         * node->name. */
-        if (name[0] >= '0' && name[0] <= '9') {
-            unsigned idx = 0;
-            const char *p = name;
-            while (*p >= '0' && *p <= '9') {
-                idx = idx * 10 + (unsigned)(*p - '0');
-                if (idx >= 64)
-                    return -ENOENT;
-                p++;
-            }
-            if (*p != '\0')
-                return -ENOENT;
-            static char pts_dyn_names[64][4];
-            char *stored = pts_dyn_names[idx];
-            if (!stored[0]) {
-                if (idx >= 10) {
-                    stored[0] = (char)('0' + idx / 10);
-                    stored[1] = (char)('0' + idx % 10);
-                    stored[2] = '\0';
-                } else {
-                    stored[0] = (char)('0' + idx);
-                    stored[1] = '\0';
-                }
-            }
-            devfs_node_t *dynamic = kcalloc(1, sizeof(*dynamic));
-            vnode_t *vn = kcalloc(1, sizeof(*vn));
-            if (!dynamic || !vn) {
-                kfree(dynamic);
-                kfree(vn);
-                return -ENOMEM;
-            }
-            dynamic->kind = DEVFS_PTS;
-            dynamic->name = stored;
-            dynamic->rdev = 0x8000U + idx;
-            dynamic->dynamic = 1;
-            vn->ino = 0x30000U + idx;
-            vn->type = VFS_FT_REGULAR;
-            vn->mode = S_IFCHR | 0660;
-            vnode_ref_init(vn, 1);
-            vn->parent = dir;
-            vnode_get(dir);
-            vn->fs_data = dynamic;
-            vn->ops = &g_devfs_ops;
-            *out = vn;
+        return -ENOENT;
+    }
+    case DEVFS_NET_DIR:
+        if (strcmp(name, "tun") == 0 && (*out = devfs_find_static_node(DEVFS_TUN, NULL)))
             return 0;
-        }
-    } else if (node->kind == DEVFS_DRI_DIR) {
+        return -ENOENT;
+    case DEVFS_MISC:
+        if (strcmp(name, "rtc") == 0 && (*out = devfs_find_static_node(DEVFS_RTC, "rtc")))
+            return 0;
+        return -ENOENT;
+    case DEVFS_PTS_DIR:
+        return devfs_lookup_pts(dir, name, out);
+    case DEVFS_DRI_DIR:
         return devfs_lookup_dri(dir, name, out);
-    } else if (node->kind == DEVFS_INPUT_DIR) {
+    case DEVFS_INPUT_DIR: {
         class_device_t *cdev = class_device_get_by_name(name);
         if (cdev && cdev->class_type == DEV_CLASS_INPUT)
             return devfs_class_vnode(dir, cdev, DEVFS_INPUT, 0660, out);
         class_device_put(cdev);
-    } else if (node->kind == DEVFS_SND_DIR) {
+        return -ENOENT;
+    }
+    case DEVFS_SND_DIR:
         return devfs_lookup_snd(dir, name, out);
-    } else if (node->kind == DEVFS_BLOCK_DIR || node->kind == DEVFS_CHAR_DIR) {
+    case DEVFS_BLOCK_DIR:
+    case DEVFS_CHAR_DIR: {
         uint32_t devt;
         if (devnum_parse(name, &devt)) {
             class_device_t *cdev = class_device_get_by_devt(devt);
@@ -1691,8 +1581,11 @@ static int devfs_lookup(vnode_t *dir, const char *name, vnode_t **out) {
             }
             class_device_put(cdev);
         }
+        return -ENOENT;
     }
-    return -ENOENT;
+    default:
+        return -ENOENT;
+    }
 }
 
 static void fill_char_kstat(kstat_t *st, uint64_t rdev) {
@@ -1736,49 +1629,46 @@ static int devfs_stat(vnode_t *vn, kstat_t *st) {
     devfs_node_t *node = (devfs_node_t *)vn->fs_data;
     if (!node || !st) return -EINVAL;
     memset(st, 0, sizeof(*st));
-    if (node->kind == DEVFS_ROOT || node->kind == DEVFS_MISC ||
-        node->kind == DEVFS_SHM_DIR || node->kind == DEVFS_PTS_DIR ||
-        node->kind == DEVFS_DRI_DIR || node->kind == DEVFS_SND_DIR ||
-        node->kind == DEVFS_INPUT_DIR || node->kind == DEVFS_BLOCK_DIR ||
-        node->kind == DEVFS_CHAR_DIR || node->kind == DEVFS_DYN_DIR) {
+    st->st_nlink = 1;
+    switch (node->kind) {
+    case DEVFS_ROOT: case DEVFS_MISC: case DEVFS_SHM_DIR: case DEVFS_PTS_DIR:
+    case DEVFS_DRI_DIR: case DEVFS_SND_DIR: case DEVFS_INPUT_DIR:
+    case DEVFS_BLOCK_DIR: case DEVFS_CHAR_DIR: case DEVFS_DYN_DIR:
         st->st_mode = S_IFDIR | 0555;
-        st->st_uid = 0;
-        st->st_gid = 0;
         st->st_nlink = 2;
         st->st_blksize = 4096;
-    } else if (node->kind == DEVFS_DYN_SYMLINK && node->dyn) {
-        st->st_mode = S_IFLNK | 0777;
-        st->st_size = strlen(node->dyn->target);
-        st->st_nlink = 1;
-    } else if (node->kind == DEVFS_DYN_SOCKET) {
+        break;
+    case DEVFS_DYN_SYMLINK:
+        if (node->dyn) {
+            st->st_mode = S_IFLNK | 0777;
+            st->st_size = strlen(node->dyn->target);
+        } else {
+            fill_char_kstat(st, node->rdev);
+        }
+        break;
+    case DEVFS_DYN_SOCKET:
         st->st_mode = __atomic_load_n(&node->dyn->mode, __ATOMIC_RELAXED);
         st->st_uid = __atomic_load_n(&node->dyn->uid, __ATOMIC_RELAXED);
         st->st_gid = __atomic_load_n(&node->dyn->gid, __ATOMIC_RELAXED);
-        st->st_nlink = 1;
-    } else if (node->kind == DEVFS_CLASS && node->class_dev) {
-        st->st_mode = (node->class_dev->class_type == DEV_CLASS_BLOCK ?
-                       S_IFBLK : S_IFCHR) |
-                      (class_device_has_file_protocol(node->class_dev) ? 0600 : 0660);
-        st->st_rdev = node->rdev;
-        st->st_uid = 0;
-        st->st_gid = 0;
-        st->st_nlink = 1;
-        st->st_blksize = 4096;
-    } else if (node->kind == DEVFS_LOOP) {
+        break;
+    case DEVFS_CLASS:
+        if (node->class_dev) {
+            st->st_mode = (node->class_dev->class_type == DEV_CLASS_BLOCK ? S_IFBLK : S_IFCHR) |
+                          (class_device_has_file_protocol(node->class_dev) ? 0600 : 0660);
+            st->st_rdev = node->rdev;
+            st->st_blksize = 4096;
+        } else {
+            fill_char_kstat(st, node->rdev);
+        }
+        break;
+    case DEVFS_LOOP:
         st->st_mode = S_IFBLK | 0660;
         st->st_rdev = node->rdev;
-        st->st_uid = 0;
-        st->st_gid = 0;
-        st->st_nlink = 1;
         st->st_blksize = 4096;
-    } else if (node->kind == DEVFS_LOOP_CTRL) {
+        break;
+    default:
         fill_char_kstat(st, node->rdev);
-    } else if (node->kind == DEVFS_PTMX) {
-        fill_char_kstat(st, node->rdev);
-    } else if (node->kind == DEVFS_PTS) {
-        fill_char_kstat(st, node->rdev);
-    } else {
-        fill_char_kstat(st, node->rdev);
+        break;
     }
     if (node->kind == DEVFS_NULL || node->kind == DEVFS_ZERO) {
         uint64_t flags = spin_lock_irqsave(&g_devfs_birth_lock);
@@ -1786,8 +1676,6 @@ static int devfs_stat(vnode_t *vn, kstat_t *st) {
         st->st_atime_nsec = st->st_mtime_nsec = st->st_ctime_nsec = g_devfs_birth[1];
         spin_unlock_irqrestore(&g_devfs_birth_lock, flags);
     }
-    /* Static device nodes get their policy here rather than in each branch
-     * above, so a newly added kind cannot silently inherit 0666. */
     uint32_t fmt = st->st_mode & S_IFMT;
     if (!node->dynamic && (fmt == S_IFCHR || fmt == S_IFBLK))
         st->st_mode = fmt | devfs_static_device_mode(node->kind);
@@ -1817,6 +1705,110 @@ static vfile_t *devfs_open_failed(vfile_t *vf, int error) {
     return NULL;
 }
 
+static vfile_t *devfs_open_abort(vfile_t *vf) {
+    vnode_put(vf->vnode);
+    vfile_free(vf);
+    return NULL;
+}
+
+static vfile_t *devfs_adopt_vfile(vfile_t *tmp_vf, vfile_t *real_vf,
+                                  vnode_t *vn, int extra_flags) {
+    if (!real_vf)
+        return devfs_open_abort(tmp_vf);
+    real_vf->flags |= extra_flags;
+    vnode_put(tmp_vf->vnode);
+    vfile_free(tmp_vf);
+    real_vf->vnode = vn;
+    vnode_get(vn);
+    return real_vf;
+}
+
+static vfile_t *devfs_open_ctty(vfile_t *vf, int flags) {
+    uint64_t epoch;
+    uint32_t id = tty_control_current(&epoch);
+    if (!id)
+        return devfs_open_failed(vf, -ENXIO);
+    if (id == TTY_CONSOLE_ID) {
+        vf->ops = &g_devfs_tty_ops;
+        vf->priv = (void *)(intptr_t)DEVFS_TTY;
+    } else {
+        int idx = (int)id - 2;
+        int r = pty_slave_open(idx);
+        if (r < 0)
+            return devfs_open_failed(vf, r);
+        vf->ops = &g_devfs_pts_ops;
+        vf->priv = (void *)(intptr_t)idx;
+    }
+    tty_control_bind(vf, id, 0, flags | O_NOCTTY);
+    if (vf->tty_io_epoch != epoch || tty_control_current(NULL) != id) {
+        if (vf->ops->close)
+            vf->ops->close(vf);
+        return devfs_open_failed(vf, -ENXIO);
+    }
+    return vf;
+}
+
+static vfile_t *devfs_open_node_special(vfile_t *vf, vnode_t *vn,
+                                        devfs_node_t *node, int flags) {
+    switch (node->kind) {
+    case DEVFS_FB: {
+        int rc = fb_file_open(vf, node->class_dev);
+        return rc < 0 ? devfs_open_failed(vf, rc) : vf;
+    }
+    case DEVFS_TUN:
+        vf->ops = &g_tun_ops;
+        return tun_file_open(vf) < 0 ? devfs_open_abort(vf) : vf;
+    case DEVFS_NTSYNC: {
+        int rc = ntsync_dev_open(vf);
+        return rc < 0 ? devfs_open_failed(vf, rc) : vf;
+    }
+#if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
+    case DEVFS_WIFI: {
+        extern int rtw89_file_open(vfile_t *file);
+        return rtw89_file_open(vf) < 0 ? devfs_open_abort(vf) : vf;
+    }
+#endif
+    case DEVFS_INPUT:
+        return input_file_open(vf, node->class_dev) < 0 ? devfs_open_abort(vf) : vf;
+    case DEVFS_CLASS:
+        if (!node->class_dev ||
+            !__atomic_load_n(&node->class_dev->online, __ATOMIC_ACQUIRE))
+            return devfs_open_abort(vf);
+        class_device_get(node->class_dev);
+        vf->priv = node->class_dev;
+        if (class_device_has_file_protocol(node->class_dev)) {
+            int rc = devfs_protocol_open(vf);
+            if (rc < 0) {
+                class_device_put(node->class_dev);
+                return devfs_open_failed(vf, rc);
+            }
+        } else {
+            vf->ops = &g_devfs_class_ops;
+        }
+        return vf;
+    case DEVFS_ALSA_CTL:
+        return devfs_adopt_vfile(vf, alsa_control_create_vfile_for_card(
+            node->alsa_card, node->alsa_class_index), vn, flags & O_NONBLOCK);
+    case DEVFS_ALSA_PCM:
+        return devfs_adopt_vfile(vf, alsa_pcm_create_vfile_for_card(
+            node->alsa_card, node->alsa_class_index, node->alsa_device,
+            node->alsa_playback), vn, flags & O_NONBLOCK);
+    case DEVFS_ALSA_TIMER:
+        return devfs_adopt_vfile(vf, alsa_timer_create_vfile(), vn,
+                                 flags & O_NONBLOCK);
+    case DEVFS_DRM: {
+        extern struct vfile *drm_create_vfile(void);
+        extern void drm_vfile_set_render_only(struct vfile *vf);
+        vfile_t *drm = drm_create_vfile();
+        if (drm && node->name && strncmp(node->name, "renderD", 7) == 0)
+            drm_vfile_set_render_only(drm);
+        return devfs_adopt_vfile(vf, drm, vn, 0);
+    }
+    default:
+        return devfs_open_failed(vf, -ENXIO);
+    }
+}
+
 static vfile_t *devfs_open_node(vnode_t *vn, devfs_node_t *node, int flags) {
     if (!node)
         return NULL;
@@ -1831,108 +1823,40 @@ static vfile_t *devfs_open_node(vnode_t *vn, devfs_node_t *node, int flags) {
 
     switch (node->kind) {
     case DEVFS_ROOT:
-    case DEVFS_MISC: vf->ops = &g_devfs_dir_ops; break;
-    case DEVFS_NULL: vf->ops = &g_devfs_null_ops; break;
-    case DEVFS_ZERO: vf->ops = &g_devfs_zero_ops; break;
-    case DEVFS_RANDOM: vf->ops = &g_devfs_random_ops; break;
-    case DEVFS_FULL: vf->ops = &g_devfs_full_ops; break;
-    case DEVFS_KMSG: vf->ops = &g_devfs_kmsg_ops; break;
-    case DEVFS_CTTY: {
-        uint64_t epoch;
-        uint32_t id = tty_control_current(&epoch);
-        if (!id) return devfs_open_failed(vf, -ENXIO);
-        if (id == TTY_CONSOLE_ID) {
-            vf->ops = &g_devfs_tty_ops;
-            vf->priv = (void *)(intptr_t)DEVFS_TTY;
-        } else {
-            int idx = (int)id - 2;
-            int r = pty_slave_open(idx);
-            if (r < 0) return devfs_open_failed(vf, r);
-            vf->ops = &g_devfs_pts_ops;
-            vf->priv = (void *)(intptr_t)idx;
-        }
-        tty_control_bind(vf, id, 0, flags | O_NOCTTY);
-        if (vf->tty_io_epoch != epoch || tty_control_current(NULL) != id) {
-            if (vf->ops->close) vf->ops->close(vf);
-            return devfs_open_failed(vf, -ENXIO);
-        }
-        break;
-    }
+    case DEVFS_MISC:
+    case DEVFS_PTS_DIR:
+    case DEVFS_DRI_DIR:
+    case DEVFS_INPUT_DIR:
+    case DEVFS_NET_DIR:
+    case DEVFS_BLOCK_DIR:
+    case DEVFS_CHAR_DIR:
+    case DEVFS_DYN_DIR:
+    case DEVFS_DYN_SYMLINK:
+    case DEVFS_SND_DIR:
+        vf->ops = &g_devfs_dir_ops;
+        return vf;
+    case DEVFS_NULL:      vf->ops = &g_devfs_null_ops; return vf;
+    case DEVFS_ZERO:      vf->ops = &g_devfs_zero_ops; return vf;
+    case DEVFS_RANDOM:    vf->ops = &g_devfs_random_ops; return vf;
+    case DEVFS_FULL:      vf->ops = &g_devfs_full_ops; return vf;
+    case DEVFS_KMSG:      vf->ops = &g_devfs_kmsg_ops; return vf;
+    case DEVFS_LOOP_CTRL: vf->ops = &g_devfs_loop_ctrl_ops; return vf;
+    case DEVFS_CTTY:      return devfs_open_ctty(vf, flags);
     case DEVFS_TTY:
         vf->ops = &g_devfs_tty_ops;
         tty_control_bind(vf, TTY_CONSOLE_ID, 0, flags);
-        break;
+        return vf;
     case DEVFS_RTC:
         if (node->class_dev) {
             class_device_get(node->class_dev);
             vf->priv = node->class_dev;
         }
         vf->ops = node->class_dev ? &g_devfs_rtc_class_ops : &g_devfs_rtc_ops;
-        break;
-    case DEVFS_FB: {
-        int rc = fb_file_open(vf, node->class_dev);
-        if (rc < 0) return devfs_open_failed(vf, rc);
-        break;
-    }
-    case DEVFS_TUN:
-        vf->ops = &g_tun_ops;
-        if (tun_file_open(vf) < 0) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        break;
-    case DEVFS_NTSYNC: {
-        int rc = ntsync_dev_open(vf);
-        if (rc < 0) return devfs_open_failed(vf, rc);
-        break;
-    }
-#if defined(CONFIG_WIFI_RTW89) && defined(CONFIG_DRIVER_DEPLOYMENT_EMBEDDED)
-    case DEVFS_WIFI: {
-        extern int rtw89_file_open(vfile_t *file);
-        if (rtw89_file_open(vf) < 0) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        break;
-    }
-#endif
-    case DEVFS_INPUT:
-        if (input_file_open(vf, node->class_dev) < 0) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        break;
-    case DEVFS_CLASS:
-        if (!node->class_dev || !__atomic_load_n(&node->class_dev->online,
-                                                 __ATOMIC_ACQUIRE)) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        class_device_get(node->class_dev);
-        vf->priv = node->class_dev;
-        if (class_device_has_file_protocol(node->class_dev)) {
-            int rc = devfs_protocol_open(vf);
-            if (rc < 0) {
-                class_device_put(node->class_dev);
-                return devfs_open_failed(vf, rc);
-            }
-        } else {
-            vf->ops = &g_devfs_class_ops;
-        }
-        break;
-    case DEVFS_LOOP: {
-        int loop_idx = (int)(node->rdev & 0xFF);
+        return vf;
+    case DEVFS_LOOP:
         vf->ops = &g_devfs_loop_ops;
-        vf->priv = (void *)(intptr_t)(loop_idx + 100);
-        break;
-    }
-    case DEVFS_LOOP_CTRL:
-        vf->ops = &g_devfs_loop_ctrl_ops;
-        break;
+        vf->priv = (void *)(intptr_t)((int)(node->rdev & 0xFF) + 100);
+        return vf;
     case DEVFS_PTMX: {
         int pty_idx = pty_alloc_and_open();
         if (pty_idx < 0)
@@ -1940,94 +1864,7 @@ static vfile_t *devfs_open_node(vnode_t *vn, devfs_node_t *node, int flags) {
         vf->ops = &g_devfs_ptm_ops;
         vf->priv = (void *)(intptr_t)pty_idx;
         tty_control_bind(vf, TTY_PTY_ID(pty_idx), 1, flags);
-        break;
-    }
-    case DEVFS_PTS_DIR:
-        vf->ops = &g_devfs_dir_ops;
-        break;
-    case DEVFS_DRI_DIR:
-        vf->ops = &g_devfs_dir_ops;
-        break;
-    case DEVFS_INPUT_DIR:
-        vf->ops = &g_devfs_dir_ops;
-        break;
-    case DEVFS_NET_DIR:
-        vf->ops = &g_devfs_dir_ops;
-        break;
-    case DEVFS_BLOCK_DIR:
-    case DEVFS_CHAR_DIR:
-    case DEVFS_DYN_DIR:
-    case DEVFS_DYN_SYMLINK:
-        vf->ops = &g_devfs_dir_ops;
-        break;
-    case DEVFS_DYN_SOCKET:
-        return devfs_open_failed(vf, -ENXIO);
-    case DEVFS_SND_DIR:
-        vf->ops = &g_devfs_dir_ops;
-        break;
-    case DEVFS_ALSA_CTL: {
-        vfile_t *avf = alsa_control_create_vfile_for_card(
-            node->alsa_card, node->alsa_class_index);
-        if (!avf) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        avf->flags |= (flags & O_NONBLOCK);
-        vnode_put(vf->vnode);
-        vfile_free(vf);
-        avf->vnode = vn;
-        vnode_get(vn);
-        return avf;
-    }
-    case DEVFS_ALSA_PCM: {
-        vfile_t *avf = alsa_pcm_create_vfile_for_card(
-            node->alsa_card, node->alsa_class_index, node->alsa_device,
-            node->alsa_playback);
-        if (!avf) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        avf->flags |= (flags & O_NONBLOCK);
-        vnode_put(vf->vnode);
-        vfile_free(vf);
-        avf->vnode = vn;
-        vnode_get(vn);
-        return avf;
-    }
-    case DEVFS_ALSA_TIMER: {
-        vfile_t *avf = alsa_timer_create_vfile();
-        if (!avf) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        avf->flags |= (flags & O_NONBLOCK);
-        vnode_put(vf->vnode);
-        vfile_free(vf);
-        avf->vnode = vn;
-        vnode_get(vn);
-        return avf;
-    }
-    case DEVFS_DRM: {
-        /* Each open of a /dev/dri node creates a fresh DRM context. */
-        extern struct vfile *drm_create_vfile(void);
-        extern void drm_vfile_set_render_only(struct vfile *vf);
-        vfile_t *drm = drm_create_vfile();
-        if (!drm) {
-            vnode_put(vf->vnode);
-            vfile_free(vf);
-            return NULL;
-        }
-        if (node->name && strncmp(node->name, "renderD", 7) == 0)
-            drm_vfile_set_render_only(drm);
-        /* Adopt the devfs vnode so stat/fstat on the fd works. */
-        vnode_put(vf->vnode);
-        vfile_free(vf);
-        drm->vnode = vn;
-        vnode_get(vn);
-        return drm;
+        return vf;
     }
     case DEVFS_PTS: {
         int pts_idx = (int)(node->rdev & 0xFF);
@@ -2037,12 +1874,13 @@ static vfile_t *devfs_open_node(vnode_t *vn, devfs_node_t *node, int flags) {
         vf->ops = &g_devfs_pts_ops;
         vf->priv = (void *)(intptr_t)pts_idx;
         tty_control_bind(vf, TTY_PTY_ID(pts_idx), 0, flags);
-        break;
+        return vf;
     }
-    default:
+    case DEVFS_DYN_SOCKET:
         return devfs_open_failed(vf, -ENXIO);
+    default:
+        return devfs_open_node_special(vf, vn, node, flags);
     }
-    return vf;
 }
 
 static vfile_t *devfs_open_vnode(vnode_t *vn, int flags)
