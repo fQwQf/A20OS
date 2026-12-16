@@ -439,6 +439,252 @@ fn ipv6_accept_unstored(optname: i32) -> bool {
 
 /* ------------------------------------------------------------- setsockopt */
 
+#[inline]
+unsafe fn with_opt_lock<F: FnOnce()>(s: *mut c_void, f: F) {
+    let mut flags = 0u64;
+    unsafe { a20_net_option_lock(s, &mut flags) };
+    f();
+    unsafe { a20_net_option_unlock(s, flags) };
+}
+
+unsafe fn setsockopt_ip_common(
+    v: &NetOptionView, level: i32, optname: i32, optval: *const u8, optlen: usize,
+) -> Option<i32> {
+    let family = match level {
+        IPPROTO_IP => AF_INET,
+        IPPROTO_IPV6 => AF_INET6,
+        _ => return None,
+    };
+    let is_recverr = (level == IPPROTO_IP && optname == IP_RECVERR)
+        || (level == IPPROTO_IPV6 && optname == IPV6_RECVERR);
+    let is_pmtu = (level == IPPROTO_IP && optname == IP_MTU_DISCOVER)
+        || (level == IPPROTO_IPV6 && optname == IPV6_MTU_DISCOVER);
+    if !is_recverr && !is_pmtu {
+        return None;
+    }
+    if optval.is_null() || optlen < 4 {
+        return Some(-EINVAL);
+    }
+    let val = unsafe { read_i32(optval) };
+    Some(unsafe {
+        if is_recverr {
+            a20_net_option_recverr(v.s, family, val, 1)
+        } else {
+            a20_net_option_pmtu(v.s, family, val, 1)
+        }
+    })
+}
+
+unsafe fn setsockopt_ip(
+    v: &NetOptionView, domain: i32, sock_type: i32,
+    optname: i32, optval: *const u8, optlen: usize,
+) -> i32 {
+    match optname {
+        IP_PKTINFO | IP_RECVTOS => {
+            if domain != AF_INET && domain != AF_INET6 { return -EOPNOTSUPP; }
+            if optval.is_null() || optlen == 0 || (optname == IP_PKTINFO && optlen < 4) {
+                return -EINVAL;
+            }
+            let value = unsafe { if optlen >= 4 { read_i32(optval) } else { *optval as i32 } };
+            let field = if optname == IP_PKTINFO { v.ipv4_recv_pktinfo } else { v.ipv4_recv_tos };
+            unsafe { with_opt_lock(v.s, || *field = (value != 0) as i32) };
+            return 0;
+        }
+        MCAST_JOIN_GROUP | MCAST_LEAVE_GROUP | IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP => {
+            if optval.is_null() || optlen < 12 { return -EINVAL; }
+            let mreq = unsafe { read_mreqn(optval) };
+            let join = matches!(optname, MCAST_JOIN_GROUP | IP_ADD_MEMBERSHIP) as i32;
+            return unsafe {
+                a20_net_option_group_membership(v.s, &mreq as *const IpMreqn as *const c_void, join)
+            };
+        }
+        _ => {}
+    }
+    let (lo, hi, target, flag_ptr): (i32, i32, *mut u8, Option<*mut u8>) = match optname {
+        A20_IP_MULTICAST_TTL_WIRE if sock_type == SOCK_STREAM => return -EINVAL,
+        A20_IP_MULTICAST_LOOP_WIRE if sock_type == SOCK_STREAM => return -EINVAL,
+        A20_IP_MULTICAST_TTL_WIRE => (0, 0xff, v.mc_ttl, None),
+        A20_IP_MULTICAST_LOOP_WIRE => (0, 1, v.mc_loop, None),
+        IP_TTL => (1, 0xff, v.ip_ttl, Some(v.ip_ttl_set)),
+        IP_TOS => (0, 0xff, v.ip_tos, Some(v.ip_tos_set)),
+        _ => return -EOPNOTSUPP,
+    };
+    let val = unsafe { ipopt_byte(optval, optlen, lo, hi) };
+    if val < 0 { return val; }
+    unsafe {
+        with_opt_lock(v.s, || {
+            *target = val as u8;
+            if let Some(fp) = flag_ptr { *fp = 1; }
+            *v.ip_opts_generation = (*v.ip_opts_generation).wrapping_add(1);
+        });
+    }
+    APPLY_IP_OPTS
+}
+
+unsafe fn setsockopt_ipv6(
+    v: &NetOptionView, sock_type: i32,
+    optname: i32, optval: *const u8, optlen: usize,
+) -> i32 {
+    if optname == IPV6_CHECKSUM {
+        if optval.is_null() || optlen < 4 { return -EINVAL; }
+        let offset = unsafe { read_i32(optval) };
+        if offset >= 0 && (offset & 1) != 0 { return -EINVAL; }
+        unsafe { *v.ipv6_checksum_offset = offset };
+        return 0;
+    }
+    if optname == IPV6_V6ONLY {
+        if optval.is_null() || optlen < 4 || unsafe { *v.bound != 0 || *v.connected != 0 } {
+            return -EINVAL;
+        }
+        unsafe { *v.ipv6_v6only = (read_i32(optval) != 0) as i32 };
+        return 0;
+    }
+    if let Some(idx) = ipv6_recv_index(optname) {
+        if optval.is_null() || optlen < 4 { return -EINVAL; }
+        unsafe { *v.ipv6_recv_flags.add(idx) = (read_i32(optval) != 0) as i32 };
+        return 0;
+    }
+    if ipv6_accept_unstored(optname) {
+        return if optlen >= 4 { 0 } else { -EINVAL };
+    }
+    if optname == IPV6_JOIN_GROUP || optname == IPV6_LEAVE_GROUP {
+        return 0;
+    }
+    if optname == IPV6_ADDRFORM {
+        if optval.is_null() || optlen < 4 || unsafe { read_i32(optval) } != AF_INET {
+            return -EINVAL;
+        }
+        if sock_type != SOCK_STREAM || unsafe { *v.connected != 0 || *v.bound != 0 } {
+            return -EOPNOTSUPP;
+        }
+        unsafe { *(v.domain as *mut i32) = AF_INET };
+        return 0;
+    }
+    -EOPNOTSUPP
+}
+
+unsafe fn setsockopt_tcp(
+    v: &NetOptionView, sock_type: i32,
+    optname: i32, optval: *const u8, optlen: usize,
+) -> i32 {
+    if sock_type != SOCK_STREAM { return -ENOPROTOOPT; }
+    if optname == TCP_CONGESTION {
+        if optval.is_null() || optlen == 0 { return -EINVAL; }
+        let mut name = [0u8; 16];
+        let n = if optlen < 15 { optlen } else { 15 };
+        unsafe { ptr::copy_nonoverlapping(optval, name.as_mut_ptr(), n) };
+        name[n] = 0;
+        let alg = unsafe { tcp_cong_alg_parse(name.as_ptr().cast()) };
+        if alg < 0 { return -ENOPROTOOPT; }
+        unsafe {
+            with_opt_lock(v.s, || {
+                *v.tcp_congestion = alg as u8;
+                *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
+            });
+        }
+        return APPLY_CONGESTION;
+    }
+    if optval.is_null() || optlen < 4 { return -EINVAL; }
+    let val = unsafe { read_i32(optval) };
+    let (field, apply) = match optname {
+        TCP_NODELAY => {
+            unsafe {
+                with_opt_lock(v.s, || {
+                    *v.tcp_nodelay = (val != 0) as i32;
+                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
+                });
+            }
+            return APPLY_NODELAY;
+        }
+        TCP_CORK | TCP_MAXSEG | TCP_SYNCNT | TCP_LINGER2 | TCP_DEFER_ACCEPT
+        | TCP_WINDOW_CLAMP | TCP_QUICKACK | TCP_USER_TIMEOUT => return 0,
+        TCP_KEEPIDLE => (v.keep_idle, APPLY_KEEP_IDLE),
+        TCP_KEEPINTVL => (v.keep_intvl, APPLY_KEEP_INTVL),
+        TCP_KEEPCNT => (v.keep_cnt, APPLY_KEEP_CNT),
+        _ => return -ENOPROTOOPT,
+    };
+    if val <= 0 { return -EINVAL; }
+    unsafe {
+        with_opt_lock(v.s, || {
+            *field = val;
+            *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
+        });
+    }
+    apply
+}
+
+unsafe fn setsockopt_sol_socket(
+    v: &NetOptionView, domain: i32,
+    optname: i32, optval: *const u8, optlen: usize,
+) -> i32 {
+    if let Some((receive, width)) = timeout_layout(optname, v.long_size) {
+        let mut ticks = 0u64;
+        let rc = unsafe { timeval_to_ticks(optval, optlen, width, v.ticks_per_sec, &mut ticks) };
+        if rc < 0 { return rc; }
+        unsafe {
+            with_opt_lock(v.s, || {
+                if receive { *v.recv_timeout_ticks = ticks; } else { *v.send_timeout_ticks = ticks; }
+            });
+        }
+        return 0;
+    }
+    if optname == SO_ATTACH_BPF { return -EOPNOTSUPP; }
+    if optval.is_null() || optlen < 4 { return -EINVAL; }
+    let mut val = unsafe { read_i32(optval) };
+    match optname {
+        SO_PRIORITY => if val == 0 { 0 } else { -EOPNOTSUPP },
+        SO_REUSEADDR => {
+            unsafe {
+                with_opt_lock(v.s, || {
+                    *v.reuseaddr = (val != 0) as i32;
+                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
+                });
+            }
+            APPLY_REUSEADDR
+        }
+        SO_REUSEPORT => {
+            unsafe { with_opt_lock(v.s, || *v.reuseport = (val != 0) as i32) };
+            0
+        }
+        SO_KEEPALIVE => {
+            unsafe {
+                with_opt_lock(v.s, || {
+                    *v.keepalive = (val != 0) as i32;
+                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
+                });
+            }
+            APPLY_KEEPALIVE
+        }
+        SO_BROADCAST => {
+            unsafe { with_opt_lock(v.s, || *v.broadcast = (val != 0) as i32) };
+            0
+        }
+        SO_SNDBUF | SO_RCVBUF => {
+            if val <= 0 { return -EINVAL; }
+            if domain != AF_INET && domain != AF_INET6 && domain != AF_NETLINK {
+                return -EOPNOTSUPP;
+            }
+            let is_snd = (optname == SO_SNDBUF) as i32;
+            let want = unsafe { a20_net_option_buf_ceiling(v.s, is_snd) };
+            if val as u32 > want { val = want as i32; }
+            unsafe {
+                with_opt_lock(v.s, || {
+                    if is_snd != 0 { *v.snd_buf = val as u32; } else { *v.rcv_buf = val as u32; }
+                    if domain != AF_NETLINK {
+                        *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
+                    }
+                });
+            }
+            if domain == AF_NETLINK { 0 } else if is_snd != 0 { APPLY_SNDBUF } else { APPLY_RCVBUF }
+        }
+        SO_PASSCRED => {
+            unsafe { *v.passcred = (val != 0) as i32 };
+            0
+        }
+        _ => -EOPNOTSUPP,
+    }
+}
+
 /// Apply one `setsockopt` to the socket's option state.
 ///
 /// Returns a pcb-apply mask (possibly 0) on success, or a negative errno. The
@@ -460,450 +706,195 @@ pub unsafe extern "C" fn a20_net_setsockopt_state(
     let domain = unsafe { *v.domain };
     let sock_type = unsafe { *v.sock_type };
 
-    /* AF_ALG has no crypto provider, so there is no key schedule to install.
-     * Returning 0 would let a caller believe a key was accepted. */
     if domain == AF_ALG && level == SOL_ALG && optname == ALG_SET_KEY {
         return -EOPNOTSUPP;
     }
-
-    if (level == IPPROTO_IP && optname == IP_RECVERR)
-        || (level == IPPROTO_IPV6 && optname == IPV6_RECVERR) {
-        if optval.is_null() || optlen < 4 { return -EINVAL; }
-        let family = if level == IPPROTO_IP { AF_INET } else { AF_INET6 };
-        return unsafe { a20_net_option_recverr(v.s, family, read_i32(optval), 1) };
+    if let Some(rc) = unsafe { setsockopt_ip_common(v, level, optname, optval, optlen) } {
+        return rc;
     }
-
-    if (level == IPPROTO_IP && optname == IP_MTU_DISCOVER)
-        || (level == IPPROTO_IPV6 && optname == IPV6_MTU_DISCOVER) {
-        if optval.is_null() || optlen < 4 { return -EINVAL; }
-        let family = if level == IPPROTO_IP { AF_INET } else { AF_INET6 };
-        return unsafe { a20_net_option_pmtu(v.s, family, read_i32(optval), 1) };
-    }
-
     if level == IPPROTO_IP {
-        if optname == IP_PKTINFO || optname == IP_RECVTOS {
-            if domain != AF_INET && domain != AF_INET6 { return -EOPNOTSUPP; }
-            if optval.is_null() || optlen == 0 { return -EINVAL; }
-            if optname == IP_PKTINFO && optlen < 4 { return -EINVAL; }
-            let value = unsafe {
-                if optlen >= 4 { read_i32(optval) } else { *optval as i32 }
-            };
-            let field = if optname == IP_PKTINFO { v.ipv4_recv_pktinfo } else { v.ipv4_recv_tos };
-            let mut flags = 0;
-            unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                *field = (value != 0) as i32;
-                a20_net_option_unlock(v.s, flags);
-            }
-            return 0;
-        }
-        if optname == MCAST_JOIN_GROUP || optname == MCAST_LEAVE_GROUP
-            || optname == IP_ADD_MEMBERSHIP || optname == IP_DROP_MEMBERSHIP
-        {
-            if optval.is_null() || optlen < 12 {
-                return -EINVAL;
-            }
-            let mreq = unsafe { read_mreqn(optval) };
-            let join = (optname == MCAST_JOIN_GROUP || optname == IP_ADD_MEMBERSHIP) as i32;
-            return unsafe {
-                a20_net_option_group_membership(v.s, &mreq as *const IpMreqn as *const c_void,
-                                                join)
-            };
-        }
-        if optname == A20_IP_MULTICAST_TTL_WIRE || optname == A20_IP_MULTICAST_LOOP_WIRE {
-            /* Both only mean something for a pcb that can emit a multicast
-             * datagram, and a stream socket never has one, so storing the value
-             * would be a silent no-op. */
-            if sock_type == SOCK_STREAM {
-                return -EINVAL;
-            }
-        }
-        if optname == A20_IP_MULTICAST_TTL_WIRE {
-            let val = unsafe { ipopt_byte(optval, optlen, 0, 0xff) };
-            if val < 0 {
-                return val;
-            }
-            let mut flags = 0u64;
-            unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                *v.mc_ttl = val as u8;
-                *v.ip_opts_generation = (*v.ip_opts_generation).wrapping_add(1);
-                a20_net_option_unlock(v.s, flags);
-            }
-            return APPLY_IP_OPTS;
-        }
-        if optname == A20_IP_MULTICAST_LOOP_WIRE {
-            let val = unsafe { ipopt_byte(optval, optlen, 0, 1) };
-            if val < 0 {
-                return val;
-            }
-            let mut flags = 0u64;
-            unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                *v.mc_loop = val as u8;
-                *v.ip_opts_generation = (*v.ip_opts_generation).wrapping_add(1);
-                a20_net_option_unlock(v.s, flags);
-            }
-            return APPLY_IP_OPTS;
-        }
-        if optname == IP_TTL {
-            let val = unsafe { ipopt_byte(optval, optlen, 1, 0xff) };
-            if val < 0 {
-                return val;
-            }
-            let mut flags = 0u64;
-            unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                *v.ip_ttl = val as u8;
-                *v.ip_ttl_set = 1;
-                *v.ip_opts_generation = (*v.ip_opts_generation).wrapping_add(1);
-                a20_net_option_unlock(v.s, flags);
-            }
-            return APPLY_IP_OPTS;
-        }
-        if optname == IP_TOS {
-            let val = unsafe { ipopt_byte(optval, optlen, 0, 0xff) };
-            if val < 0 {
-                return val;
-            }
-            let mut flags = 0u64;
-            unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                *v.ip_tos = val as u8;
-                *v.ip_tos_set = 1;
-                *v.ip_opts_generation = (*v.ip_opts_generation).wrapping_add(1);
-                a20_net_option_unlock(v.s, flags);
-            }
-            return APPLY_IP_OPTS;
-        }
-        /* IP_OPTIONS needs a per-packet option buffer and lwIP's output paths
-         * take none; IP_HDRINCL, IP_TRANSPARENT and the rest are likewise
-         * unimplemented. A setsockopt a caller cannot honour must fail. */
-        return -EOPNOTSUPP;
+        return unsafe { setsockopt_ip(v, domain, sock_type, optname, optval, optlen) };
     }
-
     if domain == AF_INET6 && level == IPPROTO_IPV6 {
-        if optname == IPV6_CHECKSUM {
-            if optval.is_null() || optlen < 4 {
-                return -EINVAL;
-            }
-            let offset = unsafe { read_i32(optval) };
-            if offset >= 0 && (offset & 1) != 0 {
-                return -EINVAL;
-            }
-            unsafe { *v.ipv6_checksum_offset = offset };
-            return 0;
-        }
-        if optname == IPV6_V6ONLY {
-            if optval.is_null() || optlen < 4 {
-                return -EINVAL;
-            }
-            if unsafe { *v.bound != 0 || *v.connected != 0 } {
-                return -EINVAL;
-            }
-            let val = unsafe { read_i32(optval) };
-            unsafe { *v.ipv6_v6only = (val != 0) as i32 };
-            return 0;
-        }
-        if let Some(idx) = ipv6_recv_index(optname) {
-            if optval.is_null() || optlen < 4 {
-                return -EINVAL;
-            }
-            let val = unsafe { read_i32(optval) };
-            unsafe { *v.ipv6_recv_flags.add(idx) = (val != 0) as i32 };
-            return 0;
-        }
-        if ipv6_accept_unstored(optname) {
-            return if optlen >= 4 { 0 } else { -EINVAL };
-        }
-        if optname == IPV6_JOIN_GROUP || optname == IPV6_LEAVE_GROUP {
-            /* IPv6 multicast membership is not wired to lwIP's group table. */
-            return 0;
-        }
-        if optname == IPV6_ADDRFORM {
-            if optval.is_null() || optlen < 4 {
-                return -EINVAL;
-            }
-            let val = unsafe { read_i32(optval) };
-            if val != AF_INET {
-                return -EINVAL;
-            }
-            if sock_type != SOCK_STREAM || unsafe { *v.connected } != 0
-                || unsafe { *v.bound } != 0
-            {
-                return -EOPNOTSUPP;
-            }
-            /* The old handler wrote the domain without the socket lock. */
-            unsafe { *(v.domain as *mut i32) = AF_INET };
-            return 0;
-        }
+        return unsafe { setsockopt_ipv6(v, sock_type, optname, optval, optlen) };
     }
-
     if domain == AF_INET6 && sock_type == SOCK_RAW && level == IPPROTO_ICMPV6
         && optname == ICMP6_FILTER
     {
-        if optval.is_null() || optlen < 32 {
-            return -EINVAL;
-        }
+        if optval.is_null() || optlen < 32 { return -EINVAL; }
         unsafe {
             ptr::copy_nonoverlapping(optval, v.icmp6_filter as *mut u8, 32);
             *v.icmp6_filter_set = 1;
         }
         return 0;
     }
-
     if level == IPPROTO_TCP {
-        if sock_type != SOCK_STREAM {
-            return -ENOPROTOOPT;
-        }
-        if optname == TCP_CONGESTION {
-            /* Validate the name instead of accepting anything: this used to
-             * accept "bbr", "reno " and "cubic-but-not-really" on a stack with
-             * exactly one algorithm, leaving the caller no way to find out which
-             * one it got. -ENOPROTOOPT is what Linux returns for an algorithm it
-             * cannot honour and it is the only truthful answer: the request was
-             * well formed, this kernel has no such algorithm. */
-            if optval.is_null() || optlen == 0 {
-                return -EINVAL;
-            }
-            /* The name is bytes: `c_char` is u8 on the LP64 targets and i8 on
-             * some 32-bit ones, so the buffer is u8 and the pointer is cast at
-             * the call. */
-            let mut name = [0u8; 16];
-            let n = if optlen < 15 { optlen } else { 15 };
-            unsafe { ptr::copy_nonoverlapping(optval, name.as_mut_ptr(), n) };
-            name[n] = 0;
-            let alg = unsafe { tcp_cong_alg_parse(name.as_ptr().cast()) };
-            if alg < 0 {
-                return -ENOPROTOOPT;
-            }
-            let mut flags = 0u64;
-            unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                *v.tcp_congestion = alg as u8;
-                *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-                a20_net_option_unlock(v.s, flags);
-            }
-            return APPLY_CONGESTION;
-        }
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let val = unsafe { read_i32(optval) };
-        match optname {
-            TCP_NODELAY => {
-                let mut flags = 0u64;
-                unsafe {
-                    a20_net_option_lock(v.s, &mut flags);
-                    *v.tcp_nodelay = (val != 0) as i32;
-                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-                    a20_net_option_unlock(v.s, flags);
-                }
-                return APPLY_NODELAY
-            }
-            /* Accepted and ignored: nothing in this stack acts on them, and the
-             * old handler accepted them too. */
-            TCP_CORK | TCP_MAXSEG | TCP_SYNCNT | TCP_LINGER2 | TCP_DEFER_ACCEPT
-            | TCP_WINDOW_CLAMP | TCP_QUICKACK | TCP_USER_TIMEOUT => return 0,
-            TCP_KEEPIDLE => {
-                if val <= 0 {
-                    return -EINVAL;
-                }
-                let mut flags = 0u64;
-                unsafe {
-                    a20_net_option_lock(v.s, &mut flags);
-                    *v.keep_idle = val;
-                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-                    a20_net_option_unlock(v.s, flags);
-                }
-                return APPLY_KEEP_IDLE
-            }
-            TCP_KEEPINTVL => {
-                if val <= 0 {
-                    return -EINVAL;
-                }
-                let mut flags = 0u64;
-                unsafe {
-                    a20_net_option_lock(v.s, &mut flags);
-                    *v.keep_intvl = val;
-                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-                    a20_net_option_unlock(v.s, flags);
-                }
-                return APPLY_KEEP_INTVL
-            }
-            TCP_KEEPCNT => {
-                if val <= 0 {
-                    return -EINVAL;
-                }
-                let mut flags = 0u64;
-                unsafe {
-                    a20_net_option_lock(v.s, &mut flags);
-                    *v.keep_cnt = val;
-                    *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-                    a20_net_option_unlock(v.s, flags);
-                }
-                return APPLY_KEEP_CNT
-            }
-            _ => return -ENOPROTOOPT,
-        }
+        return unsafe { setsockopt_tcp(v, sock_type, optname, optval, optlen) };
     }
-
-    if level == SOL_SOCKET && optname == SO_ATTACH_BPF {
-        /* Socket filters have no KEP extension point yet. */
-        return -EOPNOTSUPP;
+    if level == SOL_SOCKET {
+        return unsafe { setsockopt_sol_socket(v, domain, optname, optval, optlen) };
     }
-    if level == SOL_SOCKET && timeout_layout(optname, v.long_size).is_some() {
-        let (receive, width) = timeout_layout(optname, v.long_size).unwrap();
-        let mut ticks = 0u64;
-        let rc = unsafe {
-            timeval_to_ticks(optval, optlen, width, v.ticks_per_sec, &mut ticks)
-        };
-        if rc < 0 {
-            return rc;
-        }
-        let mut flags = 0u64;
-        unsafe {
-            a20_net_option_lock(v.s, &mut flags);
-            if receive {
-                *v.recv_timeout_ticks = ticks;
-            } else {
-                *v.send_timeout_ticks = ticks;
-            }
-            a20_net_option_unlock(v.s, flags);
-        }
-        return 0;
-    }
-    if level == SOL_SOCKET && optname == SO_PRIORITY {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        // The stack's only transmit priority is the default priority zero.
-        return if unsafe { read_i32(optval) } == 0 { 0 } else { -EOPNOTSUPP };
-    }
-    if level == SOL_SOCKET && optname == SO_REUSEADDR {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let val = unsafe { read_i32(optval) };
-        let mut flags = 0u64;
-        unsafe {
-            a20_net_option_lock(v.s, &mut flags);
-            *v.reuseaddr = (val != 0) as i32;
-            *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-            a20_net_option_unlock(v.s, flags);
-        }
-        /* setsockopt() normally runs between socket() and bind(), and socket()
-         * has already made the pcb, so the pcb still holds the old value. Push
-         * it across or bind() would consult a stale SOF_REUSEADDR. */
-        return APPLY_REUSEADDR;
-    }
-    if level == SOL_SOCKET && optname == SO_REUSEPORT {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let val = unsafe { read_i32(optval) };
-        let mut flags = 0u64;
-        unsafe {
-            a20_net_option_lock(v.s, &mut flags);
-            *v.reuseport = (val != 0) as i32;
-            a20_net_option_unlock(v.s, flags);
-        }
-        return 0;
-    }
-    if level == SOL_SOCKET && optname == SO_KEEPALIVE {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let val = unsafe { read_i32(optval) };
-        let mut flags = 0u64;
-        unsafe {
-            a20_net_option_lock(v.s, &mut flags);
-            *v.keepalive = (val != 0) as i32;
-            *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-            a20_net_option_unlock(v.s, flags);
-        }
-        return APPLY_KEEPALIVE;
-    }
-    if level == SOL_SOCKET && optname == SO_BROADCAST {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let val = unsafe { read_i32(optval) };
-        let mut flags = 0u64;
-        unsafe {
-            a20_net_option_lock(v.s, &mut flags);
-            *v.broadcast = (val != 0) as i32;
-            a20_net_option_unlock(v.s, flags);
-        }
-        /* Nothing to apply to a pcb: on Linux SO_BROADCAST authorises sends to
-         * broadcast addresses, and lwIP's raw UDP path (udp_sendto) already
-         * permits them -- unlike lwIP's socket API there is no SOF_BROADCAST
-         * gate to set here.  The value is still recorded so getsockopt()
-         * reports what the caller set, as Linux does.  Go's net package sets
-         * this on every INET SOCK_DGRAM socket it creates, so refusing it
-         * would break every Go UDP dial (DNS included). */
-        return 0;
-    }
-    if level == SOL_SOCKET && (optname == SO_SNDBUF || optname == SO_RCVBUF) {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let mut val = unsafe { read_i32(optval) };
-        /* Linux clamps a non-positive request up to a minimal buffer; this
-         * refuses it, because a buffer clamped to zero can send nothing and
-         * accepting one would leave the caller believing otherwise. */
-        if val <= 0 {
-            return -EINVAL;
-        }
-        /* The stream and datagram ceilings are unrelated by construction, so
-         * the clamp is the ceiling primitive's, which is also what getsockopt
-         * reports and what the datagram send paths compare against -- a report
-         * and an enforcement cannot drift apart. */
-        let is_snd = (optname == SO_SNDBUF) as i32;
-        if domain != AF_INET && domain != AF_INET6 && domain != AF_NETLINK {
-            return -EOPNOTSUPP;
-        }
-        let want = unsafe { a20_net_option_buf_ceiling(v.s, is_snd) };
-        if val as u32 > want {
-            val = want as i32;
-        }
-        let mut flags = 0u64;
-        unsafe {
-            a20_net_option_lock(v.s, &mut flags);
-            if is_snd != 0 {
-                *v.snd_buf = val as u32;
-            } else {
-                *v.rcv_buf = val as u32;
-            }
-            if domain != AF_NETLINK {
-                *v.tcp_opts_generation = (*v.tcp_opts_generation).wrapping_add(1);
-            }
-            a20_net_option_unlock(v.s, flags);
-        }
-        /* Netlink uses the bounded native message queue, not an INET pcb.
-         * Its receive queue enforces rcv_buf and its dispatcher enforces the
-         * send-datagram limit. Never apply these changes to a transport pcb. */
-        if domain == AF_NETLINK { return 0; }
-        /* Only this buffer field is applied: snd_buf is available credit, so an
-         * unrelated option must never reset it. */
-        return if is_snd != 0 { APPLY_SNDBUF } else { APPLY_RCVBUF };
-    }
-    if level == SOL_SOCKET && optname == SO_PASSCRED {
-        if optval.is_null() || optlen < 4 {
-            return -EINVAL;
-        }
-        let val = unsafe { read_i32(optval) };
-        unsafe { *v.passcred = (val != 0) as i32 };
-        return 0;
-    }
-    /* Unhandled SOL_SOCKET options (SO_BINDTODEVICE, SO_RXQ_OVFL, ...) are not
-     * implemented. Returning 0 would report success for a setting that was
-     * discarded: a server that sets SO_BINDTODEVICE for tenant isolation would
-     * believe it isolated and would not be. */
     -EOPNOTSUPP
 }
 
 /* ------------------------------------------------------------- getsockopt */
+
+unsafe fn getsockopt_sol_socket(
+    v: &NetOptionView, domain: i32, sock_type: i32,
+    optname: i32, optlen: usize, rep: *mut NetOptReport,
+) -> i32 {
+    if let Some((receive, width)) = timeout_layout(optname, v.long_size) {
+        let ticks = unsafe { if receive { *v.recv_timeout_ticks } else { *v.send_timeout_ticks } };
+        let (sec, usec) = ticks_to_timeval(ticks, v.ticks_per_sec);
+        let full = (width as usize) * 2;
+        unsafe {
+            (*rep).kind = if matches!(optname, SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW) {
+                REPORT_TIMEVAL64
+            } else { REPORT_TIMEVAL };
+            (*rep).len = optlen.min(full);
+            (*rep).val0 = sec;
+            (*rep).val1 = usec;
+        }
+        return 0;
+    }
+    match optname {
+        SO_PRIORITY | SO_ERROR => report_int(rep, optlen, 0),
+        SO_TYPE => report_int(rep, optlen, sock_type),
+        SO_ACCEPTCONN => report_int(rep, optlen, unsafe { *v.listening }),
+        SO_DOMAIN => report_int(rep, optlen, domain),
+        SO_PROTOCOL => report_int(rep, optlen, unsafe { *v.protocol }),
+        SO_REUSEADDR => report_int(rep, optlen, unsafe { *v.reuseaddr }),
+        SO_REUSEPORT => report_int(rep, optlen, unsafe { *v.reuseport }),
+        SO_KEEPALIVE => report_int(rep, optlen, unsafe { *v.keepalive }),
+        SO_BROADCAST => report_int(rep, optlen, unsafe { *v.broadcast }),
+        SO_PASSCRED => report_int(rep, optlen, unsafe { *v.passcred }),
+        SO_SNDBUF | SO_RCVBUF => {
+            let is_snd = (optname == SO_SNDBUF) as i32;
+            let in_force = unsafe { a20_net_option_buf_ceiling(v.s, is_snd) };
+            let stored = unsafe { if is_snd != 0 { *v.snd_buf } else { *v.rcv_buf } };
+            report_int(rep, optlen, stored.min(in_force) as i32)
+        }
+        SO_PEERCRED => {
+            if optlen < 12 { return -EINVAL; }
+            unsafe {
+                (*rep).kind = REPORT_CRED;
+                (*rep).len = 12;
+                (*rep).val0 = *v.peer_pid as i64;
+                (*rep).val1 = *v.peer_uid as i64;
+                (*rep).val2 = *v.peer_gid as i64;
+            }
+            0
+        }
+        SO_PEERPIDFD => {
+            let pid = unsafe { *v.peer_pid };
+            if pid <= 0 { return unsafe { a20_net_option_notconn_pidfd() }; }
+            if optlen < 4 { return -EINVAL; }
+            unsafe {
+                (*rep).kind = REPORT_PIDFD;
+                (*rep).len = 4;
+                (*rep).val0 = pid as i64;
+            }
+            0
+        }
+        _ => -ENOPROTOOPT,
+    }
+}
+
+unsafe fn getsockopt_ip(
+    v: &NetOptionView, domain: i32, optname: i32, optlen: usize, rep: *mut NetOptReport,
+) -> i32 {
+    match optname {
+        IP_MTU_DISCOVER => {
+            let mode = unsafe { a20_net_option_pmtu(v.s, AF_INET, 0, 0) };
+            if mode < 0 { mode } else { report_int(rep, optlen, mode) }
+        }
+        IP_PKTINFO | IP_RECVTOS => {
+            if domain != AF_INET && domain != AF_INET6 { return -EOPNOTSUPP; }
+            let field = if optname == IP_PKTINFO { v.ipv4_recv_pktinfo } else { v.ipv4_recv_tos };
+            let mut value = 0;
+            unsafe { with_opt_lock(v.s, || value = *field) };
+            report_int(rep, optlen, value)
+        }
+        IP_TTL => report_int(rep, optlen, unsafe { a20_net_option_ip_effective(v.s, 0) }),
+        IP_TOS => report_int(rep, optlen, unsafe { a20_net_option_ip_effective(v.s, 1) }),
+        A20_IP_MULTICAST_TTL_WIRE => {
+            report_int(rep, optlen, unsafe { a20_net_option_ip_effective(v.s, 2) })
+        }
+        A20_IP_MULTICAST_LOOP_WIRE => {
+            let mut mc_loop = 0;
+            unsafe { with_opt_lock(v.s, || mc_loop = *v.mc_loop as i32) };
+            report_int(rep, optlen, mc_loop)
+        }
+        _ => -EOPNOTSUPP,
+    }
+}
+
+unsafe fn getsockopt_tcp_keep(v: &NetOptionView, stored: i32, live_kind: i32, fallback: i32) -> i32 {
+    if stored > 0 {
+        return stored;
+    }
+    let live = unsafe { a20_net_option_tcp_live(v.s, live_kind) };
+    if live >= 0 { live } else { fallback }
+}
+
+unsafe fn getsockopt_tcp(
+    v: &NetOptionView, sock_type: i32, optname: i32, optlen: usize, rep: *mut NetOptReport,
+) -> i32 {
+    if sock_type != SOCK_STREAM { return -ENOPROTOOPT; }
+    if optname == TCP_CONGESTION {
+        let live = unsafe { a20_net_option_tcp_live(v.s, LIVE_CONGESTION) };
+        let alg = if live >= 0 { live as u8 } else { unsafe { *v.tcp_congestion } };
+        let name = unsafe { tcp_cong_alg_name(alg) };
+        if name.is_null() { return -ENOPROTOOPT; }
+        let mut text = [0u8; 16];
+        let mut n = 0usize;
+        while n < text.len() - 1 {
+            let c = unsafe { *name.add(n) } as u8;
+            if c == 0 { break; }
+            text[n] = c;
+            n += 1;
+        }
+        text[n] = 0;
+        unsafe {
+            (*rep).kind = REPORT_STRING;
+            (*rep).len = optlen.min(n + 1);
+            (*rep).text = text;
+        }
+        return 0;
+    }
+    let val = match optname {
+        TCP_INFO => return -EOPNOTSUPP,
+        TCP_NODELAY => unsafe { *v.tcp_nodelay },
+        TCP_MAXSEG => 1460,
+        TCP_CORK | TCP_SYNCNT | TCP_LINGER2 | TCP_DEFER_ACCEPT
+        | TCP_WINDOW_CLAMP | TCP_QUICKACK | TCP_USER_TIMEOUT => 0,
+        TCP_KEEPIDLE => unsafe { getsockopt_tcp_keep(v, *v.keep_idle, LIVE_KEEP_IDLE, 7200) },
+        TCP_KEEPINTVL => unsafe { getsockopt_tcp_keep(v, *v.keep_intvl, LIVE_KEEP_INTVL, 75) },
+        TCP_KEEPCNT => unsafe { getsockopt_tcp_keep(v, *v.keep_cnt, LIVE_KEEP_CNT, 9) },
+        _ => return -ENOPROTOOPT,
+    };
+    report_int(rep, optlen, val)
+}
+
+unsafe fn getsockopt_ipv6(
+    v: &NetOptionView, optname: i32, optlen: usize, rep: *mut NetOptReport,
+) -> i32 {
+    let val = match optname {
+        IPV6_MTU_DISCOVER => {
+            let mode = unsafe { a20_net_option_pmtu(v.s, AF_INET6, 0, 0) };
+            return if mode < 0 { mode } else { report_int(rep, optlen, mode) };
+        }
+        IPV6_V6ONLY => unsafe { *v.ipv6_v6only },
+        IPV6_UNICAST_IF | IPV6_MULTICAST_IF | IPV6_TCLASS | IPV6_FLOWINFO => 0,
+        IPV6_MULTICAST_HOPS | IPV6_HOPLIMIT => -1,
+        IPV6_MULTICAST_LOOP => 1,
+        _ => match ipv6_recv_index(optname) {
+            Some(idx) => unsafe { *v.ipv6_recv_flags.add(idx) },
+            None => return -ENOPROTOOPT,
+        },
+    };
+    report_int(rep, optlen, val)
+}
 
 /// Report one `getsockopt`. Returns 0 when `rep` is filled, or a negative
 /// errno. The raw copyout is the caller's.
@@ -921,259 +912,21 @@ pub unsafe extern "C" fn a20_net_getsockopt_state(
     let v = unsafe { &*v };
     let domain = unsafe { *v.domain };
     let sock_type = unsafe { *v.sock_type };
-    let mut val;
 
     if (level == IPPROTO_IP && optname == IP_RECVERR)
-        || (level == IPPROTO_IPV6 && optname == IPV6_RECVERR) {
+        || (level == IPPROTO_IPV6 && optname == IPV6_RECVERR)
+    {
         let family = if level == IPPROTO_IP { AF_INET } else { AF_INET6 };
         let value = unsafe { a20_net_option_recverr(v.s, family, 0, 0) };
         return if value < 0 { value } else { report_int(rep, optlen, value) };
     }
-    if level == SOL_SOCKET {
-        if optname == SO_PRIORITY {
-            return report_int(rep, optlen, 0);
-        }
-        if optname == SO_TYPE {
-            return report_int(rep, optlen, sock_type);
-        }
-        if optname == SO_ERROR {
-            return report_int(rep, optlen, 0);
-        }
-        if optname == SO_ACCEPTCONN {
-            return report_int(rep, optlen, unsafe { *v.listening });
-        }
-        if optname == SO_DOMAIN {
-            return report_int(rep, optlen, domain);
-        }
-        if optname == SO_PROTOCOL {
-            return report_int(rep, optlen, unsafe { *v.protocol });
-        }
-        if optname == SO_SNDBUF || optname == SO_RCVBUF {
-            /* The value in force, not the request: this is the same clamp
-             * setsockopt applied, so a caller that asked for more than the
-             * socket can honour reads back the reduced ceiling rather than a
-             * number the stack ignored -- and on a datagram socket, which has
-             * no pcb to write the clamp onto, it is the only place the clamp
-             * exists at all. */
-            let is_snd = (optname == SO_SNDBUF) as i32;
-            let in_force = unsafe { a20_net_option_buf_ceiling(v.s, is_snd) };
-            let stored = if is_snd != 0 {
-                unsafe { *v.snd_buf }
-            } else {
-                unsafe { *v.rcv_buf }
-            };
-            return report_int(rep, optlen, stored.min(in_force) as i32);
-        }
-        if let Some((receive, width)) = timeout_layout(optname, v.long_size) {
-            let ticks = if receive {
-                unsafe { *v.recv_timeout_ticks }
-            } else {
-                unsafe { *v.send_timeout_ticks }
-            };
-            let (sec, usec) = ticks_to_timeval(ticks, v.ticks_per_sec);
-            /* The old handler copied min(optlen, sizeof(struct timeval)) bytes
-             * and reported that as the new *optlen, so a short buffer gets a
-             * truncated answer rather than an error. */
-            let full = (width as usize) * 2;
-            let len = if optlen < full { optlen } else { full };
-            unsafe {
-                (*rep).kind = if optname == SO_RCVTIMEO_NEW || optname == SO_SNDTIMEO_NEW {
-                    REPORT_TIMEVAL64
-                } else { REPORT_TIMEVAL };
-                (*rep).len = len;
-                (*rep).val0 = sec;
-                (*rep).val1 = usec;
-            }
-            return 0;
-        }
-        if optname == SO_REUSEADDR {
-            return report_int(rep, optlen, unsafe { *v.reuseaddr });
-        }
-        if optname == SO_REUSEPORT {
-            return report_int(rep, optlen, unsafe { *v.reuseport });
-        }
-        if optname == SO_KEEPALIVE {
-            return report_int(rep, optlen, unsafe { *v.keepalive });
-        }
-        if optname == SO_BROADCAST {
-            return report_int(rep, optlen, unsafe { *v.broadcast });
-        }
-        if optname == SO_PASSCRED {
-            return report_int(rep, optlen, unsafe { *v.passcred });
-        }
-        if optname == SO_PEERCRED {
-            /* Linux struct ucred: { pid, uid, gid }. */
-            if optlen < 12 {
-                return -EINVAL;
-            }
-            unsafe {
-                (*rep).kind = REPORT_CRED;
-                (*rep).len = 12;
-                (*rep).val0 = *v.peer_pid as i64;
-                (*rep).val1 = *v.peer_uid as i64;
-                (*rep).val2 = *v.peer_gid as i64;
-            }
-            return 0;
-        }
-        if optname == SO_PEERPIDFD {
-            /* Linux 6.5+: a pidfd pinning the peer. The decision is here; the
-             * descriptor itself is the pidfd allocator's. */
-            let pid = unsafe { *v.peer_pid };
-            if pid <= 0 {
-                return unsafe { a20_net_option_notconn_pidfd() };
-            }
-            if optlen < 4 {
-                return -EINVAL;
-            }
-            unsafe {
-                (*rep).kind = REPORT_PIDFD;
-                (*rep).len = 4;
-                (*rep).val0 = pid as i64;
-            }
-            return 0;
-        }
-        return -ENOPROTOOPT;
-    } else if level == IPPROTO_IP {
-        if optname == IP_MTU_DISCOVER {
-            let mode = unsafe { a20_net_option_pmtu(v.s, AF_INET, 0, 0) };
-            return if mode < 0 { mode } else { report_int(rep, optlen, mode) };
-        }
-        if optname == IP_PKTINFO || optname == IP_RECVTOS {
-            if domain != AF_INET && domain != AF_INET6 { return -EOPNOTSUPP; }
-            let field = if optname == IP_PKTINFO { v.ipv4_recv_pktinfo } else { v.ipv4_recv_tos };
-            let mut flags = 0;
-            let value = unsafe {
-                a20_net_option_lock(v.s, &mut flags);
-                let value = *field;
-                a20_net_option_unlock(v.s, flags);
-                value
-            };
-            return report_int(rep, optlen, value);
-        }
-        /* Report the effective value, not the stored field: a caller that never
-         * set an option must see the TTL/TOS its packets actually carry, which
-         * for an unset option is the pcb's value and not the stored zero. */
-        match optname {
-            IP_TTL => return report_int(rep, optlen,
-                                        unsafe { a20_net_option_ip_effective(v.s, 0) }),
-            IP_TOS => return report_int(rep, optlen,
-                                        unsafe { a20_net_option_ip_effective(v.s, 1) }),
-            A20_IP_MULTICAST_TTL_WIRE => {
-                return report_int(rep, optlen,
-                                  unsafe { a20_net_option_ip_effective(v.s, 2) })
-            }
-            A20_IP_MULTICAST_LOOP_WIRE => {
-                let mut flags = 0u64;
-                let mc_loop = unsafe {
-                    a20_net_option_lock(v.s, &mut flags);
-                    let x = *v.mc_loop as i32;
-                    a20_net_option_unlock(v.s, flags);
-                    x
-                };
-                return report_int(rep, optlen, mc_loop);
-            }
-            /* -EOPNOTSUPP rather than -ENOPROTOOPT: the option exists in the
-             * Linux ABI, this kernel just cannot honour it. */
-            _ => return -EOPNOTSUPP,
-        }
-    } else if level == IPPROTO_TCP {
-        if sock_type != SOCK_STREAM {
-            return -ENOPROTOOPT;
-        }
-        if optname == TCP_CONGESTION {
-            /* A live pcb is authoritative over the stored request, because
-             * setsockopt applies to the pcb as well: a connection that was
-             * accepted inherits its listener's algorithm. */
-            let live = unsafe { a20_net_option_tcp_live(v.s, LIVE_CONGESTION) };
-            let alg = if live >= 0 {
-                live as u8
-            } else {
-                unsafe { *v.tcp_congestion }
-            };
-            let name = unsafe { tcp_cong_alg_name(alg) };
-            if name.is_null() {
-                return -ENOPROTOOPT;
-            }
-            let mut text = [0u8; 16];
-            let mut n = 0usize;
-            while n < text.len() - 1 {
-                let c = unsafe { *name.add(n) } as u8;
-                if c == 0 {
-                    break;
-                }
-                text[n] = c;
-                n += 1;
-            }
-            text[n] = 0;
-            let want = n + 1;
-            let len = if optlen < want { optlen } else { want };
-            unsafe {
-                (*rep).kind = REPORT_STRING;
-                (*rep).len = len;
-                (*rep).text = text;
-            }
-            return 0;
-        }
-        if optname == TCP_INFO {
-            /* No struct tcp_info is modelled. The old handler wrote a state byte
-             * at offset 0 and zeroed the rest, which callers read as
-             * tcpi_rtt/tcpi_total_retrans being measured-and-zero. Refuse. */
-            return -EOPNOTSUPP;
-        }
-        match optname {
-            TCP_NODELAY => val = unsafe { *v.tcp_nodelay },
-            TCP_MAXSEG => val = 1460,
-            TCP_CORK | TCP_SYNCNT | TCP_LINGER2 | TCP_DEFER_ACCEPT
-            | TCP_WINDOW_CLAMP | TCP_QUICKACK | TCP_USER_TIMEOUT => val = 0,
-            TCP_KEEPIDLE => {
-                let stored = unsafe { *v.keep_idle };
-                val = if stored > 0 {
-                    stored
-                } else {
-                    let live = unsafe { a20_net_option_tcp_live(v.s, LIVE_KEEP_IDLE) };
-                    if live >= 0 { live } else { 7200 }
-                };
-            }
-            TCP_KEEPINTVL => {
-                let stored = unsafe { *v.keep_intvl };
-                val = if stored > 0 {
-                    stored
-                } else {
-                    let live = unsafe { a20_net_option_tcp_live(v.s, LIVE_KEEP_INTVL) };
-                    if live >= 0 { live } else { 75 }
-                };
-            }
-            TCP_KEEPCNT => {
-                let stored = unsafe { *v.keep_cnt };
-                val = if stored > 0 {
-                    stored
-                } else {
-                    let live = unsafe { a20_net_option_tcp_live(v.s, LIVE_KEEP_CNT) };
-                    if live >= 0 { live } else { 9 }
-                };
-            }
-            _ => return -ENOPROTOOPT,
-        }
-    } else if domain == AF_INET6 && level == IPPROTO_IPV6 {
-        match optname {
-            IPV6_MTU_DISCOVER => {
-                let mode = unsafe { a20_net_option_pmtu(v.s, AF_INET6, 0, 0) };
-                return if mode < 0 { mode } else { report_int(rep, optlen, mode) };
-            }
-            IPV6_V6ONLY => val = unsafe { *v.ipv6_v6only },
-            IPV6_UNICAST_IF | IPV6_MULTICAST_IF | IPV6_TCLASS | IPV6_FLOWINFO => val = 0,
-            IPV6_MULTICAST_HOPS | IPV6_HOPLIMIT => val = -1,
-            IPV6_MULTICAST_LOOP => val = 1,
-            _ => match ipv6_recv_index(optname) {
-                Some(idx) => val = unsafe { *v.ipv6_recv_flags.add(idx) },
-                None => return -ENOPROTOOPT,
-            },
-        }
-    } else {
-        return -EOPNOTSUPP;
+    match level {
+        SOL_SOCKET => unsafe { getsockopt_sol_socket(v, domain, sock_type, optname, optlen, rep) },
+        IPPROTO_IP => unsafe { getsockopt_ip(v, domain, optname, optlen, rep) },
+        IPPROTO_TCP => unsafe { getsockopt_tcp(v, sock_type, optname, optlen, rep) },
+        IPPROTO_IPV6 if domain == AF_INET6 => unsafe { getsockopt_ipv6(v, optname, optlen, rep) },
+        _ => -EOPNOTSUPP,
     }
-    let _ = &mut val;
-    report_int(rep, optlen, val)
 }
 
 #[cfg(test)]
