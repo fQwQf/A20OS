@@ -11,7 +11,7 @@
 | `Para Cube` (桌面混闪 NAS/微型工作站) | `CIX P1 CD8180` (12 核 ARMv9) + `ASM1166` + `RTL8125BG` | `para-cube-nas` | `ParaBoot` UEFI/GOP → `BOARD=aarch64-efi MACHINE_PROFILE=para` | `ahci` (双 SATA `1.4s` 错峰)、`nvme`、`r8169` (2.5GbE)、`para-pmu-ec` |
 | `Para Book Lite` (`A14` 无风扇均热板轻薄本) | `RK3588` (8 核) + `RTL8852BE` + `STM32G431GBU6` EC | `para-book-lite` + `para-ec` | `ParaBoot` UEFI/GOP + `BOARD=para-ec` | `i2c-designware`、`i2c-hid`、`rtw89-pci`、`es8388-codec`、`43.0°C` 壳温 PL1 闭环 (`para.ec.ctrl`) |
 | `Para Book` (`P15` `15.3"` `120Hz` 主力本) | `CIX P1 CD8180` (12 核) + `WCN7850/RTL8852BE` + `STM32G431GBU6` EC | `para-book-pro` + `para-ec` | `ParaBoot` UEFI/GOP + `BOARD=para-ec` | `i2c-hid`、`nvme`、`es8388-codec`、`25 kHz` 双风扇 PWM 与 `USART2 SLIP` EC Leaf |
-| `Para Hub` & `Para Line HDMI` (互连生态) | `VL822-Q7` + `RTL8156BG` 2.5GbE / `CS5265AN` (`GSV2201D`) `DP→HDMI 2.0b` | 全系即插即用 | USB-C Alt-Mode / Host 枚举 | `para-pmu-ec` (`Pin C` 4-Lane `4K60` / `Pin D` `2L DP + 5G USB3`)、`xhci`、`usb-cdc-ncm` |
+| `Para Hub` (`68×42×13 mm` 纯轴向对称坞) & `Para Line HDMI` | `VL822-Q7` (`10G`) + `RTL8156BG` (`2.5GbE`) + `VL103R` / `CS5265AN` (`GSV2201D`) `DP→HDMI 2.0b` | 全系即插即用 | USB-C Alt-Mode / Host 枚举 | `para-pmu-ec` (`Pin C` 4-Lane `4K60` / `Pin D` `2L DP + 5G USB3`)、`xhci`、`usb-cdc-ncm` |
 
 ## 2. 16 MiB QSPI NOR Flash 分区与自包含 Early DriverStore
 
@@ -28,7 +28,7 @@
 在不改变 `Para_A14_Perimeter_Host_4L` 与 `Para_P15_Perimeter_Host_6L` 任何一根 PCB 走线与封装焊盘 (`UFQFPN-28 4×4 mm`, `Para_Lib:QFN28_4x4mm_P0p4_EP`)、且单价保持 `~¥5.80`（千片约 `¥5.50`，立创 `C529463`）零成本变化的前提下，两款笔记本的 `U_EC` 由 `STM32G071GBU6N` 原位升级为 `170 MHz` `ARMv7E-M` Cortex-M4F **`STM32G431GBU6`** (`128 KiB` ECC Flash / `32 KiB` SRAM)：
 
 1. **同一操作系统代码库**：笔记本 EC 直接运行 `A20OS PROFILE=mcu` (`ARCH=armv7m BOARD=para-ec`)，复用 `A20OS` Rust EEVDF 调度器、定时堆与双页 `2 × 2 KiB` 64-bit ECC Flash 纪元账本 (`cluster_identity.c`)。
-2. **原生 `UART SLIP` 集群节点**：通过 `USART2` (`115200 8N1`) 与主控 `RK3588` / `CIX P1` 建立带帧校验与纪元防重放的 `A20OS` 集群连接，暴露静态服务槽 `"para.ec.ctrl"`，统一管理 S5→S0 上电时序、`A14` (`Para Book Lite`) `43.0°C` 均热板壳温 `8–18W` PL1 动态限幅、`P15` (`Para Book`) `25 kHz` 双涡轮风扇曲线 (`35W` PL1)、`Fn+R` / `Fn+U` 救急热键锁存以及 `SW_PWRON` 30 秒在场物理确认。
+2. **原生 `UART SLIP` 集群节点**：通过 `USART2` (`115200 8N1`) 与主控 `RK3588` / `CIX P1` 建立带帧校验与纪元防重放的 `A20OS` 集群连接，暴露静态服务槽 `"para.ec.ctrl"`，统一管理 S5→S0 上电时序、`A14` (`Para Book Lite`) `43.0°C` 均热板壳温 `8–18W` PL1 动态限幅、`P15` (`Para Book`) `25 kHz` 双涡轮风扇曲线 (`35W` PL1)、`Fn+R` / `Fn+U` 救急热键锁存以及 `SW_PWRON` 30 秒在场物理确认，以及两款笔记本零凹槽直边前缘 `AH1806` + `100 nF` RC 硬件滤波霍尔合盖睡眠/唤醒事件上报。
 
 ## 4. `ParaInstaller` 刷机安全契约
 
