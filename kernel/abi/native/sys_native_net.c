@@ -374,220 +374,313 @@ static int sockaddr_to_endpoint(const uint8_t *storage, size_t length, a20_net_e
     return 0;
 }
 
+typedef struct {
+    void *user;
+    uint32_t version;
+    a20_net_sendmsg_args_t send;
+    a20_net_recvmsg_args_t recv;
+    a20_handle_t handle;
+    uint64_t iov_address;
+    uint64_t address;
+    uint32_t count;
+    uint32_t flags;
+    uint32_t address_length;
+    uint32_t control_length;
+} native_net_msg_req_t;
+
+static int64_t native_net_validate_v2(native_net_msg_req_t *req, int receiving)
+{
+    uint32_t allowed = receiving ? 15u : A20_NET_NONBLOCK;
+    if (req->flags & ~allowed)
+        return -A20_ERR_INVALID_ARGUMENT;
+    uint32_t nf = req->flags;
+    req->flags = ((nf & A20_NET_NONBLOCK) ? MSG_DONTWAIT : 0) |
+                 ((nf & A20_NET_PEEK) ? MSG_PEEK : 0) |
+                 ((nf & A20_NET_WAIT_ALL) ? MSG_WAITALL : 0) |
+                 ((nf & A20_NET_FULL_LENGTH) ? MSG_TRUNC : 0);
+    if (req->address && req->address_length < sizeof(a20_net_endpoint_t))
+        return -A20_ERR_INVALID_ARGUMENT;
+    return A20_OK;
+}
+
+static int64_t native_net_parse_msg(const a20_syscall_args_t *args,
+                                    int receiving, native_net_msg_req_t *req)
+{
+    memset(req, 0, sizeof(*req));
+    req->user = (void *)(uintptr_t)A20_ARG(0);
+    uint32_t header[2];
+    if (!req->user || copy_from_user(header, req->user, sizeof(header)) < 0)
+        return -A20_ERR_FAULT;
+    uint32_t minimum = receiving ? 72u : 64u;
+    if (header[1] == 2)
+        minimum = receiving ? sizeof(a20_net_recvmsg_args_t)
+                            : sizeof(a20_net_sendmsg_args_t);
+    if (header[1] < 1 || header[1] > 2 || header[0] < minimum)
+        return -A20_ERR_INVALID_ARGUMENT;
+    req->version = header[1];
+    size_t known = receiving ? sizeof(req->recv) : sizeof(req->send);
+    size_t bytes = header[0] < known ? header[0] : known;
+    if (copy_from_user(receiving ? (void *)&req->recv : (void *)&req->send,
+                       req->user, bytes) < 0)
+        return -A20_ERR_FAULT;
+    if (receiving) {
+        if (req->version == 2 && req->recv._v1_tail_padding)
+            return -A20_ERR_INVALID_ARGUMENT;
+        req->handle = req->recv.socket;
+        req->iov_address = req->recv.iov;
+        req->count = req->recv.iov_count;
+        req->flags = req->recv.flags;
+        req->address = req->recv.addr;
+        req->address_length = req->recv.addr_capacity;
+        req->control_length = req->recv.control_len;
+    } else {
+        if (req->version == 2 && req->send.reserved)
+            return -A20_ERR_INVALID_ARGUMENT;
+        req->handle = req->send.socket;
+        req->iov_address = req->send.iov;
+        req->count = req->send.iov_count;
+        req->flags = req->send.flags;
+        req->address = req->send.addr;
+        req->address_length = req->send.addr_length;
+        req->control_length = req->send.control_len;
+    }
+    if (req->count > 1024)
+        return -A20_ERR_INVALID_ARGUMENT;
+    if (req->version == 2) {
+        int64_t vr = native_net_validate_v2(req, receiving);
+        if (vr < 0) return vr;
+    }
+    if (req->control_length && (!receiving || req->version == 1))
+        return -A20_ERR_NOT_SUPPORTED;
+    return A20_OK;
+}
+
+static int64_t native_net_do_send(net_socket_t *socket,
+                                  native_net_msg_req_t *req,
+                                  const a20_iovec_t *iov,
+                                  char *buffer, size_t capacity)
+{
+    uint8_t storage[NET_SOCKADDR_MAX] = {0};
+    size_t sockaddr_length = 0;
+    if (req->address) {
+        int64_t ar;
+        if (req->version == 2) {
+            a20_net_endpoint_t ep;
+            if (copy_from_user(&ep, (void *)(uintptr_t)req->address, sizeof(ep)) < 0)
+                return -A20_ERR_FAULT;
+            ar = endpoint_to_sockaddr(&ep, storage, &sockaddr_length);
+        } else {
+            a20_net_addr_t nat;
+            if (copy_from_user(&nat, (void *)(uintptr_t)req->address, sizeof(nat)) < 0)
+                return -A20_ERR_FAULT;
+            ar = native_ip_to_sockaddr(&nat, storage, &sockaddr_length);
+        }
+        if (ar < 0)
+            return ar;
+    }
+    size_t transferred = 0;
+    for (uint32_t i = 0; i < req->count && transferred < capacity; i++) {
+        size_t sz = iov[i].len < capacity - transferred ? iov[i].len : capacity - transferred;
+        if (sz && copy_from_user(buffer + transferred, (void *)(uintptr_t)iov[i].base, sz) < 0)
+            return -A20_ERR_FAULT;
+        transferred += sz;
+    }
+    int64_t result = a20_native_net_result(net_sendto_sock(
+        socket, buffer, capacity, req->flags,
+        req->address ? storage : NULL, sockaddr_length));
+    if (result < 0)
+        return result;
+    req->send.out_sent = (uint64_t)result;
+    return a20_copy_struct_to_user(req->user, &req->send, sizeof(req->send)) < 0
+               ? -A20_ERR_FAULT : result;
+}
+
+static void native_net_recv_scm(struct a20_ht_internal *ht,
+                                native_net_msg_req_t *req,
+                                net_recv_meta_t *meta)
+{
+    a20_net_scm_rights_t ctl;
+    memset(&ctl, 0, sizeof(ctl));
+    if (req->control_length < sizeof(ctl) || env_active(proc_current())) {
+        req->recv.out_flags |= A20_NET_METADATA_TRUNCATED;
+        return;
+    }
+    int delivered = 0, dropped = 0;
+    for (int i = 0; i < meta->scm_nfiles; i++) {
+        vfile_t *vf = meta->scm_files[i];
+        if (!vf) continue;
+        if (delivered >= A20_NET_SCM_MAX_FDS) { dropped = 1; continue; }
+        meta->scm_files[i] = NULL;
+        uint16_t type = net_socket_from_vfile(vf) ? A20_OBJ_SOCKET : A20_OBJ_FILE;
+        int64_t nh = a20_handle_install(
+            ht, vf, type,
+            A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
+            A20_RIGHT_SEEK | A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
+        if (nh < 0) { vfs_put_file(vf); dropped = 1; continue; }
+        ctl.handles[delivered++] = (int32_t)nh;
+    }
+    if (dropped || delivered < meta->scm_nfiles)
+        req->recv.out_flags |= A20_NET_METADATA_TRUNCATED;
+    ctl.magic = A20_NET_SCM_RIGHTS_MAGIC;
+    ctl.count = (uint32_t)delivered;
+    if (delivered > 0) {
+        if (copy_to_user((void *)(uintptr_t)req->recv.control, &ctl, sizeof(ctl)) < 0) {
+            for (int i = 0; i < delivered; i++)
+                a20_handle_remove(ht, (a20_handle_t)ctl.handles[i]);
+            req->recv.out_flags |= A20_NET_METADATA_TRUNCATED;
+        } else {
+            req->recv.control_len = sizeof(ctl);
+        }
+    }
+}
+
+static int native_net_recv_has_ancillary(net_socket_t *socket,
+                                         const net_recv_meta_t *meta)
+{
+    uint64_t sf = net_sock_lock(socket);
+    int ancillary = meta->scm_nfiles || (meta->has_cred && socket->passcred) ||
+        (meta->has_pktinfo && (socket->ipv6_recv_pktinfo || socket->ipv6_recv_2292_pktinfo)) ||
+        (meta->has_hoplimit && (socket->ipv6_recv_hoplimit || socket->ipv6_recv_2292_hoplimit)) ||
+        (meta->has_tclass && socket->ipv6_recv_tclass);
+    net_sock_unlock(socket, sf);
+    return ancillary;
+}
+
+static int64_t native_net_recv_write_addr(native_net_msg_req_t *req,
+                                          const uint8_t *storage,
+                                          size_t sockaddr_length)
+{
+    if (sockaddr_length > NET_SOCKADDR_MAX)
+        return -A20_ERR_IO;
+    if (req->version == 2) {
+        a20_net_endpoint_t ep;
+        int64_t r = sockaddr_to_endpoint(storage, sockaddr_length, &ep);
+        if (r < 0) return r;
+        if (copy_to_user((void *)(uintptr_t)req->address, &ep, sizeof(ep)) < 0)
+            return -A20_ERR_FAULT;
+        req->recv.out_addr_len = sizeof(ep);
+        return A20_OK;
+    }
+    a20_net_addr_t nat;
+    int64_t r = native_sockaddr_to_ip(storage, sockaddr_length, &nat);
+    if (r < 0) return r;
+    if (copy_to_user((void *)(uintptr_t)req->address, &nat, sizeof(nat)) < 0)
+        return -A20_ERR_FAULT;
+    req->recv.out_addr_len = sizeof(nat);
+    return A20_OK;
+}
+
+static int64_t native_net_do_recv(struct a20_ht_internal *ht,
+                                  net_socket_t *socket,
+                                  native_net_msg_req_t *req,
+                                  const a20_iovec_t *iov,
+                                  char *buffer, size_t capacity,
+                                  int datagram, net_recv_meta_t *meta)
+{
+    uint8_t storage[NET_SOCKADDR_MAX] = {0};
+    size_t sockaddr_length = sizeof(storage);
+    int read_flags = datagram ? (int)(req->flags | MSG_TRUNC) : (int)req->flags;
+    int64_t result = a20_native_net_result(net_recvfrom_socket_meta(
+        socket, buffer, capacity, read_flags,
+        req->address ? storage : NULL, req->address ? &sockaddr_length : NULL, meta));
+    if (result < 0)
+        return result;
+    uint64_t actual = (uint64_t)result;
+    size_t copied_limit = actual < capacity ? (size_t)actual : capacity;
+    size_t transferred = 0;
+    for (uint32_t i = 0; i < req->count && transferred < copied_limit; i++) {
+        size_t sz = iov[i].len < copied_limit - transferred ? iov[i].len : copied_limit - transferred;
+        if (sz && copy_to_user((void *)(uintptr_t)iov[i].base, buffer + transferred, sz) < 0) {
+            if (!transferred)
+                return -A20_ERR_FAULT;
+            copied_limit = transferred;
+            actual = transferred;
+            break;
+        }
+        transferred += sz;
+    }
+    req->recv.out_received = datagram && (req->flags & MSG_TRUNC) ? actual : copied_limit;
+    req->recv.out_flags = actual > capacity ? MSG_TRUNC : 0;
+    if (native_net_recv_has_ancillary(socket, meta))
+        req->recv.out_flags |= MSG_CTRUNC;
+    if (req->version == 2)
+        req->recv.out_flags =
+            ((req->recv.out_flags & MSG_TRUNC) ? A20_NET_DATA_TRUNCATED : 0) |
+            ((req->recv.out_flags & MSG_CTRUNC) ? A20_NET_METADATA_TRUNCATED : 0);
+    req->recv.control_len = 0;
+    req->recv.out_addr_len = 0;
+    if (req->address) {
+        result = native_net_recv_write_addr(req, storage, sockaddr_length);
+        if (result < 0) return result;
+    }
+    if (req->version == 2 && req->control_length && meta->scm_nfiles > 0)
+        native_net_recv_scm(ht, req, meta);
+    result = (int64_t)req->recv.out_received;
+    return a20_copy_struct_to_user(req->user, &req->recv, sizeof(req->recv)) < 0
+               ? -A20_ERR_FAULT : result;
+}
+
 static int64_t native_net_message(const a20_syscall_args_t *args, int receiving)
 {
-    void *user = (void *)(uintptr_t)A20_ARG(0);
-    uint32_t header[2];
-    if (!user || copy_from_user(header, user, sizeof(header)) < 0) return -A20_ERR_FAULT;
-    uint32_t minimum = receiving ? 72u : 64u;
-    if (header[1] == 2) minimum = receiving ? sizeof(a20_net_recvmsg_args_t) : sizeof(a20_net_sendmsg_args_t);
-    if (header[1] < 1 || header[1] > 2 || header[0] < minimum) return -A20_ERR_INVALID_ARGUMENT;
-    a20_net_sendmsg_args_t send = {0};
-    a20_net_recvmsg_args_t recv = {0};
-    a20_handle_t handle;
-    uint64_t iov_address, address;
-    uint32_t count, flags, address_length, control_length;
-    size_t known = receiving ? sizeof(recv) : sizeof(send);
-    size_t bytes = header[0] < known ? header[0] : known;
-    if (copy_from_user(receiving ? (void *)&recv : (void *)&send, user, bytes) < 0) return -A20_ERR_FAULT;
-    if (receiving) {
-        if (header[1] == 2 && recv._v1_tail_padding) return -A20_ERR_INVALID_ARGUMENT;
-        handle = recv.socket; iov_address = recv.iov; count = recv.iov_count;
-        flags = recv.flags; address = recv.addr; address_length = recv.addr_capacity;
-        control_length = recv.control_len;
-    } else {
-        handle = send.socket; iov_address = send.iov; count = send.iov_count;
-        flags = send.flags; address = send.addr; address_length = send.addr_length;
-        control_length = send.control_len;
-        if (header[1] == 2 && send.reserved) return -A20_ERR_INVALID_ARGUMENT;
-    }
-    if (count > 1024) return -A20_ERR_INVALID_ARGUMENT;
-    if (header[1] == 2) {
-        uint32_t allowed = receiving ? 15u : A20_NET_NONBLOCK;
-        if (flags & ~allowed) return -A20_ERR_INVALID_ARGUMENT;
-        uint32_t native_flags = flags; flags = 0;
-        if (native_flags & A20_NET_NONBLOCK) flags |= MSG_DONTWAIT;
-        if (native_flags & A20_NET_PEEK) flags |= MSG_PEEK;
-        if (native_flags & A20_NET_WAIT_ALL) flags |= MSG_WAITALL;
-        if (native_flags & A20_NET_FULL_LENGTH) flags |= MSG_TRUNC;
-        if (address && address_length < sizeof(a20_net_endpoint_t)) return -A20_ERR_INVALID_ARGUMENT;
-    }
-    /* Native handle transfer needs its own control schema. Never silently
-     * report success for a POSIX descriptor-valued send request. */
-    if (control_length && (!receiving || header[1] == 1)) return -A20_ERR_NOT_SUPPORTED;
+    native_net_msg_req_t req;
+    int64_t result = native_net_parse_msg(args, receiving, &req);
+    if (result < 0)
+        return result;
     struct a20_ht_internal *ht = task_get_a20_ht(proc_current());
-    if (!ht) return -A20_ERR_BAD_HANDLE;
+    if (!ht)
+        return -A20_ERR_BAD_HANDLE;
     a20_handle_entry_t entry;
-    int64_t result = native_socket_lookup(ht, handle, receiving ? A20_RIGHT_READ : A20_RIGHT_WRITE, &entry);
-    if (result < 0) return result;
+    a20_rights_t need = receiving ? A20_RIGHT_READ : A20_RIGHT_WRITE;
+    result = native_socket_lookup(ht, req.handle, need, &entry);
+    if (result < 0)
+        return result;
+
     a20_iovec_t local_iov[8], *iov = local_iov;
-    char *buffer = NULL;
+    char local_buf[512], *buffer = NULL;
     net_recv_meta_t meta;
     memset(&meta, 0, sizeof(meta));
     if (!mls_clearance_access_ok(a20_ht_get_clearance(ht),
-                       entry.security_label, entry.security_categories,
-                       receiving ? A20_RIGHT_READ : A20_RIGHT_WRITE)) {
-        result = -A20_ERR_ACCESS; goto out;
+                                 entry.security_label,
+                                 entry.security_categories, need)) {
+        result = -A20_ERR_ACCESS;
+        goto out;
     }
-    if (count > 8) {
-        iov = kmalloc(count * sizeof(*iov));
+    if (req.count > 8) {
+        iov = kmalloc(req.count * sizeof(*iov));
         if (!iov) { result = -A20_ERR_NO_MEMORY; goto out; }
     }
-    if (count && copy_from_user(iov, (void *)(uintptr_t)iov_address, count * sizeof(*iov)) < 0) {
-        result = -A20_ERR_FAULT; goto out;
+    if (req.count &&
+        copy_from_user(iov, (void *)(uintptr_t)req.iov_address,
+                       req.count * sizeof(*iov)) < 0) {
+        result = -A20_ERR_FAULT;
+        goto out;
     }
     uint64_t requested = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        if (iov[i].len > INT64_MAX - requested) { result = -A20_ERR_INVALID_ARGUMENT; goto out; }
+    for (uint32_t i = 0; i < req.count; i++) {
+        if (iov[i].len > INT64_MAX - requested) {
+            result = -A20_ERR_INVALID_ARGUMENT;
+            goto out;
+        }
         requested += iov[i].len;
     }
     net_socket_t *socket = native_sock_of(&entry);
     int datagram = socket->type != SOCK_STREAM;
-    if (!receiving && datagram && requested > 1048576) { result = -A20_ERR_MESSAGE_TOO_LARGE; goto out; }
-    size_t capacity = requested;
+    if (!receiving && datagram && requested > 1048576) {
+        result = -A20_ERR_MESSAGE_TOO_LARGE;
+        goto out;
+    }
     size_t limit = datagram ? 1048576u : 65536u;
-    if (capacity > limit) capacity = limit;
-    buffer = kmalloc(capacity ? capacity : 1);
+    size_t capacity = requested > limit ? limit : (size_t)requested;
+    buffer = capacity <= sizeof(local_buf)
+                 ? local_buf : kmalloc(capacity ? capacity : 1);
     if (!buffer) { result = -A20_ERR_NO_MEMORY; goto out; }
-    uint8_t storage[NET_SOCKADDR_MAX] = {0};
-    size_t sockaddr_length = 0;
-    if (!receiving && address) {
-        if (header[1] == 2) {
-            a20_net_endpoint_t endpoint;
-            if (copy_from_user(&endpoint, (void *)(uintptr_t)address, sizeof(endpoint)) < 0) { result = -A20_ERR_FAULT; goto out; }
-            result = endpoint_to_sockaddr(&endpoint, storage, &sockaddr_length);
-            if (result < 0) goto out;
-        } else {
-            a20_net_addr_t native;
-            if (copy_from_user(&native, (void *)(uintptr_t)address, sizeof(native)) < 0) { result = -A20_ERR_FAULT; goto out; }
-            result = native_ip_to_sockaddr(&native, storage, &sockaddr_length);
-            if (result < 0) goto out;
-        }
-    }
-    size_t transferred = 0;
-    if (!receiving) {
-        for (uint32_t i = 0; i < count && transferred < capacity; i++) {
-            size_t size = iov[i].len < capacity - transferred ? iov[i].len : capacity - transferred;
-            if (size && copy_from_user(buffer + transferred, (void *)(uintptr_t)iov[i].base, size) < 0) { result = -A20_ERR_FAULT; goto out; }
-            transferred += size;
-        }
-        /* One call preserves datagram boundaries and stream short-write rules. */
-        result = a20_native_net_result(net_sendto_sock(socket, buffer, capacity, flags,
-            address ? storage : NULL, sockaddr_length));
-        if (result < 0) goto out;
-        send.out_sent = (uint64_t)result;
-        result = a20_copy_struct_to_user(user, &send, sizeof(send)) < 0 ? -A20_ERR_FAULT : result;
-    } else {
-        sockaddr_length = sizeof(storage);
-        /* Learn the full datagram size even when the caller only wants a
-         * prefix. MSG_TRUNC input controls the returned count, not copying. */
-        int read_flags = datagram ? flags | MSG_TRUNC : flags;
-        result = a20_native_net_result(net_recvfrom_socket_meta(socket, buffer, capacity, read_flags,
-            address ? storage : NULL, address ? &sockaddr_length : NULL, &meta));
-        if (result < 0) goto out;
-        uint64_t actual = result;
-        size_t copied_limit = actual < capacity ? (size_t)actual : capacity;
-        for (uint32_t i = 0; i < count && transferred < copied_limit; i++) {
-            size_t size = iov[i].len < copied_limit - transferred ? iov[i].len : copied_limit - transferred;
-            if (size && copy_to_user((void *)(uintptr_t)iov[i].base, buffer + transferred, size) < 0) {
-                if (!transferred) { result = -A20_ERR_FAULT; goto out; }
-                copied_limit = transferred;
-                actual = transferred;
-                break;
-            }
-            transferred += size;
-        }
-        recv.out_received = datagram && (flags & MSG_TRUNC) ? actual : copied_limit;
-        recv.out_flags = actual > capacity ? MSG_TRUNC : 0;
-        uint64_t socket_flags = net_sock_lock(socket);
-        int ancillary = meta.scm_nfiles || (meta.has_cred && socket->passcred) ||
-            (meta.has_pktinfo && (socket->ipv6_recv_pktinfo || socket->ipv6_recv_2292_pktinfo)) ||
-            (meta.has_hoplimit && (socket->ipv6_recv_hoplimit || socket->ipv6_recv_2292_hoplimit)) ||
-            (meta.has_tclass && socket->ipv6_recv_tclass);
-        net_sock_unlock(socket, socket_flags);
-        if (ancillary) recv.out_flags |= MSG_CTRUNC;
-        if (header[1] == 2) recv.out_flags =
-            ((recv.out_flags & MSG_TRUNC) ? A20_NET_DATA_TRUNCATED : 0) |
-            ((recv.out_flags & MSG_CTRUNC) ? A20_NET_METADATA_TRUNCATED : 0);
-        recv.control_len = 0;
-        recv.out_addr_len = 0;
-        if (address) {
-            if (sockaddr_length > sizeof(storage)) { result = -A20_ERR_IO; goto out; }
-            if (header[1] == 2) {
-                a20_net_endpoint_t endpoint;
-                result = sockaddr_to_endpoint(storage, sockaddr_length, &endpoint);
-                if (result < 0) goto out;
-                if (copy_to_user((void *)(uintptr_t)address, &endpoint, sizeof(endpoint)) < 0) { result = -A20_ERR_FAULT; goto out; }
-                recv.out_addr_len = sizeof(endpoint);
-            } else {
-                a20_net_addr_t native;
-                result = native_sockaddr_to_ip(storage, sockaddr_length, &native);
-                if (result < 0) goto out;
-                if (copy_to_user((void *)(uintptr_t)address, &native, sizeof(native)) < 0) { result = -A20_ERR_FAULT; goto out; }
-                recv.out_addr_len = sizeof(native);
-            }
-        }
-        /*
-         * Native receive-side SCM_RIGHTS: turn each received vfile into a
-         * handle instead of dropping it.  This is what lets a Native session
-         * broker receive a caller's stdio and hand the same open files to the
-         * spawned session.  Envelope-governed tasks keep the old drop
-         * behavior unless the object class is mediated; dropping is fail
-         * closed and reported as truncated metadata.
-         */
-        if (header[1] == 2 && control_length && meta.scm_nfiles > 0) {
-            a20_net_scm_rights_t ctl;
-            memset(&ctl, 0, sizeof(ctl));
-            if (control_length < sizeof(ctl) || env_active(proc_current())) {
-                recv.out_flags |= A20_NET_METADATA_TRUNCATED;
-            } else {
-                int delivered = 0;
-                int dropped = 0;
-                for (int i = 0; i < meta.scm_nfiles; i++) {
-                    vfile_t *vf = meta.scm_files[i];
-                    if (!vf)
-                        continue;
-                    if (delivered >= A20_NET_SCM_MAX_FDS) {
-                        dropped = 1;
-                        continue;
-                    }
-                    meta.scm_files[i] = NULL;
-                    uint16_t type = net_socket_from_vfile(vf)
-                                        ? A20_OBJ_SOCKET : A20_OBJ_FILE;
-                    int64_t nh = a20_handle_install(
-                        ht, vf, type,
-                        A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
-                        A20_RIGHT_SEEK | A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
-                    if (nh < 0) {
-                        vfs_put_file(vf);
-                        dropped = 1;
-                        continue;
-                    }
-                    ctl.handles[delivered++] = (int32_t)nh;
-                }
-                if (dropped || delivered < meta.scm_nfiles)
-                    recv.out_flags |= A20_NET_METADATA_TRUNCATED;
-                ctl.magic = A20_NET_SCM_RIGHTS_MAGIC;
-                ctl.count = (uint32_t)delivered;
-                if (delivered > 0) {
-                    if (copy_to_user((void *)(uintptr_t)recv.control, &ctl,
-                                     sizeof(ctl)) < 0) {
-                        for (int i = 0; i < delivered; i++)
-                            a20_handle_remove(ht,
-                                              (a20_handle_t)ctl.handles[i]);
-                        recv.out_flags |= A20_NET_METADATA_TRUNCATED;
-                    } else {
-                        recv.control_len = sizeof(ctl);
-                    }
-                }
-            }
-        }
-        result = recv.out_received;
-        if (a20_copy_struct_to_user(user, &recv, sizeof(recv)) < 0) result = -A20_ERR_FAULT;
-    }
+    result = receiving
+                 ? native_net_do_recv(ht, socket, &req, iov, buffer, capacity,
+                                      datagram, &meta)
+                 : native_net_do_send(socket, &req, iov, buffer, capacity);
 out:
     net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-    kfree(buffer);
+    if (buffer && buffer != local_buf) kfree(buffer);
     if (iov != local_iov) kfree(iov);
     a20_object_release(entry.object, entry.type);
     return result;
