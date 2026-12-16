@@ -831,6 +831,19 @@ static void shared_anon_fault_around(mm_struct_t *mm, mm_seg_t *vma,
 }
 #endif
 
+/* x86_64 never caches non-present PTEs in the TLB (Intel SDM Vol. 3A
+ * §4.10.2.3), so a fresh 0->V demand mapping needs no local invlpg. Keep the
+ * local flush on non-x86_64 architectures and on every V->V update (COW,
+ * mprotect, dirty promotion). */
+static inline void fault_tlb_flush_new_leaf_local(vaddr_t va)
+{
+#ifndef CONFIG_X86_64
+    arch_tlb_flush_page_local(va);
+#else
+    (void)va;
+#endif
+}
+
 static int handle_demand_fault_locked(task_t *t, uint64_t stval,
                                       enum mm_fault_access access,
                                       int lock_held) {
@@ -903,7 +916,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
             if (page_va < t->mm->stack_bottom)
                 t->mm->stack_bottom = page_va;
             mm_rss_add(t->mm, 1);
-            arch_tlb_flush_page_local(stval);
+            fault_tlb_flush_new_leaf_local(stval);
             return 0;
         }
     }
@@ -934,7 +947,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
 
         mm_rss_add(t->mm, 1);
         a20_perf_count(A20_PERF_MM_ANON_FAULTS);
-        arch_tlb_flush_page_local(stval);
+        fault_tlb_flush_new_leaf_local(stval);
         return 0;
     }
 
@@ -1025,7 +1038,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
             }
 
             mm_rss_add(t->mm, 1);
-            arch_tlb_flush_page_local(stval);
+            fault_tlb_flush_new_leaf_local(stval);
             return 0;
         }
 
@@ -1059,7 +1072,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
             if (vma->vmo->type == VMO_SHARED_ANON && !(vma->vm_flags & VM_SEALED))
                 shared_anon_fault_around(t->mm, vma, page_va, voff);
 #endif
-            arch_tlb_flush_page_local(stval);
+            fault_tlb_flush_new_leaf_local(stval);
             return 0;
         }
 
@@ -1141,7 +1154,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
                     if (hr == 0) {
                         a20_perf_count(A20_PERF_MM_HUGE_FAULTS);
                         mm_rss_add(t->mm, PMD_PAGE_COUNT);
-                        arch_tlb_flush_page_local(stval);
+                        fault_tlb_flush_new_leaf_local(stval);
                         return 0;
                     }
                     cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
@@ -1266,7 +1279,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
                 a20_perf_count(A20_PERF_MM_ANON_FAULTS);
                 a20_perf_count(A20_PERF_MM_ANON_BATCH_WINDOWS);
                 a20_perf_add(A20_PERF_MM_ANON_BATCH_PAGES, mapped);
-                arch_tlb_flush_page_local(stval);
+                fault_tlb_flush_new_leaf_local(stval);
                 return 0;
             }
         }
@@ -1288,7 +1301,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
         }
 
         mm_rss_add(t->mm, 1);
-        arch_tlb_flush_page_local(stval);
+        fault_tlb_flush_new_leaf_local(stval);
         return 0;
     }
 

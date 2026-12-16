@@ -94,6 +94,11 @@ _Static_assert(sizeof(frame_meta_t) == 16,
  * refcount == 0, order == 0, and PFA_FREEMAP_TEST == 0, keeping them distinct
  * from live allocations (FRAME_F_ALLOC) and buddy free-list nodes (FRAME_F_FREE). */
 #define FRAME_F_PCP     0x10
+/* Backing frame owned by a page_cache_page_t entry. Set before the page-cache
+ * entry becomes visible and cleared before frame_put() on reclaim, letting
+ * fork/unmap/destroy skip page_cache_get() lookups for private anonymous or
+ * COW-copied file frames in O(1) without touching page_cache locks. */
+#define FRAME_F_PAGECACHE 0x20
 
 /* Free-list head per order */
 typedef struct {
@@ -189,6 +194,24 @@ static inline pfn_t phys_to_pfn(paddr_t pa) {
 
 static inline int pfn_valid(pfn_t pfn) {
     return pfa_range_for_pfn(pfn) != NULL;
+}
+
+static inline void frame_mark_page_cache(pfn_t pfn) {
+    if (pfn_valid(pfn))
+        __atomic_fetch_or(&pfa.meta[pfn].flags, FRAME_F_PAGECACHE,
+                          __ATOMIC_RELEASE);
+}
+
+static inline void frame_clear_page_cache(pfn_t pfn) {
+    if (pfn_valid(pfn))
+        __atomic_fetch_and(&pfa.meta[pfn].flags, (uint8_t)~FRAME_F_PAGECACHE,
+                           __ATOMIC_RELEASE);
+}
+
+static inline int frame_is_page_cache(pfn_t pfn) {
+    return pfn_valid(pfn) &&
+           (__atomic_load_n(&pfa.meta[pfn].flags, __ATOMIC_ACQUIRE) &
+            FRAME_F_PAGECACHE) != 0;
 }
 
 static inline pfn_t virt_to_pfn(const void *va) {

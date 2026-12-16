@@ -540,6 +540,16 @@ void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail)
     mm_seg_index_insert_at(mm, pos + 1, tail);
 }
 
+void mm_seg_index_insert_vma(mm_struct_t *mm, mm_seg_t *vma)
+{
+    if (!mm || !vma || mm->seg_index_state != MM_SEG_INDEX_VALID)
+        return;
+    mm_seg_t **slots = mm_seg_index_slots(mm);
+    size_t pos = mm_seg_index_lower_bound(slots, mm->seg_index_count,
+                                          vma->start);
+    mm_seg_index_insert_at(mm, pos, vma);
+}
+
 void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma)
 {
     size_t pos = 0;
@@ -633,13 +643,13 @@ void mm_seg_index_clear(mm_struct_t *mm)
     if (!mm)
         return;
     /* Keyed on the count, not on state == 1: a dirty index (state 0) still
-     * owns every reference the last valid pass took. */
+     * owns every reference the last valid pass took.  Each occupied slot is
+     * cleared in place, so no full 8 KiB memset of mm->seg_index is needed. */
     mm_seg_t **slots = mm_seg_index_slots(mm);
     for (size_t i = 0; i < mm->seg_index_count; i++) {
         vma_put(mm, slots[i]);
         slots[i] = NULL;
     }
-    memset(mm->seg_index, 0, sizeof(mm->seg_index));
     mm->seg_index_count = 0;
     kfree(mm->seg_index_large);
     mm->seg_index_large = NULL;
@@ -755,7 +765,7 @@ page_cache_page_t *mm_file_cache_mapping_get(mm_seg_t *vma, vaddr_t va,
                                               pfn_t pfn)
 {
     if (!vma || !(vma->vm_flags & VM_FILE) || !vma->file_vnode ||
-        va < vma->start || va >= vma->end || !pfn_valid(pfn))
+        va < vma->start || va >= vma->end || !frame_is_page_cache(pfn))
         return NULL;
     uint64_t index = vma->backing_offset + (va - vma->start);
     index /= PAGE_SIZE;

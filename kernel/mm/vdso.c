@@ -32,6 +32,7 @@ __attribute__((weak)) uint64_t arch_vdso_counter_freq(void)
 #include "mm/vdso.h"
 #include "mm/mm.h"
 #include "mm/vm.h"
+#include "mm/vm_internal.h"
 #include "mm/frame.h"
 #include "mm/slab.h"
 #include "core/timer.h"
@@ -186,7 +187,8 @@ static void vdso_append_vma(mm_seg_t **list, mm_seg_t *newv)
  * VMAs to @list.  The caller serializes the list (mm->lock, or the
  * exec-time image list which is not yet shared).
  */
-int vdso_map_image(pt_root_t *pgdir, mm_seg_t **list)
+static int vdso_map_image_out(pt_root_t *pgdir, mm_seg_t **list,
+                              mm_seg_t **code_out, mm_seg_t **data_out)
 {
     if (!pgdir || !list || !g_vdso_pages || !g_vvar)
         return -1;
@@ -219,7 +221,16 @@ int vdso_map_image(pt_root_t *pgdir, mm_seg_t **list)
     data->max_prot = PROT_READ;
     vdso_append_vma(list, code);
     vdso_append_vma(list, data);
+    if (code_out)
+        *code_out = code;
+    if (data_out)
+        *data_out = data;
     return 0;
+}
+
+int vdso_map_image(pt_root_t *pgdir, mm_seg_t **list)
+{
+    return vdso_map_image_out(pgdir, list, NULL, NULL);
 }
 
 static int vdso_map_mm(mm_struct_t *mm)
@@ -227,9 +238,16 @@ static int vdso_map_mm(mm_struct_t *mm)
     if (!mm)
         return -1;
     uint64_t flags = spin_lock_irqsave(&mm->lock);
-    int r = vdso_map_image(mm->pgdir, &mm->mmap);
+    mm_seg_t *code = NULL;
+    mm_seg_t *data = NULL;
+    int r = vdso_map_image_out(mm->pgdir, &mm->mmap, &code, &data);
     if (r == 0) {
-        mm_seg_index_invalidate(mm);
+        if (mm->seg_index_state == MM_SEG_INDEX_VALID) {
+            mm_seg_index_insert_vma(mm, code);
+            mm_seg_index_insert_vma(mm, data);
+        } else {
+            mm_seg_index_invalidate(mm);
+        }
         mm->has_vdso = 1;
     }
     spin_unlock_irqrestore(&mm->lock, flags);

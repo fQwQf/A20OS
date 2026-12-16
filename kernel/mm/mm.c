@@ -1108,20 +1108,19 @@ static void pt_destroy_user_recursive(mm_struct_t *mm, pte_t *table, int level,
                 table[i] = 0;
                 continue;
             }
-            if (mm) {
-                if (MM_ST_GET_CLASS(meta ? meta->cls[i] : 0) ==
+            if (mm && frame_is_page_cache(pfn) &&
+                MM_ST_GET_CLASS(meta ? meta->cls[i] : 0) ==
                     MM_ST_FILE_PRIVATE) {
-                    mm_seg_t *vma = mm->mmap;
-                    while (vma && (va < vma->start || va >= vma->end))
-                        vma = vma->next;
-                    page_cache_page_t *page =
-                        mm_file_cache_mapping_get(vma, va, pfn);
-                    if (page) {
-                        page_cache_put(page);
-                        page_cache_put(page);
-                        table[i] = 0;
-                        continue;
-                    }
+                mm_seg_t *vma = mm->mmap;
+                while (vma && (va < vma->start || va >= vma->end))
+                    vma = vma->next;
+                page_cache_page_t *page =
+                    mm_file_cache_mapping_get(vma, va, pfn);
+                if (page) {
+                    page_cache_put(page);
+                    page_cache_put(page);
+                    table[i] = 0;
+                    continue;
                 }
             }
             /* Ownership follows the user address range, including protected
