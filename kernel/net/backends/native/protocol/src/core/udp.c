@@ -257,39 +257,208 @@ udp_input_local_match(struct udp_pcb *pcb, struct netif *inp, u8_t broadcast)
  * @param inp network interface on which the datagram was received.
  *
  */
+static struct udp_pcb *
+udp_input_find_pcb(struct netif *inp, u16_t src, u16_t dest, u8_t broadcast)
+{
+  struct udp_pcb *pcb = NULL, *uncon_pcb = NULL;
+#if !defined(LWIP_CORE_LANE) || (LWIP_CORE_LANE_COUNT <= 1)
+  struct udp_pcb *prev = NULL;
+#endif
+#if LWIP_IPV4
+  u8_t uncon_pcb_netif_match = 0;
+#endif
+  u8_t search_lane[NET_PCB_LANE_BUCKETS];
+  int search_buckets, lane;
+
+  if (broadcast) {
+    search_buckets = NET_PCB_LANE_BUCKETS;
+    for (lane = 0; lane < NET_PCB_LANE_BUCKETS; lane++)
+      search_lane[lane] = (u8_t)lane;
+  } else {
+    search_buckets = NET_PCB_LANE_SEARCH_BUCKETS;
+    search_lane[0] = NET_PCB_LANE_OF(ip_current_dest_addr(), dest);
+#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
+    LWIP_ASSERT("udp_input: frame lane matches UDP local endpoint",
+                LWIP_CORE_ALL_LANES_HELD() || search_lane[0] == LWIP_CORE_LANE());
+#endif
+#if NET_PCB_LANE_ANY_PROBE
+    search_lane[1] = (u8_t)NET_PCB_LANE_ANY;
+#endif
+  }
+
+  for (lane = 0; lane < search_buckets; lane++) {
+    const u8_t bucket = search_lane[lane];
+    for (pcb = udp_pcbs[bucket]; pcb != NULL; pcb = pcb->next) {
+#if CONFIG_NET_PCB_SANE
+      LWIP_ASSERT("udp_input: pcb in the bucket its lane names", pcb->lane == bucket);
+      LWIP_ASSERT("udp_input: pcb->lane in range", pcb->lane <= (u8_t)NET_PCB_LANE_ANY);
+      if (bucket == (u8_t)NET_PCB_LANE_ANY) {
+        LWIP_ASSERT("udp_input: any bucket holds only catch-all pcbs",
+                    NET_PCB_IS_ANY_LOCAL_IP(&pcb->local_ip));
+      } else {
+        LWIP_ASSERT("udp_input: catch-all pcb only in the any bucket",
+                    !NET_PCB_IS_ANY_LOCAL_IP(&pcb->local_ip));
+        LWIP_ASSERT("udp_input: pcb->lane matches local addr/port",
+                    pcb->lane == NET_PCB_LANE_OF_PCB(pcb));
+      }
+#endif
+#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
+      uint64_t pcb_flags = a20_lwip_shared_lock(A20_LWIP_SHARED_UDP, pcb);
+#endif
+      LWIP_DEBUGF(UDP_DEBUG, ("pcb ("));
+      ip_addr_debug_print_val(UDP_DEBUG, pcb->local_ip);
+      LWIP_DEBUGF(UDP_DEBUG, (", %"U16_F") <-- (", pcb->local_port));
+      ip_addr_debug_print_val(UDP_DEBUG, pcb->remote_ip);
+      LWIP_DEBUGF(UDP_DEBUG, (", %"U16_F")\n", pcb->remote_port));
+
+      if ((pcb->local_port == dest) &&
+          (udp_input_local_match(pcb, inp, broadcast) != 0)) {
+        if ((pcb->flags & UDP_FLAGS_CONNECTED) == 0) {
+          if (uncon_pcb == NULL) {
+            uncon_pcb = pcb;
+#if LWIP_IPV4
+            uncon_pcb_netif_match = IP_IS_V4_VAL(pcb->local_ip) &&
+                ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp));
+#endif
+#if LWIP_IPV4
+          } else if (broadcast && ip4_current_dest_addr()->addr == IPADDR_BROADCAST) {
+            if (!uncon_pcb_netif_match && IP_IS_V4_VAL(pcb->local_ip) &&
+                ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp))) {
+              uncon_pcb = pcb;
+              uncon_pcb_netif_match = 1;
+            }
+#endif
+          }
+#if SO_REUSE
+          else if (!ip_addr_isany(&pcb->local_ip)) {
+            uncon_pcb = pcb;
+#if LWIP_IPV4
+            uncon_pcb_netif_match = IP_IS_V4_VAL(pcb->local_ip) &&
+                ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp));
+#endif
+          }
+#endif
+        }
+
+        if ((pcb->remote_port == src) &&
+            (ip_addr_isany_val(pcb->remote_ip) ||
+             ip_addr_eq(&pcb->remote_ip, ip_current_src_addr()))) {
+#if !defined(LWIP_CORE_LANE) || (LWIP_CORE_LANE_COUNT <= 1)
+          if (prev != NULL) {
+            prev->next = pcb->next;
+            pcb->next = udp_pcbs[bucket];
+            udp_pcbs[bucket] = pcb;
+          } else {
+            UDP_STATS_INC(udp.cachehit);
+          }
+#else
+          a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, pcb, pcb_flags);
+#endif
+          break;
+        }
+#if !defined(LWIP_CORE_LANE) || (LWIP_CORE_LANE_COUNT <= 1)
+        prev = pcb;
+#endif
+      }
+#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
+      a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, pcb, pcb_flags);
+#endif
+    }
+    if (pcb != NULL)
+      break;
+  }
+  return pcb != NULL ? pcb : uncon_pcb;
+}
+
+#if CHECKSUM_CHECK_UDP
+static int
+udp_input_verify_chksum(struct pbuf *p, struct netif *inp, struct udp_hdr *udphdr)
+{
+  LWIP_UNUSED_ARG(inp);
+  IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_UDP) {
+#if LWIP_UDPLITE
+    if (ip_current_header_proto() == IP_PROTO_UDPLITE) {
+      u16_t chklen = lwip_ntohs(udphdr->len);
+      if (chklen < sizeof(struct udp_hdr)) {
+        if (chklen == 0)
+          chklen = p->tot_len;
+        else
+          return 0;
+      }
+      return ip_chksum_pseudo_partial(p, IP_PROTO_UDPLITE, p->tot_len, chklen,
+                                      ip_current_src_addr(), ip_current_dest_addr()) == 0;
+    }
+#endif
+    if (udphdr->chksum != 0 &&
+        ip_chksum_pseudo(p, IP_PROTO_UDP, p->tot_len,
+                         ip_current_src_addr(), ip_current_dest_addr()) != 0)
+      return 0;
+  }
+  return 1;
+}
+#endif
+
+static void
+udp_input_deliver(struct udp_pcb *pcb, struct pbuf *p, struct netif *inp,
+                  u16_t src, u16_t dest, u8_t broadcast)
+{
+  LWIP_UNUSED_ARG(inp);
+  LWIP_UNUSED_ARG(dest);
+  LWIP_UNUSED_ARG(broadcast);
+  MIB2_STATS_INC(mib2.udpindatagrams);
+#if SO_REUSE && SO_REUSE_RXTOALL
+  if (ip_get_option(pcb, SOF_REUSEADDR) &&
+      (broadcast || ip_addr_ismulticast(ip_current_dest_addr()))) {
+    for (int lane = 0; lane < NET_PCB_LANE_BUCKETS; lane++) {
+      for (struct udp_pcb *mpcb = udp_pcbs[lane]; mpcb != NULL; mpcb = mpcb->next) {
+        if (mpcb == pcb) continue;
+#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
+        uint64_t mpcb_flags = a20_lwip_shared_lock(A20_LWIP_SHARED_UDP, mpcb);
+#endif
+        if ((mpcb->local_port == dest) &&
+            (udp_input_local_match(mpcb, inp, broadcast) != 0) &&
+            mpcb->recv != NULL) {
+          struct pbuf *q = pbuf_clone(PBUF_RAW, PBUF_POOL, p);
+          if (q != NULL)
+            mpcb->recv(mpcb->recv_arg, mpcb, q, ip_current_src_addr(), src);
+        }
+#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
+        a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, mpcb, mpcb_flags);
+#endif
+      }
+    }
+  }
+#endif
+  if (pcb->recv != NULL) {
+#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
+    uint64_t pcb_flags = a20_lwip_shared_lock(A20_LWIP_SHARED_UDP, pcb);
+    pcb->recv(pcb->recv_arg, pcb, p, ip_current_src_addr(), src);
+    a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, pcb, pcb_flags);
+#else
+    pcb->recv(pcb->recv_arg, pcb, p, ip_current_src_addr(), src);
+#endif
+  } else {
+    pbuf_free(p);
+  }
+}
+
 void
 udp_input(struct pbuf *p, struct netif *inp)
 {
   struct udp_hdr *udphdr;
   struct udp_pcb *pcb;
-#if !defined(LWIP_CORE_LANE) || (LWIP_CORE_LANE_COUNT <= 1)
-  struct udp_pcb *prev;
-#endif
-  struct udp_pcb *uncon_pcb;
-#if LWIP_IPV4
-  u8_t uncon_pcb_netif_match = 0;
-#endif
   u16_t src, dest;
-  u8_t broadcast;
-  u8_t for_us = 0;
-  u8_t search_lane[NET_PCB_LANE_BUCKETS];
-  int search_buckets;
-  int lane;
+  u8_t broadcast, for_us = 0;
 
   LWIP_UNUSED_ARG(inp);
-
   LWIP_ASSERT_CORE_LOCKED();
-
   LWIP_ASSERT("udp_input: invalid pbuf", p != NULL);
   LWIP_ASSERT("udp_input: invalid netif", inp != NULL);
 
   PERF_START;
-
   UDP_STATS_INC(udp.recv);
 
-  /* Check minimum length (UDP header) */
   if (p->len < UDP_HLEN) {
-    /* drop short packets */
     LWIP_DEBUGF(UDP_DEBUG,
                 ("udp_input: short UDP datagram (%"U16_F" bytes) discarded\n", p->tot_len));
     UDP_STATS_INC(udp.lenerr);
@@ -300,295 +469,56 @@ udp_input(struct pbuf *p, struct netif *inp)
   }
 
   udphdr = (struct udp_hdr *)p->payload;
-
-  /* is broadcast packet ? */
   broadcast = ip_addr_isbroadcast(ip_current_dest_addr(), ip_current_netif());
-
   LWIP_DEBUGF(UDP_DEBUG, ("udp_input: received datagram of length %"U16_F"\n", p->tot_len));
-
-  /* convert src and dest ports to host byte order */
   src = lwip_ntohs(udphdr->src);
   dest = lwip_ntohs(udphdr->dest);
-
   udp_debug_print(udphdr);
 
-  /* print the UDP source and destination */
-  LWIP_DEBUGF(UDP_DEBUG, ("udp ("));
-  ip_addr_debug_print_val(UDP_DEBUG, *ip_current_dest_addr());
-  LWIP_DEBUGF(UDP_DEBUG, (", %"U16_F") <-- (", lwip_ntohs(udphdr->dest)));
-  ip_addr_debug_print_val(UDP_DEBUG, *ip_current_src_addr());
-  LWIP_DEBUGF(UDP_DEBUG, (", %"U16_F")\n", lwip_ntohs(udphdr->src)));
-
-  pcb = NULL;
-#if !defined(LWIP_CORE_LANE) || (LWIP_CORE_LANE_COUNT <= 1)
-  prev = NULL;
-#endif
-  uncon_pcb = NULL;
-  /* Buckets to search, most specific first.  A datagram for a concrete
-     destination can only be delivered by a pcb bound to that same address,
-     which is bucketed by hash(destination address, destination port), or by a
-     catch-all pcb, which is in the sentinel bucket because no hash of the any
-     address can equal the hash of a concrete one.  A broadcast datagram is
-     additionally delivered to every pcb in the receiving subnet, and a subnet
-     pcb's bucket does not follow from the destination address at all, so that
-     one case has to visit every bucket. */
-  if (broadcast) {
-    search_buckets = NET_PCB_LANE_BUCKETS;
-    for (lane = 0; lane < NET_PCB_LANE_BUCKETS; lane++) {
-      search_lane[lane] = (u8_t)lane;
-    }
-  } else {
-    search_buckets = NET_PCB_LANE_SEARCH_BUCKETS;
-    search_lane[0] = NET_PCB_LANE_OF(ip_current_dest_addr(), dest);
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-    LWIP_ASSERT("udp_input: frame lane matches UDP local endpoint",
-                LWIP_CORE_ALL_LANES_HELD() || search_lane[0] == LWIP_CORE_LANE());
-#endif
-#if NET_PCB_LANE_ANY_PROBE
-    search_lane[1] = (u8_t)NET_PCB_LANE_ANY;
-#endif /* NET_PCB_LANE_ANY_PROBE */
-  }
-  /* Iterate through the UDP pcb list for a matching pcb.
-   * 'Perfect match' pcbs (connected to the remote port & ip address) are
-   * preferred. If no perfect match is found, the first unconnected pcb that
-   * matches the local port and ip address gets the datagram. */
-  for (lane = 0; lane < search_buckets; lane++) {
-    const u8_t bucket = search_lane[lane];
-    for (pcb = udp_pcbs[bucket]; pcb != NULL; pcb = pcb->next) {
-#if CONFIG_NET_PCB_SANE
-    /* The UDP counterpart of tcp_pcbs_sane's per-entry checks.  A pcb is
-     * reachable only from the bucket its own local address and port hash to,
-     * so a stale ->lane or a wildcard pcb in a hashed bucket is a silent
-     * lookup failure, not a wrong answer: assert it at the point of use. */
-    LWIP_ASSERT("udp_input: pcb in the bucket its lane names",
-                pcb->lane == bucket);
-    LWIP_ASSERT("udp_input: pcb->lane in range",
-                pcb->lane <= (u8_t)NET_PCB_LANE_ANY);
-    if (bucket == (u8_t)NET_PCB_LANE_ANY) {
-      LWIP_ASSERT("udp_input: any bucket holds only catch-all pcbs",
-                  NET_PCB_IS_ANY_LOCAL_IP(&pcb->local_ip));
-    } else {
-      LWIP_ASSERT("udp_input: catch-all pcb only in the any bucket",
-                  !NET_PCB_IS_ANY_LOCAL_IP(&pcb->local_ip));
-      LWIP_ASSERT("udp_input: pcb->lane matches local addr/port",
-                  pcb->lane == NET_PCB_LANE_OF_PCB(pcb));
-    }
-#endif /* CONFIG_NET_PCB_SANE */
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-    uint64_t pcb_flags = a20_lwip_shared_lock(A20_LWIP_SHARED_UDP, pcb);
-#endif
-    /* print the PCB local and remote address */
-    LWIP_DEBUGF(UDP_DEBUG, ("pcb ("));
-    ip_addr_debug_print_val(UDP_DEBUG, pcb->local_ip);
-    LWIP_DEBUGF(UDP_DEBUG, (", %"U16_F") <-- (", pcb->local_port));
-    ip_addr_debug_print_val(UDP_DEBUG, pcb->remote_ip);
-    LWIP_DEBUGF(UDP_DEBUG, (", %"U16_F")\n", pcb->remote_port));
-
-    /* compare PCB local addr+port to UDP destination addr+port */
-    if ((pcb->local_port == dest) &&
-        (udp_input_local_match(pcb, inp, broadcast) != 0)) {
-      if ((pcb->flags & UDP_FLAGS_CONNECTED) == 0) {
-        if (uncon_pcb == NULL) {
-          /* the first unconnected matching PCB */
-          uncon_pcb = pcb;
-#if LWIP_IPV4
-          uncon_pcb_netif_match = IP_IS_V4_VAL(pcb->local_ip) &&
-              ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp));
-#endif
-#if LWIP_IPV4
-        } else if (broadcast && ip4_current_dest_addr()->addr == IPADDR_BROADCAST) {
-          /* global broadcast address (only valid for IPv4; match was checked before) */
-          if (!uncon_pcb_netif_match) {
-            /* uncon_pcb does not match the input netif, check this pcb */
-            if (IP_IS_V4_VAL(pcb->local_ip) && ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp))) {
-              /* better match */
-              uncon_pcb = pcb;
-              uncon_pcb_netif_match = 1;
-            }
-          }
-#endif /* LWIP_IPV4 */
-        }
-#if SO_REUSE
-        else if (!ip_addr_isany(&pcb->local_ip)) {
-          /* prefer specific IPs over catch-all */
-          uncon_pcb = pcb;
-#if LWIP_IPV4
-          uncon_pcb_netif_match = IP_IS_V4_VAL(pcb->local_ip) &&
-              ip4_addr_eq(ip_2_ip4(&pcb->local_ip), netif_ip4_addr(inp));
-#endif
-        }
-#endif /* SO_REUSE */
-      }
-
-      /* compare PCB remote addr+port to UDP source addr+port */
-      if ((pcb->remote_port == src) &&
-          (ip_addr_isany_val(pcb->remote_ip) ||
-           ip_addr_eq(&pcb->remote_ip, ip_current_src_addr()))) {
-        /* the first fully matching PCB */
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-        /* Do not reorder this list here: a wildcard bucket or broadcast
-         * search can be observed by packets owned by another lane. */
-#else
-        if (prev != NULL) {
-          /* move the pcb to the front of its bucket for the single-lane cache */
-          prev->next = pcb->next;
-          pcb->next = udp_pcbs[bucket];
-          udp_pcbs[bucket] = pcb;
-        } else {
-          UDP_STATS_INC(udp.cachehit);
-        }
-#endif
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-        a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, pcb, pcb_flags);
-#endif
-        break;
-      }
-#if !defined(LWIP_CORE_LANE) || (LWIP_CORE_LANE_COUNT <= 1)
-    prev = pcb;
-#endif
-    }
-
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-    a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, pcb, pcb_flags);
-#endif
-    }
-  /* A fully matching pcb ends the search.  Otherwise try the next bucket, and
-     a catch-all pcb found in the sentinel bucket only wins if the hashed
-     bucket produced nothing, which keeps a specific address preferred. */
-  if (pcb != NULL) {
-    break;
-  }
-  }
-  /* no fully matching pcb found? then look for an unconnected pcb */
-  if (pcb == NULL) {
-    pcb = uncon_pcb;
-  }
-
-  /* Check checksum if this is a match or if it was directed at us. */
+  pcb = udp_input_find_pcb(inp, src, dest, broadcast);
   if (pcb != NULL) {
     for_us = 1;
   } else {
 #if LWIP_IPV6
-    if (ip_current_is_v6()) {
+    if (ip_current_is_v6())
       for_us = netif_get_ip6_addr_match(inp, ip6_current_dest_addr()) >= 0;
-    }
-#endif /* LWIP_IPV6 */
+#endif
 #if LWIP_IPV4
-    if (!ip_current_is_v6()) {
+    if (!ip_current_is_v6())
       for_us = ip4_addr_eq(netif_ip4_addr(inp), ip4_current_dest_addr());
-    }
-#endif /* LWIP_IPV4 */
+#endif
   }
 
   if (for_us) {
     LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE, ("udp_input: calculating checksum\n"));
 #if CHECKSUM_CHECK_UDP
-    IF__NETIF_CHECKSUM_ENABLED(inp, NETIF_CHECKSUM_CHECK_UDP) {
-#if LWIP_UDPLITE
-      if (ip_current_header_proto() == IP_PROTO_UDPLITE) {
-        /* Do the UDP Lite checksum */
-        u16_t chklen = lwip_ntohs(udphdr->len);
-        if (chklen < sizeof(struct udp_hdr)) {
-          if (chklen == 0) {
-            /* For UDP-Lite, checksum length of 0 means checksum
-               over the complete packet (See RFC 3828 chap. 3.1) */
-            chklen = p->tot_len;
-          } else {
-            /* At least the UDP-Lite header must be covered by the
-               checksum! (Again, see RFC 3828 chap. 3.1) */
-            goto chkerr;
-          }
-        }
-        if (ip_chksum_pseudo_partial(p, IP_PROTO_UDPLITE,
-                                     p->tot_len, chklen,
-                                     ip_current_src_addr(), ip_current_dest_addr()) != 0) {
-          goto chkerr;
-        }
-      } else
-#endif /* LWIP_UDPLITE */
-      {
-        if (udphdr->chksum != 0) {
-          if (ip_chksum_pseudo(p, IP_PROTO_UDP, p->tot_len,
-                               ip_current_src_addr(),
-                               ip_current_dest_addr()) != 0) {
-            goto chkerr;
-          }
-        }
-      }
+    if (!udp_input_verify_chksum(p, inp, udphdr)) {
+      LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_LEVEL_SERIOUS,
+                  ("udp_input: UDP (or UDP Lite) datagram discarded due to failing checksum\n"));
+      UDP_STATS_INC(udp.chkerr);
+      UDP_STATS_INC(udp.drop);
+      MIB2_STATS_INC(mib2.udpinerrors);
+      pbuf_free(p);
+      goto end;
     }
-#endif /* CHECKSUM_CHECK_UDP */
+#endif
     if (pbuf_remove_header(p, UDP_HLEN)) {
-      /* Can we cope with this failing? Just assert for now */
       LWIP_ASSERT("pbuf_remove_header failed", 0);
       UDP_STATS_INC(udp.drop);
       MIB2_STATS_INC(mib2.udpinerrors);
       pbuf_free(p);
       goto end;
     }
-
     if (pcb != NULL) {
-      MIB2_STATS_INC(mib2.udpindatagrams);
-#if SO_REUSE && SO_REUSE_RXTOALL
-      if (ip_get_option(pcb, SOF_REUSEADDR) &&
-          (broadcast || ip_addr_ismulticast(ip_current_dest_addr()))) {
-        /* pass broadcast- or multicast packets to all multicast pcbs
-           if SOF_REUSEADDR is set on the first match */
-        struct udp_pcb *mpcb;
-        for (lane = 0; lane < NET_PCB_LANE_BUCKETS; lane++) {
-          for (mpcb = udp_pcbs[lane]; mpcb != NULL; mpcb = mpcb->next) {
-            if (mpcb != pcb) {
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-              uint64_t mpcb_flags = a20_lwip_shared_lock(A20_LWIP_SHARED_UDP, mpcb);
-#endif
-              /* compare PCB local addr+port to UDP destination addr+port */
-              if ((mpcb->local_port == dest) &&
-                  (udp_input_local_match(mpcb, inp, broadcast) != 0)) {
-                /* pass a copy of the packet to all local matches */
-                if (mpcb->recv != NULL) {
-                  struct pbuf *q;
-                  q = pbuf_clone(PBUF_RAW, PBUF_POOL, p);
-                  if (q != NULL) {
-                    mpcb->recv(mpcb->recv_arg, mpcb, q, ip_current_src_addr(), src);
-                  }
-                }
-              }
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-              a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, mpcb, mpcb_flags);
-#endif
-            }
-          }
-        }
-      }
-#endif /* SO_REUSE && SO_REUSE_RXTOALL */
-      /* callback */
-      if (pcb->recv != NULL) {
-        /* now the recv function is responsible for freeing p */
-#if defined(LWIP_CORE_LANE) && (LWIP_CORE_LANE_COUNT > 1)
-        {
-          uint64_t pcb_flags = a20_lwip_shared_lock(A20_LWIP_SHARED_UDP, pcb);
-          pcb->recv(pcb->recv_arg, pcb, p, ip_current_src_addr(), src);
-          a20_lwip_shared_unlock(A20_LWIP_SHARED_UDP, pcb, pcb_flags);
-        }
-#else
-        pcb->recv(pcb->recv_arg, pcb, p, ip_current_src_addr(), src);
-#endif
-      } else {
-        /* no recv function registered? then we have to free the pbuf! */
-        pbuf_free(p);
-        goto end;
-      }
+      udp_input_deliver(pcb, p, inp, src, dest, broadcast);
     } else {
       LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_TRACE, ("udp_input: not for us.\n"));
-
 #if LWIP_ICMP || LWIP_ICMP6
-      /* No match was found, send ICMP destination port unreachable unless
-         destination address was broadcast/multicast. */
       if (!broadcast && !ip_addr_ismulticast(ip_current_dest_addr())) {
-        /* move payload pointer back to ip header */
         pbuf_header_force(p, (s16_t)(ip_current_header_tot_len() + UDP_HLEN));
         icmp_port_unreach(ip_current_is_v6(), p);
       }
-#endif /* LWIP_ICMP || LWIP_ICMP6 */
+#endif
       UDP_STATS_INC(udp.proterr);
       UDP_STATS_INC(udp.drop);
       MIB2_STATS_INC(mib2.udpnoports);
@@ -599,17 +529,6 @@ udp_input(struct pbuf *p, struct netif *inp)
   }
 end:
   PERF_STOP("udp_input");
-  return;
-#if CHECKSUM_CHECK_UDP
-chkerr:
-  LWIP_DEBUGF(UDP_DEBUG | LWIP_DBG_LEVEL_SERIOUS,
-              ("udp_input: UDP (or UDP Lite) datagram discarded due to failing checksum\n"));
-  UDP_STATS_INC(udp.chkerr);
-  UDP_STATS_INC(udp.drop);
-  MIB2_STATS_INC(mib2.udpinerrors);
-  pbuf_free(p);
-  PERF_STOP("udp_input");
-#endif /* CHECKSUM_CHECK_UDP */
 }
 
 /**

@@ -3318,181 +3318,179 @@ static void ext4_mount_discard(ext4_sb_info_t *sb)
     kfree(sb);
 }
 
+typedef struct ext4_sb_geom {
+    uint64_t blocks_count, reserved_blocks, gd_start;
+    uint32_t block_size, desc_size, inode_size, groups;
+} ext4_sb_geom_t;
+
+static int ext4_mount_check_features(const ext4_superblock_t *sb, int flags) {
+    if (sb->s_magic != EXT4_DISK_MAGIC) {
+        printf("[EXT4] Bad magic: 0x%x (expected 0x%x)\n", sb->s_magic, EXT4_DISK_MAGIC);
+        return -1;
+    }
+    if (ext4_validate_journal_source(sb) < 0) {
+        printf("[EXT4] external or missing internal journal is unsupported\n");
+        return -1;
+    }
+    int no_journal = !(sb->s_feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL);
+    if (no_journal && !ext4_state_admit(sb->s_state)) {
+        if (!ext4_state_recoverable(sb->s_state) || (flags & VFS_MOUNT_RDONLY)) {
+            printf("[EXT4] refusing mount: no-journal filesystem state is not clean (0x%x)\n",
+                   sb->s_state);
+            return -1;
+        }
+        printf("[EXT4] unclean no-journal image (state=0x%x); recovering orphans\n", sb->s_state);
+    }
+    if ((flags & VFS_MOUNT_RDONLY) && (sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER)) {
+        printf("[EXT4] Read-only mount refused: filesystem needs journal recovery\n");
+        return -1;
+    }
+    if (sb->s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT) {
+        printf("[EXT4] active orphan_file recovery is unsupported\n");
+        return -1;
+    }
+    if ((flags & VFS_MOUNT_RDONLY) && sb->s_last_orphan != 0) {
+        printf("[EXT4] read-only mount refused: legacy orphan recovery required\n");
+        return -1;
+    }
+    uint32_t unsupported = sb->s_feature_incompat &
+        ~(EXT4_FEATURE_INCOMPAT_FILETYPE | EXT4_FEATURE_INCOMPAT_EXTENTS |
+          EXT4_FEATURE_INCOMPAT_64BIT | EXT4_FEATURE_INCOMPAT_FLEX_BG |
+          EXT4_FEATURE_INCOMPAT_CSUM_SEED | EXT4_FEATURE_INCOMPAT_RECOVER);
+    if (unsupported) {
+        printf("[EXT4] Unsupported incompat features: 0x%x (unsupported: 0x%x)\n",
+               sb->s_feature_incompat, unsupported);
+        return -1;
+    }
+    return 0;
+}
+
+static int ext4_mount_validate_sb(const ext4_superblock_t *sb, bcache_t *bc,
+                                  int flags, ext4_sb_geom_t *g) {
+    if (ext4_mount_check_features(sb, flags) < 0)
+        return -1;
+    if (sb->s_log_block_size > 6 || !sb->s_blocks_per_group ||
+        !sb->s_inodes_per_group || !sb->s_inodes_count) {
+        printf("[EXT4] Invalid superblock geometry\n");
+        return -1;
+    }
+    if (sb->s_first_data_block != (sb->s_log_block_size == 0 ? 1U : 0U)) {
+        printf("[EXT4] Invalid first data block for block size\n");
+        return -1;
+    }
+    if (sb->s_log_cluster_size != sb->s_log_block_size) {
+        printf("[EXT4] Bigalloc cluster geometry is unsupported\n");
+        return -1;
+    }
+    uint32_t block_size = 1024U << sb->s_log_block_size;
+    uint32_t desc_size = (sb->s_rev_level == EXT4_DYNAMIC_REV && sb->s_desc_size >= 32) ?
+                         sb->s_desc_size : 32;
+    uint32_t inode_size = sb->s_rev_level == EXT4_DYNAMIC_REV ?
+                          sb->s_inode_size : EXT4_INODE_SIZE_STATIC;
+    if (inode_size < EXT4_INODE_SIZE_STATIC || inode_size > block_size ||
+        (inode_size & (inode_size - 1))) {
+        printf("[EXT4] Invalid inode size: %u\n", inode_size);
+        return -1;
+    }
+    if ((sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) &&
+        (sb->s_rev_level != EXT4_DYNAMIC_REV || sb->s_desc_size < 64)) {
+        printf("[EXT4] 64-bit filesystem requires 64-byte descriptors\n");
+        return -1;
+    }
+    if (!(sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) &&
+        (sb->s_blocks_count_hi || sb->s_r_blocks_count_hi)) {
+        printf("[EXT4] High block counts without 64-bit feature\n");
+        return -1;
+    }
+    uint64_t blocks_count = (uint64_t)sb->s_blocks_count_lo | ((uint64_t)sb->s_blocks_count_hi << 32);
+    uint64_t reserved_blocks = (uint64_t)sb->s_r_blocks_count_lo | ((uint64_t)sb->s_r_blocks_count_hi << 32);
+    if (blocks_count <= sb->s_first_data_block || desc_size > block_size ||
+        (desc_size & 7) || reserved_blocks > blocks_count ||
+        sb->s_blocks_per_group > block_size * 8 || sb->s_inodes_per_group > block_size * 8 ||
+        (desc_size < sizeof(ext4_group_desc_t) &&
+         (sb->s_blocks_per_group > 0xffffU || sb->s_inodes_per_group > 0xffffU))) {
+        printf("[EXT4] Invalid block-group geometry\n");
+        return -1;
+    }
+    uint64_t data_blocks = blocks_count - sb->s_first_data_block;
+    uint64_t groups64 = data_blocks / sb->s_blocks_per_group +
+                        (data_blocks % sb->s_blocks_per_group != 0);
+    uint64_t inode_groups = sb->s_inodes_count / sb->s_inodes_per_group +
+                            (sb->s_inodes_count % sb->s_inodes_per_group != 0);
+    if (!groups64 || groups64 > 0xffffffffULL || inode_groups != groups64) {
+        printf("[EXT4] Inconsistent block-group counts\n");
+        return -1;
+    }
+    uint64_t gd_start = block_size == 1024 ? 2048ULL :
+                        ((uint64_t)sb->s_first_data_block + 1) * block_size;
+    if (blocks_count > ~0ULL / block_size) {
+        printf("[EXT4] Filesystem byte size overflows\n");
+        return -1;
+    }
+    uint64_t fs_bytes = blocks_count * block_size, gd_bytes = groups64 * desc_size;
+    if (gd_start > fs_bytes || gd_bytes > fs_bytes - gd_start ||
+        groups64 > (uint64_t)((size_t)-1) / sizeof(ext4_group_desc_t)) {
+        printf("[EXT4] Group descriptor table exceeds filesystem\n");
+        return -1;
+    }
+    if (bc->dev && bc->dev->capacity && bc->dev->sector_size &&
+        bc->dev->capacity <= ~0ULL / bc->dev->sector_size &&
+        fs_bytes > bc->dev->capacity * bc->dev->sector_size) {
+        printf("[EXT4] Filesystem exceeds block device capacity\n");
+        return -1;
+    }
+    *g = (ext4_sb_geom_t){blocks_count, reserved_blocks, gd_start,
+                          block_size, desc_size, inode_size, (uint32_t)groups64};
+    return 0;
+}
+
+static int ext4_mount_setup_journal(ext4_sb_info_t *esi, ext4_superblock_t *sb,
+                                    int flags) {
+    int journal_pending = ext4_journal_log_pending(
+        esi, sb, (flags & VFS_MOUNT_RDONLY) != 0);
+    if (journal_pending < 0 ||
+        ((flags & VFS_MOUNT_RDONLY) && journal_pending > 0 &&
+         journal_pending != EXT4_JOURNAL_READONLY_LEGACY)) {
+        printf("[EXT4] Journal state is not safe for this mount mode (%d)\n", journal_pending);
+        return -1;
+    }
+    if ((sb->s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) ||
+        (journal_pending > 0 && journal_pending != EXT4_JOURNAL_READONLY_LEGACY)) {
+        int jret = ext4_journal_recover(esi, sb);
+        if (jret < 0) {
+            printf("[EXT4] Refusing mount after journal recovery failure\n");
+            return -1;
+        }
+        if (jret == EXT4_JOURNAL_DEFERRED)
+            printf("[EXT4] Journal cleanup deferred; mounting with replayed "
+                   "metadata from cache (writes will retry in background)\n");
+        if (ext4_read_group_descs(esi) < 0) {
+            printf("[EXT4] Failed to refresh group descriptors after recovery\n");
+            return -1;
+        }
+    }
+    if (journal_pending != EXT4_JOURNAL_READONLY_LEGACY &&
+        ext4_journal_open(esi, sb) < 0) {
+        printf("[EXT4] Refusing mount: the filesystem has a journal this kernel cannot use\n");
+        return -1;
+    }
+    if (esi->journal)
+        bcache_set_sync_hook(esi->bc, ext4_journal_sync_hook, esi);
+    return 0;
+}
+
 vnode_t *ext4_mount_flags(bcache_t *bc, int flags) {
     ext4_superblock_t sb;
     if (bcache_read_bytes(bc, 1024, &sb, sizeof(sb)) < 0) {
         printf("[EXT4] Failed to read superblock\n");
         return NULL;
     }
-
-    if (sb.s_magic != EXT4_DISK_MAGIC) {
-        printf("[EXT4] Bad magic: 0x%x (expected 0x%x)\n", sb.s_magic, EXT4_DISK_MAGIC);
+    ext4_sb_geom_t g;
+    if (ext4_mount_validate_sb(&sb, bc, flags, &g) < 0)
         return NULL;
-    }
-
-    if (ext4_validate_journal_source(&sb) < 0) {
-        printf("[EXT4] external or missing internal journal is unsupported\n");
-        return NULL;
-    }
-
-    /* No-journal ext4 has no replay path.  A clean image is admitted as
-     * before.  An image that was merely not shut down cleanly is admitted too,
-     * because the legacy orphan chain is exactly the work the interrupted
-     * session left and the recovery below finishes it -- refusing instead
-     * makes every crash leave the image permanently unmountable.  An image
-     * this driver already flagged with ERROR_FS stays refused: no mount-time
-     * recovery can repair that. */
-    int no_journal =
-        !(sb.s_feature_compat & EXT4_FEATURE_COMPAT_HAS_JOURNAL);
-    if (no_journal && !ext4_state_admit(sb.s_state)) {
-        if (!ext4_state_recoverable(sb.s_state) ||
-            (flags & VFS_MOUNT_RDONLY)) {
-            printf("[EXT4] refusing mount: no-journal filesystem state is not clean (0x%x)\n",
-                   sb.s_state);
-            return NULL;
-        }
-        printf("[EXT4] unclean no-journal image (state=0x%x); recovering orphans\n",
-               sb.s_state);
-    }
-
-    if ((flags & VFS_MOUNT_RDONLY) &&
-        (sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER)) {
-        printf("[EXT4] Read-only mount refused: filesystem needs journal recovery\n");
-        return NULL;
-    }
-    /* ORPHAN_FILE alone only says the compatible inode table is allocated;
-     * after clean unmount ORPHAN_PRESENT is clear and old kernels may mount
-     * the image. Reject only active modern orphan-file state, whose records
-     * are not the legacy s_last_orphan/i_dtime chain. */
-    if (sb.s_feature_ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT) {
-        printf("[EXT4] active orphan_file recovery is unsupported\n");
-        return NULL;
-    }
-    if ((flags & VFS_MOUNT_RDONLY) && sb.s_last_orphan != 0) {
-        printf("[EXT4] read-only mount refused: legacy orphan recovery required\n");
-        return NULL;
-    }
-
-    /* ---- fail-closed feature gate ----
-     * This driver understands extents, 64-bit block counts, flex_bg,
-     * linear directory scans and the narrow checksummed JBD2 recovery path
-     * implemented in ext4_journal.c.  It cannot safely read meta_bg,
-     * bigalloc, inline-data, casefold, encryption or MMP
-     * filesystems.  Refuse to mount instead of silently misreading the
-     * image (mirrors how Linux rejects unknown incompatible features with a
-     * clear error).
-     *
-     * CSUM_SEED is benign here: it only changes how the (unchecked) metadata
-     * checksum seed is derived, so it is allowed.  RO-compat flags
-     * (sparse_super, large_file, gdt_csum, dir_nlink, extra_isize,
-     * htree-index) are ubiquitous on modern mkfs.ext4 images and are safe:
-     * sparse_super/htree do not change the block layout the linear walk
-     * depends on, and csums are simply not written back.  They must NOT be
-     * rejected, otherwise ordinary Linux-formatted images would refuse to
-     * mount (a regression). */
-    {
-        uint32_t ino = sb.s_feature_incompat;
-        uint32_t unsupported_incompat = ino & ~(EXT4_FEATURE_INCOMPAT_FILETYPE |
-                                                EXT4_FEATURE_INCOMPAT_EXTENTS |
-                                                EXT4_FEATURE_INCOMPAT_64BIT |
-                                                EXT4_FEATURE_INCOMPAT_FLEX_BG |
-                                                EXT4_FEATURE_INCOMPAT_CSUM_SEED |
-                                                EXT4_FEATURE_INCOMPAT_RECOVER);
-        if (unsupported_incompat) {
-            printf("[EXT4] Unsupported incompat features: 0x%x "
-                   "(unsupported: 0x%x)\n", ino, unsupported_incompat);
-            return NULL;
-        }
-    }
-
-    if (sb.s_log_block_size > 6 || !sb.s_blocks_per_group ||
-        !sb.s_inodes_per_group || !sb.s_inodes_count) {
-        printf("[EXT4] Invalid superblock geometry\n");
-        return NULL;
-    }
-    uint32_t expected_first_data_block = sb.s_log_block_size == 0 ? 1 : 0;
-    if (sb.s_first_data_block != expected_first_data_block) {
-        printf("[EXT4] Invalid first data block for block size\n");
-        return NULL;
-    }
-    if (sb.s_log_cluster_size != sb.s_log_block_size) {
-        printf("[EXT4] Bigalloc cluster geometry is unsupported\n");
-        return NULL;
-    }
-
-    uint32_t block_size = 1024U << sb.s_log_block_size;
-    uint32_t desc_size = 32;
-    if (sb.s_rev_level == EXT4_DYNAMIC_REV && sb.s_desc_size >= 32)
-        desc_size = sb.s_desc_size;
-
-    uint32_t inode_size = sb.s_rev_level == EXT4_DYNAMIC_REV ?
-                          sb.s_inode_size : EXT4_INODE_SIZE_STATIC;
-    if (inode_size < EXT4_INODE_SIZE_STATIC || inode_size > block_size ||
-        (inode_size & (inode_size - 1))) {
-        printf("[EXT4] Invalid inode size: %u\n", inode_size);
-        return NULL;
-    }
-    if ((sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) &&
-        (sb.s_rev_level != EXT4_DYNAMIC_REV || sb.s_desc_size < 64)) {
-        printf("[EXT4] 64-bit filesystem requires 64-byte descriptors\n");
-        return NULL;
-    }
-    if (!(sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) &&
-        (sb.s_blocks_count_hi || sb.s_r_blocks_count_hi)) {
-        printf("[EXT4] High block counts without 64-bit feature\n");
-        return NULL;
-    }
-
-    uint64_t blocks_count = (uint64_t)sb.s_blocks_count_lo |
-                            ((uint64_t)sb.s_blocks_count_hi << 32);
-    uint64_t reserved_blocks = (uint64_t)sb.s_r_blocks_count_lo |
-                               ((uint64_t)sb.s_r_blocks_count_hi << 32);
-    if (blocks_count <= sb.s_first_data_block || desc_size > block_size ||
-        (desc_size & 7) || reserved_blocks > blocks_count ||
-        sb.s_blocks_per_group > block_size * 8 ||
-        sb.s_inodes_per_group > block_size * 8 ||
-        (desc_size < sizeof(ext4_group_desc_t) &&
-         (sb.s_blocks_per_group > 0xffffU ||
-          sb.s_inodes_per_group > 0xffffU))) {
-        printf("[EXT4] Invalid block-group geometry\n");
-        return NULL;
-    }
-    uint64_t data_blocks = blocks_count - sb.s_first_data_block;
-    uint64_t groups64 = data_blocks / sb.s_blocks_per_group +
-                        (data_blocks % sb.s_blocks_per_group != 0);
-    uint64_t inode_groups = sb.s_inodes_count / sb.s_inodes_per_group +
-                            (sb.s_inodes_count % sb.s_inodes_per_group != 0);
-    if (!groups64 || groups64 > 0xffffffffULL || inode_groups != groups64) {
-        printf("[EXT4] Inconsistent block-group counts\n");
-        return NULL;
-    }
-    uint32_t groups = (uint32_t)groups64;
-
-    uint64_t gd_start = block_size == 1024 ? 2048ULL :
-                        ((uint64_t)sb.s_first_data_block + 1) * block_size;
-    if (blocks_count > ~0ULL / block_size) {
-        printf("[EXT4] Filesystem byte size overflows\n");
-        return NULL;
-    }
-    uint64_t fs_bytes = blocks_count * block_size;
-    uint64_t gd_bytes = groups64 * desc_size;
-    if (gd_start > fs_bytes || gd_bytes > fs_bytes - gd_start ||
-        groups64 > (uint64_t)((size_t)-1) / sizeof(ext4_group_desc_t)) {
-        printf("[EXT4] Group descriptor table exceeds filesystem\n");
-        return NULL;
-    }
-    if (bc->dev && bc->dev->capacity && bc->dev->sector_size &&
-        bc->dev->capacity <= ~0ULL / bc->dev->sector_size &&
-        fs_bytes > bc->dev->capacity * bc->dev->sector_size) {
-        printf("[EXT4] Filesystem exceeds block device capacity\n");
-        return NULL;
-    }
 
     ext4_sb_info_t *esi = (ext4_sb_info_t *)kmalloc(sizeof(ext4_sb_info_t));
-    if (!esi) {
-        printf("[EXT4] Failed to allocate sb_info\n");
-        return NULL;
-    }
+    if (!esi) { printf("[EXT4] Failed to allocate sb_info\n"); return NULL; }
     memset(esi, 0, sizeof(*esi));
     mutex_init(&esi->alloc_lock);
     rw_mutex_init(&esi->metadata_lock);
@@ -3500,26 +3498,23 @@ vnode_t *ext4_mount_flags(bcache_t *bc, int flags) {
 
     esi->inodes_count = sb.s_inodes_count;
     esi->first_ino = sb.s_first_ino >= 11 ? sb.s_first_ino : 11;
-
-    esi->blocks_count = blocks_count;
-    esi->reserved_blocks_count = reserved_blocks;
-    esi->block_size   = block_size;
+    esi->blocks_count = g.blocks_count;
+    esi->reserved_blocks_count = g.reserved_blocks;
+    esi->block_size = g.block_size;
     esi->blocks_per_group = sb.s_blocks_per_group;
     esi->inodes_per_group = sb.s_inodes_per_group;
-    esi->inode_size   = inode_size;
+    esi->inode_size = g.inode_size;
     esi->first_data_block = sb.s_first_data_block;
-    esi->groups_count = groups;
-    esi->addr_per_block = block_size / 4;
-    esi->desc_size     = desc_size;
+    esi->groups_count = g.groups;
+    esi->addr_per_block = g.block_size / 4;
+    esi->desc_size = g.desc_size;
     esi->s_feature_incompat = sb.s_feature_incompat;
     esi->s_feature_ro_compat = sb.s_feature_ro_compat;
     memcpy(esi->s_uuid, sb.s_uuid, sizeof(esi->s_uuid));
-    esi->bc           = bc;
+    esi->bc = bc;
+    esi->block_group_desc_table_byte = g.gd_start;
 
-    esi->block_group_desc_table_byte = gd_start;
-
-    size_t gd_total = (size_t)groups * sizeof(ext4_group_desc_t);
-    esi->group_descs = (ext4_group_desc_t *)kmalloc(gd_total);
+    esi->group_descs = (ext4_group_desc_t *)kmalloc((size_t)g.groups * sizeof(ext4_group_desc_t));
     if (!esi->group_descs) {
         printf("[EXT4] Failed to allocate group descriptors\n");
         kfree(esi);
@@ -3527,103 +3522,42 @@ vnode_t *ext4_mount_flags(bcache_t *bc, int flags) {
     }
     if (ext4_read_group_descs(esi) < 0) {
         printf("[EXT4] Failed to read group descriptors\n");
-        kfree(esi->group_descs);
-        kfree(esi);
+        kfree(esi->group_descs); kfree(esi);
         return NULL;
     }
-
-    /* Replay when either signal says so.  The feature bit is the fast path;
-     * the journal superblock is authoritative and covers the crash window in
-     * which the bit did not reach the device. */
-    int journal_pending = ext4_journal_log_pending(
-        esi, &sb, (flags & VFS_MOUNT_RDONLY) != 0);
-    if (journal_pending < 0 ||
-        ((flags & VFS_MOUNT_RDONLY) && journal_pending > 0 &&
-         journal_pending != EXT4_JOURNAL_READONLY_LEGACY)) {
-        printf("[EXT4] Journal state is not safe for this mount mode (%d)\n",
-               journal_pending);
-        kfree(esi->group_descs);
-        kfree(esi);
+    if (ext4_mount_setup_journal(esi, &sb, flags) < 0) {
+        kfree(esi->group_descs); kfree(esi);
         return NULL;
     }
-    if ((sb.s_feature_incompat & EXT4_FEATURE_INCOMPAT_RECOVER) ||
-        (journal_pending > 0 &&
-         journal_pending != EXT4_JOURNAL_READONLY_LEGACY)) {
-        int jret = ext4_journal_recover(esi, &sb);
-        if (jret < 0) {
-            printf("[EXT4] Refusing mount after journal recovery failure\n");
-            kfree(esi->group_descs);
-            kfree(esi);
-            return NULL;
-        }
-        if (jret == EXT4_JOURNAL_DEFERRED)
-            printf("[EXT4] Journal cleanup deferred; mounting with replayed "
-                   "metadata from cache (writes will retry in background)\n");
-        /* Journal replay can replace the primary group descriptor table.
-         * Refresh the in-memory copy before allocation or inode lookup. */
-        if (ext4_read_group_descs(esi) < 0) {
-            printf("[EXT4] Failed to refresh group descriptors after recovery\n");
-            kfree(esi->group_descs);
-            kfree(esi);
-            return NULL;
-        }
-    }
-
-    /* Open the log for writing.  This is fail-closed: a journal whose
-     * superblock we cannot parse, or which is non-empty without the recover
-     * flag, refuses the mount instead of being ignored. */
-    if (journal_pending != EXT4_JOURNAL_READONLY_LEGACY &&
-        ext4_journal_open(esi, &sb) < 0) {
-        printf("[EXT4] Refusing mount: the filesystem has a journal this "
-               "kernel cannot use\n");
-        kfree(esi->group_descs);
-        kfree(esi);
-        return NULL;
-    }
-    if (esi->journal)
-        bcache_set_sync_hook(esi->bc, ext4_journal_sync_hook, esi);
-
-    /* For no-journal filesystems, durably clear VALID_FS before any recovery
-     * mutation or writable vnode escapes. A crash or later metadata failure
-     * then makes the next RW mount fail closed instead of trusting volatile
-     * quarantine state. */
     if (!esi->journal && !(flags & VFS_MOUNT_RDONLY)) {
         int state_ret = ext4_persist_state_transition(bc, EXT4_STATE_BEGIN);
         if (state_ret < 0) {
-            printf("[EXT4] refusing writable mount: could not persist dirty state (%d)\n",
-                   state_ret);
+            printf("[EXT4] refusing writable mount: could not persist dirty state (%d)\n", state_ret);
             ext4_mount_discard(esi);
             return NULL;
         }
         esi->mount_state_started = 1;
     }
-
     if (ext4_validate_group_counts(esi) < 0) {
         printf("[EXT4] Invalid per-group free counts or bitmap bounds\n");
         ext4_mount_discard(esi);
         return NULL;
     }
-
-    esi->block_alloc_hints = (uint32_t *)kcalloc(groups, sizeof(uint32_t));
-    esi->inode_alloc_hints = (uint32_t *)kcalloc(groups, sizeof(uint32_t));
+    esi->block_alloc_hints = (uint32_t *)kcalloc(g.groups, sizeof(uint32_t));
+    esi->inode_alloc_hints = (uint32_t *)kcalloc(g.groups, sizeof(uint32_t));
     if (!esi->block_alloc_hints || !esi->inode_alloc_hints) {
         printf("[EXT4] Failed to allocate allocator hints\n");
         ext4_mount_discard(esi);
         return NULL;
     }
-
-    /* Journal replay and writer initialization precede orphan processing.
-     * Only after replay is it safe to interpret s_last_orphan and issue the
-     * recovery metadata transaction. */
     int orphan_ret = (flags & VFS_MOUNT_RDONLY) ? 0 : ext4_orphan_recover(esi);
     if (orphan_ret < 0) {
         printf("[EXT4] refusing mount: orphan recovery failed (%d)\n", orphan_ret);
         ext4_mount_discard(esi);
         return NULL;
     }
-
     printf("[EXT4] Mounted: block_size=%u groups=%u inode_size=%u inodes/group=%u\n",
-           block_size, groups, esi->inode_size, sb.s_inodes_per_group);
+           g.block_size, g.groups, esi->inode_size, sb.s_inodes_per_group);
 
     ext4_inode_t root_inode;
     if (ext4_read_inode(esi, EXT4_ROOT_INO, &root_inode) < 0) {
@@ -3631,7 +3565,6 @@ vnode_t *ext4_mount_flags(bcache_t *bc, int flags) {
         ext4_mount_discard(esi);
         return NULL;
     }
-
     vnode_t *root;
     if (ext4_make_vnode(esi, EXT4_ROOT_INO, &root_inode, VFS_FT_DIR, NULL, &root) < 0) {
         ext4_mount_discard(esi);

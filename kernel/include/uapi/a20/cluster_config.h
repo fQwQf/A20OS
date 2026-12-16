@@ -126,112 +126,110 @@ static inline int a20_config_epoch(const char *s, uint64_t *out) {
     *out = n;
     return 0;
 }
+static inline int a20_config_tokenize_line(const char *text, uint32_t len,
+                                           unsigned *pos, char *line,
+                                           unsigned cap, char *tokens[4]) {
+    unsigned n = 0, count = 0, i = 0;
+    while (*pos < len && text[*pos] != '\n') {
+        unsigned ch = (unsigned char)text[(*pos)++];
+        if (!ch || (ch < 32 && ch != '\t' && ch != '\r') || ch > 126 || n == cap - 1)
+            return -1;
+        line[n++] = (char)ch;
+    }
+    if (*pos < len) (*pos)++;
+    line[n] = 0;
+    while (i < n) {
+        while (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') i++;
+        if (!line[i] || line[i] == '#') break;
+        if (count == 4) return -1;
+        tokens[count++] = line + i;
+        while (line[i] && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') i++;
+        if (line[i]) line[i++] = 0;
+    }
+    return (int)count;
+}
+static inline int a20_config_apply_seed_or_svc(a20_cluster_config_t *c,
+                                               char *tokens[4], unsigned count) {
+    if (a20_config_equal(tokens[0], "seed") && count == 3) {
+        if (c->seed_count == A20_CONFIG_SEEDS) return -1;
+        a20_config_seed_t *s = &c->seeds[c->seed_count];
+        if (a20_config_id(tokens[1], s->node) || a20_config_address(tokens[2], s)) return -1;
+        for (unsigned j = 0; j < c->seed_count; j++)
+            if (a20_config_same_id(s->node, c->seeds[j].node)) return -1;
+        c->seed_count++;
+        return 0;
+    }
+    if (a20_config_equal(tokens[0], "service") && count == 3) {
+        unsigned svc = A20_CONFIG_SERVICES;
+        if (a20_config_equal(tokens[1], "agent")) svc = A20_CONFIG_AGENT;
+        else if (a20_config_equal(tokens[1], "control")) svc = A20_CONFIG_CONTROL;
+        else if (a20_config_equal(tokens[1], "jobs")) svc = A20_CONFIG_JOBS;
+        if (svc == A20_CONFIG_SERVICES || c->service[svc][0] ||
+            a20_config_path(c->service[svc], tokens[2]))
+            return -1;
+        return 0;
+    }
+    if (a20_config_equal(tokens[0], "process") && count == 2)
+        return (c->process[0] || a20_config_path(c->process, tokens[1])) ? -1 : 0;
+    return -1;
+}
+static inline int a20_config_apply_role_or_feat(a20_cluster_config_t *c,
+                                                unsigned *seen, unsigned *features,
+                                                char *tokens[4], unsigned count) {
+    if (count == 2 && a20_config_equal(tokens[0], "timing-scale")) {
+        uint64_t scale;
+        if ((*seen & 32) || a20_config_epoch(tokens[1], &scale) || scale > 16) return -1;
+        c->timing_scale = (uint32_t)scale; *seen |= 32; return 0;
+    }
+    if (count == 2 && a20_config_equal(tokens[0], "role")) {
+        if (*seen & 4) return -1;
+        if (a20_config_equal(tokens[1], "worker")) c->caps = 2;
+        else if (a20_config_equal(tokens[1], "relay")) c->caps = 3;
+        else if (a20_config_equal(tokens[1], "leaf")) c->caps = 6;
+        else return -1;
+        *seen |= 4; return 0;
+    }
+    if (count == 2 && a20_config_equal(tokens[0], "feature")) {
+        if (*features || !a20_config_equal(tokens[1], "oneway")) return -1;
+        *features = 16; return 0;
+    }
+    return a20_config_apply_seed_or_svc(c, tokens, count);
+}
+static inline int a20_config_apply_stmt(a20_cluster_config_t *c, unsigned *seen,
+                                        unsigned *features, char *tokens[4],
+                                        unsigned count) {
+    if (count == 2 && a20_config_equal(tokens[0], "version")) {
+        if ((*seen & 1) || !a20_config_equal(tokens[1], "1")) return -1;
+        *seen |= 1; return 0;
+    }
+    if (count == 2 && a20_config_equal(tokens[0], "node")) {
+        if ((*seen & 2) || a20_config_id(tokens[1], c->node)) return -1;
+        *seen |= 2; return 0;
+    }
+    if (count == 2 && a20_config_equal(tokens[0], "instance")) {
+        if ((*seen & 8) || a20_config_id(tokens[1], c->instance)) return -1;
+        *seen |= 8; return 0;
+    }
+    if (count == 2 && a20_config_equal(tokens[0], "epoch")) {
+        if ((*seen & 16) || a20_config_epoch(tokens[1], &c->runtime_epoch)) return -1;
+        *seen |= 16; return 0;
+    }
+    return a20_config_apply_role_or_feat(c, seen, features, tokens, count);
+}
 static inline int a20_cluster_config_parse(const char *text, uint32_t len,
                                            a20_cluster_config_t *out,
                                            uint32_t *error_line) {
     a20_cluster_config_t c = {.timing_scale = 1};
     unsigned seen = 0, line_no = 0, pos = 0, features = 0;
-    if (error_line)
-        *error_line = 0;
-    if (!text || !out || !len || len > A20_CONFIG_BYTES)
-        return -1;
+    if (error_line) *error_line = 0;
+    if (!text || !out || !len || len > A20_CONFIG_BYTES) return -1;
     while (pos < len) {
-        char line[192];
-        unsigned n = 0;
+        char line[192], *tokens[4] = {0};
         line_no++;
-        while (pos < len && text[pos] != '\n') {
-            unsigned ch = (unsigned char)text[pos++];
-            if (!ch || (ch < 32 && ch != '\t' && ch != '\r') || ch > 126 ||
-                n == sizeof(line) - 1)
-                goto bad;
-            line[n++] = ch;
-        }
-        if (pos < len)
-            pos++;
-        line[n] = 0;
-        char *tokens[4] = {0};
-        unsigned count = 0, i = 0;
-        while (i < n) {
-            while (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')
-                i++;
-            if (!line[i] || line[i] == '#')
-                break;
-            if (count == 4)
-                goto bad;
-            tokens[count++] = line + i;
-            while (line[i] && line[i] != ' ' && line[i] != '\t' &&
-                   line[i] != '\r')
-                i++;
-            if (line[i])
-                line[i++] = 0;
-        }
-        if (!count)
-            continue;
-        if (a20_config_equal(tokens[0], "version") && count == 2) {
-            if ((seen & 1) || !a20_config_equal(tokens[1], "1"))
-                goto bad;
-            seen |= 1;
-        } else if (a20_config_equal(tokens[0], "node") && count == 2) {
-            if ((seen & 2) || a20_config_id(tokens[1], c.node))
-                goto bad;
-            seen |= 2;
-        } else if (a20_config_equal(tokens[0], "instance") && count == 2) {
-            if ((seen & 8) || a20_config_id(tokens[1], c.instance))
-                goto bad;
-            seen |= 8;
-        } else if (a20_config_equal(tokens[0], "epoch") && count == 2) {
-            if ((seen & 16) || a20_config_epoch(tokens[1], &c.runtime_epoch))
-                goto bad;
-            seen |= 16;
-        } else if (a20_config_equal(tokens[0], "timing-scale") && count == 2) {
-            uint64_t scale;
-            if ((seen & 32) || a20_config_epoch(tokens[1], &scale) ||
-                scale > 16)
-                goto bad;
-            c.timing_scale = (uint32_t)scale;
-            seen |= 32;
-        } else if (a20_config_equal(tokens[0], "role") && count == 2) {
-            if (seen & 4)
-                goto bad;
-            if (a20_config_equal(tokens[1], "worker"))
-                c.caps = 2;
-            else if (a20_config_equal(tokens[1], "relay"))
-                c.caps = 3;
-            else if (a20_config_equal(tokens[1], "leaf"))
-                c.caps = 6;
-            else
-                goto bad;
-            seen |= 4;
-        } else if (a20_config_equal(tokens[0], "feature") && count == 2) {
-            if (features || !a20_config_equal(tokens[1], "oneway"))
-                goto bad;
-            features = 16;
-        } else if (a20_config_equal(tokens[0], "seed") && count == 3) {
-            if (c.seed_count == A20_CONFIG_SEEDS)
-                goto bad;
-            a20_config_seed_t *s = &c.seeds[c.seed_count];
-            if (a20_config_id(tokens[1], s->node) ||
-                a20_config_address(tokens[2], s))
-                goto bad;
-            for (unsigned j = 0; j < c.seed_count; j++)
-                if (a20_config_same_id(s->node, c.seeds[j].node))
-                    goto bad;
-            c.seed_count++;
-        } else if (a20_config_equal(tokens[0], "service") && count == 3) {
-            unsigned service = A20_CONFIG_SERVICES;
-            if (a20_config_equal(tokens[1], "agent"))
-                service = A20_CONFIG_AGENT;
-            if (a20_config_equal(tokens[1], "control"))
-                service = A20_CONFIG_CONTROL;
-            if (a20_config_equal(tokens[1], "jobs"))
-                service = A20_CONFIG_JOBS;
-            if (service == A20_CONFIG_SERVICES || c.service[service][0] ||
-                a20_config_path(c.service[service], tokens[2]))
-                goto bad;
-        } else if (a20_config_equal(tokens[0], "process") && count == 2) {
-            if (c.process[0] || a20_config_path(c.process, tokens[1]))
-                goto bad;
-        } else
+        int count = a20_config_tokenize_line(text, len, &pos, line, sizeof(line), tokens);
+        if (count < 0) goto bad;
+        if (!count) continue;
+        if (a20_config_apply_stmt(&c, &seen, &features, tokens, (unsigned)count) < 0)
             goto bad;
     }
     if (((seen & ~32u) != 7 && (seen & ~32u) != 31) ||
@@ -239,13 +237,11 @@ static inline int a20_cluster_config_parse(const char *text, uint32_t len,
         goto bad;
     c.caps |= features;
     for (unsigned i = 0; i < c.seed_count; i++)
-        if (a20_config_same_id(c.node, c.seeds[i].node))
-            goto bad;
+        if (a20_config_same_id(c.node, c.seeds[i].node)) goto bad;
     *out = c;
     return 0;
 bad:
-    if (error_line)
-        *error_line = line_no;
+    if (error_line) *error_line = line_no;
     return -1;
 }
 
