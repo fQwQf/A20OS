@@ -321,6 +321,35 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 - Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 workloads PASS, 0 UBSAN/panic) — **ALL PASS**.
 - Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`, saved at `tools/evo/baselines/gen-7-runtime-compare-x86_64.json`) — **64/64 PASS**.
 
+### Gen-8 (`evo/gen-8-drivers-gpu-drm-exports`, tag `gen-8`) — O(1) Driver Export Resolution, VirtIO-Net Fast Path, DRM/xHCI/ALSA Decomposition
+
+- **Scope & Commits**:
+  1. **O(1) FNV-1a driver export hash table, VirtIO-Net TX fast path & probe refactor** (`2daaefcd`): Added a lazily-initialized 2048-slot open-addressed FNV-1a index table for `drv_export_table[]` in `kernel/drvmod/framework.c` (replacing O(N) linear `strcmp` across ~480 kernel exports during `.a20drv` relocation) plus lock-free `g_drv_exports` empty skip and decomposed `sdk_register_locked()` (`130 SLOC / CC=50 → 50 SLOC / CC=23`); in `kernel/drivers/net/virtio_net.c`, eliminated the duplicate `virtio_net_complete_tx_locked()` call in `virtio_net_send_iov_impl()`, replaced 5 per-packet `% net->qsize` integer divisions with power-of-2 `& net->qmask`, added O(1) `tx_hint` slot scan cursor and lock-free `virtio_net_ready()` fast check, decomposed `virtio_net_driver_probe()` (`112 SLOC / CC=27 → 0 >100 SLOC / 0 CC>25`), and pulled `virtio_net.c` below 1,000 SLOC (`1,007 → 999`).
+  2. **DRM global #1 CC decomposition & data-driven ioctl dispatch** (`f4c364cc`): Decomposed the last `>= 100 CC` function in the entire kernel, `drm_syncobj_ioctl()` (`364 SLOC, CC=111 → 0 >100 SLOC / CC <= 18`), deduplicated handle-array resolution, decomposed `drm_virtgpu_resource_create_blob()` (`174 SLOC / CC=57`), `drm_virtgpu_execbuffer_prepare()` (`CC=34`), `drm_virtgpu_execbuffer_submit()` (`122 SLOC / CC=42`), and `drm_virtgpu_context_init()` (`107 SLOC / CC=36`), and unified `drm_ioctl_needs_primary_node()` (`CC=29`) + `drm_ioctl_locked()` (`106 SLOC / CC=53`) into a single data-driven `g_drm_ioctl_table[]` (`drm.c` `4,830 → 4,672 SLOC`, `fn_over_100_sloc: 5 → 0`, `max_fn_cc: 111 → 29`).
+  3. **xHCI start/probe/wait_event decomposition** (`b17b1843`): Extracted cold `xhci_log_wait_timeout()`, `xhci_init_rings()`, `xhci_arm_interrupter0()`, `xhci_pci_quiesce_msi()`, and `xhci_setup_irq()`, bringing `kernel/drivers/usb/host/xhci.c` below 2,000 SLOC (`2,028 → 1,982 SLOC`, `fn_over_100_sloc: 3 → 0`).
+  4. **ALSA timer/PCM/control ioctl decomposition** (`814db518`): Decomposed `alsa_timer_ioctl()` (`221 SLOC / CC=65`), `alsa_pcm_ioctl_core()` (`137 SLOC / CC=57`), `alsa_pcm_writei()` (`CC=32`), and `alsa_control_ioctl()` (`CC=28`), deduplicated `alsa_pcm_wait_tick()` and stream op dispatch, bringing `kernel/drivers/audio/alsa.c` below 2,000 SLOC (`2,101 → 1,985 SLOC`, `0 >100 SLOC`, `0 CC>25`).
+- **Structural Gate (`gen-7` → `gen-8`, 0 regressions)**:
+  - `kernel.sloc`: `449,903 → 449,614 (-289)`
+  - `kernel.files_over_1000_sloc`: `86 → 85 (-1)`
+  - `kernel.files_over_2000_sloc`: `11 → 9 (-2)` (first time in single digits)
+  - `kernel.fn_over_100_sloc`: `225 → 213 (-12)`
+  - `kernel.fn_cc_over_25`: `476 → 464 (-12)`
+  - `kernel.max_fn_cc`: **`111 → 91 (-20)`** (zero functions `>= 100 CC` in kernel)
+  - `build.impl_selector_count`: `45` (preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`): `8,620,560 → 8,626,736 B` (`.text`: `6,815,746 → 6,817,866 B`, `.bss`: `+4,096 B` for 2048-slot export hash index).
+- **Paired Interleaved KVM A/B Runtime (`gen-7` vs `gen-8`, `SMP=4`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-8-runtime-compare-x86_64.json`)**:
+  - Aggregate boot time across 32 paired boots (`boot_s`): median `3.038s → 3.016s` (**-22 ms**; mean `3.039s → 3.024s`).
+  - `vfs_bench`: wall **1.24×** (`0.104s → 0.084s`), ticks **1.14×** (`102.5M → 90.1M`), `vfs_create_ns_per_op` **1.50×** (`23.2 → 15.5 µs`).
+  - `vfs_concurrency`: ticks **1.40×** (`43.6M → 31.3M`), wall `1.01×`.
+  - `mm_bench`: ticks **1.11×** (`785,084 → 704,883`).
+  - `procfs_stress`: wall **1.12×** (`0.105s → 0.094s`), ticks **1.08×** (`101.4M → 93.9M`).
+  - `futex_stress`: wall `1.00×`, ticks `1.01×`; `mm_stress`: wall `0.98×`, ticks `0.98×`.
+- **Gate Results**:
+  - Gate 0 (Static + Checks): `--gate-strict` vs `gen-7` (0 regressions), `make check check-docs check-driver-dma-paths check-x86-drvmod-isa`, `test_virtio_net_probe_cleanup.py`, `test_virtio_stop_ack.py`, `test_drm_console_owner.py` — **ALL PASS**.
+  - Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` dual alternate (`VIRTIO_BLK_CORE_IMPL=c NET_SOCKET_QUEUE_IMPL=c`), `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, 5 cross-arch bringups (`aarch64`, `riscv64`, `arm32`, `riscv32`, `loongarch64`) — **ALL PASS**.
+  - Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 PASS, 0 UBSAN/panic) — **ALL PASS**.
+  - Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`) — **64/64 PASS**.
+
 ---
 
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
