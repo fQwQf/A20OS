@@ -1,0 +1,33 @@
+# Para Box (RK3572 双原生千兆 RGMII dwmac-rk + NVMe + BQ25798 0ms UPS 桌面迷你主机/软路由)
+name = "para-box-gateway"
+description = "Para Box RK3572 Dual-GbE RGMII + NVMe + 0ms UPS A20OS rescue & gateway image"
+arch = "aarch64"
+board = "para-rk"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+smp = 8
+allow_unverified_smp = true
+
+[rootfs]
+early_drivers = [
+  "rtc", "sdhci", "dw-sdio", "nvme", "dwmac-rk",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "es8388-codec", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+role = "router"
+
+[log]
+mode = "ram"
+level = "info"
+boot_report = true
+report = "error"

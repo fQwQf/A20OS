@@ -189,7 +189,7 @@ $(addprefix $(RAMFS_USER_BLOB_DIR)/,native_futex.o native_spawn.o native_input.o
 # separate userspace output root so its stamp cannot clean or invalidate the
 # full development userland (nor pull fastfetch/media dependencies into a
 # 64 MiB shell image).
-RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest)
+RAMFS_USER_VARIANT = $(USER_VARIANT)-ramfs$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch)$(if $(filter 1,$(WIFI_RTW89)),-wifi)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest)$(if $(filter 1,$(PARA_INSTALLER)),-para)
 RAMFS_USER_BUILD_DIR = build/user/$(RAMFS_USER_VARIANT)
 RAMFS_USER_BUILD_STAMP = $(RAMFS_USER_BUILD_DIR)/.ramfs-build-id
 RAMFS_BUSYBOX_FILES := busybox busybox_inittab busybox_rcS busybox_profile

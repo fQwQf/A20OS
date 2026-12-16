@@ -1,0 +1,38 @@
+# Para Book (P15 15.3" 120Hz 双风扇高性能主力本, CIX P1 CD8180 12 核 + WCN7850/RTL8852BE + STM32G431GBU6 A20OS EC)
+name = "para-book-pro"
+description = "Para Book (P15) CIX P1 12-core 35W UEFI + GOP fbcon + I2C-HID + ES8388 + STM32G431GBU6 SLIP EC"
+arch = "aarch64"
+board = "aarch64-efi"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+platform = "para"
+smp = 12
+allow_unverified_smp = true
+
+[package]
+kind = "uefi-image"
+variant = "text"
+
+[rootfs]
+early_drivers = [
+  "rtc", "nvme", "ahci", "r8169", "rtw89-pci",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "i2c-hid", "es8388-codec", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+loader = true
+boot_report = true
+report = "error"

@@ -25,6 +25,10 @@ SURFACE_RUNTIME_MODULES :=
 endif
 EARLY_DRVMOD_MODULES := $(or $(strip $(EARLY_DRIVER_SELECTION)),$(filter-out dw-sdio.a20drv sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(SURFACE_BOOT_MODULES))
 DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES) $(DRIVER_SELECTION))
+else ifneq ($(filter para,$(MACHINE_PROFILE))$(filter para-rk,$(BOARD)),)
+PARA_BOOT_MODULES := dw-sdio.a20drv sdhci.a20drv ahci.a20drv nvme.a20drv     xhci.a20drv xhci-platform.a20drv usb-hub.a20drv usb-storage.a20drv usb-hid.a20drv usb-cdc-ncm.a20drv     dwmac-rk.a20drv r8169.a20drv rtw89-pci.a20drv aic8800-sdio.a20drv     i2c-designware.a20drv i2c-hid.a20drv es8388-codec.a20drv para-pmu-ec.a20drv
+EARLY_DRVMOD_MODULES := $(or $(strip $(EARLY_DRIVER_SELECTION)),$(sort $(filter-out sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(PARA_BOOT_MODULES)))
+DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(DRIVER_SELECTION))
 else
 ifneq ($(strip $(EARLY_DRIVER_SELECTION)),)
 EARLY_DRVMOD_MODULES := $(EARLY_DRIVER_SELECTION)
@@ -387,6 +391,26 @@ X86_MODULE_TEXT_FLAGS := $(if $(filter llvm,$(TOOLCHAIN)),,-fno-reorder-blocks-a
 $(addprefix $(DRVMOD_BUILD_DIR)/,i2c-designware.a20drv i2c-hid.a20drv rtw89-pci.a20drv): $(DRVMOD_BUILD_DIR)/%.a20drv: $(DRVMOD_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -O2 $(X86_MODULE_TEXT_FLAGS) -fno-stack-protector -fno-builtin -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/dwmac-rk.a20drv: $(DRVMOD_DIR)/dwmac_rk.c 		kernel/drivers/net/dwmac_rk.c kernel/include/drivers/net/dwmac_rk.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/aic8800-sdio.a20drv: $(DRVMOD_DIR)/aic8800_sdio.c 		kernel/drivers/net/aic8800_broker.c kernel/include/uapi/a20/aic8800.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/usb-cdc-ncm.a20drv: $(DRVMOD_DIR)/usb_cdc_ncm.c 		kernel/drivers/usb/class/usb_cdc_ncm.c kernel/include/drivers/usb/usb_cdc_ncm.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/es8388-codec.a20drv: $(DRVMOD_DIR)/es8388_audio.c 		kernel/drivers/audio/es8388_i2s.c kernel/include/drivers/audio/es8388_i2s.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/para-pmu-ec.a20drv: $(DRVMOD_DIR)/para_pmu_ec.c 		kernel/drivers/platform/para/para_pmu_ec.c kernel/include/uapi/a20/para_pmu.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/r8169.a20drv: $(DRVMOD_DIR)/r8169.c kernel/drivers/net/r8169.c
 	@mkdir -p $(dir $@)

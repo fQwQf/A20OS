@@ -911,6 +911,13 @@ $(BTRFS_TOOL_OBJS) $(OBJ_DIR)/cmds/core/a20-btrfs.o: cmds/core/btrfs/stream.h cm
 $(OBJ_DIR)/cmds/core/audioplay.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/core/audioplay.o: ../kernel/include/uapi/a20/audio.h
 
+$(OBJ_DIR)/cmds/core/parainstaller.o: CFLAGS += -I../kernel/include
+$(OBJ_DIR)/cmds/core/parainstaller.o: ../kernel/include/uapi/a20/para_pmu.h
+
+$(OBJ_DIR)/cmds/net/aic8800d.o: CFLAGS += -I../kernel/include
+$(OBJ_DIR)/cmds/net/aic8800d.o: ../kernel/include/uapi/a20/aic8800.h
+
+
 # The injected fault address is a kernel/userspace contract, so both sides
 # include the same uapi header rather than repeating the constant.
 $(OBJ_DIR)/cmds/core/trap_storm_test.o: CFLAGS += -I../kernel/include
