@@ -7,6 +7,9 @@ SYSCALL_SMOKE_TASK_CONSTRUCTION_TEST ?= 0
 NPROC ?= $(or $(shell getconf _NPROCESSORS_ONLN 2>/dev/null),$(shell sysctl -n hw.logicalcpu 2>/dev/null),4)
 NOMMU ?= 0
 PYTHON ?= python3
+# Same override name as the kernel BusyBox-RAMFS mode: use a prebuilt static
+# executable instead of compiling upstream BusyBox from source.
+BUSYBOX_BINARY ?=
 
 .DEFAULT_GOAL := all
 
@@ -197,6 +200,13 @@ ifeq ($(ARCH),riscv64)
 # double-float objects with a soft-float runtime.
 LIBGCC := $(LIBGCC_DEFAULT)
 MUSL_CONFIG_LDFLAGS := -L$(dir $(LIBGCC))
+ifneq ($(words $(LIBGCC)),1)
+# A toolchain installed under a path containing whitespace splits the archive
+# path into multiple make words; let the compiler locate its default runtime
+# through -lgcc instead.
+LIBGCC := -lgcc
+MUSL_CONFIG_LDFLAGS :=
+endif
 else ifeq ($(ARCH),riscv32)
 # NOMMU builds use the Linux cross compiler for its sysroot headers and crt,
 # but this host's riscv64-linux-gnu GCC has no RV32 multilib. Select libgcc
@@ -702,13 +712,18 @@ musl_prepare:
 # The RISC-V compiler can target bare metal while these binaries implement
 # the Linux ABI. Upstream uses __linux__ to select headers and OS behavior.
 BUSYBOX_CFLAGS = $(CFLAGS) -D__linux__ $(FF_LINUX_INC) -idirafter /usr/include
+BUSYBOX_PREBUILT := $(strip $(BUSYBOX_BINARY))
 .PHONY: busybox busybox-stage
 busybox: $(BUSYBOX_BIN)
 $(BUSYBOX_BIN): Makefile $(ARCH_STAMP) ../tools/packaging/build_busybox.py ../tools/packaging/prepare_busybox.py | build_dir musl_prepare
+ifneq ($(strip $(BUSYBOX_PREBUILT)),)
+	$(PYTHON) ../tools/packaging/prepare_busybox.py --arch $(ARCH) --binary "$(BUSYBOX_PREBUILT)" --output "$@"
+else
 	$(PYTHON) ../tools/packaging/build_busybox.py --arch $(ARCH) --nommu $(NOMMU) \
 	    --output "$(abspath $@)" --jobs $(BUSYBOX_JOBS) --cc='$(CC)' \
 	    --cflags='$(BUSYBOX_CFLAGS)' --ldflags='$(LDFLAGS)' \
 	    --crt-start='$(CRT_START)' --crt-end='$(CRT_END)' --libc='$(LIBC)'
+endif
 $(BUSYBOX_STAGE_STAMP): $(BUSYBOX_BIN) Makefile ../tools/packaging/stage_busybox.py
 	$(PYTHON) ../tools/packaging/stage_busybox.py --binary "$(abspath $(BUSYBOX_BIN))" \
 	    --output "$(abspath $(BUILD_DIR))" --applets "$(BUSYBOX_APPLETS)"

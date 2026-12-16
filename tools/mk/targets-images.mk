@@ -183,7 +183,7 @@ $(RAMFS_USER_BLOB_DIR)/native_input:
 $(addprefix $(RAMFS_USER_BLOB_DIR)/,native_futex.o native_spawn.o native_input.o native_latency.o): $(RAMFS_USER_BLOB_DIR)/%.o: $(RAMFS_USER_BLOB_DIR)/%
 	cd $(RAMFS_USER_BLOB_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
 		--rename-section .data=.rodata,alloc,load,readonly,data,contents \
-		$* $(abspath $@)
+		$* "$(abspath $@)"
 
 # Serial-board rootfs builds only the explicitly embedded programs. Keep a
 # separate userspace output root so its stamp cannot clean or invalidate the
@@ -214,7 +214,7 @@ $(RAMFS_USER_BLOB_DIR)/busybox.o: $(RAMFS_BUSYBOX_BIN)
 	@mkdir -p $(dir $@)
 	cp $< $(RAMFS_USER_BLOB_DIR)/busybox
 	cd $(RAMFS_USER_BLOB_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
-		--rename-section .data=.rodata,alloc,load,readonly,data,contents busybox $(abspath $@)
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents busybox "$(abspath $@)"
 
 endif
 
@@ -229,7 +229,7 @@ $(RAMFS_USER_BLOB_DIR)/busybox_profile: user/rootfs_busybox/etc/profile
 	cp $< $@
 $(addprefix $(RAMFS_USER_BLOB_DIR)/,busybox_inittab.o busybox_rcS.o busybox_profile.o): $(RAMFS_USER_BLOB_DIR)/%.o: $(RAMFS_USER_BLOB_DIR)/%
 	cd $(RAMFS_USER_BLOB_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
-		--rename-section .data=.rodata,alloc,load,readonly,data,contents $* $(abspath $@)
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents $* "$(abspath $@)"
 
 ifneq ($(RAMFS_NATIVE_PROGRAMS),)
 $(addprefix $(RAMFS_USER_BLOB_DIR)/,$(RAMFS_NATIVE_PROGRAMS)): $(RAMFS_USER_BLOB_DIR)/%: $(NATIVE_BUILD_DIR)/%-$(NATIVE_TAG)
@@ -237,7 +237,7 @@ $(addprefix $(RAMFS_USER_BLOB_DIR)/,$(RAMFS_NATIVE_PROGRAMS)): $(RAMFS_USER_BLOB
 	cp $< $@
 $(addprefix $(RAMFS_USER_BLOB_DIR)/,$(addsuffix .o,$(RAMFS_NATIVE_PROGRAMS))): $(RAMFS_USER_BLOB_DIR)/%.o: $(RAMFS_USER_BLOB_DIR)/%
 	cd $(RAMFS_USER_BLOB_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
-		--rename-section .data=.rodata,alloc,load,readonly,data,contents $* $(abspath $@)
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents $* "$(abspath $@)"
 endif
 
 ifeq ($(RAMFS_NATIVE_TESTS),1)
@@ -259,7 +259,7 @@ $(RAMFS_USER_BLOB_DIR)/%.o: $(RAMFS_USER_BUILD_STAMP)
 	@mkdir -p $(dir $@)
 	cd $(RAMFS_USER_BUILD_DIR) && $(OBJCOPY) -I binary $(RAMFS_USER_OBJCOPY_$(ARCH)) \
 		--rename-section .data=.rodata,alloc,load,readonly,data,contents \
-		$* $(abspath $@)
+		$* "$(abspath $@)"
 
 # x86_64 UEFI loader.  It is the ESP boot target rather than a GRUB image,
 # because the kernel has to be handed the ACPI RSDP that GRUB 2.12 drops.
