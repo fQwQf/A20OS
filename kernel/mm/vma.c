@@ -515,18 +515,25 @@ static void mm_seg_index_insert_at(mm_struct_t *mm, size_t pos, mm_seg_t *newv)
     __atomic_store_n(&mm->seg_index_hint, pos, __ATOMIC_RELAXED);
 }
 
-void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail)
+static int mm_seg_index_find_slot(mm_struct_t *mm, mm_seg_t *vma, size_t *pos_out)
 {
-    if (!mm || !head || !tail || mm->seg_index_state != MM_SEG_INDEX_VALID) {
-        mm_seg_index_invalidate(mm);
-        return;
-    }
+    if (!mm || !vma || mm->seg_index_state != MM_SEG_INDEX_VALID)
+        return -1;
     mm_seg_t **slots = mm_seg_index_slots(mm);
     size_t count = mm->seg_index_count;
-    size_t pos = mm_seg_index_lower_bound(slots, count, head->start);
-    while (pos < count && slots[pos]->start == head->start && slots[pos] != head)
+    size_t pos = mm_seg_index_lower_bound(slots, count, vma->start);
+    while (pos < count && slots[pos]->start == vma->start && slots[pos] != vma)
         pos++;
-    if (pos == count || slots[pos] != head) {
+    if (pos == count || slots[pos] != vma)
+        return -1;
+    *pos_out = pos;
+    return 0;
+}
+
+void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail)
+{
+    size_t pos = 0;
+    if (!tail || mm_seg_index_find_slot(mm, head, &pos) != 0) {
         mm_seg_index_invalidate(mm);
         return;
     }
@@ -535,20 +542,13 @@ void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail)
 
 void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma)
 {
-    if (mm->seg_index_state != MM_SEG_INDEX_VALID) {
+    size_t pos = 0;
+    if (mm_seg_index_find_slot(mm, vma, &pos) != 0) {
         mm_seg_index_invalidate(mm);
         return;
     }
     mm_seg_t **slots = mm_seg_index_slots(mm);
     size_t count = mm->seg_index_count;
-    size_t pos = mm_seg_index_lower_bound(slots, count, vma->start);
-    while (pos < count && slots[pos]->start == vma->start && slots[pos] != vma)
-        pos++;
-    if (pos == count || slots[pos] != vma) {
-        mm_seg_index_invalidate(mm);
-        return;
-    }
-
     memmove(slots + pos, slots + pos + 1, (count - pos - 1) * sizeof(*slots));
     slots[count - 1] = NULL;
     mm->seg_index_count = count - 1;
@@ -594,40 +594,14 @@ static void mm_seg_index_rebuild(mm_struct_t *mm)
     mm->seg_index_count = 0;
 
     size_t total = mm_seg_list_count(mm);
-    size_t capacity = mm_seg_index_active_capacity(mm);
-    if (total > MM_SEG_INDEX_CAPACITY)
-        mm_seg_index_overflow++;
-    if (total > capacity) {
-        size_t grown = capacity;
-        while (grown < total) {
-            if (grown > (size_t)-1 / 2) {
-                grown = total;
-                break;
-            }
-            grown *= 2;
-        }
-        if (grown > (size_t)-1 / sizeof(*slots)) {
-            mm->seg_index_state = 2;
-            return;
-        }
-        if (!mm->seg_index_large || grown > mm->seg_index_capacity) {
-            mm_seg_t **replacement = kcalloc_atomic(grown, sizeof(*replacement));
-            if (!replacement) {
-                /* Allocation is nonblocking because callers may hold mm->lock.
-                 * Keep any empty old buffer for a later invalidation/retry. */
-                mm->seg_index_state = 2;
-                return;
-            }
-            kfree(mm->seg_index_large);
-            mm->seg_index_large = replacement;
-            mm->seg_index_capacity = grown;
-            slots = replacement;
-            capacity = grown;
-        } else {
-            capacity = mm->seg_index_capacity;
-            slots = mm->seg_index_large;
-        }
+    if (mm_seg_index_grow_in_place(mm, total) != 0) {
+        /* Allocation is nonblocking because callers may hold mm->lock.
+         * Keep any empty old buffer for a later invalidation/retry. */
+        mm->seg_index_state = 2;
+        return;
     }
+    slots = mm_seg_index_slots(mm);
+    size_t capacity = mm_seg_index_active_capacity(mm);
 
     /* The list is already sorted by start, so walking it in order produces a
      * complete sorted index. Each entry owns a reference, so lookup never
