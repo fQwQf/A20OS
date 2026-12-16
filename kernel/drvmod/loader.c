@@ -755,7 +755,7 @@ static uintptr_t drvmod_find_entry(const char *name, const drvmod_load_ctx_t *ct
     return 0;
 }
 
-static int drvmod_relocate_image(const char *name, const drvmod_load_ctx_t *ctx,
+static int drvmod_relocate_image(const char *name, drvmod_load_ctx_t *ctx,
                                  uintptr_t load_base, uintptr_t *entry_out)
 {
     uint8_t *image = (uint8_t *)load_base;
