@@ -172,6 +172,43 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### `gen-4` (Branch `evo/main` — Direct DMA Block Storage, Inline Page/Block Cache, Batched FAT32 & Monolith Refactors)
+
+- **Scope** (5 atomic commits on `evo/gen-4-block-storage-and-pagecache`, merged fast-forward into `evo/main`):
+  1. **Direct DMA for `.a20drv` block modules, single-lock batching & queue refactor** (`7611553b`): Added `dma_try_direct_buf()` in `kernel/drivers/core/driver_hwapi.c` (validating direct-map identity, physical contiguity, `dma_arch_ready()`, and `dma_get_mask(dev)`) and exported it in `kernel/drvmod/framework.c` so `virtio-blk.a20drv` performs 100% zero-copy direct DMA under `CONFIG_DRIVER_MODULE`; eliminated redundant `virtio_blk_complete_used_locked()` scans when idle/done/unchanged; added single-lock batch window submission+kick; deduplicated `virtio_blk_submit_req()` and decomposed `virtio_blk_wait_req()`; added O(1) `active_count` check and bitmask run-check in `kernel/drivers/block/virtio_blk_core.rs`.
+  2. **Inline page/block cache warm paths, batched FAT32 writes & FAT32 `readpages`/`writepages`** (`20cb77e2`): Inlined warm bucket-locked hit/pin/put paths in `kernel/fs/page_cache.c` and `kernel/fs/block_cache.c` (removing hot-path FFI & indirect-callback hops); eliminated redundant hash/lock round-trips in `kernel/fs/page_cache_state.rs` (`a20_pagecache_find_hashed`, merged racer+publish bucket-lock scope); implemented contiguous unzeroed cluster run allocation (`fat32_alloc_clusters_raw` / `fat32_extend_chain_run` with error rollback) + 256 KiB batched writes in `fat32_fwrite_unlocked()`, unlocking `pcache_full_overwrite_skips`; wired `.readpages = fat32_vn_readpage` and `.writepages = fat32_vn_writepage` in `g_fat32_vnode_ops` (unlocking canonical page-cache sharing and fault-around for FAT32 binaries/libs).
+  3. **Btrfs ioctl monolith decomposition (global #1 CC)** (`3f43a1bd`): Decomposed `kernel/fs/diskfs/btrfs/btrfs.c` `root_ioctl` (CC **208 → 24**), `scrub_ioctl`, and `clone_files`, slashing global `kernel.max_fn_cc` from 208 to 166.
+  4. **MM `fault.c` & `mremap.c` monolith decomposition** (`2ce333c3`): Decomposed `kernel/mm/fault.c` and `kernel/mm/mremap.c` to **0 functions >100 SLOC and 0 functions CC>25**; deduplicated `seg`/`vma` file-fault dispatch and unified shared mapping clone/move loops.
+  5. **FAT32 / cache / btrfs deduplication & compaction** (`eba684f7`): Deduplicated FAT32 dirent sync, page/block cache range helpers, and btrfs ioctl helpers, pulling `btrfs.c` back below 2,000 SLOC and `kernel.sloc` net negative (-54).
+
+| Category | Metric | Gen-3 (`12239fe4`) | Gen-4 (`eba684f7`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Complexity** | `kernel.sloc` | 450,255 | **450,201** | **-54 (BETTER)** |
+| (Strict Static | `kernel.files_over_2000_sloc` | 13 | **13** | **SAME** |
+| Gate vs `gen-3`) | `kernel.fn_over_100_sloc` | 261 | **252** | **-9 (BETTER)** |
+| | `kernel.fn_cc_over_25` | 523 | **511** | **-12 (BETTER)** |
+| | `kernel.max_fn_cc` | 208 (`btrfs_root_ioctl`) | **166** | **-42 (-20.2%)** |
+| | `build.impl_selector_count` | 45 | **45** | **100% preserved** |
+| **Footprint** | `x86_64` `kernel.elf` `file_bytes` / `.text` | 8,623,808 / 5,745,602 B | **8,632,184 / 5,751,746 B** | +8,376 B / +6,144 B |
+| (`CONFIG_UBSAN=0`) | `x86_64` `kernel.elf` `.rodata` / `.data` / `.bss` | 1,076,336 / 116,680 / 13,592,424 B | **1,076,944 / 116,680 / 13,592,424 B** | +608 B / 0 B / 0 B |
+| **KVM Runtime** | `net_stress` wall / `mm_file_faults` | 0.0860 s / 18 | **0.0645 s / 2** | **1.33× faster / 9.0× fewer** |
+| (Paired `A,B,B,A×2`, | `mm_stress` wall / `virtio_blk_bounce_bytes` | 0.6755 s / 19,345,408 B | **0.5177 s / 0 B** | **1.31× faster / 100% zero-copy** |
+| `SMP=4`, | `mm_stress` `virtio_blk_wait_calls` / `wait_parks` | 2,473 / 2,398 | **310 / 235** | **7.98× / 10.20× fewer** |
+| `CONFIG_UBSAN=0`, | `mm_stress` `virtio_blk_used_checks` / `wait_ticks` | 14,545 / 169.55M | **1,024 / 62.27M** | **14.20× / 2.72× lower** |
+| 64/64 PASS) | `mm_stress` `pcache_full_overwrite_skips` | 0 | **2,160** | **2,160 read-before-writes skipped** |
+| | `vfs_concurrency` wall / `mm_file_faults` | 0.0541 s / 11 | **0.0427 s / 2** | **1.26× faster / 5.5× fewer** |
+| | `vfs_bench` wall / `virtio_blk_wait_ticks` | 0.1153 s / 3.11M | **0.1033 s / 1.46M** | **1.12× faster / 2.12× lower** |
+| | `exec_bench` wall / `mm_file_faults` | 0.2892 s / 27,060 | **0.2811 s / 10,979** | **1.03× faster / 2.46× fewer** |
+| | `futex_stress` / `procfs_stress` / `mm_bench` wall | 0.6866 / 0.1050 / 0.0625 s | **0.6842 / 0.1047 / 0.0629 s** | 1.00× / 1.00× / 0.99× (0 B bounce) |
+
+**Gate Evidence**:
+- Gate 0: `metrics.py --gate-strict` vs `gen-3` (0 regressions), `make check`, `check-docs`, `check-driver-dma-paths`, `check-x86-drvmod-isa` (28 `ET_REL` modules), `rustc --edition 2021 --test` on `virtio_blk_core.rs` (9/9), `page_cache_state.rs` (26/26), `block_cache_state.rs` (10/10) — **ALL PASS**.
+- Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` embedded C-selector (`VIRTIO_BLK_CORE_IMPL=c VMA_IMPL=c`) + default Rust build (`CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`), `check-{aarch64,riscv64,arm32,riscv32,loongarch64}-bringup` — **ALL PASS**.
+- Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 workloads PASS, 0 UBSAN/panic) — **ALL PASS**.
+- Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`, saved at `tools/evo/baselines/gen-4-runtime-compare-x86_64.json`) — **64/64 PASS** (0 B bounce DMA across all 8 workloads).
+
+---
+
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
