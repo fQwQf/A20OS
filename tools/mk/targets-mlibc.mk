@@ -31,8 +31,7 @@ endif
 
 # Let Ninja see generic libc/header changes too; depending only on the port
 # sources could silently keep an old installed archive after a common fix.
-MLIBC_SOURCE_DEPS := $(shell find $(MLIBC_DIR)/options $(MLIBC_DIR)/sysdeps/a20 $(MLIBC_DIR)/subprojects -type f 2>/dev/null) \
-                     $(wildcard $(MLIBC_DIR)/meson*.build $(MLIBC_DIR)/meson*.txt $(MLIBC_DIR)/meson.options)
+MLIBC_SOURCE_DEPS := $(if $(filter %mlibc% world% image% pkgs% check-mlibc% smoke-mlibc%,$(MAKECMDGOALS)),$(shell find $(MLIBC_DIR)/options $(MLIBC_DIR)/sysdeps/a20 $(MLIBC_DIR)/subprojects -type f 2>/dev/null) $(wildcard $(MLIBC_DIR)/meson*.build $(MLIBC_DIR)/meson*.txt $(MLIBC_DIR)/meson.options),)
 MLIBC_NATIVE_HEADERS := $(wildcard user/liba20rt/*.h kernel/include/uapi/a20/*.h)
 
 ifeq ($(TOOLCHAIN),llvm)

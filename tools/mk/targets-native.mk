@@ -24,7 +24,7 @@ NATIVE_CC_riscv64     := $(RISCV_ELF_PREFIX)gcc
 NATIVE_CC_loongarch64 := loongarch64-linux-gnu-gcc
 NATIVE_CC_aarch64     := aarch64-linux-gnu-gcc
 NATIVE_CC_x86_64      := x86_64-linux-gnu-gcc
-NATIVE_CC_arm32       := $(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-gcc,arm-linux-gnueabihf-gcc)
+NATIVE_CC_arm32       = $(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-gcc,arm-linux-gnueabihf-gcc)
 NATIVE_CC_riscv32     := $(CROSS_PREFIX_riscv32)gcc
 NATIVE_CC := $(CCACHE_PREFIX)$(NATIVE_CC_$(ARCH))
 NATIVE_CFLAGS_riscv64     := -march=rv64gc -mabi=lp64d -mcmodel=medany

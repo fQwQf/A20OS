@@ -482,6 +482,7 @@ endif
 TIMER_HEAP_TEST_CFLAGS := -Wno-array-bounds
 endif
 BUILD_FLAGS_SIG := $(strip $(CC) $(CFLAGS) $(LDFLAGS) timer_heap_test_cflags=$(TIMER_HEAP_TEST_CFLAGS))
+BUILD_FLAGS_SIG_SQ := $(subst ','"'"',$(BUILD_FLAGS_SIG))
 BUILD_FLAGS_STAMP := $(BUILD_DIR)/.build-flags
 
 ifneq ($(strip $(file < $(BUILD_FLAGS_STAMP))),$(BUILD_FLAGS_SIG))
@@ -490,7 +491,7 @@ endif
 $(BUILD_FLAGS_STAMP):
 	@$(PYTHON) tools/stamps.py build-flags \
 		--stamp "$@" \
-		--build-flags-sig '$(BUILD_FLAGS_SIG)'
+		--build-flags-sig '$(BUILD_FLAGS_SIG_SQ)'
 
 # The MCU trim links the generated syscall subset, not the full Native table.
 # One manifest drives both the emitted table and the library feature header.
@@ -531,12 +532,15 @@ MCU_DEMO_CC := $(if $(filter llvm,$(TOOLCHAIN)),$(LLVM_CC),$(RISCV_ELF_PREFIX)gc
 # The demo runtime has 64-bit division/shift helpers; -nostdlib suppresses
 # libgcc, so pass the rv32 bare-metal archive explicitly.  The GCC object is
 # ABI-compatible with both the bare-metal and Linux cross linkers below.
-MCU_DEMO_LIBGCC := $(if $(filter llvm,$(TOOLCHAIN)),, \
-    $(strip $(shell $(RISCV_ELF_PREFIX)gcc $(MCU_DEMO_ARCH_FLAGS) \
-        -print-libgcc-file-name 2>/dev/null)))
+ifeq ($(filter llvm,$(TOOLCHAIN)),)
+ifneq ($(filter riscv32,$(ARCH)),)
+MCU_DEMO_LIBGCC := $(strip $(shell $(RISCV_ELF_PREFIX)gcc $(MCU_DEMO_ARCH_FLAGS) \
+        -print-libgcc-file-name 2>/dev/null))
 ifneq ($(MCU_DEMO_LIBGCC),)
 ifeq ($(wildcard $(MCU_DEMO_LIBGCC)),)
 MCU_DEMO_LIBGCC :=
+endif
+endif
 endif
 endif
 # Some distributions build the bare-metal RISC-V BFD linker without PIE
