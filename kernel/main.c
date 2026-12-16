@@ -460,29 +460,12 @@ void kernel_main(void) {
     /* Bootstrap userspace directly from the idle context on boards using
      * cooperative scheduling during early bring-up. */
     printf("[INIT] bootstrapping userspace in cooperative mode\n");
-#else
-    int ret = proc_alloc(init_kthread);
-    if (ret < 0)
-        panic("Failed to create init_kthread");
-    if (proc_alloc(oom_kswapd_thread) < 0)
-        klog_event(KLOG_ERR, "KSWAPD", "failed to spawn background reclaimer\n");
-#if CONFIG_KLOG_PERSISTENT
-    if (klog_disk_ready() && proc_alloc(klog_disk_thread) < 0)
-        klog_event(KLOG_ERR, "LOG", "failed to spawn persistent log writer\n");
 #endif
-    /* Cluster subsystem self-check (docs/zh/cluster/03-kernel-impl.md §5.6):
-     * inert unless the command line carries clxselftest=1; costs one
-     * strstr on normal boots.  Also calls a20_clx_core_init() when the
-     * bootarg is present, so the check does not depend on a userspace
-     * cluster syscall happening first. */
-#if !defined(CONFIG_NET_STACK_BSD) && (defined(CONFIG_CLUSTER_SELFTEST) || !defined(A20_KERNEL_BUILD))
-    {
-        extern void a20_clx_selftest_boot(void);
-        a20_clx_selftest_boot();
-    }
-#endif
-#endif
-
+    /* Finish bootstrap disk flush and banner on CPU 0 before spawning
+     * kernel threads onto already-online APs.  CPU 0 still runs with IRQs
+     * disabled until sched()/idle_loop(), so flushing /bin/A20OS-LOG after
+     * init_kthread starts can deadlock on FAT32/block locks against an AP
+     * thread waiting for a CPU-0-routed MSI-X completion interrupt. */
     boot_advance(BOOT_PHASE_DEVICES, BOOT_PHASE_READY);
     klog_disk_mark_ready();
     printf("[INIT] System ready\n\n");
@@ -539,6 +522,29 @@ void kernel_main(void) {
     printf("\033[0m");
     printf("Welcome to A20OS!\n\n");
     printf("[INIT] entering scheduler...\n");
+
+#ifndef CONFIG_COOPERATIVE_BOOT
+    int ret = proc_alloc(init_kthread);
+    if (ret < 0)
+        panic("Failed to create init_kthread");
+    if (proc_alloc(oom_kswapd_thread) < 0)
+        klog_event(KLOG_ERR, "KSWAPD", "failed to spawn background reclaimer\n");
+#if CONFIG_KLOG_PERSISTENT
+    if (klog_disk_ready() && proc_alloc(klog_disk_thread) < 0)
+        klog_event(KLOG_ERR, "LOG", "failed to spawn persistent log writer\n");
+#endif
+    /* Cluster subsystem self-check (docs/zh/cluster/03-kernel-impl.md §5.6):
+     * inert unless the command line carries clxselftest=1; costs one
+     * strstr on normal boots.  Also calls a20_clx_core_init() when the
+     * bootarg is present, so the check does not depend on a userspace
+     * cluster syscall happening first. */
+#if !defined(CONFIG_NET_STACK_BSD) && (defined(CONFIG_CLUSTER_SELFTEST) || !defined(A20_KERNEL_BUILD))
+    {
+        extern void a20_clx_selftest_boot(void);
+        a20_clx_selftest_boot();
+    }
+#endif
+#endif
 
     if (current_board && current_board->prepare_scheduler)
         current_board->prepare_scheduler();
