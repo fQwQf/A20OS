@@ -139,6 +139,79 @@ int fat32_fread(vfile_t *vf, char *buf, size_t count) {
 }
 
 
+static int fat32_fwrite_full_run(fat32_sb_t *sb, uint32_t *cluster_io,
+                                 size_t *cluster_index_io, const char *src,
+                                 size_t remaining, size_t max_batch,
+                                 uint32_t *prealloc_prev,
+                                 uint32_t *prealloc_head, size_t *written_out) {
+    size_t bpc = sb->bytes_per_cluster;
+    size_t max_clusters = remaining / bpc;
+    if (max_clusters > max_batch)
+        max_clusters = max_batch;
+
+    uint32_t cluster = *cluster_io;
+    uint32_t run = 1, run_end = cluster;
+    uint32_t next = fat_read(sb, run_end);
+    while (run < max_clusters && next == run_end + 1 &&
+           next < FAT32_CLUSTER_END) {
+        run_end = next;
+        run++;
+        next = fat_read(sb, run_end);
+    }
+
+    uint32_t old_end = run_end, ext = 0, added = 0;
+    if (run < max_clusters && next >= FAT32_CLUSTER_END) {
+        ext = fat32_extend_chain_run(sb, run_end,
+                                     (uint32_t)(max_clusters - run),
+                                     1, &added);
+        if (ext) {
+            run += added;
+            run_end = ext + added - 1;
+            next = FAT32_CLUSTER_END_MARK;
+        }
+    }
+
+    size_t chunk = (size_t)run * bpc;
+    if (bcache_write_bytes(sb->bc, cluster_byte_offset(sb, cluster),
+                           src, chunk) < 0) {
+        if (ext) {
+            fat_write(sb, old_end, FAT32_CLUSTER_END_MARK);
+            fat32_free_cluster_chain(sb, ext);
+        }
+        if (*prealloc_head) {
+            fat_write(sb, *prealloc_prev, FAT32_CLUSTER_END_MARK);
+            fat32_free_cluster_chain(sb, *prealloc_head);
+        }
+        return -EIO;
+    }
+
+    *prealloc_head = 0;
+    *prealloc_prev = 0;
+    *written_out = chunk;
+    *cluster_index_io += run;
+    if (chunk == remaining) {
+        *cluster_io = run_end;
+        return 0;
+    }
+
+    size_t left = remaining - chunk;
+    if (next >= FAT32_CLUSTER_END) {
+        if (left >= bpc) {
+            size_t rem_c = left / bpc;
+            if (rem_c > max_batch) rem_c = max_batch;
+            next = fat32_extend_chain_run(sb, run_end, (uint32_t)rem_c, 0, NULL);
+            if (!next) return -ENOSPC;
+            *prealloc_prev = run_end;
+            *prealloc_head = next;
+        } else {
+            next = fat32_extend_chain(sb, run_end);
+            if (!next) return -ENOSPC;
+        }
+    }
+    *cluster_io = next;
+    return 0;
+}
+
 int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
     fat32_fctx_t *fc = (fat32_fctx_t *)vf->priv;
     fat32_sb_t *sb = fc->sb;
@@ -154,14 +227,32 @@ int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
     const char *src = buf;
     size_t done = 0;
     size_t cluster_index = fc->file_off / bytes_per_cluster;
+    size_t max_batch = (256U * 1024U) / bytes_per_cluster;
+    if (max_batch == 0) max_batch = 1;
+    uint32_t prealloc_prev = 0, prealloc_head = 0;
+    int io_failed = 0;
     while (done < count) {
+        if (off == 0 && (count - done) >= bytes_per_cluster) {
+            size_t written = 0;
+            int fr = fat32_fwrite_full_run(sb, &cluster, &cluster_index,
+                                           src + done, count - done, max_batch,
+                                           &prealloc_prev, &prealloc_head,
+                                           &written);
+            done += written;
+            if (fr < 0) {
+                io_failed = 1;
+                break;
+            }
+            continue;
+        }
+
         size_t avail = bytes_per_cluster - off;
         size_t chunk = count - done;
         if (chunk > avail) chunk = avail;
 
         uint64_t base = cluster_byte_offset(sb, cluster) + off;
         int r = bcache_write_bytes(sb->bc, base, src + done, chunk);
-        if (r < 0) break;
+        if (r < 0) { io_failed = 1; break; }
 
         done += chunk;
         off += chunk;
@@ -173,7 +264,7 @@ int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
             uint32_t next = fat_read(sb, cluster);
             if (next >= FAT32_CLUSTER_END) {
                 next = fat32_extend_chain(sb, cluster);
-                if (!next) break;
+                if (!next) { io_failed = 1; break; }
             }
             cluster = next;
         }
@@ -188,8 +279,12 @@ int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
         fc->dirty = 1;
     }
     vf->offset += done;
-    size_t cache_index = (off == 0 && cluster_index > 0) ? cluster_index - 1 : cluster_index;
-    fat32_fctx_cache_pos(fc, cluster, cache_index, off);
+    if (io_failed) {
+        fat32_fctx_cache_pos(fc, 0, 0, 0);
+    } else {
+        size_t cache_index = (off == 0 && cluster_index > 0) ? cluster_index - 1 : cluster_index;
+        fat32_fctx_cache_pos(fc, cluster, cache_index, off);
+    }
     return (int)done;
 }
 
