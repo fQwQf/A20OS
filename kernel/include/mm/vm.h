@@ -343,11 +343,14 @@ typedef struct mm_struct {
     uint32_t arch_asid;      /* nonzero tagged user address-space id */
     uint8_t tlb_pending;     /* transaction cleared/replaced at least one PTE */
     uint8_t usercopy_flags;  /* MM_UC_* conservative VMA summary */
-    uint8_t _pad_tlb[2];
+    uint8_t tlb_inflight;    /* 1 while a tlb_lock transaction is active */
+    uint8_t tlb_bypass_active; /* mm->lock-owned absent-range bypass active */
     uint64_t tlb_generation;
     uint64_t tlb_cpu_generation[CONFIG_NR_CPUS];
     vaddr_t tlb_start;
     vaddr_t tlb_end;
+    vaddr_t tlb_bypass_start;
+    vaddr_t tlb_bypass_end;
     /* The address space.  Ordered by start, non-overlapping; one record per
      * mmap, whatever backs it. */
     mm_seg_t *mmap;
@@ -763,6 +766,7 @@ int     mm_demote_huge_page(mm_struct_t *mm, vaddr_t addr);
  */
 void mm_tlb_invalidate_begin(mm_struct_t *mm);
 void mm_tlb_invalidate_finish(mm_struct_t *mm);
+void mm_tlb_invalidate_range(mm_struct_t *mm, vaddr_t addr, size_t size);
 void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr);
 void mm_tlb_note_change(mm_struct_t *mm, vaddr_t addr, size_t size);
 /* MM lock and TLB transaction required; unused records drain at finish. */

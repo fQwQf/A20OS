@@ -37,6 +37,7 @@
 //! decisions above are not.
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -362,14 +363,14 @@ pub unsafe extern "C" fn a20_munmap_rust(mm: *mut c_void, addr: usize, len: usiz
     // segment cannot be unmapped, and a sealed record refuses the operation
     // before a single page is handed back.
 
-    let mut buf = [Entry::default(); ENTRIES];
-    let n = unsafe { a20_munmap_collect(mm, addr, end, buf.as_mut_ptr(), ENTRIES) };
+    let mut buf = MaybeUninit::<[Entry; ENTRIES]>::uninit();
+    let n = unsafe { a20_munmap_collect(mm, addr, end, buf.as_mut_ptr() as *mut Entry, ENTRIES) };
     if n >= 0 {
         // The bridge contract caps the count at `ENTRIES`; taking the slice by
         // pointer keeps the bound check (and its panic path) out of a module
         // that has no unwinder.
         let n = (n as usize).min(ENTRIES);
-        let entries = unsafe { core::slice::from_raw_parts(buf.as_ptr(), n) };
+        let entries = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const Entry, n) };
         // Validate every covered record before releasing anything.
         for e in entries {
             if e.vm_flags & VM_SYSV_SHM != 0 && (addr > e.start || end < e.end) {

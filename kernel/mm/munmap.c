@@ -74,7 +74,7 @@ static uintptr_t mm_munmap_retire_run(mm_struct_t *mm, vaddr_t va, vaddr_t vend)
         if (pte_is_swap(entry))
             break;
 #endif
-        if (MM_ST_GET_CLASS(mm_pt_peek(table, 0, idx)) == MM_ST_ANON_VIRT)
+        if (MM_ST_GET_CLASS(meta->cls[idx]) == MM_ST_ANON_VIRT)
             mm_pt_note_absent(table, 0, idx);
     }
     mm_pt_node_unlock(table);
@@ -758,8 +758,116 @@ vaddr_t mm_brk_locked(mm_struct_t *mm, vaddr_t newbrk) {
 #endif
 }
 
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+static int mm_munmap_retire_absent_locked(mm_struct_t *mm, vaddr_t va,
+                                          vaddr_t end)
+{
+    size_t pt_span = (size_t)PAGE_SIZE << ARCH_PT_BITS;
+    while (va < end) {
+        pte_t *table = mm->pgdir;
+        int absent_upper = 0;
+        for (int level = ARCH_PT_ROOT_LEVEL; level >= 1; level--) {
+            pte_t e = table[arch_pt_vpn(va, level)];
+            if (!(e & PTE_V)) {
+                size_t sz = (size_t)PAGE_SIZE << (ARCH_PT_BITS * level);
+                vaddr_t next = (va & ~(vaddr_t)(sz - 1)) + (vaddr_t)sz;
+                va = (next > va && next < end) ? next : end;
+                absent_upper = 1;
+                break;
+            }
+            if (arch_pte_is_leaf(e))
+                return 0;
+            table = arch_pte_to_ptr(e);
+        }
+        if (absent_upper)
+            continue;
+        vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
+        if (pt_end > va && pt_end < end)
+            return 0;
+        pt_meta_t *meta = mm_pt_meta(table);
+        if (!meta || meta->level != 0)
+            return 0;
+        mm_pt_node_lock(table);
+        for (vaddr_t cur = va; cur < end; cur += PAGE_SIZE) {
+            pte_t entry = table[arch_pt_vpn(cur, 0)];
+#ifdef CONFIG_SWAP
+            if ((entry & PTE_V) || pte_is_swap(entry)) {
+#else
+            if (entry & PTE_V) {
+#endif
+                mm_pt_node_unlock(table);
+                return 0;
+            }
+        }
+        for (vaddr_t cur = va; cur < end; cur += PAGE_SIZE) {
+            int idx = arch_pt_vpn(cur, 0);
+            if (MM_ST_GET_CLASS(meta->cls[idx]) == MM_ST_ANON_VIRT)
+                mm_pt_note_absent(table, 0, idx);
+        }
+        mm_pt_node_unlock(table);
+        va = end;
+    }
+    return 1;
+}
+
+static int mm_munmap_try_absent(mm_struct_t *mm, vaddr_t addr, size_t len,
+                                int *out_rc)
+{
+    if (!mm->pgdir || (addr & (PAGE_SIZE - 1)) || addr >= USER_VA_LIMIT)
+        return 0;
+    vaddr_t limit = (vaddr_t)-1;
+    if (len > limit - (PAGE_SIZE - 1))
+        return 0;
+    size_t aligned = ROUND_UP(len, PAGE_SIZE);
+    if (!aligned) {
+        *out_rc = 0;
+        return 1;
+    }
+    if ((vaddr_t)aligned > limit - addr || addr + aligned > USER_VA_LIMIT ||
+        __atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE))
+        return 0;
+
+    vaddr_t end = addr + aligned;
+    uint64_t flags = spin_lock_irqsave(&mm->lock);
+    if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE)) {
+        spin_unlock_irqrestore(&mm->lock, flags);
+        return 0;
+    }
+    int has_vma = 0;
+    for (mm_seg_t *v = mm_first_vma_ending_after(mm, addr); v && v->start < end;
+         v = v->next) {
+        has_vma = 1;
+        if ((v->vm_flags & VM_SEALED) ||
+            ((v->vm_flags & VM_SYSV_SHM) && (addr > v->start || end < v->end)) ||
+            (v->start < addr && v->end > end)) {
+            spin_unlock_irqrestore(&mm->lock, flags);
+            return 0;
+        }
+    }
+    if (!has_vma) {
+        spin_unlock_irqrestore(&mm->lock, flags);
+        *out_rc = 0;
+        return 1;
+    }
+    if (!mm_munmap_retire_absent_locked(mm, addr, end)) {
+        spin_unlock_irqrestore(&mm->lock, flags);
+        return 0;
+    }
+    int r = mm_munmap_locked(mm, addr, len);
+    spin_unlock_irqrestore(&mm->lock, flags);
+    mm_vma_flush_deferred(mm);
+    *out_rc = r;
+    return 1;
+}
+#endif
+
 int mm_munmap(mm_struct_t *mm, vaddr_t addr, size_t len) {
     if (!mm) return -EINVAL;
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    int fast_rc = 0;
+    if (mm_munmap_try_absent(mm, addr, len, &fast_rc))
+        return fast_rc;
+#endif
     mm_tlb_invalidate_begin(mm);
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     int r = mm_munmap_locked(mm, addr, len);
@@ -771,6 +879,18 @@ int mm_munmap(mm_struct_t *mm, vaddr_t addr, size_t len) {
 vaddr_t mm_brk(mm_struct_t *mm, vaddr_t newbrk)
 {
     if (!mm) return 0;
+    if (!__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE)) {
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        if (!__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) &&
+            (!newbrk || newbrk >= mm->brk || newbrk < mm->start_brk ||
+             newbrk > USER_VA_LIMIT)) {
+            vaddr_t r = mm_brk_locked(mm, newbrk);
+            spin_unlock_irqrestore(&mm->lock, flags);
+            mm_vma_flush_deferred(mm);
+            return r;
+        }
+        spin_unlock_irqrestore(&mm->lock, flags);
+    }
     mm_tlb_invalidate_begin(mm);
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     vaddr_t r = mm_brk_locked(mm, newbrk);

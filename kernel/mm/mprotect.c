@@ -375,7 +375,7 @@ int a20_mprotect_demote_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
 {
     mm_struct_t *mm = mm_ptr;
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-    if (!__atomic_load_n(&mm_huge_install_count, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE))
         return 0;
     vaddr_t va = (vaddr_t)addr, vend = (vaddr_t)end;
     while (va < vend) {
@@ -407,7 +407,7 @@ int a20_mprotect_demote_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
     }
     return 0;
 #elif !defined(CONFIG_NOMMU)
-    if (!__atomic_load_n(&mm_huge_install_count, __ATOMIC_RELAXED))
+    if (!__atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE))
         return 0;
     vaddr_t va = (vaddr_t)addr, vend = (vaddr_t)end;
     while (va < vend) {
@@ -496,12 +496,16 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
 
     vaddr_t dirty_lo = 0, dirty_hi = 0;
     vaddr_t cur = va;
+    pt_meta_t *meta = mm_pt_meta(table);
     mm_pt_node_lock(table);
+    if (meta)
+        meta->fork_file_clean = 0;
     for (; cur < limit; cur += PAGE_SIZE) {
         int idx = arch_pt_vpn(cur, 0);
         pte_t entry = table[idx];
         if (!(entry & PTE_V)) {
-            (void)mm_pt_refresh_leaf_prot(table, idx, (pte_t)ptef);
+            if (meta && MM_ST_GET_CLASS(meta->cls[idx]) != MM_ST_INVALID)
+                (void)mm_pt_refresh_leaf_prot(table, idx, (pte_t)ptef);
             continue;
         }
         if (need_scalar)
@@ -544,9 +548,98 @@ int mm_mprotect_locked(mm_struct_t *mm, vaddr_t addr, size_t len,
     return a20_mprotect_locked_rust(mm, addr, len, prot);
 }
 
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+static int mm_mprotect_range_absent_locked(mm_struct_t *mm, vaddr_t va,
+                                           vaddr_t vend)
+{
+    size_t pt_span = (size_t)PAGE_SIZE << ARCH_PT_BITS;
+    while (va < vend) {
+        pte_t *table = mm->pgdir;
+        int absent_upper = 0;
+        for (int level = ARCH_PT_ROOT_LEVEL; level >= 1; level--) {
+            pte_t e = table[arch_pt_vpn(va, level)];
+            if (!(e & PTE_V)) {
+                size_t sz = (size_t)PAGE_SIZE << (ARCH_PT_BITS * level);
+                vaddr_t next = (va & ~(vaddr_t)(sz - 1)) + (vaddr_t)sz;
+                va = (next > va && next < vend) ? next : vend;
+                absent_upper = 1;
+                break;
+            }
+            if (arch_pte_is_leaf(e))
+                return 0;
+            table = arch_pte_to_ptr(e);
+        }
+        if (absent_upper)
+            continue;
+        vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
+        vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
+        mm_pt_node_lock(table);
+        for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
+            if (table[arch_pt_vpn(cur, 0)] & PTE_V) {
+                mm_pt_node_unlock(table);
+                return 0;
+            }
+        }
+        mm_pt_node_unlock(table);
+        va = limit;
+    }
+    return 1;
+}
+
+static int mm_mprotect_try_absent(mm_struct_t *mm, vaddr_t addr, size_t len,
+                                  int prot, int *out_rc)
+{
+    if (!mm->pgdir || !len || (addr & (PAGE_SIZE - 1)) || addr >= USER_VA_LIMIT)
+        return 0;
+    vaddr_t limit = (vaddr_t)-1;
+    if (len > limit - (PAGE_SIZE - 1))
+        return 0;
+    size_t aligned = ROUND_UP(len, PAGE_SIZE);
+    if ((vaddr_t)aligned > limit - addr || addr + aligned > USER_VA_LIMIT)
+        return 0;
+    if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE))
+        return 0;
+    if ((prot & PROT_WRITE) &&
+        (__atomic_load_n(&mm->usercopy_flags, __ATOMIC_ACQUIRE) &
+         MM_UC_HAS_SHARED_FILE))
+        return 0;
+
+    uint64_t flags = spin_lock_irqsave(&mm->lock);
+    if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&mm->had_huge_mapping, __ATOMIC_ACQUIRE) ||
+        ((prot & PROT_WRITE) && (mm->usercopy_flags & MM_UC_HAS_SHARED_FILE)) ||
+        !mm_mprotect_range_absent_locked(mm, addr, addr + aligned)) {
+        spin_unlock_irqrestore(&mm->lock, flags);
+        return 0;
+    }
+    mm->tlb_bypass_active = 1;
+    mm->tlb_bypass_start = 0;
+    mm->tlb_bypass_end = 0;
+    int r = mm_mprotect_locked(mm, addr, len, prot);
+    vaddr_t race_lo = mm->tlb_bypass_start;
+    vaddr_t race_hi = mm->tlb_bypass_end;
+    mm->tlb_bypass_active = 0;
+    mm->tlb_bypass_start = 0;
+    mm->tlb_bypass_end = 0;
+    spin_unlock_irqrestore(&mm->lock, flags);
+    if (race_hi > race_lo)
+        mm_tlb_invalidate_range(mm, race_lo, (size_t)(race_hi - race_lo));
+    else
+        mm_vma_flush_deferred(mm);
+    *out_rc = r;
+    return 1;
+}
+#endif
+
 int mm_mprotect(mm_struct_t *mm, vaddr_t addr, size_t len, int prot)
 {
     if (!mm) return -EINVAL;
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    int fast_rc = 0;
+    if (mm_mprotect_try_absent(mm, addr, len, prot, &fast_rc))
+        return fast_rc;
+#endif
     int write_guard = 0;
 retry_mprotect:
     if ((prot & PROT_WRITE) && !write_guard &&

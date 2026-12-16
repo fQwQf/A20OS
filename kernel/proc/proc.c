@@ -1118,12 +1118,7 @@ vaddr_t proc_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, long of
 int proc_munmap(vaddr_t addr, size_t len) {
     task_t *t = proc_current();
     if (!t || !t->mm) return -1;
-    mm_tlb_invalidate_begin(t->mm);
-    uint64_t lock_flags = spin_lock_irqsave(&t->mm->lock);
-    int ret = mm_munmap_locked(t->mm, addr, len);
-    spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-    mm_tlb_invalidate_finish(t->mm);
-    return ret;
+    return mm_munmap(t->mm, addr, len);
 }
 
 void proc_dump(void) {
