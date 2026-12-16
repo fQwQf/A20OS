@@ -118,6 +118,10 @@ void proc_switch_out_finish_pending(void)
     unsigned cpu = cpu_current_id();
     if (cpu >= CONFIG_NR_CPUS)
         return;
+    /* Only this CPU populates g_cpu_switching_out[cpu] (with IRQs masked in
+     * context_switch_locked). Skip the spinlock when no predecessor is pending. */
+    if (!__atomic_load_n(&g_cpu_switching_out[cpu], __ATOMIC_ACQUIRE))
+        return;
 
     uint64_t sf = spin_lock_irqsave(&g_cpu_switch_out[cpu]);
     task_t *pending =
@@ -232,6 +236,8 @@ void proc_switch_complete(void)
 {
     unsigned cpu = cpu_current_id();
     if (cpu >= CONFIG_NR_CPUS)
+        return;
+    if (!__atomic_load_n(&g_cpu_switching_out[cpu], __ATOMIC_ACQUIRE))
         return;
 
     uint64_t sf = spin_lock_irqsave(&g_cpu_switch_out[cpu]);
