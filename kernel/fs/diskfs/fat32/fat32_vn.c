@@ -588,10 +588,11 @@ int fat32_vn_readpage(vnode_t *vn, uint64_t index,
     if (fp->is_dir)
         return -EISDIR;
 
-    memset(data, 0, len);
     uint64_t off = index * PAGE_SIZE;
-    if (off >= fp->file_size)
+    if (off >= fp->file_size) {
+        memset(data, 0, len);
         return 0;
+    }
     size_t n = fp->file_size - (size_t)off;
     if (n > len)
         n = len;
@@ -610,6 +611,8 @@ int fat32_vn_readpage(vnode_t *vn, uint64_t index,
     local.offset = (size_t)off;
     local.priv = &fc;
     int r = fat32_fread(&local, (char *)data, n);
+    if (r >= 0 && (size_t)r < len)
+        memset((uint8_t *)data + (size_t)r, 0, len - (size_t)r);
     return r;
 }
 

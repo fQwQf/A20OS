@@ -1436,16 +1436,20 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
     page_cache_join_readahead(vf, window[0]);
 
     /* Read-only private mappings may populate a forward window. Canonical
-     * cache frames remain COW; eager-copy architectures retain private copies. */
-    if (fault_around && vf->vnode->ops->readpages && vma_end > page_va) {
+     * cache frames remain COW; eager-copy architectures retain private copies.
+     * Resident-only neighbour installation works on every page-cache filesystem
+     * even when the backend does not expose batched readpages(). */
+    bool has_readpages = vf->vnode->ops->readpages != NULL;
+    if (fault_around && (has_readpages || page_cache_is_uptodate(window[0])) &&
+        vma_end > page_va) {
         uint64_t vma_pages = (vma_end - page_va) / PAGE_SIZE;
         uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
         uint64_t limit = vma_pages < file_pages ? vma_pages : file_pages;
         if (limit > (uint64_t)fault_around)
             limit = (uint64_t)fault_around;
-        /* A cache hit can install neighbouring resident PTEs immediately.
-         * Leave cold neighbours to the reader or its readahead worker. */
-        bool resident_only = page_cache_is_uptodate(window[0]);
+        /* A cache hit (or single-page backend) installs neighbouring resident
+         * PTEs immediately without expanding cold I/O windows. */
+        bool resident_only = !has_readpages || page_cache_is_uptodate(window[0]);
         for (uint64_t i = 1; i < limit; i++) {
             page_cache_page_t *ahead = page_cache_get(
                 vf->vnode, file_pos / PAGE_SIZE + i,
