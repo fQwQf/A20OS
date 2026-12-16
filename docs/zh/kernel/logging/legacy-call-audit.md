@@ -136,21 +136,21 @@
 - `kernel/core/trap.c:552` · `kerr` · `" [CONTENT] sepc=0x%lx pa=0x%lx first=0x%08x\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
 - `kernel/core/trap.c:559` · `kerr` · `" insn@sepc=0x%08x\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
 - `kernel/core/trap.c:570` · `kerr` · `"TRAP EXCEPTION: scause=0x%lx code=%lu sepc=0x%lx stval=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:670` · `kerr` · `"\n========== KERNEL PAGE FAULT ==========\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:671` · `kerr` · `"Kernel failed to access user address. code=%lu\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:672` · `kerr` · `"pid=%d sepc(ERA)=0x%lx stval(BADV)=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:683` · `kerr` · `"\n========== KERNEL OOPS ==========\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:684` · `kerr` · `"Kernel Address Error: code=%lu\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:685` · `kerr` · `"Faulting PC (ERA): 0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:686` · `kerr` · `"Fault Address (BADV): 0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:689` · `kerr` · `"AArch64 ESR_EL1=0x%lx (EC=0x%lx ISS=0x%lx)\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:692` · `kerr` · `"Current Task: pid=%d name=%s\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:695` · `kerr` · `"=================================\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:700` · `kerr` · `"\n========== KERNEL OOPS ==========\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:701` · `kerr` · `"Kernel Illegal Instruction at sepc=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:703` · `kerr` · `"AArch64 ESR_EL1=0x%lx (EC=0x%lx ISS=0x%lx), FAR_EL1=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:713` · `kerr` · `"KERNEL TRAP: scause=0x%lx sepc=0x%lx stval=0x%lx code=%lu\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
-- `kernel/core/trap.c:715` · `kerr` · `"[KTRAP] pid=%d name=%s ra=0x%lx a0=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:661` · `kerr` · `"\n========== KERNEL PAGE FAULT ==========\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:662` · `kerr` · `"Kernel failed to access user address. code=%lu\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:663` · `kerr` · `"pid=%d sepc(ERA)=0x%lx stval(BADV)=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:674` · `kerr` · `"\n========== KERNEL OOPS ==========\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:675` · `kerr` · `"Kernel Address Error: code=%lu\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:676` · `kerr` · `"Faulting PC (ERA): 0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:677` · `kerr` · `"Fault Address (BADV): 0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:680` · `kerr` · `"AArch64 ESR_EL1=0x%lx (EC=0x%lx ISS=0x%lx)\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:683` · `kerr` · `"Current Task: pid=%d name=%s\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:686` · `kerr` · `"=================================\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:691` · `kerr` · `"\n========== KERNEL OOPS ==========\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:692` · `kerr` · `"Kernel Illegal Instruction at sepc=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:694` · `kerr` · `"AArch64 ESR_EL1=0x%lx (EC=0x%lx ISS=0x%lx), FAR_EL1=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:704` · `kerr` · `"KERNEL TRAP: scause=0x%lx sepc=0x%lx stval=0x%lx code=%lu\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
+- `kernel/core/trap.c:706` · `kerr` · `"[KTRAP] pid=%d name=%s ra=0x%lx a0=0x%lx\n"`。异常上下文的寄存器、回溯和页表转储。和 trap 的直出摘要一起保留。
 - `kernel/core/ubsan.c:109` · `kerr` · `"UBSAN: %s at %s:%u\n"`。UBSan 失败报告，保持故障处理路径。
 - `kernel/core/ubsan.c:119` · `kerr` · `"UBSAN: type '%s'\n"`。UBSan 类型元数据转储，保持故障处理路径。
 - `kernel/core/ubsan.c:175` · `kerr` · `"UBSAN: type-mismatch at %s:%u (ptr=%p alignment=%u kind=%u)\n"`。UBSan 类型不匹配报告，保持故障处理路径。

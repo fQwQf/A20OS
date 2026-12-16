@@ -30,6 +30,7 @@ const ETIMEDOUT: i32 = 110;
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
 const ENOSPC: i32 = 28;
+#[cfg(test)]
 const EMFILE: i32 = 24;
 const EBUSY: i32 = 16;
 
@@ -185,6 +186,84 @@ unsafe fn mq_reclaim(context: *mut c_void, queue: *mut MqQueue) {
     unsafe { a20_posix_mq_queue_reset(context, queue) };
 }
 
+unsafe fn mq_find_live(
+    queues: *mut MqQueue,
+    count: usize,
+    namespace: u64,
+    name: *const u8,
+) -> *mut MqQueue {
+    for index in 0..count {
+        let candidate = unsafe { queues.add(index) };
+        if unsafe {
+            (*candidate).used != 0
+                && (*candidate).unlinked == 0
+                && (*candidate).namespace_ino == namespace
+                && name_matches(&(*candidate).name, name)
+        } {
+            return candidate;
+        }
+    }
+    core::ptr::null_mut()
+}
+
+unsafe fn mq_unlink_locked(context: *mut c_void, queue: *mut MqQueue) {
+    unsafe {
+        (*queue).unlinked = 1;
+        (*queue).name = [0; MQ_NAME_MAX];
+        a20_posix_mq_wake(context, queue, true);
+        a20_posix_mq_wake(context, queue, false);
+        if (*queue).refcount <= 0 {
+            mq_reclaim(context, queue);
+        }
+    }
+}
+
+unsafe fn mq_create_slot(
+    queues: *mut MqQueue,
+    count: usize,
+    context: *mut c_void,
+    namespace: u64,
+    name: *const u8,
+    mode: i32,
+    attr: *const MqAttr,
+) -> *mut MqQueue {
+    let queue = (0..count)
+        .map(|index| unsafe { queues.add(index) })
+        .find(|candidate| unsafe { (**candidate).used == 0 })
+        .unwrap_or(core::ptr::null_mut());
+    if queue.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        a20_posix_mq_queue_reset(context, queue);
+        (*queue).used = 1;
+        (*queue).namespace_ino = namespace;
+        for index in 0..(MQ_NAME_MAX - 1) {
+            let byte = *name.add(index);
+            (*queue).name[index] = byte;
+            if byte == 0 {
+                break;
+            }
+        }
+        (*queue).name[MQ_NAME_MAX - 1] = 0;
+        let attr = if attr.is_null() { None } else { Some(core::ptr::read_unaligned(attr)) };
+        (*queue).mq_maxmsg = attr.map(|a| a.mq_maxmsg).filter(|v| *v > 0).unwrap_or(DEFAULT_MAXMSG);
+        (*queue).mq_msgsize = attr
+            .map(|a| a.mq_msgsize)
+            .filter(|v| *v > 0 && *v <= MAX_MSGSIZE)
+            .unwrap_or(DEFAULT_MSGSIZE);
+        (*queue).mq_curmsgs = 0;
+        (*queue).head = core::ptr::null_mut();
+        (*queue).tail = core::ptr::null_mut();
+        let (mut uid, mut gid) = (0u32, 0u32);
+        a20_posix_mq_creds(&mut uid, &mut gid);
+        (*queue).uid = uid;
+        (*queue).gid = gid;
+        (*queue).mode = (mode as u32) & 0o777;
+    }
+    queue
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn a20_posix_mq_open_txn(
     queues: *mut MqQueue,
@@ -200,75 +279,44 @@ pub unsafe extern "C" fn a20_posix_mq_open_txn(
     if unsafe { *name } == 0 { return -EINVAL; }
     let flags = unsafe { a20_posix_mq_txn_lock(context) };
     let namespace = unsafe { a20_posix_mq_namespace(context) };
-    let mut queue = core::ptr::null_mut();
-    for index in 0..count {
-        let candidate = unsafe { queues.add(index) };
-        if unsafe { (*candidate).used != 0 && (*candidate).unlinked == 0 && (*candidate).namespace_ino == namespace && name_matches(&(*candidate).name, name) } {
-            queue = candidate;
-            break;
-        }
-    }
-    if !queue.is_null() && oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
-        unsafe { a20_posix_mq_txn_unlock(context, flags) };
-        return -EEXIST;
-    }
+    let mut queue = unsafe { mq_find_live(queues, count, namespace, name) };
+    let mut created = false;
     if !queue.is_null() {
-        /* Opening an existing queue exercises the access mode in oflag. */
+        if oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
+            unsafe { a20_posix_mq_txn_unlock(context, flags) };
+            return -EEXIST;
+        }
         let acc = oflag & 3;
-        let need_read = acc == 0 || acc == 2;
-        let need_write = acc == 1 || acc == 2;
-        if (need_read && !unsafe { mq_may(&*queue, false, false) })
-            || (need_write && !unsafe { mq_may(&*queue, true, false) }) {
+        if ((acc == 0 || acc == 2) && !unsafe { mq_may(&*queue, false, false) })
+            || ((acc == 1 || acc == 2) && !unsafe { mq_may(&*queue, true, false) })
+        {
             unsafe { a20_posix_mq_txn_unlock(context, flags) };
             return -EACCES;
         }
-    }
-    let mut created = false;
-    if queue.is_null() {
+    } else {
         if oflag & O_CREAT == 0 {
             unsafe { a20_posix_mq_txn_unlock(context, flags) };
             return -ENOENT;
         }
-        queue = (0..count).map(|index| unsafe { queues.add(index) }).find(|candidate| unsafe { (**candidate).used == 0 }).unwrap_or(core::ptr::null_mut());
+        queue = unsafe { mq_create_slot(queues, count, context, namespace, name, mode, attr) };
         if queue.is_null() {
             unsafe { a20_posix_mq_txn_unlock(context, flags) };
             return -ENOSPC;
         }
-        unsafe { a20_posix_mq_queue_reset(context, queue) };
-        unsafe {
-            (*queue).used = 1;
-            (*queue).namespace_ino = namespace;
-            let mut index = 0;
-            while index + 1 < MQ_NAME_MAX {
-                let byte = *name.add(index);
-                (*queue).name[index] = byte;
-                if byte == 0 { break; }
-                index += 1;
-            }
-            (*queue).name[MQ_NAME_MAX - 1] = 0;
-            let attr = if attr.is_null() { None } else { Some(core::ptr::read_unaligned(attr)) };
-            (*queue).mq_maxmsg = attr.map(|a| a.mq_maxmsg).filter(|v| *v > 0).unwrap_or(DEFAULT_MAXMSG);
-            (*queue).mq_msgsize = attr.map(|a| a.mq_msgsize).filter(|v| *v > 0 && *v <= MAX_MSGSIZE).unwrap_or(DEFAULT_MSGSIZE);
-            (*queue).mq_curmsgs = 0;
-            (*queue).head = core::ptr::null_mut();
-            (*queue).tail = core::ptr::null_mut();
-            let mut uid = 0u32;
-            let mut gid = 0u32;
-            a20_posix_mq_creds(&mut uid, &mut gid);
-            (*queue).uid = uid;
-            (*queue).gid = gid;
-            (*queue).mode = (mode as u32) & 0o777;
-        }
         created = true;
     }
-    let mqd = unsafe { a20_posix_mq_desc_install(
-        context, queue, ((oflag & MQ_O_NONBLOCK as i32) != 0) as i32,
-        oflag & 3,
-    ) };
+    let mqd = unsafe {
+        a20_posix_mq_desc_install(
+            context,
+            queue,
+            i32::from((oflag & MQ_O_NONBLOCK as i32) != 0),
+            oflag & 3,
+        )
+    };
     if mqd < 0 {
         if created { unsafe { a20_posix_mq_queue_reset(context, queue) }; }
         unsafe { a20_posix_mq_txn_unlock(context, flags) };
-        return if mqd == -EMFILE { -EMFILE } else { mqd };
+        return mqd;
     }
     unsafe { (*queue).refcount += 1 };
     unsafe { a20_posix_mq_txn_unlock(context, flags) };
@@ -286,26 +334,16 @@ pub unsafe extern "C" fn a20_posix_mq_unlink_txn(
     if unsafe { *name } == b'/' { name = unsafe { name.add(1) }; }
     let flags = unsafe { a20_posix_mq_txn_lock(context) };
     let namespace = unsafe { a20_posix_mq_namespace(context) };
-    let mut queue = core::ptr::null_mut();
-    for index in 0..count {
-        let candidate = unsafe { queues.add(index) };
-        if unsafe { (*candidate).used != 0 && (*candidate).unlinked == 0 && (*candidate).namespace_ino == namespace && name_matches(&(*candidate).name, name) } {
-            queue = candidate;
-            break;
-        }
+    let queue = unsafe { mq_find_live(queues, count, namespace, name) };
+    if queue.is_null() {
+        unsafe { a20_posix_mq_txn_unlock(context, flags) };
+        return -ENOENT;
     }
-    if queue.is_null() { unsafe { a20_posix_mq_txn_unlock(context, flags) }; return -ENOENT; }
     if !unsafe { mq_may(&*queue, true, true) } {
         unsafe { a20_posix_mq_txn_unlock(context, flags) };
         return -EPERM;
     }
-    unsafe {
-        (*queue).unlinked = 1;
-        (*queue).name = [0; MQ_NAME_MAX];
-        a20_posix_mq_wake(context, queue, true);
-        a20_posix_mq_wake(context, queue, false);
-        if (*queue).refcount <= 0 { mq_reclaim(context, queue); }
-    }
+    unsafe { mq_unlink_locked(context, queue) };
     unsafe { a20_posix_mq_txn_unlock(context, flags) };
     0
 }
@@ -396,19 +434,84 @@ pub unsafe extern "C" fn a20_posix_mq_namespace_destroy_txn(
     for index in 0..count {
         let queue = unsafe { queues.add(index) };
         if unsafe { (*queue).used == 0 || (*queue).namespace_ino != ino } { continue; }
-        unsafe {
-            (*queue).unlinked = 1;
-            (*queue).name = [0; MQ_NAME_MAX];
-            a20_posix_mq_wake(context, queue, true);
-            a20_posix_mq_wake(context, queue, false);
-            if (*queue).refcount <= 0 { mq_reclaim(context, queue); }
-        }
+        unsafe { mq_unlink_locked(context, queue) };
     }
     unsafe { a20_posix_mq_txn_unlock(context, flags) };
 }
 
-unsafe fn mq_message_free(context: *mut c_void, message: *mut MqMessage) {
-    unsafe { a20_posix_mq_message_free(context, message) };
+unsafe fn mq_enqueue_locked(
+    context: *mut c_void,
+    queue: *mut MqQueue,
+    node: *mut MqMessage,
+) -> (i32, u64) {
+    let current = unsafe { &mut *queue };
+    let was_empty = current.mq_curmsgs == 0;
+    let mut link = &mut current.head;
+    while unsafe { !(*link).is_null() && (**link).prio >= (*node).prio } {
+        link = unsafe { &mut (**link).next };
+    }
+    unsafe {
+        (*node).next = *link;
+        *link = node;
+        if (*node).next.is_null() {
+            current.tail = node;
+        }
+    }
+    current.mq_curmsgs += 1;
+    let notify_pid = if was_empty && current.notify_pending == 0 {
+        current.notify_pid
+    } else {
+        0
+    };
+    let notify_sig = current.notify_sig;
+    if notify_pid != 0 {
+        current.notify_pending = 1;
+        current.notify_pid = 0;
+        current.notify_sig = 0;
+    }
+    unsafe { a20_posix_mq_wake(context, queue, false) };
+    (notify_pid, notify_sig)
+}
+
+unsafe fn mq_wait_step(
+    context: *mut c_void,
+    queue: *mut MqQueue,
+    flags: u64,
+    mqd: i32,
+    deadline: u64,
+    send: bool,
+) -> i32 {
+    if unsafe { a20_posix_mq_desc_nonblock(context, mqd) } != 0 {
+        unsafe { a20_posix_mq_txn_unlock(context, flags) };
+        return -EAGAIN;
+    }
+    if deadline != 0 && unsafe { a20_posix_mq_txn_now(context) } >= deadline {
+        unsafe { a20_posix_mq_txn_unlock(context, flags) };
+        return -ETIMEDOUT;
+    }
+    unsafe { a20_posix_mq_txn_unlock(context, flags) };
+    let waiter = unsafe { a20_posix_mq_wait_prepare(context, deadline) };
+    if waiter.is_null() {
+        return -EAGAIN;
+    }
+    let flags = unsafe { a20_posix_mq_txn_lock(context) };
+    let current = unsafe { &*queue };
+    let ready = current.used == 0
+        || if send { current.mq_curmsgs < current.mq_maxmsg } else { !current.head.is_null() };
+    if ready {
+        unsafe { a20_posix_mq_txn_unlock(context, flags) };
+        let _ = unsafe { a20_posix_mq_wait_finish(waiter, false, false) };
+        return 1;
+    }
+    let linked = unsafe { a20_posix_mq_wait_link(context, waiter, queue, send) };
+    unsafe { a20_posix_mq_txn_unlock(context, flags) };
+    if unsafe { a20_posix_mq_wait_finish(waiter, linked, true) } {
+        return -EINTR;
+    }
+    if deadline != 0 && unsafe { a20_posix_mq_txn_now(context) } >= deadline {
+        return -ETIMEDOUT;
+    }
+    1
 }
 
 #[no_mangle]
@@ -420,101 +523,32 @@ pub unsafe extern "C" fn a20_posix_mq_send_txn(
     prio: u32,
     deadline: u64,
 ) -> i32 {
-    if prio >= MQ_PRIO_MAX {
-        return -EINVAL;
-    }
+    if prio >= MQ_PRIO_MAX { return -EINVAL; }
     let queue = unsafe { a20_posix_mq_desc_get(context, mqd) };
-    if queue.is_null() {
-        return -EBADF;
-    }
-    /* The descriptor's open mode, not the queue's permission bits, decides
-     * which operations this handle may perform.  O_WRONLY (1) and O_RDWR (2)
-     * permit mq_send; O_RDONLY does not. */
+    if queue.is_null() { return -EBADF; }
     let accmode = unsafe { a20_posix_mq_desc_accmode(context, mqd) };
-    if accmode != 1 && accmode != 2 {
-        return -EBADF;
-    }
+    if accmode != 1 && accmode != 2 { return -EBADF; }
     let node = unsafe { a20_posix_mq_message_alloc(context, msg, msg_len, prio) };
-    if node.is_null() {
-        return -ENOMEM;
-    }
+    if node.is_null() { return -ENOMEM; }
 
     let (notify_pid, notify_sig) = loop {
         let flags = unsafe { a20_posix_mq_txn_lock(context) };
         let current = unsafe { &mut *queue };
-        if current.used == 0 {
+        if current.used == 0 || msg_len > current.mq_msgsize as usize {
+            let err = if current.used == 0 { -EBADF } else { -EMSGSIZE };
             unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            unsafe { mq_message_free(context, node) };
-            return -EBADF;
-        }
-        if msg_len > current.mq_msgsize as usize {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            unsafe { mq_message_free(context, node) };
-            return -EMSGSIZE;
+            unsafe { a20_posix_mq_message_free(context, node) };
+            return err;
         }
         if current.mq_curmsgs < current.mq_maxmsg {
-            let was_empty = current.mq_curmsgs == 0;
-            let mut link = &mut current.head;
-            while unsafe { !(*link).is_null() && (**link).prio >= (*node).prio } {
-                link = unsafe { &mut (**link).next };
-            }
-            unsafe {
-                (*node).next = *link;
-                *link = node;
-                if (*node).next.is_null() {
-                    current.tail = node;
-                }
-            }
-            current.mq_curmsgs += 1;
-            let notify_pid = if was_empty && current.notify_pending == 0 {
-                current.notify_pid
-            } else {
-                0
-            };
-            let notify_sig = current.notify_sig;
-            if notify_pid != 0 {
-                current.notify_pending = 1;
-                current.notify_pid = 0;
-                current.notify_sig = 0;
-            }
-            unsafe { a20_posix_mq_wake(context, queue, false) };
+            let notify = unsafe { mq_enqueue_locked(context, queue, node) };
             unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            break (notify_pid, notify_sig);
+            break notify;
         }
-        if unsafe { a20_posix_mq_desc_nonblock(context, mqd) } != 0 {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            unsafe { mq_message_free(context, node) };
-            return -EAGAIN;
-        }
-        if deadline != 0 && unsafe { a20_posix_mq_txn_now(context) } >= deadline {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            unsafe { mq_message_free(context, node) };
-            return -ETIMEDOUT;
-        }
-
-        unsafe { a20_posix_mq_txn_unlock(context, flags) };
-        let waiter = unsafe { a20_posix_mq_wait_prepare(context, deadline) };
-        if waiter.is_null() {
-            unsafe { mq_message_free(context, node) };
-            return -EAGAIN;
-        }
-        let flags = unsafe { a20_posix_mq_txn_lock(context) };
-        let current = unsafe { &mut *queue };
-        if current.used == 0 || current.mq_curmsgs < current.mq_maxmsg {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            let _ = unsafe { a20_posix_mq_wait_finish(waiter, false, false) };
-            continue;
-        }
-        let linked = unsafe { a20_posix_mq_wait_link(context, waiter, queue, true) };
-        unsafe { a20_posix_mq_txn_unlock(context, flags) };
-        let interrupted = unsafe { a20_posix_mq_wait_finish(waiter, linked, true) };
-        if interrupted {
-            unsafe { mq_message_free(context, node) };
-            return -EINTR;
-        }
-        if deadline != 0 && unsafe { a20_posix_mq_txn_now(context) } >= deadline {
-            unsafe { mq_message_free(context, node) };
-            return -ETIMEDOUT;
+        let step = unsafe { mq_wait_step(context, queue, flags, mqd, deadline, true) };
+        if step < 0 {
+            unsafe { a20_posix_mq_message_free(context, node) };
+            return step;
         }
     };
 
@@ -534,14 +568,9 @@ pub unsafe extern "C" fn a20_posix_mq_receive_txn(
     deadline: u64,
 ) -> i64 {
     let queue = unsafe { a20_posix_mq_desc_get(context, mqd) };
-    if queue.is_null() {
-        return -EBADF as i64;
-    }
-    /* O_RDONLY (0) and O_RDWR (2) permit mq_receive. */
+    if queue.is_null() { return -EBADF as i64; }
     let accmode = unsafe { a20_posix_mq_desc_accmode(context, mqd) };
-    if accmode != 0 && accmode != 2 {
-        return -EBADF as i64;
-    }
+    if accmode != 0 && accmode != 2 { return -EBADF as i64; }
     loop {
         let flags = unsafe { a20_posix_mq_txn_lock(context) };
         let current = unsafe { &mut *queue };
@@ -557,45 +586,17 @@ pub unsafe extern "C" fn a20_posix_mq_receive_txn(
                 return -EMSGSIZE as i64;
             }
             current.head = unsafe { (*node).next };
-            if current.head.is_null() {
-                current.tail = core::ptr::null_mut();
-            }
+            if current.head.is_null() { current.tail = core::ptr::null_mut(); }
             current.mq_curmsgs -= 1;
             unsafe { a20_posix_mq_wake(context, queue, true) };
             unsafe { a20_posix_mq_txn_unlock(context, flags) };
             unsafe { a20_posix_mq_message_copy_out(context, node, msg, msg_len, prio) };
-            unsafe { mq_message_free(context, node) };
+            unsafe { a20_posix_mq_message_free(context, node) };
             return size as i64;
         }
-        if unsafe { a20_posix_mq_desc_nonblock(context, mqd) } != 0 {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            return -EAGAIN as i64;
-        }
-        if deadline != 0 && unsafe { a20_posix_mq_txn_now(context) } >= deadline {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            return -ETIMEDOUT as i64;
-        }
-
-        unsafe { a20_posix_mq_txn_unlock(context, flags) };
-        let waiter = unsafe { a20_posix_mq_wait_prepare(context, deadline) };
-        if waiter.is_null() {
-            return -EAGAIN as i64;
-        }
-        let flags = unsafe { a20_posix_mq_txn_lock(context) };
-        let current = unsafe { &mut *queue };
-        if current.used == 0 || !current.head.is_null() {
-            unsafe { a20_posix_mq_txn_unlock(context, flags) };
-            let _ = unsafe { a20_posix_mq_wait_finish(waiter, false, false) };
-            continue;
-        }
-        let linked = unsafe { a20_posix_mq_wait_link(context, waiter, queue, false) };
-        unsafe { a20_posix_mq_txn_unlock(context, flags) };
-        let interrupted = unsafe { a20_posix_mq_wait_finish(waiter, linked, true) };
-        if interrupted {
-            return -EINTR as i64;
-        }
-        if deadline != 0 && unsafe { a20_posix_mq_txn_now(context) } >= deadline {
-            return -ETIMEDOUT as i64;
+        let step = unsafe { mq_wait_step(context, queue, flags, mqd, deadline, false) };
+        if step < 0 {
+            return step as i64;
         }
     }
 }
@@ -642,50 +643,26 @@ mod tests {
     impl MockMq {
         fn new(queue: &mut MqQueue) -> Self {
             Self {
-                queue,
-                locked: false,
-                now: 0,
+                queue, locked: false, now: 0,
                 descriptors: [queue, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()],
-                nonblock: [0; 4],
-                accmode: [2; 4],
-                desc_calls: 0,
-                prepares: 0,
-                links: 0,
-                finishes: 0,
-                wakes: [0; 2],
-                signals: 0,
-                live_messages: 0,
-                fail_alloc: false,
-                fail_prepare: false,
-                finish_interrupted: false,
-                finish_action: None,
+                nonblock: [0; 4], accmode: [2; 4],
+                desc_calls: 0, prepares: 0, links: 0, finishes: 0,
+                wakes: [0; 2], signals: 0, live_messages: 0,
+                fail_alloc: false, fail_prepare: false,
+                finish_interrupted: false, finish_action: None,
             }
         }
     }
 
-    struct MockWaiter {
-        context: *mut c_void,
-    }
+    struct MockWaiter { context: *mut c_void }
 
     fn empty_queue() -> MqQueue {
         MqQueue {
-            used: 1,
-            namespace_ino: 7,
-            name: [0; MQ_NAME_MAX],
-            mq_flags: 0,
-            mq_maxmsg: 4,
-            mq_msgsize: 64,
-            mq_curmsgs: 0,
-            head: core::ptr::null_mut(),
-            tail: core::ptr::null_mut(),
-            unlinked: 0,
-            refcount: 1,
-            notify_sig: 0,
-            notify_pid: 0,
-            notify_pending: 0,
-            uid: 0,
-            gid: 0,
-            mode: 0o666,
+            used: 1, namespace_ino: 7, name: [0; MQ_NAME_MAX],
+            mq_flags: 0, mq_maxmsg: 4, mq_msgsize: 64, mq_curmsgs: 0,
+            head: core::ptr::null_mut(), tail: core::ptr::null_mut(),
+            unlinked: 0, refcount: 1, notify_sig: 0, notify_pid: 0,
+            notify_pending: 0, uid: 0, gid: 0, mode: 0o666,
             _mechanisms: [0; MECHANISM_WORDS],
         }
     }
@@ -933,35 +910,34 @@ mod tests {
         mock.signals += 1;
     }
 
+    fn send1(ctx: *mut c_void, mqd: i32, byte: u8, prio: u32, deadline: u64) -> i32 {
+        let data = [byte];
+        unsafe { a20_posix_mq_send_txn(ctx, mqd, data.as_ptr().cast(), 1, prio, deadline) }
+    }
+
+    fn recv(ctx: *mut c_void, mqd: i32, out: &mut [u8], prio: *mut u32) -> i64 {
+        unsafe { a20_posix_mq_receive_txn(ctx, mqd, out.as_mut_ptr().cast(), out.len(), prio, 0) }
+    }
+
     #[test]
     fn mq_priority_fifo_receive_and_small_buffer_rollback() {
         let mut queue = empty_queue();
         queue.notify_pid = 44;
         queue.notify_sig = 9;
         let mut mock = MockMq::new(&mut queue);
-        let context = &mut mock as *mut MockMq as *mut c_void;
+        let ctx = &mut mock as *mut MockMq as *mut c_void;
         for (prio, byte) in [(2, b'b'), (5, b'a'), (2, b'c')] {
-            let data = [byte];
-            unsafe {
-                assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, prio, 0), 0);
-            }
+            assert_eq!(send1(ctx, 0, byte, prio, 0), 0);
         }
-        assert_eq!(queue.mq_curmsgs, 3);
-        assert_eq!(queue.notify_pending, 1);
-        assert_eq!(mock.signals, 1);
+        assert_eq!((queue.mq_curmsgs, queue.notify_pending, mock.signals, mock.live_messages), (3, 1, 1, 3));
         assert_eq!((queue.notify_pid, queue.notify_sig), (0, 0));
-        assert_eq!(mock.live_messages, 3);
 
         let mut out = [0u8; 4];
         let mut prio = 0;
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, out.as_mut_ptr().cast(), 0, &mut prio, 0), -EMSGSIZE as i64);
-        }
+        assert_eq!(recv(ctx, 0, &mut out[..0], &mut prio), -EMSGSIZE as i64);
         assert_eq!(queue.mq_curmsgs, 3);
         for (want_prio, want_byte) in [(5, b'a'), (2, b'b'), (2, b'c')] {
-            unsafe {
-                assert_eq!(a20_posix_mq_receive_txn(context, 0, out.as_mut_ptr().cast(), out.len(), &mut prio, 0), 1);
-            }
+            assert_eq!(recv(ctx, 0, &mut out, &mut prio), 1);
             assert_eq!((prio, out[0]), (want_prio, want_byte));
         }
         assert_eq!((queue.mq_curmsgs, mock.live_messages), (0, 0));
@@ -973,29 +949,19 @@ mod tests {
         let mut queue = empty_queue();
         queue.mq_maxmsg = 1;
         let mut mock = MockMq::new(&mut queue);
-        let context = &mut mock as *mut MockMq as *mut c_void;
-        let first = [1u8];
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, first.as_ptr().cast(), 1, 1, 0), 0);
-        }
+        let ctx = &mut mock as *mut MockMq as *mut c_void;
+        assert_eq!(send1(ctx, 0, 1, 1, 0), 0);
         mock.finish_action = Some(FinishAction::MakeSpace);
-        let second = [2u8];
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, second.as_ptr().cast(), 1, 2, 0), 0);
-        }
+        assert_eq!(send1(ctx, 0, 2, 2, 0), 0);
         assert_eq!((mock.prepares, mock.links, mock.live_messages), (1, 1, 1));
 
         let mut out = [0u8; 1];
         let mut prio = 0;
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, out.as_mut_ptr().cast(), 1, &mut prio, 0), 1);
-        }
+        assert_eq!(recv(ctx, 0, &mut out, &mut prio), 1);
         assert_eq!((out[0], prio, mock.live_messages), (2, 2, 0));
 
         mock.finish_action = Some(FinishAction::QueueMessage(7));
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, out.as_mut_ptr().cast(), 1, &mut prio, 0), 1);
-        }
+        assert_eq!(recv(ctx, 0, &mut out, &mut prio), 1);
         assert_eq!((out[0], prio, mock.live_messages), (7, 7, 0));
         assert!(!mock.locked);
     }
@@ -1005,36 +971,24 @@ mod tests {
         let mut queue = empty_queue();
         queue.mq_maxmsg = 1;
         let mut mock = MockMq::new(&mut queue);
-        let context = &mut mock as *mut MockMq as *mut c_void;
+        let ctx = &mut mock as *mut MockMq as *mut c_void;
         let mut data = [1u8];
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), 0);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 0), 0);
         mock.fail_prepare = true;
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), -EAGAIN);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 0), -EAGAIN);
         assert_eq!((mock.live_messages, mock.links), (1, 0));
 
         mock.fail_prepare = false;
         mock.finish_interrupted = true;
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), -EINTR);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 0), -EINTR);
         assert_eq!(mock.live_messages, 1);
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, data.as_mut_ptr().cast(), 1, core::ptr::null_mut(), 0), 1);
-        }
+        assert_eq!(recv(ctx, 0, &mut data, core::ptr::null_mut()), 1);
         assert_eq!(mock.live_messages, 0);
 
         mock.fail_prepare = true;
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, data.as_mut_ptr().cast(), 1, core::ptr::null_mut(), 0), -EAGAIN as i64);
-        }
+        assert_eq!(recv(ctx, 0, &mut data, core::ptr::null_mut()), -EAGAIN as i64);
         mock.fail_prepare = false;
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, data.as_mut_ptr().cast(), 1, core::ptr::null_mut(), 0), -EINTR as i64);
-        }
+        assert_eq!(recv(ctx, 0, &mut data, core::ptr::null_mut()), -EINTR as i64);
         assert!(!mock.locked);
     }
 
@@ -1045,39 +999,27 @@ mod tests {
         queue.mq_flags = MQ_O_NONBLOCK;
         let mut mock = MockMq::new(&mut queue);
         mock.nonblock[0] = 1;
-        let context = &mut mock as *mut MockMq as *mut c_void;
+        let ctx = &mut mock as *mut MockMq as *mut c_void;
         let mut data = [1u8];
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 32, 0), -EINVAL);
-            assert_eq!(mock.desc_calls, 0);
-        }
+        assert_eq!(send1(ctx, 0, 1, 32, 0), -EINVAL);
+        assert_eq!(mock.desc_calls, 0);
         mock.fail_alloc = true;
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), -ENOMEM);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 0), -ENOMEM);
         mock.fail_alloc = false;
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), 0);
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), -EAGAIN);
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, data.as_mut_ptr().cast(), 0, core::ptr::null_mut(), 0), -EMSGSIZE as i64);
-        }
-        unsafe {
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, data.as_mut_ptr().cast(), 1, core::ptr::null_mut(), 0), 1);
-            assert_eq!(a20_posix_mq_receive_txn(context, 0, data.as_mut_ptr().cast(), 1, core::ptr::null_mut(), 0), -EAGAIN as i64);
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), 0);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 0), 0);
+        assert_eq!(send1(ctx, 0, 1, 1, 0), -EAGAIN);
+        assert_eq!(recv(ctx, 0, &mut data[..0], core::ptr::null_mut()), -EMSGSIZE as i64);
+        assert_eq!(recv(ctx, 0, &mut data, core::ptr::null_mut()), 1);
+        assert_eq!(recv(ctx, 0, &mut data, core::ptr::null_mut()), -EAGAIN as i64);
+        assert_eq!(send1(ctx, 0, 1, 1, 0), 0);
         queue.mq_flags = 0;
         assert_eq!(queue.mq_flags, 0);
         mock.nonblock[0] = 0;
         mock.now = 8;
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 7), -ETIMEDOUT);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 7), -ETIMEDOUT);
         queue.used = 0;
         assert_eq!(queue.used, 0);
-        unsafe {
-            assert_eq!(a20_posix_mq_send_txn(context, 0, data.as_ptr().cast(), 1, 1, 0), -EBADF);
-        }
+        assert_eq!(send1(ctx, 0, 1, 1, 0), -EBADF);
         assert_eq!(mock.live_messages, 1);
         assert!(!mock.locked);
     }
@@ -1088,49 +1030,36 @@ mod tests {
         for queue in &mut queues { queue.used = 0; queue.namespace_ino = 0; }
         let mut mock = MockMq::new(&mut queues[0]);
         mock.descriptors = [core::ptr::null_mut(); 4];
-        let context = &mut mock as *mut MockMq as *mut c_void;
+        let ctx = &mut mock as *mut MockMq as *mut c_void;
         let name = b"lifecycle\0";
         let attr = MqAttr { mq_flags: 0, mq_maxmsg: 2, mq_msgsize: 32, mq_curmsgs: 0 };
-        let mqd0 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr(), O_CREAT | MQ_O_NONBLOCK as i32, 0o666, &attr) };
-        let mqd1 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr(), 0, 0o666, core::ptr::null()) };
+        let mqd0 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, ctx, name.as_ptr(), O_CREAT | MQ_O_NONBLOCK as i32, 0o666, &attr) };
+        let mqd1 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, ctx, name.as_ptr(), 0, 0o666, core::ptr::null()) };
         assert_eq!((mqd0, mqd1), (0, 1));
         assert_eq!((queues[0].refcount, queues[0].mq_maxmsg, queues[0].mq_msgsize), (2, 2, 32));
-        assert_eq!((mock.nonblock[0], mock.nonblock[1]), (1, 0));
-        assert_eq!((mock.accmode[0], mock.accmode[1]), (0, 0));
-        // An O_RDONLY handle cannot send, and an O_WRONLY handle cannot
-        // receive, even though the queue mode is 0666.
-        let byte = [0u8; 1];
-        unsafe { assert_eq!(a20_posix_mq_send_txn(context, mqd0,
-                                                 byte.as_ptr().cast(), 1, 1, 0),
-                            -EBADF) };
-        let mqd2 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES,
-                                                  context, name.as_ptr(), 1, 0o666,
-                                                  core::ptr::null()) };
-        assert_eq!(mqd2, 2);
-        assert_eq!(mock.accmode[2], 1);
+        assert_eq!((mock.nonblock[0], mock.nonblock[1], mock.accmode[0], mock.accmode[1]), (1, 0, 0, 0));
+        assert_eq!(send1(ctx, mqd0, 0, 1, 0), -EBADF);
+        let mqd2 = unsafe { a20_posix_mq_open_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, ctx, name.as_ptr(), 1, 0o666, core::ptr::null()) };
+        assert_eq!((mqd2, mock.accmode[2]), (2, 1));
         let mut out = [0u8; 1];
-        unsafe { assert_eq!(a20_posix_mq_receive_txn(context, mqd2,
-                                                    out.as_mut_ptr().cast(), 1,
-                                                    core::ptr::null_mut(), 0),
-                            -EBADF as i64) };
-        unsafe { assert_eq!(a20_posix_mq_close_txn(context, mqd2), 0) };
+        assert_eq!(recv(ctx, mqd2, &mut out, core::ptr::null_mut()), -EBADF as i64);
+        unsafe { assert_eq!(a20_posix_mq_close_txn(ctx, mqd2), 0) };
         let mut event = [0u8; 24];
         event[8..12].copy_from_slice(&10i32.to_ne_bytes());
-        unsafe { assert_eq!(a20_posix_mq_notify_txn(context, mqd0, event.as_ptr()), 0) };
+        unsafe { assert_eq!(a20_posix_mq_notify_txn(ctx, mqd0, event.as_ptr()), 0) };
         assert_eq!((queues[0].notify_pid, queues[0].notify_sig), (55, 10));
-        unsafe { assert_eq!(a20_posix_mq_notify_txn(context, mqd1, event.as_ptr()), -EBUSY) };
-        unsafe { assert_eq!(a20_posix_mq_notify_txn(context, mqd1, core::ptr::null()), 0) };
+        unsafe { assert_eq!(a20_posix_mq_notify_txn(ctx, mqd1, event.as_ptr()), -EBUSY) };
+        unsafe { assert_eq!(a20_posix_mq_notify_txn(ctx, mqd1, core::ptr::null()), 0) };
         assert_eq!((queues[0].notify_pid, queues[0].notify_sig), (0, 0));
         let attr2 = MqAttr { mq_flags: 0, mq_maxmsg: 0, mq_msgsize: 0, mq_curmsgs: 0 };
         let mut old = MqAttr { mq_flags: -1, mq_maxmsg: 0, mq_msgsize: 0, mq_curmsgs: 0 };
-        unsafe { assert_eq!(a20_posix_mq_getsetattr_txn(context, mqd1, &attr2, &mut old), 0) };
-        assert_eq!(old.mq_flags, 0);
-        assert_eq!((mock.nonblock[0], mock.nonblock[1]), (1, 0));
-        unsafe { assert_eq!(a20_posix_mq_unlink_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, context, name.as_ptr()), 0) };
+        unsafe { assert_eq!(a20_posix_mq_getsetattr_txn(ctx, mqd1, &attr2, &mut old), 0) };
+        assert_eq!((old.mq_flags, mock.nonblock[0], mock.nonblock[1]), (0, 1, 0));
+        unsafe { assert_eq!(a20_posix_mq_unlink_txn(queues.as_mut_ptr(), MQ_MAX_QUEUES, ctx, name.as_ptr()), 0) };
         assert_eq!(queues[0].unlinked, 1);
-        unsafe { assert_eq!(a20_posix_mq_close_txn(context, mqd0), 0) };
+        unsafe { assert_eq!(a20_posix_mq_close_txn(ctx, mqd0), 0) };
         assert_eq!(queues[0].refcount, 1);
-        unsafe { assert_eq!(a20_posix_mq_close_txn(context, mqd1), 0) };
+        unsafe { assert_eq!(a20_posix_mq_close_txn(ctx, mqd1), 0) };
         assert_eq!(queues[0].used, 0);
         assert!(!mock.locked);
     }

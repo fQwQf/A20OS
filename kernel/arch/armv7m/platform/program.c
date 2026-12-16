@@ -109,36 +109,21 @@ static int loaded_range(const Elf32_Phdr *ph, unsigned count, uint32_t address,
     return 0;
 }
 
-static int load_image(const void *file, size_t size, armv7m_program_t *p) {
-    Elf32_Ehdr header;
-    Elf32_Phdr ph[16];
-    if (size < sizeof(header))
-        return -ENOEXEC;
-    memcpy(&header, file, sizeof(header));
-    if (memcmp(header.e_ident, "\177ELF\1\1\1", 7) || header.e_type != ET_DYN ||
-        header.e_machine != EM_ARM || header.e_version != 1 ||
-        header.e_ehsize != sizeof(header) ||
-        header.e_phentsize != sizeof(ph[0]) || !header.e_phnum ||
-        header.e_phnum > 16 || !(header.e_entry & 1U) ||
-        (header.e_flags & 0xff000400U) != 0x05000000U ||
-        !within(0, size, header.e_phoff, header.e_phnum * sizeof(ph[0])))
-        return -ENOEXEC;
-    memcpy(ph, (const uint8_t *)file + header.e_phoff,
-           header.e_phnum * sizeof(ph[0]));
+static int validate_phdrs(const Elf32_Ehdr *header, const Elf32_Phdr *ph,
+                          size_t size, uint32_t *span_out, uint32_t *align_out,
+                          uint32_t *dynamic_out, uint32_t *dynamic_size_out) {
     uint32_t span = 0, align = 8, dynamic = 0, dynamic_size = 0;
     unsigned loads = 0;
-    for (unsigned i = 0; i < header.e_phnum; i++) {
-        Elf32_Phdr *s = &ph[i];
-        if (s->p_type == PT_INTERP || s->p_type == PT_TLS)
-            return -ENOEXEC;
+    for (unsigned i = 0; i < header->e_phnum; i++) {
+        const Elf32_Phdr *s = &ph[i];
+        if (s->p_type == PT_INTERP || s->p_type == PT_TLS) return -ENOEXEC;
         if (s->p_type == PT_DYNAMIC) {
             if (dynamic_size || !s->p_filesz || s->p_filesz % sizeof(Elf32_Dyn))
                 return -ENOEXEC;
             dynamic = s->p_vaddr;
             dynamic_size = s->p_filesz;
         }
-        if (s->p_type != PT_LOAD)
-            continue;
+        if (s->p_type != PT_LOAD) continue;
         if (!s->p_memsz || s->p_filesz > s->p_memsz ||
             !within(0, size, s->p_offset, s->p_filesz) ||
             !within(0, PROGRAM_MAX, s->p_vaddr, s->p_memsz) ||
@@ -151,97 +136,98 @@ static int load_image(const void *file, size_t size, armv7m_program_t *p) {
                 s->p_vaddr < ph[j].p_vaddr + ph[j].p_memsz &&
                 ph[j].p_vaddr < s->p_vaddr + s->p_memsz)
                 return -ENOEXEC;
-        if (!loads && s->p_vaddr != 0)
-            return -ENOEXEC;
+        if (!loads && s->p_vaddr != 0) return -ENOEXEC;
         loads++;
-        if (s->p_vaddr + s->p_memsz > span)
-            span = s->p_vaddr + s->p_memsz;
-        if (s->p_align > align)
-            align = s->p_align;
+        if (s->p_vaddr + s->p_memsz > span) span = s->p_vaddr + s->p_memsz;
+        if (s->p_align > align) align = s->p_align;
     }
-    if (!loads ||
-        !loaded_range(ph, header.e_phnum, header.e_entry & ~1U, 2, PF_X) ||
-        !dynamic_size ||
-        !loaded_range(ph, header.e_phnum, dynamic, dynamic_size, PF_R))
+    if (!loads || !loaded_range(ph, header->e_phnum, header->e_entry & ~1U, 2, PF_X) ||
+        !dynamic_size || !loaded_range(ph, header->e_phnum, dynamic, dynamic_size, PF_R))
         return -ENOEXEC;
-    p->owner->allocation = kcalloc(1, span + align - 1);
-    if (!p->owner->allocation)
-        return -ENOMEM;
-    p->owner->image =
-        ((uintptr_t)p->owner->allocation + align - 1) & ~(uintptr_t)(align - 1);
-    p->owner->image_size = span;
-    for (unsigned i = 0; i < header.e_phnum; i++)
-        if (ph[i].p_type == PT_LOAD) {
-            if (ph[i].p_flags & PF_X) {
-                unsigned index = p->owner->executable_count++;
-                p->owner->executable_base[index] =
-                    p->owner->image + ph[i].p_vaddr;
-                p->owner->executable_size[index] = ph[i].p_memsz;
-            }
-            memcpy((void *)(p->owner->image + ph[i].p_vaddr),
-                   (const uint8_t *)file + ph[i].p_offset, ph[i].p_filesz);
-        }
+    *span_out = span; *align_out = align;
+    *dynamic_out = dynamic; *dynamic_size_out = dynamic_size;
+    return 0;
+}
+
+static int apply_dynamic_relocs(armv7m_program_t *p, const Elf32_Phdr *ph,
+                                unsigned phnum, uint32_t span, uint32_t dynamic,
+                                uint32_t dynamic_size, uint32_t *got_out) {
     uint32_t rel = 0, rel_size = 0, rel_ent = 8, got = 0;
     int terminated = 0;
     for (unsigned off = 0; off < dynamic_size; off += sizeof(Elf32_Dyn)) {
         Elf32_Dyn d;
         memcpy(&d, (void *)(p->owner->image + dynamic + off), sizeof(d));
-        if (d.d_tag == DT_NULL) {
-            terminated = 1;
-            break;
-        }
+        if (d.d_tag == DT_NULL) { terminated = 1; break; }
         switch (d.d_tag) {
-            case 1: /* DT_NEEDED */
-            case DT_JMPREL:
-            case DT_RELA:
-            case DT_RELASZ:
-                return -ENOEXEC;
-            case 3:
-                got = d.d_un;
-                break; /* DT_PLTGOT */
-            case DT_REL:
-                rel = d.d_un;
-                break;
-            case DT_RELSZ:
-                rel_size = d.d_un;
-                break;
-            case DT_RELENT:
-                rel_ent = d.d_un;
-                break;
-            default:
-                break;
+            case 1: case DT_JMPREL: case DT_RELA: case DT_RELASZ: return -ENOEXEC;
+            case 3: got = d.d_un; break;
+            case DT_REL: rel = d.d_un; break;
+            case DT_RELSZ: rel_size = d.d_un; break;
+            case DT_RELENT: rel_ent = d.d_un; break;
+            default: break;
         }
     }
     if (!terminated || rel_ent != 8 || rel_size % 8 || rel_size > 8192 ||
-        (got && !loaded_range(ph, header.e_phnum, got, 4, PF_W)) ||
-        (rel_size && !loaded_range(ph, header.e_phnum, rel, rel_size, PF_R)))
+        (got && !loaded_range(ph, phnum, got, 4, PF_W)) ||
+        (rel_size && !loaded_range(ph, phnum, rel, rel_size, PF_R)))
         return -ENOEXEC;
-    /* Validate the entire table before applying any relocation. This profile
-     * resolves only local R_ARM_RELATIVE; it never silently skips imports. */
     for (unsigned pass = 0; pass < 2; pass++)
         for (unsigned off = 0; off < rel_size; off += 8) {
             uint32_t r[2], addend;
             memcpy(r, (void *)(p->owner->image + rel + off), sizeof(r));
             if (r[1] != 23 || (r[0] & 3U) ||
-                !loaded_range(ph, header.e_phnum, r[0], 4, PF_W) ||
+                !loaded_range(ph, phnum, r[0], 4, PF_W) ||
                 (r[0] < rel + rel_size && rel < r[0] + 4))
                 return -ENOEXEC;
             memcpy(&addend, (void *)(p->owner->image + r[0]), 4);
-            if (!pass && addend >= span)
-                return -ENOEXEC;
+            if (!pass && addend >= span) return -ENOEXEC;
             if (!pass)
-                for (unsigned previous = 0; previous < off; previous += 8) {
+                for (unsigned prev = 0; prev < off; prev += 8) {
                     uint32_t target;
-                    memcpy(&target, (void *)(p->owner->image + rel + previous),
-                           4);
-                    if (target == r[0])
-                        return -ENOEXEC;
+                    memcpy(&target, (void *)(p->owner->image + rel + prev), 4);
+                    if (target == r[0]) return -ENOEXEC;
                 }
             if (pass) {
                 addend += (uint32_t)p->owner->image;
                 memcpy((void *)(p->owner->image + r[0]), &addend, 4);
             }
         }
+    *got_out = got;
+    return 0;
+}
+
+static int load_image(const void *file, size_t size, armv7m_program_t *p) {
+    Elf32_Ehdr header;
+    Elf32_Phdr ph[16];
+    if (size < sizeof(header)) return -ENOEXEC;
+    memcpy(&header, file, sizeof(header));
+    if (memcmp(header.e_ident, "\177ELF\1\1\1", 7) || header.e_type != ET_DYN ||
+        header.e_machine != EM_ARM || header.e_version != 1 ||
+        header.e_ehsize != sizeof(header) || header.e_phentsize != sizeof(ph[0]) ||
+        !header.e_phnum || header.e_phnum > 16 || !(header.e_entry & 1U) ||
+        (header.e_flags & 0xff000400U) != 0x05000000U ||
+        !within(0, size, header.e_phoff, header.e_phnum * sizeof(ph[0])))
+        return -ENOEXEC;
+    memcpy(ph, (const uint8_t *)file + header.e_phoff, header.e_phnum * sizeof(ph[0]));
+    uint32_t span = 0, align = 8, dynamic = 0, dynamic_size = 0, got = 0;
+    int vr = validate_phdrs(&header, ph, size, &span, &align, &dynamic, &dynamic_size);
+    if (vr < 0) return vr;
+    p->owner->allocation = kcalloc(1, span + align - 1);
+    if (!p->owner->allocation) return -ENOMEM;
+    p->owner->image = ((uintptr_t)p->owner->allocation + align - 1) & ~(uintptr_t)(align - 1);
+    p->owner->image_size = span;
+    for (unsigned i = 0; i < header.e_phnum; i++)
+        if (ph[i].p_type == PT_LOAD) {
+            if (ph[i].p_flags & PF_X) {
+                unsigned index = p->owner->executable_count++;
+                p->owner->executable_base[index] = p->owner->image + ph[i].p_vaddr;
+                p->owner->executable_size[index] = ph[i].p_memsz;
+            }
+            memcpy((void *)(p->owner->image + ph[i].p_vaddr),
+                   (const uint8_t *)file + ph[i].p_offset, ph[i].p_filesz);
+        }
+    int rr = apply_dynamic_relocs(p, ph, header.e_phnum, span, dynamic, dynamic_size, &got);
+    if (rr < 0) return rr;
     p->registers.pc = (uint32_t)p->owner->image + (header.e_entry & ~1U);
     p->registers.r[9] = got ? (uint32_t)p->owner->image + got : 0;
     p->registers.xpsr = 0x01000000U;
