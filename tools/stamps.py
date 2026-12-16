@@ -66,26 +66,42 @@ def any_newer(stamp: Path, roots: list[str], skip: list[str]) -> bool:
         ap = os.path.abspath(path)
         return any(fnmatch.fnmatch(ap, p) for p in skip_pats)
 
-    for root in roots:
-        base = Path(os.path.abspath(REPO / root))
-        if base.is_file():
-            if base.stat().st_mtime > ref:
-                return True
-            continue
-        if not base.exists():
-            continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            if skipped(dirpath):
-                dirnames[:] = []
-                continue
-            dirnames[:] = [d for d in dirnames
-                           if not skipped(os.path.join(dirpath, d))]
-            for name in filenames:
+    def walk_newer(dirpath: str) -> bool:
+        try:
+            it = os.scandir(dirpath)
+        except OSError:
+            return False
+        with it:
+            for entry in it:
+                p = entry.path
                 try:
-                    if (Path(dirpath) / name).stat().st_mtime > ref:
-                        return True
+                    is_dir = entry.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
+                if is_dir:
+                    if not skipped(p) and walk_newer(p):
+                        return True
+                else:
+                    try:
+                        if entry.stat().st_mtime > ref:
+                            return True
+                    except OSError:
+                        continue
+        return False
+
+    for root in roots:
+        base = os.path.abspath(REPO / root)
+        if not os.path.exists(base):
+            continue
+        if os.path.isfile(base):
+            try:
+                if os.stat(base).st_mtime > ref:
+                    return True
+            except OSError:
+                continue
+            continue
+        if not skipped(base) and walk_newer(base):
+            return True
     return False
 
 
