@@ -248,6 +248,44 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### `gen-6` — Lock-Free Signal/Exit/Tasklist Fast Paths, Stack Socket-Msg Paths & Global SLOC/CC Monolith Decomposition
+- **Tag**: `gen-6` (`evo/main`, `evo/gen-6-syscall-signal-tasklist-net`)
+- **Theme**: Cut global `tasklist_lock` contention on signal delivery and process exit in half, eliminate false sharing in dcache/futex bucket arrays and heap churn in `sendmsg`/`recvmsg`, and decompose both the global #1/#2 `max_fn_cc` functions (`a20_net_setsockopt_state`, `a20_net_netlink_route_request`) and global #1/#2 `max_fn_sloc` functions (`nd6_input`, `st_check_thread`).
+- **Key Changes** (4 atomic commits):
+  1. **Lock-free signal/exit/tasklist fast paths & aligned dcache/futex buckets** (`7027ff87`): Replaced O(N) global tasklist walk in `proc_task_is_live_locked()` (`kernel/proc/exit.c`) with O(1) link check, folded `proc_notify_reap_ready` and `exit_parent_bookkeeping` into fewer `tasklist_lock` holds, guarded `CLONE_VFORK`, added single-threaded fast paths in `proc_exec_terminate_siblings`/`proc_exit_group`; eliminated `tasklist_lock` from `signal_queue_one()` fast path (`kernel/proc/signal.c`, extracting `signal_queue_lock_target`); added lock-free empty fast exits in `hyp_bridge_detach_group` (`sys_a20_bridge.c`), `kep.c`, `registry.c`, `udisk.c`, `udriver.c`; 64-byte cache-line-aligned `g_dcache_bucket_locks` (`dcache.c`, avoiding redundant `e->accessed` writes) and `futex_bucket_t` (`futex.c`).
+  2. **Stack fast paths & modular decomposition for `sendmsg`/`recvmsg`** (`b0384bb9`): Added stack `local_iov[8]` and `local_cbuf[256]` fast paths in `kernel/abi/linux/sys_socket_msg.c`, skipped `net_sock_lock` ancillary snapshot when `msg_control == NULL`, unified shared `linux_msg_pin_socket`/`linux_msg_load_iov`/`linux_msg_env_charge` and decomposed `linux_recvmsg_with_socket_header` (397 SLOC, CC=109) and `linux_sendmsg_with_socket` (preserving both `CONFIG_LINUX_SCM_RIGHTS_RUST` and C fallback); added stack `local_buf[512]` and decomposed `native_net_message` (204 SLOC, CC=117) in `kernel/abi/native/sys_native_net.c`.
+  3. **Net Rust setsockopt/getsockopt & rtnetlink decomposition** (`05c16e48`): Decomposed global #1 CC `a20_net_setsockopt_state` (393 SLOC, CC=138 → 0 >100 SLOC / 0 CC>25 across `socket_options.rs`) and `a20_net_getsockopt_state` (237 SLOC, CC=64) in `kernel/net/socket/socket_options.rs`; decomposed global #2 CC `a20_net_netlink_route_request` (263 SLOC, CC=119) in `kernel/net/control/socket_netlink.rs`.
+  4. **Global #1/#2 SLOC monolith decomposition** (`151c3a13`): Decomposed `nd6_input` (467 SLOC, CC=113 → 12 SLOC) in `kernel/net/backends/native/protocol/src/core/ipv6/nd6.c` and `st_check_thread` (464 SLOC, CC=113 → 0 >100 SLOC / 0 CC>25 across `selftest.c`) in `kernel/cluster/selftest.c`.
+
+| Category | Metric | Gen-5 (`8b605bf4`) | Gen-6 (`151c3a13`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Complexity** | `kernel.sloc` | 450,195 | **449,919** | **-276 (BETTER, <450K)** |
+| (Strict Static | `kernel.files_over_1000_sloc` | 87 | **86** | **-1 (BETTER)** |
+| Gate vs `gen-5`) | `kernel.files_over_2000_sloc` | 12 | **12** | **SAME** |
+| | `kernel.fn_over_100_sloc` | 240 | **233** | **-7 (BETTER)** |
+| | `kernel.fn_cc_over_25` | 498 | **492** | **-6 (BETTER)** |
+| | `kernel.max_fn_sloc` | 467 (`nd6_input`) | **416** | **-51 (-10.9%)** |
+| | `kernel.max_fn_cc` | 138 (`a20_net_setsockopt_state`) | **111** | **-27 (-19.6%)** |
+| | `build.impl_selector_count` | 45 | **45** | **100% preserved** |
+| **Footprint** | `x86_64` `kernel.elf` `file_bytes` / `.text` | 8,624,624 / 6,822,354 B | **8,624,168 / 6,822,234 B** | **-456 B / -120 B** |
+| (`CONFIG_UBSAN=0`) | `x86_64` `kernel.elf` `.data` / `.bss` | 141,160 / 13,694,824 B | **141,160 / 13,698,920 B** | 0 B / +4,096 B |
+| **KVM Runtime** | `futex_stress` `tasklist` cont / wait / `park_lock` wait | 100 / 25,866 / 1,654 | **48 / 13,302 / 160** | **2.08× / 1.94× / 10.3× lower** |
+| (Paired `A,B,B,A×2`, | `vfs_concurrency` wall / `elapsed_ticks` / `runq` wait | 0.043 s / 43.44M / 5,212 | **0.033 s / 40.50M / 2,020** | **1.31× / 1.07× / 2.58× lower** |
+| `SMP=4`, | `mm_bench` wall / `elapsed_ticks` / `phase_b_min_ns` | 0.063 s / 545.8K / 1.736 ms | **0.053 s / 526.7K / 1.643 ms** | **1.19× / 1.04× / 1.06×** |
+| `CONFIG_UBSAN=0`, | `procfs_stress` `elapsed_ticks` | 114.27M | **101.01M** | **1.13× faster** |
+| 64/64 PASS) | `mm_stress` wall / `elapsed_ticks` / `tasklist` cont | 0.540 s / 546.11M / 2 | **0.496 s / 499.91M / 0** | **1.09× / 1.09× / 0 cont** |
+| | `net_stress` `elapsed_ticks` / `tasklist` cont / `park_lock` wait | 85.52M / 16 / 458 | **80.75M / 8 / 218** | **1.06× / 2.00× / 2.10×** |
+| | `vfs_bench` `vfs_rename_pair` / `p99` / `vfs_unlink_max` | 13.15 / 20.54 / 6.49 µs | **12.20 / 15.62 / 5.13 µs** | **1.08× / 1.32× / 1.26×** |
+| | `exec_bench` `tasklist` cont / wait | 2 / 206 | **0 / 0** | **0 cont** |
+
+**Gate Evidence**:
+- Gate 0: `metrics.py --gate-strict` vs `gen-5` (0 regressions), `make check`, `check-docs`, `check-driver-dma-paths`, `check-x86-drvmod-isa`, `rustc --edition 2021 --test` on `socket_options.rs` (6/6, 0 warn), `socket_netlink.rs` (23/23, 0 warn), `task_exit.rs` (5/5), `tasklist.rs`, `wait4_state.rs`, `signal_core.rs` — **ALL PASS**.
+- Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` dual alternate (`LINUX_SCM_RIGHTS_IMPL=c LINUX_MMSG_TXN_IMPL=c NET_SOCKET_QUEUE_IMPL=c TASK_EXIT_IMPL=c WAIT4_IMPL=c`), `CONFIG_CLUSTER_SELFTEST=1 cluster/selftest.o`, `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, `check-{aarch64,riscv64,arm32,riscv32,loongarch64}-bringup` (covering lwIP `nd6.c`) — **ALL PASS**.
+- Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 workloads PASS, 0 UBSAN/panic) — **ALL PASS**.
+- Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`, saved at `tools/evo/baselines/gen-6-runtime-compare-x86_64.json`) — **64/64 PASS**.
+
+---
+
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
