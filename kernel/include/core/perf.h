@@ -265,6 +265,7 @@ extern a20_perf_cpu_counters_t g_a20_perf_percpu[A20_PERF_MAX_CPUS];
 extern uint64_t g_perf_sw_page_faults;
 extern uint64_t g_perf_sw_page_faults_maj;
 extern uint64_t g_perf_sw_context_switches;
+uint64_t proc_sched_total_context_switches(void);
 
 /* Guard both metric updates and syscall count/time pairs. Stop disables new
  * entries and waits for writers; a new generation rejects delayed old tokens.

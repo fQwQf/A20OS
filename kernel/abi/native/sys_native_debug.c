@@ -200,7 +200,7 @@ int64_t sys_a20_debug_wait(const a20_syscall_args_t *args)
         /* Publish the wait while the event predicate is still protected.
          * Ordered task locks prevent both lock inversion and a stop arriving
          * between the predicate check and waiter registration. */
-        cur->waiting_for_child = 1;
+        __atomic_store_n(&cur->waiting_for_child, 1, __ATOMIC_RELEASE);
         proc_wait_token_t token =
             proc_park_prepare_locked(PROC_WAIT_INTERRUPTIBLE, deadline);
         proc_unlock_two_tasks(cur, target, park_flags, flags);

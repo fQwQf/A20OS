@@ -107,6 +107,8 @@ typedef struct __attribute__((aligned(64))) proc_cpu_sched {
     unsigned long ipi_sent;
     unsigned long ipi_acks;
     unsigned long consumed;
+    task_t *irq_return_preempt;
+    uint64_t ctx_switches;
 } proc_cpu_sched_t;
 
 /*
@@ -333,6 +335,21 @@ static task_t *rt_node_task(proc_rt_node_t *node)
     return (task_t *)((char *)node - offsetof(task_t, rt_node));
 }
 
+static inline int sched_rt_bitmap_empty(const uint32_t *bm)
+{
+    for (unsigned i = 0; i < RT_BITMAP_WORDS; i++)
+        if (bm[i]) return 0;
+    return 1;
+}
+
+uint64_t proc_sched_total_context_switches(void)
+{
+    uint64_t total = __atomic_load_n(&g_perf_sw_context_switches, __ATOMIC_RELAXED);
+    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS; cpu++)
+        total += __atomic_load_n(&sched_cpu[cpu].ctx_switches, __ATOMIC_RELAXED);
+    return total;
+}
+
 #ifdef CONFIG_MCU
 /*
  * A20OS MCU images are dedicated RTOS images: there is no general-purpose
@@ -378,6 +395,11 @@ static task_t *sched_rt_controller_pick_locked(proc_runq_t *rq, uint64_t now,
                                                int *throttled_out)
 {
     task_t *current = proc_current();
+    if (sched_rt_bitmap_empty(rq->rt_bitmap) && rq->rt_bandwidth.used == 0 &&
+        (!current || !current->pid || !sched_task_rt(current))) {
+        *throttled_out = 0;
+        return NULL;
+    }
     proc_rt_node_t *node = NULL;
     uint32_t flags = a20_rt_controller_pick(
         rq->rt_q, rq->rt_bitmap, RT_PRI_LEVELS, &rq->rt_bandwidth,
@@ -1140,7 +1162,7 @@ static int sched_set_detach_and_check_locked(task_t *t, const proc_sched_config_
 
 static void sched_set_requeue_locked(task_t *t, int ready, unsigned old_cpu,
                                      unsigned target_cpu, int *queued_out,
-                                     int *preempt_out)
+                                     sched_preempt_hint_t *hint_out)
 {
     if (ready) {
         proc_sched_set_task_cpu_locked(t, target_cpu);
@@ -1153,7 +1175,8 @@ static void sched_set_requeue_locked(task_t *t, int ready, unsigned old_cpu,
     }
     int queued = __atomic_load_n(&t->on_rq, __ATOMIC_RELAXED);
     *queued_out = queued;
-    *preempt_out = queued && proc_sched_should_preempt_locked(t, target_cpu);
+    if (queued)
+        proc_sched_capture_preempt_hint_locked(t, hint_out);
     proc_sched_assert_task_locked(t);
 }
 
@@ -1201,12 +1224,16 @@ int proc_sched_set(task_t *t, const proc_sched_config_t *config)
                                             &dl_refund, &dl_refund_bw, &target_cpu) < 0)
         goto invalid;
 
-    int queued = 0, priority_preempt = 0;
-    sched_set_requeue_locked(t, ready, old_cpu, target_cpu, &queued, &priority_preempt);
+    int queued = 0;
+    sched_preempt_hint_t hint = {0};
+    sched_set_requeue_locked(t, ready, old_cpu, target_cpu, &queued, &hint);
     spin_unlock_irqrestore(&t->park_lock, lock_flags);
 
-    if (queued && (target_cpu != cpu_current_id() || priority_preempt))
-        proc_sched_request_cpu(target_cpu, priority_preempt);
+    if (queued) {
+        int priority_preempt = proc_sched_should_preempt_hint(target_cpu, t, &hint);
+        if (target_cpu != cpu_current_id() || priority_preempt)
+            proc_sched_request_cpu(target_cpu, priority_preempt);
+    }
     if (plan.migrate_self) proc_yield();
     return 0;
 
@@ -1349,31 +1376,42 @@ unsigned proc_sched_select_cpu_locked(task_t *t)
     return proc_sched_select_cpu(t);
 }
 
-int proc_sched_should_preempt_locked(task_t *t, unsigned cpu)
+void proc_sched_capture_preempt_hint_locked(const task_t *t,
+                                            sched_preempt_hint_t *out)
 {
-    if (!t || cpu >= CONFIG_NR_CPUS)
+    out->policy = (uint32_t)t->sched_policy;
+    out->priority = t->priority;
+    out->deadline = proc_sched_deadline_snapshot((task_t *)t);
+    out->dl_next_release = t->dl_next_release;
+    out->dl_throttled = t->dl_throttled;
+}
+
+int proc_sched_should_preempt_hint(unsigned cpu, const task_t *candidate,
+                                   const sched_preempt_hint_t *hint)
+{
+    if (!hint || cpu >= CONFIG_NR_CPUS)
         return 0;
 
     proc_current_sched_snapshot_t current = {0};
-    proc_current_sched_snapshot(cpu, t, &current);
+    proc_current_sched_snapshot(cpu, candidate, &current);
 
-    int cand_dl = sched_task_dl(t);
+    int cand_dl = sched_policy_dl_value((int)hint->policy);
     int run_dl = current.valid && !current.idle &&
                  current.policy == SCHED_DEADLINE;
     if (cand_dl || run_dl) {
         if (cand_dl != run_dl)
             return cand_dl;
-        if (t->dl_throttled)
+        if (hint->dl_throttled)
             return 0;
         if (current.dl_throttled)
             return 1;
-        return t->dl_next_release < current.dl_deadline;
+        return hint->dl_next_release < current.dl_deadline;
     }
 
     a20_task_preemption_snapshot_t snapshot = {0};
-    snapshot.candidate_policy = (uint32_t)t->sched_policy;
-    snapshot.candidate_priority = t->priority;
-    snapshot.candidate_deadline = proc_sched_deadline_snapshot(t);
+    snapshot.candidate_policy = hint->policy;
+    snapshot.candidate_priority = hint->priority;
+    snapshot.candidate_deadline = hint->deadline;
     snapshot.current_valid = current.valid;
     snapshot.current_idle = current.idle;
     snapshot.current_running = current.running;
@@ -1382,6 +1420,37 @@ int proc_sched_should_preempt_locked(task_t *t, unsigned cpu)
     snapshot.current_priority = current.priority;
     snapshot.current_deadline = current.eevdf_deadline;
     return a20_task_placement_should_preempt(&snapshot);
+}
+
+void proc_sched_kick_from_hint(const proc_wake_kick_t *kick,
+                               uint64_t *remote_cpus,
+                               uint64_t *priority_cpus)
+{
+    if (!kick || !kick->active)
+        return;
+    unsigned target_cpu = kick->cpu;
+    int priority_preempt =
+        proc_sched_should_preempt_hint(target_cpu, kick->task, &kick->hint);
+    if (target_cpu != cpu_current_id()) {
+        if (remote_cpus && target_cpu < 64) {
+            *remote_cpus |= 1ULL << target_cpu;
+            if (priority_preempt && priority_cpus)
+                *priority_cpus |= 1ULL << target_cpu;
+        } else {
+            proc_sched_request_cpu(target_cpu, priority_preempt);
+        }
+    } else if (priority_preempt) {
+        proc_sched_request_cpu(target_cpu, 1);
+    }
+}
+
+int proc_sched_should_preempt_locked(task_t *t, unsigned cpu)
+{
+    if (!t || cpu >= CONFIG_NR_CPUS)
+        return 0;
+    sched_preempt_hint_t hint;
+    proc_sched_capture_preempt_hint_locked(t, &hint);
+    return proc_sched_should_preempt_hint(cpu, t, &hint);
 }
 
 void proc_sched_request_cpu(unsigned cpu, int priority)
@@ -1723,7 +1792,8 @@ int proc_sched_resume_task(task_t *t)
     if (!t || t == proc_idle_task())
         return -EINVAL;
     unsigned target_cpu = cpu_current_id();
-    int queued = 0, preempt = 0;
+    int queued = 0;
+    sched_preempt_hint_t hint = {0};
     uint64_t flags = spin_lock_irqsave(&t->park_lock);
     t->suspend_pending = 0;
     if (t->state == PROC_STOPPED && t->cmsis_suspend) {
@@ -1738,12 +1808,16 @@ int proc_sched_resume_task(task_t *t)
         }
         target_cpu = t->cpu_id;
         queued = proc_runq_enqueue_locked(t);
-        preempt = queued && proc_sched_should_preempt_locked(t, target_cpu);
+        if (queued)
+            proc_sched_capture_preempt_hint_locked(t, &hint);
     }
     proc_sched_assert_task_locked(t);
     spin_unlock_irqrestore(&t->park_lock, flags);
-    if (queued && (target_cpu != cpu_current_id() || preempt))
-        proc_sched_request_cpu(target_cpu, preempt);
+    if (queued) {
+        int preempt = proc_sched_should_preempt_hint(target_cpu, t, &hint);
+        if (target_cpu != cpu_current_id() || preempt)
+            proc_sched_request_cpu(target_cpu, preempt);
+    }
     return 0;
 }
 
@@ -1789,8 +1863,6 @@ int proc_sched_resume_task(task_t *t)
  * publishes a different stack, so whichever task runs next is free to
  * preempt at its own interrupt returns.
  */
-static task_t *g_irq_return_preempt[CONFIG_NR_CPUS];
-
 #ifdef CONFIG_KERNEL_PREEMPT
 static inline void sched_clear_irq_return_preempt(task_t *cur)
 {
@@ -1798,7 +1870,7 @@ static inline void sched_clear_irq_return_preempt(task_t *cur)
     unsigned cur_cpu = cpu_current_id();
     if (cur_cpu < CONFIG_NR_CPUS) {
         task_t *expected = cur;
-        (void)__atomic_compare_exchange_n(&g_irq_return_preempt[cur_cpu],
+        (void)__atomic_compare_exchange_n(&sched_cpu[cur_cpu].irq_return_preempt,
                                           &expected, NULL, 0,
                                           __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
@@ -1836,7 +1908,7 @@ void kernel_preempt_at_irq_return(void)
         return;
     if (cur->suspend_pending) {
         task_t *expected = NULL;
-        if (!__atomic_compare_exchange_n(&g_irq_return_preempt[cpu], &expected,
+        if (!__atomic_compare_exchange_n(&sched_cpu[cpu].irq_return_preempt, &expected,
                                          cur, 0, __ATOMIC_ACQ_REL,
                                          __ATOMIC_RELAXED))
             return;
@@ -1853,7 +1925,7 @@ void kernel_preempt_at_irq_return(void)
         return;
     {
         task_t *expected = NULL;
-        if (!__atomic_compare_exchange_n(&g_irq_return_preempt[cpu], &expected,
+        if (!__atomic_compare_exchange_n(&sched_cpu[cpu].irq_return_preempt, &expected,
                                          cur, 0, __ATOMIC_ACQ_REL,
                                          __ATOMIC_RELAXED))
             return;
@@ -2129,8 +2201,11 @@ void proc_make_ready(task_t *t)
     }
     if (t->park_state == PROC_PARK_PREPARING ||
         t->park_state == PROC_PARK_PARKED) {
-        (void)proc_try_wake_locked(t, t->wait_seq, PROC_WAKE_EVENT);
+        proc_wake_kick_t kick;
+        (void)proc_try_wake_locked_kick(t, t->wait_seq, PROC_WAKE_EVENT, &kick);
         spin_unlock_irqrestore(&t->park_lock, flags);
+        if (kick.active)
+            proc_sched_kick_from_hint(&kick, NULL, NULL);
         return;
     }
 
@@ -2168,14 +2243,17 @@ void proc_make_ready(task_t *t)
         return;
     }
     int queued = proc_runq_enqueue_locked(t);
-    int priority_preempt =
-        queued && proc_sched_should_preempt_locked(t, target_cpu);
+    sched_preempt_hint_t hint = {0};
+    if (queued)
+        proc_sched_capture_preempt_hint_locked(t, &hint);
     proc_sched_assert_task_locked(t);
     spin_unlock_irqrestore(&t->park_lock, flags);
 
-    if (queued &&
-        (target_cpu != cpu_current_id() || priority_preempt))
-        proc_sched_request_cpu(target_cpu, priority_preempt);
+    if (queued) {
+        int priority_preempt = proc_sched_should_preempt_hint(target_cpu, t, &hint);
+        if (target_cpu != cpu_current_id() || priority_preempt)
+            proc_sched_request_cpu(target_cpu, priority_preempt);
+    }
 }
 
 void proc_sched_stop_current(int exit_code)
@@ -2339,16 +2417,19 @@ int proc_sched_resume_stopped(task_t *t, int report_continued)
         }
         proc_sched_assert_task_locked(t);
     }
-    int priority_preempt =
-        queued && proc_sched_should_preempt_locked(t, target_cpu);
+    sched_preempt_hint_t hint = {0};
+    if (queued)
+        proc_sched_capture_preempt_hint_locked(t, &hint);
     spin_unlock_irqrestore(&t->park_lock, flags);
 
     if (wake_for)
         proc_wake_child_waiters(wake_for);
 
-    if (queued &&
-        (target_cpu != cpu_current_id() || priority_preempt))
-        proc_sched_request_cpu(target_cpu, priority_preempt);
+    if (queued) {
+        int priority_preempt = proc_sched_should_preempt_hint(target_cpu, t, &hint);
+        if (target_cpu != cpu_current_id() || priority_preempt)
+            proc_sched_request_cpu(target_cpu, priority_preempt);
+    }
     if (notify_parent) {
         (void)signal_send(notify_parent->pid, SIGCHLD);
         proc_put(notify_parent);
@@ -2541,7 +2622,8 @@ static task_t *sched_runq_pick_local(int *rt_throttled_out)
     uint64_t rf = RUNQ_LOCK_IRQ(cpu);
     proc_runq_t *rq = &sched_runq[cpu];
 
-    uint64_t rt_now = timer_get_ticks();
+    uint64_t rt_now = 0;
+    int rt_now_valid = 0;
     int rt_throttled = 0;
     for (;;) {
         task_t *t = NULL;
@@ -2553,8 +2635,17 @@ static task_t *sched_runq_pick_local(int *rt_throttled_out)
             t = dl;
             q = 2;
         } else {
-            rt = sched_rt_controller_pick_locked(rq, rt_now,
-                                                 &rt_throttled);
+            task_t *cur = proc_current();
+            if (!sched_rt_bitmap_empty(rq->rt_bitmap) ||
+                rq->rt_bandwidth.used != 0 ||
+                (cur && cur->pid && sched_task_rt(cur))) {
+                if (!rt_now_valid) {
+                    rt_now = timer_get_ticks();
+                    rt_now_valid = 1;
+                }
+                rt = sched_rt_controller_pick_locked(rq, rt_now,
+                                                     &rt_throttled);
+            }
         }
         if (t) {
             /* EDF head already selected. */
@@ -2707,17 +2798,17 @@ void sched_reap_zombies(void)
         uint64_t flags = spin_lock_irqsave(&tasklist_lock);
         task_t *current = proc_current();
         for (task_t *t = proc_first_task_locked(); t; t = proc_next_task_locked(t)) {
-            /* State first: proc_task_is_current_any_cpu() reads two slots per
-             * CPU, and the walk visits every live task while only zombies can
-             * ever be reaped, so the current-task test belongs after the cheap
-             * test that throws almost everything away. */
+            /* PROC_ZOMBIE is a terminal state: an acquire load filters out all
+             * live tasks without taking t->park_lock or scanning per-CPU slots
+             * while holding tasklist_lock. */
+            if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) != PROC_ZOMBIE)
+                continue;
             uint64_t tf = spin_lock_irqsave(&t->park_lock);
             int state = t->state;
-            int is_current = t == current || proc_task_is_current_any_cpu(t);
             int reap = 0;
-            task_t *parent = t->parent;
-            if (state == PROC_ZOMBIE && !is_current &&
-                t != proc_idle_task()) {
+            if (state == PROC_ZOMBIE && t != current &&
+                t != proc_idle_task() && !proc_task_is_current_any_cpu(t)) {
+                task_t *parent = t->parent;
                 if (!parent || parent == proc_idle_task() || t->ppid == 0 ||
                     ((t->clone_flags & CLONE_THREAD) &&
                      !proc_native_thread_waitable(t, parent)))
@@ -2741,12 +2832,11 @@ void sched_reap_zombies(void)
         }
 
         /* Reserve and detach the zombies while still holding tasklist_lock.
-         * proc_destroy_task() reacquires tasklist_lock, so destruction itself
-         * must happen after unlock, but the nodes must no longer be reachable
-         * from the global task list during that window. */
+         * Nodes are unlinked here so proc_destroy_detached_task() skips
+         * reacquiring tasklist_lock completely. */
         for (int i = 0; i < count; i++) {
             uint64_t tf = spin_lock_irqsave(&to_reap[i]->park_lock);
-            to_reap[i]->state = PROC_UNUSED;
+            __atomic_store_n(&to_reap[i]->state, PROC_UNUSED, __ATOMIC_RELEASE);
             spin_unlock_irqrestore(&to_reap[i]->park_lock, tf);
             proc_unlink_task_locked(to_reap[i]);
         }
@@ -2754,7 +2844,7 @@ void sched_reap_zombies(void)
         spin_unlock_irqrestore(&tasklist_lock, flags);
 
         for (int i = 0; i < count; i++) {
-            proc_destroy_task(to_reap[i]);
+            proc_destroy_detached_task(to_reap[i]);
             proc_put(to_reap[i]);
         }
     } while (count == (int)(sizeof(to_reap) / sizeof(to_reap[0])));
@@ -2837,98 +2927,31 @@ void proc_sched_note_zombie(void)
  * -> runq_lock, and the pick side never takes park_lock (INV-P4b).
  */
 /* SCHED_SWITCH_PATH_BEGIN */
-static void context_switch_locked(task_t *next) {
-    /*
-     * The per-CPU preempt counter is deliberately not saved and restored
-     * across the switch, which is sound only because it is provably zero
-     * here: a voluntary switch while holding a lock is forbidden by the lock
-     * contract, and a forced switch at the IRQ return point requires
-     * preempt_allowed().  This assert is what makes that a checked fact rather
-     * than a convention -- if a switch ever happens with the counter raised,
-     * the task that inherits the CPU would inherit someone else's nesting
-     * depth and never come back.  Unconditional on purpose: it is a soundness
-     * check on the mechanism itself, not a debug aid, so it must not be
-     * compiled away by a debug build switch.
-     */
-    if (preempt_count() != 0)
-        panic("context switch with preempt_count=%u", preempt_count());
-
-    if (!next || !next->kstack)
+static void sched_validate_next_stack(task_t *next)
+{
+    if (next->pid == 0)
         return;
-
-    /* Direct context_switch() callers (such as park.c donation) can enter with
-     * local IRQs enabled.  Keep interrupts masked across the entire switch,
-     * TLS save/restore, and switch completion so an incoming task can never be
-     * preempted between __switch() and arch_switch_tls_restore(). */
-    uint64_t switch_irq_flags = arch_local_irq_save();
-
-    /*
-     * The resumed task executes its first instruction with sp = the saved
-     * architecture-defined resume sp and no chance to validate anything: if that pointer has
-     * strayed outside the task's own kernel stack, the first stack spill
-     * faults in the exception entry stub, which recurses on the same bad sp
-     * with interrupts masked until the CPU wedges, discarding every frame
-     * on the way down.  Check both ends here, while the task struct is
-     * intact and named -- the C twin of the trap-time sp guard
-     * (aarch64/riscv64 trap.S), catching the corrupting write at its source
-     * instead of the first fault it causes.  Unconditional like the
-     * preempt_count assert above: the invariant is checked, not merely
-     * encouraged.
-     *
-     * Idle (pid 0) is exempt: it runs on the static boot stack, so its
-     * first switch-out rewires kstack onto that stack while kstack_base
-     * still names the heap stack its context never occupies.  The boot
-     * stack is static and can never be freed, so the use-after-free class
-     * this check exists for cannot touch it.
-     */
-    if (next->pid != 0) {
-        uintptr_t kc = (uintptr_t)next->kstack;
-        uintptr_t kb = (uintptr_t)next->kstack_base;
-        if (!kb || kc < kb || kc - kb > KERNEL_STACK_SIZE - sizeof(task_context_t))
-            panic("context switch: next pid=%d kstack=0x%lx base=%p outside kernel stack",
-                  next->pid, (unsigned long)kc, next->kstack_base);
-        uintptr_t ksp = arch_task_context_resume_sp((task_context_t *)kc);
-        int sp_valid = ksp >= kb && ksp - kb <= KERNEL_STACK_SIZE;
+    uintptr_t kc = (uintptr_t)next->kstack;
+    uintptr_t kb = (uintptr_t)next->kstack_base;
+    if (!kb || kc < kb || kc - kb > KERNEL_STACK_SIZE - sizeof(task_context_t))
+        panic("context switch: next pid=%d kstack=0x%lx base=%p outside kernel stack",
+              next->pid, (unsigned long)kc, next->kstack_base);
+    uintptr_t ksp = arch_task_context_resume_sp((task_context_t *)kc);
+    int sp_valid = ksp >= kb && ksp - kb <= KERNEL_STACK_SIZE;
 #ifdef ARCH_TASK_EXTRA_RESUME_STACK_VALID
-        if (!sp_valid)
-            sp_valid = ARCH_TASK_EXTRA_RESUME_STACK_VALID(next, ksp);
+    if (!sp_valid)
+        sp_valid = ARCH_TASK_EXTRA_RESUME_STACK_VALID(next, ksp);
 #endif
-        if (!sp_valid)
-            panic("context switch: next pid=%d saved sp=0x%lx kstack=0x%lx base=%p",
-                  next->pid, (unsigned long)ksp, (unsigned long)kc, next->kstack_base);
-    }
+    if (!sp_valid)
+        panic("context switch: next pid=%d saved sp=0x%lx kstack=0x%lx base=%p",
+              next->pid, (unsigned long)ksp, (unsigned long)kc, next->kstack_base);
+}
 
-    uint64_t now = timer_get_ticks();
-
-    task_t *prev = proc_current();
-    unsigned cpu = cpu_current_id();
-    (void)sched_rt_throttled_local();
-    if (prev && prev != next &&
-        __atomic_load_n(&prev->sched_policy, __ATOMIC_RELAXED) == SCHED_RR) {
-        uint64_t rr_flags = spin_lock_irqsave(&prev->park_lock);
-        uint64_t end = timer_get_ticks();
-        if (prev->cpu_run_start && end >= prev->cpu_run_start)
-            prev->cpu_runtime += end - prev->cpu_run_start;
-        prev->cpu_run_start = 0;
-        (void)rt_rr_account_task(prev, now);
-        spin_unlock_irqrestore(&prev->park_lock, rr_flags);
-    }
-    if (next && next != prev &&
-        __atomic_load_n(&next->sched_policy, __ATOMIC_RELAXED) == SCHED_RR) {
-        uint64_t rr_flags = spin_lock_irqsave(&next->park_lock);
-        next->cpu_run_start = timer_get_ticks();
-        rt_rr_dispatch_task(next, now);
-        spin_unlock_irqrestore(&next->park_lock, rr_flags);
-    }
+static void sched_charge_outgoing(task_t *prev, task_t *next,
+                                  unsigned cpu, uint64_t now)
+{
     eevdf_charge(&sched_runq[cpu], prev, now);
     if (prev && prev->cgroup && prev->cg_cpu_start > 0) {
-        /* Both cgroup helpers take the node lock on every context switch, and
-         * on a node with no quota they return without changing anything.  An
-         * unlimited node is never charged and so can never be throttled, which
-         * makes the pair of locks avoidable: quota and throttled are written
-         * only under node->lock, so a reader racing a quota change sees one of
-         * the two values rather than a torn one, and a missed unthrottle check
-         * simply runs on the next switch. */
         cg_cpu_state_t *cpu_state = &((cg_node_t *)prev->cgroup)->res.cpu;
         if (__atomic_load_n(&cpu_state->quota, __ATOMIC_RELAXED) !=
                 CG_CPU_QUOTA_MAX ||
@@ -2941,12 +2964,83 @@ static void context_switch_locked(task_t *next) {
             cg_cpu_check_unthrottle(prev->cgroup, now);
         }
     }
-
     next->cg_cpu_start = now;
+}
+
+static void sched_finish_switch_body(task_t *prev, task_t *next, task_t *old,
+                                     unsigned cpu, uint64_t switch_irq_flags)
+{
+    if (preempt_count() != 0)
+        panic("context switch with preempt_count=%u", preempt_count());
+    if (prev && prev->pid != 0) {
+        __atomic_fetch_add(&prev->perf_switches, 1, __ATOMIC_RELAXED);
+        if (prev->state == PROC_BLOCKED)
+            __atomic_fetch_add(&prev->perf_switches_vol, 1, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_add(&prev->perf_switches_invol, 1, __ATOMIC_RELAXED);
+        if (cpu < CONFIG_NR_CPUS)
+            __atomic_store_n(&sched_cpu[cpu].ctx_switches,
+                             sched_cpu[cpu].ctx_switches + 1, __ATOMIC_RELAXED);
+        else
+            __atomic_fetch_add(&g_perf_sw_context_switches, 1, __ATOMIC_RELAXED);
+    }
+    a20_trace_event((A20_TRACE_SCHED << 8) | 3, 0,
+                    prev ? (uint64_t)prev->pid : 0, next->pid);
+    if (prev && prev->pid >= 4 && next->pid >= 4)
+        ktrace_sched("[SCHED] ctxsw: %d -> %d\n", prev->pid, next->pid);
+    if (old)
+        arch_set_task_pointer(old);
+    if (prev && prev->trap_ctx)
+        ARCH_TRAP_FAST_RETURN_DISARM(prev->trap_ctx);
+    arch_switch_tls_save(prev);
+    ARCH_SCHED_SWITCH(next);
+    if (cpu < CONFIG_NR_CPUS)
+        __atomic_store_n(&sched_cpu[cpu].irq_return_preempt, NULL, __ATOMIC_RELEASE);
+    __switch(next->kstack);
+    arch_local_irq_disable();
+    arch_switch_tls_restore();
+    proc_switch_complete();
+    if (switch_irq_flags)
+        arch_local_irq_enable();
+}
+
+static void context_switch_locked(task_t *next) {
+    if (preempt_count() != 0)
+        panic("context switch with preempt_count=%u", preempt_count());
+    if (!next || !next->kstack)
+        return;
+    sched_validate_next_stack(next);
+
+    uint64_t switch_irq_flags = arch_local_irq_save();
+    uint64_t now = timer_get_ticks();
+    task_t *prev = proc_current();
+    unsigned cpu = cpu_current_id();
+
+    if ((prev && prev->pid && sched_task_rt(prev)) ||
+        (next->pid && sched_task_rt(next)) ||
+        __atomic_load_n(&sched_runq[cpu].rt_bandwidth.used, __ATOMIC_RELAXED) != 0)
+        (void)sched_rt_throttled_local();
+
+    if (prev && prev != next &&
+        __atomic_load_n(&prev->sched_policy, __ATOMIC_RELAXED) == SCHED_RR) {
+        uint64_t rr_flags = spin_lock_irqsave(&prev->park_lock);
+        uint64_t end = timer_get_ticks();
+        if (prev->cpu_run_start && end >= prev->cpu_run_start)
+            prev->cpu_runtime += end - prev->cpu_run_start;
+        prev->cpu_run_start = 0;
+        (void)rt_rr_account_task(prev, now);
+        spin_unlock_irqrestore(&prev->park_lock, rr_flags);
+    }
+    if (next != prev &&
+        __atomic_load_n(&next->sched_policy, __ATOMIC_RELAXED) == SCHED_RR) {
+        uint64_t rr_flags = spin_lock_irqsave(&next->park_lock);
+        next->cpu_run_start = timer_get_ticks();
+        rt_rr_dispatch_task(next, now);
+        spin_unlock_irqrestore(&next->park_lock, rr_flags);
+    }
+    sched_charge_outgoing(prev, next, cpu, now);
 
     if (next == prev) {
-        /* next is this CPU's own current task, so its park_lock has no other
-         * CPU contending for it and the INV-P3 exception applies directly. */
         int had_dispatch_ref =
             __atomic_load_n(&next->dispatching, __ATOMIC_RELAXED);
         uint64_t nf = spin_lock_irqsave(&next->park_lock);
@@ -2976,28 +3070,10 @@ static void context_switch_locked(task_t *next) {
         panic("context switch: queued next pid=%d", next->pid);
 #endif
 
-    /*
-     * Window 1 (A'): finish a predecessor left inactive by an earlier switch on
-     * this CPU before its slot is overwritten.  mm_context_enter() and the
-     * current-slot publication below must observe the slot we are about to
-     * write, so this has to happen first.
-     */
     proc_switch_out_finish_pending();
 
-    /*
-     * Window 2: publish the incoming task.  g_cpu_current[cpu] is written
-     * before ->state becomes PROC_RUNNING, so a remote observer sees either a
-     * selected task or an owned task and never an unowned dequeue gap.
-     */
     int had_dispatch_ref = __atomic_load_n(&next->dispatching, __ATOMIC_RELAXED);
     mm_struct_t *next_mm = next->mm;
-    /*
-     * Switching between threads of an active address space keeps this
-     * CPU in the shootdown mask, including while the old stack unwinds.
-     * Switch completion leaves the old mm only when its identity changes.
-     * Check that the bit is still set since exit can detach the local CPU
-     * from an mm before clearing the outgoing task's pointer.
-     */
     if (next_mm && (!prev || prev->mm != next_mm ||
                     !(__atomic_load_n(&next_mm->active_cpus, __ATOMIC_RELAXED) &
                       (1U << cpu))))
@@ -3014,39 +3090,7 @@ static void context_switch_locked(task_t *next) {
     spin_unlock_irqrestore(&next->park_lock, nf);
     if (had_dispatch_ref)
         proc_put(next);
-    if (prev && prev->pid != 0) {
-        __atomic_fetch_add(&prev->perf_switches, 1, __ATOMIC_RELAXED);
-        if (prev->state == PROC_BLOCKED)
-            __atomic_fetch_add(&prev->perf_switches_vol, 1, __ATOMIC_RELAXED);
-        else
-            __atomic_fetch_add(&prev->perf_switches_invol, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_perf_sw_context_switches, 1, __ATOMIC_RELAXED);
-    }
-    a20_trace_event((A20_TRACE_SCHED << 8) | 3, 0, prev ? (uint64_t)prev->pid : 0, next->pid);
-    if (prev && prev->pid >= 4 && next->pid >= 4)
-        ktrace_sched("[SCHED] ctxsw: %d -> %d\n", prev->pid, next->pid);
-    if (old)
-        arch_set_task_pointer(old);
-    if (prev && prev->trap_ctx)
-        ARCH_TRAP_FAST_RETURN_DISARM(prev->trap_ctx);
-    arch_switch_tls_save(prev);
-    ARCH_SCHED_SWITCH(next);
-    /* The outgoing task's IRQ-return window ends with its stack; see
-     * IRQ_RETURN_PREEMPT_WINDOW.  Clearing here (before the switch) means the
-     * incoming task resumes with a clean flag on this CPU. */
-    if (cpu < CONFIG_NR_CPUS)
-        __atomic_store_n(&g_irq_return_preempt[cpu], NULL, __ATOMIC_RELEASE);
-    __switch(next->kstack);
-    /* Running as the incoming task now.  x86_64 keeps the user's FS/GS bases
-     * out of the syscall path entirely, so the switch-in is the one place that
-     * republishes them (no-op on architectures that carry current in tp).
-     * Keep interrupts masked across TLS restore and switch completion, then
-     * restore the IRQ state this stack entered context_switch_locked() with. */
-    arch_local_irq_disable();
-    arch_switch_tls_restore();
-    proc_switch_complete();
-    if (switch_irq_flags)
-        arch_local_irq_enable();
+    sched_finish_switch_body(prev, next, old, cpu, switch_irq_flags);
 }
 
 void context_switch(task_t *next) {
@@ -3076,6 +3120,64 @@ static int sched_try_keep_current_locked(task_t *cur, int rt_throttled)
         keep = 1;
     }
     return keep;
+}
+
+/* Publish `next` into current/PROC_RUNNING inside the caller's already-held
+ * `next->park_lock` (releasing it before accounting and __switch), merging the
+ * sched() validation and context_switch() publication windows into one lock. */
+static void sched_publish_and_switch_locked(task_t *current, task_t *next,
+                                            task_t *idle, unsigned cpu,
+                                            uint64_t now, uint64_t nf)
+{
+    sched_validate_next_stack(next);
+#if CONFIG_DEBUG_SCHED_STATE
+    if (next != idle &&
+        (!__atomic_load_n(&next->dispatching, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&next->on_cpu, __ATOMIC_RELAXED) ||
+         __atomic_load_n(&next->owner_cpu, __ATOMIC_RELAXED) != cpu ||
+         __atomic_load_n(&next->on_rq, __ATOMIC_RELAXED)))
+        panic("sched switch: next=%d dispatch=%d on_cpu=%d on_rq=%d owner=%u cpu=%u",
+              next->pid, next->dispatching, next->on_cpu, next->on_rq,
+              next->owner_cpu, cpu);
+#else
+    (void)idle;
+#endif
+    int had_dispatch_ref = __atomic_load_n(&next->dispatching, __ATOMIC_RELAXED);
+    mm_struct_t *next_mm = next->mm;
+    if (next_mm && (!current || current->mm != next_mm ||
+                    !(__atomic_load_n(&next_mm->active_cpus, __ATOMIC_RELAXED) &
+                      (1U << cpu))))
+        mm_context_enter(next_mm, cpu);
+    task_t *old = proc_set_current(next);
+    next->state = PROC_RUNNING;
+    next->on_rq = 0;
+    __atomic_store_n(&next->dispatching, 0, __ATOMIC_RELAXED);
+    next->on_cpu = 1;
+    __atomic_store_n(&next->owner_cpu, cpu, __ATOMIC_RELAXED);
+    rseq_publish(next);
+    proc_sched_assert_task_locked(next);
+    spin_unlock_irqrestore(&next->park_lock, nf);
+    if (had_dispatch_ref)
+        proc_put(next);
+    sched_charge_outgoing(current, next, cpu, now);
+    sched_finish_switch_body(current, next, old, cpu, 0);
+}
+
+static inline int sched_can_skip_cur_lock(task_t *cur, int current_throttled)
+{
+    if (current_throttled || sched_task_rt(cur) || sched_task_dl(cur) ||
+        __atomic_load_n(&cur->affinity_migrate_pending, __ATOMIC_RELAXED))
+        return 0;
+    int st = __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE);
+    return st == PROC_BLOCKED || st == PROC_ZOMBIE || st == PROC_STOPPED;
+}
+
+static void sched_fall_to_idle(task_t *current, task_t *idle)
+{
+    if (current->pid >= 4)
+        ktrace_sched("[SCHED] fall-to-idle: cur=%d state=%d\n", current->pid,
+                     current->state);
+    context_switch(idle);
 }
 
 void sched(void) {
@@ -3145,23 +3247,21 @@ void sched(void) {
      */
     task_t *current = proc_current();
     task_t *idle = proc_idle_task();
-    /* Idle never parks, blocks, throttles, or migrates; when the runqueue is
-     * empty there is no task state to validate or transition. */
+    unsigned cpu = cpu_current_id();
     if (!next && (!current || current == idle))
         goto out;
-    /* Reuse the runqueue pick's in-lock RT accounting result. The pick and
-     * this decision run on one CPU with IRQs masked, so no intervening local
-     * RT-accounting update can invalidate the snapshot. */
+    if (next && next != current)
+        proc_switch_out_finish_pending();
+
     int current_rt_throttled = rt_throttled && sched_task_rt(current);
     int current_dl_throttled =
         current && sched_task_dl(current) && current->dl_throttled;
     int current_throttled = current_rt_throttled || current_dl_throttled;
     task_t *picked = next;
     task_t *lock_cur = (current && current != idle) ? current : NULL;
+    if (lock_cur && picked && sched_can_skip_cur_lock(lock_cur, current_throttled))
+        lock_cur = NULL;
     uint64_t nf = 0, cf = 0;
-    /* The pair helper treats a NULL first task as an empty lock set.  When
-     * current is idle, lock only picked->park_lock; otherwise lock both in
-     * ascending task-pointer order (INV-P3). */
     if (lock_cur)
         proc_lock_two_tasks(lock_cur, picked, &cf, &nf);
     else
@@ -3169,28 +3269,16 @@ void sched(void) {
     if (lock_cur && (current_throttled || current->affinity_migrate_pending) &&
         current->state == PROC_RUNNING)
         current->state = PROC_READY;
-    if (next) {
-        /* The picked task must still be publishable: a wake, exit or stop
-         * racing the pick may have moved it out of READY.  Returning it to the
-         * runqueue is the unpick, which nests park_lock -> runq_lock. */
-        int publishable = next->state == PROC_READY && next->kstack &&
-                          !__atomic_load_n(&next->on_cpu, __ATOMIC_RELAXED);
-        if (!publishable) {
-            sched_runq_unpick_locked(next);
-            next = NULL;
-        }
+    if (next && !(next->state == PROC_READY && next->kstack &&
+                  !__atomic_load_n(&next->on_cpu, __ATOMIC_RELAXED))) {
+        sched_runq_unpick_locked(next);
+        next = NULL;
     }
     if (next && lock_cur && !current_throttled &&
         current->state == PROC_READY && current->on_cpu &&
         !current->affinity_migrate_pending &&
-        __atomic_load_n(&current->owner_cpu, __ATOMIC_RELAXED) ==
-            cpu_current_id() &&
+        __atomic_load_n(&current->owner_cpu, __ATOMIC_RELAXED) == cpu &&
         sched_task_strictly_preempts(current, next)) {
-        /*
-         * A READY current task is still the CPU owner until switch completion
-         * and therefore cannot sit on the runqueue beside next. If it strictly
-         * outranks next (not merely ties), retain it and return next atomically.
-         */
         sched_runq_unpick_locked(next);
         current->state = PROC_RUNNING;
         next = NULL;
@@ -3202,32 +3290,33 @@ void sched(void) {
                   current->pid);
         next->exec_start = now;
         next->eevdf_last_account = now;
-        if (lock_cur)
-            proc_unlock_two_tasks(lock_cur, picked, cf, nf);
-        else
-            spin_unlock_irqrestore(&picked->park_lock, nf);
+        if (next != current && next->sched_policy != SCHED_RR &&
+            (!current || current->sched_policy != SCHED_RR)) {
+            if (lock_cur)
+                spin_unlock_irqrestore(&lock_cur->park_lock, cf);
+            sched_publish_and_switch_locked(current, next, idle, cpu, now, nf);
+            goto out;
+        }
+        if (lock_cur) proc_unlock_two_tasks(lock_cur, picked, cf, nf);
+        else spin_unlock_irqrestore(&picked->park_lock, nf);
         context_switch_locked(next);
         goto out;
     }
     if (!lock_cur) {
         spin_unlock_irqrestore(&picked->park_lock, nf);
+        if (!current || current == idle)
+            goto out;
+        uint64_t rcf = spin_lock_irqsave(&current->park_lock);
+        int kept = sched_try_keep_current_locked(current, current_throttled);
+        spin_unlock_irqrestore(&current->park_lock, rcf);
+        if (!kept)
+            sched_fall_to_idle(current, idle);
         goto out;
     }
-    /* The empty-pick keep decision already holds current->park_lock with IRQs
-     * masked.  If it declines to keep, any wake racing after unlock sees
-     * current->on_cpu == 1 and is published onto the runqueue by
-     * proc_switch_complete() once idle takes over the stack, so no extra
-     * park_lock re-acquires are needed before context_switch(idle). */
-    if (sched_try_keep_current_locked(current, current_throttled)) {
-        proc_unlock_two_tasks(lock_cur, picked, cf, nf);
-        goto out;
-    }
+    int kept = sched_try_keep_current_locked(current, current_throttled);
     proc_unlock_two_tasks(lock_cur, picked, cf, nf);
-
-    if (current->pid >= 4)
-        ktrace_sched("[SCHED] fall-to-idle: cur=%d state=%d\n", current->pid,
-                     current->state);
-    context_switch(idle);
+    if (!kept)
+        sched_fall_to_idle(current, idle);
 
 out:
     /* A switched-out task returns here only when that same task is resumed. */

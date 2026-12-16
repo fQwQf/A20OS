@@ -80,8 +80,8 @@ static uint64_t perf_source_value(a20_perf_event_t *ev)
         return total >= major ? total - major : 0;
     }
     case PERF_COUNT_SW_CONTEXT_SWITCHES:
-        return __atomic_load_n(t ? &t->perf_switches : &g_perf_sw_context_switches,
-                               __ATOMIC_RELAXED);
+        return t ? __atomic_load_n(&t->perf_switches, __ATOMIC_RELAXED)
+                 : proc_sched_total_context_switches();
     default:
         return 0;
     }
