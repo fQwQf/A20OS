@@ -904,6 +904,12 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
 {
     if (!caller || !target)
         return 0;
+    /* Same-thread-group fast path: tgid is immutable for the task's lifetime
+     * and task_cred_snapshot() is an acquire load over the task-local retired
+     * cred chain.  Preserves SEC_CRED_RETIRED_MAX fail-closed semantics while
+     * avoiding two park_lock acquisitions on self/sibling procfs lookups. */
+    if (caller->tgid == target->tgid)
+        return task_cred_snapshot(caller) && task_cred_snapshot(target);
     /* Credentials and the thread-group id are per-task state, so the two-task
      * INV-P3 ordering applies: caller and target are locked in ascending
      * task-pointer order rather than in argument order.  Acquiring a spinlock
