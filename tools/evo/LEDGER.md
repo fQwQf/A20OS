@@ -286,6 +286,43 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### `gen-7` — Lock-Free Slab-Backed `pt_meta`, Zero-False-Sharing Slab/MCS Pools, Tight-Run COW Batching & `pt_audit.c` Split
+- **Tag**: `gen-7` (`evo/main`, `evo/gen-7-mm-alloc-slab-pfa-pt`)
+- **Theme**: Eliminate slab false sharing & 64-bit hardware division, move `pt_meta_t` (624 B) from 4 KiB PFA pages + 2× global `pfa.lock` to lock-free atomic publication + per-CPU slab, batch PFA refills & `frame_put_many()`, crush `mm_fork_scalar_calls` to 0 via tight-run `1..64` COW batching, and pull `pt.c` below 2,000 SLOC while decomposing `linux_madvise_mm` (CC=103).
+- **Key Changes** (5 atomic commits):
+  1. **Zero-false-sharing slab & batched PFA** (`55ca8ab5`): Cache-line-aligned `slab_cache_t`, separated read-only `slab_objs_per_slab[]` so `kfree()`/`slab_page_valid()` never bounces `caches[idx].lock`, O(1) `__builtin_clz` size-class lookup, power-of-2 shift/mask replacing 64-bit hardware `DIV` in `slab_alloc_obj_locked`/`slab_free_obj_locked`, page-offset fast-check avoiding `bhdr` load & `arch_read_ra()` on slab `kfree()`, 64-byte header-only zero in `slab_grow()`; bulk power-of-2 chunk refill (`pfa_alloc_order0_refill_locked`) and batched single-IRQ-disable `pfa_put_order0_batch_local` in `frame_put_many()`, decomposing `frame.c` to 0 >100 SLOC / 0 CC>25 (<1,000 SLOC).
+  2. **Tight-run `1..64`-page COW batching & fast `pt_destroy_user`** (`5713aadf`): Replaced 2 KiB stack zeroing in `kernel/mm/cow_clone.rs` with `MaybeUninit`, tightened batch window in `kernel/mm/cow.c` to last present PTE (`actual_nr >= 1` while skipping trailing empty slots) and decomposed `cow.c` to 0 >100 SLOC / 0 CC>25; 4-slot empty-run skip + removed dead `mm_pt_note_absent()` in `pt_destroy_user_recursive()` (`kernel/mm/mm.c`); skipped redundant `arch_tlb_flush()` in `mm_destroy_impl()` when `mm->active_cpus == 0` (`kernel/mm/vm.c`).
+  3. **Decompose `linux_madvise_mm` (CC 103 → 18) & `oom.c`** (`776b957e`): Decomposed `linux_madvise_mm`, `sys_mmap`, `sys_mincore` (`kernel/abi/linux/sys_mm.c` → 0 >100 SLOC / 0 CC>25) and `swap_out_task_pages` (`kernel/mm/oom.c` → 0 >100 SLOC / 0 CC>25).
+  4. **Lock-free slab-backed `pt_meta`, aligned MCS pool & `pt_audit.c` split** (`cc18a112`): Cache-line-aligned `g_pt_mcs_pool[CONFIG_NR_CPUS]` (eliminating cross-CPU false sharing on 56K–85K PT lock ops), switched `pt_meta_t` from 4 KiB PFA pages to `kmalloc`/`kmalloc_atomic` (4× denser), replaced `pfa.lock` in `mm_pt_node_init_mode`/`mm_pt_node_fini` with atomic acquire/release on `pfa.meta[pfn].flags`/`.pt`, decomposed `mm_addrspace_lock`, and extracted cold page-table/stage-2 auditor into `kernel/mm/pt_audit.c` (pulling `kernel/mm/pt.c` from 2,107 → 1,787 SLOC).
+  5. **MM cleanup & residual CC>25 decomposition** (`7e2ac739`): Decomposed `swap_register_device_impl` (`swap.c` → 0 >100 SLOC / 0 CC>25), `a20_usercopy_page_access` & `pt_unmap_base_run` (`mm.c`), `mm_brk_locked` & `mm_file_zap_range` (`munmap.c` → 0 >100 SLOC / 0 CC>25), and compacted `frame.c` hist dump / `cow.c` NOMMU stubs / `pt_audit.c`.
+
+| Category | Metric | Gen-6 (`151c3a13`) | Gen-7 (`7e2ac739`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Complexity** | `kernel.sloc` | 449,919 | **449,903** | **-16 (BETTER)** |
+| (Strict Static | `kernel.files_over_1000_sloc` | 86 | **86** | **SAME** |
+| Gate vs `gen-6`) | `kernel.files_over_2000_sloc` | 12 | **11** | **-1 (`pt.c` <2000)** |
+| | `kernel.fn_over_100_sloc` | 233 | **225** | **-8 (BETTER)** |
+| | `kernel.fn_cc_over_25` | 492 | **476** | **-16 (BETTER)** |
+| | `build.impl_selector_count` | 45 | **45** | **100% preserved** |
+| **Footprint** | `x86_64` `kernel.elf` `file_bytes` / `.text` | 8,624,168 / 6,822,234 B | **8,620,560 / 6,815,874 B** | **-3,608 B / -6,360 B** |
+| (`CONFIG_UBSAN=0`) | `x86_64` `kernel.elf` `.data` / `.bss` | 141,160 / 13,698,920 B | **141,160 / 13,703,016 B** | 0 B / +4,096 B |
+| **KVM Runtime** | `exec_bench` `mm_destroy_ticks` / `exec_best_median_ns` | 23.46M / 559.1 µs | **15.10M / 523.6 µs** | **1.55× / 1.07× faster** |
+| (Paired `A,B,B,A×2`, | `exec_bench` `mm_fork_scalar_calls` / wall | 3,534 / 0.248 s | **0 / 0.238 s** | **0 scalar / 1.04×** |
+| `SMP=4`, | `mm_bench` `phase_a_ns` (128 MiB madvise) / `mm_destroy` | 580.9 µs / 480 | **454.7 µs / 422** | **1.28× / 1.14× faster** |
+| `CONFIG_UBSAN=0`, | `procfs_stress` wall / `elapsed_ticks` / `mm_destroy` | 0.072 s / 75.27M / 156.2K | **0.062 s / 70.11M / 93.6K** | **1.16× / 1.07× / 1.67×** |
+| 64/64 PASS) | `net_stress` wall / `slab_cache` wait / `mm_destroy` | 0.095 s / 16,390 / 747.5K | **0.084 s / 0 / 534.7K** | **1.12× / 0 wait / 1.40×** |
+| | `vfs_bench` `elapsed_ticks` / `create` / `read` / `stat` | 85.48M / 15.31 / 15.74 / 4.23 µs | **81.71M / 13.15 / 13.69 / 3.97 µs** | **1.05× / 1.16× / 1.15× / 1.06×** |
+| | `futex_stress` `mm_fork_ticks` / `mm_destroy_ticks` | 6.32M / 4.04M | **4.78M / 2.63M** | **1.32× / 1.54× faster** |
+| | `vfs_concurrency` `mm_destroy` / `park_lock` / `dcache` wait | 162.0K / 9,490 / 7,174 | **110.2K / 2,581 / 988** | **1.47× / 3.68× / 7.26×** |
+
+**Gate Evidence**:
+- Gate 0: `metrics.py --gate-strict` vs `gen-6` (0 regressions), `make check`, `check-docs`, `check-driver-dma-paths`, `check-x86-drvmod-isa`, `rustc --edition 2021 --test` on `cow_clone.rs` (0 warn), `vma_region.rs` (5/5), `madvise_policy.rs`, `munmap_txn.rs`, `oom_policy.rs` — **ALL PASS**.
+- Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` dual alternate (`VMA_IMPL=rust MM_SHUTDOWN_WRITE_IMPL=rust`), `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, `check-{aarch64,riscv64,arm32,riscv32,loongarch64}-bringup` — **ALL PASS**.
+- Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 workloads PASS, 0 UBSAN/panic) — **ALL PASS**.
+- Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`, saved at `tools/evo/baselines/gen-7-runtime-compare-x86_64.json`) — **64/64 PASS**.
+
+---
+
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
