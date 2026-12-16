@@ -296,668 +296,437 @@ nd6_process_autoconfig_prefix(struct netif *netif,
  * @param p the nd packet, p->payload pointing to the icmpv6 header
  * @param inp the netif on which this packet was received
  */
-void
-nd6_input(struct pbuf *p, struct netif *inp)
+static void
+nd6_drop_lenerr(struct pbuf *p)
 {
-  u8_t msg_type;
+  ND6_STATS_INC(nd6.lenerr);
+  ND6_STATS_INC(nd6.drop);
+  pbuf_free(p);
+}
+
+static void
+nd6_drop_proterr(struct pbuf *p)
+{
+  ND6_STATS_INC(nd6.proterr);
+  ND6_STATS_INC(nd6.drop);
+  pbuf_free(p);
+}
+
+static struct lladdr_option *
+nd6_opt_lladdr(struct pbuf *p, u16_t hdr_len)
+{
+  if (p->len < hdr_len + 2) {
+    return NULL;
+  }
+  struct lladdr_option *opt = (struct lladdr_option *)((u8_t *)p->payload + hdr_len);
+  if (p->len < hdr_len + (opt->length << 3)) {
+    return NULL;
+  }
+  return opt;
+}
+
+static void
+nd6_input_na(struct pbuf *p, struct netif *inp)
+{
+  if (p->len < sizeof(struct na_header)) {
+    nd6_drop_lenerr(p);
+    return;
+  }
+  struct na_header *na_hdr = (struct na_header *)p->payload;
+  ip6_addr_t target_address;
+  ip6_addr_copy_from_packed(target_address, na_hdr->target_address);
+  ip6_addr_assign_zone(&target_address, IP6_UNICAST, inp);
+  if (IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM || na_hdr->code != 0 ||
+      ip6_addr_ismulticast(&target_address)) {
+    nd6_drop_proterr(p);
+    return;
+  }
+
   s8_t i;
-  s16_t dest_idx;
-  union ra_options ra_buffer;
-
-  LWIP_ASSERT("ND6 input requires the control barrier", a20_lwip_control_is_held());
-
-  ND6_STATS_INC(nd6.recv);
-
-  msg_type = *((u8_t *)p->payload);
-  switch (msg_type) {
-  case ICMP6_TYPE_NA: /* Neighbor Advertisement. */
-  {
-    struct na_header *na_hdr;
-    struct lladdr_option *lladdr_opt;
-    ip6_addr_t target_address;
-
-    /* Check that na header fits in packet. */
-    if (p->len < (sizeof(struct na_header))) {
-      /* @todo debug message */
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.lenerr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    na_hdr = (struct na_header *)p->payload;
-
-    /* Create an aligned, zoned copy of the target address. */
-    ip6_addr_copy_from_packed(target_address, na_hdr->target_address);
-    ip6_addr_assign_zone(&target_address, IP6_UNICAST, inp);
-
-    /* Check a subset of the other RFC 4861 Sec. 7.1.2 requirements. */
-    if (IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM || na_hdr->code != 0 ||
-        ip6_addr_ismulticast(&target_address)) {
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.proterr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    /* @todo RFC MUST: if IP destination is multicast, Solicited flag is zero */
-    /* @todo RFC MUST: all included options have a length greater than zero */
-
-    /* Unsolicited NA?*/
-    if (ip6_addr_ismulticast(ip6_current_dest_addr())) {
-      /* This is an unsolicited NA.
-       * link-layer changed?
-       * part of DAD mechanism? */
-
+  if (ip6_addr_ismulticast(ip6_current_dest_addr())) {
 #if LWIP_IPV6_DUP_DETECT_ATTEMPTS
-      /* If the target address matches this netif, it is a DAD response. */
-      for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
-        if (!ip6_addr_isinvalid(netif_ip6_addr_state(inp, i)) &&
-            !ip6_addr_isduplicated(netif_ip6_addr_state(inp, i)) &&
-            ip6_addr_eq(&target_address, netif_ip6_addr(inp, i))) {
-          /* We are using a duplicate address. */
-          nd6_duplicate_addr_detected(inp, i);
-
-          pbuf_free(p);
-          return;
-        }
-      }
-#endif /* LWIP_IPV6_DUP_DETECT_ATTEMPTS */
-
-      /* Check that link-layer address option also fits in packet. */
-      if (p->len < (sizeof(struct na_header) + 2)) {
-        /* @todo debug message */
-        pbuf_free(p);
-        ND6_STATS_INC(nd6.lenerr);
-        ND6_STATS_INC(nd6.drop);
-        return;
-      }
-
-      lladdr_opt = (struct lladdr_option *)((u8_t*)p->payload + sizeof(struct na_header));
-
-      if (p->len < (sizeof(struct na_header) + (lladdr_opt->length << 3))) {
-        /* @todo debug message */
-        pbuf_free(p);
-        ND6_STATS_INC(nd6.lenerr);
-        ND6_STATS_INC(nd6.drop);
-        return;
-      }
-
-      /* This is an unsolicited NA, most likely there was a LLADDR change. */
-      i = nd6_find_neighbor_cache_entry(&target_address);
-      if (i >= 0) {
-        if (na_hdr->flags & ND6_FLAG_OVERRIDE) {
-          MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
-        }
-      }
-    } else {
-      /* This is a solicited NA.
-       * neighbor address resolution response?
-       * neighbor unreachability detection response? */
-
-      /* Find the cache entry corresponding to this na. */
-      i = nd6_find_neighbor_cache_entry(&target_address);
-      if (i < 0) {
-        /* We no longer care about this target address. drop it. */
-        pbuf_free(p);
-        return;
-      }
-
-      /* Update cache entry. */
-      if ((na_hdr->flags & ND6_FLAG_OVERRIDE) ||
-          (neighbor_cache[i].state == ND6_INCOMPLETE)) {
-        /* Check that link-layer address option also fits in packet. */
-        if (p->len < (sizeof(struct na_header) + 2)) {
-          /* @todo debug message */
-          pbuf_free(p);
-          ND6_STATS_INC(nd6.lenerr);
-          ND6_STATS_INC(nd6.drop);
-          return;
-        }
-
-        lladdr_opt = (struct lladdr_option *)((u8_t*)p->payload + sizeof(struct na_header));
-
-        if (p->len < (sizeof(struct na_header) + (lladdr_opt->length << 3))) {
-          /* @todo debug message */
-          pbuf_free(p);
-          ND6_STATS_INC(nd6.lenerr);
-          ND6_STATS_INC(nd6.drop);
-          return;
-        }
-
-        MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
-      }
-
-      neighbor_cache[i].netif = inp;
-      neighbor_cache[i].state = ND6_REACHABLE;
-      neighbor_cache[i].counter.reachable_time = reachable_time;
-
-      /* Send queued packets, if any. */
-      if (neighbor_cache[i].q != NULL) {
-        nd6_send_q(i);
-      }
-    }
-
-    break; /* ICMP6_TYPE_NA */
-  }
-  case ICMP6_TYPE_NS: /* Neighbor solicitation. */
-  {
-    struct ns_header *ns_hdr;
-    struct lladdr_option *lladdr_opt;
-    ip6_addr_t target_address;
-    u8_t accepted;
-
-    /* Check that ns header fits in packet. */
-    if (p->len < sizeof(struct ns_header)) {
-      /* @todo debug message */
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.lenerr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    ns_hdr = (struct ns_header *)p->payload;
-
-    /* Create an aligned, zoned copy of the target address. */
-    ip6_addr_copy_from_packed(target_address, ns_hdr->target_address);
-    ip6_addr_assign_zone(&target_address, IP6_UNICAST, inp);
-
-    /* Check a subset of the other RFC 4861 Sec. 7.1.1 requirements. */
-    if (IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM || ns_hdr->code != 0 ||
-       ip6_addr_ismulticast(&target_address)) {
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.proterr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    /* @todo RFC MUST: all included options have a length greater than zero */
-    /* @todo RFC MUST: if IP source is 'any', destination is solicited-node multicast address */
-    /* @todo RFC MUST: if IP source is 'any', there is no source LL address option */
-
-    /* Check if there is a link-layer address provided. Only point to it if in this buffer. */
-    if (p->len >= (sizeof(struct ns_header) + 2)) {
-      lladdr_opt = (struct lladdr_option *)((u8_t*)p->payload + sizeof(struct ns_header));
-      if (p->len < (sizeof(struct ns_header) + (lladdr_opt->length << 3))) {
-        lladdr_opt = NULL;
-      }
-    } else {
-      lladdr_opt = NULL;
-    }
-
-    /* Check if the target address is configured on the receiving netif. */
-    accepted = 0;
-    for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i) {
-      if ((ip6_addr_isvalid(netif_ip6_addr_state(inp, i)) ||
-           (ip6_addr_istentative(netif_ip6_addr_state(inp, i)) &&
-            ip6_addr_isany(ip6_current_src_addr()))) &&
+    for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
+      if (!ip6_addr_isinvalid(netif_ip6_addr_state(inp, i)) &&
+          !ip6_addr_isduplicated(netif_ip6_addr_state(inp, i)) &&
           ip6_addr_eq(&target_address, netif_ip6_addr(inp, i))) {
-        accepted = 1;
-        break;
-      }
-    }
-
-    /* NS not for us? */
-    if (!accepted) {
-      pbuf_free(p);
-      return;
-    }
-
-    /* Check for ANY address in src (DAD algorithm). */
-    if (ip6_addr_isany(ip6_current_src_addr())) {
-      /* Sender is validating this address. */
-      for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i) {
-        if (!ip6_addr_isinvalid(netif_ip6_addr_state(inp, i)) &&
-            ip6_addr_eq(&target_address, netif_ip6_addr(inp, i))) {
-          /* Send a NA back so that the sender does not use this address. */
-          nd6_send_na(inp, netif_ip6_addr(inp, i), ND6_FLAG_OVERRIDE | ND6_SEND_FLAG_ALLNODES_DEST);
-          if (ip6_addr_istentative(netif_ip6_addr_state(inp, i))) {
-            /* We shouldn't use this address either. */
-            nd6_duplicate_addr_detected(inp, i);
-          }
-        }
-      }
-    } else {
-      /* Sender is trying to resolve our address. */
-      /* Verify that they included their own link-layer address. */
-      if (lladdr_opt == NULL) {
-        /* Not a valid message. */
+        nd6_duplicate_addr_detected(inp, i);
         pbuf_free(p);
-        ND6_STATS_INC(nd6.proterr);
-        ND6_STATS_INC(nd6.drop);
         return;
       }
-
-      i = nd6_find_neighbor_cache_entry(ip6_current_src_addr());
-      if (i>= 0) {
-        /* We already have a record for the solicitor. */
-        if (neighbor_cache[i].state == ND6_INCOMPLETE) {
-          neighbor_cache[i].netif = inp;
-          MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
-
-          /* Delay probe in case we get confirmation of reachability from upper layer (TCP). */
-          neighbor_cache[i].state = ND6_DELAY;
-          neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
-        }
-      } else {
-        /* Add their IPv6 address and link-layer address to neighbor cache.
-         * We will need it at least to send a unicast NA message, but most
-         * likely we will also be communicating with this node soon. */
-        i = nd6_new_neighbor_cache_entry();
-        if (i < 0) {
-          /* We couldn't assign a cache entry for this neighbor.
-           * we won't be able to reply. drop it. */
-          pbuf_free(p);
-          ND6_STATS_INC(nd6.memerr);
-          return;
-        }
-        neighbor_cache[i].netif = inp;
-        MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
-        ip6_addr_set(&(neighbor_cache[i].next_hop_address), ip6_current_src_addr());
-
-        /* Receiving a message does not prove reachability: only in one direction.
-         * Delay probe in case we get confirmation of reachability from upper layer (TCP). */
-        neighbor_cache[i].state = ND6_DELAY;
-        neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
-      }
-
-      /* Send back a NA for us. Allocate the reply pbuf. */
-      nd6_send_na(inp, &target_address, ND6_FLAG_SOLICITED | ND6_FLAG_OVERRIDE);
     }
-
-    break; /* ICMP6_TYPE_NS */
+#endif
+    struct lladdr_option *lladdr_opt = nd6_opt_lladdr(p, sizeof(struct na_header));
+    if (lladdr_opt == NULL) {
+      nd6_drop_lenerr(p);
+      return;
+    }
+    i = nd6_find_neighbor_cache_entry(&target_address);
+    if (i >= 0 && (na_hdr->flags & ND6_FLAG_OVERRIDE)) {
+      MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
+    }
+    pbuf_free(p);
+    return;
   }
-  case ICMP6_TYPE_RA: /* Router Advertisement. */
-  {
-    struct ra_header *ra_hdr;
-    u8_t *buffer; /* Used to copy options. */
-    u16_t offset;
-#if LWIP_ND6_RDNSS_MAX_DNS_SERVERS
-    /* There can be multiple RDNSS options per RA */
-    u8_t rdnss_server_idx = 0;
-#endif /* LWIP_ND6_RDNSS_MAX_DNS_SERVERS */
 
-    /* Check that RA header fits in packet. */
-    if (p->len < sizeof(struct ra_header)) {
-      /* @todo debug message */
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.lenerr);
-      ND6_STATS_INC(nd6.drop);
+  i = nd6_find_neighbor_cache_entry(&target_address);
+  if (i < 0) {
+    pbuf_free(p);
+    return;
+  }
+  if ((na_hdr->flags & ND6_FLAG_OVERRIDE) || neighbor_cache[i].state == ND6_INCOMPLETE) {
+    struct lladdr_option *lladdr_opt = nd6_opt_lladdr(p, sizeof(struct na_header));
+    if (lladdr_opt == NULL) {
+      nd6_drop_lenerr(p);
       return;
     }
+    MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
+  }
+  neighbor_cache[i].netif = inp;
+  neighbor_cache[i].state = ND6_REACHABLE;
+  neighbor_cache[i].counter.reachable_time = reachable_time;
+  if (neighbor_cache[i].q != NULL) {
+    nd6_send_q(i);
+  }
+  pbuf_free(p);
+}
 
-    ra_hdr = (struct ra_header *)p->payload;
+static void
+nd6_input_ns(struct pbuf *p, struct netif *inp)
+{
+  if (p->len < sizeof(struct ns_header)) {
+    nd6_drop_lenerr(p);
+    return;
+  }
+  struct ns_header *ns_hdr = (struct ns_header *)p->payload;
+  ip6_addr_t target_address;
+  ip6_addr_copy_from_packed(target_address, ns_hdr->target_address);
+  ip6_addr_assign_zone(&target_address, IP6_UNICAST, inp);
+  if (IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM || ns_hdr->code != 0 ||
+      ip6_addr_ismulticast(&target_address)) {
+    nd6_drop_proterr(p);
+    return;
+  }
 
-    /* Check a subset of the other RFC 4861 Sec. 6.1.2 requirements. */
-    if (!ip6_addr_islinklocal(ip6_current_src_addr()) ||
-        IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM || ra_hdr->code != 0) {
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.proterr);
-      ND6_STATS_INC(nd6.drop);
-      return;
+  struct lladdr_option *lladdr_opt = nd6_opt_lladdr(p, sizeof(struct ns_header));
+  u8_t accepted = 0;
+  s8_t i;
+  for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i) {
+    if ((ip6_addr_isvalid(netif_ip6_addr_state(inp, i)) ||
+         (ip6_addr_istentative(netif_ip6_addr_state(inp, i)) &&
+          ip6_addr_isany(ip6_current_src_addr()))) &&
+        ip6_addr_eq(&target_address, netif_ip6_addr(inp, i))) {
+      accepted = 1;
+      break;
     }
+  }
+  if (!accepted) {
+    pbuf_free(p);
+    return;
+  }
 
-    /* @todo RFC MUST: all included options have a length greater than zero */
-
-    /* If we are sending RS messages, stop. */
-#if LWIP_IPV6_SEND_ROUTER_SOLICIT
-    /* ensure at least one solicitation is sent (see RFC 4861, ch. 6.3.7) */
-    if ((inp->rs_count < LWIP_ND6_MAX_MULTICAST_SOLICIT) ||
-        (nd6_send_rs(inp) == ERR_OK)) {
-      inp->rs_count = 0;
-    } else {
-      inp->rs_count = 1;
+  if (ip6_addr_isany(ip6_current_src_addr())) {
+    for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; ++i) {
+      if (!ip6_addr_isinvalid(netif_ip6_addr_state(inp, i)) &&
+          ip6_addr_eq(&target_address, netif_ip6_addr(inp, i))) {
+        nd6_send_na(inp, netif_ip6_addr(inp, i), ND6_FLAG_OVERRIDE | ND6_SEND_FLAG_ALLNODES_DEST);
+        if (ip6_addr_istentative(netif_ip6_addr_state(inp, i))) {
+          nd6_duplicate_addr_detected(inp, i);
+        }
+      }
     }
-#endif /* LWIP_IPV6_SEND_ROUTER_SOLICIT */
+    pbuf_free(p);
+    return;
+  }
 
-    /* Get the matching default router entry. */
-    i = nd6_get_router(ip6_current_src_addr(), inp);
+  if (lladdr_opt == NULL) {
+    nd6_drop_proterr(p);
+    return;
+  }
+  i = nd6_find_neighbor_cache_entry(ip6_current_src_addr());
+  if (i >= 0) {
+    if (neighbor_cache[i].state == ND6_INCOMPLETE) {
+      neighbor_cache[i].netif = inp;
+      MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
+      neighbor_cache[i].state = ND6_DELAY;
+      neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
+    }
+  } else {
+    i = nd6_new_neighbor_cache_entry();
     if (i < 0) {
-      /* Create a new router entry. */
-      i = nd6_new_router(ip6_current_src_addr(), inp);
-    }
-
-    if (i < 0) {
-      /* Could not create a new router entry. */
       pbuf_free(p);
       ND6_STATS_INC(nd6.memerr);
       return;
     }
+    neighbor_cache[i].netif = inp;
+    MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
+    ip6_addr_set(&(neighbor_cache[i].next_hop_address), ip6_current_src_addr());
+    neighbor_cache[i].state = ND6_DELAY;
+    neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
+  }
+  nd6_send_na(inp, &target_address, ND6_FLAG_SOLICITED | ND6_FLAG_OVERRIDE);
+  pbuf_free(p);
+}
 
-    /* Re-set invalidation timer. */
-    default_router_list[i].invalidation_timer = lwip_htons(ra_hdr->router_lifetime);
-
-    /* Re-set default timer values. */
-#if LWIP_ND6_ALLOW_RA_UPDATES
-    if (ra_hdr->retrans_timer > 0) {
-      retrans_timer = lwip_htonl(ra_hdr->retrans_timer);
+static void
+nd6_input_ra_prefix(struct netif *inp, struct prefix_option *prefix_opt)
+{
+  ip6_addr_t prefix_addr;
+  ip6_addr_copy_from_packed(prefix_addr, prefix_opt->prefix);
+  ip6_addr_assign_zone(&prefix_addr, IP6_UNICAST, inp);
+  if (ip6_addr_islinklocal(&prefix_addr)) {
+    return;
+  }
+  if ((prefix_opt->flags & ND6_PREFIX_FLAG_ON_LINK) && prefix_opt->prefix_length == 64) {
+    u32_t valid_life = lwip_htonl(prefix_opt->valid_lifetime);
+    s8_t prefix = nd6_get_onlink_prefix(&prefix_addr, inp);
+    if (prefix < 0 && valid_life > 0) {
+      prefix = nd6_new_onlink_prefix(&prefix_addr, inp);
     }
-    if (ra_hdr->reachable_time > 0) {
-      reachable_time = lwip_htonl(ra_hdr->reachable_time);
+    if (prefix >= 0) {
+      prefix_list[prefix].invalidation_timer = valid_life;
     }
-#endif /* LWIP_ND6_ALLOW_RA_UPDATES */
-
-    /* @todo set default hop limit... */
-    /* ra_hdr->current_hop_limit;*/
-
-    /* Update flags in local entry (incl. preference). */
-    default_router_list[i].flags = ra_hdr->flags;
-
-#if LWIP_IPV6_DHCP6
-    /* Trigger DHCPv6 if enabled */
-    dhcp6_nd6_ra_trigger(inp, ra_hdr->flags & ND6_RA_FLAG_MANAGED_ADDR_CONFIG,
-      ra_hdr->flags & ND6_RA_FLAG_OTHER_CONFIG);
-#endif
-
-    /* Offset to options. */
-    offset = sizeof(struct ra_header);
-
-    /* Process each option. */
-    while ((p->tot_len - offset) >= 2) {
-      u8_t option_type;
-      u16_t option_len;
-      int option_len8 = pbuf_try_get_at(p, offset + 1);
-      if (option_len8 <= 0) {
-        /* read beyond end or zero length */
-        goto lenerr_drop_free_return;
-      }
-      option_len = ((u8_t)option_len8) << 3;
-      if (option_len > p->tot_len - offset) {
-        /* short packet (option does not fit in) */
-        goto lenerr_drop_free_return;
-      }
-      if (p->len == p->tot_len) {
-        /* no need to copy from contiguous pbuf */
-        buffer = &((u8_t*)p->payload)[offset];
-      } else {
-        /* check if this option fits into our buffer */
-        if (option_len > sizeof(ra_buffer)) {
-          option_type = pbuf_get_at(p, offset);
-          /* invalid option length */
-          if (option_type != ND6_OPTION_TYPE_RDNSS) {
-            goto lenerr_drop_free_return;
-          }
-          /* we allow RDNSS option to be longer - we'll just drop some servers */
-          option_len = sizeof(ra_buffer);
-        }
-        buffer = (u8_t*)&ra_buffer;
-        option_len = pbuf_copy_partial(p, &ra_buffer, option_len, offset);
-      }
-      option_type = buffer[0];
-      switch (option_type) {
-      case ND6_OPTION_TYPE_SOURCE_LLADDR:
-      {
-        struct lladdr_option *lladdr_opt;
-        if (option_len < (ND6_LLADDR_OPTION_MIN_LENGTH + inp->hwaddr_len)) {
-          goto lenerr_drop_free_return;
-        }
-        lladdr_opt = (struct lladdr_option *)buffer;
-        if ((default_router_list[i].neighbor_entry != NULL) &&
-            (default_router_list[i].neighbor_entry->state == ND6_INCOMPLETE)) {
-          SMEMCPY(default_router_list[i].neighbor_entry->lladdr, lladdr_opt->addr, inp->hwaddr_len);
-          default_router_list[i].neighbor_entry->state = ND6_REACHABLE;
-          default_router_list[i].neighbor_entry->counter.reachable_time = reachable_time;
-        }
-        break;
-      }
-      case ND6_OPTION_TYPE_MTU:
-      {
-        struct mtu_option *mtu_opt;
-        u32_t mtu32;
-        if (option_len < sizeof(struct mtu_option)) {
-          goto lenerr_drop_free_return;
-        }
-        mtu_opt = (struct mtu_option *)buffer;
-        mtu32 = lwip_htonl(mtu_opt->mtu);
-        if ((mtu32 >= IP6_MIN_MTU_LENGTH) && (mtu32 <= 0xffff)) {
-#if LWIP_ND6_ALLOW_RA_UPDATES
-          if (inp->mtu) {
-            /* don't set the mtu for IPv6 higher than the netif driver supports */
-            inp->mtu6 = LWIP_MIN(LWIP_MIN(inp->mtu, inp->mtu6), (u16_t)mtu32);
-          } else {
-            inp->mtu6 = (u16_t)mtu32;
-          }
-#endif /* LWIP_ND6_ALLOW_RA_UPDATES */
-        }
-        break;
-      }
-      case ND6_OPTION_TYPE_PREFIX_INFO:
-      {
-        struct prefix_option *prefix_opt;
-        ip6_addr_t prefix_addr;
-        if (option_len < sizeof(struct prefix_option)) {
-          goto lenerr_drop_free_return;
-        }
-
-        prefix_opt = (struct prefix_option *)buffer;
-
-        /* Get a memory-aligned copy of the prefix. */
-        ip6_addr_copy_from_packed(prefix_addr, prefix_opt->prefix);
-        ip6_addr_assign_zone(&prefix_addr, IP6_UNICAST, inp);
-
-        if (!ip6_addr_islinklocal(&prefix_addr)) {
-          if ((prefix_opt->flags & ND6_PREFIX_FLAG_ON_LINK) &&
-              (prefix_opt->prefix_length == 64)) {
-            /* Add to on-link prefix list. */
-            u32_t valid_life;
-            s8_t prefix;
-
-            valid_life = lwip_htonl(prefix_opt->valid_lifetime);
-
-            /* find cache entry for this prefix. */
-            prefix = nd6_get_onlink_prefix(&prefix_addr, inp);
-            if (prefix < 0 && valid_life > 0) {
-              /* Create a new cache entry. */
-              prefix = nd6_new_onlink_prefix(&prefix_addr, inp);
-            }
-            if (prefix >= 0) {
-              prefix_list[prefix].invalidation_timer = valid_life;
-            }
-          }
+  }
 #if LWIP_IPV6_AUTOCONFIG
-          if (prefix_opt->flags & ND6_PREFIX_FLAG_AUTONOMOUS) {
-            /* Perform processing for autoconfiguration. */
-            nd6_process_autoconfig_prefix(inp, prefix_opt, &prefix_addr);
-          }
-#endif /* LWIP_IPV6_AUTOCONFIG */
-        }
+  if (prefix_opt->flags & ND6_PREFIX_FLAG_AUTONOMOUS) {
+    nd6_process_autoconfig_prefix(inp, prefix_opt, &prefix_addr);
+  }
+#endif
+}
 
-        break;
-      }
-      case ND6_OPTION_TYPE_ROUTE_INFO:
-        /* @todo implement preferred routes.
-        struct route_option * route_opt;
-        route_opt = (struct route_option *)buffer;*/
-
-        break;
+static int
+nd6_input_ra_option(struct pbuf *p, struct netif *inp, s8_t router_idx,
+                    u8_t *buffer, u16_t option_len, u16_t offset,
+                    u8_t *rdnss_server_idx)
+{
+  (void)p;
+  (void)offset;
+  (void)rdnss_server_idx;
+  switch (buffer[0]) {
+  case ND6_OPTION_TYPE_SOURCE_LLADDR: {
+    if (option_len < (ND6_LLADDR_OPTION_MIN_LENGTH + inp->hwaddr_len)) {
+      return -1;
+    }
+    struct lladdr_option *lladdr_opt = (struct lladdr_option *)buffer;
+    if (default_router_list[router_idx].neighbor_entry != NULL &&
+        default_router_list[router_idx].neighbor_entry->state == ND6_INCOMPLETE) {
+      SMEMCPY(default_router_list[router_idx].neighbor_entry->lladdr,
+              lladdr_opt->addr, inp->hwaddr_len);
+      default_router_list[router_idx].neighbor_entry->state = ND6_REACHABLE;
+      default_router_list[router_idx].neighbor_entry->counter.reachable_time = reachable_time;
+    }
+    return 0;
+  }
+  case ND6_OPTION_TYPE_MTU: {
+    if (option_len < sizeof(struct mtu_option)) {
+      return -1;
+    }
+    u32_t mtu32 = lwip_htonl(((struct mtu_option *)buffer)->mtu);
+    if (mtu32 >= IP6_MIN_MTU_LENGTH && mtu32 <= 0xffff) {
+#if LWIP_ND6_ALLOW_RA_UPDATES
+      inp->mtu6 = inp->mtu ? LWIP_MIN(LWIP_MIN(inp->mtu, inp->mtu6), (u16_t)mtu32) : (u16_t)mtu32;
+#endif
+    }
+    return 0;
+  }
+  case ND6_OPTION_TYPE_PREFIX_INFO:
+    if (option_len < sizeof(struct prefix_option)) {
+      return -1;
+    }
+    nd6_input_ra_prefix(inp, (struct prefix_option *)buffer);
+    return 0;
+  case ND6_OPTION_TYPE_ROUTE_INFO:
+    return 0;
 #if LWIP_ND6_RDNSS_MAX_DNS_SERVERS
-      case ND6_OPTION_TYPE_RDNSS:
-      {
-        u8_t num, n;
-        u16_t copy_offset = offset + SIZEOF_RDNSS_OPTION_BASE;
-        struct rdnss_option * rdnss_opt;
-        if (option_len < SIZEOF_RDNSS_OPTION_BASE) {
-          goto lenerr_drop_free_return;
-        }
-
-        rdnss_opt = (struct rdnss_option *)buffer;
-        num = (rdnss_opt->length - 1) / 2;
-        for (n = 0; (rdnss_server_idx < DNS_MAX_SERVERS) && (n < num); n++, copy_offset += sizeof(ip6_addr_p_t)) {
-          ip_addr_t rdnss_address;
-
-          /* Copy directly from pbuf to get an aligned, zoned copy of the prefix. */
-          if (pbuf_copy_partial(p, &rdnss_address, sizeof(ip6_addr_p_t), copy_offset) == sizeof(ip6_addr_p_t)) {
-            IP_SET_TYPE_VAL(rdnss_address, IPADDR_TYPE_V6);
-            ip6_addr_assign_zone(ip_2_ip6(&rdnss_address), IP6_UNKNOWN, inp);
-
-            if (htonl(rdnss_opt->lifetime) > 0) {
-              /* TODO implement Lifetime > 0 */
-              dns_setserver(rdnss_server_idx++, &rdnss_address);
-            } else {
-              /* TODO implement DNS removal in dns.c */
-              u8_t s;
-              for (s = 0; s < DNS_MAX_SERVERS; s++) {
-                const ip_addr_t *addr = dns_getserver(s);
-                if(ip_addr_eq(addr, &rdnss_address)) {
-                  dns_setserver(s, NULL);
-                }
-              }
+  case ND6_OPTION_TYPE_RDNSS: {
+    if (option_len < SIZEOF_RDNSS_OPTION_BASE) {
+      return -1;
+    }
+    struct rdnss_option *rdnss_opt = (struct rdnss_option *)buffer;
+    u8_t num = (rdnss_opt->length - 1) / 2;
+    u16_t copy_offset = offset + SIZEOF_RDNSS_OPTION_BASE;
+    for (u8_t n = 0; (*rdnss_server_idx < DNS_MAX_SERVERS) && (n < num);
+         n++, copy_offset += sizeof(ip6_addr_p_t)) {
+      ip_addr_t rdnss_address;
+      if (pbuf_copy_partial(p, &rdnss_address, sizeof(ip6_addr_p_t), copy_offset) == sizeof(ip6_addr_p_t)) {
+        IP_SET_TYPE_VAL(rdnss_address, IPADDR_TYPE_V6);
+        ip6_addr_assign_zone(ip_2_ip6(&rdnss_address), IP6_UNKNOWN, inp);
+        if (htonl(rdnss_opt->lifetime) > 0) {
+          dns_setserver((*rdnss_server_idx)++, &rdnss_address);
+        } else {
+          for (u8_t s = 0; s < DNS_MAX_SERVERS; s++) {
+            if (ip_addr_eq(dns_getserver(s), &rdnss_address)) {
+              dns_setserver(s, NULL);
             }
           }
         }
-        break;
       }
-#endif /* LWIP_ND6_RDNSS_MAX_DNS_SERVERS */
-      default:
-        /* Unrecognized option, abort. */
-        ND6_STATS_INC(nd6.proterr);
-        break;
-      }
-      /* option length is checked earlier to be non-zero to make sure loop ends */
-      offset += 8 * (u8_t)option_len8;
     }
-
-    break; /* ICMP6_TYPE_RA */
+    return 0;
   }
-  case ICMP6_TYPE_RD: /* Redirect */
-  {
-    struct redirect_header *redir_hdr;
-    struct lladdr_option *lladdr_opt;
-    ip6_addr_t destination_address, target_address;
-
-    /* Check that Redir header fits in packet. */
-    if (p->len < sizeof(struct redirect_header)) {
-      /* @todo debug message */
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.lenerr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    redir_hdr = (struct redirect_header *)p->payload;
-
-    /* Create an aligned, zoned copy of the destination address. */
-    ip6_addr_copy_from_packed(destination_address, redir_hdr->destination_address);
-    ip6_addr_assign_zone(&destination_address, IP6_UNICAST, inp);
-
-    /* Check a subset of the other RFC 4861 Sec. 8.1 requirements. */
-    if (!ip6_addr_islinklocal(ip6_current_src_addr()) ||
-        IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM ||
-        redir_hdr->code != 0 || ip6_addr_ismulticast(&destination_address)) {
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.proterr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    /* @todo RFC MUST: IP source address equals first-hop router for destination_address */
-    /* @todo RFC MUST: ICMP target address is either link-local address or same as destination_address */
-    /* @todo RFC MUST: all included options have a length greater than zero */
-
-    if (p->len >= (sizeof(struct redirect_header) + 2)) {
-      lladdr_opt = (struct lladdr_option *)((u8_t*)p->payload + sizeof(struct redirect_header));
-      if (p->len < (sizeof(struct redirect_header) + (lladdr_opt->length << 3))) {
-        lladdr_opt = NULL;
-      }
-    } else {
-      lladdr_opt = NULL;
-    }
-
-    /* Find dest address in cache */
-    dest_idx = nd6_find_destination_cache_entry(&destination_address);
-    if (dest_idx < 0) {
-      /* Destination not in cache, drop packet. */
-      pbuf_free(p);
-      return;
-    }
-
-    /* Create an aligned, zoned copy of the target address. */
-    ip6_addr_copy_from_packed(target_address, redir_hdr->target_address);
-    ip6_addr_assign_zone(&target_address, IP6_UNICAST, inp);
-
-    /* Set the new target address. */
-    ip6_addr_copy(destination_cache[dest_idx].next_hop_addr, target_address);
-
-    /* If Link-layer address of other router is given, try to add to neighbor cache. */
-    if (lladdr_opt != NULL) {
-      if (lladdr_opt->type == ND6_OPTION_TYPE_TARGET_LLADDR) {
-        i = nd6_find_neighbor_cache_entry(&target_address);
-        if (i < 0) {
-          i = nd6_new_neighbor_cache_entry();
-          if (i >= 0) {
-            neighbor_cache[i].netif = inp;
-            MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
-            ip6_addr_copy(neighbor_cache[i].next_hop_address, target_address);
-
-            /* Receiving a message does not prove reachability: only in one direction.
-             * Delay probe in case we get confirmation of reachability from upper layer (TCP). */
-            neighbor_cache[i].state = ND6_DELAY;
-            neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
-          }
-        }
-        if (i >= 0) {
-          if (neighbor_cache[i].state == ND6_INCOMPLETE) {
-            MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
-            /* Receiving a message does not prove reachability: only in one direction.
-             * Delay probe in case we get confirmation of reachability from upper layer (TCP). */
-            neighbor_cache[i].state = ND6_DELAY;
-            neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
-          }
-        }
-      }
-    }
-    break; /* ICMP6_TYPE_RD */
-  }
-  case ICMP6_TYPE_PTB: /* Packet too big */
-  {
-    struct icmp6_hdr *icmp6hdr; /* Packet too big message */
-    struct ip6_hdr *ip6hdr; /* IPv6 header of the packet which caused the error */
-    u32_t pmtu;
-    ip6_addr_t destination_address;
-
-    /* Check that ICMPv6 header + IPv6 header fit in payload */
-    if (p->len < (sizeof(struct icmp6_hdr) + IP6_HLEN)) {
-      /* drop short packets */
-      pbuf_free(p);
-      ND6_STATS_INC(nd6.lenerr);
-      ND6_STATS_INC(nd6.drop);
-      return;
-    }
-
-    icmp6hdr = (struct icmp6_hdr *)p->payload;
-    ip6hdr = (struct ip6_hdr *)((u8_t*)p->payload + sizeof(struct icmp6_hdr));
-
-    /* Create an aligned, zoned copy of the destination address. */
-    ip6_addr_copy_from_packed(destination_address, ip6hdr->dest);
-    ip6_addr_assign_zone(&destination_address, IP6_UNKNOWN, inp);
-
-    /* Look for entry in destination cache. */
-    dest_idx = nd6_find_destination_cache_entry(&destination_address);
-    if (dest_idx < 0) {
-      /* Destination not in cache, drop packet. */
-      pbuf_free(p);
-      return;
-    }
-
-    /* Change the Path MTU. */
-    pmtu = lwip_htonl(icmp6hdr->data);
-    destination_cache[dest_idx].pmtu = (u16_t)LWIP_MIN(pmtu, 0xFFFF);
-
-    break; /* ICMP6_TYPE_PTB */
-  }
-
+#endif
   default:
     ND6_STATS_INC(nd6.proterr);
-    ND6_STATS_INC(nd6.drop);
-    break; /* default */
+    return 0;
   }
+}
 
+static void
+nd6_input_ra(struct pbuf *p, struct netif *inp)
+{
+  if (p->len < sizeof(struct ra_header)) {
+    nd6_drop_lenerr(p);
+    return;
+  }
+  struct ra_header *ra_hdr = (struct ra_header *)p->payload;
+  if (!ip6_addr_islinklocal(ip6_current_src_addr()) ||
+      IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM || ra_hdr->code != 0) {
+    nd6_drop_proterr(p);
+    return;
+  }
+#if LWIP_IPV6_SEND_ROUTER_SOLICIT
+  inp->rs_count = ((inp->rs_count < LWIP_ND6_MAX_MULTICAST_SOLICIT) ||
+                   (nd6_send_rs(inp) == ERR_OK)) ? 0 : 1;
+#endif
+  s8_t i = nd6_get_router(ip6_current_src_addr(), inp);
+  if (i < 0) {
+    i = nd6_new_router(ip6_current_src_addr(), inp);
+  }
+  if (i < 0) {
+    pbuf_free(p);
+    ND6_STATS_INC(nd6.memerr);
+    return;
+  }
+  default_router_list[i].invalidation_timer = lwip_htons(ra_hdr->router_lifetime);
+#if LWIP_ND6_ALLOW_RA_UPDATES
+  if (ra_hdr->retrans_timer > 0) {
+    retrans_timer = lwip_htonl(ra_hdr->retrans_timer);
+  }
+  if (ra_hdr->reachable_time > 0) {
+    reachable_time = lwip_htonl(ra_hdr->reachable_time);
+  }
+#endif
+  default_router_list[i].flags = ra_hdr->flags;
+#if LWIP_IPV6_DHCP6
+  dhcp6_nd6_ra_trigger(inp, ra_hdr->flags & ND6_RA_FLAG_MANAGED_ADDR_CONFIG,
+                       ra_hdr->flags & ND6_RA_FLAG_OTHER_CONFIG);
+#endif
+
+  union ra_options ra_buffer;
+  u8_t rdnss_server_idx = 0;
+  u16_t offset = sizeof(struct ra_header);
+  while ((p->tot_len - offset) >= 2) {
+    int option_len8 = pbuf_try_get_at(p, offset + 1);
+    if (option_len8 <= 0) {
+      nd6_drop_lenerr(p);
+      return;
+    }
+    u16_t option_len = ((u8_t)option_len8) << 3;
+    if (option_len > p->tot_len - offset) {
+      nd6_drop_lenerr(p);
+      return;
+    }
+    u8_t *buffer;
+    if (p->len == p->tot_len) {
+      buffer = &((u8_t *)p->payload)[offset];
+    } else {
+      if (option_len > sizeof(ra_buffer)) {
+        if (pbuf_get_at(p, offset) != ND6_OPTION_TYPE_RDNSS) {
+          nd6_drop_lenerr(p);
+          return;
+        }
+        option_len = sizeof(ra_buffer);
+      }
+      buffer = (u8_t *)&ra_buffer;
+      option_len = pbuf_copy_partial(p, &ra_buffer, option_len, offset);
+    }
+    if (nd6_input_ra_option(p, inp, i, buffer, option_len, offset, &rdnss_server_idx) < 0) {
+      nd6_drop_lenerr(p);
+      return;
+    }
+    offset += 8 * (u8_t)option_len8;
+  }
   pbuf_free(p);
-  return;
-lenerr_drop_free_return:
-  ND6_STATS_INC(nd6.lenerr);
-  ND6_STATS_INC(nd6.drop);
+}
+
+static void
+nd6_input_redirect(struct pbuf *p, struct netif *inp)
+{
+  if (p->len < sizeof(struct redirect_header)) {
+    nd6_drop_lenerr(p);
+    return;
+  }
+  struct redirect_header *redir_hdr = (struct redirect_header *)p->payload;
+  ip6_addr_t destination_address, target_address;
+  ip6_addr_copy_from_packed(destination_address, redir_hdr->destination_address);
+  ip6_addr_assign_zone(&destination_address, IP6_UNICAST, inp);
+  if (!ip6_addr_islinklocal(ip6_current_src_addr()) ||
+      IP6H_HOPLIM(ip6_current_header()) != ND6_HOPLIM ||
+      redir_hdr->code != 0 || ip6_addr_ismulticast(&destination_address)) {
+    nd6_drop_proterr(p);
+    return;
+  }
+  struct lladdr_option *lladdr_opt = nd6_opt_lladdr(p, sizeof(struct redirect_header));
+  s16_t dest_idx = nd6_find_destination_cache_entry(&destination_address);
+  if (dest_idx < 0) {
+    pbuf_free(p);
+    return;
+  }
+  ip6_addr_copy_from_packed(target_address, redir_hdr->target_address);
+  ip6_addr_assign_zone(&target_address, IP6_UNICAST, inp);
+  ip6_addr_copy(destination_cache[dest_idx].next_hop_addr, target_address);
+  if (lladdr_opt != NULL && lladdr_opt->type == ND6_OPTION_TYPE_TARGET_LLADDR) {
+    s8_t i = nd6_find_neighbor_cache_entry(&target_address);
+    if (i < 0) {
+      i = nd6_new_neighbor_cache_entry();
+      if (i >= 0) {
+        neighbor_cache[i].netif = inp;
+        MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
+        ip6_addr_copy(neighbor_cache[i].next_hop_address, target_address);
+        neighbor_cache[i].state = ND6_DELAY;
+        neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
+      }
+    } else if (neighbor_cache[i].state == ND6_INCOMPLETE) {
+      MEMCPY(neighbor_cache[i].lladdr, lladdr_opt->addr, inp->hwaddr_len);
+      neighbor_cache[i].state = ND6_DELAY;
+      neighbor_cache[i].counter.delay_time = LWIP_ND6_DELAY_FIRST_PROBE_TIME / ND6_TMR_INTERVAL;
+    }
+  }
   pbuf_free(p);
+}
+
+static void
+nd6_input_ptb(struct pbuf *p, struct netif *inp)
+{
+  if (p->len < (sizeof(struct icmp6_hdr) + IP6_HLEN)) {
+    nd6_drop_lenerr(p);
+    return;
+  }
+  struct icmp6_hdr *icmp6hdr = (struct icmp6_hdr *)p->payload;
+  struct ip6_hdr *ip6hdr = (struct ip6_hdr *)((u8_t *)p->payload + sizeof(struct icmp6_hdr));
+  ip6_addr_t destination_address;
+  ip6_addr_copy_from_packed(destination_address, ip6hdr->dest);
+  ip6_addr_assign_zone(&destination_address, IP6_UNKNOWN, inp);
+  s16_t dest_idx = nd6_find_destination_cache_entry(&destination_address);
+  if (dest_idx >= 0) {
+    u32_t pmtu = lwip_htonl(icmp6hdr->data);
+    destination_cache[dest_idx].pmtu = (u16_t)LWIP_MIN(pmtu, 0xFFFF);
+  }
+  pbuf_free(p);
+}
+
+void
+nd6_input(struct pbuf *p, struct netif *inp)
+{
+  LWIP_ASSERT("ND6 input requires the control barrier", a20_lwip_control_is_held());
+  ND6_STATS_INC(nd6.recv);
+  switch (*((u8_t *)p->payload)) {
+  case ICMP6_TYPE_NA:  nd6_input_na(p, inp); break;
+  case ICMP6_TYPE_NS:  nd6_input_ns(p, inp); break;
+  case ICMP6_TYPE_RA:  nd6_input_ra(p, inp); break;
+  case ICMP6_TYPE_RD:  nd6_input_redirect(p, inp); break;
+  case ICMP6_TYPE_PTB: nd6_input_ptb(p, inp); break;
+  default:             nd6_drop_proterr(p); break;
+  }
 }
 
 
