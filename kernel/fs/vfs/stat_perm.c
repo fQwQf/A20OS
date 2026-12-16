@@ -35,19 +35,23 @@ static int g_time_meta_free;
 static int g_time_meta_initialized;
 static spinlock_t g_time_meta_lock = SPINLOCK_INIT;
 
+static unsigned vfs_time_meta_mix(uint64_t key, unsigned bits)
+{
+    key ^= key >> 30;
+    return (unsigned)((key * 0x94d049bb133111ebULL) >> (64 - bits));
+}
+
 static unsigned vfs_time_meta_hash(void *mnt, uint64_t ino)
 {
     uint64_t key = ((uint64_t)(uintptr_t)mnt * 0x9e3779b97f4a7c15ULL) ^
                    (ino * 0xbf58476d1ce4e5b9ULL);
-    key ^= key >> 30;
-    return (unsigned)((key * 0x94d049bb133111ebULL) >> (64 - VFS_TIME_META_HASH_BITS));
+    return vfs_time_meta_mix(key, VFS_TIME_META_HASH_BITS);
 }
 
 static unsigned vfs_time_meta_mnt_bucket(void *mnt)
 {
-    uint64_t key = (uint64_t)(uintptr_t)mnt * 0x9e3779b97f4a7c15ULL;
-    key ^= key >> 30;
-    return (unsigned)((key * 0x94d049bb133111ebULL) >> (64 - VFS_TIME_META_MNT_BITS));
+    return vfs_time_meta_mix((uint64_t)(uintptr_t)mnt * 0x9e3779b97f4a7c15ULL,
+                             VFS_TIME_META_MNT_BITS);
 }
 
 static void vfs_time_meta_init_locked(void)
@@ -157,10 +161,7 @@ static void vfs_time_meta_free_locked(int slot)
     e->used = 0;
     e->mnt = NULL;
     e->ino = 0;
-    e->hash_next = -1;
-    e->hash_prev = -1;
-    e->mnt_next = -1;
-    e->mnt_prev = -1;
+    e->hash_next = e->hash_prev = e->mnt_next = e->mnt_prev = -1;
     e->free_next = g_time_meta_free;
     g_time_meta_free = slot;
 }
@@ -433,20 +434,9 @@ void vfs_drop_time_meta_identity(mount_t *mnt, uint64_t ino)
     }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
-    uint64_t probes = 0;
-    if (counted)
-        a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
-    for (int slot = g_time_meta_hash[bucket]; slot >= 0;
-         slot = g_time_meta[slot].hash_next) {
-        probes++;
-        if (g_time_meta[slot].mnt == mnt &&
-            g_time_meta[slot].ino == ino) {
-            vfs_time_meta_free_locked(slot);
-            break;
-        }
-    }
-    if (counted)
-        a20_perf_add(A20_PERF_VFS_TIME_META_PROBES, probes);
+    int slot = vfs_time_meta_find_locked(mnt, ino, counted);
+    if (slot >= 0)
+        vfs_time_meta_free_locked(slot);
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
 }
 
@@ -539,33 +529,20 @@ int vfs_set_times(vnode_t *vn, const uint64_t times[4])
     uint64_t mtime = now[0], mtime_nsec = now[1];
     if (times) {
         kstat_t st;
-        int have_old = 0;
-        if (times[1] == LINUX_UTIME_OMIT || times[3] == LINUX_UTIME_OMIT) {
-            if (vfs_vnode_stat(vn, &st) < 0)
-                return -EINVAL;
-            have_old = 1;
-        }
-
+        if ((times[1] == LINUX_UTIME_OMIT || times[3] == LINUX_UTIME_OMIT) &&
+            vfs_vnode_stat(vn, &st) < 0)
+            return -EINVAL;
         if (times[1] == LINUX_UTIME_OMIT) {
             atime = st.st_atime;
             atime_nsec = st.st_atime_nsec;
-        } else if (times[1] == LINUX_UTIME_NOW) {
-            atime = now[0];
-            atime_nsec = now[1];
-        } else {
+        } else if (times[1] != LINUX_UTIME_NOW) {
             atime = times[0];
             atime_nsec = times[1];
         }
-
         if (times[3] == LINUX_UTIME_OMIT) {
-            if (!have_old && vfs_vnode_stat(vn, &st) < 0)
-                return -EINVAL;
             mtime = st.st_mtime;
             mtime_nsec = st.st_mtime_nsec;
-        } else if (times[3] == LINUX_UTIME_NOW) {
-            mtime = now[0];
-            mtime_nsec = now[1];
-        } else {
+        } else if (times[3] != LINUX_UTIME_NOW) {
             mtime = times[2];
             mtime_nsec = times[3];
         }
