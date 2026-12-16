@@ -223,13 +223,13 @@ void a20_vma_split_publish(void *mm_ptr, void *head_ptr, void *tail_ptr,
     mm_struct_t *mm = mm_ptr;
     mm_seg_t *head = head_ptr;
     mm_seg_t *tail = tail_ptr;
-    mm_seg_index_invalidate(mm);
     tail->prev = head;
     tail->next = head->next;
     if (tail->next)
         tail->next->prev = tail;
     head->end = split;
     head->next = tail;
+    mm_seg_index_insert_after(mm, head, tail);
 }
 
 void a20_vma_split_annotate(void *mm_ptr, void *head_ptr, void *tail_ptr)
@@ -462,6 +462,77 @@ static size_t mm_seg_index_lower_bound(mm_seg_t **slots, size_t count,
     return low;
 }
 
+static int mm_seg_index_grow_in_place(mm_struct_t *mm, size_t needed)
+{
+    size_t capacity = mm_seg_index_active_capacity(mm);
+    if (needed > MM_SEG_INDEX_CAPACITY)
+        mm_seg_index_overflow++;
+    if (needed <= capacity)
+        return 0;
+    size_t grown = capacity;
+    while (grown < needed) {
+        if (grown > (size_t)-1 / 2) {
+            grown = needed;
+            break;
+        }
+        grown *= 2;
+    }
+    if (grown > (size_t)-1 / sizeof(mm_seg_t *))
+        return -1;
+    mm_seg_t **replacement = kcalloc_atomic(grown, sizeof(*replacement));
+    if (!replacement)
+        return -1;
+    mm_seg_t **old_slots = mm_seg_index_slots(mm);
+    size_t count = mm->seg_index_count;
+    if (count)
+        memcpy(replacement, old_slots, count * sizeof(*replacement));
+    if (mm->seg_index_large)
+        kfree(mm->seg_index_large);
+    else if (count)
+        memset(mm->seg_index, 0, count * sizeof(mm->seg_index[0]));
+    mm->seg_index_large = replacement;
+    mm->seg_index_capacity = grown;
+    return 0;
+}
+
+static void mm_seg_index_insert_at(mm_struct_t *mm, size_t pos, mm_seg_t *newv)
+{
+    if (mm->seg_index_state != MM_SEG_INDEX_VALID) {
+        mm_seg_index_invalidate(mm);
+        return;
+    }
+    size_t count = mm->seg_index_count;
+    if (count >= mm_seg_index_active_capacity(mm) &&
+        mm_seg_index_grow_in_place(mm, count + 1) != 0) {
+        mm_seg_index_invalidate(mm);
+        return;
+    }
+    mm_seg_t **slots = mm_seg_index_slots(mm);
+    if (pos < count)
+        memmove(slots + pos + 1, slots + pos, (count - pos) * sizeof(*slots));
+    slots[pos] = mm_seg_get(newv);
+    mm->seg_index_count = count + 1;
+    __atomic_store_n(&mm->seg_index_hint, pos, __ATOMIC_RELAXED);
+}
+
+void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail)
+{
+    if (!mm || !head || !tail || mm->seg_index_state != MM_SEG_INDEX_VALID) {
+        mm_seg_index_invalidate(mm);
+        return;
+    }
+    mm_seg_t **slots = mm_seg_index_slots(mm);
+    size_t count = mm->seg_index_count;
+    size_t pos = mm_seg_index_lower_bound(slots, count, head->start);
+    while (pos < count && slots[pos]->start == head->start && slots[pos] != head)
+        pos++;
+    if (pos == count || slots[pos] != head) {
+        mm_seg_index_invalidate(mm);
+        return;
+    }
+    mm_seg_index_insert_at(mm, pos + 1, tail);
+}
+
 void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma)
 {
     if (mm->seg_index_state != MM_SEG_INDEX_VALID) {
@@ -481,7 +552,11 @@ void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma)
     memmove(slots + pos, slots + pos + 1, (count - pos - 1) * sizeof(*slots));
     slots[count - 1] = NULL;
     mm->seg_index_count = count - 1;
-    __atomic_store_n(&mm->seg_index_hint, 0, __ATOMIC_RELAXED);
+    size_t hint = __atomic_load_n(&mm->seg_index_hint, __ATOMIC_RELAXED);
+    if (hint > pos)
+        __atomic_store_n(&mm->seg_index_hint, hint - 1, __ATOMIC_RELAXED);
+    else if (hint == pos && count > 1 && pos == count - 1)
+        __atomic_store_n(&mm->seg_index_hint, pos - 1, __ATOMIC_RELAXED);
     vma_put(mm, vma);
 }
 
@@ -640,6 +715,8 @@ mm_seg_t *mm_seg_find(mm_struct_t *mm, vaddr_t addr)
             steps++;
             mm_seg_t *v = slots[alternate];
             if (v->start <= addr && addr < v->end) {
+                __atomic_store_n(&mm->seg_index_hint, alternate,
+                                 __ATOMIC_RELAXED);
                 a20_perf_add(A20_PERF_VMA_LOOKUP_STEPS, steps);
                 return v;
             }
@@ -994,6 +1071,8 @@ void mm_insert_vma(mm_struct_t *mm, mm_seg_t *newv) {
     mm_seg_t *prev = NULL;
     mm_seg_t **slots = NULL;
     size_t pos = 0;
+    if (mm->seg_index_state == 0 && !mm->mmap && mm->seg_index_count == 0)
+        mm->seg_index_state = MM_SEG_INDEX_VALID;
     if (mm->seg_index_state == MM_SEG_INDEX_VALID) {
         slots = mm_seg_index_slots(mm);
         pos = mm_seg_index_lower_bound(slots, mm->seg_index_count, newv->start);
@@ -1012,16 +1091,12 @@ void mm_insert_vma(mm_struct_t *mm, mm_seg_t *newv) {
     if (*pp) (*pp)->prev = newv;
     *pp = newv;
 
-    /* Keep existing index references. Capacity growth stays lazy. */
-    size_t count = mm->seg_index_count;
-    if (slots && count < mm_seg_index_active_capacity(mm)) {
-        memmove(slots + pos + 1, slots + pos, (count - pos) * sizeof(*slots));
-        slots[pos] = mm_seg_get(newv);
-        mm->seg_index_count = count + 1;
-        __atomic_store_n(&mm->seg_index_hint, pos, __ATOMIC_RELAXED);
-    } else {
+    /* Maintain the ordered index incrementally, growing in place when needed
+     * to avoid O(N) refcount storms on large address spaces. */
+    if (slots)
+        mm_seg_index_insert_at(mm, pos, newv);
+    else
         mm_seg_index_invalidate(mm);
-    }
 
     /* Whichever mapping survives the merges below; see the re-annotate below. */
     mm_seg_t *survivor = newv;
