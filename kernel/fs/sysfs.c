@@ -42,7 +42,6 @@ __attribute__((weak)) int arch_sysfs_cpu_midr(unsigned cpu, uint64_t *out)
     (void)out;
     return -ENOENT;
 }
-#include "drivers/core/driver_class.h"
 
 /* ---- sysfs node types ---- */
 
@@ -454,109 +453,86 @@ static int sysfs_pci_attr_index(const char *name)
     return -1;
 }
 
-static sysfs_priv_t *sysfs_priv_create(resource_namespace_t *net_ns, sf_type_t type, int loop_idx,
-                                       uint32_t width, uint32_t height,
-                                       uint64_t devt, class_device_t *publication)
+static void sysfs_set_literal(sysfs_priv_t *p, const char *s)
 {
-    sysfs_priv_t *p = (sysfs_priv_t *)kmalloc(sizeof(*p));
-    if (!p) return NULL;
-    memset(p, 0, sizeof(*p));
-    p->type = type;
-    p->loop_idx = loop_idx;
-    p->width = width;
-    p->height = height;
-    p->devt = devt;
+    size_t n = strlen(s);
+    if (n >= sizeof(p->content))
+        n = sizeof(p->content) - 1;
+    memcpy(p->content, s, n);
+    p->content_len = n;
+}
 
-    /* Capture one publication for both identity and driver reads. Selection
-     * may change during these callbacks; never mix its replacement into this
-     * open's immutable content snapshot. Non-GPU attributes take no GPU call. */
-    struct gpu_device_access access = {0};
-    class_device_t *gpu_publication = NULL;
-    if (type >= SF_FB_NAME && type <= SF_FB_MODE) {
-        if (gpu_device_access_begin(publication, &access))
-            return p;
-    } else if (type == SF_DRM_MODALIAS || type == SF_DEV_CHAR_DEVICE_ATTR ||
-               type == SF_DEV_CHAR_DEVICE_CONFIG || type == SF_DEV_CHAR_DEVICE_UEVENT) {
-        if (devnum_major(devt) == DRM_MAJOR) {
-            gpu_publication = class_device_get_by_index(
-                DEV_CLASS_DISPLAY, sysfs_drm_gpu_index(devnum_minor(devt)));
-        }
-        if (gpu_publication) {
-            (void)gpu_device_access_begin(gpu_publication, &access);
-        } else {
-            (void)gpu_device_default_begin(&access);
-        }
-    }
-    device_t *dev = access.device;
-    const gpu_dev_ops_t *ops = access.ops;
-
-    /* Generate content on open */
-    if (type == SF_NET_LOOPBACK_ATTR) {
-        unsigned up = net_ns && net_ns->netns
-                          ? a20_netns_loopback_up(net_ns->netns) : 1;
-        unsigned mtu = net_ns && net_ns->netns
-                           ? a20_netns_loopback_mtu(net_ns->netns) : 65536;
-        int n = 0;
-        switch (loop_idx) {
-        case 0: n = snprintf(p->content, sizeof(p->content), "1\n"); break;
-        case 1: n = snprintf(p->content, sizeof(p->content), "%u\n", mtu); break;
-        case 2: n = snprintf(p->content, sizeof(p->content), "0x%x\n", 8 | (up ? 1 | 64 : 0)); break;
-        case 3: n = snprintf(p->content, sizeof(p->content), "00:00:00:00:00:00\n"); break;
-        case 4: n = snprintf(p->content, sizeof(p->content), "%s\n", up ? "unknown" : "down"); break;
-        case 5: n = snprintf(p->content, sizeof(p->content), "772\n"); break;
-        }
-        p->content_len = n > 0 ? (size_t)n : 0;
-    } else if (type == SF_BLOCK_LOOP_DEV) {
-        int n = snprintf(p->content, sizeof(p->content),
-                         "%d:%d\n", LOOP_MAJOR, loop_idx);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_BLOCK_LOOP_SIZE) {
-        p->content[0] = '0';
-        p->content[1] = '\n';
-        p->content_len = 2;
-    } else if (type == SF_CPU_RANGE) {
+static void sysfs_fmt_cpu(sysfs_priv_t *p, sf_type_t type, int loop_idx)
+{
+    int n = 0;
+    if (type == SF_CPU_RANGE) {
         unsigned ncpus = smp_online_cpu_count();
-        if (ncpus == 0) ncpus = 1;
-        int n = (ncpus <= 1)
-            ? snprintf(p->content, sizeof(p->content), "0\n")
-            : snprintf(p->content, sizeof(p->content), "0-%u\n", ncpus - 1);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_CPU_ONLINE) {
-        memcpy(p->content, "1\n", 2);
-        p->content_len = 2;
-    } else if (type == SF_CPU_TOPO_PKG) {
-        /* Synthetic flat topology: A20OS does not yet parse ACPI PPTT/DT
-         * cpu-map clusters, so online CPUs report a single package with
-         * one hardware thread per core (no SMT siblings). */
-        memcpy(p->content, "0\n", 2);
-        p->content_len = 2;
+        n = (ncpus <= 1)
+                ? snprintf(p->content, sizeof(p->content), "0\n")
+                : snprintf(p->content, sizeof(p->content), "0-%u\n", ncpus - 1);
     } else if (type == SF_CPU_TOPO_CORE || type == SF_CPU_TOPO_SIBLIST) {
-        int n = snprintf(p->content, sizeof(p->content), "%d\n", loop_idx >= 0 ? loop_idx : 0);
-        p->content_len = (size_t)(n > 0 ? n : 0);
+        n = snprintf(p->content, sizeof(p->content), "%d\n", loop_idx >= 0 ? loop_idx : 0);
     } else if (type == SF_CPU_TOPO_SIBMAP) {
         unsigned cpu = loop_idx >= 0 ? (unsigned)loop_idx : 0U;
         uint64_t mask = (cpu < 64U) ? (1ULL << cpu) : 1ULL;
-        int n = snprintf(p->content, sizeof(p->content), "%08lx\n", (unsigned long)mask);
-        p->content_len = (size_t)(n > 0 ? n : 0);
+        n = snprintf(p->content, sizeof(p->content), "%08lx\n", (unsigned long)mask);
     } else if (type == SF_CPU_MIDR) {
         uint64_t midr = 0;
-        if (arch_sysfs_cpu_midr(loop_idx >= 0 ? (unsigned)loop_idx : 0U, &midr) == 0) {
-            int n = snprintf(p->content, sizeof(p->content), "0x%016lx\n", (unsigned long)midr);
-            p->content_len = (size_t)(n > 0 ? n : 0);
+        if (arch_sysfs_cpu_midr(loop_idx >= 0 ? (unsigned)loop_idx : 0U, &midr) == 0)
+            n = snprintf(p->content, sizeof(p->content), "0x%016lx\n", (unsigned long)midr);
+    }
+    p->content_len = n > 0 ? (size_t)n : 0;
+}
+
+static void sysfs_fmt_uevent(sysfs_priv_t *p, sf_type_t type, uint64_t devt)
+{
+    char devname[64];
+    const char *subsystem = NULL;
+    if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) != 0)
+        return;
+    const char *base = strrchr(devname, '/');
+    base = base ? base + 1 : devname;
+    const char *prefix = (type == SF_CLASS_DEVICE_UEVENT) ? "/class" :
+                         (type == SF_DEVICES_VDEV_UEVENT) ? "/devices/virtual" : NULL;
+    int n = prefix
+        ? snprintf(p->content, sizeof(p->content),
+                   "MAJOR=%lu\nMINOR=%lu\nDEVNAME=%s\nSUBSYSTEM=%s\nDEVPATH=%s/%s/%s\n",
+                   (unsigned long)devnum_major(devt), (unsigned long)devnum_minor(devt),
+                   devname, subsystem, prefix, subsystem, base)
+        : snprintf(p->content, sizeof(p->content),
+                   "MAJOR=%lu\nMINOR=%lu\nDEVNAME=%s\nSUBSYSTEM=%s\n",
+                   (unsigned long)devnum_major(devt), (unsigned long)devnum_minor(devt),
+                   devname, subsystem);
+    p->content_len = n > 0 ? (size_t)n : 0;
+}
+
+static void sysfs_fmt_gpu_pci(sysfs_priv_t *p, sf_type_t type, int loop_idx,
+                              device_t *dev)
+{
+    if (type == SF_DEV_CHAR_DEVICE_ATTR) {
+        static const uint8_t cfg_off[5] = { 0x08, 0x00, 0x02, 0x2c, 0x2e };
+        if (pci_device_location(dev, NULL, NULL, NULL) < 0) return;
+        unsigned value = 0;
+        if (loop_idx == 0) value = pci_cfg_read8(dev, cfg_off[0]);
+        else if (loop_idx >= 1 && loop_idx < 5) value = pci_cfg_read16(dev, cfg_off[loop_idx]);
+        int n = snprintf(p->content, sizeof(p->content), "0x%04x\n", value);
+        p->content_len = n > 0 ? (size_t)n : 0;
+        return;
+    }
+    if (type == SF_DEV_CHAR_DEVICE_CONFIG) {
+        if (pci_device_location(dev, NULL, NULL, NULL) < 0) return;
+        for (unsigned offset = 0; offset < 64; offset += 4) {
+            uint32_t value = pci_cfg_read32(dev, offset);
+            for (unsigned b = 0; b < 4; b++)
+                p->content[offset + b] = (char)(value >> (b * 8));
         }
-    } else if (type == SF_DRM_ENABLED) {
-        memcpy(p->content, "enabled\n", 8);
-        p->content_len = 8;
-    } else if (type == SF_DRM_STATUS) {
-        memcpy(p->content, "connected\n", 10);
-        p->content_len = 10;
-    } else if (type == SF_DRM_MODES) {
-        int n = snprintf(p->content, sizeof(p->content), "%ux%u\n", width, height);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_DRM_MODALIAS) {
-        char root[32], name[64];
-        int pci = sysfs_gpu_names_for_device(dev, root, sizeof(root), name, sizeof(name));
-        int n;
+        p->content_len = 64;
+        return;
+    }
+    char root[32], name[64];
+    int pci = sysfs_gpu_names_for_device(dev, root, sizeof(root), name, sizeof(name));
+    int n = 0;
+    if (type == SF_DRM_MODALIAS) {
         if (pci > 0) {
             unsigned cls = pci_class_code(dev);
             n = snprintf(p->content, sizeof(p->content),
@@ -568,145 +544,139 @@ static sysfs_priv_t *sysfs_priv_create(resource_namespace_t *net_ns, sf_type_t t
             n = snprintf(p->content, sizeof(p->content), "platform:%s\n",
                          pci == 0 ? name : "unknown");
         }
-        p->content_len = n > 0 ? (size_t)n : 0;
-    } else if (type == SF_CLASS_DEVICE_DEV) {
-        int n = snprintf(p->content, sizeof(p->content), "%lu:%lu\n",
-                         (unsigned long)devnum_major(devt),
-                         (unsigned long)devnum_minor(devt));
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_CLASS_DEVICE_UEVENT) {
-        char devname[64];
-        const char *subsystem = NULL;
-        if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) == 0) {
-            const char *base = strrchr(devname, '/');
-            base = base ? base + 1 : devname;
-            int n = snprintf(p->content, sizeof(p->content),
-                             "MAJOR=%lu\nMINOR=%lu\nDEVNAME=%s\nSUBSYSTEM=%s\n"
-                             "DEVPATH=/class/%s/%s\n",
-                             (unsigned long)devnum_major(devt),
-                             (unsigned long)devnum_minor(devt),
-                             devname, subsystem, subsystem, base);
-            p->content_len = (size_t)(n > 0 ? n : 0);
-        } else {
-            p->content_len = 0;
-        }
-    } else if (type == SF_DEV_CHAR_UEVENT) {
-        char devname[64];
-        const char *subsystem = NULL;
-        if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) == 0) {
-            int n = snprintf(p->content, sizeof(p->content),
-                             "MAJOR=%lu\nMINOR=%lu\nDEVNAME=%s\nSUBSYSTEM=%s\n",
-                             (unsigned long)devnum_major(devt),
-                             (unsigned long)devnum_minor(devt),
-                             devname, subsystem);
-            p->content_len = (size_t)(n > 0 ? n : 0);
-        } else {
-            p->content_len = 0;
-        }
-    } else if (type == SF_DEVICES_VDEV_DEV) {
-        int n = snprintf(p->content, sizeof(p->content), "%lu:%lu\n",
-                         (unsigned long)devnum_major(devt),
-                         (unsigned long)devnum_minor(devt));
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_DEVICES_VDEV_UEVENT) {
-        char devname[64];
-        const char *subsystem = NULL;
-        if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) == 0) {
-            int n = snprintf(p->content, sizeof(p->content),
-                             "MAJOR=%lu\nMINOR=%lu\nDEVNAME=%s\nSUBSYSTEM=%s\n"
-                             "DEVPATH=/devices/virtual/%s/%s\n",
-                             (unsigned long)devnum_major(devt),
-                             (unsigned long)devnum_minor(devt),
-                             devname, subsystem, subsystem,
-                             strrchr(devname, '/') ? strrchr(devname, '/') + 1
-                                                   : devname);
-            p->content_len = (size_t)(n > 0 ? n : 0);
-        } else {
-            p->content_len = 0;
-        }
-    } else if (type == SF_DEV_CHAR_DEVICE_ATTR) {
-        if (pci_device_location(dev, NULL, NULL, NULL) < 0) goto out;
-        unsigned value = 0;
-        switch (loop_idx) {
-        case 0: value = pci_cfg_read8(dev, 0x08); break;
-        case 1: value = pci_cfg_read16(dev, 0x00); break;
-        case 2: value = pci_cfg_read16(dev, 0x02); break;
-        case 3: value = pci_cfg_read16(dev, 0x2c); break;
-        case 4: value = pci_cfg_read16(dev, 0x2e); break;
-        }
-        int n = snprintf(p->content, sizeof(p->content), "0x%04x\n", value);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_DEV_CHAR_DEVICE_CONFIG) {
-        if (pci_device_location(dev, NULL, NULL, NULL) < 0) goto out;
-        for (unsigned offset = 0; offset < 64; offset += 4) {
-            uint32_t value = pci_cfg_read32(dev, offset);
-            for (unsigned byte = 0; byte < 4; byte++)
-                p->content[offset + byte] = (char)(value >> (byte * 8));
-        }
-        p->content_len = 64;
-    } else if (type == SF_DEV_CHAR_DEVICE_UEVENT) {
-        char root[32], name[64];
-        int pci = sysfs_gpu_names_for_device(dev, root, sizeof(root), name, sizeof(name));
-        int n;
-        if (pci > 0)
-            n = snprintf(p->content, sizeof(p->content),
-                         "PCI_SLOT_NAME=%s\nPCI_ID=%04X:%04X\n"
-                         "PCI_SUBSYS_ID=%04X:%04X\n",
-                         name, pci_cfg_read16(dev, 0), pci_cfg_read16(dev, 2),
-                         pci_cfg_read16(dev, 0x2c), pci_cfg_read16(dev, 0x2e));
-        else
-            n = snprintf(p->content, sizeof(p->content),
-                         "MODALIAS=platform:%s\n", pci == 0 ? name : "unknown");
-        p->content_len = n > 0 ? (size_t)n : 0;
-    } else if (type == SF_GPU_NODE_DEV) {
-        unsigned dmaj = devnum_major((uint32_t)loop_idx);
-        unsigned dmin = devnum_minor((uint32_t)loop_idx);
-        int n = snprintf(p->content, sizeof(p->content), "%u:%u\n", dmaj, dmin);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_FB_NAME) {
-        const char *name = dev->drv->name ? dev->drv->name : dev->name;
-        p->content_len = snprintf(p->content, sizeof(p->content), "%s\n", name);
-    } else if (type == SF_FB_BPP) {
-        uint32_t w, h, bpp = 32;
-        if (ops) {
-            if (ops->get_info) ops->get_info(dev, &w, &h, &bpp);
-        }
-        int n = snprintf(p->content, sizeof(p->content), "%u\n", bpp);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_FB_STRIDE) {
-        uint32_t w, h, bpp;
-        uint32_t stride = 0;
-        if (ops) {
-            if (ops->get_fb && ops->get_info) {
-                uintptr_t phys; size_t sz;
-                if (ops->get_fb(dev, &phys, &sz) == 0 &&
-                    ops->get_info(dev, &w, &h, &bpp) == 0 && h > 0)
-                    stride = (uint32_t)(sz / h);
-            }
-        }
-        int n = snprintf(p->content, sizeof(p->content), "%u\n", stride);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_FB_VSIZE) {
-        uint32_t w, h, bpp;
-        w = 1024; h = 768;
-        if (ops) {
-            if (ops->get_info) ops->get_info(dev, &w, &h, &bpp);
-        }
-        int n = snprintf(p->content, sizeof(p->content), "%u,%u\n", w, h);
-        p->content_len = (size_t)(n > 0 ? n : 0);
-    } else if (type == SF_FB_STATE) {
-        memcpy(p->content, "0\n", 2);
-        p->content_len = 2;
-    } else if (type == SF_FB_MODE) {
-        uint32_t w, h, bpp;
-        if (ops->get_info && !ops->get_info(dev, &w, &h, &bpp))
-            p->content_len = snprintf(p->content, sizeof(p->content), "U:%ux%u-0\n", w, h);
+    } else if (pci > 0) {
+        n = snprintf(p->content, sizeof(p->content),
+                     "PCI_SLOT_NAME=%s\nPCI_ID=%04X:%04X\nPCI_SUBSYS_ID=%04X:%04X\n",
+                     name, pci_cfg_read16(dev, 0), pci_cfg_read16(dev, 2),
+                     pci_cfg_read16(dev, 0x2c), pci_cfg_read16(dev, 0x2e));
     } else {
-        p->content_len = 0;
+        n = snprintf(p->content, sizeof(p->content),
+                     "MODALIAS=platform:%s\n", pci == 0 ? name : "unknown");
+    }
+    p->content_len = n > 0 ? (size_t)n : 0;
+}
+
+static void sysfs_fmt_fb(sysfs_priv_t *p, sf_type_t type,
+                         device_t *dev, const gpu_dev_ops_t *ops)
+{
+    uint32_t w = 1024, h = 768, bpp = 32;
+    int n = 0;
+    if (type == SF_FB_STATE) {
+        sysfs_set_literal(p, "0\n");
+        return;
+    }
+    if (type == SF_FB_NAME) {
+        const char *name = dev->drv->name ? dev->drv->name : dev->name;
+        n = snprintf(p->content, sizeof(p->content), "%s\n", name);
+    } else if (type == SF_FB_BPP) {
+        if (ops && ops->get_info) ops->get_info(dev, &w, &h, &bpp);
+        n = snprintf(p->content, sizeof(p->content), "%u\n", bpp);
+    } else if (type == SF_FB_STRIDE) {
+        uint32_t stride = 0;
+        uintptr_t phys; size_t sz;
+        if (ops && ops->get_fb && ops->get_info &&
+            ops->get_fb(dev, &phys, &sz) == 0 &&
+            ops->get_info(dev, &w, &h, &bpp) == 0 && h > 0)
+            stride = (uint32_t)(sz / h);
+        n = snprintf(p->content, sizeof(p->content), "%u\n", stride);
+    } else if (type == SF_FB_VSIZE) {
+        if (ops && ops->get_info) ops->get_info(dev, &w, &h, &bpp);
+        n = snprintf(p->content, sizeof(p->content), "%u,%u\n", w, h);
+    } else if (type == SF_FB_MODE) {
+        if (ops->get_info && !ops->get_info(dev, &w, &h, &bpp))
+            n = snprintf(p->content, sizeof(p->content), "U:%ux%u-0\n", w, h);
+    }
+    p->content_len = n > 0 ? (size_t)n : 0;
+}
+
+static void sysfs_fmt_loopback(sysfs_priv_t *p, resource_namespace_t *net_ns, int loop_idx)
+{
+    unsigned up = net_ns && net_ns->netns ? a20_netns_loopback_up(net_ns->netns) : 1;
+    unsigned mtu = net_ns && net_ns->netns ? a20_netns_loopback_mtu(net_ns->netns) : 65536;
+    int n = 0;
+    if (loop_idx == 0) n = snprintf(p->content, sizeof(p->content), "1\n");
+    else if (loop_idx == 1) n = snprintf(p->content, sizeof(p->content), "%u\n", mtu);
+    else if (loop_idx == 2) n = snprintf(p->content, sizeof(p->content), "0x%x\n", 8 | (up ? 1 | 64 : 0));
+    else if (loop_idx == 3) n = snprintf(p->content, sizeof(p->content), "00:00:00:00:00:00\n");
+    else if (loop_idx == 4) n = snprintf(p->content, sizeof(p->content), "%s\n", up ? "unknown" : "down");
+    else if (loop_idx == 5) n = snprintf(p->content, sizeof(p->content), "772\n");
+    p->content_len = n > 0 ? (size_t)n : 0;
+}
+
+static int sysfs_fmt_gpu_attr(sysfs_priv_t *p, sf_type_t type, int loop_idx,
+                              uint64_t devt, class_device_t *publication)
+{
+    struct gpu_device_access access = {0};
+    if (type >= SF_FB_NAME && type <= SF_FB_MODE) {
+        if (!gpu_device_access_begin(publication, &access))
+            sysfs_fmt_fb(p, type, access.device, access.ops);
+    } else if (type == SF_DRM_MODALIAS || type == SF_DEV_CHAR_DEVICE_ATTR ||
+               type == SF_DEV_CHAR_DEVICE_CONFIG || type == SF_DEV_CHAR_DEVICE_UEVENT) {
+        class_device_t *gpu_pub = (devnum_major(devt) == DRM_MAJOR)
+            ? class_device_get_by_index(DEV_CLASS_DISPLAY, sysfs_drm_gpu_index(devnum_minor(devt)))
+            : NULL;
+        (void)(gpu_pub ? gpu_device_access_begin(gpu_pub, &access)
+                       : gpu_device_default_begin(&access));
+        if (gpu_pub)
+            class_device_put(gpu_pub);
+        sysfs_fmt_gpu_pci(p, type, loop_idx, access.device);
+    } else {
+        return 0;
+    }
+    gpu_device_access_end(&access);
+    return 1;
+}
+
+static sysfs_priv_t *sysfs_priv_create(resource_namespace_t *net_ns, sf_type_t type, int loop_idx,
+                                       uint32_t width, uint32_t height,
+                                       uint64_t devt, class_device_t *publication)
+{
+    static const struct { sf_type_t type; const char *text; } literals[] = {
+        { SF_BLOCK_LOOP_SIZE, "0\n" },
+        { SF_CPU_ONLINE,      "1\n" },
+        { SF_CPU_TOPO_PKG,    "0\n" }, /* flat topology: single package, no SMT */
+        { SF_DRM_ENABLED,     "enabled\n" },
+        { SF_DRM_STATUS,      "connected\n" },
+    };
+    sysfs_priv_t *p = (sysfs_priv_t *)kmalloc(sizeof(*p));
+    if (!p) return NULL;
+    memset(p, 0, sizeof(*p));
+    p->type = type;
+    p->loop_idx = loop_idx;
+    p->width = width;
+    p->height = height;
+    p->devt = devt;
+
+    for (size_t i = 0; i < ARRAY_SIZE(literals); i++) {
+        if (literals[i].type == type) {
+            sysfs_set_literal(p, literals[i].text);
+            return p;
+        }
     }
 
-out:
-    gpu_device_access_end(&access);
+    int n = -1;
+    if (sysfs_fmt_gpu_attr(p, type, loop_idx, devt, publication)) {
+        /* formatted above */
+    } else if (type == SF_NET_LOOPBACK_ATTR) {
+        sysfs_fmt_loopback(p, net_ns, loop_idx);
+    } else if (type == SF_CPU_RANGE || (type >= SF_CPU_TOPO_CORE && type <= SF_CPU_TOPO_SIBMAP) ||
+               type == SF_CPU_MIDR) {
+        sysfs_fmt_cpu(p, type, loop_idx);
+    } else if (type == SF_CLASS_DEVICE_UEVENT || type == SF_DEV_CHAR_UEVENT ||
+               type == SF_DEVICES_VDEV_UEVENT) {
+        sysfs_fmt_uevent(p, type, devt);
+    } else if (type == SF_BLOCK_LOOP_DEV) {
+        n = snprintf(p->content, sizeof(p->content), "%d:%d\n", LOOP_MAJOR, loop_idx);
+    } else if (type == SF_DRM_MODES) {
+        n = snprintf(p->content, sizeof(p->content), "%ux%u\n", width, height);
+    } else if (type == SF_CLASS_DEVICE_DEV || type == SF_DEVICES_VDEV_DEV ||
+               type == SF_GPU_NODE_DEV) {
+        uint64_t id = (type == SF_GPU_NODE_DEV) ? (uint32_t)loop_idx : devt;
+        n = snprintf(p->content, sizeof(p->content), "%lu:%lu\n",
+                     (unsigned long)devnum_major(id), (unsigned long)devnum_minor(id));
+    }
+    if (n > 0)
+        p->content_len = (size_t)n;
     if (p->content_len >= sizeof(p->content))
         p->content_len = sizeof(p->content) - 1;
     return p;
@@ -731,389 +701,496 @@ static const char *const input_caps_names[] = {
 };
 static const unsigned input_caps_types[] = {0, 1, 2, 3, 4, 17, 18, 5, 21};
 
-static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
+typedef struct {
+    const char *name;
+    sf_type_t   type;
+} sysfs_name_child_t;
+
+typedef struct {
+    sf_type_t       type;
+    int             idx;
+    uint32_t        class_type;
+    class_device_t *cdev;
+} sysfs_lookup_res_t;
+
+typedef int (*sysfs_lookup_fn_t)(const sysfs_meta_t *dm, const char *name,
+                                 sysfs_lookup_res_t *res);
+
+enum {
+    SF_KIND_DIR    = 0,
+    SF_KIND_REG    = 1,
+    SF_KIND_LINK   = 2,
+    SF_KIND_REG_RW = 3,
+};
+
+enum {
+    SF_FLAG_DEVT_FROM_IDX = 1U << 0,
+    SF_FLAG_INO_DEVCHAR   = 1U << 1,
+    SF_FLAG_INHERIT_IDX   = 1U << 2,
+    SF_FLAG_RETAIN_CDEV   = 1U << 3,
+    SF_FLAG_NEED_SCANOUT  = 1U << 4,
+};
+
+typedef struct {
+    uint8_t                    kind;
+    uint8_t                    flags;
+    uint16_t                   size;
+    const sysfs_name_child_t  *children;
+    uint8_t                    nchildren;
+    sysfs_lookup_fn_t          lookup;
+} sysfs_node_desc_t;
+
+static int sysfs_match_child(const sysfs_name_child_t *tbl, size_t count,
+                             const char *name, sf_type_t *out)
 {
-    if (!name || !*name) return -ENOENT;
-
-    sysfs_meta_t *dm = (sysfs_meta_t *)dir->fs_data;
-    if (!dm) return -ENOENT;
-
-    sf_type_t child_type = SF_ROOT;
-    int child_idx = -1;
-
-    class_device_t *dynamic_cdev = NULL;
-    uint32_t dynamic_class = DEV_CLASS_NONE;
-    char gpu_root[32], gpu_name[64];
-    int gpu_pci = sysfs_gpu_names(gpu_root, sizeof(gpu_root),
-                                  gpu_name, sizeof(gpu_name));
-    if (dm->type == SF_ROOT && strcmp(name, "block") == 0) {
-        child_type = SF_BLOCK;
-    } else if (dm->type == SF_ROOT && strcmp(name, "class") == 0) {
-        child_type = SF_CLASS;
-    } else if (dm->type == SF_ROOT && strcmp(name, "dev") == 0) {
-        child_type = SF_DEV;
-    } else if (dm->type == SF_ROOT && strcmp(name, "devices") == 0) {
-        child_type = SF_DEVICES;
-    } else if (dm->type == SF_ROOT && strcmp(name, "fs") == 0) {
-        child_type = SF_FS;
-    } else if (dm->type == SF_ROOT && strcmp(name, "bus") == 0) {
-        child_type = SF_BUS;
-    } else if (dm->type == SF_BUS && strcmp(name, "pci") == 0) {
-        child_type = SF_BUS_PCI;
-    } else if (dm->type == SF_BUS && strcmp(name, "platform") == 0) {
-        child_type = SF_BUS_PLATFORM;
-    } else if ((dm->type == SF_BUS_PCI || dm->type == SF_BUS_PLATFORM) &&
-               strcmp(name, "devices") == 0) {
-        child_type = SF_BUS_PCI_DEVICES;
-        child_idx = dm->type == SF_BUS_PCI ? 1 : 0;
-    } else if (dm->type == SF_BUS_PCI_DEVICES &&
-               gpu_pci >= 0 && dm->loop_idx == gpu_pci &&
-               strcmp(name, gpu_name) == 0) {
-        child_type = SF_BUS_PCI_DEV;
-    } else if (dm->type == SF_FS && strcmp(name, "cgroup") == 0) {
-        child_type = SF_FS_CGROUP;
-    } else if (dm->type == SF_DEVICES && strcmp(name, "virtual") == 0) {
-        child_type = SF_DEVICES_VIRTUAL;
-    } else if (dm->type == SF_DEVICES && strcmp(name, "system") == 0) {
-        child_type = SF_DEVICES_SYSTEM;
-    } else if (dm->type == SF_DEVICES_SYSTEM && strcmp(name, "cpu") == 0) {
-        child_type = SF_DEVICES_CPU;
-    } else if (dm->type == SF_DEVICES_CPU) {
-        if (strcmp(name, "online") == 0 || strcmp(name, "present") == 0 ||
-            strcmp(name, "possible") == 0) {
-            child_type = SF_CPU_RANGE;
-        } else if (name[0] == 'c' && name[1] == 'p' && name[2] == 'u' && name[3] != '\0') {
-            const char *num = name + 3;
-            unsigned idx = 0;
-            while (*num) {
-                if (*num < '0' || *num > '9') return -ENOENT;
-                idx = idx * 10U + (unsigned)(*num - '0');
-                num++;
-            }
-            unsigned ncpus = smp_online_cpu_count();
-            if (ncpus == 0) ncpus = 1;
-            if (idx >= ncpus) return -ENOENT;
-            child_type = SF_CPU_DIR;
-            child_idx = (int)idx;
-        } else {
-            return -ENOENT;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(name, tbl[i].name) == 0) {
+            *out = tbl[i].type;
+            return 0;
         }
-    } else if (dm->type == SF_CPU_DIR) {
-        child_idx = dm->loop_idx;
-        if (strcmp(name, "online") == 0) child_type = SF_CPU_ONLINE;
-        else if (strcmp(name, "topology") == 0) child_type = SF_CPU_TOPOLOGY;
-        else if (strcmp(name, "regs") == 0) {
-            uint64_t midr = 0;
-            if (arch_sysfs_cpu_midr((unsigned)dm->loop_idx, &midr) != 0)
-                return -ENOENT;
-            child_type = SF_CPU_REGS;
-        } else return -ENOENT;
-    } else if (dm->type == SF_CPU_TOPOLOGY) {
-        child_idx = dm->loop_idx;
-        if (strcmp(name, "physical_package_id") == 0) child_type = SF_CPU_TOPO_PKG;
-        else if (strcmp(name, "core_id") == 0) child_type = SF_CPU_TOPO_CORE;
-        else if (strcmp(name, "thread_siblings_list") == 0) child_type = SF_CPU_TOPO_SIBLIST;
-        else if (strcmp(name, "thread_siblings") == 0) child_type = SF_CPU_TOPO_SIBMAP;
-        else return -ENOENT;
-    } else if (dm->type == SF_CPU_REGS && strcmp(name, "identification") == 0) {
-        child_type = SF_CPU_REGS_IDENT;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_CPU_REGS_IDENT && strcmp(name, "midr_el1") == 0) {
-        child_type = SF_CPU_MIDR;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEVICES && gpu_pci >= 0 &&
-               strcmp(name, gpu_root) == 0) {
-        child_type = SF_GPU_ROOT;
-    } else if (dm->type == SF_GPU_ROOT && gpu_pci >= 0 &&
-               strcmp(name, gpu_name) == 0) {
-        child_type = SF_DEV_CHAR_DEVICE;
-        int index = sysfs_gpu_index_by_name(gpu_root, gpu_name);
-        if (index >= 0)
-            child_idx = (DRM_MAJOR << 8) | index;
-    } else if (dm->type == SF_DEVICES_VIRTUAL) {
-        uint32_t ct = sysfs_class_type_by_subsystem(name);
-        if (ct == DEV_CLASS_NONE)
-            return -ENOENT;
-        child_type = SF_DEVICES_VSUB;
-        dynamic_class = ct;
-    } else if (dm->type == SF_NET_LOOPBACK) {
-        child_type = SF_NET_LOOPBACK_ATTR;
-        for (int i = 0; loopback_attrs[i]; i++)
-            if (!strcmp(name, loopback_attrs[i])) child_idx = i;
-        if (child_idx < 0) return -ENOENT;
-    } else if ((dm->type == SF_CLASS_TYPE || dm->type == SF_DEVICES_VSUB) &&
-               dm->class_type == DEV_CLASS_NET && !resource_ns_is_initial(dm->net_ns)) {
-        if (strcmp(name, "lo")) return -ENOENT;
-        child_type = SF_NET_LOOPBACK;
-    } else if (dm->type == SF_DEVICES_VSUB) {
-        class_device_t *cdev = class_device_get_by_name(name);
-        if (!cdev || cdev->class_type != dm->class_type) {
-            class_device_put(cdev);
-            return -ENOENT;
+    }
+    return -ENOENT;
+}
+
+static int sysfs_parse_prefixed_uint(const char *name, const char *prefix,
+                                     size_t prefix_len, unsigned limit,
+                                     unsigned *out)
+{
+    unsigned val = 0;
+    if (strncmp(name, prefix, prefix_len) != 0 ||
+        sysfs_parse_uint(name + prefix_len, &val) < 0 || val >= limit)
+        return -ENOENT;
+    *out = val;
+    return 0;
+}
+
+static void sysfs_retain_cdev(const sysfs_meta_t *dm, sysfs_lookup_res_t *res)
+{
+    res->class_type = dm->class_type;
+    res->cdev = dm->class_dev;
+    class_device_get(res->cdev);
+}
+
+static int sysfs_lookup_cpu(const sysfs_meta_t *dm, const char *name,
+                            sysfs_lookup_res_t *res)
+{
+    if (dm->type == SF_DEVICES_CPU) {
+        if (!strcmp(name, "online") || !strcmp(name, "present") ||
+            !strcmp(name, "possible")) {
+            res->type = SF_CPU_RANGE;
+            return 0;
         }
-        child_type = SF_DEVICES_VDEV;
-        dynamic_class = dm->class_type;
-        dynamic_cdev = cdev;
-    } else if (dm->type == SF_DEVICES_VDEV && strcmp(name, "uevent") == 0) {
-        child_type = SF_DEVICES_VDEV_UEVENT;
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_DEVICES_VDEV && strcmp(name, "dev") == 0) {
-        child_type = SF_DEVICES_VDEV_DEV;
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_DEV && strcmp(name, "char") == 0) {
-        child_type = SF_DEV_CHAR;
-    } else if (dm->type == SF_DEV_CHAR) {
-        /* /sys/dev/char/<maj>:<min>: accept only existing devices */
+        unsigned ncpus = smp_online_cpu_count();
+        unsigned idx = 0;
+        if (sysfs_parse_prefixed_uint(name, "cpu", 3, ncpus ? ncpus : 1U, &idx) < 0)
+            return -ENOENT;
+        res->type = SF_CPU_DIR;
+        res->idx = (int)idx;
+        return 0;
+    }
+    res->idx = dm->loop_idx;
+    if (!strcmp(name, "online")) { res->type = SF_CPU_ONLINE; return 0; }
+    if (!strcmp(name, "topology")) { res->type = SF_CPU_TOPOLOGY; return 0; }
+    if (!strcmp(name, "regs")) {
+        uint64_t midr = 0;
+        if (arch_sysfs_cpu_midr((unsigned)dm->loop_idx, &midr) != 0)
+            return -ENOENT;
+        res->type = SF_CPU_REGS;
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int sysfs_lookup_dev_char(const sysfs_meta_t *dm, const char *name,
+                                 sysfs_lookup_res_t *res)
+{
+    if (dm->type == SF_DEV_CHAR) {
         uint32_t devt;
-        if (!devnum_parse(name, &devt))
-            return -ENOENT;
         char devname[64];
         const char *subsystem = NULL;
-        if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) < 0)
+        if (!devnum_parse(name, &devt) ||
+            sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) < 0)
             return -ENOENT;
-        child_type = SF_DEV_CHAR_ENTRY;
-        child_idx = (int)devt;
-        dynamic_class = DEV_CLASS_NONE;
-    } else if (dm->type == SF_DEV_CHAR_ENTRY && strcmp(name, "uevent") == 0) {
-        child_type = SF_DEV_CHAR_UEVENT;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_ENTRY && strcmp(name, "device") == 0) {
-        child_type = SF_DEV_CHAR_DEVICE;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE && strcmp(name, "drm") == 0) {
-        child_type = SF_DEV_CHAR_DEVICE_DRM;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_ENTRY && strcmp(name, "subsystem") == 0) {
-        child_type = SF_DEV_CHAR_SUBSYS;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE && strcmp(name, "subsystem") == 0) {
-        child_type = SF_DEV_CHAR_DEVICE_SUBSYS;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE && strcmp(name, "modalias") == 0) {
-        child_type = SF_DRM_MODALIAS;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE && strcmp(name, "config") == 0) {
-        if (gpu_pci != 1) return -ENOENT;
-        child_type = SF_DEV_CHAR_DEVICE_CONFIG;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE && strcmp(name, "uevent") == 0) {
-        child_type = SF_DEV_CHAR_DEVICE_UEVENT;
-        child_idx = dm->loop_idx;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE) {
-        if (gpu_pci != 1) return -ENOENT;
-        child_type = SF_DEV_CHAR_DEVICE_ATTR;
-        child_idx = sysfs_pci_attr_index(name);
-        if (child_idx < 0)
-            return -ENOENT;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM) {
+        res->type = SF_DEV_CHAR_ENTRY;
+        res->idx = (int)devt;
+        return 0;
+    }
+    if (dm->type == SF_DEV_CHAR_DEVICE_DRM) {
         unsigned minor;
         if (sysfs_drm_name_parse(name, &minor, NULL) < 0 ||
             !sysfs_drm_node_online(minor))
             return -ENOENT;
-        child_type = SF_DEV_CHAR_DEVICE_DRM_ENTRY;
-        child_idx = (DRM_MAJOR << 8) | (int)minor;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM_ENTRY) {
-        child_idx = dm->loop_idx;
-        if (!strcmp(name, "device")) child_type = SF_DRM_CARD_DEVICE;
-        else if (!strcmp(name, "dev")) child_type = SF_GPU_NODE_DEV;
-        else if (!strcmp(name, "uevent")) child_type = SF_DEV_CHAR_UEVENT;
-        else if (!strcmp(name, "subsystem")) child_type = SF_GPU_NODE_SUBSYS;
-        else return -ENOENT;
-    } else if (dm->type == SF_CLASS && strcmp(name, "drm") == 0) {
-        child_type = SF_DRM;
-    } else if (dm->type == SF_CLASS && strcmp(name, "fb") == 0) {
-        child_type = SF_FB;
-        dynamic_class = DEV_CLASS_DISPLAY;
-    } else if (dm->type == SF_FB) {
-        dynamic_cdev = class_device_get_by_name(name);
-        if (!dynamic_cdev || dynamic_cdev->class_type != DEV_CLASS_DISPLAY ||
-            !fb_device_has_scanout(dynamic_cdev)) {
-            class_device_put(dynamic_cdev);
-            return -ENOENT;
+        res->type = SF_DEV_CHAR_DEVICE_DRM_ENTRY;
+        res->idx = (DRM_MAJOR << 8) | (int)minor;
+        return 0;
+    }
+    /* SF_DEV_CHAR_DEVICE: static children matched first by table; handle
+     * modalias (idx=-1) and PCI-only config/attrs here. */
+    if (!strcmp(name, "modalias")) { res->type = SF_DRM_MODALIAS; return 0; }
+    char gpu_root[32], gpu_name[64];
+    if (sysfs_gpu_names(gpu_root, sizeof(gpu_root), gpu_name, sizeof(gpu_name)) != 1)
+        return -ENOENT;
+    if (!strcmp(name, "config")) {
+        res->type = SF_DEV_CHAR_DEVICE_CONFIG;
+        res->idx = dm->loop_idx;
+        return 0;
+    }
+    int attr = sysfs_pci_attr_index(name);
+    if (attr < 0)
+        return -ENOENT;
+    res->type = SF_DEV_CHAR_DEVICE_ATTR;
+    res->idx = attr;
+    return 0;
+}
+
+static int sysfs_lookup_class_dir(const sysfs_meta_t *dm, const char *name,
+                                  sysfs_lookup_res_t *res)
+{
+    static const struct { const char *name; uint32_t type; } classes[] = {
+        { "char", DEV_CLASS_CHAR }, { "block", DEV_CLASS_BLOCK },
+        { "net", DEV_CLASS_NET }, { "input", DEV_CLASS_INPUT },
+        { "display", DEV_CLASS_DISPLAY }, { "audio", DEV_CLASS_AUDIO },
+        { "rtc", DEV_CLASS_RTC },
+    };
+    if (dm->type == SF_DEVICES_VIRTUAL) {
+        uint32_t ct = sysfs_class_type_by_subsystem(name);
+        if (ct == DEV_CLASS_NONE) return -ENOENT;
+        res->type = SF_DEVICES_VSUB;
+        res->class_type = ct;
+        return 0;
+    }
+    if (!strcmp(name, "drm")) { res->type = SF_DRM; return 0; }
+    if (!strcmp(name, "fb")) {
+        res->type = SF_FB;
+        res->class_type = DEV_CLASS_DISPLAY;
+        return 0;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(classes); i++) {
+        if (!strcmp(name, classes[i].name)) {
+            res->type = SF_CLASS_TYPE;
+            res->class_type = classes[i].type;
+            return 0;
         }
-        child_type = SF_FB_DEVICE;
-        dynamic_class = DEV_CLASS_DISPLAY;
-    } else if (dm->type == SF_FB_DEVICE) {
-        if (strcmp(name, "dev") == 0) child_type = SF_CLASS_DEVICE_DEV;
-        else if (strcmp(name, "name") == 0) child_type = SF_FB_NAME;
-        else if (strcmp(name, "bits_per_pixel") == 0) child_type = SF_FB_BPP;
-        else if (strcmp(name, "stride") == 0) child_type = SF_FB_STRIDE;
-        else if (strcmp(name, "virtual_size") == 0) child_type = SF_FB_VSIZE;
-        else if (strcmp(name, "state") == 0) child_type = SF_FB_STATE;
-        else if (strcmp(name, "mode") == 0) child_type = SF_FB_MODE;
-        else return -ENOENT;
-        if (!fb_device_has_scanout(dm->class_dev))
-            return -ENOENT;
-        dynamic_class = DEV_CLASS_DISPLAY;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_CLASS) {
-        static const struct { const char *name; uint32_t type; } classes[] = {
-            { "char", DEV_CLASS_CHAR }, { "block", DEV_CLASS_BLOCK },
-            { "net", DEV_CLASS_NET }, { "input", DEV_CLASS_INPUT },
-            { "display", DEV_CLASS_DISPLAY }, { "audio", DEV_CLASS_AUDIO },
-            { "rtc", DEV_CLASS_RTC },
-        };
-        for (size_t i = 0; i < ARRAY_SIZE(classes); i++) {
-            if (strcmp(name, classes[i].name) == 0) {
-                child_type = SF_CLASS_TYPE;
-                dynamic_class = classes[i].type;
-                break;
-            }
-        }
-        if (dynamic_class == DEV_CLASS_NONE)
-            return -ENOENT;
-    } else if (dm->type == SF_CLASS_TYPE) {
-        dynamic_cdev = class_device_get_by_name(name);
-        if (!dynamic_cdev || dynamic_cdev->class_type != dm->class_type) {
-            class_device_put(dynamic_cdev);
-            return -ENOENT;
-        }
-        child_type = SF_CLASS_DEVICE;
-        dynamic_class = dm->class_type;
-    } else if ((dm->type == SF_CLASS_DEVICE || dm->type == SF_DEVICES_VDEV) &&
-               dm->class_type == DEV_CLASS_INPUT &&
-               (!strcmp(name, "capabilities") || !strcmp(name, "properties") ||
-                !strcmp(name, "name"))) {
-        child_type = !strcmp(name, "capabilities") ? SF_INPUT_CAPS :
-                     !strcmp(name, "name") ? SF_INPUT_NAME : SF_INPUT_BITMAP;
-        child_idx = INPUT_EVENT_TYPES; /* properties rather than event bits */
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_INPUT_CAPS) {
-        unsigned i;
-        for (i = 0; i < ARRAY_SIZE(input_caps_names); i++)
-            if (!strcmp(name, input_caps_names[i])) break;
-        if (i == ARRAY_SIZE(input_caps_names)) return -ENOENT;
-        child_type = SF_INPUT_BITMAP;
-        child_idx = input_caps_types[i];
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_CLASS_DEVICE && strcmp(name, "dev") == 0) {
-        child_type = SF_CLASS_DEVICE_DEV;
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_CLASS_DEVICE && strcmp(name, "uevent") == 0) {
-        child_type = SF_CLASS_DEVICE_UEVENT;
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if ((dm->type == SF_CLASS_DEVICE || dm->type == SF_DEVICES_VDEV) &&
-               strcmp(name, "subsystem") == 0) {
-        child_type = SF_CLASS_DEVICE_SUBSYS;
-        dynamic_class = dm->class_type;
-        dynamic_cdev = dm->class_dev;
-        class_device_get(dynamic_cdev);
-    } else if (dm->type == SF_DRM) {
-        unsigned minor;
-        int connector = 0;
-        if (sysfs_drm_name_parse(name, &minor, &connector) < 0 ||
-            !sysfs_drm_node_online(minor))
-            return -ENOENT;
-        child_type = connector ? SF_DRM_CONNECTOR : SF_DRM_CARD;
-        child_idx = (DRM_MAJOR << 8) | (int)minor;
-    } else if (dm->type == SF_DRM_CONNECTOR) {
-        if (strcmp(name, "enabled") == 0) child_type = SF_DRM_ENABLED;
-        else if (strcmp(name, "status") == 0) child_type = SF_DRM_STATUS;
-        else if (strcmp(name, "modes") == 0) child_type = SF_DRM_MODES;
-        else return -ENOENT;
-    } else if (dm->type == SF_BLOCK) {
-        if (name[0] == 'l' && name[1] == 'o' && name[2] == 'o' &&
-            name[3] == 'p') {
-            const char *num = name + 4;
-            int idx = 0;
-            if (!*num) return -ENOENT;
-            while (*num) {
-                if (*num < '0' || *num > '9') return -ENOENT;
-                idx = idx * 10 + (*num - '0');
-                num++;
-            }
-            if (idx < 0 || idx >= MAX_LOOP_DEVS) return -ENOENT;
-            child_type = SF_BLOCK_LOOP;
-            child_idx = idx;
-        } else {
-            return -ENOENT;
-        }
-    } else if (dm->type == SF_BLOCK_LOOP) {
-        if (strcmp(name, "dev") == 0) {
-            child_type = SF_BLOCK_LOOP_DEV;
-            child_idx = dm->loop_idx;
-        } else if (strcmp(name, "size") == 0) {
-            child_type = SF_BLOCK_LOOP_SIZE;
-            child_idx = dm->loop_idx;
-        } else if (strcmp(name, "uevent") == 0) {
-            child_type = SF_BLOCK_LOOP_UEVENT;
-            child_idx = dm->loop_idx;
-        } else {
-            return -ENOENT;
-        }
-    } else {
+    }
+    return -ENOENT;
+}
+
+static int sysfs_lookup_fb(const sysfs_meta_t *dm, const char *name,
+                           sysfs_lookup_res_t *res)
+{
+    (void)dm;
+    class_device_t *cdev = class_device_get_by_name(name);
+    if (!cdev || cdev->class_type != DEV_CLASS_DISPLAY ||
+        !fb_device_has_scanout(cdev)) {
+        class_device_put(cdev);
         return -ENOENT;
     }
+    res->type = SF_FB_DEVICE;
+    res->class_type = DEV_CLASS_DISPLAY;
+    res->cdev = cdev;
+    return 0;
+}
+
+static int sysfs_lookup_cdev_dir(const sysfs_meta_t *dm, const char *name,
+                                 sysfs_lookup_res_t *res)
+{
+    if (dm->class_type == DEV_CLASS_NET && !resource_ns_is_initial(dm->net_ns)) {
+        if (strcmp(name, "lo") != 0) return -ENOENT;
+        res->type = SF_NET_LOOPBACK;
+        return 0;
+    }
+    class_device_t *cdev = class_device_get_by_name(name);
+    if (!cdev || cdev->class_type != dm->class_type) {
+        class_device_put(cdev);
+        return -ENOENT;
+    }
+    res->type = (dm->type == SF_CLASS_TYPE) ? SF_CLASS_DEVICE : SF_DEVICES_VDEV;
+    res->class_type = dm->class_type;
+    res->cdev = cdev;
+    return 0;
+}
+
+static int sysfs_lookup_cdev_attr(const sysfs_meta_t *dm, const char *name,
+                                  sysfs_lookup_res_t *res)
+{
+    if (dm->type == SF_INPUT_CAPS) {
+        for (unsigned i = 0; i < ARRAY_SIZE(input_caps_names); i++) {
+            if (!strcmp(name, input_caps_names[i])) {
+                res->type = SF_INPUT_BITMAP;
+                res->idx = (int)input_caps_types[i];
+                sysfs_retain_cdev(dm, res);
+                return 0;
+            }
+        }
+        return -ENOENT;
+    }
+    if (dm->type == SF_NET_LOOPBACK) {
+        for (int i = 0; loopback_attrs[i]; i++) {
+            if (!strcmp(name, loopback_attrs[i])) {
+                res->type = SF_NET_LOOPBACK_ATTR;
+                res->idx = i;
+                return 0;
+            }
+        }
+        return -ENOENT;
+    }
+    if (dm->class_type != DEV_CLASS_INPUT)
+        return -ENOENT;
+    if (!strcmp(name, "capabilities")) res->type = SF_INPUT_CAPS;
+    else if (!strcmp(name, "name")) res->type = SF_INPUT_NAME;
+    else if (!strcmp(name, "properties")) res->type = SF_INPUT_BITMAP;
+    else return -ENOENT;
+    res->idx = INPUT_EVENT_TYPES;
+    sysfs_retain_cdev(dm, res);
+    return 0;
+}
+
+static int sysfs_lookup_bus_gpu(const sysfs_meta_t *dm, const char *name,
+                                sysfs_lookup_res_t *res)
+{
+    if (dm->type == SF_BUS_PCI || dm->type == SF_BUS_PLATFORM) {
+        if (strcmp(name, "devices") != 0) return -ENOENT;
+        res->type = SF_BUS_PCI_DEVICES;
+        res->idx = (dm->type == SF_BUS_PCI) ? 1 : 0;
+        return 0;
+    }
+    char gpu_root[32], gpu_name[64];
+    int gpu_pci = sysfs_gpu_names(gpu_root, sizeof(gpu_root), gpu_name, sizeof(gpu_name));
+    if (gpu_pci < 0)
+        return -ENOENT;
+    if (dm->type == SF_DEVICES) {
+        if (strcmp(name, gpu_root) != 0) return -ENOENT;
+        res->type = SF_GPU_ROOT;
+        return 0;
+    }
+    if (dm->type == SF_BUS_PCI_DEVICES) {
+        if (dm->loop_idx != gpu_pci || strcmp(name, gpu_name) != 0) return -ENOENT;
+        res->type = SF_BUS_PCI_DEV;
+        return 0;
+    }
+    if (strcmp(name, gpu_name) != 0) return -ENOENT;
+    res->type = SF_DEV_CHAR_DEVICE;
+    int index = sysfs_gpu_index_by_name(gpu_root, gpu_name);
+    if (index >= 0)
+        res->idx = (DRM_MAJOR << 8) | index;
+    return 0;
+}
+
+static int sysfs_lookup_drm_or_block(const sysfs_meta_t *dm, const char *name,
+                                     sysfs_lookup_res_t *res)
+{
+    if (dm->type == SF_BLOCK) {
+        unsigned idx = 0;
+        if (sysfs_parse_prefixed_uint(name, "loop", 4, MAX_LOOP_DEVS, &idx) < 0)
+            return -ENOENT;
+        res->type = SF_BLOCK_LOOP;
+        res->idx = (int)idx;
+        return 0;
+    }
+    unsigned minor;
+    int connector = 0;
+    if (sysfs_drm_name_parse(name, &minor, &connector) < 0 ||
+        !sysfs_drm_node_online(minor))
+        return -ENOENT;
+    res->type = connector ? SF_DRM_CONNECTOR : SF_DRM_CARD;
+    res->idx = (DRM_MAJOR << 8) | (int)minor;
+    return 0;
+}
+
+static const sysfs_name_child_t g_sf_root_ch[] = {
+    { "block", SF_BLOCK }, { "class", SF_CLASS }, { "dev", SF_DEV },
+    { "devices", SF_DEVICES }, { "fs", SF_FS }, { "bus", SF_BUS },
+};
+static const sysfs_name_child_t g_sf_bus_ch[] = {
+    { "pci", SF_BUS_PCI }, { "platform", SF_BUS_PLATFORM },
+};
+static const sysfs_name_child_t g_sf_fs_ch[] = { { "cgroup", SF_FS_CGROUP } };
+static const sysfs_name_child_t g_sf_dev_ch[] = { { "char", SF_DEV_CHAR } };
+static const sysfs_name_child_t g_sf_devices_ch[] = {
+    { "virtual", SF_DEVICES_VIRTUAL }, { "system", SF_DEVICES_SYSTEM },
+};
+static const sysfs_name_child_t g_sf_sys_ch[] = { { "cpu", SF_DEVICES_CPU } };
+static const sysfs_name_child_t g_sf_topo_ch[] = {
+    { "physical_package_id", SF_CPU_TOPO_PKG }, { "core_id", SF_CPU_TOPO_CORE },
+    { "thread_siblings_list", SF_CPU_TOPO_SIBLIST }, { "thread_siblings", SF_CPU_TOPO_SIBMAP },
+};
+static const sysfs_name_child_t g_sf_regs_ch[] = { { "identification", SF_CPU_REGS_IDENT } };
+static const sysfs_name_child_t g_sf_ident_ch[] = { { "midr_el1", SF_CPU_MIDR } };
+static const sysfs_name_child_t g_sf_char_ent_ch[] = {
+    { "uevent", SF_DEV_CHAR_UEVENT }, { "device", SF_DEV_CHAR_DEVICE },
+    { "subsystem", SF_DEV_CHAR_SUBSYS },
+};
+static const sysfs_name_child_t g_sf_char_dev_ch[] = {
+    { "drm", SF_DEV_CHAR_DEVICE_DRM }, { "subsystem", SF_DEV_CHAR_DEVICE_SUBSYS },
+    { "uevent", SF_DEV_CHAR_DEVICE_UEVENT },
+};
+static const sysfs_name_child_t g_sf_drm_ent_ch[] = {
+    { "device", SF_DRM_CARD_DEVICE }, { "subsystem", SF_GPU_NODE_SUBSYS },
+    { "dev", SF_GPU_NODE_DEV }, { "uevent", SF_DEV_CHAR_UEVENT },
+};
+static const sysfs_name_child_t g_sf_drm_conn_ch[] = {
+    { "enabled", SF_DRM_ENABLED }, { "status", SF_DRM_STATUS }, { "modes", SF_DRM_MODES },
+};
+static const sysfs_name_child_t g_sf_loop_ch[] = {
+    { "dev", SF_BLOCK_LOOP_DEV }, { "size", SF_BLOCK_LOOP_SIZE }, { "uevent", SF_BLOCK_LOOP_UEVENT },
+};
+static const sysfs_name_child_t g_sf_fb_ch[] = {
+    { "dev", SF_CLASS_DEVICE_DEV }, { "name", SF_FB_NAME },
+    { "bits_per_pixel", SF_FB_BPP }, { "stride", SF_FB_STRIDE },
+    { "virtual_size", SF_FB_VSIZE }, { "state", SF_FB_STATE },
+    { "mode", SF_FB_MODE },
+};
+static const sysfs_name_child_t g_sf_cls_dev_ch[] = {
+    { "dev", SF_CLASS_DEVICE_DEV }, { "uevent", SF_CLASS_DEVICE_UEVENT },
+    { "subsystem", SF_CLASS_DEVICE_SUBSYS },
+};
+static const sysfs_name_child_t g_sf_vdev_ch[] = {
+    { "uevent", SF_DEVICES_VDEV_UEVENT }, { "dev", SF_DEVICES_VDEV_DEV },
+    { "subsystem", SF_CLASS_DEVICE_SUBSYS },
+};
+
+#define SF_DIR_CH(arr, flg, fn) { SF_KIND_DIR, (flg), 0, (arr), (uint8_t)ARRAY_SIZE(arr), (fn) }
+#define SF_DIR_FN(fn)           { SF_KIND_DIR, 0, 0, NULL, 0, (fn) }
+#define SF_REG(sz)              { SF_KIND_REG, 0, (sz), NULL, 0, NULL }
+#define SF_LINK                 { SF_KIND_LINK, 0, 0, NULL, 0, NULL }
+
+static const sysfs_node_desc_t g_sysfs_node_desc[] = {
+    [SF_ROOT]                      = SF_DIR_CH(g_sf_root_ch, 0, NULL),
+    [SF_FS]                        = SF_DIR_CH(g_sf_fs_ch, 0, NULL),
+    [SF_BLOCK]                     = SF_DIR_FN(sysfs_lookup_drm_or_block),
+    [SF_BLOCK_LOOP]                = SF_DIR_CH(g_sf_loop_ch, SF_FLAG_INHERIT_IDX, NULL),
+    [SF_BLOCK_LOOP_DEV]            = SF_REG(0),
+    [SF_BLOCK_LOOP_SIZE]           = SF_REG(2),
+    [SF_BLOCK_LOOP_UEVENT]         = SF_REG(0),
+    [SF_CLASS]                     = SF_DIR_FN(sysfs_lookup_class_dir),
+    [SF_DRM]                       = SF_DIR_FN(sysfs_lookup_drm_or_block),
+    [SF_DRM_CARD]                  = SF_LINK,
+    [SF_DRM_CONNECTOR]             = SF_DIR_CH(g_sf_drm_conn_ch, 0, NULL),
+    [SF_DRM_CARD_DEVICE]           = SF_LINK,
+    [SF_DRM_MODALIAS]              = SF_REG(sizeof("of:NgpuTdisplayCvirtio,gpuC\n") - 1),
+    [SF_DRM_ENABLED]               = SF_REG(sizeof("enabled\n") - 1),
+    [SF_DRM_STATUS]                = SF_REG(sizeof("connected\n") - 1),
+    [SF_DRM_MODES]                 = SF_REG(0),
+    [SF_NET_LOOPBACK]              = SF_DIR_FN(sysfs_lookup_cdev_attr),
+    [SF_NET_LOOPBACK_ATTR]         = SF_REG(0),
+    [SF_CLASS_TYPE]                = SF_DIR_FN(sysfs_lookup_cdev_dir),
+    [SF_CLASS_DEVICE]              = SF_DIR_CH(g_sf_cls_dev_ch, SF_FLAG_RETAIN_CDEV, sysfs_lookup_cdev_attr),
+    [SF_INPUT_CAPS]                = SF_DIR_FN(sysfs_lookup_cdev_attr),
+    [SF_INPUT_BITMAP]              = SF_REG(0),
+    [SF_INPUT_NAME]                = SF_REG(0),
+    [SF_CLASS_DEVICE_DEV]          = SF_REG(16),
+    [SF_CLASS_DEVICE_UEVENT]       = { SF_KIND_REG_RW, 0, 96, NULL, 0, NULL },
+    [SF_CLASS_DEVICE_SUBSYS]       = SF_LINK,
+    [SF_DEVICES]                   = SF_DIR_CH(g_sf_devices_ch, 0, sysfs_lookup_bus_gpu),
+    [SF_GPU_ROOT]                  = SF_DIR_FN(sysfs_lookup_bus_gpu),
+    [SF_GPU_NODE_DEV]              = { SF_KIND_REG, SF_FLAG_DEVT_FROM_IDX, 0, NULL, 0, NULL },
+    [SF_GPU_NODE_SUBSYS]           = SF_LINK,
+    [SF_BUS_PLATFORM]              = SF_DIR_FN(sysfs_lookup_bus_gpu),
+    [SF_DEVICES_VIRTUAL]           = SF_DIR_FN(sysfs_lookup_class_dir),
+    [SF_DEVICES_VSUB]              = SF_DIR_FN(sysfs_lookup_cdev_dir),
+    [SF_DEVICES_VDEV]              = SF_DIR_CH(g_sf_vdev_ch, SF_FLAG_RETAIN_CDEV, sysfs_lookup_cdev_attr),
+    [SF_DEVICES_VDEV_UEVENT]       = SF_REG(96),
+    [SF_DEVICES_VDEV_DEV]          = SF_REG(16),
+    [SF_DEV]                       = SF_DIR_CH(g_sf_dev_ch, 0, NULL),
+    [SF_DEV_CHAR]                  = SF_DIR_FN(sysfs_lookup_dev_char),
+    [SF_DEV_CHAR_ENTRY]            = { SF_KIND_LINK, SF_FLAG_DEVT_FROM_IDX | SF_FLAG_INO_DEVCHAR | SF_FLAG_INHERIT_IDX, 0, g_sf_char_ent_ch, (uint8_t)ARRAY_SIZE(g_sf_char_ent_ch), NULL },
+    [SF_DEV_CHAR_UEVENT]           = { SF_KIND_REG, SF_FLAG_DEVT_FROM_IDX | SF_FLAG_INO_DEVCHAR, 64, NULL, 0, NULL },
+    [SF_DEV_CHAR_DEVICE]           = SF_DIR_CH(g_sf_char_dev_ch, SF_FLAG_DEVT_FROM_IDX | SF_FLAG_INHERIT_IDX, sysfs_lookup_dev_char),
+    [SF_DEV_CHAR_DEVICE_DRM]       = { SF_KIND_DIR, SF_FLAG_DEVT_FROM_IDX, 0, NULL, 0, sysfs_lookup_dev_char },
+    [SF_DEV_CHAR_SUBSYS]           = SF_LINK,
+    [SF_DEV_CHAR_DEVICE_SUBSYS]    = SF_LINK,
+    [SF_DEV_CHAR_DEVICE_ATTR]      = SF_REG(16),
+    [SF_DEV_CHAR_DEVICE_CONFIG]    = SF_REG(64),
+    [SF_DEV_CHAR_DEVICE_UEVENT]    = SF_REG(96),
+    [SF_DEV_CHAR_DEVICE_DRM_ENTRY] = { SF_KIND_DIR, SF_FLAG_DEVT_FROM_IDX | SF_FLAG_INHERIT_IDX, 16, g_sf_drm_ent_ch, (uint8_t)ARRAY_SIZE(g_sf_drm_ent_ch), NULL },
+    [SF_BUS]                       = SF_DIR_CH(g_sf_bus_ch, 0, NULL),
+    [SF_BUS_PCI]                   = SF_DIR_FN(sysfs_lookup_bus_gpu),
+    [SF_BUS_PCI_DEVICES]           = SF_DIR_FN(sysfs_lookup_bus_gpu),
+    [SF_BUS_PCI_DEV]               = SF_LINK,
+    [SF_FB]                        = SF_DIR_FN(sysfs_lookup_fb),
+    [SF_FB_DEVICE]                 = SF_DIR_CH(g_sf_fb_ch, SF_FLAG_RETAIN_CDEV | SF_FLAG_NEED_SCANOUT, NULL),
+    [SF_FB_NAME]                   = SF_REG(9),
+    [SF_FB_BPP]                    = SF_REG(4),
+    [SF_FB_STRIDE]                 = SF_REG(8),
+    [SF_FB_VSIZE]                  = SF_REG(16),
+    [SF_FB_STATE]                  = SF_REG(2),
+    [SF_FB_MODE]                   = SF_REG(13),
+    [SF_DEVICES_SYSTEM]            = SF_DIR_CH(g_sf_sys_ch, 0, NULL),
+    [SF_DEVICES_CPU]               = SF_DIR_FN(sysfs_lookup_cpu),
+    [SF_CPU_RANGE]                 = SF_REG(24),
+    [SF_CPU_DIR]                   = SF_DIR_FN(sysfs_lookup_cpu),
+    [SF_CPU_ONLINE]                = SF_REG(24),
+    [SF_CPU_TOPOLOGY]              = SF_DIR_CH(g_sf_topo_ch, SF_FLAG_INHERIT_IDX, NULL),
+    [SF_CPU_TOPO_PKG]              = SF_REG(24),
+    [SF_CPU_TOPO_CORE]             = SF_REG(24),
+    [SF_CPU_TOPO_SIBLIST]          = SF_REG(24),
+    [SF_CPU_TOPO_SIBMAP]           = SF_REG(24),
+    [SF_CPU_REGS]                  = SF_DIR_CH(g_sf_regs_ch, SF_FLAG_INHERIT_IDX, NULL),
+    [SF_CPU_REGS_IDENT]            = SF_DIR_CH(g_sf_ident_ch, SF_FLAG_INHERIT_IDX, NULL),
+    [SF_CPU_MIDR]                  = SF_REG(24),
+};
+
+static int sysfs_resolve_child(const sysfs_meta_t *dm, const char *name,
+                               sysfs_lookup_res_t *res)
+{
+    if ((size_t)dm->type >= ARRAY_SIZE(g_sysfs_node_desc))
+        return -ENOENT;
+    const sysfs_node_desc_t *d = &g_sysfs_node_desc[dm->type];
+    if (d->children &&
+        sysfs_match_child(d->children, d->nchildren, name, &res->type) == 0) {
+        if ((d->flags & SF_FLAG_NEED_SCANOUT) && !fb_device_has_scanout(dm->class_dev))
+            return -ENOENT;
+        if (d->flags & SF_FLAG_INHERIT_IDX)
+            res->idx = dm->loop_idx;
+        if (d->flags & SF_FLAG_RETAIN_CDEV)
+            sysfs_retain_cdev(dm, res);
+        return 0;
+    }
+    return d->lookup ? d->lookup(dm, name, res) : -ENOENT;
+}
+
+static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
+{
+    if (!name || !*name) return -ENOENT;
+    sysfs_meta_t *dm = (sysfs_meta_t *)dir->fs_data;
+    if (!dm) return -ENOENT;
+
+    sysfs_lookup_res_t res = { SF_ROOT, -1, DEV_CLASS_NONE, NULL };
+    int rc = sysfs_resolve_child(dm, name, &res);
+    if (rc < 0)
+        return rc;
 
     vnode_t *vn = (vnode_t *)kmalloc(sizeof(vnode_t));
     if (!vn) {
-        class_device_put(dynamic_cdev);
+        class_device_put(res.cdev);
         return -ENOMEM;
     }
     memset(vn, 0, sizeof(*vn));
 
-    int is_dir = (child_type == SF_INPUT_CAPS || child_type == SF_ROOT || child_type == SF_FS ||
-                  child_type == SF_FS_CGROUP || child_type == SF_BLOCK ||
-                  child_type == SF_BLOCK_LOOP || child_type == SF_CLASS ||
-                  child_type == SF_DRM || child_type == SF_DRM_CARD ||
-                  child_type == SF_DRM_CONNECTOR || child_type == SF_DRM_CARD_DEVICE ||
-                  child_type == SF_NET_LOOPBACK || child_type == SF_CLASS_TYPE || child_type == SF_CLASS_DEVICE ||
-                  child_type == SF_DEVICES || child_type == SF_GPU_ROOT ||
-                  child_type == SF_DEVICES_VIRTUAL ||
-                  child_type == SF_DEVICES_VSUB || child_type == SF_DEVICES_VDEV ||
-                  child_type == SF_DEV || child_type == SF_DEV_CHAR ||
-                  child_type == SF_DEV_CHAR_ENTRY ||
-                  child_type == SF_DEV_CHAR_DEVICE ||
-                  child_type == SF_DEV_CHAR_DEVICE_DRM ||
-                  child_type == SF_DEV_CHAR_DEVICE_DRM_ENTRY ||
-                  child_type == SF_BUS || child_type == SF_BUS_PCI ||
-                  child_type == SF_BUS_PLATFORM ||
-                  child_type == SF_BUS_PCI_DEVICES || child_type == SF_BUS_PCI_DEV ||
-                  child_type == SF_FB || child_type == SF_FB_DEVICE ||
-                  child_type == SF_DEVICES_SYSTEM || child_type == SF_DEVICES_CPU ||
-                  child_type == SF_CPU_DIR || child_type == SF_CPU_TOPOLOGY ||
-                  child_type == SF_CPU_REGS || child_type == SF_CPU_REGS_IDENT);
-
-    vn->ino = (uint64_t)((child_type << 8) | (((uint32_t)child_idx + 1) & 0xffU));
-    if (dynamic_cdev) {
-        vn->ino = (1ULL << 48) | ((uint64_t)child_type << 40) |
-                  ((uint64_t)dynamic_class << 32) | ((uint64_t)dynamic_cdev->index << 10) |
-                  (((uint32_t)child_idx + 1) & 0x3ffU);
-    } else if (child_type == SF_DEV_CHAR_ENTRY || child_type == SF_DEV_CHAR_UEVENT) {
-        vn->ino = (1ULL << 40) | ((uint64_t)child_type << 32) | (uint32_t)child_idx;
-    }
-    if (child_type == SF_DRM_CARD || child_type == SF_DRM_CARD_DEVICE ||
-        child_type == SF_GPU_NODE_SUBSYS || child_type == SF_BUS_PCI_DEV ||
-        child_type == SF_DEV_CHAR_ENTRY) {
-        vn->type = VFS_FT_SYMLINK;
-        vn->mode = S_IFLNK | 0777;
-    } else if (child_type == SF_CLASS_DEVICE_SUBSYS ||
-               (child_type == SF_CLASS_DEVICE && dynamic_class == DEV_CLASS_INPUT)) {
-        vn->type = VFS_FT_SYMLINK;
-        vn->mode = S_IFLNK | 0777;
-    } else if (child_type == SF_CLASS_DEVICE_UEVENT) {
-        /* uevent files are writable so udevadm trigger can coldplug. */
-        vn->type = VFS_FT_REGULAR;
-        vn->mode = S_IFREG | 0644;
-    } else if (child_type == SF_DEV_CHAR_SUBSYS ||
-               child_type == SF_DEV_CHAR_DEVICE_SUBSYS) {
-        vn->type = VFS_FT_SYMLINK;
-        vn->mode = S_IFLNK | 0777;
+    const sysfs_node_desc_t desc = g_sysfs_node_desc[res.type];
+    if (res.cdev) {
+        vn->ino = (1ULL << 48) | ((uint64_t)res.type << 40) |
+                  ((uint64_t)res.class_type << 32) | ((uint64_t)res.cdev->index << 10) |
+                  (((uint32_t)res.idx + 1) & 0x3ffU);
+    } else if (desc.flags & SF_FLAG_INO_DEVCHAR) {
+        vn->ino = (1ULL << 40) | ((uint64_t)res.type << 32) | (uint32_t)res.idx;
     } else {
-        vn->type = is_dir ? VFS_FT_DIR : VFS_FT_REGULAR;
-        vn->mode = is_dir ? (S_IFDIR | 0555) : (S_IFREG | 0444);
+        vn->ino = (uint64_t)((res.type << 8) | (((uint32_t)res.idx + 1) & 0xffU));
+    }
+
+    uint8_t kind = desc.kind;
+    if (res.type == SF_CLASS_DEVICE && res.class_type == DEV_CLASS_INPUT)
+        kind = SF_KIND_LINK;
+    if (kind == SF_KIND_LINK) {
+        vn->type = VFS_FT_SYMLINK;
+        vn->mode = S_IFLNK | 0777;
+    } else if (kind == SF_KIND_DIR) {
+        vn->type = VFS_FT_DIR;
+        vn->mode = S_IFDIR | 0555;
+    } else {
+        vn->type = VFS_FT_REGULAR;
+        /* uevent files are writable so udevadm trigger can coldplug. */
+        vn->mode = S_IFREG | (kind == SF_KIND_REG_RW ? 0644 : 0444);
     }
     vnode_ref_init(vn, 1);
     vn->parent = dir;
@@ -1123,82 +1200,35 @@ static int sysfs_lookup(vnode_t *dir, const char *name, vnode_t **out)
      * generated records independent of their nominal stat size. */
     vn->mnt = dir->mnt;
 
-    sysfs_meta_t *meta = sysfs_meta_create(child_type, child_idx);
-    if (meta) {
-        meta->net_ns = resource_ns_get(dm->net_ns);
-        meta->class_type = dynamic_class;
-        meta->class_dev = dynamic_cdev;
-        meta->devt = dynamic_cdev ? dynamic_cdev->devt : 0;
-        if (child_type == SF_DEV_CHAR_ENTRY || child_type == SF_DEV_CHAR_UEVENT ||
-            child_type == SF_DEV_CHAR_DEVICE ||
-            child_type == SF_DEV_CHAR_DEVICE_DRM ||
-            child_type == SF_DEV_CHAR_DEVICE_DRM_ENTRY ||
-            child_type == SF_GPU_NODE_DEV)
-            meta->devt = (uint32_t)child_idx;
-        if (dm->type == SF_DRM_CONNECTOR) {
-            meta->width = dm->width;
-            meta->height = dm->height;
-        }
-        if (child_type == SF_DRM_MODES) {
-            char modes[32];
-            int n = snprintf(modes, sizeof(modes), "%ux%u\n", meta->width, meta->height);
-            vn->size = (size_t)(n > 0 ? n : 0);
-        } else if (child_type == SF_DRM_ENABLED) {
-            vn->size = sizeof("enabled\n") - 1;
-        } else if (child_type == SF_DRM_STATUS) {
-            vn->size = sizeof("connected\n") - 1;
-        } else if (child_type == SF_DRM_MODALIAS) {
-            vn->size = sizeof("of:NgpuTdisplayCvirtio,gpuC\n") - 1;
-        } else if (child_type == SF_BLOCK_LOOP_DEV) {
-            char tmp[32];
-            int n = snprintf(tmp, sizeof(tmp), "%d:%d\n", LOOP_MAJOR, child_idx);
-            vn->size = (size_t)(n > 0 ? n : 0);
-        } else if (child_type == SF_BLOCK_LOOP_SIZE) {
-            vn->size = 2;
-        } else if (child_type == SF_CLASS_DEVICE_DEV) {
-            vn->size = 16;
-        } else if (child_type == SF_CLASS_DEVICE_UEVENT) {
-            vn->size = 96;
-        } else if (child_type == SF_DEVICES_VDEV_DEV) {
-            vn->size = 16;
-        } else if (child_type == SF_DEVICES_VDEV_UEVENT) {
-            vn->size = 96;
-        } else if (child_type == SF_DEV_CHAR_UEVENT) {
-            vn->size = 64;
-        } else if (child_type == SF_DEV_CHAR_DEVICE_ATTR) {
-            vn->size = 16;
-        } else if (child_type == SF_DEV_CHAR_DEVICE_CONFIG) {
-            vn->size = 64;
-        } else if (child_type == SF_DEV_CHAR_DEVICE_UEVENT) {
-            vn->size = 96;
-        } else if (child_type == SF_DEV_CHAR_DEVICE_DRM_ENTRY) {
-            vn->size = 16;
-        } else if (child_type == SF_FB_NAME) {
-            vn->size = 9;
-        } else if (child_type == SF_FB_BPP) {
-            vn->size = 4;
-        } else if (child_type == SF_FB_STRIDE) {
-            vn->size = 8;
-        } else if (child_type == SF_FB_VSIZE) {
-            vn->size = 16;
-        } else if (child_type == SF_FB_STATE) {
-            vn->size = 2;
-        } else if (child_type == SF_FB_MODE) {
-            vn->size = 13;
-        } else if (child_type == SF_CPU_RANGE || child_type == SF_CPU_ONLINE ||
-                   child_type == SF_CPU_TOPO_PKG || child_type == SF_CPU_TOPO_CORE ||
-                   child_type == SF_CPU_TOPO_SIBLIST || child_type == SF_CPU_TOPO_SIBMAP ||
-                   child_type == SF_CPU_MIDR) {
-            vn->size = 24;
-        }
-    } else {
-        class_device_put(dynamic_cdev);
+    sysfs_meta_t *meta = sysfs_meta_create(res.type, res.idx);
+    if (!meta) {
+        class_device_put(res.cdev);
         vnode_put(dir);
         kfree(vn);
         return -ENOMEM;
     }
-    vn->fs_data = meta;
+    meta->net_ns = resource_ns_get(dm->net_ns);
+    meta->class_type = res.class_type;
+    meta->class_dev = res.cdev;
+    meta->devt = (desc.flags & SF_FLAG_DEVT_FROM_IDX)
+                     ? (uint32_t)res.idx
+                     : (res.cdev ? res.cdev->devt : 0);
+    if (dm->type == SF_DRM_CONNECTOR) {
+        meta->width = dm->width;
+        meta->height = dm->height;
+    }
 
+    vn->size = desc.size;
+    if (res.type == SF_DRM_MODES) {
+        char modes[32];
+        int n = snprintf(modes, sizeof(modes), "%ux%u\n", meta->width, meta->height);
+        vn->size = (size_t)(n > 0 ? n : 0);
+    } else if (res.type == SF_BLOCK_LOOP_DEV) {
+        char tmp[32];
+        int n = snprintf(tmp, sizeof(tmp), "%d:%d\n", LOOP_MAJOR, res.idx);
+        vn->size = (size_t)(n > 0 ? n : 0);
+    }
+    vn->fs_data = meta;
     *out = vn;
     return 0;
 }
@@ -1229,104 +1259,81 @@ static void sysfs_release(vnode_t *vn)
 
 static vfile_t *sysfs_open_vnode(vnode_t *vn, int flags);
 
+static int sysfs_copy_link(const char *target, char *buf, size_t sz)
+{
+    size_t n = strlen(target);
+    if (n >= sz)
+        return -ENAMETOOLONG;
+    memcpy(buf, target, n + 1);
+    return (int)n;
+}
+
+static int sysfs_drm_symlink(unsigned minor, char *buf, size_t sz)
+{
+    char node[16], suffix[32];
+    if (sysfs_drm_node_name(minor, node, sizeof(node)) < 0)
+        return -ENAMETOOLONG;
+    int n = snprintf(suffix, sizeof(suffix), "/drm/%s", node);
+    if (n < 0 || (size_t)n >= sizeof(suffix))
+        return -ENAMETOOLONG;
+    return sysfs_gpu_path_at(sysfs_drm_gpu_index(minor), buf, sz, suffix);
+}
+
+static int sysfs_readlink_devchar(const sysfs_meta_t *dm, char *buf, size_t sz)
+{
+    char devname[64];
+    const char *subsystem = NULL;
+    uint64_t devt = dm->devt ? dm->devt : (uint32_t)dm->loop_idx;
+    if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) < 0)
+        return -ENOENT;
+    if (devnum_major(devt) == DRM_MAJOR)
+        return sysfs_drm_symlink(devnum_minor(devt), buf, sz);
+    const char *base = strrchr(devname, '/');
+    base = base ? base + 1 : devname;
+    int n = snprintf(buf, sz, !strcmp(subsystem, "input") ?
+                     "../../devices/virtual/%s/%s" : "../../class/%s/%s",
+                     subsystem, base);
+    return (n > 0 && (size_t)n < sz) ? n : -ENAMETOOLONG;
+}
+
 static int sysfs_readlink(vnode_t *vn, char *buf, size_t sz)
 {
-    if (!vn || !buf || sz == 0)
+    if (!vn || !buf || sz == 0 || !vn->fs_data)
         return -EINVAL;
-    sysfs_meta_t *dm = (sysfs_meta_t *)vn->fs_data;
-    if (!dm)
-        return -EINVAL;
-
-    if (dm->type == SF_DRM_CARD_DEVICE) {
-        unsigned minor = (unsigned)(dm->loop_idx & 0xff);
-        return sysfs_gpu_path_at(sysfs_drm_gpu_index(minor), buf, sz, "");
-    }
-    if (dm->type == SF_BUS_PCI_DEV)
+    const sysfs_meta_t *dm = (const sysfs_meta_t *)vn->fs_data;
+    switch (dm->type) {
+    case SF_DRM_CARD_DEVICE:
+        return sysfs_gpu_path_at(sysfs_drm_gpu_index((unsigned)(dm->loop_idx & 0xff)), buf, sz, "");
+    case SF_BUS_PCI_DEV:
         return sysfs_gpu_path(buf, sz, "");
-    if (dm->type == SF_DRM_CARD) {
-        char node[16];
-        if (sysfs_drm_node_name((unsigned)(dm->loop_idx & 0xff), node,
-                                sizeof(node)) < 0)
-            return -ENAMETOOLONG;
-        char suffix[32];
-        int n = snprintf(suffix, sizeof(suffix), "/drm/%s", node);
-        if (n < 0 || (size_t)n >= sizeof(suffix))
-            return -ENAMETOOLONG;
-        return sysfs_gpu_path_at(sysfs_drm_gpu_index(
-                                     (unsigned)(dm->loop_idx & 0xff)),
-                                 buf, sz, suffix);
-    }
-    if (dm->type == SF_GPU_NODE_SUBSYS) {
-        const char *target = "/sys/class/drm";
-        size_t n = strlen(target);
-        if (n >= sz) return -ENAMETOOLONG;
-        memcpy(buf, target, n + 1);
-        return (int)n;
-    }
-
-    if (dm->type == SF_DEV_CHAR_SUBSYS || dm->type == SF_DEV_CHAR_DEVICE_SUBSYS) {
+    case SF_DRM_CARD:
+        return sysfs_drm_symlink((unsigned)(dm->loop_idx & 0xff), buf, sz);
+    case SF_GPU_NODE_SUBSYS:
+    case SF_DEV_CHAR_SUBSYS:
+        return sysfs_copy_link("/sys/class/drm", buf, sz);
+    case SF_DEV_CHAR_DEVICE_SUBSYS: {
         char root[32], name[64];
         int pci = sysfs_gpu_names(root, sizeof(root), name, sizeof(name));
-        const char *target = dm->type == SF_DEV_CHAR_SUBSYS ? "/sys/class/drm" :
-                             (pci > 0 ? "/sys/bus/pci" : "/sys/bus/platform");
-        size_t n = strlen(target);
-        if (n + 1 > sz)
-            return -ENAMETOOLONG;
-        memcpy(buf, target, n + 1);
-        return (int)n;
+        return sysfs_copy_link(pci > 0 ? "/sys/bus/pci" : "/sys/bus/platform", buf, sz);
     }
-
-    if (dm->type == SF_CLASS_DEVICE && dm->class_type == DEV_CLASS_INPUT &&
-        dm->class_dev) {
-        int n = snprintf(buf, sz, "../../devices/virtual/input/%s", dm->class_dev->name);
-        return (n > 0 && (size_t)n < sz) ? n : -ENAMETOOLONG;
-    }
-
-    if (dm->type == SF_CLASS_DEVICE_SUBSYS) {
+    case SF_CLASS_DEVICE:
+        if (dm->class_type != DEV_CLASS_INPUT || !dm->class_dev)
+            return -EINVAL;
+        {
+            int n = snprintf(buf, sz, "../../devices/virtual/input/%s", dm->class_dev->name);
+            return (n > 0 && (size_t)n < sz) ? n : -ENAMETOOLONG;
+        }
+    case SF_CLASS_DEVICE_SUBSYS: {
         const char *sub = class_device_subsystem(dm->class_type);
-        if (!sub)
-            return -ENOENT;
+        if (!sub) return -ENOENT;
         int n = snprintf(buf, sz, "/sys/class/%s", sub);
         return (n > 0 && (size_t)n < sz) ? n : -ENAMETOOLONG;
     }
-
-    if (dm->type == SF_DEV_CHAR_ENTRY) {
-        /* /sys/dev/char/<maj>:<min> is a relative symlink to the class
-         * device path, matching the Linux layout where both are links to
-         * the same real /sys/devices path.  libudev's
-         * udev_device_new_from_devnum() resolves this symlink via
-         * util_resolve_sys_link(), and the resulting syspath must equal the
-         * one an enumerate from /sys/class yields — libinput's
-         * evdev_device_have_same_syspath() compares them exactly. */
-        char devname[64];
-        const char *subsystem = NULL;
-        uint64_t devt = dm->devt;
-        if (devt == 0)
-            devt = (uint32_t)dm->loop_idx;
-        if (sysfs_devchar_name(devt, devname, sizeof(devname), &subsystem) < 0)
-            return -ENOENT;
-        if (devnum_major(devt) == DRM_MAJOR) {
-            char node[16];
-            if (sysfs_drm_node_name(devnum_minor(devt), node,
-                                    sizeof(node)) < 0)
-                return -ENAMETOOLONG;
-            char suffix[32];
-            int n = snprintf(suffix, sizeof(suffix), "/drm/%s", node);
-            if (n < 0 || (size_t)n >= sizeof(suffix))
-                return -ENAMETOOLONG;
-            return sysfs_gpu_path_at(sysfs_drm_gpu_index(
-                                         devnum_minor(devt)),
-                                     buf, sz, suffix);
-        }
-        const char *base = strrchr(devname, '/');
-        base = base ? base + 1 : devname;
-        int n = snprintf(buf, sz, !strcmp(subsystem, "input") ?
-                         "../../devices/virtual/%s/%s" : "../../class/%s/%s",
-                         subsystem, base);
-        return (n > 0 && (size_t)n < sz) ? n : -ENAMETOOLONG;
+    case SF_DEV_CHAR_ENTRY:
+        return sysfs_readlink_devchar(dm, buf, sz);
+    default:
+        return -EINVAL;
     }
-
-    return -EINVAL;
 }
 
 static vnode_ops_t g_sysfs_vnode_ops = {
@@ -1368,12 +1375,28 @@ static long sysfs_flseek(vfile_t *vf, long offset, int whence)
     return new_off;
 }
 
+static int sysfs_emit_dirent(char *out, size_t count, size_t *written,
+                             size_t pos, const char *name, uint8_t dtype)
+{
+    size_t nlen = strlen(name);
+    size_t reclen = (offsetof(vfs_dirent64_t, d_name) + nlen + 1 + 7) & ~7UL;
+    if (*written + reclen > count)
+        return 0;
+    vfs_dirent64_t *de = (vfs_dirent64_t *)(out + *written);
+    memset(de, 0, reclen);
+    de->d_ino = pos + 1;
+    de->d_off = (int64_t)(pos + 1);
+    de->d_reclen = (uint16_t)reclen;
+    de->d_type = dtype;
+    memcpy(de->d_name, name, nlen + 1);
+    *written += reclen;
+    return 1;
+}
+
 static int sysfs_class_readdir(vfile_t *vf, sysfs_meta_t *dm,
                                void *dirp, size_t count)
 {
-    size_t pos = vf->offset;
-    size_t written = 0;
-    char *out = dirp;
+    size_t pos = vf->offset, written = 0;
     unsigned fb_first = 0;
     size_t fb_skip = pos > 2 ? pos - 2 : 0;
     for (;;) {
@@ -1396,62 +1419,14 @@ static int sysfs_class_readdir(vfile_t *vf, sysfs_meta_t *dm,
             if (!cdev) break;
             name = cdev->name;
         } else {
-            cdev = class_device_get_by_type(dm->class_type,
-                                             (unsigned)(pos - 2));
-            if (!cdev)
-                break;
+            cdev = class_device_get_by_type(dm->class_type, (unsigned)(pos - 2));
+            if (!cdev) break;
             name = cdev->name;
         }
-        size_t nlen = strlen(name);
-        size_t reclen = (offsetof(vfs_dirent64_t, d_name) + nlen + 1 + 7) & ~7UL;
-        if (written + reclen > count) {
-            class_device_put(cdev);
-            break;
-        }
-        vfs_dirent64_t *de = (vfs_dirent64_t *)(out + written);
-        memset(de, 0, reclen);
-        de->d_ino = pos + 1;
-        de->d_off = (int64_t)(pos + 1);
-        de->d_reclen = (uint16_t)reclen;
-        de->d_type = dm->type == SF_CLASS_TYPE && dm->class_type == DEV_CLASS_INPUT && pos >= 2 ? 10 : 4;
-        memcpy(de->d_name, name, nlen + 1);
+        uint8_t dtype = (dm->type == SF_CLASS_TYPE && dm->class_type == DEV_CLASS_INPUT && pos >= 2) ? 10 : 4;
+        int ok = sysfs_emit_dirent((char *)dirp, count, &written, pos, name, dtype);
         class_device_put(cdev);
-        written += reclen;
-        pos++;
-    }
-    vf->offset = pos;
-    return (int)written;
-}
-
-/* /sys/dev/char/<maj>:<min> directory listing (a vnode holds one devt). */
-static int sysfs_devchar_readdir(vfile_t *vf, sysfs_meta_t *dm,
-                                 void *dirp, size_t count)
-{
-    (void)dm;
-    size_t pos = vf->offset;
-    size_t written = 0;
-    char *out = dirp;
-    for (;;) {
-        const char *name;
-        uint8_t dtype;
-        if (pos == 0) { name = "."; dtype = 4; }
-        else if (pos == 1) { name = ".."; dtype = 4; }
-        else if (pos == 2) { name = "device"; dtype = 4; }
-        else if (pos == 3) { name = "uevent"; dtype = 8; }
-        else break;
-
-        size_t nlen = strlen(name);
-        size_t reclen = (offsetof(vfs_dirent64_t, d_name) + nlen + 1 + 7) & ~7UL;
-        if (written + reclen > count)
-            break;
-        vfs_dirent64_t *de = (vfs_dirent64_t *)(out + written);
-        memset(de, 0, reclen);
-        de->d_ino = pos + 1;
-        de->d_off = (int64_t)(pos + 1);
-        de->d_reclen = (uint16_t)reclen;
-        de->d_type = dtype;
-        memcpy(de->d_name, name, nlen + 1);
-        written += reclen;
+        if (!ok) break;
         pos++;
     }
     vf->offset = pos;
@@ -1461,36 +1436,147 @@ static int sysfs_devchar_readdir(vfile_t *vf, sysfs_meta_t *dm,
 /* /sys/dev/char listing: DRM card0 followed by every published class device. */
 static int sysfs_devchar_dir_readdir(vfile_t *vf, void *dirp, size_t count)
 {
-    size_t pos = vf->offset;
-    size_t written = 0;
-    char *out = dirp;
+    size_t pos = vf->offset, written = 0;
     for (;;) {
-        const char *name;
         char scratch[32];
-        if (pos == 0) name = ".";
-        else if (pos == 1) name = "..";
-        else {
-            if (sysfs_devchar_entry_at((unsigned)(pos - 2), scratch,
-                                       sizeof(scratch)) < 0)
-                break;
-            name = scratch;
-        }
-        size_t nlen = strlen(name);
-        size_t reclen = (offsetof(vfs_dirent64_t, d_name) + nlen + 1 + 7) & ~7UL;
-        if (written + reclen > count)
+        const char *name = (pos == 0) ? "." : (pos == 1) ? ".." : scratch;
+        if (pos >= 2 &&
+            sysfs_devchar_entry_at((unsigned)(pos - 2), scratch, sizeof(scratch)) < 0)
             break;
-        vfs_dirent64_t *de = (vfs_dirent64_t *)(out + written);
-        memset(de, 0, reclen);
-        de->d_ino = pos + 1;
-        de->d_off = (int64_t)(pos + 1);
-        de->d_reclen = (uint16_t)reclen;
-        de->d_type = pos >= 2 ? 10 : 4;
-        memcpy(de->d_name, name, nlen + 1);
-        written += reclen;
+        if (!sysfs_emit_dirent((char *)dirp, count, &written, pos, name, pos >= 2 ? 10 : 4))
+            break;
         pos++;
     }
     vf->offset = pos;
     return (int)written;
+}
+
+typedef struct {
+    const char *name;
+    uint8_t     dtype;
+} sysfs_dir_ent_t;
+
+static inline uint8_t sysfs_kind_dtype(uint8_t kind)
+{
+    if (kind == SF_KIND_DIR) return 4;
+    return (kind == SF_KIND_LINK) ? 10 : 8;
+}
+
+static void sysfs_dir_push_list(sysfs_dir_ent_t *entries, int *nent,
+                                const char *const *names, size_t count,
+                                uint8_t dtype)
+{
+    for (size_t i = 0; i < count && *nent < 64; i++) {
+        entries[*nent].name = names[i];
+        entries[*nent].dtype = dtype;
+        (*nent)++;
+    }
+}
+
+static void sysfs_dir_push_gpu_cpu(const sysfs_meta_t *dm,
+                                   sysfs_dir_ent_t *entries, int *nent,
+                                   char drm_names[48][20], unsigned *ndrm,
+                                   char gpu_root[32], char gpu_name[64])
+{
+    if (dm->type == SF_DEVICES_CPU) {
+        static const char *const cpu_ranges[] = { "online", "present", "possible" };
+        sysfs_dir_push_list(entries, nent, cpu_ranges, ARRAY_SIZE(cpu_ranges), 8);
+        unsigned ncpus = smp_online_cpu_count();
+        if (ncpus == 0) ncpus = 1;
+        if (ncpus > 48) ncpus = 48;
+        for (unsigned i = 0; i < ncpus && *nent < 63 && *ndrm < 48; i++) {
+            snprintf(drm_names[*ndrm], sizeof(drm_names[0]), "cpu%u", i);
+            entries[(*nent)++] = (sysfs_dir_ent_t){ drm_names[(*ndrm)++], 4 };
+        }
+    } else if (dm->type == SF_CPU_DIR) {
+        entries[(*nent)++] = (sysfs_dir_ent_t){ "online", 8 };
+        entries[(*nent)++] = (sysfs_dir_ent_t){ "topology", 4 };
+        uint64_t midr = 0;
+        if (arch_sysfs_cpu_midr((unsigned)dm->loop_idx, &midr) == 0)
+            entries[(*nent)++] = (sysfs_dir_ent_t){ "regs", 4 };
+    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM) {
+        unsigned index = sysfs_drm_gpu_index((unsigned)(dm->loop_idx & 0xff));
+        snprintf(drm_names[*ndrm], sizeof(drm_names[0]), "card%u", index);
+        entries[(*nent)++] = (sysfs_dir_ent_t){ drm_names[(*ndrm)++], 4 };
+        snprintf(drm_names[*ndrm], sizeof(drm_names[0]), "renderD%u", 128U + index);
+        entries[(*nent)++] = (sysfs_dir_ent_t){ drm_names[(*ndrm)++], 4 };
+    } else if (dm->type == SF_DRM) {
+        unsigned displays = sysfs_display_count();
+        if (displays > 20) displays = 20;
+        for (unsigned i = 0; i < displays && *ndrm + 3 <= 48; i++) {
+            class_device_t *cdev = sysfs_display_nth(i);
+            if (!cdev) break;
+            unsigned index = cdev->index;
+            class_device_put(cdev);
+            snprintf(drm_names[*ndrm], sizeof(drm_names[0]), "card%u", index);
+            entries[(*nent)++] = (sysfs_dir_ent_t){ drm_names[(*ndrm)++], 10 };
+            snprintf(drm_names[*ndrm], sizeof(drm_names[0]), "renderD%u", 128U + index);
+            entries[(*nent)++] = (sysfs_dir_ent_t){ drm_names[(*ndrm)++], 10 };
+            snprintf(drm_names[*ndrm], sizeof(drm_names[0]), "card%u-Virtual-1", index);
+            entries[(*nent)++] = (sysfs_dir_ent_t){ drm_names[(*ndrm)++], 4 };
+        }
+    } else if (dm->type == SF_DEV_CHAR_DEVICE) {
+        entries[(*nent)++] = (sysfs_dir_ent_t){ "modalias", 8 };
+        if (sysfs_gpu_names(gpu_root, 32, gpu_name, 64) > 0) {
+            entries[(*nent)++] = (sysfs_dir_ent_t){ "config", 8 };
+            sysfs_dir_push_list(entries, nent, g_pci_attrs, 5, 8);
+        }
+    } else if (dm->type == SF_DEVICES || dm->type == SF_GPU_ROOT ||
+               dm->type == SF_BUS_PCI_DEVICES) {
+        int gpu_pci = sysfs_gpu_names(gpu_root, 32, gpu_name, 64);
+        if (gpu_pci < 0) return;
+        if (dm->type == SF_DEVICES)
+            entries[(*nent)++] = (sysfs_dir_ent_t){ gpu_root, 4 };
+        else if (dm->type == SF_GPU_ROOT)
+            entries[(*nent)++] = (sysfs_dir_ent_t){ gpu_name, 4 };
+        else if (gpu_pci == dm->loop_idx)
+            entries[(*nent)++] = (sysfs_dir_ent_t){ gpu_name, 10 };
+    }
+}
+
+static void sysfs_dir_push_dynamic(const sysfs_meta_t *dm,
+                                   sysfs_dir_ent_t *entries, int *nent,
+                                   char drm_names[48][20], unsigned *ndrm,
+                                   char gpu_root[32], char gpu_name[64])
+{
+    static const char *const vsub_names[] = {
+        "drm", "char", "block", "net", "input", "display", "audio",
+    };
+    static const char *const class_names[] = {
+        "drm", "fb", "char", "block", "net", "input", "display", "audio",
+    };
+    static const char *const loop_names[8] = {
+        "loop0", "loop1", "loop2", "loop3", "loop4", "loop5", "loop6", "loop7",
+    };
+    static const char *const bus_dev_names[] = { "devices" };
+    static const struct {
+        sf_type_t type; const char *const *names; uint8_t count; uint8_t dtype;
+    } static_lists[] = {
+        { SF_DEVICES_VIRTUAL, vsub_names, ARRAY_SIZE(vsub_names), 4 },
+        { SF_CLASS, class_names, ARRAY_SIZE(class_names), 4 },
+        { SF_INPUT_CAPS, input_caps_names, ARRAY_SIZE(input_caps_names), 8 },
+        { SF_BLOCK, loop_names, MAX_LOOP_DEVS < 8 ? MAX_LOOP_DEVS : 8, 4 },
+        { SF_BUS_PCI, bus_dev_names, 1, 4 },
+        { SF_BUS_PLATFORM, bus_dev_names, 1, 4 },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(static_lists); i++) {
+        if (static_lists[i].type == dm->type) {
+            sysfs_dir_push_list(entries, nent, static_lists[i].names,
+                                static_lists[i].count, static_lists[i].dtype);
+            return;
+        }
+    }
+    if (dm->type == SF_NET_LOOPBACK) {
+        for (int i = 0; loopback_attrs[i] && *nent < 64; i++)
+            entries[(*nent)++] = (sysfs_dir_ent_t){ loopback_attrs[i], 8 };
+    } else if ((dm->type == SF_DEVICES_VDEV || dm->type == SF_CLASS_DEVICE) &&
+               dm->class_type == DEV_CLASS_INPUT) {
+        entries[(*nent)++] = (sysfs_dir_ent_t){ "capabilities", 4 };
+        entries[(*nent)++] = (sysfs_dir_ent_t){ "properties", 8 };
+        entries[(*nent)++] = (sysfs_dir_ent_t){ "name", 8 };
+    } else {
+        sysfs_dir_push_gpu_cpu(dm, entries, nent, drm_names, ndrm, gpu_root, gpu_name);
+    }
 }
 
 static int sysfs_freaddir(vfile_t *vf, void *dirp, size_t count)
@@ -1502,225 +1588,39 @@ static int sysfs_freaddir(vfile_t *vf, void *dirp, size_t count)
         return sysfs_class_readdir(vf, dm, dirp, count);
     if (dm->type == SF_DEV_CHAR)
         return sysfs_devchar_dir_readdir(vf, dirp, count);
-    if (dm->type == SF_DEV_CHAR_ENTRY)
-        return sysfs_devchar_readdir(vf, dm, dirp, count);
 
-    /* Build list of entries for this directory */
-    struct {
-        const char *name;
-        uint8_t dtype;
-    } entries[64];
-    char drm_names[48][20];
+    sysfs_dir_ent_t entries[64];
+    char drm_names[48][20], gpu_root[32], gpu_name[64];
     unsigned ndrm_names = 0;
     int nent = 0;
-    char gpu_root[32], gpu_name[64];
-    int gpu_pci = sysfs_gpu_names(gpu_root, sizeof(gpu_root),
-                                  gpu_name, sizeof(gpu_name));
 
-    entries[nent].name = ".";  entries[nent].dtype = 4; nent++;
-    entries[nent].name = ".."; entries[nent].dtype = 4; nent++;
+    entries[nent++] = (sysfs_dir_ent_t){ ".", 4 };
+    entries[nent++] = (sysfs_dir_ent_t){ "..", 4 };
 
-    if (dm->type == SF_NET_LOOPBACK) {
-        for (int i = 0; loopback_attrs[i]; i++) {
-            entries[nent].name = loopback_attrs[i]; entries[nent++].dtype = 8;
-        }
-    } else if (dm->type == SF_ROOT) {
-        entries[nent].name = "block"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "class"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "dev"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "devices"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "fs"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "bus"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_BUS) {
-        entries[nent].name = "pci"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "platform"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_BUS_PCI || dm->type == SF_BUS_PLATFORM) {
-        entries[nent].name = "devices"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_BUS_PCI_DEVICES) {
-        if (gpu_pci >= 0 && gpu_pci == dm->loop_idx) {
-            entries[nent].name = gpu_name; entries[nent].dtype = 10; nent++;
-        }
-    } else if (dm->type == SF_FS) {
-        entries[nent].name = "cgroup"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_DEVICES) {
-        entries[nent].name = "virtual"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "system"; entries[nent].dtype = 4; nent++;
-        if (gpu_pci >= 0) {
-            entries[nent].name = gpu_root; entries[nent].dtype = 4; nent++;
-        }
-    } else if (dm->type == SF_DEVICES_SYSTEM) {
-        entries[nent].name = "cpu"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_DEVICES_CPU) {
-        entries[nent].name = "online"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "present"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "possible"; entries[nent].dtype = 8; nent++;
-        /* Dense 0..ncpus-1 synthetic CPU enumeration bounded by the local
-         * dirent staging array (48 entries; CONFIG_NR_CPUS <= 32 on current
-         * targets). */
-        unsigned ncpus = smp_online_cpu_count();
-        if (ncpus == 0) ncpus = 1;
-        if (ncpus > 48) ncpus = 48;
-        for (unsigned i = 0; i < ncpus && nent < 63 && ndrm_names < 48; i++) {
-            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]), "cpu%u", i);
-            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
-        }
-    } else if (dm->type == SF_CPU_DIR) {
-        entries[nent].name = "online"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "topology"; entries[nent].dtype = 4; nent++;
-        uint64_t midr = 0;
-        if (arch_sysfs_cpu_midr((unsigned)dm->loop_idx, &midr) == 0) {
-            entries[nent].name = "regs"; entries[nent].dtype = 4; nent++;
-        }
-    } else if (dm->type == SF_CPU_TOPOLOGY) {
-        entries[nent].name = "physical_package_id"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "core_id"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "thread_siblings_list"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "thread_siblings"; entries[nent].dtype = 8; nent++;
-    } else if (dm->type == SF_CPU_REGS) {
-        entries[nent].name = "identification"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_CPU_REGS_IDENT) {
-        entries[nent].name = "midr_el1"; entries[nent].dtype = 8; nent++;
-    } else if (dm->type == SF_GPU_ROOT) {
-        if (gpu_pci >= 0) {
-            entries[nent].name = gpu_name; entries[nent].dtype = 4; nent++;
-        }
-    } else if (dm->type == SF_DEV_CHAR_DEVICE) {
-        entries[nent].name = "drm"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "subsystem"; entries[nent].dtype = 10; nent++;
-        entries[nent].name = "uevent"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "modalias"; entries[nent].dtype = 8; nent++;
-        if (gpu_pci > 0) {
-            entries[nent].name = "config"; entries[nent].dtype = 8; nent++;
-            for (int i = 0; i < 5; i++) {
-                entries[nent].name = g_pci_attrs[i]; entries[nent].dtype = 8; nent++;
+    if (dm->type == SF_DEV_CHAR_ENTRY) {
+        entries[nent++] = (sysfs_dir_ent_t){ "device", 4 };
+        entries[nent++] = (sysfs_dir_ent_t){ "uevent", 8 };
+    } else {
+        if ((size_t)dm->type < ARRAY_SIZE(g_sysfs_node_desc)) {
+            const sysfs_node_desc_t *d = &g_sysfs_node_desc[dm->type];
+            for (uint8_t i = 0; i < d->nchildren && nent < 64; i++) {
+                sf_type_t ct = d->children[i].type;
+                entries[nent++] = (sysfs_dir_ent_t){
+                    d->children[i].name,
+                    sysfs_kind_dtype(g_sysfs_node_desc[ct].kind),
+                };
             }
         }
-    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM) {
-        unsigned minor = (unsigned)(dm->loop_idx & 0xff);
-        unsigned index = sysfs_drm_gpu_index(minor);
-        snprintf(drm_names[ndrm_names], sizeof(drm_names[0]), "card%u", index);
-        entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
-        snprintf(drm_names[ndrm_names], sizeof(drm_names[0]), "renderD%u",
-                 128U + index);
-        entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_DEV_CHAR_DEVICE_DRM_ENTRY) {
-        entries[nent].name = "device"; entries[nent].dtype = 10; nent++;
-        entries[nent].name = "subsystem"; entries[nent].dtype = 10; nent++;
-        entries[nent].name = "dev"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "uevent"; entries[nent].dtype = 8; nent++;
-    } else if (dm->type == SF_DEVICES_VIRTUAL) {
-        entries[nent].name = "drm"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "char"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "block"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "net"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "input"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "display"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "audio"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_DEVICES_VDEV) {
-        entries[nent].name = "uevent"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "dev"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "subsystem"; entries[nent].dtype = 10; nent++;
-        if (dm->class_type == DEV_CLASS_INPUT) {
-            entries[nent].name = "capabilities"; entries[nent].dtype = 4; nent++;
-            entries[nent].name = "properties"; entries[nent].dtype = 8; nent++;
-            entries[nent].name = "name"; entries[nent].dtype = 8; nent++;
-        }
-    } else if (dm->type == SF_DEV) {
-        entries[nent].name = "char"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_CLASS) {
-        entries[nent].name = "drm"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "fb"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "char"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "block"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "net"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "input"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "display"; entries[nent].dtype = 4; nent++;
-        entries[nent].name = "audio"; entries[nent].dtype = 4; nent++;
-    } else if (dm->type == SF_FB_DEVICE) {
-        entries[nent].name = "dev"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "name"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "bits_per_pixel"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "stride"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "virtual_size"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "state"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "mode"; entries[nent].dtype = 8; nent++;
-    } else if (dm->type == SF_CLASS_DEVICE) {
-        entries[nent].name = "dev"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "uevent"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "subsystem"; entries[nent].dtype = 10; nent++;
-        if (dm->class_type == DEV_CLASS_INPUT) {
-            entries[nent].name = "capabilities"; entries[nent].dtype = 4; nent++;
-            entries[nent].name = "properties"; entries[nent].dtype = 8; nent++;
-            entries[nent].name = "name"; entries[nent].dtype = 8; nent++;
-        }
-    } else if (dm->type == SF_INPUT_CAPS) {
-        for (unsigned i = 0; i < ARRAY_SIZE(input_caps_names); i++) {
-            entries[nent].name = input_caps_names[i]; entries[nent].dtype = 8; nent++;
-        }
-    } else if (dm->type == SF_DRM) {
-        unsigned displays = sysfs_display_count();
-        if (displays > 20)
-            displays = 20; /* drm_names[] holds 48 names */
-        for (unsigned i = 0; i < displays && ndrm_names + 3 <= 48; i++) {
-            class_device_t *cdev = sysfs_display_nth(i);
-            if (!cdev)
-                break;
-            unsigned index = cdev->index;
-            class_device_put(cdev);
-            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]),
-                     "card%u", index);
-            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 10; nent++;
-            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]),
-                     "renderD%u", 128U + index);
-            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 10; nent++;
-            snprintf(drm_names[ndrm_names], sizeof(drm_names[0]),
-                     "card%u-Virtual-1", index);
-            entries[nent].name = drm_names[ndrm_names++]; entries[nent].dtype = 4; nent++;
-        }
-    } else if (dm->type == SF_DRM_CONNECTOR) {
-        entries[nent].name = "enabled"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "status"; entries[nent].dtype = 8; nent++;
-        entries[nent].name = "modes"; entries[nent].dtype = 8; nent++;
-    } else if (dm->type == SF_BLOCK) {
-        for (int i = 0; i < MAX_LOOP_DEVS && nent < 15; i++) {
-            static const char *loop_names[8] = {
-                "loop0", "loop1", "loop2", "loop3",
-                "loop4", "loop5", "loop6", "loop7"
-            };
-            entries[nent].name = loop_names[i];
-            entries[nent].dtype = 4;
-            nent++;
-        }
-    } else if (dm->type == SF_BLOCK_LOOP) {
-        entries[nent].name = "dev";    entries[nent].dtype = 8; nent++;
-        entries[nent].name = "size";   entries[nent].dtype = 8; nent++;
-        entries[nent].name = "uevent"; entries[nent].dtype = 8; nent++;
+        sysfs_dir_push_dynamic(dm, entries, &nent, drm_names, &ndrm_names, gpu_root, gpu_name);
     }
 
-    size_t pos = vf->offset;
-    size_t written = 0;
-    char *out = (char *)dirp;
-
+    size_t pos = vf->offset, written = 0;
     while (pos < (size_t)nent && written < count) {
-        const char *name = entries[pos].name;
-        size_t nlen = strlen(name);
-        size_t reclen = offsetof(vfs_dirent64_t, d_name) + nlen + 1;
-        reclen = (reclen + 7) & ~7UL;
-
-        if (written + reclen > count) break;
-
-        vfs_dirent64_t *de = (vfs_dirent64_t *)(out + written);
-        memset(de, 0, reclen);
-        de->d_ino = pos + 1;
-        de->d_off = (int64_t)(pos + 1);
-        de->d_reclen = (uint16_t)reclen;
-        de->d_type = entries[pos].dtype;
-        memcpy(de->d_name, name, nlen + 1);
-
-        written += reclen;
+        if (!sysfs_emit_dirent((char *)dirp, count, &written, pos,
+                               entries[pos].name, entries[pos].dtype))
+            break;
         pos++;
     }
-
     vf->offset = pos;
     return (int)written;
 }
