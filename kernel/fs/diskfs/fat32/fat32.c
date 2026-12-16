@@ -207,50 +207,97 @@ int fat32_chain_read(fat32_sb_t *sb, uint32_t first_cluster,
     return (int)done;
 }
 
-/* Find a free cluster in the FAT */
-uint32_t fat32_alloc_cluster(fat32_sb_t *sb) {
-    uint32_t first = sb->next_free_cluster;
+static uint32_t fat32_alloc_clusters_raw(fat32_sb_t *sb, uint32_t max_count,
+                                         uint32_t hint_start,
+                                         int contiguous_only,
+                                         uint32_t *out_count) {
     uint32_t end = sb->total_clusters + 2;
-
-    if (first < 2 || first >= end)
-        first = 2;
-
-    for (uint32_t pass = 0; pass < 2; pass++) {
-        uint32_t start = pass == 0 ? first : 2;
-        uint32_t stop = pass == 0 ? end : first;
-
-        for (uint32_t c = start; c < stop; c++) {
-            if (fat_read(sb, c) == FAT32_CLUSTER_FREE) {
-                fat_write(sb, c, FAT32_CLUSTER_END_MARK);
-                void *zero = kcalloc(1, sb->bytes_per_cluster);
-                if (!zero) {
-                    fat_write(sb, c, FAT32_CLUSTER_FREE);
-                    return 0;
+    if (max_count == 0 || end <= 2) {
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    uint32_t base = 0;
+    if (contiguous_only) {
+        if (hint_start >= 2 && hint_start < end &&
+            fat_read(sb, hint_start) == FAT32_CLUSTER_FREE)
+            base = hint_start;
+    } else {
+        uint32_t first = sb->next_free_cluster;
+        if (first < 2 || first >= end)
+            first = 2;
+        for (uint32_t pass = 0; pass < 2 && !base; pass++) {
+            uint32_t start = pass == 0 ? first : 2;
+            uint32_t stop = pass == 0 ? end : first;
+            for (uint32_t c = start; c < stop; c++) {
+                if (fat_read(sb, c) == FAT32_CLUSTER_FREE) {
+                    base = c;
+                    break;
                 }
-                int r = bcache_write_bytes(sb->bc, cluster_byte_offset(sb, c),
-                                           zero, sb->bytes_per_cluster);
-                kfree(zero);
-                if (r < 0) {
-                    fat_write(sb, c, FAT32_CLUSTER_FREE);
-                    return 0;
-                }
-                sb->next_free_cluster = c + 1;
-                if (sb->next_free_cluster >= end)
-                    sb->next_free_cluster = 2;
-                fat32_fsinfo_account(sb, -1);
-                return c;
             }
         }
     }
-    return 0;
+    if (!base) {
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    uint32_t run = 1;
+    while (run < max_count && base + run < end &&
+           fat_read(sb, base + run) == FAT32_CLUSTER_FREE) {
+        run++;
+    }
+    for (uint32_t i = 0; i + 1 < run; i++)
+        fat_write(sb, base + i, base + i + 1);
+    fat_write(sb, base + run - 1, FAT32_CLUSTER_END_MARK);
+    sb->next_free_cluster = base + run;
+    if (sb->next_free_cluster >= end)
+        sb->next_free_cluster = 2;
+    fat32_fsinfo_account(sb, -(int)run);
+    if (out_count)
+        *out_count = run;
+    return base;
 }
 
-/* Extend cluster chain by one cluster, return new cluster */
+/* Find a free cluster in the FAT and zero its backing storage. */
+uint32_t fat32_alloc_cluster(fat32_sb_t *sb) {
+    uint32_t c = fat32_alloc_clusters_raw(sb, 1, 0, 0, NULL);
+    if (!c)
+        return 0;
+    void *zero = kcalloc(1, sb->bytes_per_cluster);
+    if (!zero) {
+        fat_write(sb, c, FAT32_CLUSTER_FREE);
+        fat32_fsinfo_account(sb, 1);
+        return 0;
+    }
+    int r = bcache_write_bytes(sb->bc, cluster_byte_offset(sb, c),
+                               zero, sb->bytes_per_cluster);
+    kfree(zero);
+    if (r < 0) {
+        fat_write(sb, c, FAT32_CLUSTER_FREE);
+        fat32_fsinfo_account(sb, 1);
+        return 0;
+    }
+    return c;
+}
+
+/* Extend cluster chain by one zeroed cluster, return new cluster */
 uint32_t fat32_extend_chain(fat32_sb_t *sb, uint32_t last_cluster) {
     uint32_t new = fat32_alloc_cluster(sb);
     if (!new) return 0;
     fat_write(sb, last_cluster, new);
     return new;
+}
+
+/* Extend cluster chain by a contiguous run of up to max_count unzeroed
+ * clusters for callers that immediately overwrite every allocated cluster. */
+uint32_t fat32_extend_chain_run(fat32_sb_t *sb, uint32_t last_cluster,
+                                uint32_t max_count, int contiguous_only,
+                                uint32_t *out_count) {
+    uint32_t first = fat32_alloc_clusters_raw(sb, max_count, last_cluster + 1,
+                                              contiguous_only, out_count);
+    if (!first)
+        return 0;
+    fat_write(sb, last_cluster, first);
+    return first;
 }
 
 /* ============================================================
@@ -415,7 +462,9 @@ vnode_ops_t g_fat32_vnode_ops = {
     .statfs   = fat32_vn_statfs,
     .truncate = fat32_vn_truncate,
     .readpage = fat32_vn_readpage,
+    .readpages = fat32_vn_readpage,
     .writepage = fat32_vn_writepage,
+    .writepages = fat32_vn_writepage,
     .chmod    = fat32_vn_chmod,
     .chown    = fat32_vn_chown,
     .open     = fat32_open_vnode,

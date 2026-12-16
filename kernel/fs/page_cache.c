@@ -587,9 +587,54 @@ static void page_cache_get_vnode_get(void *ctx, void *vn)
 static void page_cache_get_vnode_put(void *ctx, void *vn)
 { (void)ctx; vnode_put(vn); }
 
+static inline uint32_t page_cache_hash_idx(const vnode_t *vn, uint64_t index)
+{
+    _Static_assert((PAGE_CACHE_HASH_BUCKETS & (PAGE_CACHE_HASH_BUCKETS - 1)) == 0,
+                   "PAGE_CACHE_HASH_BUCKETS must be a power of two");
+    /* Mirrors kernel/fs/page_cache_state.rs::hash_index() verbatim so warm
+     * bucket-locked lookups and pin edges stay local without an FFI hop. */
+    uint64_t file = (uint64_t)(uintptr_t)vn * 0xbf58476d1ce4e5b9ULL;
+    uint64_t key = (file ^ index) * 0x9e3779b97f4a7c15ULL;
+    return (uint32_t)(key >> (64 - __builtin_ctz(PAGE_CACHE_HASH_BUCKETS)));
+}
+
+static inline page_cache_page_t *page_cache_find_bucket_locked(
+    uint32_t hash_idx, vnode_t *vn, uint64_t index)
+{
+    size_t visited = 0;
+    for (page_cache_page_t *p = g_hash[hash_idx]; p; p = p->hnext) {
+        visited++;
+        if (p->valid && p->vnode == vn && p->index == index) {
+            page_cache_account_scan(visited);
+            return p;
+        }
+    }
+    page_cache_account_scan(visited);
+    return NULL;
+}
+
+static inline void page_cache_pin_bucket(page_cache_page_t *page, uint32_t bucket)
+{
+    if (__atomic_fetch_add(&page->ref_count.value, 1, __ATOMIC_RELAXED) == 0)
+        __atomic_fetch_add(&g_bucket_pinned[bucket].pinned, 1, __ATOMIC_RELAXED);
+}
+
 page_cache_page_t *page_cache_get(vnode_t *vn, uint64_t index, int create)
 {
     if (!g_initialized || !vn)
+        return NULL;
+    uint32_t hash_idx = page_cache_hash_idx(vn, index);
+    uint32_t bucket = hash_idx & (PAGE_CACHE_BUCKET_LOCKS - 1);
+    uint64_t flags = spin_lock_irqsave(&g_page_cache_bucket_locks[bucket]);
+    page_cache_page_t *hit = page_cache_find_bucket_locked(hash_idx, vn, index);
+    if (hit) {
+        page_cache_pin_bucket(hit, bucket);
+        hit->accessed = 1;
+        spin_unlock_irqrestore(&g_page_cache_bucket_locks[bucket], flags);
+        return hit;
+    }
+    spin_unlock_irqrestore(&g_page_cache_bucket_locks[bucket], flags);
+    if (!create)
         return NULL;
     return a20_pagecache_get_transaction(
         &g_page_cache_lock, vn, index, create, g_hash, &g_lru_head, &g_lru_tail,
@@ -607,12 +652,25 @@ page_cache_page_t *page_cache_get(vnode_t *vn, uint64_t index, int create)
 
 void page_cache_pin(page_cache_page_t *page)
 {
-    a20_pagecache_pin(page, (size_t *)g_bucket_pinned);
+    if (!page)
+        return;
+    if (__atomic_fetch_add(&page->ref_count.value, 1, __ATOMIC_RELAXED) == 0) {
+        uint32_t blk = page_cache_hash_idx(page->vnode, page->index) &
+                       (PAGE_CACHE_BUCKET_LOCKS - 1);
+        __atomic_fetch_add(&g_bucket_pinned[blk].pinned, 1, __ATOMIC_RELAXED);
+    }
 }
 
 void page_cache_put(page_cache_page_t *page)
 {
-    (void)a20_pagecache_put(page, (size_t *)g_bucket_pinned);
+    if (!page)
+        return;
+    if (__atomic_load_n(&page->ref_count.value, __ATOMIC_RELAXED) > 0 &&
+        __atomic_fetch_sub(&page->ref_count.value, 1, __ATOMIC_ACQ_REL) == 1) {
+        uint32_t blk = page_cache_hash_idx(page->vnode, page->index) &
+                       (PAGE_CACHE_BUCKET_LOCKS - 1);
+        __atomic_fetch_sub(&g_bucket_pinned[blk].pinned, 1, __ATOMIC_RELAXED);
+    }
 }
 
 void *page_cache_data(page_cache_page_t *page)
@@ -939,13 +997,12 @@ static page_cache_page_t *page_cache_lock_ready(vnode_t *vn, uint64_t index,
 {
     if (!g_initialized)
         return NULL;
-    uint32_t hash_index = a20_pagecache_hash_key(vn, index);
+    uint32_t hash_index = page_cache_hash_idx(vn, index);
     *bucket = hash_index & (PAGE_CACHE_BUCKET_LOCKS - 1);
-    *flags = page_cache_state_bucket_lock(*bucket);
-    page_cache_page_t *page = a20_pagecache_find_hashed(g_hash, hash_index, vn,
-                                                       index, page_cache_state_scan_bridge);
+    *flags = spin_lock_irqsave(&g_page_cache_bucket_locks[*bucket]);
+    page_cache_page_t *page = page_cache_find_bucket_locked(hash_index, vn, index);
     if (!page_cache_is_uptodate(page)) {
-        page_cache_state_bucket_unlock(*bucket, *flags);
+        spin_unlock_irqrestore(&g_page_cache_bucket_locks[*bucket], *flags);
         return NULL;
     }
     page->accessed = 1;

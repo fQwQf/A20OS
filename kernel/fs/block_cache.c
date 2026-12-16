@@ -175,17 +175,25 @@ static void bcache_note_write_error(bcache_t *bc) {
  */
 static inline int cache_ref_read(const int *ref)
 {
-    return a20_bcache_ref_read(ref);
+    return ref ? __atomic_load_n(ref, __ATOMIC_ACQUIRE) : 0;
 }
 
 static inline void cache_ref_get(int *ref)
 {
-    a20_bcache_ref_get(ref);
+    if (ref)
+        __atomic_fetch_add(ref, 1, __ATOMIC_ACQUIRE);
 }
 
 static inline void cache_ref_put(int *ref)
 {
-    a20_bcache_ref_put(ref);
+    if (!ref)
+        return;
+    int cur = __atomic_load_n(ref, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(ref, &cur, cur - 1, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            return;
+    }
 }
 
 static void lru_insert_front(bcache_t *bc, bcache_entry_t *e) {
@@ -196,8 +204,8 @@ static void page_lru_insert_front(bcache_t *bc, pcache_entry_t *e) {
     a20_pcache_lru_insert_front(&bc->page_lru_head, e);
 }
 
-static unsigned bcache_hash_key(uint64_t lba) {
-    return a20_bcache_hash_key(lba);
+static inline unsigned bcache_hash_key(uint64_t lba) {
+    return (unsigned)((lba ^ (lba >> 32)) & (BCACHE_HASH_BUCKETS - 1));
 }
 
 /* Bucket lock helpers.  Ordering rule: a caller may hold bc->lock and then a
@@ -224,8 +232,11 @@ static void bcache_hash_remove_locked(bcache_t *bc, bcache_entry_t *e) {
     a20_bcache_hash_remove_locked(bc->hash, e);
 }
 
-static bcache_entry_t *bcache_find_locked(bcache_t *bc, uint64_t lba) {
-    return a20_bcache_find_locked(bc->hash, lba);
+static inline bcache_entry_t *bcache_find_locked(bcache_t *bc, uint64_t lba) {
+    for (bcache_entry_t *e = bc->hash[bcache_hash_key(lba)]; e; e = e->hnext)
+        if (e->valid && e->lba == lba)
+            return e;
+    return NULL;
 }
 
 /* Self-locking wrappers for callers that do not already hold the bucket lock
@@ -243,8 +254,8 @@ static bcache_entry_t *bcache_find(bcache_t *bc, uint64_t lba) {
     return e;
 }
 
-static unsigned pcache_hash_key(uint64_t page_no) {
-    return a20_pcache_hash_key(page_no);
+static inline unsigned pcache_hash_key(uint64_t page_no) {
+    return (unsigned)((page_no ^ (page_no >> 32)) & (PCACHE_HASH_BUCKETS - 1));
 }
 
 static inline unsigned pcache_bucket_key(uint64_t page_no)
@@ -270,8 +281,11 @@ static void pcache_hash_remove_locked(bcache_t *bc, pcache_entry_t *e) {
     a20_pcache_hash_remove_locked(bc->page_hash, e);
 }
 
-static pcache_entry_t *pcache_find_locked(bcache_t *bc, uint64_t page_no) {
-    return a20_pcache_find_locked(bc->page_hash, page_no);
+static inline pcache_entry_t *pcache_find_locked(bcache_t *bc, uint64_t page_no) {
+    for (pcache_entry_t *e = bc->page_hash[pcache_hash_key(page_no)]; e; e = e->hnext)
+        if (e->valid && e->page_no == page_no)
+            return e;
+    return NULL;
 }
 
 
