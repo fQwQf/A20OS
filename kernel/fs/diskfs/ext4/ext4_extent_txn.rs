@@ -19,7 +19,6 @@ mod mount_state;
 mod sync_plan;
 
 const EIO: i32 = -5;
-const ENOMEM: i32 = -12;
 const ENOSPC: i32 = -28;
 const EOPNOTSUPP: i32 = -95;
 const EINCONSISTENT: i32 = -117;

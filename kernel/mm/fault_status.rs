@@ -179,8 +179,8 @@ pub unsafe extern "C" fn a20_fault_from_status_rust(
 }
 
 /// The access check, kept here so both status-led paths answer the same way.
-#[no_mangle]
-pub extern "C" fn a20_fault_status_access_ok(vm_flags: u64, access: i32) -> i32 {
+#[inline]
+fn a20_fault_status_access_ok(vm_flags: u64, access: i32) -> i32 {
     if access == MM_FAULT_ACCESS_WRITE {
         return i32::from(vm_flags & VM_WRITE != 0);
     }

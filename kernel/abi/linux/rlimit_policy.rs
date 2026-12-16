@@ -131,7 +131,7 @@ pub unsafe extern "C" fn a20_rlimit_set(t: *mut core::ffi::c_void, view: *const 
         return EINVAL;
     }
     let view = unsafe { &*view };
-    let cap = unsafe { a20_rl_has_cap(unsafe { a20_rl_current() }, CAP_SYS_RESOURCE) } != 0;
+    let cap = unsafe { a20_rl_has_cap(a20_rl_current(), CAP_SYS_RESOURCE) } != 0;
     if resource == RLIMIT_RTPRIO {
         let flags = unsafe { a20_rl_park_lock(t) };
         if max > unsafe { *view.rtprio_max } && !cap {

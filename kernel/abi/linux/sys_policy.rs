@@ -82,6 +82,7 @@ const NSIG: u64 = 64;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
+#[cfg(test)]
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 

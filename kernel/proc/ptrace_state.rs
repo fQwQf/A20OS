@@ -64,13 +64,11 @@ const PROC_UNUSED: i32 = 0;
 const PROC_ZOMBIE: i32 = 5;
 const PROC_STOPPED: i32 = 4;
 const SIGKILL: i32 = 9;
-const SIGSTOP: i32 = 19;
 const SIGTRAP: i32 = 5;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
 const EINTR: i64 = -4;
-const EINVAL: i64 = -22;
 
 /// Borrowed view over the live ptrace fields of one task.
 #[repr(C)]
@@ -112,8 +110,6 @@ extern "C" {
     fn a20_pt_idle_task() -> *mut core::ffi::c_void;
     fn a20_pt_may_access(a: *mut core::ffi::c_void, b: *mut core::ffi::c_void) -> i32;
     fn a20_pt_is_traced(t: *const core::ffi::c_void) -> i32;
-    fn a20_pt_get(t: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-    fn a20_pt_put(t: *mut core::ffi::c_void);
     fn a20_pt_park_lock(t: *mut core::ffi::c_void) -> u64;
     fn a20_pt_park_unlock(t: *mut core::ffi::c_void, flags: u64);
     fn a20_pt_parent_alive(t: *mut core::ffi::c_void) -> i32;

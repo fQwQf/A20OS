@@ -442,13 +442,13 @@ pub unsafe extern "C" fn a20_bcache_sync_transaction(
 // hashing
 // ------------------------------------------------------------------
 
-#[no_mangle]
-pub extern "C" fn a20_bcache_hash_key(lba: u64) -> c_uint {
+#[inline]
+fn a20_bcache_hash_key(lba: u64) -> c_uint {
     ((lba ^ (lba >> 32)) & (BCACHE_HASH_BUCKETS as u64 - 1)) as c_uint
 }
 
-#[no_mangle]
-pub extern "C" fn a20_pcache_hash_key(page_no: u64) -> c_uint {
+#[inline]
+fn a20_pcache_hash_key(page_no: u64) -> c_uint {
     ((page_no ^ (page_no >> 32)) & (PCACHE_HASH_BUCKETS as u64 - 1)) as c_uint
 }
 
@@ -456,8 +456,8 @@ pub extern "C" fn a20_pcache_hash_key(page_no: u64) -> c_uint {
 // reference counts (saturating at zero, matching cache_ref_*)
 // ------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_ref_read(r: *const c_int) -> c_int {
+#[inline]
+unsafe fn a20_bcache_ref_read(r: *const c_int) -> c_int {
     if r.is_null() {
         return 0;
     }
@@ -465,38 +465,14 @@ pub unsafe extern "C" fn a20_bcache_ref_read(r: *const c_int) -> c_int {
     unsafe { (*(r as *const core::sync::atomic::AtomicI32)).load(Ordering::Acquire) }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_ref_get(r: *mut c_int) {
+#[inline]
+unsafe fn a20_bcache_ref_get(r: *mut c_int) {
     if r.is_null() {
         return;
     }
     // SAFETY: atomic RMW on the caller's int field, matching `cache_ref_get`.
     unsafe {
         (*(r as *mut core::sync::atomic::AtomicI32)).fetch_add(1, Ordering::Acquire);
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_ref_put(r: *mut c_int) {
-    if r.is_null() {
-        return;
-    }
-    // SAFETY: saturating CAS decrement that never goes negative, matching the
-    // C `cache_ref_put` loop under the same atomic discipline.
-    unsafe {
-        let a = r as *mut core::sync::atomic::AtomicI32;
-        let mut cur = (*a).load(Ordering::Acquire);
-        while cur > 0 {
-            match (*a).compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::Release,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(observed) => cur = observed,
-            }
-        }
     }
 }
 
@@ -521,8 +497,8 @@ pub unsafe extern "C" fn a20_bcache_lru_insert_front(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_lru_remove(e: *mut BcacheEntry) {
+#[inline]
+unsafe fn a20_bcache_lru_remove(e: *mut BcacheEntry) {
     if e.is_null() {
         return;
     }
@@ -550,8 +526,8 @@ pub unsafe extern "C" fn a20_pcache_lru_insert_front(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_pcache_lru_remove(e: *mut PcacheEntry) {
+#[inline]
+unsafe fn a20_pcache_lru_remove(e: *mut PcacheEntry) {
     if e.is_null() {
         return;
     }
@@ -566,8 +542,8 @@ pub unsafe extern "C" fn a20_pcache_lru_remove(e: *mut PcacheEntry) {
 // hash membership (caller holds the entry's bucket lock)
 // ------------------------------------------------------------------
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_hash_insert_locked(
+#[inline]
+unsafe fn a20_bcache_hash_insert_locked(
     hash: *mut *mut BcacheEntry,
     e: *mut BcacheEntry,
 ) {
@@ -606,8 +582,8 @@ pub unsafe extern "C" fn a20_bcache_hash_remove_locked(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_find_locked(
+#[inline]
+unsafe fn a20_bcache_find_locked(
     hash: *mut *mut BcacheEntry,
     lba: u64,
 ) -> *mut BcacheEntry {
@@ -628,8 +604,8 @@ pub unsafe extern "C" fn a20_bcache_find_locked(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_pcache_hash_insert_locked(
+#[inline]
+unsafe fn a20_pcache_hash_insert_locked(
     hash: *mut *mut PcacheEntry,
     e: *mut PcacheEntry,
 ) {
@@ -668,8 +644,8 @@ pub unsafe extern "C" fn a20_pcache_hash_remove_locked(
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_pcache_find_locked(
+#[inline]
+unsafe fn a20_pcache_find_locked(
     hash: *mut *mut PcacheEntry,
     page_no: u64,
 ) -> *mut PcacheEntry {
@@ -874,8 +850,8 @@ pub unsafe extern "C" fn a20_bcache_note_write_error(
 // ------------------------------------------------------------------
 
 /// Binary search over a sorted ascending page-number array.
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_sync_page_selected(
+#[inline]
+unsafe fn a20_bcache_sync_page_selected(
     page_nos: *const u64,
     count: usize,
     page_no: u64,
@@ -903,8 +879,8 @@ pub unsafe extern "C" fn a20_bcache_sync_page_selected(
 }
 
 /// Per-slot sync predicate: `bcache_sync_common` selection at lines 683-687.
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_sync_select(
+#[inline]
+unsafe fn a20_bcache_sync_select(
     mode: c_int,
     valid: c_int,
     dirty: c_int,
@@ -936,8 +912,8 @@ pub unsafe extern "C" fn a20_bcache_sync_select(
 /// `pcache_evict_locked`.  `check_held` is true for the 4 KiB page pool.
 /// The caller has already established `ref == 0` and re-checked under the
 /// bucket lock; this owns the second-chance / quarantine / hold policy.
-#[no_mangle]
-pub extern "C" fn a20_bcache_evict_decide(
+#[inline]
+fn a20_bcache_evict_decide(
     quarantined: bool,
     valid: bool,
     dirty: bool,
@@ -969,8 +945,8 @@ pub extern "C" fn a20_bcache_evict_decide(
 /// # Safety
 /// `head`, `tail`, and `hash` are live members of one cache; the caller holds
 /// its global cache lock for the entire call.
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_evict_transaction(
+#[inline]
+unsafe fn a20_bcache_evict_transaction(
     head: *mut BcacheEntry,
     tail: *mut BcacheEntry,
     hash: *mut *mut BcacheEntry,
@@ -1034,8 +1010,8 @@ pub unsafe extern "C" fn a20_bcache_evict_transaction(
 }
 
 /// Page-pool second-chance eviction, called with the cache lock held.
-#[no_mangle]
-pub unsafe extern "C" fn a20_pcache_evict_transaction(
+#[inline]
+unsafe fn a20_pcache_evict_transaction(
     head: *mut PcacheEntry, tail: *mut PcacheEntry,
     hash: *mut *mut PcacheEntry, context: *mut core::ffi::c_void,
     quarantined: c_int, lock_bucket: Option<BcacheBucketLockFn>,
@@ -1552,8 +1528,8 @@ pub unsafe extern "C" fn a20_bcache_read_batch_transaction(
 ///
 /// # Safety
 /// The out pointers are writable.
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_read_batch_plan(
+#[inline]
+unsafe fn a20_bcache_read_batch_plan(
     byte_off: u64,
     len: usize,
     page_size: u64,

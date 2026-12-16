@@ -26,6 +26,7 @@ const MSG_DONTWAIT: i32 = 0x40;
 const MSG_WAITALL: i32 = 0x100;
 
 const EAGAIN: i32 = 11;
+#[cfg(test)]
 const EINTR: i32 = 4;
 const ENOTSOCK: i32 = 88;
 const ERESTARTSYS: i32 = 512;

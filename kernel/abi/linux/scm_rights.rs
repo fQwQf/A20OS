@@ -69,6 +69,7 @@ fn align_len(n: usize) -> Option<usize> {
     n.checked_add(a - 1).map(|v| v & !(a - 1))
 }
 
+#[cfg(test)]
 fn cmsg_space(payload: usize) -> Option<usize> {
     align_len(core::mem::size_of::<Cmsghdr>())?.checked_add(align_len(payload)?)
 }

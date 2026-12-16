@@ -11,14 +11,9 @@ use core::ffi::c_void;
 const EVENTFD_MAX: u64 = u64::MAX - 1;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
 
-#[no_mangle]
-pub extern "C" fn a20_eventfd_readable_rust(counter: u64) -> bool {
-    counter != 0
-}
-
-#[no_mangle]
 /// Read and consume an eventfd counter while its C lock is held.
-pub unsafe extern "C" fn a20_eventfd_read_rust(counter: *mut u64, semaphore: bool) -> u64 {
+#[inline]
+unsafe fn a20_eventfd_read_rust(counter: *mut u64, semaphore: bool) -> u64 {
     if counter.is_null() {
         return 0;
     }
@@ -32,14 +27,14 @@ pub unsafe extern "C" fn a20_eventfd_read_rust(counter: *mut u64, semaphore: boo
     value
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_eventfd_can_write_rust(counter: u64, value: u64) -> bool {
+#[inline]
+unsafe fn a20_eventfd_can_write_rust(counter: u64, value: u64) -> bool {
     value <= EVENTFD_MAX - counter
 }
 
-#[no_mangle]
 /// Add a previously validated increment while the C lock is held.
-pub unsafe extern "C" fn a20_eventfd_write_rust(counter: *mut u64, value: u64) -> bool {
+#[inline]
+unsafe fn a20_eventfd_write_rust(counter: *mut u64, value: u64) -> bool {
     if counter.is_null() {
         return false;
     }
@@ -233,8 +228,8 @@ pub unsafe extern "C" fn a20_signalfd_mask_rust(mask: *const u64) -> u64 {
     unsafe { *mask }
 }
 
-#[no_mangle]
-pub extern "C" fn a20_signalfd_select_rust(pending: u64, mask: u64) -> i32 {
+#[inline]
+fn a20_signalfd_select_rust(pending: u64, mask: u64) -> i32 {
     let matching = pending & mask & !1;
     if matching == 0 {
         0
@@ -246,8 +241,8 @@ pub extern "C" fn a20_signalfd_select_rust(pending: u64, mask: u64) -> i32 {
 /// Select the lowest pending signal and commit its consumption through a C
 /// callback while the caller holds signal_state.lock. Rust owns selection and
 /// the consume decision; C owns the protected signal queues and siginfo copy.
-#[no_mangle]
-pub unsafe extern "C" fn a20_signalfd_consume_rust(
+#[inline]
+unsafe fn a20_signalfd_consume_rust(
     pending: u64,
     mask: u64,
     take: Option<unsafe extern "C" fn(i32, *mut c_void)>,
@@ -336,8 +331,8 @@ pub extern "C" fn a20_pidfd_poll_events_rust(exited: bool, events: i32) -> i32 {
     0x10 | (events & 0x001)
 }
 
-#[no_mangle]
-pub extern "C" fn a20_timerfd_timespec_to_ticks_rust(
+#[inline]
+fn a20_timerfd_timespec_to_ticks_rust(
     sec: u64,
     nsec: u64,
     ticks_per_sec: u64,
@@ -353,8 +348,8 @@ pub extern "C" fn a20_timerfd_timespec_to_ticks_rust(
     whole.checked_add(fraction).unwrap_or(u64::MAX)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_timerfd_remaining_rust(
+#[inline]
+unsafe fn a20_timerfd_remaining_rust(
     expire_tick: u64,
     now: u64,
     ticks_per_sec: u64,
@@ -373,9 +368,9 @@ pub unsafe extern "C" fn a20_timerfd_remaining_rust(
     }
 }
 
-#[no_mangle]
 /// Advance a periodic timer after a read; for a one-shot timer clear `armed`.
-pub unsafe extern "C" fn a20_timerfd_consume_expirations_rust(
+#[inline]
+unsafe fn a20_timerfd_consume_expirations_rust(
     now: u64,
     expire_tick: *mut u64,
     interval_ticks: u64,
@@ -400,8 +395,8 @@ pub unsafe extern "C" fn a20_timerfd_consume_expirations_rust(
     count
 }
 
-#[no_mangle]
-pub extern "C" fn a20_timerfd_absolute_deadline_rust(
+#[inline]
+fn a20_timerfd_absolute_deadline_rust(
     now_sec: u64,
     now_nsec: u64,
     absolute_sec: u64,
