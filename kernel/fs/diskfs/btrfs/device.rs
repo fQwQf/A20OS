@@ -232,15 +232,34 @@ pub struct Disk {
     pub chunk_uuid: [u8; 16],
 }
 impl Disk {
-    pub fn open(
-        inputs: &[Member],
-        rw: bool,
-        degraded: bool,
-        skip_log: bool,
-    ) -> Result<(Self, Option<Device>)> {
-        if inputs.is_empty() {
-            return Err(-19);
+    fn check_super_header_match(a: &Bytes, b: &Bytes) -> bool {
+        a[32..48] == b[32..48]
+            && metadata_uuid(a) == metadata_uuid(b)
+            && a[144..152] == b[144..152]
+            && a[196..198] == b[196..198]
+    }
+
+    fn check_member_compat(other: &Bytes, sb: &Bytes, skip_log: bool) -> Result<()> {
+        if !Self::check_super_header_match(other, sb)
+            || (u64at(other, 188) ^ u64at(sb, 188)) & (zoned::FEATURE | remap::FEATURE) != 0
+        {
+            return Err(-22);
         }
+        if u64at(other, 72) == u64at(sb, 72)
+            && (other[80..96] != sb[80..96]
+                || other[112..144] != sb[112..144]
+                || (remap::enabled(sb) && other[595..612] != sb[595..612])
+                || (!skip_log && other[96..104] != sb[96..104]))
+        {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    fn collect_members(
+        inputs: &[Member],
+        skip_log: bool,
+    ) -> Result<(Bytes, List<Device>, Option<Device>)> {
         let mut latest: Option<Bytes> = None;
         let mut target = None;
         let mut members = List::new();
@@ -252,185 +271,151 @@ impl Disk {
                 super_gen: u64at(&sb, 72),
                 item: sb[201..299].try_into().map_err(|_| EIO)?,
             };
-            if dev.size() > input.capacity
-                || dev.size() < u64at(&sb, 48) + 4096
-                || u64at(&dev.item, 16) > dev.size()
-                || &dev.item[82..98] != metadata_uuid(&sb)
+            if dev.size() > input.capacity || dev.size() < u64at(&sb, 48) + 4096
+                || u64at(&dev.item, 16) > dev.size() || &dev.item[82..98] != metadata_uuid(&sb)
             {
                 return Err(EIO);
             }
-            // Linux writes a separate devid-zero super to the replacement.
-            // Its stripes are incomplete and it cannot bootstrap a root.
             if dev.id() == 0 {
                 if target.replace((dev, sb)).is_some() || dev.item[66..82] == [0; 16] {
                     return Err(-22);
                 }
                 continue;
             }
-            if members
-                .iter()
-                .any(|d: &Device| d.id() == dev.id() || d.item[66..82] == dev.item[66..82])
-            {
+            if members.iter().any(|d: &Device| d.id() == dev.id() || d.item[66..82] == dev.item[66..82]) {
                 return Err(-22);
             }
             members.push(dev)?;
             if let Some(other) = &latest {
-                if other[32..48] != sb[32..48]
-                    || metadata_uuid(other) != metadata_uuid(&sb)
-                    || other[144..152] != sb[144..152]
-                    || other[196..198] != sb[196..198]
-                    || (u64at(other, 188) ^ u64at(&sb, 188)) & (zoned::FEATURE | remap::FEATURE) != 0
-                {
-                    return Err(-22);
-                }
-                if u64at(other, 72) == u64at(&sb, 72)
-                    && (other[80..96] != sb[80..96]
-                        || other[112..144] != sb[112..144]
-                        || (remap::enabled(&sb) && other[595..612] != sb[595..612])
-                        || (!skip_log && other[96..104] != sb[96..104]))
-                {
-                    return Err(EIO);
-                }
+                Self::check_member_compat(other, &sb, skip_log)?;
             }
-            if latest
-                .as_ref()
-                .is_none_or(|prev| u64at(prev, 72) < u64at(&sb, 72))
-            {
+            if latest.as_ref().is_none_or(|prev| u64at(prev, 72) < u64at(&sb, 72)) {
                 latest = Some(sb);
             }
         }
         let sb = latest.ok_or(EIO)?;
         let target = if let Some((dev, label)) = target {
-            if label[32..48] != sb[32..48]
-                || metadata_uuid(&label) != metadata_uuid(&sb)
-                || label[144..152] != sb[144..152]
-                || label[196..198] != sb[196..198]
-                || dev.super_gen > u64at(&sb, 72)
+            if !Self::check_super_header_match(&label, &sb) || dev.super_gen > u64at(&sb, 72)
                 || members.iter().any(|m| m.item[66..82] == dev.item[66..82])
             {
                 return Err(-22);
             }
             Some(dev)
-        } else {
-            None
-        };
-        let node = u32at(&sb, 148) as usize;
-        let sector = u32at(&sb, 144) as usize;
-        let capacity = u64at(&sb, 112);
-        let device_count = u64at(&sb, 136);
-        let missing = device_count > members.len() as u64;
-        if device_count < members.len() as u64 || (missing && !degraded) {
+        } else { None };
+        Ok((sb, members, target))
+    }
+
+    fn validate_super(
+        sb: &Bytes,
+        member_count: u64,
+        rw: bool,
+        degraded: bool,
+        skip_log: bool,
+    ) -> Result<(usize, usize, u64, u64, bool)> {
+        let node = u32at(sb, 148) as usize;
+        let sector = u32at(sb, 144) as usize;
+        let capacity = u64at(sb, 112);
+        let device_count = u64at(sb, 136);
+        let missing = device_count > member_count;
+        if device_count < member_count || (missing && !degraded) {
             return Err(-19);
         }
-        let writing = rw || (u64at(&sb, 96) != 0 && !skip_log);
-        let incompat = u64at(&sb, 188);
-        let compat_ro = u64at(&sb, 180);
+        let writing = rw || (u64at(sb, 96) != 0 && !skip_log);
+        let incompat = u64at(sb, 188);
+        let compat_ro = u64at(sb, 180);
         if incompat & !(0xbff | METADATA_UUID | quota::SIMPLE_FEATURE | stripe_tree::FEATURE | zoned::FEATURE | remap::FEATURE | extent_v2::FEATURE) != 0
             || (writing
                 && (!matches!(compat_ro & !verity::FEATURE, 0 | 3 | 11)
-                    || (compat_ro & 1 == 0 && !matches!(u64at(&sb, 555), 0 | u64::MAX))
-                    || u64at(&sb, 56) & !1 != 0))
+                    || (compat_ro & 1 == 0 && !matches!(u64at(sb, 555), 0 | u64::MAX))
+                    || u64at(sb, 56) & !1 != 0))
         {
             return Err(UNSUPPORTED);
         }
-        let mixed_generations = members.iter().any(|m| m.super_gen < u64at(&sb, 72));
-        if extent_v2::enabled(&sb) && (compat_ro & 11 != 11 || incompat & (1 << 9) == 0) {
+        if extent_v2::enabled(sb) && (compat_ro & 11 != 11 || incompat & (1 << 9) == 0) {
             return Err(EIO);
         }
-        if remap::enabled(&sb)
-            && (compat_ro & 11 != 11 || incompat & (1 << 9) == 0
-                || incompat & ((1 << 2) | zoned::FEATURE) != 0
-            )
+        if remap::enabled(sb)
+            && (compat_ro & 11 != 11 || incompat & (1 << 9) == 0 || incompat & ((1 << 2) | zoned::FEATURE) != 0)
         {
             return Err(EIO);
         }
-        if !(4096..=65536).contains(&sector)
-            || !sector.is_power_of_two()
-            || !(sector..=65536).contains(&node)
-            || !node.is_power_of_two()
-            || u64at(&sb, 120) > capacity
+        if !(4096..=65536).contains(&sector) || !sector.is_power_of_two()
+            || !(sector..=65536).contains(&node) || !node.is_power_of_two()
+            || u64at(sb, 120) > capacity
         {
             return Err(EIO);
         }
-        let mut d = Self {
-            zone_size: 0,
-            zone_writes: None,
-            remap: None,
-            rst: None,
-            media_reader: None,
-            mixed_generations,
-            members,
-            missing,
-            capacity,
-            csum: Checksum::from_super(&sb)?,
-            sb,
-            chunks: List::new(),
-            stripes: List::new(),
-            node,
-            sector,
-            chunk_uuid: [0; 16],
-        };
-        let n = u32at(&d.sb, 160) as usize;
-        if n > 2048 {
-            return Err(EIO);
-        }
-        let sys = Bytes::from_slice(&d.sb[811..811 + n])?;
+        Ok((node, sector, capacity, device_count, missing))
+    }
+
+    fn load_chunks(&mut self, capacity: u64, device_count: u64) -> Result<()> {
+        let n = u32at(&self.sb, 160) as usize;
+        if n > 2048 { return Err(EIO); }
+        let sys = Bytes::from_slice(&self.sb[811..811 + n])?;
         let mut rest = &sys[..];
         while !rest.is_empty() {
-            if rest.len() < 65 {
-                return Err(EIO);
-            }
+            if rest.len() < 65 { return Err(EIO); }
             let size = 65 + 32 * u16at(rest, 61) as usize;
-            if size > rest.len() || u64at(rest, 41) & 2 == 0 {
-                return Err(EIO);
-            }
-            d.chunk(Key::read(rest), &rest[17..size])?;
+            if size > rest.len() || u64at(rest, 41) & 2 == 0 { return Err(EIO); }
+            self.chunk(Key::read(rest), &rest[17..size])?;
             rest = &rest[size..];
         }
-        let root = Block {
-            addr: u64at(&d.sb, 88),
-            level: d.sb[199],
-        };
-        let chunks = d.load_tree(3, root, u64at(&d.sb, 164))?;
-        let mut total = 0u64;
-        let mut seen = 0u64;
+        let root = Block { addr: u64at(&self.sb, 88), level: self.sb[199] };
+        let chunks = self.load_tree(3, root, u64at(&self.sb, 164))?;
+        let (mut total, mut seen) = (0u64, 0u64);
         for entry in chunks.items.iter().filter(|i| i.key.1 == 216) {
             let item = &entry.data[..];
-            if item.len() != 98
-                || entry.key != Key(1, 216, u64at(item, 0))
-                || &item[82..98] != metadata_uuid(&d.sb)
+            if item.len() != 98 || entry.key != Key(1, 216, u64at(item, 0))
+                || &item[82..98] != metadata_uuid(&self.sb)
                 || u64at(item, 16) > u64at(item, 8)
             {
                 return Err(EIO);
             }
-            let index = d.device_index(entry.key.2, &item[66..82])?;
-            let dev = &mut d.members[index];
-            if !dev.io.bc.is_null() && u64at(item, 8) > dev.io.capacity {
-                return Err(EIO);
-            }
+            let index = self.device_index(entry.key.2, &item[66..82])?;
+            let dev = &mut self.members[index];
+            if !dev.io.bc.is_null() && u64at(item, 8) > dev.io.capacity { return Err(EIO); }
             dev.item.copy_from_slice(item);
             total = total.checked_add(dev.size()).ok_or(EIO)?;
             seen += 1;
         }
-        if total != capacity || seen != device_count || seen != d.members.len() as u64 {
+        if total != capacity || seen != device_count || seen != self.members.len() as u64 {
             return Err(EIO);
         }
         for item in chunks.items.iter().filter(|i| i.key.1 == 228) {
-            d.chunk(item.key, &item.data)?;
+            self.chunk(item.key, &item.data)?;
         }
-        for c in d.chunks.iter().filter(|c| c.flags & 2 != 0) {
+        for c in self.chunks.iter().filter(|c| c.flags & 2 != 0) {
             chunks.require(Key(256, 228, c.start), 48 + 32 * c.count)?;
         }
-        d.chunks.sort_unstable_by_key(|c| c.start);
-        if d.chunks
-            .windows(2)
-            .any(|p| p[0].start + p[0].len > p[1].start)
-        {
+        self.chunks.sort_unstable_by_key(|c| c.start);
+        if self.chunks.windows(2).any(|p| p[0].start + p[0].len > p[1].start) {
             return Err(EIO);
         }
-        if remap::enabled(&d.sb) {
-            d.remap = Some(remap::load(&mut d)?);
+        if remap::enabled(&self.sb) {
+            self.remap = Some(remap::load(self)?);
         }
+        Ok(())
+    }
+
+    pub fn open(
+        inputs: &[Member],
+        rw: bool,
+        degraded: bool,
+        skip_log: bool,
+    ) -> Result<(Self, Option<Device>)> {
+        if inputs.is_empty() { return Err(-19); }
+        let (sb, members, target) = Self::collect_members(inputs, skip_log)?;
+        let (node, sector, capacity, device_count, missing) =
+            Self::validate_super(&sb, members.len() as u64, rw, degraded, skip_log)?;
+        let mixed_generations = members.iter().any(|m| m.super_gen < u64at(&sb, 72));
+        let mut d = Self {
+            zone_size: 0, zone_writes: None, remap: None, rst: None, media_reader: None,
+            mixed_generations, members, missing, capacity,
+            csum: Checksum::from_super(&sb)?,
+            sb, chunks: List::new(), stripes: List::new(),
+            node, sector, chunk_uuid: [0; 16],
+        };
+        d.load_chunks(capacity, device_count)?;
         Ok((d, target))
     }
     fn device_index(&mut self, id: u64, uuid: &[u8]) -> Result<usize> {
