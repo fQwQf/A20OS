@@ -308,12 +308,12 @@ int a20_munmap_cut_middle(void *mm_ptr, void *vma_ptr, uintptr_t clip_start,
         kfree(tail);
         return fr;
     }
-    mm_seg_index_invalidate(mm);
     tail->prev = v;
     tail->next = v->next;
     if (v->next) v->next->prev = tail;
     v->next = tail;
     v->end = clip_start;
+    mm_seg_index_insert_after(mm, v, tail);
     mm_mmap_seg_annotate(mm, v, v->start, v->end);
     mm_mmap_seg_annotate(mm, tail, tail->start, tail->end);
     return 0;
