@@ -31,34 +31,25 @@ static int linux_poll_apply_sigmask(task_t *t, void *sigmask,
 {
     *saved_ss = NULL;
     *saved_blocked = 0;
-    if (!sigmask)
-        return 0;
-    if (!t || !t->signals)
-        return -EINVAL;
-
+    if (!sigmask) return 0;
+    if (!t || !t->signals) return -EINVAL;
     uint64_t user_mask;
     if (copy_from_user(&user_mask, sigmask, sizeof(user_mask)) < 0)
         return -EFAULT;
-
     *saved_ss = (signal_state_t *)t->signals;
-    return signal_task_set_temporary_mask(
-        t, signal_mask_from_user(user_mask), saved_blocked);
+    return signal_task_set_temporary_mask(t, signal_mask_from_user(user_mask), saved_blocked);
 }
 
 static void linux_poll_restore_sigmask(task_t *t, signal_state_t *saved_ss,
                                        uint64_t saved_blocked)
 {
-    if (t && saved_ss)
-        signal_task_restore_mask(t, saved_blocked);
+    if (t && saved_ss) signal_task_restore_mask(t, saved_blocked);
 }
 
-static void linux_poll_defer_sigmask_restore(task_t *t,
-                                             signal_state_t *saved_ss,
+static void linux_poll_defer_sigmask_restore(task_t *t, signal_state_t *saved_ss,
                                              uint64_t saved_blocked)
 {
-    if (!t || !saved_ss)
-        return;
-    signal_task_defer_mask_restore(t, saved_blocked);
+    if (t && saved_ss) signal_task_defer_mask_restore(t, saved_blocked);
 }
 
 struct linux_pollfd {
