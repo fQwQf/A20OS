@@ -91,6 +91,8 @@ typedef int (*page_cache_writepage_t)(vnode_t *vn, uint64_t index,
 
 int  page_cache_init(void);
 page_cache_page_t *page_cache_get(vnode_t *vn, uint64_t index, int create);
+size_t page_cache_get_resident_run(vnode_t *vn, uint64_t first_index,
+                                   page_cache_page_t **out, size_t max_pages);
 void page_cache_pin(page_cache_page_t *page);
 void page_cache_put(page_cache_page_t *page);
 void *page_cache_data(page_cache_page_t *page);

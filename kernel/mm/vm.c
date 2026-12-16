@@ -425,8 +425,12 @@ static void mm_destroy_impl(mm_struct_t *mm) {
 #ifndef CONFIG_NOMMU
     mm_mappings_untrack(mm);
 #endif
-    mm_tlb_invalidate_begin(mm);
-    if (!mm->arch_asid && __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE))
+    uint32_t active = __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE);
+    int need_tlb = (active != 0) ||
+                   __atomic_load_n(&mm->pt_readers, __ATOMIC_ACQUIRE) != 0;
+    if (need_tlb)
+        mm_tlb_invalidate_begin(mm);
+    if (!mm->arch_asid && active)
         arch_tlb_flush();
     aio_context_reap_mm(mm);
     mm_vma_flush_deferred(mm);
@@ -446,7 +450,10 @@ static void mm_destroy_impl(mm_struct_t *mm) {
     }
     mm->num_nommu_allocs = 0;
 #endif
-    mm_tlb_invalidate_finish(mm);
+    if (need_tlb)
+        mm_tlb_invalidate_finish(mm);
+    else
+        mm_tlb_drain_unpublished(mm);
     if (mm->pgdir) {
         pt_destroy_user_mm(mm);
         mm->pgdir = NULL;

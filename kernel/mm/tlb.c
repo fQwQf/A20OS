@@ -483,24 +483,18 @@ static void mm_tlb_wait_pt_readers(mm_struct_t *mm, mm_tlb_hold_t **hold)
     }
 }
 
-void mm_tlb_invalidate_finish(mm_struct_t *mm)
+static void mm_tlb_drain_resources(mm_struct_t *mm, int lock_and_wait)
 {
-    if (!mm)
-        return;
-
-    if (mm_tlb_execute_shootdown(mm))
-        a20_perf_count(A20_PERF_MM_TLB_TRANSACTION_FLUSHES);
-
     pfn_t inline_frames[MM_TLB_INLINE_FRAMES];
     uint8_t inline_count = 0;
     mm_tlb_hold_t *hold = NULL;
     mm_tlb_hold_t *spares = NULL;
 
-    /* Only the transaction owner (holding mm->tlb_lock) populates tlb_holds,
-     * tlb_spares, and tlb_inline_count; skip mm->lock when all three are empty. */
+    /* Only the transaction owner (holding mm->tlb_lock) or exclusive final
+     * teardown populates tlb_holds, tlb_spares, and tlb_inline_count. */
     if (__atomic_load_n(&mm->tlb_holds, __ATOMIC_ACQUIRE) ||
         mm->tlb_spares || mm->tlb_inline_count) {
-        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        uint64_t flags = lock_and_wait ? spin_lock_irqsave(&mm->lock) : 0;
         hold = mm->tlb_holds;
         spares = mm->tlb_spares;
         inline_count = mm->tlb_inline_count;
@@ -511,11 +505,13 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
         mm->tlb_inline_count = 0;
         mm->tlb_holds = NULL;
         mm->tlb_spares = NULL;
-        spin_unlock_irqrestore(&mm->lock, flags);
+        if (lock_and_wait)
+            spin_unlock_irqrestore(&mm->lock, flags);
     }
 
-    if (hold || inline_count ||
-        __atomic_load_n(&mm->pt_retire, __ATOMIC_ACQUIRE))
+    if (lock_and_wait &&
+        (hold || inline_count ||
+         __atomic_load_n(&mm->pt_retire, __ATOMIC_ACQUIRE)))
         mm_tlb_wait_pt_readers(mm, &hold);
 
     if (inline_count)
@@ -531,6 +527,23 @@ void mm_tlb_invalidate_finish(mm_struct_t *mm)
 
     mm_vma_flush_deferred(mm);
     mm->tlb_pending = 0;
+}
+
+void mm_tlb_drain_unpublished(mm_struct_t *mm)
+{
+    if (mm)
+        mm_tlb_drain_resources(mm, 0);
+}
+
+void mm_tlb_invalidate_finish(mm_struct_t *mm)
+{
+    if (!mm)
+        return;
+
+    if (mm_tlb_execute_shootdown(mm))
+        a20_perf_count(A20_PERF_MM_TLB_TRANSACTION_FLUSHES);
+
+    mm_tlb_drain_resources(mm, 1);
     __atomic_store_n(&mm->tlb_inflight, 0, __ATOMIC_RELEASE);
     mutex_unlock(&mm->tlb_lock);
 }
