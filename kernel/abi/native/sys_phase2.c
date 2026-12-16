@@ -39,31 +39,7 @@
 #include "abi/native/vmar.h"
 #include "abi/native/ipc_internal.h"
 #include "abi/native/resource.h"
-
-#define A20_ARG(n) (args->arg[(n)])
-
-struct a20_ht_internal;
-struct a20_ht_internal *a20_ht_create(void);
-void a20_ht_destroy(struct a20_ht_internal *ht);
-int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
-                           uint16_t type, a20_rights_t rights);
-int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
-                                    uint16_t type, a20_rights_t rights,
-                                    uint64_t expiry_tick, uint32_t remaining_ops,
-                                    uint32_t temporal_flags, uint8_t security_label);
-int64_t a20_handle_lookup_internal(struct a20_ht_internal *ht, a20_handle_t h,
-                                   uint16_t expected_type, a20_rights_t required_rights,
-                                   a20_handle_entry_t *out);
-int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
-struct a20_ht_internal *task_get_a20_ht(task_t *t);
-uint32_t a20_ht_get_quota(struct a20_ht_internal *ht);
-int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota);
-uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
-void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
-
-extern int64_t sys_a20_path_open(const a20_syscall_args_t *args);
-extern int copy_path_from_user(char *dst, const char *uptr, uint32_t len);
-extern void resolve_path(const char *in, char *out);
+#include "sys_native_internal.h"
 
 /* NATIVE_DEBUG_LIMITED_CONTRACT: the historical Debug (0x0900) partition
  * was a limited compatibility implementation without stop/resume semantics.
