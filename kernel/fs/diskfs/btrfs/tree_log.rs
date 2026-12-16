@@ -22,34 +22,13 @@ fn ignored(log: &Tree, ino: u64) -> Result<bool> {
     Ok(log.pos(key).is_ok() && u32at(log.require(key, 160)?, 40) == 0)
 }
 
-pub(super) fn recover(v: &mut Volume) -> Result<()> {
-    let mut tx = Transaction::begin_with_fs(v, false)?;
-    let block = Block {
-        addr: u64at(&tx.disk.sb, 96),
-        level: tx.disk.sb[200],
-    };
-    let roots = tx.disk.load_tree(LOG, block, tx.gen)?;
-    let mut logs = List::new();
-    let mut ranges = List::new();
+fn collect_log_trees(
+    tx: &mut Transaction,
+    roots: &Tree,
+    ranges: &mut List<(u64, u64, bool, u64)>,
+) -> Result<List<(u64, Tree)>> {
     let node = tx.disk.node as u64;
-    for i in tx.trees.ext.items.iter() {
-        match i.key.1 {
-            168 => ranges.push((
-                i.key.0,
-                i.key.0.checked_add(i.key.2).ok_or(EIO)?,
-                u64at(tx.trees.ext.require(i.key, 24)?, 16) == 1,
-                0,
-            ))?,
-            169 => ranges.push((
-                i.key.0,
-                i.key.0.checked_add(node).ok_or(EIO)?,
-                false,
-                i.key.2,
-            ))?,
-            _ => (),
-        }
-    }
-    let committed_ranges = ranges.len();
+    let mut logs = List::new();
     for i in roots.items.iter() {
         let id = i.key.2;
         if i.key != Key(LOG, ROOT_ITEM, id)
@@ -61,29 +40,19 @@ pub(super) fn recover(v: &mut Volume) -> Result<()> {
         }
         let log = tx.disk.load_tree(
             LOG,
-            Block {
-                addr: u64at(&i.data, 176),
-                level: i.data[238],
-            },
+            Block { addr: u64at(&i.data, 176), level: i.data[238] },
             tx.gen,
         )?;
         for e in log.items.iter() {
             match e.key.1 {
                 INODE_ITEM if e.key.2 == 0 && e.data.len() == 160 => (),
-                INODE_REF
-                | EXTREF
-                | XATTR
-                | DIR_RANGE
-                | DIR_ITEM
-                | DIR_INDEX
-                | verity::DESC
-                | verity::MERKLE => (),
+                INODE_REF | EXTREF | XATTR | DIR_RANGE | DIR_ITEM | DIR_INDEX
+                | verity::DESC | verity::MERKLE => (),
                 EXTENT_CSUM if e.key.0 == CSUM_ID => (),
                 FILE_EXTENT => {
                     let extent = Extent::parse(&e.data)?;
                     if extent.disk != 0 {
-                        tx.alloc
-                            .pin_log(&tx.disk, extent.disk, extent.disk_len, 1)?;
+                        tx.alloc.pin_log(&tx.disk, extent.disk, extent.disk_len, 1)?;
                         ranges.push((extent.disk, extent.disk + extent.disk_len, true, 0))?;
                     }
                 }
@@ -105,57 +74,42 @@ pub(super) fn recover(v: &mut Volume) -> Result<()> {
         tx.alloc.pin_log(&tx.disk, b.addr, node, 4)?;
         ranges.push((b.addr, b.addr + node, false, u64::from(b.level)))?;
     }
-    let stale_inputs = if v.d.mixed_generations {
-        Some(List::from_slice(&ranges[committed_ranges..])?)
-    } else {
-        None
-    };
-    ranges.sort_unstable();
-    if ranges
-        .windows(2)
-        .any(|r| r[0].1 > r[1].0 && !(r[0] == r[1] && r[0].2))
-    {
-        return Err(EIO);
-    }
-    tx.alloc.merge_pins();
-    if let Some(inputs) = stale_inputs {
-        // A Linux fsync log points at data written since the last stripe-tree
-        // root. Conventional members use the chunk write locations for those
-        // intervals. The temporary map also lets a returning replica resync.
-        if tx.disk.rst.is_some() {
-            for (_, log) in logs.iter() {
-                for item in log.items.iter().filter(|i| i.key.1 == FILE_EXTENT) {
-                    if let Some((at, len)) = stripe_tree::initialized(&Extent::parse(&item.data)?) {
-                        tx.disk.recover_stripes(at, len)?;
-                    }
+    Ok(logs)
+}
+
+fn resync_stale_logs(
+    tx: &mut Transaction,
+    v: &mut Volume,
+    inputs: &[(u64, u64, bool, u64)],
+    logs: &[(u64, Tree)],
+) -> Result<()> {
+    if tx.disk.rst.is_some() {
+        for (_, log) in logs.iter() {
+            for item in log.items.iter().filter(|i| i.key.1 == FILE_EXTENT) {
+                if let Some((at, len)) = stripe_tree::initialized(&Extent::parse(&item.data)?) {
+                    tx.disk.recover_stripes(at, len)?;
                 }
             }
-            tx.disk.reindex_stripes()?;
         }
-        core::mem::swap(&mut tx.disk.rst, &mut v.d.rst);
-        let result = resync(v, &inputs, &logs, tx.gen);
-        core::mem::swap(&mut tx.disk.rst, &mut v.d.rst);
-        result?;
-        // Drop the temporary log stripes and acknowledge the repaired
-        // members without discarding chunk edits already staged by the replay.
-        tx.disk.rst =
-            v.d.rst
-                .as_ref()
-                .map(stripe_tree::StripeTree::fork)
-                .transpose()?;
-        tx.disk.note_published(u64at(&v.d.sb, 72));
+        tx.disk.reindex_stripes()?;
     }
+    core::mem::swap(&mut tx.disk.rst, &mut v.d.rst);
+    let result = resync(v, inputs, logs, tx.gen);
+    core::mem::swap(&mut tx.disk.rst, &mut v.d.rst);
+    result?;
+    tx.disk.rst = v.d.rst.as_ref().map(stripe_tree::StripeTree::fork).transpose()?;
+    tx.disk.note_published(u64at(&v.d.sb, 72));
+    Ok(())
+}
+
+fn pin_log_extents(tx: &mut Transaction, logs: &[(u64, Tree)]) -> Result<()> {
     for (id, _) in logs.iter() {
         tx.prepare_shared(*id)?;
     }
-    // Secure new references before removing any old mappings, including a
-    // sole old reference in another subvolume to an extent reused by the log.
     for (id, log) in logs.iter() {
         for item in log.items.iter().filter(|i| i.key.1 == FILE_EXTENT) {
             let e = Extent::parse(&item.data)?;
-            if e.disk == 0 || ignored(log, item.key.0)? {
-                continue;
-            }
+            if e.disk == 0 || ignored(log, item.key.0)? { continue; }
             if let Some((at, len)) = stripe_tree::initialized(&e) {
                 tx.disk.recover_stripes(at, len)?;
             }
@@ -168,6 +122,43 @@ pub(super) fn recover(v: &mut Volume) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn recover(v: &mut Volume) -> Result<()> {
+    let mut tx = Transaction::begin_with_fs(v, false)?;
+    let block = Block { addr: u64at(&tx.disk.sb, 96), level: tx.disk.sb[200] };
+    let roots = tx.disk.load_tree(LOG, block, tx.gen)?;
+    let mut ranges = List::new();
+    let node = tx.disk.node as u64;
+    for i in tx.trees.ext.items.iter() {
+        match i.key.1 {
+            168 => ranges.push((
+                i.key.0,
+                i.key.0.checked_add(i.key.2).ok_or(EIO)?,
+                u64at(tx.trees.ext.require(i.key, 24)?, 16) == 1,
+                0,
+            ))?,
+            169 => ranges.push((i.key.0, i.key.0.checked_add(node).ok_or(EIO)?, false, i.key.2))?,
+            _ => (),
+        }
+    }
+    let committed_ranges = ranges.len();
+    let logs = collect_log_trees(&mut tx, &roots, &mut ranges)?;
+    let stale_inputs = if v.d.mixed_generations {
+        Some(List::from_slice(&ranges[committed_ranges..])?)
+    } else {
+        None
+    };
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|r| r[0].1 > r[1].0 && !(r[0] == r[1] && r[0].2)) {
+        return Err(EIO);
+    }
+    tx.alloc.merge_pins();
+    if let Some(inputs) = stale_inputs {
+        resync_stale_logs(&mut tx, v, &inputs, &logs)?;
+    }
+    pin_log_extents(&mut tx, &logs)?;
     for (id, log) in logs.iter() {
         if *id == tx.fsid {
             replay(&mut tx, v, log)?;
@@ -182,7 +173,6 @@ pub(super) fn recover(v: &mut Volume) -> Result<()> {
             tx.stage_tree(*id, &mut fs)?;
         }
     }
-    // prepare_shared may have retired the active root while unsharing a sibling.
     tx.write_fs |= tx.trees.fs.blocks.is_empty();
     tx.enforce_quota = false;
     put64(&mut tx.disk.sb, 96, 0);
@@ -239,31 +229,22 @@ fn resync(
     result
 }
 
-fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
-    let sector = tx.disk.sector as u64;
+fn replay_inodes(tx: &mut Transaction, v: &Volume, log: &Tree, sector: u64) -> Result<List<u64>> {
     let mut fixups = List::new();
-    for i in log
-        .items
-        .iter()
-        .filter(|i| i.key.1 == INODE_ITEM && u32at(&i.data, 40) != 0)
-    {
+    for i in log.items.iter().filter(|i| i.key.1 == INODE_ITEM && u32at(&i.data, 40) != 0) {
         let ino = i.key.0;
         let mut data = Bytes::from_slice(&i.data)?;
         let mode = u32at(&data, 52) & 0o170000;
         let size = u64at(&data, 16);
         let partial = u64at(&data, 0) == 0;
-        if partial {
-            put64(&mut data, 0, tx.gen);
-        }
+        if partial { put64(&mut data, 0, tx.gen); }
         if tx.trees.fs.pos(i.key).is_ok() {
             let mut old = tx.trees.fs.take(i.key)?;
             if old.len() != 160 || u32at(&old, 52) & 0o170000 != mode {
                 return Err(EIO);
             }
             if partial {
-                if mode == 0o100000 && size != 0 {
-                    put64(&mut old, 16, size);
-                }
+                if mode == 0o100000 && size != 0 { put64(&mut old, 16, size); }
                 data = old;
             } else if mode == 0o040000 {
                 put64(&mut data, 16, u64at(&old, 16));
@@ -277,18 +258,8 @@ fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
             let end = size.checked_next_multiple_of(sector).ok_or(EIO)?;
             drop_mappings(tx, v, ino, end, u64::MAX)?;
         }
-        let mut at = tx
-            .trees
-            .fs
-            .items
-            .partition_point(|i| i.key < Key(ino, XATTR, 0));
-        while tx
-            .trees
-            .fs
-            .items
-            .get(at)
-            .is_some_and(|i| i.key.0 == ino && i.key.1 == XATTR)
-        {
+        let mut at = tx.trees.fs.items.partition_point(|i| i.key < Key(ino, XATTR, 0));
+        while tx.trees.fs.items.get(at).is_some_and(|i| i.key.0 == ino && i.key.1 == XATTR) {
             if log.pos(tx.trees.fs.items[at].key).is_err() {
                 tx.trees.fs.items.remove(at);
             } else {
@@ -297,37 +268,30 @@ fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
         }
         fixups.push(ino)?;
     }
-    names::replay(tx, log, &mut fixups)?;
+    Ok(fixups)
+}
+
+fn replay_items(tx: &mut Transaction, v: &Volume, log: &Tree, sector: u64) -> Result<()> {
     for i in log.items.iter() {
         if matches!(i.key.1, verity::DESC | verity::MERKLE) {
-            if ignored(log, i.key.0)? {
-                continue;
-            }
+            if ignored(log, i.key.0)? { continue; }
             let inode = tx.trees.fs.require(Key(i.key.0, INODE_ITEM, 0), 160)?;
             if verity::enabled(inode) {
-                if tx.trees.fs.pos(i.key).is_ok() {
-                    tx.trees.fs.take(i.key)?;
-                }
+                if tx.trees.fs.pos(i.key).is_ok() { tx.trees.fs.take(i.key)?; }
                 tx.trees.fs.add(i.key, Bytes::from_slice(&i.data)?)?;
             }
             continue;
         }
-        if !matches!(i.key.1, XATTR | FILE_EXTENT) || ignored(log, i.key.0)? {
-            continue;
-        }
+        if !matches!(i.key.1, XATTR | FILE_EXTENT) || ignored(log, i.key.0)? { continue; }
         tx.trees.fs.require(Key(i.key.0, INODE_ITEM, 0), 160)?;
         if i.key.1 == XATTR {
             let mut rest = &i.data[..];
             while !rest.is_empty() {
                 let (attr, value) = metadata::xrecord(rest)?;
-                if name::hash(attr) != i.key.2 {
-                    return Err(EIO);
-                }
+                if name::hash(attr) != i.key.2 { return Err(EIO); }
                 rest = &rest[30 + attr.len() + value.len()..];
             }
-            if tx.trees.fs.pos(i.key).is_ok() {
-                tx.trees.fs.take(i.key)?;
-            }
+            if tx.trees.fs.pos(i.key).is_ok() { tx.trees.fs.take(i.key)?; }
         } else {
             let e = Extent::parse(&i.data)?;
             if i.key.2 % sector != 0
@@ -336,12 +300,8 @@ fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
             {
                 return Err(EIO);
             }
-            let end = i
-                .key
-                .2
-                .checked_add(e.len)
-                .and_then(|n| n.checked_next_multiple_of(sector))
-                .ok_or(EIO)?;
+            let end = i.key.2.checked_add(e.len)
+                .and_then(|n| n.checked_next_multiple_of(sector)).ok_or(EIO)?;
             drop_mappings(tx, v, i.key.0, i.key.2, end)?;
             if e.kind != 0 && e.disk == 0 && u64at(&tx.disk.sb, 188) & (1 << 9) != 0 {
                 continue;
@@ -349,31 +309,23 @@ fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
         }
         tx.trees.fs.add(i.key, Bytes::from_slice(&i.data)?)?;
     }
-    for i in log
-        .items
-        .iter()
-        .filter(|i| i.key.1 == FILE_EXTENT && i.data[20] == 1)
-    {
+    Ok(())
+}
+
+fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
+    let sector = tx.disk.sector as u64;
+    let mut fixups = replay_inodes(tx, v, log, sector)?;
+    names::replay(tx, log, &mut fixups)?;
+    replay_items(tx, v, log, sector)?;
+    for i in log.items.iter().filter(|i| i.key.1 == FILE_EXTENT && i.data[20] == 1) {
         let e = Extent::parse(&i.data)?;
-        if e.disk == 0 || ignored(log, i.key.0)? {
-            continue;
-        }
+        if e.disk == 0 || ignored(log, i.key.0)? { continue; }
         let inode = tx.trees.fs.require(Key(i.key.0, INODE_ITEM, 0), 160)?;
-        if u64at(inode, 64) & 1 != 0 {
-            continue;
-        }
-        let (start, len) = if e.compression == 0 {
-            (e.disk + e.offset, e.len)
-        } else {
-            (e.disk, e.disk_len)
-        };
+        if u64at(inode, 64) & 1 != 0 { continue; }
+        let (start, len) = if e.compression == 0 { (e.disk + e.offset, e.len) } else { (e.disk, e.disk_len) };
         replay_sums(tx, log, start, len)?;
     }
-    for i in log
-        .items
-        .iter()
-        .filter(|i| i.key.1 == INODE_ITEM && u32at(&i.data, 40) != 0)
-    {
+    for i in log.items.iter().filter(|i| i.key.1 == INODE_ITEM && u32at(&i.data, 40) != 0) {
         let mut bytes = 0u64;
         for m in items(&tx.trees.fs, i.key.0, FILE_EXTENT) {
             let e = Extent::parse(&m.data)?;
@@ -386,8 +338,8 @@ fn replay(tx: &mut Transaction, v: &Volume, log: &Tree) -> Result<()> {
         if verity::enabled(inode) {
             let desc = verity::Descriptor::load(&tx.trees.fs, i.key.0, inode, tx.disk.sector)?;
             desc.check_storage(&tx.trees.fs, i.key.0)?;
-            let features = u64at(&tx.disk.sb, 180) | verity::FEATURE;
-            put64(&mut tx.disk.sb, 180, features);
+            let compat_ro = u64at(&tx.disk.sb, 180) | verity::FEATURE;
+            put64(&mut tx.disk.sb, 180, compat_ro);
         }
     }
     names::fix_links(tx, v, &mut fixups)

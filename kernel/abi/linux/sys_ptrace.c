@@ -56,270 +56,150 @@
  * calls those hooks.  Buffer sizes use the worst-case counts so the caller
  * never needs arch branches. */
 
+static int64_t ptrace_user_reg(int pid, void *addr, void *data, int write)
+{
+    if (!linux_arch_has_peekuser())
+        return -EIO;
+    unsigned long off = (unsigned long)addr;
+    if (off % sizeof(unsigned long) ||
+        off / sizeof(unsigned long) >= (unsigned long)linux_arch_regs_count())
+        return -EIO;
+    proc_debug_regs_t regs;
+    int ret = proc_debug_getregs(pid, &regs);
+    if (ret) return ret;
+    unsigned long buf[LINUX_ARCH_MAX_REGS];
+    linux_arch_regs_export(&regs, buf);
+    if (!write) return (int64_t)buf[off / sizeof(unsigned long)];
+    buf[off / sizeof(unsigned long)] = (unsigned long)data;
+    int imp = linux_arch_regs_import(&regs, buf);
+    return imp ? imp : proc_debug_setregs(pid, &regs);
+}
+
+static int64_t ptrace_xfer_regs(int pid, void *udst, int write, int fp)
+{
+    proc_debug_regs_t regs;
+    if (!fp) {
+        unsigned long buf[LINUX_ARCH_MAX_REGS];
+        size_t n = (size_t)linux_arch_regs_count() * sizeof(unsigned long);
+        if (write) {
+            if (copy_from_user(buf, udst, n) < 0) return -EFAULT;
+            int ret = proc_debug_getregs(pid, &regs);
+            if (ret) return ret;
+            ret = linux_arch_regs_import(&regs, buf);
+            return ret ? ret : proc_debug_setregs(pid, &regs);
+        }
+        int ret = proc_debug_getregs(pid, &regs);
+        if (ret) return ret;
+        linux_arch_regs_export(&regs, buf);
+        return copy_to_user(udst, buf, n) < 0 ? -EFAULT : 0;
+    }
+    unsigned long buf[LINUX_ARCH_MAX_FPREGS];
+    size_t n = (size_t)linux_arch_fpregs_count() * sizeof(unsigned long);
+    if (write) {
+        if (copy_from_user(buf, udst, n) < 0) return -EFAULT;
+        int ret = proc_debug_getregs(pid, &regs);
+        if (ret) return ret;
+        linux_arch_fpregs_import(&regs, buf);
+        return proc_debug_setregs(pid, &regs);
+    }
+    int ret = proc_debug_getregs(pid, &regs);
+    if (ret) return ret;
+    linux_arch_fpregs_export(&regs, buf);
+    return copy_to_user(udst, buf, n) < 0 ? -EFAULT : 0;
+}
+
+static int64_t ptrace_regset(int pid, void *addr, void *data, int write)
+{
+    struct { void *base; size_t len; } iov;
+    if (!data || copy_from_user(&iov, data, sizeof(iov)) < 0)
+        return -EFAULT;
+    int kind = (int)(long)addr;
+    if (kind != NT_PRSTATUS && kind != NT_FPREGSET)
+        return -EINVAL;
+    int fp = (kind == NT_FPREGSET);
+    size_t n = (size_t)(fp ? linux_arch_fpregs_count() : linux_arch_regs_count())
+               * sizeof(unsigned long);
+    if (iov.len < n)
+        return -EINVAL;
+    int64_t r = ptrace_xfer_regs(pid, iov.base, write, fp);
+    if (r || write)
+        return r;
+    iov.len = n;
+    return copy_to_user(data, &iov, sizeof(iov)) < 0 ? -EFAULT : 0;
+}
+
+static int64_t ptrace_setoptions(int pid, unsigned long opts)
+{
+    unsigned long known = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
+                          PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL;
+    if (opts & ~known)
+        return -EINVAL;
+    unsigned long mapped = 0;
+    if (opts & PTRACE_O_TRACESYSGOOD) mapped |= PT_DEBUG_FLAG_SYSGOOD;
+    if (opts & PTRACE_O_TRACEEXEC)    mapped |= PT_DEBUG_FLAG_TRACEEXEC;
+    if (opts & PTRACE_O_TRACEEXIT)    mapped |= PT_DEBUG_FLAG_TRACEEXIT;
+    if (opts & PTRACE_O_EXITKILL)     mapped |= PT_DEBUG_FLAG_EXITKILL;
+    return proc_debug_setoptions(pid, mapped);
+}
+
+static int64_t ptrace_siginfo(int pid, void *data, int write)
+{
+    if (!data) return -EIO;
+    arch_siginfo_t si;
+    if (!write) {
+        int ret = proc_debug_getsiginfo(pid, &si, sizeof(si));
+        if (ret) return ret;
+        return copy_to_user(data, &si, sizeof(si)) < 0 ? -EFAULT : 0;
+    }
+    if (copy_from_user(&si, data, sizeof(si)) < 0) return -EFAULT;
+    return proc_debug_setsiginfo(pid, &si, sizeof(si));
+}
+
+static int64_t ptrace_dispatch_regs(int request, int pid, void *addr, void *data)
+{
+    switch (request) {
+    case PTRACE_PEEKUSER:  return ptrace_user_reg(pid, addr, data, 0);
+    case PTRACE_POKEUSER:  return ptrace_user_reg(pid, addr, data, 1);
+    case PTRACE_GETREGS:   return data ? ptrace_xfer_regs(pid, data, 0, 0) : -EIO;
+    case PTRACE_SETREGS:   return data ? ptrace_xfer_regs(pid, data, 1, 0) : -EIO;
+    case PTRACE_GETFPREGS: return data ? ptrace_xfer_regs(pid, data, 0, 1) : -EIO;
+    case PTRACE_SETFPREGS: return data ? ptrace_xfer_regs(pid, data, 1, 1) : -EIO;
+    case PTRACE_SETOPTIONS:return ptrace_setoptions(pid, (unsigned long)data);
+    case PTRACE_GETEVENTMSG: {
+        if (!data) return -EIO;
+        long msg = 0;
+        int ret = proc_debug_geteventmsg(pid, &msg);
+        return ret ? ret : (copy_to_user(data, &msg, sizeof(msg)) < 0 ? -EFAULT : 0);
+    }
+    case PTRACE_GETSIGINFO: return ptrace_siginfo(pid, data, 0);
+    case PTRACE_SETSIGINFO: return ptrace_siginfo(pid, data, 1);
+    case PTRACE_GETREGSET:  return ptrace_regset(pid, addr, data, 0);
+    case PTRACE_SETREGSET:  return ptrace_regset(pid, addr, data, 1);
+    default:                return -EIO;
+    }
+}
+
 static int64_t ptrace_impl(int request, int pid, void *addr, void *data)
 {
     switch (request) {
-    case PTRACE_TRACEME:
-        return proc_debug_traceme();
-
+    case PTRACE_TRACEME: return proc_debug_traceme();
     case PTRACE_PEEKTEXT:
     case PTRACE_PEEKDATA: {
         long val = 0;
         int ret = proc_debug_peek_word(pid, (uintptr_t)addr, &val);
-        if (ret)
-            return ret;
-        return val;
+        return ret ? ret : val;
     }
-
     case PTRACE_POKETEXT:
-    case PTRACE_POKEDATA:
-        return proc_debug_poke_word(pid, (uintptr_t)addr, (long)data);
-
-    case PTRACE_PEEKUSER: {
-        if (!linux_arch_has_peekuser())
-            return -EIO;
-        unsigned long off = (unsigned long)addr;
-        if (off % sizeof(unsigned long) ||
-            off / sizeof(unsigned long) >= (unsigned long)linux_arch_regs_count())
-            return -EIO;
-        proc_debug_regs_t regs;
-        int ret = proc_debug_getregs(pid, &regs);
-        if (ret)
-            return ret;
-        unsigned long buf[LINUX_ARCH_MAX_REGS];
-        linux_arch_regs_export(&regs, buf);
-        return (int64_t)buf[off / sizeof(unsigned long)];
-    }
-
-    case PTRACE_POKEUSER: {
-        if (!linux_arch_has_peekuser())
-            return -EIO;
-        unsigned long off = (unsigned long)addr;
-        if (off % sizeof(unsigned long) ||
-            off / sizeof(unsigned long) >= (unsigned long)linux_arch_regs_count())
-            return -EIO;
-        proc_debug_regs_t regs;
-        int ret = proc_debug_getregs(pid, &regs);
-        if (ret)
-            return ret;
-        unsigned long buf[LINUX_ARCH_MAX_REGS];
-        linux_arch_regs_export(&regs, buf);
-        buf[off / sizeof(unsigned long)] = (unsigned long)data;
-        int imp = linux_arch_regs_import(&regs, buf);
-        if (imp)
-            return imp;
-        return proc_debug_setregs(pid, &regs);
-    }
-
-    case PTRACE_CONT:
-        return proc_debug_resume(pid, (int)(long)data,
-                                 PT_DEBUG_RESUME_CONT);
-
-    case PTRACE_SYSCALL:
-        return proc_debug_resume(pid, (int)(long)data,
-                                 PT_DEBUG_RESUME_SYSCALL);
-
-    case PTRACE_SINGLESTEP:
-        return proc_debug_singlestep(pid, (int)(long)data);
-
-    case PTRACE_KILL:
-        return proc_debug_kill(pid);
-
-    case PTRACE_ATTACH:
-        return proc_debug_attach(pid);
-
-    case PTRACE_SEIZE:
-        /* PTRACE_SEIZE attaches without stopping the tracee first. */
-        return proc_debug_seize(pid);
-
-    case PTRACE_INTERRUPT:
-        /* Request a stop from a running seized tracee. */
-        return proc_debug_interrupt(pid);
-
-    case PTRACE_DETACH:
-        return proc_debug_detach(pid, (int)(long)data);
-
-    case PTRACE_GETREGS: {
-        if (!data)
-            return -EIO;
-        proc_debug_regs_t regs;
-        int ret = proc_debug_getregs(pid, &regs);
-        if (ret)
-            return ret;
-        unsigned long buf[LINUX_ARCH_MAX_REGS];
-        linux_arch_regs_export(&regs, buf);
-        size_t n = (size_t)linux_arch_regs_count() * sizeof(unsigned long);
-        return copy_to_user(data, buf, n) < 0 ? -EFAULT : 0;
-    }
-
-    case PTRACE_SETREGS: {
-        if (!data)
-            return -EIO;
-        unsigned long buf[LINUX_ARCH_MAX_REGS];
-        size_t n = (size_t)linux_arch_regs_count() * sizeof(unsigned long);
-        if (copy_from_user(buf, data, n) < 0)
-            return -EFAULT;
-        /* Fetch first: the Linux register layout carries only a subset of
-         * the kernel register file (e.g. riscv64 omits sp/pstate); the
-         * untouched fields must survive the update. */
-        proc_debug_regs_t regs;
-        int ret = proc_debug_getregs(pid, &regs);
-        if (ret)
-            return ret;
-        ret = linux_arch_regs_import(&regs, buf);
-        if (ret)
-            return ret;
-        return proc_debug_setregs(pid, &regs);
-    }
-
-    case PTRACE_GETFPREGS: {
-        if (!data)
-            return -EIO;
-        proc_debug_regs_t regs;
-        int ret = proc_debug_getregs(pid, &regs);
-        if (ret)
-            return ret;
-        unsigned long buf[LINUX_ARCH_MAX_FPREGS];
-        linux_arch_fpregs_export(&regs, buf);
-        size_t n = (size_t)linux_arch_fpregs_count() * sizeof(unsigned long);
-        return copy_to_user(data, buf, n) < 0 ? -EFAULT : 0;
-    }
-
-    case PTRACE_SETFPREGS: {
-        if (!data)
-            return -EIO;
-        unsigned long buf[LINUX_ARCH_MAX_FPREGS];
-        size_t n = (size_t)linux_arch_fpregs_count() * sizeof(unsigned long);
-        if (copy_from_user(buf, data, n) < 0)
-            return -EFAULT;
-        proc_debug_regs_t regs;
-        int ret = proc_debug_getregs(pid, &regs);
-        if (ret)
-            return ret;
-        linux_arch_fpregs_import(&regs, buf);
-        return proc_debug_setregs(pid, &regs);
-    }
-
-    case PTRACE_SETOPTIONS: {
-        unsigned long opts = (unsigned long)data;
-        unsigned long known = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
-                              PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL;
-        unsigned long mapped = 0;
-        if (opts & PTRACE_O_TRACESYSGOOD)
-            mapped |= PT_DEBUG_FLAG_SYSGOOD;
-        if (opts & PTRACE_O_TRACEEXEC)
-            mapped |= PT_DEBUG_FLAG_TRACEEXEC;
-        if (opts & PTRACE_O_TRACEEXIT)
-            mapped |= PT_DEBUG_FLAG_TRACEEXIT;
-        if (opts & PTRACE_O_EXITKILL)
-            mapped |= PT_DEBUG_FLAG_EXITKILL;
-        if (opts & ~known)
-            return -EINVAL;
-        return proc_debug_setoptions(pid, mapped);
-    }
-
-    case PTRACE_GETEVENTMSG: {
-        if (!data)
-            return -EIO;
-        long msg = 0;
-        int ret = proc_debug_geteventmsg(pid, &msg);
-        if (ret)
-            return ret;
-        return copy_to_user(data, &msg, sizeof(msg)) < 0 ? -EFAULT : 0;
-    }
-
-    case PTRACE_GETSIGINFO:
-    case PTRACE_SETSIGINFO: {
-        arch_siginfo_t si;
-        if (request == PTRACE_GETSIGINFO) {
-            if (!data)
-                return -EIO;
-            int ret = proc_debug_getsiginfo(pid, &si, sizeof(si));
-            if (ret)
-                return ret;
-            return copy_to_user(data, &si, sizeof(si)) < 0 ? -EFAULT : 0;
-        }
-        if (!data)
-            return -EIO;
-        if (copy_from_user(&si, data, sizeof(si)) < 0)
-            return -EFAULT;
-        return proc_debug_setsiginfo(pid, &si, sizeof(si));
-    }
-
-    case PTRACE_GETREGSET:
-    case PTRACE_SETREGSET: {
-        struct {
-            void *base;
-            size_t len;
-        } iov;
-        if (!data || copy_from_user(&iov, data, sizeof(iov)) < 0)
-            return -EFAULT;
-        int kind = (int)(long)addr;
-        if (kind == NT_PRSTATUS) {
-            if (request == PTRACE_GETREGSET) {
-                size_t n = linux_arch_regs_count() * sizeof(unsigned long);
-                if (iov.len < n)
-                    return -EINVAL;
-                proc_debug_regs_t regs;
-                int ret = proc_debug_getregs(pid, &regs);
-                if (ret)
-                    return ret;
-                unsigned long buf[LINUX_ARCH_MAX_REGS];
-                linux_arch_regs_export(&regs, buf);
-                if (copy_to_user(iov.base, buf, n) < 0)
-                    return -EFAULT;
-                iov.len = n;
-                return copy_to_user(data, &iov, sizeof(iov)) < 0 ? -EFAULT : 0;
-            }
-            size_t n = linux_arch_regs_count() * sizeof(unsigned long);
-            if (iov.len < n)
-                return -EINVAL;
-            unsigned long buf[LINUX_ARCH_MAX_REGS];
-            if (copy_from_user(buf, iov.base, n) < 0)
-                return -EFAULT;
-            proc_debug_regs_t regs;
-            int ret = proc_debug_getregs(pid, &regs);
-            if (ret)
-                return ret;
-            ret = linux_arch_regs_import(&regs, buf);
-            if (ret)
-                return ret;
-            return proc_debug_setregs(pid, &regs);
-        }
-        if (kind == NT_FPREGSET) {
-            if (request == PTRACE_GETREGSET) {
-                size_t n = linux_arch_fpregs_count() * sizeof(unsigned long);
-                if (iov.len < n)
-                    return -EINVAL;
-                proc_debug_regs_t regs;
-                int ret = proc_debug_getregs(pid, &regs);
-                if (ret)
-                    return ret;
-                unsigned long buf[LINUX_ARCH_MAX_FPREGS];
-                linux_arch_fpregs_export(&regs, buf);
-                if (copy_to_user(iov.base, buf, n) < 0)
-                    return -EFAULT;
-                iov.len = n;
-                return copy_to_user(data, &iov, sizeof(iov)) < 0 ? -EFAULT : 0;
-            }
-            size_t n = linux_arch_fpregs_count() * sizeof(unsigned long);
-            if (iov.len < n)
-                return -EINVAL;
-            unsigned long buf[LINUX_ARCH_MAX_FPREGS];
-            if (copy_from_user(buf, iov.base, n) < 0)
-                return -EFAULT;
-            proc_debug_regs_t regs;
-            int ret = proc_debug_getregs(pid, &regs);
-            if (ret)
-                return ret;
-            linux_arch_fpregs_import(&regs, buf);
-            return proc_debug_setregs(pid, &regs);
-        }
-        return -EINVAL;
-    }
-
-    default:
-        return -EIO;
+    case PTRACE_POKEDATA:  return proc_debug_poke_word(pid, (uintptr_t)addr, (long)data);
+    case PTRACE_CONT:      return proc_debug_resume(pid, (int)(long)data, PT_DEBUG_RESUME_CONT);
+    case PTRACE_SYSCALL:   return proc_debug_resume(pid, (int)(long)data, PT_DEBUG_RESUME_SYSCALL);
+    case PTRACE_SINGLESTEP:return proc_debug_singlestep(pid, (int)(long)data);
+    case PTRACE_KILL:      return proc_debug_kill(pid);
+    case PTRACE_ATTACH:    return proc_debug_attach(pid);
+    case PTRACE_SEIZE:     return proc_debug_seize(pid);
+    case PTRACE_INTERRUPT: return proc_debug_interrupt(pid);
+    case PTRACE_DETACH:    return proc_debug_detach(pid, (int)(long)data);
+    default:               return ptrace_dispatch_regs(request, pid, addr, data);
     }
 }
 
