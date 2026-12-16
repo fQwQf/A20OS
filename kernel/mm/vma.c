@@ -542,7 +542,10 @@ void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail)
 
 void mm_seg_index_insert_vma(mm_struct_t *mm, mm_seg_t *vma)
 {
-    if (!mm || !vma || mm->seg_index_state != MM_SEG_INDEX_VALID)
+    if (!mm || !vma)
+        return;
+    mm_note_vma_flags(mm, vma->vm_flags);
+    if (mm->seg_index_state != MM_SEG_INDEX_VALID)
         return;
     mm_seg_t **slots = mm_seg_index_slots(mm);
     size_t pos = mm_seg_index_lower_bound(slots, mm->seg_index_count,
@@ -616,12 +619,15 @@ static void mm_seg_index_rebuild(mm_struct_t *mm)
     /* The list is already sorted by start, so walking it in order produces a
      * complete sorted index. Each entry owns a reference, so lookup never
      * follows an unpinned list link. */
+    uint8_t uc_flags = 0;
     size_t count = 0;
     for (mm_seg_t *v = mm->mmap; v; v = v->next) {
         if (count >= capacity)
             panic("mm_seg_index_rebuild: list changed during rebuild");
+        uc_flags |= mm_vma_usercopy_bits(v->vm_flags);
         slots[count++] = mm_seg_get(v);
     }
+    __atomic_store_n(&mm->usercopy_flags, uc_flags, __ATOMIC_RELEASE);
     mm->seg_index_count = count;
     __atomic_store_n(&mm->seg_index_hint, 0, __ATOMIC_RELAXED);
     mm->seg_index_state = MM_SEG_INDEX_VALID;
@@ -1044,6 +1050,7 @@ void mm_vma_flush_deferred(mm_struct_t *mm)
 }
 
 void mm_insert_vma(mm_struct_t *mm, mm_seg_t *newv) {
+    mm_note_vma_flags(mm, newv->vm_flags);
 #ifndef CONFIG_NOMMU
     if ((newv->vm_flags & VM_FILE) && newv->file_vnode) {
         mm_mappings_track(mm);

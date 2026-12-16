@@ -856,12 +856,19 @@ void mm_track_huge_mapping(mm_struct_t *mm)
 
 void mm_file_maps_adopt(mm_struct_t *mm)
 {
+    uint8_t uc_flags = 0;
+    bool tracked = false;
     for (mm_seg_t *vma = mm->mmap; vma; vma = vma->next) {
-        if ((vma->vm_flags & VM_FILE) && vma->file_vnode) {
+        uc_flags |= mm_vma_usercopy_bits(vma->vm_flags);
+        if (!tracked && (vma->vm_flags & VM_FILE) && vma->file_vnode) {
             mm_mappings_track(mm);
-            return;
+            tracked = true;
         }
     }
+    if (uc_flags)
+        __atomic_store_n(&mm->usercopy_flags,
+                         (uint8_t)(mm->usercopy_flags | uc_flags),
+                         __ATOMIC_RELEASE);
 }
 
 static void mm_mappings_untrack(mm_struct_t *mm)
@@ -1180,6 +1187,7 @@ static void mm_fork_init_child_locked(mm_struct_t *child,
     child->arch_ldt = NULL;
 #endif
     child->tlb_pending = 0;
+    child->usercopy_flags = 0;
     child->tlb_start = 0;
     child->tlb_end = 0;
     child->pt_retire = NULL;
@@ -1228,6 +1236,7 @@ static int mm_fork_clone_vmas_locked(mm_struct_t *child, mm_struct_t *parent,
         tail = &cv->next;
         prev = cv;
         child->total_vm += (cv->end - cv->start) / PAGE_SIZE;
+        mm_note_vma_flags(child, cv->vm_flags);
         if (build_index) {
             if (child->seg_index_count < MM_SEG_INDEX_CAPACITY) {
                 child->seg_index[child->seg_index_count++] = mm_seg_get(cv);

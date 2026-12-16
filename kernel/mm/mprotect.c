@@ -529,6 +529,9 @@ void a20_mprotect_flush_icache(uint32_t pfn)
 
 int mm_mprotect_locked(mm_struct_t *mm, vaddr_t addr, size_t len,
                            int prot) {
+    if (!(prot & PROT_READ) && (prot & (PROT_WRITE | PROT_EXEC)))
+        mm_note_vma_flags(mm, (prot & PROT_WRITE ? VM_WRITE : 0) |
+                              (prot & PROT_EXEC ? VM_EXEC : 0));
     return a20_mprotect_locked_rust(mm, addr, len, prot);
 }
 
@@ -537,7 +540,9 @@ int mm_mprotect(mm_struct_t *mm, vaddr_t addr, size_t len, int prot)
     if (!mm) return -EINVAL;
     int write_guard = 0;
 retry_mprotect:
-    if ((prot & PROT_WRITE) && !write_guard) {
+    if ((prot & PROT_WRITE) && !write_guard &&
+        (__atomic_load_n(&mm->usercopy_flags, __ATOMIC_ACQUIRE) &
+         MM_UC_HAS_SHARED_FILE)) {
         uint64_t check_flags = spin_lock_irqsave(&mm->lock);
         int needs_gate = mm_mprotect_needs_shared_write_locked(mm, addr, len,
                                                                prot);
@@ -552,6 +557,7 @@ retry_mprotect:
     mm_tlb_invalidate_begin(mm);
     uint64_t flags = spin_lock_irqsave(&mm->lock);
     if (!write_guard &&
+        (mm->usercopy_flags & MM_UC_HAS_SHARED_FILE) &&
         mm_mprotect_needs_shared_write_locked(mm, addr, len, prot)) {
         spin_unlock_irqrestore(&mm->lock, flags);
         mm_tlb_invalidate_finish(mm);

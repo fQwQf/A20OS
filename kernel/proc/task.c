@@ -919,7 +919,11 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
     task_t *a = (task_t *)caller;
     task_t *b = (task_t *)target;
     uint64_t cf = 0, tf = 0;
-    proc_lock_two_tasks(a, b, &cf, &tf);
+    int self_caller = (caller == proc_current());
+    if (self_caller)
+        tf = spin_lock_irqsave(&b->park_lock);
+    else
+        proc_lock_two_tasks(a, b, &cf, &tf);
     sec_cred_t *cc = task_cred_snapshot(caller);
     sec_cred_t *tc = task_cred_snapshot(target);
     int allowed = (cc && tc) &&
@@ -932,7 +936,10 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
           cc->v.fsuid == tc->v.uid &&
           cc->v.fsuid == tc->v.euid &&
           cc->v.fsuid == tc->v.suid));
-    proc_unlock_two_tasks(a, b, cf, tf);
+    if (self_caller)
+        spin_unlock_irqrestore(&b->park_lock, tf);
+    else
+        proc_unlock_two_tasks(a, b, cf, tf);
     return allowed;
 }
 
