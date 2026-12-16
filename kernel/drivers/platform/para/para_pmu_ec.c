@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * A20OS Para Platform Power, 0ms UPS, Staggered SATA, Hall Lid & Physical Presence driver.
+ * A20OS Para Platform Power, 0ms UPS, Type-C DP Alt-Mode, Staggered SATA, Hall Lid & Presence driver.
  *
- * Unifies the shared analog/power management blocks across Para Card, Para Box,
+ * Unifies the shared analog/power & Type-C Alt-Mode blocks across Para Card, Para Box,
  * Para Cube, Para Book Lite (A14), and Para Book (P15):
- *   - FUSB302B (@ I2C 0x22 / 0x23): USB-PD 20V contract readout
+ *   - FUSB302B (@ I2C 0x22 / 0x23): USB-PD 20V contract & VESA DP Alt-Mode (SVID 0xFF01) VDM
+ *   - HD3SS460 / VL171 (C3 Mux): 4-Lane eDP/DP 1.3 (Pin C, Para Line HDMI 4K60) or 2L DP + USB3 (Pin D)
  *   - BQ25798  (@ I2C 0x6B): 0ms seamless buck-boost UPS VBUS/VBAT/VSYS ADC
  *   - TMP1075  (@ I2C 0x48): chassis / Vapor-Chamber skin temperature
  *   - TPS25940L: 1,400ms staggered dual-SATA eFuse power-good supervision (Para Cube)
@@ -32,6 +33,10 @@
 #include "sys/usercopy.h"
 
 #define FUSB302_ADDR        0x22U
+#define FUSB302_REG_SW1     0x03U
+#define FUSB302_REG_STAT1A  0x3DU
+#define FUSB302_REG_STATUS0 0x40U
+
 #define BQ25798_ADDR        0x6BU
 #define TMP1075_ADDR        0x48U
 
@@ -40,9 +45,12 @@
 #define BQ25798_REG_VBAT    0x3BU
 #define BQ25798_REG_VSYS    0x3DU
 
+#define RK_GPIO_SWPORT_DRL  0x0000U
 #define RK_GPIO_EXT_PORT    0x0050U
 #define LID_GPIO_BIT        (1U << 3)
 #define PWRON_GPIO_BIT      (1U << 4)
+#define DP_AMSEL_GPIO_BIT   (1U << 5) /* U_SOC.D6 -> HD3SS460/VL171 AMSEL */
+#define DP_POL_GPIO_BIT     (1U << 6) /* U_SOC.K1 -> HD3SS460/VL171 POL */
 #define POLL_INTERVAL_MS    25U
 #define LID_DEBOUNCE_MS     30U
 
@@ -64,6 +72,20 @@ typedef struct para_pmu_priv {
     uint64_t                 last_pwron_tick;
     a20_para_pmu_telemetry_t telem;
 } para_pmu_priv_t;
+
+static void para_pmu_apply_dpmux_gpio(para_pmu_priv_t *p, uint8_t pin_mode, uint8_t cc_flipped)
+{
+    if (!p->gpio_mmio)
+        return;
+    /* Rockchip GPIO_SWPORT_DR_L uses HIWORD write-enable mask in bits [31:16] */
+    uint32_t mask = (DP_AMSEL_GPIO_BIT | DP_POL_GPIO_BIT) << 16;
+    uint32_t val = 0U;
+    if (pin_mode != PARA_DP_ALTMODE_USB3_ONLY)
+        val |= DP_AMSEL_GPIO_BIT;
+    if (cc_flipped)
+        val |= DP_POL_GPIO_BIT;
+    writel(mask | val, p->gpio_mmio + RK_GPIO_SWPORT_DRL);
+}
 
 static int para_i2c_read16_be(int bus, uint16_t addr, uint8_t reg, uint16_t *out)
 {
@@ -88,6 +110,23 @@ static void para_pmu_sample_i2c(para_pmu_priv_t *p)
             p->telem.vsys_mv = vsys;
         p->telem.ups_state = (stat0 & 0x01U) ? PARA_UPS_STATE_AC_ONLINE
                                              : PARA_UPS_STATE_BATTERY_HOLD;
+    }
+    /* FUSB302B C3 CC orientation & DP Alt-Mode (Para Line HDMI / USB-C 4K60 / Para Hub) tracking */
+    uint8_t f_reg = FUSB302_REG_STAT1A, f_stat1a = 0;
+    if (i2c_write_read(p->i2c_bus, FUSB302_ADDR, &f_reg, 1, &f_stat1a, 1) == 0) {
+        uint8_t togss = (f_stat1a >> 3) & 0x07U;
+        if (togss == 0x02U || togss == 0x06U) {
+            uint8_t flipped = 1U;
+            if (p->telem.c3_cc_flipped != flipped) {
+                p->telem.c3_cc_flipped = flipped;
+                para_pmu_apply_dpmux_gpio(p, p->telem.c3_dp_altmode, flipped);
+            }
+        } else if (togss == 0x01U || togss == 0x05U) {
+            if (p->telem.c3_cc_flipped != 0U) {
+                p->telem.c3_cc_flipped = 0U;
+                para_pmu_apply_dpmux_gpio(p, p->telem.c3_dp_altmode, 0U);
+            }
+        }
     }
     if (para_i2c_read16_be(p->i2c_bus, TMP1075_ADDR, 0x00U, &t_raw) == 0) {
         int16_t q = (int16_t)t_raw >> 4;
@@ -196,6 +235,21 @@ static int para_pmu_ioctl(device_t *dev, unsigned long req, void *arg)
         spin_unlock_irqrestore(&p->lock, flags);
         return copy_to_user(arg, &snap, sizeof(snap)) ? -EFAULT : 0;
     }
+    case PARA_PMU_IOCTL_SET_DP_ALTMODE: {
+        a20_para_dp_altmode_cfg_t cfg;
+        if (copy_from_user(&cfg, arg, sizeof(cfg)))
+            return -EFAULT;
+        if (cfg.pin_mode > PARA_DP_ALTMODE_PIN_C_4L_DP)
+            return -EINVAL;
+        uint64_t flags = spin_lock_irqsave(&p->lock);
+        p->telem.c3_dp_altmode = cfg.pin_mode;
+        p->telem.c3_cc_flipped = cfg.cc_flipped ? 1U : 0U;
+        p->telem.c3_partner_svid = (cfg.pin_mode == PARA_DP_ALTMODE_USB3_ONLY)
+                                     ? 0U : (cfg.svid ? cfg.svid : PARA_USB_PD_SVID_DISPLAYPORT);
+        para_pmu_apply_dpmux_gpio(p, p->telem.c3_dp_altmode, p->telem.c3_cc_flipped);
+        spin_unlock_irqrestore(&p->lock, flags);
+        return 0;
+    }
     case PARA_PMU_IOCTL_SIM_PRESENCE: {
         uint64_t flags = spin_lock_irqsave(&p->lock);
         p->presence_latched = true;
@@ -299,6 +353,9 @@ static int para_pmu_probe(device_t *dev)
     p->telem.sata_stagger_ms = 1400U;
     p->telem.sata_bay_pg_mask = 0x03U;
     p->telem.ec_leaf_online = 1U;
+    p->telem.c3_dp_altmode = PARA_DP_ALTMODE_PIN_C_4L_DP;
+    p->telem.c3_cc_flipped = 0U;
+    p->telem.c3_partner_svid = PARA_USB_PD_SVID_DISPLAYPORT;
 
     ret = device_add_execution_action(dev, para_pmu_stop_exec, para_pmu_release_exec, p);
     if (ret) {
@@ -318,7 +375,7 @@ static int para_pmu_probe(device_t *dev)
         return ret;
 
     klog_event(KLOG_INFO, "PARA-PMU",
-               "FUSB302B 20V PD + BQ25798 0ms UPS + AH1806 lid + SW_PWRON gate online\n");
+               "FUSB302B 20V PD + C3 DP Alt-Mode (SVID 0xFF01) + BQ25798 0ms UPS + SW_PWRON gate online\n");
     return 0;
 }
 

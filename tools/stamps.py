@@ -97,7 +97,7 @@ def submake(args: list[str]) -> int:
 def resolved_user_build_dir(user_build_dir: str) -> Path:
     """Resolve the user output directory exactly as the top-level Makefile does."""
     path = Path(user_build_dir)
-    return path if path.is_absolute() else REPO / path
+    return path if path.is_absolute() else (Path("..") / path if "=" in str(REPO) else REPO / path)
 
 
 @contextmanager

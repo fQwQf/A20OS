@@ -6295,7 +6295,7 @@ static uacpi_status exec_op(struct execution_context *ctx)
         }
 
         case UACPI_PARSE_OP_SWITCH_TO_NEXT_IF_EQUALS: {
-            uacpi_aml_op next_op, target_op;
+            uacpi_aml_op next_op = 0, target_op;
             uacpi_u32 cur_offset;
             uacpi_u8 op_length;
 

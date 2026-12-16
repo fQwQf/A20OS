@@ -1,17 +1,17 @@
 # Para 开源模块化硬件家族协同设计规范 (`A20OS × Para`)
 
-本文档记录 `A20OS` (`fQwQf/A20OS`) 与 `Para` 模块化计算家族 (`fQwQf/DATUM`) 的软硬件一体协同开发架构。所有板载芯片与物理形态（包含 `Para Card` `6.80 mm` 超薄 `-Z 0.50 mm` 微槽 `AIC8800D80`、`Para Hub` `RTL8156BG` 2.5GbE、`Para Box` 双网口与 `0ms` UPS、`Para Cube` `ASM1166` 错峰双 SATA 及两款笔记本五板互联架构）均获得 `A20OS` 原生驱动、用户态无线代理、异构集群 MCU EC 与 `16 MiB` QSPI NOR 独立救急系统的完整支持。
+本文档记录 `A20OS` (`fQwQf/A20OS`) 与 `Para` 模块化计算家族 (`fQwQf/DATUM`) 的软硬件一体协同开发架构。所有板载芯片与物理形态（包含 `Para Card` `6.80 mm` 四口零缺口全 `USB-C` 计算卡 `C3` `HD3SS460/VL171` `eDP 1.3 → DP Alt-Mode 4K60` 与 `-Z 0.50 mm` 微槽 `AIC8800D80`、`Para Line HDMI` 同色阳极铝壳 `4K60` 转接尾线、`Para Hub` `RTL8156BG` 2.5GbE、`Para Box` 双网口与 `0ms` UPS、`Para Cube` `ASM1166` 错峰双 SATA 及两款笔记本五板互联架构）均获得 `A20OS` 原生驱动、用户态无线代理、异构集群 MCU EC 与 `16 MiB` QSPI NOR 独立救急系统的完整支持。
 
 ## 1. 全系硬件拓扑与 A20OS 实例映射
 
 | 产品型号 | 主控 / 协同芯片 | A20OS 实例 (`instances/*.toml`) | 引导路径 | 关键新增驱动与服务 |
 | :--- | :--- | :--- | :--- | :--- |
-| `Para Card` (`6.80 mm` 五口计算卡) | `RK3572` (8 核) + `AIC8800D80` SDIO | `para-card-rescue` | `ParaBoot` Direct-FIT → `BOARD=para-rk` | `aic8800-sdio` + `/bin/aic8800d`、`usb-cdc-ncm` (`192.168.7.1`)、`sdhci`、`para-pmu-ec` |
-| `Para Box` (双网口迷你主机/软路由) | `RK3572` + 双网口 + `BQ25798` `0ms` UPS | `para-box-gateway` | `ParaBoot` Direct-FIT → `BOARD=para-rk` | `dwmac-rk` / `r8169`、`nvme`、`es8388-codec`、`para-pmu-ec` (`0ms` UPS) |
+| `Para Card` (`6.80 mm` 四口全 C 计算卡) | `RK3572` (8 核) + `HD3SS460/VL171` (`C3` DP Alt-Mode) + `AIC8800D80` SDIO | `para-card-rescue` | `ParaBoot` Direct-FIT → `BOARD=para-rk` | `aic8800-sdio` + `/bin/aic8800d`、`usb-cdc-ncm` (`192.168.7.1`)、`sdhci`、`para-pmu-ec` (`SVID 0xFF01` `C3` `4K60` DP Alt-Mode) |
+| `Para Box` (双网口迷你主机/软路由) | `RK3572` + 双网口 + `BQ25798` `0ms` UPS (`U_DPMUX/U_U3MUX` `DNP` 共板) | `para-box-gateway` | `ParaBoot` Direct-FIT → `BOARD=para-rk` | `dwmac-rk` / `r8169`、`nvme`、`es8388-codec`、`para-pmu-ec` (`0ms` UPS) |
 | `Para Cube` (桌面混闪 NAS/微型工作站) | `CIX P1 CD8180` (12 核 ARMv9) + `ASM1166` + `RTL8125BG` | `para-cube-nas` | `ParaBoot` UEFI/GOP → `BOARD=aarch64-efi MACHINE_PROFILE=para` | `ahci` (双 SATA `1.4s` 错峰)、`nvme`、`r8169` (2.5GbE)、`para-pmu-ec` |
 | `Para Book Lite` (`A14` 无风扇均热板轻薄本) | `RK3588` (8 核) + `RTL8852BE` + `STM32G431GBU6` EC | `para-book-lite` + `para-ec` | `ParaBoot` UEFI/GOP + `BOARD=para-ec` | `i2c-designware`、`i2c-hid`、`rtw89-pci`、`es8388-codec`、`43.0°C` 壳温 PL1 闭环 (`para.ec.ctrl`) |
 | `Para Book` (`P15` `15.3"` `120Hz` 主力本) | `CIX P1 CD8180` (12 核) + `WCN7850/RTL8852BE` + `STM32G431GBU6` EC | `para-book-pro` + `para-ec` | `ParaBoot` UEFI/GOP + `BOARD=para-ec` | `i2c-hid`、`nvme`、`es8388-codec`、`25 kHz` 双风扇 PWM 与 `USART2 SLIP` EC Leaf |
-| `Para Hub` (通用 `2.5G` 拓展坞配件) | `VL822-Q7` USB 3.2 + `RTL8156BG` 2.5GbE | 全系即插即用 | USB-C Host 自动枚举 | `xhci` / `xhci-platform`、`usb-hub`、`usb-cdc-ncm` (`CDC-NCM` 2.5GbE) |
+| `Para Hub` & `Para Line HDMI` (互连生态) | `VL822-Q7` + `RTL8156BG` 2.5GbE / `CS5265AN` (`GSV2201D`) `DP→HDMI 2.0b` | 全系即插即用 | USB-C Alt-Mode / Host 枚举 | `para-pmu-ec` (`Pin C` 4-Lane `4K60` / `Pin D` `2L DP + 5G USB3`)、`xhci`、`usb-cdc-ncm` |
 
 ## 2. 16 MiB QSPI NOR Flash 分区与自包含 Early DriverStore
 
