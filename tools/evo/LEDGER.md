@@ -91,13 +91,64 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 - Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` C-selector (`*_IMPL=c`) & Rust-selector (`ABI=both *_IMPL=rust`) kernel builds, plus `check-riscv64-bringup`, `check-aarch64-bringup` (soft-float `build-std=core` offline), `check-arm32-bringup`, `check-riscv32-bringup`, `check-loongarch64-bringup`, and negative fail-closed test (`ARCH=armv7m TASK_OBJECTS_IMPL=rust`) — **ALL PASS**.
 - Gate 2 (Runtime & Host Tests): `smoke-x86_64` (KVM real boot), `test_stamps_clean.py`, `test_usercopy_strings_host.py`, `test_a20_trim.py`, `test_pkg_make_dependencies.py`, `test_console_config.py` — **ALL PASS**.
 
+### Gen-2 (`evo/gen-2-kernel-hotpaths`, tag `gen-2`) — Kernel Hot-Paths, Driver `-O2`, & Top Monolith Refactors
+
+**Scope**: Runtime kernel hot-path optimization & structural complexity reduction across driver modules (`tools/mk/driver-modules.mk`, `kernel/drvmod/loader.c`), virtual memory (`kernel/mm/{vma,munmap,fault,vm_internal.h}`), VFS (`kernel/fs/vfs/{dcache.c,dcache_state.rs,stat_perm.c,mount_ops.c}`), FAT32 (`kernel/fs/diskfs/fat32/{fat32_vn,fat32_file}.c`), and sysfs (`kernel/fs/sysfs.c`), plus KVM runtime profiler/interleaved A/B harness (`tools/evo/bench_runtime.py`). All 45 `*_IMPL` C/Rust selectors preserved identically.
+
+**Key Architectural & Performance Changes**:
+1. **Driver module `-O2` codegen** (`42e26a9b`): Enabled `-O2 -fno-reorder-blocks-and-partition -fno-builtin` in `DRVMOD_CFLAGS` across all 28 `.a20drv` kernel driver modules (previously `-O0`), shrinking `virtio-blk.a20drv` by -22.5% (45,696 → 35,416 B) while passing `check-x86-drvmod-isa` (zero FP/SIMD).
+2. **Incremental VMA `seg_index` & hint locality** (`c3bb475c`, `eacae03a`): Added `mm_seg_index_grow_in_place()`, `mm_seg_index_insert_at()`, and `mm_seg_index_insert_after()` for VMA insert/split/middle-cut; preserved `seg_index_hint` across removals and alternate hits; deduplicated rebuild growth and slot lookup.
+3. **File-fault & FAT32 I/O hot-path** (`4799f7a3`, `cfd88f19`, `ad732b68`): Enabled resident-only non-exec fault-around (`create=0`, zero cold I/O amplification) while preserving single-page executable pin contracts; skipped redundant `arch_tlb_flush_local()` (`mov %cr3` VM-exit) on `x86_64` `0 -> V` file-fault PTE installs (Intel SDM Vol. 3A §4.10.2.3); zeroed only the unread tail `[r, len)` in `fat32_vn_readpage()`; switched contiguous FAT32 cluster runs to `bcache_read_bytes_batch()`.
+4. **VFS `time_meta` O(K_mnt) mount drop & low-contention `dcache` (C + Rust)** (`6c6c5d97`, `eacae03a`, `a9ddd8d8`): Added intrusive per-mount hash chains (`g_time_meta_mnt_hash[64]`) and splitmix64 avalanche hashing in `stat_perm.c` (eliminating 2,048-bucket scans on `umount`); added bucket-lock-only duplicate fast-path in `vfs_dcache_insert()`, `g_dcache_live_count` early exit & empty-group skip under `g_dcache_lock` in `vfs_dcache_invalidate_all()`, and improved `a20_dcache_hash_key` avalanche mixing in Rust (`kernel/fs/vfs/dcache_state.rs`).
+5. **Top-2 kernel monolith refactors** (`5dde99a4`, `b464de78`):
+   - `kernel/fs/sysfs.c`: Data-driven `g_sysfs_node_desc[]` + unified `sysfs_emit_dirent()` + lazy `sysfs_gpu_names()` + fixed `gpu_pub` refcount leak (`sysfs_lookup` CC **280 → 21**, file max CC **280 → 24**, functions >100 SLOC **3 → 0**, functions CC>25 **4 → 0**, verified **0 diff across 161 lines** of `/sys` tree/symlinks/values).
+   - `kernel/drvmod/loader.c`: Split #1 longest kernel function `drvmod_load_locked` (**586 → 79 SLOC**, CC **191 → 23**) into staged pipeline helpers with unified `drvmod_ctx_cleanup()`, eliminating 32 duplicated error-cleanup blocks and dropping `loader.c` below 1,000 SLOC (0 functions >100 SLOC, 0 functions CC>25).
+
+| Category | Metric | Gen-1 (`44b43eff` / `41edbed0`*) | Gen-2 (`e7e893ce`) | Delta / Speedup |
+| :--- | :--- | ---: | ---: | ---: |
+| **Complexity** | `kernel.sloc` | 450,272 | **450,261** | **-11 (BETTER)** |
+| (Strict Static | `kernel.files_over_1000_sloc` | 90 | **89** | **-1 (BETTER)** |
+| Gate vs `gen-1`) | `kernel.fn_over_100_sloc` | 272 | **268** | **-4 (BETTER)** |
+| | `kernel.fn_cc_over_25` | 542 | **536** | **-6 (BETTER)** |
+| | `kernel.max_fn_sloc` | 586 (`drvmod_load_locked`) | **500** | **-86 (-14.7%)** |
+| | `kernel.max_fn_cc` | 280 (`sysfs_lookup`) | **243** | **-37 (-13.2%)** |
+| | `build.impl_selector_count` | 45 | **45** | **100% preserved** |
+| **Footprint** | `x86_64` `kernel.elf` `.text` (`CONFIG_UBSAN=0`) | 5,583,106 B | **5,579,010 B** | **-4,096 B (-0.07%)** |
+| | `x86_64` `kernel.elf` `.rodata` / `.data` | 1,031,592 / 118,152 B | **1,008,448 / 118,152 B** | **-23,144 B (-2.24%) / 0 B** |
+| | `x86_64` `kernel.elf` `.bss` / `file_bytes` | 13,522,792 / 8,385,264 B | **13,588,328 / 8,362,184 B** | **+64 KiB / -23,080 B (-0.28%)** |
+| | `virtio-blk.a20drv` (`-O0` → `-O2`) | 45,696 B | **35,416 B** | **-10,280 B (-22.5%)** |
+| **KVM Runtime** | `exec_bench` wall / `exec_best_median` | 0.570 s / 1,155.7 µs | **0.418 s / 856.4 µs** | **1.37× / 1.35× faster** |
+| (Paired `A,B,B,A×2`, | `vfs_bench` wall / `mount_umount` p50 | 0.146 s / 31.5 µs | **0.114 s / 17.4 µs** | **1.28× / 1.81× faster** |
+| `SMP=4`, | `vfs_bench` `create` / `read` / `stat` mean | 41.0 / 26.4 / 7.42 µs | **26.4 / 16.9 / 5.90 µs** | **1.55× / 1.56× / 1.26×** |
+| `CONFIG_UBSAN=0`, | `mm_bench` wall / `virtio_blk_wait_ticks` | 0.085 s / 964.7k | **0.074 s / 514.0k** | **1.14× / -47%** |
+| 64/64 PASS) | `procfs_stress` wall / `virtio_blk_wait_ticks` | 0.126 s / 4.75M | **0.105 s / 2.20M** | **1.20× / -54%** |
+| | `vfs_bench` `vfs_time_meta_probes` | 34,764 | **6,374** | **-81.7% (5.45× fewer)** |
+| | `vfs_concurrency` `dcache` cont / wait_ticks | 672 / 9,106 | **104 / 1,360** | **-84.5% / 6.69× less wait** |
+| | `vma_lookup_steps` (`vfs_bench` / `mm_stress` / `futex`) | 62,057 / 134,819 / 21,350 | **38,695 / 107,270 / 12,532** | **-37.6% / -20.4% / -41.3%** |
+| | `SMP=4` KVM boot (isolated Gen-0 fixes vs raw `gen-1`) | 62–152 s+ (deadlock) | **~2.8 s** | **22×–54× faster** |
+
+*\*Runtime A/B baseline `A` (`build/evo-ab-g1`) is built at `41edbed0` (`gen-1` + the first 2 isolated Gen-0 boot/MSI-X bugfixes) so `A` boots in ~2.8 s without deadlock and measures Gen-2's kernel optimizations honestly. Saved at `tools/evo/baselines/gen-2-runtime-compare-x86_64.json`.*
+
+**Gate Evidence (all executed inside `tools/evo/docker-run.sh` 4c/6g)**:
+- Gate 0: `metrics.py --gate-strict` (0 regressions vs `gen-1`), `make check` (136 instances, 43 driver components, all host C/Rust suites), `check-docs`, `check-driver-dma-paths`, `check-x86-drvmod-isa` (28 `ET_REL` modules), `rustc --test kernel/fs/vfs/dcache_state.rs` (6/6) — **ALL PASS**.
+- Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` `VMA_IMPL=rust` + `VMA_IMPL=c` (`CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`), plus `check-{aarch64,riscv64,arm32,riscv32,loongarch64}-bringup` — **ALL PASS**.
+- Gate 2 (Behavior Equivalence): `smoke-x86_64` (2.5s), full 8-workload `CONFIG_UBSAN=1` KVM suite (zero UBSAN/panic), 161-line `/sys` tree/symlink/value + `/proc/modules` + `/proc/drivers` diff vs `gen-1` (**0 differences**), `vfs_concurrency` 20/20 consecutive stress PASS — **ALL PASS**.
+- Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`) — **64/64 PASS**.
+
 ---
 
-## 3. Known Pre-Existing Gen-0 Gaps (Isolated Registry)
+## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
-Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated generations:
+Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
 
+### Open Gen-0 Gaps
 1. **`make check-abi-boundary`**: Missing 4 PR #8 syscall annotations (`epoll_create`, `modify_ldt`, `ia32_set_thread_area`, `ia32_get_thread_area`).
 2. **`make check-stm32f103` (`stm32f103-xuanwu`)**: `instances/stm32f103-xuanwu.toml` omits `ABI=native`, defaulting to `ABI=both` on MCU; `kernel/proc/exit.c:241` references `linux_pidfd_notify_exit` and `.bss` overflows 64 KiB SRAM (verified 0-byte Make-variable diff between `gen-0` and `gen-1`).
 3. **`tools/mk/rust-user.mk:192`**: Passing `OPT=-O0` even to `make clean` trips `Rust user peer does not support USER_OPT='-O0'` (verified identical on `gen-0`).
 4. **`tests` submodule skew**: `tests` is pinned at `main` while `gen-0` is PR #8 (`feat/desktop-wine`), causing ~15 unrelated host tests in full `check-a20-tests` to skew against PR #8 configs.
+5. **`sched_stress` & `signal_bench` on `x86_64` `SMP=4`**: `sched_stress` fails `lock-split-diagnostics` (`errno=22`) and `signal_bench` exits `rc=163` during its `signalfd` phase (verified pre-existing on `gen-1`/`41edbed0`).
+
+### Isolated Gen-0 Bugfixes Resolved During Evolution
+1. **`8038bebf` (`virtio_blk.c:818`)**: Wrapped legacy `VIRTIO_MMIO_INTERRUPT_STATUS` gate inside `if (inst->vt.msix_vectors <= 0)` matching `virtio_net.c:1107` and VirtIO 1.1 §4.1.4.5 (fixed dropped MSI-X completions).
+2. **`41edbed0` (`kernel/main.c:459-540`)**: Flushed `boot_advance(BOOT_PHASE_DEVICES, BOOT_PHASE_READY)` and `klog_disk_mark_ready()` before spawning SMP `init_kthread`, eliminating CPU-0 (`IF=0`) vs AP FAT32/MSI-X 30s×N boot deadlocks (SMP=4 KVM boot 62–152s+ → ~2.8s).
+3. **`e7e893ce` (`kernel/fs/vfs/mount_ops.c:655`)**: Snapshotted `ns->mounts[]` and ran `a20_vfs_umount_plan()` atomically under a single `mntns_mount_table_lock()`, eliminating the O(N²) unlocked `vfs_mount_at(i)` mount-shift skip race (`-EINVAL` under concurrent `umount2`) and potential UAF window.
