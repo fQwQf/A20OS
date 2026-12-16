@@ -1898,6 +1898,10 @@ static int vfs_fcntl_setlk(vfile_t *vf, long arg, int owner_kind, uintptr_t owne
     return fs_locks_set(vf, &lk, owner_kind, owner, wait);
 }
 
+bool vfs_has_process_locks(void) {
+    return fs_locks_has_active();
+}
+
 void vfs_release_process_locks(int pid) {
     fs_locks_release_process(pid);
 }

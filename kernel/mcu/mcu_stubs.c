@@ -243,6 +243,9 @@ void fdtable_release_files(task_t *task) {
 void fdtable_close_all(task_t *task) {
     (void)task;
 }
+bool vfs_has_process_locks(void) {
+    return false;
+}
 void vfs_release_process_locks(int pid) {
     (void)pid;
 }
@@ -265,6 +268,9 @@ void a20_eventq_on_object_destroy(void *object, uint16_t object_type) {
 void fs_locks_release_file(vfile_t *vf, uintptr_t owner) {
     (void)vf;
     (void)owner;
+}
+bool fs_locks_has_active(void) {
+    return false;
 }
 void fs_locks_release_process(int pid) {
     (void)pid;

@@ -559,6 +559,11 @@ void fs_locks_release_native(void *owner, vfile_t *file)
         fs_lock_wake_waiters();
 }
 
+bool fs_locks_has_active(void)
+{
+    return __atomic_load_n(&g_file_lock_used, __ATOMIC_ACQUIRE) != 0;
+}
+
 void fs_locks_release_process(int pid)
 {
     /* Linearize an empty release at this acquire load. A concurrent new
