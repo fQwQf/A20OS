@@ -435,6 +435,13 @@ int a20_mprotect_demote_range(void *mm_ptr, uintptr_t addr, uintptr_t end)
  * subtrees. Returns bytes processed, or 0 when the caller must run its scalar
  * path (huge leaf, private-file COW check, or arch dirty harvest). */
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+static inline void mprotect_refresh_absent_meta(pte_t *table, pt_meta_t *meta,
+                                                int idx, pte_t ptef)
+{
+    if (meta && MM_ST_GET_CLASS(meta->cls[idx]) != MM_ST_INVALID)
+        (void)mm_pt_refresh_leaf_prot(table, idx, ptef);
+}
+
 static int mprotect_update_leaf_entry(pte_t *table, int idx, pte_t entry,
                                       pte_t ptef, int check_anon_cow)
 {
@@ -504,8 +511,7 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
         int idx = arch_pt_vpn(cur, 0);
         pte_t entry = table[idx];
         if (!(entry & PTE_V)) {
-            if (meta && MM_ST_GET_CLASS(meta->cls[idx]) != MM_ST_INVALID)
-                (void)mm_pt_refresh_leaf_prot(table, idx, (pte_t)ptef);
+            mprotect_refresh_absent_meta(table, meta, idx, (pte_t)ptef);
             continue;
         }
         if (need_scalar)

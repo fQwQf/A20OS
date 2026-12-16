@@ -253,6 +253,24 @@ void proc_runq_remove_locked(task_t *t);
 task_t *proc_runq_pick_local(void);
 void sched_reap_zombies(void);
 
+#define SCHED_EEVDF_NICE0_LOAD 1024UL
+#if CONFIG_NR_CPUS >= 32
+#define SCHED_CPU_MASK_ALL (~0U)
+#else
+#define SCHED_CPU_MASK_ALL ((1U << CONFIG_NR_CPUS) - 1U)
+#endif
+extern unsigned sched_zombies_pending;
+int proc_sched_cpu_need_resched(unsigned cpu);
+void proc_sched_suspend_current(void);
+int proc_sched_dl_admit(unsigned cpu, uint32_t bw);
+void proc_sched_dl_uncharge(unsigned cpu, uint32_t bw);
+uint32_t proc_sched_dl_bw_units(uint64_t runtime, uint64_t period);
+void proc_sched_dl_throttle_clear_locked(task_t *t);
+int proc_sched_runq_detach_locked(task_t *t);
+void proc_sched_note_migration(void);
+void proc_sched_rr_policy_switch_locked(task_t *t, int new_policy);
+void proc_sched_eevdf_reset_deadline(task_t *t);
+
 typedef struct proc_sched_diag {
     unsigned long runqueue_migrations;
     unsigned long runqueue_local_picks;

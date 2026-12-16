@@ -352,6 +352,29 @@ static inline seg_src_t seg_from_fd(int fd, long offset) {
  * ELF BSS semantics even when the backing file contains unrelated data there.
  * Remaining BSS pages are anonymous demand mappings.
  */
+static int elf_map_fd_vma(mm_struct_t *mm, vaddr_t start, size_t len,
+                          int prot, int fd, uint64_t file_page_offset)
+{
+    vaddr_t mapped;
+    if (!__atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE)) {
+        vfile_t *file = vfs_get_file_ref(fd);
+        if (!file)
+            return -EBADF;
+        uint64_t lf = spin_lock_irqsave(&mm->lock);
+        mapped = mm_mmap_file_locked(mm, start, len, prot,
+                                     MAP_PRIVATE | MAP_FIXED, file,
+                                     file_page_offset);
+        spin_unlock_irqrestore(&mm->lock, lf);
+        mm_vma_flush_deferred(mm);
+        if (mm_addr_is_error(mapped))
+            vfs_put_file(file);
+    } else {
+        mapped = mm_mmap_file(mm, start, len, prot, MAP_PRIVATE | MAP_FIXED,
+                              fd, file_page_offset);
+    }
+    return mm_addr_is_error(mapped) ? mm_addr_error(mapped) : 0;
+}
+
 static int map_fd_segment_lazy(mm_struct_t *mm, pt_root_t *pgdir,
                                vaddr_t va, uint64_t memsz,
                                int fd, uint64_t file_offset,
@@ -385,26 +408,10 @@ static int map_fd_segment_lazy(mm_struct_t *mm, pt_root_t *pgdir,
     }
 
     if (file_map_end > start) {
-        vaddr_t mapped;
-        if (!__atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE)) {
-            vfile_t *file = vfs_get_file_ref(fd);
-            if (!file)
-                return -EBADF;
-            uint64_t lf = spin_lock_irqsave(&mm->lock);
-            mapped = mm_mmap_file_locked(mm, start, file_map_end - start,
-                                         prot, MAP_PRIVATE | MAP_FIXED, file,
-                                         file_page_offset);
-            spin_unlock_irqrestore(&mm->lock, lf);
-            mm_vma_flush_deferred(mm);
-            if (mm_addr_is_error(mapped))
-                vfs_put_file(file);
-        } else {
-            mapped = mm_mmap_file(mm, start, file_map_end - start,
-                                  prot, MAP_PRIVATE | MAP_FIXED, fd,
-                                  file_page_offset);
-        }
-        if (mm_addr_is_error(mapped))
-            return mm_addr_error(mapped);
+        int mr = elf_map_fd_vma(mm, start, file_map_end - start, prot, fd,
+                                file_page_offset);
+        if (mr < 0)
+            return mr;
         /*
          * ppc64le pSeries delivers instruction storage faults to the external
          * vector with SRR0 clobbered to the trap-entry address, so a code page

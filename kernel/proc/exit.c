@@ -573,6 +573,25 @@ static void exit_wake_parents_locked(task_t *p1, task_t *p2,
         proc_wake_child_waiters_collect_locked(p2, remote, prio);
 }
 
+static void exit_finish_group_cleanup(task_exit_context_t *ctx,
+                                      task_t *group_leader)
+{
+    vfs_release_process_locks(proc_task_tgid(group_leader));
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+#ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
+    hyp_bridge_release_group(&ctx->hyp_drop);
+#endif
+#endif
+    if (ctx->parent || ctx->completed_parent) {
+        uint64_t g_remote = 0, g_prio = 0;
+        uint64_t lf = spin_lock_irqsave(&tasklist_lock);
+        exit_wake_parents_locked(ctx->parent, ctx->completed_parent,
+                                 &g_remote, &g_prio);
+        spin_unlock_irqrestore(&tasklist_lock, lf);
+        proc_flush_remote_kicks(g_remote, g_prio);
+    }
+}
+
 static void exit_parent_bookkeeping(void *opaque)
 {
     task_exit_context_t *ctx = exit_ctx(opaque);
@@ -634,22 +653,8 @@ static void exit_parent_bookkeeping(void *opaque)
         proc_sched_note_zombie();
     proc_flush_remote_kicks(remote_cpus, priority_cpus);
 
-    if (need_deferred_cleanup) {
-        vfs_release_process_locks(proc_task_tgid(group_leader));
-#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
-#ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
-        hyp_bridge_release_group(&ctx->hyp_drop);
-#endif
-#endif
-        if (ctx->parent || ctx->completed_parent) {
-            uint64_t g_remote = 0, g_prio = 0;
-            lf = spin_lock_irqsave(&tasklist_lock);
-            exit_wake_parents_locked(ctx->parent, ctx->completed_parent,
-                                     &g_remote, &g_prio);
-            spin_unlock_irqrestore(&tasklist_lock, lf);
-            proc_flush_remote_kicks(g_remote, g_prio);
-        }
-    }
+    if (need_deferred_cleanup)
+        exit_finish_group_cleanup(ctx, group_leader);
     ktrace_exit("[EXIT] pid=%d: zombie, auto_reap=%d ctid=%p\n",
                 t->pid, ctx->auto_reap, (void *)ctx->clear_tid);
 #ifndef PROC_GROUP_EXIT_NOTIFY_ENABLED
