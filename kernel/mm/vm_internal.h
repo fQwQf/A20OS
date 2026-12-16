@@ -10,6 +10,7 @@
  */
 
 void vma_release_file(mm_seg_t *vma);
+void mm_arch_context_set(mm_struct_t *mm, uint32_t asid);
 void vma_release_ipc(mm_seg_t *vma);
 void vma_release(mm_seg_t *vma);
 int  vma_ref_file(mm_seg_t *vma);
