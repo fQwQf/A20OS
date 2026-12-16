@@ -67,6 +67,7 @@ static int g_dcache_hash[VFS_DCACHE_HASH_SIZE] = {
 };
 static int g_dcache_free_list;
 static int g_dcache_free_count;
+static int g_dcache_live_count;
 static int g_dcache_lru_head;
 static int g_dcache_lru_tail;
 static int g_dcache_initialized;
@@ -109,17 +110,9 @@ static void dcache_init_locked(void)
                     VFS_DCACHE_HASH_SIZE, &g_dcache_free_list,
                     &g_dcache_free_count, &g_dcache_lru_head,
                     &g_dcache_lru_tail);
+    g_dcache_live_count = 0;
     lock_counters_register(&g_dcache_lock, "dcache");
     __atomic_store_n(&g_dcache_initialized, 1, __ATOMIC_RELEASE);
-}
-
-static inline void dcache_ensure_initialized(void)
-{
-    if (__atomic_load_n(&g_dcache_initialized, __ATOMIC_ACQUIRE))
-        return;
-    uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
-    dcache_init_locked();
-    spin_unlock_irqrestore(&g_dcache_lock, flags);
 }
 
 static void dcache_lru_remove(int slot)
@@ -167,6 +160,7 @@ static int dcache_alloc_slot(vnode_t **old_vn)
         }
         *old_vn = e->vn;
         dcache_unlink_hash(victim, h);
+        g_dcache_live_count--;
         dcache_lru_remove(victim);
         dcache_bucket_unlock_irqrestore(h, bf);
         return victim;
@@ -272,6 +266,7 @@ void vfs_dcache_insert(vnode_t *dir, const char *name, vnode_t *vn)
     e->lru_prev = -1;
     bf = dcache_bucket_lock_irqsave(h);
     dcache_link_hash(slot, h);
+    g_dcache_live_count++;
     dcache_lru_insert_front(slot);
     vnode_get(vn);
     dcache_bucket_unlock_irqrestore(h, bf);
@@ -285,11 +280,13 @@ void vfs_dcache_invalidate(vnode_t *dir, const char *name)
 {
     if (!dir || !name) return;
     uint32_t h = dcache_hash_key(dir->mnt, dir->ino, name);
-    if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) < 0)
-        return;
 
     uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
     dcache_init_locked();
+    if (g_dcache_hash[h] < 0) {
+        spin_unlock_irqrestore(&g_dcache_lock, flags);
+        return;
+    }
     uint64_t bf = dcache_bucket_lock_irqsave(h);
     int i = a20_dcache_match(g_dcache, g_dcache_hash, h,
                              (uintptr_t)dir->mnt, dir->ino, name);
@@ -297,6 +294,7 @@ void vfs_dcache_invalidate(vnode_t *dir, const char *name)
         vfs_dcache_entry_t *e = &g_dcache[i];
         vnode_t *vn = e->vn;
         dcache_unlink_hash(i, h);
+        g_dcache_live_count--;
         dcache_lru_remove(i);
         e->used = 0;
         e->mnt = NULL;
@@ -304,10 +302,7 @@ void vfs_dcache_invalidate(vnode_t *dir, const char *name)
         e->name[0] = '\0';
         e->vn = NULL;
         e->accessed = 0;
-        e->hash_next = -1;
-        e->hash_prev = -1;
-        e->lru_next = -1;
-        e->lru_prev = -1;
+        e->hash_next = e->hash_prev = e->lru_next = e->lru_prev = -1;
         a20_dcache_free_push(g_dcache, &g_dcache_free_list,
                              &g_dcache_free_count, i);
         dcache_bucket_unlock_irqrestore(h, bf);
@@ -361,42 +356,47 @@ static void dcache_drop_chain(unsigned h)
 void vfs_dcache_invalidate_all(void)
 {
     /*
-     * Retire one bucket at a time.  Collecting the whole table first meant
-     * every VFS_DCACHE_BUCKET_LOCKS lock was held, with interrupts disabled,
-     * across all the acquisitions and a VFS_DCACHE_MAX-entry scan, so an
-     * interrupt that reached any lookup spun on a lock its own interrupted
-     * context was holding.  Emptying a bucket and releasing it before moving
-     * on bounds the masked region to a single bucket, and an entry linked
-     * after its bucket has been emptied is a cache entry created during the
-     * invalidation, which is exactly as valid as one that survived it.
+     * Retire one non-empty bucket group at a time under g_dcache_lock so
+     * dcache_drop_chain() stays strictly serialized against concurrent
+     * inserts/evictions while bounding each IRQ-masked region to a single
+     * bucket lock. Empty groups are skipped under g_dcache_lock without
+     * acquiring bucket locks, and the loop exits early once live_count == 0.
      */
     mutex_lock(&g_dcache_invalidate_lock);
-    dcache_ensure_initialized();
-    for (unsigned b = 0; b < VFS_DCACHE_BUCKET_LOCKS; b++) {
-        int any = 0;
-        for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
-             h += VFS_DCACHE_BUCKET_LOCKS) {
-            if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) >= 0) {
-                any = 1;
-                break;
+    unsigned b = 0;
+    while (b < VFS_DCACHE_BUCKET_LOCKS) {
+        uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
+        dcache_init_locked();
+        while (b < VFS_DCACHE_BUCKET_LOCKS && g_dcache_live_count > 0) {
+            int any = 0;
+            for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
+                 h += VFS_DCACHE_BUCKET_LOCKS) {
+                if (g_dcache_hash[h] >= 0) {
+                    any = 1;
+                    break;
+                }
             }
+            if (!any) {
+                b++;
+                continue;
+            }
+            uint64_t bf = spin_lock_irqsave(&g_dcache_bucket_locks[b]);
+            unsigned before = g_dcache_retire_count;
+            for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
+                 h += VFS_DCACHE_BUCKET_LOCKS) {
+                if (g_dcache_hash[h] >= 0)
+                    dcache_drop_chain(h);
+            }
+            g_dcache_live_count -= (int)(g_dcache_retire_count - before);
+            spin_unlock_irqrestore(&g_dcache_bucket_locks[b], bf);
+            b++;
+            break;
         }
-        if (!any)
-            continue;
-
-        uint64_t bf = spin_lock_irqsave(&g_dcache_bucket_locks[b]);
-        for (unsigned h = b; h < VFS_DCACHE_HASH_SIZE;
-             h += VFS_DCACHE_BUCKET_LOCKS) {
-            if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_RELAXED) >= 0)
-                dcache_drop_chain(h);
-        }
-        spin_unlock_irqrestore(&g_dcache_bucket_locks[b], bf);
-
-        /* vnode_put() must not run under the cache locks, and both are
-         * released above, so this is the one point where a reference can be
-         * dropped with interrupts back on -- and with the invalidate lock
-         * sleepable, so a release path that blocks is legal here. */
-        dcache_retire_drain();
+        if (g_dcache_live_count == 0)
+            b = VFS_DCACHE_BUCKET_LOCKS;
+        spin_unlock_irqrestore(&g_dcache_lock, flags);
+        if (g_dcache_retire_count)
+            dcache_retire_drain();
     }
     mutex_unlock(&g_dcache_invalidate_lock);
 }
