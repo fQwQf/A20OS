@@ -8,7 +8,9 @@ extern void riscv_iommu_early_probe(void);
 #include "core/smp.h"
 #include "core/stdio.h"
 #include "core/timer.h"
+#include "boot/context.h"
 #include "firmware.h"
+#include "firmware/devicetree.h"
 
 /* The PLIC body is shared: see kernel/drivers/irqchip/plic.c.  QEMU virt and
  * every physical RISC-V board program the same controller and differ only in
@@ -187,9 +189,61 @@ static void rv64_enumerate_devices(void) {
     virtio_mmio_enumerate((VIRTIO_BASE - PAGE_OFFSET), 8, 1);
 }
 
+static int rv64_dt_find_compatible(const fw_node_t *node, const char *id,
+                                   unsigned depth, fw_node_t *out) {
+    if (fw_node_available(node) == 1 && fw_node_match_id(node, id) == 1) {
+        *out = *node;
+        return 1;
+    }
+    if (depth >= 64)
+        return 0;
+    fw_node_t child, previous;
+    int have_previous = 0;
+    while (fw_node_next_child(node, have_previous ? &previous : NULL,
+                              &child) == 0) {
+        previous = child;
+        have_previous = 1;
+        if (rv64_dt_find_compatible(&child, id, depth + 1, out))
+            return 1;
+    }
+    return 0;
+}
+
+/* A DT-described machine publishes its PCI host bridge; probing the QEMU ECAM
+ * address on a machine that has none would touch unmapped MMIO. */
+static int rv64_enumerate_dt_pci(void) {
+    const boot_context_t *boot = boot_context_get();
+    fw_dt_t tree;
+    fw_node_t root, host;
+    fw_resource_t ecam;
+    uint32_t buses[2];
+    if (!boot || !boot->fdt ||
+        fw_dt_init(&tree, boot->fdt, boot->fdt_available) ||
+        fw_dt_root(&tree, &root) ||
+        !rv64_dt_find_compatible(&root, "pci-host-ecam-generic", 0, &host) ||
+        fw_node_resource(&host, 0, &ecam) ||
+        ecam.type != FW_RESOURCE_MEMORY ||
+        fw_node_read_u32_array(&host, "bus-range", buses, 2) ||
+        buses[0] != 0 || buses[1] > 255 ||
+        ecam.size < ((uint64_t)buses[1] + 1) * (1ULL << 20) ||
+        ecam.address > (uint64_t)-1 - PAGE_OFFSET)
+        return 0;
+    pci_enumerate((uintptr_t)(PAGE_OFFSET + ecam.address), 0,
+                  (int)buses[1] + 1);
+    return 1;
+}
+
 static void rv64_enumerate_buses(void) {
-    pci_enumerate(PCIE_ECAM_BASE, 0, 1);
-    riscv_iommu_early_probe();
+    const boot_context_t *boot = boot_context_get();
+    int pci_found = 0;
+    if (boot && boot->fdt) {
+        pci_found = rv64_enumerate_dt_pci();
+    } else {
+        pci_enumerate(PCIE_ECAM_BASE, 0, 1);
+        pci_found = 1;
+    }
+    if (pci_found)
+        riscv_iommu_early_probe();
 }
 
 void board_configure_devices(void);
