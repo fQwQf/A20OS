@@ -13,6 +13,9 @@
 
 #define RAMFS_MAX_INODES       4096
 #define RAMFS_MAX_DIR_ENTRIES   256
+#define RAMFS_INUM_HASH_BITS     10
+#define RAMFS_INUM_HASH_SIZE   (1U << RAMFS_INUM_HASH_BITS)
+#define RAMFS_INUM_HASH_MASK   (RAMFS_INUM_HASH_SIZE - 1U)
 
 /* Regular files are stored as a growable array of fixed-size chunks so file
  * size is bounded only by available memory, not by the largest single
@@ -26,6 +29,10 @@ typedef struct ramfs_inode {
     int type;
     int ref_count;
     int nlink;
+    int inum_hash_next;
+    int inum_hash_prev;
+    int free_next;
+    vnode_t *cached_vn;
     size_t size;
     char *data;
     size_t capacity;
@@ -44,10 +51,13 @@ typedef struct ramfs_inode {
 
 typedef struct {
     int inum;
+    uint32_t name_hash;
     char name[MAX_NAME_LEN];
 } ramfs_dir_entry_t;
 
 static ramfs_inode_t g_inode_table[RAMFS_MAX_INODES];
+static int g_inum_hash[RAMFS_INUM_HASH_SIZE];
+static int g_inode_free_head = -1;
 static int g_next_inum = 1;
 static int g_ramfs_ready = 0;
 /*
@@ -57,58 +67,76 @@ static int g_ramfs_ready = 0;
  */
 static mutex_t g_ramfs_meta_lock = MUTEX_INIT;
 
-/*
- * Vnode cache: open(2)/shm_open(2) of the same ramfs inode must return the
- * same vnode, otherwise each open gets its own page cache and MAP_SHARED
- * writes (e.g. the wlroots XKB keymap file) are invisible to a second open
- * made before background writeback runs.  Guarded by g_ramfs_meta_lock; the
- * cache itself holds no reference, entries are removed when the vnode dies.
- */
-typedef struct ramfs_vnode_cache {
-    uint64_t inum;
-    vnode_t *vn;
-    struct ramfs_vnode_cache *next;
-} ramfs_vnode_cache_t;
-
-static ramfs_vnode_cache_t *g_ramfs_vnode_cache;
-
-static vnode_t *ramfs_vnode_cache_get_locked(uint64_t inum)
+static inline uint32_t ramfs_inum_bucket(int inum)
 {
-    for (ramfs_vnode_cache_t *e = g_ramfs_vnode_cache; e; e = e->next) {
-        if (e->inum == inum && vnode_get_unless_zero(e->vn)) {
-            return e->vn;
-        }
+    return (((uint32_t)inum * 2654435761u) >> (32 - RAMFS_INUM_HASH_BITS)) &
+           RAMFS_INUM_HASH_MASK;
+}
+
+static inline uint32_t ramfs_name_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
     }
+    return h;
+}
+
+static void ramfs_inum_hash_insert_locked(int idx)
+{
+    ramfs_inode_t *inode = &g_inode_table[idx];
+    uint32_t b = ramfs_inum_bucket(inode->inum);
+    int head = g_inum_hash[b];
+    inode->inum_hash_prev = -1;
+    inode->inum_hash_next = head;
+    if (head >= 0)
+        g_inode_table[head].inum_hash_prev = idx;
+    g_inum_hash[b] = idx;
+}
+
+static void ramfs_inum_hash_remove_locked(int idx)
+{
+    ramfs_inode_t *inode = &g_inode_table[idx];
+    int prev = inode->inum_hash_prev;
+    int next = inode->inum_hash_next;
+    if (prev >= 0)
+        g_inode_table[prev].inum_hash_next = next;
+    else {
+        uint32_t b = ramfs_inum_bucket(inode->inum);
+        if (g_inum_hash[b] == idx)
+            g_inum_hash[b] = next;
+    }
+    if (next >= 0)
+        g_inode_table[next].inum_hash_prev = prev;
+    inode->inum_hash_prev = -1;
+    inode->inum_hash_next = -1;
+}
+
+/*
+ * Vnode cache: open(2)/shm_open(2) of the same ramfs inode returns the same
+ * live vnode via inode->cached_vn (guarded by g_ramfs_meta_lock, holding no
+ * reference).  Removing the external linked list avoids per-vnode heap churn
+ * and O(N) lookups.
+ */
+static vnode_t *ramfs_vnode_cache_get_locked(ramfs_inode_t *inode)
+{
+    vnode_t *vn = inode ? inode->cached_vn : NULL;
+    if (vn && vnode_get_unless_zero(vn))
+        return vn;
     return NULL;
 }
 
-static void ramfs_vnode_cache_put_locked(vnode_t *vn)
+static void ramfs_vnode_cache_put_locked(ramfs_inode_t *inode, vnode_t *vn)
 {
-    if (!vn)
-        return;
-    ramfs_vnode_cache_t **pp = &g_ramfs_vnode_cache;
-    while (*pp) {
-        if ((*pp)->vn == vn) {
-            ramfs_vnode_cache_t *dead = *pp;
-            *pp = dead->next;
-            kfree(dead);
-            return;
-        }
-        pp = &(*pp)->next;
-    }
+    if (inode && vn && inode->cached_vn == vn)
+        inode->cached_vn = NULL;
 }
 
-static vnode_t *ramfs_vnode_cache_add_locked(vnode_t *vn)
+static vnode_t *ramfs_vnode_cache_add_locked(ramfs_inode_t *inode, vnode_t *vn)
 {
-    if (!vn)
-        return NULL;
-    ramfs_vnode_cache_t *e = kmalloc(sizeof(*e));
-    if (!e)
-        return NULL;
-    e->inum = vn->ino;
-    e->vn = vn;
-    e->next = g_ramfs_vnode_cache;
-    g_ramfs_vnode_cache = e;
+    if (inode && vn)
+        inode->cached_vn = vn;
     return vn;
 }
 
@@ -215,7 +243,8 @@ static void ramfs_free_chunks(ramfs_inode_t *inode)
 }
 
 static ramfs_inode_t *ramfs_find_inode_by_inum(int inum) {
-    for (int i = 0; i < RAMFS_MAX_INODES; i++) {
+    uint32_t b = ramfs_inum_bucket(inum);
+    for (int i = g_inum_hash[b]; i >= 0; i = g_inode_table[i].inum_hash_next) {
         if (g_inode_table[i].ref_count > 0 && g_inode_table[i].inum == inum)
             return &g_inode_table[i];
     }
@@ -223,34 +252,45 @@ static ramfs_inode_t *ramfs_find_inode_by_inum(int inum) {
 }
 
 static ramfs_inode_t *ramfs_alloc_inode(int type) {
-    for (int i = 0; i < RAMFS_MAX_INODES; i++) {
-        if (g_inode_table[i].ref_count == 0) {
-            memset(&g_inode_table[i], 0, sizeof(g_inode_table[i]));
-            mutex_init(&g_inode_table[i].data_lock);
-            spin_init(&g_inode_table[i].fifo_lock);
-            g_inode_table[i].inum = g_next_inum++;
-            g_inode_table[i].type = type;
-            g_inode_table[i].ref_count = 1;
-            g_inode_table[i].nlink = 1;
-            task_t *cur = proc_current();
-            g_inode_table[i].uid = cur ? (uint32_t)cur->cred.fsuid : 0;
-            g_inode_table[i].gid = cur ? (uint32_t)cur->cred.fsgid : 0;
-            if (type == FT_DIRECTORY) g_inode_table[i].mode = S_IFDIR | 0755;
-            else if (type == FT_SYMLINK) g_inode_table[i].mode = S_IFLNK | 0777;
-            else g_inode_table[i].mode = S_IFREG | 0644;
-            return &g_inode_table[i];
-        }
-    }
-    return NULL;
+    int idx = g_inode_free_head;
+    if (idx < 0)
+        return NULL;
+    g_inode_free_head = g_inode_table[idx].free_next;
+
+    ramfs_inode_t *inode = &g_inode_table[idx];
+    memset(inode, 0, sizeof(*inode));
+    inode->inum_hash_next = -1;
+    inode->inum_hash_prev = -1;
+    inode->free_next = -1;
+    mutex_init(&inode->data_lock);
+    spin_init(&inode->fifo_lock);
+    inode->inum = g_next_inum++;
+    inode->type = type;
+    inode->ref_count = 1;
+    inode->nlink = 1;
+    task_t *cur = proc_current();
+    inode->uid = cur ? (uint32_t)cur->cred.fsuid : 0;
+    inode->gid = cur ? (uint32_t)cur->cred.fsgid : 0;
+    if (type == FT_DIRECTORY) inode->mode = S_IFDIR | 0755;
+    else if (type == FT_SYMLINK) inode->mode = S_IFLNK | 0777;
+    else inode->mode = S_IFREG | 0644;
+    ramfs_inum_hash_insert_locked(idx);
+    return inode;
 }
 
 static void ramfs_free_inode(ramfs_inode_t *inode) {
     if (!inode || inode == &g_inode_table[0])
         return;
+    int idx = (int)(inode - g_inode_table);
+    ramfs_inum_hash_remove_locked(idx);
     ramfs_free_chunks(inode);
     if (inode->data)
         kfree(inode->data);
     memset(inode, 0, sizeof(*inode));
+    inode->inum_hash_next = -1;
+    inode->inum_hash_prev = -1;
+    inode->free_next = g_inode_free_head;
+    g_inode_free_head = idx;
 }
 
 static void ramfs_maybe_free_unlinked_inode(mount_t *mnt,
@@ -271,25 +311,34 @@ static int ramfs_dir_entry_count(ramfs_inode_t *dir) {
     return (int)(dir->size / sizeof(ramfs_dir_entry_t));
 }
 
-static void ramfs_dir_set_entry(ramfs_inode_t *dir, const char *name, int inum) {
+static int ramfs_dir_find_slot(ramfs_inode_t *dir, const char *name,
+                               uint32_t hash) {
     ramfs_dir_entry_t *entries = ramfs_dir_entries(dir);
     int count = ramfs_dir_entry_count(dir);
     for (int i = 0; i < count; i++) {
-        if (entries[i].name[0] != '\0' && strcmp(entries[i].name, name) == 0) {
-            entries[i].inum = inum;
-            return;
-        }
+        if (entries[i].name[0] != '\0' && entries[i].name_hash == hash &&
+            strcmp(entries[i].name, name) == 0)
+            return i;
     }
+    return -1;
+}
+
+static void ramfs_dir_set_entry(ramfs_inode_t *dir, const char *name, int inum) {
+    int slot = ramfs_dir_find_slot(dir, name, ramfs_name_hash(name));
+    if (slot >= 0)
+        ramfs_dir_entries(dir)[slot].inum = inum;
 }
 
 static int ramfs_add_dir_entry(ramfs_inode_t *dir, const char *name, int inum) {
     int count = ramfs_dir_entry_count(dir);
     ramfs_dir_entry_t *entries = ramfs_dir_entries(dir);
+    uint32_t hash = ramfs_name_hash(name);
 
     for (int i = 0; i < count; i++) {
         if (entries[i].name[0] == '\0') {
             strncpy(entries[i].name, name, MAX_NAME_LEN - 1);
             entries[i].name[MAX_NAME_LEN - 1] = '\0';
+            entries[i].name_hash = hash;
             entries[i].inum = inum;
             return 0;
         }
@@ -314,31 +363,25 @@ static int ramfs_add_dir_entry(ramfs_inode_t *dir, const char *name, int inum) {
     entries = ramfs_dir_entries(dir);
     strncpy(entries[count].name, name, MAX_NAME_LEN - 1);
     entries[count].name[MAX_NAME_LEN - 1] = '\0';
+    entries[count].name_hash = hash;
     entries[count].inum = inum;
-    dir->size = needed;
+    __atomic_store_n(&dir->size, needed, __ATOMIC_RELEASE);
     return 0;
 }
 
 static ramfs_inode_t *ramfs_find_in_dir(ramfs_inode_t *dir, const char *name) {
-    ramfs_dir_entry_t *entries = ramfs_dir_entries(dir);
-    int count = ramfs_dir_entry_count(dir);
-    for (int i = 0; i < count; i++) {
-        if (entries[i].name[0] != '\0' && strcmp(entries[i].name, name) == 0)
-            return ramfs_find_inode_by_inum(entries[i].inum);
-    }
-    return NULL;
+    int slot = ramfs_dir_find_slot(dir, name, ramfs_name_hash(name));
+    return slot >= 0 ? ramfs_find_inode_by_inum(ramfs_dir_entries(dir)[slot].inum)
+                     : NULL;
 }
 
 static void ramfs_remove_dir_entry_locked(ramfs_inode_t *dir,
                                           const char *name, int inum) {
-    ramfs_dir_entry_t *entries = ramfs_dir_entries(dir);
-    int count = ramfs_dir_entry_count(dir);
-    for (int i = 0; i < count; i++) {
-        if (entries[i].inum == inum && entries[i].name[0] != '\0' &&
-            strcmp(entries[i].name, name) == 0) {
-            entries[i].name[0] = '\0';
-            return;
-        }
+    int slot = ramfs_dir_find_slot(dir, name, ramfs_name_hash(name));
+    if (slot >= 0) {
+        ramfs_dir_entry_t *entries = ramfs_dir_entries(dir);
+        if (entries[slot].inum == inum)
+            entries[slot].name[0] = '\0';
     }
 }
 
@@ -352,9 +395,20 @@ static int ramfs_inode_lookup(ramfs_inode_t *dir, const char *name, ramfs_inode_
 
 static void ramfs_init_storage(void) {
     memset(g_inode_table, 0, sizeof(g_inode_table));
+    for (unsigned i = 0; i < RAMFS_INUM_HASH_SIZE; i++)
+        g_inum_hash[i] = -1;
+    for (int i = 1; i < RAMFS_MAX_INODES; i++) {
+        g_inode_table[i].inum_hash_next = -1;
+        g_inode_table[i].inum_hash_prev = -1;
+        g_inode_table[i].free_next = (i + 1 < RAMFS_MAX_INODES) ? (i + 1) : -1;
+    }
+    g_inode_free_head = 1;
     g_next_inum = 1;
 
     ramfs_inode_t *root = &g_inode_table[0];
+    root->inum_hash_next = -1;
+    root->inum_hash_prev = -1;
+    root->free_next = -1;
     mutex_init(&root->data_lock);
     spin_init(&root->fifo_lock);
     root->inum = 0;
@@ -369,6 +423,7 @@ static void ramfs_init_storage(void) {
     root->parent = root;
     if (!root->data) panic("ramfs_init: no memory for root dir");
     memset(root->data, 0, root->capacity);
+    ramfs_inum_hash_insert_locked(0);
 
     ramfs_add_dir_entry(root, ".", 0);
     ramfs_add_dir_entry(root, "..", 0);
@@ -405,7 +460,7 @@ static vnode_t *ramfs_make_vnode_locked(mount_t *mnt, ramfs_inode_t *inode) {
      * cache.  shm_open() creates a file and immediately re-opens it
      * read-only; splitting the vnode makes the second open read stale
      * (zero) contents written through the first one's mmap. */
-    vnode_t *cached = ramfs_vnode_cache_get_locked((uint64_t)inode->inum);
+    vnode_t *cached = ramfs_vnode_cache_get_locked(inode);
     if (cached)
         return cached;
 
@@ -432,7 +487,7 @@ static vnode_t *ramfs_make_vnode_locked(mount_t *mnt, ramfs_inode_t *inode) {
     vn->mnt = mnt;
     vn->fs_data = (void *)inode;
     vn->ops = &g_ramfs_vnode_ops;
-    return ramfs_vnode_cache_add_locked(vn);
+    return ramfs_vnode_cache_add_locked(inode, vn);
 }
 
 static int ramfs_vnode_lookup(vnode_t *dir, const char *name, vnode_t **out) {
@@ -458,15 +513,14 @@ static int ramfs_vnode_lookup(vnode_t *dir, const char *name, vnode_t **out) {
 
 static int ramfs_vnode_stat(vnode_t *vn, kstat_t *st) {
     ramfs_inode_t *inode = (ramfs_inode_t *)vn->fs_data;
-    mutex_lock(&g_ramfs_meta_lock);
     memset(st, 0, sizeof(*st));
-    st->st_ino = inode->inum;
-    st->st_mode = inode->mode;
-    st->st_uid = inode->uid;
-    st->st_gid = inode->gid;
-    st->st_size = inode->size;
-    st->st_nlink = inode->nlink > 0 ? (uint32_t)inode->nlink : 1;
-    mutex_unlock(&g_ramfs_meta_lock);
+    st->st_ino = (uint64_t)inode->inum;
+    st->st_mode = __atomic_load_n(&inode->mode, __ATOMIC_ACQUIRE);
+    st->st_uid = __atomic_load_n(&inode->uid, __ATOMIC_ACQUIRE);
+    st->st_gid = __atomic_load_n(&inode->gid, __ATOMIC_ACQUIRE);
+    st->st_size = __atomic_load_n(&inode->size, __ATOMIC_ACQUIRE);
+    int nlink = __atomic_load_n(&inode->nlink, __ATOMIC_ACQUIRE);
+    st->st_nlink = nlink > 0 ? (uint32_t)nlink : 1;
     return 0;
 }
 
@@ -488,7 +542,7 @@ static int ramfs_vnode_mkdir_locked(vnode_t *dir, const char *name, int mode) {
     child->capacity = 64 * sizeof(ramfs_dir_entry_t);
     child->data = kmalloc(child->capacity);
     if (!child->data) {
-        child->ref_count = 0;
+        ramfs_free_inode(child);
         return -ENOMEM;
     }
 
@@ -500,7 +554,7 @@ static int ramfs_vnode_mkdir_locked(vnode_t *dir, const char *name, int mode) {
         ramfs_free_inode(child);
         return r;
     }
-    dinode->nlink++;
+    __atomic_store_n(&dinode->nlink, dinode->nlink + 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -565,7 +619,7 @@ static int ramfs_vnode_create(vnode_t *dir, const char *name, int mode,
 static void ramfs_vnode_release(vnode_t *vn) {
     ramfs_inode_t *inode = vn ? (ramfs_inode_t *)vn->fs_data : NULL;
     mutex_lock(&g_ramfs_meta_lock);
-    ramfs_vnode_cache_put_locked(vn);
+    ramfs_vnode_cache_put_locked(inode, vn);
     if (inode && inode->ref_count > 1) {
         inode->ref_count--;
         ramfs_maybe_free_unlinked_inode(vn->mnt, inode);
@@ -577,21 +631,17 @@ static void ramfs_vnode_release(vnode_t *vn) {
 
 static int ramfs_vnode_unlink_locked(vnode_t *dir, const char *name) {
     ramfs_inode_t *dinode = (ramfs_inode_t *)dir->fs_data;
-    ramfs_dir_entry_t *entries = (ramfs_dir_entry_t *)dinode->data;
-    int n_entries = dinode->size / sizeof(ramfs_dir_entry_t);
-
-    for (int i = 0; i < n_entries; i++) {
-        if (entries[i].name[0] != '\0' && strcmp(entries[i].name, name) == 0) {
-            entries[i].name[0] = '\0';
-            ramfs_inode_t *victim = ramfs_find_inode_by_inum(entries[i].inum);
-            if (victim && victim->nlink > 0) {
-                victim->nlink--;
-                ramfs_maybe_free_unlinked_inode(dir->mnt, victim);
-            }
-            return 0;
-        }
+    int slot = ramfs_dir_find_slot(dinode, name, ramfs_name_hash(name));
+    if (slot < 0)
+        return -ENOENT;
+    ramfs_dir_entry_t *entries = ramfs_dir_entries(dinode);
+    entries[slot].name[0] = '\0';
+    ramfs_inode_t *victim = ramfs_find_inode_by_inum(entries[slot].inum);
+    if (victim && victim->nlink > 0) {
+        __atomic_store_n(&victim->nlink, victim->nlink - 1, __ATOMIC_RELEASE);
+        ramfs_maybe_free_unlinked_inode(dir->mnt, victim);
     }
-    return -ENOENT;
+    return 0;
 }
 
 static int ramfs_vnode_unlink(vnode_t *dir, const char *name) {
@@ -632,7 +682,7 @@ static int ramfs_vnode_symlink_locked(vnode_t *dir, const char *name,
     child->capacity = tlen + 1;
     child->data = kmalloc(child->capacity);
     if (!child->data) {
-        child->ref_count = 0;
+        ramfs_free_inode(child);
         return -ENOMEM;
     }
 
@@ -663,7 +713,8 @@ static int ramfs_vnode_link_locked(vnode_t *dir, const char *name,
     if (inode->type == FT_DIRECTORY) return -EPERM;
     if (ramfs_find_in_dir(dinode, name)) return -EEXIST;
     int r = ramfs_add_dir_entry(dinode, name, inode->inum);
-    if (r == 0) inode->nlink++;
+    if (r == 0)
+        __atomic_store_n(&inode->nlink, inode->nlink + 1, __ATOMIC_RELEASE);
     return r;
 }
 
@@ -672,6 +723,25 @@ static int ramfs_vnode_link(vnode_t *dir, const char *name, vnode_t *target) {
     int r = ramfs_vnode_link_locked(dir, name, target);
     mutex_unlock(&g_ramfs_meta_lock);
     return r;
+}
+
+static bool ramfs_dir_is_empty(ramfs_inode_t *dir) {
+    ramfs_dir_entry_t *entries = ramfs_dir_entries(dir);
+    int n = ramfs_dir_entry_count(dir);
+    int active = 0;
+    for (int i = 0; i < n; i++) {
+        if (entries[i].name[0] != '\0' && ++active > 2)
+            return false;
+    }
+    return true;
+}
+
+static void ramfs_reparent_inode(ramfs_inode_t *inode, ramfs_inode_t *new_dir) {
+    if (!inode)
+        return;
+    inode->parent = new_dir;
+    if (inode->type == FT_DIRECTORY)
+        ramfs_dir_set_entry(inode, "..", new_dir->inum);
 }
 
 static int ramfs_vnode_rename_locked(vnode_t *old_dir, const char *old_name,
@@ -684,111 +754,73 @@ static int ramfs_vnode_rename_locked(vnode_t *old_dir, const char *old_name,
     if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
         return -EINVAL;
 
-    ramfs_dir_entry_t *old_entries = (ramfs_dir_entry_t *)old_dinode->data;
-    int n_old = old_dinode->size / sizeof(ramfs_dir_entry_t);
-    int old_idx = -1;
-    int inum = 0;
-    for (int i = 0; i < n_old; i++) {
-        if (old_entries[i].name[0] != '\0' && strcmp(old_entries[i].name, old_name) == 0) {
-            old_idx = i;
-            inum = old_entries[i].inum;
-            break;
-        }
-    }
-    if (old_idx < 0) return -ENOENT;
+    int old_idx = ramfs_dir_find_slot(old_dinode, old_name, ramfs_name_hash(old_name));
+    if (old_idx < 0)
+        return -ENOENT;
+    ramfs_dir_entry_t *old_entries = ramfs_dir_entries(old_dinode);
+    int inum = old_entries[old_idx].inum;
 
-    ramfs_dir_entry_t *new_entries = (ramfs_dir_entry_t *)new_dinode->data;
-    int n_new = new_dinode->size / sizeof(ramfs_dir_entry_t);
-    int new_idx = -1;
-    int new_inum = 0;
-    for (int i = 0; i < n_new; i++) {
-        if (new_entries[i].name[0] != '\0' && strcmp(new_entries[i].name, new_name) == 0) {
-            new_idx = i;
-            new_inum = new_entries[i].inum;
-            break;
-        }
-    }
+    uint32_t new_hash = ramfs_name_hash(new_name);
+    int new_idx = ramfs_dir_find_slot(new_dinode, new_name, new_hash);
+    ramfs_dir_entry_t *new_entries = ramfs_dir_entries(new_dinode);
+    int new_inum = new_idx >= 0 ? new_entries[new_idx].inum : 0;
 
-    if (flags & RENAME_NOREPLACE) {
-        if (new_idx >= 0) return -EEXIST;
-    }
+    if ((flags & RENAME_NOREPLACE) && new_idx >= 0)
+        return -EEXIST;
 
     if (flags & RENAME_EXCHANGE) {
-        if (new_idx < 0) return -ENOENT;
+        if (new_idx < 0)
+            return -ENOENT;
         new_entries[new_idx].inum = inum;
         old_entries[old_idx].inum = new_inum;
-        ramfs_inode_t *moved = ramfs_find_inode_by_inum(inum);
-        ramfs_inode_t *other = ramfs_find_inode_by_inum(new_inum);
-        if (moved && moved->type == FT_DIRECTORY) {
-            moved->parent = new_dinode;
-            ramfs_dir_set_entry(moved, "..", new_dinode->inum);
-        } else if (moved) {
-            moved->parent = new_dinode;
-        }
-        if (other && other->type == FT_DIRECTORY) {
-            other->parent = old_dinode;
-            ramfs_dir_set_entry(other, "..", old_dinode->inum);
-        } else if (other) {
-            other->parent = old_dinode;
-        }
+        ramfs_reparent_inode(ramfs_find_inode_by_inum(inum), new_dinode);
+        ramfs_reparent_inode(ramfs_find_inode_by_inum(new_inum), old_dinode);
         return 0;
     }
-
-    ramfs_inode_t *moved = ramfs_find_inode_by_inum(inum);
-    ramfs_inode_t *victim = new_idx >= 0 ? ramfs_find_inode_by_inum(new_inum) : NULL;
 
     if (new_idx >= 0 && new_inum == inum)
         return 0;
+    ramfs_inode_t *moved = ramfs_find_inode_by_inum(inum);
     if (!moved)
         return -ENOENT;
+    ramfs_inode_t *victim = new_idx >= 0 ? ramfs_find_inode_by_inum(new_inum) : NULL;
     if (victim) {
         if (moved->type == FT_DIRECTORY && victim->type != FT_DIRECTORY)
             return -ENOTDIR;
         if (moved->type != FT_DIRECTORY && victim->type == FT_DIRECTORY)
             return -EISDIR;
-        if (victim->type == FT_DIRECTORY) {
-            ramfs_dir_entry_t *ventries = ramfs_dir_entries(victim);
-            int vn = ramfs_dir_entry_count(victim);
-            int active = 0;
-            for (int i = 0; i < vn; i++) {
-                if (ventries[i].name[0] != '\0')
-                    active++;
-            }
-            if (active > 2)
-                return -ENOTEMPTY;
-        }
+        if (victim->type == FT_DIRECTORY && !ramfs_dir_is_empty(victim))
+            return -ENOTEMPTY;
     }
 
     if (new_idx >= 0) {
         new_entries[new_idx].inum = inum;
-        memcpy(new_entries[new_idx].name, new_name, MAX_NAME_LEN);
+        new_entries[new_idx].name_hash = new_hash;
+        strncpy(new_entries[new_idx].name, new_name, MAX_NAME_LEN - 1);
+        new_entries[new_idx].name[MAX_NAME_LEN - 1] = '\0';
     } else {
         int r = ramfs_add_dir_entry(new_dinode, new_name, inum);
         if (r < 0)
             return r;
+        /* Re-fetch in case ramfs_add_dir_entry reallocated a shared directory buffer. */
+        old_entries = ramfs_dir_entries(old_dinode);
     }
-
     old_entries[old_idx].name[0] = '\0';
 
     if (victim) {
         if (victim->type == FT_DIRECTORY && new_dinode->nlink > 0)
-            new_dinode->nlink--;
+            __atomic_store_n(&new_dinode->nlink, new_dinode->nlink - 1, __ATOMIC_RELEASE);
         if (victim->nlink > 0)
-            victim->nlink--;
+            __atomic_store_n(&victim->nlink, victim->nlink - 1, __ATOMIC_RELEASE);
         ramfs_maybe_free_unlinked_inode(new_dir->mnt, victim);
     }
 
-    if (moved->type == FT_DIRECTORY) {
-        if (old_dinode != new_dinode) {
-            if (old_dinode->nlink > 0)
-                old_dinode->nlink--;
-            new_dinode->nlink++;
-        }
-        moved->parent = new_dinode;
-        ramfs_dir_set_entry(moved, "..", new_dinode->inum);
-    } else {
-        moved->parent = new_dinode;
+    if (moved->type == FT_DIRECTORY && old_dinode != new_dinode) {
+        if (old_dinode->nlink > 0)
+            __atomic_store_n(&old_dinode->nlink, old_dinode->nlink - 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&new_dinode->nlink, new_dinode->nlink + 1, __ATOMIC_RELEASE);
     }
+    ramfs_reparent_inode(moved, new_dinode);
     return 0;
 }
 
@@ -804,31 +836,21 @@ static int ramfs_vnode_rename(vnode_t *old_dir, const char *old_name,
 
 static int ramfs_vnode_rmdir_locked(vnode_t *dir, const char *name) {
     ramfs_inode_t *dinode = (ramfs_inode_t *)dir->fs_data;
-    ramfs_dir_entry_t *entries = (ramfs_dir_entry_t *)dinode->data;
-    int n_entries = dinode->size / sizeof(ramfs_dir_entry_t);
-
-    for (int i = 0; i < n_entries; i++) {
-        if (entries[i].name[0] != '\0' && strcmp(entries[i].name, name) == 0) {
-            ramfs_inode_t *child = ramfs_find_inode_by_inum(entries[i].inum);
-            if (!child || child->type != FT_DIRECTORY) return -ENOTDIR;
-
-            ramfs_dir_entry_t *centries = (ramfs_dir_entry_t *)child->data;
-            int cn = child->size / sizeof(ramfs_dir_entry_t);
-            int active = 0;
-            for (int j = 0; j < cn; j++) {
-                if (centries[j].name[0] != '\0') active++;
-            }
-            if (active > 2) return -ENOTEMPTY;
-
-            entries[i].name[0] = '\0';
-            if (dinode->nlink > 0)
-                dinode->nlink--;
-            child->nlink = 0;
-            ramfs_maybe_free_unlinked_inode(dir->mnt, child);
-            return 0;
-        }
-    }
-    return -ENOENT;
+    int slot = ramfs_dir_find_slot(dinode, name, ramfs_name_hash(name));
+    if (slot < 0)
+        return -ENOENT;
+    ramfs_dir_entry_t *entries = ramfs_dir_entries(dinode);
+    ramfs_inode_t *child = ramfs_find_inode_by_inum(entries[slot].inum);
+    if (!child || child->type != FT_DIRECTORY)
+        return -ENOTDIR;
+    if (!ramfs_dir_is_empty(child))
+        return -ENOTEMPTY;
+    entries[slot].name[0] = '\0';
+    if (dinode->nlink > 0)
+        __atomic_store_n(&dinode->nlink, dinode->nlink - 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&child->nlink, 0, __ATOMIC_RELEASE);
+    ramfs_maybe_free_unlinked_inode(dir->mnt, child);
+    return 0;
 }
 
 static int ramfs_vnode_rmdir(vnode_t *dir, const char *name) {
@@ -841,8 +863,9 @@ static int ramfs_vnode_rmdir(vnode_t *dir, const char *name) {
 static int ramfs_vnode_chmod(vnode_t *vn, int mode) {
     ramfs_inode_t *inode = (ramfs_inode_t *)vn->fs_data;
     mutex_lock(&g_ramfs_meta_lock);
-    inode->mode = (inode->mode & S_IFMT) | (mode & 07777);
-    vn->mode = inode->mode;
+    uint32_t next_mode = (inode->mode & S_IFMT) | (mode & 07777);
+    __atomic_store_n(&inode->mode, next_mode, __ATOMIC_RELEASE);
+    vn->mode = next_mode;
     mutex_unlock(&g_ramfs_meta_lock);
     return 0;
 }
@@ -850,13 +873,14 @@ static int ramfs_vnode_chmod(vnode_t *vn, int mode) {
 static int ramfs_vnode_chown(vnode_t *vn, int uid, int gid) {
     ramfs_inode_t *inode = (ramfs_inode_t *)vn->fs_data;
     mutex_lock(&g_ramfs_meta_lock);
-    if (uid != -1) inode->uid = (uint32_t)uid;
-    if (gid != -1) inode->gid = (uint32_t)gid;
+    if (uid != -1) __atomic_store_n(&inode->uid, (uint32_t)uid, __ATOMIC_RELEASE);
+    if (gid != -1) __atomic_store_n(&inode->gid, (uint32_t)gid, __ATOMIC_RELEASE);
     if (uid != -1 || gid != -1) {
         if (inode->type != FT_DIRECTORY) {
-            inode->mode &= ~S_ISUID;
-            if (inode->mode & S_IXGRP)
-                inode->mode &= ~S_ISGID;
+            uint32_t m = inode->mode & ~S_ISUID;
+            if (m & S_IXGRP)
+                m &= ~S_ISGID;
+            __atomic_store_n(&inode->mode, m, __ATOMIC_RELEASE);
         }
     }
     vn->uid = inode->uid;
@@ -935,7 +959,7 @@ static int ramfs_vnode_truncate(vnode_t *vn, size_t size) {
         }
     }
 
-    inode->size = size;
+    __atomic_store_n(&inode->size, size, __ATOMIC_RELEASE);
     vn->size = size;
     mutex_unlock(&inode->data_lock);
     return 0;
@@ -1116,7 +1140,7 @@ static int ramfs_fwrite(vfile_t *vf, const char *buf, size_t count) {
     }
     vf->offset += count;
     if (vf->offset > inode->size) {
-        inode->size = vf->offset;
+        __atomic_store_n(&inode->size, vf->offset, __ATOMIC_RELEASE);
         vf->vnode->size = inode->size;
     }
     mutex_unlock(&inode->data_lock);
@@ -1223,7 +1247,7 @@ vnode_t *ramfs_mount_empty(mount_t *mnt) {
     root->capacity = RAMFS_MAX_DIR_ENTRIES * sizeof(ramfs_dir_entry_t);
     root->data = kmalloc(root->capacity);
     if (!root->data) {
-        memset(root, 0, sizeof(*root));
+        ramfs_free_inode(root);
         mutex_unlock(&g_ramfs_meta_lock);
         return NULL;
     }
@@ -1246,7 +1270,6 @@ static vfile_t *ramfs_open_vnode(vnode_t *vn, int flags) {
     vnode_get(vn);
     vf->flags = flags;
     vf->offset = (flags & O_APPEND) ? vn->size : 0;
-    vfile_ref_init(vf, 1);
     vf->ops = &g_ramfs_fops;
     ramfs_inode_t *inode = (ramfs_inode_t *)vn->fs_data;
     if (inode && (inode->mode & S_IFMT) == S_IFIFO) {
