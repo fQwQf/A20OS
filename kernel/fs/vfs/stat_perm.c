@@ -319,6 +319,16 @@ static int vfs_mode_has_perm(uint32_t st_mode, uint32_t uid,
                                   mask);
 }
 
+static inline void vfs_time_meta_apply(kstat_t *st, const vfs_time_meta_t *tm)
+{
+    st->st_atime = tm->atime;
+    st->st_atime_nsec = tm->atime_nsec;
+    st->st_mtime = tm->mtime;
+    st->st_mtime_nsec = tm->mtime_nsec;
+    st->st_ctime = tm->ctime;
+    st->st_ctime_nsec = tm->ctime_nsec;
+}
+
 static bool vfs_time_meta_read_lockless(vnode_t *vn, unsigned bucket,
                                         int counted, kstat_t *st)
 {
@@ -360,14 +370,8 @@ static bool vfs_time_meta_read_lockless(vnode_t *vn, unsigned bucket,
         a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
         a20_perf_add(A20_PERF_VFS_TIME_META_PROBES, probes);
     }
-    if (found >= 0) {
-        st->st_atime = snap.atime;
-        st->st_atime_nsec = snap.atime_nsec;
-        st->st_mtime = snap.mtime;
-        st->st_mtime_nsec = snap.mtime_nsec;
-        st->st_ctime = snap.ctime;
-        st->st_ctime_nsec = snap.ctime_nsec;
-    }
+    if (found >= 0)
+        vfs_time_meta_apply(st, &snap);
     return true;
 }
 
@@ -403,15 +407,8 @@ int vfs_vnode_stat(vnode_t *vn, kstat_t *st)
         uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
         vfs_time_meta_init_locked();
         int slot = vfs_time_meta_find_locked(vn->mnt, vn->ino, counted);
-        if (slot >= 0) {
-            vfs_time_meta_t tm = g_time_meta[slot];
-            st->st_atime = tm.atime;
-            st->st_atime_nsec = tm.atime_nsec;
-            st->st_mtime = tm.mtime;
-            st->st_mtime_nsec = tm.mtime_nsec;
-            st->st_ctime = tm.ctime;
-            st->st_ctime_nsec = tm.ctime_nsec;
-        }
+        if (slot >= 0)
+            vfs_time_meta_apply(st, &g_time_meta[slot]);
         spin_unlock_irqrestore(&g_time_meta_lock, flags);
     }
     if (st->st_atime == 0 && st->st_mtime == 0 && st->st_ctime == 0) {

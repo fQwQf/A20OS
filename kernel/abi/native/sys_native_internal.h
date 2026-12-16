@@ -12,6 +12,7 @@
 #endif
 
 int64_t a20_native_vfs_result(int r);
+int64_t a20_copy_at_fdcwd(uint64_t upath, uint32_t len, char *out);
 int copy_path_from_user(char *dst, const char *uptr, uint32_t len);
 void resolve_path(const char *in, char *out);
 int64_t sys_a20_path_open(const a20_syscall_args_t *args);
