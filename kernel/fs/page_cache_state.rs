@@ -692,8 +692,8 @@ fn pin_counter_add(base: *mut usize, page_no: *mut PageCachePage, delta: isize) 
 // hash key / bucket
 // ------------------------------------------------------------------
 
-#[inline]
-unsafe fn a20_pagecache_hash_key(vn: *mut VnodeHead, index: u64) -> u32 {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_hash_key(vn: *mut VnodeHead, index: u64) -> u32 {
     hash_index(vn, index) as u32
 }
 
@@ -701,8 +701,8 @@ unsafe fn a20_pagecache_hash_key(vn: *mut VnodeHead, index: u64) -> u32 {
 // global LRU
 // ------------------------------------------------------------------
 
-#[inline]
-unsafe fn a20_pagecache_lru_remove(p: *mut PageCachePage) {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_lru_remove(p: *mut PageCachePage) {
     if p.is_null() {
         return;
     }
@@ -716,8 +716,8 @@ unsafe fn a20_pagecache_lru_remove(p: *mut PageCachePage) {
     }
 }
 
-#[inline]
-unsafe fn a20_pagecache_lru_insert_front(head: *mut PageCachePage, p: *mut PageCachePage) {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_lru_insert_front(head: *mut PageCachePage, p: *mut PageCachePage) {
     if head.is_null() || p.is_null() {
         return;
     }
@@ -767,8 +767,8 @@ pub unsafe extern "C" fn a20_pagecache_free_insert(
 
 /// Take one free descriptor and publish it on the LRU front.  Returns null when
 /// the free stack is empty.  Mirrors `free_take_locked`.
-#[inline]
-unsafe fn a20_pagecache_free_take(
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_free_take(
     free_head: *mut *mut PageCachePage,
     lru_head: *mut PageCachePage,
 ) -> *mut PageCachePage {
@@ -794,8 +794,8 @@ unsafe fn a20_pagecache_free_take(
 // hash membership
 // ------------------------------------------------------------------
 
-#[inline]
-unsafe fn a20_pagecache_hash_insert(hash: *mut *mut PageCachePage, p: *mut PageCachePage) {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_hash_insert(hash: *mut *mut PageCachePage, p: *mut PageCachePage) {
     if hash.is_null() || p.is_null() {
         return;
     }
@@ -807,8 +807,8 @@ unsafe fn a20_pagecache_hash_insert(hash: *mut *mut PageCachePage, p: *mut PageC
     }
 }
 
-#[inline]
-unsafe fn a20_pagecache_hash_remove(
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_hash_remove(
     hash: *mut *mut PageCachePage,
     p: *mut PageCachePage,
     account: Option<ScanFn>,
@@ -880,8 +880,8 @@ pub unsafe extern "C" fn a20_pagecache_find_hashed(
 // per-vnode mapping list
 // ------------------------------------------------------------------
 
-#[inline]
-unsafe fn a20_pagecache_mapping_insert(p: *mut PageCachePage) {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_mapping_insert(p: *mut PageCachePage) {
     if p.is_null() || (*p).vnode.is_null() {
         return;
     }
@@ -898,8 +898,8 @@ unsafe fn a20_pagecache_mapping_insert(p: *mut PageCachePage) {
     }
 }
 
-#[inline]
-unsafe fn a20_pagecache_mapping_remove(p: *mut PageCachePage) {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_mapping_remove(p: *mut PageCachePage) {
     if p.is_null() {
         return;
     }
@@ -1263,8 +1263,8 @@ pub unsafe extern "C" fn a20_pagecache_pin(p: *mut PageCachePage, bucket_pinned:
 
 /// `page_cache_put`: saturating release; the 1->0 edge decrements the bucket's
 /// pinned counter.  Returns 1 when the page dropped to zero references.
-#[inline]
-unsafe fn a20_pagecache_put(p: *mut PageCachePage, bucket_pinned: *mut usize) -> c_int {
+#[no_mangle]
+pub unsafe extern "C" fn a20_pagecache_put(p: *mut PageCachePage, bucket_pinned: *mut usize) -> c_int {
     if p.is_null() {
         return 0;
     }
