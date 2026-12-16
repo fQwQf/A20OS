@@ -49,4 +49,8 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 | | Max brace nesting depth | 13 |
 | | C↔Rust FFI `extern "C" fn` / `#[no_mangle]` | 2,337 / 1,878 |
 | **Tools** | Python files / SLOC / files > 500 SLOC | 171 / 31,326 / 12 |
-| **Runtime / Build / Bench** | Docker build timings, ELF sizes, paired KVM benches | *Pending Docker installation on host* |
+| **Build & Gates (Docker 4c/6g)** | `make -n kernel-only` parse (`x86_64` / `aarch64` / `riscv64`) | 4.73 s / 5.01 s / 4.55 s |
+| | No-op `make ARCH=x86_64 kernel-only` (median of 5) | 0.826 s |
+| | Single-C (`kernel/main.c`) / Single-Rust (`landlock.rs`) incr. rebuild | 1.786 s / 1.864 s |
+| | `x86_64` `kernel.elf` `.text` / `.rodata` / `.data` / `.bss` | 10,975,042 / 1,142,752 / 2,690,360 / 13,391,720 B |
+| | Gate 0/2 (`make check`, `check-docs`, `check-driver-dma-paths`, `smoke-x86_64` KVM 2.5s) | PASS (known Gen-0 pre-existing gap: `check-abi-boundary` missing 4 PR #8 annotations) |

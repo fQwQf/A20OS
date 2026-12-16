@@ -81,6 +81,8 @@ done
 resolve_image() {
     if [[ -n "${IMAGE_OVERRIDE:-}" ]]; then
         printf '%s' "${IMAGE_OVERRIDE}"
+    elif [[ "${TARGET}" == "multi" ]] && docker image inspect "a20os-evo-buildenv:local" >/dev/null 2>&1; then
+        printf '%s' "a20os-evo-buildenv:local"
     elif [[ "${TARGET}" == "multi" ]]; then
         printf '%s:latest' "${IMAGE_REPO}"
     else
@@ -154,6 +156,7 @@ DOCKER_ARGS=(
     -v "${RUST_CORE_IN_HOST}:/tmp/a20-rust-core"
     -w /src
     -e HOME=/tmp/a20-home
+    -e CARGO_HOME=/tmp/a20-home/.cargo
     -e LC_ALL=C
     -e BSD_CLANG=clang-19
     -e CCACHE_DIR=/src/build/cache/ccache

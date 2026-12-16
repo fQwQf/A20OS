@@ -1,0 +1,10 @@
+# Thin local layer over ghcr.io/fqwqf/a20os-buildenv:latest adding packages
+# required by newer gates (clang-19 for BSD stack, python3-yaml for check-docs).
+FROM ghcr.io/fqwqf/a20os-buildenv:latest
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        clang-19 \
+        python3-yaml \
+    && rm -rf /var/lib/apt/lists/*

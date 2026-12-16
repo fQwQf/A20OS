@@ -1,0 +1,53 @@
+{
+  "arch": "x86_64",
+  "jobs": 3,
+  "build_dir": "build/evo-bench-x86_64",
+  "commit": "89df47164ab5",
+  "make_dryrun_parse": {
+    "x86_64": {
+      "samples_s": [
+        4.8217,
+        4.7822,
+        4.7871
+      ],
+      "median_s": 4.7871
+    },
+    "aarch64": {
+      "samples_s": [
+        4.8815,
+        4.9922,
+        5.0721
+      ],
+      "median_s": 4.9922
+    },
+    "riscv64": {
+      "samples_s": [
+        4.6372,
+        4.5178,
+        4.6022
+      ],
+      "median_s": 4.6022
+    }
+  },
+  "clean_kernel_only_s": 188.664,
+  "noop_kernel_only": {
+    "samples_s": [
+      0.8655,
+      0.8569,
+      0.8055,
+      0.811,
+      0.813
+    ],
+    "median_s": 0.813
+  },
+  "incr_single_c_s": 1.786,
+  "incr_single_rs_s": 1.864,
+  "elf_sections": {
+    ".text": 10975042,
+    ".rodata": 1142752,
+    ".data": 2690360,
+    ".bss": 13391720,
+    "file_bytes": 16538528
+  },
+  "noop_kernel_only_median_s": 0.8262
+}
