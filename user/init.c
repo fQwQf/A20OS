@@ -172,7 +172,7 @@ static void setup_upstream_tools(void)
         xmkdir(*dir);
     pid_t pid = fork();
     if (pid == 0) {
-        char *args[] = {"busybox", "--install", "-s", NULL};
+        char *args[] = {(char *)binary, "--install", "-s", NULL};
         execv(binary, args);
         _exit(127);
     }

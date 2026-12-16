@@ -183,7 +183,7 @@ endif
 $(BUILD_DIR)/rootfs-drivers/%.o: $(DRVMOD_BUILD_DIR)/%.a20drv
 	@mkdir -p $(dir $@)
 	cd $(DRVMOD_BUILD_DIR) && $(OBJCOPY) -I binary -O $(word 1,$(EARLY_DRIVER_BFD)) -B $(word 3,$(EARLY_DRIVER_BFD)) \
-		--rename-section .data=.rodata.rootfs_drivers,alloc,load,readonly,data,contents $*.a20drv $(abspath $@)
+		--rename-section .data=.rodata.rootfs_drivers,alloc,load,readonly,data,contents $*.a20drv "$(abspath $@)"
 
 ifeq ($(MACHINE_PROFILE),surface-laptop-7)
 SURFACE_MODULE_FLAGS := -O2 -I$(BOARD_INCLUDE_DIR) -I$(SURFACE_PLATFORM_DIR) -I$(WCN7850_DIR) -mgeneral-regs-only -fno-builtin -fno-stack-protector \
