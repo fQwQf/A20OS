@@ -706,6 +706,7 @@ int      vfs_mknod(const char *path, int mode, uint32_t rdev);
 int      vfs_fcntl(int fd, int cmd, long arg);
 int      vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg);
 int      vfs_flock(int fd, int operation);
+bool     vfs_has_process_locks(void);
 void     vfs_release_process_locks(int pid);
 void     vfs_release_process_file_locks(vfile_t *vf, int pid);
 

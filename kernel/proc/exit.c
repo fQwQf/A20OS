@@ -613,10 +613,20 @@ static void exit_parent_bookkeeping(void *opaque)
         t->ppid = 0;
         proc_children_unlink_locked(t);
     }
-    /* When !group_dead (non-final sibling exit), POSIX process locks stay held
-     * so we can wake any waiting parent inside this same tasklist_lock hold,
-     * deferring remote IPIs until after tasklist_lock is released. */
-    if (!group_dead)
+    /* Wake waiting parents inside the first tasklist_lock hold whenever no
+     * POSIX process file locks or hyp-bridge descriptors require unlocked
+     * release beforehand; defer remote IPIs until tasklist_lock drops. */
+    bool need_deferred_cleanup = false;
+    if (group_dead) {
+        need_deferred_cleanup = vfs_has_process_locks();
+#if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
+#ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
+        if (ctx->hyp_drop.count != 0)
+            need_deferred_cleanup = true;
+#endif
+#endif
+    }
+    if (!need_deferred_cleanup)
         exit_wake_parents_locked(ctx->parent, ctx->completed_parent,
                                  &remote_cpus, &priority_cpus);
     spin_unlock_irqrestore(&tasklist_lock, lf);
@@ -624,7 +634,7 @@ static void exit_parent_bookkeeping(void *opaque)
         proc_sched_note_zombie();
     proc_flush_remote_kicks(remote_cpus, priority_cpus);
 
-    if (group_dead) {
+    if (need_deferred_cleanup) {
         vfs_release_process_locks(proc_task_tgid(group_leader));
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
 #ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
