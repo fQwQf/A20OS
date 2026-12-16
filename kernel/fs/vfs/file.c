@@ -222,6 +222,34 @@ void vfs_notify_write(vnode_t *vn)
     a20_fs_notify(vn, A20_EVENT_FS_MODIFY, NULL, 0, 0);
 }
 
+static int vfs_write_special_file(vfile_t *vf, const char *buf, size_t count)
+{
+    if (!vf->ops || !vf->ops->write) return -EBADF;
+    int result = vf->ops->write(vf, buf, count);
+    if (result <= 0) return result;
+    proc_io_account(0, (uint64_t)result, 0, 0);
+    vnode_t *vn = vf->vnode;
+    if (vn) vfs_notify_write(vn);
+    if (vn && vn->type == VFS_FT_FIFO && vn->mnt && !(vn->mnt->flags & VFS_MOUNT_RDONLY)) {
+        int rc = mntns_fileop_enter();
+        if (rc < 0) return rc;
+        rc = vfs_touch_mtime(vn);
+        mntns_fileop_leave();
+        if (rc < 0) return rc;
+    }
+    return result;
+}
+
+static bool vfs_write_blocked_by_seals(vfile_t *vf, size_t write_start,
+                                       size_t old_size, size_t count)
+{
+    int seals = vfile_get_seals(vf);
+    if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+        return true;
+    return (seals & F_SEAL_GROW) && vf->vnode && count > 0 &&
+           (write_start > old_size || count > old_size - write_start);
+}
+
 static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
                                enum vfs_write_context context)
 {
@@ -232,38 +260,12 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
     if ((vf->flags & O_PATH) || ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
         !vfs_should_write(vf->flags)))
         return -EBADF;
-    /* Named FIFOs have an inode for lookup/stat, but pipe bytes never grow
-     * that inode, consume disk quota, or invalidate filesystem page cache. */
-    if (vfs_is_pipe_vfile(vf) || (vf->vnode && vf->vnode->type == VFS_FT_SPECIAL)) {
-        if (!vf->ops || !vf->ops->write) return -EBADF;
-        int result = vf->ops->write(vf, buf, count);
-        if (result <= 0) return result;
-        proc_io_account(0, (uint64_t)result, 0, 0);
-        vnode_t *vn = vf->vnode;
-        if (vn) vfs_notify_write(vn);
-        /* Like Linux fifo_pipe_write, enqueue first. A readonly subvolume
-         * can reject the following timestamp update after bytes arrived.
-         * On a readonly mount the VFS skips that update altogether. */
-        if (vn && vn->type == VFS_FT_FIFO && vn->mnt && !(vn->mnt->flags & VFS_MOUNT_RDONLY)) {
-            int rc = mntns_fileop_enter();
-            if (rc < 0) return rc;
-            rc = vfs_touch_mtime(vn);
-            mntns_fileop_leave();
-            if (rc < 0) return rc;
-        }
-        return result;
-    }
-    int seals = vfile_get_seals(vf);
-    if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+    if (vfs_is_pipe_vfile(vf) || (vf->vnode && vf->vnode->type == VFS_FT_SPECIAL))
+        return vfs_write_special_file(vf, buf, count);
+    size_t pre_size = vf->vnode ? vf->vnode->size : 0;
+    size_t pre_start = (vf->flags & O_APPEND) ? pre_size : vf->offset;
+    if (vfs_write_blocked_by_seals(vf, pre_start, pre_size, count))
         return -EPERM;
-    if ((seals & F_SEAL_GROW) && vf->vnode && count > 0) {
-        size_t cur_size = vf->vnode->size;
-        size_t eff_start = (vf->flags & O_APPEND) ? cur_size : vf->offset;
-        if (eff_start > cur_size || count > cur_size - eff_start)
-            return -EPERM;
-    }
-    /* The sink consumes bytes without updating file data or timestamps.
-     * Preserve write notifications and per-task accounting. */
     if (vf->vnode && devfs_write_discards_payload(vf)) {
         if (vf->flags & O_APPEND)
             vf->offset = vf->vnode->size;
@@ -274,90 +276,68 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
         }
         return result;
     }
+    if (!vf->ops || !vf->ops->write)
+        return -EBADF;
     int use_page_cache = vfs_file_uses_page_cache(vf->vnode);
-    int has_mmap_cache = vf->vnode && vf->vnode->ops &&
-                         vf->vnode->ops->readpage;
-    int buffered_write = !(vf->flags & O_DIRECT) &&
-                         vfs_file_uses_buffered_write(vf->vnode);
+    int has_mmap_cache = vf->vnode && vf->vnode->ops && vf->vnode->ops->readpage;
+    int buffered_write = !(vf->flags & O_DIRECT) && vfs_file_uses_buffered_write(vf->vnode);
     if ((vf->flags & O_DIRECT) && use_page_cache) {
         page_cache_writeback_vnode(vf->vnode, NULL, NULL);
         long cur_off = (long)vf->offset;
         page_cache_invalidate_uptodate_range(vf->vnode, (uint64_t)cur_off,
                                               (uint64_t)(cur_off + count));
     }
-    if (vf->ops && vf->ops->write) {
-        int is_sealable = vf->vnode &&
-            (vfile_is_memfd(vf) ||
-             (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS));
-        mutex_t *write_lock =
-            vf->vnode &&
-            (is_sealable ||
-             (use_page_cache && (!(vf->flags & O_DIRECT) ||
-                 (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS))))
-                ? &vf->vnode->write_lock : NULL;
-        if (write_lock)
-            mutex_lock(write_lock);
-        if ((vf->flags & O_APPEND) && vf->vnode)
-            vf->offset = vf->vnode->size;
-        size_t write_start = vf->offset;
-        size_t old_size = vf->vnode ? vf->vnode->size : 0;
-        /* Re-check seals under write_lock so concurrent F_ADD_SEALS cannot
-         * race with an in-flight write or O_APPEND size growth. */
-        int locked_seals = vfile_get_seals(vf);
-        if ((locked_seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) ||
-            ((locked_seals & F_SEAL_GROW) && vf->vnode && count > 0 &&
-             (write_start > old_size || count > old_size - write_start))) {
-            if (write_lock)
-                mutex_unlock(write_lock);
-            return -EPERM;
-        }
-        if (context != VFS_WRITE_KERNEL && count && vf->vnode &&
-            (vf->vnode->mode & S_IFMT) == S_IFREG) {
-            uint64_t limit = current_file_size_limit();
-            if (write_start >= limit) {
-                if (write_lock)
-                    mutex_unlock(write_lock);
-                /* Linux reports a short write if this syscall already
-                 * reached the limit in an earlier internal chunk. */
-                return context == VFS_WRITE_CONTINUE ? 0 : file_size_limit_exceeded();
-            }
-            if (count > limit - write_start)
-                count = (size_t)(limit - write_start);
-        }
-        if (vf->vnode && write_start + count > old_size &&
-            quota_check_space(vf->vnode,
-                              (uint64_t)(write_start + count) - old_size) <
-                0) {
-            if (write_lock)
-                mutex_unlock(write_lock);
-            return -EDQUOT;
-        }
-        int r = buffered_write
-            ? page_cache_write_vfile(vf, buf, count)
-            : vf->ops->write(vf, buf, count);
-        if (r > 0 && vf->vnode) {
-            size_t new_end = write_start + (size_t)r;
-            if (new_end > old_size)
-                quota_account_space(vf->vnode, new_end - old_size);
-            if ((vf->flags & O_DIRECT) && use_page_cache)
-                page_cache_invalidate_uptodate_range(vf->vnode, write_start,
-                                                      write_start + (size_t)r);
-            else if (use_page_cache && !buffered_write)
-                page_cache_update_after_write(vf->vnode, write_start,
-                                              old_size, buf, (size_t)r);
-            else if (!use_page_cache && has_mmap_cache)
-                page_cache_invalidate_uptodate_range(vf->vnode, write_start,
-                                                      write_start + (size_t)r);
-            vfs_touch_mtime(vf->vnode);
-            vfs_notify_write(vf->vnode);
-        }
-        if (write_lock)
-            mutex_unlock(write_lock);
-        if (r > 0)
-            proc_io_account(0, (uint64_t)r, 0, 0);
-        return r;
+    int is_sealable = vf->vnode && (vfile_is_memfd(vf) ||
+        (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS));
+    mutex_t *write_lock = vf->vnode && (is_sealable ||
+        (use_page_cache && (!(vf->flags & O_DIRECT) ||
+            (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS))))
+        ? &vf->vnode->write_lock : NULL;
+    if (write_lock)
+        mutex_lock(write_lock);
+    if ((vf->flags & O_APPEND) && vf->vnode)
+        vf->offset = vf->vnode->size;
+    size_t write_start = vf->offset;
+    size_t old_size = vf->vnode ? vf->vnode->size : 0;
+    int r = 0;
+    if (vfs_write_blocked_by_seals(vf, write_start, old_size, count)) {
+        r = -EPERM;
+        goto out_unlock;
     }
-    return -EBADF;
+    if (context != VFS_WRITE_KERNEL && count && vf->vnode &&
+        (vf->vnode->mode & S_IFMT) == S_IFREG) {
+        uint64_t limit = current_file_size_limit();
+        if (write_start >= limit) {
+            r = context == VFS_WRITE_CONTINUE ? 0 : file_size_limit_exceeded();
+            goto out_unlock;
+        }
+        if (count > limit - write_start)
+            count = (size_t)(limit - write_start);
+    }
+    if (vf->vnode && write_start + count > old_size &&
+        quota_check_space(vf->vnode, (uint64_t)(write_start + count) - old_size) < 0) {
+        r = -EDQUOT;
+        goto out_unlock;
+    }
+    r = buffered_write ? page_cache_write_vfile(vf, buf, count)
+                       : vf->ops->write(vf, buf, count);
+    if (r > 0 && vf->vnode) {
+        size_t new_end = write_start + (size_t)r;
+        if (new_end > old_size)
+            quota_account_space(vf->vnode, new_end - old_size);
+        if (use_page_cache && !(vf->flags & O_DIRECT) && !buffered_write)
+            page_cache_update_after_write(vf->vnode, write_start, old_size, buf, (size_t)r);
+        else if (((vf->flags & O_DIRECT) && use_page_cache) || (!use_page_cache && has_mmap_cache))
+            page_cache_invalidate_uptodate_range(vf->vnode, write_start, new_end);
+        vfs_touch_mtime(vf->vnode);
+        vfs_notify_write(vf->vnode);
+    }
+out_unlock:
+    if (write_lock)
+        mutex_unlock(write_lock);
+    if (r > 0)
+        proc_io_account(0, (uint64_t)r, 0, 0);
+    return r;
 }
 
 static int vfs_fsync_vfile_impl(vfile_t *vf, bool data_only);
@@ -890,6 +870,46 @@ static bcache_t *shutdown_mount_cache(mount_t *mnt)
     }
 }
 
+static int vfs_shutdown_sync_all_mounts(bool log_errors)
+{
+    int ret = page_cache_writeback_all(NULL, NULL);
+    if (ret < 0) {
+        if (log_errors)
+            klog_event(KLOG_INFO, "SHUTDOWN", "file-page writeback failed: %d\n", ret);
+        return ret;
+    }
+    int ns_count = mntns_shutdown_namespace_count();
+    for (int n = 0; n < ns_count; n++) {
+        mnt_namespace_t *ns = mntns_shutdown_namespace_at(n);
+        if (!ns)
+            return -EIO;
+        for (int i = 0; i < ns->nmounts; i++) {
+            mount_t *mnt = ns->mounts[i];
+            if (!mnt || !mnt->publish_ready || mnt->shared_source ||
+                mnt->ns_users == 0)
+                continue;
+            bcache_t *bc = shutdown_mount_cache(mnt);
+            if (bc) {
+                ret = bcache_sync_checked(bc);
+                if (ret < 0) {
+                    if (log_errors)
+                        klog_event(KLOG_INFO, "SHUTDOWN",
+                                   "block-cache sync failed type=%d rc=%d\n",
+                                   (int)mnt->type, ret);
+                    return ret;
+                }
+            }
+            if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) &&
+                mnt->root && mnt->root->ops && mnt->root->ops->sync_vnode) {
+                ret = mnt->root->ops->sync_vnode(mnt->root);
+                if (ret < 0)
+                    return ret;
+            }
+        }
+    }
+    return 0;
+}
+
 static int vfs_shutdown_sync_cb(void *context)
 {
     (void)context;
@@ -917,38 +937,7 @@ static int vfs_shutdown_sync_cb(void *context)
         return ret;
     }
 
-    ret = page_cache_writeback_all(NULL, NULL);
-    if (ret < 0) {
-        klog_event(KLOG_INFO, "SHUTDOWN", "file-page writeback failed: %d\n", ret);
-        return ret;
-    }
-    int ns_count = mntns_shutdown_namespace_count();
-    for (int n = 0; n < ns_count; n++) {
-        mnt_namespace_t *ns = mntns_shutdown_namespace_at(n);
-        if (!ns)
-            return -EIO;
-        for (int i = 0; i < ns->nmounts; i++) {
-            mount_t *mnt = ns->mounts[i];
-            if (!mnt || !mnt->publish_ready || mnt->shared_source ||
-                mnt->ns_users == 0)
-                continue;
-            bcache_t *bc = shutdown_mount_cache(mnt);
-            if (bc) {
-                ret = bcache_sync_checked(bc);
-                if (ret < 0) {
-                    klog_event(KLOG_INFO, "SHUTDOWN",
-                               "block-cache sync failed type=%d rc=%d\n", (int)mnt->type, ret);
-                    return ret;
-                }
-            } else if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) && mnt->root &&
-                       mnt->root->ops && mnt->root->ops->sync_vnode) {
-                ret = mnt->root->ops->sync_vnode(mnt->root);
-                if (ret < 0)
-                    return ret;
-            }
-        }
-    }
-    return 0;
+    return vfs_shutdown_sync_all_mounts(true);
 }
 
 static int vfs_shutdown_commit_cb(void *context)
@@ -977,28 +966,10 @@ static int vfs_shutdown_teardown_cb(void *context)
         return -EINVAL;
     /* Backend CLOSE can dirty inode/orphan metadata. Re-run checked writeback
      * after every close ACK before asking a filesystem to persist CLEAN. */
-    int ret = page_cache_writeback_all(NULL, NULL);
+    int ret = vfs_shutdown_sync_all_mounts(false);
     if (ret < 0)
         return ret;
     int ns_count = mntns_shutdown_namespace_count();
-    for (int n = 0; n < ns_count; n++) {
-        mnt_namespace_t *ns = mntns_shutdown_namespace_at(n);
-        if (!ns)
-            return -EIO;
-        for (int i = 0; i < ns->nmounts; i++) {
-            mount_t *mnt = ns->mounts[i];
-            if (!mnt || !mnt->publish_ready || mnt->shared_source ||
-                mnt->ns_users == 0)
-                continue;
-            bcache_t *bc = shutdown_mount_cache(mnt);
-            if (bc && (ret = bcache_sync_checked(bc)) < 0)
-                return ret;
-            if ((mnt->type == FS_TYPE_UXFS || mnt->type == FS_TYPE_BTRFS) && mnt->root && mnt->root->ops &&
-                mnt->root->ops->sync_vnode &&
-                (ret = mnt->root->ops->sync_vnode(mnt->root)) < 0)
-                return ret;
-        }
-    }
     /* Namespace registry is newest-first, so private clones are visited
      * before their shared source. This callback commits in-memory instances
      * without freeing mount/vnode objects that surviving task references may

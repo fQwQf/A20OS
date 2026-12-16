@@ -71,7 +71,7 @@ int mntns_shutdown_begin(void)
         }
     }
     uint32_t fileops = a20_mntns_fileop_count(&g_mntns_life);
-    uint32_t mutations = a20_mntns_mutation_count(&g_mntns_life);
+    uint32_t mutations = mntns_lifecycle_mutation_count(&g_mntns_life);
     uint32_t creations = g_mntns_life.create_inflight;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     if (r < 0)

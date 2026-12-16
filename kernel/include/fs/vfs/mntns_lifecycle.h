@@ -41,7 +41,10 @@ int  a20_mntns_create_enter(mntns_lifecycle_t *st);
 uint32_t a20_mntns_create_leave(mntns_lifecycle_t *st);
 int  a20_mntns_mutation_enter(mntns_lifecycle_t *st);
 uint32_t a20_mntns_mutation_leave(mntns_lifecycle_t *st);
-uint32_t a20_mntns_mutation_count(const mntns_lifecycle_t *st);
+static inline uint32_t mntns_lifecycle_mutation_count(const mntns_lifecycle_t *st)
+{
+    return st ? ((__atomic_load_n(&st->fileop_state, __ATOMIC_RELAXED) >> 16) & 0x7fffU) : 0U;
+}
 int  a20_mntns_fileop_enter(mntns_lifecycle_t *st);
 uint32_t a20_mntns_fileop_leave(mntns_lifecycle_t *st);
 uint32_t a20_mntns_fileop_count(const mntns_lifecycle_t *st);

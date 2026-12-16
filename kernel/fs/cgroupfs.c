@@ -23,79 +23,59 @@ typedef struct {
 
 static cg_sb_t *cg_global_sb;
 
+static const struct {
+    const char *name;
+    uint8_t writable;
+} g_cg_file_meta[CF_FILE_MAX] = {
+    [CF_TASKS]                  = { "tasks", 1 },
+    [CF_CGROUP_PROCS]           = { "cgroup.procs", 1 },
+    [CF_NOTIFY_ON_RELEASE]      = { "notify_on_release", 1 },
+    [CF_RELEASE_AGENT]          = { "release_agent", 1 },
+    [CF_CLONE_CHILDREN]         = { "cgroup.clone_children", 1 },
+    [CF_EVENT_CONTROL]          = { "cgroup.event_control", 1 },
+    [CF_CGROUP_CONTROLLERS]     = { "cgroup.controllers", 0 },
+    [CF_CGROUP_SUBTREE_CONTROL] = { "cgroup.subtree_control", 1 },
+    [CF_CGROUP_KILL]            = { "cgroup.kill", 1 },
+    [CF_CGROUP_TYPE]            = { "cgroup.type", 0 },
+    [CF_MEMORY_USAGE]           = { "memory.usage_in_bytes", 0 },
+    [CF_MEMORY_LIMIT]           = { "memory.limit_in_bytes", 1 },
+    [CF_MEMORY_MAX_USAGE]       = { "memory.max_usage_in_bytes", 0 },
+    [CF_MEMORY_STAT]            = { "memory.stat", 0 },
+    [CF_MEMORY_SWAPPINESS]      = { "memory.swappiness", 1 },
+    [CF_MEMORY_USE_HIERARCHY]   = { "memory.use_hierarchy", 1 },
+    [CF_MEMORY_MEMSW_USAGE]     = { "memory.memsw.usage_in_bytes", 0 },
+    [CF_MEMORY_MEMSW_LIMIT]     = { "memory.memsw.limit_in_bytes", 1 },
+    [CF_MEMORY_KMEM_USAGE]      = { "memory.kmem.usage_in_bytes", 0 },
+    [CF_MEMORY_KMEM_LIMIT]      = { "memory.kmem.limit_in_bytes", 1 },
+    [CF_MEMORY_CURRENT]         = { "memory.current", 0 },
+    [CF_MEMORY_MAX]             = { "memory.max", 1 },
+    [CF_MEMORY_MIN]             = { "memory.min", 1 },
+    [CF_MEMORY_LOW]             = { "memory.low", 1 },
+    [CF_MEMORY_EVENTS]          = { "memory.events", 0 },
+    [CF_MEMORY_SWAP_CURRENT]    = { "memory.swap.current", 0 },
+    [CF_MEMORY_SWAP_MAX]        = { "memory.swap.max", 1 },
+    [CF_CPUSET_CPUS]            = { "cpuset.cpus", 1 },
+    [CF_CPUSET_MEMS]            = { "cpuset.mems", 1 },
+    [CF_CPUSET_MEMORY_MIGRATE]  = { "cpuset.memory_migrate", 1 },
+    [CF_CPU_CFS_QUOTA]          = { "cpu.cfs_quota_us", 1 },
+    [CF_CPU_CFS_PERIOD]         = { "cpu.cfs_period_us", 1 },
+    [CF_CPU_SHARES]             = { "cpu.shares", 1 },
+    [CF_CPU_STAT]               = { "cpu.stat", 0 },
+    [CF_CPU_MAX]                = { "cpu.max", 1 },
+};
+
 static const char *cg_file_name(cg_file_t f, cg_ver_t ver)
 {
-    switch (f) {
-    case CF_TASKS: return "tasks";
-    case CF_CGROUP_PROCS: return ver == CG_V1 ? "tasks" : "cgroup.procs";
-    case CF_NOTIFY_ON_RELEASE: return "notify_on_release";
-    case CF_RELEASE_AGENT: return "release_agent";
-    case CF_CLONE_CHILDREN: return "cgroup.clone_children";
-    case CF_EVENT_CONTROL: return "cgroup.event_control";
-    case CF_CGROUP_CONTROLLERS: return "cgroup.controllers";
-    case CF_CGROUP_SUBTREE_CONTROL: return "cgroup.subtree_control";
-    case CF_CGROUP_KILL: return "cgroup.kill";
-    case CF_CGROUP_TYPE: return "cgroup.type";
-    case CF_MEMORY_USAGE: return "memory.usage_in_bytes";
-    case CF_MEMORY_LIMIT: return "memory.limit_in_bytes";
-    case CF_MEMORY_MAX_USAGE: return "memory.max_usage_in_bytes";
-    case CF_MEMORY_STAT: return "memory.stat";
-    case CF_MEMORY_SWAPPINESS: return "memory.swappiness";
-    case CF_MEMORY_USE_HIERARCHY: return "memory.use_hierarchy";
-    case CF_MEMORY_MEMSW_USAGE: return "memory.memsw.usage_in_bytes";
-    case CF_MEMORY_MEMSW_LIMIT: return "memory.memsw.limit_in_bytes";
-    case CF_MEMORY_KMEM_USAGE: return "memory.kmem.usage_in_bytes";
-    case CF_MEMORY_KMEM_LIMIT: return "memory.kmem.limit_in_bytes";
-    case CF_MEMORY_CURRENT: return "memory.current";
-    case CF_MEMORY_MAX: return "memory.max";
-    case CF_MEMORY_MIN: return "memory.min";
-    case CF_MEMORY_LOW: return "memory.low";
-    case CF_MEMORY_EVENTS: return "memory.events";
-    case CF_MEMORY_SWAP_CURRENT: return "memory.swap.current";
-    case CF_MEMORY_SWAP_MAX: return "memory.swap.max";
-    case CF_CPUSET_CPUS: return "cpuset.cpus";
-    case CF_CPUSET_MEMS: return "cpuset.mems";
-    case CF_CPUSET_MEMORY_MIGRATE: return "cpuset.memory_migrate";
-    case CF_CPU_CFS_QUOTA: return "cpu.cfs_quota_us";
-    case CF_CPU_CFS_PERIOD: return "cpu.cfs_period_us";
-    case CF_CPU_SHARES: return "cpu.shares";
-    case CF_CPU_STAT: return "cpu.stat";
-    case CF_CPU_MAX: return "cpu.max";
-    default: return NULL;
-    }
+    if ((unsigned)f >= CF_FILE_MAX)
+        return NULL;
+    if (f == CF_CGROUP_PROCS && ver == CG_V1)
+        return "tasks";
+    return g_cg_file_meta[f].name;
 }
 
 static int cg_file_writable(cg_file_t f)
 {
-    switch (f) {
-    case CF_TASKS:
-    case CF_CGROUP_PROCS:
-    case CF_NOTIFY_ON_RELEASE:
-    case CF_RELEASE_AGENT:
-    case CF_CLONE_CHILDREN:
-    case CF_EVENT_CONTROL:
-    case CF_CGROUP_SUBTREE_CONTROL:
-    case CF_CGROUP_KILL:
-    case CF_MEMORY_LIMIT:
-    case CF_MEMORY_SWAPPINESS:
-    case CF_MEMORY_USE_HIERARCHY:
-    case CF_MEMORY_MEMSW_LIMIT:
-    case CF_MEMORY_KMEM_LIMIT:
-    case CF_MEMORY_MAX:
-    case CF_MEMORY_MIN:
-    case CF_MEMORY_LOW:
-    case CF_MEMORY_SWAP_MAX:
-    case CF_CPUSET_CPUS:
-    case CF_CPUSET_MEMS:
-    case CF_CPUSET_MEMORY_MIGRATE:
-    case CF_CPU_CFS_QUOTA:
-    case CF_CPU_CFS_PERIOD:
-    case CF_CPU_SHARES:
-    case CF_CPU_MAX:
-        return 1;
-    default:
-        return 0;
-    }
+    return (unsigned)f < CF_FILE_MAX ? g_cg_file_meta[f].writable : 0;
 }
 
 static void cg_add_file(cg_node_t *n, cg_file_t f)
@@ -171,33 +151,170 @@ static void cg_node_populate_files(cg_node_t *n, cg_sb_t *sb)
     }
 }
 
+static void cg_fmt_tasks(cg_node_t *node, char *buf, size_t bufsz)
+{
+    int off = 0;
+    if (node && node->is_root) {
+        for (task_t *t = proc_first_task_locked(); t; t = proc_next_task_locked(t)) {
+            if (t->state != PROC_ZOMBIE) {
+                off += snprintf(buf + off, bufsz - off, "%d\n", t->pid);
+                if (off >= (int)bufsz - 16)
+                    break;
+            }
+        }
+    } else if (node) {
+        for (int i = 0; i < node->pid_count; i++) {
+            off += snprintf(buf + off, bufsz - off, "%d\n", node->pids[i]);
+            if (off >= (int)bufsz - 16)
+                break;
+        }
+    }
+}
+
+static void cg_fmt_memory(cg_file_t f, cg_node_t *node, char *buf, size_t bufsz)
+{
+    uint64_t flags = spin_lock_irqsave(&node->lock);
+    cg_mem_state_t m = node->res.mem;
+    spin_unlock_irqrestore(&node->lock, flags);
+
+    switch (f) {
+    case CF_MEMORY_USAGE:
+    case CF_MEMORY_CURRENT:
+    case CF_MEMORY_KMEM_USAGE:
+    case CF_MEMORY_MAX_USAGE:
+        snprintf(buf, bufsz, "%lu\n", (unsigned long)(m.rss * PAGE_SIZE));
+        break;
+    case CF_MEMORY_LIMIT:
+    case CF_MEMORY_MEMSW_LIMIT: {
+        size_t lim = (f == CF_MEMORY_LIMIT) ? m.limit : m.swap_limit;
+        if (lim == SIZE_MAX) snprintf(buf, bufsz, "9223372036854771712\n");
+        else snprintf(buf, bufsz, "%lu\n", (unsigned long)(lim * PAGE_SIZE));
+        break;
+    }
+    case CF_MEMORY_KMEM_LIMIT:
+        snprintf(buf, bufsz, "9223372036854771712\n");
+        break;
+    case CF_MEMORY_MAX:
+    case CF_MEMORY_SWAP_MAX: {
+        size_t lim = (f == CF_MEMORY_MAX) ? m.limit : m.swap_limit;
+        if (lim == SIZE_MAX) snprintf(buf, bufsz, "max\n");
+        else snprintf(buf, bufsz, "%lu\n", (unsigned long)(lim * PAGE_SIZE));
+        break;
+    }
+    case CF_MEMORY_STAT:
+        snprintf(buf, bufsz,
+            "cache %lu\nrss %lu\nrss_huge 0\nmapped_file 0\nswap %lu\n"
+            "pgpgin 0\npgpgout 0\ninactive_anon 0\nactive_anon %lu\n"
+            "inactive_file 0\nactive_file 0\nunevictable 0\n"
+            "hierarchical_memory_limit %lu\n"
+            "hierarchical_memsw_limit %lu\n"
+            "total_cache 0\ntotal_rss %lu\ntotal_swap %lu\n",
+            (unsigned long)m.cache, (unsigned long)m.rss,
+            (unsigned long)m.swap_usage, (unsigned long)m.rss,
+            m.limit == SIZE_MAX ? 9223372036854771712UL
+                                : (unsigned long)(m.limit * PAGE_SIZE),
+            m.swap_limit == SIZE_MAX ? 9223372036854771712UL
+                                     : (unsigned long)(m.swap_limit * PAGE_SIZE),
+            (unsigned long)m.rss, (unsigned long)m.swap_usage);
+        break;
+    case CF_MEMORY_SWAPPINESS:
+        snprintf(buf, bufsz, "%u\n", m.swappiness ? m.swappiness : 60);
+        break;
+    case CF_MEMORY_USE_HIERARCHY:
+        snprintf(buf, bufsz, "%d\n", m.hierarchy);
+        break;
+    case CF_MEMORY_MEMSW_USAGE:
+        snprintf(buf, bufsz, "%lu\n",
+                 (unsigned long)((m.rss + m.swap_usage) * PAGE_SIZE));
+        break;
+    case CF_MEMORY_MIN:
+        snprintf(buf, bufsz, "%lu\n", (unsigned long)(m.min_val * PAGE_SIZE));
+        break;
+    case CF_MEMORY_LOW:
+        snprintf(buf, bufsz, "%lu\n", (unsigned long)(m.low_val * PAGE_SIZE));
+        break;
+    case CF_MEMORY_EVENTS:
+        snprintf(buf, bufsz, "low 0\nhigh 0\nmax %lu\noom %lu\noom_kill %d\n",
+                 (unsigned long)m.failcnt, (unsigned long)m.failcnt,
+                 m.oom_kill_count);
+        break;
+    case CF_MEMORY_SWAP_CURRENT:
+        snprintf(buf, bufsz, "%lu\n", (unsigned long)(m.swap_usage * PAGE_SIZE));
+        break;
+    default:
+        break;
+    }
+}
+
+static void cg_fmt_cpu_cpuset(cg_file_t f, cg_node_t *node, char *buf, size_t bufsz)
+{
+    uint64_t flags = spin_lock_irqsave(&node->lock);
+    cg_cpu_state_t c = node->res.cpu;
+    uint32_t cpus_allowed = node->res.cpuset.cpus_allowed;
+    int mig = node->res.cpuset.memory_migrate;
+    spin_unlock_irqrestore(&node->lock, flags);
+
+    switch (f) {
+    case CF_CPUSET_CPUS: {
+        uint32_t mask = cpus_allowed ? cpus_allowed : ((1U << CONFIG_NR_CPUS) - 1);
+        int off = 0, first = 1;
+        for (unsigned i = 0; i < CONFIG_NR_CPUS && i < 32; i++) {
+            if (mask & (1U << i)) {
+                off += snprintf(buf + off, bufsz - off, first ? "%u" : ",%u", i);
+                first = 0;
+            }
+        }
+        snprintf(buf + off, bufsz - off, "\n");
+        break;
+    }
+    case CF_CPUSET_MEMS:
+        snprintf(buf, bufsz, "0\n");
+        break;
+    case CF_CPUSET_MEMORY_MIGRATE:
+        snprintf(buf, bufsz, "%d\n", mig);
+        break;
+    case CF_CPU_CFS_QUOTA:
+        if (c.quota == CG_CPU_QUOTA_MAX) snprintf(buf, bufsz, "-1\n");
+        else snprintf(buf, bufsz, "%lld\n", (long long)(c.quota / 1000));
+        break;
+    case CF_CPU_CFS_PERIOD:
+        snprintf(buf, bufsz, "%lld\n", (long long)(c.period / 1000));
+        break;
+    case CF_CPU_SHARES:
+        snprintf(buf, bufsz, "%llu\n", c.shares ? (unsigned long long)c.shares : 1024ULL);
+        break;
+    case CF_CPU_STAT:
+        snprintf(buf, bufsz,
+            "nr_periods %llu\nnr_throttled %u\nthrottled_time %llu\n",
+            (unsigned long long)(c.total_runtime / (c.period ? c.period : 1)),
+            c.nr_throttled, (unsigned long long)c.throttled_time);
+        break;
+    case CF_CPU_MAX:
+        if (c.quota == CG_CPU_QUOTA_MAX)
+            snprintf(buf, bufsz, "max %llu\n", (unsigned long long)(c.period / 1000));
+        else
+            snprintf(buf, bufsz, "%llu %llu\n",
+                     (unsigned long long)(c.quota / 1000),
+                     (unsigned long long)(c.period / 1000));
+        break;
+    default:
+        break;
+    }
+}
+
 static int cg_generate_content(cg_file_t f, cg_sb_t *sb, cg_node_t *node, char *buf, size_t bufsz)
 {
     buf[0] = '\0';
     switch (f) {
     case CF_TASKS:
-    case CF_CGROUP_PROCS: {
-        int off = 0;
-        if (node && node->is_root) {
-            task_t *t;
-            for (t = proc_first_task_locked(); t; t = proc_next_task_locked(t)) {
-                if (t->state != PROC_ZOMBIE) {
-                    off += snprintf(buf + off, bufsz - off, "%d\n", t->pid);
-                    if (off >= (int)bufsz - 16) break;
-                }
-            }
-        } else if (node) {
-            for (int i = 0; i < node->pid_count; i++) {
-                off += snprintf(buf + off, bufsz - off, "%d\n", node->pids[i]);
-                if (off >= (int)bufsz - 16) break;
-            }
-        }
+    case CF_CGROUP_PROCS:
+        cg_fmt_tasks(node, buf, bufsz);
         break;
-    }
     case CF_NOTIFY_ON_RELEASE:
         snprintf(buf, bufsz, "0\n");
         break;
     case CF_RELEASE_AGENT:
+    case CF_CGROUP_SUBTREE_CONTROL:
         snprintf(buf, bufsz, "\n");
         break;
     case CF_CLONE_CHILDREN:
@@ -205,7 +322,6 @@ static int cg_generate_content(cg_file_t f, cg_sb_t *sb, cg_node_t *node, char *
         break;
     case CF_CGROUP_CONTROLLERS:
         if (sb->ver == CG_V2) {
-            buf[0] = '\0';
             if (sb->controllers & CTRL_MEMORY)  strcat(buf, "memory ");
             if (sb->controllers & CTRL_CPU)     strcat(buf, "cpu ");
             if (sb->controllers & CTRL_CPUSET)  strcat(buf, "cpuset ");
@@ -213,224 +329,21 @@ static int cg_generate_content(cg_file_t f, cg_sb_t *sb, cg_node_t *node, char *
             strcat(buf, "\n");
         }
         break;
-    case CF_CGROUP_SUBTREE_CONTROL:
-        snprintf(buf, bufsz, "\n");
-        break;
     case CF_CGROUP_TYPE:
         snprintf(buf, bufsz, "domain\n");
         break;
-
-    case CF_MEMORY_USAGE:
-    case CF_MEMORY_CURRENT:
-    case CF_MEMORY_KMEM_USAGE: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t rss = node->res.mem.rss;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lu\n", (unsigned long)(rss * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_MAX_USAGE: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t rss = node->res.mem.rss;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lu\n", (unsigned long)(rss * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_LIMIT: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t lim = node->res.mem.limit;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (lim == SIZE_MAX)
-            snprintf(buf, bufsz, "9223372036854771712\n");
-        else
-            snprintf(buf, bufsz, "%lu\n", (unsigned long)(lim * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_MEMSW_LIMIT: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t lim = node->res.mem.swap_limit;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (lim == SIZE_MAX)
-            snprintf(buf, bufsz, "9223372036854771712\n");
-        else
-            snprintf(buf, bufsz, "%lu\n", (unsigned long)(lim * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_KMEM_LIMIT:
-        snprintf(buf, bufsz, "9223372036854771712\n");
-        break;
-    case CF_MEMORY_STAT: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        cg_mem_state_t *m = &node->res.mem;
-        int off = snprintf(buf, bufsz,
-            "cache %lu\nrss %lu\nrss_huge 0\nmapped_file 0\nswap %lu\n"
-            "pgpgin 0\npgpgout 0\ninactive_anon 0\nactive_anon %lu\n"
-            "inactive_file 0\nactive_file 0\nunevictable 0\n"
-            "hierarchical_memory_limit %lu\n"
-            "hierarchical_memsw_limit %lu\n"
-            "total_cache 0\ntotal_rss %lu\ntotal_swap %lu\n",
-            (unsigned long)m->cache, (unsigned long)m->rss,
-            (unsigned long)m->swap_usage,
-            (unsigned long)m->rss,
-            m->limit == SIZE_MAX ? 9223372036854771712UL
-                                 : (unsigned long)(m->limit * PAGE_SIZE),
-            m->swap_limit == SIZE_MAX ? 9223372036854771712UL
-                                      : (unsigned long)(m->swap_limit * PAGE_SIZE),
-            (unsigned long)m->rss, (unsigned long)m->swap_usage);
-        spin_unlock_irqrestore(&node->lock, flags);
-        (void)off;
-        break;
-    }
-    case CF_MEMORY_SWAPPINESS: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        unsigned sw = node->res.mem.swappiness;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%u\n", sw ? sw : 60);
-        break;
-    }
-    case CF_MEMORY_USE_HIERARCHY: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        int hier = node->res.mem.hierarchy;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%d\n", hier);
-        break;
-    }
-    case CF_MEMORY_MEMSW_USAGE: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t total = node->res.mem.rss + node->res.mem.swap_usage;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lu\n", (unsigned long)(total * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_MAX: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t lim = node->res.mem.limit;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (lim == SIZE_MAX)
-            snprintf(buf, bufsz, "max\n");
-        else
-            snprintf(buf, bufsz, "%lu\n", (unsigned long)(lim * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_SWAP_MAX: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t lim = node->res.mem.swap_limit;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (lim == SIZE_MAX)
-            snprintf(buf, bufsz, "max\n");
-        else
-            snprintf(buf, bufsz, "%lu\n", (unsigned long)(lim * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_MIN: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t mv = node->res.mem.min_val;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lu\n", (unsigned long)(mv * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_LOW: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t lv = node->res.mem.low_val;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lu\n", (unsigned long)(lv * PAGE_SIZE));
-        break;
-    }
-    case CF_MEMORY_EVENTS: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        int off = snprintf(buf, bufsz,
-            "low 0\nhigh 0\nmax %lu\noom %lu\noom_kill %d\n",
-            (unsigned long)node->res.mem.failcnt,
-            (unsigned long)node->res.mem.failcnt,
-            node->res.mem.oom_kill_count);
-        spin_unlock_irqrestore(&node->lock, flags);
-        (void)off;
-        break;
-    }
-    case CF_MEMORY_SWAP_CURRENT: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        size_t sw = node->res.mem.swap_usage;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lu\n", (unsigned long)(sw * PAGE_SIZE));
-        break;
-    }
-    case CF_CPUSET_CPUS: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        uint32_t mask = node->res.cpuset.cpus_allowed;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (!mask) mask = (1U << CONFIG_NR_CPUS) - 1;
-        int off = 0;
-        int first = 1;
-        for (unsigned i = 0; i < CONFIG_NR_CPUS && i < 32; i++) {
-            if (mask & (1U << i)) {
-                if (!first) off += snprintf(buf + off, bufsz - off, ",");
-                off += snprintf(buf + off, bufsz - off, "%u", i);
-                first = 0;
-            }
-        }
-        off += snprintf(buf + off, bufsz - off, "\n");
-        break;
-    }
+    case CF_CPUSET_CPUS:
     case CF_CPUSET_MEMS:
-        snprintf(buf, bufsz, "0\n");
+    case CF_CPUSET_MEMORY_MIGRATE:
+    case CF_CPU_CFS_QUOTA:
+    case CF_CPU_CFS_PERIOD:
+    case CF_CPU_SHARES:
+    case CF_CPU_STAT:
+    case CF_CPU_MAX:
+        cg_fmt_cpu_cpuset(f, node, buf, bufsz);
         break;
-    case CF_CPUSET_MEMORY_MIGRATE: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        int mig = node->res.cpuset.memory_migrate;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%d\n", mig);
-        break;
-    }
-    case CF_CPU_CFS_QUOTA: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        uint64_t quota = node->res.cpu.quota;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (quota == CG_CPU_QUOTA_MAX)
-            snprintf(buf, bufsz, "-1\n");
-        else
-            snprintf(buf, bufsz, "%lld\n", (long long)(quota / 1000));
-        break;
-    }
-    case CF_CPU_CFS_PERIOD: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        uint64_t period = node->res.cpu.period;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%lld\n", (long long)(period / 1000));
-        break;
-    }
-    case CF_CPU_SHARES: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        uint64_t sh = node->res.cpu.shares;
-        spin_unlock_irqrestore(&node->lock, flags);
-        snprintf(buf, bufsz, "%llu\n", sh ? (unsigned long long)sh : 1024ULL);
-        break;
-    }
-    case CF_CPU_STAT: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        cg_cpu_state_t *c = &node->res.cpu;
-        int off = snprintf(buf, bufsz,
-            "nr_periods %llu\nnr_throttled %u\nthrottled_time %llu\n",
-            (unsigned long long)(c->total_runtime / (c->period ? c->period : 1)),
-            c->nr_throttled,
-            (unsigned long long)c->throttled_time);
-        spin_unlock_irqrestore(&node->lock, flags);
-        (void)off;
-        break;
-    }
-    case CF_CPU_MAX: {
-        uint64_t flags = spin_lock_irqsave(&node->lock);
-        uint64_t quota = node->res.cpu.quota;
-        uint64_t period = node->res.cpu.period;
-        spin_unlock_irqrestore(&node->lock, flags);
-        if (quota == CG_CPU_QUOTA_MAX)
-            snprintf(buf, bufsz, "max %llu\n", (unsigned long long)(period / 1000));
-        else
-            snprintf(buf, bufsz, "%llu %llu\n",
-                     (unsigned long long)(quota / 1000),
-                     (unsigned long long)(period / 1000));
-        break;
-    }
     default:
+        cg_fmt_memory(f, node, buf, bufsz);
         break;
     }
     return (int)strlen(buf);
@@ -741,247 +654,184 @@ static int cg_parse_int(const char *buf, size_t count)
     return (int)cg_parse_ll(buf, count);
 }
 
+static int cg_write_tasks(cg_node_t *node, const char *buf, size_t count)
+{
+    int pid = cg_parse_int(buf, count);
+    if (pid <= 0 || node->pid_count >= CG_MAX_PIDS)
+        return 0;
+    for (int i = 0; i < node->pid_count; i++) {
+        if (node->pids[i] == pid)
+            return 0;
+    }
+    task_t *t = proc_find_get_user(pid);
+    if (!t)
+        return -ESRCH;
+    int global_pid = t->pid;
+    proc_put(t);
+    node->pids[node->pid_count++] = global_pid;
+    cg_attach_task(node, global_pid);
+    return 0;
+}
+
+static void cg_write_cpu_max(cg_node_t *node, const char *buf, size_t count)
+{
+    char kbuf[64];
+    size_t n = count < sizeof(kbuf) - 1 ? count : sizeof(kbuf) - 1;
+    memcpy(kbuf, buf, n);
+    kbuf[n] = '\0';
+    long long quota_us = -1, period_us = 100000;
+    char *space = strchr(kbuf + (strncmp(kbuf, "max", 3) == 0 ? 3 : 0), ' ');
+    if (strncmp(kbuf, "max", 3) == 0) {
+        if (space) period_us = cg_strtoll(space + 1, NULL);
+    } else if (space) {
+        *space = '\0';
+        quota_us = cg_strtoll(kbuf, NULL);
+        period_us = cg_strtoll(space + 1, NULL);
+    } else {
+        quota_us = cg_strtoll(kbuf, NULL);
+    }
+    uint64_t flags = spin_lock_irqsave(&node->lock);
+    node->res.cpu.quota = quota_us < 0 ? CG_CPU_QUOTA_MAX : (uint64_t)quota_us * 1000;
+    node->res.cpu.period = period_us > 0 ? (uint64_t)period_us * 1000 : 100000000ULL;
+    spin_unlock_irqrestore(&node->lock, flags);
+}
+
+static void cg_write_cpuset_cpus(cg_node_t *node, const char *buf, size_t count)
+{
+    char kbuf[128];
+    size_t n = count < sizeof(kbuf) - 1 ? count : sizeof(kbuf) - 1;
+    memcpy(kbuf, buf, n);
+    kbuf[n] = '\0';
+    uint32_t mask = 0;
+    for (char *tok = kbuf; *tok; ) {
+        while (*tok == ',' || *tok == ' ') tok++;
+        if (*tok == '\0' || *tok == '\n') break;
+        long long cpu = cg_strtoll(tok, &tok);
+        long long end = (*tok == '-') ? cg_strtoll(tok + 1, &tok) : cpu;
+        for (long long c = cpu; c <= end && c < (long long)CONFIG_NR_CPUS && c < 32; c++)
+            if (c >= 0) mask |= (1U << (unsigned)c);
+    }
+    if (!mask) mask = (1U << CONFIG_NR_CPUS) - 1;
+    uint64_t flags = spin_lock_irqsave(&node->lock);
+    node->res.cpuset.cpus_allowed = mask;
+    cg_cpuset_update_effective(node, CONFIG_NR_CPUS);
+    spin_unlock_irqrestore(&node->lock, flags);
+    for (int i = 0; i < node->pid_count; i++) {
+        task_t *t = proc_find_get(node->pids[i]);
+        if (t) t->cpus_allowed = mask;
+        proc_put(t);
+    }
+}
+
+static void cg_write_subtree_control(cg_sb_t *sb, const char *buf, size_t count)
+{
+    if (!sb)
+        return;
+    char kbuf[256];
+    size_t n = count < sizeof(kbuf) - 1 ? count : sizeof(kbuf) - 1;
+    memcpy(kbuf, buf, n);
+    kbuf[n] = '\0';
+    uint32_t ctrl = sb->controllers;
+    for (char *tok = kbuf; *tok; ) {
+        while (*tok == ' ' || *tok == '\t' || *tok == '\n') tok++;
+        if (*tok == '\0') break;
+        int enable = 1;
+        if (*tok == '+' || *tok == '-') enable = (*tok++ == '+');
+        char *start = tok;
+        while (*tok && *tok != ' ' && *tok != '\t' && *tok != '\n') tok++;
+        char saved = *tok;
+        *tok = '\0';
+        uint32_t bit = strcmp(start, "memory") == 0 ? CTRL_MEMORY
+                     : strcmp(start, "cpu") == 0 ? CTRL_CPU
+                     : strcmp(start, "cpuset") == 0 ? CTRL_CPUSET : 0;
+        ctrl = enable ? (ctrl | bit) : (ctrl & ~bit);
+        *tok = saved;
+    }
+    sb->controllers = ctrl;
+}
+
+static void cg_write_mem_scalar(cg_file_t type, cg_node_t *node,
+                                long long val, int is_max)
+{
+    size_t lim = (val <= 0 || is_max) ? SIZE_MAX : (size_t)val / PAGE_SIZE;
+    size_t low = (val < 0 || is_max) ? 0 : (size_t)val / PAGE_SIZE;
+    switch (type) {
+    case CF_MEMORY_LIMIT:
+    case CF_MEMORY_MAX:           node->res.mem.limit = lim; break;
+    case CF_MEMORY_MEMSW_LIMIT:
+    case CF_MEMORY_SWAP_MAX:      node->res.mem.swap_limit = lim; break;
+    case CF_MEMORY_MIN:           node->res.mem.min_val = low; break;
+    case CF_MEMORY_LOW:           node->res.mem.low_val = low; break;
+    case CF_MEMORY_USE_HIERARCHY: node->res.mem.hierarchy = val != 0; break;
+    case CF_MEMORY_SWAPPINESS:
+        if (val >= 0 && val <= 100) node->res.mem.swappiness = (unsigned)val;
+        break;
+    default: break;
+    }
+}
+
+static void cg_write_scalar_locked(cg_file_t type, cg_node_t *node,
+                                   const char *buf, size_t count)
+{
+    long long val = cg_parse_ll(buf, count);
+    int is_max = strncmp(buf, "max", 3) == 0;
+    uint64_t flags = spin_lock_irqsave(&node->lock);
+    switch (type) {
+    case CF_CPU_CFS_QUOTA:
+        node->res.cpu.quota = val < 0 ? CG_CPU_QUOTA_MAX : (uint64_t)val * 1000;
+        break;
+    case CF_CPU_CFS_PERIOD:
+        if (val > 0) node->res.cpu.period = (uint64_t)val * 1000;
+        break;
+    case CF_CPU_SHARES:
+        if (val >= 2 && val <= 262144) node->res.cpu.shares = (uint64_t)val;
+        break;
+    case CF_CPUSET_MEMS:
+        if (val >= 0) node->res.cpuset.mems_allowed = (uint32_t)(1U << (unsigned)val);
+        break;
+    case CF_CPUSET_MEMORY_MIGRATE:
+        node->res.cpuset.memory_migrate = val != 0;
+        break;
+    case CF_CLONE_CHILDREN:
+        node->clone_children = val != 0;
+        break;
+    default:
+        cg_write_mem_scalar(type, node, val, is_max);
+        break;
+    }
+    spin_unlock_irqrestore(&node->lock, flags);
+}
+
 static int cg_fwrite(vfile_t *vf, const char *buf, size_t count)
 {
     cg_priv_t *p = (cg_priv_t *)vf->priv;
     if (!p) return -EBADF;
     if (!cg_file_writable(p->type)) return -EINVAL;
-    /* Every writable cgroup file changes host-global resource policy or moves
-     * a task between groups (tasks/cgroup.procs), or kills a whole domain
-     * (cgroup.kill).  The inode mode is root-owned today, but the handler owns
-     * the check so delegation cannot become an authorization bypass later. */
     if (!proc_has_cap(proc_current(), CAP_SYS_ADMIN))
         return -EPERM;
+    if (!p->node)
+        return (int)count;
 
-    if ((p->type == CF_TASKS || p->type == CF_CGROUP_PROCS) && p->node && buf) {
-        int pid = cg_parse_int(buf, count);
-        if (pid > 0 && p->node->pid_count < CG_MAX_PIDS) {
-            int dup = 0;
-            for (int i = 0; i < p->node->pid_count; i++) {
-                if (p->node->pids[i] == pid) { dup = 1; break; }
-            }
-            if (!dup) {
-                /* The id came from a user writing to tasks.procs, so it is in
-                 * the writer's namespace.  Resolve it there and record the
-                 * task's GLOBAL pid: everything that reads node->pids back
-                 * later (cgroup.kill, proc, kernel-internal paths) works in
-                 * global ids, and the caller-relative lookup would not resolve
-                 * for a process that had since left that namespace. */
-                task_t *t = proc_find_get_user(pid);
-                if (!t)
-                    return -ESRCH;
-                int global_pid = t->pid;
-                proc_put(t);
-                p->node->pids[p->node->pid_count++] = global_pid;
-                cg_attach_task(p->node, global_pid);
-            }
+    switch (p->type) {
+    case CF_TASKS:
+    case CF_CGROUP_PROCS:
+        if (buf) {
+            int r = cg_write_tasks(p->node, buf, count);
+            if (r < 0) return r;
         }
-    }
-
-    if (p->type == CF_CGROUP_KILL && p->node && buf) {
-        int val = cg_parse_int(buf, count);
-        if (val == 1) {
-            for (int i = 0; i < p->node->pid_count; i++) {
+        break;
+    case CF_CGROUP_KILL:
+        if (buf && cg_parse_int(buf, count) == 1) {
+            for (int i = 0; i < p->node->pid_count; i++)
                 signal_send(p->node->pids[i], 9);
-            }
             p->node->pid_count = 0;
         }
+        break;
+    case CF_CPU_MAX:               cg_write_cpu_max(p->node, buf, count); break;
+    case CF_CPUSET_CPUS:           cg_write_cpuset_cpus(p->node, buf, count); break;
+    case CF_CGROUP_SUBTREE_CONTROL: cg_write_subtree_control(p->sb, buf, count); break;
+    default:                       cg_write_scalar_locked(p->type, p->node, buf, count); break;
     }
-
-    if (!p->node) return (int)count;
-
-    if (p->type == CF_MEMORY_LIMIT || p->type == CF_MEMORY_MAX) {
-        long long val = cg_parse_ll(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        if (val <= 0 || (val > 0 && strncmp(buf, "max", 3) == 0))
-            p->node->res.mem.limit = SIZE_MAX;
-        else
-            p->node->res.mem.limit = (size_t)val / PAGE_SIZE;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_MEMORY_MEMSW_LIMIT || p->type == CF_MEMORY_SWAP_MAX) {
-        long long val = cg_parse_ll(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        if (val <= 0 || (val > 0 && strncmp(buf, "max", 3) == 0))
-            p->node->res.mem.swap_limit = SIZE_MAX;
-        else
-            p->node->res.mem.swap_limit = (size_t)val / PAGE_SIZE;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_CPU_CFS_QUOTA) {
-        long long val = cg_parse_ll(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        if (val < 0)
-            p->node->res.cpu.quota = CG_CPU_QUOTA_MAX;
-        else
-            p->node->res.cpu.quota = (uint64_t)val * 1000;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_CPU_CFS_PERIOD) {
-        long long val = cg_parse_ll(buf, count);
-        if (val > 0) {
-            uint64_t flags = spin_lock_irqsave(&p->node->lock);
-            p->node->res.cpu.period = (uint64_t)val * 1000;
-            spin_unlock_irqrestore(&p->node->lock, flags);
-        }
-    }
-
-    if (p->type == CF_CPU_MAX) {
-        char kbuf[64];
-        size_t n = count < sizeof(kbuf) - 1 ? count : sizeof(kbuf) - 1;
-        memcpy(kbuf, buf, n);
-        kbuf[n] = '\0';
-        long long quota_us = -1, period_us = 100000;
-        if (strncmp(kbuf, "max", 3) == 0) {
-            char *space = strchr(kbuf + 3, ' ');
-            if (space) period_us = cg_strtoll(space + 1, NULL);
-        } else {
-            char *space = strchr(kbuf, ' ');
-            if (space) {
-                *space = '\0';
-                quota_us = cg_strtoll(kbuf, NULL);
-                period_us = cg_strtoll(space + 1, NULL);
-            } else {
-                quota_us = cg_strtoll(kbuf, NULL);
-            }
-        }
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        p->node->res.cpu.quota = quota_us < 0 ? CG_CPU_QUOTA_MAX : (uint64_t)quota_us * 1000;
-        p->node->res.cpu.period = period_us > 0 ? (uint64_t)period_us * 1000 : 100000000ULL;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_CPUSET_CPUS) {
-        char kbuf[128];
-        size_t n = count < sizeof(kbuf) - 1 ? count : sizeof(kbuf) - 1;
-        memcpy(kbuf, buf, n);
-        kbuf[n] = '\0';
-        uint32_t mask = 0;
-        char *tok = kbuf;
-        while (*tok) {
-            while (*tok == ',' || *tok == ' ') tok++;
-            if (*tok == '\0' || *tok == '\n') break;
-            long long cpu = cg_strtoll(tok, &tok);
-            if (cpu >= 0 && cpu < (long long)CONFIG_NR_CPUS && cpu < 32)
-                mask |= (1U << (unsigned)cpu);
-            if (*tok == '-') {
-                long long end = cg_strtoll(tok + 1, &tok);
-                for (long long c = cpu; c <= end && c < (long long)CONFIG_NR_CPUS && c < 32; c++)
-                    if (c >= 0) mask |= (1U << (unsigned)c);
-            }
-        }
-        if (!mask) mask = (1U << CONFIG_NR_CPUS) - 1;
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        p->node->res.cpuset.cpus_allowed = mask;
-        cg_cpuset_update_effective(p->node, CONFIG_NR_CPUS);
-        spin_unlock_irqrestore(&p->node->lock, flags);
-        for (int i = 0; i < p->node->pid_count; i++) {
-            task_t *t = proc_find_get(p->node->pids[i]);
-            if (t) t->cpus_allowed = mask;
-            proc_put(t);
-        }
-    }
-
-    if (p->type == CF_MEMORY_USE_HIERARCHY) {
-        int val = cg_parse_int(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        p->node->res.mem.hierarchy = (val != 0) ? 1 : 0;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_MEMORY_SWAPPINESS) {
-        long long val = cg_parse_ll(buf, count);
-        if (val >= 0 && val <= 100) {
-            uint64_t flags = spin_lock_irqsave(&p->node->lock);
-            p->node->res.mem.swappiness = (unsigned)val;
-            spin_unlock_irqrestore(&p->node->lock, flags);
-        }
-    }
-
-    if (p->type == CF_MEMORY_MIN) {
-        long long val = cg_parse_ll(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        if (val < 0 || strncmp(buf, "max", 3) == 0)
-            p->node->res.mem.min_val = 0;
-        else
-            p->node->res.mem.min_val = (size_t)val / PAGE_SIZE;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_MEMORY_LOW) {
-        long long val = cg_parse_ll(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        if (val < 0 || strncmp(buf, "max", 3) == 0)
-            p->node->res.mem.low_val = 0;
-        else
-            p->node->res.mem.low_val = (size_t)val / PAGE_SIZE;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_CPU_SHARES) {
-        long long val = cg_parse_ll(buf, count);
-        if (val >= 2 && val <= 262144) {
-            uint64_t flags = spin_lock_irqsave(&p->node->lock);
-            p->node->res.cpu.shares = (uint64_t)val;
-            spin_unlock_irqrestore(&p->node->lock, flags);
-        }
-    }
-
-    if (p->type == CF_CPUSET_MEMS) {
-        long long val = cg_parse_ll(buf, count);
-        if (val >= 0) {
-            uint64_t flags = spin_lock_irqsave(&p->node->lock);
-            p->node->res.cpuset.mems_allowed = (uint32_t)(1U << (unsigned)val);
-            spin_unlock_irqrestore(&p->node->lock, flags);
-        }
-    }
-
-    if (p->type == CF_CPUSET_MEMORY_MIGRATE) {
-        int val = cg_parse_int(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        p->node->res.cpuset.memory_migrate = val ? 1 : 0;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_CLONE_CHILDREN) {
-        int val = cg_parse_int(buf, count);
-        uint64_t flags = spin_lock_irqsave(&p->node->lock);
-        p->node->clone_children = val ? 1 : 0;
-        spin_unlock_irqrestore(&p->node->lock, flags);
-    }
-
-    if (p->type == CF_CGROUP_SUBTREE_CONTROL) {
-        char kbuf[256];
-        size_t n = count < sizeof(kbuf) - 1 ? count : sizeof(kbuf) - 1;
-        memcpy(kbuf, buf, n);
-        kbuf[n] = '\0';
-        uint32_t ctrl = p->sb ? p->sb->controllers : 0;
-        char *tok = kbuf;
-        while (*tok) {
-            while (*tok == ' ' || *tok == '\t' || *tok == '\n') tok++;
-            if (*tok == '\0') break;
-            int enable = 1;
-            if (*tok == '+') { enable = 1; tok++; }
-            else if (*tok == '-') { enable = 0; tok++; }
-            char *start = tok;
-            while (*tok && *tok != ' ' && *tok != '\t' && *tok != '\n') tok++;
-            char saved = *tok;
-            *tok = '\0';
-            if (strcmp(start, "memory") == 0) {
-                if (enable) ctrl |= CTRL_MEMORY; else ctrl &= ~CTRL_MEMORY;
-            } else if (strcmp(start, "cpu") == 0) {
-                if (enable) ctrl |= CTRL_CPU; else ctrl &= ~CTRL_CPU;
-            } else if (strcmp(start, "cpuset") == 0) {
-                if (enable) ctrl |= CTRL_CPUSET; else ctrl &= ~CTRL_CPUSET;
-            }
-            *tok = saved;
-        }
-        if (p->sb) p->sb->controllers = ctrl;
-    }
-
     return (int)count;
 }
 
