@@ -1420,6 +1420,7 @@ const struct drv_export drv_export_table[] = {
     { "dma_set_mask",   (void *)dma_set_mask },
     { "dma_addr_ok",    (void *)dma_addr_ok },
     { "dma_range_ok",   (void *)dma_range_ok },
+    { "dma_try_direct_buf", (void *)dma_try_direct_buf },
     { "dma_sync_for_cpu",    (void *)dma_sync_for_cpu },
     { "dma_sync_for_device", (void *)dma_sync_for_device },
     /* input mux wake path (vinput module ISRs) */
