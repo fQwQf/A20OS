@@ -266,6 +266,24 @@ fn mergeable(a: &MergeSnapshot, b: &MergeSnapshot) -> bool {
     true
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn a20_vma_can_merge_rust(
+    left: *const c_void,
+    right: *const c_void,
+) -> i32 {
+    if left.is_null() || right.is_null() {
+        return 0;
+    }
+    let mut a = MergeSnapshot::default();
+    let mut b = MergeSnapshot::default();
+    if unsafe { a20_vma_merge_snapshot(left, &mut a) } != 0
+        || unsafe { a20_vma_merge_snapshot(right, &mut b) } != 0
+    {
+        return 0;
+    }
+    i32::from(mergeable(&a, &b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

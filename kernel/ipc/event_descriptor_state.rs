@@ -228,6 +228,7 @@ pub unsafe extern "C" fn a20_signalfd_mask_rust(mask: *const u64) -> u64 {
     unsafe { *mask }
 }
 
+#[cfg(test)]
 #[inline]
 fn a20_signalfd_select_rust(pending: u64, mask: u64) -> i32 {
     let matching = pending & mask & !1;
@@ -241,6 +242,7 @@ fn a20_signalfd_select_rust(pending: u64, mask: u64) -> i32 {
 /// Select the lowest pending signal and commit its consumption through a C
 /// callback while the caller holds signal_state.lock. Rust owns selection and
 /// the consume decision; C owns the protected signal queues and siginfo copy.
+#[cfg(test)]
 #[inline]
 unsafe fn a20_signalfd_consume_rust(
     pending: u64,
