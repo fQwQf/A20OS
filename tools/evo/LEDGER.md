@@ -352,6 +352,37 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### Gen-9 (`evo/gen-9-rust-engines-ffi-and-build`, tag `gen-9`) — Zero Kernel Rust Warnings, FFI Cleanup, `socket_poll` `MaybeUninit`, Btrfs & Global Top-3 `max_fn_sloc` Decomposition
+
+- **Scope & Commits**:
+  1. **Zero kernel Rust warnings & internal FFI elimination** (`247bd6bb`, `09ed0c7c`): Eliminated all **19/19** pre-existing kernel Rust compiler warnings (`ptrace_state.rs`, `resource_ns_state.rs` with 32-bit `#[cfg(not(target_has_atomic = "64"))]`, `rlimit_policy.rs`, `sys_policy.rs`, `mprotect_txn.rs`, `scm_rights.rs`, `socket_recv.rs`, `socket_poll.rs`, `ext4_mount_state.rs`, `ext4_sync_plan.rs`, `ext4_extent_txn.rs`, `uxfs_ops_state.rs`, `btrfs/scrub.rs`, `procfs_node_state.rs`); removed **16** genuinely internal-only / dead `#[no_mangle] pub extern "C" fn` FFI boundaries (`event_descriptor_state.rs` 10, `eventpoll_state.rs::a20_eventpoll_find_rust`, `fault_status.rs::mm_fault_from_status_cursor_rust`, `ext4_sync_plan.rs::a20_ext4_sync_plan_dirty_blocks_rust`, `page_cache_state.rs::a20_pagecache_account_pin`, `block_cache_state.rs::a20_bcache_evict_transaction` & `a20_bcache_read_batch_plan`) while preserving 100% of host parity test FFI symbols (`vma_region`, `page_cache_state`, `block_cache_state`).
+  2. **`socket_poll.rs` `MaybeUninit` + deduplication & `btrfs` `transaction.rs`/`device.rs` decomposition** (`d1b1e4aa`): Replaced 144-byte `zero_view()` stack zeroing in `kernel/net/socket/socket_poll.rs` with `MaybeUninit::<PollView>::uninit()` and unified duplicated channel-backed & legacy poll arms into `#[inline]` helpers (`a20_net_poll_file` **CC=90 → <12**, `0 >100 SLOC`, `0 CC>25`); decomposed global #1 CC `transaction.rs::publish()` (**CC=91**) and `Allocator::new()` (117 SLOC, CC=43), pulling `transaction.rs` below 1,000 SLOC (`1,011 → 991`, `0 >100 SLOC`); decomposed `device.rs::Disk::open()` (194 SLOC, CC=88 → `0 >100 SLOC`).
+  3. **Global #1/#2/#3 `max_fn_sloc` decomposition & `<1,000 SLOC` pulls** (`7f2b738c`): Decomposed global #1 `dual_abi_capacity_bench.c::a20_dual_abi_capacity_bench_run` (**416 SLOC, CC=84**), global #2 `sys_core.c::sys_a20_task_spawn` (**382 SLOC, CC=76**, pulling `sys_core.c` below 1,000 SLOC), and global #3 `main.c::init_kthread` (**310 SLOC**), slashing global `kernel.max_fn_sloc` from **416 → 283 (-133, below 300!)**, and compacted `sys_fs.c` sigmask wrappers to pull `sys_fs.c` below 1,000 SLOC.
+- **Structural Gate (`gen-8` → `gen-9`, 0 regressions)**:
+  - `kernel.sloc`: `449,614 → 449,357 (-257)`
+  - `kernel.files_over_1000_sloc`: `85 → 82 (-3)`
+  - `kernel.files_over_2000_sloc`: `9 → 9` (SAME)
+  - `kernel.fn_over_100_sloc`: `213 → 208 (-5)`
+  - `kernel.fn_cc_over_25`: `464 → 462 (-2)`
+  - `kernel.max_fn_sloc`: **`416 → 283 (-133, -32.0%)`** (first time below 300)
+  - `kernel.max_fn_cc`: `91 → 90 (-1)`
+  - `kernel.ffi_extern_c_fns`: **`2,336 → 2,320 (-16)`**
+  - `build.impl_selector_count`: `45` (preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`): **`8,626,736 → 8,621,144 B (-5,592 B)`** (`.text`: **`6,817,898 → 6,815,378 B (-2,520 B)`**, `.data`: `141,160 B`, `.bss`: `13,707,112 B`).
+- **Paired Interleaved KVM A/B Runtime (`gen-8` vs `gen-9`, `SMP=4`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-9-runtime-compare-x86_64.json`)**:
+  - Aggregate boot time across 32 paired boots (`boot_s`): median `3.032s → 3.027s` (mean `3.042s → 3.034s`).
+  - `mm_stress`: wall **1.18×** (`0.585s → 0.496s`), clock-invariant ticks **1.17×** (`584.9M → 498.5M`).
+  - `vfs_bench`: wall **1.11×** (`0.094s → 0.084s`), ticks **1.14×** (`91.7M → 80.4M`), `vfs_read_ns_per_op` **1.38×** (`17.1 → 12.4 µs`, `p99` **1.96×**), `vfs_stat_ns_per_op` **1.39×** (`4.80 → 3.45 µs`), `vfs_create_ns_per_op` **1.18×** (`p50` **1.58×**), `vfs_rename_pair` **1.09×**.
+  - `exec_bench`: wall **1.04×** (`0.270s → 0.261s`), ticks **1.06×** (`275.4M → 259.9M`).
+  - `procfs_stress`: ticks **1.04×** (`97.6M → 94.1M`); `futex_stress`: wall `1.00×`, ticks `0.99×`; `vfs_concurrency`: wall `1.00×`.
+- **Gate Results**:
+  - Gate 0 (Static + Checks + Unit Tests): `--gate-strict` vs `gen-8` (0 regressions), **313/313** Rust unit tests across all 16 modified crates (`btrfs_engine`, `ext4_extent_txn`, `page_cache_state`, `block_cache_state`, `procfs_node_state`, `uxfs_ops_state`, `event_descriptor_state`, `eventpoll_state`, `socket_poll`, `socket_recv`, `scm_rights`, `ptrace_state`, `resource_ns_state`, `rlimit_policy`, `sys_policy`, `vma_region`), `test_vma_region_host.py`, **ZERO Rust kernel warnings** & **ZERO C warnings in modified files**, `DUAL_ABI_BENCH_100K=1` compile check, `make check check-docs check-driver-dma-paths check-x86-drvmod-isa` — **ALL PASS**.
+  - Gate 1 (Multi-Arch + Dual C/Rust): `x86_64` dual alternate (`LINUX_SCM_RIGHTS_IMPL=c EXT4_EXTENT_TXN_IMPL=c VMA_IMPL=c VIRTIO_BLK_CORE_IMPL=c NET_SOCKET_QUEUE_IMPL=c`), `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, 5 cross-arch bringups (`aarch64`, `riscv64`, `arm32`, `riscv32`, `loongarch64`) — **ALL PASS**.
+  - Gate 2 (Behavior Equivalence): `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM suite (8/8 PASS, 0 UBSAN/panic) — **ALL PASS**.
+  - Gate 3 (Paired A/B Runtime): 8 workloads × 2 interleaved pairs (64 KVM boots, `CONFIG_UBSAN=0`) — **64/64 PASS**.
+
+---
+
 ## 3. Known Pre-Existing Gen-0 Gaps & Isolated Gen-0 Bugfixes (Registry)
 
 Per the behavior-invariance contract, pre-existing defects present on `gen-0` (`ebce583d`) are recorded here rather than silently bundled into unrelated refactor/perf commits:
