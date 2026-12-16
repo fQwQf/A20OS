@@ -484,17 +484,16 @@ int pt_map_cls(pt_root_t *pgdir, vaddr_t va, paddr_t pa, pte_t flags,
  * callers retain the batch's frame pins and account RSS only after success.  Empty
  * intermediate tables allocated by the one walk belong to that child and are
  * reclaimed by ordinary mm_destroy if preflight fails. */
-int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
-                      const struct a20_cow_anon_batch_page *pages,
-                      size_t nr, int shared)
+static int pt_map_anon_batch_validate(
+    pt_root_t *pgdir, vaddr_t start,
+    const struct a20_cow_anon_batch_page *pages, size_t nr, int shared,
+    int *first_out)
 {
     if (!pgdir || !pages || nr == 0 || nr > A20_COW_ANON_BATCH_PAGES ||
         (start & (PAGE_SIZE - 1)) || start >= USER_VA_LIMIT ||
         nr > ((uintptr_t)-1 - start) / PAGE_SIZE)
         return -EINVAL;
-
-    uintptr_t end = start + nr * PAGE_SIZE;
-    if (end > USER_VA_LIMIT)
+    if (start + nr * PAGE_SIZE > USER_VA_LIMIT)
         return -EINVAL;
 
     int first = arch_pt_vpn(start, 0);
@@ -502,13 +501,9 @@ int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
     if (first < 0 || entries <= 0 || first >= entries ||
         nr > (size_t)(entries - first))
         return -EINVAL;
-    /* The page indexes are contiguous and the run cannot wrap; matching each
-     * endpoint's upper indexes therefore proves the complete span stays in
-     * this same level-0 table on every paging geometry. */
     vaddr_t last = start + (nr - 1) * PAGE_SIZE;
     for (int level = 1; level <= ARCH_PT_ROOT_LEVEL; level++) {
-        int first_parent = arch_pt_vpn(start, level);
-        if (arch_pt_vpn(last, level) != first_parent)
+        if (arch_pt_vpn(last, level) != arch_pt_vpn(start, level))
             return -EINVAL;
     }
 
@@ -522,42 +517,45 @@ int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
         int shared_class = cls == MM_ST_ANON_SHARED || cls == MM_ST_FILE_SHARED ||
                            (shared && cls == MM_ST_VMO);
         if (!pfn_valid((pfn_t)pages[i].pfn) ||
-            (cls != MM_ST_ANON_MAPPED && cls != MM_ST_FILE_PRIVATE &&
-             !shared_class) ||
+            (cls != MM_ST_ANON_MAPPED && cls != MM_ST_FILE_PRIVATE && !shared_class) ||
             (!(pages[i].flags & PTE_U) && (pages[i].flags & (PTE_W | PTE_X))) ||
             (!shared && (pages[i].flags & PTE_W)))
             return -EINVAL;
     }
+    *first_out = first;
+    return 0;
+}
+
+int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
+                      const struct a20_cow_anon_batch_page *pages,
+                      size_t nr, int shared)
+{
+    int first = 0;
+    int vr = pt_map_anon_batch_validate(pgdir, start, pages, nr, shared, &first);
+    if (vr < 0)
+        return vr;
 
     pte_t *owner = NULL;
     pte_t *first_slot = pt_walk_with_owner(pgdir, start, 1, &owner);
     if (!first_slot || !owner)
         return -ENOMEM;
     pt_meta_t *meta = mm_pt_meta(owner);
-    if (!meta || mm_pt_meta_level(meta) != 0)
-        return -EINVAL;
-    if (first_slot != &owner[first])
+    if (!meta || mm_pt_meta_level(meta) != 0 || first_slot != &owner[first])
         return -EINVAL;
 
-    /* Check raw entries as well as decoded leaves so swap entries, huge
-     * leaves and nonzero invalid/reserved encodings all decline preflight. */
     for (size_t i = 0; i < nr; i++) {
         if (owner[first + (int)i] != 0)
             return -EEXIST;
     }
 
-    /* No operation below this point can fail.  The caller's frame references
-     * become child mapping references only after this entire function returns. */
     for (size_t i = 0; i < nr; i++) {
         if (!pages[i].class)
             continue;
         vaddr_t va = start + i * PAGE_SIZE;
-        /* PFNs index compact allocator metadata; a range base is required to
-         * recover the corresponding physical address. */
         paddr_t pa = pfn_to_phys((pfn_t)pages[i].pfn);
         pt_install_leaf_cls(owner, &owner[first + (int)i], va, pa,
-                            (pte_t)pages[i].flags,
-                            (uint8_t)pages[i].class, meta);
+                            (pte_t)pages[i].flags, (uint8_t)pages[i].class,
+                            meta);
         if (pages[i].pcp) {
             if (!meta->cache_owner) {
                 pfn_t owner_pfn = pfa_alloc_flags(0, 0);
@@ -1065,92 +1063,87 @@ pte_t *pt_clone(pt_root_t *src_pgdir) {
     return pt_clone_level(src_pgdir, ARCH_PT_ROOT_LEVEL);
 }
 
+static void pt_destroy_leaf_entry(mm_struct_t *mm, pt_meta_t *meta, int i,
+                                  vaddr_t va, pte_t pte,
+                                  pfn_t put_batch[64], size_t *put_count)
+{
+    pfn_t pfn = phys_to_pfn(arch_pte_addr(pte));
+    if (mm && meta && MM_ST_GET_CLASS(meta->cls[i]) == MM_ST_VMO)
+        return;
+    page_cache_page_t *owner = meta && meta->cache_owner ? meta->cache_owner[i] : NULL;
+    if (owner) {
+        page_cache_put(owner);
+        return;
+    }
+    if (mm && frame_is_page_cache(pfn) &&
+        MM_ST_GET_CLASS(meta ? meta->cls[i] : 0) == MM_ST_FILE_PRIVATE) {
+        mm_seg_t *vma = mm->mmap;
+        while (vma && (va < vma->start || va >= vma->end))
+            vma = vma->next;
+        page_cache_page_t *page = mm_file_cache_mapping_get(vma, va, pfn);
+        if (page) {
+            page_cache_put(page);
+            page_cache_put(page);
+            return;
+        }
+    }
+    put_batch[(*put_count)++] = pfn;
+    if (*put_count == 64) {
+        frame_put_many(put_batch, *put_count);
+        *put_count = 0;
+    }
+}
+
 static void pt_destroy_user_recursive(mm_struct_t *mm, pte_t *table, int level,
                                       vaddr_t base) {
     if (!table) return;
     pt_meta_t *meta = mm_pt_meta(table);
     pfn_t put_batch[64];
     size_t put_count = 0;
-    /* Only user half (0..255) lives at root; kernel half is shared
-     * and must not be freed.  Lower levels may span all 512 entries. */
-    int limit = (level == ARCH_PT_ROOT_LEVEL) ?
-        ARCH_PT_USER_END : arch_pt_level_entries(level);
+    int limit = (level == ARCH_PT_ROOT_LEVEL)
+                    ? ARCH_PT_USER_END : arch_pt_level_entries(level);
+    size_t span = pt_level_size(level);
     for (int i = 0; i < limit; i++) {
+        if ((i & 3) == 0 && i + 4 <= limit &&
+            !(table[i] | table[i + 1] | table[i + 2] | table[i + 3])) {
+            i += 3;
+            continue;
+        }
         pte_t pte = table[i];
+        if (!pte)
+            continue;
 #ifdef CONFIG_SWAP
         if (pte_is_swap(pte)) {
-            if (put_count) {
-                frame_put_many(put_batch, put_count);
-                put_count = 0;
-            }
+            if (put_count) { frame_put_many(put_batch, put_count); put_count = 0; }
             swap_free(pte_to_swp_entry(pte));
             table[i] = 0;
             continue;
         }
 #endif
-        if (!(pte & PTE_V)) continue;
+        if (!(pte & PTE_V))
+            continue;
 
-        int is_leaf = arch_pte_is_leaf(pte);
-        vaddr_t va = base | ((vaddr_t)i * pt_level_size(level));
-
-        if (is_leaf) {
-            pfn_t pfn = phys_to_pfn(arch_pte_addr(pte));
-            if (mm && meta && MM_ST_GET_CLASS(meta->cls[i]) == MM_ST_VMO) {
-                /* Canonical VMO frames have no PTE-owned reference. The
-                 * retained VMAs release their backing after this root walk. */
-                table[i] = 0;
-                continue;
-            }
-            page_cache_page_t *owner = meta && meta->cache_owner
-                                           ? meta->cache_owner[i] : NULL;
-            if (owner) {
-                page_cache_put(owner);
-                table[i] = 0;
-                continue;
-            }
-            if (mm && frame_is_page_cache(pfn) &&
-                MM_ST_GET_CLASS(meta ? meta->cls[i] : 0) ==
-                    MM_ST_FILE_PRIVATE) {
-                mm_seg_t *vma = mm->mmap;
-                while (vma && (va < vma->start || va >= vma->end))
-                    vma = vma->next;
-                page_cache_page_t *page =
-                    mm_file_cache_mapping_get(vma, va, pfn);
-                if (page) {
-                    page_cache_put(page);
-                    page_cache_put(page);
-                    table[i] = 0;
-                    continue;
-                }
-            }
-            /* Ownership follows the user address range, including protected
-             * leaves whose user-access permission is temporarily cleared. */
-            put_batch[put_count++] = pfn;
+        vaddr_t va = base | ((vaddr_t)i * span);
+        if (arch_pte_is_leaf(pte)) {
+            pt_destroy_leaf_entry(mm, meta, i, va, pte, put_batch, &put_count);
             table[i] = 0;
-            if (put_count == 64) {
-                frame_put_many(put_batch, put_count);
-                put_count = 0;
-            }
-        } else {
-            if (put_count) {
-                frame_put_many(put_batch, put_count);
-                put_count = 0;
-            }
-            paddr_t next_pa = arch_pte_addr(pte);
-            pfn_t next_pfn = phys_to_pfn(next_pa);
-            if ((next_pa & (PAGE_SIZE - 1)) || !pfn_valid(next_pfn)) {
-                klog_event(KLOG_ERR, NULL,
-                           "[ERR] pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
-                           level, i, (unsigned long)pte, (unsigned long)next_pa);
-                table[i] = 0;
-                continue;
-            }
-            pte_t *next = arch_pte_to_ptr(pte);
-            pt_destroy_user_recursive(mm, next, level - 1, va);
-            pt_free_table(next, level - 1);
-            table[i] = 0;
-            mm_pt_note_absent(table, level, i);
+            continue;
         }
+
+        if (put_count) { frame_put_many(put_batch, put_count); put_count = 0; }
+        paddr_t next_pa = arch_pte_addr(pte);
+        pfn_t next_pfn = phys_to_pfn(next_pa);
+        if ((next_pa & (PAGE_SIZE - 1)) || !pfn_valid(next_pfn)) {
+            klog_event(KLOG_ERR, NULL,
+                       "[ERR] pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
+                       level, i, (unsigned long)pte, (unsigned long)next_pa);
+            table[i] = 0;
+            continue;
+        }
+        pte_t *next = arch_pte_to_ptr(pte);
+        pt_destroy_user_recursive(mm, next, level - 1, va);
+        pt_free_table(next, level - 1);
+        table[i] = 0;
     }
     if (put_count)
         frame_put_many(put_batch, put_count);

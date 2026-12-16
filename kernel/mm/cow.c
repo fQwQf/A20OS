@@ -409,6 +409,30 @@ static int cow_file_range_refaultable(const mm_seg_t *vma, pte_t *node,
  * active C walker. In the latter case parent->lock keeps the borrowed table
  * alive. We still take the node lock and re-read the slot before pinning; the
  * borrowed address only avoids rediscovering the same leaf from the root. */
+static page_cache_page_t *cow_pin_file_pcp(const mm_seg_t *vma, pte_t *stab,
+                                           int level, uintptr_t va, pfn_t pfn,
+                                           uint8_t cls)
+{
+    if (!vma || !(vma->vm_flags & VM_FILE))
+        return NULL;
+    page_cache_page_t *pcp = NULL;
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    if (stab) {
+        pcp = mm_pt_cache_peek(stab, arch_pt_vpn(va, level));
+        if (pcp && page_cache_pfn(pcp) == pfn)
+            page_cache_pin(pcp);
+        else
+            pcp = NULL;
+    }
+#else
+    (void)stab;
+    (void)level;
+#endif
+    if (!pcp && cls != MM_ST_ANON_MAPPED && frame_is_page_cache(pfn))
+        pcp = mm_file_cache_mapping_get((mm_seg_t *)vma, va, pfn);
+    return pcp;
+}
+
 static int a20_cow_share_snapshot_from_slot(
     mm_struct_t *parent, uintptr_t va, int level, pte_t *src_pte, pte_t *stab,
     mm_seg_t *known_vma, struct a20_cow_shared_snapshot *out)
@@ -418,43 +442,20 @@ static int a20_cow_share_snapshot_from_slot(
         mm_pt_node_lock(stab);
 #endif
     pte_t source = *src_pte;
-    if (!(source & PTE_V) || !arch_pte_is_leaf(source)) {
-#if defined(ARCH_HAS_PGTABLE_OPS)
-        if (stab)
-            mm_pt_node_unlock(stab);
-#endif
-        return 0;
-    }
+    if (!(source & PTE_V) || !arch_pte_is_leaf(source))
+        goto fail_unlock;
     mm_seg_t *vma = known_vma ? known_vma : mm_seg_find(parent, va);
-    if (known_vma && (va < known_vma->start || va >= known_vma->end)) {
-#if defined(ARCH_HAS_PGTABLE_OPS)
-        if (stab)
-            mm_pt_node_unlock(stab);
-#endif
-        return 0;
-    }
+    if (known_vma && (va < known_vma->start || va >= known_vma->end))
+        goto fail_unlock;
     int is_vmo = vma && (vma->vm_flags & VM_VMO);
-    int is_file = vma && (vma->vm_flags & VM_FILE);
     pfn_t pfn = phys_to_pfn(arch_pte_addr(source));
     uint8_t cls = mm_fork_page_class(stab, level, va, vma);
-    page_cache_page_t *pcp = NULL;
 #if defined(ARCH_HAS_PGTABLE_OPS)
     if (stab && cow_file_leaf_refaultable(vma, mm_pt_meta(stab),
-                                         arch_pt_vpn(va, level), level, source)) {
-        mm_pt_node_unlock(stab);
-        return 0;
-    }
-    if (is_file && stab) {
-        pcp = mm_pt_cache_peek(stab, arch_pt_vpn(va, level));
-        if (pcp && page_cache_pfn(pcp) == pfn)
-            page_cache_pin(pcp);
-        else
-            pcp = NULL;
-    }
+                                          arch_pt_vpn(va, level), level, source))
+        goto fail_unlock;
 #endif
-    if (!pcp && is_file && cls != MM_ST_ANON_MAPPED &&
-        frame_is_page_cache(pfn))
-        pcp = mm_file_cache_mapping_get(vma, va, pfn);
+    page_cache_page_t *pcp = cow_pin_file_pcp(vma, stab, level, va, pfn, cls);
     if (!pcp && !is_vmo)
         frame_get(pfn);
     out->slot = src_pte;
@@ -468,6 +469,12 @@ static int a20_cow_share_snapshot_from_slot(
     out->pcp = pcp;
     out->kind = pcp ? 2 : (is_vmo ? 0 : 1);
     return 1;
+fail_unlock:
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    if (stab)
+        mm_pt_node_unlock(stab);
+#endif
+    return 0;
 }
 
 int a20_cow_share_snapshot(void *parent_ptr, uintptr_t va, int level,
@@ -636,6 +643,125 @@ static int cow_child_batch_empty(mm_struct_t *child, uintptr_t start,
     }
     return 1;
 }
+static int cow_batch_check_policy(mm_struct_t *parent, uintptr_t start,
+                                  uintptr_t end, int shared,
+                                  mm_seg_t **vma_out, int *borrowed_vmo_out)
+{
+    mm_seg_t *vma = mm_seg_find(parent, start);
+    int borrowed_vmo = vma && (vma->vm_flags & VM_VMO) && shared;
+    const uint64_t excluded = VM_PFNMAP | VM_DONTFORK | VM_WIPEONFORK;
+    if (vma) {
+        if (start < vma->start || end > vma->end ||
+            (!(vma->vm_flags & (VM_ANON | VM_FILE)) && !borrowed_vmo) ||
+            ((vma->vm_flags & VM_VMO) && !borrowed_vmo) ||
+            (vma->vm_flags & excluded))
+            return 0;
+    } else {
+        for (mm_seg_t *v = parent->mmap; v; v = v->next) {
+            if (v->start >= end)
+                break;
+            if (v->end > start)
+                return 0;
+        }
+    }
+    *vma_out = vma;
+    *borrowed_vmo_out = borrowed_vmo;
+    return 1;
+}
+
+static int cow_batch_class_ok(uint32_t cls, const mm_seg_t *vma,
+                              int borrowed_vmo)
+{
+    if (!vma)
+        return cls == MM_ST_ANON_MAPPED;
+    if (borrowed_vmo)
+        return cls == MM_ST_VMO;
+    return cls == MM_ST_ANON_MAPPED || cls == MM_ST_ANON_SHARED ||
+           cls == MM_ST_FILE_PRIVATE || cls == MM_ST_FILE_SHARED;
+}
+
+static int cow_batch_scan_locked(pte_t *node, pt_meta_t *node_meta, int first,
+                                 size_t nr, int shared, const mm_seg_t *vma,
+                                 int borrowed_vmo, pte_t **slots, pfn_t *pfns,
+                                 struct a20_cow_anon_batch_page *out)
+{
+    for (size_t i = 0; i < nr; i++) {
+        int index = first + (int)i;
+        pte_t *slot = &node[index];
+        pte_t source = *slot;
+        slots[i] = slot;
+        pfns[i] = 0;
+        out[i] = (struct a20_cow_anon_batch_page){0};
+        if (!source)
+            continue;
+        uint32_t cls = MM_ST_GET_CLASS(node_meta->cls[index]);
+        if (!(source & PTE_V) || !arch_pte_is_leaf(source) ||
+            !cow_batch_class_ok(cls, vma, borrowed_vmo) ||
+            (node_meta->safe[index >> 3] & (MM_SAFE_UFFD | MM_SAFE_NO_FA)))
+            return 0;
+        pfn_t pfn = phys_to_pfn(arch_pte_addr(source));
+        if (!pfn_valid(pfn))
+            return 0;
+        if (!shared && cow_file_leaf_refaultable(vma, node_meta, index, 0, source))
+            continue;
+        pfns[i] = pfn;
+        out[i].pfn = pfn;
+        out[i].class = cls;
+        out[i].flags = shared ? arch_pte_flags(source) : mm_cow_flags(source);
+    }
+    return 1;
+}
+
+static void cow_batch_pin_and_downgrade_locked(
+    mm_struct_t *parent, uintptr_t start, pte_t *node, pt_meta_t *node_meta,
+    int first, size_t nr, int shared, mm_seg_t *vma, int borrowed_vmo,
+    pte_t **slots, const pfn_t *pfns, struct a20_cow_anon_batch_page *out)
+{
+    pfn_t frame_pfns[A20_COW_ANON_BATCH_PAGES];
+    size_t frame_count = 0;
+    int is_file = vma && (vma->vm_flags & VM_FILE);
+    for (size_t i = 0; i < nr; i++) {
+        if (!out[i].class || borrowed_vmo)
+            continue;
+        uintptr_t va = start + (uintptr_t)i * PAGE_SIZE;
+        page_cache_page_t *pcp = is_file && node_meta->cache_owner
+                                     ? node_meta->cache_owner[first + (int)i] : NULL;
+        if (pcp && page_cache_pfn(pcp) == pfns[i])
+            page_cache_pin(pcp);
+        else
+            pcp = NULL;
+        if (!pcp && is_file && out[i].class != MM_ST_ANON_MAPPED &&
+            frame_is_page_cache(pfns[i]))
+            pcp = mm_file_cache_mapping_get(vma, va, pfns[i]);
+        if (pcp) {
+            out[i].pcp = pcp;
+            out[i].kind = 2;
+        } else {
+            out[i].kind = 1;
+            frame_pfns[frame_count++] = pfns[i];
+        }
+    }
+    if (frame_count)
+        frame_get_many(frame_pfns, frame_count);
+    if (shared)
+        return;
+    for (size_t i = 0; i < nr; i++) {
+        if (!out[i].class)
+            continue;
+        pte_t source = *slots[i];
+        if (source & (PTE_W | PTE_COW)) {
+            struct a20_cow_shared_snapshot snap = {
+                .slot = slots[i], .node = node,
+                .pa = arch_pte_addr(source), .pfn = pfns[i],
+                .raw_flags = arch_pte_flags(source),
+                .cow_flags = mm_cow_flags(source),
+                .w_or_cow = 1, .class = out[i].class,
+            };
+            cow_share_downgrade(parent, start + (uintptr_t)i * PAGE_SIZE, 0,
+                                &snap, snap.cow_flags, node_meta);
+        }
+    }
+}
 #endif /* ARCH_HAS_PGTABLE_OPS */
 
 /* The caller is the active level-0 C walker under parent->lock. `node` is its
@@ -651,149 +777,41 @@ int a20_cow_share_anon_batch_snapshot(
     mm_struct_t *parent = parent_ptr;
     mm_struct_t *child = child_ptr;
     if (!parent || !child || !parent->pgdir || !child->pgdir || !node || !out ||
-        nr == 0 || nr > A20_COW_ANON_BATCH_PAGES ||
+        nr == 0 || nr > A20_COW_ANON_BATCH_PAGES || (start & (PAGE_SIZE - 1)) ||
         start > (uintptr_t)-1 - nr * PAGE_SIZE)
-        return 0;
-    const uintptr_t bytes = nr * PAGE_SIZE;
-    if (start & (PAGE_SIZE - 1))
         return 0;
 
     int first = arch_pt_vpn(start, 0);
     int entries = arch_pt_level_entries(0);
-    if (first < 0 || entries <= 0 || nr > (size_t)(entries - first))
-        return 0;
     pt_meta_t *node_meta = mm_pt_meta(node);
-    if (!node_meta || mm_pt_meta_level(node_meta) != 0)
+    if (first < 0 || entries <= 0 || nr > (size_t)(entries - first) ||
+        !node_meta || mm_pt_meta_level(node_meta) != 0)
         return 0;
 
-    uintptr_t end = start + bytes;
-    /* mm_fork() holds parent->lock, so this single VMA record and its policy
-     * remain stable for the complete source snapshot. */
-    mm_seg_t *vma = mm_seg_find(parent, start);
-    int borrowed_vmo = vma && (vma->vm_flags & VM_VMO) && shared;
-    const uint64_t excluded = VM_PFNMAP | VM_DONTFORK | VM_WIPEONFORK;
-    if (vma) {
-        if (start < vma->start || end > vma->end ||
-            (!(vma->vm_flags & (VM_ANON | VM_FILE)) && !borrowed_vmo) ||
-            ((vma->vm_flags & VM_VMO) && !borrowed_vmo) ||
-            (vma->vm_flags & excluded))
-            return 0;
-    } else {
-        /* Legacy brk/stack pages have no VMA. Prove the entire batch lies in
-         * a gap, not merely its endpoints; a protected VMA may sit inside. */
-        for (mm_seg_t *v = parent->mmap; v; v = v->next) {
-            if (v->start >= end)
-                break;
-            if (v->end > start)
-                return 0;
-        }
-    }
-
-    /* Inspect the unpublished destination before source pinning/downgrade.
-     * An absent upper subtree costs one lookup; an existing empty L0 table
-     * costs one lookup plus one walk instead of per-page root walks. */
+    mm_seg_t *vma = NULL;
+    int borrowed_vmo = 0;
+    if (!cow_batch_check_policy(parent, start, start + nr * PAGE_SIZE, shared,
+                                &vma, &borrowed_vmo))
+        return 0;
     if (!cow_child_batch_empty(child, start, nr, first))
         return 0;
 
     pte_t *slots[A20_COW_ANON_BATCH_PAGES];
     pfn_t pfns[A20_COW_ANON_BATCH_PAGES];
-    pfn_t frame_pfns[A20_COW_ANON_BATCH_PAGES];
-    size_t frame_count = 0;
     mm_pt_node_lock(node);
-    for (size_t i = 0; i < nr; i++) {
-        int index = first + (int)i;
-        pte_t *slot = &node[index];
-        pte_t source = *slot;
-        slots[i] = slot;
-        pfns[i] = 0;
-        out[i] = (struct a20_cow_anon_batch_page){0};
-        if (!source)
-            continue;
-        uint8_t status = node_meta->cls[index];
-        uint32_t cls = MM_ST_GET_CLASS(status);
-        if (!(source & PTE_V) || !arch_pte_is_leaf(source) ||
-            (!vma && cls != MM_ST_ANON_MAPPED) ||
-            (cls != MM_ST_ANON_MAPPED && cls != MM_ST_ANON_SHARED &&
-             cls != MM_ST_FILE_PRIVATE && cls != MM_ST_FILE_SHARED &&
-             !(borrowed_vmo && cls == MM_ST_VMO)) ||
-            (borrowed_vmo && cls != MM_ST_VMO) ||
-            (node_meta->safe[index >> 3] &
-             (MM_SAFE_UFFD | MM_SAFE_NO_FA))) {
-            mm_pt_node_unlock(node);
-            return 0;
-        }
-        pfn_t pfn = phys_to_pfn(arch_pte_addr(source));
-        if (!pfn_valid(pfn)) {
-            mm_pt_node_unlock(node);
-            return 0;
-        }
-        if (!shared && cow_file_leaf_refaultable(vma, node_meta, index, 0, source))
-            continue;
-        pfns[i] = pfn;
-        out[i].pfn = pfn;
-        out[i].class = cls;
-        out[i].flags = shared ? arch_pte_flags(source) : mm_cow_flags(source);
+    if (!cow_batch_scan_locked(node, node_meta, first, nr, shared, vma,
+                               borrowed_vmo, slots, pfns, out)) {
+        mm_pt_node_unlock(node);
+        return 0;
     }
-
-    /* All entries are validated before any reference or PTE changes. */
-    for (size_t i = 0; i < nr; i++) {
-        if (!out[i].class)
-            continue;
-        /* The child already retained the VMO through its VMA. Its leaves
-         * borrow canonical frames, just like scalar VMO cloning; no PTE-owned
-         * frame reference is acquired or released on rollback. */
-        if (borrowed_vmo)
-            continue;
-        uintptr_t va = start + (uintptr_t)i * PAGE_SIZE;
-        page_cache_page_t *pcp = vma && (vma->vm_flags & VM_FILE) &&
-                                         node_meta->cache_owner
-            ? node_meta->cache_owner[first + (int)i] : NULL;
-        if (pcp && page_cache_pfn(pcp) == pfns[i])
-            page_cache_pin(pcp);
-        else
-            pcp = NULL;
-        if (!pcp && vma && (vma->vm_flags & VM_FILE) &&
-            out[i].class != MM_ST_ANON_MAPPED &&
-            frame_is_page_cache(pfns[i]))
-            pcp = mm_file_cache_mapping_get(vma, va, pfns[i]);
-        if (pcp) {
-            out[i].pcp = pcp;
-            out[i].kind = 2;
-        } else {
-            out[i].kind = 1;
-            frame_pfns[frame_count++] = pfns[i];
-        }
-    }
-    frame_get_many(frame_pfns, frame_count);
-    for (size_t i = 0; i < nr; i++) {
-        if (!out[i].class)
-            continue;
-        pte_t source = *slots[i];
-        if (!shared && (source & (PTE_W | PTE_COW))) {
-            struct a20_cow_shared_snapshot snap = {0};
-            uintptr_t va = start + (uintptr_t)i * PAGE_SIZE;
-            snap.slot = slots[i];
-            snap.node = node;
-            snap.pa = arch_pte_addr(source);
-            snap.pfn = pfns[i];
-            snap.raw_flags = arch_pte_flags(source);
-            snap.cow_flags = mm_cow_flags(source);
-            snap.w_or_cow = 1;
-            snap.class = out[i].class;
-            cow_share_downgrade(parent, va, 0, &snap, snap.cow_flags,
-                                node_meta);
-        }
-    }
+    cow_batch_pin_and_downgrade_locked(parent, start, node, node_meta, first,
+                                       nr, shared, vma, borrowed_vmo, slots,
+                                       pfns, out);
     mm_pt_node_unlock(node);
     return 1;
 #else
-    (void)parent_ptr;
-    (void)child_ptr;
-    (void)start;
-    (void)node;
-    (void)out;
-    (void)nr;
-    (void)shared;
+    (void)parent_ptr; (void)child_ptr; (void)start; (void)node;
+    (void)out; (void)nr; (void)shared;
     return 0;
 #endif /* ARCH_HAS_PGTABLE_OPS */
 }
@@ -849,10 +867,101 @@ int mm_fork_clone_leaf(mm_struct_t *child, mm_struct_t *parent,
     return a20_cow_clone_leaf_rust(child, parent, va, level, shared);
 }
 
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+static int mm_fork_try_batch(mm_struct_t *child, mm_struct_t *parent,
+                             pte_t *table, int i, int entries,
+                             vaddr_t entry_base, vaddr_t end, int shared,
+                             int checked, mm_seg_t *vma, int *skip_out)
+{
+    if (!((!checked && vma && entry_base >= vma->start && entry_base < vma->end) ||
+          (checked && !vma && !mm_seg_find(parent, entry_base))))
+        return 0;
+    size_t nr = A20_COW_ANON_BATCH_PAGES;
+    size_t range_pages = (end - entry_base) / PAGE_SIZE;
+    size_t vma_pages = vma ? (vma->end - entry_base) / PAGE_SIZE : range_pages;
+    if (nr > (size_t)(entries - i))
+        nr = (size_t)(entries - i);
+    if (nr > range_pages)
+        nr = range_pages;
+    if (nr > vma_pages)
+        nr = vma_pages;
+    if (nr == 0)
+        return 0;
+    /* Tighten the batch span to the last non-empty slot while remembering the
+     * full scanned window so trailing holes are skipped in O(1). */
+    size_t actual_nr = 1;
+    for (size_t k = 1; k < nr; k++) {
+        if (table[i + (int)k])
+            actual_nr = k + 1;
+    }
+    a20_perf_token_t timing = a20_perf_begin();
+    int timed = timing.generation != 0;
+    int batch = a20_cow_clone_anon_batch_rust(child, parent, entry_base, table,
+                                              actual_nr, shared);
+    if (timed)
+        a20_perf_finish(A20_PERF_MM_FORK_BATCH_CALLS,
+                        A20_PERF_MM_FORK_BATCH_TICKS, timing);
+    if (batch > 0)
+        *skip_out = (int)nr - 1;
+    return batch;
+}
+#endif
+
+static int mm_fork_clone_scalar_leaf(mm_struct_t *child, mm_struct_t *parent,
+                                     pte_t *pte, pte_t *table, int level,
+                                     vaddr_t entry_base, int shared,
+                                     int checked, mm_seg_t *vma)
+{
+    a20_perf_token_t timing = a20_perf_begin();
+    int timed = timing.generation != 0;
+    int r;
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    r = a20_cow_clone_leaf_at_rust(child, parent, entry_base, level,
+                                   shared, checked, pte, table, vma);
+#else
+    (void)table;
+    (void)vma;
+    r = checked ? mm_fork_clone_page(child, parent, entry_base, shared)
+                : mm_fork_clone_leaf(child, parent, pte, entry_base, level, shared);
+#endif
+    if (timed)
+        a20_perf_finish(A20_PERF_MM_FORK_SCALAR_CALLS,
+                        A20_PERF_MM_FORK_SCALAR_TICKS, timing);
+    return r;
+}
+
+static int mm_fork_clone_entry(mm_struct_t *child, mm_struct_t *parent,
+                               pte_t *table, int i, int level,
+                               vaddr_t entry_base, vaddr_t start, vaddr_t end,
+                               int shared, int checked, mm_seg_t *vma)
+{
+    pte_t *pte = &table[i];
+#ifdef CONFIG_SWAP
+    if (level == 0 && pte_is_swap(*pte)) {
+        int r = checked ? mm_fork_clone_page(child, parent, entry_base, shared)
+                        : mm_clone_swap_page(child, entry_base, parent, entry_base);
+        return (r < 0 && (checked || (r != -EEXIST && r != -EAGAIN))) ? r : 0;
+    }
+#endif
+    if (!(*pte & PTE_V))
+        return 0;
+    if (arch_pte_is_leaf(*pte)) {
+        if (checked && entry_base < start)
+            return 0;
+        return mm_fork_clone_scalar_leaf(child, parent, pte, table, level,
+                                         entry_base, shared, checked, vma);
+    }
+    if (level > 0)
+        return mm_fork_clone_level(child, parent, arch_pte_to_ptr(*pte),
+                                   level - 1, entry_base, start, end, shared,
+                                   checked, vma);
+    return 0;
+}
+
 static int mm_fork_clone_level(mm_struct_t *child, mm_struct_t *parent,
-                                pte_t *table, int level, vaddr_t base,
-                                vaddr_t start, vaddr_t end, int shared,
-                                int checked, mm_seg_t *vma) {
+                               pte_t *table, int level, vaddr_t base,
+                               vaddr_t start, vaddr_t end, int shared,
+                               int checked, mm_seg_t *vma) {
     if (!table || start >= end)
         return 0;
 
@@ -861,115 +970,43 @@ static int mm_fork_clone_level(mm_struct_t *child, mm_struct_t *parent,
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
     if (!checked && !shared && level == 0 && vma &&
         start >= vma->start && end <= vma->end) {
-        int first = start > base ? (start - base) / PAGE_SIZE : 0;
+        int first = start > base ? (int)((start - base) / PAGE_SIZE) : 0;
         int last = end - base < (vaddr_t)entries * PAGE_SIZE
-            ? (int)((end - base) / PAGE_SIZE) : entries;
+                       ? (int)((end - base) / PAGE_SIZE) : entries;
         if (first < last && cow_file_range_refaultable(vma, table, first, last - first))
             return 0;
     }
 #endif
-    /* A VMA may begin near the end of every table on its path. Jump to its
-     * first overlapping slot instead of scanning the preceding entries. Keep
-     * the wide offset until the bound check (public callers can pass disjoint
-     * ranges); partial huge leaves still follow the checked base rule below. */
     vaddr_t first_slot = start > base ? (start - base) / span : 0;
     if (first_slot >= (vaddr_t)entries)
         return 0;
     for (int i = (int)first_slot; i < entries; i++) {
         vaddr_t entry_base = base + (vaddr_t)i * span;
-        vaddr_t entry_end = entry_base + span;
-        if (entry_end <= start)
+        if (entry_base + span <= start)
             continue;
         if (entry_base >= end)
             break;
-
-        pte_t *pte = &table[i];
-        /* Empty slots carry no references. In particular, do not construct
-         * a Rust batch, probe the child, or lock the source for a hole-only
-         * prefix of a sparsely populated leaf table. */
-        if (!*pte)
+        if (!table[i])
             continue;
 
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-        if (level == 0 && entry_base >= start &&
-            ((!checked && vma && entry_base >= vma->start && entry_base < vma->end) ||
-             (checked && !vma && !mm_seg_find(parent, entry_base)))) {
-            size_t nr = A20_COW_ANON_BATCH_PAGES;
-            size_t range_pages = (end - entry_base) / PAGE_SIZE;
-            size_t vma_pages = vma ? (vma->end - entry_base) / PAGE_SIZE : range_pages;
-            if (nr > (size_t)(entries - i))
-                nr = entries - i;
-            if (nr > range_pages)
-                nr = range_pages;
-            if (nr > vma_pages)
-                nr = vma_pages;
-            if (nr >= 2) {
-                a20_perf_token_t timing = a20_perf_begin();
-                int timed = timing.generation != 0;
-                int batch = a20_cow_clone_anon_batch_rust(
-                    child, parent, entry_base, table, nr, shared);
-                if (timed) {
-                    a20_perf_finish(A20_PERF_MM_FORK_BATCH_CALLS, A20_PERF_MM_FORK_BATCH_TICKS, timing);
-                }
-                if (batch < 0)
-                    return batch;
-                if (batch > 0) {
-                    i += (int)nr - 1;
-                    continue;
-                }
-            }
-        }
-#endif
-
-#ifdef CONFIG_SWAP
-        if (level == 0 && pte_is_swap(*pte)) {
-            int r = checked
-                        ? mm_fork_clone_page(child, parent, entry_base, shared)
-                        : mm_clone_swap_page(child, entry_base, parent, entry_base);
-            if (r < 0 && (checked || (r != -EEXIST && r != -EAGAIN)))
-                return r;
-            continue;
-        }
-#endif
-        if (!(*pte & PTE_V))
-            continue;
-
-        if (arch_pte_is_leaf(*pte)) {
-            /* The old address loop only cloned a huge leaf at its base;
-             * starting in its middle must not acquire an extra reference. */
-            if (checked && entry_base < start)
+        if (level == 0 && entry_base >= start) {
+            int skip = 0;
+            int batch = mm_fork_try_batch(child, parent, table, i, entries,
+                                          entry_base, end, shared, checked, vma,
+                                          &skip);
+            if (batch < 0)
+                return batch;
+            if (batch > 0) {
+                i += skip;
                 continue;
-            int r;
-            a20_perf_token_t timing = a20_perf_begin();
-            int timed = timing.generation != 0;
-#if defined(ARCH_HAS_PGTABLE_OPS)
-            /* This leaf and its table came from the active walker. The caller
-             * holds parent->lock, so Rust can apply checked policy/dst rules
-             * and the C snapshot can validate/pin this exact slot without a
-             * second root walk. */
-            r = a20_cow_clone_leaf_at_rust(child, parent, entry_base, level,
-                                           shared, checked, pte, table, vma);
-#else
-            r = checked
-                    ? mm_fork_clone_page(child, parent, entry_base, shared)
-                    : mm_fork_clone_leaf(child, parent, pte, entry_base, level,
-                                         shared);
-#endif
-            if (timed) {
-                a20_perf_finish(A20_PERF_MM_FORK_SCALAR_CALLS, A20_PERF_MM_FORK_SCALAR_TICKS, timing);
             }
-            if (r < 0)
-                return r;
-            continue;
         }
-
-        if (level > 0) {
-            int r = mm_fork_clone_level(child, parent, arch_pte_to_ptr(*pte),
-                                       level - 1, entry_base, start, end, shared,
-                                       checked, vma);
-            if (r < 0)
-                return r;
-        }
+#endif
+        int r = mm_fork_clone_entry(child, parent, table, i, level, entry_base,
+                                    start, end, shared, checked, vma);
+        if (r < 0)
+            return r;
     }
     return 0;
 }
