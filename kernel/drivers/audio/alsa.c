@@ -266,10 +266,9 @@ int alsa_pcm_device_count(class_device_t *cdev)
         driver_endpoint_put(endpoint);
         return (int)count;
     }
-    if (ret != -EOPNOTSUPP)
-        return 0;
     const void *table;
-    if (!cdev || class_device_ops_begin(cdev, DEV_CLASS_AUDIO, &table) != 0)
+    if (ret != -EOPNOTSUPP || !cdev ||
+        class_device_ops_begin(cdev, DEV_CLASS_AUDIO, &table) != 0)
         return 0;
     const audio_dev_ops_t *ops = table;
     int pcm = ops && (ops->caps.flags & A20_AUDIO_CAP_PCM);
@@ -280,43 +279,37 @@ int alsa_pcm_device_count(class_device_t *cdev)
 int alsa_pcm_device_info(class_device_t *cdev, unsigned device,
                          uint32_t *flags, const char **name)
 {
-    if (!cdev)
-        return -EINVAL;
+    if (!cdev) return -EINVAL;
     driver_endpoint_t *endpoint;
     struct driver_protocol_access access;
     const audio_pcm_set_ops_t *set;
     int ret = alsa_pcm_protocol_begin(cdev, &endpoint, &access, &set);
     if (ret == 0) {
-        if (device >= set->count || !set->pcm[device] ||
-            set->pcm[device]->struct_size < sizeof(audio_pcm_ops_t)) {
+        const audio_pcm_ops_t *pcm =
+            (device < set->count) ? set->pcm[device] : NULL;
+        if (!pcm || pcm->struct_size < sizeof(audio_pcm_ops_t)) {
             driver_protocol_end(&access);
             driver_endpoint_put(endpoint);
             return -ENOENT;
         }
-        const audio_pcm_ops_t *pcm = set->pcm[device];
         if (flags)
-            *flags = pcm->flags ? pcm->flags
-                                : (A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE);
+            *flags = pcm->flags ? pcm->flags : (A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE);
         if (name)
             *name = pcm->name ? pcm->name : "A20 PCM";
         driver_protocol_end(&access);
         driver_endpoint_put(endpoint);
         return 0;
     }
-    if (ret != -EOPNOTSUPP)
-        return ret;
+    if (ret != -EOPNOTSUPP) return ret;
     const void *table;
     if (class_device_ops_begin(cdev, DEV_CLASS_AUDIO, &table) != 0)
         return -ENODEV;
     const audio_dev_ops_t *ops = table;
     int pcm = ops && (ops->caps.flags & A20_AUDIO_CAP_PCM);
     class_device_call_end(cdev);
-    if (!pcm || device != 0)
-        return -ENOENT;
-    if (flags)
-        *flags = A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE;
-    if (name)
-        *name = "A20 PCM";
+    if (!pcm || device != 0) return -ENOENT;
+    if (flags) *flags = A20_AUDIO_PCM_PLAYBACK | A20_AUDIO_PCM_CAPTURE;
+    if (name) *name = "A20 PCM";
     return 0;
 }
 
@@ -699,17 +692,21 @@ static int hw_params_mask_has(const struct snd_mask *mask, unsigned int value)
     return !!(mask->bits[value / 32] & (1u << (value % 32)));
 }
 
+static void hw_params_interval_fix(struct snd_pcm_hw_params *hp,
+                                   unsigned int param, unsigned int val)
+{
+    hw_params_interval_set(&hp->intervals[HW_PARAM_INT_IDX(param)], val, val);
+}
+
 static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
 {
     struct snd_pcm_hw_params hp;
     if (copy_from_user(&hp, arg, sizeof(hp)) < 0)
         return -EFAULT;
-
-    int r;
     if (!(alsa_stream_caps(ctx)->flags & A20_AUDIO_CAP_PCM))
         return -EOPNOTSUPP;
 
-    r = alsa_pcm_limit_buffer(ctx, &hp);
+    int r = alsa_pcm_limit_buffer(ctx, &hp);
     if (r == 0)
         r = hw_params_refine_constraints(&hp, ctx);
     if (r < 0)
@@ -721,32 +718,22 @@ static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
                             SNDRV_PCM_FORMAT_S16_LE))
         return -EINVAL;
 
-    const struct snd_interval *ch_itv =
-        &hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_CHANNELS)];
-    const struct snd_interval *rate_itv =
-        &hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_RATE)];
-    const struct snd_interval *period_itv =
-        &hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIOD_SIZE)];
+    unsigned int channels = hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_CHANNELS)].min;
+    unsigned int rate = hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_RATE)].min;
+    unsigned int period = hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIOD_SIZE)].min;
     const struct snd_interval *buffer_itv =
         &hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_BUFFER_SIZE)];
-    /* Every negotiated parameter must become a single value inside the range
-     * the application offered; alsa-lib validates the returned params and
-     * rejects a range where it asked for a value. */
-    unsigned int channels = ch_itv->min;
-    unsigned int rate = rate_itv->min;
-    unsigned int period = period_itv->min;
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_CHANNELS)], channels, channels);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_RATE)], rate, rate);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIOD_SIZE)], period, period);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_CHANNELS, channels);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_RATE, rate);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, period);
     if (hw_params_refine_constraints(&hp, ctx) < 0)
         return -EINVAL;
     uint64_t buffer_candidate = hw_params_div_ceil(buffer_itv->min, period) * period;
-    if (buffer_candidate > 0xffffffffU)
+    if (buffer_candidate > 0xffffffffU ||
+        !hw_params_interval_allows(buffer_itv, (unsigned int)buffer_candidate))
         return -EINVAL;
     unsigned int buffer = (unsigned int)buffer_candidate;
-    if (!hw_params_interval_allows(buffer_itv, buffer))
-        return -EINVAL;
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_BUFFER_SIZE)], buffer, buffer);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, buffer);
     if (hw_params_refine_constraints(&hp, ctx) < 0)
         return -EINVAL;
 
@@ -764,39 +751,27 @@ static int alsa_pcm_hw_params(alsa_pcm_ctx_t *ctx, void *arg)
                        SNDRV_PCM_FORMAT_S16_LE);
     hw_params_mask_set(&hp.masks[HW_PARAM_MASK_IDX(SNDRV_PCM_HW_PARAM_SUBFORMAT)],
                        SNDRV_PCM_SUBFORMAT_STD);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_SAMPLE_BITS)], 16, 16);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_FRAME_BITS)],
-                           16 * channels, 16 * channels);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_CHANNELS)],
-                           channels, channels);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_RATE)],
-                           rate, rate);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIOD_SIZE)],
-                           period, period);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIOD_BYTES)],
-                           period * channels * 2, period * channels * 2);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_PERIODS)],
-                           buffer / period, buffer / period);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_BUFFER_SIZE)],
-                           buffer, buffer);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_BUFFER_BYTES)],
-                           buffer * channels * 2, buffer * channels * 2);
-    hw_params_interval_set(&hp.intervals[HW_PARAM_INT_IDX(SNDRV_PCM_HW_PARAM_TICK_TIME)], 0, 0);
-    hp.flags = 0;
-    hp.rmask = 0;
-    hp.cmask = 0;
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_SAMPLE_BITS, 16);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_FRAME_BITS, 16 * channels);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_CHANNELS, channels);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_RATE, rate);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, period);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_PERIOD_BYTES, period * channels * 2);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_PERIODS, buffer / period);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, buffer);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_BUFFER_BYTES, buffer * channels * 2);
+    hw_params_interval_fix(&hp, SNDRV_PCM_HW_PARAM_TICK_TIME, 0);
+    hp.flags = hp.rmask = hp.cmask = hp.fifo_size = 0;
     hp.info = ALSA_PCM_INFO_FLAGS;
     hp.msbits = 16;
     hp.rate_num = rate;
     hp.rate_den = 1;
-    hp.fifo_size = 0;
 
-    /* Configure the A20 backend. */
-    a20_audio_format_t fmt;
-    memset(&fmt, 0, sizeof(fmt));
-    fmt.rate = ctx->rate;
-    fmt.channels = (uint16_t)ctx->channels;
-    fmt.format = A20_AUDIO_FORMAT_S16_LE;
+    a20_audio_format_t fmt = {
+        .rate = ctx->rate,
+        .channels = (uint16_t)ctx->channels,
+        .format = A20_AUDIO_FORMAT_S16_LE,
+    };
     r = alsa_pcm_stream_set_format(ctx, &fmt);
     if (r < 0)
         return r;
@@ -851,6 +826,30 @@ static int alsa_pcm_status(alsa_pcm_ctx_t *ctx, void *arg)
     return copy_to_user(arg, &st, sizeof(st)) < 0 ? -EFAULT : 0;
 }
 
+static int alsa_pcm_write_retry(alsa_pcm_ctx_t *ctx,
+                                const audio_backend_write_t *write)
+{
+    int n = -EAGAIN;
+    for (unsigned attempt = 0; attempt < 512U; attempt++) {
+        n = alsa_pcm_stream_write(ctx, write);
+        if (n != -EAGAIN)
+            break;
+        if (attempt < 32U) {
+            proc_yield();
+        } else {
+            int w = alsa_pcm_wait_tick();
+            if (w < 0) return w;
+        }
+        /* Distinguish backend lock contention from a genuinely full ring. */
+        audio_backend_status_t cur_status;
+        int sr = alsa_pcm_snapshot(ctx, &cur_status);
+        if (sr < 0) return sr;
+        if (ctx->state == SNDRV_PCM_STATE_XRUN) return -EPIPE;
+        if (!alsa_pcm_avail(ctx, &cur_status)) return -EAGAIN;
+    }
+    return n;
+}
+
 static int alsa_pcm_writei(alsa_pcm_ctx_t *ctx, void *arg)
 {
     struct snd_xferi x;
@@ -861,28 +860,22 @@ static int alsa_pcm_writei(alsa_pcm_ctx_t *ctx, void *arg)
         return copy_to_user(arg, &x, sizeof(x)) < 0 ? -EFAULT : 0;
     }
 
-    int r;
     if (ctx->state != SNDRV_PCM_STATE_PREPARED &&
         ctx->state != SNDRV_PCM_STATE_RUNNING)
         return ctx->state == SNDRV_PCM_STATE_XRUN ? -EPIPE : -EBADFD;
     audio_backend_status_t status;
-    r = alsa_pcm_snapshot(ctx, &status);
-    if (r < 0)
-        return r;
-    if (ctx->state == SNDRV_PCM_STATE_XRUN)
-        return -EPIPE;
+    int r = alsa_pcm_snapshot(ctx, &status);
+    if (r < 0) return r;
+    if (ctx->state == SNDRV_PCM_STATE_XRUN) return -EPIPE;
     uint64_t frames = alsa_pcm_avail(ctx, &status);
-    if (!frames)
-        return -EAGAIN;
-    if (frames > x.frames)
-        frames = x.frames;
+    if (!frames) return -EAGAIN;
+    if (frames > x.frames) frames = x.frames;
     size_t frame_bytes = ctx->channels * (ctx->format == SNDRV_PCM_FORMAT_S16_LE ? 2 : 1);
     size_t bytes = (size_t)frames * frame_bytes;
     char *kbuf = proc_scratch_buffer(bytes ? bytes : 1);
-    if (!kbuf)
-        return -ENOMEM;
-    if (copy_from_user(kbuf, x.buf, bytes) < 0)
-        return -EFAULT;
+    if (!kbuf) return -ENOMEM;
+    if (copy_from_user(kbuf, x.buf, bytes) < 0) return -EFAULT;
+
     audio_backend_write_t write = {.data = kbuf, .bytes = bytes};
     if (ctx->state == SNDRV_PCM_STATE_PREPARED) {
         uint64_t need = ctx->submitted_frames < ctx->start_threshold ?
@@ -890,33 +883,9 @@ static int alsa_pcm_writei(alsa_pcm_ctx_t *ctx, void *arg)
         if (need <= bytes / frame_bytes)
             write.start_after_bytes = (size_t)need * frame_bytes;
     }
-    int n = -EAGAIN;
-    for (unsigned attempt = 0; attempt < 512U; attempt++) {
-        n = alsa_pcm_stream_write(ctx, &write);
-        if (n != -EAGAIN)
-            break;
-        if (attempt < 32U) {
-            proc_yield();
-        } else {
-            int w = alsa_pcm_wait_tick();
-            if (w < 0)
-                return w;
-        }
-        /* Distinguish backend lock contention (e.g. hda_progress) from a
-         * genuinely full ring: if space is gone, surface -EAGAIN immediately. */
-        audio_backend_status_t cur_status;
-        int sr = alsa_pcm_snapshot(ctx, &cur_status);
-        if (sr < 0)
-            return sr;
-        if (ctx->state == SNDRV_PCM_STATE_XRUN)
-            return -EPIPE;
-        if (!alsa_pcm_avail(ctx, &cur_status))
-            return -EAGAIN;
-    }
-    if (n < 0)
-        return n;
-    if ((size_t)n > bytes || (size_t)n % frame_bytes)
-        return -EIO;
+    int n = alsa_pcm_write_retry(ctx, &write);
+    if (n < 0) return n;
+    if ((size_t)n > bytes || (size_t)n % frame_bytes) return -EIO;
     ctx->submitted_frames += (size_t)n / frame_bytes;
     ctx->appl_ptr = ctx->submitted_frames % ctx->boundary;
     if (write.start_after_bytes && (size_t)n >= write.start_after_bytes)
@@ -949,90 +918,54 @@ static int alsa_pcm_readi(alsa_pcm_ctx_t *ctx, void *arg)
     return copy_to_user(arg, &x, sizeof(x)) < 0 ? -EFAULT : 0;
 }
 
-static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
+static int alsa_pcm_sync_ptr(alsa_pcm_ctx_t *ctx, void *arg)
 {
-    alsa_pcm_ctx_t *ctx = vf ? vf->priv : NULL;
-    if (!ctx)
-        return -EBADF;
+    struct snd_pcm_sync_ptr sp;
+    if (copy_from_user(&sp, arg, sizeof(sp)) < 0)
+        return -EFAULT;
+    if (sp.flags & ~7U)
+        return -EINVAL;
+    if (!(sp.flags & 2U) && sp.c.control.appl_ptr != ctx->appl_ptr)
+        return -EINVAL;
+    if (!(sp.flags & 4U)) {
+        if (!sp.c.control.avail_min ||
+            (ctx->buffer_size && sp.c.control.avail_min > ctx->buffer_size))
+            return -EINVAL;
+        ctx->avail_min = sp.c.control.avail_min;
+    }
+    audio_backend_status_t status;
+    int ret = alsa_pcm_snapshot(ctx, &status);
+    if (ret < 0) return ret;
+    sp.s.status.state = ctx->state;
+    sp.s.status.hw_ptr = ctx->hw_ptr;
+    sp.s.status.suspended_state = 0;
+    alsa_pcm_now(ctx, &sp.s.status.tstamp);
+    sp.s.status.audio_tstamp = sp.s.status.tstamp;
+    sp.c.control.appl_ptr = ctx->appl_ptr;
+    sp.c.control.avail_min = ctx->avail_min;
+    return copy_to_user(arg, &sp, sizeof(sp)) < 0 ? -EFAULT : 0;
+}
 
+static int alsa_pcm_ioctl_misc(alsa_pcm_ctx_t *ctx, unsigned long req, void *arg)
+{
     switch (req) {
     case SNDRV_PCM_IOCTL_PVERSION: {
         int version = SNDRV_PCM_VERSION;
         return copy_to_user(arg, &version, sizeof(version)) < 0 ? -EFAULT : 0;
     }
-    case SNDRV_PCM_IOCTL_INFO:
-        return alsa_pcm_info(ctx, arg);
-    case SNDRV_PCM_IOCTL_HW_REFINE:
-        return alsa_pcm_hw_refine(ctx, arg);
-    case SNDRV_PCM_IOCTL_HW_PARAMS:
-        return alsa_pcm_hw_params(ctx, arg);
-    case SNDRV_PCM_IOCTL_SW_PARAMS:
-        return alsa_pcm_sw_params(ctx, arg);
+    case SNDRV_PCM_IOCTL_INFO:      return alsa_pcm_info(ctx, arg);
+    case SNDRV_PCM_IOCTL_HW_REFINE: return alsa_pcm_hw_refine(ctx, arg);
+    case SNDRV_PCM_IOCTL_HW_PARAMS: return alsa_pcm_hw_params(ctx, arg);
+    case SNDRV_PCM_IOCTL_SW_PARAMS: return alsa_pcm_sw_params(ctx, arg);
     case SNDRV_PCM_IOCTL_STATUS:
+    case SNDRV_PCM_IOCTL_STATUS_EXT:
         return alsa_pcm_status(ctx, arg);
-    case SNDRV_PCM_IOCTL_WRITEI_FRAMES:
-        if (!ctx->playback)
-            return -EBADF;
-        return alsa_pcm_writei(ctx, arg);
-    case SNDRV_PCM_IOCTL_READI_FRAMES:
-        if (ctx->playback)
-            return -EBADF;
-        return alsa_pcm_readi(ctx, arg);
-    case SNDRV_PCM_IOCTL_PREPARE:
-    case SNDRV_PCM_IOCTL_RESET: {
-        int ret = alsa_pcm_stream_stop(ctx);
-        if (ret < 0)
-            return ret;
-        ctx->submitted_frames = ctx->played_frames = ctx->hw_ptr = ctx->appl_ptr = 0;
-        ctx->state = SNDRV_PCM_STATE_PREPARED;
-        audio_backend_status_t status;
-        return alsa_pcm_snapshot(ctx, &status);
-    }
-    case SNDRV_PCM_IOCTL_START: {
-        /* Linux pcm_native.c:snd_pcm_pre_start rejects an empty playback
-         * stream without changing PREPARED. SDL3 deliberately attempts this
-         * once in ALSA_ThreadInit before its first write. Claiming RUNNING
-         * here makes alsa-lib detect an immediate underrun and prevents that
-         * first buffer from ever reaching the hardware. */
-        if (ctx->state != SNDRV_PCM_STATE_PREPARED)
-            return -EBADFD;
-        if (ctx->playback && ctx->submitted_frames == 0)
-            return -EPIPE;
-        int ret = alsa_pcm_backend_ioctl_retry(ctx, AUDIO_BACKEND_START, NULL, 1);
-        if (ret < 0)
-            return ret;
-        ctx->state = SNDRV_PCM_STATE_RUNNING;
-        return 0;
-    }
-    case SNDRV_PCM_IOCTL_XRUN:
-    case SNDRV_PCM_IOCTL_DROP:
-    case SNDRV_PCM_IOCTL_HW_FREE: {
-        int ret = alsa_pcm_stream_stop(ctx);
-        if (ret < 0)
-            return ret;
-        ctx->hw_ptr = ctx->appl_ptr = ctx->submitted_frames = ctx->played_frames = 0;
-        ctx->state = req == SNDRV_PCM_IOCTL_XRUN ? SNDRV_PCM_STATE_XRUN :
-            req == SNDRV_PCM_IOCTL_HW_FREE ? SNDRV_PCM_STATE_OPEN : SNDRV_PCM_STATE_SETUP;
-        return 0;
-    }
-    case SNDRV_PCM_IOCTL_DRAIN: {
-        ctx->state = SNDRV_PCM_STATE_DRAINING;
-        int ret = alsa_pcm_stream_drain(ctx);
-        if (ret < 0)
-            return ret;
-        ctx->hw_ptr = ctx->appl_ptr;
-        ctx->state = SNDRV_PCM_STATE_SETUP;
-        return 0;
-    }
     case SNDRV_PCM_IOCTL_PAUSE:
         return -EOPNOTSUPP;
     case SNDRV_PCM_IOCTL_REWIND:
     case SNDRV_PCM_IOCTL_FORWARD: {
         uint64_t frames = 0;
-        if (copy_from_user(&frames, arg, sizeof(frames)) < 0)
-            return -EFAULT;
-        /* Monotonic RW backend (SNDRV_PCM_INFO_NO_REWINDS): 0 frames moved. */
-        return 0;
+        return copy_from_user(&frames, arg, sizeof(frames)) < 0 ? -EFAULT : 0;
     }
     case SNDRV_PCM_IOCTL_TSTAMP: {
         int mode = 0;
@@ -1040,57 +973,21 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
     }
     case SNDRV_PCM_IOCTL_TTSTAMP: {
         int type;
-        if (copy_from_user(&type, arg, sizeof(type)) < 0)
-            return -EFAULT;
-        if (type < 0 || type > 2)
-            return -EINVAL;
+        if (copy_from_user(&type, arg, sizeof(type)) < 0) return -EFAULT;
+        if (type < 0 || type > 2) return -EINVAL;
         ctx->tstamp_type = type;
         return 0;
     }
     case SNDRV_PCM_IOCTL_USER_PVERSION: {
-        /* alsa-lib announces the UAPI version it was built against; it is
-         * advisory, and rejecting it fails every snd_pcm_open. */
         unsigned int version;
-        if (copy_from_user(&version, arg, sizeof(version)) < 0)
-            return -EFAULT;
-        return 0;
+        return copy_from_user(&version, arg, sizeof(version)) < 0 ? -EFAULT : 0;
     }
-    case SNDRV_PCM_IOCTL_SYNC_PTR: {
-        struct snd_pcm_sync_ptr sp;
-        if (copy_from_user(&sp, arg, sizeof(sp)) < 0)
-            return -EFAULT;
-        if (sp.flags & ~7U)
-            return -EINVAL;
-        /* SYNC_PTR APPL/AVAIL_MIN mean GET, not SET. The RW backend owns
-         * appl_ptr; arbitrary mmap-style cursor changes are unsupported. */
-        if (!(sp.flags & 2U) && sp.c.control.appl_ptr != ctx->appl_ptr)
-            return -EINVAL;
-        if (!(sp.flags & 4U)) {
-            if (!sp.c.control.avail_min ||
-                (ctx->buffer_size && sp.c.control.avail_min > ctx->buffer_size))
-                return -EINVAL;
-            ctx->avail_min = sp.c.control.avail_min;
-        }
-        audio_backend_status_t status;
-        int ret = alsa_pcm_snapshot(ctx, &status);
-        if (ret < 0)
-            return ret;
-        sp.s.status.state = ctx->state;
-        sp.s.status.hw_ptr = ctx->hw_ptr;
-        sp.s.status.suspended_state = 0;
-        alsa_pcm_now(ctx, &sp.s.status.tstamp);
-        sp.s.status.audio_tstamp = sp.s.status.tstamp;
-        sp.c.control.appl_ptr = ctx->appl_ptr;
-        sp.c.control.avail_min = ctx->avail_min;
-        return copy_to_user(arg, &sp, sizeof(sp)) < 0 ? -EFAULT : 0;
-    }
-    case SNDRV_PCM_IOCTL_STATUS_EXT:
-        return alsa_pcm_status(ctx, arg);
+    case SNDRV_PCM_IOCTL_SYNC_PTR:
+        return alsa_pcm_sync_ptr(ctx, arg);
     case SNDRV_PCM_IOCTL_DELAY: {
         audio_backend_status_t status;
         int ret = alsa_pcm_snapshot(ctx, &status);
-        if (ret < 0)
-            return ret;
+        if (ret < 0) return ret;
         int64_t delay = (int64_t)(status.queued_bytes / status.frame_bytes);
         return copy_to_user(arg, &delay, sizeof(delay)) < 0 ? -EFAULT : 0;
     }
@@ -1099,75 +996,102 @@ static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
     }
 }
 
+static int alsa_pcm_ioctl_core(vfile_t *vf, unsigned long req, void *arg)
+{
+    alsa_pcm_ctx_t *ctx = vf ? vf->priv : NULL;
+    if (!ctx) return -EBADF;
+
+    switch (req) {
+    case SNDRV_PCM_IOCTL_WRITEI_FRAMES:
+        return ctx->playback ? alsa_pcm_writei(ctx, arg) : -EBADF;
+    case SNDRV_PCM_IOCTL_READI_FRAMES:
+        return ctx->playback ? -EBADF : alsa_pcm_readi(ctx, arg);
+    case SNDRV_PCM_IOCTL_PREPARE:
+    case SNDRV_PCM_IOCTL_RESET: {
+        int ret = alsa_pcm_stream_stop(ctx);
+        if (ret < 0) return ret;
+        ctx->submitted_frames = ctx->played_frames = ctx->hw_ptr = ctx->appl_ptr = 0;
+        ctx->state = SNDRV_PCM_STATE_PREPARED;
+        audio_backend_status_t status;
+        return alsa_pcm_snapshot(ctx, &status);
+    }
+    case SNDRV_PCM_IOCTL_START: {
+        if (ctx->state != SNDRV_PCM_STATE_PREPARED)
+            return -EBADFD;
+        if (ctx->playback && ctx->submitted_frames == 0)
+            return -EPIPE;
+        int ret = alsa_pcm_backend_ioctl_retry(ctx, AUDIO_BACKEND_START, NULL, 1);
+        if (ret < 0) return ret;
+        ctx->state = SNDRV_PCM_STATE_RUNNING;
+        return 0;
+    }
+    case SNDRV_PCM_IOCTL_XRUN:
+    case SNDRV_PCM_IOCTL_DROP:
+    case SNDRV_PCM_IOCTL_HW_FREE: {
+        int ret = alsa_pcm_stream_stop(ctx);
+        if (ret < 0) return ret;
+        ctx->hw_ptr = ctx->appl_ptr = ctx->submitted_frames = ctx->played_frames = 0;
+        ctx->state = req == SNDRV_PCM_IOCTL_XRUN ? SNDRV_PCM_STATE_XRUN :
+            req == SNDRV_PCM_IOCTL_HW_FREE ? SNDRV_PCM_STATE_OPEN : SNDRV_PCM_STATE_SETUP;
+        return 0;
+    }
+    case SNDRV_PCM_IOCTL_DRAIN: {
+        ctx->state = SNDRV_PCM_STATE_DRAINING;
+        int ret = alsa_pcm_stream_drain(ctx);
+        if (ret < 0) return ret;
+        ctx->hw_ptr = ctx->appl_ptr;
+        ctx->state = SNDRV_PCM_STATE_SETUP;
+        return 0;
+    }
+    default:
+        return alsa_pcm_ioctl_misc(ctx, req, arg);
+    }
+}
+
 static int alsa_pcm_stream_set_format(alsa_pcm_ctx_t *ctx,
                                       const a20_audio_format_t *format)
 {
-    if (ctx->pcm_ops)
-        return ctx->pcm_ops->set_format
-                   ? ctx->pcm_ops->set_format(ctx->device->dev, format) : 0;
-    return ctx->active_ops->set_format
-               ? ctx->active_ops->set_format(ctx->device->dev, format) : 0;
+    int (*fn)(device_t *, const a20_audio_format_t *) =
+        ctx->pcm_ops ? ctx->pcm_ops->set_format : ctx->active_ops->set_format;
+    return fn ? fn(ctx->device->dev, format) : 0;
 }
 
-static int alsa_pcm_stream_ioctl(alsa_pcm_ctx_t *ctx, unsigned long req,
-                                 void *arg)
+static int alsa_pcm_stream_ioctl(alsa_pcm_ctx_t *ctx, unsigned long req, void *arg)
 {
-    if (ctx->pcm_ops)
-        return ctx->pcm_ops->ioctl
-                   ? ctx->pcm_ops->ioctl(ctx->device->dev, req, arg)
-                   : -EOPNOTSUPP;
-    return ctx->active_ops->ioctl
-               ? ctx->active_ops->ioctl(ctx->device->dev, req, arg)
-               : -EOPNOTSUPP;
+    int (*fn)(device_t *, unsigned long, void *) =
+        ctx->pcm_ops ? ctx->pcm_ops->ioctl : ctx->active_ops->ioctl;
+    return fn ? fn(ctx->device->dev, req, arg) : -EOPNOTSUPP;
 }
 
 static int alsa_pcm_stream_write(alsa_pcm_ctx_t *ctx,
                                  const audio_backend_write_t *write)
 {
-    if (ctx->pcm_ops) {
-        if (ctx->pcm_ops->ioctl)
-            return ctx->pcm_ops->ioctl(ctx->device->dev,
-                                       AUDIO_BACKEND_WRITE_NONBLOCK,
-                                       (void *)write);
-        return ctx->pcm_ops->write
-                   ? ctx->pcm_ops->write(ctx->device->dev, write->data,
-                                         write->bytes)
-                   : -EOPNOTSUPP;
-    }
-    return ctx->active_ops->ioctl
-               ? ctx->active_ops->ioctl(ctx->device->dev,
-                                        AUDIO_BACKEND_WRITE_NONBLOCK,
-                                        (void *)write)
-               : -EOPNOTSUPP;
+    int (*ioctl_fn)(device_t *, unsigned long, void *) =
+        ctx->pcm_ops ? ctx->pcm_ops->ioctl : ctx->active_ops->ioctl;
+    if (ioctl_fn)
+        return ioctl_fn(ctx->device->dev, AUDIO_BACKEND_WRITE_NONBLOCK, (void *)write);
+    if (ctx->pcm_ops && ctx->pcm_ops->write)
+        return ctx->pcm_ops->write(ctx->device->dev, write->data, write->bytes);
+    return -EOPNOTSUPP;
 }
 
 static int alsa_pcm_stream_read(alsa_pcm_ctx_t *ctx, void *buf, size_t bytes)
 {
-    if (ctx->pcm_ops)
-        return ctx->pcm_ops->read
-                   ? ctx->pcm_ops->read(ctx->device->dev, buf, bytes)
-                   : -EOPNOTSUPP;
-    return ctx->active_ops->read
-               ? ctx->active_ops->read(ctx->device->dev, buf, bytes)
-               : -EOPNOTSUPP;
+    int (*fn)(device_t *, void *, size_t) =
+        ctx->pcm_ops ? ctx->pcm_ops->read : ctx->active_ops->read;
+    return fn ? fn(ctx->device->dev, buf, bytes) : -EOPNOTSUPP;
 }
 
 static int alsa_pcm_stream_stop(alsa_pcm_ctx_t *ctx)
 {
-    if (ctx->pcm_ops)
-        return ctx->pcm_ops->stop
-                   ? ctx->pcm_ops->stop(ctx->device->dev) : -EOPNOTSUPP;
-    return ctx->active_ops->stop
-               ? ctx->active_ops->stop(ctx->device->dev) : -EOPNOTSUPP;
+    int (*fn)(device_t *) = ctx->pcm_ops ? ctx->pcm_ops->stop : ctx->active_ops->stop;
+    return fn ? fn(ctx->device->dev) : -EOPNOTSUPP;
 }
 
 static int alsa_pcm_stream_drain(alsa_pcm_ctx_t *ctx)
 {
-    if (ctx->pcm_ops)
-        return ctx->pcm_ops->drain
-                   ? ctx->pcm_ops->drain(ctx->device->dev) : -EOPNOTSUPP;
-    return ctx->active_ops->drain
-               ? ctx->active_ops->drain(ctx->device->dev) : -EOPNOTSUPP;
+    int (*fn)(device_t *) = ctx->pcm_ops ? ctx->pcm_ops->drain : ctx->active_ops->drain;
+    return fn ? fn(ctx->device->dev) : -EOPNOTSUPP;
 }
 
 static void alsa_pcm_stream_close(alsa_pcm_ctx_t *ctx)
@@ -1263,8 +1187,7 @@ failed:
 static int alsa_pcm_ioctl(vfile_t *vf, unsigned long req, void *arg)
 {
     alsa_pcm_ctx_t *ctx = vf ? vf->priv : NULL;
-    if (!ctx)
-        return -EBADF;
+    if (!ctx) return -EBADF;
     mutex_lock(&ctx->lock);
     int ret = alsa_pcm_begin(ctx);
     if (ret == 0) {
@@ -1273,16 +1196,8 @@ static int alsa_pcm_ioctl(vfile_t *vf, unsigned long req, void *arg)
             if (ret != -EAGAIN || req != SNDRV_PCM_IOCTL_WRITEI_FRAMES ||
                 (vf->flags & O_NONBLOCK))
                 break;
-            uint64_t tick = MS_TO_TICKS(1);
-            proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE,
-                timer_get_ticks() + (tick ? tick : 1));
-            if (!token.task) { ret = -EAGAIN; break; }
-            proc_wake_reason_t reason = proc_park_commit(token);
-            proc_park_finish(token);
-            if (proc_wake_reason_is_task_interrupt(reason)) {
-                ret = -ERESTARTSYS;
-                break;
-            }
+            int w = alsa_pcm_wait_tick();
+            if (w < 0) { ret = w; break; }
         }
         alsa_pcm_end(ctx);
     }
@@ -1319,9 +1234,7 @@ static int alsa_pcm_poll(vfile_t *vf, short events)
 
 static int alsa_pcm_read(vfile_t *vf, char *buf, size_t count)
 {
-    (void)vf;
-    (void)buf;
-    (void)count;
+    (void)vf; (void)buf; (void)count;
     return 0;
 }
 
@@ -1411,6 +1324,33 @@ static int alsa_ctl_close(vfile_t *vf)
     return 0;
 }
 
+static int alsa_control_pcm_info(alsa_ctl_ctx_t *ctx, void *arg)
+{
+    struct snd_pcm_info info;
+    if (copy_from_user(&info, arg, sizeof(info)) < 0)
+        return -EFAULT;
+    if (info.stream != 0 && info.stream != 1)
+        return -EINVAL;
+    uint32_t flags = 0;
+    const char *name = NULL;
+    if (alsa_pcm_device_info(ctx->device, info.device, &flags, &name) < 0)
+        return -ENOENT;
+    uint32_t need = info.stream == 0 ? A20_AUDIO_PCM_PLAYBACK : A20_AUDIO_PCM_CAPTURE;
+    if (!(flags & need))
+        return -ENOENT;
+    info.subdevice = 0;
+    info.card = ctx->card;
+    memset(info.id, 0, sizeof(info.id));
+    memset(info.name, 0, sizeof(info.name));
+    memset(info.subname, 0, sizeof(info.subname));
+    snprintf((char *)info.id, sizeof(info.id), "A20PCM");
+    snprintf((char *)info.name, sizeof(info.name), "%s", name ? name : "A20OS Audio");
+    snprintf((char *)info.subname, sizeof(info.subname), "A20 PCM");
+    info.dev_class = info.dev_subclass = 0;
+    info.subdevices_count = info.subdevices_avail = 1;
+    return copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
+}
+
 static int alsa_control_ioctl(vfile_t *vf, unsigned long req, void *arg)
 {
     alsa_ctl_ctx_t *ctx = vf ? vf->priv : NULL;
@@ -1428,8 +1368,7 @@ static int alsa_control_ioctl(vfile_t *vf, unsigned long req, void *arg)
         strncpy((char *)info.id, "a20", sizeof(info.id) - 1);
         strncpy((char *)info.driver, "a20sound", sizeof(info.driver) - 1);
         strncpy((char *)info.name, "A20OS Audio", sizeof(info.name) - 1);
-        strncpy((char *)info.longname, "A20OS Audio Device",
-                sizeof(info.longname) - 1);
+        strncpy((char *)info.longname, "A20OS Audio Device", sizeof(info.longname) - 1);
         return copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
     }
     case SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE: {
@@ -1440,49 +1379,18 @@ static int alsa_control_ioctl(vfile_t *vf, unsigned long req, void *arg)
         int next = dev < 0 ? 0 : dev + 1;
         uint32_t flags = 0;
         while (next < count &&
-               alsa_pcm_device_info(ctx->device, (unsigned)next, &flags,
-                                    NULL) < 0)
+               alsa_pcm_device_info(ctx->device, (unsigned)next, &flags, NULL) < 0)
             next++;
         dev = next < count ? next : -1;
         return copy_to_user(arg, &dev, sizeof(dev)) < 0 ? -EFAULT : 0;
     }
-    case SNDRV_CTL_IOCTL_PCM_INFO: {
-        struct snd_pcm_info info;
-        if (copy_from_user(&info, arg, sizeof(info)) < 0)
-            return -EFAULT;
-        if (info.stream != 0 && info.stream != 1)
-            return -EINVAL;
-        uint32_t flags = 0;
-        const char *name = NULL;
-        if (alsa_pcm_device_info(ctx->device, info.device, &flags, &name) < 0)
-            return -ENOENT;
-        uint32_t need = info.stream == 0 ? A20_AUDIO_PCM_PLAYBACK
-                                         : A20_AUDIO_PCM_CAPTURE;
-        if (!(flags & need))
-            return -ENOENT;
-        info.subdevice = 0;
-        info.card = ctx->card;
-        memset(info.id, 0, sizeof(info.id));
-        memset(info.name, 0, sizeof(info.name));
-        memset(info.subname, 0, sizeof(info.subname));
-        snprintf((char *)info.id, sizeof(info.id), "A20PCM");
-        snprintf((char *)info.name, sizeof(info.name), "%s",
-                 name ? name : "A20OS Audio");
-        snprintf((char *)info.subname, sizeof(info.subname), "A20 PCM");
-        info.dev_class = 0;
-        info.dev_subclass = 0;
-        info.subdevices_count = 1;
-        info.subdevices_avail = 1;
-        return copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
-    }
+    case SNDRV_CTL_IOCTL_PCM_INFO:
+        return alsa_control_pcm_info(ctx, arg);
     case SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE: {
         int subdevice;
         if (copy_from_user(&subdevice, arg, sizeof(subdevice)) < 0)
             return -EFAULT;
-        /* alsa-lib calls this with -1 ("no preference") before opening the
-         * PCM; only a real subdevice beyond the single one we expose is
-         * refused. */
-        return subdevice < 0 || subdevice == 0 ? 0 : -ENODEV;
+        return subdevice <= 0 ? 0 : -ENODEV;
     }
     default:
         return -EINVAL;
@@ -1510,7 +1418,7 @@ vfile_t *alsa_pcm_create_vfile_for_card(unsigned card, unsigned class_index,
     alsa_pcm_ctx_t *ctx = kcalloc(1, sizeof(*ctx));
     vfile_t *vf = vfile_alloc();
     if (!ctx || !vf) {
-        if (ctx) kfree(ctx);
+        kfree(ctx);
         if (vf) vfile_free(vf);
         return NULL;
     }
@@ -1521,10 +1429,8 @@ vfile_t *alsa_pcm_create_vfile_for_card(unsigned card, unsigned class_index,
     uint32_t flags = 0;
     if (!ctx->device ||
         alsa_pcm_device_info(ctx->device, device, &flags, NULL) != 0 ||
-        !(flags & (playback ? A20_AUDIO_PCM_PLAYBACK
-                            : A20_AUDIO_PCM_CAPTURE))) {
-        if (ctx->device)
-            class_device_put(ctx->device);
+        !(flags & (playback ? A20_AUDIO_PCM_PLAYBACK : A20_AUDIO_PCM_CAPTURE))) {
+        if (ctx->device) class_device_put(ctx->device);
         kfree(ctx);
         vfile_free(vf);
         return NULL;
@@ -1550,25 +1456,16 @@ vfile_t *alsa_pcm_create_vfile(unsigned card, unsigned device, int playback)
 int alsa_control_create_file(unsigned card)
 {
     vfile_t *vf = alsa_control_create_vfile(card);
-    if (!vf)
-        return -ENOMEM;
-    return anonfd_install_vfile(vf, 0);
+    return vf ? anonfd_install_vfile(vf, 0) : -ENOMEM;
 }
 
 vfile_t *alsa_control_create_vfile_for_card(unsigned card, unsigned class_index)
 {
     alsa_ctl_ctx_t *ctx = kcalloc(1, sizeof(*ctx));
     vfile_t *vf = vfile_alloc();
-    if (!ctx || !vf) {
+    if (!ctx || !vf || !(ctx->device = class_device_get_by_index(DEV_CLASS_AUDIO, class_index))) {
         kfree(ctx);
-        if (vf)
-            vfile_free(vf);
-        return NULL;
-    }
-    ctx->device = class_device_get_by_index(DEV_CLASS_AUDIO, class_index);
-    if (!ctx->device) {
-        kfree(ctx);
-        vfile_free(vf);
+        if (vf) vfile_free(vf);
         return NULL;
     }
     ctx->card = card;
@@ -2019,11 +1916,169 @@ static int alsa_timer_poll(vfile_t *vf, short events)
     return ready;
 }
 
+static int alsa_timer_select_locked(alsa_timer_ctx_t *t, void *arg)
+{
+    struct snd_timer_select sel;
+    if (copy_from_user(&sel, arg, sizeof(sel)) < 0)
+        return -EFAULT;
+    if (sel.id.dev_class != SNDRV_TIMER_CLASS_PCM &&
+        sel.id.dev_class != SNDRV_TIMER_CLASS_GLOBAL)
+        return -ENODEV;
+    t->selected = 1;
+    t->dev_class = sel.id.dev_class;
+    t->card = sel.id.card >= 0 ? (unsigned)sel.id.card : 0U;
+    t->device = sel.id.device >= 0 ? (unsigned)sel.id.device : 0U;
+    t->playback = (sel.id.subdevice & 1) == 0;
+    t->resolution_ns = 10000000U;
+    t->last_pcm_frames = t->paused_pcm_rem_frames = 0;
+    t->pcm_rebase_pending = 0;
+    t->last_pcm_state = SNDRV_PCM_STATE_OPEN;
+    t->q_head = t->q_tail = t->q_count = 0;
+    return 0;
+}
+
+static int alsa_timer_params_locked(alsa_timer_ctx_t *t, void *arg)
+{
+    struct snd_timer_params p;
+    if (copy_from_user(&p, arg, sizeof(p)) < 0)
+        return -EFAULT;
+    if (p.ticks == 0) p.ticks = 1;
+    t->flags = p.flags;
+    t->ticks = p.ticks;
+    t->filter = p.filter ? p.filter : (1U << SNDRV_TIMER_EVENT_TICK);
+    t->q_head = t->q_tail = t->q_count = 0;
+    if (p.flags & SNDRV_TIMER_PSFLG_EARLY_EVENT) {
+        alsa_timer_enqueue_ex(t, SNDRV_TIMER_EVENT_EARLY, 0, 1);
+        wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
+    }
+    return copy_to_user(arg, &p, sizeof(p)) < 0 ? -EFAULT : 0;
+}
+
+static void alsa_timer_continue_locked(alsa_timer_ctx_t *t)
+{
+    if (!t->paused) {
+        alsa_timer_start_baseline_locked(t);
+        wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
+        return;
+    }
+    uint64_t now = alsa_timer_mono_ns();
+    t->last_ns = now >= t->paused_elapsed_ns ? (now - t->paused_elapsed_ns) : 0;
+    t->last_ns_valid = 1;
+    if (t->dev_class == SNDRV_TIMER_CLASS_PCM) {
+        uint64_t played = 0;
+        uint32_t period = 0, rate = 48000;
+        int state = SNDRV_PCM_STATE_OPEN;
+        if (alsa_timer_snapshot_pcm(t, &played, NULL, NULL, &period, &rate, &state) == 1) {
+            if (period && rate)
+                t->resolution_ns = (uint32_t)(((uint64_t)period * 1000000000ULL) / rate);
+            t->last_pcm_state = state;
+            t->last_pcm_frames = (played >= t->paused_pcm_rem_frames)
+                                     ? (played - t->paused_pcm_rem_frames) : 0;
+            t->paused_pcm_rem_frames = 0;
+            t->pcm_rebase_pending = 0;
+        } else {
+            t->pcm_rebase_pending = 1;
+        }
+    } else {
+        t->paused_pcm_rem_frames = 0;
+        t->pcm_rebase_pending = 0;
+    }
+    t->paused = 0;
+    t->paused_elapsed_ns = 0;
+    t->running = 1;
+    wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
+}
+
+static int alsa_timer_pause_locked(alsa_timer_ctx_t *t)
+{
+    if (!t->running)
+        return 0;
+    if (t->dev_class == SNDRV_TIMER_CLASS_PCM) {
+        uint64_t played = 0, avail = 0, avail_min = 1;
+        uint32_t period = 0, rate = 48000;
+        int state = SNDRV_PCM_STATE_OPEN;
+        int snap = alsa_timer_snapshot_pcm(t, &played, &avail, &avail_min,
+                                           &period, &rate, &state);
+        if (snap < 0) return snap;
+        if (snap == 1) {
+            alsa_timer_apply_pcm_snapshot_locked(t, played, avail, avail_min,
+                                                 period, rate, state);
+            if (!t->running) return 0;
+            uint64_t rem = 0;
+            if (state == SNDRV_PCM_STATE_RUNNING && period > 0 &&
+                played >= t->last_pcm_frames) {
+                uint64_t step_frames = (uint64_t)period * (t->ticks ? t->ticks : 1U);
+                rem = played - t->last_pcm_frames;
+                if (step_frames && rem >= step_frames) rem %= step_frames;
+            }
+            t->paused_pcm_rem_frames = rem;
+        } else {
+            t->paused_pcm_rem_frames = 0;
+        }
+    } else {
+        alsa_timer_sync_locked(t);
+        if (!t->running) return 0;
+    }
+    uint64_t now = alsa_timer_mono_ns(), period_ns = alsa_timer_period_ns(t);
+    uint64_t elapsed = (t->last_ns_valid && now > t->last_ns) ? (now - t->last_ns) : 0;
+    if (period_ns && elapsed >= period_ns) elapsed %= period_ns;
+    t->paused_elapsed_ns = elapsed;
+    t->running = 0;
+    t->paused = 1;
+    return 0;
+}
+
+static int alsa_timer_ioctl_selected_locked(alsa_timer_ctx_t *t, unsigned long req,
+                                            void *arg)
+{
+    switch (req) {
+    case SNDRV_TIMER_IOCTL_INFO: {
+        struct snd_timer_info info;
+        memset(&info, 0, sizeof(info));
+        info.card = (int)t->card;
+        memcpy(info.id, "A20PCM", 6);
+        memcpy(info.name, "A20OS PCM Timer", 15);
+        info.resolution = t->resolution_ns ? t->resolution_ns : 10000000U;
+        return copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
+    }
+    case SNDRV_TIMER_IOCTL_PARAMS:
+        return alsa_timer_params_locked(t, arg);
+    case SNDRV_TIMER_IOCTL_STATUS:
+    case SNDRV_TIMER_IOCTL_STATUS_OLD: {
+        alsa_timer_sync_locked(t);
+        struct snd_timer_status st;
+        memset(&st, 0, sizeof(st));
+        alsa_timer_now(&st.tstamp);
+        st.resolution = t->resolution_ns ? t->resolution_ns : 10000000U;
+        st.overrun = t->overrun;
+        st.queue = t->q_count;
+        return copy_to_user(arg, &st, sizeof(st)) < 0 ? -EFAULT : 0;
+    }
+    case SNDRV_TIMER_IOCTL_START:
+    case SNDRV_TIMER_IOCTL_START_OLD:
+        alsa_timer_start_baseline_locked(t);
+        wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
+        return 0;
+    case SNDRV_TIMER_IOCTL_CONTINUE:
+    case SNDRV_TIMER_IOCTL_CONTINUE_OLD:
+        alsa_timer_continue_locked(t);
+        return 0;
+    case SNDRV_TIMER_IOCTL_PAUSE:
+        return alsa_timer_pause_locked(t);
+    case SNDRV_TIMER_IOCTL_STOP:
+    case SNDRV_TIMER_IOCTL_STOP_OLD:
+        t->running = t->paused = t->pcm_rebase_pending = t->last_ns_valid = 0;
+        t->paused_elapsed_ns = t->paused_pcm_rem_frames = t->last_pcm_frames = t->last_ns = 0;
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
 static int alsa_timer_ioctl(vfile_t *vf, unsigned long req, void *arg)
 {
     alsa_timer_ctx_t *t = vf ? vf->priv : NULL;
-    if (!t)
-        return -EBADF;
+    if (!t) return -EBADF;
     mutex_lock(&t->lock);
     int ret = 0;
     switch (req) {
@@ -2035,214 +2090,25 @@ static int alsa_timer_ioctl(vfile_t *vf, unsigned long req, void *arg)
     case SNDRV_TIMER_IOCTL_TREAD_OLD:
     case SNDRV_TIMER_IOCTL_TREAD64: {
         int tread = 0;
-        if (copy_from_user(&tread, arg, sizeof(tread)) < 0) {
-            ret = -EFAULT;
-            break;
-        }
-        t->tread = tread ? 1 : 0;
+        if (copy_from_user(&tread, arg, sizeof(tread)) < 0) ret = -EFAULT;
+        else t->tread = tread ? 1 : 0;
         break;
     }
-    case SNDRV_TIMER_IOCTL_SELECT: {
-        struct snd_timer_select sel;
-        if (copy_from_user(&sel, arg, sizeof(sel)) < 0) {
-            ret = -EFAULT;
-            break;
-        }
-        if (sel.id.dev_class != SNDRV_TIMER_CLASS_PCM &&
-            sel.id.dev_class != SNDRV_TIMER_CLASS_GLOBAL) {
-            ret = -ENODEV;
-            break;
-        }
-        t->selected = 1;
-        t->dev_class = sel.id.dev_class;
-        t->card = sel.id.card >= 0 ? (unsigned)sel.id.card : 0U;
-        t->device = sel.id.device >= 0 ? (unsigned)sel.id.device : 0U;
-        t->playback = (sel.id.subdevice & 1) == 0;
-        t->resolution_ns = 10000000U;
-        t->last_pcm_frames = 0;
-        t->paused_pcm_rem_frames = 0;
-        t->pcm_rebase_pending = 0;
-        t->last_pcm_state = SNDRV_PCM_STATE_OPEN;
-        t->q_head = t->q_tail = t->q_count = 0;
+    case SNDRV_TIMER_IOCTL_SELECT:
+        ret = alsa_timer_select_locked(t, arg);
         break;
-    }
-    case SNDRV_TIMER_IOCTL_INFO: {
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        struct snd_timer_info info;
-        memset(&info, 0, sizeof(info));
-        info.card = (int)t->card;
-        memcpy(info.id, "A20PCM", 6);
-        memcpy(info.name, "A20OS PCM Timer", 15);
-        info.resolution = t->resolution_ns ? t->resolution_ns : 10000000U;
-        ret = copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
-        break;
-    }
-    case SNDRV_TIMER_IOCTL_PARAMS: {
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        struct snd_timer_params p;
-        if (copy_from_user(&p, arg, sizeof(p)) < 0) {
-            ret = -EFAULT;
-            break;
-        }
-        if (p.ticks == 0)
-            p.ticks = 1;
-        t->flags = p.flags;
-        t->ticks = p.ticks;
-        t->filter = p.filter ? p.filter : (1U << SNDRV_TIMER_EVENT_TICK);
-        t->q_head = t->q_tail = t->q_count = 0;
-        if (p.flags & SNDRV_TIMER_PSFLG_EARLY_EVENT) {
-            /* Explicitly requested early notification bypasses the default
-             * tick-only filter (matching Linux snd_timer_user_params()). */
-            alsa_timer_enqueue_ex(t, SNDRV_TIMER_EVENT_EARLY, 0, 1);
-            wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
-        }
-        /* SNDRV_TIMER_PSFLG_AUTO configures periodic auto-reload mode rather
-         * than starting the timer during PARAMS; START/CONTINUE arms it. */
-        ret = copy_to_user(arg, &p, sizeof(p)) < 0 ? -EFAULT : 0;
-        break;
-    }
+    case SNDRV_TIMER_IOCTL_INFO:
+    case SNDRV_TIMER_IOCTL_PARAMS:
     case SNDRV_TIMER_IOCTL_STATUS:
-    case SNDRV_TIMER_IOCTL_STATUS_OLD: {
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        alsa_timer_sync_locked(t);
-        struct snd_timer_status st;
-        memset(&st, 0, sizeof(st));
-        alsa_timer_now(&st.tstamp);
-        st.resolution = t->resolution_ns ? t->resolution_ns : 10000000U;
-        st.overrun = t->overrun;
-        st.queue = t->q_count;
-        ret = copy_to_user(arg, &st, sizeof(st)) < 0 ? -EFAULT : 0;
-        break;
-    }
+    case SNDRV_TIMER_IOCTL_STATUS_OLD:
     case SNDRV_TIMER_IOCTL_START:
     case SNDRV_TIMER_IOCTL_START_OLD:
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        alsa_timer_start_baseline_locked(t);
-        wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
-        break;
     case SNDRV_TIMER_IOCTL_CONTINUE:
     case SNDRV_TIMER_IOCTL_CONTINUE_OLD:
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        if (t->paused) {
-            uint64_t now = alsa_timer_mono_ns();
-            t->last_ns = now >= t->paused_elapsed_ns ? (now - t->paused_elapsed_ns) : 0;
-            t->last_ns_valid = 1;
-            if (t->dev_class == SNDRV_TIMER_CLASS_PCM) {
-                uint64_t played = 0;
-                uint32_t period = 0, rate = 48000;
-                int state = SNDRV_PCM_STATE_OPEN;
-                int snap = alsa_timer_snapshot_pcm(t, &played, NULL, NULL,
-                                                   &period, &rate, &state);
-                if (snap == 1) {
-                    if (period && rate)
-                        t->resolution_ns = (uint32_t)(((uint64_t)period * 1000000000ULL) / rate);
-                    t->last_pcm_state = state;
-                    t->last_pcm_frames = (played >= t->paused_pcm_rem_frames)
-                                             ? (played - t->paused_pcm_rem_frames) : 0;
-                    t->paused_pcm_rem_frames = 0;
-                    t->pcm_rebase_pending = 0;
-                } else {
-                    /* PCM lock contended or stream not yet registered: keep
-                     * paused_pcm_rem_frames intact and defer rebase to the
-                     * first uncontended sync so paused frames are never charged. */
-                    t->pcm_rebase_pending = 1;
-                }
-            } else {
-                t->paused_pcm_rem_frames = 0;
-                t->pcm_rebase_pending = 0;
-            }
-            t->paused = 0;
-            t->paused_elapsed_ns = 0;
-            t->running = 1;
-        } else {
-            alsa_timer_start_baseline_locked(t);
-        }
-        wait_queue_wake_all(&t->waitq, 0, PROC_WAKE_EVENT);
-        break;
     case SNDRV_TIMER_IOCTL_PAUSE:
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        if (t->running) {
-            if (t->dev_class == SNDRV_TIMER_CLASS_PCM) {
-                /* Use one coherent PCM snapshot for both completed-expiration
-                 * accounting and sub-step remainder capture so transient
-                 * backend contention can never discard completed ticks. */
-                uint64_t played = 0, avail = 0, avail_min = 1;
-                uint32_t period = 0, rate = 48000;
-                int state = SNDRV_PCM_STATE_OPEN;
-                int snap = alsa_timer_snapshot_pcm(t, &played, &avail,
-                                                   &avail_min, &period,
-                                                   &rate, &state);
-                if (snap < 0) {
-                    ret = snap;
-                    break;
-                }
-                if (snap == 1) {
-                    alsa_timer_apply_pcm_snapshot_locked(t, played, avail,
-                                                         avail_min, period,
-                                                         rate, state);
-                    if (!t->running)
-                        break;
-                    uint64_t rem = 0;
-                    if (state == SNDRV_PCM_STATE_RUNNING && period > 0 &&
-                        played >= t->last_pcm_frames) {
-                        uint32_t step = t->ticks ? t->ticks : 1U;
-                        uint64_t step_frames = (uint64_t)period * (uint64_t)step;
-                        rem = played - t->last_pcm_frames;
-                        if (step_frames && rem >= step_frames)
-                            rem %= step_frames;
-                    }
-                    t->paused_pcm_rem_frames = rem;
-                } else {
-                    t->paused_pcm_rem_frames = 0;
-                }
-            } else {
-                alsa_timer_sync_locked(t);
-                if (!t->running)
-                    break;
-            }
-            uint64_t now = alsa_timer_mono_ns();
-            uint64_t period_ns = alsa_timer_period_ns(t);
-            uint64_t elapsed = (t->last_ns_valid && now > t->last_ns)
-                                   ? (now - t->last_ns) : 0;
-            if (period_ns && elapsed >= period_ns)
-                elapsed %= period_ns;
-            t->paused_elapsed_ns = elapsed;
-            t->running = 0;
-            t->paused = 1;
-        }
-        break;
     case SNDRV_TIMER_IOCTL_STOP:
     case SNDRV_TIMER_IOCTL_STOP_OLD:
-        if (!t->selected) {
-            ret = -EBADFD;
-            break;
-        }
-        t->running = 0;
-        t->paused = 0;
-        t->paused_elapsed_ns = 0;
-        t->paused_pcm_rem_frames = 0;
-        t->pcm_rebase_pending = 0;
-        t->last_pcm_frames = 0;
-        t->last_ns = 0;
-        t->last_ns_valid = 0;
+        ret = t->selected ? alsa_timer_ioctl_selected_locked(t, req, arg) : -EBADFD;
         break;
     default:
         ret = -EINVAL;
