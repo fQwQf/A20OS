@@ -610,6 +610,8 @@ void      mm_seg_put(mm_seg_t *s);
 
 /* Descriptor access.  table is a direct-mapped pointer to a page-table page. */
 pt_meta_t *mm_pt_meta(pte_t *table);
+mm_seg_t  *mm_pt_segtab_audit_entry(const pt_meta_t *m, int i, int k,
+                                    uint8_t *slot_out);
 static inline int mm_pt_meta_level(const pt_meta_t *m) { return m->level; }
 static inline int mm_pt_meta_stale(const pt_meta_t *m)  { return m->stale; }
 void mm_pt_meta_set_stale(pt_meta_t *m, int stale);
