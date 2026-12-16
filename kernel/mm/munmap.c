@@ -365,6 +365,13 @@ void a20_munmap_leaf_probe(void *mm_ptr, uintptr_t va,
     out->level = 0;
     out->present = 0;
     out->swap = 0;
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    if (mm->tlb_bypass_active == 2) {
+        out->level = 1;
+        out->size = USER_VA_LIMIT;
+        return;
+    }
+#endif
     /* Bridge the width-fixed Rust ABI struct (int32_t/uintptr_t) to
      * pt_lookup_leaf()'s native int/vaddr_t: same width, different C type on
      * a 32-bit target. */
@@ -483,7 +490,7 @@ int a20_munmap_file_run(void *mm_ptr, uintptr_t va, uintptr_t end)
     mm_struct_t *mm = mm_ptr;
     /* mremap reserves scalar holds before commit/rollback. Preserve that
      * no-allocation guarantee instead of requesting a new batch allocation. */
-    if (mm->tlb_spares)
+    if (mm->tlb_spares || mm->tlb_bypass_active == 2)
         return 0;
     enum { RUN = 64 };
     page_cache_page_t *owners[RUN];
@@ -543,6 +550,8 @@ int a20_munmap_leaf_unmap(void *mm_ptr, uintptr_t va,
 int a20_munmap_anon_run(void *mm_ptr, uintptr_t va, uintptr_t end)
 {
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    if (((mm_struct_t *)mm_ptr)->tlb_bypass_active == 2)
+        return 0;
     return mm_tlb_unmap_frame_run(mm_ptr, va, (end - va) / PAGE_SIZE);
 #else
     (void)mm_ptr;
@@ -862,7 +871,9 @@ static int mm_munmap_try_absent(mm_struct_t *mm, vaddr_t addr, size_t len,
         spin_unlock_irqrestore(&mm->lock, flags);
         return 0;
     }
+    mm->tlb_bypass_active = 2;
     int r = mm_munmap_locked(mm, addr, len);
+    mm->tlb_bypass_active = 0;
     spin_unlock_irqrestore(&mm->lock, flags);
     mm_vma_flush_deferred(mm);
     *out_rc = r;

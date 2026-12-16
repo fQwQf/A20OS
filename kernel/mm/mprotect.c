@@ -474,6 +474,8 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
     vaddr_t va = (vaddr_t)va_in, vend = (vaddr_t)end_in;
     if (va >= vend)
         return 0;
+    if (mm->tlb_bypass_active == 2)
+        return (uintptr_t)(vend - va);
     pte_t *table = mm->pgdir;
     for (int level = ARCH_PT_ROOT_LEVEL; level >= 1; level--) {
         pte_t e = table[arch_pt_vpn(va, level)];
@@ -559,6 +561,7 @@ int mm_mprotect_locked(mm_struct_t *mm, vaddr_t addr, size_t len,
 static int mm_mprotect_range_absent_locked(mm_struct_t *mm, vaddr_t va,
                                            vaddr_t vend)
 {
+    int result = 2;
     size_t pt_span = (size_t)PAGE_SIZE << ARCH_PT_BITS;
     while (va < vend) {
         pte_t *table = mm->pgdir;
@@ -580,17 +583,21 @@ static int mm_mprotect_range_absent_locked(mm_struct_t *mm, vaddr_t va,
             continue;
         vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
         vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
+        pt_meta_t *meta = mm_pt_meta(table);
         mm_pt_node_lock(table);
         for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
-            if (table[arch_pt_vpn(cur, 0)] & PTE_V) {
+            int idx = arch_pt_vpn(cur, 0);
+            if (table[idx] & PTE_V) {
                 mm_pt_node_unlock(table);
                 return 0;
             }
+            if (meta && MM_ST_GET_CLASS(meta->cls[idx]) != MM_ST_INVALID)
+                result = 1;
         }
         mm_pt_node_unlock(table);
         va = limit;
     }
-    return 1;
+    return result;
 }
 
 static int mm_mprotect_try_absent(mm_struct_t *mm, vaddr_t addr, size_t len,
@@ -607,14 +614,15 @@ static int mm_mprotect_try_absent(mm_struct_t *mm, vaddr_t addr, size_t len,
         return 0;
 
     uint64_t flags = spin_lock_irqsave(&mm->lock);
+    int absent = 0;
     if (__atomic_load_n(&mm->tlb_inflight, __ATOMIC_ACQUIRE) ||
         ((prot & PROT_WRITE) && (mm->usercopy_flags & MM_UC_HAS_SHARED_FILE) &&
          mm_mprotect_needs_shared_write_locked(mm, addr, len, prot)) ||
-        !mm_mprotect_range_absent_locked(mm, addr, addr + aligned)) {
+        !(absent = mm_mprotect_range_absent_locked(mm, addr, addr + aligned))) {
         spin_unlock_irqrestore(&mm->lock, flags);
         return 0;
     }
-    mm->tlb_bypass_active = 1;
+    mm->tlb_bypass_active = (uint8_t)absent;
     mm->tlb_bypass_start = 0;
     mm->tlb_bypass_end = 0;
     int r = mm_mprotect_locked(mm, addr, len, prot);

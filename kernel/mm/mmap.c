@@ -420,7 +420,7 @@ void mm_mmap_seg_annotate(mm_struct_t *mm, mm_seg_t *m, vaddr_t start,
  * all three split branches and predates them. */
 void mm_mmap_seg_retire(mm_struct_t *mm, mm_seg_t *m, vaddr_t start, vaddr_t end)
 {
-    if (!mm || !m || end <= start)
+    if (!mm || !m || end <= start || !seg_dispatchable(m))
         return;
     mm_pt_unannotate_seg(mm, start, end, m);
 }
