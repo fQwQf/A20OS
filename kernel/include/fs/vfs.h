@@ -359,6 +359,7 @@ typedef struct vfile {
      * explicit CLOSE_CONFIRM. Token-only peers may receive tokenized CLOSE
      * requests, but cannot safely retry an ambiguous outcome. */
     uint8_t         close_token_capable;
+    uint8_t         shutdown_shard;
     uint32_t        backend_close_state;
     mutex_t         backend_close_lock;
     struct vfile   *shutdown_next;
