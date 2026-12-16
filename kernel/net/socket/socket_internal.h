@@ -1009,6 +1009,11 @@ int      net_enqueue_msg_locked_fds(net_socket_t *dst, const void *buf,
 int      net_enqueue_msg_locked_meta(net_socket_t *dst, const void *buf, size_t len,
                                      const void *addr, size_t addrlen,
                                      const net_recv_meta_t *meta);
+net_msg_t *net_msg_alloc_buf(size_t len, uint8_t **payload_out);
+int      net_enqueue_msg_prealloc_locked_meta(net_socket_t *dst, net_msg_t *m,
+                                              size_t len, const void *addr,
+                                              size_t addrlen,
+                                              const net_recv_meta_t *meta);
 int      net_enqueue_msg_locked_reader(net_socket_t *dst, const void *p,
                                      uint32_t off, size_t len,
                                      const void *addr, size_t addrlen,
