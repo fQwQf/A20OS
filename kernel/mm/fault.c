@@ -844,468 +844,389 @@ static inline void fault_tlb_flush_new_leaf_local(vaddr_t va)
 #endif
 }
 
+#ifndef CONFIG_NOMMU
+static int demand_fault_stack(task_t *t, uint64_t page_va, uint64_t stval,
+                              enum mm_fault_access access) {
+    uint64_t stack_size_limit = t->limits.stack ? t->limits.stack : USER_STACK_MAX_SIZE;
+    if (stack_size_limit > USER_STACK_MAX_SIZE)
+        stack_size_limit = USER_STACK_MAX_SIZE;
+    stack_size_limit = ROUND_UP(stack_size_limit, PAGE_SIZE);
+    uint64_t stack_limit = t->mm->stack_top - stack_size_limit;
+    if (stack_limit < USER_STACK_FLOOR)
+        stack_limit = USER_STACK_FLOOR;
+    if (page_va < stack_limit || page_va >= t->mm->stack_top)
+        return -ENOENT;
+    if (access == MM_FAULT_ACCESS_EXEC)
+        return -1;
+
+    pte_t *pte = pt_walk(t->mm->pgdir, page_va, 0);
+    if (pte && (*pte & PTE_V))
+        return -1;
+
+    pfn_t pfn = pfa_alloc_page();
+    if (pfn == PFN_NONE) return -1;
+    if (cg_mem_charge(t->cgroup, 1) != 0) {
+        frame_put(pfn);
+        return -ENOMEM;
+    }
+    memset(pfn_to_virt(pfn), 0, PAGE_SIZE);
+
+    int r = fault_map(t->mm, page_va, pfn, mm_user_stack_pte_flags(),
+                      MM_ST_ANON_MAPPED);
+    if (r < 0) {
+        cg_mem_uncharge(t->cgroup, 1);
+        frame_put(pfn);
+        return r == -EEXIST ? MM_FAULT_RETRY : r;
+    }
+
+    if (page_va < t->mm->stack_bottom)
+        t->mm->stack_bottom = page_va;
+    mm_rss_add(t->mm, 1);
+    fault_tlb_flush_new_leaf_local(stval);
+    return 0;
+}
+
+static int demand_fault_brk(task_t *t, uint64_t page_va, uint64_t stval,
+                            enum mm_fault_access access) {
+    if (access == MM_FAULT_ACCESS_EXEC)
+        return -1;
+    if (cg_mem_charge(t->cgroup, 1) != 0)
+        return -ENOMEM;
+    pfn_t pfn = pfa_alloc_page();
+    if (pfn == PFN_NONE) { cg_mem_uncharge(t->cgroup, 1); return -1; }
+    memset(pfn_to_virt(pfn), 0, PAGE_SIZE);
+
+    int r = fault_map(t->mm, page_va, pfn, mm_user_brk_pte_flags(),
+                      MM_ST_ANON_MAPPED);
+    if (r < 0) {
+        cg_mem_uncharge(t->cgroup, 1);
+        frame_put(pfn);
+        return r == -EEXIST ? MM_FAULT_RETRY : r;
+    }
+
+    mm_rss_add(t->mm, 1);
+    a20_perf_count(A20_PERF_MM_ANON_FAULTS);
+    fault_tlb_flush_new_leaf_local(stval);
+    return 0;
+}
+
+static int demand_fault_vma_file(task_t *t, mm_seg_t *vma, uint64_t page_va,
+                                 uint64_t stval) {
+    vfile_t *vf = vma->file;
+    unsigned long fid = (unsigned long)vf->identity;
+    vfile_get(vf);
+    if (!vf->vnode) {
+        klog_event(KLOG_ERR, "MFAULT", "no vnode pid=%d va=0x%lx file=%p\n",
+                   t->pid, (unsigned long)page_va, (void *)vf);
+        vfs_put_file(vf);
+        return -1;
+    }
+
+    uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
+    if (file_pos >= vf->vnode->size) {
+        klog_event(KLOG_ERR, "MFAULT", "oob pid=%d va=0x%lx fd=%d pos=%lu size=%llu\n",
+                   t->pid, (unsigned long)page_va, fid,
+                   (unsigned long)file_pos, (unsigned long long)vf->vnode->size);
+        signal_send(t->pid, SIGBUS);
+        vfs_put_file_ref(fid, vf);
+        return -1;
+    }
+
+    if (vma->vm_flags & VM_SHARED) {
+        int r = mm_shared_file_fault(t->mm, vma, page_va, vf);
+        vfs_put_file_ref(fid, vf);
+        return r;
+    }
+
+    page_cache_page_t *pcp = page_cache_get(vf->vnode, file_pos / PAGE_SIZE, 1);
+    if (!pcp) {
+        vfs_put_file_ref(fid, vf);
+        return -1;
+    }
+    if (!page_cache_is_uptodate(pcp)) {
+        page_cache_join_readahead(vf, pcp);
+        int rc = page_cache_fill_vfile_page(vf, pcp);
+        if (rc < 0) {
+            page_cache_put(pcp);
+            vfs_put_file_ref(fid, vf);
+            return rc;
+        }
+    }
+    vfs_put_file_ref(fid, vf);
+
+    if (!pfn_valid(page_cache_pfn(pcp))) {
+        page_cache_put(pcp);
+        return -1;
+    }
+    if (cg_mem_charge(t->cgroup, 1) != 0) {
+        page_cache_put(pcp);
+        return -ENOMEM;
+    }
+    pfn_t copy = pfa_alloc_page();
+    if (copy == PFN_NONE) {
+        cg_mem_uncharge(t->cgroup, 1);
+        page_cache_put(pcp);
+        return -1;
+    }
+    memcpy(pfn_to_virt(copy), page_cache_data(pcp), PAGE_SIZE);
+    if (vma->pte_flags & PTE_X)
+        arch_flush_icache_range(pfn_to_virt(copy), PAGE_SIZE);
+    page_cache_put(pcp);
+    int r = fault_map(t->mm, page_va, copy, vma->pte_flags, MM_ST_FILE_PRIVATE);
+    if (r < 0) {
+        cg_mem_uncharge(t->cgroup, 1);
+        frame_put(copy);
+        return -1;
+    }
+    mm_rss_add(t->mm, 1);
+    fault_tlb_flush_new_leaf_local(stval);
+    return 0;
+}
+
+static int demand_fault_vmo(task_t *t, mm_seg_t *vma, uint64_t page_va,
+                            uint64_t stval) {
+    uint64_t voff = vma->backing_offset + (page_va - vma->start);
+    if (voff >= vma->vmo->size) {
+        signal_send(t->pid, SIGBUS);
+        return -1;
+    }
+    uint32_t pg_idx = (uint32_t)(voff / PAGE_SIZE);
+    pfn_t vpfn;
+    struct cg_node *charge = cg_task_group_pin(t);
+    int r = vmo_get_page_charged(vma->vmo, pg_idx, charge, &vpfn);
+    cg_group_unpin(charge);
+    if (r == -ENOMEM)
+        return -ENOMEM;
+    if (r != 0 || vpfn == PFN_NONE)
+        return -1;
+    if (fault_map(t->mm, page_va, vpfn, vma->pte_flags, MM_ST_VMO) < 0)
+        return -1;
+    mm_rss_add(t->mm, 1);
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    if (vma->vmo->type == VMO_SHARED_ANON && !(vma->vm_flags & VM_SEALED))
+        shared_anon_fault_around(t->mm, vma, page_va, voff);
+#endif
+    fault_tlb_flush_new_leaf_local(stval);
+    return 0;
+}
+
+#ifndef ARCH_NO_PMD_LEAF
+static int demand_fault_huge_eligible(task_t *t, mm_seg_t *vma, uint64_t page_va,
+                                      enum mm_fault_access access,
+                                      int *explicit_out, uint64_t *hbase_out) {
+    int explicit_huge = (vma->vm_flags & VM_HUGEPAGE) != 0;
+    int auto_huge = !explicit_huge && access == MM_FAULT_ACCESS_WRITE &&
+        (vma->vm_flags & (VM_ANON | VM_WRITE)) == (VM_ANON | VM_WRITE) &&
+        !(vma->vm_flags & (VM_SHARED | VM_STACK | VM_FILE | VM_VMO | VM_PFNMAP));
+    if (t->policy.thp_disabled || vma->file_vnode ||
+        (vma->vm_flags & VM_NOHUGEPAGE) || (!explicit_huge && !auto_huge))
+        return 0;
+    uint64_t hbase = page_va & ~(uint64_t)(PMD_SIZE - 1);
+    if (hbase < vma->start || hbase + PMD_SIZE > vma->end ||
+        !pt_can_map_huge(t->mm->pgdir, hbase))
+        return 0;
+    *explicit_out = explicit_huge;
+    *hbase_out = hbase;
+    return 1;
+}
+
+/* Returns -ENOENT to fall back to 4 KiB allocation, else final fault status. */
+static int demand_fault_try_huge(task_t *t, mm_seg_t *vma, uint64_t page_va,
+                                 uint64_t stval, enum mm_fault_access access,
+                                 int lock_held) {
+    int explicit_huge = 0;
+    uint64_t hbase = 0;
+    if (!demand_fault_huge_eligible(t, vma, page_va, access,
+                                    &explicit_huge, &hbase))
+        return -ENOENT;
+
+    if (lock_held) { vma_get(vma); spin_unlock(&t->mm->lock); }
+    int cg_oom = 0;
+    pfn_t hpfn = pfa_alloc_flags(PMD_ORDER, explicit_huge ? 1 : 0);
+    if (hpfn != PFN_NONE) {
+        if (cg_mem_charge(t->cgroup, PMD_PAGE_COUNT) == 0) {
+            memset(pfn_to_virt(hpfn), 0, PMD_SIZE);
+        } else {
+            frame_put(hpfn);
+            hpfn = PFN_NONE;
+            cg_oom = explicit_huge;
+        }
+    }
+
+    pte_t huge_flags = vma->pte_flags;
+    if (lock_held) {
+        spin_lock(&t->mm->lock);
+        pte_t *cp = pt_lookup_leaf(t->mm->pgdir, page_va, NULL, NULL, NULL);
+        int done = 0, rc = 0;
+        if (cp && (*cp & PTE_V)) {
+            done = 1; rc = 0;
+        } else if (mm_seg_find(t->mm, page_va) != vma || hbase < vma->start ||
+                   hbase + PMD_SIZE > vma->end || (vma->vm_flags & VM_NOHUGEPAGE)) {
+            done = 1; rc = MM_FAULT_RETRY;
+        }
+        if (done) {
+            if (hpfn != PFN_NONE) { cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT); frame_put(hpfn); }
+            vma_put(t->mm, vma);
+            return rc;
+        }
+        huge_flags = vma->pte_flags;
+        vma_put(t->mm, vma);
+        if (hpfn != PFN_NONE && !pt_can_map_huge(t->mm->pgdir, hbase)) {
+            cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
+            frame_put(hpfn);
+            hpfn = PFN_NONE;
+        }
+    }
+    if (cg_oom) {
+        if (hpfn != PFN_NONE) { cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT); frame_put(hpfn); }
+        return -ENOMEM;
+    }
+    if (hpfn == PFN_NONE)
+        return -ENOENT;
+    if (pt_map_huge(t->mm, hbase, pfn_to_phys(hpfn), huge_flags, MM_ST_ANON_MAPPED) == 0) {
+        a20_perf_count(A20_PERF_MM_HUGE_FAULTS);
+        mm_rss_add(t->mm, PMD_PAGE_COUNT);
+        fault_tlb_flush_new_leaf_local(stval);
+        return 0;
+    }
+    cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
+    frame_put(hpfn);
+    return -ENOENT;
+}
+#endif
+
+static void demand_fault_release_pfns(task_t *t, pfn_t *pfns, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        if (pfns[i] == PFN_NONE) continue;
+        cg_mem_uncharge(t->cgroup, 1);
+        frame_put(pfns[i]);
+    }
+}
+
+/* Returns -ENOENT to fall back to single-page allocation. */
+static int demand_fault_try_anon_window(task_t *t, mm_seg_t *vma,
+                                        uint64_t page_va, uint64_t stval,
+                                        int lock_held) {
+    enum { ANON_FAULT_AROUND_SMALL = 4, ANON_FAULT_AROUND_LARGE = 16 };
+    pfn_t pfns[ANON_FAULT_AROUND_LARGE];
+    size_t prepared = 0;
+    size_t window_pages = ANON_FAULT_AROUND_SMALL;
+    if (page_va > vma->start) {
+        pte_t *prev_pte = pt_lookup_leaf(t->mm->pgdir, page_va - PAGE_SIZE,
+                                         NULL, NULL, NULL);
+        if (prev_pte && (*prev_pte & PTE_V))
+            window_pages = ANON_FAULT_AROUND_LARGE;
+    }
+    uint64_t end = page_va + (uint64_t)window_pages * PAGE_SIZE;
+    if (end < page_va || end > vma->end) end = vma->end;
+    uint64_t pmd_end = (page_va + PMD_SIZE) & ~(uint64_t)(PMD_SIZE - 1);
+    if (pmd_end > page_va && end > pmd_end) end = pmd_end;
+
+    if (lock_held) { vma_get(vma); spin_unlock(&t->mm->lock); }
+    for (uint64_t va = page_va; va < end; va += PAGE_SIZE) {
+        pte_t *next = pt_lookup_leaf(t->mm->pgdir, va, NULL, NULL, NULL);
+        if (next && (*next & PTE_V)) break;
+        pfn_t candidate = pfa_alloc_page();
+        if (candidate == PFN_NONE) break;
+        if (cg_mem_charge(t->cgroup, 1) != 0) { frame_put(candidate); break; }
+        memset(pfn_to_virt(candidate), 0, PAGE_SIZE);
+        pfns[prepared++] = candidate;
+    }
+
+    pte_t map_flags = vma->pte_flags;
+    if (lock_held) {
+        spin_lock(&t->mm->lock);
+        pte_t *cp = pt_lookup_leaf(t->mm->pgdir, page_va, NULL, NULL, NULL);
+        if (cp && (*cp & PTE_V)) {
+            demand_fault_release_pfns(t, pfns, prepared);
+            vma_put(t->mm, vma);
+            return 0;
+        }
+        if (mm_seg_find(t->mm, page_va) != vma) {
+            demand_fault_release_pfns(t, pfns, prepared);
+            vma_put(t->mm, vma);
+            return MM_FAULT_RETRY;
+        }
+        map_flags = vma->pte_flags;
+        if (end > vma->end) end = vma->end;
+    }
+
+    int wmap = fault_map_window(t->mm, page_va, end, pfns, prepared, map_flags);
+    demand_fault_release_pfns(t, pfns, prepared);
+    if (lock_held) vma_put(t->mm, vma);
+    if (wmap <= 0) return -ENOENT;
+
+    mm_rss_add(t->mm, (size_t)wmap);
+    a20_perf_count(A20_PERF_MM_ANON_FAULTS);
+    a20_perf_count(A20_PERF_MM_ANON_BATCH_WINDOWS);
+    a20_perf_add(A20_PERF_MM_ANON_BATCH_PAGES, (size_t)wmap);
+    fault_tlb_flush_new_leaf_local(stval);
+    return 0;
+}
+static int demand_fault_anon_single(task_t *t, mm_seg_t *vma, uint64_t page_va,
+                                    uint64_t stval) {
+    pfn_t pfn = pfa_alloc_page();
+    if (pfn == PFN_NONE) return -1;
+    if (cg_mem_charge(t->cgroup, 1) != 0) { frame_put(pfn); return -ENOMEM; }
+    memset(pfn_to_virt(pfn), 0, PAGE_SIZE);
+    int r = fault_map(t->mm, page_va, pfn, vma->pte_flags, MM_ST_ANON_MAPPED);
+    if (r < 0) {
+        cg_mem_uncharge(t->cgroup, 1);
+        frame_put(pfn);
+        return r == -EEXIST ? MM_FAULT_RETRY : r;
+    }
+    mm_rss_add(t->mm, 1);
+    fault_tlb_flush_new_leaf_local(stval);
+    return 0;
+}
+#endif
+
 static int handle_demand_fault_locked(task_t *t, uint64_t stval,
                                       enum mm_fault_access access,
                                       int lock_held) {
 #ifdef CONFIG_NOMMU
-    (void)t;
-    (void)stval;
-    (void)access;
-    (void)lock_held;
+    (void)t; (void)stval; (void)access; (void)lock_held;
     return -1;
 #else
     if (!t->mm || !t->mm->pgdir) return -1;
 
     uint64_t page_va = stval & ~(PAGE_SIZE - 1);
-    mm_seg_t *policy = mm_seg_find(t->mm, page_va);
-    if (policy && !fault_access_allowed(policy->vm_flags, access))
+    mm_seg_t *vma = mm_seg_find(t->mm, page_va);
+    if (vma && !fault_access_allowed(vma->vm_flags, access))
         return -1;
     pte_t *pte = pt_lookup_leaf(t->mm->pgdir, page_va, NULL, NULL, NULL);
 
-
     if (t->mm->stack_top != 0) {
-
-        uint64_t stack_size_limit = t->limits.stack ? t->limits.stack : USER_STACK_MAX_SIZE;
-        if (stack_size_limit > USER_STACK_MAX_SIZE)
-            stack_size_limit = USER_STACK_MAX_SIZE;
-        stack_size_limit = ROUND_UP(stack_size_limit, PAGE_SIZE);
-        uint64_t stack_limit = t->mm->stack_top - stack_size_limit;
-        /* Once ASLR has moved the stack top down, the lower bound for stack
-         * growth moves down with it.  Clamp to USER_STACK_FLOOR so it can never
-         * intrude into the fixed vDSO/vvar/TLS region below (see
-         * mm/vdso_layout.h). */
-        if (stack_limit < USER_STACK_FLOOR)
-            stack_limit = USER_STACK_FLOOR;
-        if (page_va >= stack_limit && page_va < t->mm->stack_top) {
-            /*
-             * A stack page is mapped read/write and never executable.  Faulting
-             * one in to satisfy an *instruction* access would report success,
-             * leave the leaf non-executable, and hand control back to a PC the
-             * hardware cannot fetch from -- so the very next instruction
-             * re-faults at the same address, forever.  That is exactly what a
-             * jump through a corrupted function pointer looks like: mksh on
-             * aarch64 spun on a prefetch abort at a stack address until the
-             * timeout killed the machine, with no fault report, because every
-             * round trip returned "handled".
-             *
-             * Refuse instead, so the caller reports SIGSEGV and kills the task.
-             */
-            if (access == MM_FAULT_ACCESS_EXEC)
-                return -1;
-
-            pte_t *pte = pt_walk(t->mm->pgdir, page_va, 0);
-            if (pte && (*pte & PTE_V))
-                return -1;
-
-            pfn_t pfn = pfa_alloc_page();
-            if (pfn == PFN_NONE) return -1;
-            if (cg_mem_charge(t->cgroup, 1) != 0) {
-                frame_put(pfn);
-                return -ENOMEM;
-            }
-            memset(pfn_to_virt(pfn), 0, PAGE_SIZE);
-
-            int r = fault_map(t->mm, page_va, pfn, mm_user_stack_pte_flags(),
-                              MM_ST_ANON_MAPPED);
-            if (r < 0) {
-                cg_mem_uncharge(t->cgroup, 1);
-                frame_put(pfn);
-                return r == -EEXIST ? MM_FAULT_RETRY : r;
-            }
-
-            if (page_va < t->mm->stack_bottom)
-                t->mm->stack_bottom = page_va;
-            mm_rss_add(t->mm, 1);
-            fault_tlb_flush_new_leaf_local(stval);
-            return 0;
-        }
+        int sr = demand_fault_stack(t, page_va, stval, access);
+        if (sr != -ENOENT) return sr;
     }
-
     if (page_va >= t->mm->start_brk &&
-        page_va < ROUND_UP(t->mm->brk, PAGE_SIZE) &&
-        !mm_seg_find(t->mm, page_va)) {
-        /* Same reasoning as the stack branch: a heap page is never
-         * executable, so an instruction fault here must not be satisfied with
-         * a fresh read/write leaf or the fault repeats indefinitely. */
-        if (access == MM_FAULT_ACCESS_EXEC)
-            return -1;
+        page_va < ROUND_UP(t->mm->brk, PAGE_SIZE) && !vma)
+        return demand_fault_brk(t, page_va, stval, access);
+    if (!vma) return -1;
 
-        if (cg_mem_charge(t->cgroup, 1) != 0) {
-            return -ENOMEM;
-        }
-        pfn_t pfn = pfa_alloc_page();
-        if (pfn == PFN_NONE) { cg_mem_uncharge(t->cgroup, 1); return -1; }
-        memset(pfn_to_virt(pfn), 0, PAGE_SIZE);
+    if (pte && (*pte & PTE_V)) return MM_FAULT_RETRY;
+    if (!mm_pte_flags_allow_access(vma->pte_flags)) return -1;
+    shadow_seg_check(t->mm, vma, page_va,
+                     (vma->vm_flags & VM_VMO) ? MM_SEG_VMO : MM_SEG_FILE,
+                     vma->backing_offset);
 
-        int r = fault_map(t->mm, page_va, pfn, mm_user_brk_pte_flags(),
-                          MM_ST_ANON_MAPPED);
-        if (r < 0) {
-            cg_mem_uncharge(t->cgroup, 1);
-            frame_put(pfn);
-            return r == -EEXIST ? MM_FAULT_RETRY : r;
-        }
-
-        mm_rss_add(t->mm, 1);
-        a20_perf_count(A20_PERF_MM_ANON_FAULTS);
-        fault_tlb_flush_new_leaf_local(stval);
-        return 0;
-    }
-
-    mm_seg_t *vma = mm_seg_find(t->mm, page_va);
-    if (vma) {
-
-        if (pte && (*pte & PTE_V)) return MM_FAULT_RETRY;
-        if (!mm_pte_flags_allow_access(vma->pte_flags)) return -1;
-
-        /* Shadow check: would the segment table have answered this fault the
-         * same way?  Nothing below changes behaviour -- it is the
-         * measurement that says whether the page-table name and the mapping
-         * list name the same record. */
-        shadow_seg_check(t->mm, vma, page_va,
-                         (vma->vm_flags & VM_VMO) ? MM_SEG_VMO : MM_SEG_FILE,
-                         vma->backing_offset);
-
-        if ((vma->vm_flags & VM_FILE) && vma->file) {
-            vfile_t *vf = vma->file;
-            vfile_get(vf);
-            if (!vf->vnode) {
-                klog_event(KLOG_ERR, "MFAULT", "no vnode pid=%d va=0x%lx file=%p\n",
-                           t->pid, (unsigned long)page_va, (void *)vf);
-                vfs_put_file(vf);
-                return -1;
-            }
-
-            uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
-            if (file_pos >= vf->vnode->size) {
-                klog_event(KLOG_ERR, "MFAULT", "oob pid=%d va=0x%lx fd=%d pos=%lu size=%llu\n",
-                           t->pid, (unsigned long)page_va, (unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0),
-                           (unsigned long)file_pos,
-                           (unsigned long long)vf->vnode->size);
-                signal_send(t->pid, SIGBUS);
-                vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
-                return -1;
-            }
-
-            if (vma->vm_flags & VM_SHARED) {
-                int r = mm_shared_file_fault(t->mm, vma, page_va, vf);
-                vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
-                return r;
-            } else {
-                page_cache_page_t *pcp = page_cache_get(vf->vnode,
-                                                         file_pos / PAGE_SIZE, 1);
-                if (!pcp) {
-                    vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
-                    return -1;
-                }
-                if (!page_cache_is_uptodate(pcp)) {
-                    page_cache_join_readahead(vf, pcp);
-                    int rc = page_cache_fill_vfile_page(vf, pcp);
-                    if (rc < 0) {
-                        page_cache_put(pcp);
-                        vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
-                        return rc;
-                    }
-                }
-                vfs_put_file_ref((unsigned long)((vma->vm_flags & VM_FILE) && vma->file ? vma->file->identity : 0), vf);
-
-                pfn_t cache_pfn = page_cache_pfn(pcp);
-                if (!pfn_valid(cache_pfn)) {
-                    page_cache_put(pcp);
-                    return -1;
-                }
-
-                if (cg_mem_charge(t->cgroup, 1) != 0) {
-                    page_cache_put(pcp);
-                    return -ENOMEM;
-                }
-                pfn_t copy = pfa_alloc_page();
-                if (copy == PFN_NONE) {
-                    cg_mem_uncharge(t->cgroup, 1);
-                    page_cache_put(pcp);
-                    return -1;
-                }
-                memcpy(pfn_to_virt(copy), page_cache_data(pcp), PAGE_SIZE);
-                if (vma->pte_flags & PTE_X)
-                    arch_flush_icache_range(pfn_to_virt(copy), PAGE_SIZE);
-                page_cache_put(pcp);
-                int r = fault_map(t->mm, page_va, copy, vma->pte_flags,
-                                  MM_ST_FILE_PRIVATE);
-                if (r < 0) {
-                    cg_mem_uncharge(t->cgroup, 1);
-                    frame_put(copy);
-                    return -1;
-                }
-            }
-
-            mm_rss_add(t->mm, 1);
-            fault_tlb_flush_new_leaf_local(stval);
-            return 0;
-        }
-
-        if ((vma->vm_flags & VM_VMO) && vma->vmo) {
-            uint64_t voff = vma->backing_offset + (page_va - vma->start);
-            if (voff >= vma->vmo->size) {
-                signal_send(t->pid, SIGBUS);
-                return -1;
-            }
-            uint32_t pg_idx = (uint32_t)(voff / PAGE_SIZE);
-            pfn_t vpfn;
-            struct cg_node *charge = cg_task_group_pin(t);
-            int r = vmo_get_page_charged(vma->vmo, pg_idx, charge, &vpfn);
-            cg_group_unpin(charge);
-            if (r == -ENOMEM)
-                return -ENOMEM;
-            if (r != 0 || vpfn == PFN_NONE)
-                return -1;
-
-
-            if (fault_map(t->mm, page_va, vpfn, vma->pte_flags,
-                          MM_ST_VMO) < 0)
-                return -1;
-
-            mm_rss_add(t->mm, 1);
-#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-            /* The VMA pins every canonical frame until teardown. Populate
-             * only already resident neighbours: no speculative allocation,
-             * charge or frame reference is acquired by these borrowed PTEs.
-             * mm->lock keeps the VMA permissions and page table stable. */
-            if (vma->vmo->type == VMO_SHARED_ANON && !(vma->vm_flags & VM_SEALED))
-                shared_anon_fault_around(t->mm, vma, page_va, voff);
-#endif
-            fault_tlb_flush_new_leaf_local(stval);
-            return 0;
-        }
+    if ((vma->vm_flags & VM_FILE) && vma->file)
+        return demand_fault_vma_file(t, vma, page_va, stval);
+    if ((vma->vm_flags & VM_VMO) && vma->vmo)
+        return demand_fault_vmo(t, vma, page_va, stval);
 
 #ifndef ARCH_NO_PMD_LEAF
-        int explicit_huge = (vma->vm_flags & VM_HUGEPAGE) != 0;
-        int auto_huge = !explicit_huge &&
-                        access == MM_FAULT_ACCESS_WRITE &&
-                        (vma->vm_flags & (VM_ANON | VM_WRITE)) ==
-                            (VM_ANON | VM_WRITE) &&
-                        !(vma->vm_flags & (VM_SHARED | VM_STACK | VM_FILE |
-                                           VM_VMO | VM_PFNMAP));
-        if (!t->policy.thp_disabled && !vma->file_vnode &&
-            !(vma->vm_flags & VM_NOHUGEPAGE) &&
-            (explicit_huge || auto_huge)) {
-            uint64_t hbase = page_va & ~(uint64_t)(PMD_SIZE - 1);
-            if (hbase >= vma->start && hbase + PMD_SIZE <= vma->end &&
-                pt_can_map_huge(t->mm->pgdir, hbase)) {
-                if (lock_held) {
-                    vma_get(vma);
-                    spin_unlock(&t->mm->lock);
-                }
-
-                int cg_oom = 0;
-                pfn_t hpfn = pfa_alloc_flags(PMD_ORDER, explicit_huge ? 1 : 0);
-                if (hpfn != PFN_NONE) {
-                    if (cg_mem_charge(t->cgroup, PMD_PAGE_COUNT) == 0) {
-                        memset(pfn_to_virt(hpfn), 0, PMD_SIZE);
-                    } else {
-                        frame_put(hpfn);
-                        hpfn = PFN_NONE;
-                        cg_oom = explicit_huge;
-                    }
-                }
-
-                pte_t huge_flags = vma->pte_flags;
-                if (lock_held) {
-                    spin_lock(&t->mm->lock);
-                    pte_t *cp = pt_lookup_leaf(t->mm->pgdir, page_va,
-                                               NULL, NULL, NULL);
-                    if (cp && (*cp & PTE_V)) {
-                        if (hpfn != PFN_NONE) {
-                            cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
-                            frame_put(hpfn);
-                        }
-                        vma_put(t->mm, vma);
-                        return 0;
-                    }
-                    if (mm_seg_find(t->mm, page_va) != vma ||
-                        hbase < vma->start || hbase + PMD_SIZE > vma->end ||
-                        (vma->vm_flags & VM_NOHUGEPAGE)) {
-                        if (hpfn != PFN_NONE) {
-                            cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
-                            frame_put(hpfn);
-                        }
-                        vma_put(t->mm, vma);
-                        return MM_FAULT_RETRY;
-                    }
-                    huge_flags = vma->pte_flags;
-                    vma_put(t->mm, vma);
-                    if (hpfn != PFN_NONE &&
-                        !pt_can_map_huge(t->mm->pgdir, hbase)) {
-                        cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
-                        frame_put(hpfn);
-                        hpfn = PFN_NONE;
-                    }
-                }
-
-                if (cg_oom) {
-                    if (hpfn != PFN_NONE) {
-                        cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
-                        frame_put(hpfn);
-                    }
-                    return -ENOMEM;
-                }
-
-                if (hpfn != PFN_NONE) {
-                    int hr = pt_map_huge(t->mm, hbase, pfn_to_phys(hpfn),
-                                         huge_flags, MM_ST_ANON_MAPPED);
-                    if (hr == 0) {
-                        a20_perf_count(A20_PERF_MM_HUGE_FAULTS);
-                        mm_rss_add(t->mm, PMD_PAGE_COUNT);
-                        fault_tlb_flush_new_leaf_local(stval);
-                        return 0;
-                    }
-                    cg_mem_uncharge(t->cgroup, PMD_PAGE_COUNT);
-                    frame_put(hpfn);
-                }
-            }
-        }
+    int hr = demand_fault_try_huge(t, vma, page_va, stval, access, lock_held);
+    if (hr != -ENOENT) return hr;
 #endif
-
-        /* Reserve a forward window for private writable anonymous store
-         * faults, clamped to the current 2 MiB PMD block so fault_map_window()
-         * populates a single L0 page table under one cursor lock. */
-        if (access == MM_FAULT_ACCESS_WRITE &&
-            (vma->vm_flags & (VM_ANON | VM_WRITE)) ==
-                (VM_ANON | VM_WRITE) &&
-            !(vma->vm_flags & (VM_SHARED | VM_STACK | VM_FILE | VM_VMO))) {
-            enum { ANON_FAULT_AROUND_SMALL = 4, ANON_FAULT_AROUND_LARGE = 16 };
-            pfn_t pfns[ANON_FAULT_AROUND_LARGE];
-            size_t prepared = 0;
-            size_t mapped = 0;
-            size_t window_pages = ANON_FAULT_AROUND_SMALL;
-            if (page_va > vma->start) {
-                pte_t *prev_pte = pt_lookup_leaf(t->mm->pgdir,
-                                                 page_va - PAGE_SIZE,
-                                                 NULL, NULL, NULL);
-                if (prev_pte && (*prev_pte & PTE_V))
-                    window_pages = ANON_FAULT_AROUND_LARGE;
-            }
-            uint64_t end = page_va + (uint64_t)window_pages * PAGE_SIZE;
-            if (end < page_va || end > vma->end)
-                end = vma->end;
-            uint64_t pmd_end = (page_va + PMD_SIZE) &
-                               ~(uint64_t)(PMD_SIZE - 1);
-            if (pmd_end > page_va && end > pmd_end)
-                end = pmd_end;
-
-            if (lock_held) {
-                vma_get(vma);
-                spin_unlock(&t->mm->lock);
-            }
-
-            for (uint64_t va = page_va; va < end; va += PAGE_SIZE) {
-                pte_t *next = pt_lookup_leaf(t->mm->pgdir, va,
-                                             NULL, NULL, NULL);
-                if (next && (*next & PTE_V))
-                    break;
-                pfn_t candidate = pfa_alloc_page();
-                if (candidate == PFN_NONE)
-                    break;
-                if (cg_mem_charge(t->cgroup, 1) != 0) {
-                    frame_put(candidate);
-                    break;
-                }
-                memset(pfn_to_virt(candidate), 0, PAGE_SIZE);
-                pfns[prepared++] = candidate;
-            }
-
-            pte_t map_flags = vma->pte_flags;
-            if (lock_held) {
-                spin_lock(&t->mm->lock);
-                pte_t *cp = pt_lookup_leaf(t->mm->pgdir, page_va,
-                                           NULL, NULL, NULL);
-                if (cp && (*cp & PTE_V)) {
-                    for (size_t i = 0; i < prepared; i++) {
-                        cg_mem_uncharge(t->cgroup, 1);
-                        frame_put(pfns[i]);
-                    }
-                    vma_put(t->mm, vma);
-                    return 0;
-                }
-                if (mm_seg_find(t->mm, page_va) != vma) {
-                    for (size_t i = 0; i < prepared; i++) {
-                        cg_mem_uncharge(t->cgroup, 1);
-                        frame_put(pfns[i]);
-                    }
-                    vma_put(t->mm, vma);
-                    return MM_FAULT_RETRY;
-                } else {
-                    map_flags = vma->pte_flags;
-                    /* The window was sized from the VMA as it looked before
-                     * the lock was dropped.  A concurrent munmap or a
-                     * concurrent mprotect split can have shortened that same
-                     * VMA since -- both lower vma->end in place rather than
-                     * replacing the object -- so the span prepared above may
-                     * now reach past the mapping.  Installing those pages
-                     * anyway leaves present, zero-filled PTEs sitting in what
-                     * is now a hole: the fault reports success, no thread ever
-                     * wrote that memory, and the next mmap over the same
-                     * address inherits the PTEs as if the application had
-                     * faulted them in itself.  That is silent corruption, and
-                     * it is the failure mode this window was suspected of
-                     * causing, so the span is re-clamped here, under the lock,
-                     * to the VMA's current end; the frames prepared beyond it
-                     * are released using the slots fault_map_window()
-                     * reports back. */
-                    if (end > vma->end)
-                        end = vma->end;
-                }
-            }
-
-            /* One transaction for the whole window: a single covering-node
-             * lock and a single descent, instead of one page-table walk per
-             * page.  This is the property the single-level model exists for.
-             * fault_map_window() keeps that where a cursor exists and falls
-             * back to a per-page pt_map() where one does not; the window
-             * itself, and everything the caller does with the count, is
-             * identical. */
-            int wmap = fault_map_window(t->mm, page_va, end, pfns, prepared,
-                                        map_flags);
-            if (wmap > 0)
-                mapped = (size_t)wmap;
-            for (size_t i = 0; i < prepared; i++) {
-                if (pfns[i] == PFN_NONE)
-                    continue;
-                cg_mem_uncharge(t->cgroup, 1);
-                frame_put(pfns[i]);
-            }
-            if (lock_held)
-                vma_put(t->mm, vma);
-            if (mapped != 0) {
-                mm_rss_add(t->mm, mapped);
-                a20_perf_count(A20_PERF_MM_ANON_FAULTS);
-                a20_perf_count(A20_PERF_MM_ANON_BATCH_WINDOWS);
-                a20_perf_add(A20_PERF_MM_ANON_BATCH_PAGES, mapped);
-                fault_tlb_flush_new_leaf_local(stval);
-                return 0;
-            }
-        }
-
-        pfn_t pfn = pfa_alloc_page();
-        if (pfn == PFN_NONE) return -1;
-        if (cg_mem_charge(t->cgroup, 1) != 0) {
-            frame_put(pfn);
-            return -ENOMEM;
-        }
-        memset(pfn_to_virt(pfn), 0, PAGE_SIZE);
-
-        int r = fault_map(t->mm, page_va, pfn, vma->pte_flags,
-                          MM_ST_ANON_MAPPED);
-        if (r < 0) {
-            cg_mem_uncharge(t->cgroup, 1);
-            frame_put(pfn);
-            return r == -EEXIST ? MM_FAULT_RETRY : r;
-        }
-
-        mm_rss_add(t->mm, 1);
-        fault_tlb_flush_new_leaf_local(stval);
-        return 0;
+    if (access == MM_FAULT_ACCESS_WRITE &&
+        (vma->vm_flags & (VM_ANON | VM_WRITE)) == (VM_ANON | VM_WRITE) &&
+        !(vma->vm_flags & (VM_SHARED | VM_STACK | VM_FILE | VM_VMO))) {
+        int wr = demand_fault_try_anon_window(t, vma, page_va, stval, lock_held);
+        if (wr != -ENOENT) return wr;
     }
-
-    return -1;
+    return demand_fault_anon_single(t, vma, page_va, stval);
 #endif
 }
 
@@ -1412,6 +1333,218 @@ static int file_fault_retry_resize(vfile_t *vf)
     return MM_FAULT_RETRY;
 }
 
+static void file_fault_put_window(page_cache_page_t **window, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (window[i]) page_cache_put(window[i]);
+}
+
+static size_t file_fault_collect_window(vfile_t *vf, uint64_t page_va,
+                                        uint64_t file_pos, uint64_t file_size,
+                                        uint64_t vma_end, int fault_around,
+                                        int executable,
+                                        page_cache_page_t **window)
+{
+    size_t window_count = 1;
+    bool has_readpages = vf->vnode->ops->readpages != NULL;
+    if (!fault_around || vma_end <= page_va ||
+        (!has_readpages && (executable || !page_cache_is_uptodate(window[0]))))
+        return window_count;
+
+    uint64_t vma_pages = (vma_end - page_va) / PAGE_SIZE;
+    uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
+    uint64_t limit = vma_pages < file_pages ? vma_pages : file_pages;
+    if (limit > (uint64_t)fault_around) limit = (uint64_t)fault_around;
+    bool resident_only = !has_readpages || page_cache_is_uptodate(window[0]);
+    for (uint64_t i = 1; i < limit; i++) {
+        page_cache_page_t *ahead = page_cache_get(
+            vf->vnode, file_pos / PAGE_SIZE + i,
+            !resident_only && i < PAGE_CACHE_FAULT_AROUND_PAGES);
+        if (!ahead) break;
+        if ((resident_only || i >= PAGE_CACHE_FAULT_AROUND_PAGES) &&
+            !page_cache_is_uptodate(ahead)) {
+            page_cache_put(ahead);
+            break;
+        }
+        window[window_count++] = ahead;
+    }
+    return window_count;
+}
+
+static int file_fault_fill_window(vfile_t *vf, page_cache_page_t **window,
+                                  size_t window_count)
+{
+    size_t fill_count = window_count < PAGE_CACHE_FAULT_AROUND_PAGES
+        ? window_count : PAGE_CACHE_FAULT_AROUND_PAGES;
+    int needs_fill = 0;
+    for (size_t i = 0; i < fill_count; i++) {
+        if (!page_cache_is_uptodate(window[i])) { needs_fill = 1; break; }
+    }
+    if (!needs_fill) return 0;
+    int fill_r = fill_count > 1
+        ? page_cache_fill_vfile_pages(vf, window, fill_count)
+        : page_cache_fill_vfile_page(vf, window[0]);
+    if (fill_r < 0 && page_cache_is_uptodate(window[0]))
+        return 0;
+    return fill_r;
+}
+
+static size_t file_fault_prepare_candidates(task_t *t,
+                                            page_cache_page_t **window,
+                                            size_t candidate_count,
+                                            int shared, int direct_private,
+                                            pfn_t *candidates,
+                                            unsigned char *charged)
+{
+    for (size_t i = 0; i < candidate_count; i++) {
+        if (!page_cache_is_uptodate(window[i]) ||
+            !pfn_valid(page_cache_pfn(window[i])))
+            return i;
+        if (shared || direct_private) {
+            candidates[i] = page_cache_pfn(window[i]);
+            continue;
+        }
+        if (cg_mem_charge(t->cgroup, 1) != 0) return i;
+        charged[i] = 1;
+        candidates[i] = pfa_alloc_page();
+        if (candidates[i] == PFN_NONE) {
+            cg_mem_uncharge(t->cgroup, 1);
+            charged[i] = 0;
+            return i;
+        }
+        memcpy(pfn_to_virt(candidates[i]), page_cache_data(window[i]), PAGE_SIZE);
+    }
+    return candidate_count;
+}
+
+#if defined(ARCH_HAS_PGTABLE_OPS)
+static size_t file_fault_install_windows_locked(
+    mm_struct_t *mm, mm_seg_t *vma, uint64_t page_va, uint64_t file_pos,
+    uint64_t file_size, int shared, int direct_private, size_t map_count,
+    page_cache_page_t **window, pfn_t *candidates, int *result_io)
+{
+    size_t installed = 0;
+    if (shared) {
+        int mapped = file_shared_resident_window(mm, vma, page_va, file_pos,
+                                                 file_size, &window[0]);
+        if (mapped) { installed += mapped; mm_rss_add(mm, mapped); }
+        if (!window[0]) { candidates[0] = PFN_NONE; *result_io = 0; }
+    }
+    if (direct_private && map_count > 1) {
+        uint64_t end = page_va + map_count * PAGE_SIZE;
+        if (end > vma->end) end = vma->end;
+        uint64_t flags = (vma->pte_flags & ~(uint64_t)(PTE_W | PTE_D)) | PTE_COW;
+        int mapped = mm_map_private_cache_window(mm, page_va, end, window,
+                                                 map_count, flags);
+        installed += mapped;
+        mm_rss_add(mm, mapped);
+        for (size_t i = 0; i < map_count; i++) {
+            if (!window[i]) {
+                candidates[i] = PFN_NONE;
+                if (i == 0) *result_io = 0;
+            }
+        }
+    }
+    return installed;
+}
+#endif
+
+static int file_fault_install_locked(mm_struct_t *mm, mm_seg_t *vma,
+                                     uint64_t page_va, uint64_t file_pos,
+                                     uint64_t file_size, int shared,
+                                     int direct_private, int fault_around,
+                                     int executable, size_t candidate_count,
+                                     page_cache_page_t **window,
+                                     pfn_t *candidates, unsigned char *charged)
+{
+    int result = -1;
+    size_t installed = 0;
+    size_t map_count = (shared || (vma->pte_flags & PTE_W) || !fault_around ||
+                        (vma->vm_flags & VM_SEALED)) ? 1 : candidate_count;
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    installed += file_fault_install_windows_locked(
+        mm, vma, page_va, file_pos, file_size, shared, direct_private,
+        map_count, window, candidates, &result);
+#else
+    (void)file_size;
+#endif
+    for (size_t i = 0; i < map_count; i++) {
+        if (candidates[i] == PFN_NONE) continue;
+        uint64_t va = page_va + i * PAGE_SIZE;
+        if (va >= vma->end || vma->backing_offset + (va - vma->start) != file_pos + i * PAGE_SIZE)
+            break;
+        pte_t *pte = pt_lookup_leaf(mm->pgdir, va, NULL, NULL, NULL);
+        if (pte && (*pte & PTE_V)) { if (i == 0) result = 0; continue; }
+        uint64_t map_flags = direct_private
+            ? ((vma->pte_flags & ~(uint64_t)(PTE_W | PTE_D)) | PTE_COW)
+            : vma->pte_flags;
+        if (direct_private && executable)
+            arch_flush_icache_range(page_cache_data(window[i]), PAGE_SIZE);
+        if (pt_map_cls(mm->pgdir, va, pfn_to_phys(candidates[i]), map_flags,
+                       shared ? MM_ST_FILE_SHARED : MM_ST_FILE_PRIVATE) < 0)
+            break;
+        if (shared || direct_private) {
+            mm_pt_cache_note(mm->pgdir, va, window[i]);
+            window[i] = NULL;
+        }
+        mm_rss_add(mm, 1);
+        installed++;
+        candidates[i] = PFN_NONE;
+        charged[i] = 0;
+        if (i == 0) result = 0;
+    }
+#if !defined(CONFIG_X86_64)
+    if (installed > 1) arch_tlb_flush_local();
+    else if (installed == 1 || result == 0) arch_tlb_flush_page_local(page_va);
+#endif
+    (void)installed;
+    return result;
+}
+
+static int file_fault_commit(task_t *t, vfile_t *vf, uint64_t page_va,
+                             uint64_t file_pos, uint64_t file_size,
+                             uint32_t resize_seq, int shared,
+                             int direct_private, int fault_around,
+                             int executable, int write_grant,
+                             size_t candidate_count,
+                             page_cache_page_t **window, pfn_t *candidates,
+                             unsigned char *charged, bool *resized_out)
+{
+    int write_guard = 0;
+    if (write_grant) {
+        if (mm_shared_write_enter_wait() < 0) return -1;
+        write_guard = 1;
+    }
+    mm_struct_t *mm = t->mm;
+    vnode_t *vn = vf->vnode;
+    int result = -1;
+    for (;;) {
+        spin_lock(&mm->lock);
+        mm_seg_t *vma = mm_seg_find(mm, page_va);
+        bool resized = __atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq;
+        *resized_out = resized;
+        int mapping_valid = !resized && vma && (vma->vm_flags & VM_FILE) &&
+            vma->file == vf && mm_pte_flags_allow_access(vma->pte_flags) &&
+            !!(vma->pte_flags & PTE_X) == !!executable &&
+            !!(vma->vm_flags & VM_SHARED) == !!shared &&
+            vma->backing_offset + (page_va - vma->start) == file_pos;
+        if (mapping_valid && shared && (vma->pte_flags & PTE_W) && !write_guard) {
+            spin_unlock(&mm->lock);
+            if (mm_shared_write_enter_wait() < 0) return -1;
+            write_guard = 1;
+            continue;
+        }
+        if (mapping_valid)
+            result = file_fault_install_locked(
+                mm, vma, page_va, file_pos, file_size, shared, direct_private,
+                fault_around, executable, candidate_count, window, candidates, charged);
+        spin_unlock(&mm->lock);
+        break;
+    }
+    if (write_guard) mm_shared_write_leave();
+    return result;
+}
+
 static int handle_file_fault(task_t *t, uint64_t page_va,
                              uint64_t file_pos, uint64_t vma_end,
                              int shared, int fault_around, int executable,
@@ -1419,8 +1552,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
 {
     vnode_t *vn = vf->vnode;
     uint32_t resize_seq = __atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE);
-    if (resize_seq & 1)
-        return file_fault_retry_resize(vf);
+    if (resize_seq & 1) return file_fault_retry_resize(vf);
     uint64_t file_size = fault_file_size(vn);
     if (file_pos >= file_size) {
         if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
@@ -1429,7 +1561,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
         vfs_put_file(vf);
         return -1;
     }
-    if (!vf->vnode->ops || !vf->vnode->ops->readpage) {
+    if (!vn->ops || !vn->ops->readpage) {
         klog_event(KLOG_ERR, "HFF", "no readpage pid=%d file=%lu shared=%d\n",
                    t->pid, (unsigned long)vf->identity, shared);
         vfs_put_file(vf);
@@ -1437,79 +1569,22 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
     }
 
     page_cache_page_t *window[FILE_RESIDENT_WINDOW] = {0};
-    size_t window_count = 1;
-    window[0] = page_cache_get(vf->vnode, file_pos / PAGE_SIZE, 1);
+    window[0] = page_cache_get(vn, file_pos / PAGE_SIZE, 1);
     if (!window[0]) {
         klog_event(KLOG_ERR, "HFF", "cache_get NULL pid=%d fd=%d pos=%lu shared=%d\n",
                    t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
         vfs_put_file(vf);
         return -1;
     }
-
     page_cache_join_readahead(vf, window[0]);
+    size_t window_count = file_fault_collect_window(
+        vf, page_va, file_pos, file_size, vma_end, fault_around, executable, window);
 
-    /* Read-only private mappings may populate a forward window. Canonical
-     * cache frames remain COW; eager-copy architectures retain private copies.
-     * Resident-only neighbour installation works on every page-cache filesystem
-     * even when the backend does not expose batched readpages(). */
-    bool has_readpages = vf->vnode->ops->readpages != NULL;
-    if (fault_around &&
-        (has_readpages || (!executable && page_cache_is_uptodate(window[0]))) &&
-        vma_end > page_va) {
-        uint64_t vma_pages = (vma_end - page_va) / PAGE_SIZE;
-        uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
-        uint64_t limit = vma_pages < file_pages ? vma_pages : file_pages;
-        if (limit > (uint64_t)fault_around)
-            limit = (uint64_t)fault_around;
-        /* A cache hit (or single-page backend) installs neighbouring resident
-         * PTEs immediately without expanding cold I/O windows. */
-        bool resident_only = !has_readpages || page_cache_is_uptodate(window[0]);
-        for (uint64_t i = 1; i < limit; i++) {
-            page_cache_page_t *ahead = page_cache_get(
-                vf->vnode, file_pos / PAGE_SIZE + i,
-                !resident_only && i < PAGE_CACHE_FAULT_AROUND_PAGES);
-            if (!ahead)
-                break;
-            /* Extend only across resident pages; do not increase the I/O
-             * or allocation window for isolated accesses to a cold file. */
-            if ((resident_only || i >= PAGE_CACHE_FAULT_AROUND_PAGES) &&
-                !page_cache_is_uptodate(ahead)) {
-                page_cache_put(ahead);
-                break;
-            }
-            window[window_count++] = ahead;
-        }
-    }
-
-    int fill_r = 0;
-    int needs_fill = 0;
-    /* The resident extension is not an I/O request. Keep the fill within
-     * the original 16 pages, including after concurrent invalidation. The
-     * generic fill transaction also has a smaller fixed scratch capacity. */
-    size_t fill_count = window_count < PAGE_CACHE_FAULT_AROUND_PAGES
-        ? window_count : PAGE_CACHE_FAULT_AROUND_PAGES;
-    for (size_t i = 0; i < fill_count; i++) {
-        if (!page_cache_is_uptodate(window[i])) {
-            needs_fill = 1;
-            break;
-        }
-    }
-    if (needs_fill) {
-        if (fill_count > 1)
-            fill_r = page_cache_fill_vfile_pages(vf, window, fill_count);
-        else
-            fill_r = page_cache_fill_vfile_page(vf, window[0]);
-
-        /* Readahead is advisory.  A later-page error must not fail the
-         * hardware fault if the requested page was published successfully. */
-        if (fill_r < 0 && page_cache_is_uptodate(window[0]))
-            fill_r = 0;
-    }
+    int fill_r = file_fault_fill_window(vf, window, window_count);
     if (fill_r < 0) {
         klog_event(KLOG_ERR, "HFF", "fill fail pid=%d fd=%d pos=%lu shared=%d\n",
                    t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared);
-        for (size_t i = 0; i < window_count; i++)
-            page_cache_put(window[i]);
+        file_fault_put_window(window, window_count);
         if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
             return file_fault_retry_resize(vf);
         vfs_put_file(vf);
@@ -1517,8 +1592,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
     }
     file_size = fault_file_size(vn);
     if (file_pos >= file_size) {
-        for (size_t i = 0; i < window_count; i++)
-            page_cache_put(window[i]);
+        file_fault_put_window(window, window_count);
         if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq)
             return file_fault_retry_resize(vf);
         signal_send(t->pid, SIGBUS);
@@ -1528,224 +1602,36 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
 
     pfn_t candidates[FILE_RESIDENT_WINDOW];
     unsigned char charged[FILE_RESIDENT_WINDOW] = {0};
-    for (size_t i = 0; i < FILE_RESIDENT_WINDOW; i++)
-        candidates[i] = PFN_NONE;
-
-    /* Private file leaves may retain a canonical cache frame when the
-     * backend supports batched fills.  The mapping owns its cache pin and
-     * stays COW, so a later store cannot modify the cache or another mm.
-     * Single-page backends keep the existing anonymous-copy policy. */
-    /* A private cache mapping needs real write protection and COW teardown
-     * metadata. Backends that require eager private copies cannot borrow the
-     * canonical cache frame: their leaf teardown owns an ordinary frame ref. */
+    for (size_t i = 0; i < FILE_RESIDENT_WINDOW; i++) candidates[i] = PFN_NONE;
     int direct_private = !shared && !arch_fork_requires_private_copy() &&
-        ((fault_around && !executable) || vf->vnode->ops->readpages);
+        ((fault_around && !executable) || vn->ops->readpages);
     size_t candidate_count = shared ? 1 : window_count;
     uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
-    if (candidate_count > file_pages)
-        candidate_count = file_pages;
-    for (size_t i = 0; i < candidate_count; i++) {
-        if (!page_cache_is_uptodate(window[i]) ||
-            !pfn_valid(page_cache_pfn(window[i]))) {
-            candidate_count = i;
-            break;
-        }
-        if (shared || direct_private) {
-            candidates[i] = page_cache_pfn(window[i]);
-            continue;
-        }
-        if (cg_mem_charge(t->cgroup, 1) != 0) {
-            candidate_count = i;
-            break;
-        }
-        charged[i] = 1;
-        candidates[i] = pfa_alloc_page();
-        if (candidates[i] == PFN_NONE) {
-            cg_mem_uncharge(t->cgroup, 1);
-            charged[i] = 0;
-            candidate_count = i;
-            break;
-        }
-        memcpy(pfn_to_virt(candidates[i]), page_cache_data(window[i]),
-               PAGE_SIZE);
-    }
-
+    if (candidate_count > file_pages) candidate_count = file_pages;
+    candidate_count = file_fault_prepare_candidates(
+        t, window, candidate_count, shared, direct_private, candidates, charged);
     if (candidate_count == 0) {
         klog_event(KLOG_ERR, "HFF", "no candidate pid=%d fd=%d pos=%lu shared=%d window=%lu\n",
                    t->pid, (unsigned long)vf->identity, (unsigned long)file_pos, shared,
                    (unsigned long)window_count);
-        for (size_t i = 0; i < window_count; i++)
-            page_cache_put(window[i]);
+        file_fault_put_window(window, window_count);
         vfs_put_file(vf);
         cg_mem_oom_kill(t->cgroup);
         return -1;
     }
 
-    int write_guard = 0;
-    if (write_grant) {
-        if (mm_shared_write_enter_wait() < 0) {
-            for (size_t i = 0; i < window_count; i++)
-                page_cache_put(window[i]);
-            vfs_put_file(vf);
-            return -1;
-        }
-        write_guard = 1;
-    }
-
-    mm_struct_t *mm = t->mm;
-retry_mapping_validation:
-    spin_lock(&mm->lock);
-    mm_seg_t *vma = mm_seg_find(mm, page_va);
-    bool resized = __atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq;
-    vfile_t *current_vf = vma && (vma->vm_flags & VM_FILE) && vma->file
-        ? vma->file : NULL;
-    if (current_vf)
-        vfile_get(current_vf);
-    int mapping_valid = !resized && vma && current_vf && current_vf->vnode == vf->vnode &&
-        (vma->vm_flags & VM_FILE) &&
-        mm_pte_flags_allow_access(vma->pte_flags) &&
-        !!(vma->pte_flags & PTE_X) == !!executable &&
-        !!(vma->vm_flags & VM_SHARED) == !!shared &&
-        vma->file == vf &&
-        vma->backing_offset + (page_va - vma->start) == file_pos;
-    if (current_vf)
-        vfs_put_file(current_vf);
-
-    /* The initial write_grant decision was made before page-cache I/O.  A
-     * concurrent mprotect may have changed this mapping from read-only to
-     * writable while that I/O slept.  Re-read the current VMA under mm->lock;
-     * if it now grants a shared-file write, leave the lock before waiting for
-     * shutdown admission, then revalidate the mapping from scratch. */
-    if (mapping_valid && shared && (vma->pte_flags & PTE_W) && !write_guard) {
-        spin_unlock(&mm->lock);
-        if (mm_shared_write_enter_wait() < 0) {
-            for (size_t i = 0; i < window_count; i++)
-                page_cache_put(window[i]);
-            vfs_put_file(vf);
-            return -1;
-        }
-        write_guard = 1;
-        goto retry_mapping_validation;
-    }
-
-    int result = -1;
-    size_t installed = 0;
-    if (mapping_valid) {
-        size_t map_count = candidate_count;
-        if (shared || (vma->pte_flags & PTE_W) || !fault_around ||
-            (vma->vm_flags & VM_SEALED))
-            map_count = 1;
-#if defined(ARCH_HAS_PGTABLE_OPS)
-        if (shared) {
-            int mapped = file_shared_resident_window(mm, vma, page_va,
-                                                      file_pos, file_size,
-                                                      &window[0]);
-            if (mapped) {
-                installed += mapped;
-                mm_rss_add(mm, mapped);
-            }
-            if (!window[0]) {
-                candidates[0] = PFN_NONE;
-                result = 0;
-            }
-        }
-        if (direct_private && map_count > 1) {
-            uint64_t end = page_va + map_count * PAGE_SIZE;
-            if (end > vma->end) end = vma->end;
-            uint64_t flags = (vma->pte_flags & ~(uint64_t)(PTE_W | PTE_D)) | PTE_COW;
-            int mapped = mm_map_private_cache_window(mm, page_va, end,
-                                                     window, map_count, flags);
-            installed += mapped;
-            mm_rss_add(mm, mapped);
-            for (size_t i = 0; i < map_count; i++) {
-                if (!window[i]) {
-                    candidates[i] = PFN_NONE;
-                    if (i == 0) result = 0;
-                }
-            }
-        }
-#endif
-        for (size_t i = 0; i < map_count; i++) {
-            if (candidates[i] == PFN_NONE) continue;
-            uint64_t va = page_va + i * PAGE_SIZE;
-            uint64_t pos = file_pos + i * PAGE_SIZE;
-            if (va >= vma->end ||
-                vma->backing_offset + (va - vma->start) != pos)
-                break;
-            pte_t *pte = pt_lookup_leaf(mm->pgdir, va, NULL, NULL, NULL);
-            if (pte && (*pte & PTE_V)) {
-                if (i == 0)
-                    result = 0;
-                continue;
-            }
-            uint64_t map_flags = vma->pte_flags;
-            if (direct_private) {
-                /*
-                 * Map the canonical page-cache frame read-only.  PTE_COW has
-                 * to STAY: this leaf aliases a frame the page cache still
-                 * owns, so the first store must copy rather than write
-                 * through -- and PTE_COW is the only thing that routes the
-                 * store to the copy in mm_fault_handle_cow(), which is
-                 * written for exactly this leaf ("a read-only MAP_PRIVATE
-                 * fault-around leaf maps the canonical cache frame, so this
-                 * store must break that aliasing by cloning").
-                 *
-                 * Clearing it here left the leaf matching neither the COW
-                 * branch nor the PTE_W dirty-bit branch, so the very first
-                 * write to a private file page -- a .data/.bss store in
-                 * ld-musl, for one -- fell through to "unhandled" and killed
-                 * the process with SIGSEGV on a VMA the kernel itself
-                 * considered writable.
-                 */
-                map_flags &= ~(uint64_t)(PTE_W | PTE_D);
-                map_flags |= PTE_COW;
-            }
-            if (direct_private && executable)
-                arch_flush_icache_range(page_cache_data(window[i]),
-                                        PAGE_SIZE);
-            if (pt_map_cls(mm->pgdir, va, pfn_to_phys(candidates[i]),
-                           map_flags,
-                           shared ? MM_ST_FILE_SHARED
-                                  : MM_ST_FILE_PRIVATE) < 0)
-                break;
-            if (shared || direct_private)
-                mm_pt_cache_note(mm->pgdir, va, window[i]);
-            mm_rss_add(mm, 1);
-            installed++;
-            candidates[i] = PFN_NONE;
-            charged[i] = 0;
-            if (i == 0)
-                result = 0;
-            if (shared || direct_private)
-                window[i] = NULL; /* Mapping retains the page-cache pin. */
-        }
-#if !defined(CONFIG_X86_64)
-        /* handle_file_fault only fills previously non-present PTEs (0 -> V).
-         * x86_64 never caches non-present entries in the TLB or paging-
-         * structure caches (Intel SDM Vol. 3A §4.10.2.3), so skipping the
-         * local flush avoids full CR3 reloads / KVM VM-exits on fault-around. */
-        if (installed > 1)
-            arch_tlb_flush_local();
-        else if (installed == 1 || result == 0)
-            arch_tlb_flush_page_local(page_va);
-#endif
-    }
-    spin_unlock(&mm->lock);
-    if (write_guard)
-        mm_shared_write_leave();
-
+    bool resized = false;
+    int result = file_fault_commit(
+        t, vf, page_va, file_pos, file_size, resize_seq, shared,
+        direct_private, fault_around, executable, write_grant,
+        candidate_count, window, candidates, charged, &resized);
     for (size_t i = 0; i < candidate_count; i++) {
         if (candidates[i] != PFN_NONE && !shared && !direct_private)
             frame_put(candidates[i]);
-        if (charged[i])
-            cg_mem_uncharge(t->cgroup, 1);
+        if (charged[i]) cg_mem_uncharge(t->cgroup, 1);
     }
-    for (size_t i = 0; i < window_count; i++) {
-        if (window[i])
-            page_cache_put(window[i]);
-    }
-    if (resized)
-        return file_fault_retry_resize(vf);
+    file_fault_put_window(window, window_count);
+    if (resized) return file_fault_retry_resize(vf);
     vfs_put_file(vf);
     return result;
 }
@@ -2081,30 +1967,131 @@ int handle_demand_fault_access(task_t *t, uint64_t stval,
 }
 
 #ifndef CONFIG_NOMMU
+static int demand_fault_run_file(task_t *t, uint64_t page_va, uint64_t file_pos,
+                                 uint64_t map_end, int shared, int fault_around,
+                                 pte_t pte_flags, vfile_t *vf)
+{
+    if (!vf || !vf->vnode) {
+        if (vf) vfs_put_file(vf);
+        return -1;
+    }
+    int executable = (pte_flags & PTE_X) != 0;
+    int write_grant = shared && (pte_flags & PTE_W);
+    int r = handle_file_fault(t, page_va, file_pos, map_end, shared,
+                              fault_around, executable, write_grant, vf);
+    if (r == 0) {
+        a20_perf_count(A20_PERF_MM_DEMAND_FAULTS);
+        a20_perf_count(A20_PERF_MM_FILE_FAULTS);
+        __atomic_fetch_add(&t->perf_page_faults, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_perf_sw_page_faults, 1, __ATOMIC_RELAXED);
+        t->perf_page_faults_maj++;
+    }
+    return r;
+}
+
+static int demand_fault_try_file_locked(task_t *t, mm_struct_t *mm, mm_seg_t *vma,
+                                        uint64_t page_va,
+                                        enum mm_fault_access access)
+{
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    mm_seg_t *seg = mm_pt_lookup_seg(mm, page_va);
+#else
+    mm_seg_t *seg = NULL;
+#endif
+    if (seg && mm_seg_kind(seg) == MM_SEG_FILE && seg->file) {
+        mm_seg_dispatch_seg++;
+        bool already_named = vma == seg;
+#if defined(ARCH_HAS_PGTABLE_OPS)
+        if (already_named) mm_seg_shadow_agree++;
+        else
+#endif
+        if (vma) shadow_seg_check(mm, vma, page_va, MM_SEG_FILE, vma->backing_offset);
+
+        uint64_t sflags = seg->vm_flags;
+        int prot = ((sflags & VM_READ) ? PROT_READ : 0) |
+                   ((sflags & VM_WRITE) ? PROT_WRITE : 0) |
+                   ((sflags & VM_EXEC) ? PROT_EXEC : 0);
+        pte_t seg_ptef = mm_prot_to_pte_flags(prot);
+        if (!fault_access_allowed(sflags, access)) {
+            mm_seg_put(seg);
+            spin_unlock(&mm->lock);
+            return -1;
+        }
+        int shared = mm_seg_shared(seg);
+        uint64_t file_pos = seg->backing_offset + (page_va - seg->start);
+        vaddr_t seg_end = seg->end;
+        int fault_around = file_fault_around_pages(mm, seg->start, page_va,
+                                                   seg_ptef, seg->vm_flags);
+        vfile_t *seg_vf = seg->file;
+        vfile_get(seg_vf);
+        mm_seg_put(seg);
+        if (vma && !already_named) mm_mmap_seg_label(mm, vma);
+        spin_unlock(&mm->lock);
+        return demand_fault_run_file(t, page_va, file_pos, seg_end, shared,
+                                     fault_around, seg_ptef, seg_vf);
+    }
+    mm_seg_put(seg);
+    if (!vma || !(vma->vm_flags & VM_FILE) || !vma->file)
+        return -ENOENT;
+
+    mm_seg_dispatch_fallback++;
+    if (!fault_access_allowed(vma->vm_flags, access)) {
+        spin_unlock(&mm->lock);
+        return -1;
+    }
+    shadow_seg_check(mm, vma, page_va, MM_SEG_FILE, vma->backing_offset);
+    mm_mmap_seg_label(mm, vma);
+    int shared = (vma->vm_flags & VM_SHARED) != 0;
+    pte_t pte_flags = vma->pte_flags;
+    int fault_around = file_fault_around_pages(mm, vma->start, page_va,
+                                               pte_flags, vma->vm_flags);
+    uint64_t vma_end = vma->end;
+    uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
+    vfile_t *vf = vma->file;
+    vfile_get(vf);
+    spin_unlock(&mm->lock);
+    return demand_fault_run_file(t, page_va, file_pos, vma_end, shared,
+                                 fault_around, pte_flags, vf);
+}
+
+static int demand_fault_try_paged_vmo_locked(task_t *t, mm_struct_t *mm,
+                                             mm_seg_t *vma, uint64_t page_va,
+                                             uint64_t stval,
+                                             enum mm_fault_access access)
+{
+    if (!vma || !(vma->vm_flags & VM_VMO) || !vma->vmo ||
+        vma->vmo->type != VMO_PAGED)
+        return -ENOENT;
+    uint32_t pg_idx = (uint32_t)((vma->backing_offset + (page_va - vma->start)) / PAGE_SIZE);
+    spin_lock(&vma->vmo->lock);
+    int paged_miss = pg_idx < vma->vmo->page_count &&
+        vma->vmo->pages[pg_idx] == PFN_NONE && vma->vmo->pager;
+    spin_unlock(&vma->vmo->lock);
+    if (!paged_miss) return -ENOENT;
+    spin_unlock(&mm->lock);
+    int pr = vmo_paged_fault(vma->vmo, pg_idx, access == MM_FAULT_ACCESS_WRITE);
+    if (pr == -EAGAIN) return MM_FAULT_RETRY;
+    if (pr < 0) return -1;
+    return handle_demand_fault_access(t, stval, access);
+}
+
 static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
                                        enum mm_fault_access access)
 {
-    if (!t || !t->mm || !t->mm->pgdir)
-        return -1;
+    if (!t || !t->mm || !t->mm->pgdir) return -1;
 
     mm_struct_t *mm = t->mm;
     uint64_t page_va = stval & ~(PAGE_SIZE - 1);
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-    /* Lock-free: the status fast path runs before mm->lock is taken. */
-    if (mm_fault_from_status(t, mm, page_va, stval, access))
-        return 0;
+    if (mm_fault_from_status(t, mm, page_va, stval, access)) return 0;
 #endif
     spin_lock(&mm->lock);
     pte_t *pte = pt_lookup_leaf(mm->pgdir, page_va, NULL, NULL, NULL);
 #ifdef CONFIG_SWAP
     if (pte && pte_is_swap(*pte)) {
-        /* Read outside the MM lock, retaining and revalidating the slot. */
         spin_unlock(&mm->lock);
         int r = handle_swap_fault(t, stval, access);
-        if (r == -ENOMEM) {
-            cg_mem_oom_kill(t->cgroup);
-            return -1;
-        }
+        if (r == -ENOMEM) { cg_mem_oom_kill(t->cgroup); return -1; }
         return r;
     }
 #endif
@@ -2113,19 +2100,11 @@ static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
         return handle_present_page_fault(t, stval, access);
     }
 
-
     mm_seg_t *vma = mm_seg_find(mm, page_va);
     if (vma && !fault_access_allowed(vma->vm_flags, access)) {
         spin_unlock(&mm->lock);
         return -1;
     }
-    /*
-     * USERFAULTFD_MISSING_HOOK: anonymous private ranges registered with a
-     * userfaultfd hand the fault to the handler before the kernel fabricates
-     * a zero page.  The mm lock is dropped before the handler parks so the
-     * faulter can sleep; when the handler resolves the page (COPY/ZEROPAGE)
-     * or the range is unregistered, the fault is retried from the top.
-     */
     if (vma &&
         (vma->vm_flags & (VM_ANON | VM_FILE | VM_VMO | VM_SHARED)) == VM_ANON &&
         userfaultfd_range_present(mm, page_va)) {
@@ -2135,179 +2114,15 @@ static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
             return -1;
         return handle_demand_fault_access(t, stval, access);
     }
-    /* P6: the backing object comes off the page-table path, not off the VMA.
-     *
-     * The segment named for this address carries everything the file-fault
-     * path needs -- the open file description, sharedness, protection, the
-     * object offset for this very page, and the end of the mapping -- so when
-     * one covers the address it IS the authority.  `vma` is still consulted, for two reasons that are both
-     * temporary and both load-bearing: it is the fallback for addresses no
-     * segment covers yet, and shadow_seg_check() counts every disagreement
-     * between the two resolutions.  A disagreement is a wrong-page fault if the segment
-     * wins, so it is counted, not obeyed.
-     *
-     * Put here and not in handle_demand_fault_locked(): this dispatcher claims
-     * VM_FILE first and only falls through when it declines, so instrumenting
-     * the other one records nothing and looks like a passing measurement. */
-#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-    mm_seg_t *seg = mm_pt_lookup_seg(mm, page_va);
-#else
-    /* No page-table segment table on this backend: the VMA fallback below is
-     * the only authority, and the dispatch counters record that honestly. */
-    mm_seg_t *seg = NULL;
-#endif
-    if (seg && mm_seg_kind(seg) == MM_SEG_FILE && seg->file) {
-        mm_seg_dispatch_seg++;
-        bool already_named = vma == seg;
-#if defined(ARCH_HAS_PGTABLE_OPS)
-        /* Both resolutions already identify the same mapping record. */
-        if (already_named)
-            mm_seg_shadow_agree++;
-        else
-#endif
-        if (vma)
-            shadow_seg_check(mm, vma, page_va, MM_SEG_FILE, vma->backing_offset);
 
-        uint64_t sflags = seg->vm_flags;
-        int prot = 0;
-        if (sflags & VM_READ)  prot |= PROT_READ;
-        if (sflags & VM_WRITE) prot |= PROT_WRITE;
-        if (sflags & VM_EXEC)  prot |= PROT_EXEC;
-        pte_t seg_ptef = mm_prot_to_pte_flags(prot);
-        if (!fault_access_allowed(sflags, access)) {
-            mm_seg_put(seg);
-            spin_unlock(&mm->lock);
-            return -1;
-        }
-        int shared   = mm_seg_shared(seg);
-        /* The callee takes this as uint64_t.  Narrowing it to int here
-         * truncated any offset at or above 4 GiB -- and, because the low 12
-         * bits survive, file_pos / PAGE_SIZE still named a page that is
-         * inside the file, so the fault silently read the WRONG page of the
-         * right file instead of failing. */
-        uint64_t file_pos = seg->backing_offset + (page_va - seg->start);
-        vaddr_t seg_end = seg->end;
-        int fault_around = file_fault_around_pages(mm, seg->start, page_va,
-                                                   seg_ptef, seg->vm_flags);
-        /* Take our own reference on the open file description: the segment's
-         * own reference can drop the moment mm_seg_put() does, and the fault
-         * runs with mm->lock released. */
-        vfile_t *seg_vf = seg->file;
-        vfile_get(seg_vf);
-        mm_seg_put(seg);
-        /* Retain the annotation walk for misses and disagreements. A hit on
-         * the right record needs no scan of the rest of the VMA. */
-        if (vma && !already_named)
-            mm_mmap_seg_label(mm, vma);
-
-        /* Writable private mappings stay on the single-page COW path.  A
-         * read-only private mapping, including executable text, can share the
-         * canonical page-cache frame.  mprotect(PROT_WRITE) converts the leaf
-         * to COW before exposing writes, and unmap/exit drops the mapping's
-         * cache pin.  This avoids allocating and copying the same rustc text
-         * pages independently in every parallel compiler process. */
-        int executable = (seg_ptef & PTE_X) != 0;
-        spin_unlock(&mm->lock);
-        vfile_t *vf = seg_vf;
-        if (!vf || !vf->vnode) {
-            if (vf)
-                vfs_put_file(vf);
-            return -1;
-        }
-        int write_grant = shared && (seg_ptef & PTE_W);
-        int r = handle_file_fault(t, page_va, file_pos, seg_end,
-                                  shared, fault_around, executable,
-                                  write_grant, vf);
-        if (r == 0) {
-            a20_perf_count(A20_PERF_MM_DEMAND_FAULTS);
-            a20_perf_count(A20_PERF_MM_FILE_FAULTS);
-            __atomic_fetch_add(&t->perf_page_faults, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_perf_sw_page_faults, 1, __ATOMIC_RELAXED);
-            t->perf_page_faults_maj++;
-        }
-        return r;
-    }
-    mm_seg_put(seg);
-    if (vma && (vma->vm_flags & VM_FILE) && vma->file) {
-        mm_seg_dispatch_fallback++;
-        if (!fault_access_allowed(vma->vm_flags, access)) {
-            spin_unlock(&mm->lock);
-            return -1;
-        }
-        int shared = (vma->vm_flags & VM_SHARED) != 0;
-        /* Fallback: no segment covers this address yet.  This is the coverage
-         * gap P6 has to close before the VMA query can go -- measured, not
-         * guessed: seg_miss in the [MM-ASM] line. */
-        shadow_seg_check(mm, vma, page_va, MM_SEG_FILE, vma->backing_offset);
-        mm_mmap_seg_label(mm, vma);
-        /* Writable private mappings stay on the single-page COW path.  A
-         * read-only private mapping, including executable text, can share the
-         * canonical page-cache frame.  mprotect(PROT_WRITE) converts the leaf
-         * to COW before exposing writes, and unmap/exit drops the mapping's
-         * cache pin.  This avoids allocating and copying the same rustc text
-         * pages independently in every parallel compiler process. */
-        int executable = (vma->pte_flags & PTE_X) != 0;
-        int fault_around = file_fault_around_pages(mm, vma->start, page_va,
-                                                   vma->pte_flags, vma->vm_flags);
-        uint64_t vma_end = vma->end;
-        uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
-        int write_grant = shared && (vma->pte_flags & PTE_W);
-        vfile_t *vf = vma->file;
-        vfile_get(vf);
-        spin_unlock(&mm->lock);
-        if (!vf || !vf->vnode) {
-            if (vf)
-                vfs_put_file(vf);
-            return -1;
-        }
-        int r = handle_file_fault(t, page_va, file_pos, vma_end,
-                                  shared, fault_around, executable,
-                                  write_grant, vf);
-        if (r == 0) {
-            a20_perf_count(A20_PERF_MM_DEMAND_FAULTS);
-            a20_perf_count(A20_PERF_MM_FILE_FAULTS);
-            __atomic_fetch_add(&t->perf_page_faults, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&g_perf_sw_page_faults, 1, __ATOMIC_RELAXED);
-            t->perf_page_faults_maj++;
-        }
-        return r;
-    }
-
-    /*
-     * PAGED-VMO hook: a VM_VMO mapping backed by a VMO_PAGED vmo with a
-     * pager hands unmaterialized faults to the user-space pager.  The mm
-     * lock is dropped before parking (mirrors the userfaultfd hook above);
-     * vmo_paged_fault() loops until the pager supplies the page or the
-     * pager disappears.
-     */
-    if (vma && (vma->vm_flags & VM_VMO) && vma->vmo &&
-        vma->vmo->type == VMO_PAGED) {
-        uint64_t voff = vma->backing_offset + (page_va - vma->start);
-        uint32_t pg_idx = (uint32_t)(voff / PAGE_SIZE);
-        int paged_miss = 0;
-        spin_lock(&vma->vmo->lock);
-        if (pg_idx < vma->vmo->page_count &&
-            vma->vmo->pages[pg_idx] == PFN_NONE && vma->vmo->pager)
-            paged_miss = 1;
-        spin_unlock(&vma->vmo->lock);
-        if (paged_miss) {
-            spin_unlock(&mm->lock);
-            int pr = vmo_paged_fault(vma->vmo, pg_idx,
-                                     access == MM_FAULT_ACCESS_WRITE);
-            if (pr == -EAGAIN)
-                return MM_FAULT_RETRY;
-            if (pr < 0)
-                return -1;
-            return handle_demand_fault_access(t, stval, access);
-        }
-    }
+    int fr = demand_fault_try_file_locked(t, mm, vma, page_va, access);
+    if (fr != -ENOENT) return fr;
+    int pr = demand_fault_try_paged_vmo_locked(t, mm, vma, page_va, stval, access);
+    if (pr != -ENOENT) return pr;
 
     int r = handle_demand_fault_locked(t, stval, access, 1);
     spin_unlock(&mm->lock);
-    if (r == -ENOMEM) {
-        cg_mem_oom_kill(t->cgroup);
-        return -1;
-    }
+    if (r == -ENOMEM) { cg_mem_oom_kill(t->cgroup); return -1; }
     if (r == 0) {
         a20_perf_count(A20_PERF_MM_DEMAND_FAULTS);
         __atomic_fetch_add(&t->perf_page_faults, 1, __ATOMIC_RELAXED);
@@ -2316,104 +2131,83 @@ static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
     return r;
 }
 
+static int present_fault_regrant_leaf(mm_struct_t *mm, pte_t *leaf, uint64_t stval)
+{
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    int level = 0;
+    (void)pt_lookup_leaf(mm->pgdir, stval, &level, NULL, NULL);
+    pte_t *table = mm_pt_leaf_table(mm->pgdir, stval);
+    if (!table) return 0;
+    mm_pt_node_lock(table);
+#endif
+    int regrant = 1;
+    pte_t old = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!(old & PTE_V) || !arch_pte_is_leaf(old) || (old & PTE_COW)) {
+            regrant = 0;
+            break;
+        }
+        if (old & PTE_W) break;
+        pte_t desired = arch_pte_leaf(arch_pte_addr(old),
+            arch_pte_flags(old) | (pte_t)PTE_W);
+        if (__atomic_compare_exchange_n(leaf, &old, desired, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+#if defined(ARCH_HAS_PGTABLE_OPS)
+            (void)mm_pt_refresh_leaf_prot(table, arch_pt_vpn(stval, level), desired);
+#endif
+            mm_tlb_note_change(mm, stval & ~(vaddr_t)(PAGE_SIZE - 1), PAGE_SIZE);
+            break;
+        }
+    }
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    mm_pt_node_unlock(table);
+#endif
+    return regrant;
+}
+
+static int present_fault_try_shared_write(mm_struct_t *mm, uint64_t stval)
+{
+    uint64_t flags = spin_lock_irqsave(&mm->lock);
+    pte_t *leaf = pt_lookup_leaf(mm->pgdir, stval, NULL, NULL, NULL);
+    mm_seg_t *vma = mm_seg_find(mm, stval);
+    int candidate = leaf && (*leaf & PTE_V) && arch_pte_is_leaf(*leaf) &&
+        !(*leaf & (PTE_W | PTE_COW)) && vma &&
+        (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
+            (VM_FILE | VM_SHARED | VM_WRITE);
+    spin_unlock_irqrestore(&mm->lock, flags);
+    if (!candidate) return -ENOENT;
+
+    if (mm_shared_write_enter_wait() < 0) return -1;
+    mm_tlb_invalidate_begin(mm);
+    flags = spin_lock_irqsave(&mm->lock);
+    leaf = pt_lookup_leaf(mm->pgdir, stval, NULL, NULL, NULL);
+    vma = mm_seg_find(mm, stval);
+    int regrant = leaf && (*leaf & PTE_V) && arch_pte_is_leaf(*leaf) &&
+        !(*leaf & PTE_COW) && vma &&
+        (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
+            (VM_FILE | VM_SHARED | VM_WRITE);
+    if (regrant && !(*leaf & PTE_W))
+        regrant = present_fault_regrant_leaf(mm, leaf, stval);
+    spin_unlock_irqrestore(&mm->lock, flags);
+    mm_tlb_invalidate_finish(mm);
+    mm_shared_write_leave();
+    return regrant ? 0 : -ENOENT;
+}
 #endif /* !CONFIG_NOMMU */
 
 int handle_present_page_fault(task_t *t, uint64_t stval,
                               enum mm_fault_access access)
 {
 #ifdef CONFIG_NOMMU
-    (void)t;
-    (void)stval;
-    (void)access;
+    (void)t; (void)stval; (void)access;
     return -1;
 #else
-    if (!t || !t->mm || !t->mm->pgdir)
-        return -1;
+    if (!t || !t->mm || !t->mm->pgdir) return -1;
 
     mm_struct_t *mm = t->mm;
     if (access == MM_FAULT_ACCESS_WRITE) {
-        uint64_t flags = spin_lock_irqsave(&mm->lock);
-        pte_t *leaf = pt_lookup_leaf(mm->pgdir, stval, NULL, NULL, NULL);
-        mm_seg_t *vma = mm_seg_find(mm, stval);
-        int candidate = leaf && (*leaf & PTE_V) && arch_pte_is_leaf(*leaf) &&
-            !(*leaf & (PTE_W | PTE_COW)) && vma &&
-            (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
-                (VM_FILE | VM_SHARED | VM_WRITE);
-        spin_unlock_irqrestore(&mm->lock, flags);
-
-        if (candidate) {
-            if (mm_shared_write_enter_wait() < 0)
-                return -1;
-            mm_tlb_invalidate_begin(mm);
-            flags = spin_lock_irqsave(&mm->lock);
-            leaf = pt_lookup_leaf(mm->pgdir, stval, NULL, NULL, NULL);
-            vma = mm_seg_find(mm, stval);
-            int regrant = leaf && (*leaf & PTE_V) &&
-                arch_pte_is_leaf(*leaf) && !(*leaf & PTE_COW) && vma &&
-                (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
-                    (VM_FILE | VM_SHARED | VM_WRITE);
-            if (regrant && !(*leaf & PTE_W)) {
-#if defined(ARCH_HAS_PGTABLE_OPS)
-                int level = 0;
-                (void)pt_lookup_leaf(mm->pgdir, stval, &level, NULL, NULL);
-                pte_t *table = mm_pt_leaf_table(mm->pgdir, stval);
-                if (!table) {
-                    regrant = 0;
-                } else {
-                    mm_pt_node_lock(table);
-                    pte_t old = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
-                    for (;;) {
-                        if (!(old & PTE_V) || !arch_pte_is_leaf(old) ||
-                            (old & PTE_COW)) {
-                            regrant = 0;
-                            break;
-                        }
-                        if (old & PTE_W)
-                            break;
-                        pte_t desired = arch_pte_leaf(arch_pte_addr(old),
-                            arch_pte_flags(old) | (pte_t)PTE_W);
-                        if (__atomic_compare_exchange_n(leaf, &old, desired,
-                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                            (void)mm_pt_refresh_leaf_prot(table,
-                                arch_pt_vpn(stval, level), desired);
-                            mm_tlb_note_change(mm, stval &
-                                ~(vaddr_t)(PAGE_SIZE - 1), PAGE_SIZE);
-                            break;
-                        }
-                    }
-                    mm_pt_node_unlock(table);
-                }
-#else
-                /* arm32's short-descriptor backend keeps no per-PTE status
-                 * sidecar and no node lock: mm->lock, already held here,
-                 * serialises the leaf rewrite, and there is no status byte to
-                 * bring in step with it. */
-                pte_t old = __atomic_load_n(leaf, __ATOMIC_ACQUIRE);
-                for (;;) {
-                    if (!(old & PTE_V) || !arch_pte_is_leaf(old) ||
-                        (old & PTE_COW)) {
-                        regrant = 0;
-                        break;
-                    }
-                    if (old & PTE_W)
-                        break;
-                    pte_t desired = arch_pte_leaf(arch_pte_addr(old),
-                        arch_pte_flags(old) | (pte_t)PTE_W);
-                    if (__atomic_compare_exchange_n(leaf, &old, desired,
-                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                        mm_tlb_note_change(mm, stval &
-                            ~(vaddr_t)(PAGE_SIZE - 1), PAGE_SIZE);
-                        break;
-                    }
-                }
-#endif
-            }
-            spin_unlock_irqrestore(&mm->lock, flags);
-            mm_tlb_invalidate_finish(mm);
-            mm_shared_write_leave();
-            if (regrant)
-                return 0;
-        }
+        int sr = present_fault_try_shared_write(mm, stval);
+        if (sr != -ENOENT) return sr;
     }
 
     spin_lock(&mm->lock);
@@ -2421,36 +2215,12 @@ int handle_present_page_fault(task_t *t, uint64_t stval,
     int allowed = pte && (*pte & PTE_V) && arch_pte_is_leaf(*pte) &&
                   (*pte & PTE_U);
     int repair_write = allowed && access == MM_FAULT_ACCESS_WRITE &&
-        ((*pte & PTE_COW) ||
-         ((*pte & PTE_W) && (*pte & PTE_D) != PTE_D));
+        ((*pte & PTE_COW) || ((*pte & PTE_W) && (*pte & PTE_D) != PTE_D));
     if (allowed) {
-        if (access == MM_FAULT_ACCESS_WRITE)
-            allowed = (*pte & PTE_W) != 0;
-        else if (access == MM_FAULT_ACCESS_EXEC)
-            allowed = (*pte & PTE_X) != 0;
-        else
-            allowed = (*pte & PTE_R) != 0;
+        pte_t need = access == MM_FAULT_ACCESS_WRITE ? PTE_W :
+                     access == MM_FAULT_ACCESS_EXEC ? PTE_X : PTE_R;
+        allowed = (*pte & need) != 0;
     }
-    /*
-     * The PTE is not the only authority on what this address may be used
-     * for: the VMA is.  A leaf can carry an execute bit the VMA never
-     * granted -- a stack page whose leaf was installed from a stale flag
-     * word, or a COW copy that propagated PTE_X from the parent's leaf --
-     * and on every architecture whose descriptor encodes UXN/PXN
-     * (aarch64's arch_pte_leaf() derives them from PTE_X) that leaf is then
-     * genuinely executable at EL0.  Trusting it alone turns a jump through
-     * such a leaf into a "handled" fault: the retry succeeds, the PC does
-     * not advance to anything meaningful, and the same address faults again
-     * immediately.  That is an unbounded silent trap loop -- a shell whose
-     * stack page went executable spins on a prefetch abort at a stack
-     * address until something external kills the machine, with no fault
-     * report, because every round trip reported success.
-     *
-     * Refuse the access whenever the VMA covering the address does not grant
-     * it.  The leaf may then be as wrong as it likes and the worst outcome is
-     * the correct one: a clean SIGSEGV naming a mapping the process was never
-     * allowed to execute.
-     */
     if (allowed || repair_write) {
         mm_seg_t *vma = mm_seg_find(mm, stval);
         if (vma && !fault_access_allowed(vma->vm_flags, access)) {
@@ -2458,23 +2228,12 @@ int handle_present_page_fault(task_t *t, uint64_t stval,
             repair_write = 0;
         }
     }
-
-    /*
-     * Radix-style MMUs take a reference/access (R/C) fault on a present
-     * page whose R bit is clear.  Mark the leaf referenced so the retry
-     * does not re-fault; the TLB flush below drops the stale entry.
-     */
     if (allowed && !repair_write)
         *pte |= PTE_A;
     spin_unlock(&mm->lock);
 
-    /* The write transaction revalidates the leaf after serializing with
-     * fork shootdown, then breaks COW or restores the dirty bit. */
-    if (repair_write)
-        return handle_cow_fault(t, stval);
-    if (!allowed)
-        return -1;
-
+    if (repair_write) return handle_cow_fault(t, stval);
+    if (!allowed) return -1;
     arch_tlb_flush_page_local(stval);
     return 0;
 #endif
