@@ -2,6 +2,7 @@
 
 #include "core/consts.h"
 #include "core/panic.h"
+#include "core/smp.h"
 #include "proc/proc.h"
 #include "proc/lifetime.h"
 
@@ -855,6 +856,57 @@ int mutex_trylock(mutex_t *m) {
     return acquired;
 }
 
+static int mutex_try_lock_fast(mutex_t *m, task_t *cur, task_t **owner_out)
+{
+    uint64_t flags = spin_lock_irqsave(&m->lock);
+#ifdef CONFIG_MUTEX_STATE_RUST
+    int recursive = a20_mutex_reenter_rust(&m->locked, cur);
+    if (recursive < 0) {
+        spin_unlock_irqrestore(&m->lock, flags);
+        panic("mutex recursion depth overflow");
+    }
+    if (recursive) {
+        spin_unlock_irqrestore(&m->lock, flags);
+        return 1;
+    }
+    int acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
+#else
+    if (m->locked && m->owner == cur) {
+        m->depth++;
+        spin_unlock_irqrestore(&m->lock, flags);
+        return 1;
+    }
+    int acquired = 0;
+    if (!m->locked) {
+        m->locked = 1;
+        m->depth = 1;
+        m->owner = cur;
+        acquired = 1;
+    }
+#endif
+    if (!acquired && owner_out)
+        *owner_out = m->owner;
+    spin_unlock_irqrestore(&m->lock, flags);
+    return acquired;
+}
+
+static int mutex_optimistic_spin(mutex_t *m, task_t *cur, task_t *owner)
+{
+    if (!owner || owner == cur || smp_online_cpu_count() <= 1)
+        return 0;
+    for (unsigned spins = 0; spins < 4096; spins++) {
+        if (!__atomic_load_n(&m->locked, __ATOMIC_ACQUIRE))
+            return 1;
+        if ((spins & 15U) == 0) {
+            owner = __atomic_load_n(&m->owner, __ATOMIC_ACQUIRE);
+            if (!owner || owner == cur || !proc_task_is_current_any_cpu(owner))
+                return 0;
+        }
+        arch_cpu_relax();
+    }
+    return 0;
+}
+
 void mutex_lock(mutex_t *m) {
     if (!m)
         return;
@@ -866,46 +918,15 @@ void mutex_lock(mutex_t *m) {
         return;
     }
 
+    unsigned spin_retries = 0;
     for (;;) {
-        /* Recursive acquisition by the same task.  This is a workaround for a
-         * layering violation, not a designed feature: a VFS path re-enters a
-         * vfile's lock through a different route (writeback, /proc rendering)
-         * than the one that took it.  The proper fix is to drop the lock before
-         * calling into the filesystem, not to make the lock reentrant -- a
-         * reentrant lock here hides the reentrancy from the locking audit in
-         * tools/gates.toml (check-mm-lock-model) and lets a future caller take
-         * the lock twice for a real reason.  Until that layering is fixed, count
-         * the depth so the reentrancy is observable and bounded rather than a
-         * self-deadlock. */
-        uint64_t flags = spin_lock_irqsave(&m->lock);
-#ifdef CONFIG_MUTEX_STATE_RUST
-        int recursive = a20_mutex_reenter_rust(&m->locked, cur);
-        if (recursive < 0) {
-            spin_unlock_irqrestore(&m->lock, flags);
-            panic("mutex recursion depth overflow");
-        }
-        if (recursive) {
-            spin_unlock_irqrestore(&m->lock, flags);
+        task_t *owner = NULL;
+        if (mutex_try_lock_fast(m, cur, &owner))
             return;
+        if (spin_retries < 2 && mutex_optimistic_spin(m, cur, owner)) {
+            spin_retries++;
+            continue;
         }
-        int acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
-#else
-        if (m->locked && m->owner == cur) {
-            m->depth++;
-            spin_unlock_irqrestore(&m->lock, flags);
-            return;
-        }
-        int acquired = 0;
-        if (!m->locked) {
-            m->locked = 1;
-            m->depth = 1;
-            m->owner = cur;
-            acquired = 1;
-        }
-#endif
-        spin_unlock_irqrestore(&m->lock, flags);
-        if (acquired)
-            return;
 
         proc_wait_token_t token =
             proc_park_prepare(PROC_WAIT_UNINTERRUPTIBLE, 0);
@@ -914,11 +935,11 @@ void mutex_lock(mutex_t *m) {
             continue;
         }
         wait_queue_entry_t entry = {0};
-        flags = spin_lock_irqsave(&m->lock);
+        uint64_t flags = spin_lock_irqsave(&m->lock);
 #ifdef CONFIG_MUTEX_STATE_RUST
-        acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
+        int acquired = a20_mutex_try_acquire_rust(&m->locked, cur);
 #else
-        acquired = 0;
+        int acquired = 0;
         if (!m->locked) {
             m->locked = 1;
             m->depth = 1;
@@ -962,8 +983,10 @@ void mutex_unlock(mutex_t *m) {
     m->owner = NULL;
     int became_free = 1;
 #endif
+    int has_waiters = became_free &&
+                      __atomic_load_n(&m->waiters.head, __ATOMIC_ACQUIRE) != NULL;
     spin_unlock_irqrestore(&m->lock, flags);
-    if (became_free)
+    if (has_waiters)
         wait_queue_wake_one(&m->waiters, 0, PROC_WAKE_EVENT);
 }
 

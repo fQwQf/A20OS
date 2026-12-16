@@ -1029,29 +1029,25 @@ vaddr_t proc_mmap_vfile(vaddr_t addr, size_t len, int prot, int flags,
         }
     }
 
-    /* A writable shared file VMA can later install writable cache leaves.
-     * Join shutdown admission before taking mm->lock, where waiting is not
-     * allowed. */
+    if (off < 0 || ((uint64_t)off & (PAGE_SIZE - 1))) {
+        vfs_put_file(file);
+        return (vaddr_t)-EINVAL;
+    }
+
     int write_guard = file && (flags & MAP_SHARED) && (prot & PROT_WRITE);
     if (write_guard && mm_shared_write_enter_wait() < 0) {
         vfs_put_file(file);
         return (vaddr_t)-EIO;
     }
 
-    mm_tlb_invalidate_begin(t->mm);
+    int need_tlb = (flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(t->mm);
     uint64_t lock_flags = spin_lock_irqsave(&t->mm->lock);
-    vaddr_t ret;
-    if (off < 0 || ((uint64_t)off & (PAGE_SIZE - 1))) {
-        spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-        mm_tlb_invalidate_finish(t->mm);
-        if (write_guard) mm_shared_write_leave();
-        vfs_put_file(file);
-        return (vaddr_t)-EINVAL;
-    }
-    ret = mm_mmap_file_locked(t->mm, addr, len, prot, flags, file,
-                              (uint64_t)off);
+    vaddr_t ret = mm_mmap_file_locked(t->mm, addr, len, prot, flags, file,
+                                      (uint64_t)off);
     spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-    mm_tlb_invalidate_finish(t->mm);
+    if (need_tlb) mm_tlb_invalidate_finish(t->mm);
+    else mm_vma_flush_deferred(t->mm);
     if (write_guard) mm_shared_write_leave();
     if ((long)ret < 0 && (long)ret >= -4095)
         vfs_put_file(file);
@@ -1081,41 +1077,30 @@ vaddr_t proc_mmap(vaddr_t addr, size_t len, int prot, int flags, int fd, long of
             return (vaddr_t)-ENOMEM;
     }
 
-    /* fd-backed MAP_SHARED|PROT_WRITE mappings participate in shutdown
-     * admission. Anonymous and private mappings do not. */
-    int write_guard = !(flags & MAP_ANONYMOUS) && fd >= 0 &&
-                      (flags & MAP_SHARED) && (prot & PROT_WRITE);
+    int is_anon = (flags & MAP_ANONYMOUS) || fd < 0;
+    if (!is_anon && (off < 0 || ((uint64_t)off & (PAGE_SIZE - 1))))
+        return (vaddr_t)-EINVAL;
+
+    int write_guard = !is_anon && (flags & MAP_SHARED) && (prot & PROT_WRITE);
     if (write_guard && mm_shared_write_enter_wait() < 0)
         return (vaddr_t)-EIO;
 
-    mm_tlb_invalidate_begin(t->mm);
+    int need_tlb = (flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(t->mm);
     uint64_t lock_flags = spin_lock_irqsave(&t->mm->lock);
     vaddr_t ret;
     vfile_t *mfile = NULL;
-    if ((flags & MAP_ANONYMOUS) || fd < 0)
+    if (is_anon) {
         ret = mm_mmap_locked(t->mm, addr, len, prot, flags);
-    else {
-        if (off < 0 || ((uint64_t)off & (PAGE_SIZE - 1))) {
-            spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-            mm_tlb_invalidate_finish(t->mm);
-            if (write_guard) mm_shared_write_leave();
-            return (vaddr_t)-EINVAL;
-        }
-
-        /* Resolve the caller's fd; a successful VMA takes over this
-         * reference, while a failure leaves it for cleanup after unlocking. */
+    } else {
         mfile = fdtable_get_current_file_ref(fd);
-        if (!mfile) {
-            spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-            mm_tlb_invalidate_finish(t->mm);
-            if (write_guard) mm_shared_write_leave();
-            return (vaddr_t)-EBADF;
-        }
-        ret = mm_mmap_file_locked(t->mm, addr, len, prot, flags, mfile,
-                                  (uint64_t)off);
+        ret = mfile ? mm_mmap_file_locked(t->mm, addr, len, prot, flags, mfile,
+                                          (uint64_t)off)
+                    : (vaddr_t)-EBADF;
     }
     spin_unlock_irqrestore(&t->mm->lock, lock_flags);
-    mm_tlb_invalidate_finish(t->mm);
+    if (need_tlb) mm_tlb_invalidate_finish(t->mm);
+    else mm_vma_flush_deferred(t->mm);
     if (write_guard) mm_shared_write_leave();
     if (mfile && (long)ret < 0 && (long)ret >= -4095)
         vfs_put_file(mfile);
