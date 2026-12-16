@@ -415,7 +415,6 @@ vnode_ops_t g_fat32_vnode_ops = {
     .statfs   = fat32_vn_statfs,
     .truncate = fat32_vn_truncate,
     .readpage = fat32_vn_readpage,
-    .readpages = fat32_vn_readpage,
     .writepage = fat32_vn_writepage,
     .chmod    = fat32_vn_chmod,
     .chown    = fat32_vn_chown,

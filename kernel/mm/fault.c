@@ -1525,7 +1525,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
      * metadata. Backends that require eager private copies cannot borrow the
      * canonical cache frame: their leaf teardown owns an ordinary frame ref. */
     int direct_private = !shared && !arch_fork_requires_private_copy() &&
-        ((fault_around && !executable) || vf->vnode->ops->readpages);
+        (fault_around || vf->vnode->ops->readpages);
     size_t candidate_count = shared ? 1 : window_count;
     uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
     if (candidate_count > file_pages)
@@ -1705,10 +1705,16 @@ retry_mapping_validation:
             if (shared || direct_private)
                 window[i] = NULL; /* Mapping retains the page-cache pin. */
         }
+#if !defined(CONFIG_X86_64)
+        /* handle_file_fault only fills previously non-present PTEs (0 -> V).
+         * x86_64 never caches non-present entries in the TLB or paging-
+         * structure caches (Intel SDM Vol. 3A §4.10.2.3), so skipping the
+         * local flush avoids full CR3 reloads / KVM VM-exits on fault-around. */
         if (installed > 1)
             arch_tlb_flush_local();
         else if (installed == 1 || result == 0)
             arch_tlb_flush_page_local(page_va);
+#endif
     }
     spin_unlock(&mm->lock);
     if (write_guard)

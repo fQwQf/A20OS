@@ -115,7 +115,7 @@ int fat32_fread(vfile_t *vf, char *buf, size_t count) {
         }
 
         uint64_t base = cluster_byte_offset(sb, cluster) + off;
-        if (bcache_read_bytes(sb->bc, base, dst + done, run_limit) < 0)
+        if (bcache_read_bytes_batch(sb->bc, base, dst + done, run_limit) < 0)
             break;
 
         done += run_limit;
