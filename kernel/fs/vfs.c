@@ -115,12 +115,10 @@ static int relative_path_stays_beneath(const char *relpath) {
 
 int vfs_proc_fd_target(const char *path, task_t **task_out, int *fd_out)
 {
-    const char *prefix = "/proc/";
-    size_t prefix_len = strlen(prefix);
-    if (strncmp(path, prefix, prefix_len) != 0)
+    if (!path || path[0] != '/' || path[1] != 'p' || strncmp(path, "/proc/", 6) != 0)
         return 0;
 
-    const char *p = path + prefix_len;
+    const char *p = path + 6;
     task_t *task;
     if (strncmp(p, "self/fd/", 8) == 0) {
         task = proc_get(proc_current());
@@ -1250,7 +1248,11 @@ static int mut_has_lookup(const void *d)
 static int mut_lookup(void *d, const char *n, void **o)
 {
     vnode_t *dir = (vnode_t *)d;
-    vnode_t *v = NULL;
+    vnode_t *v = vfs_dcache_lookup(dir, n);
+    if (v) {
+        *o = v;
+        return 0;
+    }
     int r = dir->ops->lookup(dir, n, &v);
     *o = v;
     return r;

@@ -39,6 +39,7 @@ struct task_t;
 typedef struct mnt_namespace {
     uint64_t    ino;        /* immutable id reported as mnt:[ino] */
     refcount_t  refs;
+    uint32_t    table_seq;  /* seqlock for lock-free mount-table reads */
     int         nmounts;
     /* A last-put teardown that failed keeps one internal reference and the
      * table alive until the reaper can safely retry it. */
@@ -84,6 +85,18 @@ void             mntns_retry_pending(void);
 /* Serialize mount-table snapshots, insertion/removal, and teardown admission. */
 uint64_t         mntns_mount_table_lock(void);
 void             mntns_mount_table_unlock(uint64_t flags);
+static inline void mntns_seq_write_begin(mnt_namespace_t *ns)
+{
+    if (ns) {
+        __atomic_add_fetch(&ns->table_seq, 1u, __ATOMIC_ACQ_REL);
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+    }
+}
+static inline void mntns_seq_write_end(mnt_namespace_t *ns)
+{
+    if (ns)
+        __atomic_add_fetch(&ns->table_seq, 1u, __ATOMIC_RELEASE);
+}
 /* Idempotent task-teardown drop of t->mnt_ns. */
 void             mntns_release_task(struct task_t *t);
 

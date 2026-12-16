@@ -141,7 +141,7 @@ pub unsafe extern "C" fn a20_dcache_link_hash(
         if head >= 0 {
             ent(entries, head).hash_prev = slot;
         }
-        bucket.store(slot, Ordering::Relaxed);
+        bucket.store(slot, Ordering::Release);
     }
 }
 
@@ -161,7 +161,7 @@ pub unsafe extern "C" fn a20_dcache_unlink_hash(
         if prev >= 0 {
             ent(entries, prev).hash_next = next;
         } else {
-            AtomicI32::from_ptr(hash.add(h as usize)).store(next, Ordering::Relaxed);
+            AtomicI32::from_ptr(hash.add(h as usize)).store(next, Ordering::Release);
         }
         if next >= 0 {
             ent(entries, next).hash_prev = prev;

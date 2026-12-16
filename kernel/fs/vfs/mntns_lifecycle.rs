@@ -28,6 +28,10 @@ use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const FILEOPS_CLOSED: u32 = 1 << 31;
+const FILEOP_MASK: u32 = 0xFFFF;
+const MUTATION_SHIFT: u32 = 16;
+const MUTATION_UNIT: u32 = 1 << MUTATION_SHIFT;
+const MUTATION_MASK: u32 = 0x7FFF << MUTATION_SHIFT;
 
 pub const MNTNS_EBUSY: c_int = -16;
 pub const MNTNS_ESHUTDOWN: c_int = -108;
@@ -121,13 +125,17 @@ pub unsafe extern "C" fn a20_mntns_mutation_enter(st: *mut MntnsLifecycle) -> c_
     if st.is_null() {
         return MNTNS_ESHUTDOWN;
     }
-    // SAFETY: st is live by contract.
-    unsafe {
-        if a20_mntns_shutdown_active(st) != 0 {
-            return MNTNS_ESHUTDOWN;
+    let gate = unsafe { &(*st).fileop_state };
+    match gate.fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+        if (state & FILEOPS_CLOSED) == 0 && (state & MUTATION_MASK) < MUTATION_MASK {
+            Some(state + MUTATION_UNIT)
+        } else {
+            None
         }
-        (*st).mutations_inflight += 1;
-        0
+    }) {
+        Ok(_) => 0,
+        Err(state) if state & FILEOPS_CLOSED != 0 => MNTNS_ESHUTDOWN,
+        Err(_) => MNTNS_EBUSY,
     }
 }
 
@@ -138,13 +146,25 @@ pub unsafe extern "C" fn a20_mntns_mutation_leave(st: *mut MntnsLifecycle) -> u3
     if st.is_null() {
         return 0;
     }
-    // SAFETY: st is live by contract.
-    unsafe {
-        if (*st).mutations_inflight > 0 {
-            (*st).mutations_inflight -= 1;
+    let gate = unsafe { &(*st).fileop_state };
+    gate.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
+        if (state & FILEOPS_CLOSED) == 0 && (state & MUTATION_MASK) != 0 {
+            Some(state - MUTATION_UNIT)
+        } else {
+            None
         }
-        (*st).mutations_inflight
+    })
+    .map_or(0, |old| ((old & MUTATION_MASK) >> MUTATION_SHIFT) - 1)
+}
+
+/// # Safety
+/// `st` is a live counter block.
+#[no_mangle]
+pub unsafe extern "C" fn a20_mntns_mutation_count(st: *const MntnsLifecycle) -> u32 {
+    if st.is_null() {
+        return 0;
     }
+    unsafe { ((*st).fileop_state.load(Ordering::Relaxed) & MUTATION_MASK) >> MUTATION_SHIFT }
 }
 
 /// # Safety
@@ -156,7 +176,11 @@ pub unsafe extern "C" fn a20_mntns_fileop_enter(st: *mut MntnsLifecycle) -> c_in
     }
     let gate = unsafe { &(*st).fileop_state };
     match gate.fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
-        if state < FILEOPS_CLOSED - 1 { Some(state + 1) } else { None }
+        if (state & FILEOPS_CLOSED) == 0 && (state & FILEOP_MASK) < FILEOP_MASK {
+            Some(state + 1)
+        } else {
+            None
+        }
     }) {
         Ok(_) => 0,
         Err(state) if state & FILEOPS_CLOSED != 0 => MNTNS_ESHUTDOWN,
@@ -173,8 +197,13 @@ pub unsafe extern "C" fn a20_mntns_fileop_leave(st: *mut MntnsLifecycle) -> u32 
     }
     let gate = unsafe { &(*st).fileop_state };
     gate.fetch_update(Ordering::Release, Ordering::Relaxed, |state| {
-        if state > 0 && state < FILEOPS_CLOSED { Some(state - 1) } else { None }
-    }).map_or(0, |old| old - 1)
+        if (state & FILEOPS_CLOSED) == 0 && (state & FILEOP_MASK) != 0 {
+            Some(state - 1)
+        } else {
+            None
+        }
+    })
+    .map_or(0, |old| (old & FILEOP_MASK) - 1)
 }
 
 /// # Safety
@@ -184,7 +213,7 @@ pub unsafe extern "C" fn a20_mntns_fileop_count(st: *const MntnsLifecycle) -> u3
     if st.is_null() {
         return 0;
     }
-    unsafe { (*st).fileop_state.load(Ordering::Relaxed) & (FILEOPS_CLOSED - 1) }
+    unsafe { (*st).fileop_state.load(Ordering::Relaxed) & FILEOP_MASK }
 }
 
 /// # Safety
@@ -232,10 +261,7 @@ pub unsafe extern "C" fn a20_mntns_shutdown_begin(
     // SAFETY: st is live by contract.
     unsafe {
         let gate = &(*st).fileop_state;
-        if gate.load(Ordering::Relaxed) != 0
-            || (*st).create_inflight != 0
-            || (*st).mutations_inflight != 0
-        {
+        if gate.load(Ordering::Relaxed) != 0 || (*st).create_inflight != 0 {
             return MNTNS_EBUSY;
         }
         let scan = match scan {
@@ -437,6 +463,29 @@ mod tests {
             assert_eq!(a20_mntns_fileop_leave(state), 0);
             assert_eq!(a20_mntns_shutdown_begin(state, core::ptr::null_mut(), Some(scan_stub)), 0);
             assert_eq!(a20_mntns_fileop_enter(state), MNTNS_ESHUTDOWN);
+        }
+    }
+
+    #[test]
+    fn mutation_admitted_during_scan_prevents_shutdown() {
+        unsafe extern "C" fn scan_with_mutation(ctx: *mut c_void, _: u32, count: *mut u32) -> c_int {
+            let st = ctx.cast::<MntnsLifecycle>();
+            unsafe {
+                assert_eq!(a20_mntns_mutation_enter(st), 0);
+                *count = 1;
+            }
+            0
+        }
+        let mut st = fresh();
+        let state = &mut st as *mut MntnsLifecycle;
+        unsafe {
+            assert_eq!(a20_mntns_shutdown_begin(state, state.cast(), Some(scan_with_mutation)),
+                       MNTNS_EBUSY);
+            assert_eq!(a20_mntns_shutdown_active(state), 0);
+            assert_eq!(a20_mntns_mutation_count(state), 1);
+            assert_eq!(a20_mntns_mutation_leave(state), 0);
+            assert_eq!(a20_mntns_shutdown_begin(state, core::ptr::null_mut(), Some(scan_stub)), 0);
+            assert_eq!(a20_mntns_mutation_enter(state), MNTNS_ESHUTDOWN);
         }
     }
 

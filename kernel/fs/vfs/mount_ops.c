@@ -513,7 +513,13 @@ int vfs_mount_bc(const char *path, const char *fstype, bcache_t *bc) {
 static void *mt_shared_source(void *p) { return ((mount_t *)p)->shared_source; }
 static int mt_ns_users(void *p) { return __atomic_load_n(&((mount_t *)p)->ns_users, __ATOMIC_ACQUIRE); }
 static int mt_teardown_running(void *p) { return ((mount_t *)p)->teardown_running; }
-static void mt_set_teardown_running(void *p, int value) { ((mount_t *)p)->teardown_running = value; }
+static void mt_set_teardown_running(void *p, int value)
+{
+    mnt_namespace_t *ns = mntns_current();
+    mntns_seq_write_begin(ns);
+    ((mount_t *)p)->teardown_running = value;
+    mntns_seq_write_end(ns);
+}
 static int mt_mount_kind(void *p) { return ((mount_t *)p)->type; }
 static void *mt_mount_root(void *p) { return ((mount_t *)p)->root; }
 static void mt_set_ns_users_zero(void *p) { __atomic_store_n(&((mount_t *)p)->ns_users, 0, __ATOMIC_RELEASE); }

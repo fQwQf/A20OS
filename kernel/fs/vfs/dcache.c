@@ -185,7 +185,7 @@ vnode_t *vfs_dcache_lookup(vnode_t *dir, const char *name)
     /* Empty chains can miss without taking the bucket lock. A concurrent
      * insertion may turn this into an ordinary filesystem lookup. A
      * nonempty chain still needs the lock to pin the matching vnode. */
-    if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_RELAXED) < 0)
+    if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) < 0)
         return NULL;
     uint64_t bf = dcache_bucket_lock_irqsave(h);
     int slot = a20_dcache_match(g_dcache, g_dcache_hash, h, (uintptr_t)dir->mnt,
@@ -280,6 +280,17 @@ void vfs_dcache_invalidate(vnode_t *dir, const char *name)
 {
     if (!dir || !name) return;
     uint32_t h = dcache_hash_key(dir->mnt, dir->ino, name);
+    /* Fast path: absent entries avoid taking global g_dcache_lock. */
+    if (__atomic_load_n(&g_dcache_hash[h], __ATOMIC_ACQUIRE) < 0)
+        return;
+    {
+        uint64_t bf = dcache_bucket_lock_irqsave(h);
+        int present = a20_dcache_match(g_dcache, g_dcache_hash, h,
+                                       (uintptr_t)dir->mnt, dir->ino, name);
+        dcache_bucket_unlock_irqrestore(h, bf);
+        if (present < 0)
+            return;
+    }
 
     uint64_t flags = spin_lock_irqsave(&g_dcache_lock);
     dcache_init_locked();
