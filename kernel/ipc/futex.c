@@ -84,6 +84,18 @@ typedef struct futex_requeue_arg {
 static wait_queue_t g_futex_buckets[FUTEX_BUCKETS] = {
     [0 ... (FUTEX_BUCKETS - 1)] = WAIT_QUEUE_INIT
 };
+/* Count of wait-admission critical sections currently inside each bucket
+ * (incremented with SeqCst before the wait-side word load, decremented with
+ * Release after unlocking). Together with bucket->head, lets wake/requeue
+ * sweeps skip empty buckets without acquiring 64 spinlocks. */
+static uint32_t g_futex_bucket_active[FUTEX_BUCKETS];
+
+static inline bool futex_bucket_may_have_waiters(unsigned idx)
+{
+    if (__atomic_load_n(&g_futex_bucket_active[idx], __ATOMIC_ACQUIRE) != 0)
+        return true;
+    return __atomic_load_n(&g_futex_buckets[idx].head, __ATOMIC_ACQUIRE) != NULL;
+}
 
 /* Private futexes use a stable virtual key, matched with their mm.  A fork
  * can COW the containing page while another thread is asleep, so a physical
@@ -109,10 +121,14 @@ static unsigned futex_collect_below(unsigned home, bool may_be_elsewhere,
                                      unsigned limit, proc_wake_reason_t reason,
                                      proc_wake_q_t *wake_q, bool *complete)
 {
+    /* Order after the caller's user-word store before checking bucket state. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     bool drained = true;
-    unsigned got = wait_queue_collect_matching(&g_futex_buckets[home], match,
-                                               arg, limit, reason, wake_q,
-                                               &drained);
+    unsigned got = 0;
+    if (futex_bucket_may_have_waiters(home)) {
+        got = wait_queue_collect_matching(&g_futex_buckets[home], match, arg,
+                                          limit, reason, wake_q, &drained);
+    }
     if (got >= limit || !may_be_elsewhere) {
         if (complete)
             *complete = drained;
@@ -120,7 +136,7 @@ static unsigned futex_collect_below(unsigned home, bool may_be_elsewhere,
     }
 
     for (unsigned i = 0; i < FUTEX_BUCKETS && got < limit; i++) {
-        if (i == home)
+        if (i == home || !futex_bucket_may_have_waiters(i))
             continue;
         bool bucket_drained = true;
         got += wait_queue_collect_matching(&g_futex_buckets[i], match, arg,
@@ -339,12 +355,19 @@ wait_queue_t *a20_futex_bucket(unsigned index)
 
 uint64_t a20_futex_bucket_lock(wait_queue_t *queue)
 {
-    return spin_lock_irqsave(&queue->lock);
+    uint64_t flags = spin_lock_irqsave(&queue->lock);
+    unsigned idx = (unsigned)(queue - g_futex_buckets);
+    if (idx < FUTEX_BUCKETS)
+        __atomic_fetch_add(&g_futex_bucket_active[idx], 1u, __ATOMIC_SEQ_CST);
+    return flags;
 }
 
 void a20_futex_bucket_unlock(wait_queue_t *queue, uint64_t flags)
 {
+    unsigned idx = (unsigned)(queue - g_futex_buckets);
     spin_unlock_irqrestore(&queue->lock, flags);
+    if (idx < FUTEX_BUCKETS)
+        __atomic_fetch_sub(&g_futex_bucket_active[idx], 1u, __ATOMIC_RELEASE);
 }
 
 bool a20_futex_wait_link_locked(wait_queue_t *queue,
@@ -364,6 +387,12 @@ unsigned a20_futex_requeue_matching(
     wait_queue_t *source, wait_queue_t *target, wait_queue_match_fn matcher,
     void *match_arg, unsigned limit, wait_queue_rekey_fn rekey, void *rekey_arg)
 {
+    unsigned idx = (unsigned)(source - g_futex_buckets);
+    if (idx < FUTEX_BUCKETS) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!futex_bucket_may_have_waiters(idx))
+            return 0;
+    }
     return wait_queue_requeue_matching(source, target, matcher, match_arg,
                                        limit, rekey, rekey_arg);
 }

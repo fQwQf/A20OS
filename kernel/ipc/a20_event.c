@@ -48,6 +48,7 @@ typedef struct a20_obj_watch_node {
  * operation ever holds two different bucket locks. */
 static spinlock_t              g_evq_hash_locks[A20_EVQ_HASH_SIZE];
 static a20_obj_watch_node_t   *g_evq_hash[A20_EVQ_HASH_SIZE];
+static uint32_t                g_evq_watch_count;
 static int                     g_evq_hash_initialized;
 
 static void evq_hash_init(void)
@@ -75,6 +76,7 @@ static void evq_hash_insert_locked(void *object, a20_watch_entry_t *entry,
     node->entry = entry;
     node->next = g_evq_hash[idx];
     g_evq_hash[idx] = node;
+    __atomic_fetch_add(&g_evq_watch_count, 1u, __ATOMIC_RELEASE);
 }
 
 static bool evq_hash_remove_locked(void *object, a20_watch_entry_t *entry)
@@ -85,6 +87,7 @@ static bool evq_hash_remove_locked(void *object, a20_watch_entry_t *entry)
         if ((*pp)->entry == entry) {
             a20_obj_watch_node_t *del = *pp;
             *pp = del->next;
+            __atomic_fetch_sub(&g_evq_watch_count, 1u, __ATOMIC_RELEASE);
             kfree(del);
             return true;
         }
@@ -174,7 +177,11 @@ void a20_eventq_notify_bucket_head(void *object, a20_obj_watch_node_t **out)
 { *out = g_evq_hash[evq_hash_ptr(object)]; }
 void a20_eventq_destroy_bucket_head(void *object, a20_obj_watch_node_t ***out)
 { *out = &g_evq_hash[evq_hash_ptr(object)]; }
-void a20_eventq_destroy_free_node(a20_obj_watch_node_t *node) { kfree(node); }
+void a20_eventq_destroy_free_node(a20_obj_watch_node_t *node)
+{
+    __atomic_fetch_sub(&g_evq_watch_count, 1u, __ATOMIC_RELEASE);
+    kfree(node);
+}
 int a20_eventq_destroy_try_ref(a20_eventq_t *eq)
 { return refcount_inc_not_zero(&eq->refcount); }
 void a20_eventq_destroy_put(a20_eventq_t *eq) { a20_eventq_release(eq); }
@@ -642,6 +649,8 @@ void a20_eventq_release(a20_eventq_t *eq)
 void a20_event_notify(void *target_object, uint16_t target_type,
                       uint32_t event_type, uint64_t data0, uint64_t data1)
 {
+    if (__atomic_load_n(&g_evq_watch_count, __ATOMIC_ACQUIRE) == 0)
+        return;
     evq_hash_init();
     uint32_t idx = evq_hash_ptr(target_object);
     uint64_t hash_flags = spin_lock_irqsave(&g_evq_hash_locks[idx]);
@@ -664,6 +673,8 @@ void a20_event_notify(void *target_object, uint16_t target_type,
 void a20_fs_notify(void *vn, uint32_t event_type, const char *name,
                    uint64_t data0, uint64_t data1)
 {
+    if (__atomic_load_n(&g_evq_watch_count, __ATOMIC_ACQUIRE) == 0)
+        return;
     evq_hash_init();
     uint32_t idx = evq_hash_ptr(vn);
     uint64_t hash_flags = spin_lock_irqsave(&g_evq_hash_locks[idx]);
@@ -677,11 +688,15 @@ void a20_fs_notify(void *vn, uint32_t event_type, const char *name,
 
 void a20_eventq_on_object_destroy(void *object, uint16_t object_type)
 {
+    if (__atomic_load_n(&g_evq_watch_count, __ATOMIC_ACQUIRE) == 0)
+        return;
     a20_eventq_destroy_object_rust(object, object_type);
 }
 
 void a20_eventq_on_vfile_destroy(struct vfile *vf)
 {
+    if (__atomic_load_n(&g_evq_watch_count, __ATOMIC_ACQUIRE) == 0)
+        return;
     /* File descriptions use several native handle classes. They share the
      * same object pointer, and therefore the same reverse-watch bucket. */
     uint32_t types = (1u << A20_OBJ_FILE) | (1u << A20_OBJ_DIRECTORY) |
