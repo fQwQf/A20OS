@@ -362,6 +362,7 @@ typedef struct vfile {
     uint32_t        backend_close_state;
     mutex_t         backend_close_lock;
     struct vfile   *shutdown_next;
+    struct vfile   *shutdown_prev;
     int             flags;
     unsigned        fd_slots;       /* descriptor slots, excluding temporary pins */
     size_t          offset;

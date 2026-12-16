@@ -116,17 +116,21 @@ vfile_t *vfile_alloc(void)
 void vfile_free(vfile_t *vf)
 {
     if (vf) {
-        uint64_t flags = spin_lock_irqsave(&g_vfile_registry_lock);
-        if (vf->shutdown_registered) {
-            vfile_t **link = &g_vfile_registry;
-            while (*link && *link != vf)
-                link = &(*link)->shutdown_next;
-            if (*link == vf)
-                *link = vf->shutdown_next;
-            vf->shutdown_next = NULL;
-            vf->shutdown_registered = 0;
+        if (__atomic_load_n(&vf->shutdown_registered, __ATOMIC_ACQUIRE)) {
+            uint64_t flags = spin_lock_irqsave(&g_vfile_registry_lock);
+            if (vf->shutdown_registered) {
+                if (vf->shutdown_prev)
+                    vf->shutdown_prev->shutdown_next = vf->shutdown_next;
+                else if (g_vfile_registry == vf)
+                    g_vfile_registry = vf->shutdown_next;
+                if (vf->shutdown_next)
+                    vf->shutdown_next->shutdown_prev = vf->shutdown_prev;
+                vf->shutdown_next = NULL;
+                vf->shutdown_prev = NULL;
+                vf->shutdown_registered = 0;
+            }
+            spin_unlock_irqrestore(&g_vfile_registry_lock, flags);
         }
-        spin_unlock_irqrestore(&g_vfile_registry_lock, flags);
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
         /* Authorization shadows are keyed by this unique open-file identity.
          * Reclaim them before the storage/identity can be reused. */
@@ -142,13 +146,20 @@ void vfile_ref_init(vfile_t *vf, int refs)
 {
     if (!vf)
         return;
+    if (refs > 0 && __atomic_load_n(&vf->shutdown_registered, __ATOMIC_ACQUIRE)) {
+        refcount_set(&vf->ref_count, refs);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&g_vfile_registry_lock);
     refcount_set(&vf->ref_count, refs);
     if (refs > 0) {
         if (!vf->shutdown_registered) {
+            vf->shutdown_prev = NULL;
             vf->shutdown_next = g_vfile_registry;
+            if (g_vfile_registry)
+                g_vfile_registry->shutdown_prev = vf;
             g_vfile_registry = vf;
-            vf->shutdown_registered = 1;
+            __atomic_store_n(&vf->shutdown_registered, 1, __ATOMIC_RELEASE);
         }
     }
     spin_unlock_irqrestore(&g_vfile_registry_lock, flags);

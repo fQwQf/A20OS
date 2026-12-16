@@ -400,6 +400,12 @@ static bool fdtable_waits_for_slot(const wait_queue_entry_t *entry, void *arg)
 
 static void fdtable_notify_replaced_slot(files_struct_t *files, int fd)
 {
+    /* Readiness links onto files->readiness_waiters before re-checking slots
+     * under files->lock; order after our files->lock release so an empty queue
+     * skips taking readiness_waiters.lock on normal close/dup2. */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&files->readiness_waiters.head, __ATOMIC_ACQUIRE))
+        return;
     uintptr_t bit = fdtable_readiness_bit(fd);
     bool complete;
     do {
@@ -1428,9 +1434,29 @@ static vfile_t *fdtable_lookup_file(task_t *task, int fd, int *cloexec_out,
 {
     if (fd < 0 || fd >= MAX_FILES)
         return NULL;
+    task_t *cur = proc_current();
+    bool is_self = (!task || task == cur);
     if (!task)
-        task = proc_current();
+        task = cur;
     if (task) {
+#if !defined(FDTABLE_HOST_TEST) && !defined(CONFIG_DESKTOP_TABLE_BENCH)
+        /* Only a task itself replaces or retires its own ->files pointer
+         * (exec/unshare/exit), so self lookups can take files->lock directly
+         * without contending on task->park_lock. Cross-task lookups keep
+         * task->park_lock to borrow task->files safely. */
+        if (is_self) {
+            files_struct_t *files = (files_struct_t *)task->files;
+            if (!files)
+                return NULL;
+            uint64_t flags = spin_lock_irqsave(&files->lock);
+            vfile_t *vf = fdtable_lookup_locked(files, fd, cloexec_out,
+                                                expected, identity);
+            spin_unlock_irqrestore(&files->lock, flags);
+            return vf;
+        }
+#else
+        (void)is_self;
+#endif
         /* park_lock protects the task's ownership of the descriptor table.
          * Resolve the slot while it is borrowed, then release both locks
          * with only the requested file reference retained. */
