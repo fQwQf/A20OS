@@ -613,6 +613,89 @@ static int sdk_v1_withdraw(struct drvmod_registration *registration)
     return 0;
 }
 
+static int sdk_bind_tables(sdk_v1_binding_t *b, const a20_sdk_driver_v1_t *spec)
+{
+    if (spec->id_table) {
+        size_t n = 0;
+        while (spec->id_table[n].vendor != 0 || spec->id_table[n].device != 0)
+            n++;
+        b->id_table = kcalloc(n + 1, sizeof(device_id_t));
+        if (!b->id_table)
+            return -ENOMEM;
+        for (size_t i = 0; i < n; i++) {
+            /* SDK match entries leave subsystem fields zero when they mean
+             * "any"; the core uses VENDOR_ANY/DEVICE_ANY, not zero. */
+            b->id_table[i].vendor = spec->id_table[i].vendor;
+            b->id_table[i].device = spec->id_table[i].device;
+            b->id_table[i].subvendor = spec->id_table[i].subvendor
+                                           ? spec->id_table[i].subvendor
+                                           : VENDOR_ANY;
+            b->id_table[i].subdevice = spec->id_table[i].subdevice
+                                           ? spec->id_table[i].subdevice
+                                           : DEVICE_ANY;
+        }
+        b->drv.id_table = b->id_table;
+    }
+
+    if (spec->firmware_ids) {
+        size_t n = 0;
+        while (spec->firmware_ids[n])
+            n++;
+        b->firmware_ids = kcalloc(n + 1, sizeof(firmware_device_id_t));
+        if (!b->firmware_ids)
+            return -ENOMEM;
+        for (size_t i = 0; i < n; i++)
+            b->firmware_ids[i].id = spec->firmware_ids[i];
+        b->drv.firmware_ids = b->firmware_ids;
+    }
+    return 0;
+}
+
+static int sdk_bind_class_ops(sdk_v1_binding_t *b, const a20_sdk_driver_v1_t *spec,
+                              uint32_t class_type)
+{
+    if (class_type == DEV_CLASS_CHAR && spec->char_ops) {
+        if (spec->char_ops->struct_size < sizeof(*spec->char_ops))
+            return -EINVAL;
+        b->char_ops = (char_dev_ops_t){
+            .read = sdk_v1_char_read, .write = sdk_v1_char_write,
+            .ioctl = sdk_v1_char_ioctl, .poll = sdk_v1_char_poll,
+        };
+        b->drv.class_ops = &b->char_ops;
+    } else if (class_type == DEV_CLASS_NET && spec->net_ops) {
+        if (spec->net_ops->struct_size < sizeof(*spec->net_ops))
+            return -EINVAL;
+        b->net_ops = (net_dev_ops_t){
+            .open = sdk_v1_net_open, .stop = sdk_v1_net_stop,
+            .send = sdk_v1_net_send, .recv = sdk_v1_net_recv,
+            .mac = sdk_v1_net_mac, .poll = sdk_v1_net_poll,
+            .ioctl = sdk_v1_net_ioctl, .link_up = sdk_v1_net_link_up,
+        };
+        b->drv.class_ops = &b->net_ops;
+    } else if (class_type == DEV_CLASS_BLOCK &&
+               spec->struct_size >= sizeof(*spec) && spec->block_ops) {
+        if (spec->block_ops->struct_size < sizeof(*spec->block_ops))
+            return -EINVAL;
+        b->block_ops = (block_dev_ops_t){
+            .read = sdk_v1_block_read, .write = sdk_v1_block_write,
+            .flush = sdk_v1_block_flush, .ioctl = sdk_v1_block_ioctl,
+            .capacity = sdk_v1_block_capacity,
+            .sector_size = sdk_v1_block_sector_size,
+        };
+        b->drv.class_ops = &b->block_ops;
+    } else if (class_type == DEV_CLASS_INPUT &&
+               spec->struct_size >= sizeof(*spec) && spec->input_ops) {
+        if (spec->input_ops->struct_size < sizeof(*spec->input_ops))
+            return -EINVAL;
+        b->input_ops = (input_dev_ops_t){
+            .read = sdk_v1_input_read, .ioctl = sdk_v1_input_ioctl,
+            .poll = sdk_v1_input_poll,
+        };
+        b->drv.class_ops = &b->input_ops;
+    }
+    return 0;
+}
+
 static int sdk_register_locked(const a20_sdk_driver_v1_t *spec, uint32_t abi)
 {
     if (!spec || spec->struct_size < offsetof(a20_sdk_driver_v1_t, block_ops) ||
@@ -623,24 +706,20 @@ static int sdk_register_locked(const a20_sdk_driver_v1_t *spec, uint32_t abi)
             return -EEXIST;
 
     bus_type_t *bus = NULL;
-    if (spec->bus == A20_SDK_BUS_PLATFORM)
-        bus = &platform_bus;
-    else if (spec->bus == A20_SDK_BUS_PCI)
-        bus = &pci_bus;
-    else if (spec->bus != A20_SDK_BUS_NONE)
-        return -EINVAL;
+    if (spec->bus == A20_SDK_BUS_PLATFORM) bus = &platform_bus;
+    else if (spec->bus == A20_SDK_BUS_PCI) bus = &pci_bus;
+    else if (spec->bus != A20_SDK_BUS_NONE) return -EINVAL;
 
-    uint32_t class_type = DEV_CLASS_NONE;
-    if (spec->class_type == A20_SDK_CLASS_CHAR)
-        class_type = DEV_CLASS_CHAR;
-    else if (spec->class_type == A20_SDK_CLASS_BLOCK)
-        class_type = DEV_CLASS_BLOCK;
-    else if (spec->class_type == A20_SDK_CLASS_NET)
-        class_type = DEV_CLASS_NET;
-    else if (spec->class_type == A20_SDK_CLASS_INPUT)
-        class_type = DEV_CLASS_INPUT;
-    else if (spec->class_type != A20_SDK_CLASS_NONE)
+    static const uint32_t k_class_map[] = {
+        [A20_SDK_CLASS_NONE]  = DEV_CLASS_NONE,
+        [A20_SDK_CLASS_CHAR]  = DEV_CLASS_CHAR,
+        [A20_SDK_CLASS_BLOCK] = DEV_CLASS_BLOCK,
+        [A20_SDK_CLASS_NET]   = DEV_CLASS_NET,
+        [A20_SDK_CLASS_INPUT] = DEV_CLASS_INPUT,
+    };
+    if (spec->class_type >= sizeof(k_class_map) / sizeof(k_class_map[0]))
         return -EINVAL;
+    uint32_t class_type = k_class_map[spec->class_type];
 
     sdk_v1_binding_t *b = kcalloc(1, sizeof(*b));
     if (!b)
@@ -662,84 +741,9 @@ static int sdk_register_locked(const a20_sdk_driver_v1_t *spec, uint32_t abi)
     b->drv.remove = sdk_v1_remove;
     b->drv.quiesce = spec->quiesce ? sdk_v1_quiesce : NULL;
 
-    if (spec->id_table) {
-        size_t n = 0;
-        while (spec->id_table[n].vendor != 0 || spec->id_table[n].device != 0)
-            n++;
-        b->id_table = kmalloc((n + 1) * sizeof(device_id_t));
-        if (!b->id_table)
-            goto fail;
-        memset(b->id_table, 0, (n + 1) * sizeof(device_id_t));
-        for (size_t i = 0; i < n; i++) {
-            b->id_table[i].vendor = spec->id_table[i].vendor;
-            b->id_table[i].device = spec->id_table[i].device;
-            /* SDK match entries leave subsystem fields zero when they mean
-             * "any"; the core uses VENDOR_ANY/DEVICE_ANY, not zero. */
-            b->id_table[i].subvendor = spec->id_table[i].subvendor
-                                           ? spec->id_table[i].subvendor
-                                           : VENDOR_ANY;
-            b->id_table[i].subdevice = spec->id_table[i].subdevice
-                                           ? spec->id_table[i].subdevice
-                                           : DEVICE_ANY;
-        }
-        b->drv.id_table = b->id_table;
-    }
-
-    if (spec->firmware_ids) {
-        size_t n = 0;
-        while (spec->firmware_ids[n])
-            n++;
-        b->firmware_ids = kmalloc((n + 1) * sizeof(firmware_device_id_t));
-        if (!b->firmware_ids)
-            goto fail;
-        memset(b->firmware_ids, 0, (n + 1) * sizeof(firmware_device_id_t));
-        for (size_t i = 0; i < n; i++)
-            b->firmware_ids[i].id = spec->firmware_ids[i];
-        b->drv.firmware_ids = b->firmware_ids;
-    }
-
-    if (class_type == DEV_CLASS_CHAR && spec->char_ops) {
-        if (spec->char_ops->struct_size < sizeof(*spec->char_ops))
-            goto fail_einval;
-        b->char_ops.read = sdk_v1_char_read;
-        b->char_ops.write = sdk_v1_char_write;
-        b->char_ops.ioctl = sdk_v1_char_ioctl;
-        b->char_ops.poll = sdk_v1_char_poll;
-        b->drv.class_ops = &b->char_ops;
-    } else if (class_type == DEV_CLASS_NET && spec->net_ops) {
-        if (spec->net_ops->struct_size < sizeof(*spec->net_ops))
-            goto fail_einval;
-        b->net_ops.open = sdk_v1_net_open;
-        b->net_ops.stop = sdk_v1_net_stop;
-        b->net_ops.send = sdk_v1_net_send;
-        b->net_ops.recv = sdk_v1_net_recv;
-        b->net_ops.mac = sdk_v1_net_mac;
-        b->net_ops.poll = sdk_v1_net_poll;
-        b->net_ops.ioctl = sdk_v1_net_ioctl;
-        b->net_ops.link_up = sdk_v1_net_link_up;
-        b->drv.class_ops = &b->net_ops;
-    } else if (class_type == DEV_CLASS_BLOCK &&
-               spec->struct_size >= sizeof(*spec) && spec->block_ops) {
-        if (spec->block_ops->struct_size < sizeof(*spec->block_ops))
-            goto fail_einval;
-        b->block_ops.read = sdk_v1_block_read;
-        b->block_ops.write = sdk_v1_block_write;
-        b->block_ops.flush = sdk_v1_block_flush;
-        b->block_ops.ioctl = sdk_v1_block_ioctl;
-        b->block_ops.capacity = sdk_v1_block_capacity;
-        b->block_ops.sector_size = sdk_v1_block_sector_size;
-        b->drv.class_ops = &b->block_ops;
-    } else if (class_type == DEV_CLASS_INPUT &&
-               spec->struct_size >= sizeof(*spec) && spec->input_ops) {
-        if (spec->input_ops->struct_size < sizeof(*spec->input_ops))
-            goto fail_einval;
-        b->input_ops.read = sdk_v1_input_read;
-        b->input_ops.ioctl = sdk_v1_input_ioctl;
-        b->input_ops.poll = sdk_v1_input_poll;
-        b->drv.class_ops = &b->input_ops;
-    }
-
-    rc = driver_register(&b->drv);
+    rc = sdk_bind_tables(b, spec);
+    if (!rc) rc = sdk_bind_class_ops(b, spec, class_type);
+    if (!rc) rc = driver_register(&b->drv);
     if (rc) {
         sdk_v1_binding_free(b);
         return rc;
@@ -747,14 +751,6 @@ static int sdk_register_locked(const a20_sdk_driver_v1_t *spec, uint32_t abi)
     b->next = sdk_v1_bindings;
     sdk_v1_bindings = b;
     return 0;
-
-fail_einval:
-    sdk_v1_binding_free(b);
-    return -EINVAL;
-
-fail:
-    sdk_v1_binding_free(b);
-    return -ENOMEM;
 }
 
 int drv_sdk_register_v1(const a20_sdk_driver_v1_t *spec)
@@ -931,6 +927,36 @@ struct drv_export_runtime {
 static struct drv_export_runtime *g_drv_exports;
 static spinlock_t g_drv_exports_lock = SPINLOCK_INIT;
 
+#define DRV_EXPORT_HASH_BITS 11u
+#define DRV_EXPORT_HASH_SIZE (1u << DRV_EXPORT_HASH_BITS)
+#define DRV_EXPORT_HASH_MASK (DRV_EXPORT_HASH_SIZE - 1u)
+static uint16_t g_drv_export_hash[DRV_EXPORT_HASH_SIZE];
+static uint8_t g_drv_export_hash_ready;
+
+static uint32_t drv_export_hash_name(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++)
+        h = (h ^ (uint8_t)*s) * 16777619u;
+    return h;
+}
+
+static void drv_export_hash_init(void)
+{
+    uint64_t flags = spin_lock_irqsave(&g_drv_exports_lock);
+    if (!g_drv_export_hash_ready && drv_export_count < DRV_EXPORT_HASH_SIZE - 1u) {
+        for (unsigned i = 0; i < drv_export_count; i++) {
+            uint32_t slot = drv_export_hash_name(drv_export_table[i].name) &
+                            DRV_EXPORT_HASH_MASK;
+            while (g_drv_export_hash[slot])
+                slot = (slot + 1u) & DRV_EXPORT_HASH_MASK;
+            g_drv_export_hash[slot] = (uint16_t)(i + 1u);
+        }
+        __atomic_store_n(&g_drv_export_hash_ready, 1, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+}
+
 int drv_export_register(const struct drv_export *table, unsigned count)
 {
     if (!table || !count)
@@ -949,7 +975,7 @@ int drv_export_register(const struct drv_export *table, unsigned count)
         }
     }
     entry->next = g_drv_exports;
-    g_drv_exports = entry;
+    __atomic_store_n(&g_drv_exports, entry, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_drv_exports_lock, flags);
     return 0;
 }
@@ -964,7 +990,7 @@ void drv_export_unregister(const struct drv_export *table)
         if ((*at)->table != table)
             continue;
         struct drv_export_runtime *dead = *at;
-        *at = dead->next;
+        __atomic_store_n(at, dead->next, __ATOMIC_RELEASE);
         spin_unlock_irqrestore(&g_drv_exports_lock, flags);
         kfree(dead);
         return;
@@ -976,18 +1002,32 @@ const void *drv_export_resolve(const char *name)
 {
     if (!name)
         return NULL;
-    for (unsigned i = 0; i < drv_export_count; i++)
-        if (strcmp(drv_export_table[i].name, name) == 0)
-            return drv_export_table[i].addr;
-    uint64_t flags = spin_lock_irqsave(&g_drv_exports_lock);
-    for (struct drv_export_runtime *at = g_drv_exports; at; at = at->next)
-        for (unsigned i = 0; i < at->count; i++)
-            if (strcmp(at->table[i].name, name) == 0) {
-                const void *addr = at->table[i].addr;
-                spin_unlock_irqrestore(&g_drv_exports_lock, flags);
-                return addr;
-            }
-    spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+    if (!__atomic_load_n(&g_drv_export_hash_ready, __ATOMIC_ACQUIRE))
+        drv_export_hash_init();
+    if (__atomic_load_n(&g_drv_export_hash_ready, __ATOMIC_ACQUIRE)) {
+        uint32_t slot = drv_export_hash_name(name) & DRV_EXPORT_HASH_MASK;
+        while (g_drv_export_hash[slot]) {
+            const struct drv_export *e = &drv_export_table[g_drv_export_hash[slot] - 1u];
+            if (strcmp(e->name, name) == 0)
+                return e->addr;
+            slot = (slot + 1u) & DRV_EXPORT_HASH_MASK;
+        }
+    } else {
+        for (unsigned i = 0; i < drv_export_count; i++)
+            if (strcmp(drv_export_table[i].name, name) == 0)
+                return drv_export_table[i].addr;
+    }
+    if (__atomic_load_n(&g_drv_exports, __ATOMIC_ACQUIRE)) {
+        uint64_t flags = spin_lock_irqsave(&g_drv_exports_lock);
+        for (struct drv_export_runtime *at = g_drv_exports; at; at = at->next)
+            for (unsigned i = 0; i < at->count; i++)
+                if (strcmp(at->table[i].name, name) == 0) {
+                    const void *addr = at->table[i].addr;
+                    spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+                    return addr;
+                }
+        spin_unlock_irqrestore(&g_drv_exports_lock, flags);
+    }
     for (unsigned i = 0; i < arch_drv_export_count; i++)
         if (arch_drv_export_table[i].name &&
             strcmp(arch_drv_export_table[i].name, name) == 0)
