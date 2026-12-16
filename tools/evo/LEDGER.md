@@ -417,6 +417,35 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### Gen-11 (`gen-11`) — Batched MM (`mprotect`/`munmap`), Lock-Free Self-Usercopy, Non-`MAP_FIXED` TLB Skip, Optimistic Mutex Spin, and `tlb.c`/`sync.c`/`sys_native_internal.h` Cleanup
+- **Commits**:
+  1. **Leaf-table batched `mprotect`/`munmap`, non-`MAP_FIXED` TLB skip, fast TLB finish, batched `frame_put_many`, and lock-free empty AIO reap**: Lockless `a20_mprotect_frame_refs()` (`__ATOMIC_ACQUIRE`), fast `a20_mprotect_demote_range()`, 2 MiB leaf-table batched `a20_mprotect_leaf_run()` and `a20_munmap_retire_run()`, anon-run-first munmap with leaf-presence pre-check, `[u32; 64]` `frame_put_many()` batching in `a20_vma_free_run_release_rust()`, non-`MAP_FIXED` TLB lock bypass in `mm/mmap.c` and `proc_mmap`/`proc_mmap_vfile`, empty shootdown/hold fast exit in `mm_tlb_invalidate_finish()`, and atomic `g_aio_active_count` fast exit in `aio_context_reap_mm()`.
+  2. **Lock-free self-`usercopy`, atomic u32 resident fast path, `usercopy_flags` VMA summary, and single-lock `proc_task_may_access()`**: Packed `uint8_t usercopy_flags` (`MM_UC_HAS_NONREAD_ACCESSIBLE | MM_UC_HAS_SHARED_FILE`) into `mm_struct_t::_pad_tlb` (zero struct growth); eliminated `t->park_lock` and VMA lookups on self-task resident `usercopy`, added resident fast path to `user_read_u32_atomic()` (eliminating `park_lock`, `mm_get`/`mm_destroy`, VMA lookup, and FFI on resident futex reads), guarded `*pte |= PTE_A|PTE_D` against redundant dirtying, bypassed `mm_mprotect` shared-file precheck when no shared file VMA exists, and single-locked `target->park_lock` in `proc_task_may_access()` when `caller == proc_current()`.
+  3. **MM & Sync & Native ABI modularization + bounded optimistic mutex spin**: Split TLB shootdown/context subsystem out of `kernel/mm/vm.c` into `kernel/mm/tlb.c` (`vm.c`: `1,115 → 679 SLOC`), decomposed `sys_a20_vm_map` (`CC=67 → <=25`), `sys_a20_vm_remap` (`CC=28 → <=25`), and `a20_mprotect_leaf_run`; added owner-running bounded optimistic spinning (`proc_task_is_current_any_cpu`, zero UAF risk) and waiter-free wake skip to `mutex_lock`/`mutex_unlock`, deduplicated `kernel/core/sync.c` (`1,108 → 936 SLOC`), and consolidated duplicated native ABI externs into `kernel/abi/native/sys_native_internal.h`.
+- **Static & Structural Deltas (`gen-10` → `gen-11`, `tools/evo/baselines/gen-11-static.json`, strict gate: 0 regressions)**:
+  - `kernel.sloc`: **`449,068 → 448,971 (-97)`**
+  - `kernel.files_over_1000_sloc`: **`78 → 76 (-2)`** (`vm.c` `1,115 → 679`, `sync.c` `1,108 → 936`)
+  - `kernel.files_over_2000_sloc`: `9 → 9` (SAME)
+  - `kernel.fn_over_100_sloc`: **`196 → 195 (-1)`**
+  - `kernel.fn_cc_over_25`: **`456 → 454 (-2)`**
+  - `kernel.max_fn_sloc`: `283 → 283` (SAME); `kernel.max_fn_cc`: `73 → 73` (SAME)
+  - `kernel.ffi_extern_c_fns`: `2,320 → 2,320` (SAME); `build.impl_selector_count`: `45` (100% preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`): `8,624,584 → 8,628,952 B` (`.text`: `6,821,802 → 6,826,346 B`, `.data`: `141,160 B`, `.bss`: `13,707,112 B`).
+- **Paired Interleaved KVM A/B Runtime (`gen-10` vs `gen-11`, `SMP=4`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-11-runtime-compare-x86_64.json`)**:
+  - `mm_stress`: **`mmap` (`sys_222`, 4,258 calls) 6.65× faster** (`106.71M → 16.05M` ticks), `mm_tlb_transactions` **-32.2%** (`13,200 → 8,945`), `vma_lookups` **-39.9%**, `mm_destroy_ticks` **-22.1%**, `park_lock` cont **-52.5%** (`1,668 → 792`), `runq` cont **-44.0%** (`1,054 → 590`), `futex` **1.29×**, overall wall/ticks **1.02×**.
+  - `vfs_concurrency`: `window_elapsed_ticks` **1.16× faster** (`26.04M → 22.43M`), `unlinkat` **1.37×**, `vma_lookups` **-96.1%** (`3,268 → 128`), `park_lock` cont **-72.3%** (`494 → 137`) / wait **-61.8%**.
+  - `procfs_stress`: `window_elapsed_ticks` **1.05×**, **`park_lock` cont `158 → 0` (-100%)**, `mm_tlb_transactions` **-49.6%** (`1,654 → 834`), `vma_lookups` **-97.9%** (`22,527 → 478`), `openat` **1.16×**, `munmap` **1.18×**.
+  - `exec_bench`: `window_elapsed_ticks` **1.04×** (`263.49M → 254.44M`), `mm_tlb_transactions` **-20.0%**, `vma_lookups` **-32.3%**, `execve` **1.05×**, `mmap` **1.12×**, `park_lock` wait **-86.2%**, `tasklist` wait **-54.4%**.
+  - `vfs_bench`: `vma_lookups` **-99.8%** (`36,914 → 92`), `park_lock` cont **-89.6%** (`326 → 34`) / wait **-72.0%**, `runq` cont **-91.2%**, `vfs_unlink` **1.16×**, `vfs_mixed` **1.15×**, `newfstatat` **1.12×**, `renameat2` **1.10×**.
+  - `futex_stress`: `vma_lookups` **-85.3%** (`10,911 → 1,599`), `tasklist` cont **-38.5%** / wait **-43.1%**, `runq` wait **-51.7%**.
+  - `mm_bench`: `phase_a_lookups0` `1 → 0`, `phase_a_lookup_steps` **1.27×**, `phase_a_lookups` **1.15×**.
+- **Gate Results**:
+  - Gate 0: `--gate-strict` vs `gen-10` (0 regressions), 0 Rust kernel warnings, `make check check-docs check-driver-dma-paths check-x86-drvmod-isa` — **ALL PASS**.
+  - Gate 1: Dual C/Rust alternate build (`MUTEX_STATE_IMPL=c WAIT_QUEUE_IMPL=c RW_MUTEX_IMPL=c COMPLETION_IMPL=c DENTRY_IMPL=c SLAB_IMPL=c PFA_IMPL=c NET_STACK=native SCHED_FAIR_IMPL=c`), `CONFIG_UBSAN=0` & `CONFIG_UBSAN=1`, 5 cross-arch builds (`aarch64`, `riscv64`, `arm32`, `riscv32`, `loongarch64`) + `armv7m` MCU/NOMMU — **ALL PASS**.
+  - Gate 2 & 3: `smoke-x86_64`, UBSAN SMP=4 KVM 8/8 PASS, paired interleaved KVM A/B 64/64 PASS — **ALL PASS**.
+
+---
+
 ## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
 
 ### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
