@@ -425,13 +425,6 @@ int vfs_sticky_may_remove(vnode_t *dir, vnode_t *victim)
 void vfs_drop_time_meta_identity(mount_t *mnt, uint64_t ino)
 {
     int counted = vfs_time_meta_counted(mnt);
-    unsigned bucket = vfs_time_meta_hash(mnt, ino);
-    if (__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE) < 0) {
-        if (counted)
-            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
-        return;
-    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     int slot = vfs_time_meta_find_locked(mnt, ino, counted);
@@ -452,12 +445,6 @@ void vfs_drop_time_meta_mount(mount_t *mnt)
         return;
     int counted = vfs_time_meta_counted(mnt);
     unsigned mb = vfs_time_meta_mnt_bucket(mnt);
-    if (!__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&g_time_meta_mnt_hash[mb], __ATOMIC_ACQUIRE) < 0) {
-        if (counted)
-            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
-        return;
-    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     uint64_t probes = 0;
