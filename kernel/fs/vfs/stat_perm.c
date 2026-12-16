@@ -33,7 +33,18 @@ static int g_time_meta_hash[VFS_TIME_META_HASH_SIZE];
 static int g_time_meta_mnt_hash[VFS_TIME_META_MNT_SIZE];
 static int g_time_meta_free;
 static int g_time_meta_initialized;
+static volatile uint32_t g_time_meta_seq;
 static spinlock_t g_time_meta_lock = SPINLOCK_INIT;
+
+static inline void vfs_time_meta_seq_begin(void)
+{
+    __atomic_add_fetch(&g_time_meta_seq, 1u, __ATOMIC_ACQUIRE);
+}
+
+static inline void vfs_time_meta_seq_end(void)
+{
+    __atomic_add_fetch(&g_time_meta_seq, 1u, __ATOMIC_RELEASE);
+}
 
 static unsigned vfs_time_meta_mix(uint64_t key, unsigned bits)
 {
@@ -308,6 +319,58 @@ static int vfs_mode_has_perm(uint32_t st_mode, uint32_t uid,
                                   mask);
 }
 
+static bool vfs_time_meta_read_lockless(vnode_t *vn, unsigned bucket,
+                                        int counted, kstat_t *st)
+{
+    if (!__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE))
+        return false;
+    int head = __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE);
+    if (head < 0) {
+        if (counted)
+            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+        return true;
+    }
+    uint32_t seq1 = __atomic_load_n(&g_time_meta_seq, __ATOMIC_ACQUIRE);
+    if (seq1 & 1u)
+        return false;
+    uint64_t probes = 0;
+    int found = -1;
+    vfs_time_meta_t snap = {0};
+    int slot = __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE);
+    for (int steps = 0; slot >= 0 && slot < VFS_TIME_META_MAX && steps < 16; steps++) {
+        probes++;
+        if (__atomic_load_n(&g_time_meta[slot].mnt, __ATOMIC_RELAXED) == vn->mnt &&
+            __atomic_load_n(&g_time_meta[slot].ino, __ATOMIC_RELAXED) == vn->ino) {
+            snap.atime = __atomic_load_n(&g_time_meta[slot].atime, __ATOMIC_RELAXED);
+            snap.atime_nsec = __atomic_load_n(&g_time_meta[slot].atime_nsec, __ATOMIC_RELAXED);
+            snap.mtime = __atomic_load_n(&g_time_meta[slot].mtime, __ATOMIC_RELAXED);
+            snap.mtime_nsec = __atomic_load_n(&g_time_meta[slot].mtime_nsec, __ATOMIC_RELAXED);
+            snap.ctime = __atomic_load_n(&g_time_meta[slot].ctime, __ATOMIC_RELAXED);
+            snap.ctime_nsec = __atomic_load_n(&g_time_meta[slot].ctime_nsec, __ATOMIC_RELAXED);
+            found = slot;
+            break;
+        }
+        slot = __atomic_load_n(&g_time_meta[slot].hash_next, __ATOMIC_RELAXED);
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if ((slot >= 0 && found < 0) ||
+        seq1 != __atomic_load_n(&g_time_meta_seq, __ATOMIC_RELAXED))
+        return false;
+    if (counted) {
+        a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+        a20_perf_add(A20_PERF_VFS_TIME_META_PROBES, probes);
+    }
+    if (found >= 0) {
+        st->st_atime = snap.atime;
+        st->st_atime_nsec = snap.atime_nsec;
+        st->st_mtime = snap.mtime;
+        st->st_mtime_nsec = snap.mtime_nsec;
+        st->st_ctime = snap.ctime;
+        st->st_ctime_nsec = snap.ctime_nsec;
+    }
+    return true;
+}
+
 int vfs_vnode_stat(vnode_t *vn, kstat_t *st)
 {
     if (!vn || !st)
@@ -336,11 +399,7 @@ int vfs_vnode_stat(vnode_t *vn, kstat_t *st)
         return 0;
     int counted = vfs_time_meta_counted(vn->mnt);
     unsigned bucket = vfs_time_meta_hash(vn->mnt, vn->ino);
-    if (__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE) < 0) {
-        if (counted)
-            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
-    } else {
+    if (!vfs_time_meta_read_lockless(vn, bucket, counted, st)) {
         uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
         vfs_time_meta_init_locked();
         int slot = vfs_time_meta_find_locked(vn->mnt, vn->ino, counted);
@@ -437,11 +496,21 @@ int vfs_sticky_may_remove(vnode_t *dir, vnode_t *victim)
 void vfs_drop_time_meta_identity(mount_t *mnt, uint64_t ino)
 {
     int counted = vfs_time_meta_counted(mnt);
+    unsigned bucket = vfs_time_meta_hash(mnt, ino);
+    if (!__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_time_meta_hash[bucket], __ATOMIC_ACQUIRE) < 0) {
+        if (counted)
+            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     int slot = vfs_time_meta_find_locked(mnt, ino, counted);
-    if (slot >= 0)
+    if (slot >= 0) {
+        vfs_time_meta_seq_begin();
         vfs_time_meta_free_locked(slot);
+        vfs_time_meta_seq_end();
+    }
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
 }
 
@@ -457,19 +526,33 @@ void vfs_drop_time_meta_mount(mount_t *mnt)
         return;
     int counted = vfs_time_meta_counted(mnt);
     unsigned mb = vfs_time_meta_mnt_bucket(mnt);
+    if (!__atomic_load_n(&g_time_meta_initialized, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_time_meta_mnt_hash[mb], __ATOMIC_ACQUIRE) < 0) {
+        if (counted)
+            a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
+        return;
+    }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
     uint64_t probes = 0;
     if (counted)
         a20_perf_count(A20_PERF_VFS_TIME_META_CALLS);
     int slot = g_time_meta_mnt_hash[mb];
+    bool seq_started = false;
     while (slot >= 0) {
         int next = g_time_meta[slot].mnt_next;
         probes++;
-        if (g_time_meta[slot].mnt == mnt)
+        if (g_time_meta[slot].mnt == mnt) {
+            if (!seq_started) {
+                vfs_time_meta_seq_begin();
+                seq_started = true;
+            }
             vfs_time_meta_free_locked(slot);
+        }
         slot = next;
     }
+    if (seq_started)
+        vfs_time_meta_seq_end();
     if (counted)
         a20_perf_add(A20_PERF_VFS_TIME_META_PROBES, probes);
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
@@ -486,8 +569,10 @@ int vfs_touch_mtime(vnode_t *vn)
     }
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
+    vfs_time_meta_seq_begin();
     int slot = vfs_time_meta_get_locked(vn);
     if (slot < 0) {
+        vfs_time_meta_seq_end();
         spin_unlock_irqrestore(&g_time_meta_lock, flags);
         return 0;
     }
@@ -500,6 +585,7 @@ int vfs_touch_mtime(vnode_t *vn)
     tm->mtime_nsec = now[1];
     tm->ctime = now[0];
     tm->ctime_nsec = now[1];
+    vfs_time_meta_seq_end();
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
     return 0;
 }
@@ -551,8 +637,10 @@ int vfs_set_times(vnode_t *vn, const uint64_t times[4])
 
     uint64_t flags = spin_lock_irqsave(&g_time_meta_lock);
     vfs_time_meta_init_locked();
+    vfs_time_meta_seq_begin();
     int slot = vfs_time_meta_get_locked(vn);
     if (slot < 0) {
+        vfs_time_meta_seq_end();
         spin_unlock_irqrestore(&g_time_meta_lock, flags);
         return -ENOSPC;
     }
@@ -563,6 +651,7 @@ int vfs_set_times(vnode_t *vn, const uint64_t times[4])
     tm->mtime_nsec = mtime_nsec;
     tm->ctime = now[0];
     tm->ctime_nsec = now[1];
+    vfs_time_meta_seq_end();
     spin_unlock_irqrestore(&g_time_meta_lock, flags);
     return 0;
 }

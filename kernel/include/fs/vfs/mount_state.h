@@ -105,7 +105,7 @@ int a20_vfs_move_mount_commit(const struct vfs_mount_tree_ops *tree,
 
 struct vfs_umount_execute_ops {
     int (*teardown)(void *mnt);
-    void (*invalidate_all)(void);
+    void (*invalidate_dcache)(void *mnt);
     void (*drop_time_meta)(void *mnt);
     void (*remove)(void *mnt);
     void (*retry_pending)(void);

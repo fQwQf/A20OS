@@ -81,6 +81,18 @@ static int mount_target_is_dir(const char *path)
     return is_dir ? 0 : -ENOTDIR;
 }
 
+static void mount_invalidate_mountpoint(mount_t *mnt)
+{
+    if (!mnt || !mnt->mnt_mp || !mnt->mnt_mp->parent) {
+        vfs_dcache_invalidate_all();
+        return;
+    }
+    const char *slash = strrchr(mnt->path, '/');
+    const char *name = slash ? slash + 1 : mnt->path;
+    if (*name)
+        vfs_dcache_invalidate(mnt->mnt_mp->parent, name);
+}
+
 static int mount_cgroup_backend(const char *dev, const char *path,
                                 const char *fstype, int flags, const char *data)
 {
@@ -112,7 +124,7 @@ static int mount_cgroup_backend(const char *dev, const char *path,
         strncpy(mnt->opts, (data && *data) ? data : "memory,cpuset,cpu,cpuacct", sizeof(mnt->opts) - 1);
     mnt->opts[sizeof(mnt->opts) - 1] = '\0';
     vfs_mount_link_tree(mnt);
-    vfs_dcache_invalidate_all();
+    mount_invalidate_mountpoint(mnt);
     return 0;
 }
 
@@ -164,7 +176,7 @@ static int mount_virtual_backend_common(const char *dev, const char *path,
         return 0;
     }
     vfs_mount_link_tree(mnt);
-    vfs_dcache_invalidate_all();
+    mount_invalidate_mountpoint(mnt);
     return 0;
 }
 
@@ -208,7 +220,7 @@ static int mount_ram_backend_common(const char *dev, const char *path,
         return 0;
     }
     vfs_mount_link_tree(mnt);
-    vfs_dcache_invalidate_all();
+    mount_invalidate_mountpoint(mnt);
     return 0;
 }
 
@@ -245,7 +257,7 @@ int vfs_mount_attach_path(mount_t *mnt, const char *path)
     strncpy(mnt->path, path, MAX_PATH_LEN - 1);
     mnt->path[MAX_PATH_LEN - 1] = '\0';
     vfs_mount_link_tree(mnt);
-    vfs_dcache_invalidate_all();
+    mount_invalidate_mountpoint(mnt);
     return 0;
 }
 
@@ -324,7 +336,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
 
         klog_event(KLOG_DEBUG, "VFS", "Mounted FAT32 at %s\n", path);
         vfs_mount_link_tree(mnt);
-        vfs_dcache_invalidate_all();
+        mount_invalidate_mountpoint(mnt);
         return 0;
     }
 
@@ -349,7 +361,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
         mnt->root = root;  /* the filesystem owns the current set of member caches */
         root->mnt = mnt;
         vfs_mount_link_tree(mnt);
-        vfs_dcache_invalidate_all();
+        mount_invalidate_mountpoint(mnt);
         return 0;
     }
 
@@ -383,7 +395,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
 
         klog_event(KLOG_DEBUG, "VFS", "Mounted NTFS at %s\n", path);
         vfs_mount_link_tree(mnt);
-        vfs_dcache_invalidate_all();
+        mount_invalidate_mountpoint(mnt);
         return 0;
     }
 
@@ -422,7 +434,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
 
         klog_event(KLOG_DEBUG, "VFS", "Mounted ext4 at %s\n", path);
         vfs_mount_link_tree(mnt);
-        vfs_dcache_invalidate_all();
+        mount_invalidate_mountpoint(mnt);
         return 0;
     }
 
@@ -456,7 +468,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
 
         klog_event(KLOG_DEBUG, "VFS", "Mounted littlefs at %s\n", path);
         vfs_mount_link_tree(mnt);
-        vfs_dcache_invalidate_all();
+        mount_invalidate_mountpoint(mnt);
         return 0;
     }
 
@@ -489,7 +501,7 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
 
         klog_event(KLOG_DEBUG, "VFS", "Mounted iso9660 at %s\n", path);
         vfs_mount_link_tree(mnt);
-        vfs_dcache_invalidate_all();
+        mount_invalidate_mountpoint(mnt);
         return 0;
     }
 
@@ -687,14 +699,20 @@ static int vfs_umount_plan_build(const char *path, int flags, int check_busy,
 }
 
 static int umount_teardown(void *mnt) { return vfs_mount_fs_teardown((mount_t *)mnt); }
-static void umount_invalidate(void) { vfs_dcache_invalidate_all(); }
+static void umount_invalidate(void *mnt)
+{
+    if (mnt)
+        vfs_dcache_invalidate_mount((mount_t *)mnt);
+    else
+        vfs_dcache_invalidate_all();
+}
 static void umount_drop_time_meta(void *mnt) { vfs_drop_time_meta_mount((mount_t *)mnt); }
 static void umount_remove(void *mnt) { vfs_mount_remove((mount_t *)mnt); }
 static void umount_retry_pending(void) { mntns_retry_pending(); }
 
 static const struct vfs_umount_execute_ops g_vfs_umount_execute_ops = {
     .teardown = umount_teardown,
-    .invalidate_all = umount_invalidate,
+    .invalidate_dcache = umount_invalidate,
     .drop_time_meta = umount_drop_time_meta,
     .remove = umount_remove,
     .retry_pending = umount_retry_pending,

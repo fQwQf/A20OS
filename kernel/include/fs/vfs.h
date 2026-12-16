@@ -474,6 +474,9 @@ typedef struct mount {
     /* Namespace lifetime state is separate from Linux MS_* flags. In
      * particular MS_NOSUID == 2 must never hide a live mount from lookup. */
     unsigned int    detached;
+    /* Live dcache entries referencing this mount (maintained under
+     * g_dcache_lock), allowing unmount to skip or bound dcache teardown. */
+    unsigned int    dcache_entries;
 } mount_t;
 
 /* mount_t::flags bits.  The low four are deliberately identical to Linux's
