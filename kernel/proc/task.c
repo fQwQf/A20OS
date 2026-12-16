@@ -936,25 +936,24 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
     return allowed;
 }
 
-void proc_destroy_task(task_t *t)
+static void proc_destroy_task_impl(task_t *t, int already_unlinked)
 {
     if (!t)
         return;
 
-    /* D: the UNUSED transition, the timer cancellation and the runqueue
-     * removal are one park_lock critical section (park_lock -> timer heap /
-     * runq_lock); the list unlink nests tasklist_lock outside it. */
-    uint64_t list_flags = spin_lock_irqsave(&tasklist_lock);
+    /* D: the UNUSED transition, timer cancellation, DL release, and runqueue
+     * removal are one park_lock critical section (park_lock -> timer/alarm/runq).
+     * Keeping tasklist_lock outside this work eliminates global list contention
+     * across wait-timer, alarm, and runqueue locks; callers that already
+     * detached t under tasklist_lock skip tasklist_lock completely. */
     uint64_t flags = spin_lock_irqsave(&t->park_lock);
     if (t->destroy_started) {
         proc_lifetime_note_duplicate_destroy();
         spin_unlock_irqrestore(&t->park_lock, flags);
-        spin_unlock_irqrestore(&tasklist_lock, list_flags);
         return;
     }
     if (proc_task_lifecycle_advance(t, PROC_TASK_EVENT_DESTROY) < 0) {
         spin_unlock_irqrestore(&t->park_lock, flags);
-        spin_unlock_irqrestore(&tasklist_lock, list_flags);
         panic("proc_destroy_task: invalid lifecycle pid=%d phase=%u",
               t->pid, t->lifecycle_phase);
     }
@@ -963,14 +962,18 @@ void proc_destroy_task(task_t *t)
 #else
     t->destroy_started = 1;
 #endif
-    t->state = PROC_UNUSED;
+    __atomic_store_n(&t->state, PROC_UNUSED, __ATOMIC_RELEASE);
     proc_wait_timer_cancel(t, t->wait_seq);
     proc_alarm_cancel(t);
     proc_sched_dl_release(t);
     proc_runq_remove_locked(t);
     spin_unlock_irqrestore(&t->park_lock, flags);
-    proc_unlink_task_locked(t);
-    spin_unlock_irqrestore(&tasklist_lock, list_flags);
+
+    if (!already_unlinked) {
+        uint64_t list_flags = spin_lock_irqsave(&tasklist_lock);
+        proc_unlink_task_locked(t);
+        spin_unlock_irqrestore(&tasklist_lock, list_flags);
+    }
 
     proc_debug_tracee_release(t);
 
@@ -987,6 +990,16 @@ void proc_destroy_task(task_t *t)
     proc_pid_unregister(t);
     /* Drop the allocation/global-list lifetime reference. */
     proc_put(t);
+}
+
+void proc_destroy_task(task_t *t)
+{
+    proc_destroy_task_impl(t, 0);
+}
+
+void proc_destroy_detached_task(task_t *t)
+{
+    proc_destroy_task_impl(t, 1);
 }
 
 void proc_free_pid(int pid)

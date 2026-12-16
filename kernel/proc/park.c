@@ -64,12 +64,16 @@ proc_wait_token_none(proc_park_prepare_error_t prepare_error)
     return token;
 }
 
-/* Assumes task->park_lock is held by the caller. */
-int proc_try_wake_locked_common(task_t *task, uint64_t seq,
-                                       proc_wake_reason_t reason,
-                                       uint64_t *remote_cpus,
-                                       uint64_t *priority_cpus)
+/* Assumes task->park_lock is held by the caller.
+ * When kick_out != NULL, captures preemption keys and leaves the remote
+ * current-slot snapshot + IPI kick for the caller to run after park_lock is
+ * released, eliminating g_cpu_current_lock and VM-exit IPI time under park_lock. */
+int proc_try_wake_locked_kick(task_t *task, uint64_t seq,
+                              proc_wake_reason_t reason,
+                              proc_wake_kick_t *kick_out)
 {
+    if (kick_out)
+        kick_out->active = 0;
     if (!task || !seq || task->state == PROC_UNUSED ||
         task->state == PROC_ZOMBIE)
         return 0;
@@ -83,61 +87,58 @@ int proc_try_wake_locked_common(task_t *task, uint64_t seq,
     }
     if (action != 2)
         return 0;
-    {
-        /* INV-P4b: the pick side publishes dispatching/->owner_cpu under the
-         * runqueue lock alone and must never take this park_lock, so the park
-         * side cannot trust a plain load of those fields.  They are read
-         * atomically here and used only to pick an IPI target; a stale read can
-         * cost one redundant reschedule request, never a lost wake, because
-         * the publication that matters for correctness is the park_state ->
-         * WOKEN transition above. */
-        unsigned owner_cpu =
-            __atomic_load_n(&task->owner_cpu, __ATOMIC_RELAXED);
-        unsigned target_cpu =
-            (task->on_cpu ||
-             __atomic_load_n(&task->dispatching, __ATOMIC_RELAXED))
-                ? owner_cpu : task->cpu_id;
-        task->wake_time = 0;
-        task->state = PROC_READY;
-        if (task->suspend_pending) {
-            /* The wait completed while a CMSIS suspend request was pending:
-             * publish STOPPED and leave the task out of the runqueue.  Resume
-             * will make it READY again, and the syscall return path rechecks
-             * its original condition. */
-            task->suspend_pending = 0;
-            task->cmsis_suspend = 1;
-            task->stop_report_pending = 0;
-            task->continue_report_pending = 0;
-            task->state = PROC_STOPPED;
-            proc_sched_assert_task_locked(task);
-            return 1;
-        }
-        /*
-         * An on_cpu task is still executing the commit/sched boundary; a
-         * dispatching task has already been selected. The runqueue helper
-         * publishes only an unowned READY task. Switch completion handles a
-         * READY task whose wake raced its final on_cpu interval.
-         */
-        proc_runq_enqueue_locked(task);
-        if (task->on_rq) {
-            target_cpu = task->cpu_id;
-            int priority_preempt =
-                proc_sched_should_preempt_locked(task, target_cpu);
-            if (target_cpu != cpu_current_id()) {
-                if (remote_cpus && target_cpu < 64) {
-                    *remote_cpus |= 1ULL << target_cpu;
-                    if (priority_preempt && priority_cpus)
-                        *priority_cpus |= 1ULL << target_cpu;
-                } else {
-                    proc_sched_request_cpu(target_cpu, priority_preempt);
-                }
-            } else if (priority_preempt) {
-                proc_sched_request_cpu(target_cpu, 1);
-            }
-        }
+    task->wake_time = 0;
+    task->state = PROC_READY;
+    if (task->suspend_pending) {
+        /* The wait completed while a CMSIS suspend request was pending:
+         * publish STOPPED and leave the task out of the runqueue.  Resume
+         * will make it READY again, and the syscall return path rechecks
+         * its original condition. */
+        task->suspend_pending = 0;
+        task->cmsis_suspend = 1;
+        task->stop_report_pending = 0;
+        task->continue_report_pending = 0;
+        task->state = PROC_STOPPED;
         proc_sched_assert_task_locked(task);
         return 1;
     }
+    /*
+     * An on_cpu task is still executing the commit/sched boundary; a
+     * dispatching task has already been selected. The runqueue helper
+     * publishes only an unowned READY task. Switch completion handles a
+     * READY task whose wake raced its final on_cpu interval.
+     */
+    int queued = proc_runq_enqueue_locked(task);
+    if (queued) {
+        if (kick_out) {
+            kick_out->active = 1;
+            kick_out->cpu = task->cpu_id;
+            kick_out->task = task;
+            proc_sched_capture_preempt_hint_locked(task, &kick_out->hint);
+        } else {
+            unsigned target_cpu = task->cpu_id;
+            int priority_preempt =
+                proc_sched_should_preempt_locked(task, target_cpu);
+            if (target_cpu != cpu_current_id() || priority_preempt)
+                proc_sched_request_cpu(target_cpu, priority_preempt);
+        }
+    }
+    proc_sched_assert_task_locked(task);
+    return 1;
+}
+
+int proc_try_wake_locked_common(task_t *task, uint64_t seq,
+                                proc_wake_reason_t reason,
+                                uint64_t *remote_cpus,
+                                uint64_t *priority_cpus)
+{
+    if (!remote_cpus)
+        return proc_try_wake_locked_kick(task, seq, reason, NULL);
+    proc_wake_kick_t kick;
+    int woke = proc_try_wake_locked_kick(task, seq, reason, &kick);
+    if (kick.active)
+        proc_sched_kick_from_hint(&kick, remote_cpus, priority_cpus);
+    return woke;
 }
 
 /* Called by the Rust timer owner after it has dequeued an expired entry and
@@ -147,11 +148,13 @@ int a20_wait_timer_fire_timeout(task_t *task, uint64_t seq)
 {
     if (!task || !seq)
         return 0;
+    proc_wake_kick_t kick;
     uint64_t flags = spin_lock_irqsave(&task->park_lock);
     int stale = task->wait_seq != seq;
-    int woke = proc_try_wake_locked_common(
-        task, seq, PROC_WAKE_TIMEOUT, NULL, NULL);
+    int woke = proc_try_wake_locked_kick(task, seq, PROC_WAKE_TIMEOUT, &kick);
     spin_unlock_irqrestore(&task->park_lock, flags);
+    if (kick.active)
+        proc_sched_kick_from_hint(&kick, NULL, NULL);
     return stale ? 2 : (woke ? 1 : 0);
 }
 
@@ -238,18 +241,12 @@ int proc_try_wake(task_t *task, uint64_t seq,
 {
     if (!task)
         return 0;
-    uint64_t remote_cpus = 0;
-    uint64_t priority_cpus = 0;
+    proc_wake_kick_t kick;
     uint64_t flags = spin_lock_irqsave(&task->park_lock);
-    int woke = proc_try_wake_locked_common(
-        task, seq, reason, &remote_cpus, &priority_cpus);
+    int woke = proc_try_wake_locked_kick(task, seq, reason, &kick);
     spin_unlock_irqrestore(&task->park_lock, flags);
-    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 64; cpu++) {
-        if (remote_cpus & (1ULL << cpu)) {
-            proc_sched_request_cpu(
-                cpu, (priority_cpus & (1ULL << cpu)) != 0);
-        }
-    }
+    if (kick.active)
+        proc_sched_kick_from_hint(&kick, NULL, NULL);
     return woke;
 }
 
@@ -257,9 +254,12 @@ int proc_interrupt_wait(task_t *task, proc_wake_reason_t reason)
 {
     if (!task)
         return 0;
+    proc_wake_kick_t kick;
     uint64_t flags = spin_lock_irqsave(&task->park_lock);
-    int woke = proc_try_wake_locked(task, task->wait_seq, reason);
+    int woke = proc_try_wake_locked_kick(task, task->wait_seq, reason, &kick);
     spin_unlock_irqrestore(&task->park_lock, flags);
+    if (kick.active)
+        proc_sched_kick_from_hint(&kick, NULL, NULL);
     return woke;
 }
 
@@ -532,11 +532,13 @@ unsigned proc_wake_q_flush(proc_wake_q_t *wake_q)
         proc_wake_q_item_t *item = &wake_q->items[i];
         if (!item->task)
             continue;
+        proc_wake_kick_t kick;
         uint64_t flags = spin_lock_irqsave(&item->task->park_lock);
-        if (proc_try_wake_locked_common(item->task, item->seq, item->reason,
-                                        &remote_cpus, &priority_cpus))
+        if (proc_try_wake_locked_kick(item->task, item->seq, item->reason, &kick))
             woke++;
         spin_unlock_irqrestore(&item->task->park_lock, flags);
+        if (kick.active)
+            proc_sched_kick_from_hint(&kick, &remote_cpus, &priority_cpus);
     }
 
     for (unsigned i = 0; i < wake_q->count; i++) {

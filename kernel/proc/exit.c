@@ -71,6 +71,12 @@ int proc_tg_group_dead_locked(task_t *t)
     for (task_t *m = t->tg_next; m; m = m->tg_next) {
         if (m == t)
             continue;
+        /* PROC_ZOMBIE and PROC_UNUSED are terminal states (never return to
+         * live), so an acquire load that observes either skips m->park_lock
+         * while tasklist_lock is held. */
+        int fast = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
+        if (fast == PROC_UNUSED || fast == PROC_ZOMBIE)
+            continue;
         int mstate = proc_task_state_get(m);
         if (mstate == PROC_UNUSED || mstate == PROC_ZOMBIE)
             continue;
@@ -178,27 +184,49 @@ static int proc_child_auto_reaps(task_t *child, task_t *parent)
 /* Caller holds tasklist_lock. Walks parent's thread group and wakes any
  * member parked in wait4; each waiter flag/token is sampled under its own
  * park_lock. Never use an unlocked "no waiters" hint here. */
-static void proc_wake_child_waiters_locked(task_t *parent)
+static void proc_wake_child_waiters_collect_locked(task_t *parent,
+                                                   uint64_t *remote_cpus,
+                                                   uint64_t *priority_cpus)
 {
     if (!parent)
         return;
     task_t *leader = parent->tg_leader ? parent->tg_leader : parent;
     int parent_tgid = proc_task_tgid(parent);
     for (task_t *t = leader; t; t = t->tg_next) {
+        if (!__atomic_load_n(&t->waiting_for_child, __ATOMIC_ACQUIRE))
+            continue;
+        proc_wake_kick_t kick = {0};
         uint64_t plf = spin_lock_irqsave(&t->park_lock);
         if (t->waiting_for_child && proc_task_tgid(t) == parent_tgid)
-            (void)proc_try_wake_locked(t, t->wait_seq, PROC_WAKE_EVENT);
+            (void)proc_try_wake_locked_kick(t, t->wait_seq, PROC_WAKE_EVENT, &kick);
         spin_unlock_irqrestore(&t->park_lock, plf);
+        if (kick.active)
+            proc_sched_kick_from_hint(&kick, remote_cpus, priority_cpus);
     }
+}
+
+static void proc_flush_remote_kicks(uint64_t remote_cpus, uint64_t priority_cpus)
+{
+    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 64; cpu++) {
+        if (remote_cpus & (1ULL << cpu))
+            proc_sched_request_cpu(cpu, (priority_cpus & (1ULL << cpu)) != 0);
+    }
+}
+
+static void proc_wake_child_waiters_locked(task_t *parent)
+{
+    proc_wake_child_waiters_collect_locked(parent, NULL, NULL);
 }
 
 void proc_wake_child_waiters(task_t *parent)
 {
     if (!parent)
         return;
+    uint64_t remote_cpus = 0, priority_cpus = 0;
     uint64_t lf = spin_lock_irqsave(&tasklist_lock);
-    proc_wake_child_waiters_locked(parent);
+    proc_wake_child_waiters_collect_locked(parent, &remote_cpus, &priority_cpus);
     spin_unlock_irqrestore(&tasklist_lock, lf);
+    proc_flush_remote_kicks(remote_cpus, priority_cpus);
 }
 
 /* The outgoing kernel stack is inactive before this notification. A waiter
@@ -282,10 +310,10 @@ void proc_finish_exit_signal(task_t *task)
  * consume SIGCHLD with WNOHANG before the last sibling exits. Publish exactly
  * one notification when the whole group is reportable, and pin its parent
  * across the unlocked wake/signal work. No remote current task is accessed. */
-static task_t *proc_group_exit_parent_get_locked(task_t *leader, int *signal) {
-    if (!leader || leader->exit_parent_notified ||
-        proc_task_state_get(leader) != PROC_ZOMBIE ||
-        !proc_tg_group_dead_locked(leader))
+static task_t *proc_group_exit_parent_get_locked(task_t *leader,
+                                                 bool group_dead,
+                                                 int *signal) {
+    if (!leader || leader->exit_parent_notified || !group_dead)
         return NULL;
     task_t *parent = leader->parent;
     if (!parent || parent == proc_idle_task() ||
@@ -387,7 +415,7 @@ static void proc_reparent_children(task_t *dead, task_t *reaper)
         proc_wake_child_waiters(res.wake_for);
 
     for (size_t i = 0; i < res.destroy_count; i++) {
-        proc_destroy_task(lists.to_destroy[i]);
+        proc_destroy_detached_task(lists.to_destroy[i]);
         proc_put(lists.to_destroy[i]);
     }
 
@@ -537,12 +565,21 @@ static void exit_publish_zombie(void *opaque)
     tty_control_task_exit(t);
 }
 
+static void exit_wake_parents_locked(task_t *p1, task_t *p2,
+                                     uint64_t *remote, uint64_t *prio)
+{
+    proc_wake_child_waiters_collect_locked(p1, remote, prio);
+    if (p2 != p1)
+        proc_wake_child_waiters_collect_locked(p2, remote, prio);
+}
+
 static void exit_parent_bookkeeping(void *opaque)
 {
     task_exit_context_t *ctx = exit_ctx(opaque);
     task_t *t = ctx->task;
     uint64_t lf;
     task_t *group_leader = ctx->thread_leader ? ctx->thread_leader : t;
+    uint64_t remote_cpus = 0, priority_cpus = 0;
 #ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
     int completed_signal = 0;
 #if defined(CONFIG_ABI_LINUX) || defined(CONFIG_ABI_BOTH)
@@ -558,7 +595,7 @@ static void exit_parent_bookkeeping(void *opaque)
     }
 #endif
     ctx->completed_parent = proc_group_exit_parent_get_locked(
-        group_leader, &completed_signal);
+        group_leader, group_dead, &completed_signal);
     ctx->completed_signal = completed_signal;
     if (ctx->completed_parent && completed_signal > 0)
         ctx->notify_leader = proc_get(group_leader);
@@ -572,19 +609,20 @@ static void exit_parent_bookkeeping(void *opaque)
         ctx->completed_parent = proc_get(ctx->thread_leader->parent);
 #endif
     if (ctx->auto_reap) {
-        proc_sched_note_zombie();
         t->parent = proc_idle_task();
         t->ppid = 0;
         proc_children_unlink_locked(t);
     }
     /* When !group_dead (non-final sibling exit), POSIX process locks stay held
-     * so we can wake any waiting parent inside this same tasklist_lock hold. */
-    if (!group_dead) {
-        proc_wake_child_waiters_locked(ctx->parent);
-        if (ctx->completed_parent != ctx->parent)
-            proc_wake_child_waiters_locked(ctx->completed_parent);
-    }
+     * so we can wake any waiting parent inside this same tasklist_lock hold,
+     * deferring remote IPIs until after tasklist_lock is released. */
+    if (!group_dead)
+        exit_wake_parents_locked(ctx->parent, ctx->completed_parent,
+                                 &remote_cpus, &priority_cpus);
     spin_unlock_irqrestore(&tasklist_lock, lf);
+    if (ctx->auto_reap)
+        proc_sched_note_zombie();
+    proc_flush_remote_kicks(remote_cpus, priority_cpus);
 
     if (group_dead) {
         vfs_release_process_locks(proc_task_tgid(group_leader));
@@ -594,11 +632,12 @@ static void exit_parent_bookkeeping(void *opaque)
 #endif
 #endif
         if (ctx->parent || ctx->completed_parent) {
+            uint64_t g_remote = 0, g_prio = 0;
             lf = spin_lock_irqsave(&tasklist_lock);
-            proc_wake_child_waiters_locked(ctx->parent);
-            if (ctx->completed_parent != ctx->parent)
-                proc_wake_child_waiters_locked(ctx->completed_parent);
+            exit_wake_parents_locked(ctx->parent, ctx->completed_parent,
+                                     &g_remote, &g_prio);
             spin_unlock_irqrestore(&tasklist_lock, lf);
+            proc_flush_remote_kicks(g_remote, g_prio);
         }
     }
     ktrace_exit("[EXIT] pid=%d: zombie, auto_reap=%d ctid=%p\n",
