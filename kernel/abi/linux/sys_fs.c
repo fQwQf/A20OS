@@ -591,12 +591,8 @@ int64_t sys_readv(int fd, const void *iov, int iovcnt) {
     return total;
 }
 int64_t sys_openat(int dirfd, const char *path, int flags, int mode) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long pr0 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (pr0 < 0) return pr0;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), true);
     if (pr < 0) {
         return pr;
     }
@@ -605,7 +601,6 @@ int64_t sys_openat(int dirfd, const char *path, int flags, int mode) {
     if (gfd < 0) {
         return gfd;
     }
-    env_kind_register(gfd, A20_OBJ_FILE);
     if (env_active(proc_current())) {
         /* openat acquisition mediation (05 §2.5.1 A1/A8): rights derive
          * from the access mode; a reopen through /proc/<pid>/fd/N is

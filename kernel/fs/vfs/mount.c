@@ -322,22 +322,18 @@ void vfs_mount_vfile_get(mount_t *mnt)
 {
     if (!mnt)
         return;
-    unsigned int cur = __atomic_load_n(&mnt->open_vfiles, __ATOMIC_RELAXED);
-    while (cur != (unsigned int)-1 &&
-           !__atomic_compare_exchange_n(&mnt->open_vfiles, &cur, cur + 1, 1,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        ;
+    unsigned int prev = __atomic_fetch_add(&mnt->open_vfiles, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(prev == (unsigned int)-1, 0))
+        __atomic_store_n(&mnt->open_vfiles, (unsigned int)-1, __ATOMIC_RELAXED);
 }
 
 void vfs_mount_vfile_put(mount_t *mnt)
 {
     if (!mnt)
         return;
-    unsigned int cur = __atomic_load_n(&mnt->open_vfiles, __ATOMIC_RELAXED);
-    while (cur != 0 &&
-           !__atomic_compare_exchange_n(&mnt->open_vfiles, &cur, cur - 1, 1,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        ;
+    unsigned int prev = __atomic_fetch_sub(&mnt->open_vfiles, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(prev == 0, 0))
+        __atomic_store_n(&mnt->open_vfiles, 0, __ATOMIC_RELAXED);
 }
 
 /*

@@ -398,14 +398,18 @@ static bool fdtable_waits_for_slot(const wait_queue_entry_t *entry, void *arg)
     return (entry->key & *(const uintptr_t *)arg) != 0;
 }
 
+/* Readiness links onto files->readiness_waiters before re-checking the slot
+ * under files->lock. Sampling files->readiness_waiters.head while holding
+ * files->lock after mutating the slot therefore establishes a total order via
+ * files->lock with no extra SEQ_CST fence on close/dup2. */
+static inline bool fdtable_has_readiness_waiters_locked(const files_struct_t *files)
+{
+    return __atomic_load_n(&files->readiness_waiters.head,
+                           __ATOMIC_ACQUIRE) != NULL;
+}
+
 static void fdtable_notify_replaced_slot(files_struct_t *files, int fd)
 {
-    /* Readiness links onto files->readiness_waiters before re-checking slots
-     * under files->lock; order after our files->lock release so an empty queue
-     * skips taking readiness_waiters.lock on normal close/dup2. */
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&files->readiness_waiters.head, __ATOMIC_ACQUIRE))
-        return;
     uintptr_t bit = fdtable_readiness_bit(fd);
     bool complete;
     do {
@@ -1863,13 +1867,10 @@ int fdtable_close_files_if_file(files_struct_t *files, int fd, int pid,
         }
         fdtable_slot_detach(vf);
     }
+    bool notify = fdtable_has_readiness_waiters_locked(files);
     spin_unlock_irqrestore(&files->lock, flags);
-    /* Drop the envelope class registry entry for this slot before it can be
-     * handed to a new descriptor.  env_kind_of() keys on the fd NUMBER, so a
-     * byte left behind would classify the next occupant of this slot as the
-     * descriptor that just left. */
-    env_kind_unregister(fd);
-    fdtable_notify_replaced_slot(files, fd);
+    if (__builtin_expect(notify, 0))
+        fdtable_notify_replaced_slot(files, fd);
     fdtable_wake_if_last_slot(vf);
     ktrace_fd("[FD] close: pid=%d lfd=%d\n", pid, fd);
     vfs_release_process_file_locks(vf, pid);
@@ -1919,10 +1920,11 @@ int fdtable_test_replace_current_if_file(int fd, vfile_t *expected_vf,
     files->fd[fd] = replacement_vf;
     fdtable_slot_detach(expected_vf);
     files->cloexec[fd] = cloexec;
+    bool notify = fdtable_has_readiness_waiters_locked(files);
     spin_unlock_irqrestore(&files->lock, flags);
 
-    env_kind_unregister(fd);
-    fdtable_notify_replaced_slot(files, fd);
+    if (__builtin_expect(notify, 0))
+        fdtable_notify_replaced_slot(files, fd);
     fdtable_wake_if_last_slot(expected_vf);
     vfs_release_process_file_locks(expected_vf, proc_task_tgid(task));
     return fdtable_slot_put(expected_vf);
@@ -2022,12 +2024,13 @@ int fdtable_dup_current(int oldfd, int minfd, int flags)
 }
 
 static void fdtable_finish_displaced_slot(files_struct_t *files, task_t *task,
-                                          int fd, vfile_t *displaced)
+                                          int fd, vfile_t *displaced,
+                                          bool notify)
 {
     if (!displaced)
         return;
-    fdtable_notify_replaced_slot(files, fd);
-    env_kind_unregister(fd);
+    if (__builtin_expect(notify, 0))
+        fdtable_notify_replaced_slot(files, fd);
     fdtable_wake_if_last_slot(displaced);
     vfs_release_process_file_locks(displaced, proc_task_tgid(task));
     fdtable_slot_put(displaced);
@@ -2052,12 +2055,13 @@ static int fdtable_dup_to_high(files_struct_t *files, task_t *task,
     fdtable_slot_attach(old);
     int published = fdtable_high_publish(files, newfd, old,
                                          (flags & O_CLOEXEC) != 0);
+    bool notify = displaced && fdtable_has_readiness_waiters_locked(files);
     spin_unlock_irqrestore(&files->lock, lock_flags);
     if (published < 0) {
         fdtable_slot_detach(old);
         fdtable_slot_put(old);
     }
-    fdtable_finish_displaced_slot(files, task, newfd, displaced);
+    fdtable_finish_displaced_slot(files, task, newfd, displaced, notify);
     return published < 0 ? published : newfd;
 }
 
@@ -2093,8 +2097,9 @@ static int fdtable_dup_from_high(files_struct_t *files, task_t *task,
     files->cloexec[newfd] = (flags & O_CLOEXEC) != 0 ? 1 : 0;
     a20_fdtable_mark_alloc_rust(files->open_mask, &files->next_fd,
                                 files->capacity, newfd);
+    bool notify = old_new_vf && fdtable_has_readiness_waiters_locked(files);
     spin_unlock_irqrestore(&files->lock, lock_flags);
-    fdtable_finish_displaced_slot(files, task, newfd, old_new_vf);
+    fdtable_finish_displaced_slot(files, task, newfd, old_new_vf, notify);
     return newfd;
 }
 #endif
@@ -2123,7 +2128,8 @@ static int fdtable_dup_to_common(task_t *task, int oldfd, int newfd, int flags,
         spin_unlock_irqrestore(&files->lock, lock_flags);
         return old ? oldfd : -EBADF;
     }
-    if (newfd >= fdtable_fd_limit(task))
+    int limit = fdtable_fd_limit(task);
+    if (newfd >= limit)
         return -EBADF;
     if (oldfd == newfd)
         return -EINVAL;
@@ -2148,15 +2154,16 @@ static int fdtable_dup_to_common(task_t *task, int oldfd, int newfd, int flags,
     vfile_t *old_new_vf = NULL;
     int rust_result = a20_fdtable_dup_to_rust(
         (void **)files->fd, files->cloexec, files->open_mask,
-        &files->next_fd, files->capacity, (size_t)fdtable_fd_limit(task),
+        &files->next_fd, files->capacity, (size_t)limit,
         oldfd, newfd, (flags & O_CLOEXEC) != 0, fdtable_rust_get_slot,
         (void **)&old_new_vf);
     if (old_new_vf)
         fdtable_slot_detach(old_new_vf);
+    bool notify = old_new_vf && fdtable_has_readiness_waiters_locked(files);
     spin_unlock_irqrestore(&files->lock, lock_flags);
     if (rust_result < 0)
         return rust_result;
-    fdtable_finish_displaced_slot(files, task, newfd, old_new_vf);
+    fdtable_finish_displaced_slot(files, task, newfd, old_new_vf, notify);
     return rust_result;
 }
 
