@@ -23,15 +23,11 @@
 #include "core/random.h"
 #include "net/socket.h"
 #include "sys/usercopy.h"
-
-extern int syscall_sig_diag_count;
-extern int syscall_sleep_diag_count;
+#include "syscall/syscall_internal.h"
 
 /* LINUX_ABI_BOUNDARY_CONTRACT: Linux syscall files translate user ABI shapes,
  * flags, and errno values, then call core kernel APIs; they must not become
  * owners of subsystem-global state or bypass shared lifetime rules. */
-
-int syscall_path_at(int dirfd, const char *path, char *out, size_t outsz);
 
 #ifndef LINUX_IO_CHUNK_SIZE
 #define LINUX_IO_CHUNK_SIZE 65536

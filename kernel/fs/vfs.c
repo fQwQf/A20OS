@@ -48,8 +48,6 @@
 #include "core/lock.h"
 #include "drivers/block/virtio_blk.h"
 #include "fs/block_cache.h"
-#include "drivers/block/virtio_blk.h"
-#include "fs/block_cache.h"
 #include "net/socket.h"
 
 
@@ -269,6 +267,68 @@ static int vfs_open_flags(int flags)
     return (flags & O_PATH) ? flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : flags;
 }
 
+static int vfs_open_vnode_to_vfile(task_t *cur, vnode_t *vn,
+                                   const char *resolved, int flags,
+                                   vfile_t **out)
+{
+    if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG &&
+        vn->ops && vn->ops->truncate) {
+        int r = vfs_truncate_vnode(vn, 0);
+        if (r < 0)
+            return r;
+    }
+    if (!vn->ops || !vn->ops->open)
+        return -ENOSYS;
+    vfile_t *vf = vfs_dispatch_open(vn, flags);
+    if (!vf) {
+        int open_err = cur ? cur->vfs_open_errno : 0;
+        if (cur)
+            cur->vfs_open_errno = 0;
+        return open_err ? open_err : -ENOMEM;
+    }
+    memcpy(vf->path, resolved, strlen(resolved) + 1);
+    *out = vf;
+    return 0;
+}
+
+static int vfs_open_check_existing(vnode_t *vn, int flags)
+{
+    if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR)
+        return -ENOTDIR;
+    int policy = vfs_open_mount_policy(vn, flags);
+    if (policy < 0)
+        return policy;
+    int mask = 0;
+    if (vfs_should_read(flags))
+        mask |= R_OK;
+    if (vfs_should_write(flags) || (flags & O_TRUNC))
+        mask |= W_OK;
+    if (mask && !vfs_endpoint_path(vn, flags)) {
+        int perm = vfs_vnode_permission(vn, mask);
+        if (perm < 0)
+            return perm;
+    }
+    if (vn->type == VFS_FT_DIR && vfs_should_write(flags))
+        return -EISDIR;
+    return 0;
+}
+
+static int vfs_open_install_vfile(vfile_t *vf, vnode_t *vn, int fd_flags,
+                                  bool *finish_fifo)
+{
+    mount_t *counted_mnt = vn ? vn->mnt : NULL;
+    if (counted_mnt) {
+        vfs_mount_vfile_get(counted_mnt);
+        vf->mount_open_counted = 1;
+    }
+    int ofd = vfs_install_open_fd(vf, fd_flags, finish_fifo);
+    if (ofd < 0) {
+        vfs_put_file(vf);
+        return -EMFILE;
+    }
+    return ofd;
+}
+
 static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
 {
     task_t *task = NULL;
@@ -301,66 +361,15 @@ static int vfs_proc_fd_open(const char *path, int flags, bool *finish_fifo)
     proc_put(task);
     if (!vn)
         return -ENXIO;
-    int policy = vfs_open_mount_policy(vn, flags);
-    if (policy < 0) { vnode_put(vn); return policy; }
-    int lr = vfs_landlock_open(target_path, vn, flags, vn->type);
-    if (lr < 0) { vnode_put(vn); return lr; }
-
-    if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR) {
-        vnode_put(vn);
-        return -ENOTDIR;
-    }
-    int mask = 0;
-    if (vfs_should_read(flags))
-        mask |= R_OK;
-    if (vfs_should_write(flags) || (flags & O_TRUNC))
-        mask |= W_OK;
-    if (mask && !vfs_endpoint_path(vn, flags)) {
-        int perm = vfs_vnode_permission(vn, mask);
-        if (perm < 0) {
-            vnode_put(vn);
-            return perm;
-        }
-    }
-    if (vn->type == VFS_FT_DIR && vfs_should_write(flags)) {
-        vnode_put(vn);
-        return -EISDIR;
-    }
-    if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG &&
-        vn->ops && vn->ops->truncate) {
-        int r = vfs_truncate_vnode(vn, 0);
-        if (r < 0) {
-            vnode_put(vn);
-            return r;
-        }
-    }
-    if (!vn->ops || !vn->ops->open) {
-        vnode_put(vn);
-        return -ENXIO;
-    }
-
-    vfile_t *opened = vfs_dispatch_open(vn, flags);
-    if (!opened) {
-        task_t *cur = proc_current();
-        int open_err = cur ? cur->vfs_open_errno : 0;
-        if (cur)
-            cur->vfs_open_errno = 0;
-        vnode_put(vn);
-        return open_err ? open_err : -ENOMEM;
-    }
-    strncpy(opened->path, target_path, MAX_PATH_LEN - 1);
-    opened->path[MAX_PATH_LEN - 1] = '\0';
-    mount_t *counted_mnt = opened->vnode ? opened->vnode->mnt : NULL;
-    if (counted_mnt) {
-        vfs_mount_vfile_get(counted_mnt);
-        opened->mount_open_counted = 1;
-    }
-    int opened_fd = vfs_install_open_fd(opened, 0, finish_fifo);
-    if (opened_fd < 0) {
-        vfs_put_file(opened);
-        vnode_put(vn);
-        return -EMFILE;
-    }
+    int r = vfs_open_mount_policy(vn, flags);
+    if (!r) r = vfs_landlock_open(target_path, vn, flags, vn->type);
+    if (!r) r = vfs_open_check_existing(vn, flags);
+    if (r < 0) { vnode_put(vn); return r; }
+    if (!vn->ops || !vn->ops->open) { vnode_put(vn); return -ENXIO; }
+    vfile_t *opened = NULL;
+    r = vfs_open_vnode_to_vfile(proc_current(), vn, target_path, flags, &opened);
+    if (r < 0) { vnode_put(vn); return r; }
+    int opened_fd = vfs_open_install_vfile(opened, opened->vnode, 0, finish_fifo);
     vnode_put(vn);
     return opened_fd;
 }
@@ -371,32 +380,16 @@ static int vfs_open_vnode_impl(struct vnode *vn, int flags, bool *finish_fifo)
         if (vn) vnode_put(vn);
         return -ENXIO;
     }
-    int policy = vfs_open_mount_policy(vn, flags);
-    if (policy < 0) {
+    int r = vfs_open_mount_policy(vn, flags);
+    vfile_t *opened = NULL;
+    if (!r)
+        r = vfs_open_vnode_to_vfile(proc_current(), vn, "handle",
+                                    flags & ~O_TRUNC, &opened);
+    if (r < 0) {
         vnode_put(vn);
-        return policy;
+        return r;
     }
-    vfile_t *opened = vfs_dispatch_open(vn, flags);
-    if (!opened) {
-        task_t *cur = proc_current();
-        int error = cur ? cur->vfs_open_errno : 0;
-        if (cur) cur->vfs_open_errno = 0;
-        vnode_put(vn);
-        return error ? error : -ENOMEM;
-    }
-    strncpy(opened->path, "handle", MAX_PATH_LEN - 1);
-    opened->path[MAX_PATH_LEN - 1] = '\0';
-    mount_t *counted_mnt = opened->vnode ? opened->vnode->mnt : NULL;
-    if (counted_mnt) {
-        vfs_mount_vfile_get(counted_mnt);
-        opened->mount_open_counted = 1;
-    }
-    int ofd = vfs_install_open_fd(opened, 0, finish_fifo);
-    if (ofd < 0) {
-        vfs_put_file(opened);
-        vnode_put(vn);
-        return -EMFILE;
-    }
+    int ofd = vfs_open_install_vfile(opened, opened->vnode, 0, finish_fifo);
     vnode_put(vn);
     return ofd;
 }
@@ -467,22 +460,38 @@ static bool vfs_is_simple_abs_path(const char *path)
     return false;
 }
 
-static int vfs_open_create_missing(task_t *cur, const char *root, mount_t *mnt,
-                                   char resolved[MAX_PATH_LEN], int flags,
-                                   int mode, int type, vnode_t **vn_out)
+static int vfs_open_create_check_parent(task_t *cur, vnode_t *parent,
+                                        const char *resolved, int flags,
+                                        int type)
 {
-    if (vfs_lookup_errno() && !(flags & O_CREAT))
-        return vfs_lookup_errno();
-    if (!(flags & O_CREAT)) {
-        klog_event(KLOG_DEBUG, "VFS", "open '%s': not found, no O_CREAT\n", resolved);
-        return -ENOENT;
-    }
+    int sr = vfs_landlock_create(resolved, parent, flags, type);
+    if (sr < 0)
+        return sr;
+    mount_t *mnt = (parent->mnt && !parent->mnt->mnt_child)
+                       ? parent->mnt
+                       : vfs_find_mount(resolved);
+    if (!mnt || (mnt->flags & 1))
+        return mnt ? -EROFS : -ENOENT;
+    if (vfs_vnode_permission(parent, W_OK | X_OK) < 0)
+        return -EACCES;
+    if (!parent->ops || !parent->ops->create)
+        return -ENOSYS;
+    if (cur && quota_check_inode_mnt(parent->mnt, (uint32_t)cur->cred.euid,
+                                     (uint32_t)cur->cred.egid) < 0)
+        return -EDQUOT;
+    return 0;
+}
+
+static int vfs_open_create_missing(task_t *cur, const char *start,
+                                   const char *root, uint64_t resolve,
+                                   mount_t *mnt, char resolved[MAX_PATH_LEN],
+                                   int flags, int mode, int type,
+                                   vnode_t **vn_out)
+{
     if (mnt->flags & 1)
         return -EROFS;
-    if (!mnt->root || !mnt->root->ops || !mnt->root->ops->create) {
-        klog_event(KLOG_DEBUG, "VFS", "open '%s': root has no create ops\n", resolved);
+    if (!resolve && (!mnt->root || !mnt->root->ops || !mnt->root->ops->create))
         return -ENOSYS;
-    }
 
     char parent_path[MAX_PATH_LEN];
     char fname[MAX_NAME_LEN];
@@ -493,47 +502,27 @@ static int vfs_open_create_missing(task_t *cur, const char *root, mount_t *mnt,
 
     char parent_resolved[MAX_PATH_LEN];
     int lookup_err = 0;
-    vnode_t *parent = vnode_lookup_path_openat2(parent_path, mnt->path, root, 0,
-                                                parent_resolved,
+    vnode_t *parent = vnode_lookup_path_openat2(parent_path, start, root,
+                                                resolve, parent_resolved,
                                                 sizeof(parent_resolved),
                                                 &lookup_err);
-    if (!parent)
-        return lookup_err ? lookup_err : -ENOENT;
-    if (parent->type != VFS_FT_DIR) {
+    if (!parent || parent->type != VFS_FT_DIR) {
         vnode_put(parent);
+        if (!parent)
+            return lookup_err ? lookup_err : -ENOENT;
         return -ENOTDIR;
     }
-    /* Rejoin only when symlink expansion changed the parent's canonical path. */
-    if (strcmp(parent_resolved, parent_path) != 0)
+    if (strcmp(parent_resolved, parent_path) != 0) {
         sr = vfs_path_join(parent_resolved, fname, resolved, MAX_PATH_LEN);
-    else
-        sr = 0;
-    if (!sr)
-        sr = vfs_landlock_create(resolved, parent, flags, type);
+        if (sr < 0) {
+            vnode_put(parent);
+            return sr;
+        }
+    }
+    sr = vfs_open_create_check_parent(cur, parent, resolved, flags, type);
     if (sr < 0) {
         vnode_put(parent);
         return sr;
-    }
-    mnt = (parent->mnt && !parent->mnt->mnt_child)
-              ? parent->mnt
-              : vfs_find_mount(resolved);
-    if (!mnt || (mnt->flags & 1)) {
-        vnode_put(parent);
-        return mnt ? -EROFS : -ENOENT;
-    }
-    if (vfs_vnode_permission(parent, W_OK | X_OK) < 0) {
-        vnode_put(parent);
-        return -EACCES;
-    }
-    if (!parent->ops || !parent->ops->create) {
-        klog_event(KLOG_DEBUG, "VFS", "open '%s': parent has no create\n", resolved);
-        vnode_put(parent);
-        return -ENOSYS;
-    }
-    if (cur && quota_check_inode_mnt(parent->mnt, (uint32_t)cur->cred.euid,
-                                     (uint32_t)cur->cred.egid) < 0) {
-        vnode_put(parent);
-        return -EDQUOT;
     }
 
     int cmode = (mode & S_IFMT) | ((mode & 07777) & ~(cur ? cur->fs.umask : 022));
@@ -553,60 +542,6 @@ static int vfs_open_create_missing(task_t *cur, const char *root, mount_t *mnt,
     vfs_touch_mtime(vn);
     *vn_out = vn;
     return 0;
-}
-
-static int vfs_open_check_existing(vnode_t *vn, int flags)
-{
-    if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR)
-        return -ENOTDIR;
-    int policy = vfs_open_mount_policy(vn, flags);
-    if (policy < 0)
-        return policy;
-    int mask = 0;
-    if (vfs_should_read(flags))
-        mask |= R_OK;
-    if (vfs_should_write(flags) || (flags & O_TRUNC))
-        mask |= W_OK;
-    if (mask && !vfs_endpoint_path(vn, flags)) {
-        int perm = vfs_vnode_permission(vn, mask);
-        if (perm < 0)
-            return perm;
-    }
-    if (vn->type == VFS_FT_DIR && vfs_should_write(flags))
-        return -EISDIR;
-    return 0;
-}
-
-static int vfs_open_finish_vfile(task_t *cur, vnode_t *vn, const char *resolved,
-                                 int flags, bool *finish_fifo)
-{
-    if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG &&
-        vn->ops && vn->ops->truncate) {
-        int r = vfs_truncate_vnode(vn, 0);
-        if (r < 0)
-            return r;
-    }
-    if (!vn->ops || !vn->ops->open)
-        return -ENOSYS;
-    vfile_t *vf = vfs_dispatch_open(vn, flags);
-    if (!vf) {
-        int open_err = cur ? cur->vfs_open_errno : 0;
-        if (cur)
-            cur->vfs_open_errno = 0;
-        return open_err ? open_err : -ENOMEM;
-    }
-    memcpy(vf->path, resolved, strlen(resolved) + 1);
-    mount_t *counted_mnt = vn->mnt;
-    if (counted_mnt) {
-        vfs_mount_vfile_get(counted_mnt);
-        vf->mount_open_counted = 1;
-    }
-    int ofd = vfs_install_open_fd(vf, flags & O_CLOEXEC, finish_fifo);
-    if (ofd < 0) {
-        vfs_put_file(vf);
-        return -EMFILE;
-    }
-    return ofd;
 }
 
 static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fifo) {
@@ -651,27 +586,30 @@ static int vfs_open_impl(const char *path, int flags, int mode, bool *finish_fif
     int type = vn ? vn->type :
         ((mode & S_IFMT) == S_IFDIR ? VFS_FT_DIR : VFS_FT_REGULAR);
     if (vn) {
-        int lr = vfs_landlock_open(resolved, vn, flags, type);
-        if (lr < 0) {
+        int r = vfs_landlock_open(resolved, vn, flags, type);
+        if (!r && exclusive)
+            r = -EEXIST;
+        if (!r)
+            r = vfs_open_check_existing(vn, flags);
+        if (r < 0) {
             vnode_put(vn);
-            return lr;
-        }
-        if (exclusive) {
-            vnode_put(vn);
-            return -EEXIST;
-        }
-        int chk = vfs_open_check_existing(vn, flags);
-        if (chk < 0) {
-            vnode_put(vn);
-            return chk;
+            return r;
         }
     } else {
-        int cr = vfs_open_create_missing(cur, root, mnt, resolved, flags, mode,
-                                         type, &vn);
+        if (!(flags & O_CREAT))
+            return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
+        int cr = vfs_open_create_missing(cur, mnt->path, root, 0, mnt, resolved,
+                                         flags, mode, type, &vn);
         if (cr < 0)
             return cr;
     }
-    int ofd = vfs_open_finish_vfile(cur, vn, resolved, flags, finish_fifo);
+    vfile_t *vf = NULL;
+    int r = vfs_open_vnode_to_vfile(cur, vn, resolved, flags, &vf);
+    if (r < 0) {
+        vnode_put(vn);
+        return r;
+    }
+    int ofd = vfs_open_install_vfile(vf, vn, flags & O_CLOEXEC, finish_fifo);
     vnode_put(vn);
     return ofd;
 }
@@ -685,35 +623,6 @@ int vfs_open(const char *path, int flags, int mode)
     ret = vfs_open_impl(path, vfs_open_flags(flags), mode, &finish_fifo);
     mntns_mutation_leave();
     return vfs_finish_open(ret, finish_fifo);
-}
-
-int vfs_dirfd_path(int dirfd, char *out, size_t outsz) {
-    task_t *cur = proc_current();
-    if (dirfd == AT_FDCWD) {
-        const char *cwd = cur && cur->fs.cwd[0] ? cur->fs.cwd : "/";
-        if (strlen(cwd) >= outsz) return -ENAMETOOLONG;
-        strncpy(out, cwd, outsz - 1);
-        out[outsz - 1] = '\0';
-        return 0;
-    }
-    vfile_t *vf = fdtable_get_current_file_ref(dirfd);
-    if (!vf) return -EBADF;
-    if (!vf->vnode || vf->vnode->type != VFS_FT_DIR) {
-        vfs_put_file(vf);
-        return -ENOTDIR;
-    }
-    if (!vf->path[0]) {
-        vfs_put_file(vf);
-        return -EINVAL;
-    }
-    if (strlen(vf->path) >= outsz) {
-        vfs_put_file(vf);
-        return -ENAMETOOLONG;
-    }
-    strncpy(out, vf->path, outsz - 1);
-    out[outsz - 1] = '\0';
-    vfs_put_file(vf);
-    return 0;
 }
 
 /* Starting directory spelling for an open.  A NULL reference means the
@@ -735,6 +644,16 @@ static int vfs_start_path(vfile_t *dir, char *out, size_t outsz) {
         return -ENAMETOOLONG;
     memcpy(out, path, len + 1);
     return 0;
+}
+
+int vfs_dirfd_path(int dirfd, char *out, size_t outsz) {
+    if (dirfd == AT_FDCWD)
+        return vfs_start_path(NULL, out, outsz);
+    vfile_t *vf = fdtable_get_current_file_ref(dirfd);
+    if (!vf) return -EBADF;
+    int r = vfs_start_path(vf, out, outsz);
+    vfs_put_file(vf);
+    return r;
 }
 
 /* Turn (start, path, resolve) into the canonical spelling used by path
@@ -772,17 +691,8 @@ static int vfs_open_logical_path(const char *start, const char *path,
             return -ENAMETOOLONG;
     }
 
-    if (strcmp(root, "/") != 0 && !path_is_beneath(root, logical)) {
-        char rooted[MAX_PATH_LEN];
-        if (strcmp(logical, "/") == 0)
-            snprintf(rooted, sizeof(rooted), "%s", root);
-        else
-            snprintf(rooted, sizeof(rooted), "%s%s", root, logical);
-        if (vfs_path_normalize_absolute_with_root(rooted, root) < 0)
-            return -ENAMETOOLONG;
-        strncpy(logical, rooted, logical_sz - 1);
-        logical[logical_sz - 1] = '\0';
-    }
+    if (vfs_root_absolute_path(logical, root) < 0)
+        return -ENAMETOOLONG;
 
     if (resolve & RESOLVE_BENEATH) {
         if (path[0] != '/' && !relative_path_stays_beneath(path))
@@ -848,120 +758,30 @@ static int vfs_open_ref_core(const char *start, const char *path, int flags,
                                             resolved, sizeof(resolved), &lookup_err);
     int type = vn ? vn->type :
         ((mode & S_IFMT) == S_IFDIR ? VFS_FT_DIR : VFS_FT_REGULAR);
-    int lr = vn ? vfs_landlock_open(resolved, vn, flags, type) : 0;
-    if (lr < 0) { vnode_put(vn); return lr; }
-    if (vn && exclusive) { vnode_put(vn); return -EEXIST; }
-
-    if (!vn) {
-        if (lookup_err == -ENOENT && (flags & O_CREAT)) {
-            mount_t *mnt = vfs_find_mount(resolved);
-            if (!mnt) return -ENOENT;
-            if (mnt->flags & 1) return -EROFS;
-
-            char parent_path[MAX_PATH_LEN];
-            char fname[MAX_NAME_LEN];
-            if (vfs_path_split_parent_name(resolved, parent_path, sizeof(parent_path),
-                                            fname, sizeof(fname)) < 0)
-                return -ENAMETOOLONG;
-
-            char parent_canonical[MAX_PATH_LEN];
-            vnode_t *parent = vnode_lookup_path_openat2(parent_path, start, root, resolve,
-                                                        parent_canonical, sizeof(parent_canonical), &lookup_err);
-            if (!parent || parent->type != VFS_FT_DIR) {
-                vnode_put(parent);
-                return lookup_err ? lookup_err : -ENOTDIR;
-            }
-            int cr = vfs_path_join(parent_canonical, fname, resolved, sizeof(resolved));
-            if (!cr) cr = vfs_landlock_create(resolved, parent, flags, type);
-            if (cr < 0) { vnode_put(parent); return cr; }
-            mnt = vfs_find_mount(resolved);
-            if (!mnt || (mnt->flags & 1)) {
-                vnode_put(parent);
-                return mnt ? -EROFS : -ENOENT;
-            }
-            if (vfs_vnode_permission(parent, W_OK | X_OK) < 0) {
-                vnode_put(parent);
-                return -EACCES;
-            }
-            if (!parent->ops || !parent->ops->create) {
-                vnode_put(parent);
-                return -ENOSYS;
-            }
-            if (cur && quota_check_inode_mnt(parent->mnt,
-                                             (uint32_t)cur->cred.euid,
-                                             (uint32_t)cur->cred.egid) < 0) {
-                vnode_put(parent);
-                return -EDQUOT;
-            }
-
-            int cmode = (mode & S_IFMT) | ((mode & 07777) & ~(cur ? cur->fs.umask : 022));
-            cr = parent->ops->create(parent, fname, cmode, &vn);
-            if (cr < 0) {
-                vnode_put(parent);
-                return cr;
-            }
-            quota_account_inode_create(vn);
-            inotify_vnode_event(parent, fname, IN_CREATE);
-            a20_fs_notify(parent, A20_EVENT_FS_CREATE, fname, 0, 0);
-            vfs_dcache_invalidate(parent, fname);
-            vfs_dcache_insert(parent, fname, vn);
-            /* Keep the vnode returned by create canonical for subsequent
-             * opens.  Shared-memory users commonly open the same new inode
-             * once read-write and once read-only before unlinking it; making
-             * a second vnode would split cached size and mmap page state. */
-            vnode_put(parent);
-            vfs_touch_mtime(vn);
-        } else {
-            return lookup_err ? lookup_err : -ENOENT;
-        }
-    }
-
-    if ((flags & O_DIRECTORY) && vn->type != VFS_FT_DIR) {
-        vnode_put(vn);
-        return -ENOTDIR;
-    }
-    int policy = vfs_open_mount_policy(vn, flags);
-    if (policy < 0) {
-        vnode_put(vn);
-        return policy;
-    }
-    int mask = 0;
-    if (vfs_should_read(flags)) mask |= R_OK;
-    if (vfs_should_write(flags) || (flags & O_TRUNC)) mask |= W_OK;
-    if (mask && !vfs_endpoint_path(vn, flags)) {
-        int perm = vfs_vnode_permission(vn, mask);
-        if (perm < 0) {
+    if (vn) {
+        r = vfs_landlock_open(resolved, vn, flags, type);
+        if (!r && exclusive)
+            r = -EEXIST;
+        if (r < 0) {
             vnode_put(vn);
-            return perm;
+            return r;
         }
-    }
-    if (vn->type == VFS_FT_DIR && vfs_should_write(flags)) {
-        vnode_put(vn);
-        return -EISDIR;
+    } else if (lookup_err == -ENOENT && (flags & O_CREAT)) {
+        mount_t *mnt = vfs_find_mount(resolved);
+        if (!mnt) return -ENOENT;
+        r = vfs_open_create_missing(cur, start, root, resolve, mnt, resolved,
+                                    flags, mode, type, &vn);
+        if (r < 0)
+            return r;
+    } else {
+        return lookup_err ? lookup_err : -ENOENT;
     }
 
-    if ((flags & O_TRUNC) && (vn->mode & S_IFMT) == S_IFREG && vn->ops && vn->ops->truncate) {
-        int r = vfs_truncate_vnode(vn, 0);
-        if (r < 0) { vnode_put(vn); return r; }
-    }
-
-    if (!vn->ops || !vn->ops->open) {
-        vnode_put(vn);
-        return -ENOSYS;
-    }
-    vfile_t *vf = vfs_dispatch_open(vn, flags);
-    if (!vf) {
-        int open_err = cur ? cur->vfs_open_errno : 0;
-        if (cur)
-            cur->vfs_open_errno = 0;
-        vnode_put(vn);
-        return open_err ? open_err : -ENOMEM;
-    }
-    memcpy(vf->path, resolved, strlen(resolved) + 1);
-
+    r = vfs_open_check_existing(vn, flags);
+    if (!r)
+        r = vfs_open_vnode_to_vfile(cur, vn, resolved, flags, out);
     vnode_put(vn);
-    *out = vf;
-    return 0;
+    return r;
 }
 
 int vfs_open_ref(vfile_t *dir, const char *path, int flags, int mode,
@@ -1400,29 +1220,11 @@ static int mut_has_lookup_rename_same_dir(const void *d)
     const vnode_t *v = (const vnode_t *)d;
     if (!v->ops || !v->ops->lookup)
         return 0;
-    /* Same-directory flags==0 rename only probes children for the sticky-bit
-     * gate; non-sticky directories (or CAP_FOWNER callers) always allow it. */
     if (v->mode && (!(v->mode & S_ISVTX) ||
                     proc_has_cap(proc_current(), CAP_FOWNER)))
         return 0;
     return 1;
 }
-
-static const struct vfs_mutate_ops g_mutate_ops_rename_same_dir = {
-    .join = mut_join, .split_parent_name = mut_split, .normalize_with_root = mut_norm,
-    .is_beneath = mut_beneath, .find_mount = mut_find_mount, .strip_mount_prefix = mut_strip,
-    .mnt_root = mut_mnt_root, .mnt_type = mut_mnt_type, .lookup_path = mut_lookup_path,
-    .lookup_errno = mut_errno, .vnode_put = mut_put, .vn_type = mut_type, .vn_ino = mut_ino,
-    .vn_size = mut_size, .vn_mnt = mut_mnt, .has_lookup = mut_has_lookup_rename_same_dir,
-    .lookup = mut_lookup, .has_unlink = mut_has_unlink, .has_rmdir = mut_has_rmdir,
-    .has_rename = mut_has_rename, .do_unlink = mut_do_unlink, .do_rmdir = mut_do_rmdir,
-    .do_rename = mut_do_rename, .permission = mut_perm, .sticky_may_remove = mut_sticky,
-    .landlock_parent = mut_landlock_parent, .notify_delete = mut_notify_delete,
-    .notify_rename = mut_notify_rename, .notify_self_delete = mut_notify_self,
-    .quota_remove = mut_quota, .dcache_invalidate = mut_dc_inv,
-    .dcache_invalidate_all = mut_dc_inv_all,
-    .max_path_len = MAX_PATH_LEN, .max_name_len = MAX_NAME_LEN,
-};
 
 static bool vfs_paths_same_simple_dir(const char *a, const char *b)
 {
@@ -1447,12 +1249,13 @@ int vfs_rename_flags(const char *old, const char *newpath, unsigned int flags) {
     task_t *cur = proc_current();
     const char *cwd = cur ? cur->fs.cwd : "/";
     const char *root = cur && cur->fs.root_path[0] ? cur->fs.root_path : "/";
-    const struct vfs_mutate_ops *ops =
-        (flags == 0 && root[0] == '/' && root[1] == '\0' &&
-         vfs_paths_same_simple_dir(old, newpath))
-            ? &g_mutate_ops_rename_same_dir
-            : &g_mutate_ops;
-    return a20_vfs_rename_flags(ops, cwd, root, old, newpath, flags);
+    if (flags == 0 && root[0] == '/' && root[1] == '\0' &&
+        vfs_paths_same_simple_dir(old, newpath)) {
+        struct vfs_mutate_ops fast_ops = g_mutate_ops;
+        fast_ops.has_lookup = mut_has_lookup_rename_same_dir;
+        return a20_vfs_rename_flags(&fast_ops, cwd, root, old, newpath, flags);
+    }
+    return a20_vfs_rename_flags(&g_mutate_ops, cwd, root, old, newpath, flags);
 }
 
 int vfs_rename(const char *old, const char *newpath) {
@@ -1475,16 +1278,7 @@ vnode_t *vfs_resolve_no_follow_final(const char *path) {
     char resolved[MAX_PATH_LEN];
     if (vfs_path_join(cwd, path, resolved, sizeof(resolved)) < 0)
         return NULL;
-    if (strcmp(root, "/") != 0 && !path_is_beneath(root, resolved)) {
-        char rooted[MAX_PATH_LEN];
-        if (strcmp(resolved, "/") == 0)
-            snprintf(rooted, sizeof(rooted), "%s", root);
-        else
-            snprintf(rooted, sizeof(rooted), "%s%s", root, resolved);
-        strncpy(resolved, rooted, sizeof(resolved) - 1);
-        resolved[sizeof(resolved) - 1] = '\0';
-    }
-    if (vfs_path_normalize_absolute_with_root(resolved, root) < 0)
+    if (vfs_root_absolute_path(resolved, root) < 0)
         return NULL;
     vfs_path_trim_trailing_slashes(resolved);
 
@@ -1552,6 +1346,95 @@ const char *vfs_chroot_visible_path(task_t *task, const char *physical,
     return visible;
 }
 
+/* Returns 1 and writes *out if @visible/@resolved names a synthetic /proc
+ * symlink (/proc/self/{exe,cwd}, /proc/<pid>/{exe,cwd}, /proc/.../fd/N). */
+static int vfs_readlink_proc(task_t *cur, const char *visible,
+                             const char *resolved, char *buf, size_t sz,
+                             int *out)
+{
+    if (strncmp(visible, "/proc/", 6) != 0 &&
+        strncmp(resolved, "/proc/", 6) != 0)
+        return 0;
+
+    task_t *proc_fd_task = NULL;
+    int proc_fd = -1;
+    int match = vfs_proc_fd_target(resolved, &proc_fd_task, &proc_fd);
+    if (match < 0) {
+        *out = match;
+        return 1;
+    }
+    if (match > 0) {
+        int r = -EACCES;
+        if (proc_task_may_access(cur, proc_fd_task)) {
+            vfile_t *vf = fdtable_get_file_ref(proc_fd_task, proc_fd, NULL);
+            if (!vf) {
+                r = -ENOENT;
+            } else {
+                char visible_fd[MAX_PATH_LEN];
+                const char *target = vf->path[0]
+                    ? vfs_chroot_visible_path(cur, vf->path, visible_fd,
+                                              sizeof(visible_fd))
+                    : NULL;
+                r = target ? vfs_readlink_copy_target(target, buf, sz) : -ENOENT;
+                vfs_put_file(vf);
+            }
+        }
+        proc_put(proc_fd_task);
+        *out = r;
+        return 1;
+    }
+
+    if (strncmp(visible, "/proc/", 6) != 0)
+        return 0;
+    const char *p = visible + 6;
+    int is_self = strncmp(p, "self/", 5) == 0;
+    if (is_self)
+        p += 5;
+    int pid = 0;
+    const char *q = p;
+    while (*q >= '0' && *q <= '9')
+        pid = pid * 10 + (*q++ - '0');
+
+    const char *leaf = is_self && q == p ? p - 1 : q;
+    int is_exe = strcmp(leaf, "/exe") == 0;
+    int is_cwd = !is_exe && strcmp(leaf, "/cwd") == 0;
+    if (!is_exe && !is_cwd)
+        return 0;
+
+    task_t *t = cur;
+    int borrowed = 0;
+    if (pid > 0 && q != p) {
+        t = proc_find_get(pid);
+        if (!t) {
+            *out = -ENOENT;
+            return 1;
+        }
+        if (!proc_task_may_access(cur, t)) {
+            proc_put(t);
+            *out = -EACCES;
+            return 1;
+        }
+        borrowed = 1;
+    } else if (!is_self) {
+        return 0;
+    }
+
+    int r;
+    if (is_exe) {
+        const char *exe = t && t->exec_path[0] ? t->exec_path : "/bin/sh";
+        char visible_exe[MAX_PATH_LEN];
+        const char *target =
+            vfs_chroot_visible_path(cur, exe, visible_exe, sizeof(visible_exe));
+        r = target ? vfs_readlink_copy_target(target, buf, sz) : -ENAMETOOLONG;
+    } else {
+        r = vfs_readlink_copy_target(t ? t->fs.cwd : "/", buf, sz);
+    }
+    if (borrowed)
+        proc_put(t);
+    *out = r;
+    return 1;
+}
+
 int vfs_readlinkat(int dirfd, const char *path, char *buf, size_t sz) {
     (void)dirfd;
     if (!path || !buf || sz == 0) return -EINVAL;
@@ -1569,92 +1452,9 @@ int vfs_readlinkat(int dirfd, const char *path, char *buf, size_t sz) {
     if (!visible)
         return -ENAMETOOLONG;
 
-    if (strcmp(visible, "/proc/self/exe") == 0) {
-        const char *exe = cur && cur->exec_path[0] ? cur->exec_path : "/bin/sh";
-        char visible_exe[MAX_PATH_LEN];
-        const char *target =
-            vfs_chroot_visible_path(cur, exe, visible_exe,
-                                    sizeof(visible_exe));
-        return target ? vfs_readlink_copy_target(target, buf, sz)
-                      : -ENAMETOOLONG;
-    }
-
-    if (strcmp(visible, "/proc/self/cwd") == 0) {
-        const char *cwd_res = cur ? cur->fs.cwd : "/";
-        return vfs_readlink_copy_target(cwd_res, buf, sz);
-    }
-
-    task_t *proc_fd_task = NULL;
-    int proc_fd = -1;
-    int proc_fd_match = vfs_proc_fd_target(resolved, &proc_fd_task, &proc_fd);
-    if (proc_fd_match < 0)
-        return proc_fd_match;
-    if (proc_fd_match > 0) {
-        if (!proc_task_may_access(proc_current(), proc_fd_task)) {
-            proc_put(proc_fd_task);
-            return -EACCES;
-        }
-        vfile_t *vf = fdtable_get_file_ref(proc_fd_task, proc_fd, NULL);
-        if (!vf) {
-            proc_put(proc_fd_task);
-            return -ENOENT;
-        }
-        char visible_fd[MAX_PATH_LEN];
-        const char *target =
-            vf->path[0]
-                ? vfs_chroot_visible_path(cur, vf->path, visible_fd,
-                                          sizeof(visible_fd))
-                : NULL;
-        int r = target ? vfs_readlink_copy_target(target, buf, sz) : -ENOENT;
-        vfs_put_file(vf);
-        proc_put(proc_fd_task);
-        return r;
-    }
-
-    /* Handle /proc/<pid>/exe and /proc/<pid>/cwd symlinks */
-    if (strncmp(visible, "/proc/", 6) == 0) {
-        const char *p = visible + 6;
-        if (strncmp(p, "self/", 5) == 0) p += 5;
-        int pid = 0;
-        const char *q = p;
-        while (*q >= '0' && *q <= '9') {
-            pid = pid * 10 + (*q - '0');
-            q++;
-        }
-        if (pid > 0 && q != p) {
-            if (strcmp(q, "/exe") == 0) {
-                task_t *t = proc_find_get(pid);
-                if (!t)
-                    return -ENOENT;
-                if (!proc_task_may_access(cur, t)) {
-                    proc_put(t);
-                    return -EACCES;
-                }
-                const char *exe = t && t->exec_path[0] ? t->exec_path : "/bin/sh";
-                char visible_exe[MAX_PATH_LEN];
-                const char *target =
-                    vfs_chroot_visible_path(cur, exe, visible_exe,
-                                            sizeof(visible_exe));
-                int r = target ? vfs_readlink_copy_target(target, buf, sz)
-                               : -ENAMETOOLONG;
-                proc_put(t);
-                return r;
-            }
-            if (strcmp(q, "/cwd") == 0) {
-                task_t *t = proc_find_get(pid);
-                if (!t)
-                    return -ENOENT;
-                if (!proc_task_may_access(cur, t)) {
-                    proc_put(t);
-                    return -EACCES;
-                }
-                const char *cwd_res = t ? t->fs.cwd : "/";
-                int r = vfs_readlink_copy_target(cwd_res, buf, sz);
-                proc_put(t);
-                return r;
-            }
-        }
-    }
+    int proc_r = 0;
+    if (vfs_readlink_proc(cur, visible, resolved, buf, sz, &proc_r))
+        return proc_r;
 
     char parent_path[MAX_PATH_LEN];
     char name[MAX_NAME_LEN];
@@ -1669,7 +1469,7 @@ int vfs_readlinkat(int dirfd, const char *path, char *buf, size_t sz) {
     vnode_t *parent = vnode_lookup_path(mnt, rel);
     if (!parent)
         return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
-    if (parent->type != VFS_FT_DIR) {
+    if (parent->type != VFS_FT_DIR || !parent->ops || !parent->ops->lookup) {
         vnode_put(parent);
         return -ENOTDIR;
     }
@@ -1678,37 +1478,24 @@ int vfs_readlinkat(int dirfd, const char *path, char *buf, size_t sz) {
         return -EACCES;
     }
 
-    vnode_t *vn = NULL;
-    if (parent->ops && parent->ops->lookup) {
-        vn = vfs_dcache_lookup(parent, name);
-        int r = 0;
-        if (!vn) {
-            r = parent->ops->lookup(parent, name, &vn);
-            if (r == 0 && vn)
-                vfs_dcache_insert(parent, name, vn);
-        }
-        if (r < 0 || !vn) {
-            vnode_put(parent);
-            return r < 0 ? r : -ENOENT;
-        }
-    } else {
-        vnode_put(parent);
-        return -ENOTDIR;
+    vnode_t *vn = vfs_dcache_lookup(parent, name);
+    int r = 0;
+    if (!vn) {
+        r = parent->ops->lookup(parent, name, &vn);
+        if (r == 0 && vn)
+            vfs_dcache_insert(parent, name, vn);
     }
     vnode_put(parent);
+    if (r < 0 || !vn)
+        return r < 0 ? r : -ENOENT;
 
     /* Allow readlink() on a vnode whose ops implement it even when the
-     * vnode is a directory: A20OS sysfs exposes /sys/dev/char/<maj>:<min>
-     * as a real directory (libdrm walks device/drm beneath it) that also
-     * answers readlink() with the class-device path.  On Linux the two are
-     * symlinks to the same /sys/devices path; this keeps both views
-     * consistent so libudev's udev_device_new_from_devnum() and an
-     * enumerate from /sys/class produce the same syspath. */
+     * vnode is a directory (e.g. sysfs /sys/dev/char/<maj>:<min>). */
     if (!vn->ops || !vn->ops->readlink) {
         vnode_put(vn);
         return -EINVAL;
     }
-    int r = vn->ops->readlink(vn, buf, sz);
+    r = vn->ops->readlink(vn, buf, sz);
     vnode_put(vn);
     return r;
 }
@@ -2377,7 +2164,25 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
  * VFS init — set up std streams, root ramfs mount
  * ============================================================ */
 
+static void vfs_boot_mount(const char *path, int type, const char *dev,
+                           const char *fstype, const char *opts, vnode_t *root)
+{
+    if (!root)
+        return;
+    mount_t *mnt = vfs_mount_alloc();
+    strcpy(mnt->path, path);
+    mnt->type = type;
+    strcpy(mnt->dev, dev);
+    strcpy(mnt->fstype, fstype);
+    strcpy(mnt->opts, opts);
+    mnt->root = root;
+    root->mnt = mnt;
+    vfs_mount_link_tree(mnt);
+}
+
 void vfs_init(void) {
+    extern vnode_t *procfs_mount(void);
+    extern vnode_t *sysfs_mount(void);
     file_table_init();
     vfs_mount_table_init();
     if (page_cache_init() < 0)
@@ -2397,17 +2202,7 @@ void vfs_init(void) {
     }
 
     vfs_mkdir("/dev", 0755);
-    {
-        mount_t *mnt = vfs_mount_alloc();
-        strcpy(mnt->path, "/dev");
-        mnt->type = FS_TYPE_DEVFS;
-        strcpy(mnt->dev, "none");
-        strcpy(mnt->fstype, "devtmpfs");
-        strcpy(mnt->opts, "rw");
-        mnt->root = devfs_mount();
-        if (mnt->root) mnt->root->mnt = mnt;
-        vfs_mount_link_tree(mnt);
-    }
+    vfs_boot_mount("/dev", FS_TYPE_DEVFS, "none", "devtmpfs", "rw", devfs_mount());
 
     {
         mount_t *shm_mnt = vfs_mount_alloc();
@@ -2417,57 +2212,20 @@ void vfs_init(void) {
         strcpy(shm_mnt->fstype, "tmpfs");
         strcpy(shm_mnt->opts, "rw,nosuid,nodev");
         shm_mnt->root = ramfs_mount_empty(shm_mnt);
-        if (shm_mnt->root) {
+        if (shm_mnt->root)
             shm_mnt->root->mnt = shm_mnt;
-            klog_event(KLOG_DEBUG, "VFS", "Mounted ramfs at /dev/shm\n");
-        }
         vfs_mount_link_tree(shm_mnt);
     }
 
-    /* std streams: no global table any more.  Boot-context fd operations
-     * lazily wire stdio into the pinned boot table on first use (fs/fdtable.c
-     * fdtable_boot()), and every task gets its own via fdtable_init_stdio(). */
-
+    /* Boot-context fd operations lazily wire stdio via fdtable_boot();
+     * tasks get their own via fdtable_init_stdio(). */
     vfs_mkdir("/tmp", 0755);
     int overlay_err = ramfs_populate_overlay();
     if (overlay_err < 0)
         klog_event(KLOG_ERR, "VFS", "rootfs overlay population failed: %d\n", overlay_err);
 
-    /* Mount procfs at /proc */
-    {
-        extern vnode_t *procfs_mount(void);
-        vfs_mkdir("/proc", 0755);
-        vnode_t *procfs_root = procfs_mount();
-        if (procfs_root) {
-            mount_t *mnt = vfs_mount_alloc();
-            strcpy(mnt->path, "/proc");
-            mnt->type = FS_TYPE_PROCFS;
-            strcpy(mnt->dev, "proc");
-            strcpy(mnt->fstype, "proc");
-            strcpy(mnt->opts, "rw");
-            mnt->root = procfs_root;
-            procfs_root->mnt = mnt;
-            vfs_mount_link_tree(mnt);
-            klog_event(KLOG_DEBUG, "VFS", "Mounted procfs at /proc\n");
-        }
-    }
-
-    /* Mount sysfs at /sys */
-    {
-        extern vnode_t *sysfs_mount(void);
-        vfs_mkdir("/sys", 0755);
-        vnode_t *sysfs_root = sysfs_mount();
-        if (sysfs_root) {
-            mount_t *mnt = vfs_mount_alloc();
-            strcpy(mnt->path, "/sys");
-            mnt->type = FS_TYPE_SYSFS;
-            strcpy(mnt->dev, "sysfs");
-            strcpy(mnt->fstype, "sysfs");
-            strcpy(mnt->opts, "rw");
-            mnt->root = sysfs_root;
-            sysfs_root->mnt = mnt;
-            vfs_mount_link_tree(mnt);
-            klog_event(KLOG_DEBUG, "VFS", "Mounted sysfs at /sys\n");
-        }
-    }
+    vfs_mkdir("/proc", 0755);
+    vfs_boot_mount("/proc", FS_TYPE_PROCFS, "proc", "proc", "rw", procfs_mount());
+    vfs_mkdir("/sys", 0755);
+    vfs_boot_mount("/sys", FS_TYPE_SYSFS, "sysfs", "sysfs", "rw", sysfs_mount());
 }

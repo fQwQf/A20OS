@@ -93,6 +93,21 @@ static void mount_invalidate_mountpoint(mount_t *mnt)
         vfs_dcache_invalidate(mnt->mnt_mp->parent, name);
 }
 
+static void mount_fill_strings(mount_t *mnt, const char *path, const char *dev,
+                               const char *fstype, const char *opts)
+{
+    if (path) {
+        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
+        mnt->path[MAX_PATH_LEN - 1] = '\0';
+    }
+    strncpy(mnt->dev, dev ? dev : "none", sizeof(mnt->dev) - 1);
+    mnt->dev[sizeof(mnt->dev) - 1] = '\0';
+    strncpy(mnt->fstype, fstype, sizeof(mnt->fstype) - 1);
+    mnt->fstype[sizeof(mnt->fstype) - 1] = '\0';
+    strncpy(mnt->opts, opts, sizeof(mnt->opts) - 1);
+    mnt->opts[sizeof(mnt->opts) - 1] = '\0';
+}
+
 static int mount_cgroup_backend(const char *dev, const char *path,
                                 const char *fstype, int flags, const char *data)
 {
@@ -107,22 +122,14 @@ static int mount_cgroup_backend(const char *dev, const char *path,
     if (!root) return -ENOMEM;
     mount_t *mnt = vfs_mount_alloc();
     if (!mnt) { cgroupfs_unmount(root); return -ENOMEM; }
-    strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-    mnt->path[MAX_PATH_LEN - 1] = '\0';
+    mount_fill_strings(mnt, path, dev, fstype,
+                       is_v2 ? "rw,memory_recursiveprot"
+                             : ((data && *data) ? data : "memory,cpuset,cpu,cpuacct"));
     mnt->type = FS_TYPE_CGROUP;
     mnt->flags = flags;
     mnt->root = root;
     mnt->root->mnt = mnt;
     mnt->fs_data = sb_ptr;
-    strncpy(mnt->dev, dev ? dev : "none", sizeof(mnt->dev) - 1);
-    mnt->dev[sizeof(mnt->dev) - 1] = '\0';
-    strncpy(mnt->fstype, fstype, sizeof(mnt->fstype) - 1);
-    mnt->fstype[sizeof(mnt->fstype) - 1] = '\0';
-    if (is_v2)
-        strncpy(mnt->opts, "rw,memory_recursiveprot", sizeof(mnt->opts) - 1);
-    else
-        strncpy(mnt->opts, (data && *data) ? data : "memory,cpuset,cpu,cpuacct", sizeof(mnt->opts) - 1);
-    mnt->opts[sizeof(mnt->opts) - 1] = '\0';
     vfs_mount_link_tree(mnt);
     mount_invalidate_mountpoint(mnt);
     return 0;
@@ -157,20 +164,11 @@ static int mount_virtual_backend_common(const char *dev, const char *path,
     if (!root) return -ENOMEM;
     mount_t *mnt = vfs_mount_alloc();
     if (!mnt) return -ENOMEM;
-    if (path) {
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-    }
+    mount_fill_strings(mnt, path, dev, fstype, "rw");
     mnt->type = type;
     mnt->flags = flags;
     mnt->root = root;
     root->mnt = mnt;
-    strncpy(mnt->dev, dev ? dev : "none", sizeof(mnt->dev) - 1);
-    mnt->dev[sizeof(mnt->dev) - 1] = '\0';
-    strncpy(mnt->fstype, fstype, sizeof(mnt->fstype) - 1);
-    mnt->fstype[sizeof(mnt->fstype) - 1] = '\0';
-    strncpy(mnt->opts, "rw", sizeof(mnt->opts) - 1);
-    mnt->opts[sizeof(mnt->opts) - 1] = '\0';
     if (detached) {
         *out_mnt = mnt;
         return 0;
@@ -198,16 +196,8 @@ static int mount_ram_backend_common(const char *dev, const char *path,
     }
     mount_t *mnt = vfs_mount_alloc();
     if (!mnt) return -ENOMEM;
-    if (path) {
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-    }
+    mount_fill_strings(mnt, path, dev, fstype, "rw");
     mnt->type = FS_TYPE_RAMFS;
-    strncpy(mnt->dev, dev ? dev : "none", sizeof(mnt->dev) - 1);
-    mnt->dev[sizeof(mnt->dev) - 1] = '\0';
-    strncpy(mnt->fstype, fstype, sizeof(mnt->fstype) - 1);
-    mnt->fstype[sizeof(mnt->fstype) - 1] = '\0';
-    strncpy(mnt->opts, "rw", sizeof(mnt->opts) - 1);
     mnt->flags = flags;
     mnt->root = ramfs_mount_empty(mnt);
     if (!mnt->root) {
@@ -304,42 +294,27 @@ int vfs_mount(const char *dev, const char *path, const char *fstype, int flags, 
     return a20_vfs_mount_dispatch(&g_vfs_mount_dispatch_ops, dev, path, fstype, flags, data);
 }
 
+static int mount_bc_publish(mount_t *mnt, const char *path, int type,
+                            const char *dev, const char *fstype,
+                            const char *opts, int flags, vnode_t *root,
+                            bcache_t *bc, bool take_root_ref)
+{
+    mount_fill_strings(mnt, path, dev, fstype, opts);
+    mnt->type = type;
+    mnt->flags = flags;
+    mnt->root = root;
+    mnt->fs_data = bc;
+    root->mnt = mnt;
+    if (take_root_ref)
+        vnode_get(root);
+    klog_event(KLOG_DEBUG, "VFS", "Mounted %s at %s\n", fstype, path);
+    vfs_mount_link_tree(mnt);
+    mount_invalidate_mountpoint(mnt);
+    return 0;
+}
+
 static int mount_bc_named(const char *dev, const char *path, const char *fstype,
                           bcache_t *bc, int flags, const char *data) {
-    if (strcmp(fstype, "fat32") == 0 || strcmp(fstype, "vfat") == 0) {
-        if (!bc) {
-            klog_event(KLOG_DEBUG, "VFS", "No bcache for FAT32 mount\n");
-            return -ENODEV;
-        }
-
-        mount_t *mnt = vfs_mount_alloc();
-        if (!mnt) return -ENOMEM;
-        vnode_t *root = fat32_mount(bc);
-        if (!root) {
-            vfs_mount_remove(mnt);
-            return -EIO;
-        }
-
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-        mnt->type  = FS_TYPE_FAT32;
-        strncpy(mnt->dev, "/dev/vda", sizeof(mnt->dev) - 1);
-        strncpy(mnt->fstype, "vfat", sizeof(mnt->fstype) - 1);
-        strncpy(mnt->opts, (flags & VFS_MOUNT_RDONLY) ? "ro" :
-                "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,errors=remount-ro", sizeof(mnt->opts) - 1);
-        mnt->flags = flags;
-        mnt->root  = root;
-        mnt->fs_data = bc;
-
-        root->mnt = mnt;
-        vnode_get(root);  /* mount holds a persistent reference */
-
-        klog_event(KLOG_DEBUG, "VFS", "Mounted FAT32 at %s\n", path);
-        vfs_mount_link_tree(mnt);
-        mount_invalidate_mountpoint(mnt);
-        return 0;
-    }
-
     if (strcmp(fstype, "btrfs") == 0) {
         if (!bc || !bc->dev) return -ENODEV;
         mount_t *mnt = vfs_mount_alloc();
@@ -350,163 +325,64 @@ static int mount_bc_named(const char *dev, const char *path, const char *fstype,
             vfs_mount_remove(mnt);
             return rc;
         }
-        strncpy(mnt->path, path, sizeof(mnt->path) - 1);
-        mnt->type = FS_TYPE_BTRFS;
-        strcpy(mnt->fstype, "btrfs");
-        snprintf(mnt->opts, sizeof(mnt->opts), "%s,subvolid=%llu",
+        char opts[64];
+        snprintf(opts, sizeof(opts), "%s,subvolid=%llu",
                  (flags & VFS_MOUNT_RDONLY) ? "ro" : "rw",
                  (unsigned long long)btrfs_subvol_id(root));
-        strncpy(mnt->dev, btrfs_mount_source(root, dev), sizeof(mnt->dev) - 1);
-        mnt->flags = flags;
-        mnt->root = root;  /* the filesystem owns the current set of member caches */
-        root->mnt = mnt;
-        vfs_mount_link_tree(mnt);
-        mount_invalidate_mountpoint(mnt);
-        return 0;
+        return mount_bc_publish(mnt, path, FS_TYPE_BTRFS,
+                                btrfs_mount_source(root, dev), "btrfs", opts,
+                                flags, root, NULL, false);
     }
 
-    if (strcmp(fstype, "ntfs") == 0) {
-        if (!bc) {
-            klog_event(KLOG_DEBUG, "VFS", "No bcache for NTFS mount\n");
-            return -ENODEV;
-        }
-
-        mount_t *mnt = vfs_mount_alloc();
-        if (!mnt) return -ENOMEM;
-        vnode_t *root = ntfs_mount(bc);
-        if (!root) {
-            vfs_mount_remove(mnt);
-            return -EIO;
-        }
-
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-        mnt->type  = FS_TYPE_NTFS;
-        strncpy(mnt->dev, "/dev/vda", sizeof(mnt->dev) - 1);
-        strncpy(mnt->fstype, "ntfs", sizeof(mnt->fstype) - 1);
-        strncpy(mnt->opts, (flags & VFS_MOUNT_RDONLY) ? "ro" : "rw",
-                sizeof(mnt->opts) - 1);
-        mnt->flags = flags;
-        mnt->root  = root;
-        mnt->fs_data = bc;
-
-        root->mnt = mnt;
-        vnode_get(root);  /* mount holds a persistent reference */
-
-        klog_event(KLOG_DEBUG, "VFS", "Mounted NTFS at %s\n", path);
-        vfs_mount_link_tree(mnt);
-        mount_invalidate_mountpoint(mnt);
-        return 0;
-    }
-
-    if (strcmp(fstype, "ext4") == 0) {
-        if (!bc) {
-            klog_event(KLOG_DEBUG, "VFS", "No bcache for ext4 mount\n");
-            return -ENODEV;
-        }
+    int type = 0;
+    const char *mdev = "/dev/vda", *mfs = fstype, *opts = NULL;
+    vnode_t *root = NULL;
+    if (strcmp(fstype, "fat32") == 0 || strcmp(fstype, "vfat") == 0) {
+        if (!bc) return -ENODEV;
+        type = FS_TYPE_FAT32;
+        mfs = "vfat";
+        opts = (flags & VFS_MOUNT_RDONLY) ? "ro" :
+            "rw,relatime,fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,errors=remount-ro";
+    } else if (strcmp(fstype, "ntfs") == 0) {
+        if (!bc) return -ENODEV;
+        type = FS_TYPE_NTFS;
+        opts = (flags & VFS_MOUNT_RDONLY) ? "ro" : "rw";
+    } else if (strcmp(fstype, "ext4") == 0) {
+        if (!bc) return -ENODEV;
         int opt_ret = ext4_validate_mount_options(data);
-        if (opt_ret < 0)
-            return opt_ret;
-        if (uxfs_block_device_owned(bc->dev))
-            return -EBUSY;
-
-        mount_t *mnt = vfs_mount_alloc();
-        if (!mnt) return -ENOMEM;
-        vnode_t *root = ext4_mount_flags(bc, flags);
-        if (!root) {
-            vfs_mount_remove(mnt);
-            return -EIO;
-        }
-
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-        mnt->type  = FS_TYPE_EXT4;
-        strncpy(mnt->dev, "/dev/vda", sizeof(mnt->dev) - 1);
-        strncpy(mnt->fstype, "ext4", sizeof(mnt->fstype) - 1);
-        strncpy(mnt->opts, (flags & VFS_MOUNT_RDONLY) ? "ro,relatime" :
-                "rw,relatime", sizeof(mnt->opts) - 1);
-        mnt->flags = flags;
-        mnt->root  = root;
-        mnt->fs_data = bc;
-
-        root->mnt = mnt;
-        vnode_get(root);  /* mount holds a persistent reference */
-
-        klog_event(KLOG_DEBUG, "VFS", "Mounted ext4 at %s\n", path);
-        vfs_mount_link_tree(mnt);
-        mount_invalidate_mountpoint(mnt);
-        return 0;
+        if (opt_ret < 0) return opt_ret;
+        if (uxfs_block_device_owned(bc->dev)) return -EBUSY;
+        type = FS_TYPE_EXT4;
+        opts = (flags & VFS_MOUNT_RDONLY) ? "ro,relatime" : "rw,relatime";
+    } else if (strcmp(fstype, "littlefs") == 0) {
+        if (!bc) return -ENODEV;
+        type = FS_TYPE_LITTLEFS;
+        opts = (flags & VFS_MOUNT_RDONLY) ? "ro,relatime" : "rw,relatime";
+    } else if (strcmp(fstype, "isofs") == 0 || strcmp(fstype, "iso9660") == 0) {
+        if (!bc) return -ENODEV;
+        type = FS_TYPE_ISOFS;
+        mdev = "/dev/cdrom";
+        mfs = "iso9660";
+        opts = "ro";
+        flags = 1;
+    } else {
+        klog_event(KLOG_DEBUG, "VFS", "Unknown fstype: %s\n", fstype);
+        return -EINVAL;
     }
 
-    if (strcmp(fstype, "littlefs") == 0) {
-        if (!bc) {
-            klog_event(KLOG_DEBUG, "VFS", "No bcache for littlefs mount\n");
-            return -ENODEV;
-        }
-
-        mount_t *mnt = vfs_mount_alloc();
-        if (!mnt) return -ENOMEM;
-        vnode_t *root = littlefs_mount(bc);
-        if (!root) {
-            vfs_mount_remove(mnt);
-            return -EIO;
-        }
-
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-        mnt->type  = FS_TYPE_LITTLEFS;
-        strncpy(mnt->dev, "/dev/vda", sizeof(mnt->dev) - 1);
-        strncpy(mnt->fstype, "littlefs", sizeof(mnt->fstype) - 1);
-        strncpy(mnt->opts, (flags & VFS_MOUNT_RDONLY) ? "ro,relatime" :
-                "rw,relatime", sizeof(mnt->opts) - 1);
-        mnt->flags = flags;
-        mnt->root  = root;
-        mnt->fs_data = bc;
-
-        root->mnt = mnt;
-        vnode_get(root);  /* mount holds a persistent reference */
-
-        klog_event(KLOG_DEBUG, "VFS", "Mounted littlefs at %s\n", path);
-        vfs_mount_link_tree(mnt);
-        mount_invalidate_mountpoint(mnt);
-        return 0;
+    mount_t *mnt = vfs_mount_alloc();
+    if (!mnt) return -ENOMEM;
+    if (type == FS_TYPE_FAT32) root = fat32_mount(bc);
+    else if (type == FS_TYPE_NTFS) root = ntfs_mount(bc);
+    else if (type == FS_TYPE_EXT4) root = ext4_mount_flags(bc, flags);
+    else if (type == FS_TYPE_LITTLEFS) root = littlefs_mount(bc);
+    else root = isofs_mount(bc);
+    if (!root) {
+        vfs_mount_remove(mnt);
+        return -EIO;
     }
-
-    if (strcmp(fstype, "isofs") == 0 || strcmp(fstype, "iso9660") == 0) {
-        if (!bc) {
-            klog_event(KLOG_DEBUG, "VFS", "No bcache for isofs mount\n");
-            return -ENODEV;
-        }
-
-        mount_t *mnt = vfs_mount_alloc();
-        if (!mnt) return -ENOMEM;
-        vnode_t *root = isofs_mount(bc);
-        if (!root) {
-            vfs_mount_remove(mnt);
-            return -EIO;
-        }
-
-        strncpy(mnt->path, path, MAX_PATH_LEN - 1);
-        mnt->path[MAX_PATH_LEN - 1] = '\0';
-        mnt->type  = FS_TYPE_ISOFS;
-        strncpy(mnt->dev, "/dev/cdrom", sizeof(mnt->dev) - 1);
-        strncpy(mnt->fstype, "iso9660", sizeof(mnt->fstype) - 1);
-        strncpy(mnt->opts, "ro", sizeof(mnt->opts) - 1);
-        mnt->flags = 1;               /* read-only */
-        mnt->root  = root;
-        mnt->fs_data = bc;
-
-        root->mnt = mnt;
-        vnode_get(root);  /* mount holds a persistent reference */
-
-        klog_event(KLOG_DEBUG, "VFS", "Mounted iso9660 at %s\n", path);
-        vfs_mount_link_tree(mnt);
-        mount_invalidate_mountpoint(mnt);
-        return 0;
-    }
-
-    klog_event(KLOG_DEBUG, "VFS", "Unknown fstype: %s\n", fstype);
-    return -EINVAL;
+    return mount_bc_publish(mnt, path, type, mdev, mfs, opts, flags, root, bc,
+                            true);
 }
 
 int vfs_mount_bc_flags(const char *path, const char *fstype, bcache_t *bc,

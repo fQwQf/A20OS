@@ -236,22 +236,25 @@ static int linux_vfile_uses_shared_offset(vfile_t *vf)
     return 1;
 }
 
-static int o_direct_check(vfile_t *vf, const char *buf, size_t count)
+static int o_direct_check_at(vfile_t *vf, const char *buf, size_t count,
+                             uint64_t off)
 {
     if (!vf || !(vf->flags & O_DIRECT))
         return 0;
     if (vf->vnode) {
         uint32_t mode = vf->vnode->mode;
-        if (!((mode & S_IFMT) == S_IFREG || (mode & S_IFMT) == S_IFBLK)) {
+        if (!((mode & S_IFMT) == S_IFREG || (mode & S_IFMT) == S_IFBLK))
             return 0;
-        }
     }
-    int align = 512;
-    if ((uintptr_t)buf & (align - 1) || (count & (align - 1)))
-        return -EINVAL;
-    if (vf->offset & (align - 1))
+    const size_t mask = 511;
+    if (((uintptr_t)buf | count | off) & mask)
         return -EINVAL;
     return 0;
+}
+
+static int o_direct_check(vfile_t *vf, const char *buf, size_t count)
+{
+    return vf ? o_direct_check_at(vf, buf, count, vf->offset) : 0;
 }
 
 static int linux_io_get_file(int fd, size_t count, int write, vfile_t **file)
@@ -310,231 +313,172 @@ int64_t sys_write(int fd, const char *buf, size_t count) {
     return r;
 }
 
-int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
+static int linux_pio_prepare(int fd, const char *buf, size_t count,
+                             int64_t off, int write, vfile_t **out_vf)
+{
     if ((int64_t)(long)off != off) return -EOVERFLOW;
     if (!buf) return -EFAULT;
     if (count == 0) return 0;
     if (off < 0) return -EINVAL;
     vfile_t *vf;
-    int ret = linux_io_get_file(fd, count, 0, &vf);
-    if (ret)
-        return ret;
+    int ret = linux_io_get_file(fd, count, write, &vf);
+    if (ret) return ret;
     if (!vf->ops || !vf->ops->lseek) {
         vfs_put_file(vf);
         return -ESPIPE;
     }
-    if (vf && (vf->flags & O_DIRECT)) {
-        int is_reg_or_blk = 1;
-        if (vf->vnode) {
-            uint32_t mode = vf->vnode->mode;
-            if (!((mode & S_IFMT) == S_IFREG || (mode & S_IFMT) == S_IFBLK)) {
-                is_reg_or_blk = 0;
+    ret = o_direct_check_at(vf, buf, count, (uint64_t)off);
+    if (ret < 0) {
+        vfs_put_file(vf);
+        return ret;
+    }
+    *out_vf = vf;
+    return 1;
+}
+
+static int64_t linux_pio_seek_run(vfile_t *vf, char *buf, size_t count,
+                                  int64_t off, int write)
+{
+    mutex_lock(&vf->offset_lock);
+    long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
+    int64_t total = saved;
+    if (saved >= 0) {
+        long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
+        if (seek_r < 0) {
+            total = seek_r;
+        } else {
+            if (write) {
+                int saved_flags = vf->flags;
+                vf->flags &= ~O_APPEND;
+                total = write_from_user(vf, buf, count, 1, false);
+                vf->flags = saved_flags;
+            } else {
+                total = read_into_user(vf, buf, count, 1, NULL);
             }
-        }
-        if (is_reg_or_blk) {
-            int align = 512;
-            if ((uintptr_t)buf & (align - 1) || (count & (align - 1)) ||
-                (off < 0) || ((long)off & (align - 1))) {
-                vfs_put_file(vf);
-                return -EINVAL;
-            }
+            long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
+            if (restore_r < 0 && total >= 0)
+                total = restore_r;
         }
     }
+    mutex_unlock(&vf->offset_lock);
+    vfs_put_file(vf);
+    return total;
+}
 
+int64_t sys_pread64(int fd, char *buf, size_t count, int64_t off) {
+    vfile_t *vf = NULL;
+    int prep = linux_pio_prepare(fd, buf, count, off, 0, &vf);
+    if (prep <= 0) return prep;
     if (vfs_pread_uses_page_cache(vf)) {
         size_t position = (size_t)off;
         int64_t result = read_into_user(vf, buf, count, 0, &position);
         vfs_put_file(vf);
         return result;
     }
-    mutex_lock(&vf->offset_lock);
-    long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
-    if (saved < 0) {
-        mutex_unlock(&vf->offset_lock);
-        vfs_put_file(vf);
-        return saved;
-    }
-    long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
-    if (seek_r < 0) {
-        mutex_unlock(&vf->offset_lock);
-        vfs_put_file(vf);
-        return seek_r;
-    }
-    int64_t total = read_into_user(vf, buf, count, 1, NULL);
-    long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
-    mutex_unlock(&vf->offset_lock);
-    vfs_put_file(vf);
-    if (restore_r < 0 && total >= 0)
-        return restore_r;
-    return total;
+    return linux_pio_seek_run(vf, buf, count, off, 0);
 }
 
 int64_t sys_pwrite64(int fd, char *buf, size_t count, int64_t off) {
-    if ((int64_t)(long)off != off) return -EOVERFLOW;
-    if (!buf) return -EFAULT;
-    if (count == 0) return 0;
-    if (off < 0) return -EINVAL;
-    vfile_t *vf;
-    int ret = linux_io_get_file(fd, count, 1, &vf);
-    if (ret)
-        return ret;
-    if (!vf->ops || !vf->ops->lseek) {
-        vfs_put_file(vf);
-        return -ESPIPE;
-    }
-    if (vf && (vf->flags & O_DIRECT)) {
-        int is_reg_or_blk = 1;
-        if (vf->vnode) {
-            uint32_t mode = vf->vnode->mode;
-            if (!((mode & S_IFMT) == S_IFREG || (mode & S_IFMT) == S_IFBLK)) {
-                is_reg_or_blk = 0;
-            }
-        }
-        if (is_reg_or_blk) {
-            int align = 512;
-            if ((uintptr_t)buf & (align - 1) || (count & (align - 1)) ||
-                (off < 0) || ((long)off & (align - 1))) {
-                vfs_put_file(vf);
-                return -EINVAL;
-            }
-        }
-    }
+    vfile_t *vf = NULL;
+    int prep = linux_pio_prepare(fd, buf, count, off, 1, &vf);
+    if (prep <= 0) return prep;
+    return linux_pio_seek_run(vf, buf, count, off, 1);
+}
 
-    mutex_lock(&vf->offset_lock);
-    long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
-    if (saved < 0) {
-        mutex_unlock(&vf->offset_lock);
-        vfs_put_file(vf);
-        return saved;
+struct linux_iovec { char *base; size_t len; };
+
+static int linux_iov_mediate(int gfd, const void *iov, int iovcnt, int write)
+{
+    if (!env_active(proc_current()))
+        return 0;
+    /* Conservative data-budget pre-charge: sum all segment lengths
+     * so denial fires before any partial transfer. */
+    size_t want = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        struct linux_iovec seg;
+        if (copy_from_user(&seg, (const char *)iov + (size_t)i * sizeof(seg),
+                           sizeof(seg)) < 0)
+            return -EFAULT;
+        want += seg.len;
     }
-    long seek_r = vf->ops->lseek(vf, off, SEEK_SET);
-    if (seek_r < 0) {
-        mutex_unlock(&vf->offset_lock);
-        vfs_put_file(vf);
-        return seek_r;
+    return env_mediate_use_dir(gfd, want, write);
+}
+
+/* writev is ONE write operation, not one per segment (TUN/datagram sockets
+ * depend on single-packet delivery). Returns >=0 or negative error if handled;
+ * returns 1 via *fell_back when the segmented path should run instead. */
+static int64_t sys_writev_coalesced(vfile_t *vf, const void *iov, int iovcnt,
+                                    int lock_offset, int *fell_back)
+{
+    size_t total_len = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        struct linux_iovec v;
+        if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(v),
+                           sizeof(v)) < 0)
+            return -EFAULT;
+        if (!v.base || v.len == 0)
+            continue;
+        if (v.len > (size_t)-1 - total_len)
+            return -EINVAL;
+        total_len += v.len;
     }
-    int saved_flags = vf->flags;
-    vf->flags &= ~O_APPEND;
-    int64_t total = write_from_user(vf, buf, count, 1, false);
-    vf->flags = saved_flags;
-    long restore_r = vf->ops->lseek(vf, saved, SEEK_SET);
-    mutex_unlock(&vf->offset_lock);
-    vfs_put_file(vf);
-    if (restore_r < 0 && total >= 0)
-        return restore_r;
-    return total;
+    const char *src = "";
+    if (total_len > 0) {
+        if (total_len > (1u << 20)) {
+            *fell_back = 1;
+            return 0;
+        }
+        char *kbuf = proc_scratch_buffer(total_len);
+        if (!kbuf) {
+            *fell_back = 1;
+            return 0;
+        }
+        size_t off = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            struct linux_iovec v;
+            if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(v),
+                               sizeof(v)) < 0)
+                return -EFAULT;
+            if (!v.base || v.len == 0)
+                continue;
+            if (copy_from_user(kbuf + off, v.base, v.len) < 0)
+                return -EFAULT;
+            off += v.len;
+        }
+        src = kbuf;
+    }
+    if (lock_offset) mutex_lock(&vf->offset_lock);
+    int64_t r = vfs_write_file(vf, src, total_len);
+    if (lock_offset) mutex_unlock(&vf->offset_lock);
+    return r;
 }
 
 int64_t sys_writev(int fd, const void *iov, int iovcnt) {
     if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
     int64_t gfd = fdtable_get_current(fd);
     if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        /* Conservative data-budget pre-charge: sum all segment lengths
-         * so denial fires before any partial transfer. */
-        size_t want = 0;
-        struct { const char *base; size_t len; } seg;
-        for (int i = 0; i < iovcnt; i++) {
-            if (copy_from_user(&seg,
-                    (const char *)iov + (size_t)i * sizeof(seg),
-                    sizeof(seg)) < 0)
-                return -EFAULT;
-            want += seg.len;
-        }
-        int mr = env_mediate_use_dir((int)gfd, want, 1);
-        if (mr) return mr;
-    }
+    int mr = linux_iov_mediate((int)gfd, iov, iovcnt, 1);
+    if (mr) return mr;
     vfile_t *vf = vfs_get_file_ref((int)gfd);
-    if (!vf)
-        return -EBADF;
-    struct iovec { char *base; size_t len; };
+    if (!vf) return -EBADF;
     int lock_offset = linux_vfile_uses_shared_offset(vf);
 
-    /* writev is ONE write operation, not one per segment.  Devices depend on
-     * it: TUN delivers exactly one packet per write, and wireguard-go submits
-     * a packet as writev([virtio_net_hdr, packet]).  Issuing the header and
-     * the packet as two writes made the driver see a zero-length packet
-     * followed by an IP packet whose first ten bytes were then parsed as a
-     * virtio header -- rejected with EINVAL, so no packet ever entered the
-     * tunnel.  Datagram sockets have the same rule: one sendmsg is one
-     * datagram.
-     *
-     * Pipes keep the segment-by-segment path below (it carries their partial
-     * write and PIPE_BUF atomicity handling), and O_DIRECT files are left
-     * alone because a coalesced kernel buffer would break their alignment. */
     if (!vfs_is_pipe_vfile(vf) && !(vf->flags & O_DIRECT)) {
-        size_t total_len = 0;
-        int bad = 0;
-        for (int i = 0; i < iovcnt; i++) {
-            struct iovec v;
-            if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(v),
-                               sizeof(v)) < 0) {
-                vfs_put_file_ref((int)gfd, vf);
-                return -EFAULT;
-            }
-            if (!v.base || v.len == 0)
-                continue;
-            if (v.len > (size_t)-1 - total_len) {
-                bad = 1;
-                break;
-            }
-            total_len += v.len;
-        }
-        if (bad) {
-            vfs_put_file_ref((int)gfd, vf);
-            return -EINVAL;
-        }
-        if (total_len == 0) {
-            /* Same zero-length semantics as write(2): still reaches the file,
-             * which is how TUN reports carrier state. */
-            if (lock_offset)
-                mutex_lock(&vf->offset_lock);
-            int64_t r = vfs_write_file(vf, "", 0);
-            if (lock_offset)
-                mutex_unlock(&vf->offset_lock);
+        int fell_back = 0;
+        int64_t r = sys_writev_coalesced(vf, iov, iovcnt, lock_offset, &fell_back);
+        if (!fell_back) {
             vfs_put_file_ref((int)gfd, vf);
             return r;
-        }
-        /* 1 MiB covers any device write; larger writes fall through to the
-         * segmented path (regular files tolerate that; Linux never requires
-         * cross-segment atomicity there). */
-        if (total_len <= (1u << 20)) {
-            char *kbuf = proc_scratch_buffer(total_len);
-            if (kbuf) {
-                size_t off = 0;
-                for (int i = 0; i < iovcnt; i++) {
-                    struct iovec v;
-                    if (copy_from_user(&v,
-                            (const char *)iov + (size_t)i * sizeof(v),
-                            sizeof(v)) < 0) {
-                        vfs_put_file_ref((int)gfd, vf);
-                        return -EFAULT;
-                    }
-                    if (!v.base || v.len == 0)
-                        continue;
-                    if (copy_from_user(kbuf + off, v.base, v.len) < 0) {
-                        vfs_put_file_ref((int)gfd, vf);
-                        return -EFAULT;
-                    }
-                    off += v.len;
-                }
-                if (lock_offset)
-                    mutex_lock(&vf->offset_lock);
-                int64_t r = vfs_write_file(vf, kbuf, total_len);
-                if (lock_offset)
-                    mutex_unlock(&vf->offset_lock);
-                vfs_put_file_ref((int)gfd, vf);
-                return r;
-            }
         }
     }
 
     int64_t total = 0;
-    if (lock_offset)
-        mutex_lock(&vf->offset_lock);
+    if (lock_offset) mutex_lock(&vf->offset_lock);
     for (int i = 0; i < iovcnt; i++) {
-        struct iovec v;
-        if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(struct iovec), sizeof(v)) < 0) { total = -EFAULT; break; }
+        struct linux_iovec v;
+        if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(v), sizeof(v)) < 0) {
+            total = -EFAULT; break;
+        }
         if (!v.base || v.len == 0) continue;
         int ar = o_direct_check(vf, v.base, v.len);
         if (ar < 0) { total = ar; break; }
@@ -543,8 +487,7 @@ int64_t sys_writev(int fd, const void *iov, int iovcnt) {
         total += n;
         if ((size_t)n < v.len) break;
     }
-    if (lock_offset)
-        mutex_unlock(&vf->offset_lock);
+    if (lock_offset) mutex_unlock(&vf->offset_lock);
     vfs_put_file_ref((int)gfd, vf);
     return total;
 }
@@ -553,30 +496,17 @@ int64_t sys_readv(int fd, const void *iov, int iovcnt) {
     if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
     int64_t gfd = fdtable_get_current(fd);
     if (gfd < 0) return gfd;
-    if (env_active(proc_current())) {
-        /* Conservative pre-charge matching writev: sum all segment
-         * lengths so denial fires before any partial transfer. */
-        size_t want = 0;
-        struct { const char *base; size_t len; } seg;
-        for (int i = 0; i < iovcnt; i++) {
-            if (copy_from_user(&seg,
-                    (const char *)iov + (size_t)i * sizeof(seg),
-                    sizeof(seg)) < 0)
-                return -EFAULT;
-            want += seg.len;
-        }
-        int mr = env_mediate_use_dir((int)gfd, want, 0);
-        if (mr) return mr;
-    }
+    int mr = linux_iov_mediate((int)gfd, iov, iovcnt, 0);
+    if (mr) return mr;
     vfile_t *vf = vfs_get_file_ref((int)gfd);
-    struct iovec { char *base; size_t len; };
     int64_t total = 0;
     int lock_offset = linux_vfile_uses_shared_offset(vf);
-    if (lock_offset)
-        mutex_lock(&vf->offset_lock);
+    if (lock_offset) mutex_lock(&vf->offset_lock);
     for (int i = 0; i < iovcnt; i++) {
-        struct iovec v;
-        if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(struct iovec), sizeof(v)) < 0) { total = -EFAULT; break; }
+        struct linux_iovec v;
+        if (copy_from_user(&v, (const char *)iov + (size_t)i * sizeof(v), sizeof(v)) < 0) {
+            total = -EFAULT; break;
+        }
         if (!v.base || v.len == 0) continue;
         int ar = o_direct_check(vf, v.base, v.len);
         if (ar < 0) { total = ar; break; }
@@ -585,8 +515,7 @@ int64_t sys_readv(int fd, const void *iov, int iovcnt) {
         total += n;
         if ((size_t)n < v.len) break;
     }
-    if (lock_offset)
-        mutex_unlock(&vf->offset_lock);
+    if (lock_offset) mutex_unlock(&vf->offset_lock);
     vfs_put_file_ref((int)gfd, vf);
     return total;
 }
@@ -1096,36 +1025,19 @@ int64_t sys_pselect6(int nfds, void *readfds, void *writefds,
     uint64_t saved_blocked = 0;
     if (sigmask) {
         /* pselect6's signal descriptor is two native-width words even on
-         * time64 ABIs. RV32 supplies an eight-byte {pointer, size_t}, not
-         * sixteen bytes; reading uint64_t words consumed adjacent memory. */
+         * time64 ABIs. RV32 supplies an eight-byte {pointer, size_t}. */
         uintptr_t data[2];
         if (copy_from_user(data, sigmask, sizeof(data)) < 0) return -EFAULT;
         if (data[0] && data[1] != sizeof(uint64_t)) return -EINVAL;
-        if (data[0]) {
-            uint64_t user_mask = 0;
-            if (copy_from_user(&user_mask, (void *)(uintptr_t)data[0], sizeof(user_mask)) < 0)
-                return -EFAULT;
-            if (!t->signals) return -EINVAL;
-            saved_ss = (signal_state_t *)t->signals;
-            int mask_ret = signal_task_set_temporary_mask(
-                t, signal_mask_from_user(user_mask), &saved_blocked);
-            if (mask_ret < 0)
-                return mask_ret;
-        }
+        int mask_ret = linux_poll_apply_sigmask(t, (void *)data[0],
+                                                &saved_ss, &saved_blocked);
+        if (mask_ret < 0) return mask_ret;
     }
-#define PSELECT_RETURN(v) do { \
-    if (saved_ss) signal_task_restore_mask(t, saved_blocked); \
-    return (v); \
-} while (0)
-#define PSELECT_SIGNAL_RETURN(v) do { \
-    if (saved_ss) signal_task_defer_mask_restore(t, saved_blocked); \
-    return (v); \
-} while (0)
     int result = linux_select_wait(t, nfds, readfds, writefds, exceptfds,
                                    deadline, timeout != NULL);
     if (result == -EINTR)
-        PSELECT_SIGNAL_RETURN(-EINTR);
-    PSELECT_RETURN(result);
-#undef PSELECT_RETURN
-#undef PSELECT_SIGNAL_RETURN
+        linux_poll_defer_sigmask_restore(t, saved_ss, saved_blocked);
+    else
+        linux_poll_restore_sigmask(t, saved_ss, saved_blocked);
+    return result;
 }
