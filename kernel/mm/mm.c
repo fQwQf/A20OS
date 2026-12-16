@@ -877,38 +877,35 @@ int pt_unmap_leaf(mm_struct_t *mm, vaddr_t va, paddr_t *pa_out,
  * Everything the scalar path treats specially -- swap entries, huge leaves,
  * absent slots, absent upper subtrees -- ends the run and is left for the
  * caller's per-page fallback, so per-page semantics never change. */
-static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
-                             paddr_t *pa_out, void **owner_out, pfn_t *frames) {
-    if (!mm || !mm->pgdir || max_pages <= 0) return 0;
-    pt_root_t *pgdir = mm->pgdir;
-    pte_t *path[ARCH_PT_ROOT_LEVEL + 1];
-    int idx_path[ARCH_PT_ROOT_LEVEL + 1];
+static int pt_unmap_walk_l0(pt_root_t *pgdir, vaddr_t va,
+                            pte_t *path[ARCH_PT_ROOT_LEVEL + 1],
+                            int idx_path[ARCH_PT_ROOT_LEVEL + 1])
+{
     pte_t *table = pgdir;
-
     path[ARCH_PT_ROOT_LEVEL] = pgdir;
     for (int level = ARCH_PT_ROOT_LEVEL; level >= 0; level--) {
         int idx = arch_pt_vpn(va, level);
         idx_path[level] = idx;
-        pte_t *pte = &table[idx];
-        pte_t entry = *pte;
+        pte_t entry = table[idx];
 #ifdef CONFIG_SWAP
-        if (pte_is_swap(entry))
-            return 0;
+        if (pte_is_swap(entry)) return 0;
 #endif
-        if (!(entry & PTE_V))
-            return 0;
-        if (arch_pte_is_leaf(entry)) {
-            /* Only base-page runs; huge leaves fall back to the scalar path
-             * (free_vma_pages demotes straddlers there). */
-            if (level != 0)
-                return 0;
-            break;
-        }
-        if (level == 0)
-            return 0;
+        if (!(entry & PTE_V)) return 0;
+        if (arch_pte_is_leaf(entry)) return level == 0;
+        if (level == 0) return 0;
         table = arch_pte_to_ptr(entry);
         path[level - 1] = table;
     }
+    return 0;
+}
+
+static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
+                             paddr_t *pa_out, void **owner_out, pfn_t *frames) {
+    if (!mm || !mm->pgdir || max_pages <= 0) return 0;
+    pte_t *path[ARCH_PT_ROOT_LEVEL + 1];
+    int idx_path[ARCH_PT_ROOT_LEVEL + 1];
+    if (!pt_unmap_walk_l0(mm->pgdir, va, path, idx_path))
+        return 0;
 
     int entries = arch_pt_level_entries(0);
     int first = idx_path[0];
@@ -920,11 +917,9 @@ static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
         pte_t *pte = &path[0][first + i];
         pte_t entry = *pte;
 #ifdef CONFIG_SWAP
-        if (pte_is_swap(entry))
-            break;
+        if (pte_is_swap(entry)) break;
 #endif
-        if (!(entry & PTE_V) || !arch_pte_is_leaf(entry))
-            break;
+        if (!(entry & PTE_V) || !arch_pte_is_leaf(entry)) break;
         paddr_t pa = arch_pte_addr(entry);
         if (frames) {
             pfn_t pfn = phys_to_pfn(pa);
@@ -941,18 +936,12 @@ static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
         mm_pt_note_absent(path[0], 0, first + i);
     }
     mm_pt_node_unlock(path[0]);
-    if (!count)
-        return 0;
+    if (!count) return 0;
 
-    /* The run emptied its slots; cascade absent upper nodes exactly like the
-     * per-page path, once for the whole run. */
     for (int l = 0; l < ARCH_PT_ROOT_LEVEL; l++) {
-        pte_t *child = path[l];
-        pte_t *parent = path[l + 1];
-        if (!pt_try_detach_empty_child(mm, parent, l + 1, idx_path[l + 1],
-                                       child, l,
-                                       (l == 0) ? (first + count - 1)
-                                                : idx_path[l]))
+        if (!pt_try_detach_empty_child(mm, path[l + 1], l + 1, idx_path[l + 1],
+                                       path[l], l,
+                                       (l == 0) ? (first + count - 1) : idx_path[l]))
             break;
     }
     return count;
@@ -1262,34 +1251,20 @@ static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
 /* Rust owns the page-at-a-time copy loop. These narrow C operations retain
  * page-table/VMA policy and the existing fault resolver. A successful access
  * leaves this exact mm locked; retry requests are always returned unlocked. */
+static inline size_t usercopy_page_chunk(uint64_t user_va)
+{
+    size_t page_chunk = PAGE_SIZE - (user_va & (PAGE_SIZE - 1));
+    size_t user_chunk = (size_t)(USER_VA_LIMIT - user_va);
+    return page_chunk < user_chunk ? page_chunk : user_chunk;
+}
+
 int a20_usercopy_page_access(task_t *t, mm_struct_t *mm, uintptr_t address,
                              int write, void **kernel_address, size_t *chunk,
                              uint64_t *irq_flags, unsigned *preempt_before,
                              unsigned *shared_write_guard_out)
 {
-#ifdef CONFIG_NOMMU
     if (!t || !mm || !kernel_address || !chunk || !irq_flags || !preempt_before ||
-        !shared_write_guard_out ||
-        (write != 0 && write != 1))
-        return -EFAULT;
-    uint64_t user_va = (uint64_t)(vaddr_t)address;
-    if (!user_range_ok(user_va, 1))
-        return -EFAULT;
-    /* NOMMU user addresses are identity-mapped. There is no page-table lock
-     * or demand-fault path; the Rust loop still advances one page at a time
-     * through this adapter so it shares the bounded-copy and string logic. */
-    *kernel_address = (void *)(uintptr_t)user_va;
-    size_t page_chunk = PAGE_SIZE - (user_va & (PAGE_SIZE - 1));
-    size_t user_chunk = (size_t)(USER_VA_LIMIT - user_va);
-    *chunk = page_chunk < user_chunk ? page_chunk : user_chunk;
-    *irq_flags = arch_irqs_enabled() ? 1 : 0;
-    *preempt_before = preempt_count();
-    *shared_write_guard_out = 0;
-    return 0;
-#else
-    if (!t || !mm || !kernel_address || !chunk || !irq_flags || !preempt_before ||
-        !shared_write_guard_out ||
-        (write != 0 && write != 1))
+        !shared_write_guard_out || (write != 0 && write != 1))
         return -EFAULT;
     uint64_t user_va = (uint64_t)(vaddr_t)address;
     if (!user_range_ok(user_va, 1))
@@ -1298,69 +1273,64 @@ int a20_usercopy_page_access(task_t *t, mm_struct_t *mm, uintptr_t address,
     unsigned original_preempt = preempt_count();
     *irq_flags = original_irq;
     *preempt_before = original_preempt;
+#ifdef CONFIG_NOMMU
+    *kernel_address = (void *)(uintptr_t)user_va;
+    *chunk = usercopy_page_chunk(user_va);
+    *shared_write_guard_out = 0;
+    return 0;
+#else
     unsigned shared_write_guard = 0;
-    uint64_t task_flags;
-
-    /* park_lock owns task->mm. Nest it before the address-space lock, then
-     * release it while the exact pinned mm stays locked for the copy. */
-retry_access:
-    task_flags = spin_lock_irqsave(&t->park_lock);
-    if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
-        spin_unlock_irqrestore(&t->park_lock, task_flags);
-        if (shared_write_guard)
-            mm_shared_write_leave();
+    for (;;) {
+        uint64_t task_flags = spin_lock_irqsave(&t->park_lock);
+        if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
+            spin_unlock_irqrestore(&t->park_lock, task_flags);
+            if (shared_write_guard) mm_shared_write_leave();
 #ifdef CONFIG_USER_COPY_TEST
-        if (arch_irqs_enabled() != (int)original_irq ||
-            preempt_count() != original_preempt)
-            panic("usercopy task-binding lock state");
+            if (arch_irqs_enabled() != (int)original_irq ||
+                preempt_count() != original_preempt)
+                panic("usercopy task-binding lock state");
 #endif
-        return -EFAULT;
-    }
-    /* Interrupts are already disabled by park_lock's irqsave. Acquire the
-     * nested MM lock without a second irqsave token, then hand the original
-     * token to the eventual page guard. Restoring task_flags here would enable
-     * interrupts while mm->lock is still held. */
-    spin_lock(&mm->lock);
-    spin_unlock(&t->park_lock);
-
-    pte_t *pte;
-    bool needs_gate;
-    int result = usercopy_resident_page_locked(mm, user_va, write,
-                                                mm_seg_find(mm, user_va), &pte,
-                                                kernel_address, &needs_gate, NULL);
-    if (result) {
-        spin_unlock_irqrestore(&mm->lock, task_flags);
-        if (shared_write_guard)
-            mm_shared_write_leave();
-#ifdef CONFIG_USER_COPY_TEST
-        if (arch_irqs_enabled() != (int)original_irq ||
-            preempt_count() != original_preempt)
-            panic("usercopy retry lock state");
-#endif
-        return result;
-    }
-    if (needs_gate && !shared_write_guard) {
-        spin_unlock_irqrestore(&mm->lock, task_flags);
-        if (mm_shared_write_enter_wait() < 0)
             return -EFAULT;
-        shared_write_guard = 1;
-        goto retry_access;
-    }
+        }
+        spin_lock(&mm->lock);
+        spin_unlock(&t->park_lock);
+
+        pte_t *pte;
+        bool needs_gate;
+        int result = usercopy_resident_page_locked(mm, user_va, write,
+                                                   mm_seg_find(mm, user_va), &pte,
+                                                   kernel_address, &needs_gate, NULL);
+        if (result) {
+            spin_unlock_irqrestore(&mm->lock, task_flags);
+            if (shared_write_guard) mm_shared_write_leave();
+#ifdef CONFIG_USER_COPY_TEST
+            if (arch_irqs_enabled() != (int)original_irq ||
+                preempt_count() != original_preempt)
+                panic("usercopy retry lock state");
+#endif
+            return result;
+        }
+        if (needs_gate && !shared_write_guard) {
+            spin_unlock_irqrestore(&mm->lock, task_flags);
+            if (mm_shared_write_enter_wait() < 0)
+                return -EFAULT;
+            shared_write_guard = 1;
+            continue;
+        }
 #ifdef CONFIG_USER_COPY_TEST
 #ifdef CONFIG_KERNEL_PREEMPT
-    if (arch_irqs_enabled() || preempt_count() != original_preempt + 1)
+        if (arch_irqs_enabled() || preempt_count() != original_preempt + 1)
 #else
-    if (arch_irqs_enabled() || preempt_count() != original_preempt)
+        if (arch_irqs_enabled() || preempt_count() != original_preempt)
 #endif
-        panic("usercopy page guard acquire state");
+            panic("usercopy page guard acquire state");
 #endif
-    size_t page_chunk = PAGE_SIZE - (user_va & (PAGE_SIZE - 1));
-    size_t user_chunk = (size_t)(USER_VA_LIMIT - user_va);
-    *chunk = page_chunk < user_chunk ? page_chunk : user_chunk;
-    *irq_flags = task_flags;
-    *pte |= PTE_A | (write ? PTE_D : 0);
-    *shared_write_guard_out = shared_write_guard;
-    return 0;
+        *chunk = usercopy_page_chunk(user_va);
+        *irq_flags = task_flags;
+        *pte |= PTE_A | (write ? PTE_D : 0);
+        *shared_write_guard_out = shared_write_guard;
+        return 0;
+    }
 #endif
 }
 

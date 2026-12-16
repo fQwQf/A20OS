@@ -151,39 +151,34 @@ static void pfa_hist_record(uint8_t op, uint64_t pfn, int order, uintptr_t ra)
 #endif
 }
 
-void pfa_hist_dump(void)
+static void pfa_hist_dump_range(const char *tag, unsigned start, unsigned n,
+                                int skip_zero)
 {
-    printf("[PFA HIST] wraps=%u pos=%u (oldest first)\n",
-           g_pfa_op_hist_wraps, g_pfa_op_hist_pos);
-    unsigned start = (g_pfa_op_hist_wraps || g_pfa_op_hist_pos >= 48)
-                     ? (g_pfa_op_hist_pos + PFA_OP_HIST_SZ - 48) % PFA_OP_HIST_SZ
-                     : 0;
-    for (unsigned i = 0; i < 48; i++) {
-        unsigned idx = (start + i) % PFA_OP_HIST_SZ;
-        const pfa_op_rec_t *r = &g_pfa_op_hist[idx];
-        if (r->pfn == 0 && r->order == 0 && r->op == 0 && idx != start)
+    printf("[%s] wraps=%u pos=%u (oldest first)\n",
+           tag, g_pfa_op_hist_wraps, g_pfa_op_hist_pos);
+    for (unsigned i = 0; i < n; i++) {
+        const pfa_op_rec_t *r = &g_pfa_op_hist[(start + i) % PFA_OP_HIST_SZ];
+        if (skip_zero && r->pfn == 0 && r->order == 0 && r->op == 0 &&
+            ((start + i) % PFA_OP_HIST_SZ) != start)
             continue;
-        printf("[PFA HIST %02u] %s pfn=%llu order=%u ra=%p\n",
-               i, r->op ? "FREE" : "ALLOC",
+        printf("[%s %03u] %s pfn=%llu order=%u ra=%p\n",
+               tag, i, r->op ? "FREE" : "ALLOC",
                (unsigned long long)r->pfn, r->order, (void *)r->ra);
     }
 }
 
-/* Full-history variant for the shutdown audit: the corruption typically
- * happened long before the audit runs, so the last-48 window misses it. */
+void pfa_hist_dump(void)
+{
+    unsigned start = (g_pfa_op_hist_wraps || g_pfa_op_hist_pos >= 48)
+                     ? (g_pfa_op_hist_pos + PFA_OP_HIST_SZ - 48) % PFA_OP_HIST_SZ : 0;
+    pfa_hist_dump_range("PFA HIST", start, 48, 1);
+}
+
 void pfa_hist_dump_all(void)
 {
-    printf("[PFA HISTALL] wraps=%u pos=%u (oldest first)\n",
-           g_pfa_op_hist_wraps, g_pfa_op_hist_pos);
     unsigned n = g_pfa_op_hist_wraps ? PFA_OP_HIST_SZ : g_pfa_op_hist_pos;
     unsigned start = g_pfa_op_hist_wraps ? g_pfa_op_hist_pos : 0;
-    for (unsigned i = 0; i < n; i++) {
-        unsigned idx = (start + i) % PFA_OP_HIST_SZ;
-        const pfa_op_rec_t *r = &g_pfa_op_hist[idx];
-        printf("[PFA HISTALL %03u] %s pfn=%llu order=%u ra=%p\n",
-               i, r->op ? "FREE" : "ALLOC",
-               (unsigned long long)r->pfn, r->order, (void *)r->ra);
-    }
+    pfa_hist_dump_range("PFA HISTALL", start, n, 0);
 }
 
 static const pfa_range_t *find_range_by_pa(paddr_t pa) {
