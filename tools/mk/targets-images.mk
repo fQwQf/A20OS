@@ -481,10 +481,13 @@ $(error WAIT_TIMER_HEAP_TEST_ARRAY_BOUNDS=1 requires WAIT_TIMER_HEAP_MAX=1)
 endif
 TIMER_HEAP_TEST_CFLAGS := -Wno-array-bounds
 endif
-BUILD_FLAGS_SIG := $(CC) $(CFLAGS) $(LDFLAGS) timer_heap_test_cflags=$(TIMER_HEAP_TEST_CFLAGS)
+BUILD_FLAGS_SIG := $(strip $(CC) $(CFLAGS) $(LDFLAGS) timer_heap_test_cflags=$(TIMER_HEAP_TEST_CFLAGS))
 BUILD_FLAGS_STAMP := $(BUILD_DIR)/.build-flags
 
+ifneq ($(strip $(file < $(BUILD_FLAGS_STAMP))),$(BUILD_FLAGS_SIG))
 $(BUILD_FLAGS_STAMP): FORCE
+endif
+$(BUILD_FLAGS_STAMP):
 	@$(PYTHON) tools/stamps.py build-flags \
 		--stamp "$@" \
 		--build-flags-sig '$(BUILD_FLAGS_SIG)'
@@ -615,7 +618,7 @@ $(BUILD_DIR)/external/littlefs/%.o: $(KERNEL_DIR)/external/littlefs/%.c $(BUILD_
 	@mkdir -p $(dir $@)
 	$(CC) -I$(KERNEL_DIR)/external/littlefs/compat $(CFLAGS) -fno-stack-protector -c $< -o $@
 
-$(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.S $(BUILD_FLAGS_STAMP) Makefile | $(BUILD_TIME_HDR)
+$(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.S $(BUILD_FLAGS_STAMP) | Makefile $(BUILD_TIME_HDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(if $(and $(filter llvm,$(TOOLCHAIN)),$(filter aarch64,$(ARCH))),$(filter-out -mgeneral-regs-only,$(CFLAGS)),$(CFLAGS)) -c $< -o $@
 
