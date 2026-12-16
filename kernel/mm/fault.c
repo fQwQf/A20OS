@@ -1440,7 +1440,8 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
      * Resident-only neighbour installation works on every page-cache filesystem
      * even when the backend does not expose batched readpages(). */
     bool has_readpages = vf->vnode->ops->readpages != NULL;
-    if (fault_around && (has_readpages || page_cache_is_uptodate(window[0])) &&
+    if (fault_around &&
+        (has_readpages || (!executable && page_cache_is_uptodate(window[0]))) &&
         vma_end > page_va) {
         uint64_t vma_pages = (vma_end - page_va) / PAGE_SIZE;
         uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
@@ -1525,7 +1526,7 @@ static int handle_file_fault(task_t *t, uint64_t page_va,
      * metadata. Backends that require eager private copies cannot borrow the
      * canonical cache frame: their leaf teardown owns an ordinary frame ref. */
     int direct_private = !shared && !arch_fork_requires_private_copy() &&
-        (fault_around || vf->vnode->ops->readpages);
+        ((fault_around && !executable) || vf->vnode->ops->readpages);
     size_t candidate_count = shared ? 1 : window_count;
     uint64_t file_pages = 1 + (file_size - 1 - file_pos) / PAGE_SIZE;
     if (candidate_count > file_pages)
