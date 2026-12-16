@@ -26,9 +26,7 @@
 __attribute__((weak)) void arch_signal_prepare_frame(arch_sig_rt_frame_t *frame,
                                                      vaddr_t tramp_addr,
                                                      trap_context_t *ctx) {
-    (void)frame;
-    (void)tramp_addr;
-    (void)ctx;
+    (void)frame; (void)tramp_addr; (void)ctx;
 }
 
 __attribute__((weak)) int arch_signal_restore_rt_frame(
@@ -38,87 +36,35 @@ __attribute__((weak)) int arch_signal_restore_rt_frame(
     return 0;
 }
 
-__attribute__((weak)) void arch_setup_signal_trampoline(struct mm_struct *mm) {
-    (void)mm;
-}
+__attribute__((weak)) void arch_setup_signal_trampoline(struct mm_struct *mm) { (void)mm; }
 
-/*
- * Default: the handler returns to the trampoline slot inside the signal frame.
- * Architectures that cannot execute the frame in place override this (see the
- * declaration in signal.h).
- *
- * aarch64 is the case that forced the hook.  It runs with SCTLR_EL1.WXN set
- * (arch/aarch64/mm/kwx.c), which makes every EL0-writable descriptor
- * execute-never at EL0.  The signal frame lives on the user stack, so the
- * in-frame trampoline is on a page that is writable by definition: the leaf had
- * to be AP=01 (RW) to remain a usable stack, and the CPU then refused to fetch
- * from it -- ESR EC=0x20 (instruction abort from a lower EL) with FSC=0x0f, a
- * permission fault, while the software PTE plainly carried PTE_X.  The only
- * working difference from a text leaf was that AP, so no choice of flags could
- * make one page both a live stack and an executable trampoline.  aarch64
- * therefore gets its own read-only trampoline page and returns there.
- */
+/* Default: handler returns to the in-frame trampoline. Architectures with WXN
+ * (e.g. aarch64) override this with a dedicated read-only executable page. */
 __attribute__((weak)) uint64_t arch_signal_tramp_addr(struct mm_struct *mm,
                                                       uint64_t stack_tramp_addr) {
-    (void)mm;
-    return stack_tramp_addr;
+    (void)mm; return stack_tramp_addr;
 }
 
-/* Default: the handler is entered at the (16-aligned) frame base.  x86_64
- * overrides this to enter 8 bytes lower, per the SysV ABI. */
-__attribute__((weak)) uint64_t arch_signal_handler_sp(uint64_t frame_sp) {
-    return frame_sp;
-}
+/* Default: handler enters at frame_sp (x86_64 overrides to enter 8 bytes lower). */
+__attribute__((weak)) uint64_t arch_signal_handler_sp(uint64_t frame_sp) { return frame_sp; }
 
 /* The interrupted stack may reserve ABI-owned bytes below its pointer. */
-__attribute__((weak)) uint64_t arch_signal_stack_top(uint64_t sp)
-{
-    return sp;
+__attribute__((weak)) uint64_t arch_signal_stack_top(uint64_t sp) { return sp; }
+
+/* CORE_DUMP_HOOK: strong definition in coredump.c; weak no-op on MCU builds. */
+__attribute__((weak)) int coredump_on_fatal_signal(int sig, trap_context_t *ctx) {
+    (void)sig; (void)ctx; return 0;
 }
 
-/*
- * CORE_DUMP_HOOK: the fatal default-action path below calls this before
- * proc_exit_group() for signals whose default action dumps core.  The strong
- * definition in kernel/proc/coredump.c emits the ELF core file; this weak
- * default is a no-op so MCU/profile builds that do not link coredump.c keep
- * working.  Registered-hook style: signal.c does not know the dump details.
- */
-__attribute__((weak)) int coredump_on_fatal_signal(int sig,
-                                                   trap_context_t *ctx) {
-    (void)sig;
-    (void)ctx;
-    return 0;
-}
-
-static int signal_core_dump_default(int sig) {
-    return a20_signal_core_dump_default(sig);
-}
-
-/* Linux sets the 0x80 WCOREDUMP bit only when a core file was actually
- * produced, so the caller passes whether coredump_on_fatal_signal() wrote
- * one rather than only whether the signal is core-dump-by-default. */
-static int signal_wait_status_dumped(int sig, int dumped) {
-    return a20_signal_wait_status_dumped(sig, dumped);
-}
-
-static int signal_wait_status(int sig) {
-    return signal_wait_status_dumped(sig, signal_core_dump_default(sig));
-}
-
-/* Exported for kernel/core/trap.c's unhandled-fault fast path (the other
- * fatal termination route besides signal_deliver_user). */
-int signal_dumps_core(int sig) {
-    return signal_core_dump_default(sig);
-}
+/* Exported for kernel/core/trap.c's unhandled-fault fast path. */
+int signal_dumps_core(int sig) { return a20_signal_core_dump_default(sig); }
 
 int signal_fatal_exit_code(int sig) {
-    return -signal_wait_status(sig);
+    return -a20_signal_wait_status_dumped(sig, a20_signal_core_dump_default(sig));
 }
 
-/* Same, but truthful about whether a core file was produced: the 0x80
- * WCOREDUMP bit is only set when coredump_on_fatal_signal() wrote one. */
 int signal_fatal_exit_code_dumped(int sig, int dumped) {
-    return -signal_wait_status_dumped(sig, dumped);
+    return -a20_signal_wait_status_dumped(sig, dumped);
 }
 
 /* signal_default_terminate's only C caller is signal_action_fatal_locked's
@@ -256,6 +202,49 @@ static bool signal_queue_lock_target(task_t **tp, signal_state_t *ss,
     return hold_tasklist;
 }
 
+static int signal_queue_native_try(task_t *t, int signum, int thread_directed)
+{
+#if (defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)) && !defined(CONFIG_MCU)
+    /* Catchable Native signals belong exclusively to its checkpoint queue.
+     * Unmaskable KILL/STOP retain kernel delivery and safe-boundary control. */
+    if (t->abi_mode == 1 && t->a20_ht && signum != SIGKILL && signum != SIGSTOP) {
+        extern void a20_ht_sig_pend(struct a20_ht_internal *, int);
+        extern void a20_thread_sig_pend(task_t *, int);
+        if (thread_directed) a20_thread_sig_pend(t, signum);
+        else a20_ht_sig_pend((struct a20_ht_internal *)t->a20_ht, signum);
+        a20_task_object_notify(t, A20_EVENT_SIGNALED, (uint64_t)signum, 0, 0);
+        if (signum == SIGCONT) (void)proc_sched_resume_stopped(t, 1);
+        (void)proc_interrupt_wait(t, PROC_WAKE_SIGNAL);
+        return 1;
+    }
+#else
+    (void)t; (void)signum; (void)thread_directed;
+#endif
+    return 0;
+}
+
+static void signal_queue_wake_target(task_t *t, signal_state_t *ss, int signum,
+                                     int is_user,
+                                     const a20_signal_queue_result_t *result)
+{
+    wait_queue_wake_all(&ss->readiness_waiters, 0, PROC_WAKE_EVENT);
+    if (!is_user && result->fatal) {
+        proc_force_exit(t, -a20_signal_wait_status_dumped(signum, 0));
+        return;
+    }
+    if (signum == SIGCONT)
+        (void)proc_sched_resume_stopped(t, 1);
+    else if (result->fatal)
+        (void)proc_sched_resume_stopped(t, 0);
+    if (result->deliverable || result->sigwait_match) {
+        proc_wake_reason_t reason =
+            result->fatal ? PROC_WAKE_FATAL_SIGNAL : PROC_WAKE_SIGNAL;
+        (void)proc_interrupt_wait(t, reason);
+    }
+    if (!is_user && t == proc_current())
+        signal_deliver();
+}
+
 static int signal_queue_one(task_t *t, int signum, const void *info,
                              size_t info_size, int thread_directed)
 {
@@ -270,41 +259,21 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
                          t->name, signum, thread_directed);
     }
 #endif
-
-#if (defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)) && \
-    !defined(CONFIG_MCU)
-    /* Catchable Native signals belong exclusively to its checkpoint queue.
-     * Queuing them in Linux state too would apply a second SIG_DFL action
-     * before libc can honor its handler, mask or SIG_IGN (notably SIGPIPE).
-     * Unmaskable KILL/STOP retain kernel delivery and safe-boundary control. */
-    if (t->abi_mode == 1 && t->a20_ht && signum != SIGKILL && signum != SIGSTOP) {
-        extern void a20_ht_sig_pend(struct a20_ht_internal *, int);
-        extern void a20_thread_sig_pend(task_t *, int);
-        if (thread_directed) a20_thread_sig_pend(t, signum);
-        else a20_ht_sig_pend((struct a20_ht_internal *)t->a20_ht, signum);
-        a20_task_object_notify(t, A20_EVENT_SIGNALED, (uint64_t)signum, 0, 0);
-        if (signum == SIGCONT) (void)proc_sched_resume_stopped(t, 1);
-        (void)proc_interrupt_wait(t, PROC_WAKE_SIGNAL);
+    if (signal_queue_native_try(t, signum, thread_directed))
         return 0;
-    }
-#endif
 
     signal_state_t *ss = (signal_state_t *)t->signals;
     int is_user = t->pgdir != NULL;
     signal_pending_info_t *candidate = NULL;
     if (thread_directed && info && info_size &&
         !__atomic_load_n(&t->thread_signal_info, __ATOMIC_RELAXED)) {
-        candidate = kmalloc(sizeof(*candidate));
+        candidate = kcalloc(1, sizeof(*candidate));
         if (!candidate) return -ENOMEM;
-        memset(candidate, 0, sizeof(*candidate));
     }
     task_t *recipient_ref = NULL;
     uint64_t flags = 0, list_flags = 0;
     bool hold_tasklist = signal_queue_lock_target(
         &t, ss, signum, thread_directed, is_user, &flags, &list_flags, &recipient_ref);
-    /* Rust owns the whole queue transaction: generation-cancel in both
-     * scopes, discard decision, coalescing + siginfo write, pending bit.
-     * The C side contributes only the lock and the lazy object install. */
     if (thread_directed && !t->thread_signal_info && candidate) {
         __atomic_store_n(&t->thread_signal_info, candidate, __ATOMIC_RELEASE);
         candidate = NULL;
@@ -323,55 +292,24 @@ static int signal_queue_one(task_t *t, int signum, const void *info,
         spin_unlock_irqrestore(&tasklist_lock, list_flags);
 
     kfree(candidate);
-    if (result.discard) {
-        if (recipient_ref) proc_put(recipient_ref);
-        return 0;
-    }
-
-    wait_queue_wake_all(&ss->readiness_waiters, 0, PROC_WAKE_EVENT);
-
-    if (!is_user && result.fatal) {
-        proc_force_exit(t, -signal_wait_status_dumped(signum, 0));
-        return 0;
-    }
-
-    if (signum == SIGCONT)
-        (void)proc_sched_resume_stopped(t, 1);
-    else if (result.fatal)
-        (void)proc_sched_resume_stopped(t, 0);
-
-    if (result.deliverable || result.sigwait_match) {
-        proc_wake_reason_t reason =
-            result.fatal ? PROC_WAKE_FATAL_SIGNAL : PROC_WAKE_SIGNAL;
-        (void)proc_interrupt_wait(t, reason);
-    }
-
-    if (!is_user && t == proc_current())
-        signal_deliver();
+    if (!result.discard)
+        signal_queue_wake_target(t, ss, signum, is_user, &result);
     if (recipient_ref) proc_put(recipient_ref);
     return 0;
 }
 
-/* SIGSTOP is process-wide even when a sibling takes the shared occurrence.
- * Queue a private unmaskable stop for every member. SIGCONT resumes all of
- * them, but publishes only the original single catchable signal occurrence.
- * jobctl_lock serializes generations; tasklist_lock pins a member snapshot;
- * no signal-state lock is held while a scheduler wake takes park_lock. */
-static int signal_queue_task(task_t *t, int signum, const void *info,
-                             size_t info_size, int thread_directed)
+static int signal_jobctl_snapshot_members(task_t *leader, int signum,
+                                          task_t **local, size_t local_cap,
+                                          task_t ***members_out,
+                                          size_t *count_out,
+                                          uint64_t *control_flags_out)
 {
-    if (!t || !t->signals || !t->pgdir ||
-        (signum != SIGSTOP && signum != SIGCONT))
-        return signal_queue_one(t, signum, info, info_size, thread_directed);
-
-    task_t *leader = t->tg_leader ? t->tg_leader : t;
-    task_t *local[16], **members = local;
-    size_t capacity = 16, count;
-    uint64_t control_flags;
+    task_t **members = local;
+    size_t capacity = local_cap;
     for (;;) {
-        control_flags = spin_lock_irqsave(&leader->jobctl_lock);
+        uint64_t control_flags = spin_lock_irqsave(&leader->jobctl_lock);
         uint64_t list_flags = spin_lock_irqsave(&tasklist_lock);
-        count = 0;
+        size_t count = 0;
         int overflow = 0;
         for (task_t *member = leader; member; member = member->tg_next) {
             int state = proc_task_state_get(member);
@@ -382,14 +320,15 @@ static int signal_queue_task(task_t *t, int signum, const void *info,
             if (ref) members[count++] = ref;
         }
         if (!overflow) {
-            /* Publish the generation while clone publication is excluded.
-             * A later sibling inherits this state before it can run. */
             uint32_t state = __atomic_load_n(&leader->jobctl_state, __ATOMIC_RELAXED);
             if (signum == SIGCONT) state = (state + 4u) & ~3u;
             else if (!(state & 1u)) state = (state & ~2u) | 1u;
             __atomic_store_n(&leader->jobctl_state, state, __ATOMIC_RELEASE);
             spin_unlock_irqrestore(&tasklist_lock, list_flags);
-            break;
+            *members_out = members;
+            *count_out = count;
+            *control_flags_out = control_flags;
+            return 0;
         }
         spin_unlock_irqrestore(&tasklist_lock, list_flags);
         spin_unlock_irqrestore(&leader->jobctl_lock, control_flags);
@@ -400,22 +339,35 @@ static int signal_queue_task(task_t *t, int signum, const void *info,
         members = kcalloc(capacity, sizeof(*members));
         if (!members) return -ENOMEM;
     }
-    /* Scheduler resume emits parent notifications which may walk the task
-     * list. Keep only referenced members and the generation lock here. */
+}
+
+/* SIGSTOP is process-wide; SIGCONT resumes all members while publishing one
+ * catchable signal occurrence. jobctl_lock serializes generations. */
+static int signal_queue_task(task_t *t, int signum, const void *info,
+                             size_t info_size, int thread_directed)
+{
+    if (!t || !t->signals || !t->pgdir ||
+        (signum != SIGSTOP && signum != SIGCONT))
+        return signal_queue_one(t, signum, info, info_size, thread_directed);
+
+    task_t *leader = t->tg_leader ? t->tg_leader : t;
+    task_t *local[16], **members = local;
+    size_t count = 0;
+    uint64_t control_flags = 0;
+    int rc = signal_jobctl_snapshot_members(
+        leader, signum, local, 16, &members, &count, &control_flags);
+    if (rc < 0) return rc;
     int ret = 0;
     for (size_t i = 0; i < count; i++) {
         task_t *member = members[i];
-        uint64_t sf;
         if (signum == SIGSTOP) {
-            int rc = signal_queue_one(member, signum, info, info_size, 1);
-            if (rc < 0 && !ret) ret = rc;
+            int qrc = signal_queue_one(member, signum, info, info_size, 1);
+            if (qrc < 0 && !ret) ret = qrc;
         } else {
             signal_state_t *ms = (signal_state_t *)member->signals;
-            sf = spin_lock_irqsave(&ms->lock);
+            uint64_t sf = spin_lock_irqsave(&ms->lock);
             a20_signal_queue_state_t st = signal_queue_state_fill(member, ms);
             uint64_t cancel = a20_signal_generation_cancel_mask(SIGCONT);
-            /* The Rust consume operation clears pending bits and siginfo
-             * together. Each signum has at most one occurrence per scope. */
             for (int sig = 1; sig < NSIG; sig++) {
                 if (!(cancel & signal_mask_bit(sig))) continue;
                 (void)a20_signal_consume_locked(&st, sig, NULL, 0);
@@ -506,33 +458,31 @@ out:
     spin_unlock_irqrestore(&tasklist_lock, flags);
 }
 
-int signal_send_task_info(void *task, int signum, const void *info,
-                          size_t info_size)
-{
-    if (!task)
-        return -ESRCH;
-    if (signum <= 0 || signum >= NSIG)
-        return -EINVAL;
-    return signal_queue_task((task_t *)task, signum, info, info_size, 0);
-}
-
-int signal_send_info(int pid, int signum, const void *info, size_t info_size) {
+static int signal_send_pid_info(int pid, int signum, const void *info,
+                                size_t info_size, int thread_directed) {
     if (signum <= 0 || signum >= NSIG) return -EINVAL;
     task_t *t = proc_find_get(pid);
     if (!t) return -ESRCH;
-    int ret = signal_send_task_info(t, signum, info, info_size);
+    int ret = signal_queue_task(t, signum, info, info_size, thread_directed);
     proc_put(t);
     return ret;
 }
 
+int signal_send_task_info(void *task, int signum, const void *info, size_t info_size) {
+    if (!task) return -ESRCH;
+    if (signum <= 0 || signum >= NSIG) return -EINVAL;
+    return signal_queue_task((task_t *)task, signum, info, info_size, 0);
+}
+
+int signal_send_info(int pid, int signum, const void *info, size_t info_size) {
+    return signal_send_pid_info(pid, signum, info, info_size, 0);
+}
+
 /* A completed child group is identified by its leader, including when the
- * last task to exit is a sibling. Keep Linux siginfo independent of the
- * exiting worker's credentials and PID. Both tasks are referenced by caller. */
-void signal_notify_child_exit(void *parent, void *child)
-{
+ * last task to exit is a sibling. Both tasks are referenced by caller. */
+void signal_notify_child_exit(void *parent, void *child) {
     task_t *p = parent, *c = child;
-    if (!p || !c || c->exit_signal <= 0)
-        return;
+    if (!p || !c || c->exit_signal <= 0) return;
     arch_siginfo_t info;
     memset(&info, 0, sizeof(info));
     info.si_signo = c->exit_signal;
@@ -551,12 +501,7 @@ int signal_send_user(int pid, int signum) {
 }
 
 int signal_send_thread_info(int tid, int signum, const void *info, size_t size) {
-    if (signum <= 0 || signum >= NSIG) return -EINVAL;
-    task_t *t = proc_find_get(tid);
-    if (!t) return -ESRCH;
-    int ret = signal_queue_task(t, signum, info, size, 1);
-    proc_put(t);
-    return ret;
+    return signal_send_pid_info(tid, signum, info, size, 1);
 }
 
 int signal_send_thread_fault(int tid, int signum, uintptr_t addr, int code) {
@@ -567,23 +512,13 @@ int signal_send_thread_fault(int tid, int signum, uintptr_t addr, int code) {
 }
 
 int signal_send_thread(int tid, int signum) {
-    if (signum <= 0 || signum >= NSIG) return -EINVAL;
-    task_t *t = proc_find_get(tid);
-    if (!t) return -ESRCH;
-    int ret = signal_queue_task(t, signum, NULL, 0, 1);
-    proc_put(t);
-    return ret;
+    return signal_send_thread_info(tid, signum, NULL, 0);
 }
 
 int signal_send_thread_user(int tid, int signum) {
-    if (signum <= 0 || signum >= NSIG) return -EINVAL;
-    task_t *t = proc_find_get(tid);
-    if (!t) return -ESRCH;
     arch_siginfo_t si;
     build_siginfo_code(&si, signum, proc_current(), SI_TKILL);
-    int ret = signal_queue_task(t, signum, &si, sizeof(si), 1);
-    proc_put(t);
-    return ret;
+    return signal_send_thread_info(tid, signum, &si, sizeof(si));
 }
 
 int signal_task_get_pending_info(void *task, int signum, void *out,
@@ -717,64 +652,51 @@ int signal_task_should_restart(void *task)
     return restart;
 }
 
-int signal_task_user_handler_available(void *task, int signum)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals || !t->pgdir ||
-        signum <= 0 || signum >= NSIG)
-        return 0;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+int signal_task_user_handler_available(void *task, int signum) {
+    task_t *t = task;
+    if (!t || !t->signals || !t->pgdir || signum <= 0 || signum >= NSIG) return 0;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
-    sigaction_t action = ss->actions[signum];
     int available = a20_signal_action_user_handler_available(
-        action.sa_handler, (t->sig_blocked & signal_mask_bit(signum)) != 0);
+        ss->actions[signum].sa_handler, (t->sig_blocked & signal_mask_bit(signum)) != 0);
     spin_unlock_irqrestore(&ss->lock, flags);
     return available;
 }
 
-int signal_task_sigchld_auto_reap(void *task)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return 0;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+int signal_task_sigchld_auto_reap(void *task) {
+    task_t *t = task;
+    if (!t || !t->signals) return 0;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     sigaction_t action = ss->actions[SIGCHLD];
     spin_unlock_irqrestore(&ss->lock, flags);
     return a20_signal_sigchld_auto_reap(action.sa_handler, action.sa_flags);
 }
 
-int signal_task_sigchld_no_cldstop(void *task)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return 0;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+int signal_task_sigchld_no_cldstop(void *task) {
+    task_t *t = task;
+    if (!t || !t->signals) return 0;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     int no_cldstop = a20_signal_sigchld_no_cldstop(ss->actions[SIGCHLD].sa_flags);
     spin_unlock_irqrestore(&ss->lock, flags);
     return no_cldstop;
 }
 
-int signal_task_continue_pending(void *task)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return 0;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+int signal_task_continue_pending(void *task) {
+    task_t *t = task;
+    if (!t || !t->signals) return 0;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     int pending = a20_signal_continue_pending(ss->pending | t->thread_pending);
     spin_unlock_irqrestore(&ss->lock, flags);
     return pending;
 }
 
-int signal_task_set_temporary_mask(void *task, uint64_t new_mask,
-                                   uint64_t *old_mask)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals || !old_mask)
-        return -EINVAL;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+int signal_task_set_temporary_mask(void *task, uint64_t new_mask, uint64_t *old_mask) {
+    task_t *t = task;
+    if (!t || !t->signals || !old_mask) return -EINVAL;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     *old_mask = t->sig_blocked;
     t->sig_blocked = a20_signal_temporary_mask(new_mask);
@@ -782,38 +704,31 @@ int signal_task_set_temporary_mask(void *task, uint64_t new_mask,
     return 0;
 }
 
-void signal_task_restore_mask(void *task, uint64_t old_mask)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+void signal_task_restore_mask(void *task, uint64_t old_mask) {
+    task_t *t = task;
+    if (!t || !t->signals) return;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     t->sig_blocked = old_mask;
     spin_unlock_irqrestore(&ss->lock, flags);
 }
 
-void signal_task_defer_mask_restore(void *task, uint64_t old_mask)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+void signal_task_defer_mask_restore(void *task, uint64_t old_mask) {
+    task_t *t = task;
+    if (!t || !t->signals) return;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     t->sigsuspend_old_blocked = old_mask;
     t->sigsuspend_active = 1;
     spin_unlock_irqrestore(&ss->lock, flags);
 }
 
-void signal_task_restore_sigsuspend(void *task)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+void signal_task_restore_sigsuspend(void *task) {
+    task_t *t = task;
+    if (!t || !t->signals) return;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
-    if (a20_signal_sigsuspend_restore_active(t->sigsuspend_active,
-                                             t->sig_handling)) {
+    if (a20_signal_sigsuspend_restore_active(t->sigsuspend_active, t->sig_handling)) {
         t->sig_blocked = t->sigsuspend_old_blocked;
         t->sigsuspend_active = 0;
     }
@@ -879,109 +794,83 @@ void signal_exec_reset(void *task)
     spin_unlock_irqrestore(&leader->jobctl_lock, control_flags);
 }
 
-uint64_t signal_task_pending_blocked(void *task)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return 0;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+uint64_t signal_task_pending_blocked(void *task) {
+    task_t *t = task;
+    if (!t || !t->signals) return 0;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
-    uint64_t pending = a20_signal_pending_blocked(ss->pending,
-                                                  t->thread_pending,
-                                                  t->sig_blocked);
+    uint64_t pending = a20_signal_pending_blocked(ss->pending, t->thread_pending, t->sig_blocked);
     spin_unlock_irqrestore(&ss->lock, flags);
     return pending;
 }
 
-uint64_t signal_task_rlim_core(void *task)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return 0;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+uint64_t signal_task_rlim_core(void *task) {
+    task_t *t = task;
+    if (!t || !t->signals) return 0;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     uint64_t limit = ss->rlim_core;
     spin_unlock_irqrestore(&ss->lock, flags);
     return limit;
 }
 
-void signal_task_set_rlim_core(void *task, uint64_t soft)
-{
-    task_t *t = (task_t *)task;
-    if (!t || !t->signals)
-        return;
-    signal_state_t *ss = (signal_state_t *)t->signals;
+void signal_task_set_rlim_core(void *task, uint64_t soft) {
+    task_t *t = task;
+    if (!t || !t->signals) return;
+    signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     ss->rlim_core = soft;
     spin_unlock_irqrestore(&ss->lock, flags);
 }
 
-void signal_task_get_rlim_fsize(void *task, uint64_t pair[2])
-{
+void signal_task_get_rlim_fsize(void *task, uint64_t pair[2]) {
     task_t *t = task;
-    if (!t || !t->signals) {
-        pair[0] = pair[1] = UINT64_MAX;
-        return;
-    }
+    if (!t || !t->signals) { pair[0] = pair[1] = UINT64_MAX; return; }
     signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     memcpy(pair, ss->rlim_fsize, sizeof(ss->rlim_fsize));
     spin_unlock_irqrestore(&ss->lock, flags);
 }
 
-int signal_task_set_rlim_fsize(void *task, uint64_t soft, uint64_t hard)
-{
+int signal_task_set_rlim_fsize(void *task, uint64_t soft, uint64_t hard) {
     task_t *t = task;
-    if (soft > hard)
-        return -EINVAL;
-    if (!t || !t->signals)
-        return -ESRCH;
+    if (soft > hard) return -EINVAL;
+    if (!t || !t->signals) return -ESRCH;
     bool can_raise = userns_capable(proc_current(), userns_init_ns(), CAP_SYS_RESOURCE);
     signal_state_t *ss = t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
     int ret = 0;
-    if (hard > ss->rlim_fsize[1] && !can_raise) {
-        ret = -EPERM;
-    } else {
-        ss->rlim_fsize[0] = soft;
-        ss->rlim_fsize[1] = hard;
-    }
+    if (hard > ss->rlim_fsize[1] && !can_raise) ret = -EPERM;
+    else { ss->rlim_fsize[0] = soft; ss->rlim_fsize[1] = hard; }
     spin_unlock_irqrestore(&ss->lock, flags);
     return ret;
+}
+
+static void signal_delivery_select_rust_locked(task_t *t, signal_state_t *ss,
+                                               a20_signal_delivery_txn_t *txn,
+                                               void *info_out, size_t info_size)
+{
+    a20_signal_queue_state_t st = signal_queue_state_fill(t, ss);
+    a20_signal_delivery_select_locked(&st, (const uint8_t *)ss->actions,
+        NSIG, sizeof(ss->actions[0]),
+        offsetof(sigaction_t, sa_handler), sizeof(ss->actions[0].sa_handler),
+        offsetof(sigaction_t, sa_mask), offsetof(sigaction_t, sa_flags),
+        txn, (uint8_t *)info_out, info_size);
 }
 
 /* Deliver a signal.  Used by kernel threads. */
 void signal_deliver(void) {
     task_t *t = proc_current();
-    if (!t || !t->signals) return;
-
+    if (!t || !t->signals || t->pgdir != NULL) return;
     signal_state_t *ss = (signal_state_t *)t->signals;
-    int is_user = t->pgdir != NULL;
-    if (is_user)
-        return;
-
-    /* Rust owns the whole delivery-selection state transaction; the C side
-     * keeps the scheduling/termination side effects only. */
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&ss->lock);
-        a20_signal_queue_state_t st = signal_queue_state_fill(t, ss);
-        a20_signal_delivery_txn_t txn = {
-            .blocked = t->sig_blocked,
-            .user = 0,
-            .traced = 0,
-            .ptrace_deliver_sig = 0,
-        };
-        a20_signal_delivery_select_locked(&st, (const uint8_t *)ss->actions,
-            NSIG, sizeof(ss->actions[0]),
-            offsetof(sigaction_t, sa_handler), sizeof(ss->actions[0].sa_handler),
-            offsetof(sigaction_t, sa_mask), offsetof(sigaction_t, sa_flags),
-            &txn, NULL, 0);
+        a20_signal_delivery_txn_t txn = { .blocked = t->sig_blocked };
+        signal_delivery_select_rust_locked(t, ss, &txn, NULL, 0);
         spin_unlock_irqrestore(&ss->lock, flags);
 
-        if (txn.outcome == A20_DELIVERY_NONE)
-            return;
-        if (txn.outcome == A20_DELIVERY_DROP_IGNORED)
-            continue;
+        if (txn.outcome == A20_DELIVERY_NONE) return;
+        if (txn.outcome == A20_DELIVERY_DROP_IGNORED) continue;
         if (txn.outcome == A20_DELIVERY_STOP) {
             proc_sched_stop_current(txn.sig);
             continue;
@@ -989,11 +878,8 @@ void signal_deliver(void) {
         if (txn.outcome == A20_DELIVERY_FATAL) {
             klog_record_only(KLOG_WARN, "[SIGNAL] process terminated: pid=%u name=%s signal=%d\n",
                              (unsigned)t->pid, t->name, txn.sig);
-            /* Kernel-context delivery cannot produce a core file, so the
-             * WCOREDUMP bit must stay clear here. */
-            proc_exit_group(-signal_wait_status_dumped(txn.sig, 0));
+            proc_exit_group(-a20_signal_wait_status_dumped(txn.sig, 0));
         }
-
         void (*handler)(int) = (void (*)(int))(uintptr_t)txn.handler;
         handler(txn.sig);
     }
@@ -1074,28 +960,23 @@ static void signal_build_handler_frame(trap_context_t *ctx, task_t *t, int sig,
     uint64_t return_addr = arch_signal_tramp_addr(t->mm, tramp_addr);
     arch_signal_prepare_frame(&frame, tramp_addr, ctx);
 
-    if (copy_to_user((void *)(uintptr_t)sp, &frame, sizeof(frame)) < 0)
-        proc_exit_group(-signal_wait_status_dumped(SIGSEGV, 0));
-
-    if (copy_to_user((void *)(uintptr_t)tramp_addr, tramp, sizeof(tramp)) < 0)
-        proc_exit_group(-signal_wait_status_dumped(SIGSEGV, 0));
+    if (copy_to_user((void *)(uintptr_t)sp, &frame, sizeof(frame)) < 0 ||
+        copy_to_user((void *)(uintptr_t)tramp_addr, tramp, sizeof(tramp)) < 0)
+        proc_exit_group(-a20_signal_wait_status_dumped(SIGSEGV, 0));
 
     /* Only the in-frame trampoline needs its page upgraded; a dedicated
-     * trampoline page was already mapped executable at address-space
-     * setup and must stay read-only, or SCTLR_EL1.WXN would make it
-     * execute-never again. */
+     * trampoline page must stay read-only for WXN architectures. */
     if (return_addr == tramp_addr &&
         mm_make_page_exec(t->mm, tramp_addr) < 0)
-        proc_exit_group(-signal_wait_status_dumped(SIGSEGV, 0));
+        proc_exit_group(-a20_signal_wait_status_dumped(SIGSEGV, 0));
 
-    /* x86_64 enters the handler below the 16-aligned frame (see
-     * arch_signal_handler_sp); its return address goes at that entry sp
-     * so the handler's final `ret` reaches the sigreturn trampoline. */
+    /* x86_64 enters the handler below the 16-aligned frame; its return address
+     * goes at that entry sp so the handler's final `ret` reaches the trampoline. */
     uint64_t handler_sp = arch_signal_handler_sp(sp);
     if (handler_sp != sp) {
         uint64_t restorer = (uint64_t)arch_sigframe_flag_get(&frame);
         if (copy_to_user((void *)(uintptr_t)handler_sp, &restorer, sizeof(restorer)) < 0)
-            proc_exit_group(-signal_wait_status_dumped(SIGSEGV, 0));
+            proc_exit_group(-a20_signal_wait_status_dumped(SIGSEGV, 0));
     }
 
     TRAP_CTX_SP(ctx) = handler_sp;
@@ -1135,7 +1016,6 @@ void signal_deliver_user(trap_context_t *ctx) {
      * the frame publication and the scheduling/termination effects. */
     for (;;) {
         uint64_t flags = spin_lock_irqsave(&ss->lock);
-        a20_signal_queue_state_t st = signal_queue_state_fill(t, ss);
         arch_siginfo_t queued_info;
         a20_signal_delivery_txn_t txn = {
             .blocked = t->sig_blocked,
@@ -1145,11 +1025,7 @@ void signal_deliver_user(trap_context_t *ctx) {
             .traced = proc_debug_is_traced(t),
             .ptrace_deliver_sig = t->ptrace_deliver_sig,
         };
-        a20_signal_delivery_select_locked(&st, (const uint8_t *)ss->actions,
-            NSIG, sizeof(ss->actions[0]),
-            offsetof(sigaction_t, sa_handler), sizeof(ss->actions[0].sa_handler),
-            offsetof(sigaction_t, sa_mask), offsetof(sigaction_t, sa_flags),
-            &txn, (uint8_t *)&queued_info, sizeof(queued_info));
+        signal_delivery_select_rust_locked(t, ss, &txn, &queued_info, sizeof(queued_info));
         if (txn.outcome == A20_DELIVERY_STOP && txn.sig != SIGSTOP)
             t->jobctl_stop_epoch = __atomic_load_n(
                 &(t->tg_leader ? t->tg_leader : t)->jobctl_state, __ATOMIC_ACQUIRE) & ~3u;
@@ -1166,10 +1042,8 @@ void signal_deliver_user(trap_context_t *ctx) {
         }
         spin_unlock_irqrestore(&ss->lock, flags);
 
-        if (txn.outcome == A20_DELIVERY_NONE)
-            return;
-        if (txn.outcome == A20_DELIVERY_DROP_IGNORED)
-            continue;
+        if (txn.outcome == A20_DELIVERY_NONE) return;
+        if (txn.outcome == A20_DELIVERY_DROP_IGNORED) continue;
         if (txn.outcome == A20_DELIVERY_PTRACE_STOP) {
             (void)proc_debug_signal_stop(txn.sig);
             continue;
@@ -1179,18 +1053,12 @@ void signal_deliver_user(trap_context_t *ctx) {
             continue;
         }
         if (txn.outcome == A20_DELIVERY_FATAL) {
-            /* CORE_DUMP_HOOK: emit the ELF core dump while the task's mm
-             * and register context are still live, then terminate the
-             * group. */
-            int dumped = 0;
-            if (signal_core_dump_default(txn.sig))
-                dumped = coredump_on_fatal_signal(txn.sig, ctx);
-            proc_exit_group(-signal_wait_status_dumped(txn.sig, dumped));
+            int dumped = a20_signal_core_dump_default(txn.sig)
+                ? coredump_on_fatal_signal(txn.sig, ctx) : 0;
+            proc_exit_group(-a20_signal_wait_status_dumped(txn.sig, dumped));
         }
-
         signal_build_handler_frame(ctx, t, txn.sig, txn.handler, txn.flags,
-                                   txn.old_blocked, txn.has_info,
-                                   &queued_info);
+                                   txn.old_blocked, txn.has_info, &queued_info);
         return;
     }
 }

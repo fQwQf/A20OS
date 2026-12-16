@@ -745,30 +745,28 @@ mod tests {
         RunResult { rc, status }
     }
 
-    fn zombie(pid: i32) -> MockChild {
+    fn child_with(state: i32, pid: i32) -> MockChild {
         MockChild {
-            state: WAIT_STATE_ZOMBIE,
+            state,
             pid,
             pgid: 50,
             parent_tgid: 100,
             parent_pid: 100,
             direct_child: 1,
-            group_dead: true,
-            exit_code: 7,
             ..MockChild::default()
         }
     }
 
+    fn zombie(pid: i32) -> MockChild {
+        MockChild { group_dead: true, exit_code: 7, ..child_with(WAIT_STATE_ZOMBIE, pid) }
+    }
+
     fn running(pid: i32) -> MockChild {
-        MockChild {
-            state: WAIT_STATE_RUNNING,
-            pid,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
-            ..MockChild::default()
-        }
+        child_with(WAIT_STATE_RUNNING, pid)
+    }
+
+    fn stopped(pid: i32, stop_pending: i32) -> MockChild {
+        MockChild { exit_code: 19, stop_pending, ..child_with(WAIT_STATE_STOPPED, pid) }
     }
 
     fn base_world() -> Box<MockWorld> {
@@ -964,17 +962,7 @@ mod tests {
     #[test]
     fn stop_report_requires_wuntraced_or_ptrace_and_honors_wnowait() {
         let mut world = base_world();
-        let c0 = world.add_child(MockChild {
-            state: WAIT_STATE_STOPPED,
-            pid: 11,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
-            exit_code: 19,
-            stop_pending: 1,
-            ..MockChild::default()
-        });
+        let c0 = world.add_child(stopped(11, 1));
         world.members[0].first_child = Some(c0);
         let result = run(&mut world, -1, WUNTRACED, usize::MAX);
         assert_eq!(result.rc, 11);
@@ -984,17 +972,7 @@ mod tests {
 
         /* WNOWAIT reports the stop again but leaves it pending. */
         let mut world = base_world();
-        let c0 = world.add_child(MockChild {
-            state: WAIT_STATE_STOPPED,
-            pid: 11,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
-            exit_code: 19,
-            stop_pending: 1,
-            ..MockChild::default()
-        });
+        let c0 = world.add_child(stopped(11, 1));
         world.members[0].first_child = Some(c0);
         let result = run(&mut world, -1, WUNTRACED | WNOWAIT, usize::MAX);
         assert_eq!(result.rc, 11);
@@ -1012,16 +990,7 @@ mod tests {
     #[test]
     fn stop_report_without_pending_is_not_reported() {
         let mut world = base_world();
-        let c0 = world.add_child(MockChild {
-            state: WAIT_STATE_STOPPED,
-            pid: 11,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
-            exit_code: 19,
-            ..MockChild::default()
-        });
+        let c0 = world.add_child(stopped(11, 0));
         world.members[0].first_child = Some(c0);
         let result = run(&mut world, -1, WUNTRACED | WNOHANG, usize::MAX);
         assert_eq!(result.rc, 0);
@@ -1032,17 +1001,9 @@ mod tests {
     fn ptrace_stop_reports_without_wuntraced_with_event_status() {
         let mut world = base_world();
         let c0 = world.add_child(MockChild {
-            state: WAIT_STATE_STOPPED,
-            pid: 11,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
-            exit_code: 19,
-            stop_pending: 1,
             ptrace_active: 1,
             ptrace_event: 7,
-            ..MockChild::default()
+            ..stopped(11, 1)
         });
         world.members[0].first_child = Some(c0);
         let result = run(&mut world, -1, 0, usize::MAX);
@@ -1055,14 +1016,8 @@ mod tests {
     fn continue_report_needs_wcontinued_and_yields_0xffff() {
         let mut world = base_world();
         let c0 = world.add_child(MockChild {
-            state: WAIT_STATE_READY,
-            pid: 11,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
             cont_pending: 1,
-            ..MockChild::default()
+            ..child_with(WAIT_STATE_READY, 11)
         });
         world.members[0].first_child = Some(c0);
         let result = run(&mut world, -1, WCONTINUED, usize::MAX);
@@ -1078,18 +1033,7 @@ mod tests {
     #[test]
     fn stop_report_takes_precedence_over_continue() {
         let mut world = base_world();
-        let c0 = world.add_child(MockChild {
-            state: WAIT_STATE_STOPPED,
-            pid: 11,
-            pgid: 50,
-            parent_tgid: 100,
-            parent_pid: 100,
-            direct_child: 1,
-            exit_code: 19,
-            stop_pending: 1,
-            cont_pending: 1,
-            ..MockChild::default()
-        });
+        let c0 = world.add_child(MockChild { cont_pending: 1, ..stopped(11, 1) });
         world.members[0].first_child = Some(c0);
         let result = run(&mut world, -1, WUNTRACED | WCONTINUED, usize::MAX);
         assert_eq!(result.rc, 11);
