@@ -4,7 +4,6 @@
 //! enumeration and page sorting/deduplication. The caller supplies the one
 //! block scratch buffer and narrow callbacks for reading an extent leaf and
 //! reading already-loaded group descriptor metadata.
-#![cfg_attr(not(test), no_std)]
 
 use core::ffi::c_void;
 
@@ -359,8 +358,8 @@ unsafe fn build_plan(input: &SyncPlanInput, ops: &SyncPlanOps,
 /// the call. The function preserves the first 60 workspace bytes before reads.
 /// Return 0 for a complete sorted plan, 1 for a safe full-sync fallback,
 /// and a negative errno for malformed geometry or extent metadata.
-#[no_mangle]
-pub unsafe extern "C" fn a20_ext4_sync_plan(
+#[inline]
+unsafe fn a20_ext4_sync_plan(
     input: *const SyncPlanInput,
     ops: *const SyncPlanOps,
     pages: *mut u64,

@@ -50,7 +50,6 @@ const VM_EXEC: u64 = 1 << 2;
 const VM_SHARED: u64 = 1 << 3;
 const VM_FILE: u64 = 1 << 13;
 const VM_VMO: u64 = 1 << 14;
-const VM_NATIVE_CAP: u64 = 1 << 19;
 const VM_SEALED: u64 = 1 << 18;
 
 /// One mapping record, as the walk reports it.

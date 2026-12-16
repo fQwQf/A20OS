@@ -3,11 +3,11 @@
 //! `s_state` is an on-disk ext4 field, not a private journal format.  The C
 //! adapter performs the superblock IO and checksum; this module owns the
 //! admission and state-transition decisions for kernel ext4 and UFSD.
-#![cfg_attr(not(test), no_std)]
 
 const EXT4_VALID_FS: u16 = 0x0001;
 const EXT4_ERROR_FS: u16 = 0x0002;
 const EINVAL: i32 = -22;
+#[cfg(test)]
 const EIO: i32 = -5;
 
 pub type ReadStateOp = unsafe extern "C" fn(*mut core::ffi::c_void, *mut u16) -> i32;
