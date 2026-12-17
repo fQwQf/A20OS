@@ -469,30 +469,8 @@ static void vmsvga_release(void *context) {
     memset(svga, 0, sizeof(*svga));
 }
 
-static int vmsvga_probe(device_t *dev) {
-    /* Existing single-device capacity: never overwrite a retained binding. */
-    if (g_vmsvga.owner) return -EBUSY;
-    int ownership = gpu_device_physical_mapping_init(dev);
-    if (ownership) return ownership;
-    vmsvga_device_t *svga = &g_vmsvga;
-    memset(svga, 0, sizeof(*svga));
-    svga->owner = dev;
-    dev->drv_priv = svga;
-    mutex_init(&svga->lock);
-    int ret = device_add_execution_action(dev, vmsvga_stop, vmsvga_release, svga);
-    if (ret) { dev->drv_priv = NULL; memset(svga, 0, sizeof(*svga)); return ret; }
-    ret = driver_dma_buffer_create(dev, PAGE_SIZE, PAGE_SIZE,
-                                   &svga->command_mem);
-    if (ret) return ret;
-    svga->command_page = driver_dma_buffer_data(svga->command_mem);
-    svga->command_dma = driver_dma_buffer_address(svga->command_mem);
-    memset(svga->command_page, 0, PAGE_SIZE);
-    svga->pci_touched = 1;
-    ret = pci_enable_and_assign_bars(dev);
-    if (ret) return ret;
-
-    svga->legacy = pci_device_id(dev) ==
-                   ((uint32_t)VMSVGA_VENDOR_ID << 16 | VMSVGA2_DEVICE_ID);
+static int vmsvga_map_bars(device_t *dev, vmsvga_device_t *svga,
+                           resource_t **regs_out, resource_t **fifo_out) {
     resource_t *regs = pci_get_bar_resource(dev, 0);
     resource_t *fb = pci_get_bar_resource(dev, svga->legacy ? 1 : 2);
     resource_t *fifo = svga->legacy ? pci_get_bar_resource(dev, 2) : NULL;
@@ -503,11 +481,11 @@ static int vmsvga_probe(device_t *dev) {
         return -ENODEV;
     svga->port_io = regs->type == RES_IOPORT;
     size_t reg_bytes = svga->legacy ? (svga->port_io ? 5U : 8U) : SVGA3_REG_IRQ_STATUS + 4U;
-    if (regs->end - regs->start < reg_bytes - 1U ||
-        (!svga->legacy && svga->port_io)) return -ENODEV;
+    if (regs->end - regs->start < reg_bytes - 1U || (!svga->legacy && svga->port_io))
+        return -ENODEV;
     if (svga->port_io) {
         if (regs->end > 0xffffU) return -ERANGE;
-        ret = device_claim_resource(dev, regs);
+        int ret = device_claim_resource(dev, regs);
         if (ret) return ret;
         svga->regs = (uintptr_t)regs->start;
     } else {
@@ -523,66 +501,71 @@ static int vmsvga_probe(device_t *dev) {
     }
     svga->fb_phys = (uintptr_t)fb->start;
     svga->fb_size = (size_t)(fb->end - fb->start + 1U);
+    *regs_out = regs;
+    *fifo_out = fifo;
+    return 0;
+}
 
-    if (svga->legacy) {
-        vmsvga_write(svga, SVGA2_REG_ID, SVGA2_ID);
-        if (vmsvga_read(svga, SVGA2_REG_ID) != SVGA2_ID) {
-            klog_event(KLOG_ERR, "GPU", "SVGAv2 ID negotiation failed\n");
-            return -1;
-        }
-        svga->configured = 1;
-        vmsvga_write(svga, SVGA2_REG_ENABLE, 0);
-        vmsvga_write(svga, SVGA2_REG_CONFIG_DONE, 0);
-        if (vmsvga_read(svga, SVGA2_REG_ENABLE) ||
-            vmsvga_read(svga, SVGA2_REG_CONFIG_DONE) ||
-            vmsvga_read(svga, SVGA2_REG_BUSY)) return -EIO;
-        uint32_t bytes = vmsvga_read(svga, SVGA2_REG_MEM_SIZE);
-        if (bytes == 0xffffffffU) return -ENODEV;
-        if (bytes < 16U + 24U || bytes - 1U > fifo->end - fifo->start)
-            return -EIO;
-        svga->fifo_bytes = bytes;
-        svga->fifo_min = 16U;
-        svga->fifo_max = bytes & ~3U;
-        writel(svga->fifo_min, (volatile void *)(svga->fifo + SVGA2_FIFO_MIN));
-        writel(svga->fifo_max, (volatile void *)(svga->fifo + SVGA2_FIFO_MAX));
-        writel(svga->fifo_min, (volatile void *)(svga->fifo + SVGA2_FIFO_NEXT));
-        writel(svga->fifo_min, (volatile void *)(svga->fifo + SVGA2_FIFO_STOP));
-        svga->fifo_ready = 1;
-        wmb();
-        vmsvga_write(svga, SVGA2_REG_WIDTH, 1024U);
-        vmsvga_write(svga, SVGA2_REG_HEIGHT, 768U);
-        vmsvga_write(svga, SVGA2_REG_BPP, 32U);
-        vmsvga_write(svga, SVGA2_REG_ENABLE, 1U);
-        vmsvga_write(svga, SVGA2_REG_CONFIG_DONE, 1U);
-
-        svga->width = vmsvga_read(svga, SVGA2_REG_WIDTH);
-        svga->height = vmsvga_read(svga, SVGA2_REG_HEIGHT);
-        svga->bpp = vmsvga_read(svga, SVGA2_REG_BPP);
-        svga->pitch = vmsvga_read(svga, SVGA2_REG_BYTES_PER_LINE);
-        uint32_t offset = vmsvga_read(svga, SVGA2_REG_FB_OFFSET);
-        uint32_t device_size = vmsvga_read(svga, SVGA2_REG_FB_SIZE);
-        uint64_t visible = (uint64_t)svga->pitch * svga->height;
-        if (!svga->width || !svga->height || svga->bpp != 32U ||
-            (uint64_t)svga->pitch < (uint64_t)svga->width * 4U ||
-            offset >= svga->fb_size || visible > svga->fb_size - offset ||
-            device_size < visible || visible > SIZE_MAX)
-            return -ENODEV;
-        svga->fb_phys += offset;
-        svga->fb_virt += offset;
-        svga->fb_size = (size_t)visible;
-        ret = vmsvga_scanout_self_test(dev, svga);
-        if (ret) return ret;
-        ret = gpu_device_register(dev);
-        if (ret) return ret;
-        svga->published = 1;
-        klog_event(KLOG_INFO, "GPU", "SVGA-II ready: %ux%ux%u pitch=%u FIFO=%u bytes\n",
-                   svga->width, svga->height, svga->bpp, svga->pitch, svga->fifo_bytes);
-        return 0;
+static int vmsvga_init_svga2(device_t *dev, vmsvga_device_t *svga,
+                             resource_t *fifo) {
+    vmsvga_write(svga, SVGA2_REG_ID, SVGA2_ID);
+    if (vmsvga_read(svga, SVGA2_REG_ID) != SVGA2_ID) {
+        klog_event(KLOG_ERR, "GPU", "SVGAv2 ID negotiation failed\n");
+        return -1;
     }
+    svga->configured = 1;
+    vmsvga_write(svga, SVGA2_REG_ENABLE, 0);
+    vmsvga_write(svga, SVGA2_REG_CONFIG_DONE, 0);
+    if (vmsvga_read(svga, SVGA2_REG_ENABLE) ||
+        vmsvga_read(svga, SVGA2_REG_CONFIG_DONE) ||
+        vmsvga_read(svga, SVGA2_REG_BUSY)) return -EIO;
+    uint32_t bytes = vmsvga_read(svga, SVGA2_REG_MEM_SIZE);
+    if (bytes == 0xffffffffU) return -ENODEV;
+    if (bytes < 16U + 24U || bytes - 1U > fifo->end - fifo->start) return -EIO;
+    svga->fifo_bytes = bytes;
+    svga->fifo_min = 16U;
+    svga->fifo_max = bytes & ~3U;
+    writel(svga->fifo_min, (volatile void *)(svga->fifo + SVGA2_FIFO_MIN));
+    writel(svga->fifo_max, (volatile void *)(svga->fifo + SVGA2_FIFO_MAX));
+    writel(svga->fifo_min, (volatile void *)(svga->fifo + SVGA2_FIFO_NEXT));
+    writel(svga->fifo_min, (volatile void *)(svga->fifo + SVGA2_FIFO_STOP));
+    svga->fifo_ready = 1;
+    wmb();
+    vmsvga_write(svga, SVGA2_REG_WIDTH, 1024U);
+    vmsvga_write(svga, SVGA2_REG_HEIGHT, 768U);
+    vmsvga_write(svga, SVGA2_REG_BPP, 32U);
+    vmsvga_write(svga, SVGA2_REG_ENABLE, 1U);
+    vmsvga_write(svga, SVGA2_REG_CONFIG_DONE, 1U);
 
+    svga->width = vmsvga_read(svga, SVGA2_REG_WIDTH);
+    svga->height = vmsvga_read(svga, SVGA2_REG_HEIGHT);
+    svga->bpp = vmsvga_read(svga, SVGA2_REG_BPP);
+    svga->pitch = vmsvga_read(svga, SVGA2_REG_BYTES_PER_LINE);
+    uint32_t offset = vmsvga_read(svga, SVGA2_REG_FB_OFFSET);
+    uint32_t device_size = vmsvga_read(svga, SVGA2_REG_FB_SIZE);
+    uint64_t visible = (uint64_t)svga->pitch * svga->height;
+    if (!svga->width || !svga->height || svga->bpp != 32U ||
+        (uint64_t)svga->pitch < (uint64_t)svga->width * 4U ||
+        offset >= svga->fb_size || visible > svga->fb_size - offset ||
+        device_size < visible || visible > SIZE_MAX)
+        return -ENODEV;
+    svga->fb_phys += offset;
+    svga->fb_virt += offset;
+    svga->fb_size = (size_t)visible;
+    int ret = vmsvga_scanout_self_test(dev, svga);
+    if (ret) return ret;
+    ret = gpu_device_register(dev);
+    if (ret) return ret;
+    svga->published = 1;
+    klog_event(KLOG_INFO, "GPU", "SVGA-II ready: %ux%ux%u pitch=%u FIFO=%u bytes\n",
+               svga->width, svga->height, svga->bpp, svga->pitch, svga->fifo_bytes);
+    return 0;
+}
+
+static int vmsvga_init_svga3(device_t *dev, vmsvga_device_t *svga,
+                             resource_t *regs) {
     if ((size_t)(regs->end - regs->start + 1U) < SVGA3_REG_IRQ_STATUS + 4U)
         return -1;
-
     vmsvga_write(svga, SVGA3_REG_ID, SVGA3_ID);
     if (vmsvga_read(svga, SVGA3_REG_ID) != SVGA3_ID) {
         klog_event(KLOG_ERR, "GPU", "SVGAv3 ID negotiation failed\n");
@@ -592,15 +575,11 @@ static int vmsvga_probe(device_t *dev) {
     vmsvga_write(svga, SVGA3_REG_IRQ_MASK, 0);
     vmsvga_write(svga, SVGA3_REG_IRQ_STATUS, 0);
 
-    /* SVGAv3 needs its device context running before it accepts update
-     * commands.  This is the critical difference from the old VMSVGA path. */
     svga3_start_context_t start = {
-        .command = SVGA3_CMD_DC_START_STOP,
-        .enable = 1,
-        .context = SVGA3_CB_CONTEXT_0,
+        .command = SVGA3_CMD_DC_START_STOP, .enable = 1, .context = SVGA3_CB_CONTEXT_0,
     };
     mutex_lock(&svga->lock);
-    ret = vmsvga_submit(svga, &start, sizeof(start), SVGA3_CB_CONTEXT_DEVICE, 0);
+    int ret = vmsvga_submit(svga, &start, sizeof(start), SVGA3_CB_CONTEXT_DEVICE, 0);
     mutex_unlock(&svga->lock);
     if (ret) return ret;
 
@@ -611,8 +590,6 @@ static int vmsvga_probe(device_t *dev) {
     vmsvga_write(svga, SVGA3_REG_BPP, 32U);
     vmsvga_write(svga, SVGA3_REG_ENABLE, 1U);
     vmsvga_write(svga, SVGA3_REG_CONFIG_DONE, 1U);
-    /* Enable dirty-VRAM tracking too: it makes VBox refresh direct framebuffer
-     * writes even between explicit FBIO_FLUSH calls. */
     vmsvga_write(svga, SVGA3_REG_TRACES, 1U);
 
     svga->width = vmsvga_read(svga, SVGA3_REG_WIDTH);
@@ -629,28 +606,47 @@ static int vmsvga_probe(device_t *dev) {
         (device_fb_size && device_fb_size < visible))
         return -1;
 
-    /* BAR2 is the complete VRAM aperture.  The primary scanout starts at the
-     * device-selected FB_OFFSET, which is not guaranteed to be zero on VBox.
-     * Only expose the visible scanout to userspace; handing LVGL all of VRAM
-     * makes it infer an invalid direct-render buffer layout. */
     svga->fb_phys += fb_offset;
     svga->fb_virt += fb_offset;
     svga->fb_size = visible;
-
     dev->drv_priv = svga;
-    if (gpu_device_register(dev) < 0) {
-        return -1;
-    }
+    if (gpu_device_register(dev) < 0) return -1;
     svga->published = 1;
-    if (vmsvga_scanout_self_test(dev, svga) != 0) {
-        return -1;
-    }
-
+    if (vmsvga_scanout_self_test(dev, svga) != 0) return -1;
     klog_event(KLOG_INFO, "GPU", "SVGAv3 ready: %ux%ux%u pitch=%u offset=0x%x (FB: %lu KiB at 0x%lx)\n",
                svga->width, svga->height, svga->bpp,
                svga->pitch, fb_offset, (unsigned long)(svga->fb_size / 1024U),
                (unsigned long)svga->fb_phys);
     return 0;
+}
+
+static int vmsvga_probe(device_t *dev) {
+    if (g_vmsvga.owner) return -EBUSY;
+    int ownership = gpu_device_physical_mapping_init(dev);
+    if (ownership) return ownership;
+    vmsvga_device_t *svga = &g_vmsvga;
+    memset(svga, 0, sizeof(*svga));
+    svga->owner = dev;
+    dev->drv_priv = svga;
+    mutex_init(&svga->lock);
+    int ret = device_add_execution_action(dev, vmsvga_stop, vmsvga_release, svga);
+    if (ret) { dev->drv_priv = NULL; memset(svga, 0, sizeof(*svga)); return ret; }
+    ret = driver_dma_buffer_create(dev, PAGE_SIZE, PAGE_SIZE, &svga->command_mem);
+    if (ret) return ret;
+    svga->command_page = driver_dma_buffer_data(svga->command_mem);
+    svga->command_dma = driver_dma_buffer_address(svga->command_mem);
+    memset(svga->command_page, 0, PAGE_SIZE);
+    svga->pci_touched = 1;
+    ret = pci_enable_and_assign_bars(dev);
+    if (ret) return ret;
+
+    svga->legacy = pci_device_id(dev) ==
+                   ((uint32_t)VMSVGA_VENDOR_ID << 16 | VMSVGA2_DEVICE_ID);
+    resource_t *regs = NULL, *fifo = NULL;
+    ret = vmsvga_map_bars(dev, svga, &regs, &fifo);
+    if (ret) return ret;
+    return svga->legacy ? vmsvga_init_svga2(dev, svga, fifo)
+                        : vmsvga_init_svga3(dev, svga, regs);
 }
 
 static int vmsvga_remove(device_t *dev) {

@@ -127,135 +127,55 @@ fn securebits_frozen(securebits: u32) -> u32 {
 }
 
 /// # Safety
-/// `op`/`a1..a4` are the raw syscall arguments; only the operations that need
-/// a user pointer dereference it, through the C bridges.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
-    let t = unsafe { a20_pp_current() };
-    match op as i32 {
-        PR_GET_DUMPABLE => {
-            if t.is_null() || unsafe { a20_pp_has_mm(t) } == 0 {
-                return ESRCH;
-            }
-            unsafe { a20_pp_mm_dumpable(t) as i64 }
-        }
-        PR_SET_DUMPABLE => {
-            if t.is_null() || unsafe { a20_pp_has_mm(t) } == 0 {
-                return ESRCH;
-            }
-            if a1 > 1 {
-                return EINVAL;
-            }
-            unsafe { a20_pp_mm_set_dumpable(t, a1 as i32) };
-            0
-        }
-        PR_SET_PDEATHSIG => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            if a1 >= NSIG {
-                return EINVAL;
-            }
-            // A parent that is already gone is reported with -ESRCH; the
-            // parent's state is sampled before the target's field is written,
-            // so the two park locks are never nested.
-            if unsafe { a20_pp_parent_alive(t) } == 0 {
-                return ESRCH;
-            }
-            unsafe { a20_pp_set_pdeathsig(t, a1 as i32) };
-            0
-        }
-        PR_GET_PDEATHSIG => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            let sig = unsafe { a20_pp_get_pdeathsig(t) };
-            unsafe { a20_pp_copy_out_sig(a1, sig) as i64 }
-        }
-        PR_SET_NAME => {
-            if !t.is_null() {
-                unsafe { a20_pp_set_name(t, a1) };
-            }
-            0
-        }
-        PR_GET_NAME => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            unsafe { a20_pp_get_name(t, a1) as i64 }
-        }
-        PR_CAPBSET_READ => {
-            if t.is_null() || a1 > CAP_LAST_CAP {
-                return EINVAL;
-            }
-            let bounding = unsafe { a20_pp_cap_bounding(t) };
-            if bounding & (1u64 << a1) != 0 { 1 } else { 0 }
-        }
-        PR_CAPBSET_DROP => {
-            if t.is_null() || a1 > CAP_LAST_CAP {
-                return EINVAL;
-            }
-            if unsafe { a20_pp_has_cap(t, CAP_SETPCAP) } == 0 {
+unsafe fn prctl_cap_ambient(t: *mut core::ffi::c_void, sub: u64, cap: u64) -> i64 {
+    if t.is_null() {
+        return ESRCH;
+    }
+    if sub == PR_CAP_AMBIENT_CLEAR_ALL {
+        unsafe { a20_pp_set_cap_ambient(t, 0) };
+        return 0;
+    }
+    if cap > CAP_LAST_CAP {
+        return EINVAL;
+    }
+    let bit = 1u64 << cap;
+    let ambient = unsafe { a20_pp_cap_ambient(t) };
+    match sub {
+        PR_CAP_AMBIENT_IS_SET => ((ambient & bit) != 0) as i64,
+        PR_CAP_AMBIENT_RAISE => {
+            if unsafe { a20_pp_get_securebits(t) } & SECBIT_NO_CAP_AMBIENT_RAISE != 0
+                || unsafe { a20_pp_cap_permitted(t) } & bit == 0
+                || unsafe { a20_pp_cap_inheritable(t) } & bit == 0
+            {
                 return EPERM;
             }
-            unsafe { a20_pp_cap_drop(t, a1 as u32) };
+            unsafe { a20_pp_set_cap_ambient(t, ambient | bit) };
             0
         }
-        PR_CAP_AMBIENT => {
-            if t.is_null() {
-                return ESRCH;
+        PR_CAP_AMBIENT_LOWER => {
+            if ambient & bit == 0 {
+                return EPERM;
             }
-            let sub = a1;
-            let cap = a2;
-            if sub == PR_CAP_AMBIENT_CLEAR_ALL {
-                unsafe { a20_pp_set_cap_ambient(t, 0) };
-                return 0;
-            }
-            if sub != PR_CAP_AMBIENT_IS_SET
-                && sub != PR_CAP_AMBIENT_RAISE
-                && sub != PR_CAP_AMBIENT_LOWER
-            {
-                return EINVAL;
-            }
-            if cap > CAP_LAST_CAP {
-                return EINVAL;
-            }
-            let bit = 1u64 << cap;
-            let ambient = unsafe { a20_pp_cap_ambient(t) };
-            match sub {
-                PR_CAP_AMBIENT_IS_SET => ((ambient & bit) != 0) as i64,
-                PR_CAP_AMBIENT_RAISE => {
-                    if unsafe { a20_pp_get_securebits(t) } & SECBIT_NO_CAP_AMBIENT_RAISE != 0 {
-                        return EPERM;
-                    }
-                    let permitted = unsafe { a20_pp_cap_permitted(t) };
-                    let inheritable = unsafe { a20_pp_cap_inheritable(t) };
-                    if permitted & bit == 0 || inheritable & bit == 0 {
-                        return EPERM;
-                    }
-                    unsafe { a20_pp_set_cap_ambient(t, ambient | bit) };
-                    0
-                }
-                PR_CAP_AMBIENT_LOWER => {
-                    if ambient & bit == 0 {
-                        return EPERM;
-                    }
-                    unsafe { a20_pp_set_cap_ambient(t, ambient & !bit) };
-                    0
-                }
-                _ => EINVAL,
-            }
+            unsafe { a20_pp_set_cap_ambient(t, ambient & !bit) };
+            0
         }
-        PR_GET_SECUREBITS => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            unsafe { a20_pp_get_securebits(t) as i64 }
-        }
+        _ => EINVAL,
+    }
+}
+
+unsafe fn prctl_policy_bits(op: i32, t: *mut core::ffi::c_void, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    if op == PR_GET_THP_DISABLE {
+        return if t.is_null() { 0 } else { unsafe { a20_pp_thp(t) as i64 } };
+    }
+    if op == PR_GET_SECCOMP {
+        return unsafe { a20_pp_seccomp_mode(t) };
+    }
+    if t.is_null() {
+        return ESRCH;
+    }
+    match op {
+        PR_GET_SECUREBITS => unsafe { a20_pp_get_securebits(t) as i64 },
         PR_SET_SECUREBITS => {
-            if t.is_null() {
-                return ESRCH;
-            }
             let bits = a1 as u32;
             if bits & !SECUREBITS_ALL != 0 {
                 return EINVAL;
@@ -264,7 +184,6 @@ pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
                 return EPERM;
             }
             let cur = unsafe { a20_pp_get_securebits(t) };
-            /* Setting a frozen bit is refused; clearing is always allowed. */
             if bits & securebits_frozen(cur) != 0 {
                 return EPERM;
             }
@@ -272,13 +191,6 @@ pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
             0
         }
         PR_SET_KEEPCAPS => {
-            /* Linux accepts only 0/1 here and ignores the remaining arguments,
-             * so this arm does not impose the stricter arity check the ops
-             * above use.  io_uring and the capability-aware tools (iputils'
-             * ping is one) call this before dropping uid and again after. */
-            if t.is_null() {
-                return ESRCH;
-            }
             if a1 > 1 {
                 return EINVAL;
             }
@@ -294,55 +206,77 @@ pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
             0
         }
         PR_SET_NO_NEW_PRIVS => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            if a1 != 1 || a2 != 0 || a3 != 0 || a4 != 0 {
-                return EINVAL;
-            }
+            if a1 != 1 || a2 != 0 || a3 != 0 || a4 != 0 { return EINVAL; }
             unsafe { a20_pp_set_nnps(t) };
             0
         }
         PR_GET_NO_NEW_PRIVS => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            if a1 != 0 || a2 != 0 || a3 != 0 || a4 != 0 {
-                return EINVAL;
-            }
+            if a1 != 0 || a2 != 0 || a3 != 0 || a4 != 0 { return EINVAL; }
             unsafe { a20_pp_nnps(t) as i64 }
         }
         PR_SET_THP_DISABLE => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            if a1 > 1 || a2 != 0 || a3 != 0 || a4 != 0 {
-                return EINVAL;
-            }
+            if a1 > 1 || a2 != 0 || a3 != 0 || a4 != 0 { return EINVAL; }
             unsafe { a20_pp_set_thp(t, a1 as i32) };
             0
         }
-        PR_GET_THP_DISABLE => {
-            if t.is_null() {
-                0
-            } else {
-                unsafe { a20_pp_thp(t) as i64 }
-            }
-        }
         PR_SET_SECCOMP => {
-            if t.is_null() {
-                return ESRCH;
-            }
-            if a1 == SECCOMP_MODE_STRICT {
-                unsafe { a20_pp_seccomp_strict(t) }
-            } else if a1 == SECCOMP_MODE_FILTER {
-                unsafe { a20_pp_seccomp_filter(t, a2) }
-            } else {
-                EINVAL
-            }
+            if a1 == SECCOMP_MODE_STRICT { unsafe { a20_pp_seccomp_strict(t) } }
+            else if a1 == SECCOMP_MODE_FILTER { unsafe { a20_pp_seccomp_filter(t, a2) } }
+            else { EINVAL }
         }
-        PR_GET_SECCOMP => unsafe { a20_pp_seccomp_mode(t) },
         _ => EINVAL,
+    }
+}
+
+/// `op`/`a1..a4` are the raw syscall arguments; only the operations that need
+/// a user pointer dereference it, through the C bridges.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let t = unsafe { a20_pp_current() };
+    let op_i = op as i32;
+    match op_i {
+        PR_GET_DUMPABLE => {
+            if t.is_null() || unsafe { a20_pp_has_mm(t) } == 0 { return ESRCH; }
+            unsafe { a20_pp_mm_dumpable(t) as i64 }
+        }
+        PR_SET_DUMPABLE => {
+            if t.is_null() || unsafe { a20_pp_has_mm(t) } == 0 { return ESRCH; }
+            if a1 > 1 { return EINVAL; }
+            unsafe { a20_pp_mm_set_dumpable(t, a1 as i32) };
+            0
+        }
+        PR_SET_PDEATHSIG => {
+            if t.is_null() { return ESRCH; }
+            if a1 >= NSIG { return EINVAL; }
+            if unsafe { a20_pp_parent_alive(t) } == 0 { return ESRCH; }
+            unsafe { a20_pp_set_pdeathsig(t, a1 as i32) };
+            0
+        }
+        PR_GET_PDEATHSIG => {
+            if t.is_null() { return ESRCH; }
+            let sig = unsafe { a20_pp_get_pdeathsig(t) };
+            unsafe { a20_pp_copy_out_sig(a1, sig) as i64 }
+        }
+        PR_SET_NAME => {
+            if !t.is_null() { unsafe { a20_pp_set_name(t, a1) }; }
+            0
+        }
+        PR_GET_NAME => {
+            if t.is_null() { return ESRCH; }
+            unsafe { a20_pp_get_name(t, a1) as i64 }
+        }
+        PR_CAPBSET_READ => {
+            if t.is_null() || a1 > CAP_LAST_CAP { return EINVAL; }
+            ((unsafe { a20_pp_cap_bounding(t) } & (1u64 << a1)) != 0) as i64
+        }
+        PR_CAPBSET_DROP => {
+            if t.is_null() || a1 > CAP_LAST_CAP { return EINVAL; }
+            if unsafe { a20_pp_has_cap(t, CAP_SETPCAP) } == 0 { return EPERM; }
+            unsafe { a20_pp_cap_drop(t, a1 as u32) };
+            0
+        }
+        PR_CAP_AMBIENT => unsafe { prctl_cap_ambient(t, a1, a2) },
+        _ => unsafe { prctl_policy_bits(op_i, t, a1, a2, a3, a4) },
     }
 }
 

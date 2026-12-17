@@ -1433,44 +1433,157 @@ static const gpu_dev_ops_t gpu_ops = {
 
 static void virtio_gpu_release_buffers(virtio_gpu_inst_t *inst);
 
+static int virtio_gpu_send_nodata(virtio_gpu_inst_t *inst, void *req,
+                                  size_t req_len) {
+    struct virtio_gpu_ctrl_hdr resp ALIGNED(64);
+    memset(&resp, 0, sizeof(resp));
+    return (virtio_gpu_send_cmd(inst, req, req_len, &resp, sizeof(resp)) < 0 ||
+            resp.type != VIRTIO_GPU_RESP_OK_NODATA) ? -EIO : 0;
+}
+
+static int virtio_gpu_setup_controlq(virtio_gpu_inst_t *inst) {
+    virtio_transport_t *vt = &inst->vt;
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_SEL, 0);
+    if (vt->read32(vt, VIRTIO_MMIO_QUEUE_NUM_MAX) < VIRTIO_GPU_QUEUE_SIZE ||
+        vt->read32(vt, VIRTIO_MMIO_QUEUE_READY) != 0)
+        return -EIO;
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_NUM, VIRTIO_GPU_QUEUE_SIZE);
+    memset(inst->desc, 0, sizeof(inst->desc));
+    memset(&inst->avail, 0, sizeof(inst->avail));
+    memset(&inst->used, 0, sizeof(inst->used));
+    arch_dma_sync_for_device(inst->desc, sizeof(inst->desc));
+    arch_dma_sync_for_device(&inst->avail, sizeof(inst->avail));
+    arch_dma_sync_for_device(&inst->used, sizeof(inst->used));
+
+    uint64_t desc_pa  = virtio_gpu_inst_dma(inst, inst->desc);
+    uint64_t avail_pa = virtio_gpu_inst_dma(inst, &inst->avail);
+    uint64_t used_pa  = virtio_gpu_inst_dma(inst, &inst->used);
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_LOW,    (uint32_t)(desc_pa));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_HIGH,   (uint32_t)(desc_pa >> 32));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_LOW,  (uint32_t)(avail_pa));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_HIGH, (uint32_t)(avail_pa >> 32));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_LOW,  (uint32_t)(used_pa));
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_HIGH, (uint32_t)(used_pa >> 32));
+    mb();
+    vt->write32(vt, VIRTIO_MMIO_QUEUE_READY, 1);
+    mb();
+    return 0;
+}
+
+static int virtio_gpu_setup_scanout(device_t *dev, virtio_gpu_inst_t *inst) {
+    inst->width = 1024;
+    inst->height = 768;
+    inst->bpp = 32;
+    struct virtio_gpu_resp_display_info *disp = kmalloc(sizeof(*disp));
+    if (disp) {
+        struct virtio_gpu_get_display_info req;
+        memset(&req, 0, sizeof(req));
+        req.hdr.type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
+        memset(disp, 0, sizeof(*disp));
+        if (virtio_gpu_send_cmd(inst, &req, sizeof(req), disp, sizeof(*disp)) == 0 &&
+            disp->hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO &&
+            disp->width > 0 && disp->height > 0) {
+            inst->width = disp->width;
+            inst->height = disp->height;
+        }
+        kfree(disp);
+    }
+    size_t pixel_bytes = inst->bpp / 8;
+    if (!pixel_bytes || !inst->width || !inst->height ||
+        inst->width > SIZE_MAX / inst->height / pixel_bytes)
+        return -EIO;
+    inst->fb_size = (size_t)inst->width * inst->height * pixel_bytes;
+    if (vmo_create_contiguous(inst->fb_size, &inst->fb_memory))
+        return -EIO;
+    uint64_t fb_physical;
+    size_t fb_extent;
+    if (vmo_contiguous_info(inst->fb_memory, &fb_physical, &fb_extent) ||
+        fb_physical > (uintptr_t)-1)
+        return -EIO;
+    inst->fb_phys = (uintptr_t)fb_physical;
+    arch_dma_sync_for_device((void *)(PAGE_OFFSET + inst->fb_phys), inst->fb_size);
+
+    struct virtio_gpu_resource_create_2d create ALIGNED(64);
+    memset(&create, 0, sizeof(create));
+    create.hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
+    create.resource_id = 1;
+    create.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
+    create.width = inst->width;
+    create.height = inst->height;
+    if (virtio_gpu_send_nodata(inst, &create, sizeof(create)) < 0)
+        return -EIO;
+
+    struct {
+        struct virtio_gpu_resource_attach_backing req;
+        struct virtio_gpu_mem_entry entry;
+    } attach ALIGNED(64);
+    memset(&attach, 0, sizeof(attach));
+    attach.req.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
+    attach.req.resource_id = 1;
+    attach.req.nr_entries = 1;
+    attach.entry.addr = inst->fb_phys;
+    attach.entry.length = inst->fb_size;
+    if (virtio_gpu_send_nodata(inst, &attach, sizeof(attach)) < 0)
+        return -EIO;
+
+    struct virtio_gpu_set_scanout scanout ALIGNED(64);
+    memset(&scanout, 0, sizeof(scanout));
+    scanout.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT;
+    scanout.r.width = inst->width;
+    scanout.r.height = inst->height;
+    scanout.resource_id = 1;
+    if (virtio_gpu_send_nodata(inst, &scanout, sizeof(scanout)) < 0)
+        return -EIO;
+
+    virtio_gpu_fetch_edid(inst);
+    return gpu_flush(dev, 0, 0, inst->width, inst->height) < 0 ? -EIO : 0;
+}
+
+static void virtio_gpu_log_capsets(virtio_gpu_inst_t *inst) {
+    if (!inst->virgl) {
+        klog_event(KLOG_INFO, "GPU", "virtio-gpu 2D only (no VIRGL feature)\n");
+        return;
+    }
+    uint32_t cid = 0, cver = 0, csize = 0;
+    int any_capset = 0;
+    for (uint32_t idx = 0; idx < 16; idx++) {
+        if (virtio_gpu_get_capset_info(inst, idx, &cid, &cver, &csize) < 0 ||
+            (cid == 0 && csize == 0))
+            break;
+        any_capset = 1;
+        klog_event(KLOG_INFO, "GPU",
+                   "virtio-gpu 3D: capset[%u] id=%u ver=%u size=%u ctx_init=%d blob=%d hostmem=%lu MB\n",
+                   idx, cid, cver, csize, inst->context_init, inst->resource_blob,
+                   (unsigned long)(inst->host_visible_size >> 20));
+    }
+    if (!any_capset)
+        klog_event(KLOG_INFO, "GPU", "virtio-gpu 3D negotiated but capset query failed\n");
+}
+
 static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *transport) {
     virtio_gpu_inst_t *inst = dev->drv_priv;
     inst->vt = *transport;
-    
     virtio_transport_t *vt = &inst->vt;
 
-    uint32_t magic = vt->read32(vt, VIRTIO_MMIO_MAGIC);
-    uint32_t version = vt->read32(vt, VIRTIO_MMIO_VERSION);
-    uint32_t device_id = vt->read32(vt, VIRTIO_MMIO_DEVICE_ID);
-    if (magic != 0x74726976U || version != 2U || device_id != 16U)
+    if (vt->read32(vt, VIRTIO_MMIO_MAGIC) != 0x74726976U ||
+        vt->read32(vt, VIRTIO_MMIO_VERSION) != 2U ||
+        vt->read32(vt, VIRTIO_MMIO_DEVICE_ID) != 16U)
         return -1;
-    
+
     inst->transport_live = 1;
     int reset = virtio_transport_reset(vt, 100);
-    if (reset) return reset; /* Core remove retains this same instance on failure. */
+    if (reset) return reset;
     uint32_t status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
     vt->write32(vt, VIRTIO_MMIO_STATUS, status);
     mb();
-    
+
     vt->write32(vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
     uint32_t features_lo = vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
+    const uint32_t want_lo = (1U << VIRTIO_GPU_F_VIRGL) | (1U << VIRTIO_GPU_F_EDID) |
+                             (1U << VIRTIO_GPU_F_RESOURCE_BLOB) |
+                             (1U << VIRTIO_GPU_F_CONTEXT_INIT);
+    uint32_t driver_lo = features_lo & want_lo;
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
-    /* Advertise the 2D display features plus virgl (3D) if the host offers
-     * it; the virtio-gpu-gl device enables VIRTIO_GPU_F_VIRGL. */
-    uint32_t driver_lo = 0;
-    if (features_lo & (1U << VIRTIO_GPU_F_VIRGL))
-        driver_lo |= (1U << VIRTIO_GPU_F_VIRGL);
-    if (features_lo & (1U << VIRTIO_GPU_F_EDID))
-        driver_lo |= (1U << VIRTIO_GPU_F_EDID);
-    /* CONTEXT_INIT has to be *negotiated*, not merely observed.  The host only
-     * honours the context_init field of CTX_CREATE when the bit is in the
-     * driver's feature set, so reading it from the device's bits and leaving it
-     * out of ours made GETPARAM report CONTEXT_INIT=1 while every context was
-     * created the legacy way. */
-    if (features_lo & (1U << VIRTIO_GPU_F_RESOURCE_BLOB))
-        driver_lo |= (1U << VIRTIO_GPU_F_RESOURCE_BLOB);
-    if (features_lo & (1U << VIRTIO_GPU_F_CONTEXT_INIT))
-        driver_lo |= (1U << VIRTIO_GPU_F_CONTEXT_INIT);
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, driver_lo);
     inst->virgl = (driver_lo & (1U << VIRTIO_GPU_F_VIRGL)) != 0;
     inst->context_init = (driver_lo & (1U << VIRTIO_GPU_F_CONTEXT_INIT)) != 0;
@@ -1485,186 +1598,45 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
             break;
         }
     }
-    
+
     vt->write32(vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
     uint32_t features_hi = vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
     if (!(features_hi & VIRTIO_F_VERSION_1_BIT))
         goto fail;
-    uint32_t driver_hi = features_hi & VIRTIO_F_VERSION_1_BIT;
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
-    vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, driver_hi);
+    vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, features_hi & VIRTIO_F_VERSION_1_BIT);
     mb();
-    
+
     status |= VIRTIO_STATUS_FEATURES_OK;
     vt->write32(vt, VIRTIO_MMIO_STATUS, status);
     mb();
     if (!(vt->read32(vt, VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK))
         goto fail;
-    
-    // Setup controlq (queue 0)
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_SEL, 0);
-    uint32_t qmax = vt->read32(vt, VIRTIO_MMIO_QUEUE_NUM_MAX);
-    if (qmax < VIRTIO_GPU_QUEUE_SIZE)
+    if (virtio_gpu_setup_controlq(inst) < 0)
         goto fail;
-    if (vt->read32(vt, VIRTIO_MMIO_QUEUE_READY) != 0)
-        goto fail;
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_NUM, VIRTIO_GPU_QUEUE_SIZE);
 
-    memset(inst->desc, 0, sizeof(inst->desc));
-    memset(&inst->avail, 0, sizeof(inst->avail));
-    memset(&inst->used, 0, sizeof(inst->used));
-    arch_dma_sync_for_device(inst->desc, sizeof(inst->desc));
-    arch_dma_sync_for_device(&inst->avail, sizeof(inst->avail));
-    arch_dma_sync_for_device(&inst->used, sizeof(inst->used));
-    
-    uint64_t desc_pa  = virtio_gpu_inst_dma(inst, inst->desc);
-    uint64_t avail_pa = virtio_gpu_inst_dma(inst, &inst->avail);
-    uint64_t used_pa  = virtio_gpu_inst_dma(inst, &inst->used);
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_LOW,   (uint32_t)(desc_pa));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DESC_HIGH,  (uint32_t)(desc_pa >> 32));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_LOW, (uint32_t)(avail_pa));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DRIVER_HIGH,(uint32_t)(avail_pa >> 32));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_LOW, (uint32_t)(used_pa));
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_DEVICE_HIGH,(uint32_t)(used_pa >> 32));
-    mb();
-    vt->write32(vt, VIRTIO_MMIO_QUEUE_READY, 1);
-    mb();
-    
     status |= VIRTIO_STATUS_DRIVER_OK;
     vt->write32(vt, VIRTIO_MMIO_STATUS, status);
     mb();
 
     if (vt->irq >= 0) {
         unsigned long irq_flags = vt->shared_irq ? IRQF_SHARED : 0;
-        if (request_irq((uint32_t)vt->irq, virtio_gpu_irq_handler,
-                        irq_flags, inst) == 0) {
+        if (request_irq((uint32_t)vt->irq, virtio_gpu_irq_handler, irq_flags, inst) == 0) {
             inst->irq_registered = 1;
         } else {
-            /* Never park on an interrupt that will not arrive; the bounded
-             * poll/yield path remains the completion model. */
-            klog_event(KLOG_INFO, "GPU", "IRQ %d registration failed; using polling\n",
-                       vt->irq);
+            klog_event(KLOG_INFO, "GPU", "IRQ %d registration failed; using polling\n", vt->irq);
             vt->irq = -1;
         }
     }
 
-    /* Ask the host for scanout 0's real geometry.  VIRTIO_GPU_CMD_GET_DISPLAY_INFO
-     * was defined here from the start but never sent, so the mode the guest
-     * advertises to the compositor was a hardcoded 1024x768 that had nothing to
-     * do with the window QEMU was actually showing.  A host that reports zero
-     * (headless, or a window smaller than the fallback) leaves the fallback in
-     * place rather than producing a zero-sized mode. */
-    inst->width = 1024;
-    inst->height = 768;
-    inst->bpp = 32;
-    {
-        struct virtio_gpu_resp_display_info *resp =
-            kmalloc(sizeof(*resp));
-        if (resp) {
-            struct virtio_gpu_get_display_info req;
-            memset(&req, 0, sizeof(req));
-            req.hdr.type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO;
-            req.scanout = 0;
-            memset(resp, 0, sizeof(*resp));
-            if (virtio_gpu_send_cmd(inst, &req, sizeof(req),
-                                    resp, sizeof(*resp)) == 0 &&
-                resp->hdr.type == VIRTIO_GPU_RESP_OK_DISPLAY_INFO &&
-                resp->width > 0 && resp->height > 0) {
-                inst->width = resp->width;
-                inst->height = resp->height;
-            }
-            kfree(resp);
-        }
-    }
-    size_t pixel_bytes = inst->bpp / 8;
-    if (!pixel_bytes || !inst->width || !inst->height ||
-        inst->width > SIZE_MAX / inst->height / pixel_bytes) goto fail;
-    inst->fb_size = (size_t)inst->width * inst->height * pixel_bytes;
-    if (vmo_create_contiguous(inst->fb_size, &inst->fb_memory)) goto fail;
-    uint64_t fb_physical;
-    size_t fb_extent;
-    if (vmo_contiguous_info(inst->fb_memory, &fb_physical, &fb_extent) ||
-        fb_physical > (uintptr_t)-1) goto fail;
-    inst->fb_phys = (uintptr_t)fb_physical;
-    arch_dma_sync_for_device((void *)(PAGE_OFFSET + inst->fb_phys), inst->fb_size);
-
-    struct virtio_gpu_resource_create_2d create ALIGNED(64);
-    memset(&create, 0, sizeof(create));
-    create.hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D;
-    create.resource_id = 1;
-    create.format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
-    create.width = inst->width;
-    create.height = inst->height;
-    
-    struct virtio_gpu_ctrl_hdr resp ALIGNED(64);
-    memset(&resp, 0, sizeof(resp));
-    if (virtio_gpu_send_cmd(inst, &create, sizeof(create), &resp, sizeof(resp)) < 0 ||
-        resp.type != VIRTIO_GPU_RESP_OK_NODATA)
+    if (virtio_gpu_setup_scanout(dev, inst) < 0)
         goto fail;
-    
-    struct {
-        struct virtio_gpu_resource_attach_backing req;
-        struct virtio_gpu_mem_entry entry;
-    } attach ALIGNED(64);
-    memset(&attach, 0, sizeof(attach));
-    attach.req.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
-    attach.req.resource_id = 1;
-    attach.req.nr_entries = 1;
-    attach.entry.addr = inst->fb_phys;
-    attach.entry.length = inst->fb_size;
-    
-    memset(&resp, 0, sizeof(resp));
-    if (virtio_gpu_send_cmd(inst, &attach, sizeof(attach), &resp, sizeof(resp)) < 0 ||
-        resp.type != VIRTIO_GPU_RESP_OK_NODATA)
-        goto fail;
-    
-    struct virtio_gpu_set_scanout scanout ALIGNED(64);
-    memset(&scanout, 0, sizeof(scanout));
-    scanout.hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT;
-    scanout.r.x = 0;
-    scanout.r.y = 0;
-    scanout.r.width = inst->width;
-    scanout.r.height = inst->height;
-    scanout.scanout_id = 0;
-    scanout.resource_id = 1;
-    
-    memset(&resp, 0, sizeof(resp));
-    if (virtio_gpu_send_cmd(inst, &scanout, sizeof(scanout), &resp, sizeof(resp)) < 0 ||
-        resp.type != VIRTIO_GPU_RESP_OK_NODATA)
-        goto fail;
-
-    virtio_gpu_fetch_edid(inst);
-
-    // Initial FLUSH to transfer data and trigger QEMU window resize
-    if (gpu_flush(dev, 0, 0, inst->width, inst->height) < 0) goto fail;
 
     inst->valid = 1;
-    if (inst->host_visible_size > 0) {
-        if (gpu_device_physical_mapping_init(dev) < 0)
-            goto fail;
-    }
-    if (gpu_device_register(dev) < 0)
+    if ((inst->host_visible_size > 0 && gpu_device_physical_mapping_init(dev) < 0) ||
+        gpu_device_register(dev) < 0)
         goto fail;
-    if (inst->virgl) {
-        uint32_t cid = 0, cver = 0, csize = 0;
-        int any_capset = 0;
-        for (uint32_t idx = 0; idx < 16; idx++) {
-            if (virtio_gpu_get_capset_info(inst, idx, &cid, &cver, &csize) < 0)
-                break;
-            if (cid == 0 && csize == 0)
-                break;
-            any_capset = 1;
-            klog_event(KLOG_INFO, "GPU",
-                       "virtio-gpu 3D: capset[%u] id=%u ver=%u size=%u ctx_init=%d blob=%d hostmem=%lu MB\n",
-                       idx, cid, cver, csize, inst->context_init, inst->resource_blob,
-                       (unsigned long)(inst->host_visible_size >> 20));
-        }
-        if (!any_capset) {
-            klog_event(KLOG_INFO, "GPU", "virtio-gpu 3D negotiated but capset query failed\n");
-        }
-    } else {
-        klog_event(KLOG_INFO, "GPU", "virtio-gpu 2D only (no VIRGL feature)\n");
-    }
+    virtio_gpu_log_capsets(inst);
     klog_event(KLOG_INFO, "GPU", "virtio-gpu ready: %dx%d (FB: %lu MB at 0x%lx)\n",
                inst->width, inst->height, inst->fb_size/1024/1024, inst->fb_phys);
     return 0;
@@ -1672,8 +1644,6 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
 fail:
     vt->write32(vt, VIRTIO_MMIO_STATUS,
                 vt->read32(vt, VIRTIO_MMIO_STATUS) | VIRTIO_STATUS_FAILED);
-    /* FAILED is not a DMA-stop acknowledgement. The opted-in native remove
-     * pipeline resets and confirms stop before releasing any partial owner. */
     return -EIO;
 }
 

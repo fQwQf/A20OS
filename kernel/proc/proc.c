@@ -26,6 +26,9 @@
 #include "mm/mm.h"
 #include "mm/frame.h"
 #include "mm/vm.h"
+#ifndef CONFIG_NOMMU
+#include "mm/pt.h"
+#endif
 #include "mm/shutdown_write.h"
 #include "core/cpu.h"
 #include "core/lock_counters.h"
@@ -791,8 +794,8 @@ int proc_alloc_user_image(uintptr_t entry, vaddr_t sp, pt_root_t *pgdir,
         mm_arch_context_init(mm);
         refcount_set(&mm->refcount, 1);
         mm->mmap        = mmap;
-        mm->has_anon_virt = mm_pt_anon_prov_max() != 0;
 #ifndef CONFIG_NOMMU
+        mm->has_anon_virt = mm_pt_anon_prov_max() != 0;
         mm_file_maps_adopt(mm);
 #endif
 #ifdef CONFIG_NOMMU

@@ -553,6 +553,118 @@ impl Transaction {
         Ok(())
     }
 
+    fn release_overlapped_extents(
+        &mut self,
+        v: &Volume,
+        ino: u64,
+        size: u64,
+        sector: u64,
+        has_input: bool,
+        nodatasum: bool,
+        start: &mut u64,
+        stop: &mut u64,
+    ) -> Result<(u64, u64)> {
+        let mut removed = 0u64;
+        let mut added = 0u64;
+        let first = v.t.fs.items.partition_point(|i| i.key < Key(ino, FILE_EXTENT, 0));
+        for i in v.t.fs.items[first..]
+            .iter()
+            .take_while(|i| i.key.0 == ino && i.key.1 == FILE_EXTENT)
+        {
+            let e = Extent::parse(&i.data)?;
+            if e.kind == 1 && e.disk == 0 {
+                self.trees.fs.take(i.key)?;
+                continue;
+            }
+            let last = i.key.2.checked_add(e.len).ok_or(EIO)?;
+            let promote = e.kind == 0 && size > e.len;
+            if !promote && (last <= *start || (has_input && i.key.2 >= *stop)) {
+                continue;
+            }
+            self.release_data(v, i.key)?;
+            if e.kind == 0 || e.disk != 0 {
+                removed = removed.checked_add(e.len).ok_or(EIO)?;
+            }
+            if promote && last <= *start && i.key.2 == 0 {
+                let mut page = Bytes::zeros(v.d.sector)?;
+                if e.len > page.len() as u64 {
+                    return Err(EIO);
+                }
+                v.read_file(ino, 0, &mut page)?;
+                self.add_data(v, ino, 0, &page, nodatasum)?;
+                added += sector;
+            } else {
+                *start = (*start).min(i.key.2);
+                *stop = (*stop).max(last.min(size).next_multiple_of(sector));
+            }
+        }
+        Ok((removed, added))
+    }
+
+    fn write_inline_extent(
+        &mut self,
+        v: &Volume,
+        ino: u64,
+        off: u64,
+        size: u64,
+        input: Option<&[u8]>,
+    ) -> Result<u64> {
+        let mut inline = Bytes::zeros(21 + size as usize)?;
+        put64(&mut inline, 0, self.gen);
+        put64(&mut inline, 8, size);
+        v.read_file(ino, 0, &mut inline[21..])?;
+        if let Some(data) = input {
+            inline[21 + off as usize..]
+                .get_mut(..data.len())
+                .ok_or(EIO)?
+                .copy_from_slice(data);
+        }
+        let policy = metadata::compression_policy(v, ino)?;
+        if policy.kind != 0 {
+            if let Some(bytes) = compression::encode(policy, &inline[21..], 1, v.d.sector)? {
+                inline[16] = policy.kind;
+                inline[21..21 + bytes.len()].copy_from_slice(&bytes);
+                inline.truncate(21 + bytes.len());
+                self.mark_compression(policy.kind);
+            }
+        }
+        self.trees.fs.add(Key(ino, FILE_EXTENT, 0), inline)?;
+        Ok(size)
+    }
+
+    fn write_regular_extents(
+        &mut self,
+        v: &Volume,
+        ino: u64,
+        off: u64,
+        end: u64,
+        size: u64,
+        mut start: u64,
+        stop: u64,
+        input: Option<&[u8]>,
+        nodatasum: bool,
+    ) -> Result<u64> {
+        let mut added = 0u64;
+        while start < stop {
+            let len = (stop - start).min(65536) as usize;
+            let mut buf = Bytes::zeros(len)?;
+            let live = (size - start).min(len as u64) as usize;
+            v.read_file(ino, start, &mut buf[..live])?;
+            if let Some(data) = input {
+                let lo = off.max(start);
+                let hi = end.min(start + len as u64);
+                if lo < hi {
+                    buf[(lo - start) as usize..(hi - start) as usize]
+                        .copy_from_slice(&data[(lo - off) as usize..(hi - off) as usize]);
+                }
+            }
+            self.add_data(v, ino, start, &buf, nodatasum)?;
+            added += len as u64;
+            start += len as u64;
+        }
+        Ok(added)
+    }
+
     // None means truncate. The old tree remains readable while assembling
     // replacement data, including a partially overwritten first/last sector.
     pub fn change_file(
@@ -572,9 +684,7 @@ impl Transaction {
             return Err(-1);
         }
         let old = u64at(inode, 16);
-        let end = off
-            .checked_add(input.map_or(0, |p| p.len() as u64))
-            .ok_or(-27)?;
+        let end = off.checked_add(input.map_or(0, |p| p.len() as u64)).ok_or(-27)?;
         let size = if input.is_some() { old.max(end) } else { off };
         if size > i64::MAX as u64 {
             return Err(-27);
@@ -590,95 +700,18 @@ impl Transaction {
         }
         let sector = v.d.sector as u64;
         let mut start = off & !(sector - 1);
-        let mut stop = if input.is_some() {
-            end.next_multiple_of(sector)
-        } else {
-            start
-        };
-        let mut removed = 0u64;
-        let mut added = 0u64;
+        let mut stop = if input.is_some() { end.next_multiple_of(sector) } else { start };
         let nodatasum = flags & 1 != 0;
         let explicit_holes = u64at(&v.d.sb, 188) & (1 << 9) == 0;
-        let first =
-            v.t.fs
-                .items
-                .partition_point(|i| i.key < Key(ino, FILE_EXTENT, 0));
-        for i in v.t.fs.items[first..]
-            .iter()
-            .take_while(|i| i.key.0 == ino && i.key.1 == FILE_EXTENT)
-        {
-            let e = Extent::parse(&i.data)?;
-            if e.kind == 1 && e.disk == 0 {
-                self.trees.fs.take(i.key)?;
-                continue;
-            }
-            let last = i.key.2.checked_add(e.len).ok_or(EIO)?;
-            // Inline storage may only be used by the sole extent in a file.
-            let promote = e.kind == 0 && size > e.len;
-            if !promote && (last <= start || (input.is_some() && i.key.2 >= stop)) {
-                continue;
-            }
-            self.release_data(v, i.key)?;
-            if e.kind == 0 || e.disk != 0 {
-                removed = removed.checked_add(e.len).ok_or(EIO)?;
-            }
-            // Preserve a disjoint inline prefix without allocating the hole.
-            if promote && last <= start && i.key.2 == 0 {
-                let mut page = Bytes::zeros(v.d.sector)?;
-                if e.len > page.len() as u64 {
-                    return Err(EIO);
-                }
-                v.read_file(ino, 0, &mut page)?;
-                self.add_data(v, ino, 0, &page, nodatasum)?;
-                added += sector;
-            } else {
-                start = start.min(i.key.2);
-                stop = stop.max(last.min(size).next_multiple_of(sector));
-            }
-        }
+        let (removed, mut added) = self.release_overlapped_extents(
+            v, ino, size, sector, input.is_some(), nodatasum, &mut start, &mut stop,
+        )?;
         stop = stop.min(size.next_multiple_of(sector));
-        // Inline small, non-sparse files just as mkfs.btrfs does.
-        if start == 0 && size > 0 && size <= 2048 && stop > 0 {
-            let mut inline = Bytes::zeros(21 + size as usize)?;
-            put64(&mut inline, 0, self.gen);
-            put64(&mut inline, 8, size);
-            v.read_file(ino, 0, &mut inline[21..])?;
-            if let Some(data) = input {
-                inline[21 + off as usize..]
-                    .get_mut(..data.len())
-                    .ok_or(EIO)?
-                    .copy_from_slice(data);
-            }
-            let policy = metadata::compression_policy(v, ino)?;
-            if policy.kind != 0 {
-                if let Some(bytes) = compression::encode(policy, &inline[21..], 1, v.d.sector)? {
-                    inline[16] = policy.kind;
-                    inline[21..21 + bytes.len()].copy_from_slice(&bytes);
-                    inline.truncate(21 + bytes.len());
-                    self.mark_compression(policy.kind);
-                }
-            }
-            self.trees.fs.add(Key(ino, FILE_EXTENT, 0), inline)?;
-            added += size;
+        added += if start == 0 && size > 0 && size <= 2048 && stop > 0 {
+            self.write_inline_extent(v, ino, off, size, input)?
         } else {
-            while start < stop {
-                let len = (stop - start).min(65536) as usize;
-                let mut buf = Bytes::zeros(len)?;
-                let live = (size - start).min(len as u64) as usize;
-                v.read_file(ino, start, &mut buf[..live])?;
-                if let Some(data) = input {
-                    let lo = off.max(start);
-                    let hi = end.min(start + len as u64);
-                    if lo < hi {
-                        buf[(lo - start) as usize..(hi - start) as usize]
-                            .copy_from_slice(&data[(lo - off) as usize..(hi - off) as usize]);
-                    }
-                }
-                self.add_data(v, ino, start, &buf, nodatasum)?;
-                added += len as u64;
-                start += len as u64;
-            }
-        }
+            self.write_regular_extents(v, ino, off, end, size, start, stop, input, nodatasum)?
+        };
         if explicit_holes {
             self.fill_holes(ino, size, sector)?;
         }

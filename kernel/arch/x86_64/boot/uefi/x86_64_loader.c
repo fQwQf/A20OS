@@ -1141,6 +1141,69 @@ static int collect_gop(struct efi_system_table *st, boot_framebuffer_t *out) {
     return EFI_ERROR(status) || !gop ? -1 : describe_gop(gop->mode, out);
 }
 
+static void efi_log_bootcount(uint32_t bootcount) {
+    char digits[16], out[17];
+    size_t d = 0, n = 0;
+    if (!bootcount) digits[d++] = '0';
+    while (bootcount) { digits[d++] = (char)('0' + (bootcount % 10)); bootcount /= 10; }
+    while (d) out[n++] = digits[--d];
+    out[n] = '\0';
+    esp_log_text("bootcount=");
+    esp_log_text(out);
+    esp_log_text("\n");
+}
+
+static void efi_dump_dest_overlaps(struct efi_system_table *st, void *map,
+                                   efi_uintn_t map_size, efi_uintn_t desc_size,
+                                   efi_uintn_t kernel_pages) {
+    for (size_t o = 0; o < map_size; o += desc_size) {
+        struct efi_memory_descriptor d;
+        copy_bytes(&d, (const uint8_t *)map + o, sizeof(d));
+        if (!overlaps(KERNEL_LOAD_ADDRESS, kernel_pages * 4096,
+                      d.physical_start, d.number_of_pages * 4096))
+            continue;
+        report_failure(st, "destination descriptor type", d.type);
+        report_failure(st, "destination descriptor start", d.physical_start);
+        report_failure(st, "destination descriptor pages", d.number_of_pages);
+        report_failure(st, "destination descriptor attributes", d.attribute);
+    }
+}
+
+static efi_status_t efi_allocate_regions(struct efi_system_table *st,
+                                         struct efi_boot_services *bs,
+                                         efi_uintn_t kernel_pages,
+                                         uint64_t image_base, uint64_t image_bytes,
+                                         efi_physical_address_t *scratch_out,
+                                         const char **stage_out) {
+    efi_physical_address_t kernel_addr = KERNEL_LOAD_ADDRESS;
+    *stage_out = "allocate kernel";
+    efi_status_t status = bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA,
+                                             kernel_pages, &kernel_addr);
+    if (EFI_ERROR(status)) {
+        if (status != 0x800000000000000eULL && status != 0x8000000000000009ULL)
+            return status;
+        report_failure(st, "defer fixed kernel until ExitBootServices", status);
+    } else if (kernel_addr != KERNEL_LOAD_ADDRESS) {
+        return 0x8000000000000002ULL;
+    }
+    esp_log_stage("scratch");
+    *stage_out = "allocate scratch";
+    efi_physical_address_t scratch = 0xffffffffULL;
+    status = bs->allocate_pages(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA,
+                                SCRATCH_PAGES, &scratch);
+    if (EFI_ERROR(status))
+        return status;
+    *stage_out = "validate scratch";
+    if ((scratch & 4095) ||
+        scratch > 0x100000000ULL - SCRATCH_PAGES * 4096ULL ||
+        overlaps(KERNEL_LOAD_ADDRESS, kernel_pages * 4096, scratch,
+                 SCRATCH_PAGES * 4096ULL) ||
+        overlaps(image_base, image_bytes, scratch, SCRATCH_PAGES * 4096ULL))
+        return 0x8000000000000002ULL;
+    *scratch_out = scratch;
+    return 0;
+}
+
 efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     static efi_char16_t loading[] = {'A', '2', '0', 'O',  'S',  ':', ' ', 'U',
                                      'E', 'F', 'I', ':',  ' ',  'l', 'o', 'a',
@@ -1150,46 +1213,27 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     struct efi_loaded_image *loaded = NULL;
     size_t ksize = (size_t)(_binary_kernel_bin_end - _binary_kernel_bin_start);
     efi_uintn_t kernel_pages = ((uint64_t)KERNEL_MEMORY_BYTES + 4095) / 4096;
-    efi_physical_address_t kernel_addr = KERNEL_LOAD_ADDRESS;
-    efi_physical_address_t scratch = 0xffffffffULL;
+    efi_physical_address_t scratch = 0;
     efi_uintn_t map_size, map_key, desc_size;
     uint32_t desc_version;
-    efi_status_t status;
+    efi_status_t status = 0x8000000000000002ULL;
     const char *stage = "validate kernel span";
     uintptr_t acpi_rsdp = find_acpi_rsdp(st);
-    uint32_t cmdline;
-    uint32_t bootcount = 0;
     int exit_attempted = 0;
     if (!ksize || KERNEL_MEMORY_BYTES < ksize ||
-        KERNEL_MEMORY_BYTES > 0x80000000ULL - KERNEL_LOAD_ADDRESS) {
-        status = 0x8000000000000002ULL;
+        KERNEL_MEMORY_BYTES > 0x80000000ULL - KERNEL_LOAD_ADDRESS)
         goto failed;
-    }
     print(st, loading);
     stage = "LoadedImage protocol";
     status = bs->handle_protocol(image, &loaded_image_guid, (void **)&loaded);
     if (EFI_ERROR(status))
         goto failed;
-    /* Establish the ESP breadcrumb before any check that can fail.  A machine
-     * whose panel never lights up still leaves this file on the stick. */
     esp_open(st, image);
-    bootcount = esp_read_bootcount() + 1U;
+    uint32_t bootcount = esp_read_bootcount() + 1U;
     esp_write_bootcount(bootcount);
     early_open(bootcount);
     esp_log_stage("loader");
-    esp_log_text("bootcount=");
-    {
-        char digits[16];
-        size_t d = 0;
-        uint32_t v = bootcount;
-        if (!v) digits[d++] = '0';
-        while (v) { digits[d++] = (char)('0' + (v % 10)); v /= 10; }
-        char out[17]; size_t n = 0;
-        while (d) out[n++] = digits[--d];
-        out[n] = '\0';
-        esp_log_text(out);
-    }
-    esp_log_text("\n");
+    efi_log_bootcount(bootcount);
     stage = "validate loaded image";
     status = 0x8000000000000002ULL;
     if (!loaded || !loaded->image_size ||
@@ -1207,36 +1251,12 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     stage = "five-level paging unsupported";
     if (cr4 & (1ULL << 12))
         goto failed;
-
-    /* Prefer an explicit allocation, but fragmented BootServicesData may own
-     * part of the fixed BSS destination. In that case defer ALL writes until
-     * the final map proves it reclaimable and ExitBootServices succeeds. */
-    stage = "allocate kernel";
-    status = bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA,
-                                kernel_pages, &kernel_addr);
-    if (EFI_ERROR(status)) {
-        if (status != 0x800000000000000eULL && status != 0x8000000000000009ULL)
-            goto failed;
-        report_failure(st, "defer fixed kernel until ExitBootServices", status);
-    } else if (kernel_addr != KERNEL_LOAD_ADDRESS) {
-        status = 0x8000000000000002ULL;
-        goto failed;
-    }
-    esp_log_stage("scratch");
-    stage = "allocate scratch";
-    status = bs->allocate_pages(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA,
-                                SCRATCH_PAGES, &scratch);
+    status = efi_allocate_regions(st, bs, kernel_pages, image_base, image_bytes,
+                                  &scratch, &stage);
     if (EFI_ERROR(status))
         goto failed;
-    stage = "validate scratch";
-    status = 0x8000000000000002ULL;
-    if ((scratch & 4095) ||
-        scratch > 0x100000000ULL - SCRATCH_PAGES * 4096ULL ||
-        overlaps(KERNEL_LOAD_ADDRESS, kernel_pages * 4096, scratch,
-                 SCRATCH_PAGES * 4096ULL) ||
-        overlaps(image_base, image_bytes, scratch, SCRATCH_PAGES * 4096ULL))
-        goto failed;
     stage = "prepare private page tables";
+    status = 0x8000000000000002ULL;
     uint64_t new_cr3 = prepare_transition(scratch, image_base, image_bytes);
     if (!new_cr3)
         goto failed;
@@ -1250,15 +1270,11 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
     if (!collect_gop(st, scanout))
         handoff->framebuffer = (uintptr_t)scanout;
     uint64_t stack = scratch + SCRATCH_PAGES * 4096ULL - 40;
-    /* A synthetic return slot and 32-byte MS ABI shadow area fit in scratch. */
     *(uint64_t *)(uintptr_t)stack = 0;
-    cmdline = collect_load_options(st, image, scratch);
+    uint32_t cmdline = collect_load_options(st, image, scratch);
     append_cmdline_bootcount(cmdline, bootcount);
 
     esp_log_stage("memory-map");
-    /* Validate the destination once while firmware diagnostics are still
-     * available. Then finish file I/O before taking the actual exit map.
-     * Opening, flushing and closing even the ESP log can change its key. */
     for (int pass = 0; pass < 3; pass++) {
         stage = "GetMemoryMap";
         map_size = EFI_MAP_BYTES;
@@ -1273,36 +1289,22 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
         void *map = (void *)(uintptr_t)scratch;
         uint64_t info_base = scratch + MB_INFO_OFFSET;
         struct mb_mmap_entry *out =
-            (struct mb_mmap_entry *)(uintptr_t)(info_base +
-                                                sizeof(struct mb_info));
+            (struct mb_mmap_entry *)(uintptr_t)(info_base + sizeof(struct mb_info));
         size_t entries = 0;
         stage = "export memory map";
         int converted = export_memory_map(
             map, map_size, desc_size, desc_version, scratch,
             SCRATCH_PAGES * 4096ULL, out, MB_INFO_MAX_ENTRIES, &entries);
         if (converted) {
-            status =
-                converted == -2 ? 0x8000000000000009ULL : 0x8000000000000002ULL;
+            status = converted == -2 ? 0x8000000000000009ULL : 0x8000000000000002ULL;
             break;
         }
         stage = "kernel destination is reserved or missing";
         status = 0x8000000000000002ULL;
         if (!target_reclaimable(map, map_size, desc_size, KERNEL_LOAD_ADDRESS,
                                 kernel_pages * 4096)) {
-            for (size_t o = 0; pass == 0 && o < map_size; o += desc_size) {
-                struct efi_memory_descriptor d;
-                copy_bytes(&d, (const uint8_t *)map + o, sizeof(d));
-                if (!overlaps(KERNEL_LOAD_ADDRESS, kernel_pages * 4096,
-                              d.physical_start, d.number_of_pages * 4096))
-                    continue;
-                report_failure(st, "destination descriptor type", d.type);
-                report_failure(st, "destination descriptor start",
-                               d.physical_start);
-                report_failure(st, "destination descriptor pages",
-                               d.number_of_pages);
-                report_failure(st, "destination descriptor attributes",
-                               d.attribute);
-            }
+            if (pass == 0)
+                efi_dump_dest_overlaps(st, map, map_size, desc_size, kernel_pages);
             break;
         }
         stage = "kernel destination overlaps or invalid ACPI tables";
@@ -1327,13 +1329,9 @@ efi_status_t efi_main(efi_handle_t image, struct efi_system_table *st) {
             continue;
         }
         stage = "ExitBootServices";
-        /* If the firmware partially shuts down on the first attempt, only
-         * refresh the map and retry. Console and filesystem calls are unsafe. */
         exit_attempted = 1;
         status = bs->exit_boot_services(image, map_key);
         if (!EFI_ERROR(status)) {
-            /* Preload every operand before dropping the firmware's stack and
-             * CR3. No firmware memory can be overwritten before this point. */
             __asm__ __volatile__("cli\n\tcld\n\t"
                                  "movq %0, %%cr3\n\t"
                                  "movq %1, %%rsp\n\t"
