@@ -1092,12 +1092,11 @@ static void fill_recv_meta(const net_socket_t *s,
     }
 }
 
-static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
+static void receive_one(bsd_socket_t *state, uint64_t stream_ready)
 {
     net_socket_t *s = state->socket;
     int woke = 0;
-    unsigned i;
-    for (i = 0; i < BSD_RX_DRAIN; ++i) {
+    for (unsigned i = 0; i < BSD_RX_DRAIN; ++i) {
         if (__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) || state->fd < 0 ||
             __atomic_load_n(&state->connecting, __ATOMIC_ACQUIRE)) break;
         uint64_t flags = net_sock_lock(s);
@@ -1181,17 +1180,15 @@ static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
     }
     if (woke)
         wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
-    return i == BSD_RX_DRAIN;
 }
 
-static int progress_socket(bsd_socket_t *state, int do_io,
-                           uint64_t stream_ready)
+static void progress_socket(bsd_socket_t *state, int do_io,
+                            uint64_t stream_ready)
 {
     if (__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) || state->fd < 0)
-        return 0;
+        return;
     net_socket_t *s = net_socket_ref(state->socket);
-    if (!s) return 0;
-    int more = 0;
+    if (!s) return;
     if (__atomic_load_n(&readiness_broken, __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&state->tx_blocked, __ATOMIC_ACQUIRE) &&
         a20_bsd_port_socket_poll(state->fd, POLLOUT) != 0)
@@ -1210,10 +1207,9 @@ static int progress_socket(bsd_socket_t *state, int do_io,
         if (s->listening && state->kind == BSD_KIND_TCP)
             accept_pending(state);
         else
-            more = receive_one(state, stream_ready);
+            receive_one(state, stream_ready);
     }
     net_socket_free(s);
-    return more;
 }
 
 /* Detach the list so a concurrent close always observes a consistent state,
@@ -1232,12 +1228,11 @@ static void progress_sweep(int do_io)
         state->next = NULL;
         if (!__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE))
             list_add(state);
-        (void)progress_socket(state, do_io, 0);
+        progress_socket(state, do_io, 0);
     }
 }
 
-static int socket_progress_ready(a20_bsd_ready_t *ready, unsigned capacity,
-                                 int *more_out)
+static int socket_progress_ready(a20_bsd_ready_t *ready, unsigned capacity)
 {
     int count = a20_bsd_port_readiness_wait(ready, capacity);
     for (int i = 0; i < count; ++i) {
@@ -1252,39 +1247,23 @@ static int socket_progress_ready(a20_bsd_ready_t *ready, unsigned capacity,
             uint64_t stream_ready = state->kind == BSD_KIND_TCP &&
                                     !(ready[i].flags & A20_BSD_READY_EOF)
                                         ? ready[i].readable_bytes : 0;
-            if (progress_socket(state, 1, stream_ready) && more_out)
-                *more_out = 1;
+            progress_socket(state, 1, stream_ready);
         }
     }
     return count;
 }
 
-/* A loopback packet is already in the local protocol domain. Process
- * readiness inline and flush the resulting loopback TCP ACK / window update
- * in the same domain hold so neither side waits for the worker or timer. */
+/* A loopback packet is already in the local protocol domain. Process one
+ * readiness batch so the peer can run without waiting for the worker. */
 static void loopback_send_progress(void *argument)
 {
     (void)argument;
-    if (__atomic_load_n(&readiness_broken, __ATOMIC_ACQUIRE)) {
-        a20_bsd_executor_notify();
+    if (__atomic_load_n(&readiness_broken, __ATOMIC_ACQUIRE))
         return;
-    }
+    a20_bsd_port_protocol_progress();
     a20_bsd_ready_t ready[BSD_INLINE_READY_BATCH];
-    int need_notify = 0, last_count = 0;
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        a20_bsd_port_protocol_progress();
-        int more = 0;
-        last_count = socket_progress_ready(ready, ARRAY_SIZE(ready), &more);
-        if (last_count < 0) {
-            __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
-            a20_bsd_executor_notify();
-            return;
-        }
-        if (last_count >= (int)ARRAY_SIZE(ready) || more) need_notify = 1;
-        if (last_count == 0) break;
-    }
-    if (last_count > 0) a20_bsd_port_protocol_progress();
-    if (need_notify) a20_bsd_executor_notify();
+    if (socket_progress_ready(ready, ARRAY_SIZE(ready)) < 0)
+        __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
 }
 
 void a20_bsd_socket_progress(void)
@@ -1299,16 +1278,14 @@ void a20_bsd_socket_progress(void)
 
     a20_bsd_ready_t ready[BSD_READY_BATCH];
     for (unsigned round = 0; round < BSD_READY_ROUNDS; ++round) {
-        int count = socket_progress_ready(ready, BSD_READY_BATCH, NULL);
+        int count = socket_progress_ready(ready, BSD_READY_BATCH);
         if (count < 0) {
             /* A broken kqueue must never stall the data plane. */
             __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
             progress_sweep(1);
             return;
         }
-        if (count == 0) break;
-        /* Flush loopback TCP ACKs / window updates generated by drains. */
-        a20_bsd_port_protocol_progress();
+        if (count < BSD_READY_BATCH) break;
     }
 }
 
