@@ -735,18 +735,19 @@ static int ntsync_obj_ioctl(vfile_t *vf, unsigned long req, void *arg)
             return -EINVAL;
         if (!arg)
             return -EFAULT;
-        struct ntsync_mutex_args out;
+        struct ntsync_mutex_args out = { 0, 0 };
+        int ret = 0;
         spin_lock(&dev->lock);
         if (obj->u.mutex.abandoned) {
-            spin_unlock(&dev->lock);
-            return -EOWNERDEAD;
+            ret = -EOWNERDEAD;
+        } else {
+            out.owner = obj->u.mutex.owner;
+            out.count = obj->u.mutex.count;
         }
-        out.owner = obj->u.mutex.owner;
-        out.count = obj->u.mutex.count;
         spin_unlock(&dev->lock);
         if (copy_to_user(arg, &out, sizeof(out)) < 0)
             return -EFAULT;
-        return 0;
+        return ret;
     }
 
     case NTSYNC_IOC_EVENT_SET: {
