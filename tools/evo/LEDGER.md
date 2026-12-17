@@ -535,6 +535,34 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### Gen-15 (`gen-15`) — Lock-Free Absent `mprotect`/`munmap`, Demand-Paged Initial Stack, Warm Single-Lock File Faults, Lock-Free Empty `xattr` & Global `<200 SLOC` / `<=57 CC` Ceiling
+- **Commits**:
+  1. **Lock-free absent `mprotect`/`munmap`, demand-paged initial stack, warm single-lock file faults & lock-free empty `xattr`** (`c0ff772f`): Added `has_anon_virt` flags in existing struct padding of `pt_meta_t` (`pt.h`) and `mm_struct_t` (`vm.h`, propagated through `elf.h`/`elf.c`/`exec.c`/`proc.c`) to skip `mm_fault_from_status()` PT walks/MCS locks on demand faults and scan leaf page tables lock-free under `mm->lock` in `mprotect.c` & `munmap.c` when `!meta->has_anon_virt` (and pre-scan present/swap slots before locking when `has_anon_virt == 1`); demand-paged the initial user stack in `elf.c::map_stack()` (eagerly mapping only the top 4 KiB page while keeping the full 32-page `VM_ANON | VM_STACK` VMA, guarding `demand_fault_stack()` with `&& !vma`); folded ELF header + phdr reads into one 1 KiB stack `vfs_pread` in `elf_rust_load_planned()`; pinned `vfile` once in `exec_open_and_check()` (`exec.c`); added atomic `g_xattr_count` lock-free empty fast path in `xattr.c`; added `page_cache_get_resident_window()` (aligned 16-page single-IRQ-bracket scan) and single-`mm->lock` `demand_fault_try_file_warm_locked()` in `fault.c` while guarding `present_fault_try_shared_write()` with `MM_UC_HAS_SHARED_FILE`.
+  2. **Global top-SLOC (`<200`) & top-CC (`<=57`) decomposition + uninit `WakeQ`/`UnixView`** (`1afa86a8`): Decomposed top global SLOC/CC functions across 17 files (`dhcp.c`, `sys_policy.rs`, `ntsync.c`, `virtio_gpu.c`, `tcp.c`, `x86_64_loader.c`, `task.c`, `vmsvga.c`, `vfs/file.c`, `reliable.c`, `socket.c`, `btrfs/file.rs`, `socket_sendto.rs`, `netfilter_nat.rs`, `btrfs/chunk.rs`, `socket_unix.rs`), bringing global `max_fn_sloc` below 200 across all ~19,100 kernel functions (`212 → 186`) and `max_fn_cc` to `57` (`62 → 57`), and eliminated `WakeQ` (2 KiB) / `UnixView` / `sockaddr` stack zeroing via `MaybeUninit` in `socket_sendto.rs` and `socket_unix.rs`.
+- **Static & Structural Deltas (`gen-14` → `gen-15`, `tools/evo/baselines/gen-15-static.json`, strict gate: 0 regressions)**:
+  - `kernel.sloc`: **`448,909 → 448,866 (-43)`**
+  - `kernel.files_over_1000_sloc`: `73 → 73` (SAME); `kernel.files_over_2000_sloc`: `6 → 6` (SAME)
+  - `kernel.fn_over_100_sloc`: **`169 → 156 (-13)`**
+  - `kernel.fn_cc_over_25`: **`444 → 441 (-3)`**
+  - `kernel.max_fn_sloc`: **`212 → 186 (-26, first time < 200)`**
+  - `kernel.max_fn_cc`: **`62 → 57 (-5)`**
+  - `kernel.ffi_extern_c_fns`: `2,320 → 2,320` (SAME); `build.impl_selector_count`: `45` (100% preserved)
+  - `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`): `.text`: `6,611,882 → 6,613,586 B` (+1,704 B), `.data`: `140,968 B` (+0 B), `.bss`: `13,703,016 B` (+0 B).
+- **Paired Interleaved KVM A/B Runtime (`gen-14` vs `gen-15`, `SMP=4`, `pairs=2`, `CONFIG_UBSAN=0`, 64/64 PASS, `tools/evo/baselines/gen-15-runtime-compare-x86_64.json`)**:
+  - `exec_bench`: wall **1.18×** (`0.282s → 0.238s`), `window_elapsed_ticks` **1.16×** (`275.5M → 238.0M`), `exec_best_median_ns` **1.11×** (`473.0 → 424.7 µs`), `exec_that_mean_ns` **1.12×** (`479.4 → 429.8 µs`), `execve` (`sys_221`) **1.34×** (`79.31M → 59.03M`), `mm_pt_lock_acquires` **1.38× lower** (`49,821 → 36,088`), `mm_fork_batch_ticks` **1.16×**, `mm_destroy_ticks` **1.15×**.
+  - `vfs_bench`: `vfs_stat` **1.33×** (`4.37 → 3.28 µs`, `p50` **1.56×** `3.60 → 2.31 µs`), `vfs_rename_pair` **1.31×** (`8.49 → 6.48 µs`, `p50` **1.43×**), `vfs_mount_umount` **1.14×** (`29.24 → 25.65 µs`), `vfs_unlink` **1.12×**, `vfs_proc_maps_p99` **2.64×** (`33.5 → 12.7 µs`), `mm_pt_lock_acquires` **1.32× lower**, `vma_lookups` **1.36× lower**.
+  - `procfs_stress`: wall **1.70×** (`0.105s → 0.062s`), `window_elapsed_ticks` **1.69×** (`102.3M → 60.5M`), `openat` **1.75×**, `close` **1.77×**, `execve` **1.65×**, `mm_destroy_ticks` **1.38×**.
+  - `net_stress`: wall **1.15×** (`0.086s → 0.075s`), `window_elapsed_ticks` **1.11×**, `mm_pt_lock_acquires` **1.23× lower**, `mm_destroy_ticks` **1.47×**, `vma_lookups` **1.24× lower**.
+  - `mm_bench`: `phase_a_ns` (`madv_128M`) **1.08×** (`543.6 → 501.7 µs`), `phase_b_mean_ns` **1.08×** (`1.965 → 1.820 ms`), `window_elapsed_ticks` **1.08×**.
+  - `mm_stress`: `mm_pt_lock_acquires` **1.43× lower** (`21,742 → 15,153`), `sched_yield` (`sys_124`) count **3.31× lower** (`4,832 → 1,460`).
+  - `futex_stress`: `mm_fork_map_ticks` **1.72×**, `mm_fork_batch_ticks` **1.49×**, `vma_lookups` **1.66× lower**, `mm_pt_lock_acquires` **1.22× lower**.
+- **Gate Results**:
+  - Gate 0: `--gate-strict` vs `gen-14` (0 regressions), `make check check-docs check-driver-dma-paths check-x86-drvmod-isa check-trim-registry`, Rust host tests (`sys_policy.rs` 16/16, `socket_sendto.rs` 14/14, `socket_unix.rs` 21/21, `netfilter_nat.rs` 5/5) — **ALL PASS**.
+  - Gate 1: Conditional builds (`NET_STACK=native`, `NET_STACK=lwip`, `NETFILTER_REWRITE_IMPL=c`, `x86_64-uefi-loader` `BOOTX64.EFI`), all 6 CI kernel arches (`riscv64`, `loongarch64`, `aarch64`, `x86_64`, `arm32`, `riscv32`) — **ALL PASS**.
+  - Gate 2 & 3: `smoke-x86_64`, `CONFIG_UBSAN=1` SMP=4 KVM 8/8 PASS (0 UBSAN/panic), paired interleaved KVM A/B 64/64 PASS — **ALL PASS**.
+
+---
+
 ## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
 
 ### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
