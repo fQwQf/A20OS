@@ -400,6 +400,32 @@ uint32_t a20_ht_used(struct a20_ht_internal *ht)
     return used;
 }
 
+/* Sum the logical sizes of VMO handles currently held by this table.
+ * Used as a conservative service memory-budget check on VMO creation; a
+ * shared VMO reachable through multiple handles is counted once per handle,
+ * which can only reject early, never admit over budget. */
+uint64_t a20_ht_memory_bytes(struct a20_ht_internal *ht)
+{
+    if (!ht) return 0;
+    uint64_t flags = spin_lock_irqsave(&ht->lock);
+    uint64_t total = 0;
+    uint32_t cap = ht_capacity(ht);
+    for (uint32_t slot = 0; slot < cap; slot++) {
+        a20_handle_entry_t *e = ht_entry(ht, slot);
+        if (!e || e->state != A20_HS_ACTIVE ||
+            e->type != A20_OBJ_MEMORY || !e->object)
+            continue;
+        uint64_t sz = ((struct vmo *)e->object)->size;
+        if (total > UINT64_MAX - sz) {
+            total = UINT64_MAX;
+            break;
+        }
+        total += sz;
+    }
+    spin_unlock_irqrestore(&ht->lock, flags);
+    return total;
+}
+
 int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota)
 {
     if (!ht) return -1;
