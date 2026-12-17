@@ -34,6 +34,11 @@
  * RLIMIT_AS for Native services. */
 #define SVCMGR_MANIFEST_MEMORY_MAX_MB 4096u
 
+/* Matches A20_LIMIT_THREADS_ABSOLUTE (4096); exposed as RLIMIT_NPROC for
+ * Native services.  Clone/thread creation checks this through the shared
+ * RLIMIT_NPROC validation path. */
+#define SVCMGR_MANIFEST_NPROC_MAX 4096u
+
 /* These mirror A20_SVC_ENDPOINT_SLOT and A20_RTCD_EP_SLOT; the managers
  * static-assert that the generated IDL still agrees. */
 #define SVCMGR_MANIFEST_SLOT_SERVICE 104u
@@ -61,6 +66,7 @@ typedef struct svcmgr_manifest_entry {
     uint8_t  reserved[2];
     uint32_t max_handles;   /* 0 = kernel default; else capability quota */
     uint32_t max_memory_mb; /* 0 = unlimited; else RLIMIT_AS cap in MiB */
+    uint32_t max_nproc;     /* 0 = kernel default; else RLIMIT_NPROC cap */
 } svcmgr_manifest_entry_t;
 
 /*

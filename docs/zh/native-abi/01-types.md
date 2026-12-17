@@ -232,6 +232,8 @@ uint32_t reserved4;
 
 svcmgr 清单的 `max_memory_mb` 不新增 spawn 字段，而是由 `a20_svcmgr_task_spawn` 设置 v4 `rlimit_mask` 的 `A20_SPAWN_RLIMIT_AS` 位（soft/hard 相等，单位为 MiB）并在子进程 runnable 前由 `spawn_apply_limits()` 应用；Native 路径的 `mmap`/`vm_alloc` 继续按 `limits.as` 拒绝超额地址空间。
 
+同理，清单 `max_nproc` 设置 `A20_SPAWN_RLIMIT_NPROC` 位（soft/hard 相等），由共享的 clone/线程创建校验路径按 real uid 计数执行；它适合拥有独立 uid 的 Native 服务，共享 uid（如 uid 0）的服务不应依赖它做严格单服务隔离。
+
 ### a20_thread_create_args_t — 线程创建
 
 ```c

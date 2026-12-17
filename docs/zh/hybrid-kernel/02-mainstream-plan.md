@@ -50,7 +50,7 @@
 - 泄漏审计：全局对象计数（`/proc/a20/objects`），崩溃/重启循环前后计数差必须为 0；
 - DMA 授权模型：用户驱动不允许提供任意物理地址，DMA 缓冲只能来自内核分配的 VMO（pin + 内核翻译 virtqueue 描述符物理地址）。
 
-七项实时对象计数审计 + 句柄硬配额（4096）已实现；按服务分级的句柄配额已由清单 `max_handles` 与 `task_spawn` v8 的 `handle_quota` 在子进程 runnable 前原子应用，清单 `max_memory_mb` 复用 v4 `RLIMIT_AS` 基线限制 Native 服务地址空间。VMO 物化页独立配额与 CPU 带宽份额仍是后续工作。
+七项实时对象计数审计 + 句柄硬配额（4096）已实现；按服务分级的句柄配额已由清单 `max_handles` 与 `task_spawn` v8 的 `handle_quota` 在子进程 runnable 前原子应用，清单 `max_memory_mb` 复用 v4 `RLIMIT_AS` 基线限制 Native 服务地址空间，`max_nproc` 复用 v4 `RLIMIT_NPROC` 限制其 uid 下任务/线程数。VMO 物化页独立配额与 CPU 带宽份额仍是后续工作。
 
 ### 4. 真实吞吐设备外迁
 

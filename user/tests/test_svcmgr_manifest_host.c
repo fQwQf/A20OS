@@ -72,6 +72,7 @@ int main(void)
         "allow_gid = 4\r\n"
         "max_handles = 96\r\n"
         "max_memory_mb = 64\r\n"
+        "max_nproc = 64\r\n"
         "\r\n"
         "[service authd]\r\n"
         "path = /bin/a20-authd\r\n"
@@ -110,8 +111,10 @@ int main(void)
     assert(entries[1].caps == ((1ULL << 21) | (1ULL << 37)));
     assert(entries[1].max_handles == 96);
     assert(entries[1].max_memory_mb == 64);
+    assert(entries[1].max_nproc == 64);
     assert(entries[0].max_handles == 0);
     assert(entries[0].max_memory_mb == 0);
+    assert(entries[0].max_nproc == 0);
 
     assert(strcmp(entries[2].name, "authd") == 0);
     assert(entries[2].linux_abi == 1);
@@ -353,6 +356,51 @@ int main(void)
         assert(parse(bad_mem_linux, entries, SVCMGR_MANIFEST_MAX_SERVICES,
                      &count, err, sizeof(err)) != 0);
         assert(strstr(err, "Native memory quota") != NULL);
+
+        static const char bad_nproc_zero[] =
+            "[service echod]\n"
+            "path = /bin/svc-echod-%ARCH%\n"
+            "endpoint_slot = service\n"
+            "ping = echo\n"
+            "uid = 3\n"
+            "gid = a20-fs\n"
+            "caps = none\n"
+            "allow_uid = any\n"
+            "allow_gid = any\n"
+            "max_nproc = 0\n";
+        assert(parse(bad_nproc_zero, entries, SVCMGR_MANIFEST_MAX_SERVICES,
+                     &count, err, sizeof(err)) != 0);
+        assert(strstr(err, "max_nproc") != NULL);
+
+        static const char bad_nproc_large[] =
+            "[service echod]\n"
+            "path = /bin/svc-echod-%ARCH%\n"
+            "endpoint_slot = service\n"
+            "ping = echo\n"
+            "uid = 3\n"
+            "gid = a20-fs\n"
+            "caps = none\n"
+            "allow_uid = any\n"
+            "allow_gid = any\n"
+            "max_nproc = 4097\n";
+        assert(parse(bad_nproc_large, entries, SVCMGR_MANIFEST_MAX_SERVICES,
+                     &count, err, sizeof(err)) != 0);
+        assert(strstr(err, "max_nproc") != NULL);
+
+        static const char bad_nproc_linux[] =
+            "[service authd]\n"
+            "path = /bin/a20-authd\n"
+            "linux_abi = 1\n"
+            "ping = none\n"
+            "uid = 0\n"
+            "gid = 0\n"
+            "caps = none\n"
+            "allow_uid = 0\n"
+            "allow_gid = any\n"
+            "max_nproc = 32\n";
+        assert(parse(bad_nproc_linux, entries, SVCMGR_MANIFEST_MAX_SERVICES,
+                     &count, err, sizeof(err)) != 0);
+        assert(strstr(err, "Native process quota") != NULL);
     }
 
     printf("SVCMGR_MANIFEST_HOST: PASS\n");

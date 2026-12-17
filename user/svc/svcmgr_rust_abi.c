@@ -106,6 +106,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
                               svcmgr_handle_t stdout_handle,
                               uint32_t uid, uint32_t gid, uint64_t caps,
                               uint32_t max_handles, uint32_t max_memory_mb,
+                              uint32_t max_nproc,
                               svcmgr_handle_t *out_task)
 {
     if (!argv || argc == 0 || !out_task)
@@ -149,6 +150,11 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
         spawn.rlimit_mask |= A20_SPAWN_RLIMIT_BIT(A20_SPAWN_RLIMIT_AS);
         spawn.rlimit_soft[A20_SPAWN_RLIMIT_AS] = bytes;
         spawn.rlimit_hard[A20_SPAWN_RLIMIT_AS] = bytes;
+    }
+    if (max_nproc) {
+        spawn.rlimit_mask |= A20_SPAWN_RLIMIT_BIT(A20_SPAWN_RLIMIT_NPROC);
+        spawn.rlimit_soft[A20_SPAWN_RLIMIT_NPROC] = max_nproc;
+        spawn.rlimit_hard[A20_SPAWN_RLIMIT_NPROC] = max_nproc;
     }
     a20_status_t status = a20_syscall6(A20_SYS_task_spawn,
                           (uint64_t)(uintptr_t)&spawn, 0, 0, 0, 0, 0);
