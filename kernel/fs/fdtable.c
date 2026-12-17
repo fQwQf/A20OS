@@ -163,6 +163,29 @@ static int fdtable_high_publish(files_struct_t *files, int fd, vfile_t *vf,
     return fd;
 }
 
+static int fdtable_high_replace(files_struct_t *files, int fd, vfile_t *vf,
+                                bool cloexec, vfile_t **displaced_out)
+{
+    if (!fdtable_fd_is_high(fd))
+        return -EBADF;
+    uint32_t slot = (uint32_t)(fd - FDTABLE_FLAT_FILES);
+    if (slot_arena_is_used(&files->high, slot)) {
+        struct fdtable_chunk *chunk =
+            slot_arena_slot_payload(&files->high, slot);
+        if (!chunk)
+            return -ENOMEM;
+        uint32_t off = fdtable_chunk_offset(fd);
+        if (displaced_out)
+            *displaced_out = chunk->fd[off];
+        chunk->fd[off] = vf;
+        chunk->cloexec[off] = cloexec ? 1 : 0;
+        return fd;
+    }
+    if (displaced_out)
+        *displaced_out = NULL;
+    return fdtable_high_publish(files, fd, vf, cloexec);
+}
+
 static int fdtable_high_install(files_struct_t *files, int start, int limit,
                                 vfile_t *vf, bool cloexec)
 {
@@ -1949,13 +1972,12 @@ int fdtable_dup(task_t *task, int oldfd, int minfd, int flags)
         if (old) {
             fd = fdtable_high_find_free(files, start, limit);
             if (fd >= 0) {
-                vfile_get(old);
-                fdtable_slot_attach(old);
                 if (fdtable_high_publish(files, fd, old,
                                          (flags & O_CLOEXEC) != 0) < 0) {
-                    fdtable_slot_detach(old);
-                    vfs_put_file(old);
                     fd = -ENOMEM;
+                } else {
+                    vfile_get(old);
+                    fdtable_slot_attach(old);
                 }
             }
         }
@@ -1995,21 +2017,23 @@ static int fdtable_dup_to_high(files_struct_t *files, task_t *task,
         spin_unlock_irqrestore(&files->lock, lock_flags);
         return -EBADF;
     }
-    vfile_t *displaced = fdtable_high_detach(files, newfd, NULL);
-    if (displaced)
-        fdtable_slot_detach(displaced);
-    vfile_get(old);
-    fdtable_slot_attach(old);
-    int published = fdtable_high_publish(files, newfd, old,
-                                         (flags & O_CLOEXEC) != 0);
-    bool notify = displaced && fdtable_has_readiness_waiters_locked(files);
-    spin_unlock_irqrestore(&files->lock, lock_flags);
-    if (published < 0) {
-        fdtable_slot_detach(old);
-        fdtable_slot_put(old);
+    vfile_t *displaced = NULL;
+    int published = fdtable_high_replace(files, newfd, old,
+                                         (flags & O_CLOEXEC) != 0,
+                                         &displaced);
+    if (published >= 0) {
+        vfile_get(old);
+        fdtable_slot_attach(old);
+        if (displaced)
+            fdtable_slot_detach(displaced);
     }
+    bool notify = published >= 0 && displaced &&
+                  fdtable_has_readiness_waiters_locked(files);
+    spin_unlock_irqrestore(&files->lock, lock_flags);
+    if (published < 0)
+        return published;
     fdtable_finish_displaced_slot(files, task, newfd, displaced, notify);
-    return published < 0 ? published : newfd;
+    return newfd;
 }
 
 static int fdtable_dup_from_high(files_struct_t *files, task_t *task,
