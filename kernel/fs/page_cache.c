@@ -628,6 +628,25 @@ page_cache_page_t *page_cache_get(vnode_t *vn, uint64_t index, int create)
         page_cache_state_scan_bridge);
 }
 
+static inline page_cache_page_t *page_cache_try_pin_uptodate_irqoff(
+    vnode_t *vn, uint64_t idx, uintptr_t ra)
+{
+    uint32_t hash_idx = page_cache_hash_idx(vn, idx);
+    if (!__atomic_load_n(&g_hash[hash_idx], __ATOMIC_ACQUIRE))
+        return NULL;
+    uint32_t bucket = hash_idx & (PAGE_CACHE_BUCKET_LOCKS - 1);
+    spin_lock_at(&g_page_cache_bucket_locks[bucket], ra, true);
+    page_cache_page_t *hit = page_cache_find_bucket_locked(hash_idx, vn, idx);
+    if (!hit || !page_cache_is_uptodate(hit)) {
+        spin_unlock(&g_page_cache_bucket_locks[bucket]);
+        return NULL;
+    }
+    page_cache_pin_bucket(hit, bucket);
+    hit->accessed = 1;
+    spin_unlock(&g_page_cache_bucket_locks[bucket]);
+    return hit;
+}
+
 size_t page_cache_get_resident_run(vnode_t *vn, uint64_t first_index,
                                    page_cache_page_t **out, size_t max_pages)
 {
@@ -637,25 +656,55 @@ size_t page_cache_get_resident_run(vnode_t *vn, uint64_t first_index,
     size_t count = 0;
     uint64_t irq_flags = arch_local_irq_save();
     for (; count < max_pages; count++) {
-        uint64_t idx = first_index + count;
-        uint32_t hash_idx = page_cache_hash_idx(vn, idx);
-        if (!__atomic_load_n(&g_hash[hash_idx], __ATOMIC_ACQUIRE))
+        page_cache_page_t *hit =
+            page_cache_try_pin_uptodate_irqoff(vn, first_index + count, ra);
+        if (!hit)
             break;
-        uint32_t bucket = hash_idx & (PAGE_CACHE_BUCKET_LOCKS - 1);
-        spin_lock_at(&g_page_cache_bucket_locks[bucket], ra, true);
-        page_cache_page_t *hit = page_cache_find_bucket_locked(hash_idx, vn, idx);
-        if (!hit || !page_cache_is_uptodate(hit)) {
-            spin_unlock(&g_page_cache_bucket_locks[bucket]);
-            break;
-        }
-        page_cache_pin_bucket(hit, bucket);
-        hit->accessed = 1;
-        spin_unlock(&g_page_cache_bucket_locks[bucket]);
         out[count] = hit;
     }
     if (irq_flags)
         arch_local_irq_enable();
     return count;
+}
+
+size_t page_cache_get_resident_window(vnode_t *vn, uint64_t win_first,
+                                      size_t fault_slot, size_t total,
+                                      page_cache_page_t **out,
+                                      size_t *lo_out, size_t *hi_out)
+{
+    if (!g_initialized || !vn || !out || !total || fault_slot >= total)
+        return 0;
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    uint64_t irq_flags = arch_local_irq_save();
+    page_cache_page_t *center =
+        page_cache_try_pin_uptodate_irqoff(vn, win_first + fault_slot, ra);
+    if (!center) {
+        if (irq_flags)
+            arch_local_irq_enable();
+        return 0;
+    }
+    out[fault_slot] = center;
+    size_t lo = fault_slot;
+    while (lo > 0) {
+        page_cache_page_t *hit =
+            page_cache_try_pin_uptodate_irqoff(vn, win_first + lo - 1, ra);
+        if (!hit)
+            break;
+        out[--lo] = hit;
+    }
+    size_t hi = fault_slot + 1;
+    while (hi < total) {
+        page_cache_page_t *hit =
+            page_cache_try_pin_uptodate_irqoff(vn, win_first + hi, ra);
+        if (!hit)
+            break;
+        out[hi++] = hit;
+    }
+    if (irq_flags)
+        arch_local_irq_enable();
+    *lo_out = lo;
+    *hi_out = hi;
+    return hi - lo;
 }
 
 void page_cache_pin(page_cache_page_t *page)

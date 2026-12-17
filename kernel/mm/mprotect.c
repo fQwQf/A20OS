@@ -586,17 +586,33 @@ static int mm_mprotect_range_absent_locked(mm_struct_t *mm, vaddr_t va,
         vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
         vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
         pt_meta_t *meta = mm_pt_meta(table);
-        mm_pt_node_lock(table);
-        for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
-            int idx = arch_pt_vpn(cur, 0);
-            if (table[idx] & PTE_V) {
-                mm_pt_node_unlock(table);
-                return 0;
-            }
-            if (meta && MM_ST_GET_CLASS(meta->cls[idx]) != MM_ST_INVALID)
-                result = 1;
+        int has_virt = meta && __atomic_load_n(&meta->has_anon_virt, __ATOMIC_ACQUIRE);
+        if (meta && !has_virt && meta->nr_present == 0) {
+            va = limit;
+            continue;
         }
-        mm_pt_node_unlock(table);
+        for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
+            pte_t e = __atomic_load_n(&table[arch_pt_vpn(cur, 0)], __ATOMIC_ACQUIRE);
+            if (e & PTE_V)
+                return 0;
+#ifdef CONFIG_SWAP
+            if (!has_virt && pte_is_swap(e))
+                result = 1;
+#endif
+        }
+        if (has_virt) {
+            mm_pt_node_lock(table);
+            for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
+                int idx = arch_pt_vpn(cur, 0);
+                if (table[idx] & PTE_V) {
+                    mm_pt_node_unlock(table);
+                    return 0;
+                }
+                if (MM_ST_GET_CLASS(meta->cls[idx]) != MM_ST_INVALID)
+                    result = 1;
+            }
+            mm_pt_node_unlock(table);
+        }
         va = limit;
     }
     return result;

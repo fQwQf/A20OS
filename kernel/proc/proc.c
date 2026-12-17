@@ -791,6 +791,7 @@ int proc_alloc_user_image(uintptr_t entry, vaddr_t sp, pt_root_t *pgdir,
         mm_arch_context_init(mm);
         refcount_set(&mm->refcount, 1);
         mm->mmap        = mmap;
+        mm->has_anon_virt = mm_pt_anon_prov_max() != 0;
 #ifndef CONFIG_NOMMU
         mm_file_maps_adopt(mm);
 #endif

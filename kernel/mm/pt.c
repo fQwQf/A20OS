@@ -2431,15 +2431,23 @@ int mm_pt_provision_anon(mm_struct_t *mm, vaddr_t start, vaddr_t end,
 
         pte_t *table = cur.path[0];
         pt_meta_t *m = mm_pt_meta(table);
+        uint64_t leaf_marked = 0;
         for (vaddr_t va = lo; va < hi; va += PAGE_SIZE) {
             int idx = arch_pt_vpn(va, 0);
             if (table[idx] & PTE_V)
                 continue;               /* a fault won the race; already mapped */
             pt_note_present_meta(m, idx, byte);
-            marked++;
+            leaf_marked++;
+        }
+        if (leaf_marked) {
+            if (m && !m->has_anon_virt)
+                __atomic_store_n(&m->has_anon_virt, 1, __ATOMIC_RELEASE);
+            marked += leaf_marked;
         }
         mm_cursor_unlock(&cur);
     }
+    if (marked && !mm->has_anon_virt)
+        __atomic_store_n(&mm->has_anon_virt, 1, __ATOMIC_RELEASE);
     /* One atomic add for the whole range: a per-page counter would cost an
      * atomic read-modify-write per page and dominate the loop. */
     a20_perf_add(A20_PERF_MM_ANON_PROVISIONED, marked);
@@ -2503,13 +2511,14 @@ int mm_cursor_safe_test(mm_cursor_t *cur, vaddr_t addr, unsigned flags)
  * existing locked cursor must recheck every fact before serving the fault. */
 int mm_pt_anon_status_candidate(mm_struct_t *mm, vaddr_t addr)
 {
-    if (!mm || !mm->pgdir)
+    if (!mm || !mm->pgdir || !__atomic_load_n(&mm->has_anon_virt, __ATOMIC_ACQUIRE))
         return 0;
     mm_pt_read_enter(mm);
     pte_t *table = mm_pt_leaf_table(mm->pgdir, addr);
     pt_meta_t *meta = mm_pt_meta(table);
     int candidate = 0;
-    if (meta && meta->level == 0) {
+    if (meta && meta->level == 0 &&
+        __atomic_load_n(&meta->has_anon_virt, __ATOMIC_ACQUIRE)) {
         mm_pt_node_observe_lock(table);
         int idx = arch_pt_vpn(addr, 0);
         candidate = !meta->stale && !(table[idx] & PTE_V) &&

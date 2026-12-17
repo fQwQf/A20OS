@@ -37,6 +37,7 @@ static int g_xattr_heads[XATTR_BUCKETS];
  * carries rather than to the table size.
  */
 static spinlock_t g_xattr_lock = SPINLOCK_INIT;
+static size_t g_xattr_count;
 
 static int xattr_vnode_key(vnode_t *vn, void **mnt, uint64_t *ino)
 {
@@ -71,6 +72,7 @@ static void xattr_store_link(int idx, void *mnt, uint64_t ino)
     unsigned b = xattr_bucket(mnt, ino);
     g_xattrs[idx].next = g_xattr_heads[b];
     g_xattr_heads[b] = idx + 1;
+    __atomic_store_n(&g_xattr_count, g_xattr_count + 1, __ATOMIC_RELEASE);
 }
 
 static void xattr_store_unlink(int idx)
@@ -80,6 +82,8 @@ static void xattr_store_unlink(int idx)
     while (*pp > 0) {
         if (*pp - 1 == idx) {
             *pp = g_xattrs[idx].next;
+            if (g_xattr_count)
+                __atomic_store_n(&g_xattr_count, g_xattr_count - 1, __ATOMIC_RELEASE);
             return;
         }
         pp = &g_xattrs[*pp - 1].next;
@@ -226,6 +230,8 @@ int64_t xattr_get_vnode(vnode_t *vn, const char *name,
         if (r != -EOPNOTSUPP)
             return r;
     }
+    if (!__atomic_load_n(&g_xattr_count, __ATOMIC_ACQUIRE))
+        return -ENODATA;
     void *mnt;
     uint64_t ino;
     xattr_vnode_key(vn, &mnt, &ino);
@@ -324,7 +330,7 @@ int64_t xattr_remove_vnode(vnode_t *vn, const char *name)
 
 void xattr_cleanup_vnode(vnode_t *vn)
 {
-    if (!vn) return;
+    if (!vn || !__atomic_load_n(&g_xattr_count, __ATOMIC_ACQUIRE)) return;
     void *mnt = vn->mnt;
     uint64_t ino = vn->ino;
     spin_lock(&g_xattr_lock);
@@ -334,6 +340,8 @@ void xattr_cleanup_vnode(vnode_t *vn)
         if (g_xattrs[idx].mnt == mnt && g_xattrs[idx].ino == ino) {
             *pp = g_xattrs[idx].next;
             memset(&g_xattrs[idx], 0, sizeof(g_xattrs[idx]));
+            if (g_xattr_count)
+                __atomic_store_n(&g_xattr_count, g_xattr_count - 1, __ATOMIC_RELEASE);
             continue;
         }
         pp = &g_xattrs[idx].next;
