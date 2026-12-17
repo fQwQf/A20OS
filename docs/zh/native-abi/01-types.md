@@ -221,6 +221,15 @@ uint32_t integrity_flags;   /* A20_SPAWN_SET_INTEGRITY */
 
 `A20_TASK_SPAWN_ARGS_V7_SIZE` 为 248 字节。显式设置需要 `CAP_SYS_ADMIN`；未设置时子进程继承父任务 integrity。通道发送执行 Biba no-write-up：发送者 integrity 必须不低于 peer endpoint 的 integrity，否则返回 `A20_ERR_ACCESS`。
 
+version 8 追加 Native 能力表配额：
+
+```c
+uint32_t handle_quota;      /* 0 = 内核默认；否则新建子任务的 handle 表硬配额 */
+uint32_t reserved4;
+```
+
+`A20_TASK_SPAWN_ARGS_V8_SIZE` 为 256 字节。`handle_quota` 不能超过 `A20_LIMIT_HANDLES_ABSOLUTE`；降低配额不需要特权，超过调用者当前配额则需要 `CAP_SYS_RESOURCE`。内核在子进程 install 初始 handle 之后、`proc_make_ready()` 之前设置配额；初始 handle 已超过配额时 spawn 返回 `A20_ERR_NO_SPACE`，不会启动一个半配置服务。Linux-ABI 服务清单项不能设置该字段。
+
 ### a20_thread_create_args_t — 线程创建
 
 ```c

@@ -18,6 +18,7 @@
 #define SEEN_ALLOW_UID   (1u << 8)
 #define SEEN_ALLOW_GID   (1u << 9)
 #define SEEN_ALLOW_CAPS  (1u << 10)
+#define SEEN_MAX_HANDLES (1u << 11)
 
 #define LINE_MAX 256u
 #define TOKEN_MAX 48u
@@ -438,6 +439,11 @@ static int finalize_entry(const svcmgr_manifest_entry_t *cur, uint32_t seen,
             return -1;
         }
     }
+    if (cur->linux_abi && cur->max_handles) {
+        err_set(err, err_cap, line,
+                "Linux-ABI services cannot use a Native handle quota");
+        return -1;
+    }
     if (cur->caps & ~SVCMGR_MANIFEST_CAP_VALID) {
         err_set(err, err_cap, line, "caps exceed the Native capability space");
         return -1;
@@ -639,6 +645,14 @@ static int parse_line(const char *line, uint32_t len, uint32_t lineno,
         REJECT_DUP(SEEN_ALLOW_CAPS);
         if (parse_cap_mask(value, value_len, &cur->allowed_caps)) {
             err_set(err, err_cap, lineno, "invalid allow_caps list");
+            return -1;
+        }
+    } else if (KEY_IS("max_handles")) {
+        REJECT_DUP(SEEN_MAX_HANDLES);
+        if (parse_u32_span(value, value_len, &cur->max_handles) ||
+            !cur->max_handles ||
+            cur->max_handles > SVCMGR_MANIFEST_HANDLES_MAX) {
+            err_set(err, err_cap, lineno, "invalid max_handles");
             return -1;
         }
     } else {

@@ -500,7 +500,7 @@ A20 Native ABI 采用十六进制高位分区（Class），稳定系统调用严
 | 编号 | 宏定义 | 签名 | 传参形式 | 说明 |
 |---|---|---|---|---|
 | 0x0200 | `A20_SYS_task_exit` | `void task_exit(int32_t code)` | 纯标量 | 退出当前 task |
-| 0x0201 | `A20_SYS_task_spawn` | `int64_t task_spawn(a20_task_spawn_args_t *args)` | 结构体/指针 | 创建新 task。v2 传 stdio；v3 设置 uid/gid/capabilities；v4 追加 cap_bounding 与 rlimit 基线，内核在 runnable 前应用；v5 追加固定的 MLS clearance_ceiling（只能收窄父 ceiling）；v6 追加 Landlock 目录规则基线；v7 追加 Biba integrity（0..3） |
+| 0x0201 | `A20_SYS_task_spawn` | `int64_t task_spawn(a20_task_spawn_args_t *args)` | 结构体/指针 | 创建新 task。v2 传 stdio；v3 设置 uid/gid/capabilities；v4 追加 cap_bounding 与 rlimit 基线，内核在 runnable 前应用；v5 追加固定的 MLS clearance_ceiling（只能收窄父 ceiling）；v6 追加 Landlock 目录规则基线；v7 追加 Biba integrity（0..3）；v8 追加子任务 Native handle 配额 `handle_quota`（在 runnable 前应用） |
 | 0x0202 | `A20_SYS_task_wait` | `int64_t task_wait(a20_handle_t task, a20_flags_t flags, a20_task_status_t *out)` | 标量+指针 | 等待 task 退出 |
 | 0x0203 | `A20_SYS_task_kill` | `int64_t task_kill(a20_handle_t task, int32_t signal, uint64_t flags)` | 纯标量 | 信号/强制退出；flags=0 保留原调用 |
 | 0x0204 | `A20_SYS_task_info` | `int64_t task_info(a20_handle_t task, a20_task_info_t *out)` | 标量+指针 | 查询 task 信息 |

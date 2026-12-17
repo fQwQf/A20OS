@@ -95,6 +95,9 @@ int64_t a20_handle_lookup_ref_internal(struct a20_ht_internal *ht,
                                        a20_rights_t required_rights,
                                        a20_handle_entry_t *out);
 int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
+uint32_t a20_ht_get_quota(struct a20_ht_internal *ht);
+int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota);
+uint32_t a20_ht_used(struct a20_ht_internal *ht);
 void a20_object_ref(void *object, uint16_t type);
 void a20_object_release(void *object, uint16_t type);
 struct a20_ht_internal *task_get_a20_ht(task_t *t);
@@ -495,11 +498,31 @@ static int spawn_apply_landlock(task_t *child,
 static int spawn_apply_limits(task_t *caller, task_t *child,
                               const a20_task_spawn_args_t *args)
 {
-    if (args->rlimit_mask == 0)
-        return 0;
-    if (args->version < 4 || !caller || !child)
+    if (!caller || !child)
         return -A20_ERR_INVALID_ARGUMENT;
     int can_raise = proc_has_cap(caller, CAP_SYS_RESOURCE);
+
+    if (args->version >= 8 && args->handle_quota != 0) {
+        struct a20_ht_internal *child_ht = task_get_a20_ht(child);
+        struct a20_ht_internal *caller_ht = task_get_a20_ht(caller);
+        if (args->handle_quota > A20_LIMIT_HANDLES_ABSOLUTE || !child_ht)
+            return -A20_ERR_INVALID_ARGUMENT;
+        if (!can_raise && caller_ht &&
+            args->handle_quota > a20_ht_get_quota(caller_ht))
+            return -A20_ERR_PERM;
+        /* The spawn path installs the initial cap set before this point.
+         * Refuse a policy that cannot even cover that set rather than
+         * silently treating those handles as over-quota. */
+        if (a20_ht_used(child_ht) > args->handle_quota)
+            return -A20_ERR_NO_SPACE;
+        if (a20_ht_set_quota(child_ht, args->handle_quota) < 0)
+            return -A20_ERR_INVALID_ARGUMENT;
+    }
+
+    if (args->rlimit_mask == 0)
+        return 0;
+    if (args->version < 4)
+        return -A20_ERR_INVALID_ARGUMENT;
 
     for (int i = 0; i < A20_SPAWN_RLIMIT_COUNT; i++) {
         if (!(args->rlimit_mask & A20_SPAWN_RLIMIT_BIT(i)))

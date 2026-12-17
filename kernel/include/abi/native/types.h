@@ -457,6 +457,12 @@ typedef struct a20_task_spawn_args {
     /* ---- appended in version 7: Biba integrity label (0..3). ---- */
     uint32_t       integrity;
     uint32_t       integrity_flags;
+    /* ---- appended in version 8: per-child Native capability-table quota.
+     * 0 keeps the kernel default (A20_HT_DEFAULT_QUOTA).  Applied before
+     * the child is made runnable, so it is a hard upper bound from exec.
+     * Only meaningful for Native tasks; Linux-ABI services reject it. ---- */
+    uint32_t       handle_quota;
+    uint32_t       reserved4;
 } a20_task_spawn_args_t;
 
 #define A20_SPAWN_SET_INTEGRITY (1u << 0)
@@ -490,8 +496,9 @@ typedef struct a20_spawn_landlock_rule {
 #define A20_TASK_SPAWN_ARGS_V5_SIZE  224
 #define A20_TASK_SPAWN_ARGS_V6_SIZE  240
 #define A20_TASK_SPAWN_ARGS_V7_SIZE  248
-_Static_assert(sizeof(a20_task_spawn_args_t) == A20_TASK_SPAWN_ARGS_V7_SIZE,
-               "a20_task_spawn_args_t v7 size drifted");
+#define A20_TASK_SPAWN_ARGS_V8_SIZE  256
+_Static_assert(sizeof(a20_task_spawn_args_t) == A20_TASK_SPAWN_ARGS_V8_SIZE,
+               "a20_task_spawn_args_t v8 size drifted");
 
 /* ---- Capability-safe clone (task_clone) ----
  *

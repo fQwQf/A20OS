@@ -26,6 +26,10 @@
  * A manifest may not name or set bits outside this mask. */
 #define SVCMGR_MANIFEST_CAP_VALID ((1ULL << 41) - 1)
 
+/* Matches the kernel's A20_LIMIT_HANDLES_ABSOLUTE (2 << 20); a manifest
+ * handle quota can only narrow the per-task capability table budget. */
+#define SVCMGR_MANIFEST_HANDLES_MAX (2u << 20)
+
 /* These mirror A20_SVC_ENDPOINT_SLOT and A20_RTCD_EP_SLOT; the managers
  * static-assert that the generated IDL still agrees. */
 #define SVCMGR_MANIFEST_SLOT_SERVICE 104u
@@ -50,7 +54,8 @@ typedef struct svcmgr_manifest_entry {
     uint64_t allowed_caps;
     uint8_t  ping_kind;
     uint8_t  linux_abi;
-    uint8_t  reserved[6];
+    uint8_t  reserved[2];
+    uint32_t max_handles;   /* 0 = kernel default; else capability quota */
 } svcmgr_manifest_entry_t;
 
 /*

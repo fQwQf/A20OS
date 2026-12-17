@@ -70,6 +70,7 @@ int main(void)
         "caps = CAP_SYS_ADMIN,CAP_AUDIT_READ\r\n"
         "allow_uid = any\r\n"
         "allow_gid = 4\r\n"
+        "max_handles = 96\r\n"
         "\r\n"
         "[service authd]\r\n"
         "path = /bin/a20-authd\r\n"
@@ -106,6 +107,8 @@ int main(void)
     assert(entries[1].allowed_uid == SVCMGR_MANIFEST_ANY_UID);
     assert(entries[1].allowed_gid == 4);
     assert(entries[1].caps == ((1ULL << 21) | (1ULL << 37)));
+    assert(entries[1].max_handles == 96);
+    assert(entries[0].max_handles == 0);
 
     assert(strcmp(entries[2].name, "authd") == 0);
     assert(entries[2].linux_abi == 1);
@@ -238,6 +241,70 @@ int main(void)
         assert(parse(bad_cap, entries, SVCMGR_MANIFEST_MAX_SERVICES, &count,
                      err, sizeof(err)) != 0);
         assert(strstr(err, "capability") != NULL);
+    }
+
+    /* Handle quotas are optional, bounded, and Native-only. */
+    {
+        static const char bad_zero[] =
+            "[service echod]\n"
+            "path = /bin/svc-echod-%ARCH%\n"
+            "endpoint_slot = service\n"
+            "ping = echo\n"
+            "uid = 3\n"
+            "gid = a20-fs\n"
+            "caps = none\n"
+            "allow_uid = any\n"
+            "allow_gid = any\n"
+            "max_handles = 0\n";
+        assert(parse(bad_zero, entries, SVCMGR_MANIFEST_MAX_SERVICES, &count,
+                     err, sizeof(err)) != 0);
+        assert(strstr(err, "max_handles") != NULL);
+
+        static const char bad_large[] =
+            "[service echod]\n"
+            "path = /bin/svc-echod-%ARCH%\n"
+            "endpoint_slot = service\n"
+            "ping = echo\n"
+            "uid = 3\n"
+            "gid = a20-fs\n"
+            "caps = none\n"
+            "allow_uid = any\n"
+            "allow_gid = any\n"
+            "max_handles = 2097153\n";
+        assert(parse(bad_large, entries, SVCMGR_MANIFEST_MAX_SERVICES, &count,
+                     err, sizeof(err)) != 0);
+        assert(strstr(err, "max_handles") != NULL);
+
+        static const char bad_dup[] =
+            "[service echod]\n"
+            "path = /bin/svc-echod-%ARCH%\n"
+            "endpoint_slot = service\n"
+            "ping = echo\n"
+            "uid = 3\n"
+            "gid = a20-fs\n"
+            "caps = none\n"
+            "allow_uid = any\n"
+            "allow_gid = any\n"
+            "max_handles = 32\n"
+            "max_handles = 64\n";
+        assert(parse(bad_dup, entries, SVCMGR_MANIFEST_MAX_SERVICES, &count,
+                     err, sizeof(err)) != 0);
+        assert(strstr(err, "duplicate key") != NULL);
+
+        static const char bad_linux[] =
+            "[service authd]\n"
+            "path = /bin/a20-authd\n"
+            "linux_abi = 1\n"
+            "ping = none\n"
+            "uid = 0\n"
+            "gid = 0\n"
+            "caps = none\n"
+            "allow_uid = 0\n"
+            "allow_gid = any\n"
+            "max_handles = 64\n";
+        assert(parse(bad_linux, entries, SVCMGR_MANIFEST_MAX_SERVICES, &count,
+                     err, sizeof(err)) != 0);
+        assert(strstr(err, "Native handle quota") != NULL);
     }
 
     printf("SVCMGR_MANIFEST_HOST: PASS\n");

@@ -684,6 +684,9 @@ typedef struct a20_task_spawn_args {
     /* ---- version 7: Biba integrity (0..3) ---- */
     uint32_t       integrity;
     uint32_t       integrity_flags;
+    /* ---- version 8: Native capability-table quota (0 = default) ---- */
+    uint32_t       handle_quota;
+    uint32_t       reserved4;
 } a20_task_spawn_args_t;
 
 #define A20_SPAWN_SET_INTEGRITY (1u << 0)

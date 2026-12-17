@@ -105,6 +105,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
                               svcmgr_handle_t ping_child, uint32_t ping_slot,
                               svcmgr_handle_t stdout_handle,
                               uint32_t uid, uint32_t gid, uint64_t caps,
+                              uint32_t max_handles,
                               svcmgr_handle_t *out_task)
 {
     if (!argv || argc == 0 || !out_task)
@@ -119,7 +120,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
     };
     a20_task_spawn_args_t spawn = {0};
     spawn.size = sizeof(spawn);
-    spawn.version = 3;
+    spawn.version = 8;
     spawn.image = image;
     spawn.root_dir = root;
     spawn.cwd_dir = A20_HANDLE_NULL;
@@ -140,6 +141,9 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
     spawn.cap_effective = caps;
     spawn.cap_permitted = caps;
     spawn.cap_bounding = caps;
+    /* v8: apply the manifest's capability-table quota before the child runs. */
+    spawn.handle_quota = max_handles;
+    spawn.reserved4 = 0;
     a20_status_t status = a20_syscall6(A20_SYS_task_spawn,
                           (uint64_t)(uintptr_t)&spawn, 0, 0, 0, 0, 0);
     if (status >= 0)
