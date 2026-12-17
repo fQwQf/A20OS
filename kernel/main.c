@@ -217,6 +217,7 @@ static void boot_advance(enum boot_phase expected, enum boot_phase next) {
 }
 
 
+#if !(defined(BRINGUP) && !defined(CONFIG_RAMFS_USER))
 static void kernel_print_welcome_banner(void) {
     static const char *const logo[] = {
         "                    :%%%%%%%.                                 ",
@@ -252,6 +253,7 @@ static void kernel_print_welcome_banner(void) {
     printf("Welcome to A20OS!\n\n");
     printf("[INIT] entering scheduler...\n");
 }
+#endif
 
 static void kernel_init_devices_and_storage(void) {
     driver_core_init();

@@ -51,7 +51,6 @@ RUST_ALL_ACTIVE_SELECTORS := $(filter rust,\
 	$(RUST_VFS_LIFECYCLE_ACTIVE) $(RUST_FS_STATE_ACTIVE) $(RUST_SIGNAL_CORE_ACTIVE) \
 	$(RUST_UXFS_VNODE_IDENTITY_ACTIVE) $(RUST_UXFS_RPC_STATE_ACTIVE) $(RUST_UXFS_OPS_STATE_ACTIVE) \
 	$(RUST_UXFS_LIFETIME_STATE_ACTIVE))
-RUST_AARCH64_SELECTED := $(RUST_ALL_ACTIVE_SELECTORS)
 
 ifeq ($(strip $(RUST_OPT_FLAG)),)
 ifneq ($(strip $(RUST_ALL_ACTIVE_SELECTORS)),)
@@ -63,7 +62,7 @@ endif
 # plus the 3 local manifest files instead of hashing the entire rust-src tree on
 # every Make parse (rustc's commit hash uniquely identifies its bundled rust-src).
 ifeq ($(ARCH),aarch64)
-ifneq ($(strip $(RUST_AARCH64_SELECTED)),)
+ifneq ($(strip $(RUST_ALL_ACTIVE_SELECTORS)),)
 RUST_AARCH64_CORE_ID := $(shell printf '%s\n' '$(RUSTC)|$(RUSTC_VERSION_VERBOSE)|$(RUST_AARCH64_TARGET)|panic=abort,opt=$(RUST_OPT_LEVEL),debuginfo=$(RUST_DEBUG_INFO),codegen-units=1,features=softfloat,build-std=core' | cat - tools/rust/core/Cargo.toml tools/rust/core/Cargo.lock tools/rust/core/src/lib.rs | sha256sum | cut -c1-32)
 endif
 endif
@@ -161,11 +160,12 @@ $(RUST_RV32_CORE_READY): $(RUST_RV32_TARGET) tools/rust/core/Cargo.toml tools/ru
 	@touch $@
 
 # Shared flags stamp for all standard kernel Rust objects.
+RUST_WAIT_TIMER_CAPACITY = $(or $(patsubst -DCONFIG_WAIT_TIMER_HEAP_MAX=%,%,$(lastword $(filter -DCONFIG_WAIT_TIMER_HEAP_MAX=%,$(CFLAGS)))),$(if $(filter -DCONFIG_MCU,$(CFLAGS)),64,8192))
 RUST_KERNEL_FLAGS_STAMP := $(BUILD_DIR)/rust/.kernel-rust-flags
-$(eval $(call RUST_DEFINE_STAMP,KERNEL_RUST,$(RUST_KERNEL_FLAGS_STAMP),$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_KERNEL_TARGET) $(RUST_KERNEL_COMMON_FLAGS) $(RUST_TARGET_BUILD_ID)))
+$(eval $(call RUST_DEFINE_STAMP,KERNEL_RUST,$(RUST_KERNEL_FLAGS_STAMP),$(RUSTC) $(RUSTC_VERSION_VERBOSE) --target $(RUST_KERNEL_TARGET) $(RUST_KERNEL_COMMON_FLAGS) wtcap=$(RUST_WAIT_TIMER_CAPACITY) $(RUST_TARGET_BUILD_ID)))
 
 # Declarative kernel Rust object registration:
-#   $(call RUST_KERNEL_OBJ,PREFIX,SRC,OBJ_NAME[,EXTRA_DEPS[,ARCHES[,STAMP_VAR[,EXTRA_CFG]]]])
+#   $(call RUST_KERNEL_OBJ,PREFIX,SRC,OBJ_NAME[,EXTRA_DEPS[,ARCHES[,STAMP_VAR[,EXTRA_CFG[,EXTRA_ENV]]]]])
 define RUST_KERNEL_OBJ
 $(1)_SRC := $(2)
 $(1)_OBJECT := $(BUILD_DIR)/rust/$(3)
@@ -173,7 +173,7 @@ $(1)_TARGET := $$(if $$(filter $$(ARCH),$(if $(strip $(5)),$(5),$$(RUST_ARCHES_A
 $$($(1)_OBJECT): $(2) $(4) $(if $(strip $(6)),$(6),$$(RUST_KERNEL_FLAGS_STAMP)) $$(RUST_TARGET_CORE_READY) | tools/mk/rust-kernel.mk
 	@test -n "$$($(1)_TARGET)" || { echo "$(1) has no kernel Rust target for ARCH=$$(ARCH)" >&2; exit 1; }
 	@mkdir -p $$(dir $$@)
-	$$(RUST_TARGET_BOOTSTRAP) $$(RUSTC) --crate-type lib --emit=obj --target $$($(1)_TARGET) $$(RUST_TARGET_OBJECT_FLAGS) $$(RUST_KERNEL_COMMON_FLAGS) $(7) $$< -o $$@
+	$(8) $$(RUST_TARGET_BOOTSTRAP) $$(RUSTC) --crate-type lib --emit=obj --target $$($(1)_TARGET) $$(RUST_TARGET_OBJECT_FLAGS) $$(RUST_KERNEL_COMMON_FLAGS) $(7) $$< -o $$@
 endef
 
 # ---- Kernel Rust runtime staticlib (panic handler + core/compiler-builtins) ----
@@ -342,7 +342,7 @@ $(eval $(call RUST_KERNEL_OBJ,RUST_TASK_EXIT,kernel/proc/task_exit.rs,task_exit.
 $(eval $(call RUST_KERNEL_OBJ,RUST_TASK_LIFECYCLE,kernel/proc/task_lifecycle.rs,task_lifecycle.o))
 $(eval $(call RUST_KERNEL_OBJ,RUST_TASK_PLACEMENT,kernel/proc/task_placement.rs,task_placement.o,kernel/proc/task_placement.h))
 $(eval $(call RUST_KERNEL_OBJ,RUST_WAIT4,kernel/proc/wait4_state.rs,wait4_state.o,kernel/proc/wait4_state.h))
-$(eval $(call RUST_KERNEL_OBJ,RUST_WAIT_TIMER,kernel/proc/wait_timer.rs,wait_timer.o))
+$(eval $(call RUST_KERNEL_OBJ,RUST_WAIT_TIMER,kernel/proc/wait_timer.rs,wait_timer.o,,,,,A20_WAIT_TIMER_STORAGE_CAPACITY=$$(RUST_WAIT_TIMER_CAPACITY)))
 $(eval $(call RUST_KERNEL_OBJ,RUST_XLATOR_CONFIG,kernel/proc/xlator_config.rs,xlator_config.o,kernel/proc/xlator_tmpl_types.rs kernel/proc/xlator_config.h kernel/proc/xlator_tmpl.h))
 $(eval $(call RUST_KERNEL_OBJ,RUST_XLATOR_TMPL,kernel/proc/xlator_tmpl.rs,xlator_tmpl.o,kernel/proc/xlator_tmpl_types.rs kernel/proc/xlator_tmpl.h))
 # kernel/security
