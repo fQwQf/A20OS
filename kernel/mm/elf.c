@@ -267,15 +267,20 @@ static void *phys_for_va(pt_root_t *pgdir, vaddr_t va) {
  */
 static void *stack_ensure_mapped(pt_root_t *pgdir, vaddr_t sp_va,
                                  vaddr_t *stack_bottom, int max_grow) {
+    void *existing = phys_for_va(pgdir, sp_va);
+    if (existing)
+        return existing;
     vaddr_t page_va = sp_va & ~(vaddr_t)(PAGE_SIZE - 1);
     while (page_va < *stack_bottom && max_grow > 0) {
-        void *frame = frame_alloc();
-        if (!frame) return NULL;
-        memset(frame, 0, PAGE_SIZE);
         vaddr_t map_va = *stack_bottom - PAGE_SIZE;
-        int r = pt_map(pgdir, map_va, va_to_pa(frame),
-                       mm_user_stack_pte_flags());
-        if (r < 0) { frame_free(frame); return NULL; }
+        if (!phys_for_va(pgdir, map_va)) {
+            void *frame = frame_alloc();
+            if (!frame) return NULL;
+            memset(frame, 0, PAGE_SIZE);
+            int r = pt_map(pgdir, map_va, va_to_pa(frame),
+                           mm_user_stack_pte_flags());
+            if (r < 0) { frame_free(frame); return NULL; }
+        }
         *stack_bottom -= PAGE_SIZE;
         max_grow--;
     }
@@ -692,21 +697,19 @@ static int map_stack(mm_struct_t *mm, pt_root_t *pgdir, vaddr_t *stack_top_out) 
 #else
     /* ASLR: the stack top is offset downwards at page granularity inside the
      * [USER_STACK_FLOOR + initial stack, USER_STACK_TOP + PAGE) window.  Below
-     * that window are the fixed vDSO/vvar and TLS regions. */
+     * that window are the fixed vDSO/vvar and TLS regions.  Only the top page
+     * is mapped eagerly; stack_ensure_mapped() extends downward for large
+     * argv/envp and demand paging backs the rest of the initial stack VMA. */
     vaddr_t stack_top    = USER_STACK_TOP + PAGE_SIZE - mm_aslr_stack_offset();
     vaddr_t stack_bottom = stack_top -
         (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
 
-    for (int i = 0; i < USER_STACK_INITIAL_PAGES; i++) {
-        vaddr_t va = stack_top -
-                      (uint64_t)(USER_STACK_INITIAL_PAGES - i) * PAGE_SIZE;
-        void *frame = frame_alloc();
-        if (!frame) return -ENOMEM;
-        memset(frame, 0, PAGE_SIZE);
-        int r = pt_map(pgdir, va, va_to_pa(frame),
-                       mm_user_stack_pte_flags());
-        if (r < 0) { frame_free(frame); return r; }
-    }
+    void *frame = frame_alloc();
+    if (!frame) return -ENOMEM;
+    memset(frame, 0, PAGE_SIZE);
+    int r = pt_map(pgdir, stack_top - PAGE_SIZE, va_to_pa(frame),
+                   mm_user_stack_pte_flags());
+    if (r < 0) { frame_free(frame); return r; }
     *stack_top_out = stack_top;
     return elf_add_vma(mm, stack_bottom, stack_top,
                        VM_ANON | VM_READ | VM_WRITE | VM_STACK,
@@ -1159,6 +1162,7 @@ static int32_t elf_load_tx_commit(void *opaque, const a20_elf_load_result_t *r)
         .tls_tp = (vaddr_t)r->tls_tp, .interp_base = (vaddr_t)r->interp_base,
         .mmap = (struct mm_seg *)(uintptr_t)r->mmap,
         .is_native_abi = r->is_native_abi,
+        .has_anon_virt = tx->mm.has_anon_virt,
         .path = tx->path,
     };
 #ifdef CONFIG_NOMMU
@@ -1205,24 +1209,25 @@ static int32_t elf_rust_map_segment_ffi(
 static int elf_rust_load_planned(const elf_rust_src_t *src, const char *path,
                                  elf_load_info_t *info)
 {
-    unsigned char ehdr_buf[sizeof(Elf64_Ehdr)];
-    size_t ehdr_got = 0;
-    int r = elf_rust_read_up_to(src, ehdr_buf, sizeof(ehdr_buf), 0, &ehdr_got);
+    unsigned char head_buf[1024];
+    size_t head_got = 0;
+    int r = elf_rust_read_up_to(src, head_buf, sizeof(head_buf), 0, &head_got);
     if (r < 0)
         return r;
+    size_t ehdr_got = head_got < sizeof(Elf64_Ehdr) ? head_got : sizeof(Elf64_Ehdr);
     /* Mirror the C gate: fewer bytes than a 32-bit header is not an image.
      * A 52..63-byte tail is rejected deterministically where the C path
      * read an uninitialised stack tail (fixture f10, OBSERVE row). */
     if (ehdr_got < A20_ELF_EHDR32_SIZE)
         return -ENOEXEC;
-    if (*(uint32_t *)ehdr_buf != ELF_MAGIC)
+    if (*(uint32_t *)head_buf != ELF_MAGIC)
         return -ENOEXEC;
-    uint8_t class = ehdr_buf[4];
+    uint8_t class = head_buf[4];
     if (class != ELFCLASS32 && class != ELFCLASS64)
         return -ENOEXEC;
 
     a20_elf_ehdr_t eh;
-    r = a20_elf_parse_header(ehdr_buf, ehdr_got, &eh);
+    r = a20_elf_parse_header(head_buf, ehdr_got, &eh);
     if (r < 0)
         return r;
 
@@ -1231,29 +1236,37 @@ static int elf_rust_load_planned(const elf_rust_src_t *src, const char *path,
      * cannot drive a giant allocation (f15/f17). */
     size_t nph = eh.e_phnum < MAX_PHDRS ? eh.e_phnum : MAX_PHDRS;
     size_t table_len = (size_t)nph * eh.e_phentsize;
-    uint8_t *phdr_buf = kmalloc(table_len ? table_len : 1);
-    if (!phdr_buf)
-        return -ENOMEM;
+    uint8_t *phdr_heap = NULL;
+    const uint8_t *phdr_buf = head_buf;
     size_t phdr_got = 0;
-    r = table_len ? elf_rust_read_up_to(&(elf_rust_src_t){
-            .fd = src->fd, .buf = src->buf ? (const char *)src->buf + eh.e_phoff : NULL,
-            .buf_len = src->buf && eh.e_phoff < src->buf_len
-                       ? src->buf_len - (size_t)eh.e_phoff : 0 },
-            phdr_buf, table_len, eh.e_phoff, &phdr_got) : 0;
-    if (r < 0 || phdr_got < table_len) {
-        kfree(phdr_buf);
-        return r < 0 ? r : -ENOEXEC;
+    if (table_len && eh.e_phoff <= head_got && table_len <= head_got - (size_t)eh.e_phoff) {
+        phdr_buf = head_buf + (size_t)eh.e_phoff;
+        phdr_got = table_len;
+    } else if (table_len) {
+        phdr_heap = kmalloc(table_len);
+        if (!phdr_heap)
+            return -ENOMEM;
+        r = elf_rust_read_up_to(&(elf_rust_src_t){
+                .fd = src->fd, .buf = src->buf ? (const char *)src->buf + eh.e_phoff : NULL,
+                .buf_len = src->buf && eh.e_phoff < src->buf_len
+                           ? src->buf_len - (size_t)eh.e_phoff : 0 },
+                phdr_heap, table_len, eh.e_phoff, &phdr_got);
+        if (r < 0 || phdr_got < table_len) {
+            kfree(phdr_heap);
+            return r < 0 ? r : -ENOEXEC;
+        }
+        phdr_buf = phdr_heap;
     }
 
     a20_elf_image_plan_t *plan = kmalloc(sizeof(*plan));
     if (!plan) {
-        kfree(phdr_buf);
+        if (phdr_heap) kfree(phdr_heap);
         return -ENOMEM;
     }
-    r = a20_elf_plan_image(ehdr_buf, ehdr_got, phdr_buf, phdr_got,
+    r = a20_elf_plan_image(head_buf, ehdr_got, phdr_buf, phdr_got,
                            ARCH_ELF_CLASS, ARCH_ELF_MACHINE,
                            mm_wx_policy(), elf_rust_xlator_host(), plan);
-    kfree(phdr_buf);
+    if (phdr_heap) kfree(phdr_heap);
     if (r < 0) {
         kfree(plan);
         return r;
@@ -1486,8 +1499,7 @@ vaddr_t elf_setup_stack(vaddr_t stack_top, int argc, char *const argv[],
         return 0;
 
     pt_root_t *pgdir = info->pgdir;
-    vaddr_t stack_bottom = stack_top -
-        (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
+    vaddr_t stack_bottom = ROUND_DOWN(stack_top - 1, PAGE_SIZE);
 
     int envc = 0;
     if (envp) {
@@ -1576,7 +1588,7 @@ static vaddr_t elf_native_copy_bootstrap(const elf_load_info_t *info,
     if (!size) return stack_top;
     if (!data || size > 65536 || stack_top < size + PAGE_SIZE) return 0;
     vaddr_t address = (stack_top - size) & ~(vaddr_t)15;
-    vaddr_t bottom = stack_top - (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
+    vaddr_t bottom = ROUND_DOWN(stack_top - 1, PAGE_SIZE);
     if (stack_copy(info->pgdir, address, data, size, &bottom) < 0) return 0;
     return address;
 }
@@ -1603,8 +1615,7 @@ vaddr_t elf_setup_stack_a20(vaddr_t stack_top, int argc, char *const argv[],
     if (!stack_top) return 0;
 
     pt_root_t *pgdir = info->pgdir;
-    vaddr_t stack_bottom = stack_top -
-        (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
+    vaddr_t stack_bottom = ROUND_DOWN(stack_top - 1, PAGE_SIZE);
 
     int envc = 0;
     if (envp) {
@@ -1740,8 +1751,7 @@ vaddr_t elf_setup_stack_a20_dynamic(vaddr_t stack_top, int argc,
     si.bootstrap_data = bootstrap_size ? stack_top : 0;
     si.bootstrap_size = bootstrap_size;
 
-    vaddr_t stack_bottom = stack_top -
-        (uint64_t)USER_STACK_INITIAL_PAGES * PAGE_SIZE;
+    vaddr_t stack_bottom = ROUND_DOWN(stack_top - 1, PAGE_SIZE);
     if (stack_copy(info->pgdir, si_va, &si, sizeof(si), &stack_bottom) < 0)
         return 0;
 

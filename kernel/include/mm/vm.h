@@ -429,7 +429,8 @@ typedef struct mm_struct {
      */
     vaddr_t    sig_tramp;
     uint8_t    has_vdso;   /* vDSO/vvar fixed mappings present (mm/vdso.h) */
-    uint8_t    _pad_vdso[3];
+    uint8_t    has_anon_virt; /* 1 once mm_pt_provision_anon marked any page */
+    uint8_t    _pad_vdso[2];
     /*
      * The auxiliary vector this mm was exec'd with, as {type,value} pairs,
      * replayed by /proc/<pid>/auxv.

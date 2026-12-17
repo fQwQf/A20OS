@@ -797,32 +797,48 @@ int mm_range_fully_absent_locked(mm_struct_t *mm, vaddr_t va, vaddr_t end,
         pt_meta_t *meta = mm_pt_meta(table);
         if (!meta || meta->level != 0)
             return 0;
-        mm_pt_node_lock(table);
-        for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
-            int idx = arch_pt_vpn(cur, 0);
-            pte_t entry = table[idx];
-#ifdef CONFIG_SWAP
-            if ((entry & PTE_V) || pte_is_swap(entry)) {
-#else
-            if (entry & PTE_V) {
-#endif
-                mm_pt_node_unlock(table);
-                return 0;
-            }
-            if (!retire_virt &&
-                MM_ST_GET_CLASS(meta->cls[idx]) == MM_ST_ANON_VIRT) {
-                mm_pt_node_unlock(table);
-                return 0;
-            }
+        int has_virt = __atomic_load_n(&meta->has_anon_virt, __ATOMIC_ACQUIRE);
+        if (!has_virt && meta->nr_present == 0) {
+            va = limit;
+            continue;
         }
-        if (retire_virt) {
+        for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
+            pte_t entry = __atomic_load_n(&table[arch_pt_vpn(cur, 0)], __ATOMIC_ACQUIRE);
+#ifdef CONFIG_SWAP
+            if ((entry & PTE_V) || pte_is_swap(entry))
+#else
+            if (entry & PTE_V)
+#endif
+                return 0;
+        }
+        if (has_virt) {
+            mm_pt_node_lock(table);
             for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
                 int idx = arch_pt_vpn(cur, 0);
-                if (MM_ST_GET_CLASS(meta->cls[idx]) == MM_ST_ANON_VIRT)
-                    mm_pt_note_absent(table, 0, idx);
+                pte_t entry = table[idx];
+#ifdef CONFIG_SWAP
+                if ((entry & PTE_V) || pte_is_swap(entry)) {
+#else
+                if (entry & PTE_V) {
+#endif
+                    mm_pt_node_unlock(table);
+                    return 0;
+                }
+                if (!retire_virt &&
+                    MM_ST_GET_CLASS(meta->cls[idx]) == MM_ST_ANON_VIRT) {
+                    mm_pt_node_unlock(table);
+                    return 0;
+                }
             }
+            if (retire_virt) {
+                for (vaddr_t cur = va; cur < limit; cur += PAGE_SIZE) {
+                    int idx = arch_pt_vpn(cur, 0);
+                    if (MM_ST_GET_CLASS(meta->cls[idx]) == MM_ST_ANON_VIRT)
+                        mm_pt_note_absent(table, 0, idx);
+                }
+            }
+            mm_pt_node_unlock(table);
         }
-        mm_pt_node_unlock(table);
         va = limit;
     }
     return 1;

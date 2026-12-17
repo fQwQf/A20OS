@@ -202,6 +202,7 @@ typedef struct pt_meta {
     uint8_t           fork_file_clean; /* full L0 proof; invalidated on mutation */
     uint8_t           fork_file_clean_before_lock; /* holder-private snapshot */
     uint8_t           stale;        /* detached from parent; subtree poisoned */
+    uint8_t           has_anon_virt; /* 1 once any MM_ST_ANON_VIRT was marked */
     /* The status byte: 4 bits of class, 1 of COW, 3 of protection.  COW lives
      * HERE and nowhere else.  There used to be a second `cow[]` bitmap beside
      * it, written by mm_pt_set_cow() and read by nothing but the auditor --

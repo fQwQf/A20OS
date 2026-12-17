@@ -1196,7 +1196,7 @@ static int handle_demand_fault_locked(task_t *t, uint64_t stval,
         return -1;
     pte_t *pte = pt_lookup_leaf(t->mm->pgdir, page_va, NULL, NULL, NULL);
 
-    if (t->mm->stack_top != 0) {
+    if (t->mm->stack_top != 0 && !vma) {
         int sr = demand_fault_stack(t, page_va, stval, access);
         if (sr != -ENOENT) return sr;
     }
@@ -1983,6 +1983,15 @@ int handle_demand_fault_access(task_t *t, uint64_t stval,
 }
 
 #ifndef CONFIG_NOMMU
+static void demand_fault_account_file(task_t *t)
+{
+    a20_perf_count(A20_PERF_MM_DEMAND_FAULTS);
+    a20_perf_count(A20_PERF_MM_FILE_FAULTS);
+    __atomic_fetch_add(&t->perf_page_faults, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_perf_sw_page_faults, 1, __ATOMIC_RELAXED);
+    t->perf_page_faults_maj++;
+}
+
 static int demand_fault_run_file(task_t *t, uint64_t page_va, uint64_t file_pos,
                                  uint64_t map_end, int shared, int fault_around,
                                  pte_t pte_flags, vfile_t *vf)
@@ -1995,15 +2004,88 @@ static int demand_fault_run_file(task_t *t, uint64_t page_va, uint64_t file_pos,
     int write_grant = shared && (pte_flags & PTE_W);
     int r = handle_file_fault(t, page_va, file_pos, map_end, shared,
                               fault_around, executable, write_grant, vf);
-    if (r == 0) {
-        a20_perf_count(A20_PERF_MM_DEMAND_FAULTS);
-        a20_perf_count(A20_PERF_MM_FILE_FAULTS);
-        __atomic_fetch_add(&t->perf_page_faults, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_perf_sw_page_faults, 1, __ATOMIC_RELAXED);
-        t->perf_page_faults_maj++;
-    }
+    if (r == 0)
+        demand_fault_account_file(t);
     return r;
 }
+
+#if defined(ARCH_HAS_PGTABLE_OPS)
+static bool file_warm_fault_eligible(vfile_t *vf, uint64_t vm_flags,
+                                     pte_t pte_flags)
+{
+    if ((vm_flags & (VM_SHARED | VM_SEALED)) || (pte_flags & PTE_W) ||
+        arch_fork_requires_private_copy())
+        return false;
+    vnode_t *vn = vf ? vf->vnode : NULL;
+    if (!vn || !vn->ops || !vn->ops->readpage ||
+        !vn->ops->regular_size_authoritative || vn->type != VFS_FT_REGULAR)
+        return false;
+    return !(pte_flags & PTE_X) || vn->ops->readpages != NULL;
+}
+
+static int demand_fault_try_file_warm_locked(mm_struct_t *mm, vfile_t *vf,
+                                             uint64_t map_start,
+                                             uint64_t map_end,
+                                             uint64_t page_va,
+                                             uint64_t file_pos,
+                                             uint64_t vm_flags,
+                                             pte_t pte_flags)
+{
+    if (!file_warm_fault_eligible(vf, vm_flags, pte_flags))
+        return -EAGAIN;
+    vnode_t *vn = vf->vnode;
+    uint32_t resize_seq = __atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE);
+    if (resize_seq & 1)
+        return -EAGAIN;
+    uint64_t file_size = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
+    if (file_pos >= file_size)
+        return -EAGAIN;
+
+    uint64_t win_bytes = (uint64_t)PAGE_CACHE_FAULT_AROUND_PAGES * PAGE_SIZE;
+    uint64_t win_start = ROUND_DOWN(page_va, win_bytes);
+    if (win_start < map_start) win_start = map_start;
+    uint64_t win_end = win_start + win_bytes;
+    if (win_end > map_end) win_end = map_end;
+    size_t fault_slot = (size_t)((page_va - win_start) / PAGE_SIZE);
+    size_t total = (size_t)((win_end - win_start) / PAGE_SIZE);
+    uint64_t fault_idx = file_pos / PAGE_SIZE;
+    uint64_t win_first = fault_idx - fault_slot;
+    uint64_t file_pages = (file_size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (win_first + total > file_pages)
+        total = (size_t)(file_pages - win_first);
+
+    page_cache_page_t *window[PAGE_CACHE_FAULT_AROUND_PAGES];
+    size_t lo = 0, hi = 0;
+    if (!page_cache_get_resident_window(vn, win_first, fault_slot, total,
+                                        window, &lo, &hi))
+        return -EAGAIN;
+    if (__atomic_load_n(&vn->file_resize_seq, __ATOMIC_ACQUIRE) != resize_seq ||
+        file_pos >= __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE)) {
+        file_fault_put_window(window + lo, hi - lo);
+        return -EAGAIN;
+    }
+
+    pte_t map_flags = (pte_flags & ~(pte_t)(PTE_W | PTE_D)) | PTE_COW;
+    int installed = mm_map_private_cache_window(
+        mm, win_start + lo * PAGE_SIZE, win_start + hi * PAGE_SIZE,
+        window + lo, hi - lo, map_flags);
+    bool fault_done = (window[fault_slot] == NULL);
+    file_fault_put_window(window + lo, hi - lo);
+    if (installed > 0) {
+        mm_rss_add(mm, (size_t)installed);
+#if !defined(CONFIG_X86_64)
+        if (installed > 1) arch_tlb_flush_local();
+        else arch_tlb_flush_page_local(page_va);
+#endif
+    }
+    if (!fault_done) {
+        pte_t *p = pt_lookup_leaf(mm->pgdir, page_va, NULL, NULL, NULL);
+        if (!p || !(*p & PTE_V))
+            return -EAGAIN;
+    }
+    return 0;
+}
+#endif
 
 static int demand_fault_try_file_locked(task_t *t, mm_struct_t *mm, mm_seg_t *vma,
                                         uint64_t page_va,
@@ -2033,15 +2115,25 @@ static int demand_fault_try_file_locked(task_t *t, mm_struct_t *mm, mm_seg_t *vm
             spin_unlock(&mm->lock);
             return -1;
         }
-        int shared = mm_seg_shared(seg);
         uint64_t file_pos = seg->backing_offset + (page_va - seg->start);
+        if (vma && !already_named) mm_mmap_seg_label(mm, vma);
+#if defined(ARCH_HAS_PGTABLE_OPS)
+        if (demand_fault_try_file_warm_locked(mm, seg->file, seg->start,
+                                              seg->end, page_va, file_pos,
+                                              sflags, seg_ptef) == 0) {
+            mm_seg_put(seg);
+            spin_unlock(&mm->lock);
+            demand_fault_account_file(t);
+            return 0;
+        }
+#endif
+        int shared = mm_seg_shared(seg);
         vaddr_t seg_end = seg->end;
         int fault_around = file_fault_around_pages(mm, seg->start, page_va,
                                                    seg_ptef, seg->vm_flags);
         vfile_t *seg_vf = seg->file;
         vfile_get(seg_vf);
         mm_seg_put(seg);
-        if (vma && !already_named) mm_mmap_seg_label(mm, vma);
         spin_unlock(&mm->lock);
         return demand_fault_run_file(t, page_va, file_pos, seg_end, shared,
                                      fault_around, seg_ptef, seg_vf);
@@ -2057,12 +2149,21 @@ static int demand_fault_try_file_locked(task_t *t, mm_struct_t *mm, mm_seg_t *vm
     }
     shadow_seg_check(mm, vma, page_va, MM_SEG_FILE, vma->backing_offset);
     mm_mmap_seg_label(mm, vma);
+    uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
+#if defined(ARCH_HAS_PGTABLE_OPS)
+    if (demand_fault_try_file_warm_locked(mm, vma->file, vma->start, vma->end,
+                                          page_va, file_pos, vma->vm_flags,
+                                          vma->pte_flags) == 0) {
+        spin_unlock(&mm->lock);
+        demand_fault_account_file(t);
+        return 0;
+    }
+#endif
     int shared = (vma->vm_flags & VM_SHARED) != 0;
     pte_t pte_flags = vma->pte_flags;
     int fault_around = file_fault_around_pages(mm, vma->start, page_va,
                                                pte_flags, vma->vm_flags);
     uint64_t vma_end = vma->end;
-    uint64_t file_pos = vma->backing_offset + (page_va - vma->start);
     vfile_t *vf = vma->file;
     vfile_get(vf);
     spin_unlock(&mm->lock);
@@ -2099,7 +2200,9 @@ static int handle_demand_fault_attempt(task_t *t, uint64_t stval,
     mm_struct_t *mm = t->mm;
     uint64_t page_va = stval & ~(PAGE_SIZE - 1);
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-    if (mm_fault_from_status(t, mm, page_va, stval, access)) return 0;
+    if (__atomic_load_n(&mm->has_anon_virt, __ATOMIC_ACQUIRE) &&
+        mm_fault_from_status(t, mm, page_va, stval, access))
+        return 0;
 #endif
     spin_lock(&mm->lock);
     pte_t *pte = pt_lookup_leaf(mm->pgdir, page_va, NULL, NULL, NULL);
@@ -2221,7 +2324,9 @@ int handle_present_page_fault(task_t *t, uint64_t stval,
     if (!t || !t->mm || !t->mm->pgdir) return -1;
 
     mm_struct_t *mm = t->mm;
-    if (access == MM_FAULT_ACCESS_WRITE) {
+    if (access == MM_FAULT_ACCESS_WRITE &&
+        (__atomic_load_n(&mm->usercopy_flags, __ATOMIC_ACQUIRE) &
+         MM_UC_HAS_SHARED_FILE)) {
         int sr = present_fault_try_shared_write(mm, stval);
         if (sr != -ENOENT) return sr;
     }
