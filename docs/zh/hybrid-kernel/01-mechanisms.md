@@ -16,6 +16,7 @@
 - 回复阶段复用 `recv_begin_donate` 的同核时间片捐赠；私有回复路径等待自己的 reply endpoint 时，通过 `reply_donate_from` 指向原请求端点，仍可把 CPU 直接交给停在原服务端点上的接收者（SMP 同 CPU 同样生效），回退时唤醒的也是原服务端点；
 - `A20_MSG_LEGACY_REPLY` 显式选择旧的共享端点回复路径；`A20_MSG_NONBLOCK` 语义与普通 send/recv 一致且保持共享端点语义；
 - 句柄随请求/回复传递，接收权限按 `ρ_recv = ρ_send ∩ ρ_transfer` 收敛；
+- 小消息（≤ `A20_CH_INLINE_DATA_BYTES`，hosted 256 B / MCU 64 B）在 `channel_send`/`channel_call` 的栈上内联缓冲中拷贝，避免每条消息一次 `kmalloc`/`kfree`；更大负载仍走堆缓冲；
 - 对端关闭返回 `CANCELED`；
 - 发送方必须用 NULL 句柄数组表示"无句柄"（空数组被视为非法参数）。
 
