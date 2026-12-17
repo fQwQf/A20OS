@@ -159,10 +159,125 @@ static driver_t g_lifecycle_driver = {
     .quiesce    = lifecycle_quiesce,
 };
 
+static int lifecycle_fail_msg(const char *msg)
+{
+    klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] %s\n", msg);
+    return 0;
+}
+
+static int lifecycle_test_registration_and_failures(
+    device_t *dev_nomatch, device_t *dev_driver_nomatch,
+    lifecycle_plat_t *plat_driver_nomatch, device_t *dev_fail,
+    lifecycle_plat_t *plat_fail, device_t *dev_partial,
+    lifecycle_plat_t *plat_partial)
+{
+    if (bus_register(&g_lifecycle_bus) != 0)
+        return lifecycle_fail_msg("bus_register failed");
+    if (bus_register(&g_lifecycle_bus) != -EEXIST)
+        return lifecycle_fail_msg("duplicate bus registration was accepted");
+    if (driver_register(&g_lifecycle_driver) != 0)
+        return lifecycle_fail_msg("driver_register failed");
+    if (driver_register(&g_lifecycle_driver) != -EEXIST)
+        return lifecycle_fail_msg("duplicate driver registration was accepted");
+    if (device_register(dev_nomatch) != 0)
+        return lifecycle_fail_msg("device_register(nomatch) failed");
+    if (device_register(dev_nomatch) != -EEXIST)
+        return lifecycle_fail_msg("duplicate device registration was accepted");
+    if (dev_nomatch->drv != NULL || dev_nomatch->state != DEV_STATE_UNINIT)
+        return lifecycle_fail_msg("non-matching device became bound unexpectedly");
+    if (device_register(dev_driver_nomatch) != 0 ||
+        dev_driver_nomatch->drv != NULL ||
+        dev_driver_nomatch->state != DEV_STATE_UNINIT ||
+        dev_driver_nomatch->matched_id != NULL ||
+        plat_driver_nomatch->probe_count != 0)
+        return lifecycle_fail_msg("driver match rejection was ignored");
+    if (device_register(dev_fail) != 0)
+        return lifecycle_fail_msg("device_register(fail) failed");
+    if (dev_fail->drv != NULL || dev_fail->state != DEV_STATE_UNINIT)
+        return lifecycle_fail_msg("failing probe left a half-bound device");
+    if (plat_fail->probe_count != 1)
+        return lifecycle_fail_msg("forced probe was not attempted");
+    device_unregister(dev_fail);
+
+    if (device_register(dev_partial) || dev_partial->drv || dev_partial->drv_priv ||
+        dev_partial->class_dev || dev_partial->probe_error != -EIO ||
+        dev_partial->state != DEV_STATE_UNINIT || plat_partial->probe_count != 1 ||
+        plat_partial->quiesce_count != 1 || plat_partial->remove_count != 1 ||
+        plat_partial->resources_released != 1 || plat_partial->prepare_count != 1 ||
+        plat_partial->quiesce_error || device_unregister(dev_partial))
+        return lifecycle_fail_msg("managed failed probe did not safely roll back");
+    klog_event(KLOG_INFO, NULL, "DRIVER_PROBE_CLEANUP: PASS managed=1 rollback=1\n");
+    klog_event(KLOG_INFO, NULL, "DRIVER_REMOVE_PREPARE: PASS partial=1 before_remove=1\n");
+    return 1;
+}
+
+static int lifecycle_test_bind_and_unbind(device_t *dev_ok,
+                                          lifecycle_plat_t *plat_ok)
+{
+    if (device_register(dev_ok) != 0)
+        return lifecycle_fail_msg("device_register(ok) failed");
+    if (dev_ok->drv != &g_lifecycle_driver || dev_ok->state != DEV_STATE_PROBED)
+        return lifecycle_fail_msg("successful probe did not bind device");
+    if (plat_ok->probe_count != 1)
+        return lifecycle_fail_msg("successful probe was not attempted");
+    if (!dev_ok->class_dev || !dev_ok->class_dev->online)
+        return lifecycle_fail_msg("successful probe was not published");
+    class_device_t *stale = dev_ok->class_dev;
+    class_device_get(stale);
+    if (class_device_call_begin(stale) != 0) {
+        class_device_put(stale);
+        return 0;
+    }
+    plat_ok->inflight = stale;
+
+    int ok = 1;
+    if (driver_unregister(&g_lifecycle_driver) != 0)
+        ok = lifecycle_fail_msg("driver_unregister failed");
+    else if (dev_ok->drv != NULL || dev_ok->state != DEV_STATE_REMOVED)
+        ok = lifecycle_fail_msg("driver_unregister did not unbind device");
+    else if (plat_ok->remove_count != 1)
+        ok = lifecycle_fail_msg("remove callback not invoked during unregister");
+    else if (dev_ok->class_dev != NULL || class_device_call_begin(stale) != -ENODEV)
+        ok = lifecycle_fail_msg("unbind left class publication online");
+    class_device_put(stale);
+    return ok;
+}
+
+static int lifecycle_test_rebind_and_retry(device_t *dev_ok,
+                                           lifecycle_plat_t *plat_ok,
+                                           lifecycle_plat_t *plat_fail)
+{
+    if (driver_register(&g_lifecycle_driver) != 0)
+        return lifecycle_fail_msg("driver re-register failed");
+    if (dev_ok->drv != &g_lifecycle_driver || dev_ok->state != DEV_STATE_PROBED)
+        return lifecycle_fail_msg("driver re-register did not bind device");
+    if (plat_ok->probe_count != 2)
+        return lifecycle_fail_msg("automatic re-probe was not attempted once");
+    if (bus_probe_device(dev_ok) != -EBUSY)
+        return lifecycle_fail_msg("explicitly re-probed an already bound device");
+
+    plat_ok->remove_error = -ETIMEDOUT;
+    if (driver_unregister(&g_lifecycle_driver) != -ETIMEDOUT ||
+        !device_is_registered(dev_ok) || dev_ok->drv != &g_lifecycle_driver ||
+        dev_ok->drv_priv != plat_ok || dev_ok->state != DEV_STATE_REMOVING ||
+        dev_ok->class_dev || plat_ok->resources_released != 1 ||
+        plat_ok->quiesce_count != 2 || plat_ok->remove_count != 1)
+        return lifecycle_fail_msg("failed removal did not retain binding/resources");
+    plat_ok->remove_error = 0;
+    if (device_unregister(dev_ok) || plat_ok->resources_released != 2)
+        return 0;
+    klog_event(KLOG_INFO, NULL, "DRIVER_REMOVE: PASS retained=1 retry=1 devres=1\n");
+    if (dev_ok->drv != NULL || dev_ok->state != DEV_STATE_REMOVED)
+        return lifecycle_fail_msg("device_unregister did not unbind device");
+    if (plat_ok->remove_count != 2)
+        return lifecycle_fail_msg("remove callback not invoked during device_unregister");
+    if (plat_ok->quiesce_count != 2 || plat_ok->quiesce_error || plat_fail->quiesce_error)
+        return lifecycle_fail_msg("quiesce did not precede active-call drain");
+    return 1;
+}
+
 int driver_lifecycle_test_run(void)
 {
-    int pass = 1;
-
     lifecycle_plat_t plat_nomatch = { .should_match = 0 };
     lifecycle_plat_t plat_driver_nomatch = { .should_match = 1 };
     lifecycle_plat_t plat_fail = {
@@ -171,239 +286,34 @@ int driver_lifecycle_test_run(void)
     lifecycle_plat_t plat_ok = {
         .should_match = 1, .should_driver_match = 1,
     };
-
     lifecycle_plat_t plat_partial = {
         .should_match = 1, .should_driver_match = 1, .managed_probe_error = -EIO,
     };
     device_t dev_partial = {
         .name = "lifecycle-partial", .bus = &g_lifecycle_bus, .plat_data = &plat_partial,
     };
-
     device_t dev_nomatch = {
-        .name      = "lifecycle-nomatch",
-        .bus       = &g_lifecycle_bus,
-        .plat_data = &plat_nomatch,
+        .name = "lifecycle-nomatch", .bus = &g_lifecycle_bus, .plat_data = &plat_nomatch,
     };
-
     device_t dev_fail = {
-        .name      = "lifecycle-fail",
-        .bus       = &g_lifecycle_bus,
-        .plat_data = &plat_fail,
+        .name = "lifecycle-fail", .bus = &g_lifecycle_bus, .plat_data = &plat_fail,
     };
-
     device_t dev_driver_nomatch = {
-        .name      = "lifecycle-driver-nomatch",
-        .bus       = &g_lifecycle_bus,
-        .plat_data = &plat_driver_nomatch,
+        .name = "lifecycle-driver-nomatch", .bus = &g_lifecycle_bus, .plat_data = &plat_driver_nomatch,
     };
-
     device_t dev_ok = {
-        .name      = "lifecycle-ok",
-        .bus       = &g_lifecycle_bus,
-        .plat_data = &plat_ok,
+        .name = "lifecycle-ok", .bus = &g_lifecycle_bus, .plat_data = &plat_ok,
     };
 
     klog_event(KLOG_INFO, NULL, "[DRIVER-LIFECYCLE] starting synthetic lifecycle exercise\n");
+    int pass = lifecycle_test_registration_and_failures(
+        &dev_nomatch, &dev_driver_nomatch, &plat_driver_nomatch,
+        &dev_fail, &plat_fail, &dev_partial, &plat_partial);
+    if (pass)
+        pass = lifecycle_test_bind_and_unbind(&dev_ok, &plat_ok);
+    if (pass)
+        pass = lifecycle_test_rebind_and_retry(&dev_ok, &plat_ok, &plat_fail);
 
-    /* 1. Register the synthetic bus. */
-    if (bus_register(&g_lifecycle_bus) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] bus_register failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (bus_register(&g_lifecycle_bus) != -EEXIST) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] duplicate bus registration was accepted\n");
-        pass = 0;
-        goto out;
-    }
-
-    /* 2. Register the synthetic driver. */
-    if (driver_register(&g_lifecycle_driver) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver_register failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (driver_register(&g_lifecycle_driver) != -EEXIST) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] duplicate driver registration was accepted\n");
-        pass = 0;
-        goto out;
-    }
-
-    /* 3. Register a non-matching device; it must stay unbound. */
-    if (device_register(&dev_nomatch) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_register(nomatch) failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (device_register(&dev_nomatch) != -EEXIST) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] duplicate device registration was accepted\n");
-        pass = 0;
-        goto out;
-    }
-    if (dev_nomatch.drv != NULL || dev_nomatch.state != DEV_STATE_UNINIT) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] non-matching device became bound unexpectedly\n");
-        pass = 0;
-        goto out;
-    }
-
-    /* 4. A bus match rejected by the driver's protocol match stays unbound. */
-    if (device_register(&dev_driver_nomatch) != 0 ||
-        dev_driver_nomatch.drv != NULL ||
-        dev_driver_nomatch.state != DEV_STATE_UNINIT ||
-        dev_driver_nomatch.matched_id != NULL ||
-        plat_driver_nomatch.probe_count != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver match rejection was ignored\n");
-        pass = 0;
-        goto out;
-    }
-
-    /* 5. Register a matching device whose probe is forced to fail. */
-    if (device_register(&dev_fail) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_register(fail) failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (dev_fail.drv != NULL || dev_fail.state != DEV_STATE_UNINIT) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] failing probe left a half-bound device\n");
-        pass = 0;
-        goto out;
-    }
-    if (plat_fail.probe_count != 1) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] forced probe was not attempted\n");
-        pass = 0;
-        goto out;
-    }
-    device_unregister(&dev_fail);
-
-    /* Explicit failed-probe ownership uses partial-init-safe quiesce/remove. */
-    if (device_register(&dev_partial) || dev_partial.drv || dev_partial.drv_priv ||
-        dev_partial.class_dev || dev_partial.probe_error != -EIO ||
-        dev_partial.state != DEV_STATE_UNINIT || plat_partial.probe_count != 1 ||
-        plat_partial.quiesce_count != 1 || plat_partial.remove_count != 1 ||
-        plat_partial.resources_released != 1 || plat_partial.prepare_count != 1 ||
-        plat_partial.quiesce_error ||
-        device_unregister(&dev_partial)) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] managed failed probe did not safely roll back\n");
-        pass = 0;
-        goto out;
-    }
-    klog_event(KLOG_INFO, NULL, "DRIVER_PROBE_CLEANUP: PASS managed=1 rollback=1\n");
-    klog_event(KLOG_INFO, NULL, "DRIVER_REMOVE_PREPARE: PASS partial=1 before_remove=1\n");
-
-    /* 6. Register a matching device whose probe succeeds. */
-    if (device_register(&dev_ok) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_register(ok) failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (dev_ok.drv != &g_lifecycle_driver || dev_ok.state != DEV_STATE_PROBED) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] successful probe did not bind device\n");
-        pass = 0;
-        goto out;
-    }
-    if (plat_ok.probe_count != 1) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] successful probe was not attempted\n");
-        pass = 0;
-        goto out;
-    }
-    if (!dev_ok.class_dev || !dev_ok.class_dev->online) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] successful probe was not published\n");
-        pass = 0;
-        goto out;
-    }
-    class_device_t *stale = dev_ok.class_dev;
-    class_device_get(stale);
-    /* Keep one synthetic request active: unregister can drain it only after
-     * the driver's quiesce callback has cancelled/finished the request. */
-    if (class_device_call_begin(stale) != 0) {
-        class_device_put(stale);
-        pass = 0;
-        goto out;
-    }
-    plat_ok.inflight = stale;
-
-    /* 7. Unregister the driver; remove must be called on bound devices. */
-    if (driver_unregister(&g_lifecycle_driver) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver_unregister failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (dev_ok.drv != NULL || dev_ok.state != DEV_STATE_REMOVED) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver_unregister did not unbind device\n");
-        pass = 0;
-        goto out;
-    }
-    if (plat_ok.remove_count != 1) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] remove callback not invoked during unregister\n");
-        pass = 0;
-        goto out;
-    }
-    if (dev_ok.class_dev != NULL || class_device_call_begin(stale) != -ENODEV) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] unbind left class publication online\n");
-        class_device_put(stale);
-        pass = 0;
-        goto out;
-    }
-    class_device_put(stale);
-
-    /* 8. Re-registering synchronously probes all existing unbound devices. */
-    if (driver_register(&g_lifecycle_driver) != 0) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver re-register failed\n");
-        pass = 0;
-        goto out;
-    }
-    if (dev_ok.drv != &g_lifecycle_driver || dev_ok.state != DEV_STATE_PROBED) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] driver re-register did not bind device\n");
-        pass = 0;
-        goto out;
-    }
-    if (plat_ok.probe_count != 2) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] automatic re-probe was not attempted once\n");
-        pass = 0;
-        goto out;
-    }
-    if (bus_probe_device(&dev_ok) != -EBUSY) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] explicitly re-probed an already bound device\n");
-        pass = 0;
-        goto out;
-    }
-
-    /* 9. Failed removal keeps code, private state and devres for retry. */
-    plat_ok.remove_error = -ETIMEDOUT;
-    if (driver_unregister(&g_lifecycle_driver) != -ETIMEDOUT ||
-        !device_is_registered(&dev_ok) || dev_ok.drv != &g_lifecycle_driver ||
-        dev_ok.drv_priv != &plat_ok || dev_ok.state != DEV_STATE_REMOVING ||
-        dev_ok.class_dev || plat_ok.resources_released != 1 ||
-        plat_ok.quiesce_count != 2 || plat_ok.remove_count != 1) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] failed removal did not retain binding/resources\n");
-        pass = 0;
-        goto out;
-    }
-    plat_ok.remove_error = 0;
-    if (device_unregister(&dev_ok) || plat_ok.resources_released != 2) {
-        pass = 0;
-        goto out;
-    }
-    klog_event(KLOG_INFO, NULL, "DRIVER_REMOVE: PASS retained=1 retry=1 devres=1\n");
-    if (dev_ok.drv != NULL || dev_ok.state != DEV_STATE_REMOVED) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] device_unregister did not unbind device\n");
-        pass = 0;
-        goto out;
-    }
-    if (plat_ok.remove_count != 2) {
-        klog_event(KLOG_ERR, NULL,
-                   "[ERR] [DRIVER-LIFECYCLE] remove callback not invoked during device_unregister\n");
-        pass = 0;
-        goto out;
-    }
-    if (plat_ok.quiesce_count != 2 || plat_ok.quiesce_error ||
-        plat_fail.quiesce_error) {
-        klog_event(KLOG_ERR, NULL, "[ERR] [DRIVER-LIFECYCLE] quiesce did not precede active-call drain\n");
-        pass = 0;
-        goto out;
-    }
-
-out:
     plat_ok.remove_error = 0;
     plat_fail.remove_error = 0;
     /* These objects live on this stack frame.  Always remove them from the

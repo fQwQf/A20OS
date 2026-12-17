@@ -371,6 +371,123 @@ static int wifi_retire_closed_owner(struct wifi_priv *wifi,
     return result;
 }
 
+static int wifi_ioctl_cfg(struct wifi_priv *wifi, unsigned long request, void *arg)
+{
+    struct a20_wifi_cfg cfg;
+    if (copy_from_user(&cfg, arg, sizeof(cfg)) < 0)
+        return -EFAULT;
+    if ((cfg.width != 1 && cfg.width != 2 && cfg.width != 4) ||
+        cfg.offset >= 4096 || (cfg.offset & (cfg.width - 1)) || cfg.reserved)
+        return -EINVAL;
+    if (request == A20_WIFI_CFG_READ) {
+        cfg.value = pci_cfg_read32(wifi->device, cfg.offset & ~3U) >> ((cfg.offset & 3) * 8);
+        if (cfg.width != 4)
+            cfg.value &= (1U << (cfg.width * 8)) - 1;
+        return copy_to_user(arg, &cfg, sizeof(cfg)) < 0 ? -EFAULT : 0;
+    }
+    /* Keep PCI interrupts disabled. The service polls causes. */
+    if (cfg.offset == PCI_COMMAND)
+        cfg.value |= PCI_INTX_DISABLE;
+    else if (cfg.offset == PCI_COMMAND + 1 && cfg.width == 1)
+        cfg.value |= PCI_INTX_DISABLE >> 8;
+    if (cfg.width == 4)
+        pci_cfg_write32(wifi->device, cfg.offset, cfg.value);
+    else if (cfg.width == 2)
+        pci_cfg_write16(wifi->device, cfg.offset, cfg.value);
+    else {
+        uint16_t old = pci_cfg_read16(wifi->device, cfg.offset & ~1U);
+        unsigned shift = (cfg.offset & 1) * 8;
+        pci_cfg_write16(wifi->device, cfg.offset & ~1U,
+                        (old & ~(0xffU << shift)) | (cfg.value & 0xffU) << shift);
+    }
+    return 0;
+}
+
+static int wifi_ioctl_dma_alloc(struct wifi_priv *wifi, void *arg)
+{
+    struct a20_wifi_dma allocation;
+    if (copy_from_user(&allocation, arg, sizeof(allocation)) < 0)
+        return -EFAULT;
+    if (!allocation.size || allocation.size > (4U << 20) ||
+        allocation.token || allocation.bus_address)
+        return -EINVAL;
+    size_t size = ROUND_UP(allocation.size, PAGE_SIZE);
+    int result = -ENOMEM;
+    for (unsigned i = 0; i < WIFI_DMA_SLOTS && wifi->dma_bytes + size <= WIFI_DMA_BUDGET; i++) {
+        struct wifi_dma *buffer = &wifi->dma[i];
+        if (buffer->memory)
+            continue;
+        buffer->memory = dma_alloc_coherent_aligned(wifi->device, size, PAGE_SIZE, &buffer->bus);
+        if (!buffer->memory)
+            break;
+        memset(buffer->memory, 0, size);
+        buffer->size = size;
+        buffer->token = wifi->next_token++;
+        wifi->dma_bytes += size;
+        allocation = (struct a20_wifi_dma){size, buffer->token, buffer->bus};
+        result = copy_to_user(arg, &allocation, sizeof(allocation)) < 0 ? -EFAULT : 0;
+        if (result)
+            wifi_dma_free(wifi, buffer);
+        break;
+    }
+    if (result == -ENOMEM)
+        kwarn("[WIFI] DMA allocation refused: request=%lu resident=%lu budget=%u mask=%llx\n",
+              (unsigned long)size, (unsigned long)wifi->dma_bytes,
+              WIFI_DMA_BUDGET, (unsigned long long)dma_get_mask(wifi->device));
+    return result;
+}
+
+static int wifi_ioctl_dma_free(struct wifi_priv *wifi, void *arg)
+{
+    struct a20_wifi_dma allocation;
+    if (copy_from_user(&allocation, arg, sizeof(allocation)) < 0)
+        return -EFAULT;
+    for (unsigned i = 0; i < WIFI_DMA_SLOTS; i++) {
+        if (wifi->dma[i].memory && wifi->dma[i].token == allocation.token) {
+            int result = __atomic_load_n(&wifi->closing, __ATOMIC_ACQUIRE) && wifi->pci_touched
+                             ? wifi_bus_master(wifi, 0) : 0;
+            return result ? result : wifi_dma_free(wifi, &wifi->dma[i]);
+        }
+    }
+    return -ENOENT;
+}
+
+static int wifi_ioctl_hwaddr(struct wifi_priv *wifi, void *arg)
+{
+    struct a20_wifi_hwaddr address;
+    if (copy_from_user(&address, arg, sizeof(address)) < 0)
+        return -EFAULT;
+    if (address.reserved[0] || address.reserved[1] || (address.mac[0] & 1U) ||
+        !(address.mac[0] | address.mac[1] | address.mac[2] |
+          address.mac[3] | address.mac[4] | address.mac[5]))
+        return -EINVAL;
+    if (wifi->carrier || (wifi->mac_ready && memcmp(address.mac, wifi->mac, 6)))
+        return -EBUSY;
+    int result = net_stack_device_hwaddr(wifi->device, address.mac);
+    if (!result) {
+        memcpy(wifi->mac, address.mac, 6);
+        wifi->mac_ready = 1;
+        klog_event(KLOG_INFO, "WIFI", "permanent station address published to network interface\n");
+    }
+    return result;
+}
+
+static int wifi_ioctl_link(struct wifi_priv *wifi, void *arg)
+{
+    struct a20_wifi_link link;
+    if (copy_from_user(&link, arg, sizeof(link)) < 0)
+        return -EFAULT;
+    if (link.authorized > 1 || link.reserved)
+        return -EINVAL;
+    if (link.authorized && !wifi->mac_ready)
+        return -ENODATA;
+    if (wifi->carrier != (int)link.authorized) {
+        wifi->carrier = link.authorized;
+        klog_event(KLOG_INFO, "WIFI", "authenticated carrier=%u\n", link.authorized);
+    }
+    return 0;
+}
+
 static int wifi_ioctl(vfile_t *file, unsigned long request, void *arg)
 {
     struct wifi_priv *wifi = wifi_from_file(file);
@@ -394,111 +511,15 @@ static int wifi_ioctl(vfile_t *file, unsigned long request, void *arg)
         memcpy(info.mac, wifi->mac, sizeof(info.mac));
         result = copy_to_user(arg, &info, sizeof(info)) < 0 ? -EFAULT : 0;
     } else if (request == A20_WIFI_CFG_READ || request == A20_WIFI_CFG_WRITE) {
-        struct a20_wifi_cfg cfg;
-        result = -EFAULT;
-        if (copy_from_user(&cfg, arg, sizeof(cfg)) >= 0) {
-            result = -EINVAL;
-            if ((cfg.width == 1 || cfg.width == 2 || cfg.width == 4) &&
-                cfg.offset < 4096 && !(cfg.offset & (cfg.width - 1)) && !cfg.reserved) {
-                if (request == A20_WIFI_CFG_READ) {
-                    cfg.value = pci_cfg_read32(wifi->device, cfg.offset & ~3U);
-                    cfg.value >>= (cfg.offset & 3) * 8;
-                    if (cfg.width != 4)
-                        cfg.value &= (1U << (cfg.width * 8)) - 1;
-                    result = copy_to_user(arg, &cfg, sizeof(cfg)) < 0 ? -EFAULT : 0;
-                } else {
-                    /* Keep PCI interrupts disabled. The service polls causes. */
-                    if (cfg.offset == PCI_COMMAND)
-                        cfg.value |= PCI_INTX_DISABLE;
-                    else if (cfg.offset == PCI_COMMAND + 1 && cfg.width == 1)
-                        cfg.value |= PCI_INTX_DISABLE >> 8;
-                    if (cfg.width == 4)
-                        pci_cfg_write32(wifi->device, cfg.offset, cfg.value);
-                    else if (cfg.width == 2)
-                        pci_cfg_write16(wifi->device, cfg.offset, cfg.value);
-                    else {
-                        uint16_t old = pci_cfg_read16(wifi->device, cfg.offset & ~1U);
-                        unsigned shift = (cfg.offset & 1) * 8;
-                        pci_cfg_write16(wifi->device, cfg.offset & ~1U,
-                                        (old & ~(0xffU << shift)) | (cfg.value & 0xffU) << shift);
-                    }
-                    result = 0;
-                }
-            }
-        }
+        result = wifi_ioctl_cfg(wifi, request, arg);
     } else if (request == A20_WIFI_DMA_ALLOC) {
-        struct a20_wifi_dma allocation;
-        result = -EFAULT;
-        if (copy_from_user(&allocation, arg, sizeof(allocation)) >= 0) {
-            result = -EINVAL;
-            if (allocation.size && allocation.size <= (4U << 20) &&
-                !allocation.token && !allocation.bus_address) {
-                size_t size = ROUND_UP(allocation.size, PAGE_SIZE);
-                result = -ENOMEM;
-                for (unsigned i = 0; i < WIFI_DMA_SLOTS && wifi->dma_bytes + size <= WIFI_DMA_BUDGET; i++) {
-                    struct wifi_dma *buffer = &wifi->dma[i];
-                    if (buffer->memory)
-                        continue;
-                    buffer->memory = dma_alloc_coherent_aligned(wifi->device, size, PAGE_SIZE, &buffer->bus);
-                    if (!buffer->memory)
-                        break;
-                    memset(buffer->memory, 0, size);
-                    buffer->size = size;
-                    buffer->token = wifi->next_token++;
-                    wifi->dma_bytes += size;
-                    allocation = (struct a20_wifi_dma){size, buffer->token, buffer->bus};
-                    result = copy_to_user(arg, &allocation, sizeof(allocation)) < 0 ? -EFAULT : 0;
-                    if (result)
-                        wifi_dma_free(wifi, buffer);
-                    break;
-                }
-                if (result == -ENOMEM)
-                    kwarn("[WIFI] DMA allocation refused: request=%lu resident=%lu budget=%u mask=%llx\n",
-                          (unsigned long)size, (unsigned long)wifi->dma_bytes,
-                          WIFI_DMA_BUDGET, (unsigned long long)dma_get_mask(wifi->device));
-            }
-        }
+        result = wifi_ioctl_dma_alloc(wifi, arg);
     } else if (request == A20_WIFI_DMA_FREE) {
-        struct a20_wifi_dma allocation;
-        result = -EFAULT;
-        if (copy_from_user(&allocation, arg, sizeof(allocation)) >= 0) {
-            result = -ENOENT;
-            for (unsigned i = 0; i < WIFI_DMA_SLOTS; i++)
-                if (wifi->dma[i].memory && wifi->dma[i].token == allocation.token) {
-                    result = __atomic_load_n(&wifi->closing, __ATOMIC_ACQUIRE) && wifi->pci_touched ?
-                        wifi_bus_master(wifi, 0) : 0;
-                    if (!result) result = wifi_dma_free(wifi, &wifi->dma[i]);
-                    break;
-                }
-        }
+        result = wifi_ioctl_dma_free(wifi, arg);
     } else if (request == A20_WIFI_HWADDR) {
-        struct a20_wifi_hwaddr address;
-        result = copy_from_user(&address, arg, sizeof(address)) < 0 ? -EFAULT : 0;
-        if (!result && (address.reserved[0] || address.reserved[1] ||
-            (address.mac[0] & 1U) ||
-            !(address.mac[0] | address.mac[1] | address.mac[2] |
-              address.mac[3] | address.mac[4] | address.mac[5])))
-            result = -EINVAL;
-        if (!result && (wifi->carrier || (wifi->mac_ready && memcmp(address.mac, wifi->mac, 6))))
-            result = -EBUSY;
-        if (!result)
-            result = net_stack_device_hwaddr(wifi->device, address.mac);
-        if (!result) {
-            memcpy(wifi->mac, address.mac, 6);
-            wifi->mac_ready = 1;
-            klog_event(KLOG_INFO, "WIFI", "permanent station address published to network interface\n");
-        }
+        result = wifi_ioctl_hwaddr(wifi, arg);
     } else if (request == A20_WIFI_LINK) {
-        struct a20_wifi_link link;
-        result = copy_from_user(&link, arg, sizeof(link)) < 0 ? -EFAULT : 0;
-        if (!result && (link.authorized > 1 || link.reserved))
-            result = -EINVAL;
-        if (!result && link.authorized && !wifi->mac_ready)
-            result = -ENODATA;
-        if (!result && wifi->carrier != (int)link.authorized) {
-            wifi->carrier = link.authorized;
-            klog_event(KLOG_INFO, "WIFI", "authenticated carrier=%u\n", link.authorized);
-        }
+        result = wifi_ioctl_link(wifi, arg);
     } else if (request == A20_WIFI_QUIESCE) {
         wifi->carrier = 0;
         result = wifi_bus_master(wifi, 0);

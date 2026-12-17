@@ -419,6 +419,106 @@ static uint32_t input_led_state(input_client_t *client) {
     return leds;
 }
 
+static int input_ioctl_mtslots_locked(input_client_t *client, unsigned mt_axis,
+                                      unsigned len, uint8_t data[INPUT_BITMAP_BYTES],
+                                      unsigned *size_out) {
+    int slots = client->info.abs[0x2f].maximum + 1;
+    if (!client->device || slots < 1 || slots > INPUT_MT_SLOTS_MAX ||
+        mt_axis < INPUT_MT_AXIS_FIRST || mt_axis >= INPUT_MT_AXIS_FIRST + INPUT_MT_AXES ||
+        !(client->info.bits[EV_ABS][0x2f >> 3] & (1U << (0x2f & 7))) ||
+        !(client->info.bits[EV_ABS][mt_axis >> 3] & (1U << (mt_axis & 7))))
+        return -EINVAL;
+    input_state_t *state = input_state(client->device);
+    if (!state)
+        return -ENOMEM;
+    unsigned count = (len - sizeof(mt_axis)) / sizeof(int);
+    if (count > (unsigned)slots)
+        count = slots;
+    int values[INPUT_MT_SLOTS_MAX];
+    (void)input_mt_snapshot(&state->mt, mt_axis, values, count);
+    memcpy(data, &mt_axis, sizeof(mt_axis));
+    memcpy(data + sizeof(mt_axis), values, count * sizeof(int));
+    *size_out = sizeof(mt_axis) + count * sizeof(int);
+    return 0;
+}
+
+static int input_ioctl_nr_locked(input_client_t *client, unsigned nr,
+                                 unsigned len, unsigned mt_axis,
+                                 uint8_t data[INPUT_BITMAP_BYTES],
+                                 unsigned *size_out) {
+    if (nr == EVIOCGMTSLOTS_NR)
+        return input_ioctl_mtslots_locked(client, mt_axis, len, data, size_out);
+    if (nr == EVIOCGNAME_NR) {
+        *size_out = strlen(client->info.name) + 1;
+        memcpy(data, client->info.name, *size_out);
+    } else if (nr == EVIOCGPHYS_NR || nr == EVIOCGUNIQ_NR) {
+        *size_out = 1;
+    } else if (nr == EVIOCGPROP_NR || nr == EVIOCGKEY_NR || nr == EVIOCGSW_NR ||
+               nr == 0x19 || nr == 0x1a) {
+        if (nr == EVIOCGPROP_NR)
+            memcpy(data, client->info.properties, INPUT_BITMAP_BYTES);
+        else if (nr == EVIOCGKEY_NR)
+            memcpy(data, client->keys, sizeof(client->keys));
+        else if (nr == EVIOCGSW_NR)
+            memcpy(data, client->switches, sizeof(client->switches));
+        else if (nr == 0x19) { /* EVIOCGLED */
+            uint32_t leds = input_led_state(client);
+            memcpy(data, &leds, sizeof(leds));
+        }
+        *size_out = INPUT_BITMAP_BYTES;
+    } else if (nr >= EVIOCGBIT_NR_BASE &&
+               nr < EVIOCGBIT_NR_BASE + INPUT_EVENT_TYPES) {
+        memcpy(data, client->info.bits[nr - EVIOCGBIT_NR_BASE], INPUT_BITMAP_BYTES);
+        *size_out = INPUT_BITMAP_BYTES;
+    } else if (nr >= EVIOCGABS_NR_BASE && nr < EVIOCGABS_NR_BASE + 64) {
+        unsigned axis = nr - EVIOCGABS_NR_BASE;
+        if (!(client->info.bits[EV_ABS][axis >> 3] & (1U << (axis & 7))))
+            return -EINVAL;
+        memcpy(data, &client->info.abs[axis], sizeof(struct input_absinfo));
+        *size_out = sizeof(struct input_absinfo);
+    } else {
+        return -ENOTTY;
+    }
+    return 0;
+}
+
+static int input_ioctl_query_locked(input_client_t *client, unsigned long req,
+                                    unsigned nr, unsigned len, unsigned mt_axis,
+                                    void *arg, uint8_t data[INPUT_BITMAP_BYTES],
+                                    unsigned *size_out) {
+    if (req == EVIOCGVERSION) {
+        int version = EV_VERSION;
+        memcpy(data, &version, sizeof(version));
+        *size_out = sizeof(version);
+    } else if (req == EVIOCGID) {
+        memcpy(data, &client->info.id, sizeof(client->info.id));
+        *size_out = sizeof(client->info.id);
+    } else if (req == EVIOCGREP) {
+        if (!(client->info.bits[0][EV_REP >> 3] & (1U << (EV_REP & 7))))
+            return -EINVAL;
+        *size_out = 2 * sizeof(int);
+    } else if (req == EVIOCGRAB) {
+        if (arg) {
+            for (input_client_t *c = g_clients; c; c = c->next)
+                if (c != client && c->grabbed &&
+                    (!c->device || !client->device || c->device == client->device))
+                    return -EBUSY;
+        }
+        client->grabbed = !!arg;
+    } else if (req == EVIOCREVOKE) {
+        if (arg)
+            return -EINVAL;
+        client->revoked = 1;
+        client->grabbed = 0;
+    } else if (req == EVIOCGCLOCKID) {
+        memcpy(data, &client->clock_id, sizeof(int));
+        *size_out = sizeof(int);
+    } else {
+        return input_ioctl_nr_locked(client, nr, len, mt_axis, data, size_out);
+    }
+    return 0;
+}
+
 static int input_ioctl(vfile_t *vf, unsigned long req, void *arg) {
     input_client_t *client = vf->priv;
     if (!client || A20_IOC_TYPE(req) != 'E')
@@ -440,40 +540,6 @@ static int input_ioctl(vfile_t *vf, unsigned long req, void *arg) {
         (client->device &&
          !__atomic_load_n(&client->device->online, __ATOMIC_ACQUIRE))) {
         ret = -ENODEV;
-    } else if (req == EVIOCGVERSION) {
-        int version = EV_VERSION;
-        memcpy(data, &version, sizeof(version));
-        size = sizeof(version);
-    } else if (req == EVIOCGID) {
-        memcpy(data, &client->info.id, sizeof(client->info.id));
-        size = sizeof(client->info.id);
-    } else if (req == EVIOCGREP) {
-        /* The compositor owns key repeat; the evdev stream has no software
-         * repeat timer. Zero delay and period report that disabled state. */
-        if (!(client->info.bits[0][EV_REP >> 3] & (1U << (EV_REP & 7))))
-            ret = -EINVAL;
-        else
-            size = 2 * sizeof(int);
-    } else if (req == EVIOCGRAB) {
-        if (arg) {
-            for (input_client_t *c = g_clients; c; c = c->next)
-                if (c != client && c->grabbed &&
-                    (!c->device || !client->device ||
-                     c->device == client->device))
-                    ret = -EBUSY;
-        }
-        if (!ret)
-            client->grabbed = !!arg;
-    } else if (req == EVIOCREVOKE) {
-        if (arg)
-            ret = -EINVAL;
-        else {
-            client->revoked = 1;
-            client->grabbed = 0;
-        }
-    } else if (req == EVIOCGCLOCKID) {
-        memcpy(data, &client->clock_id, sizeof(int));
-        size = sizeof(int);
     } else if (req == EVIOCSCLOCKID) {
         /* User copying can fault, so do it without the client list lock. */
         mutex_unlock(&g_input_lock);
@@ -484,62 +550,9 @@ static int input_ioctl(vfile_t *vf, unsigned long req, void *arg) {
             return -EINVAL;
         mutex_lock(&g_input_lock);
         client->clock_id = clock;
-    } else if (nr == EVIOCGMTSLOTS_NR) {
-        int slots = client->info.abs[0x2f].maximum + 1;
-        if (!client->device || slots < 1 || slots > INPUT_MT_SLOTS_MAX ||
-            mt_axis < INPUT_MT_AXIS_FIRST || mt_axis >= INPUT_MT_AXIS_FIRST + INPUT_MT_AXES ||
-            !(client->info.bits[EV_ABS][0x2f >> 3] & (1U << (0x2f & 7))) ||
-            !(client->info.bits[EV_ABS][mt_axis >> 3] & (1U << (mt_axis & 7)))) {
-            ret = -EINVAL;
-        } else {
-            input_state_t *state = input_state(client->device);
-            unsigned count = (len - sizeof(mt_axis)) / sizeof(int);
-            if (count > (unsigned)slots)
-                count = slots;
-            int values[INPUT_MT_SLOTS_MAX];
-            if (!state)
-                ret = -ENOMEM;
-            else {
-                (void)input_mt_snapshot(&state->mt, mt_axis, values, count);
-                memcpy(data, &mt_axis, sizeof(mt_axis));
-                memcpy(data + sizeof(mt_axis), values, count * sizeof(int));
-                size = sizeof(mt_axis) + count * sizeof(int);
-            }
-        }
-    } else if (nr == EVIOCGNAME_NR) {
-        size = strlen(client->info.name) + 1;
-        memcpy(data, client->info.name, size);
-    } else if (nr == EVIOCGPHYS_NR || nr == EVIOCGUNIQ_NR) {
-        size = 1;
-    } else if (nr == EVIOCGPROP_NR) {
-        memcpy(data, client->info.properties, sizeof(data));
-        size = sizeof(data);
-    } else if (nr == EVIOCGKEY_NR) {
-        memcpy(data, client->keys, sizeof(client->keys));
-        size = sizeof(data);
-    } else if (nr == EVIOCGSW_NR) {
-        memcpy(data, client->switches, sizeof(client->switches));
-        size = sizeof(data);
-    } else if (nr >= EVIOCGBIT_NR_BASE &&
-               nr < EVIOCGBIT_NR_BASE + INPUT_EVENT_TYPES) {
-        memcpy(data, client->info.bits[nr - EVIOCGBIT_NR_BASE], sizeof(data));
-        size = sizeof(data);
-    } else if (nr >= EVIOCGABS_NR_BASE && nr < EVIOCGABS_NR_BASE + 64) {
-        unsigned axis = nr - EVIOCGABS_NR_BASE;
-        if (!(client->info.bits[EV_ABS][axis >> 3] & (1U << (axis & 7))))
-            ret = -EINVAL;
-        else {
-            memcpy(data, &client->info.abs[axis], sizeof(struct input_absinfo));
-            size = sizeof(struct input_absinfo);
-        }
-    } else if (nr == 0x19) { /* EVIOCGLED */
-        uint32_t leds = input_led_state(client);
-        memcpy(data, &leds, sizeof(leds));
-        size = sizeof(data);
-    } else if (nr == 0x1a) {
-        size = sizeof(data);
     } else {
-        ret = -ENOTTY;
+        ret = input_ioctl_query_locked(client, req, nr, len, mt_axis, arg,
+                                       data, &size);
     }
     mutex_unlock(&g_input_lock);
     if (ret)

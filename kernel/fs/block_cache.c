@@ -24,26 +24,11 @@
  */
 /* Provided by kernel/fs/block_cache_state.rs.  Every raw-helper entry point
  * requires the lock named in block_cache_state.rs's module doc. */
-extern int a20_bcache_read_batch_plan(uint64_t byte_off, size_t len,
-                                     uint64_t page_size, uint64_t block_size,
-                                     size_t max_pages, uint64_t *out_first_page,
-                                     size_t *out_page_count, uint64_t *out_lba,
-                                     size_t *out_sectors);
-extern unsigned a20_bcache_hash_key(uint64_t lba);
-extern unsigned a20_pcache_hash_key(uint64_t page_no);
 extern size_t a20_pcache_page_limit(size_t total_frames);
-extern int a20_bcache_ref_read(const int *ref);
-extern void a20_bcache_ref_get(int *ref);
-extern void a20_bcache_ref_put(int *ref);
 extern void a20_bcache_lru_insert_front(bcache_entry_t *head, bcache_entry_t *e);
-extern void a20_bcache_lru_remove(bcache_entry_t *e);
 extern void a20_pcache_lru_insert_front(pcache_entry_t *head, pcache_entry_t *e);
-extern void a20_pcache_lru_remove(pcache_entry_t *e);
-extern void a20_bcache_hash_insert_locked(bcache_entry_t **hash, bcache_entry_t *e);
 extern void a20_bcache_hash_remove_locked(bcache_entry_t **hash, bcache_entry_t *e);
-extern bcache_entry_t *a20_bcache_find_locked(bcache_entry_t **hash, uint64_t lba);
 extern void a20_pcache_hash_remove_locked(pcache_entry_t **hash, pcache_entry_t *e);
-extern pcache_entry_t *a20_pcache_find_locked(pcache_entry_t **hash, uint64_t page_no);
 extern void a20_bcache_set_block_dirty(size_t *dirty_blocks, bcache_entry_t *e, int dirty);
 extern void a20_bcache_set_page_dirty(pcache_dirty_set_t *dirty_pages,
                                       pcache_entry_t *e, int dirty);
@@ -52,15 +37,6 @@ extern void a20_bcache_release_holds(pcache_entry_t *pool, size_t n);
 extern size_t a20_bcache_held_pages(const pcache_entry_t *pool, size_t n);
 extern int a20_bcache_write_quarantined(const uint64_t *until, uint64_t now);
 extern uint64_t a20_bcache_note_write_error(uint64_t *until, uint64_t now, uint64_t ticks);
-extern int a20_bcache_sync_page_selected(const uint64_t *nos, size_t count, uint64_t page_no);
-extern int a20_bcache_sync_select(int mode, int valid, int dirty, int held,
-                                  const uint64_t *nos, size_t count, uint64_t page_no);
-extern bcache_entry_t *a20_bcache_evict_transaction(
-    bcache_entry_t *, bcache_entry_t *, bcache_entry_t **, void *, int,
-    uint64_t (*)(void *, uint64_t), void (*)(void *, uint64_t, uint64_t));
-extern pcache_entry_t *a20_pcache_evict_transaction(
-    pcache_entry_t *, pcache_entry_t *, pcache_entry_t **, void *, int,
-    uint64_t (*)(void *, uint64_t), void (*)(void *, uint64_t, uint64_t));
 typedef struct {
     size_t slot;
     uint64_t page_no;
@@ -175,17 +151,25 @@ static void bcache_note_write_error(bcache_t *bc) {
  */
 static inline int cache_ref_read(const int *ref)
 {
-    return a20_bcache_ref_read(ref);
+    return ref ? __atomic_load_n(ref, __ATOMIC_ACQUIRE) : 0;
 }
 
 static inline void cache_ref_get(int *ref)
 {
-    a20_bcache_ref_get(ref);
+    if (ref)
+        __atomic_fetch_add(ref, 1, __ATOMIC_ACQUIRE);
 }
 
 static inline void cache_ref_put(int *ref)
 {
-    a20_bcache_ref_put(ref);
+    if (!ref)
+        return;
+    int cur = __atomic_load_n(ref, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(ref, &cur, cur - 1, 1,
+                                        __ATOMIC_RELEASE, __ATOMIC_ACQUIRE))
+            return;
+    }
 }
 
 static void lru_insert_front(bcache_t *bc, bcache_entry_t *e) {
@@ -196,8 +180,8 @@ static void page_lru_insert_front(bcache_t *bc, pcache_entry_t *e) {
     a20_pcache_lru_insert_front(&bc->page_lru_head, e);
 }
 
-static unsigned bcache_hash_key(uint64_t lba) {
-    return a20_bcache_hash_key(lba);
+static inline unsigned bcache_hash_key(uint64_t lba) {
+    return (unsigned)((lba ^ (lba >> 32)) & (BCACHE_HASH_BUCKETS - 1));
 }
 
 /* Bucket lock helpers.  Ordering rule: a caller may hold bc->lock and then a
@@ -224,8 +208,11 @@ static void bcache_hash_remove_locked(bcache_t *bc, bcache_entry_t *e) {
     a20_bcache_hash_remove_locked(bc->hash, e);
 }
 
-static bcache_entry_t *bcache_find_locked(bcache_t *bc, uint64_t lba) {
-    return a20_bcache_find_locked(bc->hash, lba);
+static inline bcache_entry_t *bcache_find_locked(bcache_t *bc, uint64_t lba) {
+    for (bcache_entry_t *e = bc->hash[bcache_hash_key(lba)]; e; e = e->hnext)
+        if (e->valid && e->lba == lba)
+            return e;
+    return NULL;
 }
 
 /* Self-locking wrappers for callers that do not already hold the bucket lock
@@ -243,8 +230,8 @@ static bcache_entry_t *bcache_find(bcache_t *bc, uint64_t lba) {
     return e;
 }
 
-static unsigned pcache_hash_key(uint64_t page_no) {
-    return a20_pcache_hash_key(page_no);
+static inline unsigned pcache_hash_key(uint64_t page_no) {
+    return (unsigned)((page_no ^ (page_no >> 32)) & (PCACHE_HASH_BUCKETS - 1));
 }
 
 static inline unsigned pcache_bucket_key(uint64_t page_no)
@@ -270,8 +257,11 @@ static void pcache_hash_remove_locked(bcache_t *bc, pcache_entry_t *e) {
     a20_pcache_hash_remove_locked(bc->page_hash, e);
 }
 
-static pcache_entry_t *pcache_find_locked(bcache_t *bc, uint64_t page_no) {
-    return a20_pcache_find_locked(bc->page_hash, page_no);
+static inline pcache_entry_t *pcache_find_locked(bcache_t *bc, uint64_t page_no) {
+    for (pcache_entry_t *e = bc->page_hash[pcache_hash_key(page_no)]; e; e = e->hnext)
+        if (e->valid && e->page_no == page_no)
+            return e;
+    return NULL;
 }
 
 
@@ -544,11 +534,7 @@ bcache_entry_t *bcache_get(bcache_t *bc, uint64_t lba)
      * owns misses, publication and rollback; warm hits need no cross-language
      * transaction boundary. */
     uint64_t bf = bcache_bucket_lock_irqsave(bc, lba);
-    unsigned idx = (unsigned)((lba ^ (lba >> 32)) &
-                              (BCACHE_HASH_BUCKETS - 1));
-    bcache_entry_t *hit = bc->hash[idx];
-    while (hit && (!hit->valid || hit->lba != lba))
-        hit = hit->hnext;
+    bcache_entry_t *hit = bcache_find_locked(bc, lba);
     if (hit) {
         cache_ref_get(&hit->ref);
         hit->accessed = 1;
@@ -871,11 +857,7 @@ static pcache_entry_t *pcache_get(bcache_t *bc, uint64_t page_no,
     /* As with blocks, keep the simple warm hit local to C. Slow miss,
      * eviction, duplicate publication and rollback remain Rust-owned. */
     uint64_t bf = pcache_bucket_lock_irqsave(bc, page_no);
-    unsigned idx = (unsigned)((page_no ^ (page_no >> 32)) &
-                              (PCACHE_HASH_BUCKETS - 1));
-    pcache_entry_t *hit = bc->page_hash[idx];
-    while (hit && (!hit->valid || hit->page_no != page_no))
-        hit = hit->hnext;
+    pcache_entry_t *hit = pcache_find_locked(bc, page_no);
     if (hit) {
         cache_ref_get(&hit->ref);
         __atomic_store_n(&hit->accessed, 1, __ATOMIC_RELAXED);

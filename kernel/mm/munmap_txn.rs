@@ -37,6 +37,7 @@
 //! decisions above are not.
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -155,7 +156,7 @@ unsafe extern "C" {
     fn a20_munmap_file_run(mm: *mut c_void, va: usize, end: usize) -> i32;
     fn a20_munmap_anon_run(mm: *mut c_void, va: usize, end: usize) -> i32;
     fn a20_munmap_leaf_probe(mm: *mut c_void, va: usize, out: *mut Leaf);
-    fn a20_munmap_retire_reservation(mm: *mut c_void, va: usize);
+    fn a20_munmap_retire_run(mm: *mut c_void, va: usize, end: usize) -> usize;
     fn a20_munmap_demote(mm: *mut c_void, va: usize) -> i32;
     fn a20_munmap_leaf_harvest(
         mm: *mut c_void,
@@ -220,15 +221,23 @@ unsafe fn release_leaves(
                 continue;
             }
         }
+        if private_anon {
+            let run = unsafe { a20_munmap_anon_run(mm, va, clip_end) };
+            if run > 0 {
+                va += run as usize * PAGE_SIZE;
+                continue;
+            }
+        }
         let mut leaf = Leaf::default();
         unsafe { a20_munmap_leaf_probe(mm, va, &mut leaf) };
 
         if leaf.present == 0 && leaf.swap == 0 {
-            // A never-faulted anonymous reservation leaves a per-PTE status
-            // mark and no leaf; the teardown has to retire that mark or a
-            // later access into the hole maps a page instead of failing.
             if leaf.level == 0 {
-                unsafe { a20_munmap_retire_reservation(mm, va) };
+                let retired = unsafe { a20_munmap_retire_run(mm, va, clip_end) };
+                if retired > 0 {
+                    va += retired;
+                    continue;
+                }
             }
             let next_va = if leaf.size != 0 {
                 leaf.base + leaf.size
@@ -237,14 +246,6 @@ unsafe fn release_leaves(
             };
             va = if next_va > va { next_va } else { va + PAGE_SIZE };
             continue;
-        }
-
-        if private_anon && leaf.present != 0 && leaf.level == 0 {
-            let run = unsafe { a20_munmap_anon_run(mm, va, clip_end) };
-            if run > 0 {
-                va += run as usize * PAGE_SIZE;
-                continue;
-            }
         }
 
         // Preserve the cache's dirty state before this mapping loses the only
@@ -362,14 +363,14 @@ pub unsafe extern "C" fn a20_munmap_rust(mm: *mut c_void, addr: usize, len: usiz
     // segment cannot be unmapped, and a sealed record refuses the operation
     // before a single page is handed back.
 
-    let mut buf = [Entry::default(); ENTRIES];
-    let n = unsafe { a20_munmap_collect(mm, addr, end, buf.as_mut_ptr(), ENTRIES) };
+    let mut buf = MaybeUninit::<[Entry; ENTRIES]>::uninit();
+    let n = unsafe { a20_munmap_collect(mm, addr, end, buf.as_mut_ptr() as *mut Entry, ENTRIES) };
     if n >= 0 {
         // The bridge contract caps the count at `ENTRIES`; taking the slice by
         // pointer keeps the bound check (and its panic path) out of a module
         // that has no unwinder.
         let n = (n as usize).min(ENTRIES);
-        let entries = unsafe { core::slice::from_raw_parts(buf.as_ptr(), n) };
+        let entries = unsafe { core::slice::from_raw_parts(buf.as_ptr() as *const Entry, n) };
         // Validate every covered record before releasing anything.
         for e in entries {
             if e.vm_flags & VM_SYSV_SHM != 0 && (addr > e.start || end < e.end) {
@@ -455,8 +456,10 @@ pub unsafe extern "C" fn a20_vma_free_run_release_rust(
         fn mm_file_cache_mapping_get(vma: *mut c_void, va: usize, pfn: u32)
             -> *mut c_void;
         fn page_cache_put(page: *mut c_void);
-        fn frame_put(pfn: u32);
+        fn frame_put_many(pfns: *const u32, count: usize);
     }
+    let mut batch = [0u32; 64];
+    let mut batch_len = 0usize;
     let mut i = 0usize;
     while i < count {
         let pfn = unsafe { *pfns.add(i) };
@@ -471,13 +474,19 @@ pub unsafe extern "C" fn a20_vma_free_run_release_rust(
         let va = start_va + i * PAGE_SIZE;
         let page = unsafe { mm_file_cache_mapping_get(vma, va, pfn) };
         if !page.is_null() {
-            // The mapping's retained cache pin plus this lookup's temporary
-            // reference: one object, two puts.
             unsafe { page_cache_put(page) };
             unsafe { page_cache_put(page) };
         } else if no_frame_ref == 0 {
-            unsafe { frame_put(pfn) };
+            batch[batch_len] = pfn;
+            batch_len += 1;
+            if batch_len == batch.len() {
+                unsafe { frame_put_many(batch.as_ptr(), batch_len) };
+                batch_len = 0;
+            }
         }
         i += 1;
+    }
+    if batch_len > 0 {
+        unsafe { frame_put_many(batch.as_ptr(), batch_len) };
     }
 }

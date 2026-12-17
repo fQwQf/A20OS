@@ -195,4 +195,10 @@ int      net_lwip_ip_to_sockaddr(const ip_addr_t *ip, uint16_t port,
 void     a20_net_cong_apply(struct tcp_pcb *pcb, uint8_t alg);
 void     net_inet_tcp_buf_apply(uint32_t snd_buf, uint32_t rcv_buf,
                                struct tcp_pcb *pcb);
+uint64_t net_inet_socket_lane_lock(net_socket_t *s);
+net_socket_t *net_find_udp_dst(net_socket_t *src,
+                               const void *dst_addr, size_t dst_len);
+int      net_namespace_target(net_socket_t *s, const void *addr, size_t len);
+uint32_t net_tcp_rcv_autotune(net_socket_t *s, struct tcp_pcb *pcb,
+                              size_t consumed);
 #endif

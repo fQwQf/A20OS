@@ -150,6 +150,7 @@ task_t *proc_task_alloc_storage(void);
 void proc_task_init_idle_state(task_t *t, unsigned cpu);
 void proc_task_first_entry(void) NORETURN;
 void proc_destroy_task(task_t *t);
+void proc_destroy_detached_task(task_t *t);
 task_t *proc_alloc_task_slot(void);
 int proc_clone_deferred(vaddr_t stack, task_t **out_task);
 int proc_copy_to_task_user(task_t *task, void *dst, const void *src, size_t n);
@@ -207,12 +208,40 @@ void proc_wait_timer_snapshot(proc_wait_timer_stats_t *stats);
  * lock order park_lock -> wait-timer lock. */
 int proc_wait_timer_register(task_t *t, uint64_t deadline, uint64_t wait_seq);
 void proc_wait_timer_cancel(task_t *t, uint64_t wait_seq);
+/* Snapshot of task preemption keys taken under park_lock so remote
+ * proc_current_sched_snapshot() + IPI kick can execute after park_lock unlock. */
+typedef struct sched_preempt_hint {
+    uint32_t policy;
+    int      priority;
+    uint64_t deadline;
+    uint64_t dl_next_release;
+    uint32_t dl_throttled;
+} sched_preempt_hint_t;
+
+typedef struct proc_wake_kick {
+    int                  active;
+    unsigned             cpu;
+    const task_t        *task;
+    sched_preempt_hint_t hint;
+} proc_wake_kick_t;
+
+void proc_sched_capture_preempt_hint_locked(const task_t *t,
+                                            sched_preempt_hint_t *out);
+int proc_sched_should_preempt_hint(unsigned cpu, const task_t *candidate,
+                                   const sched_preempt_hint_t *hint);
+void proc_sched_kick_from_hint(const proc_wake_kick_t *kick,
+                               uint64_t *remote_cpus,
+                               uint64_t *priority_cpus);
+
 /* Park-state wake transition; requires task->park_lock held (tasklist_lock ->
  * park_lock is the documented order). */
 int proc_try_wake_locked_common(task_t *task, uint64_t seq,
                                 proc_wake_reason_t reason,
                                 uint64_t *remote_cpus,
                                 uint64_t *priority_cpus);
+int proc_try_wake_locked_kick(task_t *task, uint64_t seq,
+                              proc_wake_reason_t reason,
+                              proc_wake_kick_t *kick_out);
 /* Remove a task's SIGALRM deadline from the alarm heap (acquires the alarm
  * heap lock; task destruction calls this while holding the target's
  * park_lock, which nests inside tasklist_lock). */
@@ -223,6 +252,24 @@ int proc_runq_enqueue_locked(task_t *t);
 void proc_runq_remove_locked(task_t *t);
 task_t *proc_runq_pick_local(void);
 void sched_reap_zombies(void);
+
+#define SCHED_EEVDF_NICE0_LOAD 1024UL
+#if CONFIG_NR_CPUS >= 32
+#define SCHED_CPU_MASK_ALL (~0U)
+#else
+#define SCHED_CPU_MASK_ALL ((1U << CONFIG_NR_CPUS) - 1U)
+#endif
+extern unsigned sched_zombies_pending;
+int proc_sched_cpu_need_resched(unsigned cpu);
+void proc_sched_suspend_current(void);
+int proc_sched_dl_admit(unsigned cpu, uint32_t bw);
+void proc_sched_dl_uncharge(unsigned cpu, uint32_t bw);
+uint32_t proc_sched_dl_bw_units(uint64_t runtime, uint64_t period);
+void proc_sched_dl_throttle_clear_locked(task_t *t);
+int proc_sched_runq_detach_locked(task_t *t);
+void proc_sched_note_migration(void);
+void proc_sched_rr_policy_switch_locked(task_t *t, int new_policy);
+void proc_sched_eevdf_reset_deadline(task_t *t);
 
 typedef struct proc_sched_diag {
     unsigned long runqueue_migrations;

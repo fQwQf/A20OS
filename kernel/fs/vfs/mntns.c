@@ -71,7 +71,7 @@ int mntns_shutdown_begin(void)
         }
     }
     uint32_t fileops = a20_mntns_fileop_count(&g_mntns_life);
-    uint32_t mutations = g_mntns_life.mutations_inflight;
+    uint32_t mutations = mntns_lifecycle_mutation_count(&g_mntns_life);
     uint32_t creations = g_mntns_life.create_inflight;
     spin_unlock_irqrestore(&g_mntns_lock, flags);
     if (r < 0)
@@ -101,17 +101,12 @@ mnt_namespace_t *mntns_shutdown_namespace_at(int index)
 
 int mntns_mutation_enter(void)
 {
-    uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
-    int r = a20_mntns_mutation_enter(&g_mntns_life);
-    spin_unlock_irqrestore(&g_mntns_lock, flags);
-    return r;
+    return a20_mntns_mutation_enter(&g_mntns_life);
 }
 
 void mntns_mutation_leave(void)
 {
-    uint64_t flags = spin_lock_irqsave(&g_mntns_lock);
     (void)a20_mntns_mutation_leave(&g_mntns_life);
-    spin_unlock_irqrestore(&g_mntns_lock, flags);
 }
 
 int mntns_fileop_enter(void)

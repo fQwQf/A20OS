@@ -315,6 +315,18 @@ typedef struct mm_pt_retire {
  *   teardown release memory.
  */
 #define MM_TLB_INLINE_FRAMES 32U
+#define MM_UC_HAS_NONREAD_ACCESSIBLE (1U << 0)
+#define MM_UC_HAS_SHARED_FILE        (1U << 1)
+
+static inline uint8_t mm_vma_usercopy_bits(uint64_t vm_flags)
+{
+    uint8_t bits = 0;
+    if (!(vm_flags & VM_READ) && (vm_flags & (VM_WRITE | VM_EXEC)))
+        bits |= MM_UC_HAS_NONREAD_ACCESSIBLE;
+    if ((vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED))
+        bits |= MM_UC_HAS_SHARED_FILE;
+    return bits;
+}
 
 typedef struct mm_struct {
     spinlock_t lock;
@@ -330,11 +342,15 @@ typedef struct mm_struct {
     uint32_t pt_readers;     /* cursors currently traversing this address space */
     uint32_t arch_asid;      /* nonzero tagged user address-space id */
     uint8_t tlb_pending;     /* transaction cleared/replaced at least one PTE */
-    uint8_t _pad_tlb[3];
+    uint8_t usercopy_flags;  /* MM_UC_* conservative VMA summary */
+    uint8_t tlb_inflight;    /* 1 while a tlb_lock transaction is active */
+    uint8_t tlb_bypass_active; /* mm->lock-owned absent-range bypass active */
     uint64_t tlb_generation;
     uint64_t tlb_cpu_generation[CONFIG_NR_CPUS];
     vaddr_t tlb_start;
     vaddr_t tlb_end;
+    vaddr_t tlb_bypass_start;
+    vaddr_t tlb_bypass_end;
     /* The address space.  Ordered by start, non-overlapping; one record per
      * mmap, whatever backs it. */
     mm_seg_t *mmap;
@@ -413,7 +429,8 @@ typedef struct mm_struct {
      */
     vaddr_t    sig_tramp;
     uint8_t    has_vdso;   /* vDSO/vvar fixed mappings present (mm/vdso.h) */
-    uint8_t    _pad_vdso[3];
+    uint8_t    has_anon_virt; /* 1 once mm_pt_provision_anon marked any page */
+    uint8_t    _pad_vdso[2];
     /*
      * The auxiliary vector this mm was exec'd with, as {type,value} pairs,
      * replayed by /proc/<pid>/auxv.
@@ -456,6 +473,15 @@ typedef struct mm_struct {
 } mm_struct_t;
 
 mm_struct_t *mm_create(void);
+
+static inline void mm_note_vma_flags(mm_struct_t *mm, uint64_t vm_flags)
+{
+    uint8_t bits = mm_vma_usercopy_bits(vm_flags);
+    if (bits && (mm->usercopy_flags & bits) != bits)
+        __atomic_store_n(&mm->usercopy_flags,
+                         (uint8_t)(mm->usercopy_flags | bits),
+                         __ATOMIC_RELEASE);
+}
 mm_struct_t *mm_get(mm_struct_t *mm);
 void         mm_destroy(mm_struct_t *mm);
 mm_struct_t *mm_mappings_next(mm_struct_t *previous, bool huge_only);
@@ -741,6 +767,10 @@ int     mm_demote_huge_page(mm_struct_t *mm, vaddr_t addr);
  */
 void mm_tlb_invalidate_begin(mm_struct_t *mm);
 void mm_tlb_invalidate_finish(mm_struct_t *mm);
+void mm_tlb_drain_unpublished(mm_struct_t *mm);
+void mm_tlb_invalidate_range(mm_struct_t *mm, vaddr_t addr, size_t size);
+int  mm_range_fully_absent_locked(mm_struct_t *mm, vaddr_t va, vaddr_t end,
+                                  int retire_virt);
 void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr);
 void mm_tlb_note_change(mm_struct_t *mm, vaddr_t addr, size_t size);
 /* MM lock and TLB transaction required; unused records drain at finish. */

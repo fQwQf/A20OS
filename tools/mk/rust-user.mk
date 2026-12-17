@@ -142,9 +142,9 @@ RUST_USER_TARGET_aarch64 := aarch64-unknown-none
 RUST_USER_TARGET_riscv32 := $(abspath tools/rust/targets/riscv32imafdc-a20.json)
 RUST_USER_TARGET_x86_64 := x86_64-unknown-none
 RUST_USER_TARGET := $(RUST_USER_TARGET_$(ARCH))
-RUST_USER_TARGET_LIBDIR := $(shell $(RUSTC) --print target-libdir --target $(RUST_USER_TARGET) 2>/dev/null)
-RUST_USER_LIBCORE := $(firstword $(wildcard $(RUST_USER_TARGET_LIBDIR)/libcore-*.rlib))
-RUST_USER_LIBCOMPILER_BUILTINS := $(firstword $(wildcard $(RUST_USER_TARGET_LIBDIR)/libcompiler_builtins-*.rlib))
+RUST_USER_TARGET_LIBDIR = $(shell $(RUSTC) --print target-libdir --target $(RUST_USER_TARGET) 2>/dev/null)
+RUST_USER_LIBCORE = $(firstword $(wildcard $(RUST_USER_TARGET_LIBDIR)/libcore-*.rlib))
+RUST_USER_LIBCOMPILER_BUILTINS = $(firstword $(wildcard $(RUST_USER_TARGET_LIBDIR)/libcompiler_builtins-*.rlib))
 
 # Match the tree's medany user code model for riscv64.
 RUST_USER_CODE_MODEL_riscv64 := medium

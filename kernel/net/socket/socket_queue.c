@@ -312,15 +312,13 @@ static int net_rxq_fits(net_socket_t *dst, size_t len)
 #endif
 }
 
-int net_enqueue_msg_locked_meta(net_socket_t *dst, const void *buf, size_t len,
-                                const void *addr, size_t addrlen,
-                                const net_recv_meta_t *meta)
+static int net_rxq_admit_locked(net_socket_t *dst, size_t len, int why)
 {
     if (!dst)
-        return net_notconn(NET_NOTCONN_ENQUEUE_META);
+        return net_notconn(why);
 #ifndef CONFIG_NET_SOCKET_QUEUE_RUST
     if (dst->closed)
-        return net_notconn(NET_NOTCONN_ENQUEUE_META);
+        return net_notconn(why);
     if (len > NET_MAX_PAYLOAD)
         return -EMSGSIZE;
     if (dst->rx_count >= NET_MAX_QUEUE)
@@ -328,7 +326,42 @@ int net_enqueue_msg_locked_meta(net_socket_t *dst, const void *buf, size_t len,
 #endif
     int admission = net_rxq_fits(dst, len);
     if (admission == -ENOTCONN)
-        return net_notconn(NET_NOTCONN_ENQUEUE_META);
+        return net_notconn(why);
+    return admission;
+}
+
+net_msg_t *net_msg_alloc_buf(size_t len, uint8_t **payload_out)
+{
+    net_msg_t *m = NULL;
+    uint8_t *payload = net_msg_alloc_payload(&m, len);
+    if (!payload)
+        return NULL;
+    if (payload_out)
+        *payload_out = payload;
+    return m;
+}
+
+int net_enqueue_msg_prealloc_locked_meta(net_socket_t *dst, net_msg_t *m,
+                                         size_t len, const void *addr,
+                                         size_t addrlen,
+                                         const net_recv_meta_t *meta)
+{
+    if (!m)
+        return -EINVAL;
+    int admission = net_rxq_admit_locked(dst, len, NET_NOTCONN_ENQUEUE_META);
+    if (admission < 0)
+        return admission;
+    m->len = len;
+    m->off = 0;
+    int link = net_msg_link_locked(dst, m, addr, addrlen, meta);
+    return link < 0 ? link : (int)len;
+}
+
+int net_enqueue_msg_locked_meta(net_socket_t *dst, const void *buf, size_t len,
+                                const void *addr, size_t addrlen,
+                                const net_recv_meta_t *meta)
+{
+    int admission = net_rxq_admit_locked(dst, len, NET_NOTCONN_ENQUEUE_META);
     if (admission < 0)
         return admission;
     net_msg_t *m = NULL;
@@ -355,20 +388,9 @@ int net_enqueue_msg_locked_reader(net_socket_t *dst, const void *p,
 {
     if (!dst)
         return net_notconn(NET_NOTCONN_ENQUEUE_PBUF);
-#ifndef CONFIG_NET_SOCKET_QUEUE_RUST
-    if (dst->closed)
-        return net_notconn(NET_NOTCONN_ENQUEUE_PBUF);
-    if (!p || len > NET_MAX_PAYLOAD)
-        return -EMSGSIZE;
-    if (dst->rx_count >= NET_MAX_QUEUE)
-        return -EAGAIN;
-#else
     if (!p)
         return -EMSGSIZE;
-#endif
-    int admission = net_rxq_fits(dst, len);
-    if (admission == -ENOTCONN)
-        return net_notconn(NET_NOTCONN_ENQUEUE_PBUF);
+    int admission = net_rxq_admit_locked(dst, len, NET_NOTCONN_ENQUEUE_PBUF);
     if (admission < 0)
         return admission;
     net_msg_t *m = NULL;

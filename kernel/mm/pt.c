@@ -174,7 +174,7 @@ typedef struct pt_mcs_pool {
     pt_mcs_node_t *nodes;
     pt_meta_t    **held;      /* parallel stack: node held at each depth */
     uint32_t       depth;
-} pt_mcs_pool_t;
+} __attribute__((aligned(64))) pt_mcs_pool_t;
 
 static pt_mcs_pool_t g_pt_mcs_pool[CONFIG_NR_CPUS];
 
@@ -378,9 +378,10 @@ pt_meta_t *mm_pt_meta(pte_t *table)
     if (!table)
         return NULL;
     pfn_t pfn = virt_to_pfn((const void *)table);
-    if (!pfn_valid(pfn) || pfa.meta[pfn].flags != FRAME_F_PT)
+    if (!pfn_valid(pfn) ||
+        __atomic_load_n(&pfa.meta[pfn].flags, __ATOMIC_ACQUIRE) != FRAME_F_PT)
         return NULL;
-    return pfa.meta[pfn].pt;
+    return __atomic_load_n(&pfa.meta[pfn].pt, __ATOMIC_RELAXED);
 }
 
 void mm_pt_meta_set_stale(pt_meta_t *m, int stale)
@@ -422,19 +423,6 @@ void mm_pt_node_unlock(pte_t *table)
         mcs_unlock(pm);
 }
 
-static int pt_meta_order(size_t bytes)
-{
-    int order = 0;
-    size_t span = PAGE_SIZE;
-    while (span < bytes) {
-        if (order >= MAX_ORDER)
-            return -1;
-        span <<= 1;
-        order++;
-    }
-    return order;
-}
-
 static int mm_pt_node_init_mode(pte_t *table, int level, int can_reclaim)
 {
     if (!table)
@@ -443,21 +431,18 @@ static int mm_pt_node_init_mode(pte_t *table, int level, int can_reclaim)
     if (!pfn_valid(pfn))
         return -EINVAL;
 
-    int order = pt_meta_order(sizeof(pt_meta_t));
-    pfn_t mpfn = pfa_alloc_flags(order, can_reclaim);
-    if (mpfn == PFN_NONE)
+    pt_meta_t *m = can_reclaim ? kmalloc(sizeof(pt_meta_t))
+                               : kmalloc_atomic(sizeof(pt_meta_t));
+    if (!m)
         return -ENOMEM;
 
-    pt_meta_t *m = (pt_meta_t *)pfn_to_virt(mpfn);
     memset(m, 0, sizeof(*m));
     m->level = (uint8_t)level;
 
-    /* Publish under pfa.lock so a concurrent descriptor lookup can never see
-     * FRAME_F_PT with a NULL pointer. */
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    pfa.meta[pfn].pt = m;
-    pfa.meta[pfn].flags = FRAME_F_PT;
-    spin_unlock_irqrestore(&pfa.lock, flags);
+    /* Release-publish FRAME_F_PT after storing .pt so concurrent mm_pt_meta()
+     * acquire-loads never observe FRAME_F_PT with a NULL descriptor. */
+    __atomic_store_n(&pfa.meta[pfn].pt, m, __ATOMIC_RELAXED);
+    __atomic_store_n(&pfa.meta[pfn].flags, FRAME_F_PT, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -526,31 +511,19 @@ void mm_pt_node_fini(pte_t *table)
     if (!pfn_valid(pfn))
         return;
 
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    pt_meta_t *m = pfa.meta[pfn].pt;
-    pfa.meta[pfn].pt = NULL;
-    pfa.meta[pfn].flags = FRAME_F_ALLOC;
-    spin_unlock_irqrestore(&pfa.lock, flags);
+    pt_meta_t *m = __atomic_load_n(&pfa.meta[pfn].pt, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&pfa.meta[pfn].flags, FRAME_F_ALLOC, __ATOMIC_RELEASE);
+    __atomic_store_n(&pfa.meta[pfn].pt, NULL, __ATOMIC_RELEASE);
 
     if (m) {
-        /* A share record still attached at teardown means a shared table was
-         * freed while lent out -- the refcount discipline above makes that a
-         * bug, and kfree here at least names the leak instead of silently
-         * dropping the borrower's materialized references. */
         if (m->share) {
             klog_event(KLOG_WARN, "PTSHARE", "freed table %p still lent out; leaking\n", table);
             m->share = NULL;
         }
-        /* Drop the backing-object references this page-table page held.
-         * The page is already detached (FRAME_F_PT cleared, frame marked
-         * stale by the unlink before this runs), so no cursor can reach the
-         * segtab and the node lock is not needed to tear it down.  Forgetting
-         * this leaks one segment reference per PT page a file mapping spans --
-         * and, worse, keeps a vnode alive that munmap was supposed to drop. */
         segtab_detach_locked(m);
         if (m->cache_owner)
             pfa_free(virt_to_pfn(m->cache_owner), 0);
-        pfa_free(virt_to_pfn(m), pt_meta_order(sizeof(pt_meta_t)));
+        kfree(m);
     }
 }
 
@@ -1786,21 +1759,89 @@ static void segtab_maybe_free_locked(pt_meta_t *pm)
     segtab_detach_locked(pm);
 }
 
+mm_seg_t *mm_pt_segtab_audit_entry(const pt_meta_t *m, int i, int k,
+                                   uint8_t *slot_out)
+{
+    uint8_t slot = (m && m->segtab) ? segtab_slot_get(m->segtab, i, k) : 0;
+    if (slot_out)
+        *slot_out = slot;
+    return slot ? segtab_seg(m->segtab, slot) : NULL;
+}
+
 /* ------------------------------------------------------------------ *
  * Cursor
  * ------------------------------------------------------------------ */
+static int mm_addrspace_abort(mm_struct_t *mm, mm_cursor_t *cur, int rc)
+{
+    mm_pt_read_exit(mm);
+    cur->in_read_side = 0;
+    return rc;
+}
+
+/* Descend one level from `table` at `l` toward `start`, allocating the child
+ * table under `table`'s MCS lock if absent. Returns 0 with `*next_out` set,
+ * 1 if a larger leaf covers `start`, 2 on stale-node retry, or -ENOMEM. */
+static int mm_addrspace_step_down(pte_t *table, int l, vaddr_t start,
+                                  pte_t **next_out)
+{
+    int idx = arch_pt_vpn(start, l);
+    pte_t e = table[idx];
+    if (e & PTE_V) {
+        if (arch_pte_is_leaf(e))
+            return 1;
+        *next_out = arch_pte_to_ptr(e);
+        return 0;
+    }
+
+    pte_t *next = (pte_t *)frame_alloc_nr();
+    if (!next)
+        return -ENOMEM;
+
+    pt_meta_t *pm = mm_pt_meta(table);
+    if (!pm && mm_pt_node_init(table, l) < 0) {
+        frame_free(next);
+        return -ENOMEM;
+    }
+    pm = mm_pt_meta(table);
+    if (!pm) {
+        frame_free(next);
+        return -ENOMEM;
+    }
+
+    mcs_lock(pm);
+    if (pm->stale) {
+        mcs_unlock(pm);
+        frame_free(next);
+        a20_perf_count(A20_PERF_MM_CURSOR_STALE_RETRY);
+        return 2;
+    }
+    e = table[idx];
+    if (e & PTE_V) {
+        frame_free(next);
+        mcs_unlock(pm);
+        if (arch_pte_is_leaf(e))
+            return 1;
+        *next_out = arch_pte_to_ptr(e);
+        return 0;
+    }
+
+    mm_pt_node_init(next, l - 1);
+    table[idx] = arch_pte_from_pa(va_to_pa(next)) | PTE_DIR;
+    mm_pt_note_present(table, l, idx, MM_ST_CLS_BYTE(MM_ST_PT_NODE));
+    mcs_unlock(pm);
+    *next_out = next;
+    return 0;
+}
+
 int mm_addrspace_lock(mm_struct_t *mm, vaddr_t start, vaddr_t end,
                       mm_cursor_t *cur)
 {
-    if (!mm || !mm->pgdir || !cur)
-        return -EINVAL;
-    if (end <= start)
+    if (!mm || !mm->pgdir || !cur || end <= start)
         return -EINVAL;
     if (!mm_pt_range_is_user(start, end))
         return -EFAULT;
 
     int level = pt_covering_level(start, end);
-
     cur->mm = NULL;
     cur->locked = 0;
     cur->leaf_meta = NULL;
@@ -1808,166 +1849,42 @@ int mm_addrspace_lock(mm_struct_t *mm, vaddr_t start, vaddr_t end,
     cur->end = end;
     cur->guard_level = level;
     cur->path[ARCH_PT_ROOT_LEVEL] = mm->pgdir;
-
-    /* Read-side section: from here on the descent caches physical pointers,
-     * so a concurrent detach must be prevented from recycling them.  Paired
-     * in mm_cursor_unlock, including every error return below. */
     cur->in_read_side = 1;
     mm_pt_read_enter(mm);
 
     pte_t *table = mm->pgdir;
-
-    /* Walk down, allocating missing levels.  A first-touch fault routinely
-     * arrives with no intermediate node at all, so this must be able to
-     * create the path -- and it must do so under the parent's lock, which is
-     * why RW (which requires a fully populated table) is not an option here.
-     * On a stale node we drop everything and retry, because a subtree may
-     * have been detached while we were descending. */
     for (int attempt = 0; attempt < 8; attempt++) {
         int retry = 0;
         table = mm->pgdir;
         cur->path[ARCH_PT_ROOT_LEVEL] = table;
-
         for (int l = ARCH_PT_ROOT_LEVEL; l > level; l--) {
-            int idx = arch_pt_vpn(start, l);
-            pte_t e = table[idx];
-
-            if ((e & PTE_V) && !arch_pte_is_leaf(e)) {
-                table = arch_pte_to_ptr(e);
-                cur->path[l - 1] = table;
-                continue;
-            }
-
-            if ((e & PTE_V) && arch_pte_is_leaf(e)) {
-                /* A larger-than-needed leaf already covers the range.  The
-                 * caller must demote it (mm_demote_huge_page) before a
-                 * transaction can address individual pages inside it. */
-                mm_pt_read_exit(mm);
-                cur->in_read_side = 0;
-                return 1;
-            }
-
-            /* Hoisted for the same reason as cursor_leaf_slot(), and
-             * non-reclaiming for the same reason -- which matters most HERE:
-             * mm_mmap() reaches this function while holding mm->lock, and that
-             * lock is a spin_lock_irqsave, so a reclaiming allocation on this
-             * path is a sleep with interrupts off.  The unlocked e read at the
-             * top of this loop body is only the heuristic; the re-read under
-             * the lock is authoritative. */
-            pte_t *next = NULL;
-            if (!(e & PTE_V)) {
-                next = (pte_t *)frame_alloc_nr();
-                if (!next) {
-                    mm_pt_read_exit(mm);
-                    cur->in_read_side = 0;
-                    return -ENOMEM;
-                }
-            }
-
-            pt_meta_t *pm = mm_pt_meta(table);
-            if (!pm && mm_pt_node_init(table, l) < 0) {
-                if (next)
-                    frame_free(next);
-                mm_pt_read_exit(mm);
-                cur->in_read_side = 0;
-                return -ENOMEM;
-            }
-            pm = mm_pt_meta(table);
-            if (!pm) {
-                if (next)
-                    frame_free(next);
-                mm_pt_read_exit(mm);
-                cur->in_read_side = 0;
-                return -ENOMEM;
-            }
-
-            mcs_lock(pm);
-            if (pm->stale) {
-                mcs_unlock(pm);
-                if (next)
-                    frame_free(next);
-                a20_perf_count(A20_PERF_MM_CURSOR_STALE_RETRY);
-                retry = 1;
-                break;
-            }
-
-            /* Re-read under the lock: another cursor may have created it. */
-            e = table[idx];
-            if ((e & PTE_V) && !arch_pte_is_leaf(e)) {
-                if (next)
-                    frame_free(next);
-                mcs_unlock(pm);
-                table = arch_pte_to_ptr(e);
-                cur->path[l - 1] = table;
-                continue;
-            }
-            if ((e & PTE_V) && arch_pte_is_leaf(e)) {
-                if (next)
-                    frame_free(next);
-                mcs_unlock(pm);
-                mm_pt_read_exit(mm);
-                cur->in_read_side = 0;
-                return 1;
-            }
-
-            if (!next) {
-                mcs_unlock(pm);
-                mm_pt_read_exit(mm);
-                cur->in_read_side = 0;
-                return -ENOMEM;
-            }
-            mm_pt_node_init(next, l - 1);
-            table[idx] = arch_pte_from_pa(va_to_pa(next)) | PTE_DIR;
-            mm_pt_note_present(table, l, idx,
-                               MM_ST_CLS_BYTE(MM_ST_PT_NODE));
-            mcs_unlock(pm);
-
-            table = next;
+            pte_t *child = NULL;
+            int sr = mm_addrspace_step_down(table, l, start, &child);
+            if (sr == 2) { retry = 1; break; }
+            if (sr != 0)
+                return mm_addrspace_abort(mm, cur, sr);
+            table = child;
             cur->path[l - 1] = table;
         }
         if (!retry)
             break;
-        if (attempt == 7) {
-            mm_pt_read_exit(mm);
-            cur->in_read_side = 0;
-            return -EAGAIN;
-        }
+        if (attempt == 7)
+            return mm_addrspace_abort(mm, cur, -EAGAIN);
     }
 
     pt_meta_t *m = mm_pt_meta(table);
-    if (!m && mm_pt_node_init(table, level) < 0) {
-        mm_pt_read_exit(mm);
-        cur->in_read_side = 0;
-        return -ENOMEM;
-    }
+    if (!m && mm_pt_node_init(table, level) < 0)
+        return mm_addrspace_abort(mm, cur, -ENOMEM);
     m = mm_pt_meta(table);
-    if (!m) {
-        mm_pt_read_exit(mm);
-        cur->in_read_side = 0;
-        return -ENOMEM;
-    }
+    if (!m)
+        return mm_addrspace_abort(mm, cur, -ENOMEM);
 
     cur->lock_base_depth = (int)mcs_lock(m);
     if (m->stale) {
         mcs_unlock(m);
         cur->lock_base_depth = 0;
-        mm_pt_read_exit(mm);
-        cur->in_read_side = 0;
-        return -EAGAIN;      /* racing a subtree detach; caller retries */
+        return mm_addrspace_abort(mm, cur, -EAGAIN);
     }
-
-    /* The covering node's lock is range-level mutual exclusion, and it is NOT
-     * sufficient on its own.  It used to be documented here as the unit of
-     * writer exclusion -- on the reasoning that "every other cursor that could
-     * touch that path must first acquire this same node" -- and that is false:
-     * a peer whose covering node is an ancestor or a descendant holds a
-     * different lock.  A wide cursor (covering level 2) and a single-page
-     * cursor (covering level 0) inside it would hold disjoint locks while
-     * writing the same leaf PTE and the same pt_meta_t.cls[] byte.  That is why
-     * cursor_leaf_slot() takes the leaf's own lock per operation; see the
-     * locking contract in mm/pt.h.  Two cursors conflict exactly when they
-     * touch the same leaf table, which is what preserves the paper's semantics:
-     * disjoint ranges run in parallel, overlapping ranges serialise. */
     cur->mm = mm;
     cur->locked = 1;
     a20_perf_count(A20_PERF_MM_CURSOR_OPEN);
@@ -2514,15 +2431,23 @@ int mm_pt_provision_anon(mm_struct_t *mm, vaddr_t start, vaddr_t end,
 
         pte_t *table = cur.path[0];
         pt_meta_t *m = mm_pt_meta(table);
+        uint64_t leaf_marked = 0;
         for (vaddr_t va = lo; va < hi; va += PAGE_SIZE) {
             int idx = arch_pt_vpn(va, 0);
             if (table[idx] & PTE_V)
                 continue;               /* a fault won the race; already mapped */
             pt_note_present_meta(m, idx, byte);
-            marked++;
+            leaf_marked++;
+        }
+        if (leaf_marked) {
+            if (m && !m->has_anon_virt)
+                __atomic_store_n(&m->has_anon_virt, 1, __ATOMIC_RELEASE);
+            marked += leaf_marked;
         }
         mm_cursor_unlock(&cur);
     }
+    if (marked && !mm->has_anon_virt)
+        __atomic_store_n(&mm->has_anon_virt, 1, __ATOMIC_RELEASE);
     /* One atomic add for the whole range: a per-page counter would cost an
      * atomic read-modify-write per page and dominate the loop. */
     a20_perf_add(A20_PERF_MM_ANON_PROVISIONED, marked);
@@ -2586,13 +2511,14 @@ int mm_cursor_safe_test(mm_cursor_t *cur, vaddr_t addr, unsigned flags)
  * existing locked cursor must recheck every fact before serving the fault. */
 int mm_pt_anon_status_candidate(mm_struct_t *mm, vaddr_t addr)
 {
-    if (!mm || !mm->pgdir)
+    if (!mm || !mm->pgdir || !__atomic_load_n(&mm->has_anon_virt, __ATOMIC_ACQUIRE))
         return 0;
     mm_pt_read_enter(mm);
     pte_t *table = mm_pt_leaf_table(mm->pgdir, addr);
     pt_meta_t *meta = mm_pt_meta(table);
     int candidate = 0;
-    if (meta && meta->level == 0) {
+    if (meta && meta->level == 0 &&
+        __atomic_load_n(&meta->has_anon_virt, __ATOMIC_ACQUIRE)) {
         mm_pt_node_observe_lock(table);
         int idx = arch_pt_vpn(addr, 0);
         candidate = !meta->stale && !(table[idx] & PTE_V) &&
@@ -2869,28 +2795,6 @@ void mm_pt_mark_stale_recursive(pte_t *table, int level)
  * sanctioned consumer of a raw page-table walk outside teardown.
  */
 
-/* The status byte covering `addr`, at whichever level actually holds the
- * leaf.  mm_pt_leaf_table() stops at the leaf's own table, which for a
- * megapage VMA is a level above it -- and there is no level-0 metadata to
- * read, so asking only level 0 makes every THP-backed VMA look like the
- * status forgot about it.  That is a false positive in the auditor, not a
- * defect in the mutator, and a gate that cries wolf gets switched off.
- *
- * Returns MM_ST_INVALID both for a genuinely unknown address and for an
- * unmapped one; the callers here all ask "does the status claim this
- * address?", for which the two are the same answer. */
-static uint8_t audit_status_at(pt_root_t *pgdir, vaddr_t addr)
-{
-    pte_t *table = pgdir;
-    for (int l = ARCH_PT_ROOT_LEVEL; l > 0; l--) {
-        pte_t e = table[arch_pt_vpn(addr, l)];
-        if (!(e & PTE_V) || arch_pte_is_leaf(e))
-            return MM_ST_GET_CLASS(mm_pt_peek(table, l, arch_pt_vpn(addr, l)));
-        table = arch_pte_to_ptr(e);
-    }
-    return MM_ST_GET_CLASS(mm_pt_peek(table, 0, arch_pt_vpn(addr, 0)));
-}
-
 /* Level-aware status read for mutators, not just the auditor: a huge leaf's
  * slot lives one level up, so a caller that peeks level 0 unconditionally
  * reads a neighbouring entry's byte and acts on it. */
@@ -2904,463 +2808,6 @@ uint8_t mm_pt_status_at(pt_root_t *pgdir, vaddr_t addr)
         table = arch_pte_to_ptr(e);
     }
     return mm_pt_peek(table, 0, arch_pt_vpn(addr, 0));
-}
-
-/* Does the hardware map a leaf at `addr`?  Counterpart to audit_status_at():
- * the pair (status, PTE) has to be read together to tell "the status forgot a
- * page that is really mapped" apart from "this address is a hole". */
-static int audit_pte_present(pt_root_t *pgdir, vaddr_t addr)
-{
-    pte_t *table = pgdir;
-    for (int l = ARCH_PT_ROOT_LEVEL; l > 0; l--) {
-        pte_t e = table[arch_pt_vpn(addr, l)];
-        if (!(e & PTE_V))
-            return 0;
-        if (arch_pte_is_leaf(e))
-            return 1;
-        table = arch_pte_to_ptr(e);
-    }
-    pte_t e = table[arch_pt_vpn(addr, 0)];
-    return (e & PTE_V) && arch_pte_is_leaf(e);
-}
-
-/* Is `cls` a class the VMA could legitimately have produced?
- *
- * This is deliberately a compatibility predicate and not an equality test.
- * A MAP_PRIVATE file page that has been written to is class FILE_PRIVATE
- * before the COW break and ANON_MAPPED after it, and both are correct at
- * different times; the same holds for a VMO page and for a page that fork
- * made shared.  Demanding equality would fire on all of those.
- *
- * What it does rule out is the case where the two representations disagree
- * about something coherence depends on.  The load-bearing rule is MAP_SHARED
- * file: there the leaf is the canonical page-cache frame and is written in
- * place, never copied, so an anonymous class in that VMA means a write would
- * go to a private frame while the file's readers keep the cache frame.  The
- * symmetric rule matters just as much -- a FILE_* class inside a VMA with no
- * file behind it means a private frame is being taken for a cache page.
- */
-static int audit_class_compatible(uint8_t cls, const mm_seg_t *v)
-{
-    /* A swapped-out page has no class to speak of yet; where its contents
-     * live is a separate question, and P7 is the stage that answers it. */
-    if (cls == MM_ST_SWAPPED)
-        return 1;
-
-    int file_shared = (v->vm_flags & VM_FILE) && (v->vm_flags & VM_SHARED);
-    int file_private = (v->vm_flags & VM_FILE) && !(v->vm_flags & VM_SHARED);
-    int vmo = (v->vm_flags & VM_VMO) != 0;
-
-    if (file_shared)
-        return cls == MM_ST_FILE_SHARED;
-    if (file_private)
-        return cls == MM_ST_FILE_PRIVATE || cls == MM_ST_ANON_MAPPED ||
-               cls == MM_ST_ANON_SHARED;
-    if (vmo)
-        return cls == MM_ST_VMO || cls == MM_ST_ANON_MAPPED ||
-               cls == MM_ST_ANON_SHARED;
-    return cls == MM_ST_ANON_MAPPED || cls == MM_ST_ANON_SHARED;
-}
-static uint64_t audit_table(pte_t *table, int level, int is_root,
-                            mm_pt_audit_report_t *rep, mm_struct_t *mm,
-                            vaddr_t base, int check_vma)
-{
-    pt_meta_t *m = mm_pt_meta(table);
-    rep->pt_pages++;
-    if (!m) {
-        rep->missing_meta++;
-        return 0;
-    }
-
-    int entries = arch_pt_level_entries(level);
-    for (int i = 0; i < entries; i++) {
-        pte_t pte = table[i];
-        vaddr_t va = base + (vaddr_t)i *
-                               ((vaddr_t)PAGE_SIZE << (ARCH_PT_BITS * level));
-        uint8_t byte = m->cls[i];
-        uint8_t cls = MM_ST_GET_CLASS(byte);
-        int cow = (byte & MM_ST_COW_BIT) ? 1 : 0;
-
-        /* The shared kernel half is owned by the boot page table. */
-        if (is_root && i >= ARCH_PT_USER_END)
-            continue;
-
-#ifdef CONFIG_SWAP
-        if (pte_is_swap(pte)) {
-            if (cls != MM_ST_SWAPPED)
-                rep->absent_mismatch++;
-            continue;
-        }
-#endif
-
-        int present = (pte & PTE_V) && arch_pte_is_leaf(pte);
-        int is_node = (pte & PTE_V) && !arch_pte_is_leaf(pte);
-
-        if (is_node) {
-            if (cls != MM_ST_PT_NODE)
-                rep->present_mismatch++;
-            /* A segment index lives on THIS entry -- the parent's slot for a
-             * child node -- so it is checked here and not on the leaf.  A
-             * non-zero index that resolves to nothing is the dangerous case:
-             * fault dispatch would follow a freed vnode. */
-            if (level >= 1 && m->segtab) {
-                /* A removed name may leave an empty slot before a live one. */
-                for (int k = 0; k < MM_SEGTAB_NAMES; k++) {
-                    uint8_t slot = segtab_slot_get(m->segtab, i, k);
-                    if (!slot)
-                        continue;
-                    rep->seg_slots++;
-                    mm_seg_t *s = segtab_seg(m->segtab, slot);
-                    if (!s || s->magic != MM_SEG_MAGIC) {
-                        if (!rep->seg_bad_slot)
-                            rep->seg_bad_va = va;
-                        rep->seg_bad_slot++;
-                        continue;
-                    }
-                    rep->seg_pages++;
-                    if (check_vma) {
-                        mm_seg_t *v = mm_seg_find(mm, va);
-                        uint8_t want = (v && (v->vm_flags & VM_VMO))
-                                           ? MM_SEG_VMO
-                                           : ((v && (v->vm_flags & VM_FILE))
-                                                  ? MM_SEG_FILE : MM_SEG_ANON);
-                        /* Only judged when the segment actually claims this
-                         * address: outside its extent it is not authoritative
-                         * and the reader falls back to the VMA anyway.
-                         *
-                         * The `s->kind != MM_SEG_ANON` exemption this used to
-                         * carry is gone, and it was dead weight: no anonymous
-                         * mapping had a segment, so MM_SEG_ANON only ever
-                         * appeared here as the "VMA has no backing object"
-                         * value of `want`.  Now that anonymous mappings do get
-                         * MM_SEG_ANON segments, keeping the exemption would
-                         * have exempted exactly the new segments from the one
-                         * check that is supposed to catch a mislabelled
-                         * mapping -- and a mapping that drifted from anon to
-                         * file would have gone unreported. */
-                        if (v && va >= s->start && va < s->end &&
-                            mm_seg_kind(s) != want) {
-                            if (!rep->seg_kind_mismatch) {
-                                rep->seg_kind_bad_va = va;
-                                rep->seg_kind_bad = mm_seg_kind(s);
-                            }
-                            rep->seg_kind_mismatch++;
-                        }
-                    }
-                }
-            }
-            /* Accumulate this level's offset: the child table covers
-             * [va, va + span) -- passing base unchanged would report the
-             * child's entries at the wrong address. */
-            audit_table(arch_pte_to_ptr(pte), level - 1, 0, rep, mm, va, check_vma);
-            continue;
-        }
-
-        if (present) {
-            if (cls == MM_ST_INVALID || cls == MM_ST_PT_NODE)
-                rep->present_mismatch++;
-            if (level > 0)
-                rep->huge_leaves++;
-            if ((byte & MM_ST_PROT_MASK) != mm_pt_prot_bits(pte))
-                rep->prot_mismatch++;
-            if (cow != ((pte & PTE_COW) ? 1 : 0))
-                rep->cow_mismatch++;
-        } else {
-            /* Absent: the status must be Invalid, or one of the two classes
-             * that legitimately exist without a PTE -- a virtually allocated
-             * page awaiting on-demand paging, or a swapped-out page. */
-            if (cls != MM_ST_INVALID && cls != MM_ST_ANON_VIRT &&
-                cls != MM_ST_SWAPPED)
-                rep->absent_mismatch++;
-            else if (cls == MM_ST_ANON_VIRT)
-                rep->anon_virt++;
-            if (cow)
-                rep->cow_mismatch++;
-        }
-
-        if (level == 0) {
-            rep->entries++;
-            /* MM_AS_MODEL reverse direction (P8).  The loop above asks, per
-             * VMA, "does the status know about this range?".  This asks the
-             * converse for every individual leaf: if the status claims
-             * anything at all -- Mapped, COW, or reserved-but-unbacked
-             * MM_AS_ANON_VIRT -- then some VMA must account for the address.
-             *
-             * Without it a page can be mapped with no VMA covering it and the
-             * forward check still passes, because the forward check only ever
-             * starts from a VMA.  That is precisely what "the VMA list is
-             * purely derived" has to exclude, so the invariant is stated as
-             * its own counter rather than folded into vma_mismatch: a reader
-             * must be able to tell which direction broke.
-             *
-             * MM_ST_INVALID means the status claims nothing, which is exactly
-             * the case where no VMA is required -- a hole is not an omission. */
-            if (cls != MM_ST_INVALID && check_vma) {
-                mm_seg_t *v = mm_seg_find(mm, va);
-                if (!v || va < v->start || va >= v->end) {
-                    if (!rep->vmai_mismatch)
-                        rep->vmai_bad_va = va;
-                    rep->vmai_mismatch++;
-                } else if (present && !audit_class_compatible(cls, v)) {
-                    /* The two representations agree that something is mapped
-                     * here but not on WHAT it is.  This is the counter P6 is
-                     * gated on: switching fault dispatch to the status is only
-                     * sound while this is 0, because dispatch asks "anonymous
-                     * or file?" and today it gets the right answer from the
-                     * VMA while the status is free to be wrong about it.
-                     *
-                     * Restricted to present leaves on purpose: an absent page
-                     * carrying the wrong class is a separate, known gap (an
-                     * un-faulted file mapping has no class at all), and folding
-                     * it in here would blur two different things. */
-                    if (!rep->cls_mismatch) {
-                        rep->cls_bad_va = va;
-                        rep->cls_bad_class = cls;
-                    }
-                    rep->cls_mismatch++;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-int mm_pt_audit_addrspace(mm_struct_t *mm, int check_vma,
-                          mm_pt_audit_report_t *out)
-{
-    mm_pt_audit_report_t local;
-    mm_pt_audit_report_t *rep = out ? out : &local;
-
-    memset(rep, 0, sizeof(*rep));
-    if (!mm || !mm->pgdir)
-        return -EINVAL;
-
-    audit_table(mm->pgdir, ARCH_PT_ROOT_LEVEL, 1, rep, mm, 0, check_vma);
-
-    /* The mapping list, checked as the only representation there is.  When the
-     * page tables and the list were two answers to the same question there was
-     * an index shadow check here, comparing the two.  There is one answer now,
-     * so what is worth asserting is the property every lookup now rests on:
-     * the list is sorted by start, the entries do not overlap, and each one is
-     * a live record.  mm_seg_find()'s binary search returns a wrong mapping if
-     * any of those fails, and there is no second implementation to catch it. */
-    if (check_vma) {
-        mm_seg_t *prev = NULL;
-        for (mm_seg_t *v = mm->mmap; v; v = v->next) {
-            rep->seg_extent_vmas++;
-            if (v->magic != MM_SEG_MAGIC || v->end <= v->start) {
-                rep->seg_extent_noseg++;
-            } else if (prev && v->start < prev->end) {
-                rep->seg_extent_mismatch++;
-            } else {
-                rep->seg_pte_agree++;
-            }
-            prev = v;
-        }
-    }
-
-    /* Mapping cross-check.  A mapping asserts an interval is mapped; the
-     * metadata asserts per page.  Different granularities, so the consistency
-     * rule is not derivable from either side.  A mutator that updates one
-     * representation and forgets the other shows up here first. */
-    if (check_vma) {
-        for (mm_seg_t *v = mm->mmap; v; v = v->next) {
-            /* The rule is "a VMA with resident pages must have the status
-             * know about at least one of them", NOT "a VMA must have a page
-             * the status knows about".
-             *
-             * The second, weaker-sounding form is what this check used to
-             * assert, and it is wrong: a VMA is an *authorisation* to map,
-             * while the status is *state*.  A freshly mmap'd region that the
-             * process never touched has a VMA and no metadata for any of its
-             * pages, which is completely legal -- on-demand paging is the
-             * mechanism the whole model is built on.  Asserting otherwise
-             * made the auditor fire on ordinary programs, which is how a gate
-             * earns the right to be ignored.
-             *
-             * Requiring agreement only when the hardware already maps
-             * something is the decidable version: an empty VMA is fine, and a
-             * VMA holding present PTE leaves whose status is Invalid is
-             * exactly the "mutator wrote one representation and forgot the
-             * other" case this counter exists for. */
-            int any_known = 0;
-            int any_resident = 0;
-            for (vaddr_t va = v->start & ~(vaddr_t)(PAGE_SIZE - 1);
-                 va < v->end && !any_known; va += PAGE_SIZE) {
-                if (audit_status_at(mm->pgdir, va) != MM_ST_INVALID)
-                    any_known = 1;
-                else if (!any_resident && audit_pte_present(mm->pgdir, va))
-                    any_resident = 1;
-            }
-            if (any_resident && !any_known) {
-                if (!rep->vma_mismatch)
-                    rep->vma_bad_va = v->start;
-                rep->vma_mismatch++;
-            }
-        }
-
-        /* Safety-bit cross-check.  MM_SAFE_NO_FA must agree with VM_SEALED in
-         * both directions for every *mapped* page: a sealed range that a
-         * fault-around could still pull in defeats the seal, and the reverse
-         * would needlessly suppress fault-around.  This is what makes the
-         * mseal() wiring machine-checked rather than merely plausible.
-         *
-         * MM_SAFE_UFFD is deliberately NOT checked here.  UFFDIO_UNREGISTER
-         * clears the mark for the union of the ranges it removed, so a page
-         * still covered by a *different* registration loses its mark; the
-         * authoritative test is userfaultfd_range_present() on the VMA fault
-         * path.  Checking it would report mismatches by construction until
-         * that path clears per page after re-testing presence (docs 10.19). */
-        for (mm_seg_t *v = mm->mmap; v; v = v->next) {
-            int want = (v->vm_flags & VM_SEALED) ? 1 : 0;
-            for (vaddr_t va = v->start & ~(vaddr_t)(PAGE_SIZE - 1);
-                 va < v->end; va += PAGE_SIZE) {
-                pte_t *t = mm_pt_leaf_table(mm->pgdir, va);
-                if (!t)
-                    continue;
-                int idx = arch_pt_vpn(va, 0);
-                /* Unmapped entries legitimately carry no safety bit. */
-                if (MM_ST_GET_CLASS(mm_pt_peek(t, 0, idx)) == MM_ST_INVALID)
-                    continue;
-                if (mm_pt_safe_test(t, 0, idx, MM_SAFE_NO_FA) != want)
-                    rep->safe_mismatch++;
-            }
-        }
-    }
-
-    return mm_pt_audit_errors(rep) ? -EFAULT : 0;
-}
-
-/*
- * Audit every live address space.  Run at shutdown next to the existing
- * pfa_audit_lists() buddy check, so every boot of every smoke test proves the
- * two representations agreed across the whole workload rather than at one
- * sampled instant.
- */
-int mm_pt_audit_all(mm_pt_audit_report_t *out)
-{
-    mm_pt_audit_report_t local;
-    mm_pt_audit_report_t *rep = out ? out : &local;
-    memset(rep, 0, sizeof(*rep));
-
-    /* E2: tasklist_lock walks the global list; the address space is pinned
-     * with mm_get() under the owning task's park_lock so a concurrent exit
-     * cannot drop the last reference mid-audit.  Order stays
-     * tasklist_lock -> park_lock -> mm->lock. */
-    uint64_t pf = spin_lock_irqsave(&tasklist_lock);
-    for (task_t *t = proc_first_task_locked(); t; t = proc_next_task_locked(t)) {
-        if (proc_task_state_get(t) == PROC_UNUSED)
-            continue;
-        mm_struct_t *mm = proc_task_get_mm(t);
-        if (!mm)
-            continue;
-        spin_lock(&mm->lock);
-        mm_pt_audit_addrspace(mm, 1, rep);
-        spin_unlock(&mm->lock);
-        mm_destroy(mm);   /* drop the audit's reference */
-    }
-    spin_unlock_irqrestore(&tasklist_lock, pf);
-
-    return mm_pt_audit_errors(rep) ? -EFAULT : 0;
-}
-
-/* ------------------------------------------------------------------ *
- * Stage-2 (second-stage / guest physical) support.
- *
- * A guest physical address space is a radix page table of the same shape as
- * a host one, so it reuses pt_meta_t wholesale: the same node lock the host
- * cursor locks, the same per-entry status byte the host auditor compares.
- * Two meanings MUST NOT be shared with the host plane, and both are enforced
- * here rather than by convention:
- *
- *  - a mapped stage-2 leaf carries class MM_ST_GUEST_MEM.  The host classes
- *    (anon/file/vmo) describe how the HOST resolves a page's backing; a
- *    stage-2 entry's backing question is "which host frame", which the PTE
- *    already answers.  mm_pt_audit_addrspace() counts GUEST_MEM as a
- *    mismatch, so a stage-2 byte written into a host table is caught.
- *  - the frame a stage-2 leaf names carries FRAME_F_GUEST for as long as
- *    the mapping exists.  The refcount already keeps the frame alive; the
- *    flag is the identity side, and the audit below cross-checks it so a
- *    frame whose VM died without returning its pages cannot hide.
- * ------------------------------------------------------------------ */
-
-void mm_pt_frame_lend(pfn_t pfn)
-{
-    if (!pfn_valid(pfn))
-        return;
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    if (pfa.meta[pfn].flags == FRAME_F_PT) {
-        /* A page-table page backs exactly one address space, host or guest.
-         * Lending it to a stage-2 would put one frame on both sides of the
-         * boundary; refuse rather than corrupt. */
-        spin_unlock_irqrestore(&pfa.lock, flags);
-        return;
-    }
-    pfa.meta[pfn].flags |= FRAME_F_GUEST;
-    spin_unlock_irqrestore(&pfa.lock, flags);
-}
-
-void mm_pt_frame_return(pfn_t pfn)
-{
-    if (!pfn_valid(pfn))
-        return;
-    uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    pfa.meta[pfn].flags &= (uint8_t)~FRAME_F_GUEST;
-    spin_unlock_irqrestore(&pfa.lock, flags);
-}
-
-int frame_is_lent_to_guest(pfn_t pfn)
-{
-    if (!pfn_valid(pfn))
-        return 0;
-    return (pfa.meta[pfn].flags & FRAME_F_GUEST) != 0;
-}
-
-/* Second walk over a stage-2 tree: every present leaf must name a frame
- * carrying FRAME_F_GUEST, and the frame must not be a page-table page.
- * audit_table() already compared status vs PTE; this closes the frame side. */
-static uint64_t s2_audit_flags(pte_t *table, int level, int is_root)
-{
-    pt_meta_t *m = mm_pt_meta(table);
-    if (!m)
-        return 0;
-    uint64_t bad = 0;
-    int entries = arch_pt_level_entries(level);
-    for (int i = 0; i < entries; i++) {
-        pte_t pte = table[i];
-        /* The stage-2 root may legitimately map guest frames at indexes the
-         * host layout reserves for its kernel half, so the is_root skip the
-         * host audit applies does not apply here. */
-        (void)is_root;
-        if (!(pte & PTE_V))
-            continue;
-        if (!arch_pte_is_leaf(pte)) {
-            bad += s2_audit_flags(arch_pte_to_ptr(pte), level - 1, 0);
-            continue;
-        }
-        pfn_t pfn = phys_to_pfn(arch_pte_addr(pte));
-        if (!pfn_valid(pfn) || !frame_is_lent_to_guest(pfn) ||
-            pfa.meta[pfn].flags == FRAME_F_PT)
-            bad++;
-    }
-    return bad;
-}
-
-int mm_s2_audit(pte_t *root, int root_level, mm_pt_audit_report_t *out)
-{
-    mm_pt_audit_report_t local;
-    mm_pt_audit_report_t *rep = out ? out : &local;
-    memset(rep, 0, sizeof(*rep));
-    if (!root)
-        return -EINVAL;
-
-    /* check_vma = 0: a stage-2 space has no host mapping list, and mm = NULL
-     * keeps every seg cross-check off.  is_root = 0 so the host kernel-half
-     * skip does not hide guest entries that land in those indexes. */
-    audit_table(root, root_level, 0, rep, NULL, 0, 0);
-    rep->seg_extent_mismatch += s2_audit_flags(root, root_level, 0);
-
-    return mm_pt_audit_errors(rep) ? -EFAULT : 0;
 }
 
 #endif /* ARCH_HAS_PGTABLE_OPS && !CONFIG_NOMMU */

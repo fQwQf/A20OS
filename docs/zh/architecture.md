@@ -195,11 +195,11 @@ Native ABI 的内存对象接口围绕两个核心抽象：
 * **VMO**（`kernel/mm/vmo.c`）：物理页容器，可 resize、共享、按页 fault。
 * **VMAR**（`kernel/abi/native/vmar.c`）：进程地址空间中的连续区域，维护自身的映射与保护规则（`mm_mmap_vmo`/`mm_munmap`/`mm_mprotect` 的薄包装）。
 
-`mm_struct` 用一把 per-process 自旋锁保护映射记录链表（`mm->mmap`，记录类型 `mm_seg_t`）。Fork 使用写时复制（COW）：`mm_fork_clone_present_level()` 建立只读 COW 映射，写操作触发缺页后内核分配新页并复制内容。`mm_demote_huge_page()` 在 fork 或 OOM 需要回收已映射的 2 MiB 大页时，将其拆分为 4 KiB 页，同时持有 `mm->lock` 避免并发缺页竞态。
+`mm_struct` 用一把 per-process 自旋锁保护映射记录链表（`mm->mmap`，记录类型 `mm_seg_t`），页表元数据 `pt_meta_t` 由内核 slab 分配并配合缓存行对齐的每 CPU MCS 节点池管理并发；跨核 TLB 事务与离线页表审计分别由 `kernel/mm/tlb.c` 与 `kernel/mm/pt_audit.c` 承载。对于全缺席页表区间，`mprotect`/`munmap`/非收缩 `brk` 与未重叠 `MAP_FIXED` `mmap` 在 `mm->lock` 内旁路 `mm->tlb_lock`；`copy_to_user`/`copy_from_user` 以至多 8 页驻留批处理执行拷贝；ELF 装载器对初始用户栈按需分页，仅即时映射栈顶 4 KiB 页。Fork 使用写时复制（COW）：`mm_fork_clone_present_level()` 按叶页表紧致有效区间建立只读 COW 映射，写操作触发缺页后内核分配新页并复制内容。`mm_demote_huge_page()` 在 fork 或 OOM 需要回收已映射的 2 MiB 大页时，将其拆分为 4 KiB 页，同时持有 `mm->lock` 避免并发缺页竞态。
 
-`MAP_SHARED` 一致性由 `kernel/fs/page_cache.c` 的页缓存统一处理，包含 dirty-page/writeback 生命周期，并在页面逐出路径中插入内存屏障。
+`MAP_SHARED` 一致性由 `kernel/fs/page_cache.c` 的页缓存统一处理，包含 dirty-page/writeback 生命周期，并在页面逐出路径中插入内存屏障；私有文件页缺页在缓存页驻留时通过 `page_cache_get_resident_window()` 在单次 `mm->lock` 持锁窗口内批量安装连续页。
 
-回收不是全部同步的：`oom_kswapd_thread()`（`kernel/mm/oom.c`，main.c 在 init_kthread 旁启动）每秒检查一次水位，依次动用 spare slab 释放、干净页缓存丢弃和有界换出（无 OOM 击杀、无冷却），把回收从分配最坏路径挪到后台；passes/pages 计数经 `/proc/a20/oom` 的 `kswapd_*` 字段暴露。kmalloc 快路径是 per-CPU 对象数组（`kernel/mm/slab.c`，本地关中断 pop/push，与物理页分配器的 CPU 页批量同纪律），缓存锁只按 refill/drain 批量持有。
+回收不是全部同步的：`oom_kswapd_thread()`（`kernel/mm/oom.c`，main.c 在 init_kthread 旁启动）每秒检查一次水位，依次动用 spare slab 释放、干净页缓存丢弃和有界换出（无 OOM 击杀、无冷却），把回收从分配最坏路径挪到后台；passes/pages 计数经 `/proc/a20/oom` 的 `kswapd_*` 字段暴露。`kmalloc` 快路径采用 64 字节缓存行对齐的 `slab_cache_t`、O(1) 尺寸分级与 per-CPU 对象数组（`kernel/mm/slab.c`，本地关中断 pop/push，与物理页分配器的每 CPU order-0 批量补给和 `frame_put_many()` 批量归还同纪律），缓存锁只按 refill/drain 批量持有。
 
 ### 进程调度与 SMP（`kernel/proc/`）
 
@@ -211,7 +211,7 @@ Native ABI 的内存对象接口围绕两个核心抽象：
 on_rq -> dispatching -> on_cpu -> unowned
 ```
 
-本地 picker 只持有本 CPU 的 runqueue 锁，原子完成 `on_rq -> dispatching`；释放队列锁后，调度器才获取 `proc_lock` 发布context switch。本地队列为空时，picker 会非阻塞地尝试从其他 CPU 窃取 EEVDF 任务（远端有富余、尊重 affinity），使空闲核吸收突发负载，避免 8 核失衡。旧任务的 `on_cpu` 跨底层切换保持有效，直到新任务在自己的内核栈上完成 switch cleanup。迁移同时获取源、目标 runqueue 锁，固定按 CPU编号升序。
+本地 picker 只持有本 CPU 的 runqueue 锁，在无实时任务时跳过 RT 路径并原子完成 `on_rq -> dispatching`；释放队列锁后，调度器在单次 `next->park_lock` 临界区内复核并发布 context switch，将远程抢占提示读取与 reschedule IPI 推迟到锁外执行。调度策略与亲和性控制分离于 `kernel/proc/sched_ctl.c`，内核互斥锁 `mutex_lock()`（`kernel/core/sync.c`）在持有者运行于其他 CPU 时执行有界乐观自旋。本地队列为空时，picker 会非阻塞地尝试从其他 CPU 窃取 EEVDF 任务（远端有富余、尊重 affinity），使空闲核吸收突发负载，避免 8 核失衡。旧任务的 `on_cpu` 跨底层切换保持有效，直到新任务在自己的内核栈上完成 switch cleanup。迁移同时获取源、目标 runqueue 锁，固定按 CPU 编号升序。
 
 远程入队通过 per-CPU 持久 `need_resched` 请求抢占。IPI 只通知目标 CPU，不在中断处理中途切换；请求在 trap/syscall/timer 返回、显式调度安全点，以及（`CONFIG_KERNEL_PREEMPT`，hosted 默认开）内核态硬件中断处理完毕的返回点消费——内核里跑长 syscall 的任务会在 tick/IPI 到来时被切走，恢复经由既有栈切换路径，无需新汇编（机制与不变量见 `docs/zh/kernel/process-scheduler.md` §4.1）。
 
@@ -276,13 +276,13 @@ mount 表是命名空间内的**堆分配稳定指针数组**（`kernel/fs/vfs/m
 
 Linux ABI 兼容层实现了高复杂度的边界语义，包括 `openat2` 解析标志、`renameat2` 的 `RENAME_NOREPLACE`/`RENAME_EXCHANGE`、`statx` mask，以及 `faccessat2`/`fchmodat2` 的 flag 校验。
 
-fd 热路径的锁粒度：进程 fd 表（`files_struct_t`）之下的 vfile 表按 gfd 哈希分 128 桶锁（`kernel/fs/file.c`），读写/close/dup 每次只取自己那一桶，空闲位图与分配游标单独一把锁（锁序桶锁 → 分配锁）；缓冲写序列化在每 vnode 一把的 `vnode_t.write_lock` 上，而不是旧的全局 64 桶互斥。查找失败的 errno 记录在 task 私有槽（`vfs_lookup_errno()`），不再经全局变量跨核串扰。
+fd 与 VFS 热路径的并发结构：进程 fd 表（`kernel/fs/fdtable.c` 的 `files_struct_t`）直接存储 `vfile_t *` 指针；`kernel/fs/file.c` 按 8 个 64 字节缓存行对齐的每 CPU 分片（`g_vfile_shards[]`）维护活跃 `vfile` 注册表与本地空闲缓存（hosted 上限 32 项）；挂载命名空间 `mntns` 通过 `table_seq` 顺序锁（seqlock）与原子变更门控支持无锁挂载表查询；`dcache`（`kernel/fs/vfs/dcache.c`）采用 64 字节缓存行对齐的分桶自旋锁与按挂载点定向失效；RAM 时间戳元数据通过 `g_time_meta_seq` 顺序锁读取；`ramfs` 维护 O(1) inode 哈希与空闲链（`g_inode_free_head`）；全局 RAM `xattr` 表（`kernel/fs/xattr.c`）维护原子条目计数 `g_xattr_count`，表空时查询与清理直接无锁返回；缓冲写序列化在每 vnode 一把的 `vnode_t.write_lock` 上；查找失败的 errno 记录在 task 私有槽（`vfs_lookup_errno()`）。
 
 四条主线架构（riscv64、aarch64、loongarch64、x86_64）的 Linux syscall 编号覆盖均达 Linux 水平：riscv64/aarch64 覆盖 asm-generic 全表；loongarch64 补齐私有 `file_getattr(468)`/`file_setattr(469)`；x86_64 的映射表（`kernel/arch/x86_64/include/syscall_nr_x86_64.h`）扩展至 463 槽，包含 `io_uring`/`landlock`/`pidfd`/`mseal` 等现代 syscall。编号覆盖不等于语义完整：兼容层按 `partial` 保守记录（见 `kernel/abi/linux/syscall_coverage.md`），仅在支持的 flag/对象范围内主张 Linux 语义。
 
 ### 网络栈（`kernel/net/`）
 
-网络栈以 `NO_SYS=1` 模式集成 lwIP：lwIP 自带的线程和信号量被禁用，所有 lwIP 核心调用在 `g_lwip_lock` 保护下由内核主动推进。
+网络栈采用可插拔后端框架：64 位非嵌入式实例默认启用 FreeBSD / F-Stack 后端（`NET_STACK=bsd`，TCP 接收路径以预分配 32 KiB 块直接入队，协议错误码经 O(1) 查表映射为 Linux errno）；32 位、NOMMU 与嵌入式板卡默认以 `NO_SYS=1` 模式集成原版 lwIP 后端（`NET_STACK=lwip`，其 INET 发送路径组织于 `kernel/net/backends/lwip/socket_inet_send.c`，协议核心调用在 `g_lwip_lock` 或多 lane 锁保护下由内核主动推进）；公共 Rust socket 收发路径（`socket_recv.rs`、`socket_sendto.rs`、`socket_unix.rs`、`socket_inet_send.rs`）以未初始化栈缓冲承载临时 `WakeQ` 与地址副本。
 
 IRQ 可用时的典型数据流：
 

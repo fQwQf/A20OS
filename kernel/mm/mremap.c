@@ -153,207 +153,88 @@ static int mm_remap_pin_leaf(mm_struct_t *mm, mm_seg_t *vma, vaddr_t va,
     return r;
 }
 
-static int mm_clone_shared_mapping(mm_struct_t *mm, mm_seg_t *src_vma,
-                                   vaddr_t src_addr, size_t len,
-                                   int flags, vaddr_t new_addr,
-                                   vaddr_t *out_addr, int reprot, int native) {
-    if (!(src_vma->vm_flags & VM_SHARED))
-        return -EINVAL;
-    if (src_addr + len < src_addr || src_addr + len > src_vma->end)
-        return -EINVAL;
-
-#ifdef CONFIG_NOMMU
-    return -EOPNOTSUPP;
-#endif
-    int prot = mm_pte_flags_to_prot(src_vma->pte_flags);
-    vaddr_t target;
-    int placement;
-    int pr = mm_remap_placement(mm, src_vma, len, flags, new_addr,
-                                native, &target, &placement);
-    if (pr < 0) return pr;
-    vaddr_t dst = mm_remap_allocate(mm, target, len, prot,
-                           placement | MAP_ANONYMOUS |
-                           ((src_vma->vm_flags & VM_SHARED) ? MAP_SHARED : MAP_PRIVATE));
-    if (mm_addr_is_error(dst))
-        return mm_addr_error(dst);
-
-    /* mm_mmap can merge the new anonymous VMA with neighbors; force exact
-     * boundaries before turning it into a file-backed mapping. */
+static int mm_remap_split_dst(mm_struct_t *mm, vaddr_t dst, size_t len,
+                              mm_seg_t *src_vma, vaddr_t src_addr) {
 #ifndef CONFIG_NOMMU
     int sr = mm_split_vma_at(mm, dst);
-    if (sr < 0) {
-        mm_munmap_locked(mm, dst, len);
-        return sr;
-    }
+    if (sr < 0) return sr;
     sr = mm_split_vma_at(mm, dst + len);
-    if (sr < 0) {
-        mm_munmap_locked(mm, dst, len);
-        return sr;
-    }
+    if (sr < 0) return sr;
 #endif
-
     mm_seg_t *dst_vma = mm_seg_find(mm, dst);
-    if (!dst_vma || dst_vma->start != dst || dst_vma->end != dst + len) {
-        mm_munmap_locked(mm, dst, len);
+    if (!dst_vma || dst_vma->start != dst || dst_vma->end != dst + len)
         return -ENOMEM;
-    }
+    return mm_remap_copy_backing(mm, dst_vma, src_vma, src_addr);
+}
 
-    int br = mm_remap_copy_backing(mm, dst_vma, src_vma, src_addr);
-    if (br < 0) {
-        mm_munmap_locked(mm, dst, len);
-        return br;
-    }
-
-    for (vaddr_t off = 0; off < len; ) {
-        int level = 0;
-        vaddr_t base = 0;
-        size_t leaf_size = 0;
-        uint64_t src_va = src_addr + off;
-        pte_t *src = pt_lookup_leaf(mm->pgdir, src_va, &level, &base, &leaf_size);
+static int mm_copy_mapping_leaf(mm_struct_t *mm, mm_seg_t *fixed_src_vma,
+                                vaddr_t old_addr, vaddr_t dst, size_t len,
+                                vaddr_t *off_io, int *mapped_leaf_out) {
+    vaddr_t off = *off_io;
+    int level = 0;
+    vaddr_t base = 0;
+    size_t leaf_size = 0;
+    uint64_t src_va = old_addr + off;
+    pte_t *src = pt_lookup_leaf(mm->pgdir, src_va, &level, &base, &leaf_size);
 #ifdef CONFIG_SWAP
-        if (src && pte_is_swap(*src)) {
-            int sr = mm_clone_swap_page(mm, dst + off, mm, src_va);
-            if (sr == -EAGAIN) continue;
-            if (sr < 0) { mm_munmap_locked(mm, dst, len); return sr; }
-            off += PAGE_SIZE;
-            continue;
-        }
+    if (src && pte_is_swap(*src)) {
+        int sr = mm_clone_swap_page(mm, dst + off, mm, src_va);
+        if (sr == -EAGAIN) return 0;
+        if (sr < 0) return sr;
+        *off_io = off + PAGE_SIZE;
+        return 0;
+    }
 #endif
-        if (!src || !(*src & PTE_V) || !arch_pte_is_leaf(*src))
-        {
-            off += PAGE_SIZE;
-            continue;
-        }
-        if (level > 0 && (base < src_addr || base + leaf_size > src_addr + len ||
-                          ((dst + off) & (leaf_size - 1)))) {
-            int dr = mm_demote_huge_page(mm, src_va);
-            if (dr < 0) {
-                mm_munmap_locked(mm, dst, len);
-                return dr;
-            }
-            continue;
-        }
-
-        pte_t snapshot;
-        pfn_t pfn;
-        page_cache_page_t *pcp;
-        uint8_t move_cls;
-        int pin = mm_remap_pin_leaf(mm, src_vma, src_va, src, &snapshot, &pfn, &pcp, &move_cls);
-        if (pin == -EAGAIN) continue;
-        if (pin < 0) {
-            mm_munmap_locked(mm, dst, len);
-            return pin;
-        }
-        paddr_t pa = arch_pte_addr(snapshot);
-        int vmo_owned = (src_vma->vm_flags & (VM_VMO | VM_PFNMAP)) != 0;
-        /* Keep the source's class across the move so the copy's status still
-         * names the same backing; a huge leaf's slot is level-aware.  The
-         * status sidecar is a pgtable-ops feature -- arm32's short-descriptor
-         * backend has none and NOMMU has no table at all -- so where it is
-         * absent the move starts from MM_ST_INVALID and takes the default
-         * below, the same answer the query gives when the slot is unreadable. */
-        if (move_cls == MM_ST_INVALID || move_cls == MM_ST_PT_NODE)
-            move_cls = MM_ST_ANON_MAPPED;
-        int r = (level > 0) ? pt_map_huge(mm, dst + off, pa,
-                                          arch_pte_flags(snapshot), move_cls)
-                            : pt_map(mm->pgdir, dst + off, pa,
-                                     arch_pte_flags(snapshot));
-        if (r < 0) {
-            if (pcp) {
-                page_cache_put(pcp);
-            } else if (!vmo_owned) {
-                frame_put(pfn);
-            }
-            mm_munmap_locked(mm, dst, len);
-            return r;
-        }
-        mm_rss_add(mm, leaf_size / PAGE_SIZE);
-        off += leaf_size;
+    if (!src || !(*src & PTE_V) || !arch_pte_is_leaf(*src)) {
+        *off_io = off + PAGE_SIZE;
+        return 0;
     }
+    if (level > 0 && (base < old_addr || base + leaf_size > old_addr + len ||
+                      ((dst + off) & (leaf_size - 1))))
+        return mm_demote_huge_page(mm, src_va);
 
-    if (reprot >= 0) {
-        int r = mm_mprotect_locked(mm, dst, len, reprot);
-        if (r < 0) {
-            mm_munmap_locked(mm, dst, len);
-            return r;
-        }
+    mm_seg_t *src_vma = fixed_src_vma ? fixed_src_vma : mm_seg_find(mm, src_va);
+    if (!src_vma) return -EFAULT;
+    pte_t snapshot;
+    pfn_t pfn;
+    page_cache_page_t *pcp;
+    uint8_t move_cls;
+    int pin = mm_remap_pin_leaf(mm, src_vma, src_va, src, &snapshot, &pfn, &pcp, &move_cls);
+    if (pin == -EAGAIN) return 0;
+    if (pin < 0) return pin;
+    paddr_t pa = arch_pte_addr(snapshot);
+    uint64_t pte_flags = arch_pte_flags(snapshot);
+    if (move_cls == MM_ST_INVALID || move_cls == MM_ST_PT_NODE)
+        move_cls = MM_ST_ANON_MAPPED;
+    int r = (level > 0) ? pt_map_huge(mm, dst + off, pa, pte_flags, move_cls)
+                        : pt_map(mm->pgdir, dst + off, pa, pte_flags);
+    if (r < 0) {
+        if (pcp) page_cache_put(pcp);
+        else if (!(src_vma->vm_flags & (VM_VMO | VM_PFNMAP))) frame_put(pfn);
+        return r;
     }
-    *out_addr = dst;
+    mm_rss_add(mm, leaf_size / PAGE_SIZE);
+    *off_io = off + leaf_size;
+    if (mapped_leaf_out) *mapped_leaf_out = 1;
     return 0;
 }
 
-static __attribute__((unused)) int mm_move_mapping_pages(mm_struct_t *mm, vaddr_t old_addr,
-                                 vaddr_t dst, size_t len, int dontunmap) {
+static int mm_copy_mapping_pages(mm_struct_t *mm, mm_seg_t *fixed_src_vma,
+                                 vaddr_t old_addr, vaddr_t dst, size_t len,
+                                 int dontunmap) {
 #if !defined(CONFIG_MM_DONTUNMAP_TEST_FAIL_AFTER_MAP_COUNT)
     (void)dontunmap;
-#endif
-#if defined(CONFIG_MM_DONTUNMAP_TEST_FAIL_AFTER_MAP_COUNT)
+#else
     size_t test_mapped_leaves = 0;
     static int inject_once = 1;
 #endif
     for (vaddr_t off = 0; off < len; ) {
-        int level = 0;
-        vaddr_t base = 0;
-        size_t leaf_size = 0;
-        uint64_t src_va = old_addr + off;
-        pte_t *src = pt_lookup_leaf(mm->pgdir, src_va, &level, &base, &leaf_size);
-#ifdef CONFIG_SWAP
-        if (src && pte_is_swap(*src)) {
-            int sr = mm_clone_swap_page(mm, dst + off, mm, src_va);
-            if (sr == -EAGAIN) continue;
-            if (sr < 0) return sr;
-            off += PAGE_SIZE;
-            continue;
-        }
-#endif
-        if (!src || !(*src & PTE_V) || !arch_pte_is_leaf(*src))
-        {
-            off += PAGE_SIZE;
-            continue;
-        }
-        if (level > 0 && (base < old_addr || base + leaf_size > old_addr + len ||
-                          ((dst + off) & (leaf_size - 1)))) {
-            int dr = mm_demote_huge_page(mm, src_va);
-            if (dr < 0)
-                return dr;
-            continue;
-        }
-
-        mm_seg_t *src_vma = mm_seg_find(mm, src_va);
-        if (!src_vma) return -EFAULT;
-        pte_t snapshot;
-        pfn_t pfn;
-        page_cache_page_t *pcp;
-        uint8_t move_cls;
-        int pin = mm_remap_pin_leaf(mm, src_vma, src_va, src, &snapshot, &pfn, &pcp, &move_cls);
-        if (pin == -EAGAIN) continue;
-        if (pin < 0) return pin;
-        paddr_t pa = arch_pte_addr(snapshot);
-        uint64_t pte_flags = arch_pte_flags(snapshot);
-        int vmo_owned = (src_vma->vm_flags & (VM_VMO | VM_PFNMAP)) != 0;
-        if (move_cls == MM_ST_INVALID || move_cls == MM_ST_PT_NODE)
-            move_cls = MM_ST_ANON_MAPPED;
-        int r = (level > 0) ? pt_map_huge(mm, dst + off, pa, pte_flags,
-                                          move_cls)
-                            : pt_map(mm->pgdir, dst + off, pa, pte_flags);
-        if (r < 0) {
-            if (pcp) {
-                page_cache_put(pcp);
-            } else if (!vmo_owned) {
-                frame_put(pfn);
-            }
-            return r;
-        }
-
-        /* Keep every source PTE and mapping reference until the entire
-         * destination (and optional new protection) has succeeded. */
-        mm_rss_add(mm, leaf_size / PAGE_SIZE);
-        off += leaf_size;
+        int mapped = 0;
+        int r = mm_copy_mapping_leaf(mm, fixed_src_vma, old_addr, dst, len,
+                                     &off, &mapped);
+        if (r < 0) return r;
 #if defined(CONFIG_MM_DONTUNMAP_TEST_FAIL_AFTER_MAP_COUNT)
-        /* Build-only deterministic rollback probe.  This compile-time hook is
-         * never enabled in normal images and fails after the configured number
-         * of successful destination leaves, before source teardown begins. */
-        if (dontunmap &&
+        if (dontunmap && mapped &&
             ++test_mapped_leaves == CONFIG_MM_DONTUNMAP_TEST_FAIL_AFTER_MAP_COUNT &&
             inject_once) {
             inject_once = 0;
@@ -364,6 +245,42 @@ static __attribute__((unused)) int mm_move_mapping_pages(mm_struct_t *mm, vaddr_
 #endif
     }
     return 0;
+}
+
+static __attribute__((unused)) int mm_move_mapping_pages(mm_struct_t *mm, vaddr_t old_addr,
+                                 vaddr_t dst, size_t len, int dontunmap) {
+    return mm_copy_mapping_pages(mm, NULL, old_addr, dst, len, dontunmap);
+}
+
+static int mm_clone_shared_mapping(mm_struct_t *mm, mm_seg_t *src_vma,
+                                   vaddr_t src_addr, size_t len,
+                                   int flags, vaddr_t new_addr,
+                                   vaddr_t *out_addr, int reprot, int native) {
+    if (!(src_vma->vm_flags & VM_SHARED)) return -EINVAL;
+    if (src_addr + len < src_addr || src_addr + len > src_vma->end) return -EINVAL;
+#ifdef CONFIG_NOMMU
+    return -EOPNOTSUPP;
+#else
+    vaddr_t target;
+    int placement;
+    int pr = mm_remap_placement(mm, src_vma, len, flags, new_addr,
+                                native, &target, &placement);
+    if (pr < 0) return pr;
+    vaddr_t dst = mm_remap_allocate(mm, target, len,
+                                    mm_pte_flags_to_prot(src_vma->pte_flags),
+                                    placement | MAP_ANONYMOUS | MAP_SHARED);
+    if (mm_addr_is_error(dst)) return mm_addr_error(dst);
+
+    int r = mm_remap_split_dst(mm, dst, len, src_vma, src_addr);
+    if (r == 0) r = mm_copy_mapping_pages(mm, src_vma, src_addr, dst, len, 0);
+    if (r == 0 && reprot >= 0) r = mm_mprotect_locked(mm, dst, len, reprot);
+    if (r < 0) {
+        mm_munmap_locked(mm, dst, len);
+        return r;
+    }
+    *out_addr = dst;
+    return 0;
+#endif
 }
 
 /* DONTUNMAP is committed only after the destination has been completely
@@ -662,29 +579,57 @@ static int mm_mremap_dontunmap_transaction(mm_struct_t *mm,
 }
 #endif
 
-static int mm_mremap_impl_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_size,
-                    size_t new_size, int flags, vaddr_t new_addr,
-                    vaddr_t *out_addr, int reprot, int native) {
-    if (!mm || !out_addr) return -EINVAL;
+static int mremap_check_limits(mm_struct_t *mm, mm_seg_t *vma, size_t extra,
+                               int reprot) {
+    if (reprot >= 0 && ((reprot & ~7) || ((uint32_t)reprot & ~vma->max_prot)))
+        return -EACCES;
+    if (reprot >= 0 && (reprot & PROT_WRITE) && !(vma->vm_flags & VM_WRITE)) {
+        extern int a20_mprotect_file_writable(const void *vma_ptr);
+        if (!a20_mprotect_file_writable(vma)) return -EACCES;
+    }
+    task_t *cur = proc_current();
+    if (!cur || cur->mm != mm || !extra) return 0;
+    uint64_t limit = cur->limits.as / PAGE_SIZE;
+    if (cur->limits.as != UINT64_MAX &&
+        (mm->total_vm > limit || extra / PAGE_SIZE > limit - mm->total_vm))
+        return -ENOMEM;
+    if ((vma->vm_flags & VM_LOCKED) && !proc_has_cap(cur, CAP_SYS_ADMIN) &&
+        (mm->locked_vm > cur->limits.memlock ||
+         extra > cur->limits.memlock - mm->locked_vm))
+        return -ENOMEM;
+    return 0;
+}
+
+static int mremap_validate_args(vaddr_t old_addr, size_t old_size,
+                                size_t new_size, int flags, vaddr_t new_addr,
+                                size_t *old_len_out, size_t *new_len_out) {
     if (!new_size || old_size > SIZE_MAX - (PAGE_SIZE - 1) ||
         new_size > SIZE_MAX - (PAGE_SIZE - 1)) return -EINVAL;
     if (old_addr & (PAGE_SIZE - 1)) return -EINVAL;
-    if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP))
+    if (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP)) return -EINVAL;
+    if ((flags & MREMAP_FIXED) && (!(flags & MREMAP_MAYMOVE) || (new_addr & (PAGE_SIZE - 1))))
         return -EINVAL;
-    if ((flags & MREMAP_FIXED) &&
-        (!(flags & MREMAP_MAYMOVE) || (new_addr & (PAGE_SIZE - 1))))
-        return -EINVAL;
-    if ((flags & MREMAP_DONTUNMAP) && !(flags & MREMAP_MAYMOVE))
-        return -EINVAL;
-    mm_seg_index_invalidate(mm);
+    if ((flags & MREMAP_DONTUNMAP) && !(flags & MREMAP_MAYMOVE)) return -EINVAL;
 
     size_t old_len = ROUND_UP(old_size, PAGE_SIZE);
     size_t new_len = ROUND_UP(new_size, PAGE_SIZE);
-    if (new_len == 0) return -EINVAL;
-    if (old_addr + old_len < old_addr || old_addr + new_len < old_addr)
+    if (!new_len || old_addr + old_len < old_addr || old_addr + new_len < old_addr)
         return -EINVAL;
-    if ((flags & MREMAP_FIXED) && new_addr + new_len < new_addr)
-        return -EINVAL;
+    if ((flags & MREMAP_FIXED) && new_addr + new_len < new_addr) return -EINVAL;
+    *old_len_out = old_len;
+    *new_len_out = new_len;
+    return 0;
+}
+
+static int mremap_validate_request(mm_struct_t *mm, vaddr_t old_addr,
+                                   size_t old_size, size_t new_size, int flags,
+                                   vaddr_t new_addr, int reprot,
+                                   size_t *old_len_out, size_t *new_len_out,
+                                   mm_seg_t **vma_out) {
+    int ar = mremap_validate_args(old_addr, old_size, new_size, flags, new_addr,
+                                  old_len_out, new_len_out);
+    if (ar < 0) return ar;
+    size_t old_len = *old_len_out, new_len = *new_len_out;
 
     mm_seg_t *vma = mm_seg_find(mm, old_addr);
     if (!vma || old_addr < vma->start || old_addr >= vma->end) return -EFAULT;
@@ -692,130 +637,75 @@ static int mm_mremap_impl_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_s
 #ifdef CONFIG_NOMMU
     if (flags & MREMAP_DONTUNMAP) return -EOPNOTSUPP;
 #else
-    /* Raw PFN mappings have no ordinary VMA fault source to recreate a
-     * cleared entry.  Linux rejects DONTUNMAP for VM_PFNMAP for this reason. */
-    if ((flags & MREMAP_DONTUNMAP) && (vma->vm_flags & VM_PFNMAP))
-        return -EINVAL;
+    if ((flags & MREMAP_DONTUNMAP) && (vma->vm_flags & VM_PFNMAP)) return -EINVAL;
 #endif
-    int force_copy = reprot >= 0 && reprot != mm_pte_flags_to_prot(vma->pte_flags);
-    /* The protection ceiling belongs to the mapping grant, not to one ABI. */
-    if (reprot >= 0 && ((reprot & ~7) ||
-        ((uint32_t)reprot & ~vma->max_prot)))
-        return -EACCES;
-    if (reprot >= 0 && (reprot & PROT_WRITE) && !(vma->vm_flags & VM_WRITE)) {
-        extern int a20_mprotect_file_writable(const void *vma_ptr);
-        if (!a20_mprotect_file_writable(vma))
-            return -EACCES;
-    }
     size_t extra = (old_size == 0 || (flags & MREMAP_DONTUNMAP)) ? new_len :
                    (new_len > old_len ? new_len - old_len : 0);
-    task_t *cur = proc_current();
-    if (cur && cur->mm == mm) {
-        uint64_t limit = cur->limits.as / PAGE_SIZE;
-        if (extra && cur->limits.as != UINT64_MAX &&
-            (mm->total_vm > limit || extra / PAGE_SIZE > limit - mm->total_vm))
-            return -ENOMEM;
-        if (extra && (vma->vm_flags & VM_LOCKED) &&
-            !proc_has_cap(cur, CAP_SYS_ADMIN) &&
-            (mm->locked_vm > cur->limits.memlock ||
-             extra > cur->limits.memlock - mm->locked_vm))
-            return -ENOMEM;
-    }
-    /* SysV's unmap contract does not permit partial segment teardown. Do not
-     * split one attachment into VMAs whose independent releases undercount it. */
+    int lr = mremap_check_limits(mm, vma, extra, reprot);
+    if (lr < 0) return lr;
     if (old_size && (vma->vm_flags & VM_SYSV_SHM) &&
         (old_addr != vma->start || old_len != vma->end - vma->start || new_len != old_len))
         return -EINVAL;
-
-
-    /* mseal(2): remapping (move/shrink/grow or DONTUNMAP) of a sealed VMA is
-     * refused. */
-    {
-        vaddr_t chk_end = old_addr + old_len;
-        for (mm_seg_t *v = mm_seg_find(mm, old_addr); v && v->start < chk_end;
-             v = v->next) {
-            if (v->start >= chk_end || v->end <= old_addr)
-                continue;
-            if (v->vm_flags & VM_SEALED)
-                return -EPERM;
-        }
+    vaddr_t chk_end = old_addr + old_len;
+    for (mm_seg_t *v = vma; v && v->start < chk_end; v = v->next) {
+        if (v->start < chk_end && v->end > old_addr && (v->vm_flags & VM_SEALED))
+            return -EPERM;
     }
+    *vma_out = vma;
+    return 0;
+}
 
-    if (old_size == 0) {
-        if (!(flags & MREMAP_MAYMOVE) || (flags & MREMAP_DONTUNMAP))
-            return -EINVAL;
-        if ((flags & MREMAP_FIXED) &&
-            new_addr < old_addr + new_len && old_addr < new_addr + new_len)
-            return -EINVAL;
-        size_t pages = new_len / PAGE_SIZE;
-        if (pages > SIZE_MAX / (2 * (ARCH_PT_LEVELS + 1))) return -ENOMEM;
-        int hr = mm_tlb_reserve_holds(mm, pages * 2 * (ARCH_PT_LEVELS + 1));
-        if (hr < 0) return hr;
-        return mm_clone_shared_mapping(mm, vma, old_addr, new_len, flags,
-                                       new_addr, out_addr, reprot, native);
-    }
-
-    if (old_len == 0) return -EINVAL;
-    if (old_addr + old_len < old_addr || old_addr + old_len > vma->end)
-        return -EFAULT;
-    if ((vma->vm_flags & VM_VMO) && vma->vmo) {
-        uint64_t offset = vma->backing_offset + (old_addr - vma->start);
-        if (offset < vma->backing_offset || new_len > UINT64_MAX - offset)
-            return -EINVAL;
-        /* Linux shared-anonymous mremap may extend the VMA, but the shmem
-         * extent is unchanged; touching the extension faults with SIGBUS. */
-        if (vma->vmo->type != VMO_SHARED_ANON &&
-            (offset > vma->vmo->size || new_len > vma->vmo->size - offset))
-            return -EINVAL;
-    }
-    if ((flags & MREMAP_DONTUNMAP) && old_len != new_len)
-        return -EINVAL;
-
+static int mremap_presplit_source(mm_struct_t *mm, vaddr_t old_addr,
+                                  size_t old_len, int flags, mm_seg_t **vma_out) {
 #ifdef CONFIG_MM_DONTUNMAP_TEST_FAIL_SPLIT
     int r = (flags & MREMAP_DONTUNMAP)
         ? mm_split_vma_at_dontunmap_test(mm, old_addr, 5)
         : mm_split_vma_at(mm, old_addr);
-#else
-    int r = mm_split_vma_at(mm, old_addr);
-#endif
     if (r < 0) {
-#ifdef CONFIG_MM_DONTUNMAP_TEST_FAIL_SPLIT
         if (flags & MREMAP_DONTUNMAP)
             klog_write("MM_DONTUNMAP_TXN_TEST: phase=source-presplit-error split=5 rc=%d\n", r);
-#endif
         return r;
     }
-#ifdef CONFIG_MM_DONTUNMAP_TEST_FAIL_SPLIT
     r = (flags & MREMAP_DONTUNMAP)
         ? mm_split_vma_at_dontunmap_test(mm, old_addr + old_len, 6)
         : mm_split_vma_at(mm, old_addr + old_len);
-#else
-    r = mm_split_vma_at(mm, old_addr + old_len);
-#endif
     if (r < 0) {
-#ifdef CONFIG_MM_DONTUNMAP_TEST_FAIL_SPLIT
         if (flags & MREMAP_DONTUNMAP)
             klog_write("MM_DONTUNMAP_TXN_TEST: phase=source-presplit-error split=6 rc=%d\n", r);
-#endif
         return r;
     }
-    vma = mm_seg_find(mm, old_addr);
+#else
+    (void)flags;
+    int r = mm_split_vma_at(mm, old_addr);
+    if (r < 0) return r;
+    r = mm_split_vma_at(mm, old_addr + old_len);
+    if (r < 0) return r;
+#endif
+    mm_seg_t *vma = mm_seg_find(mm, old_addr);
     if (!vma || vma->start != old_addr || vma->end < old_addr + old_len)
         return -EFAULT;
+    *vma_out = vma;
+    return 0;
+}
 
-    if (native && new_len == old_len &&
-        !(flags & (MREMAP_DONTUNMAP | MREMAP_FIXED))) {
+/* Returns -ENOENT if the mapping must be moved to a new address. */
+static int mremap_try_inplace(mm_struct_t *mm, mm_seg_t *vma, vaddr_t old_addr,
+                              size_t old_len, size_t new_len, int flags,
+                              int reprot, int native, int force_copy,
+                              vaddr_t *out_addr) {
+    if (flags & (MREMAP_DONTUNMAP | MREMAP_FIXED)) return -ENOENT;
+    if (native && new_len == old_len) {
         if (reprot >= 0) {
-            r = mm_mprotect_locked(mm, old_addr, old_len, reprot);
+            int r = mm_mprotect_locked(mm, old_addr, old_len, reprot);
             if (r < 0) return r;
         }
         *out_addr = old_addr;
         return 0;
     }
-
-    if (!force_copy && new_len <= old_len && !(flags & (MREMAP_DONTUNMAP | MREMAP_FIXED))) {
+    if (force_copy) return -ENOENT;
+    if (new_len <= old_len) {
         if (new_len < old_len) {
-            r = mm_remap_prepare_unmap(mm, old_addr + new_len, old_len - new_len);
+            int r = mm_remap_prepare_unmap(mm, old_addr + new_len, old_len - new_len);
             if (r < 0) return r;
             r = mm_munmap_locked(mm, old_addr + new_len, old_len - new_len);
             if (r < 0) return r;
@@ -823,114 +713,114 @@ static int mm_mremap_impl_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_s
         *out_addr = old_addr;
         return 0;
     }
-
-    if (!force_copy && new_len > old_len && !(flags & MREMAP_DONTUNMAP)) {
-        vaddr_t new_end = old_addr + new_len;
-        int can_grow = !(flags & MREMAP_FIXED) &&
-                       new_end <= USER_VA_LIMIT &&
-                       (!vma->vmar_owner || vmar_contains(vma->vmar_owner, old_addr, new_len));
-        if (old_addr + old_len != vma->end)
-            can_grow = 0;
-        if (can_grow && !mm_range_overlaps(mm, old_addr + old_len,
-                                           new_len - old_len, vma)) {
-            vma->end = new_end;
-            mm->total_vm += (new_len - old_len) / PAGE_SIZE;
-            if (vma->vm_flags & VM_LOCKED) mm->locked_vm += new_len - old_len;
-            vma_try_merge(mm, vma);
-            *out_addr = old_addr;
-            return 0;
-        }
+    vaddr_t new_end = old_addr + new_len;
+    if (old_addr + old_len == vma->end && new_end <= USER_VA_LIMIT &&
+        (!vma->vmar_owner || vmar_contains(vma->vmar_owner, old_addr, new_len)) &&
+        !mm_range_overlaps(mm, old_addr + old_len, new_len - old_len, vma)) {
+        vma->end = new_end;
+        mm->total_vm += (new_len - old_len) / PAGE_SIZE;
+        if (vma->vm_flags & VM_LOCKED) mm->locked_vm += new_len - old_len;
+        vma_try_merge(mm, vma);
+        *out_addr = old_addr;
+        return 0;
     }
+    return -ENOENT;
+}
 
-    if (!(flags & MREMAP_MAYMOVE))
-        return -ENOMEM;
-
-    if ((flags & MREMAP_FIXED) &&
-        new_addr < old_addr + old_len && old_addr < new_addr + new_len)
+static int mremap_clone_zero_size(mm_struct_t *mm, mm_seg_t *vma,
+                                  vaddr_t old_addr, size_t new_len, int flags,
+                                  vaddr_t new_addr, vaddr_t *out_addr,
+                                  int reprot, int native) {
+    if (!(flags & MREMAP_MAYMOVE) || (flags & MREMAP_DONTUNMAP)) return -EINVAL;
+    if ((flags & MREMAP_FIXED) && new_addr < old_addr + new_len && old_addr < new_addr + new_len)
         return -EINVAL;
+    size_t pages = new_len / PAGE_SIZE;
+    if (pages > SIZE_MAX / (2 * (ARCH_PT_LEVELS + 1))) return -ENOMEM;
+    int hr = mm_tlb_reserve_holds(mm, pages * 2 * (ARCH_PT_LEVELS + 1));
+    if (hr < 0) return hr;
+    return mm_clone_shared_mapping(mm, vma, old_addr, new_len, flags,
+                                   new_addr, out_addr, reprot, native);
+}
 
-    /* One frame/cache hold and at most ARCH_PT_LEVELS retired table records
-     * per page cover source commit or destination rollback. Include both spans
-     * for fixed-target replacement and huge-leaf demotion bookkeeping. */
+static int mremap_move_mapping(mm_struct_t *mm, mm_seg_t *vma, vaddr_t old_addr,
+                               size_t old_len, size_t new_len, int flags,
+                               vaddr_t new_addr, vaddr_t *out_addr, int reprot,
+                               int native) {
+    if (!(flags & MREMAP_MAYMOVE)) return -ENOMEM;
+    if ((flags & MREMAP_FIXED) && new_addr < old_addr + old_len && old_addr < new_addr + new_len)
+        return -EINVAL;
     size_t pages = old_len / PAGE_SIZE + new_len / PAGE_SIZE;
     if (pages > SIZE_MAX / (ARCH_PT_LEVELS + 1)) return -ENOMEM;
     int hr = mm_tlb_reserve_holds(mm, pages * (ARCH_PT_LEVELS + 1));
     if (hr < 0) return hr;
 
-    int prot = mm_pte_flags_to_prot(vma->pte_flags);
     vaddr_t target;
     int placement;
-    int pr = mm_remap_placement(mm, vma, new_len, flags, new_addr,
-                                native, &target, &placement);
+    int pr = mm_remap_placement(mm, vma, new_len, flags, new_addr, native,
+                                &target, &placement);
     if (pr < 0) return pr;
-    vaddr_t dst = mm_remap_allocate(mm, target, new_len, prot,
-                           placement | MAP_ANONYMOUS |
-                           ((vma->vm_flags & VM_SHARED) ? MAP_SHARED : MAP_PRIVATE));
-    if (mm_addr_is_error(dst))
-        return mm_addr_error(dst);
-
+    vaddr_t dst = mm_remap_allocate(mm, target, new_len,
+                                    mm_pte_flags_to_prot(vma->pte_flags),
+                                    placement | MAP_ANONYMOUS |
+                                    ((vma->vm_flags & VM_SHARED) ? MAP_SHARED : MAP_PRIVATE));
+    if (mm_addr_is_error(dst)) return mm_addr_error(dst);
     if (flags & MREMAP_DONTUNMAP) {
 #ifndef CONFIG_NOMMU
-        /* The destination is now allocated. The selected transaction owns it
-         * through split/backing/copy/reprotect/preflight and either source
-         * commit or rollback; the other mremap modes remain on the C path. */
         return mm_mremap_dontunmap_transaction(mm, old_addr, old_len,
                                                dst, new_len, reprot, out_addr);
 #endif
     }
 
-    /* mm_mmap can merge the new anonymous VMA with neighbors; force exact
-     * boundaries before turning it into a file-backed mapping. */
-    int sr = mm_split_vma_at(mm, dst);
-    if (sr < 0) {
-        mm_munmap_locked(mm, dst, new_len);
-        return sr;
-    }
-    sr = mm_split_vma_at(mm, dst + new_len);
-    if (sr < 0) {
-        mm_munmap_locked(mm, dst, new_len);
-        return sr;
-    }
-
-    mm_seg_t *dst_vma = mm_seg_find(mm, dst);
-    if (!dst_vma || dst_vma->start != dst || dst_vma->end != dst + new_len) {
-        mm_munmap_locked(mm, dst, new_len);
-        return -ENOMEM;
-    }
-
-    int br = mm_remap_copy_backing(mm, dst_vma, vma, old_addr);
-    if (br < 0) {
-        mm_munmap_locked(mm, dst, new_len);
-        return br;
-    }
-
+    int r = mm_remap_split_dst(mm, dst, new_len, vma, old_addr);
     size_t move_len = old_len < new_len ? old_len : new_len;
 #ifdef CONFIG_NOMMU
-    memcpy((void *)dst, (void *)old_addr, move_len);
-    r = 0;
+    if (r == 0) memcpy((void *)dst, (void *)old_addr, move_len);
 #else
-    r = mm_move_mapping_pages(mm, old_addr, dst, move_len, 0);
+    if (r == 0) r = mm_move_mapping_pages(mm, old_addr, dst, move_len, 0);
 #endif
+    if (r == 0 && reprot >= 0) r = mm_mprotect_locked(mm, dst, new_len, reprot);
+    if (r == 0) r = mm_munmap_locked(mm, old_addr, old_len);
     if (r < 0) {
         mm_munmap_locked(mm, dst, new_len);
         return r;
     }
-
-    if (reprot >= 0) {
-        r = mm_mprotect_locked(mm, dst, new_len, reprot);
-        if (r < 0) {
-            mm_munmap_locked(mm, dst, new_len);
-            return r;
-        }
-    }
-    r = mm_munmap_locked(mm, old_addr, old_len);
-    if (r < 0) {
-        mm_munmap_locked(mm, dst, new_len);
-        return r;
-    }
-
     *out_addr = dst;
     return 0;
+}
+
+static int mm_mremap_impl_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_size,
+                    size_t new_size, int flags, vaddr_t new_addr,
+                    vaddr_t *out_addr, int reprot, int native) {
+    if (!mm || !out_addr) return -EINVAL;
+    mm_seg_index_invalidate(mm);
+
+    size_t old_len = 0, new_len = 0;
+    mm_seg_t *vma = NULL;
+    int vr = mremap_validate_request(mm, old_addr, old_size, new_size, flags,
+                                     new_addr, reprot, &old_len, &new_len, &vma);
+    if (vr < 0) return vr;
+    if (old_size == 0)
+        return mremap_clone_zero_size(mm, vma, old_addr, new_len, flags,
+                                      new_addr, out_addr, reprot, native);
+
+    if (!old_len) return -EINVAL;
+    if (old_addr + old_len < old_addr || old_addr + old_len > vma->end) return -EFAULT;
+    if ((vma->vm_flags & VM_VMO) && vma->vmo) {
+        uint64_t offset = vma->backing_offset + (old_addr - vma->start);
+        if (offset < vma->backing_offset || new_len > UINT64_MAX - offset) return -EINVAL;
+        if (vma->vmo->type != VMO_SHARED_ANON &&
+            (offset > vma->vmo->size || new_len > vma->vmo->size - offset)) return -EINVAL;
+    }
+    if ((flags & MREMAP_DONTUNMAP) && old_len != new_len) return -EINVAL;
+
+    int force_copy = reprot >= 0 && reprot != mm_pte_flags_to_prot(vma->pte_flags);
+    int r = mremap_presplit_source(mm, old_addr, old_len, flags, &vma);
+    if (r < 0) return r;
+    r = mremap_try_inplace(mm, vma, old_addr, old_len, new_len, flags,
+                           reprot, native, force_copy, out_addr);
+    if (r != -ENOENT) return r;
+    return mremap_move_mapping(mm, vma, old_addr, old_len, new_len, flags,
+                               new_addr, out_addr, reprot, native);
 }
 
 int mm_mremap_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_size,

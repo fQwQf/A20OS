@@ -908,6 +908,7 @@ void     proc_init_secondary(unsigned cpu_id);
 void     proc_sched_reaper_init(void);
 void     idle_loop(void) NORETURN;
 task_t  *proc_current(void);
+int      proc_task_is_current_any_cpu(task_t *task);
 void     proc_sleep_until(uint64_t wake_time);
 /*
  * SMP_RUNQUEUE_PREEMPT_PROTOCOL:

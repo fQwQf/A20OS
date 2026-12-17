@@ -105,10 +105,10 @@ unsafe fn item_at<'a>(items: *mut EpollItem, index: usize,
     unsafe { items.add(index).as_mut() }
 }
 
-#[no_mangle]
 /// Find a registration by local descriptor number and open-file identity.
 /// Caller holds the epoll table lock.
-pub unsafe extern "C" fn a20_eventpoll_find_rust(
+#[inline]
+unsafe fn a20_eventpoll_find_rust(
     items: *const EpollItem,
     max_items: usize,
     fd: i32,

@@ -138,48 +138,29 @@ impl Volume {
     fn mount_devices(members: &[Member], rw: bool, can_replay: bool, opts: &[u8]) -> Result<Self> {
         Self::mount_devices_at(members, rw, can_replay, opts, None)
     }
-    fn mount_devices_at(members: &[Member], rw: bool, can_replay: bool, opts: &[u8], clock: Option<extern "C" fn() -> u64>) -> Result<Self> {
-        let options = opts.split(|&c| c == b',');
-        let degraded = options.clone().any(|opt| opt == b"degraded");
-        let skip_log = options.into_iter().any(skip_log_option);
-        if rw && skip_log {
-            return Err(-22);
-        }
-        let selection = subvolume::Selection::parse(opts)?;
-        let (mut d, target) = Disk::open(members, rw, degraded, skip_log)?;
-        let root = d.load_tree(
-            1,
-            Block {
-                addr: u64at(&d.sb, 80),
-                level: d.sb[198],
-            },
-            u64at(&d.sb, 72),
-        )?;
-        d.validate_zones(&root)?;
-        stripe_tree::StripeTree::load(&mut d, &root)?;
-        let replay = !skip_log && u64at(&d.sb, 96) != 0;
-        if replay && !can_replay {
-            return Err(-30);
-        }
-        let writing = rw || replay;
-        let (replacement, pending_replace) = replace::load_status(&mut d, &root, target)?;
+    fn validate_write_mount(
+        d: &Disk,
+        root: &Tree,
+        r: &[u8],
+        rw: bool,
+        replay: bool,
+        writing: bool,
+        degraded: bool,
+        has_target: bool,
+        has_pending_replace: bool,
+        default_data_flags: u64,
+    ) -> Result<()> {
         if writing && d.zone_size != 0 {
             if d.mixed_generations || d.members.iter().any(|m| !m.present()) {
                 return Err(-30);
             }
-            if pending_replace.is_some() || selection.default_data_flags & file::NODATACOW != 0 {
+            if has_pending_replace || default_data_flags & file::NODATACOW != 0 {
                 return Err(UNSUPPORTED);
             }
         }
-        if writing && pending_replace.is_some() && target.is_none() && !degraded {
+        if writing && has_pending_replace && !has_target && !degraded {
             return Err(-19);
         }
-        let fsid = if replay {
-            subvolume::TOP
-        } else {
-            selection.resolve(&mut d, &root)?
-        };
-        let r = subvolume::fs_item(&root, fsid)?;
         if rw && !replay && u64at(r, 208) & 1 != 0 {
             return Err(-30);
         }
@@ -194,36 +175,37 @@ impl Volume {
         {
             return Err(UNSUPPORTED);
         }
-        let rootino = u64at(r, 168);
-        let subvol_readonly = u64at(r, 208) & 1 != 0;
-        let fs = load_root(&mut d, &root, fsid)?;
+        Ok(())
+    }
+
+    fn load_aux_trees(d: &mut Disk, root: &Tree, writing: bool) -> Result<(Tree, Tree, Tree, Option<Tree>, Option<Tree>, bool)> {
         let extent_v2 = extent_v2::enabled(&d.sb);
         let groups = if extent_v2 || (writing && u64at(&d.sb, 180) & 8 != 0) {
-            Some(load_root(&mut d, &root, 11)?)
+            Some(load_root(d, root, 11)?)
         } else {
             None
         };
         if extent_v2 {
-            extent_v2::validate(&d, &root, groups.as_ref().ok_or(EIO)?)?;
+            extent_v2::validate(d, root, groups.as_ref().ok_or(EIO)?)?;
         }
-        let cs = extent_v2::load(&mut d, &root, groups.as_ref(), 7)?;
+        let cs = extent_v2::load(d, root, groups.as_ref(), 7)?;
         let ext = if writing || d.rst.is_some() {
-            extent_v2::load(&mut d, &root, groups.as_ref(), 2)?
+            extent_v2::load(d, root, groups.as_ref(), 2)?
         } else {
             Tree::new()
         };
-        stripe_tree::StripeTree::check_allocations(&mut d, &root, &ext)?;
+        stripe_tree::StripeTree::check_allocations(d, root, &ext)?;
         let free = if writing && u64at(&d.sb, 180) & 1 != 0 {
-            extent_v2::load(&mut d, &root, groups.as_ref(), 10)?
+            extent_v2::load(d, root, groups.as_ref(), 10)?
         } else {
             Tree::new()
         };
         if let Some(remap) = d.remap.as_ref().filter(|_| writing) {
-            remap.validate(&d, &ext, groups.as_ref().ok_or(EIO)?)?;
+            remap.validate(d, &ext, groups.as_ref().ok_or(EIO)?)?;
         }
         let mut quota_changed = false;
         let quota = if root.pos(Key(8, ROOT_ITEM, 0)).is_ok() {
-            let mut tree = load_root(&mut d, &root, 8)?;
+            let mut tree = load_root(d, root, 8)?;
             if writing {
                 quota::validate(&tree)?;
                 if quota::simple(Some(&tree))? {
@@ -231,13 +213,7 @@ impl Volume {
                         return Err(EIO);
                     }
                     quota_changed = quota::account_simple(
-                        &d,
-                        &mut tree,
-                        None,
-                        &ext,
-                        &root,
-                        u64at(&d.sb, 72),
-                        false,
+                        d, &mut tree, None, &ext, root, u64at(&d.sb, 72), false,
                     )?;
                 }
             }
@@ -245,60 +221,85 @@ impl Volume {
         } else {
             None
         };
-        let next_ino = Self::check_fs(&fs, rootino)?;
-        // Deleted subvolumes may still own live allocations in another root.
-        let highest_root = quota::highest_owner(quota.as_ref()).max(255);
-        let mut v = Self {
-            d,
-            t: Trees {
-                root,
-                fs,
-                cs,
-                ext,
-                free,
-                groups,
-                quota,
-            },
-            rootino,
-            fsid,
-            readonly: !writing,
-            subvol_readonly,
-            replacement,
-            pending_replace,
-            balance: None,
-            mount_tree: fsid,
-            highest_root,
-            objects: List::new(),
-            recovered: List::new(),
-            sending: List::new(),
-            failed: false,
-            compression: selection.compression,
-            default_data_flags: selection.default_data_flags,
-            next_ino,
-        };
+        Ok((cs, ext, free, groups, quota, quota_changed))
+    }
+
+    fn finish_mount(
+        &mut self,
+        selection: &subvolume::Selection,
+        rw: bool,
+        replay: bool,
+        quota_changed: bool,
+        target: Option<device::Device>,
+        opts: &[u8],
+        clock: Option<extern "C" fn() -> u64>,
+    ) -> Result<()> {
         if replay {
-            tree_log::recover(&mut v)?;
-            let id = selection.resolve(&mut v.d, &v.t.root)?;
-            let flags = u64at(subvolume::fs_item(&v.t.root, id)?, 208);
+            tree_log::recover(self)?;
+            let id = selection.resolve(&mut self.d, &self.t.root)?;
+            let flags = u64at(subvolume::fs_item(&self.t.root, id)?, 208);
             if rw && flags != 0 {
                 return Err(if flags & 1 != 0 { -30 } else { UNSUPPORTED });
             }
-            v.mount_tree = id;
-            v.readonly = !rw;
-            v.activate(id)?;
+            self.mount_tree = id;
+            self.readonly = !rw;
+            self.activate(id)?;
         } else {
-            replace::resync_returned(&mut v)?;
+            replace::resync_returned(self)?;
         }
-        replace::recover(&mut v, target, clock)?;
+        replace::recover(self, target, clock)?;
         if quota_changed && !replay {
-            Transaction::begin_with_fs(&v, false)?.commit(&mut v)?;
+            Transaction::begin_with_fs(self, false)?.commit(self)?;
         }
-        v.recover_once()?;
-        if v.pending_replace.is_none()
+        self.recover_once()?;
+        if self.pending_replace.is_none()
             && !opts.split(|&c| c == b',').any(|o| o == b"skip_balance")
         {
-            balance::recover(&mut v)?;
+            balance::recover(self)?;
         }
+        Ok(())
+    }
+
+    fn mount_devices_at(members: &[Member], rw: bool, can_replay: bool, opts: &[u8], clock: Option<extern "C" fn() -> u64>) -> Result<Self> {
+        let options = opts.split(|&c| c == b',');
+        let degraded = options.clone().any(|opt| opt == b"degraded");
+        let skip_log = options.into_iter().any(skip_log_option);
+        if rw && skip_log { return Err(-22); }
+        let selection = subvolume::Selection::parse(opts)?;
+        let (mut d, target) = Disk::open(members, rw, degraded, skip_log)?;
+        let root = d.load_tree(
+            1,
+            Block { addr: u64at(&d.sb, 80), level: d.sb[198] },
+            u64at(&d.sb, 72),
+        )?;
+        d.validate_zones(&root)?;
+        stripe_tree::StripeTree::load(&mut d, &root)?;
+        let replay = !skip_log && u64at(&d.sb, 96) != 0;
+        if replay && !can_replay { return Err(-30); }
+        let writing = rw || replay;
+        let (replacement, pending_replace) = replace::load_status(&mut d, &root, target)?;
+        let fsid = if replay { subvolume::TOP } else { selection.resolve(&mut d, &root)? };
+        let r = subvolume::fs_item(&root, fsid)?;
+        Self::validate_write_mount(
+            &d, &root, r, rw, replay, writing, degraded, target.is_some(),
+            pending_replace.is_some(), selection.default_data_flags,
+        )?;
+        let rootino = u64at(r, 168);
+        let subvol_readonly = u64at(r, 208) & 1 != 0;
+        let fs = load_root(&mut d, &root, fsid)?;
+        let (cs, ext, free, groups, quota, quota_changed) = Self::load_aux_trees(&mut d, &root, writing)?;
+        let next_ino = Self::check_fs(&fs, rootino)?;
+        let highest_root = quota::highest_owner(quota.as_ref()).max(255);
+        let mut v = Self {
+            d, t: Trees { root, fs, cs, ext, free, groups, quota },
+            rootino, fsid, readonly: !writing, subvol_readonly,
+            replacement, pending_replace, balance: None, mount_tree: fsid,
+            highest_root, objects: List::new(), recovered: List::new(),
+            sending: List::new(), failed: false,
+            compression: selection.compression,
+            default_data_flags: selection.default_data_flags, next_ino,
+        };
+        v.finish_mount(&selection, rw, replay, quota_changed, target, opts, clock)?;
         Ok(v)
     }
     fn check_fs(fs: &Tree, rootino: u64) -> Result<u64> {

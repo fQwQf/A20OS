@@ -58,6 +58,50 @@ impl Allocator {
         Ok(())
     }
 
+    fn pin_span(used: &mut List<Span>, c: Chunk, start: u64, end: u64) -> Result<()> {
+        if c.parity() != 0 {
+            Self::pin_parity(used, c, start, end)
+        } else {
+            used.push(Span { start, end })
+        }
+    }
+
+    fn pin_rst_and_mirrors(used: &mut List<Span>, d: &Disk) -> Result<()> {
+        if let Some(s) = &d.rst {
+            for r in s.physical.iter() {
+                let c = d.mapping(r.logical, 1)?;
+                if c.location(d, r.logical, r.copy).1 == r.start { continue; }
+                let index = c.stripe_index(r.logical, r.copy);
+                let base = c.stripes(d)[index].offset;
+                let mut off = r.start - base;
+                while off < r.end - base {
+                    let mut n = r.end - base - off;
+                    if c.groups() > 1 { n = n.min(STRIPE_LEN - off % STRIPE_LEN); }
+                    let start = c.reverse_stripe(index, off) + off % STRIPE_LEN;
+                    used.push(Span { start, end: start + n })?;
+                    off += n;
+                }
+            }
+        }
+        for c in d.chunks.iter() {
+            for (index, s) in c.stripes(d).iter().enumerate() {
+                for m in MIRRORS {
+                    if m >= s.offset && m - s.offset < c.physical_len() {
+                        let relative = m - s.offset;
+                        if c.parity() != 0 {
+                            let start = c.start + relative / STRIPE_LEN * c.groups() * STRIPE_LEN;
+                            used.push(Span { start, end: start + c.groups() * STRIPE_LEN })?;
+                            continue;
+                        }
+                        let start = c.reverse_stripe(index, relative);
+                        used.push(Span { start, end: (start + 65536).min(c.start + c.len) })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn new(d: &Disk, ext: &Tree) -> Result<Self> {
         let mut used = List::new();
         let mut previous = 0;
@@ -71,96 +115,22 @@ impl Allocator {
                 return Err(EIO);
             }
             let end = i.key.0.checked_add(len).ok_or(EIO)?;
-            let c = *d
-                .chunks
-                .iter()
-                .find(|c| c.start <= i.key.0 && end <= c.start + c.len)
-                .ok_or(EIO)?;
-            if previous > i.key.0 {
-                return Err(EIO);
-            }
+            let c = *d.chunks.iter().find(|c| c.start <= i.key.0 && end <= c.start + c.len).ok_or(EIO)?;
+            if previous > i.key.0 { return Err(EIO); }
             previous = end;
-            if c.flags & remap::REMAPPED != 0 {
-                continue;
-            }
-            if c.parity() != 0 {
-                Self::pin_parity(&mut used, c, i.key.0, end)?;
-            } else {
-                used.push(Span {
-                    start: i.key.0,
-                    end,
-                })?;
+            if c.flags & remap::REMAPPED == 0 {
+                Self::pin_span(&mut used, c, i.key.0, end)?;
             }
         }
         if let Some(remap) = &d.remap {
             for r in remap.destinations().iter() {
-                let c = *d.mapping_range(r.start, r.end - r.start)?;
-                if c.parity() != 0 {
-                    Self::pin_parity(&mut used, c, r.start, r.end)?;
-                } else {
-                    used.push(Span {
-                        start: r.start,
-                        end: r.end,
-                    })?;
-                }
+                Self::pin_span(&mut used, *d.mapping_range(r.start, r.end - r.start)?, r.start, r.end)?;
             }
-            // Remap-tree nodes have no extent items. The super's remap root
-            // holds them alive until the next generation is published.
             for b in remap.tree.blocks.iter() {
-                let c = *d.mapping(b.addr, d.node)?;
-                let end = b.addr + d.node as u64;
-                if c.parity() != 0 {
-                    Self::pin_parity(&mut used, c, b.addr, end)?;
-                } else {
-                    used.push(Span { start: b.addr, end })?;
-                }
+                Self::pin_span(&mut used, *d.mapping(b.addr, d.node)?, b.addr, b.addr + d.node as u64)?;
             }
         }
-        // A displaced replica can occupy the normal write location of a
-        // different logical extent. Pin those lanes until the next super.
-        if let Some(s) = &d.rst {
-            for r in s.physical.iter() {
-                let c = d.mapping(r.logical, 1)?;
-                if c.location(d, r.logical, r.copy).1 == r.start {
-                    continue;
-                }
-                let index = c.stripe_index(r.logical, r.copy);
-                let base = c.stripes(d)[index].offset;
-                let mut off = r.start - base;
-                while off < r.end - base {
-                    let mut n = r.end - base - off;
-                    if c.groups() > 1 {
-                        n = n.min(STRIPE_LEN - off % STRIPE_LEN);
-                    }
-                    let start = c.reverse_stripe(index, off) + off % STRIPE_LEN;
-                    used.push(Span { start, end: start + n })?;
-                    off += n;
-                }
-            }
-        }
-        // Btrfs excludes the entire stripe containing each super mirror.
-        for c in d.chunks.iter() {
-            for (index, s) in c.stripes(d).iter().enumerate() {
-                for m in MIRRORS {
-                    if m >= s.offset && m - s.offset < c.physical_len() {
-                        let relative = m - s.offset;
-                        if c.parity() != 0 {
-                            let start = c.start + relative / STRIPE_LEN * c.groups() * STRIPE_LEN;
-                            used.push(Span {
-                                start,
-                                end: start + c.groups() * STRIPE_LEN,
-                            })?;
-                            continue;
-                        }
-                        let start = c.reverse_stripe(index, relative);
-                        used.push(Span {
-                            start,
-                            end: (start + 65536).min(c.start + c.len),
-                        })?;
-                    }
-                }
-            }
-        }
+        Self::pin_rst_and_mirrors(&mut used, d)?;
         let mut allocator = Self {
             used,
             exhausted: None,
@@ -676,21 +646,8 @@ impl Transaction {
         }
     }
 
-    fn publish(&mut self, v: &mut Volume, overwrites: &[file::Overwrite]) -> Result<()> {
-        let d = &mut self.disk;
-        let gen = self.gen;
-        let t = &mut self.trees;
-        for (owner, blocks) in [
-            (1, &t.root.blocks),
-            (2, &v.t.ext.blocks),
-            (self.fsid, &t.fs.blocks),
-            (7, &t.cs.blocks),
-            (10, &t.free.blocks),
-        ] {
-            if self.write_fs || owner != self.fsid {
-                retire(&mut t.ext, owner, blocks)?;
-            }
-        }
+    fn publish_aux_trees(&mut self, v: &Volume) -> Result<(Option<Block>, Option<Plan>, Option<Plan>)> {
+        let (d, gen, t) = (&mut self.disk, self.gen, &mut self.trees);
         let mut chunk_root = None;
         if let Some((chunks, dev)) = &mut self.devices {
             for (id, tree, kind) in [(3, &mut *chunks, 2), (4, &mut *dev, 4)] {
@@ -704,21 +661,6 @@ impl Transaction {
             chunk_root = chunks.blocks.last().copied();
             update_root_item(&mut t.root, 4, dev, d.node, gen)?;
         }
-        let has_free = u64at(&d.sb, 180) & 1 != 0;
-        let globals = extent_v2::count(d, &t.root)?.max(1);
-        let root = Plan::new(&t.root, d.node)?;
-        let fs = Plan::new(&t.fs, d.node)?;
-        let mut cs = RootPlans::new(7, globals)?;
-        cs.replan(d, t.groups.as_ref(), &t.cs)?;
-        for (owner, tree, plan) in [(1, &mut t.root, &root), (self.fsid, &mut t.fs, &fs)] {
-            if owner == self.fsid && !self.write_fs {
-                continue;
-            }
-            tree.blocks = List::new();
-            assign(&mut self.alloc, d, &mut tree.blocks, plan, 4)?;
-            record(&mut t.ext, owner, &tree.blocks, gen, d, plan)?;
-        }
-        cs.allocate(&mut self.alloc, d, &mut t.ext, gen)?;
         if let Some(q) = &mut t.quota {
             if quota::simple(Some(q))? {
                 quota::account_simple(d, q, Some(&v.t), &t.ext, &t.root, gen, self.enforce_quota)?;
@@ -733,8 +675,6 @@ impl Transaction {
             plan.write(d, 8, q, &q.blocks, gen)?;
             update_root_item(&mut t.root, 8, q, d.node, gen)?;
         }
-        // Group counters have fixed width. Reserve their tree once before
-        // solving the extent and free-space trees that account for it.
         let group_plan = if let Some(groups) = &mut t.groups {
             retire(&mut t.ext, 11, &groups.blocks)?;
             groups.blocks = List::new();
@@ -743,9 +683,7 @@ impl Transaction {
             record(&mut t.ext, 11, &groups.blocks, gen, d, &plan)?;
             update_root_item(&mut t.root, 11, groups, d.node, gen)?;
             Some(plan)
-        } else {
-            None
-        };
+        } else { None };
         let remap_plan = if let Some(mut remap) = d.remap.take() {
             let plan = if remap.retire_unused(d, &t.ext)? {
                 let tree = &mut remap.tree;
@@ -757,44 +695,110 @@ impl Transaction {
                 }
                 remap.record_nodes(gen)?;
                 Some(plan)
-            } else {
-                None
-            };
+            } else { None };
             d.remap = Some(remap);
             plan
-        } else {
-            None
-        };
-        if let Some(c) = self.retired_zone {
-            let first = t.ext.items.partition_point(|i| i.key.0 < c.start);
-            if t.ext.items[first..].iter().take_while(|i| i.key.0 < c.start + c.len)
-                .any(|i| matches!(i.key.1, EXTENT | META))
-            {
-                return Err(EIO);
-            }
-        }
-        // Extent/free-space trees describe their own blocks. Solve the two
-        // sizes before writing either tree. Dropped reservations stay pinned
-        // for this transaction, so no tentative address is accidentally reused.
+        } else { None };
+        Ok((chunk_root, group_plan, remap_plan))
+    }
+
+    fn solve_extent_free(&mut self, globals: usize, has_free: bool) -> Result<(RootPlans, RootPlans, u64)> {
+        let (d, gen, t) = (&mut self.disk, self.gen, &mut self.trees);
         let mut ep = RootPlans::new(2, globals)?;
         let mut fp = RootPlans::new(10, if has_free { globals } else { 0 })?;
-        let mut settled = None;
         for _ in 0..16 {
             let used = account(d, &mut t.ext, t.groups.as_mut(), &mut t.free, has_free)?;
             let extent_fits = ep.replan(d, t.groups.as_ref(), &t.ext)?;
             let free_fits = fp.replan(d, t.groups.as_ref(), &t.free)?;
             if extent_fits && free_fits {
-                settled = Some(used);
-                break;
+                ep.refresh_first_keys(&mut t.ext, d)?;
+                fp.refresh_first_keys(&mut t.ext, d)?;
+                return Ok((ep, fp, used));
             }
             ep.unrecord(&mut t.ext)?;
             fp.unrecord(&mut t.ext)?;
             ep.allocate(&mut self.alloc, d, &mut t.ext, gen)?;
             fp.allocate(&mut self.alloc, d, &mut t.ext, gen)?;
         }
-        let used = settled.ok_or(-28)?;
-        ep.refresh_first_keys(&mut t.ext, d)?;
-        fp.refresh_first_keys(&mut t.ext, d)?;
+        Err(-28)
+    }
+
+    fn commit_super(
+        &mut self,
+        v: &mut Volume,
+        overwrites: &[file::Overwrite],
+        chunk_root: Option<Block>,
+        remap_updated: bool,
+        used: u64,
+        has_free: bool,
+    ) -> Result<()> {
+        let (d, gen, t) = (&mut self.disk, self.gen, &mut self.trees);
+        if d.has_native_zones() {
+            v.failed = true;
+            d.flush_zoned(&self.alloc.reusable_zones)?;
+        }
+        d.flush()?;
+        let newroot = t.root.blocks.last().ok_or(EIO)?;
+        let mut sb = Bytes::from_slice(&d.sb)?;
+        put64(&mut sb, 72, gen);
+        put64(&mut sb, 80, newroot.addr);
+        sb[198] = newroot.level;
+        if let Some(b) = chunk_root {
+            put64(&mut sb, 88, b.addr);
+            put64(&mut sb, 164, gen);
+            sb[199] = b.level;
+        }
+        if remap_updated {
+            d.remap.as_ref().ok_or(EIO)?.update_super(&mut sb, gen)?;
+        }
+        put64(&mut sb, 120, used);
+        if !has_free { put64(&mut sb, 555, u64::MAX); }
+        backup_roots(&mut sb, &t.root)?;
+        d.prepare_members(&v.d)?;
+        replace::prepare_switch(d, &v.d, &mut v.failed, &mut sb, v.pending_replace.is_some())?;
+        file::apply_overwrites(d, overwrites, &mut v.failed)?;
+        v.failed = true;
+        d.publish_super(&mut sb)?;
+        self.disk.sb = sb;
+        Ok(())
+    }
+
+    fn publish(&mut self, v: &mut Volume, overwrites: &[file::Overwrite]) -> Result<()> {
+        for (owner, blocks) in [
+            (1, &self.trees.root.blocks),
+            (2, &v.t.ext.blocks),
+            (self.fsid, &self.trees.fs.blocks),
+            (7, &self.trees.cs.blocks),
+            (10, &self.trees.free.blocks),
+        ] {
+            if self.write_fs || owner != self.fsid {
+                retire(&mut self.trees.ext, owner, blocks)?;
+            }
+        }
+        let has_free = u64at(&self.disk.sb, 180) & 1 != 0;
+        let globals = extent_v2::count(&self.disk, &self.trees.root)?.max(1);
+        let root = Plan::new(&self.trees.root, self.disk.node)?;
+        let fs = Plan::new(&self.trees.fs, self.disk.node)?;
+        let mut cs = RootPlans::new(7, globals)?;
+        cs.replan(&self.disk, self.trees.groups.as_ref(), &self.trees.cs)?;
+        for (owner, tree, plan) in [(1, &mut self.trees.root, &root), (self.fsid, &mut self.trees.fs, &fs)] {
+            if owner == self.fsid && !self.write_fs { continue; }
+            tree.blocks = List::new();
+            assign(&mut self.alloc, &self.disk, &mut tree.blocks, plan, 4)?;
+            record(&mut self.trees.ext, owner, &tree.blocks, self.gen, &self.disk, plan)?;
+        }
+        cs.allocate(&mut self.alloc, &self.disk, &mut self.trees.ext, self.gen)?;
+        let (chunk_root, group_plan, remap_plan) = self.publish_aux_trees(v)?;
+        if let Some(c) = self.retired_zone {
+            let first = self.trees.ext.items.partition_point(|i| i.key.0 < c.start);
+            if self.trees.ext.items[first..].iter().take_while(|i| i.key.0 < c.start + c.len)
+                .any(|i| matches!(i.key.1, EXTENT | META))
+            {
+                return Err(EIO);
+            }
+        }
+        let (ep, fp, used) = self.solve_extent_free(globals, has_free)?;
+        let (d, gen, t) = (&mut self.disk, self.gen, &mut self.trees);
         if self.write_fs {
             update_root_item(&mut t.root, self.fsid, &t.fs, d.node, gen)?;
             fs.write(d, self.fsid, &t.fs, &t.fs.blocks, gen)?;
@@ -810,43 +814,7 @@ impl Transaction {
             plan.write(d, remap::ROOT, tree, &tree.blocks, gen)?;
         }
         root.write(d, 1, &t.root, &t.root.blocks, gen)?;
-        if d.has_native_zones() {
-            // A command can advance a hardware write pointer before reporting
-            // an error. Remount and report it again before reserving space.
-            v.failed = true;
-            d.flush_zoned(&self.alloc.reusable_zones)?;
-        }
-        d.flush()?;
-        let newroot = t.root.blocks.last().ok_or(EIO)?;
-        let mut sb = Bytes::from_slice(&d.sb)?;
-        put64(&mut sb, 72, gen);
-        put64(&mut sb, 80, newroot.addr);
-        sb[198] = newroot.level;
-        if let Some(b) = chunk_root {
-            put64(&mut sb, 88, b.addr);
-            put64(&mut sb, 164, gen);
-            sb[199] = b.level;
-        }
-        if remap_plan.is_some() {
-            d.remap.as_ref().ok_or(EIO)?.update_super(&mut sb, gen)?;
-        }
-        put64(&mut sb, 120, used);
-        // Invalidate the legacy v1 free-space cache when its generation is
-        // stale. The v2 free-space tree above is transactionally current.
-        if !has_free {
-            put64(&mut sb, 555, u64::MAX);
-        }
-        // A failed super write/flush has an ambiguous outcome. Require a new
-        // mount before any more allocations can recycle blocks from either root.
-        backup_roots(&mut sb, &t.root)?;
-        d.prepare_members(&v.d)?;
-        replace::prepare_switch(d, &v.d, &mut v.failed, &mut sb, v.pending_replace.is_some())?;
-        // Allocation, qgroup checks and COW metadata I/O have all succeeded.
-        file::apply_overwrites(d, overwrites, &mut v.failed)?;
-        v.failed = true;
-        d.publish_super(&mut sb)?;
-        self.disk.sb = sb;
-        Ok(())
+        self.commit_super(v, overwrites, chunk_root, remap_plan.is_some(), used, has_free)
     }
 }
 

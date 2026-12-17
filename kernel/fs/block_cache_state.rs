@@ -969,8 +969,8 @@ pub extern "C" fn a20_bcache_evict_decide(
 /// # Safety
 /// `head`, `tail`, and `hash` are live members of one cache; the caller holds
 /// its global cache lock for the entire call.
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_evict_transaction(
+#[inline]
+unsafe fn a20_bcache_evict_transaction(
     head: *mut BcacheEntry,
     tail: *mut BcacheEntry,
     hash: *mut *mut BcacheEntry,
@@ -1552,8 +1552,8 @@ pub unsafe extern "C" fn a20_bcache_read_batch_transaction(
 ///
 /// # Safety
 /// The out pointers are writable.
-#[no_mangle]
-pub unsafe extern "C" fn a20_bcache_read_batch_plan(
+#[inline]
+unsafe fn a20_bcache_read_batch_plan(
     byte_off: u64,
     len: usize,
     page_size: u64,

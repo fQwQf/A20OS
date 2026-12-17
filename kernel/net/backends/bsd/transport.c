@@ -27,7 +27,7 @@
  * draining to EAGAIN or to this bound keeps a burst in one pass while still
  * yielding to other ready sockets. */
 #define BSD_RX_DRAIN 16
-#define BSD_RX_CHUNK 16384
+#define BSD_RX_CHUNK 32768
 
 typedef struct bsd_socket {
     net_socket_t *socket;
@@ -1056,104 +1056,130 @@ static void receive_errors(int index)
     }
 }
 
+static void fill_recv_meta(const net_socket_t *s,
+                           const a20_bsd_pktinfo_t *pinfo,
+                           net_recv_meta_t *meta)
+{
+    memset(meta, 0, sizeof(*meta));
+    meta->has_pktinfo = 1;
+    meta->pktinfo_family = pinfo->family;
+    uint32_t public_index = 0;
+    uint8_t local_ip[4] = {0, 0, 0, 0};
+    int mapped = pinfo->ifindex ?
+        a20_bsd_nic_public_ifindex(pinfo->ifindex, local_ip,
+                                   &public_index) : -ENODEV;
+    if (mapped != 0 && pinfo->ifindex) {
+        int index = a20_bsd_ifindex_to_public(pinfo->ifindex);
+        if (index > 0) public_index = index;
+    }
+    meta->pktinfo_ifindex = public_index;
+    if (pinfo->family == AF_INET) {
+        memcpy(meta->pktinfo.ipv4.destination, pinfo->address, 4);
+        if (mapped == 0)
+            memcpy(meta->pktinfo.ipv4.local, local_ip, 4);
+        else if (s->local_len >= 8)
+            memcpy(meta->pktinfo.ipv4.local, s->local + 4, 4);
+    } else {
+        memcpy(meta->pktinfo_addr, pinfo->address, 16);
+    }
+    if (pinfo->hoplimit) {
+        meta->has_hoplimit = 1;
+        meta->hoplimit = pinfo->hoplimit;
+    }
+    if (pinfo->has_tclass) {
+        meta->has_tclass = 1;
+        meta->tclass = pinfo->tclass;
+    }
+}
+
 static void receive_one(bsd_socket_t *state, uint64_t stream_ready)
 {
     net_socket_t *s = state->socket;
+    int woke = 0;
     for (unsigned i = 0; i < BSD_RX_DRAIN; ++i) {
         if (__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) || state->fd < 0 ||
-            __atomic_load_n(&state->connecting, __ATOMIC_ACQUIRE)) return;
+            __atomic_load_n(&state->connecting, __ATOMIC_ACQUIRE)) break;
         uint64_t flags = net_sock_lock(s);
         int full = s->closed || s->rx_count >= NET_MAX_QUEUE;
         net_sock_unlock(s, flags);
-        if (full) return;
+        if (full) break;
 
         uint8_t address[NET_SOCKADDR_MAX];
         size_t address_length = sizeof(address);
         size_t capacity = state->kind == BSD_KIND_TCP ? BSD_RX_CHUNK
                                                       : NET_MAX_PAYLOAD;
-        void *buffer = state->kind == BSD_KIND_TCP ? (void *)rx_stream
-                                                   : (void *)rx_datagram;
-        if (!buffer) return;
+        net_msg_t *pre = NULL;
+        uint8_t *pre_buf = NULL;
+        void *buffer = NULL;
+        if (state->kind == BSD_KIND_TCP && stream_ready > 0) {
+            if (stream_ready < capacity) capacity = (size_t)stream_ready;
+            pre = net_msg_alloc_buf(capacity, &pre_buf);
+            buffer = pre_buf ? (void *)pre_buf : (void *)rx_stream;
+        } else {
+            buffer = state->kind == BSD_KIND_TCP ? (void *)rx_stream
+                                                 : (void *)rx_datagram;
+        }
+        if (!buffer) break;
         a20_bsd_pktinfo_t pinfo;
         __atomic_add_fetch(&rx_probes, 1, __ATOMIC_RELAXED);
         int got = a20_bsd_port_socket_recv_meta(state->fd, buffer, capacity, 0,
                                                 address, &address_length,
                                                 &pinfo);
-        if (got == -EAGAIN) return;
+        if (got == -EAGAIN) {
+            if (pre) net_msg_free(pre);
+            break;
+        }
         if (got < 0) {
-            if (got == -ENOTCONN || got == -EINVAL) return;
+            if (pre) net_msg_free(pre);
+            if (got == -ENOTCONN || got == -EINVAL) break;
             flags = net_sock_lock(s);
             s->pending_error = -got;
             if (state->kind == BSD_KIND_TCP) s->peer_closed = 1;
             net_sock_unlock(s, flags);
-            wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
-            return;
+            woke = 1;
+            break;
         }
-        if (state->bound_if && pinfo.ifindex != state->bound_if)
+        if (state->bound_if && pinfo.ifindex != state->bound_if) {
+            if (pre) net_msg_free(pre);
             continue;
+        }
         if (got == 0) {
-            if (state->kind != BSD_KIND_TCP) return;
+            if (pre) net_msg_free(pre);
+            if (state->kind != BSD_KIND_TCP) break;
             flags = net_sock_lock(s);
             s->peer_closed = 1;
             net_sock_unlock(s, flags);
-            wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
-            return;
+            woke = 1;
+            break;
         }
         net_recv_meta_t meta;
-        memset(&meta, 0, sizeof(meta));
+        const net_recv_meta_t *meta_ptr = NULL;
         if (pinfo.valid) {
-            meta.has_pktinfo = 1;
-            meta.pktinfo_family = pinfo.family;
-            uint32_t public_index = 0;
-            uint8_t local_ip[4] = {0, 0, 0, 0};
-            int mapped = pinfo.ifindex ?
-                a20_bsd_nic_public_ifindex(pinfo.ifindex, local_ip,
-                                           &public_index) : -ENODEV;
-            if (mapped != 0 && pinfo.ifindex) {
-                int index = a20_bsd_ifindex_to_public(pinfo.ifindex);
-                if (index > 0) public_index = index;
-            }
-            meta.pktinfo_ifindex = public_index;
-            if (pinfo.family == AF_INET) {
-                memcpy(meta.pktinfo.ipv4.destination, pinfo.address, 4);
-                if (mapped == 0)
-                    memcpy(meta.pktinfo.ipv4.local, local_ip, 4);
-                else if (s->local_len >= 8)
-                    memcpy(meta.pktinfo.ipv4.local, s->local + 4, 4);
-            } else {
-                memcpy(meta.pktinfo_addr, pinfo.address, 16);
-            }
-            if (pinfo.hoplimit) {
-                meta.has_hoplimit = 1;
-                meta.hoplimit = pinfo.hoplimit;
-            }
-            if (pinfo.has_tclass) {
-                meta.has_tclass = 1;
-                meta.tclass = pinfo.tclass;
-            }
+            fill_recv_meta(s, &pinfo, &meta);
+            meta_ptr = &meta;
         }
         scope_to_public(address, address_length);
         flags = net_sock_lock(s);
         int queued = s->closed ? -ENOTCONN :
-            net_enqueue_msg_locked_meta(s, buffer, (size_t)got, address,
-                                        address_length, &meta);
+            pre ? net_enqueue_msg_prealloc_locked_meta(s, pre, (size_t)got,
+                                                       address, address_length,
+                                                       meta_ptr)
+                : net_enqueue_msg_locked_meta(s, buffer, (size_t)got, address,
+                                              address_length, meta_ptr);
         net_sock_unlock(s, flags);
         if (queued < 0) {
+            if (pre) net_msg_free(pre);
             __atomic_add_fetch(&rx_drops, 1, __ATOMIC_RELAXED);
-            return;
+            break;
         }
-        wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
-        /*
-         * Once this pass has consumed the readable TCP bytes reported by
-         * kqueue, its level-triggered filter reports any remaining data again.
-         * A zero hint keeps the old drain path for datagrams, EOF and sweeps.
-         */
+        woke = 1;
         if (stream_ready != 0) {
-            if ((uint64_t)got >= stream_ready)
-                return;
+            if ((uint64_t)got >= stream_ready) break;
             stream_ready -= (uint64_t)got;
         }
     }
+    if (woke)
+        wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
 }
 
 static void progress_socket(bsd_socket_t *state, int do_io,

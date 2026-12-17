@@ -206,6 +206,11 @@ descriptor 包含 DMA 地址、长度、flags 和 next。设备可读 descriptor
 
 VirtIO-SCSI data-in 的链顺序是 request -> response -> data-in；VirtualBox 会在首个 writable descriptor 处分割 outbound/inbound，因此不能把 data-in 放到 response 前。
 
+对于块与网络数据面，VirtIO 驱动按传输边界组织直接路径：
+
+- **VirtIO-Blk（`kernel/drivers/block/virtio_blk.c`）**：当调用者提供的内核 direct-map 缓冲经 `drv_dma_range_end()` 判定落在连续物理 RAM 区间内时，直接以该物理地址组装 DMA 描述符并完成 cache 同步，不经过有界 bounce 拷贝；不满足连续或地址掩码约束时使用受管 bounce 缓冲。
+- **VirtIO-Net（`kernel/drivers/net/virtio_net.c`）**：队列环容量为 2 的幂，描述符与环索引以位掩码（`& net->qmask`）计算，发送路径维护槽位扫描游标 `tx_hint` 并执行单次 TX 完成回收。
+
 ```c
 /* 构造一次请求：desc[0] 设备可读，desc[1] 设备可写 */
 static int submit_request(vq_t *vq, void *out, size_t out_len,

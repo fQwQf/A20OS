@@ -19,18 +19,9 @@ static int emit(a64_uefi_range_t *out, size_t capacity, size_t *count,
     out[(*count)++] = (a64_uefi_range_t){start, end - start};
     return 0;
 }
-int a64_uefi_memory_ranges(const void *blob, size_t available,
-                           uint64_t physical, uint64_t low, uint64_t high,
-                           uint64_t kernel_start, uint64_t kernel_end,
-                           a64_uefi_range_t *out, size_t capacity,
-                           size_t *count) {
-    if (!blob || !out || !count || ((uintptr_t)blob & 7) || (physical & 4095) ||
-        available < sizeof(a64_uefi_handoff_t) || low >= high ||
-        physical < low || physical >= high ||
-        A64_UEFI_HANDOFF_BYTES > high - physical)
-        return -EINVAL;
-    *count = 0;
-    const a64_uefi_handoff_t *h = blob;
+static int uefi_handoff_valid(const a64_uefi_handoff_t *h, size_t available,
+                              uint64_t physical, uint64_t low, uint64_t high,
+                              uint64_t kernel_start, uint64_t kernel_end) {
     if (h->magic != A64_UEFI_HANDOFF_MAGIC ||
         h->version != A64_UEFI_HANDOFF_VERSION ||
         (h->header_bytes != sizeof(*h) &&
@@ -42,29 +33,27 @@ int a64_uefi_memory_ranges(const void *blob, size_t available,
         h->descriptor_bytes > 256 || (h->descriptor_bytes & 7) ||
         !h->map_bytes || h->map_bytes > A64_UEFI_MAP_CAPACITY ||
         h->map_bytes % h->descriptor_bytes ||
-        h->map_bytes / h->descriptor_bytes > A64_UEFI_MAX_DESCRIPTORS ||
-        h->kernel_physical != kernel_start || kernel_start < low ||
+        h->map_bytes / h->descriptor_bytes > A64_UEFI_MAX_DESCRIPTORS)
+        return 0;
+    if (h->kernel_physical != kernel_start || kernel_start < low ||
         kernel_start >= high || (kernel_start & 4095) ||
         kernel_end <= kernel_start ||
         h->kernel_bytes < kernel_end - kernel_start ||
         h->kernel_bytes > high - kernel_start ||
         ((h->cmdline_physical == 0) != (h->cmdline_bytes == 0)))
-        return -EINVAL;
+        return 0;
     if (h->cmdline_physical &&
         (h->cmdline_physical != physical + A64_UEFI_CMDLINE_OFFSET ||
          h->cmdline_bytes > A64_UEFI_CMDLINE_CAPACITY ||
-         ((const uint8_t *)
-              blob)[A64_UEFI_CMDLINE_OFFSET + h->cmdline_bytes - 1] != 0))
-        return -EINVAL;
-    if (physical < kernel_start + h->kernel_bytes &&
-        kernel_start < physical + h->total_bytes)
-        return -EINVAL;
+         ((const uint8_t *)h)[A64_UEFI_CMDLINE_OFFSET + h->cmdline_bytes - 1] != 0))
+        return 0;
+    return !(physical < kernel_start + h->kernel_bytes &&
+             kernel_start < physical + h->total_bytes);
+}
 
-    /* Validate the entire descriptor set, including excluded firmware ranges.
-     * Sorting indices accepts legal unordered maps without changing the copy. */
-    uint16_t order[A64_UEFI_MAX_DESCRIPTORS];
-    size_t n = h->map_bytes / h->descriptor_bytes;
-    const uint8_t *map = (const uint8_t *)blob + h->map_offset;
+static int uefi_sort_and_verify(const a64_uefi_handoff_t *h, const uint8_t *map,
+                                size_t n, uint64_t physical,
+                                uint64_t kernel_start, uint16_t *order) {
     for (size_t i = 0; i < n; i++) {
         const a64_uefi_descriptor_t *d =
             (const void *)(map + i * h->descriptor_bytes);
@@ -100,8 +89,34 @@ int a64_uefi_memory_ranges(const void *blob, size_t available,
             handoff_covered < end)
             handoff_covered = end;
     }
-    if (kernel_covered < kernel_start + h->kernel_bytes ||
-        handoff_covered < physical + h->total_bytes)
+    return (kernel_covered < kernel_start + h->kernel_bytes ||
+            handoff_covered < physical + h->total_bytes)
+               ? -EINVAL
+               : 0;
+}
+
+int a64_uefi_memory_ranges(const void *blob, size_t available,
+                           uint64_t physical, uint64_t low, uint64_t high,
+                           uint64_t kernel_start, uint64_t kernel_end,
+                           a64_uefi_range_t *out, size_t capacity,
+                           size_t *count) {
+    if (!blob || !out || !count || ((uintptr_t)blob & 7) || (physical & 4095) ||
+        available < sizeof(a64_uefi_handoff_t) || low >= high ||
+        physical < low || physical >= high ||
+        A64_UEFI_HANDOFF_BYTES > high - physical)
+        return -EINVAL;
+    *count = 0;
+    const a64_uefi_handoff_t *h = blob;
+    if (!uefi_handoff_valid(h, available, physical, low, high,
+                            kernel_start, kernel_end))
+        return -EINVAL;
+
+    /* Validate the entire descriptor set, including excluded firmware ranges.
+     * Sorting indices accepts legal unordered maps without changing the copy. */
+    uint16_t order[A64_UEFI_MAX_DESCRIPTORS];
+    size_t n = h->map_bytes / h->descriptor_bytes;
+    const uint8_t *map = (const uint8_t *)blob + h->map_offset;
+    if (uefi_sort_and_verify(h, map, n, physical, kernel_start, order) < 0)
         return -EINVAL;
     for (size_t i = 0; i < n; i++) {
         const a64_uefi_descriptor_t *d =

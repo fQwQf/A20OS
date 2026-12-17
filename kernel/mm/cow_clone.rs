@@ -38,7 +38,6 @@ const EEXIST: i32 = -17;
 const EAGAIN: i32 = -11;
 const ENOMEM: i32 = -12;
 const ANON_BATCH_PAGES: usize = 64;
-const PAGE_SIZE: usize = 4096;
 
 const PFN_NONE: u32 = u32::MAX;
 
@@ -182,6 +181,7 @@ unsafe extern "C" {
         child: *mut c_void,
         start: usize,
         node: *mut c_void,
+        vma: *mut c_void,
         out: *mut AnonBatchPage,
         count: usize,
         shared: i32,
@@ -201,7 +201,7 @@ unsafe extern "C" {
  * succeeds.  A failed map leaves its own pin and every later pin here; the
  * already-mapped prefix belongs to the child and is reclaimed by mm_destroy. */
 struct AnonBatchGuard {
-    pages: [AnonBatchPage; ANON_BATCH_PAGES],
+    pages: [core::mem::MaybeUninit<AnonBatchPage>; ANON_BATCH_PAGES],
     count: usize,
     pinned: bool,
     transferred: usize,
@@ -215,7 +215,8 @@ impl Drop for AnonBatchGuard {
         let mut pfns = [0u32; ANON_BATCH_PAGES];
         let mut frame_count = 0usize;
         let mut frame_out = pfns.iter_mut();
-        for page in self.pages.iter().take(self.count).skip(self.transferred) {
+        for slot in self.pages.iter().take(self.count).skip(self.transferred) {
+            let page = unsafe { slot.assume_init_ref() };
             if page.kind == 2 {
                 unsafe { page_cache_put(page.pcp) };
             } else if page.kind == 1 {
@@ -241,6 +242,7 @@ pub unsafe extern "C" fn a20_cow_clone_anon_batch_rust(
     parent: *mut c_void,
     va: usize,
     node: *mut c_void,
+    vma: *mut c_void,
     count: usize,
     shared: i32,
 ) -> i32 {
@@ -249,18 +251,20 @@ pub unsafe extern "C" fn a20_cow_clone_anon_batch_rust(
         return 0;
     }
     let mut guard = AnonBatchGuard {
-        pages: [AnonBatchPage::default(); ANON_BATCH_PAGES],
+        pages: [const { core::mem::MaybeUninit::uninit() }; ANON_BATCH_PAGES],
         count,
         pinned: false,
         transferred: 0,
     };
+    let pages_ptr = guard.pages.as_mut_ptr() as *mut AnonBatchPage;
     let snapshot = unsafe {
         a20_cow_share_anon_batch_snapshot(
             parent,
             child,
             va,
             node,
-            guard.pages.as_mut_ptr(),
+            vma,
+            pages_ptr,
             count,
             shared,
         )
@@ -270,7 +274,9 @@ pub unsafe extern "C" fn a20_cow_clone_anon_batch_rust(
     }
     guard.pinned = true;
 
-    let mapped = guard.pages.iter().take(count).filter(|page| page.class != 0).count();
+    let mapped = guard.pages.iter().take(count)
+        .filter(|slot| unsafe { slot.assume_init_ref().class } != 0)
+        .count();
     if mapped == 0 {
         // Holes and recoverable file leaves own no child references. Avoid
         // allocating destination page tables for an entirely omitted window.
@@ -281,7 +287,7 @@ pub unsafe extern "C" fn a20_cow_clone_anon_batch_rust(
         a20_cow_map_child_anon_batch(
             child,
             va,
-            guard.pages.as_ptr(),
+            pages_ptr as *const AnonBatchPage,
             count,
             shared,
         )

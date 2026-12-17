@@ -151,39 +151,34 @@ static void pfa_hist_record(uint8_t op, uint64_t pfn, int order, uintptr_t ra)
 #endif
 }
 
-void pfa_hist_dump(void)
+static void pfa_hist_dump_range(const char *tag, unsigned start, unsigned n,
+                                int skip_zero)
 {
-    printf("[PFA HIST] wraps=%u pos=%u (oldest first)\n",
-           g_pfa_op_hist_wraps, g_pfa_op_hist_pos);
-    unsigned start = (g_pfa_op_hist_wraps || g_pfa_op_hist_pos >= 48)
-                     ? (g_pfa_op_hist_pos + PFA_OP_HIST_SZ - 48) % PFA_OP_HIST_SZ
-                     : 0;
-    for (unsigned i = 0; i < 48; i++) {
-        unsigned idx = (start + i) % PFA_OP_HIST_SZ;
-        const pfa_op_rec_t *r = &g_pfa_op_hist[idx];
-        if (r->pfn == 0 && r->order == 0 && r->op == 0 && idx != start)
+    printf("[%s] wraps=%u pos=%u (oldest first)\n",
+           tag, g_pfa_op_hist_wraps, g_pfa_op_hist_pos);
+    for (unsigned i = 0; i < n; i++) {
+        const pfa_op_rec_t *r = &g_pfa_op_hist[(start + i) % PFA_OP_HIST_SZ];
+        if (skip_zero && r->pfn == 0 && r->order == 0 && r->op == 0 &&
+            ((start + i) % PFA_OP_HIST_SZ) != start)
             continue;
-        printf("[PFA HIST %02u] %s pfn=%llu order=%u ra=%p\n",
-               i, r->op ? "FREE" : "ALLOC",
+        printf("[%s %03u] %s pfn=%llu order=%u ra=%p\n",
+               tag, i, r->op ? "FREE" : "ALLOC",
                (unsigned long long)r->pfn, r->order, (void *)r->ra);
     }
 }
 
-/* Full-history variant for the shutdown audit: the corruption typically
- * happened long before the audit runs, so the last-48 window misses it. */
+void pfa_hist_dump(void)
+{
+    unsigned start = (g_pfa_op_hist_wraps || g_pfa_op_hist_pos >= 48)
+                     ? (g_pfa_op_hist_pos + PFA_OP_HIST_SZ - 48) % PFA_OP_HIST_SZ : 0;
+    pfa_hist_dump_range("PFA HIST", start, 48, 1);
+}
+
 void pfa_hist_dump_all(void)
 {
-    printf("[PFA HISTALL] wraps=%u pos=%u (oldest first)\n",
-           g_pfa_op_hist_wraps, g_pfa_op_hist_pos);
     unsigned n = g_pfa_op_hist_wraps ? PFA_OP_HIST_SZ : g_pfa_op_hist_pos;
     unsigned start = g_pfa_op_hist_wraps ? g_pfa_op_hist_pos : 0;
-    for (unsigned i = 0; i < n; i++) {
-        unsigned idx = (start + i) % PFA_OP_HIST_SZ;
-        const pfa_op_rec_t *r = &g_pfa_op_hist[idx];
-        printf("[PFA HISTALL %03u] %s pfn=%llu order=%u ra=%p\n",
-               i, r->op ? "FREE" : "ALLOC",
-               (unsigned long long)r->pfn, r->order, (void *)r->ra);
-    }
+    pfa_hist_dump_range("PFA HISTALL", start, n, 0);
 }
 
 static const pfa_range_t *find_range_by_pa(paddr_t pa) {
@@ -318,20 +313,9 @@ static void pfa_seed_range(const pfa_range_t *range, pfn_t used_frames)
     }
 }
 
-static void fl_remove(pfn_t pfn, int order) {
-    frame_meta_t *m = meta_of(pfn);
-    PFA_FREEMAP_CLR(pfn);
-    /* Membership traps: a node that claims prev==NONE must be the list head,
-     * and claimed neighbors must link back.  Removing a node that fails these
-     * checks would silently decapitate or scramble the list (observed as
-     * later count-vs-walk mismatch and orphaned sub-chains at audit time).
-     *
-     * These three overlap with the link validation below, which is NOT gated
-     * because it gates the relink writes themselves: dropping it would turn a
-     * detectable corruption into a wild write through a bad pfn rather than a
-     * panic.  The traps cost a frame-trace dump and a 512-entry history dump
-     * on the way out, so they are diagnostics and follow the trace gate. */
 #if CONFIG_DEBUG_MM_TRACE
+static void fl_remove_audit_debug(pfn_t pfn, int order, const frame_meta_t *m)
+{
     if (m->prev == PFN_NONE && pfa.free_lists[order].head != pfn) {
         printf("[PFA CORRUPT] remove of non-head head-claimant: pfn=%lu "
                "order=%d head=%lu count=%lu next=%lu flags=0x%x ref=%u "
@@ -369,39 +353,38 @@ static void fl_remove(pfn_t pfn, int order) {
         pfa_hist_dump();
         panic("pfa: free-list next back-link mismatch");
     }
+}
+#endif
+
+static void fl_remove_check_neighbor(pfn_t pfn, pfn_t nbr, int order,
+                                     const char *which)
+{
+    if (pfn_valid(nbr) && pfa.meta[nbr].order == (uint8_t)order &&
+        pfa.meta[nbr].flags == FRAME_F_FREE)
+        return;
+    printf("[PFA CORRUPT] %s link: pfn=%lu order=%d %s=%lu order=%u flags=0x%x cpu=%u\n",
+           which, (unsigned long)pfn, order, which, (unsigned long)nbr,
+           pfn_valid(nbr) ? pfa.meta[nbr].order : 0u,
+           pfn_valid(nbr) ? pfa.meta[nbr].flags : 0u,
+           cpu_current_id());
+    pfa_hist_dump();
+    panic("pfa: corrupted free-list link");
+}
+
+static void fl_remove(pfn_t pfn, int order) {
+    frame_meta_t *m = meta_of(pfn);
+    PFA_FREEMAP_CLR(pfn);
+#if CONFIG_DEBUG_MM_TRACE
+    fl_remove_audit_debug(pfn, order, m);
 #endif
     if (m->prev != PFN_NONE) {
-        if (!pfn_valid(m->prev) || pfa.meta[m->prev].order != (uint8_t)order ||
-            pfa.meta[m->prev].flags != FRAME_F_FREE) {
-            printf("[PFA CORRUPT] prev link: pfn=%lu order=%d "
-                   "prev=%lu prev.order=%u prev.flags=0x%x cpu=%u\n",
-                   (unsigned long)pfn, order, (unsigned long)m->prev,
-                   pfn_valid(m->prev) ? pfa.meta[m->prev].order : 0u,
-                   pfn_valid(m->prev) ? pfa.meta[m->prev].flags : 0u,
-                   cpu_current_id());
-            pfa_hist_dump();
-            panic("pfa: corrupted prev link");
-        }
+        fl_remove_check_neighbor(pfn, m->prev, order, "prev");
         meta_of(m->prev)->next = m->next;
-    }
-    else
+    } else {
         pfa.free_lists[order].head = m->next;
+    }
     if (m->next != PFN_NONE) {
-        if (!pfn_valid(m->next) || pfa.meta[m->next].order != (uint8_t)order ||
-            pfa.meta[m->next].flags != FRAME_F_FREE) {
-            printf("[PFA CORRUPT] next link: pfn=%lu order=%d head=%lu count=%lu "
-                   "next=%lu next.order=%u next.flags=0x%x next.ref=%u cpu=%u\n",
-                   (unsigned long)pfn, order,
-                   (unsigned long)pfa.free_lists[order].head,
-                   (unsigned long)pfa.free_lists[order].count,
-                   (unsigned long)m->next,
-                   pfn_valid(m->next) ? pfa.meta[m->next].order : 0u,
-                   pfn_valid(m->next) ? pfa.meta[m->next].flags : 0u,
-                   pfn_valid(m->next) ? pfa.meta[m->next].refcount : 0u,
-                   cpu_current_id());
-            pfa_hist_dump();
-            panic("pfa: corrupted next link");
-        }
+        fl_remove_check_neighbor(pfn, m->next, order, "next");
         meta_of(m->next)->prev = m->prev;
     }
     m->prev = PFN_NONE;
@@ -710,117 +693,148 @@ static void pfa_lock_for_batch(void) {
     a20_perf_count(A20_PERF_MM_PFA_LOCK_ACQUIRES);
 }
 
-static void pfa_put_order0_local(pfn_t pfn) {
+static inline pfa_cpu_page_batch_t *pfa_local_batch(void) {
+    unsigned cpu = arch_current_cpu_id();
+    return &g_pfa_cpu_batches[cpu < CONFIG_NR_CPUS ? cpu : 0];
+}
+
+static void pfa_put_order0_batch_local(const pfn_t *pfns, size_t count) {
+    if (!count)
+        return;
     uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
     arch_local_irq_disable();
-    unsigned cpu = arch_current_cpu_id();
-    if (cpu >= CONFIG_NR_CPUS)
-        cpu = 0;
-    pfa_cpu_page_batch_t *batch = &g_pfa_cpu_batches[cpu];
-    if (batch->count < PFA_CPU_BATCH_CAP) {
-        batch->pages[batch->count++] = pfn;
-        if (irq_flags)
-            arch_local_irq_enable();
-        return;
+    pfa_cpu_page_batch_t *batch = pfa_local_batch();
+    for (size_t i = 0; i < count; i++) {
+        if (batch->count == PFA_CPU_BATCH_CAP) {
+            pfa_lock_for_batch();
+            pfa_cpu_batch_drain_locked(batch, PFA_CPU_BATCH_CAP / 2);
+            spin_unlock(&pfa.lock);
+        }
+        batch->pages[batch->count++] = pfns[i];
     }
-    pfa_lock_for_batch();
-    pfa_cpu_batch_drain_locked(batch, PFA_CPU_BATCH_CAP / 2);
-    batch->pages[batch->count++] = pfn;
-    spin_unlock(&pfa.lock);
     if (irq_flags)
         arch_local_irq_enable();
 }
 
-pfn_t pfa_alloc_flags(int order, int can_reclaim) {
-    if (order < 0 || order > MAX_ORDER) return PFN_NONE;
+static void pfa_put_order0_local(pfn_t pfn) {
+    pfa_put_order0_batch_local(&pfn, 1);
+}
 
-    if (order == 0) {
-        int retries = 0;
-        while (retries < 2) {
-            uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
-            arch_local_irq_disable();
-            unsigned cpu = arch_current_cpu_id();
-            if (cpu >= CONFIG_NR_CPUS)
-                cpu = 0;
-            pfa_cpu_page_batch_t *batch = &g_pfa_cpu_batches[cpu];
-            if (batch->count) {
-                pfn_t result = batch->pages[--batch->count];
-                if (pfa.meta[result].flags != FRAME_F_PCP ||
-                    __atomic_load_n(&pfa.meta[result].refcount, __ATOMIC_ACQUIRE) != 0 ||
-                    PFA_FREEMAP_TEST(result))
-                    panic("pfa: corrupted per-cpu batch entry on pop");
-                pfa.meta[result].order = 0;
-                pfa.meta[result].prev = PFN_NONE;
-                pfa.meta[result].next = PFN_NONE;
-                __atomic_store_n(&pfa.meta[result].refcount, 1, __ATOMIC_RELEASE);
-                __atomic_store_n(&pfa.meta[result].flags, FRAME_F_ALLOC,
-                                 __ATOMIC_RELEASE);
-                if (irq_flags)
-                    arch_local_irq_enable();
-                return result;
-            }
-
-            pfa_lock_for_batch();
-            pfn_t result = pfa_alloc_from_buddy(0);
-            if (result != PFN_NONE) {
-                uint16_t want = PFA_CPU_BATCH_REFILL - 1;
-                if (want > PFA_CPU_BATCH_CAP)
-                    want = PFA_CPU_BATCH_CAP;
-                while (batch->count < want) {
-                    pfn_t extra = pfa_alloc_from_buddy(0);
-                    if (extra == PFN_NONE)
-                        break;
-                    __atomic_store_n(&pfa.meta[extra].flags, FRAME_F_PCP, __ATOMIC_RELAXED);
-                    __atomic_store_n(&pfa.meta[extra].refcount, 0, __ATOMIC_RELEASE);
-                    batch->pages[batch->count++] = extra;
-                }
-            }
-            spin_unlock(&pfa.lock);
-            if (irq_flags)
-                arch_local_irq_enable();
-            if (result != PFN_NONE)
-                return result;
-
-            if (retries == 0 && can_reclaim && oom_try_reclaim()) {
-                retries++;
-                continue;
-            }
-            break;
+/* Refill `batch` up to `want` cached order-0 frames (plus return one live
+ * order-0 frame) under pfa.lock. When order-0 free list runs dry, claim a
+ * single power-of-two buddy chunk (up to 32 pages) instead of splitting and
+ * re-pushing one page at a time. */
+static pfn_t pfa_alloc_order0_refill_locked(pfa_cpu_page_batch_t *batch,
+                                            uint16_t want)
+{
+    pfn_t result = PFN_NONE;
+    if (pfa.free_lists[0].head != PFN_NONE) {
+        result = pfa_take_block(pfa.free_lists[0].head, 0, 0);
+        while (batch->count < want && pfa.free_lists[0].head != PFN_NONE) {
+            pfn_t extra = pfa_take_block(pfa.free_lists[0].head, 0, 0);
+            __atomic_store_n(&pfa.meta[extra].flags, FRAME_F_PCP, __ATOMIC_RELAXED);
+            __atomic_store_n(&pfa.meta[extra].refcount, 0, __ATOMIC_RELEASE);
+            batch->pages[batch->count++] = extra;
         }
-        return PFN_NONE;
+        if (batch->count >= want)
+            return result;
     }
 
-    int retries = 0;
-    while (retries < 2) {
+    uint16_t need = (uint16_t)((want - batch->count) + (result == PFN_NONE ? 1 : 0));
+    while (need > 0) {
+        int chunk_order = 0;
+        while (chunk_order < MAX_ORDER && chunk_order < 5 &&
+               (uint16_t)(1u << (chunk_order + 1)) <= need)
+            chunk_order++;
+        pfn_t blk = pfa_alloc_from_buddy(chunk_order);
+        if (blk == PFN_NONE && chunk_order > 0) {
+            chunk_order = 0;
+            blk = pfa_alloc_from_buddy(0);
+        }
+        if (blk == PFN_NONE)
+            break;
+        uint16_t n = (uint16_t)(1u << chunk_order);
+        pfa.meta[blk].order = 0;
+        uint16_t start = 0;
+        if (result == PFN_NONE) {
+            result = blk;
+            start = 1;
+        }
+        for (uint16_t j = start; j < n; j++) {
+            pfn_t p = blk + j;
+            __atomic_store_n(&pfa.meta[p].flags, FRAME_F_PCP, __ATOMIC_RELAXED);
+            __atomic_store_n(&pfa.meta[p].refcount, 0, __ATOMIC_RELEASE);
+            batch->pages[batch->count++] = p;
+        }
+        need -= n;
+    }
+    return result;
+}
+
+static pfn_t pfa_alloc_order0(int can_reclaim) {
+    for (int retries = 0; retries < 2; retries++) {
         uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
         arch_local_irq_disable();
-        unsigned cpu = arch_current_cpu_id();
-        if (cpu >= CONFIG_NR_CPUS)
-            cpu = 0;
-        pfa_lock_for_batch();
-        pfn_t result = pfa_alloc_from_buddy(order);
-        if (result == PFN_NONE) {
-            pfa_cpu_page_batch_t *batch = &g_pfa_cpu_batches[cpu];
-            if (batch->count) {
-                pfa_cpu_batch_drain_locked(batch, batch->count);
-                result = pfa_alloc_from_buddy(order);
-            }
+        pfa_cpu_page_batch_t *batch = pfa_local_batch();
+        if (batch->count) {
+            pfn_t result = batch->pages[--batch->count];
+            if (pfa.meta[result].flags != FRAME_F_PCP ||
+                __atomic_load_n(&pfa.meta[result].refcount, __ATOMIC_ACQUIRE) != 0 ||
+                PFA_FREEMAP_TEST(result))
+                panic("pfa: corrupted per-cpu batch entry on pop");
+            pfa.meta[result].order = 0;
+            pfa.meta[result].prev = PFN_NONE;
+            pfa.meta[result].next = PFN_NONE;
+            __atomic_store_n(&pfa.meta[result].refcount, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&pfa.meta[result].flags, FRAME_F_ALLOC,
+                             __ATOMIC_RELEASE);
+            if (irq_flags)
+                arch_local_irq_enable();
+            return result;
         }
+
+        pfa_lock_for_batch();
+        uint16_t want = PFA_CPU_BATCH_REFILL - 1;
+        if (want > PFA_CPU_BATCH_CAP)
+            want = PFA_CPU_BATCH_CAP;
+        pfn_t result = pfa_alloc_order0_refill_locked(batch, want);
         spin_unlock(&pfa.lock);
         if (irq_flags)
             arch_local_irq_enable();
         if (result != PFN_NONE)
             return result;
 
-        if (retries == 0) {
-            if (can_reclaim && oom_try_reclaim()) {
-                retries++;
-                continue;
-            }
-        }
+        if (retries == 0 && can_reclaim && oom_try_reclaim())
+            continue;
         break;
     }
+    return PFN_NONE;
+}
 
+pfn_t pfa_alloc_flags(int order, int can_reclaim) {
+    if (order < 0 || order > MAX_ORDER) return PFN_NONE;
+    if (order == 0)
+        return pfa_alloc_order0(can_reclaim);
+
+    for (int retries = 0; retries < 2; retries++) {
+        uint64_t irq_flags = arch_irqs_enabled() ? 1 : 0;
+        arch_local_irq_disable();
+        pfa_cpu_page_batch_t *batch = pfa_local_batch();
+        pfa_lock_for_batch();
+        pfn_t result = pfa_alloc_from_buddy(order);
+        if (result == PFN_NONE && batch->count) {
+            pfa_cpu_batch_drain_locked(batch, batch->count);
+            result = pfa_alloc_from_buddy(order);
+        }
+        spin_unlock(&pfa.lock);
+        if (irq_flags)
+            arch_local_irq_enable();
+        if (result != PFN_NONE)
+            return result;
+        if (retries == 0 && can_reclaim && oom_try_reclaim())
+            continue;
+        break;
+    }
     return PFN_NONE;
 }
 
@@ -1117,16 +1131,30 @@ void frame_put(pfn_t pfn) {
     spin_unlock_irqrestore(&pfa.lock, flags);
 }
 
+static void pfa_release_slow_batch(const pfn_t *slow, size_t slow_count)
+{
+    uint64_t flags = spin_lock_irqsave(&pfa.lock);
+    for (size_t j = 0; j < slow_count; j++) {
+        pfn_t sp = slow[j];
+        if (pfa.meta[sp].flags == FRAME_F_PCP || PFA_FREEMAP_TEST(sp))
+            panic("pfa: double free in frame_put_many");
+        int o = (int)pfa.meta[sp].order;
+        if (o >= 0 && o <= MAX_ORDER)
+            pfa_release_to_buddy_locked(sp, o);
+    }
+    spin_unlock_irqrestore(&pfa.lock, flags);
+}
+
 void frame_put_many(const pfn_t *pfns, size_t count) {
     if (!pfns || !count) return;
+    pfn_t local[64];
+    size_t local_count = 0;
     pfn_t slow[64];
     size_t slow_count = 0;
 
     for (size_t i = 0; i < count; i++) {
         pfn_t pfn = pfns[i];
-        if (!pfn_valid(pfn))
-            continue;
-        if (!frame_dec_to_zero(pfn))
+        if (!pfn_valid(pfn) || !frame_dec_to_zero(pfn))
             continue;
         frame_trace(pfn);
         uint8_t fl = FRAME_F_ALLOC;
@@ -1134,38 +1162,23 @@ void frame_put_many(const pfn_t *pfns, size_t count) {
             __atomic_compare_exchange_n(&pfa.meta[pfn].flags, &fl,
                                         FRAME_F_PCP, 0,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            pfa_put_order0_local(pfn);
+            local[local_count++] = pfn;
+            if (local_count == ARRAY_SIZE(local)) {
+                pfa_put_order0_batch_local(local, local_count);
+                local_count = 0;
+            }
         } else {
             slow[slow_count++] = pfn;
             if (slow_count == ARRAY_SIZE(slow)) {
-                uint64_t flags = spin_lock_irqsave(&pfa.lock);
-                for (size_t j = 0; j < slow_count; j++) {
-                    pfn_t sp = slow[j];
-                    if (pfa.meta[sp].flags == FRAME_F_PCP ||
-                        PFA_FREEMAP_TEST(sp))
-                        panic("pfa: double free in frame_put_many");
-                    int o = (int)pfa.meta[sp].order;
-                    if (o >= 0 && o <= MAX_ORDER)
-                        pfa_release_to_buddy_locked(sp, o);
-                }
-                spin_unlock_irqrestore(&pfa.lock, flags);
+                pfa_release_slow_batch(slow, slow_count);
                 slow_count = 0;
             }
         }
     }
-
-    if (slow_count) {
-        uint64_t flags = spin_lock_irqsave(&pfa.lock);
-        for (size_t j = 0; j < slow_count; j++) {
-            pfn_t sp = slow[j];
-            if (pfa.meta[sp].flags == FRAME_F_PCP || PFA_FREEMAP_TEST(sp))
-                panic("pfa: double free in frame_put_many");
-            int o = (int)pfa.meta[sp].order;
-            if (o >= 0 && o <= MAX_ORDER)
-                pfa_release_to_buddy_locked(sp, o);
-        }
-        spin_unlock_irqrestore(&pfa.lock, flags);
-    }
+    if (local_count)
+        pfa_put_order0_batch_local(local, local_count);
+    if (slow_count)
+        pfa_release_slow_batch(slow, slow_count);
 }
 
 /* pfa_t documents lock as protecting every mutable field above free_frames, so

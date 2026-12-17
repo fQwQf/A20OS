@@ -345,12 +345,168 @@ void trap_sp_corrupted_report(unsigned long bad_sp, unsigned long sstatus,
     panic("trap: corrupted kernel stack pointer");
 }
 
+static void trap_check_fault_storm(task_t *cur, trap_context_t *ctx,
+                                   reg_t code, vaddr_t sepc, vaddr_t stval) {
+    uint64_t now = timer_get_ticks();
+    if (!cur->fault_storm_count || cur->fault_storm_pc != sepc ||
+        cur->fault_storm_va != stval || cur->fault_storm_cause != code ||
+        now - cur->fault_storm_start > TICKS_PER_SEC) {
+        cur->fault_storm_pc = sepc;
+        cur->fault_storm_va = stval;
+        cur->fault_storm_cause = code;
+        cur->fault_storm_start = now;
+        cur->fault_storm_count = 1;
+        return;
+    }
+    if (++cur->fault_storm_count >= 4096) {
+        a20_perf_count(A20_PERF_TRAP_STORMS);
+        kerr("[TRAP-STORM] pid=%d pc=0x%lx va=0x%lx cause=%lu count=%u\n",
+             cur->pid, (unsigned long)sepc, (unsigned long)stval,
+             (unsigned long)code, cur->fault_storm_count);
+        arch_dump_trap_ring();
+        dump_trap_context(ctx);
+        dump_fault_pte(cur, stval);
+        dump_fault_pte(cur, sepc);
+        proc_exit_group(-SIGKILL);
+    }
+}
+
+static void trap_handle_user_page_fault(task_t *cur, trap_context_t *ctx,
+                                        reg_t code, vaddr_t sepc, vaddr_t stval) {
+    enum mm_fault_access access =
+        code == CAUSE_STORE_PAGE_FAULT ? MM_FAULT_ACCESS_WRITE :
+        code == CAUSE_INSN_PAGE_FAULT  ? MM_FAULT_ACCESS_EXEC :
+                                         MM_FAULT_ACCESS_READ;
+    int fault = handle_demand_fault_access(cur, stval, access);
+    if (fault == 0 || handle_present_page_fault(cur, stval, access) == 0 ||
+        signal_task_has_fatal(cur)) {
+        signal_deliver_user(ctx);
+        return;
+    }
+    if (fault == -EIO && deliver_user_sync_signal(ctx, SIGBUS, -SIGBUS, stval))
+        return;
+    if (user_sync_signal_is_handled(cur, SIGSEGV) &&
+        deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
+        return;
+    printf("SIGSEGV: pid=%d code=%lu sepc=0x%lx stval=0x%lx abi=%d\n",
+           cur ? cur->pid : -1, (unsigned long)code,
+           (unsigned long)sepc, (unsigned long)stval,
+           cur ? (int)cur->abi_mode : -1);
+    if (arch_is_kernel_address((void *)stval))
+        printf("SIGSEGV: !!! user fault on KERNEL address stval=0x%lx (kernel page leak)\n",
+               (unsigned long)stval);
+    arch_dump_trap_ring();
+    uint32_t user_insn;
+    if (fetch_user_insn(cur, sepc, &user_insn))
+        kerr("  insn@sepc=0x%08x\n", user_insn);
+    dump_trap_context(ctx);
+    kerr("  [FAULT-VA] stval=0x%lx\n", (unsigned long)stval);
+    dump_fault_pte(cur, stval);
+    kerr("  [FAULT-PC] sepc=0x%lx\n", (unsigned long)sepc);
+    dump_fault_pte(cur, sepc);
+    if (TRAP_CTX_ARG0(ctx) != stval) {
+        kerr("  [FAULT-A0] a0=0x%lx\n", (unsigned long)TRAP_CTX_ARG0(ctx));
+        dump_fault_pte(cur, TRAP_CTX_ARG0(ctx));
+    }
+    if (TRAP_CTX_SP(ctx) != stval) {
+        kerr("  [FAULT-SP] sp=0x%lx\n", (unsigned long)TRAP_CTX_SP(ctx));
+        dump_fault_pte(cur, TRAP_CTX_SP(ctx));
+    }
+    if (TRAP_CTX_FP(ctx) && TRAP_CTX_FP(ctx) != stval) {
+        kerr("  [FAULT-FP] fp=0x%lx\n", (unsigned long)TRAP_CTX_FP(ctx));
+        dump_fault_pte(cur, TRAP_CTX_FP(ctx));
+    }
+    if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
+        return;
+    proc_exit_group(-SIGSEGV);
+}
+
+static void trap_handle_user_illegal_insn(task_t *cur, trap_context_t *ctx,
+                                          reg_t code, vaddr_t sepc, vaddr_t stval) {
+    if (arch_handle_user_exception(ctx, code, sepc, stval))
+        return;
+    uint32_t user_insn;
+    int have_user_insn = fetch_user_insn(cur, sepc, &user_insn);
+    printf("SIGILL: pid=%d sepc=0x%lx stval=0x%lx",
+           cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval);
+#ifdef CONFIG_TRAP_ESR_DIAG
+    printf(" esr=0x%lx ec=0x%lx", (unsigned long)arch_read_esr(),
+           (unsigned long)((arch_read_esr() >> 26) & 0x3fUL));
+#endif
+    if (have_user_insn)
+        printf(" insn=0x%08x", user_insn);
+    printf("\n");
+    dump_fault_pte(cur, sepc);
+    if (deliver_user_sync_signal(ctx, SIGILL, -SIGILL, sepc))
+        return;
+    kerr("User Illegal Instruction: pid=%d sepc=0x%lx stval=0x%lx\n",
+         cur ? cur->pid : -1, sepc, stval);
+    if (cur && cur->mm) {
+        mm_leaf_info_t leaf;
+        extern void frame_trace_dump_pfn(pfn_t pfn);
+        if (mm_query_leaf(cur->mm->pgdir, sepc & ~(PAGE_SIZE - 1), &leaf) == 0 && leaf.pa) {
+            uint32_t *content = (uint32_t *)(leaf.pa + PAGE_OFFSET);
+            kerr("  [CONTENT] sepc=0x%lx pa=0x%lx first=0x%08x\n",
+                 (unsigned long)sepc, (unsigned long)leaf.pa, (unsigned int)*content);
+            frame_trace_dump_pfn((pfn_t)(leaf.pa >> 12));
+        }
+    }
+    if (have_user_insn)
+        kerr("  insn@sepc=0x%08x\n", user_insn);
+    dump_trap_context(ctx);
+    proc_exit_group(-SIGILL);
+}
+
+static void trap_handle_user_other_exception(task_t *cur, trap_context_t *ctx,
+                                             reg_t scause, reg_t code,
+                                             vaddr_t sepc, vaddr_t stval) {
+    if (code == CAUSE_PAGE_MODIFICATION) {
+        task_t *c = proc_current();
+        if (handle_cow_fault(c, stval) == 0)
+            return;
+        if (c && c->mm && mm_mark_leaf_dirty_if_writable(c->mm->pgdir, stval) == 0)
+            return;
+        if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
+            return;
+        proc_exit_group(-SIGSEGV);
+    } else if (arch_is_user_page_permission_fault(code)) {
+        if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
+            return;
+        proc_exit_group(-SIGSEGV);
+    } else if (code == CAUSE_INSN_FAULT || code == CAUSE_LOAD_FAULT || code == CAUSE_STORE_FAULT) {
+        if (arch_handle_user_exception(ctx, code, sepc, stval))
+            return;
+        printf("ADE/ALE: pid=%d sepc=0x%lx stval=0x%lx code=%lu\n",
+               cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval, (unsigned long)code);
+        uint32_t user_insn;
+        if (fetch_user_insn(cur, sepc, &user_insn))
+            kerr("  insn@sepc=0x%08x\n", user_insn);
+        dump_fault_pte(cur, sepc);
+        dump_trap_context(ctx);
+        if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
+            return;
+        proc_exit_group(-SIGSEGV);
+    } else if (code == CAUSE_ILLEGAL_INSN) {
+        trap_handle_user_illegal_insn(cur, ctx, code, sepc, stval);
+    } else if (code == CAUSE_BREAKPOINT) {
+        printf("SIGTRAP: pid=%d sepc=0x%lx stval=0x%lx\n",
+               cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval);
+        arch_user_breakpoint(ctx);
+        if (deliver_user_sync_signal(ctx, SIGTRAP, -SIGTRAP, sepc))
+            return;
+        proc_exit_group(-SIGTRAP);
+    } else {
+        if (arch_handle_user_exception(ctx, code, sepc, stval))
+            return;
+        kerr("TRAP EXCEPTION: scause=0x%lx code=%lu sepc=0x%lx stval=0x%lx\n",
+             scause, code, sepc, stval);
+        proc_exit_group(-1);
+    }
+}
+
 static void user_trap_handler(trap_context_t *ctx) {
     ARCH_TRAP_FAST_RETURN_DISARM(ctx);
     reg_t scause = arch_read_cause();
-    /* arch_read_cause() re-reads the cause register; on LoongArch a pending
-     * interrupt bit can clear between the dispatch site's read and this one,
-     * and the arch declares that value harmless. */
     if (ARCH_TRAP_CAUSE_IS_SPURIOUS(scause))
         return;
     task_t *current = proc_current();
@@ -369,9 +525,8 @@ static void user_trap_handler(trap_context_t *ctx) {
         proc_check_exit_pending();
     } else {
         reg_t code = scause & CAUSE_CODE_MASK;
-        task_t *cur = current;
         if (code == CAUSE_ECALL_U) {
-            if (cur) cur->fault_storm_count = 0;
+            if (current) current->fault_storm_count = 0;
 #ifndef ARCH_TRAP_PRESERVES_ADDR_SPACE_TOKEN
             TRAP_CTX_KScratch0(ctx) = arch_read_addr_space_token();
 #endif
@@ -383,226 +538,30 @@ static void user_trap_handler(trap_context_t *ctx) {
             proc_check_exit_pending();
             return;
         }
-        /* stval has no syscall or interrupt semantics.  sepc is already in
-         * the saved frame.  Delay both until a synchronous non-ecall trap so
-         * successful syscalls avoid two emulated CSR reads under QEMU TCG. */
         vaddr_t stval = arch_read_tval();
         vaddr_t sepc = TRAP_CTX_EPC(ctx);
         int page_fault = code == CAUSE_LOAD_PAGE_FAULT ||
                          code == CAUSE_STORE_PAGE_FAULT ||
                          code == CAUSE_INSN_PAGE_FAULT ||
                          code == CAUSE_PAGE_MODIFICATION;
-        if (cur && page_fault) {
-            uint64_t now = timer_get_ticks();
-            /* A successful fix must let this instruction make progress.
-             * Age the streak so legitimate accessed-bit refaults over a long
-             * lifetime cannot be mistaken for one tight retry loop. */
-            if (!cur->fault_storm_count || cur->fault_storm_pc != sepc ||
-                cur->fault_storm_va != stval || cur->fault_storm_cause != code ||
-                now - cur->fault_storm_start > TICKS_PER_SEC) {
-                cur->fault_storm_pc = sepc;
-                cur->fault_storm_va = stval;
-                cur->fault_storm_cause = code;
-                cur->fault_storm_start = now;
-                cur->fault_storm_count = 1;
-            } else if (++cur->fault_storm_count >= 4096) {
-                a20_perf_count(A20_PERF_TRAP_STORMS);
-                kerr("[TRAP-STORM] pid=%d pc=0x%lx va=0x%lx cause=%lu count=%u\n",
-                     cur->pid, (unsigned long)sepc, (unsigned long)stval,
-                     (unsigned long)code, cur->fault_storm_count);
-                arch_dump_trap_ring();
-                dump_trap_context(ctx);
-                dump_fault_pte(cur, stval);
-                dump_fault_pte(cur, sepc);
-                /* Do not deliver a catchable signal that can restart the same
-                 * broken retry path. Other tasks must retain the CPU. */
-                proc_exit_group(-SIGKILL);
-            }
-        } else if (cur) {
-            cur->fault_storm_count = 0;
-        }
+        if (current && page_fault)
+            trap_check_fault_storm(current, ctx, code, sepc, stval);
+        else if (current)
+            current->fault_storm_count = 0;
 #ifdef CONFIG_TRAP_STORM_TEST
-        /* Test injection: report a fault at the designated address as repaired
-         * without changing its mapping, so the instruction refaults with no
-         * signal and no syscall in between.  That is the shape the detector
-         * above exists to catch, and it cannot be produced from userspace --
-         * every signal-delivery round trip is an rt_sigreturn ecall, which
-         * resets the streak.  Compiled in only for the TRAP_STORM_TEST build. */
-        if (cur && page_fault && stval == A20_TRAP_STORM_TEST_VA)
+        if (current && page_fault && stval == A20_TRAP_STORM_TEST_VA)
             return;
 #endif
 #ifndef ARCH_TRAP_PRESERVES_ADDR_SPACE_TOKEN
         TRAP_CTX_KScratch0(ctx) = arch_read_addr_space_token();
 #endif
-        if (code == CAUSE_LOAD_PAGE_FAULT || code == CAUSE_STORE_PAGE_FAULT || code == CAUSE_INSN_PAGE_FAULT) {
-            enum mm_fault_access access =
-                code == CAUSE_STORE_PAGE_FAULT ? MM_FAULT_ACCESS_WRITE :
-                code == CAUSE_INSN_PAGE_FAULT ? MM_FAULT_ACCESS_EXEC :
-                                                MM_FAULT_ACCESS_READ;
-            /* The MM dispatcher distinguishes missing mappings from
-             * present leaves. Resolve COW or dirty-bit faults only after
-             * finding a present leaf that needs write repair. */
-            int fault = handle_demand_fault_access(cur, stval, access);
-            if (fault == 0) {
-                signal_deliver_user(ctx);
-                return;
-            }
-            /*
-             * Demand paging may drop mm->lock for file I/O. Another thread can
-             * complete the same mapping between our first present-PTE check
-             * and a failed/redundant demand-fault attempt.
-             */
-            if (handle_present_page_fault(cur, stval, access) == 0) {
-                signal_deliver_user(ctx);
-                return;
-            }
-            /*
-             * A failing demand fault may itself have queued this task's death:
-             * a memory-limit charge failure fires the OOM kill before the
-             * fault path reports -ENOMEM.  A pending fatal signal must take
-             * precedence over a synthesized SIGSEGV so an OOM victim dies
-             * from its kill, mirroring Linux's fatal-signal-pending handling
-             * of VM_FAULT_OOM.
-             */
-            if (signal_task_has_fatal(cur)) {
-                signal_deliver_user(ctx);
-                return;
-            }
-            if (fault == -EIO && deliver_user_sync_signal(ctx, SIGBUS, -SIGBUS, stval))
-                return;
-            if (user_sync_signal_is_handled(cur, SIGSEGV)) {
-                if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
-                    return;
-            }
-            printf("SIGSEGV: pid=%d code=%lu sepc=0x%lx stval=0x%lx abi=%d\n",
-                  cur ? cur->pid : -1, (unsigned long)code,
-                  (unsigned long)sepc, (unsigned long)stval,
-                   cur ? (int)cur->abi_mode : -1);
-            if (arch_is_kernel_address((void *)stval))
-                printf("SIGSEGV: !!! user fault on KERNEL address stval=0x%lx (kernel page leak)\n",
-                       (unsigned long)stval);
-            arch_dump_trap_ring();
-            /* A repaired fault never needs to walk the instruction mapping. */
-            uint32_t user_insn;
-            if (fetch_user_insn(cur, sepc, &user_insn))
-                kerr("  insn@sepc=0x%08x\n", user_insn);
-            dump_trap_context(ctx);
-            kerr("  [FAULT-VA] stval=0x%lx\n", (unsigned long)stval);
-            dump_fault_pte(cur, stval);
-            kerr("  [FAULT-PC] sepc=0x%lx\n", (unsigned long)sepc);
-            dump_fault_pte(cur, sepc);
-            if (TRAP_CTX_ARG0(ctx) != stval) {
-                kerr("  [FAULT-A0] a0=0x%lx\n",
-                     (unsigned long)TRAP_CTX_ARG0(ctx));
-                dump_fault_pte(cur, TRAP_CTX_ARG0(ctx));
-            }
-            if (TRAP_CTX_SP(ctx) != stval) {
-                kerr("  [FAULT-SP] sp=0x%lx\n",
-                     (unsigned long)TRAP_CTX_SP(ctx));
-                dump_fault_pte(cur, TRAP_CTX_SP(ctx));
-            }
-            if (TRAP_CTX_FP(ctx) && TRAP_CTX_FP(ctx) != stval) {
-                kerr("  [FAULT-FP] fp=0x%lx\n",
-                     (unsigned long)TRAP_CTX_FP(ctx));
-                dump_fault_pte(cur, TRAP_CTX_FP(ctx));
-            }
-            if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
-                return;
-            proc_exit_group(-SIGSEGV);
-        } else if (code == CAUSE_PAGE_MODIFICATION) {
-            /*
-             * LoongArch PME: hardware write to a V=1, D=0 page.
-             * Two cases:
-             *   1. COW page: PTE_COW set, W/D cleared intentionally → allocate copy.
-             *   2. Clean tracking: page is writable but D was 0 (e.g. after
-             *      fork/exec page-table copy). Set D=1 and retry.
-             */
-            task_t *cur = proc_current();
-            if (handle_cow_fault(cur, stval) == 0) {
-                return;
-            }
-            /* Case 2: just set D=1 in the existing PTE if it's writable */
-            if (cur && cur->mm && mm_mark_leaf_dirty_if_writable(cur->mm->pgdir, stval) == 0)
-                return;
-            /*
-             * User programs may deliberately probe write protection and handle
-             * SIGSEGV, e.g. lmbench's protection-fault benchmark.  Do not dump
-             * every expected user fault to the serial console; default/unhandled
-             * signals are still reported by deliver_user_sync_signal().
-             */
-            if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
-                return;
-            proc_exit_group(-SIGSEGV);
-        } else if (arch_is_user_page_permission_fault(code)) {
-            /* LoongArch reports access-permission failures separately from
-             * invalid-page faults.  They are user protection violations and
-             * must be delivered as SIGSEGV rather than treated as an unknown
-             * kernel exception. */
-            if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
-                return;
-            proc_exit_group(-SIGSEGV);
-        } else if (code == CAUSE_INSN_FAULT || code == CAUSE_LOAD_FAULT || code == CAUSE_STORE_FAULT) {
-            if (arch_handle_user_exception(ctx, code, sepc, stval))
-                return;
-            printf("ADE/ALE: pid=%d sepc=0x%lx stval=0x%lx code=%lu\n",
-                  cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval, (unsigned long)code);
-            uint32_t user_insn;
-            if (fetch_user_insn(cur, sepc, &user_insn))
-                kerr("  insn@sepc=0x%08x\n", user_insn);
-            dump_fault_pte(cur, sepc);
-            dump_trap_context(ctx);
-            if (deliver_user_sync_signal(ctx, SIGSEGV, -SIGSEGV, stval))
-                return;
-            proc_exit_group(-SIGSEGV);
-        } else if (code == CAUSE_ILLEGAL_INSN) {
-            if (arch_handle_user_exception(ctx, code, sepc, stval))
-                return;
-            uint32_t user_insn;
-            int have_user_insn = fetch_user_insn(cur, sepc, &user_insn);
-            printf("SIGILL: pid=%d sepc=0x%lx stval=0x%lx",
-                  cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval);
-#ifdef CONFIG_TRAP_ESR_DIAG
-            printf(" esr=0x%lx ec=0x%lx", (unsigned long)arch_read_esr(),
-                   (unsigned long)((arch_read_esr() >> 26) & 0x3fUL));
-#endif
-            if (have_user_insn)
-                printf(" insn=0x%08x", user_insn);
-            printf("\n");
-            dump_fault_pte(cur, sepc);
-            if (deliver_user_sync_signal(ctx, SIGILL, -SIGILL, sepc))
-                return;
-            kerr("User Illegal Instruction: pid=%d sepc=0x%lx stval=0x%lx\n",
-                 cur ? cur->pid : -1, sepc, stval);
-            if (cur && cur->mm) {
-                mm_leaf_info_t leaf;
-                extern void frame_trace_dump_pfn(pfn_t pfn);
-                if (mm_query_leaf(cur->mm->pgdir, sepc & ~(PAGE_SIZE - 1),
-                                  &leaf) == 0 && leaf.pa) {
-                    uint32_t *content = (uint32_t *)(leaf.pa + PAGE_OFFSET);
-                    kerr("  [CONTENT] sepc=0x%lx pa=0x%lx first=0x%08x\n",
-                         (unsigned long)sepc, (unsigned long)leaf.pa,
-                         (unsigned int)*content);
-                    frame_trace_dump_pfn((pfn_t)(leaf.pa >> 12));
-                }
-            }
-            if (have_user_insn)
-                kerr("  insn@sepc=0x%08x\n", user_insn);
-            dump_trap_context(ctx);
-            proc_exit_group(-SIGILL);
-        } else if (code == CAUSE_BREAKPOINT) {
-            printf("SIGTRAP: pid=%d sepc=0x%lx stval=0x%lx\n",
-                  cur ? cur->pid : -1, (unsigned long)sepc, (unsigned long)stval);
-            arch_user_breakpoint(ctx);
-            if (deliver_user_sync_signal(ctx, SIGTRAP, -SIGTRAP, sepc))
-                return;
-            proc_exit_group(-SIGTRAP);
-        } else {
-            if (arch_handle_user_exception(ctx, code, sepc, stval))
-                return;
-            kerr("TRAP EXCEPTION: scause=0x%lx code=%lu sepc=0x%lx stval=0x%lx\n",
-                   scause, code, sepc, stval);
-            proc_exit_group(-1);
+        if (code == CAUSE_LOAD_PAGE_FAULT || code == CAUSE_STORE_PAGE_FAULT ||
+            code == CAUSE_INSN_PAGE_FAULT) {
+            trap_handle_user_page_fault(current, ctx, code, sepc, stval);
+            return;
         }
+        trap_handle_user_other_exception(current, ctx, scause, code, sepc, stval);
+        return;
     }
     proc_check_exit_pending();
     {

@@ -38,7 +38,8 @@ A20_NET_BACKEND_SRC := \
     $(KERNEL_DIR)/net/backends/lwip/lwip_concurrency.c \
     $(KERNEL_DIR)/net/backends/lwip/lwip_stack.c \
     $(KERNEL_DIR)/net/backends/lwip/net_lane.c \
-    $(KERNEL_DIR)/net/backends/lwip/socket_inet.c
+    $(KERNEL_DIR)/net/backends/lwip/socket_inet.c \
+    $(KERNEL_DIR)/net/backends/lwip/socket_inet_send.c
 endif
 ifeq ($(NET_STACK),bsd)
 A20_NET_BACKEND_SRC := \

@@ -202,6 +202,7 @@ typedef struct pt_meta {
     uint8_t           fork_file_clean; /* full L0 proof; invalidated on mutation */
     uint8_t           fork_file_clean_before_lock; /* holder-private snapshot */
     uint8_t           stale;        /* detached from parent; subtree poisoned */
+    uint8_t           has_anon_virt; /* 1 once any MM_ST_ANON_VIRT was marked */
     /* The status byte: 4 bits of class, 1 of COW, 3 of protection.  COW lives
      * HERE and nowhere else.  There used to be a second `cow[]` bitmap beside
      * it, written by mm_pt_set_cow() and read by nothing but the auditor --
@@ -610,6 +611,8 @@ void      mm_seg_put(mm_seg_t *s);
 
 /* Descriptor access.  table is a direct-mapped pointer to a page-table page. */
 pt_meta_t *mm_pt_meta(pte_t *table);
+mm_seg_t  *mm_pt_segtab_audit_entry(const pt_meta_t *m, int i, int k,
+                                    uint8_t *slot_out);
 static inline int mm_pt_meta_level(const pt_meta_t *m) { return m->level; }
 static inline int mm_pt_meta_stale(const pt_meta_t *m)  { return m->stale; }
 void mm_pt_meta_set_stale(pt_meta_t *m, int stale);

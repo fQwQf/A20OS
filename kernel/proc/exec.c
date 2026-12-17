@@ -368,10 +368,10 @@ static int exec_open_and_check(const char *path, kstat_t *st_out,
     /* The mount the opened file lives on decides noexec/nosuid.  Capture it
      * from the pinned vnode now: the path could be rebound before the file is
      * executed, and mount attributes must follow the inode, not the name. */
-    int mnt_flags = (vf->vnode && vf->vnode->mnt) ? vf->vnode->mnt->flags : 0;
-    vfs_put_file(vf);
-
+    vnode_t *vn = vf->vnode;
+    int mnt_flags = (vn && vn->mnt) ? vn->mnt->flags : 0;
     if (mnt_flags & VFS_MOUNT_NOEXEC) {
+        vfs_put_file(vf);
         vfs_close(fd);
         return -EACCES;
     }
@@ -379,16 +379,14 @@ static int exec_open_and_check(const char *path, kstat_t *st_out,
         *mnt_flags_out = mnt_flags;
 
     kstat_t st;
-    int sr = vfs_fstat(fd, &st);
+    int sr = vfs_vfile_stat(vf, &st);
     if (sr != 0) {
+        vfs_put_file(vf);
         vfs_close(fd);
         return sr < 0 ? sr : -EIO;
     }
-    if ((st.st_mode & S_IFMT) == S_IFDIR) {
-        vfs_close(fd);
-        return -EACCES;
-    }
     if ((st.st_mode & S_IFMT) != S_IFREG) {
+        vfs_put_file(vf);
         vfs_close(fd);
         return -EACCES;
     }
@@ -404,35 +402,29 @@ static int exec_open_and_check(const char *path, kstat_t *st_out,
                                    cur ? (uint32_t)cur->cred.fsgid : 0,
                                    X_OK);
     if (xr < 0) {
+        vfs_put_file(vf);
         vfs_close(fd);
         return xr;
     }
     /* O_RDONLY above asks Landlock for READ_FILE; executing the image is a
      * separate right and must be checked against the same canonical path and
      * the opened inode's hierarchy. */
-    vnode_t *ll_vn = NULL;
-    vfile_t *ll_vf = fdtable_get_current_file_ref(fd);
-    if (ll_vf) {
-        ll_vn = ll_vf->vnode;
-        if (ll_vn) vnode_get(ll_vn);
-        vfs_put_file(ll_vf);
-    }
-    int ll = landlock_check_object(resolved, ll_vn,
+    int ll = landlock_check_object(resolved, vn,
                                    LANDLOCK_ACCESS_FS_EXECUTE);
     if (ll < 0) {
-        vnode_put(ll_vn);
+        vfs_put_file(vf);
         vfs_close(fd);
         return ll;
     }
     if (fcaps_out) {
         /* Same open file description, after the type/exec checks.  A missing
          * or malformed attribute leaves valid == 0 and grants nothing. */
-        if (ll_vn)
-            (void)file_caps_read(ll_vn, fcaps_out);
+        if (vn)
+            (void)file_caps_read(vn, fcaps_out);
         else
             memset(fcaps_out, 0, sizeof(*fcaps_out));
     }
-    vnode_put(ll_vn);
+    vfs_put_file(vf);
     if (st_out)
         *st_out = st;
 
@@ -1458,6 +1450,7 @@ static int32_t exec_cb_alloc_mm(void *opaque, uint64_t *out)
     refcount_set(&m->refcount, 1);
     m->mmap = c->info->mmap;
     m->has_vdso = vdso_auxv_ehdr() != 0;
+    m->has_anon_virt = c->info->has_anon_virt;
 #ifdef CONFIG_NOMMU
     m->num_nommu_allocs = c->info->num_nommu_allocs;
     for (int i = 0; i < c->info->num_nommu_allocs && i < NOMMU_ALLOC_MAX; i++) {

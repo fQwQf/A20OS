@@ -57,8 +57,9 @@ static uint64_t g_file_lock_generation;
  * Guarded by g_file_lock_table_lock. */
 static unsigned g_file_lock_waiting;
 /* Protected by g_file_lock_table_lock, like every table mutation. Closing an
- * fd in the common empty-table case must not scan all 256 lock slots. */
+ * fd in the common empty-table case must not scan all lock slots. */
 static unsigned g_file_lock_used;
+static unsigned g_bsd_flock_used;
 /* One past the last occupied slot in each table, guarded by the table lock. */
 static int g_file_lock_limit;
 static int g_bsd_flock_limit;
@@ -558,6 +559,11 @@ void fs_locks_release_native(void *owner, vfile_t *file)
         fs_lock_wake_waiters();
 }
 
+bool fs_locks_has_active(void)
+{
+    return __atomic_load_n(&g_file_lock_used, __ATOMIC_ACQUIRE) != 0;
+}
+
 void fs_locks_release_process(int pid)
 {
     /* Linearize an empty release at this acquire load. A concurrent new
@@ -622,10 +628,17 @@ void fs_locks_release_process_file(vfile_t *vf, int pid)
 
 void fs_locks_release_file(vfile_t *vf, uintptr_t owner)
 {
+    if (!__atomic_load_n(&g_file_lock_used, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g_bsd_flock_used, __ATOMIC_ACQUIRE))
+        return;
     uintptr_t key = fs_lock_key(vf);
     task_t *cur = proc_current();
     int cur_pid = cur ? cur->pid : -1;
     uint64_t flags = spin_lock_irqsave(&g_file_lock_table_lock);
+    if (!g_file_lock_used && !g_bsd_flock_used) {
+        spin_unlock_irqrestore(&g_file_lock_table_lock, flags);
+        return;
+    }
     int changed = 0;
     for (int i = 0; i < g_file_lock_limit; i++) {
         if (g_file_locks[i].used &&
@@ -650,6 +663,7 @@ void fs_locks_release_file(vfile_t *vf, uintptr_t owner)
             g_bsd_flocks[i].key == key &&
             g_bsd_flocks[i].owner == vf) {
             g_bsd_flocks[i].used = 0;
+            __atomic_fetch_sub(&g_bsd_flock_used, 1, __ATOMIC_RELEASE);
             changed = 1;
         }
     }
@@ -679,6 +693,7 @@ int fs_flocks_apply(vfile_t *vf, int operation)
                 g_bsd_flocks[i].key == key &&
                 g_bsd_flocks[i].owner == vf) {
                 g_bsd_flocks[i].used = 0;
+                __atomic_fetch_sub(&g_bsd_flock_used, 1, __ATOMIC_RELEASE);
                 changed = 1;
             }
         }
@@ -727,6 +742,7 @@ retry:
     for (int i = 0; i < FS_FILE_LOCK_MAX; i++) {
         if (!g_bsd_flocks[i].used) {
             g_bsd_flocks[i].used = 1;
+            __atomic_fetch_add(&g_bsd_flock_used, 1, __ATOMIC_RELEASE);
             g_bsd_flocks[i].key = key;
             g_bsd_flocks[i].owner = vf;
             g_bsd_flocks[i].type = type;

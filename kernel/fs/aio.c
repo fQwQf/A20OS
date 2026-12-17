@@ -60,6 +60,7 @@ static aio_ctx_t g_aio[AIO_MAX_CONTEXTS];
 static aio_ctx_t *g_aio_hash[AIO_HASH_BUCKETS];
 static spinlock_t g_aio_table_lock = SPINLOCK_INIT;
 static uint64_t g_aio_next_id = 1;
+static uint32_t g_aio_active_count = 0;
 
 static unsigned aio_ctx_bucket(uint64_t ctx)
 {
@@ -91,6 +92,7 @@ static aio_event_kern_t *aio_ctx_release_locked(aio_ctx_t *c)
     aio_event_kern_t *events = c->events;
     c->used = 0;
     c->events = NULL;
+    __atomic_fetch_sub(&g_aio_active_count, 1, __ATOMIC_RELEASE);
     return events;
 }
 
@@ -211,6 +213,7 @@ int aio_context_create(struct mm_struct *mm, unsigned nr_events,
     wait_queue_init(&slot->writers);
     slot->events = ring;
     aio_ctx_link_locked(slot);
+    __atomic_fetch_add(&g_aio_active_count, 1, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_aio_table_lock, flags);
 
     *ctx_out = slot->ctx;
@@ -603,7 +606,7 @@ int aio_context_cancel(struct mm_struct *mm, uint64_t ctx, uint64_t obj,
 
 void aio_context_reap_mm(struct mm_struct *mm)
 {
-    if (!mm)
+    if (!mm || !__atomic_load_n(&g_aio_active_count, __ATOMIC_ACQUIRE))
         return;
     /* The owning mm is being destroyed, so no task can still be inside a
      * get/put on these contexts; free unconditionally. */

@@ -14,31 +14,18 @@ static uint32_t user_visible_mode(uint32_t mode) {
 }
 
 int64_t sys_mkdirat(int dirfd, const char *path, int mode) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp1 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp1 < 0) return prp1;
-    if (kpath[0] == '\0') return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), false);
     if (pr < 0) return pr;
     return vfs_mkdir(full, mode);
 }
 
 int64_t sys_unlinkat(int dirfd, const char *path, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp2 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp2 < 0) return prp2;
-    if (kpath[0] == '\0') return -ENOENT;
     if (flags & ~(AT_REMOVEDIR)) return -EINVAL;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), false);
     if (pr < 0) return pr;
-    int64_t ret;
-    if (flags & AT_REMOVEDIR) ret = vfs_rmdir(full);
-    else ret = vfs_unlink(full);
-    return ret;
+    return (flags & AT_REMOVEDIR) ? vfs_rmdir(full) : vfs_unlink(full);
 }
 
 int64_t sys_renameat(int olddir, const char *oldpath,
@@ -54,17 +41,10 @@ int64_t sys_renameat2(int olddir, const char *oldpath,
         return -EINVAL;
     if ((flags & RENAME_NOREPLACE) && (flags & RENAME_EXCHANGE))
         return -EINVAL;
-    if (!oldpath || !newpath) return -EFAULT;
-    char kold[MAX_PATH_LEN], knew[MAX_PATH_LEN];
-    long prp3 = user_path_strncpy(kold, oldpath, MAX_PATH_LEN);
-    if (prp3 < 0) return prp3;
-    long prp4 = user_path_strncpy(knew, newpath, MAX_PATH_LEN);
-    if (prp4 < 0) return prp4;
-    if (kold[0] == '\0' || knew[0] == '\0') return -ENOENT;
     char fold[MAX_PATH_LEN], fnew[MAX_PATH_LEN];
-    int pr = syscall_path_at(olddir, kold, fold, sizeof(fold));
+    int pr = syscall_user_path_at(olddir, oldpath, fold, sizeof(fold), false);
     if (pr < 0) return pr;
-    pr = syscall_path_at(newdir, knew, fnew, sizeof(fnew));
+    pr = syscall_user_path_at(newdir, newpath, fnew, sizeof(fnew), false);
     if (pr < 0) return pr;
     return vfs_rename_flags(fold, fnew, (unsigned int)flags);
 }
@@ -127,19 +107,13 @@ int64_t sys_fstat(int fd, void *st) {
 
 int64_t sys_fstatat(int dirfd, const char *path, void *st, int flags) {
     if (!path || !st) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp5 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp5 < 0) return prp5;
+    char full[MAX_PATH_LEN];
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), true);
+    if (pr < 0) return pr;
     kstat_t kst;
-    int r;
-    if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
-        r = vfs_fstat(dirfd, &kst);
-    } else {
-        char full[MAX_PATH_LEN];
-        int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
-        if (pr < 0) return pr;
-        r = vfs_fstatat(AT_FDCWD, full, &kst, flags);
-    }
+    int r = ((flags & AT_EMPTY_PATH) && full[0] == '\0')
+                ? vfs_fstat(dirfd, &kst)
+                : vfs_fstatat(AT_FDCWD, full, &kst, flags);
     if (r < 0) return r;
     arch_copy_kstat_to_user(st, &kst);
     return 0;
@@ -179,27 +153,16 @@ __attribute__((noinline)) int64_t sys_readlinkat(int dirfd, const char *path, ch
 }
 
 int64_t sys_faccessat(int dirfd, const char *path, int mode) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long copied = user_strncpy(kpath, path, MAX_PATH_LEN);
-    if (copied < 0) return -EFAULT;
-    if (copied >= MAX_PATH_LEN - 1) return -ENAMETOOLONG;
-    if (kpath[0] == '\0') return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), false);
     if (pr < 0) return pr;
     return vfs_faccessat(AT_FDCWD, full, mode);
 }
 
 int64_t sys_faccessat2(int dirfd, const char *path, int mode, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long copied = user_strncpy(kpath, path, MAX_PATH_LEN);
-    if (copied < 0) return -EFAULT;
-    if (copied >= MAX_PATH_LEN - 1) return -ENAMETOOLONG;
-    if (kpath[0] == '\0' && !(flags & AT_EMPTY_PATH)) return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full),
+                                  (flags & AT_EMPTY_PATH) != 0);
     if (pr < 0) return pr;
     return vfs_faccessat2(AT_FDCWD, full, mode, flags);
 }
@@ -214,19 +177,15 @@ int64_t sys_fchmod(int fd, int mode) {
 }
 
 int64_t sys_fchmodat(int dirfd, const char *path, int mode, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp7 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp7 < 0) return prp7;
-    if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
+    char full[MAX_PATH_LEN];
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full),
+                                  (flags & AT_EMPTY_PATH) != 0);
+    if (pr < 0) return pr;
+    if ((flags & AT_EMPTY_PATH) && full[0] == '\0') {
         int64_t gfd = fdtable_get_current(dirfd);
         if (gfd < 0) return gfd;
         return vfs_fchmod((int)gfd, mode);
     }
-    if (kpath[0] == '\0') return -ENOENT;
-    char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
-    if (pr < 0) return pr;
     return vfs_chmodat(AT_FDCWD, full, mode, flags);
 }
 
@@ -244,28 +203,20 @@ int64_t sys_fchown(int fd, int uid, int gid) {
 }
 
 int64_t sys_fchownat(int dirfd, const char *path, int uid, int gid, int flags) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long copied = user_strncpy(kpath, path, MAX_PATH_LEN);
-    if (copied < 0) return -EFAULT;
-    if (copied >= MAX_PATH_LEN - 1) return -ENAMETOOLONG;
-    if (kpath[0] == '\0' && !(flags & AT_EMPTY_PATH)) return -ENOENT;
-    if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
+    char full[MAX_PATH_LEN];
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full),
+                                  (flags & AT_EMPTY_PATH) != 0);
+    if (pr < 0) return pr;
+    if ((flags & AT_EMPTY_PATH) && full[0] == '\0') {
         int64_t gfd = fdtable_get_current(dirfd);
         if (gfd < 0) return gfd;
         vfile_t *vf = vfs_get_file_ref((int)gfd);
         if (!vf)
             return -EBADF;
-        if (!vf->vnode) {
-            vfs_put_file_ref((int)gfd, vf);
-            return -ENOENT;
-        }
+        int has_vnode = vf->vnode != NULL;
         vfs_put_file_ref((int)gfd, vf);
-        return vfs_fchown((int)gfd, uid, gid);
+        return has_vnode ? vfs_fchown((int)gfd, uid, gid) : -ENOENT;
     }
-    char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
-    if (pr < 0) return pr;
     return vfs_chownat(AT_FDCWD, full, uid, gid, flags);
 }
 
@@ -274,23 +225,19 @@ int64_t sys_statx(int dirfd, const char *path, int flags, unsigned mask, void *b
     if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_STATX_SYNC_TYPE))
         return -EINVAL;
     if (mask == 0) mask = STATX_BASIC_STATS;
-    char kpath[MAX_PATH_LEN];
-    long prp8 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp8 < 0) return prp8;
+    char full[MAX_PATH_LEN];
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), true);
+    if (pr < 0) return pr;
     kstat_t kst;
     vfs_stat_attrs_t attrs;
     int r;
 
-    /* LoongArch libc converts fstat(fd) → statx(fd,"",AT_EMPTY_PATH,…).
-     * An empty path with AT_EMPTY_PATH means "stat the fd itself". */
-    if ((flags & AT_EMPTY_PATH) && kpath[0] == '\0') {
+    /* LoongArch libc converts fstat(fd) → statx(fd,"",AT_EMPTY_PATH,…). */
+    if ((flags & AT_EMPTY_PATH) && full[0] == '\0') {
         int64_t gfd = fdtable_get_current(dirfd);
         if (gfd < 0) return gfd;
         r = vfs_fd_stat_attrs((int)gfd, &kst, &attrs);
     } else {
-        char full[MAX_PATH_LEN];
-        int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
-        if (pr < 0) return pr;
         r = vfs_path_stat_attrs(full, &kst, flags, &attrs);
     }
     if (r < 0) return r;
@@ -382,43 +329,28 @@ int64_t sys_getdents64(int fd, void *dirp, size_t count) {
 int64_t sys_linkat(int olddirfd, const char *oldpath,
                     int newdirfd, const char *newpath, int flags) {
     if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -EINVAL;
-    if (!oldpath || !newpath) return -EFAULT;
-    char kold[MAX_PATH_LEN], knew[MAX_PATH_LEN];
-    long prp9 = user_path_strncpy(kold, oldpath, MAX_PATH_LEN);
-    if (prp9 < 0) return prp9;
-    long prp10 = user_path_strncpy(knew, newpath, MAX_PATH_LEN);
-    if (prp10 < 0) return prp10;
     char fold[MAX_PATH_LEN], fnew[MAX_PATH_LEN];
-    int pr = syscall_path_at(olddirfd, kold, fold, sizeof(fold));
+    int pr = syscall_user_path_at(olddirfd, oldpath, fold, sizeof(fold), true);
     if (pr < 0) return pr;
-    pr = syscall_path_at(newdirfd, knew, fnew, sizeof(fnew));
+    pr = syscall_user_path_at(newdirfd, newpath, fnew, sizeof(fnew), true);
     if (pr < 0) return pr;
     return vfs_link(fold, fnew);
 }
 
 int64_t sys_symlinkat(const char *target, int newdirfd, const char *linkpath) {
     if (!target || !linkpath) return -EFAULT;
-    char ktarget[MAX_PATH_LEN], klink[MAX_PATH_LEN];
+    char ktarget[MAX_PATH_LEN], flink[MAX_PATH_LEN];
     long prp11 = user_path_strncpy(ktarget, target, MAX_PATH_LEN);
     if (prp11 < 0) return prp11;
-    long prp12 = user_path_strncpy(klink, linkpath, MAX_PATH_LEN);
-    if (prp12 < 0) return prp12;
-    if (klink[0] == '\0') return -ENOENT;
-    char flink[MAX_PATH_LEN];
-    int pr = syscall_path_at(newdirfd, klink, flink, sizeof(flink));
+    int pr = syscall_user_path_at(newdirfd, linkpath, flink, sizeof(flink), false);
     if (pr < 0) return pr;
     return vfs_symlink(ktarget, flink);
 }
 
 int64_t sys_statfs(const char *path, void *buf) {
     if (!path || !buf) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long copied = user_strncpy(kpath, path, MAX_PATH_LEN);
-    if (copied < 0) return -EFAULT;
-    if (copied >= MAX_PATH_LEN - 1) return -ENAMETOOLONG;
-    if (kpath[0] == '\0') return -ENOENT;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(AT_FDCWD, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(AT_FDCWD, path, full, sizeof(full), false);
     if (pr < 0) return pr;
     vnode_t *vn = vfs_resolve(full);
     if (!vn) return vfs_lookup_errno() ? vfs_lookup_errno() : -ENOENT;
@@ -462,11 +394,19 @@ static int64_t audit_umount_result(int64_t r, const char *target,
     return r;
 }
 
+static int sys_mount_target_path(const char *utarget, char out[MAX_PATH_LEN])
+{
+    int pr = syscall_user_path_at(AT_FDCWD, utarget, out, MAX_PATH_LEN, true);
+    if (pr < 0)
+        return pr;
+    task_t *t = proc_current();
+    const char *root = t && t->fs.root_path[0] ? t->fs.root_path : "/";
+    vfs_path_normalize_absolute_with_root(out, root);
+    return 0;
+}
+
 int64_t sys_mount(const char *src, const char *target,
                    const char *fstype, int flags, const char *data) {
-    /* Mounting is a host-global namespace operation.  The dispatcher below
-     * had no authority check at all, so any process could mount a filesystem
-     * (or remount an existing one) over any directory. */
     task_t *mt = proc_current();
     if (!mt || !proc_has_cap(mt, CAP_SYS_ADMIN)) {
         sec_audit_log(SEC_AUDIT_MOUNT, -EPERM, 0, 0);
@@ -476,63 +416,29 @@ int64_t sys_mount(const char *src, const char *target,
         sec_audit_log(SEC_AUDIT_MOUNT, -EFAULT, 0, 0);
         return -EFAULT;
     }
-    /* Keep only the mount attributes the VFS actually enforces.  Everything
-     * else (MS_BIND, MS_REMOUNT, MS_SILENT, ...) selects an operation or a
-     * policy this implementation does not have; letting those bits land in
-     * mount_t::flags would make them collide with future attribute bits. */
     flags &= VFS_MOUNT_ATTR_MASK;
     char ksrc[MAX_PATH_LEN] = {0}, ktarget[MAX_PATH_LEN] = {0}, kfstype[32] = {0};
     char kdata[256] = {0};
     if (src) {
         long prp13 = user_path_strncpy(ksrc, src, MAX_PATH_LEN);
-    if (prp13 < 0) return audit_mount_result(prp13, ktarget, kfstype);
-    } else {
-        ksrc[0] = '\0';
+        if (prp13 < 0) return audit_mount_result(prp13, ktarget, kfstype);
     }
-    long prp14 = user_path_strncpy(ktarget, target, MAX_PATH_LEN);
-    if (prp14 < 0) return audit_mount_result(prp14, ktarget, kfstype);
+    int tpr = sys_mount_target_path(target, ktarget);
+    if (tpr < 0) return audit_mount_result(tpr, ktarget, kfstype);
     if (user_strncpy(kfstype, fstype, 32) < 0)
         return audit_mount_result(-EFAULT, ktarget, kfstype);
-    if (data) {
-        if (user_strncpy(kdata, data, sizeof(kdata)) < 0)
-            return audit_mount_result(-EFAULT, ktarget, kfstype);
-    } else {
-        kdata[0] = '\0';
-    }
-    if (ktarget[0] != '/') {
-        char abs[MAX_PATH_LEN];
-        task_t *t = proc_current();
-        const char *cwd = t ? t->fs.cwd : "/";
-        if (strcmp(cwd, "/") == 0)
-            snprintf(abs, sizeof(abs), "/%s", ktarget);
-        else
-            snprintf(abs, sizeof(abs), "%s/%s", cwd, ktarget);
-        strncpy(ktarget, abs, sizeof(ktarget) - 1);
-        ktarget[sizeof(ktarget) - 1] = '\0';
-    }
-    vfs_path_normalize_absolute(ktarget);
-    /* Mount points are stored in the caller's mount namespace: apply the
-     * caller's chroot root, same as every other path syscall. */
-    {
-        char rooted[MAX_PATH_LEN];
-        int pr = syscall_path_at(AT_FDCWD, ktarget, rooted, sizeof(rooted));
-        if (pr < 0) return audit_mount_result(pr, ktarget, kfstype);
-        strncpy(ktarget, rooted, sizeof(ktarget) - 1);
-        ktarget[sizeof(ktarget) - 1] = '\0';
-    }
+    if (data && user_strncpy(kdata, data, sizeof(kdata)) < 0)
+        return audit_mount_result(-EFAULT, ktarget, kfstype);
     return audit_mount_result(
         vfs_mount(ksrc, ktarget, kfstype, flags, kdata), ktarget, kfstype);
 }
 
 int64_t sys_umount2(const char *target, int flags) {
-    /* Unmounting tears down a host-global object; no unprivileged caller may
-     * name one, regardless of where it sits in the mount tree. */
     task_t *ut = proc_current();
     if (!ut || !proc_has_cap(ut, CAP_SYS_ADMIN)) {
         sec_audit_log(SEC_AUDIT_UMOUNT, -EPERM, 0, 0);
         return -EPERM;
     }
-    /* The Linux MNT_* bits map straight onto the VFS flags. */
     if (flags & ~(VFS_UMOUNT_FORCE | VFS_UMOUNT_DETACH | VFS_UMOUNT_EXPIRE)) {
         sec_audit_log(SEC_AUDIT_UMOUNT, -EINVAL, 0, (uint64_t)(uint32_t)flags);
         return -EINVAL;
@@ -542,28 +448,8 @@ int64_t sys_umount2(const char *target, int flags) {
         return -EFAULT;
     }
     char ktarget[MAX_PATH_LEN] = {0};
-    long prp15 = user_path_strncpy(ktarget, target, MAX_PATH_LEN);
-    if (prp15 < 0) return audit_umount_result(prp15, ktarget, flags);
-    if (ktarget[0] != '/') {
-        char abs[MAX_PATH_LEN];
-        task_t *t = proc_current();
-        const char *cwd = t ? t->fs.cwd : "/";
-        if (strcmp(cwd, "/") == 0)
-            snprintf(abs, sizeof(abs), "/%s", ktarget);
-        else
-            snprintf(abs, sizeof(abs), "%s/%s", cwd, ktarget);
-        strncpy(ktarget, abs, sizeof(ktarget) - 1);
-        ktarget[sizeof(ktarget) - 1] = '\0';
-    }
-    vfs_path_normalize_absolute(ktarget);
-    /* See sys_mount: umount targets live in the caller's mount namespace. */
-    {
-        char rooted[MAX_PATH_LEN];
-        int pr = syscall_path_at(AT_FDCWD, ktarget, rooted, sizeof(rooted));
-        if (pr < 0) return audit_umount_result(pr, ktarget, flags);
-        strncpy(ktarget, rooted, sizeof(ktarget) - 1);
-        ktarget[sizeof(ktarget) - 1] = '\0';
-    }
+    int tpr = sys_mount_target_path(target, ktarget);
+    if (tpr < 0) return audit_umount_result(tpr, ktarget, flags);
     return audit_umount_result(vfs_umount_flags(ktarget, flags),
                                 ktarget, flags);
 }
@@ -580,23 +466,16 @@ int64_t sys_utimensat(int dirfd, const char *path, void *times, int flags) {
         int64_t gfd = fdtable_get_current(dirfd);
         return gfd < 0 ? gfd : vfs_futimens((int)gfd, ptimes);
     }
-    char kpath[MAX_PATH_LEN];
-    long prp16 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp16 < 0) return prp16;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(dirfd, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(dirfd, path, full, sizeof(full), true);
     if (pr < 0) return pr;
     return vfs_utimensat(AT_FDCWD, full, ptimes, flags);
 }
 
 /* utime(2): legacy struct utimbuf { time_t actime; time_t modtime; }. */
 int64_t sys_utime(const char *path, const void *times) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp17 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp17 < 0) return prp17;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(AT_FDCWD, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(AT_FDCWD, path, full, sizeof(full), true);
     if (pr < 0) return pr;
 
     uint64_t ktimes[4];
@@ -615,12 +494,8 @@ int64_t sys_utime(const char *path, const void *times) {
 
 /* utimes(2): legacy struct timeval times[2]. */
 int64_t sys_utimes(const char *path, const void *times) {
-    if (!path) return -EFAULT;
-    char kpath[MAX_PATH_LEN];
-    long prp18 = user_path_strncpy(kpath, path, MAX_PATH_LEN);
-    if (prp18 < 0) return prp18;
     char full[MAX_PATH_LEN];
-    int pr = syscall_path_at(AT_FDCWD, kpath, full, sizeof(full));
+    int pr = syscall_user_path_at(AT_FDCWD, path, full, sizeof(full), true);
     if (pr < 0) return pr;
 
     uint64_t ktimes[4];

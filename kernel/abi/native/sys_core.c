@@ -592,159 +592,248 @@ static int spawn_apply_credentials(task_t *caller, task_t *child,
     return 0;
 }
 
-int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
+static void spawn_free_vecs(char **argv_ks, int argc, char **envp_ks, int envc)
 {
-    a20_task_spawn_args_t *uargs = (a20_task_spawn_args_t *)(uintptr_t)A20_ARG(0);
-    a20_task_spawn_args_t kargs;
-    int validated = a20_spawn_copy_params(uargs, &kargs);
-    if (validated)
-        return validated;
+    if (argv_ks) { free_arg_vector(argv_ks, argc); kfree(argv_ks); }
+    if (envp_ks) { free_arg_vector(envp_ks, envc); kfree(envp_ks); }
+}
 
-    task_t *cur = proc_current();
-    struct a20_ht_internal *ht = task_get_a20_ht(cur);
-    if (!ht) return -A20_ERR_BAD_HANDLE;
+static void spawn_abort_child(struct a20_ht_internal *ht, a20_handle_t task_h,
+                              task_t *new_task)
+{
+    if (task_h != A20_HANDLE_NULL)
+        a20_handle_remove(ht, task_h);
+    proc_force_exit(new_task, 1);
+    proc_make_ready(new_task);
+    proc_put(new_task);
+}
 
-    uint32_t parent_integrity = a20_ht_get_integrity(ht);
-    uint32_t child_integrity = parent_integrity;
-    if (kargs.version >= 7 &&
-        (kargs.integrity_flags & A20_SPAWN_SET_INTEGRITY)) {
-        if (!proc_has_cap(cur, CAP_SYS_ADMIN) ||
-            kargs.integrity > A20_INTEGRITY_MAX)
-            return -A20_ERR_ACCESS;
-        child_integrity = kargs.integrity;
-    }
-
-    /* The supervisor fixes the child's clearance ceiling at creation.  It may
-     * only narrow its own bound, and it must still dominate the clearance the
-     * child inherits; otherwise the child would start outside its ceiling. */
-    uint32_t parent_clearance = a20_ht_get_clearance(ht);
-    uint32_t parent_ceiling = a20_ht_get_ceiling(ht);
-    uint32_t child_ceiling = parent_ceiling;
-    if (kargs.version >= 5 &&
-        (kargs.clearance_flags & A20_SPAWN_SET_CLEARANCE_CEILING))
-        child_ceiling = kargs.clearance_ceiling;
-    /* The child may narrow its creator's ceiling, never widen it. */
-    if (!mls_dominates(mls_level(parent_ceiling),
-                       mls_categories(parent_ceiling),
-                       mls_level(child_ceiling),
-                       mls_categories(child_ceiling)))
-        return -A20_ERR_ACCESS;
-    /* It must still be allowed to inherit the creator's clearance. */
-    if (!mls_dominates(mls_level(child_ceiling),
-                       mls_categories(child_ceiling),
-                       mls_level(parent_clearance),
-                       mls_categories(parent_clearance)))
-        return -A20_ERR_INVALID_ARGUMENT;
-
+static int64_t spawn_load_image(struct a20_ht_internal *ht, a20_handle_t image,
+                                elf_load_info_t *info)
+{
     a20_handle_entry_t img_entry;
-    int64_t r = a20_handle_lookup_ref_internal(ht, kargs.image, A20_OBJ_FILE,
+    int64_t r = a20_handle_lookup_ref_internal(ht, image, A20_OBJ_FILE,
                                                A20_RIGHT_READ | A20_RIGHT_EXEC,
                                                &img_entry);
     if (r < 0) return r;
-
     vfile_t *img_vf = (vfile_t *)img_entry.object;
     if (!img_vf) {
         a20_object_release(img_entry.object, img_entry.type);
         return -A20_ERR_BAD_HANDLE;
     }
-
     char path_buf[MAX_PATH_LEN];
     strncpy(path_buf, img_vf->path, MAX_PATH_LEN);
-
-    /* The ELF loader reads through an fd; publish the image vfile in this
-     * task's table for the duration of the load.  The install consumes the
-     * lookup reference. */
     int img_fd = fdtable_install_current_vfile(img_vf, 0);
     if (img_fd < 0) {
         a20_object_release(img_entry.object, img_entry.type);
         return -A20_ERR_BAD_HANDLE;
     }
-
-    elf_load_info_t info;
-    memset(&info, 0, sizeof(info));
-    r = elf_load(img_fd, path_buf, &info);
-    /* Closing the temporary fd releases the consumed lookup reference.
-     * The image handle and lazy ELF VMAs retain their own references. */
+    memset(info, 0, sizeof(*info));
+    r = elf_load(img_fd, path_buf, info);
     fdtable_close_current(img_fd);
-    /* fdtable_close_current already released the consumed lookup reference.
-     * The original image handle must remain usable for another spawn. */
-
     if (r < 0) return -A20_ERR_IO;
-    if (!info.is_native_abi) {
-        elf_load_info_discard(&info);
+    if (!info->is_native_abi) {
+        elf_load_info_discard(info);
         return -A20_ERR_NOT_SUPPORTED;
     }
+    return 0;
+}
 
-    /* Copy argv/envp strings into kernel buffers while the parent address
-     * space is still authoritative.  elf_setup_stack_a20() reads them with
-     * raw strlen()/memcpy(), so raw user pointers would fault. */
-    if (kargs.argc > MAX_ARG_STRINGS || kargs.envc > MAX_ARG_STRINGS) {
-        elf_load_info_discard(&info);
+static int64_t spawn_copy_vecs(const a20_task_spawn_args_t *kargs,
+                               char ***argv_out, int *argc_out,
+                               char ***envp_out, int *envc_out)
+{
+    if (kargs->argc > MAX_ARG_STRINGS || kargs->envc > MAX_ARG_STRINGS)
         return -A20_ERR_INVALID_ARGUMENT;
-    }
-
-    char **argv_ks = kcalloc((size_t)kargs.argc + 1, sizeof(char *));
-    char **envp_ks = kcalloc((size_t)kargs.envc + 1, sizeof(char *));
+    char **argv_ks = kcalloc((size_t)kargs->argc + 1, sizeof(char *));
+    char **envp_ks = kcalloc((size_t)kargs->envc + 1, sizeof(char *));
     if (!argv_ks || !envp_ks) {
-        if (argv_ks) kfree(argv_ks);
-        if (envp_ks) kfree(envp_ks);
-        elf_load_info_discard(&info);
+        kfree(argv_ks);
+        kfree(envp_ks);
         return -A20_ERR_NO_MEMORY;
     }
-
     int argc = 0, envc = 0;
-    if (kargs.argc > 0 && kargs.argv) {
-        argc = copy_arg_vector((char *const *)(uintptr_t)kargs.argv, argv_ks,
-                               (int)kargs.argc);
-        if (argc < 0 || argc != (int)kargs.argc) {
-            free_arg_vector(argv_ks, argc > 0 ? argc : 0);
-            kfree(argv_ks);
-            kfree(envp_ks);
-            elf_load_info_discard(&info);
+    if (kargs->argc > 0 && kargs->argv) {
+        argc = copy_arg_vector((char *const *)(uintptr_t)kargs->argv, argv_ks, (int)kargs->argc);
+        if (argc < 0 || argc != (int)kargs->argc) {
+            spawn_free_vecs(argv_ks, argc > 0 ? argc : 0, envp_ks, 0);
             return argc < 0 ? -A20_ERR_FAULT : -A20_ERR_INVALID_ARGUMENT;
         }
     }
-    if (kargs.envc > 0 && kargs.envp) {
-        envc = copy_arg_vector((char *const *)(uintptr_t)kargs.envp, envp_ks,
-                               (int)kargs.envc);
-        if (envc < 0 || envc != (int)kargs.envc) {
-            free_arg_vector(argv_ks, argc);
-            free_arg_vector(envp_ks, envc > 0 ? envc : 0);
-            kfree(argv_ks);
-            kfree(envp_ks);
-            elf_load_info_discard(&info);
+    if (kargs->envc > 0 && kargs->envp) {
+        envc = copy_arg_vector((char *const *)(uintptr_t)kargs->envp, envp_ks, (int)kargs->envc);
+        if (envc < 0 || envc != (int)kargs->envc) {
+            spawn_free_vecs(argv_ks, argc, envp_ks, envc > 0 ? envc : 0);
             return envc < 0 ? -A20_ERR_FAULT : -A20_ERR_INVALID_ARGUMENT;
         }
     }
+    *argv_out = argv_ks; *argc_out = argc;
+    *envp_out = envp_ks; *envc_out = envc;
+    return 0;
+}
+
+static a20_handle_t spawn_dup_dir(struct a20_ht_internal *ht,
+                                  struct a20_ht_internal *new_ht,
+                                  a20_handle_t h, a20_rights_t rights)
+{
+    a20_handle_entry_t entry;
+    if (h == A20_HANDLE_NULL ||
+        a20_handle_lookup_ref_internal(ht, h, A20_OBJ_DIRECTORY,
+                                       A20_RIGHT_READ | A20_RIGHT_STAT,
+                                       &entry) != A20_OK)
+        return A20_HANDLE_NULL;
+    a20_object_ref(entry.object, entry.type);
+    int64_t out = a20_handle_install(new_ht, entry.object, A20_OBJ_DIRECTORY, rights);
+    if (out < 0) a20_object_release(entry.object, entry.type);
+    a20_object_release(entry.object, entry.type);
+    return out < 0 ? A20_HANDLE_NULL : (a20_handle_t)out;
+}
+
+static int64_t spawn_inherit_handles(struct a20_ht_internal *ht,
+                                     struct a20_ht_internal *new_ht,
+                                     task_t *new_task,
+                                     const a20_task_spawn_args_t *kargs,
+                                     uint32_t child_integrity,
+                                     a20_handle_t *child_root_out,
+                                     a20_handle_t *child_cwd_out,
+                                     a20_handle_t child_stdio[3],
+                                     uint32_t *child_fd_limit_out)
+{
+    a20_handle_t root_h = spawn_dup_dir(ht, new_ht, kargs->root_dir,
+        A20_RIGHT_READ | A20_RIGHT_STAT | A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
+    a20_handle_t cwd_h = spawn_dup_dir(ht, new_ht, kargs->cwd_dir,
+        A20_RIGHT_READ | A20_RIGHT_STAT | A20_RIGHT_DUP);
+    if (cwd_h == A20_HANDLE_NULL) cwd_h = root_h;
+    *child_root_out = root_h;
+    *child_cwd_out = cwd_h;
+
+    a20_handle_t cwd_src = kargs->cwd_dir != A20_HANDLE_NULL ? kargs->cwd_dir : kargs->root_dir;
+    a20_handle_entry_t entry;
+    if (cwd_src != A20_HANDLE_NULL &&
+        a20_handle_lookup_ref_internal(ht, cwd_src, A20_OBJ_DIRECTORY,
+                                       A20_RIGHT_READ | A20_RIGHT_STAT, &entry) == A20_OK) {
+        vfile_t *vf = (vfile_t *)entry.object;
+        if (vf && vf->path[0]) {
+            strncpy(new_task->fs.cwd, vf->path, MAX_PATH_LEN - 1);
+            new_task->fs.cwd[MAX_PATH_LEN - 1] = '\0';
+        }
+        a20_object_release(entry.object, entry.type);
+    }
+
+    const a20_handle_t want_stdio[3] = {
+        kargs->stdin_handle, kargs->stdout_handle, kargs->stderr_handle
+    };
+    for (int i = 0; i < 3; i++) {
+        child_stdio[i] = A20_HANDLE_NULL;
+        a20_handle_entry_t src;
+        if (want_stdio[i] == A20_HANDLE_NULL ||
+            a20_handle_lookup_ref_internal(ht, want_stdio[i], A20_OBJ_INVALID,
+                                           A20_RIGHT_DUP, &src) < 0)
+            continue;
+        a20_object_ref(src.object, src.type);
+        int64_t sh = a20_handle_install(new_ht, src.object, src.type, src.rights);
+        a20_object_release(src.object, src.type);
+        if (sh < 0) a20_object_release(src.object, src.type);
+        else child_stdio[i] = (a20_handle_t)sh;
+    }
+
+    uint32_t fd_limit = 0;
+    if (kargs->handle_count > 0 && kargs->handles) {
+        uint32_t nh = kargs->handle_count > 64 ? 64 : kargs->handle_count;
+        a20_spawn_handle_t sh_buf[64];
+        if (copy_from_user(sh_buf, (void *)(uintptr_t)kargs->handles, nh * sizeof(*sh_buf)) < 0)
+            return -A20_ERR_FAULT;
+        for (uint32_t i = 0; i < nh; i++) {
+            a20_handle_entry_t src;
+            if (a20_handle_lookup_ref_internal(ht, sh_buf[i].handle, A20_OBJ_INVALID,
+                                               A20_RIGHT_DUP, &src) < 0)
+                continue;
+            a20_rights_t rights = sh_buf[i].rights ? (sh_buf[i].rights & src.rights) : src.rights;
+            if (!rights) { a20_object_release(src.object, src.type); continue; }
+            a20_object_ref(src.object, src.type);
+            int64_t child_h;
+            if (sh_buf[i].target_slot >= A20_NATIVE_FD_HANDLE_BASE &&
+                sh_buf[i].target_slot - A20_NATIVE_FD_HANDLE_BASE < 1024) {
+                child_h = a20_handle_install_at_temporal_class(
+                    new_ht, sh_buf[i].target_slot, src.object, src.type, rights,
+                    src.expiry_tick, src.remaining_ops, src.temporal_flags,
+                    src.security_label, src.security_categories);
+                if (child_h >= 0) {
+                    uint32_t fd = sh_buf[i].target_slot - A20_NATIVE_FD_HANDLE_BASE;
+                    if (fd + 1 > fd_limit) fd_limit = fd + 1;
+                }
+            } else {
+                child_h = a20_handle_install_temporal_class(
+                    new_ht, src.object, src.type, rights,
+                    src.expiry_tick, src.remaining_ops, src.temporal_flags,
+                    src.security_label, src.security_categories);
+            }
+            a20_object_release(src.object, src.type);
+            if (child_h < 0) { a20_object_release(src.object, src.type); continue; }
+            if (src.type == A20_OBJ_CHANNEL_ENDPOINT)
+                a20_channel_ep_raise_integrity((a20_channel_ep_t *)src.object, child_integrity);
+        }
+    }
+    *child_fd_limit_out = fd_limit;
+    return 0;
+}
+
+int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
+{
+    a20_task_spawn_args_t *uargs = (a20_task_spawn_args_t *)(uintptr_t)A20_ARG(0);
+    a20_task_spawn_args_t kargs;
+    int validated = a20_spawn_copy_params(uargs, &kargs);
+    if (validated) return validated;
+
+    task_t *cur = proc_current();
+    struct a20_ht_internal *ht = task_get_a20_ht(cur);
+    if (!ht) return -A20_ERR_BAD_HANDLE;
+
+    uint32_t child_integrity = a20_ht_get_integrity(ht);
+    if (kargs.version >= 7 && (kargs.integrity_flags & A20_SPAWN_SET_INTEGRITY)) {
+        if (!proc_has_cap(cur, CAP_SYS_ADMIN) || kargs.integrity > A20_INTEGRITY_MAX)
+            return -A20_ERR_ACCESS;
+        child_integrity = kargs.integrity;
+    }
+
+    uint32_t parent_clearance = a20_ht_get_clearance(ht);
+    uint32_t parent_ceiling = a20_ht_get_ceiling(ht);
+    uint32_t child_ceiling = (kargs.version >= 5 &&
+                              (kargs.clearance_flags & A20_SPAWN_SET_CLEARANCE_CEILING))
+                                 ? kargs.clearance_ceiling : parent_ceiling;
+    if (!mls_dominates(mls_level(parent_ceiling), mls_categories(parent_ceiling),
+                       mls_level(child_ceiling), mls_categories(child_ceiling)))
+        return -A20_ERR_ACCESS;
+    if (!mls_dominates(mls_level(child_ceiling), mls_categories(child_ceiling),
+                       mls_level(parent_clearance), mls_categories(parent_clearance)))
+        return -A20_ERR_INVALID_ARGUMENT;
+
+    elf_load_info_t info;
+    int64_t r = spawn_load_image(ht, kargs.image, &info);
+    if (r < 0) return r;
+
+    char **argv_ks = NULL, **envp_ks = NULL;
+    int argc = 0, envc = 0;
+    r = spawn_copy_vecs(&kargs, &argv_ks, &argc, &envp_ks, &envc);
+    if (r < 0) { elf_load_info_discard(&info); return r; }
 
     size_t total_vm = (size_t)(info.end_va - info.base);
     int new_pid = proc_alloc_user_image(info.entry, info.stack_top, info.pgdir,
-                                          info.mmap, info.brk,
-                                          info.stack_top, total_vm,
-                                          info.tls_tp
+                                        info.mmap, info.brk, info.stack_top,
+                                        total_vm, info.tls_tp
 #ifdef CONFIG_NOMMU
-                                          , info.nommu_allocs,
-                                          info.nommu_alloc_sizes,
-                                          info.nommu_alloc_types,
-                                          info.num_nommu_allocs
+                                        , info.nommu_allocs, info.nommu_alloc_sizes,
+                                        info.nommu_alloc_types, info.num_nommu_allocs
 #endif
-                                           , 1);
-
+                                        , 1);
     if (new_pid < 0) {
-        free_arg_vector(argv_ks, argc);
-        free_arg_vector(envp_ks, envc);
-        kfree(argv_ks);
-        kfree(envp_ks);
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
         elf_load_info_discard(&info);
         return -A20_ERR_NO_MEMORY;
     }
-
     task_t *new_task = proc_find_get(new_pid);
     if (!new_task) {
-        free_arg_vector(argv_ks, argc);
-        free_arg_vector(envp_ks, envc);
-        kfree(argv_ks);
-        kfree(envp_ks);
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
         return -A20_ERR_NO_MEMORY;
     }
 
@@ -757,229 +846,56 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
 
     struct a20_ht_internal *new_ht = a20_ht_create();
     if (!new_ht) {
-        free_arg_vector(argv_ks, argc);
-        free_arg_vector(envp_ks, envc);
-        kfree(argv_ks);
-        kfree(envp_ks);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
+        spawn_abort_child(ht, A20_HANDLE_NULL, new_task);
         return -A20_ERR_NO_MEMORY;
     }
     __atomic_store_n(&new_task->a20_ht, new_ht, __ATOMIC_RELEASE);
-    /* Fix the ceiling before installing the inherited clearance.  Both were
-     * validated above, so the child starts inside the supervisor's bound. */
-    a20_ht_set_ceiling(new_ht, mls_level(child_ceiling),
-                       mls_categories(child_ceiling));
+    a20_ht_set_ceiling(new_ht, mls_level(child_ceiling), mls_categories(child_ceiling));
     a20_ht_set_integrity(new_ht, child_integrity);
     new_task->policy.mls_ceiling = child_ceiling;
     new_task->policy.mls_ceiling_set = 1;
     if (a20_ht_set_clearance(new_ht, mls_level(parent_clearance),
                              mls_categories(parent_clearance)) < 0) {
-        free_arg_vector(argv_ks, argc);
-        free_arg_vector(envp_ks, envc);
-        kfree(argv_ks);
-        kfree(envp_ks);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
+        spawn_abort_child(ht, A20_HANDLE_NULL, new_task);
         return -A20_ERR_ACCESS;
     }
 
-    a20_handle_entry_t root_entry;
-    a20_handle_t child_root_h = A20_HANDLE_NULL;
-    if (a20_handle_lookup_ref_internal(ht, kargs.root_dir, A20_OBJ_DIRECTORY,
-                                       A20_RIGHT_READ | A20_RIGHT_STAT,
-                                       &root_entry) == A20_OK) {
-        a20_object_ref(root_entry.object, root_entry.type);
-        int64_t root_h = a20_handle_install(new_ht, root_entry.object,
-                                            A20_OBJ_DIRECTORY,
-                                            A20_RIGHT_READ | A20_RIGHT_STAT |
-                                            A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
-        if (root_h < 0)
-            a20_object_release(root_entry.object, root_entry.type);
-        else
-            child_root_h = (a20_handle_t)root_h;
-        a20_object_release(root_entry.object, root_entry.type);
-    }
-
-    /* cwd_dir: fall back to the root handle when absent or invalid */
-    a20_handle_t child_cwd_h = A20_HANDLE_NULL;
-    if (kargs.cwd_dir != A20_HANDLE_NULL &&
-        a20_handle_lookup_ref_internal(ht, kargs.cwd_dir, A20_OBJ_DIRECTORY,
-                                       A20_RIGHT_READ | A20_RIGHT_STAT,
-                                       &root_entry) == A20_OK) {
-        a20_object_ref(root_entry.object, root_entry.type);
-        int64_t cwd_h = a20_handle_install(new_ht, root_entry.object,
-                                           A20_OBJ_DIRECTORY,
-                                           A20_RIGHT_READ | A20_RIGHT_STAT |
-                                           A20_RIGHT_DUP);
-        if (cwd_h < 0)
-            a20_object_release(root_entry.object, root_entry.type);
-        else
-            child_cwd_h = (a20_handle_t)cwd_h;
-        a20_object_release(root_entry.object, root_entry.type);
-    }
-    if (child_cwd_h == A20_HANDLE_NULL)
-        child_cwd_h = child_root_h;
-
-    /* Keep the kernel's path-based filesystem view aligned with the cwd
-     * capability.  Native libc resolves most operations through the handle,
-     * but procfs, absolute path helpers, and getcwd still use task->fs.cwd. */
-    a20_handle_t cwd_source = kargs.cwd_dir != A20_HANDLE_NULL
-                                  ? kargs.cwd_dir : kargs.root_dir;
-    if (cwd_source != A20_HANDLE_NULL &&
-        a20_handle_lookup_ref_internal(ht, cwd_source, A20_OBJ_DIRECTORY,
-                                       A20_RIGHT_READ | A20_RIGHT_STAT,
-                                       &root_entry) == A20_OK) {
-        vfile_t *cwd_vf = (vfile_t *)root_entry.object;
-        if (cwd_vf && cwd_vf->path[0]) {
-            strncpy(new_task->fs.cwd, cwd_vf->path, MAX_PATH_LEN - 1);
-            new_task->fs.cwd[MAX_PATH_LEN - 1] = '\0';
-        }
-        a20_object_release(root_entry.object, root_entry.type);
-    }
-
-    /* v2: inherit stdio handles into the child's start_info slots */
-    a20_handle_t child_stdio[3] = { A20_HANDLE_NULL, A20_HANDLE_NULL,
-                                    A20_HANDLE_NULL };
-    const a20_handle_t want_stdio[3] = { kargs.stdin_handle,
-                                         kargs.stdout_handle,
-                                         kargs.stderr_handle };
-    for (int i = 0; i < 3; i++) {
-        if (want_stdio[i] == A20_HANDLE_NULL)
-            continue;
-        a20_handle_entry_t src;
-        if (a20_handle_lookup_ref_internal(ht, want_stdio[i], A20_OBJ_INVALID,
-                                           A20_RIGHT_DUP, &src) < 0)
-            continue;
-        a20_object_ref(src.object, src.type);
-        int64_t sh = a20_handle_install(new_ht, src.object, src.type,
-                                        src.rights);
-        a20_object_release(src.object, src.type);
-        if (sh < 0) {
-            a20_object_release(src.object, src.type);
-            continue;
-        }
-        child_stdio[i] = (a20_handle_t)sh;
-    }
-
-    /* ---- Transfer handle array from parent to child (spawn.md §3.4) ---- */
+    a20_handle_t child_root_h, child_cwd_h, child_stdio[3];
     uint32_t child_fd_limit = 0;
-    if (kargs.handle_count > 0 && kargs.handles) {
-        uint32_t nh = kargs.handle_count;
-        if (nh > 64) nh = 64;
-        a20_spawn_handle_t sh_buf[64];
-        if (copy_from_user(sh_buf, (void *)(uintptr_t)kargs.handles, nh * sizeof(a20_spawn_handle_t)) < 0) {
-            free_arg_vector(argv_ks, argc);
-            free_arg_vector(envp_ks, envc);
-            kfree(argv_ks);
-            kfree(envp_ks);
-            proc_force_exit(new_task, 1);
-            proc_make_ready(new_task);
-            proc_put(new_task);
-            return -A20_ERR_FAULT;
-        }
-        for (uint32_t i = 0; i < nh; i++) {
-            a20_spawn_handle_t *sh = &sh_buf[i];
-            /* Parent must have DUP right to transfer (rights.md §4.2) */
-            a20_handle_entry_t src;
-            int64_t lr = a20_handle_lookup_ref_internal(ht, sh->handle,
-                                                        A20_OBJ_INVALID,
-                                                        A20_RIGHT_DUP, &src);
-            if (lr < 0) continue;
-
-            /* Mask child rights to requested subset (never exceed source) */
-            a20_rights_t child_rights = sh->rights
-                                            ? sh->rights & src.rights
-                                            : src.rights;
-            if (child_rights == 0) {
-                a20_object_release(src.object, src.type);
-                continue;
-            }
-
-            /* Ref-count the underlying object for the child's new handle */
-            a20_object_ref(src.object, src.type);
-
-            int64_t child_h;
-            if (sh->target_slot >= A20_NATIVE_FD_HANDLE_BASE &&
-                sh->target_slot - A20_NATIVE_FD_HANDLE_BASE < 1024) {
-                child_h = a20_handle_install_at_temporal_class(
-                    new_ht, sh->target_slot, src.object, src.type,
-                    child_rights, src.expiry_tick, src.remaining_ops,
-                    src.temporal_flags, src.security_label,
-                    src.security_categories);
-                if (child_h >= 0) {
-                    uint32_t fd = sh->target_slot - A20_NATIVE_FD_HANDLE_BASE;
-                    if (fd + 1 > child_fd_limit)
-                        child_fd_limit = fd + 1;
-                }
-            } else {
-                child_h = a20_handle_install_temporal_class(
-                    new_ht, src.object, src.type, child_rights,
-                    src.expiry_tick, src.remaining_ops,
-                    src.temporal_flags, src.security_label,
-                    src.security_categories);
-            }
-            a20_object_release(src.object, src.type);
-            if (child_h < 0) {
-                a20_object_release(src.object, src.type);
-                continue;
-            }
-            if (src.type == A20_OBJ_CHANNEL_ENDPOINT)
-                a20_channel_ep_raise_integrity(
-                    (a20_channel_ep_t *)src.object, child_integrity);
-
-        }
+    r = spawn_inherit_handles(ht, new_ht, new_task, &kargs, child_integrity,
+                              &child_root_h, &child_cwd_h, child_stdio, &child_fd_limit);
+    if (r < 0) {
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
+        spawn_abort_child(ht, A20_HANDLE_NULL, new_task);
+        return r;
     }
 
-    int64_t child_self_h = a20_handle_install_task(
-        new_ht, new_task, A20_OBJ_TASK,
+    int64_t child_self_h = a20_handle_install_task(new_ht, new_task, A20_OBJ_TASK,
         A20_RIGHT_WAIT | A20_RIGHT_SIGNAL | A20_RIGHT_STAT | A20_RIGHT_CONTROL |
-            A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
-
-    int64_t task_h = a20_handle_install_task(
-        ht, new_task, A20_OBJ_TASK,
+        A20_RIGHT_DUP | A20_RIGHT_TRANSFER);
+    int64_t task_h = a20_handle_install_task(ht, new_task, A20_OBJ_TASK,
         A20_RIGHT_WAIT | A20_RIGHT_SIGNAL | A20_RIGHT_STAT | A20_RIGHT_CONTROL |
-            A20_RIGHT_DUP | A20_RIGHT_TRANSFER | A20_RIGHT_ADMIN |
-            A20_RIGHT_READ | A20_RIGHT_WRITE);
+        A20_RIGHT_DUP | A20_RIGHT_TRANSFER | A20_RIGHT_ADMIN |
+        A20_RIGHT_READ | A20_RIGHT_WRITE);
     if (task_h < 0) {
-        free_arg_vector(argv_ks, argc);
-        free_arg_vector(envp_ks, envc);
-        kfree(argv_ks);
-        kfree(envp_ks);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
+        spawn_abort_child(ht, A20_HANDLE_NULL, new_task);
         return task_h;
     }
-
     kargs.out_task = (a20_handle_t)task_h;
     if (a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0) {
-        free_arg_vector(argv_ks, argc);
-        free_arg_vector(envp_ks, envc);
-        kfree(argv_ks);
-        kfree(envp_ks);
-        a20_handle_remove(ht, (a20_handle_t)task_h);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
+        spawn_free_vecs(argv_ks, argc, envp_ks, envc);
+        spawn_abort_child(ht, (a20_handle_t)task_h, new_task);
         return -A20_ERR_FAULT;
     }
 
-    a20_handle_t child_self_task = (child_self_h >= 0) ? (a20_handle_t)child_self_h : 0;
+    a20_handle_t child_self_task = child_self_h >= 0 ? (a20_handle_t)child_self_h : 0;
+    extern int64_t a20_registry_install_client(struct a20_ht_internal *ht);
+    int64_t rh = a20_registry_install_client(new_ht);
+    a20_handle_t child_registry = rh >= 0 ? (a20_handle_t)rh : 0;
 
-    /* Well-known service registry client endpoint (M3). */
-    a20_handle_t child_registry = 0;
-    {
-        extern int64_t a20_registry_install_client(struct a20_ht_internal *ht);
-        int64_t rh = a20_registry_install_client(new_ht);
-        if (rh >= 0) child_registry = (a20_handle_t)rh;
-    }
-
-    /* The child starts with no Linux fd table.  Record the same handles in
-     * its task state so a later Native->Linux exec can rebuild fd 0/1/2
-     * without depending on residual descriptors. */
     new_task->a20_stdin_h = child_stdio[0];
     new_task->a20_stdout_h = child_stdio[1];
     new_task->a20_stderr_h = child_stdio[2];
@@ -993,16 +909,10 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
                                       &info, child_stdio[0], child_stdio[1],
                                       child_stdio[2], child_self_task,
                                       child_root_h, child_cwd_h,
-                                      child_fd_limit, child_registry, NULL, 0,
-                                      0);
-    free_arg_vector(argv_ks, argc);
-    free_arg_vector(envp_ks, envc);
-    kfree(argv_ks);
-    kfree(envp_ks);
+                                      child_fd_limit, child_registry, NULL, 0, 0);
+    spawn_free_vecs(argv_ks, argc, envp_ks, envc);
     if (sp == 0) {
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
+        spawn_abort_child(ht, A20_HANDLE_NULL, new_task);
         return -A20_ERR_NO_MEMORY;
     }
 
@@ -1012,34 +922,13 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
     TRAP_CTX_SP(trap) = sp;
     TRAP_CTX_SET_ARG0(trap, sp);
 
-    /* Apply the service-principal credentials last: every capability check on
-     * the spawn path above runs as the parent, and a rejected credential
-     * grant must not leave a runnable half-configured child. */
-    int cred_rc = spawn_apply_credentials(proc_current(), new_task, &kargs);
-    if (cred_rc < 0) {
-        a20_handle_remove(ht, (a20_handle_t)task_h);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
-        return cred_rc;
+    int rc = spawn_apply_credentials(cur, new_task, &kargs);
+    if (!rc) rc = spawn_apply_limits(cur, new_task, &kargs);
+    if (!rc) rc = spawn_apply_landlock(new_task, &kargs);
+    if (rc < 0) {
+        spawn_abort_child(ht, (a20_handle_t)task_h, new_task);
+        return rc;
     }
-    int limit_rc = spawn_apply_limits(proc_current(), new_task, &kargs);
-    if (limit_rc < 0) {
-        a20_handle_remove(ht, (a20_handle_t)task_h);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
-        return limit_rc;
-    }
-    int landlock_rc = spawn_apply_landlock(new_task, &kargs);
-    if (landlock_rc < 0) {
-        a20_handle_remove(ht, (a20_handle_t)task_h);
-        proc_force_exit(new_task, 1);
-        proc_make_ready(new_task);
-        proc_put(new_task);
-        return landlock_rc;
-    }
-
     proc_make_ready(new_task);
     proc_put(new_task);
     return task_h;

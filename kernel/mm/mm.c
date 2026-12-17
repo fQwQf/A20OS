@@ -484,17 +484,16 @@ int pt_map_cls(pt_root_t *pgdir, vaddr_t va, paddr_t pa, pte_t flags,
  * callers retain the batch's frame pins and account RSS only after success.  Empty
  * intermediate tables allocated by the one walk belong to that child and are
  * reclaimed by ordinary mm_destroy if preflight fails. */
-int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
-                      const struct a20_cow_anon_batch_page *pages,
-                      size_t nr, int shared)
+static int pt_map_anon_batch_validate(
+    pt_root_t *pgdir, vaddr_t start,
+    const struct a20_cow_anon_batch_page *pages, size_t nr, int shared,
+    int *first_out)
 {
     if (!pgdir || !pages || nr == 0 || nr > A20_COW_ANON_BATCH_PAGES ||
         (start & (PAGE_SIZE - 1)) || start >= USER_VA_LIMIT ||
         nr > ((uintptr_t)-1 - start) / PAGE_SIZE)
         return -EINVAL;
-
-    uintptr_t end = start + nr * PAGE_SIZE;
-    if (end > USER_VA_LIMIT)
+    if (start + nr * PAGE_SIZE > USER_VA_LIMIT)
         return -EINVAL;
 
     int first = arch_pt_vpn(start, 0);
@@ -502,13 +501,9 @@ int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
     if (first < 0 || entries <= 0 || first >= entries ||
         nr > (size_t)(entries - first))
         return -EINVAL;
-    /* The page indexes are contiguous and the run cannot wrap; matching each
-     * endpoint's upper indexes therefore proves the complete span stays in
-     * this same level-0 table on every paging geometry. */
     vaddr_t last = start + (nr - 1) * PAGE_SIZE;
     for (int level = 1; level <= ARCH_PT_ROOT_LEVEL; level++) {
-        int first_parent = arch_pt_vpn(start, level);
-        if (arch_pt_vpn(last, level) != first_parent)
+        if (arch_pt_vpn(last, level) != arch_pt_vpn(start, level))
             return -EINVAL;
     }
 
@@ -522,42 +517,45 @@ int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
         int shared_class = cls == MM_ST_ANON_SHARED || cls == MM_ST_FILE_SHARED ||
                            (shared && cls == MM_ST_VMO);
         if (!pfn_valid((pfn_t)pages[i].pfn) ||
-            (cls != MM_ST_ANON_MAPPED && cls != MM_ST_FILE_PRIVATE &&
-             !shared_class) ||
+            (cls != MM_ST_ANON_MAPPED && cls != MM_ST_FILE_PRIVATE && !shared_class) ||
             (!(pages[i].flags & PTE_U) && (pages[i].flags & (PTE_W | PTE_X))) ||
             (!shared && (pages[i].flags & PTE_W)))
             return -EINVAL;
     }
+    *first_out = first;
+    return 0;
+}
+
+int pt_map_anon_batch(pt_root_t *pgdir, vaddr_t start,
+                      const struct a20_cow_anon_batch_page *pages,
+                      size_t nr, int shared)
+{
+    int first = 0;
+    int vr = pt_map_anon_batch_validate(pgdir, start, pages, nr, shared, &first);
+    if (vr < 0)
+        return vr;
 
     pte_t *owner = NULL;
     pte_t *first_slot = pt_walk_with_owner(pgdir, start, 1, &owner);
     if (!first_slot || !owner)
         return -ENOMEM;
     pt_meta_t *meta = mm_pt_meta(owner);
-    if (!meta || mm_pt_meta_level(meta) != 0)
-        return -EINVAL;
-    if (first_slot != &owner[first])
+    if (!meta || mm_pt_meta_level(meta) != 0 || first_slot != &owner[first])
         return -EINVAL;
 
-    /* Check raw entries as well as decoded leaves so swap entries, huge
-     * leaves and nonzero invalid/reserved encodings all decline preflight. */
     for (size_t i = 0; i < nr; i++) {
         if (owner[first + (int)i] != 0)
             return -EEXIST;
     }
 
-    /* No operation below this point can fail.  The caller's frame references
-     * become child mapping references only after this entire function returns. */
     for (size_t i = 0; i < nr; i++) {
         if (!pages[i].class)
             continue;
         vaddr_t va = start + i * PAGE_SIZE;
-        /* PFNs index compact allocator metadata; a range base is required to
-         * recover the corresponding physical address. */
         paddr_t pa = pfn_to_phys((pfn_t)pages[i].pfn);
         pt_install_leaf_cls(owner, &owner[first + (int)i], va, pa,
-                            (pte_t)pages[i].flags,
-                            (uint8_t)pages[i].class, meta);
+                            (pte_t)pages[i].flags, (uint8_t)pages[i].class,
+                            meta);
         if (pages[i].pcp) {
             if (!meta->cache_owner) {
                 pfn_t owner_pfn = pfa_alloc_flags(0, 0);
@@ -879,38 +877,35 @@ int pt_unmap_leaf(mm_struct_t *mm, vaddr_t va, paddr_t *pa_out,
  * Everything the scalar path treats specially -- swap entries, huge leaves,
  * absent slots, absent upper subtrees -- ends the run and is left for the
  * caller's per-page fallback, so per-page semantics never change. */
-static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
-                             paddr_t *pa_out, void **owner_out, pfn_t *frames) {
-    if (!mm || !mm->pgdir || max_pages <= 0) return 0;
-    pt_root_t *pgdir = mm->pgdir;
-    pte_t *path[ARCH_PT_ROOT_LEVEL + 1];
-    int idx_path[ARCH_PT_ROOT_LEVEL + 1];
+static int pt_unmap_walk_l0(pt_root_t *pgdir, vaddr_t va,
+                            pte_t *path[ARCH_PT_ROOT_LEVEL + 1],
+                            int idx_path[ARCH_PT_ROOT_LEVEL + 1])
+{
     pte_t *table = pgdir;
-
     path[ARCH_PT_ROOT_LEVEL] = pgdir;
     for (int level = ARCH_PT_ROOT_LEVEL; level >= 0; level--) {
         int idx = arch_pt_vpn(va, level);
         idx_path[level] = idx;
-        pte_t *pte = &table[idx];
-        pte_t entry = *pte;
+        pte_t entry = table[idx];
 #ifdef CONFIG_SWAP
-        if (pte_is_swap(entry))
-            return 0;
+        if (pte_is_swap(entry)) return 0;
 #endif
-        if (!(entry & PTE_V))
-            return 0;
-        if (arch_pte_is_leaf(entry)) {
-            /* Only base-page runs; huge leaves fall back to the scalar path
-             * (free_vma_pages demotes straddlers there). */
-            if (level != 0)
-                return 0;
-            break;
-        }
-        if (level == 0)
-            return 0;
+        if (!(entry & PTE_V)) return 0;
+        if (arch_pte_is_leaf(entry)) return level == 0;
+        if (level == 0) return 0;
         table = arch_pte_to_ptr(entry);
         path[level - 1] = table;
     }
+    return 0;
+}
+
+static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
+                             paddr_t *pa_out, void **owner_out, pfn_t *frames) {
+    if (!mm || !mm->pgdir || max_pages <= 0) return 0;
+    pte_t *path[ARCH_PT_ROOT_LEVEL + 1];
+    int idx_path[ARCH_PT_ROOT_LEVEL + 1];
+    if (!pt_unmap_walk_l0(mm->pgdir, va, path, idx_path))
+        return 0;
 
     int entries = arch_pt_level_entries(0);
     int first = idx_path[0];
@@ -922,11 +917,9 @@ static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
         pte_t *pte = &path[0][first + i];
         pte_t entry = *pte;
 #ifdef CONFIG_SWAP
-        if (pte_is_swap(entry))
-            break;
+        if (pte_is_swap(entry)) break;
 #endif
-        if (!(entry & PTE_V) || !arch_pte_is_leaf(entry))
-            break;
+        if (!(entry & PTE_V) || !arch_pte_is_leaf(entry)) break;
         paddr_t pa = arch_pte_addr(entry);
         if (frames) {
             pfn_t pfn = phys_to_pfn(pa);
@@ -943,18 +936,12 @@ static int pt_unmap_base_run(struct mm_struct *mm, vaddr_t va, int max_pages,
         mm_pt_note_absent(path[0], 0, first + i);
     }
     mm_pt_node_unlock(path[0]);
-    if (!count)
-        return 0;
+    if (!count) return 0;
 
-    /* The run emptied its slots; cascade absent upper nodes exactly like the
-     * per-page path, once for the whole run. */
     for (int l = 0; l < ARCH_PT_ROOT_LEVEL; l++) {
-        pte_t *child = path[l];
-        pte_t *parent = path[l + 1];
-        if (!pt_try_detach_empty_child(mm, parent, l + 1, idx_path[l + 1],
-                                       child, l,
-                                       (l == 0) ? (first + count - 1)
-                                                : idx_path[l]))
+        if (!pt_try_detach_empty_child(mm, path[l + 1], l + 1, idx_path[l + 1],
+                                       path[l], l,
+                                       (l == 0) ? (first + count - 1) : idx_path[l]))
             break;
     }
     return count;
@@ -1065,93 +1052,87 @@ pte_t *pt_clone(pt_root_t *src_pgdir) {
     return pt_clone_level(src_pgdir, ARCH_PT_ROOT_LEVEL);
 }
 
+static void pt_destroy_leaf_entry(mm_struct_t *mm, pt_meta_t *meta, int i,
+                                  vaddr_t va, pte_t pte,
+                                  pfn_t put_batch[64], size_t *put_count)
+{
+    pfn_t pfn = phys_to_pfn(arch_pte_addr(pte));
+    if (mm && meta && MM_ST_GET_CLASS(meta->cls[i]) == MM_ST_VMO)
+        return;
+    page_cache_page_t *owner = meta && meta->cache_owner ? meta->cache_owner[i] : NULL;
+    if (owner) {
+        page_cache_put(owner);
+        return;
+    }
+    if (mm && frame_is_page_cache(pfn) &&
+        MM_ST_GET_CLASS(meta ? meta->cls[i] : 0) == MM_ST_FILE_PRIVATE) {
+        mm_seg_t *vma = mm->mmap;
+        while (vma && (va < vma->start || va >= vma->end))
+            vma = vma->next;
+        page_cache_page_t *page = mm_file_cache_mapping_get(vma, va, pfn);
+        if (page) {
+            page_cache_put(page);
+            page_cache_put(page);
+            return;
+        }
+    }
+    put_batch[(*put_count)++] = pfn;
+    if (*put_count == 64) {
+        frame_put_many(put_batch, *put_count);
+        *put_count = 0;
+    }
+}
+
 static void pt_destroy_user_recursive(mm_struct_t *mm, pte_t *table, int level,
                                       vaddr_t base) {
     if (!table) return;
     pt_meta_t *meta = mm_pt_meta(table);
     pfn_t put_batch[64];
     size_t put_count = 0;
-    /* Only user half (0..255) lives at root; kernel half is shared
-     * and must not be freed.  Lower levels may span all 512 entries. */
-    int limit = (level == ARCH_PT_ROOT_LEVEL) ?
-        ARCH_PT_USER_END : arch_pt_level_entries(level);
+    int limit = (level == ARCH_PT_ROOT_LEVEL)
+                    ? ARCH_PT_USER_END : arch_pt_level_entries(level);
+    size_t span = pt_level_size(level);
     for (int i = 0; i < limit; i++) {
+        if ((i & 3) == 0 && i + 4 <= limit &&
+            !(table[i] | table[i + 1] | table[i + 2] | table[i + 3])) {
+            i += 3;
+            continue;
+        }
         pte_t pte = table[i];
+        if (!pte)
+            continue;
 #ifdef CONFIG_SWAP
         if (pte_is_swap(pte)) {
-            if (put_count) {
-                frame_put_many(put_batch, put_count);
-                put_count = 0;
-            }
+            if (put_count) { frame_put_many(put_batch, put_count); put_count = 0; }
             swap_free(pte_to_swp_entry(pte));
             table[i] = 0;
             continue;
         }
 #endif
-        if (!(pte & PTE_V)) continue;
+        if (!(pte & PTE_V))
+            continue;
 
-        int is_leaf = arch_pte_is_leaf(pte);
-        vaddr_t va = base | ((vaddr_t)i * pt_level_size(level));
-
-        if (is_leaf) {
-            pfn_t pfn = phys_to_pfn(arch_pte_addr(pte));
-            if (mm && meta && MM_ST_GET_CLASS(meta->cls[i]) == MM_ST_VMO) {
-                /* Canonical VMO frames have no PTE-owned reference. The
-                 * retained VMAs release their backing after this root walk. */
-                table[i] = 0;
-                continue;
-            }
-            page_cache_page_t *owner = meta && meta->cache_owner
-                                           ? meta->cache_owner[i] : NULL;
-            if (owner) {
-                page_cache_put(owner);
-                table[i] = 0;
-                continue;
-            }
-            if (mm) {
-                if (MM_ST_GET_CLASS(meta ? meta->cls[i] : 0) ==
-                    MM_ST_FILE_PRIVATE) {
-                    mm_seg_t *vma = mm->mmap;
-                    while (vma && (va < vma->start || va >= vma->end))
-                        vma = vma->next;
-                    page_cache_page_t *page =
-                        mm_file_cache_mapping_get(vma, va, pfn);
-                    if (page) {
-                        page_cache_put(page);
-                        page_cache_put(page);
-                        table[i] = 0;
-                        continue;
-                    }
-                }
-            }
-            /* Ownership follows the user address range, including protected
-             * leaves whose user-access permission is temporarily cleared. */
-            put_batch[put_count++] = pfn;
+        vaddr_t va = base | ((vaddr_t)i * span);
+        if (arch_pte_is_leaf(pte)) {
+            pt_destroy_leaf_entry(mm, meta, i, va, pte, put_batch, &put_count);
             table[i] = 0;
-            if (put_count == 64) {
-                frame_put_many(put_batch, put_count);
-                put_count = 0;
-            }
-        } else {
-            if (put_count) {
-                frame_put_many(put_batch, put_count);
-                put_count = 0;
-            }
-            paddr_t next_pa = arch_pte_addr(pte);
-            pfn_t next_pfn = phys_to_pfn(next_pa);
-            if ((next_pa & (PAGE_SIZE - 1)) || !pfn_valid(next_pfn)) {
-                klog_event(KLOG_ERR, NULL,
-                           "[ERR] pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
-                           level, i, (unsigned long)pte, (unsigned long)next_pa);
-                table[i] = 0;
-                continue;
-            }
-            pte_t *next = arch_pte_to_ptr(pte);
-            pt_destroy_user_recursive(mm, next, level - 1, va);
-            pt_free_table(next, level - 1);
-            table[i] = 0;
-            mm_pt_note_absent(table, level, i);
+            continue;
         }
+
+        if (put_count) { frame_put_many(put_batch, put_count); put_count = 0; }
+        paddr_t next_pa = arch_pte_addr(pte);
+        pfn_t next_pfn = phys_to_pfn(next_pa);
+        if ((next_pa & (PAGE_SIZE - 1)) || !pfn_valid(next_pfn)) {
+            klog_event(KLOG_ERR, NULL,
+                       "[ERR] pt_destroy_user: skip invalid non-leaf level=%d idx=%d pte=0x%lx pa=0x%lx\n",
+                       level, i, (unsigned long)pte, (unsigned long)next_pa);
+            table[i] = 0;
+            continue;
+        }
+        pte_t *next = arch_pte_to_ptr(pte);
+        pt_destroy_user_recursive(mm, next, level - 1, va);
+        pt_free_table(next, level - 1);
+        table[i] = 0;
     }
     if (put_count)
         frame_put_many(put_batch, put_count);
@@ -1236,8 +1217,6 @@ static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
                                          pte_t **entry, void **address,
                                          bool *shared_write, pte_t **next_pte)
 {
-    if (vma && !(vma->vm_flags & (write ? VM_WRITE : VM_READ)))
-        return -EFAULT;
     vaddr_t base;
     int level = 0;
     pte_t *pte;
@@ -1248,8 +1227,25 @@ static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
         pte = pt_lookup_leaf(mm->pgdir, va, next_pte ? &level : NULL, &base, NULL);
     }
     if (!pte || !(*pte & PTE_V) ||
-        !(write ? pte_user_writable(*pte) : pte_user_readable(*pte)))
+        !(write ? pte_user_writable(*pte) : pte_user_readable(*pte))) {
+        if (!vma)
+            vma = mm_seg_find(mm, va);
+        if (vma && !(vma->vm_flags & (write ? VM_WRITE : VM_READ)))
+            return -EFAULT;
         return 1;
+    }
+
+    uint8_t uc_need = write ? MM_UC_HAS_SHARED_FILE : MM_UC_HAS_NONREAD_ACCESSIBLE;
+    bool sw = false;
+    if (mm->usercopy_flags & uc_need) {
+        if (!vma)
+            vma = mm_seg_find(mm, va);
+        if (vma && !(vma->vm_flags & (write ? VM_WRITE : VM_READ)))
+            return -EFAULT;
+        sw = write && vma &&
+            (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
+                (VM_FILE | VM_SHARED | VM_WRITE);
+    }
 
     /* A resident batch advances by one base page under the same mm lock.
      * Reuse the next leaf slot, stopping at the end of its table. A huge
@@ -1260,9 +1256,7 @@ static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
 
     *entry = pte;
     *address = (void *)(uintptr_t)(arch_pte_addr(*pte) + PAGE_OFFSET + va - base);
-    *shared_write = write && vma &&
-        (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
-            (VM_FILE | VM_SHARED | VM_WRITE);
+    *shared_write = sw;
     return 0;
 }
 #endif
@@ -1270,34 +1264,53 @@ static int usercopy_resident_page_locked(mm_struct_t *mm, vaddr_t va, int write,
 /* Rust owns the page-at-a-time copy loop. These narrow C operations retain
  * page-table/VMA policy and the existing fault resolver. A successful access
  * leaves this exact mm locked; retry requests are always returned unlocked. */
+static inline size_t usercopy_page_chunk(uint64_t user_va)
+{
+    size_t page_chunk = PAGE_SIZE - (user_va & (PAGE_SIZE - 1));
+    size_t user_chunk = (size_t)(USER_VA_LIMIT - user_va);
+    return page_chunk < user_chunk ? page_chunk : user_chunk;
+}
+
+#ifndef CONFIG_NOMMU
+static int usercopy_lock_task_mm(task_t *t, mm_struct_t *mm, bool self_task,
+                                 uint64_t original_irq, unsigned original_preempt,
+                                 unsigned shared_write_guard, uint64_t *flags_out)
+{
+    (void)original_irq;
+    (void)original_preempt;
+    if (self_task) {
+        if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
+            if (shared_write_guard) mm_shared_write_leave();
+            return -EFAULT;
+        }
+        *flags_out = spin_lock_irqsave(&mm->lock);
+        return 0;
+    }
+    uint64_t task_flags = spin_lock_irqsave(&t->park_lock);
+    if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
+        spin_unlock_irqrestore(&t->park_lock, task_flags);
+        if (shared_write_guard) mm_shared_write_leave();
+#ifdef CONFIG_USER_COPY_TEST
+        if (arch_irqs_enabled() != (int)original_irq ||
+            preempt_count() != original_preempt)
+            panic("usercopy task-binding lock state");
+#endif
+        return -EFAULT;
+    }
+    spin_lock(&mm->lock);
+    spin_unlock(&t->park_lock);
+    *flags_out = task_flags;
+    return 0;
+}
+#endif
+
 int a20_usercopy_page_access(task_t *t, mm_struct_t *mm, uintptr_t address,
                              int write, void **kernel_address, size_t *chunk,
                              uint64_t *irq_flags, unsigned *preempt_before,
                              unsigned *shared_write_guard_out)
 {
-#ifdef CONFIG_NOMMU
     if (!t || !mm || !kernel_address || !chunk || !irq_flags || !preempt_before ||
-        !shared_write_guard_out ||
-        (write != 0 && write != 1))
-        return -EFAULT;
-    uint64_t user_va = (uint64_t)(vaddr_t)address;
-    if (!user_range_ok(user_va, 1))
-        return -EFAULT;
-    /* NOMMU user addresses are identity-mapped. There is no page-table lock
-     * or demand-fault path; the Rust loop still advances one page at a time
-     * through this adapter so it shares the bounded-copy and string logic. */
-    *kernel_address = (void *)(uintptr_t)user_va;
-    size_t page_chunk = PAGE_SIZE - (user_va & (PAGE_SIZE - 1));
-    size_t user_chunk = (size_t)(USER_VA_LIMIT - user_va);
-    *chunk = page_chunk < user_chunk ? page_chunk : user_chunk;
-    *irq_flags = arch_irqs_enabled() ? 1 : 0;
-    *preempt_before = preempt_count();
-    *shared_write_guard_out = 0;
-    return 0;
-#else
-    if (!t || !mm || !kernel_address || !chunk || !irq_flags || !preempt_before ||
-        !shared_write_guard_out ||
-        (write != 0 && write != 1))
+        !shared_write_guard_out || (write != 0 && write != 1))
         return -EFAULT;
     uint64_t user_va = (uint64_t)(vaddr_t)address;
     if (!user_range_ok(user_va, 1))
@@ -1306,69 +1319,58 @@ int a20_usercopy_page_access(task_t *t, mm_struct_t *mm, uintptr_t address,
     unsigned original_preempt = preempt_count();
     *irq_flags = original_irq;
     *preempt_before = original_preempt;
+#ifdef CONFIG_NOMMU
+    *kernel_address = (void *)(uintptr_t)user_va;
+    *chunk = usercopy_page_chunk(user_va);
+    *shared_write_guard_out = 0;
+    return 0;
+#else
+    bool self_task = (t == proc_current());
     unsigned shared_write_guard = 0;
-    uint64_t task_flags;
-
-    /* park_lock owns task->mm. Nest it before the address-space lock, then
-     * release it while the exact pinned mm stays locked for the copy. */
-retry_access:
-    task_flags = spin_lock_irqsave(&t->park_lock);
-    if (t->mm != mm || !mm->pgdir || t->pgdir != mm->pgdir) {
-        spin_unlock_irqrestore(&t->park_lock, task_flags);
-        if (shared_write_guard)
-            mm_shared_write_leave();
-#ifdef CONFIG_USER_COPY_TEST
-        if (arch_irqs_enabled() != (int)original_irq ||
-            preempt_count() != original_preempt)
-            panic("usercopy task-binding lock state");
-#endif
-        return -EFAULT;
-    }
-    /* Interrupts are already disabled by park_lock's irqsave. Acquire the
-     * nested MM lock without a second irqsave token, then hand the original
-     * token to the eventual page guard. Restoring task_flags here would enable
-     * interrupts while mm->lock is still held. */
-    spin_lock(&mm->lock);
-    spin_unlock(&t->park_lock);
-
-    pte_t *pte;
-    bool needs_gate;
-    int result = usercopy_resident_page_locked(mm, user_va, write,
-                                                mm_seg_find(mm, user_va), &pte,
-                                                kernel_address, &needs_gate, NULL);
-    if (result) {
-        spin_unlock_irqrestore(&mm->lock, task_flags);
-        if (shared_write_guard)
-            mm_shared_write_leave();
-#ifdef CONFIG_USER_COPY_TEST
-        if (arch_irqs_enabled() != (int)original_irq ||
-            preempt_count() != original_preempt)
-            panic("usercopy retry lock state");
-#endif
-        return result;
-    }
-    if (needs_gate && !shared_write_guard) {
-        spin_unlock_irqrestore(&mm->lock, task_flags);
-        if (mm_shared_write_enter_wait() < 0)
+    for (;;) {
+        uint64_t task_flags = 0;
+        if (usercopy_lock_task_mm(t, mm, self_task, original_irq, original_preempt,
+                                  shared_write_guard, &task_flags) < 0)
             return -EFAULT;
-        shared_write_guard = 1;
-        goto retry_access;
-    }
+
+        pte_t *pte;
+        bool needs_gate;
+        int result = usercopy_resident_page_locked(mm, user_va, write, NULL,
+                                                   &pte, kernel_address,
+                                                   &needs_gate, NULL);
+        if (result) {
+            spin_unlock_irqrestore(&mm->lock, task_flags);
+            if (shared_write_guard) mm_shared_write_leave();
+#ifdef CONFIG_USER_COPY_TEST
+            if (arch_irqs_enabled() != (int)original_irq ||
+                preempt_count() != original_preempt)
+                panic("usercopy retry lock state");
+#endif
+            return result;
+        }
+        if (needs_gate && !shared_write_guard) {
+            spin_unlock_irqrestore(&mm->lock, task_flags);
+            if (mm_shared_write_enter_wait() < 0)
+                return -EFAULT;
+            shared_write_guard = 1;
+            continue;
+        }
 #ifdef CONFIG_USER_COPY_TEST
 #ifdef CONFIG_KERNEL_PREEMPT
-    if (arch_irqs_enabled() || preempt_count() != original_preempt + 1)
+        if (arch_irqs_enabled() || preempt_count() != original_preempt + 1)
 #else
-    if (arch_irqs_enabled() || preempt_count() != original_preempt)
+        if (arch_irqs_enabled() || preempt_count() != original_preempt)
 #endif
-        panic("usercopy page guard acquire state");
+            panic("usercopy page guard acquire state");
 #endif
-    size_t page_chunk = PAGE_SIZE - (user_va & (PAGE_SIZE - 1));
-    size_t user_chunk = (size_t)(USER_VA_LIMIT - user_va);
-    *chunk = page_chunk < user_chunk ? page_chunk : user_chunk;
-    *irq_flags = task_flags;
-    *pte |= PTE_A | (write ? PTE_D : 0);
-    *shared_write_guard_out = shared_write_guard;
-    return 0;
+        *chunk = usercopy_page_chunk(user_va);
+        *irq_flags = task_flags;
+        pte_t need_bits = PTE_A | (write ? PTE_D : 0);
+        if ((*pte & need_bits) != need_bits)
+            *pte |= need_bits;
+        *shared_write_guard_out = shared_write_guard;
+        return 0;
+    }
 #endif
 }
 
@@ -1389,9 +1391,14 @@ int a20_usercopy_resolve_fault(task_t *t, mm_struct_t *mm,
         preempt_count() != preempt_before)
         panic("usercopy fault resolver entered with lock state");
 #endif
-    uint64_t flags = spin_lock_irqsave(&t->park_lock);
-    int same_mm = t->mm == mm;
-    spin_unlock_irqrestore(&t->park_lock, flags);
+    int same_mm;
+    if (t == proc_current()) {
+        same_mm = t->mm == mm;
+    } else {
+        uint64_t flags = spin_lock_irqsave(&t->park_lock);
+        same_mm = t->mm == mm;
+        spin_unlock_irqrestore(&t->park_lock, flags);
+    }
     if (!same_mm)
         return -EFAULT;
     return handle_demand_fault_access(t, (uint64_t)(vaddr_t)address,
@@ -1446,6 +1453,8 @@ extern long a20_user_strnlen_rust(task_t *t, mm_struct_t *mm,
 
 static mm_struct_t *usercopy_pin_mm(task_t *t)
 {
+    if (t == proc_current())
+        return mm_get(t->mm);
     uint64_t flags = spin_lock_irqsave(&t->park_lock);
     mm_struct_t *mm = mm_get(t->mm);
     spin_unlock_irqrestore(&t->park_lock, flags);
@@ -1462,6 +1471,30 @@ int user_read_u32_atomic(const uint32_t *src, uint32_t *out)
     if ((address & (sizeof(uint32_t) - 1)) != 0 ||
         !user_range_ok((uint64_t)address, sizeof(uint32_t)))
         return -EFAULT;
+#ifndef CONFIG_NOMMU
+    if (((uintptr_t)out & (sizeof(uint32_t) - 1)) == 0) {
+        mm_struct_t *mm = t->mm;
+        if (!mm->pgdir || t->pgdir != mm->pgdir)
+            return -EFAULT;
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        pte_t *pte;
+        void *alias;
+        bool shared_write;
+        int resident = usercopy_resident_page_locked(mm, address, 0, NULL,
+                                                     &pte, &alias,
+                                                     &shared_write, NULL);
+        if (resident <= 0) {
+            if (resident == 0) {
+                if (!(*pte & PTE_A))
+                    *pte |= PTE_A;
+                *out = __atomic_load_n((const uint32_t *)alias, __ATOMIC_ACQUIRE);
+            }
+            spin_unlock_irqrestore(&mm->lock, flags);
+            return resident;
+        }
+        spin_unlock_irqrestore(&mm->lock, flags);
+    }
+#endif
     mm_struct_t *mm = usercopy_pin_mm(t);
     if (!mm)
         return -EFAULT;
@@ -1495,8 +1528,8 @@ enum usercopy_kind {
 };
 
 #ifndef CONFIG_NOMMU
-static long usercopy_write_buffer(task_t *task, mm_struct_t *mm, uintptr_t address,
-                                   void *buffer, size_t count);
+static long usercopy_rw_buffer(task_t *task, mm_struct_t *mm, uintptr_t address,
+                               void *buffer, size_t count, bool write);
 #endif
 
 static long usercopy_current(uintptr_t address, void *buffer, size_t n,
@@ -1507,68 +1540,53 @@ static long usercopy_current(uintptr_t address, void *buffer, size_t n,
     bool write = kind == USERCOPY_TO;
     if (!t || (!string && !user_range_ok(address, n)))
         return -EFAULT;
-    mm_struct_t *mm;
+    mm_struct_t *mm = t->mm;
+    if (!mm)
+        return -EFAULT;
     long result;
 #ifndef CONFIG_NOMMU
     size_t page_left = PAGE_SIZE - (address & (PAGE_SIZE - 1));
     if (string ? (n > 1 && user_range_ok(address, 1)) : (n && n <= page_left)) {
-        /* The task keeps its mm alive while park_lock is held. Borrow it for
-         * a resident copy only when the VMA lookup needs no index rebuild.
-         * The regular copy loop pins the mm across any waits for a fault or
-         * a shared-file write. */
-        uint64_t flags = spin_lock_irqsave(&t->park_lock);
-        mm = t->mm;
-        if (!mm || !mm->pgdir || t->pgdir != mm->pgdir) {
-            spin_unlock_irqrestore(&t->park_lock, flags);
+        if (!mm->pgdir || t->pgdir != mm->pgdir)
             return -EFAULT;
-        }
-        spin_lock(&mm->lock);
-
-        if (mm->seg_index_state == MM_SEG_INDEX_VALID) {
-            pte_t *pte;
-            void *alias;
-            bool shared_write;
-            int resident = usercopy_resident_page_locked(mm, address, write,
-                                                          mm_seg_find(mm, address),
-                                                          &pte, &alias,
-                                                          &shared_write, NULL);
-            if (resident < 0 || (resident == 0 && !shared_write)) {
-                result = resident;
-                if (resident == 0) {
-                    *pte |= PTE_A | (write ? PTE_D : 0);
-                    result = (long)n;
-                    if (string) {
-                        size_t span = MIN(page_left, (size_t)(USER_VA_LIMIT - address));
-                        result = usercopy_resident_string(buffer, alias, n, span);
-                    } else if (write) {
-                        memcpy(alias, buffer, n);
-                    } else {
-                        memcpy(buffer, alias, n);
-                    }
-                }
-                if (result != -EAGAIN) {
-                    spin_unlock(&mm->lock);
-                    spin_unlock_irqrestore(&t->park_lock, flags);
-                    return result;
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
+        pte_t *pte;
+        void *alias;
+        bool shared_write;
+        int resident = usercopy_resident_page_locked(mm, address, write, NULL,
+                                                     &pte, &alias,
+                                                     &shared_write, NULL);
+        if (resident < 0 || (resident == 0 && !shared_write)) {
+            result = resident;
+            if (resident == 0) {
+                pte_t need = PTE_A | (write ? PTE_D : 0);
+                if ((*pte & need) != need)
+                    *pte |= need;
+                result = (long)n;
+                if (string) {
+                    size_t span = MIN(page_left, (size_t)(USER_VA_LIMIT - address));
+                    result = usercopy_resident_string(buffer, alias, n, span);
+                } else if (write) {
+                    memcpy(alias, buffer, n);
+                } else {
+                    memcpy(buffer, alias, n);
                 }
             }
+            if (result != -EAGAIN) {
+                spin_unlock_irqrestore(&mm->lock, flags);
+                return result;
+            }
         }
-        spin_unlock(&mm->lock);
-        mm = mm_get(mm);
-        spin_unlock_irqrestore(&t->park_lock, flags);
-    } else
-#endif
-    {
-        mm = usercopy_pin_mm(t);
+        spin_unlock_irqrestore(&mm->lock, flags);
+    } else if (!string && n > page_left) {
+        return usercopy_rw_buffer(t, mm, address, buffer, n, write);
     }
+#endif
+    mm = mm_get(mm);
     if (!mm)
         return -EFAULT;
     if (string)
         result = a20_user_strncpy_rust(t, mm, buffer, (const char *)address, n);
-#ifndef CONFIG_NOMMU
-    else if (write && n > PAGE_SIZE)
-        result = usercopy_write_buffer(t, mm, address, buffer, n);
-#endif
     else if (write)
         result = a20_usercopy_copy_to_rust(t, mm, (void *)address, buffer, n);
     else
@@ -1586,12 +1604,12 @@ long copy_to_user(void *dst, const void *src, size_t n) {
 }
 
 #ifndef CONFIG_NOMMU
-#define USERCOPY_RESIDENT_PAGES 4
+#define USERCOPY_RESIDENT_PAGES 8
 
-static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
-                                             size_t offset, size_t count,
-                                             usercopy_writer_t write, void *ctx,
-                                             int *status)
+static size_t usercopy_rw_resident_locked(mm_struct_t *mm, uintptr_t address,
+                                          size_t offset, size_t count,
+                                          bool write, usercopy_writer_t xfer,
+                                          void *ctx, int *status)
 {
     usercopy_span_t spans[USERCOPY_RESIDENT_PAGES];
     pte_t *entries[USERCOPY_RESIDENT_PAGES];
@@ -1601,16 +1619,16 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
     pte_t *next_pte = NULL;
 
     *status = 0;
+    bool need_vma = (mm->usercopy_flags &
+        (write ? MM_UC_HAS_SHARED_FILE : MM_UC_HAS_NONREAD_ACCESSIBLE)) != 0;
     while (mapped < count) {
         uintptr_t va = address + offset + mapped;
         bool shared_write;
         void *alias;
         pte_t *pte;
-        /* The batch advances monotonically while the mm lock keeps the
-         * covering interval stable. Recheck permissions at a VMA boundary. */
-        if (!vma || va >= vma->end)
+        if (need_vma && (!vma || va >= vma->end))
             vma = mm_seg_find(mm, va);
-        *status = usercopy_resident_page_locked(mm, va, true, vma, &pte, &alias,
+        *status = usercopy_resident_page_locked(mm, va, write, vma, &pte, &alias,
                                                 &shared_write, &next_pte);
         if (*status || shared_write)
             break;
@@ -1623,21 +1641,23 @@ static size_t usercopy_write_resident_locked(mm_struct_t *mm, uintptr_t address,
     if (!mapped)
         return 0;
 
-    size_t written = write(ctx, spans, nr_spans, offset);
-    size_t remaining = written;
+    size_t done = xfer(ctx, spans, nr_spans, offset);
+    size_t remaining = done;
+    pte_t need_bits = PTE_A | (write ? PTE_D : 0);
     for (size_t i = 0; i < nr_spans && remaining; i++) {
-        *entries[i] |= PTE_A | PTE_D;
+        if ((*entries[i] & need_bits) != need_bits)
+            *entries[i] |= need_bits;
         remaining -= MIN(remaining, spans[i].length);
     }
     /* A cache miss before the end of the resolved prefix takes precedence
      * over a permission failure on a later destination page. */
-    if (written < mapped)
+    if (done < mapped)
         *status = 0;
-    return written;
+    return done;
 }
 
-static size_t usercopy_copy_buffer(void *ctx, const usercopy_span_t *spans,
-                                    size_t nr_spans, size_t offset)
+static size_t usercopy_copy_to_spans(void *ctx, const usercopy_span_t *spans,
+                                     size_t nr_spans, size_t offset)
 {
     const char *src = ctx;
     size_t copied = 0;
@@ -1648,25 +1668,34 @@ static size_t usercopy_copy_buffer(void *ctx, const usercopy_span_t *spans,
     return copied;
 }
 
-static long usercopy_write_buffer(task_t *task, mm_struct_t *mm, uintptr_t address,
-                                   void *buffer, size_t count)
+static size_t usercopy_copy_from_spans(void *ctx, const usercopy_span_t *spans,
+                                       size_t nr_spans, size_t offset)
 {
+    char *dst = ctx;
+    size_t copied = 0;
+    for (size_t i = 0; i < nr_spans; i++) {
+        memcpy(dst + offset + copied, spans[i].alias, spans[i].length);
+        copied += spans[i].length;
+    }
+    return copied;
+}
+
+static long usercopy_rw_buffer(task_t *task, mm_struct_t *mm, uintptr_t address,
+                               void *buffer, size_t count, bool write)
+{
+    usercopy_writer_t xfer = write ? usercopy_copy_to_spans : usercopy_copy_from_spans;
     size_t copied = 0;
     while (copied < count) {
-        uint64_t flags = spin_lock_irqsave(&task->park_lock);
-        if (task->mm != mm || !mm->pgdir || task->pgdir != mm->pgdir) {
-            spin_unlock_irqrestore(&task->park_lock, flags);
+        if (task->mm != mm || !mm->pgdir || task->pgdir != mm->pgdir)
             return -EFAULT;
-        }
-        spin_lock(&mm->lock);
-        spin_unlock(&task->park_lock);
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
 
         size_t limit = USERCOPY_RESIDENT_PAGES * PAGE_SIZE -
                        ((address + copied) & (PAGE_SIZE - 1));
         size_t batch = MIN(count - copied, limit);
         int status;
-        size_t done = usercopy_write_resident_locked(mm, address, copied, batch,
-                                                     usercopy_copy_buffer, buffer, &status);
+        size_t done = usercopy_rw_resident_locked(mm, address, copied, batch,
+                                                  write, xfer, buffer, &status);
         spin_unlock_irqrestore(&mm->lock, flags);
         copied += done;
         if (status < 0)
@@ -1677,10 +1706,16 @@ static long usercopy_write_buffer(task_t *task, mm_struct_t *mm, uintptr_t addre
     if (copied == count)
         return (long)copied;
 
-    /* Faults and shared-file destinations need the per-page access path.
-     * Keep the same pinned mm across the transition. */
-    long tail = a20_usercopy_copy_to_rust(task, mm, (void *)(address + copied),
-                                           (const char *)buffer + copied, count - copied);
+    /* Faults and shared-file destinations need the per-page access path. */
+    mm = mm_get(mm);
+    if (!mm)
+        return -EFAULT;
+    long tail = write
+        ? a20_usercopy_copy_to_rust(task, mm, (void *)(address + copied),
+                                    (const char *)buffer + copied, count - copied)
+        : a20_usercopy_copy_from_rust(task, mm, (char *)buffer + copied,
+                                      (const void *)(address + copied), count - copied);
+    mm_destroy(mm);
     return tail < 0 ? tail : (long)copied + tail;
 }
 #endif
@@ -1700,57 +1735,23 @@ long copy_to_user_resident(void *dst, size_t count, usercopy_writer_t write,
     uintptr_t address = (uintptr_t)dst;
     if (!task || !user_range_ok(address, count))
         return -EFAULT;
-    uint64_t flags = spin_lock_irqsave(&task->park_lock);
     mm_struct_t *mm = task->mm;
-    if (!mm || !mm->pgdir || task->pgdir != mm->pgdir) {
-        spin_unlock_irqrestore(&task->park_lock, flags);
+    if (!mm || !mm->pgdir || task->pgdir != mm->pgdir)
         return -EFAULT;
-    }
-    spin_lock(&mm->lock);
-
-    /* Bounded resident reads can borrow the task's mm through one batch.
-     * Take a reference if we will drop the task lock between batches, or
-     * if the first lookup can rebuild the VMA index. */
     size_t limit = USERCOPY_RESIDENT_PAGES * PAGE_SIZE -
                    (address & (PAGE_SIZE - 1));
-    bool pinned = count > limit || mm->seg_index_state != MM_SEG_INDEX_VALID;
-    if (pinned) {
-        if (!mm_get(mm)) {
-            spin_unlock(&mm->lock);
-            spin_unlock_irqrestore(&task->park_lock, flags);
-            return -EFAULT;
-        }
-        spin_unlock(&task->park_lock);
-    }
     size_t copied = 0;
     int result = 0;
     for (;;) {
-        /* The writer can neither fault nor wait for I/O. Copy at most four
-         * base pages before giving other address-space users the lock. */
+        uint64_t flags = spin_lock_irqsave(&mm->lock);
         size_t end = copied + MIN(limit, count - copied);
-        copied += usercopy_write_resident_locked(mm, address, copied, end - copied,
-                                                  write, ctx, &result);
-        if (!pinned) {
-            spin_unlock(&mm->lock);
-            spin_unlock_irqrestore(&task->park_lock, flags);
-            break;
-        }
+        copied += usercopy_rw_resident_locked(mm, address, copied, end - copied,
+                                              true, write, ctx, &result);
         spin_unlock_irqrestore(&mm->lock, flags);
         if (copied != end || copied == count)
             break;
-        flags = spin_lock_irqsave(&task->park_lock);
-        if (task->mm != mm || !mm->pgdir || task->pgdir != mm->pgdir) {
-            spin_unlock_irqrestore(&task->park_lock, flags);
-            result = -EFAULT;
-            break;
-        }
-        spin_lock(&mm->lock);
-        spin_unlock(&task->park_lock);
-        /* A complete first batch ends on a base-page boundary. */
         limit = USERCOPY_RESIDENT_PAGES * PAGE_SIZE;
     }
-    if (pinned)
-        mm_destroy(mm);
     *denied = result < 0;
     return copied ? (long)copied : (result < 0 ? result : 0);
 #endif

@@ -113,93 +113,68 @@ void swap_init(void) {
     }
 }
 
-static int swap_register_device_impl(block_dev_t *bdev, const char *name) {
-    if (!name || !swap_device_valid(bdev))
-        return -EINVAL;
-
-    /* Linux rejects a second swapon of an already-active device. */
-    for (int type = 0; type < MAX_SWAPFILES; type++) {
-        uint64_t flags = spin_lock_irqsave(&swap_locks[type]);
-        int dup = swap_info[type].active && swap_info[type].bdev == bdev;
-        spin_unlock_irqrestore(&swap_locks[type], flags);
-        if (dup)
-            return -EBUSY;
-    }
-
+static int swap_read_header_and_badmap(block_dev_t *bdev, uint64_t *pages_out,
+                                       uint64_t *header_pages_out,
+                                       uint8_t **badmap_out)
+{
     uint8_t *header_page = kmalloc(PAGE_SIZE);
-    if (!header_page)
-        return -ENOMEM;
+    if (!header_page) return -ENOMEM;
     int ret = bdev->read_sector(bdev, 0, header_page, SWAP_SECTORS_PER_PAGE);
-    if (ret < 0) {
-        kfree(header_page);
-        return ret;
-    }
+    if (ret < 0) { kfree(header_page); return ret; }
 
     struct swap_header *header = (struct swap_header *)header_page;
     uint64_t device_pages = bdev->capacity / SWAP_SECTORS_PER_PAGE;
     uint64_t pages = header->pages;
-    if (memcmp(header->magic, SWAP_MAGIC, sizeof(header->magic)) != 0 ||
-        header->version != SWAP_VERSION || pages == 0 || pages > device_pages ||
-        pages > SWP_OFFSET_MASK) {
-        kfree(header_page);
-        return -EINVAL;
-    }
-
     uint64_t header_pages = swap_header_pages(pages);
-    if (header_pages > pages) {
-        kfree(header_page);
-        return -EINVAL;
-    }
+    int bad = memcmp(header->magic, SWAP_MAGIC, sizeof(header->magic)) != 0 ||
+              header->version != SWAP_VERSION || pages == 0 ||
+              pages > device_pages || pages > SWP_OFFSET_MASK ||
+              header_pages > pages;
+    kfree(header_page);
+    if (bad) return -EINVAL;
 
     size_t badmap_storage = (size_t)(header_pages - 1) * PAGE_SIZE;
-    uint8_t *badmap = kmalloc(badmap_storage);
-    if (!badmap) {
-        kfree(header_page);
-        return -ENOMEM;
-    }
-    memset(badmap, 0, badmap_storage);
+    uint8_t *badmap = kcalloc(1, badmap_storage);
+    if (!badmap) return -ENOMEM;
     for (uint64_t page = 1; page < header_pages; page++) {
         ret = bdev->read_sector(bdev, page * SWAP_SECTORS_PER_PAGE,
                                 badmap + (page - 1) * PAGE_SIZE,
                                 SWAP_SECTORS_PER_PAGE);
-        if (ret < 0) {
-            kfree(badmap);
-            kfree(header_page);
-            return ret;
-        }
+        if (ret < 0) { kfree(badmap); return ret; }
     }
-    kfree(header_page);
+    *pages_out = pages;
+    *header_pages_out = header_pages;
+    *badmap_out = badmap;
+    return 0;
+}
+
+static int swap_register_device_impl(block_dev_t *bdev, const char *name) {
+    if (!name || !swap_device_valid(bdev)) return -EINVAL;
+    for (int type = 0; type < MAX_SWAPFILES; type++) {
+        uint64_t flags = spin_lock_irqsave(&swap_locks[type]);
+        int dup = swap_info[type].active && swap_info[type].bdev == bdev;
+        spin_unlock_irqrestore(&swap_locks[type], flags);
+        if (dup) return -EBUSY;
+    }
+
+    uint64_t pages = 0, header_pages = 0;
+    uint8_t *badmap = NULL;
+    int ret = swap_read_header_and_badmap(bdev, &pages, &header_pages, &badmap);
+    if (ret < 0) return ret;
+    if (pages > SIZE_MAX / sizeof(uint32_t)) { kfree(badmap); return -ENOMEM; }
 
     for (int type = 0; type < MAX_SWAPFILES; type++) {
         swap_info_struct *si = &swap_info[type];
         uint64_t flags = spin_lock_irqsave(&swap_locks[type]);
-        if (si->active) {
-            spin_unlock_irqrestore(&swap_locks[type], flags);
-            continue;
-        }
+        int active = si->active;
         spin_unlock_irqrestore(&swap_locks[type], flags);
+        if (active) continue;
 
-        if (pages > SIZE_MAX / sizeof(uint32_t)) { kfree(badmap); return -ENOMEM; }
         uint32_t *map = kcalloc((size_t)pages, sizeof(*map));
-        if (!map) {
-            kfree(badmap);
-            return -ENOMEM;
-        }
-        uint64_t *bits = kcalloc(swap_bitmap_words(pages), sizeof(*bits));
-        if (!bits) {
-            kfree(map);
-            kfree(badmap);
-            return -ENOMEM;
-        }
+        uint64_t *bits = map ? kcalloc(swap_bitmap_words(pages), sizeof(*bits)) : NULL;
         size_t name_len = strlen(name) + 1;
-        char *name_copy = kmalloc(name_len);
-        if (!name_copy) {
-            kfree(bits);
-            kfree(map);
-            kfree(badmap);
-            return -ENOMEM;
-        }
-        struct cg_node **owners = kcalloc((size_t)pages, sizeof(*owners));
+        char *name_copy = bits ? kmalloc(name_len) : NULL;
+        struct cg_node **owners = name_copy ? kcalloc((size_t)pages, sizeof(*owners)) : NULL;
         if (!owners) {
             kfree(name_copy); kfree(bits); kfree(map); kfree(badmap);
             return -ENOMEM;
@@ -207,40 +182,29 @@ static int swap_register_device_impl(block_dev_t *bdev, const char *name) {
         memcpy(name_copy, name, name_len);
 
         size_t available_pages = 0;
-        for (uint64_t offset = 0; offset < pages; offset++) {
-            if (offset < header_pages || swap_badmap_test(badmap, offset)) {
-                map[offset] = SWAP_MAP_BAD;
+        for (uint64_t off = 0; off < pages; off++) {
+            if (off < header_pages || swap_badmap_test(badmap, off)) {
+                map[off] = SWAP_MAP_BAD;
             } else {
-                /* Bit 0 stays clear: the header is never allocatable. */
-                if (offset)
-                    swap_bit_set(bits, offset);
+                if (off) swap_bit_set(bits, off);
                 available_pages++;
             }
         }
         flags = spin_lock_irqsave(&swap_locks[type]);
         if (si->active) {
             spin_unlock_irqrestore(&swap_locks[type], flags);
-            kfree(map);
-            kfree(bits);
-            kfree(name_copy);
-            kfree(owners);
+            kfree(map); kfree(bits); kfree(name_copy); kfree(owners);
             continue;
         }
         kfree(badmap);
-        si->bdev = bdev;
-        si->name = name_copy;
-        si->swap_map = map;
-        si->pages = pages;
-        si->inuse_pages = 0;
-        si->active = 1;
-        swap_free_bits[type] = bits;
-        swap_owners[type] = owners;
-        swap_alloc_hint[type] = 1;
-        swap_io_refs[type] = 0;
-        uint64_t stats_flags = spin_lock_irqsave(&swap_stats_lock);
+        si->bdev = bdev; si->name = name_copy; si->swap_map = map;
+        si->pages = pages; si->inuse_pages = 0; si->active = 1;
+        swap_free_bits[type] = bits; swap_owners[type] = owners;
+        swap_alloc_hint[type] = 1; swap_io_refs[type] = 0;
+        uint64_t sf = spin_lock_irqsave(&swap_stats_lock);
         total_swap_pages += available_pages;
         nr_swap_pages += available_pages;
-        spin_unlock_irqrestore(&swap_stats_lock, stats_flags);
+        spin_unlock_irqrestore(&swap_stats_lock, sf);
         spin_unlock_irqrestore(&swap_locks[type], flags);
         return type;
     }

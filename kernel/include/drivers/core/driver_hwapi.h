@@ -196,6 +196,10 @@ uint64_t dma_get_mask(const struct device *dev);
 /* 1 when @addr / @addr..@addr+@size-1 lie inside dev's window, else 0. */
 int      dma_addr_ok(const struct device *dev, uint64_t addr);
 int      dma_range_ok(const struct device *dev, uint64_t addr, size_t size);
+/* Validate that [@buf, @buf+@bytes) lies in physically contiguous direct-map
+ * RAM inside @dev's DMA mask and return its bus address in *@out_dma_addr. */
+int      dma_try_direct_buf(const struct device *dev, const void *buf,
+                            size_t bytes, uint64_t *out_dma_addr);
 
 /* ============================================================
  * IRQ API — delegates to board irqchip_ops

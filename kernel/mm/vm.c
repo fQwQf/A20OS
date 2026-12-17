@@ -1,22 +1,9 @@
 /*
- * A20OS core MM — address-space context and TLB shootdown.
+ * A20OS core MM — address-space lifecycle, huge-page demotion, and fork.
  *
- * Scope: the CPU-side half of an address space.  mm_arch_context_init() binds
- * an mm to this CPU, mm_context_enter/leave() switch it, and the
- * mm_tlb_* family implements shootdown plus the hold counters that keep a page
- * frame alive across a remote CPU that may still have it translated.
- *
- * The split from the rest of MM is load-bearing for readability: the raw
- * page-table walk lives in mm/mm.c, the VMA list in mm/vma.c, and the map /
- * unmap / protect request paths in mm/mmap.c, mm/munmap.c and mm/mprotect.c.
- * What stays here is only the state that outlives a single syscall -- the ASID,
- * the active_cpu bitmap, and the TLB hold queue.
- *
- * MM_TLB_HOLD_FRAME vs MM_TLB_HOLD_PAGE: a frame hold pins one physical page
- * for a range of virtual addresses that share it (huge pages and the
- * demote-then-free path); a page hold pins a page-cache page whose frame may
- * be released and reallocated while translations linger.  They take different
- * paths in mm_tlb_queue_hold() and must not be conflated.
+ * The raw page-table walk lives in mm/mm.c, the VMA list in mm/vma.c, ASID and
+ * TLB shootdown machinery in mm/tlb.c, and map/unmap/protect in mm/mmap.c,
+ * mm/munmap.c, and mm/mprotect.c.
  */
 #include "mm/vm.h"
 #include "mm/vm_internal.h"
@@ -43,553 +30,6 @@
 #include "core/smp.h"
 #include "core/timer.h"
 
-enum {
-    MM_TLB_HOLD_FRAME = 1,
-    MM_TLB_HOLD_PAGE = 2,
-    MM_TLB_HOLD_PT = 3,
-    MM_TLB_HOLD_PAGES = 4,
-    MM_TLB_HOLD_FRAMES = 5,
-    MM_TLB_HOLD_FRAME_RUN = 6,
-};
-
-/* One allocation retains a bounded run; the embedded list node is first so
- * the common drain can free the allocation through its mm_tlb_hold_t pointer. */
-typedef struct mm_tlb_page_run {
-    mm_tlb_hold_t hold;
-    size_t count;
-    page_cache_page_t *pages[];
-} mm_tlb_page_run_t;
-
-typedef struct mm_tlb_frame_run {
-    mm_tlb_hold_t hold;
-    pfn_t frames[32];
-} mm_tlb_frame_run_t;
-
-/* Caller owns mm->lock and a live pin for every supplied object. */
-int mm_tlb_hold_pages(mm_struct_t *mm, page_cache_page_t **pages, size_t count)
-{
-    if (!mm || !pages || !count || count > 64)
-        return -EINVAL;
-    for (size_t i = 0; i < count; i++)
-        if (!pages[i] || !pages[i]->vnode)
-            return -EINVAL;
-    mm_tlb_page_run_t *run = kcalloc_atomic(1, sizeof(*run) + count * sizeof(*pages));
-    if (!run)
-        return -ENOMEM;
-    run->count = count;
-    run->hold.kind = MM_TLB_HOLD_PAGES;
-    for (size_t i = 0; i < count; i++) {
-        page_cache_pin(pages[i]);
-        run->pages[i] = pages[i];
-    }
-    run->hold.next = mm->tlb_holds;
-    mm->tlb_holds = &run->hold;
-    return 0;
-}
-
-/* Reserve bookkeeping before a mutation whose commit/rollback must not
- * allocate. The caller owns mm->lock and the transaction's tlb_lock. */
-int mm_tlb_reserve_holds(mm_struct_t *mm, size_t count)
-{
-    if (!mm || count > SIZE_MAX / sizeof(mm_tlb_hold_t)) return -ENOMEM;
-    while (count--) {
-        mm_tlb_hold_t *hold = kcalloc_atomic(1, sizeof(*hold));
-        if (!hold) return -ENOMEM;
-        hold->next = mm->tlb_spares;
-        mm->tlb_spares = hold;
-    }
-    return 0;
-}
-
-static mm_tlb_hold_t *mm_tlb_alloc_hold(mm_struct_t *mm)
-{
-    mm_tlb_hold_t *hold = mm->tlb_spares;
-    if (!hold) return kcalloc_atomic(1, sizeof(*hold));
-    mm->tlb_spares = hold->next;
-    memset(hold, 0, sizeof(*hold));
-    return hold;
-}
-
-/* Queue a detached page-table page for release after the shootdown barrier.
- * The hold list delays the page table's unique pfa_free ownership until
- * readers drain; this does not take a frame_get reference. */
-int mm_pt_hold_table(mm_struct_t *mm, pfn_t pfn, int level)
-{
-    if (!mm) return -EINVAL;
-    mm_tlb_hold_t *hold = mm_tlb_alloc_hold(mm);
-    if (!hold)
-        return -ENOMEM;
-    if (!pfn_valid(pfn)) {
-        kfree(hold);
-        return -EINVAL;
-    }
-    hold->frame = pfn;
-    hold->page = NULL;
-    hold->kind = MM_TLB_HOLD_PT;
-    hold->pt_level = (uint8_t)level;
-    /* Caller holds mm->lock (or the final mm reference). The hold preserves
-     * the page table's unique allocation ownership until the grace period;
-     * do not frame_get/frame_put this PFN. */
-    hold->next = mm->tlb_holds;
-    mm->tlb_holds = hold;
-    return 0;
-}
-
-static void mm_arch_context_set(mm_struct_t *mm, uint32_t asid)
-{
-    if (!mm)
-        return;
-    mm->arch_asid = asid;
-    mm->tlb_generation = 1;
-    memset(mm->tlb_cpu_generation, 0, sizeof(mm->tlb_cpu_generation));
-}
-
-void mm_arch_context_init(mm_struct_t *mm)
-{
-    if (!mm)
-        return;
-    mm_arch_context_set(mm, arch_mm_context_alloc());
-}
-
-uint64_t mm_address_space_token(const mm_struct_t *mm)
-{
-    if (!mm || !mm->pgdir)
-        return 0;
-    return arch_mm_address_space_token(mm->pgdir, mm->arch_asid);
-}
-
-void mm_tlb_invalidate_begin(mm_struct_t *mm)
-{
-    if (mm) {
-        a20_perf_count(A20_PERF_MM_TLB_TRANSACTIONS);
-        mutex_lock(&mm->tlb_lock);
-        mm->tlb_pending = 0;
-        mm->tlb_start = 0;
-        mm->tlb_end = 0;
-    }
-}
-
-void mm_tlb_note_change(mm_struct_t *mm, vaddr_t addr, size_t size)
-{
-    if (!mm || size == 0)
-        return;
-    vaddr_t end = addr + size;
-    if (end < addr)
-        end = ~(vaddr_t)0;
-    if (!mm->tlb_pending) {
-        mm->tlb_start = addr;
-        mm->tlb_end = end;
-        mm->tlb_pending = 1;
-    } else {
-        if (addr < mm->tlb_start)
-            mm->tlb_start = addr;
-        if (end > mm->tlb_end)
-            mm->tlb_end = end;
-    }
-}
-
-void mm_context_enter(mm_struct_t *mm, unsigned cpu)
-{
-    if (mm && cpu < 32) {
-        __atomic_fetch_or(&mm->active_cpus, 1U << cpu, __ATOMIC_ACQ_REL);
-        /* The active bit must be globally visible before the architecture can
-         * install this mm's page-table token. */
-        arch_mb();
-        /* This convergence is not arch-specific.  Only riscv64 defines
-         * ARCH_MM_CONTEXT_ALLOC, so on x86_64 mm->arch_asid is always 0 and
-         * gating on it made the whole block dead code.  Without it a CPU that
-         * sets its active_cpus bit after mm_tlb_invalidate_finish() sampled
-         * the mask is neither IPI'd nor able to self-heal, and keeps stale
-         * translations of frames the shootdown already released. */
-        if (cpu < CONFIG_NR_CPUS) {
-            unsigned flushes = 0;
-            for (;;) {
-                uint64_t generation = __atomic_load_n(
-                    &mm->tlb_generation, __ATOMIC_ACQUIRE);
-                uint64_t seen = __atomic_load_n(
-                    &mm->tlb_cpu_generation[cpu], __ATOMIC_ACQUIRE);
-                if (seen == generation)
-                    break;
-                flushes++;
-                arch_tlb_flush_asid_local(mm->arch_asid);
-                __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
-                                 __ATOMIC_RELEASE);
-                arch_mb();
-                if (__atomic_load_n(&mm->tlb_generation,
-                                    __ATOMIC_ACQUIRE) == generation)
-                    break;
-            }
-            a20_perf_count(A20_PERF_MM_CONTEXT_ENTERS);
-            if (flushes) {
-                a20_perf_count(A20_PERF_MM_TLB_CONVERGE_WAITS);
-                a20_perf_add(A20_PERF_MM_TLB_CONVERGE_FLUSHES, flushes);
-            }
-        }
-    }
-}
-
-void mm_context_leave(mm_struct_t *mm, unsigned cpu)
-{
-    if (mm && cpu < 32)
-        __atomic_fetch_and(&mm->active_cpus, ~(1U << cpu), __ATOMIC_RELEASE);
-}
-
-static int mm_tlb_queue_hold(mm_struct_t *mm, pfn_t frame,
-                             page_cache_page_t *page, uint8_t kind)
-{
-    if (!mm)
-        return -EINVAL;
-    mm_tlb_hold_t *hold = mm_tlb_alloc_hold(mm);
-    if (!hold)
-        return -ENOMEM;
-
-    hold->frame = frame;
-    hold->page = page;
-    hold->kind = kind;
-
-    if (kind == MM_TLB_HOLD_FRAME) {
-        if (!pfn_valid(frame)) {
-            kfree(hold);
-            return -EINVAL;
-        }
-        frame_get(frame);
-    } else if (kind == MM_TLB_HOLD_PAGE) {
-        if (!page || !page->vnode) {
-            kfree(hold);
-            return -EINVAL;
-        }
-        /* Callers already own a mapping/lookup pin. Reacquire a reference
-         * to that exact live object, without a redundant global hash lookup. */
-        page_cache_pin(page);
-    } else {
-        kfree(hold);
-        return -EINVAL;
-    }
-
-    /* The caller owns mm->lock (or the final mm reference in mm_destroy). */
-    hold->next = mm->tlb_holds;
-    mm->tlb_holds = hold;
-    return 0;
-}
-
-int mm_tlb_hold_frame(mm_struct_t *mm, pfn_t pfn)
-{
-    if (!mm || !pfn_valid(pfn))
-        return -EINVAL;
-    /* A mutation with a reservation must remain allocation-free. Other
-     * transactions can pack consecutive frame holds into the inline buffer
-     * or an overflow heap node. */
-    if (mm->tlb_spares)
-        return mm_tlb_queue_hold(mm, pfn, NULL, MM_TLB_HOLD_FRAME);
-
-    if (mm->tlb_inline_count < MM_TLB_INLINE_FRAMES) {
-        frame_get(pfn);
-        mm->tlb_inline_frames[mm->tlb_inline_count++] = pfn;
-        return 0;
-    }
-
-    mm_tlb_hold_t *hold = mm->tlb_holds;
-    if (!hold || hold->kind != MM_TLB_HOLD_FRAMES ||
-        hold->nr_frames == ARRAY_SIZE(hold->frames)) {
-        hold = mm_tlb_alloc_hold(mm);
-        if (!hold)
-            return -ENOMEM;
-        hold->kind = MM_TLB_HOLD_FRAMES;
-        hold->next = mm->tlb_holds;
-        mm->tlb_holds = hold;
-    }
-    frame_get(pfn);
-    hold->frames[hold->nr_frames++] = pfn;
-    return 0;
-}
-
-#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-/* The caller owns mm->lock and the transaction. Retain the mapping refs
- * directly in the hold so no frame can be recycled before the shootdown. */
-int mm_tlb_unmap_frame_run(mm_struct_t *mm, vaddr_t va, size_t pages)
-{
-    if (mm->tlb_spares)
-        return 0;
-    if (mm->tlb_inline_count < MM_TLB_INLINE_FRAMES) {
-        size_t avail = MM_TLB_INLINE_FRAMES - mm->tlb_inline_count;
-        size_t want = pages < avail ? pages : avail;
-        int count = pt_unmap_frame_run(mm, va, (int)want,
-                                       mm->tlb_inline_frames +
-                                           mm->tlb_inline_count);
-        if (!count)
-            return 0;
-        mm->tlb_inline_count = (uint8_t)(mm->tlb_inline_count + (uint8_t)count);
-        mm_tlb_note_change(mm, va, (size_t)count * PAGE_SIZE);
-        mm_rss_sub_clamped(mm, count);
-        return count;
-    }
-    mm_tlb_frame_run_t *run = kmalloc_atomic(sizeof(*run));
-    if (!run)
-        return 0;
-    if (pages > ARRAY_SIZE(run->frames))
-        pages = ARRAY_SIZE(run->frames);
-    int count = pt_unmap_frame_run(mm, va, pages, run->frames);
-    if (!count) {
-        kfree(run);
-        return 0;
-    }
-    run->hold.kind = MM_TLB_HOLD_FRAME_RUN;
-    run->hold.nr_frames = count;
-    run->hold.next = mm->tlb_holds;
-    mm->tlb_holds = &run->hold;
-    mm_tlb_note_change(mm, va, (size_t)count * PAGE_SIZE);
-    mm_rss_sub_clamped(mm, count);
-    return count;
-}
-#endif
-
-int mm_tlb_hold_page(mm_struct_t *mm, page_cache_page_t *page)
-{
-    return mm_tlb_queue_hold(mm, PFN_NONE, page, MM_TLB_HOLD_PAGE);
-}
-
-/* Release detached mappings after shootdown and page-table readers have
- * drained. Ordinary mapped frames own references and can be batched through
- * frame_put_many(); page-table pages instead retain their unique allocation
- * ownership and must be returned only through pfa_free(). */
-static void mm_tlb_release_holds(mm_tlb_hold_t *hold)
-{
-    pfn_t frame_chunk[64];
-    size_t frame_count = 0;
-
-    while (hold) {
-        mm_tlb_hold_t *next = hold->next;
-        if (hold->kind == MM_TLB_HOLD_PT) {
-            int order = (hold->pt_level == ARCH_PT_ROOT_LEVEL)
-                            ? ARCH_PT_ROOT_ORDER
-                            : 0;
-            pfa_free(hold->frame, order);
-            hold->frame = PFN_NONE;
-        } else if (hold->kind == MM_TLB_HOLD_FRAME_RUN) {
-            mm_tlb_frame_run_t *run = (mm_tlb_frame_run_t *)hold;
-            frame_put_many(run->frames, hold->nr_frames);
-        } else if (hold->kind == MM_TLB_HOLD_FRAME || hold->kind == MM_TLB_HOLD_FRAMES) {
-            int grouped = hold->kind == MM_TLB_HOLD_FRAMES;
-            size_t n = grouped ? hold->nr_frames : 1;
-            const pfn_t *frames = grouped ? hold->frames : &hold->frame;
-            if (frame_count + n > sizeof(frame_chunk) / sizeof(frame_chunk[0])) {
-                frame_put_many(frame_chunk, frame_count);
-                frame_count = 0;
-            }
-            for (size_t i = 0; i < n; i++)
-                frame_chunk[frame_count++] = frames[i];
-        } else if (hold->kind == MM_TLB_HOLD_PAGE) {
-            page_cache_put(hold->page);
-        } else if (hold->kind == MM_TLB_HOLD_PAGES) {
-            mm_tlb_page_run_t *run = (mm_tlb_page_run_t *)hold;
-            for (size_t i = 0; i < run->count; i++)
-                page_cache_put(run->pages[i]);
-        }
-        kfree(hold);
-        hold = next;
-    }
-
-    if (frame_count)
-        frame_put_many(frame_chunk, frame_count);
-}
-
-void mm_tlb_invalidate_finish(mm_struct_t *mm)
-{
-    if (!mm)
-        return;
-
-    /* CPU identity, local flush and per-CPU generation publication form one
-     * pinned operation, just as in the single-page shootdown path. */
-    preempt_disable();
-    int transaction_flushed = 0;
-
-    uint64_t generation = __atomic_load_n(&mm->tlb_generation,
-                                           __ATOMIC_RELAXED);
-    uint32_t flushed_cpus = 0;
-    if (mm->tlb_pending) {
-        generation = __atomic_add_fetch(&mm->tlb_generation, 1,
-                                        __ATOMIC_RELEASE);
-    }
-
-    if (mm->tlb_pending && smp_remote_tlb_flush_supported()) {
-        /* Publish PTE changes before sampling active CPUs. A CPU which enters
-         * after this snapshot flushes locally while switching page tables. */
-        arch_mb();
-        uint32_t targets =
-            __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
-            smp_online_cpu_mask();
-        unsigned current = cpu_current_id();
-        uint64_t start = mm->tlb_start;
-        uint64_t size = mm->tlb_end - mm->tlb_start;
-        if (current < 32 && (targets & (1U << current))) {
-            if (size > 0 && size <= 32UL * PAGE_SIZE) {
-                vaddr_t va = start & ~(vaddr_t)(PAGE_SIZE - 1);
-                vaddr_t raw_end = start + size;
-                vaddr_t end = (raw_end < start) ? ~(vaddr_t)0 : ROUND_UP(raw_end, PAGE_SIZE);
-                if (end > va) {
-                    for (; va < end; va += PAGE_SIZE)
-                        arch_tlb_flush_page_local(va);
-                } else {
-                    arch_tlb_flush_asid_local(mm->arch_asid);
-                }
-            } else {
-                arch_tlb_flush_asid_local(mm->arch_asid);
-            }
-            transaction_flushed = 1;
-            flushed_cpus |= 1U << current;
-            targets &= ~(1U << current);
-        }
-        if (targets) {
-            uint32_t remote_targets = targets;
-            transaction_flushed = 1;
-            a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
-                         (uint64_t)__builtin_popcount(targets));
-            if (smp_remote_tlb_flush_asid(targets, start, size,
-                                          mm->arch_asid) < 0)
-                panic("mm: targeted remote TLB flush failed");
-            flushed_cpus |= remote_targets;
-        }
-    } else if (mm->tlb_pending) {
-        /* Keep the pre-Batch-B behavior on architectures or boards without
-         * synchronous targeted shootdown support. */
-        arch_tlb_flush();
-        transaction_flushed = 1;
-        flushed_cpus = smp_online_cpu_mask();
-    }
-
-    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++) {
-        if (flushed_cpus & (1U << cpu))
-            __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
-                             __ATOMIC_RELEASE);
-    }
-
-    preempt_enable();
-
-    /* Count one transaction if it requested any local, global, or remote
-     * shootdown. This is not a count of every architecture-local flush. */
-    if (transaction_flushed)
-        a20_perf_count(A20_PERF_MM_TLB_TRANSACTION_FLUSHES);
-
-    pfn_t inline_frames[MM_TLB_INLINE_FRAMES];
-    uint8_t inline_count = 0;
-
-    uint64_t flags = spin_lock_irqsave(&mm->lock);
-    mm_tlb_hold_t *hold = mm->tlb_holds;
-    mm_tlb_hold_t *spares = mm->tlb_spares;
-    inline_count = mm->tlb_inline_count;
-    if (inline_count > MM_TLB_INLINE_FRAMES)
-        inline_count = MM_TLB_INLINE_FRAMES;
-    for (uint8_t i = 0; i < inline_count; i++)
-        inline_frames[i] = mm->tlb_inline_frames[i];
-    mm->tlb_inline_count = 0;
-    mm->tlb_holds = NULL;
-    mm->tlb_spares = NULL;
-    spin_unlock_irqrestore(&mm->lock, flags);
-
-    /* A detached page-table page may still be reachable by a cursor that
-     * cached the pointer during its descent, so releasing it needs both the
-     * shootdown above AND an empty read-side section.  The loop is bounded:
-     * a cursor holds its lock only for the length of a few page-table
-     * operations, so a stuck count means a lost cursor, not contention. */
-    if (hold || inline_count ||
-        __atomic_load_n(&mm->pt_retire, __ATOMIC_ACQUIRE)) {
-        while (__atomic_load_n(&mm->pt_readers, __ATOMIC_ACQUIRE)) {
-            if (__atomic_load_n(&mm->tlb_holds, __ATOMIC_ACQUIRE)) {
-                uint64_t spin_flags = spin_lock_irqsave(&mm->lock);
-                mm_tlb_hold_t *again = mm->tlb_holds;
-                mm->tlb_holds = NULL;
-                spin_unlock_irqrestore(&mm->lock, spin_flags);
-                /* Republish so a concurrent queue survives the wait. */
-                for (mm_tlb_hold_t *t = again; t; ) {
-                    mm_tlb_hold_t *n = t->next;
-                    t->next = hold;
-                    hold = t;
-                    t = n;
-                }
-            }
-            arch_cpu_relax();
-        }
-    }
-
-    /* The shootdown and pt_readers grace period above are unchanged; now
-     * release ordinary references in batches and unique PT allocations via
-     * pfa_free, never through both ownership paths. */
-    if (inline_count)
-        frame_put_many(inline_frames, inline_count);
-    mm_tlb_release_holds(hold);
-    mm_pt_retire_drain(mm);
-
-    while (spares) {
-        mm_tlb_hold_t *next = spares->next;
-        kfree(spares);
-        spares = next;
-    }
-
-    /* VMA release may drop the final VMO or page-cache owner and therefore
-     * belongs after the same shootdown boundary. */
-    mm_vma_flush_deferred(mm);
-    mm->tlb_pending = 0;
-    mutex_unlock(&mm->tlb_lock);
-}
-
-/*
- * mm_tlb_shootdown_page — local and remote shootdown for a single PTE change made
- * outside the mm_tlb_* transaction machinery (COW faults).
- *
- * Flush the calling CPU as well: COW may be triggered by copy_to_user(),
- * which writes through the direct map and does not take a hardware fault on
- * the stale user translation.  Keep the CPU pinned until all target and
- * generation bookkeeping is complete.
- * Publish the PTE change with a tlb_generation bump so a CPU that left this
- * address space and re-enters it (ASID hardware) flushes on the way in via
- * mm_context_enter, then invalidate only the CPUs currently running this
- * address space (mm->active_cpus) instead of broadcasting to every online
- * CPU.  On QEMU (no ASID) a CPU that is not active flushed its whole TLB on
- * the satp switch, so it cannot hold a stale translation.
- */
-void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr)
-{
-    if (!mm)
-        return;
-
-    preempt_disable();
-    uint64_t generation =
-        __atomic_add_fetch(&mm->tlb_generation, 1, __ATOMIC_RELEASE);
-    arch_mb();
-    arch_tlb_flush_page_local(addr);
-
-    uint32_t targets =
-        __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE) &
-        smp_online_cpu_mask();
-    unsigned current = cpu_current_id();
-    uint32_t flushed = 0;
-    if (current < 32) {
-        /* This pinned CPU was flushed above. */
-        targets &= ~(1U << current);
-        flushed |= 1U << current;
-    }
-
-    if (targets) {
-        if (smp_remote_tlb_flush_supported()) {
-            a20_perf_add(A20_PERF_MM_TLB_REMOTE_CPUS,
-                         (uint64_t)__builtin_popcount(targets));
-            if (smp_remote_tlb_flush_asid(targets, addr, PAGE_SIZE,
-                                          mm->arch_asid) < 0)
-                panic("mm: targeted COW TLB shootdown failed");
-            flushed |= targets;
-        } else {
-            arch_tlb_flush();
-            flushed = smp_online_cpu_mask();
-        }
-    }
-
-    for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS && cpu < 32; cpu++)
-        if (flushed & (1U << cpu))
-            __atomic_store_n(&mm->tlb_cpu_generation[cpu], generation,
-                             __ATOMIC_RELEASE);
-    preempt_enable();
-}
-
 /*
  * MM_VMA_PTE_AUDIT:
  * - VMA write paths live in mm_mmap(), mm_mmap_file(), mm_munmap(),
@@ -602,8 +42,6 @@ void mm_tlb_shootdown_page(mm_struct_t *mm, vaddr_t addr)
  *   and user-copy dirty marking. Each path must document whether it uses a page
  *   TLB flush or full address-space flush.
  */
-
-
 
 int mm_demote_huge_page(mm_struct_t *mm, vaddr_t addr) {
     int level = 0;
@@ -748,8 +186,14 @@ static __attribute__((unused)) int mm_populate_shared_range(mm_struct_t *mm, mm_
  */
 
 mm_struct_t *mm_create(void) {
-    mm_struct_t *mm = kcalloc(1, sizeof(mm_struct_t));
+    mm_struct_t *mm = kmalloc(sizeof(mm_struct_t));
     if (!mm) return NULL;
+    /* Zero everything except the 8 KiB embedded seg_index[] buffer, whose
+     * slots are only ever read below seg_index_count (0 here). */
+    size_t seg_off = __builtin_offsetof(mm_struct_t, seg_index);
+    size_t after_off = seg_off + sizeof(mm->seg_index);
+    memset(mm, 0, seg_off);
+    memset((char *)mm + after_off, 0, sizeof(*mm) - after_off);
 
     mm->pgdir = pt_create();
     if (!mm->pgdir) { kfree(mm); return NULL; }
@@ -834,12 +278,19 @@ void mm_track_huge_mapping(mm_struct_t *mm)
 
 void mm_file_maps_adopt(mm_struct_t *mm)
 {
+    uint8_t uc_flags = 0;
+    bool tracked = false;
     for (mm_seg_t *vma = mm->mmap; vma; vma = vma->next) {
-        if ((vma->vm_flags & VM_FILE) && vma->file_vnode) {
+        uc_flags |= mm_vma_usercopy_bits(vma->vm_flags);
+        if (!tracked && (vma->vm_flags & VM_FILE) && vma->file_vnode) {
             mm_mappings_track(mm);
-            return;
+            tracked = true;
         }
     }
+    if (uc_flags)
+        __atomic_store_n(&mm->usercopy_flags,
+                         (uint8_t)(mm->usercopy_flags | uc_flags),
+                         __ATOMIC_RELEASE);
 }
 
 static void mm_mappings_untrack(mm_struct_t *mm)
@@ -936,121 +387,82 @@ static int mm_destroy_can_defer_leaf_release(const mm_seg_t *vma)
 }
 #endif
 
+#if PTE_D == 0 && !defined(CONFIG_NOMMU)
+static void mm_destroy_mark_shared_dirty(mm_struct_t *mm, mm_seg_t *vma)
+{
+    if ((vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) !=
+            (VM_FILE | VM_SHARED | VM_WRITE) ||
+        !vma->file_vnode || !mm->pgdir)
+        return;
+    for (vaddr_t va = vma->start; va < vma->end; ) {
+        int level = 0;
+        vaddr_t base = va;
+        size_t size = PAGE_SIZE;
+        pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, &base, &size);
+        vaddr_t next = size && base + size > va ? base + size : va + PAGE_SIZE;
+        if (pte && (*pte & PTE_V) && arch_pte_is_leaf(*pte) && (*pte & PTE_W)) {
+            vaddr_t start = base > vma->start ? base : vma->start;
+            uint64_t leaf_end = (uint64_t)base + size;
+            vaddr_t end = leaf_end < vma->end ? (vaddr_t)leaf_end : vma->end;
+            uint64_t index = (vma->backing_offset + start - vma->start) / PAGE_SIZE;
+            for (vaddr_t page_va = start; page_va < end;
+                 page_va += PAGE_SIZE, index++) {
+                page_cache_page_t *cached = page_cache_get(vma->file_vnode, index, 0);
+                if (cached) {
+                    page_cache_mark_dirty(cached);
+                    page_cache_put(cached);
+                }
+            }
+        }
+        va = next > va ? next : va + PAGE_SIZE;
+    }
+}
+#endif
+
 static void mm_destroy_impl(mm_struct_t *mm) {
     if (!mm) return;
     if (!refcount_dec_and_test(&mm->refcount)) return;
 #ifndef CONFIG_NOMMU
     mm_mappings_untrack(mm);
 #endif
-
-    /* No task owns the final mm reference, but remote CPUs can still retain
-     * translations from an earlier timeslice.  Clear those before the direct
-     * free_vma_pages() drops ordinary leaf references. */
-    mm_tlb_invalidate_begin(mm);
-    /* The final mm cannot be entered again. Flush stale translations before
-     * free_vma_pages() or deferred VMA release can return backing storage. */
-    if (!mm->arch_asid)
+    uint32_t active = __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE);
+    int need_tlb = (active != 0) ||
+                   __atomic_load_n(&mm->pt_readers, __ATOMIC_ACQUIRE) != 0;
+    if (need_tlb)
+        mm_tlb_invalidate_begin(mm);
+    if (!mm->arch_asid && active)
         arch_tlb_flush();
-
-    /* Reap Linux AIO contexts owned by this address space before the VMA
-     * list and page table are torn down. */
     aio_context_reap_mm(mm);
-
-    /* Publish any VMA whose teardown was deferred, then walk the list and drop
-     * each VMA's own pages.  free_vma_pages() lives in mm/vma.c; the split
-     * keeps the cold teardown path out of the hot map/unmap code. */
     mm_vma_flush_deferred(mm);
-    /* The segment index holds OWNED references.  Drop them before the VMA
-     * walk below, because vma_put() -> vma_release() -> mm_seg_put() ends the
-     * last other reference to each segment; doing it in the other order would
-     * put segments the index is still pointing at. */
     mm_seg_index_clear(mm);
-    mm_seg_t *vma = mm->mmap;
-    while (vma) {
+    for (mm_seg_t *vma = mm->mmap; vma; vma = vma->next) {
 #if PTE_D == 0 && !defined(CONFIG_NOMMU)
-        /* ARM32 cannot report hardware dirty state. Before final teardown
-         * removes the last evidence of a writable shared-file mapping, mark
-         * its resident cache pages dirty conservatively. */
-        if ((vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
-                (VM_FILE | VM_SHARED | VM_WRITE) && vma->file_vnode &&
-            mm->pgdir) {
-            for (vaddr_t va = vma->start; va < vma->end; ) {
-                int level = 0;
-                vaddr_t base = va;
-                size_t size = PAGE_SIZE;
-                pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level,
-                                           &base, &size);
-                vaddr_t next = size && base + size > va
-                                 ? base + size : va + PAGE_SIZE;
-                if (pte && (*pte & PTE_V) && arch_pte_is_leaf(*pte) &&
-                    (*pte & PTE_W)) {
-                    vaddr_t start = base > vma->start ? base : vma->start;
-                    uint64_t leaf_end = (uint64_t)base + size;
-                    vaddr_t end = leaf_end < vma->end
-                                    ? (vaddr_t)leaf_end : vma->end;
-                    uint64_t index = (vma->backing_offset +
-                                      start - vma->start) / PAGE_SIZE;
-                    for (vaddr_t page_va = start; page_va < end;
-                         page_va += PAGE_SIZE, index++) {
-                        page_cache_page_t *cached = page_cache_get(
-                            vma->file_vnode, index, 0);
-                        if (cached) {
-                            page_cache_mark_dirty(cached);
-                            page_cache_put(cached);
-                        }
-                    }
-                }
-                va = next > va ? next : va + PAGE_SIZE;
-            }
-        }
+        mm_destroy_mark_shared_dirty(mm, vma);
 #endif
-        /* The final mm is unpublished and has no next executor. Eligible
-         * leaves keep their references until the post-shootdown page-table
-         * walk drops each resident/swap leaf exactly once. */
-        if (!mm_destroy_can_defer_leaf_release(vma)) {
+        if (!mm_destroy_can_defer_leaf_release(vma))
             free_vma_pages(mm, vma);
-        }
-        /* mm_tlb_invalidate_finish() also drains deferred VMA releases. Keep
-         * the whole interval list alive across it: a terminal private-file
-         * cache lookup may have to walk past anonymous neighbours. */
-        vma_get(vma);
-        mm_seg_t *next = vma->next;
-        vma_put(mm, vma);
-        vma = next;
     }
-
-    /* free_vma_pages() retired the now-empty page-table pages through
-     * mm_pt_retire_table(); reclaim them before the page table itself goes
-     * away.  The final mm cannot be entered again, so pt_readers is zero here
-     * and the drain completes on its first pass. */
     mm_pt_retire_drain(mm);
-
 #ifdef CONFIG_NOMMU
     for (int i = 0; i < mm->num_nommu_allocs; i++) {
-        if (mm->nommu_allocs[i]) {
-            kfree(mm->nommu_allocs[i]);
-            mm->nommu_allocs[i] = NULL;
-        }
+        kfree(mm->nommu_allocs[i]);
+        mm->nommu_allocs[i] = NULL;
     }
     mm->num_nommu_allocs = 0;
 #endif
-
-    /* Drain any huge-page demotion holds before page-table frames are freed. */
-    mm_tlb_invalidate_finish(mm);
+    if (need_tlb)
+        mm_tlb_invalidate_finish(mm);
+    else
+        mm_tlb_drain_unpublished(mm);
     if (mm->pgdir) {
         pt_destroy_user_mm(mm);
         mm->pgdir = NULL;
     }
-    vma = mm->mmap;
-    while (vma) {
+    for (mm_seg_t *vma = mm->mmap; vma; ) {
         mm_seg_t *next = vma->next;
         vma_put(mm, vma);
         vma = next;
     }
-    /* PT metadata can drop the last VMA segment references while the tree is
-     * destroyed. Their deferred releases run only after the root is gone, and
-     * callbacks must not observe its stale address. Also drain any deferred
-     * releases queued during the retire drain when there was no root left. */
     mm_vma_flush_deferred(mm);
 #ifdef CONFIG_X86_64
     x86_64_ldt_destroy_mm(mm);
@@ -1102,85 +514,86 @@ static int mm_fork_clone_uncovered(mm_struct_t *child, mm_struct_t *parent,
  *   1. in a multithreaded program, another thread of the parent faults at the
  *      same time;
  *   2. under SMP, another CPU is handling a page fault in the parent. */
-static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
-    a20_perf_token_t timing = a20_perf_begin();
-    uint32_t perf_timed = timing.generation != 0;
-    uint64_t fork_impl_start = timing.ticks;
-    uint64_t setup_ticks = 0;
-    uint64_t clone_ticks = 0;
-    if (!parent) return NULL;
-    mm_struct_t *child = kcalloc(1, sizeof(mm_struct_t));
-    if (!child) return NULL;
-    pt_root_t *child_pgdir = pt_create();
-    if (!child_pgdir) { kfree(child); return NULL; }
-    pt_map_kernel(child_pgdir);
-    uint32_t child_asid = arch_mm_context_alloc();
+static void mm_fork_free_vma_pool(mm_seg_t *pool)
+{
+    while (pool) {
+        mm_seg_t *next = pool->next;
+        kfree(pool);
+        pool = next;
+    }
+}
 
+static size_t mm_fork_count_vmas_locked(const mm_struct_t *parent)
+{
+    size_t needed = 0;
+    for (mm_seg_t *pv = parent->mmap; pv; pv = pv->next) {
+        if (!(pv->vm_flags & VM_DONTFORK))
+            needed++;
+    }
+    return needed;
+}
+
+static int mm_fork_lock_and_prepare_pool(mm_struct_t *parent,
+                                         mm_seg_t **pool_out,
+                                         size_t *cap_out,
+                                         uint64_t *flags_out)
+{
     mm_seg_t *vma_pool = NULL;
     size_t vma_capacity = 0;
     uint64_t parent_flags = 0;
     for (;;) {
         mm_tlb_invalidate_begin(parent);
         parent_flags = spin_lock_irqsave(&parent->lock);
-        size_t needed = 0;
-        for (mm_seg_t *pv = parent->mmap; pv; pv = pv->next) {
-            if (!(pv->vm_flags & VM_DONTFORK))
-                needed++;
-        }
+        size_t needed = mm_fork_count_vmas_locked(parent);
         spin_unlock_irqrestore(&parent->lock, parent_flags);
 
         while (vma_capacity < needed) {
-            /* Staging only: every slot is overwritten by the struct copy
-             * below before it is linked, so this one does not need the
-             * constructor's bookkeeping -- but it does need the same
-             * allocator, or a pooled record would be a different size class
-             * from the ones mm_seg_new() hands out. */
-            mm_seg_t *node = kcalloc(1, sizeof(mm_seg_t));
+            /* Staging only: every slot is overwritten by `*cv = *pv` below
+             * before it is linked, so kmalloc skips redundant zeroing while
+             * keeping the exact same size class as mm_seg_new(). */
+            mm_seg_t *node = kmalloc(sizeof(mm_seg_t));
             if (!node) {
-                while (vma_pool) {
-                    node = vma_pool->next;
-                    kfree(vma_pool);
-                    vma_pool = node;
-                }
+                mm_fork_free_vma_pool(vma_pool);
                 mm_tlb_invalidate_finish(parent);
-                arch_mm_context_release(child_asid);
-                pt_destroy_user(child_pgdir);
-                kfree(child);
-                return NULL;
+                return -ENOMEM;
             }
-            refcount_set(&node->refcount, 1);
             node->next = vma_pool;
             vma_pool = node;
             vma_capacity++;
         }
 
         parent_flags = spin_lock_irqsave(&parent->lock);
-        needed = 0;
-        for (mm_seg_t *pv = parent->mmap; pv; pv = pv->next) {
-            if (!(pv->vm_flags & VM_DONTFORK))
-                needed++;
-        }
-        if (needed <= vma_capacity)
+        if (mm_fork_count_vmas_locked(parent) <= vma_capacity)
             break;
         spin_unlock_irqrestore(&parent->lock, parent_flags);
         mm_tlb_invalidate_finish(parent);
     }
+    *pool_out = vma_pool;
+    *cap_out = vma_capacity;
+    *flags_out = parent_flags;
+    return 0;
+}
 
-    *child = *parent;
-    /* The copied index points at the parent's mapping records, and this is a
-     * use-after-free rather than a stale-pointer question: `*child = *parent`
-     * copied an array of OWNED references, so without dropping it the child
-     * would release references it never took -- freeing mappings the parent is
-     * still using, from two addresses that both believe they own them.  The
-     * child's own entries are rebuilt lazily on first use. */
+static void mm_fork_init_child_locked(mm_struct_t *child,
+                                      const mm_struct_t *parent,
+                                      pt_root_t *child_pgdir,
+                                      uint32_t child_asid)
+{
+    /* Copy everything except parent->seg_index[] (8 KiB of parent-owned
+     * pointers); child's own index is populated inline as VMAs are cloned. */
+    size_t seg_off = __builtin_offsetof(mm_struct_t, seg_index);
+    size_t after_off = seg_off + sizeof(child->seg_index);
+    memcpy(child, parent, seg_off);
+    memcpy((char *)child + after_off, (const char *)parent + after_off,
+           sizeof(*child) - after_off);
+
     child->seg_index_state = 0;
     child->seg_index_count = 0;
     child->seg_index_hint = 0;
-    /* The dynamic index buffer is owned by the parent. Do not let the child
-     * clear/free the shallow-copied pointer or treat its entries as owned. */
     child->seg_index_large = NULL;
     child->seg_index_capacity = 0;
-    memset(child->seg_index, 0, sizeof(child->seg_index));
+    memset(child->seg_index_region_hints, 0,
+           sizeof(child->seg_index_region_hints));
     spin_init(&child->lock);
     spin_set_debug(&child->lock, "mm", child);
     spin_init(&child->vma_ref_lock);
@@ -1190,15 +603,9 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
      * MM_FORK_DEFERRED_STATE_REGRESSION_GUARD:
      *
      * parent->deferred_vma is transient writer state, not address-space
-     * contents.  A concurrent mmap writer can have detached VMAs queued here
-     * after dropping parent->lock but before its TLB transaction flushes them.
-     * Copying that queue into the child leaves a stale pointer after the
-     * parent frees it.  If the slab object is then reused by the child's exec
-     * image, destroying the pre-exec child mm frees a live VMA from the new
-     * image and corrupts its mmap list.
-     *
-     * The child owns freshly cloned VMAs below, so it must start with no
-     * deferred release work, just as it starts with no inherited TLB holds.
+     * contents.  The child owns freshly cloned VMAs below, so it must start
+     * with no deferred release work, just as it starts with no inherited TLB
+     * holds.
      */
     child->deferred_vma = NULL;
     child->tlb_holds = NULL;
@@ -1209,8 +616,13 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->arch_ldt = NULL;
 #endif
     child->tlb_pending = 0;
+    child->usercopy_flags = 0;
+    child->tlb_inflight = 0;
+    child->tlb_bypass_active = 0;
     child->tlb_start = 0;
     child->tlb_end = 0;
+    child->tlb_bypass_start = 0;
+    child->tlb_bypass_end = 0;
     child->pt_retire = NULL;
     spin_init(&child->pt_retire_lock);
     spin_set_debug(&child->pt_retire_lock, "mm_pt_retire", child);
@@ -1228,25 +640,28 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->defer_mapping_publication = true;
     child->mappings_prev = child->mappings_next = NULL;
 #endif
-
     child->pgdir = child_pgdir;
+}
 
-    // Copy every VMA
+static int mm_fork_clone_vmas_locked(mm_struct_t *child, mm_struct_t *parent,
+                                     mm_seg_t **vma_pool, size_t *vma_capacity)
+{
     mm_seg_t **tail = &child->mmap;
     mm_seg_t *prev = NULL;
+    int build_index = 1;
     for (mm_seg_t *pv = parent->mmap; pv; pv = pv->next) {
         if (pv->vm_flags & VM_DONTFORK)
             continue;
-        mm_seg_t *cv = vma_pool;
-        vma_pool = vma_pool->next;
-        vma_capacity--;
+        mm_seg_t *cv = *vma_pool;
+        *vma_pool = cv->next;
+        (*vma_capacity)--;
         *cv = *pv;
         refcount_set(&cv->refcount, 1);
         cv->vm_flags &= ~VM_LOCKED;
         if (vma_ref_fork(cv) < 0) {
             vma_release_file(cv);
             kfree(cv);
-            goto fail_locked;
+            return -ENOMEM;
         }
         cv->prev = prev;
         cv->next = NULL;
@@ -1254,12 +669,24 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
         tail = &cv->next;
         prev = cv;
         child->total_vm += (cv->end - cv->start) / PAGE_SIZE;
+        mm_note_vma_flags(child, cv->vm_flags);
+        if (build_index) {
+            if (child->seg_index_count < MM_SEG_INDEX_CAPACITY) {
+                child->seg_index[child->seg_index_count++] = mm_seg_get(cv);
+            } else {
+                mm_seg_index_clear(child);
+                build_index = 0;
+            }
+        }
     }
+    if (build_index)
+        child->seg_index_state = MM_SEG_INDEX_VALID;
+    return 0;
+}
 
-    if (perf_timed)
-        setup_ticks = timer_get_ticks() - fork_impl_start;
-    uint64_t clone_start = perf_timed ? timer_get_ticks() : 0;
-
+static int mm_fork_clone_mappings_locked(mm_struct_t *child,
+                                         mm_struct_t *parent)
+{
     /* parent->lock covers both the VMA snapshot and the page-table clone. */
     for (mm_seg_t *pv = parent->mmap; pv; pv = pv->next) {
         if (pv->vm_flags & (VM_DONTFORK | VM_WIPEONFORK))
@@ -1272,51 +699,72 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
                 pv->end - pv->start >= 1024 * 1024 && !(pv->vm_flags & VM_EXEC) &&
                 !arch_fork_requires_private_copy())
                 continue;
-            /* VMO mappings share canonical frames across fork: the child's
-             * struct-copied VMA already holds a VMO reference (vma_ref_fork).
-             * Clone already-present frames as shared and leave the rest to
-             * lazy faults on the same canonical VMO pages. */
-            if (mm_fork_clone_present_range_vma(child, parent, pv, 1) < 0) {
-                goto fail_locked;
-            }
+            if (mm_fork_clone_present_range_vma(child, parent, pv, 1) < 0)
+                return -ENOMEM;
             continue;
         }
-        if (pv->vm_flags & VM_SHARED) {
-            /* File-backed shared mappings are left populated on demand; fault
-             * under parent->lock would perform blocking file I/O. Anonymous
-             * shared mappings still need backing pages before COW logic runs. */
-            if (!(pv->vm_flags & VM_FILE) &&
-                mm_populate_shared_range(parent, pv) < 0) {
-                goto fail_locked;
-            }
-        }
+        if ((pv->vm_flags & (VM_SHARED | VM_FILE)) == VM_SHARED &&
+            mm_populate_shared_range(parent, pv) < 0)
+            return -ENOMEM;
         if (mm_fork_clone_present_range_vma(
-                child, parent, pv, (pv->vm_flags & VM_SHARED) != 0) < 0) {
-            goto fail_locked;
-        }
+                child, parent, pv, (pv->vm_flags & VM_SHARED) != 0) < 0)
+            return -ENOMEM;
     }
 
-    if (parent->start_brk < parent->brk) {
-        if (mm_fork_clone_uncovered(child, parent, parent->start_brk,
-                                parent->brk) < 0) {
-            goto fail_locked;
-        }
-    }
+    if (parent->start_brk < parent->brk &&
+        mm_fork_clone_uncovered(child, parent, parent->start_brk,
+                                parent->brk) < 0)
+        return -ENOMEM;
 
-    if (parent->stack_bottom && parent->stack_top) {
-        if (mm_fork_clone_uncovered(child, parent, parent->stack_bottom,
-                                parent->stack_top) < 0) {
-            goto fail_locked;
-        }
-    }
+    if (parent->stack_bottom && parent->stack_top &&
+        mm_fork_clone_uncovered(child, parent, parent->stack_bottom,
+                                parent->stack_top) < 0)
+        return -ENOMEM;
 
     /* vDSO/vvar VMAs are VM_DONTFORK (skipped by the clone loops above);
      * re-map the global frames explicitly so the child's AT_SYSINFO_EHDR
      * stays valid (mm/vdso.h). */
-    if (parent->has_vdso) {
-        if (vdso_fork_map(child) < 0)
-            goto fail_locked;
+    if (parent->has_vdso && vdso_fork_map(child) < 0)
+        return -ENOMEM;
+    return 0;
+}
+
+static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
+    a20_perf_token_t timing = a20_perf_begin();
+    uint32_t perf_timed = timing.generation != 0;
+    uint64_t fork_impl_start = timing.ticks;
+    uint64_t setup_ticks = 0;
+    uint64_t clone_ticks = 0;
+    if (!parent) return NULL;
+    mm_struct_t *child = kmalloc(sizeof(mm_struct_t));
+    if (!child) return NULL;
+    pt_root_t *child_pgdir = pt_create();
+    if (!child_pgdir) { kfree(child); return NULL; }
+    pt_map_kernel(child_pgdir);
+    uint32_t child_asid = arch_mm_context_alloc();
+
+    mm_seg_t *vma_pool = NULL;
+    size_t vma_capacity = 0;
+    uint64_t parent_flags = 0;
+    if (mm_fork_lock_and_prepare_pool(parent, &vma_pool, &vma_capacity,
+                                      &parent_flags) < 0) {
+        arch_mm_context_release(child_asid);
+        pt_destroy_user(child_pgdir);
+        kfree(child);
+        return NULL;
     }
+
+    mm_fork_init_child_locked(child, parent, child_pgdir, child_asid);
+    if (mm_fork_clone_vmas_locked(child, parent, &vma_pool, &vma_capacity) < 0)
+        goto fail_locked;
+
+    if (perf_timed)
+        setup_ticks = timer_get_ticks() - fork_impl_start;
+    uint64_t clone_start = perf_timed ? timer_get_ticks() : 0;
+
+    if (mm_fork_clone_mappings_locked(child, parent) < 0)
+        goto fail_locked;
+
     if (perf_timed)
         clone_ticks = timer_get_ticks() - clone_start;
 #ifndef CONFIG_NOMMU
@@ -1327,12 +775,7 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     spin_unlock_irqrestore(&parent->lock, parent_flags);
     uint64_t finish_start = perf_timed ? timer_get_ticks() : 0;
 
-    while (vma_pool) {
-        mm_seg_t *next = vma_pool->next;
-        kfree(vma_pool);
-        vma_pool = next;
-    }
-
+    mm_fork_free_vma_pool(vma_pool);
     mm_tlb_invalidate_finish(parent);
 #ifdef CONFIG_X86_64
     if (x86_64_ldt_clone_mm(child, parent) < 0) {
@@ -1350,11 +793,7 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
 fail_locked:
     spin_unlock_irqrestore(&parent->lock, parent_flags);
     mm_tlb_invalidate_finish(parent);
-    while (vma_pool) {
-        mm_seg_t *next = vma_pool->next;
-        kfree(vma_pool);
-        vma_pool = next;
-    }
+    mm_fork_free_vma_pool(vma_pool);
     mm_destroy(child);
     return NULL;
 }

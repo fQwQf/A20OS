@@ -39,42 +39,7 @@
 #include "abi/native/vmar.h"
 #include "abi/native/ipc_internal.h"
 #include "abi/native/resource.h"
-
-#define A20_ARG(n) (args->arg[(n)])
-
-extern struct a20_ht_internal *task_get_a20_ht(task_t *t);
-extern struct a20_ht_internal *task_get_a20_ht_ref(task_t *t);
-extern void a20_ht_put_ref(struct a20_ht_internal *ht);
-extern int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
-                                  uint16_t type, a20_rights_t rights);
-extern int64_t a20_handle_install_temporal(struct a20_ht_internal *ht, void *object,
-                                           uint16_t type, a20_rights_t rights,
-                                           uint64_t expiry_tick, uint32_t remaining_ops,
-                                           uint32_t temporal_flags, uint8_t security_label);
-extern int64_t a20_handle_install_temporal_class(
-    struct a20_ht_internal *ht, void *object, uint16_t type,
-    a20_rights_t rights, uint64_t expiry_tick, uint32_t remaining_ops,
-    uint32_t temporal_flags, uint8_t security_label,
-    uint16_t security_categories);
-extern int64_t a20_handle_lookup_internal(struct a20_ht_internal *ht, a20_handle_t h,
-                                           uint16_t expected_type, a20_rights_t required_rights,
-                                           a20_handle_entry_t *out);
-extern int64_t a20_handle_lookup_ref_internal(struct a20_ht_internal *ht,
-                                               a20_handle_t h,
-                                               uint16_t expected_type,
-                                               a20_rights_t required_rights,
-                                               a20_handle_entry_t *out);
-extern int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
-extern void a20_object_ref(void *object, uint16_t type);
-extern void a20_object_release(void *object, uint16_t type);
-
-extern uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
-extern void a20_ht_set_label(struct a20_ht_internal *ht, uint8_t label);
-
-extern int64_t a20_native_vfs_result(int r);
-extern int copy_path_from_user(char *dst, const char *uptr, uint32_t len);
-extern void resolve_path(const char *in, char *out);
-extern int64_t sys_a20_path_open(const a20_syscall_args_t *args);
+#include "sys_native_internal.h"
 
 static int a20_mm_user_range_ok(uint64_t va, size_t n)
 {
@@ -113,6 +78,110 @@ static uint32_t a20_vm_prot_eff(uint32_t prot, a20_rights_t rights)
     return eff;
 }
 
+static int64_t a20_vm_map_validate(const a20_vm_map_args_t *kargs,
+                                   size_t *length_out, int *fixed_out)
+{
+    uint32_t bad_prot = kargs->prot & ~(A20_PROT_READ | A20_PROT_WRITE | A20_PROT_EXEC);
+    uint32_t bad_flags = kargs->flags & ~(A20_MAP_SHARED | A20_MAP_PRIVATE |
+                                          MAP_FIXED | MAP_FIXED_NOREPLACE);
+    if (!kargs->length || kargs->length > SIZE_MAX - (PAGE_SIZE - 1) ||
+        bad_prot || bad_flags ||
+        (kargs->flags & (A20_MAP_SHARED | A20_MAP_PRIVATE)) ==
+            (A20_MAP_SHARED | A20_MAP_PRIVATE))
+        return -A20_ERR_INVALID_ARGUMENT;
+    size_t length = ROUND_UP((size_t)kargs->length, PAGE_SIZE);
+    int fixed = (int)(kargs->flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
+    if (length > USER_VA_LIMIT || kargs->addr_hint >= USER_VA_LIMIT ||
+        ((kargs->offset | kargs->addr_hint) & (PAGE_SIZE - 1)) ||
+        (fixed && !kargs->addr_hint))
+        return -A20_ERR_INVALID_ARGUMENT;
+    *length_out = length;
+    *fixed_out = fixed;
+    return A20_OK;
+}
+
+static int64_t a20_vm_map_resolve_source(struct a20_ht_internal *ht,
+                                         const a20_vm_map_args_t *kargs,
+                                         size_t length, uint32_t *prot_io,
+                                         a20_handle_entry_t *src,
+                                         struct vmo **anon_out)
+{
+    if (kargs->source == A20_HANDLE_NULL) {
+        if (kargs->flags & A20_MAP_PRIVATE)
+            return A20_OK;
+        *anon_out = vmo_create(VMO_ANONYMOUS, length, 0);
+        return *anon_out ? A20_OK : -A20_ERR_NO_MEMORY;
+    }
+    int64_t r = a20_handle_lookup_ref_internal(ht, kargs->source,
+                                               A20_OBJ_INVALID, A20_RIGHT_MAP, src);
+    if (r < 0)
+        return r;
+    a20_rights_t rights = src->rights;
+    if ((kargs->flags & A20_MAP_PRIVATE) && src->type == A20_OBJ_FILE &&
+        (rights & A20_RIGHT_READ))
+        rights |= A20_RIGHT_WRITE;
+    *prot_io = a20_vm_prot_eff(*prot_io, rights);
+    if ((kargs->flags & (A20_MAP_SHARED | A20_MAP_PRIVATE)) && *prot_io != kargs->prot)
+        return -A20_ERR_ACCESS;
+    if (src->type != A20_OBJ_MEMORY && src->type != A20_OBJ_FILE &&
+        src->type != A20_OBJ_DEVICE)
+        return -A20_ERR_INVALID_ARGUMENT;
+    if (src->type == A20_OBJ_MEMORY && (kargs->flags & A20_MAP_PRIVATE))
+        return -A20_ERR_NOT_SUPPORTED;
+    if (src->type != A20_OBJ_MEMORY && !(src->rights & A20_RIGHT_READ))
+        return -A20_ERR_ACCESS;
+    return A20_OK;
+}
+
+static int64_t a20_vm_map_install_locked(mm_struct_t *mm, task_t *cur,
+                                         const a20_vm_map_args_t *kargs,
+                                         size_t length, int fixed, uint32_t prot,
+                                         vmar_t *route, a20_handle_entry_t *src,
+                                         struct vmo *anonymous, vaddr_t *addr_out)
+{
+    uint64_t limit = cur->limits.as / PAGE_SIZE;
+    if (cur->limits.as != UINT64_MAX &&
+        (mm->total_vm > limit || length / PAGE_SIZE > limit - mm->total_vm))
+        return -A20_ERR_NO_MEMORY;
+    vaddr_t addr = (vaddr_t)kargs->addr_hint;
+    int placement = (int)(kargs->flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
+    if (route && !fixed) {
+        if (!addr || (addr & (PAGE_SIZE - 1)) ||
+            !vmar_contains(route, addr, length) ||
+            mm_range_overlaps(mm, addr, length, NULL))
+            addr = mm_find_gap(mm, route->base, length);
+        if (!addr || !vmar_contains(route, addr, length))
+            return -A20_ERR_NO_SPACE;
+        placement = MAP_FIXED_NOREPLACE;
+    }
+    int mprot = a20_prot_to_mmap(prot);
+    int mshare = (kargs->flags & A20_MAP_PRIVATE) ? MAP_PRIVATE : MAP_SHARED;
+    if (kargs->source == A20_HANDLE_NULL && (kargs->flags & A20_MAP_PRIVATE)) {
+        addr = mm_mmap_native_locked(mm, addr, length, mprot,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | placement);
+        if (!mm_addr_is_error(addr) && route) {
+            mm_seg_t *seg = mm_seg_find(mm, addr);
+            if (seg) { vmar_acquire(route); seg->vmar_owner = route; }
+        }
+    } else if (anonymous || src->type == A20_OBJ_MEMORY) {
+        struct vmo *vmo = anonymous ? anonymous : (struct vmo *)src->object;
+        addr = mm_mmap_vmo_cap_locked(mm, addr, length, mprot,
+                                      mshare | placement, vmo, kargs->offset,
+                                      prot, route);
+    } else {
+        int fshare = (kargs->flags & A20_MAP_SHARED) ? MAP_SHARED : MAP_PRIVATE;
+        addr = mm_mmap_file_cap_locked(mm, addr, length, mprot,
+                                       fshare | placement, (struct vfile *)src->object,
+                                       kargs->offset, prot, route);
+        if (!mm_addr_is_error(addr))
+            src->object = NULL;
+    }
+    if (mm_addr_is_error(addr))
+        return a20_native_vfs_result(mm_addr_error(addr));
+    *addr_out = addr;
+    return A20_OK;
+}
+
 int64_t sys_a20_vm_map(const a20_syscall_args_t *args)
 {
     a20_vm_map_args_t *uargs = (void *)(uintptr_t)A20_ARG(0);
@@ -120,18 +189,10 @@ int64_t sys_a20_vm_map(const a20_syscall_args_t *args)
     a20_vm_map_args_t kargs;
     A20_VALIDATE_AND_COPY(uargs, kargs);
 
-    if (!kargs.length || kargs.length > SIZE_MAX - (PAGE_SIZE - 1) ||
-        (kargs.prot & ~(A20_PROT_READ | A20_PROT_WRITE | A20_PROT_EXEC)) ||
-        (kargs.flags & ~(A20_MAP_SHARED | A20_MAP_PRIVATE | MAP_FIXED | MAP_FIXED_NOREPLACE)) ||
-        ((kargs.flags & (A20_MAP_SHARED | A20_MAP_PRIVATE)) == (A20_MAP_SHARED | A20_MAP_PRIVATE)))
-        return -A20_ERR_INVALID_ARGUMENT;
-    size_t length = ROUND_UP((size_t)kargs.length, PAGE_SIZE);
-    if (length > USER_VA_LIMIT || kargs.addr_hint >= USER_VA_LIMIT ||
-        (kargs.offset & (PAGE_SIZE - 1)))
-        return -A20_ERR_INVALID_ARGUMENT;
-    int fixed = kargs.flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
-    if ((kargs.addr_hint & (PAGE_SIZE - 1)) || (fixed && !kargs.addr_hint))
-        return -A20_ERR_INVALID_ARGUMENT;
+    size_t length = 0;
+    int fixed = 0;
+    int64_t r = a20_vm_map_validate(&kargs, &length, &fixed);
+    if (r < 0) return r;
 
     task_t *cur = proc_current();
     if (!cur || !cur->mm) return -A20_ERR_FAULT;
@@ -141,7 +202,6 @@ int64_t sys_a20_vm_map(const a20_syscall_args_t *args)
     vmar_t *route = NULL;
     a20_handle_entry_t src = {0};
     struct vmo *anonymous = NULL;
-    int64_t r = A20_OK;
     uint32_t prot = kargs.prot;
     if (kargs.vmar != A20_HANDLE_NULL) {
         a20_handle_entry_t ve;
@@ -154,106 +214,24 @@ int64_t sys_a20_vm_map(const a20_syscall_args_t *args)
             r = -A20_ERR_ACCESS;
             goto out;
         }
-        /* Check before MAP_FIXED can replace an existing mapping. Rolling
-         * back an out-of-region map afterwards cannot restore its victim. */
         if (fixed && !vmar_contains(route, kargs.addr_hint, length)) {
             r = -A20_ERR_NO_SPACE;
             goto out;
         }
     }
-    if (kargs.source != A20_HANDLE_NULL) {
-        r = a20_handle_lookup_ref_internal(ht, kargs.source, A20_OBJ_INVALID,
-                                           A20_RIGHT_MAP, &src);
-        if (r < 0) goto out;
-        a20_rights_t map_rights = src.rights;
-        /* A private file mapping cannot write back to its source. Anyone
-         * allowed to read it may also create and modify a private copy. */
-        if ((kargs.flags & A20_MAP_PRIVATE) && src.type == A20_OBJ_FILE &&
-            (map_rights & A20_RIGHT_READ))
-            map_rights |= A20_RIGHT_WRITE;
-        prot = a20_vm_prot_eff(prot, map_rights);
-        if ((kargs.flags & (A20_MAP_SHARED | A20_MAP_PRIVATE)) && prot != kargs.prot) {
-            r = -A20_ERR_ACCESS;
-            goto out;
-        }
-        if (src.type != A20_OBJ_MEMORY && src.type != A20_OBJ_FILE &&
-            src.type != A20_OBJ_DEVICE) {
-            r = -A20_ERR_INVALID_ARGUMENT;
-            goto out;
-        }
-        if (src.type == A20_OBJ_MEMORY && (kargs.flags & A20_MAP_PRIVATE)) {
-            /* VMO mappings retain canonical shared pages across fork. A
-             * private VMO shadow is a separate operation, not this mode. */
-            r = -A20_ERR_NOT_SUPPORTED;
-            goto out;
-        }
-        if (src.type != A20_OBJ_MEMORY && !(src.rights & A20_RIGHT_READ)) {
-            r = -A20_ERR_ACCESS;
-            goto out;
-        }
-    } else if (!(kargs.flags & A20_MAP_PRIVATE)) {
-        anonymous = vmo_create(VMO_ANONYMOUS, length, 0);
-        if (!anonymous) {
-            r = -A20_ERR_NO_MEMORY;
-            goto out;
-        }
-    }
+    r = a20_vm_map_resolve_source(ht, &kargs, length, &prot, &src, &anonymous);
+    if (r < 0) goto out;
 
     mm_struct_t *mm = cur->mm;
-    vaddr_t addr = (vaddr_t)kargs.addr_hint;
-    int placement = kargs.flags & (MAP_FIXED | MAP_FIXED_NOREPLACE);
-    mm_tlb_invalidate_begin(mm);
+    vaddr_t addr = 0;
+    int need_tlb = (kargs.flags & MAP_FIXED) != 0;
+    if (need_tlb) mm_tlb_invalidate_begin(mm);
     uint64_t lock_flags = spin_lock_irqsave(&mm->lock);
-    uint64_t limit = cur->limits.as / PAGE_SIZE;
-    if (cur->limits.as != UINT64_MAX &&
-        (mm->total_vm > limit || length / PAGE_SIZE > limit - mm->total_vm)) {
-        r = -A20_ERR_NO_MEMORY;
-        goto unlock;
-    }
-    if (route && !fixed) {
-        /* Gap selection, containment and insertion share mm->lock. A hint
-         * never lets the core gap search escape the reservation. */
-        if (!addr || (addr & (PAGE_SIZE - 1)) ||
-            !vmar_contains(route, addr, length) ||
-            mm_range_overlaps(mm, addr, length, NULL))
-            addr = mm_find_gap(mm, route->base, length);
-        if (!addr || !vmar_contains(route, addr, length)) {
-            r = -A20_ERR_NO_SPACE;
-            goto unlock;
-        }
-        placement = MAP_FIXED_NOREPLACE;
-    }
-    if (kargs.source == A20_HANDLE_NULL && (kargs.flags & A20_MAP_PRIVATE)) {
-        /* Ordinary private anonymous memory participates in the normal COW
-         * fork path. VMO-backed pages deliberately preserve shared identity. */
-        addr = mm_mmap_native_locked(mm, addr, length, a20_prot_to_mmap(prot),
-                                      MAP_PRIVATE | MAP_ANONYMOUS | placement);
-        if (!mm_addr_is_error(addr) && route) {
-            mm_seg_t *segment = mm_seg_find(mm, addr);
-            if (segment) {
-                vmar_acquire(route);
-                segment->vmar_owner = route;
-            }
-        }
-    } else if (anonymous || src.type == A20_OBJ_MEMORY) {
-        struct vmo *vmo = anonymous ? anonymous : (struct vmo *)src.object;
-        addr = mm_mmap_vmo_cap_locked(mm, addr, length, a20_prot_to_mmap(prot),
-                                      ((kargs.flags & A20_MAP_PRIVATE) ? MAP_PRIVATE : MAP_SHARED) |
-                                          placement, vmo, kargs.offset, prot, route);
-    } else {
-        addr = mm_mmap_file_cap_locked(mm, addr, length, a20_prot_to_mmap(prot),
-                                   ((kargs.flags & A20_MAP_SHARED) ? MAP_SHARED : MAP_PRIVATE) | placement,
-                                   (struct vfile *)src.object, kargs.offset, prot, route);
-        if (!mm_addr_is_error(addr))
-            src.object = NULL; /* VMA consumes the file lookup reference. */
-    }
-    if (mm_addr_is_error(addr)) {
-        r = a20_native_vfs_result(mm_addr_error(addr));
-        goto unlock;
-    }
-unlock:
+    r = a20_vm_map_install_locked(mm, cur, &kargs, length, fixed, prot,
+                                  route, &src, anonymous, &addr);
     spin_unlock_irqrestore(&mm->lock, lock_flags);
-    mm_tlb_invalidate_finish(mm);
+    if (need_tlb) mm_tlb_invalidate_finish(mm);
+    else mm_vma_flush_deferred(mm);
     if (r < 0) goto out;
     kargs.out_addr = addr;
     if (a20_copy_struct_to_user(uargs, &kargs, sizeof(kargs)) < 0) {
@@ -528,6 +506,27 @@ int64_t sys_a20_vm_advise(const a20_syscall_args_t *args)
  * shared VMO frames (docs/zh/native-abi/09-… §8 vm_remap row).  prot, when
  * non-zero, re-applies protection over the resulting range.
  */
+static int a20_vm_remap_locked(mm_struct_t *mm, uint64_t old_addr,
+                               uint64_t old_len, uint64_t new_len,
+                               uint32_t prot, uint64_t new_addr_hint,
+                               vaddr_t *out)
+{
+    mm_seg_t *source = mm_seg_find(mm, old_addr);
+    if (!source || source->start > old_addr || source->end <= old_addr)
+        return -EFAULT;
+    if (prot && (prot & ~source->max_prot))
+        return -EACCES;
+    if (prot) {
+        int filtered = mm_wx_filter_prot(prot, "native_remap");
+        if (filtered < 0)
+            return filtered;
+        prot = (uint32_t)filtered;
+    }
+    return mm_mremap_native_locked(mm, (vaddr_t)old_addr, (size_t)old_len,
+                                   (size_t)new_len, (vaddr_t)new_addr_hint,
+                                   (int)prot, out);
+}
+
 int64_t sys_a20_vm_remap(const a20_syscall_args_t *args)
 {
     uint64_t old_addr = A20_ARG(0);
@@ -548,12 +547,13 @@ int64_t sys_a20_vm_remap(const a20_syscall_args_t *args)
 
     mm_struct_t *mm = cur->mm;
     int write_guard = 0;
+    int check_prot = prot ? (int)prot : -1;
 retry_native_remap:
-    if (!write_guard) {
+    if (!write_guard &&
+        (__atomic_load_n(&mm->usercopy_flags, __ATOMIC_ACQUIRE) & MM_UC_HAS_SHARED_FILE)) {
         uint64_t check_flags = spin_lock_irqsave(&mm->lock);
         int needs_gate = mm_mremap_needs_shared_write_locked(
-            mm, (vaddr_t)old_addr, (size_t)old_len,
-            prot ? (int)prot : -1);
+            mm, (vaddr_t)old_addr, (size_t)old_len, check_prot);
         spin_unlock_irqrestore(&mm->lock, check_flags);
         if (needs_gate) {
             if (mm_shared_write_enter_wait() < 0)
@@ -563,9 +563,9 @@ retry_native_remap:
     }
     mm_tlb_invalidate_begin(mm);
     uint64_t flags = spin_lock_irqsave(&mm->lock);
-    if (!write_guard && mm_mremap_needs_shared_write_locked(
-            mm, (vaddr_t)old_addr, (size_t)old_len,
-            prot ? (int)prot : -1)) {
+    if (!write_guard && (mm->usercopy_flags & MM_UC_HAS_SHARED_FILE) &&
+        mm_mremap_needs_shared_write_locked(
+            mm, (vaddr_t)old_addr, (size_t)old_len, check_prot)) {
         spin_unlock_irqrestore(&mm->lock, flags);
         mm_tlb_invalidate_finish(mm);
         if (mm_shared_write_enter_wait() < 0)
@@ -573,38 +573,14 @@ retry_native_remap:
         write_guard = 1;
         goto retry_native_remap;
     }
-    mm_seg_t *source = mm_seg_find(mm, old_addr);
-    int r = 0;
     vaddr_t out = 0;
-    if (!source || source->start > old_addr || source->end <= old_addr) {
-        r = -EFAULT;
-        goto remap_out;
-    }
-    /* Reject permission errors before a move can invalidate the old address.
-     * Source validation and remap share the lock with protect and unmap.  The
-     * ceiling applies to every mapping, so a native remap cannot widen a Linux
-     * shmat(SHM_RDONLY) or read-only shared file mapping either. */
-    if (prot && (prot & ~source->max_prot)) {
-        r = -EACCES;
-        goto remap_out;
-    }
-    if (prot) {
-        int filtered = mm_wx_filter_prot(prot, "native_remap");
-        if (filtered < 0) {
-            r = filtered;
-            goto remap_out;
-        }
-        prot = (uint32_t)filtered;
-    }
-    r = mm_mremap_native_locked(mm, (vaddr_t)old_addr, (size_t)old_len,
-                      (size_t)new_len, (vaddr_t)new_addr_hint, (int)prot, &out);
-remap_out:
+    int r = a20_vm_remap_locked(mm, old_addr, old_len, new_len, prot,
+                                new_addr_hint, &out);
     spin_unlock_irqrestore(&mm->lock, flags);
     mm_tlb_invalidate_finish(mm);
     if (write_guard)
         mm_shared_write_leave();
-    if (r < 0) return a20_mm_errno_map(r);
-    return (int64_t)out;
+    return r < 0 ? a20_mm_errno_map(r) : (int64_t)out;
 }
 
 int64_t sys_a20_vm_lock(const a20_syscall_args_t *args)

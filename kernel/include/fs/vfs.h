@@ -359,9 +359,11 @@ typedef struct vfile {
      * explicit CLOSE_CONFIRM. Token-only peers may receive tokenized CLOSE
      * requests, but cannot safely retry an ambiguous outcome. */
     uint8_t         close_token_capable;
+    uint8_t         shutdown_shard;
     uint32_t        backend_close_state;
     mutex_t         backend_close_lock;
     struct vfile   *shutdown_next;
+    struct vfile   *shutdown_prev;
     int             flags;
     unsigned        fd_slots;       /* descriptor slots, excluding temporary pins */
     size_t          offset;
@@ -472,6 +474,9 @@ typedef struct mount {
     /* Namespace lifetime state is separate from Linux MS_* flags. In
      * particular MS_NOSUID == 2 must never hide a live mount from lookup. */
     unsigned int    detached;
+    /* Live dcache entries referencing this mount (maintained under
+     * g_dcache_lock), allowing unmount to skip or bound dcache teardown. */
+    unsigned int    dcache_entries;
 } mount_t;
 
 /* mount_t::flags bits.  The low four are deliberately identical to Linux's
@@ -701,6 +706,7 @@ int      vfs_mknod(const char *path, int mode, uint32_t rdev);
 int      vfs_fcntl(int fd, int cmd, long arg);
 int      vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg);
 int      vfs_flock(int fd, int operation);
+bool     vfs_has_process_locks(void);
 void     vfs_release_process_locks(int pid);
 void     vfs_release_process_file_locks(vfile_t *vf, int pid);
 

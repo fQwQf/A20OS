@@ -26,6 +26,7 @@ const MSG_DONTWAIT: i32 = 0x40;
 const MSG_WAITALL: i32 = 0x100;
 
 const EAGAIN: i32 = 11;
+#[cfg(test)]
 const EINTR: i32 = 4;
 const ENOTSOCK: i32 = 88;
 const ERESTARTSYS: i32 = 512;
@@ -130,107 +131,143 @@ unsafe fn wait_deadline_of(start: u64, deadline: u64, recv_timeout: u64) -> u64 
     }
 }
 
-/// One receive attempt, including its own park-and-retry loop.  The C entry
-/// calls this again for each MSG_WAITALL chunk, so it takes a fresh start tick
-/// exactly as the recursive C call did.
-unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
-                    flags: i32, addr: *mut c_void, addrlen: *mut usize,
-                    meta: *mut c_void, deadline: u64) -> i32 {
-    let dontwait = (flags & MSG_DONTWAIT) != 0;
-    let start = a20_net_recv_now();
-    let peek = (flags & MSG_PEEK) != 0;
-    let trunc_datagram = (flags & MSG_TRUNC) != 0 && *v.sock_type != SOCK_STREAM;
-
-    if !(*v.ch_ep).is_null() {
-        /* Channel-backed: plain data lives on the internal channel, SCM_RIGHTS
-         * messages on the legacy queue.  Drain legacy first so fd-carrying
-         * messages keep their delivery order. */
-        loop {
-            let mut r: i32 = -EAGAIN;
-            let irq = a20_net_recv_lock(s);
-            let head = *v.rx_head;
-            if !head.is_null() {
-                if peek {
-                    let mut avail = 0usize;
-                    let mut n = 0usize;
-                    a20_net_recv_peek_msg(head, buf, len, addr, addrlen, meta,
-                                          &mut avail, &mut n);
-                    let _ = avail;
-                    r = n as i32;
-                } else {
-                    r = a20_net_recv_dequeue(s, buf, len, addr, addrlen, meta);
-                }
-                /* Stream coalescing keeps the SCM_RIGHTS fd semantics. */
-                if r >= 0 && *v.sock_type == SOCK_STREAM && !peek {
-                    let mut total = r as usize;
-                    while total < len && !(*v.rx_head).is_null() {
-                        let nr = a20_net_recv_dequeue(
-                            s, (buf as *mut u8).add(total) as *mut c_void,
-                            len - total, ptr::null_mut(), ptr::null_mut(), meta);
-                        if nr <= 0 {
-                            break;
-                        }
-                        total += nr as usize;
+unsafe fn recv_channel_once(
+    s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
+    dontwait: bool, peek: bool, addr: *mut c_void, addrlen: *mut usize,
+    meta: *mut c_void, start: u64, deadline: u64,
+) -> i32 {
+    /* Channel-backed: plain data lives on the internal channel, SCM_RIGHTS
+     * messages on the legacy queue.  Drain legacy first so fd-carrying
+     * messages keep their delivery order. */
+    loop {
+        let mut r: i32 = -EAGAIN;
+        let irq = a20_net_recv_lock(s);
+        let head = *v.rx_head;
+        if !head.is_null() {
+            if peek {
+                let mut avail = 0usize;
+                let mut n = 0usize;
+                a20_net_recv_peek_msg(head, buf, len, addr, addrlen, meta,
+                                      &mut avail, &mut n);
+                let _ = avail;
+                r = n as i32;
+            } else {
+                r = a20_net_recv_dequeue(s, buf, len, addr, addrlen, meta);
+            }
+            /* Stream coalescing keeps the SCM_RIGHTS fd semantics. */
+            if r >= 0 && *v.sock_type == SOCK_STREAM && !peek {
+                let mut total = r as usize;
+                while total < len && !(*v.rx_head).is_null() {
+                    let nr = a20_net_recv_dequeue(
+                        s, (buf as *mut u8).add(total) as *mut c_void,
+                        len - total, ptr::null_mut(), ptr::null_mut(), meta);
+                    if nr <= 0 {
+                        break;
                     }
-                    r = total as i32;
+                    total += nr as usize;
                 }
+                r = total as i32;
             }
-            if r == -EAGAIN {
-                r = a20_net_recv_channel(s, buf, len, if peek { 1 } else { 0 });
+        }
+        if r == -EAGAIN {
+            r = a20_net_recv_channel(s, buf, len, if peek { 1 } else { 0 });
+        }
+        if r >= 0 {
+            /* Channel delivery has no net_msg metadata; supply
+             * SCM_CREDENTIALS from the latest sender record. */
+            if !meta.is_null() {
+                a20_net_recv_creds(s, meta);
             }
-            if r >= 0 {
-                /* Channel delivery has no net_msg metadata; supply
-                 * SCM_CREDENTIALS from the latest sender record. */
-                if !meta.is_null() {
-                    a20_net_recv_creds(s, meta);
-                }
-                let mut wq = WakeQ::new();
-                a20_net_recv_wakeq_init(wq.as_mut_ptr());
-                a20_net_recv_collect_write(s, wq.as_mut_ptr());
-                a20_net_recv_unlock(s, irq);
-                a20_net_recv_wakeq_flush(wq.as_mut_ptr());
-                return r;
-            }
-            if r != -EAGAIN {
-                a20_net_recv_unlock(s, irq);
-                return r;
-            }
-            if a20_net_recv_have_task() == 0 {
-                a20_net_recv_unlock(s, irq);
-                return -EAGAIN;
-            }
-            if a20_net_recv_has_signal() != 0 {
-                a20_net_recv_unlock(s, irq);
-                return -ERESTARTSYS;
-            }
-            if deadline_passed(s, start, deadline, 1) {
-                a20_net_recv_unlock(s, irq);
-                return -EAGAIN;
-            }
-            if *v.nonblock != 0 || dontwait || *v.closed != 0
-                || *v.peer_closed != 0 || *v.peer_shut_wr != 0 || *v.shut_rd != 0
-            {
-                let eof = *v.closed != 0 || *v.peer_closed != 0
-                    || *v.peer_shut_wr != 0 || *v.shut_rd != 0;
-                a20_net_recv_unlock(s, irq);
-                return if eof { 0 } else { -EAGAIN };
-            }
-            let wd = wait_deadline_of(start, deadline, *v.recv_timeout_ticks);
+            let mut wq = WakeQ::uninit();
+            a20_net_recv_wakeq_init(wq.as_mut_ptr());
+            a20_net_recv_collect_write(s, wq.as_mut_ptr());
             a20_net_recv_unlock(s, irq);
-            let e = a20_net_recv_park(s, wd, 1, 0);
-            if e == 0 {
-                continue;
-            }
+            a20_net_recv_wakeq_flush(wq.as_mut_ptr());
+            return r;
+        }
+        if r != -EAGAIN {
+            a20_net_recv_unlock(s, irq);
+            return r;
+        }
+        if a20_net_recv_have_task() == 0 {
+            a20_net_recv_unlock(s, irq);
+            return -EAGAIN;
+        }
+        if a20_net_recv_has_signal() != 0 {
+            a20_net_recv_unlock(s, irq);
+            return -ERESTARTSYS;
+        }
+        if deadline_passed(s, start, deadline, 1) {
+            a20_net_recv_unlock(s, irq);
+            return -EAGAIN;
+        }
+        let eof = *v.closed != 0 || *v.peer_closed != 0
+            || *v.peer_shut_wr != 0 || *v.shut_rd != 0;
+        if *v.nonblock != 0 || dontwait || eof {
+            a20_net_recv_unlock(s, irq);
+            return if eof { 0 } else { -EAGAIN };
+        }
+        let wd = wait_deadline_of(start, deadline, *v.recv_timeout_ticks);
+        a20_net_recv_unlock(s, irq);
+        let e = a20_net_recv_park(s, wd, 1, 0);
+        if e != 0 {
             return e;
         }
     }
+}
 
+unsafe fn recv_queue_finish(
+    s: *mut c_void, v: &RecvView, irq: u64, rx_count_before: i32,
+    mut r: i32, eof: bool,
+) -> i32 {
+    if r == -EAGAIN && eof {
+        r = 0;
+    }
+    /* Accounting is deliberately outside the socket lock: net_inet_rx_consumed
+     * takes the lwIP lock, and the two must never nest.  A peeked stream
+     * message is charged too -- the bytes are in the receive queue
+     * either way, and never charging them would stall the window once
+     * the queue filled.  The cost is that repeated peeks of the same
+     * head keep re-charging it. */
+    let recved = if r > 0 && *v.sock_type == SOCK_STREAM { r } else { 0 };
+    let freed_slot = *v.rx_count < rx_count_before;
+    let queue_reopened = freed_slot && rx_count_before >= v.rx_queue_limit;
+    let need_write = r >= 0 && freed_slot;
+    let need_read = r > 0 && !(*v.rx_head).is_null();
+    let mut wake_q = WakeQ::uninit();
+    let mut overflow_write = 0i32;
+    if need_write || need_read {
+        a20_net_recv_wakeq_init(wake_q.as_mut_ptr());
+        if need_write {
+            overflow_write = a20_net_recv_collect_write(s, wake_q.as_mut_ptr());
+        }
+        if need_read {
+            a20_net_recv_collect_read(s, wake_q.as_mut_ptr());
+        }
+    }
+    a20_net_recv_unlock(s, irq);
+    if need_write || need_read {
+        a20_net_recv_wakeq_flush(wake_q.as_mut_ptr());
+    }
+    if overflow_write != 0 {
+        a20_net_recv_wake_write(s);
+    }
+    if recved != 0 || queue_reopened {
+        a20_net_recv_consumed(s, recved as usize, queue_reopened as i32);
+    }
+    r
+}
+
+unsafe fn recv_queue_once(
+    s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
+    dontwait: bool, peek: bool, trunc_datagram: bool,
+    addr: *mut c_void, addrlen: *mut usize, meta: *mut c_void,
+    start: u64, deadline: u64,
+) -> i32 {
     loop {
         if *v.domain != AF_UNIX {
             a20_net_recv_poll_waiter();
         }
-        let mut wake_q = WakeQ::new();
-        a20_net_recv_wakeq_init(wake_q.as_mut_ptr());
         let irq = a20_net_recv_lock(s);
         let error = a20_net_recv_error_take_locked(s);
         if error != 0 {
@@ -275,39 +312,10 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
             }
             r = total as i32;
         }
-        if r != -EAGAIN || *v.nonblock != 0 || dontwait || *v.closed != 0
-            || *v.peer_closed != 0 || *v.peer_shut_wr != 0 || *v.shut_rd != 0
-        {
-            if r == -EAGAIN && (*v.closed != 0 || *v.peer_closed != 0
-                                || *v.peer_shut_wr != 0 || *v.shut_rd != 0)
-            {
-                r = 0;
-            }
-            /* Accounting is deliberately outside the socket lock: net_inet_rx_consumed
-             * takes the lwIP lock, and the two must never nest.  A peeked stream
-             * message is charged too -- the bytes are in the receive queue
-             * either way, and never charging them would stall the window once
-             * the queue filled.  The cost is that repeated peeks of the same
-             * head keep re-charging it. */
-            let recved = if r > 0 && *v.sock_type == SOCK_STREAM { r } else { 0 };
-            let freed_slot = *v.rx_count < rx_count_before;
-            let queue_reopened = freed_slot && rx_count_before >= v.rx_queue_limit;
-            let mut overflow_write = 0i32;
-            if r >= 0 && freed_slot {
-                overflow_write = a20_net_recv_collect_write(s, wake_q.as_mut_ptr());
-            }
-            if r > 0 && !(*v.rx_head).is_null() {
-                a20_net_recv_collect_read(s, wake_q.as_mut_ptr());
-            }
-            a20_net_recv_unlock(s, irq);
-            a20_net_recv_wakeq_flush(wake_q.as_mut_ptr());
-            if overflow_write != 0 {
-                a20_net_recv_wake_write(s);
-            }
-            if recved != 0 || queue_reopened {
-                a20_net_recv_consumed(s, recved as usize, queue_reopened as i32);
-            }
-            return r;
+        let eof = *v.closed != 0 || *v.peer_closed != 0
+            || *v.peer_shut_wr != 0 || *v.shut_rd != 0;
+        if r != -EAGAIN || *v.nonblock != 0 || dontwait || eof {
+            return recv_queue_finish(s, v, irq, rx_count_before, r, eof);
         }
         if a20_net_recv_have_task() == 0 {
             a20_net_recv_unlock(s, irq);
@@ -324,11 +332,28 @@ unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
         let wd = wait_deadline_of(start, deadline, *v.recv_timeout_ticks);
         a20_net_recv_unlock(s, irq);
         let e = a20_net_recv_park(s, wd, 0, if dontwait { 1 } else { 0 });
-        if e == 0 {
-            continue;
+        if e != 0 {
+            return e;
         }
-        return e;
     }
+}
+
+/// One receive attempt, including its own park-and-retry loop.  The C entry
+/// calls this again for each MSG_WAITALL chunk, so it takes a fresh start tick
+/// exactly as the recursive C call did.
+unsafe fn recv_once(s: *mut c_void, v: &RecvView, buf: *mut c_void, len: usize,
+                    flags: i32, addr: *mut c_void, addrlen: *mut usize,
+                    meta: *mut c_void, deadline: u64) -> i32 {
+    let dontwait = (flags & MSG_DONTWAIT) != 0;
+    let start = a20_net_recv_now();
+    let peek = (flags & MSG_PEEK) != 0;
+    if !(*v.ch_ep).is_null() {
+        return recv_channel_once(s, v, buf, len, dontwait, peek, addr, addrlen,
+                                 meta, start, deadline);
+    }
+    let trunc_datagram = (flags & MSG_TRUNC) != 0 && *v.sock_type != SOCK_STREAM;
+    recv_queue_once(s, v, buf, len, dontwait, peek, trunc_datagram, addr,
+                    addrlen, meta, start, deadline)
 }
 
 #[no_mangle]
@@ -383,11 +408,11 @@ pub unsafe extern "C" fn a20_net_recvfrom_socket_meta_until(
 /// proc_wake_q_t is 64 items of (task, seq, reason) plus a count; the size is
 /// the caller's, this is only a scratch buffer it initializes and flushes.
 #[repr(C, align(16))]
-struct WakeQ([u8; 2048]);
+struct WakeQ(core::mem::MaybeUninit<[u8; 2048]>);
 
 impl WakeQ {
-    fn new() -> WakeQ {
-        WakeQ([0u8; 2048])
+    fn uninit() -> WakeQ {
+        WakeQ(core::mem::MaybeUninit::uninit())
     }
 
     fn as_mut_ptr(&mut self) -> *mut c_void {

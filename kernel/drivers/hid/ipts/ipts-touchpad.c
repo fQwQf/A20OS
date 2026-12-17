@@ -87,147 +87,151 @@ static int set_feature(struct ipts_touchpad *pad)
     return hid_spi_output(&pad->reader.io, body, sizeof(body));
 }
 
-/* Check the report's wire layout before using board-specific offsets. The
- * other applications in this composite descriptor have their own report IDs. */
-static bool touchpad_descriptor(struct ipts_touchpad *pad, const uint8_t *desc, size_t length)
+struct touchpad_desc_state {
+    struct { unsigned page, width, count, id, maximum; } globals, saved[8];
+    unsigned depth, stack, pad_depth, bit, usage_count, matched, features;
+    unsigned usages[8], feature_bits[ARRAY_SIZE(touchpad_features)];
+    uint32_t scan_time, gesture_data;
+    bool ipts_mode, metadata;
+};
+
+static bool touchpad_desc_global(struct touchpad_desc_state *s, unsigned tag, unsigned val)
 {
-    struct {
-        unsigned page, width, count, id, maximum;
-    } globals = {0}, saved[8];
-    unsigned depth = 0, stack = 0, pad_depth = 0, bit = 0;
-    unsigned usages[8], usage_count = 0;
+    switch (tag) {
+    case 0: s->globals.page = val; break;
+    case 2: s->globals.maximum = val; break;
+    case 7: s->globals.width = val; break;
+    case 8: s->globals.id = val; break;
+    case 9: s->globals.count = val; break;
+    case 10:
+        if (s->stack == ARRAY_SIZE(s->saved)) return false;
+        s->saved[s->stack++] = s->globals;
+        break;
+    case 11:
+        if (!s->stack) return false;
+        s->globals = s->saved[--s->stack];
+        break;
+    }
+    return true;
+}
+
+static bool touchpad_desc_ptp_input(struct touchpad_desc_state *s, unsigned val)
+{
     static const struct {
         unsigned offset, page, width, count, usage[3], maximum;
     } fields[] = {
-        {0,  0x0d, 1,  3, {0x47, 0x42, 0x32}, 1},
-        {8,  0x0d, 16, 1, {0x51}, 65535},
-        {24, 0x01, 16, 1, {0x30}, PTP_X_MAX},
-        {40, 0x01, 16, 1, {0x31}, PTP_Y_MAX},
-        {56, 0x0d, 16, 1, {0x30}, PTP_PRESSURE_MAX},
+        {0,   0x0d, 1,  3, {0x47, 0x42, 0x32}, 1},
+        {8,   0x0d, 16, 1, {0x51}, 65535},
+        {24,  0x01, 16, 1, {0x30}, PTP_X_MAX},
+        {40,  0x01, 16, 1, {0x31}, PTP_Y_MAX},
+        {56,  0x0d, 16, 1, {0x30}, PTP_PRESSURE_MAX},
         {360, 0x0d, 16, 1, {0x56}, 65535},
         {376, 0x0d, 8,  1, {0x54}, 127},
         {384, 0x09, 1,  3, {1, 2, 3}, 1},
     };
-    unsigned matched = 0, feature_bits[ARRAY_SIZE(touchpad_features)] = {0}, features = 0;
-    uint32_t scan_time = 0, gesture_data = 0;
-    bool ipts_mode = false, metadata = false;
+    if (!s->pad_depth || !s->globals.width || s->globals.width > 32 ||
+        s->globals.count > (PTP_PAYLOAD * 8U - s->bit) / s->globals.width)
+        return false;
+    if (!(val & 1U)) {
+        unsigned index = s->matched < PTP_CONTACTS * 5U ?
+                         s->matched % 5U : s->matched - PTP_CONTACTS * 5U + 5U;
+        if (index >= ARRAY_SIZE(fields)) return false;
+        const typeof(*fields) *field = &fields[index];
+        unsigned offset = field->offset + (index < 5 ? (s->matched / 5U) * PTP_STRIDE * 8U : 0);
+        if (val != 2 || s->bit != offset || s->globals.width != field->width ||
+            s->globals.count != field->count || s->usage_count != field->count ||
+            s->globals.maximum != field->maximum)
+            return false;
+        for (unsigned j = 0; j < s->usage_count; j++)
+            if (s->usages[j] != (field->page << 16 | field->usage[j]))
+                return false;
+        s->matched++;
+    }
+    s->bit += s->globals.width * s->globals.count;
+    return true;
+}
+
+static bool touchpad_desc_feature(struct touchpad_desc_state *s, unsigned val)
+{
+    if (val == 2 && s->usage_count == 1 && s->globals.width == 8) {
+        if (s->globals.id == IPTS_MODE_REPORT && s->usages[0] == 0xff0000c8U && s->globals.count == 1)
+            s->ipts_mode = true;
+        if (s->globals.id == IPTS_METADATA_REPORT && s->usages[0] == 0x0d0063U && s->globals.count == 119)
+            s->metadata = true;
+    }
+    for (unsigned k = 0; k < ARRAY_SIZE(touchpad_features); k++) {
+        const typeof(*touchpad_features) *feature = &touchpad_features[k];
+        if (s->globals.id != feature->id) continue;
+        if (!s->globals.width || s->globals.width > 8 ||
+            s->globals.count > (8U - s->feature_bits[k]) / s->globals.width)
+            return false;
+        if (!(val & 1U)) {
+            if (s->feature_bits[k] || val != 2 || s->globals.width != feature->width ||
+                s->globals.count != feature->count || s->usage_count != feature->count)
+                return false;
+            for (unsigned j = 0; j < s->usage_count; j++)
+                if (s->usages[j] != (0x0d0000U | feature->usage[j]))
+                    return false;
+            s->features |= 1U << k;
+        }
+        s->feature_bits[k] += s->globals.width * s->globals.count;
+    }
+    return true;
+}
+
+static bool touchpad_desc_main(struct touchpad_desc_state *s, unsigned tag, unsigned val)
+{
+    if (tag == 10) {
+        s->depth++;
+        if (val == 1 && s->usage_count && s->usages[0] == 0x0d0005)
+            s->pad_depth = s->depth;
+    } else if (tag == 12) {
+        if (!s->depth) return false;
+        if (s->pad_depth == s->depth) s->pad_depth = 0;
+        s->depth--;
+    } else if (tag == 8 && s->globals.id == PTP_REPORT) {
+        if (!touchpad_desc_ptp_input(s, val)) return false;
+    } else if (tag == 8 && s->globals.id && s->globals.id < 32U && s->usage_count == 1) {
+        if (!(val & 1U) && s->usages[0] == 0x0d0056U && s->globals.width == 16 && s->globals.count == 1)
+            s->scan_time |= 1U << s->globals.id;
+        if (s->usages[0] == 0x0d0061U && s->globals.width == 8 && s->globals.count >= 7)
+            s->gesture_data |= 1U << s->globals.id;
+    } else if (tag == 11) {
+        if (!touchpad_desc_feature(s, val)) return false;
+    }
+    s->usage_count = 0;
+    return true;
+}
+
+/* Check the report's wire layout before using board-specific offsets. The
+ * other applications in this composite descriptor have their own report IDs. */
+static bool touchpad_descriptor(struct ipts_touchpad *pad, const uint8_t *desc, size_t length)
+{
+    struct touchpad_desc_state s = {0};
     for (size_t i = 0; i < length;) {
         unsigned prefix = desc[i++];
         if (prefix == 0xfe) {
-            if (length - i < 2 || desc[i] > length - i - 2)
-                return false;
+            if (length - i < 2 || desc[i] > length - i - 2) return false;
             i += 2 + desc[i];
             continue;
         }
-        unsigned n = prefix & 3U;
-        n = n == 3 ? 4 : n;
-        if (n > length - i)
-            return false;
+        unsigned n = (prefix & 3U) == 3 ? 4 : (prefix & 3U);
+        if (n > length - i) return false;
         unsigned val = 0;
-        for (unsigned j = 0; j < n; j++)
-            val |= (unsigned)desc[i++] << (j * 8);
-        unsigned tag = prefix >> 4;
-        switch ((prefix >> 2) & 3U) {
-        case 1:
-            switch (tag) {
-            case 0: globals.page = val; break;
-            case 2: globals.maximum = val; break;
-            case 7: globals.width = val; break;
-            case 8: globals.id = val; break;
-            case 9: globals.count = val; break;
-            case 10:
-                if (stack == ARRAY_SIZE(saved))
-                    return false;
-                saved[stack++] = globals;
-                break;
-            case 11:
-                if (!stack)
-                    return false;
-                globals = saved[--stack];
-                break;
-            }
-            break;
-        case 2:
-            if (!tag && usage_count < ARRAY_SIZE(usages))
-                usages[usage_count++] = (n == 4 ? val : globals.page << 16 | val);
-            break;
-        case 0:
-            if (tag == 10) {
-                depth++;
-                if (val == 1 && usage_count && usages[0] == 0x0d0005)
-                    pad_depth = depth;
-            } else if (tag == 12) {
-                if (!depth)
-                    return false;
-                if (pad_depth == depth)
-                    pad_depth = 0;
-                depth--;
-            } else if (tag == 8 && globals.id == PTP_REPORT) {
-                if (!pad_depth || !globals.width || globals.width > 32 ||
-                    globals.count > (PTP_PAYLOAD * 8U - bit) / globals.width)
-                    return false;
-                if (!(val & 1U)) {
-                    unsigned index = matched < PTP_CONTACTS * 5U ?
-                                     matched % 5U : matched - PTP_CONTACTS * 5U + 5U;
-                    if (index >= ARRAY_SIZE(fields))
-                        return false;
-                    const typeof(*fields) *field = &fields[index];
-                    unsigned offset = field->offset;
-                    if (index < 5)
-                        offset += (matched / 5U) * PTP_STRIDE * 8U;
-                    if (val != 2 || bit != offset || globals.width != field->width ||
-                        globals.count != field->count || usage_count != field->count ||
-                        globals.maximum != field->maximum)
-                        return false;
-                    for (unsigned j = 0; j < usage_count; j++)
-                        if (usages[j] != (field->page << 16 | field->usage[j]))
-                            return false;
-                    matched++;
-                }
-                bit += globals.width * globals.count;
-            } else if (tag == 8 && globals.id && globals.id < 32U && usage_count == 1) {
-                if (!(val & 1U) && usages[0] == 0x0d0056U && globals.width == 16 && globals.count == 1)
-                    scan_time |= 1U << globals.id;
-                if (usages[0] == 0x0d0061U && globals.width == 8 && globals.count >= 7)
-                    gesture_data |= 1U << globals.id;
-            } else if (tag == 11) {
-                if (val == 2 && usage_count == 1 && globals.width == 8) {
-                    if (globals.id == IPTS_MODE_REPORT && usages[0] == 0xff0000c8U && globals.count == 1)
-                        ipts_mode = true;
-                    if (globals.id == IPTS_METADATA_REPORT && usages[0] == 0x0d0063U && globals.count == 119)
-                        metadata = true;
-                }
-                for (unsigned k = 0; k < ARRAY_SIZE(touchpad_features); k++) {
-                    const typeof(*touchpad_features) *feature = &touchpad_features[k];
-                    if (globals.id != feature->id)
-                        continue;
-                    if (!globals.width || globals.width > 8 ||
-                        globals.count > (8U - feature_bits[k]) / globals.width)
-                        return false;
-                    if (!(val & 1U)) {
-                        if (feature_bits[k] || val != 2 || globals.width != feature->width ||
-                            globals.count != feature->count || usage_count != feature->count)
-                            return false;
-                        for (unsigned j = 0; j < usage_count; j++)
-                            if (usages[j] != (0x0d0000U | feature->usage[j]))
-                                return false;
-                        features |= 1U << k;
-                    }
-                    feature_bits[k] += globals.width * globals.count;
-                }
-            }
-            usage_count = 0;
-            break;
-        }
+        for (unsigned j = 0; j < n; j++) val |= (unsigned)desc[i++] << (j * 8);
+        unsigned tag = prefix >> 4, type = (prefix >> 2) & 3U;
+        if (type == 1 && !touchpad_desc_global(&s, tag, val)) return false;
+        if (type == 2 && !tag && s.usage_count < ARRAY_SIZE(s.usages))
+            s.usages[s.usage_count++] = (n == 4 ? val : s.globals.page << 16 | val);
+        if (type == 0 && !touchpad_desc_main(&s, tag, val)) return false;
     }
-    for (unsigned k = 0; k < ARRAY_SIZE(feature_bits); k++)
-        if (feature_bits[k] != 8)
-            return false;
-    pad->heatmap_reports = ipts_mode ? scan_time & gesture_data : 0;
-    pad->has_metadata = pad->heatmap_reports && metadata;
-    return !depth && !stack && bit == PTP_PAYLOAD * 8U &&
-           features == (1U << ARRAY_SIZE(touchpad_features)) - 1U &&
-           matched == PTP_CONTACTS * 5U + 3U;
+    for (unsigned k = 0; k < ARRAY_SIZE(s.feature_bits); k++)
+        if (s.feature_bits[k] != 8) return false;
+    pad->heatmap_reports = s.ipts_mode ? s.scan_time & s.gesture_data : 0;
+    pad->has_metadata = pad->heatmap_reports && s.metadata;
+    return !s.depth && !s.stack && s.bit == PTP_PAYLOAD * 8U &&
+           s.features == (1U << ARRAY_SIZE(touchpad_features)) - 1U &&
+           s.matched == PTP_CONTACTS * 5U + 3U;
 }
 
 static void emit(void *context, uint16_t type, uint16_t code, int32_t value)

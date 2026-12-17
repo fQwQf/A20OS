@@ -1,4 +1,9 @@
 # A20OS top-level build
+# Disable GNU Make's legacy built-in suffix/RCS/SCCS rules; every build rule
+# in this tree is explicit, and disabling implicit rule search cuts Make parse
+# overhead by >50% across hundreds of included .d dependency files.
+MAKEFLAGS += --no-builtin-rules
+.SUFFIXES:
 
 # Accept the previous direct-make board selector.  Surface is now a machine
 # profile on the generic AArch64 EFI board.
@@ -26,10 +31,14 @@ SURFACE_PLATFORM_SRCS = $(addprefix $(SURFACE_PLATFORM_DIR)/, \
 # Host tools and platform defaults
 # ================================================================
 
-NPROC ?= $(or $(shell getconf _NPROCESSORS_ONLN 2>/dev/null),$(shell sysctl -n hw.logicalcpu 2>/dev/null),4)
+ifeq ($(origin NPROC),undefined)
+NPROC := $(or $(shell getconf _NPROCESSORS_ONLN 2>/dev/null),$(shell sysctl -n hw.logicalcpu 2>/dev/null),4)
+endif
 PYTHON ?= python3
 TIMEOUT ?= $(PYTHON) tools/run_with_timeout.py
-HOST_OS ?= $(shell uname -s 2>/dev/null)
+ifeq ($(origin HOST_OS),undefined)
+HOST_OS := $(shell uname -s 2>/dev/null)
+endif
 
 # Every temporary file a make-driven step produces stays inside the checkout
 # so `make clean` can remove it. The host /tmp is often a small tmpfs: staging
@@ -242,7 +251,9 @@ $(foreach _k,DRIVER_RUNTIME_TEST PCI_APERTURE_TEST DRIVER_BOOT_SELFTESTS HYP_TES
   $(if $(filter $($(_k)),0 1),,$(error $(_k) must be 0 or 1)))
 # Explicit freestanding BSD bootstrap diagnostic artifact; never a fallback backend.
 BSD_BOOTSTRAP_OBJECT ?=
-BSD_CLANG ?= $(or $(wildcard $(CURDIR)/build/toolchains/bsd-clang19/root/usr/lib/llvm-19/bin/clang),$(shell command -v clang-19 2>/dev/null),$(shell command -v clang 2>/dev/null),clang-19)
+ifeq ($(origin BSD_CLANG),undefined)
+BSD_CLANG := $(or $(wildcard $(CURDIR)/build/toolchains/bsd-clang19/root/usr/lib/llvm-19/bin/clang),$(shell command -v clang-19 2>/dev/null),$(shell command -v clang 2>/dev/null),clang-19)
+endif
 # Optional shared-RAM multi-process QEMU platform; ordinary builds unchanged.
 QEMU_SHARED_SMP ?= 0
 ifneq ($(filter $(QEMU_SHARED_SMP),0 1),$(QEMU_SHARED_SMP))
@@ -1406,8 +1417,8 @@ BOARD_INCLUDE_DIR = $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)
 # Select exactly one board. Architecture recursion must not collect sibling
 # boards or standalone EFI applications now owned by this same arch tree.
 ARCH_TEST_C_SRC_PATTERNS := %/hyp_test_guest.c %/boot_selftest.c %/park_yield_selftest.c %/program_selftest.c %/shared_selftest.c
-ARCH_KERNEL_C_SRC_BASE = $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.c' -print | sort)
-ARCH_KERNEL_C_SRC = $(filter-out $(ARCH_TEST_C_SRC_PATTERNS),$(ARCH_KERNEL_C_SRC_BASE))
+ARCH_KERNEL_C_SRC_BASE := $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.c' -print | sort)
+ARCH_KERNEL_C_SRC := $(filter-out $(ARCH_TEST_C_SRC_PATTERNS),$(ARCH_KERNEL_C_SRC_BASE))
 ifneq ($(filter-out mcu,$(PROFILE)),)
 ifneq ($(NOMMU),1)
 ifeq ($(HYP_TEST),1)
@@ -1426,7 +1437,7 @@ ARCH_KERNEL_C_SRC += $(filter %/program_selftest.c,$(ARCH_KERNEL_C_SRC_BASE))
 endif
 endif
 endif
-ARCH_KERNEL_ASM_SRC = $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.S' -print | sort)
+ARCH_KERNEL_ASM_SRC := $(shell find $(KERNEL_DIR)/arch/$(ARCH) -path '*/boards' -prune -o -path '*/boot/uefi' -prune -o -path '*/mcu' -prune -o -type f -name '*.S' -print | sort)
 ifneq ($(filter riscv32 riscv64,$(ARCH)),)
 ifneq ($(filter-out mcu,$(PROFILE)),)
 ifneq ($(NOMMU),1)
@@ -1635,17 +1646,19 @@ PROTOCOLS_LINES = \
 # Architecture toolchains and properties
 # ================================================================
 
+# Probe cross-toolchain prefixes lazily for only the selected $(ARCH) so
+# building one architecture does not invoke unrelated cross compilers.
 RISCV_ELF_PREFIX ?= $(if $(shell command -v riscv64-unknown-elf-gcc 2>/dev/null),riscv64-unknown-elf-,$(if $(shell command -v riscv64-elf-gcc 2>/dev/null),riscv64-elf-,riscv64-unknown-elf-))
-RISCV_ELF_RV32_MULTIDIR := $(if $(filter gcc,$(TOOLCHAIN)),$(shell if command -v $(RISCV_ELF_PREFIX)gcc >/dev/null 2>&1; then \
+RISCV_ELF_RV32_MULTIDIR = $(if $(filter gcc,$(TOOLCHAIN)),$(shell if command -v $(RISCV_ELF_PREFIX)gcc >/dev/null 2>&1; then \
 	$(RISCV_ELF_PREFIX)gcc -march=rv32imafdc -mabi=ilp32d -print-multi-directory 2>/dev/null; \
 fi))
-CROSS_PREFIX_riscv64     := $(RISCV_ELF_PREFIX)
+CROSS_PREFIX_riscv64     = $(RISCV_ELF_PREFIX)
 CROSS_PREFIX_loongarch64 := loongarch64-linux-gnu-
 CROSS_PREFIX_aarch64     := aarch64-linux-gnu-
 CROSS_PREFIX_x86_64      := x86_64-linux-gnu-
-CROSS_PREFIX_arm32       := $(if $(shell command -v arm-linux-gnueabihf-gcc 2>/dev/null),arm-linux-gnueabihf-,$(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-,arm-linux-gnueabihf-))
-CROSS_PREFIX_armv7m      := $(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-,)
-CROSS_PREFIX_riscv32     := $(if $(filter-out .,$(RISCV_ELF_RV32_MULTIDIR)),$(RISCV_ELF_PREFIX),$(if $(shell command -v riscv32-linux-gnu-gcc 2>/dev/null),riscv32-linux-gnu-,riscv64-linux-gnu-))
+CROSS_PREFIX_arm32       = $(if $(shell command -v arm-linux-gnueabihf-gcc 2>/dev/null),arm-linux-gnueabihf-,$(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-,arm-linux-gnueabihf-))
+CROSS_PREFIX_armv7m      = $(if $(shell command -v arm-none-eabi-gcc 2>/dev/null),arm-none-eabi-,)
+CROSS_PREFIX_riscv32     = $(if $(filter-out .,$(RISCV_ELF_RV32_MULTIDIR)),$(RISCV_ELF_PREFIX),$(if $(shell command -v riscv32-linux-gnu-gcc 2>/dev/null),riscv32-linux-gnu-,riscv64-linux-gnu-))
 
 ARCH_CFLAGS_riscv64     := -march=rv64imafdc_zicsr_zifencei -mabi=lp64 -mcmodel=medany
 ARCH_CFLAGS_loongarch64 := -march=loongarch64 -mabi=lp64d -mcmodel=normal -fno-pic -static -mstrict-align
@@ -1844,7 +1857,9 @@ QEMU_GUI_DEVICES_DEFAULT = -device $(QEMU_GPU) \
 # Selected build tools and compiler flags
 # ================================================================
 
-CCACHE ?= $(shell command -v ccache 2>/dev/null)
+ifeq ($(origin CCACHE),undefined)
+CCACHE := $(shell command -v ccache 2>/dev/null)
+endif
 CCACHE_PREFIX := $(if $(CCACHE),$(CCACHE) ,)
 CROSS_PREFIX := $(CROSS_PREFIX_$(ARCH))
 ARCH_CFLAGS  := $(ARCH_CFLAGS_$(ARCH)) $(ARCH_CONFIG_CFLAGS)
@@ -1972,10 +1987,7 @@ endif
 
 MKFS_FAT ?= $(or $(shell command -v mkfs.fat 2>/dev/null),$(wildcard /usr/sbin/mkfs.fat),$(wildcard /sbin/mkfs.fat),mkfs.fat)
 MKFS_EXT4 ?= $(or $(shell command -v mkfs.ext4 2>/dev/null),$(wildcard /opt/homebrew/opt/e2fsprogs/sbin/mkfs.ext4),$(wildcard /usr/local/opt/e2fsprogs/sbin/mkfs.ext4),$(wildcard /usr/sbin/mkfs.ext4),$(wildcard /sbin/mkfs.ext4),mkfs.ext4)
-LIBGCC_S_ARCH := $(if $(filter gcc,$(TOOLCHAIN)),$(shell $(CC) $(ARCH_CFLAGS) -print-file-name=libgcc_s.so.1 2>/dev/null))
-ifeq ($(LIBGCC_S_ARCH),libgcc_s.so.1)
-LIBGCC_S_ARCH :=
-endif
+LIBGCC_S_ARCH = $(if $(filter gcc,$(TOOLCHAIN)),$(filter-out libgcc_s.so.1,$(shell $(CC) $(ARCH_CFLAGS) -print-file-name=libgcc_s.so.1 2>/dev/null)))
 
 # In bringup mode, boot kernel only (no fs image dependency).
 qemu_guest_append = $(if $(strip $(1)),-append '$(strip $(1))')
@@ -2040,6 +2052,16 @@ CONFIG_UBSAN ?= $(if $(filter 1,$(BRINGUP)),0,$(if $(filter benchmark,$(PROFILE)
 # Warnings are errors for the kernel: a warning that slips into a release build
 # is a regression.  Unverified arches that still carry warnings can build with
 # KERNEL_WERROR=0 while they are cleaned up.
+# Pure-Make ASCII uppercasing (with '-' -> '_') evaluated once so CFLAGS
+# never spawns subshells per compiled translation unit.
+_A20_UP_MAP := a:A b:B c:C d:D e:E f:F g:G h:H i:I j:J k:K l:L m:M n:N o:O p:P q:Q r:R s:S t:T u:U v:V w:W x:X y:Y z:Z -:_
+define _a20_upper
+$(strip $(eval _u := $(1))$(foreach _p,$(_A20_UP_MAP),$(eval _u := $$(subst $$(firstword $$(subst :, ,$$(_p))),$$(lastword $$(subst :, ,$$(_p))),$$(_u))))$(_u))
+endef
+ARCH_UPPER  := $(call _a20_upper,$(ARCH))
+ABI_UPPER   := $(call _a20_upper,$(ABI))
+BOARD_UPPER := $(call _a20_upper,$(BOARD))
+
 KERNEL_WERROR ?= 1
 CFLAGS = $(if $(filter lwip,$(NET_STACK)),-DCONFIG_LWIP_UPSTREAM=1,) -Wall -Wextra $(OPT) -ffreestanding -nostdlib \
          -fno-builtin -fno-common -std=gnu99 \
@@ -2051,11 +2073,11 @@ CFLAGS = $(if $(filter lwip,$(NET_STACK)),-DCONFIG_LWIP_UPSTREAM=1,) -Wall -Wext
          -DLFS_MALLOC=lfs_kmalloc -DLFS_FREE=lfs_kfree \
          -DLFS_NO_DEBUG -DLFS_NO_WARN -DLFS_NO_ERROR -DLFS_NO_ASSERT -DLFS_NO_TRACE \
          -I$(BOARD_INCLUDE_DIR) -I$(BOARD_INCLUDE_DIR)/include -I$(BUILD_DIR)/generated $(ARCH_CFLAGS) \
-         -D$(shell echo $(ARCH) | tr a-z A-Z) \
-         -DCONFIG_$(shell echo $(ARCH) | tr a-z A-Z) \
-         -DCONFIG_ABI_$(shell echo $(ABI) | tr a-z A-Z) \
+         -D$(ARCH_UPPER) \
+         -DCONFIG_$(ARCH_UPPER) \
+         -DCONFIG_ABI_$(ABI_UPPER) \
          -DCONFIG_NR_CPUS=$(NR_CPUS) \
-         -DCONFIG_BOARD_$(shell echo $(BOARD) | tr a-z A-Z | tr - _) \
+         -DCONFIG_BOARD_$(BOARD_UPPER) \
          -DCONFIG_NET_LANES=$(NET_LANES) \
          -DCONFIG_NET_PROFILE=$(NET_PROFILE) \
          -DCONFIG_NET_ROUTER=$(if $(filter router,$(NET_ROLE)),1,0) \
@@ -2795,7 +2817,7 @@ endif
 ROOTFS_OVERLAY_DIR   = user/rootfs_overlay
 ROOTFS_OVERLAY_SRC   = kernel/fs/rootfs_overlay.c
 ROOTFS_OVERLAY_HDR   = kernel/include/fs/rootfs_overlay.h
-ROOTFS_OVERLAY_FILES := $(shell find $(ROOTFS_OVERLAY_DIR) -type f 2>/dev/null)
+ROOTFS_OVERLAY_FILES := $(if $(filter regen-rootfs-overlay check-rootfs-overlay-generator,$(MAKECMDGOALS)),$(shell find $(ROOTFS_OVERLAY_DIR) -type f 2>/dev/null),)
 KERNEL_SRC += $(ROOTFS_OVERLAY_SRC)
 
 ifeq ($(VMO_PAGE_TEST),1)
@@ -2841,16 +2863,7 @@ endif
 include tools/mk/rust-kernel.mk
 ifeq ($(CLUSTER_SSI),1)
 CFLAGS += -DCONFIG_CLUSTER_SSI
-SSI_STATE_OBJECT := $(BUILD_DIR)/rust/ssi_state.o
-.PHONY: FORCE_SSI_STATE_FLAGS
-FORCE_SSI_STATE_FLAGS:
-$(BUILD_DIR)/rust/.ssi-state-flags: FORCE_SSI_STATE_FLAGS
-	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(RUSTC) $(shell $(RUSTC) --version --verbose) --edition=2021 --target x86_64-unknown-none panic=abort code-model=large no-redzone=yes opt=$(RUST_OPT_LEVEL)' > $@.tmp
-	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
-$(SSI_STATE_OBJECT): kernel/cluster/ssi_state.rs $(BUILD_DIR)/rust/.ssi-state-flags
-	@mkdir -p $(dir $@)
-	$(RUSTC) --edition=2021 --crate-type lib --emit=obj --target x86_64-unknown-none -C panic=abort -C code-model=large -C no-redzone=yes -C opt-level=$(RUST_OPT_LEVEL) -o $@ $<
+SSI_STATE_OBJECT := $(RUST_SSI_STATE_OBJECT)
 endif
 KERNEL_OBJ = $(KERNEL_ROUTE_OBJECT) $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/%.o,$(filter-out user/% $(LWIP_SOURCE_ROOT)/% $(KERNEL_DIR)/external/littlefs/%,$(KERNEL_SRC))) \
               $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/%.o,$(LWIP_KERNEL_SRC)) \
@@ -2858,10 +2871,14 @@ KERNEL_OBJ = $(KERNEL_ROUTE_OBJECT) $(patsubst $(KERNEL_DIR)/%.c,$(BUILD_DIR)/%.
 ifeq ($(NET_STACK),bsd)
 BSD_CORE_DIR = $(BUILD_DIR)/bsd-core
 BSD_CORE_OBJECT = $(BSD_CORE_DIR)/bsd-core-isolated.o
-.PHONY: FORCE_BSD_CORE
-FORCE_BSD_CORE:
-$(BSD_CORE_OBJECT): FORCE_BSD_CORE
-	$(PYTHON) tools/probes/probe-bsd-core.py --reuse --cc '$(if $(filter llvm,$(TOOLCHAIN)),$(CLANG),$(BSD_CLANG))' --arch $(ARCH) --cross-prefix '$(CROSS_PREFIX_$(ARCH))' --nr-cpus $(NR_CPUS) --emulated-tls --net-profile $(NET_PROFILE) $(if $(filter router,$(NET_ROLE)),--router) --out $(BSD_CORE_DIR)
+BSD_CORE_CC := $(if $(filter llvm,$(TOOLCHAIN)),$(CLANG),$(BSD_CLANG))
+BSD_CORE_FLAGS_STAMP := $(BSD_CORE_DIR)/.bsd-core-flags
+BSD_CORE_DEPS := tools/probes/probe-bsd-core.py \
+	$(wildcard kernel/net/backends/bsd/* kernel/net/backends/bsd/include/* kernel/net/backends/bsd/include/machine/* kernel/net/backends/bsd/runtime/*) \
+	$(wildcard .git/modules/kernel/external/f-stack/HEAD kernel/external/f-stack/.git)
+$(eval $(call RUST_DEFINE_STAMP,BSD_CORE,$(BSD_CORE_FLAGS_STAMP),cc=$(BSD_CORE_CC) arch=$(ARCH) cross=$(CROSS_PREFIX) cpus=$(NR_CPUS) netp=$(NET_PROFILE) role=$(NET_ROLE)))
+$(BSD_CORE_OBJECT): $(BSD_CORE_DEPS) $(BSD_CORE_FLAGS_STAMP)
+	$(PYTHON) tools/probes/probe-bsd-core.py --reuse --cc '$(BSD_CORE_CC)' --arch $(ARCH) --cross-prefix '$(CROSS_PREFIX)' --nr-cpus $(NR_CPUS) --emulated-tls --net-profile $(NET_PROFILE) $(if $(filter router,$(NET_ROLE)),--router) --out $(BSD_CORE_DIR)
 KERNEL_OBJ += $(BSD_CORE_OBJECT)
 CFLAGS += -DCONFIG_NET_STACK_BSD=1
 LDFLAGS += -Wl,-T,kernel/net/backends/bsd/sets.ld
@@ -2874,694 +2891,186 @@ LDFLAGS += -Wl,-T,kernel/net/backends/bsd/sets.ld
 endif
 KERNEL_OBJ += $(RUST_LANDLOCK_OBJECT) $(RUST_SECCOMP_OBJECT)
 KERNEL_OBJ += $(EARLY_DRIVER_BLOBS)
-ifeq ($(NETFILTER_REWRITE_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/net/filter/netfilter_rewrite.c,$(KERNEL_SRC)),)
-$(error NETFILTER_REWRITE_IMPL=rust requires kernel/net/filter/netfilter_rewrite.c in this profile)
+
+# Declarative kernel Rust wiring helpers:
+#   WIRE_RUST_SRC(C_REL, PREFIXES)           - link Rust objects whenever C_REL is in KERNEL_SRC
+#   WIRE_RUST_IMPL_REQ(IMPL, C_REL, PREFIXES)- link when IMPL=rust (error if C_REL absent)
+#   WIRE_RUST_IMPL_OPT(IMPL, C_REL, PREFIXES)- link when IMPL=rust and C_REL is in KERNEL_SRC
+# Every wired object verifies its $(PREFIX)_TARGET at parse time (fail-closed on unsupported ARCH).
+define _CHECK_RUST_TARGETS
+$(foreach _p,$(1),$(if $(strip $($(_p)_TARGET)),,$(error $(_p) has no kernel Rust target for ARCH=$(ARCH))))
+endef
+define WIRE_RUST_SRC
+ifneq ($$(filter $$(addprefix $$(KERNEL_DIR)/,$(1)),$$(KERNEL_SRC)),)
+$$(call _CHECK_RUST_TARGETS,$(2))
+KERNEL_OBJ += $$(foreach _p,$(2),$$($$(_p)_OBJECT))
 endif
-KERNEL_OBJ += $(RUST_NETFILTER_OBJECT)
+endef
+define WIRE_RUST_IMPL_REQ
+ifeq ($$($(1)),rust)
+ifeq ($$(filter $$(KERNEL_DIR)/$(2),$$(KERNEL_SRC)),)
+$$(error $(1)=rust requires kernel/$(2) in this profile)
 endif
-# The IPv4 filter is Rust and has no C fallback; the object is part of the
-# kernel wherever netfilter.c is, and it brings the Rust runtime archive.
-ifneq ($(filter $(KERNEL_DIR)/net/filter/netfilter.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the filter Rust object has no target for ARCH=$(ARCH))
+$$(call _CHECK_RUST_TARGETS,$(3))
+KERNEL_OBJ += $$(foreach _p,$(3),$$($$(_p)_OBJECT))
 endif
-KERNEL_OBJ += $(RUST_NETFILTER_FILTER_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The conntrack/NAT state machine is Rust and has no C fallback; the object is
-# part of the kernel wherever the C file that calls into it is, and it brings the
-# Rust runtime archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/filter/netfilter_nat.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the conntrack/NAT Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NETFILTER_NAT_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifeq ($(TASK_OBJECTS_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/proc/task_object.c,$(KERNEL_SRC)),)
-$(error TASK_OBJECTS_IMPL=rust requires kernel/proc/task_object.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_TASK_OBJECT)
-endif
-ifeq ($(CHANNEL_SEND_IMPL),rust)
-ifneq ($(filter $(KERNEL_DIR)/ipc/a20_channel.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_CHANNEL_SEND_OBJECT)
-KERNEL_OBJ += $(RUST_EVENT_QUEUE_OBJECT)
+endef
+define WIRE_RUST_IMPL_OPT
+ifeq ($$($(1)),rust)
+ifneq ($$(filter $$(addprefix $$(KERNEL_DIR)/,$(2)),$$(KERNEL_SRC)),)
+$$(call _CHECK_RUST_TARGETS,$(3))
+KERNEL_OBJ += $$(foreach _p,$(3),$$($$(_p)_OBJECT))
 endif
 endif
-ifeq ($(CHANNEL_RECV_TXN_IMPL),rust)
-ifneq ($(filter $(KERNEL_DIR)/abi/native/sys_native_ipc.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_CHANNEL_RECV_TXN_OBJECT)
-endif
-endif
-# The dontunmap transaction is Rust on every MMU profile that builds
-# mm/mremap.c.  The transaction itself is under #ifndef CONFIG_NOMMU there, so
-# NOMMU neither compiles it nor links the object.
-ifneq ($(filter $(KERNEL_DIR)/mm/mremap.c,$(KERNEL_SRC)),)
+endef
+
+# ---- Network filter & Native IPC / handle selectors ----
+$(eval $(call WIRE_RUST_IMPL_REQ,NETFILTER_REWRITE_IMPL,net/filter/netfilter_rewrite.c,RUST_NETFILTER))
+$(eval $(call WIRE_RUST_SRC,net/filter/netfilter.c,RUST_NETFILTER_FILTER))
+$(eval $(call WIRE_RUST_SRC,net/filter/netfilter_nat.c,RUST_NETFILTER_NAT))
+$(eval $(call WIRE_RUST_IMPL_REQ,TASK_OBJECTS_IMPL,proc/task_object.c,RUST_TASK))
+$(eval $(call WIRE_RUST_IMPL_OPT,CHANNEL_SEND_IMPL,ipc/a20_channel.c,RUST_CHANNEL_SEND RUST_EVENT_QUEUE))
+$(eval $(call WIRE_RUST_IMPL_OPT,CHANNEL_RECV_TXN_IMPL,abi/native/sys_native_ipc.c,RUST_CHANNEL_RECV_TXN))
 ifneq ($(NOMMU),1)
-KERNEL_OBJ += $(RUST_DONTUNMAP_TXN_OBJECT)
+$(eval $(call WIRE_RUST_SRC,mm/mremap.c,RUST_DONTUNMAP_TXN))
 endif
-endif
-ifeq ($(HANDLE_SLOT_TRANSITIONS_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/abi/native/handle_table.c,$(KERNEL_SRC)),)
-$(error HANDLE_SLOT_TRANSITIONS_IMPL=rust requires kernel/abi/native/handle_table.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_HANDLE_SLOT_OBJECT)
-KERNEL_OBJ += $(RUST_HANDLE_TABLE_STATE_OBJECT)
-endif
-# The user copy primitives are Rust on every profile that builds mm/mm.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/mm.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_USERCOPY_OBJECT)
-endif
-ifeq ($(PROCESS_VM_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/mm/process_vm.c,$(KERNEL_SRC)),)
-$(error PROCESS_VM_IMPL=rust requires kernel/mm/process_vm.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_PROCESS_VM_OBJECT)
-endif
-ifeq ($(PARK_WAIT_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/proc/park.c,$(KERNEL_SRC)),)
-$(error PARK_WAIT_IMPL=rust requires kernel/proc/park.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_PARK_WAIT_OBJECT)
-endif
-ifeq ($(WAIT_QUEUE_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/core/sync.c,$(KERNEL_SRC)),)
-$(error WAIT_QUEUE_IMPL=rust requires kernel/core/sync.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_WAIT_QUEUE_STATE_OBJECT)
-endif
-ifeq ($(RW_MUTEX_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/core/sync.c,$(KERNEL_SRC)),)
-$(error RW_MUTEX_IMPL=rust requires kernel/core/sync.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_RW_MUTEX_STATE_OBJECT)
-endif
-ifeq ($(MUTEX_STATE_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/core/sync.c,$(KERNEL_SRC)),)
-$(error MUTEX_STATE_IMPL=rust requires kernel/core/sync.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_MUTEX_STATE_OBJECT)
-endif
-ifeq ($(COMPLETION_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/core/sync.c,$(KERNEL_SRC)),)
-$(error COMPLETION_IMPL=rust requires kernel/core/sync.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_COMPLETION_STATE_OBJECT)
-endif
-# The scheduler arms are Rust-only now; the objects follow sched.c.
-ifneq ($(filter $(KERNEL_DIR)/proc/sched.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_TASK_PLACEMENT_OBJECT)
-KERNEL_OBJ += $(RUST_EEVDF_MATH_OBJECT)
-KERNEL_OBJ += $(RUST_RT_SCHED_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The translator configuration and its parsers are Rust-only now; the objects
-# follow the C file that calls them.
-ifneq ($(filter $(KERNEL_DIR)/proc/xlator.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_XLATOR_TMPL_OBJECT)
-KERNEL_OBJ += $(RUST_XLATOR_CONFIG_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The task-list membership is Rust-only now; the object follows the C file
-# that calls it.
+$(eval $(call WIRE_RUST_IMPL_REQ,HANDLE_SLOT_TRANSITIONS_IMPL,abi/native/handle_table.c,RUST_HANDLE_SLOT RUST_HANDLE_TABLE_STATE))
+
+# ---- Core MM, sync & process/scheduler Rust modules ----
+$(eval $(call WIRE_RUST_SRC,mm/mm.c,RUST_USERCOPY))
+$(eval $(call WIRE_RUST_IMPL_REQ,PROCESS_VM_IMPL,mm/process_vm.c,RUST_PROCESS_VM))
+$(eval $(call WIRE_RUST_IMPL_REQ,PARK_WAIT_IMPL,proc/park.c,RUST_PARK_WAIT))
+$(eval $(call WIRE_RUST_IMPL_REQ,WAIT_QUEUE_IMPL,core/sync.c,RUST_WAIT_QUEUE_STATE))
+$(eval $(call WIRE_RUST_IMPL_REQ,RW_MUTEX_IMPL,core/sync.c,RUST_RW_MUTEX_STATE))
+$(eval $(call WIRE_RUST_IMPL_REQ,MUTEX_STATE_IMPL,core/sync.c,RUST_MUTEX_STATE))
+$(eval $(call WIRE_RUST_IMPL_REQ,COMPLETION_IMPL,core/sync.c,RUST_COMPLETION_STATE))
+
+$(eval $(call WIRE_RUST_SRC,proc/sched.c,RUST_TASK_PLACEMENT RUST_EEVDF_MATH RUST_RT_SCHED))
+$(eval $(call WIRE_RUST_SRC,proc/xlator.c,RUST_XLATOR_TMPL RUST_XLATOR_CONFIG))
 ifneq ($(filter $(KERNEL_DIR)/proc/proc.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_TASKLIST_OBJECT)
-KERNEL_OBJ += $(SSI_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
+$(call _CHECK_RUST_TARGETS,RUST_TASKLIST RUST_PROC_ACCOUNTING)
+KERNEL_OBJ += $(RUST_TASKLIST_OBJECT) $(SSI_STATE_OBJECT) $(RUST_PROC_ACCOUNTING_OBJECT)
 endif
-# The accounting reports are Rust-only now.
-ifneq ($(filter $(KERNEL_DIR)/proc/proc.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_PROC_ACCOUNTING_OBJECT)
-endif
-# The ptrace stop/resume state machine is Rust-only now.
-ifneq ($(filter $(KERNEL_DIR)/proc/debug.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_PTRACE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The core-dump layout is Rust-only now; the object follows the C file that
-# calls it.
-ifneq ($(filter $(KERNEL_DIR)/proc/coredump.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_COREDUMP_LAYOUT_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The checkpoint image validation and the Rust-owned register-frame mapping
-# are used by the restore path and (through the rv64 trap_frame.h inlines)
-# by every ptrace/coredump regset export/import; the object follows debug.c.
-ifneq ($(filter $(KERNEL_DIR)/proc/debug.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_CKPT_IMAGE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The fork/clone transaction is Rust-only now; the object follows fork.c,
-# which the MCU profile does not build.
-ifneq ($(filter $(KERNEL_DIR)/proc/fork.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_CLONE_TXN_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
+$(eval $(call WIRE_RUST_SRC,proc/debug.c,RUST_PTRACE_STATE))
+$(eval $(call WIRE_RUST_SRC,proc/coredump.c,RUST_COREDUMP_LAYOUT))
+$(eval $(call WIRE_RUST_SRC,proc/debug.c,RUST_CKPT_IMAGE))
+$(eval $(call WIRE_RUST_SRC,proc/fork.c,RUST_CLONE_TXN))
+$(call _CHECK_RUST_TARGETS,RUST_ELF_CORE)
 KERNEL_OBJ += $(RUST_ELF_CORE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-# security/cred.c, security/userns.c, timer_posix.c and resource_ns.c always
-# call into Rust: the C policies were deleted with their selectors, so these
-# objects are linked wherever the C file they serve is built.  The Rust panic runtime follows them
-# -- without it a checked arithmetic path in a Rust object would fail to link in
-# the all-C-selector default profile.  Only the PID id space keeps a selector,
-# because the MCU profile still uses the small C space.
-ifneq ($(filter $(KERNEL_DIR)/security/cred.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_CRED_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/security/userns.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_USERNS_POLICY_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/timer_posix.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_POSIX_TIMER_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/resource_ns.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_RESOURCE_NS_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/pidns.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_PIDNS_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifeq ($(PID_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/proc/pid.c,$(KERNEL_SRC)),)
-$(error PID_IMPL=rust requires kernel/proc/pid.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_PID_ALLOC_OBJECT)
-endif
-# The resource-limit policy is Rust-only now; the object follows the C file
-# that calls it.
-ifneq ($(filter $(KERNEL_DIR)/abi/linux/sys_proc.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_RLIMIT_POLICY_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The prctl/setns policy is Rust-only now.
-ifneq ($(filter $(KERNEL_DIR)/abi/linux/sys_proc.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_SYS_POLICY_OBJECT)
-endif
-# The SIGALRM heap is Rust wherever the profile has the non-MCU capacity.  The
-# MCU profile keeps the small C heap: the Rust array is sized for 8192 entries.
+
+$(eval $(call WIRE_RUST_SRC,security/cred.c,RUST_CRED_STATE))
+$(eval $(call WIRE_RUST_SRC,security/userns.c,RUST_USERNS_POLICY))
+$(eval $(call WIRE_RUST_SRC,proc/timer_posix.c,RUST_POSIX_TIMER))
+$(eval $(call WIRE_RUST_SRC,proc/resource_ns.c,RUST_RESOURCE_NS))
+$(eval $(call WIRE_RUST_SRC,proc/pidns.c,RUST_PIDNS_STATE))
+$(eval $(call WIRE_RUST_IMPL_REQ,PID_IMPL,proc/pid.c,RUST_PID_ALLOC))
+$(eval $(call WIRE_RUST_SRC,abi/linux/sys_proc.c,RUST_RLIMIT_POLICY RUST_SYS_POLICY))
 ifneq ($(PROFILE),mcu)
-ifneq ($(filter $(KERNEL_DIR)/proc/timer_heap.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_ALARM_TIMER_OBJECT)
+$(eval $(call WIRE_RUST_SRC,proc/timer_heap.c,RUST_ALARM_TIMER))
 endif
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/timer_heap.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_WAIT_TIMER_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/wait.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_WAIT4_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The task lifecycle, construction and exit ordering are Rust-only now; the
-# objects follow the C files that call them (exit.c is also built for MCU).
-ifneq ($(filter $(KERNEL_DIR)/proc/task_lifecycle.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_TASK_LIFECYCLE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The shared-write admission state machine is Rust on every profile that builds
-# mm/shutdown_write.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/shutdown_write.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MM_SHUTDOWN_WRITE_OBJECT)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/exit.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_EXIT_REPARENT_OBJECT)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/task_construction.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_TASK_CONSTRUCTION_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/proc/exit.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_TASK_EXIT_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The VMA interval tree and split/merge transaction are Rust on every profile
-# that builds mm/vma.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/vma.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VMA_REGION_OBJECT)
-endif
-# Mapping creation is Rust on every profile that builds mm/mmap.c.  The MCU
-# trim does not include it, and armv7m has no Rust kernel target, so the guard
-# is on the source rather than on an architecture list.
-ifneq ($(filter $(KERNEL_DIR)/mm/mmap.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MMAP_POLICY_OBJECT)
-endif
-# The swap slot lifecycle is Rust on every profile that builds mm/swap.c with
-# swap support.  mm/swap.c compiles to nothing when CONFIG_SWAP=0, so its
-# bridges would not exist and the object must not be linked either.
-ifneq ($(filter $(KERNEL_DIR)/mm/swap.c,$(KERNEL_SRC)),)
+$(eval $(call WIRE_RUST_SRC,proc/timer_heap.c,RUST_WAIT_TIMER))
+$(eval $(call WIRE_RUST_SRC,proc/wait.c,RUST_WAIT4))
+$(eval $(call WIRE_RUST_SRC,proc/task_lifecycle.c,RUST_TASK_LIFECYCLE))
+$(eval $(call WIRE_RUST_SRC,mm/shutdown_write.c,RUST_MM_SHUTDOWN_WRITE))
+$(eval $(call WIRE_RUST_SRC,proc/exit.c,RUST_EXIT_REPARENT))
+$(eval $(call WIRE_RUST_SRC,proc/task_construction.c,RUST_TASK_CONSTRUCTION))
+$(eval $(call WIRE_RUST_SRC,proc/exit.c,RUST_TASK_EXIT))
+
+# ---- Memory management transactions & policies ----
+$(eval $(call WIRE_RUST_SRC,mm/vma.c,RUST_VMA_REGION))
+$(eval $(call WIRE_RUST_SRC,mm/mmap.c,RUST_MMAP_POLICY))
 ifneq ($(filter y,$(CONFIG_SWAP)),)
-KERNEL_OBJ += $(RUST_SWAP_SLOTS_OBJECT)
+$(eval $(call WIRE_RUST_SRC,mm/swap.c,RUST_SWAP_SLOTS))
 endif
-endif
-# The OOM victim/reclaim policy is Rust on every profile that builds mm/oom.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/oom.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_OOM_POLICY_OBJECT)
-endif
-# The COW write-isolation transaction is Rust on every MMU profile that builds
-# mm/fault.c; NOMMU has no COW path, so the object is not linked there.
-ifneq ($(filter $(KERNEL_DIR)/mm/fault.c,$(KERNEL_SRC)),)
+$(eval $(call WIRE_RUST_SRC,mm/oom.c,RUST_OOM_POLICY))
 ifneq ($(NOMMU),1)
-KERNEL_OBJ += $(RUST_COW_FAULT_OBJECT)
-# The status-led COW break and fault engine need the per-PTE status sidecar;
-# arm32's short-descriptor backend has none, and fault.c compiles their C
-# counterparts out for that arch, so linking the objects would leave every one
-# of their entry points undefined.  The plain COW fault path (cow_fault.rs)
-# does work there and stays linked.
+$(eval $(call WIRE_RUST_SRC,mm/fault.c,RUST_COW_FAULT))
 ifneq ($(ARCH),arm32)
-KERNEL_OBJ += $(RUST_COW_STATUS_OBJECT)
-KERNEL_OBJ += $(RUST_FAULT_STATUS_OBJECT)
+$(eval $(call WIRE_RUST_SRC,mm/fault.c,RUST_COW_STATUS RUST_FAULT_STATUS))
 endif
 endif
-endif
-# The flat-space policy is Rust wherever the flat user memory model is compiled
-# in, which is the NOMMU non-mcu profiles.  mm/flat_user.c is in KERNEL_SRC on
-# every profile but compiles to nothing without that capability, so the object
-# must follow the capability rather than the source list.
 ifeq ($(CONFIG_FLAT_USER_MEMORY),1)
+$(call _CHECK_RUST_TARGETS,RUST_FLAT_POLICY)
 KERNEL_OBJ += $(RUST_FLAT_POLICY_OBJECT)
 endif
-# The fork/COW clone transaction is Rust on every MMU profile that builds
-# mm/cow.c.  NOMMU has no page tables to clone: cow.c's C stubs are that
-# profile's whole implementation, so the Rust object (and the bridges it needs)
-# is not linked there.
-ifneq ($(filter $(KERNEL_DIR)/mm/cow.c,$(KERNEL_SRC)),)
 ifneq ($(NOMMU),1)
-KERNEL_OBJ += $(RUST_COW_CLONE_OBJECT)
+$(eval $(call WIRE_RUST_SRC,mm/cow.c,RUST_COW_CLONE))
 endif
-endif
-# The reservation engine is Rust on every profile that builds mm/vmar.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/vmar.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VMAR_POLICY_OBJECT)
-endif
-# The protection-change transaction is Rust on every profile that builds
-# mm/mprotect.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/mprotect.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MPROTECT_TXN_OBJECT)
-endif
-# The advice policy and its two mapping transactions are Rust on every profile
-# that builds mm/madvise.c, NOMMU included: that profile's bridges are stubs,
-# so the object links wherever madvise.c does.
-ifneq ($(filter $(KERNEL_DIR)/mm/madvise.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MADVISE_POLICY_OBJECT)
-endif
-# The sealing transaction is Rust on every profile that builds mm/mseal.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/mseal.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MSEAL_POLICY_OBJECT)
-endif
-# The NUMA policy state is Rust on every profile that builds mm/mempolicy.c.
-ifneq ($(filter $(KERNEL_DIR)/mm/mempolicy.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MEMPOLICY_STATE_OBJECT)
-endif
-# The unmap transaction is Rust on every profile that builds mm/munmap.c; the
-# MCU trim excludes kernel/mm entirely, so the guard is on the source.
-ifneq ($(filter $(KERNEL_DIR)/mm/munmap.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_MUNMAP_TXN_OBJECT)
-endif
+$(eval $(call WIRE_RUST_SRC,mm/vmar.c,RUST_VMAR_POLICY))
+$(eval $(call WIRE_RUST_SRC,mm/mprotect.c,RUST_MPROTECT_TXN))
+$(eval $(call WIRE_RUST_SRC,mm/madvise.c,RUST_MADVISE_POLICY))
+$(eval $(call WIRE_RUST_SRC,mm/mseal.c,RUST_MSEAL_POLICY))
+$(eval $(call WIRE_RUST_SRC,mm/mempolicy.c,RUST_MEMPOLICY_STATE))
+$(eval $(call WIRE_RUST_SRC,mm/munmap.c,RUST_MUNMAP_TXN))
+$(eval $(call WIRE_RUST_SRC,mm/aslr.c,RUST_ASLR_POLICY))
+$(eval $(call WIRE_RUST_SRC,mm/wx.c,RUST_WX_POLICY))
+$(eval $(call WIRE_RUST_SRC,mm/vmo.c,RUST_VMO_PAGE RUST_VMO_LIFECYCLE))
+$(eval $(call WIRE_RUST_IMPL_OPT,VMO_PAGER_IMPL,ipc/a20_pager.c,RUST_VMO_PAGER))
 
-# The layout-randomisation and W^X policies are Rust on every profile that
-# builds their files; the MCU trim excludes both, so the guard is on the source.
-ifneq ($(filter $(KERNEL_DIR)/mm/aslr.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_ASLR_POLICY_OBJECT)
-endif
-ifneq ($(filter $(KERNEL_DIR)/mm/wx.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_WX_POLICY_OBJECT)
-endif
-# The VMO page and lifecycle state machines are Rust on every profile that
-# builds mm/vmo.c; the pager keeps its own selector, because its Rust source and
-# its C half live in ipc/ (another module's files).
-ifneq ($(filter $(KERNEL_DIR)/mm/vmo.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VMO_PAGE_OBJECT)
-KERNEL_OBJ += $(RUST_VMO_LIFECYCLE_OBJECT)
-endif
-ifeq ($(VMO_PAGER_IMPL),rust)
-ifneq ($(filter $(KERNEL_DIR)/ipc/a20_pager.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VMO_PAGER_OBJECT)
-endif
-endif
-ifeq ($(DRIVER_REGISTRY_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/drivers/core/driver_core.c,$(KERNEL_SRC)),)
-$(error DRIVER_REGISTRY_IMPL=rust requires kernel/drivers/core/driver_core.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_DRIVER_REGISTRY_OBJECT)
-endif
+# ---- Drivers, security, FD/IPC & Linux socket ABI ----
+$(eval $(call WIRE_RUST_IMPL_REQ,DRIVER_REGISTRY_IMPL,drivers/core/driver_core.c,RUST_DRIVER_REGISTRY))
 ifeq ($(VIRTIO_BLK_CORE_IMPL),rust)
 ifneq ($(filter kernel-only dev-build,$(MAKECMDGOALS)),)
 ifeq ($(filter $(KERNEL_DIR)/drivers/block/virtio_blk.c,$(KERNEL_SRC)),)
 $(error VIRTIO_BLK_CORE_IMPL=rust requires embedded driver deployment with virtio_blk.c)
 endif
+$(call _CHECK_RUST_TARGETS,RUST_VIRTIO_BLK_CORE)
 KERNEL_OBJ += $(RUST_VIRTIO_BLK_CORE_OBJECT)
 endif
 endif
-ifeq ($(ENVELOPE_POLICY_IMPL),rust)
-ifneq ($(filter $(KERNEL_DIR)/security/envelope.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_ENVELOPE_POLICY_OBJECT)
-endif
-endif
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the Rust module has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/fdtable.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_FDTABLE_STATE_OBJECT)
-endif
-ifeq ($(EVENTPOLL_STATE_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error EVENTPOLL_STATE_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/eventpoll.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_EVENTPOLL_STATE_OBJECT)
-endif
-endif
-ifeq ($(EVENT_DESCRIPTOR_STATE_IMPL),rust)
-ifneq ($(filter $(KERNEL_DIR)/ipc/eventfd.c $(KERNEL_DIR)/ipc/timerfd.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error EVENT_DESCRIPTOR_STATE_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_EVENT_DESCRIPTOR_STATE_OBJECT)
-endif
-endif
-ifeq ($(SYSV_SEM_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error SYSV_SEM_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/ipc/sysv_sem.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_SYSV_SEM_OBJECT)
-endif
-endif
-ifeq ($(POSIX_MQ_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error POSIX_MQ_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/ipc/posix_mq.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_POSIX_MQ_OBJECT)
-endif
-endif
-ifeq ($(SYSV_MSG_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error SYSV_MSG_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/ipc/sysv_msg.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_SYSV_MSG_OBJECT)
-endif
-endif
-ifeq ($(SYSV_SHM_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error SYSV_SHM_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/ipc/sysv_shm.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_SYSV_SHM_OBJECT)
-endif
-endif
-ifeq ($(USERFAULTFD_STATE_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error USERFAULTFD_STATE_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/ipc/userfaultfd.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_USERFAULTFD_STATE_OBJECT)
-endif
-endif
-ifeq ($(FUTEX_WAIT_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error FUTEX_WAIT_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifneq ($(filter $(KERNEL_DIR)/ipc/futex.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_FUTEX_WAIT_OBJECT)
-endif
-endif
+$(eval $(call WIRE_RUST_IMPL_OPT,ENVELOPE_POLICY_IMPL,security/envelope.c,RUST_ENVELOPE_POLICY))
+$(eval $(call WIRE_RUST_SRC,fs/fdtable.c,RUST_FDTABLE_STATE))
+$(eval $(call WIRE_RUST_IMPL_OPT,EVENTPOLL_STATE_IMPL,fs/eventpoll.c,RUST_EVENTPOLL_STATE))
+$(eval $(call WIRE_RUST_IMPL_OPT,EVENT_DESCRIPTOR_STATE_IMPL,ipc/eventfd.c ipc/timerfd.c,RUST_EVENT_DESCRIPTOR_STATE))
+$(eval $(call WIRE_RUST_IMPL_OPT,SYSV_SEM_IMPL,ipc/sysv_sem.c,RUST_SYSV_SEM))
+$(eval $(call WIRE_RUST_IMPL_OPT,POSIX_MQ_IMPL,ipc/posix_mq.c,RUST_POSIX_MQ))
+$(eval $(call WIRE_RUST_IMPL_OPT,SYSV_MSG_IMPL,ipc/sysv_msg.c,RUST_SYSV_MSG))
+$(eval $(call WIRE_RUST_IMPL_OPT,SYSV_SHM_IMPL,ipc/sysv_shm.c,RUST_SYSV_SHM))
+$(eval $(call WIRE_RUST_IMPL_OPT,USERFAULTFD_STATE_IMPL,ipc/userfaultfd.c,RUST_USERFAULTFD_STATE))
+$(eval $(call WIRE_RUST_IMPL_OPT,FUTEX_WAIT_IMPL,ipc/futex.c,RUST_FUTEX_WAIT))
 ifeq ($(LINUX_SCM_RIGHTS_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error LINUX_SCM_RIGHTS_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
+$(call _CHECK_RUST_TARGETS,RUST_LINUX_SCM_RIGHTS)
 KERNEL_OBJ += $(RUST_LINUX_SCM_RIGHTS_OBJECT)
 endif
 ifeq ($(LINUX_MMSG_TXN_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error LINUX_MMSG_TXN_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
+$(call _CHECK_RUST_TARGETS,RUST_LINUX_MMSG_TXN)
 KERNEL_OBJ += $(RUST_LINUX_MMSG_TXN_OBJECT)
 endif
-ifeq ($(NET_SOCKET_QUEUE_IMPL),rust)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error NET_SOCKET_QUEUE_IMPL=rust has no kernel Rust target for ARCH=$(ARCH))
-endif
-ifeq ($(filter $(KERNEL_DIR)/net/socket/socket_queue.c,$(KERNEL_SRC)),)
-$(error NET_SOCKET_QUEUE_IMPL=rust requires kernel/net/socket/socket_queue.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_QUEUE_OBJECT)
-endif
-# The poll readiness computation is Rust and has no C fallback; the object is
-# part of the kernel wherever socket_control.c is.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_control.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket poll Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_POLL_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The accept transaction is Rust and has no C fallback; the object is part of the
-# kernel wherever socket_control.c is, and it brings the Rust runtime archive.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_control.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket accept Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_ACCEPT_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The sendto transaction is Rust and has no C fallback; the object is part of
-# the kernel wherever socket.c is, and it brings the Rust runtime archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket sendto Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_SENDTO_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The blocking receive transaction is Rust and has no C fallback; the object is
-# part of the kernel wherever socket.c is, and it brings the Rust runtime archive
-# with it.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket recv Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_RECV_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The INET option and buffer machinery is Rust and has no C fallback; the object
-# is part of the kernel wherever socket_inet.c is, and it brings the Rust runtime
-# archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet opt Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_OPT_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The INET socket lifecycle is Rust and has no C fallback; the object is part of
-# the kernel wherever socket_inet.c is, and it brings the Rust runtime archive
-# with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet life Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_LIFE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The TCP stream send transaction is Rust and has no C fallback; the object is
-# part of the kernel wherever socket_inet.c is, and it brings the Rust runtime
-# archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet send-tcp Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_SEND_TCP_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The INET bind transaction is Rust and has no C fallback; the object is part of
-# the kernel wherever socket_inet.c is, and it brings the Rust runtime archive
-# with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet bind Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_BIND_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The netif configuration and link-event machine is Rust and has no C fallback;
-# the object is part of the kernel wherever lwip_stack.c is, and it brings the
-# Rust runtime archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/lwip_stack.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the lwip-stack Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_LWIP_STACK_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# AF_NETLINK is Rust and has no C fallback; the object is part of the kernel
-# wherever socket_netlink.c is, and it brings the Rust runtime archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/control/socket_netlink.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the netlink Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_NETLINK_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The UDP and raw send transactions are Rust and have no C fallback; the object
-# is part of the kernel wherever socket_inet.c is, and it brings the Rust runtime
-# archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet send Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_SEND_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The local connect pairing transaction is Rust and has no C fallback; the object
-# is part of the kernel wherever socket_inet.c is, and it brings the Rust runtime
-# archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet connect Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_CONNECT_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The bottom-half event ring and its consumer are Rust and have no C fallback;
-# the object is part of the kernel wherever socket_inet.c is, and it brings the
-# Rust runtime archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet bottom-half Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_BH_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The staged-accept state machine is Rust and has no C fallback; the object is
-# part of the kernel wherever socket_inet.c is, and it brings the Rust runtime
-# archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/backends/lwip/socket_inet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-inet Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_INET_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The AF_PACKET state machine is Rust and has no C fallback; the object is part
-# of the kernel wherever socket_packet.c is, and it brings the Rust runtime
-# archive with it.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_packet.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the packet Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_PACKET_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The AF_UNIX state machine is Rust and has no C fallback; the object is part of
-# the kernel wherever socket_unix.c is, and it brings the Rust runtime archive.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_unix.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-unix Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_UNIX_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The socket-vfile lifecycle is Rust and has no C fallback; the object is part of
-# the kernel wherever socket_file.c is, and it brings the Rust runtime archive.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_file.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket-file Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_FILE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The socket registry/reference-ledger and option state machines are Rust, and
-# there is no C fallback left to select: each object is part of the kernel
-# wherever the C file that calls into it is, and it brings the Rust runtime
-# archive (core plus the panic handler) with it.  A profile that trims those
-# files out (the MCU trim) reaches none of it.
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_registry.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket registry Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_REGISTRY_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/net/socket/socket_control.c,$(KERNEL_SRC)),)
-ifeq ($(filter $(ARCH),x86_64 aarch64 loongarch64 riscv64 riscv32 arm32 armv7m),)
-$(error the socket options Rust object has no target for ARCH=$(ARCH))
-endif
-KERNEL_OBJ += $(RUST_NET_SOCKET_OPTIONS_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifeq ($(EXT4_EXTENT_TXN_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/fs/diskfs/ext4/ext4.c,$(KERNEL_SRC)),)
-$(error EXT4_EXTENT_TXN_IMPL=rust requires kernel/fs/diskfs/ext4/ext4.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_EXT4_EXTENT_TXN_OBJECT)
-endif
+$(eval $(call WIRE_RUST_IMPL_REQ,NET_SOCKET_QUEUE_IMPL,net/socket/socket_queue.c,RUST_NET_SOCKET_QUEUE))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket_control.c,RUST_NET_SOCKET_POLL RUST_NET_SOCKET_ACCEPT))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket.c,RUST_NET_SOCKET_SENDTO RUST_NET_SOCKET_RECV))
+$(eval $(call WIRE_RUST_SRC,net/backends/lwip/socket_inet.c,RUST_NET_SOCKET_INET_OPT RUST_NET_SOCKET_INET_LIFE RUST_NET_SOCKET_INET_SEND_TCP RUST_NET_SOCKET_INET_BIND))
+$(eval $(call WIRE_RUST_SRC,net/backends/lwip/lwip_stack.c,RUST_NET_LWIP_STACK))
+$(eval $(call WIRE_RUST_SRC,net/control/socket_netlink.c,RUST_NET_SOCKET_NETLINK))
+$(eval $(call WIRE_RUST_SRC,net/backends/lwip/socket_inet.c,RUST_NET_SOCKET_INET_SEND RUST_NET_SOCKET_INET_CONNECT RUST_NET_SOCKET_INET_BH RUST_NET_SOCKET_INET))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket_packet.c,RUST_NET_PACKET))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket_unix.c,RUST_NET_SOCKET_UNIX))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket_file.c,RUST_NET_SOCKET_FILE))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket_registry.c,RUST_NET_SOCKET_REGISTRY))
+$(eval $(call WIRE_RUST_SRC,net/socket/socket_control.c,RUST_NET_SOCKET_OPTIONS))
+
+# ---- Filesystems, VFS, Btrfs codecs & signals ----
+$(eval $(call WIRE_RUST_IMPL_REQ,EXT4_EXTENT_TXN_IMPL,fs/diskfs/ext4/ext4.c,RUST_EXT4_EXTENT_TXN))
 ifneq ($(PROFILE),mcu)
-ifeq ($(KEYRING_IMPL),rust)
-ifeq ($(filter $(KERNEL_DIR)/security/keyring_rust_bridge.c,$(KERNEL_SRC)),)
-$(error KEYRING_IMPL=rust requires kernel/security/keyring_rust_bridge.c in this profile)
-endif
-KERNEL_OBJ += $(RUST_KEYRING_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
+$(eval $(call WIRE_RUST_IMPL_REQ,KEYRING_IMPL,security/keyring_rust_bridge.c,RUST_KEYRING))
 endif
 ifeq ($(filter $(KERNEL_DIR)/proc/signal.c,$(KERNEL_SRC)),)
 $(error signal core requires kernel/proc/signal.c in this profile)
 endif
+$(call _CHECK_RUST_TARGETS,RUST_SIGNAL_CORE)
 KERNEL_OBJ += $(RUST_SIGNAL_CORE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 ifeq ($(RUST_VFS_LIFECYCLE_ACTIVE),rust)
+$(call _CHECK_RUST_TARGETS,RUST_VFS_LIFECYCLE)
 KERNEL_OBJ += $(RUST_VFS_LIFECYCLE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
-# Block/page cache state engines exist only where their C adapters are in the
-# profile; the MCU trim has no block cache and stays Rust-free for them.
-ifneq ($(filter $(KERNEL_DIR)/fs/block_cache.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_BLOCK_CACHE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/page_cache.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_PAGE_CACHE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/vfs/dcache.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VFS_DCACHE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# procfs cursor/offset state exists only where its C adapter is in the profile;
-# the MCU trim has no procfs and stays Rust-free for it.
-ifneq ($(filter $(KERNEL_DIR)/fs/procfs/procfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_PROCFS_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/procfs/procfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_PROCFS_NODE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/vfs/path.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VFS_PATH_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/vfs/path_resolution.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VFS_PATH_WALK_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/vfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VFS_MUTATE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/vfs/mntns.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_VFS_MNTNS_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
+$(eval $(call WIRE_RUST_SRC,fs/block_cache.c,RUST_BLOCK_CACHE_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/page_cache.c,RUST_PAGE_CACHE_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/vfs/dcache.c,RUST_VFS_DCACHE_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/procfs/procfs.c,RUST_PROCFS_STATE RUST_PROCFS_NODE_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/vfs/path.c,RUST_VFS_PATH_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/vfs/path_resolution.c,RUST_VFS_PATH_WALK_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/vfs.c,RUST_VFS_MUTATE_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/vfs/mntns.c,RUST_VFS_MNTNS_STATE))
 BTRFS_CODEC_DIR := kernel/fs/diskfs/btrfs/codecs
 BTRFS_CONTRIB := kernel/external/f-stack/freebsd/contrib
 BTRFS_CODEC_DEPS := $(wildcard $(BTRFS_CODEC_DIR)/Makefile $(BTRFS_CODEC_DIR)/*.[ch] $(BTRFS_CODEC_DIR)/include/*.h $(BTRFS_CODEC_DIR)/include/sys/*.h $(BTRFS_CONTRIB)/zlib/*.[ch] $(BTRFS_CONTRIB)/zstd/lib/*.h)
@@ -3570,38 +3079,15 @@ ifneq ($(filter $(KERNEL_DIR)/fs/vfs/mount_ops.c,$(KERNEL_SRC)),)
 BTRFS_KERNEL_CODEC := $(BUILD_DIR)/btrfs-codecs/libbtrfs-codecs.a
 $(BTRFS_KERNEL_CODEC): $(BTRFS_CODEC_DEPS) $(BUILD_FLAGS_STAMP)
 	$(MAKE) -f $(BTRFS_CODEC_DIR)/Makefile OUT=$(dir $@) CC="$(CC)" CFLAGS="$(CFLAGS)" all
-KERNEL_OBJ += $(RUST_VFS_MOUNT_STATE_OBJECT) $(BUILD_DIR)/rust/btrfs_engine.o $(BTRFS_KERNEL_CODEC)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
+$(call _CHECK_RUST_TARGETS,RUST_VFS_MOUNT_STATE RUST_BTRFS_ENGINE)
+KERNEL_OBJ += $(RUST_VFS_MOUNT_STATE_OBJECT) $(RUST_BTRFS_ENGINE_OBJECT) $(BTRFS_KERNEL_CODEC)
 endif
-ifneq ($(filter $(KERNEL_DIR)/fs/vfs/file.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_FILE_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The identity index object exists only where its C adapter (uxfs.c) is part of
-# the profile; the MCU trim excludes uxfs.c and needs no Rust target even though
-# the selector defaults to c.
-ifneq ($(filter $(KERNEL_DIR)/fs/uxfs/uxfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_UXFS_VNODE_IDENTITY_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# The RPC engine object lives beside the adapter it drives.
-ifneq ($(filter $(KERNEL_DIR)/fs/uxfs/uxfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_UXFS_RPC_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter $(KERNEL_DIR)/fs/uxfs/uxfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_UXFS_OPS_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-# Lifetime/token negotiation is unconditionally Rust-owned; the state struct
-# and all transitions live in kernel/fs/uxfs/lifetime_state.rs.
-ifneq ($(filter $(KERNEL_DIR)/fs/uxfs/uxfs.c,$(KERNEL_SRC)),)
-KERNEL_OBJ += $(RUST_UXFS_LIFETIME_STATE_OBJECT)
-RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
-endif
-ifneq ($(filter rust, $(NETFILTER_REWRITE_IMPL) $(TASK_OBJECTS_IMPL) $(CHANNEL_SEND_IMPL) $(CHANNEL_RECV_TXN_IMPL) $(DONTUNMAP_TXN_IMPL) $(HANDLE_SLOT_TRANSITIONS_IMPL) $(USER_COPY_IMPL) $(PROCESS_VM_IMPL) $(PARK_WAIT_IMPL) $(WAIT_TIMER_IMPL) $(WAIT_QUEUE_IMPL) $(RW_MUTEX_IMPL) $(MUTEX_STATE_IMPL) $(COMPLETION_IMPL) $(PID_IMPL) $(VMA_IMPL) $(VMO_PAGE_IMPL) $(VMO_LIFECYCLE_IMPL) $(VMO_PAGER_IMPL) $(DRIVER_REGISTRY_IMPL) $(VIRTIO_BLK_CORE_IMPL) $(ENVELOPE_POLICY_IMPL) $(FDTABLE_STATE_IMPL) $(EVENTPOLL_STATE_IMPL) $(EVENT_DESCRIPTOR_STATE_IMPL) $(SYSV_SEM_IMPL) $(LINUX_SCM_RIGHTS_IMPL) $(LINUX_MMSG_TXN_IMPL) $(NET_SOCKET_QUEUE_IMPL) $(EXT4_EXTENT_TXN_IMPL) $(KEYRING_IMPL) $(MM_SHUTDOWN_WRITE_IMPL) $(USERFAULTFD_STATE_IMPL) $(FUTEX_WAIT_IMPL) $(POSIX_MQ_IMPL) $(SYSV_MSG_IMPL) $(SYSV_SHM_IMPL) $(RUST_FS_STATE_ACTIVE) $(RUST_SIGNAL_CORE_ACTIVE)),)
-endif
-ifneq ($(filter rust,$(NETFILTER_REWRITE_IMPL) $(TASK_OBJECTS_IMPL) $(CHANNEL_RECV_TXN_IMPL) $(HANDLE_SLOT_TRANSITIONS_IMPL) $(PROCESS_VM_IMPL) $(PARK_WAIT_IMPL) $(WAIT_TIMER_IMPL) $(WAIT_QUEUE_IMPL) $(RW_MUTEX_IMPL) $(MUTEX_STATE_IMPL) $(COMPLETION_IMPL) $(TASK_LIFECYCLE_IMPL) $(TASK_EXIT_IMPL) $(WAIT4_IMPL) $(TASK_PLACEMENT_IMPL) $(EEVDF_MATH_IMPL) $(RT_SCHED_IMPL) $(TASK_CONSTRUCTION_IMPL) $(VMO_PAGER_IMPL) $(DRIVER_REGISTRY_IMPL) $(VIRTIO_BLK_CORE_IMPL) $(ENVELOPE_POLICY_IMPL) $(FDTABLE_STATE_IMPL) $(EVENTPOLL_STATE_IMPL) $(EVENT_DESCRIPTOR_STATE_IMPL) $(LINUX_SCM_RIGHTS_IMPL) $(LINUX_MMSG_TXN_IMPL) $(NET_SOCKET_QUEUE_IMPL) $(EXT4_EXTENT_TXN_IMPL) $(KEYRING_IMPL)),)
+$(eval $(call WIRE_RUST_SRC,fs/vfs/file.c,RUST_FILE_STATE))
+$(eval $(call WIRE_RUST_SRC,fs/uxfs/uxfs.c,RUST_UXFS_VNODE_IDENTITY RUST_UXFS_RPC_STATE RUST_UXFS_OPS_STATE RUST_UXFS_LIFETIME_STATE))
+
+# Single source of truth for linking the Rust panic/core runtime archive:
+# required whenever any kernel Rust object ($(BUILD_DIR)/rust/*.o) is linked.
+ifneq ($(filter $(BUILD_DIR)/rust/%.o,$(KERNEL_OBJ)),)
 RUST_KERNEL_RUNTIME_LINK := $(RUST_KERNEL_RUNTIME_ARCHIVE)
 endif
 
@@ -3937,7 +3423,7 @@ $(VDSO_BLOB): $(VDSO_ELF)
 ASM_SRC = $(ARCH_KERNEL_ASM_SRC) \
           $(wildcard $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)/*.S)
 ASM_OBJ = $(patsubst $(KERNEL_DIR)/%.S,$(BUILD_DIR)/%.o,$(ASM_SRC))
-DEP_FILES = $(filter-out $(RAMFS_USER_BLOBS:.o=.d),$(patsubst %.o,%.d,$(filter %.o,$(KERNEL_OBJ)))) \
+DEP_FILES = $(filter-out $(RAMFS_USER_BLOBS:.o=.d) $(BUILD_DIR)/rust/%.d $(BUILD_DIR)/bsd-core/%.d $(BUILD_DIR)/rootfs-drivers/%.d $(BUILD_DIR)/vdso/%.d,$(patsubst %.o,%.d,$(filter %.o,$(KERNEL_OBJ)))) \
             $(ASM_OBJ:.o=.d)
 
 # Kernel image

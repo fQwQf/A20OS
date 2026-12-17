@@ -60,14 +60,17 @@ unsafe fn ent<'a>(entries: *mut DcacheEntry, i: i32) -> &'a mut DcacheEntry {
     unsafe { &mut *entries.add(i as usize) }
 }
 
-/// FNV-ish rolling hash over the mount pointer, parent inode and name.
+/// Mixed rolling hash over the mount pointer, parent inode and name.
 #[no_mangle]
 pub unsafe extern "C" fn a20_dcache_hash_key(
     mnt: usize,
     ino: u64,
     name: *const u8,
 ) -> u32 {
-    let mut h = (mnt as u32) ^ (ino as u32);
+    let mut h = (mnt as u32)
+        ^ ((mnt as u64).wrapping_shr(32) as u32).wrapping_mul(0x9e37_79b1)
+        ^ (ino as u32).wrapping_mul(0x85eb_ca6b)
+        ^ ((ino >> 32) as u32).wrapping_mul(0xc2b2_ae35);
     if !name.is_null() {
         let mut p = name;
         // SAFETY: name is a NUL-terminated C string.
@@ -78,6 +81,9 @@ pub unsafe extern "C" fn a20_dcache_hash_key(
             }
         }
     }
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
     h & HASH_MASK
 }
 
@@ -135,7 +141,7 @@ pub unsafe extern "C" fn a20_dcache_link_hash(
         if head >= 0 {
             ent(entries, head).hash_prev = slot;
         }
-        bucket.store(slot, Ordering::Relaxed);
+        bucket.store(slot, Ordering::Release);
     }
 }
 
@@ -155,7 +161,7 @@ pub unsafe extern "C" fn a20_dcache_unlink_hash(
         if prev >= 0 {
             ent(entries, prev).hash_next = next;
         } else {
-            AtomicI32::from_ptr(hash.add(h as usize)).store(next, Ordering::Relaxed);
+            AtomicI32::from_ptr(hash.add(h as usize)).store(next, Ordering::Release);
         }
         if next >= 0 {
             ent(entries, next).hash_prev = prev;
@@ -334,14 +340,17 @@ pub extern "C" fn a20_dcache_evict_decide(used: c_int, accessed: c_int) -> c_int
     EVICT_TAKE
 }
 
-/// Drop one hash chain, pushing each retired vnode handle into `retire`.
-/// Caller holds the bucket lock for h and the invalidate lock.  Returns the
-/// number of vnode handles pushed.
+/// Drop matching entries from one hash chain, pushing each retired vnode handle
+/// into `retire`.  When `target_mnt == 0`, every entry in the chain is dropped;
+/// otherwise only entries whose `mnt == target_mnt` are unlinked while leaving
+/// other mounts' entries intact.  Caller holds the bucket lock for h and the
+/// invalidate lock.  Returns the number of vnode handles pushed.
 #[no_mangle]
 pub unsafe extern "C" fn a20_dcache_drop_chain(
     entries: *mut DcacheEntry,
     hash: *mut c_int,
     h: u32,
+    target_mnt: usize,
     retire: *mut usize,
     retire_count: *mut u32,
     retire_cap: usize,
@@ -355,13 +364,25 @@ pub unsafe extern "C" fn a20_dcache_drop_chain(
         while i >= 0 {
             let e = ent(entries, i);
             let next = e.hash_next;
-            if e.used != 0 {
+            if e.used != 0 && (target_mnt == 0 || e.mnt == target_mnt) {
+                if target_mnt != 0 {
+                    let prev = e.hash_prev;
+                    if prev >= 0 {
+                        ent(entries, prev).hash_next = next;
+                    } else {
+                        bucket.store(next, Ordering::Release);
+                    }
+                    if next >= 0 {
+                        ent(entries, next).hash_prev = prev;
+                    }
+                }
                 if e.vn != 0 && (*retire_count as usize) < retire_cap {
                     *retire.add(*retire_count as usize) = e.vn;
                     *retire_count += 1;
                     pushed += 1;
                 }
                 e.used = 0;
+                e.mnt = 0;
                 e.vn = 0;
                 e.accessed = 0;
                 e.hash_next = -1;
@@ -369,7 +390,9 @@ pub unsafe extern "C" fn a20_dcache_drop_chain(
             }
             i = next;
         }
-        bucket.store(-1, Ordering::Relaxed);
+        if target_mnt == 0 {
+            bucket.store(-1, Ordering::Release);
+        }
         pushed
     }
 }
@@ -533,6 +556,38 @@ mod tests {
         assert_eq!(a20_dcache_evict_decide(0, 1), EVICT_TAKE);
         assert_eq!(a20_dcache_evict_decide(1, 1), EVICT_SECOND_CHANCE);
         assert_eq!(a20_dcache_evict_decide(1, 0), EVICT_TAKE);
+    }
+
+    #[test]
+    fn drop_chain_by_mount_preserves_other_mounts() {
+        let mut w = World::new();
+        unsafe {
+            for (slot, (mnt, vn)) in [(0x100usize, 10usize), (0x200, 20), (0x100, 30)].iter().enumerate() {
+                let e = &mut w.entries[slot];
+                e.used = 1;
+                e.mnt = *mnt;
+                e.vn = *vn;
+                a20_dcache_link_hash(w.entries.as_mut_ptr(), w.hash.as_mut_ptr(), slot as c_int, 4);
+            }
+            let mut retire = [0usize; 8];
+            let mut rcount = 0u32;
+            let dropped = a20_dcache_drop_chain(
+                w.entries.as_mut_ptr(), w.hash.as_mut_ptr(), 4, 0x100,
+                retire.as_mut_ptr(), &mut rcount, retire.len(),
+            );
+            assert_eq!((dropped, rcount), (2, 2));
+            assert_eq!(w.chain(4), vec![1]);
+            assert_eq!(w.entries[1].hash_prev, -1);
+            assert_eq!(w.entries[1].hash_next, -1);
+            assert_eq!(w.entries[1].used, 1);
+
+            let dropped2 = a20_dcache_drop_chain(
+                w.entries.as_mut_ptr(), w.hash.as_mut_ptr(), 4, 0,
+                retire.as_mut_ptr(), &mut rcount, retire.len(),
+            );
+            assert_eq!((dropped2, rcount), (1, 3));
+            assert_eq!(w.hash[4], -1);
+        }
     }
 
     #[test]

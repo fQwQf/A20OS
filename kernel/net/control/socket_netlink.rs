@@ -2251,307 +2251,249 @@ unsafe fn apply_addr(ns: *mut c_void, msg_type: u16, flags: u16,
                                    ptr::null())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn a20_net_netlink_route_request(requester: *mut c_void,
-                                                       buf: *const c_void,
-                                                       len: usize,
-                                                       addr: *const c_void,
-                                                       addrlen: usize) -> i32 {
-    if requester.is_null() {
-        return -EPROTONOSUPPORT;
+fn nlrt_body_min_len(msg_type: u16) -> Option<usize> {
+    match msg_type {
+        RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK => Some(core::mem::size_of::<IfInfoMsg>()),
+        RTM_NEWADDR | RTM_DELADDR => Some(core::mem::size_of::<IfAddrMsg>()),
+        RTM_NEWROUTE | RTM_DELROUTE | RTM_NEWRULE | RTM_DELRULE => Some(core::mem::size_of::<RtMsg>()),
+        RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETRULE => Some(1),
+        _ => None,
     }
-    let rv = view_of(requester);
-    if *rv.domain != AF_NETLINK as i32 || *rv.protocol != NETLINK_ROUTE {
-        return -EPROTONOSUPPORT;
-    }
-    let hdr_size = core::mem::size_of::<NlMsghdr>();
-    if buf.is_null() || len < hdr_size {
-        return -EINVAL;
-    }
-    /* musl's send() passes a zeroed sockaddr with addrlen 0; only validate a
-     * real length. */
-    if !addr.is_null()
-        && addrlen >= NET_SOCKADDR_NL_SIZE
-        && ptr::read_unaligned(addr as *const u16) != AF_NETLINK
-    {
-        return -EAFNOSUPPORT;
-    }
-    let req = ptr::read_unaligned(buf as *const NlMsghdr);
-    if (req.len as usize)<hdr_size || (req.len as usize)>len {return -EINVAL;}
-    let payload = req.len as usize - hdr_size;
-    let type_ = req.msg_type;
-    let query = type_ == RTM_GETLINK || type_ == RTM_GETADDR || type_ == RTM_GETROUTE || type_==RTM_GETRULE;
-    /* Write forms carry the full attribute struct; the dump forms (RTM_GET*)
-     * only require a struct rtgenmsg -- one family byte -- exactly as Linux's
-     * rtnl_msg_min_size[] defines them.  Both shapes occur in the wild:
-     * iproute2 sends the larger one, while Go's syscall.NetlinkRIB sends the
-     * 17-byte rtgenmsg form.  The dump replies below are built from the
-     * interface snapshot, never from these request fields, so accepting the
-     * short form loses nothing. */
-    let want = if type_ == RTM_NEWLINK || type_ == RTM_SETLINK
-        || type_ == RTM_DELLINK
-    {
-        core::mem::size_of::<IfInfoMsg>()
-    } else if type_ == RTM_NEWADDR || type_ == RTM_DELADDR {
-        core::mem::size_of::<IfAddrMsg>()
-    } else if type_ == RTM_NEWROUTE || type_ == RTM_DELROUTE
-        || type_ == RTM_NEWRULE || type_ == RTM_DELRULE
-    {
-        /* fib_rule_hdr is also 12 bytes, so the minimum body is the same. */
-        core::mem::size_of::<RtMsg>()
-    } else if type_ == RTM_GETLINK || type_ == RTM_GETADDR || type_ == RTM_GETROUTE || type_==RTM_GETRULE {
-        1
-    } else {
-        return -EOPNOTSUPP;
-    };
-    if (req.len as usize) < hdr_size + want || req.len as usize > len
-        || payload < want
-    {
-        return -EINVAL;
-    }
-    let family = ptr::read((buf as *const u8).add(hdr_size)) as i32;
-    if query && type_ != RTM_GETLINK && family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
-        return -EAFNOSUPPORT;
-    }
+}
 
-    /* Write requests run before any reply is built and hold no lock. */
-    if type_ == RTM_NEWLINK || type_ == RTM_SETLINK || type_ == RTM_DELLINK
-        || type_ == RTM_NEWADDR || type_ == RTM_DELADDR
-        || type_ == RTM_NEWROUTE || type_ == RTM_DELROUTE
-        || type_ == RTM_NEWRULE || type_ == RTM_DELRULE
-    {
-        if a20_net_netlink_capable(*rv.net_ns) == 0 {
-            return -EPERM;
-        }
-        if req.flags & NLM_F_MULTI != 0 {
-            return -EINVAL;
-        }
-        let body = (buf as *const u8).add(hdr_size);
-        let blen = req.len as usize - hdr_size - want;
-        let attrs = core::slice::from_raw_parts(body.add(want), blen);
-        let rc = if type_ == RTM_NEWLINK || type_ == RTM_SETLINK {
+fn nlrt_is_query(msg_type: u16) -> bool {
+    matches!(msg_type, RTM_GETLINK | RTM_GETADDR | RTM_GETROUTE | RTM_GETRULE)
+}
+
+unsafe fn nlrt_handle_write(
+    requester: *mut c_void, rv: &NetlinkView, req: &NlMsghdr,
+    buf: *const c_void, want: usize,
+) -> i32 {
+    if a20_net_netlink_capable(*rv.net_ns) == 0 { return -EPERM; }
+    if req.flags & NLM_F_MULTI != 0 { return -EINVAL; }
+    let hdr_size = core::mem::size_of::<NlMsghdr>();
+    let body = (buf as *const u8).add(hdr_size);
+    let attrs = core::slice::from_raw_parts(body.add(want), req.len as usize - hdr_size - want);
+    let rc = match req.msg_type {
+        RTM_NEWLINK | RTM_SETLINK => {
             let ifi = ptr::read_unaligned(body as *const IfInfoMsg);
-            apply_newlink(*rv.net_ns, type_, &ifi, attrs)
-        } else if type_ == RTM_DELLINK {
+            apply_newlink(*rv.net_ns, req.msg_type, &ifi, attrs)
+        }
+        RTM_DELLINK => {
             let ifi = ptr::read_unaligned(body as *const IfInfoMsg);
             apply_dellink(*rv.net_ns, &ifi)
-        } else if type_ == RTM_NEWADDR || type_ == RTM_DELADDR {
+        }
+        RTM_NEWADDR | RTM_DELADDR => {
             let ifa = ptr::read_unaligned(body as *const IfAddrMsg);
-            apply_addr(*rv.net_ns, type_, req.flags, &ifa, attrs)
-        } else if type_ == RTM_NEWROUTE || type_ == RTM_DELROUTE {
-            apply_route(*rv.net_ns, type_, req.flags, body, attrs)
-        } else {
-            if a20_net_netlink_ns_initial(*rv.net_ns) == 0 { -EOPNOTSUPP }
-            else { apply_rule(type_,body,attrs) }
-        };
-        if rc >= 0 && (req.flags & NLM_F_ACK) != 0 {
-            let ack_pid = if *rv.local_len >= NET_SOCKADDR_NL_SIZE {
-                a20_net_netlink_local_pid(requester)
-            } else {
-                0
-            };
-            enqueue_ack(requester, &req, ack_pid);
+            apply_addr(*rv.net_ns, req.msg_type, req.flags, &ifa, attrs)
         }
-        return rc;
-    }
-
-    if type_ == RTM_GETRULE {
-        return rule_dump(requester, &req, len, family);
-    }
-    if type_ == RTM_GETROUTE && family == AF_INET6 {
-        if a20_net_netlink_ns_initial(*rv.net_ns) == 0 {
-            return -EOPNOTSUPP;
-        }
-        let body = (buf as *const u8).add(hdr_size);
-        return if req.flags & NLM_F_DUMP != 0 {
-            route_dump6(requester, &req, body, payload)
-        } else {
-            route_lookup6(requester, &req, body, payload)
-        };
-    }
-    let mut links = [NlrtLink::zero(); NLRT_MAX_LINKS];
-    let nlinks = a20_net_netlink_snapshot(*rv.net_ns, links.as_mut_ptr(),
-                                          NLRT_MAX_LINKS as i32);
-    if nlinks < 0 {
-        return nlinks;
-    }
-    let mut addresses6 = [NlrtAddr6::ZERO; NLRT_MAX_ADDR6];
-    let naddr6 = if type_ == RTM_GETADDR && family != AF_INET {
-        let count = a20_net_netlink_addr6_snapshot(*rv.net_ns, addresses6.as_mut_ptr(),
-                                                  NLRT_MAX_ADDR6 as i32);
-        if count < 0 { return count; }
-        count as usize
-    } else { 0 };
-    let mut from = [0u8; NET_SOCKADDR_NL_SIZE];
-    ptr::write_unaligned(from.as_mut_ptr() as *mut u16, AF_NETLINK);
-
-    let route_query=if type_==RTM_GETROUTE && family!=AF_INET6 {
-        let body=(buf as *const u8).add(hdr_size);
-        match route_query_values(*rv.net_ns, body, payload,
-                                 req.flags & NLM_F_DUMP != 0) {
-            Ok(q)=>q,Err(e)=>return e,
-        }
-    } else {RouteQuery::empty()};
-    let mut irq = 0u64;
-    a20_net_netlink_lock(requester, &mut irq);
-    if a20_net_netlink_is_live(requester) == 0 {
-        a20_net_netlink_unlock(requester, irq);
-        return -ENOTSOCK;
-    }
-    let pid = if *rv.local_len >= NET_SOCKADDR_NL_SIZE {
-        a20_net_netlink_local_pid(requester)
-    } else {
-        0
+        RTM_NEWROUTE | RTM_DELROUTE => apply_route(*rv.net_ns, req.msg_type, req.flags, body, attrs),
+        _ => if a20_net_netlink_ns_initial(*rv.net_ns) == 0 { -EOPNOTSUPP } else { apply_rule(req.msg_type, body, attrs) },
     };
+    if rc >= 0 && (req.flags & NLM_F_ACK) != 0 {
+        let ack_pid = if *rv.local_len >= NET_SOCKADDR_NL_SIZE { a20_net_netlink_local_pid(requester) } else { 0 };
+        enqueue_ack(requester, req, ack_pid);
+    }
+    rc
+}
 
-    /* A GET without NLM_F_DUMP asks about one link (or one address), named by
-     * ifi_index or an IFLA_IFNAME attribute; answering with the whole list made
-     * tailscale's LinkByName report "more than one link found". */
-    let is_dump = (req.flags & NLM_F_DUMP) != 0;
+unsafe fn nlrt_parse_get_filter(
+    type_: u16, is_dump: bool, body: *const u8, payload: usize,
+) -> (u32, [u8; 16], bool) {
     let mut want_index = 0u32;
     let mut want_name = [0u8; 16];
     let mut have_name = false;
-    if !is_dump && type_ == RTM_GETADDR && payload >= core::mem::size_of::<IfAddrMsg>() {
-        let body = (buf as *const u8).add(hdr_size);
+    if is_dump { return (0, want_name, false); }
+    if type_ == RTM_GETADDR && payload >= core::mem::size_of::<IfAddrMsg>() {
         want_index = ptr::read_unaligned(body as *const IfAddrMsg).index;
-    }
-    if !is_dump && type_ == RTM_GETLINK && payload >= core::mem::size_of::<IfInfoMsg>()
-    {
-        let body = (buf as *const u8).add(hdr_size);
+    } else if type_ == RTM_GETLINK && payload >= core::mem::size_of::<IfInfoMsg>() {
         let ifi = ptr::read_unaligned(body as *const IfInfoMsg);
         want_index = ifi.index as u32;
-        let attrs = core::slice::from_raw_parts(body.add(core::mem::size_of::<IfInfoMsg>()),
-                                                payload - core::mem::size_of::<IfInfoMsg>());
+        let attrs = core::slice::from_raw_parts(
+            body.add(core::mem::size_of::<IfInfoMsg>()),
+            payload - core::mem::size_of::<IfInfoMsg>(),
+        );
         let mut it = AttrIter::new(attrs);
-        while let Some((type_, pl)) = it.next() {
-            if type_ == IFLA_IFNAME && !pl.is_empty() {
+        while let Some((t, pl)) = it.next() {
+            if t == IFLA_IFNAME && !pl.is_empty() {
                 let n = if pl.len() > 15 { 15 } else { pl.len() };
                 want_name[..n].copy_from_slice(&pl[..n]);
                 have_name = true;
             }
         }
     }
-    let mut msg = MsgBuf::new();
-    let mut rc = 0;
-    let mut i = 0;
-    /* A dump answers in the NEW form -- RTM_NEWLINK / RTM_NEWADDR /
-     * RTM_NEWROUTE -- never with the GET type it was asked with.  Reply
-     * parsers dispatch on the NEW type (Go's netlinkRIB looks for
-     * syscall.RTM_NEWLINK, iproute2 does the same), so echoing the request
-     * type made every dump look empty: net.Interfaces() returned zero
-     * interfaces while ifconfig, which does not use netlink, showed them. */
-    let reply_type = if type_ == RTM_GETLINK {
-        RTM_NEWLINK
-    } else if type_ == RTM_GETADDR {
-        RTM_NEWADDR
-    } else {
-        RTM_NEWROUTE
+    (want_index, want_name, have_name)
+}
+
+unsafe fn nlrt_build_gw_route(buf: &mut [u8], e: &NlrtLink, reply_type: u16, seq: u32, pid: u32) -> usize {
+    let mut off = core::mem::size_of::<NlMsghdr>();
+    let rt = RtMsg {
+        family: AF_INET as u8, dst_len: 0, src_len: 0, tos: 0, table: 254,
+        protocol: NLRT_RTPROT_BOOT, scope: NLRT_SCOPE_UNIVERSE, type_: 1, flags: 0,
     };
-    let have_default=route_query.routes.iter().take(route_query.count)
-        .any(|r| r.table==254 && r.prefix==0);
-    let installed_route_found=route_query.count!=0;
-    let requested_table=route_query.table;
-    for r in route_query.routes.iter().take(route_query.count) {
-        let total=build_route_v4(&mut msg.0,r,pid,req.seq);
-        if !is_dump {ptr::write_unaligned(msg.0.as_mut_ptr().add(6) as *mut u16,0);}
-        rc=a20_net_netlink_enqueue(requester,msg.0.as_ptr(),total,
-            from.as_ptr() as *const c_void,NET_SOCKADDR_NL_SIZE);
-        if rc<0 {break;}
+    ptr::write_unaligned(buf.as_mut_ptr().add(off) as *mut RtMsg, rt);
+    off += core::mem::size_of::<RtMsg>();
+    off = put_attr(buf, off, RTA_GATEWAY, &e.gw);
+    off = put_attr(buf, off, RTA_OIF, &e.index.to_ne_bytes());
+    fill_hdr(buf, reply_type, off as u32, seq, pid);
+    off
+}
+
+unsafe fn nlrt_enqueue_item(
+    requester: *mut c_void, msg: &mut [u8], total: usize, is_dump: bool, from: &[u8; NET_SOCKADDR_NL_SIZE],
+) -> i32 {
+    if !is_dump {
+        ptr::write_unaligned(msg.as_mut_ptr().add(6) as *mut u16, 0);
     }
-    for entry in addresses6.iter().take(naddr6) {
-        if rc < 0 { break; }
-        if want_index != 0 && entry.index != want_index { continue; }
-        let name = links.iter().take(nlinks as usize).find(|e| e.index == entry.index)
-            .map(name_bytes).unwrap_or(&[]);
-        let total = build_addrmsg6(&mut msg.0, entry, name, reply_type, pid, req.seq);
-        if !is_dump { ptr::write_unaligned(msg.0.as_mut_ptr().add(6) as *mut u16, 0); }
-        rc = a20_net_netlink_enqueue(requester, msg.0.as_ptr(), total,
-                                      from.as_ptr() as *const c_void, NET_SOCKADDR_NL_SIZE);
-    }
-    while i < nlinks && rc >= 0
-        && !(type_==RTM_GETROUTE && !is_dump && installed_route_found) {
-        let e = &links[i as usize];
-        i += 1;
+    a20_net_netlink_enqueue(requester, msg.as_ptr(), total, from.as_ptr() as *const c_void, NET_SOCKADDR_NL_SIZE)
+}
+
+unsafe fn nlrt_emit_link_replies(
+    requester: *mut c_void, links: &[NlrtLink], type_: u16, family: i32,
+    reply_type: u16, req: &NlMsghdr, pid: u32, is_dump: bool,
+    want_index: u32, want_name: &[u8; 16], have_name: bool,
+    have_default: bool, requested_table: u32,
+    from: &[u8; NET_SOCKADDR_NL_SIZE], msg: &mut MsgBuf,
+) -> i32 {
+    let mut rc = 0;
+    for e in links {
         if !is_dump {
-            if want_index != 0 && e.index != want_index {
-                continue;
-            }
+            if want_index != 0 && e.index != want_index { continue; }
             if want_index == 0 && have_name {
-                let n = name_bytes(e);
                 let want = &want_name[..want_name.iter().position(|&b| b == 0).unwrap_or(16)];
-                if n != want {
-                    continue;
-                }
+                if name_bytes(e) != want { continue; }
             }
         }
         let total = if type_ == RTM_GETLINK {
             build_linkmsg(&mut msg.0, e, reply_type, pid, req.seq)
         } else if type_ == RTM_GETADDR {
-            if e.has_ip == 0 || family == AF_INET6 {
-                continue;
-            }
-            build_addrmsg(&mut msg.0, e.index, &e.ip, &e.mask, name_bytes(e),
-                          e.loopback, reply_type, pid, req.seq)
+            if e.has_ip == 0 || family == AF_INET6 { continue; }
+            build_addrmsg(&mut msg.0, e.index, &e.ip, &e.mask, name_bytes(e), e.loopback, reply_type, pid, req.seq)
         } else {
             if e.has_gw == 0 || family == AF_INET6 || have_default
-                || (requested_table!=0 && requested_table!=254) {
-                continue;
-            }
-            let mut off = hdr_size;
-            let rt = RtMsg {
-                family: AF_INET as u8,
-                dst_len: 0,
-                src_len: 0,
-                tos: 0,
-                table: 254,
-                protocol: NLRT_RTPROT_BOOT,
-                scope: NLRT_SCOPE_UNIVERSE,
-                type_: 1,
-                flags: 0,
-            };
-            ptr::write_unaligned(msg.0.as_mut_ptr().add(off) as *mut RtMsg, rt);
-            off += core::mem::size_of::<RtMsg>();
-            off = put_attr(&mut msg.0, off, RTA_GATEWAY, &e.gw);
-            let oif = e.index;
-            off = put_attr(&mut msg.0, off, RTA_OIF, &oif.to_ne_bytes());
-            let total = off;
-            fill_hdr(&mut msg.0, reply_type, total as u32, req.seq, pid);
-            total
+                || (requested_table != 0 && requested_table != 254)
+            { continue; }
+            nlrt_build_gw_route(&mut msg.0, e, reply_type, req.seq, pid)
         };
-        if total == 0 {
-            continue;
-        }
-        if !is_dump {
-            /* A dump is a MULTI stream terminated by NLMSG_DONE; a lookup is
-             * one message and must not carry MULTI, or the caller waits for
-             * the rest of a stream that does not exist.  flags sits at offset
-             * 6 in struct nlmsghdr (len:u32, type:u16, flags:u16). */
-            ptr::write_unaligned(msg.0.as_mut_ptr().add(6) as *mut u16, 0);
-        }
-        rc = a20_net_netlink_enqueue(requester, msg.0.as_ptr(), total,
-                                     from.as_ptr() as *const c_void,
-                                     NET_SOCKADDR_NL_SIZE);
+        if total == 0 { continue; }
+        rc = nlrt_enqueue_item(requester, &mut msg.0, total, is_dump, from);
+        if rc < 0 { break; }
     }
+    rc
+}
 
-    /* The dump terminator is part of the dump protocol; a single-object GET
-     * answers with exactly one message, as Linux does. */
+unsafe fn nlrt_emit_query_replies(
+    requester: *mut c_void, rv: &NetlinkView, req: &NlMsghdr,
+    type_: u16, family: i32, body: *const u8, payload: usize,
+    links: &[NlrtLink], addresses6: &[NlrtAddr6], route_query: &RouteQuery,
+) -> i32 {
+    let mut from = [0u8; NET_SOCKADDR_NL_SIZE];
+    ptr::write_unaligned(from.as_mut_ptr() as *mut u16, AF_NETLINK);
+    let mut irq = 0u64;
+    a20_net_netlink_lock(requester, &mut irq);
+    if a20_net_netlink_is_live(requester) == 0 {
+        a20_net_netlink_unlock(requester, irq);
+        return -ENOTSOCK;
+    }
+    let pid = if *rv.local_len >= NET_SOCKADDR_NL_SIZE { a20_net_netlink_local_pid(requester) } else { 0 };
+    let is_dump = (req.flags & NLM_F_DUMP) != 0;
+    let (want_index, want_name, have_name) = nlrt_parse_get_filter(type_, is_dump, body, payload);
+    let reply_type = match type_ { RTM_GETLINK => RTM_NEWLINK, RTM_GETADDR => RTM_NEWADDR, _ => RTM_NEWROUTE };
+    let mut msg = MsgBuf::new();
+    let mut rc = 0;
+
+    for r in route_query.routes.iter().take(route_query.count) {
+        let total = build_route_v4(&mut msg.0, r, pid, req.seq);
+        rc = nlrt_enqueue_item(requester, &mut msg.0, total, is_dump, &from);
+        if rc < 0 { break; }
+    }
+    for entry in addresses6 {
+        if rc < 0 { break; }
+        if want_index != 0 && entry.index != want_index { continue; }
+        let name = links.iter().find(|e| e.index == entry.index).map(name_bytes).unwrap_or(&[]);
+        let total = build_addrmsg6(&mut msg.0, entry, name, reply_type, pid, req.seq);
+        rc = nlrt_enqueue_item(requester, &mut msg.0, total, is_dump, &from);
+    }
+    if rc >= 0 && !(type_ == RTM_GETROUTE && !is_dump && route_query.count != 0) {
+        let have_default = route_query.routes.iter().take(route_query.count).any(|r| r.table == 254 && r.prefix == 0);
+        rc = nlrt_emit_link_replies(
+            requester, links, type_, family, reply_type, req, pid,
+            is_dump, want_index, &want_name, have_name, have_default, route_query.table,
+            &from, &mut msg,
+        );
+    }
     if rc >= 0 && is_dump {
         let mut done = MsgBuf::new();
-        fill_hdr(&mut done.0, NLMSG_DONE, core::mem::size_of::<DiagDone>() as u32,
-                 req.seq, pid);
-        rc = a20_net_netlink_enqueue(requester, done.0.as_ptr(),
-                                     core::mem::size_of::<DiagDone>(),
-                                     from.as_ptr() as *const c_void,
-                                     NET_SOCKADDR_NL_SIZE);
+        fill_hdr(&mut done.0, NLMSG_DONE, core::mem::size_of::<DiagDone>() as u32, req.seq, pid);
+        rc = a20_net_netlink_enqueue(requester, done.0.as_ptr(), core::mem::size_of::<DiagDone>(),
+                                     from.as_ptr() as *const c_void, NET_SOCKADDR_NL_SIZE);
     }
-    /* NLM_F_ACK applies to single-object GETs too: tailscale's LinkByName
-     * sends RTM_GETLINK with NLM_F_REQUEST|NLM_F_ACK and waits for the status
-     * message, so replying with only the link leaves it blocked until its
-     * lookup deadline (observed as a 60 s stall ending in EAGAIN). */
     if rc >= 0 && (req.flags & NLM_F_ACK) != 0 {
-        enqueue_ack(requester, &req, pid);
+        enqueue_ack(requester, req, pid);
     }
     a20_net_netlink_unlock(requester, irq);
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn a20_net_netlink_route_request(requester: *mut c_void,
+                                                       buf: *const c_void,
+                                                       len: usize,
+                                                       addr: *const c_void,
+                                                       addrlen: usize) -> i32 {
+    if requester.is_null() { return -EPROTONOSUPPORT; }
+    let rv = view_of(requester);
+    if *rv.domain != AF_NETLINK as i32 || *rv.protocol != NETLINK_ROUTE {
+        return -EPROTONOSUPPORT;
+    }
+    let hdr_size = core::mem::size_of::<NlMsghdr>();
+    if buf.is_null() || len < hdr_size { return -EINVAL; }
+    if !addr.is_null() && addrlen >= NET_SOCKADDR_NL_SIZE
+        && ptr::read_unaligned(addr as *const u16) != AF_NETLINK
+    { return -EAFNOSUPPORT; }
+    let req = ptr::read_unaligned(buf as *const NlMsghdr);
+    if (req.len as usize) < hdr_size || (req.len as usize) > len { return -EINVAL; }
+    let payload = req.len as usize - hdr_size;
+    let type_ = req.msg_type;
+    let want = match nlrt_body_min_len(type_) { Some(w) => w, None => return -EOPNOTSUPP };
+    if payload < want { return -EINVAL; }
+    let body = (buf as *const u8).add(hdr_size);
+    let family = ptr::read(body) as i32;
+    if !nlrt_is_query(type_) {
+        return nlrt_handle_write(requester, &rv, &req, buf, want);
+    }
+    if type_ != RTM_GETLINK && family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
+        return -EAFNOSUPPORT;
+    }
+    if type_ == RTM_GETRULE { return rule_dump(requester, &req, len, family); }
+    if type_ == RTM_GETROUTE && family == AF_INET6 {
+        if a20_net_netlink_ns_initial(*rv.net_ns) == 0 { return -EOPNOTSUPP; }
+        return if req.flags & NLM_F_DUMP != 0 {
+            route_dump6(requester, &req, body, payload)
+        } else {
+            route_lookup6(requester, &req, body, payload)
+        };
+    }
+
+    let mut links = [NlrtLink::zero(); NLRT_MAX_LINKS];
+    let nlinks = a20_net_netlink_snapshot(*rv.net_ns, links.as_mut_ptr(), NLRT_MAX_LINKS as i32);
+    if nlinks < 0 { return nlinks; }
+    let mut addresses6 = [NlrtAddr6::ZERO; NLRT_MAX_ADDR6];
+    let naddr6 = if type_ == RTM_GETADDR && family != AF_INET {
+        let count = a20_net_netlink_addr6_snapshot(*rv.net_ns, addresses6.as_mut_ptr(), NLRT_MAX_ADDR6 as i32);
+        if count < 0 { return count; }
+        count as usize
+    } else { 0 };
+    let route_query = if type_ == RTM_GETROUTE && family != AF_INET6 {
+        match route_query_values(*rv.net_ns, body, payload, req.flags & NLM_F_DUMP != 0) {
+            Ok(q) => q, Err(e) => return e,
+        }
+    } else { RouteQuery::empty() };
+
+    let rc = nlrt_emit_query_replies(
+        requester, &rv, &req, type_, family, body, payload,
+        &links[..nlinks as usize], &addresses6[..naddr6], &route_query,
+    );
     if rc < 0 { rc } else { len as i32 }
 }
 

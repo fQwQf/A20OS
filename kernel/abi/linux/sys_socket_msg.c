@@ -757,79 +757,151 @@ static const a20_linux_mmsg_ops_t linux_mmsg_ops = {
 };
 #endif
 
+static int linux_msg_pin_socket(int fd, net_socket_t *pinned_sock,
+                                vfile_t *pinned_vf,
+                                net_socket_t **sock_out, vfile_t **vf_out)
+{
+    if (pinned_sock && pinned_vf) {
+        net_socket_ref(pinned_sock);
+        vfile_get(pinned_vf);
+        *sock_out = pinned_sock;
+        *vf_out = pinned_vf;
+        return 0;
+    }
+    *vf_out = NULL;
+    *sock_out = NULL;
+    return net_socket_pin_current_fd(fd, vf_out, sock_out);
+}
+
+static int linux_msg_load_iov(const socket_msghdr_t *mh,
+                              socket_iovec_t local_iov[8],
+                              socket_iovec_t **iov_out, size_t *total_out)
+{
+    *iov_out = NULL;
+    *total_out = 0;
+    if (mh->msg_iovlen > 1024)
+        return -EMSGSIZE;
+    if (mh->msg_iovlen == 0)
+        return 0;
+    size_t iov_bytes = (size_t)mh->msg_iovlen * sizeof(socket_iovec_t);
+    socket_iovec_t *iov = mh->msg_iovlen <= 8
+                              ? local_iov : (socket_iovec_t *)kmalloc(iov_bytes);
+    if (!iov)
+        return -ENOMEM;
+    if (copy_from_user(iov, mh->msg_iov, iov_bytes) < 0) {
+        if (iov != local_iov) kfree(iov);
+        return -EFAULT;
+    }
+    size_t total = 0;
+    for (size_t i = 0; i < mh->msg_iovlen; i++) {
+        if (iov[i].len > SIZE_MAX - total) {
+            if (iov != local_iov) kfree(iov);
+            return -EINVAL;
+        }
+        total += iov[i].len;
+    }
+    *iov_out = iov;
+    *total_out = total;
+    return 0;
+}
+
+static int linux_msg_gather_payload(const socket_iovec_t *iov, size_t iovlen,
+                                    size_t total, uint8_t **buf_out)
+{
+    uint8_t *buf = total ? (uint8_t *)proc_scratch_buffer(total) : (uint8_t *)"";
+    if (!buf)
+        return -ENOMEM;
+    size_t off = 0;
+    for (size_t i = 0; i < iovlen; i++) {
+        if (iov[i].len == 0)
+            continue;
+        if (!iov[i].base || copy_from_user(buf + off, iov[i].base, iov[i].len) < 0)
+            return -EFAULT;
+        off += iov[i].len;
+    }
+    *buf_out = buf;
+    return 0;
+}
+
+static int linux_msg_env_charge(int fd, size_t total, int is_write)
+{
+    if (!env_active(proc_current()))
+        return 0;
+    int64_t gfd = fdtable_get_current(fd);
+    if (gfd < 0)
+        return (int)gfd;
+    return env_mediate_use_dir((int)gfd, total, is_write);
+}
+
+static int64_t linux_sendmsg_dispatch(net_socket_t *sock,
+                                      const socket_msghdr_t *cmh,
+                                      const uint8_t *buf, size_t total,
+                                      int flags, const void *ka,
+                                      int packet_hop_limit, int packet_tclass,
+                                      const net_datagram_control_t *ipv4_ctl
+#ifndef CONFIG_LINUX_SCM_RIGHTS_RUST
+                                      , scm_rights_t *scm
+#endif
+)
+{
+#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
+    linux_scm_send_context_t ctx = {
+        .sock = sock, .buf = buf, .len = total, .flags = flags, .addr = ka,
+        .addrlen = cmh->msg_namelen,
+    };
+    int64_t sr = a20_linux_scm_rights_send(
+        (const uint8_t *)cmh->msg_control, cmh->msg_controllen, &ctx,
+        linux_scm_acquire_send_fd, linux_scm_release_file,
+        linux_scm_enqueue_send);
+    if (sr != LINUX_SCM_RIGHTS_NO_RIGHTS)
+        return sr;
+#else
+    if (scm->nfiles > 0) {
+        if (!sock || sock->domain != AF_UNIX) {
+            scm_rights_clear(scm);
+            return -EOPNOTSUPP;
+        }
+        int64_t sr = net_unix_socket_sendto_fds(sock, buf, total, flags, ka,
+                                                cmh->msg_namelen,
+                                                scm->files, scm->nfiles);
+        if (sr < 0)
+            scm_rights_clear(scm);
+        return sr;
+    }
+#endif
+    if (packet_hop_limit >= 0 || packet_tclass >= 0)
+        return net_inet_send_raw_packet(sock, buf, total, ka, cmh->msg_namelen,
+                                        packet_hop_limit, packet_tclass);
+    return net_sendto_control(sock, buf, total, flags, ka, cmh->msg_namelen,
+                              ipv4_ctl);
+}
+
 static int64_t linux_sendmsg_with_socket(int fd, const socket_msghdr_t *mh,
                                          int flags,
                                          net_socket_t *pinned_sock,
                                          vfile_t *pinned_vf)
 {
     if (!mh) return -EFAULT;
-    vfile_t *sock_vf = pinned_vf;
-    net_socket_t *sock = pinned_sock;
-    if (sock && sock_vf) {
-        net_socket_ref(sock);
-        vfile_get(sock_vf);
-    } else {
-        sock_vf = NULL;
-        sock = NULL;
-        int pin = net_socket_pin_current_fd(fd, &sock_vf, &sock);
-        if (pin < 0)
-            return pin;
-    }
-    if (mh->msg_iovlen > 1024)
-        return linux_socket_unpin_result(sock, sock_vf, -EMSGSIZE);
+    vfile_t *sock_vf = NULL;
+    net_socket_t *sock = NULL;
+    int pin = linux_msg_pin_socket(fd, pinned_sock, pinned_vf, &sock, &sock_vf);
+    if (pin < 0)
+        return pin;
 
-    size_t iov_bytes = (size_t)mh->msg_iovlen * sizeof(socket_iovec_t);
-    socket_iovec_t *iov = iov_bytes ? (socket_iovec_t *)kmalloc(iov_bytes) : NULL;
-    if (iov_bytes && !iov)
-        return linux_socket_unpin_result(sock, sock_vf, -ENOMEM);
-    if (iov_bytes && copy_from_user(iov, mh->msg_iov, iov_bytes) < 0) {
-        kfree(iov);
-        return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-    }
-
+    socket_iovec_t local_iov[8];
+    socket_iovec_t *iov = NULL;
     size_t total = 0;
-    for (size_t i = 0; i < mh->msg_iovlen; i++) {
-        if (iov[i].len > SIZE_MAX - total) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EINVAL);
-        }
-        total += iov[i].len;
-    }
-    /* One data-plane charge for the complete send, including empty UDP
-     * datagrams. Zero payload still carries ancillary and destination state. */
-    if (env_active(proc_current())) {
-        int64_t sgfd = fdtable_get_current(fd);
-        if (sgfd < 0) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, sgfd);
-        }
-        int mr = env_mediate_use_dir((int)sgfd, total, 1);
-        if (mr) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, mr);
-        }
-    }
+    int64_t r = linux_msg_load_iov(mh, local_iov, &iov, &total);
+    if (r < 0)
+        return linux_socket_unpin_result(sock, sock_vf, r);
 
-    uint8_t *buf = total ? (uint8_t *)proc_scratch_buffer(total) : (uint8_t *)"";
-    if (!buf) {
-        kfree(iov);
-        return linux_socket_unpin_result(sock, sock_vf, -ENOMEM);
-    }
-    size_t off = 0;
-    for (size_t i = 0; i < mh->msg_iovlen; i++) {
-        if (iov[i].len == 0)
-            continue;
-        if (!iov[i].base) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-        }
-        if (copy_from_user(buf + off, iov[i].base, iov[i].len) < 0) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-        }
-        off += iov[i].len;
-    }
-    kfree(iov);
+    r = linux_msg_env_charge(fd, total, 1);
+    uint8_t *buf = NULL;
+    if (r == 0)
+        r = linux_msg_gather_payload(iov, mh->msg_iovlen, total, &buf);
+    if (iov && iov != local_iov) kfree(iov);
+    if (r < 0)
+        return linux_socket_unpin_result(sock, sock_vf, r);
 
     int64_t gfd = fdtable_get_current(fd);
     if (gfd < 0)
@@ -837,100 +909,60 @@ static int64_t linux_sendmsg_with_socket(int fd, const socket_msghdr_t *mh,
     int fchk = net_msg_flags_check(flags);
     if (fchk < 0)
         return linux_socket_unpin_result(sock, sock_vf, fchk);
-    int packet_hop_limit = -1;
-    int packet_tclass = -1;
-    int have_ipv4_control = 0;
+
+    int packet_hop_limit = -1, packet_tclass = -1, have_ipv4_control = 0;
     net_datagram_control_t ipv4_control = {0};
     socket_msghdr_t cmh = *mh;
+    uint8_t local_cbuf[256];
     void *cbuf = NULL;
 #ifndef CONFIG_LINUX_SCM_RIGHTS_RUST
     scm_rights_t scm = {0};
 #endif
     if (mh->msg_control && mh->msg_controllen) {
-        cbuf = kmalloc(mh->msg_controllen);
-        if (!cbuf) {
+        cbuf = mh->msg_controllen <= sizeof(local_cbuf)
+                   ? (void *)local_cbuf : kmalloc(mh->msg_controllen);
+        if (!cbuf)
             return linux_socket_unpin_result(sock, sock_vf, -ENOMEM);
-        }
         if (copy_from_user(cbuf, mh->msg_control, mh->msg_controllen) < 0) {
-            kfree(cbuf);
-            return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
+            r = -EFAULT;
+            goto out_send;
         }
         cmh.msg_control = cbuf;
-        int pr = parse_send_control(&cmh, &packet_hop_limit, &packet_tclass, &ipv4_control, &have_ipv4_control);
-        if (pr < 0) {
-            kfree(cbuf);
-            return linux_socket_unpin_result(sock, sock_vf, pr);
-        }
+        r = parse_send_control(&cmh, &packet_hop_limit, &packet_tclass, &ipv4_control, &have_ipv4_control);
+        if (r < 0) goto out_send;
 #ifndef CONFIG_LINUX_SCM_RIGHTS_RUST
-        pr = parse_send_rights(&cmh, &scm);
-        if (pr < 0) {
-            kfree(cbuf);
-            return linux_socket_unpin_result(sock, sock_vf, pr);
-        }
+        r = parse_send_rights(&cmh, &scm);
+        if (r < 0) goto out_send;
 #endif
-
     }
 
     uint8_t kaddr[NET_SOCKADDR_MAX];
     const void *ka = NULL;
     if (mh->msg_name) {
-        if (mh->msg_namelen == 0 || mh->msg_namelen > NET_SOCKADDR_MAX)
+        if (mh->msg_namelen == 0 || mh->msg_namelen > NET_SOCKADDR_MAX ||
+            copy_from_user(kaddr, mh->msg_name, mh->msg_namelen) < 0) {
+            r = -EINVAL;
             goto out_send;
-        if (copy_from_user(kaddr, mh->msg_name, mh->msg_namelen) < 0)
-            goto out_send;
+        }
         ka = kaddr;
     }
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-    {
-        linux_scm_send_context_t ctx = {
-            .sock = sock, .buf = buf, .len = total, .flags = flags, .addr = ka,
-            .addrlen = mh->msg_namelen,
-        };
-        int64_t r = a20_linux_scm_rights_send(
-            (const uint8_t *)cmh.msg_control, cmh.msg_controllen, &ctx,
-            linux_scm_acquire_send_fd, linux_scm_release_file,
-            linux_scm_enqueue_send);
-        if (r != LINUX_SCM_RIGHTS_NO_RIGHTS) {
-            kfree(cbuf);
-            return linux_socket_unpin_result(sock, sock_vf, r);
-        }
-    }
-#else
-    if (scm.nfiles > 0) {
-        /* SCM_RIGHTS is only defined for AF_UNIX sockets. */
-        if (!sock || sock->domain != AF_UNIX) {
-            scm_rights_clear(&scm);
-            kfree(cbuf);
-            return linux_socket_unpin_result(sock, sock_vf, -EOPNOTSUPP);
-        }
-        int64_t r = net_unix_socket_sendto_fds(sock, buf, total, flags, ka,
-                                               mh->msg_namelen,
-                                               scm.files, scm.nfiles);
-        if (r < 0)
-            scm_rights_clear(&scm);
-        kfree(cbuf);
-        return linux_socket_unpin_result(sock, sock_vf, r);
-    }
+    r = linux_sendmsg_dispatch(sock, &cmh, buf, total, flags, ka,
+                               packet_hop_limit, packet_tclass,
+                               have_ipv4_control ? &ipv4_control : NULL
+#ifndef CONFIG_LINUX_SCM_RIGHTS_RUST
+                               , &scm
 #endif
-    {
-        int64_t r;
-        if (packet_hop_limit >= 0 || packet_tclass >= 0)
-            r = net_inet_send_raw_packet(sock, buf, total, ka, mh->msg_namelen,
-                                         packet_hop_limit, packet_tclass);
-        else
-            r = net_sendto_control(sock, buf, total, flags, ka, mh->msg_namelen,
-                                     have_ipv4_control ? &ipv4_control : NULL);
-        kfree(cbuf);
-        return linux_socket_unpin_result(sock, sock_vf, r);
-    }
+    );
+    if (cbuf && cbuf != local_cbuf) kfree(cbuf);
+    return linux_socket_unpin_result(sock, sock_vf, r);
 
 out_send:
 #ifndef CONFIG_LINUX_SCM_RIGHTS_RUST
     if (scm.nfiles > 0)
         scm_rights_clear(&scm);
 #endif
-    kfree(cbuf);
-    return linux_socket_unpin_result(sock, sock_vf, -EINVAL);
+    if (cbuf && cbuf != local_cbuf) kfree(cbuf);
+    return linux_socket_unpin_result(sock, sock_vf, r);
 }
 
 int64_t sys_sendmsg(int fd, const void *msg, int flags)
@@ -996,6 +1028,317 @@ out:
     return result;
 }
 
+typedef struct {
+#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
+    linux_scm_recv_txn_t txn;
+#else
+    int fds[NET_SCM_MAX_FDS];
+    vfile_t *files[NET_SCM_MAX_FDS];
+    int count;
+#endif
+} linux_recv_scm_state_t;
+
+static void linux_recv_scm_abort(linux_recv_scm_state_t *st)
+{
+#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
+    a20_linux_scm_rights_recv_abort(&st->txn, NULL, linux_scm_close_if_file,
+                                    linux_scm_release_file);
+#else
+    linux_scm_c_recv_abort(st->fds, st->files, &st->count);
+#endif
+}
+
+static void linux_recv_scm_commit(linux_recv_scm_state_t *st)
+{
+#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
+    a20_linux_scm_rights_recv_commit(&st->txn, NULL, linux_scm_release_file);
+#else
+    linux_scm_c_recv_commit(st->files, &st->count);
+#endif
+}
+
+static int linux_recvmsg_collect_ancillary(net_socket_t *sock,
+                                           const net_recv_meta_t *meta,
+                                           socket_recv_meta_t *recv_meta)
+{
+    uint64_t lf = net_sock_lock(sock);
+    int domain = sock->domain;
+    int passcred = sock->passcred;
+    int v4_pktinfo = sock->ipv4_recv_pktinfo;
+    int v4_tos = sock->ipv4_recv_tos;
+    int v6_pktinfo = sock->ipv6_recv_pktinfo;
+    int v6_hoplimit = sock->ipv6_recv_hoplimit;
+    int v6_tclass = sock->ipv6_recv_tclass;
+    int v6_2292_pkt = sock->ipv6_recv_2292_pktinfo;
+    int v6_2292_hop = sock->ipv6_recv_2292_hoplimit;
+    net_sock_unlock(sock, lf);
+
+    int want = meta->scm_nfiles > 0;
+    if (v4_pktinfo && (domain == AF_INET || meta->pktinfo_family == AF_INET)) {
+        recv_meta->has_ipv4_pktinfo = 1;
+        want = 1;
+    }
+    if (v4_tos && meta->has_tclass && meta->pktinfo_family == AF_INET) {
+        recv_meta->has_ipv4_tos = 1;
+        want = 1;
+    }
+    if (domain == AF_INET6 && meta->pktinfo_family != AF_INET &&
+        (v6_pktinfo || v6_hoplimit || v6_tclass || v6_2292_pkt || v6_2292_hop)) {
+        want = 1;
+        if (v6_pktinfo || v6_2292_pkt) {
+            recv_meta->has_pktinfo = v6_pktinfo != 0;
+            recv_meta->has_2292_pktinfo = v6_2292_pkt != 0;
+            if (meta->has_pktinfo) {
+                recv_meta->pktinfo_ifindex = meta->pktinfo_ifindex;
+                memcpy(recv_meta->pktinfo_addr, meta->pktinfo_addr,
+                       sizeof(recv_meta->pktinfo_addr));
+            }
+        }
+        if (v6_hoplimit || v6_2292_hop) {
+            recv_meta->has_hoplimit = v6_hoplimit != 0;
+            recv_meta->has_2292_hoplimit = v6_2292_hop != 0;
+            recv_meta->hoplimit = meta->has_hoplimit ? meta->hoplimit : 0;
+        }
+        if (v6_tclass) {
+            recv_meta->has_tclass = 1;
+            recv_meta->tclass = meta->has_tclass ? meta->tclass : 0;
+        }
+    }
+    if (passcred && meta->has_cred) {
+        want = 1;
+        recv_meta->has_cred = 1;
+        recv_meta->cred_pid = meta->cred_pid;
+        recv_meta->cred_uid = meta->cred_uid;
+        recv_meta->cred_gid = meta->cred_gid;
+    }
+    return want;
+}
+
+static int linux_recvmsg_deliver_scm(net_recv_meta_t *meta, uint8_t *cbuf,
+                                     size_t controllen, size_t *used_p,
+                                     int flags, linux_recv_scm_state_t *scm,
+                                     int *ctrunc)
+{
+    size_t used = *used_p;
+#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
+    int fdout[LINUX_SCM_RIGHTS_MAX_FDS];
+    size_t delivered = 0;
+    int rr = a20_linux_scm_rights_recv_begin(
+        (void **)meta->scm_files, meta->scm_nfiles,
+        cbuf ? controllen : 0, used, (flags & MSG_CMSG_CLOEXEC) != 0, NULL,
+        linux_scm_install_recv_file, linux_scm_release_file,
+        &scm->txn, fdout, &delivered);
+    meta->scm_nfiles = 0;
+    if (rr < 0)
+        return rr;
+    if (rr & MSG_CTRUNC)
+        *ctrunc = 1;
+    if (delivered > 0) {
+        socket_cmsghdr_t *cmsg = (socket_cmsghdr_t *)(cbuf + used);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = cmsg_len(delivered * sizeof(int));
+        memcpy(cmsg_data(cmsg), fdout, delivered * sizeof(int));
+        size_t remaining = controllen - used;
+        size_t extent = cmsg_space(delivered * sizeof(int));
+        *used_p = used + (extent < remaining ? extent : remaining);
+    }
+    return 0;
+#else
+    int fit = meta->scm_nfiles;
+    if (!cbuf || used > controllen) {
+        fit = 0;
+    } else {
+        while (fit > 0 &&
+               cmsg_len((size_t)fit * sizeof(int)) > controllen - used)
+            fit--;
+    }
+    if (fit == 0) {
+        *ctrunc = 1;
+    } else {
+        socket_cmsghdr_t *cmsg = (socket_cmsghdr_t *)(cbuf + used);
+        int *fdout = (int *)cmsg_data(cmsg);
+        int delivered = 0;
+        for (int i = 0; i < fit; i++) {
+            vfile_t *vf = meta->scm_files[i];
+            meta->scm_files[i] = NULL;
+            if (!vf)
+                continue;
+            vfile_get(vf);
+            int g2 = fdtable_install_current_vfile(
+                vf, (flags & MSG_CMSG_CLOEXEC) ? O_CLOEXEC : 0);
+            if (g2 < 0) {
+                vfs_put_file(vf);
+                vfs_put_file(vf);
+                *ctrunc = 1;
+                continue;
+            }
+            if (env_active(proc_current())) {
+                const uint64_t base_rights = A20_RIGHT_READ | A20_RIGHT_WRITE |
+                                             A20_RIGHT_STAT | A20_RIGHT_SEEK;
+                int mr = 0;
+#ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
+                int injected = a20_envelope_race_test_before_mediation(
+                    A20_ENVELOPE_RACE_OP_SCM, g2, vf);
+                if (injected < 0) mr = injected;
+#endif
+                if (!mr)
+                    mr = env_mediate_acquire_vfile(g2, vf, base_rights);
+                if (mr) {
+                    (void)fdtable_close_current_if_file(g2, vf);
+#ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
+                    a20_envelope_race_test_note_pin_release(
+                        A20_ENVELOPE_RACE_OP_SCM, vf->identity);
+#endif
+                    vfs_put_file(vf);
+                    *ctrunc = 1;
+                    continue;
+                }
+            }
+            scm->fds[scm->count] = g2;
+            scm->files[scm->count++] = vf;
+            fdout[delivered++] = g2;
+        }
+        if (delivered > 0) {
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = cmsg_len((size_t)delivered * sizeof(int));
+            size_t remaining = controllen - used;
+            size_t extent = cmsg_space((size_t)delivered * sizeof(int));
+            *used_p = used + (extent < remaining ? extent : remaining);
+        } else {
+            *ctrunc = 1;
+        }
+        if (fit < meta->scm_nfiles)
+            *ctrunc = 1;
+        for (int i = fit; i < meta->scm_nfiles; i++) {
+            vfs_put_file(meta->scm_files[i]);
+            meta->scm_files[i] = NULL;
+        }
+    }
+    net_scm_drop_files(meta->scm_files, meta->scm_nfiles);
+    return 0;
+#endif
+}
+
+static int linux_recv_meta_has_cmsg(const socket_recv_meta_t *rm)
+{
+    return rm->has_ipv4_pktinfo || rm->has_ipv4_tos || rm->has_pktinfo ||
+           rm->has_hoplimit || rm->has_tclass || rm->has_2292_pktinfo ||
+           rm->has_2292_hoplimit || rm->has_cred;
+}
+
+static int linux_recvmsg_write_control(net_socket_t *sock, void *msg,
+                                       socket_msghdr_t *mh,
+                                       net_recv_meta_t *meta, int flags,
+                                       linux_recv_scm_state_t *scm,
+                                       int *ctrunc)
+{
+    if (!mh->msg_control || mh->msg_controllen == 0) {
+        if (meta->scm_nfiles > 0) {
+#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
+            int rr = a20_linux_scm_rights_recv_begin(
+                (void **)meta->scm_files, meta->scm_nfiles, 0, 0,
+                (flags & MSG_CMSG_CLOEXEC) != 0, NULL,
+                linux_scm_install_recv_file, linux_scm_release_file,
+                &scm->txn, NULL, &(size_t){0});
+            meta->scm_nfiles = 0;
+            if (rr < 0)
+                return rr;
+            *ctrunc = 1;
+            linux_recv_scm_commit(scm);
+#else
+            net_scm_drop_files(meta->scm_files, meta->scm_nfiles);
+            *ctrunc = 1;
+#endif
+        }
+        return 0;
+    }
+
+    socket_recv_meta_t recv_meta = {0};
+    size_t used = 0;
+    uint8_t local_cbuf[256];
+    uint8_t *cbuf = NULL;
+    if (linux_recvmsg_collect_ancillary(sock, meta, &recv_meta)) {
+        cbuf = mh->msg_controllen <= sizeof(local_cbuf)
+                   ? local_cbuf : (uint8_t *)kmalloc(mh->msg_controllen);
+        if (!cbuf) {
+            net_scm_drop_files(meta->scm_files, meta->scm_nfiles);
+            return -ENOMEM;
+        }
+        memset(cbuf, 0, mh->msg_controllen);
+        if (linux_recv_meta_has_cmsg(&recv_meta)) {
+            socket_msghdr_t cmh = *mh;
+            cmh.msg_control = cbuf;
+            used = build_recv_control(&cmh, meta, &recv_meta);
+        }
+    }
+    if (meta->scm_nfiles > 0) {
+        int rr = linux_recvmsg_deliver_scm(meta, cbuf, mh->msg_controllen,
+                                           &used, flags, scm, ctrunc);
+        if (rr < 0) {
+            if (cbuf && cbuf != local_cbuf) kfree(cbuf);
+            return rr;
+        }
+    }
+    int rc = 0;
+    if (cbuf) {
+        if (used > 0 && copy_to_user(mh->msg_control, cbuf, used) < 0)
+            rc = -EFAULT;
+        if (cbuf != local_cbuf) kfree(cbuf);
+        if (rc < 0)
+            return rc;
+    }
+    mh->msg_controllen = used;
+    if (copy_to_user(&((socket_msghdr_t *)msg)->msg_controllen,
+                     &mh->msg_controllen, sizeof(mh->msg_controllen)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int linux_recvmsg_finish(net_socket_t *sock, void *msg,
+                                socket_msghdr_t *mh, const socket_iovec_t *iov,
+                                const uint8_t *buf, size_t nbytes,
+                                const uint8_t *kaddr, size_t klen,
+                                net_recv_meta_t *meta, int flags)
+{
+    size_t copied = 0;
+    for (size_t i = 0; i < mh->msg_iovlen && copied < nbytes; i++) {
+        size_t n = nbytes - copied;
+        if (n > iov[i].len) n = iov[i].len;
+        if (n && (!iov[i].base || copy_to_user(iov[i].base, buf + copied, n) < 0)) {
+            net_scm_drop_files(meta->scm_files, meta->scm_nfiles);
+            return -EFAULT;
+        }
+        copied += n;
+    }
+    if (mh->msg_name) {
+        uint32_t namelen = (uint32_t)klen;
+        if (copy_to_user(mh->msg_name, kaddr, klen) < 0 ||
+            copy_to_user(&((socket_msghdr_t *)msg)->msg_namelen,
+                         &namelen, sizeof(namelen)) < 0) {
+            net_scm_drop_files(meta->scm_files, meta->scm_nfiles);
+            return -EFAULT;
+        }
+    }
+    linux_recv_scm_state_t scm = {0};
+    int ctrunc = 0;
+    int cr = linux_recvmsg_write_control(sock, msg, mh, meta, flags, &scm, &ctrunc);
+    if (cr < 0) {
+        linux_recv_scm_abort(&scm);
+        return cr;
+    }
+    mh->msg_flags = (ctrunc ? MSG_CTRUNC : 0) |
+                    ((sock->type != SOCK_STREAM && meta->msg_trunc) ? MSG_TRUNC : 0);
+    if (copy_to_user(&((socket_msghdr_t *)msg)->msg_flags,
+                     &mh->msg_flags, sizeof(mh->msg_flags)) < 0) {
+        linux_recv_scm_abort(&scm);
+        return -EFAULT;
+    }
+    linux_recv_scm_commit(&scm);
+    return 0;
+}
+
 static int64_t linux_recvmsg_with_socket_header(
     int fd, void *msg, const socket_msghdr_t *kernel_header, int flags,
     net_socket_t *pinned_sock, vfile_t *pinned_vf, uint64_t deadline)
@@ -1009,415 +1352,57 @@ static int64_t linux_recvmsg_with_socket_header(
     if (mh.msg_iovlen == 0 && !(flags & MSG_ERRQUEUE)) return 0;
     if (mh.msg_iovlen > 1024) return -EMSGSIZE;
 
-    vfile_t *sock_vf = pinned_vf;
-    net_socket_t *sock = pinned_sock;
-    if (sock && sock_vf) {
-        net_socket_ref(sock);
-        vfile_get(sock_vf);
-    } else {
-        sock_vf = NULL;
-        sock = NULL;
-        int pin = net_socket_pin_current_fd(fd, &sock_vf, &sock);
-        if (pin < 0)
-            return pin;
-    }
+    vfile_t *sock_vf = NULL;
+    net_socket_t *sock = NULL;
+    int pin = linux_msg_pin_socket(fd, pinned_sock, pinned_vf, &sock, &sock_vf);
+    if (pin < 0)
+        return pin;
 
-    size_t iov_bytes = (size_t)mh.msg_iovlen * sizeof(socket_iovec_t);
-    socket_iovec_t *iov = iov_bytes ? (socket_iovec_t *)kmalloc(iov_bytes) : NULL;
-    if (iov_bytes && !iov)
-        return linux_socket_unpin_result(sock, sock_vf, -ENOMEM);
-    if (iov_bytes && copy_from_user(iov, mh.msg_iov, iov_bytes) < 0) {
-        kfree(iov);
-        return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-    }
-
+    socket_iovec_t local_iov[8];
+    socket_iovec_t *iov = NULL;
     size_t total = 0;
-    for (size_t i = 0; i < mh.msg_iovlen; i++) {
-        if (iov[i].len > SIZE_MAX - total) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EINVAL);
-        }
-        total += iov[i].len;
-    }
+    int64_t r = linux_msg_load_iov(&mh, local_iov, &iov, &total);
+    if (r < 0)
+        return linux_socket_unpin_result(sock, sock_vf, r);
+
     uint8_t *buf = (uint8_t *)proc_scratch_buffer(total ? total : 1);
-    if (!buf) {
-        kfree(iov);
-        return linux_socket_unpin_result(sock, sock_vf, -ENOMEM);
+    if (!buf) { r = -ENOMEM; goto out; }
+    r = linux_msg_env_charge(fd, total, 0);
+    if (r < 0) goto out;
+    if (flags & MSG_ERRQUEUE) {
+        r = linux_recvmsg_error_queue(sock, msg, &mh, iov, total);
+        goto out;
     }
 
-    if (env_active(proc_current())) {
-        int64_t gfd = fdtable_get_current(fd);
-        if (gfd < 0) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, gfd);
-        }
-        int mr = env_mediate_use_dir((int)gfd, total, 0);
-        if (mr) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, mr);
-        }
-    }
-    if (flags & MSG_ERRQUEUE) {
-        int64_t r = linux_recvmsg_error_queue(sock, msg, &mh, iov, total);
-        kfree(iov);
-        return linux_socket_unpin_result(sock, sock_vf, r);
-    }
     uint8_t kaddr[NET_SOCKADDR_MAX];
     size_t klen = 0;
-    uint32_t namelen = 0;
     void *addr = NULL;
     size_t *addrlen = NULL;
     if (mh.msg_name) {
+        uint32_t namelen = 0;
         if (copy_from_user(&namelen, &((socket_msghdr_t *)msg)->msg_namelen,
                            sizeof(namelen)) < 0) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
+            r = -EFAULT;
+            goto out;
         }
+        if (namelen > NET_SOCKADDR_MAX) { r = -EINVAL; goto out; }
         klen = namelen;
-        if (klen > NET_SOCKADDR_MAX) {
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EINVAL);
-        }
         addr = kaddr;
         addrlen = &klen;
     }
 
-    /* Pin the socket object through the actual receive. A numeric descriptor
-     * lookup followed by a later second lookup could otherwise receive from a
-     * replacement socket after concurrent close/reuse. Snapshot ancillary
-     * options while the vfile and socket are both pinned; later copyout needs
-     * only these values. */
-    uint64_t sock_lock_flags = net_sock_lock(sock);
-    int sock_domain = sock->domain;
-    int sock_passcred = sock->passcred;
-    int sock_recv_pktinfo = sock->ipv6_recv_pktinfo;
-    int sock_recv_ipv4_pktinfo = sock->ipv4_recv_pktinfo;
-    int sock_recv_ipv4_tos = sock->ipv4_recv_tos;
-    int sock_recv_hoplimit = sock->ipv6_recv_hoplimit;
-    int sock_recv_tclass = sock->ipv6_recv_tclass;
-    int sock_recv_2292_pktinfo = sock->ipv6_recv_2292_pktinfo;
-    int sock_recv_2292_hoplimit = sock->ipv6_recv_2292_hoplimit;
-    net_sock_unlock(sock, sock_lock_flags);
-
     net_recv_meta_t meta;
     memset(&meta, 0, sizeof(meta));
-    int64_t r = net_recvfrom_socket_meta_until(sock, buf, total, flags,
-                                               addr, addrlen, &meta,
-                                               deadline);
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-    linux_scm_recv_txn_t rights_txn = {0};
-#else
-    int c_rights_fds[NET_SCM_MAX_FDS];
-    vfile_t *c_rights_files[NET_SCM_MAX_FDS] = {0};
-    int c_rights_count = 0;
-#endif
+    r = net_recvfrom_socket_meta_until(sock, buf, total, flags,
+                                       addr, addrlen, &meta, deadline);
     if (r >= 0) {
-        size_t copied = 0;
-        for (size_t i = 0; i < mh.msg_iovlen && copied < (size_t)r; i++) {
-            size_t n = (size_t)r - copied;
-            if (n > iov[i].len)
-                n = iov[i].len;
-            if (n && (!iov[i].base ||
-                      copy_to_user(iov[i].base, buf + copied, n) < 0)) {
-                net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-                kfree(iov);
-                return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-            }
-            copied += n;
-        }
-        if (mh.msg_name) {
-            if (copy_to_user(mh.msg_name, kaddr, klen) < 0) {
-                net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-                kfree(iov);
-                return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-            }
-            namelen = (uint32_t)klen;
-            if (copy_to_user(&((socket_msghdr_t *)msg)->msg_namelen,
-                             &namelen, sizeof(namelen)) < 0) {
-                net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-                kfree(iov);
-                return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-            }
-        }
-        int ctrunc = 0;
-        if (mh.msg_control && mh.msg_controllen > 0) {
-            socket_recv_meta_t recv_meta = {0};
-            size_t used = 0;
-            int want_control = meta.scm_nfiles > 0;
-            if (sock_passcred && meta.has_cred)
-                want_control = 1;
-            if (sock_recv_ipv4_pktinfo &&
-                (sock_domain == AF_INET || meta.pktinfo_family == AF_INET)) {
-                recv_meta.has_ipv4_pktinfo = 1;
-                want_control = 1;
-            }
-            if (sock_recv_ipv4_tos && meta.has_tclass &&
-                meta.pktinfo_family == AF_INET) {
-                recv_meta.has_ipv4_tos = 1;
-                want_control = 1;
-            }
-            if (sock_domain == AF_INET6 && meta.pktinfo_family != AF_INET &&
-                (sock_recv_pktinfo || sock_recv_hoplimit ||
-                 sock_recv_tclass || sock_recv_2292_pktinfo ||
-                 sock_recv_2292_hoplimit)) {
-                want_control = 1;
-                if (sock_recv_pktinfo) {
-                    recv_meta.has_pktinfo = 1;
-                    if (meta.has_pktinfo) {
-                        recv_meta.pktinfo_ifindex = meta.pktinfo_ifindex;
-                        memcpy(recv_meta.pktinfo_addr, meta.pktinfo_addr, sizeof(recv_meta.pktinfo_addr));
-                    }
-                }
-                if (sock_recv_hoplimit) {
-                    recv_meta.has_hoplimit = 1;
-                    recv_meta.hoplimit = meta.has_hoplimit ? meta.hoplimit : 0;
-                }
-                if (sock_recv_tclass) {
-                    recv_meta.has_tclass = 1;
-                    recv_meta.tclass = meta.has_tclass ? meta.tclass : 0;
-                }
-                if (sock_recv_2292_pktinfo) {
-                    recv_meta.has_2292_pktinfo = 1;
-                    if (meta.has_pktinfo) {
-                        recv_meta.pktinfo_ifindex = meta.pktinfo_ifindex;
-                        memcpy(recv_meta.pktinfo_addr, meta.pktinfo_addr, sizeof(recv_meta.pktinfo_addr));
-                    }
-                }
-                if (sock_recv_2292_hoplimit) {
-                    recv_meta.has_2292_hoplimit = 1;
-                    recv_meta.hoplimit = meta.has_hoplimit ? meta.hoplimit : 0;
-                }
-            }
-            if (sock_passcred && meta.has_cred) {
-                recv_meta.has_cred = 1;
-                recv_meta.cred_pid = meta.cred_pid;
-                recv_meta.cred_uid = meta.cred_uid;
-                recv_meta.cred_gid = meta.cred_gid;
-            }
-            uint8_t *cbuf = NULL;
-            if (want_control) {
-                cbuf = (uint8_t *)kmalloc(mh.msg_controllen);
-                if (!cbuf) {
-                    net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-                    kfree(iov);
-                    return linux_socket_unpin_result(sock, sock_vf, -ENOMEM);
-                }
-                /* Ancillary headers use native size_t on the Linux wire.
-                 * Clear alignment padding as well as initializing every field. */
-                memset(cbuf, 0, mh.msg_controllen);
-                if (recv_meta.has_ipv4_pktinfo || recv_meta.has_ipv4_tos ||
-                    recv_meta.has_pktinfo || recv_meta.has_hoplimit ||
-                    recv_meta.has_tclass || recv_meta.has_2292_pktinfo ||
-                    recv_meta.has_2292_hoplimit || recv_meta.has_cred) {
-                    socket_msghdr_t cmh = mh;
-                    cmh.msg_control = cbuf;
-                    cmh.msg_controllen = mh.msg_controllen;
-                    used = build_recv_control(&cmh, &meta, &recv_meta);
-                }
-            }
-            /*
-             * SCM_RIGHTS delivery: install the received vfile refs into
-             * the receiving process fd table and report the new fds in an
-             * SCM_RIGHTS cmsg.  Fds that cannot be reported (no control
-             * buffer, truncation, EMFILE) are closed, per Linux.
-            */
-            if (meta.scm_nfiles > 0) {
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-                int fdout[LINUX_SCM_RIGHTS_MAX_FDS];
-                size_t delivered = 0;
-                int rr = a20_linux_scm_rights_recv_begin(
-                    (void **)meta.scm_files, meta.scm_nfiles,
-                    cbuf ? mh.msg_controllen : 0, used,
-                    (flags & MSG_CMSG_CLOEXEC) != 0, NULL,
-                    linux_scm_install_recv_file, linux_scm_release_file,
-                    &rights_txn, fdout, &delivered);
-                meta.scm_nfiles = 0;
-                if (rr < 0) {
-                    if (cbuf)
-                        kfree(cbuf);
-                    a20_linux_scm_rights_recv_abort(
-                        &rights_txn, NULL, linux_scm_close_if_file,
-                        linux_scm_release_file);
-                    kfree(iov);
-                    return linux_socket_unpin_result(sock, sock_vf, rr);
-                }
-                if (rr & MSG_CTRUNC)
-                    ctrunc = 1;
-                if (delivered > 0) {
-                    socket_cmsghdr_t *cmsg =
-                        (socket_cmsghdr_t *)(cbuf + used);
-                    cmsg->cmsg_level = SOL_SOCKET;
-                    cmsg->cmsg_type = SCM_RIGHTS;
-                    cmsg->cmsg_len = cmsg_len(delivered * sizeof(int));
-                    memcpy(cmsg_data(cmsg), fdout, delivered * sizeof(int));
-                    size_t remaining = mh.msg_controllen - used;
-                    size_t extent = cmsg_space(delivered * sizeof(int));
-                    used += extent < remaining ? extent : remaining;
-                }
-#else
-                int fit = meta.scm_nfiles;
-                if (!cbuf || used > mh.msg_controllen) {
-                    fit = 0;
-                } else {
-                    while (fit > 0 &&
-                           cmsg_len((size_t)fit * sizeof(int)) >
-                               mh.msg_controllen - used)
-                        fit--;
-                }
-                if (fit == 0) {
-                    ctrunc = 1;
-                } else {
-                    socket_cmsghdr_t *cmsg = (socket_cmsghdr_t *)(cbuf + used);
-                    int *fdout = (int *)cmsg_data(cmsg);
-                    int delivered = 0;
-                    for (int i = 0; i < fit; i++) {
-                        vfile_t *vf = meta.scm_files[i];
-                        meta.scm_files[i] = NULL;
-                        if (!vf)
-                            continue;
-                        vfile_get(vf);
-                        int g2 = fdtable_install_current_vfile(
-                            vf, (flags & MSG_CMSG_CLOEXEC) ? O_CLOEXEC : 0);
-                        if (g2 < 0) {
-                            vfs_put_file(vf);
-                            vfs_put_file(vf);
-                            ctrunc = 1;
-                            continue;
-                        }
-                        /* A6 receive side: an incoming descriptor only
-                         * installs if the receiver's envelope authorizes
-                         * its class (docs/zh/research/05 §2.5.3); denied fds
-                         * are closed like other undeliverable ones. */
-                        if (env_active(proc_current())) {
-                            const uint64_t base_rights = A20_RIGHT_READ |
-                                A20_RIGHT_WRITE | A20_RIGHT_STAT |
-                                A20_RIGHT_SEEK;
-                            int mr = 0;
-#ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
-                            int injected =
-                                a20_envelope_race_test_before_mediation(
-                                    A20_ENVELOPE_RACE_OP_SCM, g2, vf);
-                            if (injected < 0)
-                                mr = injected;
-#endif
-                            if (!mr)
-                                mr = env_mediate_acquire_vfile(
-                                    g2, vf, base_rights);
-                            if (mr) {
-                                (void)fdtable_close_current_if_file(g2, vf);
-#ifdef CONFIG_ENVELOPE_ACQUIRE_RACE_TEST
-                                a20_envelope_race_test_note_pin_release(
-                                    A20_ENVELOPE_RACE_OP_SCM,
-                                    vf->identity);
-#endif
-                                vfs_put_file(vf);
-                                ctrunc = 1;
-                                continue;
-                            }
-                        }
-                        c_rights_fds[c_rights_count] = g2;
-                        c_rights_files[c_rights_count++] = vf;
-                        fdout[delivered++] = g2;
-                    }
-                    if (delivered > 0) {
-                        cmsg->cmsg_level = SOL_SOCKET;
-                        cmsg->cmsg_type = SCM_RIGHTS;
-                        cmsg->cmsg_len =
-                            cmsg_len((size_t)delivered * sizeof(int));
-                        size_t remaining = mh.msg_controllen - used;
-                        size_t extent =
-                            cmsg_space((size_t)delivered * sizeof(int));
-                        used += extent < remaining ? extent : remaining;
-                    } else {
-                        ctrunc = 1;
-                    }
-                    if (fit < meta.scm_nfiles)
-                        ctrunc = 1;
-                    for (int i = fit; i < meta.scm_nfiles; i++) {
-                        vfs_put_file(meta.scm_files[i]);
-                        meta.scm_files[i] = NULL;
-                    }
-                }
-                net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-#endif
-            }
-            if (cbuf) {
-                if (used > 0 && copy_to_user(mh.msg_control, cbuf, used) < 0) {
-                    kfree(cbuf);
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-                    a20_linux_scm_rights_recv_abort(
-                        &rights_txn, NULL, linux_scm_close_if_file,
-                        linux_scm_release_file);
-#else
-                    linux_scm_c_recv_abort(c_rights_fds, c_rights_files,
-                                           &c_rights_count);
-#endif
-                    kfree(iov);
-                    return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-                }
-                kfree(cbuf);
-            }
-            mh.msg_controllen = used;
-            if (copy_to_user(&((socket_msghdr_t *)msg)->msg_controllen,
-                             &mh.msg_controllen, sizeof(mh.msg_controllen)) < 0) {
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-                a20_linux_scm_rights_recv_abort(
-                    &rights_txn, NULL, linux_scm_close_if_file,
-                    linux_scm_release_file);
-#else
-                linux_scm_c_recv_abort(c_rights_fds, c_rights_files,
-                                       &c_rights_count);
-#endif
-                kfree(iov);
-                return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-            }
-        } else if (meta.scm_nfiles > 0) {
-            /* No control buffer at all: received fds are closed. */
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-            int rr = a20_linux_scm_rights_recv_begin(
-                (void **)meta.scm_files, meta.scm_nfiles, 0, 0,
-                (flags & MSG_CMSG_CLOEXEC) != 0, NULL,
-                linux_scm_install_recv_file, linux_scm_release_file,
-                &rights_txn, NULL, &(size_t){0});
-            meta.scm_nfiles = 0;
-            if (rr < 0) {
-                a20_linux_scm_rights_recv_abort(
-                    &rights_txn, NULL, linux_scm_close_if_file,
-                    linux_scm_release_file);
-                kfree(iov);
-                return linux_socket_unpin_result(sock, sock_vf, rr);
-            }
-            ctrunc = 1;
-            a20_linux_scm_rights_recv_commit(
-                &rights_txn, NULL, linux_scm_release_file);
-#else
-            net_scm_drop_files(meta.scm_files, meta.scm_nfiles);
-            ctrunc = 1;
-#endif
-        }
-        mh.msg_flags = (ctrunc ? MSG_CTRUNC : 0) |
-                       ((sock->type != SOCK_STREAM && meta.msg_trunc) ? MSG_TRUNC : 0);
-        if (copy_to_user(&((socket_msghdr_t *)msg)->msg_flags,
-                         &mh.msg_flags, sizeof(mh.msg_flags)) < 0) {
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-            a20_linux_scm_rights_recv_abort(
-                &rights_txn, NULL, linux_scm_close_if_file,
-                linux_scm_release_file);
-#else
-            linux_scm_c_recv_abort(c_rights_fds, c_rights_files,
-                                   &c_rights_count);
-#endif
-            kfree(iov);
-            return linux_socket_unpin_result(sock, sock_vf, -EFAULT);
-        }
-#ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
-        a20_linux_scm_rights_recv_commit(
-            &rights_txn, NULL, linux_scm_release_file);
-#else
-        linux_scm_c_recv_commit(c_rights_files, &c_rights_count);
-#endif
+        int fr = linux_recvmsg_finish(sock, msg, &mh, iov, buf, (size_t)r,
+                                      kaddr, klen, &meta, flags);
+        if (fr < 0)
+            r = fr;
     }
-    kfree(iov);
+out:
+    if (iov && iov != local_iov) kfree(iov);
     return linux_socket_unpin_result(sock, sock_vf, r);
 }
 

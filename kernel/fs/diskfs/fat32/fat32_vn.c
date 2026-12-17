@@ -588,11 +588,13 @@ int fat32_vn_readpage(vnode_t *vn, uint64_t index,
     if (fp->is_dir)
         return -EISDIR;
 
-    memset(data, 0, len);
+    size_t fsize = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
     uint64_t off = index * PAGE_SIZE;
-    if (off >= fp->file_size)
+    if (off >= fsize) {
+        memset(data, 0, len);
         return 0;
-    size_t n = fp->file_size - (size_t)off;
+    }
+    size_t n = fsize - (size_t)off;
     if (n > len)
         n = len;
 
@@ -600,7 +602,7 @@ int fat32_vn_readpage(vnode_t *vn, uint64_t index,
     memset(&fc, 0, sizeof(fc));
     fc.sb = fp->sb;
     fc.first_cluster = fp->first_cluster;
-    fc.file_size = fp->file_size;
+    fc.file_size = fsize;
     fc.file_off = (size_t)off;
 
     vfile_t local;
@@ -610,6 +612,8 @@ int fat32_vn_readpage(vnode_t *vn, uint64_t index,
     local.offset = (size_t)off;
     local.priv = &fc;
     int r = fat32_fread(&local, (char *)data, n);
+    if (r >= 0 && (size_t)r < len)
+        memset((uint8_t *)data + (size_t)r, 0, len - (size_t)r);
     return r;
 }
 
@@ -623,10 +627,11 @@ int fat32_vn_writepage(vnode_t *vn, uint64_t index,
     if (fp->is_dir)
         return -EISDIR;
 
+    size_t fsize = __atomic_load_n(&vn->size, __ATOMIC_ACQUIRE);
     uint64_t off = index * PAGE_SIZE;
-    if (off >= fp->file_size)
+    if (off >= fsize)
         return 0;
-    size_t n = fp->file_size - (size_t)off;
+    size_t n = fsize - (size_t)off;
     if (n > len)
         n = len;
 
@@ -634,7 +639,7 @@ int fat32_vn_writepage(vnode_t *vn, uint64_t index,
     memset(&fc, 0, sizeof(fc));
     fc.sb = fp->sb;
     fc.first_cluster = fp->first_cluster;
-    fc.file_size = fp->file_size;
+    fc.file_size = fsize;
     fc.is_dir = fp->is_dir;
     fc.file_off = (size_t)off;
 

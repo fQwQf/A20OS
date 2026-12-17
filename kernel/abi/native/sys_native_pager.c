@@ -41,20 +41,7 @@
 #include "abi/native/vmar.h"
 #include "abi/native/ipc_internal.h"
 #include "abi/native/resource.h"
-
-#define A20_ARG(n) (args->arg[(n)])
-
-extern struct a20_ht_internal *task_get_a20_ht(task_t *t);
-extern int64_t a20_handle_install(struct a20_ht_internal *ht, void *object,
-                                  uint16_t type, a20_rights_t rights);
-extern int64_t a20_handle_lookup_ref_internal(struct a20_ht_internal *ht,
-                                               a20_handle_t h,
-                                               uint16_t expected_type,
-                                               a20_rights_t required_rights,
-                                               a20_handle_entry_t *out);
-extern int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
-extern void a20_object_release(void *object, uint16_t type);
-extern uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
+#include "sys_native_internal.h"
 
 /* ===== Pager (0x0D00) ===== */
 

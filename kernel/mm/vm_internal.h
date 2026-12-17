@@ -10,6 +10,7 @@
  */
 
 void vma_release_file(mm_seg_t *vma);
+void mm_arch_context_set(mm_struct_t *mm, uint32_t asid);
 void vma_release_ipc(mm_seg_t *vma);
 void vma_release(mm_seg_t *vma);
 int  vma_ref_file(mm_seg_t *vma);
@@ -18,6 +19,11 @@ int  vma_ref_aux(mm_seg_t *vma);
 void mm_seg_index_invalidate(mm_struct_t *mm);
 /* Drop the index's reference before unlinking a mapping. Caller holds mm->lock. */
 void mm_seg_index_remove(mm_struct_t *mm, mm_seg_t *vma);
+/* Insert a freshly split tail directly after head without rebuilding the index.
+ * Caller holds mm->lock. */
+void mm_seg_index_insert_after(mm_struct_t *mm, mm_seg_t *head, mm_seg_t *tail);
+/* Incrementally insert a newly linked VMA into a valid index. Caller holds mm->lock. */
+void mm_seg_index_insert_vma(mm_struct_t *mm, mm_seg_t *vma);
 /* Caller holds mm->lock. */
 mm_seg_t *mm_first_vma_ending_after(const mm_struct_t *mm, vaddr_t addr);
 #if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)

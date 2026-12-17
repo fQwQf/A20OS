@@ -1242,8 +1242,8 @@ pub unsafe extern "C" fn a20_pagecache_detach(
 
 /// `page_cache_account_pin`: count a pin for a page whose descriptor came off
 /// the free stack already holding its reference (publish path).
-#[no_mangle]
-pub unsafe extern "C" fn a20_pagecache_account_pin(p: *mut PageCachePage, bucket_pinned: *mut usize) {
+#[inline]
+unsafe fn a20_pagecache_account_pin(p: *mut PageCachePage, bucket_pinned: *mut usize) {
     pin_counter_add(bucket_pinned, p, 1);
 }
 
@@ -1936,10 +1936,11 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
 
     unsafe {
         let hash_idx = hash_index(vn, index);
+        let hash_idx32 = hash_idx as u32;
         let bucket = bucket_of(hash_idx);
         {
             let mut bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
-            let page = a20_pagecache_find(hash, vn, index, account);
+            let page = a20_pagecache_find_hashed(hash, hash_idx32, vn, index, account);
             if !page.is_null() {
                 let pin = PagePinGuard::pin(page, bucket_pinned);
                 bucket_guard.release();
@@ -1949,22 +1950,24 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
         if create == 0 { return core::ptr::null_mut(); }
 
         let mut sweeps = 0usize;
+        let mut recheck_unlocked = false;
         loop {
-            {
+            if recheck_unlocked {
                 let mut bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
-                let page = a20_pagecache_find(hash, vn, index, account);
+                let page = a20_pagecache_find_hashed(hash, hash_idx32, vn, index, account);
                 if !page.is_null() {
                     let pin = PagePinGuard::pin(page, bucket_pinned);
                     bucket_guard.release();
                     return pin.transfer_to_caller();
                 }
             }
+            recheck_unlocked = true;
 
             let mut deferred: *mut c_void = core::ptr::null_mut();
             let mut global_guard = CacheGlobalLockGuard::acquire(context, lockg, unlockg);
             {
                 let mut bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
-                let page = a20_pagecache_find(hash, vn, index, account);
+                let page = a20_pagecache_find_hashed(hash, hash_idx32, vn, index, account);
                 if !page.is_null() {
                     let pin = PagePinGuard::pin(page, bucket_pinned);
                     bucket_guard.release();
@@ -1981,7 +1984,7 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
                 global_guard = CacheGlobalLockGuard::acquire(context, lockg, unlockg);
                 {
                     let mut bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
-                    let found = a20_pagecache_find(hash, vn, index, account);
+                    let found = a20_pagecache_find_hashed(hash, hash_idx32, vn, index, account);
                     if !found.is_null() {
                         let pin = PagePinGuard::pin(found, bucket_pinned);
                         bucket_guard.release();
@@ -2013,7 +2016,7 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
             let mut global_guard = CacheGlobalLockGuard::acquire(context, lockg, unlockg);
             {
                 let mut bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
-                let racer = a20_pagecache_find(hash, vn, index, account);
+                let racer = a20_pagecache_find_hashed(hash, hash_idx32, vn, index, account);
                 if !racer.is_null() {
                     let pin = PagePinGuard::pin(racer, bucket_pinned);
                     bucket_guard.release();
@@ -2021,10 +2024,6 @@ pub unsafe extern "C" fn a20_pagecache_get_transaction(
                     global_guard.release();
                     return pin.transfer_to_caller();
                 }
-            }
-
-            {
-                let _bucket_guard = CacheBucketLockGuard::acquire(context, bucket, lockb, unlockb);
                 publish_new_page(context, page, vn, index, hash, valid_pages, bucket_pinned, vget);
             }
             global_guard.release();

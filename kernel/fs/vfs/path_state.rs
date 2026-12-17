@@ -21,6 +21,7 @@
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::c_int;
+use core::mem::MaybeUninit;
 
 pub const PATH_EINVAL: c_int = -22;
 pub const PATH_ENAMETOOLONG: c_int = -36;
@@ -128,29 +129,30 @@ pub unsafe extern "C" fn a20_vfs_path_join(
             SLASH.as_ptr()
         };
 
-        // Build the concatenation, then truncate to the caller's bound.
-        let mut buf = [0u8; CONCAT_MAX];
+        // Build the concatenation in uninitialized scratch, then truncate to the caller's bound.
+        let mut buf = [MaybeUninit::<u8>::uninit(); CONCAT_MAX];
+        let bp = buf.as_mut_ptr().cast::<u8>();
         let mut used = 0usize;
-        let push = |buf: &mut [u8; CONCAT_MAX], used: &mut usize, src: *const u8, n: usize| {
+        let push = |used: &mut usize, src: *const u8, n: usize| {
             let take = core::cmp::min(n, CONCAT_MAX - 1 - *used);
             // SAFETY: `take` bytes are readable at src and fit in buf.
-            core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(*used), take);
+            core::ptr::copy_nonoverlapping(src, bp.add(*used), take);
             *used += take;
         };
 
         let base_len = slen(base);
         if eq(base, SLASH.as_ptr()) {
-            push(&mut buf, &mut used, SLASH.as_ptr(), 1);
+            push(&mut used, SLASH.as_ptr(), 1);
         } else if base_len > 0 && *base.add(base_len - 1) == b'/' {
-            push(&mut buf, &mut used, base, base_len);
+            push(&mut used, base, base_len);
         } else {
-            push(&mut buf, &mut used, base, base_len);
-            push(&mut buf, &mut used, SLASH.as_ptr(), 1);
+            push(&mut used, base, base_len);
+            push(&mut used, SLASH.as_ptr(), 1);
         }
-        push(&mut buf, &mut used, path, slen(path));
+        push(&mut used, path, slen(path));
 
         let n = core::cmp::min(used, outsz - 1);
-        core::ptr::copy_nonoverlapping(buf.as_ptr(), out, n);
+        core::ptr::copy_nonoverlapping(bp, out, n);
         *out.add(n) = 0;
         0
     }
@@ -199,21 +201,31 @@ pub unsafe extern "C" fn a20_vfs_path_split_parent_name(
     }
     // SAFETY: all pointers are valid per contract.
     unsafe {
-        let mut tmp = [0u8; SCRATCH];
         let n = core::cmp::min(slen(path), cap - 1);
-        core::ptr::copy_nonoverlapping(path, tmp.as_mut_ptr(), n);
-        tmp[n] = 0;
-        // Trim trailing slashes in place (the tail is already NUL-terminated).
+        let p_addr = path as usize;
+        let par_addr = parent as usize;
+        let nam_addr = name as usize;
+        let aliased = (par_addr < p_addr + n + 1 && p_addr < par_addr + parent_sz)
+            || (nam_addr < p_addr + n + 1 && p_addr < nam_addr + name_sz);
+        let mut tmp = [MaybeUninit::<u8>::uninit(); SCRATCH];
+        let src: *const u8 = if aliased {
+            let tp = tmp.as_mut_ptr().cast::<u8>();
+            core::ptr::copy_nonoverlapping(path, tp, n);
+            *tp.add(n) = 0;
+            tp
+        } else {
+            path
+        };
+
         let mut len = n;
-        while len > 1 && tmp[len - 1] == b'/' {
+        while len > 1 && *src.add(len - 1) == b'/' {
             len -= 1;
-            tmp[len] = 0;
         }
 
         let mut slash: Option<usize> = None;
         let mut i = len;
         while i > 0 {
-            if tmp[i - 1] == b'/' {
+            if *src.add(i - 1) == b'/' {
                 slash = Some(i - 1);
                 break;
             }
@@ -238,7 +250,7 @@ pub unsafe extern "C" fn a20_vfs_path_split_parent_name(
                     if s >= parent_sz {
                         return PATH_ENAMETOOLONG;
                     }
-                    core::ptr::copy_nonoverlapping(tmp.as_ptr(), parent, s);
+                    core::ptr::copy_nonoverlapping(src, parent, s);
                     *parent.add(s) = 0;
                 }
             }
@@ -251,7 +263,7 @@ pub unsafe extern "C" fn a20_vfs_path_split_parent_name(
         if leaf_len >= name_sz {
             return PATH_ENAMETOOLONG;
         }
-        core::ptr::copy_nonoverlapping(tmp.as_ptr().add(leaf_start), name, leaf_len);
+        core::ptr::copy_nonoverlapping(src.add(leaf_start), name, leaf_len);
         *name.add(leaf_len) = 0;
         0
     }

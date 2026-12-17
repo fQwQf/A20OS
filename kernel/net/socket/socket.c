@@ -505,6 +505,45 @@ int net_format_status(char *buf, size_t bufsz) {
     return n;
 }
 
+static int net_socket_validate_create(int domain, int base_type, int protocol) {
+    if (domain != AF_UNIX && domain != AF_INET && domain != AF_INET6 &&
+        domain != AF_NETLINK && domain != AF_ALG && domain != AF_PACKET)
+        return -EAFNOSUPPORT;
+    if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM && base_type != SOCK_RAW &&
+        base_type != SOCK_SEQPACKET)
+        return -EPROTOTYPE;
+    if (domain == AF_ALG && base_type != SOCK_SEQPACKET)
+        return -EPROTOTYPE;
+    if (domain == AF_PACKET && base_type != SOCK_RAW && base_type != SOCK_DGRAM)
+        return -EPROTOTYPE;
+    if (base_type == SOCK_RAW && domain != AF_NETLINK && domain != AF_PACKET &&
+        ((domain != AF_INET && domain != AF_INET6) || protocol < 0 || protocol > 255))
+        return -EPROTONOSUPPORT;
+    if (domain == AF_NETLINK &&
+        ((base_type != SOCK_RAW && base_type != SOCK_DGRAM) ||
+         (protocol != NETLINK_SOCK_DIAG && protocol != NETLINK_KOBJECT_UEVENT &&
+          protocol != NETLINK_ROUTE && protocol != NETLINK_GENERIC)))
+        return -EPROTONOSUPPORT;
+    if (domain == AF_INET || domain == AF_INET6) {
+        if (!net_stack_available()) return -ENETDOWN;
+        uint32_t need = base_type == SOCK_STREAM ? NET_CAP_STREAM :
+                        base_type == SOCK_DGRAM  ? NET_CAP_DGRAM  :
+                        base_type == SOCK_RAW    ? NET_CAP_RAW    : 0;
+        if (need && !net_stack_has(need)) return -EPROTONOSUPPORT;
+        if ((base_type == SOCK_STREAM && protocol != 0 && protocol != IPPROTO_TCP) ||
+            (base_type == SOCK_DGRAM && protocol != 0 && protocol != IPPROTO_UDP) ||
+            (base_type == SOCK_RAW && protocol == IPPROTO_TCP))
+            return -EPROTONOSUPPORT;
+    }
+    if (domain == AF_PACKET ||
+        ((domain == AF_INET || domain == AF_INET6) && base_type == SOCK_RAW)) {
+        task_t *cur = proc_current();
+        if (!cur || !proc_has_cap(cur, CAP_NET_RAW))
+            return -EACCES;
+    }
+    return 0;
+}
+
 /* Validation, allocation and registration only.  The caller chooses how the
  * resulting open file is named: an fd for the Linux ABI, or a vfile that the
  * Native ABI publishes as a handle without touching the fd table. */
@@ -514,60 +553,9 @@ static int net_socket_create_socket(int domain, int type, int protocol,
         return -EINVAL;
     *out_s = NULL;
     int base_type = type & 0xf;
-    if (domain != AF_UNIX && domain != AF_INET && domain != AF_INET6 &&
-        domain != AF_NETLINK && domain != AF_ALG && domain != AF_PACKET)
-        return -EAFNOSUPPORT;
-    if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM && base_type != SOCK_RAW &&
-        base_type != SOCK_SEQPACKET)
-        return -EPROTOTYPE;
-    if (domain == AF_ALG && base_type != SOCK_SEQPACKET)
-        return -EPROTOTYPE;
-    if (domain == AF_PACKET &&
-        base_type != SOCK_RAW && base_type != SOCK_DGRAM)
-        return -EPROTOTYPE;
-    if (base_type == SOCK_RAW && domain != AF_NETLINK && domain != AF_PACKET &&
-        ((domain != AF_INET && domain != AF_INET6) || protocol < 0 || protocol > 255))
-        return -EPROTONOSUPPORT;
-    if (domain == AF_NETLINK &&
-        ((base_type != SOCK_RAW && base_type != SOCK_DGRAM) ||
-         (protocol != NETLINK_SOCK_DIAG &&
-          protocol != NETLINK_KOBJECT_UEVENT &&
-          protocol != NETLINK_ROUTE &&
-          protocol != NETLINK_GENERIC)))
-        return -EPROTONOSUPPORT;
-
-    if (domain == AF_INET || domain == AF_INET6) {
-        if (!net_stack_available())
-            return -ENETDOWN;
-        if (base_type == SOCK_STREAM && !net_stack_has(NET_CAP_STREAM))
-            return -EPROTONOSUPPORT;
-        if (base_type == SOCK_DGRAM && !net_stack_has(NET_CAP_DGRAM))
-            return -EPROTONOSUPPORT;
-        if (base_type == SOCK_RAW && !net_stack_has(NET_CAP_RAW))
-            return -EPROTONOSUPPORT;
-        if (base_type == SOCK_STREAM && protocol != 0 && protocol != IPPROTO_TCP)
-            return -EPROTONOSUPPORT;
-        if (base_type == SOCK_DGRAM && protocol != 0 && protocol != IPPROTO_UDP)
-            return -EPROTONOSUPPORT;
-        if (base_type == SOCK_RAW && protocol == IPPROTO_TCP)
-            return -EPROTONOSUPPORT;
-        if (base_type == SOCK_RAW) {
-            task_t *cur = proc_current();
-            if (!cur || !proc_has_cap(cur, CAP_NET_RAW))
-                return -EACCES;
-        }
-    }
-
-    /* Every AF_PACKET socket is a layer-2 capability: SOCK_DGRAM strips the
-     * Ethernet header but still receives every frame the bind filter matches
-     * and can transmit arbitrary protocol payloads, so it needs exactly the
-     * same CAP_NET_RAW as SOCK_RAW.  Checking only SOCK_RAW left an
-     * unprivileged sniffer/injector behind. */
-    if (domain == AF_PACKET) {
-        task_t *cur = proc_current();
-        if (!cur || !proc_has_cap(cur, CAP_NET_RAW))
-            return -EACCES;
-    }
+    int vr = net_socket_validate_create(domain, base_type, protocol);
+    if (vr < 0)
+        return vr;
 
     net_socket_t *s = net_socket_alloc();
     if (!s) {

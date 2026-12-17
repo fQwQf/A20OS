@@ -124,55 +124,16 @@ impl Volume {
         )
     }
 
-    fn replace_range(
-        &mut self,
-        dst_handle: u64,
+    fn collect_overlapped_extents(
+        &self,
+        ino: u64,
         doff: u64,
-        len: u64,
-        source_flags: Option<u64>,
-        replacement: Replacement,
-        now: u64,
-        drop_privs: bool,
-    ) -> Result<()> {
-        let Replacement {
-            mut pieces,
-            pages: mut inline_pages,
-            inline: source_inline,
-            encoded,
-            file_size,
-            allocate,
-        } = replacement;
-        let end = doff
-            .checked_add(len)
-            .filter(|&v| v <= i64::MAX as u64)
-            .ok_or(-27)?;
+        stop: u64,
+        old_size: u64,
+        size: u64,
+        rep: &mut Replacement,
+    ) -> Result<List<Key>> {
         let sector = self.d.sector as u64;
-        let span = len.next_multiple_of(sector);
-        let ino = self.enter(dst_handle)?;
-        let destination = self.inode(ino)?;
-        if u32at(destination, 52) & 0o170000 != 0o100000 {
-            return Err(-21);
-        }
-        let flags = u64at(destination, 64);
-        if flags & ((1 << 2) | (1 << 6) | (1 << 7) | (1u64 << 32)) != 0 {
-            return Err(-1);
-        }
-        if source_flags.is_some_and(|f| (f ^ flags) & 1 != 0) {
-            return Err(-22);
-        }
-        if self.readonly || self.subvol_readonly {
-            return Err(-30);
-        }
-        let old_size = u64at(destination, 16);
-        if len == 0 {
-            return Ok(());
-        }
-        if len % sector != 0 && end < old_size {
-            return Err(-22);
-        }
-        let size = file_size.unwrap_or_else(|| old_size.max(end));
-        let stop = doff + span;
-        let nodatasum = flags & 1 != 0;
         let mut remove = List::new();
         for item in mappings(&self.t.fs, ino) {
             let e = Extent::parse(&item.data)?;
@@ -193,27 +154,44 @@ impl Volume {
                 }
                 let mut data = Bytes::zeros(self.d.sector)?;
                 self.read_file(ino, 0, &mut data)?;
-                inline_pages.push((0, data))?;
+                rep.pages.push((0, data))?;
             } else if last <= cut || start >= stop {
                 continue;
             } else if e.disk != 0 {
                 if start < cut {
-                    pieces.push(piece(item, item.key, start, cut)?)?;
+                    rep.pieces.push(piece(item, item.key, start, cut)?)?;
                 }
                 if cut < old_size && old_size < doff && start <= cut && cut < last {
                     let mut data = Bytes::zeros(self.d.sector)?;
                     self.read_file(ino, cut, &mut data)?;
-                    inline_pages.push((cut, data))?;
+                    rep.pages.push((cut, data))?;
                 }
                 if stop < last {
-                    pieces.push(piece(item, Key(ino, FILE_EXTENT, stop), stop, last)?)?;
+                    rep.pieces.push(piece(item, Key(ino, FILE_EXTENT, stop), stop, last)?)?;
                 }
             }
             remove.push(item.key)?;
         }
+        Ok(remove)
+    }
 
+    fn apply_extent_replacements(
+        &mut self,
+        ino: u64,
+        doff: u64,
+        len: u64,
+        size: u64,
+        flags: u64,
+        mut rep: Replacement,
+        remove: List<Key>,
+        now: u64,
+        drop_privs: bool,
+    ) -> Result<()> {
+        let sector = self.d.sector as u64;
+        let span = len.next_multiple_of(sector);
+        let nodatasum = flags & 1 != 0;
         let mut tx = Transaction::begin(self)?;
-        for item in pieces.iter_mut() {
+        for item in rep.pieces.iter_mut() {
             put64(&mut item.data, 0, tx.gen);
             let e = Extent::parse(&item.data)?;
             backref::change(
@@ -226,27 +204,27 @@ impl Volume {
         for &key in remove.iter() {
             tx.release_data(self, key)?;
         }
-        while !pieces.is_empty() {
-            let item = pieces.remove(pieces.len() - 1);
+        while !rep.pieces.is_empty() {
+            let item = rep.pieces.remove(rep.pieces.len() - 1);
             tx.trees.fs.add(item.key, item.data)?;
         }
         // A complete inline clone can keep its encoding in the destination
         // leaf if no retained allocation (including one beyond EOF) coexists.
         if let Some(mut data) =
-            source_inline.filter(|_| size == len && mappings(&tx.trees.fs, ino).next().is_none())
+            rep.inline.filter(|_| size == len && mappings(&tx.trees.fs, ino).next().is_none())
         {
             put64(&mut data, 0, tx.gen);
             tx.trees.fs.add(Key(ino, FILE_EXTENT, 0), data)?;
         } else {
-            for (pos, data) in inline_pages.iter() {
+            for (pos, data) in rep.pages.iter() {
                 tx.add_data(self, ino, *pos, data, nodatasum)?;
             }
         }
-        if let Some((data, kind, ram, within)) = encoded {
+        if let Some((data, kind, ram, within)) = rep.encoded {
             tx.store_extent(self, ino, doff, &data, kind, ram, within, span, nodatasum)?;
         }
-        if allocate {
-            tx.allocate_holes(ino, doff, stop)?;
+        if rep.allocate {
+            tx.allocate_holes(ino, doff, doff + span)?;
         }
         if u64at(&tx.disk.sb, 188) & (1 << 9) == 0 {
             tx.fill_holes(ino, size, sector)?;
@@ -277,6 +255,49 @@ impl Volume {
         }
         touch(inode, tx.gen, now);
         tx.commit(self)
+    }
+
+    fn replace_range(
+        &mut self,
+        dst_handle: u64,
+        doff: u64,
+        len: u64,
+        source_flags: Option<u64>,
+        mut rep: Replacement,
+        now: u64,
+        drop_privs: bool,
+    ) -> Result<()> {
+        let end = doff
+            .checked_add(len)
+            .filter(|&v| v <= i64::MAX as u64)
+            .ok_or(-27)?;
+        let sector = self.d.sector as u64;
+        let span = len.next_multiple_of(sector);
+        let ino = self.enter(dst_handle)?;
+        let destination = self.inode(ino)?;
+        if u32at(destination, 52) & 0o170000 != 0o100000 {
+            return Err(-21);
+        }
+        let flags = u64at(destination, 64);
+        if flags & ((1 << 2) | (1 << 6) | (1 << 7) | (1u64 << 32)) != 0 {
+            return Err(-1);
+        }
+        if source_flags.is_some_and(|f| (f ^ flags) & 1 != 0) {
+            return Err(-22);
+        }
+        if self.readonly || self.subvol_readonly {
+            return Err(-30);
+        }
+        let old_size = u64at(destination, 16);
+        if len == 0 {
+            return Ok(());
+        }
+        if len % sector != 0 && end < old_size {
+            return Err(-22);
+        }
+        let size = rep.file_size.unwrap_or_else(|| old_size.max(end));
+        let remove = self.collect_overlapped_extents(ino, doff, doff + span, old_size, size, &mut rep)?;
+        self.apply_extent_replacements(ino, doff, len, size, flags, rep, remove, now, drop_privs)
     }
 }
 

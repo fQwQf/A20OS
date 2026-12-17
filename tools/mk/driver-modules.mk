@@ -54,7 +54,11 @@ endif
 ifneq ($(filter $(ARCH),x86_64 aarch64),)
 # Generate the overlay from the exact same ordered list as the binary blobs.
 EARLY_DRIVER_HEADER := $(BUILD_DIR)/rootfs-drivers/early-list.h
+_EARLY_DRIVER_EXPECTED := $(strip $(foreach m,$(EARLY_DRVMOD_MODULES),EARLY_MODULE("$(m)", $(subst -,_,$(basename $(m))))))
+ifneq ($(strip $(file < $(EARLY_DRIVER_HEADER))),$(_EARLY_DRIVER_EXPECTED))
 $(EARLY_DRIVER_HEADER): FORCE_DRVMOD_FLAGS
+endif
+$(EARLY_DRIVER_HEADER):
 	@mkdir -p $(dir $@)
 	@{ $(foreach m,$(EARLY_DRVMOD_MODULES),echo 'EARLY_MODULE("$(m)", $(subst -,_,$(basename $(m))))';) } > $@.tmp
 	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
@@ -90,7 +94,10 @@ ifeq ($(TOOLCHAIN),llvm)
 DRVMOD_GCC := $(LLVM_CC) $(LLVM_LINK)
 DRVMOD_CFLAGS += -Wno-typedef-redefinition
 endif
-DRVMOD_CFLAGS += -std=gnu99
+# The loader protects one executable .text section per package. Keep GCC's
+# cold basic blocks in that section when optimizing driver modules.
+DRVMOD_TEXT_FLAGS := $(if $(filter llvm,$(TOOLCHAIN)),,-fno-reorder-blocks-and-partition)
+DRVMOD_CFLAGS += -O2 $(DRVMOD_TEXT_FLAGS) -fno-builtin -std=gnu99
 ifeq ($(ARCH),x86_64)
 DRVMOD_CFLAGS += -DCONFIG_NR_CPUS=$(NR_CPUS)
 endif
@@ -123,9 +130,11 @@ endif
 DRVMOD_SDK_CFLAGS := $(filter-out -Ikernel -Ikernel/include -Ikernel/arch/$(ARCH)/include,$(DRVMOD_CFLAGS)) -Ikernel/include/driver-sdk -Wall -Wextra -Werror
 
 EXTERNAL_DRVMOD_MK := $(BUILD_DIR)/external-drivers.mk
-ifeq ($(shell $(PYTHON) tools/drivers/scan_external_drivers.py --arch $(ARCH) --out $(EXTERNAL_DRVMOD_MK) && echo ok),ok)
-include $(EXTERNAL_DRVMOD_MK)
-endif
+EXTERNAL_DRVMOD_MANIFESTS := $(wildcard drivers/external/*/driver.toml)
+$(EXTERNAL_DRVMOD_MK): tools/drivers/scan_external_drivers.py $(EXTERNAL_DRVMOD_MANIFESTS)
+	@mkdir -p $(dir $@)
+	@$(PYTHON) tools/drivers/scan_external_drivers.py --arch $(ARCH) --out $@
+-include $(EXTERNAL_DRVMOD_MK)
 
 # Consume the dependency lists those flags generate.  -MP keeps a rule buildable
 # after its header is deleted, and -include (rather than a wildcard prerequisite)
@@ -147,9 +156,13 @@ endif
 # Keep one current stamp so switching A -> B -> A also invalidates B's objects.
 drvmod_shellquote = '$(subst ','"'"',$(1))'
 DRVMOD_BUILD_FLAGS := $(DRVMOD_BUILD_DIR)/.driver-build-flags
+_DRVMOD_FLAGS_SIG := $(strip $(DRVMOD_GCC) $(DRVMOD_CFLAGS) DRVMOD_SMOKE=$(DRVMOD_SMOKE))
 .PHONY: FORCE_DRVMOD_FLAGS
 FORCE_DRVMOD_FLAGS:
-$(DRVMOD_BUILD_FLAGS): FORCE_DRVMOD_FLAGS $(DRVMOD_USER_BUILD_PREREQ)
+ifneq ($(strip $(file < $(DRVMOD_BUILD_FLAGS))),$(_DRVMOD_FLAGS_SIG))
+$(DRVMOD_BUILD_FLAGS): FORCE_DRVMOD_FLAGS
+endif
+$(DRVMOD_BUILD_FLAGS): $(DRVMOD_USER_BUILD_PREREQ)
 	@mkdir -p $(dir $@)
 	@printf '%s\n' $(call drvmod_shellquote,$(DRVMOD_GCC)) $(call drvmod_shellquote,$(DRVMOD_CFLAGS)) $(call drvmod_shellquote,DRVMOD_SMOKE=$(DRVMOD_SMOKE)) > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
@@ -385,12 +398,9 @@ $(DRVMOD_BUILD_DIR)/e1000.a20drv: $(DRVMOD_DIR)/e1000.c kernel/drivers/net/e1000
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
-# The loader protects one executable .text section per package. Keep GCC's
-# cold basic blocks in that section when optimizing these larger drivers.
-X86_MODULE_TEXT_FLAGS := $(if $(filter llvm,$(TOOLCHAIN)),,-fno-reorder-blocks-and-partition)
 $(addprefix $(DRVMOD_BUILD_DIR)/,i2c-designware.a20drv i2c-hid.a20drv rtw89-pci.a20drv): $(DRVMOD_BUILD_DIR)/%.a20drv: $(DRVMOD_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -O2 $(X86_MODULE_TEXT_FLAGS) -fno-stack-protector -fno-builtin -c $< -o $@
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -fno-stack-protector -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/dwmac-rk.a20drv: $(DRVMOD_DIR)/dwmac_rk.c 		kernel/drivers/net/dwmac_rk.c kernel/include/drivers/net/dwmac_rk.h kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)

@@ -76,7 +76,8 @@ static int vfs_proc_fd_stat(const char *path, kstat_t *st, int *matched, vfs_sta
 int vfs_path_stat_attrs(const char *path, kstat_t *st, int flags, vfs_stat_attrs_t *attrs)
 {
     bool nofollow = flags & AT_SYMLINK_NOFOLLOW;
-    if (!nofollow) {
+    if (!nofollow && path && path[0] == '/' && path[1] == 'p' &&
+        strncmp(path, "/proc/", 6) == 0) {
         int proc_fd_match = 0;
         int proc_fd_result = vfs_proc_fd_stat(path, st, &proc_fd_match, attrs);
         if (proc_fd_match)

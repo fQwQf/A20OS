@@ -33,19 +33,22 @@
  *   g_cpu_current_lock[] lets remote scheduler snapshots copy scalars before
  *   the slot-owned reference can be released.
  */
-static task_t *g_cpu_current[CONFIG_NR_CPUS];
-static task_t *g_cpu_switching_out[CONFIG_NR_CPUS];
-static spinlock_t g_cpu_switch_out[CONFIG_NR_CPUS];
+static task_t *g_cpu_current[CONFIG_NR_CPUS] __attribute__((aligned(64)));
+static task_t *g_cpu_switching_out[CONFIG_NR_CPUS] __attribute__((aligned(64)));
+static spinlock_t g_cpu_switch_out[CONFIG_NR_CPUS] __attribute__((aligned(64)));
 /* Protects current-slot replacement against remote scheduler snapshots. */
-static spinlock_t g_cpu_current_lock[CONFIG_NR_CPUS];
+typedef struct __attribute__((aligned(64))) proc_cpu_current_lock {
+    spinlock_t lock;
+} proc_cpu_current_lock_t;
+static proc_cpu_current_lock_t g_cpu_current_lock[CONFIG_NR_CPUS];
 
 void proc_current_slots_init(void)
 {
     for (unsigned cpu = 0; cpu < CONFIG_NR_CPUS; cpu++) {
         spin_init(&g_cpu_switch_out[cpu]);
         spin_set_debug(&g_cpu_switch_out[cpu], "switch_out", NULL);
-        spin_init(&g_cpu_current_lock[cpu]);
-        spin_set_debug(&g_cpu_current_lock[cpu], "current_slot", NULL);
+        spin_init(&g_cpu_current_lock[cpu].lock);
+        spin_set_debug(&g_cpu_current_lock[cpu].lock, "current_slot", NULL);
         g_cpu_current[cpu] = NULL;
         g_cpu_switching_out[cpu] = NULL;
     }
@@ -56,8 +59,10 @@ void proc_current_slots_init(void)
  * task to its runqueue.  Caller holds g_cpu_switch_out[cpu] and, once a
  * pending outgoing task exists, that task's park_lock.
  */
-static task_t *proc_switch_complete_locked(unsigned cpu)
+static task_t *proc_switch_complete_locked(unsigned cpu, unsigned *kick_cpu_out)
 {
+    if (kick_cpu_out)
+        *kick_cpu_out = CONFIG_NR_CPUS;
     task_t *old =
         __atomic_load_n(&g_cpu_switching_out[cpu], __ATOMIC_ACQUIRE);
     if (!old)
@@ -92,8 +97,12 @@ static task_t *proc_switch_complete_locked(unsigned cpu)
             old->affinity_migrate_pending = 0;
         }
         proc_runq_enqueue_locked(old);
-        if (old->on_rq && (target != cpu || proc_sched_should_preempt_locked(old, target)))
-            proc_sched_request_cpu(target, 1);
+        if (old->on_rq && (target != cpu || proc_sched_should_preempt_locked(old, target))) {
+            if (kick_cpu_out)
+                *kick_cpu_out = target;
+            else
+                proc_sched_request_cpu(target, 1);
+        }
     }
     proc_sched_assert_task_locked(old);
 
@@ -118,6 +127,10 @@ void proc_switch_out_finish_pending(void)
     unsigned cpu = cpu_current_id();
     if (cpu >= CONFIG_NR_CPUS)
         return;
+    /* Only this CPU populates g_cpu_switching_out[cpu] (with IRQs masked in
+     * context_switch_locked). Skip the spinlock when no predecessor is pending. */
+    if (!__atomic_load_n(&g_cpu_switching_out[cpu], __ATOMIC_ACQUIRE))
+        return;
 
     uint64_t sf = spin_lock_irqsave(&g_cpu_switch_out[cpu]);
     task_t *pending =
@@ -126,10 +139,13 @@ void proc_switch_out_finish_pending(void)
         spin_unlock_irqrestore(&g_cpu_switch_out[cpu], sf);
         return;
     }
+    unsigned kick_cpu = CONFIG_NR_CPUS;
     uint64_t pf = spin_lock_irqsave(&pending->park_lock);
-    task_t *reap = proc_switch_complete_locked(cpu);
+    task_t *reap = proc_switch_complete_locked(cpu, &kick_cpu);
     spin_unlock_irqrestore(&pending->park_lock, pf);
     spin_unlock_irqrestore(&g_cpu_switch_out[cpu], sf);
+    if (kick_cpu < CONFIG_NR_CPUS)
+        proc_sched_request_cpu(kick_cpu, 1);
     if (reap) {
         /* No scheduler/park lock may nest outside tasklist_lock. */
         proc_finish_exit_signal(reap);
@@ -218,13 +234,13 @@ task_t *proc_set_current(task_t *next)
      * here would nest a second task lock inside the caller's next->park_lock
      * window with no defined order between the two.
      */
-    uint64_t flags = spin_lock_irqsave(&g_cpu_current_lock[cpu]);
+    uint64_t flags = spin_lock_irqsave(&g_cpu_current_lock[cpu].lock);
     task_t *old = g_cpu_current[cpu];
     /* Publish the outgoing task before replacing current. Reapers must keep
      * its task storage and kernel stack alive until the switch completes. */
     __atomic_store_n(&g_cpu_switching_out[cpu], old, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cpu_current[cpu], next, __ATOMIC_RELEASE);
-    spin_unlock_irqrestore(&g_cpu_current_lock[cpu], flags);
+    spin_unlock_irqrestore(&g_cpu_current_lock[cpu].lock, flags);
     return old;
 }
 
@@ -232,6 +248,8 @@ void proc_switch_complete(void)
 {
     unsigned cpu = cpu_current_id();
     if (cpu >= CONFIG_NR_CPUS)
+        return;
+    if (!__atomic_load_n(&g_cpu_switching_out[cpu], __ATOMIC_ACQUIRE))
         return;
 
     uint64_t sf = spin_lock_irqsave(&g_cpu_switch_out[cpu]);
@@ -241,10 +259,13 @@ void proc_switch_complete(void)
         spin_unlock_irqrestore(&g_cpu_switch_out[cpu], sf);
         return;
     }
+    unsigned kick_cpu = CONFIG_NR_CPUS;
     uint64_t pf = spin_lock_irqsave(&old->park_lock);
-    task_t *reap = proc_switch_complete_locked(cpu);
+    task_t *reap = proc_switch_complete_locked(cpu, &kick_cpu);
     spin_unlock_irqrestore(&old->park_lock, pf);
     spin_unlock_irqrestore(&g_cpu_switch_out[cpu], sf);
+    if (kick_cpu < CONFIG_NR_CPUS)
+        proc_sched_request_cpu(kick_cpu, 1);
     if (reap) {
         /* No scheduler/park lock may nest outside tasklist_lock. */
         proc_finish_exit_signal(reap);
@@ -281,7 +302,7 @@ int proc_current_sched_snapshot(unsigned cpu, const task_t *candidate,
     if (cpu >= CONFIG_NR_CPUS)
         return 0;
 
-    uint64_t flags = spin_lock_irqsave(&g_cpu_current_lock[cpu]);
+    uint64_t flags = spin_lock_irqsave(&g_cpu_current_lock[cpu].lock);
     task_t *current = __atomic_load_n(&g_cpu_current[cpu], __ATOMIC_ACQUIRE);
     if (current) {
         out->valid = 1;
@@ -298,7 +319,7 @@ int proc_current_sched_snapshot(unsigned cpu, const task_t *candidate,
                                 ? current->dl_throttled
                                 : 0;
     }
-    spin_unlock_irqrestore(&g_cpu_current_lock[cpu], flags);
+    spin_unlock_irqrestore(&g_cpu_current_lock[cpu].lock, flags);
     return 1;
 }
 

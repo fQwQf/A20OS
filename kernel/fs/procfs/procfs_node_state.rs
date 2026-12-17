@@ -1412,6 +1412,7 @@ const VM_READ: u64 = 1 << 0;
 const VM_WRITE: u64 = 1 << 1;
 const VM_EXEC: u64 = 1 << 2;
 const VM_SHARED: u64 = 1 << 3;
+#[cfg(test)]
 const VM_ANON: u64 = 1 << 4;
 const VM_STACK: u64 = 1 << 5;
 const VM_HUGEPAGE: u64 = 1 << 11;
@@ -1761,9 +1762,9 @@ fn render_mount_rows(ty: c_int, rows: &[A20MountEnt], root: &[u8],
     w.len as c_int
 }
 
-const AF_UNIX_PROC: i32 = 1;
 const AF_INET_PROC: i32 = 2;
 const AF_INET6_PROC: i32 = 10;
+#[cfg(test)]
 const SOCK_STREAM_PROC: i32 = 1;
 const TCP_LISTEN_PROC: u8 = 1 << 0;
 const TCP_CONNECTING_PROC: u8 = 1 << 1;

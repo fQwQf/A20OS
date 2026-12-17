@@ -207,6 +207,8 @@ typedef struct {
      * A device offering fewer than 256 must not fail the probe, so every ring
      * index is taken modulo this rather than the compile-time constant. */
     unsigned qsize;
+    uint16_t qmask;
+    uint16_t tx_hint;
     /* Bytes of virtio_net_hdr this device writes in front of the frame. */
     unsigned hdr_len;
     int mrg_rxbuf;
@@ -276,6 +278,70 @@ static void virtio_net_call_end(virtio_net_inst_t *net)
     spin_unlock_irqrestore(&g_net_instance_lock, flags);
 }
 
+static int virtio_net_setup_irq(device_t *dev, virtio_net_inst_t *net,
+                                int (*handler)(int, void *))
+{
+    int msix_vectors = 0;
+    if (net->vt.msix_prepare) {
+        int r = net->vt.msix_prepare(&net->vt, VIRTIO_NET_QUEUES);
+        if (r == 0)
+            msix_vectors = net->vt.msix_vectors;
+        else
+            klog_event(KLOG_INFO, "VIRTIO-NET", "%s: MSI-X unavailable (%d)\n", dev->name, r);
+    }
+    if (msix_vectors > 0) {
+        int registered = 0;
+        while (registered < msix_vectors &&
+               request_irq((uint32_t)(net->vt.msix_base + registered),
+                           handler, 0, net) == 0)
+            registered++;
+        if (registered == msix_vectors) {
+            net->irq = net->vt.msix_base;
+            net->irq_registered = 1;
+            net->vt.irq = -1;
+            net->vt.msix_arm(&net->vt);
+            klog_event(KLOG_INFO, "VIRTIO-NET", "%s using MSI-X vectors %d..%d\n",
+                       dev->name, net->vt.msix_base,
+                       net->vt.msix_base + msix_vectors - 1);
+            return msix_vectors;
+        }
+        for (int i = 0; i < registered; i++)
+            free_irq((uint32_t)(net->vt.msix_base + i), net);
+        net->vt.msix_teardown(&net->vt);
+        klog_event(KLOG_INFO, "VIRTIO-NET", "%s MSI-X handler registration failed (%d/%d)\n",
+                   dev->name, registered, msix_vectors);
+    }
+    if (net->vt.irq >= 0) {
+        unsigned long irq_flags = net->vt.shared_irq ? IRQF_SHARED : 0;
+        if (request_irq((uint32_t)net->vt.irq, handler, irq_flags, net) == 0) {
+            net->irq = net->vt.irq;
+            net->irq_registered = 1;
+        } else {
+            klog_event(KLOG_INFO, "VIRTIO-NET",
+                       "Failed to register transport IRQ for '%s'; using polling\n", dev->name);
+            net->vt.irq = -1;
+        }
+        return 0;
+    }
+    if (dev->bus == &pci_bus) {
+        klog_event(KLOG_INFO, "VIRTIO-NET", "PCI transport using completion polling\n");
+        return 0;
+    }
+    resource_t *irq_res = device_get_resource(dev, RES_IRQ, 0);
+    if (!irq_res) {
+        klog_event(KLOG_INFO, "VIRTIO-NET", "No IRQ resource for device '%s'\n", dev->name);
+        return 0;
+    }
+    if (request_irq((uint32_t)irq_res->start, handler, 0, net) == 0) {
+        net->irq = (int)irq_res->start;
+        net->irq_registered = 1;
+    } else {
+        klog_event(KLOG_INFO, "VIRTIO-NET", "Failed to register IRQ %lu for '%s'\n",
+                   (unsigned long)irq_res->start, dev->name);
+    }
+    return 0;
+}
+
 static void virtio_net_select_queue(virtio_net_inst_t *net, int qidx) {
     net->vt.write32(&net->vt, VIRTIO_MMIO_QUEUE_SEL, (uint32_t)qidx);
 }
@@ -343,6 +409,7 @@ static void virtio_net_free_ring(virtio_net_inst_t *net)
     net->tx_buf = NULL;
     net->tx_busy = NULL;
     net->rx_recycle = NULL;
+    net->tx_hint = 0;
     memset(&net->rxq, 0, sizeof(net->rxq));
     memset(&net->txq, 0, sizeof(net->txq));
 }
@@ -445,6 +512,7 @@ static int virtio_net_setup_queue(virtio_net_inst_t *net, virtio_net_queue_t *q,
         return -1;
     }
     net->qsize = want;
+    net->qmask = (uint16_t)(want - 1u);
     vt->write32(vt, VIRTIO_MMIO_QUEUE_NUM, want);
 
     /* virtio_net_alloc_ring() already zeroed the whole block; re-zeroing the
@@ -490,21 +558,15 @@ static int virtio_net_setup_queue(virtio_net_inst_t *net, virtio_net_queue_t *q,
 }
 
 static virtq_desc_t *queue_desc(virtio_net_inst_t *net, virtio_net_queue_t *q) {
-    if (net->legacy)
-        return (virtq_desc_t *)(uintptr_t)(q->legacy_vq + q->legacy_desc_off);
-    return q->desc;
+    return net->legacy ? (virtq_desc_t *)(uintptr_t)(q->legacy_vq + q->legacy_desc_off) : q->desc;
 }
 
 static virtio_net_avail_t *queue_avail(virtio_net_inst_t *net, virtio_net_queue_t *q) {
-    if (net->legacy)
-        return (virtio_net_avail_t *)(uintptr_t)(q->legacy_vq + q->legacy_avail_off);
-    return q->avail;
+    return net->legacy ? (virtio_net_avail_t *)(uintptr_t)(q->legacy_vq + q->legacy_avail_off) : q->avail;
 }
 
 static virtio_net_used_t *queue_used(virtio_net_inst_t *net, virtio_net_queue_t *q) {
-    if (net->legacy)
-        return (virtio_net_used_t *)(uintptr_t)(q->legacy_vq + q->legacy_used_off);
-    return q->used;
+    return net->legacy ? (virtio_net_used_t *)(uintptr_t)(q->legacy_vq + q->legacy_used_off) : q->used;
 }
 
 static void virtio_net_kick(virtio_net_inst_t *net, int qidx) {
@@ -574,7 +636,7 @@ static void virtio_net_submit_rx_locked(virtio_net_inst_t *net, unsigned slot) {
      * cache line rather than ordering the store stream, so cleaning after the
      * store gives the device the same view as virtio_blk's clean-before.
      * virtio_net.c and virtio_blk.c differ in placement on purpose. */
-    uint16_t avail_slot = avail->idx % net->qsize;
+    uint16_t avail_slot = avail->idx & net->qmask;
     avail->ring[avail_slot] = (uint16_t)slot;
     wmb();
     avail->idx++;
@@ -597,22 +659,27 @@ static void virtio_net_complete_tx_locked(virtio_net_inst_t *net) {
     arch_dma_sync_for_cpu(&used->idx, sizeof(uint16_t));
     uint16_t used_idx = ((volatile virtio_net_used_t *)used)->idx;
     while (q->last_used != used_idx) {
-        uint16_t ring_idx = q->last_used % net->qsize;
+        uint16_t ring_idx = q->last_used & net->qmask;
         arch_dma_sync_for_cpu(&used->ring[ring_idx], sizeof(virtq_used_elem_t));
         /* VIRTIO 1.2 2.7.8: id is the descriptor-chain head, not an
          * available-ring position. Keep all 32 bits for bounds checking. */
         uint32_t slot = used->ring[ring_idx].id;
-        if (slot < net->qsize)
+        if (slot < net->qsize) {
             net->tx_busy[slot] = 0;
+            net->tx_hint = (uint16_t)slot;
+        }
         q->last_used++;
     }
 }
 
 static int virtio_net_tx_free_locked(virtio_net_inst_t *net) {
-    virtio_net_complete_tx_locked(net);
-    for (unsigned i = 0; i < net->qsize; i++) {
-        if (!net->tx_busy[i])
+    unsigned qsize = net->qsize, mask = net->qmask, hint = net->tx_hint;
+    for (unsigned n = 0; n < qsize; n++) {
+        unsigned i = (hint + n) & mask;
+        if (!net->tx_busy[i]) {
+            net->tx_hint = (uint16_t)((i + 1u) & mask);
             return (int)i;
+        }
     }
     return -1;
 }
@@ -717,19 +784,12 @@ static int virtio_net_init_instance(virtio_net_inst_t *net) {
     if (driver_lo & (1U << VIRTIO_NET_F_MAC)) {
         uint32_t mac0 = vt->read32(vt, VIRTIO_MMIO_CONFIG + 0);
         uint32_t mac1 = vt->read32(vt, VIRTIO_MMIO_CONFIG + 4);
-        net->mac[0] = (uint8_t)(mac0 & 0xff);
-        net->mac[1] = (uint8_t)((mac0 >> 8) & 0xff);
-        net->mac[2] = (uint8_t)((mac0 >> 16) & 0xff);
-        net->mac[3] = (uint8_t)((mac0 >> 24) & 0xff);
-        net->mac[4] = (uint8_t)(mac1 & 0xff);
-        net->mac[5] = (uint8_t)((mac1 >> 8) & 0xff);
+        net->mac[0] = (uint8_t)mac0;         net->mac[1] = (uint8_t)(mac0 >> 8);
+        net->mac[2] = (uint8_t)(mac0 >> 16); net->mac[3] = (uint8_t)(mac0 >> 24);
+        net->mac[4] = (uint8_t)mac1;         net->mac[5] = (uint8_t)(mac1 >> 8);
     } else {
-        net->mac[0] = 0x02;
-        net->mac[1] = 0x20;
-        net->mac[2] = 0x25;
-        net->mac[3] = 0xa3;
-        net->mac[4] = 0x00;
-        net->mac[5] = (uint8_t)idx;
+        const uint8_t fallback[6] = { 0x02, 0x20, 0x25, 0xa3, 0x00, (uint8_t)idx };
+        memcpy(net->mac, fallback, sizeof(net->mac));
     }
 
     /* One posted buffer per descriptor, mergeable or not: with MRG_RXBUF the
@@ -774,6 +834,7 @@ static int virtio_net_irq_handler(int irq, void *priv);
 
 int virtio_net_ready(int idx) {
     if (idx < 0 || idx >= VIRTIO_NET_MAX_DEVS) return 0;
+    if (!__atomic_load_n(&g_net[idx].valid, __ATOMIC_ACQUIRE)) return 0;
     uint64_t flags = spin_lock_irqsave(&g_net_instance_lock);
     virtio_net_inst_t *net = &g_net[idx];
     int ready = net->device && net->published && !net->closing && net->valid;
@@ -812,11 +873,7 @@ static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const
          * even if the caller's batch has not ended. */
         virtio_net_flush_queue_locked(net, &net->txq, VIRTIO_NET_QUEUE_TX);
         spin_unlock_irqrestore(&net->lock, flags);
-        if (nonblock) {
-            net->tx_drops++;
-            return -1;
-        }
-        if (timer_get_ticks() >= deadline) {
+        if (nonblock || timer_get_ticks() >= deadline) {
             net->tx_drops++;
             return -1;
         }
@@ -847,7 +904,7 @@ static int virtio_net_send_iov_impl(virtio_net_inst_t *net, const uint8_t *const
     desc[slot].flags = 0;
     desc[slot].next = 0;
 
-    uint16_t avail_slot = avail->idx % net->qsize;
+    uint16_t avail_slot = avail->idx & net->qmask;
     avail->ring[avail_slot] = (uint16_t)slot;
     wmb();
     avail->idx++;
@@ -929,7 +986,7 @@ static int virtio_net_recv_instance(virtio_net_inst_t *net, void *packet,
     unsigned hdr_len = net->hdr_len;
     /* Used entries the device has published but this call has not consumed. */
     unsigned pending = (unsigned)(uint16_t)(used_idx - q->last_used);
-    uint16_t ring_idx = q->last_used % net->qsize;
+    uint16_t ring_idx = q->last_used & net->qmask;
     arch_dma_sync_for_cpu(&used->ring[ring_idx], sizeof(virtq_used_elem_t));
     uint32_t slot = used->ring[ring_idx].id;
     uint32_t used_len = used->ring[ring_idx].len;
@@ -989,7 +1046,7 @@ static int virtio_net_recv_instance(virtio_net_inst_t *net, void *packet,
             buf_slot = slot;
             buf_len = used_len;
         } else {
-            ring_idx = q->last_used % net->qsize;
+            ring_idx = q->last_used & net->qmask;
             arch_dma_sync_for_cpu(&used->ring[ring_idx], sizeof(virtq_used_elem_t));
             buf_slot = used->ring[ring_idx].id;
             buf_len = used->ring[ring_idx].len;
@@ -1133,21 +1190,18 @@ static int virtio_net_driver_probe(device_t *dev) {
         .info = {DRIVER_PROTOCOL_NET_STATS, 1, sizeof(virtio_net_stats_ops), 0},
         .ops = &virtio_net_stats_ops,
     };
-    int protocol = device_add_protocol(dev, &stats);
-    if (protocol) return protocol;
-    int managed = device_probe_use_remove(dev);
-    if (managed) return managed;
+    int rc = device_add_protocol(dev, &stats);
+    if (rc) return rc;
+    if ((rc = device_probe_use_remove(dev))) return rc;
     virtio_net_inst_t *net = virtio_net_claim_instance(dev);
     if (!net) return -ENOSPC;
+    if ((rc = device_add_execution_action(dev, virtio_net_stop, NULL, net))) return rc;
 
-    int execution = device_add_execution_action(dev, virtio_net_stop, NULL, net);
-    if (execution) return execution;
     if (dev->bus == &pci_bus) {
         if (pci_virtio_transport_init(dev, 1, &net->vt) != 0)
             return -1;
     } else {
-        resource_t *mmio_res = device_get_resource(dev, RES_MMIO, 0);
-        if (!mmio_res) {
+        if (!device_get_resource(dev, RES_MMIO, 0)) {
             klog_event(KLOG_INFO, "VIRTIO-NET", "No MMIO resource for device '%s'\n", dev->name);
             return -1;
         }
@@ -1159,97 +1213,24 @@ static int virtio_net_driver_probe(device_t *dev) {
         if (mmio_irq)
             net->vt.irq = (int)mmio_irq->start;
     }
-    net->legacy     = (net->vt.read32(&net->vt, VIRTIO_MMIO_VERSION) == 1);
+    net->legacy = (net->vt.read32(&net->vt, VIRTIO_MMIO_VERSION) == 1);
     spin_init(&net->lock);
 
-    uint32_t magic = net->vt.read32(&net->vt, VIRTIO_MMIO_MAGIC);
-    uint32_t dev_id = net->vt.read32(&net->vt, VIRTIO_MMIO_DEVICE_ID);
-    if (magic != 0x74726976 || dev_id != 1) {
+    if (net->vt.read32(&net->vt, VIRTIO_MMIO_MAGIC) != 0x74726976 ||
+        net->vt.read32(&net->vt, VIRTIO_MMIO_DEVICE_ID) != 1) {
         klog_event(KLOG_INFO, "VIRTIO-NET", "Invalid transport for device '%s'\n", dev->name);
         return -1;
     }
 
     net->transport_live = 1;
-    int initialized = virtio_net_init_instance(net);
-    if (initialized != 0) {
+    rc = virtio_net_init_instance(net);
+    if (rc != 0) {
         klog_event(KLOG_INFO, "VIRTIO-NET", "Init failed for device '%s'\n", dev->name);
-        return initialized;
+        return rc;
     }
 
-    resource_t *irq_res = device_get_resource(dev, RES_IRQ, 0);
-
-    /* Delivery, best first: one message-signalled vector per queue, then the
-     * shared INTx line, then the gated polling path. */
-    uint64_t publication;
-    int msix_vectors = 0;
-    if (net->vt.msix_prepare) {
-        int r = net->vt.msix_prepare(&net->vt, VIRTIO_NET_QUEUES);
-        if (r == 0) {
-            msix_vectors = net->vt.msix_vectors;
-        } else {
-            klog_event(KLOG_INFO, "VIRTIO-NET", "%s: MSI-X unavailable (%d)\n", dev->name, r);
-        }
-    }
-
-    if (msix_vectors > 0) {
-        int registered = 0;
-        for (int i = 0; i < msix_vectors; i++) {
-            if (request_irq((uint32_t)(net->vt.msix_base + i),
-                            virtio_net_irq_handler, 0, net) != 0)
-                break;
-            registered++;
-        }
-        if (registered == msix_vectors) {
-            net->irq = net->vt.msix_base;
-            net->irq_registered = 1;
-            /* Leaving an INTx handler behind would give the device two
-             * delivery paths for the same completions. */
-            net->vt.irq = -1;
-            net->vt.msix_arm(&net->vt);
-            klog_event(KLOG_INFO, "VIRTIO-NET", "%s using MSI-X vectors %d..%d\n",
-                       dev->name, net->vt.msix_base,
-                       net->vt.msix_base + msix_vectors - 1);
-            goto publish;
-        } else {
-            for (int i = 0; i < registered; i++)
-                free_irq((uint32_t)(net->vt.msix_base + i), net);
-            net->vt.msix_teardown(&net->vt);
-            klog_event(KLOG_INFO, "VIRTIO-NET", "%s MSI-X handler registration failed (%d/%d)\n",
-                       dev->name, registered, msix_vectors);
-            msix_vectors = 0;
-        }
-    }
-    if (net->vt.irq >= 0) {
-        unsigned long irq_flags = net->vt.shared_irq ? IRQF_SHARED : 0;
-        if (request_irq((uint32_t)net->vt.irq, virtio_net_irq_handler,
-                        irq_flags, net) == 0) {
-            net->irq = net->vt.irq;
-            net->irq_registered = 1;
-        } else {
-            klog_event(KLOG_INFO, "VIRTIO-NET", "Failed to register transport IRQ for '%s'; using polling\n",
-                       dev->name);
-            net->vt.irq = -1;
-        }
-    } else if (dev->bus == &pci_bus) {
-        /* PCI transports resolve their vector through arch_pci_intx_irq()
-         * during transport init; irq < 0 means the platform has no INTx
-         * routing, and MSI-X was refused above, so RX/TX stay on the gated
-         * polling path.  The legacy IRQ Line register resource is NOT a
-         * usable vector on PCI. */
-        klog_event(KLOG_INFO, "VIRTIO-NET", "PCI transport using completion polling\n");
-    } else if (irq_res) {
-        if (request_irq((uint32_t)irq_res->start, virtio_net_irq_handler, 0, net) == 0) {
-            net->irq = (int)irq_res->start;
-            net->irq_registered = 1;
-        } else
-            klog_event(KLOG_INFO, "VIRTIO-NET", "Failed to register IRQ %lu for '%s'\n",
-                       (unsigned long)irq_res->start, dev->name);
-    } else {
-        klog_event(KLOG_INFO, "VIRTIO-NET", "No IRQ resource for device '%s'\n", dev->name);
-    }
-
-publish:
-    publication = spin_lock_irqsave(&g_net_instance_lock);
+    int msix_vectors = virtio_net_setup_irq(dev, net, virtio_net_irq_handler);
+    uint64_t publication = spin_lock_irqsave(&g_net_instance_lock);
     __atomic_store_n(&net->published, 1, __ATOMIC_RELEASE);
     spin_unlock_irqrestore(&g_net_instance_lock, publication);
     klog_event(KLOG_INFO, "VIRTIO-NET", "Probed device '%s' (irq=%d msix=%d)\n",

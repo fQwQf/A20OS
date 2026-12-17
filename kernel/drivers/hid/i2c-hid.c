@@ -1860,6 +1860,67 @@ static const uint8_t ihid_mt_input[] = {
     0x01,                   /* button 1 */
 };
 
+static int ihid_mt_check_initial_frame(i2c_hid_device_t *t)
+{
+    int slots = 0, ids = 0, tool = 0;
+    int32_t xs[2] = {-1, -1}, ys[2] = {-1, -1};
+    unsigned slot = 0;
+    while (t->tail != t->head) {
+        struct input_event *e = &t->events[t->tail];
+        if (e->type == EV_ABS && e->code == ABS_MT_SLOT) { slot = (unsigned)e->value; slots++; }
+        else if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value > 0) ids++;
+        else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_X && slot < 2) xs[slot] = e->value;
+        else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_Y && slot < 2) ys[slot] = e->value;
+        else if (e->type == EV_KEY && e->code == BTN_TOOL_FINGER && e->value == 1) tool = 1;
+        t->tail = (t->tail + 1U) % I2C_HID_EVENT_RING;
+    }
+    if (slots < 2 || ids != 2 || !tool) return -1;
+    return (xs[0] == 100 && xs[1] == 200 && ys[0] == 300 && ys[1] == 400) ? 0 : -1;
+}
+
+static int ihid_mt_check_overflow_recovery(i2c_hid_device_t *t, ihid_mock_t *mock)
+{
+    for (unsigned i = 0; i < 100; i++)
+        if (ihid_poll_device(t)) return -1;
+    int dropped = 0, restored = 0;
+    for (unsigned i = t->tail; i != t->head; i = (i + 1) % I2C_HID_EVENT_RING) {
+        struct input_event *e = &t->events[i];
+        if (e->type == EV_SYN && e->code == SYN_DROPPED) dropped = 1;
+        if (dropped && e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value > 0) restored++;
+    }
+    if (!t->queue_overflows || !dropped || restored < 2) return -1;
+    t->tail = t->head;
+
+    uint8_t up[sizeof(ihid_mt_input)];
+    memcpy(up, ihid_mt_input, sizeof(up));
+    up[3] = 0;
+    up[sizeof(up) - 1] = 0;
+    mock->input = up;
+    t->head = (t->tail + I2C_HID_EVENT_RING - 2) % I2C_HID_EVENT_RING;
+    if (ihid_poll_device(t) || t->last_tip || t->last_button || t->last_contacts) return -1;
+    int button_up = 0, inactive = 0;
+    dropped = 0;
+    for (unsigned i = t->tail; i != t->head; i = (i + 1) % I2C_HID_EVENT_RING) {
+        struct input_event *e = &t->events[i];
+        if (e->type == EV_SYN && e->code == SYN_DROPPED) dropped = 1;
+        if (e->type == EV_KEY && e->code == BTN_LEFT && !e->value) button_up = 1;
+        if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value == -1) inactive++;
+    }
+    if (!dropped || !button_up || inactive != 2) return -1;
+    t->tail = t->head;
+    mock->input = ihid_mt_input;
+    if (ihid_poll_device(t) || !t->last_tip || !t->last_button) return -1;
+    t->tail = t->head;
+
+    mock->fail_reads = 1;
+    mock->reset_ack_enabled = 1;
+    if (ihid_poll_device(t) != -ETIMEDOUT || !t->recovery_pending ||
+        t->last_tip || t->last_button || t->last_contacts) return -1;
+    if (ihid_poll_device(t) || t->recovery_pending || t->recoveries != 1) return -1;
+    if (ihid_poll_device(t) || !t->last_tip || !t->last_button || t->last_contacts != 3) return -1;
+    return 0;
+}
+
 static int ihid_mt_selftest(void)
 {
     static i2c_hid_device_t t;
@@ -1875,132 +1936,35 @@ static int ihid_mt_selftest(void)
     mock.input_len = sizeof(ihid_mt_input);
     mock.report_desc_register = 0x0010;
     mock.descriptor_register = I2C_HID_DESC_REG;
-    mock.desc[0] = 30;
-    mock.desc[3] = 0x01;
+    mock.desc[0] = 30; mock.desc[3] = 0x01;
     mock.desc[4] = (uint8_t)(sizeof(ihid_mt_report_desc) & 0xff);
     mock.desc[5] = (uint8_t)(sizeof(ihid_mt_report_desc) >> 8);
-    mock.desc[6] = 0x10;
-    mock.desc[8] = 0x03;  /* wInputRegister */
+    mock.desc[6] = 0x10; mock.desc[8] = 0x03;
     mock.desc[10] = (uint8_t)sizeof(ihid_mt_input);
     mock.desc[16] = 0x05;
-    adapter.name = "mock";
-    adapter.transfer = ihid_mock_transfer;
-    adapter.priv = &mock;
+    adapter.name = "mock"; adapter.transfer = ihid_mock_transfer; adapter.priv = &mock;
 
-    t.adapter = &adapter;
-    t.addr = 0x2c;
+    t.adapter = &adapter; t.addr = 0x2c;
     t.f_x = t.f_y = t.f_tip = t.f_button = t.f_contact_id = -1;
-    if (ihid_fetch_descriptor(&t, I2C_HID_DESC_REG) < 0)
-        return -1;
+    if (ihid_fetch_descriptor(&t, I2C_HID_DESC_REG) < 0) return -1;
     t.report_desc = kmalloc(I2C_HID_MAX_REPORT_DESC);
     t.input_buf = kmalloc(I2C_HID_MAX_INPUT);
-    if (!t.report_desc || !t.input_buf)
-        return -1;
-    if (ihid_read_reg(&t, t.hd.report_desc_register, t.report_desc,
-                      t.hd.report_desc_length) < 0)
+    if (!t.report_desc || !t.input_buf) return -1;
+    if (ihid_read_reg(&t, t.hd.report_desc_register, t.report_desc, t.hd.report_desc_length) < 0)
         return -1;
     hid_parse_report_descriptor(&t);
-    if (ihid_choose_report(&t) < 0 || t.active_report_id != 1)
-        return -1;
-    if (t.f_x < 0 || t.fields[t.f_x].count != 2)
+    if (ihid_choose_report(&t) < 0 || t.active_report_id != 1 ||
+        t.f_x < 0 || t.fields[t.f_x].count != 2)
         return -1;
 
     t.present = 1;
     t.input_buf_len = sizeof(ihid_mt_input);
-    if (ihid_poll_device(&t) != 0)
-        return -1;
-
-    int slots = 0, ids = 0, tool = 0;
-    int32_t xs[2] = {-1, -1}, ys[2] = {-1, -1};
-    unsigned slot = 0;
-    while (t.tail != t.head) {
-        struct input_event *e = &t.events[t.tail];
-        if (e->type == EV_ABS && e->code == ABS_MT_SLOT) {
-            slot = (unsigned)e->value;
-            slots++;
-        } else if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID &&
-                   e->value > 0) {
-            ids++;
-        } else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_X &&
-                   slot < 2) {
-            xs[slot] = e->value;
-        } else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_Y &&
-                   slot < 2) {
-            ys[slot] = e->value;
-        } else if (e->type == EV_KEY && e->code == BTN_TOOL_FINGER &&
-                   e->value == 1) {
-            tool = 1;
-        }
-        t.tail = (t.tail + 1U) % I2C_HID_EVENT_RING;
-    }
-
-    if (slots < 2 || ids != 2 || !tool)
-        return -1;
-    if (xs[0] != 100 || xs[1] != 200 || ys[0] != 300 || ys[1] != 400)
-        return -1;
-
-    /* Delay all readers long enough to overflow the source queue. The first
-     * replacement frame must advertise loss AND restore active tracking ids. */
-    for (unsigned i = 0; i < 100; i++)
-        if (ihid_poll_device(&t))
-            return -1;
-    int dropped = 0, restored = 0;
-    for (unsigned i = t.tail; i != t.head; i = (i + 1) % I2C_HID_EVENT_RING) {
-        struct input_event *e = &t.events[i];
-        if (e->type == EV_SYN && e->code == SYN_DROPPED)
-            dropped = 1;
-        if (dropped && e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value > 0)
-            restored++;
-    }
-    if (!t.queue_overflows || !dropped || restored < 2)
-        return -1;
-    t.tail = t.head;
-
-    /* Specifically overflow on button-up, the transition a modal dialog must
-     * receive even when opening its window delayed the input consumer. */
-    uint8_t up[sizeof(ihid_mt_input)];
-    memcpy(up, ihid_mt_input, sizeof(up));
-    up[3] = 0;
-    up[sizeof(up) - 1] = 0;
-    mock.input = up;
-    t.head = (t.tail + I2C_HID_EVENT_RING - 2) % I2C_HID_EVENT_RING;
-    if (ihid_poll_device(&t) || t.last_tip || t.last_button || t.last_contacts)
-        return -1;
-    int button_up = 0, inactive = 0;
-    dropped = 0;
-    for (unsigned i = t.tail; i != t.head; i = (i + 1) % I2C_HID_EVENT_RING) {
-        struct input_event *e = &t.events[i];
-        if (e->type == EV_SYN && e->code == SYN_DROPPED)
-            dropped = 1;
-        if (e->type == EV_KEY && e->code == BTN_LEFT && !e->value)
-            button_up = 1;
-        if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value == -1)
-            inactive++;
-    }
-    if (!dropped || !button_up || inactive != 2)
-        return -1;
-    t.tail = t.head;
-    mock.input = ihid_mt_input;
-    if (ihid_poll_device(&t) || !t.last_tip || !t.last_button)
-        return -1;
-    t.tail = t.head;
-
-    /* A partial I2C read loses button-up: release locally, reset/reconfigure
-     * without a GPIO edge, then accept a fresh contact on the same node. */
-    mock.fail_reads = 1;
-    mock.reset_ack_enabled = 1;
-    if (ihid_poll_device(&t) != -ETIMEDOUT || !t.recovery_pending ||
-        t.last_tip || t.last_button || t.last_contacts)
-        return -1;
-    if (ihid_poll_device(&t) || t.recovery_pending || t.recoveries != 1)
-        return -1;
-    if (ihid_poll_device(&t) || !t.last_tip || !t.last_button || t.last_contacts != 3)
+    if (ihid_poll_device(&t) != 0 || ihid_mt_check_initial_frame(&t) < 0 ||
+        ihid_mt_check_overflow_recovery(&t, &mock) < 0)
         return -1;
     klog_event(KLOG_INFO, "I2C-HID", "overflow and timeout recovery self-test: PASS\n");
-    kfree(t.report_desc);
-    kfree(t.input_buf);
-    t.report_desc = NULL;
-    t.input_buf = NULL;
+    kfree(t.report_desc); kfree(t.input_buf);
+    t.report_desc = NULL; t.input_buf = NULL;
     return 0;
 }
 

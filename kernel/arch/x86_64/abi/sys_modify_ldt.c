@@ -14,6 +14,8 @@
 
 #define X86_LDT_ENTRIES          8192U
 #define X86_LDT_ENTRY_SIZE       8U
+#define X86_LDT_MAX_BYTES        ((size_t)X86_LDT_ENTRIES * X86_LDT_ENTRY_SIZE)
+#define X86_LDT_DEFAULT_BYTES    128U
 #define X86_LDT_GROW_STEP        512U
 
 #define MODIFY_LDT_READ          0
@@ -42,10 +44,12 @@ typedef struct x86_64_ldt {
     spinlock_t lock;
     uint32_t   nr_entries;
     uint32_t   _pad;
+    uint64_t   gen;
     uint64_t   entries[X86_LDT_ENTRIES];
 } x86_64_ldt_t;
 
 static spinlock_t g_ldt_attach_lock = SPINLOCK_INIT;
+static uint64_t   g_ldt_gen_seq = 0;
 
 static int user_desc_is_empty(const struct x86_user_desc *d) {
     return d->base_addr == 0 &&
@@ -209,30 +213,88 @@ int x86_64_selector_valid_code(const task_t *t, uint16_t sel) {
     return desc_is_valid_user_code(lookup_ldt_desc(t, sel));
 }
 
-void x86_64_ldt_load_mm(struct mm_struct *mm) {
-    unsigned cpu = cpu_current_id();
-    if (!mm) {
-        x86_64_gdt_load_ldt_raw(cpu, 0, 0);
+static void ldt_reload_user_segments(task_t *cur) {
+    if (!cur || !cur->mm)
         return;
+    uint16_t sel = 0;
+    __asm__ __volatile__("movw %%ds, %0" : "=r"(sel));
+    if (sel & 4U) {
+        uint16_t next = x86_64_selector_valid_data(cur, sel) ? sel : 0;
+        __asm__ __volatile__("movw %0, %%ds" :: "r"(next) : "memory");
+        cur->arch_ds_sel = next;
     }
+    __asm__ __volatile__("movw %%es, %0" : "=r"(sel));
+    if (sel & 4U) {
+        uint16_t next = x86_64_selector_valid_data(cur, sel) ? sel : 0;
+        __asm__ __volatile__("movw %0, %%es" :: "r"(next) : "memory");
+        cur->arch_es_sel = next;
+    }
+    __asm__ __volatile__("movw %%fs, %0" : "=r"(sel));
+    if (sel & 4U) {
+        uint64_t prev_fs_base = arch_read_user_fs_base();
+        if (x86_64_selector_valid_data(cur, sel)) {
+            __asm__ __volatile__("movw %0, %%fs" :: "r"(sel) : "memory");
+            if (prev_fs_base > 0xFFFFFFFFULL)
+                arch_write_user_fs_base(prev_fs_base);
+            cur->arch_tls_fs_base = arch_read_user_fs_base();
+        } else {
+            __asm__ __volatile__("movw %0, %%fs" :: "r"((uint16_t)0) : "memory");
+            cur->arch_fs_sel = 0;
+            if (prev_fs_base > 0xFFFFFFFFULL) {
+                arch_write_user_fs_base(prev_fs_base);
+                cur->arch_tls_fs_base = prev_fs_base;
+            } else {
+                cur->arch_tls_fs_base = 0;
+            }
+        }
+    }
+    __asm__ __volatile__("movw %%gs, %0" : "=r"(sel));
+    if (sel & 4U) {
+        unsigned cpu = cpu_current_id();
+        uint64_t kgs_base = (uint64_t)(uintptr_t)&x86_64_cpu_areas[cpu];
+        uint64_t prev_gs_base = arch_read_user_gs_base();
+        if (x86_64_selector_valid_data(cur, sel)) {
+            __asm__ __volatile__("movw %0, %%gs" :: "r"(sel) : "memory");
+            uint64_t desc_base = rdmsr(0xC0000101U);
+            wrmsr(0xC0000101U, kgs_base);
+            uint64_t next_base = (prev_gs_base > 0xFFFFFFFFULL) ? prev_gs_base : desc_base;
+            arch_write_user_gs_base(next_base);
+            cur->arch_tls_gs_base = next_base;
+        } else {
+            __asm__ __volatile__("movw %0, %%gs" :: "r"((uint16_t)0) : "memory");
+            wrmsr(0xC0000101U, kgs_base);
+            cur->arch_gs_sel = 0;
+            uint64_t next_base = (prev_gs_base > 0xFFFFFFFFULL) ? prev_gs_base : 0;
+            arch_write_user_gs_base(next_base);
+            cur->arch_tls_gs_base = next_base;
+        }
+    }
+}
+
+static int ldt_load_mm_internal(struct mm_struct *mm) {
+    unsigned cpu = cpu_current_id();
+    if (!mm)
+        return x86_64_gdt_load_ldt_raw(cpu, 0, 0, 0);
     x86_64_ldt_t *ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt,
                                                         __ATOMIC_ACQUIRE);
-    if (!ldt) {
-        x86_64_gdt_load_ldt_raw(cpu, 0, 0);
-        return;
-    }
+    if (!ldt)
+        return x86_64_gdt_load_ldt_raw(cpu, 0, 0, 0);
+    uint64_t gen = __atomic_load_n(&ldt->gen, __ATOMIC_ACQUIRE);
     uint32_t nr = __atomic_load_n(&ldt->nr_entries, __ATOMIC_ACQUIRE);
-    if (nr == 0) {
-        x86_64_gdt_load_ldt_raw(cpu, 0, 0);
-        return;
-    }
-    x86_64_gdt_load_ldt_raw(cpu, (uint64_t)(uintptr_t)ldt->entries,
-                            nr * X86_LDT_ENTRY_SIZE - 1U);
+    if (nr == 0)
+        return x86_64_gdt_load_ldt_raw(cpu, 0, 0, 0);
+    return x86_64_gdt_load_ldt_raw(cpu, (uint64_t)(uintptr_t)ldt->entries,
+                                   nr * X86_LDT_ENTRY_SIZE - 1U, gen);
+}
+
+void x86_64_ldt_load_mm(struct mm_struct *mm) {
+    (void)ldt_load_mm_internal(mm);
 }
 
 void x86_64_ldt_sync_current_cpu(void) {
     task_t *cur = (task_t *)arch_get_task_pointer();
-    x86_64_ldt_load_mm(cur ? cur->mm : NULL);
+    if (ldt_load_mm_internal(cur ? cur->mm : NULL) && cur)
+        ldt_reload_user_segments(cur);
 }
 
 int x86_64_ldt_clone_mm(struct mm_struct *dst, struct mm_struct *src) {
@@ -256,6 +318,7 @@ int x86_64_ldt_clone_mm(struct mm_struct *dst, struct mm_struct *src) {
     if (nr > 0)
         memcpy(copy->entries, src_ldt->entries, (size_t)nr * X86_LDT_ENTRY_SIZE);
     copy->nr_entries = nr;
+    copy->gen = __atomic_add_fetch(&g_ldt_gen_seq, 1ULL, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&src_ldt->lock, flags);
 
     __atomic_store_n(&dst->arch_ldt, copy, __ATOMIC_RELEASE);
@@ -271,7 +334,7 @@ void x86_64_ldt_destroy_mm(struct mm_struct *mm) {
         kfree(ldt);
 }
 
-static x86_64_ldt_t *ldt_get_or_alloc(mm_struct_t *mm, int *newly_attached) {
+static x86_64_ldt_t *ldt_get_or_alloc(mm_struct_t *mm) {
     x86_64_ldt_t *ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt,
                                                         __ATOMIC_ACQUIRE);
     if (ldt)
@@ -282,6 +345,7 @@ static x86_64_ldt_t *ldt_get_or_alloc(mm_struct_t *mm, int *newly_attached) {
         return NULL;
     memset(fresh, 0, sizeof(*fresh));
     spin_init(&fresh->lock);
+    fresh->gen = __atomic_add_fetch(&g_ldt_gen_seq, 1ULL, __ATOMIC_ACQ_REL);
 
     uint64_t flags = spin_lock_irqsave(&g_ldt_attach_lock);
     ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt, __ATOMIC_ACQUIRE);
@@ -289,13 +353,57 @@ static x86_64_ldt_t *ldt_get_or_alloc(mm_struct_t *mm, int *newly_attached) {
         __atomic_store_n(&mm->arch_ldt, fresh, __ATOMIC_RELEASE);
         ldt = fresh;
         fresh = NULL;
-        *newly_attached = 1;
     }
     spin_unlock_irqrestore(&g_ldt_attach_lock, flags);
 
     if (fresh)
         kfree(fresh);
     return ldt;
+}
+
+static int ldt_zero_user(void *dst, size_t len) {
+    static const uint8_t zeros[256];
+    uint8_t *out = (uint8_t *)dst;
+    while (len > 0) {
+        size_t chunk = len > sizeof(zeros) ? sizeof(zeros) : len;
+        if (copy_to_user(out, zeros, chunk) < 0)
+            return -EFAULT;
+        out += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static int64_t read_ldt(mm_struct_t *mm, void *ptr, unsigned long bytecount) {
+    x86_64_ldt_t *ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt,
+                                                        __ATOMIC_ACQUIRE);
+    if (!ldt)
+        return 0;
+    uint32_t nr = __atomic_load_n(&ldt->nr_entries, __ATOMIC_ACQUIRE);
+    if (nr == 0 || bytecount == 0)
+        return 0;
+    size_t req = bytecount > X86_LDT_MAX_BYTES ? X86_LDT_MAX_BYTES : (size_t)bytecount;
+    if (!ptr || !user_buffer_range_ok(ptr, req))
+        return -EFAULT;
+    size_t avail = (size_t)nr * X86_LDT_ENTRY_SIZE;
+    size_t entries_size = req < avail ? req : avail;
+    if (copy_to_user(ptr, ldt->entries, entries_size) < 0)
+        return -EFAULT;
+    if (entries_size < req &&
+        ldt_zero_user((uint8_t *)ptr + entries_size, req - entries_size) < 0)
+        return -EFAULT;
+    return (int64_t)req;
+}
+
+static int64_t read_default_ldt(void *ptr, unsigned long bytecount) {
+    if (bytecount == 0)
+        return 0;
+    size_t req = bytecount > X86_LDT_DEFAULT_BYTES ? X86_LDT_DEFAULT_BYTES : (size_t)bytecount;
+    if (!ptr || !user_buffer_range_ok(ptr, req))
+        return -EFAULT;
+    if (ldt_zero_user(ptr, req) < 0)
+        return -EFAULT;
+    return (int64_t)req;
 }
 
 int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
@@ -305,32 +413,11 @@ int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
     mm_struct_t *mm = t->mm;
 
     switch (func) {
-    case MODIFY_LDT_READ: {
-        if (bytecount == 0)
-            return 0;
-        if (!ptr)
-            return -EFAULT;
-        x86_64_ldt_t *ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt,
-                                                            __ATOMIC_ACQUIRE);
-        if (!ldt)
-            return 0;
-        uint32_t nr = __atomic_load_n(&ldt->nr_entries, __ATOMIC_ACQUIRE);
-        if (nr == 0)
-            return 0;
-        size_t avail = (size_t)nr * X86_LDT_ENTRY_SIZE;
-        size_t to_copy = bytecount < avail ? (size_t)bytecount : avail;
-        if (copy_to_user(ptr, ldt->entries, to_copy) < 0)
-            return -EFAULT;
-        return (int64_t)to_copy;
-    }
+    case MODIFY_LDT_READ:
+        return read_ldt(mm, ptr, bytecount);
 
-    case MODIFY_LDT_READ_DEFAULT: {
-        if (bytecount == 0)
-            return 0;
-        if (!ptr)
-            return -EFAULT;
-        return 0;
-    }
+    case MODIFY_LDT_READ_DEFAULT:
+        return read_default_ldt(ptr, bytecount);
 
     case MODIFY_LDT_WRITE:
     case MODIFY_LDT_WRITE2: {
@@ -347,8 +434,7 @@ int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
             return -EINVAL;
 
         uint64_t desc = encode_user_desc(&ud, oldmode);
-        int newly_attached = 0;
-        x86_64_ldt_t *ldt = ldt_get_or_alloc(mm, &newly_attached);
+        x86_64_ldt_t *ldt = ldt_get_or_alloc(mm);
         if (!ldt)
             return -ENOMEM;
 
@@ -357,24 +443,21 @@ int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
         if (need_nr > X86_LDT_ENTRIES)
             need_nr = X86_LDT_ENTRIES;
 
-        int grew = newly_attached;
         uint64_t flags = spin_lock_irqsave(&ldt->lock);
         __atomic_store_n(&ldt->entries[ud.entry_number], desc, __ATOMIC_RELEASE);
-        if (need_nr > ldt->nr_entries) {
+        if (need_nr > ldt->nr_entries)
             __atomic_store_n(&ldt->nr_entries, need_nr, __ATOMIC_RELEASE);
-            grew = 1;
-        }
-        x86_64_ldt_load_mm(mm);
+        uint64_t next_gen = __atomic_add_fetch(&g_ldt_gen_seq, 1ULL,
+                                               __ATOMIC_ACQ_REL);
+        __atomic_store_n(&ldt->gen, next_gen, __ATOMIC_RELEASE);
+        x86_64_ldt_sync_current_cpu();
         spin_unlock_irqrestore(&ldt->lock, flags);
 
 #if CONFIG_NR_CPUS > 1
-        if (grew) {
-            uint32_t active = __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE);
-            if (active & ~(1U << arch_current_cpu_id()))
-                x86_64_smp_remote_tlb_flush(active, 0, 0);
-        }
-#else
-        (void)grew;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        uint32_t active = __atomic_load_n(&mm->active_cpus, __ATOMIC_ACQUIRE);
+        if (active & ~(1U << arch_current_cpu_id()))
+            x86_64_smp_remote_tlb_flush(active, 0, 0);
 #endif
         return 0;
     }

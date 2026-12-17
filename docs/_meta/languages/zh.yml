@@ -273,6 +273,7 @@ pages:
   drivers/meta/documentation-consistency: "驱动文档范围与一致性"
   drivers/meta/v1-pc-qemu-scope: "1.0 常见 PC 与 QEMU 驱动范围"
   platforms/aarch64-efi: "通用 AArch64 EFI 平台"
+  platforms/para-family: "Para 模块化硬件家族"
   dev/test-submodule: "可选测试子仓库"
   dev/busybox-ramfs: "BusyBox 精简 RAMFS"
   dev/llvm-toolchain: "Clang / LLVM 工具链"

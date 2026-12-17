@@ -204,7 +204,7 @@ static void wait4_adapter_reap_detach(void *context, void *child)
 static void wait4_adapter_reap_release(void *context, void *child)
 {
     (void)context;
-    proc_destroy_task(child);
+    proc_destroy_detached_task(child);
     proc_put(child);
 }
 
@@ -247,7 +247,7 @@ static int wait4_adapter_park_publish(void *context)
     wait4_adapter_t *a = context;
     task_t *t = a->self;
     uint64_t plf = spin_lock_irqsave(&t->park_lock);
-    t->waiting_for_child = 1;
+    __atomic_store_n(&t->waiting_for_child, 1, __ATOMIC_RELEASE);
     a->token = proc_park_prepare_locked(PROC_WAIT_INTERRUPTIBLE, 0);
     int sig = signal_task_has_unblocked(t);
     if (sig)

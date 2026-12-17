@@ -584,170 +584,164 @@ static void leaf_session_tick(void) {
     }
 }
 
-static void leaf_on_call(const uint8_t *frame) {
-    uint32_t txid = a20_clx_get_le32(frame + A20_CLX_OFF_TXID);
-    int oneway = frame[A20_CLX_OFF_TYPE] == A20_CLX_TYPE_SEND;
-    uint32_t seq = a20_clx_get_le32(frame + A20_CLX_OFF_SEQ);
-    if (oneway) {
-        if (txid || !seq || seq == A20_CLX_CLOSE_CALLER) {
-            leaf_c.rx_drops++;
-            return;
-        }
-        txid = seq;
+typedef struct leaf_call_ctx {
+    uint32_t txid, seq, src_hash, self_hash, slot;
+    const uint8_t *payload;
+    uint16_t payload_len;
+    int oneway, reliable;
+    uint64_t origin_epoch;
+    a20_clx_window_t *window;
+} leaf_call_ctx_t;
+
+static int leaf_call_check_session(const uint8_t *frame, leaf_call_ctx_t *c) {
+    if (frame[A20_CLX_OFF_VER] != A20_CLX_SESSION_VER ||
+        leaf_peer_version < A20_CLX_SESSION_VER ||
+        !a20_clx_session_matches(c->payload, c->payload_len, c->origin_epoch, leaf_nonce) ||
+        c->seq != c->txid)
+        return -1;
+    if (!c->slot) {
+        if (c->payload_len == A20_CLX_SESSION_BYTES &&
+            a20_clx_window_test(c->window, c->txid) == A20_CLX_TX_NEW)
+            a20_clx_window_commit(c->window, c->txid);
+        if (c->payload_len == A20_CLX_SESSION_BYTES && leaf_reply_reliable &&
+            c->txid == leaf_inflight_txid && c->src_hash == leaf_inflight_src_hash &&
+            c->origin_epoch == leaf_reply_origin_epoch)
+            leaf_reply_acknowledged = 1;
+        return 1;
     }
-    uint32_t src_hash = a20_clx_get_le32(frame + A20_CLX_OFF_SRC_HASH);
+    c->payload += A20_CLX_SESSION_BYTES;
+    c->payload_len -= A20_CLX_SESSION_BYTES;
+    return 0;
+}
+
+static int leaf_call_parse_and_check(const uint8_t *frame, leaf_call_ctx_t *c) {
+    c->txid = a20_clx_get_le32(frame + A20_CLX_OFF_TXID);
+    c->oneway = frame[A20_CLX_OFF_TYPE] == A20_CLX_TYPE_SEND;
+    c->seq = a20_clx_get_le32(frame + A20_CLX_OFF_SEQ);
+    if (c->oneway) {
+        if (c->txid || !c->seq || c->seq == A20_CLX_CLOSE_CALLER) return -1;
+        c->txid = c->seq;
+    }
+    c->src_hash = a20_clx_get_le32(frame + A20_CLX_OFF_SRC_HASH);
     uint32_t dst_hash = a20_clx_get_le32(frame + A20_CLX_OFF_DST_HASH);
-    uint32_t slot = a20_clx_get_le32(frame + A20_CLX_OFF_DST_SLOT);
-    const uint8_t *payload = frame + A20_CLX_OFF_PAYLOAD;
-    uint16_t payload_len = a20_clx_get_le16(frame + A20_CLX_OFF_PAYLOAD_LEN);
-    uint32_t self_hash = a20_clx_fnv1a32(leaf_self_id);
-    int reliable =
-        !!(a20_clx_get_le16(frame + A20_CLX_OFF_FLAGS) & A20_CLX_FLAG_RELIABLE);
-    uint32_t error = 0;
-    uint64_t origin_epoch = leaf_peer_nonce;
-    a20_clx_window_t *window = &leaf_window;
-    int direct = src_hash == a20_clx_fnv1a32(leaf_peer_id);
-    leaf_origin_t *origin = direct ? NULL : leaf_origin_find(src_hash, NULL, 0);
+    c->slot = a20_clx_get_le32(frame + A20_CLX_OFF_DST_SLOT);
+    c->payload = frame + A20_CLX_OFF_PAYLOAD;
+    c->payload_len = a20_clx_get_le16(frame + A20_CLX_OFF_PAYLOAD_LEN);
+    c->self_hash = a20_clx_fnv1a32(leaf_self_id);
+    c->reliable = !!(a20_clx_get_le16(frame + A20_CLX_OFF_FLAGS) & A20_CLX_FLAG_RELIABLE);
+    c->origin_epoch = leaf_peer_nonce;
+    c->window = &leaf_window;
+    int direct = c->src_hash == a20_clx_fnv1a32(leaf_peer_id);
+    leaf_origin_t *origin = direct ? NULL : leaf_origin_find(c->src_hash, NULL, 0);
     if (!direct && origin) {
-        origin_epoch = origin->session.epoch;
-        window = &origin->window;
+        c->origin_epoch = origin->session.epoch;
+        c->window = &origin->window;
     }
-    if (oneway && (!reliable || !leaf_sink || !slot ||
-                   !((direct   ? leaf_peer_caps
-                      : origin ? origin->session.caps
-                               : 0) &
-                     A20_CLX_CAP_ONEWAY))) {
-        leaf_c.rx_drops++;
-        return;
+    uint32_t caps = direct ? leaf_peer_caps : (origin ? origin->session.caps : 0);
+    if (c->oneway && (!c->reliable || !leaf_sink || !c->slot || !(caps & A20_CLX_CAP_ONEWAY)))
+        return -1;
+    if (leaf_state != A20_MCU_LEAF_UP || dst_hash != c->self_hash ||
+        (!direct && (!c->reliable || !(leaf_peer_caps & A20_CLX_CAP_RELAY) ||
+                     !origin || !a20_cs_live(&origin->session, leaf_clock_ms(NULL)))))
+        return -1;
+    return c->reliable ? leaf_call_check_session(frame, c) : 0;
+}
+
+static int leaf_call_try_dedup(const leaf_call_ctx_t *c) {
+    if (!leaf_inflight_len || (c->reliable && timer_get_ticks() >= leaf_reply_expires))
+        return 0;
+    if (leaf_inflight_src_hash != c->src_hash || leaf_inflight_txid != c->txid ||
+        leaf_reply_oneway != c->oneway || leaf_inflight_slot != c->slot ||
+        leaf_reply_reliable != c->reliable ||
+        (c->reliable && leaf_reply_origin_epoch != c->origin_epoch))
+        return 0;
+    if (c->reliable) leaf_admission_ack(c->txid, c->src_hash);
+    leaf_output_frame(leaf_inflight_frame, leaf_inflight_len);
+    leaf_c.dedup_drops++;
+    return 1;
+}
+
+static uint32_t leaf_call_execute(const leaf_call_ctx_t *c, int sink_admitted,
+                                  uint8_t *dst, uint32_t cap, uint32_t *error) {
+    if (sink_admitted) {
+        *error = leaf_sink(leaf_sink_ctx, c->payload, c->payload_len);
+        return 0;
     }
-    if (leaf_state != A20_MCU_LEAF_UP || dst_hash != self_hash ||
-        (!direct &&
-         (!reliable || !(leaf_peer_caps & A20_CLX_CAP_RELAY) || !origin ||
-          !a20_cs_live(&origin->session, leaf_clock_ms(NULL))))) {
-        leaf_c.rx_drops++;
-        return;
+    if (c->slot == A20_DIRECTORY_SLOT)
+        return leaf_directory(c->payload, c->payload_len, dst);
+    if (c->slot == A20_MCU_LEAF_WORK_SLOT) {
+        int result = a20_work_dispatch(leaf_agent, c->payload, c->payload_len, dst, cap);
+        if (result < 0) { *error = 13; return 0; }
+        return (uint32_t)result;
     }
-    if (reliable) {
-        if (frame[A20_CLX_OFF_VER] != A20_CLX_SESSION_VER ||
-            leaf_peer_version < A20_CLX_SESSION_VER ||
-            !a20_clx_session_matches(payload, payload_len, origin_epoch,
-                                     leaf_nonce) ||
-            seq != txid) {
-            leaf_c.rx_drops++;
-            return;
-        }
-        if (!slot) {
-            if (payload_len == A20_CLX_SESSION_BYTES &&
-                a20_clx_window_test(window, txid) == A20_CLX_TX_NEW)
-                a20_clx_window_commit(window, txid);
-            if (payload_len == A20_CLX_SESSION_BYTES && leaf_reply_reliable &&
-                txid == leaf_inflight_txid &&
-                src_hash == leaf_inflight_src_hash &&
-                origin_epoch == leaf_reply_origin_epoch)
-                leaf_reply_acknowledged = 1;
-            return;
-        }
-        payload += A20_CLX_SESSION_BYTES;
-        payload_len -= A20_CLX_SESSION_BYTES;
-    }
-    if (leaf_inflight_len &&
-        (!reliable || timer_get_ticks() < leaf_reply_expires) &&
-        leaf_inflight_src_hash == src_hash && leaf_inflight_txid == txid &&
-        leaf_reply_oneway == oneway && leaf_inflight_slot == slot &&
-        leaf_reply_reliable == reliable &&
-        (!reliable || leaf_reply_origin_epoch == origin_epoch)) {
-        if (reliable)
-            leaf_admission_ack(txid, src_hash);
-        leaf_output_frame(leaf_inflight_frame, leaf_inflight_len);
-        leaf_c.dedup_drops++;
-        return;
-    }
-    int protected_reply = leaf_inflight_len && leaf_reply_reliable &&
-                          !leaf_reply_acknowledged &&
-                          timer_get_ticks() < leaf_reply_expires;
-    if (!reliable && protected_reply)
-        error = 13;
-    if (reliable) {
-        if (a20_clx_window_test(window, txid) != A20_CLX_TX_NEW)
-            error = 20; /* A20_ERR_CANCELED: old transaction, never execute. */
-        else if (protected_reply)
-            error = 13; /* A20_ERR_NO_SPACE */
-    }
-    uint8_t reply[A20_CLX_UART_MTU - A20_CLX_HDR_LEN - A20_CLX_CRC_LEN];
-    uint32_t prefix = reliable ? A20_CLX_REPLY_PREFIX : 0;
-    uint32_t reply_len = 0;
-    int sink_admitted = !error && oneway && slot == A20_MCU_LEAF_SINK_SLOT;
-    if (!error && (oneway ? slot != A20_MCU_LEAF_SINK_SLOT
-                          : slot != A20_MCU_LEAF_OP_DOT_SLOT &&
-                                slot != A20_MCU_LEAF_WORK_SLOT &&
-                                slot != A20_DIRECTORY_SLOT))
-        error = A20_CLX_WERR_NOT_FOUND;
-    if (!error) {
-        if (sink_admitted) {
-            error = leaf_sink(leaf_sink_ctx, payload, payload_len);
-        } else if (slot == A20_DIRECTORY_SLOT) {
-            reply_len = leaf_directory(payload, payload_len, reply + prefix);
-        } else if (slot == A20_MCU_LEAF_WORK_SLOT) {
-            int result =
-                a20_work_dispatch(leaf_agent, payload, payload_len,
-                                  reply + prefix, sizeof(reply) - prefix);
-            if (result < 0)
-                error = 13;
-            else
-                reply_len = (uint32_t)result;
-        } else {
-            a20_clx_operator_dot(payload, payload_len, reply + prefix,
-                                 sizeof(reply) - prefix);
-            reply_len = A20_CLX_DOT_REPLY_BYTES;
-        }
-    }
-    int n;
-    if (reliable) {
-        a20_clx_session_encode(reply, leaf_nonce, origin_epoch);
+    a20_clx_operator_dot(c->payload, c->payload_len, dst, cap);
+    return A20_CLX_DOT_REPLY_BYTES;
+}
+
+static int leaf_call_build_reply(const leaf_call_ctx_t *c, uint8_t *reply,
+                                 uint32_t reply_len, uint32_t error) {
+    if (c->reliable) {
+        a20_clx_session_encode(reply, leaf_nonce, c->origin_epoch);
         a20_clx_put_le32(reply + A20_CLX_SESSION_BYTES, error);
-        n = a20_clx_build_frame(leaf_tx_buf, sizeof(leaf_tx_buf),
-                                A20_CLX_TYPE_CALL_REPLY, A20_CLX_FLAG_RELIABLE,
-                                0, txid, self_hash, src_hash, slot, reply,
-                                prefix + reply_len);
-        if (n > 0)
-            leaf_set_reliable_seq(leaf_tx_buf, n, txid);
-    } else if (error) {
+        int n = a20_clx_build_frame(leaf_tx_buf, sizeof(leaf_tx_buf),
+                                    A20_CLX_TYPE_CALL_REPLY, A20_CLX_FLAG_RELIABLE,
+                                    0, c->txid, c->self_hash, c->src_hash, c->slot,
+                                    reply, A20_CLX_REPLY_PREFIX + reply_len);
+        if (n > 0) leaf_set_reliable_seq(leaf_tx_buf, n, c->txid);
+        return n;
+    }
+    if (error) {
         a20_clx_put_le32(reply, error);
-        a20_clx_put_le32(reply + 4, txid);
-        n = a20_clx_build_frame(leaf_tx_buf, sizeof(leaf_tx_buf),
-                                A20_CLX_TYPE_ERROR, 0, 0, txid, self_hash,
-                                src_hash, 0, reply, 8);
-    } else {
-        n = a20_clx_build_frame(leaf_tx_buf, sizeof(leaf_tx_buf),
-                                A20_CLX_TYPE_CALL_REPLY, 0, 0, txid, self_hash,
-                                src_hash, slot, reply, reply_len);
+        a20_clx_put_le32(reply + 4, c->txid);
+        return a20_clx_build_frame(leaf_tx_buf, sizeof(leaf_tx_buf),
+                                   A20_CLX_TYPE_ERROR, 0, 0, c->txid,
+                                   c->self_hash, c->src_hash, 0, reply, 8);
     }
-    if (n <= 0) {
-        leaf_c.tx_drops++;
-        return;
-    }
-    if ((!reliable && !protected_reply) ||
-        (reliable &&
-         (sink_admitted || !error || error == A20_CLX_WERR_NOT_FOUND))) {
-        leaf_inflight_store(src_hash, txid, slot, leaf_tx_buf, n);
-        leaf_reply_reliable = reliable;
-        leaf_reply_oneway = oneway;
-        leaf_reply_origin_epoch = origin_epoch;
+    return a20_clx_build_frame(leaf_tx_buf, sizeof(leaf_tx_buf),
+                               A20_CLX_TYPE_CALL_REPLY, 0, 0, c->txid,
+                               c->self_hash, c->src_hash, c->slot, reply, reply_len);
+}
+
+static void leaf_on_call(const uint8_t *frame) {
+    leaf_call_ctx_t c;
+    int rc = leaf_call_parse_and_check(frame, &c);
+    if (rc < 0) { leaf_c.rx_drops++; return; }
+    if (rc > 0 || leaf_call_try_dedup(&c)) return;
+
+    int protected_reply = leaf_inflight_len && leaf_reply_reliable &&
+                          !leaf_reply_acknowledged && timer_get_ticks() < leaf_reply_expires;
+    uint32_t error = 0;
+    if (c.reliable && a20_clx_window_test(c.window, c.txid) != A20_CLX_TX_NEW) error = 20;
+    else if (protected_reply) error = 13;
+    uint8_t reply[A20_CLX_UART_MTU - A20_CLX_HDR_LEN - A20_CLX_CRC_LEN];
+    uint32_t prefix = c.reliable ? A20_CLX_REPLY_PREFIX : 0, reply_len = 0;
+    int sink_admitted = !error && c.oneway && c.slot == A20_MCU_LEAF_SINK_SLOT;
+    int valid_slot = c.oneway ? (c.slot == A20_MCU_LEAF_SINK_SLOT)
+                              : (c.slot == A20_MCU_LEAF_OP_DOT_SLOT ||
+                                 c.slot == A20_MCU_LEAF_WORK_SLOT ||
+                                 c.slot == A20_DIRECTORY_SLOT);
+    if (!error && !valid_slot) error = A20_CLX_WERR_NOT_FOUND;
+    if (!error)
+        reply_len = leaf_call_execute(&c, sink_admitted, reply + prefix,
+                                      sizeof(reply) - prefix, &error);
+    int n = leaf_call_build_reply(&c, reply, reply_len, error);
+    if (n <= 0) { leaf_c.tx_drops++; return; }
+    int admitted = c.reliable && (sink_admitted || !error || error == A20_CLX_WERR_NOT_FOUND);
+    if ((!c.reliable && !protected_reply) || admitted) {
+        leaf_inflight_store(c.src_hash, c.txid, c.slot, leaf_tx_buf, n);
+        leaf_reply_reliable = c.reliable;
+        leaf_reply_oneway = c.oneway;
+        leaf_reply_origin_epoch = c.origin_epoch;
         leaf_reply_acknowledged = 0;
         leaf_reply_expires = timer_get_ticks() + MS_TO_TICKS(A20_CLX_RETAIN_MS);
-        if (reliable)
-            a20_clx_window_commit(window, txid);
+        if (c.reliable) a20_clx_window_commit(c.window, c.txid);
     }
-    if (reliable &&
-        (sink_admitted || !error || error == A20_CLX_WERR_NOT_FOUND))
-        leaf_admission_ack(txid, src_hash);
-    /* leaf_admission_ack uses leaf_tx_buf; the cache pins the admitted
-     * reply. Rejected requests were not ACKed and still occupy tx_buf. */
-    if (reliable &&
-        (sink_admitted || !error || error == A20_CLX_WERR_NOT_FOUND))
+    if (admitted) {
+        leaf_admission_ack(c.txid, c.src_hash);
         leaf_output_frame(leaf_inflight_frame, leaf_inflight_len);
-    else
+    } else {
         leaf_output_frame(leaf_tx_buf, n);
+    }
     leaf_c.rx_frames++;
 }
 

@@ -217,6 +217,7 @@ typedef struct elf_load_info {
     vaddr_t   interp_base;
     struct mm_seg *mmap;
     int       is_native_abi;
+    uint8_t   has_anon_virt;
     /* Borrowed path used as AT_EXECFN on the initial stack; NULL for images
      * loaded from a buffer. */
     const char *path;

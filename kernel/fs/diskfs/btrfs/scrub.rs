@@ -207,7 +207,6 @@ impl<'a> Scan<'a> {
     fn parity(&mut self, c: Chunk, rel: u64, physical: u64, len: u64, q: bool) -> Result<()> {
         let v = self.v;
         let d = &v.d;
-        let sector = d.sector as u64;
         let row = rel / STRIPE_LEN;
         let low = c.start + row * STRIPE_LEN * c.groups();
         let high = low + STRIPE_LEN * c.groups();

@@ -122,8 +122,7 @@ static uint64_t monitor_sample_locked(a20_monitor_t *m, int *alive)
         case A20_MONITOR_SYS_PAGE_FAULTS:
             return __atomic_load_n(&g_perf_sw_page_faults, __ATOMIC_RELAXED);
         case A20_MONITOR_SYS_CTX_SWITCH:
-            return __atomic_load_n(&g_perf_sw_context_switches,
-                                   __ATOMIC_RELAXED);
+            return proc_sched_total_context_switches();
         default:
             return 0;
         }

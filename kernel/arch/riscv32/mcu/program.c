@@ -84,35 +84,20 @@ static int loaded_range(const Elf32_Phdr *ph, unsigned count, uint32_t address,
     return 0;
 }
 
-/* Validate, copy and relocate.  Returns 0 or a negative errno. */
-static int load_image(const void *file, size_t size, riscv_mcu_program_t *p)
+static int validate_program_headers(const Elf32_Ehdr *header,
+                                    const Elf32_Phdr *ph, size_t size,
+                                    uint32_t *span_out, uint32_t *align_out,
+                                    uint32_t *dynamic_out,
+                                    uint32_t *dynamic_size_out)
 {
-    Elf32_Ehdr header;
-    Elf32_Phdr ph[8];
-    if (size < sizeof(header))
-        return -ENOEXEC;
-    memcpy(&header, file, sizeof(header));
-    if (memcmp(header.e_ident, "\177ELF\1\1\1", 7) || header.e_type != ET_DYN ||
-        header.e_machine != EM_RISCV || header.e_version != 1 ||
-        header.e_ehsize != sizeof(header) ||
-        header.e_phentsize != sizeof(ph[0]) || !header.e_phnum ||
-        header.e_phnum > 8 || /* bits 1..2 are the float ABI; bit 0 (RVC) is fine */
-        (header.e_flags & 0x6U) != 0 ||
-        header.e_entry >= PROGRAM_MAX ||
-        !within(0, size, header.e_phoff, header.e_phnum * sizeof(ph[0])))
-        return -ENOEXEC;
-    memcpy(ph, (const uint8_t *)file + header.e_phoff,
-           header.e_phnum * sizeof(ph[0]));
-
     uint32_t span = 0, align = 8, dynamic = 0, dynamic_size = 0;
     unsigned loads = 0;
-    for (unsigned i = 0; i < header.e_phnum; i++) {
-        Elf32_Phdr *s = &ph[i];
+    for (unsigned i = 0; i < header->e_phnum; i++) {
+        const Elf32_Phdr *s = &ph[i];
         if (s->p_type == PT_INTERP || s->p_type == PT_TLS)
             return -ENOEXEC;
         if (s->p_type == PT_DYNAMIC) {
-            if (dynamic_size || !s->p_filesz ||
-                s->p_filesz % sizeof(Elf32_Dyn))
+            if (dynamic_size || !s->p_filesz || s->p_filesz % sizeof(Elf32_Dyn))
                 return -ENOEXEC;
             dynamic = s->p_vaddr;
             dynamic_size = s->p_filesz;
@@ -140,9 +125,90 @@ static int load_image(const void *file, size_t size, riscv_mcu_program_t *p)
             align = s->p_align;
     }
     if (!loads || !dynamic_size ||
-        !loaded_range(ph, header.e_phnum, header.e_entry, 2, PF_X) ||
-        !loaded_range(ph, header.e_phnum, dynamic, dynamic_size, PF_R))
+        !loaded_range(ph, header->e_phnum, header->e_entry, 2, PF_X) ||
+        !loaded_range(ph, header->e_phnum, dynamic, dynamic_size, PF_R))
         return -ENOEXEC;
+    *span_out = span;
+    *align_out = align;
+    *dynamic_out = dynamic;
+    *dynamic_size_out = dynamic_size;
+    return 0;
+}
+
+static int apply_dynamic_relocations(const Elf32_Ehdr *header,
+                                     const Elf32_Phdr *ph,
+                                     riscv_mcu_program_t *p, uint32_t dynamic,
+                                     uint32_t dynamic_size)
+{
+    uint32_t rela = 0, rela_size = 0, rela_ent = 12;
+    int terminated = 0;
+    for (unsigned off = 0; off < dynamic_size; off += sizeof(Elf32_Dyn)) {
+        Elf32_Dyn d;
+        memcpy(&d, (void *)(p->owner->image + dynamic + off), sizeof(d));
+        if (d.d_tag == 0) { /* DT_NULL */
+            terminated = 1;
+            break;
+        }
+        switch (d.d_tag) {
+        case 7: rela = d.d_un; break;       /* DT_RELA */
+        case 8: rela_size = d.d_un; break;  /* DT_RELASZ */
+        case 9: rela_ent = d.d_un; break;   /* DT_RELAENT */
+        case 1: case 2: case 23:            /* DT_NEEDED / DT_PLTRELSZ / DT_JMPREL */
+            return -ENOEXEC;
+        default: break;
+        }
+    }
+    if (!terminated ||
+        (rela_size && (rela_ent != sizeof(Elf32_Rela) ||
+                       rela_size % sizeof(Elf32_Rela) || rela_size > 16384 ||
+                       !loaded_range(ph, header->e_phnum, rela, rela_size, PF_R))))
+        return -ENOEXEC;
+
+    /* Two passes: validate the whole table before touching memory, so a bad
+     * entry cannot leave the image half-relocated. */
+    for (unsigned pass = 0; pass < 2; pass++)
+        for (unsigned off = 0; off < rela_size; off += sizeof(Elf32_Rela)) {
+            Elf32_Rela r;
+            memcpy(&r, (void *)(p->owner->image + rela + off), sizeof(r));
+            if ((r.r_info & 0xffU) != R_RISCV_RELATIVE ||
+                !loaded_range(ph, header->e_phnum, r.r_offset, 4, PF_W))
+                return -ENOEXEC;
+            if (!pass) {
+                if (r.r_addend < 0 || (uint32_t)r.r_addend >= p->owner->image_size)
+                    return -ENOEXEC;
+            } else {
+                uint32_t value = (uint32_t)p->owner->image + (uint32_t)r.r_addend;
+                memcpy((void *)(p->owner->image + r.r_offset), &value, 4);
+            }
+        }
+    return 0;
+}
+
+/* Validate, copy and relocate.  Returns 0 or a negative errno. */
+static int load_image(const void *file, size_t size, riscv_mcu_program_t *p)
+{
+    Elf32_Ehdr header;
+    Elf32_Phdr ph[8];
+    if (size < sizeof(header))
+        return -ENOEXEC;
+    memcpy(&header, file, sizeof(header));
+    if (memcmp(header.e_ident, "\177ELF\1\1\1", 7) || header.e_type != ET_DYN ||
+        header.e_machine != EM_RISCV || header.e_version != 1 ||
+        header.e_ehsize != sizeof(header) ||
+        header.e_phentsize != sizeof(ph[0]) || !header.e_phnum ||
+        header.e_phnum > 8 || /* bits 1..2 are the float ABI; bit 0 (RVC) is fine */
+        (header.e_flags & 0x6U) != 0 ||
+        header.e_entry >= PROGRAM_MAX ||
+        !within(0, size, header.e_phoff, header.e_phnum * sizeof(ph[0])))
+        return -ENOEXEC;
+    memcpy(ph, (const uint8_t *)file + header.e_phoff,
+           header.e_phnum * sizeof(ph[0]));
+
+    uint32_t span = 0, align = 8, dynamic = 0, dynamic_size = 0;
+    int rc = validate_program_headers(&header, ph, size, &span, &align,
+                                      &dynamic, &dynamic_size);
+    if (rc)
+        return rc;
 
     p->owner->allocation = kcalloc(1, span + align - 1);
     if (!p->owner->allocation)
@@ -156,67 +222,16 @@ static int load_image(const void *file, size_t size, riscv_mcu_program_t *p)
                 unsigned index = p->owner->executable_count++;
                 if (index >= 8)
                     return -ENOEXEC;
-                p->owner->executable_base[index] =
-                    p->owner->image + ph[i].p_vaddr;
+                p->owner->executable_base[index] = p->owner->image + ph[i].p_vaddr;
                 p->owner->executable_size[index] = ph[i].p_memsz;
             }
             memcpy((void *)(p->owner->image + ph[i].p_vaddr),
                    (const uint8_t *)file + ph[i].p_offset, ph[i].p_filesz);
         }
 
-    uint32_t rela = 0, rela_size = 0, rela_ent = 12;
-    int terminated = 0;
-    for (unsigned off = 0; off < dynamic_size; off += sizeof(Elf32_Dyn)) {
-        Elf32_Dyn d;
-        memcpy(&d, (void *)(p->owner->image + dynamic + off), sizeof(d));
-        if (d.d_tag == 0) { /* DT_NULL */
-            terminated = 1;
-            break;
-        }
-        switch (d.d_tag) {
-        case 7:  /* DT_RELA */
-            rela = d.d_un;
-            break;
-        case 8: /* DT_RELASZ */
-            rela_size = d.d_un;
-            break;
-        case 9: /* DT_RELAENT */
-            rela_ent = d.d_un;
-            break;
-        case 1:  /* DT_NEEDED */
-        case 2:  /* DT_PLTRELSZ (unexpected without PLT relocations) */
-        case 23: /* DT_JMPREL */
-            return -ENOEXEC;
-        default:
-            break;
-        }
-    }
-    if (!terminated ||
-        (rela_size && (rela_ent != sizeof(Elf32_Rela) ||
-                       rela_size % sizeof(Elf32_Rela) || rela_size > 16384 ||
-                       !loaded_range(ph, header.e_phnum, rela, rela_size,
-                                     PF_R))))
-        return -ENOEXEC;
-
-    /* Two passes: validate the whole table before touching memory, so a bad
-     * entry cannot leave the image half-relocated. */
-    for (unsigned pass = 0; pass < 2; pass++)
-        for (unsigned off = 0; off < rela_size; off += sizeof(Elf32_Rela)) {
-            Elf32_Rela r;
-            memcpy(&r, (void *)(p->owner->image + rela + off), sizeof(r));
-            if ((r.r_info & 0xffU) != R_RISCV_RELATIVE ||
-                !loaded_range(ph, header.e_phnum, r.r_offset, 4, PF_W))
-                return -ENOEXEC;
-            if (!pass) {
-                if (r.r_addend < 0 ||
-                    (uint32_t)r.r_addend >= p->owner->image_size)
-                    return -ENOEXEC;
-            } else {
-                uint32_t value =
-                    (uint32_t)p->owner->image + (uint32_t)r.r_addend;
-                memcpy((void *)(p->owner->image + r.r_offset), &value, 4);
-            }
-        }
+    rc = apply_dynamic_relocations(&header, ph, p, dynamic, dynamic_size);
+    if (rc)
+        return rc;
 
     p->entry = p->owner->image + header.e_entry;
     arch_fence_i();

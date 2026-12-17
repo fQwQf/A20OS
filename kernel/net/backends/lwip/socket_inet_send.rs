@@ -18,6 +18,7 @@
 //! mapping.
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr;
 
 const AF_INET6: i32 = 10;
@@ -196,6 +197,103 @@ pub unsafe extern "C" fn a20_net_inet_send_udp_control(
 ) -> i32 {
     send_udp(s, buf, len, flags, addr, addrlen, max_queue, control)
 }
+unsafe fn send_udp_local(
+    s: *mut c_void, local_dst: *mut c_void, buf: *const c_void, len: usize,
+    src_local: *const u8, src_len: usize, has_dst_addr: bool,
+    max_queue: i32, dontwait: i32, send_timeout: u64,
+) -> i32 {
+    let mut pair = SendPair::zero();
+    a20_net_inet_send_lock2(s, local_dst, &mut pair);
+    if a20_net_inet_send_is_live(local_dst) == 0 {
+        a20_net_inet_send_unlock2(&mut pair);
+        a20_net_inet_send_free(local_dst);
+        return if has_dst_addr { -ECONNREFUSED } else { -EDESTADDRREQ };
+    }
+    if *view_of(local_dst).rx_count >= max_queue && dontwait == 0 {
+        a20_net_inet_send_unlock2(&mut pair);
+        let br = a20_net_inet_send_enqueue_blocking(s, local_dst, buf, len,
+                                                    src_local, src_len,
+                                                    dontwait, send_timeout);
+        a20_net_inet_send_free(local_dst);
+        return br;
+    }
+    let rr = a20_net_inet_send_enqueue_locked(local_dst, buf, len, src_local, src_len);
+    let mut wake_q = MaybeUninit::<WakeQ>::uninit();
+    a20_net_inet_send_wakeq_init(wake_q.as_mut_ptr() as *mut c_void);
+    if rr >= 0 {
+        a20_net_inet_send_collect_read(local_dst, wake_q.as_mut_ptr() as *mut c_void);
+    }
+    a20_net_inet_send_unlock2(&mut pair);
+    a20_net_inet_send_wakeq_flush(wake_q.as_mut_ptr() as *mut c_void);
+    a20_net_inet_send_free(local_dst);
+    rr
+}
+
+unsafe fn send_stack_datagram(
+    s: *mut c_void, pcb_slot: *mut *mut c_void, kind: i32,
+    buf: *const c_void, len: usize, addr: *const c_void, addrlen: usize,
+    control: Option<DatagramControl>,
+) -> i32 {
+    let p = a20_net_inet_send_pbuf_alloc(len);
+    if p.is_null() {
+        return -ENOMEM;
+    }
+    a20_net_inet_send_pbuf_take(p, buf, len);
+
+    let mut ip = IpBuf::new();
+    let mut port: u16 = 0;
+    if !addr.is_null() {
+        let port_out = if kind == SHARED_UDP { &mut port as *mut u16 } else { ptr::null_mut() };
+        let r = a20_net_inet_send_sockaddr_to_ip(addr, addrlen, ip.as_mut_ptr(), port_out);
+        if r < 0 {
+            a20_net_inet_send_pbuf_free(p);
+            return r;
+        }
+    }
+
+    let mut opts = OptsBuf::new();
+    let lwip_flags = a20_net_inet_send_ip_lane_lock(s, opts.as_mut_ptr());
+    let pcb = *pcb_slot;
+    if pcb.is_null() {
+        a20_net_inet_send_lane_unlock(lwip_flags);
+        a20_net_inet_send_pbuf_free(p);
+        return -ENOTSOCK;
+    }
+    let shared = a20_net_inet_send_shared_lock(kind, pcb);
+    a20_net_inet_send_ip_opts_apply(s, opts.as_mut_ptr());
+    let dispatched = if kind == SHARED_UDP {
+        if let Some(c) = control {
+            let dest = if addr.is_null() { ptr::null() } else { ip.as_mut_ptr().cast_const() };
+            Some(a20_net_inet_send_udp_control_packet(pcb, p, dest, port, c.ifindex, c.source_v4))
+        } else if !addr.is_null() {
+            Some(a20_net_inet_send_udp_sendto(pcb, p, ip.as_mut_ptr(), port))
+        } else if a20_net_inet_send_udp_connected(pcb) != 0 {
+            Some(a20_net_inet_send_udp_send(pcb, p))
+        } else {
+            None
+        }
+    } else if !addr.is_null() {
+        Some(a20_net_inet_send_raw_sendto(pcb, p, ip.as_mut_ptr()))
+    } else if a20_net_inet_send_raw_connected(pcb) != 0 {
+        Some(a20_net_inet_send_raw_send(pcb, p))
+    } else {
+        None
+    };
+    let Some(e) = dispatched else {
+        a20_net_inet_send_shared_unlock(kind, pcb, shared);
+        a20_net_inet_send_lane_unlock(lwip_flags);
+        a20_net_inet_send_pbuf_free(p);
+        return -EDESTADDRREQ;
+    };
+    /* The lwIP raw API retains the caller's pbuf on success and error; release
+     * only this side's ownership. */
+    a20_net_inet_send_pbuf_free(p);
+    a20_net_inet_send_poll_locked();
+    a20_net_inet_send_shared_unlock(kind, pcb, shared);
+    a20_net_inet_send_lane_unlock(lwip_flags);
+    if e == 0 { len as i32 } else if control.is_some() { e } else { -EIO }
+}
+
 unsafe fn send_udp(
     s: *mut c_void, buf: *const c_void, len: usize, flags: i32,
     addr: *const c_void, addrlen: usize, max_queue: i32,
@@ -203,14 +301,9 @@ unsafe fn send_udp(
 ) -> i32 {
     let control = if control.is_null() { None } else { Some(ptr::read(control)) };
     /* Physical-domain UDP must use backend address/interface demultiplexing.
-     * A port-only shortcut previously intercepted external DNS forwards and
-     * fed them back into a local port 53 socket. Only isolated namespaces,
-     * which currently expose software loopback, use frontend delivery. */
+     * Only isolated namespaces, which expose software loopback, use frontend delivery. */
     let software_delivery = control.is_none() && a20_net_inet_send_ns_initial(s) == 0;
     let v = view_of(s);
-    /* The one datagram this socket will hand on is the only send-side buffer a
-     * datagram socket has, and the number that rejects it is the number
-     * getsockopt reports. */
     if len > a20_net_inet_send_buf_in_force(s) as usize {
         return -EMSGSIZE;
     }
@@ -225,13 +318,12 @@ unsafe fn send_udp(
         if result < 0 { return result; }
     }
 
-    /* The destination is resolved first, with no lock held, because the table
-     * scan walks one bucket at a time and returns a reference. */
-    let mut src_local = [0u8; 128];
+    /* Resolve destination with no lock held; table scan walks one bucket at a time. */
+    let mut src_local = MaybeUninit::<[u8; 128]>::uninit();
+    let mut peer_copy = MaybeUninit::<[u8; 128]>::uninit();
     let src_len;
     let mut dst_addr: *const u8 = addr as *const u8;
     let mut dst_len = addrlen;
-    let mut peer_copy = [0u8; 128];
     let dontwait;
     let send_timeout;
     let had_peer;
@@ -245,23 +337,23 @@ unsafe fn send_udp(
         }
         if dst_addr.is_null() && *v.connected != 0 {
             dst_len = *v.peer_len;
-            ptr::copy_nonoverlapping(v.peer_addr, peer_copy.as_mut_ptr(), dst_len);
-            dst_addr = peer_copy.as_ptr();
+            let dst_ptr = peer_copy.as_mut_ptr() as *mut u8;
+            ptr::copy_nonoverlapping(v.peer_addr, dst_ptr, dst_len);
+            dst_addr = dst_ptr;
         }
         src_len = *v.local_len;
-        ptr::copy_nonoverlapping(v.local, src_local.as_mut_ptr(), src_len);
+        ptr::copy_nonoverlapping(v.local, src_local.as_mut_ptr() as *mut u8, src_len);
         let peer = *v.peer;
         had_peer = !peer.is_null();
         if software_delivery && had_peer && a20_net_inet_send_is_live(peer) != 0 {
             a20_net_inet_send_ref(peer);
             local_dst = peer;
         }
-        dontwait = if *v.nonblock != 0 || (flags & MSG_DONTWAIT) != 0 { 1 } else { 0 };
+        dontwait = i32::from(*v.nonblock != 0 || (flags & MSG_DONTWAIT) != 0);
         send_timeout = *v.send_timeout_ticks;
         a20_net_inet_send_unlock(s, sf);
     }
     if software_delivery && local_dst.is_null() && had_peer {
-        /* The back-pointer is stale: drop it and fall back to a lookup. */
         let mut sf = 0u64;
         a20_net_inet_send_lock(s, &mut sf);
         if !(*v.peer).is_null() {
@@ -270,99 +362,23 @@ unsafe fn send_udp(
         a20_net_inet_send_unlock(s, sf);
     }
     if software_delivery && local_dst.is_null() && !dst_addr.is_null() {
-        local_dst = a20_net_inet_send_find_udp_dst(s, dst_addr as *const c_void,
-                                                   dst_len);
+        local_dst = a20_net_inet_send_find_udp_dst(s, dst_addr as *const c_void, dst_len);
     }
-    let ns_result = a20_net_inet_send_namespace_target(s, dst_addr as *const c_void,
-                                                       dst_len);
+    let ns_result = a20_net_inet_send_namespace_target(s, dst_addr as *const c_void, dst_len);
     if ns_result < 0 {
         a20_net_inet_send_free(local_dst);
         return ns_result;
     }
-
     if !local_dst.is_null() {
-        let mut pair = SendPair::zero();
-        a20_net_inet_send_lock2(s, local_dst, &mut pair);
-        if a20_net_inet_send_is_live(local_dst) == 0 {
-            a20_net_inet_send_unlock2(&mut pair);
-            a20_net_inet_send_free(local_dst);
-            return if !dst_addr.is_null() { -ECONNREFUSED } else { -EDESTADDRREQ };
-        }
-        if *view_of(local_dst).rx_count >= max_queue && dontwait == 0 {
-            a20_net_inet_send_unlock2(&mut pair);
-            let br = a20_net_inet_send_enqueue_blocking(s, local_dst, buf, len,
-                                                        src_local.as_ptr(), src_len,
-                                                        dontwait, send_timeout);
-            a20_net_inet_send_free(local_dst);
-            return br;
-        }
-        let rr = a20_net_inet_send_enqueue_locked(local_dst, buf, len,
-                                                  src_local.as_ptr(), src_len);
-        let mut wake_q = WakeQ::new();
-        a20_net_inet_send_wakeq_init(wake_q.as_mut_ptr());
-        if rr >= 0 {
-            a20_net_inet_send_collect_read(local_dst, wake_q.as_mut_ptr());
-        }
-        a20_net_inet_send_unlock2(&mut pair);
-        a20_net_inet_send_wakeq_flush(wake_q.as_mut_ptr());
-        a20_net_inet_send_free(local_dst);
-        return rr;
+        return send_udp_local(
+            s, local_dst, buf, len, src_local.as_ptr() as *const u8, src_len,
+            !dst_addr.is_null(), max_queue, dontwait, send_timeout,
+        );
     }
-
     if a20_net_inet_send_ns_initial(s) == 0 {
         return if !dst_addr.is_null() { -ECONNREFUSED } else { -EDESTADDRREQ };
     }
-
-    let p = a20_net_inet_send_pbuf_alloc(len);
-    if p.is_null() {
-        return -ENOMEM;
-    }
-    a20_net_inet_send_pbuf_take(p, buf, len);
-
-    let mut ip = IpBuf::new();
-    let mut port: u16 = 0;
-    if !addr.is_null() {
-        let r = a20_net_inet_send_sockaddr_to_ip(addr, addrlen, ip.as_mut_ptr(),
-                                                 &mut port);
-        if r < 0 {
-            a20_net_inet_send_pbuf_free(p);
-            return r;
-        }
-    }
-
-    let mut opts = OptsBuf::new();
-    let lwip_flags = a20_net_inet_send_ip_lane_lock(s, opts.as_mut_ptr());
-    let pcb = *v.udp;
-    if pcb.is_null() {
-        a20_net_inet_send_lane_unlock(lwip_flags);
-        a20_net_inet_send_pbuf_free(p);
-        return -ENOTSOCK;
-    }
-    let shared = a20_net_inet_send_shared_lock(SHARED_UDP, pcb);
-    a20_net_inet_send_ip_opts_apply(s, opts.as_mut_ptr());
-    let e: i32;
-    if let Some(c) = control {
-        let destination = if addr.is_null() { ptr::null() } else { ip.as_mut_ptr().cast_const() };
-        e = a20_net_inet_send_udp_control_packet(
-            pcb, p, destination, port, c.ifindex, c.source_v4,
-        );
-    } else if !addr.is_null() {
-        e = a20_net_inet_send_udp_sendto(pcb, p, ip.as_mut_ptr(), port);
-    } else if a20_net_inet_send_udp_connected(pcb) != 0 {
-        e = a20_net_inet_send_udp_send(pcb, p);
-    } else {
-        a20_net_inet_send_shared_unlock(SHARED_UDP, pcb, shared);
-        a20_net_inet_send_lane_unlock(lwip_flags);
-        a20_net_inet_send_pbuf_free(p);
-        return -EDESTADDRREQ;
-    }
-    /* The lwIP raw API retains the caller's pbuf on success and error; release
-     * only this side's ownership. */
-    a20_net_inet_send_pbuf_free(p);
-    a20_net_inet_send_poll_locked();
-    a20_net_inet_send_shared_unlock(SHARED_UDP, pcb, shared);
-    a20_net_inet_send_lane_unlock(lwip_flags);
-    if e == 0 { len as i32 } else if control.is_some() { e } else { -EIO }
+    send_stack_datagram(s, v.udp, SHARED_UDP, buf, len, addr, addrlen, control)
 }
 
 /// The raw send transaction.
@@ -374,54 +390,10 @@ pub unsafe extern "C" fn a20_net_inet_send_raw(s: *mut c_void, buf: *const c_voi
     if a20_net_inet_send_ns_initial(s) == 0 {
         return -ENETUNREACH;
     }
-    /* Checked before the pbuf is allocated: the allocation is sized by len, and
-     * a request the socket has already said it will not send should not fail for
-     * want of memory instead. */
     if len > a20_net_inet_send_buf_in_force(s) as usize {
         return -EMSGSIZE;
     }
-    let p = a20_net_inet_send_pbuf_alloc(len);
-    if p.is_null() {
-        return -ENOMEM;
-    }
-    a20_net_inet_send_pbuf_take(p, buf, len);
-
-    let mut ip = IpBuf::new();
-    if !addr.is_null() {
-        let r = a20_net_inet_send_sockaddr_to_ip(addr, addrlen, ip.as_mut_ptr(),
-                                                 ptr::null_mut());
-        if r < 0 {
-            a20_net_inet_send_pbuf_free(p);
-            return r;
-        }
-    }
-
-    let mut opts = OptsBuf::new();
-    let lwip_flags = a20_net_inet_send_ip_lane_lock(s, opts.as_mut_ptr());
-    let pcb = *v.raw;
-    if pcb.is_null() {
-        a20_net_inet_send_lane_unlock(lwip_flags);
-        a20_net_inet_send_pbuf_free(p);
-        return -ENOTSOCK;
-    }
-    let shared = a20_net_inet_send_shared_lock(SHARED_RAW, pcb);
-    a20_net_inet_send_ip_opts_apply(s, opts.as_mut_ptr());
-    let e: i32;
-    if !addr.is_null() {
-        e = a20_net_inet_send_raw_sendto(pcb, p, ip.as_mut_ptr());
-    } else if a20_net_inet_send_raw_connected(pcb) != 0 {
-        e = a20_net_inet_send_raw_send(pcb, p);
-    } else {
-        a20_net_inet_send_shared_unlock(SHARED_RAW, pcb, shared);
-        a20_net_inet_send_lane_unlock(lwip_flags);
-        a20_net_inet_send_pbuf_free(p);
-        return -EDESTADDRREQ;
-    }
-    a20_net_inet_send_pbuf_free(p);
-    a20_net_inet_send_poll_locked();
-    a20_net_inet_send_shared_unlock(SHARED_RAW, pcb, shared);
-    a20_net_inet_send_lane_unlock(lwip_flags);
-    if e == 0 { len as i32 } else { -EIO }
+    send_stack_datagram(s, v.raw, SHARED_RAW, buf, len, addr, addrlen, None)
 }
 
 const ENETUNREACH: i32 = 101;
@@ -430,16 +402,6 @@ const ENETUNREACH: i32 = 101;
 /// the caller's, this is only a scratch buffer it initializes and flushes.
 #[repr(C, align(16))]
 struct WakeQ([u8; 2048]);
-
-impl WakeQ {
-    fn new() -> WakeQ {
-        WakeQ([0u8; 2048])
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut c_void {
-        self.0.as_mut_ptr() as *mut c_void
-    }
-}
 
 #[cfg(test)]
 #[allow(static_mut_refs)]
@@ -489,41 +451,61 @@ mod tests {
         }
     }
 
+    struct TestState {
+        peer: *mut Sock,
+        buf_force: u32,
+        port: u16,
+        bind_v4: i32,
+        bind_v6: i32,
+        bind_rc: i32,
+        refs: i32,
+        frees: i32,
+        finds: i32,
+        ns_target: i32,
+        ns_initial: i32,
+        enq_locked: i32,
+        enq_blocking: i32,
+        enq_rc: i32,
+        collect: i32,
+        pbuf_alloc: i32,
+        pbuf_free: i32,
+        take: i32,
+        sockaddr_rc: i32,
+        lane_lock: i32,
+        lane_unlock: i32,
+        opts_apply: i32,
+        shared_lock: i32,
+        shared_unlock: i32,
+        send_rc: i32,
+        sendto_calls: i32,
+        connected_flag: i32,
+        send_calls: i32,
+        control_calls: i32,
+        control_ifindex: u32,
+        control_source: u32,
+        poll: i32,
+        trace: [u8; 32],
+        trace_n: usize,
+    }
+
+    impl TestState {
+        const fn new() -> Self {
+            Self {
+                peer: ptr::null_mut(), buf_force: 65535, port: 40000,
+                bind_v4: 0, bind_v6: 0, bind_rc: 0, refs: 0, frees: 0, finds: 0,
+                ns_target: 0, ns_initial: 1, enq_locked: 0, enq_blocking: 0,
+                enq_rc: 0, collect: 0, pbuf_alloc: 0, pbuf_free: 0, take: 0,
+                sockaddr_rc: 0, lane_lock: 0, lane_unlock: 0, opts_apply: 0,
+                shared_lock: 0, shared_unlock: 0, send_rc: 0, sendto_calls: 0,
+                connected_flag: 0, send_calls: 0, control_calls: 0,
+                control_ifindex: 0, control_source: 0, poll: 0,
+                trace: [0; 32], trace_n: 0,
+            }
+        }
+    }
+
     static mut S_SRC: Sock = Sock::new();
-    static mut T_PEER: *mut Sock = ptr::null_mut();
-    static mut T_BUF_FORCE: u32 = 65535;
-    static mut T_PORT: u16 = 40000;
-    static mut T_BIND_V4: i32 = 0;
-    static mut T_BIND_V6: i32 = 0;
-    static mut T_BIND_RC: i32 = 0;
-    static mut T_REF: i32 = 0;
-    static mut T_FREE: i32 = 0;
-    static mut T_FIND: i32 = 0;
-    static mut T_NS_TARGET: i32 = 0;
-    static mut T_NS_INITIAL: i32 = 1;
-    static mut T_ENQ_LOCKED: i32 = 0;
-    static mut T_ENQ_BLOCKING: i32 = 0;
-    static mut T_ENQ_RC: i32 = 0;
-    static mut T_COLLECT: i32 = 0;
-    static mut T_PBUF_ALLOC: i32 = 0;
-    static mut T_PBUF_FREE: i32 = 0;
-    static mut T_TAKE: i32 = 0;
-    static mut T_SOCKADDR_RC: i32 = 0;
-    static mut T_LANE_LOCK: i32 = 0;
-    static mut T_LANE_UNLOCK: i32 = 0;
-    static mut T_OPTS_APPLY: i32 = 0;
-    static mut T_SHARED_LOCK: i32 = 0;
-    static mut T_SHARED_UNLOCK: i32 = 0;
-    static mut T_SEND_RC: i32 = 0;
-    static mut T_SENDTO_CALLS: i32 = 0;
-    static mut T_CONNECTED_FLAG: i32 = 0;
-    static mut T_SEND_CALLS: i32 = 0;
-    static mut T_CONTROL_CALLS: i32 = 0;
-    static mut T_CONTROL_IFINDEX: u32 = 0;
-    static mut T_CONTROL_SOURCE: u32 = 0;
-    static mut T_POLL: i32 = 0;
-    static mut T_TRACE: [u8; 32] = [0; 32];
-    static mut T_TRACE_N: usize = 0;
+    static mut T: TestState = TestState::new();
 
     static T_SERIAL: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
@@ -544,48 +526,15 @@ mod tests {
     }
 
     unsafe fn trace(tag: u8) {
-        if T_TRACE_N < T_TRACE.len() {
-            T_TRACE[T_TRACE_N] = tag;
-            T_TRACE_N += 1;
+        if T.trace_n < T.trace.len() {
+            T.trace[T.trace_n] = tag;
+            T.trace_n += 1;
         }
     }
 
     unsafe fn reset() {
         S_SRC = Sock::new();
-        T_PEER = ptr::null_mut();
-        T_BUF_FORCE = 65535;
-        T_PORT = 40000;
-        T_BIND_V4 = 0;
-        T_BIND_V6 = 0;
-        T_BIND_RC = 0;
-        T_REF = 0;
-        T_FREE = 0;
-        T_FIND = 0;
-        T_NS_TARGET = 0;
-        T_NS_INITIAL = 1;
-        T_ENQ_LOCKED = 0;
-        T_ENQ_BLOCKING = 0;
-        T_ENQ_RC = 0;
-        T_COLLECT = 0;
-        T_PBUF_ALLOC = 0;
-        T_PBUF_FREE = 0;
-        T_TAKE = 0;
-        T_SOCKADDR_RC = 0;
-        T_LANE_LOCK = 0;
-        T_LANE_UNLOCK = 0;
-        T_OPTS_APPLY = 0;
-        T_SHARED_LOCK = 0;
-        T_SHARED_UNLOCK = 0;
-        T_SEND_RC = 0;
-        T_SENDTO_CALLS = 0;
-        T_SEND_CALLS = 0;
-        T_CONTROL_CALLS = 0;
-        T_CONTROL_IFINDEX = 0;
-        T_CONTROL_SOURCE = 0;
-        T_CONNECTED_FLAG = 0;
-        T_POLL = 0;
-        T_TRACE = [0; 32];
-        T_TRACE_N = 0;
+        T = TestState::new();
     }
 
     #[no_mangle]
@@ -629,196 +578,111 @@ mod tests {
         (*(s as *const Sock)).live
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_ref(_s: *mut c_void) {
-        T_REF += 1;
-    }
+    unsafe extern "C" fn a20_net_inet_send_ref(_s: *mut c_void) { T.refs += 1; }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_free(_s: *mut c_void) {
-        T_FREE += 1;
-    }
+    unsafe extern "C" fn a20_net_inet_send_free(_s: *mut c_void) { T.frees += 1; }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_buf_in_force(_s: *mut c_void) -> u32 {
-        T_BUF_FORCE
-    }
+    unsafe extern "C" fn a20_net_inet_send_buf_in_force(_s: *mut c_void) -> u32 { T.buf_force }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_ephemeral_port() -> u16 {
-        T_PORT
-    }
+    unsafe extern "C" fn a20_net_inet_send_ephemeral_port() -> u16 { T.port }
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_bind_v4(s: *mut c_void, port: u16) -> i32 {
-        assert_eq!(port, T_PORT);
-        T_BIND_V4 += 1;
-        if T_BIND_RC < 0 { return T_BIND_RC; }
+        assert_eq!(port, T.port);
+        T.bind_v4 += 1;
+        if T.bind_rc < 0 { return T.bind_rc; }
         (*(s as *mut Sock)).bound = 1;
         0
     }
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_bind_v6(s: *mut c_void, port: u16) -> i32 {
-        assert_eq!(port, T_PORT);
-        T_BIND_V6 += 1;
-        if T_BIND_RC < 0 { return T_BIND_RC; }
+        assert_eq!(port, T.port);
+        T.bind_v6 += 1;
+        if T.bind_rc < 0 { return T.bind_rc; }
         (*(s as *mut Sock)).bound = 1;
         0
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_find_udp_dst(_s: *mut c_void,
-                                                        _a: *const c_void,
-                                                        _l: usize) -> *mut c_void {
-        T_FIND += 1;
-        T_PEER as *mut c_void
+    unsafe extern "C" fn a20_net_inet_send_find_udp_dst(_s: *mut c_void, _a: *const c_void, _l: usize) -> *mut c_void {
+        T.finds += 1;
+        T.peer as *mut c_void
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_namespace_target(_s: *mut c_void,
-                                                            _a: *const c_void,
-                                                            _l: usize) -> i32 {
-        T_NS_TARGET
+    unsafe extern "C" fn a20_net_inet_send_namespace_target(_s: *mut c_void, _a: *const c_void, _l: usize) -> i32 { T.ns_target }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_inet_send_ns_initial(_s: *mut c_void) -> i32 { T.ns_initial }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_inet_send_enqueue_locked(_d: *mut c_void, _b: *const c_void, _l: usize, _sl: *const u8, _sln: usize) -> i32 {
+        T.enq_locked += 1; trace(b'L'); T.enq_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_ns_initial(_s: *mut c_void) -> i32 {
-        T_NS_INITIAL
+    unsafe extern "C" fn a20_net_inet_send_enqueue_blocking(_s: *mut c_void, _d: *mut c_void, _b: *const c_void, _l: usize, _sl: *const u8, _sln: usize, _dw: i32, _t: u64) -> i32 {
+        T.enq_blocking += 1; trace(b'B'); T.enq_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_enqueue_locked(_d: *mut c_void,
-                                                          _b: *const c_void,
-                                                          _l: usize,
-                                                          _sl: *const u8,
-                                                          _sln: usize) -> i32 {
-        T_ENQ_LOCKED += 1;
-        trace(b'L');
-        T_ENQ_RC
-    }
-    #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_enqueue_blocking(_s: *mut c_void,
-                                                            _d: *mut c_void,
-                                                            _b: *const c_void,
-                                                            _l: usize,
-                                                            _sl: *const u8,
-                                                            _sln: usize,
-                                                            _dw: i32,
-                                                            _t: u64) -> i32 {
-        T_ENQ_BLOCKING += 1;
-        trace(b'B');
-        T_ENQ_RC
-    }
-    #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_collect_read(_d: *mut c_void,
-                                                        _w: *mut c_void) {
-        T_COLLECT += 1;
-    }
+    unsafe extern "C" fn a20_net_inet_send_collect_read(_d: *mut c_void, _w: *mut c_void) { T.collect += 1; }
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_wakeq_init(_w: *mut c_void) {}
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_wakeq_flush(_w: *mut c_void) {}
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_pbuf_alloc(_len: usize) -> *mut c_void {
-        T_PBUF_ALLOC += 1;
-        8usize as *mut c_void
+        T.pbuf_alloc += 1; 8usize as *mut c_void
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_pbuf_take(_p: *mut c_void,
-                                                     _b: *const c_void, _l: usize) {
-        T_TAKE += 1;
-    }
+    unsafe extern "C" fn a20_net_inet_send_pbuf_take(_p: *mut c_void, _b: *const c_void, _l: usize) { T.take += 1; }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_pbuf_free(_p: *mut c_void) {
-        T_PBUF_FREE += 1;
-        trace(b'F');
-    }
+    unsafe extern "C" fn a20_net_inet_send_pbuf_free(_p: *mut c_void) { T.pbuf_free += 1; trace(b'F'); }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_sockaddr_to_ip(_a: *const c_void,
-                                                          _l: usize,
-                                                          _ip: *mut c_void,
-                                                          _port: *mut u16) -> i32 {
-        T_SOCKADDR_RC
-    }
+    unsafe extern "C" fn a20_net_inet_send_sockaddr_to_ip(_a: *const c_void, _l: usize, _ip: *mut c_void, _port: *mut u16) -> i32 { T.sockaddr_rc }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_ip_lane_lock(_s: *mut c_void,
-                                                        _o: *mut c_void) -> u64 {
-        T_LANE_LOCK += 1;
-        trace(b'A');
-        3
+    unsafe extern "C" fn a20_net_inet_send_ip_lane_lock(_s: *mut c_void, _o: *mut c_void) -> u64 {
+        T.lane_lock += 1; trace(b'A'); 3
     }
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_lane_unlock(flags: u64) {
-        assert_eq!(flags, 3);
-        T_LANE_UNLOCK += 1;
-        trace(b'Z');
+        assert_eq!(flags, 3); T.lane_unlock += 1; trace(b'Z');
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_ip_opts_apply(_s: *mut c_void,
-                                                         _o: *const c_void) {
-        T_OPTS_APPLY += 1;
-        trace(b'O');
+    unsafe extern "C" fn a20_net_inet_send_ip_opts_apply(_s: *mut c_void, _o: *const c_void) {
+        T.opts_apply += 1; trace(b'O');
     }
     #[no_mangle]
     unsafe extern "C" fn a20_net_inet_send_udp_control_packet(
         _pcb: *mut c_void, _p: *mut c_void, _dest: *const c_void,
         _port: u16, ifindex: u32, source: u32,
     ) -> i32 {
-        T_CONTROL_CALLS += 1;
-        T_CONTROL_IFINDEX = ifindex;
-        T_CONTROL_SOURCE = source;
-        T_SEND_RC
-    }
-
-    #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_udp_sendto(_p: *mut c_void,
-                                                      _b: *mut c_void,
-                                                      _ip: *const c_void,
-                                                      _port: u16) -> i32 {
-        T_SENDTO_CALLS += 1;
-        trace(b'S');
-        T_SEND_RC
+        T.control_calls += 1; T.control_ifindex = ifindex; T.control_source = source; T.send_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_udp_send(_p: *mut c_void,
-                                                    _b: *mut c_void) -> i32 {
-        T_SEND_CALLS += 1;
-        trace(b'C');
-        T_SEND_RC
+    unsafe extern "C" fn a20_net_inet_send_udp_sendto(_p: *mut c_void, _b: *mut c_void, _ip: *const c_void, _port: u16) -> i32 {
+        T.sendto_calls += 1; trace(b'S'); T.send_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_udp_connected(_pcb: *mut c_void) -> i32 {
-        T_CONNECTED_FLAG
+    unsafe extern "C" fn a20_net_inet_send_udp_send(_p: *mut c_void, _b: *mut c_void) -> i32 {
+        T.send_calls += 1; trace(b'C'); T.send_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_raw_sendto(_p: *mut c_void,
-                                                      _b: *mut c_void,
-                                                      _ip: *const c_void) -> i32 {
-        T_SENDTO_CALLS += 1;
-        trace(b'S');
-        T_SEND_RC
+    unsafe extern "C" fn a20_net_inet_send_udp_connected(_pcb: *mut c_void) -> i32 { T.connected_flag }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_inet_send_raw_sendto(_p: *mut c_void, _b: *mut c_void, _ip: *const c_void) -> i32 {
+        T.sendto_calls += 1; trace(b'S'); T.send_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_raw_send(_p: *mut c_void,
-                                                    _b: *mut c_void) -> i32 {
-        T_SEND_CALLS += 1;
-        trace(b'C');
-        T_SEND_RC
+    unsafe extern "C" fn a20_net_inet_send_raw_send(_p: *mut c_void, _b: *mut c_void) -> i32 {
+        T.send_calls += 1; trace(b'C'); T.send_rc
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_raw_connected(_pcb: *mut c_void) -> i32 {
-        T_CONNECTED_FLAG
+    unsafe extern "C" fn a20_net_inet_send_raw_connected(_pcb: *mut c_void) -> i32 { T.connected_flag }
+    #[no_mangle]
+    unsafe extern "C" fn a20_net_inet_send_shared_lock(_k: i32, _p: *mut c_void) -> u64 {
+        T.shared_lock += 1; trace(b'H'); 5
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_shared_lock(_k: i32,
-                                                       _p: *mut c_void) -> u64 {
-        T_SHARED_LOCK += 1;
-        trace(b'H');
-        5
+    unsafe extern "C" fn a20_net_inet_send_shared_unlock(_k: i32, _p: *mut c_void, flags: u64) {
+        assert_eq!(flags, 5); T.shared_unlock += 1; trace(b'X');
     }
     #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_shared_unlock(_k: i32, _p: *mut c_void,
-                                                         flags: u64) {
-        assert_eq!(flags, 5);
-        T_SHARED_UNLOCK += 1;
-        trace(b'X');
-    }
-    #[no_mangle]
-    unsafe extern "C" fn a20_net_inet_send_poll_locked() {
-        T_POLL += 1;
-        trace(b'P');
-    }
+    unsafe extern "C" fn a20_net_inet_send_poll_locked() { T.poll += 1; trace(b'P'); }
 
     /// A UDP socket with a pcb, so the stack path can reach the send call.
     unsafe fn udp_src() -> *mut Sock {
@@ -839,16 +703,16 @@ mod tests {
                 (*s).peer = &mut peer;
                 (*s).connected = 1;
                 let control = DatagramControl { ifindex: 4, source_v4: 0x0100140a };
-                T_SEND_RC = result;
+                T.send_rc = result;
                 assert_eq!(a20_net_inet_send_udp_control(
                     s.cast(), ptr::null(), 17, 0, ptr::null(), 0, 4, &control,
                 ), if result == 0 { 17 } else { result });
-                assert_eq!((T_CONTROL_CALLS, T_CONTROL_IFINDEX, T_CONTROL_SOURCE),
+                assert_eq!((T.control_calls, T.control_ifindex, T.control_source),
                            (1, 4, 0x0100140a));
-                assert_eq!((T_SEND_CALLS, T_SENDTO_CALLS, T_FIND, T_ENQ_LOCKED),
+                assert_eq!((T.send_calls, T.sendto_calls, T.finds, T.enq_locked),
                            (0, 0, 0, 0));
-                assert_eq!((T_PBUF_ALLOC, T_PBUF_FREE, T_LANE_UNLOCK,
-                            T_SHARED_UNLOCK), (1, 1, 1, 1));
+                assert_eq!((T.pbuf_alloc, T.pbuf_free, T.lane_unlock,
+                            T.shared_unlock), (1, 1, 1, 1));
                 assert_eq!((*s).peer, &mut peer as *mut Sock);
             }
         }
@@ -863,11 +727,11 @@ mod tests {
             let mut peer = Sock::new();
             (*s).peer = &mut peer;
             (*s).connected = 1;
-            T_CONNECTED_FLAG = 1;
+            T.connected_flag = 1;
             assert_eq!(a20_net_inet_send_udp(
                 s.cast(), ptr::null(), 12, 0, ptr::null(), 0, 4,
             ), 12);
-            assert_eq!((T_SEND_CALLS, T_FIND, T_ENQ_LOCKED), (1, 0, 0));
+            assert_eq!((T.send_calls, T.finds, T.enq_locked), (1, 0, 0));
         }
     }
 
@@ -877,10 +741,10 @@ mod tests {
             let _serial = serial();
             reset();
             let s = udp_src();
-            T_BUF_FORCE = 8;
+            T.buf_force = 8;
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 9, 0,
                                              ptr::null(), 0, 4), -EMSGSIZE);
-            assert_eq!((T_PBUF_ALLOC, T_BIND_V4, T_ENQ_LOCKED), (0, 0, 0));
+            assert_eq!((T.pbuf_alloc, T.bind_v4, T.enq_locked), (0, 0, 0));
         }
     }
 
@@ -891,18 +755,16 @@ mod tests {
             reset();
             let s = udp_src();
             (*s).bound = 0;
-            /* A v4 socket: the any-address udp_bind. */
             let _ = a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                           ptr::null(), 0, 4);
-            assert_eq!((T_BIND_V4, T_BIND_V6), (1, 0));
-            /* A v6 socket uses the same real backend bind transaction. */
+            assert_eq!((T.bind_v4, T.bind_v6), (1, 0));
             reset();
             let s = udp_src();
             (*s).bound = 0;
             (*s).domain = AF_INET6;
             let _ = a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                           ptr::null(), 0, 4);
-            assert_eq!((T_BIND_V4, T_BIND_V6), (0, 1));
+            assert_eq!((T.bind_v4, T.bind_v6), (0, 1));
         }
     }
 
@@ -915,11 +777,11 @@ mod tests {
                 let s = udp_src();
                 (*s).domain = family;
                 (*s).bound = 0;
-                T_BIND_RC = -98; // EADDRINUSE from the actual owner.
+                T.bind_rc = -98;
                 assert_eq!(a20_net_inet_send_udp(s.cast(), ptr::null(), 1, 0,
-                                               ptr::null(), 0, 4), -98);
+                                                 ptr::null(), 0, 4), -98);
                 assert_eq!((*s).bound, 0);
-                assert_eq!((T_PBUF_ALLOC, T_SENDTO_CALLS, T_SEND_CALLS), (0, 0, 0));
+                assert_eq!((T.pbuf_alloc, T.sendto_calls, T.send_calls), (0, 0, 0));
             }
         }
     }
@@ -929,32 +791,31 @@ mod tests {
         unsafe {
             let _serial = serial();
             reset();
-            T_NS_INITIAL = 0;
+            T.ns_initial = 0;
             let s = udp_src();
             let mut peer = Sock::new();
-            T_PEER = &mut peer;
+            T.peer = &mut peer;
             (*s).connected = 1;
             (*s).peer = &mut peer;
             (*s).peer_len = 4;
             let _ = a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                           ptr::null(), 0, 4);
-            assert_eq!((T_REF, T_FIND), (1, 0));
-            assert_eq!(T_ENQ_LOCKED, 1);
+            assert_eq!((T.refs, T.finds), (1, 0));
+            assert_eq!(T.enq_locked, 1);
 
-            /* A dead peer is dropped and the table is consulted. */
             reset();
-            T_NS_INITIAL = 0;
+            T.ns_initial = 0;
             let s = udp_src();
             let mut peer = Sock::new();
             peer.live = 0;
-            T_PEER = &mut peer;
+            T.peer = &mut peer;
             (*s).connected = 1;
             (*s).peer = &mut peer;
             (*s).peer_len = 4;
             let _ = a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                           ptr::null(), 0, 4);
             assert!((*s).peer.is_null());
-            assert_eq!(T_FIND, 1);
+            assert_eq!(T.finds, 1);
         }
     }
 
@@ -963,31 +824,30 @@ mod tests {
         unsafe {
             let _serial = serial();
             reset();
-            T_NS_INITIAL = 0;
+            T.ns_initial = 0;
             let s = udp_src();
             let mut peer = Sock::new();
             peer.rx_count = 4;
-            T_PEER = &mut peer;
+            T.peer = &mut peer;
             (*s).connected = 1;
             (*s).peer = &mut peer;
             (*s).peer_len = 4;
             let _ = a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                           ptr::null(), 0, 4);
-            assert_eq!((T_ENQ_BLOCKING, T_ENQ_LOCKED), (1, 0));
+            assert_eq!((T.enq_blocking, T.enq_locked), (1, 0));
 
-            /* With MSG_DONTWAIT the immediate enqueue is used instead. */
             reset();
-            T_NS_INITIAL = 0;
+            T.ns_initial = 0;
             let s = udp_src();
             let mut peer = Sock::new();
             peer.rx_count = 4;
-            T_PEER = &mut peer;
+            T.peer = &mut peer;
             (*s).connected = 1;
             (*s).peer = &mut peer;
             (*s).peer_len = 4;
             let _ = a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1,
                                           MSG_DONTWAIT, ptr::null(), 0, 4);
-            assert_eq!((T_ENQ_BLOCKING, T_ENQ_LOCKED, T_COLLECT), (0, 1, 1));
+            assert_eq!((T.enq_blocking, T.enq_locked, T.collect), (0, 1, 1));
         }
     }
 
@@ -996,17 +856,17 @@ mod tests {
         unsafe {
             let _serial = serial();
             reset();
-            T_NS_INITIAL = 0;
+            T.ns_initial = 0;
             let s = udp_src();
             let mut peer = Sock::new();
             peer.live = 0;
-            T_PEER = &mut peer;
+            T.peer = &mut peer;
             (*s).connected = 1;
             (*s).peer = &mut peer;
             (*s).peer_len = 4;
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                              ptr::null(), 0, 4), -ECONNREFUSED);
-            assert_eq!(T_FREE, 1);
+            assert_eq!(T.frees, 1);
         }
     }
 
@@ -1016,10 +876,10 @@ mod tests {
             let _serial = serial();
             reset();
             let s = udp_src();
-            T_NS_INITIAL = 0;
+            T.ns_initial = 0;
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 1, 0,
                                              ptr::null(), 0, 4), -EDESTADDRREQ);
-            assert_eq!(T_PBUF_ALLOC, 0);
+            assert_eq!(T.pbuf_alloc, 0);
         }
     }
 
@@ -1034,9 +894,9 @@ mod tests {
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 7, 0,
                                              &addr as *const u8 as *const c_void,
                                              16, 4), 7);
-            assert_eq!(&T_TRACE[..6], &[b'A', b'H', b'O', b'S', b'F', b'P']);
-            assert_eq!((T_SHARED_UNLOCK, T_LANE_UNLOCK), (1, 1));
-            assert_eq!((T_PBUF_ALLOC, T_TAKE), (1, 1));
+            assert_eq!(&T.trace[..6], &[b'A', b'H', b'O', b'S', b'F', b'P']);
+            assert_eq!((T.shared_unlock, T.lane_unlock), (1, 1));
+            assert_eq!((T.pbuf_alloc, T.take), (1, 1));
         }
     }
 
@@ -1046,21 +906,18 @@ mod tests {
             let _serial = serial();
             reset();
             let s = udp_src();
-            /* Connected: udp_send. */
             (*s).connected = 1;
-            T_CONNECTED_FLAG = 1;
+            T.connected_flag = 1;
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 5, 0,
                                              ptr::null(), 0, 4), 5);
-            assert_eq!(T_SEND_CALLS, 1);
+            assert_eq!(T.send_calls, 1);
 
-            /* Unconnected and unaddressed: EDESTADDRREQ with the pbuf freed and
-             * both locks released. */
             reset();
             let s = udp_src();
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 5, 0,
                                              ptr::null(), 0, 4), -EDESTADDRREQ);
-            assert_eq!((T_PBUF_FREE, T_SHARED_UNLOCK, T_LANE_UNLOCK), (1, 1, 1));
-            assert_eq!(T_POLL, 0);
+            assert_eq!((T.pbuf_free, T.shared_unlock, T.lane_unlock), (1, 1, 1));
+            assert_eq!(T.poll, 0);
         }
     }
 
@@ -1070,30 +927,27 @@ mod tests {
             let _serial = serial();
             reset();
             let s = udp_src();
-            T_SEND_RC = -1;
+            T.send_rc = -1;
             (*s).connected = 1;
-            T_CONNECTED_FLAG = 1;
+            T.connected_flag = 1;
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 5, 0,
                                              ptr::null(), 0, 4), -EIO);
 
-            /* An address the conversion rejects frees the pbuf and returns its
-             * errno before any lock is taken. */
             reset();
             let s = udp_src();
-            T_SOCKADDR_RC = -22;
+            T.sockaddr_rc = -22;
             let addr = 1u8;
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 5, 0,
                                              &addr as *const u8 as *const c_void,
                                              16, 4), -22);
-            assert_eq!((T_PBUF_FREE, T_LANE_LOCK), (1, 0));
+            assert_eq!((T.pbuf_free, T.lane_lock), (1, 0));
 
-            /* A socket that lost its pcb mid-send reports ENOTSOCK. */
             reset();
             let s = udp_src();
             (*s).udp = ptr::null_mut();
             assert_eq!(a20_net_inet_send_udp(s as *mut c_void, ptr::null(), 5, 0,
                                              ptr::null(), 0, 4), -ENOTSOCK);
-            assert_eq!((T_PBUF_FREE, T_LANE_UNLOCK), (1, 1));
+            assert_eq!((T.pbuf_free, T.lane_unlock), (1, 1));
         }
     }
 
@@ -1104,11 +958,11 @@ mod tests {
             reset();
             let s = ptr::addr_of_mut!(S_SRC);
             (*s).raw = 16usize as *mut c_void;
-            T_NS_INITIAL = 0;
-            T_BUF_FORCE = 8;
+            T.ns_initial = 0;
+            T.buf_force = 8;
             assert_eq!(a20_net_inet_send_raw(s as *mut c_void, ptr::null(), 9,
                                              ptr::null(), 0, 4), -ENETUNREACH);
-            assert_eq!(T_PBUF_ALLOC, 0);
+            assert_eq!(T.pbuf_alloc, 0);
         }
     }
 
@@ -1123,22 +977,20 @@ mod tests {
             assert_eq!(a20_net_inet_send_raw(s as *mut c_void, ptr::null(), 3,
                                              &addr as *const u8 as *const c_void,
                                              8, 4), 3);
-            assert_eq!(&T_TRACE[..6], &[b'A', b'H', b'O', b'S', b'F', b'P']);
+            assert_eq!(&T.trace[..6], &[b'A', b'H', b'O', b'S', b'F', b'P']);
 
-            /* Unconnected, unaddressed. */
             reset();
             let s = ptr::addr_of_mut!(S_SRC);
             (*s).raw = 16usize as *mut c_void;
             assert_eq!(a20_net_inet_send_raw(s as *mut c_void, ptr::null(), 3,
                                              ptr::null(), 0, 4), -EDESTADDRREQ);
-            assert_eq!((T_PBUF_FREE, T_SHARED_UNLOCK, T_LANE_UNLOCK), (1, 1, 1));
+            assert_eq!((T.pbuf_free, T.shared_unlock, T.lane_unlock), (1, 1, 1));
 
-            /* A lost pcb. */
             reset();
             let s = ptr::addr_of_mut!(S_SRC);
             assert_eq!(a20_net_inet_send_raw(s as *mut c_void, ptr::null(), 3,
                                              ptr::null(), 0, 4), -ENOTSOCK);
-            assert_eq!((T_PBUF_FREE, T_LANE_UNLOCK), (1, 1));
+            assert_eq!((T.pbuf_free, T.lane_unlock), (1, 1));
         }
     }
 }

@@ -164,142 +164,129 @@ void *proc_scratch_buffer(size_t size)
     return buf;
 }
 
+static void proc_task_init_sched(task_t *t, task_t *parent)
+{
+    t->priority = parent ? parent->priority : 0;
+    t->sched_level = 0;
+    t->cpu_id = parent ? parent->cpu_id : cpu_current_id();
+    t->on_rq = t->dispatching = t->on_cpu = 0;
+    t->owner_cpu = PROC_CPU_NONE;
+    t->vfork_waiting = 0;
+    t->rt_node = (proc_rt_node_t){ .queued_slot = -1 };
+    t->rt_rr_remaining = t->rt_rr_last_account = 0;
+    t->wait_next = NULL;
+    t->exec_start = t->ready_since = 0;
+    t->cfs_weight = sched_weight_for_nice(t->priority);
+    t->eevdf_vruntime = t->eevdf_deadline = t->eevdf_last_account = 0;
+    t->sched_policy = parent ? parent->sched_policy : SCHED_NORMAL;
+    if (t->sched_policy == SCHED_DEADLINE)
+        t->sched_policy = SCHED_NORMAL;
+    t->sched_reset_on_fork = 0;
+    t->dl_runtime = t->dl_deadline = t->dl_period = t->dl_remaining = 0;
+    t->dl_period_start = t->dl_next_release = 0;
+    t->dl_throttled = t->dl_admitted = t->dl_overrun = 0;
+    t->dl_ready_next = t->dl_throttle_next = NULL;
+    t->suspend_pending = t->cmsis_suspend = 0;
+    t->pi_boost_weight = t->pi_boosted = t->pi_rt_priority = 0;
+    t->pi_saved_policy = SCHED_NORMAL;
+    t->pi_saved_priority = t->pi_saved_nice = t->pi_saved_reset_on_fork = 0;
+    spin_init(&t->pi_lock);
+    t->sched_lock_depth = 0;
+    t->cpus_allowed = parent ? parent->cpus_allowed : (1U << CONFIG_NR_CPUS) - 1;
+    t->cgroup = NULL;
+    t->cg_throttled = 0;
+    t->cg_cpu_start = 0;
+}
+
+static void proc_task_init_creds_and_limits(task_t *t, task_t *parent)
+{
+    t->fs.umask = parent ? parent->fs.umask : 022;
+    if (parent) {
+        t->cred.uid = parent->cred.uid;
+        t->cred.euid = parent->cred.euid;
+        t->cred.suid = parent->cred.suid;
+        t->cred.fsuid = parent->cred.fsuid;
+        t->cred.gid = parent->cred.gid;
+        t->cred.egid = parent->cred.egid;
+        t->cred.sgid = parent->cred.sgid;
+        t->cred.fsgid = parent->cred.fsgid;
+        t->cred.ngroups = parent->cred.ngroups;
+        memcpy(t->cred.groups, parent->cred.groups, sizeof(t->cred.groups));
+        t->cred.cap_effective = parent->cred.cap_effective;
+        t->cred.cap_permitted = parent->cred.cap_permitted;
+        t->cred.cap_inheritable = parent->cred.cap_inheritable;
+        t->cred.cap_bounding = parent->cred.cap_bounding;
+        t->cred.cap_ambient = parent->cred.cap_ambient;
+        t->policy.oom_score_adj = parent->policy.oom_score_adj;
+        t->policy.thp_disabled = parent->policy.thp_disabled;
+        t->policy.no_new_privs = parent->policy.no_new_privs;
+        t->policy.mls_ceiling = parent->policy.mls_ceiling;
+        t->policy.mls_ceiling_set = parent->policy.mls_ceiling_set;
+        t->limits = parent->limits;
+        uint64_t pf = spin_lock_irqsave(&parent->park_lock);
+        t->limits.rtprio = parent->limits.rtprio;
+        t->limits.rtprio_max = parent->limits.rtprio_max;
+        spin_unlock_irqrestore(&parent->park_lock, pf);
+    } else {
+        t->cred.uid = t->cred.euid = t->cred.suid = t->cred.fsuid = 0;
+        t->cred.gid = t->cred.egid = t->cred.sgid = t->cred.fsgid = 0;
+        t->cred.ngroups = 0;
+        t->cred.cap_effective = t->cred.cap_permitted = ~(uint64_t)0;
+        t->cred.cap_inheritable = t->cred.cap_ambient = 0;
+        t->cred.cap_bounding = CAP_BOUNDING_VALID;
+        t->policy.oom_score_adj = t->policy.thp_disabled = t->policy.no_new_privs = 0;
+        t->policy.mls_ceiling = t->policy.mls_ceiling_set = 0;
+        t->limits.stack = t->limits.stack_max = USER_STACK_MAX_SIZE;
+        t->limits.nofile = t->limits.nofile_max = MAX_FILES;
+        t->limits.memlock = 64 * 1024;
+        t->limits.as = t->limits.as_max = UINT64_MAX;
+        t->limits.nproc = t->limits.nproc_max = UINT64_MAX;
+        t->limits.core_max = UINT64_MAX;
+        t->limits.rtprio = t->limits.rtprio_max = 0;
+    }
+    cred_snapshot_init(t);
+}
+
 void proc_task_init_base(task_t *t, task_t *parent)
 {
     if (proc_task_lifecycle_advance(t, PROC_TASK_EVENT_BEGIN_INIT) < 0)
         panic("task_init: invalid lifecycle phase pid=%d phase=%u",
               t->pid, t->lifecycle_phase);
-    int parent_pgid = parent ? parent->pgid : 0;
-    int parent_sid = parent ? parent->sid : 0;
-
-    t->ppid      = parent ? parent->pid : 0;
-    t->tgid      = t->pid;
-    /* A constructed task becomes READY only at proc_make_ready(), after its
-     * complete context has been published and all list visibility is stable. */
-    t->state     = PROC_BLOCKED;
-    t->parent    = parent;
+    t->ppid = parent ? parent->pid : 0;
+    t->tgid = t->pid;
+    t->state = PROC_BLOCKED;
+    t->parent = parent;
     t->exit_code = 0;
-    t->priority  = parent ? parent->priority : 0;
-    t->sched_level = 0;
-    t->cpu_id    = parent ? parent->cpu_id : cpu_current_id();
-    t->on_rq     = 0;
-    t->dispatching = 0;
-    t->on_cpu    = 0;
-    t->owner_cpu = PROC_CPU_NONE;
-    t->vfork_waiting = 0;
-    t->rt_node.next = NULL;
-    t->rt_node.prev = NULL;
-    t->rt_node.queued_slot = -1;
-    t->rt_node.policy = 0;
-    t->rt_rr_remaining = 0;
-    t->rt_rr_last_account = 0;
-    t->wait_next = NULL;
-    t->exec_start = 0;
-    t->ready_since = 0;
-    t->cfs_weight = sched_weight_for_nice(t->priority);
-    t->eevdf_vruntime = 0;
-    t->eevdf_deadline = 0;
-    t->eevdf_last_account = 0;
-    t->sched_policy = parent ? parent->sched_policy : SCHED_NORMAL;
-    /* A deadline task's child starts in the fair class: inheriting the
-     * parent's admission without a fresh bandwidth check would double-book
-     * the CPU and leave the child with no period/runtime state. */
-    if (t->sched_policy == SCHED_DEADLINE)
-        t->sched_policy = SCHED_NORMAL;
-    t->sched_reset_on_fork = 0;
-    t->dl_runtime = 0;
-    t->dl_deadline = 0;
-    t->dl_period = 0;
-    t->dl_remaining = 0;
-    t->dl_period_start = 0;
-    t->dl_next_release = 0;
-    t->dl_throttled = 0;
-    t->dl_admitted = 0;
-    t->dl_overrun = 0;
-    t->dl_ready_next = NULL;
-    t->dl_throttle_next = NULL;
-    t->suspend_pending = 0;
-    t->cmsis_suspend = 0;
-    t->pi_boost_weight = 0;
-    t->pi_boosted = 0;
-    t->pi_rt_priority = 0;
-    t->pi_saved_policy = SCHED_NORMAL;
-    t->pi_saved_priority = 0;
-    t->pi_saved_nice = 0;
-    t->pi_saved_reset_on_fork = 0;
-    spin_init(&t->pi_lock);
+    proc_task_init_sched(t, parent);
     spin_init(&t->nsproxy_lock);
     (void)nsproxy_task_init(t);
-    t->sched_lock_depth = 0;
-    t->fault_storm_pc = 0;
-    t->fault_storm_va = 0;
-    t->fault_storm_cause = 0;
-    t->fault_storm_start = 0;
-    t->fault_storm_count = 0;
-    t->waiting_for_child = 0;
-    t->reap_wait_requested = 0;
-    t->exit_signal_parent = NULL;
-    t->exit_signal_child = NULL;
-    t->exit_signal_pending = 0;
-    t->exit_events_pending = 0;
-    t->exit_pending = 0;
-    t->pending_exit_code = 0;
-    t->stop_report_pending = 0;
-    t->continue_report_pending = 0;
+    t->fault_storm_pc = t->fault_storm_va = t->fault_storm_cause = 0;
+    t->fault_storm_start = t->fault_storm_count = 0;
+    t->waiting_for_child = t->reap_wait_requested = 0;
+    t->exit_signal_parent = t->exit_signal_child = NULL;
+    t->exit_signal_pending = t->exit_events_pending = t->exit_pending = 0;
+    t->pending_exit_code = t->stop_report_pending = t->continue_report_pending = 0;
     t->wake_time = 0;
-    t->wait_timer_index = -1;
-    t->alarm_timer_index = -1;
+    t->wait_timer_index = t->alarm_timer_index = -1;
     proc_park_wait_state_init(t);
     completion_init(&t->vfork_done);
-    t->alarm_expire = 0;
-    t->itimer_real_interval = 0;
+    t->alarm_expire = t->itimer_real_interval = 0;
     memset(t->cpu_itimers, 0, sizeof(t->cpu_itimers));
     t->cpu_itimers_armed = 0;
-    t->total_time = 0;
-    t->utime_ticks = 0;
-    t->stime_ticks = 0;
-    {
-        uint64_t mono[2];
-        timekeeping_get_monotonic(mono);
-        t->start_jiffies = mono[0] * 100 + mono[1] / 10000000ULL;
-    }
-    t->saved_peak_rss = 0;
-    t->cpu_runtime = 0;
-    t->cpu_run_start = 0;
+    t->total_time = t->utime_ticks = t->stime_ticks = 0;
+    uint64_t mono[2];
+    timekeeping_get_monotonic(mono);
+    t->start_jiffies = mono[0] * 100 + mono[1] / 10000000ULL;
+    t->saved_peak_rss = t->cpu_runtime = t->cpu_run_start = 0;
     t->retired_usage = (proc_usage_t){0};
     t->children_usage = (proc_usage_t){0};
-    t->pgid      = parent ? (parent_pgid > 0 ? parent_pgid : parent->pid) : t->pid;
-    t->sid       = parent ? (parent_sid > 0 ? parent_sid : parent->pid) : t->pid;
-    t->loginuid  = parent ? parent->loginuid : A20_LOGINUID_UNSET;
-    if (t->pgid <= 0)
-        t->pgid = t->pid;
-    if (t->sid <= 0)
-        t->sid = t->pid;
+    t->pgid = (parent && parent->pgid > 0) ? parent->pgid : (parent ? parent->pid : t->pid);
+    t->sid = (parent && parent->sid > 0) ? parent->sid : (parent ? parent->pid : t->pid);
+    t->loginuid = parent ? parent->loginuid : A20_LOGINUID_UNSET;
+    if (t->pgid <= 0) t->pgid = t->pid;
+    if (t->sid <= 0) t->sid = t->pid;
     tty_control_inherit(t, parent);
-    t->fs.umask     = parent ? parent->fs.umask : 022;
-    t->cred.uid       = parent ? parent->cred.uid : 0;
-    t->cred.euid      = parent ? parent->cred.euid : 0;
-    t->cred.suid      = parent ? parent->cred.suid : 0;
-    t->cred.fsuid     = parent ? parent->cred.fsuid : t->cred.euid;
-    t->cred.gid       = parent ? parent->cred.gid : 0;
-    t->cred.egid      = parent ? parent->cred.egid : 0;
-    t->cred.sgid      = parent ? parent->cred.sgid : 0;
-    t->cred.fsgid     = parent ? parent->cred.fsgid : t->cred.egid;
-    t->cred.ngroups   = parent ? parent->cred.ngroups : 0;
-    if (parent)
-        memcpy(t->cred.groups, parent->cred.groups, sizeof(t->cred.groups));
-    t->cred.cap_effective = parent ? parent->cred.cap_effective : ~(uint64_t)0;
-    t->cred.cap_permitted = parent ? parent->cred.cap_permitted : ~(uint64_t)0;
-    t->cred.cap_inheritable = parent ? parent->cred.cap_inheritable : 0;
-    t->cred.cap_bounding = parent ? parent->cred.cap_bounding
-                                  : CAP_BOUNDING_VALID;
-    t->cred.cap_ambient = parent ? parent->cred.cap_ambient : 0;
-    cred_snapshot_init(t);
-    t->policy.oom_score_adj = parent ? parent->policy.oom_score_adj : 0;
-    t->policy.thp_disabled = parent ? parent->policy.thp_disabled : 0;
-    t->policy.no_new_privs = parent ? parent->policy.no_new_privs : 0;
-    t->policy.mls_ceiling = parent ? parent->policy.mls_ceiling : 0;
-    t->policy.mls_ceiling_set = parent ? parent->policy.mls_ceiling_set : 0;
+    proc_task_init_creds_and_limits(t, parent);
     t->clone_flags = 0;
     t->exit_signal = SIGCHLD;
 #ifdef PROC_GROUP_EXIT_NOTIFY_ENABLED
@@ -307,71 +294,31 @@ void proc_task_init_base(task_t *t, task_t *parent)
 #endif
     t->clear_child_tid = NULL;
     t->robust_list_head = 0;
-    t->sigaltstack.ss_sp = 0;
-    t->sigaltstack.ss_flags = SS_DISABLE;
-    t->sigaltstack.ss_size = 0;
-    t->sig_handling = 0;
-    t->sigsuspend_active = 0;
-    t->sigwait_active = 0;
+    t->sigaltstack = (arch_sigaltstack_t){ .ss_flags = SS_DISABLE };
+    t->sig_handling = t->sigsuspend_active = t->sigwait_active = 0;
     t->sigwait_mask = 0;
     t->sig_saved_ctx = (trap_context_t){0};
     t->sig_blocked = 0;
     if (parent && parent->signals) {
         signal_state_t *parent_ss = (signal_state_t *)parent->signals;
-        uint64_t signal_flags = spin_lock_irqsave(&parent_ss->lock);
+        uint64_t sf = spin_lock_irqsave(&parent_ss->lock);
         t->sig_blocked = parent->sig_blocked;
-        spin_unlock_irqrestore(&parent_ss->lock, signal_flags);
+        spin_unlock_irqrestore(&parent_ss->lock, sf);
     }
-    t->sig_old_blocked = 0;
-    t->thread_pending = 0;
+    t->sig_old_blocked = t->thread_pending = 0;
 #ifdef A20_TASK_OBJECTS_ENABLED
     t->a20_signal_pending = 0;
     t->a20_signal_blocked = parent ? a20_thread_sig_mask(parent, 0, 1) : 0;
 #endif
     t->thread_signal_info = NULL;
     ARCH_TASK_INIT(t);
-    t->limits.stack = parent ? parent->limits.stack : USER_STACK_MAX_SIZE;
-    t->limits.nofile = parent ? parent->limits.nofile : MAX_FILES;
-    t->limits.memlock = parent ? parent->limits.memlock : (64 * 1024);
-    /* Inherit the parent's soft and hard limits.  AS and NPROC both use
-     * UINT64_MAX as "unlimited" so an explicit Linux zero remains a real
-     * limit; NPROC is enforced at fork time against a uid-wide count. */
-    t->limits.as = parent ? parent->limits.as : UINT64_MAX;
-    t->limits.nproc = parent ? parent->limits.nproc : UINT64_MAX;
-    t->limits.stack_max = parent ? parent->limits.stack_max : USER_STACK_MAX_SIZE;
-    t->limits.nofile_max = parent ? parent->limits.nofile_max : MAX_FILES;
-    t->limits.as_max = parent ? parent->limits.as_max : UINT64_MAX;
-    t->limits.nproc_max = parent ? parent->limits.nproc_max : UINT64_MAX;
-    t->limits.core_max = parent ? parent->limits.core_max : UINT64_MAX;
-    t->limits.rtprio = 0;
-    t->limits.rtprio_max = 0;
-    if (parent) {
-        uint64_t pf = spin_lock_irqsave(&parent->park_lock);
-        t->limits.rtprio = parent->limits.rtprio;
-        t->limits.rtprio_max = parent->limits.rtprio_max;
-        spin_unlock_irqrestore(&parent->park_lock, pf);
-    }
-    t->mm        = NULL;
+    t->mm = NULL;
     t->first_kernel_entry = 0;
-
-    t->cgroup     = NULL;
-    t->cpus_allowed = parent ? parent->cpus_allowed
-                              : (1U << CONFIG_NR_CPUS) - 1;
-    t->cg_throttled = 0;
-    t->cg_cpu_start = 0;
     t->files = NULL;
     t->signals = NULL;
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
-    /* A Native task starts with no adopted stdio mapping.  The startup/exec
-     * paths either publish concrete handles into these fields or leave them
-     * explicitly NULL, so a later ABI transition never mistakes handle 0
-     * (the root directory) for an absent field. */
-    t->a20_stdin_h = 0xFFFFFFFFu;
-    t->a20_stdout_h = 0xFFFFFFFFu;
-    t->a20_stderr_h = 0xFFFFFFFFu;
-    t->a20_root_h = 0xFFFFFFFFu;
-    t->a20_cwd_h = 0xFFFFFFFFu;
-    t->a20_self_h = 0xFFFFFFFFu;
+    t->a20_stdin_h = t->a20_stdout_h = t->a20_stderr_h = 0xFFFFFFFFu;
+    t->a20_root_h = t->a20_cwd_h = t->a20_self_h = 0xFFFFFFFFu;
     t->a20_stdio_adopted = 0;
     t->a20_fd_limit = 0;
 #endif
@@ -904,6 +851,12 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
 {
     if (!caller || !target)
         return 0;
+    /* Same-thread-group fast path: tgid is immutable for the task's lifetime
+     * and task_cred_snapshot() is an acquire load over the task-local retired
+     * cred chain.  Preserves SEC_CRED_RETIRED_MAX fail-closed semantics while
+     * avoiding two park_lock acquisitions on self/sibling procfs lookups. */
+    if (caller->tgid == target->tgid)
+        return task_cred_snapshot(caller) && task_cred_snapshot(target);
     /* Credentials and the thread-group id are per-task state, so the two-task
      * INV-P3 ordering applies: caller and target are locked in ascending
      * task-pointer order rather than in argument order.  Acquiring a spinlock
@@ -913,7 +866,11 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
     task_t *a = (task_t *)caller;
     task_t *b = (task_t *)target;
     uint64_t cf = 0, tf = 0;
-    proc_lock_two_tasks(a, b, &cf, &tf);
+    int self_caller = (caller == proc_current());
+    if (self_caller)
+        tf = spin_lock_irqsave(&b->park_lock);
+    else
+        proc_lock_two_tasks(a, b, &cf, &tf);
     sec_cred_t *cc = task_cred_snapshot(caller);
     sec_cred_t *tc = task_cred_snapshot(target);
     int allowed = (cc && tc) &&
@@ -926,29 +883,31 @@ int proc_task_may_access(const task_t *caller, const task_t *target)
           cc->v.fsuid == tc->v.uid &&
           cc->v.fsuid == tc->v.euid &&
           cc->v.fsuid == tc->v.suid));
-    proc_unlock_two_tasks(a, b, cf, tf);
+    if (self_caller)
+        spin_unlock_irqrestore(&b->park_lock, tf);
+    else
+        proc_unlock_two_tasks(a, b, cf, tf);
     return allowed;
 }
 
-void proc_destroy_task(task_t *t)
+static void proc_destroy_task_impl(task_t *t, int already_unlinked)
 {
     if (!t)
         return;
 
-    /* D: the UNUSED transition, the timer cancellation and the runqueue
-     * removal are one park_lock critical section (park_lock -> timer heap /
-     * runq_lock); the list unlink nests tasklist_lock outside it. */
-    uint64_t list_flags = spin_lock_irqsave(&tasklist_lock);
+    /* D: the UNUSED transition, timer cancellation, DL release, and runqueue
+     * removal are one park_lock critical section (park_lock -> timer/alarm/runq).
+     * Keeping tasklist_lock outside this work eliminates global list contention
+     * across wait-timer, alarm, and runqueue locks; callers that already
+     * detached t under tasklist_lock skip tasklist_lock completely. */
     uint64_t flags = spin_lock_irqsave(&t->park_lock);
     if (t->destroy_started) {
         proc_lifetime_note_duplicate_destroy();
         spin_unlock_irqrestore(&t->park_lock, flags);
-        spin_unlock_irqrestore(&tasklist_lock, list_flags);
         return;
     }
     if (proc_task_lifecycle_advance(t, PROC_TASK_EVENT_DESTROY) < 0) {
         spin_unlock_irqrestore(&t->park_lock, flags);
-        spin_unlock_irqrestore(&tasklist_lock, list_flags);
         panic("proc_destroy_task: invalid lifecycle pid=%d phase=%u",
               t->pid, t->lifecycle_phase);
     }
@@ -957,14 +916,18 @@ void proc_destroy_task(task_t *t)
 #else
     t->destroy_started = 1;
 #endif
-    t->state = PROC_UNUSED;
+    __atomic_store_n(&t->state, PROC_UNUSED, __ATOMIC_RELEASE);
     proc_wait_timer_cancel(t, t->wait_seq);
     proc_alarm_cancel(t);
     proc_sched_dl_release(t);
     proc_runq_remove_locked(t);
     spin_unlock_irqrestore(&t->park_lock, flags);
-    proc_unlink_task_locked(t);
-    spin_unlock_irqrestore(&tasklist_lock, list_flags);
+
+    if (!already_unlinked) {
+        uint64_t list_flags = spin_lock_irqsave(&tasklist_lock);
+        proc_unlink_task_locked(t);
+        spin_unlock_irqrestore(&tasklist_lock, list_flags);
+    }
 
     proc_debug_tracee_release(t);
 
@@ -981,6 +944,16 @@ void proc_destroy_task(task_t *t)
     proc_pid_unregister(t);
     /* Drop the allocation/global-list lifetime reference. */
     proc_put(t);
+}
+
+void proc_destroy_task(task_t *t)
+{
+    proc_destroy_task_impl(t, 0);
+}
+
+void proc_destroy_detached_task(task_t *t)
+{
+    proc_destroy_task_impl(t, 1);
 }
 
 void proc_free_pid(int pid)

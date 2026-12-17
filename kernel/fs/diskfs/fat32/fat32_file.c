@@ -115,7 +115,7 @@ int fat32_fread(vfile_t *vf, char *buf, size_t count) {
         }
 
         uint64_t base = cluster_byte_offset(sb, cluster) + off;
-        if (bcache_read_bytes(sb->bc, base, dst + done, run_limit) < 0)
+        if (bcache_read_bytes_batch(sb->bc, base, dst + done, run_limit) < 0)
             break;
 
         done += run_limit;
@@ -139,6 +139,79 @@ int fat32_fread(vfile_t *vf, char *buf, size_t count) {
 }
 
 
+static int fat32_fwrite_full_run(fat32_sb_t *sb, uint32_t *cluster_io,
+                                 size_t *cluster_index_io, const char *src,
+                                 size_t remaining, size_t max_batch,
+                                 uint32_t *prealloc_prev,
+                                 uint32_t *prealloc_head, size_t *written_out) {
+    size_t bpc = sb->bytes_per_cluster;
+    size_t max_clusters = remaining / bpc;
+    if (max_clusters > max_batch)
+        max_clusters = max_batch;
+
+    uint32_t cluster = *cluster_io;
+    uint32_t run = 1, run_end = cluster;
+    uint32_t next = fat_read(sb, run_end);
+    while (run < max_clusters && next == run_end + 1 &&
+           next < FAT32_CLUSTER_END) {
+        run_end = next;
+        run++;
+        next = fat_read(sb, run_end);
+    }
+
+    uint32_t old_end = run_end, ext = 0, added = 0;
+    if (run < max_clusters && next >= FAT32_CLUSTER_END) {
+        ext = fat32_extend_chain_run(sb, run_end,
+                                     (uint32_t)(max_clusters - run),
+                                     1, &added);
+        if (ext) {
+            run += added;
+            run_end = ext + added - 1;
+            next = FAT32_CLUSTER_END_MARK;
+        }
+    }
+
+    size_t chunk = (size_t)run * bpc;
+    if (bcache_write_bytes(sb->bc, cluster_byte_offset(sb, cluster),
+                           src, chunk) < 0) {
+        if (ext) {
+            fat_write(sb, old_end, FAT32_CLUSTER_END_MARK);
+            fat32_free_cluster_chain(sb, ext);
+        }
+        if (*prealloc_head) {
+            fat_write(sb, *prealloc_prev, FAT32_CLUSTER_END_MARK);
+            fat32_free_cluster_chain(sb, *prealloc_head);
+        }
+        return -EIO;
+    }
+
+    *prealloc_head = 0;
+    *prealloc_prev = 0;
+    *written_out = chunk;
+    *cluster_index_io += run;
+    if (chunk == remaining) {
+        *cluster_io = run_end;
+        return 0;
+    }
+
+    size_t left = remaining - chunk;
+    if (next >= FAT32_CLUSTER_END) {
+        if (left >= bpc) {
+            size_t rem_c = left / bpc;
+            if (rem_c > max_batch) rem_c = max_batch;
+            next = fat32_extend_chain_run(sb, run_end, (uint32_t)rem_c, 0, NULL);
+            if (!next) return -ENOSPC;
+            *prealloc_prev = run_end;
+            *prealloc_head = next;
+        } else {
+            next = fat32_extend_chain(sb, run_end);
+            if (!next) return -ENOSPC;
+        }
+    }
+    *cluster_io = next;
+    return 0;
+}
+
 int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
     fat32_fctx_t *fc = (fat32_fctx_t *)vf->priv;
     fat32_sb_t *sb = fc->sb;
@@ -154,14 +227,32 @@ int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
     const char *src = buf;
     size_t done = 0;
     size_t cluster_index = fc->file_off / bytes_per_cluster;
+    size_t max_batch = (256U * 1024U) / bytes_per_cluster;
+    if (max_batch == 0) max_batch = 1;
+    uint32_t prealloc_prev = 0, prealloc_head = 0;
+    int io_failed = 0;
     while (done < count) {
+        if (off == 0 && (count - done) >= bytes_per_cluster) {
+            size_t written = 0;
+            int fr = fat32_fwrite_full_run(sb, &cluster, &cluster_index,
+                                           src + done, count - done, max_batch,
+                                           &prealloc_prev, &prealloc_head,
+                                           &written);
+            done += written;
+            if (fr < 0) {
+                io_failed = 1;
+                break;
+            }
+            continue;
+        }
+
         size_t avail = bytes_per_cluster - off;
         size_t chunk = count - done;
         if (chunk > avail) chunk = avail;
 
         uint64_t base = cluster_byte_offset(sb, cluster) + off;
         int r = bcache_write_bytes(sb->bc, base, src + done, chunk);
-        if (r < 0) break;
+        if (r < 0) { io_failed = 1; break; }
 
         done += chunk;
         off += chunk;
@@ -173,7 +264,7 @@ int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
             uint32_t next = fat_read(sb, cluster);
             if (next >= FAT32_CLUSTER_END) {
                 next = fat32_extend_chain(sb, cluster);
-                if (!next) break;
+                if (!next) { io_failed = 1; break; }
             }
             cluster = next;
         }
@@ -188,8 +279,12 @@ int fat32_fwrite_unlocked(vfile_t *vf, const char *buf, size_t count) {
         fc->dirty = 1;
     }
     vf->offset += done;
-    size_t cache_index = (off == 0 && cluster_index > 0) ? cluster_index - 1 : cluster_index;
-    fat32_fctx_cache_pos(fc, cluster, cache_index, off);
+    if (io_failed) {
+        fat32_fctx_cache_pos(fc, 0, 0, 0);
+    } else {
+        size_t cache_index = (off == 0 && cluster_index > 0) ? cluster_index - 1 : cluster_index;
+        fat32_fctx_cache_pos(fc, cluster, cache_index, off);
+    }
     return (int)done;
 }
 
@@ -307,102 +402,53 @@ int fat32_freaddir(vfile_t *vf, void *dirp, size_t count) {
  * could lose the name→size mapping even though the data clusters were
  * written.  vfs_fsync_vfile() calls this before its block-cache flush.
  */
+static int fat32_sync_dirent_size_locked(fat32_fctx_t *fc, vnode_t *vn) {
+    if (!fc->dirty || fc->is_dir || fc->first_cluster < 2)
+        return 0;
+    fat32_sb_t *sb = fc->sb;
+    fat32_vnode_priv_t *parent_fp = (vn && vn->parent)
+                                     ? (fat32_vnode_priv_t *)vn->parent->fs_data
+                                     : NULL;
+    uint32_t search_cluster = parent_fp ? parent_fp->first_cluster : sb->root_cluster;
+    for (size_t off = 0; ; off += 32) {
+        fat32_dirent_t de;
+        int r = fat32_chain_read(sb, search_cluster, off, &de, sizeof(de));
+        if (r <= 0) return -EIO;
+        if (de.name[0] == 0x00) return -ENOENT;
+        if ((uint8_t)de.name[0] == 0xE5 || de.attr == FAT_ATTR_LFN) continue;
+        uint32_t clus = ((uint32_t)de.fst_clus_hi << 16) | de.fst_clus_lo;
+        if (clus != fc->first_cluster) continue;
+        de.file_size = (uint32_t)fc->file_size;
+        uint32_t dc = search_cluster;
+        size_t rem = off;
+        while (rem >= sb->bytes_per_cluster) {
+            rem -= sb->bytes_per_cluster;
+            dc = fat_read(sb, dc);
+        }
+        int wr = bcache_write_bytes(sb->bc, cluster_byte_offset(sb, dc) + rem,
+                                    &de, sizeof(de));
+        if (wr < 0) return wr;
+        fc->dirty = 0;
+        return 0;
+    }
+}
+
 int fat32_fsync(vfile_t *vf) {
     fat32_fctx_t *fc = (fat32_fctx_t *)vf->priv;
     if (!fc)
         return -EINVAL;
     fat32_sb_t *sb = fc->sb;
     fat32_lock(sb);
-    int rc = 0;
-    if (fc->dirty && !fc->is_dir && fc->first_cluster >= 2) {
-        vnode_t *vn = vf->vnode;
-        fat32_vnode_priv_t *parent_fp = (vn && vn->parent)
-                                         ? (fat32_vnode_priv_t *)vn->parent->fs_data
-                                         : NULL;
-        uint32_t search_cluster = parent_fp ? parent_fp->first_cluster : sb->root_cluster;
-        size_t off = 0;
-        while (1) {
-            fat32_dirent_t de;
-            int r = fat32_chain_read(sb, search_cluster, off, &de, sizeof(de));
-            if (r <= 0) {
-                rc = -EIO;
-                break;
-            }
-            if (de.name[0] == 0x00) {
-                rc = -ENOENT;
-                break;
-            }
-            if ((uint8_t)de.name[0] == 0xE5 || de.attr == FAT_ATTR_LFN) {
-                off += 32;
-                continue;
-            }
-            uint32_t clus = ((uint32_t)de.fst_clus_hi << 16) | de.fst_clus_lo;
-            if (clus == fc->first_cluster) {
-                de.file_size = (uint32_t)fc->file_size;
-                uint32_t dc = search_cluster;
-                size_t rem = off;
-                while (rem >= sb->bytes_per_cluster) {
-                    rem -= sb->bytes_per_cluster;
-                    dc = fat_read(sb, dc);
-                }
-                uint64_t write_off = cluster_byte_offset(sb, dc) + rem;
-                int wr = bcache_write_bytes(sb->bc, write_off, &de, sizeof(de));
-                if (wr < 0)
-                    rc = wr;
-                else
-                    fc->dirty = 0;
-                break;
-            }
-            off += 32;
-        }
-    }
+    int rc = fat32_sync_dirent_size_locked(fc, vf->vnode);
     fat32_unlock(sb);
     return rc;
 }
 
 int fat32_fclose(vfile_t *vf) {
     fat32_fctx_t *fc = (fat32_fctx_t *)vf->priv;
-    if (fc)
-        fat32_lock(fc->sb);
-    if (fc && fc->dirty && !fc->is_dir && fc->first_cluster >= 2) {
-        fat32_sb_t *sb = fc->sb;
-        vnode_t *vn = vf->vnode;
-        fat32_vnode_priv_t *parent_fp = (vn && vn->parent)
-                                         ? (fat32_vnode_priv_t *)vn->parent->fs_data
-                                         : NULL;
-        uint32_t search_cluster = parent_fp ? parent_fp->first_cluster : sb->root_cluster;
-
-        size_t off = 0;
-        while (1) {
-            fat32_dirent_t de;
-            int r = fat32_chain_read(sb, search_cluster, off, &de, sizeof(de));
-            if (r <= 0) break;
-            if (de.name[0] == 0x00) break;
-            if ((uint8_t)de.name[0] == 0xE5 || de.attr == FAT_ATTR_LFN) {
-                off += 32;
-                continue;
-            }
-            uint32_t clus = ((uint32_t)de.fst_clus_hi << 16) | de.fst_clus_lo;
-            if (clus == fc->first_cluster) {
-                de.file_size = (uint32_t)fc->file_size;
-                uint32_t dc = search_cluster;
-                size_t rem = off;
-                while (rem >= sb->bytes_per_cluster) {
-                    rem -= sb->bytes_per_cluster;
-                    dc = fat_read(sb, dc);
-                }
-                uint64_t write_off = cluster_byte_offset(sb, dc) + rem;
-                bcache_write_bytes(sb->bc, write_off, &de, sizeof(de));
-                break;
-            }
-            off += 32;
-        }
-    }
-    /* The last descriptor on an unlinked file is what frees it: the vnode cache
-     * keeps a reference of its own, so waiting for the vnode to be released
-     * would wait forever.  The dirty writeback above has to reach the device
-     * first, which is why the free happens after it and before the unlock. */
     if (fc) {
+        fat32_lock(fc->sb);
+        (void)fat32_sync_dirent_size_locked(fc, vf->vnode);
         vnode_t *vn = vf->vnode;
         fat32_vnode_priv_t *fp = vn ? (fat32_vnode_priv_t *)vn->fs_data : NULL;
         if (fp && __atomic_sub_fetch(&fp->open_count, 1, __ATOMIC_ACQ_REL) == 0 &&
@@ -413,9 +459,8 @@ int fat32_fclose(vfile_t *vf) {
             fat32_drop_meta(sb, vn->ino);
             fat32_free_cluster_chain(sb, fp->first_cluster);
         }
-    }
-    if (fc)
         fat32_unlock(fc->sb);
+    }
     if (vf->priv) { kfree(vf->priv); vf->priv = NULL; }
     return 0;
 }

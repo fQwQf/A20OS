@@ -74,6 +74,9 @@ int fat32_chain_read(fat32_sb_t *sb, uint32_t first_cluster,
                              size_t offset, void *buf, size_t len);
 uint32_t fat32_alloc_cluster(fat32_sb_t *sb);
 uint32_t fat32_extend_chain(fat32_sb_t *sb, uint32_t last_cluster);
+uint32_t fat32_extend_chain_run(fat32_sb_t *sb, uint32_t last_cluster,
+                                uint32_t max_count, int contiguous_only,
+                                uint32_t *out_count);
 int read_raw_dirent(fat32_sb_t *sb, uint32_t dir_cluster,
                             size_t byte_off, fat32_dirent_t *de);
 void decode_8_3(const uint8_t *raw, char *out);

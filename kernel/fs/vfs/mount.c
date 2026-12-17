@@ -87,8 +87,10 @@ mount_t *vfs_mount_alloc(void)
         kfree(mnt);
         return NULL;
     }
+    mntns_seq_write_begin(ns);
     mnt->mnt_id = ++g_mount_id_seq;
     ns->mounts[ns->nmounts++] = mnt;
+    mntns_seq_write_end(ns);
     mntns_mount_table_unlock(flags);
     return mnt;
 }
@@ -107,8 +109,11 @@ static void mt_set_sibling(void *m, void *v) { ((mount_t *)m)->mnt_sibling = (mo
 static void mt_set_mp(void *m, void *v) { ((mount_t *)m)->mnt_mp = (vnode_t *)v; }
 static void mt_set_detached(void *m)
 {
+    mnt_namespace_t *ns = mntns_current();
     uint64_t flags = mntns_mount_table_lock();
+    mntns_seq_write_begin(ns);
     ((mount_t *)m)->detached = 1;
+    mntns_seq_write_end(ns);
     mntns_mount_table_unlock(flags);
 }
 static void mt_vnode_get(void *v) { vnode_get((vnode_t *)v); }
@@ -118,8 +123,17 @@ static const char *mt_path(void *m) { return ((mount_t *)m)->path; }
 static void *mt_find_mount(const char *path) { return vfs_find_mount(path); }
 static void *mt_resolve(const char *path) { return vfs_resolve(path); }
 static void *mt_vnode_mount(void *v) { return ((vnode_t *)v)->mnt; }
-static uint64_t mt_table_lock(void) { return mntns_mount_table_lock(); }
-static void mt_table_unlock(uint64_t flags) { mntns_mount_table_unlock(flags); }
+static uint64_t mt_table_write_lock(void)
+{
+    uint64_t flags = mntns_mount_table_lock();
+    mntns_seq_write_begin(mntns_current());
+    return flags;
+}
+static void mt_table_write_unlock(uint64_t flags)
+{
+    mntns_seq_write_end(mntns_current());
+    mntns_mount_table_unlock(flags);
+}
 static int mt_is_present(void *m)
 {
     mount_t *mnt = (mount_t *)m;
@@ -165,8 +179,8 @@ _Static_assert(sizeof(g_vfs_mount_link_ops) / sizeof(void *) == 5,
                "vfs mount link mirror: ops table field count");
 
 static const struct vfs_move_mount_ops g_vfs_move_mount_ops = {
-    .lock = mt_table_lock,
-    .unlock = mt_table_unlock,
+    .lock = mt_table_write_lock,
+    .unlock = mt_table_write_unlock,
     .is_present = mt_is_present,
     .is_teardown = mt_is_teardown,
     .set_path = mt_set_path,
@@ -190,7 +204,7 @@ static void rm_clear_mountpoint(void *m) { ((mount_t *)m)->mnt_mp = NULL; }
 static void rm_vnode_put(void *v) { vnode_put((vnode_t *)v); }
 static void rm_root_put(void *m) { vfs_mount_root_put((mount_t *)m); }
 static const struct vfs_mount_remove_ops g_vfs_mount_remove_ops = {
-    .lock = mt_table_lock, .unlock = mt_table_unlock, .count = rm_count,
+    .lock = mt_table_write_lock, .unlock = mt_table_write_unlock, .count = rm_count,
     .set_count = rm_set_count,
     .current_ns = rm_current_ns, .at = rm_at, .set_at = rm_set_at,
     .dead_head = rm_dead_head, .set_dead_head = rm_set_dead_head,
@@ -210,8 +224,11 @@ int vfs_mount_execute_umount(const struct vfs_umount_execute_ops *ops,
 
 static void vfs_mount_mark_ready(mount_t *mnt)
 {
+    mnt_namespace_t *ns = mntns_current();
     uint64_t flags = mntns_mount_table_lock();
+    mntns_seq_write_begin(ns);
     mnt->publish_ready = 1;
+    mntns_seq_write_end(ns);
     mntns_mount_table_unlock(flags);
 }
 
@@ -305,20 +322,18 @@ void vfs_mount_vfile_get(mount_t *mnt)
 {
     if (!mnt)
         return;
-    uint64_t flags = mntns_mount_table_lock();
-    if (mnt->open_vfiles != (unsigned int)-1)
-        mnt->open_vfiles++;
-    mntns_mount_table_unlock(flags);
+    unsigned int prev = __atomic_fetch_add(&mnt->open_vfiles, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(prev == (unsigned int)-1, 0))
+        __atomic_store_n(&mnt->open_vfiles, (unsigned int)-1, __ATOMIC_RELAXED);
 }
 
 void vfs_mount_vfile_put(mount_t *mnt)
 {
     if (!mnt)
         return;
-    uint64_t flags = mntns_mount_table_lock();
-    if (mnt->open_vfiles)
-        mnt->open_vfiles--;
-    mntns_mount_table_unlock(flags);
+    unsigned int prev = __atomic_fetch_sub(&mnt->open_vfiles, 1, __ATOMIC_RELAXED);
+    if (__builtin_expect(prev == 0, 0))
+        __atomic_store_n(&mnt->open_vfiles, 0, __ATOMIC_RELAXED);
 }
 
 /*
@@ -350,6 +365,23 @@ static mount_t *vfs_find_mount_common(const char *path, int include_detached,
         .detached = offsetof(mount_t, detached),
     };
     mnt_namespace_t *ns = mntns_current();
+    for (int tries = 0; tries < 2; tries++) {
+        uint32_t seq1 = __atomic_load_n(&ns->table_seq, __ATOMIC_ACQUIRE);
+        if (seq1 & 1u)
+            break;
+        int n = __atomic_load_n(&ns->nmounts, __ATOMIC_ACQUIRE);
+        if (n < 0 || n > MNTNS_MAX_MOUNTS)
+            break;
+        int idx = a20_vfs_find_mount_in_table(path, include_detached, external_root,
+                                              ns->mounts, (size_t)n, &layout);
+        mount_t *mnt = (idx >= 0 && idx < n)
+                           ? __atomic_load_n(&ns->mounts[idx], __ATOMIC_RELAXED)
+                           : NULL;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t seq2 = __atomic_load_n(&ns->table_seq, __ATOMIC_RELAXED);
+        if (seq1 == seq2)
+            return mnt;
+    }
     uint64_t flags = mntns_mount_table_lock();
     int idx = a20_vfs_find_mount_in_table(path, include_detached, external_root,
                                           ns->mounts, (size_t)ns->nmounts, &layout);
