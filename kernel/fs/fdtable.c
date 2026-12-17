@@ -27,6 +27,7 @@ static files_struct_t *fdtable_publish_private(task_t *task,
 static int fdtable_slot_put(vfile_t *vf);
 static void fdtable_slot_attach(vfile_t *vf);
 static void fdtable_slot_detach(vfile_t *vf);
+static void fdtable_wake_if_last_slot(vfile_t *vf);
 #ifdef CONFIG_FDTABLE_CHUNKED
 static void fdtable_high_release_all(files_struct_t *files);
 #endif
@@ -234,15 +235,11 @@ static int fdtable_high_clone(files_struct_t *src, files_struct_t *dst)
         if (!vf)
             continue;
         int fd = FDTABLE_FLAT_FILES + (int)slot;
+        if (fdtable_high_publish(dst, fd, vf,
+                                 chunk->cloexec[slot % FDTABLE_CHUNK_SLOTS] != 0) < 0)
+            return -ENOMEM;
         vfile_get(vf);
         fdtable_slot_attach(vf);
-        if (fdtable_high_publish(dst, fd, vf,
-                                 chunk->cloexec[slot % FDTABLE_CHUNK_SLOTS] != 0) < 0) {
-            fdtable_slot_detach(vf);
-            vfs_put_file(vf);
-            fdtable_high_release_all(dst);
-            return -ENOMEM;
-        }
     }
     return 0;
 }
@@ -311,6 +308,9 @@ static void fdtable_high_release_all(files_struct_t *files)
         if (vf) {
             chunk->fd[slot % FDTABLE_CHUNK_SLOTS] = NULL;
             fdtable_slot_detach(vf);
+            fdtable_wake_if_last_slot(vf);
+            if (files->release_owner_pid >= 0)
+                vfs_release_process_file_locks(vf, files->release_owner_pid);
             fdtable_slot_put(vf);
         }
     }
@@ -1294,25 +1294,23 @@ static void fdtable_close_matching(task_t *task, files_struct_t *files,
         if (to_close != small_close) kfree(to_close);
     }
 #ifdef CONFIG_FDTABLE_CHUNKED
-    if (!cloexec_only || to_close) {
-        uint32_t high_cursor = 0;
-        for (;;) {
-            uint64_t f = spin_lock_irqsave(&files->lock);
-            vfile_t *vf;
-            if (cloexec_only) {
-                int fd = fdtable_high_find_cloexec(files);
-                vf = fd >= 0 ? fdtable_high_detach(files, fd, NULL) : NULL;
-                if (vf)
-                    fdtable_slot_detach(vf);
-            } else {
-                vf = fdtable_high_detach_any(files, &high_cursor);
-            }
-            spin_unlock_irqrestore(&files->lock, f);
-            if (!vf)
-                break;
-            wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
-            fdtable_finish_detached_file(task, vf);
+    uint32_t high_cursor = 0;
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&files->lock);
+        vfile_t *vf;
+        if (cloexec_only) {
+            int fd = fdtable_high_find_cloexec(files);
+            vf = fd >= 0 ? fdtable_high_detach(files, fd, NULL) : NULL;
+        } else {
+            vf = fdtable_high_detach_any(files, &high_cursor);
         }
+        if (vf)
+            fdtable_slot_detach(vf);
+        spin_unlock_irqrestore(&files->lock, f);
+        if (!vf)
+            break;
+        wait_queue_wake_all(&files->readiness_waiters, 0, PROC_WAKE_EVENT);
+        fdtable_finish_detached_file(task, vf);
     }
 #endif
 }
