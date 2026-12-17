@@ -1046,10 +1046,12 @@ typedef struct a20_msg_recv_args {
 /*
  * Fused RPC (docs/zh/hybrid-kernel/00-design.md §4.1): one trap performs the
  * request send and the reply wait, sharing a single handle lookup and a
- * single rights check (READ|WRITE).  Semantics equal channel_send followed
- * by channel_recv on the same endpoint; the reply stage honors
- * A20_MSG_NONBLOCK (request may already be delivered when the reply stage
- * returns A20_ERR_WOULD_BLOCK — the caller can recv it later).
+ * single rights check (READ|WRITE).  Blocking calls default to a per-call
+ * private reply endpoint routed back through the service's next send on the
+ * same endpoint; A20_MSG_LEGACY_REPLY selects the legacy shared-endpoint
+ * reply semantics (also used with A20_MSG_NONBLOCK, where the request may
+ * already be delivered when the reply stage returns A20_ERR_WOULD_BLOCK —
+ * the caller can recv it later).
  */
 typedef struct a20_channel_call_args {
     uint32_t       size;

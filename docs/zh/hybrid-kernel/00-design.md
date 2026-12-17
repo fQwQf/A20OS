@@ -100,7 +100,7 @@ graph TD
 
 ### IPC 快路径
 
-`channel_call` 一次陷入完成"发送请求 + 等待回复"，单次句柄查找与参数校验；服务端唤醒走 priority-preempt 快路径，两个 ABI 共享。时间片捐赠在此基础上把同步 IPC 的两次调度排队减少为一次直接切换（同 CPU，含 SMP 同核；跨核回退 priority-preempt）。
+`channel_call` 一次陷入完成"发送请求 + 等待回复"，单次句柄查找与参数校验；阻塞调用默认使用每调用私有回复端点，避免共享服务端点上的多客户端回复错配；服务端唤醒走 priority-preempt 快路径，两个 ABI 共享。时间片捐赠在此基础上把同步 IPC 的两次调度排队减少为一次直接切换（同 CPU，含 SMP 同核；跨核回退 priority-preempt）。
 
 ### 服务化与稳定性
 

@@ -365,9 +365,10 @@ static int test_donate_pre_woken_fallback(void)
     int saw_pre_woken = 0;
     for (uint32_t attempt = 0; attempt < 8; attempt++) {
         uint32_t reply_len = MSG_LEN;
-        a20_status_t st = a20_channel_call(pair.endpoints[0], request,
-                                           MSG_LEN, 0, 0, reply, &reply_len,
-                                           0, 0);
+        a20_status_t st = a20_channel_call_flags(pair.endpoints[0], request,
+                                                 MSG_LEN, 0, 0, reply,
+                                                 &reply_len, 0, 0,
+                                                 A20_MSG_LEGACY_REPLY);
         if (st == -A20_ERR_INTERRUPTED) {
             reply_len = MSG_LEN;
             st = a20_channel_recv(pair.endpoints[0], reply, &reply_len,
@@ -424,9 +425,10 @@ static int test_queued_reply_deferred_wake(void)
     uint8_t reply[MSG_LEN];
     uint32_t reply_len = MSG_LEN;
     uint32_t reply_handle_count = 0;
-    a20_status_t st = a20_channel_call(pair.endpoints[0], request,
-                                      sizeof(request), 0, 0, reply,
-                                      &reply_len, 0, &reply_handle_count);
+    a20_status_t st = a20_channel_call_flags(pair.endpoints[0], request,
+                                             sizeof(request), 0, 0, reply,
+                                             &reply_len, 0, &reply_handle_count,
+                                             A20_MSG_LEGACY_REPLY);
     if (st < 0 || reply_len != sizeof(stale))
         return fail(67, "queued-reply call did not return stale reply");
     for (uint32_t i = 0; i < sizeof(stale); i++)
@@ -453,6 +455,121 @@ static int test_queued_reply_deferred_wake(void)
     a20_hdl_close(pair.endpoints[0]);
     a20_hdl_close(pair.endpoints[1]);
     put_str("NATIVE_IPC: queued-reply deferred wake PASS\n");
+    return 0;
+}
+
+#define CONC_CLIENTS 3
+#define CONC_ITERS   64
+
+typedef struct {
+    a20_handle_t ep;
+    uint32_t     id;
+    uint32_t     fail;
+    volatile uint32_t done;
+} conc_client_t;
+
+static void conc_client_entry(uint64_t argp)
+{
+    conc_client_t *c = (conc_client_t *)(uintptr_t)argp;
+    uint8_t req[MSG_LEN], rep[MSG_LEN];
+    for (uint32_t i = 0; i < CONC_ITERS; i++) {
+        for (uint32_t j = 0; j < MSG_LEN; j++)
+            req[j] = (uint8_t)(c->id * 37u + i * 7u + j);
+        uint32_t rl = MSG_LEN;
+        uint32_t rh = 0;
+        a20_status_t st = a20_channel_call(c->ep, req, MSG_LEN, 0, 0,
+                                           rep, &rl, 0, &rh);
+        if (st != (a20_status_t)MSG_LEN || rl != MSG_LEN || rh != 0) {
+            c->fail = 1;
+            break;
+        }
+        for (uint32_t j = 0; j < MSG_LEN; j++)
+            if (rep[j] != req[j]) {
+                c->fail = 2;
+                break;
+            }
+        if (c->fail)
+            break;
+    }
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+    a20_thread_exit(0);
+}
+
+/* Multiple clients sharing one service endpoint must each receive their own
+ * reply.  The private per-call reply path makes routing independent of which
+ * waiting thread the shared endpoint would otherwise wake. */
+static int test_private_reply_multiclient(void)
+{
+    a20_channel_pair_t pair;
+    if (a20_channel_create(&pair) != A20_OK)
+        return fail(70, "private-reply channel setup failed");
+    echo_ctx_t server;
+    uint64_t server_stack;
+    if (start_echo_server(&server, pair.endpoints[1],
+                          CONC_CLIENTS * CONC_ITERS,
+                          &server_stack) == A20_HANDLE_NULL)
+        return fail(71, "private-reply server start failed");
+
+    conc_client_t clients[CONC_CLIENTS];
+    uint64_t cstack[CONC_CLIENTS];
+    for (uint32_t i = 0; i < CONC_CLIENTS; i++) {
+        clients[i].ep = pair.endpoints[0];
+        clients[i].id = i + 1;
+        clients[i].fail = 0;
+        __atomic_store_n(&clients[i].done, 0, __ATOMIC_RELEASE);
+        if (a20_vm_alloc_pages(16, 3, &cstack[i]) != A20_OK)
+            return fail(72, "private-reply client stack failed");
+        a20_thread_create_args_t tc = {0};
+        tc.entry = (uint64_t)conc_client_entry;
+        tc.arg = (uint64_t)(uintptr_t)&clients[i];
+        tc.stack_base = (cstack[i] + 16 * 4096) & ~15ULL;
+        tc.stack_size = 16 * 4096;
+        if (a20_thread_create(&tc) < 0)
+            return fail(73, "private-reply client thread failed");
+    }
+    uint32_t spins = 0;
+    for (;;) {
+        int all_done = 1;
+        for (uint32_t i = 0; i < CONC_CLIENTS; i++)
+            if (!__atomic_load_n(&clients[i].done, __ATOMIC_ACQUIRE))
+                all_done = 0;
+        if (all_done)
+            break;
+        if (++spins > 2000000)
+            return fail(74, "private-reply clients timed out");
+        a20_thread_yield();
+    }
+    for (uint32_t i = 0; i < CONC_CLIENTS; i++)
+        if (clients[i].fail)
+            return fail(75, "private-reply client got a mismatched reply");
+    spins = 0;
+    while (!__atomic_load_n(&server.done, __ATOMIC_ACQUIRE) &&
+           ++spins < 2000000)
+        a20_thread_yield();
+    if (server.fail)
+        return fail(76, "private-reply server failed");
+    /* The explicit legacy flag must keep the shared-endpoint protocol
+     * working for callers/tests that intentionally rely on it. */
+    echo_ctx_t legacy;
+    uint64_t legacy_stack;
+    if (start_echo_server(&legacy, pair.endpoints[1], 1,
+                          &legacy_stack) == A20_HANDLE_NULL)
+        return fail(77, "legacy-reply server start failed");
+    uint8_t lreq[MSG_LEN], lrep[MSG_LEN];
+    for (uint32_t i = 0; i < MSG_LEN; i++)
+        lreq[i] = (uint8_t)(0x60 + i);
+    uint32_t llen = MSG_LEN, lhc = 0;
+    a20_status_t lst = a20_channel_call_flags(pair.endpoints[0], lreq,
+                                               MSG_LEN, 0, 0, lrep, &llen,
+                                               0, &lhc, A20_MSG_LEGACY_REPLY);
+    if (lst < 0 || llen != MSG_LEN || lhc != 0)
+        return fail(78, "legacy-reply call failed");
+    for (uint32_t i = 0; i < MSG_LEN; i++)
+        if (lrep[i] != lreq[i])
+            return fail(79, "legacy-reply payload mismatch");
+    a20_hdl_close(pair.endpoints[0]);
+    a20_hdl_close(pair.endpoints[1]);
+    put_str("NATIVE_IPC: private-reply multiclient PASS\n");
     return 0;
 }
 
@@ -538,6 +655,9 @@ int main(int argc, char **argv, char **envp)
     }
     a20_hdl_close(rep_h[0]);
     a20_hdl_close(evq);
+
+    if (test_private_reply_multiclient() != 0)
+        return 94;
 
     /* 3. NONBLOCK with no server: request is delivered, reply stage polls
      *    empty and reports WOULDBLOCK. */

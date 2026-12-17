@@ -12,9 +12,11 @@
 
 契约：
 
-- 回复阶段复用 `recv_begin_donate`（含同核捐赠语义，SMP 同 CPU 同样生效）；
+- **每调用私有回复（阻塞默认路径）**：每次阻塞 `channel_call` 创建一对私有回复 channel，请求消息绑定服务侧回复端点；服务在来源端点上的下一次 `channel_send` 自动路由到该私有端点，因此多个客户端并发调用同一服务端点不会互相拿到对方的回复。原子丢弃/关闭消息时释放私有端点，等待方收到 `CANCELED`；调用被信号打断时私有端点进入任务孤链接管列表，避免服务端回复时看到突然关闭的对端。远端集群代理端点（`A20_CHAN_TYPE_REMOTE`）不启用该路径；
+- 回复阶段复用 `recv_begin_donate` 的同核时间片捐赠；私有回复路径等待自己的 reply endpoint 时，通过 `reply_donate_from` 指向原请求端点，仍可把 CPU 直接交给停在原服务端点上的接收者（SMP 同 CPU 同样生效），回退时唤醒的也是原服务端点；
+- `A20_MSG_LEGACY_REPLY` 显式选择旧的共享端点回复路径；`A20_MSG_NONBLOCK` 语义与普通 send/recv 一致且保持共享端点语义；
 - 句柄随请求/回复传递，接收权限按 `ρ_recv = ρ_send ∩ ρ_transfer` 收敛；
-- 对端关闭返回 `CANCELED`；`NONBLOCK` 语义与普通 send/recv 一致；
+- 对端关闭返回 `CANCELED`；
 - 发送方必须用 NULL 句柄数组表示"无句柄"（空数组被视为非法参数）。
 
 ## 时间片捐赠（同步 IPC 快路径）

@@ -466,8 +466,12 @@ int64_t sys_a20_channel_send(const a20_syscall_args_t *args)
         goto out_data;
     }
 
-    r = a20_channel_send(ep, kdata, kargs.data_len,
+    a20_channel_ep_t *reply_target = a20_channel_task_take_reply(cur, ep);
+    a20_channel_ep_t *send_ep = reply_target ? reply_target : ep;
+    r = a20_channel_send(send_ep, kdata, kargs.data_len,
                          hinfos, actual_hcount, ht, kargs.flags);
+    if (reply_target)
+        a20_channel_ep_release(reply_target);
     /* Cluster proxy endpoints (docs/zh/cluster/03-kernel-impl.md §1): the
      * typed-channel refusal of a cross-node handle maps to
      * A20_ERR_CLUSTER_UNSUPPORTED instead of TYPE_MISMATCH. */
@@ -547,13 +551,17 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
     a20_channel_call_args_t kargs;
     A20_VALIDATE_AND_COPY(uargs, kargs);
 
-    if (kargs.flags & ~A20_MSG_NONBLOCK)
+    if (kargs.flags & ~(A20_MSG_NONBLOCK | A20_MSG_LEGACY_REPLY))
         return -A20_ERR_INVALID_ARGUMENT;
 
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
     if (!ht) return -A20_ERR_BAD_HANDLE;
     if (!task_cred_snapshot(cur)) return -A20_ERR_ACCESS;
+
+    a20_channel_ep_t *reply_cli = NULL;
+    uint32_t send_flags = kargs.flags & A20_MSG_NONBLOCK;
+    int private_reply = 0;
 
     a20_handle_entry_t entry;
     int64_t r = a20_handle_lookup_ref_internal(ht, kargs.channel,
@@ -576,6 +584,9 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
         r = -A20_ERR_ACCESS;
         goto out_ep;
     }
+
+    private_reply = !(kargs.flags & (A20_MSG_NONBLOCK | A20_MSG_LEGACY_REPLY))
+        && !(ep->chan_type && (ep->chan_type->flags & A20_CHAN_TYPE_REMOTE));
 
     /* ---- Send stage (mirrors sys_a20_channel_send) ---- */
     uint8_t data_inline[A20_CH_INLINE_DATA_BYTES];
@@ -659,10 +670,40 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
         goto out_data;
     }
 
-    r = a20_channel_send_dwc(ep, kdata, kargs.data_len,
-                             hinfos, actual_hcount, ht, kargs.flags, 1);
+    if (private_reply) {
+        a20_channel_ep_t *reply_srv = a20_channel_create(0, ep->chan_type);
+        if (!reply_srv) {
+            r = -A20_ERR_NO_MEMORY;
+            goto out_handles;
+        }
+        reply_cli = reply_srv->peer;
+        uint32_t integrity = a20_ht_get_integrity(ht);
+        a20_channel_ep_raise_integrity(reply_srv, integrity);
+        a20_channel_ep_raise_integrity(reply_cli, integrity);
+        /* Handoff the service-side reply endpoint to the message builder.
+         * defer_wake=1: the reply wait below performs the same same-CPU
+         * donation as the legacy path, using reply_donate_from to find the
+         * service waiter parked on the original request endpoint. */
+        reply_cli->reply_donate_from = ep;
+        __atomic_store_n(&cur->a20_ch_send_reply, reply_srv, __ATOMIC_RELEASE);
+        r = a20_channel_send_dwc(ep, kdata, kargs.data_len,
+                                 hinfos, actual_hcount, ht, send_flags, 1);
+        void *left = __atomic_exchange_n(&cur->a20_ch_send_reply, NULL,
+                                         __ATOMIC_ACQ_REL);
+        if (left)
+            a20_channel_ep_release((a20_channel_ep_t *)left);
+    } else {
+        r = a20_channel_send_dwc(ep, kdata, kargs.data_len,
+                                 hinfos, actual_hcount, ht, send_flags, 1);
+    }
     /* Cluster proxy mapping, see sys_a20_channel_send. */
     r = a20_clx_map_send_err(r, ep);
+
+    if (r < 0 && reply_cli) {
+        reply_cli->reply_donate_from = NULL;
+        a20_channel_ep_release(reply_cli);
+        reply_cli = NULL;
+    }
 
 out_handles:
     for (uint32_t i = 0; i < actual_hcount; i++)
@@ -674,17 +715,32 @@ out_data:
 
     /* ---- Reply stage (mirrors sys_a20_channel_recv) ---- */
     a20_recv_publish_context_t publish = {uargs, &kargs, 1};
+    a20_channel_ep_t *wait_ep = reply_cli ? reply_cli : ep;
     r = a20_channel_recv_txn(
-        ep, ht, kargs.flags, 1,
+        wait_ep, ht, send_flags, 1,
         (void *)(uintptr_t)kargs.reply_buf, kargs.reply_buf_len,
         (void *)(uintptr_t)kargs.reply_handle_buf,
         kargs.reply_handle_buf_count,
         (void *)(uintptr_t)kargs.reply_rights_buf, &publish,
         a20_channel_recv_publish);
+    if (reply_cli) {
+        reply_cli->reply_donate_from = NULL;
+        /* An interrupted blocking call may still receive a late reply from
+         * the service.  Keep the private endpoint alive in the task's
+         * orphan list so the server's send succeeds instead of seeing a
+         * closed peer; the task exit cleanup drains it. */
+        if (r == -A20_ERR_INTERRUPTED)
+            a20_channel_task_orphan_reply(cur, reply_cli);
+        else
+            a20_channel_ep_release(reply_cli);
+        reply_cli = NULL;
+    }
     a20_object_release(entry.object, entry.type);
     return r;
 
 out_ep:
+    if (reply_cli)
+        a20_channel_ep_release(reply_cli);
     a20_object_release(entry.object, entry.type);
     return r;
 }

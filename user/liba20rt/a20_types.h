@@ -1493,6 +1493,9 @@ typedef struct a20_device_block_attach_args {
 /* ---- Message flags (channel_send / channel_recv) ---- */
 
 #define A20_MSG_NONBLOCK   (1u << 0)  /* fail with WOULD_BLOCK instead of sleeping */
+/* Opt out of per-call private reply routing for channel_call; the legacy
+ * shared-endpoint reply path is kept for compatibility and protocol tests. */
+#define A20_MSG_LEGACY_REPLY (1u << 1)
 
 /* ========================================================================
  * Network structures (kernel/include/abi/native/types.h)

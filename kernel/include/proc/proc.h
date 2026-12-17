@@ -563,6 +563,13 @@ typedef struct task_t {
 #endif
     void     *a20_ht;   /* Native ABI handle table (separate from scratch_buf,
                          * which is reused by Linux ABI I/O buffers) */
+    /* Native channel_call private-reply state (kernel/ipc/a20_channel.c).
+     * reply_head/tail are a task-owned list of service-side reply endpoints
+     * awaiting a channel_send on the matching source endpoint; send_reply is
+     * the transient ownership handoff used while allocating a request. */
+    void     *a20_ch_reply_head;
+    void     *a20_ch_reply_tail;
+    void     *a20_ch_send_reply;
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
     /* Native ABI standard handles (fd 0/1/2 + root/cwd/self) declared by the
      * libc via A20_SYS_task_adopt.  exec preserves them for native processes

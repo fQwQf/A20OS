@@ -329,6 +329,10 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->a20_signal_blocked = parent ? a20_thread_sig_mask(parent, 0, 1) : 0;
 #endif
     t->thread_signal_info = NULL;
+    /* Per-thread channel-reply state never inherits across fork/clone. */
+    t->a20_ch_reply_head = NULL;
+    t->a20_ch_reply_tail = NULL;
+    t->a20_ch_send_reply = NULL;
     ARCH_TASK_INIT(t);
     t->limits.stack = parent ? parent->limits.stack : USER_STACK_MAX_SIZE;
     t->limits.nofile = parent ? parent->limits.nofile : MAX_FILES;

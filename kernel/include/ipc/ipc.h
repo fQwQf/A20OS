@@ -166,6 +166,10 @@ typedef enum a20_object_type {
 /* ---- Message flags ---- */
 
 #define A20_MSG_NONBLOCK   (1u << 0)  /* fail with WOULD_BLOCK instead of sleeping */
+/* Opt out of per-call private reply routing in channel_call.  The legacy
+ * shared-endpoint reply path is kept for protocol tests and callers that
+ * intentionally consume stale/shared replies. */
+#define A20_MSG_LEGACY_REPLY (1u << 1)
 
 #define A20_TIMEOUT_INFINITE  ((uint64_t)-1)
 
@@ -255,6 +259,7 @@ typedef struct a20_ch_message {
 } a20_ch_message_t;
 
 struct a20_ht_internal;
+struct task_t;
 
 typedef struct a20_channel_ep {
     refcount_t              refcount;
@@ -294,6 +299,14 @@ typedef struct a20_channel_ep {
     void                  (*peer_close_ref)(void *ctx);
     void                  (*peer_close_put)(void *ctx);
     void                   *peer_close_ctx;
+    /* Per-call reply routing (task-owned linked list; only reply endpoints
+     * are linked here).  pending_from holds the endpoint whose receive
+     * produced this reply target, or NULL for a detached orphan reply. */
+    struct a20_channel_ep  *pending_next;
+    struct a20_channel_ep  *pending_from;
+    /* Private reply client endpoint only: source request endpoint whose
+     * peer holds the parked service waiter used for same-CPU donation. */
+    struct a20_channel_ep  *reply_donate_from;
 } a20_channel_ep_t;
 
 typedef struct a20_watch_entry {
@@ -448,6 +461,16 @@ void a20_channel_ep_peer_shutdown(a20_channel_ep_t *ep);
  * reference, in one place.  Registered as the minimal a20_channel.c patch
  * in docs/zh/cluster/03-kernel-impl.md §1 (2026-10). */
 a20_channel_ep_t *a20_channel_ep_peer_ref(a20_channel_ep_t *ep);
+
+/* Per-call private reply routing.  A blocking channel_call creates a
+ * private reply pair and binds its service-side endpoint to the request
+ * message; the receiver's next channel_send on the same endpoint consumes
+ * that binding, while a discarded message releases it.  These helpers are
+ * internal to the channel/syscall layer. */
+a20_channel_ep_t *a20_channel_task_take_reply(struct task_t *task,
+                                              a20_channel_ep_t *from_ep);
+void a20_channel_task_orphan_reply(struct task_t *task, a20_channel_ep_t *ep);
+void a20_channel_task_exit(struct task_t *task);
 
 /* ---- Event queue API ---- */
 
