@@ -83,7 +83,11 @@ typedef struct futex_requeue_arg {
 
 /* Cache-line-aligned futex bucket: pairs the wait queue with its in-flight
  * wait-admission counter so distinct buckets never false-share across CPUs. */
-typedef struct __attribute__((aligned(64))) futex_bucket {
+typedef struct
+#ifndef CONFIG_MCU
+    __attribute__((aligned(64)))
+#endif
+    futex_bucket {
     wait_queue_t q;
     uint32_t active;
 } futex_bucket_t;
