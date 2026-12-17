@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=A20 Wine Windows Program Loader
+Comment=Run Windows executables via A20OS Wine (auto Venus/DXVK/virgl/software fallback)
+TryExec=/usr/bin/wine
+Exec=/usr/local/bin/a20-wine %f
+Icon=application-x-executable
+MimeType=application/x-ms-dos-executable;application/x-dosexec;application/x-msdownload;application/vnd.microsoft.portable-executable;
+NoDisplay=true
+StartupNotify=true

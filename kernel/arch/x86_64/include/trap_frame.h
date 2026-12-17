@@ -23,9 +23,15 @@ typedef struct {
     uint64_t user_fs_base;        /* 184: MSR_FS_BASE, the user TLS base        */
     uint64_t saved_kstack;        /* 192: original task->kstack (saved ctx ptr) */
     uint64_t user_gs_base;        /* 200: user GS; kernel IRQs reuse for trap state */
+    uint64_t trapno;              /* 208: hardware vector (0..255) or 0 on syscall */
+    uint64_t error_code;          /* 216: hardware error code (0 if none)          */
+    uint64_t cr2;                 /* 224: CR2 on #PF, 0 otherwise                  */
+    uint64_t _pad_trap;           /* 232: reserved (16-byte alignment / compat)    */
 } __attribute__((aligned(16))) trap_context_t;
 
-_Static_assert(sizeof(trap_context_t) == 26 * 8, "TrapContext must be 208 bytes");
+_Static_assert(sizeof(trap_context_t) == 30 * 8, "TrapContext must be 240 bytes");
+
+#define X86_64_FPU_STORAGE_SIZE (64U + X86_64_XSAVE_MAX_SIZE)
 
 /*
  * Task context layout for x86_64.
@@ -40,19 +46,25 @@ typedef struct {
     uint64_t cr3;
     uint64_t padding[5];  /* total = 16*8 = 128 bytes */
     /*
-     * FPU/SSE state (fxsave64 area).  XMM registers are caller-saved in the
-     * SysV ABI, so a timer preemption must preserve them or the next task
-     * clobbers the interrupted thread's SIMD state -- musl memcpy/memset,
-     * glib and GTK all use SSE, and corruption there produces the wild
-     * pointers seen as SIGSEGV.  The kernel is built -mgeneral-regs-only and
-     * never touches the FPU itself.  __switch fxsaves/fxrstors this area;
-     * it must be 16-byte aligned.
+     * FPU/SSE/AVX state (fxsave64 or xsave64 area).  XMM/YMM registers are
+     * caller-saved in the SysV ABI, so a timer preemption must preserve them
+     * or the next task clobbers the interrupted thread's SIMD state.  The
+     * kernel is built -mgeneral-regs-only and never touches the FPU itself.
+     * kmalloc(KERNEL_STACK_SIZE) returns page + 16 (16 mod 64), so reserve 64
+     * bytes of slack and align the live save pointer to 64 bytes via
+     * x86_64_task_fpu_ptr() and `leaq 191(%reg), %r9; andq $-64, %r9` in
+     * switch.S.
      */
-    uint8_t fpu[512] __attribute__((aligned(16)));
+    uint8_t fpu_storage[X86_64_FPU_STORAGE_SIZE] __attribute__((aligned(16)));
 } task_context_t;
 
-_Static_assert(sizeof(task_context_t) == 16 * 8 + 512,
-               "TaskContext must be 640 bytes");
+_Static_assert(sizeof(task_context_t) == 16 * 8 + X86_64_FPU_STORAGE_SIZE,
+               "TaskContext must be 1216 bytes");
+
+static inline uint8_t *x86_64_task_fpu_ptr(const task_context_t *ctx) {
+    uintptr_t p = (uintptr_t)ctx->fpu_storage;
+    return (uint8_t *)((p + 63ULL) & ~(uintptr_t)63ULL);
+}
 
 /*
  * Signal context (Linux `struct sigcontext` / libc `mcontext_t`).  The layout
@@ -77,9 +89,9 @@ _Static_assert(sizeof(arch_sigcontext_t) == 256, "sigcontext must match Linux mc
 
 #define ARCH_SIGFRAME_EXTRA_FIELDS uint64_t arch_extra;
 
-#define TRAP_CONTEXT_SIZE   (26 * 8)
+#define TRAP_CONTEXT_SIZE   (30 * 8)
 #define TASK_CONTEXT_SIZE   (16 * 8)
-#define KTRAP_CONTEXT_SIZE  (26 * 8)
+#define KTRAP_CONTEXT_SIZE  (30 * 8)
 #define ARCH_SYSCALL_TRACE_MIN_PID 3
 
 extern void __trap_from_user(void);
@@ -188,10 +200,13 @@ static inline void arch_task_context_set_initial_sp(task_context_t *ctx,
      * store so the compiler cannot dead-store-eliminate the write. */
     *(volatile uint64_t *)&ctx->padding[0] = stack_top;
     /* A fresh task must start with the architectural FPU defaults (x87
-     * control word 0x037F, MXCSR 0x1F80); the caller zeroed the context, and
-     * a zeroed MXCSR would unmask every SSE exception. */
-    *(uint16_t *)(void *)(ctx->fpu + 0) = 0x037F;
-    *(uint32_t *)(void *)(ctx->fpu + 24) = 0x1F80;
+     * control word 0x037F, MXCSR 0x1F80) and zeroed XSAVE header so
+     * xrstor64 / fxrstor64 initializes x87/SSE/AVX cleanly without #GP. */
+    uint8_t *fpu = x86_64_task_fpu_ptr(ctx);
+    for (unsigned i = 0; i < X86_64_XSAVE_MAX_SIZE / 8U; i++)
+        ((uint64_t *)(void *)fpu)[i] = 0;
+    *(uint16_t *)(void *)(fpu + 0) = 0x037F;
+    *(uint32_t *)(void *)(fpu + 24) = 0x1F80;
 }
 
 /* Stack pointer __switch will resume this context with: __switch loads rsp
@@ -233,9 +248,9 @@ static inline void arch_trap_ctx_set_user_entry(trap_context_t *ctx,
 static inline void arch_trap_ctx_set_kernel_stack(trap_context_t *ctx, uint64_t ksp) {
     ctx->kernel_stack_top = ksp;
     if (ctx->cs == 0)
-        ctx->cs = 0x1B;
+        ctx->cs = X86_64_USER64_CS_SEL;
     if (ctx->ss == 0)
-        ctx->ss = 0x23;
+        ctx->ss = X86_64_USER_DS_SEL;
 }
 
 static inline uint64_t arch_trap_ctx_get_kernel_stack(const trap_context_t *ctx, uint64_t fallback) {
@@ -282,35 +297,11 @@ static inline uint64_t arch_signal_tramp_pte_flags(void) {
     return PTE_V | PTE_R | PTE_X | PTE_U | PTE_A | PTE_D;
 }
 
-static inline void arch_signal_build_mcontext(arch_sigcontext_t *sc,
-                                              const trap_context_t *ctx) {
-    sc->gregs[0]  = ctx->r8;
-    sc->gregs[1]  = ctx->r9;
-    sc->gregs[2]  = ctx->r10;
-    sc->gregs[3]  = ctx->r11;
-    sc->gregs[4]  = ctx->r12;
-    sc->gregs[5]  = ctx->r13;
-    sc->gregs[6]  = ctx->r14;
-    sc->gregs[7]  = ctx->r15;
-    sc->gregs[8]  = ctx->rdi;
-    sc->gregs[9]  = ctx->rsi;
-    sc->gregs[10] = ctx->rbp;
-    sc->gregs[11] = ctx->rbx;
-    sc->gregs[12] = ctx->rdx;
-    sc->gregs[13] = ctx->rax;
-    sc->gregs[14] = ctx->rcx;
-    sc->gregs[15] = ctx->rsp;
-    sc->gregs[16] = ctx->rip;
-    sc->gregs[17] = ctx->rflags;
-    sc->gregs[18] = ctx->cs & 0xffff;
-    sc->gregs[19] = 0;
-    sc->gregs[20] = 0;
-    sc->gregs[21] = 0;
-    sc->gregs[22] = 0;
-    sc->fpregs = 0;
-    __asm__ __volatile__("fxsave64 (%0)" ::
-                         "r"((void *)((char *)sc + X86_SIGCTX_FPSTATE_OFF)) : "memory");
-}
+#define X86_64_RFLAGS_USER_MASK  0x00240DD5UL
+#define X86_64_RFLAGS_FIXED_MASK 0x00000202UL
+
+void arch_signal_build_mcontext(arch_sigcontext_t *sc,
+                                const trap_context_t *ctx);
 
 static inline void arch_signal_build_frame_extra(void *extra,
                                                  const trap_context_t *ctx) {
@@ -318,29 +309,8 @@ static inline void arch_signal_build_frame_extra(void *extra,
     (void)ctx;
 }
 
-static inline void arch_signal_restore_mcontext(trap_context_t *ctx,
-                                                const arch_sigcontext_t *sc) {
-    ctx->r8  = sc->gregs[0];
-    ctx->r9  = sc->gregs[1];
-    ctx->r10 = sc->gregs[2];
-    ctx->r11 = sc->gregs[3];
-    ctx->r12 = sc->gregs[4];
-    ctx->r13 = sc->gregs[5];
-    ctx->r14 = sc->gregs[6];
-    ctx->r15 = sc->gregs[7];
-    ctx->rdi = sc->gregs[8];
-    ctx->rsi = sc->gregs[9];
-    ctx->rbp = sc->gregs[10];
-    ctx->rbx = sc->gregs[11];
-    ctx->rdx = sc->gregs[12];
-    ctx->rax = sc->gregs[13];
-    ctx->rcx = sc->gregs[14];
-    ctx->rsp = sc->gregs[15];
-    ctx->rip = sc->gregs[16];
-    ctx->rflags = sc->gregs[17];
-    __asm__ __volatile__("fxrstor64 (%0)" ::
-                         "r"((const void *)((const char *)sc + X86_SIGCTX_FPSTATE_OFF)) : "memory");
-}
+void arch_signal_restore_mcontext(trap_context_t *ctx,
+                                  const arch_sigcontext_t *sc);
 
 static inline void arch_signal_restore_frame_extra(trap_context_t *ctx,
                                                    const void *extra) {
@@ -357,8 +327,9 @@ static inline void arch_ptrace_rewind_syscall(trap_context_t *ctx) {
 }
 
 /* PTRACE_SINGLESTEP: set the trap flag; the resulting #DB is delivered as
- * SIGTRAP (see trap.S: vec 1 maps to CAUSE_BREAKPOINT), and the delivery
- * path clears TF before the stop so the step is one-shot. */
+ * SIGTRAP (vec 1 maps to CAUSE_X86_DEBUG -> TRAP_TRACE in
+ * arch_handle_user_exception()), and the delivery path clears TF before
+ * the stop so the step is one-shot. */
 #define X86_64_RFLAGS_TF (1UL << 8)
 static inline void arch_ptrace_set_step(trap_context_t *ctx) {
     ctx->rflags |= X86_64_RFLAGS_TF;

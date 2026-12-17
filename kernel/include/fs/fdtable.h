@@ -187,6 +187,7 @@ int  fdtable_close_active(int fd);
 int  fdtable_dup(task_t *task, int oldfd, int minfd, int flags);
 int  fdtable_dup_current(int oldfd, int minfd, int flags);
 int  fdtable_dup_to(task_t *task, int oldfd, int newfd, int flags);
+int  fdtable_dup2(task_t *task, int oldfd, int newfd);
 int  fdtable_get_cloexec(task_t *task, int fd);
 int  fdtable_set_cloexec(task_t *task, int fd, int cloexec);
 /* A poll registers one interest mask for all its local descriptors. Slots

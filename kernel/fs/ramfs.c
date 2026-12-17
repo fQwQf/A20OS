@@ -35,6 +35,7 @@ typedef struct ramfs_inode {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
+    int seals;
     mutex_t data_lock;
     spinlock_t fifo_lock;
     int fifo_readers;
@@ -424,6 +425,9 @@ static vnode_t *ramfs_make_vnode_locked(mount_t *mnt, ramfs_inode_t *inode) {
     vn->gid = inode->gid;
 
     vn->size = inode->size;
+    vn->seals = __atomic_load_n(&inode->seals, __ATOMIC_ACQUIRE);
+    mutex_init(&vn->write_lock);
+    spin_init(&vn->seal_lock);
     vnode_ref_init(vn, 1);
     vn->mnt = mnt;
     vn->fs_data = (void *)inode;
@@ -1018,6 +1022,12 @@ static vnode_ops_t g_ramfs_vnode_ops = {
     .readlink = ramfs_vnode_readlink,
     .truncate = ramfs_vnode_truncate,
     .readpage = ramfs_vnode_readpage,
+    /* ramfs_vnode_readpage already spans multi-page windows via ramfs_pread().
+     * Exposing readpages lets private file faults on tmpfs/ramfs retain
+     * canonical page-cache COW leaves (matching Linux tmpfs and ext4), so
+     * unwritten MAP_PRIVATE mappings (such as Wine's __wine_session under
+     * force_exec_prot) stay coherent with concurrent MAP_SHARED writers. */
+    .readpages = ramfs_vnode_readpage,
     .writepage = ramfs_vnode_writepage,
     .chmod = ramfs_vnode_chmod,
     .chown = ramfs_vnode_chown,
@@ -1314,4 +1324,12 @@ int ramfs_populate_overlay(void) {
         return r;
 #endif
     return 0;
+}
+
+void ramfs_inode_set_seals(vnode_t *vn, int seals)
+{
+    if (!vn || !vn->mnt || vn->mnt->type != FS_TYPE_RAMFS || !vn->fs_data)
+        return;
+    ramfs_inode_t *inode = (ramfs_inode_t *)vn->fs_data;
+    __atomic_store_n(&inode->seals, seals, __ATOMIC_RELEASE);
 }

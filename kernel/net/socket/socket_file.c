@@ -54,7 +54,7 @@ static int net_vfile_write(vfile_t *vf, const char *buf, size_t count) {
         return s->ever_connected ? -EPIPE
                                   : net_notconn(NET_NOTCONN_VFS_WRITE_NO_PCB);
     if (s->domain == AF_UNIX)
-        return net_unix_socket_sendto(s, buf, count, NULL, 0);
+        return net_unix_socket_sendto(s, buf, count, 0, NULL, 0);
 
     /* Destination first, outside any lock: it comes from a whole-table scan that
      * walks the registry a bucket at a time, and the scan hands back a
@@ -162,7 +162,7 @@ static size_t net_vfile_poll_sources(vfile_t *vf, short events,
     if (!s || !sources)
         return 0;
     size_t count = 0;
-    if (((events & POLLIN) || !(events & (POLLIN | POLLOUT))) && count < max) {
+    if (((events & (POLLIN | POLLRDHUP)) || !(events & (POLLIN | POLLOUT))) && count < max) {
         wait_queue_t *queue = s->listening ? &s->accept_waitq : &s->read_waitq;
         sources[count++] = (readiness_source_t){ queue, 0, 0 };
         if (s->ch_ep && count < max)

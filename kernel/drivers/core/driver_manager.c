@@ -289,6 +289,19 @@ static uint32_t manager_cap_rights(const a20_driver_descriptor_t *desc,
     return rights ? rights : A20_DEVICE_CAP_ALL;
 }
 
+/* Unified wildcard PCI matching policy shared by boot discovery and hotplug.
+ * Only class-matched kernel modules (e.g. intel-hda, nvme) declaring an
+ * explicit full wildcard (0xFFFFFFFF:0xFFFFFFFF) are eligible. */
+static int manager_is_pci_wildcard_match(const a20_driver_descriptor_t *desc,
+                                         const a20_driver_match_t *match)
+{
+    return desc && match &&
+           desc->placement == A20_DRIVER_PLACEMENT_KERNEL_MODULE &&
+           match->bus == A20_DRIVER_BUS_PCI &&
+           match->vendor == 0xFFFFFFFFU &&
+           match->device == 0xFFFFFFFFU;
+}
+
 static int manager_match_present(const a20_driver_descriptor_t *desc,
                                  const a20_driver_id_table_t *ids,
                                  const a20_driver_match_table_t *matches)
@@ -306,6 +319,17 @@ static int manager_match_present(const a20_driver_descriptor_t *desc,
             break;
         if (udriver_match_present(match->bus, match->vendor, match->device))
             return 1;
+        /* VirtIO-MMIO kernel modules (virtio-gpu, virtio-net, virtio-snd,
+         * virtio-input, virtio-rng) encode their VirtIO device ID as
+         * A20_DRIVER_MATCH(A20_DRIVER_BUS_MMIO, 0, <virtio_type>). */
+        if (match->bus == A20_DRIVER_BUS_MMIO && !match->vendor &&
+            match->device) {
+            device_t *dev = device_find_get_by_virtio_type(match->device);
+            if (dev) {
+                device_put(dev);
+                return 1;
+            }
+        }
         /* Fixed-address packages describe the device by its MMIO base.  The
          * device may be published by firmware or the board fallback long
          * before the runtime store is indexed, so check the registry now
@@ -318,6 +342,15 @@ static int manager_match_present(const a20_driver_descriptor_t *desc,
             }
         }
         if (match->bus == A20_DRIVER_BUS_PCI) {
+            if (manager_is_pci_wildcard_match(desc, match)) {
+                /* Only activate wildcard PCI class modules on boot when the
+                 * system actually enumerated at least one PCI function. */
+                if (pci_has_registered_devices())
+                    return 1;
+                continue;
+            }
+            if (match->vendor == 0xFFFFFFFFU || match->device == 0xFFFFFFFFU)
+                continue;
             pci_user_device_info_t info;
             if (pci_user_device_find_any((uint16_t)match->vendor,
                                          (uint16_t)match->device, &info,
@@ -621,6 +654,9 @@ static int manager_entry_matches_device(const struct driver_index_entry *entry,
                 return 1;
             continue;
         }
+        if (bus == A20_DRIVER_BUS_PCI &&
+            manager_is_pci_wildcard_match(&entry->desc, match))
+            return 1;
         if (match->vendor == vendor && match->device == device)
             return 1;
     }

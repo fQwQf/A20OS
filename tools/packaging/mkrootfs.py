@@ -42,6 +42,19 @@ ELF_MACHINES = {
     "x86_64": 62,
     "loongarch64": 258,
     "arm32": 40, "armv7m": 40,
+    "ppc64le": 21,
+}
+
+# (e_machine, EI_CLASS: 1=ELFCLASS32 / 2=ELFCLASS64, EI_DATA: 1=ELFDATA2LSB)
+ELF_ARCH_SPEC = {
+    "riscv64": (243, 2, 1),
+    "riscv32": (243, 1, 1),
+    "aarch64": (183, 2, 1),
+    "x86_64": (62, 2, 1),
+    "loongarch64": (258, 2, 1),
+    "arm32": (40, 1, 1),
+    "armv7m": (40, 1, 1),
+    "ppc64le": (21, 2, 1),
 }
 
 DEFAULT_ALPINE_MIRROR = "https://mirrors.ustc.edu.cn/alpine"
@@ -191,6 +204,325 @@ def elf_machine(path: Path) -> int | None:
     if len(head) < 20 or head[:4] != b"\x7fELF" or head[5] == 2:
         return None
     return struct.unpack_from("<H", head, 18)[0]
+
+
+def _elf_probe_header(arch: str, et_type: int = 2) -> bytes | None:
+    spec = ELF_ARCH_SPEC.get(arch)
+    if spec is None:
+        return None
+    e_machine, ei_class, ei_data = spec
+    return (
+        b"\x7fELF"
+        + bytes((ei_class, ei_data, 1, 0))
+        + b"\x00" * 8
+        + struct.pack("<HH", et_type, e_machine)
+    )
+
+
+def _binfmt_entry_matches(text: str, probe: bytes) -> bool:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "enabled":
+        return False
+    offset = 0
+    flags = ""
+    magic_hex = ""
+    mask_hex = ""
+    for line in lines[1:]:
+        if line.startswith("offset "):
+            try:
+                offset = int(line.split(None, 1)[1].strip(), 0)
+            except ValueError:
+                return False
+        elif line.startswith("flags: "):
+            flags = line.split(":", 1)[1].strip()
+        elif line.startswith("magic "):
+            magic_hex = line.split(None, 1)[1].strip()
+        elif line.startswith("mask "):
+            mask_hex = line.split(None, 1)[1].strip()
+    # apk runs package scripts inside chroot(staging); only fix-binary ('F')
+    # entries keep an open kernel file descriptor reachable inside chroot.
+    if "F" not in flags or not magic_hex:
+        return False
+    try:
+        magic = bytes.fromhex(magic_hex)
+        mask = bytes.fromhex(mask_hex) if mask_hex else (b"\xff" * len(magic))
+    except ValueError:
+        return False
+    if len(mask) != len(magic) or offset < 0 or offset + len(magic) > len(probe):
+        return False
+    # Require the entry to actually match EI_CLASS (byte 4) and e_machine
+    # (bytes 18..19) so 32-bit/64-bit variants sharing e_machine (e.g.
+    # riscv32 vs riscv64) cannot cross-match.
+    for req_byte in (0, 1, 2, 3, 4, 18, 19):
+        if req_byte < offset or req_byte >= offset + len(magic):
+            return False
+        if mask[req_byte - offset] == 0:
+            return False
+    for idx, (m_b, k_b) in enumerate(zip(magic, mask)):
+        if (probe[offset + idx] & k_b) != (m_b & k_b):
+            return False
+    return True
+
+
+def host_can_exec_arch(
+    arch: str,
+    binfmt_dir: Path = Path("/proc/sys/fs/binfmt_misc"),
+    host_machine: str | None = None,
+) -> bool:
+    """Return True when the host kernel can directly execute `arch` ELF binaries
+    inside chroot(staging) during apk script execution."""
+    machine = host_machine if host_machine is not None else os.uname().machine
+    if machine == arch:
+        return True
+    probe_exec = _elf_probe_header(arch, et_type=2)
+    probe_dyn = _elf_probe_header(arch, et_type=3)
+    if probe_exec is None or probe_dyn is None:
+        return False
+    if not binfmt_dir.is_dir():
+        return False
+    status_path = binfmt_dir / "status"
+    try:
+        if status_path.read_text(encoding="utf-8", errors="replace").strip() != "enabled":
+            return False
+        entries = list(binfmt_dir.iterdir())
+    except OSError:
+        return False
+    matched_exec = False
+    matched_dyn = False
+    for entry in entries:
+        if entry.name in ("register", "status"):
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _binfmt_entry_matches(text, probe_exec):
+            matched_exec = True
+        if _binfmt_entry_matches(text, probe_dyn):
+            matched_dyn = True
+        if matched_exec and matched_dyn:
+            return True
+    return False
+
+
+def finish_noscripts_rootfs(staging: Path, cache_dir: Path,
+                            sudo: list[str], arch: str) -> None:
+    """Synthesize essential BusyBox symlinks and service accounts when apk ran
+    with --no-scripts on a cross-architecture host without binfmt_misc."""
+    # 1. BusyBox applet symlinks from /etc/busybox-paths.d/*
+    bb_dir = staging / "etc" / "busybox-paths.d"
+    if bb_dir.is_dir():
+        links: list[Path] = []
+        for path_file in sorted(bb_dir.iterdir()):
+            if not path_file.is_file():
+                continue
+            for raw in path_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                rel = raw.strip().lstrip("/")
+                if not rel:
+                    continue
+                dst = staging / rel
+                if dst.exists() or dst.is_symlink():
+                    continue
+                links.append(dst)
+        if links:
+            if sudo:
+                script = "\n".join(
+                    f"mkdir -p {shlex.quote(str(p.parent))} && ln -s /bin/busybox {shlex.quote(str(p))}"
+                    for p in links
+                )
+                run(["sh", "-e"], sudo, input=script.encode())
+            else:
+                for p in links:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink("/bin/busybox", p)
+
+    # 2. Synthesize missing system groups/users declared by apk .pre/.post-install
+    passwd_path = staging / "etc" / "passwd"
+    group_path = staging / "etc" / "group"
+    passwd_lines = (passwd_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if passwd_path.is_file() else [])
+    group_lines = (group_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                   if group_path.is_file() else [])
+    users = read_name_id_map(passwd_path)
+    groups = read_name_id_map(group_path)
+    used_uids = set(users.values())
+    used_gids = set(groups.values())
+
+    def next_sys_id(used: set[int]) -> int:
+        cand = 100
+        while cand in used:
+            cand += 1
+        used.add(cand)
+        return cand
+
+    def ensure_group(name: str, gid: int | None = None) -> int:
+        if name in groups:
+            return groups[name]
+        if gid is None or gid in used_gids:
+            gid = next_sys_id(used_gids)
+        else:
+            used_gids.add(gid)
+        groups[name] = gid
+        group_lines.append(f"{name}:x:{gid}:")
+        return gid
+
+    def add_group_member(group_name: str, member: str) -> None:
+        ensure_group(group_name)
+        for idx, line in enumerate(group_lines):
+            parts = line.split(":")
+            if len(parts) >= 4 and parts[0] == group_name:
+                members = [m for m in parts[3].split(",") if m]
+                if member not in members:
+                    members.append(member)
+                    parts[3] = ",".join(members)
+                    group_lines[idx] = ":".join(parts)
+                return
+
+    addgroup_ops: list[list[str]] = []
+    adduser_ops: list[list[str]] = []
+    for archive in installed_archives(staging, cache_dir):
+        try:
+            with tarfile.open(archive, "r:gz") as tar:
+                for script_name in (".pre-install", ".post-install"):
+                    try:
+                        member = tar.getmember(script_name)
+                    except KeyError:
+                        continue
+                    fh = tar.extractfile(member)
+                    if fh is None:
+                        continue
+                    text = fh.read().decode("utf-8", errors="replace")
+                    for raw_line in text.splitlines():
+                        line = raw_line.split("#", 1)[0].strip()
+                        if not line:
+                            continue
+                        for stmt in re.split(r"[;&|]+", line):
+                            stmt = re.sub(r"\d*>>?\s*\S+", "", stmt).strip()
+                            if not stmt:
+                                continue
+                            try:
+                                toks = shlex.split(stmt)
+                            except ValueError:
+                                print(f"mkrootfs: note: could not parse {archive.name}:{script_name} line: {stmt!r}",
+                                      file=sys.stderr)
+                                continue
+                            if not toks:
+                                continue
+                            cmd_name = Path(toks[0]).name
+                            if cmd_name == "addgroup":
+                                addgroup_ops.append(toks[1:])
+                            elif cmd_name == "adduser":
+                                adduser_ops.append(toks[1:])
+        except (tarfile.TarError, OSError) as exc:
+            print(f"mkrootfs: warning: skipping unreadable archive {archive}: {exc}",
+                  file=sys.stderr)
+            continue
+
+    for toks in addgroup_ops:
+        gid = None
+        pos: list[str] = []
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t == "-g" and i + 1 < len(toks):
+                try:
+                    gid = int(toks[i + 1])
+                except ValueError:
+                    pass
+                i += 2
+            elif t.startswith("-"):
+                i += 1
+            else:
+                pos.append(t)
+                i += 1
+        if len(pos) == 1:
+            ensure_group(pos[0], gid)
+        elif len(pos) == 2:
+            add_group_member(pos[1], pos[0])
+
+    for toks in adduser_ops:
+        home = "/dev/null"
+        shell = "/sbin/nologin"
+        gecos = ""
+        grp = None
+        uid = None
+        pos = []
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t in ("-h", "-s", "-G", "-g", "-u") and i + 1 < len(toks):
+                val = toks[i + 1]
+                if t == "-h":
+                    home = val
+                elif t == "-s":
+                    shell = val
+                elif t == "-G":
+                    grp = val
+                elif t == "-g":
+                    gecos = val
+                elif t == "-u":
+                    try:
+                        uid = int(val)
+                    except ValueError:
+                        pass
+                i += 2
+            elif t.startswith("-"):
+                i += 1
+            else:
+                pos.append(t)
+                i += 1
+        if len(pos) == 2 and grp is None and uid is None:
+            add_group_member(pos[1], pos[0])
+        elif len(pos) == 1:
+            uname = pos[0]
+            if uname not in users:
+                gname = grp or uname
+                gid = ensure_group(gname)
+                if uid is None or uid in used_uids:
+                    uid = next_sys_id(used_uids)
+                else:
+                    used_uids.add(uid)
+                users[uname] = uid
+                passwd_lines.append(f"{uname}:x:{uid}:{gid}:{gecos or uname}:{home}:{shell}")
+                add_group_member(gname, uname)
+
+    def write_staging_text(path: Path, content: str) -> None:
+        if sudo:
+            run(["sh", "-c", f"mkdir -p {shlex.quote(str(path.parent))} && cat > {shlex.quote(str(path))}"],
+                sudo, input=content.encode())
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+    write_staging_text(group_path, "\n".join(group_lines) + "\n")
+    write_staging_text(passwd_path, "\n".join(passwd_lines) + "\n")
+
+    # 3. Ensure /etc/shells and /etc/machine-id when expected
+    shells_path = staging / "etc" / "shells"
+    existing_shells = (shells_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                       if shells_path.is_file() else [])
+    for sh_bin in ("/bin/sh", "/bin/ash", "/bin/bash", "/bin/zsh"):
+        if ((staging / sh_bin.lstrip("/")).exists() or (staging / sh_bin.lstrip("/")).is_symlink()) and sh_bin not in existing_shells:
+            existing_shells.append(sh_bin)
+    if existing_shells:
+        write_staging_text(shells_path, "\n".join(existing_shells) + "\n")
+
+    # Record reduced-mode cross-arch assembly metadata instead of fabricating a
+    # constant /etc/machine-id (platform-setup generates a per-instance ID at
+    # first boot via dbus-uuidgen --ensure).
+    write_staging_text(staging / "etc" / "a20-assembly-mode",
+                       f"noscripts-foreign-arch={arch}\n")
+
+    # Explicitly validate essential service accounts for installed daemons.
+    missing_accts: list[str] = []
+    if (staging / "usr" / "bin" / "dbus-daemon").exists() and "messagebus" not in users:
+        missing_accts.append("user:messagebus")
+    if (staging / "usr" / "lib" / "polkit-1" / "polkitd").exists() and "polkitd" not in users:
+        missing_accts.append("user:polkitd")
+    if (staging / "usr" / "bin" / "seatd").exists() and "seat" not in groups:
+        missing_accts.append("group:seat")
+    if missing_accts:
+        die(f"noscripts rootfs synthesis missing required service accounts: {', '.join(missing_accts)}")
 
 
 def check_overlay_elf_arch(overlay: Path, arch: str) -> None:
@@ -672,9 +1004,15 @@ def main() -> None:
             cmd += ["--keys-dir", str(keys_dir)]
         for repo in repos:
             cmd += ["-X", repo]
+        can_exec = host_can_exec_arch(args.arch)
         install = [*cmd, "add", "--initdb", "--cache-packages"]
         if args.usermode:
             install.append("--usermode")
+        if not can_exec:
+            install.append("--no-scripts")
+            print(f"mkrootfs: note: host ({os.uname().machine}) cannot execute "
+                  f"{args.arch} binaries without binfmt_misc; using --no-scripts",
+                  file=sys.stderr)
         # Refresh unsigned repo indexes once, before solving against them.
         run(install + (["-U"] if args.allow_untrusted else []), sudo)
         logical = args.size_mb * MIB
@@ -698,6 +1036,8 @@ def main() -> None:
         for overlay in args.overlay:
             apply_overlay(overlay, staging, sudo)
         run(cmd, sudo, preexec_fn=preexec)
+        if not can_exec:
+            finish_noscripts_rootfs(staging, cache_dir, sudo, args.arch)
         if args.installed_packages:
             db = staging / "lib/apk/db/installed"
             try:
@@ -712,17 +1052,22 @@ def main() -> None:
         # The stock 4.20.1 GTK helper drops main's reference on D-Bus loss.
         # Build the reviewed source patch before explicit overlays (which
         # retain their normal precedence over packaged files).
-        if (staging / 'usr/bin/xfsettingsd').exists():
-            sys.path.insert(0, str(script_dir))
-            from xfsettingsd_fix import install_if_present
-            install_if_present(staging, args.arch, sudo)
-        if (staging / "usr/lib/ibus/ibus-ui-gtk3").exists() and (staging / "usr/bin/labwc").exists():
-            from ibus_panel_fix import install as install_ibus_panel
-            install_ibus_panel(staging, args.arch, sudo)
+        if can_exec:
+            if (staging / 'usr/bin/xfsettingsd').exists():
+                sys.path.insert(0, str(script_dir))
+                from xfsettingsd_fix import install_if_present
+                install_if_present(staging, args.arch, sudo)
+            if (staging / "usr/lib/ibus/ibus-ui-gtk3").exists() and (staging / "usr/bin/labwc").exists():
+                from ibus_panel_fix import install as install_ibus_panel
+                install_ibus_panel(staging, args.arch, sudo)
 
-        if (staging / 'usr/bin/xfdesktop').exists() and (staging / 'usr/bin/labwc').exists():
-            from xfw_workspace_fix import install as install_xfw_workspace_fix
-            install_xfw_workspace_fix(staging, args.arch, sudo)
+            if (staging / 'usr/bin/xfdesktop').exists() and (staging / 'usr/bin/labwc').exists():
+                from xfw_workspace_fix import install as install_xfw_workspace_fix
+                install_xfw_workspace_fix(staging, args.arch, sudo)
+        elif (staging / 'usr/bin/xfsettingsd').exists():
+            print(f"mkrootfs: note: skipping desktop backport rebuilds for foreign "
+                  f"arch {args.arch} without binfmt_misc (using stock Alpine binaries)",
+                  file=sys.stderr)
 
         for overlay in args.overlay:
             apply_overlay(overlay, staging, sudo, keep_account_files=True)

@@ -27,6 +27,7 @@ typedef struct net_recv_view {
     int *nonblock;
     int *closed;
     int *peer_closed;
+    int *peer_shut_wr;
     int *shut_rd;
     int *passcred;
     uint64_t *recv_timeout_ticks;
@@ -61,6 +62,7 @@ void a20_net_recv_peek_msg(void *head, void *buf, size_t len, void *addr,
 int  a20_net_recv_channel(void *s, void *buf, size_t len, int peek);
 void a20_net_recv_creds(void *s, void *meta);
 int  a20_net_recv_collect_write(void *s, void *wake_q);
+void a20_net_recv_wake_write(void *s);
 int  a20_net_recv_collect_read(void *s, void *wake_q);
 void a20_net_recv_wakeq_init(void *wake_q);
 void a20_net_recv_wakeq_flush(void *wake_q);

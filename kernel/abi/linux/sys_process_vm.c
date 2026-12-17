@@ -193,39 +193,54 @@ int64_t sys_process_vm_writev(int pid, const void *lvec, unsigned long liovcnt,
 #endif
 }
 
-int64_t sys_process_madvise(int pid, const void *iov, unsigned long iovcnt,
+int64_t sys_process_madvise(int pidfd, const void *iov, unsigned long iovcnt,
                             int advice, unsigned long flags)
 {
-    (void)advice;
-    (void)flags;
-    if (!iov || iovcnt > PROCESS_VM_MAX_IOV)
+    if (flags != 0)
+        return -EINVAL;
+    if (iovcnt > PROCESS_VM_MAX_IOV)
         return -EINVAL;
 
     struct linux_iovec local[PROCESS_VM_IOV_STACK];
-    if (copy_from_user(local, iov, iovcnt * sizeof(struct linux_iovec)) < 0)
-        return -EFAULT;
+    if (iovcnt > 0) {
+        if (!iov ||
+            copy_from_user(local, iov,
+                           iovcnt * sizeof(struct linux_iovec)) < 0)
+            return -EFAULT;
+    }
 
     task_t *self = proc_current();
-    task_t *target = proc_find_get_user(pid);
+    task_t *target = linux_pidfd_get_task_ref(pidfd);
+    if (!target)
+        return -EBADF;
     int perr = process_vm_check_target(self, target);
     if (perr < 0) {
-        if (target) proc_put(target);
+        proc_put(target);
         return perr;
     }
-    /* A20OS's madvise implementation is a compatibility approximation that
-     * validates the range and hint but performs no physical action for most
-     * hints; apply the same semantics per range. */
-    long total = 0;
+    mm_struct_t *mm = proc_task_get_mm(target);
+    if (!mm) {
+        proc_put(target);
+        return -ESRCH;
+    }
+
+    int64_t total = 0;
     for (unsigned long i = 0; i < iovcnt; i++) {
-        long r = sys_madvise((uint64_t)(uintptr_t)local[i].iov_base,
-                             local[i].iov_len, advice);
+        int64_t r = linux_madvise_mm(target, mm,
+                                     (uint64_t)(uintptr_t)local[i].iov_base,
+                                     local[i].iov_len, advice);
         if (r < 0) {
-            if (target) proc_put(target);
+            mm_destroy(mm);
+            proc_put(target);
             return total > 0 ? total : r;
         }
-        total += (long)local[i].iov_len;
+        if (local[i].iov_len > (size_t)INT64_MAX - (size_t)total)
+            total = INT64_MAX;
+        else
+            total += (int64_t)local[i].iov_len;
     }
-    if (target) proc_put(target);
+    mm_destroy(mm);
+    proc_put(target);
     return total;
 }
 

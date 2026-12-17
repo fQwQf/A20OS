@@ -56,6 +56,7 @@ int64_t sys_lseek(int fd, int64_t offset, int whence);
 int64_t sys_riscv32_llseek(int fd, uint32_t hi, uint32_t lo, void *result, int whence);
 #endif
 int64_t sys_dup(int fd);
+int64_t sys_dup2(int oldfd, int newfd);
 int64_t sys_dup3(int oldfd, int newfd, int flags);
 int64_t sys_fcntl(int fd, int cmd, long arg);
 int64_t sys_flock(int fd, int operation);
@@ -218,6 +219,9 @@ int64_t sys_nice(int inc);
 int64_t sys_reboot(uint64_t magic1, uint64_t magic2, uint64_t cmd);
 int64_t sys_prctl(int op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 int64_t sys_arch_prctl(int op, uint64_t addr);
+int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount);
+int64_t sys_ia32_set_thread_area(void *u_info);
+int64_t sys_ia32_get_thread_area(void *u_info);
 int64_t sys_prlimit64(int pid, int resource, void *new_rlim, void *old_rlim);
 int64_t sys_getrlimit(int resource, void *rlim);
 int64_t sys_setrlimit(int resource, void *rlim);
@@ -242,6 +246,7 @@ int64_t sys_munmap(uint64_t addr, size_t len);
 int64_t sys_mprotect(uint64_t addr, size_t len, int prot);
 int64_t sys_msync(uint64_t addr, size_t len, int flags);
 int64_t sys_madvise(uint64_t addr, size_t len, int advice);
+int64_t linux_madvise_mm(task_t *t, mm_struct_t *mm, uint64_t addr, size_t len, int advice);
 int64_t sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size,
                     int flags, uint64_t new_addr);
 int64_t sys_shm_open(const char *name, int oflag, int mode);

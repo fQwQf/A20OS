@@ -19,6 +19,7 @@
 #include "core/panic.h"
 #include "core/klog.h"
 #include "core/errno.h"
+#include "core/fcntl.h"
 
 /* Mapping creation: mmap/mmap_file/mmap_vmo plus the shared file-mapping
  * dirty sync used by writeback paths.
@@ -154,10 +155,13 @@ void a20_mmap_seg_fill(void *vma_ptr, const struct a20_mmap_seg_spec *spec,
     vma->backing_offset = spec->backing_offset;
     vma->file_vnode = spec->file_vnode;
     if (vma->file_vnode &&
-        (vma->vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) ==
-            (VM_FILE | VM_SHARED | VM_WRITE))
-        __atomic_store_n(&vma->file_vnode->shared_file_write_seen, true,
-                         __ATOMIC_RELEASE);
+        (vma->vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED)) {
+        if (vma->vm_flags & VM_WRITE)
+            __atomic_store_n(&vma->file_vnode->shared_file_write_seen, true,
+                             __ATOMIC_RELEASE);
+        if (vma->max_prot & PROT_WRITE)
+            vnode_shared_write_map_inc(vma->file_vnode);
+    }
     vma->vmo = spec->vmo;
     vma->vmar_owner = spec->vmar_owner;
 #ifdef CONFIG_NOMMU
@@ -232,7 +236,8 @@ void *a20_mmap_file_vnode(void *file_ptr)
 int a20_mmap_file_writable(void *file_ptr)
 {
     struct vfile *file = file_ptr;
-    return file && (file->flags & 3) != 0;
+    return file && (file->flags & 3) != 0 &&
+           !(vfile_get_seals(file) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE));
 }
 
 uint64_t a20_mmap_vmo_size(void *vmo_ptr)
@@ -267,6 +272,36 @@ uintptr_t a20_mmap_user_va_limit(void)
 uintptr_t a20_mmap_base_addr(void)
 {
     return MMAP_BASE_ADDR;
+}
+
+int a20_mmap_32bit_supported(void)
+{
+#ifdef CONFIG_X86_64
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+uintptr_t a20_mmap_find_gap_32bit(void *mm_ptr, uintptr_t len)
+{
+#ifdef CONFIG_X86_64
+    mm_struct_t *mm = mm_ptr;
+    if (!mm || !len)
+        return 0;
+    /* Search strictly within the Linux x86_64 MAP_32BIT ceiling (< 2 GiB):
+     * prefer [1 GiB, 2 GiB), falling back to [1 MiB, 1 GiB) if crowded. */
+    vaddr_t va = mm_find_gap_bounded(mm, 0x40000000UL, (size_t)len,
+                                     0x80000000UL);
+    if (!va)
+        va = mm_find_gap_bounded(mm, 0x00100000UL, (size_t)len,
+                                 0x40000000UL);
+    return va;
+#else
+    (void)mm_ptr;
+    (void)len;
+    return 0;
+#endif
 }
 
 int a20_mmap_is_nommu(void)
@@ -491,9 +526,33 @@ static vaddr_t mm_mmap_file_impl_locked(mm_struct_t *mm, vaddr_t addr, size_t le
 {
     /* @file arrives referenced. On success the record takes ownership; on
      * failure ownership stays with the caller so it can release the reference
-     * after dropping mm->lock. */
-    return a20_mmap_file_rust(mm, addr, len, prot, flags, file, file_offset,
-                              native_cap, owner);
+     * after dropping mm->lock.
+     *
+     * Serialize writable MAP_SHARED admission with F_ADD_SEALS(F_SEAL_WRITE)
+     * through vnode->seal_lock: hold a provisional shared_write_maps count
+     * across a20_mmap_file_rust() so a concurrent F_SEAL_WRITE cannot observe
+     * zero while a writable VMA is being published. */
+    int provisional_write_map = 0;
+    vnode_t *vn = file ? file->vnode : NULL;
+    if (vn && (flags & MAP_SHARED) && (file->flags & 3) != 0 &&
+        (native_cap < 0 || (native_cap & PROT_WRITE))) {
+        uint64_t sf = spin_lock_irqsave(&vn->seal_lock);
+        int seals = vn->seals | file->seals;
+        if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) {
+            spin_unlock_irqrestore(&vn->seal_lock, sf);
+            if (prot & PROT_WRITE)
+                return (vaddr_t)-EPERM;
+        } else {
+            vn->shared_write_maps++;
+            provisional_write_map = 1;
+            spin_unlock_irqrestore(&vn->seal_lock, sf);
+        }
+    }
+    vaddr_t ret = a20_mmap_file_rust(mm, addr, len, prot, flags, file,
+                                     file_offset, native_cap, owner);
+    if (provisional_write_map)
+        vnode_shared_write_map_dec(vn);
+    return ret;
 }
 
 vaddr_t mm_mmap_file_locked(mm_struct_t *mm, vaddr_t addr, size_t len,

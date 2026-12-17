@@ -59,6 +59,21 @@ fi
 if [ ! -f /usr/share/mime/mime.cache ]; then
     update-mime-database /usr/share/mime 2>/dev/null || true
 fi
+if [ ! -s /etc/machine-id ] && command -v dbus-uuidgen >/dev/null 2>&1; then
+    dbus-uuidgen --ensure=/etc/machine-id 2>/dev/null || true
+fi
+if [ ! -f /usr/share/applications/mimeinfo.cache ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications 2>/dev/null || true
+fi
+if [ ! -f /usr/lib/gtk-3.0/3.0.0/immodules.cache ] && command -v gtk-query-immodules-3.0 >/dev/null 2>&1; then
+    gtk-query-immodules-3.0 --update-cache 2>/dev/null || true
+fi
+if [ ! -f /etc/ssl/certs/ca-certificates.crt ] && command -v update-ca-certificates >/dev/null 2>&1; then
+    update-ca-certificates 2>/dev/null || true
+fi
+if [ ! -d /var/cache/fontconfig ] || [ -z "$(ls -A /var/cache/fontconfig 2>/dev/null)" ]; then
+    command -v fc-cache >/dev/null 2>&1 && fc-cache -s 2>/dev/null || true
+fi
 # The final overlay supplies the default IBus engines after apk's triggers.
 # Compile it before clients start; user dconf preferences still take priority.
 IBUS_SCHEMA_DIR=/usr/share/glib-2.0/schemas

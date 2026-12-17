@@ -185,12 +185,14 @@ void arch_ckpt_capture_task_extra(const task_t *t, proc_debug_regs_t *regs)
         return;
     regs->regs[16] = t->ptrace_saved_ctx.cs;
     regs->regs[17] = t->ptrace_saved_ctx.ss;
+    if (t == proc_current())
+        arch_fork_sync_tls((void *)t);
     regs->regs[18] = t->arch_tls_fs_base;
     regs->regs[19] = t->arch_tls_gs_base;
     if (t->kstack_base) {
         const task_context_t *base =
             arch_task_context_base(t->kstack_base, 0, NULL);
-        memcpy(regs->fp, base->fpu, 512);
+        memcpy(regs->fp, x86_64_task_fpu_ptr(base), 512);
         regs->fcsr = 1;
     }
 }

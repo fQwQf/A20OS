@@ -240,6 +240,7 @@ pages:
   distro/xfce-input: XFCE 输入与热键
   distro/minecraft: Minecraft 运行
   distro/minecraft-components: Minecraft 组件状态
+  distro/wine: XFCE 可选 Wine 与 3D 支持
   releases/README: 发行版本说明
   releases/v1.0: v1.0 正式版
   releases/v1.0-validation: v1.0 验证报告

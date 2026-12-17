@@ -1,0 +1,11 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4583,7 +4583,7 @@
+     if (!is_inside_signal_stack( stack ) && (vprot & VPROT_GUARD))
+     {
+         struct thread_stack_info stack_info;
+-        if (!is_inside_thread_stack( page, &stack_info ))
++        if (!is_inside_thread_stack( page, &stack_info ) || (char *)page >= (char *)stack_info.end)
+         {
+             set_page_vprot_bits( page, host_page_size, 0, VPROT_GUARD );
+             mprotect_range( page, host_page_size, 0, 0 );

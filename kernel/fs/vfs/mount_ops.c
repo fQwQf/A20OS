@@ -725,6 +725,13 @@ int vfs_umount(const char *path) {
 int vfs_truncate_vnode(vnode_t *vn, size_t size)
 {
     mutex_lock(&vn->write_lock);
+    int seals = __atomic_load_n(&vn->seals, __ATOMIC_ACQUIRE);
+    if ((seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) ||
+        ((seals & F_SEAL_SHRINK) && size < vn->size) ||
+        ((seals & F_SEAL_GROW) && size > vn->size)) {
+        mutex_unlock(&vn->write_lock);
+        return -EPERM;
+    }
 #ifndef CONFIG_NOMMU
     __atomic_fetch_add(&vn->file_resize_seq, 1, __ATOMIC_ACQ_REL);
 #endif
@@ -784,12 +791,13 @@ int vfs_vfile_truncate(vfile_t *vf, size_t size) {
     if (!vf) return -EBADF;
     int r = 0;
     size_t old_size = vf->vnode ? vf->vnode->size : 0;
+    int seals = vfile_get_seals(vf);
     if (!vfs_should_write(vf->flags)) r = -EINVAL;
     else if (!vf->vnode || !vf->vnode->ops || !vf->vnode->ops->truncate) r = -EINVAL;
     else if (vf->vnode->mnt && (vf->vnode->mnt->flags & VFS_MOUNT_RDONLY)) r = -EROFS;
-    else if ((vf->seals & F_SEAL_SHRINK) && size < vf->vnode->size) r = -EPERM;
-    else if ((vf->seals & F_SEAL_GROW) && size > vf->vnode->size) r = -EPERM;
-    else if (vf->seals & F_SEAL_WRITE) r = -EPERM;
+    else if ((seals & F_SEAL_SHRINK) && size < vf->vnode->size) r = -EPERM;
+    else if ((seals & F_SEAL_GROW) && size > vf->vnode->size) r = -EPERM;
+    else if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) r = -EPERM;
     else if (size > old_size &&
              quota_check_space(vf->vnode, size - old_size) < 0) r = -EDQUOT;
     else {

@@ -28,13 +28,13 @@ _Static_assert(sizeof(wire_epoll_event_t) <= sizeof(struct eventpoll_event),
 
 int64_t sys_epoll_create1(int flags)
 {
-    return eventpoll_create(flags);
+    return eventpoll_create_quota(flags, EPOLL_LINUX_OBS_QUOTA);
 }
 
 int64_t sys_epoll_create(int size)
 {
     if (size <= 0) return -EINVAL;
-    return eventpoll_create(0);
+    return eventpoll_create_quota(0, EPOLL_LINUX_OBS_QUOTA);
 }
 
 int64_t sys_epoll_ctl(int epfd, int op, int fd, void *event)

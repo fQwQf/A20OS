@@ -26,7 +26,9 @@ typedef struct net_poll_view {
     int *shut_rd;
     int *shut_wr;
     int *peer_closed;
+    int *peer_shut_wr;
     int *connected;
+    int *listening;
     int *local_tcp;
     int *tcp_connecting;
     int *rx_count;

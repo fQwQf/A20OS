@@ -3,7 +3,7 @@
 
 #include "core/types.h"
 
-#define LINUX_SCM_RIGHTS_MAX_FDS 16
+#define LINUX_SCM_RIGHTS_MAX_FDS 64
 #define LINUX_SCM_RIGHTS_NO_RIGHTS ((int64_t)(-9223372036854775807LL - 1))
 
 typedef struct linux_scm_recv_txn {

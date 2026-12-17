@@ -30,6 +30,7 @@
 #include "security/landlock.h"
 #include "ipc/ipc.h"
 #include "fs/pipe.h"
+#include "fs/memfd.h"
 #include "fs/ramfs.h"
 #include "fs/devfs.h"
 #include "fs/fat32.h"
@@ -2162,8 +2163,13 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
         VFS_FCNTL_RETURN(pipe_set_size(vf, (size_t)arg));
     }
 
-    if (cmd == F_GET_SEALS)
-        VFS_FCNTL_RETURN(vf->seals);
+    if (cmd == F_GET_SEALS) {
+        int sealable = vfile_is_memfd(vf) ||
+            (vf->vnode && vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS);
+        if (!sealable)
+            VFS_FCNTL_RETURN(-EINVAL);
+        VFS_FCNTL_RETURN(vfile_get_seals(vf));
+    }
     if (cmd == F_ADD_SEALS) {
         /* Seals are a promise made by the file's owner about future writes:
          * require the descriptor to be open for writing and the inode to be
@@ -2171,14 +2177,46 @@ int vfs_fcntl_vfile(vfile_t *vf, int cmd, long arg) {
          * silently masking them away. */
         if (!vfs_should_write(vf->flags))
             VFS_FCNTL_RETURN(-EPERM);
-        if (!vf->vnode || !vf->vnode->mnt || vf->vnode->mnt->type != FS_TYPE_RAMFS)
+        int sealable = vfile_is_memfd(vf) ||
+            (vf->vnode && vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS);
+        if (!sealable)
             VFS_FCNTL_RETURN(-EINVAL);
         int seal_mask = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW |
                         F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
         if (arg & ~seal_mask)
             VFS_FCNTL_RETURN(-EINVAL);
-        if (vf->seals & F_SEAL_SEAL) VFS_FCNTL_RETURN(-EPERM);
-        vf->seals |= (int)arg & seal_mask;
+        vnode_t *vn = vf->vnode;
+        if (vn) {
+            /* Serialize seal installation with in-flight writes and truncates
+             * via write_lock before taking the leaf seal_lock used by mmap
+             * admission (strict lock order: write_lock -> seal_lock). */
+            mutex_lock(&vn->write_lock);
+            uint64_t sf = spin_lock_irqsave(&vn->seal_lock);
+            int cur = vn->seals | vf->seals;
+            if (cur & F_SEAL_SEAL) {
+                spin_unlock_irqrestore(&vn->seal_lock, sf);
+                mutex_unlock(&vn->write_lock);
+                VFS_FCNTL_RETURN(-EPERM);
+            }
+            if ((arg & F_SEAL_WRITE) && !(cur & F_SEAL_WRITE) &&
+                vn->shared_write_maps > 0) {
+                spin_unlock_irqrestore(&vn->seal_lock, sf);
+                mutex_unlock(&vn->write_lock);
+                VFS_FCNTL_RETURN(-EBUSY);
+            }
+            int next = cur | ((int)arg & seal_mask);
+            __atomic_store_n(&vn->seals, next, __ATOMIC_RELEASE);
+            __atomic_store_n(&vf->seals, next, __ATOMIC_RELEASE);
+            if (vn->mnt && vn->mnt->type == FS_TYPE_RAMFS)
+                ramfs_inode_set_seals(vn, next);
+            spin_unlock_irqrestore(&vn->seal_lock, sf);
+            mutex_unlock(&vn->write_lock);
+        } else {
+            int cur = __atomic_load_n(&vf->seals, __ATOMIC_ACQUIRE);
+            if (cur & F_SEAL_SEAL)
+                VFS_FCNTL_RETURN(-EPERM);
+            __atomic_fetch_or(&vf->seals, (int)arg & seal_mask, __ATOMIC_RELEASE);
+        }
         VFS_FCNTL_RETURN(0);
     }
 

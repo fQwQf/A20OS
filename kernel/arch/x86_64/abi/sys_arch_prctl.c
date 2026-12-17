@@ -1,5 +1,6 @@
 #define LINUX_SYSCALL_DECLARE_PROTOTYPES
 #include "abi/linux/syscall_impl.h"
+#include "core/cpu.h"
 #include "proc/proc.h"
 #include "trap_frame.h"
 #include "sys/usercopy.h"
@@ -32,9 +33,20 @@ int64_t sys_arch_prctl(int op, uint64_t addr)
     switch (op) {
         case ARCH_SET_FS:
             if (addr >= USER_VA_LIMIT) return -EPERM;
-            TRAP_CTX_TP(t->trap_ctx) = addr;
-            t->arch_tls_fs_base = addr;
-            arch_write_user_fs_base(addr);
+            {
+                int irqs = arch_irqs_enabled();
+                arch_local_irq_disable();
+                t->arch_fs_sel = 0;
+                uint16_t cur_fs = 0;
+                __asm__ __volatile__("movw %%fs, %0" : "=r"(cur_fs));
+                if (cur_fs != 0)
+                    __asm__ __volatile__("movw %0, %%fs" :: "r"((uint16_t)0) : "memory");
+                TRAP_CTX_TP(t->trap_ctx) = addr;
+                t->arch_tls_fs_base = addr;
+                arch_write_user_fs_base(addr);
+                if (irqs)
+                    arch_local_irq_enable();
+            }
             return 0;
         case ARCH_GET_FS:
             /* Read the MSR, not the frame field: the live trap's frame slot
@@ -47,9 +59,24 @@ int64_t sys_arch_prctl(int op, uint64_t addr)
             return 0;
         case ARCH_SET_GS:
             if (addr >= USER_VA_LIMIT) return -EPERM;
-            t->trap_ctx->user_gs_base = addr;
-            t->arch_tls_gs_base = addr;
-            arch_write_user_gs_base(addr);
+            {
+                int irqs = arch_irqs_enabled();
+                arch_local_irq_disable();
+                t->arch_gs_sel = 0;
+                uint16_t cur_gs = 0;
+                __asm__ __volatile__("movw %%gs, %0" : "=r"(cur_gs));
+                if (cur_gs != 0) {
+                    unsigned cpu = cpu_current_id();
+                    uint64_t kgs_base = (uint64_t)(uintptr_t)&x86_64_cpu_areas[cpu];
+                    __asm__ __volatile__("movw %0, %%gs" :: "r"((uint16_t)0) : "memory");
+                    wrmsr(0xC0000101U, kgs_base);
+                }
+                t->trap_ctx->user_gs_base = addr;
+                t->arch_tls_gs_base = addr;
+                arch_write_user_gs_base(addr);
+                if (irqs)
+                    arch_local_irq_enable();
+            }
             return 0;
         case ARCH_GET_GS:
             {

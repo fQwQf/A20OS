@@ -58,9 +58,12 @@ typedef struct {
     int                valid;
     int                virgl;   /* VIRTIO_GPU_F_VIRGL negotiated */
     int                context_init; /* VIRTIO_GPU_F_CONTEXT_INIT negotiated */
+    int                resource_blob; /* VIRTIO_GPU_F_RESOURCE_BLOB negotiated */
     int                has_edid;   /* VIRTIO_GPU_F_EDID negotiated */
     int                edid_valid;
     uint8_t            edid[128];
+    uint64_t           host_visible_paddr; /* PCI SHM id=1 physical base */
+    uint64_t           host_visible_size;  /* PCI SHM id=1 length */
     /* Device-owned staging.  Lifecycle and ioctl callers often provide stack
      * objects, which must never be exposed directly to DMA: after a timeout
      * the device may still access them after the caller returns. */
@@ -192,6 +195,10 @@ _Static_assert(sizeof(struct virtio_gpu_cmd_submit) == 32,
                "host skips sizeof(virtio_gpu_cmd_submit) bytes before the command");
 _Static_assert(sizeof(((virtio_gpu_inst_t *)0)->submit_hdr) == 32,
                "submit_hdr must be the bare cmd_submit; a trailing field shifts the payload");
+_Static_assert(sizeof(struct virtio_gpu_ctrl_hdr) == 24,
+               "virtio_gpu_ctrl_hdr wire size must be 24 bytes");
+_Static_assert(sizeof(struct virtio_gpu_resource_create_blob) == 56,
+               "virtio_gpu_resource_create_blob wire size must be 56 bytes");
 
 
 static void virtio_gpu_mmio_write32(virtio_transport_t *t, uint32_t off, uint32_t val) {
@@ -675,6 +682,30 @@ static int virtio_gpu_resource_unref(virtio_gpu_inst_t *inst, uint32_t resource_
 static int virtio_gpu_ctx_attach_resource(virtio_gpu_inst_t *inst, uint32_t ctx_id,
                                           uint32_t resource_id);
 
+/* Translate a completed VirtIO-GPU control response header into an errno that
+ * distinguishes confirmed success (0), confirmed host absence (-ENOENT),
+ * definitive host command rejection (-EINVAL/-ENOMEM/-EPROTO), and transport
+ * or malformed-response uncertainty (-EIO). */
+static int virtio_gpu_resp_errno(uint32_t resp_type)
+{
+    switch (resp_type) {
+    case VIRTIO_GPU_RESP_OK_NODATA:
+        return 0;
+    case VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID:
+    case VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID:
+        return -ENOENT;
+    case VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY:
+        return -ENOMEM;
+    case VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER:
+    case VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID:
+        return -EINVAL;
+    case VIRTIO_GPU_RESP_ERR_UNSPEC:
+        return -EPROTO;
+    default:
+        return -EIO;
+    }
+}
+
 /* Backing entries are published by RESOURCE_ATTACH_BACKING, not appended to
  * transfer commands. Both directions have the same fixed wire payload. */
 static int virtio_gpu_transfer_3d(virtio_gpu_inst_t *inst, uint32_t ctx_id,
@@ -704,7 +735,7 @@ static int virtio_gpu_transfer_3d(virtio_gpu_inst_t *inst, uint32_t ctx_id,
     int rc = virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp));
     if (rc < 0)
         return rc;
-    return resp.type == VIRTIO_GPU_RESP_OK_NODATA ? 0 : -EIO;
+    return virtio_gpu_resp_errno(resp.type);
 }
 
 static int gpu_scanout_resource(struct device *dev, uint32_t resource_id,
@@ -756,16 +787,16 @@ static int virtio_gpu_ctx_create(virtio_gpu_inst_t *inst, uint32_t ctx_id,
     req.hdr.type = VIRTIO_GPU_CMD_CTX_CREATE;
     req.hdr.ctx_id = ctx_id;
     req.nlen = (uint32_t)nlen;
-    req.context_init = context_init;
+    req.context_init = inst->context_init ? context_init : 0;
     if (name && nlen) {
         size_t c = nlen < sizeof(req.debug_name) ? nlen : sizeof(req.debug_name);
         memcpy(req.debug_name, name, c);
     }
     memset(&resp, 0, sizeof(resp));
-    if (virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp)) < 0 ||
-        resp.type != VIRTIO_GPU_RESP_OK_NODATA)
-        return -EIO;
-    return 0;
+    int rc = virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp));
+    if (rc < 0)
+        return rc;
+    return virtio_gpu_resp_errno(resp.type);
 }
 
 /* VIRTIO_GPU_CMD_CTX_DESTROY */
@@ -777,10 +808,10 @@ static int virtio_gpu_ctx_destroy(virtio_gpu_inst_t *inst, uint32_t ctx_id)
     req.hdr.type = VIRTIO_GPU_CMD_CTX_DESTROY;
     req.hdr.ctx_id = ctx_id;
     memset(&resp, 0, sizeof(resp));
-    if (virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp)) < 0 ||
-        resp.type != VIRTIO_GPU_RESP_OK_NODATA)
-        return -EIO;
-    return 0;
+    int rc = virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp));
+    if (rc < 0)
+        return rc;
+    return virtio_gpu_resp_errno(resp.type);
 }
 
 /* VIRTIO_GPU_CMD_RESOURCE_CREATE_3D */
@@ -920,9 +951,10 @@ static int virtio_gpu_resource_unref(virtio_gpu_inst_t *inst, uint32_t resource_
     req.hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNREF;
     req.resource_id = resource_id;
     memset(&resp, 0, sizeof(resp));
-    if (virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp)) < 0)
-        return -EIO;
-    return 0;
+    int rc = virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp));
+    if (rc < 0)
+        return rc;
+    return virtio_gpu_resp_errno(resp.type);
 }
 
 /* VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: hand the host the physical pages
@@ -999,6 +1031,199 @@ static int virtio_gpu_resource_attach_backing(virtio_gpu_inst_t *inst,
     return result;
 }
 
+/* Ring-indexed SUBMIT_3D for VirtIO-GPU contexts (Venus / multi-ring). */
+static int virtio_gpu_submit_3d_ring(virtio_gpu_inst_t *inst, uint32_t ctx_id,
+                                     uint32_t ring_idx, int use_ring_idx,
+                                     const void *cmdbuf, size_t len)
+{
+    if (!inst->virgl)
+        return -ENXIO;
+    if (len > VIRTIO_GPU_3D_MAX_CMD_BYTES || (len > 0 && !cmdbuf))
+        return -EINVAL;
+    if (use_ring_idx && ring_idx > 255U)
+        return -EINVAL;
+
+    int admission = virtio_gpu_command_begin(inst);
+    if (admission) return admission;
+    if (len > inst->big_req_cap) {
+        int rc = virtio_gpu_grow_big(inst, 0, len);
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
+    }
+    if (len > 0) {
+        memcpy(inst->big_req, cmdbuf, len);
+        arch_dma_sync_for_device(inst->big_req, len);
+    }
+
+    memset(&inst->submit_hdr, 0, sizeof(inst->submit_hdr));
+    inst->submit_hdr.hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
+    inst->submit_hdr.hdr.ctx_id = ctx_id;
+    inst->submit_hdr.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    if (use_ring_idx) {
+        inst->submit_hdr.hdr.flags |= VIRTIO_GPU_FLAG_INFO_RING_IDX;
+        inst->submit_hdr.hdr.ring_idx = (uint8_t)ring_idx;
+    }
+    inst->submit_hdr.hdr.fence_id = ++inst->next_fence;
+    inst->submit_hdr.size = (uint32_t)len;
+    arch_dma_sync_for_device(&inst->submit_hdr, sizeof(inst->submit_hdr));
+    memset(&inst->submit_resp, 0, sizeof(inst->submit_resp));
+
+    uint16_t s0 = 0, s1 = 1, s2 = 2;
+    inst->desc[s0].addr  = virtio_gpu_inst_dma(inst, &inst->submit_hdr);
+    inst->desc[s0].len   = sizeof(inst->submit_hdr);
+    inst->desc[s0].flags = VIRTQ_DESC_F_NEXT;
+    if (len > 0) {
+        inst->desc[s0].next  = s1;
+        inst->desc[s1].addr  = inst->big_req_dma;
+        inst->desc[s1].len   = (uint32_t)len;
+        inst->desc[s1].flags = VIRTQ_DESC_F_NEXT;
+        inst->desc[s1].next  = s2;
+        inst->desc[s2].addr  = virtio_gpu_inst_dma(inst, &inst->submit_resp);
+        inst->desc[s2].len   = sizeof(inst->submit_resp);
+        inst->desc[s2].flags = VIRTQ_DESC_F_WRITE;
+        inst->desc[s2].next  = 0;
+        arch_dma_sync_for_device(&inst->desc[0], sizeof(virtq_desc_t) * 3);
+    } else {
+        inst->desc[s0].next  = s1;
+        inst->desc[s1].addr  = virtio_gpu_inst_dma(inst, &inst->submit_resp);
+        inst->desc[s1].len   = sizeof(inst->submit_resp);
+        inst->desc[s1].flags = VIRTQ_DESC_F_WRITE;
+        inst->desc[s1].next  = 0;
+        arch_dma_sync_for_device(&inst->desc[0], sizeof(virtq_desc_t) * 2);
+    }
+
+    int result = virtio_gpu_execute(inst, s0);
+    if (!result) {
+        arch_dma_sync_for_cpu(&inst->submit_resp, sizeof(inst->submit_resp));
+        if (inst->submit_resp.type != VIRTIO_GPU_RESP_OK_NODATA) result = -EIO;
+    }
+    virtio_gpu_command_end(inst);
+    return result;
+}
+
+/* VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: create guest, host3d, or combined blob. */
+static int virtio_gpu_resource_create_blob(virtio_gpu_inst_t *inst,
+                                           uint32_t ctx_id,
+                                           uint32_t resource_id,
+                                           uint32_t blob_mem,
+                                           uint32_t blob_flags,
+                                           uint64_t blob_id,
+                                           uint64_t size,
+                                           const struct virtio_gpu_mem_entry *entries,
+                                           uint32_t nr_entries)
+{
+    if (!inst->resource_blob)
+        return -EOPNOTSUPP;
+    if (nr_entries > 0 && !entries)
+        return -EINVAL;
+    if (nr_entries > 65536U)
+        return -EINVAL;
+
+    size_t body = sizeof(struct virtio_gpu_resource_create_blob) +
+                  (size_t)nr_entries * sizeof(struct virtio_gpu_mem_entry);
+
+    int admission = virtio_gpu_command_begin(inst);
+    if (admission) return admission;
+    if (body > inst->big_req_cap) {
+        int rc = virtio_gpu_grow_big(inst, 0, body);
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
+    }
+    if (inst->big_resp_cap < sizeof(struct virtio_gpu_ctrl_hdr)) {
+        int rc = virtio_gpu_grow_big(inst, 1, sizeof(struct virtio_gpu_ctrl_hdr));
+        if (rc) { virtio_gpu_command_end(inst); return rc; }
+    }
+
+    struct virtio_gpu_resource_create_blob *req =
+        (struct virtio_gpu_resource_create_blob *)inst->big_req;
+    memset(req, 0, sizeof(*req));
+    req->hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB;
+    req->hdr.ctx_id = ctx_id;
+    req->resource_id = resource_id;
+    req->blob_mem = blob_mem;
+    req->blob_flags = blob_flags;
+    req->nr_entries = nr_entries;
+    req->blob_id = blob_id;
+    req->size = size;
+    if (nr_entries > 0) {
+        memcpy(inst->big_req + sizeof(*req), entries,
+               (size_t)nr_entries * sizeof(*entries));
+    }
+    arch_dma_sync_for_device(inst->big_req, body);
+
+    struct virtio_gpu_ctrl_hdr *resp =
+        (struct virtio_gpu_ctrl_hdr *)inst->big_resp;
+    memset(resp, 0, sizeof(*resp));
+
+    uint16_t s0 = 0, s1 = 1;
+    inst->desc[s0].addr  = inst->big_req_dma;
+    inst->desc[s0].len   = (uint32_t)body;
+    inst->desc[s0].flags = VIRTQ_DESC_F_NEXT;
+    inst->desc[s0].next  = s1;
+    inst->desc[s1].addr  = inst->big_resp_dma;
+    inst->desc[s1].len   = (uint32_t)sizeof(*resp);
+    inst->desc[s1].flags = VIRTQ_DESC_F_WRITE;
+    inst->desc[s1].next  = 0;
+    arch_dma_sync_for_device(inst->desc, sizeof(virtq_desc_t) * 2);
+    arch_dma_sync_for_device(resp, sizeof(*resp));
+
+    int result = virtio_gpu_execute(inst, s0);
+    if (!result) {
+        arch_dma_sync_for_cpu(resp, sizeof(*resp));
+        if (resp->type != VIRTIO_GPU_RESP_OK_NODATA) {
+            klog_event(KLOG_WARN, "GPU",
+                       "create_blob failed resp=0x%x res=%u ctx=%u mem=%u flags=0x%x blob_id=%lu size=%lu\n",
+                       resp->type, resource_id, ctx_id, blob_mem, blob_flags,
+                       (unsigned long)blob_id, (unsigned long)size);
+            result = -EIO;
+        }
+    }
+    virtio_gpu_command_end(inst);
+    return result;
+}
+
+static int virtio_gpu_resource_map_blob(virtio_gpu_inst_t *inst,
+                                        uint32_t resource_id,
+                                        uint64_t offset,
+                                        uint32_t *out_map_info)
+{
+    if (!inst->resource_blob || !inst->host_visible_size)
+        return -EOPNOTSUPP;
+    struct virtio_gpu_resource_map_blob req ALIGNED(64);
+    struct virtio_gpu_resp_map_info resp ALIGNED(64);
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.hdr.type = VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB;
+    req.resource_id = resource_id;
+    req.offset = offset;
+    int rc = virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp));
+    if (rc < 0)
+        return rc;
+    if (resp.hdr.type != VIRTIO_GPU_RESP_OK_MAP_INFO) {
+        klog_event(KLOG_WARN, "GPU",
+                   "map_blob failed resp=0x%x res=%u off=0x%lx\n",
+                   resp.hdr.type, resource_id, (unsigned long)offset);
+        return -EIO;
+    }
+    if (out_map_info)
+        *out_map_info = resp.map_info & VIRTIO_GPU_MAP_CACHE_MASK;
+    return 0;
+}
+
+static int virtio_gpu_resource_unmap_blob(virtio_gpu_inst_t *inst,
+                                          uint32_t resource_id)
+{
+    if (!inst->resource_blob)
+        return -EOPNOTSUPP;
+    struct virtio_gpu_resource_unmap_blob req ALIGNED(64);
+    struct virtio_gpu_ctrl_hdr resp ALIGNED(64);
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB;
+    req.resource_id = resource_id;
+    int rc = virtio_gpu_send_cmd(inst, &req, sizeof(req), &resp, sizeof(resp));
+    if (rc < 0)
+        return rc;
+    return virtio_gpu_resp_errno(resp.type);
+}
 static int gpu_capset_info(struct device *dev, uint32_t index,
                            uint32_t *id, uint32_t *max_version, uint32_t *max_size)
 {
@@ -1121,6 +1346,65 @@ static int gpu_transfer_3d(struct device *dev, uint32_t ctx_id,
                                   stride, layer_stride, offset, to_host);
 }
 
+static int gpu_get_blob_features(struct device *dev, uint32_t *out_blob,
+                                 uint64_t *out_host_visible_paddr,
+                                 uint64_t *out_host_visible_size)
+{
+    virtio_gpu_inst_t *inst = dev ? dev->drv_priv : NULL;
+    if (!inst)
+        return -ENODEV;
+    if (out_blob)
+        *out_blob = inst->resource_blob ? 1u : 0u;
+    if (out_host_visible_paddr)
+        *out_host_visible_paddr = inst->host_visible_paddr;
+    if (out_host_visible_size)
+        *out_host_visible_size = inst->host_visible_size;
+    return 0;
+}
+
+static int gpu_res_create_blob(struct device *dev, uint32_t ctx_id,
+                               uint32_t resource_id, uint32_t blob_mem,
+                               uint32_t blob_flags, uint64_t blob_id,
+                               uint64_t size,
+                               const struct virtio_gpu_mem_entry *entries,
+                               uint32_t nr_entries)
+{
+    virtio_gpu_inst_t *inst = dev ? dev->drv_priv : NULL;
+    if (!inst)
+        return -ENODEV;
+    return virtio_gpu_resource_create_blob(inst, ctx_id, resource_id, blob_mem,
+                                           blob_flags, blob_id, size, entries,
+                                           nr_entries);
+}
+
+static int gpu_res_map_blob(struct device *dev, uint32_t resource_id,
+                            uint64_t offset, uint32_t *out_map_info)
+{
+    virtio_gpu_inst_t *inst = dev ? dev->drv_priv : NULL;
+    if (!inst)
+        return -ENODEV;
+    return virtio_gpu_resource_map_blob(inst, resource_id, offset, out_map_info);
+}
+
+static int gpu_res_unmap_blob(struct device *dev, uint32_t resource_id)
+{
+    virtio_gpu_inst_t *inst = dev ? dev->drv_priv : NULL;
+    if (!inst)
+        return -ENODEV;
+    return virtio_gpu_resource_unmap_blob(inst, resource_id);
+}
+
+static int gpu_submit_3d_ring(struct device *dev, uint32_t ctx_id,
+                              uint32_t ring_idx, int use_ring_idx,
+                              const void *cmdbuf, size_t len)
+{
+    virtio_gpu_inst_t *inst = dev ? dev->drv_priv : NULL;
+    if (!inst)
+        return -ENODEV;
+    return virtio_gpu_submit_3d_ring(inst, ctx_id, ring_idx, use_ring_idx,
+                                     cmdbuf, len);
+}
+
 static const gpu_dev_ops_t gpu_ops = {
     .get_capabilities = gpu_get_capabilities,
     .get_info = gpu_get_info,
@@ -1140,6 +1424,11 @@ static const gpu_dev_ops_t gpu_ops = {
     .transfer_3d = gpu_transfer_3d,
     .scanout_resource = gpu_scanout_resource,
     .submit_3d = gpu_submit_3d,
+    .get_blob_features = gpu_get_blob_features,
+    .resource_create_blob = gpu_res_create_blob,
+    .resource_map_blob = gpu_res_map_blob,
+    .resource_unmap_blob = gpu_res_unmap_blob,
+    .submit_3d_ring = gpu_submit_3d_ring,
 };
 
 static void virtio_gpu_release_buffers(virtio_gpu_inst_t *inst);
@@ -1178,12 +1467,24 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
      * driver's feature set, so reading it from the device's bits and leaving it
      * out of ours made GETPARAM report CONTEXT_INIT=1 while every context was
      * created the legacy way. */
+    if (features_lo & (1U << VIRTIO_GPU_F_RESOURCE_BLOB))
+        driver_lo |= (1U << VIRTIO_GPU_F_RESOURCE_BLOB);
     if (features_lo & (1U << VIRTIO_GPU_F_CONTEXT_INIT))
         driver_lo |= (1U << VIRTIO_GPU_F_CONTEXT_INIT);
     vt->write32(vt, VIRTIO_MMIO_DRIVER_FEATURES, driver_lo);
     inst->virgl = (driver_lo & (1U << VIRTIO_GPU_F_VIRGL)) != 0;
     inst->context_init = (driver_lo & (1U << VIRTIO_GPU_F_CONTEXT_INIT)) != 0;
+    inst->resource_blob = (driver_lo & (1U << VIRTIO_GPU_F_RESOURCE_BLOB)) != 0;
     inst->has_edid = (driver_lo & (1U << VIRTIO_GPU_F_EDID)) != 0;
+    inst->host_visible_paddr = 0;
+    inst->host_visible_size = 0;
+    for (unsigned i = 0; i < VIRTIO_TRANSPORT_MAX_SHM; i++) {
+        if (vt->shm[i].valid && vt->shm[i].id == VIRTIO_GPU_SHM_ID_HOST_VISIBLE) {
+            inst->host_visible_paddr = vt->shm[i].paddr;
+            inst->host_visible_size = vt->shm[i].length;
+            break;
+        }
+    }
     
     vt->write32(vt, VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
     uint32_t features_hi = vt->read32(vt, VIRTIO_MMIO_DEVICE_FEATURES);
@@ -1338,14 +1639,27 @@ static int virtio_gpu_init_transport(device_t *dev, const virtio_transport_t *tr
     if (gpu_flush(dev, 0, 0, inst->width, inst->height) < 0) goto fail;
 
     inst->valid = 1;
+    if (inst->host_visible_size > 0) {
+        if (gpu_device_physical_mapping_init(dev) < 0)
+            goto fail;
+    }
     if (gpu_device_register(dev) < 0)
         goto fail;
     if (inst->virgl) {
         uint32_t cid = 0, cver = 0, csize = 0;
-        if (virtio_gpu_get_capset_info(inst, 0, &cid, &cver, &csize) == 0) {
-            klog_event(KLOG_INFO, "GPU", "virtio-gpu 3D (virgl): capset[0] id=%u ver=%u size=%u ctx_init=%d\n",
-                       cid, cver, csize, inst->context_init);
-        } else {
+        int any_capset = 0;
+        for (uint32_t idx = 0; idx < 16; idx++) {
+            if (virtio_gpu_get_capset_info(inst, idx, &cid, &cver, &csize) < 0)
+                break;
+            if (cid == 0 && csize == 0)
+                break;
+            any_capset = 1;
+            klog_event(KLOG_INFO, "GPU",
+                       "virtio-gpu 3D: capset[%u] id=%u ver=%u size=%u ctx_init=%d blob=%d hostmem=%lu MB\n",
+                       idx, cid, cver, csize, inst->context_init, inst->resource_blob,
+                       (unsigned long)(inst->host_visible_size >> 20));
+        }
+        if (!any_capset) {
             klog_event(KLOG_INFO, "GPU", "virtio-gpu 3D negotiated but capset query failed\n");
         }
     } else {
@@ -1390,6 +1704,28 @@ static int virtio_gpu_probe(device_t *dev) {
     resource_t *mmio_irq = device_get_resource(dev, RES_IRQ, 0);
     if (mmio_irq)
         vt.irq = (int)mmio_irq->start;
+    /* Probe VirtIO-MMIO v2 shared memory regions (VirtIO 1.2 §4.2.2,
+     * registers 0xac..0xbc). Unimplemented regions return len == ~0ULL. */
+    if (vt.read32(&vt, VIRTIO_MMIO_MAGIC) == 0x74726976U &&
+        vt.read32(&vt, VIRTIO_MMIO_VERSION) >= 2U) {
+        unsigned shm_count = 0;
+        for (uint32_t id = 0;
+             id < VIRTIO_TRANSPORT_MAX_SHM && shm_count < VIRTIO_TRANSPORT_MAX_SHM;
+             id++) {
+            vt.write32(&vt, 0xacU, id);
+            uint64_t len = (uint64_t)vt.read32(&vt, 0xb0U) |
+                           ((uint64_t)vt.read32(&vt, 0xb4U) << 32);
+            uint64_t base = (uint64_t)vt.read32(&vt, 0xb8U) |
+                            ((uint64_t)vt.read32(&vt, 0xbcU) << 32);
+            if (len != 0ULL && len != ~0ULL && base != ~0ULL) {
+                vt.shm[shm_count].paddr = base;
+                vt.shm[shm_count].length = len;
+                vt.shm[shm_count].id = (uint8_t)id;
+                vt.shm[shm_count].valid = 1;
+                shm_count++;
+            }
+        }
+    }
     return virtio_gpu_init_transport(dev, &vt);
 }
 
@@ -1416,6 +1752,9 @@ static void virtio_gpu_release_buffers(virtio_gpu_inst_t *inst)
     inst->big_resp_dma = 0;
     inst->virgl = 0;
     inst->context_init = 0;
+    inst->resource_blob = 0;
+    inst->host_visible_paddr = 0;
+    inst->host_visible_size = 0;
     inst->width = 0;
     inst->height = 0;
     inst->bpp = 0;

@@ -20,4 +20,17 @@
 #ifdef CONFIG_BOARD_VIRTUALBOX_AARCH64
 #define AARCH64_BOOT_UEFI 1
 #endif
+#ifndef AARCH64_BOOT_USER_WX_POLICY
+#ifdef CONFIG_BOARD_QEMU_VIRT_AARCH64
+/* Defer EL0 W^X enforcement to the kernel's software policy (mm/wx_policy.rs,
+ * a20.wx=off|strip|deny) rather than forcing hardware SCTLR_EL1.WXN=1, so EL0
+ * JIT runtimes (V8, LLVMpipe, FEX-Emu) work consistently with x86_64/riscv64
+ * and surface-laptop-7. Kernel text/rodata/data/dmap still receive explicit
+ * disjoint PXN/UXN page permissions in arch_kernel_wx_finalize(). Override
+ * with -DAARCH64_BOOT_USER_WX_POLICY=0 to force hardware WXN=1. */
+#define AARCH64_BOOT_USER_WX_POLICY 1
+#else
+#define AARCH64_BOOT_USER_WX_POLICY 0
+#endif
+#endif
 #endif

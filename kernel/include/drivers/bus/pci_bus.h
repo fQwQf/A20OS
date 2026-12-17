@@ -165,6 +165,8 @@ device_t *pci_device_find_get_by_id(uint16_t segment, uint16_t vendor,
 /* Segment-agnostic lookup across all registered PCI segments. */
 device_t *pci_device_find_get_any_by_id(uint16_t vendor, uint16_t device,
                                         unsigned index);
+/* Return 1 when at least one active PCI function is registered on any bus. */
+int pci_has_registered_devices(void);
 int pci_user_device_bus_master(uint16_t devid, int enable);
 /* Enable/disable bus mastering on one segment-local requester.  The legacy
  * wrapper above is segment zero; capability owners pass their recorded

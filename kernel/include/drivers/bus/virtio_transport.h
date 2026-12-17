@@ -17,10 +17,25 @@
  * offset for PCI, or does a plain memory access for MMIO.
  * ============================================================ */
 
+#define VIRTIO_TRANSPORT_MAX_SHM 4U
+
+typedef struct virtio_shm_region {
+    uint64_t paddr;
+    uint64_t length;
+    uint8_t  id;
+    uint8_t  valid;
+} virtio_shm_region_t;
+
 typedef struct virtio_transport {
     /* Read / write a 32-bit register (MMIO-style offset). */
     uint32_t (*read32)(struct virtio_transport *t, uint32_t off);
     void     (*write32)(struct virtio_transport *t, uint32_t off, uint32_t val);
+
+    /* Optional byte-granular register access for VirtIO device-specific
+     * configuration fields whose config_len may not be 4-byte aligned
+     * (e.g. virtio-input EV_KEY bitmaps). NULL falls back to read32/write32. */
+    uint8_t  (*read8)(struct virtio_transport *t, uint32_t off);
+    void     (*write8)(struct virtio_transport *t, uint32_t off, uint8_t val);
 
     /* Transport-private data (e.g. MMIO base or PCI BAR info). */
     void    *priv;
@@ -54,6 +69,9 @@ typedef struct virtio_transport {
      * interrupts and irq/shared_irq still describe it. */
     int  msix_base;
     int  msix_vectors;
+
+    /* VirtIO shared memory regions (PCI SHARED_MEMORY_CFG or MMIO SHM). */
+    virtio_shm_region_t shm[VIRTIO_TRANSPORT_MAX_SHM];
 } virtio_transport_t;
 
 /* Task context, outside spinlocks. Caller owns the transport and excludes

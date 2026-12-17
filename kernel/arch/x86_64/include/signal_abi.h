@@ -57,19 +57,48 @@ _Static_assert(__builtin_offsetof(arch_ucontext_t, uc_mcontext) == 40,
 _Static_assert(sizeof(arch_ucontext_t) == 816,
                "ucontext must match the Linux/musl ucontext_t size");
 
+#define ARCH_SIGFRAME_ALIGN      64ULL
+#define X86_64_FP_XSTATE_MAGIC1  0x46505853U
+#define X86_64_FP_XSTATE_MAGIC2  0x46505845U
+
+typedef struct {
+    uint32_t magic1;
+    uint32_t extended_size;
+    uint64_t xfeatures;
+    uint32_t xstate_size;
+    uint32_t padding[7];
+} x86_64_fpx_sw_bytes_t;
+
+_Static_assert(sizeof(x86_64_fpx_sw_bytes_t) == 48,
+               "FXSAVE sw_bytes must be 48 bytes");
+
 typedef struct {
     uint64_t        flag;
-    arch_ucontext_t uc;
+    uint64_t        _pad0;          /* places uc at +16 */
+    arch_ucontext_t uc;             /* +16..+832; musl ucontext_t spans +16..+952 */
+    uint8_t         _musl_uc_pad[128]; /* +832..+960: clearance for 128B uc_sigmask & 936B ucontext_t */
+    uint8_t         xstate[X86_64_SIG_XSTATE_MAX]; /* +960..+1824 (960 = 15 * 64) */
     arch_siginfo_t  info;
     uint64_t        arch_extra;
     uint32_t        tramp[2];
 } __attribute__((aligned(16))) arch_sig_rt_frame_t;
 
+_Static_assert(__builtin_offsetof(arch_sig_rt_frame_t, xstate) >=
+               __builtin_offsetof(arch_sig_rt_frame_t, uc) + 936U,
+               "xstate must not overlap musl ucontext_t");
+_Static_assert((__builtin_offsetof(arch_sig_rt_frame_t, xstate) & 63U) == 0,
+               "xstate must be 64-byte aligned");
+_Static_assert(sizeof(arch_sig_rt_frame_t) <= 2000U,
+               "sigframe must fit in MINSIGSTKSZ with 64B alignment");
+_Static_assert(X86_64_SIG_XSTATE_MAX >= 836U,
+               "xstate buffer must hold AVX XSAVE + MAGIC2");
+
 static inline size_t arch_sigframe_flag_offset(void) { return __builtin_offsetof(arch_sig_rt_frame_t, flag); }
 static inline size_t arch_sigframe_uc_offset(void) { return __builtin_offsetof(arch_sig_rt_frame_t, uc); }
 static inline size_t arch_sigframe_info_offset(void) { return __builtin_offsetof(arch_sig_rt_frame_t, info); }
 static inline size_t arch_sigframe_tramp_offset(void) { return __builtin_offsetof(arch_sig_rt_frame_t, tramp); }
-static inline size_t arch_sigframe_fpstate_offset(void) { return __builtin_offsetof(arch_sig_rt_frame_t, uc.__fpregs_mem); }
+static inline size_t arch_sigframe_xstate_offset(void) { return __builtin_offsetof(arch_sig_rt_frame_t, xstate); }
+static inline size_t arch_sigframe_fpstate_offset(void) { return arch_sigframe_xstate_offset(); }
 static inline uint64_t arch_sigframe_flag_get(const arch_sig_rt_frame_t *frame) { return frame->flag; }
 static inline void arch_sigframe_flag_set(arch_sig_rt_frame_t *frame, uint64_t val) { frame->flag = val; }
 static inline size_t arch_sigframe_size(void) { return sizeof(arch_sig_rt_frame_t); }

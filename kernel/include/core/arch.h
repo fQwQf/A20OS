@@ -48,6 +48,10 @@ void arch_run_platform_selftests(void);
  * as the weak no-op; x86_64 restores MSR_FS_BASE/MSR_KERNEL_GS_BASE here so
  * the syscall entry/exit path never has to save or swap them. */
 void arch_switch_tls_restore(void);
+#ifndef ARCH_HAS_SWITCH_TLS_SAVE
+static inline void arch_switch_tls_save(void *prev_task) { (void)prev_task; }
+static inline void arch_fork_sync_tls(void *parent_task) { (void)parent_task; }
+#endif
 /* Make @base the calling task's effective user thread pointer for its next
  * return to user.  exec(2) rebuilds the trap frame without a context switch,
  * so on x86_64 the MSR must be written here rather than left to the

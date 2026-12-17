@@ -178,6 +178,7 @@ def resolve_files(recipe: Recipe, ph: Placeholders) -> list[FileEntry]:
                            if any(fnmatch.fnmatch(Path(m).name, pat)
                                   for pat in includes)]
         optional = bool(rule.get("optional", False))
+        preserve_symlinks = bool(rule.get("preserve_symlinks", False))
         if not matches:
             if optional:
                 continue
@@ -191,7 +192,7 @@ def resolve_files(recipe: Recipe, ph: Placeholders) -> list[FileEntry]:
         files = []
         for m in matches:
             p = Path(m)
-            if p.is_dir():
+            if p.is_dir() and not (preserve_symlinks and p.is_symlink()):
                 # Mirrors the traditional image rules (`[ -f $f ] || continue`):
                 # a plain non-recursive glob packages files only.
                 continue
@@ -209,7 +210,11 @@ def resolve_files(recipe: Recipe, ph: Placeholders) -> list[FileEntry]:
                 dest = dest_raw + rel
             else:
                 dest = dest_raw + p.name if dest_is_dir else dest_raw
-            entries.append(FileEntry(dest=dest, kind="file", src=p, mode=mode))
+            if preserve_symlinks and p.is_symlink():
+                entries.append(FileEntry(dest=dest, kind="symlink",
+                                         link_target=os.readlink(p), mode=mode))
+            else:
+                entries.append(FileEntry(dest=dest, kind="file", src=p, mode=mode))
     return entries
 
 

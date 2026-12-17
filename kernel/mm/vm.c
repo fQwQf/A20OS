@@ -135,13 +135,20 @@ int mm_pt_hold_table(mm_struct_t *mm, pfn_t pfn, int level)
     return 0;
 }
 
+static void mm_arch_context_set(mm_struct_t *mm, uint32_t asid)
+{
+    if (!mm)
+        return;
+    mm->arch_asid = asid;
+    mm->tlb_generation = 1;
+    memset(mm->tlb_cpu_generation, 0, sizeof(mm->tlb_cpu_generation));
+}
+
 void mm_arch_context_init(mm_struct_t *mm)
 {
     if (!mm)
         return;
-    mm->arch_asid = arch_mm_context_alloc();
-    mm->tlb_generation = 1;
-    memset(mm->tlb_cpu_generation, 0, sizeof(mm->tlb_cpu_generation));
+    mm_arch_context_set(mm, arch_mm_context_alloc());
 }
 
 uint64_t mm_address_space_token(const mm_struct_t *mm)
@@ -763,6 +770,8 @@ mm_struct_t *mm_create(void) {
     spin_set_debug(&mm->lock, "mm", mm);
     spin_init(&mm->vma_ref_lock);
     spin_set_debug(&mm->vma_ref_lock, "mm_vma_ref", mm);
+    spin_init(&mm->pt_retire_lock);
+    spin_set_debug(&mm->pt_retire_lock, "mm_pt_retire", mm);
     mutex_init(&mm->tlb_lock);
     mm->tlb_holds = NULL;
     mm->tlb_spares = NULL;
@@ -1043,6 +1052,9 @@ static void mm_destroy_impl(mm_struct_t *mm) {
      * callbacks must not observe its stale address. Also drain any deferred
      * releases queued during the retire drain when there was no root left. */
     mm_vma_flush_deferred(mm);
+#ifdef CONFIG_X86_64
+    x86_64_ldt_destroy_mm(mm);
+#endif
     arch_mm_context_release(mm->arch_asid);
     kfree(mm);
 }
@@ -1102,6 +1114,7 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     pt_root_t *child_pgdir = pt_create();
     if (!child_pgdir) { kfree(child); return NULL; }
     pt_map_kernel(child_pgdir);
+    uint32_t child_asid = arch_mm_context_alloc();
 
     mm_seg_t *vma_pool = NULL;
     size_t vma_capacity = 0;
@@ -1130,6 +1143,7 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
                     vma_pool = node;
                 }
                 mm_tlb_invalidate_finish(parent);
+                arch_mm_context_release(child_asid);
                 pt_destroy_user(child_pgdir);
                 kfree(child);
                 return NULL;
@@ -1191,10 +1205,17 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     child->tlb_spares = NULL;
     child->tlb_inline_count = 0;
     child->active_cpus = 0;
+#ifdef CONFIG_X86_64
+    child->arch_ldt = NULL;
+#endif
     child->tlb_pending = 0;
     child->tlb_start = 0;
     child->tlb_end = 0;
-    mm_arch_context_init(child);
+    child->pt_retire = NULL;
+    spin_init(&child->pt_retire_lock);
+    spin_set_debug(&child->pt_retire_lock, "mm_pt_retire", child);
+    __atomic_store_n(&child->pt_readers, 0, __ATOMIC_RELAXED);
+    mm_arch_context_set(child, child_asid);
     refcount_set(&child->refcount, 1);
     mm_rss_set(child, 0);
     child->total_vm = 0;
@@ -1313,6 +1334,12 @@ static mm_struct_t *mm_fork_impl(mm_struct_t *parent) {
     }
 
     mm_tlb_invalidate_finish(parent);
+#ifdef CONFIG_X86_64
+    if (x86_64_ldt_clone_mm(child, parent) < 0) {
+        mm_destroy(child);
+        return NULL;
+    }
+#endif
     if (perf_timed) {
         a20_perf_add_epoch(A20_PERF_MM_FORK_SETUP_TICKS, setup_ticks, timing.generation);
         a20_perf_add_epoch(A20_PERF_MM_FORK_CLONE_TICKS, clone_ticks, timing.generation);

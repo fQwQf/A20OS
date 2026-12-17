@@ -340,7 +340,8 @@ static void page_cache_state_scan_bridge(size_t entries)
 
 static int page_cache_state_pfn_reclaimable(uint32_t pfn)
 {
-    return pfn_valid(pfn) && pfa.meta[pfn].refcount <= 1;
+    return pfn_valid(pfn) &&
+           __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE) <= 1;
 }
 
 static uint64_t page_cache_state_bucket_lock(uint32_t blk)

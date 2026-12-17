@@ -18,11 +18,14 @@ use core::ptr;
 const AF_UNIX: i32 = 1;
 
 const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_SEQPACKET: i32 = 5;
 
 const POLLIN: i16 = 0x001;
 const POLLOUT: i16 = 0x004;
 const POLLERR: i16 = 0x008;
 const POLLHUP: i16 = 0x010;
+const POLLRDHUP: i16 = 0x2000;
 
 const ENOTSOCK: i32 = 88;
 
@@ -35,7 +38,9 @@ pub struct PollView {
     pub shut_rd: *mut i32,
     pub shut_wr: *mut i32,
     pub peer_closed: *mut i32,
+    pub peer_shut_wr: *mut i32,
     pub connected: *mut i32,
+    pub listening: *mut i32,
     pub local_tcp: *mut i32,
     pub tcp_connecting: *mut i32,
     pub rx_count: *mut i32,
@@ -69,7 +74,9 @@ fn zero_view() -> PollView {
         shut_rd: ptr::null_mut(),
         shut_wr: ptr::null_mut(),
         peer_closed: ptr::null_mut(),
+        peer_shut_wr: ptr::null_mut(),
         connected: ptr::null_mut(),
+        listening: ptr::null_mut(),
         local_tcp: ptr::null_mut(),
         tcp_connecting: ptr::null_mut(),
         rx_count: ptr::null_mut(),
@@ -97,30 +104,48 @@ pub unsafe extern "C" fn a20_net_poll_file(vf: *mut c_void, events: i16) -> i32 
     let mut revents: i16 = 0;
     let irq = a20_net_poll_lock(s);
     if a20_net_poll_error_pending(s) != 0 { revents |= POLLERR; }
+    let is_stream = *v.sock_type == SOCK_STREAM || *v.sock_type == SOCK_SEQPACKET;
 
     if !(*v.ch_ep).is_null() {
         let ch_ep = *v.ch_ep;
         let ch_rd = a20_net_poll_channel_readable(ch_ep) != 0 || *v.ch_len > 0;
         let ch_wr = a20_net_poll_channel_writable(ch_ep) != 0;
         let ch_pc = a20_net_poll_channel_peer_closed(ch_ep) != 0;
-        if *v.peer_closed != 0 || ch_pc {
+        if *v.closed != 0
+            || (*v.shut_rd != 0 && *v.shut_wr != 0)
+            || (is_stream
+                && (*v.peer_closed != 0
+                    || ch_pc
+                    || (*v.shut_wr != 0 && *v.peer_shut_wr != 0)))
+            || (*v.domain == AF_UNIX && is_stream && *v.connected == 0 && *v.listening == 0)
+        {
             revents |= POLLHUP;
+        }
+        if (events & POLLRDHUP) != 0
+            && is_stream
+            && (*v.peer_shut_wr != 0
+                || *v.peer_closed != 0
+                || ch_pc
+                || *v.closed != 0
+                || *v.shut_rd != 0)
+        {
+            revents |= POLLRDHUP;
         }
         if (events & POLLIN) != 0
             && (!(*v.rx_head).is_null()
+                || !(*v.accept_head).is_null()
                 || ch_rd
                 || *v.closed != 0
-                || *v.peer_closed != 0
-                || ch_pc
+                || (is_stream && (*v.peer_closed != 0 || *v.peer_shut_wr != 0 || ch_pc))
                 || *v.shut_rd != 0)
         {
             revents |= POLLIN;
         }
-        if (events & POLLOUT) != 0 && *v.closed == 0 && *v.shut_wr == 0 {
-            if *v.peer_closed != 0 || ch_pc {
+        if (events & POLLOUT) != 0 && *v.closed == 0 && *v.shut_wr == 0 && *v.listening == 0 {
+            if is_stream && (*v.peer_closed != 0 || ch_pc) {
                 revents |= POLLERR;
             } else if (*v.domain == AF_UNIX || *v.local_tcp != 0)
-                && *v.sock_type == SOCK_STREAM
+                && is_stream
                 && *v.connected != 0
                 && (*v.peer).is_null()
             {
@@ -133,34 +158,47 @@ pub unsafe extern "C" fn a20_net_poll_file(vf: *mut c_void, events: i16) -> i32 
         return revents as i32;
     }
 
-    if *v.peer_closed != 0 {
+    if *v.closed != 0
+        || (*v.shut_rd != 0 && *v.shut_wr != 0)
+        || (is_stream
+            && (*v.peer_closed != 0
+                || (*v.shut_wr != 0 && *v.peer_shut_wr != 0)))
+        || (*v.domain == AF_UNIX && is_stream && *v.connected == 0 && *v.listening == 0)
+    {
         revents |= POLLHUP;
-    } else if *v.closed != 0 || (*v.shut_rd != 0 && *v.shut_wr != 0) {
-        revents |= POLLHUP;
+    }
+    if (events & POLLRDHUP) != 0
+        && is_stream
+        && (*v.peer_shut_wr != 0
+            || *v.peer_closed != 0
+            || *v.closed != 0
+            || *v.shut_rd != 0)
+    {
+        revents |= POLLRDHUP;
     }
     if (events & POLLIN) != 0
         && (!(*v.rx_head).is_null()
             || !(*v.accept_head).is_null()
             || *v.closed != 0
-            || *v.peer_closed != 0
+            || (is_stream && (*v.peer_closed != 0 || *v.peer_shut_wr != 0))
             || *v.shut_rd != 0)
     {
         revents |= POLLIN;
     }
-    if (events & POLLOUT) != 0 && *v.closed == 0 && *v.shut_wr == 0 {
-        if *v.peer_closed != 0 {
+    if (events & POLLOUT) != 0 && *v.closed == 0 && *v.shut_wr == 0 && *v.listening == 0 {
+        if is_stream && *v.peer_closed != 0 {
             revents |= POLLERR;
         } else if *v.tcp_connecting != 0 {
             /* A connecting socket reports neither: the connection is neither
              * writable nor broken yet. */
         } else if (*v.domain == AF_UNIX || *v.local_tcp != 0)
-            && *v.sock_type == SOCK_STREAM
+            && is_stream
             && *v.connected != 0
             && (*v.peer).is_null()
         {
             revents |= POLLERR;
         } else if !(*v.peer).is_null()
-            && *v.sock_type == SOCK_STREAM
+            && is_stream
             && a20_net_poll_peer_rx_count(*v.peer) >= a20_net_poll_max_queue()
         {
             /* Deliberately a weakly consistent read: the peer may well be in
@@ -189,7 +227,9 @@ mod tests {
         shut_rd: i32,
         shut_wr: i32,
         peer_closed: i32,
+        peer_shut_wr: i32,
         connected: i32,
+        listening: i32,
         local_tcp: i32,
         tcp_connecting: i32,
         transport_tx_blocked: i32,
@@ -223,7 +263,9 @@ mod tests {
                 shut_rd: 0,
                 shut_wr: 0,
                 peer_closed: 0,
+                peer_shut_wr: 0,
                 connected: 1,
+                listening: 0,
                 local_tcp: 0,
                 tcp_connecting: 0,
                 transport_tx_blocked: 0,
@@ -300,7 +342,9 @@ mod tests {
             shut_rd: &mut k.shut_rd,
             shut_wr: &mut k.shut_wr,
             peer_closed: &mut k.peer_closed,
+            peer_shut_wr: &mut k.peer_shut_wr,
             connected: &mut k.connected,
+            listening: &mut k.listening,
             local_tcp: &mut k.local_tcp,
             tcp_connecting: &mut k.tcp_connecting,
             rx_count: &mut k.rx_count,
@@ -457,7 +501,7 @@ mod tests {
             assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT), 0);
             reset();
             me().closed = 1;
-            assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT), 0);
+            assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT), POLLHUP as i32);
         }
     }
 
@@ -550,6 +594,166 @@ mod tests {
             assert_eq!(a20_net_poll_file(ptr::null_mut(), POLLOUT),
                        POLLOUT as i32);
             assert_eq!(T_PEER_READS, 0);
+        }
+    }
+
+    #[test]
+    fn shut_wr_reports_pollrdhup_only_when_requested_and_keeps_pollout() {
+        unsafe {
+            let _serial = serial();
+            reset();
+            me().ch_ep = ptr::null_mut();
+            me().peer_shut_wr = 1;
+            /* Requested POLLRDHUP + POLLIN + POLLOUT: POLLRDHUP | POLLIN | POLLOUT, no POLLHUP/POLLERR. */
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                (POLLIN | POLLOUT | POLLRDHUP) as i32
+            );
+            /* Unrequested POLLRDHUP is omitted. */
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT),
+                (POLLIN | POLLOUT) as i32
+            );
+            assert_eq!(a20_net_poll_file(ptr::null_mut(), 0), 0);
+
+            /* SOCK_SEQPACKET matches SOCK_STREAM for SHUT_WR and peer_closed. */
+            me().sock_type = SOCK_SEQPACKET;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                (POLLIN | POLLOUT | POLLRDHUP) as i32
+            );
+            me().peer_closed = 1;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                (POLLHUP | POLLRDHUP | POLLIN | POLLERR) as i32
+            );
+
+            /* Both halves shut via shut_wr + peer_shut_wr -> POLLHUP. */
+            reset();
+            me().ch_ep = ptr::null_mut();
+            me().shut_wr = 1;
+            me().peer_shut_wr = 1;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLRDHUP),
+                (POLLHUP | POLLRDHUP | POLLIN) as i32
+            );
+
+            /* SOCK_DGRAM ignores peer_closed/peer_shut_wr for POLLHUP/POLLRDHUP/POLLERR. */
+            reset();
+            me().ch_ep = ptr::null_mut();
+            me().sock_type = SOCK_DGRAM;
+            me().peer_closed = 1;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                POLLOUT as i32
+            );
+
+            /* Unconnected non-listening AF_UNIX SOCK_STREAM sets POLLHUP without POLLRDHUP. */
+            reset();
+            me().ch_ep = ptr::null_mut();
+            me().connected = 0;
+            me().listening = 0;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLRDHUP),
+                POLLHUP as i32
+            );
+            /* Listening socket does not set POLLHUP. */
+            me().listening = 1;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLRDHUP),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn listening_sockets_never_report_pollout_in_legacy_or_channel_arms() {
+        unsafe {
+            let _serial = serial();
+            let cases = [
+                (AF_UNIX, SOCK_STREAM),
+                (AF_UNIX, SOCK_SEQPACKET),
+                (2, SOCK_STREAM), /* AF_INET */
+            ];
+            for use_ch in [false, true] {
+                for &(dom, stype) in &cases {
+                    /* Idle listener -> 0 (no POLLOUT) */
+                    reset();
+                    if !use_ch {
+                        me().ch_ep = ptr::null_mut();
+                    }
+                    me().domain = dom;
+                    me().sock_type = stype;
+                    me().connected = 0;
+                    me().listening = 1;
+                    me().peer = ptr::null_mut();
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                        0
+                    );
+
+                    /* Pending accept -> POLLIN only (no POLLOUT) */
+                    me().accept_head = 0x1 as *mut c_void;
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                        POLLIN as i32
+                    );
+
+                    /* shut_rd -> POLLIN | POLLRDHUP (no POLLHUP, no POLLOUT) */
+                    me().accept_head = ptr::null_mut();
+                    me().shut_rd = 1;
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                        (POLLIN | POLLRDHUP) as i32
+                    );
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT),
+                        POLLIN as i32
+                    );
+
+                    /* shut_wr -> 0 (no POLLOUT) */
+                    me().shut_rd = 0;
+                    me().shut_wr = 1;
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                        0
+                    );
+
+                    /* closed -> POLLHUP | POLLRDHUP | POLLIN (no POLLOUT) */
+                    me().shut_wr = 0;
+                    me().closed = 1;
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                        (POLLHUP | POLLRDHUP | POLLIN) as i32
+                    );
+
+                    /* shut_rd + shut_wr -> POLLHUP | POLLRDHUP | POLLIN (no POLLOUT) */
+                    me().closed = 0;
+                    me().shut_rd = 1;
+                    me().shut_wr = 1;
+                    assert_eq!(
+                        a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                        (POLLHUP | POLLRDHUP | POLLIN) as i32
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_arm_peer_shut_wr_reports_pollrdhup_and_preserves_pollout() {
+        unsafe {
+            let _serial = serial();
+            reset();
+            me().peer_shut_wr = 1;
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT | POLLRDHUP),
+                (POLLIN | POLLOUT | POLLRDHUP) as i32
+            );
+            assert_eq!(
+                a20_net_poll_file(ptr::null_mut(), POLLIN | POLLOUT),
+                (POLLIN | POLLOUT) as i32
+            );
         }
     }
 }

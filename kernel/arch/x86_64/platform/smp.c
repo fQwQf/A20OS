@@ -338,6 +338,7 @@ void x86_64_ipi_tlb_flush_handler(void)
          * answer. */
         if (gen != request)
             arch_tlb_flush();
+        x86_64_ldt_sync_current_cpu();
         __atomic_store_n(&tlb_flush_ack[cpu], request, __ATOMIC_RELEASE);
     }
 }

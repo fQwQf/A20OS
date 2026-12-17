@@ -47,10 +47,10 @@ static void splice_pipe_restore_nonblock(vfile_t *vf, int saved)
 static long splice_seek_to(vfile_t *vf, const long *off)
 {
     if (!vf->vnode || !vf->ops || !vf->ops->lseek)
-        return -ESPIPE;
+        return off ? -ESPIPE : -EINVAL;
     long saved = vf->ops->lseek(vf, 0, SEEK_CUR);
     if (saved < 0)
-        return saved;
+        return off ? saved : -EINVAL;
     if (off) {
         if (vf->ops->lseek(vf, *off, SEEK_SET) < 0)
             return -EINVAL;

@@ -755,9 +755,22 @@ int net_shutdown_sock(net_socket_t *s, int how)
     drain_write = net_wait_queue_collect_all_locked(
         &s->write_waitq, PROC_WAKE_EVENT, &wake_q);
 
-    if (peer && (s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET ||
-                 net_socket_is_live(peer)) && peer->peer == s) {
-        if (how == SHUT_WR || how == SHUT_RDWR) {
+    if (peer && (s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET) &&
+        peer->peer == s) {
+        if (how == SHUT_WR) {
+            peer->peer_shut_wr = 1;
+            if (s->shut_rd)
+                peer->peer_closed = 1;
+            drain_peer_read = net_wait_queue_collect_all_locked(
+                &peer->read_waitq, PROC_WAKE_EVENT, &wake_q);
+        } else if (how == SHUT_RD) {
+            if (s->shut_wr) {
+                peer->peer_closed = 1;
+                drain_peer_read = net_wait_queue_collect_all_locked(
+                    &peer->read_waitq, PROC_WAKE_EVENT, &wake_q);
+            }
+        } else if (how == SHUT_RDWR) {
+            peer->peer_shut_wr = 1;
             peer->peer_closed = 1;
             drain_peer_read = net_wait_queue_collect_all_locked(
                 &peer->read_waitq, PROC_WAKE_EVENT, &wake_q);
@@ -832,7 +845,9 @@ void a20_net_poll_view_init(void *sp, net_poll_view_t *out) {
     out->shut_rd = &s->shut_rd;
     out->shut_wr = &s->shut_wr;
     out->peer_closed = &s->peer_closed;
+    out->peer_shut_wr = &s->peer_shut_wr;
     out->connected = &s->connected;
+    out->listening = &s->listening;
     out->local_tcp = &s->local_tcp;
     out->tcp_connecting = &s->tcp_connecting;
     out->rx_count = &s->rx_count;

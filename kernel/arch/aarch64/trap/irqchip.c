@@ -3,6 +3,8 @@
 #include "core/trap.h"
 #include "platform.h"
 #include "proc/proc.h"
+#include "mm/mm.h"
+#include "mm/vm.h"
 #include "core/timer.h"
 #include "drivers/char/uart.h"
 #include "drivers/core/driver_core.h"
@@ -140,6 +142,7 @@ static void gic_wait_clear(volatile uint32_t *reg, uint32_t mask) {
 
 #define ESR_EC_UNKNOWN      0x00U
 #define ESR_EC_SVC64        0x15U
+#define ESR_EC_SYS64        0x18U
 #define ESR_EC_IABT_LOW     0x20U
 #define ESR_EC_IABT_CUR     0x21U
 #define ESR_EC_PC_ALIGN     0x22U
@@ -287,7 +290,183 @@ uint64_t aarch64_gic_ack(void) {
 #endif
 }
 
+#define AA64_READ_SYSREG(reg) ({                          \
+    uint64_t _v;                                          \
+    __asm__ __volatile__("mrs %0, " #reg : "=r"(_v));     \
+    _v;                                                   \
+})
+
+typedef struct aarch64_safe_id_regs {
+    uint64_t pfr0;
+    uint64_t pfr1;
+    uint64_t isar0;
+    uint64_t isar1;
+    uint64_t mmfr2;
+    uint64_t ctr;
+} aarch64_safe_id_regs_t;
+
+static spinlock_t g_aa64_id_lock = SPINLOCK_INIT;
+static uint64_t g_aa64_cpu_midr[CONFIG_NR_CPUS];
+static uint8_t  g_aa64_cpu_midr_valid[CONFIG_NR_CPUS];
+static aarch64_safe_id_regs_t g_aa64_safe_regs;
+static uint64_t g_aa64_hwcap_common;
+static uint8_t  g_aa64_hwcap_ready;
+
+static uint64_t aa64_u4_min_fields(uint64_t a, uint64_t b, uint64_t field_mask)
+{
+    uint64_t out = 0;
+    for (unsigned shift = 0; shift < 64; shift += 4) {
+        if (!((field_mask >> shift) & 0xfUL))
+            continue;
+        uint64_t fa = (a >> shift) & 0xfUL;
+        uint64_t fb = (b >> shift) & 0xfUL;
+        out |= (fa < fb ? fa : fb) << shift;
+    }
+    return out;
+}
+
+static uint64_t aa64_s4_min_field(uint64_t a, uint64_t b, unsigned shift)
+{
+    int8_t sa = (int8_t)(((a >> shift) & 0xfUL) << 4) >> 4;
+    int8_t sb = (int8_t)(((b >> shift) & 0xfUL) << 4) >> 4;
+    uint64_t m = (uint64_t)(uint8_t)(sa < sb ? sa : sb) & 0xfUL;
+    return m << shift;
+}
+
+/* Mask raw EL1 ID registers down to userspace-visible architectural extensions
+ * that A20OS actually supports and context-switches across EL0 tasks (zeroing
+ * unsupported SVE/SME/MTE/BTI/PAC/EL1-internal fields). */
+static void aarch64_sanitize_raw_id_regs(uint64_t raw_pfr0, uint64_t raw_pfr1,
+                                         uint64_t raw_isar0, uint64_t raw_isar1,
+                                         uint64_t raw_mmfr2, uint64_t raw_ctr,
+                                         aarch64_safe_id_regs_t *out)
+{
+    (void)raw_pfr1;
+    /* ID_AA64PFR0_EL1: FP[19:16], AdvSIMD[23:20], DIT[51:48], CSV2[59:56], CSV3[63:60].
+     * SVE[35:32] is zeroed because the kernel does not save/restore Z/P regs. */
+    out->pfr0 = raw_pfr0 & 0xff0f000000ff0000UL;
+    /* ID_AA64PFR1_EL1: zero BT/SSBS/MTE/SME until kernel enables & context-switches them. */
+    out->pfr1 = 0UL;
+    /* ID_AA64ISAR0_EL1: AES, SHA1, SHA2, CRC32, ATOMIC, RDM, SHA3, SM3, SM4, DP, FHM, TS. */
+    out->isar0 = raw_isar0 & 0x00fffffff0fffff0UL;
+    /* ID_AA64ISAR1_EL1: DPB, JSCVT, FCMA, LRCPC, FRINTTS, SB, SPECRES, BF16, DGH, I8MM;
+     * zero PAC fields (APA/API/GPA/GPI) because PAC keys are not context-switched. */
+    out->isar1 = raw_isar1 & 0x00ffffff00fff00fUL;
+    /* ID_AA64MMFR2_EL1: AT[35:32] (FEAT_LSE2 / HWCAP_USCAT) only. */
+    out->mmfr2 = raw_mmfr2 & 0x0000000f00000000UL;
+    /* CTR_EL0: preserve RES1 bit 31 and userspace cache-line/coherency fields. */
+    out->ctr = (raw_ctr & 0x3fffffffUL) | (1UL << 31);
+}
+
+static void aarch64_merge_safe_id_regs(aarch64_safe_id_regs_t *acc,
+                                       const aarch64_safe_id_regs_t *cpu_regs)
+{
+    /* PFR0: FP[19:16] and AdvSIMD[23:20] are signed 4-bit fields (0xF = absent);
+     * DIT/CSV2/CSV3 are unsigned feature-level fields. */
+    uint64_t pfr0 = aa64_s4_min_field(acc->pfr0, cpu_regs->pfr0, 16) |
+                    aa64_s4_min_field(acc->pfr0, cpu_regs->pfr0, 20) |
+                    aa64_u4_min_fields(acc->pfr0, cpu_regs->pfr0, 0xff0f000000000000UL);
+    acc->pfr0 = pfr0;
+    acc->pfr1 = 0UL;
+    acc->isar0 = aa64_u4_min_fields(acc->isar0, cpu_regs->isar0, 0x00fffffff0fffff0UL);
+    acc->isar1 = aa64_u4_min_fields(acc->isar1, cpu_regs->isar1, 0x00ffffff00fff00fUL);
+    acc->mmfr2 = aa64_u4_min_fields(acc->mmfr2, cpu_regs->mmfr2, 0x0000000f00000000UL);
+
+    /* CTR_EL0: minimum IminLine/DminLine/ERG/CWG, AND IDC/DIC, conservative L1Ip. */
+    uint64_t a = acc->ctr;
+    uint64_t b = cpu_regs->ctr;
+    uint64_t imin = ((a & 0xfUL) < (b & 0xfUL)) ? (a & 0xfUL) : (b & 0xfUL);
+    uint64_t dmin = (((a >> 16) & 0xfUL) < ((b >> 16) & 0xfUL))
+                        ? ((a >> 16) & 0xfUL) : ((b >> 16) & 0xfUL);
+    uint64_t erg = (((a >> 20) & 0xfUL) < ((b >> 20) & 0xfUL))
+                       ? ((a >> 20) & 0xfUL) : ((b >> 20) & 0xfUL);
+    uint64_t cwg = (((a >> 24) & 0xfUL) < ((b >> 24) & 0xfUL))
+                       ? ((a >> 24) & 0xfUL) : ((b >> 24) & 0xfUL);
+    uint64_t l1ip_a = (a >> 14) & 0x3UL;
+    uint64_t l1ip_b = (b >> 14) & 0x3UL;
+    uint64_t l1ip = (l1ip_a == l1ip_b) ? l1ip_a : 0x2UL; /* VIPT fallback */
+    uint64_t idc_dic = (a & b) & (0x3UL << 28);
+    acc->ctr = (1UL << 31) | idc_dic | (cwg << 24) | (erg << 20) |
+               (dmin << 16) | (l1ip << 14) | imin;
+}
+
+static uint64_t aarch64_hwcap_from_safe_regs(const aarch64_safe_id_regs_t *r)
+{
+    uint64_t pfr0  = r->pfr0;
+    uint64_t isar0 = r->isar0;
+    uint64_t isar1 = r->isar1;
+    uint64_t mmfr2 = r->mmfr2;
+    /* Linux AArch64 AT_HWCAP bits (asm/hwcap.h). Derived strictly from the
+     * sanitized system-wide ID registers so AT_HWCAP and emulated EL0 MRS
+     * registers always agree across heterogeneous CPUs. */
+    uint64_t cap = (1UL << 11); /* HWCAP_CPUID */
+    int8_t fp_s = (int8_t)(((pfr0 >> 16) & 0xfUL) << 4) >> 4;
+    int8_t asimd_s = (int8_t)(((pfr0 >> 20) & 0xfUL) << 4) >> 4;
+    if (fp_s >= 0) cap |= (1UL << 0);     /* HWCAP_FP */
+    if (asimd_s >= 0) cap |= (1UL << 1);  /* HWCAP_ASIMD */
+    if (fp_s >= 1) cap |= (1UL << 9);     /* HWCAP_FPHP */
+    if (asimd_s >= 1) cap |= (1UL << 10); /* HWCAP_ASIMDHP */
+    if (((isar0 >> 4)  & 0xfUL) >= 1UL) cap |= (1UL << 3);  /* AES */
+    if (((isar0 >> 4)  & 0xfUL) >= 2UL) cap |= (1UL << 4);  /* PMULL */
+    if (((isar0 >> 8)  & 0xfUL) >= 1UL) cap |= (1UL << 5);  /* SHA1 */
+    if (((isar0 >> 12) & 0xfUL) >= 1UL) cap |= (1UL << 6);  /* SHA2 */
+    if (((isar0 >> 16) & 0xfUL) >= 1UL) cap |= (1UL << 7);  /* CRC32 */
+    if (((isar0 >> 20) & 0xfUL) >= 2UL) cap |= (1UL << 8);  /* ATOMICS */
+    if (((isar0 >> 28) & 0xfUL) >= 1UL) cap |= (1UL << 12); /* ASIMDRDM */
+    if (((isar1 >> 12) & 0xfUL) >= 1UL) cap |= (1UL << 13); /* JSCVT */
+    if (((isar1 >> 16) & 0xfUL) >= 1UL) cap |= (1UL << 14); /* FCMA */
+    if (((isar1 >> 20) & 0xfUL) >= 1UL) cap |= (1UL << 15); /* LRCPC */
+    if (((isar1 >> 0)  & 0xfUL) >= 1UL) cap |= (1UL << 16); /* DCPOP */
+    if (((isar0 >> 32) & 0xfUL) >= 1UL) cap |= (1UL << 17); /* SHA3 */
+    if (((isar0 >> 36) & 0xfUL) >= 1UL) cap |= (1UL << 18); /* SM3 */
+    if (((isar0 >> 40) & 0xfUL) >= 1UL) cap |= (1UL << 19); /* SM4 */
+    if (((isar0 >> 44) & 0xfUL) >= 1UL) cap |= (1UL << 20); /* ASIMDDP */
+    if (((isar0 >> 12) & 0xfUL) >= 2UL) cap |= (1UL << 21); /* SHA512 */
+    if (((isar0 >> 48) & 0xfUL) >= 1UL) cap |= (1UL << 23); /* ASIMDFHM */
+    if (((mmfr2 >> 32) & 0xfUL) >= 1UL) cap |= (1UL << 25); /* USCAT */
+    if (((isar1 >> 20) & 0xfUL) >= 2UL) cap |= (1UL << 26); /* ILRCPC */
+    if (((isar0 >> 52) & 0xfUL) >= 1UL) cap |= (1UL << 27); /* FLAGM */
+    return cap;
+}
+
+static void aarch64_read_local_safe_id_regs(aarch64_safe_id_regs_t *out)
+{
+    aarch64_sanitize_raw_id_regs(
+        AA64_READ_SYSREG(id_aa64pfr0_el1),
+        AA64_READ_SYSREG(id_aa64pfr1_el1),
+        AA64_READ_SYSREG(id_aa64isar0_el1),
+        AA64_READ_SYSREG(id_aa64isar1_el1),
+        AA64_READ_SYSREG(s3_0_c0_c7_2),
+        AA64_READ_SYSREG(ctr_el0),
+        out);
+}
+
+static void aarch64_record_cpu_id_local(unsigned cpu) {
+    if (cpu < CONFIG_NR_CPUS) {
+        g_aa64_cpu_midr[cpu] = AA64_READ_SYSREG(midr_el1);
+        __atomic_store_n(&g_aa64_cpu_midr_valid[cpu], 1, __ATOMIC_RELEASE);
+    }
+    aarch64_safe_id_regs_t local;
+    aarch64_read_local_safe_id_regs(&local);
+    uint64_t irq = spin_lock_irqsave(&g_aa64_id_lock);
+    if (!g_aa64_hwcap_ready) {
+        g_aa64_safe_regs = local;
+        g_aa64_hwcap_common = aarch64_hwcap_from_safe_regs(&g_aa64_safe_regs);
+        __atomic_store_n(&g_aa64_hwcap_ready, 1, __ATOMIC_RELEASE);
+    } else {
+        /* Intersect features field-by-field across online CPUs so heterogeneous
+         * big.LITTLE systems advertise identical capabilities via both AT_HWCAP
+         * and emulated EL0 MRS ID registers. */
+        aarch64_merge_safe_id_regs(&g_aa64_safe_regs, &local);
+        __atomic_store_n(&g_aa64_hwcap_common,
+                         aarch64_hwcap_from_safe_regs(&g_aa64_safe_regs),
+                         __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&g_aa64_id_lock, irq);
+}
+
 static void gic_init(void) {
+    aarch64_record_cpu_id_local(cpu_current_id());
 #ifdef CONFIG_AARCH64_GICV3
     uint64_t value;
     unsigned cpu = cpu_current_id();
@@ -415,6 +594,120 @@ void arch_handle_irq(uint64_t irq, int from_user) {
     }
 
     driver_irq_dispatch((uint32_t)irq);
+}
+
+int arch_sysfs_cpu_midr(unsigned cpu, uint64_t *out) {
+    if (!out || cpu >= CONFIG_NR_CPUS)
+        return -1;
+    if (__atomic_load_n(&g_aa64_cpu_midr_valid[cpu], __ATOMIC_ACQUIRE)) {
+        *out = g_aa64_cpu_midr[cpu];
+        return 0;
+    }
+    if (cpu == cpu_current_id()) {
+        aarch64_record_cpu_id_local(cpu);
+        *out = g_aa64_cpu_midr[cpu];
+        return 0;
+    }
+    return -1;
+}
+
+uint64_t aarch64_elf_hwcap(void) {
+    if (__atomic_load_n(&g_aa64_hwcap_ready, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_aa64_hwcap_common, __ATOMIC_ACQUIRE);
+    aarch64_safe_id_regs_t local;
+    aarch64_read_local_safe_id_regs(&local);
+    return aarch64_hwcap_from_safe_regs(&local);
+}
+
+int arch_handle_user_exception(trap_context_t *ctx, reg_t code,
+                               vaddr_t sepc, vaddr_t stval) {
+    if (!ctx)
+        return 0;
+
+    uint64_t esr = arch_read_esr();
+    uint64_t ec = (esr >> 26) & 0x3FUL;
+
+    /* ARMv8 alignment faults (Data Abort FSC=0x21, PC/SP alignment) map to
+     * Linux SIGBUS with BUS_ADRALN rather than SIGSEGV. FEX-Emu relies on
+     * SIGBUS/STATUS_DATATYPE_MISALIGNMENT to emulate unaligned x86 atomics
+     * (e.g. stlrh/ldaxr) on ARMv8.0 CPUs without FEAT_LSE2. */
+    if ((code == CAUSE_LOAD_FAULT || code == CAUSE_STORE_FAULT ||
+         code == CAUSE_INSN_FAULT) &&
+        (((ec == ESR_EC_DABT_LOW) && ((esr & 0x3FUL) == ESR_FSC_ALIGN)) ||
+         ec == ESR_EC_PC_ALIGN || ec == ESR_EC_SP_ALIGN)) {
+        return trap_deliver_user_sync_signal(ctx, SIGBUS, stval, BUS_ADRALN);
+    }
+
+    if (code != CAUSE_ILLEGAL_INSN)
+        return 0;
+
+    if (ec != ESR_EC_UNKNOWN && ec != ESR_EC_SYS64)
+        return 0;
+
+    task_t *cur = proc_current();
+    uint32_t insn = 0;
+    if (!cur || !cur->mm || !cur->mm->pgdir ||
+        !mm_fetch_user_insn32(cur->mm->pgdir, sepc, &insn))
+        return 0;
+
+    /* ARMv8 MRS Xt, S<op0>_<op1>_C<CRn>_C<CRm>_<op2>:
+     * bits [31:20] = 0xd53, bits [19:5] = o0:op1:CRn:CRm:op2, bits [4:0] = Rt. */
+    if ((insn & 0xfff00000U) != 0xd5300000U)
+        return 0;
+
+    uint32_t reg_id = (insn >> 5) & 0x7fffU;
+    uint32_t rt     = insn & 0x1fU;
+    uint32_t o0     = (reg_id >> 14) & 0x1U;
+    uint32_t op1    = (reg_id >> 11) & 0x7U;
+    uint32_t crn    = (reg_id >> 7)  & 0xFU;
+    uint32_t crm    = (reg_id >> 3)  & 0xFU;
+    if (o0 != 1U)
+        return 0;
+    uint64_t val = 0;
+
+    aarch64_safe_id_regs_t safe;
+    if (__atomic_load_n(&g_aa64_hwcap_ready, __ATOMIC_ACQUIRE)) {
+        uint64_t irq = spin_lock_irqsave(&g_aa64_id_lock);
+        safe = g_aa64_safe_regs;
+        spin_unlock_irqrestore(&g_aa64_id_lock, irq);
+    } else {
+        aarch64_read_local_safe_id_regs(&safe);
+    }
+
+    switch (reg_id) {
+    /* MIDR_EL1 remains per-CPU; architectural feature registers return the
+     * sanitized system-wide intersection matching AT_HWCAP. */
+    case 0x4000: val = AA64_READ_SYSREG(midr_el1); break;
+    case 0x4006: val = 0UL; break; /* REVIDR_EL1: RAZ per Linux cpufeature */
+    case 0x4020: val = safe.pfr0; break;
+    case 0x4021: val = safe.pfr1; break;
+    case 0x4024: val = 0UL; break; /* ID_AA64ZFR0_EL1 (SVE disabled) */
+    case 0x4025: val = 0UL; break; /* ID_AA64SMFR0_EL1 (SME disabled) */
+    case 0x4028: val = 0UL; break; /* ID_AA64DFR0_EL1 */
+    case 0x4029: val = 0UL; break; /* ID_AA64DFR1_EL1 */
+    case 0x402c: val = 0UL; break; /* ID_AA64AFR0_EL1 */
+    case 0x402d: val = 0UL; break; /* ID_AA64AFR1_EL1 */
+    case 0x4030: val = safe.isar0; break;
+    case 0x4031: val = safe.isar1; break;
+    case 0x4032: val = 0UL; break; /* ID_AA64ISAR2_EL1 */
+    case 0x4038: val = 0UL; break; /* ID_AA64MMFR0_EL1 */
+    case 0x4039: val = 0UL; break; /* ID_AA64MMFR1_EL1 */
+    case 0x403a: val = safe.mmfr2; break;
+    case 0x5801: val = safe.ctr; break;
+    default:
+        /* Architectural ARM64 EL1 ID register space (op0=3, op1=0, CRn=0, CRm=4..7)
+         * reads as zero when unimplemented, matching Linux cpufeature.c. */
+        if (op1 == 0U && crn == 0U && crm >= 4U && crm <= 7U) {
+            val = 0UL;
+            break;
+        }
+        return 0;
+    }
+
+    if (rt < 31U)
+        ctx->x[rt] = val;
+    ctx->elr += 4UL;
+    return 1;
 }
 
 #endif /* CONFIG_AARCH64 */

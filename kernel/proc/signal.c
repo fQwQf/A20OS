@@ -31,6 +31,13 @@ __attribute__((weak)) void arch_signal_prepare_frame(arch_sig_rt_frame_t *frame,
     (void)ctx;
 }
 
+__attribute__((weak)) int arch_signal_restore_rt_frame(
+    trap_context_t *ctx, arch_sig_rt_frame_t *frame) {
+    arch_signal_restore_mcontext(ctx, &arch_sigframe_ucontext_ptr(frame)->uc_mcontext);
+    arch_signal_restore_frame_extra(ctx, arch_sigframe_extra_ptr(frame));
+    return 0;
+}
+
 __attribute__((weak)) void arch_setup_signal_trampoline(struct mm_struct *mm) {
     (void)mm;
 }
@@ -847,6 +854,9 @@ void signal_exec_reset(void *task)
     /* POSIX: the new image starts with an empty signal mask.  This is a
      * per-task field protected by the same signal-state lock. */
     t->sig_blocked = 0;
+    t->sigaltstack.ss_sp = 0;
+    t->sigaltstack.ss_size = 0;
+    t->sigaltstack.ss_flags = SS_DISABLE;
     spin_unlock_irqrestore(&ss->lock, flags);
     signal_group_stop_inherit(t);
     spin_unlock_irqrestore(&leader->jobctl_lock, control_flags);
@@ -972,13 +982,32 @@ void signal_deliver(void) {
     }
 }
 
+#ifndef ARCH_SIGFRAME_ALIGN
+#define ARCH_SIGFRAME_ALIGN 16ULL
+#endif
+
+int signal_on_altstack(const void *task_ptr, uint64_t sp)
+{
+    const task_t *t = (const task_t *)task_ptr;
+    if (!t || (t->sigaltstack.ss_flags & SS_DISABLE) ||
+        t->sigaltstack.ss_size == 0)
+        return 0;
+    uint64_t base = (uint64_t)(uintptr_t)t->sigaltstack.ss_sp;
+    uint64_t size = (uint64_t)t->sigaltstack.ss_size;
+    return sp >= base && (sp - base) < size;
+}
+
 static void build_ucontext(arch_ucontext_t *uc, trap_context_t *ctx,
-                           uint64_t old_blocked, arch_sigaltstack_t *altstack)
+                           uint64_t old_blocked,
+                           const arch_sigaltstack_t *altstack, int on_altstack)
 {
     memset(uc, 0, sizeof(*uc));
     arch_ucontext_sigmask_set(uc, old_blocked);
     uc->uc_stack.ss_sp = altstack->ss_sp;
-    uc->uc_stack.ss_flags = altstack->ss_flags;
+    if (altstack->ss_flags & SS_DISABLE)
+        uc->uc_stack.ss_flags = SS_DISABLE;
+    else
+        uc->uc_stack.ss_flags = on_altstack ? SS_ONSTACK : 0;
     uc->uc_stack.ss_size = altstack->ss_size;
     arch_signal_build_mcontext(&uc->uc_mcontext, ctx);
 }
@@ -993,13 +1022,14 @@ static void signal_build_handler_frame(trap_context_t *ctx, task_t *t, int sig,
                                        int has_queued_info,
                                        const arch_siginfo_t *queued_info)
 {
-    uint64_t sp = arch_signal_stack_top(TRAP_CTX_SP(ctx));
+    uint64_t interrupted_sp = (uint64_t)TRAP_CTX_SP(ctx);
+    int on_altstack = signal_on_altstack(t, interrupted_sp);
+    uint64_t sp = arch_signal_stack_top(interrupted_sp);
 
     if ((sa_flags & SA_ONSTACK) &&
-        t->sigaltstack.ss_flags == 0 &&
-        t->sigaltstack.ss_sp != 0 &&
-        t->sigaltstack.ss_size >= MINSIGSTKSZ) {
-        sp = (uintptr_t)t->sigaltstack.ss_sp + t->sigaltstack.ss_size;
+        signal_altstack_active(&t->sigaltstack) &&
+        !on_altstack) {
+        sp = (uint64_t)(uintptr_t)t->sigaltstack.ss_sp + t->sigaltstack.ss_size;
     }
 
     arch_sig_rt_frame_t frame;
@@ -1009,11 +1039,12 @@ static void signal_build_handler_frame(trap_context_t *ctx, task_t *t, int sig,
         *arch_sigframe_info_ptr(&frame) = *queued_info;
     else
         build_siginfo_code(arch_sigframe_info_ptr(&frame), sig, NULL, SI_KERNEL);
-    build_ucontext(arch_sigframe_ucontext_ptr(&frame), ctx, old_blocked, &t->sigaltstack);
+    build_ucontext(arch_sigframe_ucontext_ptr(&frame), ctx, old_blocked,
+                   &t->sigaltstack, on_altstack);
     arch_signal_build_frame_extra(arch_sigframe_extra_ptr(&frame), ctx);
 
     sp -= arch_sigframe_size();
-    sp &= ~15ULL;
+    sp &= ~(ARCH_SIGFRAME_ALIGN - 1ULL);
 
     uint32_t tramp[2];
     arch_signal_prepare_trampoline(tramp);
@@ -1105,7 +1136,7 @@ void signal_deliver_user(trap_context_t *ctx) {
         if (txn.outcome == A20_DELIVERY_STOP && txn.sig != SIGSTOP)
             t->jobctl_stop_epoch = __atomic_load_n(
                 &(t->tg_leader ? t->tg_leader : t)->jobctl_state, __ATOMIC_ACQUIRE) & ~3u;
-        t->sig_blocked = txn.blocked;
+        t->sig_blocked = a20_signal_mask_strip_unblockable(txn.blocked);
         t->sigsuspend_active = txn.sigsuspend_active;
         t->ptrace_deliver_sig = txn.ptrace_deliver_sig;
         if (txn.outcome == A20_DELIVERY_HANDLER) {
@@ -1156,15 +1187,18 @@ int64_t sys_rt_sigreturn_impl(trap_context_t *ctx) {
     if (copy_from_user(&frame, (void *)(uintptr_t)sp, sizeof(frame)) < 0)
         return -EFAULT;
 
+    int rc = arch_signal_restore_rt_frame(ctx, &frame);
+    if (rc < 0)
+        return rc;
+
     signal_state_t *ss = (signal_state_t *)t->signals;
     uint64_t flags = spin_lock_irqsave(&ss->lock);
-    t->sig_blocked = arch_user_sigset_to_kernel(
-        arch_ucontext_sigmask_const_ptr(arch_sigframe_ucontext_ptr(&frame)));
+    t->sig_blocked = a20_signal_mask_strip_unblockable(
+        arch_user_sigset_to_kernel(
+            arch_ucontext_sigmask_const_ptr(arch_sigframe_ucontext_ptr(&frame))));
     t->sig_handling = 0;
     spin_unlock_irqrestore(&ss->lock, flags);
 
-    arch_signal_restore_mcontext(ctx, &arch_sigframe_ucontext_ptr(&frame)->uc_mcontext);
-    arch_signal_restore_frame_extra(ctx, arch_sigframe_extra_ptr(&frame));
     ARCH_TRAP_FAST_RETURN_DISARM(ctx);
     return 0;
 }
@@ -1197,7 +1231,8 @@ int sys_sigaction_impl(int signum, const void *act, void *oldact, size_t sigsets
             return -EFAULT;
         uint64_t flags = spin_lock_irqsave(&ss->lock);
         ss->actions[signum].sa_handler = arch_sigaction_get_handler(&ukact);
-        ss->actions[signum].sa_mask = arch_sigaction_get_mask(&ukact);
+        ss->actions[signum].sa_mask = a20_signal_mask_strip_unblockable(
+            arch_sigaction_get_mask(&ukact));
         ss->actions[signum].sa_flags = (int)arch_sigaction_get_flags(&ukact);
         spin_unlock_irqrestore(&ss->lock, flags);
     }

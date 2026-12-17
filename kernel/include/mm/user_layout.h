@@ -11,11 +11,11 @@
  * a port that wanted to use them was silently limited to the low 4 GiB with no
  * place to say so.
  *
- * The layout is per-architecture now.  Every architecture currently resolves to
- * the same verified values -- moving one is a behaviour change that has to be
- * validated on that architecture, not a cosmetic edit -- but each can now differ,
- * and the place to change it is one header rather than a global that every
- * architecture shares by accident.
+ * The layout is per-architecture now.  x86_64 uses a 47-bit user VA layout and
+ * AArch64 (with MMU) uses a 39-bit (512 GiB) user VA layout; other ports still
+ * fall back to the verified low-4 GiB defaults below.  Moving any port's layout
+ * is a behaviour change that must be paired with its USER_VA_LIMIT and vDSO
+ * placement in mm/vdso_layout.h.
  *
  * ARCH_PT_USER_START / ARCH_PT_USER_END in each arch's page_table.h are the other
  * half of this contract: they are page-table indices bounding the user half of
@@ -25,9 +25,27 @@
 
 #include "core/types.h"
 
-/* mmap() picks addresses at or above this.  Above the dynamic loader's
- * INTERP_BASE_ADDR so a PIE interpreter and the libraries that follow it do not
- * collide with anonymous mappings. */
+#ifdef CONFIG_X86_64
+#define USER_MMAP_BASE        0x600000000000UL
+#define USER_INTERP_BASE      0x700001000000UL
+#define USER_STACK_LIMIT      0x7FFFFFFFE000UL
+#define USER_STACK_FLOOR_ADDR 0x7FFFFF7FF000UL
+#define USER_TLS_ADDR         0x7FFFFE000000UL
+#define USER_DYN_ADDR         0x555555550000UL
+#elif defined(CONFIG_AARCH64) && !defined(CONFIG_NOMMU)
+/* Full 39-bit (512 GiB) user VA inside L0[0] below PAGE_OFFSET (0x80_0000_0000),
+ * leaving 0..341 GiB free for WoW64 (<4 GiB), PE64 (0x140000000), and FEX JIT. */
+#define USER_DYN_ADDR         0x0000005555550000UL
+#define USER_MMAP_BASE        0x0000006000000000UL
+#define USER_INTERP_BASE      0x0000007001000000UL
+#define USER_TLS_ADDR         0x0000007EFE000000UL
+#define USER_STACK_FLOOR_ADDR 0x0000007FFF7FF000UL
+#define USER_STACK_LIMIT      0x0000007FFFFFE000UL
+#endif
+
+/* mmap() picks addresses starting at or above this (below USER_INTERP_BASE on
+ * x86_64 and AArch64 so the dynamic loader sits near the top of user space,
+ * and above the low-4 GiB interpreter on fallback architectures). */
 #ifndef USER_MMAP_BASE
 #define USER_MMAP_BASE     0x60000000UL
 #endif
@@ -68,15 +86,13 @@
 #define USER_DYN_BASE       USER_DYN_ADDR
 
 /*
- * Not moved: A20_VDSO_VA and A20_VVAR_VA in mm/vdso_layout.h.
+ * Related header: A20_VDSO_VA and A20_VVAR_VA live in mm/vdso_layout.h.
  *
- * kernel/include/mm/vdso_layout.h is deliberately preprocessor-only because the
- * user-space vDSO assembly images for four architectures include it, and a .S
- * file cannot pull in core/types.h.  That is the remaining coupling between the
- * vDSO placement and everything else here: a 48-bit port would have to move the
- * vDSO too, which means teaching the shared header to be assembly-safe.  Doing
- * that is a prerequisite for that port, not part of this one, so the two
- * addresses stay where they are and this comment is the note explaining why.
+ * kernel/include/mm/vdso_layout.h is kept preprocessor-only because user-space
+ * vDSO assembly images include it directly and cannot pull in core/types.h.
+ * Ports that raise USER_STACK_FLOOR_ADDR (such as x86_64 and AArch64) define
+ * matching high vDSO/vvar addresses in mm/vdso_layout.h immediately below their
+ * stack floor.
  */
 
 #endif /* _MM_USER_LAYOUT_H */

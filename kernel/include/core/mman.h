@@ -44,6 +44,7 @@
 #define MAP_PRIVATE    0x02
 #define MAP_FIXED      0x10
 #define MAP_ANONYMOUS  0x20
+#define MAP_32BIT      0x40
 #define MAP_POPULATE   0x8000
 #define MAP_STACK      0x20000
 #define MAP_HUGETLB    0x40000

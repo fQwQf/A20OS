@@ -24,7 +24,7 @@
 #define A20_DRIVER_DESCRIPTOR_MAGIC   0x41323044U /* "A20D" */
 #define A20_DRIVER_DESCRIPTOR_VERSION 2U
 /* Keep in sync with kernel/include/drivers/driver_descriptor.h. */
-#define A20_DRIVER_ABI               13U
+#define A20_DRIVER_ABI               15U
 #define A20_DRIVER_ABI_SDK_V1        0x00010001U
 #define A20_DRIVER_ABI_SDK_V2        0x00020001U
 #define A20_DRIVER_MAX_MATCH 4

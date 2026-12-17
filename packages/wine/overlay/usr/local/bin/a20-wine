@@ -1,0 +1,357 @@
+#!/bin/sh
+# A20OS adaptive Wine launcher for XFCE (x86_64 WoW64 & aarch64 ARM64EC + FEX-Emu)
+#
+# Usage:
+#   a20-wine --info             Show detected architecture, ntsync, FEX, and graphics tier
+#   a20-wine --init             Initialize WINEPREFIX (FEX + DXVK) without launching an app
+#   a20-wine <app.exe> [args]   Launch a Windows executable (changes cwd to its directory)
+#   a20-wine <wine-cmd> [args]  Run a built-in Wine command (winecfg, winefile, cmd, ...)
+#
+# Environment overrides:
+#   A20_WINE_RENDERER=auto|venus|venus-nofb|virgl|sw
+#   A20_WINE_NO_AUDIO=1         Skip starting on-demand PulseAudio
+#   WINE_DISABLE_NTSYNC=1       Disable /dev/ntsync usage
+#   WINEPREFIX=<path>           Default: $HOME/.wine
+
+set -eu
+
+if ! command -v wine >/dev/null 2>&1; then
+    echo "a20-wine: Wine is not installed in this image." >&2
+    echo "Hint: launch or build with --with-wine (WITH_WINE=1)." >&2
+    exit 127
+fi
+
+ARCH=$(uname -m)
+export HOME="${HOME:-/root}"
+export WINEPREFIX="${WINEPREFIX:-$HOME/.wine}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+
+# 1. Kernel /dev/ntsync detection
+NTSYNC_STATE="unavailable"
+if [ "${WINE_DISABLE_NTSYNC:-0}" = "1" ]; then
+    NTSYNC_STATE="disabled"
+elif [ -r /dev/ntsync ] && [ -w /dev/ntsync ]; then
+    NTSYNC_STATE="enabled (/dev/ntsync)"
+fi
+
+# 2. VirtIO-GPU 3D / Venus capability ioctl probe (<5 ms)
+probe_drm_caps() {
+    python3 - <<'PY' 2>/dev/null || echo "0 0"
+import ctypes, fcntl, os, struct
+dev = "/dev/dri/renderD128"
+if not os.path.exists(dev):
+    dev = "/dev/dri/card0"
+try:
+    fd = os.open(dev, os.O_RDWR | os.O_CLOEXEC)
+except OSError:
+    print("0 0")
+    raise SystemExit(0)
+try:
+    def getparam(param):
+        val = ctypes.c_uint64(0)
+        req = struct.pack("=QQ", param, ctypes.addressof(val))
+        try:
+            fcntl.ioctl(fd, 0xC0106443, req)
+            return val.value
+        except OSError:
+            return 0
+    f3d = getparam(1)  # VIRTGPU_PARAM_3D_FEATURES
+    caps = getparam(7) # VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs
+    print(f"{f3d} {caps}")
+finally:
+    os.close(fd)
+PY
+}
+
+ICD_JSON="/usr/share/vulkan/icd.d/virtio_icd.${ARCH}.json"
+CACHE_FILE="${XDG_RUNTIME_DIR}/a20-wine-renderer"
+
+# DXVK 2.4.1 requires a Vulkan 1.3+ physical device; fall back to virgl/sw when
+# the host GPU only exposes Vulkan 1.1/1.2 or vulkaninfo fails/times out.
+probe_venus_vulkan13() {
+    nofb="$1"
+    if [ "$nofb" = "1" ]; then
+        out=$(VK_ICD_FILENAMES="$ICD_JSON" VK_DRIVER_FILES="$ICD_JSON" \
+              VN_PERF=no_fence_feedback timeout 12 vulkaninfo --summary 2>/dev/null) || return 1
+    else
+        out=$(VK_ICD_FILENAMES="$ICD_JSON" VK_DRIVER_FILES="$ICD_JSON" \
+              timeout 12 vulkaninfo --summary 2>/dev/null) || return 1
+    fi
+    printf '%s\n' "$out" | awk '
+        /deviceName/ { has_dev = 1 }
+        /apiVersion/ {
+            if (match($0, /[0-9]+\.[0-9]+\.[0-9]+/)) {
+                ver = substr($0, RSTART, RLENGTH)
+                split(ver, p, ".")
+                if ((p[1] + 0) > 1 || ((p[1] + 0) == 1 && (p[2] + 0) >= 3))
+                    has_v13 = 1
+            }
+        }
+        END { exit !(has_dev && has_v13) }
+    '
+}
+
+detect_renderer() {
+    req="${A20_WINE_RENDERER:-auto}"
+    case "$req" in
+        venus|venus-nofb|virgl|sw)
+            echo "$req"
+            return 0
+            ;;
+    esac
+
+    if [ -r "$CACHE_FILE" ]; then
+        cached=$(cat "$CACHE_FILE" 2>/dev/null || true)
+        case "$cached" in
+            venus|venus-nofb|virgl|sw)
+                echo "$cached"
+                return 0
+                ;;
+        esac
+    fi
+
+    read -r f3d caps <<EOF
+$(probe_drm_caps)
+EOF
+    f3d="${f3d:-0}"
+    caps="${caps:-0}"
+
+    # Bit 4 (0x10) is VIRTIO_GPU_CAPSET_VENUS (id=4).
+    venus_cap=$(( (caps & 16) != 0 ? 1 : 0 ))
+    chosen="sw"
+
+    if [ "$venus_cap" = "1" ] && [ -r "$ICD_JSON" ] && command -v vulkaninfo >/dev/null 2>&1; then
+        if probe_venus_vulkan13 0; then
+            chosen="venus"
+        elif probe_venus_vulkan13 1; then
+            chosen="venus-nofb"
+        elif [ "$f3d" = "1" ]; then
+            chosen="virgl"
+        fi
+    elif [ "$f3d" = "1" ]; then
+        chosen="virgl"
+    fi
+
+    mkdir -p "$(dirname "$CACHE_FILE")" 2>/dev/null || true
+    echo "$chosen" > "$CACHE_FILE" 2>/dev/null || true
+    echo "$chosen"
+}
+
+RENDERER=$(detect_renderer)
+
+# 3. Configure graphics environment & DXVK overrides for chosen tier
+append_override() {
+    entry="$1"
+    if [ -n "${WINEDLLOVERRIDES:-}" ]; then
+        WINEDLLOVERRIDES="${WINEDLLOVERRIDES};${entry}"
+    else
+        WINEDLLOVERRIDES="$entry"
+    fi
+    export WINEDLLOVERRIDES
+}
+
+USE_DXVK=0
+case "$RENDERER" in
+    venus)
+        export VK_ICD_FILENAMES="$ICD_JSON"
+        export VK_DRIVER_FILES="$ICD_JSON"
+        unset LIBGL_ALWAYS_SOFTWARE
+        USE_DXVK=1
+        ;;
+    venus-nofb)
+        export VK_ICD_FILENAMES="$ICD_JSON"
+        export VK_DRIVER_FILES="$ICD_JSON"
+        export VN_PERF="${VN_PERF:-no_fence_feedback}"
+        unset LIBGL_ALWAYS_SOFTWARE
+        USE_DXVK=1
+        ;;
+    virgl)
+        unset LIBGL_ALWAYS_SOFTWARE
+        append_override "d3d8,d3d9,d3d10core,d3d11,dxgi=b"
+        USE_DXVK=0
+        ;;
+    sw|*)
+        export LIBGL_ALWAYS_SOFTWARE=1
+        export MESA_GL_VERSION_OVERRIDE="${MESA_GL_VERSION_OVERRIDE:-3.3}"
+        append_override "d3d8,d3d9,d3d10core,d3d11,dxgi=b"
+        USE_DXVK=0
+        ;;
+esac
+
+# 4. AArch64 FEX-Emu PE emulator DLLs
+FEX_STATE="n/a"
+FEX_DIR="/usr/lib/wine/aarch64-windows"
+FEX_READY=0
+if [ "$ARCH" = "aarch64" ]; then
+    if [ -f "$FEX_DIR/libarm64ecfex.dll" ] && [ -f "$FEX_DIR/libwow64fex.dll" ]; then
+        FEX_STATE="available (libarm64ecfex.dll + libwow64fex.dll)"
+        FEX_READY=1
+        export HODLL="${HODLL:-libarm64ecfex.dll}"
+    else
+        FEX_STATE="missing"
+    fi
+fi
+
+# 5. On-demand PulseAudio (zero impact when Wine is not used)
+ensure_audio() {
+    [ "${A20_WINE_NO_AUDIO:-0}" = "1" ] && return 0
+    command -v pulseaudio >/dev/null 2>&1 || return 0
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 0700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+    export PULSE_SERVER="${PULSE_SERVER:-unix:$XDG_RUNTIME_DIR/pulse/native}"
+    if command -v pactl >/dev/null 2>&1 && pactl info >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -r /etc/pulse/a20-wine.pa ]; then
+        pulseaudio --daemonize=yes --exit-idle-time=-1 --disallow-exit \
+            -n -F /etc/pulse/a20-wine.pa >/dev/null 2>&1 || true
+    fi
+}
+
+# 6. Serialized, verified WINEPREFIX setup (FEX registry + DXVK DLLs)
+LOCK_HELD=0
+release_prefix_lock() {
+    if [ "${LOCK_HELD:-0}" = "1" ]; then
+        LOCK_HELD=0
+        flock -u 9 2>/dev/null || true
+        exec 9>&-
+    fi
+}
+
+acquire_prefix_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        echo "a20-wine: required 'flock' command not found" >&2
+        return 1
+    fi
+    lockfile="$WINEPREFIX/.a20-init.flock"
+    exec 9>>"$lockfile"
+    # BusyBox 1.37 flock supports -s/-x/-n/-u (not -w), so poll -x -n.
+    tries=0
+    while ! flock -x -n 9 2>/dev/null; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 240 ]; then
+            exec 9>&-
+            echo "a20-wine: timed out waiting for prefix lock $lockfile" >&2
+            return 1
+        fi
+        sleep 0.5
+    done
+    LOCK_HELD=1
+    trap 'release_prefix_lock' EXIT
+    trap 'release_prefix_lock; exit 129' HUP
+    trap 'release_prefix_lock; exit 130' INT
+    trap 'release_prefix_lock; exit 143' TERM
+}
+
+init_prefix() {
+    mkdir -p "$WINEPREFIX"
+    acquire_prefix_lock
+
+    if [ "$ARCH" = "aarch64" ] && [ "$FEX_READY" != "1" ]; then
+        if [ "${A20_WINE_ALLOW_NO_FEX:-0}" = "1" ]; then
+            echo "a20-wine: warning: FEX-Emu DLLs missing in $FEX_DIR (degraded ARM64-only mode)" >&2
+        else
+            echo "a20-wine: required FEX-Emu DLLs missing in $FEX_DIR (expected libarm64ecfex.dll and libwow64fex.dll)" >&2
+            release_prefix_lock
+            return 1
+        fi
+    fi
+
+    # Pre-stage BOTH FEX-Emu PE emulator DLLs before wineboot so Wow64Install
+    # can execute syswow64\rundll32.exe cleanly during the first prefix boot.
+    if [ "$ARCH" = "aarch64" ] && [ "$FEX_READY" = "1" ]; then
+        mkdir -p "$WINEPREFIX/drive_c/windows/system32"
+        if [ ! -f "$WINEPREFIX/drive_c/windows/system32/libarm64ecfex.dll" ] || \
+           [ ! -f "$WINEPREFIX/drive_c/windows/system32/libwow64fex.dll" ]; then
+            cp -f "$FEX_DIR/libarm64ecfex.dll" "$FEX_DIR/libwow64fex.dll" \
+                "$WINEPREFIX/drive_c/windows/system32/"
+        fi
+    fi
+
+    if [ ! -f "$WINEPREFIX/.a20-wineboot-v1" ]; then
+        WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >/dev/null 9>&-
+        wineserver -w 9>&-
+        if [ ! -f "$WINEPREFIX/system.reg" ] || [ ! -f "$WINEPREFIX/user.reg" ]; then
+            echo "a20-wine: wineboot --init did not complete registry initialization in $WINEPREFIX" >&2
+            release_prefix_lock
+            return 1
+        fi
+        touch "$WINEPREFIX/.a20-wineboot-v1"
+    fi
+
+    # Register FEX-Emu ARM64EC + WoW64 DLLs and record marker only on success.
+    if [ "$ARCH" = "aarch64" ] && [ "$FEX_READY" = "1" ] && \
+       [ ! -f "$WINEPREFIX/.a20-fex-configured-v1" ]; then
+        if [ ! -f "$WINEPREFIX/drive_c/windows/system32/libarm64ecfex.dll" ] || \
+           [ ! -f "$WINEPREFIX/drive_c/windows/system32/libwow64fex.dll" ]; then
+            echo "a20-wine: FEX DLLs missing from $WINEPREFIX/drive_c/windows/system32" >&2
+            release_prefix_lock
+            return 1
+        fi
+        wine reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d 'libarm64ecfex.dll' /f >/dev/null 9>&-
+        wine reg add 'HKLM\Software\Microsoft\Wow64\x86' /ve /t REG_SZ /d 'libwow64fex.dll' /f >/dev/null 9>&-
+        wineserver -w 9>&-
+        touch "$WINEPREFIX/.a20-fex-configured-v1"
+    fi
+
+    # Stage DXVK DLLs into prefix when available and verify before marking done.
+    if [ "$USE_DXVK" = "1" ] && [ -d /usr/share/a20-dxvk/x64 ] && [ -d /usr/share/a20-dxvk/x32 ]; then
+        if [ ! -f "$WINEPREFIX/.a20-dxvk-2.4.1" ]; then
+            mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/drive_c/windows/syswow64"
+            cp -f /usr/share/a20-dxvk/x64/*.dll "$WINEPREFIX/drive_c/windows/system32/"
+            cp -f /usr/share/a20-dxvk/x32/*.dll "$WINEPREFIX/drive_c/windows/syswow64/"
+            if [ ! -f "$WINEPREFIX/drive_c/windows/system32/d3d11.dll" ] || \
+               [ ! -f "$WINEPREFIX/drive_c/windows/syswow64/d3d11.dll" ]; then
+                echo "a20-wine: failed to stage DXVK 2.4.1 DLLs into $WINEPREFIX" >&2
+                release_prefix_lock
+                return 1
+            fi
+            touch "$WINEPREFIX/.a20-dxvk-2.4.1"
+        fi
+        append_override "d3d8,d3d9,d3d10core,d3d11,dxgi=n,b"
+    fi
+
+    release_prefix_lock
+    trap - EXIT HUP INT TERM
+}
+
+case "${1:-}" in
+    --info)
+        echo "arch:      $ARCH"
+        echo "wine:      $(wine --version 2>/dev/null || echo unknown)"
+        echo "ntsync:    $NTSYNC_STATE"
+        echo "fex:       $FEX_STATE"
+        echo "renderer:  $RENDERER"
+        echo "dxvk:      $([ "$USE_DXVK" = "1" ] && [ -d /usr/share/a20-dxvk/x64 ] && echo enabled || echo disabled)"
+        echo "icd:       $([ -r "$ICD_JSON" ] && echo "$ICD_JSON" || echo none)"
+        echo "prefix:    $WINEPREFIX"
+        exit 0
+        ;;
+    --init)
+        ensure_audio
+        init_prefix
+        echo "a20-wine: initialized $WINEPREFIX (arch=$ARCH renderer=$RENDERER)"
+        exit 0
+        ;;
+    --help|-h|"")
+        echo "Usage: a20-wine [--info | --init | <program.exe> [args...]]"
+        echo "  Renderer override: A20_WINE_RENDERER=auto|venus|venus-nofb|virgl|sw"
+        exit 0
+        ;;
+esac
+
+ensure_audio
+init_prefix
+
+# When launching a local .exe file (e.g. from Thunar double-click), chdir to its
+# parent directory so Windows games resolve relative data/config paths cleanly.
+TARGET="$1"
+if [ -f "$TARGET" ]; then
+    ABS_TARGET=$(readlink -f "$TARGET" 2>/dev/null || echo "$TARGET")
+    shift
+    cd "$(dirname "$ABS_TARGET")"
+    exec wine "$ABS_TARGET" "$@"
+fi
+
+exec wine "$@"

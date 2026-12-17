@@ -129,6 +129,7 @@ strength of a boilerplate note.
 | `close` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `lseek` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `dup` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
+| `dup2` | fd I/O | `partial` | `smoke-abi-linux` | Linux dup2(2) semantics (`oldfd == newfd` checks open fd; high-FD returns `newfd`) |
 | `dup3` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `fcntl` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `flock` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
@@ -149,7 +150,8 @@ strength of a boilerplate note.
 | `tee` | fd I/O | `partial` | `smoke-syscall-ext`, `smoke-syscall-ext-smp2` | pipe-to-pipe duplicate without consuming the source; zero length returns 0, SPLICE_F_NONBLOCK/MORE validated (GIFT rejected), non-pipe endpoint -EINVAL, empty nonblocking source -EAGAIN |
 | `close_range` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
 | `sendfile` | fd I/O | `partial` | `smoke-vfs-stress` | implemented subset; Linux edge semantics remain documented gaps |
-| `select` | poll | `full` | `smoke-poll-edge` | wait-queue readiness engine; result-set pruning and negative-time EINVAL covered by smoke-poll-edge (PASS 2026-09-26) |
+| `pselect6` | poll | `full` | `smoke-poll-edge` | wait-queue readiness engine; result-set pruning and negative-time EINVAL covered by smoke-poll-edge (PASS 2026-09-26) |
+| `select` | poll | `full` | `smoke-poll-edge` | Linux select(2) with struct timeval timeout; wait-queue readiness engine |
 | `pselect6_time64` | poll | `full` | `smoke-poll-edge` | 32-bit time64 alias of pselect6; sigsetsize and negative-time EINVAL validated by smoke-poll-edge (PASS 2026-09-26) |
 | `poll` | poll | `full` | `smoke-poll-edge` | timeout boundaries (0/-1/short), POLLNVAL on closed fds, fd<0 entries ignored, HUP/ERR reported regardless of requested events; smoke-poll-edge (PASS 2026-09-26) |
 | `ppoll` | poll | `full` | `smoke-poll-edge` | timespec timeout boundaries, nfds==0 sleep form, sigsetsize and negative-time EINVAL; smoke-poll-edge (PASS 2026-09-26) |

@@ -447,6 +447,7 @@ void kernel_main(void) {
     smp_boot_secondaries();
     arch_unmap_boot_identity();
     loop_init();
+    proc_sched_reaper_init();
 
 #if defined(BRINGUP) && !defined(CONFIG_RAMFS_USER)
     boot_advance(BOOT_PHASE_DEVICES, BOOT_PHASE_READY);

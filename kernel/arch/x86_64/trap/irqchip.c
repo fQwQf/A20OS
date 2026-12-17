@@ -3,7 +3,9 @@
 #include "core/trap.h"
 #include "core/cpu.h"
 #include "core/smp.h"
+#include "core/signal_defs.h"
 #include "proc/proc.h"
+#include "proc/signal.h"
 #include "core/timer.h"
 #include "drivers/char/uart.h"
 #include "drivers/core/driver_hwapi.h"
@@ -64,7 +66,9 @@ static void handle_timer_irq(int from_user) {
     timer_set_interval(proc_next_timer_interval(timer_get_ticks()));
 }
 
-static uint64_t gdt[CONFIG_NR_CPUS][8];
+static uint64_t gdt[CONFIG_NR_CPUS][X86_64_GDT_ENTRIES];
+static uint64_t cpu_ldt_base[CONFIG_NR_CPUS];
+static uint32_t cpu_ldt_limit[CONFIG_NR_CPUS];
 
 static struct {
     uint16_t limit;
@@ -141,11 +145,25 @@ static uint64_t make_gdt_entry(uint32_t base, uint32_t limit, uint8_t access, ui
 static void gdt_init(void) {
     unsigned cpu = cpu_current_id();
     uint64_t *cpu_gdt = gdt[cpu];
-    cpu_gdt[0] = 0;
-    cpu_gdt[1] = make_gdt_entry(0, 0xFFFFF, 0x9A, 0xA);
-    cpu_gdt[2] = make_gdt_entry(0, 0xFFFFF, 0x92, 0xC);
-    cpu_gdt[3] = make_gdt_entry(0, 0xFFFFF, 0xFA, 0xA);
-    cpu_gdt[4] = make_gdt_entry(0, 0xFFFFF, 0xF2, 0xC);
+    memset(cpu_gdt, 0, sizeof(gdt[cpu]));
+    cpu_ldt_base[cpu] = 0;
+    cpu_ldt_limit[cpu] = 0;
+
+    /* Linux-aligned GDT slots (see platform.h):
+     *   1 (0x08): Kernel CS64
+     *   2 (0x10): Kernel DS
+     *   4 (0x20, RPL3 0x23): User CS32 (__USER32_CS, WoW64 compat mode)
+     *   5 (0x28, RPL3 0x2B): User DS/SS (__USER_DS)
+     *   6 (0x30, RPL3 0x33): User CS64 (__USER_CS)
+     *   7 (0x38): X86_CPU_ID_SELECTOR
+     *   8..9 (0x40): TSS64 (populated by tss_init)
+     *  10..11 (0x50): LDT64 (populated on demand per mm)
+     *  12..14 (0x63/0x6B/0x73): per-thread GDT TLS slots */
+    cpu_gdt[X86_64_GDT_KERNEL_CS] = make_gdt_entry(0, 0xFFFFF, 0x9A, 0xA);
+    cpu_gdt[X86_64_GDT_KERNEL_DS] = make_gdt_entry(0, 0xFFFFF, 0x92, 0xC);
+    cpu_gdt[X86_64_GDT_USER32_CS] = make_gdt_entry(0, 0xFFFFF, 0xFA, 0xC);
+    cpu_gdt[X86_64_GDT_USER_DS]   = make_gdt_entry(0, 0xFFFFF, 0xF2, 0xC);
+    cpu_gdt[X86_64_GDT_USER64_CS] = make_gdt_entry(0, 0xFFFFF, 0xFA, 0xA);
 
     cpu_gdt[X86_CPU_ID_SELECTOR >> 3] =
         make_gdt_entry(0, X86_CPU_ID_LIMIT_TAG | cpu, 0x92, 0);
@@ -153,7 +171,10 @@ static void gdt_init(void) {
     gdtr[cpu].limit = sizeof(gdt[cpu]) - 1;
     gdtr[cpu].base = (uint64_t)cpu_gdt;
     __asm__ __volatile__("lgdt %0" :: "m"(gdtr[cpu]));
-    __asm__ __volatile__("mov $0x10, %%ax; mov %%ax, %%ds; mov %%ax, %%es; mov %%ax, %%fs; mov %%ax, %%gs; mov %%ax, %%ss" ::: "ax");
+    __asm__ __volatile__(
+        "mov $0x10, %%ax; mov %%ax, %%ss\n\t"
+        "xor %%eax, %%eax; mov %%ax, %%ds; mov %%ax, %%es; mov %%ax, %%fs; mov %%ax, %%gs"
+        ::: "eax", "cc", "memory");
     __asm__ __volatile__(
         "pushq $0x08\n\t"
         "movabsq $1f, %%rax\n\t"
@@ -170,11 +191,40 @@ static void tss_init(void) {
     tss[cpu].iomap_base = sizeof(tss[cpu]);
 
     uint64_t tss_base = (uint64_t)&tss[cpu];
-    gdt[cpu][5] = make_gdt_entry(tss_base & 0xFFFFFFFF, sizeof(tss[cpu]) - 1, 0x89, 0);
+    gdt[cpu][X86_64_GDT_TSS] =
+        make_gdt_entry(tss_base & 0xFFFFFFFFU, sizeof(tss[cpu]) - 1, 0x89, 0);
     /* High 32 bits of TSS base (for x86_64) */
-    gdt[cpu][6] = (tss_base >> 32) & 0xFFFFFFFF;
+    gdt[cpu][X86_64_GDT_TSS + 1] = (tss_base >> 32) & 0xFFFFFFFFU;
 
-    __asm__ __volatile__("ltr %%ax" :: "a"((uint16_t)0x28));
+    __asm__ __volatile__("ltr %%ax" :: "a"((uint16_t)X86_64_TSS_SEL));
+    __asm__ __volatile__("lldt %%ax" :: "a"((uint16_t)0));
+}
+
+void x86_64_gdt_set_tls_slot(unsigned cpu, unsigned slot, uint64_t desc) {
+    if (cpu < CONFIG_NR_CPUS && slot < X86_64_GDT_TLS_COUNT)
+        gdt[cpu][X86_64_GDT_TLS_MIN + slot] = desc;
+}
+
+void x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit) {
+    if (cpu >= CONFIG_NR_CPUS)
+        return;
+    if (cpu_ldt_base[cpu] == base && cpu_ldt_limit[cpu] == limit)
+        return;
+    if (base == 0) {
+        gdt[cpu][X86_64_GDT_LDT] = 0;
+        gdt[cpu][X86_64_GDT_LDT + 1] = 0;
+        __asm__ __volatile__("lldt %%ax" :: "a"((uint16_t)0) : "memory");
+        cpu_ldt_base[cpu] = 0;
+        cpu_ldt_limit[cpu] = 0;
+        return;
+    }
+    /* System descriptor type 0x2 = 64-bit LDT, P=1, DPL=0 -> access 0x82. */
+    gdt[cpu][X86_64_GDT_LDT] =
+        make_gdt_entry((uint32_t)(base & 0xFFFFFFFFU), limit & 0xFFFFFU, 0x82, 0);
+    gdt[cpu][X86_64_GDT_LDT + 1] = (uint32_t)(base >> 32);
+    __asm__ __volatile__("lldt %%ax" :: "a"((uint16_t)X86_64_LDT_SEL) : "memory");
+    cpu_ldt_base[cpu] = base;
+    cpu_ldt_limit[cpu] = limit;
 }
 
 void x86_64_set_tss_rsp0(uint64_t rsp0) {
@@ -194,6 +244,7 @@ static void idt_init(void) {
             idt[i].type_attr   = 0x8E;
             idt[i].reserved    = 0;
         }
+        idt[3].type_attr    = 0xEE; /* DPL=3 int3 (#BP) gate */
         idt[0x80].type_attr = 0xEE; /* DPL=3 syscall gate */
         idtr.limit = sizeof(idt) - 1;
         idtr.base  = (uint64_t)&idt;
@@ -746,12 +797,13 @@ void trap_init(void) {
     /* Supervisor-mode access/execution prevention, per CPU.  No-op on CPU
      * models that do not advertise the features (e.g. QEMU qemu64). */
     x86_64_enable_smep_smap();
+    x86_64_enable_fsgsbase();
     x86_64_pcid_init_cpu();
 
-    /* STAR: bits 47:32 = syscall CS=0x08 (SS=0x10); bits 63:48 = sysret
-     * user CS=0x1b (SS=0x23).  We still return through iretq, but the MSR
-     * must be programmed correctly so the syscall instruction loads CS=0x08. */
-    uint64_t star = ((uint64_t)0x1bULL << 48) | ((uint64_t)0x08ULL << 32);
+    /* STAR: bits 47:32 = syscall CS=0x08 (SS=0x10); bits 63:48 = sysret base
+     * 0x23 (32-bit CS=0x23, SS=0x2B, 64-bit CS=0x33).  We return via iretq,
+     * and STAR matches the Linux GDT layout exactly. */
+    uint64_t star = ((uint64_t)X86_64_USER32_CS_SEL << 48) | ((uint64_t)0x08ULL << 32);
     __asm__ __volatile__("wrmsr" :: "c"((uint32_t)MSR_STAR), "a"((uint32_t)star), "d"((uint32_t)(star >> 32)));
 
     uint64_t lstar = (uint64_t)(uintptr_t)x86_64_syscall_entry;
@@ -786,26 +838,159 @@ void trap_init(void) {
  * work.  Kernel threads and idle tasks have zero bases and never return to
  * user; leaving the MSRs alone is fine because the next user-returning task
  * restores its own bases first. */
+uint8_t  x86_64_fsgsbase_enabled = 0;
+uint8_t  x86_64_xsave_enabled    = 0;
+uint8_t  x86_64_avx_enabled      = 0;
+uint32_t x86_64_xsave_size       = 512U;
+uint32_t x86_64_mxcsr_mask       = 0xFFBFU;
+uint64_t x86_64_xcr0             = 0;
+
+void arch_switch_tls_save(void *prev_ptr) {
+    task_t *prev = (task_t *)prev_ptr;
+    if (!prev || !prev->mm)
+        return;
+    uint16_t ds = 0, es = 0, fs = 0, gs = 0;
+    __asm__ __volatile__("movw %%ds, %0" : "=r"(ds));
+    __asm__ __volatile__("movw %%es, %0" : "=r"(es));
+    __asm__ __volatile__("movw %%fs, %0" : "=r"(fs));
+    __asm__ __volatile__("movw %%gs, %0" : "=r"(gs));
+    prev->arch_ds_sel = ds;
+    prev->arch_es_sel = es;
+    prev->arch_fs_sel = fs;
+    prev->arch_gs_sel = gs;
+    /* Always capture live user FS/GS bases: loading a 32-bit LDT/GDT TLS
+     * selector changes MSR_FS_BASE even without FSGSBASE, and wrfsbase/
+     * wrgsbase may update bases directly. */
+    prev->arch_tls_fs_base = arch_read_user_fs_base();
+    prev->arch_tls_gs_base = arch_read_user_gs_base();
+}
+
+void arch_fork_sync_tls(void *parent_ptr) {
+    task_t *parent = (task_t *)parent_ptr;
+    if (!parent || !parent->mm)
+        return;
+    uint16_t ds = 0, es = 0, fs = 0, gs = 0;
+    __asm__ __volatile__("movw %%ds, %0" : "=r"(ds));
+    __asm__ __volatile__("movw %%es, %0" : "=r"(es));
+    __asm__ __volatile__("movw %%fs, %0" : "=r"(fs));
+    __asm__ __volatile__("movw %%gs, %0" : "=r"(gs));
+    parent->arch_ds_sel = ds;
+    parent->arch_es_sel = es;
+    parent->arch_fs_sel = fs;
+    parent->arch_gs_sel = gs;
+    parent->arch_tls_fs_base = arch_read_user_fs_base();
+    parent->arch_tls_gs_base = arch_read_user_gs_base();
+}
+
 void arch_switch_tls_restore(void) {
     task_t *task = (task_t *)arch_get_task_pointer();
-    if (task) {
-        arch_write_user_fs_base(task->arch_tls_fs_base);
-        arch_write_user_gs_base(task->arch_tls_gs_base);
+    unsigned cpu = cpu_current_id();
+    if (!task || !task->mm) {
+        x86_64_ldt_load_mm(NULL);
+        return;
     }
+
+    /* 1. Install incoming mm's LDT and task's GDT TLS slots BEFORE reloading
+     *    any segment selector that may index them. */
+    x86_64_ldt_load_mm(task->mm);
+    uint64_t *cpu_gdt = gdt[cpu];
+    cpu_gdt[X86_64_GDT_TLS_MIN + 0] = task->arch_gdt_tls[0];
+    cpu_gdt[X86_64_GDT_TLS_MIN + 1] = task->arch_gdt_tls[1];
+    cpu_gdt[X86_64_GDT_TLS_MIN + 2] = task->arch_gdt_tls[2];
+
+    /* 2. Restore user %ds and %es (validated to CPL3 or 0). */
+    uint16_t cur_ds = 0, cur_es = 0;
+    __asm__ __volatile__("movw %%ds, %0" : "=r"(cur_ds));
+    __asm__ __volatile__("movw %%es, %0" : "=r"(cur_es));
+    uint16_t want_ds = x86_64_selector_valid_data(task, task->arch_ds_sel) ? task->arch_ds_sel : 0;
+    uint16_t want_es = x86_64_selector_valid_data(task, task->arch_es_sel) ? task->arch_es_sel : 0;
+    if (cur_ds != want_ds || want_ds != 0)
+        __asm__ __volatile__("movw %0, %%ds" :: "r"(want_ds) : "memory");
+    if (cur_es != want_es || want_es != 0)
+        __asm__ __volatile__("movw %0, %%es" :: "r"(want_es) : "memory");
+
+    /* 3. Restore %fs and user FS base.  When arch_fs_sel != 0 (32-bit WoW64
+     *    TEB via LDT or GDT TLS), reload %fs to refresh the descriptor limit
+     *    and attributes, THEN ALWAYS restore arch_tls_fs_base to MSR_FS_BASE:
+     *    Wine's __wine_unix_call_dispatcher uses wrfsbase to switch MSR_FS_BASE
+     *    to pthread_teb while leaving %fs == 0x63, so a context switch during
+     *    a blocking unix call must preserve the wrfsbase value instead of
+     *    reverting MSR_FS_BASE to the GDT/LDT descriptor base. */
+    uint16_t cur_fs = 0;
+    __asm__ __volatile__("movw %%fs, %0" : "=r"(cur_fs));
+    uint16_t want_fs = task->arch_fs_sel;
+    if (want_fs != 0 && x86_64_selector_valid_data(task, want_fs)) {
+        __asm__ __volatile__("movw %0, %%fs" :: "r"(want_fs) : "memory");
+    } else {
+        if (want_fs != 0)
+            task->arch_fs_sel = 0;
+        if (cur_fs != 0)
+            __asm__ __volatile__("movw %0, %%fs" :: "r"((uint16_t)0) : "memory");
+    }
+    arch_write_user_fs_base(task->arch_tls_fs_base);
+
+    /* 4. Restore %gs and user GS base (MSR_KERNEL_GS_BASE).  Loading %gs
+     *    clobbers active MSR_GS_BASE (our per-CPU area), so restore the
+     *    kernel per-CPU GS base immediately while IRQs are disabled, then
+     *    publish the authoritative saved user GS base. */
+    uint16_t cur_gs = 0;
+    __asm__ __volatile__("movw %%gs, %0" : "=r"(cur_gs));
+    uint16_t want_gs = task->arch_gs_sel;
+    if (want_gs != 0 && x86_64_selector_valid_data(task, want_gs)) {
+        uint64_t kgs_base = (uint64_t)(uintptr_t)&x86_64_cpu_areas[cpu];
+        __asm__ __volatile__("movw %0, %%gs" :: "r"(want_gs) : "memory");
+        wrmsr(0xC0000101U, kgs_base);
+    } else {
+        if (want_gs != 0)
+            task->arch_gs_sel = 0;
+        if (cur_gs != 0) {
+            uint64_t kgs_base = (uint64_t)(uintptr_t)&x86_64_cpu_areas[cpu];
+            __asm__ __volatile__("movw %0, %%gs" :: "r"((uint16_t)0) : "memory");
+            wrmsr(0xC0000101U, kgs_base);
+        }
+    }
+    arch_write_user_gs_base(task->arch_tls_gs_base);
 }
 
 /* exec(2) rebuilds the task's trap frame in place and returns to user without
  * a context switch, so the new image's TLS must reach MSR_FS_BASE here and
  * the task struct must carry it for later switches.  exec also clears the
- * user GS base, exactly like a fresh task: the new image owns its TLS state. */
+ * user GS base, LDT, GDT TLS slots, and 32-bit segment selectors. */
 void arch_publish_user_tls(uint64_t base) {
+    int irqs = arch_irqs_enabled();
+    arch_local_irq_disable();
     task_t *task = (task_t *)arch_get_task_pointer();
+    unsigned cpu = cpu_current_id();
     if (task) {
+        task->arch_ds_sel = 0;
+        task->arch_es_sel = 0;
+        task->arch_fs_sel = 0;
+        task->arch_gs_sel = 0;
+        task->arch_gdt_tls[0] = 0;
+        task->arch_gdt_tls[1] = 0;
+        task->arch_gdt_tls[2] = 0;
         task->arch_tls_fs_base = base;
         task->arch_tls_gs_base = 0;
+        x86_64_ldt_load_mm(task->mm);
+    } else {
+        x86_64_ldt_load_mm(NULL);
+    }
+    gdt[cpu][X86_64_GDT_TLS_MIN + 0] = 0;
+    gdt[cpu][X86_64_GDT_TLS_MIN + 1] = 0;
+    gdt[cpu][X86_64_GDT_TLS_MIN + 2] = 0;
+    uint16_t z = 0;
+    __asm__ __volatile__("movw %0, %%ds; movw %0, %%es; movw %0, %%fs" :: "r"(z) : "memory");
+    uint16_t cur_gs = 0;
+    __asm__ __volatile__("movw %%gs, %0" : "=r"(cur_gs));
+    if (cur_gs != 0) {
+        uint64_t kgs_base = (uint64_t)(uintptr_t)&x86_64_cpu_areas[cpu];
+        __asm__ __volatile__("movw %0, %%gs" :: "r"(z) : "memory");
+        wrmsr(0xC0000101U, kgs_base);
     }
     arch_write_user_fs_base(base);
     arch_write_user_gs_base(0);
+    if (irqs)
+        arch_local_irq_enable();
 }
 
 void arch_handle_irq(uint64_t irq, int from_user) {
@@ -866,6 +1051,64 @@ void arch_dump_trap_extra_context(const trap_context_t *ctx)
 void arch_user_breakpoint(trap_context_t *ctx)
 {
     ctx->rflags &= ~(1UL << 8); /* Single-step is one-shot. */
+}
+
+static int x86_64_fpe_code_from_status(uint32_t active)
+{
+    if (active & 0x01U)
+        return FPE_FLTINV;
+    if (active & 0x04U)
+        return FPE_FLTDIV;
+    if (active & 0x08U)
+        return FPE_FLTOVF;
+    if (active & 0x12U) /* UE (0x10) or DE (0x02) */
+        return FPE_FLTUND;
+    if (active & 0x20U)
+        return FPE_FLTRES;
+    return FPE_FLTINV;
+}
+
+int arch_handle_user_exception(trap_context_t *ctx, reg_t code,
+                               vaddr_t sepc, vaddr_t stval)
+{
+    (void)stval;
+    if (!ctx)
+        return 0;
+
+    if ((code == CAUSE_INSN_FAULT && ctx->trapno == 13) ||
+        (code == CAUSE_LOAD_FAULT && ctx->trapno == 12)) {
+        return trap_deliver_user_sync_signal(ctx, SIGSEGV, 0, SI_KERNEL);
+    }
+
+    switch (code) {
+    case CAUSE_X86_DIVIDE_ERROR:
+        return trap_deliver_user_sync_signal(ctx, SIGFPE, sepc, FPE_INTDIV);
+    case CAUSE_X86_DEBUG:
+        /* Preserve faulting RFLAGS (including TF) in ucontext; signal_frame.c
+         * clears TF upon handler entry so single-step handlers observe the
+         * faulting flags without re-trapping inside the handler. */
+        return trap_deliver_user_sync_signal(ctx, SIGTRAP, sepc, TRAP_TRACE);
+    case CAUSE_X86_X87_FPU: {
+        uint16_t sw = 0, cw = 0;
+        __asm__ __volatile__("fnstsw %0; fnstcw %1" : "=m"(sw), "=m"(cw));
+        uint32_t active = (uint32_t)sw & (~(uint32_t)cw & 0x3FU);
+        return trap_deliver_user_sync_signal(ctx, SIGFPE, sepc,
+                                             x86_64_fpe_code_from_status(active));
+    }
+    case CAUSE_X86_SIMD_FPU: {
+        uint32_t mxcsr = 0;
+        __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr));
+        uint32_t active = (mxcsr & 0x3FU) & ~((mxcsr >> 7) & 0x3FU);
+        return trap_deliver_user_sync_signal(ctx, SIGFPE, sepc,
+                                             x86_64_fpe_code_from_status(active));
+    }
+    case CAUSE_X86_ALIGN_CHECK:
+        return trap_deliver_user_sync_signal(ctx, SIGBUS, 0, BUS_ADRALN);
+    case CAUSE_X86_SEG_NOT_PRESENT:
+        return trap_deliver_user_sync_signal(ctx, SIGSEGV, 0, SI_KERNEL);
+    default:
+        return 0;
+    }
 }
 
 int firmware_legacy_irq_map(uint32_t hardware, uint32_t preferred)

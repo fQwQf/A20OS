@@ -28,6 +28,7 @@
  * live registrations, up to the instance quota. */
 #define EPOLL_INITIAL_OBS_CAP 16
 #define EPOLL_DEFAULT_OBS_QUOTA EPOLL_MAX_FDS
+#define EPOLL_LINUX_OBS_QUOTA 65536
 
 #define EPOLLIN     0x001
 #define EPOLLOUT    0x004

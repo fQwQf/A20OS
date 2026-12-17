@@ -1,0 +1,27 @@
+# a20-dxvk — Official DXVK 2.4.1 D3D8/D3D9/D3D10/D3D11/DXGI Vulkan translation DLLs
+#
+# Staged from official release tarball via tools/packaging/fetch_dxvk.py into
+# /usr/share/a20-dxvk/{x64,x32}/ and installed into the Wine prefix on launch.
+# Windows PE DLLs work on both x86_64 Wine (WoW64) and aarch64 Wine (ARM64EC + FEX).
+
+[package]
+name = "a20-dxvk"
+version = "2.4.1"
+release = 0
+description = "DXVK Vulkan-based D3D8/D3D9/D3D10/D3D11 translation DLLs for Wine"
+url = "https://github.com/doitsujin/dxvk"
+license = "Zlib"
+maintainer = "A20OS developers"
+archs = ["x86_64", "aarch64"]
+depends = [
+  "a20-wine",
+  "a20-mesa-venus",
+]
+
+[vars]
+dxvk_staging = "{repo}/build/dxvk-staging-{arch}"
+
+[[files]]
+src = "{dxvk_staging}/**"
+dest = "/"
+exclude = [".dxvk-stage.stamp", ".dxvk.lock", "manifest.json"]

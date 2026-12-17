@@ -25,6 +25,9 @@
 #define EPOLL_INLINE_INTERESTS 0
 #endif
 
+_Static_assert(EPOLL_ABS_MAX_FDS <= READINESS_MAX_GLOBAL_ITEMS,
+               "EPOLL_ABS_MAX_FDS exceeds READINESS_MAX_GLOBAL_ITEMS");
+
 /* Serialize graph validation with every ctl edge mutation. */
 static spinlock_t g_epoll_graph_lock = SPINLOCK_INIT;
 
@@ -129,40 +132,79 @@ void eventpoll_bench_query_resize(uint64_t *copy_bytes, uint32_t *resizes)
 }
 #endif
 
-/* Per-instance observation entries grow with actual registrations up to
- * ep->quota.  The pending/unobserved bitsets are quota-sized and never move,
- * so attached source watches can keep their pending-word pointer across item
- * table growth.  The old entry arrays are replaced under ep->lock; callers
- * never keep an element pointer across the swap. */
-static int epoll_resize_locked(epoll_t *ep, size_t needed)
+typedef struct epoll_grow_buf {
+    epoll_item_t   *items;
+    vfile_t       **targets;
+    epoll_watch_t **watches;
+    size_t          cap;
+} epoll_grow_buf_t;
+
+static void epoll_grow_buf_free(epoll_grow_buf_t *buf)
 {
-    if (needed <= ep->capacity)
+    if (!buf)
+        return;
+    kfree(buf->items);
+    kfree(buf->targets);
+    kfree(buf->watches);
+    buf->items = NULL;
+    buf->targets = NULL;
+    buf->watches = NULL;
+    buf->cap = 0;
+}
+
+static size_t epoll_next_capacity(size_t current, size_t quota, size_t needed)
+{
+    if (needed > quota)
         return 0;
-    if (needed > ep->quota)
-        return -ENOSPC;
-    size_t cap = ep->capacity ? ep->capacity : EPOLL_INITIAL_OBS_CAP;
-    if (cap > ep->quota)
-        cap = ep->quota;
+    size_t cap = current ? current : EPOLL_INITIAL_OBS_CAP;
+    if (cap > quota)
+        cap = quota;
     while (cap < needed) {
-        size_t next = cap > ep->quota / 2 ? ep->quota : cap * 2;
+        size_t next = cap > quota / 2 ? quota : cap * 2;
         if (next <= cap)
-            return -ENOSPC;
+            return 0;
         cap = next;
     }
+    return cap;
+}
+
+/* Allocate grown registration arrays outside ep->lock / g_epoll_graph_lock
+ * with normal sleepable kmalloc() so growth never does atomic allocation
+ * under a spinlock. Registration entries remain contiguous for the Rust
+ * epoll state machine; wait/readiness staging is chunked separately. */
+static int epoll_grow_buf_alloc(epoll_grow_buf_t *buf, size_t cap)
+{
+    if (!buf || !cap)
+        return -EINVAL;
 #ifdef CONFIG_DUAL_ABI_WAIT_TEST
     if (__atomic_load_n(&epoll_test_grow_fail, __ATOMIC_ACQUIRE))
         return -ENOMEM;
 #endif
-    epoll_item_t *items = kmalloc_atomic(cap * sizeof(*items));
-    vfile_t **targets = kmalloc_atomic(cap * sizeof(*targets));
-    epoll_watch_t **watches = kmalloc_atomic(cap * sizeof(*watches));
+    epoll_item_t *items = kmalloc(cap * sizeof(*items));
+    vfile_t **targets = kmalloc(cap * sizeof(*targets));
+    epoll_watch_t **watches = kmalloc(cap * sizeof(*watches));
     if (!items || !targets || !watches) {
-        kfree(items); kfree(targets); kfree(watches);
+        kfree(items);
+        kfree(targets);
+        kfree(watches);
         return -ENOMEM;
     }
     memset(items, 0, cap * sizeof(*items));
     memset(targets, 0, cap * sizeof(*targets));
     memset(watches, 0, cap * sizeof(*watches));
+    buf->items = items;
+    buf->targets = targets;
+    buf->watches = watches;
+    buf->cap = cap;
+    return 0;
+}
+
+/* Swap a pre-allocated registration table into @ep under ep->lock.
+ * Returns the displaced old arrays in @old_out so the caller frees them
+ * after dropping spinlocks. */
+static void epoll_install_grow_buf_locked(epoll_t *ep, epoll_grow_buf_t *buf,
+                                          epoll_grow_buf_t *old_out)
+{
     if (ep->capacity) {
 #ifdef CONFIG_DUAL_ABI_BENCH_100K
         epoll_bench_resize_bytes +=
@@ -170,14 +212,24 @@ static int epoll_resize_locked(epoll_t *ep, size_t needed)
                             sizeof(epoll_watch_t *));
         epoll_bench_resize_count++;
 #endif
-        memcpy(items, ep->items, ep->capacity * sizeof(*items));
-        memcpy(targets, ep->targets, ep->capacity * sizeof(*targets));
-        memcpy(watches, ep->watches, ep->capacity * sizeof(*watches));
+        memcpy(buf->items, ep->items, ep->capacity * sizeof(*buf->items));
+        memcpy(buf->targets, ep->targets, ep->capacity * sizeof(*buf->targets));
+        memcpy(buf->watches, ep->watches, ep->capacity * sizeof(*buf->watches));
     }
-    kfree(ep->items); kfree(ep->targets); kfree(ep->watches);
-    ep->items = items; ep->targets = targets; ep->watches = watches;
-    ep->capacity = (uint32_t)cap;
-    return 0;
+    old_out->items = ep->items;
+    old_out->targets = ep->targets;
+    old_out->watches = ep->watches;
+    old_out->cap = ep->capacity;
+
+    ep->items = buf->items;
+    ep->targets = buf->targets;
+    ep->watches = buf->watches;
+    ep->capacity = (uint32_t)buf->cap;
+
+    buf->items = NULL;
+    buf->targets = NULL;
+    buf->watches = NULL;
+    buf->cap = 0;
 }
 
 static epoll_watch_t *epoll_watch_prepare(vfile_t *target, uint32_t events)
@@ -627,7 +679,7 @@ static short epoll_events_to_poll(uint32_t events)
     if (events & EPOLLOUT)   pe |= POLLOUT;
     if (events & EPOLLERR)   pe |= POLLERR;
     if (events & EPOLLHUP)   pe |= POLLHUP;
-    if (events & EPOLLRDHUP) pe |= POLLHUP;
+    if (events & EPOLLRDHUP) pe |= POLLRDHUP;
     if (!pe) pe = POLLIN | POLLOUT;
     return pe;
 }
@@ -639,7 +691,7 @@ static uint32_t poll_events_to_epoll(short pe, uint32_t orig_events)
     if (pe & POLLOUT) ev |= EPOLLOUT;
     if (pe & POLLERR) ev |= EPOLLERR;
     if (pe & POLLHUP) ev |= EPOLLHUP;
-    if ((pe & POLLHUP) && (orig_events & EPOLLRDHUP))
+    if ((pe & POLLRDHUP) && (orig_events & EPOLLRDHUP))
         ev |= EPOLLRDHUP;
     return ev;
 }
@@ -777,9 +829,95 @@ int eventpoll_file_has_watch(vfile_t *vf)
 }
 
 typedef struct {
+    readiness_interest_t *inline_interests;
+    epoll_wait_item_t *inline_snapshots;
+    readiness_interest_t **interest_chunks;
+    epoll_wait_item_t **snapshot_chunks;
+    size_t chunk_count;
+    size_t capacity;
+} epoll_wait_scratch_t;
+
+static inline epoll_wait_item_t *
+epoll_snapshot_at(epoll_wait_item_t *const *chunks, size_t chunk_count,
+                  size_t idx)
+{
+    if (chunk_count <= 1)
+        return &chunks[0][idx];
+    return &chunks[idx >> READINESS_INTEREST_CHUNK_SHIFT]
+                  [idx & READINESS_INTEREST_CHUNK_MASK];
+}
+
+static void epoll_scratch_free(epoll_wait_scratch_t *s)
+{
+    if (s->interest_chunks && s->interest_chunks != &s->inline_interests) {
+        for (size_t c = 0; c < s->chunk_count; c++)
+            kfree(s->interest_chunks[c]);
+        kfree(s->interest_chunks);
+    }
+    if (s->snapshot_chunks && s->snapshot_chunks != &s->inline_snapshots) {
+        for (size_t c = 0; c < s->chunk_count; c++)
+            kfree(s->snapshot_chunks[c]);
+        kfree(s->snapshot_chunks);
+    }
+    s->interest_chunks = NULL;
+    s->snapshot_chunks = NULL;
+    s->chunk_count = 0;
+    s->capacity = 0;
+}
+
+static int epoll_scratch_grow(epoll_wait_scratch_t *s, size_t need)
+{
+    if (need <= s->capacity)
+        return 0;
+    size_t want_chunks = (need + READINESS_INTEREST_CHUNK_SIZE - 1) >>
+                         READINESS_INTEREST_CHUNK_SHIFT;
+    if (!want_chunks)
+        want_chunks = 1;
+    readiness_interest_t **new_ic = kcalloc(want_chunks, sizeof(*new_ic));
+    epoll_wait_item_t **new_sc = kcalloc(want_chunks, sizeof(*new_sc));
+    if (!new_ic || !new_sc) {
+        kfree(new_ic);
+        kfree(new_sc);
+        return -ENOMEM;
+    }
+    size_t keep = (s->chunk_count &&
+                   s->interest_chunks != &s->inline_interests) ?
+                  s->chunk_count : 0;
+    for (size_t c = 0; c < keep; c++) {
+        new_ic[c] = s->interest_chunks[c];
+        new_sc[c] = s->snapshot_chunks[c];
+    }
+    for (size_t c = keep; c < want_chunks; c++) {
+        new_ic[c] = kmalloc(READINESS_INTEREST_CHUNK_SIZE *
+                            sizeof(readiness_interest_t));
+        new_sc[c] = kmalloc(READINESS_INTEREST_CHUNK_SIZE *
+                            sizeof(epoll_wait_item_t));
+        if (!new_ic[c] || !new_sc[c]) {
+            for (size_t k = keep; k <= c; k++) {
+                kfree(new_ic[k]);
+                kfree(new_sc[k]);
+            }
+            kfree(new_ic);
+            kfree(new_sc);
+            return -ENOMEM;
+        }
+    }
+    if (keep > 0) {
+        kfree(s->interest_chunks);
+        kfree(s->snapshot_chunks);
+    }
+    s->interest_chunks = new_ic;
+    s->snapshot_chunks = new_sc;
+    s->chunk_count = want_chunks;
+    s->capacity = want_chunks * READINESS_INTEREST_CHUNK_SIZE;
+    return 0;
+}
+
+typedef struct {
     epoll_t *ep;
     uint64_t sequence;
-    epoll_wait_item_t *snapshots;
+    epoll_wait_item_t **snapshot_chunks;
+    size_t snapshot_chunk_count;
     size_t count;
     bool check_notifications;
 } epoll_change_probe_t;
@@ -800,7 +938,8 @@ static bool epoll_change_pending(void *arg)
             return true;
     }
     for (size_t i = 0; i < probe->count; i++) {
-        vfile_t *target = probe->snapshots[i].target;
+        vfile_t *target = epoll_snapshot_at(
+            probe->snapshot_chunks, probe->snapshot_chunk_count, i)->target;
         if (!target || !fdtable_file_has_open_slot(target))
             return true;
     }
@@ -823,8 +962,8 @@ int eventpoll_create_quota(int flags, uint32_t quota)
     ep->quota = quota;
     size_t words = EPOLL_WORDS(quota);
     if (words) {
-        ep->pending = kmalloc_atomic(words * sizeof(*ep->pending));
-        ep->unobserved = kmalloc_atomic(words * sizeof(*ep->unobserved));
+        ep->pending = kmalloc(words * sizeof(*ep->pending));
+        ep->unobserved = kmalloc(words * sizeof(*ep->unobserved));
         if (!ep->pending || !ep->unobserved) {
             kfree(ep->pending);
             kfree(ep->unobserved);
@@ -837,11 +976,17 @@ int eventpoll_create_quota(int flags, uint32_t quota)
     }
     size_t initial = quota < EPOLL_INITIAL_OBS_CAP ? quota :
                      EPOLL_INITIAL_OBS_CAP;
-    if (epoll_resize_locked(ep, initial) < 0) {
-        kfree(ep->pending); kfree(ep->unobserved);
-        kfree(ep);
-        vfile_free(vf);
-        return -ENOMEM;
+    if (initial > 0) {
+        epoll_grow_buf_t init_buf = {0};
+        epoll_grow_buf_t old_buf = {0};
+        if (epoll_grow_buf_alloc(&init_buf, initial) < 0) {
+            kfree(ep->pending); kfree(ep->unobserved);
+            kfree(ep);
+            vfile_free(vf);
+            return -ENOMEM;
+        }
+        epoll_install_grow_buf_locked(ep, &init_buf, &old_buf);
+        epoll_grow_buf_free(&old_buf);
     }
 
     refcount_set(&vf->ref_count, 1);
@@ -905,9 +1050,13 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
     uint64_t target_identity = target_vf->identity;
     epoll_watch_t *watch = op == EPOLL_CTL_ADD || op == EPOLL_CTL_MOD ?
         epoll_watch_prepare(target_vf, events) : NULL;
+    epoll_grow_buf_t grow = {0};
+    epoll_grow_buf_t old_buf = {0};
 #undef EPOLL_CTL_RETURN
 #define EPOLL_CTL_RETURN(v) do { \
     if (graph_lock_held) spin_unlock(&g_epoll_graph_lock); \
+    epoll_grow_buf_free(&grow); \
+    epoll_grow_buf_free(&old_buf); \
     kfree(watch); \
     vfs_put_file(target_vf); \
     epoll_put_ref(ep_vf); \
@@ -920,6 +1069,7 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
     (void)ev;
 #endif
 
+retry_ctl:
     spin_lock(&g_epoll_graph_lock);
     graph_lock_held = true;
     switch (op) {
@@ -948,10 +1098,27 @@ int eventpoll_ctl(int epfd, int op, int fd, uint32_t events, uint64_t data)
             spin_unlock_irqrestore(&ep->lock, flags);
             EPOLL_CTL_RETURN(-EEXIST);
         }
-        int grow_ret = epoll_resize_locked(ep, (size_t)ep->count + 1);
-        if (grow_ret < 0) {
-            spin_unlock_irqrestore(&ep->lock, flags);
-            EPOLL_CTL_RETURN(grow_ret);
+        size_t needed = (size_t)ep->count + 1;
+        if (needed > ep->capacity) {
+            if (needed > ep->quota) {
+                spin_unlock_irqrestore(&ep->lock, flags);
+                EPOLL_CTL_RETURN(-ENOSPC);
+            }
+            if (grow.cap < needed) {
+                size_t want_cap = epoll_next_capacity(ep->capacity, ep->quota,
+                                                      needed);
+                spin_unlock_irqrestore(&ep->lock, flags);
+                spin_unlock(&g_epoll_graph_lock);
+                graph_lock_held = false;
+                if (!want_cap)
+                    EPOLL_CTL_RETURN(-ENOSPC);
+                epoll_grow_buf_free(&grow);
+                int grow_ret = epoll_grow_buf_alloc(&grow, want_cap);
+                if (grow_ret < 0)
+                    EPOLL_CTL_RETURN(grow_ret);
+                goto retry_ctl;
+            }
+            epoll_install_grow_buf_locked(ep, &grow, &old_buf);
         }
         idx = epoll_find_free(ep);
         if (idx < 0) {
@@ -1114,18 +1281,23 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
 
     /*
      * Scratch arrays are sized to the registered-item count rather than
-     * EPOLL_MAX_FDS: a hot epoll_wait() would otherwise zero ~96 KiB per call
-     * (kcalloc plus an explicit memset of both 1024-entry arrays).  Both arrays
-     * are fully written for [0, interest_count) below, so zeroing is unneeded.
-     * epoll_ctl() during the wait bumps change_seq (forcing a re-snapshot) and
-     * may grow ep->count; the overflow path falls back to the hard maximum.
+     * EPOLL_MAX_FDS: a hot epoll_wait() would otherwise zero ~96 KiB per call.
+     * Above EPOLL_INLINE_INTERESTS, arrays are allocated in <= 36 KiB chunks
+     * so 65K–131K watches never hit MAX_ORDER contiguous allocation limits.
      */
     readiness_interest_t small_interests[EPOLL_INLINE_INTERESTS];
     epoll_wait_item_t small_snapshots[EPOLL_INLINE_INTERESTS];
-    size_t scratch_cap = EPOLL_INLINE_INTERESTS;
+    epoll_wait_scratch_t scratch = {
+        .inline_interests = EPOLL_INLINE_INTERESTS ? small_interests : NULL,
+        .inline_snapshots = EPOLL_INLINE_INTERESTS ? small_snapshots : NULL,
+        .chunk_count = EPOLL_INLINE_INTERESTS ? 1 : 0,
+        .capacity = EPOLL_INLINE_INTERESTS,
+    };
+    if (EPOLL_INLINE_INTERESTS) {
+        scratch.interest_chunks = &scratch.inline_interests;
+        scratch.snapshot_chunks = &scratch.inline_snapshots;
+    }
     bool force_max = false;
-    readiness_interest_t *interests = small_interests;
-    epoll_wait_item_t *snapshots = small_snapshots;
 
     int total_ready = 0;
     for (;;) {
@@ -1154,38 +1326,27 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             if (need == 0)
                 need = 1;
         }
-        if (need > scratch_cap) {
-            readiness_interest_t *new_interests =
-                kmalloc(need * sizeof(*new_interests));
-            epoll_wait_item_t *new_snapshots =
-                kmalloc(need * sizeof(*new_snapshots));
-            if (!new_interests || !new_snapshots) {
-                kfree(new_interests);
-                kfree(new_snapshots);
-                if (interests != small_interests) {
-                    kfree(interests);
-                    kfree(snapshots);
-                }
-                if (sigmask && saved_ss)
-                    signal_task_restore_mask(t, saved_blocked);
-                epoll_put_ref(ep_vf);
-                return -ENOMEM;
-            }
-            if (interests != small_interests) {
-                kfree(interests);
-                kfree(snapshots);
-            }
-            interests = new_interests;
-            snapshots = new_snapshots;
-            scratch_cap = need;
+        if (epoll_scratch_grow(&scratch, need) < 0) {
+            epoll_scratch_free(&scratch);
+            if (sigmask && saved_ss)
+                signal_task_restore_mask(t, saved_blocked);
+            epoll_put_ref(ep_vf);
+            return -ENOMEM;
         }
+        readiness_interest_vec_t interest_vec = {
+            .chunks = scratch.interest_chunks,
+            .chunk_count = scratch.chunk_count,
+            .chunk_size = scratch.chunk_count <= 1 ? scratch.capacity :
+                          READINESS_INTEREST_CHUNK_SIZE,
+        };
         size_t interest_count = 0;
         bool overflow = false;
         uint64_t lock_flags = spin_lock_irqsave(&ep->lock);
         epoll_change_probe_t probe = {
             .ep = ep,
             .sequence = ep->change_seq,
-            .snapshots = snapshots,
+            .snapshot_chunks = scratch.snapshot_chunks,
+            .snapshot_chunk_count = scratch.chunk_count,
             .count = 0,
             .check_notifications = notified == 0 && ep->notified_count &&
                                    !ep->probing,
@@ -1198,12 +1359,16 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             if (!ep->items[i].registered ||
                 (probe.check_notifications && ep->watches[i]))
                 continue;
-            if (interest_count >= scratch_cap) {
+            if (interest_count >= scratch.capacity) {
                 overflow = true;
                 break;
             }
             size_t current = interest_count;
-            snapshots[current] = (epoll_wait_item_t){
+            epoll_wait_item_t *snap = epoll_snapshot_at(
+                scratch.snapshot_chunks, scratch.chunk_count, current);
+            readiness_interest_t *intr = readiness_interest_at(
+                &interest_vec, current);
+            *snap = (epoll_wait_item_t){
                 .index = i,
                 .fd = ep->items[i].fd,
                 .identity = ep->items[i].identity,
@@ -1212,28 +1377,31 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                 .target = ep->targets[i],
                 .pruned = 0,
             };
-            if (snapshots[current].target)
-                vfile_get(snapshots[current].target);
-            interests[current] = (readiness_interest_t){
+            if (snap->target)
+                vfile_get(snap->target);
+            *intr = (readiness_interest_t){
                 .fd = -1,
-                .vfile = snapshots[current].target,
+                .vfile = snap->target,
                 .events = epoll_events_to_poll(ep->items[i].ev.events),
                 .cookie = current,
                 .flags = READINESS_F_GLOBAL_FD,
                 .expected_identity = ep->items[i].identity,
-                .state = &snapshots[current].state,
+                .state = &snap->state,
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
                 .filter = epoll_filter_ready_rust,
-                .filter_arg = &snapshots[current].state,
+                .filter_arg = &snap->state,
 #endif
             };
             interest_count++;
         }
         spin_unlock_irqrestore(&ep->lock, lock_flags);
         if (overflow) {
-            for (size_t j = 0; j < interest_count; j++)
-                if (snapshots[j].target)
-                    vfs_put_file(snapshots[j].target);
+            for (size_t j = 0; j < interest_count; j++) {
+                epoll_wait_item_t *snap = epoll_snapshot_at(
+                    scratch.snapshot_chunks, scratch.chunk_count, j);
+                if (snap->target)
+                    vfs_put_file(snap->target);
+            }
             force_max = true;
             continue;
         }
@@ -1254,46 +1422,54 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
         size_t control_count = probe.check_notifications ? 3 : 2;
         bool stale_target = false;
         for (size_t j = 0; j < interest_count; j++) {
-            if (!snapshots[j].target ||
-                !fdtable_file_has_open_slot(snapshots[j].target)) {
-                interests[j].revents = POLLNVAL;
+            epoll_wait_item_t *snap = epoll_snapshot_at(
+                scratch.snapshot_chunks, scratch.chunk_count, j);
+            if (!snap->target ||
+                !fdtable_file_has_open_slot(snap->target)) {
+                readiness_interest_at(&interest_vec, j)->revents = POLLNVAL;
                 stale_target = true;
             }
         }
         int wait_result = stale_target ? 1 : -EOPNOTSUPP;
         if (!stale_target && timeout_ms == 0)
-            wait_result = readiness_try_pinned(interests, interest_count,
-                                               control, control_count,
-                                               (size_t)maxevents);
+            wait_result = readiness_try_pinned_vec(&interest_vec, interest_count,
+                                                   control, control_count,
+                                                   (size_t)maxevents);
         if (wait_result == -EOPNOTSUPP)
-            wait_result = readiness_wait_once(interests, interest_count,
-                                              control, control_count,
-                                              (size_t)maxevents, deadline,
-                                              has_timeout);
+            wait_result = readiness_wait_chunked(&interest_vec, interest_count,
+                                                 control, control_count,
+                                                 (size_t)maxevents, deadline,
+                                                 has_timeout);
 
         bool pruned = false;
         lock_flags = spin_lock_irqsave(&ep->lock);
         if (ep->change_seq != probe.sequence || ep->delivery_seq != delivery) {
             spin_unlock_irqrestore(&ep->lock, lock_flags);
-            for (size_t j = 0; j < interest_count; j++)
-                if (snapshots[j].target)
-                    vfs_put_file(snapshots[j].target);
+            for (size_t j = 0; j < interest_count; j++) {
+                epoll_wait_item_t *snap = epoll_snapshot_at(
+                    scratch.snapshot_chunks, scratch.chunk_count, j);
+                if (snap->target)
+                    vfs_put_file(snap->target);
+            }
             continue;
         }
         for (size_t j = 0; j < interest_count; j++) {
-            epoll_wait_item_t *snapshot = &snapshots[j];
+            epoll_wait_item_t *snapshot = epoll_snapshot_at(
+                scratch.snapshot_chunks, scratch.chunk_count, j);
+            readiness_interest_t *intr = readiness_interest_at(
+                &interest_vec, j);
             epoll_item_t *item = &ep->items[snapshot->index];
             if (!item->registered || item->fd != snapshot->fd ||
                 item->identity != snapshot->identity)
                 continue;
             /* Retried polls have not returned their events to the caller. */
-            if (wait_result >= 0 && !(interests[j].revents & POLLNVAL))
+            if (wait_result >= 0 && !(intr->revents & POLLNVAL))
                 epoll_commit_delivery(ep, snapshot->index, &snapshot->state);
 #ifdef CONFIG_EVENTPOLL_STATE_RUST
             bool removed = a20_eventpoll_commit_rust(
                 ep->items, &ep->count, ep->capacity,
                 (size_t)snapshot->index, snapshot->fd, snapshot->identity,
-                NULL, (interests[j].revents & POLLNVAL) != 0);
+                NULL, (intr->revents & POLLNVAL) != 0);
             pruned |= removed;
             if (removed) {
                 epoll_watch_remove(ep, snapshot->index);
@@ -1303,7 +1479,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
                 snapshot->pruned = 1;
             }
 #else
-            if (interests[j].revents & POLLNVAL) {
+            if (intr->revents & POLLNVAL) {
                 item->registered = 0;
                 item->fd = -1;
                 item->identity = 0;
@@ -1321,11 +1497,13 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             epoll_change_locked(ep);
         spin_unlock_irqrestore(&ep->lock, lock_flags);
         for (size_t j = 0; j < interest_count; j++) {
-            if (!snapshots[j].target)
+            epoll_wait_item_t *snapshot = epoll_snapshot_at(
+                scratch.snapshot_chunks, scratch.chunk_count, j);
+            if (!snapshot->target)
                 continue;
-            vfs_put_file(snapshots[j].target); /* snapshot reference */
-            if (snapshots[j].pruned)
-                vfs_put_file(snapshots[j].target); /* registration reference */
+            vfs_put_file(snapshot->target); /* snapshot reference */
+            if (snapshot->pruned)
+                vfs_put_file(snapshot->target); /* registration reference */
         }
         if (pruned)
             epoll_wake_changed(ep);
@@ -1343,13 +1521,15 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
 
         int n = 0;
         for (size_t j = 0; j < interest_count && n < maxevents; j++) {
-            readiness_interest_t *interest = &interests[j];
+            readiness_interest_t *interest = readiness_interest_at(
+                &interest_vec, j);
             if (!interest->revents)
                 continue;
             if (interest->revents & POLLNVAL)
                 continue;
-            epoll_wait_item_t *snapshot =
-                &snapshots[(size_t)interest->cookie];
+            epoll_wait_item_t *snapshot = epoll_snapshot_at(
+                scratch.snapshot_chunks, scratch.chunk_count,
+                (size_t)interest->cookie);
             struct eventpoll_event out_ev;
             out_ev.events = poll_events_to_epoll(interest->revents,
                                                   snapshot->ev.events);
@@ -1371,10 +1551,7 @@ int eventpoll_wait(int epfd, struct eventpoll_event *out_events,
             signal_task_restore_mask(t, saved_blocked);
     }
 
-    if (interests != small_interests) {
-        kfree(interests);
-        kfree(snapshots);
-    }
+    epoll_scratch_free(&scratch);
     epoll_put_ref(ep_vf);
     return total_ready;
 }

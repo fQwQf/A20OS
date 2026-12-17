@@ -35,7 +35,9 @@
 #define SNDRV_PCM_IOCTL_DROP         0x00004143
 #define SNDRV_PCM_IOCTL_DRAIN        0x00004144
 #define SNDRV_PCM_IOCTL_PAUSE        0x40044145
+#define SNDRV_PCM_IOCTL_REWIND       0x40084146
 #define SNDRV_PCM_IOCTL_XRUN         0x00004148
+#define SNDRV_PCM_IOCTL_FORWARD      0x40084149
 #define SNDRV_PCM_IOCTL_WRITEI_FRAMES 0x40184150
 #define SNDRV_PCM_IOCTL_READI_FRAMES 0x80184151
 
@@ -52,6 +54,24 @@
 #define SNDRV_CTL_IOCTL_PCM_NEXT_DEVICE 0x80045530
 #define SNDRV_CTL_IOCTL_PCM_INFO     0xc1205531
 #define SNDRV_CTL_IOCTL_PCM_PREFER_SUBDEVICE 0x40045532
+
+/* ALSA timer ioctls (/dev/snd/timer, Linux 64-bit UAPI sound/asound.h). */
+#define SNDRV_TIMER_VERSION          0x00020007
+#define SNDRV_TIMER_IOCTL_PVERSION   0x80045400
+#define SNDRV_TIMER_IOCTL_TREAD_OLD  0x40045402
+#define SNDRV_TIMER_IOCTL_TREAD64    0x400454a4
+#define SNDRV_TIMER_IOCTL_SELECT     0x40345410
+#define SNDRV_TIMER_IOCTL_INFO       0x80e85411
+#define SNDRV_TIMER_IOCTL_PARAMS     0x40505412
+#define SNDRV_TIMER_IOCTL_STATUS     0x80605414
+#define SNDRV_TIMER_IOCTL_STATUS_OLD 0x40605414
+#define SNDRV_TIMER_IOCTL_START_OLD  0x00005420
+#define SNDRV_TIMER_IOCTL_STOP_OLD   0x00005421
+#define SNDRV_TIMER_IOCTL_CONTINUE_OLD 0x00005422
+#define SNDRV_TIMER_IOCTL_START      0x000054a0
+#define SNDRV_TIMER_IOCTL_STOP       0x000054a1
+#define SNDRV_TIMER_IOCTL_CONTINUE   0x000054a2
+#define SNDRV_TIMER_IOCTL_PAUSE      0x000054a3
 
 struct class_device;
 
@@ -72,5 +92,10 @@ int alsa_control_create_file(unsigned card);
 /* vfile variants used by the /dev/snd devfs open path. */
 struct vfile *alsa_pcm_create_vfile(unsigned card, unsigned device, int playback);
 struct vfile *alsa_control_create_vfile(unsigned card);
+struct vfile *alsa_pcm_create_vfile_for_card(unsigned card, unsigned class_index,
+                                             unsigned device, int playback);
+struct vfile *alsa_control_create_vfile_for_card(unsigned card,
+                                                 unsigned class_index);
+struct vfile *alsa_timer_create_vfile(void);
 
 #endif /* _DRIVERS_AUDIO_ALSA_H */

@@ -702,6 +702,11 @@ static int mm_mremap_impl_locked(mm_struct_t *mm, vaddr_t old_addr, size_t old_s
     if (reprot >= 0 && ((reprot & ~7) ||
         ((uint32_t)reprot & ~vma->max_prot)))
         return -EACCES;
+    if (reprot >= 0 && (reprot & PROT_WRITE) && !(vma->vm_flags & VM_WRITE)) {
+        extern int a20_mprotect_file_writable(const void *vma_ptr);
+        if (!a20_mprotect_file_writable(vma))
+            return -EACCES;
+    }
     size_t extra = (old_size == 0 || (flags & MREMAP_DONTUNMAP)) ? new_len :
                    (new_len > old_len ? new_len - old_len : 0);
     task_t *cur = proc_current();

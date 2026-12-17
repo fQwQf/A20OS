@@ -23,6 +23,7 @@ pub const PR_GET_DUMPABLE: i32 = 3;
 pub const PR_SET_DUMPABLE: i32 = 4;
 pub const PR_SET_KEEPCAPS: i32 = 8;
 pub const PR_SET_NAME: i32 = 15;
+pub const PR_GET_NAME: i32 = 16;
 pub const PR_GET_SECCOMP: i32 = 21;
 pub const PR_SET_SECCOMP: i32 = 22;
 pub const PR_CAPBSET_READ: i32 = 23;
@@ -110,6 +111,7 @@ extern "C" {
     fn a20_pp_seccomp_filter(t: *mut core::ffi::c_void, addr: u64) -> i64;
     fn a20_pp_seccomp_mode(t: *mut core::ffi::c_void) -> i64;
     fn a20_pp_set_name(t: *mut core::ffi::c_void, addr: u64);
+    fn a20_pp_get_name(t: *mut core::ffi::c_void, addr: u64) -> i32;
 }
 
 /// Run one `prctl(2)` request.  Returns the syscall result.
@@ -174,6 +176,12 @@ pub unsafe extern "C" fn a20_prctl(op: u64, a1: u64, a2: u64, a3: u64, a4: u64) 
                 unsafe { a20_pp_set_name(t, a1) };
             }
             0
+        }
+        PR_GET_NAME => {
+            if t.is_null() {
+                return ESRCH;
+            }
+            unsafe { a20_pp_get_name(t, a1) as i64 }
         }
         PR_CAPBSET_READ => {
             if t.is_null() || a1 > CAP_LAST_CAP {
@@ -477,6 +485,9 @@ mod tests {
         seccomp_filter_addr: u64,
         name_addr: u64,
         name_calls: i32,
+        get_name_addr: u64,
+        get_name_calls: i32,
+        get_name_rc: i32,
     }
 
     static mut F: Fake = Fake {
@@ -484,7 +495,8 @@ mod tests {
         last_sig: 0, has_cap: 0, bounding: 0, cap_permitted: 0,
         cap_inheritable: 0, cap_ambient: 0, securebits: 0, nnps: 0, thp: 0,
         seccomp_mode: 0, seccomp_strict_calls: 0, seccomp_filter_addr: 0,
-        name_addr: 0, name_calls: 0,
+        name_addr: 0, name_calls: 0, get_name_addr: 0, get_name_calls: 0,
+        get_name_rc: 0,
     };
 
     fn fix() -> &'static mut Fake { unsafe { &mut *core::ptr::addr_of_mut!(F) } }
@@ -496,7 +508,8 @@ mod tests {
             last_sig: 0, has_cap: 0, bounding: 0, cap_permitted: 0,
             cap_inheritable: 0, cap_ambient: 0, securebits: 0, nnps: 0, thp: 0,
             seccomp_mode: 0, seccomp_strict_calls: 0, seccomp_filter_addr: 0,
-            name_addr: 0, name_calls: 0,
+            name_addr: 0, name_calls: 0, get_name_addr: 0, get_name_calls: 0,
+            get_name_rc: 0,
         };
         guard
     }
@@ -553,6 +566,11 @@ mod tests {
         fix().name_addr = a;
         fix().name_calls += 1;
     }
+    #[no_mangle] unsafe extern "C" fn a20_pp_get_name(_t: *mut core::ffi::c_void, a: u64) -> i32 {
+        fix().get_name_addr = a;
+        fix().get_name_calls += 1;
+        fix().get_name_rc
+    }
 
     #[test]
     fn dumpable_needs_an_address_space_and_is_bounded() {
@@ -593,6 +611,11 @@ mod tests {
             assert_eq!(call(PR_SET_NAME, 0x55, 0, 0, 0), 0);
             assert_eq!(fix().name_addr, 0x55);
             assert_eq!(fix().name_calls, 1);
+            assert_eq!(call(PR_GET_NAME, 0x66, 0, 0, 0), 0);
+            assert_eq!(fix().get_name_addr, 0x66);
+            assert_eq!(fix().get_name_calls, 1);
+            fix().get_name_rc = EFAULT as i32;
+            assert_eq!(call(PR_GET_NAME, 0, 0, 0, 0), EFAULT);
             assert_eq!(call(PR_CAPBSET_READ, 0, 0, 0, 0), 0, "unknown op");
             assert_eq!(call(9999, 0, 0, 0, 0), EINVAL);
         }

@@ -266,10 +266,30 @@ def cmd_resources(_args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _wine_make_args(inst: Instance, args: argparse.Namespace) -> tuple[Instance, list[str]]:
+    """Derive explicit Wine opt-in make overrides when --with-wine is passed."""
+    if not getattr(args, "with_wine", False):
+        return inst, []
+    if inst.rootfs.world != "xfce" or inst.arch not in {"x86_64", "aarch64"}:
+        raise A20Error(
+            f"--with-wine is only supported on xfce-x86_64 and xfce-aarch64 (got {inst.name})",
+            hint="run `tools/a20 run xfce-x86_64 --with-wine` or `tools/a20 run xfce-aarch64 --with-wine`",
+        )
+    user_keys = {a.split("=", 1)[0] for a in getattr(args, "make_args", []) if "=" in a}
+    extra = ["WITH_WINE=1", "GPU_3D=1", "GPU_VENUS=1"]
+    if "PKG_SIZE_MB" not in user_keys and (inst.rootfs.world_size_mb or 0) < 5120:
+        extra.append("PKG_SIZE_MB=5120")
+    if "QEMU_MEMORY" not in user_keys and inst.arch == "aarch64" and inst.machine.memory in (None, "1G", "2G"):
+        extra.append("QEMU_MEMORY=4G")
+        inst = replace(inst, machine=replace(inst.machine, memory="4G"))
+    return inst, extra
+
+
 def cmd_build(args: argparse.Namespace) -> None:
     inst = _load(args.instance)
+    inst, wine_args = _wine_make_args(inst, args)
     _gate_resources(inst, args, guest=False)
-    build_instance(inst, list(args.make_args), args.dry_run)
+    build_instance(inst, [*wine_args, *args.make_args], args.dry_run)
 
 
 def cmd_prepare(args: argparse.Namespace) -> None:
@@ -283,6 +303,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 
 def cmd_run(args: argparse.Namespace) -> None:
     inst = _load(args.instance)
+    inst, wine_args = _wine_make_args(inst, args)
+    make_args = [*wine_args, *args.make_args]
     if inst.machine.vm_manager and not args.name:
         raise A20Error("machine.vm_manager requires a named host (--name)")
     if args.detach and not args.name:
@@ -296,16 +318,16 @@ def cmd_run(args: argparse.Namespace) -> None:
         _gate_qemu(inst, "run")
         return start(inst, args.name, detach=args.detach,
                      no_build=args.no_build, dry_run=args.dry_run,
-                     make_args=list(args.make_args))
+                     make_args=make_args)
     if inst.arch == "armv7m":
         if not inst.stm32.qemu:
             raise A20Error(
                 f"{inst.source}: armv7m has no generic QEMU path",
                 hint="set [stm32] qemu = true to run on the stm32vldiscovery machine")
         _gate_resources(inst, args)
-        build_instance(inst, list(args.make_args), args.dry_run)
+        build_instance(inst, make_args, args.dry_run)
         exec_make(inst, "run-stm32f103-qemu-impl",
-                 list(args.make_args), args.dry_run)
+                 make_args, args.dry_run)
         return
     _check_runnable(inst, "run")
     _gate_resources(inst, args)
@@ -317,10 +339,10 @@ def cmd_run(args: argparse.Namespace) -> None:
     if inst.rootfs.world is not None:
         # apk world images boot as the second disk; init chroots into them.
         target = "run-world-dev" if getattr(args, "dev", False) else "run-world-auto"
-        exec_make(inst, target, [*args.make_args, f"DEV_WORLD_GUI={int(bool(inst.gui.enabled))}"],
+        exec_make(inst, target, [*make_args, f"DEV_WORLD_GUI={int(bool(inst.gui.enabled))}"],
                   args.dry_run)
         return
-    exec_make(inst, "_run_impl", list(args.make_args), args.dry_run)
+    exec_make(inst, "_run_impl", make_args, args.dry_run)
 
 
 def cmd_debug(args: argparse.Namespace) -> None:
@@ -774,7 +796,9 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_show_vars(args: argparse.Namespace) -> int:
-    for var in derive_make_vars(_load(args.instance)):
+    inst = _load(args.instance)
+    inst, wine_args = _wine_make_args(inst, args)
+    for var in [*derive_make_vars(inst), *wine_args]:
         print(var)
     return EXIT_OK
 
@@ -1155,12 +1179,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ledger.add_argument("--out", metavar="FILE", help="write to FILE instead of stdout")
     add_instance_cmd("show", "show what an instance needs and supports",
                    with_make_args=False)
-    add_instance_cmd("show-vars", "print derived make variables", with_make_args=False)
+    p_sv = add_instance_cmd("show-vars", "print derived make variables", with_make_args=False)
+    p_sv.add_argument("--with-wine", action="store_true",
+                      help="include optional Wine + Mesa Venus + DXVK (+ FEX on aarch64) overrides for XFCE")
     add_instance_cmd("trim", "show the kernel trim plan the instance builds with",
                    with_make_args=False)
-    add_instance_cmd("build", "build the instance image", with_make_args=True)
+    p_bld = add_instance_cmd("build", "build the instance image", with_make_args=True)
+    p_bld.add_argument("--with-wine", action="store_true",
+                       help="include optional Wine + Mesa Venus + DXVK (+ FEX on aarch64) in XFCE image")
     add_instance_cmd("prepare", "prepare the board's pinned boot firmware", with_make_args=True)
     prun = add_instance_cmd("run", "build and boot the instance in QEMU", with_make_args=True)
+    prun.add_argument("--with-wine", action="store_true",
+                      help="enable optional Wine + Mesa Venus + DXVK (+ FEX on aarch64) in the XFCE desktop")
     prun.add_argument("--dev", action="store_true", help="explicitly request an ephemeral world run (the default with the base cache)")
     prun.add_argument("--name", help="create a named runtime with private writable disks")
     prun.add_argument("--detach", action="store_true", help="leave the named runtime running")

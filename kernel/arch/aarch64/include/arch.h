@@ -5,6 +5,9 @@
 
 #define ARCH_HAS_VDSO 1
 
+uint64_t aarch64_elf_hwcap(void);
+#define ARCH_ELF_HWCAP() aarch64_elf_hwcap()
+
 #include "platform.h"
 #include "console.h"
 #include "cpu.h"

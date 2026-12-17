@@ -231,26 +231,8 @@ int64_t sys_sigaltstack(void *ss, void *old_ss) {
     if (!t || !t->signals) return -EINVAL;
     signal_state_t *signal_state = (signal_state_t *)t->signals;
 
-    /* Return current alt-stack info if requested */
-    if (old_ss) {
-        arch_sigaltstack_t cur;
-        memset(&cur, 0, sizeof(cur));
-        uint64_t flags = spin_lock_irqsave(&signal_state->lock);
-        cur.ss_sp    = t->sigaltstack.ss_sp;
-        cur.ss_size  = t->sigaltstack.ss_size;
-        cur.ss_flags = t->sigaltstack.ss_flags;
-        spin_unlock_irqrestore(&signal_state->lock, flags);
-        if (cur.ss_flags & SS_DISABLE)
-            cur.ss_flags = SS_DISABLE;
-        else
-            cur.ss_flags = 0;
-        if (copy_to_user(old_ss, &cur, sizeof(cur)) < 0)
-            return -EFAULT;
-    }
-
-    /* Set new alt-stack if requested */
+    arch_sigaltstack_t new_ss;
     if (ss) {
-        arch_sigaltstack_t new_ss;
         if (copy_from_user(&new_ss, ss, sizeof(new_ss)) < 0)
             return -EFAULT;
         int altstack_err =
@@ -258,17 +240,38 @@ int64_t sys_sigaltstack(void *ss, void *old_ss) {
                                          MINSIGSTKSZ);
         if (altstack_err < 0)
             return altstack_err;
-        uint64_t flags = spin_lock_irqsave(&signal_state->lock);
+    }
+
+    uint64_t user_sp = t->trap_ctx ? (uint64_t)TRAP_CTX_SP(t->trap_ctx) : 0;
+
+    arch_sigaltstack_t cur;
+    memset(&cur, 0, sizeof(cur));
+    uint64_t flags = spin_lock_irqsave(&signal_state->lock);
+    int on_stack = signal_on_altstack(t, user_sp);
+    if (ss && on_stack) {
+        spin_unlock_irqrestore(&signal_state->lock, flags);
+        return -EPERM;
+    }
+    cur.ss_sp    = t->sigaltstack.ss_sp;
+    cur.ss_size  = t->sigaltstack.ss_size;
+    if (t->sigaltstack.ss_flags & SS_DISABLE)
+        cur.ss_flags = SS_DISABLE;
+    else
+        cur.ss_flags = on_stack ? SS_ONSTACK : 0;
+    spin_unlock_irqrestore(&signal_state->lock, flags);
+
+    if (old_ss) {
+        if (copy_to_user(old_ss, &cur, sizeof(cur)) < 0)
+            return -EFAULT;
+    }
+
+    if (ss) {
+        flags = spin_lock_irqsave(&signal_state->lock);
         if (new_ss.ss_flags & SS_DISABLE) {
             t->sigaltstack.ss_sp    = 0;
             t->sigaltstack.ss_size  = 0;
             t->sigaltstack.ss_flags = SS_DISABLE;
         } else {
-            if (new_ss.ss_size < MINSIGSTKSZ)
-            {
-                spin_unlock_irqrestore(&signal_state->lock, flags);
-                return -ENOMEM;
-            }
             t->sigaltstack.ss_sp    = new_ss.ss_sp;
             t->sigaltstack.ss_size  = new_ss.ss_size;
             t->sigaltstack.ss_flags = 0;

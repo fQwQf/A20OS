@@ -32,9 +32,25 @@ PKG_IMAGE_DIR ?= build/images
 # 在发布的仓库里可用。只想要其中一个时覆盖本变量即可。
 PKG_RECIPES   ?= a20-base a20-min a20-auth a20-corpus-tools $(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(PC_WORLD_STORE)),,a20-drivers) a20-kernel
 PKG_WORLD     ?= base
+PKG_WORLD_ADDONS ?=
+WITH_WINE     ?= 0
 PKG_SIZE_MB_DEFAULT ?= 512
 PKG_SIZE_MB   ?= $(PKG_SIZE_MB_DEFAULT)
 PKG_ALPINE    ?= 1
+
+# 可选：在标准 XFCE 桌面中显式启用 Wine + Mesa Venus + DXVK（以及 aarch64 FEX-Emu）。
+# 默认关闭（WITH_WINE=0），不影响默认 XFCE 镜像与缓存键。
+ifeq ($(WITH_WINE),1)
+ifeq ($(filter x86_64 aarch64,$(PKG_ARCH)),)
+$(error WITH_WINE=1 only supports PKG_ARCH=x86_64 or aarch64 (got PKG_ARCH=$(PKG_ARCH)))
+endif
+ifneq ($(PKG_WORLD),xfce)
+$(error WITH_WINE=1 only supports PKG_WORLD=xfce (got PKG_WORLD=$(PKG_WORLD)))
+endif
+PKG_RECIPES += a20-wine a20-mesa-venus a20-dxvk $(if $(filter aarch64,$(PKG_ARCH)),a20-fex-wine)
+PKG_WORLD_ADDONS += packages/world/addons/wine.list
+PKG_WINE_DEPS := wine-artifacts
+endif
 
 # 服务器 world 的远程入口：镜像里没有密码（密码一旦烤进镜像就等于永久泄露），
 # 只能烤公钥。调用方给出自己的公钥路径，空格分隔多个；为空则镜像不带任何
@@ -45,7 +61,7 @@ SSH_PUBKEY    ?=
 # 桌面 world（xfce 等）解包后 >1 GiB，通用默认 512 MiB 装不下（mkfs.ext4 会以
 # "Could not allocate block in ext2 filesystem" 失败，看起来像磁盘满）。只要调用方
 # 没显式给出大小，桌面 world 就提升到 PKG_SIZE_MB_GUI；非桌面 world 仍用默认值。
-PKG_SIZE_MB_GUI   ?= 4096
+PKG_SIZE_MB_GUI   ?= $(if $(filter 1,$(WITH_WINE)),5120,4096)
 PKG_WORLD_GUI     ?= xfce
 PKG_SIZE_MB_WORLD := $(if $(filter $(PKG_SIZE_MB_DEFAULT),$(PKG_SIZE_MB)),$(if $(filter $(PKG_WORLD_GUI),$(PKG_WORLD)),$(PKG_SIZE_MB_GUI),$(PKG_SIZE_MB)),$(PKG_SIZE_MB))
 
@@ -74,7 +90,13 @@ GUI_MEDIA          ?= $(if $(filter $(PKG_WORLD_GUI),$(PKG_WORLD)),$(GUI_MEDIA_A
 GUI_MEDIA_DIR      ?= /usr/share/a20-media
 GUI_MEDIA_OVERLAY  := build/overlay-media/$(PKG_WORLD)-$(PKG_ARCH)
 
-.PHONY: pkg-key pkgs pkgs-check pkg-repo image-world run-world run-world-gui
+.PHONY: pkg-key pkgs pkgs-check pkg-repo image-world run-world run-world-gui wine-artifacts
+
+wine-artifacts:
+	$(PYTHON) tools/packaging/build_mesa_venus.py --arch "$(PKG_ARCH)"
+	$(PYTHON) tools/packaging/fetch_dxvk.py --arch "$(PKG_ARCH)"
+	$(PYTHON) tools/packaging/build_wine.py --arch "$(PKG_ARCH)" --mode $(if $(filter aarch64,$(PKG_ARCH)),arm64ec,wow64)
+	$(if $(filter aarch64,$(PKG_ARCH)),$(PYTHON) tools/packaging/fetch_fex.py --arch aarch64)
 
 # 本地开发签名密钥：不入库，仅用于本机/CI 内的签名验证闭环。
 # 正式发布密钥由 CI secret 注入（见 docs/zh/packaging/repository.md）。
@@ -101,7 +123,7 @@ pkgs-check:
 #   导致干净树上 `make pkg-repo` 复制空目录并让 mka20repo.sh 直接失败。
 # a20-auth packages Native sessiond/worker/exec, so the Native build stamp is
 # part of the store build (not only the kernel/user stamps).
-pkgs: $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(KERNEL_ELF) $(if $(PKG_SIGN_KEY),pkg-key,)
+pkgs: $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(KERNEL_ELF) $(PKG_WINE_DEPS) $(if $(PKG_SIGN_KEY),pkg-key,)
 pkgs:
 	$(PYTHON) tools/pkg.py pkgs  \
 	--recipes "$(PKG_RECIPES)" --arch "$(PKG_ARCH)" --variant "$(PKG_VARIANT)" \
@@ -145,16 +167,17 @@ WORLD_IMAGE_ARGS = --media "$(GUI_MEDIA)" --media-dir "$(GUI_MEDIA_DIR)" --media
 	--repo-dir "$(PKG_REPO_DIR)" --image-dir "$(PKG_IMAGE_DIR)" \
 	--keys-dir "$(PKG_KEYS_DIR)" --sign-key "$(PKG_SIGN_KEY)" \
 	--key-name "$(PKG_KEY_NAME)" --world "$(PKG_WORLD)" \
+	--world-addon "$(PKG_WORLD_ADDONS)" \
 	--size-mb "$(PKG_SIZE_MB_WORLD)" --alpine "$(PKG_ALPINE)" \
 	--ssh-pubkey "$(SSH_PUBKEY)" \
 	$(if $(or $(filter embedded,$(DRIVER_DEPLOYMENT)),$(SURFACE_RUNTIME_MODULES),$(PC_WORLD_STORE)),--embedded-drivers) \
 	--drivers "$(if $(PC_WORLD_STORE),,$(WORLD_DRIVER_PACKAGES))"
 
 WORLD_CACHE ?= $(if $(filter build/images,$(PKG_IMAGE_DIR)),1,0)
-WORLD_CACHE_MAX_MIB ?= 8192
+WORLD_CACHE_MAX_MIB ?= $(if $(filter 1,$(WITH_WINE)),12288,8192)
 WORLD_CACHE_MAX_IMAGES ?= 2
 WORLD_CACHE_ARGS = --cache-max-mib "$(WORLD_CACHE_MAX_MIB)" --cache-max-images "$(WORLD_CACHE_MAX_IMAGES)"
-WORLD_BOARD_DEPS = $(if $(or $(SURFACE_RUNTIME_MODULES),$(PC_WORLD_STORE)),$(WORLD_DRIVER_PACKAGES)) $(RTW89_STATION_PACKAGE)
+WORLD_BOARD_DEPS = $(if $(or $(SURFACE_RUNTIME_MODULES),$(PC_WORLD_STORE)),$(WORLD_DRIVER_PACKAGES)) $(RTW89_STATION_PACKAGE) $(PKG_WINE_DEPS)
 .PHONY: world-for-boot
 ifeq ($(WORLD_CACHE),1)
 # The public image-world target also delivers a freshly indexed package repo.
@@ -200,9 +223,9 @@ dev-uefi package-uefi: $(DEV_EFI) $(DEV_FAT_ROOT) $(if $(DEV_FAT_ROOT),$(BUILD_D
 		$(if $(DEV_EXTERNAL_WORLD),--with-world $(if $(filter 1,$(PREBUILT_WORLD)),--prebuilt "$(WORLD_IMAGE)")) \
 		$(foreach f,$(DEV_EXTRA_INPUTS),--data-input "$(f)") $(if $(and $(DEV_EXTERNAL_WORLD),$(DEV_WORLD_FINISH)),-- $(DEV_WORLD_FINISH))
 
-WORLD_GUI_FLAGS = $(patsubst -m $(QEMU_MEMORY),-m $(QEMU_MEMORY_WORLD),$(QEMU_GUI_FLAGS_NO_SDCARD))
+WORLD_GUI_FLAGS = $(subst size=$(QEMU_MEMORY)$(comma)share=on,size=$(QEMU_MEMORY_WORLD)$(comma)share=on,$(patsubst -m $(QEMU_MEMORY),-m $(QEMU_MEMORY_WORLD),$(QEMU_GUI_FLAGS_NO_SDCARD)))
 ifeq ($(PKG_WORLD):$(WORLD_CACHE):$(PC_WORLD_STORE),xfce:1:)
-run-world-gui: $(KERNEL_ELF) $(FAT32_IMG) $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(if $(SURFACE_RUNTIME_MODULES),$(WORLD_DRIVER_PACKAGES)) $(RTW89_STATION_PACKAGE)
+run-world-gui: $(KERNEL_ELF) $(FAT32_IMG) $(USER_BUILD_STAMP) $(NATIVE_BUILD_STAMP) $(PKG_WINE_DEPS) $(if $(SURFACE_RUNTIME_MODULES),$(WORLD_DRIVER_PACKAGES)) $(RTW89_STATION_PACKAGE)
 	$(PYTHON) tools/pkg.py cached-run $(WORLD_IMAGE_ARGS) \
 		$(WORLD_CACHE_ARGS) -- \
 		$(QEMU) $(patsubst %$(comma)id=x0,%$(comma)id=x0$(comma)snapshot=on,$(WORLD_GUI_FLAGS)) \

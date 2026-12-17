@@ -16,6 +16,8 @@ _Static_assert(__builtin_offsetof(net_msg_t, len) == sizeof(void *),
 _Static_assert(__builtin_offsetof(net_msg_t, off) ==
                sizeof(void *) + sizeof(size_t),
                "Rust socket queue ABI: net_msg.off offset mismatch");
+_Static_assert(sizeof(net_msg_t) < 2048,
+               "net_msg_t must stay within SLAB_MAX_OBJ");
 #ifdef CONFIG_LINUX_SCM_RIGHTS_RUST
 #include "abi/linux/scm_rights.h"
 #endif
@@ -544,15 +546,169 @@ int net_enqueue_msg_blocking(net_socket_t *s, net_socket_t *dst, const void *buf
     }
 }
 
+int net_unix_enqueue_blocking(net_socket_t *s, net_socket_t *dst,
+                              const void *buf, size_t len,
+                              const void *addr, size_t addrlen,
+                              vfile_t **files, int nfiles,
+                              int dontwait, uint64_t timeout_ticks,
+                              int have_dgram_addr)
+{
+    uint64_t start = timer_get_ticks();
+    uint64_t deadline = 0;
+    if (timeout_ticks) {
+        deadline = timeout_ticks > UINT64_MAX - start
+                       ? UINT64_MAX
+                       : start + timeout_ticks;
+    }
+    for (;;) {
+        proc_wake_q_t wake_q;
+        proc_wake_q_init(&wake_q);
+        net_sock_pair_t pair = net_sock_lock2(s, dst);
+        if (!net_socket_is_live(s) || s->shut_wr) {
+            net_sock_unlock2(pair);
+            return -EPIPE;
+        }
+        if (dst->closed) {
+            int err = (s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET)
+                          ? -EPIPE
+                          : (have_dgram_addr ? -ECONNREFUSED : -EDESTADDRREQ);
+            net_sock_unlock2(pair);
+            return err;
+        }
+        if (dst->shut_rd) {
+            net_sock_unlock2(pair);
+            return -EPIPE;
+        }
+        if ((s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET) &&
+            (s->peer_closed || (s->connected && s->peer != dst))) {
+            net_sock_unlock2(pair);
+            return -EPIPE;
+        }
+        int r = net_enqueue_msg_locked_fds(dst, buf, len, addr, addrlen,
+                                           files, nfiles);
+        if (r != -EAGAIN || dontwait) {
+            bool drain_read = false;
+            if (r >= 0) {
+                net_event_notify(dst, A20_EVENT_READABLE, 0, 0);
+                drain_read = net_wait_queue_collect_all_locked(
+                    &dst->read_waitq, PROC_WAKE_EVENT, &wake_q);
+            }
+            net_sock_unlock2(pair);
+            if (r >= 0) {
+                (void)proc_wake_q_flush(&wake_q);
+                if (drain_read)
+                    (void)wait_queue_wake_all(&dst->read_waitq, 0,
+                                              PROC_WAKE_EVENT);
+                a20_net_unix_notify_async(dst);
+            }
+            return r;
+        }
+        task_t *cur = proc_current();
+        if (!cur) {
+            net_sock_unlock2(pair);
+            return -EAGAIN;
+        }
+        if (net_task_has_unblocked_signal(cur)) {
+            net_sock_unlock2(pair);
+            return -ERESTARTSYS;
+        }
+        if (timeout_ticks && (int64_t)(timer_get_ticks() - deadline) >= 0) {
+            net_sock_unlock2(pair);
+            return -EAGAIN;
+        }
+        net_sock_unlock2(pair);
+
+        proc_wait_token_t token =
+            proc_park_prepare(PROC_WAIT_INTERRUPTIBLE, deadline);
+        if (!token.task)
+            return -EAGAIN;
+
+        wait_queue_entry_t entry = {0};
+        pair = net_sock_lock2(s, dst);
+        if (!net_socket_is_live(s) || s->shut_wr) {
+            net_sock_unlock2(pair);
+            (void)proc_park_cancel(token);
+            proc_park_finish(token);
+            return -EPIPE;
+        }
+        if (dst->closed) {
+            int err = (s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET)
+                          ? -EPIPE
+                          : (have_dgram_addr ? -ECONNREFUSED : -EDESTADDRREQ);
+            net_sock_unlock2(pair);
+            (void)proc_park_cancel(token);
+            proc_park_finish(token);
+            return err;
+        }
+        if (dst->shut_rd) {
+            net_sock_unlock2(pair);
+            (void)proc_park_cancel(token);
+            proc_park_finish(token);
+            return -EPIPE;
+        }
+        if ((s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET) &&
+            (s->peer_closed || (s->connected && s->peer != dst))) {
+            net_sock_unlock2(pair);
+            (void)proc_park_cancel(token);
+            proc_park_finish(token);
+            return -EPIPE;
+        }
+        r = net_enqueue_msg_locked_fds(dst, buf, len, addr, addrlen,
+                                       files, nfiles);
+        if (r != -EAGAIN) {
+            bool drain_read = false;
+            if (r >= 0) {
+                net_event_notify(dst, A20_EVENT_READABLE, 0, 0);
+                drain_read = net_wait_queue_collect_all_locked(
+                    &dst->read_waitq, PROC_WAKE_EVENT, &wake_q);
+            }
+            net_sock_unlock2(pair);
+            (void)proc_park_cancel(token);
+            proc_park_finish(token);
+            if (r >= 0) {
+                (void)proc_wake_q_flush(&wake_q);
+                if (drain_read)
+                    (void)wait_queue_wake_all(&dst->read_waitq, 0,
+                                              PROC_WAKE_EVENT);
+                a20_net_unix_notify_async(dst);
+            }
+            return r;
+        }
+        if (net_task_has_unblocked_signal(cur)) {
+            net_sock_unlock2(pair);
+            (void)proc_park_cancel(token);
+            proc_park_finish(token);
+            return -ERESTARTSYS;
+        }
+        bool linked = wait_queue_link(&dst->write_waitq, &entry, token, 0);
+        net_sock_unlock2(pair);
+        proc_wake_reason_t reason;
+        if (linked)
+            reason = proc_park_commit(token);
+        else {
+            (void)proc_park_cancel(token);
+            reason = PROC_WAKE_CANCEL;
+        }
+        wait_queue_unlink(&dst->write_waitq, &entry);
+        proc_park_finish(token);
+        if (proc_wake_reason_is_task_interrupt(reason) ||
+            net_task_has_unblocked_signal(cur))
+            return -ERESTARTSYS;
+        if (reason == PROC_WAKE_TIMEOUT)
+            return -EAGAIN;
+    }
+}
+
 int net_dequeue_msg_locked_meta(net_socket_t *s, void *buf, size_t len,
                                 void *addr, size_t *addrlen,
                                 net_recv_meta_t *meta)
 {
     if (!s->rx_head) {
-        if (s->closed || s->peer_closed || s->shut_rd)
+        if (s->closed || s->peer_closed || s->peer_shut_wr || s->shut_rd)
             return 0;
         return -EAGAIN;
     }
+    size_t orig_avail = s->rx_head->len - s->rx_head->off;
 #ifdef CONFIG_NET_SOCKET_QUEUE_RUST
     net_msg_t *m = NULL;
     net_msg_t *detached = NULL;
@@ -589,6 +745,8 @@ int net_dequeue_msg_locked_meta(net_socket_t *s, void *buf, size_t len,
         meta->cred_pid = m->cred_pid;
         meta->cred_uid = m->cred_uid;
         meta->cred_gid = m->cred_gid;
+        if (s->type != SOCK_STREAM && orig_avail > n)
+            meta->msg_trunc = 1;
         /* SCM_RIGHTS fds attach to the first byte of the message: they
          * are delivered exactly once, with the first dequeue.  Appends to
          * any fds already collected from earlier messages in the same

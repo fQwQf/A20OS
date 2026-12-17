@@ -54,6 +54,46 @@ typedef struct readiness_link {
 #define READINESS_INLINE_LINKS 0
 #endif
 
+/* Chunk sizes keep every allocation <= 64 KiB (buddy order <= 4), avoiding
+ * MAX_ORDER (8 MiB) contiguous allocation failures at 65K–131K items. */
+#define READINESS_SLOT_CHUNK_SHIFT 8 /* 256 * 152 B = 38,912 B */
+#define READINESS_SLOT_CHUNK_SIZE  (1u << READINESS_SLOT_CHUNK_SHIFT)
+#define READINESS_SLOT_CHUNK_MASK  (READINESS_SLOT_CHUNK_SIZE - 1u)
+
+#define READINESS_LINK_CHUNK_SHIFT 9 /* 512 * 80 B = 40,960 B */
+#define READINESS_LINK_CHUNK_SIZE  (1u << READINESS_LINK_CHUNK_SHIFT)
+#define READINESS_LINK_CHUNK_MASK  (READINESS_LINK_CHUNK_SIZE - 1u)
+
+typedef struct readiness_slot_vec {
+    readiness_slot_t *inline_ptr;
+    readiness_slot_t **chunks;
+    size_t chunk_count;
+} readiness_slot_vec_t;
+
+typedef struct readiness_link_vec {
+    readiness_link_t *inline_ptr;
+    readiness_link_t **chunks;
+    size_t chunk_count;
+} readiness_link_vec_t;
+
+static inline readiness_slot_t *
+readiness_slot_at(const readiness_slot_vec_t *vec, size_t idx)
+{
+    if (vec->inline_ptr)
+        return &vec->inline_ptr[idx];
+    return &vec->chunks[idx >> READINESS_SLOT_CHUNK_SHIFT]
+                       [idx & READINESS_SLOT_CHUNK_MASK];
+}
+
+static inline readiness_link_t *
+readiness_link_at(const readiness_link_vec_t *vec, size_t idx)
+{
+    if (vec->inline_ptr)
+        return &vec->inline_ptr[idx];
+    return &vec->chunks[idx >> READINESS_LINK_CHUNK_SHIFT]
+                       [idx & READINESS_LINK_CHUNK_MASK];
+}
+
 void readiness_state_init(readiness_state_t *state, uint32_t mode)
 {
     if (!state)
@@ -131,14 +171,21 @@ static bool readiness_collect_sources(readiness_slot_t *slot,
     return stable;
 }
 
-static bool readiness_sources_changed(const readiness_slot_t *slots,
-                                      size_t count)
+static bool readiness_slot_sources_changed(const readiness_slot_t *slot)
+{
+    for (size_t j = 0; j < slot->source_count; j++)
+        if (slot->source_generations[j] !=
+            wait_queue_generation(slot->sources[j].queue))
+            return true;
+    return false;
+}
+
+static bool readiness_sources_changed_vec(const readiness_slot_vec_t *slots,
+                                          size_t count)
 {
     for (size_t i = 0; i < count; i++) {
-        for (size_t j = 0; j < slots[i].source_count; j++)
-            if (slots[i].source_generations[j] !=
-                wait_queue_generation(slots[i].sources[j].queue))
-                return true;
+        if (readiness_slot_sources_changed(readiness_slot_at(slots, i)))
+            return true;
     }
     return false;
 }
@@ -200,9 +247,38 @@ int readiness_sample_pinned(vfile_t *file, short events, bool edge,
         return READINESS_RETRY;
     *ready = readiness_raw(file, events);
     *generation = edge ? readiness_slot_generation(&slot) : 0;
-    if (edge && readiness_sources_changed(&slot, 1))
+    if (edge && readiness_slot_sources_changed(&slot))
         return READINESS_RETRY;
     return 0;
+}
+
+static bool readiness_scan_one(readiness_interest_t *item,
+                               readiness_slot_t *slot,
+                               bool limit_reached)
+{
+    item->revents = 0;
+    if (limit_reached)
+        return false;
+    if (item->fd < 0 && !(item->flags & READINESS_F_GLOBAL_FD))
+        return false;
+    bool track_generation = readiness_uses_generation(item);
+    if (!slot->file ||
+        (!(item->flags & READINESS_F_GLOBAL_FD) &&
+         !fdtable_current_matches_file(item->fd, slot->file,
+                                       slot->identity)) ||
+        (item->expected_identity &&
+         item->expected_identity != slot->identity)) {
+        item->revents = readiness_interest_filter(
+            item, POLLNVAL,
+            track_generation && slot->file ? readiness_slot_generation(slot) : 0,
+            false);
+        return item->revents != 0;
+    }
+
+    short raw = readiness_raw(slot->file, item->events);
+    item->revents = readiness_interest_filter(
+        item, raw, track_generation ? readiness_slot_generation(slot) : 0, true);
+    return item->revents != 0;
 }
 
 static int readiness_scan(readiness_interest_t *items,
@@ -211,33 +287,27 @@ static int readiness_scan(readiness_interest_t *items,
 {
     int ready = 0;
     for (size_t i = 0; i < count; i++) {
-        readiness_interest_t *item = &items[i];
-        readiness_slot_t *slot = &slots[i];
-        item->revents = 0;
-        if (max_ready && (size_t)ready >= max_ready)
-            continue;
-        if (item->fd < 0 && !(item->flags & READINESS_F_GLOBAL_FD))
-            continue;
-        bool track_generation = readiness_uses_generation(item);
-        if (!slot->file ||
-            (!(item->flags & READINESS_F_GLOBAL_FD) &&
-             !fdtable_current_matches_file(item->fd, slot->file,
-                                           slot->identity)) ||
-            (item->expected_identity &&
-             item->expected_identity != slot->identity)) {
-            item->revents = readiness_interest_filter(
-                item, POLLNVAL,
-                track_generation && slot->file ? readiness_slot_generation(slot) : 0,
-                false);
-            if (item->revents)
-                ready++;
-            continue;
-        }
+        if (readiness_scan_one(&items[i], &slots[i],
+                               max_ready && (size_t)ready >= max_ready))
+            ready++;
+    }
+    return ready;
+}
 
-        short raw = readiness_raw(slot->file, item->events);
-        item->revents = readiness_interest_filter(
-            item, raw, track_generation ? readiness_slot_generation(slot) : 0, true);
-        if (item->revents)
+static int readiness_scan_vec(const readiness_interest_vec_t *items,
+                              const readiness_slot_vec_t *slots, size_t count,
+                              size_t max_ready)
+{
+    if (!count)
+        return 0;
+    if (items->chunk_count <= 1 && slots->inline_ptr)
+        return readiness_scan(items->chunks[0], slots->inline_ptr, count,
+                              max_ready);
+    int ready = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (readiness_scan_one(readiness_interest_at(items, i),
+                               readiness_slot_at(slots, i),
+                               max_ready && (size_t)ready >= max_ready))
             ready++;
     }
     return ready;
@@ -252,21 +322,24 @@ static bool readiness_extra_ready(const readiness_extra_t *extra,
     return false;
 }
 
-int readiness_try_pinned(readiness_interest_t *items, size_t count,
-                         const readiness_extra_t *extra, size_t extra_count,
-                         size_t max_ready)
+int readiness_try_pinned_vec(const readiness_interest_vec_t *items,
+                             size_t count, const readiness_extra_t *extra,
+                             size_t extra_count, size_t max_ready)
 {
+    if (count && (!items || !items->chunks || !items->chunk_count))
+        return -EINVAL;
     /* Check the whole set before updating readiness state. Edge watches
      * need a generation sample even when the caller will never sleep. */
     for (size_t i = 0; i < count; i++) {
-        if (!(items[i].flags & READINESS_F_GLOBAL_FD) ||
-            readiness_uses_generation(&items[i]))
+        readiness_interest_t *item = readiness_interest_at(items, i);
+        if (!(item->flags & READINESS_F_GLOBAL_FD) ||
+            readiness_uses_generation(item))
             return -EOPNOTSUPP;
     }
 
     size_t ready = 0;
     for (size_t i = 0; i < count; i++) {
-        readiness_interest_t *item = &items[i];
+        readiness_interest_t *item = readiness_interest_at(items, i);
         item->revents = 0;
         if (max_ready && ready >= max_ready)
             continue;
@@ -281,6 +354,19 @@ int readiness_try_pinned(readiness_interest_t *items, size_t count,
         ready += item->revents != 0;
     }
     return readiness_extra_ready(extra, extra_count) ? READINESS_RETRY : (int)ready;
+}
+
+int readiness_try_pinned(readiness_interest_t *items, size_t count,
+                         const readiness_extra_t *extra, size_t extra_count,
+                         size_t max_ready)
+{
+    readiness_interest_t *chunk0 = items;
+    readiness_interest_vec_t vec = {
+        .chunks = &chunk0,
+        .chunk_count = count ? 1 : 0,
+        .chunk_size = count ? count : 1,
+    };
+    return readiness_try_pinned_vec(&vec, count, extra, extra_count, max_ready);
 }
 
 static uint64_t readiness_min_deadline(uint64_t current, uint64_t candidate)
@@ -327,24 +413,84 @@ static int readiness_wait_extra_once(const readiness_extra_t *extra,
     return result;
 }
 
+static int readiness_alloc_slots(size_t count, readiness_slot_t *small_slots,
+                                 readiness_slot_vec_t *slots)
+{
+    memset(slots, 0, sizeof(*slots));
+    if (count <= READINESS_INLINE_SLOTS) {
+        slots->inline_ptr = small_slots;
+        if (count)
+            memset(small_slots, 0, count * sizeof(*small_slots));
+        return 0;
+    }
+    size_t nchunks = (count + READINESS_SLOT_CHUNK_SIZE - 1) >>
+                     READINESS_SLOT_CHUNK_SHIFT;
+    slots->chunks = kcalloc(nchunks, sizeof(*slots->chunks));
+    if (!slots->chunks)
+        return -ENOMEM;
+    slots->chunk_count = nchunks;
+    for (size_t c = 0; c < nchunks; c++) {
+        size_t n = (c + 1 < nchunks) ? READINESS_SLOT_CHUNK_SIZE :
+                   (count - c * READINESS_SLOT_CHUNK_SIZE);
+        slots->chunks[c] = kcalloc(n, sizeof(readiness_slot_t));
+        if (!slots->chunks[c]) {
+            for (size_t k = 0; k < c; k++)
+                kfree(slots->chunks[k]);
+            kfree(slots->chunks);
+            slots->chunks = NULL;
+            slots->chunk_count = 0;
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+static int readiness_alloc_links(size_t cap, readiness_link_t *small_links,
+                                 readiness_link_vec_t *links)
+{
+    memset(links, 0, sizeof(*links));
+    if (cap <= READINESS_INLINE_LINKS) {
+        links->inline_ptr = small_links;
+        if (cap)
+            memset(small_links, 0, cap * sizeof(*small_links));
+        return 0;
+    }
+    size_t nchunks = (cap + READINESS_LINK_CHUNK_SIZE - 1) >>
+                     READINESS_LINK_CHUNK_SHIFT;
+    links->chunks = kcalloc(nchunks, sizeof(*links->chunks));
+    if (!links->chunks)
+        return -ENOMEM;
+    links->chunk_count = nchunks;
+    for (size_t c = 0; c < nchunks; c++) {
+        size_t n = (c + 1 < nchunks) ? READINESS_LINK_CHUNK_SIZE :
+                   (cap - c * READINESS_LINK_CHUNK_SIZE);
+        links->chunks[c] = kcalloc(n, sizeof(readiness_link_t));
+        if (!links->chunks[c]) {
+            for (size_t k = 0; k < c; k++)
+                kfree(links->chunks[k]);
+            kfree(links->chunks);
+            links->chunks = NULL;
+            links->chunk_count = 0;
+            return -ENOMEM;
+        }
+    }
+    return 0;
+}
+
 static __attribute__((noinline)) int
-readiness_wait_files_once(readiness_interest_t *items, size_t count,
+readiness_wait_files_once(const readiness_interest_vec_t *items, size_t count,
                           const readiness_extra_t *extra, size_t extra_count,
                           size_t max_ready, uint64_t deadline, bool has_deadline)
 {
     readiness_slot_t small_slots[READINESS_INLINE_SLOTS];
-    readiness_slot_t *slots = small_slots;
-    if (count > READINESS_INLINE_SLOTS)
-        slots = kcalloc(count, sizeof(*slots));
-    else if (count)
-        memset(slots, 0, count * sizeof(*slots));
-    if (!slots)
+    readiness_slot_vec_t slots;
+    if (readiness_alloc_slots(count, small_slots, &slots) < 0)
         return -ENOMEM;
 
     /* Most callers return from the first query. Allocate subscriptions only
      * when the call can actually park, and size them to its collected queues. */
     readiness_link_t small_links[READINESS_INLINE_LINKS];
-    readiness_link_t *links = small_links;
+    readiness_link_vec_t links = { .inline_ptr = small_links };
     size_t link_cap = extra_count;
 
     uintptr_t local_interests = 0;
@@ -353,8 +499,8 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
     bool plain_poll = count <= READINESS_INLINE_SLOTS && !extra_count;
     uint64_t park_deadline = has_deadline ? deadline : 0;
     for (size_t i = 0; i < count; i++) {
-        readiness_interest_t *item = &items[i];
-        readiness_slot_t *slot = &slots[i];
+        readiness_interest_t *item = readiness_interest_at(items, i);
+        readiness_slot_t *slot = readiness_slot_at(&slots, i);
         item->revents = 0;
         if (item->state || item->filter)
             plain_poll = false;
@@ -376,13 +522,13 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
     if (plain_poll) {
         /* A level-triggered query can report current events without touching
          * the wait queues. Collect sources and rescan before any sleep. */
-        ready = readiness_scan(items, slots, count, max_ready);
+        ready = readiness_scan_vec(items, &slots, count, max_ready);
         if (ready || (has_deadline && timer_get_ticks() >= deadline))
             goto out;
     }
     for (size_t i = 0; i < count; i++) {
-        readiness_interest_t *item = &items[i];
-        readiness_slot_t *slot = &slots[i];
+        readiness_interest_t *item = readiness_interest_at(items, i);
+        readiness_slot_t *slot = readiness_slot_at(&slots, i);
         if (!slot->file)
             continue;
         if (!readiness_collect_sources(slot, item))
@@ -398,11 +544,11 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
         park_deadline = readiness_min_deadline(
             park_deadline, extra[i].source.deadline);
 
-    ready = readiness_scan(items, slots, count, max_ready);
+    ready = readiness_scan_vec(items, &slots, count, max_ready);
     readiness_test_hook(READINESS_TEST_AFTER_SAMPLE);
     bool external_ready = readiness_extra_ready(extra, extra_count);
     bool sources_changed = !sources_stable ||
-                           readiness_sources_changed(slots, count);
+                           readiness_sources_changed_vec(&slots, count);
     if (external_ready || ready > 0 || sources_changed) {
         ready = external_ready || (ready == 0 && sources_changed) ?
                 READINESS_RETRY : ready;
@@ -418,14 +564,9 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
             park_deadline, now + READINESS_FALLBACK_TICKS);
 
     link_cap += local_interests != 0;
-    if (link_cap > READINESS_INLINE_LINKS) {
-        links = kcalloc(link_cap, sizeof(*links));
-        if (!links) {
-            ready = -ENOMEM;
-            goto out;
-        }
-    } else if (link_cap) {
-        memset(links, 0, link_cap * sizeof(*links));
+    if (readiness_alloc_links(link_cap, small_links, &links) < 0) {
+        ready = -ENOMEM;
+        goto out;
     }
 
     proc_wait_token_t token =
@@ -440,19 +581,21 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
     wait_queue_t *fdtable_waiters =
         local_interests ? fdtable_current_readiness_queue() : NULL;
     if (fdtable_waiters) {
-        links[linked].queue = fdtable_waiters;
-        if (wait_queue_link(fdtable_waiters, &links[linked].entry,
+        readiness_link_t *link = readiness_link_at(&links, linked);
+        link->queue = fdtable_waiters;
+        if (wait_queue_link(fdtable_waiters, &link->entry,
                             token, local_interests))
             linked++;
     }
     for (size_t i = 0; i < count; i++) {
-        for (size_t j = 0; j < slots[i].source_count; j++) {
-            readiness_source_t source = slots[i].sources[j];
+        readiness_slot_t *slot = readiness_slot_at(&slots, i);
+        for (size_t j = 0; j < slot->source_count; j++) {
+            readiness_source_t source = slot->sources[j];
             if (!source.queue)
                 continue;
-            links[linked].queue = source.queue;
-            if (wait_queue_link(source.queue, &links[linked].entry,
-                                token, source.key))
+            readiness_link_t *link = readiness_link_at(&links, linked);
+            link->queue = source.queue;
+            if (wait_queue_link(source.queue, &link->entry, token, source.key))
                 linked++;
         }
     }
@@ -460,16 +603,16 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
         readiness_source_t source = extra[i].source;
         if (!source.queue)
             continue;
-        links[linked].queue = source.queue;
-        if (wait_queue_link(source.queue, &links[linked].entry,
-                            token, source.key))
+        readiness_link_t *link = readiness_link_at(&links, linked);
+        link->queue = source.queue;
+        if (wait_queue_link(source.queue, &link->entry, token, source.key))
             linked++;
     }
 
     readiness_test_hook(READINESS_TEST_AFTER_ATTACH);
-    ready = readiness_scan(items, slots, count, max_ready);
+    ready = readiness_scan_vec(items, &slots, count, max_ready);
     external_ready = readiness_extra_ready(extra, extra_count);
-    sources_changed = readiness_sources_changed(slots, count);
+    sources_changed = readiness_sources_changed_vec(&slots, count);
     bool requery = false;
     if (ready > 0 || external_ready || sources_changed ||
         (has_deadline && timer_get_ticks() >= deadline)) {
@@ -487,8 +630,10 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
         }
     }
 
-    for (size_t i = 0; i < linked; i++)
-        wait_queue_unlink(links[i].queue, &links[i].entry);
+    for (size_t i = 0; i < linked; i++) {
+        readiness_link_t *link = readiness_link_at(&links, i);
+        wait_queue_unlink(link->queue, &link->entry);
+    }
     proc_park_finish(token);
 
     /* Retained watches can reuse their pinned files on a readiness wake.
@@ -497,25 +642,75 @@ readiness_wait_files_once(readiness_interest_t *items, size_t count,
      * looked up again so a concurrent close or dup is reflected on retry. */
     if (requery && !readiness_extra_ready(extra, extra_count)) {
         bool stable = true;
-        for (size_t i = 0; i < count; i++)
-            if (readiness_uses_generation(&items[i]) &&
-                !readiness_collect_sources(&slots[i], &items[i]))
+        for (size_t i = 0; i < count; i++) {
+            readiness_interest_t *item = readiness_interest_at(items, i);
+            if (readiness_uses_generation(item) &&
+                !readiness_collect_sources(readiness_slot_at(&slots, i), item))
                 stable = false;
+        }
         if (stable) {
-            int result = readiness_scan(items, slots, count, max_ready);
+            int result = readiness_scan_vec(items, &slots, count, max_ready);
             if (result > 0 && !readiness_extra_ready(extra, extra_count))
                 ready = result;
         }
     }
 out:
-    for (size_t i = 0; i < count; i++)
-        if (slots[i].file && !(items[i].flags & READINESS_F_GLOBAL_FD))
-            vfs_put_file(slots[i].file);
-    if (links != small_links)
-        kfree(links);
-    if (slots != small_slots)
-        kfree(slots);
+    for (size_t i = 0; i < count; i++) {
+        readiness_slot_t *slot = readiness_slot_at(&slots, i);
+        if (slot->file &&
+            !(readiness_interest_at(items, i)->flags & READINESS_F_GLOBAL_FD))
+            vfs_put_file(slot->file);
+    }
+    if (links.chunks) {
+        for (size_t c = 0; c < links.chunk_count; c++)
+            kfree(links.chunks[c]);
+        kfree(links.chunks);
+    }
+    if (slots.chunks) {
+        for (size_t c = 0; c < slots.chunk_count; c++)
+            kfree(slots.chunks[c]);
+        kfree(slots.chunks);
+    }
     return ready;
+}
+
+int readiness_wait_chunked(const readiness_interest_vec_t *items, size_t count,
+                           const readiness_extra_t *extra, size_t extra_count,
+                           size_t max_ready, uint64_t deadline,
+                           bool has_deadline)
+{
+    if ((!items && count) || (!extra && extra_count))
+        return -EINVAL;
+    if (count) {
+        if (!items->chunks || !items->chunk_count)
+            return -EINVAL;
+        size_t need_chunks = items->chunk_count == 1 ? 1 :
+            ((count + READINESS_INTEREST_CHUNK_SIZE - 1) >>
+             READINESS_INTEREST_CHUNK_SHIFT);
+        if (items->chunk_count < need_chunks)
+            return -EINVAL;
+        for (size_t c = 0; c < need_chunks; c++)
+            if (!items->chunks[c])
+                return -EINVAL;
+    }
+
+    size_t local_max = (size_t)MAX_FILES * 3;
+    size_t global_max = local_max > READINESS_MAX_GLOBAL_ITEMS ?
+                        local_max : READINESS_MAX_GLOBAL_ITEMS;
+    if (count > global_max)
+        return -EINVAL;
+    if (count > local_max) {
+        for (size_t i = 0; i < count; i++) {
+            if (!(readiness_interest_at(items, i)->flags &
+                  READINESS_F_GLOBAL_FD))
+                return -EINVAL;
+        }
+    }
+
+    if (!count && extra_count == 1)
+        return readiness_wait_extra_once(extra, deadline, has_deadline);
+    return readiness_wait_files_once(items, count, extra, extra_count,
+                                     max_ready, deadline, has_deadline);
 }
 
 int readiness_wait_once(readiness_interest_t *items, size_t count,
@@ -523,13 +718,14 @@ int readiness_wait_once(readiness_interest_t *items, size_t count,
                         size_t max_ready, uint64_t deadline,
                         bool has_deadline)
 {
-    if ((!items && count) || (!extra && extra_count))
+    if (!items && count)
         return -EINVAL;
-    if (count > (size_t)MAX_FILES * 3)
-        return -EINVAL;
-
-    if (!count && extra_count == 1)
-        return readiness_wait_extra_once(extra, deadline, has_deadline);
-    return readiness_wait_files_once(items, count, extra, extra_count,
-                                    max_ready, deadline, has_deadline);
+    readiness_interest_t *chunk0 = items;
+    readiness_interest_vec_t vec = {
+        .chunks = &chunk0,
+        .chunk_count = count ? 1 : 0,
+        .chunk_size = count ? count : 1,
+    };
+    return readiness_wait_chunked(&vec, count, extra, extra_count, max_ready,
+                                  deadline, has_deadline);
 }

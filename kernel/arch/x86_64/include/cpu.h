@@ -83,12 +83,106 @@ static inline int arch_irqs_enabled(void) {
     return !!(rflags & (1UL << 9));
 }
 
+#define X86_64_XSAVE_MAX_SIZE   1024U
+#define X86_64_SIG_XSTATE_MAX   864U
+
+#if !defined(CONFIG_DRIVER_MODULE)
+extern uint8_t  x86_64_xsave_enabled;
+extern uint8_t  x86_64_avx_enabled;
+extern uint32_t x86_64_xsave_size;
+extern uint32_t x86_64_mxcsr_mask;
+extern uint64_t x86_64_xcr0;
+#endif
+
+static inline void x86_64_xsave_area(void *dst, uint64_t xcr0) {
+    uint32_t lo = (uint32_t)xcr0;
+    uint32_t hi = (uint32_t)(xcr0 >> 32);
+    __asm__ __volatile__("xsave64 (%0)"
+                         :: "r"(dst), "a"(lo), "d"(hi) : "memory");
+}
+
+static inline void x86_64_xrstor_area(const void *src, uint64_t xcr0) {
+    uint32_t lo = (uint32_t)xcr0;
+    uint32_t hi = (uint32_t)(xcr0 >> 32);
+    __asm__ __volatile__("xrstor64 (%0)"
+                         :: "r"(src), "a"(lo), "d"(hi) : "memory");
+}
+
+static inline void x86_64_enable_xsave(void) {
+#if !defined(CONFIG_DRIVER_MODULE)
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0), "c"(0));
+    if (eax < 0xDU)
+        return;
+
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(1), "c"(0));
+    if (!(ecx & (1U << 26))) /* XSAVE */
+        return;
+    int has_avx = !!(ecx & (1U << 28));
+
+    uint64_t cr4;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    uint64_t orig_cr4 = cr4;
+    cr4 |= (1UL << 18); /* CR4.OSXSAVE */
+    __asm__ __volatile__("mov %0, %%cr4" :: "r"(cr4) : "memory");
+
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0xDU), "c"(0));
+    if ((eax & 0x3U) != 0x3U) {
+        __asm__ __volatile__("mov %0, %%cr4" :: "r"(orig_cr4) : "memory");
+        return;
+    }
+
+    uint64_t want_xcr0 = 0x3ULL; /* x87 | SSE */
+    if (has_avx && (eax & (1U << 2)))
+        want_xcr0 |= (1ULL << 2); /* AVX */
+
+    __asm__ __volatile__("xsetbv"
+                         :: "c"(0U), "a"((uint32_t)want_xcr0),
+                            "d"((uint32_t)(want_xcr0 >> 32))
+                         : "memory");
+
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0xDU), "c"(0));
+    if (ebx < 576U || ebx + 4U > X86_64_SIG_XSTATE_MAX ||
+        ebx > X86_64_XSAVE_MAX_SIZE) {
+        __asm__ __volatile__("mov %0, %%cr4" :: "r"(orig_cr4) : "memory");
+        return;
+    }
+    if (want_xcr0 & (1ULL << 2)) {
+        uint32_t avx_sz = 0, avx_off = 0, c2 = 0, d2 = 0;
+        __asm__ __volatile__("cpuid"
+                             : "=a"(avx_sz), "=b"(avx_off), "=c"(c2), "=d"(d2)
+                             : "a"(0xDU), "c"(2));
+        if (avx_sz < 256U || avx_off + avx_sz > ebx) {
+            __asm__ __volatile__("mov %0, %%cr4" :: "r"(orig_cr4) : "memory");
+            return;
+        }
+    }
+
+    if (arch_current_cpu_id() == 0) {
+        x86_64_xcr0 = want_xcr0;
+        x86_64_xsave_size = ebx;
+        x86_64_avx_enabled = !!(want_xcr0 & (1ULL << 2));
+        __atomic_store_n(&x86_64_xsave_enabled, 1, __ATOMIC_RELEASE);
+    }
+#endif
+}
+
 static inline void x86_64_enable_fpu_sse(void) {
     uint64_t cr0;
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
     cr0 &= ~(1UL << 2);  /* EM: allow x87/SSE instructions. */
     cr0 &= ~(1UL << 3);  /* TS: do not fault on first FPU use. */
     cr0 |=  (1UL << 1);  /* MP: monitor WAIT/FWAIT with TS. */
+    cr0 |=  (1UL << 5);  /* NE: deliver x87 exceptions via #MF (vec 16). */
+    cr0 |=  (1UL << 18); /* AM: allow CPL3 RFLAGS.AC alignment check (#AC). */
     __asm__ __volatile__("mov %0, %%cr0" :: "r"(cr0) : "memory");
 
     uint64_t cr4;
@@ -98,6 +192,19 @@ static inline void x86_64_enable_fpu_sse(void) {
     __asm__ __volatile__("mov %0, %%cr4" :: "r"(cr4) : "memory");
 
     __asm__ __volatile__("fninit");
+
+#if !defined(CONFIG_DRIVER_MODULE)
+    if (arch_current_cpu_id() == 0) {
+        uint8_t fxbuf[512] __attribute__((aligned(64)));
+        for (unsigned i = 0; i < 64; i++)
+            ((uint64_t *)(void *)fxbuf)[i] = 0;
+        __asm__ __volatile__("fxsave64 (%0)" :: "r"(fxbuf) : "memory");
+        uint32_t mask = *(uint32_t *)(void *)(fxbuf + 28);
+        x86_64_mxcsr_mask = mask ? mask : 0xFFBFU;
+    }
+#endif
+
+    x86_64_enable_xsave();
 }
 
 /* Enable SMEP (CR4 bit 20) and SMAP (CR4 bit 21) when the CPU advertises
@@ -132,8 +239,30 @@ static inline void x86_64_enable_smep_smap(void) {
 
 #if !defined(CONFIG_DRIVER_MODULE)
 extern uint8_t x86_64_pcid_enabled;
+extern uint8_t x86_64_fsgsbase_enabled;
 #endif
 void x86_64_pcid_init_cpu(void);
+
+static inline void x86_64_enable_fsgsbase(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0) :);
+    if (eax < 7)
+        return;
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(7), "c"(0) :);
+    if (!(ebx & (1U << 0)))
+        return;
+    uint64_t cr4;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1UL << 16); /* CR4.FSGSBASE */
+    __asm__ __volatile__("mov %0, %%cr4" :: "r"(cr4) : "memory");
+#if !defined(CONFIG_DRIVER_MODULE)
+    __atomic_store_n(&x86_64_fsgsbase_enabled, 1, __ATOMIC_RELEASE);
+#endif
+}
 
 struct x86_64_invpcid_desc {
     uint64_t pcid;

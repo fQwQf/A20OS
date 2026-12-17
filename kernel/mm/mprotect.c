@@ -168,6 +168,26 @@ void a20_mprotect_note_shared_write(void *vma_ptr)
                          __ATOMIC_RELEASE);
 }
 
+int a20_mprotect_file_writable(const void *vma_ptr)
+{
+    const mm_seg_t *vma = vma_ptr;
+    if (!vma || !(vma->vm_flags & VM_FILE) || !vma->file)
+        return 1;
+    if (vma->vm_flags & VM_SHARED) {
+        int seals = 0;
+        if (vma->file_vnode) {
+            uint64_t sf = spin_lock_irqsave(&vma->file_vnode->seal_lock);
+            seals = vma->file_vnode->seals | vma->file->seals;
+            spin_unlock_irqrestore(&vma->file_vnode->seal_lock, sf);
+        } else {
+            seals = vfile_get_seals(vma->file);
+        }
+        if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+            return 0;
+    }
+    return 1;
+}
+
 void a20_mprotect_set_vma(void *vma_ptr, uintptr_t pte_flags, uint64_t vm_flags)
 {
     mm_seg_t *v = vma_ptr;
@@ -356,7 +376,7 @@ uint32_t a20_mprotect_frame_refs(uint32_t pfn)
     if (!pfn_valid(pfn))
         return 0;
     uint64_t flags = spin_lock_irqsave(&pfa.lock);
-    uint32_t refs = pfa.meta[pfn].refcount;
+    uint32_t refs = __atomic_load_n(&pfa.meta[pfn].refcount, __ATOMIC_ACQUIRE);
     spin_unlock_irqrestore(&pfa.lock, flags);
     return refs;
 }

@@ -13,5 +13,6 @@
 #define POLLERR        0x008
 #define POLLHUP        0x010
 #define POLLNVAL       0x020
+#define POLLRDHUP      0x2000
 
 #endif

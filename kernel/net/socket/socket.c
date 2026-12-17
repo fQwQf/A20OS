@@ -968,7 +968,7 @@ static int net_sendto_raw_ipv6(net_socket_t *s, void *buf, size_t len,
  * dead peer already reports EPIPE without raising a signal, flag or no flag.
  * MSG_PEEK, MSG_TRUNC and MSG_WAITALL are honoured in
  * net_recvfrom_socket_meta(). */
-static int net_msg_flags_check(int flags)
+int net_msg_flags_check(int flags)
 {
     return (flags & MSG_OOB) ? -EOPNOTSUPP : 0;
 }
@@ -1086,9 +1086,10 @@ int a20_net_sendto_notconn(void *sp) {
     return net_notconn(NET_NOTCONN_SENDTO_NOT_CONNECTED);
 }
 
-int a20_net_sendto_unix(void *sp, const void *buf, size_t len, const void *addr,
-                        size_t addrlen) {
-    return net_unix_socket_sendto((net_socket_t *)sp, buf, len, addr, addrlen);
+int a20_net_sendto_unix(void *sp, const void *buf, size_t len, int flags,
+                        const void *addr, size_t addrlen) {
+    return net_unix_socket_sendto((net_socket_t *)sp, buf, len, flags, addr,
+                                  addrlen);
 }
 
 uint64_t a20_net_sendto_lock(void *sp) { return net_sock_lock((net_socket_t *)sp); }
@@ -1191,6 +1192,7 @@ void a20_net_recv_view_init(void *sp, net_recv_view_t *out) {
     out->nonblock = &s->nonblock;
     out->closed = &s->closed;
     out->peer_closed = &s->peer_closed;
+    out->peer_shut_wr = &s->peer_shut_wr;
     out->shut_rd = &s->shut_rd;
     out->passcred = &s->passcred;
     out->recv_timeout_ticks = &s->recv_timeout_ticks;
@@ -1288,6 +1290,18 @@ void a20_net_recv_peek_msg(void *head, void *buf, size_t len, void *addr,
         rm->cred_pid = m->cred_pid;
         rm->cred_uid = m->cred_uid;
         rm->cred_gid = m->cred_gid;
+        if (avail > n)
+            rm->msg_trunc = 1;
+        if (m->off == 0 && m->scm_nfiles > 0) {
+            for (int i = 0;
+                 i < m->scm_nfiles && rm->scm_nfiles < NET_SCM_MAX_FDS;
+                 i++) {
+                if (m->scm_files[i]) {
+                    vfile_get(m->scm_files[i]);
+                    rm->scm_files[rm->scm_nfiles++] = m->scm_files[i];
+                }
+            }
+        }
     }
     *out_avail = avail;
     *out_n = n;
@@ -1316,8 +1330,14 @@ void a20_net_recv_creds(void *sp, void *meta) {
 
 int a20_net_recv_collect_write(void *sp, void *wq) {
     net_socket_t *s = (net_socket_t *)sp;
-    return wait_queue_collect_one(&s->write_waitq, 0, PROC_WAKE_EVENT,
-                                  (proc_wake_q_t *)wq);
+    return net_wait_queue_collect_all_locked(&s->write_waitq,
+                                             PROC_WAKE_EVENT,
+                                             (proc_wake_q_t *)wq) ? 1 : 0;
+}
+
+void a20_net_recv_wake_write(void *sp) {
+    net_socket_t *s = (net_socket_t *)sp;
+    (void)wait_queue_wake_all(&s->write_waitq, 0, PROC_WAKE_EVENT);
 }
 
 int a20_net_recv_collect_read(void *sp, void *wq) {
@@ -1334,7 +1354,8 @@ void a20_net_recv_wakeq_flush(void *wq) {
 
 void a20_net_recv_consumed(void *sp, size_t stream_bytes, int queue_reopened) {
     net_socket_t *s = sp;
-    if (queue_reopened && s->domain == AF_UNIX && s->type == SOCK_STREAM) {
+    if (queue_reopened && s->domain == AF_UNIX &&
+        (s->type == SOCK_STREAM || s->type == SOCK_SEQPACKET)) {
         /* A direct sender sleeps on this receive socket's queue. Poll
          * watches the sending socket, so a full-to-writable transition
          * must also reach that peer's own write wait queue. */
@@ -1369,7 +1390,7 @@ int a20_net_recv_park(void *sp, uint64_t wait_deadline, int channel,
         }
     } else {
         if (s->rx_head || s->nonblock || dontwait || s->closed ||
-            s->peer_closed || s->shut_rd ||
+            s->peer_closed || s->peer_shut_wr || s->shut_rd ||
             (s->type == SOCK_DGRAM && (s->domain == AF_INET || s->domain == AF_INET6) &&
              s->pending_error)) {
             net_sock_unlock(s, irq);

@@ -36,7 +36,8 @@ int64_t sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, int64_t
         /* A validated request must never mistake a regular file mapping
          * for MAP_SYNC persistent memory. */
         const int supported = sharing_mask | MAP_FIXED | MAP_FIXED_NOREPLACE |
-                              MAP_POPULATE | MAP_STACK | MAP_HUGETLB;
+                              MAP_32BIT | MAP_POPULATE | MAP_STACK |
+                              MAP_HUGETLB;
         if (flags & ~supported)
             return -EOPNOTSUPP;
         flags = (flags & ~sharing_mask) | MAP_SHARED;
@@ -73,6 +74,10 @@ int64_t sys_mmap(uint64_t addr, size_t len, int prot, int flags, int fd, int64_t
                 if (acc == 0) { // O_RDONLY
                     vfs_put_file_ref(gfd, vf);
                     return -EBADF;
+                }
+                if (vfile_get_seals(vf) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) {
+                    vfs_put_file_ref(gfd, vf);
+                    return -EPERM;
                 }
             }
 
@@ -206,35 +211,43 @@ int64_t sys_msync(uint64_t addr, size_t len, int flags) {
     return 0;
 }
 
-int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
+int64_t linux_madvise_mm(task_t *t, mm_struct_t *mm, uint64_t addr, size_t len,
+                         int advice) {
+    if (!mm) return -EINVAL;
     if (addr & (PAGE_SIZE - 1)) return -EINVAL;
     if (len == 0) return 0;
-    task_t *t = proc_current();
-    if (!t || !t->mm) return -EINVAL;
+    uint64_t ulen = (uint64_t)len;
+    if (ulen > UINT64_MAX - (PAGE_SIZE - 1)) return -EINVAL;
+    uint64_t rlen = ROUND_UP(ulen, PAGE_SIZE);
     uint64_t start = addr;
-    uint64_t end = ROUND_UP(addr + len, PAGE_SIZE);
-    if (end < start) return -EINVAL;
+    if (rlen > UINT64_MAX - start) return -EINVAL;
+    uint64_t end = start + rlen;
+    if (end <= start) return -EINVAL;
+    if (advice == MADV_PAGEOUT)
+        return mm_madvise_pageout_task(t, mm, addr, len);
+    if (start >= USER_VA_LIMIT || end > USER_VA_LIMIT)
+        return -ENOMEM;
     /* Fork policy applies to the requested pages, not every page in each
      * overlapping VMA. The shared transaction validates coverage and splits
      * both boundaries before changing flags; mmap may have merged this range
      * with unrelated allocator storage that must survive fork. */
-    if (advice == MADV_PAGEOUT || advice == MADV_DONTFORK ||
+    if (advice == MADV_DONTFORK ||
         advice == MADV_DOFORK || advice == MADV_WIPEONFORK ||
         advice == MADV_KEEPONFORK)
-        return mm_madvise(t->mm, addr, len, advice);
+        return mm_madvise(mm, addr, len, advice);
 
-    mm_tlb_invalidate_begin(t->mm);
-    uint64_t mm_flags = linux_mm_lock(t);
+    mm_tlb_invalidate_begin(mm);
+    uint64_t mm_flags = spin_lock_irqsave(&mm->lock);
     /* Validate whole mapped intervals before changing any page. A hole
      * between adjacent intervals must still fail the entire request. */
     uint64_t covered = start;
-    for (mm_seg_t *seg = mm_seg_find(t->mm, start);
+    for (mm_seg_t *seg = mm_seg_find(mm, start);
          covered < end && seg && seg->start <= covered && covered < seg->end;
          seg = seg->next)
         covered = seg->end;
     if (covered < end) {
-        linux_mm_unlock(t, mm_flags);
-        mm_tlb_invalidate_finish(t->mm);
+        spin_unlock_irqrestore(&mm->lock, mm_flags);
+        mm_tlb_invalidate_finish(mm);
         return -ENOMEM;
     }
 
@@ -250,7 +263,7 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
          * Keep the pages resident until reclaim can preserve their contents;
          * Linux also permits ignoring these hints.  In particular an anonymous
          * page must not turn into a fresh zero page on its next fault. */
-        for (mm_seg_t *vma = mm_seg_find(t->mm, start);
+        for (mm_seg_t *vma = mm_seg_find(mm, start);
              vma && vma->start < end; vma = vma->next) {
             if (vma->vm_flags & (VM_LOCKED | VM_PFNMAP)) {
                 ret = -EINVAL;
@@ -267,7 +280,7 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
          * on sealed ranges; the releasing advices are not. */
         if (advice == MADV_DONTNEED || advice == MADV_FREE ||
             advice == MADV_REMOVE) {
-            if (mm_mseal_range_is_sealed_locked(t->mm, start, end - start)) {
+            if (mm_mseal_range_is_sealed_locked(mm, start, end - start)) {
                 ret = -EPERM;
                 goto out;
             }
@@ -276,19 +289,19 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
             int level = 0;
             vaddr_t base = 0;
             size_t size = 0;
-            pte_t *pte = pt_lookup_leaf(t->mm->pgdir, va, &level, &base, &size);
+            pte_t *pte = pt_lookup_leaf(mm->pgdir, va, &level, &base, &size);
             if (!pte || !(*pte & PTE_V)) {
                 va += PAGE_SIZE;
                 continue;
             }
             if (level > 0 && (base < start || base + size > end)) {
-                if (mm_demote_huge_page(t->mm, va) < 0) {
+                if (mm_demote_huge_page(mm, va) < 0) {
                     ret = -ENOMEM;
                     goto out;
                 }
                 continue;
             }
-            mm_seg_t *vma = mm_seg_find(t->mm, va);
+            mm_seg_t *vma = mm_seg_find(mm, va);
             int shared_file = vma &&
                 (vma->vm_flags & (VM_FILE | VM_SHARED)) == (VM_FILE | VM_SHARED) &&
                 vma->file_vnode;
@@ -299,7 +312,7 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
                     idx /= PAGE_SIZE;
                     held_pcp = page_cache_get(vma->file_vnode, idx, 0);
                     if (!held_pcp ||
-                        mm_tlb_hold_page(t->mm, held_pcp) < 0) {
+                        mm_tlb_hold_page(mm, held_pcp) < 0) {
                         if (held_pcp)
                             page_cache_put(held_pcp);
                         ret = -ENOMEM;
@@ -307,17 +320,12 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
                     }
                 } else if (vma && (vma->vm_flags & VM_FILE) && vma->file_vnode &&
                            !(vma->vm_flags & (VM_PFNMAP | VM_VMO))) {
-                    /* A MAP_PRIVATE file leaf can still BE the canonical
-                     * page-cache frame: handle_file_fault() installs it
-                     * read-only + PTE_COW and keeps a cache pin for the whole
-                     * VMA (window[i] = NULL).  Its allocator refcount belongs
-                     * to the page cache, not to this mapping, so the frame
-                     * branch below would frame_put() the cache's own frame --
-                     * one mapping release per MADV_DONTNEED drives it to 0,
-                     * buddy hands it to unrelated user memory, and the leaked
-                     * cache pin is never dropped.  Classify the leaf by its
-                     * frame exactly like mm_file_cache_mapping_get() does in
-                     * munmap.c, and use the page-cache hold/put pair there. */
+                    /* Private file mappings can hold either the canonical
+                     * page-cache frame (still owned by a cache reference) or a
+                     * private COW frame (owned by a frame_put reference). Match
+                     * the mapped PFN against the cache page so teardown drops
+                     * the matching reference class without leaking or freeing a
+                     * live cache frame. */
                     uint64_t idx = vma->backing_offset + (va - vma->start);
                     pfn_t leaf_pfn = phys_to_pfn(arch_pte_addr(*pte));
                     if (pfn_valid(leaf_pfn)) {
@@ -329,27 +337,27 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
                         }
                     }
                     if (held_pcp) {
-                        if (mm_tlb_hold_page(t->mm, held_pcp) < 0) {
+                        if (mm_tlb_hold_page(mm, held_pcp) < 0) {
                             page_cache_put(held_pcp);
                             ret = -ENOMEM;
                             goto out;
                         }
-                    } else if (mm_tlb_hold_frame(t->mm, leaf_pfn) < 0) {
+                    } else if (mm_tlb_hold_frame(mm, leaf_pfn) < 0) {
                         ret = -ENOMEM;
                         goto out;
                     }
                 } else if (!(vma->vm_flags & (VM_PFNMAP | VM_VMO))) {
                     pfn_t pfn = phys_to_pfn(arch_pte_addr(*pte));
                     if (!pfn_valid(pfn) ||
-                        mm_tlb_hold_frame(t->mm, pfn) < 0) {
+                        mm_tlb_hold_frame(mm, pfn) < 0) {
                         ret = -ENOMEM;
                         goto out;
                     }
                 }
             }
             paddr_t pa = 0;
-            if (pt_unmap_leaf(t->mm, va, &pa, &base, &size, NULL) == 0) {
-                mm_tlb_note_change(t->mm, base, size);
+            if (pt_unmap_leaf(mm, va, &pa, &base, &size, NULL) == 0) {
+                mm_tlb_note_change(mm, base, size);
                 if (pa) {
                     if (held_pcp) {
                         page_cache_put(held_pcp);
@@ -358,7 +366,7 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
                         frame_put(phys_to_pfn(pa));
                     }
                     size_t pages = size / PAGE_SIZE;
-                    mm_rss_sub_clamped(t->mm, pages);
+                    mm_rss_sub_clamped(mm, pages);
                 }
                 va = base + size;
             } else {
@@ -375,21 +383,29 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
     case MADV_DODUMP:
         break;
     case MADV_HUGEPAGE: {
-        if (t->policy.thp_disabled) break;
-        for (mm_seg_t *vma = mm_seg_find(t->mm, start); vma && vma->start < end; vma = vma->next) {
+        if (t && t->policy.thp_disabled) break;
+        for (mm_seg_t *vma = mm_seg_find(mm, start); vma && vma->start < end; vma = vma->next) {
             vma->vm_flags |= VM_HUGEPAGE;
             vma->vm_flags &= ~VM_NOHUGEPAGE;
         }
         break;
     }
     case MADV_NOHUGEPAGE:
-        for (mm_seg_t *vma = mm_seg_find(t->mm, start); vma && vma->start < end; vma = vma->next) {
+        for (mm_seg_t *vma = mm_seg_find(mm, start); vma && vma->start < end; vma = vma->next) {
             vma->vm_flags |= VM_NOHUGEPAGE;
             vma->vm_flags &= ~VM_HUGEPAGE;
         }
         break;
     case MADV_POPULATE_READ:
+        break;
     case MADV_POPULATE_WRITE:
+        for (mm_seg_t *vma = mm_seg_find(mm, start);
+             vma && vma->start < end; vma = vma->next) {
+            if (!(vma->vm_flags & VM_WRITE)) {
+                ret = -EINVAL;
+                break;
+            }
+        }
         break;
     default:
         ret = -EINVAL;
@@ -398,18 +414,32 @@ int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
 #ifndef CONFIG_NOMMU
 out:
 #endif
-    linux_mm_unlock(t, mm_flags);
-    mm_tlb_invalidate_finish(t->mm);
+    spin_unlock_irqrestore(&mm->lock, mm_flags);
+    mm_tlb_invalidate_finish(mm);
     if (ret == 0 && (advice == MADV_POPULATE_READ || advice == MADV_POPULATE_WRITE)) {
+        if (!t || t->mm != mm)
+            return -EINVAL;
+        enum mm_fault_access access = (advice == MADV_POPULATE_WRITE)
+            ? MM_FAULT_ACCESS_WRITE : MM_FAULT_ACCESS_READ;
         for (uint64_t va = start; va < end; va += PAGE_SIZE) {
-            if (handle_demand_fault(t, va) < 0)
+            if (handle_demand_fault_access(t, va, access) < 0)
                 return -ENOMEM;
             if (advice == MADV_POPULATE_WRITE) {
 #ifndef CONFIG_NOMMU
-                uint64_t flags2 = linux_mm_lock(t);
-                pte_t *pte = pt_lookup_leaf(t->mm->pgdir, va, NULL, NULL, NULL);
+                uint64_t flags2 = spin_lock_irqsave(&mm->lock);
+                pte_t *pte = pt_lookup_leaf(mm->pgdir, va, NULL, NULL, NULL);
                 int writable = pte && (*pte & PTE_V) && (*pte & PTE_W);
-                linux_mm_unlock(t, flags2);
+                int need_cow = pte && (*pte & PTE_V) && !(*pte & PTE_W) &&
+                               (*pte & PTE_COW);
+                spin_unlock_irqrestore(&mm->lock, flags2);
+                if (!writable && need_cow) {
+                    if (handle_demand_fault_access(t, va, MM_FAULT_ACCESS_WRITE) < 0)
+                        return -ENOMEM;
+                    flags2 = spin_lock_irqsave(&mm->lock);
+                    pte = pt_lookup_leaf(mm->pgdir, va, NULL, NULL, NULL);
+                    writable = pte && (*pte & PTE_V) && (*pte & PTE_W);
+                    spin_unlock_irqrestore(&mm->lock, flags2);
+                }
                 if (!writable)
                     return -EFAULT;
 #endif
@@ -417,6 +447,16 @@ out:
         }
     }
     return ret;
+}
+
+int64_t sys_madvise(uint64_t addr, size_t len, int advice) {
+    task_t *t = proc_current();
+    if (!t) return -EINVAL;
+    mm_struct_t *mm = proc_task_get_mm(t);
+    if (!mm) return -EINVAL;
+    int64_t r = linux_madvise_mm(t, mm, addr, len, advice);
+    mm_destroy(mm);
+    return r;
 }
 
 int64_t sys_mremap(uint64_t old_addr, size_t old_size, size_t new_size, int flags, uint64_t new_addr) {

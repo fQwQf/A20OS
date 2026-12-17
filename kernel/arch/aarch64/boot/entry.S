@@ -365,7 +365,7 @@ aarch64_secondary_start:
     bic     x2, x2, #(1 << 25)
     bic     x2, x2, #(1 << 24)
 #if !defined(CONFIG_NOMMU) && !defined(CONFIG_BOARD_VIRTUALBOX_AARCH64) && \
-    !defined(AARCH64_BOOT_USER_WX_POLICY)
+    !AARCH64_BOOT_USER_WX_POLICY
     /* Secondaries enable the MMU after arch_kernel_wx_finalize() has split
      * the boot map into W^X-clean sections, so they can adopt WXN from the
      * start (the primary sets it in C once the split is done). */

@@ -12,6 +12,7 @@ void arch_cluster_state_capture(cluster_arch_state_t *state,
                                 trap_context_t *ctx) {
     struct ssi_context *w = (struct ssi_context *)state;
     memcpy(w->regs, ctx, sizeof(w->regs));
+    arch_fork_sync_tls(proc_current());
     w->fs = proc_current()->arch_tls_fs_base;
     w->gs = proc_current()->arch_tls_gs_base;
     __asm__ volatile("fxsave64 (%0)" : : "r"(w->fpu) : "memory");
@@ -37,7 +38,12 @@ void arch_cluster_state_restore(const cluster_arch_state_t *state, task_t *t,
         __asm__ volatile("fxrstor64 (%0)" : : "r"(w->fpu) : "memory");
     } else {
         task_context_t *base = arch_task_context_base(t->kstack_base, 0, ctx);
-        memcpy(base->fpu, w->fpu, 512);
+        uint8_t *fpu = x86_64_task_fpu_ptr(base);
+        memcpy(fpu, w->fpu, 512);
+        if (__atomic_load_n(&x86_64_xsave_enabled, __ATOMIC_ACQUIRE)) {
+            memset(fpu + 512, 0, 64);
+            *(uint64_t *)(void *)(fpu + 512) = 0x3ULL; /* xstate_bv = x87 | SSE */
+        }
     }
 }
 void arch_cluster_state_user_entry(const cluster_arch_state_t *state,

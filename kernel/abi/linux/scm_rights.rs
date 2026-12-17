@@ -15,7 +15,7 @@ use core::ptr;
 
 const SOL_SOCKET: i32 = 1;
 const SCM_RIGHTS: i32 = 1;
-const MAX_FDS: usize = 16;
+const MAX_FDS: usize = 64;
 const EINVAL: i32 = 22;
 // Keep in sync with kernel/include/net/socket.h: Linux MSG_CTRUNC is 0x0008.
 const MSG_CTRUNC: i32 = 0x0008;
@@ -532,12 +532,22 @@ mod tests {
         assert!(state.live.is_empty());
     }
 
-    #[derive(Default)]
     struct RecvState {
-        refs: [i32; 32],
-        slots: [i32; 32],
+        refs: [i32; 128],
+        slots: [i32; 128],
         fail_id: i32,
         closes: Vec<i32>,
+    }
+
+    impl Default for RecvState {
+        fn default() -> Self {
+            Self {
+                refs: [0; 128],
+                slots: [0; 128],
+                fail_id: 0,
+                closes: Vec::new(),
+            }
+        }
     }
 
     unsafe extern "C" fn recv_release(ctx: *mut c_void, file: *mut c_void) {
@@ -742,5 +752,89 @@ mod tests {
         assert_eq!(dropped, [12, 13]);
         assert_eq!(queued_count, 0);
         assert_eq!(queued[0], ptr::null_mut());
+    }
+
+    #[test]
+    fn send_and_recv_up_to_64_fds_and_reject_65() {
+        let mut fds = [0i32; 64];
+        for i in 0..64 {
+            fds[i] = i as i32;
+        }
+        let mut control = Vec::new();
+        append_cmsg(&mut control, &fds);
+        let mut send_state = SendState { enqueue_result: 1, fail_fd: -1, ..Default::default() };
+        let result = unsafe {
+            a20_linux_scm_rights_send(
+                control.as_ptr(), control.len(),
+                &mut send_state as *mut _ as *mut c_void,
+                Some(acquire), Some(release), Some(enqueue))
+        };
+        assert_eq!(result, 1);
+        assert_eq!(send_state.delivered.len(), 64);
+        assert!(send_state.released.is_empty());
+
+        let mut too_many = [0i32; 65];
+        for i in 0..65 {
+            too_many[i] = i as i32;
+        }
+        control.clear();
+        append_cmsg(&mut control, &too_many);
+        let mut err_state = SendState { enqueue_result: 1, fail_fd: -1, ..Default::default() };
+        let err = unsafe {
+            a20_linux_scm_rights_send(
+                control.as_ptr(), control.len(),
+                &mut err_state as *mut _ as *mut c_void,
+                Some(acquire), Some(release), Some(enqueue))
+        };
+        assert_eq!(err, -(EINVAL as i64));
+        assert!(err_state.live.is_empty());
+
+        let mut recv_state = RecvState { fail_id: -1, ..Default::default() };
+        let mut files = recv_files(&fds, &mut recv_state);
+        let mut txn = LinuxScmRecvTxn::empty();
+        let mut out = [0; MAX_FDS];
+        let mut delivered = 0usize;
+        let full_space = cmsg_space(core::mem::size_of::<i32>() * 64).unwrap();
+        let rc = unsafe {
+            a20_linux_scm_rights_recv_begin(
+                files.as_mut_ptr(), 64, full_space, 0, 1,
+                &mut recv_state as *mut _ as *mut c_void, Some(install),
+                Some(recv_release), &mut txn, out.as_mut_ptr(), &mut delivered)
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(delivered, 64);
+        unsafe {
+            a20_linux_scm_rights_recv_commit(
+                &mut txn, &mut recv_state as *mut _ as *mut c_void, Some(recv_release))
+        };
+        for i in 0..64 {
+            assert_eq!(out[i], 10 + i as i32);
+            assert_eq!(recv_state.slots[10 + i], i as i32);
+            assert_eq!(recv_state.refs[i], 1);
+        }
+
+        /* Partial truncation + abort on 64 FDs. */
+        let mut trunc_state = RecvState { fail_id: -1, ..Default::default() };
+        let mut trunc_files = recv_files(&fds, &mut trunc_state);
+        let half_space = cmsg_space(core::mem::size_of::<i32>() * 32).unwrap();
+        let rc2 = unsafe {
+            a20_linux_scm_rights_recv_begin(
+                trunc_files.as_mut_ptr(), 64, half_space, 0, 0,
+                &mut trunc_state as *mut _ as *mut c_void, Some(install),
+                Some(recv_release), &mut txn, out.as_mut_ptr(), &mut delivered)
+        };
+        assert_eq!(rc2, MSG_CTRUNC);
+        assert_eq!(delivered, 32);
+        for i in 32..64 {
+            assert_eq!(trunc_state.refs[i], 0);
+        }
+        unsafe {
+            a20_linux_scm_rights_recv_abort(
+                &mut txn, &mut trunc_state as *mut _ as *mut c_void,
+                Some(close_if_file), Some(recv_release))
+        };
+        for i in 0..64 {
+            assert_eq!(trunc_state.refs[i], 0);
+        }
     }
 }

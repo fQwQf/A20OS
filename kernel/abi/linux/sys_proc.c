@@ -198,6 +198,26 @@ int64_t sys_arch_prctl(int op, uint64_t addr) {
     return -EOPNOTSUPP;
 }
 
+int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) __attribute__((weak));
+int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
+    (void)func;
+    (void)ptr;
+    (void)bytecount;
+    return -ENOSYS;
+}
+
+int64_t sys_ia32_set_thread_area(void *u_info) __attribute__((weak));
+int64_t sys_ia32_set_thread_area(void *u_info) {
+    (void)u_info;
+    return -ENOSYS;
+}
+
+int64_t sys_ia32_get_thread_area(void *u_info) __attribute__((weak));
+int64_t sys_ia32_get_thread_area(void *u_info) {
+    (void)u_info;
+    return -ENOSYS;
+}
+
 int64_t sys_get_robust_list(int pid, void *head_ptr, size_t *len_ptr) {
     task_t *t;
     if (pid == 0) {
@@ -884,6 +904,10 @@ int64_t sys_clone3(void *cl_args, size_t size) {
     }
     if (!!args.stack != !!args.stack_size)
         return -EINVAL;
+#ifdef CONFIG_X86_64
+    if ((args.flags & LINUX_CLONE_SETTLS) && args.tls >= USER_VA_LIMIT)
+        return -EPERM;
+#endif
     if (args.flags & LINUX_CLONE_PIDFD) {
         int tmp;
         if (copy_from_user(&tmp, (const void *)(uintptr_t)args.pidfd, sizeof(tmp)) < 0)
@@ -981,6 +1005,10 @@ int64_t sys_clone(uint64_t flags, void *stack, int *ptid, uint64_t tls, int *cti
             if (perm < 0) return perm;
         }
     }
+#ifdef CONFIG_X86_64
+    if ((flags & LINUX_CLONE_SETTLS) && tls >= USER_VA_LIMIT)
+        return -EPERM;
+#endif
     return proc_clone(flags, (uint64_t)(uintptr_t)stack, ptid, tls, ctid,
                       (int)(flags & 0xFF));
 }
@@ -1371,6 +1399,21 @@ void a20_pp_set_name(task_t *t, uint64_t addr)
     char name[64];
     if (user_strncpy(name, (const char *)(uintptr_t)addr, sizeof(name)) >= 0)
         proc_set_name(t, name);
+}
+
+int a20_pp_get_name(task_t *t, uint64_t addr)
+{
+    if (!t)
+        return -ESRCH;
+    if (!addr)
+        return -EFAULT;
+    char buf[16];
+    memset(buf, 0, sizeof(buf));
+    for (size_t i = 0; i < sizeof(buf) - 1 && t->name[i]; i++)
+        buf[i] = t->name[i];
+    if (copy_to_user((void *)(uintptr_t)addr, buf, sizeof(buf)) < 0)
+        return -EFAULT;
+    return 0;
 }
 
 int64_t sys_prctl(int op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {

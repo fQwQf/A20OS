@@ -1,0 +1,63 @@
+# a20-wine — Wine 10.19 compatibility layer (x86_64 WoW64 & aarch64 ARM64EC+WoW64)
+#
+# Built from Wine 10.19 against Alpine 3.23 musl via tools/packaging/build_wine.py:
+#   - x86_64:  --enable-win64 --enable-archs=x86_64,i386
+#   - aarch64: --enable-archs=arm64ec,aarch64,i386 (with llvm-mingw, FEX-Emu ready)
+# See packages/patches/wine/README.md for the minimal upstream bugfix patchset.
+
+[package]
+name = "a20-wine"
+version = "10.19"
+release = 0
+description = "Wine compatibility layer (x86_64 WoW64 and aarch64 ARM64EC/WoW64)"
+url = "https://www.winehq.org"
+license = "LGPL-2.0-or-later"
+maintainer = "A20OS developers"
+archs = ["x86_64", "aarch64"]
+depends = [
+  "musl",
+  "libgcc",
+  "gnutls",
+  "freetype",
+  "fontconfig",
+  "libx11",
+  "libxext",
+  "libxi",
+  "libxrandr",
+  "libxcursor",
+  "libxrender",
+  "libxfixes",
+  "libxinerama",
+  "libxcomposite",
+  "libxxf86vm",
+  "mesa-gl",
+  "mesa-egl",
+  "alsa-lib",
+  "libpulse",
+  "faudio",
+  "dbus-libs",
+  "vulkan-loader",
+  "wayland-libs-client",
+  "wayland-libs-egl",
+  "libxkbcommon",
+  "sdl2",
+  "eudev-libs",
+  "libusb",
+  "ncurses-libs",
+  "gstreamer",
+  "gst-plugins-base",
+]
+
+[vars]
+wine_staging = "{repo}/build/wine-staging-{arch}"
+
+[[files]]
+src = "{wine_staging}/**"
+dest = "/"
+preserve_symlinks = true
+exclude = [".wine-build-stamp", ".wine-build-*.stamp", "manifest.json", "build.log", "build-packages.txt"]
+
+[[files]]
+src = "{repo}/packages/wine/overlay/**"
+dest = "/"
+preserve_symlinks = true

@@ -1,0 +1,16 @@
+--- a/loader/preloader.c
++++ b/loader/preloader.c
+@@ -1438,8 +1438,12 @@
+     if (reserve) preload_reserve( reserve );
+     for (i = 0; preload_info[i].size; i++)
+     {
++        unsigned long pargc_addr = (unsigned long)pargc;
++        char *stack_low = pargc_addr > 0x800000 ? (char *)(pargc_addr - 0x800000) : (char *)0;
++        if ((char *)&stack < stack_low) stack_low = (char *)&stack;
++
+         if ((char *)av >= (char *)preload_info[i].addr &&
+-            (char *)pargc <= (char *)preload_info[i].addr + preload_info[i].size)
++            stack_low <= (char *)preload_info[i].addr + preload_info[i].size)
+         {
+             remove_preload_range( i );
+             i--;

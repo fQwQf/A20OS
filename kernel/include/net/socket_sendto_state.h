@@ -66,8 +66,8 @@ int  a20_net_sendto_raw_ipv6(void *s, const void *buf, size_t len,
 int  a20_net_sendto_inet(void *s, const void *buf, size_t len, int flags,
                          const void *addr, size_t addrlen);
 int  a20_net_sendto_notconn(void *s);
-int  a20_net_sendto_unix(void *s, const void *buf, size_t len, const void *addr,
-                         size_t addrlen);
+int  a20_net_sendto_unix(void *s, const void *buf, size_t len, int flags,
+                         const void *addr, size_t addrlen);
 
 uint64_t a20_net_sendto_lock(void *s);
 void a20_net_sendto_unlock(void *s, uint64_t flags);

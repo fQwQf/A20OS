@@ -10,6 +10,7 @@
 #include "fs/ext4.h"
 #include "fs/vfs/stat_perm.h"
 #include "fs/file.h"
+#include "fs/memfd.h"
 #include "fs/pipe.h"
 #include "fs/devfs.h"
 #include "fs/block_cache.h"
@@ -252,11 +253,15 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
         }
         return result;
     }
-    if (vf->seals & F_SEAL_WRITE)
+    int seals = vfile_get_seals(vf);
+    if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
         return -EPERM;
-    if ((vf->seals & F_SEAL_GROW) && vf->vnode &&
-        vf->offset + count > vf->vnode->size)
-        return -EPERM;
+    if ((seals & F_SEAL_GROW) && vf->vnode && count > 0) {
+        size_t cur_size = vf->vnode->size;
+        size_t eff_start = (vf->flags & O_APPEND) ? cur_size : vf->offset;
+        if (eff_start > cur_size || count > cur_size - eff_start)
+            return -EPERM;
+    }
     /* The sink consumes bytes without updating file data or timestamps.
      * Preserve write notifications and per-task accounting. */
     if (vf->vnode && devfs_write_discards_payload(vf)) {
@@ -281,9 +286,14 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
                                               (uint64_t)(cur_off + count));
     }
     if (vf->ops && vf->ops->write) {
+        int is_sealable = vf->vnode &&
+            (vfile_is_memfd(vf) ||
+             (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS));
         mutex_t *write_lock =
-            use_page_cache && vf->vnode && (!(vf->flags & O_DIRECT) ||
-                (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS))
+            vf->vnode &&
+            (is_sealable ||
+             (use_page_cache && (!(vf->flags & O_DIRECT) ||
+                 (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS))))
                 ? &vf->vnode->write_lock : NULL;
         if (write_lock)
             mutex_lock(write_lock);
@@ -291,6 +301,16 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
             vf->offset = vf->vnode->size;
         size_t write_start = vf->offset;
         size_t old_size = vf->vnode ? vf->vnode->size : 0;
+        /* Re-check seals under write_lock so concurrent F_ADD_SEALS cannot
+         * race with an in-flight write or O_APPEND size growth. */
+        int locked_seals = vfile_get_seals(vf);
+        if ((locked_seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) ||
+            ((locked_seals & F_SEAL_GROW) && vf->vnode && count > 0 &&
+             (write_start > old_size || count > old_size - write_start))) {
+            if (write_lock)
+                mutex_unlock(write_lock);
+            return -EPERM;
+        }
         if (context != VFS_WRITE_KERNEL && count && vf->vnode &&
             (vf->vnode->mode & S_IFMT) == S_IFREG) {
             uint64_t limit = current_file_size_limit();

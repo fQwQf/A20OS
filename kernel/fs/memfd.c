@@ -283,6 +283,8 @@ static int memfd_create_impl(int flags, unsigned allowed_flags, int secret)
     vn->ino = (uint64_t)(uintptr_t)vn;
     vn->type = VFS_FT_REGULAR;
     vn->mode = S_IFREG | 0777;
+    mutex_init(&vn->write_lock);
+    spin_init(&vn->seal_lock);
     vnode_ref_init(vn, 1);
     vn->ops = &g_memfile_vops;
     vn->fs_data = mf;
@@ -291,8 +293,10 @@ static int memfd_create_impl(int flags, unsigned allowed_flags, int secret)
     vfile_ref_init(vf, 1);
     vf->ops = &g_memfile_fops;
     vf->priv = mf;
-    if (!(flags & 0x2U))
+    if (!(flags & 0x2U)) {
         vf->seals = F_SEAL_SEAL;
+        vn->seals = F_SEAL_SEAL;
+    }
     return anonfd_install_vfile(vf, flags);
 }
 
@@ -304,6 +308,13 @@ int memfd_create_file(int flags)
 int memfd_secret_file(int flags)
 {
     return memfd_create_impl(flags, O_CLOEXEC | 0x2U, 1);
+}
+
+int vfile_is_memfd(vfile_t *vf)
+{
+    if (!vf || vf->ops != &g_memfile_fops || !vf->priv)
+        return 0;
+    return !((memfd_file_t *)vf->priv)->secret;
 }
 
 int vfile_is_memfd_secret(vfile_t *vf)

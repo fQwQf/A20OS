@@ -50,5 +50,6 @@ int64_t  a20_pp_seccomp_strict(struct task_t *t);
 int64_t  a20_pp_seccomp_filter(struct task_t *t, uint64_t addr);
 int64_t  a20_pp_seccomp_mode(struct task_t *t);
 void     a20_pp_set_name(struct task_t *t, uint64_t addr);
+int      a20_pp_get_name(struct task_t *t, uint64_t addr);
 
 #endif /* A20_ABI_LINUX_SYS_POLICY_H */

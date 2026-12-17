@@ -42,6 +42,7 @@ enum {
     DEVFS_SND_DIR,
     DEVFS_ALSA_CTL,
     DEVFS_ALSA_PCM,
+    DEVFS_ALSA_TIMER,
     DEVFS_BLOCK_DIR,
     DEVFS_CHAR_DIR,
     /* /dev/net/tun: a fixed service node, not a dynamic class node.  TUN is a
@@ -49,6 +50,7 @@ enum {
      * ptmx rather than published through the driver class registry. */
     DEVFS_NET_DIR,
     DEVFS_TUN,
+    DEVFS_NTSYNC,
     /* udev-created writable entries (devtmpfs semantics): directories and
      * symlinks created at runtime under /dev. */
     DEVFS_DYN_DIR,

@@ -33,7 +33,12 @@ static uint64_t device_leaf(uintptr_t va, uint64_t *span, bool firmware_ro) {
     return 0;
 }
 void *arch_device_map_mmio(uint64_t pa, size_t length, uint32_t flags) {
-    if (!length || pa >= 0x100000000ULL || length > 0x100000000ULL - pa)
+#ifdef CONFIG_NOMMU
+    const uint64_t mmio_limit = 0x100000000ULL;
+#else
+    const uint64_t mmio_limit = (uint64_t)PAGE_OFFSET;
+#endif
+    if (!length || pa >= mmio_limit || length > mmio_limit - pa)
         return NULL;
     bool firmware_ro = (flags & IORESOURCE_MMIO_FIRMWARE_RO) != 0;
     uint64_t cursor = pa, end = pa + length;

@@ -425,6 +425,8 @@ int device_add_dependency(device_t *consumer, device_t *provider);
 device_t *device_find_get_by_firmware(const fw_node_t *node);
 device_t *device_find_get_by_firmware_id(const char *id);
 device_t *device_find_get_by_mmio(uint64_t physical);
+/* Find a registered VirtIO-MMIO bus device by VirtIO device ID (e.g. 16=GPU). */
+device_t *device_find_get_by_virtio_type(uint32_t device_type);
 /* Same lookup restricted to devices published on @bus.  Firmware-owned
  * resources and the transport child created on top of them share an MMIO
  * base; board policy must act on the canonical platform device, while a

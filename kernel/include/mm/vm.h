@@ -448,6 +448,11 @@ typedef struct mm_struct {
     uint8_t    nommu_alloc_types[NOMMU_ALLOC_MAX];
     int        num_nommu_allocs;
 #endif
+#ifdef CONFIG_X86_64
+    /* Per-mm Local Descriptor Table (sys_modify_ldt / WoW64).  Lazily
+     * allocated on first write, cloned in mm_fork, freed in mm_destroy. */
+    void      *arch_ldt;
+#endif
 } mm_struct_t;
 
 mm_struct_t *mm_create(void);
@@ -524,10 +529,15 @@ int  mm_madvise_dontneed(mm_struct_t *mm, vaddr_t addr, size_t len);
  * unknown advice.  The Linux sys_madvise has its own dispatch and does not
  * come through here. */
 int  mm_madvise(mm_struct_t *mm, vaddr_t addr, size_t len, int advice);
+/* MADV_PAGEOUT over [addr, addr+len) on an explicit pinned task/mm pair. */
+int  mm_madvise_pageout_task(struct task_t *t, mm_struct_t *mm, vaddr_t addr,
+                             size_t len);
 /* Toggle the mlock-style VMA flag over [start, end) under mm->lock. */
 int  mm_vma_set_lock(mm_struct_t *mm, vaddr_t start, vaddr_t end, int on);
 
 vaddr_t    mm_find_gap(mm_struct_t *mm, vaddr_t hint, size_t len);
+vaddr_t    mm_find_gap_bounded(mm_struct_t *mm, vaddr_t hint, size_t len,
+                               vaddr_t limit);
 void       mm_insert_vma(mm_struct_t *mm, mm_seg_t *newv);
 int        mm_split_vma_at(mm_struct_t *mm, vaddr_t addr);
 #ifdef CONFIG_MM_DONTUNMAP_TEST_FAIL_SPLIT

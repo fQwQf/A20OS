@@ -12,6 +12,8 @@
 #include "core/timer.h"
 #include "firmware.h"
 #include "gicv2_device.h"
+#include "mm/frame.h"
+#include "mm/mm.h"
 
 #if CONFIG_NR_CPUS > 8
 #error "QEMU virt AArch64 SMP supports at most 8 CPUs with GICv2 SGI targets"
@@ -119,12 +121,104 @@ static void aa64_enumerate_devices(void) {
     virtio_mmio_enumerate((VIRTIO_BASE - PAGE_OFFSET), 8, 32 + 16);
 }
 
+extern void *arch_device_map_mmio(uint64_t pa, size_t length, uint32_t flags);
+
+/* Map a high-PA (>= 4 GiB) PCIe ECAM window into the shared boot_pgdir[1]
+ * direct map as Device-nGnRnE 2 MiB blocks so QEMU virt's default highmem
+ * ECAM (0x40_1000_0000) is reachable through arch_device_map_mmio(). */
+static int aa64_map_pci_ecam(uint64_t pa, uint64_t size)
+{
+    if (!size)
+        return -EINVAL;
+    if (arch_device_map_mmio(pa, (size_t)size, 0))
+        return 0;
+#ifdef CONFIG_NOMMU
+    return -ERANGE;
+#else
+    if (pa >= (uint64_t)PAGE_OFFSET || size > (uint64_t)PAGE_OFFSET - pa)
+        return -ERANGE;
+    if ((pa & (PMD_SIZE - 1ULL)) || (size & (PMD_SIZE - 1ULL)))
+        return -EINVAL;
+    uint64_t *l1 = arch_pte_to_ptr(boot_pgdir[1]);
+    if (!l1)
+        return -ENODEV;
+
+    uint64_t end = pa + size;
+    for (uint64_t cur = pa; cur < end; cur += PMD_SIZE) {
+        unsigned l1_idx = (unsigned)(cur >> 30);
+        uint64_t *l2;
+        if (!l1[l1_idx]) {
+            l2 = frame_alloc();
+            if (!l2)
+                return -ENOMEM;
+            memset(l2, 0, PAGE_SIZE);
+            arch_wmb();
+            l1[l1_idx] = arch_pte_from_pa(va_to_pa(l2)) | PTE_DIR;
+        } else if ((l1[l1_idx] & 0x3UL) == 0x3UL) {
+            l2 = arch_pte_to_ptr(l1[l1_idx]);
+        } else {
+            return -EBUSY;
+        }
+        unsigned l2_idx = arch_pt_vpn(cur, 1);
+        if (l2[l2_idx])
+            return -EBUSY;
+        l2[l2_idx] = arch_pte_block(cur, PTE_R | PTE_W | PTE_LEAF);
+    }
+    arch_wmb();
+    arch_tlb_flush();
+    return 0;
+#endif
+}
+
+/* QEMU virt PCIe root INTx swizzling from the FDT interrupt-map:
+ * (dev + pin - 1) % 4 maps to GIC SPI 3..6 (INTID 35..38). */
+int arch_pci_intx_irq(int bus, int dev, int func, int pin)
+{
+    (void)bus;
+    (void)func;
+    if (pin < 1 || pin > 4)
+        return -1;
+    return 32 + 3 + ((dev + pin - 1) & 3);
+}
+
+static void aa64_enumerate_pci_fallback(void)
+{
+    /* When QEMU boots an ELF kernel directly (without Linux-Image FDT
+     * handoff), qemu-virt still exposes its GPEX PCIe ECAM at 0x40_1000_0000
+     * (default highmem=on) or 0x3f00_0000 (highmem=off), with 32-bit MMIO
+     * aperture 0x1000_0000..0x3efe_ffff. Probe the root bridge vendor/device
+     * (1b36:0008) before publishing the bus. */
+    static const struct {
+        uint64_t ecam_base;
+        uint64_t ecam_size;
+    } candidates[] = {
+        { 0x4010000000ULL, 0x10000000ULL },
+        { 0x3f000000ULL,   0x01000000ULL },
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (aa64_map_pci_ecam(candidates[i].ecam_base, candidates[i].ecam_size) < 0)
+            continue;
+        volatile uint32_t *id = (volatile uint32_t *)arch_device_map_mmio(
+            candidates[i].ecam_base, 4, 0);
+        /* Root bridge vendor=0x1b36 (Red Hat/QEMU), device=0x0008 (GPEX). */
+        if (!id || *id != 0x00081b36U)
+            continue;
+        if (!pci_mmio_aperture_register(0, 0x10000000ULL, 0x2eff0000ULL))
+            pci_enumerate(PAGE_OFFSET + candidates[i].ecam_base, 0, 1);
+        return;
+    }
+}
+
 static void aa64_enumerate_pci(void)
 {
     const boot_context_t *boot = boot_context_get();
     fw_dt_t tree;
     fw_node_t root, child, previous;
-    if (!boot || fw_dt_init(&tree, boot->fdt, boot->fdt_available) ||
+    if (!boot || !boot->fdt_available) {
+        aa64_enumerate_pci_fallback();
+        return;
+    }
+    if (fw_dt_init(&tree, boot->fdt, boot->fdt_available) ||
         fw_dt_root(&tree, &root))
         return;
 
@@ -139,12 +233,14 @@ static void aa64_enumerate_pci(void)
         fw_resource_t ecam;
         fw_property_t ranges;
         uint32_t buses[2];
-        const uint64_t bus_size = 1 << 20;
+        const uint64_t bus_size = 1ULL << 20;
         if (fw_node_resource(&child, 0, &ecam) || ecam.type != FW_RESOURCE_MEMORY ||
             fw_node_read_u32_array(&child, "bus-range", buses, 2) ||
             buses[0] != 0 || buses[1] > 255 || ecam.size < (buses[1] + 1) * bus_size ||
-            ecam.address >= (1ULL << 32) || ecam.size > (1ULL << 32) - ecam.address ||
             fw_node_property(&child, "ranges", &ranges) || ranges.size % 28)
+            return;
+
+        if (aa64_map_pci_ecam(ecam.address, ecam.size) < 0)
             return;
 
         /* The virt PCI root describes three child, two parent and two size
@@ -159,7 +255,7 @@ static void aa64_enumerate_pci(void)
                 size > (1ULL << 32) - address)
                 continue;
             if (!pci_mmio_aperture_register(0, address, size))
-                pci_enumerate(PAGE_OFFSET + ecam.address, 0, buses[1] + 1);
+                pci_enumerate(PAGE_OFFSET + ecam.address, 0, 1);
             return;
         }
     }
