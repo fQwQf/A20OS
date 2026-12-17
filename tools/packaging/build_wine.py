@@ -180,6 +180,42 @@ def source_archive() -> Path:
     return dest
 
 
+def _extract_tar_safe(tf: tarfile.TarFile, dest: Path, label: str) -> None:
+    """Extract a checksum-verified tar archive on Python 3.11.0+."""
+    if hasattr(tarfile, "tar_filter"):
+        tf.extractall(dest, filter="tar")
+        return
+    dest_root = os.path.realpath(dest)
+    members = tf.getmembers()
+    for member in members:
+        if member.isdev() or os.path.isabs(member.name):
+            raise RuntimeError(f"unsafe archive entry in {label}: {member.name}")
+        target = os.path.realpath(os.path.join(dest_root, member.name))
+        if os.path.commonpath([target, dest_root]) != dest_root:
+            raise RuntimeError(f"unsafe archive entry in {label}: {member.name}")
+        if member.issym() or member.islnk():
+            if os.path.isabs(member.linkname) or target == dest_root:
+                raise RuntimeError(
+                    f"unsafe archive link in {label}: {member.name} -> {member.linkname}"
+                )
+            if member.issym():
+                link_dir = os.path.dirname(member.name.rstrip("/" + os.sep))
+                link_target = os.path.realpath(
+                    os.path.join(dest_root, link_dir, member.linkname)
+                )
+            else:
+                link_target = os.path.realpath(
+                    os.path.join(dest_root, member.linkname)
+                )
+            if os.path.commonpath([link_target, dest_root]) != dest_root:
+                raise RuntimeError(
+                    f"unsafe archive link in {label}: {member.name} -> {member.linkname}"
+                )
+        if member.mode is not None:
+            member.mode &= 0o755
+    tf.extractall(dest, members=members)
+
+
 def ensure_llvm_mingw() -> Path:
     dest_arc = ROOT / f"build/downloads/{LLVM_MINGW_NAME}.tar.xz"
     dest_arc.parent.mkdir(parents=True, exist_ok=True)
@@ -208,7 +244,7 @@ def ensure_llvm_mingw() -> Path:
     extracted.parent.mkdir(parents=True, exist_ok=True)
     print(f"build_wine: extracting {dest_arc.name}...", flush=True)
     with tarfile.open(dest_arc, "r:xz") as tf:
-        tf.extractall(extracted.parent, filter="tar")
+        _extract_tar_safe(tf, extracted.parent, dest_arc.name)
     marker.write_text(LLVM_MINGW_SHA256 + "\n", encoding="utf-8")
     return extracted
 
