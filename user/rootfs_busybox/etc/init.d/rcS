@@ -43,6 +43,12 @@ else
 fi
 echo
 echo 'A20OS BusyBox RAMFS'
+if [ -x /bin/aic8800d ]; then
+    /bin/aic8800d --daemon &
+fi
+if [ -x /bin/parainstaller ]; then
+    /bin/parainstaller --httpd 8080 &
+fi
 
 if [ -r /etc/a20-ramfs-shell ] && read -r ramfs_mode < /etc/a20-ramfs-shell &&
     [ "$ramfs_mode" = surface-driver-test ]; then

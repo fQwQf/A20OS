@@ -15,6 +15,11 @@ ifeq ($(BOARD),arm-pc)
 $(error arm-pc has been replaced by BOARD=aarch64-efi MACHINE_PROFILE=surface-laptop-7)
 endif
 SURFACE_PLATFORM_DIR = $(KERNEL_DIR)/drivers/platform/surface-laptop-7
+PARA_PLATFORM_DIR = $(KERNEL_DIR)/drivers/platform/para
+PARA_PLATFORM_SRCS = $(PARA_PLATFORM_DIR)/machine.c
+ifeq ($(BOARD),para-rk)
+MACHINE_PROFILE := para
+endif
 WCN7850_DIR = $(KERNEL_DIR)/drivers/net/wireless/wcn7850
 MACHINE_PROFILE ?= generic
 SURFACE_PLATFORM_SRCS = $(addprefix $(SURFACE_PLATFORM_DIR)/, \
@@ -197,6 +202,7 @@ $(error RAMFS_FPU_TESTS=1 requires RAMFS_USER=1)
 endif
 endif
 RAMFS_MEDIA ?= 0
+PARA_INSTALLER ?= $(if $(and $(filter 1,$(RAMFS_USER)),$(or $(filter para,$(MACHINE_PROFILE)),$(filter para-rk,$(BOARD)))),1,0)
 RAMFS_DISTRO ?= 0
 ifeq ($(filter $(RAMFS_DISTRO),0 1),)
 $(error RAMFS_DISTRO must be 0 or 1)
@@ -468,8 +474,8 @@ STM32_WIFI_SSID ?=
 STM32_WIFI_PASSWORD ?=
 ifeq ($(ARCH),armv7m)
 BOARD ?= stm32f103
-STM32_FLASH_KB ?= 64
-STM32_RAM_KB ?= 20
+STM32_FLASH_KB ?= $(if $(filter para-ec,$(BOARD)),128,64)
+STM32_RAM_KB ?= $(if $(filter para-ec,$(BOARD)),32,20)
 STM32_XUANWU ?= 0
 else
 BOARD ?= qemu-virt-$(ARCH)
@@ -1127,7 +1133,7 @@ endif
 # Preserve established generic and STM32 output paths used by smoke, release,
 # flash, and QEMU runners. Options that change compiled code, including
 # embedded deployment and cooperative boot, get distinct output directories.
-BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest,)$(if $(filter 1,$(RAMFS_DRIVER_TEST)),-drvtest,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter 1,$(KERNEL_SELFTESTS)),-selftests,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_RUNTIME_TEST))),-rt-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(PCI_APERTURE_TEST))),-pciap-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_BOOT_SELFTESTS))),-drvboot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(HYP_TEST))),-hyp-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(BOOT_SELFTEST))),-boot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(CLUSTER_SELFTEST))),-clx-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)$(if $(filter 1,$(FDTABLE_CHUNKED)),-fdchunk,)$(if $(filter-out 0,$(NATIVE_HANDLE_QUOTA)),-htq$(NATIVE_HANDLE_QUOTA),)$(if $(filter 1,$(DUAL_ABI_BENCH_100K)),-a100k,)$(if $(filter 1,$(MCU_BENCH)),-mcubench,)$(if $(filter 1,$(DESKTOP_TABLE_BENCH)),-dtbench,)
+BUILD_VARIANT = $(if $(filter llvm,$(TOOLCHAIN)),llvm-rt-,)$(ABI)-$(if $(filter 1,$(BRINGUP)),bringup,dev)$(if $(filter 1,$(HI3861_LITEOS_DEMO)),-hi-demo,)$(if $(filter 1,$(RAMFS_USER)),-ramfs-user,)$(if $(filter 1,$(RAMFS_BUSYBOX)),-busybox,)$(if $(filter 1,$(RAMFS_DIAGNOSTICS)),-diagnostics,)$(if $(filter 1,$(RAMFS_FASTFETCH)),-fastfetch,)$(if $(filter 1,$(WIFI_RTW89)),-wifi,)$(if $(filter 1,$(WIFI_WCN7850)),-wcnwifi,)$(if $(filter 1,$(RAMFS_DESKTOP_TOOLS)),-desktop-tools,)$(if $(filter 1,$(RAMFS_RT_TESTS)),-rt-tests,)$(if $(filter 1,$(RAMFS_MEDIA)),-media,)$(if $(filter 1,$(PARA_INSTALLER)),-para,)$(if $(filter 1,$(RAMFS_DISTRO)),-distro,)$(if $(filter 1,$(RAMFS_GUI_TEST)),-guitest,)$(if $(filter 1,$(RAMFS_DRIVER_TEST)),-drvtest,)$(if $(filter 1,$(RAMFS_FPU_TESTS)),-fpu-test,)$(if $(and $(filter embedded,$(DRIVER_DEPLOYMENT)),$(filter-out armv7m,$(ARCH))),-embedded,)$(if $(filter 1,$(COOPERATIVE_BOOT)),-cooperative,)$(if $(filter 1,$(STORAGE_READ_ONLY)),-storage-ro,)$(if $(filter 1,$(EXTERNAL_ROOT)),-external-root,)$(if $(filter 1,$(NOMMU)),-nommu,)$(if $(filter-out 1,$(NR_CPUS)),-smp$(NR_CPUS),)$(if $(filter-out 1,$(NET_LANES)),-lanes$(NET_LANES),)$(if $(filter-out 2,$(NET_PROFILE)),-netp$(NET_PROFILE),)$(if $(and $(filter-out mcu,$(PROFILE)),$(filter-out 2,$(CLUSTER_PROFILE))),-clxp$(CLUSTER_PROFILE),)$(if $(filter 1,$(CONFIG_KERNEL_PREEMPT)),-preempt,)$(if $(filter 1,$(SMP_SELFTEST)),-smp-test,)$(if $(filter 1,$(KERNEL_SELFTESTS)),-selftests,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_RUNTIME_TEST))),-rt-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(PCI_APERTURE_TEST))),-pciap-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(DRIVER_BOOT_SELFTESTS))),-drvboot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(HYP_TEST))),-hyp-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(BOOT_SELFTEST))),-boot-test,)$(if $(and $(filter 0,$(KERNEL_SELFTESTS)),$(filter 1,$(CLUSTER_SELFTEST))),-clx-test,)$(if $(filter y,$(CONFIG_DRIVER_LIFECYCLE_TEST)),-driver-lifecycle,)$(if $(filter y,$(CONFIG_PLATFORM_IRQ_TEST)),-platform-irq,)$(if $(filter y,$(CONFIG_PCI_PIRQ_TEST)),-pirq-test,)$(if $(filter y,$(CONFIG_CHANNEL_DONATE_TEST)),-channel-donate-test,)$(if $(filter y,$(CONFIG_HDA_SMOKE_TEST)),-hda-smoke,)$(if $(filter y,$(CONFIG_NVME_SMOKE_TEST)),-nvme-smoke,)$(if $(filter 1,$(CONFIG_SLAB_DEBUG)),-slabdbg,)$(if $(filter-out y,$(CONFIG_XLATOR)),-noxlator)$(if $(filter 1,$(FDTABLE_CHUNKED)),-fdchunk,)$(if $(filter-out 0,$(NATIVE_HANDLE_QUOTA)),-htq$(NATIVE_HANDLE_QUOTA),)$(if $(filter 1,$(DUAL_ABI_BENCH_100K)),-a100k,)$(if $(filter 1,$(MCU_BENCH)),-mcubench,)$(if $(filter 1,$(DESKTOP_TABLE_BENCH)),-dtbench,)
 
 ifeq ($(RAMFS_BUSYBOX),1)
 ifeq ($(RAMFS_CONSOLE_AUTH),0)
@@ -1663,7 +1669,7 @@ ARCH_CFLAGS_aarch64     := -march=armv8-a -mgeneral-regs-only -fno-pic -mcmodel=
 ARCH_CFLAGS_x86_64      := -m64 -mcmodel=large -mno-red-zone -fno-pic -fno-pie -mgeneral-regs-only -fno-omit-frame-pointer \
                            -mstack-protector-guard=global
 ARCH_CFLAGS_arm32       := -march=armv7-a -marm -mfpu=vfpv3-d16 -mfloat-abi=hard -fno-short-enums -fno-pic -static -mno-unaligned-access -fno-omit-frame-pointer
-ARCH_CFLAGS_armv7m      := -mcpu=cortex-m3 -mthumb -mfloat-abi=soft -fno-short-enums -fno-pic -static \
+ARCH_CFLAGS_armv7m      := $(if $(filter para-ec,$(BOARD)),-mcpu=cortex-m4,-mcpu=cortex-m3) -mthumb -mfloat-abi=soft -fno-short-enums -fno-pic -static \
                            -ffunction-sections -fdata-sections -fno-unwind-tables \
                            -fno-asynchronous-unwind-tables
 ARCH_CFLAGS_riscv32     := -march=rv32imafdc -mabi=ilp32d -mcmodel=medany -fno-pic -static
@@ -2676,7 +2682,7 @@ endif
 
 LDFLAGS = -nostdlib -nostartfiles -Wl,--build-id=none -T $(LDSCRIPT) $(ARCH_LDFLAGS) $(LDFLAGS_NOMMU)
 ifeq ($(ARCH),armv7m)
-LDFLAGS += -Wl,--defsym=CLUSTER_NVRAM_LENGTH=$(if $(filter 1,$(STM32_QEMU)),0,$(if $(filter 16 32 64 128,$(STM32_FLASH_KB)),2,4))K \
+LDFLAGS += -Wl,--defsym=CLUSTER_NVRAM_LENGTH=$(if $(filter 1,$(STM32_QEMU)),0,$(if $(filter para-ec,$(BOARD)),4,$(if $(filter 16 32 64 128,$(STM32_FLASH_KB)),2,4)))K \
            -Wl,--defsym=FLASH_LENGTH=$(STM32_FLASH_KB)K \
            -Wl,--defsym=RAM_LENGTH=$(STM32_RAM_KB)K
 ifeq ($(MCU_SHARED_KERNEL),1)
@@ -2785,7 +2791,7 @@ KERNEL_SRC = $(wildcard $(KERNEL_DIR)/*.c) \
              $(wildcard $(KERNEL_DIR)/drvmod/*.c) \
              $(KERNEL_DIR)/arch/common/module_reloc.c $(KERNEL_DIR)/arch/common/elf_reloc.c \
              $(DRIVER_KERNEL_SRCS) \
-             $(if $(filter surface-laptop-7,$(MACHINE_PROFILE)),$(SURFACE_PLATFORM_SRCS),$(wildcard $(BOARD_DRIVER_DIR)/*.c)) \
+             $(if $(filter surface-laptop-7,$(MACHINE_PROFILE)),$(SURFACE_PLATFORM_SRCS),$(if $(filter para,$(MACHINE_PROFILE)),$(PARA_PLATFORM_SRCS) $(wildcard $(BOARD_DRIVER_DIR)/*.c),$(wildcard $(BOARD_DRIVER_DIR)/*.c))) \
              $(wildcard $(KERNEL_DIR)/arch/$(ARCH)/boards/$(BOARD)/*.c) \
              $(ABI_SRCS) \
              $(wildcard $(KERNEL_DIR)/syscall/*.c) \
@@ -3160,6 +3166,13 @@ endif
 ifeq ($(RAMFS_MEDIA),1)
 RAMFS_USER_PROGRAMS += videoplay audioplay
 CFLAGS += -DCONFIG_RAMFS_MEDIA
+endif
+ifeq ($(PARA_INSTALLER),1)
+ifneq ($(RAMFS_USER),1)
+$(error PARA_INSTALLER=1 requires RAMFS_USER=1)
+endif
+RAMFS_USER_PROGRAMS += parainstaller aic8800d
+CFLAGS += -DCONFIG_PARA_INSTALLER
 endif
 ifeq ($(RAMFS_DISTRO),1)
 CFLAGS += -DCONFIG_RAMFS_DISTRO

@@ -89,7 +89,8 @@ EMBEDDED_DEVICE_DRIVER_SRCS := \
     $(KERNEL_DIR)/drivers/usb/host/xhci.c \
     $(KERNEL_DIR)/drivers/usb/class/usb_hid.c \
     $(KERNEL_DIR)/drivers/usb/class/usb_hub.c \
-    $(KERNEL_DIR)/drivers/usb/class/usb_storage.c
+    $(KERNEL_DIR)/drivers/usb/class/usb_storage.c \
+    $(KERNEL_DIR)/drivers/usb/class/usb_cdc_ncm.c
 
 # Architecture-scoped and shared device implementations also used by drvmod wrappers.
 ifeq ($(filter $(ARCH),riscv64 aarch64 loongarch64),$(ARCH))
@@ -104,6 +105,14 @@ EMBEDDED_DEVICE_DRIVER_SRCS += \
     $(KERNEL_DIR)/drivers/input/ps2.c \
     $(KERNEL_DIR)/drivers/rtc/cmos_rtc.c \
     $(KERNEL_DIR)/drivers/security/tpm.c
+endif
+
+ifeq ($(ARCH),aarch64)
+EMBEDDED_DEVICE_DRIVER_SRCS += \
+    $(KERNEL_DIR)/drivers/net/dwmac_rk.c \
+    $(KERNEL_DIR)/drivers/net/aic8800_broker.c \
+    $(KERNEL_DIR)/drivers/audio/es8388_i2s.c \
+    $(KERNEL_DIR)/drivers/platform/para/para_pmu_ec.c
 endif
 
 DRIVER_TEST_SRCS :=

@@ -1,0 +1,33 @@
+# Para Card (6.80 mm 四口零缺口全 USB-C 超薄计算卡, RK3572 8 核 + C3 DP Alt-Mode 4K60 + AIC8800D80 SDIO Wi-Fi 6)
+# 烧录于板载 16 MiB QSPI NOR a20os_parainstaller_fit 分区 (0x280000, xz -9 压缩 < 4.2 MiB)
+name = "para-card-rescue"
+description = "Para Card RK3572 16 MiB QSPI NOR rescue + C3 Type-C DP Alt-Mode 4K60 + AIC8800D80 SoftAP ParaInstaller"
+arch = "aarch64"
+board = "para-rk"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+smp = 8
+allow_unverified_smp = true
+
+[rootfs]
+early_drivers = [
+  "rtc", "sdhci", "dw-sdio", "nvme", "dwmac-rk", "aic8800-sdio",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+boot_report = true
+report = "error"

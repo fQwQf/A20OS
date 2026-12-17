@@ -911,14 +911,6 @@ const char *drv_sdk_dev_name(a20_sdk_dev_t dev)
 
 /* ---- export table (the loader's symbol whitelist) ---- */
 
-/* Ports without module-specific symbols need no additional exports.  A
- * one-entry sentinel keeps bounds-based diagnostics valid in builds whose
- * architecture does not provide drvmod_exports.c. */
-__attribute__((weak)) const struct drv_export arch_drv_export_table[] = {
-    { "", NULL },
-};
-__attribute__((weak)) const unsigned arch_drv_export_count = 1;
-
 struct drv_export_runtime {
     struct drv_export_runtime *next;
     const struct drv_export *table;
@@ -1028,10 +1020,11 @@ const void *drv_export_resolve(const char *name)
                 }
         spin_unlock_irqrestore(&g_drv_exports_lock, flags);
     }
-    for (unsigned i = 0; i < arch_drv_export_count; i++)
-        if (arch_drv_export_table[i].name &&
-            strcmp(arch_drv_export_table[i].name, name) == 0)
-            return arch_drv_export_table[i].addr;
+    if (arch_drv_export_table && arch_drv_export_count)
+        for (unsigned i = 0; i < arch_drv_export_count; i++)
+            if (arch_drv_export_table[i].name &&
+                strcmp(arch_drv_export_table[i].name, name) == 0)
+                return arch_drv_export_table[i].addr;
     return NULL;
 }
 extern bus_type_t platform_bus;

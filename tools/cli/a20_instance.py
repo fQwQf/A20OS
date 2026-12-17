@@ -30,7 +30,7 @@ QEMU_RUNNABLE_ARCHES: Final = (
 )
 PHYSICAL_ONLY_BOARDS: Final = frozenset({
     "hi3861", "pine-a64", "licheerv-nano", "ls2k0300", "m0sense-bl702",
-    "lichee-pi-zero", "quartz64-zero", "rock5b", "ox64",
+    "lichee-pi-zero", "quartz64-zero", "rock5b", "para-rk", "ox64",
 })
 # Capability arch matrices (nommu, swap, xlator, ramfs-user, smp-verified-qemu)
 # moved to components/trim.toml -- the same registry the Makefile consumes via

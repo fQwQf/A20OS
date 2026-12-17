@@ -1,0 +1,18 @@
+# Para Book Lite (A14) & Para Book (P15) 笔记本嵌入式控制器固件
+# 目标芯片: STM32G431GBU6 (UFQFPN-28 4x4 mm, LCSC C529463, 170 MHz Cortex-M4F, 128 KiB Flash / 32 KiB SRAM)
+# 通过 USART2 115200 8N1 SLIP 作为 A20OS 异构集群 Leaf 节点 ("para.ec.ctrl") 与主 SoC 协同
+name = "para-ec"
+description = "Para Book Lite (A14) & Para Book (P15) STM32G431GBU6 170 MHz Cortex-M4F EC + A20OS SLIP Leaf"
+arch = "armv7m"
+board = "para-ec"
+abi = "native"
+
+[stm32]
+flash_kb = 128
+ram_kb = 32
+
+[flash]
+tool = "openocd-stm32g4"
+interface = "interface/cmsis-dap.cfg"
+transport = "swd"
+adapter_khz = 2000

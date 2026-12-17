@@ -153,4 +153,4 @@ board_exclusions = ["licheerv-nano", "milk-v-duo", "ox64"]
 # ARCH values; anything absent gets no extra defines.
 [arch-cppflags]
 x86_64 = ["-DCONFIG_IOPORT", "-DCONFIG_AHCI", "-DCONFIG_PCI_MMIO_BASE_LEGACY"]
-aarch64 = ["-DCONFIG_TRAP_ESR_DIAG"]
+aarch64 = ["-DCONFIG_TRAP_ESR_DIAG", "-DCONFIG_AHCI"]

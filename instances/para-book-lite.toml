@@ -1,0 +1,38 @@
+# Para Book Lite (A14 无风扇均热板轻薄笔记本, RK3588 8 核 + RTL8852BE Wi-Fi 6 + STM32G431GBU6 A20OS EC)
+name = "para-book-lite"
+description = "Para Book Lite (A14) RK3588 fanless VC UEFI + I2C-HID + ES8388 + STM32G431GBU6 SLIP EC"
+arch = "aarch64"
+board = "aarch64-efi"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+platform = "para"
+smp = 8
+allow_unverified_smp = true
+
+[package]
+kind = "uefi-image"
+variant = "text"
+
+[rootfs]
+early_drivers = [
+  "rtc", "sdhci", "nvme", "rtw89-pci",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "i2c-hid", "es8388-codec", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+loader = true
+boot_report = true
+report = "error"
