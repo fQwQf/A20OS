@@ -1095,13 +1095,15 @@ static void fill_recv_meta(const net_socket_t *s,
 static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
 {
     net_socket_t *s = state->socket;
-    for (unsigned i = 0; i < BSD_RX_DRAIN; ++i) {
+    int woke = 0;
+    unsigned i;
+    for (i = 0; i < BSD_RX_DRAIN; ++i) {
         if (__atomic_load_n(&state->closing, __ATOMIC_ACQUIRE) || state->fd < 0 ||
-            __atomic_load_n(&state->connecting, __ATOMIC_ACQUIRE)) return 0;
+            __atomic_load_n(&state->connecting, __ATOMIC_ACQUIRE)) break;
         uint64_t flags = net_sock_lock(s);
         int full = s->closed || s->rx_count >= NET_MAX_QUEUE;
         net_sock_unlock(s, flags);
-        if (full) return 0;
+        if (full) break;
 
         uint8_t address[NET_SOCKADDR_MAX];
         size_t address_length = sizeof(address);
@@ -1111,15 +1113,14 @@ static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
         uint8_t *pre_buf = NULL;
         void *buffer = NULL;
         if (state->kind == BSD_KIND_TCP && stream_ready > 0) {
-            if (stream_ready < capacity)
-                capacity = (size_t)stream_ready;
+            if (stream_ready < capacity) capacity = (size_t)stream_ready;
             pre = net_msg_alloc_buf(capacity, &pre_buf);
             buffer = pre_buf ? (void *)pre_buf : (void *)rx_stream;
         } else {
             buffer = state->kind == BSD_KIND_TCP ? (void *)rx_stream
                                                  : (void *)rx_datagram;
         }
-        if (!buffer) return 0;
+        if (!buffer) break;
         a20_bsd_pktinfo_t pinfo;
         __atomic_add_fetch(&rx_probes, 1, __ATOMIC_RELAXED);
         int got = a20_bsd_port_socket_recv_meta(state->fd, buffer, capacity, 0,
@@ -1127,17 +1128,17 @@ static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
                                                 &pinfo);
         if (got == -EAGAIN) {
             if (pre) net_msg_free(pre);
-            return 0;
+            break;
         }
         if (got < 0) {
             if (pre) net_msg_free(pre);
-            if (got == -ENOTCONN || got == -EINVAL) return 0;
+            if (got == -ENOTCONN || got == -EINVAL) break;
             flags = net_sock_lock(s);
             s->pending_error = -got;
             if (state->kind == BSD_KIND_TCP) s->peer_closed = 1;
             net_sock_unlock(s, flags);
-            wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
-            return 0;
+            woke = 1;
+            break;
         }
         if (state->bound_if && pinfo.ifindex != state->bound_if) {
             if (pre) net_msg_free(pre);
@@ -1145,12 +1146,12 @@ static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
         }
         if (got == 0) {
             if (pre) net_msg_free(pre);
-            if (state->kind != BSD_KIND_TCP) return 0;
+            if (state->kind != BSD_KIND_TCP) break;
             flags = net_sock_lock(s);
             s->peer_closed = 1;
             net_sock_unlock(s, flags);
-            wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
-            return 0;
+            woke = 1;
+            break;
         }
         net_recv_meta_t meta;
         const net_recv_meta_t *meta_ptr = NULL;
@@ -1170,16 +1171,17 @@ static int receive_one(bsd_socket_t *state, uint64_t stream_ready)
         if (queued < 0) {
             if (pre) net_msg_free(pre);
             __atomic_add_fetch(&rx_drops, 1, __ATOMIC_RELAXED);
-            return 0;
+            break;
         }
-        wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
+        woke = 1;
         if (stream_ready != 0) {
-            if ((uint64_t)got >= stream_ready)
-                return 0;
+            if ((uint64_t)got >= stream_ready) break;
             stream_ready -= (uint64_t)got;
         }
     }
-    return 1;
+    if (woke)
+        wait_queue_wake_all(&s->read_waitq, 0, PROC_WAKE_EVENT);
+    return i == BSD_RX_DRAIN;
 }
 
 static int progress_socket(bsd_socket_t *state, int do_io,
@@ -1257,8 +1259,9 @@ static int socket_progress_ready(a20_bsd_ready_t *ready, unsigned capacity,
     return count;
 }
 
-/* A loopback packet is already in the local protocol domain. Process one
- * readiness batch so the peer can run without waiting for the worker. */
+/* A loopback packet is already in the local protocol domain. Process
+ * readiness inline and flush the resulting loopback TCP ACK / window update
+ * in the same domain hold so neither side waits for the worker or timer. */
 static void loopback_send_progress(void *argument)
 {
     (void)argument;
@@ -1266,14 +1269,22 @@ static void loopback_send_progress(void *argument)
         a20_bsd_executor_notify();
         return;
     }
-    a20_bsd_port_protocol_progress();
     a20_bsd_ready_t ready[BSD_INLINE_READY_BATCH];
-    int more = 0;
-    int count = socket_progress_ready(ready, ARRAY_SIZE(ready), &more);
-    if (count < 0)
-        __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
-    if (count < 0 || count >= (int)ARRAY_SIZE(ready) || more)
-        a20_bsd_executor_notify();
+    int need_notify = 0, last_count = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        a20_bsd_port_protocol_progress();
+        int more = 0;
+        last_count = socket_progress_ready(ready, ARRAY_SIZE(ready), &more);
+        if (last_count < 0) {
+            __atomic_store_n(&readiness_broken, 1, __ATOMIC_RELEASE);
+            a20_bsd_executor_notify();
+            return;
+        }
+        if (last_count >= (int)ARRAY_SIZE(ready) || more) need_notify = 1;
+        if (last_count == 0) break;
+    }
+    if (last_count > 0) a20_bsd_port_protocol_progress();
+    if (need_notify) a20_bsd_executor_notify();
 }
 
 void a20_bsd_socket_progress(void)
@@ -1295,7 +1306,9 @@ void a20_bsd_socket_progress(void)
             progress_sweep(1);
             return;
         }
-        if (count < BSD_READY_BATCH) break;
+        if (count == 0) break;
+        /* Flush loopback TCP ACKs / window updates generated by drains. */
+        a20_bsd_port_protocol_progress();
     }
 }
 

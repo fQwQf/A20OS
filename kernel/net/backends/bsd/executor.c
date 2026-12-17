@@ -94,7 +94,7 @@ static bsd_job_t *take_job(void)
     uint64_t flags = spin_lock_irqsave(&executor_lock);
     bsd_job_t *job = job_head;
     if (job) {
-        __atomic_store_n(&job_head, job->next, __ATOMIC_RELEASE);
+        job_head = job->next;
         if (!job_head) job_tail = &job_head;
     }
     spin_unlock_irqrestore(&executor_lock, flags);
@@ -217,11 +217,7 @@ int a20_bsd_executor_call_send(a20_bsd_executor_job_t run, void *argument,
     if (a20_bsd_executor_is_current()) return run(argument);
     if (!a20_bsd_executor_ready() || !proc_current()) return -ENETDOWN;
 
-    bool direct = inline_progress != NULL &&
-        __atomic_load_n(&job_head, __ATOMIC_ACQUIRE) == NULL;
-    if (direct)
-        mutex_lock(&domain_lock);
-    if (direct || mutex_trylock(&domain_lock)) {
+    if (mutex_trylock(&domain_lock)) {
         uint64_t flags = spin_lock_irqsave(&executor_lock);
         bool empty = job_head == NULL;
         spin_unlock_irqrestore(&executor_lock, flags);
@@ -258,10 +254,7 @@ int a20_bsd_executor_call(a20_bsd_executor_job_t run, void *argument)
         return -ENETDOWN;
     }
     job.next = NULL;
-    if (job_tail == &job_head)
-        __atomic_store_n(&job_head, &job, __ATOMIC_RELEASE);
-    else
-        *job_tail = &job;
+    *job_tail = &job;
     job_tail = &job.next;
     spin_unlock_irqrestore(&executor_lock, flags);
     a20_bsd_executor_notify();
