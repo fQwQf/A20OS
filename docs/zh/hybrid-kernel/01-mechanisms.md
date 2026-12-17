@@ -12,7 +12,7 @@
 
 契约：
 
-- 回复阶段复用 `recv_begin_donate`（UP 下含捐赠语义）；
+- 回复阶段复用 `recv_begin_donate`（含同核捐赠语义，SMP 同 CPU 同样生效）；
 - 句柄随请求/回复传递，接收权限按 `ρ_recv = ρ_send ∩ ρ_transfer` 收敛；
 - 对端关闭返回 `CANCELED`；`NONBLOCK` 语义与普通 send/recv 一致；
 - 发送方必须用 NULL 句柄数组表示"无句柄"（空数组被视为非法参数）。
@@ -25,7 +25,7 @@
 
 - 捐赠深度恒为 1（捐赠者已 BLOCKED，不可再运行）；
 - 跨 CPU、目标未停驻等不满足条件时回退普通调度路径，行为与常规 park/wake 完全一致；
-- **仅限 UP**（`CONFIG_NR_CPUS == 1`）：SMP 下捐赠需要跨核唤醒簿记（`kernel/proc/current.c` 的 `PER_CPU_CURRENT_VALIDATION`），当前禁用，SMP 一律走验证过的普通 park/wake 路径；
+- **同核捐赠（含 SMP）**：仅当目标任务已完全 PARKED、BLOCKED 且位于当前 CPU 时直接切换；跨 CPU、目标处于 PREPARING 或其他不满足条件的情况回退普通 park/wake 与 priority-preempt 路径；
 - send 阶段的唤醒必须延迟（`a20_channel_send_dwc` 的 `defer_wake`），捐赠不可行时由 `recv_begin_donate` 补发延迟唤醒。
 
 ## 服务监管协议（svcmgr）

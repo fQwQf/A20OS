@@ -54,7 +54,7 @@ graph TD
 | 机制 | 位置 | 语义 |
 |------|------|------|
 | `channel_call` 融合 RPC | `syscall 0x0508` | 一次陷入完成请求发送 + 回复等待 |
-| 时间片捐赠 | `proc_park_commit_donate` | 同步 IPC 把剩余时间片直接交给被调者（仅 UP） |
+| 时间片捐赠 | `proc_park_commit_donate` | 同步 IPC 把剩余时间片直接交给同 CPU 的被调者（含 SMP 同核；跨核回退） |
 | 服务监管 svcmgr | `user/svc/svcmgr.rs` | 清单拉起、健康探针、崩溃检测、指数退避重启、注册表 serve |
 | 服务注册表 | `syscall 0x0A03` | 按名解析服务端点，崩溃后自动重绑 |
 | 共享内存 SPSC 环 | `user/liba20rt/a20_shmring.h` | 跨进程数据面，非满非空路径零 syscall |
@@ -100,7 +100,7 @@ graph TD
 
 ### IPC 快路径
 
-`channel_call` 一次陷入完成"发送请求 + 等待回复"，单次句柄查找与参数校验；服务端唤醒走 priority-preempt 快路径，两个 ABI 共享。时间片捐赠在此基础上把同步 IPC 的两次调度排队减少为一次直接切换（UP）。
+`channel_call` 一次陷入完成"发送请求 + 等待回复"，单次句柄查找与参数校验；服务端唤醒走 priority-preempt 快路径，两个 ABI 共享。时间片捐赠在此基础上把同步 IPC 的两次调度排队减少为一次直接切换（同 CPU，含 SMP 同核；跨核回退 priority-preempt）。
 
 ### 服务化与稳定性
 
