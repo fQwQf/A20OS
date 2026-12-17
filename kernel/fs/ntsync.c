@@ -459,183 +459,77 @@ static int ntsync_try_immediate_locked(ntsync_obj_t **objs, uint32_t count,
     return 0;
 }
 
-static int ntsync_wait_objs(ntsync_dev_t *dev, void *user_arg, bool all)
+static int ntsync_pin_obj(ntsync_dev_t *dev, int fd, uint32_t owner,
+                          vfile_t **vfiles, uint32_t *nvfiles,
+                          ntsync_obj_t **out)
 {
-    struct ntsync_wait_args args;
-    if (!user_arg)
-        return -EFAULT;
-    if (copy_from_user(&args, user_arg, sizeof(args)) < 0)
-        return -EFAULT;
-
-    if ((args.flags & ~NTSYNC_WAIT_REALTIME) != 0)
+    vfile_t *vf = fdtable_get_current_file_ref(fd);
+    if (!vf)
         return -EINVAL;
-    if (args.pad != 0)
+    vfiles[(*nvfiles)++] = vf;
+    if (vf->ops != &g_ntsync_obj_ops || !vf->priv)
         return -EINVAL;
-    if (args.count > NTSYNC_MAX_WAIT_COUNT)
+    ntsync_obj_t *obj = (ntsync_obj_t *)vf->priv;
+    if (obj->dev != dev || (obj->type == NTSYNC_TYPE_MUTEX && owner == 0))
         return -EINVAL;
-    if (args.count > 0 && args.objs == 0)
+    *out = obj;
+    return 0;
+}
+
+static int ntsync_wait_report(void *user_arg, struct ntsync_wait_args *args,
+                              uint32_t index, uint8_t ownerdead)
+{
+    args->index = index;
+    if (copy_to_user(user_arg, args, sizeof(*args)) < 0)
         return -EFAULT;
+    return ownerdead ? -EOWNERDEAD : 0;
+}
 
-    int fds[NTSYNC_MAX_WAIT_COUNT];
-    if (args.count > 0) {
-        if (copy_from_user(fds, (void *)(uintptr_t)args.objs,
-                           (size_t)args.count * sizeof(int)) < 0)
-            return -EFAULT;
-    }
-
-    vfile_t *vfiles[NTSYNC_MAX_WAIT_COUNT + 1U];
-    ntsync_obj_t *objs[NTSYNC_MAX_WAIT_COUNT];
-    ntsync_obj_t *alert = NULL;
-    uint32_t nvfiles = 0;
-    int rc = 0;
-
-    for (uint32_t i = 0; i < args.count; i++) {
-        vfile_t *vf = fdtable_get_current_file_ref(fds[i]);
-        if (!vf) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        vfiles[nvfiles++] = vf;
-        if (vf->ops != &g_ntsync_obj_ops || !vf->priv) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        ntsync_obj_t *obj = (ntsync_obj_t *)vf->priv;
-        if (obj->dev != dev) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        if (obj->type == NTSYNC_TYPE_MUTEX && args.owner == 0) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        objs[i] = obj;
-    }
-
-    if (args.alert != 0) {
-        vfile_t *avf = fdtable_get_current_file_ref((int)args.alert);
-        if (!avf) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        vfiles[nvfiles++] = avf;
-        if (avf->ops != &g_ntsync_obj_ops || !avf->priv) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        alert = (ntsync_obj_t *)avf->priv;
-        if (alert->dev != dev) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-        if (alert->type == NTSYNC_TYPE_MUTEX && args.owner == 0) {
-            rc = -EINVAL;
-            goto put_vfiles;
-        }
-    }
-
-    /* WAIT_ALL forbids duplicate objects (matches Linux drivers/misc/ntsync.c). */
-    if (all && args.count > 1) {
-        for (uint32_t i = 0; i < args.count; i++) {
-            for (uint32_t j = i + 1; j < args.count; j++) {
-                if (objs[i] == objs[j]) {
-                    rc = -EINVAL;
-                    goto put_vfiles;
-                }
-            }
-        }
-    }
-
-    /* Fast path: try immediate acquisition without allocating waiter state. */
-    uint32_t out_index = 0;
-    uint8_t out_ownerdead = 0;
-    spin_lock(&dev->lock);
-    int imm = ntsync_try_immediate_locked(objs, args.count, alert, all,
-                                          args.owner, &out_index, &out_ownerdead);
-    spin_unlock(&dev->lock);
-    if (imm < 0) {
-        rc = imm;
-        goto put_vfiles;
-    }
-    if (imm > 0) {
-        args.index = out_index;
-        if (copy_to_user(user_arg, &args, sizeof(args)) < 0)
-            rc = -EFAULT;
-        else
-            rc = out_ownerdead ? -EOWNERDEAD : 0;
-        goto put_vfiles;
-    }
-
-    if (args.timeout == 0) {
-        rc = -ETIMEDOUT;
-        goto put_vfiles;
-    }
-
+static int ntsync_wait_park_loop(ntsync_dev_t *dev, void *user_arg,
+                                 struct ntsync_wait_args *args,
+                                 ntsync_obj_t **objs, ntsync_obj_t *alert,
+                                 bool all)
+{
     ntsync_q_t *q = kcalloc(1, sizeof(*q));
-    if (!q) {
-        rc = -ENOMEM;
-        goto put_vfiles;
-    }
+    if (!q)
+        return -ENOMEM;
 
-    q->owner = args.owner;
-    q->count = args.count;
+    q->owner = args->owner;
+    q->count = args->count;
     q->all = all ? 1 : 0;
     q->has_alert = alert ? 1 : 0;
-    q->total = args.count + (alert ? 1U : 0U);
+    q->total = args->count + (alert ? 1U : 0U);
+    for (uint32_t i = 0; i < args->count; i++)
+        q->entries[i] = (ntsync_q_entry_t){ .q = q, .obj = objs[i], .index = i, .is_all = all ? 1 : 0 };
+    if (alert)
+        q->entries[args->count] = (ntsync_q_entry_t){ .q = q, .obj = alert, .index = args->count };
 
-    for (uint32_t i = 0; i < args.count; i++) {
-        q->entries[i].q = q;
-        q->entries[i].obj = objs[i];
-        q->entries[i].index = i;
-        q->entries[i].is_all = all ? 1 : 0;
-    }
-    if (alert) {
-        q->entries[args.count].q = q;
-        q->entries[args.count].obj = alert;
-        q->entries[args.count].index = args.count;
-        q->entries[args.count].is_all = 0;
-    }
-
+    int rc = 0;
+    uint32_t out_index = 0;
+    uint8_t out_ownerdead = 0;
     for (;;) {
         uint64_t deadline = 0;
-        int trc = ntsync_calc_deadline_ticks(args.timeout, args.flags, &deadline);
-        if (trc < 0) {
-            rc = trc;
+        rc = ntsync_calc_deadline_ticks(args->timeout, args->flags, &deadline);
+        if (rc < 0)
+            break;
+        if (!q->wake_node && !(q->wake_node = kcalloc(1, sizeof(*q->wake_node)))) {
+            rc = -ENOMEM;
             break;
         }
-
-        if (!q->wake_node) {
-            q->wake_node = kcalloc(1, sizeof(*q->wake_node));
-            if (!q->wake_node) {
-                rc = -ENOMEM;
-                break;
-            }
-        }
-
         proc_wait_token_t token = proc_park_prepare(PROC_WAIT_INTERRUPTIBLE, deadline);
         if (!token.task) {
-            rc = (token.prepare_error == PROC_PARK_PREPARE_TIMEOUT_CAPACITY)
-                     ? -EAGAIN
-                     : -ENOMEM;
+            rc = (token.prepare_error == PROC_PARK_PREPARE_TIMEOUT_CAPACITY) ? -EAGAIN : -ENOMEM;
             break;
         }
 
         spin_lock(&dev->lock);
-        imm = ntsync_try_immediate_locked(objs, args.count, alert, all,
-                                          args.owner, &out_index, &out_ownerdead);
+        int imm = ntsync_try_immediate_locked(objs, args->count, alert, all,
+                                              args->owner, &out_index, &out_ownerdead);
         if (imm != 0) {
             spin_unlock(&dev->lock);
             (void)proc_park_cancel(token);
             proc_park_finish(token);
-            if (imm < 0) {
-                rc = imm;
-            } else {
-                args.index = out_index;
-                if (copy_to_user(user_arg, &args, sizeof(args)) < 0)
-                    rc = -EFAULT;
-                else
-                    rc = out_ownerdead ? -EOWNERDEAD : 0;
-            }
+            rc = imm < 0 ? imm : ntsync_wait_report(user_arg, args, out_index, out_ownerdead);
             break;
         }
 
@@ -645,8 +539,7 @@ static int ntsync_wait_objs(ntsync_dev_t *dev, void *user_arg, bool all)
         q->overflow = 0;
         for (uint32_t i = 0; i < q->total; i++) {
             ntsync_q_entry_t *e = &q->entries[i];
-            ntsync_list_t *list = e->is_all ? &e->obj->all_waiters : &e->obj->any_waiters;
-            ntsync_list_append(list, e);
+            ntsync_list_append(e->is_all ? &e->obj->all_waiters : &e->obj->any_waiters, e);
         }
         spin_unlock(&dev->lock);
 
@@ -660,31 +553,74 @@ static int ntsync_wait_objs(ntsync_dev_t *dev, void *user_arg, bool all)
         q->token.task = NULL;
         q->token.seq = 0;
         spin_unlock(&dev->lock);
-
         proc_park_finish(token);
 
-        if (ovf) {
-            rc = -EOVERFLOW;
-            break;
-        }
-        if (signaled >= 0) {
-            args.index = (uint32_t)signaled;
-            if (copy_to_user(user_arg, &args, sizeof(args)) < 0)
-                rc = -EFAULT;
-            else
-                rc = dead ? -EOWNERDEAD : 0;
-            break;
-        }
-        if (proc_wake_reason_is_task_interrupt(reason)) {
-            rc = -ERESTARTSYS;
-            break;
-        }
-        /* Spurious wake or timer tick expiry: loop and recheck clock deadline. */
+        if (ovf) { rc = -EOVERFLOW; break; }
+        if (signaled >= 0) { rc = ntsync_wait_report(user_arg, args, (uint32_t)signaled, dead); break; }
+        if (proc_wake_reason_is_task_interrupt(reason)) { rc = -ERESTARTSYS; break; }
     }
 
     if (q->wake_node)
         kfree(q->wake_node);
     kfree(q);
+    return rc;
+}
+
+static int ntsync_wait_objs(ntsync_dev_t *dev, void *user_arg, bool all)
+{
+    struct ntsync_wait_args args;
+    if (!user_arg || copy_from_user(&args, user_arg, sizeof(args)) < 0)
+        return -EFAULT;
+    if ((args.flags & ~NTSYNC_WAIT_REALTIME) != 0 || args.pad != 0 ||
+        args.count > NTSYNC_MAX_WAIT_COUNT)
+        return -EINVAL;
+    if (args.count > 0 && args.objs == 0)
+        return -EFAULT;
+
+    int fds[NTSYNC_MAX_WAIT_COUNT];
+    if (args.count > 0 &&
+        copy_from_user(fds, (void *)(uintptr_t)args.objs,
+                       (size_t)args.count * sizeof(int)) < 0)
+        return -EFAULT;
+
+    vfile_t *vfiles[NTSYNC_MAX_WAIT_COUNT + 1U];
+    ntsync_obj_t *objs[NTSYNC_MAX_WAIT_COUNT];
+    ntsync_obj_t *alert = NULL;
+    uint32_t nvfiles = 0;
+    int rc = 0;
+
+    for (uint32_t i = 0; i < args.count; i++) {
+        if ((rc = ntsync_pin_obj(dev, fds[i], args.owner, vfiles, &nvfiles, &objs[i])) < 0)
+            goto put_vfiles;
+    }
+    if (args.alert != 0 &&
+        (rc = ntsync_pin_obj(dev, (int)args.alert, args.owner, vfiles, &nvfiles, &alert)) < 0)
+        goto put_vfiles;
+
+    /* WAIT_ALL forbids duplicate objects (matches Linux drivers/misc/ntsync.c). */
+    if (all && args.count > 1) {
+        for (uint32_t i = 0; i < args.count; i++) {
+            for (uint32_t j = i + 1; j < args.count; j++) {
+                if (objs[i] == objs[j]) { rc = -EINVAL; goto put_vfiles; }
+            }
+        }
+    }
+
+    uint32_t out_index = 0;
+    uint8_t out_ownerdead = 0;
+    spin_lock(&dev->lock);
+    int imm = ntsync_try_immediate_locked(objs, args.count, alert, all,
+                                          args.owner, &out_index, &out_ownerdead);
+    spin_unlock(&dev->lock);
+    if (imm < 0) {
+        rc = imm;
+    } else if (imm > 0) {
+        rc = ntsync_wait_report(user_arg, &args, out_index, out_ownerdead);
+    } else if (args.timeout == 0) {
+        rc = -ETIMEDOUT;
+    } else {
+        rc = ntsync_wait_park_loop(dev, user_arg, &args, objs, alert, all);
+    }
 
 put_vfiles:
     for (uint32_t i = 0; i < nvfiles; i++)

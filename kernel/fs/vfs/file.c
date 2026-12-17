@@ -250,25 +250,66 @@ static bool vfs_write_blocked_by_seals(vfile_t *vf, size_t write_start,
            (write_start > old_size || count > old_size - write_start);
 }
 
+static mutex_t *vfs_write_lock_for(vfile_t *vf, int use_page_cache)
+{
+    if (!vf->vnode)
+        return NULL;
+    int is_sealable = vfile_is_memfd(vf) ||
+        (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS);
+    int pc_lock = use_page_cache &&
+        (!(vf->flags & O_DIRECT) ||
+         (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS));
+    return (is_sealable || pc_lock) ? &vf->vnode->write_lock : NULL;
+}
+
+static void vfs_write_finish_vnode(vfile_t *vf, const char *buf,
+                                   size_t write_start, size_t old_size,
+                                   size_t written, int use_page_cache,
+                                   int has_mmap_cache, int buffered_write)
+{
+    size_t new_end = write_start + written;
+    if (new_end > old_size)
+        quota_account_space(vf->vnode, new_end - old_size);
+    if (use_page_cache && !(vf->flags & O_DIRECT) && !buffered_write)
+        page_cache_update_after_write(vf->vnode, write_start, old_size, buf, written);
+    else if (((vf->flags & O_DIRECT) && use_page_cache) ||
+             (!use_page_cache && has_mmap_cache))
+        page_cache_invalidate_uptodate_range(vf->vnode, write_start, new_end);
+    vfs_touch_mtime(vf->vnode);
+    vfs_notify_write(vf->vnode);
+}
+
+static int vfs_write_apply_rlimit(vfile_t *vf, size_t write_start,
+                                  size_t *count_io,
+                                  enum vfs_write_context context)
+{
+    if (context == VFS_WRITE_KERNEL || !*count_io || !vf->vnode ||
+        (vf->vnode->mode & S_IFMT) != S_IFREG)
+        return 0;
+    uint64_t limit = current_file_size_limit();
+    if (write_start >= limit)
+        return context == VFS_WRITE_CONTINUE ? 1 : file_size_limit_exceeded();
+    if (*count_io > limit - write_start)
+        *count_io = (size_t)(limit - write_start);
+    return 0;
+}
+
 static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
                                enum vfs_write_context context)
 {
-    if (!vf)
-        return -EBADF;
-    if (vf->backend_close_done)
-        return -ESHUTDOWN;
-    if ((vf->flags & O_PATH) || ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
-        !vfs_should_write(vf->flags)))
+    if (!vf) return -EBADF;
+    if (vf->backend_close_done) return -ESHUTDOWN;
+    if ((vf->flags & O_PATH) ||
+        ((vf->vnode || vfs_is_pipe_vfile(vf) || vfs_is_char_device_vfile(vf)) &&
+         !vfs_should_write(vf->flags)))
         return -EBADF;
     if (vfs_is_pipe_vfile(vf) || (vf->vnode && vf->vnode->type == VFS_FT_SPECIAL))
         return vfs_write_special_file(vf, buf, count);
     size_t pre_size = vf->vnode ? vf->vnode->size : 0;
     size_t pre_start = (vf->flags & O_APPEND) ? pre_size : vf->offset;
-    if (vfs_write_blocked_by_seals(vf, pre_start, pre_size, count))
-        return -EPERM;
+    if (vfs_write_blocked_by_seals(vf, pre_start, pre_size, count)) return -EPERM;
     if (vf->vnode && devfs_write_discards_payload(vf)) {
-        if (vf->flags & O_APPEND)
-            vf->offset = vf->vnode->size;
+        if (vf->flags & O_APPEND) vf->offset = vf->vnode->size;
         int result = vf->ops->write(vf, buf, count);
         if (result > 0) {
             vfs_notify_write(vf->vnode);
@@ -276,8 +317,7 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
         }
         return result;
     }
-    if (!vf->ops || !vf->ops->write)
-        return -EBADF;
+    if (!vf->ops || !vf->ops->write) return -EBADF;
     int use_page_cache = vfs_file_uses_page_cache(vf->vnode);
     int has_mmap_cache = vf->vnode && vf->vnode->ops && vf->vnode->ops->readpage;
     int buffered_write = !(vf->flags & O_DIRECT) && vfs_file_uses_buffered_write(vf->vnode);
@@ -287,56 +327,29 @@ static int vfs_write_file_impl(vfile_t *vf, const char *buf, size_t count,
         page_cache_invalidate_uptodate_range(vf->vnode, (uint64_t)cur_off,
                                               (uint64_t)(cur_off + count));
     }
-    int is_sealable = vf->vnode && (vfile_is_memfd(vf) ||
-        (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_RAMFS));
-    mutex_t *write_lock = vf->vnode && (is_sealable ||
-        (use_page_cache && (!(vf->flags & O_DIRECT) ||
-            (vf->vnode->mnt && vf->vnode->mnt->type == FS_TYPE_BTRFS))))
-        ? &vf->vnode->write_lock : NULL;
-    if (write_lock)
-        mutex_lock(write_lock);
-    if ((vf->flags & O_APPEND) && vf->vnode)
-        vf->offset = vf->vnode->size;
+    mutex_t *write_lock = vfs_write_lock_for(vf, use_page_cache);
+    if (write_lock) mutex_lock(write_lock);
+    if ((vf->flags & O_APPEND) && vf->vnode) vf->offset = vf->vnode->size;
     size_t write_start = vf->offset;
     size_t old_size = vf->vnode ? vf->vnode->size : 0;
-    int r = 0;
-    if (vfs_write_blocked_by_seals(vf, write_start, old_size, count)) {
-        r = -EPERM;
-        goto out_unlock;
+    int r = vfs_write_blocked_by_seals(vf, write_start, old_size, count) ? -EPERM : 0;
+    if (!r) {
+        int lr = vfs_write_apply_rlimit(vf, write_start, &count, context);
+        if (lr != 0) { r = lr > 0 ? 0 : lr; goto out_unlock; }
     }
-    if (context != VFS_WRITE_KERNEL && count && vf->vnode &&
-        (vf->vnode->mode & S_IFMT) == S_IFREG) {
-        uint64_t limit = current_file_size_limit();
-        if (write_start >= limit) {
-            r = context == VFS_WRITE_CONTINUE ? 0 : file_size_limit_exceeded();
-            goto out_unlock;
-        }
-        if (count > limit - write_start)
-            count = (size_t)(limit - write_start);
-    }
-    if (vf->vnode && write_start + count > old_size &&
-        quota_check_space(vf->vnode, (uint64_t)(write_start + count) - old_size) < 0) {
+    if (!r && vf->vnode && write_start + count > old_size &&
+        quota_check_space(vf->vnode, (uint64_t)(write_start + count) - old_size) < 0)
         r = -EDQUOT;
-        goto out_unlock;
-    }
-    r = buffered_write ? page_cache_write_vfile(vf, buf, count)
-                       : vf->ops->write(vf, buf, count);
-    if (r > 0 && vf->vnode) {
-        size_t new_end = write_start + (size_t)r;
-        if (new_end > old_size)
-            quota_account_space(vf->vnode, new_end - old_size);
-        if (use_page_cache && !(vf->flags & O_DIRECT) && !buffered_write)
-            page_cache_update_after_write(vf->vnode, write_start, old_size, buf, (size_t)r);
-        else if (((vf->flags & O_DIRECT) && use_page_cache) || (!use_page_cache && has_mmap_cache))
-            page_cache_invalidate_uptodate_range(vf->vnode, write_start, new_end);
-        vfs_touch_mtime(vf->vnode);
-        vfs_notify_write(vf->vnode);
+    if (!r) {
+        r = buffered_write ? page_cache_write_vfile(vf, buf, count)
+                           : vf->ops->write(vf, buf, count);
+        if (r > 0 && vf->vnode)
+            vfs_write_finish_vnode(vf, buf, write_start, old_size, (size_t)r,
+                                   use_page_cache, has_mmap_cache, buffered_write);
     }
 out_unlock:
-    if (write_lock)
-        mutex_unlock(write_lock);
-    if (r > 0)
-        proc_io_account(0, (uint64_t)r, 0, 0);
+    if (write_lock) mutex_unlock(write_lock);
+    if (r > 0) proc_io_account(0, (uint64_t)r, 0, 0);
     return r;
 }
 

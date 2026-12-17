@@ -181,6 +181,77 @@ int a20_clx_reliable_fragment_seen(const a20_node_id_t *src,
     return old;
 }
 
+static int reliable_validate_rx(const a20_node_id_t *src, a20_frame_hdr_t *h,
+                                const uint8_t *payload, int oneway,
+                                uint64_t *local_out, uint64_t *remote_out,
+                                uint32_t *caps_out) {
+    if (h->ver != A20_CLX_SESSION_VER || !h->seq ||
+        h->seq == A20_CLX_CLOSE_CALLER ||
+        (oneway ? h->txid != 0 || !h->dst_slot : h->seq != h->txid) ||
+        a20_clx_peer_session(src, local_out, remote_out, caps_out) < 0 ||
+        !(*caps_out & A20_CLX_CAP_RELIABLE) ||
+        (oneway && !(*caps_out & A20_CLX_CAP_ONEWAY)) ||
+        !a20_clx_session_matches(payload, h->payload_len, *remote_out, *local_out))
+        return 0;
+    if (oneway)
+        h->txid = h->seq;
+    h->src_session = *remote_out;
+    h->dst_session = *local_out;
+    return 1;
+}
+
+static clx_replay_t *reliable_pick_replay_slot_locked(const a20_frame_hdr_t *h,
+                                                      uint64_t remote,
+                                                      uint64_t local,
+                                                      uint32_t caps,
+                                                      uint64_t now) {
+    for (uint32_t i = 0; i < REPLAY_SLOTS; i++) {
+        clx_replay_t *old = &g_replay[i];
+        int advanced =
+            (caps & A20_CLX_CAP_ONEWAY) && old->done &&
+            old->hash == h->src_hash && old->caller_session == remote &&
+            old->server_session == local &&
+            (int32_t)(h->txid - old->txid) >= (int32_t)CLX_DEDUP_WINDOW;
+        if (!old->used || old->acknowledged || old->expires <= now || advanced)
+            return old;
+    }
+    return NULL;
+}
+
+static void reliable_retire_locked(const a20_frame_hdr_t *h, clx_replay_t *r,
+                                   uint64_t remote, uint64_t local) {
+    if (h->payload_len != A20_CLX_SESSION_BYTES)
+        return;
+    if (r) {
+        r->abandoned = 1;
+        r->acknowledged = r->done;
+    } else {
+        clx_origin_t *o = origin_find(h->src_hash, remote, local);
+        if (o && a20_clx_window_test(&o->window, h->txid) == A20_CLX_TX_NEW)
+            a20_clx_window_commit(&o->window, h->txid);
+    }
+}
+
+static int reliable_replay_existing(const a20_node_id_t *src,
+                                    const a20_frame_hdr_t *h, clx_replay_t *r,
+                                    int oneway, uint64_t flags) {
+    if (r->oneway != oneway || r->slot != h->dst_slot) {
+        spin_unlock_irqrestore(&g_clx_lock, flags);
+        return 1;
+    }
+    uint32_t len = r->done ? r->len : 0;
+    uint8_t *copy = len ? kmalloc(len) : NULL;
+    if (copy)
+        memcpy(copy, r->frame, len);
+    spin_unlock_irqrestore(&g_clx_lock, flags);
+    admission_ack(src, h);
+    if (copy) {
+        a20_clx_core_send_frame(src, copy, len);
+        kfree(copy);
+    }
+    return 1;
+}
+
 int a20_clx_reliable_rx(const a20_node_id_t *src, a20_frame_hdr_t *h,
                         const uint8_t **payload) {
     int oneway = h->type == A20_CLX_TYPE_SEND;
@@ -189,118 +260,49 @@ int a20_clx_reliable_rx(const a20_node_id_t *src, a20_frame_hdr_t *h,
         return 0;
     uint64_t local, remote;
     uint32_t caps;
-    if (h->ver != A20_CLX_SESSION_VER || !h->seq ||
-        h->seq == A20_CLX_CLOSE_CALLER ||
-        (oneway ? h->txid != 0 || !h->dst_slot : h->seq != h->txid) ||
-        a20_clx_peer_session(src, &local, &remote, &caps) < 0 ||
-        !(caps & A20_CLX_CAP_RELIABLE) ||
-        (oneway && !(caps & A20_CLX_CAP_ONEWAY)) ||
-        !a20_clx_session_matches(*payload, h->payload_len, remote, local))
+    if (!reliable_validate_rx(src, h, *payload, oneway, &local, &remote, &caps))
         return 1;
-    /* SEND keeps txid zero on the wire. Shared replay code uses its nonzero
-     * reliable sequence as an internal key only, after validating the frame. */
-    if (oneway)
-        h->txid = h->seq;
-    h->src_session = remote;
-    h->dst_session = local;
     uint64_t flags = spin_lock_irqsave(&g_clx_lock);
     clx_replay_t *r = replay_find(h->src_hash, h->txid, remote, local);
     if (!h->dst_slot) {
-        if (h->payload_len == A20_CLX_SESSION_BYTES && r) {
-            r->abandoned = 1;
-            /* Keep the execution's reservation until its worker finishes. */
-            r->acknowledged = r->done;
-        } else if (h->payload_len == A20_CLX_SESSION_BYTES) {
-            /* Retirement may overtake a delayed request or its fragments. */
-            clx_origin_t *o = origin_find(h->src_hash, remote, local);
-            if (o && a20_clx_window_test(&o->window, h->txid) == A20_CLX_TX_NEW)
-                a20_clx_window_commit(&o->window, h->txid);
-        }
+        reliable_retire_locked(h, r, remote, local);
         spin_unlock_irqrestore(&g_clx_lock, flags);
         if (h->payload_len == A20_CLX_SESSION_BYTES)
             a20_clx_fragment_retire(h->src_hash, h->txid, remote, local);
         return 1;
     }
-    if (r) {
-        if (r->oneway != oneway || r->slot != h->dst_slot) {
-            spin_unlock_irqrestore(&g_clx_lock, flags);
-            return 1;
-        }
-        uint32_t len = r->done ? r->len : 0;
-        uint8_t *copy = len ? kmalloc(len) : NULL;
-        if (copy)
-            memcpy(copy, r->frame, len);
-        spin_unlock_irqrestore(&g_clx_lock, flags);
-        admission_ack(src, h);
-        if (copy) {
-            a20_clx_core_send_frame(src, copy, len);
-            kfree(copy);
-        }
-        return 1;
-    }
+    if (r)
+        return reliable_replay_existing(src, h, r, oneway, flags);
     clx_origin_t *o = origin_find(h->src_hash, remote, local);
-    uint32_t error =
-        !o ? A20_ERR_NO_SPACE
-        : a20_clx_window_test(&o->window, h->txid) != A20_CLX_TX_NEW
-            ? A20_ERR_CANCELED
-            : 0;
+    uint32_t error = !o ? A20_ERR_NO_SPACE
+        : a20_clx_window_test(&o->window, h->txid) != A20_CLX_TX_NEW ? A20_ERR_CANCELED : 0;
     uint64_t now = timer_get_ticks();
-    if (!error) {
-        for (uint32_t i = 0; i < REPLAY_SLOTS; i++) {
-            clx_replay_t *old = &g_replay[i];
-            /* An ONEWAY-capable sender bounds the outstanding serial span
-             * across all reliable proxies. Advancing >=64 therefore also
-             * retires completed records for this origin, even if an explicit
-             * retirement datagram was lost. Never reclaim a running worker or
-             * another origin's record, and retain the legacy policy otherwise. */
-            int advanced =
-                (caps & A20_CLX_CAP_ONEWAY) && old->done &&
-                old->hash == h->src_hash && old->caller_session == remote &&
-                old->server_session == local &&
-                (int32_t)(h->txid - old->txid) >= (int32_t)CLX_DEDUP_WINDOW;
-            if (!g_replay[i].used || g_replay[i].acknowledged ||
-                g_replay[i].expires <= now || advanced) {
-                r = &g_replay[i];
-                break;
-            }
-        }
-        if (!r)
-            error = A20_ERR_NO_SPACE;
-    }
+    if (!error && !(r = reliable_pick_replay_slot_locked(h, remote, local, caps, now)))
+        error = A20_ERR_NO_SPACE;
     spin_unlock_irqrestore(&g_clx_lock, flags);
 
-    /* Reserve negotiated maximum reply storage BEFORE running a service. */
-    uint32_t capacity =
-        !error
-            ? (oneway ? A20_CLX_HDR_LEN + A20_CLX_REPLY_PREFIX + A20_CLX_CRC_LEN
-                      : a20_clx_logical_mtu(src))
-            : 0;
+    uint32_t capacity = error ? 0
+        : (oneway ? A20_CLX_HDR_LEN + A20_CLX_REPLY_PREFIX + A20_CLX_CRC_LEN
+                  : a20_clx_logical_mtu(src));
     if (capacity > REPLAY_FRAME_MAX)
         capacity = REPLAY_FRAME_MAX;
     uint8_t *storage = !error && capacity ? kmalloc(capacity) : NULL;
     if (!error && !storage)
         error = A20_ERR_NO_MEMORY;
     flags = spin_lock_irqsave(&g_clx_lock);
-    /* RX dispatch is the only allocator of records/origins. Reply workers
-     * only complete them, and slot-zero receipts only mark them reusable. */
     uint32_t old_capacity = r && r->used ? r->capacity : 0;
     if (!error && g_replay_bytes - old_capacity + capacity > REPLAY_BUDGET)
         error = A20_ERR_NO_SPACE;
     if (!error) {
-        if (r->used)
-            kfree(r->frame);
+        if (r->used) kfree(r->frame);
         memset(r, 0, sizeof(*r));
-        r->used = 1;
-        r->oneway = oneway;
-        r->hash = h->src_hash;
-        r->txid = h->txid;
-        r->slot = h->dst_slot;
-        r->serve_hash = h->dst_hash;
-        r->caller_session = remote;
-        r->server_session = local;
-        r->expires = now + MS_TO_TICKS(A20_CLX_RETAIN_MS);
-        r->capacity = capacity;
-        r->frame = storage;
+        *r = (clx_replay_t){
+            .used = 1, .oneway = oneway, .hash = h->src_hash, .txid = h->txid,
+            .slot = h->dst_slot, .serve_hash = h->dst_hash,
+            .caller_session = remote, .server_session = local,
+            .expires = now + MS_TO_TICKS(A20_CLX_RETAIN_MS),
+            .capacity = capacity, .frame = storage,
+        };
         g_replay_bytes = g_replay_bytes - old_capacity + capacity;
         if (g_replay_bytes > g_replay_peak_bytes)
             g_replay_peak_bytes = g_replay_bytes;
@@ -312,8 +314,7 @@ int a20_clx_reliable_rx(const a20_node_id_t *src, a20_frame_hdr_t *h,
         uint8_t frame[54];
         int n = reply_encode(frame, sizeof(frame), h->dst_hash, h->src_hash,
                              h->txid, remote, local, NULL, 0, error);
-        if (n > 0)
-            a20_clx_core_send_frame(src, frame, n);
+        if (n > 0) a20_clx_core_send_frame(src, frame, n);
         return 1;
     }
     admission_ack(src, h);

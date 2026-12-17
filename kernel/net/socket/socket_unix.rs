@@ -26,6 +26,7 @@
 //! struct ABI moves and the lock discipline is unchanged.
 
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr;
 
 const AF_UNIX: i32 = 1;
@@ -160,50 +161,10 @@ unsafe extern "C" {
     fn a20_net_unix_wakeq_flush(wake_q: *mut c_void);
 }
 
-fn zero_view() -> UnixView {
-    UnixView {
-        s: ptr::null_mut(),
-        net_ns: ptr::null_mut(),
-        domain: ptr::null_mut(),
-        sock_type: ptr::null_mut(),
-        protocol: ptr::null_mut(),
-        nonblock: ptr::null_mut(),
-        closed: ptr::null_mut(),
-        shut_rd: ptr::null_mut(),
-        shut_wr: ptr::null_mut(),
-        peer_closed: ptr::null_mut(),
-        send_timeout_ticks: ptr::null_mut(),
-        bound: ptr::null_mut(),
-        connected: ptr::null_mut(),
-        ever_connected: ptr::null_mut(),
-        listening: ptr::null_mut(),
-        accept_count: ptr::null_mut(),
-        passcred: ptr::null_mut(),
-        owner_pid: ptr::null_mut(),
-        owner_uid: ptr::null_mut(),
-        owner_gid: ptr::null_mut(),
-        peer_pid: ptr::null_mut(),
-        peer_uid: ptr::null_mut(),
-        peer_gid: ptr::null_mut(),
-        ch_cred_pid: ptr::null_mut(),
-        ch_cred_uid: ptr::null_mut(),
-        ch_cred_gid: ptr::null_mut(),
-        local: ptr::null_mut(),
-        local_len: ptr::null_mut(),
-        peer_addr: ptr::null_mut(),
-        peer_len: ptr::null_mut(),
-        peer: ptr::null_mut(),
-        accept_next: ptr::null_mut(),
-        ch_ep: ptr::null_mut(),
-        ch_buf: ptr::null_mut(),
-        ch_len: ptr::null_mut(),
-    }
-}
-
 unsafe fn view_of(s: *mut c_void) -> UnixView {
-    let mut v = zero_view();
-    a20_net_unix_view_init(s, &mut v);
-    v
+    let mut v = MaybeUninit::<UnixView>::uninit();
+    a20_net_unix_view_init(s, v.as_mut_ptr());
+    v.assume_init()
 }
 
 /* --------------------------------------------------------------- strings */
@@ -600,6 +561,120 @@ pub unsafe extern "C" fn a20_net_unix_socket_connect(s: *mut c_void,
 
 /* -------------------------------------------------------------------- sendto */
 
+unsafe fn unix_sendto_resolve_dst(
+    s: *mut c_void,
+    v: &UnixView,
+    addr: *const c_void,
+    addrlen: usize,
+    max_path: usize,
+    unix_addr: *mut u8,
+    src_local: *mut u8,
+    src_local_len: &mut usize,
+) -> Result<(*mut c_void, i32, bool), i32> {
+    let mut dst_addr: *const u8 = ptr::null();
+    let mut dst_len = 0usize;
+    if !addr.is_null() {
+        let mut ulen = addrlen;
+        let ur = a20_net_unix_sockaddr_prepare(
+            addr, addrlen, unix_addr, &mut ulen, ptr::null_mut(), 0, max_path,
+        );
+        if ur < 0 {
+            return Err(ur);
+        }
+        dst_addr = unix_addr;
+        dst_len = ulen;
+    }
+
+    let mut dst: *mut c_void = ptr::null_mut();
+    let mut lflags = 0u64;
+    a20_net_unix_lock(s, &mut lflags);
+    if a20_net_unix_is_live(s) == 0 {
+        a20_net_unix_unlock(s, lflags);
+        return Err(-ENOTSOCK);
+    }
+    if *v.closed != 0 || *v.shut_wr != 0 {
+        a20_net_unix_unlock(s, lflags);
+        return Err(-EPIPE);
+    }
+    if dst_addr.is_null() && *v.connected != 0 {
+        dst_len = *v.peer_len;
+        ptr::copy_nonoverlapping(v.peer_addr, unix_addr, dst_len);
+        dst_addr = unix_addr;
+    }
+    *src_local_len = *v.local_len;
+    ptr::copy_nonoverlapping(v.local, src_local, *src_local_len);
+    let sock_type = *v.sock_type;
+    let is_conn = sock_type == SOCK_STREAM || sock_type == SOCK_SEQPACKET;
+    let was_connected = *v.ever_connected != 0 || *v.connected != 0;
+    let peer = *v.peer;
+    if !peer.is_null() && (is_conn || a20_net_unix_is_live(peer) != 0) {
+        a20_net_unix_ref(peer);
+        dst = peer;
+    }
+    a20_net_unix_unlock(s, lflags);
+
+    if dst.is_null() && !peer.is_null() {
+        let mut sf = 0u64;
+        a20_net_unix_lock(s, &mut sf);
+        if !(*v.peer).is_null() {
+            *v.peer = ptr::null_mut();
+        }
+        a20_net_unix_unlock(s, sf);
+    }
+    if dst.is_null() && !dst_addr.is_null() {
+        let ar = a20_net_unix_sockaddr_access(dst_addr as *const c_void, dst_len);
+        if ar < 0 {
+            return Err(ar);
+        }
+        dst = a20_net_unix_find_bound(v.net_ns, AF_UNIX, sock_type, dst_addr, dst_len);
+    }
+    if dst.is_null() {
+        if was_connected && is_conn {
+            return Err(-EPIPE);
+        }
+        return Err(if !dst_addr.is_null() { -ECONNREFUSED } else { -EDESTADDRREQ });
+    }
+    Ok((dst, sock_type, !dst_addr.is_null()))
+}
+
+unsafe fn unix_sendto_stream_chunks(
+    s: *mut c_void,
+    dst: *mut c_void,
+    buf: *const c_void,
+    len: usize,
+    src_local: *const u8,
+    src_local_len: usize,
+    files: *mut *mut c_void,
+    nfiles: i32,
+    dontwait: i32,
+    send_timeout: u64,
+    have_addr: i32,
+) -> i32 {
+    let mut p = buf as *const u8;
+    let mut left = len;
+    let mut off = 0usize;
+    let mut acc = 0i32;
+    while left > 0 {
+        let n = if left > NET_MAX_PAYLOAD { NET_MAX_PAYLOAD } else { left };
+        let cf = if off == 0 { files } else { ptr::null_mut() };
+        let cn = if off == 0 { nfiles } else { 0 };
+        let rc = a20_net_unix_enqueue_blocking(
+            s, dst, p, n, src_local, src_local_len, cf, cn, dontwait, send_timeout, have_addr,
+        );
+        if rc < 0 {
+            if acc == 0 {
+                acc = rc;
+            }
+            break;
+        }
+        acc += rc;
+        off += n;
+        p = p.add(n);
+        left -= n;
+    }
+    acc
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn a20_net_unix_socket_sendto(s: *mut c_void, buf: *const c_void,
                                                     len: usize, flags: i32,
@@ -615,110 +690,38 @@ pub unsafe extern "C" fn a20_net_unix_socket_sendto(s: *mut c_void, buf: *const 
         return -EMSGSIZE;
     }
 
-    /* The destination is resolved first, outside any lock: it may come from a
-     * whole-table scan, and the reference that scan hands back is what lets this
-     * socket's bucket be dropped before the pair is taken. */
-    let mut unix_addr = [0u8; NET_SOCKADDR_MAX];
-    let mut dst_addr: *const u8 = ptr::null();
-    let mut dst_len = 0usize;
-    if !addr.is_null() {
-        let mut ulen = addrlen;
-        let ur = a20_net_unix_sockaddr_prepare(addr, addrlen, unix_addr.as_mut_ptr(),
-                                               &mut ulen, ptr::null_mut(), 0, max_path);
-        if ur < 0 {
-            return ur;
-        }
-        dst_addr = unix_addr.as_ptr();
-        dst_len = ulen;
-    }
+    let mut unix_addr = MaybeUninit::<[u8; NET_SOCKADDR_MAX]>::uninit();
+    let mut src_local = MaybeUninit::<[u8; NET_SOCKADDR_MAX]>::uninit();
+    let mut src_local_len = 0usize;
+    let (dst, sock_type, has_dst_addr) = match unix_sendto_resolve_dst(
+        s, &v, addr, addrlen, max_path,
+        unix_addr.as_mut_ptr() as *mut u8,
+        src_local.as_mut_ptr() as *mut u8,
+        &mut src_local_len,
+    ) {
+        Ok(ok) => ok,
+        Err(err) => return err,
+    };
 
-    let mut src_local = [0u8; NET_SOCKADDR_MAX];
-    let mut dst: *mut c_void = ptr::null_mut();
-    let mut lflags = 0u64;
-    a20_net_unix_lock(s, &mut lflags);
-    if a20_net_unix_is_live(s) == 0 {
-        a20_net_unix_unlock(s, lflags);
-        return -ENOTSOCK;
-    }
-    if *v.closed != 0 || *v.shut_wr != 0 {
-        a20_net_unix_unlock(s, lflags);
-        return -EPIPE;
-    }
-    if dst_addr.is_null() && *v.connected != 0 {
-        /* Copied out rather than pointed at: the search below runs with no lock
-         * held, so peer_addr must not be read after this section ends. */
-        dst_len = *v.peer_len;
-        ptr::copy_nonoverlapping(v.peer_addr, unix_addr.as_mut_ptr(), dst_len);
-        dst_addr = unix_addr.as_ptr();
-    }
-    let src_local_len = *v.local_len;
-    ptr::copy_nonoverlapping(v.local, src_local.as_mut_ptr(), src_local_len);
-    let sock_type = *v.sock_type;
-    let was_connected = *v.ever_connected != 0 || *v.connected != 0;
-    let peer = *v.peer;
-    let had_peer = !peer.is_null();
-    /* Sampled under the lock, so it cannot be freed between the test and the
-     * reference below. */
-    if !peer.is_null()
-        && (sock_type == SOCK_STREAM || sock_type == SOCK_SEQPACKET
-            || a20_net_unix_is_live(peer) != 0)
-    {
-        a20_net_unix_ref(peer);
-        dst = peer;
-    }
-    a20_net_unix_unlock(s, lflags);
-
-    if dst.is_null() && had_peer {
-        /* The back-pointer is stale: drop it and fall back to a lookup. */
-        let mut sf = 0u64;
-        a20_net_unix_lock(s, &mut sf);
-        if !(*v.peer).is_null() {
-            *v.peer = ptr::null_mut();
-        }
-        a20_net_unix_unlock(s, sf);
-    }
-    if dst.is_null() && !dst_addr.is_null() {
-        let ar = a20_net_unix_sockaddr_access(dst_addr as *const c_void, dst_len);
-        if ar < 0 {
-            return ar;
-        }
-        dst = a20_net_unix_find_bound(v.net_ns, AF_UNIX, sock_type, dst_addr, dst_len);
-    }
-    if dst.is_null() {
-        if was_connected && (sock_type == SOCK_STREAM || sock_type == SOCK_SEQPACKET) {
-            return -EPIPE;
-        }
-        return if !dst_addr.is_null() { -ECONNREFUSED } else { -EDESTADDRREQ };
-    }
-
+    let is_conn = sock_type == SOCK_STREAM || sock_type == SOCK_SEQPACKET;
     let mut pair = Pair::zero();
     a20_net_unix_lock2(s, dst, &mut pair);
-    if a20_net_unix_is_live(dst) == 0 {
-        a20_net_unix_unlock2(&mut pair);
-        a20_net_unix_free(dst);
-        if sock_type == SOCK_STREAM || sock_type == SOCK_SEQPACKET {
-            return -EPIPE;
-        }
-        return if !dst_addr.is_null() { -ECONNREFUSED } else { -EDESTADDRREQ };
-    }
-    if *v.closed != 0 || *v.shut_wr != 0 {
-        a20_net_unix_unlock2(&mut pair);
-        a20_net_unix_free(dst);
-        return -EPIPE;
-    }
     let dv = view_of(dst);
-    if *dv.shut_rd != 0 {
-        a20_net_unix_unlock2(&mut pair);
-        a20_net_unix_free(dst);
-        return -EPIPE;
-    }
-    if (sock_type == SOCK_STREAM || sock_type == SOCK_SEQPACKET)
-        && (*v.peer_closed != 0 || (*v.connected != 0 && *v.peer != dst))
+    let pair_err = if a20_net_unix_is_live(dst) == 0 {
+        if is_conn { -EPIPE } else if has_dst_addr { -ECONNREFUSED } else { -EDESTADDRREQ }
+    } else if *v.closed != 0 || *v.shut_wr != 0 || *dv.shut_rd != 0
+        || (is_conn && (*v.peer_closed != 0 || (*v.connected != 0 && *v.peer != dst)))
     {
+        -EPIPE
+    } else {
+        0
+    };
+    if pair_err != 0 {
         a20_net_unix_unlock2(&mut pair);
         a20_net_unix_free(dst);
-        return -EPIPE;
+        return pair_err;
     }
+
     /* Channel-backed data plane: plain data goes through the internal channel
      * (which has its own locking, so the pair is dropped first).  SCM_RIGHTS
      * messages fall back to the legacy queue below. */
@@ -731,57 +734,32 @@ pub unsafe extern "C" fn a20_net_unix_socket_sendto(s: *mut c_void, buf: *const 
 
     let dontwait = if *v.nonblock != 0 || (flags & MSG_DONTWAIT) != 0 { 1 } else { 0 };
     let send_timeout = *v.send_timeout_ticks;
-    let have_addr = if !dst_addr.is_null() { 1 } else { 0 };
+    let have_addr = if has_dst_addr { 1 } else { 0 };
+    let src_ptr = src_local.as_ptr() as *const u8;
 
-    /* A stream carries a byte stream, so a write larger than one queued message
-     * is split across several (Linux fragments it into skbs); the SCM_RIGHTS fds
-     * ride on the first chunk (off == 0) so a partial write after chunk 0 never
-     * leaks unattached descriptors.  Unlock the pair before blocking per chunk
-     * so each chunk wakes dst->read_waitq cleanly. */
     if sock_type == SOCK_STREAM && len > NET_MAX_PAYLOAD {
         a20_net_unix_unlock2(&mut pair);
-        let mut p = buf as *const u8;
-        let mut left = len;
-        let mut off = 0usize;
-        let mut acc = 0i32;
-        while left > 0 {
-            let n = if left > NET_MAX_PAYLOAD { NET_MAX_PAYLOAD } else { left };
-            let cf = if off == 0 { files } else { ptr::null_mut() };
-            let cn = if off == 0 { nfiles } else { 0 };
-            let rc = a20_net_unix_enqueue_blocking(
-                s, dst, p, n, src_local.as_ptr(), src_local_len,
-                cf, cn, dontwait, send_timeout, have_addr);
-            if rc < 0 {
-                if acc == 0 {
-                    acc = rc;
-                }
-                break;
-            }
-            acc += rc;
-            off += n;
-            p = p.add(n);
-            left -= n;
-        }
+        let acc = unix_sendto_stream_chunks(
+            s, dst, buf, len, src_ptr, src_local_len, files, nfiles, dontwait, send_timeout,
+            have_addr,
+        );
         a20_net_unix_free(dst);
         return acc;
     }
 
-    let r = a20_net_unix_enqueue_fds(dst, buf as *const u8, len, src_local.as_ptr(),
-                                     src_local_len, files, nfiles);
+    let r = a20_net_unix_enqueue_fds(dst, buf as *const u8, len, src_ptr, src_local_len, files, nfiles);
     if r == -EAGAIN && dontwait == 0 {
         a20_net_unix_unlock2(&mut pair);
         let br = a20_net_unix_enqueue_blocking(
-            s, dst, buf as *const u8, len, src_local.as_ptr(), src_local_len,
-            files, nfiles, dontwait, send_timeout, have_addr);
+            s, dst, buf as *const u8, len, src_ptr, src_local_len,
+            files, nfiles, dontwait, send_timeout, have_addr,
+        );
         a20_net_unix_free(dst);
         return br;
     }
     let mut wake_q = WakeQ::new();
     a20_net_unix_wakeq_init(wake_q.as_mut_ptr());
-    let mut wake_overflow = 0i32;
-    if r >= 0 {
-        wake_overflow = a20_net_unix_read_collect(dst, wake_q.as_mut_ptr());
-    }
+    let wake_overflow = if r >= 0 { a20_net_unix_read_collect(dst, wake_q.as_mut_ptr()) } else { 0 };
     a20_net_unix_unlock2(&mut pair);
     a20_net_unix_wakeq_flush(wake_q.as_mut_ptr());
     if r >= 0 {
@@ -950,11 +928,11 @@ pub unsafe extern "C" fn a20_net_unix_ch_peek(s: *mut c_void, buf: *mut c_void,
 /// proc_wake_q_t is 64 items of (task, seq, reason) plus a count; the size is
 /// the caller's, this is only a scratch buffer it initializes and flushes.
 #[repr(C, align(16))]
-struct WakeQ([u8; 2048]);
+struct WakeQ(MaybeUninit<[u8; 2048]>);
 
 impl WakeQ {
     fn new() -> WakeQ {
-        WakeQ([0u8; 2048])
+        WakeQ(MaybeUninit::uninit())
     }
 
     fn as_mut_ptr(&mut self) -> *mut c_void {

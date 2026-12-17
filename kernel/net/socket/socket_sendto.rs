@@ -116,50 +116,116 @@ unsafe extern "C" {
     fn a20_net_sendto_wakeq_flush(wake_q: *mut c_void);
 }
 
-fn zero_view() -> SendtoView {
-    SendtoView {
-        s: ptr::null_mut(),
-        net_ns: ptr::null_mut(),
-        domain: ptr::null_mut(),
-        sock_type: ptr::null_mut(),
-        protocol: ptr::null_mut(),
-        nonblock: ptr::null_mut(),
-        closed: ptr::null_mut(),
-        shut_wr: ptr::null_mut(),
-        bound: ptr::null_mut(),
-        connected: ptr::null_mut(),
-        ever_connected: ptr::null_mut(),
-        local_tcp: ptr::null_mut(),
-        has_tcp: 0,
-        has_udp: 0,
-        has_raw: 0,
-        peer: ptr::null_mut(),
-        local: ptr::null_mut(),
-        local_len: ptr::null_mut(),
-        peer_addr: ptr::null_mut(),
-        peer_len: ptr::null_mut(),
-        send_timeout_ticks: ptr::null_mut(),
-    }
-}
-
+#[inline]
 unsafe fn view_of(s: *mut c_void) -> SendtoView {
-    let mut v = zero_view();
-    a20_net_sendto_view_init(s, &mut v);
-    v
+    let mut v = core::mem::MaybeUninit::<SendtoView>::uninit();
+    a20_net_sendto_view_init(s, v.as_mut_ptr());
+    v.assume_init()
 }
 
 /// proc_wake_q_t storage the Rust frame owns; the C bridge asserts the size.
 #[repr(C, align(16))]
-struct WakeQ([u8; 2048]);
+struct WakeQ(core::mem::MaybeUninit<[u8; 2048]>);
 
 impl WakeQ {
-    fn new() -> WakeQ {
-        WakeQ([0u8; 2048])
+    #[inline]
+    fn uninit() -> WakeQ {
+        WakeQ(core::mem::MaybeUninit::uninit())
     }
 
+    #[inline]
     fn as_mut_ptr(&mut self) -> *mut c_void {
         self.0.as_mut_ptr() as *mut c_void
     }
+}
+
+unsafe fn sendto_dispatch_family(
+    s: *mut c_void, v: &SendtoView, buf: *const c_void, len: usize,
+    flags: i32, addr: *const c_void, addrlen: usize,
+) -> Option<i32> {
+    let dom = *v.domain;
+    let stype = *v.sock_type;
+    if dom == AF_ALG {
+        return Some(a20_net_sendto_alg(s, buf, len));
+    }
+    if dom == AF_PACKET {
+        return Some(a20_net_sendto_packet(s, buf, len, addr, addrlen));
+    }
+    if dom == AF_NETLINK {
+        return Some(a20_net_sendto_netlink(s, buf, len, addr, addrlen));
+    }
+    if a20_net_sendto_ns_initial(s) == 0 && stype == SOCK_RAW {
+        return Some(-ENETUNREACH);
+    }
+    if dom == AF_INET6 && stype == SOCK_RAW {
+        return Some(a20_net_sendto_raw_ipv6(s, buf, len, addr, addrlen));
+    }
+    if (dom == AF_INET || dom == AF_INET6)
+        && (stype == SOCK_DGRAM || v.has_udp != 0 || v.has_raw != 0 || v.has_tcp != 0)
+    {
+        return Some(a20_net_sendto_inet(s, buf, len, flags, addr, addrlen));
+    }
+    if stype == SOCK_STREAM && *v.local_tcp == 0 && v.has_tcp == 0
+        && (dom == AF_INET || dom == AF_INET6)
+    {
+        return Some(if *v.ever_connected != 0 { -EPIPE } else { a20_net_sendto_notconn(s) });
+    }
+    if dom == AF_UNIX {
+        return Some(a20_net_sendto_unix(s, buf, len, flags, addr, addrlen));
+    }
+    None
+}
+
+unsafe fn sendto_deliver_pair(
+    s: *mut c_void, dst: *mut c_void, buf: *const c_void, len: usize,
+    src_local: *const c_void, src_local_len: usize,
+    dontwait: bool, send_timeout: u64, stream_end: bool, has_dst_addr: bool,
+) -> i32 {
+    let mut pair = SendtoPair { lo: ptr::null_mut(), hi: ptr::null_mut(), flags: 0 };
+    a20_net_sendto_lock2(s, dst, &mut pair);
+    if a20_net_sendto_is_live(dst) == 0 {
+        a20_net_sendto_unlock2(&pair);
+        a20_net_sendto_free(dst);
+        return if stream_end { -EPIPE } else if has_dst_addr { -ECONNREFUSED } else { -EDESTADDRREQ };
+    }
+    if len <= MAX_PAYLOAD {
+        if dst_rx_count(dst) >= a20_net_sendto_max_queue() && !dontwait {
+            a20_net_sendto_unlock2(&pair);
+            let br = a20_net_sendto_enqueue_blocking(
+                s, dst, buf, len, src_local, src_local_len, 0, send_timeout);
+            a20_net_sendto_free(dst);
+            return br;
+        }
+        let mut wq = WakeQ::uninit();
+        a20_net_sendto_wakeq_init(wq.as_mut_ptr());
+        let r = a20_net_sendto_enqueue_locked(dst, buf, len, src_local, src_local_len);
+        if r >= 0 {
+            a20_net_sendto_collect_read(dst, wq.as_mut_ptr());
+        }
+        a20_net_sendto_unlock2(&pair);
+        if r >= 0 {
+            a20_net_sendto_wakeq_flush(wq.as_mut_ptr());
+        }
+        a20_net_sendto_free(dst);
+        return r;
+    }
+    a20_net_sendto_unlock2(&pair);
+
+    let mut total = 0usize;
+    let dw = if dontwait { 1 } else { 0 };
+    while total < len {
+        let chunk = (len - total).min(MAX_PAYLOAD);
+        let br = a20_net_sendto_enqueue_blocking(
+            s, dst, (buf as *const u8).add(total) as *const c_void, chunk,
+            src_local, src_local_len, dw, send_timeout);
+        if br < 0 {
+            a20_net_sendto_free(dst);
+            return if total != 0 { total as i32 } else { br };
+        }
+        total += br as usize;
+    }
+    a20_net_sendto_free(dst);
+    total as i32
 }
 
 #[no_mangle]
@@ -178,56 +244,16 @@ pub unsafe extern "C" fn a20_net_sendto_sock(
     if len > MAX_PAYLOAD && *v.sock_type != SOCK_STREAM {
         return -EMSGSIZE;
     }
-    let dontwait = *v.nonblock != 0 || (flags & MSG_DONTWAIT) != 0;
-    if *v.domain == AF_ALG {
-        return a20_net_sendto_alg(s, buf, len);
-    }
-    if *v.domain == AF_PACKET {
-        return a20_net_sendto_packet(s, buf, len, addr, addrlen);
-    }
-    if *v.domain == AF_NETLINK {
-        return a20_net_sendto_netlink(s, buf, len, addr, addrlen);
-    }
-    if a20_net_sendto_ns_initial(s) == 0 && *v.sock_type == SOCK_RAW {
-        return -ENETUNREACH;
-    }
-    if *v.domain == AF_INET6 && *v.sock_type == SOCK_RAW {
-        return a20_net_sendto_raw_ipv6(s, buf, len, addr, addrlen);
-    }
-    if (*v.domain == AF_INET || *v.domain == AF_INET6)
-        && (*v.sock_type == SOCK_DGRAM || v.has_udp != 0
-            || v.has_raw != 0 || v.has_tcp != 0)
-    {
-        return a20_net_sendto_inet(s, buf, len, flags, addr, addrlen);
-    }
-    /* A stream socket with no pcb, in a family the stack owns, is a connection
-     * lwIP tore down (lwip_tcp_err_cb NULLs s->tcp on RST and on every fatal
-     * error), not a socket that never had one, so it owes EPIPE.  local_tcp is
-     * what keeps this off the fast path: a fast-mode socket drops its pcb by
-     * design and is served by the inet dispatch above. */
-    if *v.sock_type == SOCK_STREAM && *v.local_tcp == 0 && v.has_tcp == 0
-        && (*v.domain == AF_INET || *v.domain == AF_INET6)
-    {
-        return if *v.ever_connected != 0 {
-            -EPIPE
-        } else {
-            a20_net_sendto_notconn(s)
-        };
-    }
-    if *v.domain == AF_UNIX {
-        return a20_net_sendto_unix(s, buf, len, flags, addr, addrlen);
+    if let Some(r) = sendto_dispatch_family(s, &v, buf, len, flags, addr, addrlen) {
+        return r;
     }
 
-    /* Two sockets, taken in ascending address order.  The destination is
-     * resolved first, outside any lock, because it comes from a whole-table
-     * scan that walks the registry a bucket at a time; the scan returns a
-     * reference, which is what lets s's lock be dropped before the pair is
-     * taken and is why this path cannot nest a third socket lock. */
+    let dontwait = *v.nonblock != 0 || (flags & MSG_DONTWAIT) != 0;
     let mut dst: *mut c_void = ptr::null_mut();
     let mut dst_addr: *const c_void = addr;
     let mut dst_len: usize = addrlen;
-    let mut dst_scratch = [0u8; SOCKADDR_MAX];
-    let mut src_local = [0u8; SOCKADDR_MAX];
+    let mut dst_scratch = core::mem::MaybeUninit::<[u8; SOCKADDR_MAX]>::uninit();
+    let mut src_local = core::mem::MaybeUninit::<[u8; SOCKADDR_MAX]>::uninit();
     let src_local_len: usize;
     let stream_end: bool;
     let had_peer: bool;
@@ -246,17 +272,13 @@ pub unsafe extern "C" fn a20_net_sendto_sock(
             a20_net_sendto_autobind(s);
         }
         src_local_len = *v.local_len;
-        ptr::copy_nonoverlapping(v.local, src_local.as_mut_ptr(), src_local_len);
+        ptr::copy_nonoverlapping(v.local, src_local.as_mut_ptr() as *mut u8, src_local_len);
         if dst_addr.is_null() && *v.connected != 0 {
-            /* Copied out rather than pointed at: the enqueue below runs after
-             * this lock is dropped, and s->peer_addr is bind-rewritable. */
             let n = *v.peer_len;
-            ptr::copy_nonoverlapping(v.peer_addr, dst_scratch.as_mut_ptr(), n);
+            ptr::copy_nonoverlapping(v.peer_addr, dst_scratch.as_mut_ptr() as *mut u8, n);
             dst_len = n;
             dst_addr = dst_scratch.as_ptr() as *const c_void;
         }
-        /* The peer pointer is sampled under s's lock, which is what keeps it
-         * from being freed between the test and the reference below. */
         let peer = *v.peer;
         if !peer.is_null()
             && (*v.sock_type == SOCK_STREAM || *v.sock_type == SOCK_SEQPACKET
@@ -264,15 +286,12 @@ pub unsafe extern "C" fn a20_net_sendto_sock(
         {
             dst = a20_net_sendto_ref(peer);
         }
-        /* Sampled here because every use of it below is with no lock on s. */
         stream_end = *v.sock_type == SOCK_STREAM && *v.ever_connected != 0;
         send_timeout = *v.send_timeout_ticks;
         had_peer = !(*v.peer).is_null();
         a20_net_sendto_unlock(s, sf);
     }
     if dst.is_null() && had_peer {
-        /* The peer is gone (or was never a live socket); drop the stale
-         * back-pointer and fall back to an address lookup. */
         let sf = a20_net_sendto_lock(s);
         if !(*v.peer).is_null() {
             *v.peer = ptr::null_mut();
@@ -280,78 +299,19 @@ pub unsafe extern "C" fn a20_net_sendto_sock(
         a20_net_sendto_unlock(s, sf);
     }
     if dst.is_null() && !dst_addr.is_null() {
-        dst = a20_net_sendto_find_bound(*v.net_ns, *v.domain, *v.sock_type,
-                                        dst_addr, dst_len);
+        dst = a20_net_sendto_find_bound(*v.net_ns, *v.domain, *v.sock_type, dst_addr, dst_len);
     }
     if dst.is_null() {
-        /* Linux ABI: writes on a once-connected stream whose endpoint vanished
-         * report EPIPE. */
         if *v.sock_type == SOCK_STREAM && *v.ever_connected != 0 {
             return -EPIPE;
         }
         return if !dst_addr.is_null() { -ECONNREFUSED } else { -EDESTADDRREQ };
     }
 
-    let mut pair = SendtoPair { lo: ptr::null_mut(), hi: ptr::null_mut(), flags: 0 };
-    a20_net_sendto_lock2(s, dst, &mut pair);
-    /* The search above ran without a lock, so the destination may have been
-     * closed in between; the reference taken on it keeps it from being freed
-     * underneath, so a liveness re-check is all that is left to do. */
-    if a20_net_sendto_is_live(dst) == 0 {
-        a20_net_sendto_unlock2(&pair);
-        a20_net_sendto_free(dst);
-        return if stream_end {
-            -EPIPE
-        } else if !dst_addr.is_null() {
-            -ECONNREFUSED
-        } else {
-            -EDESTADDRREQ
-        };
-    }
-    if len <= MAX_PAYLOAD {
-        let mut wq = WakeQ::new();
-        a20_net_sendto_wakeq_init(wq.as_mut_ptr());
-        if dst_rx_count(dst) >= a20_net_sendto_max_queue() && !dontwait {
-            a20_net_sendto_unlock2(&pair);
-            let br = a20_net_sendto_enqueue_blocking(s, dst, buf, len,
-                                                     src_local.as_ptr() as *const c_void,
-                                                     src_local_len,
-                                                     if dontwait { 1 } else { 0 },
-                                                     send_timeout);
-            a20_net_sendto_free(dst);
-            return br;
-        }
-        let r = a20_net_sendto_enqueue_locked(dst, buf, len,
-                                              src_local.as_ptr() as *const c_void,
-                                              src_local_len);
-        if r >= 0 {
-            a20_net_sendto_collect_read(dst, wq.as_mut_ptr());
-        }
-        a20_net_sendto_unlock2(&pair);
-        a20_net_sendto_wakeq_flush(wq.as_mut_ptr());
-        a20_net_sendto_free(dst);
-        return r;
-    }
-    a20_net_sendto_unlock2(&pair);
-
-    let mut total = 0usize;
-    while total < len {
-        let mut chunk = len - total;
-        if chunk > MAX_PAYLOAD {
-            chunk = MAX_PAYLOAD;
-        }
-        let br = a20_net_sendto_enqueue_blocking(
-            s, dst, (buf as *const u8).add(total) as *const c_void, chunk,
-            src_local.as_ptr() as *const c_void, src_local_len,
-            if dontwait { 1 } else { 0 }, send_timeout);
-        if br < 0 {
-            a20_net_sendto_free(dst);
-            return if total != 0 { total as i32 } else { br };
-        }
-        total += br as usize;
-    }
-    a20_net_sendto_free(dst);
-    total as i32
+    sendto_deliver_pair(
+        s, dst, buf, len, src_local.as_ptr() as *const c_void, src_local_len,
+        dontwait, send_timeout, stream_end, !dst_addr.is_null(),
+    )
 }
 
 unsafe fn dst_rx_count(dst: *mut c_void) -> i32 {

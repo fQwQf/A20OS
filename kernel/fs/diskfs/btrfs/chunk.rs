@@ -200,82 +200,27 @@ impl Transaction {
         self.grow_chunk_profile(kind, min_len, self.alloc.profile_for(kind))
     }
 
-    pub(super) fn grow_chunk_profile(&mut self, kind: u64, min_len: u64, profile: Option<u64>) -> Result<()> {
-        self.load_device_trees()?;
-        let d = &mut self.disk;
-        let (chunks, dev) = self.devices.as_mut().ok_or(EIO)?;
-        let template = *d
-            .chunks
-            .iter()
-            .rev()
-            .find(|c| c.accepts(kind))
-            .or_else(|| d.remap.as_ref().and_then(|_| d.chunks.last()))
-            .ok_or(UNSUPPORTED)?;
-        // Linux chooses the strongest existing profile the online devices can
-        // allocate. If none fits, only the new block group falls back to SINGLE.
-        let online = d.members.iter().filter(|m| m.present()).count();
-        let online_bytes: u64 = d
-            .members
-            .iter()
-            .filter(|m| m.present())
-            .map(Device::size)
-            .sum();
+    fn choose_chunk_profile(&self, kind: u64, profile: Option<u64>, online: usize) -> Result<u64> {
         let target = profile.or(balance::allocation_target(&self.trees.root, kind, online)?);
-        let profile = target.unwrap_or_else(|| {
-            [
-                (1024, 4),
-                (512, 3),
-                (256, 3),
-                (128, 2),
-                (64, 2),
-                (16, 2),
-                (32, 1),
-                (8, 1),
-            ]
-            .into_iter()
-            .find(|&(profile, min)| {
-                online >= min
-                    && d.chunks
-                        .iter()
-                        .any(|c| c.flags & kind != 0 && c.profile() == profile)
-            })
-            .map_or(0, |(profile, _)| profile)
-        });
-        let kind_flags = if template.accepts(kind) {
-            template.flags & (7 | remap::METADATA)
-        } else {
-            kind
-        };
-        let flags = kind_flags | profile;
-        let copies = match profile {
-            16 | 32 | 64 => 2,
-            512 => 3,
-            1024 => 4,
-            _ => 1,
-        };
-        let stripes_per_device = if profile == 32 { 2 } else { 1 };
-        let mut gaps = List::new();
-        for (n, member) in d.members.iter().enumerate() {
-            if !member.present() {
-                continue;
-            }
-            let gap = largest_aligned_gap(
-                n, member, dev, stripes_per_device, &self.pinned_devices, d.zone_size,
-            )?;
-            if gap.length != 0 {
-                gaps.push(gap)?;
-            }
-        }
-        gaps.sort_unstable_by(|a, b| b.length.cmp(&a.length).then(a.member.cmp(&b.member)));
+        Ok(target.unwrap_or_else(|| {
+            [(1024, 4), (512, 3), (256, 3), (128, 2), (64, 2), (16, 2), (32, 1), (8, 1)]
+                .into_iter()
+                .find(|&(p, min)| {
+                    online >= min
+                        && self.disk.chunks.iter().any(|c| c.flags & kind != 0 && c.profile() == p)
+                })
+                .map_or(0, |(p, _)| p)
+        }))
+    }
+
+    fn plan_chunk_geometry(
+        d: &Disk, kind: u64, min_len: u64, profile: u64,
+        stripes_per_device: u64, online_bytes: u64, gaps: &[Gap],
+    ) -> Result<(usize, u64, u64)> {
+        let copies = match profile { 16 | 32 | 64 => 2, 512 => 3, 1024 => 4, _ => 1 };
         let mut devices = match profile {
-            // Linux "single" and mirror profiles have a fixed stripe count.
-            0 | 32 => 1,
-            16 => 2,
-            512 => 3,
-            1024 => 4,
-            8 | 128 => gaps.len(),
-            256 => gaps.len().min(257),
-            64 => gaps.len() & !1,
+            0 | 32 => 1, 16 => 2, 512 => 3, 1024 => 4,
+            8 | 128 => gaps.len(), 256 => gaps.len().min(257), 64 => gaps.len() & !1,
             _ => return Err(UNSUPPORTED),
         };
         let mut max_count = (d.node - HEADER - ITEM - 48) / 32;
@@ -285,9 +230,7 @@ impl Transaction {
         }
         if matches!(profile, 8 | 64 | 128 | 256) {
             devices = devices.min(max_count);
-            if profile == 64 {
-                devices &= !1;
-            }
+            if profile == 64 { devices &= !1; }
         }
         if devices <= raid56::parity(profile)
             || devices > gaps.len()
@@ -295,37 +238,52 @@ impl Transaction {
         {
             return Err(-28);
         }
-        // A nearly full member must not prevent allocation on the others.
-        let (groups, size) = loop {
-            let groups =
-                devices as u64 * stripes_per_device / copies - raid56::parity(profile) as u64;
+        loop {
+            let groups = devices as u64 * stripes_per_device / copies - raid56::parity(profile) as u64;
             let unit = groups * STRIPE_LEN;
             let needed = min_len.checked_next_multiple_of(unit).ok_or(-28)? / groups;
             let max = gaps[devices - 1].length;
             if d.zone_size != 0 && max >= d.zone_size && needed <= d.zone_size {
-                break (groups, d.zone_size);
+                return Ok((devices, groups, d.zone_size));
             }
             if d.zone_size == 0 && max >= needed {
-                let cap = match kind {
-                    2 => 8 << 20,
-                    4 | remap::METADATA => 32 << 20,
-                    _ => 64 << 20,
-                };
+                let cap = match kind { 2 => 8 << 20, 4 | remap::METADATA => 32 << 20, _ => 64 << 20 };
                 let target = (online_bytes / (8 * devices as u64 * stripes_per_device))
-                    .clamp(1 << 20, cap)
-                    & !(STRIPE_LEN - 1);
-                break (groups, max.min(target.max(needed)));
+                    .clamp(1 << 20, cap) & !(STRIPE_LEN - 1);
+                return Ok((devices, groups, max.min(target.max(needed))));
             }
             let step = if profile == 64 { 2 } else { 1 };
             if !matches!(profile, 8 | 64 | 128 | 256) || devices <= step + raid56::parity(profile) {
                 return Err(-28);
             }
             devices -= step;
-        };
+        }
+    }
+
+    pub(super) fn grow_chunk_profile(&mut self, kind: u64, min_len: u64, profile: Option<u64>) -> Result<()> {
+        self.load_device_trees()?;
+        let online = self.disk.members.iter().filter(|m| m.present()).count();
+        let online_bytes: u64 = self.disk.members.iter().filter(|m| m.present()).map(Device::size).sum();
+        let profile = self.choose_chunk_profile(kind, profile, online)?;
+        let d = &mut self.disk;
+        let (chunks, dev) = self.devices.as_mut().ok_or(EIO)?;
+        let template = *d.chunks.iter().rev().find(|c| c.accepts(kind))
+            .or_else(|| d.remap.as_ref().and_then(|_| d.chunks.last()))
+            .ok_or(UNSUPPORTED)?;
+        let flags = (if template.accepts(kind) { template.flags & (7 | remap::METADATA) } else { kind }) | profile;
+        let stripes_per_device = if profile == 32 { 2 } else { 1 };
+        let mut gaps = List::new();
+        for (n, member) in d.members.iter().enumerate() {
+            if !member.present() { continue; }
+            let gap = largest_aligned_gap(n, member, dev, stripes_per_device, &self.pinned_devices, d.zone_size)?;
+            if gap.length != 0 { gaps.push(gap)?; }
+        }
+        gaps.sort_unstable_by(|a, b| b.length.cmp(&a.length).then(a.member.cmp(&b.member)));
+        let (devices, groups, size) = Self::plan_chunk_geometry(
+            d, kind, min_len, profile, stripes_per_device, online_bytes, &gaps,
+        )?;
         let count = devices * stripes_per_device as usize;
-        let logical = d
-            .chunks
-            .last()
+        let logical = d.chunks.last()
             .and_then(|c| (c.start + c.len).checked_next_multiple_of(d.zone_size.max(STRIPE_LEN)))
             .ok_or(EIO)?;
         let len = size.checked_mul(groups).ok_or(-28)?;
@@ -341,20 +299,13 @@ impl Transaction {
             let member = &mut d.members[gap.member];
             let id = member.id();
             for j in 0..stripes_per_device {
-                let offset = if j == 0 {
-                    gap.start
-                } else {
-                    gap.second.unwrap_or(gap.start + size)
-                };
-                let stripe = &mut item[48 + 32 * slot..][..32];
-                member.record_stripe(stripe, dev, &d.chunk_uuid, logical, offset, size)?;
+                let offset = if j == 0 { gap.start } else { gap.second.unwrap_or(gap.start + size) };
+                member.record_stripe(&mut item[48 + 32 * slot..][..32], dev, &d.chunk_uuid, logical, offset, size)?;
                 slot += 1;
             }
             let di = chunks.edit(Key(1, 216, id), 98)?;
-            let used = u64at(di, 16)
-                .checked_add(size * stripes_per_device)
-                .filter(|&n| n <= member.size())
-                .ok_or(EIO)?;
+            let used = u64at(di, 16).checked_add(size * stripes_per_device)
+                .filter(|&n| n <= member.size()).ok_or(EIO)?;
             put64(di, 16, used);
             member.item.copy_from_slice(di);
         }
@@ -365,27 +316,21 @@ impl Transaction {
         }
         if kind == 2 {
             let start = u32at(&d.sb, 160) as usize;
-            let end = start
-                .checked_add(17 + item.len())
-                .filter(|&n| n <= 2048)
-                .ok_or(-28)?;
+            let end = start.checked_add(17 + item.len()).filter(|&n| n <= 2048).ok_or(-28)?;
             key.write(&mut d.sb[811 + start..]);
             d.sb[811 + start + 17..811 + end].copy_from_slice(&item);
             put32(&mut d.sb, 160, end as u32);
         }
         chunks.add(key, item)?;
         let groups = self.trees.groups.as_mut().unwrap_or(&mut self.trees.ext);
-        let mut group =
-            Bytes::from_slice(groups.require(Key(template.start, 192, template.len), 24)?)?;
+        let mut group = Bytes::from_slice(groups.require(Key(template.start, 192, template.len), 24)?)?;
         put64(&mut group, 0, 0);
         if extent_v2::enabled(&d.sb) {
             put64(&mut group, 8, extent_v2::new_group_id(d, &self.trees.root, logical)?);
         }
         put64(&mut group, 16, flags);
         if d.remap.is_some() {
-            if group.len() != remap::GROUP_SIZE {
-                return Err(EIO);
-            }
+            if group.len() != remap::GROUP_SIZE { return Err(EIO); }
             group[24..].fill(0);
         }
         groups.add(Key(logical, 192, len), group)

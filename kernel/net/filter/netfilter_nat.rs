@@ -1038,159 +1038,124 @@ fn quote_rewrite(
     let check = checksum(&b[at..at + ihl]);
     put16(b, at + 10, check);
 }
-unsafe fn translate_icmp_error(v: &View, bytes: &mut [u8], pkt: &Frame, dir: u8) -> i32 {
+struct IcmpErrorQuote {
+    icmp: usize,
+    end: usize,
+    quote: usize,
+    qihl: usize,
+    protocol: u8,
+    tuple: (u32, u32, u16, u16),
+}
+
+fn parse_icmp_error_quote(bytes: &[u8], pkt: &Frame) -> Result<Option<IcmpErrorQuote>, i32> {
     let ip = pkt.ip_off as usize;
-    if bytes.len() < ip + 20 {
-        return -EINVAL;
-    }
+    if bytes.len() < ip + 20 { return Err(-EINVAL); }
     let ihl = (bytes[ip] & 15) as usize * 4;
     let end = ip + wire16(bytes, ip + 2) as usize;
-    if ihl < 20 || end > bytes.len() || end < ip + ihl + 8 {
-        return -EINVAL;
-    }
+    if ihl < 20 || end > bytes.len() || end < ip + ihl + 8 { return Err(-EINVAL); }
     let icmp = ip + ihl;
-    let ty = bytes[icmp];
-    let code = bytes[icmp + 1];
-    if !matches!(ty, 3 | 11 | 12) {
-        return 0;
-    }
+    let (ty, code) = (bytes[icmp], bytes[icmp + 1]);
+    if !matches!(ty, 3 | 11 | 12) { return Ok(None); }
     if (ty == 3 && code > 15) || (ty == 11 && code > 1) || (ty == 12 && code > 2) {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
-    // Fragments must be reassembled before exception parsing/translation.
     if wire16(bytes, ip + 6) & 0x3fff != 0
         || checksum(&bytes[ip..icmp]) != 0
         || checksum(&bytes[icmp..end]) != 0
     {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
     let quote = icmp + 8;
-    if end < quote + 20 || bytes[quote] >> 4 != 4 {
-        return -EINVAL;
-    }
+    if end < quote + 20 || bytes[quote] >> 4 != 4 { return Err(-EINVAL); }
     let qihl = (bytes[quote] & 15) as usize * 4;
-    if qihl < 20
-        || end < quote + qihl + 8
+    if qihl < 20 || end < quote + qihl + 8
         || (wire16(bytes, quote + 2) as usize) < qihl + 8
         || wire16(bytes, quote + 6) & 0x1fff != 0
         || checksum(&bytes[quote..quote + qihl]) != 0
     {
-        return -EINVAL;
+        return Err(-EINVAL);
     }
     let protocol = bytes[quote + 9];
     let transport = quote + qihl;
-    if protocol == PROTO_TCP && (wire16(bytes, quote + 2) as usize) < qihl + 20 {
-        return -EINVAL;
+    if protocol == PROTO_TCP
+        && ((wire16(bytes, quote + 2) as usize) < qihl + 20 || end == transport + 17)
+    {
+        return Err(-EINVAL);
     }
     let (sport, dport) = match protocol {
         PROTO_TCP | PROTO_UDP => (wire16(bytes, transport), wire16(bytes, transport + 2)),
         PROTO_ICMP if matches!(bytes[transport], 0 | 8) => (8, wire16(bytes, transport + 4)),
-        _ => return 0,
+        _ => return Ok(None),
     };
-    // A quote ending halfway through a TCP checksum cannot be repaired.
-    if protocol == PROTO_TCP && end == transport + 17 {
-        return -EINVAL;
-    }
-    let tuple = (
-        wire32(bytes, quote + 12),
-        wire32(bytes, quote + 16),
-        sport,
-        dport,
-    );
-    if pkt.dst_addr != tuple.0 {
-        return -EINVAL;
-    }
-    // Reverse the quoted wire packet and use the same collision-protected
-    // original/reply indexes as data traffic. Echo keeps its normalised ID
-    // fields instead of swapping them as TCP/UDP ports.
-    let (probe_source, probe_destination) = if protocol == PROTO_ICMP {
-        (ICMP_ECHO_REQUEST, tuple.3)
-    } else {
-        (tuple.3, tuple.2)
-    };
-    let Some((index, _)) = ct_find(
-        v,
-        tuple.1,
-        tuple.0,
-        probe_source,
-        probe_destination,
-        protocol,
-    ) else {
-        return 0;
-    };
-    let now = ct_now(v);
-    let e = v.entry(index);
-    if e.proto != protocol
-        || e.nat == NAT_NONE
-        || now.wrapping_sub(e.last_ms) >= ct_timeout_for(v, &e)
-    {
-        return 0;
-    }
-    let (rs, rd, rsp, rdp) = ct_reply_tuple(&e);
-    let forward = (
-        rd,
-        rs,
-        if protocol == PROTO_ICMP { 8 } else { rdp },
-        if protocol == PROTO_ICMP { rdp } else { rsp },
-    );
-    let original_reply = (
-        e.dst_addr,
-        e.src_addr,
-        if protocol == PROTO_ICMP {
-            8
-        } else {
-            e.dst_port
-        },
-        if protocol == PROTO_ICMP {
-            e.dst_port
-        } else {
-            e.src_port
-        },
-    );
+    let tuple = (wire32(bytes, quote + 12), wire32(bytes, quote + 16), sport, dport);
+    if pkt.dst_addr != tuple.0 { return Err(-EINVAL); }
+    Ok(Some(IcmpErrorQuote { icmp, end, quote, qihl, protocol, tuple }))
+}
+
+fn icmp_error_rewrite_plan(
+    e: &ConntrackEntry, pkt: &Frame, protocol: u8, tuple: (u32, u32, u16, u16), dir: u8,
+) -> Option<((u32, u32, u16, u16), u32, u32)> {
+    let (rs, rd, rsp, rdp) = ct_reply_tuple(e);
+    let forward = (rd, rs, if protocol == PROTO_ICMP { 8 } else { rdp },
+                   if protocol == PROTO_ICMP { rdp } else { rsp });
+    let original_reply = (e.dst_addr, e.src_addr,
+                          if protocol == PROTO_ICMP { 8 } else { e.dst_port },
+                          if protocol == PROTO_ICMP { e.dst_port } else { e.src_port });
     let snat = e.nat == NAT_SNAT || e.nat == NAT_MASQUERADE;
-    let (target, outer_source, outer_destination) = if tuple == forward
-        && ((snat && dir == DIR_IN) || (!snat && dir == DIR_OUT))
-    {
-        (
+    if tuple == forward && ((snat && dir == DIR_IN) || (!snat && dir == DIR_OUT)) {
+        Some((
             (e.src_addr, e.dst_addr, e.src_port, e.dst_port),
-            if !snat && pkt.src_addr == tuple.1 {
-                e.dst_addr
-            } else {
-                pkt.src_addr
-            },
+            if !snat && pkt.src_addr == tuple.1 { e.dst_addr } else { pkt.src_addr },
             if snat { e.src_addr } else { pkt.dst_addr },
-        )
+        ))
     } else if tuple == original_reply && ((snat && dir == DIR_OUT) || (!snat && dir == DIR_IN)) {
-        (
-            (
-                rs,
-                rd,
-                if protocol == PROTO_ICMP { 8 } else { rsp },
-                rdp,
-            ),
-            if snat && pkt.src_addr == e.src_addr {
-                rd
-            } else {
-                pkt.src_addr
-            },
+        Some((
+            (rs, rd, if protocol == PROTO_ICMP { 8 } else { rsp }, rdp),
+            if snat && pkt.src_addr == e.src_addr { rd } else { pkt.src_addr },
             if !snat { rs } else { pkt.dst_addr },
-        )
+        ))
     } else {
+        None
+    }
+}
+
+unsafe fn translate_icmp_error(v: &View, bytes: &mut [u8], pkt: &Frame, dir: u8) -> i32 {
+    let q = match parse_icmp_error_quote(bytes, pkt) {
+        Ok(Some(q)) => q,
+        Ok(None) => return 0,
+        Err(rc) => return rc,
+    };
+    let (probe_src, probe_dst) = if q.protocol == PROTO_ICMP {
+        (ICMP_ECHO_REQUEST, q.tuple.3)
+    } else {
+        (q.tuple.3, q.tuple.2)
+    };
+    let Some((index, _)) = ct_find(v, q.tuple.1, q.tuple.0, probe_src, probe_dst, q.protocol) else {
         return 0;
     };
-    // No fallible operation remains after this point. Keep MTU/type/code
-    // and all quote data intact except translated fields/checksums.
-    let b = &mut bytes[..end];
-    quote_rewrite(b, quote, qihl, tuple, target, protocol);
+    let e = v.entry(index);
+    if e.proto != q.protocol
+        || e.nat == NAT_NONE
+        || ct_now(v).wrapping_sub(e.last_ms) >= ct_timeout_for(v, &e)
+    {
+        return 0;
+    }
+    let Some((target, outer_source, outer_destination)) =
+        icmp_error_rewrite_plan(&e, pkt, q.protocol, q.tuple, dir) else {
+        return 0;
+    };
+    let ip = pkt.ip_off as usize;
+    let b = &mut bytes[..q.end];
+    quote_rewrite(b, q.quote, q.qihl, q.tuple, target, q.protocol);
     put32(b, ip + 12, outer_source);
     put32(b, ip + 16, outer_destination);
-    put16(b, icmp + 2, 0);
-    let check = checksum(&b[icmp..end]);
-    put16(b, icmp + 2, check);
+    put16(b, q.icmp + 2, 0);
+    let check = checksum(&b[q.icmp..q.end]);
+    put16(b, q.icmp + 2, check);
     put16(b, ip + 10, 0);
-    let check = checksum(&b[ip..icmp]);
+    let check = checksum(&b[ip..q.icmp]);
     put16(b, ip + 10, check);
-    return 0;
+    0
 }
 
 /// A negative result requires the filter to drop the unchanged packet. A new
@@ -1344,6 +1309,62 @@ fn parse_u32(bytes: &[u8], max: u32) -> Result<u32, i32> {
     Ok(p)
 }
 
+fn nat_parse_proto(val: &[u8]) -> Result<u8, i32> {
+    match val {
+        b"any" => Ok(PROTO_ANY),
+        b"icmp" => Ok(PROTO_ICMP),
+        b"tcp" => Ok(PROTO_TCP),
+        b"udp" => Ok(PROTO_UDP),
+        _ if !val.is_empty() && val.len() <= 3 && val[0].is_ascii_digit() => {
+            parse_u32(val, 255).map(|p| p as u8).map_err(|_| -EINVAL)
+        }
+        _ => Err(-EINVAL),
+    }
+}
+
+fn nat_parse_ipv4_or_any(val: &[u8], out: &mut u32) -> Result<(), i32> {
+    if val == b"any" {
+        *out = NO_ADDR;
+        return Ok(());
+    }
+    if unsafe { ipv4_from_str(val.as_ptr(), val.len(), out) } != 1 {
+        return Err(-EINVAL);
+    }
+    Ok(())
+}
+
+fn nat_parse_kv(r: &mut NatRule, key: &[u8], val: &[u8]) -> Result<(), i32> {
+    match key {
+        b"proto" => r.proto = nat_parse_proto(val)?,
+        b"src" => nat_parse_ipv4_or_any(val, &mut r.src_addr)?,
+        b"dst" => nat_parse_ipv4_or_any(val, &mut r.dst_addr)?,
+        b"sport" | b"dport" => {
+            let slot = if key == b"sport" { &mut r.src_port } else { &mut r.dst_port };
+            *slot = if val == b"any" {
+                NO_PORT
+            } else {
+                parse_u32(val, NO_PORT as u32).map_err(|_| -EINVAL)? as u16
+            };
+        }
+        b"action" => {
+            r.nat = match val {
+                b"snat" => NAT_SNAT,
+                b"masquerade" => NAT_MASQUERADE,
+                b"dnat" => NAT_DNAT,
+                _ => return Err(-EINVAL),
+            };
+        }
+        b"to" => {
+            if unsafe { ipv4_from_str(val.as_ptr(), val.len(), &mut r.nat_addr) } != 1 {
+                return Err(-EINVAL);
+            }
+        }
+        b"toport" => r.nat_port = parse_u32(val, NO_PORT as u32).map_err(|_| -EINVAL)? as u16,
+        _ => return Err(-EINVAL),
+    }
+    Ok(())
+}
+
 /// Parse one "add" line into a NAT rule. Same keys as a filter rule plus
 /// action/to/toport.
 #[no_mangle]
@@ -1409,77 +1430,8 @@ pub unsafe extern "C" fn a20_netfilter_nat_parse(
             vlen += 1;
         }
         let val = &line[vstart..vstart + vlen];
-
-        if key == b"proto" {
-            r.proto = if val == b"any" {
-                PROTO_ANY
-            } else if val == b"icmp" {
-                PROTO_ICMP
-            } else if val == b"tcp" {
-                PROTO_TCP
-            } else if val == b"udp" {
-                PROTO_UDP
-            } else if !val.is_empty() && val.len() <= 3 && val[0].is_ascii_digit() {
-                match parse_u32(val, 255) {
-                    Ok(p) => p as u8,
-                    Err(_) => return -EINVAL,
-                }
-            } else {
-                return -EINVAL;
-            };
-        } else if key == b"src" {
-            if val == b"any" {
-                r.src_addr = NO_ADDR;
-            } else if unsafe { ipv4_from_str(val.as_ptr(), val.len(), &mut r.src_addr) } != 1 {
-                return -EINVAL;
-            }
-        } else if key == b"dst" {
-            if val == b"any" {
-                r.dst_addr = NO_ADDR;
-            } else if unsafe { ipv4_from_str(val.as_ptr(), val.len(), &mut r.dst_addr) } != 1 {
-                return -EINVAL;
-            }
-        } else if key == b"sport" || key == b"dport" {
-            let is_src = key == b"sport";
-            if val == b"any" {
-                if is_src {
-                    r.src_port = NO_PORT;
-                } else {
-                    r.dst_port = NO_PORT;
-                }
-            } else {
-                match parse_u32(val, NO_PORT as u32) {
-                    Ok(p) => {
-                        if is_src {
-                            r.src_port = p as u16;
-                        } else {
-                            r.dst_port = p as u16;
-                        }
-                    }
-                    Err(_) => return -EINVAL,
-                }
-            }
-        } else if key == b"action" {
-            r.nat = if val == b"snat" {
-                NAT_SNAT
-            } else if val == b"masquerade" {
-                NAT_MASQUERADE
-            } else if val == b"dnat" {
-                NAT_DNAT
-            } else {
-                return -EINVAL;
-            };
-        } else if key == b"to" {
-            if unsafe { ipv4_from_str(val.as_ptr(), val.len(), &mut r.nat_addr) } != 1 {
-                return -EINVAL;
-            }
-        } else if key == b"toport" {
-            match parse_u32(val, NO_PORT as u32) {
-                Ok(p) => r.nat_port = p as u16,
-                Err(_) => return -EINVAL,
-            }
-        } else {
-            return -EINVAL;
+        if let Err(err) = nat_parse_kv(&mut r, key, val) {
+            return err;
         }
 
         i = vstart + vlen;
@@ -1490,10 +1442,7 @@ pub unsafe extern "C" fn a20_netfilter_nat_parse(
 
     /* Refuse a rule that would match packets and then do nothing, or that names
      * two conflicting targets. */
-    if r.nat == NAT_NONE {
-        return -EINVAL;
-    }
-    if r.nat == NAT_DNAT && r.dir != DIR_IN {
+    if r.nat == NAT_NONE || (r.nat == NAT_DNAT && r.dir != DIR_IN) {
         return -EINVAL;
     }
     if r.nat == NAT_MASQUERADE {

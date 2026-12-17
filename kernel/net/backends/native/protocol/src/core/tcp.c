@@ -1312,240 +1312,165 @@ tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ipaddr, u16_t port,
  * same reason as tcp_fasttmr_bucket(): a caller owning one lane restarts only
  * its own bucket, while tcp_slowtmr() restarts from lane 0 as it always has.
  */
+/* Handle persist timer or retransmission timeout for one active PCB.
+ * Returns 1 if the PCB should be removed, 2 if CUBIC RTO committed early
+ * (caller should continue to next iteration without checking idle/keepalive),
+ * or 0 to continue normal slow-timer checks. */
+static u8_t
+tcp_slowtmr_check_rto(struct tcp_pcb *pcb)
+{
+  if ((pcb->state == SYN_SENT && pcb->nrtx >= TCP_SYNMAXRTX) ||
+      pcb->nrtx >= TCP_MAXRTX) {
+    LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: max retries reached\n"));
+    return 1;
+  }
+  if (pcb->persist_backoff > 0) {
+    LWIP_ASSERT("tcp_slowtimr: persist ticking with in-flight data", pcb->unacked == NULL);
+    LWIP_ASSERT("tcp_slowtimr: persist ticking with empty send buffer", pcb->unsent != NULL);
+    if (pcb->persist_probe >= TCP_MAXRTX) {
+      return 1;
+    }
+    u8_t backoff_cnt = tcp_persist_backoff[pcb->persist_backoff - 1];
+    if (pcb->persist_cnt < backoff_cnt) {
+      pcb->persist_cnt++;
+    }
+    if (pcb->persist_cnt >= backoff_cnt) {
+      int next_slot = 1;
+      if (pcb->snd_wnd == 0) {
+        if (tcp_zero_window_probe(pcb) != ERR_OK) {
+          next_slot = 0;
+        }
+      } else if (tcp_split_unsent_seg(pcb, (u16_t)pcb->snd_wnd) == ERR_OK &&
+                 tcp_output(pcb) == ERR_OK) {
+        next_slot = 0;
+      }
+      if (next_slot) {
+        pcb->persist_cnt = 0;
+        if (pcb->persist_backoff < sizeof(tcp_persist_backoff)) {
+          pcb->persist_backoff++;
+        }
+      }
+    }
+    return 0;
+  }
+  if ((pcb->rtime >= 0) && (pcb->rtime < 0x7FFF)) {
+    ++pcb->rtime;
+  }
+  if (pcb->rtime < pcb->rto) {
+    return 0;
+  }
+  LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_slowtmr: rtime %"S16_F" pcb->rto %"S16_F"\n",
+                              pcb->rtime, pcb->rto));
+  if ((tcp_rexmit_rto_prepare(pcb) != ERR_OK) &&
+      !((pcb->unacked == NULL) && (pcb->unsent != NULL))) {
+    return 0;
+  }
+  if (pcb->state != SYN_SENT) {
+    u8_t backoff_idx = LWIP_MIN(pcb->nrtx, sizeof(tcp_backoff) - 1);
+    int calc_rto = ((pcb->sa >> 3) + pcb->sv) << tcp_backoff[backoff_idx];
+    pcb->rto = (s16_t)LWIP_MIN(calc_rto, 0x7FFF);
+  }
+  pcb->rtime = 0;
+  tcpwnd_size_t eff_wnd = LWIP_MIN(pcb->cwnd, pcb->snd_wnd);
+#if LWIP_TCP_CUBIC
+  if (pcb->cong_alg == TCP_CONG_CUBIC) {
+    tcp_cubic_on_rto(pcb, eff_wnd);
+    pcb->bytes_acked = 0;
+    tcp_rexmit_rto_commit(pcb);
+    return 2;
+  }
+#endif
+  pcb->ssthresh = eff_wnd >> 1;
+  if (pcb->ssthresh < (tcpwnd_size_t)(pcb->mss << 1)) {
+    pcb->ssthresh = (tcpwnd_size_t)(pcb->mss << 1);
+  }
+  pcb->cwnd = pcb->mss;
+  pcb->bytes_acked = 0;
+  tcp_rexmit_rto_commit(pcb);
+  return 0;
+}
+
 static u8_t
 tcp_slowtmr_active_bucket(int lane)
 {
-  struct tcp_pcb *pcb, *prev;
-  tcpwnd_size_t eff_wnd;
-  u8_t pcb_remove;      /* flag if a PCB should be removed */
-  u8_t pcb_reset;       /* flag if a RST should be sent when removing */
+  struct tcp_pcb *pcb = tcp_active_pcbs[lane];
+  struct tcp_pcb *prev = NULL;
   err_t err = ERR_OK;
 
-  prev = NULL;
-  pcb = tcp_active_pcbs[lane];
   if (pcb == NULL) {
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: no active pcbs in lane %d\n", lane));
   }
   while (pcb != NULL) {
-    LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: processing active pcb\n"));
     LWIP_ASSERT("tcp_slowtmr: active pcb->state != CLOSED", pcb->state != CLOSED);
     LWIP_ASSERT("tcp_slowtmr: active pcb->state != LISTEN", pcb->state != LISTEN);
     LWIP_ASSERT("tcp_slowtmr: active pcb->state != TIME-WAIT", pcb->state != TIME_WAIT);
     if (pcb->last_timer == tcp_timer_ctr[lane]) {
-      /* skip this pcb, we have already processed it */
       prev = pcb;
       pcb = pcb->next;
       continue;
     }
     pcb->last_timer = tcp_timer_ctr[lane];
 
-    pcb_remove = 0;
-    pcb_reset = 0;
-
-    if (pcb->state == SYN_SENT && pcb->nrtx >= TCP_SYNMAXRTX) {
-      ++pcb_remove;
-      LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: max SYN retries reached\n"));
-    } else if (pcb->nrtx >= TCP_MAXRTX) {
-      ++pcb_remove;
-      LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: max DATA retries reached\n"));
-    } else {
-      if (pcb->persist_backoff > 0) {
-        LWIP_ASSERT("tcp_slowtimr: persist ticking with in-flight data", pcb->unacked == NULL);
-        LWIP_ASSERT("tcp_slowtimr: persist ticking with empty send buffer", pcb->unsent != NULL);
-        if (pcb->persist_probe >= TCP_MAXRTX) {
-          ++pcb_remove; /* max probes reached */
-        } else {
-          u8_t backoff_cnt = tcp_persist_backoff[pcb->persist_backoff - 1];
-          if (pcb->persist_cnt < backoff_cnt) {
-            pcb->persist_cnt++;
-          }
-          if (pcb->persist_cnt >= backoff_cnt) {
-            int next_slot = 1; /* increment timer to next slot */
-            /* If snd_wnd is zero, send 1 byte probes */
-            if (pcb->snd_wnd == 0) {
-              if (tcp_zero_window_probe(pcb) != ERR_OK) {
-                next_slot = 0; /* try probe again with current slot */
-              }
-              /* snd_wnd not fully closed, split unsent head and fill window */
-            } else {
-              if (tcp_split_unsent_seg(pcb, (u16_t)pcb->snd_wnd) == ERR_OK) {
-                if (tcp_output(pcb) == ERR_OK) {
-                  /* sending will cancel persist timer, else retry with current slot */
-                  next_slot = 0;
-                }
-              }
-            }
-            if (next_slot) {
-              pcb->persist_cnt = 0;
-              if (pcb->persist_backoff < sizeof(tcp_persist_backoff)) {
-                pcb->persist_backoff++;
-              }
-            }
-          }
-        }
-      } else {
-        /* Increase the retransmission timer if it is running */
-        if ((pcb->rtime >= 0) && (pcb->rtime < 0x7FFF)) {
-          ++pcb->rtime;
-        }
-
-        if (pcb->rtime >= pcb->rto) {
-          /* Time for a retransmission. */
-          LWIP_DEBUGF(TCP_RTO_DEBUG, ("tcp_slowtmr: rtime %"S16_F
-                                      " pcb->rto %"S16_F"\n",
-                                      pcb->rtime, pcb->rto));
-          /* If prepare phase fails but we have unsent data but no unacked data,
-             still execute the backoff calculations below, as this means we somehow
-             failed to send segment. */
-          if ((tcp_rexmit_rto_prepare(pcb) == ERR_OK) || ((pcb->unacked == NULL) && (pcb->unsent != NULL))) {
-            /* Double retransmission time-out unless we are trying to
-             * connect to somebody (i.e., we are in SYN_SENT). */
-            if (pcb->state != SYN_SENT) {
-              u8_t backoff_idx = LWIP_MIN(pcb->nrtx, sizeof(tcp_backoff) - 1);
-              int calc_rto = ((pcb->sa >> 3) + pcb->sv) << tcp_backoff[backoff_idx];
-              pcb->rto = (s16_t)LWIP_MIN(calc_rto, 0x7FFF);
-            }
-
-            /* Reset the retransmission timer. */
-            pcb->rtime = 0;
-
-            /* Reduce congestion window and ssthresh. */
-            eff_wnd = LWIP_MIN(pcb->cwnd, pcb->snd_wnd);
-#if LWIP_TCP_CUBIC
-            /* A20OS divergence: an RTO is a loss event like any other, so CUBIC
-             * applies the same multiplicative decrease and restarts its epoch
-             * from here.  RFC 8312 4.7 is explicit that the congestion avoidance
-             * after a timeout uses Eq. 1 with K := 0 and W_max set to the
-             * window at the start of that avoidance, which is why this calls
-             * tcp_cubic_on_rto() and not tcp_cubic_on_loss(): routing the RTO
-             * through the fast-retransmit path would put the connection on a
-             * curve anchored to a W_max the timeout has already moved past.
-             *
-             * Note the difference from the Reno arm below, which sets
-             * cwnd = mss: that is a full reset to slow start, whereas CUBIC
-             * drops to W_max * beta_cubic and leaves slow start immediately.
-             * Sharing one path would silently turn CUBIC's loss response into
-             * Reno's. */
-            if (pcb->cong_alg == TCP_CONG_CUBIC) {
-              tcp_cubic_on_rto(pcb, eff_wnd);
-              LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: cubic cwnd %"TCPWNDSIZE_F
-                                           " ssthresh %"TCPWNDSIZE_F"\n",
-                                           pcb->cwnd, pcb->ssthresh));
-              pcb->bytes_acked = 0;
-              /* The following needs to be called AFTER cwnd is set to one
-                 mss - STJ */
-              tcp_rexmit_rto_commit(pcb);
-              continue;
-            }
-#endif /* LWIP_TCP_CUBIC */
-            pcb->ssthresh = eff_wnd >> 1;
-            if (pcb->ssthresh < (tcpwnd_size_t)(pcb->mss << 1)) {
-              pcb->ssthresh = (tcpwnd_size_t)(pcb->mss << 1);
-            }
-            pcb->cwnd = pcb->mss;
-            LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: cwnd %"TCPWNDSIZE_F
-                                         " ssthresh %"TCPWNDSIZE_F"\n",
-                                         pcb->cwnd, pcb->ssthresh));
-            pcb->bytes_acked = 0;
-
-            /* The following needs to be called AFTER cwnd is set to one
-               mss - STJ */
-            tcp_rexmit_rto_commit(pcb);
-          }
-        }
-      }
+    u8_t rto_rc = tcp_slowtmr_check_rto(pcb);
+    if (rto_rc == 2) {
+      continue;
     }
-    /* Check if this PCB has stayed too long in FIN-WAIT-2 */
-    if (pcb->state == FIN_WAIT_2) {
-      /* If this PCB is in FIN_WAIT_2 because of SHUT_WR don't let it time out. */
-      if (pcb->flags & TF_RXCLOSED) {
-        /* PCB was fully closed (either through close() or SHUT_RDWR):
-           normal FIN-WAIT timeout handling. */
-        if ((u32_t)(tcp_ticks - pcb->tmr) >
-            TCP_FIN_WAIT_TIMEOUT / TCP_SLOW_INTERVAL) {
-          ++pcb_remove;
-          LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: removing pcb stuck in FIN-WAIT-2\n"));
-        }
-      }
+    u8_t pcb_remove = (rto_rc == 1);
+    u8_t pcb_reset = 0;
+
+    if (pcb->state == FIN_WAIT_2 && (pcb->flags & TF_RXCLOSED) &&
+        (u32_t)(tcp_ticks - pcb->tmr) > TCP_FIN_WAIT_TIMEOUT / TCP_SLOW_INTERVAL) {
+      ++pcb_remove;
     }
 
-    /* Check if KEEPALIVE should be sent */
     if (ip_get_option(pcb, SOF_KEEPALIVE) &&
-        ((pcb->state == ESTABLISHED) ||
-         (pcb->state == CLOSE_WAIT))) {
+        (pcb->state == ESTABLISHED || pcb->state == CLOSE_WAIT)) {
       if ((u32_t)(tcp_ticks - pcb->tmr) >
           (pcb->keep_idle + TCP_KEEP_DUR(pcb)) / TCP_SLOW_INTERVAL) {
-        LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: KEEPALIVE timeout. Aborting connection to "));
-        ip_addr_debug_print_val(TCP_DEBUG, pcb->remote_ip);
-        LWIP_DEBUGF(TCP_DEBUG, ("\n"));
-
         ++pcb_remove;
         ++pcb_reset;
       } else if ((u32_t)(tcp_ticks - pcb->tmr) >
                  (pcb->keep_idle + pcb->keep_cnt_sent * TCP_KEEP_INTVL(pcb))
                  / TCP_SLOW_INTERVAL) {
-        err = tcp_keepalive(pcb);
-        if (err == ERR_OK) {
+        if (tcp_keepalive(pcb) == ERR_OK) {
           pcb->keep_cnt_sent++;
         }
       }
     }
 
-    /* If this PCB has queued out of sequence data, but has been
-       inactive for too long, will drop the data (it will eventually
-       be retransmitted). */
 #if TCP_QUEUE_OOSEQ
     if (pcb->ooseq != NULL &&
         (tcp_ticks - pcb->tmr >= (u32_t)pcb->rto * TCP_OOSEQ_TIMEOUT)) {
-      LWIP_DEBUGF(TCP_CWND_DEBUG, ("tcp_slowtmr: dropping OOSEQ queued data\n"));
       tcp_free_ooseq(pcb);
     }
-#endif /* TCP_QUEUE_OOSEQ */
+#endif
 
-    /* Check if this PCB has stayed too long in SYN-RCVD */
-    if (pcb->state == SYN_RCVD) {
-      if ((u32_t)(tcp_ticks - pcb->tmr) >
-          TCP_SYN_RCVD_TIMEOUT / TCP_SLOW_INTERVAL) {
-        ++pcb_remove;
-        LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: removing pcb stuck in SYN-RCVD\n"));
-      }
+    if ((pcb->state == SYN_RCVD &&
+         (u32_t)(tcp_ticks - pcb->tmr) > TCP_SYN_RCVD_TIMEOUT / TCP_SLOW_INTERVAL) ||
+        (pcb->state == LAST_ACK &&
+         (u32_t)(tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL)) {
+      ++pcb_remove;
     }
 
-    /* Check if this PCB has stayed too long in LAST-ACK */
-    if (pcb->state == LAST_ACK) {
-      if ((u32_t)(tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
-        ++pcb_remove;
-        LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: removing pcb stuck in LAST-ACK\n"));
-      }
-    }
-
-    /* If the PCB should be removed, do it. */
     if (pcb_remove) {
-      struct tcp_pcb *pcb2;
 #if LWIP_CALLBACK_API
       tcp_err_fn err_fn = pcb->errf;
-#endif /* LWIP_CALLBACK_API */
-      void *err_arg;
-      enum tcp_state last_state;
+#endif
       tcp_pcb_purge(pcb);
-      /* Remove PCB from tcp_active_pcbs list. */
       if (prev != NULL) {
         LWIP_ASSERT("tcp_slowtmr: middle tcp != tcp_active_pcbs head", pcb != tcp_active_pcbs[lane]);
         prev->next = pcb->next;
       } else {
-        /* This PCB was the first. */
         LWIP_ASSERT("tcp_slowtmr: first pcb == tcp_active_pcbs head", tcp_active_pcbs[lane] == pcb);
         tcp_active_pcbs[lane] = pcb->next;
       }
-
       if (pcb_reset) {
         tcp_rst(pcb, pcb->snd_nxt, pcb->rcv_nxt, &pcb->local_ip, &pcb->remote_ip,
                 pcb->local_port, pcb->remote_port);
       }
-
-      err_arg = pcb->callback_arg;
-      last_state = pcb->state;
-      pcb2 = pcb;
+      void *err_arg = pcb->callback_arg;
+      enum tcp_state last_state = pcb->state;
+      struct tcp_pcb *pcb2 = pcb;
       pcb = pcb->next;
       tcp_free(pcb2);
 
@@ -1555,21 +1480,16 @@ tcp_slowtmr_active_bucket(int lane)
         return 1;
       }
     } else {
-      /* get the 'next' element now and work with 'prev' below (in case of abort) */
       prev = pcb;
       pcb = pcb->next;
-
-      /* We check if we should poll the connection. */
       ++prev->polltmr;
       if (prev->polltmr >= prev->pollinterval) {
         prev->polltmr = 0;
-        LWIP_DEBUGF(TCP_DEBUG, ("tcp_slowtmr: polling application\n"));
         tcp_active_pcbs_changed = 0;
         TCP_EVENT_POLL(prev, err);
         if (tcp_active_pcbs_changed) {
           return 1;
         }
-        /* if err == ERR_ABRT, 'prev' is already deallocated */
         if (err == ERR_OK) {
           tcp_output(prev);
         }
