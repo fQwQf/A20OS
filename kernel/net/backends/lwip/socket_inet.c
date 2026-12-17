@@ -2657,18 +2657,4 @@ int a20_lwip_transport_connect(net_socket_t *s, const void *addr, size_t addrlen
     return 0;
 }
 
-/*
- * Mirror the socket's IPPROTO_IP options into the pcb.  lwIP takes TTL, TOS
- * and the multicast hop count from the pcb at output time
- * (udp.c:udp_sendto_if_src, raw.c:raw_sendto_if, tcp_out.c:tcp_output), not
- * from a global, so the per-socket values have to land there.  An unset TTL
- * still resolves to the Linux default (IPDEFTTL) rather than lwIP's 255, so
- * what getsockopt reports is what goes on the wire.
- *
- * Must be called under the PCB's owning lane; UDP and RAW callers also hold
- * that PCB's shared guard because receive callbacks access these same fields.
- * It must never allocate (see docs/zh/net/network-lock-contract.md).
- */
-#define NET_IP_TTL_DEFAULT 64
 
-/* The values a packet from this socket would actually carry.  getsockopt has
