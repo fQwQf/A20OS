@@ -180,7 +180,8 @@ void x86_64_timer_quiesce(void);
 struct mm_struct;
 struct task_t;
 void x86_64_gdt_set_tls_slot(unsigned cpu, unsigned slot, uint64_t desc);
-void x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit);
+int  x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit,
+                             uint64_t gen);
 void x86_64_ldt_load_mm(struct mm_struct *mm);
 void x86_64_ldt_sync_current_cpu(void);
 int  x86_64_ldt_clone_mm(struct mm_struct *dst, struct mm_struct *src);

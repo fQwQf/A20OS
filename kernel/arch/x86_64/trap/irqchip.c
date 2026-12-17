@@ -69,6 +69,7 @@ static void handle_timer_irq(int from_user) {
 static uint64_t gdt[CONFIG_NR_CPUS][X86_64_GDT_ENTRIES];
 static uint64_t cpu_ldt_base[CONFIG_NR_CPUS];
 static uint32_t cpu_ldt_limit[CONFIG_NR_CPUS];
+static uint64_t cpu_ldt_gen[CONFIG_NR_CPUS];
 
 static struct {
     uint16_t limit;
@@ -148,6 +149,7 @@ static void gdt_init(void) {
     memset(cpu_gdt, 0, sizeof(gdt[cpu]));
     cpu_ldt_base[cpu] = 0;
     cpu_ldt_limit[cpu] = 0;
+    cpu_ldt_gen[cpu] = 0;
 
     /* Linux-aligned GDT slots (see platform.h):
      *   1 (0x08): Kernel CS64
@@ -205,18 +207,21 @@ void x86_64_gdt_set_tls_slot(unsigned cpu, unsigned slot, uint64_t desc) {
         gdt[cpu][X86_64_GDT_TLS_MIN + slot] = desc;
 }
 
-void x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit) {
+int x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit,
+                            uint64_t gen) {
     if (cpu >= CONFIG_NR_CPUS)
-        return;
-    if (cpu_ldt_base[cpu] == base && cpu_ldt_limit[cpu] == limit)
-        return;
+        return 0;
+    if (cpu_ldt_base[cpu] == base && cpu_ldt_limit[cpu] == limit &&
+        cpu_ldt_gen[cpu] == gen)
+        return 0;
     if (base == 0) {
         gdt[cpu][X86_64_GDT_LDT] = 0;
         gdt[cpu][X86_64_GDT_LDT + 1] = 0;
         __asm__ __volatile__("lldt %%ax" :: "a"((uint16_t)0) : "memory");
         cpu_ldt_base[cpu] = 0;
         cpu_ldt_limit[cpu] = 0;
-        return;
+        cpu_ldt_gen[cpu] = 0;
+        return 1;
     }
     /* System descriptor type 0x2 = 64-bit LDT, P=1, DPL=0 -> access 0x82. */
     gdt[cpu][X86_64_GDT_LDT] =
@@ -225,6 +230,8 @@ void x86_64_gdt_load_ldt_raw(unsigned cpu, uint64_t base, uint32_t limit) {
     __asm__ __volatile__("lldt %%ax" :: "a"((uint16_t)X86_64_LDT_SEL) : "memory");
     cpu_ldt_base[cpu] = base;
     cpu_ldt_limit[cpu] = limit;
+    cpu_ldt_gen[cpu] = gen;
+    return 1;
 }
 
 void x86_64_set_tss_rsp0(uint64_t rsp0) {
