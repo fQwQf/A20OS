@@ -96,7 +96,7 @@ graph TD
 
 ### 对象与能力（Native ABI 底座）
 
-统一句柄表 + 14 位 rights + 时态约束 + BLP 安全标签；类型化对象生命周期；Channel 句柄传递（`ρ_recv = ρ_send ∩ ρ_transfer`）；EventQ 统一等待（任务退出、设备信号等事件源）。
+统一句柄表 + 14 位 rights + 时态约束 + BLP 安全标签；类型化对象生命周期；Channel 句柄传递（`ρ_recv = ρ_send ∩ ρ_transfer`）；按撤销组批量失效能力副本（`handle_control` `MAKE_REVOCABLE`/`REVOKE`，dup/spawn/channel 传播同一组 id，撤销后所有副本查找返回 `ACCESS`）；EventQ 统一等待（任务退出、设备信号等事件源）。
 
 ### IPC 快路径
 

@@ -73,6 +73,9 @@ extern int64_t a20_handle_set_temporal(struct a20_ht_internal *ht, a20_handle_t 
 extern int64_t a20_handle_get_temporal(struct a20_ht_internal *ht, a20_handle_t h,
                                        uint64_t *expiry_tick, uint32_t *remaining_ops,
                                        uint32_t *temporal_flags);
+extern int64_t a20_handle_make_revocable(struct a20_ht_internal *ht,
+                                         a20_handle_t h);
+extern int64_t a20_handle_revoke(struct a20_ht_internal *ht, a20_handle_t h);
 extern int64_t a20_handle_set_label(struct a20_ht_internal *ht, a20_handle_t h,
                                     uint8_t label, uint16_t categories);
 
@@ -605,10 +608,27 @@ int64_t sys_a20_handle_control(const a20_syscall_args_t *args)
         (op == A20_HANDLE_CTRL_SET_TEMPORAL ||
          op == A20_HANDLE_CTRL_GET_TEMPORAL)
             ? A20_RIGHT_DUP
-            : A20_RIGHT_CONTROL;
+            : (op == A20_HANDLE_CTRL_MAKE_REVOCABLE ||
+               op == A20_HANDLE_CTRL_REVOKE)
+                  ? A20_RIGHT_TRANSFER
+                  : A20_RIGHT_CONTROL;
     int64_t r = a20_handle_lookup_ref_internal(ht, h, A20_OBJ_INVALID,
                                                required, &entry);
     if (r < 0) return r;
+
+    /* Revocation groups: TRANSFER is required because channel endpoints do
+     * not expose CONTROL (their rights deliberately stop at TRANSFER). */
+    if (op == A20_HANDLE_CTRL_MAKE_REVOCABLE ||
+        op == A20_HANDLE_CTRL_REVOKE) {
+        if (arg0 != 0 || arg1 != 0) {
+            a20_object_release(entry.object, entry.type);
+            return -A20_ERR_INVALID_ARGUMENT;
+        }
+        a20_object_release(entry.object, entry.type);
+        return op == A20_HANDLE_CTRL_MAKE_REVOCABLE
+                   ? a20_handle_make_revocable(ht, h)
+                   : a20_handle_revoke(ht, h);
+    }
 
     /* Temporal capability management (docs/zh/native-abi/03-handle.md §2.6).
      * The user ABI speaks CLOCK_MONOTONIC nanoseconds; entries store ticks. */

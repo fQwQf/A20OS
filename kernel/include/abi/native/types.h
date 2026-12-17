@@ -114,6 +114,8 @@ typedef struct a20_control_args {
 #define A20_HANDLE_CTRL_GET_TERMINAL_CONFIG 13u
 #define A20_HANDLE_CTRL_SET_TERMINAL_CONFIG 14u
 #define A20_HANDLE_CTRL_FILE_LOCK 15u
+#define A20_HANDLE_CTRL_MAKE_REVOCABLE 16u /* arg0/arg1 must be 0 */
+#define A20_HANDLE_CTRL_REVOKE 17u        /* arg0/arg1 must be 0 */
 
 #define A20_RANGE_UNLOCK 0u
 #define A20_RANGE_SHARED 1u

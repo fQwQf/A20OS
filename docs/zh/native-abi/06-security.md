@@ -101,7 +101,7 @@ handle 层能保证 A 无法增加 B handle 的权限（降级单调性），无
 | handle_read | R | file, dir, pipe, socket, device（当前 global-fd 后端；MEMORY 不支持直接 read） |
 | handle_write | W | file, pipe, socket, device（当前 global-fd 后端；MEMORY 不支持直接 write） |
 | handle_stat | Stat | all |
-| handle_control | Control | all |
+| handle_control | Control（`SET/GET_TEMPORAL` 用 Dup；`MAKE_REVOCABLE`/`REVOKE` 用 Transfer） | all |
 | handle_dup | Dup | all |
 | channel_send | W | channel |
 | channel_recv | R | channel |

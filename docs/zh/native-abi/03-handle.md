@@ -211,10 +211,14 @@ Sweeper 与正常操作的竞争通过同一把 `ht->lock` 串行化，保证过
 | 2 | `A20_HANDLE_CTRL_SET_TEMPORAL` | arg0 = `a20_handle_temporal_args_t*` | 设置时态约束，**仅可增强**：flag 只能添加不能清除；已有 `expiry` 只能提前不能延后；已有 `remaining_ops` 只能减少不能增加；违反返回 `A20_ERR_ACCESS` |
 | 3 | `A20_HANDLE_CTRL_GET_TEMPORAL` | arg0 = `a20_handle_temporal_args_t*` | 查询当前时态参数 |
 | 4 | `A20_HANDLE_CTRL_SET_LABEL` | arg0 = 新标签（0/1/2） | 上调 handle 条目的 Bell-LaPadula 标签（仅可上调） |
+| 16 | `A20_HANDLE_CTRL_MAKE_REVOCABLE` | arg0 = arg1 = 0 | 把 handle 放入新的能力撤销组（幂等），其 dup、spawn 传递与 channel 传递副本共享撤销组；要求 `TRANSFER` 权限 |
+| 17 | `A20_HANDLE_CTRL_REVOKE` | arg0 = arg1 = 0 | 撤销该 handle 所属撤销组，使组内所有副本（包括其他进程中的副本）后续查找返回 `A20_ERR_ACCESS`；要求 `TRANSFER` 权限 |
 
 用户态 ABI 中 `expiry_ns` 以 `CLOCK_MONOTONIC` 纳秒表示（0 = 无过期）；内核条目内部以 tick 存储。`remaining_ops` 仅在 `A20_TEMPORAL_OP_COUNT` 置位时有意义，此时 **0 表示已耗尽**（$ho_{eff} = \emptyset$）；flag 未置位时该字段被忽略（即"无限"由 flag 缺省表达，而非特殊值 0）。`SET_TEMPORAL`/`GET_TEMPORAL` 只要求 `A20_RIGHT_DUP` 而不是 `CONTROL`：约束只能收紧，持有可复制句柄的进程给自己的副本加预算不会扩大权限，而 channel endpoint 等对象刻意不暴露 `CONTROL`。svcmgr 的 capability minting 依赖这一点：复制完整服务端点、加 op/TTL 预算，再以显式 receiver-rights 掩码传给客户端/子进程。
 
 Channel 传递、dup、replace、spawn 转移、`vm_share` 都继承源 handle 的时态参数与安全标签，任何路径都不能刷新约束（§6.4 不可刷新性的完整实现）。
+
+撤销组 id 复用时态字段中不影响 ABI 的内部位，因此上述所有继承路径自动传播撤销组；`GET_TEMPORAL` 只返回公开的时态 flag，内部撤销 id 不暴露给用户。`MAKE_REVOCABLE`/`REVOKE` 需要 `TRANSFER` 而不是 `CONTROL`，因为 Channel endpoint 等对象刻意不授予 `CONTROL`，而 `TRANSFER` 正是能力副本传播所依赖的权限。撤销是全局生效的：已持有的副本在下一次内核对象查找时即返回 `A20_ERR_ACCESS`，`handle_close` 仍可正常释放。撤销组在最后一个副本关闭后释放活跃槽位；内核保留有限墓碑直到槽位复用，使已入队的未撤销句柄仍可完成 channel 传递，而撤销后才关闭发送端句柄的在飞传递按 fail-closed 返回 `A20_ERR_ACCESS`。
 
 ### 2.7 类型化控制（A20 对 ioctl 的回答）
 
@@ -224,7 +228,7 @@ A20 的 Native ABI **没有通用 ioctl**。所有控制操作经 `handle_contro
 
 1. 类型化：每个（对象类型, op）有固定、文档化的参数结构体，不可能是任意指针。
 2. 版本化：参数结构体携带 `{size, version}`，遵循 E-APPEND / E-DEPRECATE / E-RESERVED 演进规则（`docs/zh/native-abi/01-types.md §2`），新内核可扩展结构体而不破坏旧调用方。**所有携带数据的 op 都用版本化结构体**，没有裸 `arg0/arg1` 传数据。
-3. 能力门控：`handle_control` 要求 handle 的 `Control` right（`docs/zh/native-abi/06-security.md` 权限表）。
+3. 能力门控：`handle_control` 通常要求 handle 的 `Control` right（`docs/zh/native-abi/06-security.md` 权限表）；`SET_TEMPORAL`/`GET_TEMPORAL` 只要求 `DUP`，`MAKE_REVOCABLE`/`REVOKE` 要求 `TRANSFER`（便于不暴露 `CONTROL` 的 Channel endpoint 使用）。
 4. 命名空间清晰：op 按对象类型解释；终端操作（6-8）只对 file/device 有效，`SET_TEMPORAL`/`SET_LABEL` 对任意 handle 有效，`SET_FLAGS` 对 file/device/socket 有效。
 
 控制操作表如下：

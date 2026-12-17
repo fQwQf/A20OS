@@ -128,6 +128,7 @@ typedef struct a20_control_args {
 #define A20_HANDLE_CTRL_SET_TEMPORAL   2u  /* arg0 = a20_handle_temporal_args_t* */
 #define A20_HANDLE_CTRL_GET_TEMPORAL   3u  /* arg0 = a20_handle_temporal_args_t* */
 #define A20_HANDLE_CTRL_SET_LABEL      4u  /* arg0 = a20_ctl_int_args_t*（仅可上调） */
+/* 16/17: capability revocation group, arg0 = arg1 = 0 (see handle.md §2.6) */
 #define A20_HANDLE_CTRL_CHDIR          5u  /* directory handle -> 当前 cwd */
 #define A20_HANDLE_CTRL_GET_WINSIZE    6u  /* arg0 = a20_winsize_args_t*（out） */
 #define A20_HANDLE_CTRL_SET_WINSIZE    7u  /* arg0 = a20_winsize_args_t*（in） */

@@ -988,6 +988,142 @@ static int xattr_rights_split(void)
 }
 
 
+/* A revocation group survives dup and channel transfer; revoking from the
+ * original handle invalidates every descendant while unrelated handles stay
+ * valid, and the internal group id is not exposed by GET_TEMPORAL. */
+static int capability_revocation(void)
+{
+    a20_channel_pair_t pair;
+    if (a20_status_is_err(a20_channel_create(&pair)))
+        return fail("rev-create");
+    a20_handle_t owner = pair.endpoints[0];
+    a20_handle_t peer = pair.endpoints[1];
+
+    if (a20_hdl_make_revocable(owner) != A20_OK)
+        return fail("rev-make");
+    /* SET_TEMPORAL must preserve the internal revocation-group id. */
+    if (a20_hdl_set_temporal(owner, 0, 100, A20_TEMPORAL_OP_COUNT) != A20_OK)
+        return fail("rev-temporal-set");
+
+    a20_handle_dup_args_t dup;
+    a20_memset(&dup, 0, sizeof(dup));
+    dup.size = sizeof(dup);
+    dup.version = 1;
+    dup.source = owner;
+    dup.rights_mask = A20_RIGHT_READ | A20_RIGHT_WRITE | A20_RIGHT_STAT |
+                      A20_RIGHT_DUP | A20_RIGHT_TRANSFER;
+    dup.out_handle = A20_HANDLE_NULL;
+    if (a20_status_is_err(a20_hdl_dup(&dup)))
+        return fail("rev-dup");
+    a20_handle_t duplicated = dup.out_handle;
+
+    a20_handle_temporal_args_t ta;
+    a20_memset(&ta, 0, sizeof(ta));
+    if (a20_hdl_get_temporal(owner, &ta) != A20_OK)
+        return fail("rev-temp-get");
+    if (ta.temporal_flags != A20_TEMPORAL_OP_COUNT)
+        return fail("rev-temp-leak");
+
+    if (a20_channel_send_rights(owner, "r", 1, duplicated,
+                                A20_RIGHT_READ | A20_RIGHT_STAT) != A20_OK)
+        return fail("rev-send");
+    char byte = 0;
+    uint32_t blen = sizeof(byte);
+    a20_handle_t received = A20_HANDLE_NULL;
+    uint32_t hcount = 1;
+    a20_status_t rr = a20_channel_recv(peer, &byte, &blen, &received, &hcount);
+    if (a20_status_is_err(rr) || hcount != 1 || received == A20_HANDLE_NULL)
+        return fail("rev-recv");
+
+    a20_handle_info_t info;
+    a20_memset(&info, 0, sizeof(info));
+    if (a20_hdl_query(duplicated, &info) != A20_OK ||
+        a20_hdl_query(received, &info) != A20_OK)
+        return fail("rev-live");
+
+    if (a20_hdl_revoke(owner) != A20_OK)
+        return fail("rev-revoke");
+
+    if (a20_hdl_query(owner, &info) != -A20_ERR_ACCESS ||
+        a20_hdl_query(duplicated, &info) != -A20_ERR_ACCESS ||
+        a20_hdl_query(received, &info) != -A20_ERR_ACCESS)
+        return fail("rev-still-live");
+    if (a20_hdl_query(peer, &info) != A20_OK)
+        return fail("rev-unrelated");
+
+    if (a20_hdl_close(received) != A20_OK ||
+        a20_hdl_close(duplicated) != A20_OK ||
+        a20_hdl_close(owner) != A20_OK ||
+        a20_hdl_close(peer) != A20_OK)
+        return fail("rev-close");
+
+    /* A queued revocable handle must survive the sender closing its last
+     * local copy before the receiver commits the transfer. */
+    a20_channel_pair_t qpair;
+    if (a20_status_is_err(a20_channel_create(&qpair)))
+        return fail("rev-qcreate");
+    a20_status_t mem = a20_vm_create_object(4096, 0);
+    if (mem < 0) {
+        a20_hdl_close(qpair.endpoints[0]);
+        a20_hdl_close(qpair.endpoints[1]);
+        return fail("rev-qmem");
+    }
+    a20_handle_t memh = (a20_handle_t)mem;
+    if (a20_hdl_make_revocable(memh) != A20_OK ||
+        a20_channel_send_rights(qpair.endpoints[0], "s", 1, memh,
+                                A20_RIGHT_READ | A20_RIGHT_STAT) != A20_OK ||
+        a20_hdl_close(memh) != A20_OK) {
+        a20_hdl_close(qpair.endpoints[0]);
+        a20_hdl_close(qpair.endpoints[1]);
+        return fail("rev-qsend");
+    }
+    a20_handle_t qrecv = A20_HANDLE_NULL;
+    blen = sizeof(byte);
+    hcount = 1;
+    rr = a20_channel_recv(qpair.endpoints[1], &byte, &blen, &qrecv, &hcount);
+    if (a20_status_is_err(rr) || qrecv == A20_HANDLE_NULL ||
+        a20_hdl_query(qrecv, &info) != A20_OK) {
+        a20_hdl_close(qpair.endpoints[0]);
+        a20_hdl_close(qpair.endpoints[1]);
+        return fail("rev-qrecv");
+    }
+    a20_hdl_close(qrecv);
+
+    /* A revoked group in flight must fail closed when the sender closes its
+     * last local handle before the receiver commits the transfer. */
+    a20_status_t mem2 = a20_vm_create_object(4096, 0);
+    if (mem2 < 0) {
+        a20_hdl_close(qpair.endpoints[0]);
+        a20_hdl_close(qpair.endpoints[1]);
+        return fail("rev-rmem");
+    }
+    a20_handle_t mem2h = (a20_handle_t)mem2;
+    if (a20_hdl_make_revocable(mem2h) != A20_OK ||
+        a20_channel_send_rights(qpair.endpoints[0], "t", 1, mem2h,
+                                A20_RIGHT_READ | A20_RIGHT_STAT) != A20_OK ||
+        a20_hdl_revoke(mem2h) != A20_OK ||
+        a20_hdl_close(mem2h) != A20_OK) {
+        a20_hdl_close(qpair.endpoints[0]);
+        a20_hdl_close(qpair.endpoints[1]);
+        return fail("rev-rsend");
+    }
+    qrecv = A20_HANDLE_NULL;
+    blen = sizeof(byte);
+    hcount = 1;
+    rr = a20_channel_recv(qpair.endpoints[1], &byte, &blen, &qrecv, &hcount);
+    if (rr != -A20_ERR_ACCESS || qrecv != A20_HANDLE_NULL) {
+        a20_hdl_close(qpair.endpoints[0]);
+        a20_hdl_close(qpair.endpoints[1]);
+        return fail("rev-rrecv");
+    }
+    a20_hdl_close(qpair.endpoints[0]);
+    a20_hdl_close(qpair.endpoints[1]);
+
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "revoke ok\n", 10, NULL);
+    return 0;
+}
+
 static void limit_worker(uint64_t arg)
 {
     (void)arg;
@@ -1191,6 +1327,9 @@ int main(int argc, char **argv, char **envp)
         return 1;
     if (g_stdout != A20_HANDLE_NULL)
         a20_hdl_write_buf(g_stdout, "xattr ok\n", 10, NULL);
+
+    if (capability_revocation() != 0)
+        return 1;
 
     if (task_limits_budget() != 0)
         return 1;

@@ -73,6 +73,174 @@ struct a20_ht_internal {
     uint64_t            sig_blocked;
 };
 
+/* ---- Capability revocation groups ----
+ * A revocation id is carried in the high 24 bits of entry->temporal_flags;
+ * the low three bits retain the ordinary temporal flags.  Keeping the id in
+ * the existing temporal_flags field means dup, spawn, channel transfer and
+ * temporal queries already propagate it without changing any wire layout.
+ * Channel endpoint handles intentionally do not carry CONTROL, so the
+ * make/revoke control operations require TRANSFER instead.
+ */
+#define A20_TEMPORAL_KNOWN_FLAGS \
+    (A20_TEMPORAL_EXPIRY_ABSOLUTE | A20_TEMPORAL_OP_COUNT | A20_TEMPORAL_AUTO_CLOSE)
+#define A20_REVOKE_ID_SHIFT 8U
+#define A20_REVOKE_ID_MASK (0xFFFFFFu << A20_REVOKE_ID_SHIFT)
+#define A20_REVOKE_TOKEN_MAX 1024U
+
+struct a20_revoke_token {
+    uint32_t id;
+    uint32_t refs;
+    uint8_t  used;
+    uint8_t  revoked;
+};
+
+static spinlock_t g_revoke_lock = SPINLOCK_INIT;
+static struct a20_revoke_token g_revoke_tokens[A20_REVOKE_TOKEN_MAX];
+static uint32_t g_revoke_next_id;
+
+static inline uint32_t revoke_id_from_flags(uint32_t flags)
+{
+    return (flags & A20_REVOKE_ID_MASK) >> A20_REVOKE_ID_SHIFT;
+}
+
+static inline uint32_t revoke_flags_from_id(uint32_t id)
+{
+    return (id << A20_REVOKE_ID_SHIFT) & A20_REVOKE_ID_MASK;
+}
+
+static int revoke_token_create(uint32_t *out_id)
+{
+    uint64_t flags = spin_lock_irqsave(&g_revoke_lock);
+    int slot = -1;
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        if (!g_revoke_tokens[i].used) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        spin_unlock_irqrestore(&g_revoke_lock, flags);
+        return -1;
+    }
+    uint32_t id = g_revoke_next_id;
+    int found = 0;
+    for (uint32_t tries = 0; tries < A20_REVOKE_TOKEN_MAX; tries++) {
+        id = (id + 1U) & 0xFFFFFFU;
+        if (id == 0)
+            id = 1;
+        int collision = 0;
+        for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+            if (g_revoke_tokens[i].used && g_revoke_tokens[i].id == id) {
+                collision = 1;
+                break;
+            }
+        }
+        if (!collision) {
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        spin_unlock_irqrestore(&g_revoke_lock, flags);
+        return -1;
+    }
+    struct a20_revoke_token *tok = &g_revoke_tokens[slot];
+    tok->id = id;
+    tok->refs = 1;
+    tok->used = 1;
+    tok->revoked = 0;
+    g_revoke_next_id = id;
+    spin_unlock_irqrestore(&g_revoke_lock, flags);
+    *out_id = id;
+    return 0;
+}
+
+static int revoke_token_ref(uint32_t id)
+{
+    if (!id)
+        return 0;
+    uint64_t flags = spin_lock_irqsave(&g_revoke_lock);
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        if (g_revoke_tokens[i].used && g_revoke_tokens[i].id == id) {
+            g_revoke_tokens[i].refs++;
+            spin_unlock_irqrestore(&g_revoke_lock, flags);
+            return 0;
+        }
+    }
+    /* An in-flight channel message can outlive every sender-side handle.
+     * Revive an unrevoked tombstone so delivery still works; a revoked
+     * tombstone (or a reused slot with another id) stays fail-closed. */
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        struct a20_revoke_token *tok = &g_revoke_tokens[i];
+        if (!tok->used && tok->id == id && !tok->revoked) {
+            tok->used = 1;
+            tok->refs = 1;
+            spin_unlock_irqrestore(&g_revoke_lock, flags);
+            return 0;
+        }
+    }
+    spin_unlock_irqrestore(&g_revoke_lock, flags);
+    return -1;
+}
+
+static void revoke_token_put(uint32_t id)
+{
+    if (!id)
+        return;
+    uint64_t flags = spin_lock_irqsave(&g_revoke_lock);
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        struct a20_revoke_token *tok = &g_revoke_tokens[i];
+        if (tok->used && tok->id == id) {
+            if (tok->refs > 0)
+                tok->refs--;
+            if (tok->refs == 0)
+                tok->used = 0; /* keep id/revoked as a tombstone */
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&g_revoke_lock, flags);
+}
+
+static int revoke_token_is_revoked(uint32_t id)
+{
+    if (!id)
+        return 0;
+    uint64_t flags = spin_lock_irqsave(&g_revoke_lock);
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        if (g_revoke_tokens[i].used && g_revoke_tokens[i].id == id) {
+            int revoked = g_revoke_tokens[i].revoked != 0;
+            spin_unlock_irqrestore(&g_revoke_lock, flags);
+            return revoked;
+        }
+    }
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        if (!g_revoke_tokens[i].used && g_revoke_tokens[i].id == id) {
+            int revoked = g_revoke_tokens[i].revoked != 0;
+            spin_unlock_irqrestore(&g_revoke_lock, flags);
+            return revoked;
+        }
+    }
+    spin_unlock_irqrestore(&g_revoke_lock, flags);
+    /* A non-zero id without a live token is treated as revoked (fail closed). */
+    return 1;
+}
+
+static int revoke_token_mark_revoked(uint32_t id)
+{
+    if (!id)
+        return -1;
+    uint64_t flags = spin_lock_irqsave(&g_revoke_lock);
+    for (uint32_t i = 0; i < A20_REVOKE_TOKEN_MAX; i++) {
+        if (g_revoke_tokens[i].used && g_revoke_tokens[i].id == id) {
+            g_revoke_tokens[i].revoked = 1;
+            spin_unlock_irqrestore(&g_revoke_lock, flags);
+            return 0;
+        }
+    }
+    spin_unlock_irqrestore(&g_revoke_lock, flags);
+    return -1;
+}
+
 static void *ht_slot_alloc(size_t bytes, void *ctx)
 {
     (void)ctx;
@@ -482,10 +650,12 @@ void a20_ht_destroy(struct a20_ht_internal *ht)
         a20_handle_entry_t *entry = ht_entry(ht, slot);
         void *object = NULL;
         uint16_t type = A20_OBJ_INVALID;
+        uint32_t rid = 0;
         if (!entry) {
             slot_arena_release(&ht->slots, slot);
             continue;
         }
+        rid = revoke_id_from_flags(entry->temporal_flags);
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
         int detached = a20_rust_handle_slot_destroy(entry, &object, &type);
 #else
@@ -499,6 +669,8 @@ void a20_ht_destroy(struct a20_ht_internal *ht)
         }
 #endif
         slot_arena_release(&ht->slots, slot);
+        if (detached && rid)
+            revoke_token_put(rid);
         if (detached && object) {
             a20_objstat_add(&g_a20_objstats.handles, -1);
             a20_object_release(object, type);
@@ -598,14 +770,21 @@ int64_t a20_handle_install_temporal_class(
     if ((rights & ~valid) != 0)
         rights &= valid;
 
+    uint32_t rid = revoke_id_from_flags(temporal_flags);
     uint64_t flags = spin_lock_irqsave(&ht->lock);
+    if (rid && revoke_token_ref(rid) < 0) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_ACCESS;
+    }
     if (ht_count(ht) >= ht_quota(ht)) {
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_NO_SPACE;
     }
     int slot = ht_alloc_slot(ht);
     if (slot < 0) {
         int error = ht_alloc_error(slot);
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return error;
     }
@@ -613,6 +792,7 @@ int64_t a20_handle_install_temporal_class(
                          expiry_tick, remaining_ops, temporal_flags,
                          security_label, security_categories) < 0) {
         ht_free_slot(ht, (uint32_t)slot);
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_NO_SPACE;
     }
@@ -647,13 +827,20 @@ int64_t a20_handle_install_at_temporal_class(
     if ((rights & ~valid) != 0)
         rights &= valid;
 
+    uint32_t rid = revoke_id_from_flags(temporal_flags);
     uint64_t flags = spin_lock_irqsave(&ht->lock);
+    if (rid && revoke_token_ref(rid) < 0) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_ACCESS;
+    }
     if (ht_count(ht) >= ht_quota(ht)) {
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_NO_SPACE;
     }
     int r = ht_alloc_slot_at(ht, slot);
     if (r < 0) {
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return r == -EEXIST ? -A20_ERR_EXISTS : ht_alloc_error(r);
     }
@@ -661,6 +848,7 @@ int64_t a20_handle_install_at_temporal_class(
                          remaining_ops, temporal_flags, security_label,
                          security_categories) < 0) {
         ht_free_slot(ht, slot);
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_NO_SPACE;
     }
@@ -697,6 +885,13 @@ static int64_t a20_handle_lookup_ref_mode(struct a20_ht_internal *ht,
     if (!e) {
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_BAD_HANDLE;
+    }
+    if (e->object != NULL && e->state == A20_HS_ACTIVE) {
+        uint32_t rid = revoke_id_from_flags(e->temporal_flags);
+        if (rid && revoke_token_is_revoked(rid)) {
+            spin_unlock_irqrestore(&ht->lock, flags);
+            return -A20_ERR_ACCESS;
+        }
     }
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
     int64_t result = a20_rust_handle_slot_lookup(
@@ -807,7 +1002,9 @@ int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h)
     uint64_t flags = spin_lock_irqsave(&ht->lock);
     a20_handle_entry_t *entry = ht_entry(ht, h);
     int detached = 0;
+    uint32_t rid = 0;
     if (entry && slot_arena_is_used(&ht->slots, h)) {
+        rid = revoke_id_from_flags(entry->temporal_flags);
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
         detached = a20_rust_handle_slot_remove(entry, &obj, &type);
 #else
@@ -829,8 +1026,13 @@ int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h)
     }
     spin_unlock_irqrestore(&ht->lock, flags);
 
-    if (!obj)
+    if (!obj) {
+        if (detached && rid)
+            revoke_token_put(rid);
         return -A20_ERR_BAD_HANDLE;
+    }
+    if (detached && rid)
+        revoke_token_put(rid);
 #if !defined(CONFIG_MCU) && !defined(CONFIG_NATIVE_TASK_HANDLES_ONLY)
     if (type == A20_OBJ_FILE) fs_locks_release_native(ht, obj);
 #endif
@@ -944,7 +1146,12 @@ int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
     if ((rights & ~valid) != 0)
         rights &= valid;
 
+    uint32_t rid = revoke_id_from_flags(temporal_flags);
     uint64_t flags = spin_lock_irqsave(&ht->lock);
+    if (rid && revoke_token_ref(rid) < 0) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_ACCESS;
+    }
     a20_handle_entry_t *entry = ht_entry(ht, h);
     int committed = 0;
     if (entry && slot_arena_is_used(&ht->slots, h)) {
@@ -969,6 +1176,7 @@ int64_t a20_handle_commit_reserved_temporal(struct a20_ht_internal *ht,
 #endif
     }
     if (!committed) {
+        if (rid) revoke_token_put(rid);
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_BAD_HANDLE;
     }
@@ -1003,9 +1211,6 @@ struct a20_ht_internal *task_get_a20_ht_ref(task_t *t)
  * an existing absolute expiry can only be lowered, and an existing
  * operation budget can only be decreased.
  */
-#define A20_TEMPORAL_KNOWN_FLAGS \
-    (A20_TEMPORAL_EXPIRY_ABSOLUTE | A20_TEMPORAL_OP_COUNT | A20_TEMPORAL_AUTO_CLOSE)
-
 int64_t a20_handle_set_temporal(struct a20_ht_internal *ht, a20_handle_t h,
                                 uint64_t expiry_tick, uint32_t remaining_ops,
                                 uint32_t temporal_flags)
@@ -1035,8 +1240,10 @@ int64_t a20_handle_set_temporal(struct a20_ht_internal *ht, a20_handle_t h,
         return -A20_ERR_BAD_HANDLE;
     }
 
-    /* No flag may be cleared once set. */
-    if ((e->temporal_flags & ~temporal_flags) != 0) {
+    /* No flag may be cleared once set.  Revocation-id bits are internal and
+     * are preserved across temporal updates. */
+    uint32_t existing_revoke = e->temporal_flags & A20_REVOKE_ID_MASK;
+    if (((e->temporal_flags & A20_TEMPORAL_KNOWN_FLAGS) & ~temporal_flags) != 0) {
         spin_unlock_irqrestore(&ht->lock, flags);
         return -A20_ERR_ACCESS;
     }
@@ -1057,7 +1264,7 @@ int64_t a20_handle_set_temporal(struct a20_ht_internal *ht, a20_handle_t h,
         e->expiry_tick = expiry_tick;
     if (temporal_flags & A20_TEMPORAL_OP_COUNT)
         e->remaining_ops = remaining_ops;
-    e->temporal_flags = temporal_flags;
+    e->temporal_flags = (temporal_flags & A20_TEMPORAL_KNOWN_FLAGS) | existing_revoke;
     spin_unlock_irqrestore(&ht->lock, flags);
 #endif
 
@@ -1088,6 +1295,8 @@ int64_t a20_handle_get_temporal(struct a20_ht_internal *ht, a20_handle_t h,
     int32_t rust_result = a20_rust_handle_slot_get_temporal(
         e, expiry_tick, remaining_ops, temporal_flags);
     spin_unlock_irqrestore(&ht->lock, flags);
+    if (rust_result == 0)
+        *temporal_flags &= A20_TEMPORAL_KNOWN_FLAGS;
     return rust_result;
 #else
     if (e->object == NULL || e->state == A20_HS_FREE || e->state == A20_HS_CLOSING) {
@@ -1096,10 +1305,61 @@ int64_t a20_handle_get_temporal(struct a20_ht_internal *ht, a20_handle_t h,
     }
     *expiry_tick = e->expiry_tick;
     *remaining_ops = e->remaining_ops;
-    *temporal_flags = e->temporal_flags;
+    *temporal_flags = e->temporal_flags & A20_TEMPORAL_KNOWN_FLAGS;
     spin_unlock_irqrestore(&ht->lock, flags);
     return A20_OK;
 #endif
+}
+
+int64_t a20_handle_make_revocable(struct a20_ht_internal *ht, a20_handle_t h)
+{
+    if (!ht) return -A20_ERR_BAD_HANDLE;
+    uint64_t flags = spin_lock_irqsave(&ht->lock);
+    if (h >= ht_capacity(ht) || !slot_arena_is_used(&ht->slots, h)) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_BAD_HANDLE;
+    }
+    a20_handle_entry_t *e = ht_entry(ht, h);
+    if (!e || e->object == NULL || e->state != A20_HS_ACTIVE) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_BAD_HANDLE;
+    }
+    if (revoke_id_from_flags(e->temporal_flags) != 0) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return A20_OK; /* idempotent: already in a revocation group */
+    }
+    uint32_t id = 0;
+    if (revoke_token_create(&id) < 0) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_NO_SPACE;
+    }
+    e->temporal_flags = (e->temporal_flags & ~A20_REVOKE_ID_MASK) |
+                        revoke_flags_from_id(id);
+    spin_unlock_irqrestore(&ht->lock, flags);
+    return A20_OK;
+}
+
+int64_t a20_handle_revoke(struct a20_ht_internal *ht, a20_handle_t h)
+{
+    if (!ht) return -A20_ERR_BAD_HANDLE;
+    uint64_t flags = spin_lock_irqsave(&ht->lock);
+    if (h >= ht_capacity(ht) || !slot_arena_is_used(&ht->slots, h)) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_BAD_HANDLE;
+    }
+    a20_handle_entry_t *e = ht_entry(ht, h);
+    if (!e || e->object == NULL || e->state != A20_HS_ACTIVE) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_BAD_HANDLE;
+    }
+    uint32_t id = revoke_id_from_flags(e->temporal_flags);
+    if (id == 0) {
+        spin_unlock_irqrestore(&ht->lock, flags);
+        return -A20_ERR_INVALID_ARGUMENT;
+    }
+    int r = revoke_token_mark_revoked(id);
+    spin_unlock_irqrestore(&ht->lock, flags);
+    return r < 0 ? -A20_ERR_ACCESS : A20_OK;
 }
 
 /*
@@ -1161,6 +1421,7 @@ void a20_temporal_sweep(struct a20_ht_internal *ht)
     for (;;) {
         void *objs[A20_SWEEP_BATCH];
         uint16_t types[A20_SWEEP_BATCH];
+        uint32_t rids[A20_SWEEP_BATCH] = {0};
         uint32_t n = 0;
         uint64_t now = timer_get_ticks();
 
@@ -1175,10 +1436,12 @@ void a20_temporal_sweep(struct a20_ht_internal *ht)
 #ifdef CONFIG_HANDLE_SLOT_TRANSITIONS_RUST
             void *detached_object = NULL;
             uint16_t detached_type = A20_OBJ_INVALID;
+            uint32_t rid = revoke_id_from_flags(e->temporal_flags);
             if (a20_rust_handle_slot_expire(e, now, &detached_object,
                                             &detached_type)) {
                 objs[n] = detached_object;
                 types[n] = detached_type;
+                rids[n] = rid;
                 n++;
                 ht_free_slot(ht, slot);
                 a20_objstat_add(&g_a20_objstats.handles, -1);
@@ -1200,6 +1463,7 @@ void a20_temporal_sweep(struct a20_ht_internal *ht)
             if (e->temporal_flags & A20_TEMPORAL_AUTO_CLOSE) {
                 objs[n] = e->object;
                 types[n] = e->type;
+                rids[n] = revoke_id_from_flags(e->temporal_flags);
                 n++;
                 e->object = NULL;
                 e->type = A20_OBJ_INVALID;
@@ -1216,6 +1480,8 @@ void a20_temporal_sweep(struct a20_ht_internal *ht)
         spin_unlock_irqrestore(&ht->lock, flags);
 
         for (uint32_t i = 0; i < n; i++) {
+            if (rids[i])
+                revoke_token_put(rids[i]);
 #if !defined(CONFIG_MCU) && !defined(CONFIG_NATIVE_TASK_HANDLES_ONLY)
             if (types[i] == A20_OBJ_FILE) fs_locks_release_native(ht, objs[i]);
 #endif
