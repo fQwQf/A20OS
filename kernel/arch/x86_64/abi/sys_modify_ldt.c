@@ -14,6 +14,8 @@
 
 #define X86_LDT_ENTRIES          8192U
 #define X86_LDT_ENTRY_SIZE       8U
+#define X86_LDT_MAX_BYTES        ((size_t)X86_LDT_ENTRIES * X86_LDT_ENTRY_SIZE)
+#define X86_LDT_DEFAULT_BYTES    128U
 #define X86_LDT_GROW_STEP        512U
 
 #define MODIFY_LDT_READ          0
@@ -298,6 +300,51 @@ static x86_64_ldt_t *ldt_get_or_alloc(mm_struct_t *mm, int *newly_attached) {
     return ldt;
 }
 
+static int ldt_zero_user(void *dst, size_t len) {
+    static const uint8_t zeros[256];
+    uint8_t *out = (uint8_t *)dst;
+    while (len > 0) {
+        size_t chunk = len > sizeof(zeros) ? sizeof(zeros) : len;
+        if (copy_to_user(out, zeros, chunk) < 0)
+            return -EFAULT;
+        out += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+static int64_t read_ldt(mm_struct_t *mm, void *ptr, unsigned long bytecount) {
+    x86_64_ldt_t *ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt,
+                                                        __ATOMIC_ACQUIRE);
+    if (!ldt)
+        return 0;
+    uint32_t nr = __atomic_load_n(&ldt->nr_entries, __ATOMIC_ACQUIRE);
+    if (nr == 0 || bytecount == 0)
+        return 0;
+    size_t req = bytecount > X86_LDT_MAX_BYTES ? X86_LDT_MAX_BYTES : (size_t)bytecount;
+    if (!ptr || !user_buffer_range_ok(ptr, req))
+        return -EFAULT;
+    size_t avail = (size_t)nr * X86_LDT_ENTRY_SIZE;
+    size_t entries_size = req < avail ? req : avail;
+    if (copy_to_user(ptr, ldt->entries, entries_size) < 0)
+        return -EFAULT;
+    if (entries_size < req &&
+        ldt_zero_user((uint8_t *)ptr + entries_size, req - entries_size) < 0)
+        return -EFAULT;
+    return (int64_t)req;
+}
+
+static int64_t read_default_ldt(void *ptr, unsigned long bytecount) {
+    if (bytecount == 0)
+        return 0;
+    size_t req = bytecount > X86_LDT_DEFAULT_BYTES ? X86_LDT_DEFAULT_BYTES : (size_t)bytecount;
+    if (!ptr || !user_buffer_range_ok(ptr, req))
+        return -EFAULT;
+    if (ldt_zero_user(ptr, req) < 0)
+        return -EFAULT;
+    return (int64_t)req;
+}
+
 int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
     task_t *t = proc_current();
     if (!t || !t->mm)
@@ -305,32 +352,11 @@ int64_t sys_modify_ldt(int func, void *ptr, unsigned long bytecount) {
     mm_struct_t *mm = t->mm;
 
     switch (func) {
-    case MODIFY_LDT_READ: {
-        if (bytecount == 0)
-            return 0;
-        if (!ptr)
-            return -EFAULT;
-        x86_64_ldt_t *ldt = (x86_64_ldt_t *)__atomic_load_n(&mm->arch_ldt,
-                                                            __ATOMIC_ACQUIRE);
-        if (!ldt)
-            return 0;
-        uint32_t nr = __atomic_load_n(&ldt->nr_entries, __ATOMIC_ACQUIRE);
-        if (nr == 0)
-            return 0;
-        size_t avail = (size_t)nr * X86_LDT_ENTRY_SIZE;
-        size_t to_copy = bytecount < avail ? (size_t)bytecount : avail;
-        if (copy_to_user(ptr, ldt->entries, to_copy) < 0)
-            return -EFAULT;
-        return (int64_t)to_copy;
-    }
+    case MODIFY_LDT_READ:
+        return read_ldt(mm, ptr, bytecount);
 
-    case MODIFY_LDT_READ_DEFAULT: {
-        if (bytecount == 0)
-            return 0;
-        if (!ptr)
-            return -EFAULT;
-        return 0;
-    }
+    case MODIFY_LDT_READ_DEFAULT:
+        return read_default_ldt(ptr, bytecount);
 
     case MODIFY_LDT_WRITE:
     case MODIFY_LDT_WRITE2: {
