@@ -494,7 +494,8 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
     vaddr_t pt_end = (va & ~(vaddr_t)(pt_span - 1)) + (vaddr_t)pt_span;
     vaddr_t limit = (pt_end > va && pt_end < vend) ? pt_end : vend;
 
-    int need_scalar = (ptef & PTE_W) && (vm_flags & VM_FILE) && !(vm_flags & VM_SHARED);
+    int need_scalar = ((vm_flags & (VM_FILE | VM_SHARED)) == VM_FILE) &&
+                      (ptef & PTE_W);
 #if PTE_D == 0 || PTE_D == PTE_W
     if (removing_write &&
         (vm_flags & (VM_FILE | VM_SHARED | VM_WRITE)) == (VM_FILE | VM_SHARED | VM_WRITE))
@@ -502,7 +503,8 @@ uintptr_t a20_mprotect_leaf_run(void *mm_ptr, uintptr_t va_in, uintptr_t end_in,
 #else
     (void)removing_write;
 #endif
-    int check_anon_cow = (ptef & PTE_W) && !(vm_flags & (VM_SHARED | VM_VMO));
+    int check_anon_cow = ((ptef & PTE_W) != 0) &&
+                         ((vm_flags & (VM_SHARED | VM_VMO)) == 0);
 
     vaddr_t dirty_lo = 0, dirty_hi = 0;
     vaddr_t cur = va;

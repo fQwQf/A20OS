@@ -1417,138 +1417,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn actual_entrypoints_cover_keyring_contract() {
-        unsafe {
-            SERIAL_MAP = ptr::null_mut();
-            NEXT_SERIAL = 1;
-            OBJECT_COUNT = 0;
-            GRAPH_GENERATION = 0;
-            (*ptr::addr_of_mut!(TASK)).session = ptr::null_mut();
-            (*ptr::addr_of_mut!(TASK)).uid = 1000;
-            (*ptr::addr_of_mut!(TASK)).euid = 1000;
-            (*ptr::addr_of_mut!(TASK)).gid = 1000;
-            (*ptr::addr_of_mut!(TASK)).egid = 1000;
-            (*ptr::addr_of_mut!(TASK)).admin = 0;
-        }
-        CURRENT_LOCK_CALLS.store(0, Ordering::Relaxed);
-        UNLOCK_CALLS.store(0, Ordering::Relaxed);
-        FORCE_NO_CURRENT.store(true, Ordering::Relaxed);
-        assert_eq!(unsafe { a20_rust_keyring_search(1, b"user\0".as_ptr().cast(), b"missing\0".as_ptr().cast()) }, -ESRCH);
-        assert_eq!(CURRENT_LOCK_CALLS.load(Ordering::Relaxed), 0);
-        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 0);
-        FORCE_NO_CURRENT.store(false, Ordering::Relaxed);
-        let ring = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_SESSION_KEYRING, 1) };
-        assert!(ring > 0);
-        assert_eq!(CURRENT_LOCK_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(unsafe { a20_rust_keyring_search(i32::MAX, b"user\0".as_ptr().cast(), b"missing\0".as_ptr().cast()) }, -ENOKEY);
-        assert_eq!(CURRENT_LOCK_CALLS.load(Ordering::Relaxed), 2);
-        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
-        let allocs_before_missing_current = ALLOC_COUNT.load(Ordering::Relaxed);
-        CRED_SNAPSHOT_CALLS.store(0, Ordering::Relaxed);
-        FORCE_NO_CURRENT.store(true, Ordering::Relaxed);
-        assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"no-task\0".as_ptr().cast(), ptr::null(), 0, ring) }, -ESRCH);
-        assert_eq!(CRED_SNAPSHOT_CALLS.load(Ordering::Relaxed), 1);
-        assert_eq!(ALLOC_COUNT.load(Ordering::Relaxed), allocs_before_missing_current);
-        FORCE_NO_CURRENT.store(false, Ordering::Relaxed);
-        let count_before_oom = unsafe { OBJECT_COUNT };
-        ALLOC_COUNT.store(0, Ordering::Relaxed);
-        FAIL_ALLOC_AT.store(2, Ordering::Relaxed); // description copy after object allocation
-        assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"oom-key\0".as_ptr().cast(), ptr::null(), 0, ring) }, -ENOMEM);
-        FAIL_ALLOC_AT.store(0, Ordering::Relaxed);
-        assert_eq!(unsafe { OBJECT_COUNT }, count_before_oom);
-        let payload = b"abc";
-        let key = unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast(), payload.as_ptr().cast(), 3, ring) };
-        assert!(key > 0);
-        /* The fixture switches the task's uid in place; grant the ring other-
-         * class access so the subsequent add/search exercise the replace path
-         * rather than the (now correct) permission denial. */
-        assert_eq!(unsafe { a20_rust_keyring_setperm(ring, KEY_POS_ALL | KEY_OTH_ALL) }, 0);
-        unsafe {
-            (*ptr::addr_of_mut!(TASK)).euid = 1201;
-            (*ptr::addr_of_mut!(TASK)).egid = 1302;
-        }
-        assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast(), payload.as_ptr().cast(), 3, ring) }, key);
-        let mut captured_desc = [0 as c_char; 128];
-        let captured_len = unsafe { a20_rust_keyring_describe(key, captured_desc.as_mut_ptr(), captured_desc.len()) };
-        assert!(captured_len > 0);
-        assert_eq!(unsafe { std::ffi::CStr::from_ptr(captured_desc.as_ptr()) }.to_str().unwrap(), "user;1201;1302;3f3f0000;alpha");
-        assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, key);
-        assert_eq!(unsafe { a20_rust_keyring_request_key(b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast(), 0) }, key);
-        let mut read = [0u8; 8];
-        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, 3);
-        assert_eq!(&read[..3], payload);
-        let mut desc = [0 as c_char; 128];
-        let described = unsafe { a20_rust_keyring_describe(key, desc.as_mut_ptr(), desc.len()) };
-        assert!(described > 0);
-        assert_eq!(unsafe { std::ffi::CStr::from_ptr(desc.as_ptr()) }.to_str().unwrap(), "user;1201;1302;3f3f0000;alpha");
-        assert_eq!(unsafe { a20_rust_keyring_setperm(key, 0x1234) }, 0);
-        unsafe { (*ptr::addr_of_mut!(TASK)).euid = 2000; }
-        assert_eq!(unsafe { a20_rust_keyring_setperm(key, 0) }, -EPERM);
-        unsafe { (*ptr::addr_of_mut!(TASK)).admin = 1; }
-        assert_eq!(unsafe { a20_rust_keyring_chown(key, 2000, -1) }, 0);
-        unsafe { (*ptr::addr_of_mut!(TASK)).admin = 0; (*ptr::addr_of_mut!(TASK)).euid = 2000; }
-        /* 0x1234 grants the owner no POS_* bits; restore them so the timeout
-         * block below exercises expiry arithmetic, not the permission gate. */
-        assert_eq!(unsafe { a20_rust_keyring_setperm(key, KEY_POS_ALL | KEY_USR_ALL) }, 0);
-        // Timeout arithmetic saturates instead of wrapping into an already-
-        // expired timestamp. Exercise multiplication and addition overflow,
-        // and preserve the Linux zero-means-clear behavior.
-        NOW.store(0, Ordering::Relaxed);
-        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, usize::MAX) }, 0);
-        assert_eq!(unsafe { (*lookup(key)).expiry_ns }, u64::MAX);
-        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, 3);
-        assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, key);
-        NOW.store(u64::MAX - 500_000_000, Ordering::Relaxed);
-        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, 1) }, 0);
-        assert_eq!(unsafe { (*lookup(key)).expiry_ns }, u64::MAX);
-        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, 3);
-        assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, key);
-        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, 0) }, 0);
-        assert_eq!(unsafe { (*lookup(key)).expiry_ns }, 0);
-        NOW.store(1_000_000_000, Ordering::Relaxed);
-        /* Give the fixture its original identity back: the user keyring and
-         * the key must share an owner for the link/refcount checks below. */
-        assert_eq!(unsafe { a20_rust_keyring_setperm(key, KEY_POS_ALL | KEY_USR_ALL) }, 0);
-        assert_eq!(unsafe { a20_rust_keyring_chown(key, 1000, -1) }, 0);
-        unsafe {
-            (*ptr::addr_of_mut!(TASK)).euid = 1000;
-            (*ptr::addr_of_mut!(TASK)).egid = 1000;
-        }
-        let dest = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_USER_KEYRING, 1) };
-        assert!(dest > 0);
-        let key_obj = unsafe { lookup(key) };
-        let old_refs = unsafe { (*key_obj).refs };
-        FAIL_ALLOC_AT.store(ALLOC_COUNT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
-        assert_eq!(unsafe { a20_rust_keyring_link(key, dest) }, -ENOMEM);
-        FAIL_ALLOC_AT.store(0, Ordering::Relaxed);
-        assert_eq!(unsafe { (*key_obj).refs }, old_refs);
-        assert_eq!(unsafe { (*lookup(dest)).item_count }, 0);
-        assert_eq!(unsafe { a20_rust_keyring_link(key, dest) }, 0);
-        let mut serials = [0i32; 2];
-        assert_eq!(unsafe { a20_rust_keyring_read(dest, serials.as_mut_ptr().cast(), 8) }, 4);
-        assert_eq!(serials[0], key);
-        assert_eq!(unsafe { a20_rust_keyring_unlink(key, dest) }, 0);
-        let dest_obj = unsafe { lookup(dest) };
-        assert!(unsafe { (*dest_obj).first_item.is_null() && (*dest_obj).last_item.is_null() });
-        assert_eq!(unsafe { (*dest_obj).item_count }, 0);
-        assert_eq!(unsafe { (*dest_obj).free_item_count }, 1);
-        assert_eq!(unsafe { a20_rust_keyring_unlink(key, dest) }, -ENOENT);
-        let allocs_after_warmup = ALLOC_COUNT.load(Ordering::Relaxed);
-        for _ in 0..100 {
-            assert_eq!(unsafe { a20_rust_keyring_link(key, dest) }, 0);
-            assert_eq!(unsafe { a20_rust_keyring_unlink(key, dest) }, 0);
-        }
-        assert_eq!(ALLOC_COUNT.load(Ordering::Relaxed), allocs_after_warmup,
-                   "warm link/unlink reuses cached item nodes");
-        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, 1) }, 0);
-        NOW.fetch_add(1_000_000_001, Ordering::Relaxed);
-        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, -EKEYEXPIRED as isize);
-
-        // Populate beyond the per-ring cache bound, drain it without
-        // allocating, force an allocator failure when empty, and verify the
-        // final session release frees all cached nodes.
+    fn verify_keyring_pool_and_session_inheritance(ring: i32, dest: i32, payload: &[u8]) {
         let pool_descs: [&[u8]; 9] = [
             b"pool-0\0", b"pool-1\0", b"pool-2\0", b"pool-3\0",
             b"pool-4\0", b"pool-5\0", b"pool-6\0", b"pool-7\0",
@@ -1594,15 +1463,12 @@ mod tests {
         assert_eq!(unsafe { a20_keyring_session_get(child_ptr) }, unsafe { a20_keyring_session_get(parent_ptr) });
         let reclaimed_before = POOL_CACHE_RECLAIMED.load(Ordering::Relaxed);
         unsafe { a20_rust_keyring_release_task(child_ptr); }
-        unsafe { a20_rust_keyring_release_task(parent_ptr); }
+        unsafe { a20_rust_keyring_release_task(ptr::addr_of_mut!(TASK).cast()); }
         assert_eq!(POOL_CACHE_RECLAIMED.load(Ordering::Relaxed) - reclaimed_before,
                    KEYRING_ITEM_CACHE_MAX,
                    "final ring destruction reclaims cached item allocations");
         assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, -ENOKEY);
 
-        // A fork child keeps the old session ring indexed after the parent
-        // joins a replacement session. The final child release removes both
-        // old ring and its unshared key from the serial map.
         unsafe {
             (*ptr::addr_of_mut!(TASK)).euid = 1000;
             (*ptr::addr_of_mut!(TASK)).uid = 1000;
@@ -1612,7 +1478,6 @@ mod tests {
         assert!(old_key > 0);
         let child = FakeTask { uid: 1000, euid: 1000, gid: 1000, egid: 1000, admin: 0, session: ptr::null_mut() };
         let child_ptr = (&child as *const FakeTask).cast_mut().cast::<c_void>();
-        let parent_ptr = ptr::addr_of_mut!(TASK).cast::<c_void>();
         let old_ring = unsafe { a20_keyring_session_get(parent_ptr).cast::<Object>() };
         let saved_refs = unsafe { (*old_ring).refs };
         unsafe { (*old_ring).refs = i32::MAX; }
@@ -1631,11 +1496,10 @@ mod tests {
         unsafe { a20_rust_keyring_release_task(child_ptr); }
         assert!(unsafe { lookup(old_session) }.is_null());
         assert!(unsafe { lookup(old_key) }.is_null());
-        unsafe { a20_rust_keyring_release_task(parent_ptr); }
+        unsafe { a20_rust_keyring_release_task(ptr::addr_of_mut!(TASK).cast()); }
+    }
 
-        // Exercise a two-ring and a three-ring cycle, then build a diamond
-        // where B and C both own A. A survives the first unlink and is
-        // reclaimed only after its final parent reference disappears.
+    fn verify_keyring_dag_cycles_and_deep_teardown(payload: &[u8]) {
         let ring_a = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_SESSION_KEYRING, 1) };
         let ring_b = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_USER_KEYRING, 1) };
         let dag_key = unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"dag-key\0".as_ptr().cast(), payload.as_ptr().cast(), 3, ring_a) };
@@ -1643,11 +1507,11 @@ mod tests {
         assert_eq!(unsafe { a20_rust_keyring_link(ring_b, ring_a) }, -EDEADLK);
         let ring_c = unsafe { a20_rust_keyring_join_session(b"ring-c\0".as_ptr().cast()) };
         assert!(ring_c > 0);
-        assert_eq!(unsafe { a20_rust_keyring_link(ring_c, ring_b) }, 0); // B contains C
-        assert_eq!(unsafe { a20_rust_keyring_link(ring_a, ring_c) }, 0); // C contains A
+        assert_eq!(unsafe { a20_rust_keyring_link(ring_c, ring_b) }, 0);
+        assert_eq!(unsafe { a20_rust_keyring_link(ring_a, ring_c) }, 0);
         assert_eq!(unsafe { a20_rust_keyring_unlink(ring_a, ring_b) }, 0);
-        assert_eq!(unsafe { a20_rust_keyring_link(ring_b, ring_a) }, -EDEADLK); // A->B->C->A
-        assert_eq!(unsafe { a20_rust_keyring_link(ring_a, ring_b) }, 0); // B also owns A
+        assert_eq!(unsafe { a20_rust_keyring_link(ring_b, ring_a) }, -EDEADLK);
+        assert_eq!(unsafe { a20_rust_keyring_link(ring_a, ring_b) }, 0);
         let a_object = unsafe { lookup(ring_a) };
         let saved_refs = unsafe { (*a_object).refs };
         unsafe { (*a_object).refs = i32::MAX; }
@@ -1655,7 +1519,7 @@ mod tests {
         assert!(ring_d > 0);
         assert_eq!(unsafe { a20_rust_keyring_link(ring_a, ring_d) }, -ENOSPC);
         unsafe { (*a_object).refs = saved_refs; }
-        unsafe { a20_rust_keyring_release_task(parent_ptr); }
+        unsafe { a20_rust_keyring_release_task(ptr::addr_of_mut!(TASK).cast()); }
         let mut dag_read = [0u8; 8];
         assert!(!unsafe { lookup(ring_a) }.is_null());
         assert_eq!(unsafe { a20_rust_keyring_read(dag_key, dag_read.as_mut_ptr().cast(), 8) }, 3);
@@ -1666,10 +1530,8 @@ mod tests {
         assert!(unsafe { lookup(ring_a) }.is_null());
         assert!(unsafe { lookup(dag_key) }.is_null());
         assert_eq!(unsafe { a20_rust_keyring_unlink(ring_c, ring_b) }, 0);
-        unsafe { a20_rust_keyring_release_task(parent_ptr); }
+        unsafe { a20_rust_keyring_release_task(ptr::addr_of_mut!(TASK).cast()); }
 
-        // Final-put teardown of a deep acyclic chain is iterative, not one
-        // kernel-stack frame per nested ring.
         {
             let _guard = unsafe { LockGuard::acquire() };
             let name = b"deep\0";
@@ -1697,9 +1559,130 @@ mod tests {
             unsafe { object_put(root); }
             assert_eq!(unsafe { OBJECT_COUNT }, 1);
         }
+    }
 
-        // The map has a hard object bound. Fill it exactly, prove the next
-        // allocation fails with -ENOSPC, then release the session graph.
+    #[test]
+    fn actual_entrypoints_cover_keyring_contract() {
+        unsafe {
+            SERIAL_MAP = ptr::null_mut();
+            NEXT_SERIAL = 1;
+            OBJECT_COUNT = 0;
+            GRAPH_GENERATION = 0;
+            (*ptr::addr_of_mut!(TASK)).session = ptr::null_mut();
+            (*ptr::addr_of_mut!(TASK)).uid = 1000;
+            (*ptr::addr_of_mut!(TASK)).euid = 1000;
+            (*ptr::addr_of_mut!(TASK)).gid = 1000;
+            (*ptr::addr_of_mut!(TASK)).egid = 1000;
+            (*ptr::addr_of_mut!(TASK)).admin = 0;
+        }
+        CURRENT_LOCK_CALLS.store(0, Ordering::Relaxed);
+        UNLOCK_CALLS.store(0, Ordering::Relaxed);
+        FORCE_NO_CURRENT.store(true, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_search(1, b"user\0".as_ptr().cast(), b"missing\0".as_ptr().cast()) }, -ESRCH);
+        assert_eq!(CURRENT_LOCK_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 0);
+        FORCE_NO_CURRENT.store(false, Ordering::Relaxed);
+        let ring = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_SESSION_KEYRING, 1) };
+        assert!(ring > 0);
+        assert_eq!(CURRENT_LOCK_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(unsafe { a20_rust_keyring_search(i32::MAX, b"user\0".as_ptr().cast(), b"missing\0".as_ptr().cast()) }, -ENOKEY);
+        assert_eq!(CURRENT_LOCK_CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::Relaxed), 2);
+        let allocs_before_missing_current = ALLOC_COUNT.load(Ordering::Relaxed);
+        CRED_SNAPSHOT_CALLS.store(0, Ordering::Relaxed);
+        FORCE_NO_CURRENT.store(true, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"no-task\0".as_ptr().cast(), ptr::null(), 0, ring) }, -ESRCH);
+        assert_eq!(CRED_SNAPSHOT_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(ALLOC_COUNT.load(Ordering::Relaxed), allocs_before_missing_current);
+        FORCE_NO_CURRENT.store(false, Ordering::Relaxed);
+        let count_before_oom = unsafe { OBJECT_COUNT };
+        ALLOC_COUNT.store(0, Ordering::Relaxed);
+        FAIL_ALLOC_AT.store(2, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"oom-key\0".as_ptr().cast(), ptr::null(), 0, ring) }, -ENOMEM);
+        FAIL_ALLOC_AT.store(0, Ordering::Relaxed);
+        assert_eq!(unsafe { OBJECT_COUNT }, count_before_oom);
+        let payload = b"abc";
+        let key = unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast(), payload.as_ptr().cast(), 3, ring) };
+        assert!(key > 0);
+        assert_eq!(unsafe { a20_rust_keyring_setperm(ring, KEY_POS_ALL | KEY_OTH_ALL) }, 0);
+        unsafe {
+            (*ptr::addr_of_mut!(TASK)).euid = 1201;
+            (*ptr::addr_of_mut!(TASK)).egid = 1302;
+        }
+        assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast(), payload.as_ptr().cast(), 3, ring) }, key);
+        let mut captured_desc = [0 as c_char; 128];
+        let captured_len = unsafe { a20_rust_keyring_describe(key, captured_desc.as_mut_ptr(), captured_desc.len()) };
+        assert!(captured_len > 0);
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(captured_desc.as_ptr()) }.to_str().unwrap(), "user;1201;1302;3f3f0000;alpha");
+        assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, key);
+        assert_eq!(unsafe { a20_rust_keyring_request_key(b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast(), 0) }, key);
+        let mut read = [0u8; 8];
+        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, 3);
+        assert_eq!(&read[..3], payload);
+        let mut desc = [0 as c_char; 128];
+        let described = unsafe { a20_rust_keyring_describe(key, desc.as_mut_ptr(), desc.len()) };
+        assert!(described > 0);
+        assert_eq!(unsafe { std::ffi::CStr::from_ptr(desc.as_ptr()) }.to_str().unwrap(), "user;1201;1302;3f3f0000;alpha");
+        assert_eq!(unsafe { a20_rust_keyring_setperm(key, 0x1234) }, 0);
+        unsafe { (*ptr::addr_of_mut!(TASK)).euid = 2000; }
+        assert_eq!(unsafe { a20_rust_keyring_setperm(key, 0) }, -EPERM);
+        unsafe { (*ptr::addr_of_mut!(TASK)).admin = 1; }
+        assert_eq!(unsafe { a20_rust_keyring_chown(key, 2000, -1) }, 0);
+        unsafe { (*ptr::addr_of_mut!(TASK)).admin = 0; (*ptr::addr_of_mut!(TASK)).euid = 2000; }
+        assert_eq!(unsafe { a20_rust_keyring_setperm(key, KEY_POS_ALL | KEY_USR_ALL) }, 0);
+        NOW.store(0, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, usize::MAX) }, 0);
+        assert_eq!(unsafe { (*lookup(key)).expiry_ns }, u64::MAX);
+        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, 3);
+        assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, key);
+        NOW.store(u64::MAX - 500_000_000, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, 1) }, 0);
+        assert_eq!(unsafe { (*lookup(key)).expiry_ns }, u64::MAX);
+        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, 3);
+        assert_eq!(unsafe { a20_rust_keyring_search(ring, b"user\0".as_ptr().cast(), b"alpha\0".as_ptr().cast()) }, key);
+        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, 0) }, 0);
+        assert_eq!(unsafe { (*lookup(key)).expiry_ns }, 0);
+        NOW.store(1_000_000_000, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_setperm(key, KEY_POS_ALL | KEY_USR_ALL) }, 0);
+        assert_eq!(unsafe { a20_rust_keyring_chown(key, 1000, -1) }, 0);
+        unsafe {
+            (*ptr::addr_of_mut!(TASK)).euid = 1000;
+            (*ptr::addr_of_mut!(TASK)).egid = 1000;
+        }
+        let dest = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_USER_KEYRING, 1) };
+        assert!(dest > 0);
+        let key_obj = unsafe { lookup(key) };
+        let old_refs = unsafe { (*key_obj).refs };
+        FAIL_ALLOC_AT.store(ALLOC_COUNT.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_link(key, dest) }, -ENOMEM);
+        FAIL_ALLOC_AT.store(0, Ordering::Relaxed);
+        assert_eq!(unsafe { (*key_obj).refs }, old_refs);
+        assert_eq!(unsafe { (*lookup(dest)).item_count }, 0);
+        assert_eq!(unsafe { a20_rust_keyring_link(key, dest) }, 0);
+        let mut serials = [0i32; 2];
+        assert_eq!(unsafe { a20_rust_keyring_read(dest, serials.as_mut_ptr().cast(), 8) }, 4);
+        assert_eq!(serials[0], key);
+        assert_eq!(unsafe { a20_rust_keyring_unlink(key, dest) }, 0);
+        let dest_obj = unsafe { lookup(dest) };
+        assert!(unsafe { (*dest_obj).first_item.is_null() && (*dest_obj).last_item.is_null() });
+        assert_eq!(unsafe { (*dest_obj).item_count }, 0);
+        assert_eq!(unsafe { (*dest_obj).free_item_count }, 1);
+        assert_eq!(unsafe { a20_rust_keyring_unlink(key, dest) }, -ENOENT);
+        let allocs_after_warmup = ALLOC_COUNT.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            assert_eq!(unsafe { a20_rust_keyring_link(key, dest) }, 0);
+            assert_eq!(unsafe { a20_rust_keyring_unlink(key, dest) }, 0);
+        }
+        assert_eq!(ALLOC_COUNT.load(Ordering::Relaxed), allocs_after_warmup,
+                   "warm link/unlink reuses cached item nodes");
+        assert_eq!(unsafe { a20_rust_keyring_set_timeout(key, 1) }, 0);
+        NOW.fetch_add(1_000_000_001, Ordering::Relaxed);
+        assert_eq!(unsafe { a20_rust_keyring_read(key, read.as_mut_ptr().cast(), read.len()) }, -EKEYEXPIRED as isize);
+
+        verify_keyring_pool_and_session_inheritance(ring, dest, payload);
+        verify_keyring_dag_cycles_and_deep_teardown(payload);
+
         let full_ring = unsafe { a20_rust_keyring_get_keyring_id(KEY_SPEC_SESSION_KEYRING, 1) };
         assert!(full_ring > 0);
         let mut index = 0usize;
@@ -1711,7 +1694,7 @@ mod tests {
         }
         assert_eq!(unsafe { OBJECT_COUNT }, KEYRING_MAX_OBJECTS);
         assert_eq!(unsafe { a20_rust_keyring_add_key(b"user\0".as_ptr().cast(), b"over-limit\0".as_ptr().cast(), ptr::null(), 0, full_ring) }, -ENOSPC);
-        unsafe { a20_rust_keyring_release_task(parent_ptr); }
+        unsafe { a20_rust_keyring_release_task(ptr::addr_of_mut!(TASK).cast()); }
         assert_eq!(unsafe { OBJECT_COUNT }, 1); // persistent user ring only
     }
 }

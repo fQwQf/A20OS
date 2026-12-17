@@ -217,89 +217,43 @@ static void boot_advance(enum boot_phase expected, enum boot_phase next) {
 }
 
 
-void kernel_main(void) {
-    arch_boot_context_init();
-    /* Allocate this boot's random identity before anything can log.  The
-     * persistent writer names its file after it, and the loader records the
-     * same boot sequence in the ESP breadcrumb. */
-    klog_init();
-    /* Publish the firmware scanout as a text console before the first banner
-     * line.  A machine with no COM1 has no other place for that output. */
-    fbcon_init();
-#if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
-    extern void a20_registry_init(void);
-#endif
-    extern void kep_syscall_filter_init(void);
-    printf("\n");
-    printf("======================================\n");
-    printf("    A20OS Kernel \n");
-    printf("======================================\n");
-    printf("Initializing system...\n");
+static void kernel_print_welcome_banner(void) {
+    static const char *const logo[] = {
+        "                    :%%%%%%%.                                 ",
+        "                    %%%%%%%*                                  ",
+        "                   -%%%%%%%                                   ",
+        "                   %%%%%%%-                                   ",
+        "                  -%%%%%%%                                    ",
+        "                  %%%%%%%=                                    ",
+        "                 *%%%%%%%                                     ",
+        "                .%%%%%%%:=+                                   ",
+        "                @%%%%%%% %%                                   ",
+        "                %%%%%%% +%%+                                  ",
+        "               #%%%%%%+ %%%%                                  ",
+        "              :%%%%%%% %%%%%-                                 ",
+        "              %%%%%%%# %%%%%%    ........  .........          ",
+        "             =%%%%%%% -%%%%%%-   ######### #########=         ",
+        "             %%%%%%%=  %%%%%%#   ++*+*+*## #*++++++#=         ",
+        "            *%%%%%%%   :%%%%%%:         ## #+      #=         ",
+        "            %%%%%%%.    %%%%%%%         ## #+      #=         ",
+        "           +%%%%%%%     =%%%%%%         *# #+      #=         ",
+        "           %%%%%%%:      %%%%%%*  ######## #+      #=         ",
+        "          %%%%%%%%       %%%%%%% :######## #+      #=         ",
+        "         :%%%%%%%.        %%%%%%::#=       #+      #=         ",
+        "         %%%%%%%* %%%%%%%%%%%%%%::#=       #+      #=         ",
+        "        :%%%%%%% -%%%%%%%%%%%%%%::#=       #+      #=         ",
+        "        %%%%%%%: %%%%%%%%%%%%%%%::######## #########=         ",
+        "       :======= .===============. -------- ---------:    ",
+    };
+    printf("\033[1;36m");
+    for (size_t i = 0; i < sizeof(logo) / sizeof(logo[0]); i++)
+        printf("%s\n", logo[i]);
+    printf("\033[0m");
+    printf("Welcome to A20OS!\n\n");
+    printf("[INIT] entering scheduler...\n");
+}
 
-#if defined(CONFIG_UBSAN) && CONFIG_UBSAN
-    extern void ubsan_selftest(void);
-    ubsan_selftest();
-#endif
-
-    trap_init();
-    printf("[INIT] Trap initialized\n");
-    kep_syscall_filter_init();
-    printf("[INIT] Kernel extension points initialized\n");
-    if (current_board && current_board->early_init) {
-        current_board->early_init();
-        printf("[INIT] Board early init done\n");
-    }
-    uart_init();
-    printf("[INIT] UART initialized\n");
-#ifdef CONFIG_RUST_RUNTIME_PANIC_TEST
-    a20_rust_runtime_panic_test();
-#endif
-    timer_init();
-    printf("[INIT] Timer initialized\n");
-    timekeeping_init();
-    a20_perf_init();
-    a20_trace_init();
-    a20_diag_init(BOOT_PHASE_HANDOFF);
-    printf("[INIT] Timekeeping initialized\n");
-    boot_advance(BOOT_PHASE_HANDOFF, BOOT_PHASE_EARLY);
-    mm_init();
-    boot_advance(BOOT_PHASE_EARLY, BOOT_PHASE_MEMORY);
-    printf("[INIT] Memory initialized\n");
-    /* A GOP scanout above 4 GiB is only mappable now that frames exist.  This
-     * is a no-op when the boot console already attached. */
-    fbcon_attach_late();
-    /* Split the boot megapage map into per-section kernel permissions
-     * (text ROX / rodata RO / data RW+NX, direct map NX).  Must run before
-     * the first process page table copies the kernel half and before SMP
-     * secondaries start sharing boot_pgdir. */
-    arch_kernel_wx_finalize();
-    timekeeping_vdso_init();
-#ifdef CONFIG_SWAP
-    swap_init();
-#endif
-    random_init();
-    printf("[INIT] Random initialized\n");
-    /* Randomise the stack canary as soon as the entropy pool is ready: the
-     * boot stack holds only the kernel_main frame at this point and it never
-     * returns, so swapping the guard cannot produce a false positive. */
-    stack_protector_init();
-    bootargs_init();
-    klog_configure();
-    boot_report_configure();
-    printf("[INIT] Boot arguments parsed\n");
-    /* The W^X policy depends on the cmdline (a20.wx=deny|strip|off), so this
-     * must run after bootargs */
-    mm_wx_policy_init();
-    /* Same: the foreign-architecture translation channel is a cmdline
-     * feature (a20.xlator=*), so it also needs bootargs parsed first.
-     * Absent entirely in a CONFIG_XLATOR=n build. */
-#ifdef CONFIG_XLATOR
-    xlator_config_init();
-#endif
-#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
-    /* 预标记上限同理走 cmdline（a20.anonprov=<pages>），须在 bootargs 之后 */
-    mm_pt_anon_prov_init();
-#endif
+static void kernel_init_devices_and_storage(void) {
     driver_core_init();
     if (driver_memory_protect_boot())
         panic("boot: cannot protect RAM and firmware storage from MMIO");
@@ -311,9 +265,6 @@ void kernel_main(void) {
     const acpi_context_t *acpi = arch_acpi_context();
     if (acpi) {
         if (acpi_namespace_initialize(acpi, &acpi_root) < 0) {
-            /* A firmware quirk must leave a boot log rather than a panic
-             * before the persistent log is even mounted.  The board/static
-             * fallback below still gets a chance to publish devices. */
             klog_event(KLOG_ERR, "ACPI", "namespace initialization failed; continuing\n");
         } else if (!fw_node_valid(&boot_context_get()->hardware_root) &&
                    boot_context_set_hardware_root(&acpi_root) < 0) {
@@ -350,42 +301,25 @@ void kernel_main(void) {
     usb_core_scan();
     printf("[INIT] USB devices scanned\n");
 #endif
-    /* PS/2 controller (x86_64) is owned by the ps2.a20drv drvmod module;
-     * the built-in init was removed by the drvmod migration. */
 #ifdef CONFIG_DRIVER_LIFECYCLE_TEST
     driver_lifecycle_test_run();
 #endif
     arch_run_platform_selftests();
-    /* Runs after driver_probe_all() so the IRQ registry already holds whatever
-     * the board claimed, and before vfs_init(): this only touches the driver
-     * core and the IRQ table. */
 #ifdef CONFIG_PLATFORM_IRQ_TEST
     platform_irq_test_run();
 #endif
     vfs_init();
     printf("[INIT] VFS initialized\n");
 #ifdef CONFIG_DRIVER_DEPLOYMENT_GENERIC
-    /* The root ramfs is available now. Load only early kernel modules before
-     * mounting /bin; user-service packages still wait for proc_init(). */
     driver_manager_early_init();
     usb_core_scan();
     printf("[INIT] USB devices scanned\n");
 #endif
-
-    /* Storage and the persistent log come before the network stack.  The
-     * block drivers are already probed, and a slow or hanging NIC probe must
-     * not cost the boot log for everything that happens after this point.  In
-     * the distro layout /extra must be mounted first so the log lands at
-     * /extra/var/log/a20 and remains visible after chroot. */
 #if defined(CONFIG_STORAGE_READ_ONLY)
     mount_read_only_storage();
 #elif defined(CONFIG_RAMFS_USER)
-    /* The boot card contains firmware payloads, not the RAM shell's /bin.
-     * Keep embedded executables visible; data disks can be mounted explicitly. */
     printf("[INIT] RAMFS userspace: keeping embedded /bin\n");
 #ifdef CONFIG_RAMFS_DISTRO
-    /* Explicit ESP logging is independent of the desktop filesystem. Flush
-     * the pre-mount evidence even if a USB read prevents /extra from mounting. */
     if (klog_mode() == KLOG_MODE_ESP) {
         mount_persistent_log();
         klog_event(KLOG_INFO, "INIT", "probing desktop root\n");
@@ -407,11 +341,70 @@ void kernel_main(void) {
     printf("[INIT] BRINGUP mode: no block devices\n");
 #else
     mount_block_devices();
-    /* Non-RAMFS profiles (external root, SD/FIT worlds) get the same
-     * persistent log.  A dedicated "A20OS log" partition is preferred; the
-     * mount code falls back to a writable rootfs directory. */
     mount_persistent_log();
 #endif
+}
+
+void kernel_main(void) {
+    arch_boot_context_init();
+    klog_init();
+    fbcon_init();
+#if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
+    extern void a20_registry_init(void);
+#endif
+    extern void kep_syscall_filter_init(void);
+    printf("\n======================================\n    A20OS Kernel \n======================================\nInitializing system...\n");
+
+#if defined(CONFIG_UBSAN) && CONFIG_UBSAN
+    extern void ubsan_selftest(void);
+    ubsan_selftest();
+#endif
+
+    trap_init();
+    printf("[INIT] Trap initialized\n");
+    kep_syscall_filter_init();
+    printf("[INIT] Kernel extension points initialized\n");
+    if (current_board && current_board->early_init) {
+        current_board->early_init();
+        printf("[INIT] Board early init done\n");
+    }
+    uart_init();
+    printf("[INIT] UART initialized\n");
+#ifdef CONFIG_RUST_RUNTIME_PANIC_TEST
+    a20_rust_runtime_panic_test();
+#endif
+    timer_init();
+    printf("[INIT] Timer initialized\n");
+    timekeeping_init();
+    a20_perf_init();
+    a20_trace_init();
+    a20_diag_init(BOOT_PHASE_HANDOFF);
+    printf("[INIT] Timekeeping initialized\n");
+    boot_advance(BOOT_PHASE_HANDOFF, BOOT_PHASE_EARLY);
+    mm_init();
+    boot_advance(BOOT_PHASE_EARLY, BOOT_PHASE_MEMORY);
+    printf("[INIT] Memory initialized\n");
+    fbcon_attach_late();
+    arch_kernel_wx_finalize();
+    timekeeping_vdso_init();
+#ifdef CONFIG_SWAP
+    swap_init();
+#endif
+    random_init();
+    printf("[INIT] Random initialized\n");
+    stack_protector_init();
+    bootargs_init();
+    klog_configure();
+    boot_report_configure();
+    printf("[INIT] Boot arguments parsed\n");
+    mm_wx_policy_init();
+#ifdef CONFIG_XLATOR
+    xlator_config_init();
+#endif
+#if defined(ARCH_HAS_PGTABLE_OPS) && !defined(CONFIG_NOMMU)
+    mm_pt_anon_prov_init();
+#endif
+    kernel_init_devices_and_storage();
 
     if (current_board && current_board->defer_network_init) {
         printf("[INIT] Network deferred by board recovery profile\n");
@@ -457,71 +450,12 @@ void kernel_main(void) {
     bringup_smoke_test();
 #else
 #ifdef CONFIG_COOPERATIVE_BOOT
-    /* Bootstrap userspace directly from the idle context on boards using
-     * cooperative scheduling during early bring-up. */
     printf("[INIT] bootstrapping userspace in cooperative mode\n");
 #endif
-    /* Finish bootstrap disk flush and banner on CPU 0 before spawning
-     * kernel threads onto already-online APs.  CPU 0 still runs with IRQs
-     * disabled until sched()/idle_loop(), so flushing /bin/A20OS-LOG after
-     * init_kthread starts can deadlock on FAT32/block locks against an AP
-     * thread waiting for a CPU-0-routed MSI-X completion interrupt. */
     boot_advance(BOOT_PHASE_DEVICES, BOOT_PHASE_READY);
     klog_disk_mark_ready();
     printf("[INIT] System ready\n\n");
-    printf("\033[1;36m");
-    printf("%s\n",
-           "                    :%%%%%%%.                                 ");
-    printf("%s\n",
-           "                    %%%%%%%*                                  ");
-    printf("%s\n",
-           "                   -%%%%%%%                                   ");
-    printf("%s\n",
-           "                   %%%%%%%-                                   ");
-    printf("%s\n",
-           "                  -%%%%%%%                                    ");
-    printf("%s\n",
-           "                  %%%%%%%=                                    ");
-    printf("%s\n",
-           "                 *%%%%%%%                                     ");
-    printf("%s\n",
-           "                .%%%%%%%:=+                                   ");
-    printf("%s\n",
-           "                @%%%%%%% %%                                   ");
-    printf("%s\n",
-           "                %%%%%%% +%%+                                  ");
-    printf("%s\n",
-           "               #%%%%%%+ %%%%                                  ");
-    printf("%s\n",
-           "              :%%%%%%% %%%%%-                                 ");
-    printf("%s\n",
-           "              %%%%%%%# %%%%%%    ........  .........          ");
-    printf("%s\n",
-           "             =%%%%%%% -%%%%%%-   ######### #########=         ");
-    printf("%s\n",
-           "             %%%%%%%=  %%%%%%#   ++*+*+*## #*++++++#=         ");
-    printf("%s\n",
-           "            *%%%%%%%   :%%%%%%:         ## #+      #=         ");
-    printf("%s\n",
-           "            %%%%%%%.    %%%%%%%         ## #+      #=         ");
-    printf("%s\n",
-           "           +%%%%%%%     =%%%%%%         *# #+      #=         ");
-    printf("%s\n",
-           "           %%%%%%%:      %%%%%%*  ######## #+      #=         ");
-    printf("%s\n",
-           "          %%%%%%%%       %%%%%%% :######## #+      #=         ");
-    printf("%s\n",
-           "         :%%%%%%%.        %%%%%%::#=       #+      #=         ");
-    printf("%s\n",
-           "         %%%%%%%* %%%%%%%%%%%%%%::#=       #+      #=         ");
-    printf("%s\n",
-           "        :%%%%%%% -%%%%%%%%%%%%%%::#=       #+      #=         ");
-    printf("%s\n",
-           "        %%%%%%%: %%%%%%%%%%%%%%%::######## #########=         ");
-    printf("%s\n", "       :======= .===============. -------- ---------:    ");
-    printf("\033[0m");
-    printf("Welcome to A20OS!\n\n");
-    printf("[INIT] entering scheduler...\n");
+    kernel_print_welcome_banner();
 
 #ifndef CONFIG_COOPERATIVE_BOOT
     int ret = proc_alloc(init_kthread);
@@ -533,11 +467,6 @@ void kernel_main(void) {
     if (klog_disk_ready() && proc_alloc(klog_disk_thread) < 0)
         klog_event(KLOG_ERR, "LOG", "failed to spawn persistent log writer\n");
 #endif
-    /* Cluster subsystem self-check (docs/zh/cluster/03-kernel-impl.md §5.6):
-     * inert unless the command line carries clxselftest=1; costs one
-     * strstr on normal boots.  Also calls a20_clx_core_init() when the
-     * bootarg is present, so the check does not depend on a userspace
-     * cluster syscall happening first. */
 #if !defined(CONFIG_NET_STACK_BSD) && (defined(CONFIG_CLUSTER_SELFTEST) || !defined(A20_KERNEL_BUILD))
     {
         extern void a20_clx_selftest_boot(void);

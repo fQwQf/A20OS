@@ -243,6 +243,94 @@ static int fb_write(vfile_t *vf, const char *buf, size_t count) {
     return -ENOSYS;
 }
 
+static int fb_ioctl_fscreeninfo(struct device *dev, const gpu_dev_ops_t *ops, void *arg) {
+    struct fb_fix_screeninfo fix;
+    uintptr_t fb_phys;
+    size_t fb_size;
+    int r = ops->get_fb(dev, &fb_phys, &fb_size);
+    if (r < 0)
+        return r;
+    memset(&fix, 0, sizeof(fix));
+    const char *driver_name = dev->drv && dev->drv->name ? dev->drv->name : "A20_FB";
+    strncpy(fix.id, driver_name, sizeof(fix.id) - 1);
+    fix.smem_start = fb_phys;
+    fix.smem_len = fb_size;
+    fix.type = FB_TYPE_PACKED_PIXELS;
+    fix.visual = FB_VISUAL_TRUECOLOR;
+    uint32_t w, h, bpp;
+    r = ops->get_info(dev, &w, &h, &bpp);
+    if (r < 0)
+        return r;
+    /* The exported framebuffer is a tightly described scanout.  GPU
+     * drivers restrict smem_len to the visible pitch * height. */
+    if (!h) return -EINVAL;
+    fix.line_length = (uint32_t)(fb_size / h);
+    struct fb_var_screeninfo var;
+    fb_fill_var_screeninfo(&var, w, h, bpp);
+    r = fb_apply_layout(dev, ops, &var, &fix.line_length);
+    if (r) return r;
+    return copy_to_user(arg, &fix, sizeof(fix)) < 0 ? -EFAULT : 0;
+}
+
+static int fb_ioctl_map(struct gpu_device_access *access, void *arg) {
+    struct device *dev = access->device;
+    const gpu_dev_ops_t *ops = access->ops;
+#ifndef CONFIG_NOMMU
+    if (ops->get_scanout) {
+        int64_t mapped = fb_map_scanout(access, (uintptr_t)arg, 0,
+            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, 0, true);
+        return mapped < 0 ? (int)mapped : 0;
+    }
+#endif
+    if (!ops->get_fb) return -EOPNOTSUPP;
+    uintptr_t fb_phys;
+    size_t fb_size;
+    int r = ops->get_fb(dev, &fb_phys, &fb_size);
+    if (r < 0)
+        return r;
+#ifdef CONFIG_NOMMU
+    (void)arg;
+    fb_autoflush_kick(access);
+    return 0;
+#else
+    task_t *curr = proc_current();
+    if (!curr || !curr->mm) return -EFAULT;
+    int64_t mapped = fb_map_physical(access, curr->mm, (uintptr_t)arg, fb_phys,
+                        fb_size, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED_NOREPLACE);
+    if (mapped >= 0) fb_autoflush_kick(access);
+    return mapped < 0 ? (int)mapped : 0;
+#endif
+}
+
+static int fb_ioctl_cmap(unsigned long req, void *arg) {
+    if (!arg)
+        return -EFAULT;
+    struct fb_cmap cmap;
+    if (copy_from_user(&cmap, arg, sizeof(cmap)) < 0)
+        return -EFAULT;
+    if (req == FBIOPUTCMAP) {
+        if (cmap.start > 256 || cmap.len > 256 - cmap.start)
+            return -EINVAL;
+        return (cmap.len && (!cmap.red || !cmap.green || !cmap.blue)) ? -EINVAL : 0;
+    }
+    if (cmap.len == 0)
+        return 0;
+    if (!cmap.red || !cmap.green || !cmap.blue)
+        return -EINVAL;
+    size_t bytes = (size_t)cmap.len * sizeof(uint16_t);
+    uint16_t scratch[256];
+    for (uint32_t i = 0; i < cmap.len && i < 256; i++)
+        scratch[i] = (uint16_t)(((cmap.start + i) * 65535) / 255);
+    if (bytes > sizeof(scratch))
+        return -EINVAL;
+    if (copy_to_user(cmap.red, scratch, bytes) < 0 ||
+        copy_to_user(cmap.green, scratch, bytes) < 0 ||
+        copy_to_user(cmap.blue, scratch, bytes) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 static int fb_ioctl_active(struct gpu_device_access *access, unsigned long req, void *arg) {
     struct device *dev = access->device;
     const gpu_dev_ops_t *ops = access->ops;
@@ -277,141 +365,32 @@ static int fb_ioctl_active(struct gpu_device_access *access, unsigned long req, 
             int r = ops->get_info(dev, &w, &h, &bpp);
             if (r < 0)
                 return r;
-            /*
-             * Mode setting is not supported.  Accept requests that match
-             * the current mode as a no-op so standard fbdev userspace
-             * (weston, Xfbdev) can run unmodified.
-             */
             if (var.xres != w || var.yres != h || var.bits_per_pixel != bpp)
                 return -EINVAL;
             return 0;
         }
-        case FBIOGET_FSCREENINFO: {
-            struct fb_fix_screeninfo fix;
-            uintptr_t fb_phys;
-            size_t fb_size;
-            int r = ops->get_fb(dev, &fb_phys, &fb_size);
-            if (r < 0)
-                return r;
-
-            memset(&fix, 0, sizeof(fix));
-            const char *driver_name = dev->drv && dev->drv->name ?
-                                      dev->drv->name : "A20_FB";
-            strncpy(fix.id, driver_name, sizeof(fix.id) - 1);
-            fix.smem_start = fb_phys;
-            fix.smem_len = fb_size;
-            fix.type = FB_TYPE_PACKED_PIXELS;
-            fix.visual = FB_VISUAL_TRUECOLOR;
-
-            uint32_t w, h, bpp;
-            r = ops->get_info(dev, &w, &h, &bpp);
-            if (r < 0)
-                return r;
-            /* The exported framebuffer is a tightly described scanout.  GPU
-             * drivers restrict smem_len to the visible pitch * height. */
-            if (!h) return -EINVAL;
-            fix.line_length = (uint32_t)(fb_size / h);
-            struct fb_var_screeninfo var;
-            fb_fill_var_screeninfo(&var, w, h, bpp);
-            r = fb_apply_layout(dev, ops, &var, &fix.line_length);
-            if (r) return r;
-            return copy_to_user(arg, &fix, sizeof(fix)) < 0 ? -EFAULT : 0;
-        }
-        case FBIO_MAP_FB: {
-#ifndef CONFIG_NOMMU
-            if (ops->get_scanout) {
-                int64_t mapped = fb_map_scanout(access, (uintptr_t)arg, 0,
-                    PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, 0, true);
-                return mapped < 0 ? (int)mapped : 0;
-            }
-#endif
-            if (!ops->get_fb) return -EOPNOTSUPP;
-            uintptr_t fb_phys;
-            size_t fb_size;
-            int r = ops->get_fb(dev, &fb_phys, &fb_size);
-            if (r < 0)
-                return r;
-#ifdef CONFIG_NOMMU
-            /*
-             * NOMMU user and kernel code share the physical address space.
-             * Userspace obtains fb_phys through FBIOGET_FSCREENINFO and uses
-             * it directly; there is no virtual mapping to install.
-             */
-            (void)arg;
-            fb_autoflush_kick(access);
-            return 0;
-#else
-            task_t *curr = proc_current();
-            if (!curr || !curr->mm) return -EFAULT;
-            int64_t mapped = fb_map_physical(access, curr->mm, (uintptr_t)arg, fb_phys,
-                                fb_size, PROT_READ | PROT_WRITE,
-                                MAP_SHARED | MAP_FIXED_NOREPLACE);
-            if (mapped >= 0) fb_autoflush_kick(access);
-            return mapped < 0 ? (int)mapped : 0;
-#endif
-        }
+        case FBIOGET_FSCREENINFO:
+            return fb_ioctl_fscreeninfo(dev, ops, arg);
+        case FBIO_MAP_FB:
+            return fb_ioctl_map(access, arg);
         case FBIO_FLUSH: {
             uint32_t w, h, bpp;
             int r = ops->get_info(dev, &w, &h, &bpp);
-            if (r < 0)
-                return r;
-            return ops->flush(dev, 0, 0, w, h);
+            return r < 0 ? r : ops->flush(dev, 0, 0, w, h);
         }
         case FBIOPAN_DISPLAY: {
-            /* Pan the display to a new x/y offset.  A20OS scanout is a fixed
-             * full-frame buffer, so only (0,0) is accepted. */
             struct fb_var_screeninfo var;
             if (copy_from_user(&var, arg, sizeof(var)) < 0)
                 return -EFAULT;
             return (var.xoffset == 0 && var.yoffset == 0) ? 0 : -EINVAL;
         }
         case FBIOBLANK: {
-            /* No DPMS blanking primitive; accept 0 (unblank) and FB_BLANK_NORMAL
-             * as no-ops so standard fbdev userspace can probe blanking. */
             int blank = (int)(uintptr_t)arg;
-            if (blank == 0 || blank == 1)
-                return 0;
-            return -EINVAL;
+            return (blank == 0 || blank == 1) ? 0 : -EINVAL;
         }
-        case FBIOGETCMAP: {
-            /* Truecolor framebuffer: the palette is not used.  Return the
-             * identity map for compatibility with tools that read it. */
-            if (!arg)
-                return -EFAULT;
-            struct fb_cmap cmap;
-            if (copy_from_user(&cmap, arg, sizeof(cmap)) < 0)
-                return -EFAULT;
-            if (cmap.len == 0)
-                return 0;
-            if (!cmap.red || !cmap.green || !cmap.blue)
-                return -EINVAL;
-            size_t bytes = (size_t)cmap.len * sizeof(uint16_t);
-            uint16_t scratch[256];
-            for (uint32_t i = 0; i < cmap.len && i < 256; i++) {
-                uint16_t v = (uint16_t)(((cmap.start + i) * 65535) / 255);
-                scratch[i] = v;
-            }
-            if (bytes > sizeof(scratch))
-                return -EINVAL;
-            if (copy_to_user(cmap.red, scratch, bytes) < 0 ||
-                copy_to_user(cmap.green, scratch, bytes) < 0 ||
-                copy_to_user(cmap.blue, scratch, bytes) < 0)
-                return -EFAULT;
-            return 0;
-        }
-        case FBIOPUTCMAP: {
-            /* Truecolor: accept and discard palette writes. */
-            if (!arg)
-                return -EFAULT;
-            struct fb_cmap cmap;
-            if (copy_from_user(&cmap, arg, sizeof(cmap)) < 0)
-                return -EFAULT;
-            if (cmap.start > 256 || cmap.len > 256 - cmap.start)
-                return -EINVAL;
-            if (cmap.len && (!cmap.red || !cmap.green || !cmap.blue))
-                return -EINVAL;
-            return 0;
-        }
+        case FBIOGETCMAP:
+        case FBIOPUTCMAP:
+            return fb_ioctl_cmap(req, arg);
         default:
             return -EINVAL;
     }

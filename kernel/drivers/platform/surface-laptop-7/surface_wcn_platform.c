@@ -178,100 +178,120 @@ static int validate_phy_data(struct surface_wcn_platform *p)
     }
     return count;
 }
+static int surface_wcn_start_clocks(struct surface_wcn_platform *p)
+{
+    int rc = domain(p, WCN_PLAT_GCC, 4, 15);
+    if (!rc) rc = domain(p, WCN_PLAT_PHY_GCC, 0, 2);
+    /* GPLL0 is firmware configured at 600 MHz / even output 300 MHz.
+     * Do not reprogram the shared PLL. Hold its existing vote and check rate. */
+    uint32_t l, alpha, user;
+    if (!rc) rc = change(p, WCN_PLAT_VOTES, 0x30, 1, 1);
+    if (!rc) {
+        unsigned spin;
+        for (spin = 0; spin < 100; spin++) {
+            uint32_t status;
+            rc = surface_clock_read(&p->clocks, SURFACE_CLOCK_PLL, &status);
+            if (rc || (status & (1U << 31))) break;
+            udelay(10);
+        }
+        if (!rc && spin == 100) rc = -ETIMEDOUT;
+    }
+    if (!rc) rc = surface_clock_read(&p->clocks, SURFACE_CLOCK_PLL + 0x10, &l);
+    if (!rc) rc = surface_clock_read(&p->clocks, SURFACE_CLOCK_PLL + 0x14, &alpha);
+    if (!rc) rc = surface_clock_read(&p->clocks, SURFACE_CLOCK_PLL + 0x18, &user);
+    if (!rc && ((l & 0xffffU) != 31 || (alpha & 0xffffU) != 0x4000 || ((user >> 10) & 15U) != 1))
+        rc = -EOPNOTSUPP;
+    if (!rc) rc = program_rcg(p, 0x80, 1); /* XO /1: 19.2MHz, HID=2*1-1 */
+    if (!rc) rc = program_rcg(p, 0x64, 0x605); /* GPLL0 even /3: 100MHz */
+    if (!rc) rc = change(p, WCN_PLAT_VOTES, 8, 0x6f, 0x6f);
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_GCC] + 0x38, false);
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_GCC] + 0x34, true);
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_GCC] + 0x1c, true);
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_GCC] + 0x18, false);
+    if (!rc) rc = change(p, WCN_PLAT_VOTES, 0x28, 1U << 22, 1U << 22);
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_NOC] + 0x18, true);
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_NOC], true);
+    return rc;
+}
+
+static int surface_wcn_start_parf(struct surface_wcn_platform *p)
+{
+    int rc = recover_flush(p);
+    if (!rc) {
+        rc = change(p, WCN_PLAT_GCC, 0, 1, 1);
+        if (!rc) rc = change(p, WCN_PLAT_RESETS, 0, 1, 1);
+        udelay(1000);
+        if (!rc) rc = change(p, WCN_PLAT_GCC, 0, 1, 0);
+        if (!rc) rc = change(p, WCN_PLAT_RESETS, 0, 1, 0);
+        udelay(1000);
+    }
+    static const struct { uint32_t off, mask, val; } parf_ops[] = {
+        {0x1000, 0xffffffffU, 4},
+        {0x40,   1U,          0},
+        {0x350,  0xffffffffU, SURFACE_WCN_PCIE_DBI_BASE},
+        {0x354,  0xffffffffU, 0},
+        {0x634,  0xffffffffU, SURFACE_WCN_PCIE_ATU_BASE},
+        {0x638,  0xffffffffU, 0},
+        {0x358,  0xffffffffU, 0},
+        {0x35c,  0xffffffffU, 0x80000000U},
+        {0x0,    1U << 29,    0},
+        {0x174,  1U << 4,     1U << 4},
+        {0x20,   1U << 5,     0},
+        {0x1a8,  1U << 31,    1U << 31},
+    };
+    for (unsigned i = 0; !rc && i < sizeof(parf_ops) / sizeof(parf_ops[0]); i++)
+        rc = change(p, WCN_PLAT_PARF, parf_ops[i].off, parf_ops[i].mask, parf_ops[i].val);
+    return rc;
+}
+
+static int surface_wcn_start_phy(struct surface_wcn_platform *p, unsigned phy_count)
+{
+    volatile uint8_t *phy = p->base[WCN_PLAT_PHY];
+    p->cold_phy = true;
+    int rc = change(p, WCN_PLAT_RESETS, 8, 1, 1); /* PHY BCR */
+    if (!rc) rc = change(p, WCN_PLAT_RESETS, 12, 1, 1); /* NOCSR_COM_PHY BCR */
+    udelay(200);
+    if (!rc) rc = change(p, WCN_PLAT_RESETS, 8, 1, 0);
+    if (!rc) rc = change(p, WCN_PLAT_REF, 0, 1, 1);
+    if (!rc) { udelay(10); rc = change(p, WCN_PLAT_VOTES, 0, 1U << 22, 1U << 22); }
+    if (!rc) rc = wait_branch(p->base[WCN_PLAT_GCC] + 0x50, false);
+    if (!rc) {
+        rc = update(phy + 0x240, 3, 3);
+        const uint8_t *data = p->phy_data;
+        for (unsigned n = 0; !rc && n < phy_count; n++) {
+            const uint8_t *entry = data + 8 + n * 4;
+            unsigned offset = entry[0] | (unsigned)entry[1] << 8;
+            rc = surface_wcn_try_write32(phy + offset, entry[2]);
+        }
+    }
+    if (!rc) rc = change(p, WCN_PLAT_GCC, 0x7c, 3, 0); /* PHY pipe source */
+    if (!rc) rc = change(p, WCN_PLAT_VOTES, 8, 1U << 4, 1U << 4);
+    if (!rc) rc = change(p, WCN_PLAT_VOTES, 0x10, 1U << 27, 1U << 27);
+    if (!rc) rc = change(p, WCN_PLAT_RESETS, 12, 1, 0);
+    if (!rc) rc = update(phy + 0x200, 1, 0);
+    if (!rc) rc = update(phy + 0x244, 3, 3);
+    if (!rc) udelay(1000);
+    if (!rc) rc = poll(phy + 0x214, 1U << 6, 0, 10000);
+    return rc;
+}
+
 int surface_wcn_platform_start(struct surface_wcn_platform *p)
 {
-    if(p->ready)return 0;
+    if (p->ready) return 0;
     for (unsigned i = 0; i < WCN_PLAT_COUNT; i++)
         if (surface_wcn_platform_has_mmio(i) && !p->base[i])
             return -ENXIO;
-    int phy_count=validate_phy_data(p);
-    if(phy_count<0)return phy_count;
-    int rc=surface_wcn_power_start(&p->power);
-    if(!rc)rc=surface_wcn_power_vote_link(&p->power,1,1);
-    if(rc)return rc;
-    rc=domain(p,WCN_PLAT_GCC,4,15);
-    if(!rc)rc=domain(p,WCN_PLAT_PHY_GCC,0,2);
-    /* GPLL0 is firmware configured at 600 MHz / even output 300 MHz.
-     * Do not reprogram the shared PLL. Hold its existing vote and check rate. */
-    uint32_t l,alpha,user;
-    if(!rc)rc=change(p,WCN_PLAT_VOTES,0x30,1,1);
-    if(!rc) {
-        unsigned spin;
-        for(spin=0;spin<100;spin++) {
-            uint32_t status;rc=surface_clock_read(&p->clocks,SURFACE_CLOCK_PLL,&status);
-            if(rc || (status&(1U<<31)))break;
-            udelay(10);
-        }
-        if(!rc && spin==100)rc=-ETIMEDOUT;
+    int phy_count = validate_phy_data(p);
+    if (phy_count < 0) return phy_count;
+    int rc = surface_wcn_power_start(&p->power);
+    if (!rc) rc = surface_wcn_power_vote_link(&p->power, 1, 1);
+    if (!rc) rc = surface_wcn_start_clocks(p);
+    if (!rc) rc = surface_wcn_start_parf(p);
+    if (!rc) rc = surface_wcn_start_phy(p, (unsigned)phy_count);
+    if (!rc) {
+        p->ready = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 clocks and gen3x2 PHY ready after reset\n");
     }
-    if(!rc)rc=surface_clock_read(&p->clocks,SURFACE_CLOCK_PLL+0x10,&l);
-    if(!rc)rc=surface_clock_read(&p->clocks,SURFACE_CLOCK_PLL+0x14,&alpha);
-    if(!rc)rc=surface_clock_read(&p->clocks,SURFACE_CLOCK_PLL+0x18,&user);
-    if(!rc && ((l&0xffffU)!=31 || (alpha&0xffffU)!=0x4000 || ((user>>10)&15U)!=1))rc=-EOPNOTSUPP;
-    if(!rc)rc=program_rcg(p,0x80,1); /* XO /1: 19.2MHz, HID=2*1-1 */
-    if(!rc)rc=program_rcg(p,0x64,0x605); /* GPLL0 even /3: 100MHz */
-    if(!rc)rc=change(p,WCN_PLAT_VOTES,8,0x6f,0x6f); /* aux/cfg/master/slave/q2a + CNOC */
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_GCC]+0x38,false);
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_GCC]+0x34,true);
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_GCC]+0x1c,true);
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_GCC]+0x18,false);
-    if(!rc)rc=change(p,WCN_PLAT_VOTES,0x28,1U<<22,1U<<22);
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_NOC]+0x18,true);
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_NOC],true);
-    /* A retained LTSSM can enter flush when PERST# drops. Initialize this
-     * dedicated root from reset on every handoff, as qcom_pcie_host_init()
-     * does with PERST# asserted. Drain any pending flush before core reset. */
-    if (!rc)
-        rc = recover_flush(p);
-    if(!rc) {
-        rc=change(p,WCN_PLAT_GCC,0,1,1);
-        if(!rc)rc=change(p,WCN_PLAT_RESETS,0,1,1);
-        udelay(1000);
-        if(!rc)rc=change(p,WCN_PLAT_GCC,0,1,0);
-        if(!rc)rc=change(p,WCN_PLAT_RESETS,0,1,0);
-        udelay(1000);
-    }
-    /* RC layout has no BDF-to-SID table callback on X1 (unlike 1_9_0). */
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x1000,0xffffffffU,4);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x40,1,0);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x350,0xffffffffU,SURFACE_WCN_PCIE_DBI_BASE);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x354,0xffffffffU,0);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x634,0xffffffffU,SURFACE_WCN_PCIE_ATU_BASE);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x638,0xffffffffU,0);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x358,0xffffffffU,0);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x35c,0xffffffffU,0x80000000U);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0,1U<<29,0);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x174,1U<<4,1U<<4);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x20,1U<<5,0);
-    if(!rc)rc=change(p,WCN_PLAT_PARF,0x1a8,1U<<31,1U<<31);
-    if(rc)return rc;
-    volatile uint8_t *phy=p->base[WCN_PLAT_PHY];
-    p->cold_phy=true;
-    rc=change(p,WCN_PLAT_RESETS,8,1,1); /* PHY BCR */
-    if(!rc)rc=change(p,WCN_PLAT_RESETS,12,1,1); /* NOCSR_COM_PHY BCR */
-    udelay(200);
-    if(!rc)rc=change(p,WCN_PLAT_RESETS,8,1,0);
-    if(!rc)rc=change(p,WCN_PLAT_REF,0,1,1);
-    if(!rc){udelay(10);rc=change(p,WCN_PLAT_VOTES,0,1U<<22,1U<<22);}
-    if(!rc)rc=wait_branch(p->base[WCN_PLAT_GCC]+0x50,false);
-    if(!rc) {
-        rc=update(phy+0x240,3,3);
-        const uint8_t *data=p->phy_data;
-        for(unsigned n=0;!rc && n<(unsigned)phy_count;n++) {
-            const uint8_t *entry=data+8+n*4;
-            unsigned offset=entry[0]|(unsigned)entry[1]<<8;
-            rc=surface_wcn_try_write32(phy+offset,entry[2]);
-        }
-    }
-    if(!rc)rc=change(p,WCN_PLAT_GCC,0x7c,3,0); /* PHY pipe source */
-    if(!rc)rc=change(p,WCN_PLAT_VOTES,8,1U<<4,1U<<4);
-    if(!rc)rc=change(p,WCN_PLAT_VOTES,0x10,1U<<27,1U<<27);
-    if(!rc)rc=change(p,WCN_PLAT_RESETS,12,1,0);
-    if(!rc)rc=update(phy+0x200,1,0);
-    if(!rc)rc=update(phy+0x244,3,3);
-    if(!rc)udelay(1000);
-    if(!rc)rc=poll(phy+0x214,1U<<6,0,10000);
-    if(!rc){p->ready=true;klog_event(KLOG_INFO, "SURFACE-WCN", "PCIe4 clocks and gen3x2 PHY ready after reset\n");}
     return rc;
 }
 int surface_wcn_platform_stop(struct surface_wcn_platform *p)
