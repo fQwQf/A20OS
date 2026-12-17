@@ -563,45 +563,46 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
-## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
+## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-15`)
 
-### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
+### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-15` `1afa86a8`, strict Pareto gate: 0 regressions)
 
-| Category | Metric | `gen-0` (`ebce583d`) | `gen-10` (`25d9675e`) | Delta / Speedup |
+| Category | Metric | `gen-0` (`ebce583d`) | `gen-15` (`1afa86a8`) | Delta / Speedup |
 | :--- | :--- | ---: | ---: | ---: |
-| **Build System** | `make -n ARCH=x86_64 kernel-only` (med of 3) | 4.815 s | **0.158 s** | **30.5× faster** |
+| **Build System** | `make -n ARCH=x86_64 kernel-only` (med of 3) | 4.815 s | **0.185 s** | **26.0× faster** |
 | | `tools/mk/rust-kernel.mk` lines / SLOC / `rustc` refs | 4,734 / 4,136 / 185 | **354 / 281 / 14** | **-92.5% / -93.2% / -92.4%** |
 | | `Makefile` lines / SLOC / `all_mk_sloc` | 4,031 / 3,151 / 10,731 | **3,517 / 2,746 / 6,487** | **-12.8% / -12.9% / -39.5%** |
 | | `build.dup_top_assigns` / `impl_selector_count` | 2 / 45 | **0 / 45** | **-100% / 100% preserved** |
-| **Kernel Code** | `kernel.sloc` | 450,272 | **449,068** | **-1,204** |
-| | `kernel.files_over_1000_sloc` / `files_over_2000_sloc` | 90 / 13 | **78 / 9** | **-12 (-13.3%) / -4 (-30.8%)** |
-| | `kernel.fn_over_100_sloc` / `fn_cc_over_25` | 272 / 542 | **196 / 456** | **-76 (-27.9%) / -86 (-15.9%)** |
-| | `kernel.max_fn_sloc` | 586 | **283** | **-303 (-51.7%)** |
-| | `kernel.max_fn_cc` | 280 | **73** | **-207 (-73.9%)** |
+| **Kernel Code** | `kernel.sloc` | 450,272 | **448,866** | **-1,406** |
+| | `kernel.files_over_1000_sloc` / `files_over_2000_sloc` | 90 / 13 | **73 / 6** | **-17 (-18.9%) / -7 (-53.8%)** |
+| | `kernel.fn_over_100_sloc` / `fn_cc_over_25` | 272 / 542 | **156 / 441** | **-116 (-42.6%) / -101 (-18.6%)** |
+| | `kernel.max_fn_sloc` | 586 | **186** | **-400 (-68.3%, <200)** |
+| | `kernel.max_fn_cc` | 280 | **57** | **-223 (-79.6%)** |
 | | `kernel.ffi_extern_c_fns` | 2,337 | **2,320** | **-17** |
 | **Hygiene & Size** | `x86_64` kernel Rust compiler warnings | 19 | **0** | **-100% (ZERO warnings)** |
-| | `x86_64` `kernel.elf` (`CONFIG_UBSAN=0`, `NR_CPUS=4`) | 8,652,224 B | **8,624,584 B** | **-27,640 B** |
-| | `x86_64` `kernel.elf` `.text` / `.data` | 6,847,570 / 142,504 B | **6,821,802 / 141,160 B** | **-25,768 B / -1,344 B** |
+| | `x86_64` `kernel.elf` `.text` / `.data` (`CONFIG_UBSAN=0`, `NR_CPUS=4`) | 6,614,810 / 142,504 B | **6,613,586 / 140,968 B** | **-1,224 B / -1,536 B** |
 
-### Cumulative Paired KVM A/B Runtime (`41edbed0` SMP-Boot-Fixed Gen-0 Anchor → `gen-10`, `SMP=4`, `CONFIG_UBSAN=0`, `pairs=2`, 64/64 PASS)
+### Cumulative Paired KVM A/B Runtime (`41edbed0` SMP-Boot-Fixed Gen-0 Anchor → `gen-15`, `SMP=4`, `CONFIG_UBSAN=0`, `pairs=2`, 64/64 PASS, `tools/evo/baselines/gen-0-vs-gen-15-runtime-compare-x86_64.json`)
 
-| Workload | Metric | Anchor (`41edbed0`) | `gen-10` | Speedup / Reduction |
+| Workload | Metric | Anchor (`41edbed0`) | `gen-15` | Speedup / Reduction |
 | :--- | :--- | ---: | ---: | ---: |
-| **SMP Boot** | `gen-0` (`ebce583d`) → `41edbed0` → `gen-10` (32-boot med) | 62–152s+ (`gen-0`) / 3.046 s (`41edbed0`) | **3.027 s** | **>20× vs `gen-0`** / 1.01× vs `41edbed0` |
+| **SMP Boot** | `gen-0` (`ebce583d`) → `41edbed0` → `gen-15` (32-boot med) | 62–152s+ (`gen-0`) / 3.045 s (`41edbed0`) | **3.029 s** | **>20× vs `gen-0`** / 1.01× vs `41edbed0` |
 | **Block DMA** | `.a20drv` block bounce copies (`virtio_blk`, Gen-4 verified) | 19.3 MB | **0 B** | **-100% (zero bounce)** |
-| **`mm_bench`** | `window_elapsed_ticks` / `phase_a_lookups0` / `phase_a_steps0` | 1,308,682 / 9 / 27 | **680,757 / 1 / 10** | **1.92× / 9.00× / 2.70×** |
-| **`exec_bench`** | Wall / `elapsed_ticks` / `exec_best_median_ns` | 0.311 s / 310.2M / 616.8 µs | **0.258 s / 249.5M / 519.4 µs** | **1.20× / 1.24× / 1.19×** |
-| | `mm_destroy_ticks` / `vma_lookups` / `vma_lookup_steps` | 35.19M / 87,119 / 166,526 | **15.31M / 54,961 / 110,002** | **2.30× / 1.59× / 1.51×** |
-| **`vfs_bench`** | Wall / `elapsed_ticks` | 0.124 s / 123.0M | **0.093 s / 97.3M** | **1.33× / 1.26×** |
-| | `vfs_create` avg / `p99` / `max` | 30.37 / 375.1 / 844.2 µs | **18.07 / 37.1 / 41.0 µs** | **1.68× / 10.11× / 20.60×** |
-| | `vfs_mixed` avg / `p99` | 8.94 / 36.3 µs | **4.36 / 14.7 µs** | **2.05× / 2.47×** |
-| | `vfs_rename_pair` avg / `p50` / `vfs_mount_umount` avg / `p50` | 23.73 / 22.62 / 45.40 / 31.37 µs | **12.56 / 11.29 / 27.86 / 13.45 µs** | **1.89× / 2.00× / 1.63× / 2.33×** |
-| | `park_lock` wait / `runq` wait | 8,776.5 / 1,921.5 | **888.0 / 8.5** | **-89.9% / -99.6%** |
-| **`mm_stress`** | Wall / `elapsed_ticks` / `mm_destroy_ticks` / `park_lock` wait | 0.675 s / 673.8M / 478.0K / 12,184 | **0.530 s / 539.2M / 285.1K / 6,141.5** | **1.27× / 1.25× / 1.68× / -49.6%** |
-| **`vfs_concurrency`** | Wall / `elapsed_ticks` / `park_lock` wait / `runq` wait | 0.054 s / 49.2M / 6,801.5 / 5,644.5 | **0.043 s / 41.8M / 2,974.0 / 1,104.5** | **1.25× / 1.18× / -56.3% / -80.4%** |
-| **`procfs_stress`** | Wall / `elapsed_ticks` / `mm_destroy_ticks` | 0.115 s / 117.4M / 285.1K | **0.105 s / 105.8M / 134.8K** | **1.10× / 1.11× / 2.11×** |
-| **`futex_stress`** | `mm_destroy_ticks` / `park_lock` wait / `tasklist` cont & wait | 6.57M / 1,021 / 104.5 & 33,678 | **4.26M / 99 / 34.0 & 10,554.5** | **1.54× / -90.3% / -67.5% & -68.7%** |
-| **`net_stress`** | `mm_destroy_ticks` / `park_lock` wait / `tasklist` wait | 682.9K / 171.0 / 963.5 | **548.1K / 0.0 / 251.0** | **1.25× / -100% / -73.9%** |
+| **`mm_bench`** | `window_elapsed_ticks` / `phase_a_lookups0` / `phase_a_steps0` | 1,591,890 / 9 / 27 | **624,580 / 2 / 11** | **2.55× / 4.50× / 2.45×** |
+| **`exec_bench`** | Wall / `elapsed_ticks` / `exec_best_median_ns` / `min_ns` | 0.279 s / 280.9M / 611.5 / 573.0 µs | **0.231 s / 227.7M / 435.2 / 380.4 µs** | **1.21× / 1.23× / 1.41× / 1.51×** |
+| | `execve` / `mmap` / `mm_destroy_ticks` | 85.99M / 2.96M / 33.38M | **56.83M / 1.64M / 14.30M** | **1.51× / 1.81× / 2.33×** |
+| | `mm_tlb_transactions` / `converge_flushes` / `fork_scalar` / `vma_lookups` / `pt_locks` | 5,890 / 1,178 / 3,534 / 87,119 / 58,047 | **1,572 / 0 / 0 / 32,902 / 36,088** | **3.75× / 0 / 0 / 2.65× / 1.61×** |
+| **`vfs_bench`** | Wall / `elapsed_ticks` / `vma_lookups` | 0.125 s / 123.4M / 37,180 | **0.073 s / 70.5M / 50** | **1.72× / 1.75× / 743.6×** |
+| | `vfs_rename_pair` avg / `p50` / `vfs_mixed` avg / `p99` | 25.03 / 23.42 / 9.02 / 36.82 µs | **6.97 / 6.60 / 2.82 / 3.92 µs** | **3.59× / 3.55× / 3.20× / 9.40×** |
+| | `vfs_create` / `vfs_mount_umount` (`p50`) / `vfs_stat` (`p50`) / `vfs_unlink` / `vfs_read` | 20.8 / 48.8 (33.7) / 5.94 (5.01) / 5.54 / 13.67 µs | **10.7 / 25.0 (11.0) / 3.43 (2.47) / 3.45 / 9.59 µs** | **1.94× / 1.95× (3.06×) / 1.73× (2.03×) / 1.61× / 1.43×** |
+| | `park_lock` wait / `runq` wait | 4,339 / 1,115 | **0 / 0** | **-100% / -100%** |
+| **`mm_stress`** | Wall / `elapsed_ticks` / `mmap` (`sys_222`) / `mprotect` (`sys_226`) | 0.653 s / 654.3M / 212.5M / 191.5M | **0.520 s / 519.1M / 17.4M / 109.4M** | **1.26× / 1.26× / 12.24× / 1.75×** |
+| | `mm_pt_lock_acquires` / `mm_tlb_transactions` / `mm_destroy_calls` / `mm_destroy_ticks` | 84,856 / 13,200 / 876 / 446.3K | **14,466 / 5,646 / 82 / 192.0K** | **5.87× / 2.34× / 10.68× / 2.32×** |
+| **`net_stress`** | Wall / `elapsed_ticks` / `read` (`sys_63`) / `write` (`sys_64`) | 0.097 s / 94.8M / 305.5M / 73.5M | **0.075 s / 75.3M / 116.5M / 40.1M** | **1.29× / 1.26× / 2.62× / 1.83×** |
+| | `mm_destroy_calls` / `mm_destroy_ticks` / `vma_lookups` / `tasklist` wait | 1,074 / 900.7K / 6,712 / 995 | **28 / 228.9K / 176 / 6** | **38.34× / 3.94× / 38.14× / -99.4%** |
+| **`procfs_stress`** | Wall / `mm_tlb_transactions` / `vma_lookups` / `mm_destroy_ticks` / `execve` | 0.094 s / 1,654 / 22,624 / 224.8K / 2.00M | **0.084 s / 120 / 410 / 107.2K / 1.01M** | **1.12× / 13.78× / 55.18× / 2.10× / 1.98×** |
+| **`vfs_concurrency`** | `dcache` wait / `runq` wait / `park_lock` wait / `vma_lookups` | 10,163 / 4,740 / 4,634 / 3,251 | **405 / 263 / 1,277 / 49** | **25.1× / 18.0× / 3.63× / 66.35×** |
+| **`futex_stress`** | `tasklist` cont & wait / `park_lock` wait / `vma_lookups` / `mm_destroy_ticks` | 108 & 26,065 / 829 / 10,239 / 6.56M | **44 & 12,024 / 24 / 431 / 3.66M** | **2.45× & 2.17× / 34.5× / 23.76× / 1.79×** |
 
 ---
 
