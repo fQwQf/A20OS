@@ -68,7 +68,8 @@ GPU 原生能力快照是内部元数据，RAM_SCANOUT 标志不取得 VMO/page 
 
 - **核心虚拟内存定义**：[`kernel/include/mm/vm.h`](../../../../kernel/include/mm/vm.h)（`mm_struct_t`、`mm_seg_t`、锁模型规则）
 - **页表与游标契约**：[`kernel/include/mm/pt.h`](../../../../kernel/include/mm/pt.h)（`pt_meta_t`、`mm_cursor_t` 接口与不变量）
-- **缺页异常处理**：[`kernel/mm/fault.c`](../../../../kernel/mm/fault.c)（状态驱动快速分派与 COW）
+- **页表核心、TLB 与审计**：[`kernel/mm/pt.c`](../../../../kernel/mm/pt.c)、[`kernel/mm/tlb.c`](../../../../kernel/mm/tlb.c)（跨核 TLB 事务与 shootdown）、[`kernel/mm/pt_audit.c`](../../../../kernel/mm/pt_audit.c)（页表与 Stage-2 一致性审计）
+- **缺页、权限、卸载与写时复制**：[`kernel/mm/fault.c`](../../../../kernel/mm/fault.c)、[`kernel/mm/mprotect.c`](../../../../kernel/mm/mprotect.c)、[`kernel/mm/munmap.c`](../../../../kernel/mm/munmap.c)、[`kernel/mm/cow.c`](../../../../kernel/mm/cow.c)、[`kernel/mm/elf.c`](../../../../kernel/mm/elf.c)
 - **物理分配器**：[`kernel/mm/frame.c`](../../../../kernel/mm/frame.c)、[`kernel/mm/slab.c`](../../../../kernel/mm/slab.c)
 
 ## 固定 resident RAM backing

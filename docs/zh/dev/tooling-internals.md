@@ -12,6 +12,14 @@ QEMU 参数通过 `_qemu_argv` 查询，生成与执行的分工见 [参数接�
 
 `rust-src` 不是可选项：riscv32 是自定义 JSON 目标（`tools/rust/targets/riscv32imafdc-a20.json`），构建入口用`-Z build-std=core` 现场编 core，而 core 来自这个组件。构建入口自己会设`RUSTC_BOOTSTRAP=1`，所以 stable 工具链够用。
 
+## 内核构建规则与双实现选择 {#rust-kernel-build}
+
+顶层 `Makefile` 启用 `--no-builtin-rules`，在配置解析阶段完成单次 `ccache` 探测，并通过按变体隔离的 `BUILD_DIR` 与标志指纹（stamp）跟踪 C/Rust 编译参数变化，避免跨构型误复用目标文件。
+
+`tools/mk/rust-kernel.mk` 以表驱动注册方式声明所有内核 Rust 模块的源码路径、产物名与编译特性，由统一宏展开生成目标规则，并将目标构型容量参数（例如 `A20_WAIT_TIMER_STORAGE_CAPACITY`）注入 Rust 编译环境。
+
+内核保留 45 个 `*_IMPL` 实现选择开关，用于按构型在 C 与 Rust 状态域实现之间切换；同一开关下的 C 与 Rust 实现共用相同的外部行为契约、数据结构与锁序。
+
 ## ARM32 时间 ABI {#arm32-time-abi}
 
 ARM32 musl 的 `time_t` 是 64 位，直接 syscall 回归 `timer_edge` 因此使用 `timer_settime64` / `timer_gettime64` 编号和同宽的 `itimerspec` 布局；不要把 32 位 `timer_*32` 编号与 64 位结构体混用。

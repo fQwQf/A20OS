@@ -9,6 +9,7 @@
 - `kernel/include/core/sync.h`：wait queue 的 link/collect/flush 协议；
 - `kernel/include/proc/signal.h`：共享信号状态及锁；
 - `kernel/proc/sched.c`：per-CPU runqueue、EEVDF 记账/资格/选择、空闲窃取、持久抢占请求和 RT 类；
+- `kernel/proc/sched_ctl.c`：调度策略与优先级控制、亲和性设置、RT 捐赠与僵尸回收控制路径；
 - `kernel/proc/timer_heap.c`：wait-timer 截止时间最小堆与定时扫描；
 - `kernel/proc/current.c`：current slot 与切换完成；
 - `kernel/proc/lifetime.c`：运行时不变量和统计。
@@ -135,8 +136,13 @@ hosted 构建的 RT 队列按 CPU 共用一秒周期、95% 运行预算，tick �
 
 本地选择分两段：
 
-1. `proc_runq_pick_local()` 只持有本 CPU 的 runqueue 锁，选择任务并原子地 转为 `dispatching`；本地队列为空时，它还会在持有本地锁的情况下尝试从 其他 CPU 的非阻塞窃取（只窃 EEVDF 任务、远端 `nr_running >= 2`、且本地 CPU 在被窃任务的允许掩码内）；
-2. `sched()` 释放 runqueue 锁后获取 current/next 的 `park_lock`，复核 current/next， 必要时 unpick，随后发布 context switch。
+1. `proc_runq_pick_local()` 只持有本 CPU 的 runqueue 锁，无 RT 任务排队时跳过 RT 带宽与控制器路径，直接选择任务并原子转为 `dispatching`；本地队列为空时，在持有本地锁的情况下非阻塞尝试从其他 CPU 窃取 EEVDF 任务（远端 `nr_running >= 2` 且本地 CPU 位于被窃任务允许掩码内）；
+2. `sched()` 释放 runqueue 锁后，在单次 `next->park_lock` 临界区内复核并发布切换（对阻塞或退出中的非实时任务跳过多余的 `current->park_lock` 获取）；远程抢占提示读取与 reschedule IPI 发送位于 `park_lock`、`g_cpu_switch_out` 与 `tasklist_lock` 临界区之外。每 CPU `sched_cpu[]` 与 `g_cpu_current_lock` 按 64 字节缓存行对齐，并在本地维护 `ctx_switches` 计数。
+
+退出、销毁与同步原语遵循以下并发规则：
+
+- 退出路径在无活跃 POSIX 文件锁且无 hyp-bridge 描述符时，将父进程唤醒合并在单次 `tasklist_lock` 持锁窗口内完成；已从任务链摘除的僵尸任务通过 `proc_destroy_detached_task()` 释放，不重复获取 `tasklist_lock`。
+- `mutex_lock()`（`kernel/core/sync.c`）在持有者正运行于其他 CPU 时执行有界乐观自旋，持有者离开 CPU 或达到自旋上限后转入 Park 阻塞队列；`futex` 哈希桶（`kernel/ipc/futex.c`）在非 MCU 构型下按 64 字节缓存行对齐。
 
 变更已排队任务的调度属性时，持有 task 的 `park_lock`，先在源 runqueue 锁内摘除并保留队列引用，再修改调度键、选择目标 CPU，随后在目标队列锁内入队并释放保留的旧引用；两把队列锁不同时持有。空闲窃取走另一条路径：持有本地队列锁并 trylock 远端队列，在释放源锁前发布 dispatch 所有权，避免任务既未入队又没有 dispatch owner 的窗口。
 
