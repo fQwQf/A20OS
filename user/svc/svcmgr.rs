@@ -72,6 +72,9 @@ extern "C" {
         max_handles: u32,
         max_memory_mb: u32,
         max_nproc: u32,
+        max_vmo_pages: u32,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
         out_task: *mut Handle,
     ) -> i64;
     fn a20_svcmgr_peer_creds(endpoint: Handle, out: *mut PeerCreds) -> i64;
@@ -158,6 +161,9 @@ struct Definition {
     max_handles: u32,
     max_memory_mb: u32,
     max_nproc: u32,
+    max_vmo_pages: u32,
+    cpu_quota_us: u32,
+    cpu_period_us: u32,
 }
 
 impl Definition {
@@ -179,6 +185,9 @@ impl Definition {
             max_handles: 0,
             max_memory_mb: 0,
             max_nproc: 0,
+            max_vmo_pages: 0,
+            cpu_quota_us: 0,
+            cpu_period_us: 0,
         }
     }
 }
@@ -641,6 +650,9 @@ fn spawn_one(service: &mut Service, root: Handle, output: Handle, queue: Handle)
             service.def.max_handles,
             service.def.max_memory_mb,
             service.def.max_nproc,
+            service.def.max_vmo_pages,
+            service.def.cpu_quota_us,
+            service.def.cpu_period_us,
             &mut task,
         )
     };
@@ -1595,6 +1607,9 @@ mod manager_tests {
     static LAST_SPAWN_MAX_HANDLES: AtomicU32 = AtomicU32::new(0);
     static LAST_SPAWN_MAX_MEMORY_MB: AtomicU32 = AtomicU32::new(0);
     static LAST_SPAWN_MAX_NPROC: AtomicU32 = AtomicU32::new(0);
+    static LAST_SPAWN_MAX_VMO_PAGES: AtomicU32 = AtomicU32::new(0);
+    static LAST_SPAWN_CPU_QUOTA_US: AtomicU32 = AtomicU32::new(0);
+    static LAST_SPAWN_CPU_PERIOD_US: AtomicU32 = AtomicU32::new(0);
     static KILL_COUNT: AtomicU32 = AtomicU32::new(0);
     static CLOSE_COUNT: AtomicU32 = AtomicU32::new(0);
     static WATCH_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1612,10 +1627,16 @@ mod manager_tests {
         service.def.max_handles = 64;
         service.def.max_memory_mb = 128;
         service.def.max_nproc = 32;
+        service.def.max_vmo_pages = 256;
+        service.def.cpu_quota_us = 50000;
+        service.def.cpu_period_us = 100000;
         assert_eq!(spawn_one(&mut service, 2, 3, 4), 0);
         assert_eq!(LAST_SPAWN_MAX_HANDLES.load(Ordering::SeqCst), 64);
         assert_eq!(LAST_SPAWN_MAX_MEMORY_MB.load(Ordering::SeqCst), 128);
         assert_eq!(LAST_SPAWN_MAX_NPROC.load(Ordering::SeqCst), 32);
+        assert_eq!(LAST_SPAWN_MAX_VMO_PAGES.load(Ordering::SeqCst), 256);
+        assert_eq!(LAST_SPAWN_CPU_QUOTA_US.load(Ordering::SeqCst), 50000);
+        assert_eq!(LAST_SPAWN_CPU_PERIOD_US.load(Ordering::SeqCst), 100000);
         assert_eq!(SPAWN_COUNT.load(Ordering::SeqCst), 1);
         assert_ne!(service.task.raw(), HANDLE_NULL);
         assert_ne!(service.client_ep.raw(), HANDLE_NULL);
@@ -1718,6 +1739,9 @@ mod manager_tests {
         LAST_SPAWN_MAX_HANDLES.store(0, Ordering::SeqCst);
         LAST_SPAWN_MAX_MEMORY_MB.store(0, Ordering::SeqCst);
         LAST_SPAWN_MAX_NPROC.store(0, Ordering::SeqCst);
+        LAST_SPAWN_MAX_VMO_PAGES.store(0, Ordering::SeqCst);
+        LAST_SPAWN_CPU_QUOTA_US.store(0, Ordering::SeqCst);
+        LAST_SPAWN_CPU_PERIOD_US.store(0, Ordering::SeqCst);
         KILL_COUNT.store(0, Ordering::SeqCst);
         CLOSE_COUNT.store(0, Ordering::SeqCst);
         WATCH_CALL_COUNT.store(0, Ordering::SeqCst);
@@ -1823,11 +1847,17 @@ mod manager_tests {
         max_handles: u32,
         max_memory_mb: u32,
         max_nproc: u32,
+        max_vmo_pages: u32,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
         out_task: *mut Handle,
     ) -> i64 {
         LAST_SPAWN_MAX_HANDLES.store(max_handles, Ordering::SeqCst);
         LAST_SPAWN_MAX_MEMORY_MB.store(max_memory_mb, Ordering::SeqCst);
         LAST_SPAWN_MAX_NPROC.store(max_nproc, Ordering::SeqCst);
+        LAST_SPAWN_MAX_VMO_PAGES.store(max_vmo_pages, Ordering::SeqCst);
+        LAST_SPAWN_CPU_QUOTA_US.store(cpu_quota_us, Ordering::SeqCst);
+        LAST_SPAWN_CPU_PERIOD_US.store(cpu_period_us, Ordering::SeqCst);
         unsafe { *out_task = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst) };
         SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
         0

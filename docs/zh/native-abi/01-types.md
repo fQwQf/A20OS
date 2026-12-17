@@ -231,6 +231,8 @@ uint32_t reserved4;
 
 `A20_TASK_SPAWN_ARGS_V8_SIZE` 为 256 字节。`handle_quota` 不能超过 `A20_LIMIT_HANDLES_ABSOLUTE`；降低配额不需要特权，超过调用者当前配额则需要 `CAP_SYS_RESOURCE`。内核在子进程 install 初始 handle 之后、`proc_make_ready()` 之前设置配额；初始 handle 已超过配额时 spawn 返回 `A20_ERR_NO_SPACE`，不会启动一个半配置服务。Linux-ABI 服务清单项不能设置该字段。
 
+`A20_TASK_SPAWN_ARGS_V9_SIZE` 为 272 字节，在 v8 末尾追加 `vmo_page_quota`、`cpu_quota_us`、`cpu_period_us`、`reserved5`（`reserved5` 必须为 0）。`vmo_page_quota` 非 0 时限制该服务资源组物化的 VMO 物理页数（上限 `A20_LIMIT_VMO_PAGES_ABSOLUTE`），`cpu_quota_us`/`cpu_period_us` 非 0 时建立 CPU 带宽配额（微秒；`cpu_period_us` 省略时默认 100000，范围 1000..1000000000，仅设置周期而无配额非法；配额上限 `A20_LIMIT_CPU_QUOTA_US_MAX`）。任一资源组字段非 0 需要 `CAP_SYS_RESOURCE`；内核对子进程创建 standalone cgroup 并在 `proc_make_ready()` 前挂接，子线程继承同一组；VMO 物化页与 CPU 运行时按组记账，超限分别返回 `NO_MEMORY`/触发周期内 throttle。Linux-ABI 服务清单项不能设置这些字段。
+
 svcmgr 清单的 `max_memory_mb` 不新增 spawn 字段，而是由 `a20_svcmgr_task_spawn` 设置 v4 `rlimit_mask` 的 `A20_SPAWN_RLIMIT_AS` 位（soft/hard 相等，单位为 MiB）并在子进程 runnable 前由 `spawn_apply_limits()` 应用；Native 路径的 `mmap`/`vm_alloc` 继续按 `limits.as` 拒绝超额地址空间，`vm_create_object` 也按当前 handle 表中 VMO 逻辑大小之和检查同一预算。
 
 同理，清单 `max_nproc` 设置 `A20_SPAWN_RLIMIT_NPROC` 位（soft/hard 相等），由共享的 clone/线程创建校验路径按 real uid 计数执行；它适合拥有独立 uid 的 Native 服务，共享 uid（如 uid 0）的服务不应依赖它做严格单服务隔离。

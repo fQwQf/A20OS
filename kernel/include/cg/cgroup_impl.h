@@ -66,8 +66,11 @@ typedef struct cg_node {
     int pid_count;
     uint32_t uid;
     uint32_t gid;
+    uint8_t standalone;      /* kernel-owned service group, not in cgroupfs tree */
+    uint8_t _standalone_pad[3];
     spinlock_t lock;
     cg_resource_t res;
+    struct cg_node *cpu_next; /* cg_cpu.c registry list */
 } cg_node_t;
 
 typedef struct {

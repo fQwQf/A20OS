@@ -34,7 +34,7 @@
 
 `user/svc/svcmgr.rs` 是系统监管者（`svcman.c` 是最小自愈演示，见 [00-design.md](00-design.md) 的命名说明）：
 
-- 清单与依赖：`/etc/a20/services.conf` 是受保护的服务清单（root:root、组/其他不可写），`[service NAME]` 段按文件顺序拉起；每段声明 `path`、`endpoint_slot`、`ping`、`uid`/`gid`/`caps` 与 `allow_uid`/`allow_gid`/`allow_caps`，可选的 `max_handles` 给该 Native 服务设置独立的能力表硬配额（通过 `task_spawn` v8 在子进程 runnable 前应用），可选的 `max_memory_mb` 通过 v4 `RLIMIT_AS` 基线限制其 Native 地址空间/映射增长，可选的 `max_nproc` 通过 v4 `RLIMIT_NPROC` 限制其 uid 下的任务/线程数量（适合独立 uid 服务）。组名在加载期从 `/etc/group` 的第三字段解析，`%ARCH%` 与 `%A20_UFSD_BLK%` 在加载期展开；未知键、未知组、重复项与越界 capability 使 supervisor 启动失败，不存在编译期回退表。`args` 按空格切分为 argv（`argv[0]`=程序名，向量以空指针结尾）传给 `task_spawn`；
+- 清单与依赖：`/etc/a20/services.conf` 是受保护的服务清单（root:root、组/其他不可写），`[service NAME]` 段按文件顺序拉起；每段声明 `path`、`endpoint_slot`、`ping`、`uid`/`gid`/`caps` 与 `allow_uid`/`allow_gid`/`allow_caps`，可选的 `max_handles` 给该 Native 服务设置独立的能力表硬配额（通过 `task_spawn` v8 在子进程 runnable 前应用），可选的 `max_memory_mb` 通过 v4 `RLIMIT_AS` 基线限制其 Native 地址空间/映射增长，可选的 `max_nproc` 通过 v4 `RLIMIT_NPROC` 限制其 uid 下的任务/线程数量（适合独立 uid 服务），可选的 `max_vmo_pages` 与 `cpu_quota_us`/`cpu_period_us` 通过 `task_spawn` v9 的独立服务 cgroup 资源组限制物化 VMO 物理页与 CPU 带宽。组名在加载期从 `/etc/group` 的第三字段解析，`%ARCH%` 与 `%A20_UFSD_BLK%` 在加载期展开；未知键、未知组、重复项与越界 capability 使 supervisor 启动失败，不存在编译期回退表。`args` 按空格切分为 argv（`argv[0]`=程序名，向量以空指针结尾）传给 `task_spawn`；
 - Linux-ABI 服务：`linux_abi = 1` 的服务通过 `task_clone` + `execve` 启动，继承 supervisor 的 root 凭证，由 EXITED 事件监督并用同一 flap 预算重启（authd 走此类）；Native 服务则用带 uid/gid/caps 的 `task_spawn`；
 - 端点传递：`task_spawn` v2 的 `target_slot` 把服务端点安装到子进程固定槽位（服务以编译期常量命名自己的端点），无需全局注册表；
 - 崩溃检测：EventQ watch 服务 TASK handle 的 `A20_EVENT_EXITED`，`ev.data0` 即退出码；
@@ -108,6 +108,7 @@
 - 计数器（`kernel/include/ipc/objstats.h`）：全局原子计数 `handles / channel_eps / eventqs / vmos / vmo_pages / irq_bindings / vfiles`（七项实时对象计数），覆盖安装/移除/销毁全部路径，只读暴露在 `/proc/a20/objects`；另有累计计数 `vmo_dirty_frames`（buddy 复用未清零帧的合法信号，永不下降，不属于泄漏基线）；
 - 句柄配额：每任务 native 句柄硬上限 4096（`A20_HT_DEFAULT_QUOTA`），三个安装入口统一以 `NO_SPACE` 拒绝超额；服务清单的 `max_handles` 经 spawn v8 在子进程 runnable 前原子设置该配额；
 - 聚合限制：`task_get_limits`/`task_set_limits` 读取并设置句柄配额、Native 地址空间/VMO 预算（`max_memory_bytes`）与每进程线程上限（`max_threads`，独立于 uid 级 `RLIMIT_NPROC`）；线程上限在线程组链接点检查，超额返回 `NO_SPACE`；
+- 服务资源组：`task_spawn` v9 的 `vmo_page_quota`/`cpu_quota_us`/`cpu_period_us` 在子进程 runnable 前建立 standalone cgroup；VMO 物化页在 `cg_mem_charge_shared_anon` 中同时受 `rss`/`limit` 与 `vmo_pages`/`vmo_limit` 约束，CPU 运行时间在 tick 与上下文切换按纳秒计费，超限组在周期内 throttle、周期边界由 `cg_cpu_tick` 解除并重新入队；
 - 崩溃/重启循环后七项实时计数器必须回归基线（泄漏审计）。
 
 ## 用户态文件系统协议（uxfs ↔ ufsd）

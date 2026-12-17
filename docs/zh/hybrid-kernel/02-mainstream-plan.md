@@ -50,7 +50,11 @@
 - 泄漏审计：全局对象计数（`/proc/a20/objects`），崩溃/重启循环前后计数差必须为 0；
 - DMA 授权模型：用户驱动不允许提供任意物理地址，DMA 缓冲只能来自内核分配的 VMO（pin + 内核翻译 virtqueue 描述符物理地址）。
 
-七项实时对象计数审计 + 句柄硬配额（4096）已实现；按服务分级的句柄配额已由清单 `max_handles` 与 `task_spawn` v8 的 `handle_quota` 在子进程 runnable 前原子应用，清单 `max_memory_mb` 复用 v4 `RLIMIT_AS` 基线限制 Native 服务地址空间，`max_nproc` 复用 v4 `RLIMIT_NPROC` 限制其 uid 下任务/线程数。VMO 物化页独立配额与 CPU 带宽份额仍是后续工作。
+七项实时对象计数审计 + 句柄硬配额（4096）已实现；按服务分级的句柄配额已由清单 `max_handles` 与 `task_spawn` v8 的 `handle_quota` 在子进程 runnable 前原子应用，清单 `max_memory_mb` 复用 v4 `RLIMIT_AS` 基线限制 Native 服务地址空间，`max_nproc` 复用 v4 `RLIMIT_NPROC` 限制其 uid 下任务/线程数。
+
+VMO 物化页独立配额与 CPU 带宽份额由 `task_spawn` v9 的独立服务资源组实现（`kernel/abi/native/sys_core.c:spawn_apply_resource_group` → `kernel/fs/cgroupfs.c:cg_group_create`）：清单可声明 `max_vmo_pages`（物化 VMO 物理页）、`cpu_quota_us`/`cpu_period_us`（微秒，默认周期 100ms），内核在子进程 runnable 前创建仅由该服务任务/线程及其 VMO 计费引用的 standalone cgroup 并挂接。VMO 物化统一走 `cg_mem_charge_shared_anon`/`cg_mem_uncharge_shared_anon`（`kernel/mm/cg_mem.c`），在原有 `rss`/`limit` 之外检查并累计 `vmo_limit`/`vmo_pages`，在 VMO 创建、resize 与最终释放路径成对回收；CPU 运行时间在 tick 与上下文切换两个点按纳秒计费（`kernel/proc/sched.c`、`kernel/proc/cg_cpu.c`），超限组在周期内被 throttle、周期边界由 `cg_cpu_tick` 解除并重新入队，组内线程通过 `cg_inherit_task` 继承配额。无引用且 standalone 的组由 tick 回收。清单默认值见 `user/rootfs_overlay/etc/a20/services.conf`。
+
+核实记录（2026-12-17）：QEMU aarch64 的 `native-handle` 集成用例（`native_resource_group_quotas`）在 `vmo_page_quota=2` 子进程中验证第三个 VMO 页故障阻断、在 `cpu_quota_us=10000/cpu_period_us=100000` 子进程中验证忙等计数显著低于无配额对照组（`quotas ok`）；同一轮 QEMU 还通过 `revoke ok`/`limits ok`/`quota ok`，`native-ipc` 通过 `private-reply multiclient PASS`/`NATIVE_IPC: PASS`，svcmgr 以新清单键拉起 4 个服务并完成 `echod echo=PASS`。宿主门禁 `make test`、`make check-security-host`（含新增清单解析用例与 Rust svcmgr 转发用例）、`make check-honesty-policy` 与 `git diff --check` 均通过。
 
 ### 4. 真实吞吐设备外迁
 
@@ -75,6 +79,7 @@ RISC-V64/LoongArch64 整体发布流程曾完成（历史记录），但不覆�
 - **主存储数据面不外迁，scratch 设备外迁**：TCG 数据显示块/网驱动的 I/O 路径是多次上下文切换 + 数据拷贝的长链路，在现有调度成本下外迁必然劣化。因此主存储 virtio-blk 数据面保持内核态（`kernel/drivers/block/virtio_blk.c`，polling 完成模型），仅 scratch 盘走用户态 udisk（`user/svc/ubd.c`），两者并存。该决策应在使用优先级捐赠/直接切换降低切换成本后重估。
 - **页缓存留内核；文件系统实现双态放置**：udisk 形态是"页缓存留内核 + 块请求进用户驱动"，与主流存储栈一致。文件系统实现具备用户态放置（uxfs 代理 + ufsd 宿主，fat/ext4 读写、iso9660/ntfs 只读，见 [06-user-fs.md](06-user-fs.md)）；内核副本因引导期 `/bin` 挂载和 EXTERNAL_ROOT 发行版根依赖而保留并存。
 - **同核捐赠（含 SMP）**：捐赠只在目标已完全 PARKED 且位于当前 CPU 时触发；跨 CPU 或未停驻时回退普通 park/wake 与 priority-preempt。跨核直接捐赠仍不在范围。
+- **通用内核→用户 upcall 注册框架不纳入当前 Native ABI**：HMK 的 `RegisterLsyscallServer` 类机制服务于把 Linux syscall 路由到用户态 LibLinux/兼容服务；A20OS 的 Linux ABI 已由内核 `kernel/abi/linux/` 实现并直接复用内核 MM/VFS/网络能力，Native ABI 的跨进程协作则统一使用 Channel RPC（`kernel/ipc/a20_channel.c`，含 `channel_call` 私有回复路径）与 EventQ 通知。内核需要用户态按需协作的场景已有**专用类型化协议**而不是通用 upcall 注册表：分页 VMO 的缺页请求/供页经 `kernel/ipc/a20_pager.c` 与 `pager_supply.rs` 的 pager 通道完成（`A20_SYS_pager_create/vmo_attach/supply_pages`），用户态文件系统和驱动通过 Channel/event/FS 协议服务内核代理。再加一层通用 upcall 注册表会增加无消费者的 ABI、任务退出/崩溃时的回调生命周期与失败语义，并引入额外特权/攻击面；只有未来引入用户态 Linux 人格服务或可插拔内核扩展服务器时才重新评估。KEP（`kernel/ext/kep.c`、`ext_prog_*`）继续承担内核内可编程策略扩展点，不冒充用户态 upcall。核实：全仓检索 `RegisterLsyscallServer`/`lsyscall_server`/`upcall_register`/`sys_upcall` 无实现与调用点；内核→用户按需路径实际为 `kernel/ipc/a20_pager.c` + `pager_supply.rs`（`A20_SYS_pager_create/vmo_attach/supply_pages`），其回归由既有 pager 测试与 `native-ipc` QEMU 通过覆盖。
 - **外来架构二进制走 execve 就地 re-exec，不走人格服务**：`execve` 的语义要求调用者变成目标进程，转发给常驻服务就必须写一层 syscall 代理人格（starnix 式，量级完全不同），且请求响应要穿过 `kernel/ipc/channel_fd.c:68-72` 丢弃消息携带句柄的缺口。改为在 `exec.c` 的 `ENOEXEC` 回退循环里把 `bprm` 改写成宿主 qemu-user 并重来，guest 对内核完全是一个原生进程。W^X 只对被内核标记的那一个 task 放行，不动全局策略。可翻译的架构集合由 `kernel/proc/xlator_guests.def` 一处注册、由 `check-xlator-guests` 门禁保证与交叉编译器表一致，而不是编译期写死的白名单——加一个外来架构要改两行、不改内核逻辑。控制面分三层且互不依赖：编译期 `CONFIG_XLATOR`（可整块裁掉，`CONFIG_XLATOR=0` 时该文件不参与构建、符号表里搜不到 `xlator_*`）、启动时 `a20.xlator=*`、运行期 `/proc/a20/xlator`。分界与代价见 [../kernel/exec-xlator/03-internals.md](../kernel/exec-xlator/03-internals.md)。
 
 ## 能力边界与不承诺项

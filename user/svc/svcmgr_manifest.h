@@ -39,6 +39,12 @@
  * RLIMIT_NPROC validation path. */
 #define SVCMGR_MANIFEST_NPROC_MAX 4096u
 
+/* Matches the kernel spawn v9 service-group bounds. */
+#define SVCMGR_MANIFEST_VMO_PAGES_MAX (1u << 20)
+#define SVCMGR_MANIFEST_CPU_QUOTA_US_MAX 1000000000u
+#define SVCMGR_MANIFEST_CPU_PERIOD_US_MIN 1000u
+#define SVCMGR_MANIFEST_CPU_PERIOD_US_MAX 1000000000u
+
 /* These mirror A20_SVC_ENDPOINT_SLOT and A20_RTCD_EP_SLOT; the managers
  * static-assert that the generated IDL still agrees. */
 #define SVCMGR_MANIFEST_SLOT_SERVICE 104u
@@ -67,6 +73,9 @@ typedef struct svcmgr_manifest_entry {
     uint32_t max_handles;   /* 0 = kernel default; else capability quota */
     uint32_t max_memory_mb; /* 0 = unlimited; else RLIMIT_AS cap in MiB */
     uint32_t max_nproc;     /* 0 = kernel default; else RLIMIT_NPROC cap */
+    uint32_t max_vmo_pages; /* 0 = unlimited; else materialized VMO page budget */
+    uint32_t cpu_quota_us;  /* 0 = unlimited; else CPU bandwidth quota (us) */
+    uint32_t cpu_period_us; /* 0 = kernel default period; else period (us) */
 } svcmgr_manifest_entry_t;
 
 /*

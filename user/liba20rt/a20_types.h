@@ -689,6 +689,14 @@ typedef struct a20_task_spawn_args {
     /* ---- version 8: Native capability-table quota (0 = default) ---- */
     uint32_t       handle_quota;
     uint32_t       reserved4;
+    /* ---- appended in version 9: service resource-group quotas.  0 keeps
+     * the corresponding resource unlimited.  The kernel creates a standalone
+     * cgroup for the child, applies materialized VMO-page and CPU bandwidth
+     * limits before the child is runnable, and reaps it with the child. ---- */
+    uint32_t       vmo_page_quota;
+    uint32_t       cpu_quota_us;
+    uint32_t       cpu_period_us;
+    uint32_t       reserved5;
 } a20_task_spawn_args_t;
 
 /* Spawn v4 rlimit indices, matching kernel/include/abi/native/types.h. */
@@ -1896,6 +1904,11 @@ typedef struct a20_resource_limits {
 #define A20_LIMIT_MEMORY_ABSOLUTE     (4ULL << 30)  /* 4 GB */
 #define A20_LIMIT_THREADS_ABSOLUTE          4096
 #define A20_LIMIT_PENDING_OPS_ABSOLUTE       512
+#define A20_LIMIT_VMO_PAGES_ABSOLUTE       (1u << 20)
+#define A20_LIMIT_CPU_QUOTA_US_MAX         1000000000u
+#define A20_LIMIT_CPU_PERIOD_US_MIN          1000u
+#define A20_LIMIT_CPU_PERIOD_US_MAX        1000000000u
+#define A20_CPU_PERIOD_US_DEFAULT          100000u
 
 /* Cascading depth limit (docs/zh/native-abi/03-handle.md §3.3) */
 #define A20_CASCADE_DEPTH_MAX              2

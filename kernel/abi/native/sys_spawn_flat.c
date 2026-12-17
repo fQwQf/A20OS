@@ -108,6 +108,9 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
         return result;
     if (args.argc > FLAT_ARG_COUNT || args.envc > FLAT_ARG_COUNT)
         return -A20_ERR_INVALID_ARGUMENT;
+    if (args.version >= 9 &&
+        (args.vmo_page_quota || args.cpu_quota_us || args.cpu_period_us))
+        return -A20_ERR_NOT_SUPPORTED;
     if (args.credential_flags & A20_SPAWN_SET_CREDENTIALS)
         return -A20_ERR_NOT_SUPPORTED;
     if (args.root_dir != A20_HANDLE_NULL || args.cwd_dir != A20_HANDLE_NULL ||

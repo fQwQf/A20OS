@@ -228,6 +228,192 @@ static int native_fd_quota_child(void)
     return 0;
 }
 
+/* Child side of the VMO physical-page quota case: the service group allows
+ * two canonical pages; the third write must fail before "3" is printed. */
+static int native_vmo_quota_child(void)
+{
+    a20_status_t vmo = a20_vm_create_object(3 * 4096, 0);
+    if (vmo < 0)
+        return fail("vq-vmo");
+    uint64_t base = 0;
+    if (a20_vm_map((a20_handle_t)vmo, 3 * 4096, 0, 3 /* RW */, &base) != A20_OK)
+        return fail("vq-map");
+    volatile uint8_t *p = (volatile uint8_t *)(uintptr_t)base;
+    p[0] = 1;
+    p[4096] = 2;
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "12", 2, NULL);
+    p[8192] = 3;
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "3", 1, NULL);
+    return 0;
+}
+
+static void quota_write_u64(uint64_t value)
+{
+    char buf[24];
+    int n = 0;
+    if (value == 0)
+        buf[n++] = '0';
+    while (value && n < (int)sizeof(buf)) {
+        buf[n++] = (char)('0' + value % 10);
+        value /= 10;
+    }
+    for (int i = 0; i < n / 2; i++) {
+        char t = buf[i];
+        buf[i] = buf[n - 1 - i];
+        buf[n - 1 - i] = t;
+    }
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, buf, (uint64_t)n, NULL);
+}
+
+/* Child side of the CPU bandwidth test: busy-loop for a fixed wall interval
+ * and report the number of loop iterations completed. */
+static int native_cpu_quota_child(void)
+{
+    uint64_t start = 0, now = 0;
+    if (a20_clock_get(A20_CLOCK_MONOTONIC, &start) != A20_OK)
+        return fail("cq-clock");
+    uint64_t deadline = start + 300000000ULL;
+    uint64_t count = 0;
+    for (;;) {
+        for (uint32_t i = 0; i < 64; i++) {
+            count++;
+            __asm__ volatile("" : "+r"(count) :: "memory");
+        }
+        if (a20_clock_get(A20_CLOCK_MONOTONIC, &now) != A20_OK)
+            break;
+        if (now >= deadline)
+            break;
+    }
+    quota_write_u64(count);
+    return 0;
+}
+
+static uint64_t quota_parse_u64(const char *s)
+{
+    uint64_t v = 0;
+    if (!s)
+        return 0;
+    while (*s && (*s < '0' || *s > '9'))
+        s++;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (uint64_t)(*s - '0');
+        s++;
+    }
+    return v;
+}
+
+/* Spawn the same test binary with optional v9 service-group quotas and return
+ * its stdout file contents in @buf. */
+static int native_quota_spawn(const a20_start_info_t *si,
+                              const char *self_path, const char *arg,
+                              uint32_t vmo_pages, uint32_t cpu_quota_us,
+                              uint32_t cpu_period_us, const char *out_path,
+                              char *buf, uint32_t cap, uint64_t *out_status_reason)
+{
+    char image[512];
+    if (self_path && self_path[0] == '/') {
+        a20_strcpy(image, self_path);
+    } else {
+        a20_strcpy(image, "/bin/");
+        a20_strcpy(image + 5, self_path ? self_path : "native-handle-rv");
+    }
+    a20_handle_t img = open_file(image, A20_PATH_OPEN_RDONLY,
+                                 A20_RIGHT_READ | A20_RIGHT_EXEC |
+                                     A20_RIGHT_STAT | A20_RIGHT_DUP);
+    if (img == A20_HANDLE_NULL)
+        return -1;
+    a20_handle_t out = open_file(out_path,
+                                 A20_PATH_OPEN_CREATE | A20_PATH_OPEN_RDWR |
+                                     A20_PATH_OPEN_TRUNC,
+                                 A20_RIGHT_READ | A20_RIGHT_WRITE |
+                                     A20_RIGHT_STAT | A20_RIGHT_SEEK |
+                                     A20_RIGHT_DUP);
+    if (out == A20_HANDLE_NULL) {
+        a20_hdl_close(img);
+        return -1;
+    }
+    char *cargv[2] = { image, (char *)arg };
+    a20_task_spawn_args_t sa;
+    a20_memset(&sa, 0, sizeof(sa));
+    sa.size = sizeof(sa);
+    sa.version = 9;
+    sa.image = img;
+    sa.root_dir = si ? si->root_dir : A20_HANDLE_NULL;
+    sa.cwd_dir = si ? si->cwd_dir : A20_HANDLE_NULL;
+    sa.argv = (uint64_t)cargv;
+    sa.argc = 2;
+    sa.stdout_handle = out;
+    sa.vmo_page_quota = vmo_pages;
+    sa.cpu_quota_us = cpu_quota_us;
+    sa.cpu_period_us = cpu_period_us;
+    a20_status_t r = a20_syscall6(A20_SYS_task_spawn,
+                                  (uint64_t)(uintptr_t)&sa, 0, 0, 0, 0, 0);
+    a20_hdl_close(img);
+    if (a20_status_is_err(r)) {
+        a20_hdl_close(out);
+        return -2;
+    }
+    a20_task_status_t st;
+    a20_memset(&st, 0, sizeof(st));
+    for (int tries = 0; tries < 8; tries++) {
+        r = a20_task_wait(sa.out_task, 0, &st);
+        if (r != -A20_ERR_INTERRUPTED)
+            break;
+        (void)a20_signal_check();
+    }
+    a20_hdl_close(sa.out_task);
+    if (a20_status_is_err(r)) {
+        a20_hdl_close(out);
+        return -3;
+    }
+    if (out_status_reason)
+        *out_status_reason = st.exit_reason;
+    a20_hdl_seek(out, 0, A20_SEEK_START, NULL);
+    a20_iovec_t riov = { (uint64_t)buf, cap - 1 };
+    uint64_t got = 0;
+    a20_status_t rr = a20_hdl_read(out, &riov, 1, &got);
+    a20_hdl_close(out);
+    a20_path_unlink(A20_HANDLE_NULL, out_path, (uint32_t)a20_strlen(out_path));
+    if (a20_status_is_err(rr) || got >= cap)
+        return -4;
+    buf[got] = '\0';
+    return 0;
+}
+
+static int native_resource_group_quotas(const a20_start_info_t *si,
+                                        const char *self_path)
+{
+    char buf[128];
+    const char *out_path = "/tmp/native_quota.out";
+    int rc = native_quota_spawn(si, self_path, "vmoquota-child", 2, 0, 0,
+                                out_path, buf, sizeof(buf), NULL);
+    if (rc != 0)
+        return fail("vq-spawn");
+    if (!buffer_contains(buf, "12") || buffer_contains(buf, "3"))
+        return fail("vq-result");
+
+    rc = native_quota_spawn(si, self_path, "cpuquota-child", 0, 0, 0,
+                            out_path, buf, sizeof(buf), NULL);
+    if (rc != 0)
+        return fail("cq-ref");
+    uint64_t ref = quota_parse_u64(buf);
+    if (ref < 64)
+        return fail("cq-ref-count");
+    rc = native_quota_spawn(si, self_path, "cpuquota-child", 0, 10000, 100000,
+                            out_path, buf, sizeof(buf), NULL);
+    if (rc != 0)
+        return fail("cq-throttled");
+    uint64_t throttled = quota_parse_u64(buf);
+    if (throttled == 0 || throttled * 3 >= ref)
+        return fail("cq-ratio");
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "quotas ok\n", 10, NULL);
+    return 0;
+}
+
 /* Parent side: spawn the same binary with RLIMIT_NOFILE=0, give it a file
  * handle as stdout, and require the child to open a regular file. */
 static int native_fd_quota_isolation(const a20_start_info_t *si,
@@ -284,7 +470,12 @@ static int native_fd_quota_isolation(const a20_start_info_t *si,
 
     a20_task_status_t st;
     a20_memset(&st, 0, sizeof(st));
-    r = a20_task_wait(sa.out_task, 0, &st);
+    for (int tries = 0; tries < 8; tries++) {
+        r = a20_task_wait(sa.out_task, 0, &st);
+        if (r != -A20_ERR_INTERRUPTED)
+            break;
+        (void)a20_signal_check();
+    }
     a20_hdl_close(sa.out_task);
     if (a20_status_is_err(r)) {
         a20_hdl_close(out);
@@ -1251,6 +1442,12 @@ int main(int argc, char **argv, char **envp)
     if (argc > 1 && argv && argv[1] &&
         a20_strcmp(argv[1], "fdquota-child") == 0)
         return native_fd_quota_child();
+    if (argc > 1 && argv && argv[1] &&
+        a20_strcmp(argv[1], "vmoquota-child") == 0)
+        return native_vmo_quota_child();
+    if (argc > 1 && argv && argv[1] &&
+        a20_strcmp(argv[1], "cpuquota-child") == 0)
+        return native_cpu_quota_child();
 
     if (native_open_does_not_allocate_linux_fds() != 0)
         return 1;
@@ -1332,6 +1529,9 @@ int main(int argc, char **argv, char **envp)
         return 1;
 
     if (task_limits_budget() != 0)
+        return 1;
+
+    if (native_resource_group_quotas(si, (argc > 0 && argv) ? argv[0] : NULL) != 0)
         return 1;
 
     /* Run last: reaping the child may leave a pending child-exit signal that

@@ -465,6 +465,14 @@ typedef struct a20_task_spawn_args {
      * Only meaningful for Native tasks; Linux-ABI services reject it. ---- */
     uint32_t       handle_quota;
     uint32_t       reserved4;
+    /* ---- appended in version 9: service resource-group quotas.  0 keeps
+     * the corresponding resource unlimited.  The kernel creates a standalone
+     * cgroup for the child, applies materialized VMO-page and CPU bandwidth
+     * limits before the child is runnable, and reaps it with the child. ---- */
+    uint32_t       vmo_page_quota;
+    uint32_t       cpu_quota_us;
+    uint32_t       cpu_period_us;
+    uint32_t       reserved5;
 } a20_task_spawn_args_t;
 
 #define A20_SPAWN_SET_INTEGRITY (1u << 0)
@@ -499,8 +507,9 @@ typedef struct a20_spawn_landlock_rule {
 #define A20_TASK_SPAWN_ARGS_V6_SIZE  240
 #define A20_TASK_SPAWN_ARGS_V7_SIZE  248
 #define A20_TASK_SPAWN_ARGS_V8_SIZE  256
-_Static_assert(sizeof(a20_task_spawn_args_t) == A20_TASK_SPAWN_ARGS_V8_SIZE,
-               "a20_task_spawn_args_t v8 size drifted");
+#define A20_TASK_SPAWN_ARGS_V9_SIZE  272
+_Static_assert(sizeof(a20_task_spawn_args_t) == A20_TASK_SPAWN_ARGS_V9_SIZE,
+               "a20_task_spawn_args_t v9 size drifted");
 
 /* ---- Capability-safe clone (task_clone) ----
  *

@@ -21,6 +21,9 @@
 #define SEEN_MAX_HANDLES (1u << 11)
 #define SEEN_MAX_MEMORY  (1u << 12)
 #define SEEN_MAX_NPROC   (1u << 13)
+#define SEEN_MAX_VMO_PAGES (1u << 14)
+#define SEEN_CPU_QUOTA   (1u << 15)
+#define SEEN_CPU_PERIOD  (1u << 16)
 
 #define LINE_MAX 256u
 #define TOKEN_MAX 48u
@@ -456,6 +459,21 @@ static int finalize_entry(const svcmgr_manifest_entry_t *cur, uint32_t seen,
                 "Linux-ABI services cannot use a Native process quota");
         return -1;
     }
+    if (cur->linux_abi && cur->max_vmo_pages) {
+        err_set(err, err_cap, line,
+                "Linux-ABI services cannot use a Native VMO page quota");
+        return -1;
+    }
+    if (cur->linux_abi && (cur->cpu_quota_us || cur->cpu_period_us)) {
+        err_set(err, err_cap, line,
+                "Linux-ABI services cannot use a Native CPU bandwidth quota");
+        return -1;
+    }
+    if (cur->cpu_period_us && !cur->cpu_quota_us) {
+        err_set(err, err_cap, line,
+                "cpu_period_us requires cpu_quota_us");
+        return -1;
+    }
     if (cur->caps & ~SVCMGR_MANIFEST_CAP_VALID) {
         err_set(err, err_cap, line, "caps exceed the Native capability space");
         return -1;
@@ -681,6 +699,30 @@ static int parse_line(const char *line, uint32_t len, uint32_t lineno,
             !cur->max_nproc ||
             cur->max_nproc > SVCMGR_MANIFEST_NPROC_MAX) {
             err_set(err, err_cap, lineno, "invalid max_nproc");
+            return -1;
+        }
+    } else if (KEY_IS("max_vmo_pages")) {
+        REJECT_DUP(SEEN_MAX_VMO_PAGES);
+        if (parse_u32_span(value, value_len, &cur->max_vmo_pages) ||
+            !cur->max_vmo_pages ||
+            cur->max_vmo_pages > SVCMGR_MANIFEST_VMO_PAGES_MAX) {
+            err_set(err, err_cap, lineno, "invalid max_vmo_pages");
+            return -1;
+        }
+    } else if (KEY_IS("cpu_quota_us")) {
+        REJECT_DUP(SEEN_CPU_QUOTA);
+        if (parse_u32_span(value, value_len, &cur->cpu_quota_us) ||
+            !cur->cpu_quota_us ||
+            cur->cpu_quota_us > SVCMGR_MANIFEST_CPU_QUOTA_US_MAX) {
+            err_set(err, err_cap, lineno, "invalid cpu_quota_us");
+            return -1;
+        }
+    } else if (KEY_IS("cpu_period_us")) {
+        REJECT_DUP(SEEN_CPU_PERIOD);
+        if (parse_u32_span(value, value_len, &cur->cpu_period_us) ||
+            cur->cpu_period_us < SVCMGR_MANIFEST_CPU_PERIOD_US_MIN ||
+            cur->cpu_period_us > SVCMGR_MANIFEST_CPU_PERIOD_US_MAX) {
+            err_set(err, err_cap, lineno, "invalid cpu_period_us");
             return -1;
         }
     } else {

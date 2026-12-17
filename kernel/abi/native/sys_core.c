@@ -34,6 +34,7 @@
 #include "uapi/a20/exec.h"
 #include "uapi/a20/thread_exit.h"
 #include "proc/proc_internal.h"
+#include "cg/cgroup.h"
 #include "mm/mm.h"
 #include "mm/elf.h"
 #include "mm/vm.h"
@@ -575,6 +576,33 @@ static int spawn_apply_limits(task_t *caller, task_t *child,
     return 0;
 }
 
+/* Apply optional v9 standalone service cgroup quotas before the child runs.
+ * The group is pinned by the child's task reference and inherited by threads;
+ * VMO page charges keep it alive across child exit until the VMO is released. */
+static int spawn_apply_resource_group(task_t *caller, task_t *child,
+                                      const a20_task_spawn_args_t *args)
+{
+    if (!args || args->version < 9)
+        return 0;
+    if (!args->vmo_page_quota && !args->cpu_quota_us)
+        return 0;
+    if (!caller || !child)
+        return -A20_ERR_INVALID_ARGUMENT;
+    if (!proc_has_cap(caller, CAP_SYS_RESOURCE))
+        return -A20_ERR_PERM;
+    uint64_t period_us = args->cpu_period_us
+                             ? (uint64_t)args->cpu_period_us
+                             : 100000ULL;
+    uint64_t quota_ns = (uint64_t)args->cpu_quota_us * 1000ULL;
+    uint64_t period_ns = period_us * 1000ULL;
+    struct cg_node *group = cg_group_create(quota_ns, period_ns,
+                                            (size_t)args->vmo_page_quota);
+    if (!group)
+        return -A20_ERR_NO_MEMORY;
+    cg_task_attach_node(child, group);
+    return 0;
+}
+
 static int spawn_apply_credentials(task_t *caller, task_t *child,
                                    const a20_task_spawn_args_t *args)
 {
@@ -1053,6 +1081,14 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *args)
         proc_make_ready(new_task);
         proc_put(new_task);
         return limit_rc;
+    }
+    int group_rc = spawn_apply_resource_group(proc_current(), new_task, &kargs);
+    if (group_rc < 0) {
+        a20_handle_remove(ht, (a20_handle_t)task_h);
+        proc_force_exit(new_task, 1);
+        proc_make_ready(new_task);
+        proc_put(new_task);
+        return group_rc;
     }
     int landlock_rc = spawn_apply_landlock(new_task, &kargs);
     if (landlock_rc < 0) {

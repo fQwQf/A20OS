@@ -28,6 +28,8 @@ void cg_mem_init(cg_mem_state_t *mem)
     mem->swappiness = 60;
     mem->min_val = 0;
     mem->low_val = 0;
+    mem->vmo_pages = 0;
+    mem->vmo_limit = SIZE_MAX;
 }
 
 static int cg_mem_charge_kind(struct cg_node *cg, size_t nr_pages, int shared_anon)
@@ -44,15 +46,21 @@ static int cg_mem_charge_kind(struct cg_node *cg, size_t nr_pages, int shared_an
     cg_mem_state_t *m = &node->res.mem;
 
     if (nr_pages > SIZE_MAX - m->rss ||
-        (m->limit != SIZE_MAX && m->rss + nr_pages > m->limit)) {
+        (m->limit != SIZE_MAX && m->rss + nr_pages > m->limit) ||
+        (shared_anon &&
+         (nr_pages > SIZE_MAX - m->vmo_pages ||
+          (m->vmo_limit != SIZE_MAX &&
+           m->vmo_pages + nr_pages > m->vmo_limit)))) {
         m->failcnt++;
         spin_unlock_irqrestore(&node->lock, flags);
         return -ENOMEM;
     }
 
     m->rss += nr_pages;
-    if (shared_anon)
+    if (shared_anon) {
         m->shared_anon_rss += nr_pages;
+        m->vmo_pages += nr_pages;
+    }
     spin_unlock_irqrestore(&node->lock, flags);
     return 0;
 }
@@ -91,6 +99,8 @@ void cg_mem_uncharge_shared_anon(struct cg_node *cg, size_t nr_pages)
     size_t released = nr_pages < m->shared_anon_rss ? nr_pages : m->shared_anon_rss;
     m->shared_anon_rss -= released;
     m->rss -= released;
+    size_t vmo_released = nr_pages < m->vmo_pages ? nr_pages : m->vmo_pages;
+    m->vmo_pages -= vmo_released;
     spin_unlock_irqrestore(&node->lock, flags);
 }
 

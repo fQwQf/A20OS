@@ -106,7 +106,8 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
                               svcmgr_handle_t stdout_handle,
                               uint32_t uid, uint32_t gid, uint64_t caps,
                               uint32_t max_handles, uint32_t max_memory_mb,
-                              uint32_t max_nproc,
+                              uint32_t max_nproc, uint32_t max_vmo_pages,
+                              uint32_t cpu_quota_us, uint32_t cpu_period_us,
                               svcmgr_handle_t *out_task)
 {
     if (!argv || argc == 0 || !out_task)
@@ -121,7 +122,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
     };
     a20_task_spawn_args_t spawn = {0};
     spawn.size = sizeof(spawn);
-    spawn.version = 8;
+    spawn.version = (max_vmo_pages || cpu_quota_us || cpu_period_us) ? 9 : 8;
     spawn.image = image;
     spawn.root_dir = root;
     spawn.cwd_dir = A20_HANDLE_NULL;
@@ -145,6 +146,11 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
     /* v8: apply the manifest's capability-table quota before the child runs. */
     spawn.handle_quota = max_handles;
     spawn.reserved4 = 0;
+    /* v9: standalone service cgroup budgets applied before the child runs. */
+    spawn.vmo_page_quota = max_vmo_pages;
+    spawn.cpu_quota_us = cpu_quota_us;
+    spawn.cpu_period_us = cpu_period_us;
+    spawn.reserved5 = 0;
     if (max_memory_mb) {
         uint64_t bytes = (uint64_t)max_memory_mb * 1024ULL * 1024ULL;
         spawn.rlimit_mask |= A20_SPAWN_RLIMIT_BIT(A20_SPAWN_RLIMIT_AS);

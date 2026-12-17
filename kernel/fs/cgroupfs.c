@@ -115,6 +115,7 @@ static cg_node_t *cg_node_create(const char *name, cg_node_t *parent)
     cg_mem_init(&n->res.mem);
     cg_cpu_init(&n->res.cpu);
     cg_cpuset_init(&n->res.cpuset, CONFIG_NR_CPUS);
+    cg_cpu_register_node((struct cg_node *)n);
     return n;
 }
 
@@ -586,6 +587,7 @@ static void cg_node_free_recursive(cg_node_t *node)
         node->children[i] = NULL;
     }
     node->child_count = 0;
+    cg_cpu_unregister_node((struct cg_node *)node);
     kfree(node);
 }
 
@@ -1186,9 +1188,10 @@ void cg_attach_task(struct cg_node *cg, int pid)
     task_t *t = proc_find_get(pid);
     if (!t) return;
     if (t->cgroup != cg) {
-        if (t->cgroup) __atomic_fetch_sub(&t->cgroup->namespace_refs, 1, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&((cg_node_t *)cg)->namespace_refs, 1, __ATOMIC_RELAXED);
+        struct cg_node *old = t->cgroup;
+        if (cg) cg_group_pin(cg);
         t->cgroup = cg;
+        if (old) cg_group_unpin(old);
     }
     uint64_t flags = spin_lock_irqsave(&((cg_node_t *)cg)->lock);
     t->cpus_allowed = ((cg_node_t *)cg)->res.cpuset.cpus_allowed;
@@ -1201,15 +1204,48 @@ void cg_attach_task(struct cg_node *cg, int pid)
 void cg_detach_task(task_t *t)
 {
     if (!t) return;
-    cg_node_t *old = t->cgroup;
+    struct cg_node *old = t->cgroup;
     t->cgroup = NULL;
     t->cg_throttled = 0;
-    if (old) __atomic_fetch_sub(&old->namespace_refs, 1, __ATOMIC_RELEASE);
+    if (old) cg_group_unpin(old);
 }
 
 void cg_inherit_task(task_t *child, task_t *parent)
 {
     child->cgroup = parent ? parent->cgroup : NULL;
     if (child->cgroup)
-        __atomic_fetch_add(&child->cgroup->namespace_refs, 1, __ATOMIC_RELAXED);
+        cg_group_pin(child->cgroup);
+}
+
+/* Kernel-created service resource group: not linked into the cgroupfs tree,
+ * freed by cg_cpu_tick() after its final task/VMO pin is dropped. */
+struct cg_node *cg_group_create(uint64_t cpu_quota_ns, uint64_t cpu_period_ns,
+                                size_t vmo_page_limit)
+{
+    cg_node_t *n = cg_node_create("service", NULL);
+    if (!n)
+        return NULL;
+    n->standalone = 1;
+    n->is_root = 0;
+    n->res.cpu.quota = cpu_quota_ns ? cpu_quota_ns : CG_CPU_QUOTA_MAX;
+    n->res.cpu.period = cpu_period_ns ? cpu_period_ns : 100000000ULL;
+    n->res.mem.vmo_limit = vmo_page_limit ? vmo_page_limit : SIZE_MAX;
+    return (struct cg_node *)n;
+}
+
+/* Replace a task's group while the task is still private/pre-runnable. */
+void cg_task_attach_node(struct task_t *t, struct cg_node *cg)
+{
+    if (!t)
+        return;
+    struct cg_node *old = t->cgroup;
+    if (old == cg)
+        return;
+    if (cg)
+        cg_group_pin(cg);
+    t->cgroup = cg;
+    t->cg_throttled = 0;
+    t->cg_cpu_start = 0;
+    if (old)
+        cg_group_unpin(old);
 }

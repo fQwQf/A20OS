@@ -47,6 +47,13 @@ struct a20_resource_limits {
 #define A20_LIMIT_MEMORY_ABSOLUTE   (4ULL << 30)  /* 4 GB */
 #define A20_LIMIT_THREADS_ABSOLUTE       4096
 #define A20_LIMIT_PENDING_OPS_ABSOLUTE    512
+/* Service resource-group bounds (spawn v9): materialized VMO pages
+ * and cgroup CPU bandwidth expressed in microseconds. */
+#define A20_LIMIT_VMO_PAGES_ABSOLUTE     (1u << 20)
+#define A20_LIMIT_CPU_QUOTA_US_MAX       1000000000u
+#define A20_LIMIT_CPU_PERIOD_US_MIN      1000u
+#define A20_LIMIT_CPU_PERIOD_US_MAX      1000000000u
+#define A20_CPU_PERIOD_US_DEFAULT        100000u
 
 /* Cascading depth limit (docs/zh/native-abi/03-handle.md §3.3) */
 #define A20_CASCADE_DEPTH_MAX            2
