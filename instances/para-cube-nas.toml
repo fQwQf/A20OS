@@ -1,0 +1,38 @@
+# Para Cube (CIX P1 CD8180 12 核 ARMv9 + 双 NVMe + ASM1166 1.4s 错峰双 SATA + RTL8125BG 2.5GbE)
+name = "para-cube-nas"
+description = "Para Cube CIX P1 12-core UEFI + Dual-NVMe + ASM1166 staggered Dual-SATA + 2.5GbE NAS rescue"
+arch = "aarch64"
+board = "aarch64-efi"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+platform = "para"
+smp = 12
+allow_unverified_smp = true
+
+[package]
+kind = "uefi-image"
+variant = "text"
+
+[rootfs]
+early_drivers = [
+  "rtc", "nvme", "ahci", "r8169", "rtw89-pci",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "es8388-codec", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+loader = true
+boot_report = true
+report = "error"

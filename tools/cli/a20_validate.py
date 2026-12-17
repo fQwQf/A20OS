@@ -133,6 +133,7 @@ def validate_instance(inst: Instance, repo_root: Path) -> list[str]:
     physical_arch = {"hi3861": "riscv32",
                      "pine-a64": "aarch64", "ls2k0300": "loongarch64",
                      "lichee-pi-zero": "arm32", "quartz64-zero": "aarch64", "rock5b": "aarch64",
+                     "para-rk": "aarch64", "para-ec": "armv7m",
                      "ox64": "riscv64",
                      "m0sense-bl702": "riscv32"}.get(inst.board)
     if physical_arch and inst.arch != physical_arch:

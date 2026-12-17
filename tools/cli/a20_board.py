@@ -16,8 +16,8 @@ from a20_error import A20Error
 from a20_make import build_instance, exec_make
 from a20_registry import FlashBackend, RegistryError, load_flash_backends
 
-FLASH_TARGET_REACHABLE: Final = frozenset({"flash-xuanwu-openocd", "flash-esp32-c3",
-                                           "flash-hi3861"})
+FLASH_TARGET_REACHABLE: Final = frozenset({"flash-xuanwu-openocd", "flash-para-ec-openocd",
+                                           "flash-esp32-c3", "flash-hi3861"})
 
 
 def firmware_make_args(inst: Instance) -> list[str]:

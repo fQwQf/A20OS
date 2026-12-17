@@ -47,15 +47,15 @@ description = "Allwinner MMC0 SD card (PINE A64 / Lichee Pi Zero V3s)"
 [[driver]]
 name = "sdhci"
 source = "kernel/drvmod/modules/sdhci.c"
-arches = ["riscv64"]
-early_arches = ["riscv64"]
+arches = ["riscv64", "aarch64"]
+early_arches = ["riscv64", "aarch64"]
 description = "PIO SDHCI SD card (SG2002 / BL808)"
 
 [[driver]]
 name = "ahci"
 source = "kernel/drvmod/modules/ahci.c"
-arches = ["x86_64"]
-early_arches = ["x86_64"]
+arches = ["x86_64", "aarch64"]
+early_arches = ["x86_64", "aarch64"]
 description = "AHCI SATA (boot disk candidate)"
 
 [[driver]]
@@ -135,8 +135,9 @@ description = "Intel HDA audio"
 [[driver]]
 name = "nvme"
 source = "kernel/drvmod/modules/nvme.c"
-arches = ["x86_64", "loongarch64"]
-description = "NVMe block device"
+arches = ["x86_64", "aarch64", "loongarch64"]
+early_arches = ["aarch64"]
+description = "NVMe block device (boot disk candidate on AArch64 Para hosts)"
 
 [[driver]]
 name = "ps2"
@@ -207,7 +208,7 @@ description = "USB hub class driver"
 [[driver]]
 name = "r8169"
 source = "kernel/drvmod/modules/r8169.c"
-arches = ["x86_64"]
+arches = ["x86_64", "aarch64"]
 description = "Realtek RTL8168/8111 PCIe NIC (r8169 family)"
 
 [[driver]]
@@ -261,17 +262,47 @@ description = "Surface Laptop 7 WCN7850 PCIe transport and Wi-Fi device"
 [[driver]]
 name = "i2c-designware"
 source = "kernel/drvmod/modules/i2c-designware.c"
-arches = ["x86_64"]
+arches = ["x86_64", "aarch64"]
 description = "DesignWare I2C controller"
 
 [[driver]]
 name = "i2c-hid"
 source = "kernel/drvmod/modules/i2c-hid.c"
-arches = ["x86_64"]
+arches = ["x86_64", "aarch64"]
 description = "ACPI HID over I2C input"
 
 [[driver]]
 name = "rtw89-pci"
 source = "kernel/drvmod/modules/rtw89-pci.c"
-arches = ["x86_64"]
+arches = ["x86_64", "aarch64"]
 description = "RTL8852BE PCI and DMA transport"
+
+[[driver]]
+name = "dwmac-rk"
+source = "kernel/drvmod/modules/dwmac_rk.c"
+arches = ["aarch64"]
+description = "Rockchip RK3572/RK3588 DesignWare EQOS dual RGMII Gigabit Ethernet (Para Box / Book Lite)"
+
+[[driver]]
+name = "aic8800-sdio"
+source = "kernel/drvmod/modules/aic8800_sdio.c"
+arches = ["aarch64"]
+description = "Aicsemi AIC8800D80 SDIO Wi-Fi 6 isolated user-space radio broker (Para Card micro-slot)"
+
+[[driver]]
+name = "usb-cdc-ncm"
+source = "kernel/drvmod/modules/usb_cdc_ncm.c"
+arches = ["x86_64", "aarch64", "riscv64", "loongarch64"]
+description = "USB CDC-NCM / RTL8156BG 2.5GbE network class driver (Para Hub & Para Card C1 OTG)"
+
+[[driver]]
+name = "es8388-codec"
+source = "kernel/drvmod/modules/es8388_audio.c"
+arches = ["aarch64"]
+description = "Everest-semi ES8388 I2C/I2S stereo speaker and headphone PCM codec (Para Book / Book Lite)"
+
+[[driver]]
+name = "para-pmu-ec"
+source = "kernel/drvmod/modules/para_pmu_ec.c"
+arches = ["aarch64"]
+description = "Para FUSB302B/BQ25798 0ms UPS, TPS25940L staggered SATA, AH1806 lid switch & physical presence gate"

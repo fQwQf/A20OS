@@ -39,3 +39,11 @@ name = "hiburn"
 description = "Hi3861 ROM serial loader (YMODEM) writing the kernel A partition"
 boards = ["hi3861"]
 make_target = "flash-hi3861"
+
+[[backend]]
+name = "openocd-stm32g4"
+description = "OpenOCD over CMSIS-DAP/SWD with STM32G4x target scripts (Para Laptop EC)"
+boards = ["para-ec"]
+flash_kb = 128
+ram_kb = 32
+make_target = "flash-para-ec-openocd"

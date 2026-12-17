@@ -159,3 +159,7 @@ $(BUILD_DIR)/flat-files/flat-file-fixture.h: tools/build/make-native-file-fixtur
 $(BUILD_DIR)/arch/armv7m/platform/program_selftest.o: $(BUILD_DIR)/flat-files/flat-file-fixture.h
 CFLAGS += -I$(BUILD_DIR)/flat-files
 endif
+
+.PHONY: flash-para-ec-openocd
+flash-para-ec-openocd: kernel-only
+	openocd -f $(STM32_OPENOCD_INTERFACE) -c "transport select $(STM32_OPENOCD_TRANSPORT); adapter speed $(STM32_OPENOCD_ADAPTER_KHZ)" -f target/stm32g4x.cfg -c "program $(BUILD_DIR)/kernel.elf verify reset exit"

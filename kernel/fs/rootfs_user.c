@@ -101,6 +101,10 @@ NET_PROGRAM(netctl);
 extern const unsigned char _binary_videoplay_start[], _binary_videoplay_end[];
 extern const unsigned char _binary_audioplay_start[], _binary_audioplay_end[];
 #endif
+#ifdef CONFIG_PARA_INSTALLER
+extern const unsigned char _binary_parainstaller_start[], _binary_parainstaller_end[];
+extern const unsigned char _binary_aic8800d_start[], _binary_aic8800d_end[];
+#endif
 
 #if defined(CONFIG_RAMFS_GUI_TEST) && defined(CONFIG_RAMFS_DRIVER_TEST) && !defined(CONFIG_RAMFS_DISTRO)
 static const unsigned char ramfs_shell_marker[] = "surface-driver-test\n";
@@ -234,6 +238,10 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
 #ifdef CONFIG_RAMFS_MEDIA
     USER_ENTRY("/bin/videoplay", videoplay),
     USER_ENTRY("/bin/audioplay", audioplay),
+#endif
+#ifdef CONFIG_PARA_INSTALLER
+    USER_ENTRY("/bin/parainstaller", parainstaller),
+    USER_ENTRY("/bin/aic8800d", aic8800d),
 #endif
 
 #ifdef CONFIG_STORAGE_READ_ONLY
