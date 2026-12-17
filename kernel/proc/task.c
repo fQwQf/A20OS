@@ -347,6 +347,9 @@ void proc_task_init_base(task_t *t, task_t *parent)
     t->limits.as_max = parent ? parent->limits.as_max : UINT64_MAX;
     t->limits.nproc_max = parent ? parent->limits.nproc_max : UINT64_MAX;
     t->limits.core_max = parent ? parent->limits.core_max : UINT64_MAX;
+    task_t *parent_leader = parent ? (parent->tg_leader ? parent->tg_leader : parent)
+                                    : NULL;
+    t->limits.threads = parent_leader ? parent_leader->limits.threads : UINT64_MAX;
     t->limits.rtprio = 0;
     t->limits.rtprio_max = 0;
     if (parent) {

@@ -716,7 +716,13 @@ int64_t sched_lock(int32_t mode, int32_t depth);
 
 ## 15. Resource Limits 结构体
 
-> `task_get_limits(task, out)` / `task_set_limits(task, in)` 使用 `abi/native/resource.h` 中的聚合 `a20_resource_limits_t`（handles/channels/threads/memory 四个上限）。下述 `a20_rlimit_args_t` 是按 POSIX resource 编号细分的保留布局，当前 syscall 入口尚未使用它。
+`task_get_limits(task, out)` / `task_set_limits(task, in)` 使用 `abi/native/resource.h` 中的聚合 `a20_resource_limits_t`。当前真正读取并强制的字段是：
+
+- `max_handles`：该任务的 Native 能力表硬配额（`0` 仍按现有实现拒绝）；
+- `max_memory_bytes`：Native 地址空间与 VMO 逻辑大小预算，映射到任务的 `RLIMIT_AS` 上限；`0` 表示无限；
+- `max_threads`：线程组内线程数上限（在 clone/thread_create 的线程组链接点原子检查），独立于按真实 uid 统计的 `RLIMIT_NPROC`；`0` 表示无限。
+
+`max_channels`、`max_event_queues`、`max_channel_depth`、`max_event_capacity`、`max_vmo_count`、`max_pending_ops` 目前是保留/默认提示字段，尚未由该 syscall 独立强制。调低上限只需目标任务的 `CONTROL` 权限；提高或清除上限需要 `CAP_SYS_RESOURCE`。下述 `a20_rlimit_args_t` 是按 POSIX resource 编号细分的保留布局，当前 syscall 入口尚未使用它。
 
 ### a20_rlimit_args_t — 资源限制
 

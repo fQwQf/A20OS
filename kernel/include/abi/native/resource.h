@@ -21,8 +21,8 @@ struct a20_resource_limits {
     uint32_t max_channel_depth;    /* max messages per channel endpoint (default 1024) */
     uint32_t max_event_capacity;   /* max events in ring buffer (default 256) */
     uint32_t max_vmo_count;        /* max VMOs per task (default 512) */
-    uint64_t max_memory_bytes;     /* max virtual memory per task (default 1GB) */
-    uint32_t max_threads;          /* max threads per task (default 128) */
+    uint64_t max_memory_bytes;     /* max address-space/VMO bytes, 0 = unlimited */
+    uint32_t max_threads;          /* max threads per process, 0 = unlimited */
     uint32_t max_pending_ops;      /* max pending async operations (default 64) */
 };
 

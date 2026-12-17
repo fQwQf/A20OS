@@ -988,6 +988,117 @@ static int xattr_rights_split(void)
 }
 
 
+static void limit_worker(uint64_t arg)
+{
+    (void)arg;
+    a20_thread_exit(0);
+}
+
+/* task_get_limits/task_set_limits expose and enforce three real Native
+ * budgets: the handle-table quota, the address-space/VMO budget, and a
+ * per-process thread cap independent of uid-wide RLIMIT_NPROC. */
+static int task_limits_budget(void)
+{
+    a20_handle_t self = (a20_handle_t)a20_task_self();
+    if (self == A20_HANDLE_NULL)
+        return fail("lim-self");
+
+    a20_resource_limits_t original;
+    a20_memset(&original, 0, sizeof(original));
+    if (a20_task_get_limit(self, &original) != A20_OK) {
+        a20_hdl_close(self);
+        return fail("lim-get");
+    }
+
+    uint64_t stack = 0;
+    if (a20_vm_alloc_pages(16, 3 /* RW */, &stack) != A20_OK) {
+        a20_hdl_close(self);
+        return fail("lim-stack");
+    }
+
+    a20_resource_limits_t next = original;
+    next.max_memory_bytes = 64ULL << 20;
+    if (a20_task_set_limit(self, &next) != A20_OK) {
+        a20_hdl_close(self);
+        return fail("lim-set-mem");
+    }
+    a20_resource_limits_t queried;
+    a20_memset(&queried, 0, sizeof(queried));
+    if (a20_task_get_limit(self, &queried) != A20_OK ||
+        queried.max_memory_bytes != (64ULL << 20)) {
+        a20_hdl_close(self);
+        return fail("lim-get-mem");
+    }
+
+    a20_status_t vmo = a20_vm_create_object(65ULL << 20, 0);
+    if (vmo >= 0) {
+        a20_hdl_close((a20_handle_t)vmo);
+        a20_hdl_close(self);
+        return fail("lim-vmo-over");
+    }
+    if (vmo != -A20_ERR_NO_MEMORY) {
+        a20_hdl_close(self);
+        return fail("lim-vmo-err");
+    }
+    a20_status_t small = a20_vm_create_object(1ULL << 20, 0);
+    if (small < 0) {
+        a20_hdl_close(self);
+        return fail("lim-vmo-small");
+    }
+    a20_hdl_close((a20_handle_t)small);
+
+    next.max_threads = 1;
+    if (a20_task_set_limit(self, &next) != A20_OK) {
+        a20_hdl_close(self);
+        return fail("lim-set-thread");
+    }
+    a20_memset(&queried, 0, sizeof(queried));
+    if (a20_task_get_limit(self, &queried) != A20_OK ||
+        queried.max_threads != 1) {
+        a20_hdl_close(self);
+        return fail("lim-get-thread");
+    }
+
+    a20_thread_create_args_t tc;
+    a20_memset(&tc, 0, sizeof(tc));
+    tc.entry = (uint64_t)limit_worker;
+    tc.arg = 0;
+    tc.stack_base = (stack + 16 * 4096) & ~15ULL;
+    tc.stack_size = 16 * 4096;
+    tc.tls_base = 0;
+    if (a20_thread_create(&tc) != -A20_ERR_NO_SPACE) {
+        a20_hdl_close(self);
+        return fail("lim-thread-deny");
+    }
+
+    next.max_threads = 0; /* clear to unlimited */
+    if (a20_task_set_limit(self, &next) != A20_OK) {
+        a20_hdl_close(self);
+        return fail("lim-clear-thread");
+    }
+    a20_memset(&tc, 0, sizeof(tc));
+    tc.entry = (uint64_t)limit_worker;
+    tc.stack_base = (stack + 16 * 4096) & ~15ULL;
+    tc.stack_size = 16 * 4096;
+    a20_status_t th = a20_thread_create(&tc);
+    if (th < 0) {
+        a20_hdl_close(self);
+        return fail("lim-thread-allow");
+    }
+    a20_hdl_close((a20_handle_t)th);
+
+    next.max_memory_bytes = original.max_memory_bytes;
+    next.max_threads = original.max_threads;
+    if (a20_task_set_limit(self, &next) != A20_OK) {
+        a20_hdl_close(self);
+        return fail("lim-restore");
+    }
+    a20_hdl_close(self);
+    if (g_stdout != A20_HANDLE_NULL)
+        a20_hdl_write_buf(g_stdout, "limits ok\n", 10, NULL);
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp)
 {
     (void)argc;
@@ -1080,6 +1191,9 @@ int main(int argc, char **argv, char **envp)
         return 1;
     if (g_stdout != A20_HANDLE_NULL)
         a20_hdl_write_buf(g_stdout, "xattr ok\n", 10, NULL);
+
+    if (task_limits_budget() != 0)
+        return 1;
 
     /* Run last: reaping the child may leave a pending child-exit signal that
      * would interrupt later blocking waits in this process. */

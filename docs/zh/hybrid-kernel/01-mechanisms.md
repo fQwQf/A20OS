@@ -106,7 +106,8 @@
 ## 对象统计与配额
 
 - 计数器（`kernel/include/ipc/objstats.h`）：全局原子计数 `handles / channel_eps / eventqs / vmos / vmo_pages / irq_bindings / vfiles`（七项实时对象计数），覆盖安装/移除/销毁全部路径，只读暴露在 `/proc/a20/objects`；另有累计计数 `vmo_dirty_frames`（buddy 复用未清零帧的合法信号，永不下降，不属于泄漏基线）；
-- 句柄配额：每任务 native 句柄硬上限 4096（`A20_HT_DEFAULT_QUOTA`），三个安装入口统一以 `NO_SPACE` 拒绝超额；
+- 句柄配额：每任务 native 句柄硬上限 4096（`A20_HT_DEFAULT_QUOTA`），三个安装入口统一以 `NO_SPACE` 拒绝超额；服务清单的 `max_handles` 经 spawn v8 在子进程 runnable 前原子设置该配额；
+- 聚合限制：`task_get_limits`/`task_set_limits` 读取并设置句柄配额、Native 地址空间/VMO 预算（`max_memory_bytes`）与每进程线程上限（`max_threads`，独立于 uid 级 `RLIMIT_NPROC`）；线程上限在线程组链接点检查，超额返回 `NO_SPACE`；
 - 崩溃/重启循环后七项实时计数器必须回归基线（泄漏审计）。
 
 ## 用户态文件系统协议（uxfs ↔ ufsd）

@@ -165,6 +165,15 @@ void proc_reparent_task_locked(task_t *new_parent, task_t *t)
 
 int proc_tg_link_locked(task_t *t)
 {
+    task_t *leader = t->tg_leader ? t->tg_leader : t;
+    uint64_t limit = __atomic_load_n(&leader->limits.threads, __ATOMIC_RELAXED);
+    if (limit != UINT64_MAX) {
+        unsigned count = 0;
+        for (task_t *m = leader; m; m = m->tg_next)
+            count++;
+        if ((uint64_t)count >= limit)
+            return -EAGAIN;
+    }
     int rc = a20_tasklist_tg_link_locked(t);
     if (!rc) signal_group_stop_inherit(t);
     return rc;
@@ -527,6 +536,7 @@ void proc_init(void) {
     idle->limits.as_max = UINT64_MAX;
     idle->limits.nproc_max = UINT64_MAX;
     idle->limits.core_max = UINT64_MAX;
+    idle->limits.threads = UINT64_MAX;
     idle->cpus_allowed = CONFIG_NR_CPUS >= 32
                          ? ~0U : (1U << CONFIG_NR_CPUS) - 1U;
     proc_set_name(idle, "idle");

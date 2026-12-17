@@ -226,6 +226,9 @@ typedef struct proc_limits {
     uint64_t as_max;
     uint64_t nproc_max;
     uint64_t core_max;
+    /* Per-process thread cap (thread group), UINT64_MAX = unlimited.  This is
+     * independent of RLIMIT_NPROC, which is scoped to the caller's real uid. */
+    uint64_t threads;
 } proc_limits_t;
 
 typedef struct proc_policy {

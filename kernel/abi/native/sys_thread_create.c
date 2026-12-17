@@ -53,6 +53,8 @@ int64_t sys_a20_thread_create(const a20_syscall_args_t *args) {
             return -A20_ERR_FAULT;
         if (pid == -EOPNOTSUPP)
             return -A20_ERR_NOT_SUPPORTED;
+        if (pid == -EAGAIN)
+            return -A20_ERR_NO_SPACE;
         return -A20_ERR_NO_MEMORY;
     }
     if (!child) {
