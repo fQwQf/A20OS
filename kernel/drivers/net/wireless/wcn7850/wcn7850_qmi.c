@@ -332,6 +332,132 @@ static int decode_memory(const uint8_t *p, size_t bytes, struct wcn7850_qmi *nex
     return 0;
 }
 
+static int wcn7850_qmi_parse_tlv(const struct wcn7850_qmi *qmi,
+                                 struct wcn7850_qmi *next, unsigned type,
+                                 unsigned message, unsigned tag,
+                                 const uint8_t *p, unsigned length,
+                                 unsigned *result, unsigned *error)
+{
+    if (type == 4 && message == QMI_REQUEST_MEMORY && tag == 1)
+        return qmi->memory_requested ? -EBUSY : decode_memory(p, length, next);
+    if (type != 2)
+        return 0;
+    if (tag == 2) {
+        if (length != 4) return -EPROTO;
+        *result = read16(p);
+        *error = read16(p + 2);
+    } else if (message == QMI_PHY_CAP && tag == 0x10) {
+        if (length != 1 || !p[0] || p[0] > 2) return -EPROTO;
+        next->radios = p[0];
+    } else if ((message == QMI_PHY_CAP || message == QMI_TARGET_CAP) && tag == 0x11) {
+        if (length != 4) return -EPROTO;
+        next->board_id = read32(p);
+    } else if (message == QMI_TARGET_CAP && tag == 0x10) {
+        if (length != 8) return -EPROTO;
+        next->chip_id = read32(p);
+        next->chip_family = read32(p + 4);
+    } else if (message == QMI_TARGET_CAP && tag == 0x12) {
+        if (length != 4) return -EPROTO;
+        next->soc_id = read32(p);
+    } else if (message == QMI_TARGET_CAP && tag == 0x1c) {
+        /* Linux's STATIC_ARRAY: four u64 address/size pairs, no count prefix. */
+        if (length != sizeof(next->devmem)) return -EPROTO;
+        for (unsigned i = 0; i < 4; i++) {
+            uint64_t start = read64(p + i * 16), size = read64(p + i * 16 + 8);
+            if (start + size < start) return -EPROTO;
+            next->devmem[i].start = start;
+            next->devmem[i].size = size;
+        }
+        next->devmem_valid = true;
+    }
+    return 0;
+}
+
+static int wcn7850_qmi_apply_response(const struct wcn7850_qmi *qmi,
+                                      struct wcn7850_qmi *next,
+                                      unsigned message, unsigned result,
+                                      unsigned error, const uint8_t seen[32])
+{
+    if (result == 0xffff)
+        return -EPROTO;
+    bool deferred = message == QMI_RESPOND_MEMORY && qmi->memory_deferred;
+    if (result && message != QMI_PHY_CAP && !(deferred && !error)) {
+        klog_event(KLOG_WARN, "SURFACE-WCN",
+                   "QMI request=0x%x failed result=%u error=%u\n", message, result, error);
+        return -EIO;
+    }
+    next->request = 0;
+    next->sent = false;
+    switch (message) {
+    case QMI_PHY_CAP:
+        if (result || !next->radios)
+            next->radios = 2;
+        next->phase = 1;
+        klog_event(KLOG_INFO, "SURFACE-WCN",
+                   "QMI PHY capability radios=%u board=0x%x\n", next->radios, next->board_id);
+        break;
+    case QMI_IND_REGISTER:
+        next->registered = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "QMI firmware indications registered\n");
+        break;
+    case QMI_RESPOND_MEMORY:
+        if (deferred) {
+            next->memory_requested = false;
+            next->memory_deferred = false;
+            next->memory_ready = false;
+            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI waiting for smaller firmware DMA allocations\n");
+        } else {
+            next->memory_replied = true;
+            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI firmware memory accepted\n");
+        }
+        break;
+    case QMI_HOST_CAP:
+        next->host_accepted = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "QMI host capabilities accepted\n");
+        break;
+    case QMI_TARGET_CAP:
+        if (!(seen[0x10 / 8] & (1U << (0x10 % 8))))
+            return -EPROTO;
+        /* Linux uses board 0xff if the optional board-info TLV is
+         * absent. The PCI-specific calibration still has to match. */
+        if (!(seen[0x11 / 8] & (1U << (0x11 % 8))))
+            next->board_id = QMI_BOARD_ID_DEFAULT;
+        next->target_ready = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "QMI target chip=%u family=%u board=%u SoC=0x%x\n",
+                   next->chip_id, next->chip_family, next->board_id, next->soc_id);
+        break;
+    case QMI_BDF_DOWNLOAD: {
+        size_t total = next->download_kind ? next->board_length : next->regdb_length;
+        next->download_offset += next->download_bytes;
+        next->download_segment++;
+        if (next->download_offset == total) {
+            next->download_offset = 0;
+            next->download_segment = 0;
+            next->download_kind++;
+        }
+        break;
+    }
+    case QMI_M3_INFO:
+        next->m3_accepted = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "QMI board/regdb download and M3 setup completed\n");
+        break;
+    case QMI_WLAN_INI:
+        next->ini_accepted = true;
+        break;
+    case QMI_WLAN_CONFIG:
+        next->config_accepted = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "QMI CE/service/shadow configuration accepted\n");
+        break;
+    case QMI_WLAN_MODE:
+        next->mode_accepted = true;
+        klog_event(KLOG_INFO, "SURFACE-WCN", "QMI firmware NORMAL mode accepted\n");
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
 int wcn7850_qmi_receive(struct wcn7850_qmi *qmi, const void *payload, size_t bytes)
 {
     const uint8_t *p = payload;
@@ -356,123 +482,17 @@ int wcn7850_qmi_receive(struct wcn7850_qmi *qmi, const void *payload, size_t byt
         if (length > bytes || (seen[tag / 8] & (1U << (tag % 8))))
             return -EPROTO;
         seen[tag / 8] |= 1U << (tag % 8);
-        if (type == 2 && tag == 2) {
-            if (length != 4)
-                return -EPROTO;
-            result = read16(p);
-            error = read16(p + 2);
-        } else if (type == 2 && message == QMI_PHY_CAP) {
-            if (tag == 0x10) {
-                if (length != 1 || !p[0] || p[0] > 2)
-                    return -EPROTO;
-                next.radios = p[0];
-            } else if (tag == 0x11) {
-                if (length != 4)
-                    return -EPROTO;
-                next.board_id = read32(p);
-            }
-        } else if (type == 2 && message == QMI_TARGET_CAP) {
-            if (tag == 0x10) {
-                if (length != 8)
-                    return -EPROTO;
-                next.chip_id = read32(p);
-                next.chip_family = read32(p + 4);
-            } else if (tag == 0x11) {
-                if (length != 4)
-                    return -EPROTO;
-                next.board_id = read32(p);
-            } else if (tag == 0x12) {
-                if (length != 4)
-                    return -EPROTO;
-                next.soc_id = read32(p);
-            } else if (tag == 0x1c) {
-                /* Linux's STATIC_ARRAY: four u64 address/size pairs, no
-                 * element-count prefix. Entry zero describes CMEM. */
-                if (length != sizeof(next.devmem))
-                    return -EPROTO;
-                for (unsigned i = 0; i < 4; i++) {
-                    uint64_t start = read64(p + i * 16), size = read64(p + i * 16 + 8);
-                    if (start + size < start)
-                        return -EPROTO;
-                    next.devmem[i].start = start;
-                    next.devmem[i].size = size;
-                }
-                next.devmem_valid = true;
-            }
-        } else if (type == 4 && message == QMI_REQUEST_MEMORY && tag == 1) {
-            if (qmi->memory_requested)
-                return -EBUSY;
-            int rc = decode_memory(p, length, &next);
-            if (rc)
-                return rc;
-        }
+        int rc = wcn7850_qmi_parse_tlv(qmi, &next, type, message, tag, p, length,
+                                       &result, &error);
+        if (rc)
+            return rc;
         p += length;
         bytes -= length;
     }
     if (type == 2) {
-        if (result == 0xffff)
-            return -EPROTO;
-        bool deferred = message == QMI_RESPOND_MEMORY && qmi->memory_deferred;
-        if (result && message != QMI_PHY_CAP && !(deferred && !error)) {
-            klog_event(KLOG_WARN, "SURFACE-WCN",
-                       "QMI request=0x%x failed result=%u error=%u\n", message, result, error);
-            return -EIO;
-        }
-        next.request = 0;
-        next.sent = false;
-        if (message == QMI_PHY_CAP) {
-            if (result || !next.radios)
-                next.radios = 2;
-            next.phase = 1;
-            klog_event(KLOG_INFO, "SURFACE-WCN",
-                       "QMI PHY capability radios=%u board=0x%x\n", next.radios, next.board_id);
-        } else if (message == QMI_IND_REGISTER) {
-            next.registered = true;
-            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI firmware indications registered\n");
-        } else if (message == QMI_RESPOND_MEMORY) {
-            if (deferred) {
-                next.memory_requested = false;
-                next.memory_deferred = false;
-                next.memory_ready = false;
-                klog_event(KLOG_INFO, "SURFACE-WCN", "QMI waiting for smaller firmware DMA allocations\n");
-            } else {
-                next.memory_replied = true;
-                klog_event(KLOG_INFO, "SURFACE-WCN", "QMI firmware memory accepted\n");
-            }
-        } else if (message == QMI_HOST_CAP) {
-            next.host_accepted = true;
-            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI host capabilities accepted\n");
-        } else if (message == QMI_TARGET_CAP) {
-            if (!(seen[0x10 / 8] & (1U << (0x10 % 8))))
-                return -EPROTO;
-            /* Linux uses board 0xff if the optional board-info TLV is
-             * absent. The PCI-specific calibration still has to match. */
-            if (!(seen[0x11 / 8] & (1U << (0x11 % 8))))
-                next.board_id = QMI_BOARD_ID_DEFAULT;
-            next.target_ready = true;
-            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI target chip=%u family=%u board=%u SoC=0x%x\n",
-                       next.chip_id, next.chip_family, next.board_id, next.soc_id);
-        } else if (message == QMI_BDF_DOWNLOAD) {
-            size_t total = next.download_kind ? next.board_length : next.regdb_length;
-            next.download_offset += next.download_bytes;
-            next.download_segment++;
-            if (next.download_offset == total) {
-                next.download_offset = 0;
-                next.download_segment = 0;
-                next.download_kind++;
-            }
-        } else if (message == QMI_M3_INFO) {
-            next.m3_accepted = true;
-            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI board/regdb download and M3 setup completed\n");
-        } else if (message == QMI_WLAN_INI) {
-            next.ini_accepted = true;
-        } else if (message == QMI_WLAN_CONFIG) {
-            next.config_accepted = true;
-            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI CE/service/shadow configuration accepted\n");
-        } else if (message == QMI_WLAN_MODE) {
-            next.mode_accepted = true;
-            klog_event(KLOG_INFO, "SURFACE-WCN", "QMI firmware NORMAL mode accepted\n");
-        }
+        int rc = wcn7850_qmi_apply_response(qmi, &next, message, result, error, seen);
+        if (rc)
+            return rc;
     } else if (message == QMI_REQUEST_MEMORY) {
         if (!next.memory_requested)
             return -EPROTO;

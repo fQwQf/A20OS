@@ -1389,16 +1389,8 @@ fn imported_partial_preallocation() {
 /// table to locate a copy for the fault injection, then use ordinary reads.
 #[test]
 fn multi_device_snapshots() {
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let mut members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let mut members = files_as_members(&files);
     assert_eq!(
         Volume::mount_members(&members[..1], true, b"").err(),
         Some(-19)
@@ -1744,16 +1736,8 @@ fn fallocate_and_snapshots() {
 
 #[test]
 fn online_device_add() {
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let members = files_as_members(&files);
     let [first, new] = members.as_slice() else {
         panic!("need source and blank disk")
     };
@@ -1811,16 +1795,8 @@ fn remove_used_device() {
     let remove = |v: &mut Volume, id, bc, index: &mut usize| {
         evacuate::a20_btrfs_remove_device(v, id, bc, index, &core::sync::atomic::AtomicU32::new(1))
     };
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let mut members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let mut members = files_as_members(&files);
     let mut v = Volume::mount_members(&members, true, b"").unwrap();
     let root = v.rootino;
     let mut ino = 0;
@@ -1990,16 +1966,8 @@ fn remove_used_device() {
 
 #[test]
 fn compact_device_removal() {
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let members = files_as_members(&files);
     let mut v = Volume::mount_members(&members[..1], true, b"").unwrap();
     let mut tx = Transaction::begin(&v).unwrap();
     tx.create_subvol(
@@ -2056,16 +2024,8 @@ unsafe extern "C" fn scrub_media(bc: *mut c_void, off: u64, out: *mut u8, n: usi
 /// mirrors, rotating parity and a checksummed metadata block with a bad header.
 #[test]
 fn scrub_snapshot_copies() {
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let members = files_as_members(&files);
     let snap = Volume::mount_members(&members, false, b"subvol=saved").unwrap();
     let ino = name::find(&snap.t.fs, snap.rootino, b"striped").unwrap().0;
     let addr = u64at(snap.t.fs.require(Key(ino, 108, 0), 53).unwrap(), 21) + 65536;
@@ -2229,95 +2189,170 @@ fn scrub_snapshot_copies() {
     files[0].write_all_at(&label, off).unwrap();
 }
 
-/// Run after multi_device_snapshots. Use a stripe that backs the readonly
-/// snapshot, so read-error and recovery checks exercise live user data.
-#[test]
-fn replace_snapshot_device() {
-    use core::sync::atomic::AtomicU32;
-    extern "C" fn now() -> u64 {
-        101
-    }
-    let paths: std::vec::Vec<_> =
-        env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap()).collect();
-    let target_path = env::var_os("BTRFS_TEST_TARGET").unwrap();
-    let open = |p: &std::path::Path| File::options().read(true).write(true).open(p).unwrap();
-    let files: std::vec::Vec<_> = paths.iter().map(|p| open(p)).collect();
-    let member = |f: &File| Member {
+fn open_env_member_files() -> std::vec::Vec<File> {
+    env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
+        .map(|p| File::options().read(true).write(true).open(p).unwrap())
+        .collect()
+}
+
+fn file_as_member(f: &File) -> Member {
+    Member {
         bc: f as *const File as *mut c_void,
         capacity: f.metadata().unwrap().len(),
+    }
+}
+
+fn files_as_members(files: &[File]) -> std::vec::Vec<Member> {
+    files.iter().map(file_as_member).collect()
+}
+
+fn make_temp_spare(tag: &str, len: u64) -> File {
+    let path = env::temp_dir().join(std::format!("{tag}-{}", std::process::id()));
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.set_len(len).unwrap();
+    file
+}
+
+fn verify_member_file(set: &[Member], opt: &[u8], name: &[u8], expected: &[u8]) {
+    let view = Volume::mount_members(set, false, opt).unwrap();
+    let ino = name::find(&view.t.fs, view.rootino, name).unwrap().0;
+    let mut data = std::vec![0; expected.len()];
+    assert_eq!(view.read_file(ino, 0, &mut data), Ok(expected.len()));
+    assert_eq!(data, expected);
+}
+
+fn verify_saved_ino(set: &[Member], ino: u64, expected: &[u8]) {
+    let snap = Volume::mount_members(set, false, b"subvol=saved").unwrap();
+    let mut data = std::vec![0; expected.len()];
+    assert_eq!(snap.read_file(ino, 0, &mut data), Ok(expected.len()));
+    assert_eq!(data, expected);
+}
+
+extern "C" fn replace_snapshot_now() -> u64 {
+    101
+}
+
+fn replace_device_run(
+    v: &mut Volume,
+    id: u64,
+    target: Member,
+    phase: u32,
+    started: u64,
+    now_fn: extern "C" fn() -> u64,
+) -> (i32, usize, i32) {
+    use core::sync::atomic::AtomicU32;
+    let counters = replace::Counters {
+        progress: AtomicU32::new(0),
+        write_errors: AtomicU32::new(0),
+        read_errors: AtomicU32::new(0),
     };
-    let mut members: std::vec::Vec<_> = files.iter().map(member).collect();
-    let target = open(std::path::Path::new(&target_path));
-    let spare = member(&target);
-    let snap = Volume::mount_members(&members, false, b"subvol=saved").unwrap();
-    let ino = name::find(&snap.t.fs, snap.rootino, b"striped").unwrap().0;
-    let expected: std::vec::Vec<_> = (0..(840 * 1024 + 197))
-        .map(|i| ((i * 73 + i / 251 + i / 65536) % 251) as u8)
-        .collect();
-    let check = |set: &[Member]| {
-        let snap = Volume::mount_members(set, false, b"subvol=saved").unwrap();
-        let mut data = std::vec![0;expected.len()];
-        assert_eq!(snap.read_file(ino, 0, &mut data), Ok(expected.len()));
-        assert_eq!(data, expected);
-    };
-    let logical = u64at(snap.t.fs.require(Key(ino, 108, 0), 53).unwrap(), 21);
-    let c = snap.d.mapping(logical, snap.d.sector).unwrap();
-    let (src, off, _) = c.location(&snap.d, logical, 0);
-    let has_parity = c.parity() != 0;
-    let single_copy = c.copies == 1 && !has_parity;
-    let id = snap.d.members[src].id();
-    let identity = snap.d.members[src].item;
-    let run = |v: &mut Volume, target: Member, phase: u32| {
-        let counters = replace::Counters {
-            progress: AtomicU32::new(0),
-            write_errors: AtomicU32::new(0),
-            read_errors: AtomicU32::new(0),
-        };
-        let mut index = 0;
-        let mut keep = 0;
-        let rc = replace::a20_btrfs_replace_device(
-            v,
-            id,
-            core::ptr::null_mut(),
-            &target,
-            true,
-            &AtomicU32::new(phase),
-            &counters,
-            100,
-            now,
-            &mut index,
-            &mut keep,
-        );
-        (rc, index, keep)
-    };
-    let mut ro = snap;
-    assert_eq!(run(&mut ro, spare, 5).0, -30);
-    drop(ro);
-    let mut v = Volume::mount_members(&members, true, b"").unwrap();
-    assert_eq!(run(&mut v, members[src], 5).0, -16);
-    assert_eq!(
-        run(
-            &mut v,
-            Member {
-                capacity: u64at(&identity, 8) - 1,
-                ..spare
-            },
-            5
-        )
-        .0,
-        -28
+    let (mut index, mut keep) = (usize::MAX, 0);
+    let rc = replace::a20_btrfs_replace_device(
+        v,
+        id,
+        core::ptr::null_mut(),
+        &target,
+        true,
+        &AtomicU32::new(phase),
+        &counters,
+        started,
+        now_fn,
+        &mut index,
+        &mut keep,
     );
-    // Linux can suspend a native replacement and leave its target detached.
-    // Check both Linux states, an absent target and errors on either side
-    // of the identity switch. Keep the original members for the tests below.
+    (rc, index, keep)
+}
+
+fn replace_snapshot_run(v: &mut Volume, id: u64, target: Member, phase: u32) -> (i32, usize, i32) {
+    replace_device_run(v, id, target, phase, 100, replace_snapshot_now)
+}
+
+fn verify_suspended_linux_target(
+    v: &mut Volume,
+    members: &[Member],
+    src: usize,
+    spare: Member,
+    target: &File,
+    off: u64,
+    has_parity: bool,
+    ino: u64,
+    expected: &[u8],
+) {
+    let mut linux_target = Device { io: spare, ..v.d.members[src] };
+    put64(&mut linux_target.item, 0, 0);
+    linux_target.item[66..82].fill(0x79);
+    let mut sb = Bytes::from_slice(&v.d.sb).unwrap();
+    let mut all = members.to_vec();
+    all.insert(0, spare);
+    let write_label = |dev: &Device, sb: &mut [u8]| {
+        for offset in MIRRORS.into_iter().filter(|&o| o + 4096 <= dev.size()) {
+            v.d.write_member_super(dev, sb, offset).unwrap();
+        }
+    };
+    let mut foreign = linux_target;
+    foreign.item[82] ^= 0xff;
+    sb[32] ^= 0xff;
+    write_label(&foreign, &mut sb);
+    assert_eq!(Volume::mount_members(&all, true, b"").err(), Some(-22));
+    sb[32] ^= 0xff;
+    write_label(&linux_target, &mut sb);
+    let before = u64at(&v.d.sb, 72);
+    assert_eq!(Volume::mount_members(&all, false, b"").unwrap().replacement.state, 4);
+    target.write_all_at(&[expected[0] ^ 255], off).unwrap();
+    let write_at = if has_parity { off / STRIPE_LEN * STRIPE_LEN } else { off };
+    FAIL_WRITE_AT.store(write_at, Ordering::Relaxed);
+    assert_eq!(Volume::mount_members(&all, true, b"").err(), Some(EIO));
+    assert_eq!(FAIL_WRITE_AT.load(Ordering::Relaxed), u64::MAX);
+    assert_eq!(Volume::mount_members(&all, false, b"").unwrap().replacement.state, 4);
+    verify_saved_ino(members, ino, expected);
+    FAIL_MEMBER_SUPER.store(spare.bc.cast(), Ordering::Relaxed);
+    assert_eq!(Volume::mount_members(&all, true, b"").err(), Some(EIO));
+    verify_saved_ino(members, ino, expected);
+    assert_eq!(u64at(&Volume::mount_members(&all, false, b"").unwrap().d.sb, 72), before);
+    FAIL_MEMBER_SUPER.store(members[src].bc.cast(), Ordering::Relaxed);
+    assert_eq!(
+        Volume::mount_devices_at(&all, true, true, b"", Some(replace_snapshot_now)).err(),
+        Some(EIO)
+    );
+    let mut recovered = members.to_vec();
+    recovered[src] = spare;
+    verify_saved_ino(&recovered, ino, expected);
+    let finished = Volume::mount_members(&recovered, false, b"").unwrap().replacement;
+    assert_eq!(
+        (finished.state, finished.started, finished.stopped, finished.write_errors),
+        (2, 93, 101, 5)
+    );
+    verify_saved_ino(members, ino, expected);
+    spare.clear_copy_headers().unwrap();
+}
+
+fn verify_suspended_linux_replace(
+    v: &mut Volume,
+    members: &[Member],
+    src: usize,
+    id: u64,
+    identity: &[u8],
+    spare: Member,
+    target: &File,
+    off: u64,
+    has_parity: bool,
+    ino: u64,
+    expected: &[u8],
+) {
     for state in [1, 4] {
         let key = Key(0, 250, 0);
-        let mut tx = Transaction::begin_with_fs(&v, false).unwrap();
+        let mut tx = Transaction::begin_with_fs(v, false).unwrap();
         tx.load_device_trees().unwrap();
         let tree = &mut tx.devices.as_mut().unwrap().1;
         let mut item = Bytes::zeros(72).unwrap();
         put64(&mut item, 0, id);
-        let end = u64at(&identity, 8);
+        let end = u64at(identity, 8);
         let cursor = if state == 1 { end / 2 } else { end };
         put64(&mut item, 8, cursor);
         put64(&mut item, 16, cursor);
@@ -2327,216 +2362,225 @@ fn replace_snapshot_device() {
         put64(&mut item, 56, 5);
         let previous = tree.pos(key).is_ok().then(|| tree.take(key).unwrap());
         tree.add(key, item).unwrap();
-        tx.commit(&mut v).unwrap();
-        assert_eq!(Volume::mount_members(&members, true, b"").err(), Some(-19));
-        let ro = Volume::mount_members(&members, false, b"").unwrap();
+        tx.commit(v).unwrap();
+        assert_eq!(Volume::mount_members(members, true, b"").err(), Some(-19));
+        let ro = Volume::mount_members(members, false, b"").unwrap();
         assert_eq!(
             (ro.replacement.state, ro.replacement.progress),
             (state, if state == 1 { 500 } else { 999 })
         );
         drop(ro);
         if state == 1 {
-            let mut suspended = Volume::mount_members(&members, true, b"degraded").unwrap();
-            assert_eq!(
-                (suspended.replacement.state, suspended.replacement.progress),
-                (4, 0)
-            );
+            let mut suspended = Volume::mount_members(members, true, b"degraded").unwrap();
+            assert_eq!((suspended.replacement.state, suspended.replacement.progress), (4, 0));
             let device_tree = load_root(&mut suspended.d, &suspended.t.root, 4).unwrap();
             let item = device_tree.require(key, 72).unwrap();
             assert_eq!((u64at(item, 8), u64at(item, 16)), (0, 0));
-            assert_eq!(run(&mut suspended, spare, 5).0, -16);
+            assert_eq!(replace_snapshot_run(&mut suspended, id, spare, 5).0, -16);
             assert_eq!(replace::a20_btrfs_cancel_suspended(&mut suspended, 100), 0);
             drop(suspended);
-            v = Volume::mount_members(&members, true, b"").unwrap();
+            *v = Volume::mount_members(members, true, b"").unwrap();
             assert_eq!((v.replacement.state, v.replacement.write_errors), (3, 5));
         } else {
-            let mut linux_target = Device {
-                io: spare,
-                ..v.d.members[src]
-            };
-            put64(&mut linux_target.item, 0, 0);
-            linux_target.item[66..82].fill(0x79);
-            let mut sb = Bytes::from_slice(&v.d.sb).unwrap();
-            let mut all = members.clone();
-            all.insert(0, spare);
-            let write_label = |dev: &Device, sb: &mut [u8]| {
-                for offset in MIRRORS.into_iter().filter(|&o| o + 4096 <= dev.size()) {
-                    v.d.write_member_super(dev, sb, offset).unwrap();
-                }
-            };
-            let mut foreign = linux_target;
-            foreign.item[82] ^= 0xff;
-            sb[32] ^= 0xff;
-            write_label(&foreign, &mut sb);
-            assert_eq!(Volume::mount_members(&all, true, b"").err(), Some(-22));
-            sb[32] ^= 0xff;
-            write_label(&linux_target, &mut sb);
-            let before = u64at(&v.d.sb, 72);
-            assert_eq!(
-                Volume::mount_members(&all, false, b"")
-                    .unwrap()
-                    .replacement
-                    .state,
-                4
+            verify_suspended_linux_target(
+                v, members, src, spare, target, off, has_parity, ino, expected,
             );
-            // Even a sector before the recorded cursor must be checked. A
-            // failed recopy leaves both the source and devid-zero label usable.
-            target.write_all_at(&[expected[0] ^ 255], off).unwrap();
-            let write_at = if has_parity {
-                off / STRIPE_LEN * STRIPE_LEN
-            } else {
-                off
-            };
-            FAIL_WRITE_AT.store(write_at, Ordering::Relaxed);
-            assert_eq!(Volume::mount_members(&all, true, b"").err(), Some(EIO));
-            assert_eq!(FAIL_WRITE_AT.load(Ordering::Relaxed), u64::MAX);
-            assert_eq!(
-                Volume::mount_members(&all, false, b"")
-                    .unwrap()
-                    .replacement
-                    .state,
-                4
-            );
-            check(&members);
-            FAIL_MEMBER_SUPER.store(spare.bc.cast(), Ordering::Relaxed);
-            assert_eq!(Volume::mount_members(&all, true, b"").err(), Some(EIO));
-            check(&members);
-            assert_eq!(
-                u64at(&Volume::mount_members(&all, false, b"").unwrap().d.sb, 72),
-                before
-            );
-            FAIL_MEMBER_SUPER.store(members[src].bc.cast(), Ordering::Relaxed);
-            assert_eq!(
-                Volume::mount_devices_at(&all, true, true, b"", Some(now)).err(),
-                Some(EIO)
-            );
-            let mut recovered = members.clone();
-            recovered[src] = spare;
-            check(&recovered);
-            let finished = Volume::mount_members(&recovered, false, b"")
-                .unwrap()
-                .replacement;
-            assert_eq!(
-                (
-                    finished.state,
-                    finished.started,
-                    finished.stopped,
-                    finished.write_errors
-                ),
-                (2, 93, 101, 5)
-            );
-            check(&members);
-            spare.clear_copy_headers().unwrap();
         }
-        let mut tx = Transaction::begin_with_fs(&v, false).unwrap();
+        let mut tx = Transaction::begin_with_fs(v, false).unwrap();
         tx.load_device_trees().unwrap();
         let tree = &mut tx.devices.as_mut().unwrap().1;
         tree.take(key).unwrap();
         if let Some(previous) = previous {
             tree.add(key, previous).unwrap();
         }
-        tx.commit(&mut v).unwrap();
+        tx.commit(v).unwrap();
     }
-    // A copied source label must not be mistaken for a prepared add target.
+}
+
+/// Run after multi_device_snapshots. Use a stripe that backs the readonly
+/// snapshot, so read-error and recovery checks exercise live user data.
+#[test]
+fn replace_snapshot_device() {
+    let files = open_env_member_files();
+    let mut members = files_as_members(&files);
+    let target = File::options()
+        .read(true)
+        .write(true)
+        .open(env::var_os("BTRFS_TEST_TARGET").unwrap())
+        .unwrap();
+    let spare = file_as_member(&target);
+    let snap = Volume::mount_members(&members, false, b"subvol=saved").unwrap();
+    let ino = name::find(&snap.t.fs, snap.rootino, b"striped").unwrap().0;
+    let expected: std::vec::Vec<_> = (0..(840 * 1024 + 197))
+        .map(|i| ((i * 73 + i / 251 + i / 65536) % 251) as u8)
+        .collect();
+    let logical = u64at(snap.t.fs.require(Key(ino, 108, 0), 53).unwrap(), 21);
+    let c = snap.d.mapping(logical, snap.d.sector).unwrap();
+    let (src, off, _) = c.location(&snap.d, logical, 0);
+    let has_parity = c.parity() != 0;
+    let single_copy = c.copies == 1 && !has_parity;
+    let id = snap.d.members[src].id();
+    let identity = snap.d.members[src].item;
+    let mut ro = snap;
+    assert_eq!(replace_snapshot_run(&mut ro, id, spare, 5).0, -30);
+    drop(ro);
+    let mut v = Volume::mount_members(&members, true, b"").unwrap();
+    assert_eq!(replace_snapshot_run(&mut v, id, members[src], 5).0, -16);
+    assert_eq!(
+        replace_snapshot_run(&mut v, id, Member { capacity: u64at(&identity, 8) - 1, ..spare }, 5).0,
+        -28
+    );
+    verify_suspended_linux_replace(
+        &mut v, &members, src, id, &identity, spare, &target, off, has_parity, ino, &expected,
+    );
     let mut label = [0; 4096];
     files[src].read_exact_at(&mut label, MIRRORS[0]).unwrap();
     target.write_all_at(&label, MIRRORS[0]).unwrap();
-    assert_eq!(run(&mut v, spare, 5).0, -17);
+    assert_eq!(replace_snapshot_run(&mut v, id, spare, 5).0, -17);
     target.write_all_at(&[0; 4096], MIRRORS[0]).unwrap();
-    assert_eq!(run(&mut v, spare, 2).0, -125);
+    assert_eq!(replace_snapshot_run(&mut v, id, spare, 2).0, -125);
     drop(v);
     let mut v = Volume::mount_members(&members, true, b"").unwrap();
     assert_eq!(
         v.replacement,
-        replace::Status {
-            state: 3,
-            progress: 0,
-            started: 100,
-            stopped: 101,
-            ..Default::default()
-        }
+        replace::Status { state: 3, progress: 0, started: 100, stopped: 101, ..Default::default() }
     );
     let mut replacement_set = members.clone();
     replacement_set[src] = spare;
-    // Fail before the candidate becomes discoverable, then at source retirement.
     for failure in [spare, members[src]] {
         FAIL_MEMBER_SUPER.store(failure.bc.cast(), Ordering::Relaxed);
-        assert_eq!(run(&mut v, spare, 5), (EIO, usize::MAX, 1));
+        assert_eq!(replace_snapshot_run(&mut v, id, spare, 5), (EIO, usize::MAX, 1));
         assert!(v.failed);
-        check(&members);
+        verify_saved_ino(&members, ino, &expected);
         if failure.bc == members[src].bc {
-            check(&replacement_set);
-            for off in MIRRORS
-                .into_iter()
-                .filter(|&off| off + 4096 <= spare.capacity)
-            {
+            verify_saved_ino(&replacement_set, ino, &expected);
+            for off in MIRRORS.into_iter().filter(|&off| off + 4096 <= spare.capacity) {
                 target.write_all_at(&[0; 4096], off).unwrap();
             }
         }
         v = Volume::mount_members(&members, true, b"").unwrap();
     }
-    // Fail publishing the new generation after retiring the old identity.
     FAIL_MEMBER_GENERATION.store(u64at(&v.d.sb, 72) + 1, Ordering::Relaxed);
     FAIL_MEMBER_SUPER.store(spare.bc.cast(), Ordering::Relaxed);
-    assert_eq!(run(&mut v, spare, 5), (EIO, usize::MAX, 1));
+    assert_eq!(replace_snapshot_run(&mut v, id, spare, 5), (EIO, usize::MAX, 1));
     FAIL_MEMBER_GENERATION.store(0, Ordering::Relaxed);
     assert!(Volume::mount_members(&members, false, b"").is_err());
-    check(&replacement_set);
-    // Replace back onto the retired original, including a corrupt source sector.
+    verify_saved_ino(&replacement_set, ino, &expected);
     let retired = members[src];
     members = replacement_set;
     v = Volume::mount_members(&members, true, b"").unwrap();
     target.write_all_at(&[expected[0] ^ 255], off).unwrap();
     if single_copy {
-        assert_eq!(run(&mut v, retired, 5), (EIO, usize::MAX, 0));
+        assert_eq!(replace_snapshot_run(&mut v, id, retired, 5), (EIO, usize::MAX, 0));
         assert_eq!(v.replacement.read_errors, 1);
         target.write_all_at(&expected[..1], off).unwrap();
     }
-    assert_eq!(run(&mut v, retired, 5), (0, src, 0));
+    assert_eq!(replace_snapshot_run(&mut v, id, retired, 5), (0, src, 0));
     members[src] = retired;
     assert_eq!(&v.d.members[src].item[66..82], &identity[66..82]);
     assert_eq!(v.d.members[src].size(), u64at(&identity, 8));
-    assert_eq!(
-        v.replacement,
-        replace::Status {
-            state: 2,
-            progress: 1000,
-            started: 100,
-            stopped: 101,
-            ..Default::default()
-        }
-    );
+    let done = replace::Status {
+        state: 2, progress: 1000, started: 100, stopped: 101, ..Default::default()
+    };
+    assert_eq!(v.replacement, done);
     drop(v);
     members.reverse();
-    check(&members);
+    verify_saved_ino(&members, ino, &expected);
     let v = Volume::mount_members(&members, true, b"").unwrap();
-    assert_eq!(
-        v.replacement,
-        replace::Status {
-            state: 2,
-            progress: 1000,
-            started: 100,
-            stopped: 101,
-            ..Default::default()
-        }
-    );
+    assert_eq!(v.replacement, done);
     let mut bytes = [0; 17];
     assert_eq!(v.read_file(ino, 65530, &mut bytes), Ok(17));
     assert_eq!(&bytes, b"changed on source");
 }
 
+fn verify_degraded_rebuild_and_growth(
+    members: &[Member],
+    remaining: &[Member],
+    absent: usize,
+    devid: u64,
+    ino: u64,
+    expected: &[u8],
+) {
+    let check = |v: &Volume| {
+        let mut got = std::vec![0; expected.len()];
+        assert_eq!(v.read_file(ino, 0, &mut got), Ok(got.len()));
+        assert_eq!(got, expected);
+    };
+    // Lose the replacement's prepared super, then lose its new generation
+    // after the survivors have published. Never require the absent source.
+    let target = make_temp_spare("a20-btrfs-rebuild", members[absent].capacity);
+    let spare = file_as_member(&target);
+    let mut repaired = remaining.to_vec();
+    repaired.push(spare);
+    extern "C" fn clock() -> u64 {
+        100
+    }
+    for publish_new in [false, true] {
+        let mut v = Volume::mount_members(remaining, true, b"degraded").unwrap();
+        let generation = if publish_new { u64at(&v.d.sb, 72) + 1 } else { 0 };
+        FAIL_MEMBER_GENERATION.store(generation, Ordering::Relaxed);
+        FAIL_MEMBER_SUPER.store(spare.bc.cast(), Ordering::Relaxed);
+        let (rc, index, keep) = replace_device_run(&mut v, devid, spare, 5, 99, clock);
+        assert_eq!((rc, index, keep, v.failed), (EIO, usize::MAX, 1, true));
+        FAIL_MEMBER_GENERATION.store(0, Ordering::Relaxed);
+        check(&Volume::mount_members(remaining, false, b"degraded").unwrap());
+        if publish_new {
+            check(&Volume::mount_members(&repaired, true, b"").unwrap());
+        }
+    }
+    check(&Volume::mount_members(members, true, b"").unwrap());
+    // Force growth even if existing block groups still have room. New groups
+    // must use available devices and encode their actual profile in both trees.
+    let mut v = Volume::mount_members(remaining, true, b"degraded").unwrap();
+    let mut tx = Transaction::begin(&v).unwrap();
+    while tx.alloc.reserve(&tx.disk, 65536, 1).is_ok() {}
+    let first_new = tx.disk.chunks.last().unwrap().start + tx.disk.chunks.last().unwrap().len;
+    for kind in [1, 4, 2] {
+        let before = tx.disk.chunks.len();
+        tx.grow_chunk(kind, 65536)
+            .unwrap_or_else(|err| panic!("growth kind {kind}, err {err}"));
+        let new = &tx.disk.chunks[before];
+        assert!(new.stripes(&tx.disk).iter().all(|s| tx.disk.members[s.dev].present()));
+        let group = tx
+            .trees
+            .groups
+            .as_ref()
+            .unwrap_or(&tx.trees.ext)
+            .require(Key(new.start, 192, new.len), 24)
+            .unwrap();
+        assert_eq!(u64at(group, 16), new.flags);
+        if remaining.len() == 1 {
+            assert_eq!(new.flags & !7, 0);
+        }
+    }
+    // Appending requires a new allocation even when existing NODATACOW
+    // sectors can be overwritten in place.
+    let append_at = expected.len() as u64;
+    tx.change_file(&v, ino, append_at, Some(expected), 13).unwrap();
+    tx.commit(&mut v).unwrap();
+    let extent = u64at(v.t.fs.require(Key(ino, 108, append_at), 53).unwrap(), 21);
+    assert!(extent >= first_new);
+    let mut appended = std::vec![0; expected.len()];
+    assert_eq!(v.read_file(ino, append_at, &mut appended), Ok(expected.len()));
+    assert_eq!(appended, expected);
+    let usage = check_space_info(&mut v);
+    if remaining.len() == 1 {
+        assert!(
+            usage.iter().any(|r| r.0 == 1 && r.2 >= expected.len() as u64)
+                && usage.iter().any(|r| r.0 == 17)
+        );
+    }
+    assert_eq!(
+        check_space_info(&mut Volume::mount_members(remaining, false, b"degraded").unwrap()),
+        usage
+    );
+    check(&Volume::mount_members(members, true, b"").unwrap());
+}
+
 #[test]
 fn degraded_members() {
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let members = files_as_members(&files);
     let mut v = Volume::mount_members(&members, true, b"").unwrap();
     for mask in 1..(1usize << members.len()) - 1 {
         let remaining: std::vec::Vec<_> = members
@@ -2546,58 +2590,26 @@ fn degraded_members() {
             .collect();
         let readable = v.d.chunks.iter().all(|c| {
             if c.parity() != 0 {
-                return c
-                    .stripes(&v.d)
-                    .iter()
-                    .filter(|s| mask & (1 << s.dev) == 0)
-                    .count()
+                return c.stripes(&v.d).iter().filter(|s| mask & (1 << s.dev) == 0).count()
                     <= c.parity();
             }
             c.stripes(&v.d)
                 .chunks_exact(c.copies)
                 .all(|group| group.iter().any(|s| mask & (1 << s.dev) != 0))
         });
-        assert_eq!(
-            Volume::mount_members(&remaining, true, b"degraded").is_ok(),
-            readable,
-            "mask {mask}"
-        );
-        assert_eq!(
-            Volume::mount_members(&remaining, false, b"degraded").is_ok(),
-            readable,
-            "mask {mask}"
-        );
+        assert_eq!(Volume::mount_members(&remaining, true, b"degraded").is_ok(), readable, "mask {mask}");
+        assert_eq!(Volume::mount_members(&remaining, false, b"degraded").is_ok(), readable, "mask {mask}");
     }
-    if !v
-        .d
-        .chunks
-        .iter()
-        .any(|c| c.flags & 1 != 0 && matches!(c.flags & !7, 16 | 64 | 512 | 1024))
-    {
+    if !v.d.chunks.iter().any(|c| c.flags & 1 != 0 && matches!(c.flags & !7, 16 | 64 | 512 | 1024)) {
         return;
     }
     let root = v.rootino;
     let mut ino = 0;
     assert_eq!(
-        unsafe {
-            a20_btrfs_create(
-                &mut v,
-                root,
-                b"unchecked".as_ptr(),
-                9,
-                0o100644,
-                0,
-                0,
-                10,
-                &mut ino,
-            )
-        },
+        unsafe { a20_btrfs_create(&mut v, root, b"unchecked".as_ptr(), 9, 0o100644, 0, 0, 10, &mut ino) },
         0
     );
-    assert_eq!(
-        metadata::a20_btrfs_file_flags(&mut v, ino, &mut 0x800000, 1, 1, 11),
-        0
-    );
+    assert_eq!(metadata::a20_btrfs_file_flags(&mut v, ino, &mut 0x800000, 1, 1, 11), 0);
     let data: std::vec::Vec<_> = (0..196608).map(|i| (i % 251) as u8).collect();
     let write = |v: &mut Volume, bytes: &[u8]| {
         let mut tx = Transaction::begin(v).unwrap();
@@ -2606,10 +2618,7 @@ fn degraded_members() {
     };
     write(&mut v, &data);
     let logical = u64at(v.t.fs.require(Key(ino, 108, 0), 53).unwrap(), 21);
-    let (absent, _, _) =
-        v.d.mapping(logical, 4096)
-            .unwrap()
-            .location(&v.d, logical, 0);
+    let (absent, _, _) = v.d.mapping(logical, 4096).unwrap().location(&v.d, logical, 0);
     let devid = v.d.members[absent].id();
     let remaining: std::vec::Vec<_> = members
         .iter()
@@ -2622,11 +2631,7 @@ fn degraded_members() {
     let expected: std::vec::Vec<_> = data.iter().map(|x| !x).collect();
     write(&mut v, &expected);
     let logical = u64at(v.t.fs.require(Key(ino, 108, 0), 53).unwrap(), 21);
-    assert!(
-        file::sector_sum(&v.t.cs, logical, v.d.sector as u64, v.d.csum.size())
-            .unwrap()
-            .is_none()
-    );
+    assert!(file::sector_sum(&v.t.cs, logical, v.d.sector as u64, v.d.csum.size()).unwrap().is_none());
     let c = v.d.mapping(logical, data.len()).unwrap();
     let (relative, off) = (0..data.len())
         .step_by(v.d.sector)
@@ -2639,7 +2644,7 @@ fn degraded_members() {
         .unwrap();
     files[absent].write_all_at(&[0x33; 4096], off).unwrap();
     let check = |v: &Volume| {
-        let mut got = std::vec![0;expected.len()];
+        let mut got = std::vec![0; expected.len()];
         assert_eq!(v.read_file(ino, 0, &mut got), Ok(got.len()));
         assert_eq!(got, expected);
     };
@@ -2657,131 +2662,15 @@ fn degraded_members() {
     files[absent].read_exact_at(&mut raw, off).unwrap();
     assert_eq!(raw[..], expected[relative..relative + 4096]);
     drop(rebuilt);
-    // Lose the replacement's prepared super, then lose its new generation
-    // after the survivors have published. Never require the absent source.
-    let scratch = env::temp_dir().join(std::format!("a20-btrfs-rebuild-{}", std::process::id()));
-    let target = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&scratch)
-        .unwrap();
-    std::fs::remove_file(&scratch).unwrap();
-    target.set_len(members[absent].capacity).unwrap();
-    let spare = Member {
-        bc: &target as *const File as *mut c_void,
-        capacity: members[absent].capacity,
-    };
-    let mut repaired = remaining.clone();
-    repaired.push(spare);
-    extern "C" fn clock() -> u64 {
-        100
-    }
-    for publish_new in [false, true] {
-        use core::sync::atomic::AtomicU32;
-        v = Volume::mount_members(&remaining, true, b"degraded").unwrap();
-        let generation = if publish_new {
-            u64at(&v.d.sb, 72) + 1
-        } else {
-            0
-        };
-        FAIL_MEMBER_GENERATION.store(generation, Ordering::Relaxed);
-        FAIL_MEMBER_SUPER.store(spare.bc.cast(), Ordering::Relaxed);
-        let counters = replace::Counters {
-            progress: AtomicU32::new(0),
-            write_errors: AtomicU32::new(0),
-            read_errors: AtomicU32::new(0),
-        };
-        let mut index = 0;
-        let mut keep = 0;
-        let rc = replace::a20_btrfs_replace_device(
-            &mut v,
-            devid,
-            core::ptr::null_mut(),
-            &spare,
-            true,
-            &AtomicU32::new(5),
-            &counters,
-            99,
-            clock,
-            &mut index,
-            &mut keep,
-        );
-        assert_eq!((rc, index, keep, v.failed), (EIO, usize::MAX, 1, true));
-        FAIL_MEMBER_GENERATION.store(0, Ordering::Relaxed);
-        check(&Volume::mount_members(&remaining, false, b"degraded").unwrap());
-        if publish_new {
-            check(&Volume::mount_members(&repaired, true, b"").unwrap());
-        }
-    }
-    check(&Volume::mount_members(&members, true, b"").unwrap());
-    // Force growth even if existing block groups still have room. New groups
-    // must use available devices and encode their actual profile in both trees.
-    v = Volume::mount_members(&remaining, true, b"degraded").unwrap();
-    let mut tx = Transaction::begin(&v).unwrap();
-    while tx.alloc.reserve(&tx.disk, 65536, 1).is_ok() {}
-    let first_new = tx.disk.chunks.last().unwrap().start + tx.disk.chunks.last().unwrap().len;
-    for kind in [1, 4, 2] {
-        let before = tx.disk.chunks.len();
-        tx.grow_chunk(kind, 65536)
-            .unwrap_or_else(|err| panic!("growth kind {kind}, err {err}"));
-        let new = &tx.disk.chunks[before];
-        assert!(new
-            .stripes(&tx.disk)
-            .iter()
-            .all(|s| tx.disk.members[s.dev].present()));
-        let group = tx
-            .trees
-            .groups
-            .as_ref()
-            .unwrap_or(&tx.trees.ext)
-            .require(Key(new.start, 192, new.len), 24)
-            .unwrap();
-        assert_eq!(u64at(group, 16), new.flags);
-        if remaining.len() == 1 {
-            assert_eq!(new.flags & !7, 0);
-        }
-    }
-    // Appending requires a new allocation even when existing NODATACOW
-    // sectors can be overwritten in place.
-    let append_at = expected.len() as u64;
-    tx.change_file(&v, ino, append_at, Some(&expected), 13).unwrap();
-    tx.commit(&mut v).unwrap();
-    let extent = u64at(v.t.fs.require(Key(ino, 108, append_at), 53).unwrap(), 21);
-    assert!(extent >= first_new);
-    let mut appended = std::vec![0; expected.len()];
-    assert_eq!(v.read_file(ino, append_at, &mut appended), Ok(expected.len()));
-    assert_eq!(appended, expected);
-    let usage = check_space_info(&mut v);
-    if remaining.len() == 1 {
-        assert!(
-            usage
-                .iter()
-                .any(|r| r.0 == 1 && r.2 >= expected.len() as u64)
-                && usage.iter().any(|r| r.0 == 17)
-        );
-    }
-    assert_eq!(
-        check_space_info(&mut Volume::mount_members(&remaining, false, b"degraded").unwrap()),
-        usage
-    );
-    check(&Volume::mount_members(&members, true, b"").unwrap());
+    verify_degraded_rebuild_and_growth(&members, &remaining, absent, devid, ino, &expected);
 }
 
 #[test]
 fn balance_snapshot_profiles() {
     use balance::{Args, Filter};
     use core::sync::atomic::AtomicU32;
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
+    let files = open_env_member_files();
+    let members = files_as_members(&files);
     let open = |opts: &[u8]| Volume::mount_members(&members, true, opts).unwrap();
     let run = |v: &mut Volume, mut args: Args| {
         balance::start(v, args)?;
@@ -2804,15 +2693,7 @@ fn balance_snapshot_profiles() {
     let original: std::vec::Vec<_> = (0..840 * 1024 + 197)
         .map(|i| ((i * 73 + i / 251 + i / 65536) % 251) as u8)
         .collect();
-    let verify = |set: &[Member], opts: &[u8]| {
-        let snapshot = Volume::mount_members(set, false, opts).unwrap();
-        let ino = name::find(&snapshot.t.fs, snapshot.rootino, b"striped")
-            .unwrap()
-            .0;
-        let mut data = std::vec![0;original.len()];
-        assert_eq!(snapshot.read_file(ino, 0, &mut data), Ok(original.len()));
-        assert_eq!(data, original);
-    };
+    let verify = |set: &[Member], opts: &[u8]| verify_member_file(set, opts, b"striped", &original);
     if env::var("BTRFS_BALANCE_PROFILE").as_deref() == Ok("raid1") {
         // Place two extents on opposite sides of a large unused interval.
         // Temporary allocator reservations vanish when the transaction ends.
@@ -2997,85 +2878,43 @@ fn balance_disk_formats() {
     assert!(name::find(&saved.t.fs, saved.rootino, b"data").is_ok());
 }
 
-#[test]
-fn parity_member_recovery() {
-    use core::sync::atomic::AtomicU32;
-    let files: std::vec::Vec<_> = env::split_paths(&env::var_os("BTRFS_TEST_MEMBERS").unwrap())
-        .map(|p| File::options().read(true).write(true).open(p).unwrap())
-        .collect();
-    let members: std::vec::Vec<_> = files
-        .iter()
-        .map(|f| Member {
-            bc: f as *const File as *mut c_void,
-            capacity: f.metadata().unwrap().len(),
-        })
-        .collect();
-    let mut v = Volume::mount_members(&members, true, b"").unwrap();
-    let p =
-        v.d.chunks
-            .iter()
-            .find(|c| c.flags & 1 != 0)
-            .unwrap()
-            .parity();
-    assert!(p == 1 || p == 2);
-    let original: std::vec::Vec<_> = (0..840 * 1024 + 197)
-        .map(|i| ((i * 73 + i / 251 + i / 65536) % 251) as u8)
-        .collect();
-    let check = |set: &[Member], opt: &[u8], name: &[u8], expected: &[u8]| {
-        let view = Volume::mount_members(set, false, opt).unwrap();
-        let ino = name::find(&view.t.fs, view.rootino, name).unwrap().0;
-        let mut data = std::vec![0;expected.len()];
-        assert_eq!(view.read_file(ino, 0, &mut data), Ok(expected.len()));
-        assert_eq!(data, expected);
-    };
-    let each = |name: &[u8], opt: &[u8], expected: &[u8]| {
-        for lost in 1usize..1 << members.len() {
-            if lost.count_ones() as usize > p {
-                continue;
-            }
-            let set: std::vec::Vec<_> = members
-                .iter()
-                .enumerate()
-                .filter_map(|(i, m)| (lost & (1 << i) == 0).then_some(*m))
-                .collect();
-            check(&set, opt, name, expected);
+fn verify_parity_subsets(
+    members: &[Member],
+    p: usize,
+    name: &[u8],
+    opt: &[u8],
+    expected: &[u8],
+) {
+    for lost in 1usize..1 << members.len() {
+        if lost.count_ones() as usize > p {
+            continue;
         }
-    };
-    let root = v.rootino;
-    let ino = name::find(&v.t.fs, root, b"striped").unwrap().0;
-    let mut tx = Transaction::begin(&v).unwrap();
-    // Stop after the new data reaches a member and before its P reaches the
-    // next. Every old-generation sector must still be reconstructible.
-    FAIL_WRITE_NUMBER.store(2, Ordering::Relaxed);
-    assert_eq!(
-        tx.change_file(&v, ino, 65536, Some(&[0x19; 4096]), 7),
-        Err(EIO)
-    );
-    drop(tx);
-    each(b"striped", b"degraded,subvol=saved", &original);
-    let mut live = original.clone();
-    live[65530..65547].copy_from_slice(b"changed on source");
-    each(b"striped", b"degraded", &live);
-    let snap = Volume::mount_members(&members, false, b"subvol=saved").unwrap();
+        let set: std::vec::Vec<_> = members
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (lost & (1 << i) == 0).then_some(*m))
+            .collect();
+        verify_member_file(&set, opt, name, expected);
+    }
+}
+
+fn verify_parity_silent_damage(
+    files: &[File],
+    members: &[Member],
+    p: usize,
+    ino: u64,
+    original: &[u8],
+) {
+    let snap = Volume::mount_members(members, false, b"subvol=saved").unwrap();
     let addr = u64at(snap.t.fs.require(Key(ino, 108, 0), 53).unwrap(), 21);
     let c = *snap.d.mapping(addr, 4096).unwrap();
     let (dev, off, _) = c.location(&snap.d, addr, 0);
-    let rel = off
-        - c.stripes(&snap.d)
-            .iter()
-            .find(|s| s.dev == dev)
-            .unwrap()
-            .offset;
+    let rel = off - c.stripes(&snap.d).iter().find(|s| s.dev == dev).unwrap().offset;
     // Test P, Q and a second unknown data error without declaring either
     // affected disk missing. The file's checksum decides the correct result.
     let mut secondaries = std::vec![None];
     if p == 2 {
-        secondaries.extend(
-            c.stripes(&snap.d)
-                .iter()
-                .filter(|s| s.dev != dev)
-                .map(|s| Some(*s)),
-        );
+        secondaries.extend(c.stripes(&snap.d).iter().filter(|s| s.dev != dev).map(|s| Some(*s)));
     }
     for other in secondaries {
         let damage = |f: &File, off, mask| {
@@ -3086,7 +2925,7 @@ fn parity_member_recovery() {
         };
         let a = damage(&files[dev], off, 0xa3);
         let b = other.map(|s| damage(&files[s.dev], s.offset + rel, 0x59));
-        let mut sector = std::vec![0;snap.d.sector];
+        let mut sector = std::vec![0; snap.d.sector];
         assert_eq!(snap.read_file(ino, 0, &mut sector), Ok(sector.len()));
         assert_eq!(sector, &original[..sector.len()]);
         files[dev].write_all_at(&a, off).unwrap();
@@ -3094,28 +2933,22 @@ fn parity_member_recovery() {
             files[s.dev].write_all_at(&b, s.offset + rel).unwrap();
         }
     }
-    drop(snap);
+}
+
+fn verify_parity_nodatacow_and_rebuild(
+    files: &[File],
+    members: &[Member],
+    p: usize,
+    mut v: Volume,
+    original: &[u8],
+) {
+    let root = v.rootino;
     let mut plain = 0;
     assert_eq!(
-        unsafe {
-            a20_btrfs_create(
-                &mut v,
-                root,
-                b"parity-plain".as_ptr(),
-                12,
-                0o100644,
-                0,
-                0,
-                8,
-                &mut plain,
-            )
-        },
+        unsafe { a20_btrfs_create(&mut v, root, b"parity-plain".as_ptr(), 12, 0o100644, 0, 0, 8, &mut plain) },
         0
     );
-    assert_eq!(
-        metadata::a20_btrfs_file_flags(&mut v, plain, &mut 0x800000, 1, 1, 9),
-        0
-    );
+    assert_eq!(metadata::a20_btrfs_file_flags(&mut v, plain, &mut 0x800000, 1, 1, 9), 0);
     let data: std::vec::Vec<_> = (0..1179648).map(|i| (i % 251) as u8).collect();
     let latest: std::vec::Vec<_> = data.iter().map(|v| !v).collect();
     let write = |v: &mut Volume, bytes: &[u8]| {
@@ -3134,135 +2967,81 @@ fn parity_member_recovery() {
     let parity = chunk.column(&v.d, rel, chunk.groups() as usize);
     let offset = parity.offset + rel;
     let mut original_parity = [0u8; 1];
-    files[parity.dev]
-        .read_exact_at(&mut original_parity, offset)
-        .unwrap();
+    files[parity.dev].read_exact_at(&mut original_parity, offset).unwrap();
     let wrong = [original_parity[0] ^ 255];
     files[parity.dev].write_all_at(&wrong, offset).unwrap();
     let mut progress = scrub::Progress::default();
     let id = v.d.members[parity.dev].id();
     let end = offset + v.d.sector as u64;
     assert_eq!(
-        scrub::a20_btrfs_scrub_step(
-            &mut v,
-            id,
-            offset,
-            end,
-            false,
-            true,
-            scrub_media,
-            &mut progress
-        ),
+        scrub::a20_btrfs_scrub_step(&mut v, id, offset, end, false, true, scrub_media, &mut progress),
         0
     );
-    assert_eq!(
-        (
-            progress.verify_errors,
-            progress.corrected,
-            progress.uncorrectable
-        ),
-        (1, 0, 1)
-    );
+    assert_eq!((progress.verify_errors, progress.corrected, progress.uncorrectable), (1, 0, 1));
     let mut actual = [0];
-    files[parity.dev]
-        .read_exact_at(&mut actual, offset)
-        .unwrap();
+    files[parity.dev].read_exact_at(&mut actual, offset).unwrap();
     assert_eq!(actual, wrong);
-    files[parity.dev]
-        .write_all_at(&original_parity, offset)
-        .unwrap();
+    files[parity.dev].write_all_at(&original_parity, offset).unwrap();
     drop(v);
     let surviving = &members[p..];
     v = Volume::mount_members(surviving, true, b"degraded").unwrap();
     let mut interrupted = Transaction::begin(&v).unwrap();
     FAIL_WRITE_NUMBER.store(2, Ordering::Relaxed);
-    assert_eq!(
-        interrupted.change_file(&v, plain, 0, Some(&latest), 10),
-        Err(EIO)
-    );
+    assert_eq!(interrupted.change_file(&v, plain, 0, Some(&latest), 10), Err(EIO));
     drop(interrupted);
-    check(surviving, b"degraded", b"parity-plain", &data);
+    verify_member_file(surviving, b"degraded", b"parity-plain", &data);
     write(&mut v, &latest);
     let mut tx = Transaction::begin(&v).unwrap();
-    tx.create_subvol(
-        root,
-        b"parity-saved",
-        Some(v.fsid),
-        true,
-        &[95; 16],
-        0,
-        0,
-        0o755,
-        10,
-        None,
-    )
-    .unwrap();
+    tx.create_subvol(root, b"parity-saved", Some(v.fsid), true, &[95; 16], 0, 0, 0o755, 10, None)
+        .unwrap();
     tx.commit(&mut v).unwrap();
     drop(v);
-    check(
-        surviving,
-        b"degraded,subvol=parity-saved",
-        b"parity-plain",
-        &latest,
-    );
-    check(&members, b"subvol=parity-saved", b"parity-plain", &latest);
+    verify_member_file(surviving, b"degraded,subvol=parity-saved", b"parity-plain", &latest);
+    verify_member_file(members, b"subvol=parity-saved", b"parity-plain", &latest);
     // Rebuild a missing member while the maximum number of disks is offline.
     // The replacement must work even after a different set of devices is lost.
-    let path = env::temp_dir().join(std::format!("a20-parity-spare-{}", std::process::id()));
-    let spare = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .unwrap();
-    std::fs::remove_file(path).unwrap();
-    spare.set_len(members[0].capacity).unwrap();
-    let target = Member {
-        bc: &spare as *const File as *mut c_void,
-        capacity: members[0].capacity,
-    };
+    let spare = make_temp_spare("a20-parity-spare", members[0].capacity);
+    let target = file_as_member(&spare);
     v = Volume::mount_members(surviving, true, b"degraded").unwrap();
     let mut label = [0; 4096];
     files[0].read_exact_at(&mut label, MIRRORS[0]).unwrap();
     let id = u64at(&label, 201);
-    let (mut index, mut keep) = (usize::MAX, 0);
-    let counters = replace::Counters {
-        progress: AtomicU32::new(0),
-        read_errors: AtomicU32::new(0),
-        write_errors: AtomicU32::new(0),
-    };
     extern "C" fn now() -> u64 {
         11
     }
-    assert_eq!(
-        replace::a20_btrfs_replace_device(
-            &mut v,
-            id,
-            core::ptr::null_mut(),
-            &target,
-            true,
-            &AtomicU32::new(5),
-            &counters,
-            10,
-            now,
-            &mut index,
-            &mut keep
-        ),
-        0
-    );
+    assert_eq!(replace_device_run(&mut v, id, target, 5, 10, now).0, 0);
     let mut swapped = surviving.to_vec();
     swapped[0] = target;
-    check(
-        &swapped,
-        b"degraded,subvol=parity-saved",
-        b"parity-plain",
-        &latest,
-    );
+    verify_member_file(&swapped, b"degraded,subvol=parity-saved", b"parity-plain", &latest);
     drop(v);
-    v = Volume::mount_members(&members, true, b"").unwrap();
-    drop(v);
-    each(b"parity-plain", b"degraded,subvol=parity-saved", &latest);
-    each(b"striped", b"degraded,subvol=saved", &original);
+    drop(Volume::mount_members(members, true, b"").unwrap());
+    verify_parity_subsets(members, p, b"parity-plain", b"degraded,subvol=parity-saved", &latest);
+    verify_parity_subsets(members, p, b"striped", b"degraded,subvol=saved", original);
+}
+
+#[test]
+fn parity_member_recovery() {
+    let files = open_env_member_files();
+    let members = files_as_members(&files);
+    let v = Volume::mount_members(&members, true, b"").unwrap();
+    let p = v.d.chunks.iter().find(|c| c.flags & 1 != 0).unwrap().parity();
+    assert!(p == 1 || p == 2);
+    let original: std::vec::Vec<_> = (0..840 * 1024 + 197)
+        .map(|i| ((i * 73 + i / 251 + i / 65536) % 251) as u8)
+        .collect();
+    let ino = name::find(&v.t.fs, v.rootino, b"striped").unwrap().0;
+    let mut tx = Transaction::begin(&v).unwrap();
+    // Stop after the new data reaches a member and before its P reaches the
+    // next. Every old-generation sector must still be reconstructible.
+    FAIL_WRITE_NUMBER.store(2, Ordering::Relaxed);
+    assert_eq!(tx.change_file(&v, ino, 65536, Some(&[0x19; 4096]), 7), Err(EIO));
+    drop(tx);
+    verify_parity_subsets(&members, p, b"striped", b"degraded,subvol=saved", &original);
+    let mut live = original.clone();
+    live[65530..65547].copy_from_slice(b"changed on source");
+    verify_parity_subsets(&members, p, b"striped", b"degraded", &live);
+    verify_parity_silent_damage(&files, &members, p, ino, &original);
+    verify_parity_nodatacow_and_rebuild(&files, &members, p, v, &original);
 }
 
 
