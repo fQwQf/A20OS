@@ -230,6 +230,8 @@ uint32_t reserved4;
 
 `A20_TASK_SPAWN_ARGS_V8_SIZE` 为 256 字节。`handle_quota` 不能超过 `A20_LIMIT_HANDLES_ABSOLUTE`；降低配额不需要特权，超过调用者当前配额则需要 `CAP_SYS_RESOURCE`。内核在子进程 install 初始 handle 之后、`proc_make_ready()` 之前设置配额；初始 handle 已超过配额时 spawn 返回 `A20_ERR_NO_SPACE`，不会启动一个半配置服务。Linux-ABI 服务清单项不能设置该字段。
 
+svcmgr 清单的 `max_memory_mb` 不新增 spawn 字段，而是由 `a20_svcmgr_task_spawn` 设置 v4 `rlimit_mask` 的 `A20_SPAWN_RLIMIT_AS` 位（soft/hard 相等，单位为 MiB）并在子进程 runnable 前由 `spawn_apply_limits()` 应用；Native 路径的 `mmap`/`vm_alloc` 继续按 `limits.as` 拒绝超额地址空间。
+
 ### a20_thread_create_args_t — 线程创建
 
 ```c

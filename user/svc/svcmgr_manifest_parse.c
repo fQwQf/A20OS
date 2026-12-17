@@ -19,6 +19,7 @@
 #define SEEN_ALLOW_GID   (1u << 9)
 #define SEEN_ALLOW_CAPS  (1u << 10)
 #define SEEN_MAX_HANDLES (1u << 11)
+#define SEEN_MAX_MEMORY  (1u << 12)
 
 #define LINE_MAX 256u
 #define TOKEN_MAX 48u
@@ -444,6 +445,11 @@ static int finalize_entry(const svcmgr_manifest_entry_t *cur, uint32_t seen,
                 "Linux-ABI services cannot use a Native handle quota");
         return -1;
     }
+    if (cur->linux_abi && cur->max_memory_mb) {
+        err_set(err, err_cap, line,
+                "Linux-ABI services cannot use a Native memory quota");
+        return -1;
+    }
     if (cur->caps & ~SVCMGR_MANIFEST_CAP_VALID) {
         err_set(err, err_cap, line, "caps exceed the Native capability space");
         return -1;
@@ -653,6 +659,14 @@ static int parse_line(const char *line, uint32_t len, uint32_t lineno,
             !cur->max_handles ||
             cur->max_handles > SVCMGR_MANIFEST_HANDLES_MAX) {
             err_set(err, err_cap, lineno, "invalid max_handles");
+            return -1;
+        }
+    } else if (KEY_IS("max_memory_mb")) {
+        REJECT_DUP(SEEN_MAX_MEMORY);
+        if (parse_u32_span(value, value_len, &cur->max_memory_mb) ||
+            !cur->max_memory_mb ||
+            cur->max_memory_mb > SVCMGR_MANIFEST_MEMORY_MAX_MB) {
+            err_set(err, err_cap, lineno, "invalid max_memory_mb");
             return -1;
         }
     } else {

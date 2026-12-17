@@ -32,7 +32,7 @@
 
 `user/svc/svcmgr.rs` 是系统监管者（`svcman.c` 是最小自愈演示，见 [00-design.md](00-design.md) 的命名说明）：
 
-- 清单与依赖：`/etc/a20/services.conf` 是受保护的服务清单（root:root、组/其他不可写），`[service NAME]` 段按文件顺序拉起；每段声明 `path`、`endpoint_slot`、`ping`、`uid`/`gid`/`caps` 与 `allow_uid`/`allow_gid`/`allow_caps`，可选的 `max_handles` 给该 Native 服务设置独立的能力表硬配额（通过 `task_spawn` v8 在子进程 runnable 前应用）。组名在加载期从 `/etc/group` 的第三字段解析，`%ARCH%` 与 `%A20_UFSD_BLK%` 在加载期展开；未知键、未知组、重复项与越界 capability 使 supervisor 启动失败，不存在编译期回退表。`args` 按空格切分为 argv（`argv[0]`=程序名，向量以空指针结尾）传给 `task_spawn`；
+- 清单与依赖：`/etc/a20/services.conf` 是受保护的服务清单（root:root、组/其他不可写），`[service NAME]` 段按文件顺序拉起；每段声明 `path`、`endpoint_slot`、`ping`、`uid`/`gid`/`caps` 与 `allow_uid`/`allow_gid`/`allow_caps`，可选的 `max_handles` 给该 Native 服务设置独立的能力表硬配额（通过 `task_spawn` v8 在子进程 runnable 前应用），可选的 `max_memory_mb` 通过 v4 `RLIMIT_AS` 基线限制其 Native 地址空间/映射增长。组名在加载期从 `/etc/group` 的第三字段解析，`%ARCH%` 与 `%A20_UFSD_BLK%` 在加载期展开；未知键、未知组、重复项与越界 capability 使 supervisor 启动失败，不存在编译期回退表。`args` 按空格切分为 argv（`argv[0]`=程序名，向量以空指针结尾）传给 `task_spawn`；
 - Linux-ABI 服务：`linux_abi = 1` 的服务通过 `task_clone` + `execve` 启动，继承 supervisor 的 root 凭证，由 EXITED 事件监督并用同一 flap 预算重启（authd 走此类）；Native 服务则用带 uid/gid/caps 的 `task_spawn`；
 - 端点传递：`task_spawn` v2 的 `target_slot` 把服务端点安装到子进程固定槽位（服务以编译期常量命名自己的端点），无需全局注册表；
 - 崩溃检测：EventQ watch 服务 TASK handle 的 `A20_EVENT_EXITED`，`ev.data0` 即退出码；

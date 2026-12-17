@@ -30,6 +30,10 @@
  * handle quota can only narrow the per-task capability table budget. */
 #define SVCMGR_MANIFEST_HANDLES_MAX (2u << 20)
 
+/* Matches A20_LIMIT_MEMORY_ABSOLUTE (4 GiB); exposed as megabytes of
+ * RLIMIT_AS for Native services. */
+#define SVCMGR_MANIFEST_MEMORY_MAX_MB 4096u
+
 /* These mirror A20_SVC_ENDPOINT_SLOT and A20_RTCD_EP_SLOT; the managers
  * static-assert that the generated IDL still agrees. */
 #define SVCMGR_MANIFEST_SLOT_SERVICE 104u
@@ -56,6 +60,7 @@ typedef struct svcmgr_manifest_entry {
     uint8_t  linux_abi;
     uint8_t  reserved[2];
     uint32_t max_handles;   /* 0 = kernel default; else capability quota */
+    uint32_t max_memory_mb; /* 0 = unlimited; else RLIMIT_AS cap in MiB */
 } svcmgr_manifest_entry_t;
 
 /*

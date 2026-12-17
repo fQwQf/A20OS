@@ -689,6 +689,15 @@ typedef struct a20_task_spawn_args {
     uint32_t       reserved4;
 } a20_task_spawn_args_t;
 
+/* Spawn v4 rlimit indices, matching kernel/include/abi/native/types.h. */
+#define A20_SPAWN_RLIMIT_NOFILE 0
+#define A20_SPAWN_RLIMIT_NPROC  1
+#define A20_SPAWN_RLIMIT_AS     2
+#define A20_SPAWN_RLIMIT_CORE   3
+#define A20_SPAWN_RLIMIT_STACK  4
+#define A20_SPAWN_RLIMIT_COUNT  5
+#define A20_SPAWN_RLIMIT_BIT(r) (1u << (r))
+
 #define A20_SPAWN_SET_INTEGRITY (1u << 0)
 #define A20_SPAWN_INTEGRITY_MAX 3u
 

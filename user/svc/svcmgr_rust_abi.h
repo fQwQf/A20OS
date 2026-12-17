@@ -47,7 +47,7 @@ int64_t a20_svcmgr_task_spawn(svcmgr_handle_t image, svcmgr_handle_t root,
                               svcmgr_handle_t ping_child, uint32_t ping_slot,
                               svcmgr_handle_t stdout_handle,
                               uint32_t uid, uint32_t gid, uint64_t caps,
-                              uint32_t max_handles,
+                              uint32_t max_handles, uint32_t max_memory_mb,
                               svcmgr_handle_t *out_task);
 int64_t a20_svcmgr_peer_creds(svcmgr_handle_t endpoint,
                               svcmgr_peer_creds_t *out);

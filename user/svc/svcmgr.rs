@@ -70,6 +70,7 @@ extern "C" {
         gid: u32,
         caps: u64,
         max_handles: u32,
+        max_memory_mb: u32,
         out_task: *mut Handle,
     ) -> i64;
     fn a20_svcmgr_peer_creds(endpoint: Handle, out: *mut PeerCreds) -> i64;
@@ -154,6 +155,7 @@ struct Definition {
     linux_abi: u8,
     reserved: [u8; 2],
     max_handles: u32,
+    max_memory_mb: u32,
 }
 
 impl Definition {
@@ -173,6 +175,7 @@ impl Definition {
             linux_abi: 0,
             reserved: [0; 2],
             max_handles: 0,
+            max_memory_mb: 0,
         }
     }
 }
@@ -633,6 +636,7 @@ fn spawn_one(service: &mut Service, root: Handle, output: Handle, queue: Handle)
             service.def.gid,
             service.def.caps,
             service.def.max_handles,
+            service.def.max_memory_mb,
             &mut task,
         )
     };
@@ -1585,6 +1589,7 @@ mod manager_tests {
     static NEXT_HANDLE: AtomicU32 = AtomicU32::new(100);
     static SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
     static LAST_SPAWN_MAX_HANDLES: AtomicU32 = AtomicU32::new(0);
+    static LAST_SPAWN_MAX_MEMORY_MB: AtomicU32 = AtomicU32::new(0);
     static KILL_COUNT: AtomicU32 = AtomicU32::new(0);
     static CLOSE_COUNT: AtomicU32 = AtomicU32::new(0);
     static WATCH_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1600,8 +1605,10 @@ mod manager_tests {
         reset_stubs();
         let mut service = service();
         service.def.max_handles = 64;
+        service.def.max_memory_mb = 128;
         assert_eq!(spawn_one(&mut service, 2, 3, 4), 0);
         assert_eq!(LAST_SPAWN_MAX_HANDLES.load(Ordering::SeqCst), 64);
+        assert_eq!(LAST_SPAWN_MAX_MEMORY_MB.load(Ordering::SeqCst), 128);
         assert_eq!(SPAWN_COUNT.load(Ordering::SeqCst), 1);
         assert_ne!(service.task.raw(), HANDLE_NULL);
         assert_ne!(service.client_ep.raw(), HANDLE_NULL);
@@ -1702,6 +1709,7 @@ mod manager_tests {
         NEXT_HANDLE.store(100, Ordering::SeqCst);
         SPAWN_COUNT.store(0, Ordering::SeqCst);
         LAST_SPAWN_MAX_HANDLES.store(0, Ordering::SeqCst);
+        LAST_SPAWN_MAX_MEMORY_MB.store(0, Ordering::SeqCst);
         KILL_COUNT.store(0, Ordering::SeqCst);
         CLOSE_COUNT.store(0, Ordering::SeqCst);
         WATCH_CALL_COUNT.store(0, Ordering::SeqCst);
@@ -1805,9 +1813,11 @@ mod manager_tests {
         _gid: u32,
         _caps: u64,
         max_handles: u32,
+        max_memory_mb: u32,
         out_task: *mut Handle,
     ) -> i64 {
         LAST_SPAWN_MAX_HANDLES.store(max_handles, Ordering::SeqCst);
+        LAST_SPAWN_MAX_MEMORY_MB.store(max_memory_mb, Ordering::SeqCst);
         unsafe { *out_task = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst) };
         SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
         0
