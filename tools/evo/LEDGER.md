@@ -504,6 +504,37 @@ Captured via `python3 tools/evo/metrics.py --ref gen-0 --out tools/evo/baselines
 
 ---
 
+### Gen-14 (`gen-14`) — Zero-Walk Absent `mprotect`/`munmap`, Fork Known-VMA & 8-Page Batched `copy_from_user`, Direct BSD TCP RX Prealloc, O(1) Errno Map, `socket_inet_send.c` Split & Global SLOC/CC Ceiling Drop
+- **Commits**:
+  1. **Zero-walk absent `mprotect`/`munmap`, fork `known_vma` batching, anon segtab skip & unified 8-page resident `usercopy`** (`deac17fd`): Skipped `mm_pt_unannotate_seg()` on `!seg_dispatchable(m)` anonymous VMAs in `mmap.c`; extended `mm_mprotect_range_absent_locked()` to return `2` when no present PTEs or non-`MM_ST_INVALID` status sidecars exist for O(1) short-circuit in `a20_mprotect_leaf_run()` plus merged coverage+policy VMA scan in `mprotect_txn.rs`; set `mm->tlb_bypass_active = 2` for O(1) short-circuit in `a20_munmap_{file,anon}_run()` and `a20_munmap_leaf_probe()`; threaded `known_vma` through fork COW cloning in `cow.c`/`cow_clone.rs` with batched `mm_tlb_note_change()`; unified `usercopy_rw_resident_locked()` + `usercopy_rw_buffer()` (`USERCOPY_RESIDENT_PAGES = 8`) for both `copy_to_user` and `copy_from_user`, deferring `mm_get`/`mm_destroy` to the fault slow path.
+  2. **Direct BSD TCP RX prealloc, uninit `WakeQ`, and O(1) BSD errno table** (`6c6e4ed7`, tidied in `c9f5f589`): Added `net_msg_alloc_buf()` and `net_enqueue_msg_prealloc_locked_meta()` (`socket_queue.c`, `socket_internal.h`) with `BSD_RX_CHUNK=32768` and zero-memset `fill_recv_meta()` when `!pinfo.valid` in `kernel/net/backends/bsd/transport.c` (direct BSD TCP receive without `rx_stream` copy or IRQ-off `kmalloc` inside `s->lock`); replaced 2 KiB stack memset in `socket_recv.rs` with `WakeQ::uninit()` + split `recv_once` (`CC=73 → <=25`); replaced 70-case `bsd_errno_from_bsd()` switch in `protocol_socket.c` with an O(1) `bsd_to_linux[]` lookup table (`CC=71 → 6`, `-51` SLOC).
+  3. **lwIP `socket_inet_send.c` extraction** (`c7e86049`, `5c7d8de3`): Extracted `kernel/net/backends/lwip/socket_inet_send.c` to bring `socket_inet.c` below 2,000 SLOC (`files_over_2000_sloc: 7 → 6`).
+  4. **Global top-SLOC & top-CC decomposition** (`b278a8ed`): Decomposed 14 files (`uefi_memory.c`, `program.c`, `framebuffer.c`, `input_mux.c`, `rtw89_broker.c`, `wcn7850_qmi.c`, `surface_wcn_platform.c`, `driver_lifecycle_test.c`, `reflink.rs`, `btrfs_image.rs`, `main.c`, `mprotect.c`, `tcp_out.c` with `struct tcp_write_ctx`, `keyring.rs`), dropping global `max_fn_sloc: 283 → 212` and `max_fn_cc: 73 → 62`.
+  5. **MCU `wait_timer` capacity restore, `BRINGUP` banner guard & MCU futex BSS trim** (`9725a731`): Restored `A20_WAIT_TIMER_STORAGE_CAPACITY=$(RUST_WAIT_TIMER_CAPACITY)` in `tools/mk/rust-kernel.mk` (+0 lines/SLOC; restored `qemu-riscv32-mcu` `wait_timer.o` BSS from 196 KiB to 800 B), guarded `kernel_print_welcome_banner()` for `BRINGUP`, and guarded 64-byte `futex_bucket_t` alignment with `#ifndef CONFIG_MCU`.
+- **Static & Structural Deltas (`gen-13` → `gen-14`, `tools/evo/baselines/gen-14-static.json`, strict gate: 0 regressions)**:
+  - `kernel.sloc`: **`448,935 → 448,909 (-26)`**
+  - `kernel.files_over_1000_sloc`: `73 → 73` (SAME)
+  - `kernel.files_over_2000_sloc`: **`7 → 6 (-1)`** (`socket_inet.c` `<2,000`)
+  - `kernel.fn_over_100_sloc`: **`181 → 169 (-12)`**
+  - `kernel.fn_cc_over_25`: **`447 → 444 (-3)`**
+  - `kernel.max_fn_sloc`: **`283 → 212 (-71, -25.1%)`**
+  - `kernel.max_fn_cc`: **`73 → 62 (-11, -15.1%)`**
+  - `kernel.ffi_extern_c_fns`: `2,320 → 2,320` (SAME); `build.impl_selector_count`: `45` (100% preserved)
+- **Paired Interleaved KVM A/B Runtime (`gen-13` vs `gen-14`, `SMP=4`, `pairs=2`, `CONFIG_UBSAN=0`, 64/64 PASS, `tools/evo/baselines/gen-14-runtime-compare-x86_64.json`)**:
+  - `mm_stress`: **`mm_pt_lock_acquires` 4.12× lower** (`88,440 → 21,457`, -75.7%), **`mprotect` (`sys_226`) 3.18× faster** (`226.44M → 71.17M` ticks), **`munmap` (`sys_215`) 2.71× faster** (`96.15M → 35.48M`), **`mmap` (`sys_222`) 1.76× faster**, `mm_destroy_calls` **5.10× lower** (`418 → 82`), `mm_tlb_transactions` **1.18× lower** (`6,257 → 5,304`), wall **1.09×** (`0.509s → 0.467s`), `elapsed_ticks` **1.07×** (`503.29M → 470.23M`).
+  - `exec_bench`: `mm_pt_lock_acquires` **1.12× lower** (`55,695 → 49,819`), `vma_lookups` **1.13× lower** (`37,214 → 32,888`), `mm_fork_batch_ticks` **1.69× faster** (`12.20M → 7.21M`), `mm_fork_ticks` **1.64× faster**, `mmap` (`sys_222`) **2.10× faster**, `exec_best_median_ns`: `472.5 µs` (`min`: `427.9 µs`).
+  - `net_stress`: **`mm_destroy_calls` 39.11× lower** (`1,095 → 28`), `mm_destroy_ticks` **2.25× lower** (`775.2K → 344.5K`), **`mm_pfa_lock_acquires` 1.79× lower** (`1,222 → 684`), `write` (`sys_64`) **1.08× faster**, `vma_lookups` **1.39× lower** (`305 → 219`).
+  - `procfs_stress`: `mm_pt_lock_acquires` **1.48× lower** (`2,744 → 1,852`), `mm_pfa_lock_acquires` **1.17× lower**, `elapsed_ticks` **1.13× faster** (`86.36M → 76.25M`), `openat` **1.11×**, `close` **1.26×**, `munmap` **1.28×**, `mmap` **1.20×**.
+  - `vfs_bench`: `mm_destroy_calls` **2.47× lower** (`673 → 273`), `mm_destroy_ticks` **1.74× lower**, `vma_lookups` **1.35× lower**, `vfs_create` **1.26×** (`p99` **1.33×**), `vfs_read` **1.21×**, `vfs_stat` **1.08×**, wall **1.13×** (`0.094s → 0.083s`).
+  - `mm_bench`: `elapsed_ticks` **1.38× faster** (`0.67M → 0.49M`), `phase_a_ns` **1.37×** (`558.5 → 407.1 µs`), `mm_destroy_calls` `3 → 1`.
+  - `futex_stress` / `vfs_concurrency`: `vma_lookups` **2.24×** (`1,599 → 715`) / **1.64×** (`128 → 78`) lower; wall `1.00×` / `0.97×`.
+- **Gate Results**:
+  - Gate 0: `--gate-strict` vs `gen-13` (0 regressions), `make check check-docs check-driver-dma-paths check-x86-drvmod-isa check-trim-registry`, `test_eevdf_empty_queue` + `test_task_exit_host` (5/5) + `socket_recv` (14/14) + `btrfs_engine` `-D warnings` — **ALL PASS**.
+  - Gate 1: C-alternates + `CONFIG_DRIVER_LIFECYCLE_TEST=y` (`NET_SOCKET_QUEUE_IMPL=c NET_SOCKET_RECV_IMPL=c MM_MPROTECT_TXN_IMPL=c MM_COW_CLONE_IMPL=c`), `NET_STACK=lwip` & `NET_STACK=native`, `surface-wcn7850.a20drv` (`aarch64-efi`), `armv7m` MCU (`PROFILE=mcu MCU_SHARED_KERNEL=1`), `qemu-riscv32-mcu`, all 6 CI kernel arches (`riscv64`, `loongarch64`, `aarch64`, `x86_64`, `arm32`, `riscv32`) — **ALL PASS**.
+  - Gate 2 & 3: `smoke-x86_64`, UBSAN SMP=4 KVM 8/8 PASS + post-tidy UBSAN `net_stress` PASS, paired interleaved KVM A/B 64/64 PASS — **ALL PASS**.
+
+---
+
 ## 3. Cumulative Evolution Summary (`Gen-0` → `Gen-10`)
 
 ### Structural & Build Metrics (`gen-0` `ebce583d` → `gen-10` `25d9675e`, strict Pareto gate: 0 regressions)
