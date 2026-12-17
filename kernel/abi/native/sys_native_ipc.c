@@ -42,6 +42,15 @@
 
 #define A20_ARG(n) (args->arg[(n)])
 
+/* Small RPC requests dominate service traffic.  Copy them into a stack
+ * bounce buffer instead of allocating a kernel object per send/call; the
+ * channel layer copies the payload into its message before returning. */
+#if defined(CONFIG_MCU)
+#define A20_CH_INLINE_DATA_BYTES 64U
+#else
+#define A20_CH_INLINE_DATA_BYTES 256U
+#endif
+
 typedef struct a20_recv_publish_context {
     void *user_args;
     void *kernel_args;
@@ -375,6 +384,8 @@ int64_t sys_a20_channel_send(const a20_syscall_args_t *args)
         goto out_ep;
     }
 
+    uint8_t data_inline[A20_CH_INLINE_DATA_BYTES];
+    int data_on_heap = 0;
     void *kdata = NULL;
     if (kargs.data_len > 0) {
         if (!kargs.data || kargs.data_len > A20_CH_MAX_DATA) {
@@ -382,10 +393,15 @@ int64_t sys_a20_channel_send(const a20_syscall_args_t *args)
                 ? -A20_ERR_INVALID_ARGUMENT : -A20_ERR_FAULT;
             goto out_ep;
         }
-        kdata = kmalloc(kargs.data_len);
-        if (!kdata) {
-            r = -A20_ERR_NO_MEMORY;
-            goto out_ep;
+        if (kargs.data_len <= sizeof(data_inline)) {
+            kdata = data_inline;
+        } else {
+            kdata = kmalloc(kargs.data_len);
+            data_on_heap = 1;
+            if (!kdata) {
+                r = -A20_ERR_NO_MEMORY;
+                goto out_ep;
+            }
         }
         if (copy_from_user(kdata, (const void *)(uintptr_t)kargs.data,
                            kargs.data_len) < 0) {
@@ -461,7 +477,8 @@ out_handles:
     for (uint32_t i = 0; i < actual_hcount; i++)
         a20_object_release(hinfos[i].object, hinfos[i].type);
 out_data:
-    kfree(kdata);
+    if (data_on_heap)
+        kfree(kdata);
 out_ep:
     a20_object_release(entry.object, entry.type);
     return r;
@@ -561,6 +578,8 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
     }
 
     /* ---- Send stage (mirrors sys_a20_channel_send) ---- */
+    uint8_t data_inline[A20_CH_INLINE_DATA_BYTES];
+    int data_on_heap = 0;
     void *kdata = NULL;
     if (kargs.data_len > 0) {
         if (!kargs.data || kargs.data_len > A20_CH_MAX_DATA) {
@@ -568,10 +587,15 @@ int64_t sys_a20_channel_call(const a20_syscall_args_t *args)
                 ? -A20_ERR_INVALID_ARGUMENT : -A20_ERR_FAULT;
             goto out_ep;
         }
-        kdata = kmalloc(kargs.data_len);
-        if (!kdata) {
-            r = -A20_ERR_NO_MEMORY;
-            goto out_ep;
+        if (kargs.data_len <= sizeof(data_inline)) {
+            kdata = data_inline;
+        } else {
+            kdata = kmalloc(kargs.data_len);
+            data_on_heap = 1;
+            if (!kdata) {
+                r = -A20_ERR_NO_MEMORY;
+                goto out_ep;
+            }
         }
         if (copy_from_user(kdata, (const void *)(uintptr_t)kargs.data,
                            kargs.data_len) < 0) {
@@ -644,7 +668,8 @@ out_handles:
     for (uint32_t i = 0; i < actual_hcount; i++)
         a20_object_release(hinfos[i].object, hinfos[i].type);
 out_data:
-    kfree(kdata);
+    if (data_on_heap)
+        kfree(kdata);
     if (r < 0) goto out_ep; /* send stage failed: request not delivered */
 
     /* ---- Reply stage (mirrors sys_a20_channel_recv) ---- */
