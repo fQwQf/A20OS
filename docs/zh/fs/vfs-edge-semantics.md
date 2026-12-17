@@ -133,7 +133,7 @@
 ### 6.1 当前状态
 
 - xattr syscall 位于 `kernel/abi/linux/sys_xattr.c`。
-- 存储是 `kernel/fs/xattr.c` 中按 `(mnt, ino)` 索引的全局 RAM 表。
+- 存储是 `kernel/fs/xattr.c` 中按 `(mnt, ino)` 索引的全局 RAM 表，表内通过原子计数 `g_xattr_count` 跟踪活跃项数，表空时查询与 vnode 清理直接无锁返回。
 - 没有后端特定 xattr hook；FAT32/ext4 不持久化值。
 - `xattr_check_namespace()` 只接受 `user.`、`trusted.`、`security.`、`system.`。Btrfs 还接受卷上的 `btrfs.compression` 属性；`trusted.`/`security.` 的 set/remove 要求 `CAP_SYS_ADMIN`。
 - syscall 表面只接受 reg/dir/lnk vnode，其他类型返回 `-EOPNOTSUPP`。

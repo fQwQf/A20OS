@@ -59,6 +59,12 @@ graph TD
 
 源码由 `kernel/net/sources.mk` 显式列举；不递归收集后端目录中的任意 C 文件。公共 sockaddr 构造/端口辅助已移入 `socket/address.c`，地址归属查询通过后端值接口。公共 `socket_internal.h` 已移除 PCB、lane、BH ring 与 accept 暂存。它们由后端 attachment 独立拥有，操作经 `net/backend.h` 的 `socket` 模块分派；物理 NIC IRQ 与 TUN 均经公共入口分派；TUN 以接口索引和同步 reader 传递报文。
 
+公共 socket 收发数据路径遵循以下内存与分发结构：
+
+- **BSD 后端数据面（`kernel/net/backends/bsd/`）**：TCP 接收路径在锁外预分配 32 KiB 消息缓冲（`BSD_RX_CHUNK`）后在 `net_socket_t.lock` 内直接入队；BSD 到 Linux 错误码转换（`protocol_socket.c`）通过静态常量表 `bsd_to_linux[]` 在 O(1) 时间内查表映射。
+- **lwIP 适配层（`kernel/net/backends/lwip/`）**：INET 发送事务与接收/连接控制解耦，发送路径独立组织于 `kernel/net/backends/lwip/socket_inet_send.c`。
+- **公共 Rust socket 事务层（`kernel/net/socket/`）**：`socket_recv.rs`、`socket_sendto.rs`、`socket_unix.rs` 与 `socket_inet_send.rs` 使用 `MaybeUninit` 承载临时 `WakeQ`、视图与地址栈缓冲，避免热路径上的整块清零开销。
+
 网络域为接口、地址、路由、端口空间和协议状态的所有权边界。一个域选择一个后端，存活连接不迁移。初期编译/启动时选择后端，不按每个包或每个 socket 任意混用栈。前端持有引用、权限和等待者，后端持有 TCP 状态、流控、重传及收发缓冲；不得新增一套与后端 socket 缓冲重复的通用 payload 队列。读写就绪、关闭与异步错误通过明确通知发布。
 
 设备层使用容量、包所有权和完成事件契约：RX 在取走设备帧前尊重软件承载容量；预算耗尽但仍有工作时重新调度；TX 完成后才归还 DMA 缓冲。后端可以选择单循环、每核队列或自身线程模型，公共接口不规定现有 lwIP lane 哈希。所有跨边界缓冲必须规定借用/转移、释放上下文和是否可写，复制降级须计数。

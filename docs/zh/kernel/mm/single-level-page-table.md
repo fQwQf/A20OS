@@ -2,7 +2,7 @@
 
 A20OS 采用基于 CortenMM 思想的单级页表内存模型（`MM_AS_MODEL`）。该架构移除了传统内核中将软件级虚存区间抽象（如 Linux `vm_area_struct` / 早期 A20OS `vm_area_t`）作为“唯一映射真相”的设计，改由硬件页表及其挂载的元数据数组作为虚存页状态的唯一权威来源。
 
-代码位置：[`kernel/include/mm/pt.h`](../../../../kernel/include/mm/pt.h)、[`kernel/include/mm/vm.h`](../../../../kernel/include/mm/vm.h)、[`kernel/mm/pt.c`](../../../../kernel/mm/pt.c)、[`kernel/mm/fault.c`](../../../../kernel/mm/fault.c)。
+代码位置：[`kernel/include/mm/pt.h`](../../../../kernel/include/mm/pt.h)、[`kernel/include/mm/vm.h`](../../../../kernel/include/mm/vm.h)、[`kernel/mm/pt.c`](../../../../kernel/mm/pt.c)、[`kernel/mm/tlb.c`](../../../../kernel/mm/tlb.c)、[`kernel/mm/pt_audit.c`](../../../../kernel/mm/pt_audit.c)、[`kernel/mm/fault.c`](../../../../kernel/mm/fault.c)。
 
 ---
 
@@ -32,15 +32,12 @@ A20OS 采用基于 CortenMM 思想的单级页表内存模型（`MM_AS_MODEL`）
 
 ### 2.1 页表页元数据：`pt_meta_t`
 
-每一个分配给用户地址空间的页表页均在分配时绑定一个 `pt_meta_t` 结构体（位于该页对应的页帧描述符中）：
+每一个分配给用户地址空间的页表页在初始化时从内核 slab 分配并绑定一个 `pt_meta_t` 结构体，通过 `pfa.meta[pfn].pt` 与 `flags` 以原子 acquire/release 语义发布。每 CPU 的页表 MCS 队列节点池 `g_pt_mcs_pool[CONFIG_NR_CPUS]` 按 64 字节缓存行对齐，隔离跨核锁竞争。核心元数据字段包括：
 
-```c
-typedef struct pt_meta {
-    mcs_lock_t  lock;              /* 页表页级别的写者互斥锁 */
-    uint16_t    live_entries;      /* 当前有效的子节点/叶条目计数 */
-    uint8_t     cls[PT_ENTRIES];   /* 逐 PTE 状态字节数组 (每项 1 字节) */
-} pt_meta_t;
-```
+- `lock`：页表页级别的 MCS 队列自旋锁；
+- `nr_present`：当前有效子节点或叶条目计数；
+- `has_anon_virt`：标志位，表示该页表页是否曾写入 `MM_ST_ANON_VIRT` 预留条目；
+- `cls[PT_ENTRIES]`：逐 PTE 状态字节数组（每项 1 字节）。
 
 #### 逐 PTE 状态字节编码（Status Byte）
 
@@ -138,8 +135,12 @@ A20OS 内存管理并发控制遵循清晰的分层策略：
 - **无交集区间并行**：两个不同 CPU 同时在不同页表页所覆盖的虚地址区间上发生缺页异常或更新元数据时，分别持有各自页表页的 MCS 锁，互不自旋串行。
 - **加锁次序**：必须先获取 `mm->lock`，再通过游标或叶节点锁获取 `pt_meta_t.lock`。严禁逆向持锁。
 
-### 4.2 状态驱动快速路径（Status-driven Fast Path）
-对于已预留但尚未装载物理页的匿名区间（状态为 `ANON_VIRT`），缺页异常分派路径 `mm_fault_from_status()` 可在**不获取 `mm->lock`** 的情况下，直接通过游标申请物理页帧、清零并安装到 PTE，仅受底层节点锁保护。这消除了高并发内存分配下的全局地址空间锁争用。
+### 4.2 状态驱动快速路径与缺席区间旁路
+
+- **预留匿名页快路径**：`mm_struct_t.has_anon_virt` 标记地址空间是否持有 `MM_ST_ANON_VIRT` 预留页。仅当该标志置位时，缺页异常进入 `mm_fault_from_status()`，在不获取 `mm->lock` 的情况下通过游标与叶节点锁分配、清零并安装匿名页。
+- **缺席区间 `tlb_lock` 旁路与无锁扫描**：`mm_struct_t` 维护 `tlb_generation`（新建地址空间初始为 `0`，经单调 CAS 发布）、`had_huge_mapping`（按地址空间跟踪大页安装）与 `tlb_inflight` / `tlb_bypass_*` 状态。对于全缺席页表区间（无现存 PTE 且无非 `MM_ST_INVALID` 侧车状态），`mm_mprotect()`、`mm_munmap()`、非收缩 `mm_brk()` 以及未重叠 `MAP_FIXED` `proc_mmap()` 在持有 `mm->lock` 时直接完成元数据与段表更新，跳过 `mm->tlb_lock`；在 `!meta->has_anon_virt` 的叶页表上，`mprotect` 与 `munmap` 在 `mm->lock` 保护下无锁扫描叶项，并在 `nr_present == 0` 时整表跳过。未发布的 ELF 映射与无活跃 CPU/读者的地址空间销毁通过 `mm_tlb_drain_unpublished()` 清理状态。
+- **驻留文件页单锁快路径与初始栈按需分页**：对于私有文件映射缺页，若缓存页已驻留，内核在单次 `mm->lock` 临界区内通过 `page_cache_get_resident_window()`（以对齐 16 页窗口在单次关中断分桶查询中收集连续驻留页）批量安装只读 COW 映射；共享文件写回探测受 `MM_UC_HAS_SHARED_FILE` 标志门控。ELF 装载器（`kernel/mm/elf.c`）在单次 1 KiB 栈缓冲读取中解析常规 ELF 头与程序头，并为初始用户栈登记完整的 `VM_ANON | VM_STACK` 区间同时即时映射栈顶 4 KiB 页，其余栈页由缺页异常按需分配。
+- **批处理用户拷贝与写时复制**：`copy_to_user` / `copy_from_user` 在持 `mm->lock` 期间以至多 8 页（`USERCOPY_RESIDENT_PAGES`）为一批完成驻留页翻译与拷贝，缺页回退在锁外处理；`fork` 私有页克隆在叶页表内按 `1..64` 页紧致有效区间批量执行并复用已定位的 `known_vma` 上下文。
 
 ---
 
@@ -172,4 +173,4 @@ flowchart TD
 
 1. **页表 MCS 锁与抢占窗口检查**：运行 `make check-pt-mcs-preempt-window`（`tests/tools/tests/test_pt_mcs_preempt_window.py`），在宿主侧验证页表锁与抢占窗口不变量；源码中的游标绕过清单见 `MM_AS_CURSOR_ONLY_ENTRY_BYPASSES`（历史静态脚本 `tools/check-mm-pt-lock-order` 已移除）。
 2. **端到端内存压力测试**：运行 `make smoke-mm-stress`（或 `tools/a20 test smoke-mm-stress`），在高负载多线程并发分配、大页升降级及换页场景下，验证物理页与状态无泄漏。
-3. **系统关机全量一致性审计**：在系统停机钩子中调用 `mm_pt_audit_addrspace()`，遍历所有活动地址空间，验证硬件 PTE、状态字节与段表区间记录 100% 吻合。
+3. **系统关机全量一致性审计**：在系统停机钩子中调用 `mm_pt_audit_addrspace()`（位于 `kernel/mm/pt_audit.c`），遍历所有活动地址空间，验证硬件 PTE、状态字节与段表区间记录 100% 吻合。

@@ -43,7 +43,7 @@ ACPI `_HID`/`_CID` 与 DT `compatible` 是字符串，不能塞进 32 位 `vendo
 
 驱动 ABI 当前为 12：GPU vtable 末尾新增显式原生 `get_capabilities`；ABI 11 已增加 owning RAM `get_scanout`；ABI 10 已增加 HCD 可失败 `release_endpoint`，ABI 9 已有 `driver_t.quiesce`。所有旧模块必须重建，loader/`drvctl` 会拒绝不匹配版本。模块可使用导出的 `driver_dma_buffer_create/get/put/data/address/size`（显式存储引用，最终 put 不能代替停止 DMA）、`driver_dma_domain_*`、`driver_dma_map_buffer`、`driver_dma_map_vmo`、`driver_dma_map_owned_vmo` 和页级 DMA mapping 和 `driver_fence_*`；provider 模块必须保持驻留直到 domain 释放，完成中断的 producer 必须保留 fence 引用。`device_t`/`driver_t` 本轮不改布局，USB HCD 与 GPU vtable 已扩展；`device_unregister` 已导出并返回 int，`drv_driver_unregister` 传播失败。非零 remove 保留登记/实例/devres，源码调用方须处理错误，直到成功注销才可释放设备或驱动代码；这不表示模块运行期卸载已经可用。USB HID 的既有控制台桥通过导出的只读 `fbcon_active()` 查询当前 scanout 所有者；模块不取得 fbcon 内部状态。PC 模块边界测试实际编译 virtio-gpu、xHCI、HID、hub、storage 等包装器并核对全部未定义符号可解析。详细约束见 [原生驱动运行时](native-runtime.md)。
 
-模块只能解析 `kernel/drvmod/framework.c` 中的导出表。当前导出接口包括：
+模块只能解析 `kernel/drvmod/framework.c` 中的导出表。该模块对静态 `drv_export_table` 维护延迟初始化的 2048 槽开放定址 FNV-1a 哈希索引，使 `.a20drv` 重定位阶段的导出符号查找以 O(1) 完成，并在导出表为空时直接跳过动态注册链扫描。当前导出接口包括：
 
 - 原生服务与执行：`device_add_protocol`、endpoint/protocol access、`driver_queue_*`、`driver_request_*`、fence/watch 与 workqueue。queue 自动登记可失败 stop，IRQ complete 后任务 retire 成功才 signal；新增可选协议不改变 legacy class 表。
 
