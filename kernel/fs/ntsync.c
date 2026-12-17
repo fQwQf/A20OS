@@ -427,23 +427,21 @@ static int ntsync_try_immediate_locked(ntsync_obj_t **objs, uint32_t count,
         return 0;
     }
 
-    /* WAIT_ALL */
-    if (count > 0) {
-        bool all_ready = true;
-        for (uint32_t i = 0; i < count; i++) {
-            if (ntsync_would_overflow_locked(objs[i], owner))
-                return -EOVERFLOW;
-            if (!ntsync_is_signaled_locked(objs[i], owner)) {
-                all_ready = false;
-                break;
-            }
+    /* WAIT_ALL: vacuously satisfied when count == 0 (matches Linux try_wake_all). */
+    bool all_ready = true;
+    for (uint32_t i = 0; i < count; i++) {
+        if (ntsync_would_overflow_locked(objs[i], owner))
+            return -EOVERFLOW;
+        if (!ntsync_is_signaled_locked(objs[i], owner)) {
+            all_ready = false;
+            break;
         }
-        if (all_ready) {
-            for (uint32_t i = 0; i < count; i++)
-                ntsync_acquire_locked(objs[i], owner, out_ownerdead);
-            *out_index = 0;
-            return 1;
-        }
+    }
+    if (all_ready) {
+        for (uint32_t i = 0; i < count; i++)
+            ntsync_acquire_locked(objs[i], owner, out_ownerdead);
+        *out_index = 0;
+        return 1;
     }
 
     if (alert) {
@@ -572,7 +570,7 @@ static int ntsync_wait_objs(ntsync_dev_t *dev, void *user_arg, bool all)
     if (!user_arg || copy_from_user(&args, user_arg, sizeof(args)) < 0)
         return -EFAULT;
     if ((args.flags & ~NTSYNC_WAIT_REALTIME) != 0 || args.pad != 0 ||
-        args.count > NTSYNC_MAX_WAIT_COUNT)
+        args.owner == 0 || args.count > NTSYNC_MAX_WAIT_COUNT)
         return -EINVAL;
     if (args.count > 0 && args.objs == 0)
         return -EFAULT;
@@ -593,15 +591,27 @@ static int ntsync_wait_objs(ntsync_dev_t *dev, void *user_arg, bool all)
         if ((rc = ntsync_pin_obj(dev, fds[i], args.owner, vfiles, &nvfiles, &objs[i])) < 0)
             goto put_vfiles;
     }
-    if (args.alert != 0 &&
-        (rc = ntsync_pin_obj(dev, (int)args.alert, args.owner, vfiles, &nvfiles, &alert)) < 0)
-        goto put_vfiles;
+    if (args.alert != 0) {
+        if ((rc = ntsync_pin_obj(dev, (int)args.alert, args.owner, vfiles, &nvfiles, &alert)) < 0)
+            goto put_vfiles;
+        if (alert->type != NTSYNC_TYPE_EVENT) {
+            rc = -EINVAL;
+            goto put_vfiles;
+        }
+    }
 
-    /* WAIT_ALL forbids duplicate objects (matches Linux drivers/misc/ntsync.c). */
-    if (all && args.count > 1) {
+    /* WAIT_ALL forbids duplicate objects, including overlap with alert. */
+    if (all) {
         for (uint32_t i = 0; i < args.count; i++) {
+            if (alert && objs[i] == alert) {
+                rc = -EINVAL;
+                goto put_vfiles;
+            }
             for (uint32_t j = i + 1; j < args.count; j++) {
-                if (objs[i] == objs[j]) { rc = -EINVAL; goto put_vfiles; }
+                if (objs[i] == objs[j]) {
+                    rc = -EINVAL;
+                    goto put_vfiles;
+                }
             }
         }
     }
