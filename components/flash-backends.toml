@@ -47,3 +47,11 @@ boards = ["para-ec"]
 flash_kb = 128
 ram_kb = 32
 make_target = "flash-para-ec-openocd"
+
+[[backend]]
+name = "openocd-at32f405"
+description = "OpenOCD over CMSIS-DAP/SWD for Artery AT32F405KCU7-4 (Para Hub KVM Dual-USB Leaf)"
+boards = ["para-kvm"]
+flash_kb = 256
+ram_kb = 96
+make_target = "flash-para-kvm-openocd"

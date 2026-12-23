@@ -16,7 +16,7 @@ from a20_error import A20Error
 from a20_make import build_instance, exec_make
 from a20_registry import FlashBackend, RegistryError, load_flash_backends
 
-FLASH_TARGET_REACHABLE: Final = frozenset({"flash-xuanwu-openocd", "flash-para-ec-openocd",
+FLASH_TARGET_REACHABLE: Final = frozenset({"flash-xuanwu-openocd", "flash-para-ec-openocd", "flash-para-kvm-openocd",
                                            "flash-esp32-c3", "flash-hi3861"})
 
 

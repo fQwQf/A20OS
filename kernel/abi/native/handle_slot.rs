@@ -23,10 +23,6 @@ const CLOSING: u8 = 3;
 const TEMP_EXPIRY: u32 = 1;
 const TEMP_OP_COUNT: u32 = 2;
 const TEMP_AUTO_CLOSE: u32 = 4;
-const TEMP_KNOWN: u32 = TEMP_EXPIRY | TEMP_OP_COUNT | TEMP_AUTO_CLOSE;
-/* High bits carry the internal capability-revocation id (see handle_table.c).
- * They are preserved across temporal updates and never accepted from users. */
-const TEMP_REVOKE_MASK: u32 = 0xFFFF_FF00;
 const OBJ_INVALID: u16 = 0;
 const ERR_BAD_HANDLE: i64 = -5;
 const ERR_ACCESS: i64 = -7;
@@ -186,15 +182,15 @@ pub unsafe extern "C" fn a20_rust_handle_slot_set_temporal(
 ) -> i32 {
     // SAFETY: caller must satisfy the lock and pointer contract in handle_slot.h.
     let Some(e) = (unsafe { entry_mut(entry) }) else { return -12 };
-    if temporal_flags & !TEMP_KNOWN != 0 { return -12; }
+    if temporal_flags & !(TEMP_EXPIRY | TEMP_OP_COUNT | TEMP_AUTO_CLOSE) != 0 { return -12; }
     if e.object.is_null() || e.state != ACTIVE { return -5; }
-    if (e.temporal_flags & TEMP_KNOWN) & !temporal_flags != 0 { return -7; }
+    if e.temporal_flags & !temporal_flags != 0 { return -7; }
     if e.temporal_flags & TEMP_EXPIRY != 0 && e.expiry_tick > 0
         && (expiry_tick == 0 || expiry_tick > e.expiry_tick) { return -7; }
     if e.temporal_flags & TEMP_OP_COUNT != 0 && remaining_ops > e.remaining_ops { return -7; }
     if temporal_flags & TEMP_EXPIRY != 0 { e.expiry_tick = expiry_tick; }
     if temporal_flags & TEMP_OP_COUNT != 0 { e.remaining_ops = remaining_ops; }
-    e.temporal_flags = temporal_flags | (e.temporal_flags & TEMP_REVOKE_MASK);
+    e.temporal_flags = temporal_flags;
     0
 }
 

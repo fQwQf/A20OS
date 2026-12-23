@@ -66,7 +66,6 @@ extern int64_t a20_handle_lookup_ref_internal(struct a20_ht_internal *ht,
                                                a20_handle_entry_t *out);
 extern int64_t a20_handle_remove(struct a20_ht_internal *ht, a20_handle_t h);
 extern void a20_object_ref(void *object, uint16_t type);
-extern uint64_t a20_ht_memory_bytes(struct a20_ht_internal *ht);
 extern void a20_object_release(void *object, uint16_t type);
 
 extern uint8_t a20_ht_get_label(struct a20_ht_internal *ht);
@@ -640,18 +639,12 @@ int64_t sys_a20_vm_create_object(const a20_syscall_args_t *args)
     if (options & ~(A20_VMO_PAGED))
         return -A20_ERR_INVALID_ARGUMENT;
 
-    task_t *cur = proc_current();
-    struct a20_ht_internal *ht = task_get_a20_ht(cur);
-    if (!ht) return -A20_ERR_BAD_HANDLE;
-    if (cur->limits.as != UINT64_MAX) {
-        uint64_t limit = cur->limits.as;
-        if (size > limit ||
-            a20_ht_memory_bytes(ht) > limit - size)
-            return -A20_ERR_NO_MEMORY;
-    }
-
     struct vmo *vmo = vmo_create(vmo_type, size, options);
     if (!vmo) return -A20_ERR_NO_MEMORY;
+
+    task_t *cur = proc_current();
+    struct a20_ht_internal *ht = task_get_a20_ht(cur);
+    if (!ht) { vmo_release(vmo); return -A20_ERR_BAD_HANDLE; }
 
     int64_t h = a20_handle_install(ht, vmo, A20_OBJ_MEMORY,
                                     A20_RIGHT_READ | A20_RIGHT_WRITE |

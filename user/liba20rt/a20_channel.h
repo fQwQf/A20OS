@@ -141,13 +141,9 @@ static inline a20_status_t a20_channel_recv(a20_handle_t ep,
 /*
  * a20_channel_call — fused RPC (docs/zh/hybrid-kernel/00-design.md §4.1):
  * send a request and wait for the reply in a single trap.  Returns the
- * reply byte count (>= 0) or a negative a20 error.  Blocking calls use a
- * per-call private reply endpoint so concurrent clients sharing one service
- * endpoint cannot receive each other's replies; A20_MSG_LEGACY_REPLY opts
- * into the old shared-endpoint reply path.  With A20_MSG_NONBLOCK a
+ * reply byte count (>= 0) or a negative a20 error.  With A20_MSG_NONBLOCK a
  * -A20_ERR_WOULD_BLOCK means the request was delivered but no reply was
- * queued yet; the reply can be collected with a20_channel_recv afterwards
- * on the shared endpoint.
+ * queued yet; the reply can be collected with a20_channel_recv afterwards.
  */
 static inline a20_status_t a20_channel_call_flags(a20_handle_t ep,
                                                   const void *bytes, uint32_t num_bytes,

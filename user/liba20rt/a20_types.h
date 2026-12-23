@@ -359,8 +359,6 @@ typedef struct a20_control_args {
 #define A20_HANDLE_CTRL_GET_TERMINAL_CONFIG 13u
 #define A20_HANDLE_CTRL_SET_TERMINAL_CONFIG 14u
 #define A20_HANDLE_CTRL_FILE_LOCK 15u
-#define A20_HANDLE_CTRL_MAKE_REVOCABLE 16u /* add handle to a new revocation group */
-#define A20_HANDLE_CTRL_REVOKE 17u        /* revoke every handle in the group */
 
 #define A20_RANGE_UNLOCK 0u
 #define A20_RANGE_SHARED 1u
@@ -686,27 +684,7 @@ typedef struct a20_task_spawn_args {
     /* ---- version 7: Biba integrity (0..3) ---- */
     uint32_t       integrity;
     uint32_t       integrity_flags;
-    /* ---- version 8: Native capability-table quota (0 = default) ---- */
-    uint32_t       handle_quota;
-    uint32_t       reserved4;
-    /* ---- appended in version 9: service resource-group quotas.  0 keeps
-     * the corresponding resource unlimited.  The kernel creates a standalone
-     * cgroup for the child, applies materialized VMO-page and CPU bandwidth
-     * limits before the child is runnable, and reaps it with the child. ---- */
-    uint32_t       vmo_page_quota;
-    uint32_t       cpu_quota_us;
-    uint32_t       cpu_period_us;
-    uint32_t       reserved5;
 } a20_task_spawn_args_t;
-
-/* Spawn v4 rlimit indices, matching kernel/include/abi/native/types.h. */
-#define A20_SPAWN_RLIMIT_NOFILE 0
-#define A20_SPAWN_RLIMIT_NPROC  1
-#define A20_SPAWN_RLIMIT_AS     2
-#define A20_SPAWN_RLIMIT_CORE   3
-#define A20_SPAWN_RLIMIT_STACK  4
-#define A20_SPAWN_RLIMIT_COUNT  5
-#define A20_SPAWN_RLIMIT_BIT(r) (1u << (r))
 
 #define A20_SPAWN_SET_INTEGRITY (1u << 0)
 #define A20_SPAWN_INTEGRITY_MAX 3u
@@ -1503,9 +1481,6 @@ typedef struct a20_device_block_attach_args {
 /* ---- Message flags (channel_send / channel_recv) ---- */
 
 #define A20_MSG_NONBLOCK   (1u << 0)  /* fail with WOULD_BLOCK instead of sleeping */
-/* Opt out of per-call private reply routing for channel_call; the legacy
- * shared-endpoint reply path is kept for compatibility and protocol tests. */
-#define A20_MSG_LEGACY_REPLY (1u << 1)
 
 /* ========================================================================
  * Network structures (kernel/include/abi/native/types.h)
@@ -1878,8 +1853,8 @@ typedef struct a20_resource_limits {
     uint32_t max_channel_depth;    /* max messages per channel endpoint (default 1024) */
     uint32_t max_event_capacity;   /* max events in ring buffer (default 256) */
     uint32_t max_vmo_count;        /* max VMOs per task (default 512) */
-    uint64_t max_memory_bytes;     /* max address-space/VMO bytes, 0 = unlimited */
-    uint32_t max_threads;          /* max threads per process, 0 = unlimited */
+    uint64_t max_memory_bytes;     /* max virtual memory per task (default 1GB) */
+    uint32_t max_threads;          /* max threads per task (default 128) */
     uint32_t max_pending_ops;      /* max pending async operations (default 64) */
 } a20_resource_limits_t;
 
@@ -1904,11 +1879,6 @@ typedef struct a20_resource_limits {
 #define A20_LIMIT_MEMORY_ABSOLUTE     (4ULL << 30)  /* 4 GB */
 #define A20_LIMIT_THREADS_ABSOLUTE          4096
 #define A20_LIMIT_PENDING_OPS_ABSOLUTE       512
-#define A20_LIMIT_VMO_PAGES_ABSOLUTE       (1u << 20)
-#define A20_LIMIT_CPU_QUOTA_US_MAX         1000000000u
-#define A20_LIMIT_CPU_PERIOD_US_MIN          1000u
-#define A20_LIMIT_CPU_PERIOD_US_MAX        1000000000u
-#define A20_CPU_PERIOD_US_DEFAULT          100000u
 
 /* Cascading depth limit (docs/zh/native-abi/03-handle.md §3.3) */
 #define A20_CASCADE_DEPTH_MAX              2

@@ -1,22 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * parainstaller — Native A20OS Rescue & Provisioning Engine for the Para Hardware Family
- * (Para Card, Para Box, Para Cube, Para Book Lite P15, Para Book A14, Para Hub).
+ * parainstaller — Native A20OS Rescue & Provisioning Engine for the 6-Host Para Hardware Family
+ * (Para Card, Para Box, Para Pocket, Para Cube, Para Book Lite, Para Book).
  *
- * Lives inside the 16 MiB QSPI NOR Flash A20OS rescue RAMFS (/bin/parainstaller) and
- * provides:
- *   1. Embedded HTTP/1.1 Web UI daemon (:8080) over USB-C C1 CDC-NCM (192.168.7.1),
+ * Supports 512-byte LBAs (eMMC / microSD / NVMe / SATA), 4096-byte native LBAs
+ * (`Para Pocket` 128 GB UFS 2.0 `ufshcd.a20drv`), AND lossless `512B -> 4096B` cross-sector
+ * GPT geometry translation (flashing standard 4K-aligned 512B Linux distro images directly
+ * onto 4096B-native UFS 2.0 LUNs) with:
+ *   1. Embedded HTTP/1.1 Web UI daemon (:8080) over USB-C CDC-NCM (192.168.7.1),
  *      AIC8800D80 SoftAP ("Para-Setup-XXXX", 192.168.4.1), or Dual-GbE / 2.5GbE LAN.
  *   2. ANSI color HDMI/DP/eDP fbcon & UART serial interactive TUI (--tui).
- *   3. Magic-header streaming decompressor (raw, gzip 1F 8B, xz FD 37 7A 58 5A 00,
- *      zstd 28 B5 2F FD) writing in 256 KiB buffers with zero multi-GB RAM staging.
- *   4. Crash-safe Last-LBA1 Atomic GPT Commit: stages LBA 0..33 in memory, writes payload
- *      and backup GPT first, fsyncs + verifies CRC32, and commits LBA 1 ("EFI PART") + LBA 0
- *      last so an interrupted flash cleanly re-enters ParaBoot -> A20OS ParaInstaller.
- *   5. --preserve-data partition protection: parses existing GPT entries and refuses to
- *      overwrite any partition labeled "PARA_DATA" or "userdata".
- *   6. 30-second hardware Physical Presence gate (PARA_PMU_IOCTL_WAIT_PRESENCE on SW_PWRON)
- *      mandatory before any network-initiated disk write.
+ *   3. Magic-header streaming decompressor (raw, gzip, xz, zstd) in 256 KiB buffers.
+ *   4. Crash-safe UEFI 2.10 §5.3 End-of-Disk Alternate GPT Relocation + Last-LBA1 Atomic Commit
+ *      across 512B, 4096B, and 512B->4096B cross-sector block geometries.
+ *   5. --preserve-data partition protection (`PARA_DATA` / `userdata`).
+ *   6. 30-second hardware Physical Presence gate (`PARA_PMU_IOCTL_WAIT_PRESENCE` on `SW_PWRON`).
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -33,11 +31,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "uapi/a20/block.h"
 #include "uapi/a20/para_pmu.h"
 
-#define PARA_LBA_SIZE             512U
+#define PARA_LBA_512              512U
+#define PARA_LBA_4096             4096U
 #define PARA_GPT_STAGE_LBAS       34U
-#define PARA_GPT_STAGE_BYTES      (PARA_LBA_SIZE * PARA_GPT_STAGE_LBAS) /* 17,408 bytes */
+#define PARA_MAX_GPT_STAGE_BYTES  (PARA_LBA_4096 * PARA_GPT_STAGE_LBAS) /* 139,264 bytes */
 #define PARA_STREAM_CHUNK         (256U * 1024U)
 #define PARA_PRESENCE_TIMEOUT_MS  30000U
 
@@ -50,18 +50,19 @@ typedef enum para_img_format {
 
 typedef struct para_protected_span {
     int      active;
+    uint32_t lba_bytes;
     uint64_t first_lba;
     uint64_t last_lba;
-    char     label[36];
+    char     label[37];
 } para_protected_span_t;
 
 typedef struct para_disk_candidate {
     char     path[64];
     uint64_t size_bytes;
+    uint32_t sector_bytes;
     int      present;
 } para_disk_candidate_t;
 
-/* Standard IEEE 802.3 CRC32 for GPT & written-payload verification */
 static uint32_t para_crc32_update(uint32_t crc, const uint8_t *buf, size_t len)
 {
     crc = ~crc;
@@ -158,30 +159,90 @@ static int pwrite_full(int fd, const uint8_t *buf, size_t count, off_t off)
     return 0;
 }
 
-/* Parse existing GPT on target disk to locate protected PARA_DATA / userdata partition */
-static int para_scan_protected_gpt(int dst_fd, para_protected_span_t *out)
+static uint64_t para_query_target_bytes(int dst_fd, uint64_t fallback_bytes)
+{
+    struct stat st;
+    if (fstat(dst_fd, &st) == 0 && st.st_size > 0)
+        return (uint64_t)st.st_size;
+    off_t end_off = lseek(dst_fd, 0, SEEK_END);
+    if (end_off > 0)
+        return (uint64_t)end_off;
+    return fallback_bytes;
+}
+
+/* Detect source image GPT logical block size purely from streamed image bytes */
+static uint32_t para_detect_image_lba_bytes(const uint8_t *head, size_t len)
+{
+    if (len >= PARA_LBA_4096 + 8U && memcmp(head + PARA_LBA_4096, "EFI PART", 8U) == 0)
+        return PARA_LBA_4096;
+    if (len >= PARA_LBA_512 + 8U && memcmp(head + PARA_LBA_512, "EFI PART", 8U) == 0)
+        return PARA_LBA_512;
+    return 0U;
+}
+
+/* Detect target disk native logical block size (override -> block ioctl -> existing disk GPT -> fallback) */
+static uint32_t para_detect_target_lba_bytes(int dst_fd, uint32_t override_lba,
+                                             const uint8_t *existing_head, size_t existing_len,
+                                             uint32_t src_fallback_lba)
+{
+    if (override_lba == PARA_LBA_512 || override_lba == PARA_LBA_4096)
+        return override_lba;
+    uint32_t ioctl_sz = 0U;
+    if (dst_fd >= 0 && ioctl(dst_fd, A20_BLK_IOCTL_GET_SECTOR_SZ, &ioctl_sz) == 0) {
+        if (ioctl_sz == PARA_LBA_4096 || ioctl_sz == PARA_LBA_512)
+            return ioctl_sz;
+    }
+    if (existing_head) {
+        uint32_t disk_gpt_lba = para_detect_image_lba_bytes(existing_head, existing_len);
+        if (disk_gpt_lba != 0U)
+            return disk_gpt_lba;
+    }
+    return (src_fallback_lba == PARA_LBA_4096) ? PARA_LBA_4096 : PARA_LBA_512;
+}
+
+/* Parse existing GPT (512B or 4096B UFS 2.0) on target disk to locate protected PARA_DATA */
+static int para_scan_protected_gpt(int dst_fd, uint32_t override_dst_lba, para_protected_span_t *out)
 {
     memset(out, 0, sizeof(*out));
-    uint8_t stage[PARA_GPT_STAGE_BYTES];
-    if (pread_full(dst_fd, stage, sizeof(stage), 0) < (ssize_t)sizeof(stage))
+    uint8_t *stage = calloc(1, PARA_MAX_GPT_STAGE_BYTES);
+    if (!stage)
         return 0;
 
-    const uint8_t *gpt_hdr = stage + PARA_LBA_SIZE;
-    if (memcmp(gpt_hdr, "EFI PART", 8U) != 0)
+    ssize_t got = pread_full(dst_fd, stage, PARA_MAX_GPT_STAGE_BYTES, 0);
+    if (got < (ssize_t)(4U * PARA_LBA_512)) {
+        free(stage);
         return 0;
+    }
+
+    uint32_t lba_sz = para_detect_target_lba_bytes(dst_fd, override_dst_lba, stage, (size_t)got, PARA_LBA_512);
+    size_t stage_bytes = (size_t)lba_sz * PARA_GPT_STAGE_LBAS;
+    if ((size_t)got < 3U * (size_t)lba_sz) {
+        free(stage);
+        return 0;
+    }
+    if (stage_bytes > (size_t)got)
+        stage_bytes = (size_t)got;
+
+    const uint8_t *gpt_hdr = stage + lba_sz;
+    if (memcmp(gpt_hdr, "EFI PART", 8U) != 0) {
+        free(stage);
+        return 0;
+    }
 
     uint64_t part_lba = rd_le64(gpt_hdr + 72U);
     uint32_t num_parts = rd_le32(gpt_hdr + 80U);
     uint32_t ent_size = rd_le32(gpt_hdr + 84U);
-    if (part_lba != 2ULL || ent_size < 128U || ent_size > 512U)
+    if (part_lba != 2ULL || ent_size < 128U || ent_size > 512U) {
+        free(stage);
         return 0;
+    }
 
-    size_t max_entries = (PARA_GPT_STAGE_BYTES - 2U * PARA_LBA_SIZE) / ent_size;
+    size_t max_entries = (stage_bytes - 2U * (size_t)lba_sz) / ent_size;
     if (num_parts > max_entries)
         num_parts = (uint32_t)max_entries;
 
     for (uint32_t i = 0; i < num_parts; i++) {
-        const uint8_t *ent = stage + 2U * PARA_LBA_SIZE + (size_t)i * ent_size;
+        const uint8_t *ent = stage + 2U * (size_t)lba_sz + (size_t)i * ent_size;
         int non_zero_guid = 0;
         for (unsigned g = 0; g < 16U; g++)
             non_zero_guid |= ent[g];
@@ -201,13 +262,235 @@ static int para_scan_protected_gpt(int dst_fd, para_protected_span_t *out)
         if (strcmp(ascii_name, "PARA_DATA") == 0 ||
             strcmp(ascii_name, "userdata") == 0) {
             out->active = 1;
+            out->lba_bytes = lba_sz;
             out->first_lba = rd_le64(ent + 32U);
             out->last_lba = rd_le64(ent + 40U);
             snprintf(out->label, sizeof(out->label), "%s", ascii_name);
+            free(stage);
             return 1;
         }
     }
+    free(stage);
     return 0;
+}
+
+/*
+ * Lossless Cross-Sector 512B -> 4096B (UFS 2.0) GPT Geometry Translator:
+ * Converts a 4 KiB-aligned 512B-LBA GPT staging head (`"EFI PART"` at +512, entries at +1024)
+ * into a native 4096B-LBA staging head (`"EFI PART"` at +4096, entries at +8192) while keeping
+ * every partition's exact byte offset on disk invariant (`first_512 * 512 == first_4k * 4096`).
+ */
+static int para_translate_gpt_512_to_4096(const uint8_t *src512_stage, size_t src_valid_bytes,
+                                          uint64_t target_bytes, uint8_t **out_stage4k,
+                                          size_t *out_meta4k_bytes)
+{
+    if (!src512_stage || src_valid_bytes < 1536U || memcmp(src512_stage + 512U, "EFI PART", 8U) != 0)
+        return -EINVAL;
+
+    const uint8_t *hdr512 = src512_stage + 512U;
+    uint32_t hdr_size = rd_le32(hdr512 + 12U);
+    if (hdr_size < 92U || hdr_size > PARA_LBA_512)
+        hdr_size = 92U;
+    uint64_t orig_first_usable_512 = rd_le64(hdr512 + 40U);
+    uint32_t num_parts = rd_le32(hdr512 + 80U);
+    uint32_t ent_size = rd_le32(hdr512 + 84U);
+    if (ent_size < 128U || ent_size > 512U)
+        return -EINVAL;
+
+    size_t max_src_parts = (src_valid_bytes - 1024U) / ent_size;
+    if (num_parts > max_src_parts)
+        num_parts = (uint32_t)max_src_parts;
+    size_t array_bytes = (size_t)num_parts * (size_t)ent_size;
+    size_t array_lbas_4k = (array_bytes + PARA_LBA_4096 - 1U) / PARA_LBA_4096;
+    size_t meta_end_4k = (2U + array_lbas_4k) * PARA_LBA_4096;
+
+    uint64_t target_4k_lbas = target_bytes / PARA_LBA_4096;
+    if (target_4k_lbas <= (uint64_t)(2U + 2U * array_lbas_4k + 2U))
+        return -ENOSPC;
+
+    uint8_t *st4k = calloc(1U, meta_end_4k);
+    if (!st4k)
+        return -ENOMEM;
+
+    st4k[446 + 4] = 0xEEU;
+    wr_le32(st4k + 446 + 8, 1U);
+    uint32_t mbr_span = (target_4k_lbas - 1ULL > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)(target_4k_lbas - 1ULL);
+    wr_le32(st4k + 446 + 12, mbr_span);
+    st4k[510] = 0x55U;
+    st4k[511] = 0xAAU;
+
+    uint64_t alt_hdr_4k = target_4k_lbas - 1ULL;
+    uint64_t alt_entries_4k = alt_hdr_4k - (uint64_t)array_lbas_4k;
+    uint64_t last_usable_4k = alt_entries_4k - 1ULL;
+
+    if (array_bytes > 0U)
+        memcpy(st4k + 2U * PARA_LBA_4096, src512_stage + 1024U, array_bytes);
+
+    for (uint32_t i = 0; i < num_parts; i++) {
+        uint8_t *ent = st4k + 2U * PARA_LBA_4096 + (size_t)i * ent_size;
+        int non_zero = 0;
+        for (unsigned g = 0; g < 16U; g++)
+            non_zero |= ent[g];
+        if (!non_zero)
+            continue;
+        uint64_t first_512 = rd_le64(ent + 32U);
+        uint64_t last_512 = rd_le64(ent + 40U);
+        if (first_512 > last_512 ||
+            (first_512 * 512ULL) < (uint64_t)meta_end_4k ||
+            (first_512 % 8ULL) != 0ULL ||
+            ((last_512 + 1ULL) % 8ULL) != 0ULL) {
+            free(st4k);
+            return -EINVAL;
+        }
+        uint64_t first_4k = first_512 / 8ULL;
+        uint64_t last_4k = ((last_512 + 1ULL) / 8ULL) - 1ULL;
+        if (last_4k > last_usable_4k) {
+            free(st4k);
+            return -ENOSPC;
+        }
+        wr_le64(ent + 32U, first_4k);
+        wr_le64(ent + 40U, last_4k);
+    }
+
+    uint32_t entries_crc = para_crc32_update(0U, st4k + 2U * PARA_LBA_4096, array_bytes);
+    uint64_t first_usable_4k = (orig_first_usable_512 + 7ULL) / 8ULL;
+    if (first_usable_4k < (uint64_t)(2U + array_lbas_4k))
+        first_usable_4k = (uint64_t)(2U + array_lbas_4k);
+
+    uint8_t *p_hdr = st4k + PARA_LBA_4096;
+    memcpy(p_hdr, hdr512, hdr_size);
+    wr_le32(p_hdr + 16U, 0U);
+    wr_le64(p_hdr + 24U, 1ULL);
+    wr_le64(p_hdr + 32U, alt_hdr_4k);
+    wr_le64(p_hdr + 40U, first_usable_4k);
+    wr_le64(p_hdr + 48U, last_usable_4k);
+    wr_le64(p_hdr + 72U, 2ULL);
+    wr_le32(p_hdr + 80U, num_parts);
+    wr_le32(p_hdr + 84U, ent_size);
+    wr_le32(p_hdr + 88U, entries_crc);
+    wr_le32(p_hdr + 16U, para_crc32_update(0U, p_hdr, hdr_size));
+
+    *out_stage4k = st4k;
+    *out_meta4k_bytes = meta_end_4k;
+    return 0;
+}
+
+/*
+ * UEFI 2.10 §5.3 Dual-GPT Relocation & Crash-Safe Last-LBA1 Commit
+ */
+static int para_commit_dual_gpt_relocated(int dst_fd, const uint8_t *commit_stage,
+                                          size_t stage_valid_bytes, uint32_t lba_sz,
+                                          uint64_t target_bytes)
+{
+    if (stage_valid_bytes < 2U * (size_t)lba_sz)
+        return -EINVAL;
+
+    if (stage_valid_bytes > 2U * (size_t)lba_sz) {
+        size_t tbl_bytes = stage_valid_bytes - 2U * (size_t)lba_sz;
+        if (pwrite_full(dst_fd, commit_stage + 2U * (size_t)lba_sz,
+                        tbl_bytes, 2 * (off_t)lba_sz) < 0)
+            return -EIO;
+        (void)fsync(dst_fd);
+    }
+
+    const uint8_t *orig_hdr = commit_stage + lba_sz;
+    uint64_t target_lbas = target_bytes / lba_sz;
+    if (memcmp(orig_hdr, "EFI PART", 8U) != 0 || target_lbas < (PARA_GPT_STAGE_LBAS + 4ULL)) {
+        if (pwrite_full(dst_fd, orig_hdr, lba_sz, (off_t)lba_sz) < 0 ||
+            pwrite_full(dst_fd, commit_stage, lba_sz, 0) < 0)
+            return -EIO;
+        (void)fsync(dst_fd);
+        return 0;
+    }
+
+    uint32_t hdr_size = rd_le32(orig_hdr + 12U);
+    if (hdr_size < 92U || hdr_size > lba_sz)
+        hdr_size = 92U;
+    uint32_t num_parts = rd_le32(orig_hdr + 80U);
+    uint32_t ent_size = rd_le32(orig_hdr + 84U);
+    if (ent_size < 128U || ent_size > 512U)
+        ent_size = 128U;
+
+    size_t max_staged_parts = (stage_valid_bytes > 2U * (size_t)lba_sz)
+                              ? ((stage_valid_bytes - 2U * (size_t)lba_sz) / ent_size) : 0U;
+    if (num_parts > max_staged_parts)
+        num_parts = (uint32_t)max_staged_parts;
+
+    size_t array_bytes = (size_t)num_parts * (size_t)ent_size;
+    uint64_t array_lbas = (array_bytes + lba_sz - 1U) / lba_sz;
+    if (target_lbas <= array_lbas + 12ULL)
+        return -ENOSPC;
+
+    uint64_t alt_hdr_lba = target_lbas - 1ULL;
+    uint64_t alt_entries_lba = alt_hdr_lba - array_lbas;
+    uint64_t orig_last_usable = rd_le64(orig_hdr + 48U);
+    uint64_t new_last_usable = (alt_entries_lba - 1ULL > orig_last_usable)
+                               ? (alt_entries_lba - 1ULL) : orig_last_usable;
+    uint32_t entries_crc = para_crc32_update(0U, commit_stage + 2U * (size_t)lba_sz, array_bytes);
+
+    uint8_t *head01 = calloc(2U, lba_sz);
+    size_t tail_bytes = (size_t)(array_lbas + 1ULL) * (size_t)lba_sz;
+    uint8_t *tail_buf = calloc(1U, tail_bytes);
+    if (!head01 || !tail_buf) {
+        free(head01);
+        free(tail_buf);
+        return -ENOMEM;
+    }
+
+    memcpy(head01, commit_stage, 2U * (size_t)lba_sz);
+    uint32_t mbr_span = (alt_hdr_lba > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)alt_hdr_lba;
+    if (head01[510] == 0x55U && head01[511] == 0xAAU) {
+        if (head01[446 + 4] == 0U) {
+            head01[446 + 4] = 0xEEU;
+            wr_le32(head01 + 446 + 8, 1U);
+        }
+        if (head01[446 + 4] == 0xEEU)
+            wr_le32(head01 + 446 + 12, mbr_span);
+    }
+
+    uint8_t *p_hdr = head01 + lba_sz;
+    if (rd_le32(p_hdr + 8U) == 0U)
+        wr_le32(p_hdr + 8U, 0x00010000U);
+    wr_le32(p_hdr + 12U, hdr_size);
+    wr_le32(p_hdr + 16U, 0U);
+    wr_le64(p_hdr + 24U, 1ULL);
+    wr_le64(p_hdr + 32U, alt_hdr_lba);
+    if (rd_le64(p_hdr + 40U) == 0ULL)
+        wr_le64(p_hdr + 40U, 34ULL);
+    wr_le64(p_hdr + 48U, new_last_usable);
+    wr_le64(p_hdr + 72U, 2ULL);
+    wr_le32(p_hdr + 80U, num_parts);
+    wr_le32(p_hdr + 84U, ent_size);
+    wr_le32(p_hdr + 88U, entries_crc);
+    uint32_t p_crc = para_crc32_update(0U, p_hdr, hdr_size);
+    wr_le32(p_hdr + 16U, p_crc);
+
+    if (array_bytes > 0U)
+        memcpy(tail_buf, commit_stage + 2U * (size_t)lba_sz, array_bytes);
+    uint8_t *a_hdr = tail_buf + (size_t)array_lbas * (size_t)lba_sz;
+    memcpy(a_hdr, p_hdr, hdr_size);
+    wr_le32(a_hdr + 16U, 0U);
+    wr_le64(a_hdr + 24U, alt_hdr_lba);
+    wr_le64(a_hdr + 32U, 1ULL);
+    wr_le64(a_hdr + 72U, alt_entries_lba);
+    uint32_t a_crc = para_crc32_update(0U, a_hdr, hdr_size);
+    wr_le32(a_hdr + 16U, a_crc);
+
+    int rc = 0;
+    if (pwrite_full(dst_fd, tail_buf, tail_bytes, (off_t)(alt_entries_lba * lba_sz)) < 0)
+        rc = -EIO;
+    (void)fsync(dst_fd);
+
+    if (rc == 0) {
+        if (pwrite_full(dst_fd, p_hdr, lba_sz, (off_t)lba_sz) < 0 ||
+            pwrite_full(dst_fd, head01, lba_sz, 0) < 0)
+            rc = -EIO;
+        (void)fsync(dst_fd);
+    }
+
+    free(head01);
+    free(tail_buf);
+    return rc;
 }
 
 static int para_open_pmu(a20_para_pmu_telemetry_t *telem_out)
@@ -232,7 +515,6 @@ static int para_open_pmu(a20_para_pmu_telemetry_t *telem_out)
         }
         close(fd);
     }
-    /* Offline / QEMU fallback default snapshot */
     if (telem_out) {
         memset(telem_out, 0, sizeof(*telem_out));
         telem_out->pd_mv = 20000U;
@@ -267,7 +549,6 @@ static int para_require_physical_presence(uint32_t timeout_ms, uint32_t *nonce_o
     return 0;
 }
 
-/* Spawn busybox decompression filter for gzip/xz/zstd so multi-GB images stream in 256 KB RAM */
 static int para_open_decompressed_stream(const char *src_path, para_img_format_t *fmt_out,
                                          pid_t *child_pid_out)
 {
@@ -319,19 +600,9 @@ static int para_open_decompressed_stream(const char *src_path, para_img_format_t
     return pfd[0];
 }
 
-/*
- * Stream-flash source image onto target disk using Last-LBA1 Atomic GPT Commit:
- *   1. Read stream in 256 KiB chunks. Hold back LBA 0..33 (17 KiB MBR + Primary GPT)
- *      in `gpt_stage` and clear LBA 1 signature on target disk before touching payload.
- *   2. Write all payload blocks >= LBA 34 while skipping protected `PARA_DATA` span
- *      when `preserve_data != 0` and updating running payload CRC32.
- *   3. fsync() payload blocks and re-read written payload to verify exact CRC32 match!
- *   4. Write LBA 2..33 (GPT partition entries), fsync(), then atomically commit
- *      LBA 1 ("EFI PART") and LBA 0 (Protective MBR) LAST + final fsync().
- */
-static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
-                                    int preserve_data, uint64_t *bytes_written_out,
-                                    uint32_t *crc32_out)
+static int para_atomic_stream_flash_ex(const char *src_path, const char *dst_path,
+                                       int preserve_data, uint32_t target_lba_override,
+                                       uint64_t *bytes_written_out, uint32_t *crc32_out)
 {
     para_img_format_t fmt = PARA_FMT_RAW;
     pid_t child = -1;
@@ -348,17 +619,21 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
         return err;
     }
 
+    uint64_t initial_target_bytes = para_query_target_bytes(dst_fd, 0ULL);
+
     para_protected_span_t prot;
     if (preserve_data)
-        (void)para_scan_protected_gpt(dst_fd, &prot);
+        (void)para_scan_protected_gpt(dst_fd, target_lba_override, &prot);
     else
         memset(&prot, 0, sizeof(prot));
 
-    uint8_t *gpt_stage = calloc(1, PARA_GPT_STAGE_BYTES);
+    uint8_t *gpt_stage = calloc(1, PARA_MAX_GPT_STAGE_BYTES);
+    uint8_t *saved_existing_stage = calloc(1, PARA_MAX_GPT_STAGE_BYTES);
     uint8_t *chunk = malloc(PARA_STREAM_CHUNK);
     uint8_t *verify_buf = malloc(PARA_STREAM_CHUNK);
-    if (!gpt_stage || !chunk || !verify_buf) {
+    if (!gpt_stage || !saved_existing_stage || !chunk || !verify_buf) {
         free(gpt_stage);
+        free(saved_existing_stage);
         free(chunk);
         free(verify_buf);
         close(dst_fd);
@@ -368,19 +643,20 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
         return -ENOMEM;
     }
 
-    /* If preserving PARA_DATA, snapshot existing GPT entry so we keep its partition slot intact */
-    uint8_t saved_existing_stage[PARA_GPT_STAGE_BYTES];
     int have_existing_stage = 0;
-    if (prot.active && pread_full(dst_fd, saved_existing_stage, sizeof(saved_existing_stage), 0)
-                       == (ssize_t)sizeof(saved_existing_stage)) {
+    ssize_t existing_got = pread_full(dst_fd, saved_existing_stage, PARA_MAX_GPT_STAGE_BYTES, 0);
+    if (existing_got >= (ssize_t)(4U * PARA_LBA_512))
         have_existing_stage = 1;
-    }
 
-    /* Invalidate LBA 1 primary GPT magic during in-flight write so power loss stays unambiguous */
-    uint8_t zero_lba[PARA_LBA_SIZE];
-    memset(zero_lba, 0, sizeof(zero_lba));
-    if (pwrite_full(dst_fd, zero_lba, PARA_LBA_SIZE, PARA_LBA_SIZE) < 0) {
+    /* Wipe both 512B LBA1 and 4096B LBA1 upfront so power loss during write never boots half-image */
+    uint8_t zero_hdr[2U * PARA_LBA_4096];
+    memset(zero_hdr, 0, sizeof(zero_hdr));
+    size_t wipe_len = sizeof(zero_hdr);
+    if (initial_target_bytes > 0ULL && initial_target_bytes < wipe_len)
+        wipe_len = 2U * PARA_LBA_512;
+    if (pwrite_full(dst_fd, zero_hdr, wipe_len, 0) < 0) {
         free(gpt_stage);
+        free(saved_existing_stage);
         free(chunk);
         free(verify_buf);
         close(dst_fd);
@@ -388,6 +664,11 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
         return -EIO;
     }
     (void)fsync(dst_fd);
+
+    uint32_t src_lba_sz = 0U;
+    uint32_t dst_lba_sz = prot.active ? prot.lba_bytes : 0U;
+    size_t stage_bytes = PARA_MAX_GPT_STAGE_BYTES;
+    int lba_resolved = 0;
 
     uint64_t stream_pos = 0ULL;
     uint64_t payload_written = 0ULL;
@@ -408,25 +689,68 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
         size_t len = (size_t)got;
         size_t cursor = 0U;
 
-        /* Capture LBA 0..33 into memory stage instead of writing prematurely */
-        if (stream_pos < PARA_GPT_STAGE_BYTES) {
-            size_t take = PARA_GPT_STAGE_BYTES - (size_t)stream_pos;
+        if (stream_pos < stage_bytes) {
+            size_t take = stage_bytes - (size_t)stream_pos;
             if (take > len)
                 take = len;
             memcpy(gpt_stage + (size_t)stream_pos, chunk, take);
             stream_pos += take;
             cursor += take;
+
+            if (!lba_resolved && stream_pos >= (PARA_LBA_4096 + 16U)) {
+                src_lba_sz = para_detect_image_lba_bytes(gpt_stage, (size_t)stream_pos);
+                if (src_lba_sz == 0U)
+                    src_lba_sz = PARA_LBA_512;
+                if (dst_lba_sz == 0U) {
+                    dst_lba_sz = para_detect_target_lba_bytes(
+                        dst_fd, target_lba_override,
+                        (preserve_data && have_existing_stage) ? saved_existing_stage : NULL,
+                        have_existing_stage ? (size_t)existing_got : 0U,
+                        src_lba_sz);
+                }
+                /* Stage full 34 LBAs of the LARGER geometry (136 KiB when dst=4096B) so 4K metadata never collides with streamed payload */
+                uint32_t max_lba = (dst_lba_sz > src_lba_sz) ? dst_lba_sz : src_lba_sz;
+                stage_bytes = (size_t)max_lba * PARA_GPT_STAGE_LBAS;
+                lba_resolved = 1;
+
+                if (stream_pos > stage_bytes) {
+                    size_t extra = (size_t)stream_pos - stage_bytes;
+                    size_t flush_off = stage_bytes;
+                    while (extra > 0U) {
+                        uint64_t cur_dst_lba = (uint64_t)flush_off / dst_lba_sz;
+                        size_t step = extra;
+                        if (prot.active) {
+                            if (step > dst_lba_sz)
+                                step = dst_lba_sz;
+                            if (cur_dst_lba >= prot.first_lba && cur_dst_lba <= prot.last_lba) {
+                                flush_off += step;
+                                extra -= step;
+                                continue;
+                            }
+                        }
+                        if (pwrite_full(dst_fd, gpt_stage + flush_off, step, (off_t)flush_off) < 0) {
+                            rc = -EIO;
+                            break;
+                        }
+                        payload_crc = para_crc32_update(payload_crc, gpt_stage + flush_off, step);
+                        payload_written += step;
+                        flush_off += step;
+                        extra -= step;
+                    }
+                    if (rc < 0)
+                        break;
+                }
+            }
         }
 
-        /* Write LBA >= 34 block-by-block respecting optional PARA_DATA protection */
+        uint32_t step_lba = (dst_lba_sz != 0U) ? dst_lba_sz : PARA_LBA_512;
         while (cursor < len) {
-            uint64_t cur_lba = stream_pos / PARA_LBA_SIZE;
+            uint64_t cur_dst_lba = stream_pos / step_lba;
             size_t step = len - cursor;
-            /* Align step to LBA boundary if protected span is active */
             if (prot.active) {
-                if (step > PARA_LBA_SIZE)
-                    step = PARA_LBA_SIZE;
-                if (cur_lba >= prot.first_lba && cur_lba <= prot.last_lba) {
+                if (step > step_lba)
+                    step = step_lba;
+                if (cur_dst_lba >= prot.first_lba && cur_dst_lba <= prot.last_lba) {
                     stream_pos += step;
                     cursor += step;
                     continue;
@@ -445,6 +769,21 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
             break;
     }
 
+    if (!lba_resolved) {
+        src_lba_sz = para_detect_image_lba_bytes(gpt_stage, (size_t)stream_pos);
+        if (src_lba_sz == 0U)
+            src_lba_sz = PARA_LBA_512;
+        if (dst_lba_sz == 0U) {
+            dst_lba_sz = para_detect_target_lba_bytes(
+                dst_fd, target_lba_override,
+                (preserve_data && have_existing_stage) ? saved_existing_stage : NULL,
+                have_existing_stage ? (size_t)existing_got : 0U,
+                src_lba_sz);
+        }
+        uint32_t max_lba = (dst_lba_sz > src_lba_sz) ? dst_lba_sz : src_lba_sz;
+        stage_bytes = (size_t)max_lba * PARA_GPT_STAGE_LBAS;
+    }
+
     close(in_fd);
     if (child > 0) {
         int wstatus = 0;
@@ -456,17 +795,16 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
     if (rc == 0) {
         (void)fsync(dst_fd);
 
-        /* Re-read written payload blocks >= LBA 34 to verify CRC32 before sealing LBA 1 */
         uint32_t readback_crc = 0U;
-        uint64_t pos = PARA_GPT_STAGE_BYTES;
+        uint64_t pos = stage_bytes;
         while (pos < stream_pos) {
-            uint64_t cur_lba = pos / PARA_LBA_SIZE;
+            uint64_t cur_dst_lba = pos / dst_lba_sz;
             size_t step = (size_t)((stream_pos - pos > PARA_STREAM_CHUNK)
                                    ? PARA_STREAM_CHUNK : (stream_pos - pos));
             if (prot.active) {
-                if (step > PARA_LBA_SIZE)
-                    step = PARA_LBA_SIZE;
-                if (cur_lba >= prot.first_lba && cur_lba <= prot.last_lba) {
+                if (step > dst_lba_sz)
+                    step = dst_lba_sz;
+                if (cur_dst_lba >= prot.first_lba && cur_dst_lba <= prot.last_lba) {
                     pos += step;
                     continue;
                 }
@@ -482,28 +820,44 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
             rc = -EBADMSG;
     }
 
-    /* Atomic GPT seal: write LBA 2..33 first, fsync, then LBA 1 ("EFI PART") and LBA 0 last */
-    if (rc == 0 && stream_pos >= PARA_LBA_SIZE * 2U) {
-        const uint8_t *commit_stage = (prot.active && have_existing_stage &&
-                                       memcmp(gpt_stage + PARA_LBA_SIZE, "EFI PART", 8U) != 0)
-                                      ? saved_existing_stage : gpt_stage;
+    if (rc == 0 && stream_pos >= (uint64_t)src_lba_sz * 2ULL) {
+        size_t valid_stage = (stream_pos >= stage_bytes) ? stage_bytes : (size_t)stream_pos;
+        uint64_t target_bytes = para_query_target_bytes(dst_fd, stream_pos);
+        if (target_bytes < stream_pos)
+            target_bytes = stream_pos;
 
-        if (stream_pos > 2U * PARA_LBA_SIZE) {
-            size_t tbl_bytes = (stream_pos >= PARA_GPT_STAGE_BYTES)
-                               ? (PARA_GPT_STAGE_BYTES - 2U * PARA_LBA_SIZE)
-                               : (size_t)(stream_pos - 2U * PARA_LBA_SIZE);
-            if (pwrite_full(dst_fd, commit_stage + 2U * PARA_LBA_SIZE,
-                            tbl_bytes, 2 * (off_t)PARA_LBA_SIZE) < 0)
-                rc = -EIO;
-            (void)fsync(dst_fd);
-        }
-        if (rc == 0) {
-            if (pwrite_full(dst_fd, commit_stage + PARA_LBA_SIZE, PARA_LBA_SIZE,
-                            (off_t)PARA_LBA_SIZE) < 0 ||
-                pwrite_full(dst_fd, commit_stage, PARA_LBA_SIZE, 0) < 0) {
-                rc = -EIO;
+        if (src_lba_sz == PARA_LBA_512 && dst_lba_sz == PARA_LBA_4096) {
+            /* Cross-sector 512B -> 4096B translation: flush payload inside [meta4k .. valid_stage) first, then commit 4K Dual-GPT! */
+            uint8_t *st4k = NULL;
+            size_t meta4k_bytes = 0U;
+            rc = para_translate_gpt_512_to_4096(gpt_stage, valid_stage, target_bytes, &st4k, &meta4k_bytes);
+            if (rc == 0) {
+                size_t p_off = meta4k_bytes;
+                while (p_off < valid_stage) {
+                    uint64_t cur_dst_lba = (uint64_t)p_off / PARA_LBA_4096;
+                    size_t step = valid_stage - p_off;
+                    if (step > PARA_LBA_4096)
+                        step = PARA_LBA_4096;
+                    if (!(prot.active && cur_dst_lba >= prot.first_lba && cur_dst_lba <= prot.last_lba)) {
+                        if (pwrite_full(dst_fd, gpt_stage + p_off, step, (off_t)p_off) < 0) {
+                            rc = -EIO;
+                            break;
+                        }
+                        payload_written += step;
+                    }
+                    p_off += step;
+                }
+                if (rc == 0)
+                    rc = para_commit_dual_gpt_relocated(dst_fd, st4k, meta4k_bytes, PARA_LBA_4096, target_bytes);
+                free(st4k);
             }
-            (void)fsync(dst_fd);
+        } else if (src_lba_sz == dst_lba_sz) {
+            const uint8_t *commit_stage = (prot.active && have_existing_stage &&
+                                           memcmp(gpt_stage + dst_lba_sz, "EFI PART", 8U) != 0)
+                                          ? saved_existing_stage : gpt_stage;
+            rc = para_commit_dual_gpt_relocated(dst_fd, commit_stage, valid_stage, dst_lba_sz, target_bytes);
+        } else {
+            rc = -EINVAL;
         }
     }
 
@@ -513,19 +867,28 @@ static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
         *crc32_out = payload_crc;
 
     free(gpt_stage);
+    free(saved_existing_stage);
     free(chunk);
     free(verify_buf);
     close(dst_fd);
     return rc;
 }
 
+static int para_atomic_stream_flash(const char *src_path, const char *dst_path,
+                                    int preserve_data, uint64_t *bytes_written_out,
+                                    uint32_t *crc32_out)
+{
+    return para_atomic_stream_flash_ex(src_path, dst_path, preserve_data, 0U,
+                                       bytes_written_out, crc32_out);
+}
+
 static size_t para_enumerate_disks(para_disk_candidate_t out[8])
 {
     static const char *candidates[] = {
+        "/dev/ufs0",    "/dev/disk0",
         "/dev/nvme0n1", "/dev/nvme1n1",
         "/dev/sda",     "/dev/sdb",
-        "/dev/mmcblk0", "/dev/mmcblk1",
-        "/dev/vda",
+        "/dev/mmcblk0", "/dev/vda",
     };
     size_t n = 0;
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && n < 8U; i++) {
@@ -534,6 +897,15 @@ static size_t para_enumerate_disks(para_disk_candidate_t out[8])
             memset(&out[n], 0, sizeof(out[n]));
             snprintf(out[n].path, sizeof(out[n].path), "%s", candidates[i]);
             out[n].size_bytes = (uint64_t)st.st_size;
+            out[n].sector_bytes = PARA_LBA_512;
+            int dfd = open(candidates[i], O_RDONLY);
+            if (dfd >= 0) {
+                uint32_t ssz = 0U;
+                if (ioctl(dfd, A20_BLK_IOCTL_GET_SECTOR_SZ, &ssz) == 0 &&
+                    (ssz == PARA_LBA_512 || ssz == PARA_LBA_4096))
+                    out[n].sector_bytes = ssz;
+                close(dfd);
+            }
             out[n].present = 1;
             n++;
         }
@@ -553,7 +925,9 @@ static int para_format_status_json(char *buf, size_t cap)
 
     int off = snprintf(
         buf, cap,
-        "{\"os\":\"A20OS\",\"engine\":\"parainstaller-native-v1\","
+        "{\"os\":\"A20OS\",\"engine\":\"parainstaller-native-v2\","
+        "\"early_a20drv\":26,\"lba_geometries\":[512,4096],"
+        "\"dual_gpt_reloc\":true,\"cross_sector_512_to_4k\":true,\"seat_clx\":\"PST1\",\"kvm_clx\":\"PKV1\","
         "\"pd_mv\":%u,\"pd_ma\":%u,\"vbat_mv\":%u,\"vsys_mv\":%u,"
         "\"temp_c_x10\":%u,\"ups_ac\":%u,\"soc_pct\":%u,"
         "\"sata_stagger_ms\":%u,\"ec_leaf_online\":%u,\"disks\":[",
@@ -562,11 +936,12 @@ static int para_format_status_json(char *buf, size_t cap)
         t.ups_state == PARA_UPS_STATE_AC_ONLINE ? 1U : 0U,
         t.battery_soc_pct, t.sata_stagger_ms, t.ec_leaf_online);
 
-    for (size_t i = 0; i < ndisks && (size_t)off + 96U < cap; i++) {
+    for (size_t i = 0; i < ndisks && (size_t)off + 112U < cap; i++) {
         off += snprintf(buf + off, cap - (size_t)off,
-                        "%s{\"path\":\"%s\",\"bytes\":%llu}",
+                        "%s{\"path\":\"%s\",\"bytes\":%llu,\"sector\":%u}",
                         i ? "," : "", disks[i].path,
-                        (unsigned long long)disks[i].size_bytes);
+                        (unsigned long long)disks[i].size_bytes,
+                        disks[i].sector_bytes);
     }
     snprintf(buf + off, cap - (size_t)off, "]}\n");
     return 0;
@@ -577,14 +952,14 @@ static const char g_webui_html[] =
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
     "<title>ParaInstaller on A20OS</title>"
     "<style>body{font-family:system-ui,sans-serif;background:#0b1020;color:#eef2ff;"
-    "max-width:760px;margin:2rem auto;padding:0 1.2rem}"
+    "max-width:780px;margin:2rem auto;padding:0 1.2rem}"
     ".card{background:#141c33;border:1px solid #293659;border-radius:12px;padding:1.2rem;margin:1rem 0}"
     "h1{font-size:1.4rem;margin:0 0 .4rem}code{background:#1e294a;padding:2px 6px;border-radius:4px}"
     "button{background:#3b82f6;color:#fff;border:0;border-radius:8px;padding:.6rem 1.1rem;font-weight:600;cursor:pointer}"
     "</style></head><body>"
-    "<h1>ParaInstaller · A20OS QSPI NOR Rescue</h1>"
-    "<p>16 MiB SPI NOR 独立救急系统（内置 21 个 A20OS Early DriverStore 模块 + Last-LBA1 原子 GPT 提交）</p>"
-    "<div class='card'><h3>实时电源 / UPS / 存储遥测</h3><pre id='st'>正在读取 /api/status ...</pre></div>"
+    "<h1>ParaInstaller · A20OS 六主机板载救急系统</h1>"
+    "<p>16 MiB SPI NOR 独立救急系统（内置 26 个 A20OS Early DriverStore 模块 · 支持 512B/4096B 及 512B→4096B 跨扇区双 GPT 原子刷写）</p>"
+    "<div class='card'><h3>实时电源 / DRP-OTG / UPS / 存储遥测</h3><pre id='st'>正在读取 /api/status ...</pre></div>"
     "<div class='card'><h3>30 秒物理按键确认门禁 (SW_PWRON)</h3>"
     "<p>远程刷机前需轻按机身电源键完成硬件在场确认，保留 <code>PARA_DATA</code> 数据分区不被覆盖。</p>"
     "<button onclick='fetch(\"/api/status\").then(r=>r.text()).then(t=>st.textContent=t)'>刷新设备状态</button></div>"
@@ -666,30 +1041,260 @@ static int para_run_tui(void)
 
     printf("\033[2J\033[H");
     printf("\033[1;36m+----------------------------------------------------------------------+\033[0m\n");
-    printf("\033[1;36m|  ParaInstaller on A20OS  ·  16 MiB QSPI NOR Native Rescue Console    |\033[0m\n");
+    printf("\033[1;36m|  ParaInstaller on A20OS  ·  16 MiB QSPI NOR 6-Host Rescue Console    |\033[0m\n");
     printf("\033[1;36m+----------------------------------------------------------------------+\033[0m\n");
     printf("  USB-PD Contract : %u mV / %u mA   | 0ms UPS : %s (SOC %u%%)\n",
            t.pd_mv, t.pd_ma,
            t.ups_state == PARA_UPS_STATE_AC_ONLINE ? "AC_ONLINE" : "BATTERY_HOLD",
            t.battery_soc_pct);
-    printf("  Chassis Temp    : %u.%u C          | Laptop EC SLIP Leaf : %s\n",
+    printf("  Chassis Temp    : %u.%u C          | STM32G431 EC Leaf : %s\n",
            t.board_temp_mc / 1000U, (t.board_temp_mc % 1000U) / 100U,
            t.ec_leaf_online ? "ONLINE" : "N/A");
-    printf("  Detected Disks  : %zu target(s)\n", ndisks);
+    printf("  Detected Disks  : %zu target(s) [512B, 4096B UFS 2.0 & 512B->4K Dual-GPT]\n", ndisks);
     for (size_t i = 0; i < ndisks; i++)
-        printf("    [%zu] %-16s (%llu MiB)\n", i + 1U, disks[i].path,
-               (unsigned long long)(disks[i].size_bytes / (1024ULL * 1024ULL)));
-    printf("\n  Usage: parainstaller --flash <image.{img,gz,xz,zst}> --target <disk> [--preserve-data]\n");
+        printf("    [%zu] %-16s (%llu MiB, %uB LBA)\n", i + 1U, disks[i].path,
+               (unsigned long long)(disks[i].size_bytes / (1024ULL * 1024ULL)),
+               disks[i].sector_bytes);
+    printf("\n  Usage: parainstaller --flash <image.{img,gz,xz,zst}> --target <disk> [--preserve-data] [--target-sector-size 4096]\n");
     return 0;
 }
 
-/* Build synthetic GPT image in /tmp to regression-test magic detection, PARA_DATA preservation & Last-LBA1 commit */
 static void put_utf16le_label(uint8_t *dst, const char *ascii)
 {
     for (size_t i = 0; ascii[i] && i < 36U; i++) {
         dst[i * 2U] = (uint8_t)ascii[i];
         dst[i * 2U + 1U] = 0U;
     }
+}
+
+static int verify_gpt_header_crc(const uint8_t *hdr, uint32_t lba_sz, uint64_t exp_my_lba,
+                                 uint64_t exp_alt_lba)
+{
+    if (memcmp(hdr, "EFI PART", 8U) != 0)
+        return -1;
+    uint32_t hsz = rd_le32(hdr + 12U);
+    if (hsz < 92U || hsz > lba_sz)
+        return -1;
+    if (rd_le64(hdr + 24U) != exp_my_lba || rd_le64(hdr + 32U) != exp_alt_lba)
+        return -1;
+    uint8_t tmp[512];
+    if (hsz > sizeof(tmp))
+        return -1;
+    memcpy(tmp, hdr, hsz);
+    uint32_t stored_crc = rd_le32(tmp + 16U);
+    wr_le32(tmp + 16U, 0U);
+    return (para_crc32_update(0U, tmp, hsz) == stored_crc) ? 0 : -1;
+}
+
+static int verify_lba_geometry_selftest(uint32_t lba_sz, uint64_t *written_out, uint32_t *crc_out)
+{
+    const char *src_img = "/tmp/para_selftest_src.img";
+    const char *dst_img = "/tmp/para_selftest_dst.img";
+    const size_t src_lbas = 160U;
+    const size_t dst_lbas = 256U;
+    const size_t src_bytes = src_lbas * (size_t)lba_sz;
+    const size_t dst_bytes = dst_lbas * (size_t)lba_sz;
+    const size_t stage_bytes = PARA_GPT_STAGE_LBAS * (size_t)lba_sz;
+
+    uint8_t *src_buf = calloc(1, src_bytes);
+    uint8_t *dst_buf = calloc(1, dst_bytes);
+    if (!src_buf || !dst_buf) {
+        free(src_buf);
+        free(dst_buf);
+        return 1;
+    }
+
+    dst_buf[446 + 4] = 0xEEU;
+    wr_le32(dst_buf + 446 + 8, 1U);
+    wr_le32(dst_buf + 446 + 12, (uint32_t)(dst_lbas - 1U));
+    dst_buf[510] = 0x55U;
+    dst_buf[511] = 0xAAU;
+    memcpy(dst_buf + lba_sz, "EFI PART", 8U);
+    wr_le32(dst_buf + lba_sz + 8U, 0x00010000U);
+    wr_le32(dst_buf + lba_sz + 12U, 92U);
+    wr_le64(dst_buf + lba_sz + 24U, 1ULL);
+    wr_le64(dst_buf + lba_sz + 32U, (uint64_t)(src_lbas - 1U));
+    wr_le64(dst_buf + lba_sz + 40U, 34ULL);
+    wr_le64(dst_buf + lba_sz + 48U, 125ULL);
+    wr_le64(dst_buf + lba_sz + 72U, 2ULL);
+    wr_le32(dst_buf + lba_sz + 80U, 4U);
+    wr_le32(dst_buf + lba_sz + 84U, 128U);
+
+    uint8_t *e0 = dst_buf + 2U * (size_t)lba_sz;
+    e0[0] = 0xA2U;
+    wr_le64(e0 + 32U, 34ULL);
+    wr_le64(e0 + 40U, 79ULL);
+    put_utf16le_label(e0 + 56U, "ROOT_A");
+
+    uint8_t *e1 = dst_buf + 2U * (size_t)lba_sz + 128U;
+    e1[0] = 0xDAU;
+    wr_le64(e1 + 32U, 80ULL);
+    wr_le64(e1 + 40U, 120ULL);
+    put_utf16le_label(e1 + 56U, "PARA_DATA");
+    memset(dst_buf + 80U * (size_t)lba_sz, 0xD4, (120U - 80U + 1U) * (size_t)lba_sz);
+
+    memcpy(src_buf, dst_buf, stage_bytes);
+    memset(src_buf + 34U * (size_t)lba_sz, 0x5A, (79U - 34U + 1U) * (size_t)lba_sz);
+    memset(src_buf + 80U * (size_t)lba_sz, 0x11, (120U - 80U + 1U) * (size_t)lba_sz);
+
+    int fds = open(src_img, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    int fdd = open(dst_img, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fds < 0 || fdd < 0 ||
+        pwrite_full(fds, src_buf, src_bytes, 0) < 0 ||
+        pwrite_full(fdd, dst_buf, dst_bytes, 0) < 0) {
+        if (fds >= 0) close(fds);
+        if (fdd >= 0) close(fdd);
+        free(src_buf);
+        free(dst_buf);
+        return 1;
+    }
+    close(fds);
+    close(fdd);
+
+    int rc = para_atomic_stream_flash(src_img, dst_img, 1, written_out, crc_out);
+    int fdv = (rc == 0) ? open(dst_img, O_RDONLY) : -1;
+    if (rc < 0 || fdv < 0 || pread_full(fdv, dst_buf, dst_bytes, 0) != (ssize_t)dst_bytes) {
+        if (fdv >= 0) close(fdv);
+        unlink(src_img);
+        unlink(dst_img);
+        free(src_buf);
+        free(dst_buf);
+        return 1;
+    }
+    close(fdv);
+    unlink(src_img);
+    unlink(dst_img);
+
+    int fail = 0;
+    const uint64_t alt_lba = (uint64_t)(dst_lbas - 1U);
+    if (verify_gpt_header_crc(dst_buf + lba_sz, lba_sz, 1ULL, alt_lba) != 0)
+        fail = 1;
+    if (verify_gpt_header_crc(dst_buf + (size_t)alt_lba * (size_t)lba_sz, lba_sz, alt_lba, 1ULL) != 0)
+        fail = 1;
+    if (dst_buf[34U * (size_t)lba_sz] != 0x5AU || dst_buf[79U * (size_t)lba_sz] != 0x5AU)
+        fail = 1;
+    for (size_t i = 80U * (size_t)lba_sz; i <= 120U * (size_t)lba_sz; i += lba_sz) {
+        if (dst_buf[i] != 0xD4U)
+            fail = 1;
+    }
+
+    free(src_buf);
+    free(dst_buf);
+    return fail;
+}
+
+static int verify_cross_sector_512_to_4k_selftest(void)
+{
+    /* Build a 1024-LBA 512B (512 KiB) 4K-aligned distro image and flash onto a 256-LBA 4096B (1 MiB) UFS target! */
+    const char *src_img = "/tmp/para_selftest_512_distro.img";
+    const char *dst_img = "/tmp/para_selftest_4k_ufs.img";
+    const size_t src_bytes = 1024U * PARA_LBA_512;
+    const size_t dst_bytes = 256U * PARA_LBA_4096;
+
+    uint8_t *src_buf = calloc(1, src_bytes);
+    uint8_t *dst_buf = calloc(1, dst_bytes);
+    if (!src_buf || !dst_buf) {
+        free(src_buf);
+        free(dst_buf);
+        return 1;
+    }
+
+    src_buf[446 + 4] = 0xEEU;
+    wr_le32(src_buf + 446 + 8, 1U);
+    wr_le32(src_buf + 446 + 12, 1023U);
+    src_buf[510] = 0x55U;
+    src_buf[511] = 0xAAU;
+    memcpy(src_buf + 512U, "EFI PART", 8U);
+    wr_le32(src_buf + 512U + 8U, 0x00010000U);
+    wr_le32(src_buf + 512U + 12U, 92U);
+    wr_le64(src_buf + 512U + 24U, 1ULL);
+    wr_le64(src_buf + 512U + 32U, 1023ULL);
+    wr_le64(src_buf + 512U + 40U, 64ULL);
+    wr_le64(src_buf + 512U + 48U, 959ULL);
+    wr_le64(src_buf + 512U + 72U, 2ULL);
+    wr_le32(src_buf + 512U + 80U, 4U);
+    wr_le32(src_buf + 512U + 84U, 128U);
+
+    uint8_t *e0 = src_buf + 1024U;
+    e0[0] = 0xA2U;
+    wr_le64(e0 + 32U, 64ULL);  /* 4K LBA 8 */
+    wr_le64(e0 + 40U, 511ULL); /* 4K LBA 63 */
+    put_utf16le_label(e0 + 56U, "PARA_ROOT");
+
+    uint8_t *e1 = src_buf + 1024U + 128U;
+    e1[0] = 0xDAU;
+    wr_le64(e1 + 32U, 512ULL); /* 4K LBA 64 */
+    wr_le64(e1 + 40U, 767ULL); /* 4K LBA 95 */
+    put_utf16le_label(e1 + 56U, "PARA_DATA");
+
+    memset(src_buf + 64U * 512U, 0x7BU, (511U - 64U + 1U) * 512U);
+    memset(src_buf + 512U * 512U, 0xC3U, (767U - 512U + 1U) * 512U);
+
+    int fds = open(src_img, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    int fdd = open(dst_img, O_CREAT | O_TRUNC | O_RDWR, 0600);
+    if (fds < 0 || fdd < 0 ||
+        pwrite_full(fds, src_buf, src_bytes, 0) < 0 ||
+        pwrite_full(fdd, dst_buf, dst_bytes, 0) < 0) {
+        if (fds >= 0) close(fds);
+        if (fdd >= 0) close(fdd);
+        free(src_buf);
+        free(dst_buf);
+        return 1;
+    }
+    close(fds);
+    close(fdd);
+
+    /* Step A: Fresh 512B -> 4096B cross-sector flash onto unformatted 4K target */
+    int rc = para_atomic_stream_flash_ex(src_img, dst_img, 0, PARA_LBA_4096, NULL, NULL);
+    /* Step B: Modify PARA_DATA on 4K target (4K LBA 64..95) to 0xE7, modify source ROOT to 0x9D, and upgrade with preserve_data=1! */
+    if (rc == 0) {
+        memset(dst_buf, 0xE7, (95U - 64U + 1U) * PARA_LBA_4096);
+        int fdw = open(dst_img, O_RDWR);
+        if (fdw >= 0) {
+            (void)pwrite_full(fdw, dst_buf, (95U - 64U + 1U) * PARA_LBA_4096, (off_t)(64U * PARA_LBA_4096));
+            close(fdw);
+        }
+        memset(src_buf + 64U * 512U, 0x9DU, (511U - 64U + 1U) * 512U);
+        int fds2 = open(src_img, O_RDWR);
+        if (fds2 >= 0) {
+            (void)pwrite_full(fds2, src_buf, src_bytes, 0);
+            close(fds2);
+        }
+        rc = para_atomic_stream_flash_ex(src_img, dst_img, 1, PARA_LBA_4096, NULL, NULL);
+    }
+
+    int fdv = (rc == 0) ? open(dst_img, O_RDONLY) : -1;
+    if (rc < 0 || fdv < 0 || pread_full(fdv, dst_buf, dst_bytes, 0) != (ssize_t)dst_bytes) {
+        if (fdv >= 0) close(fdv);
+        unlink(src_img);
+        unlink(dst_img);
+        free(src_buf);
+        free(dst_buf);
+        return 1;
+    }
+    close(fdv);
+    unlink(src_img);
+    unlink(dst_img);
+
+    int fail = 0;
+    if (verify_gpt_header_crc(dst_buf + PARA_LBA_4096, PARA_LBA_4096, 1ULL, 255ULL) != 0)
+        fail = 1;
+    if (verify_gpt_header_crc(dst_buf + 255U * PARA_LBA_4096, PARA_LBA_4096, 255ULL, 1ULL) != 0)
+        fail = 1;
+    /* Verify translated 4K partition bounds at +8192: ROOT = 8..63, PARA_DATA = 64..95 */
+    if (rd_le64(dst_buf + 8192U + 32U) != 8ULL || rd_le64(dst_buf + 8192U + 40U) != 63ULL)
+        fail = 1;
+    if (rd_le64(dst_buf + 8192U + 128U + 32U) != 64ULL || rd_le64(dst_buf + 8192U + 128U + 40U) != 95ULL)
+        fail = 1;
+    /* Verify upgraded ROOT payload (0x9D) AND preserved 4K PARA_DATA payload (0xE7) */
+    if (dst_buf[8U * PARA_LBA_4096] != 0x9DU || dst_buf[63U * PARA_LBA_4096] != 0x9DU)
+        fail = 1;
+    if (dst_buf[64U * PARA_LBA_4096] != 0xE7U || dst_buf[95U * PARA_LBA_4096] != 0xE7U)
+        fail = 1;
+
+    free(src_buf);
+    free(dst_buf);
+    return fail;
 }
 
 static int para_run_selftest(void)
@@ -707,100 +1312,27 @@ static int para_run_selftest(void)
         return 1;
     }
 
-    const char *src_img = "/tmp/para_selftest_src.img";
-    const char *dst_img = "/tmp/para_selftest_dst.img";
-    const size_t total_lbas = 128U; /* 64 KiB synthetic disk */
-    const size_t total_bytes = total_lbas * PARA_LBA_SIZE;
-
-    uint8_t *src_buf = calloc(1, total_bytes);
-    uint8_t *dst_buf = calloc(1, total_bytes);
-    if (!src_buf || !dst_buf)
+    uint64_t w512 = 0ULL, w4k = 0ULL;
+    uint32_t crc512 = 0U, crc4k = 0U;
+    if (verify_lba_geometry_selftest(PARA_LBA_512, &w512, &crc512) != 0 ||
+        verify_lba_geometry_selftest(PARA_LBA_4096, &w4k, &crc4k) != 0 ||
+        verify_cross_sector_512_to_4k_selftest() != 0) {
+        fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL 512B/4096B/512B->4K Dual-GPT atomic flash\n");
         return 1;
-
-    /* Populate target disk with existing GPT containing ROOT_A (LBA 34..79) + PARA_DATA (LBA 80..120) */
-    dst_buf[510] = 0x55U;
-    dst_buf[511] = 0xAAU;
-    memcpy(dst_buf + PARA_LBA_SIZE, "EFI PART", 8U);
-    wr_le64(dst_buf + PARA_LBA_SIZE + 72U, 2ULL);
-    wr_le32(dst_buf + PARA_LBA_SIZE + 80U, 4U);
-    wr_le32(dst_buf + PARA_LBA_SIZE + 84U, 128U);
-
-    /* Partition 0: ROOT_A (34..79) */
-    uint8_t *e0 = dst_buf + 2U * PARA_LBA_SIZE;
-    e0[0] = 0xA2U;
-    wr_le64(e0 + 32U, 34ULL);
-    wr_le64(e0 + 40U, 79ULL);
-    put_utf16le_label(e0 + 56U, "ROOT_A");
-
-    /* Partition 1: PARA_DATA (80..120) filled with user sentinel 0xD4 */
-    uint8_t *e1 = dst_buf + 2U * PARA_LBA_SIZE + 128U;
-    e1[0] = 0xDAU;
-    wr_le64(e1 + 32U, 80ULL);
-    wr_le64(e1 + 40U, 120ULL);
-    put_utf16le_label(e1 + 56U, "PARA_DATA");
-    memset(dst_buf + 80U * PARA_LBA_SIZE, 0xD4, (120U - 80U + 1U) * PARA_LBA_SIZE);
-
-    /* Populate incoming OS image with new GPT + new ROOT_A bytes (0x5A) + 0x11 in LBA 80..120 */
-    memcpy(src_buf, dst_buf, PARA_GPT_STAGE_BYTES);
-    memset(src_buf + 34U * PARA_LBA_SIZE, 0x5A, (79U - 34U + 1U) * PARA_LBA_SIZE);
-    memset(src_buf + 80U * PARA_LBA_SIZE, 0x11, (120U - 80U + 1U) * PARA_LBA_SIZE);
-
-    int fds = open(src_img, O_CREAT | O_TRUNC | O_RDWR, 0600);
-    int fdd = open(dst_img, O_CREAT | O_TRUNC | O_RDWR, 0600);
-    if (fds < 0 || fdd < 0 ||
-        pwrite_full(fds, src_buf, total_bytes, 0) < 0 ||
-        pwrite_full(fdd, dst_buf, total_bytes, 0) < 0) {
-        fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL staging /tmp images\n");
-        return 1;
-    }
-    close(fds);
-    close(fdd);
-
-    uint64_t written = 0ULL;
-    uint32_t crc = 0U;
-    int rc = para_atomic_stream_flash(src_img, dst_img, 1 /* preserve_data */, &written, &crc);
-    if (rc < 0) {
-        fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL atomic flash rc=%d\n", rc);
-        return 1;
-    }
-
-    int fdv = open(dst_img, O_RDONLY);
-    if (fdv < 0 || pread_full(fdv, dst_buf, total_bytes, 0) != (ssize_t)total_bytes) {
-        fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL readback\n");
-        return 1;
-    }
-    close(fdv);
-    unlink(src_img);
-    unlink(dst_img);
-
-    /* Verify LBA 1 "EFI PART" committed last, ROOT_A updated to 0x5A, and PARA_DATA preserved as 0xD4 */
-    if (memcmp(dst_buf + PARA_LBA_SIZE, "EFI PART", 8U) != 0) {
-        fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL LBA1 EFI PART not committed\n");
-        return 1;
-    }
-    if (dst_buf[34U * PARA_LBA_SIZE] != 0x5AU || dst_buf[79U * PARA_LBA_SIZE] != 0x5AU) {
-        fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL ROOT_A payload mismatch\n");
-        return 1;
-    }
-    for (size_t i = 80U * PARA_LBA_SIZE; i <= 120U * PARA_LBA_SIZE; i += PARA_LBA_SIZE) {
-        if (dst_buf[i] != 0xD4U) {
-            fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL PARA_DATA clobbered at offset %zu\n", i);
-            return 1;
-        }
     }
 
     char status_json[1024];
     para_format_status_json(status_json, sizeof(status_json));
-    if (strstr(status_json, "\"engine\":\"parainstaller-native-v1\"") == NULL) {
+    if (strstr(status_json, "\"engine\":\"parainstaller-native-v2\"") == NULL ||
+        strstr(status_json, "\"dual_gpt_reloc\":true") == NULL ||
+        strstr(status_json, "\"cross_sector_512_to_4k\":true") == NULL) {
         fprintf(stderr, "PARAINSTALLER SELFTEST: FAIL status JSON\n");
         return 1;
     }
 
-    free(src_buf);
-    free(dst_buf);
-    printf("PARAINSTALLER SELFTEST: PASS (formats=raw/%s/%s/%s written=%llu crc32=0x%08x preserve_data=PARA_DATA)\n",
+    printf("PARAINSTALLER SELFTEST: PASS (formats=raw/%s/%s/%s lba=512B+4096B_UFS+512B_to_4K dual_gpt=LBA1+LastLBA written_4k=%llu crc32=0x%08x preserve_data=PARA_DATA)\n",
            para_fmt_name(PARA_FMT_GZIP), para_fmt_name(PARA_FMT_XZ),
-           para_fmt_name(PARA_FMT_ZSTD), (unsigned long long)written, crc);
+           para_fmt_name(PARA_FMT_ZSTD), (unsigned long long)w4k, crc4k);
     return 0;
 }
 
@@ -813,6 +1345,7 @@ int main(int argc, char **argv)
     int httpd_port = 0;
     int tui_mode = 0;
     int require_presence = 0;
+    uint32_t target_sector_override = 0U;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0 || strcmp(argv[i], "--dry-run") == 0)
@@ -829,6 +1362,8 @@ int main(int argc, char **argv)
             flash_src = argv[++i];
         else if (strcmp(argv[i], "--target") == 0 && i + 1 < argc)
             flash_dst = argv[++i];
+        else if (strcmp(argv[i], "--target-sector-size") == 0 && i + 1 < argc)
+            target_sector_override = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--status") == 0) {
             char json[1024];
             para_format_status_json(json, sizeof(json));
@@ -853,12 +1388,13 @@ int main(int argc, char **argv)
         }
         uint64_t written = 0ULL;
         uint32_t crc = 0U;
-        int rc = para_atomic_stream_flash(flash_src, flash_dst, preserve_data, &written, &crc);
+        int rc = para_atomic_stream_flash_ex(flash_src, flash_dst, preserve_data,
+                                             target_sector_override, &written, &crc);
         if (rc < 0) {
             fprintf(stderr, "[parainstaller] Flash failed (rc=%d)\n", rc);
             return 1;
         }
-        printf("[parainstaller] Atomic GPT commit complete: %llu payload bytes, CRC32=0x%08x\n",
+        printf("[parainstaller] Dual-GPT atomic commit complete: %llu payload bytes, CRC32=0x%08x\n",
                (unsigned long long)written, crc);
         return 0;
     }

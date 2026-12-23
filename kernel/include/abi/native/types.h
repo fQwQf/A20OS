@@ -114,8 +114,6 @@ typedef struct a20_control_args {
 #define A20_HANDLE_CTRL_GET_TERMINAL_CONFIG 13u
 #define A20_HANDLE_CTRL_SET_TERMINAL_CONFIG 14u
 #define A20_HANDLE_CTRL_FILE_LOCK 15u
-#define A20_HANDLE_CTRL_MAKE_REVOCABLE 16u /* arg0/arg1 must be 0 */
-#define A20_HANDLE_CTRL_REVOKE 17u        /* arg0/arg1 must be 0 */
 
 #define A20_RANGE_UNLOCK 0u
 #define A20_RANGE_SHARED 1u
@@ -459,20 +457,6 @@ typedef struct a20_task_spawn_args {
     /* ---- appended in version 7: Biba integrity label (0..3). ---- */
     uint32_t       integrity;
     uint32_t       integrity_flags;
-    /* ---- appended in version 8: per-child Native capability-table quota.
-     * 0 keeps the kernel default (A20_HT_DEFAULT_QUOTA).  Applied before
-     * the child is made runnable, so it is a hard upper bound from exec.
-     * Only meaningful for Native tasks; Linux-ABI services reject it. ---- */
-    uint32_t       handle_quota;
-    uint32_t       reserved4;
-    /* ---- appended in version 9: service resource-group quotas.  0 keeps
-     * the corresponding resource unlimited.  The kernel creates a standalone
-     * cgroup for the child, applies materialized VMO-page and CPU bandwidth
-     * limits before the child is runnable, and reaps it with the child. ---- */
-    uint32_t       vmo_page_quota;
-    uint32_t       cpu_quota_us;
-    uint32_t       cpu_period_us;
-    uint32_t       reserved5;
 } a20_task_spawn_args_t;
 
 #define A20_SPAWN_SET_INTEGRITY (1u << 0)
@@ -506,10 +490,8 @@ typedef struct a20_spawn_landlock_rule {
 #define A20_TASK_SPAWN_ARGS_V5_SIZE  224
 #define A20_TASK_SPAWN_ARGS_V6_SIZE  240
 #define A20_TASK_SPAWN_ARGS_V7_SIZE  248
-#define A20_TASK_SPAWN_ARGS_V8_SIZE  256
-#define A20_TASK_SPAWN_ARGS_V9_SIZE  272
-_Static_assert(sizeof(a20_task_spawn_args_t) == A20_TASK_SPAWN_ARGS_V9_SIZE,
-               "a20_task_spawn_args_t v9 size drifted");
+_Static_assert(sizeof(a20_task_spawn_args_t) == A20_TASK_SPAWN_ARGS_V7_SIZE,
+               "a20_task_spawn_args_t v7 size drifted");
 
 /* ---- Capability-safe clone (task_clone) ----
  *
@@ -1057,12 +1039,10 @@ typedef struct a20_msg_recv_args {
 /*
  * Fused RPC (docs/zh/hybrid-kernel/00-design.md §4.1): one trap performs the
  * request send and the reply wait, sharing a single handle lookup and a
- * single rights check (READ|WRITE).  Blocking calls default to a per-call
- * private reply endpoint routed back through the service's next send on the
- * same endpoint; A20_MSG_LEGACY_REPLY selects the legacy shared-endpoint
- * reply semantics (also used with A20_MSG_NONBLOCK, where the request may
- * already be delivered when the reply stage returns A20_ERR_WOULD_BLOCK —
- * the caller can recv it later).
+ * single rights check (READ|WRITE).  Semantics equal channel_send followed
+ * by channel_recv on the same endpoint; the reply stage honors
+ * A20_MSG_NONBLOCK (request may already be delivered when the reply stage
+ * returns A20_ERR_WOULD_BLOCK — the caller can recv it later).
  */
 typedef struct a20_channel_call_args {
     uint32_t       size;

@@ -463,8 +463,8 @@ STM32_WIFI_SSID ?=
 STM32_WIFI_PASSWORD ?=
 ifeq ($(ARCH),armv7m)
 BOARD ?= stm32f103
-STM32_FLASH_KB ?= $(if $(filter para-ec,$(BOARD)),128,64)
-STM32_RAM_KB ?= $(if $(filter para-ec,$(BOARD)),32,20)
+STM32_FLASH_KB ?= $(if $(filter para-kvm,$(BOARD)),256,$(if $(filter para-ec,$(BOARD)),128,64))
+STM32_RAM_KB ?= $(if $(filter para-kvm,$(BOARD)),96,$(if $(filter para-ec,$(BOARD)),32,20))
 STM32_XUANWU ?= 0
 else
 BOARD ?= qemu-virt-$(ARCH)
@@ -1656,7 +1656,7 @@ ARCH_CFLAGS_aarch64     := -march=armv8-a -mgeneral-regs-only -fno-pic -mcmodel=
 ARCH_CFLAGS_x86_64      := -m64 -mcmodel=large -mno-red-zone -fno-pic -fno-pie -mgeneral-regs-only -fno-omit-frame-pointer \
                            -mstack-protector-guard=global
 ARCH_CFLAGS_arm32       := -march=armv7-a -marm -mfpu=vfpv3-d16 -mfloat-abi=hard -fno-short-enums -fno-pic -static -mno-unaligned-access -fno-omit-frame-pointer
-ARCH_CFLAGS_armv7m      := $(if $(filter para-ec,$(BOARD)),-mcpu=cortex-m4,-mcpu=cortex-m3) -mthumb -mfloat-abi=soft -fno-short-enums -fno-pic -static \
+ARCH_CFLAGS_armv7m      := $(if $(filter para-ec para-kvm,$(BOARD)),-mcpu=cortex-m4,-mcpu=cortex-m3) -mthumb -mfloat-abi=soft -fno-short-enums -fno-pic -static \
                            -ffunction-sections -fdata-sections -fno-unwind-tables \
                            -fno-asynchronous-unwind-tables
 ARCH_CFLAGS_riscv32     := -march=rv32imafdc -mabi=ilp32d -mcmodel=medany -fno-pic -static
@@ -2636,7 +2636,7 @@ endif
 
 LDFLAGS = -nostdlib -nostartfiles -Wl,--build-id=none -T $(LDSCRIPT) $(ARCH_LDFLAGS) $(LDFLAGS_NOMMU)
 ifeq ($(ARCH),armv7m)
-LDFLAGS += -Wl,--defsym=CLUSTER_NVRAM_LENGTH=$(if $(filter 1,$(STM32_QEMU)),0,$(if $(filter para-ec,$(BOARD)),4,$(if $(filter 16 32 64 128,$(STM32_FLASH_KB)),2,4)))K \
+LDFLAGS += -Wl,--defsym=CLUSTER_NVRAM_LENGTH=$(if $(filter 1,$(STM32_QEMU)),0,$(if $(filter para-ec para-kvm,$(BOARD)),4,$(if $(filter 16 32 64 128,$(STM32_FLASH_KB)),2,4)))K \
            -Wl,--defsym=FLASH_LENGTH=$(STM32_FLASH_KB)K \
            -Wl,--defsym=RAM_LENGTH=$(STM32_RAM_KB)K
 ifeq ($(MCU_SHARED_KERNEL),1)
@@ -3661,7 +3661,7 @@ ifeq ($(PARA_INSTALLER),1)
 ifneq ($(RAMFS_USER),1)
 $(error PARA_INSTALLER=1 requires RAMFS_USER=1)
 endif
-RAMFS_USER_PROGRAMS += parainstaller aic8800d
+RAMFS_USER_PROGRAMS += parainstaller aic8800d paraseatd
 CFLAGS += -DCONFIG_PARA_INSTALLER
 endif
 ifeq ($(RAMFS_DISTRO),1)

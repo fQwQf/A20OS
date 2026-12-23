@@ -1,0 +1,19 @@
+# Para Hub KVM (32.00 x 46.00 x 10.50 mm, 4L ENIG) 异构集群带外智能边缘 KVM 固件
+# 目标芯片: Artery AT32F405KCU7-4 (QFN-32 4x4 mm, LCSC C5358864, 216 MHz ARMv7E-M Cortex-M4F, 256 KiB Flash / 96 KiB SRAM)
+# 双内置 USB PHY: OTGHS (480 Mbps HS PHY -> J_CONSOLE) 承载 A20OS CLX Leaf ("para.kvm.*") 与只读虚拟光驱流式块，
+#                OTGFS1 (12 Mbps FS PHY -> J_HID_OUT) 向被控服务器枚举 BIOS Boot-Protocol 键鼠 HID + 只读 Virtual CD-ROM
+name = "para-kvm"
+description = "Para Hub KVM AT32F405KCU7-4 216 MHz Cortex-M4F Dual-USB BIOS HID + CLX Virtual ISO Leaf"
+arch = "armv7m"
+board = "para-kvm"
+abi = "native"
+
+[stm32]
+flash_kb = 256
+ram_kb = 96
+
+[flash]
+tool = "openocd-at32f405"
+interface = "interface/cmsis-dap.cfg"
+transport = "swd"
+adapter_khz = 2000

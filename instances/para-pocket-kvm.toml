@@ -1,0 +1,35 @@
+# Para Pocket (7" 168x106mm 无摄像头全铝合金掌上运维终端 & 便携硬件 KVM)
+# RK3576 8 核 + 128GB UFS 2.0 (4096B 原生块) + LT6911UXC (<3.8ms MIPI-CSI0 KVM)
+# + TCA8418 62 键背光全键盘 + IQS7211E 拇指触控板 + LIS2DW12 机柜姿态旋转 + STM32G431GBU6 SLIP EC
+name = "para-pocket-kvm"
+description = "Para Pocket RK3576 7-inch Handheld Hardware KVM + 128GB UFS 2.0 (4096B) + LT6911UXC CSI0 + STM32G431 EC"
+arch = "aarch64"
+board = "para-rk"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+smp = 8
+allow_unverified_smp = true
+
+[rootfs]
+early_drivers = [
+  "rtc", "ufshcd", "sdhci", "dw-sdio", "nvme", "dwmac-rk", "aic8800-sdio",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "i2c-hid", "tca8418-keypad",
+  "iqs7211e-tp", "lis2dw12-imu", "lt6911uxc-csi", "es8388-codec", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+boot_report = true
+report = "error"

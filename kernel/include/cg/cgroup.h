@@ -31,8 +31,6 @@ typedef struct cg_mem_state {
     unsigned swappiness;     /* swappiness value (0-100) */
     size_t min_val;          /* memory.min in pages */
     size_t low_val;          /* memory.low in pages */
-    size_t vmo_pages;        /* materialized VMO physical pages currently charged */
-    size_t vmo_limit;        /* max materialized VMO pages (SIZE_MAX = unlimited) */
 } cg_mem_state_t;
 
 /* ---- CPU bandwidth controller ---- */
@@ -91,12 +89,9 @@ void cg_group_unpin(struct cg_node *cg);
 void cg_mem_oom_kill(struct cg_node *cg);
 
 /* ---- CPU controller API ---- */
-int  cg_cpu_account(struct cg_node *cg, uint64_t elapsed_ns, uint64_t now_ns);
-void cg_cpu_throttle_tasks(struct cg_node *cg);
-void cg_cpu_check_unthrottle(struct cg_node *cg, uint64_t now_ns);
-void cg_cpu_register_node(struct cg_node *cg);
-void cg_cpu_unregister_node(struct cg_node *cg);
-void cg_cpu_tick(uint64_t now_ns);
+int  cg_cpu_account(struct cg_node *cg, uint64_t elapsed_ns, uint64_t now);
+void cg_cpu_throttle_task(struct cg_node *cg);
+void cg_cpu_check_unthrottle(struct cg_node *cg, uint64_t now);
 
 /* ---- cpuset controller API ---- */
 unsigned cg_cpuset_select_cpu(struct cg_node *cg);
@@ -107,9 +102,5 @@ void cg_attach_task(struct cg_node *cg, int pid);
 void cg_inherit_task(struct task_t *child, struct task_t *parent);
 void cg_detach_task(struct task_t *task);
 struct cg_node *cg_root_node(void);
-/* Kernel-created standalone service group (CPU bandwidth + VMO page quota). */
-struct cg_node *cg_group_create(uint64_t cpu_quota_ns, uint64_t cpu_period_ns,
-                                size_t vmo_page_limit);
-void cg_task_attach_node(struct task_t *task, struct cg_node *cg);
 
 #endif /* _CG_CGROUP_H */

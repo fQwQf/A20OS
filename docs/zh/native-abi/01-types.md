@@ -128,7 +128,6 @@ typedef struct a20_control_args {
 #define A20_HANDLE_CTRL_SET_TEMPORAL   2u  /* arg0 = a20_handle_temporal_args_t* */
 #define A20_HANDLE_CTRL_GET_TEMPORAL   3u  /* arg0 = a20_handle_temporal_args_t* */
 #define A20_HANDLE_CTRL_SET_LABEL      4u  /* arg0 = a20_ctl_int_args_t*（仅可上调） */
-/* 16/17: capability revocation group, arg0 = arg1 = 0 (see handle.md §2.6) */
 #define A20_HANDLE_CTRL_CHDIR          5u  /* directory handle -> 当前 cwd */
 #define A20_HANDLE_CTRL_GET_WINSIZE    6u  /* arg0 = a20_winsize_args_t*（out） */
 #define A20_HANDLE_CTRL_SET_WINSIZE    7u  /* arg0 = a20_winsize_args_t*（in） */
@@ -221,21 +220,6 @@ uint32_t integrity_flags;   /* A20_SPAWN_SET_INTEGRITY */
 ```
 
 `A20_TASK_SPAWN_ARGS_V7_SIZE` 为 248 字节。显式设置需要 `CAP_SYS_ADMIN`；未设置时子进程继承父任务 integrity。通道发送执行 Biba no-write-up：发送者 integrity 必须不低于 peer endpoint 的 integrity，否则返回 `A20_ERR_ACCESS`。
-
-version 8 追加 Native 能力表配额：
-
-```c
-uint32_t handle_quota;      /* 0 = 内核默认；否则新建子任务的 handle 表硬配额 */
-uint32_t reserved4;
-```
-
-`A20_TASK_SPAWN_ARGS_V8_SIZE` 为 256 字节。`handle_quota` 不能超过 `A20_LIMIT_HANDLES_ABSOLUTE`；降低配额不需要特权，超过调用者当前配额则需要 `CAP_SYS_RESOURCE`。内核在子进程 install 初始 handle 之后、`proc_make_ready()` 之前设置配额；初始 handle 已超过配额时 spawn 返回 `A20_ERR_NO_SPACE`，不会启动一个半配置服务。Linux-ABI 服务清单项不能设置该字段。
-
-`A20_TASK_SPAWN_ARGS_V9_SIZE` 为 272 字节，在 v8 末尾追加 `vmo_page_quota`、`cpu_quota_us`、`cpu_period_us`、`reserved5`（`reserved5` 必须为 0）。`vmo_page_quota` 非 0 时限制该服务资源组物化的 VMO 物理页数（上限 `A20_LIMIT_VMO_PAGES_ABSOLUTE`），`cpu_quota_us`/`cpu_period_us` 非 0 时建立 CPU 带宽配额（微秒；`cpu_period_us` 省略时默认 100000，范围 1000..1000000000，仅设置周期而无配额非法；配额上限 `A20_LIMIT_CPU_QUOTA_US_MAX`）。任一资源组字段非 0 需要 `CAP_SYS_RESOURCE`；内核对子进程创建 standalone cgroup 并在 `proc_make_ready()` 前挂接，子线程继承同一组；VMO 物化页与 CPU 运行时按组记账，超限分别返回 `NO_MEMORY`/触发周期内 throttle。Linux-ABI 服务清单项不能设置这些字段。
-
-svcmgr 清单的 `max_memory_mb` 不新增 spawn 字段，而是由 `a20_svcmgr_task_spawn` 设置 v4 `rlimit_mask` 的 `A20_SPAWN_RLIMIT_AS` 位（soft/hard 相等，单位为 MiB）并在子进程 runnable 前由 `spawn_apply_limits()` 应用；Native 路径的 `mmap`/`vm_alloc` 继续按 `limits.as` 拒绝超额地址空间，`vm_create_object` 也按当前 handle 表中 VMO 逻辑大小之和检查同一预算。
-
-同理，清单 `max_nproc` 设置 `A20_SPAWN_RLIMIT_NPROC` 位（soft/hard 相等），由共享的 clone/线程创建校验路径按 real uid 计数执行；它适合拥有独立 uid 的 Native 服务，共享 uid（如 uid 0）的服务不应依赖它做严格单服务隔离。
 
 ### a20_thread_create_args_t — 线程创建
 
@@ -719,13 +703,7 @@ int64_t sched_lock(int32_t mode, int32_t depth);
 
 ## 15. Resource Limits 结构体
 
-`task_get_limits(task, out)` / `task_set_limits(task, in)` 使用 `abi/native/resource.h` 中的聚合 `a20_resource_limits_t`。当前真正读取并强制的字段是：
-
-- `max_handles`：该任务的 Native 能力表硬配额（`0` 仍按现有实现拒绝）；
-- `max_memory_bytes`：Native 地址空间与 VMO 逻辑大小预算，映射到任务的 `RLIMIT_AS` 上限；`0` 表示无限；
-- `max_threads`：线程组内线程数上限（在 clone/thread_create 的线程组链接点原子检查），独立于按真实 uid 统计的 `RLIMIT_NPROC`；`0` 表示无限。
-
-`max_channels`、`max_event_queues`、`max_channel_depth`、`max_event_capacity`、`max_vmo_count`、`max_pending_ops` 目前是保留/默认提示字段，尚未由该 syscall 独立强制。调低上限只需目标任务的 `CONTROL` 权限；提高或清除上限需要 `CAP_SYS_RESOURCE`。下述 `a20_rlimit_args_t` 是按 POSIX resource 编号细分的保留布局，当前 syscall 入口尚未使用它。
+> `task_get_limits(task, out)` / `task_set_limits(task, in)` 使用 `abi/native/resource.h` 中的聚合 `a20_resource_limits_t`（handles/channels/threads/memory 四个上限）。下述 `a20_rlimit_args_t` 是按 POSIX resource 编号细分的保留布局，当前 syscall 入口尚未使用它。
 
 ### a20_rlimit_args_t — 资源限制
 

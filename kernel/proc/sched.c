@@ -1506,37 +1506,12 @@ static void sched_dl_replenish(uint64_t now)
 #endif
 }
 
-static void sched_cg_cpu_account_current(task_t *cur, uint64_t now,
-                                         uint64_t now_ns)
-{
-    if (!cur || !cur->cgroup || cur->cg_cpu_start == 0 ||
-        cur->state != PROC_RUNNING)
-        return;
-    cg_node_t *cg = (cg_node_t *)cur->cgroup;
-    if (__atomic_load_n(&cg->res.cpu.quota, __ATOMIC_RELAXED) ==
-        CG_CPU_QUOTA_MAX)
-        return;
-    uint64_t elapsed_ticks = now - cur->cg_cpu_start;
-    if (!elapsed_ticks)
-        return;
-    cur->cg_cpu_start = now;
-    uint64_t elapsed_ns = sched_ticks_to_ns(elapsed_ticks);
-    int throttled = cg_cpu_account(cur->cgroup, elapsed_ns, now_ns);
-    if (!throttled)
-        return;
-    __atomic_store_n(&cur->cg_throttled, 1, __ATOMIC_RELEASE);
-    proc_sched_request_cpu(cpu_current_id(), 1);
-}
-
 void proc_sched_tick(int from_user)
 {
     task_t *cur = proc_current();
     if (!cur)
         return;
     uint64_t now = timer_get_ticks();
-    uint64_t now_ns = sched_ticks_to_ns(now);
-    cg_cpu_tick(now_ns);
-    sched_cg_cpu_account_current(cur, now, now_ns);
     sched_dl_replenish(now);
 
     if (sched_task_dl(cur) && cur->state == PROC_RUNNING) {
@@ -1866,8 +1841,7 @@ void kernel_preempt_at_irq_return(void)
      * Nothing else is runnable, so the yield can only keep `cur`.  Skipping
      * it keeps the IRQ handler shorter than the tick period on slow MCUs.
      */
-    if (proc_runq_load_sum() == 0 &&
-        !__atomic_load_n(&cur->cg_throttled, __ATOMIC_ACQUIRE))
+    if (proc_runq_load_sum() == 0)
         return;
     if (__atomic_exchange_n(&g_irq_return_preempt[cpu], 1, __ATOMIC_ACQ_REL))
         return;
@@ -2395,15 +2369,6 @@ int proc_runq_enqueue_locked(task_t *t) {
         return __atomic_load_n(&t->on_rq, __ATOMIC_RELAXED);
     if (sched_task_dl(t) && t->dl_throttled)
         return 0;
-    if (__atomic_load_n(&t->cg_throttled, __ATOMIC_ACQUIRE))
-        return 0;
-    if (t->cgroup) {
-        cg_node_t *cg = (cg_node_t *)t->cgroup;
-        if (__atomic_load_n(&cg->res.cpu.throttled, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&t->cg_throttled, 1, __ATOMIC_RELEASE);
-            return 0;
-        }
-    }
 
     unsigned cpu = t->cpu_id < CONFIG_NR_CPUS ? t->cpu_id : cpu_current_id();
 
@@ -2891,20 +2856,15 @@ static void context_switch_locked(task_t *next) {
          * the two values rather than a torn one, and a missed unthrottle check
          * simply runs on the next switch. */
         cg_cpu_state_t *cpu_state = &((cg_node_t *)prev->cgroup)->res.cpu;
-        uint64_t now_ns = sched_ticks_to_ns(now);
         if (__atomic_load_n(&cpu_state->quota, __ATOMIC_RELAXED) !=
                 CG_CPU_QUOTA_MAX ||
             __atomic_load_n(&cpu_state->throttled, __ATOMIC_RELAXED)) {
             uint64_t elapsed_ticks = now - prev->cg_cpu_start;
-            uint64_t elapsed_ns = sched_ticks_to_ns(elapsed_ticks);
-            int throttled = cg_cpu_account(prev->cgroup, elapsed_ns, now_ns);
-            if (throttled) {
-                __atomic_store_n(&prev->cg_throttled, 1, __ATOMIC_RELEASE);
-                cg_cpu_throttle_tasks(prev->cgroup);
-            } else if (__atomic_load_n(&prev->cg_throttled, __ATOMIC_ACQUIRE)) {
-                cg_cpu_throttle_tasks(prev->cgroup);
-            }
-            cg_cpu_check_unthrottle(prev->cgroup, now_ns);
+            uint64_t elapsed_ns = elapsed_ticks * 1000000000ULL / TICKS_PER_SEC;
+            int throttled = cg_cpu_account(prev->cgroup, elapsed_ns, now);
+            if (throttled)
+                prev->cg_throttled = 1;
+            cg_cpu_check_unthrottle(prev->cgroup, now);
         }
     }
 
@@ -3022,8 +2982,7 @@ static int sched_try_keep_current_locked(task_t *cur, int rt_throttled)
     if (!cur)
         return 0;
     int keep = 0;
-    if (!rt_throttled && !__atomic_load_n(&cur->cg_throttled, __ATOMIC_ACQUIRE) &&
-        !cur->affinity_migrate_pending &&
+    if (!rt_throttled && !cur->affinity_migrate_pending &&
         (cur->state == PROC_READY || cur->state == PROC_RUNNING)) {
         if (__atomic_load_n(&cur->on_rq, __ATOMIC_RELAXED))
             proc_runq_remove_locked(cur);
@@ -3117,10 +3076,7 @@ void sched(void) {
     int current_rt_throttled = rt_throttled && sched_task_rt(current);
     int current_dl_throttled =
         current && sched_task_dl(current) && current->dl_throttled;
-    int current_cg_throttled =
-        current && __atomic_load_n(&current->cg_throttled, __ATOMIC_ACQUIRE);
-    int current_throttled = current_rt_throttled || current_dl_throttled ||
-                            current_cg_throttled;
+    int current_throttled = current_rt_throttled || current_dl_throttled;
     task_t *picked = next;
     uint64_t nf = 0, cf = 0;
     /* The pair helper treats a NULL first task as an empty lock set.  Keep

@@ -16,7 +16,6 @@
 
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
 extern void a20_registry_task_exit(int pid);
-extern void a20_channel_task_exit(task_t *task);
 #endif
 /* Slot ownership in the Linux ABI hypervisor bridge is keyed on the pid, and
  * pids are recycled, so the keys have to go before the pid does. */
@@ -623,7 +622,6 @@ static void exit_task_services(void *opaque)
     udisk_task_exit(t->pid);
 #if defined(CONFIG_ABI_NATIVE) || defined(CONFIG_ABI_BOTH)
     a20_registry_task_exit(t->pid);
-    a20_channel_task_exit(t);
 #endif
 #ifdef A20_TASK_OBJECTS_ENABLED
     /* Native event consumers can use TASK_WAIT_NONBLOCK, just like pidfd /

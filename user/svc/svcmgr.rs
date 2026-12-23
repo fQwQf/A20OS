@@ -69,12 +69,6 @@ extern "C" {
         uid: u32,
         gid: u32,
         caps: u64,
-        max_handles: u32,
-        max_memory_mb: u32,
-        max_nproc: u32,
-        max_vmo_pages: u32,
-        cpu_quota_us: u32,
-        cpu_period_us: u32,
         out_task: *mut Handle,
     ) -> i64;
     fn a20_svcmgr_peer_creds(endpoint: Handle, out: *mut PeerCreds) -> i64;
@@ -157,13 +151,7 @@ struct Definition {
     allowed_caps: u64,
     ping_kind: u8,
     linux_abi: u8,
-    reserved: [u8; 2],
-    max_handles: u32,
-    max_memory_mb: u32,
-    max_nproc: u32,
-    max_vmo_pages: u32,
-    cpu_quota_us: u32,
-    cpu_period_us: u32,
+    reserved: [u8; 6],
 }
 
 impl Definition {
@@ -181,13 +169,7 @@ impl Definition {
             allowed_caps: 0,
             ping_kind: 0,
             linux_abi: 0,
-            reserved: [0; 2],
-            max_handles: 0,
-            max_memory_mb: 0,
-            max_nproc: 0,
-            max_vmo_pages: 0,
-            cpu_quota_us: 0,
-            cpu_period_us: 0,
+            reserved: [0; 6],
         }
     }
 }
@@ -647,12 +629,6 @@ fn spawn_one(service: &mut Service, root: Handle, output: Handle, queue: Handle)
             service.def.uid,
             service.def.gid,
             service.def.caps,
-            service.def.max_handles,
-            service.def.max_memory_mb,
-            service.def.max_nproc,
-            service.def.max_vmo_pages,
-            service.def.cpu_quota_us,
-            service.def.cpu_period_us,
             &mut task,
         )
     };
@@ -1604,12 +1580,6 @@ mod manager_tests {
     static NOW_MS: AtomicU64 = AtomicU64::new(2_000);
     static NEXT_HANDLE: AtomicU32 = AtomicU32::new(100);
     static SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
-    static LAST_SPAWN_MAX_HANDLES: AtomicU32 = AtomicU32::new(0);
-    static LAST_SPAWN_MAX_MEMORY_MB: AtomicU32 = AtomicU32::new(0);
-    static LAST_SPAWN_MAX_NPROC: AtomicU32 = AtomicU32::new(0);
-    static LAST_SPAWN_MAX_VMO_PAGES: AtomicU32 = AtomicU32::new(0);
-    static LAST_SPAWN_CPU_QUOTA_US: AtomicU32 = AtomicU32::new(0);
-    static LAST_SPAWN_CPU_PERIOD_US: AtomicU32 = AtomicU32::new(0);
     static KILL_COUNT: AtomicU32 = AtomicU32::new(0);
     static CLOSE_COUNT: AtomicU32 = AtomicU32::new(0);
     static WATCH_CALL_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -1618,34 +1588,6 @@ mod manager_tests {
     static REGISTRY_REPLY_STATUS: AtomicI32 = AtomicI32::new(0);
     static REGISTRY_REPLY_LOG: Mutex<std::vec::Vec<i32>> = Mutex::new(std::vec::Vec::new());
     static EXIT_AFTER_SLEEP: AtomicI32 = AtomicI32::new(0);
-
-    #[test]
-    fn manifest_handle_quota_is_forwarded_to_spawn() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        reset_stubs();
-        let mut service = service();
-        service.def.max_handles = 64;
-        service.def.max_memory_mb = 128;
-        service.def.max_nproc = 32;
-        service.def.max_vmo_pages = 256;
-        service.def.cpu_quota_us = 50000;
-        service.def.cpu_period_us = 100000;
-        assert_eq!(spawn_one(&mut service, 2, 3, 4), 0);
-        assert_eq!(LAST_SPAWN_MAX_HANDLES.load(Ordering::SeqCst), 64);
-        assert_eq!(LAST_SPAWN_MAX_MEMORY_MB.load(Ordering::SeqCst), 128);
-        assert_eq!(LAST_SPAWN_MAX_NPROC.load(Ordering::SeqCst), 32);
-        assert_eq!(LAST_SPAWN_MAX_VMO_PAGES.load(Ordering::SeqCst), 256);
-        assert_eq!(LAST_SPAWN_CPU_QUOTA_US.load(Ordering::SeqCst), 50000);
-        assert_eq!(LAST_SPAWN_CPU_PERIOD_US.load(Ordering::SeqCst), 100000);
-        assert_eq!(SPAWN_COUNT.load(Ordering::SeqCst), 1);
-        assert_ne!(service.task.raw(), HANDLE_NULL);
-        assert_ne!(service.client_ep.raw(), HANDLE_NULL);
-        assert_ne!(service.ping_ep.raw(), HANDLE_NULL);
-        // Release owned handles before the next test resets the mock state.
-        let _ = service.task.take();
-        let _ = service.client_ep.take();
-        let _ = service.ping_ep.take();
-    }
 
     #[test]
     fn manifest_args_are_split_in_place_without_allocation() {
@@ -1736,12 +1678,6 @@ mod manager_tests {
         NOW_MS.store(2_000, Ordering::SeqCst);
         NEXT_HANDLE.store(100, Ordering::SeqCst);
         SPAWN_COUNT.store(0, Ordering::SeqCst);
-        LAST_SPAWN_MAX_HANDLES.store(0, Ordering::SeqCst);
-        LAST_SPAWN_MAX_MEMORY_MB.store(0, Ordering::SeqCst);
-        LAST_SPAWN_MAX_NPROC.store(0, Ordering::SeqCst);
-        LAST_SPAWN_MAX_VMO_PAGES.store(0, Ordering::SeqCst);
-        LAST_SPAWN_CPU_QUOTA_US.store(0, Ordering::SeqCst);
-        LAST_SPAWN_CPU_PERIOD_US.store(0, Ordering::SeqCst);
         KILL_COUNT.store(0, Ordering::SeqCst);
         CLOSE_COUNT.store(0, Ordering::SeqCst);
         WATCH_CALL_COUNT.store(0, Ordering::SeqCst);
@@ -1844,20 +1780,8 @@ mod manager_tests {
         _uid: u32,
         _gid: u32,
         _caps: u64,
-        max_handles: u32,
-        max_memory_mb: u32,
-        max_nproc: u32,
-        max_vmo_pages: u32,
-        cpu_quota_us: u32,
-        cpu_period_us: u32,
         out_task: *mut Handle,
     ) -> i64 {
-        LAST_SPAWN_MAX_HANDLES.store(max_handles, Ordering::SeqCst);
-        LAST_SPAWN_MAX_MEMORY_MB.store(max_memory_mb, Ordering::SeqCst);
-        LAST_SPAWN_MAX_NPROC.store(max_nproc, Ordering::SeqCst);
-        LAST_SPAWN_MAX_VMO_PAGES.store(max_vmo_pages, Ordering::SeqCst);
-        LAST_SPAWN_CPU_QUOTA_US.store(cpu_quota_us, Ordering::SeqCst);
-        LAST_SPAWN_CPU_PERIOD_US.store(cpu_period_us, Ordering::SeqCst);
         unsafe { *out_task = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst) };
         SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
         0

@@ -929,6 +929,9 @@ $(OBJ_DIR)/cmds/core/audioplay.o: ../kernel/include/uapi/a20/audio.h
 $(OBJ_DIR)/cmds/core/parainstaller.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/core/parainstaller.o: ../kernel/include/uapi/a20/para_pmu.h
 
+$(OBJ_DIR)/cmds/core/paraseatd.o: CFLAGS += -I../kernel/include
+$(OBJ_DIR)/cmds/core/paraseatd.o: ../kernel/include/uapi/a20/para_pmu.h ../kernel/include/uapi/a20/para_seat.h ../kernel/include/uapi/a20/framebuffer.h
+
 $(OBJ_DIR)/cmds/net/aic8800d.o: CFLAGS += -I../kernel/include
 $(OBJ_DIR)/cmds/net/aic8800d.o: ../kernel/include/uapi/a20/aic8800.h
 

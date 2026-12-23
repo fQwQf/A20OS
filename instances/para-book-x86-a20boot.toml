@@ -1,0 +1,31 @@
+# PARA-COM Gen2 x86_64 核心卡 (Para-Core-U18A Intel 18A coreboot + Para-Core-Medusa AMD Zen 6) A20Boot.efi Stage-2.5 救援实例
+name = "para-book-x86-a20boot"
+description = "PARA-COM Gen2 x86_64 (Intel 18A / AMD Zen 6) 32 MiB NOR Stage-2.5 BOOTX64.EFI + ParaInstaller + PST1 seat"
+arch = "x86_64"
+board = "x86_64-pc"
+abi = "linux"
+
+[kernel]
+bringup = false
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+smp = 16
+allow_unverified_smp = true
+
+[rootfs]
+early_drivers = [
+  "usb-storage", "usb-hub", "usb-hid", "xhci", "cmos-rtc", "nvme", "ps2",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+boot_report = true
+report = "error"

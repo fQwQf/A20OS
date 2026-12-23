@@ -54,7 +54,7 @@ graph TD
 | 机制 | 位置 | 语义 |
 |------|------|------|
 | `channel_call` 融合 RPC | `syscall 0x0508` | 一次陷入完成请求发送 + 回复等待 |
-| 时间片捐赠 | `proc_park_commit_donate` | 同步 IPC 把剩余时间片直接交给同 CPU 的被调者（含 SMP 同核；跨核回退） |
+| 时间片捐赠 | `proc_park_commit_donate` | 同步 IPC 把剩余时间片直接交给被调者（仅 UP） |
 | 服务监管 svcmgr | `user/svc/svcmgr.rs` | 清单拉起、健康探针、崩溃检测、指数退避重启、注册表 serve |
 | 服务注册表 | `syscall 0x0A03` | 按名解析服务端点，崩溃后自动重绑 |
 | 共享内存 SPSC 环 | `user/liba20rt/a20_shmring.h` | 跨进程数据面，非满非空路径零 syscall |
@@ -64,7 +64,7 @@ graph TD
 | drvmod 模块加载 | `kernel/drvmod/loader.c` | ELF ET_REL 装载 + `.a20drv` 描述段 + DriverEntry |
 | 双态部署环境层 | `kernel/include/drivers/dual/drv_env.h` | 提供 `KERNEL/USER/DRVMOD` 三后端；当前样板实际使用 USER 与 DRVMOD，尚非完整同源双态驱动 |
 | IOMMU bring-up | `kernel/drivers/iommu/riscv_iommu.c` | RISC-V IOMMU DDT/CQ/FQ、动态原生/用户 per-device domain、map/unmap 与 fault 消费；已有 QEMU EDU DMA/隔离验证，AMD-Vi 翻译后端仍未实现 |
-| 对象统计与配额 | `/proc/a20/objects`、`task_spawn` v8/v9 | 七项实时对象计数 + 累计计数审计 + 句柄硬配额 + 服务资源组（VMO 物化页与 CPU 带宽配额） |
+| 对象统计与配额 | `/proc/a20/objects` | 七项实时对象计数 + 累计计数审计 + 句柄硬配额 |
 | vDSO | `kernel/vdso/riscv64/vdso.S` | `clock_gettime` 等零陷入读取 |
 | 用户态文件系统层 | `kernel/fs/uxfs/` + `user/svc/ufsd.c` | uxfs 代理把 vnode ops 经 Channel 转发给 ufsd 多人格宿主（fat/ext4/iso9660/ntfs-ro）；块 IO 经受控 fs_block_io 进入内核块层 |
 
@@ -96,11 +96,11 @@ graph TD
 
 ### 对象与能力（Native ABI 底座）
 
-统一句柄表 + 14 位 rights + 时态约束 + BLP 安全标签；类型化对象生命周期；Channel 句柄传递（`ρ_recv = ρ_send ∩ ρ_transfer`）；按撤销组批量失效能力副本（`handle_control` `MAKE_REVOCABLE`/`REVOKE`，dup/spawn/channel 传播同一组 id，撤销后所有副本查找返回 `ACCESS`）；EventQ 统一等待（任务退出、设备信号等事件源）。
+统一句柄表 + 14 位 rights + 时态约束 + BLP 安全标签；类型化对象生命周期；Channel 句柄传递（`ρ_recv = ρ_send ∩ ρ_transfer`）；EventQ 统一等待（任务退出、设备信号等事件源）。
 
 ### IPC 快路径
 
-`channel_call` 一次陷入完成"发送请求 + 等待回复"，单次句柄查找与参数校验；阻塞调用默认使用每调用私有回复端点，避免共享服务端点上的多客户端回复错配；服务端唤醒走 priority-preempt 快路径，两个 ABI 共享。时间片捐赠在此基础上把同步 IPC 的两次调度排队减少为一次直接切换（同 CPU，含 SMP 同核；跨核回退 priority-preempt）。
+`channel_call` 一次陷入完成"发送请求 + 等待回复"，单次句柄查找与参数校验；服务端唤醒走 priority-preempt 快路径，两个 ABI 共享。时间片捐赠在此基础上把同步 IPC 的两次调度排队减少为一次直接切换（UP）。
 
 ### 服务化与稳定性
 

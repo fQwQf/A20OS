@@ -12,12 +12,9 @@
 
 契约：
 
-- **每调用私有回复（阻塞默认路径）**：每次阻塞 `channel_call` 创建一对私有回复 channel，请求消息绑定服务侧回复端点；服务在来源端点上的下一次 `channel_send` 自动路由到该私有端点，因此多个客户端并发调用同一服务端点不会互相拿到对方的回复。原子丢弃/关闭消息时释放私有端点，等待方收到 `CANCELED`；调用被信号打断时私有端点进入任务孤链接管列表，避免服务端回复时看到突然关闭的对端。远端集群代理端点（`A20_CHAN_TYPE_REMOTE`）不启用该路径；
-- 回复阶段复用 `recv_begin_donate` 的同核时间片捐赠；私有回复路径等待自己的 reply endpoint 时，通过 `reply_donate_from` 指向原请求端点，仍可把 CPU 直接交给停在原服务端点上的接收者（SMP 同 CPU 同样生效），回退时唤醒的也是原服务端点；
-- `A20_MSG_LEGACY_REPLY` 显式选择旧的共享端点回复路径；`A20_MSG_NONBLOCK` 语义与普通 send/recv 一致且保持共享端点语义；
+- 回复阶段复用 `recv_begin_donate`（UP 下含捐赠语义）；
 - 句柄随请求/回复传递，接收权限按 `ρ_recv = ρ_send ∩ ρ_transfer` 收敛；
-- 小消息（≤ `A20_CH_INLINE_DATA_BYTES`，hosted 256 B / MCU 64 B）在 `channel_send`/`channel_call` 的栈上内联缓冲中拷贝，避免每条消息一次 `kmalloc`/`kfree`；更大负载仍走堆缓冲；
-- 对端关闭返回 `CANCELED`；
+- 对端关闭返回 `CANCELED`；`NONBLOCK` 语义与普通 send/recv 一致；
 - 发送方必须用 NULL 句柄数组表示"无句柄"（空数组被视为非法参数）。
 
 ## 时间片捐赠（同步 IPC 快路径）
@@ -28,14 +25,14 @@
 
 - 捐赠深度恒为 1（捐赠者已 BLOCKED，不可再运行）；
 - 跨 CPU、目标未停驻等不满足条件时回退普通调度路径，行为与常规 park/wake 完全一致；
-- **同核捐赠（含 SMP）**：仅当目标任务已完全 PARKED、BLOCKED 且位于当前 CPU 时直接切换；跨 CPU、目标处于 PREPARING 或其他不满足条件的情况回退普通 park/wake 与 priority-preempt 路径；
+- **仅限 UP**（`CONFIG_NR_CPUS == 1`）：SMP 下捐赠需要跨核唤醒簿记（`kernel/proc/current.c` 的 `PER_CPU_CURRENT_VALIDATION`），当前禁用，SMP 一律走验证过的普通 park/wake 路径；
 - send 阶段的唤醒必须延迟（`a20_channel_send_dwc` 的 `defer_wake`），捐赠不可行时由 `recv_begin_donate` 补发延迟唤醒。
 
 ## 服务监管协议（svcmgr）
 
 `user/svc/svcmgr.rs` 是系统监管者（`svcman.c` 是最小自愈演示，见 [00-design.md](00-design.md) 的命名说明）：
 
-- 清单与依赖：`/etc/a20/services.conf` 是受保护的服务清单（root:root、组/其他不可写），`[service NAME]` 段按文件顺序拉起；每段声明 `path`、`endpoint_slot`、`ping`、`uid`/`gid`/`caps` 与 `allow_uid`/`allow_gid`/`allow_caps`，可选的 `max_handles` 给该 Native 服务设置独立的能力表硬配额（通过 `task_spawn` v8 在子进程 runnable 前应用），可选的 `max_memory_mb` 通过 v4 `RLIMIT_AS` 基线限制其 Native 地址空间/映射增长，可选的 `max_nproc` 通过 v4 `RLIMIT_NPROC` 限制其 uid 下的任务/线程数量（适合独立 uid 服务），可选的 `max_vmo_pages` 与 `cpu_quota_us`/`cpu_period_us` 通过 `task_spawn` v9 的独立服务 cgroup 资源组限制物化 VMO 物理页与 CPU 带宽。组名在加载期从 `/etc/group` 的第三字段解析，`%ARCH%` 与 `%A20_UFSD_BLK%` 在加载期展开；未知键、未知组、重复项与越界 capability 使 supervisor 启动失败，不存在编译期回退表。`args` 按空格切分为 argv（`argv[0]`=程序名，向量以空指针结尾）传给 `task_spawn`；
+- 清单与依赖：`/etc/a20/services.conf` 是受保护的服务清单（root:root、组/其他不可写），`[service NAME]` 段按文件顺序拉起；每段声明 `path`、`endpoint_slot`、`ping`、`uid`/`gid`/`caps` 与 `allow_uid`/`allow_gid`/`allow_caps`。组名在加载期从 `/etc/group` 的第三字段解析，`%ARCH%` 与 `%A20_UFSD_BLK%` 在加载期展开；未知键、未知组、重复项与越界 capability 使 supervisor 启动失败，不存在编译期回退表。`args` 按空格切分为 argv（`argv[0]`=程序名，向量以空指针结尾）传给 `task_spawn`；
 - Linux-ABI 服务：`linux_abi = 1` 的服务通过 `task_clone` + `execve` 启动，继承 supervisor 的 root 凭证，由 EXITED 事件监督并用同一 flap 预算重启（authd 走此类）；Native 服务则用带 uid/gid/caps 的 `task_spawn`；
 - 端点传递：`task_spawn` v2 的 `target_slot` 把服务端点安装到子进程固定槽位（服务以编译期常量命名自己的端点），无需全局注册表；
 - 崩溃检测：EventQ watch 服务 TASK handle 的 `A20_EVENT_EXITED`，`ev.data0` 即退出码；
@@ -107,9 +104,7 @@
 ## 对象统计与配额
 
 - 计数器（`kernel/include/ipc/objstats.h`）：全局原子计数 `handles / channel_eps / eventqs / vmos / vmo_pages / irq_bindings / vfiles`（七项实时对象计数），覆盖安装/移除/销毁全部路径，只读暴露在 `/proc/a20/objects`；另有累计计数 `vmo_dirty_frames`（buddy 复用未清零帧的合法信号，永不下降，不属于泄漏基线）；
-- 句柄配额：每任务 native 句柄硬上限 4096（`A20_HT_DEFAULT_QUOTA`），三个安装入口统一以 `NO_SPACE` 拒绝超额；服务清单的 `max_handles` 经 spawn v8 在子进程 runnable 前原子设置该配额；
-- 聚合限制：`task_get_limits`/`task_set_limits` 读取并设置句柄配额、Native 地址空间/VMO 预算（`max_memory_bytes`）与每进程线程上限（`max_threads`，独立于 uid 级 `RLIMIT_NPROC`）；线程上限在线程组链接点检查，超额返回 `NO_SPACE`；
-- 服务资源组：`task_spawn` v9 的 `vmo_page_quota`/`cpu_quota_us`/`cpu_period_us` 在子进程 runnable 前建立 standalone cgroup；VMO 物化页在 `cg_mem_charge_shared_anon` 中同时受 `rss`/`limit` 与 `vmo_pages`/`vmo_limit` 约束，CPU 运行时间在 tick 与上下文切换按纳秒计费，超限组在周期内 throttle、周期边界由 `cg_cpu_tick` 解除并重新入队；
+- 句柄配额：每任务 native 句柄硬上限 4096（`A20_HT_DEFAULT_QUOTA`），三个安装入口统一以 `NO_SPACE` 拒绝超额；
 - 崩溃/重启循环后七项实时计数器必须回归基线（泄漏审计）。
 
 ## 用户态文件系统协议（uxfs ↔ ufsd）

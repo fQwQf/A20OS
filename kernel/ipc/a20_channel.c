@@ -50,221 +50,6 @@ extern void a20_object_release(void *object, uint16_t type);
 
 static spinlock_t g_ch_lock = SPINLOCK_INIT;
 
-/*
- * Per-call private reply routing.
- *
- * A blocking channel_call allocates a private channel pair.  The request
- * message is associated with the service-side endpoint through a side table
- * keyed by the message pointer (the message itself stays layout-compatible
- * with the Rust send transaction).  On a successful receive the binding is
- * moved to the receiver task's pending list, keyed by the source endpoint;
- * the receiver's next channel_send on that endpoint is redirected to the
- * private reply endpoint.  If the message is discarded instead (peer close,
- * type mismatch, queue teardown) the private endpoint is released so the
- * waiting caller observes CANCELED rather than a lost RPC.
- */
-struct ch_reply_binding {
-    struct ch_reply_binding *next;
-    a20_ch_message_t        *msg;
-    a20_channel_ep_t        *reply_ep;
-};
-
-static spinlock_t g_ch_reply_lock = SPINLOCK_INIT;
-static struct ch_reply_binding *g_ch_reply_bindings;
-
-#define A20_CH_REPLY_ORPHAN_MAX 8u
-
-static int ch_reply_bind_message(a20_ch_message_t *msg,
-                                 a20_channel_ep_t *reply_ep)
-{
-    if (!msg || !reply_ep)
-        return 0;
-    struct ch_reply_binding *binding = kmalloc(sizeof(*binding));
-    if (!binding)
-        return -1;
-    binding->msg = msg;
-    binding->reply_ep = reply_ep;
-    uint64_t flags = spin_lock_irqsave(&g_ch_reply_lock);
-    binding->next = g_ch_reply_bindings;
-    g_ch_reply_bindings = binding;
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-    return 0;
-}
-
-static a20_channel_ep_t *ch_reply_unbind_message(a20_ch_message_t *msg)
-{
-    if (!msg)
-        return NULL;
-    struct ch_reply_binding *found = NULL;
-    uint64_t flags = spin_lock_irqsave(&g_ch_reply_lock);
-    struct ch_reply_binding **pp = &g_ch_reply_bindings;
-    while (*pp) {
-        if ((*pp)->msg == msg) {
-            found = *pp;
-            *pp = found->next;
-            found->next = NULL;
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-    if (!found)
-        return NULL;
-    a20_channel_ep_t *reply_ep = found->reply_ep;
-    kfree(found);
-    return reply_ep;
-}
-
-/* Called by a20_channel_recv_note_sender with ep->lock held.  Only moves
- * pointers and takes the source endpoint reference; releasing the binding
- * object under the endpoint lock is a short kmalloc free, while the reply
- * endpoint itself is released later outside channel locks. */
-static void ch_reply_extract_locked(a20_channel_ep_t *ep,
-                                    a20_ch_message_t *msg)
-{
-    if (!ep || !msg)
-        return;
-    task_t *cur = proc_current();
-    if (!cur)
-        return;
-    a20_channel_ep_t *reply = NULL;
-    struct ch_reply_binding *found = NULL;
-    uint64_t flags = spin_lock_irqsave(&g_ch_reply_lock);
-    struct ch_reply_binding **pp = &g_ch_reply_bindings;
-    while (*pp) {
-        if ((*pp)->msg == msg) {
-            found = *pp;
-            *pp = found->next;
-            found->next = NULL;
-            reply = found->reply_ep;
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-    if (!reply)
-        return;
-    kfree(found);
-    refcount_inc(&ep->refcount);
-    reply->pending_from = ep;
-    reply->pending_next = NULL;
-    flags = spin_lock_irqsave(&g_ch_reply_lock);
-    if (cur->a20_ch_reply_tail) {
-        ((a20_channel_ep_t *)cur->a20_ch_reply_tail)->pending_next = reply;
-    } else {
-        cur->a20_ch_reply_head = reply;
-    }
-    cur->a20_ch_reply_tail = reply;
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-}
-
-a20_channel_ep_t *a20_channel_task_take_reply(task_t *task,
-                                              a20_channel_ep_t *from_ep)
-{
-    if (!task || !from_ep)
-        return NULL;
-    a20_channel_ep_t *found = NULL;
-    a20_channel_ep_t *from_ref = NULL;
-    uint64_t flags = spin_lock_irqsave(&g_ch_reply_lock);
-    a20_channel_ep_t *prev = NULL;
-    a20_channel_ep_t *cur = (a20_channel_ep_t *)task->a20_ch_reply_head;
-    while (cur) {
-        if (cur->pending_from == from_ep) {
-            if (prev)
-                prev->pending_next = cur->pending_next;
-            else
-                task->a20_ch_reply_head = cur->pending_next;
-            if (task->a20_ch_reply_tail == cur)
-                task->a20_ch_reply_tail = prev;
-            cur->pending_next = NULL;
-            from_ref = cur->pending_from;
-            cur->pending_from = NULL;
-            found = cur;
-            break;
-        }
-        prev = cur;
-        cur = cur->pending_next;
-    }
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-    if (from_ref)
-        a20_channel_ep_release(from_ref);
-    return found;
-}
-
-void a20_channel_task_orphan_reply(task_t *task, a20_channel_ep_t *ep)
-{
-    if (!ep)
-        return;
-    if (!task) {
-        a20_channel_ep_release(ep);
-        return;
-    }
-    a20_channel_ep_t *evict = NULL;
-    a20_channel_ep_t *first = NULL;
-    a20_channel_ep_t *first_prev = NULL;
-    uint64_t flags = spin_lock_irqsave(&g_ch_reply_lock);
-    unsigned orphans = 0;
-    a20_channel_ep_t *prev = NULL;
-    a20_channel_ep_t *cur = (a20_channel_ep_t *)task->a20_ch_reply_head;
-    while (cur) {
-        if (!cur->pending_from) {
-            orphans++;
-            if (!first) {
-                first = cur;
-                first_prev = prev;
-            }
-        }
-        prev = cur;
-        cur = cur->pending_next;
-    }
-    if (orphans >= A20_CH_REPLY_ORPHAN_MAX && first) {
-        if (first_prev)
-            first_prev->pending_next = first->pending_next;
-        else
-            task->a20_ch_reply_head = first->pending_next;
-        if (task->a20_ch_reply_tail == first)
-            task->a20_ch_reply_tail = first_prev;
-        first->pending_next = NULL;
-        evict = first;
-    }
-    ep->pending_from = NULL;
-    ep->pending_next = NULL;
-    if (task->a20_ch_reply_tail)
-        ((a20_channel_ep_t *)task->a20_ch_reply_tail)->pending_next = ep;
-    else
-        task->a20_ch_reply_head = ep;
-    task->a20_ch_reply_tail = ep;
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-    if (evict)
-        a20_channel_ep_release(evict);
-}
-
-void a20_channel_task_exit(task_t *task)
-{
-    if (!task)
-        return;
-    void *outgoing = __atomic_exchange_n(&task->a20_ch_send_reply, NULL,
-                                         __ATOMIC_ACQ_REL);
-    if (outgoing)
-        a20_channel_ep_release((a20_channel_ep_t *)outgoing);
-    a20_channel_ep_t *list = NULL;
-    uint64_t flags = spin_lock_irqsave(&g_ch_reply_lock);
-    list = (a20_channel_ep_t *)task->a20_ch_reply_head;
-    task->a20_ch_reply_head = NULL;
-    task->a20_ch_reply_tail = NULL;
-    spin_unlock_irqrestore(&g_ch_reply_lock, flags);
-    while (list) {
-        a20_channel_ep_t *next = list->pending_next;
-        a20_channel_ep_t *from = list->pending_from;
-        list->pending_next = NULL;
-        list->pending_from = NULL;
-        a20_channel_ep_release(list);
-        if (from)
-            a20_channel_ep_release(from);
-        list = next;
-    }
-}
-
 /* ---- crash trace ring (diagnostics) ---- */
 #define CH_TRACE_ENTRIES 64
 struct ch_trace_ent {
@@ -334,8 +119,6 @@ void a20_channel_trace_dump(void)
     }
 }
 
-static void ch_msg_free(a20_ch_message_t *msg, int release_refs);
-
 static a20_ch_message_t *ch_msg_alloc(const void *data, uint32_t data_len,
                                       a20_ch_handle_info_t *handles,
                                       uint32_t handle_count)
@@ -393,20 +176,6 @@ static a20_ch_message_t *ch_msg_alloc(const void *data, uint32_t data_len,
         void *hbuf = msg->data + data_len;
         memcpy(hbuf, handles, handle_count * sizeof(a20_ch_handle_info_t));
     }
-    if (sender) {
-        a20_channel_ep_t *reply = (a20_channel_ep_t *)__atomic_exchange_n(
-            &sender->a20_ch_send_reply, NULL, __ATOMIC_ACQ_REL);
-        if (reply) {
-            if (ch_reply_bind_message(msg, reply) < 0) {
-                __atomic_store_n(&sender->a20_ch_send_reply, reply,
-                                 __ATOMIC_RELEASE);
-                /* Rust's send_with releases the per-handle refs it took
-                 * before calling alloc; free the message storage only. */
-                kfree(msg);
-                return NULL;
-            }
-        }
-    }
     return msg;
 }
 
@@ -419,9 +188,6 @@ static void ch_msg_free(a20_ch_message_t *msg, int release_refs)
 {
     if (!msg) return;
     a20_channel_trace(8, release_refs, msg, NULL, 0);
-    a20_channel_ep_t *reply = ch_reply_unbind_message(msg);
-    if (reply)
-        a20_channel_ep_release(reply);
     if (msg->data_len == 0xDEADBEEF) {
         printf("[CH-MSG-DOUBLE-FREE] msg=%p release_refs=%d cpu=%u\n",
                (void *)msg, release_refs, cpu_current_id());
@@ -745,7 +511,6 @@ void a20_channel_recv_note_sender(a20_channel_ep_t *ep, a20_ch_message_t *msg)
 {
     if (!ep || !msg)
         return;
-    ch_reply_extract_locked(ep, msg);
     if (!msg->sender_valid) {
         ep->last_pid = 0;
         ep->last_uid = ep->last_euid = (uint32_t)-1;
@@ -863,11 +628,8 @@ static void ch_donate_fallback_wake(void *context)
     if (!ep)
         return;
 
-    /* A private reply wait donates to the service waiter parked on the
-     * source request endpoint's peer, not on this private endpoint's peer. */
-    a20_channel_ep_t *source = ep->reply_donate_from ? ep->reply_donate_from : ep;
     spin_lock(&g_ch_lock);
-    a20_channel_ep_t *peer = source->peer;
+    a20_channel_ep_t *peer = ep->peer;
 #ifdef CONFIG_CHANNEL_DONATE_TEST
     unsigned woken = 0;
     if (peer && !peer->peer_closed)
@@ -998,10 +760,8 @@ int64_t a20_channel_recv_begin_donate(a20_channel_ep_t *ep, uint32_t flags,
             if (linked) {
                 task_t *target = NULL;
                 if (donate) {
-                    a20_channel_ep_t *source =
-                        ep->reply_donate_from ? ep->reply_donate_from : ep;
                     spin_lock(&g_ch_lock);
-                    a20_channel_ep_t *peer = source->peer;
+                    a20_channel_ep_t *peer = ep->peer;
                     if (peer && !peer->peer_closed)
                         target = wait_queue_peek_key(&peer->waiters,
                                                      A20_CH_WAIT_RECV);

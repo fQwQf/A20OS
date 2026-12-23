@@ -112,7 +112,12 @@ EMBEDDED_DEVICE_DRIVER_SRCS += \
     $(KERNEL_DIR)/drivers/net/dwmac_rk.c \
     $(KERNEL_DIR)/drivers/net/aic8800_broker.c \
     $(KERNEL_DIR)/drivers/audio/es8388_i2s.c \
-    $(KERNEL_DIR)/drivers/platform/para/para_pmu_ec.c
+    $(KERNEL_DIR)/drivers/platform/para/para_pmu_ec.c \
+    $(KERNEL_DIR)/drivers/block/ufshcd_rk.c \
+    $(KERNEL_DIR)/drivers/platform/para/lt6911uxc_csi.c \
+    $(KERNEL_DIR)/drivers/input/tca8418_keypad.c \
+    $(KERNEL_DIR)/drivers/input/iqs7211e_tp.c \
+    $(KERNEL_DIR)/drivers/input/lis2dw12_imu.c
 endif
 
 DRIVER_TEST_SRCS :=

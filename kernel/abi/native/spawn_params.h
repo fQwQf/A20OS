@@ -8,7 +8,7 @@ static inline int a20_spawn_copy_params(const a20_task_spawn_args_t *user,
     uint32_t header[2];
     if (copy_from_user(header, user, sizeof(header)) < 0)
         return -A20_ERR_FAULT;
-    if (header[1] < 1 || header[1] > 9)
+    if (header[1] < 1 || header[1] > 7)
         return -A20_ERR_INVALID_ARGUMENT;
     uint32_t minimum =
         header[1] == 1 ? A20_TASK_SPAWN_ARGS_V1_SIZE :
@@ -17,9 +17,7 @@ static inline int a20_spawn_copy_params(const a20_task_spawn_args_t *user,
         header[1] == 4 ? A20_TASK_SPAWN_ARGS_V4_SIZE :
         header[1] == 5 ? A20_TASK_SPAWN_ARGS_V5_SIZE :
         header[1] == 6 ? A20_TASK_SPAWN_ARGS_V6_SIZE :
-        header[1] == 7 ? A20_TASK_SPAWN_ARGS_V7_SIZE :
-        header[1] == 8 ? A20_TASK_SPAWN_ARGS_V8_SIZE :
-                         A20_TASK_SPAWN_ARGS_V9_SIZE;
+                         A20_TASK_SPAWN_ARGS_V7_SIZE;
     if (header[0] < minimum)
         return -A20_ERR_INVALID_ARGUMENT;
     memset(out, 0, sizeof(*out));
@@ -92,25 +90,6 @@ static inline int a20_spawn_copy_params(const a20_task_spawn_args_t *user,
             return -A20_ERR_INVALID_ARGUMENT;
         if (!(out->integrity_flags & A20_SPAWN_SET_INTEGRITY) &&
             out->integrity != 0)
-            return -A20_ERR_INVALID_ARGUMENT;
-    }
-    if (out->version < 8) {
-        if (out->handle_quota || out->reserved4)
-            return -A20_ERR_INVALID_ARGUMENT;
-    } else if (out->reserved4) {
-        return -A20_ERR_INVALID_ARGUMENT;
-    }
-    if (out->version < 9) {
-        if (out->vmo_page_quota || out->cpu_quota_us ||
-            out->cpu_period_us || out->reserved5)
-            return -A20_ERR_INVALID_ARGUMENT;
-    } else {
-        if (out->reserved5 ||
-            out->vmo_page_quota > 0x00100000u ||
-            out->cpu_quota_us > 1000000000u ||
-            (!out->cpu_quota_us && out->cpu_period_us) ||
-            (out->cpu_period_us != 0 &&
-             (out->cpu_period_us < 1000u || out->cpu_period_us > 1000000000u)))
             return -A20_ERR_INVALID_ARGUMENT;
     }
     return A20_OK;

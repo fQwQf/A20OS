@@ -306,3 +306,33 @@ name = "para-pmu-ec"
 source = "kernel/drvmod/modules/para_pmu_ec.c"
 arches = ["aarch64"]
 description = "Para FUSB302B/BQ25798 0ms UPS, TPS25940L staggered SATA, AH1806 lid switch & physical presence gate"
+
+[[driver]]
+name = "ufshcd"
+source = "kernel/drvmod/modules/ufshcd.c"
+arches = ["aarch64"]
+description = "JEDEC UFSHCI v2.1 4096-byte native block controller (Para Pocket RK3576 128 GB UFS 2.0)"
+
+[[driver]]
+name = "lt6911uxc-csi"
+source = "kernel/drvmod/modules/lt6911uxc_csi.c"
+arches = ["aarch64"]
+description = "Lontium LT6911UXC HDMI 1.4b to 4-lane MIPI-CSI0 sub-3.8ms hardware KVM capture bridge"
+
+[[driver]]
+name = "tca8418-keypad"
+source = "kernel/drvmod/modules/tca8418_keypad.c"
+arches = ["aarch64"]
+description = "TI TCA8418RTWR I2C 8x10 62-key backlit QWERTY thumb keyboard matrix (Para Pocket)"
+
+[[driver]]
+name = "iqs7211e-tp"
+source = "kernel/drvmod/modules/iqs7211e_tp.c"
+arches = ["aarch64"]
+description = "Azoteq IQS7211E I2C 16x16mm optical/capacitive thumb trackpad (Para Pocket)"
+
+[[driver]]
+name = "lis2dw12-imu"
+source = "kernel/drvmod/modules/lis2dw12_imu.c"
+arches = ["aarch64"]
+description = "ST LIS2DW12TR I2C 3-axis accelerometer for 180-deg magnetic rack-mount orientation"

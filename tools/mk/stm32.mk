@@ -163,3 +163,7 @@ endif
 .PHONY: flash-para-ec-openocd
 flash-para-ec-openocd: kernel-only
 	openocd -f $(STM32_OPENOCD_INTERFACE) -c "transport select $(STM32_OPENOCD_TRANSPORT); adapter speed $(STM32_OPENOCD_ADAPTER_KHZ)" -f target/stm32g4x.cfg -c "program $(BUILD_DIR)/kernel.elf verify reset exit"
+
+.PHONY: flash-para-kvm-openocd
+flash-para-kvm-openocd: kernel-only
+	openocd -f $(STM32_OPENOCD_INTERFACE) -c "transport select $(STM32_OPENOCD_TRANSPORT); adapter speed $(STM32_OPENOCD_ADAPTER_KHZ)" -f target/at32f4xx.cfg -c "program $(BUILD_DIR)/kernel.elf verify reset exit"

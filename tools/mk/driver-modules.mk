@@ -26,7 +26,7 @@ endif
 EARLY_DRVMOD_MODULES := $(or $(strip $(EARLY_DRIVER_SELECTION)),$(filter-out dw-sdio.a20drv sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(SURFACE_BOOT_MODULES))
 DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(SURFACE_RUNTIME_MODULES) $(DRIVER_SELECTION))
 else ifneq ($(filter para,$(MACHINE_PROFILE))$(filter para-rk,$(BOARD)),)
-PARA_BOOT_MODULES := dw-sdio.a20drv sdhci.a20drv ahci.a20drv nvme.a20drv     xhci.a20drv xhci-platform.a20drv usb-hub.a20drv usb-storage.a20drv usb-hid.a20drv usb-cdc-ncm.a20drv     dwmac-rk.a20drv r8169.a20drv rtw89-pci.a20drv aic8800-sdio.a20drv     i2c-designware.a20drv i2c-hid.a20drv es8388-codec.a20drv para-pmu-ec.a20drv
+PARA_BOOT_MODULES := dw-sdio.a20drv sdhci.a20drv ahci.a20drv nvme.a20drv     xhci.a20drv xhci-platform.a20drv usb-hub.a20drv usb-storage.a20drv usb-hid.a20drv usb-cdc-ncm.a20drv     dwmac-rk.a20drv r8169.a20drv rtw89-pci.a20drv aic8800-sdio.a20drv     i2c-designware.a20drv i2c-hid.a20drv es8388-codec.a20drv para-pmu-ec.a20drv ufshcd.a20drv lt6911uxc-csi.a20drv tca8418-keypad.a20drv iqs7211e-tp.a20drv lis2dw12-imu.a20drv
 EARLY_DRVMOD_MODULES := $(or $(strip $(EARLY_DRIVER_SELECTION)),$(sort $(filter-out sunxi-mmc.a20drv,$(EARLY_DRVMOD_MODULES)) $(PARA_BOOT_MODULES)))
 DRVMOD_MODULES := $(sort $(EARLY_DRVMOD_MODULES) $(DRIVER_SELECTION))
 else
@@ -405,6 +405,26 @@ $(DRVMOD_BUILD_DIR)/usb-cdc-ncm.a20drv: $(DRVMOD_DIR)/usb_cdc_ncm.c 		kernel/dri
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 
 $(DRVMOD_BUILD_DIR)/es8388-codec.a20drv: $(DRVMOD_DIR)/es8388_audio.c 		kernel/drivers/audio/es8388_i2s.c kernel/include/drivers/audio/es8388_i2s.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/ufshcd.a20drv: $(DRVMOD_DIR)/ufshcd.c 		kernel/drivers/block/ufshcd_rk.c kernel/include/uapi/a20/para_pocket.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/lt6911uxc-csi.a20drv: $(DRVMOD_DIR)/lt6911uxc_csi.c 		kernel/drivers/platform/para/lt6911uxc_csi.c kernel/include/uapi/a20/para_pocket.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/tca8418-keypad.a20drv: $(DRVMOD_DIR)/tca8418_keypad.c 		kernel/drivers/input/tca8418_keypad.c kernel/include/uapi/a20/para_pocket.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/iqs7211e-tp.a20drv: $(DRVMOD_DIR)/iqs7211e_tp.c 		kernel/drivers/input/iqs7211e_tp.c kernel/include/uapi/a20/para_pocket.h kernel/include/drvmod/drvmod.h
+	@mkdir -p $(dir $@)
+	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
+
+$(DRVMOD_BUILD_DIR)/lis2dw12-imu.a20drv: $(DRVMOD_DIR)/lis2dw12_imu.c 		kernel/drivers/input/lis2dw12_imu.c kernel/include/uapi/a20/para_pocket.h kernel/include/drvmod/drvmod.h
 	@mkdir -p $(dir $@)
 	$(DRVMOD_GCC) $(DRVMOD_CFLAGS) -c $< -o $@
 

@@ -104,6 +104,7 @@ extern const unsigned char _binary_audioplay_start[], _binary_audioplay_end[];
 #ifdef CONFIG_PARA_INSTALLER
 extern const unsigned char _binary_parainstaller_start[], _binary_parainstaller_end[];
 extern const unsigned char _binary_aic8800d_start[], _binary_aic8800d_end[];
+extern const unsigned char _binary_paraseatd_start[], _binary_paraseatd_end[];
 #endif
 
 #if defined(CONFIG_RAMFS_GUI_TEST) && defined(CONFIG_RAMFS_DRIVER_TEST) && !defined(CONFIG_RAMFS_DISTRO)
@@ -242,6 +243,7 @@ rootfs_overlay_entry_t g_rootfs_user_overlay[] = {
 #ifdef CONFIG_PARA_INSTALLER
     USER_ENTRY("/bin/parainstaller", parainstaller),
     USER_ENTRY("/bin/aic8800d", aic8800d),
+    USER_ENTRY("/bin/paraseatd", paraseatd),
 #endif
 
 #ifdef CONFIG_STORAGE_READ_ONLY

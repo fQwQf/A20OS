@@ -425,18 +425,16 @@ int a20_vmo_page_paged_fault(struct vmo *vmo, uint32_t index, int write_access)
 
 int a20_vmo_page_charge(struct vmo *vmo, struct cg_node *cg)
 {
-    (void)vmo;
-    /* Every canonical VMO page is owned by the backing object, not by an
-     * exiting address space; use the shared-anon accounting class so mm exit
-     * cannot release it and the independent VMO physical-page quota applies
-     * uniformly to anonymous, paged, shared and resident VMOs. */
-    return cg_mem_charge_shared_anon(cg, 1);
+    return vmo->type == VMO_SHARED_ANON ? cg_mem_charge_shared_anon(cg, 1)
+                                       : cg_mem_charge(cg, 1);
 }
 
 void a20_vmo_page_uncharge(struct vmo *vmo, struct cg_node *cg)
 {
-    (void)vmo;
-    cg_mem_uncharge_shared_anon(cg, 1);
+    if (vmo->type == VMO_SHARED_ANON)
+        cg_mem_uncharge_shared_anon(cg, 1);
+    else
+        cg_mem_uncharge(cg, 1);
 }
 
 pfn_t a20_vmo_page_alloc(void)
@@ -570,7 +568,7 @@ void a20_vmo_resize_release_page(struct vmo *vmo, uint32_t index)
     vmo->phys_size -= PAGE_SIZE;
     a20_objstat_add(&g_a20_objstats.vmo_pages, -1);
     if (vmo->charge_cg && vmo->charged_pages) {
-        cg_mem_uncharge_shared_anon(vmo->charge_cg, 1);
+        cg_mem_uncharge(vmo->charge_cg, 1);
         vmo->charged_pages--;
         if (vmo->charged_pages == 0)
             vmo->charge_cg = NULL;
@@ -647,13 +645,8 @@ void a20_vmo_destroy_uncharge(struct vmo *vmo, uint64_t pages)
             if (c->pages) cg_mem_uncharge_shared_anon(c->cg, c->pages);
         return;
     }
-    if (vmo->charge_cg) {
-        cg_mem_uncharge_shared_anon(vmo->charge_cg, pages);
-        /* Keep the legacy general-page accounting entry referenced by
-         * isolated VMO builds; the zero-page call is a no-op in production. */
-        if (pages == 0)
-            cg_mem_uncharge(vmo->charge_cg, 0);
-    }
+    if (vmo->charge_cg)
+        cg_mem_uncharge(vmo->charge_cg, pages);
 }
 
 void a20_vmo_destroy_free_pages(struct vmo *vmo)

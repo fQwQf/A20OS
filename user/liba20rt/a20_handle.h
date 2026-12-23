@@ -177,18 +177,6 @@ static inline a20_status_t a20_hdl_set_label(a20_handle_t h, uint32_t label)
     return a20_hdl_control(h, A20_HANDLE_CTRL_SET_LABEL, (uint64_t)(uintptr_t)&args, 0);
 }
 
-/* Put a handle (and every dup/transfer descendant) into a revocation group,
- * or invalidate the whole group.  Both operations require TRANSFER right. */
-static inline a20_status_t a20_hdl_make_revocable(a20_handle_t h)
-{
-    return a20_hdl_control(h, A20_HANDLE_CTRL_MAKE_REVOCABLE, 0, 0);
-}
-
-static inline a20_status_t a20_hdl_revoke(a20_handle_t h)
-{
-    return a20_hdl_control(h, A20_HANDLE_CTRL_REVOKE, 0, 0);
-}
-
 /* Every typed control carries the documented fixed schema. These helpers
  * allocate no heap storage and never forward an ioctl/fcntl namespace. */
 static inline a20_status_t a20_hdl_socket_config(a20_handle_t h, int setting,

@@ -130,15 +130,7 @@ int64_t sys_a20_task_get_limits(const a20_syscall_args_t *args)
         struct a20_ht_internal *target_ht = task_get_a20_ht(target);
         if (target_ht)
             limits.max_handles = a20_ht_get_quota(target_ht);
-        limits.max_memory_bytes = target->limits.as == UINT64_MAX
-                                      ? 0 : target->limits.as;
-        task_t *leader = target->tg_leader ? target->tg_leader : target;
-        uint64_t threads = __atomic_load_n(&leader->limits.threads,
-                                           __ATOMIC_RELAXED);
-        limits.max_threads = threads == UINT64_MAX
-                                 ? 0
-                                 : (threads > UINT32_MAX ? UINT32_MAX
-                                                         : (uint32_t)threads);
+        limits.max_memory_bytes = (uint64_t)target->limits.stack;
     }
     proc_put(target);
 
@@ -153,11 +145,7 @@ int64_t sys_a20_task_set_limits(const a20_syscall_args_t *args)
     if (!uargs) return -A20_ERR_FAULT;
 
     struct a20_resource_limits kargs;
-    /* a20_resource_limits_t is a headerless aggregate (no size/version):
-     * copy it directly instead of applying the versioned-struct validator
-     * to its first two limit fields. */
-    if (copy_from_user(&kargs, uargs, sizeof(kargs)) < 0)
-        return -A20_ERR_FAULT;
+    A20_VALIDATE_AND_COPY(uargs, kargs);
 
     task_t *cur = proc_current();
     struct a20_ht_internal *ht = task_get_a20_ht(cur);
@@ -179,24 +167,6 @@ int64_t sys_a20_task_set_limits(const a20_syscall_args_t *args)
     if (kargs.max_memory_bytes > A20_LIMIT_MEMORY_ABSOLUTE)
         goto out_access;
 
-    task_t *leader = target->tg_leader ? target->tg_leader : target;
-    uint64_t new_as = kargs.max_memory_bytes == 0
-                          ? UINT64_MAX : kargs.max_memory_bytes;
-    uint64_t current_as = __atomic_load_n(&target->limits.as, __ATOMIC_RELAXED);
-    uint64_t current_as_max = __atomic_load_n(&target->limits.as_max,
-                                               __ATOMIC_RELAXED);
-    if (new_as != current_as &&
-        new_as > current_as_max && !proc_has_cap(cur, CAP_SYS_RESOURCE))
-        goto out_access;
-
-    uint64_t new_threads = kargs.max_threads == 0
-                               ? UINT64_MAX : kargs.max_threads;
-    uint64_t current_threads = __atomic_load_n(&leader->limits.threads,
-                                                __ATOMIC_RELAXED);
-    if (new_threads != current_threads &&
-        new_threads > current_threads && !proc_has_cap(cur, CAP_SYS_RESOURCE))
-        goto out_access;
-
     /* max_handles is the capability-table quota, not RLIMIT_NOFILE.  Linux
      * descriptor limits are changed through rlimit(2) or the explicit spawn
      * rlimit policy; a Native resource-manager call must not silently reduce
@@ -205,17 +175,6 @@ int64_t sys_a20_task_set_limits(const a20_syscall_args_t *args)
     if (!target_ht || a20_ht_set_quota(target_ht,
                                        (uint32_t)kargs.max_handles) < 0)
         goto out_access;
-
-    /* max_memory_bytes is the Native address-space/VMO budget and
-     * max_threads is a per-process thread cap; 0 clears either cap to
-     * unlimited.  Apply both only after every permission check succeeds. */
-    if (new_as != current_as) {
-        __atomic_store_n(&target->limits.as, new_as, __ATOMIC_RELAXED);
-        __atomic_store_n(&target->limits.as_max, new_as, __ATOMIC_RELAXED);
-    }
-    if (new_threads != current_threads)
-        __atomic_store_n(&leader->limits.threads, new_threads,
-                         __ATOMIC_RELAXED);
 
     proc_put(target);
     return A20_OK;

@@ -217,6 +217,7 @@ nav:
 - section: platforms-and-porting
   children:
   - platforms/README
+  - platforms/para-family
   - platforms/x86_64-laptop
   - platforms/porting-guide
   - platforms/physical-boards

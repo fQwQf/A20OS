@@ -49,6 +49,9 @@ fi
 if [ -x /bin/parainstaller ]; then
     /bin/parainstaller --httpd 8080 &
 fi
+if [ -x /bin/paraseatd ]; then
+    /bin/paraseatd --daemon &
+fi
 
 if [ -r /etc/a20-ramfs-shell ] && read -r ramfs_mode < /etc/a20-ramfs-shell &&
     [ "$ramfs_mode" = surface-driver-test ]; then

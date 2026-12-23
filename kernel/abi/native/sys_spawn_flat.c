@@ -14,7 +14,6 @@
 #include "ipc/start_info.h"
 #include "abi/native/syscall_entry.h"
 #include "abi/native/errno.h"
-#include "abi/native/resource.h"
 #include "sys_validate.h"
 #include "spawn_params.h"
 #define FLAT_ARG_COUNT 32U
@@ -97,9 +96,6 @@ static uintptr_t prepare_start(const a20_flat_program_t *program,
     memcpy((void *)top, &info, sizeof(info));
     return top;
 }
-extern uint32_t a20_ht_get_quota(struct a20_ht_internal *ht);
-extern int a20_ht_set_quota(struct a20_ht_internal *ht, uint32_t quota);
-extern uint32_t a20_ht_used(struct a20_ht_internal *ht);
 int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
     a20_task_spawn_args_t *user = (void *)(uintptr_t)call->arg[0];
     a20_task_spawn_args_t args;
@@ -108,9 +104,6 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
         return result;
     if (args.argc > FLAT_ARG_COUNT || args.envc > FLAT_ARG_COUNT)
         return -A20_ERR_INVALID_ARGUMENT;
-    if (args.version >= 9 &&
-        (args.vmo_page_quota || args.cpu_quota_us || args.cpu_period_us))
-        return -A20_ERR_NOT_SUPPORTED;
     if (args.credential_flags & A20_SPAWN_SET_CREDENTIALS)
         return -A20_ERR_NOT_SUPPORTED;
     if (args.root_dir != A20_HANDLE_NULL || args.cwd_dir != A20_HANDLE_NULL ||
@@ -214,17 +207,6 @@ int64_t sys_a20_task_spawn(const a20_syscall_args_t *call) {
                       A20_RIGHT_ADMIN | A20_RIGHT_READ | A20_RIGHT_WRITE);
     if (handle < 0)
         result = handle;
-    if (!result && args.version >= 8 && args.handle_quota != 0) {
-        struct a20_ht_internal *caller_ht = task_get_a20_ht(proc_current());
-        if (args.handle_quota > A20_LIMIT_HANDLES_ABSOLUTE ||
-            a20_ht_used(child_ht) > args.handle_quota)
-            result = -A20_ERR_INVALID_ARGUMENT;
-        else if (!proc_has_cap(proc_current(), CAP_SYS_RESOURCE) && caller_ht &&
-                 args.handle_quota > a20_ht_get_quota(caller_ht))
-            result = -A20_ERR_PERM;
-        else if (a20_ht_set_quota(child_ht, args.handle_quota) < 0)
-            result = -A20_ERR_INVALID_ARGUMENT;
-    }
     if (!result) {
         uintptr_t startup = prepare_start(&created, &args, copied, self);
         arch_flat_program_set_stack(child, startup);

@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * A20OS Para Platform Power, 0ms UPS, Type-C DP Alt-Mode, Staggered SATA, Hall Lid & Presence driver.
+ * A20OS Para Platform Power, 0ms UPS, Type-C DP Alt-Mode, Staggered SATA,
+ * Hall Lid, Physical Presence & CLX Single-Cable Seat HID/OTG driver.
  *
- * Unifies the shared analog/power & Type-C Alt-Mode blocks across Para Card, Para Box,
- * Para Cube, Para Book Lite (A14), and Para Book (P15):
+ * Unifies the shared analog/power, Type-C Alt-Mode & CLX Seat input blocks across
+ * Para Card, Para Box, Para Pocket, Para Cube, Para Book Lite (A14), and Para Book (P15):
  *   - FUSB302B (@ I2C 0x22 / 0x23): USB-PD 20V contract & VESA DP Alt-Mode (SVID 0xFF01) VDM
  *   - HD3SS460 / VL171 (C3 Mux): 4-Lane eDP/DP 1.3 (Pin C, Para Line HDMI 4K60) or 2L DP + USB3 (Pin D)
  *   - BQ25798  (@ I2C 0x6B): 0ms seamless buck-boost UPS VBUS/VBAT/VSYS ADC
@@ -11,6 +12,7 @@
  *   - TPS25940L: 1,400ms staggered dual-SATA eFuse power-good supervision (Para Cube)
  *   - AH1806: Hall-effect lid switch -> evdev EV_SW / SW_LID (30ms debounce)
  *   - SW_PWRON: 30-second Physical Presence hardware confirmation gate for ParaInstaller
+ *   - CLX Seat Bridge: Native evdev keyboard/touchpad injection + C1 15W OTG 15% SoC interlock
  */
 #include "uapi/a20/para_pmu.h"
 #include "drivers/bus/platform_bus.h"
@@ -51,8 +53,12 @@
 #define PWRON_GPIO_BIT      (1U << 4)
 #define DP_AMSEL_GPIO_BIT   (1U << 5) /* U_SOC.D6 -> HD3SS460/VL171 AMSEL */
 #define DP_POL_GPIO_BIT     (1U << 6) /* U_SOC.K1 -> HD3SS460/VL171 POL */
+#define OTG_5V_EN_GPIO_BIT  (1U << 7) /* SY6280AAAC C1 5V/3A (15W) VBUS gate */
 #define POLL_INTERVAL_MS    25U
 #define LID_DEBOUNCE_MS     30U
+
+#define SEAT_HID_RING_CAP   64U
+#define SEAT_HELD_KEYS_MAX  16U
 
 extern void input_mux_wake(void);
 
@@ -70,6 +76,11 @@ typedef struct para_pmu_priv {
     bool                     presence_latched;
     uint64_t                 lid_changed_tick;
     uint64_t                 last_pwron_tick;
+    struct input_event       hid_ring[SEAT_HID_RING_CAP];
+    uint16_t                 hid_head;
+    uint16_t                 hid_tail;
+    uint16_t                 held_keys[SEAT_HELD_KEYS_MAX];
+    uint8_t                  held_count;
     a20_para_pmu_telemetry_t telem;
 } para_pmu_priv_t;
 
@@ -85,6 +96,51 @@ static void para_pmu_apply_dpmux_gpio(para_pmu_priv_t *p, uint8_t pin_mode, uint
     if (cc_flipped)
         val |= DP_POL_GPIO_BIT;
     writel(mask | val, p->gpio_mmio + RK_GPIO_SWPORT_DRL);
+}
+
+static void para_pmu_apply_otg_gpio(para_pmu_priv_t *p, uint8_t enable)
+{
+    if (!p->gpio_mmio)
+        return;
+    uint32_t mask = OTG_5V_EN_GPIO_BIT << 16;
+    uint32_t val = enable ? OTG_5V_EN_GPIO_BIT : 0U;
+    writel(mask | val, p->gpio_mmio + RK_GPIO_SWPORT_DRL);
+}
+
+static uint16_t para_pmu_hid_queued_locked(const para_pmu_priv_t *p)
+{
+    return (uint16_t)((p->hid_head - p->hid_tail) & (SEAT_HID_RING_CAP - 1U));
+}
+
+static void para_pmu_hid_push_locked(para_pmu_priv_t *p, uint16_t type,
+                                     uint16_t code, int32_t value)
+{
+    uint16_t next = (uint16_t)((p->hid_head + 1U) & (SEAT_HID_RING_CAP - 1U));
+    if (next == p->hid_tail)
+        return;
+    p->hid_ring[p->hid_head] = (struct input_event){
+        .type = type, .code = code, .value = value
+    };
+    p->hid_head = next;
+}
+
+static void para_pmu_track_key_locked(para_pmu_priv_t *p, uint16_t code, int32_t value)
+{
+    if (value != 0) {
+        for (uint8_t i = 0; i < p->held_count; i++) {
+            if (p->held_keys[i] == code)
+                return;
+        }
+        if (p->held_count < SEAT_HELD_KEYS_MAX)
+            p->held_keys[p->held_count++] = code;
+    } else {
+        for (uint8_t i = 0; i < p->held_count; i++) {
+            if (p->held_keys[i] == code) {
+                p->held_keys[i] = p->held_keys[--p->held_count];
+                return;
+            }
+        }
+    }
 }
 
 static int para_i2c_read16_be(int bus, uint16_t addr, uint8_t reg, uint16_t *out)
@@ -144,6 +200,15 @@ static void para_pmu_work(void *ctx)
     para_pmu_sample_i2c(p);
     uint64_t now = timer_get_ticks();
 
+    uint64_t flags = spin_lock_irqsave(&p->lock);
+    if (p->telem.otg_5v_sourcing &&
+        p->telem.ups_state != PARA_UPS_STATE_AC_ONLINE &&
+        p->telem.battery_soc_pct <= PARA_PMU_OTG_RESERVE_SOC_PCT) {
+        p->telem.otg_5v_sourcing = 0U;
+        para_pmu_apply_otg_gpio(p, 0U);
+    }
+    spin_unlock_irqrestore(&p->lock, flags);
+
     if (p->gpio_mmio) {
         uint32_t pins = readl(p->gpio_mmio + RK_GPIO_EXT_PORT);
         /* Active-low AH1806 Hall switch and active-low SW_PWRON button */
@@ -154,7 +219,7 @@ static void para_pmu_work(void *ctx)
             p->lid_sample = closed;
             p->lid_changed_tick = now;
         }
-        uint64_t flags = spin_lock_irqsave(&p->lock);
+        flags = spin_lock_irqsave(&p->lock);
         p->telem.pwron_pressed = pressed ? 1U : 0U;
         if (pressed) {
             p->presence_latched = true;
@@ -178,22 +243,28 @@ static void para_pmu_work(void *ctx)
 static int para_pmu_read(device_t *dev, void *buf, size_t count)
 {
     para_pmu_priv_t *p = dev ? (para_pmu_priv_t *)dev->drv_priv : NULL;
-    if (!p || count < 2U * sizeof(struct input_event))
+    if (!p || count < sizeof(struct input_event))
         return 0;
     struct input_event *ev = (struct input_event *)buf;
+    size_t max_ev = count / sizeof(struct input_event);
+    size_t out_n = 0;
+
     uint64_t flags = spin_lock_irqsave(&p->lock);
-    bool pending = p->lid_event_pending;
-    if (pending) {
-        ev[0] = (struct input_event){
+    if (p->lid_event_pending && max_ev >= 2U) {
+        ev[out_n++] = (struct input_event){
             .type = EV_SW, .code = SW_LID, .value = p->lid_closed ? 1 : 0
         };
-        ev[1] = (struct input_event){
+        ev[out_n++] = (struct input_event){
             .type = EV_SYN, .code = SYN_REPORT, .value = 0
         };
         p->lid_event_pending = false;
     }
+    while (out_n < max_ev && p->hid_tail != p->hid_head) {
+        ev[out_n++] = p->hid_ring[p->hid_tail];
+        p->hid_tail = (uint16_t)((p->hid_tail + 1U) & (SEAT_HID_RING_CAP - 1U));
+    }
     spin_unlock_irqrestore(&p->lock, flags);
-    return pending ? (int)(2U * sizeof(*ev)) : 0;
+    return (int)(out_n * sizeof(*ev));
 }
 
 static int para_pmu_poll(device_t *dev, short events)
@@ -202,7 +273,8 @@ static int para_pmu_poll(device_t *dev, short events)
     if (!p)
         return 0;
     uint64_t flags = spin_lock_irqsave(&p->lock);
-    short ready = p->lid_event_pending ? POLLIN : 0;
+    bool has_data = p->lid_event_pending || (p->hid_tail != p->hid_head);
+    short ready = has_data ? POLLIN : 0;
     spin_unlock_irqrestore(&p->lock, flags);
     return events & ready;
 }
@@ -218,10 +290,18 @@ static int para_pmu_ioctl(device_t *dev, unsigned long req, void *arg)
         if (!info)
             return -EINVAL;
         memset(info, 0, sizeof(*info));
-        strncpy(info->name, "Para AH1806 Lid & Presence Switch", sizeof(info->name) - 1);
+        strncpy(info->name, "Para AH1806 Lid, Presence & CLX Seat HID", sizeof(info->name) - 1);
         info->id.bustype = 0x19; /* BUS_HOST */
         input_info_bit(info, EV_SYN, SYN_REPORT);
         input_info_bit(info, EV_SW, SW_LID);
+        for (unsigned k = 1U; k <= 248U; k++)
+            input_info_bit(info, EV_KEY, k);
+        for (unsigned b = BTN_MOUSE_FIRST; b <= BTN_MOUSE_LAST; b++)
+            input_info_bit(info, EV_KEY, b);
+        input_info_bit(info, EV_REL, REL_X);
+        input_info_bit(info, EV_REL, REL_Y);
+        input_info_bit(info, EV_REL, REL_WHEEL);
+        input_info_bit(info, EV_REL, REL_HWHEEL);
         return 0;
     }
     if (!arg)
@@ -249,6 +329,74 @@ static int para_pmu_ioctl(device_t *dev, unsigned long req, void *arg)
         para_pmu_apply_dpmux_gpio(p, p->telem.c3_dp_altmode, p->telem.c3_cc_flipped);
         spin_unlock_irqrestore(&p->lock, flags);
         return 0;
+    }
+    case PARA_PMU_IOCTL_INJECT_SEAT_HID: {
+        a20_para_seat_hid_inject_t batch;
+        if (copy_from_user(&batch, arg, sizeof(batch)))
+            return -EFAULT;
+        if (batch.count > PARA_PMU_HID_INJECT_MAX)
+            return -EINVAL;
+
+        uint64_t flags = spin_lock_irqsave(&p->lock);
+        uint16_t free_slots = (uint16_t)((SEAT_HID_RING_CAP - 1U) - para_pmu_hid_queued_locked(p));
+        uint16_t needed = (uint16_t)batch.count + (batch.focus_release ? (uint16_t)p->held_count : 0U) + 1U;
+        if (free_slots < needed) {
+            spin_unlock_irqrestore(&p->lock, flags);
+            return -EAGAIN;
+        }
+        bool emitted = false;
+        for (uint8_t i = 0; i < batch.count; i++) {
+            uint16_t t = batch.events[i].type;
+            uint16_t c = batch.events[i].code;
+            int32_t v = batch.events[i].value;
+            if (t == EV_KEY && c <= KEY_MAX && v >= 0 && v <= 2) {
+                para_pmu_hid_push_locked(p, t, c, v);
+                para_pmu_track_key_locked(p, c, v);
+                p->telem.seat_hid_injected++;
+                emitted = true;
+            } else if (t == EV_REL &&
+                       (c == REL_X || c == REL_Y || c == REL_WHEEL || c == REL_HWHEEL)) {
+                para_pmu_hid_push_locked(p, t, c, v);
+                p->telem.seat_hid_injected++;
+                emitted = true;
+            }
+        }
+        if (batch.focus_release && p->held_count > 0U) {
+            while (p->held_count > 0U) {
+                uint16_t kc = p->held_keys[--p->held_count];
+                para_pmu_hid_push_locked(p, EV_KEY, kc, 0);
+                emitted = true;
+            }
+        }
+        if (emitted)
+            para_pmu_hid_push_locked(p, EV_SYN, SYN_REPORT, 0);
+        spin_unlock_irqrestore(&p->lock, flags);
+        if (emitted)
+            input_mux_wake();
+        return 0;
+    }
+    case PARA_PMU_IOCTL_SET_SEAT_OTG: {
+        a20_para_seat_otg_cfg_t ocfg;
+        if (copy_from_user(&ocfg, arg, sizeof(ocfg)))
+            return -EFAULT;
+        if (ocfg.seat_mode > PARA_SEAT_MODE_SOURCE_HOST)
+            return -EINVAL;
+        uint64_t flags = spin_lock_irqsave(&p->lock);
+        p->telem.seat_mode_active = ocfg.seat_mode;
+        bool low_soc = (p->telem.ups_state != PARA_UPS_STATE_AC_ONLINE) &&
+                       (p->telem.battery_soc_pct <= PARA_PMU_OTG_RESERVE_SOC_PCT);
+        if (ocfg.enable_otg_5v && !low_soc) {
+            p->telem.otg_5v_sourcing = 1U;
+            ocfg.granted = 1U;
+            ocfg.low_soc_cutoff = 0U;
+        } else {
+            p->telem.otg_5v_sourcing = 0U;
+            ocfg.granted = 0U;
+            ocfg.low_soc_cutoff = (ocfg.enable_otg_5v && low_soc) ? 1U : 0U;
+        }
+        para_pmu_apply_otg_gpio(p, p->telem.otg_5v_sourcing);
+        spin_unlock_irqrestore(&p->lock, flags);
+        return copy_to_user(arg, &ocfg, sizeof(ocfg)) ? -EFAULT : 0;
     }
     case PARA_PMU_IOCTL_SIM_PRESENCE: {
         uint64_t flags = spin_lock_irqsave(&p->lock);
@@ -356,6 +504,9 @@ static int para_pmu_probe(device_t *dev)
     p->telem.c3_dp_altmode = PARA_DP_ALTMODE_PIN_C_4L_DP;
     p->telem.c3_cc_flipped = 0U;
     p->telem.c3_partner_svid = PARA_USB_PD_SVID_DISPLAYPORT;
+    p->telem.otg_5v_sourcing = 0U;
+    p->telem.seat_mode_active = PARA_SEAT_MODE_LOCAL;
+    p->telem.seat_hid_injected = 0U;
 
     ret = device_add_execution_action(dev, para_pmu_stop_exec, para_pmu_release_exec, p);
     if (ret) {
@@ -375,7 +526,7 @@ static int para_pmu_probe(device_t *dev)
         return ret;
 
     klog_event(KLOG_INFO, "PARA-PMU",
-               "FUSB302B 20V PD + C3 DP Alt-Mode (SVID 0xFF01) + BQ25798 0ms UPS + SW_PWRON gate online\n");
+               "FUSB302B 20V PD + C3 DP Alt-Mode + BQ25798 0ms UPS + CLX Seat HID/15W-OTG online\n");
     return 0;
 }
 
