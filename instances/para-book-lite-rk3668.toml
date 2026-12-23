@@ -1,0 +1,38 @@
+# Para Book Lite (13.5" 3:2 965g 无风扇开发本, PARA-COM Gen2 Rockchip RK3668 32G/64G 6-12W + 25W/2.5s PL2 + STM32G431 EC)
+name = "para-book-lite-rk3668"
+description = "Para Book Lite PARA-COM Gen2 RK3668 32G/64G fanless VC A20Boot Stage-2.5 UEFI + 25W/2.5s PL2 + PST1 seat"
+arch = "aarch64"
+board = "aarch64-efi"
+abi = "both"
+
+[kernel]
+ramfs_user = true
+driver_deployment = "generic"
+ubsan = false
+swap = false
+
+[machine]
+platform = "para"
+smp = 8
+allow_unverified_smp = true
+
+[package]
+kind = "uefi-image"
+variant = "text"
+
+[rootfs]
+early_drivers = [
+  "rtc", "sdhci", "nvme", "rtw89-pci",
+  "xhci", "xhci-platform", "usb-hub", "usb-storage", "usb-hid",
+  "usb-cdc-ncm", "i2c-designware", "i2c-hid", "es8388-codec", "para-pmu-ec",
+]
+
+[net]
+stack = "native"
+
+[log]
+mode = "ram"
+level = "info"
+loader = true
+boot_report = true
+report = "error"

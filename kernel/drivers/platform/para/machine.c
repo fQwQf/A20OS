@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0
  *
- * Runtime machine_profile for the 5-product Para Open Hardware Family:
- *   1. Para Card      (RK3572, 6.80mm 5-port + AIC8800D80 SDIO Wi-Fi 6 + C1/C2 SBU UART/CAN)
- *   2. Para Box       (RK3572, Dual RGMII GbE + M.2 NVMe + BQ25798 0ms UPS)
- *   3. Para Book Lite (A14, RK3588, 14" eDP + NVMe + ES8388 + I2C-HID + STM32G431 EC leaf)
- *   4. Para Cube      (CIX P1 CD8180 12-core, Dual 2.5GbE + NVMe + ASM1166 1.4s staggered SATA)
- *   5. Para Book      (P15, CIX P1 CD8180 12-core, 16" 2.5K 120Hz + Dual NVMe + STM32G431 EC leaf)
+ * Runtime machine_profile for the 6-product Para Open Hardware Family:
+ *   1. Para Card      (RK3572, 6.80mm quad USB-C + AIC8800D80 SDIO Wi-Fi 6 + C1 SBU UART2)
+ *   2. Para Box       (RK3572, Dual RGMII GbE + M.2 NVMe + BQ25798 0ms UPS; self-dev & R3572A DTBs)
+ *   3. Para Pocket    (RK3576, 7" 168x106mm Handheld KVM + 128GB UFS 2.0 4K + LT6911UXC CSI0 + STM32G431 EC)
+ *   4. Para Book Lite (A14, RK3588 / Phase-2 RK3576, 13.5"/14" eDP + NVMe + ES8388 + I2C-HID + STM32G431 EC)
+ *   5. Para Cube      (CIX P1 CD8180 12-core, Dual 2.5GbE + NVMe + ASM1166 1.4s staggered SATA)
+ *   6. Para Book      (P15, CIX P1 CD8180 12-core, 15.3" 120Hz + Dual NVMe + STM32G431 EC)
  */
 #include "para_machine.h"
 #include "boot/context.h"
@@ -25,6 +26,7 @@
 #include "firmware/node.h"
 #include "uapi/a20/aic8800.h"
 #include "uapi/a20/para_pmu.h"
+#include "uapi/a20/para_pocket.h"
 
 extern int arm_smmu_v3_init(void);
 extern void pci_enumerate_segment(uint16_t segment, uintptr_t ecam_base,
@@ -37,7 +39,11 @@ const char *para_machine_variant_name(para_variant_t v)
     switch (v) {
     case PARA_VARIANT_CARD_RK3572:      return "para-card-rk3572";
     case PARA_VARIANT_BOX_RK3572:       return "para-box-rk3572";
+    case PARA_VARIANT_POCKET_RK3576:    return "para-pocket-rk3576";
     case PARA_VARIANT_BOOK_LITE_RK3588: return "para-book-lite-rk3588";
+    case PARA_VARIANT_BOOK_LITE_RK3576: return "para-book-lite-rk3576";
+    case PARA_VARIANT_BOOK_LITE_RK3668: return "para-book-lite-rk3668";
+    case PARA_VARIANT_BOOK_RK3688:      return "para-book-rk3688";
     case PARA_VARIANT_CUBE_CD8180:      return "para-cube-cd8180";
     case PARA_VARIANT_BOOK_CD8180:      return "para-book-cd8180";
     default:                            return "para-generic-aarch64";
@@ -55,14 +61,27 @@ static para_variant_t para_detect_variant(void)
         if (root->ops && root->ops->match_id) {
             if (root->ops->match_id(root, "para,card-rk3572") == 1)
                 return (g_para_variant = PARA_VARIANT_CARD_RK3572);
-            if (root->ops->match_id(root, "para,box-rk3572") == 1)
+            if (root->ops->match_id(root, "para,box-rk3572") == 1 ||
+                root->ops->match_id(root, "para,box-r3572a") == 1)
                 return (g_para_variant = PARA_VARIANT_BOX_RK3572);
+            if (root->ops->match_id(root, "para,pocket-rk3576") == 1)
+                return (g_para_variant = PARA_VARIANT_POCKET_RK3576);
+            if (root->ops->match_id(root, "para,book-lite-rk3668") == 1 ||
+                root->ops->match_id(root, "rockchip,rk3668") == 1)
+                return (g_para_variant = PARA_VARIANT_BOOK_LITE_RK3668);
+            if (root->ops->match_id(root, "para,book-rk3688") == 1 ||
+                root->ops->match_id(root, "rockchip,rk3688") == 1)
+                return (g_para_variant = PARA_VARIANT_BOOK_RK3688);
+            if (root->ops->match_id(root, "para,book-lite-rk3576") == 1)
+                return (g_para_variant = PARA_VARIANT_BOOK_LITE_RK3576);
             if (root->ops->match_id(root, "para,book-lite-rk3588") == 1)
                 return (g_para_variant = PARA_VARIANT_BOOK_LITE_RK3588);
             if (root->ops->match_id(root, "para,cube-cd8180") == 1)
                 return (g_para_variant = PARA_VARIANT_CUBE_CD8180);
             if (root->ops->match_id(root, "para,book-cd8180") == 1)
                 return (g_para_variant = PARA_VARIANT_BOOK_CD8180);
+            if (root->ops->match_id(root, "rockchip,rk3576") == 1)
+                return (g_para_variant = PARA_VARIANT_POCKET_RK3576);
             if (root->ops->match_id(root, "rockchip,rk3572") == 1)
                 return (g_para_variant = PARA_VARIANT_CARD_RK3572);
             if (root->ops->match_id(root, "rockchip,rk3588") == 1)
@@ -78,6 +97,14 @@ static para_variant_t para_detect_variant(void)
             return (g_para_variant = PARA_VARIANT_CARD_RK3572);
         if (strstr(args, "a20.para=box"))
             return (g_para_variant = PARA_VARIANT_BOX_RK3572);
+        if (strstr(args, "a20.para=pocket"))
+            return (g_para_variant = PARA_VARIANT_POCKET_RK3576);
+        if (strstr(args, "a20.para=book-lite-rk3668") || strstr(args, "a20.para=a14-rk3668"))
+            return (g_para_variant = PARA_VARIANT_BOOK_LITE_RK3668);
+        if (strstr(args, "a20.para=book-rk3688") || strstr(args, "a20.para=p15-rk3688"))
+            return (g_para_variant = PARA_VARIANT_BOOK_RK3688);
+        if (strstr(args, "a20.para=book-lite-rk3576") || strstr(args, "a20.para=a14-rk3576"))
+            return (g_para_variant = PARA_VARIANT_BOOK_LITE_RK3576);
         if (strstr(args, "a20.para=book-lite") || strstr(args, "a20.para=a14"))
             return (g_para_variant = PARA_VARIANT_BOOK_LITE_RK3588);
         if (strstr(args, "a20.para=cube"))
@@ -86,7 +113,6 @@ static para_variant_t para_detect_variant(void)
             return (g_para_variant = PARA_VARIANT_BOOK_CD8180);
     }
 
-    /* Default on ACPI UEFI builds is CIX P1 CD8180 (Cube/Book); on FDT builds RK3572 */
     if (arch_acpi_context())
         return (g_para_variant = PARA_VARIANT_BOOK_CD8180);
     return (g_para_variant = PARA_VARIANT_CARD_RK3572);
@@ -114,7 +140,7 @@ static unsigned para_machine_smp_discover(smp_cpu_desc_t *cpus,
         return 1;
     }
 
-    /* CIX P1 CD8180: 12 ARMv9 cores; RK3588/RK3572: 8 DynamIQ cores */
+    /* CIX P1 CD8180: 12 ARMv9 cores; RK3588/RK3576/RK3572: 8 DynamIQ cores */
     static const uint64_t rk_mpidrs[] = {
         0x000ULL, 0x100ULL, 0x200ULL, 0x300ULL,
         0x400ULL, 0x500ULL, 0x600ULL, 0x700ULL,
@@ -128,7 +154,7 @@ static unsigned para_machine_smp_discover(smp_cpu_desc_t *cpus,
     para_variant_t v = para_detect_variant();
     const uint64_t *table = rk_mpidrs;
     size_t table_len = ARRAY_SIZE(rk_mpidrs);
-    if (v == PARA_VARIANT_CUBE_CD8180 || v == PARA_VARIANT_BOOK_CD8180) {
+    if (v == PARA_VARIANT_CUBE_CD8180 || v == PARA_VARIANT_BOOK_CD8180 || v == PARA_VARIANT_BOOK_RK3688) {
         table = cd8180_mpidrs;
         table_len = ARRAY_SIZE(cd8180_mpidrs);
     }
@@ -155,7 +181,6 @@ static bool para_mmio_present(uint64_t phys)
     return true;
 }
 
-/* Retained-Handoff platform device templates for Rockchip & Para peripherals */
 static resource_t para_emmc_res[] = {
     { RES_MMIO, 0xfe2e0000ULL, 0xfe2effffULL, 0, "rk-sdhci-emmc" },
 };
@@ -173,6 +198,86 @@ static platform_device_t para_emmc_dev = {
         .plat_data   = (void *)&para_emmc_pdata,
         .res         = para_emmc_res,
         .res_count   = ARRAY_SIZE(para_emmc_res),
+    },
+};
+
+static resource_t para_ufs_res[] = {
+    { RES_MMIO, 0xfe2f0000ULL, 0xfe2fffffULL, 0, "rk3576-ufshc0" },
+};
+static const device_id_t para_ufs_hwid = {
+    PARA_UFSHCD_PLATFORM_VENDOR, PARA_UFSHCD_PLATFORM_DEVICE, VENDOR_ANY, DEVICE_ANY, 0
+};
+static platform_device_t para_ufs_dev = {
+    .dev = {
+        .name        = "para-ufs0",
+        .software_id = "rockchip,rk3576-ufshc",
+        .hardware_id = &para_ufs_hwid,
+        .res         = para_ufs_res,
+        .res_count   = ARRAY_SIZE(para_ufs_res),
+    },
+};
+
+static resource_t para_lt6911_res[] = {
+    { RES_MMIO, 0xfdcb0000ULL, 0xfdcb3fffULL, 0, "rk3576-mipi-csi0-dphy" },
+};
+static const device_id_t para_lt6911_hwid = {
+    PARA_LT6911_PLATFORM_VENDOR, PARA_LT6911_PLATFORM_DEVICE, VENDOR_ANY, DEVICE_ANY, 0
+};
+static platform_device_t para_lt6911_dev = {
+    .dev = {
+        .name        = "para-lt6911-kvm",
+        .software_id = "lontium,lt6911uxc",
+        .hardware_id = &para_lt6911_hwid,
+        .res         = para_lt6911_res,
+        .res_count   = ARRAY_SIZE(para_lt6911_res),
+    },
+};
+
+static resource_t para_tca8418_res[] = {
+    { RES_MMIO, 0xfead1000ULL, 0xfead10ffULL, 0, "para-pocket-tca8418" },
+};
+static const device_id_t para_tca8418_hwid = {
+    PARA_TCA8418_PLATFORM_VENDOR, PARA_TCA8418_PLATFORM_DEVICE, VENDOR_ANY, DEVICE_ANY, 0
+};
+static platform_device_t para_tca8418_dev = {
+    .dev = {
+        .name        = "para-tca8418-kbd",
+        .software_id = "ti,tca8418",
+        .hardware_id = &para_tca8418_hwid,
+        .res         = para_tca8418_res,
+        .res_count   = ARRAY_SIZE(para_tca8418_res),
+    },
+};
+
+static resource_t para_iqs7211_res[] = {
+    { RES_MMIO, 0xfead1100ULL, 0xfead11ffULL, 0, "para-pocket-iqs7211e" },
+};
+static const device_id_t para_iqs7211_hwid = {
+    PARA_IQS7211_PLATFORM_VENDOR, PARA_IQS7211_PLATFORM_DEVICE, VENDOR_ANY, DEVICE_ANY, 0
+};
+static platform_device_t para_iqs7211_dev = {
+    .dev = {
+        .name        = "para-iqs7211e-tp",
+        .software_id = "azoteq,iqs7211e",
+        .hardware_id = &para_iqs7211_hwid,
+        .res         = para_iqs7211_res,
+        .res_count   = ARRAY_SIZE(para_iqs7211_res),
+    },
+};
+
+static resource_t para_lis2dw12_res[] = {
+    { RES_MMIO, 0xfead1200ULL, 0xfead12ffULL, 0, "para-pocket-lis2dw12" },
+};
+static const device_id_t para_lis2dw12_hwid = {
+    PARA_LIS2DW12_PLATFORM_VENDOR, PARA_LIS2DW12_PLATFORM_DEVICE, VENDOR_ANY, DEVICE_ANY, 0
+};
+static platform_device_t para_lis2dw12_dev = {
+    .dev = {
+        .name        = "para-lis2dw12-imu",
+        .software_id = "st,lis2dw12",
+        .hardware_id = &para_lis2dw12_hwid,
+        .res         = para_lis2dw12_res,
+        .res_count   = ARRAY_SIZE(para_lis2dw12_res),
     },
 };
 
@@ -359,29 +464,40 @@ static void para_machine_early_init(void)
 static void para_machine_enumerate_devices(void)
 {
     para_variant_t v = para_detect_variant();
+    const bool is_book_lite = (v == PARA_VARIANT_BOOK_LITE_RK3588 ||
+                               v == PARA_VARIANT_BOOK_LITE_RK3576 ||
+                               v == PARA_VARIANT_BOOK_LITE_RK3668);
 
-    /* On CIX P1 CD8180 (Para Cube & Para Book), enumerate ACPI MCFG PCIe Gen4
-     * roots (NVMe, ASM1166 6-port AHCI SATA, RTL8125 2.5GbE, RTL8852BE/WCN7850) */
     if (arch_acpi_context())
         para_acpi_pcie_enumerate();
 
-    /* Publish Retained-Handoff platform apertures when not already in FDT/ACPI */
     if (v == PARA_VARIANT_CARD_RK3572 || v == PARA_VARIANT_BOX_RK3572 ||
-        v == PARA_VARIANT_BOOK_LITE_RK3588) {
-        para_register_if_absent(&para_emmc_dev);
+        v == PARA_VARIANT_POCKET_RK3576 || is_book_lite) {
         para_register_if_absent(&para_sdmmc_dev);
         para_register_if_absent(&para_xhci0_dev);
         para_register_if_absent(&para_xhci1_dev);
         para_register_if_absent(&para_i2c0_dev);
     }
-    if (v == PARA_VARIANT_CARD_RK3572) {
+    if (v == PARA_VARIANT_CARD_RK3572 || v == PARA_VARIANT_BOX_RK3572 || is_book_lite) {
+        para_register_if_absent(&para_emmc_dev);
+    }
+    if (v == PARA_VARIANT_CARD_RK3572 || v == PARA_VARIANT_POCKET_RK3576) {
         para_register_if_absent(&para_aic8800_dev);
     }
-    if (v == PARA_VARIANT_BOX_RK3572) {
+    if (v == PARA_VARIANT_BOX_RK3572 || v == PARA_VARIANT_POCKET_RK3576) {
         para_register_if_absent(&para_gmac0_dev);
-        para_register_if_absent(&para_gmac1_dev);
+        if (v == PARA_VARIANT_BOX_RK3572)
+            para_register_if_absent(&para_gmac1_dev);
     }
-    if (v == PARA_VARIANT_BOOK_LITE_RK3588 || v == PARA_VARIANT_BOOK_CD8180) {
+    if (v == PARA_VARIANT_POCKET_RK3576) {
+        para_register_if_absent(&para_ufs_dev);
+        para_register_if_absent(&para_lt6911_dev);
+        para_register_if_absent(&para_tca8418_dev);
+        para_register_if_absent(&para_iqs7211_dev);
+        para_register_if_absent(&para_lis2dw12_dev);
+        para_register_if_absent(&para_es8388_dev);
+    }
+    if (is_book_lite || v == PARA_VARIANT_BOOK_CD8180 || v == PARA_VARIANT_BOOK_RK3688) {
         para_register_if_absent(&para_es8388_dev);
     }
     para_register_if_absent(&para_pmu_dev);
